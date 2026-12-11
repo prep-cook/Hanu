@@ -1,0 +1,81 @@
+const std = @import("std");
+const Build = std.Build;
+const Module = Build.Module;
+
+pub fn build(b: *Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const tests = b.step("test", "Run all enabled module tests and forbidden-import checks");
+    const dag = b.step("test-dag", "Check that forbidden imports fail to compile");
+    tests.dependOn(dag);
+
+    const model = layer(b, "model/types", target, optimize);
+    const store = layer(b, "store/session", target, optimize);
+    const provider = layer(b, "provider/probe", target, optimize);
+    const exec = layer(b, "exec/bash", target, optimize);
+    const runtime = layer(b, "runtime/engine", target, optimize);
+    const proto = layer(b, "term_proto/root", target, optimize);
+    const headless = layer(b, "headless/root", target, optimize);
+    const config = layer(b, "config/config", target, optimize);
+    const app = layer(b, "app/main", target, optimize);
+    for ([_]*Module{ store, provider, exec, runtime, proto, headless }) |m| m.addImport("hanu_model", model);
+    runtime.addImport("hanu_store", store);
+    runtime.addImport("hanu_provider", provider);
+    runtime.addImport("hanu_exec", exec);
+    headless.addImport("hanu_runtime", runtime);
+    headless.addImport("term_proto", proto);
+    app.addImport("hanu_runtime", runtime);
+    app.addImport("config", config);
+    app.addImport("headless", headless);
+    app.addImport("hanu_provider", provider); // DI for the explicit M0 probe only
+
+    if (b.option(bool, "tui", "Build the libvaxis frontend probe") orelse true) {
+        if (b.lazyDependency("vaxis", .{ .target = target, .optimize = optimize })) |dep| {
+            const tui = layer(b, "tui/probe", target, optimize);
+            tui.addImport("vaxis", dep.module("vaxis"));
+            tui.addImport("hanu_model", model);
+            tui.addImport("hanu_runtime", runtime);
+            tui.addImport("term_proto", proto);
+            app.addImport("tui", tui);
+            // Compile the real (non-test) TTY path. Never execute it in a build/test gate.
+            const probe = b.addExecutable(.{ .name = "tui-probe", .root_module = tui });
+            const step = b.step("tui-probe", "Compile a real vaxis frame without opening a TTY");
+            step.dependOn(&probe.step);
+            b.getInstallStep().dependOn(step);
+            tests.dependOn(step);
+            moduleTest(b, tests, tui);
+        }
+    }
+
+    for ([_]*Module{ model, store, provider, exec, runtime, config, proto, headless, app }) |m| moduleTest(b, tests, m);
+    forbidden(b, dag, model, "src/model/deny_runtime.zig", "no module named 'hanu_runtime' available within module 'root'");
+    forbidden(b, dag, store, "src/store/deny_exec.zig", "no module named 'hanu_exec' available within module 'root'");
+    forbidden(b, dag, store, "src/store/deny_relative.zig", "import of file outside module path");
+    forbidden(b, dag, headless, "src/headless/deny_vaxis.zig", "no module named 'vaxis' available within module 'root'");
+
+    const exe = b.addExecutable(.{ .name = "hanu", .root_module = app });
+    b.installArtifact(exe);
+    const run = b.addRunArtifact(exe);
+    run.addPassthruArgs();
+    b.step("run", "Run hanu").dependOn(&run.step);
+}
+
+fn layer(b: *Build, comptime root: []const u8, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *Module {
+    return b.createModule(.{ .root_source_file = b.path("src/" ++ root ++ ".zig"), .target = target, .optimize = optimize });
+}
+
+fn moduleTest(b: *Build, step: *Build.Step, m: *Module) void {
+    const unit = b.addTest(.{ .root_module = m });
+    step.dependOn(&b.addRunArtifact(unit).step);
+}
+
+// Compile a sibling root in precisely the production module's import scope, not
+// a hand-written approximation of the DAG. An added edge must break the guard.
+fn forbidden(b: *Build, step: *Build.Step, actual: *Module, path: []const u8, diagnostic: []const u8) void {
+    const fixture = b.createModule(.{ .root_source_file = b.path(path), .target = actual.resolved_target, .optimize = actual.optimize });
+    var edges = actual.import_table.iterator();
+    while (edges.next()) |edge| fixture.addImport(edge.key_ptr.*, edge.value_ptr.*);
+    const check = b.addTest(.{ .root_module = fixture });
+    check.expect_errors = .{ .contains = diagnostic };
+    step.dependOn(&check.step);
+}

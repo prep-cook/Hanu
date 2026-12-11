@@ -1,0 +1,14 @@
+.{
+    .name = .Hanu,
+    .version = "0.0.0",
+    .fingerprint = 0xede0cd43bf712766,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .vaxis = .{
+            .url = "git+https://github.com/rockorager/libvaxis.git#30c30956989939af5a919b016e56aa6f8cda26e3",
+            .hash = "vaxis-0.6.0-BWNV_O8ODQBFLRjA4D0q75pHPh63iPu_v0yhpCwsAMaM",
+            .lazy = true,
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "LICENSE" },
+}
