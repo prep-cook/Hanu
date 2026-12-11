@@ -1,0 +1,84 @@
+const std = @import("std");
+const t = std.testing;
+const m = @import("hanu_model");
+const c = @import("codec.zig");
+const seg = @import("segment.zig");
+test "one codec: hydrate authorized reasoning, full vs incremental input and exact usage" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s: c.Stream = .{ .arena = a };
+    _ = try s.feed("{\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}");
+    _ = try s.feed("{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"why\"}");
+    const turn = (try s.feed("{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs\",\"encrypted_content\":\"cipher\"},{\"type\":\"function_call\",\"call_id\":\"x\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}],\"usage\":{\"input_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":3},\"output_tokens\":2,\"total_tokens\":7}}}")).completed;
+    try t.expectEqual(@as(u64, 3), turn.model.usage.cached);
+    try t.expectEqualStrings("why", turn.model.reasoning_summary);
+    try t.expectEqualStrings("true", turn.model.tool_calls[0].args.command);
+    const history = try a.print("{{\"kind\":\"assistant\",\"opaque_ref\":\"{s}\",\"tool_calls\":[{{\"call_id\":\"x\",\"args\":{{\"command\":\"true\"}}}}]}}\n{{\"kind\":\"tool_output\",\"call_id\":\"x\",\"output\":\"ok\"}}\n", .{turn.blobs[0].hash.hex()});
+    const in: c.Input = .{ .model = "m", .history = history, .blobs = turn.blobs, .new_outputs = 1, .cache_key = "session" };
+    const full = try c.encode(a, .sse, in, null);
+    const delta = try c.encode(a, .ws, in, "r");
+    try t.expect(std.mem.find(u8, full, "cipher") != null and std.mem.find(u8, delta, "cipher") == null);
+    try t.expect(std.mem.find(u8, delta, "function_call_output") != null and std.mem.find(u8, delta, "previous_response_id") != null);
+    var missing = in;
+    missing.blobs = &.{};
+    try t.expectError(error.MissingBlob, c.encode(a, .ws, missing, null));
+}
+test "virtual clock: 128 schedules cover segmentation, classifications, full jitter and one budget" {
+    const l: seg.Link = .{ .opened_ms = 0, .last_ms = 2699999 };
+    try t.expect(!l.roll(2699999, .user) and l.roll(2700000, .user));
+    try t.expect(!l.roll(3179999, .tools) and l.roll(3180000, .tools));
+    try t.expect(l.roll(1, .prefix));
+    try t.expect((seg.Link{ .opened_ms = 0, .last_ms = 0 }).roll(480000, .user));
+    const instant = 784111777;
+    for ([_][]const u8{ "Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994" }) |d| {
+        try t.expectEqual(@as(?u32, 3000), seg.retryAfter(d, instant - 3, 30000));
+        try t.expectEqual(@as(?u32, 0), seg.retryAfter(d, instant + 1, 30000));
+    }
+    try t.expectEqual(@as(?u32, 30000), seg.retryAfter("9999999999999999999999999", 0, 30000));
+    try t.expect(seg.retryAfter("broken", 0, 30000) == null);
+    var clock: i64 = 0;
+    for (0..128) |i| {
+        var b = seg.Budget.init(.auto);
+        const p: seg.Policy = .{ .max_attempts = 4, .retry_on_midstream_drop = i % 2 == 0 };
+        for (0..3) |j| {
+            try b.issue(p);
+            const d = b.failed(p, .{ .kind = .http, .handshake = true, .status = if (j == 0) 429 else 503, .code = .auth_unavailable, .retry_after = 1500 }, false, @intCast(i));
+            try t.expect(d == .retry and d.retry >= 1500 and d.retry <= 30000);
+            clock += d.retry;
+        }
+        try t.expectEqual(c.Wire.sse, b.wire);
+        try b.issue(p);
+        try t.expect(b.failed(p, .{ .kind = .drop }, false, 0) == .stop);
+        try t.expectError(error.Exhausted, b.issue(p));
+        for ([_]u16{ 400, 401, 403, 404, 422 }) |status| {
+            var x = seg.Budget.init(.auto);
+            try x.issue(p);
+            try t.expect(x.failed(p, .{ .kind = .http, .status = status }, false, 0) == .stop);
+        }
+        var x = seg.Budget.init(.ws);
+        try x.issue(p);
+        try t.expect(x.failed(p, .{ .kind = .http, .handshake = true, .status = 426 }, false, 0) == .stop);
+        try t.expect(x.failed(p, .{ .kind = .tls }, false, 0) == .stop);
+        try t.expect(x.failed(p, .{ .kind = .canceled }, false, 0) == .canceled);
+        try t.expect(x.failed(p, .{ .kind = .drop, .partial = true }, true, 0) == .incomplete);
+        try t.expect((x.failed(p, .{ .kind = .drop, .partial = true }, false, 0) == .retry) == p.retry_on_midstream_drop);
+    }
+    try t.expect(clock >= 128 * 4500);
+}
+test "fuzz malformed Responses JSON and Retry-After" {
+    try t.fuzz({}, fuzz, .{});
+}
+fn fuzz(_: void, smith: *t.Smith) !void {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var buf: [512]u8 = undefined;
+    const v = buf[0..smith.valueRangeAtMost(u16, 0, buf.len)];
+    smith.bytes(v);
+    var stream: c.Stream = .{ .arena = a };
+    _ = stream.feed(v) catch {};
+    if (seg.retryAfter(v, smith.value(i64), 300000)) |n| try t.expect(n <= 300000);
+    const event = try std.json.Stringify.valueAlloc(a, .{ .type = "response.output_text.delta", .delta = v }, .{});
+    _ = stream.feed(event) catch {};
+}

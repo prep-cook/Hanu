@@ -5,7 +5,7 @@ const A = std.mem.Allocator;
 pub const max_bytes = 8 * 1024 * 1024;
 pub const ResolvedBlob = struct { hash: m.BlobHash, bytes: []const u8 };
 pub const WorkingSnapshot = struct { bytes: []const u8, shell: m.ShellSnapshot, closed: bool };
-const Row = struct {
+pub const Row = struct {
     kind: enum { user, assistant, tool_output, note },
     id: ?[]const u8 = null,
     tokens_est: ?u64 = null,

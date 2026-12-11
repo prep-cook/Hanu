@@ -1,0 +1,195 @@
+//! Responses JSON lives here, not in the event tree. All working memory is per attempt.
+const std = @import("std");
+const m = @import("hanu_model");
+const A = std.mem.Allocator;
+const eq = std.mem.eql;
+pub const Wire = enum { ws, sse };
+pub const Usage = struct { input_tokens: u64, output_tokens: u64, total_tokens: ?u64 = null, input_tokens_details: ?struct { cached_tokens: u64 = 0 } = null, output_tokens_details: ?struct { reasoning_tokens: u64 = 0 } = null };
+pub const Input = struct { history: []const u8 = "", blobs: []const m.context.ResolvedBlob = &.{}, messages: []const []const u8 = &.{}, new_outputs: usize = 0, instructions: []const u8 = "", model: []const u8, cache_key: ?[]const u8 = null, effort: []const u8 = "medium", store: bool = false };
+const Part = struct { type: []const u8, text: []const u8 = "" };
+const Item = struct { type: []const u8, id: ?[]const u8 = null, call_id: ?[]const u8 = null, name: ?[]const u8 = null, arguments: ?[]const u8 = null, status: ?[]const u8 = null, content: []const Part = &.{}, summary: []const Part = &.{}, encrypted_content: ?[]const u8 = null };
+const ArgSchema = .{ .type = "object", .properties = .{ .command = .{ .type = "string" }, .timeout_s = .{ .type = "integer", .minimum = 1, .maximum = 86400 }, .cwd = .{ .type = "string" } }, .required = .{"command"}, .additionalProperties = false };
+const tool = .{ .type = "function", .name = "bash", .description = "Run a shell command and return its bounded output.", .parameters = ArgSchema, .strict = false };
+fn value(a: A, v: anytype) !std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, v, .{}), .{});
+}
+fn hydrate(a: A, ref: []const u8, blobs: []const m.context.ResolvedBlob) !std.json.Value {
+    const hash = try m.BlobHash.parse(ref);
+    for (blobs) |b| if (hash.eql(b.hash)) {
+        if (!hash.eql(m.BlobHash.of(b.bytes))) return error.BlobMismatch;
+        const item = try std.json.parseFromSliceLeaky(Item, a, b.bytes, .{ .ignore_unknown_fields = true });
+        if (!eq(u8, item.type, "reasoning") or item.encrypted_content == null) return error.InvalidReasoning;
+        return std.json.parseFromSliceLeaky(std.json.Value, a, b.bytes, .{});
+    };
+    return error.MissingBlob;
+}
+pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
+    var rows: std.ArrayList(m.context.Row) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, in.history, '\n');
+    while (lines.next()) |line| try rows.append(a, try std.json.parseFromSliceLeaky(m.context.Row, a, line, .{}));
+    if (in.new_outputs > rows.items.len) return error.InvalidContinuation;
+    var items: std.ArrayList(std.json.Value) = .empty;
+    for (if (previous == null) rows.items else rows.items[rows.items.len - in.new_outputs ..]) |row| switch (row.kind) {
+        .user, .note => try items.append(a, try value(a, .{ .role = "user", .content = row.text orelse return error.InvalidRow })),
+        .assistant => {
+            if (row.opaque_ref) |ref| try items.append(a, try hydrate(a, ref, in.blobs));
+            if (row.opaque_refs) |refs| for (refs) |ref| try items.append(a, try hydrate(a, ref, in.blobs));
+            if (row.text) |text| if (text.len > 0) {
+                try items.append(a, try value(a, .{ .role = "assistant", .content = text }));
+            };
+            for (row.tool_calls orelse &.{}) |call| try items.append(a, try value(a, .{ .type = "function_call", .call_id = call.call_id, .name = call.name, .arguments = try std.json.Stringify.valueAlloc(a, call.args, .{ .emit_null_optional_fields = false }) }));
+        },
+        .tool_output => try items.append(a, try value(a, .{ .type = "function_call_output", .call_id = row.call_id orelse return error.InvalidRow, .output = row.output orelse return error.InvalidRow })),
+    };
+    for (in.messages) |msg| try items.append(a, try value(a, .{ .role = "user", .content = msg }));
+    return std.json.Stringify.valueAlloc(a, .{ .type = if (wire == .ws) @as(?[]const u8, "response.create") else null, .stream = if (wire == .sse) @as(?bool, true) else null, .model = in.model, .instructions = in.instructions, .input = items.items, .tools = .{tool}, .reasoning = .{ .effort = in.effort }, .include = .{"reasoning.encrypted_content"}, .store = in.store, .previous_response_id = previous, .prompt_cache_key = in.cache_key }, .{ .emit_null_optional_fields = false });
+}
+pub const FailureCode = enum { unknown, rate_limit_exceeded, server_error, overloaded, auth_unavailable, websocket_connection_limit_reached, previous_response_not_found };
+const Fault = struct { code: ?[]const u8 = null, type: ?[]const u8 = null };
+const Response = struct { id: ?[]const u8 = null, status: ?[]const u8 = null, output: ?[]const Item = null, usage: ?Usage = null, store: ?bool = null, @"error": ?Fault = null };
+const Packet = struct { type: []const u8, response: ?Response = null, delta: ?[]const u8 = null, item: ?Item = null, item_id: ?[]const u8 = null, output_index: ?usize = null, arguments: ?[]const u8 = null, @"error": ?Fault = null, code: ?[]const u8 = null };
+fn code(err: ?Fault, fallback: ?[]const u8) FailureCode {
+    const name = if (err) |e| e.code orelse e.type orelse "" else fallback orelse "";
+    return std.meta.stringToEnum(FailureCode, name) orelse .unknown;
+}
+pub fn httpError(a: A, body: []const u8) FailureCode {
+    const e = std.json.parseFromSliceLeaky(struct { @"error": ?Fault = null, code: ?[]const u8 = null }, a, body, .{ .ignore_unknown_fields = true }) catch return .unknown;
+    return code(e.@"error", e.code);
+}
+pub const Complete = struct { model: m.ModelTurn, blobs: []const m.context.ResolvedBlob, usage: Usage };
+pub const Notice = union(enum) { text: []const u8, reasoning: []const u8, ready: m.Call };
+pub const Update = union(enum) { none, notice: Notice, completed: Complete, incomplete, failed: FailureCode };
+const Slot = struct { index: usize, item: Item, args: std.ArrayList(u8) = .empty, done: bool = false };
+fn asCall(a: A, item: Item, args: []const u8) !m.Call {
+    const id = item.call_id orelse return error.InvalidCall;
+    if (id.len == 0 or id.len > 256 or !eq(u8, item.name orelse "", "bash")) return error.InvalidCall;
+    const command = try std.json.parseFromSliceLeaky(m.CommandSpec, a, args, .{});
+    if (command.timeout_s == 0 or command.timeout_s > 86400 or std.mem.findScalar(u8, command.command, 0) != null) return error.InvalidArguments;
+    if (command.cwd) |p| if (p.len == 0 or std.mem.findScalar(u8, p, 0) != null) return error.InvalidArguments;
+    return .{ .call_id = id, .args = command };
+}
+pub const Stream = struct {
+    arena: A,
+    store: bool = false,
+    id: ?[]const u8 = null,
+    seen: bool = false,
+    finished: bool = false,
+    bytes: usize = 0,
+    slots: std.ArrayList(Slot) = .empty,
+    text: std.ArrayList(u8) = .empty,
+    reasoning: std.ArrayList(u8) = .empty,
+    pub fn partial(s: *const Stream) m.ModelTurn {
+        return .{ .assistant_text = s.text.items, .reasoning_summary = s.reasoning.items, .status = .incomplete };
+    }
+    fn slot(s: *Stream, i: usize) ?*Slot {
+        for (s.slots.items) |*v| if (v.index == i) return v;
+        return null;
+    }
+    fn sameItem(x: Item, y: Item) bool {
+        return eq(u8, x.type, y.type) and (x.id == null or y.id == null or eq(u8, x.id.?, y.id.?)) and (x.call_id == null or y.call_id == null or eq(u8, x.call_id.?, y.call_id.?)) and (x.name == null or y.name == null or eq(u8, x.name.?, y.name.?));
+    }
+    fn finish(s: *Stream, r: Response) !Complete {
+        if (!eq(u8, r.status orelse "", "completed") or (!s.store and r.store == true)) return error.UnexpectedResponse;
+        const u = r.usage orelse return error.MissingUsage;
+        const total = try std.math.add(u64, u.input_tokens, u.output_tokens);
+        const cached = if (u.input_tokens_details) |d| d.cached_tokens else 0;
+        if (cached > u.input_tokens or (u.output_tokens_details != null and u.output_tokens_details.?.reasoning_tokens > u.output_tokens) or (u.total_tokens != null and u.total_tokens.? != total)) return error.InvalidUsage;
+        var calls: std.ArrayList(m.Call) = .empty;
+        var blobs: std.ArrayList(m.context.ResolvedBlob) = .empty;
+        var txt: std.ArrayList(u8) = .empty;
+        var summary: std.ArrayList(u8) = .empty;
+        const n = if (r.output) |out| out.len else s.slots.items.len;
+        for (s.slots.items) |v| if (v.index >= n) return error.InvalidItemIndex;
+        if (n > 1024) return error.StreamLimit;
+        for (0..n) |i| {
+            const staged = s.slot(i);
+            const item = if (r.output) |out| out[i] else if (staged) |v| if (v.done) v.item else return error.UnfinishedItem else return error.MissingItem;
+            if (staged) |v| {
+                if (!sameItem(v.item, item)) return error.ItemMismatch;
+                if (v.done and v.item.arguments != null and !eq(u8, v.item.arguments.?, item.arguments orelse "")) return error.ArgumentMismatch;
+            }
+            if (item.status) |status| if (!eq(u8, status, "completed")) return error.UnfinishedItem;
+            if (eq(u8, item.type, "function_call")) {
+                const call = try asCall(s.arena, item, item.arguments orelse return error.InvalidArguments);
+                for (calls.items) |old| if (eq(u8, old.call_id, call.call_id)) return error.DuplicateCall;
+                try calls.append(s.arena, call);
+            } else if (eq(u8, item.type, "message")) {
+                for (item.content) |part| if (eq(u8, part.type, "output_text")) {
+                    try txt.appendSlice(s.arena, part.text);
+                };
+            } else if (eq(u8, item.type, "reasoning")) {
+                for (item.summary) |part| try summary.appendSlice(s.arena, part.text);
+                if (item.encrypted_content != null) {
+                    const raw = try std.json.Stringify.valueAlloc(s.arena, .{ .type = "reasoning", .id = item.id, .summary = item.summary, .encrypted_content = item.encrypted_content }, .{ .emit_null_optional_fields = false });
+                    try blobs.append(s.arena, .{ .hash = m.BlobHash.of(raw), .bytes = raw });
+                }
+            } else return error.UnknownOutputItem;
+        }
+        const hashes = try s.arena.alloc(m.BlobHash, blobs.items.len);
+        for (hashes, blobs.items) |*h, b| h.* = b.hash;
+        return .{ .model = .{ .assistant_text = if (txt.items.len != 0) txt.items else s.text.items, .reasoning_summary = if (summary.items.len != 0) summary.items else s.reasoning.items, .tool_calls = calls.items, .opaque_blobs = hashes, .usage = .{ .input = u.input_tokens, .cached = cached, .output = u.output_tokens, .context = total } }, .blobs = blobs.items, .usage = u };
+    }
+    pub fn feed(s: *Stream, raw: []const u8) !Update {
+        if (s.finished or raw.len > 1024 * 1024 or s.bytes + raw.len > 16 * 1024 * 1024) return error.StreamLimit;
+        s.bytes += raw.len;
+        const p = try std.json.parseFromSliceLeaky(Packet, s.arena, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        if (p.response) |r| if (r.id) |id| {
+            if (s.id) |old| if (!eq(u8, old, id)) return error.ResponseMismatch;
+            s.id = id;
+        };
+        if (eq(u8, p.type, "response.completed")) {
+            s.finished = true;
+            return .{ .completed = try s.finish(p.response orelse return error.MissingResponse) };
+        }
+        if (eq(u8, p.type, "response.incomplete")) {
+            s.finished = true;
+            return .incomplete;
+        }
+        if (eq(u8, p.type, "response.failed") or eq(u8, p.type, "error")) {
+            s.finished = true;
+            return .{ .failed = code(if (p.@"error" != null) p.@"error" else if (p.response) |r| r.@"error" else null, p.code) };
+        }
+        const reasoning = eq(u8, p.type, "response.reasoning_summary_text.delta");
+        if (reasoning or eq(u8, p.type, "response.output_text.delta")) {
+            const delta = p.delta orelse return error.MissingDelta;
+            s.seen = true;
+            try (if (reasoning) &s.reasoning else &s.text).appendSlice(s.arena, delta);
+            return .{ .notice = if (reasoning) .{ .reasoning = delta } else .{ .text = delta } };
+        }
+        const added = eq(u8, p.type, "response.output_item.added");
+        const done = eq(u8, p.type, "response.output_item.done");
+        if (added or done) {
+            s.seen = true;
+            const i = p.output_index orelse return error.MissingIndex;
+            if (i >= 1024) return error.StreamLimit;
+            const item = p.item orelse return error.MissingItem;
+            const v = s.slot(i) orelse v: {
+                try s.slots.append(s.arena, .{ .index = i, .item = item });
+                break :v &s.slots.items[s.slots.items.len - 1];
+            };
+            if (v.done or !sameItem(v.item, item)) return error.ItemMismatch;
+            v.item = item;
+            v.done = done;
+            if (done and eq(u8, item.type, "function_call")) {
+                const args = item.arguments orelse return error.InvalidArguments;
+                if (v.args.items.len != 0 and !eq(u8, args, v.args.items)) return error.ArgumentMismatch;
+                return .{ .notice = .{ .ready = try asCall(s.arena, item, args) } };
+            }
+            return .none;
+        }
+        const args_done = eq(u8, p.type, "response.function_call_arguments.done");
+        if (args_done or eq(u8, p.type, "response.function_call_arguments.delta")) {
+            s.seen = true;
+            const v = s.slot(p.output_index orelse return error.MissingIndex) orelse return error.MissingItem;
+            if (v.done or !eq(u8, v.item.type, "function_call")) return error.ItemMismatch;
+            if (p.item_id) |id| if (!eq(u8, v.item.id orelse "", id)) return error.ItemMismatch;
+            if (args_done) {
+                const args = p.arguments orelse return error.InvalidArguments;
+                if (v.args.items.len != 0 and !eq(u8, args, v.args.items)) return error.ArgumentMismatch;
+                return .{ .notice = .{ .ready = try asCall(s.arena, v.item, args) } };
+            }
+            try v.args.appendSlice(s.arena, p.delta orelse return error.MissingDelta);
+        }
+        return .none; // created/in_progress and forward-compatible informational events
+    }
+};
