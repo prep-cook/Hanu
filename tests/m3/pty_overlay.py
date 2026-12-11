@@ -1,0 +1,23 @@
+"""Byte oracle: Tab completion, wheel input, bounded archive and resumed OSC cwd."""
+import os, pathlib, socket, sys
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
+from fixture import Lab, Terminal, answer, complete, locate, project, setup, tool, users
+
+
+def main():
+    setup();(project/'bounded').mkdir()
+    cmd="""cd bounded && python3 -c 'import sys; w=sys.stdout.buffer.write; w(b"\\x1b]2;UNTRUSTED-CAPTION\\x07"); [w(("line-%05d " % i + "b"*48 + "\\n").encode()) for i in range(10000)]; w(b"BEYOND-THE-CAP\\n")'"""
+    def reply(b,i,c):return [complete(str(i),tool('big',cmd) if i==1 else answer('finished'))],False
+    with Lab('bound',reply) as lab:
+        with Terminal('bounded') as term:
+            term.submit('BIG');sd=locate();log=next((sd/'artifacts').glob('*.log'));assert log.stat().st_size>512*1024
+            def key(data,marker):
+                at=len(term.raw);os.write(term.fd,data);term.until(at,[marker]);return bytes(term.raw[at:])
+            page=len(term.raw);key(b'/pag\t\r',b'512 KiB');assert b'truncated' in term.raw[page:];assert b'UNTRUSTED-CAPTION' not in term.raw[page:] and b'\x1b]2;UNTRUSTED-CAPTION' not in term.raw
+            tick=b'\x1b[?2026l';key(b'\x1b[<65;3;4M',tick);key(b'\x1b[<64;3;4M',tick);key(b'\x1b[F',tick);key(b'\x1b[H',tick);assert b'BEYOND-THE-CAP' not in term.raw[page:];key(b'q',b'Hanu')
+            key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'(read only)');key(b'q',b'Hanu');assert len(lab.wires)==2
+        with Terminal('raw-resumed',['--resume',sd.name]) as term:
+            cwd=str(project/'bounded').encode();assert b'\x1b]7;file://'+socket.gethostname().encode()+cwd+b'\x1b\\' in term.raw and b'\x1b]2;'+cwd+b'\x1b\\' in term.raw
+        print('real PTY: Tab opened three modals; bounded 512 KiB, both wheel directions, Home/End, Esc/q and resumed OSC 7/2; no extra creates',flush=True)
+
+if __name__=='__main__':main()

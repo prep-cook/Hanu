@@ -12,6 +12,7 @@ pub fn build(b: *Build) void {
     const model = layer(b, "model/types", target, optimize);
     const store = layer(b, "store/session", target, optimize);
     const provider = layer(b, "provider/probe", target, optimize);
+    fuzz(b, "fuzz-lineage", store, "fuzz multi-branch rewind");
     const exec = layer(b, "exec/bash", target, optimize);
     const runtime = layer(b, "runtime/engine", target, optimize);
     const proto = layer(b, "term_proto/root", target, optimize);
@@ -43,6 +44,7 @@ pub fn build(b: *Build) void {
             tui.addImport("term_proto", proto);
             app.addImport("tui", tui);
             moduleTest(b, tests, tui);
+            fuzz(b, "fuzz-overlay", tui, "fuzz overlay navigation");
         }
     }
 
@@ -88,4 +90,9 @@ fn forbidden(b: *Build, step: *Build.Step, actual: *Module, path: []const u8, di
     const check = b.addTest(.{ .root_module = fixture });
     check.expect_errors = .{ .contains = diagnostic };
     step.dependOn(&check.step);
+}
+
+fn fuzz(b: *Build, name: []const u8, mod: *Module, filter: []const u8) void {
+    const unit = b.addTest(.{ .root_module = mod, .filters = &.{filter} });
+    b.step(name, filter).dependOn(&b.addRunArtifact(unit).step);
 }

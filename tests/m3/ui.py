@@ -1,0 +1,70 @@
+"""A single disposable hc server exercises the real vaxis alternate-screen frontend."""
+import json, os, pathlib, subprocess, sys, threading, time
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
+from fixture import Lab, P, answer, complete, dump, locate, outputs, project, records, setup, tool, users, wait
+
+
+def main():
+    setup();trace=(records/'hc.jsonl').open('w',buffering=1);ui='m3-ui';pid=None;started=threading.Event();release=threading.Event()
+    def hc(*args):
+        cp=subprocess.run(['/tmp/bin/hc',*args],stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=30)
+        trace.write(json.dumps({'args':args,'stdout':cp.stdout,'stderr':cp.stderr,'rc':cp.returncode},ensure_ascii=False)+'\n');assert cp.returncode==0,(args,cp.stdout[-900:],cp.stderr);return json.loads(cp.stdout) if cp.stdout.lstrip().startswith(('{','[')) else cp.stdout
+    def screen():return hc('read','--json','--lines','0',ui)['text']
+    def find(s):return wait(lambda:(lambda text:text if s in text else None)(screen()),s)
+    def status(s):return wait(lambda:(lambda o:o if (o.get('status') or {}).get('state')==s else None)(hc('get','--json',ui)),s)
+    def send(s):hc('send',ui,s)
+    def keys(*k):hc('keys',ui,*k)
+    def launch(*args):
+        o=hc('run','--bg','--no-parent','--no-notify','--name',ui,'--cwd',str(project),'hanu',*args);assert o['state']=='live';status('idle')
+    def exit_ui():
+        keys('ctrl+c','ctrl+c');o=wait(lambda:(lambda o:o if o['state']=='finished' else None)(hc('get','--json',ui)),'finished');assert o['exit_code']==0
+    card=r'''cd known && export BASE_M3=old
+printf '%s\n' '{"kind":"note","text":"summary before card"}' > "$HANU_CONTEXT_FILE"
+printf '\033[31mPAGER-BEGIN\033[0m\n'
+for ((i=0;i<1600;i++)); do printf 'row-%04d public archive, not just the folded head or tail 1234567890\n' "$i"; done
+printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
+    (project/'known').mkdir(); cipher={'type':'reasoning','id':'rs','encrypted_content':'synthetic-opaque','summary':[]}
+    def reply(b,i,c):
+        if b['input'][-1].get('role')!='user':items=[answer('BASE-ANSWER' if outputs(b)[-1]['call_id']=='card' else 'CHECKED')]
+        else:
+            u=users(b)[-1]
+            if u=='BASECARD':items=[cipher,tool('card',card)]
+            elif u=='OTHER':items=[answer('FORK-ANSWER')]
+            elif u=='CHECK':items=[tool('check',r'''printf '%s:%s\n' "$PWD" "$BASE_M3" > /tmp/project/checked''')]
+            elif u=='HOLD':
+                def stream():
+                    yield {'type':'response.output_text.delta','delta':'stream in flight'};started.set();release.wait(15);yield complete('discarded',answer('LATE-UNWANTED'))
+                return stream(),False
+            else:raise AssertionError(u)
+        return [complete('r'+str(i),*items)],False
+    with Lab('ui',reply) as lab:
+        try:
+            start=hc('server','start');pid=start['pid'];assert pid>1 and start['live']==0 and start['finished']==0 and os.path.samefile(f'/proc/{pid}/exe','/tmp/bin/herdr-core')
+            assert P('/tmp/run/herdr-core/default.sock').is_socket() and not hc('ls','--all')['terminals'];print('exclusive disposable hc',start,flush=True)
+            launch();sd=locate();meta=lambda:json.loads((sd/'meta.json').read_text());send('/help');helptext=find('/rewind [ID]');assert '/pager' in helptext and '/segment' in helptext
+            send('BASECARD');status('done');m1,c1,h1=lab.snapshot(sd,'base');assert m1['cwd']==str(project/'known') and m1['context_edits']==1 and m1['usage']['turn']==2
+            log=next((sd/'artifacts').glob('*.log'));assert log.stat().st_size>49152
+            keys('ctrl+p');assert 'artifacts/' in find('PAGER-BEGIN');keys('end');find('PAGER-END');keys('home');find('PAGER-BEGIN')
+            keys(*(['pagedown']*12));mid=screen();assert 'PAGER-BEGIN' not in mid and 'PAGER-END' not in mid and 'row-' in mid;keys('pageup');keys('q');find('Ctrl+P pager');assert 'Bash log pager' not in screen()
+            send('/context');txt=find('Context ·');assert '8 MiB' in txt and '1 opaque blobs' in txt and '1 context edits' in txt and 'env_delta' in txt and 'summary before card' in txt;keys('end');keys('home');keys('esc');find('BASE-ANSWER')
+            journal=sd/'session.jsonl';size=journal.stat().st_size;send('/branch feature');find('(feature)');assert journal.stat().st_size==size;send('OTHER');status('done');m2,_,_=lab.snapshot(sd,'feature');assert m1['head']!=m2['head'];send('/branch stash');find('(stash)');size=journal.stat().st_size
+            send('/rewind');txt=find('committed boundary tree');compact=' '.join(txt.split());assert all(s in compact for s in ['working/context.jsonl','ShellSnapshot','WS chain ONLY','Workspace files and Git are NOT reverted','[feature]','[*stash]']),compact
+            keys('pageup','pagedown','up','enter');txt=find('(stash)');assert 'FORK-ANSWER' not in txt and 'turn 2' in txt and 'BASE-ANSWER' in txt;mr,cr,_=lab.snapshot(sd,'selected');assert mr['head']==m1['head'] and cr==c1 and mr['usage']==m1['usage'] and journal.stat().st_size==size
+            expected={'main':m1['head'],'feature':m2['head'],'stash':m1['head']};assert {x['name']:x['head'] for x in mr['branches']}==expected
+            wait(lambda:hc('get','--json',ui).get('foreground',{}).get('cwd')==m1['cwd'],'foreground cwd sample');print('picker selected committed ancestor; restored viewport + telemetry; branch table:',expected,flush=True)
+            # Esc in a modal during a real partial stream must NOT cancel that stream.
+            send('HOLD');assert started.wait(4);status('working');send('/context');find('8 MiB');keys('esc');find('stream in flight');status('working');send('/rewind');find('committed boundary tree');keys('q');status('working');send('/segment');status('idle');release.set();assert meta()['head']==m1['head'] and 'LATE-UNWANTED' not in screen()
+            exit_ui();ui='m3-restored';launch('--resume',sd.name);txt=find('(stash)');assert 'BASE-ANSWER' in txt and 'FORK-ANSWER' not in txt and 'turn 2' in txt
+            wait(lambda:hc('get','--json',ui).get('foreground',{}).get('cwd')==m1['cwd'],'foreground cwd sample');send('/pager');find('PAGER-BEGIN');keys('esc');send('/branch feature');find('FORK-ANSWER');before=meta()['epoch'];send('/segment');wait(lambda:meta()['epoch']!=before,'segment reset');status('idle');send('CHECK');status('done');assert (project/'checked').read_text().strip()==m1['cwd']+':old';assert users(lab.wires[-2][1])==['summary before card','BASECARD','OTHER','CHECK'] and 'previous_response_id' not in lab.wires[-2][1]
+            send('/clear');status('idle');find('Ask a question.');mc,cc,hcrows=lab.snapshot(sd,'cleared');assert mc['head']=='root' and cc=='' and len(hcrows)==1 and mc['cwd']==str(project) and mc['usage']['turn']==0;exit_ui()
+            print(f'hc: help, spill {log.stat().st_size} bytes, page/home/end, context, modal Esc/q while working, branch/segment/clear and TUI restart passed',flush=True)
+        finally:
+            release.set()
+            if pid is not None:
+                assert hc('server','status')['pid']==pid and os.path.samefile(f'/proc/{pid}/exe','/tmp/bin/herdr-core')
+                for t in hc('ls','--all')['terminals']:
+                    assert t['name'] in ('m3-ui','m3-restored')
+                    if t['state']=='live':hc('kill',t['address'])
+                assert hc('server','stop')['stopped'];print('ONLY disposable server stopped',pid,flush=True)
+
+if __name__=='__main__':main()
