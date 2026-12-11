@@ -91,10 +91,29 @@ pub const NodeKind = union(enum) {
 pub const EventNode = struct { id: NodeId, parent_id: ?NodeId, kind: NodeKind, ts_ms: i64 = 0 };
 pub const EventTree = struct {
     nodes: []const EventNode,
+    pending: []const EventNode = &.{}, // read-only candidate suffix; never published by a projection
+    pub const Walk = struct {
+        tree: EventTree,
+        id: ?NodeId,
+        pub fn next(w: *Walk) !?*const EventNode {
+            const n = try w.tree.get(w.id orelse return null);
+            w.id = n.parent_id;
+            return n;
+        }
+    };
+    pub fn ancestors(tree: EventTree, head: NodeId) Walk {
+        return .{ .tree = tree, .id = head };
+    }
+    pub fn lineage(tree: EventTree, arena: std.mem.Allocator, head: NodeId) ![]const *const EventNode {
+        var path: std.ArrayList(*const EventNode) = .empty;
+        var walk = tree.ancestors(head);
+        while (try walk.next()) |n| try path.append(arena, n);
+        std.mem.reverse(*const EventNode, path.items);
+        return path.items;
+    }
     pub fn get(tree: EventTree, id: NodeId) !*const EventNode {
         const i = @backingInt(id);
-        if (i >= tree.nodes.len) return error.InvalidNode;
-        const n = &tree.nodes[@intCast(i)];
+        const n = if (i < tree.nodes.len) &tree.nodes[i] else if (i - tree.nodes.len < tree.pending.len) &tree.pending[i - tree.nodes.len] else return error.InvalidNode;
         if (n.id != id or (i == 0) != (n.kind == .session_init) or (i == 0) != (n.parent_id == null)) return error.InvalidNode;
         if (n.parent_id) |p| if (@backingInt(p) >= i) return error.InvalidParent;
         return n;

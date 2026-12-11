@@ -26,7 +26,7 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
     {
         var s = try Store.create(t.allocator, t.io, root, .{ .initial_shell = .{ .cwd = start }, .base_env_hash = base_hash, .model = "offline", .prompt_hash = m.BlobHash.of("prompt") });
         defer s.close();
-        const guard = try s.begin();
+        const guard = try s.begin(a);
         var spill = Io.Writer.fixed(&.{});
         const spec: m.CommandSpec = .{ .command =
             \\cd sub && source .venv/bin/activate && unset DROP || exit 1
@@ -44,7 +44,7 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
         defer s.close();
         const pre = try s.snapshot(a);
         try t.expect(std.mem.endsWith(u8, pre.shell.cwd, "/sub"));
-        const g = try s.begin();
+        const g = try s.begin(a);
         const spec: m.CommandSpec = .{ .command =
             \\[[ ! -v DROP && $VIRTUAL_ENV == "$PWD/.venv" && $PATH == "$VIRTUAL_ENV/bin:"* && $(<"$HANU_CONTEXT_FILE") == *'known baseline'* ]] || exit 3
             \\printf 'broken draft' > "$HANU_CONTEXT_FILE"
@@ -77,6 +77,6 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
     var resumed = try Store.recover(t.allocator, t.io, root, base_hash);
     defer resumed.close();
     try t.expectEqual(@as(usize, 0), resumed.meta.intents.len);
-    const g = try resumed.begin();
+    const g = try resumed.begin(a);
     try t.expectError(error.CallAlreadyExecuted, resumed.markIntent(g, "two"));
 }

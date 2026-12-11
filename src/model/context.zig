@@ -4,7 +4,7 @@ const m = @import("types.zig");
 const A = std.mem.Allocator;
 pub const max_bytes = 8 * 1024 * 1024;
 pub const ResolvedBlob = struct { hash: m.BlobHash, bytes: []const u8 };
-pub const WorkingSnapshot = struct { bytes: []const u8, shell: m.ShellSnapshot, closed: bool };
+pub const WorkingSnapshot = struct { bytes: []const u8, shell: m.ShellSnapshot, closed: bool, allowed: []const m.BlobHash };
 pub const Row = struct {
     kind: enum { user, assistant, tool_output, note },
     id: ?[]const u8 = null,
@@ -16,6 +16,9 @@ pub const Row = struct {
     call_id: ?[]const u8 = null,
     output: ?[]const u8 = null,
     meter: ?[]const u8 = null,
+    pub fn refs(row: *const Row) []const []const u8 {
+        return if (row.opaque_ref) |*ref| @as(*const [1][]const u8, ref) else row.opaque_refs orelse &.{};
+    }
 };
 fn authorize(ref: []const u8, allowed: []const m.BlobHash) !void {
     const h = m.BlobHash.parse(ref) catch return error.InvalidOpaqueRef;
@@ -51,14 +54,14 @@ pub fn validateForTurn(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, r
                 if (row.kind == .user) user_open = true;
             },
             .assistant => {
+                if (row.opaque_ref != null and row.opaque_refs != null) return error.InvalidRow;
                 pending = row.tool_calls orelse &.{};
                 if (row.text == null and pending.len == 0 and row.opaque_ref == null and row.opaque_refs == null) return error.InvalidRow;
                 for (pending) |call| {
                     if (call.call_id.len == 0 or !std.mem.eql(u8, call.name, "bash") or call.args.timeout_s == 0 or call.args.timeout_s > 86400) return error.InvalidCall;
                     if ((try seen.getOrPut(call.call_id)).found_existing) return error.DuplicateCall;
                 }
-                if (row.opaque_ref) |ref| try authorize(ref, allowed);
-                if (row.opaque_refs) |refs| for (refs) |ref| try authorize(ref, allowed);
+                for (row.refs()) |ref| try authorize(ref, allowed);
                 user_open = false;
             },
             .tool_output => {
@@ -89,20 +92,13 @@ pub fn materialize(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const Re
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    var path: std.ArrayList(*const m.EventNode) = .empty;
-    var cursor: ?m.NodeId = head;
-    while (cursor) |id| {
-        const n = try tree.get(id);
-        try path.append(tmp, n);
-        cursor = n.parent_id;
-    }
-    std.mem.reverse(*const m.EventNode, path.items);
+    const path = try tree.lineage(tmp, head);
     var allowed: std.ArrayList(m.BlobHash) = .empty;
     var start: usize = 0;
-    var shell = path.items[0].kind.session_init.initial_shell;
+    var shell = path[0].kind.session_init.initial_shell;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
-    for (path.items, 0..) |n, i| if (n.kind == .context_edit) {
+    for (path, 0..) |n, i| if (n.kind == .context_edit) {
         start = i;
     };
     var committed: usize = 0;
@@ -111,7 +107,7 @@ pub fn materialize(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const Re
     var closed = true;
     // Check/advance shell and turn boundaries for the whole lineage, but serialize
     // only the suffix following the last edit. Later blobs cannot authorize an earlier edit.
-    for (path.items[1..], 1..) |n, i| switch (n.kind) {
+    for (path[1..], 1..) |n, i| switch (n.kind) {
         .session_init => unreachable,
         .context_edit => |edit| {
             if (!closed) return error.InvalidEditBase;
@@ -166,5 +162,7 @@ pub fn materialize(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const Re
     };
     out.shrinkRetainingCapacity(committed);
     try validateWorkingContext(tmp, out.items, allowed.items);
-    return .{ .bytes = try out.toOwnedSlice(a), .shell = shell, .closed = closed };
+    const refs = try a.dupe(m.BlobHash, allowed.items);
+    errdefer a.free(refs);
+    return .{ .bytes = try out.toOwnedSlice(a), .shell = shell, .closed = closed, .allowed = refs };
 }

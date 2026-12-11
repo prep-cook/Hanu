@@ -56,7 +56,6 @@ steering: [16][]const u8 = undefined,
 steered: usize = 0,
 retry_buf: [160]u8 = undefined,
 provider_error: ?[]const u8 = null,
-status: m.ProgramStatus = .idle,
 meter: m.MeterSnapshot = .{},
 pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd: []const u8, opts: Options, resuming: bool, observer: Observer) !Runtime {
     const hash = try exec.snapshot.fingerprint(a, base);
@@ -86,7 +85,6 @@ fn dropSteering(r: *Runtime) void {
     r.steered = 0;
 }
 fn set(r: *Runtime, status: m.ProgramStatus) !void {
-    r.status = status;
     try r.session.setStatus(status);
     try r.report(.{ .status = status });
 }
@@ -118,7 +116,7 @@ fn command(r: *Runtime, c: Command) !void {
                 else => r.session.meta.head,
             };
             const branch = if (c == .branch) c.branch.name else r.session.meta.branch;
-            if (!r.session.boundary(id)) return r.report(.{ .diagnostic = "Not a committed boundary node" });
+            if (!r.session.boundary(id)) return error.NotCommittedBoundary;
             const copy = try r.gpa.dupe(u8, branch);
             if (r.target) |old| r.gpa.free(old.branch);
             r.target = .{ .head = id, .branch = copy };
@@ -136,10 +134,10 @@ fn takeTarget(r: *Runtime) ?Target {
 /// The owner has already advanced the epoch, fenced sends and joined the old task.
 fn reconcileTo(r: *Runtime, target: Target, joined: ?Store.Joined) !void {
     try r.session.selectHead(target.branch, target.head, joined);
-    try r.report(.{ .cwd = r.session.meta.cwd });
     r.link.reset();
     r.dropSteering();
     r.meter = r.session.meta.usage;
+    try r.report(.{ .cwd = r.session.meta.cwd });
     try r.report(.{ .meter = r.meter });
     try r.report(.{ .steering_count = 0 });
     try r.report(.{ .reconciled = .{ .branch = r.session.meta.branch, .head = r.session.meta.head } });
@@ -174,6 +172,7 @@ const ExecJob = struct {
     shell: m.ShellSnapshot,
     call: m.Call,
     opts: exec.Options,
+    authorized: Io.Event = .unset,
     out: anyerror!m.ToolExec = error.NotStarted,
     fn preview(ptr: *anyopaque, parts: [2][]const u8, total: u64) void {
         const j: *ExecJob = @ptrCast(@alignCast(ptr));
@@ -181,8 +180,9 @@ const ExecJob = struct {
         r.queue.output(r.io, r.gpa, j.pub_.key, j.call.call_id, parts, total);
     }
     fn run(j: *ExecJob) void {
-        defer j.pub_.end(.exec);
         const r = j.pub_.rt;
+        j.authorized.wait(r.io) catch return;
+        defer j.pub_.end(.exec);
         if (r.observer.receive != null) j.opts.preview = .{ .ptr = j, .update = ExecJob.preview };
         j.out = exec.run(j.a, r.io, r.base, j.shell, j.call.args, j.opts);
     }
@@ -201,7 +201,10 @@ fn wait(r: *Runtime, a: A, batch: *Batch, key: Mail.Key, k: Mail.Kind, f: *Io.Fu
         defer ev.release(r.gpa);
         switch (ev.data) {
             .command => |cmd| {
-                try r.command(cmd);
+                r.command(cmd) catch |err| switch (err) {
+                    error.NotCommittedBoundary => try r.report(.{ .diagnostic = @errorName(err) }),
+                    else => return err,
+                };
                 if (r.target != null and k != .exec) f.cancel(r.io);
                 if (k == .timer and !r.link.opts.policy.enabled) {
                     r.fence.invalidate();
@@ -251,10 +254,15 @@ fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, phase: enum { parameter
         const dest = try r.session.dir.realPathFileAlloc(r.io, artifact, a);
         const env = [_]m.EnvEntry{.{ .key = "HANU_CONTEXT_FILE", .value = draft }};
         var job: ExecJob = .{ .pub_ = .{ .rt = r, .key = key }, .a = a, .shell = b.shell, .call = call, .opts = .{ .scratch = r.session.dir, .host_env = &env, .spill = &w.interface, .spill_path = dest, .call_id = call.call_id, .cancel = &r.stop } };
-        try r.session.markIntent(b.guard, call.call_id);
+        errdefer if (!job.authorized.isSet()) r.session.dir.deleteFile(r.io, artifact) catch {};
         try r.report(.{ .tool_call = call });
         try r.report(.{ .tool_started = call.call_id });
         var f = try r.io.concurrent(ExecJob.run, .{&job});
+        r.session.markIntent(b.guard, call.call_id) catch |err| {
+            f.cancel(r.io);
+            return err;
+        };
+        job.authorized.set(r.io);
         _ = try r.wait(a, b, key, .exec, &f);
         var result = job.out catch |err| switch (err) {
             error.FileNotFound, error.NotDir, error.InvalidCommand, error.NoExecutable, error.PermissionDenied, error.AccessDenied, error.Canceled => m.ToolExec{ .call_id = call.call_id, .command = call.args.command, .cancelled = err == error.Canceled, .head_tail_output = @errorName(err) },
@@ -272,18 +280,13 @@ fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, phase: enum { parameter
         if (key.epoch == r.epoch) try r.report(.{ .tool_finished = call.call_id });
     }
 }
-fn blobs(r: *Runtime, a: A, bytes: []const u8) ![]const m.context.ResolvedBlob {
+fn blobs(r: *Runtime, a: A, rows: []const m.context.Row) ![]const m.context.ResolvedBlob {
     var out: std.ArrayList(m.context.ResolvedBlob) = .empty;
     var seen = std.AutoHashMap([32]u8, void).init(a);
-    var it = std.mem.tokenizeScalar(u8, bytes, '\n');
-    while (it.next()) |line| {
-        const row = try std.json.parseFromSliceLeaky(m.context.Row, a, line, .{});
-        const refs = if (row.opaque_ref) |ref| @as([]const []const u8, &.{ref}) else row.opaque_refs orelse &.{};
-        for (refs) |ref| {
-            const h = try m.BlobHash.parse(ref);
-            if (!(try seen.getOrPut(h.digest)).found_existing) try out.append(a, .{ .hash = h, .bytes = try r.session.getBlob(a, h) });
-        }
-    }
+    for (rows) |row| for (row.refs()) |ref| {
+        const h = try m.BlobHash.parse(ref);
+        if (!(try seen.getOrPut(h.digest)).found_existing) try out.append(a, .{ .hash = h, .bytes = try r.session.getBlob(a, h) });
+    };
     return out.items;
 }
 fn retryStatus(r: *Runtime, attempt: u8, max: u8, ms: u32, f: provider.segment.Failure) !void {
@@ -306,8 +309,8 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
         var ar = std.heap.ArenaAllocator.init(r.gpa);
         defer ar.deinit();
         const a = ar.allocator();
-        const snap = try r.session.snapshot(a);
-        const g = try r.session.begin();
+        const g = try r.session.begin(a);
+        const snap = g.snapshot;
         var batch: Batch = .{ .guard = g, .shell = snap.shell, .meter = r.meter };
         var nodes: std.ArrayList(m.NodeKind) = .empty;
         var msgs: std.ArrayList([]const u8) = .empty;
@@ -324,8 +327,8 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
         r.dropSteering();
         try r.report(.{ .steering_count = 0 });
         for (msgs.items) |msg| try r.report(.{ .user = msg });
-        const input: provider.codec.Input = .{ .history = snap.bytes, .blobs = try r.blobs(a, snap.bytes), .messages = msgs.items, .new_outputs = new_outputs, .model = r.opts.model, .effort = r.opts.reasoning_effort, .store = r.opts.store, .instructions = try m.prompt.build(a, snap.shell.cwd, "Linux", "bash", r.opts.skills) };
-        var budget = r.link.budget(msgs.items.len != 0);
+        const instructions = try m.prompt.build(a, snap.shell.cwd, "Linux", "bash", r.opts.skills);
+        var budget = try r.link.budget(msgs.items.len != 0, r.opts.model);
         var ticket = r.fence.issue();
 
         while (true) {
@@ -336,7 +339,10 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
             var attempt_ar = std.heap.ArenaAllocator.init(r.gpa);
             defer attempt_ar.deinit();
             const key: Mail.Key = .{ .epoch = r.epoch, .attempt = ticket.generation };
-            var job: ModelJob = .{ .pub_ = .{ .rt = r, .key = key }, .a = attempt_ar.allocator(), .budget = budget, .t = ticket, .input = input };
+            const tmp = attempt_ar.allocator();
+            const full = r.link.prefix(budget) == null;
+            const rows = try provider.codec.rows(tmp, snap.bytes, if (full) null else new_outputs);
+            var job: ModelJob = .{ .pub_ = .{ .rt = r, .key = key }, .a = tmp, .budget = budget, .t = ticket, .input = .{ .instructions = instructions, .history = rows, .blobs = if (full) try r.blobs(tmp, rows) else &.{}, .messages = msgs.items, .model = r.opts.model, .effort = r.opts.reasoning_effort, .store = r.opts.store } };
             var f = try r.io.concurrent(ModelJob.run, .{&job});
             _ = try r.wait(a, &batch, key, .model, &f);
             if (r.target != null) return error.Canceled;
@@ -377,7 +383,10 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
                     batch.meter.include(recorded.usage);
                     if (recorded.reasoning_summary.len != 0) try r.report(.{ .reasoning_done = recorded.reasoning_summary });
                     try nodes.append(a, .{ .model_turn = recorded });
-                    try r.dispatch(a, &batch, key, .completed, v.model.tool_calls);
+                    r.dispatch(a, &batch, key, .completed, v.model.tool_calls) catch |err| {
+                        if (batch.results.items.len != 0 and batch.results.items.len == r.session.meta.intents.len) try r.session.selectHead(r.session.meta.branch, g.pre_head, .{ .guard = g, .results = batch.results.items });
+                        return err;
+                    };
                     // One terminal decision owns the request and the joined results. Either
                     // select the requested boundary with proof of reap, OR publish this turn.
                     const navigation = r.takeTarget();
@@ -388,7 +397,8 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
                     }
                     for (batch.results.items) |result| try nodes.append(a, .{ .tool_exec = result });
                     const before = r.session.tree().nodes.len;
-                    _ = try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds());
+                    const committed = try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds());
+                    if (committed.diagnostic) |why| try r.report(.{ .diagnostic = why });
                     if (r.session.tree().nodes[before].kind == .context_edit) {
                         r.link.reset();
                         try r.report(.context_edited);
@@ -436,9 +446,7 @@ pub fn drainCommands(r: *Runtime) !void {
         }
     }
 }
-pub fn log(a: A, io: Io, dir: Io.Dir, w: *Io.Writer) !void {
-    return Store.writeLog(a, io, dir, w);
-}
+pub const log = Store.writeLog;
 test "runtime can use each data plane" {
     _ = m.NodeId.root;
     _ = Store;
@@ -468,7 +476,7 @@ test "retry wake delivered after Esc cannot emit another response.create" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var budget = r.link.budget(true);
+    var budget = try r.link.budget(true, r.opts.model);
     const epoch = r.epoch;
     try budget.issue(r.link.opts.policy);
     const body = try provider.codec.encode(a, .ws, .{ .model = "fixture", .messages = &.{"hello"} }, null);
@@ -491,7 +499,7 @@ test "retry wake delivered after Esc cannot emit another response.create" {
     try r.retryStatus(2, 8, d.retry, failure);
     const ticket = r.fence.issue();
     const key: Mail.Key = .{ .epoch = r.epoch, .attempt = ticket.generation };
-    var b: Batch = .{ .guard = try r.session.begin(), .shell = .{ .cwd = "/" }, .meter = .{} };
+    var b: Batch = .{ .guard = try r.session.begin(a), .shell = .{ .cwd = "/" }, .meter = .{} };
     var sleeper = try t.io.concurrent(timer, .{ Publish{ .rt = &r, .key = key }, ticket, d.retry });
     sleeper.await(t.io); // timer is ready and in the REAL mailbox
     try r.post(.cancel);
@@ -537,9 +545,9 @@ test "arguments ready then drop: zero Bash starts on failed attempt; one on comp
     const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var r = try init(t.allocator, t.io, tmp.dir, &base, cwd, .{ .link = .{ .url = "http://fixture.invalid/v1/responses", .key = "fixture", .policy = .{ .retry_on_midstream_drop = true, .max_attempts = 2 } }, .model = "fixture", .session_id = "local" }, false, .{});
     defer r.deinit();
-    const g = try r.session.begin();
+    const g = try r.session.begin(a);
     var b: Batch = .{ .guard = g, .shell = .{ .cwd = cwd }, .meter = .{} };
-    var budget = r.link.budget(true);
+    var budget = try r.link.budget(true, r.opts.model);
     try budget.issue(r.link.opts.policy);
     const item = .{ .type = "function_call", .name = "bash", .id = "i1", .call_id = "local-call", .arguments = "{\"command\":\"printf x >> starts\"}" };
     const added = try std.json.Stringify.valueAlloc(a, .{ .type = "response.output_item.added", .output_index = 0, .item = item }, .{});
@@ -633,4 +641,31 @@ test "owner orders pending navigation and discards only steering superseded by i
     try t.expectEqualStrings("b", r.session.meta.branch);
     try t.expectEqual(@as(usize, 1), r.steered);
     try t.expectEqualStrings("new", r.steering[0]);
+}
+
+test "scheduler refuses the real exec job before an intent can become durable" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var base = std.process.Environ.Map.init(a);
+    try base.put("PATH", t.environ.getPosix("PATH").?);
+    var limited = Io.Threaded.init(t.allocator, .{ .concurrent_limit = .nothing });
+    defer limited.deinit();
+    const opts: Options = .{ .model = "local", .session_id = "only", .link = .{ .url = "http://fixture.invalid", .key = "" } };
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    {
+        var r = try init(t.allocator, limited.io(), tmp.dir, &base, cwd, opts, false, .{});
+        defer r.deinit();
+        const g = try r.session.begin(a);
+        var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell, .meter = .{} };
+        try t.expectError(error.ConcurrencyUnavailable, r.dispatch(a, &batch, .{ .epoch = r.epoch, .attempt = 1 }, .completed, &.{.{ .call_id = "never", .args = .{ .command = "touch ran" } }}));
+        try t.expect(r.session.meta.intents.len == 0);
+    }
+    var resumed = try init(t.allocator, t.io, tmp.dir, &base, cwd, opts, true, .{});
+    defer resumed.deinit();
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "ran", .{}));
+    _ = try resumed.session.begin(a);
 }

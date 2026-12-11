@@ -284,31 +284,20 @@ pub fn restore(s: *View, r: *rt) !void {
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
     const a = ar.allocator();
-    var path: std.ArrayList(*const m.EventNode) = .empty;
-    var cur: ?m.NodeId = r.session.meta.head;
-    while (cur) |id| {
-        const n = try r.session.tree().get(id);
-        try path.append(a, n);
-        cur = n.parent_id;
-    }
-    var i = path.items.len;
-    while (i > 0) {
-        i -= 1;
-        switch (path.items[i].kind) {
-            .session_init => {},
-            .user_message => |u| try s.update(.{ .user = u.text }),
-            .context_edit => try s.update(.context_edited),
-            .model_turn => |turn| {
-                if (turn.reasoning_summary.len != 0) try s.final(.thought, turn.reasoning_summary);
-                if (turn.assistant_text.len != 0) try s.final(.assistant, turn.assistant_text);
-                for (turn.tool_calls) |call| try s.update(.{ .tool_call = call });
-            },
-            .tool_exec => |tool| {
-                const data = if (mem.cutLast(u8, tool.head_tail_output, "\n[meter ")) |pair| pair[0] else tool.head_tail_output;
-                try s.update(.{ .tool_summary = .{ .id = tool.call_id, .output = data, .failed = tool.exit_code != 0 or tool.cancelled or tool.timed_out, .code = tool.exit_code, .ms = tool.duration_ms, .bytes = tool.total_bytes, .archive = tool.spill_path } });
-            },
-        }
-    }
+    for (try r.session.tree().lineage(a, r.session.meta.head)) |node| switch (node.kind) {
+        .session_init => {},
+        .user_message => |u| try s.update(.{ .user = u.text }),
+        .context_edit => try s.update(.context_edited),
+        .model_turn => |turn| {
+            if (turn.reasoning_summary.len != 0) try s.final(.thought, turn.reasoning_summary);
+            if (turn.assistant_text.len != 0) try s.final(.assistant, turn.assistant_text);
+            for (turn.tool_calls) |call| try s.update(.{ .tool_call = call });
+        },
+        .tool_exec => |tool| {
+            const data = if (mem.cutLast(u8, tool.head_tail_output, "\n[meter ")) |pair| pair[0] else tool.head_tail_output;
+            try s.update(.{ .tool_summary = .{ .id = tool.call_id, .output = data, .failed = tool.exit_code != 0 or tool.cancelled or tool.timed_out, .code = tool.exit_code, .ms = tool.duration_ms, .bytes = tool.total_bytes, .archive = tool.spill_path } });
+        },
+    };
     s.meter = r.meter;
 }
 pub fn visibleBlock(s: *View, k: Kind) ?*Block {

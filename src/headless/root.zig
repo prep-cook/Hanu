@@ -1,6 +1,8 @@
 //! A renderer and input source for the same runtime that a TUI can drive.
 const std = @import("std");
 const Io = std.Io;
+const posix = std.posix;
+const linux = std.os.linux;
 const rt = @import("hanu_runtime");
 const proto = @import("term_proto");
 const View = struct {
@@ -11,21 +13,14 @@ const View = struct {
     json: bool,
     fn emit(ptr: *anyopaque, e: rt.Report) !void {
         const v: *View = @ptrCast(@alignCast(ptr));
-        if (v.json) {
-            try std.json.Stringify.value(e, .{}, v.out);
-            try v.out.writeByte('\n');
+        var ar = std.heap.ArenaAllocator.init(v.a);
+        defer ar.deinit();
+        const a = ar.allocator();
+        if (v.json or e == .answer) {
+            if (v.json) try v.out.print("{f}\n", .{std.json.fmt(e, .{})}) else try v.out.print("{s}\n", .{try proto.printable(a, e.answer)});
             try v.out.flush();
-        } else if (e == .answer) {
-            var ar = std.heap.ArenaAllocator.init(v.a);
-            defer ar.deinit();
-            try v.out.writeAll(try proto.printable(ar.allocator(), e.answer));
-            try v.out.writeByte('\n');
-            try v.out.flush();
-        }
+        } else if (e == .diagnostic) std.log.warn("{s}", .{e.diagnostic});
         if (v.tty) |w| {
-            var ar = std.heap.ArenaAllocator.init(v.a);
-            defer ar.deinit();
-            const a = ar.allocator();
             switch (e) {
                 .status => |s| try w.writeAll(try proto.status(a, s)),
                 .cwd => |cwd| {
@@ -39,8 +34,7 @@ const View = struct {
     }
 };
 fn parse(line: []const u8) !rt.Command {
-    if (try rt.control(line)) |cmd| return cmd;
-    return .{ .steer = line };
+    return try rt.control(line) orelse .{ .steer = line };
 }
 fn input(r: *rt) Io.Cancelable!void {
     var buf: [4096]u8 = undefined;
@@ -51,22 +45,17 @@ fn input(r: *rt) Io.Cancelable!void {
         const n = Io.File.stdin().readStreaming(r.io, &.{&buf}) catch return;
         if (n == 0) return;
         for (buf[0..n]) |b| switch (b) {
-            0x1b, 3 => {
-                r.post(.cancel) catch return;
-                line.clearRetainingCapacity();
-                overflow = false;
-            },
-            '\n' => {
-                const text = std.mem.trimEnd(u8, line.items, "\r");
-                if (!overflow and text.len != 0) {
-                    const cmd = parse(text) catch {
-                        line.clearRetainingCapacity();
-                        continue;
-                    };
-                    r.post(cmd) catch |err| if (err != error.QueueFull) return;
+            0x1b, 3, '\n' => {
+                defer {
+                    line.clearRetainingCapacity();
+                    overflow = false;
                 }
-                line.clearRetainingCapacity();
-                overflow = false;
+                if (b != '\n') {
+                    r.post(.cancel) catch return;
+                    continue;
+                }
+                const text = std.mem.trimEnd(u8, line.items, "\r");
+                if (!overflow and text.len != 0) r.post(parse(text) catch continue) catch |err| if (err != error.QueueFull) return;
             },
             else => {
                 if (line.items.len >= 65536) overflow = true;
@@ -75,24 +64,34 @@ fn input(r: *rt) Io.Cancelable!void {
         };
     }
 }
-fn interrupt(r: *rt, file: Io.File) Io.Cancelable!void {
-    var buf: [128]u8 = undefined;
-    while (true) {
-        const n = file.readStreaming(r.io, &.{&buf}) catch return;
-        if (n != buf.len) return;
-        r.post(.cancel) catch return;
-    }
+// Only the process leader waits on signalfd. Relay process-directed INT delivered on an
+// unblocked worker to that thread; the handler has no shared state and execve resets it.
+fn relay(_: posix.SIG) callconv(.c) void {
+    const pid = linux.getpid();
+    if (linux.gettid() != pid) _ = linux.tgkill(pid, pid, .INT);
 }
-/// Handle OS interrupt via an owned descriptor rather than a process-global signal callback.
+fn drive(r: *rt, msg: []const u8, mask: *const posix.sigset_t, done: posix.fd_t) anyerror!void {
+    defer _ = linux.close(done); // pollable completion, including errors
+    var old: posix.sigset_t = undefined;
+    posix.sigprocmask(posix.SIG.UNBLOCK, mask, &old);
+    defer posix.sigprocmask(posix.SIG.SETMASK, &old, null);
+    var reader = try r.io.concurrent(input, .{r});
+    defer reader.cancel(r.io) catch {};
+    const result = if (try rt.control(msg)) |cmd| r.post(cmd) else r.run(msg);
+    try r.drainCommands();
+    return result;
+}
 pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, prompt: ?[]const u8, json: bool, out: *Io.Writer) !void {
-    var mask = std.posix.sigemptyset();
-    std.posix.sigaddset(&mask, .INT);
-    var old: std.posix.sigset_t = undefined;
-    std.posix.sigprocmask(std.posix.SIG.BLOCK, &mask, &old);
-    defer std.posix.sigprocmask(std.posix.SIG.SETMASK, &old, null);
-    const fd = try std.posix.signalfd(-1, &mask, std.os.linux.SFD.CLOEXEC);
-    const sig: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
-    defer sig.close(io);
+    var mask = posix.sigemptyset();
+    posix.sigaddset(&mask, .INT);
+    var old: posix.sigset_t = undefined;
+    posix.sigprocmask(posix.SIG.BLOCK, &mask, &old);
+    defer posix.sigprocmask(posix.SIG.SETMASK, &old, null);
+    var previous: posix.Sigaction = undefined;
+    posix.sigaction(.INT, &.{ .handler = .{ .handler = relay }, .mask = posix.sigemptyset(), .flags = linux.SA.RESTART }, &previous);
+    defer posix.sigaction(.INT, &previous, null);
+    const fd = try posix.signalfd(-1, &mask, linux.SFD.CLOEXEC);
+    defer _ = linux.close(fd);
     const tty: ?Io.File = if (!json and try Io.File.stdout().isTty(io)) Io.Dir.openFileAbsolute(io, "/dev/tty", .{ .mode = .write_only }) catch null else null;
     var tty_buf: [4096]u8 = undefined;
     var tw: Io.File.Writer = undefined;
@@ -107,29 +106,28 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
     var view: View = .{ .a = gpa, .out = out, .tty = if (tty != null) &tw.interface else null, .host = host, .json = json };
     var engine = try rt.init(gpa, io, dir, env, cwd, opts, resuming, .{ .ptr = &view, .receive = View.emit });
     defer engine.deinit();
-    var ar = std.heap.ArenaAllocator.init(gpa);
-    defer ar.deinit();
-    const snap = try engine.session.snapshot(ar.allocator());
     if (json) {
-        try std.json.Stringify.value(.{ .session = opts.session_id, .head = @backingInt(engine.session.meta.head), .branch = engine.session.meta.branch, .branches = engine.session.meta.branches, .meter = engine.meter }, .{}, out);
-        try out.writeByte('\n');
+        try out.print("{f}\n", .{std.json.fmt(.{ .session = opts.session_id, .head = @backingInt(engine.session.meta.head), .branch = engine.session.meta.branch, .branches = engine.session.meta.branches, .meter = engine.meter }, .{})});
     } else try out.print("[session {s}]\n", .{opts.session_id});
     try out.flush();
-    try View.emit(&view, .{ .cwd = snap.shell.cwd });
-    var group: Io.Group = .init;
-    defer group.cancel(io);
-    if (prompt != null) {
-        try group.concurrent(io, interrupt, .{ &engine, sig });
-        try group.concurrent(io, input, .{&engine});
-    }
+    try View.emit(&view, .{ .cwd = engine.session.meta.cwd });
+    const msg = prompt orelse return View.emit(&view, .{ .status = .idle });
     try View.emit(&view, .{ .status = .idle });
-    if (prompt) |msg| {
-        if (try rt.control(msg)) |cmd| try engine.post(cmd) else engine.run(msg) catch |err| {
-            try engine.drainCommands();
-            return err;
-        };
-        try engine.drainCommands();
+    var ends: [2]posix.fd_t = undefined;
+    if (linux.errno(linux.pipe2(&ends, .{ .CLOEXEC = true })) != .SUCCESS) return error.NoWakeDescriptor;
+    defer _ = linux.close(ends[0]);
+    var worker = io.concurrent(drive, .{ &engine, msg, &mask, ends[1] }) catch |err| {
+        _ = linux.close(ends[1]);
+        return err;
+    };
+    defer _ = worker.cancel(io) catch {};
+    var poll = [_]posix.pollfd{ .{ .fd = fd, .events = posix.POLL.IN }, .{ .fd = ends[0], .events = posix.POLL.IN } };
+    while (try posix.poll(&poll, -1) != 0 and poll[1].revents == 0) {
+        var info: linux.signalfd_siginfo = undefined;
+        _ = try posix.read(fd, std.mem.asBytes(&info));
+        try engine.post(.cancel);
     }
+    try worker.await(io);
 }
 test "headless compiles with only domain, runtime and terminal protocol" {
     _ = @import("hanu_model").NodeId.root;

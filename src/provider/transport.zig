@@ -60,7 +60,7 @@ const Exchange = struct {
         }
     }
 };
-pub const Options = struct { session_id: ?[]const u8 = null, url: []const u8, key: []const u8, headers: []const std.http.Header = &.{}, mode: seg.Mode = .auto, policy: seg.Policy = .{}, soft_s: u32 = 2700, idle_s: u32 = 480 };
+pub const Options = struct { session_id: ?[]const u8 = null, url: []const u8, key: []const u8, headers: []const std.http.Header = &.{}, mode: seg.Mode = .auto, policy: seg.Policy = .{}, soft_s: u32 = seg.default_soft_s, idle_s: u32 = seg.default_idle_s };
 pub fn validateHeader(h: std.http.Header) !void {
     if (h.name.len == 0) return error.InvalidHeader;
     for (h.name) |b| if (!std.ascii.isAlphanumeric(b) and std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", b) == null) return error.InvalidHeader;
@@ -84,7 +84,7 @@ fn classify(err: anyerror, handshake: bool) seg.Failure {
     return .{ .kind = switch (err) {
         error.Canceled => .canceled,
         error.TlsInitializationFailed, error.CertificateBundleLoadFailure => .tls,
-        error.EndOfStream, error.ReadFailed, error.WriteFailed, error.ConnectionResetByPeer, error.ConnectionRefused, error.ConnectionTimedOut, error.Timeout, error.HostLacksNetworkAddresses, error.NetworkUnreachable, error.UnknownHostName => .drop,
+        error.EndOfStream, error.HttpConnectionClosing, error.HttpRequestTruncated, error.HostUnreachable, error.ReadFailed, error.WriteFailed, error.ConnectionResetByPeer, error.ConnectionRefused, error.ConnectionTimedOut, error.Timeout, error.HostLacksNetworkAddresses, error.NetworkUnreachable, error.UnknownHostName => .drop,
         else => .protocol,
     }, .handshake = handshake };
 }
@@ -117,7 +117,16 @@ pub const Session = struct {
         if (s.last_model) |v| s.client.allocator.free(v);
         s.client.deinit();
     }
-    pub fn budget(s: *Session, user: bool) seg.Budget {
+    pub fn prefix(s: *const Session, b: seg.Budget) ?[]const u8 {
+        return if (b.wire == .ws) s.previous else null;
+    }
+    pub fn budget(s: *Session, user: bool, model: []const u8) !seg.Budget {
+        if (s.last_model == null or !std.mem.eql(u8, s.last_model.?, model)) {
+            const name = try s.client.allocator.dupe(u8, model);
+            s.reset();
+            if (s.last_model) |v| s.client.allocator.free(v);
+            s.last_model = name;
+        }
         if (s.link) |l| {
             if (l.isBroken()) s.reset();
         }
@@ -213,14 +222,8 @@ pub const Session = struct {
         const wire = budget_.wire;
         var in = supplied;
         in.cache_key = s.opts.session_id;
-        if (s.last_model == null or !std.mem.eql(u8, s.last_model.?, in.model)) {
-            const name = try s.client.allocator.dupe(u8, in.model);
-            s.reset();
-            if (s.last_model) |v| s.client.allocator.free(v);
-            s.last_model = name;
-        }
         var x: Exchange = .{ .stream = .{ .arena = arena, .store = in.store }, .obs = obs };
-        const body = try codec.encode(arena, wire, in, if (wire == .ws) s.previous else null);
+        const body = try codec.encode(arena, wire, in, s.prefix(budget_));
         const io = s.client.io;
         if (wire == .sse or s.link == null) {
             const res = s.open(wire, body, t) catch |err| {
@@ -423,8 +426,8 @@ const Link = struct {
                     return;
                 },
                 .close => |p| {
-                    l.broken(.{ .kind = .closed, .close_code = if (p.len < 2) 1001 else std.mem.readInt(u16, p[0..2], .big) });
                     l.control(8, p) catch {};
+                    l.broken(.{ .kind = .closed, .close_code = if (p.len < 2) 1001 else std.mem.readInt(u16, p[0..2], .big) });
                     return;
                 },
                 .text => |p| {

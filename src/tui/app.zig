@@ -95,7 +95,7 @@ fn endTurn(s: *App) !void {
     if (s.worker == null or !s.finished.load(.acquire)) return;
     s.worker.?.await(s.io);
     s.worker = null;
-    try s.engine.drainCommands();
+    try s.drain();
     if (s.engine.steered != 0) try s.start(null);
 }
 fn stop(s: *App) void {
@@ -106,9 +106,15 @@ fn stop(s: *App) void {
     s.closeOverlay();
     s.editor.deinit(s.a);
 }
+fn drain(s: *App) !void {
+    s.engine.drainCommands() catch |err| switch (err) {
+        error.NotCommittedBoundary, error.EffectsUnknown => try s.note(@errorName(err)),
+        else => return err,
+    };
+}
 fn ctl(s: *App, c: rt.Command) !void {
     try s.engine.post(c);
-    if (s.worker == null) try s.engine.drainCommands();
+    if (s.worker == null) try s.drain();
 }
 fn note(s: *App, msg: []const u8) !void {
     try s.view.mutex.lock(s.io);
@@ -386,6 +392,7 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     }
     try t.expect(std.mem.find(u8, grid.items, "live tail") != null);
     try t.expect(tty.tty_writer.written().len > 0);
+    try t.expect(vx.window().readCell(0, vx.window().height - 1).?.style.reverse);
     var long: std.ArrayList(u8) = .empty;
     for (0..100) |i| try long.print(a, "history-{d:0>3}\n", .{i});
     try ui.update(.{ .answer = long.items });

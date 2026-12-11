@@ -12,6 +12,12 @@ pub const Event = struct {
     key: Key,
     data: union(enum) { command: Command, preview: p.codec.Notice, output: struct { id: []const u8, text: []const u8, total: u64 }, ended: Kind, wake: ?p.transport.Ticket },
     owned: ?*std.heap.ArenaAllocator = null,
+    fn arena(e: *Event, a: std.mem.Allocator) !std.mem.Allocator {
+        const ar = try a.create(std.heap.ArenaAllocator);
+        ar.* = .init(a);
+        e.owned = ar;
+        return ar.allocator();
+    }
     pub fn release(e: Event, a: std.mem.Allocator) void {
         if (e.owned) |ar| {
             ar.deinit();
@@ -46,11 +52,8 @@ pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
     if (urgent(e) and q.len >= 254) return error.QueueFull;
     if (q.len == 256) return error.QueueFull; // At most two joined workers may own a terminal slot.
     if (e.data == .preview or (e.data == .command and (e.data.command == .steer or e.data.command == .branch))) {
-        const ar = try a.create(std.heap.ArenaAllocator);
-        ar.* = .init(a);
-        e.owned = ar;
+        const g = try e.arena(a);
         errdefer e.release(a);
-        const g = ar.allocator();
         switch (e.data) {
             .command => |*cmd| switch (cmd.*) {
                 .steer => |v| {
@@ -94,21 +97,16 @@ pub fn output(q: *Q, io: Io, a: std.mem.Allocator, key: Key, id: []const u8, par
         break;
     };
     if (q.len >= 248) return;
-    const ar = a.create(std.heap.ArenaAllocator) catch return;
-    ar.* = .init(a);
-    const g = ar.allocator();
+    var e: Event = .{ .key = key, .data = undefined };
+    const g = e.arena(a) catch return;
+    defer e.release(a);
     const last = parts[1][parts[1].len - @min(parts[1].len, 4096) ..];
     const first = parts[0][parts[0].len - @min(parts[0].len, 4096 - last.len) ..];
-    const e: Event = .{ .key = key, .owned = ar, .data = .{ .output = .{ .id = g.dupe(u8, id) catch {
-        ar.deinit();
-        a.destroy(ar);
-        return;
-    }, .text = std.mem.concat(g, u8, &.{ first, last }) catch {
-        ar.deinit();
-        a.destroy(ar);
-        return;
-    }, .total = total } } };
+    var tail = @import("hanu_exec").Sink.text(g, &.{ first, last }, 0) catch return;
+    while (tail.len > 4096) tail = tail[(std.unicode.utf8ByteSequenceLength(tail[0]) catch unreachable)..];
+    e.data = .{ .output = .{ .id = g.dupe(u8, id) catch return, .text = tail, .total = total } };
     q.items[q.len] = e;
+    e.owned = null;
     q.len += 1;
     q.ready.signal(io);
 }

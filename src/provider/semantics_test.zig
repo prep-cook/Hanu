@@ -15,14 +15,23 @@ test "one codec: hydrate authorized reasoning, full vs incremental input and exa
     try t.expectEqualStrings("why", turn.model.reasoning_summary);
     try t.expectEqualStrings("true", turn.model.tool_calls[0].args.command);
     const history = try a.print("{{\"kind\":\"assistant\",\"opaque_ref\":\"{s}\",\"tool_calls\":[{{\"call_id\":\"x\",\"args\":{{\"command\":\"true\"}}}}]}}\n{{\"kind\":\"tool_output\",\"call_id\":\"x\",\"output\":\"ok\"}}\n", .{turn.blobs[0].hash.hex()});
-    const in: c.Input = .{ .model = "m", .history = history, .blobs = turn.blobs, .new_outputs = 1, .cache_key = "session" };
+    const in: c.Input = .{ .model = "m", .history = try c.rows(a, history, null), .blobs = turn.blobs, .cache_key = "session" };
     const full = try c.encode(a, .sse, in, null);
-    const delta = try c.encode(a, .ws, in, "r");
+    var incremental = in;
+    incremental.history = try c.rows(a, history, 1);
+    incremental.blobs = &.{};
+    const delta = try c.encode(a, .ws, incremental, "r");
     try t.expect(std.mem.find(u8, full, "cipher") != null and std.mem.find(u8, delta, "cipher") == null);
     try t.expect(std.mem.find(u8, delta, "function_call_output") != null and std.mem.find(u8, delta, "previous_response_id") != null);
     var missing = in;
     missing.blobs = &.{};
     try t.expectError(error.MissingBlob, c.encode(a, .ws, missing, null));
+    try t.expectError(error.InvalidContinuation, c.encode(a, .ws, in, "r"));
+    try t.expectError(error.InvalidContinuation, c.rows(a, history, 3));
+    // Pre-fix journals may contain a byte array. Even a replay of one must put a string on the wire.
+    incremental.history = try c.rows(a, "{\"kind\":\"tool_output\",\"call_id\":\"x\",\"output\":[255,65]}", 1);
+    const legacy = try std.json.parseFromSliceLeaky(std.json.Value, a, try c.encode(a, .ws, incremental, "r"), .{});
+    try t.expectEqualStrings("�A", legacy.object.get("input").?.array.items[0].object.get("output").?.string);
 }
 test "virtual clock: 128 schedules cover segmentation, classifications, full jitter and one budget" {
     const l: seg.Link = .{ .opened_ms = 0, .last_ms = 2699999 };

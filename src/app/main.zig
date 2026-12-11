@@ -44,20 +44,13 @@ pub fn main(init: std.process.Init) !u8 {
         try out.flush();
         return 2;
     };
-    var start: usize = 2;
     var session: ?[]const u8 = null;
     var prompt: ?[]const u8 = null;
     var json = false;
     var print_once = false;
-    if (command == .log) {
-        if (args.len < 3) return error.MissingSession;
-        session = args[2];
-        start = 3;
-    }
     var flags: std.ArrayList([]const u8) = .empty;
     if (command == .agent) {
-        start = 1;
-        var i = start;
+        var i: usize = 1;
         while (i < args.len) : (i += 1) {
             const f = args[i];
             if (tty and !std.mem.startsWith(u8, f, "-")) {
@@ -90,17 +83,29 @@ pub fn main(init: std.process.Init) !u8 {
             }
         }
         if (session == null and prompt == null and (!tty or json)) return error.MissingPrompt;
-    } else try flags.appendSlice(arena, args[start..]);
+    } else if (command == .log) {
+        if (args.len != 3) return error.ExpectedSessionId;
+        session = args[2];
+    } else try flags.appendSlice(arena, args[2..]);
     if (session) |id| {
         if (id.len == 0 or id.len > 64) return error.InvalidSession;
         for (id) |b| if (!std.ascii.isAlphanumeric(b) and b != '-' and b != '_') return error.InvalidSession;
+        if (command == .log) {
+            const root = try config.sessionRoot(arena, init.io, .cwd(), init.environ_map) orelse return error.MissingDataHome;
+            const dir = try std.Io.Dir.openDirAbsolute(init.io, try std.Io.Dir.path.join(arena, &.{ root, id }), .{ .follow_symlinks = false });
+            defer dir.close(init.io);
+            try runtime.log(init.gpa, init.io, dir, out);
+            try out.flush();
+            return 0;
+        }
     }
     const cfg = try config.load(arena, init.io, .cwd(), init.environ_map, flags.items);
     switch (command) {
-        .agent, .log => {
-            const interactive = tty and !print_once and !json and command == .agent;
-            const key = if (command == .agent and (interactive or prompt != null)) init.environ_map.get(cfg.settings.api_key_env) orelse "" else "";
-            if (!interactive and command == .agent and prompt != null and key.len == 0 and try runtime.control(prompt.?) == null) {
+        .log => unreachable,
+        .agent => {
+            const interactive = tty and !print_once and !json;
+            const key = if (interactive or prompt != null) init.environ_map.get(cfg.settings.api_key_env) orelse "" else "";
+            if (!interactive and prompt != null and key.len == 0 and try runtime.control(prompt.?) == null) {
                 try out.writeAll(if (json) "{\"skip\":\"missing credential; no request sent\"}\n" else "SKIP: missing credential; no request sent\n");
                 try out.flush();
                 return 77;
@@ -118,22 +123,12 @@ pub fn main(init: std.process.Init) !u8 {
             };
             const dir = try root.openDir(init.io, id, .{ .follow_symlinks = false });
             defer dir.close(init.io);
-            if (command == .log) {
-                try runtime.log(init.gpa, init.io, dir, out);
-                try out.flush();
-                return 0;
-            }
             var base = try init.environ_map.clone(arena);
             _ = base.swapRemove(cfg.settings.api_key_env);
             const idx = try config.skills.scan(arena, init.io, .cwd(), cfg.settings.skills_dirs, cfg.home);
             const opts: runtime.Options = .{ .link = .{ .url = cfg.urls.http, .key = key, .headers = cfg.settings.extra_headers, .mode = cfg.settings.transport, .policy = cfg.settings.retry, .soft_s = cfg.settings.ws_soft_ttl_s, .idle_s = cfg.settings.ws_idle_ttl_s }, .model = cfg.settings.model, .session_id = id, .reasoning_effort = cfg.settings.reasoning_effort, .store = cfg.settings.store, .skills = try idx.forPrompt(arena) };
-            if (comptime has_tui) {
-                if (interactive) {
-                    try @import("tui").run(init.gpa, init.io, dir, &base, try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena), opts, session != null, prompt, out);
-                    return 0;
-                }
-            }
-            headless.run(init.gpa, init.io, dir, &base, try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena), opts, session != null, prompt, json, out) catch |err| switch (err) {
+            const cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
+            if (has_tui and interactive) try @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, out) else headless.run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, json, out) catch |err| switch (err) {
                 error.Canceled => return 130,
                 else => {
                     std.log.err("{t}", .{err});

@@ -5,7 +5,7 @@ const A = std.mem.Allocator;
 const eq = std.mem.eql;
 pub const Wire = enum { ws, sse };
 pub const Usage = struct { input_tokens: u64, output_tokens: u64, total_tokens: ?u64 = null, input_tokens_details: ?struct { cached_tokens: u64 = 0 } = null, output_tokens_details: ?struct { reasoning_tokens: u64 = 0 } = null };
-pub const Input = struct { history: []const u8 = "", blobs: []const m.context.ResolvedBlob = &.{}, messages: []const []const u8 = &.{}, new_outputs: usize = 0, instructions: []const u8 = "", model: []const u8, cache_key: ?[]const u8 = null, effort: []const u8 = "medium", store: bool = false };
+pub const Input = struct { history: []const m.context.Row = &.{}, blobs: []const m.context.ResolvedBlob = &.{}, messages: []const []const u8 = &.{}, instructions: []const u8 = "", model: []const u8, cache_key: ?[]const u8 = null, effort: []const u8 = "medium", store: bool = false };
 const Part = struct { type: []const u8, text: []const u8 = "" };
 const Item = struct { type: []const u8, id: ?[]const u8 = null, call_id: ?[]const u8 = null, name: ?[]const u8 = null, arguments: ?[]const u8 = null, status: ?[]const u8 = null, content: []const Part = &.{}, summary: []const Part = &.{}, encrypted_content: ?[]const u8 = null };
 const ArgSchema = .{ .type = "object", .properties = .{ .command = .{ .type = "string" }, .timeout_s = .{ .type = "integer", .minimum = 1, .maximum = 86400 }, .cwd = .{ .type = "string" } }, .required = .{"command"}, .additionalProperties = false };
@@ -23,23 +23,33 @@ fn hydrate(a: A, ref: []const u8, blobs: []const m.context.ResolvedBlob) !std.js
     };
     return error.MissingBlob;
 }
+pub fn rows(a: A, bytes: []const u8, tail: ?usize) ![]const m.context.Row {
+    var out: std.ArrayList(m.context.Row) = .empty;
+    var lines = std.mem.splitBackwardsScalar(u8, std.mem.trimEnd(u8, bytes, "\n"), '\n');
+    while (out.items.len < (tail orelse std.math.maxInt(usize))) {
+        const line = lines.next() orelse break;
+        if (line.len != 0) try out.append(a, try std.json.parseFromSliceLeaky(m.context.Row, a, line, .{}));
+    }
+    if (tail) |n| if (n != out.items.len) return error.InvalidContinuation;
+    std.mem.reverse(m.context.Row, out.items);
+    return out.items;
+}
 pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
-    var rows: std.ArrayList(m.context.Row) = .empty;
-    var lines = std.mem.tokenizeScalar(u8, in.history, '\n');
-    while (lines.next()) |line| try rows.append(a, try std.json.parseFromSliceLeaky(m.context.Row, a, line, .{}));
-    if (in.new_outputs > rows.items.len) return error.InvalidContinuation;
     var items: std.ArrayList(std.json.Value) = .empty;
-    for (if (previous == null) rows.items else rows.items[rows.items.len - in.new_outputs ..]) |row| switch (row.kind) {
+    if (previous != null) for (in.history) |row| if (row.kind != .tool_output) return error.InvalidContinuation;
+    for (in.history) |row| switch (row.kind) {
         .user, .note => try items.append(a, try value(a, .{ .role = "user", .content = row.text orelse return error.InvalidRow })),
         .assistant => {
-            if (row.opaque_ref) |ref| try items.append(a, try hydrate(a, ref, in.blobs));
-            if (row.opaque_refs) |refs| for (refs) |ref| try items.append(a, try hydrate(a, ref, in.blobs));
+            for (row.refs()) |ref| try items.append(a, try hydrate(a, ref, in.blobs));
             if (row.text) |text| if (text.len > 0) {
                 try items.append(a, try value(a, .{ .role = "assistant", .content = text }));
             };
             for (row.tool_calls orelse &.{}) |call| try items.append(a, try value(a, .{ .type = "function_call", .call_id = call.call_id, .name = call.name, .arguments = try std.json.Stringify.valueAlloc(a, call.args, .{ .emit_null_optional_fields = false }) }));
         },
-        .tool_output => try items.append(a, try value(a, .{ .type = "function_call_output", .call_id = row.call_id orelse return error.InvalidRow, .output = row.output orelse return error.InvalidRow })),
+        .tool_output => {
+            const output = row.output orelse return error.InvalidRow;
+            try items.append(a, try value(a, .{ .type = "function_call_output", .call_id = row.call_id orelse return error.InvalidRow, .output = if (std.unicode.utf8ValidateSlice(output)) output else try a.print("{f}", .{std.unicode.fmtUtf8(output)}) }));
+        },
     };
     for (in.messages) |msg| try items.append(a, try value(a, .{ .role = "user", .content = msg }));
     return std.json.Stringify.valueAlloc(a, .{ .type = if (wire == .ws) @as(?[]const u8, "response.create") else null, .stream = if (wire == .sse) @as(?bool, true) else null, .model = in.model, .instructions = in.instructions, .input = items.items, .tools = .{tool}, .reasoning = .{ .effort = in.effort }, .include = .{"reasoning.encrypted_content"}, .store = in.store, .previous_response_id = previous, .prompt_cache_key = in.cache_key }, .{ .emit_null_optional_fields = false });

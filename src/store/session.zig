@@ -38,7 +38,7 @@ pub const Meta = struct {
     }
 };
 const Record = struct { hash: []const u8, nodes: []const m.EventNode };
-pub const Guard = struct { epoch: m.Epoch, pre_head: m.NodeId, pre_hash: m.BlobHash };
+pub const Guard = struct { epoch: m.Epoch, pre_head: m.NodeId, pre_hash: m.BlobHash, snapshot: c.WorkingSnapshot };
 const zero_hash = m.BlobHash{ .digest = @splat(0) };
 io: Io,
 gpa: A,
@@ -180,17 +180,8 @@ pub fn writeLog(a: A, io: Io, dir: Io.Dir, w: *Io.Writer) !void {
     s.meta = meta;
     _ = try s.scanJournal(a, meta.head);
     if (!s.boundary(meta.head)) return error.InvalidHead;
-    var rows: std.ArrayList(*const m.EventNode) = .empty;
-    var id: ?m.NodeId = meta.head;
-    while (id) |cur| {
-        const n = try s.tree().get(cur);
-        try rows.append(tmp, n);
-        id = n.parent_id;
-    }
-    var i = rows.items.len;
-    while (i > 0) {
-        i -= 1;
-        try std.json.Stringify.value(rows.items[i].*, .{}, w);
+    for (try s.tree().lineage(tmp, meta.head)) |node| {
+        try std.json.Stringify.value(node.*, .{}, w);
         try w.writeByte('\n');
     }
 }
@@ -235,25 +226,18 @@ pub fn putBlob(s: *Session, bytes: []const u8) !m.BlobHash {
     try fs.atomic(s.io, s.blobs, &h.hex(), bytes);
     return h;
 }
-fn project(s: *Session, a: A, head: m.NodeId) !c.WorkingSnapshot {
-    var id: ?m.NodeId = head;
-    var blobs: [1]c.ResolvedBlob = undefined;
-    var n: usize = 0;
-    defer if (n != 0) s.gpa.free(blobs[0].bytes);
-    while (id) |cur| {
-        const node = try s.tree().get(cur);
-        if (node.kind == .context_edit) {
-            const h = node.kind.context_edit.snapshot_blob;
-            blobs[0] = .{ .hash = h, .bytes = try fs.readBlob(s.gpa, s.io, s.blobs, h, c.max_bytes) };
-            n = 1;
-            break;
-        }
-        id = node.parent_id;
-    }
-    return c.materialize(a, s.tree(), head, blobs[0..n]);
+fn project(s: *Session, a: A, candidate: m.EventTree, head: m.NodeId) !c.WorkingSnapshot {
+    var walk = candidate.ancestors(head);
+    while (try walk.next()) |node| if (node.kind == .context_edit) {
+        const h = node.kind.context_edit.snapshot_blob;
+        const bytes = try fs.readBlob(s.gpa, s.io, s.blobs, h, c.max_bytes);
+        defer s.gpa.free(bytes);
+        return c.materialize(a, candidate, head, &.{.{ .hash = h, .bytes = bytes }});
+    };
+    return c.materialize(a, candidate, head, &.{});
 }
 pub fn snapshot(s: *Session, a: A) !c.WorkingSnapshot {
-    return s.project(a, s.meta.head);
+    return s.project(a, s.tree(), s.meta.head);
 }
 fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
     if (batch.len == 0) return error.EmptyBatch;
@@ -272,7 +256,7 @@ fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
                 _ = try s.getBlob(ar.allocator(), h);
             },
             .context_edit => |edit| {
-                const prior = try s.project(ar.allocator(), n.parent_id.?);
+                const prior = try s.project(ar.allocator(), s.tree(), n.parent_id.?);
                 if (!prior.closed or !m.BlobHash.of(prior.bytes).eql(edit.prev_hash)) return error.InvalidEditBase;
                 _ = try fs.readBlob(ar.allocator(), s.io, s.blobs, edit.snapshot_blob, c.max_bytes);
             },
@@ -308,18 +292,7 @@ fn restoreTelemetry(s: *Session, a: A, next: *Meta, cwd: []const u8) !void {
     next.context_edits = 0;
     next.turn_count = 0;
     next.cwd = cwd;
-    var path: std.ArrayList(*const m.EventNode) = .empty;
-    var id: ?m.NodeId = next.head;
-    while (id) |n| {
-        const node = try s.tree().get(n);
-        try path.append(a, node);
-        id = node.parent_id;
-    }
-    var i = path.items.len;
-    while (i != 0) {
-        i -= 1;
-        next.account(path.items[i].kind);
-    }
+    for (try s.tree().lineage(a, next.head)) |node| next.account(node.kind);
 }
 pub fn setStatus(s: *Session, state: std.meta.Tag(m.ProgramStatus)) !void {
     if (!s.usable) return error.ReopenRequired;
@@ -329,6 +302,9 @@ pub fn setStatus(s: *Session, state: std.meta.Tag(m.ProgramStatus)) !void {
     try s.writeMeta(next);
 }
 fn publish(s: *Session, a: A, nodes: []const m.EventNode) !void {
+    const head = nodes[nodes.len - 1].id;
+    const snap = try s.project(a, .{ .nodes = s.nodes.items, .pending = nodes }, head);
+    if (!snap.closed) return error.OpenTurn;
     const canon = try std.json.Stringify.valueAlloc(a, nodes, .{});
     const h = m.BlobHash.of(canon);
     const line = try std.json.Stringify.valueAlloc(a, Record{ .hash = &h.hex(), .nodes = nodes }, .{});
@@ -336,14 +312,6 @@ fn publish(s: *Session, a: A, nodes: []const m.EventNode) !void {
     // Validate and reserve before any journal write. On uncertain I/O, stop instead of retrying effects.
     errdefer s.usable = false;
     try s.ingest(line);
-    const head = nodes[nodes.len - 1].id;
-    const snap = try s.project(a, head);
-    if (!snap.closed) return error.OpenTurn;
-    const branches = try a.dupe(Branch, s.meta.branches);
-    for (branches) |*br| if (mem.eql(u8, br.name, s.meta.branch)) {
-        br.head = head;
-        break;
-    };
     const offset = try s.journal.length(s.io);
     try s.journal.writePositionalAll(s.io, line, offset);
     try s.journal.writePositionalAll(s.io, "\n", offset + line.len);
@@ -351,14 +319,28 @@ fn publish(s: *Session, a: A, nodes: []const m.EventNode) !void {
     var next = s.meta;
     next.record_tip = head;
     next.head = head;
-    next.cwd = snap.shell.cwd;
     for (nodes) |n| next.account(n.kind);
+    try s.point(a, next, snap);
+}
+/// The journal watermark may advance, move sideways, or stay put after a rejected live turn.
+/// In all three cases meta publishes the same closed head, branch and working projection.
+fn point(s: *Session, a: A, meta: Meta, snap: c.WorkingSnapshot) !void {
+    var next = meta;
+    const branches = try mem.concat(a, Branch, &.{ s.meta.branches, &.{.{ .name = next.branch, .head = next.head }} });
     next.branches = branches;
+    for (branches[0..s.meta.branches.len]) |*br| if (mem.eql(u8, br.name, next.branch)) {
+        br.head = next.head;
+        next.branches = branches[0..s.meta.branches.len];
+        break;
+    };
+    next.cwd = snap.shell.cwd;
     next.context_hash = m.BlobHash.of(snap.bytes);
     next.intents = &.{};
     try s.writeMeta(next);
+    errdefer s.usable = false;
     try fs.atomic(s.io, s.working, "context.jsonl", snap.bytes);
 }
+
 fn draft(buf: []u8, epoch: m.Epoch) []const u8 {
     return std.fmt.bufPrint(buf, "edit-{d}.jsonl", .{@backingInt(epoch)}) catch unreachable;
 }
@@ -366,12 +348,10 @@ fn removeDraft(s: *Session, e: m.Epoch) !void {
     var b: [48]u8 = undefined;
     s.working.deleteFile(s.io, draft(&b, e)) catch |err| if (err != error.FileNotFound) return err;
 }
-pub fn begin(s: *Session) !Guard {
+pub fn begin(s: *Session, arena: A) !Guard {
     if (!s.usable) return error.ReopenRequired;
     if (s.meta.intents.len != 0) return error.EffectsUnknown;
-    var ar = std.heap.ArenaAllocator.init(s.gpa);
-    defer ar.deinit();
-    const snap = try s.snapshot(ar.allocator());
+    const snap = try s.snapshot(arena);
     const old = s.meta.epoch;
     var next = s.meta;
     next.epoch = try advance(old);
@@ -388,7 +368,7 @@ pub fn begin(s: *Session) !Guard {
     try fs.syncDir(s.working);
     try s.removeDraft(old);
     s.active = true;
-    return .{ .epoch = s.meta.epoch, .pre_head = s.meta.head, .pre_hash = s.meta.context_hash };
+    return .{ .epoch = s.meta.epoch, .pre_head = s.meta.head, .pre_hash = s.meta.context_hash, .snapshot = snap };
 }
 fn check(s: *const Session, g: Guard) !void {
     if (!s.usable) return error.ReopenRequired;
@@ -402,22 +382,16 @@ pub fn draftPath(s: *Session, a: A, g: Guard) ![]const u8 {
 pub fn checkIntent(s: *const Session, g: Guard, id: []const u8) !void {
     try s.check(g);
     if (id.len == 0) return error.InvalidCall;
-    var cursor: ?m.NodeId = s.meta.head;
-    while (cursor) |nid| {
-        const node = try s.tree().get(nid);
-        if (node.kind == .tool_exec and mem.eql(u8, node.kind.tool_exec.call_id, id)) return error.CallAlreadyExecuted;
-        cursor = node.parent_id;
-    }
+    var walk = s.tree().ancestors(s.meta.head);
+    while (try walk.next()) |node| if (node.kind == .tool_exec and mem.eql(u8, node.kind.tool_exec.call_id, id)) return error.CallAlreadyExecuted;
     for (s.meta.intents) |v| if (mem.eql(u8, v, id)) return error.EffectsUnknown;
 }
 pub fn markIntent(s: *Session, g: Guard, id: []const u8) !void {
     try s.checkIntent(g, id);
-    var ids: std.ArrayList([]const u8) = .empty;
-    defer ids.deinit(s.gpa);
-    try ids.appendSlice(s.gpa, s.meta.intents);
-    try ids.append(s.gpa, id);
+    const ids = try mem.concat(s.gpa, []const u8, &.{ s.meta.intents, &.{id} });
+    defer s.gpa.free(ids);
     var next = s.meta;
-    next.intents = ids.items;
+    next.intents = ids;
     try s.writeMeta(next);
 }
 fn readEdit(s: *Session, a: A, g: Guard) !fs.Read {
@@ -431,16 +405,6 @@ fn readEdit(s: *Session, a: A, g: Guard) !fs.Read {
     if (!mem.eql(u8, target, draft(&b, g.epoch))) return error.InvalidDraftLink;
     return fs.bounded(a, s.io, s.working, target, c.max_bytes);
 }
-fn validateEdit(s: *Session, a: A, bytes: []const u8) !void {
-    var allowed: std.ArrayList(m.BlobHash) = .empty;
-    var id: ?m.NodeId = s.meta.head;
-    while (id) |cur| {
-        const n = try s.tree().get(cur);
-        if (n.kind == .model_turn and n.kind.model_turn.status == .completed) try allowed.appendSlice(a, n.kind.model_turn.opaque_blobs);
-        id = n.parent_id;
-    }
-    try c.validateForTurn(a, bytes, allowed.items, s.meta.intents);
-}
 pub const Commit = struct { head: m.NodeId, diagnostic: ?[]const u8 };
 pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Commit {
     try s.check(g);
@@ -448,18 +412,19 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     var ar = std.heap.ArenaAllocator.init(s.gpa);
     defer ar.deinit();
     const a = ar.allocator();
-    var kinds: std.ArrayList(m.NodeKind) = .empty;
     var executed: usize = 0;
     for (turn) |k| switch (k) {
         .context_edit, .session_init => return error.InvalidBatch,
         .tool_exec => |tool| {
-            if (executed == s.meta.intents.len and tool.cancelled and tool.exit_code == null and tool.next_shell == null) continue;
             if (executed >= s.meta.intents.len or !mem.eql(u8, s.meta.intents[executed], tool.call_id)) return error.MissingIntent;
             executed += 1;
         },
         else => {},
     };
     if (executed != s.meta.intents.len) return error.MissingResult;
+    const storage = try a.alloc(m.EventNode, turn.len + 1);
+    var nodes = storage[1..];
+    for (turn, nodes) |k, *n| n.kind = k;
     var diagnosis: ?[]const u8 = null;
     const edit = s.readEdit(a, g) catch |err| switch (err) {
         error.FileNotFound, error.NotRegular, error.NotLink, error.InvalidDraftLink, error.FileChanged => r: {
@@ -470,39 +435,52 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     };
     if (edit.oversize) diagnosis = "ContextTooLarge";
     if (diagnosis == null and !m.BlobHash.of(edit.bytes).eql(g.pre_hash)) {
-        s.validateEdit(a, edit.bytes) catch |err| switch (err) {
+        c.validateForTurn(a, edit.bytes, g.snapshot.allowed, s.meta.intents) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => diagnosis = @errorName(err),
         };
         if (diagnosis == null) {
-            const hash = try s.putBlob(edit.bytes);
-            try kinds.append(a, .{ .context_edit = .{ .prev_hash = g.pre_hash, .snapshot_blob = hash } });
+            storage[0].kind = .{ .context_edit = .{ .prev_hash = g.pre_hash, .snapshot_blob = try s.putBlob(edit.bytes) } };
+            nodes = storage;
         }
     }
-    if (diagnosis != null) {
-        try fs.atomic(s.io, s.working, "context.jsonl.rejected", edit.bytes);
-        try fs.atomic(s.io, s.working, "context.jsonl", (try s.snapshot(a)).bytes);
-    }
-    try kinds.appendSlice(a, turn);
-    if (diagnosis) |why| {
-        var i = kinds.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (kinds.items[i] == .tool_exec) {
-                const tool = &kinds.items[i].tool_exec;
+    while (true) {
+        if (diagnosis) |why| {
+            try fs.atomic(s.io, s.working, "context.jsonl.rejected", edit.bytes);
+            try fs.atomic(s.io, s.working, "context.jsonl", g.snapshot.bytes);
+            var it = mem.reverseIterator(nodes);
+            while (it.nextPtr()) |n| if (n.kind == .tool_exec) {
+                const tool = &n.kind.tool_exec;
                 tool.head_tail_output = try a.print("{s}\n[context edit rejected: {s}]", .{ tool.head_tail_output, why });
                 break;
-            }
+            };
         }
+        var parent = g.pre_head;
+        for (nodes, 0..) |*n, i| {
+            n.* = .{ .id = @fromBackingInt(@intCast(s.nodes.items.len + i)), .parent_id = parent, .kind = n.kind, .ts_ms = ts_ms };
+            parent = n.id;
+        }
+        try s.check(g);
+        s.publish(a, nodes) catch |err| {
+            if (err != error.ContextTooLarge or !s.usable) return err;
+            if (nodes.len > turn.len) {
+                nodes = storage[1..];
+                diagnosis = @errorName(err);
+                continue;
+            }
+            // A full baseline may fit the result but not its extra rejection annotation.
+            if (diagnosis != null) {
+                for (nodes, turn) |*n, k| n.kind = k;
+                if (s.publish(a, nodes)) break else |plain| if (plain != error.ContextTooLarge or !s.usable) return plain;
+            }
+            // All intents matched live results above. No journal mutation; never do this on recovery.
+            try s.point(a, s.meta, g.snapshot);
+            s.active = false;
+            try s.removeDraft(g.epoch);
+            return err;
+        };
+        break;
     }
-    const nodes = try a.alloc(m.EventNode, kinds.items.len);
-    var parent = g.pre_head;
-    for (nodes, kinds.items, 0..) |*n, k, i| {
-        n.* = .{ .id = @fromBackingInt(@intCast(s.nodes.items.len + i)), .parent_id = parent, .kind = k, .ts_ms = ts_ms };
-        parent = n.id;
-    }
-    try s.check(g);
-    try s.publish(a, nodes);
     s.active = false;
     try s.removeDraft(g.epoch);
     return .{ .head = s.meta.head, .diagnostic = diagnosis };
@@ -526,22 +504,12 @@ pub fn selectHead(s: *Session, name: []const u8, head: m.NodeId, joined: ?Joined
     var ar = std.heap.ArenaAllocator.init(s.gpa);
     defer ar.deinit();
     const a = ar.allocator();
-    const snap = try s.project(a, head);
+    const snap = try s.project(a, s.tree(), head);
     if (!snap.closed) return error.OpenTurn;
-    var branches: std.ArrayList(Branch) = .empty;
-    try branches.appendSlice(a, s.meta.branches);
-    for (branches.items) |*br| {
-        if (mem.eql(u8, name, br.name)) {
-            br.head = head;
-            break;
-        }
-    } else try branches.append(a, .{ .name = name, .head = head });
     const old = s.meta.epoch;
-    var next: Meta = .{ .record_tip = s.meta.record_tip, .unpublished = s.meta.unpublished, .head = head, .epoch = try advance(old), .branch = name, .branches = branches.items, .intents = &.{}, .context_hash = m.BlobHash.of(snap.bytes) };
+    var next: Meta = .{ .record_tip = s.meta.record_tip, .unpublished = s.meta.unpublished, .epoch = try advance(old), .head = head, .branch = name, .branches = s.meta.branches, .context_hash = s.meta.context_hash, .intents = s.meta.intents };
     try s.restoreTelemetry(a, &next, snap.shell.cwd);
-    try s.writeMeta(next);
-    errdefer s.usable = false;
-    try fs.atomic(s.io, s.working, "context.jsonl", snap.bytes);
+    try s.point(a, next, snap);
     s.active = false;
     try s.removeDraft(old);
 }

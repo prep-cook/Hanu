@@ -32,11 +32,13 @@ pub const Failure = struct {
     }
 };
 pub const Decision = union(enum) { stop, incomplete, canceled, retry: u32 };
+pub const default_soft_s = 2700;
+pub const default_idle_s = 480;
 pub const Link = struct {
     opened_ms: ?i64 = null,
     last_ms: i64 = 0,
-    soft_s: u32 = 2700,
-    idle_s: u32 = 480,
+    soft_s: u32 = default_soft_s,
+    idle_s: u32 = default_idle_s,
     pub fn roll(l: Link, now: i64, boundary: enum { user, tools, prefix }) bool {
         if (boundary == .prefix) return true;
         const start = l.opened_ms orelse return false;

@@ -66,11 +66,8 @@ pub fn context(a: A, r: *rt) !O {
     var lines = std.mem.tokenizeScalar(u8, snap.bytes, '\n');
     var count: usize = 0;
     while (lines.next()) |line| : (count += 1) {
-        const parsed = try std.json.parseFromSlice(m.context.Row, a, line, .{});
-        defer parsed.deinit();
-        const row = parsed.value;
-        if (row.opaque_ref) |ref| try refs.put((try m.BlobHash.parse(ref)).digest, {});
-        if (row.opaque_refs) |list| for (list) |ref| try refs.put((try m.BlobHash.parse(ref)).digest, {});
+        const row = try std.json.parseFromSliceLeaky(m.context.Row, tmp, line, .{});
+        for (row.refs()) |ref| try refs.put((try m.BlobHash.parse(ref)).digest, {});
     }
     try o.info.replace(a, try tmp.print("head #{d} · {d} rows · {d} bytes / 8 MiB · {d} opaque blobs · {d} context edits\ncwd {s} · env_delta {d}", .{ @backingInt(r.session.meta.head), count, snap.bytes.len, refs.count(), r.session.meta.context_edits, snap.shell.cwd, snap.shell.env_delta.len }));
     try o.body.replace(a, snap.bytes);
@@ -200,5 +197,33 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
         if (act == .rewind) try t.expect(o.kind == .tree and o.entries.items[o.selected].id == act.rewind);
         if (o.kind == .tree) try t.expect(o.selected < @max(1, o.entries.items.len)) else try t.expect(o.top <= o.last());
         for (o.body.rows.items) |row| try t.expect(std.unicode.utf8ValidateSlice(o.body.text.items[row.start..row.end]));
+    }
+}
+
+test "rewind picker moves reverse video on real vaxis cells" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    var vx = try v.init(t.io, a, &env, .{});
+    defer vx.deinit(a, tty.writer());
+    try vx.resize(a, tty.writer(), .{ .rows = 8, .cols = 50, .x_pixel = 0, .y_pixel = 0 });
+    var o: O = .{ .a = a, .kind = .tree };
+    try o.entries.appendSlice(a, &.{ .{ .id = .root, .label = "root" }, .{ .id = @fromBackingInt(1), .label = "leaf" } });
+    for (0..2) |selected| {
+        o.selected = selected;
+        try o.render(a, vx.window());
+        var found: usize = 0;
+        for (0..8) |y| {
+            const row: u16 = @intCast(y);
+            const cell = vx.window().readCell(2, row).?;
+            if (!std.mem.eql(u8, cell.char.grapheme, "r") and !std.mem.eql(u8, cell.char.grapheme, "l")) continue;
+            try t.expectEqual(selected == @intFromBool(cell.char.grapheme[0] == 'l'), cell.style.reverse);
+            found += 1;
+        }
+        try t.expectEqual(@as(usize, 2), found);
     }
 }

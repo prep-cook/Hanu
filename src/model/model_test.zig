@@ -86,3 +86,13 @@ test "edit cannot jump over an unfinished turn or borrow a future opaque referen
     nodes[2].parent_id = .root;
     try t.expectError(error.UnauthorizedBlob, c.materialize(a, .{ .nodes = &nodes }, nodes[3].id, &blobs));
 }
+
+test "opaque spellings are mutually exclusive even when both refs are authorized" {
+    const other = m.BlobHash.of("two");
+    const bytes = try t.allocator.print("{{\"kind\":\"assistant\",\"opaque_ref\":\"{s}\",\"opaque_refs\":[\"{s}\"]}}", .{ h.hex(), other.hex() });
+    defer t.allocator.free(bytes);
+    try t.expectError(error.InvalidRow, c.validateForTurn(t.allocator, bytes, &.{ h, other }, &.{}));
+    const plural = try t.allocator.print("{{\"kind\":\"assistant\",\"opaque_refs\":[\"{s}\",\"{s}\"]}}", .{ h.hex(), other.hex() });
+    defer t.allocator.free(plural);
+    try c.validateWorkingContext(t.allocator, plural, &.{ h, other });
+}

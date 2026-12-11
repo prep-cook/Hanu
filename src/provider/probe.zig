@@ -8,7 +8,7 @@ pub const Usage = codec.Usage;
 pub const Result = union(enum) { completed: Usage, http_status: std.http.Status };
 pub const Options = struct { headers: []const std.http.Header = &.{}, effort: []const u8 = "medium", http_url: []const u8, key: []const u8, model: []const u8, wire: Wire };
 pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Result {
-    var s = try transport.Session.init(a, io, .{ .url = opts.http_url, .key = opts.key, .headers = opts.headers, .policy = .{ .enabled = false, .max_attempts = 1 } });
+    var s = try transport.Session.init(a, io, .{ .url = opts.http_url, .key = opts.key, .headers = opts.headers, .mode = if (opts.wire == .ws) .ws else .sse, .policy = .{ .enabled = false, .max_attempts = 1 } });
     defer s.deinit();
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
@@ -17,7 +17,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Result {
     var buf: [2]Race = undefined;
     var race = std.Io.Select(Race).init(io, &buf);
     defer race.cancelDiscard();
-    try race.concurrent(.request, transport.Session.attempt, .{ &s, ar.allocator(), segment.Budget.init(if (opts.wire == .ws) .ws else .sse), codec.Input{ .effort = opts.effort, .model = opts.model, .messages = &.{"Reply OK."} }, fence.issue(), transport.Observer{} });
+    try race.concurrent(.request, transport.Session.attempt, .{ &s, ar.allocator(), try s.budget(true, opts.model), codec.Input{ .effort = opts.effort, .model = opts.model, .messages = &.{"Reply OK."} }, fence.issue(), transport.Observer{} });
     try race.concurrent(.timeout, std.Io.sleep, .{ io, .fromSeconds(20), .awake });
     const res = switch (try race.await()) {
         .request => |r| try r,

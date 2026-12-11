@@ -20,9 +20,9 @@ test "valid edit before new nodes, stable branch head, torn tail repaired after 
         var s = try S.create(t.allocator, t.io, tmp.dir, init());
         defer s.close();
         try t.expectError(error.WouldBlock, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash));
-        const stale = try s.begin();
+        const stale = try s.begin(a);
         const old = try s.draftPath(a, stale);
-        const g = try s.begin();
+        const g = try s.begin(a);
         try t.expectError(error.StaleTurn, s.commit(stale, &turn, 0));
         try tmp.dir.writeFile(t.io, .{ .sub_path = old, .data = "late garbage" });
         // Simulate an editor replacing the visible file, not just writing through a symlink.
@@ -60,14 +60,14 @@ test "invalid, oversized and unauthorized drafts never replace the closed baseli
     defer s.close();
     const h = try s.putBlob("not authorized by any ancestor");
     for ([_][]const u8{ "{broken", try a.print("{{\"kind\":\"assistant\",\"opaque_ref\":\"{s}\"}}", .{h.hex()}) }) |bad| {
-        const g = try s.begin();
+        const g = try s.begin(a);
         try tmp.dir.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = bad });
         const result = try s.commit(g, &turn, 0);
         try t.expect(result.diagnostic != null);
         try t.expectEqualStrings(bad, try s.working.readFileAlloc(t.io, "context.jsonl.rejected", a, .unlimited));
         try m.context.validateWorkingContext(a, (try s.snapshot(a)).bytes, &.{});
     }
-    const g = try s.begin();
+    const g = try s.begin(a);
     const f = try tmp.dir.openFile(t.io, try s.draftPath(a, g), .{ .mode = .write_only });
     defer f.close(t.io);
     try f.setLength(t.io, m.context.max_bytes + 1);
@@ -83,7 +83,7 @@ test "unpublished complete batch is not the head; pending intent means effects u
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, init());
         defer s.close();
-        const g = try s.begin();
+        const g = try s.begin(a);
         try s.markIntent(g, "x");
         try t.expectError(error.EffectsUnknown, s.markIntent(g, "x"));
         const prior = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
@@ -95,7 +95,7 @@ test "unpublished complete batch is not the head; pending intent means effects u
     defer s.close();
     try t.expectEqual(m.NodeId.root, s.meta.head);
     try t.expectEqualStrings("x", s.meta.intents[0]);
-    try t.expectError(error.EffectsUnknown, s.begin());
+    try t.expectError(error.EffectsUnknown, s.begin(a));
 }
 test "complete corruption, invalid parents, missing or altered blobs fail closed" {
     var tmp = t.tmpDir(.{});
@@ -108,7 +108,7 @@ test "complete corruption, invalid parents, missing or altered blobs fail closed
         var s = try S.create(t.allocator, t.io, tmp.dir, init());
         defer s.close();
         h = try s.putBlob("private");
-        const g = try s.begin();
+        const g = try s.begin(a);
         _ = try s.commit(g, &.{.{ .model_turn = .{ .opaque_blobs = &.{h} } }}, 0);
     }
     const journal = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
@@ -139,7 +139,7 @@ test "a closed draft cannot steal the call ID of the about-to-be-published batch
     const a = ar.allocator();
     var s = try S.create(t.allocator, t.io, tmp.dir, init());
     defer s.close();
-    const g = try s.begin();
+    const g = try s.begin(a);
     try s.markIntent(g, "live");
     const collision = "{\"kind\":\"assistant\",\"tool_calls\":[{\"call_id\":\"live\",\"args\":{\"command\":\"true\"}}]}\n{\"kind\":\"tool_output\",\"call_id\":\"live\",\"output\":\"stale\"}\n";
     try tmp.dir.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = collision });
@@ -159,7 +159,7 @@ test "telemetry travels with the published head and rebuilds old-format meta on 
         var s = try S.create(t.allocator, t.io, d.dir, init());
         defer s.close();
         try s.setStatus(.working);
-        const g = try s.begin();
+        const g = try s.begin(a);
         _ = try s.commit(g, &.{.{ .model_turn = .{ .assistant_text = "ok", .usage = .{ .input = 5, .cached = 2, .output = 3 } } }}, 0);
         try t.expectEqualStrings("/", s.meta.cwd);
         try t.expectEqual(@as(u64, 1), s.meta.turn_count);
@@ -178,11 +178,14 @@ test "telemetry travels with the published head and rebuilds old-format meta on 
 }
 
 test "selecting a head settles exactly the joined generation, never a recovered unknown effect" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
     var d = t.tmpDir(.{});
     defer d.cleanup();
     var s = try S.create(t.allocator, t.io, d.dir, init());
     defer s.close();
-    const g = try s.begin();
+    const g = try s.begin(a);
     try s.markIntent(g, "joined");
     const bad = [_]m.ToolExec{.{ .call_id = "other" }};
     try t.expectError(error.MissingResult, s.selectHead("alt", .root, .{ .guard = g, .results = &bad }));
@@ -218,7 +221,7 @@ fn lineage(_: void, smith: *t.Smith) !void {
                 count += 1;
                 parents[count] = refs[branch].?;
                 const name = try a.print("node:{d}", .{count});
-                _ = try store.commit(try store.begin(), &.{.{ .model_turn = .{ .assistant_text = name, .usage = .{ .output = 1 } } }}, 0);
+                _ = try store.commit(try store.begin(a), &.{.{ .model_turn = .{ .assistant_text = name, .usage = .{ .output = 1 } } }}, 0);
                 refs[branch] = count;
             },
             1, 2 => {
@@ -269,9 +272,9 @@ test "the picker can revisit detached published ends but never adopt a synced un
     {
         var s = try S.create(t.allocator, t.io, d.dir, init());
         defer s.close();
-        kept = (try s.commit(try s.begin(), &turn, 0)).head;
+        kept = (try s.commit(try s.begin(a), &turn, 0)).head;
         try s.selectHead("main", .root, null);
-        const g = try s.begin();
+        const g = try s.begin(a);
         const published = try d.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
         hidden = (try s.commit(g, &turn, 1)).head;
         try fs.atomic(t.io, s.dir, "meta.json", published);
@@ -282,7 +285,52 @@ test "the picker can revisit detached published ends but never adopt a synced un
         try t.expect(s.boundary(kept) and !s.boundary(hidden));
         try t.expectError(error.InvalidBranch, s.selectHead("bad", hidden, null));
         try s.selectHead("detached", kept, null);
-        _ = try s.commit(try s.begin(), &turn, 2);
+        _ = try s.commit(try s.begin(a), &turn, 2);
         try t.expect(!s.boundary(hidden));
     }
+}
+
+test "final projection overflow rejects a valid draft; baseline overflow settles only a proven joined turn" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const call: m.Call = .{ .call_id = "joined", .args = .{ .command = "pwd" } };
+    const tool_turn = [_]m.NodeKind{ .{ .model_turn = .{ .tool_calls = &.{call} } }, .{ .tool_exec = .{ .call_id = call.call_id, .exit_code = 0, .head_tail_output = "joined" } } };
+    const payload = try a.alloc(u8, m.context.max_bytes - 80);
+    @memset(payload, 'x');
+    var head: m.NodeId = undefined;
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, init());
+        defer s.close();
+        const g = try s.begin(a);
+        const draft = try a.print("{{\"kind\":\"note\",\"text\":\"{s}\"}}\n", .{payload});
+        try m.context.validateWorkingContext(a, draft, &.{});
+        try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = draft });
+        try s.markIntent(g, call.call_id);
+        const pass = try s.commit(g, &tool_turn, 1);
+        try t.expectEqualStrings("ContextTooLarge", pass.diagnostic.?);
+        try t.expectEqualStrings(draft, try s.working.readFileAlloc(t.io, "context.jsonl.rejected", a, .unlimited));
+        try t.expect(s.nodes.items.len == 3 and s.nodes.items[1].kind == .model_turn);
+        try t.expect(std.mem.find(u8, (try s.snapshot(a)).bytes, "context edit rejected: ContextTooLarge") != null);
+        try s.selectHead("big", .root, null);
+        head = (try s.commit(try s.begin(a), &.{.{ .model_turn = .{ .assistant_text = payload } }}, 2)).head;
+        const before = try s.begin(a);
+        const len = s.nodes.items.len;
+        const ends = s.ends.items.len;
+        const journal = try s.journal.length(t.io);
+        try t.expectError(error.MissingIntent, s.commit(before, &.{ .{ .model_turn = tool_turn[0].model_turn }, .{ .tool_exec = .{ .cancelled = true, .call_id = call.call_id } } }, 2));
+        try s.markIntent(before, call.call_id);
+        try t.expectError(error.ContextTooLarge, s.commit(before, &tool_turn, 3));
+        try t.expect(s.usable and !s.active and s.meta.intents.len == 0 and s.nodes.items.len == len and s.ends.items.len == ends);
+        try t.expectEqual(head, s.meta.head);
+        try t.expectEqual(journal, try s.journal.length(t.io));
+        try t.expectEqualStrings(before.snapshot.bytes, try s.working.readFileAlloc(t.io, "context.jsonl", a, .unlimited));
+    }
+    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash);
+    defer s.close();
+    try t.expectEqual(head, (try s.begin(a)).pre_head);
+    try s.selectHead("main", .root, null);
+    _ = try s.commit(try s.begin(a), &turn, 4);
 }

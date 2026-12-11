@@ -39,8 +39,8 @@ const Settings = struct {
     transport: Transport = .auto,
     reasoning_effort: []const u8 = "medium",
     store: bool = false,
-    ws_soft_ttl_s: u32 = 2700,
-    ws_idle_ttl_s: u32 = 480,
+    ws_soft_ttl_s: u32 = provider.segment.default_soft_s,
+    ws_idle_ttl_s: u32 = provider.segment.default_idle_s,
     extra_headers: []const std.http.Header = &.{},
     skills_dirs: []const []const u8 = &.{ "~/.agents/skills", ".hanu/skills" },
     retry: Retry = .{},
@@ -184,14 +184,14 @@ pub fn load(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: [
     if (s.ws_soft_ttl_s == 0 or s.ws_idle_ttl_s == 0 or std.meta.stringToEnum(enum { none, minimal, low, medium, high, xhigh }, s.reasoning_effort) == null) return error.InvalidConfig;
     if (s.model.len == 0 or s.api_key_env.len == 0 or mem.findAny(u8, s.api_key_env, "=\x00") != null) return error.InvalidConfig;
     const urls = try endpoints(arena, s.base_url);
-    const data = absolute(env, "XDG_DATA_HOME") orelse if (home.len != 0) try Io.Dir.path.join(arena, &.{ home, ".local/share" }) else null;
-    const root = if (data) |dir| root: {
-        const canon = try project.realPathFileAlloc(io, ".", arena);
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(canon, &digest, .{});
-        break :root try Io.Dir.path.join(arena, &.{ dir, "hanu/sessions", &std.fmt.bytesToHex(digest, .lower) });
-    } else null;
-    return .{ .settings = s, .urls = urls, .home = home, .session_root = root };
+    return .{ .settings = s, .urls = urls, .home = home, .session_root = try sessionRoot(arena, io, project, env) };
+}
+pub fn sessionRoot(arena: Allocator, io: Io, project: Io.Dir, env: *const Env) !?[]const u8 {
+    const dir = absolute(env, "XDG_DATA_HOME") orelse try Io.Dir.path.join(arena, &.{ absolute(env, "HOME") orelse return null, ".local/share" });
+    const canon = try project.realPathFileAlloc(io, ".", arena);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(canon, &digest, .{});
+    return try Io.Dir.path.join(arena, &.{ dir, "hanu/sessions", &std.fmt.bytesToHex(digest, .lower) });
 }
 
 test {

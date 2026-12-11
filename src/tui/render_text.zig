@@ -282,6 +282,7 @@ pub fn paint(d: *const Doc, w: v.Window, y: u16, row: Row, base: v.Style) void {
         style.bold = style.bold or md.bold;
         style.dim = style.dim or md.dim;
         style.italic = style.italic or md.italic;
+        style.reverse = style.reverse or md.reverse;
         const glyph = g.bytes(text);
         const n = v.gwidth.gwidth(glyph, .unicode);
         if (n == 0) continue;
