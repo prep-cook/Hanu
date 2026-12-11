@@ -42,6 +42,16 @@ pub const MeterSnapshot = struct {
     cost_microusd: u64 = 0,
     turn: u64 = 0,
     elapsed_s: u64 = 0,
+    pub fn include(m: *MeterSnapshot, turn_usage: MeterSnapshot) void {
+        m.input +|= turn_usage.input;
+        m.cached +|= turn_usage.cached;
+        m.output +|= turn_usage.output;
+        m.turn += 1;
+        m.context = turn_usage.context;
+        m.capacity = turn_usage.capacity;
+        m.cost_microusd +|= turn_usage.cost_microusd;
+        m.elapsed_s = turn_usage.elapsed_s;
+    }
     pub fn formatForModel(m: MeterSnapshot, a: std.mem.Allocator) ![]const u8 {
         return a.print("[meter ctx={d}/{d} in={d} cached={d} out={d} cost=${d}.{d:0>6} turn={d} elapsed={d}s]", .{ m.context, m.capacity, m.input, m.cached, m.output, m.cost_microusd / 1_000_000, m.cost_microusd % 1_000_000, m.turn, m.elapsed_s });
     }

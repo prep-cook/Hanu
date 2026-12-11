@@ -4,6 +4,9 @@ const m = @import("hanu_model");
 const A = std.mem.Allocator;
 const st = "\x1b\\";
 pub const clear = "\x1b]7501;state=clear:app=hanu" ++ st;
+pub fn isStatusQuery(bytes: []const u8) bool {
+    return std.mem.eql(u8, bytes, "\x1b]7501;?" ++ st) or std.mem.eql(u8, bytes, "\x1b]7501;?\x07");
+}
 fn clean(buf: []u8, text: []const u8, multiline: bool) []const u8 {
     var at: usize = 0;
     var i: usize = 0;

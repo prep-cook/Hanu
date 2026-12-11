@@ -148,3 +148,31 @@ test "a closed draft cannot steal the call ID of the about-to-be-published batch
     try t.expectEqualStrings(collision, try s.working.readFileAlloc(t.io, "context.jsonl.rejected", a, .unlimited));
     try t.expectEqual(@as(usize, 0), s.meta.intents.len);
 }
+
+test "telemetry travels with the published head and rebuilds old-format meta on recovery" {
+    var d = t.tmpDir(.{});
+    defer d.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    {
+        var s = try S.create(t.allocator, t.io, d.dir, init());
+        defer s.close();
+        try s.setStatus(.working);
+        const g = try s.begin();
+        _ = try s.commit(g, &.{.{ .model_turn = .{ .assistant_text = "ok", .usage = .{ .input = 5, .cached = 2, .output = 3 } } }}, 0);
+        try t.expectEqualStrings("/", s.meta.cwd);
+        try t.expectEqual(@as(u64, 1), s.meta.turn_count);
+        try t.expectEqual(@as(u64, 2), s.meta.usage.cached);
+        try t.expectEqual(.working, s.meta.status);
+        const prior = try std.json.Stringify.valueAlloc(a, .{ .head = s.meta.head, .branches = s.meta.branches, .branch = s.meta.branch, .epoch = s.meta.epoch, .context_hash = s.meta.context_hash, .intents = s.meta.intents }, .{});
+        try fs.atomic(t.io, s.dir, "meta.json", prior);
+    }
+    var r = try S.recover(t.allocator, t.io, d.dir, init().base_env_hash);
+    defer r.close();
+    try t.expectEqual(.idle, r.meta.status);
+    try t.expectEqual(@as(u64, 1), r.meta.turn_count);
+    try t.expectEqual(@as(u64, 3), r.meta.usage.output);
+    try r.selectHead("main", .root);
+    try t.expectEqual(@as(u64, 0), r.meta.turn_count);
+}

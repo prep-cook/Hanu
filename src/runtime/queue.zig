@@ -9,7 +9,7 @@ pub const Kind = enum { model, exec, timer };
 pub const Key = struct { epoch: m.Epoch, attempt: u64 };
 pub const Event = struct {
     key: Key,
-    data: union(enum) { command: Command, preview: p.codec.Notice, ended: Kind, wake: ?p.transport.Ticket },
+    data: union(enum) { command: Command, preview: p.codec.Notice, output: struct { id: []const u8, text: []const u8, total: u64 }, ended: Kind, wake: ?p.transport.Ticket },
     owned: ?*std.heap.ArenaAllocator = null,
     pub fn release(e: Event, a: std.mem.Allocator) void {
         if (e.owned) |ar| {
@@ -86,6 +86,40 @@ pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
     q.len += 1;
     q.ready.signal(io);
 }
+// Advisory tail snapshot. Never wait for a full mailbox or for the renderer; replace an
+// older snapshot of the same call. The worker continues to drain both pipes on all paths.
+pub fn output(q: *Q, io: Io, a: std.mem.Allocator, key: Key, id: []const u8, parts: [2][]const u8, total: u64) void {
+    if (!q.mutex.tryLock()) return;
+    defer q.mutex.unlock(io);
+    for (q.items[0..q.len], 0..) |e, i| if (e.data == .output and std.meta.eql(e.key, key) and std.mem.eql(u8, e.data.output.id, id)) {
+        q.remove(i).release(a);
+        break;
+    };
+    if (q.len >= 248) return;
+    const ar = a.create(std.heap.ArenaAllocator) catch return;
+    ar.* = .init(a);
+    const g = ar.allocator();
+    const last = parts[1][parts[1].len - @min(parts[1].len, 4096) ..];
+    const first = parts[0][parts[0].len - @min(parts[0].len, 4096 - last.len) ..];
+    const e: Event = .{ .key = key, .owned = ar, .data = .{ .output = .{ .id = g.dupe(u8, id) catch {
+        ar.deinit();
+        a.destroy(ar);
+        return;
+    }, .text = std.mem.concat(g, u8, &.{ first, last }) catch {
+        ar.deinit();
+        a.destroy(ar);
+        return;
+    }, .total = total } } };
+    q.items[q.len] = e;
+    q.len += 1;
+    q.ready.signal(io);
+}
+pub fn popCommand(q: *Q, io: Io) ?Event {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    for (q.items[0..q.len], 0..) |e, i| if (e.data == .command) return q.remove(i);
+    return null;
+}
 pub fn take(q: *Q, io: Io, want: Kind) !Event {
     try q.mutex.lock(io);
     defer q.mutex.unlock(io);
@@ -94,6 +128,7 @@ pub fn take(q: *Q, io: Io, want: Kind) !Event {
         for (q.items[0..q.len], 0..) |e, i| switch (e.data) {
             .command => return q.remove(i),
             .preview => if (want == .model) return q.remove(i),
+            .output => if (want == .exec) return q.remove(i),
             .ended => |k| if (k == want) return q.remove(i),
             .wake => if (want == .timer) return q.remove(i),
         };

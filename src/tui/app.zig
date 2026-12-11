@@ -1,0 +1,393 @@
+//! One Linux TTY owner: drain input and worker notifications, then paint one vaxis frame.
+const std = @import("std");
+const v = @import("vaxis");
+const rt = @import("hanu_runtime");
+const proto = @import("term_proto");
+const View = @import("view.zig");
+const input = @import("input.zig");
+const Io = std.Io;
+const A = std.mem.Allocator;
+const linux = std.os.linux;
+const posix = std.posix;
+const App = @This();
+a: A,
+io: Io,
+engine: *rt,
+view: View,
+skills: []const []const u8,
+efd: posix.fd_t,
+editor: input.Editor = .{},
+decoder: input.Decoder = .{},
+worker: ?Io.Future(void) = null,
+finished: std.atomic.Value(bool) = .init(false),
+quitting: bool = false,
+clear_on_idle: bool = false,
+esc_at: i64 = 0,
+next_stream_frame: i64 = 0,
+terminal: *v.Vaxis,
+tty: *v.tty.PosixTty,
+fn wake(s: *App) void {
+    const one: u64 = 1;
+    while (true) switch (linux.errno(linux.write(s.efd, std.mem.asBytes(&one), 8))) {
+        .SUCCESS, .AGAIN => return,
+        .INTR => continue,
+        else => return,
+    };
+}
+fn resized(ptr: *anyopaque) void {
+    const s: *App = @ptrCast(@alignCast(ptr));
+    s.wake();
+}
+fn observe(ptr: *anyopaque, e: rt.Report) !void {
+    const s: *App = @ptrCast(@alignCast(ptr));
+    try s.view.mutex.lock(s.io);
+    defer s.view.mutex.unlock(s.io);
+    try s.view.update(e);
+    // hc also waits for a pause before injecting text. Coalesce passive deltas while
+    // keeping key/resize, phase changes and the first preview responsive.
+    switch (e) {
+        .text, .reasoning, .tool_preview => {
+            const ms = Io.Clock.awake.now(s.io).toMilliseconds();
+            if (ms < s.next_stream_frame) return;
+            s.next_stream_frame = ms + 1000;
+        },
+        .tool_started, .user => s.next_stream_frame = 0,
+        else => {},
+    }
+    s.wake();
+}
+fn turn(s: *App, msg: ?[]const u8) void {
+    defer {
+        if (msg) |b| s.a.free(b);
+        s.finished.store(true, .release);
+        s.wake();
+    }
+    s.engine.run(msg) catch |err| {
+        if (err != error.Canceled and err != error.ProviderFailed and err != error.MissingCredential) {
+            s.view.mutex.lockUncancelable(s.io);
+            defer s.view.mutex.unlock(s.io);
+            s.view.note(@errorName(err)) catch {};
+        }
+    };
+}
+fn start(s: *App, msg: ?[]const u8) !void {
+    const owned = if (msg) |b| try s.a.dupe(u8, b) else null;
+    errdefer if (owned) |b| s.a.free(b);
+    s.finished.store(false, .release);
+    s.worker = try s.io.concurrent(turn, .{ s, owned });
+}
+fn endTurn(s: *App) !void {
+    if (s.worker == null or !s.finished.load(.acquire)) return;
+    s.worker.?.await(s.io);
+    s.worker = null;
+    try s.engine.drainCommands();
+    if (s.clear_on_idle) {
+        s.view.clearHistory();
+        s.clear_on_idle = false;
+    }
+    if (s.engine.steered != 0) try s.start(null);
+}
+fn stop(s: *App) void {
+    if (s.worker) |*f| {
+        s.engine.post(.cancel) catch {};
+        f.await(s.io);
+    }
+    s.editor.deinit(s.a);
+}
+fn ctl(s: *App, c: rt.Command) !void {
+    try s.engine.post(c);
+    if (s.worker == null) try s.engine.drainCommands();
+}
+fn note(s: *App, msg: []const u8) !void {
+    try s.view.mutex.lock(s.io);
+    defer s.view.mutex.unlock(s.io);
+    try s.view.note(msg);
+}
+fn complete(s: *App) !void {
+    const prefix = s.editor.bytes.items;
+    if (!std.mem.startsWith(u8, prefix, "/")) return;
+    for ([_][]const u8{ "/retry status", "/retry on", "/retry off", "/clear", "/help", "/skill " }) |name| if (std.mem.startsWith(u8, name, prefix) and name.len > prefix.len) {
+        try s.editor.set(s.a, name);
+        return;
+    };
+    if (std.mem.cutPrefix(u8, prefix, "/skill ")) |name| {
+        for (s.skills) |line| {
+            const skill = std.mem.sliceTo(line, ' ');
+            if (std.mem.startsWith(u8, skill, name)) {
+                const text = try s.a.print("/skill {s}", .{skill});
+                defer s.a.free(text);
+                try s.editor.set(s.a, text);
+                return;
+            }
+        }
+    }
+    try s.note("no completion");
+}
+fn skillPrompt(a: A, skills: []const []const u8, line: []const u8) !?[]const u8 {
+    const arg = std.mem.cutPrefix(u8, line, "/skill ") orelse return null;
+    const name = std.mem.trim(u8, arg, " ");
+    for (skills) |skill| if (std.mem.eql(u8, std.mem.sliceTo(skill, ' '), name)) return try a.print("Use skill {s}", .{skill});
+    return null;
+}
+fn submit(s: *App) !void {
+    const line = s.editor.bytes.items;
+    defer s.editor.clear();
+    if (std.mem.eql(u8, line, "/help")) {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        try s.view.banner("/retry [on|off|status] · /clear · /skill NAME (Tab) · /help\nPgUp/PgDn, wheel, Home/End · Ctrl+O Bash · Ctrl+T Thinking · Alt/Shift+Enter newline");
+        return;
+    }
+    if (std.mem.eql(u8, line, "/clear")) {
+        try s.ctl(.clear);
+        if (s.worker != null) s.clear_on_idle = true else s.view.clearHistory();
+        return;
+    }
+    if (std.mem.eql(u8, line, "/retry") or std.mem.startsWith(u8, line, "/retry ")) {
+        const cmd = rt.retryCommand(line) catch {
+            try s.note("/retry [on|off|status]");
+            return;
+        };
+        try s.ctl(cmd);
+        return;
+    }
+    var temp = std.heap.ArenaAllocator.init(s.a);
+    defer temp.deinit();
+    var msg: []const u8 = line;
+    if (std.mem.eql(u8, line, "/skill") or std.mem.startsWith(u8, line, "/skill ")) {
+        msg = (try skillPrompt(temp.allocator(), s.skills, line)) orelse {
+            try s.note("Type /skill and press Tab to complete a skill name");
+            return;
+        };
+    }
+    if (s.worker != null) {
+        s.ctl(.{ .steer = msg }) catch |err| if (err == error.QueueFull) {
+            try s.note("input queue full; not sent");
+        } else return err;
+    } else try s.start(msg);
+}
+pub fn event(s: *App, e: input.Event) !void {
+    switch (e) {
+        .query => {
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            try s.view.emitStatus();
+        },
+        .keyboard => {
+            if (!s.terminal.caps.kitty_keyboard) {
+                s.terminal.caps.kitty_keyboard = true;
+                try s.terminal.enableDetectedFeatures(s.tty.writer());
+            }
+        },
+        .wheel => |dy| {
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            s.view.scroll(@as(i64, dy) * 3);
+        },
+        .key => |k| {
+            const now = Io.Clock.awake.now(s.io).toMilliseconds();
+            const action = try s.editor.press(s.a, k.k, k.pasted, s.worker != null, now);
+            switch (action) {
+                .none => {},
+                .submit => try s.submit(),
+                .exit => s.quitting = true,
+                .hint => try s.note("Ctrl-C again within 1.5s to exit"),
+                .cancel => try s.ctl(.cancel),
+                .complete => try s.complete(),
+                .too_long => try s.note("editor limit: 64 KiB"),
+                else => {
+                    try s.view.mutex.lock(s.io);
+                    defer s.view.mutex.unlock(s.io);
+                    switch (action) {
+                        .page_up => s.view.scroll(-@as(i64, @intCast(s.view.page_size))),
+                        .page_down => s.view.scroll(@intCast(s.view.page_size)),
+                        .home => s.view.home(),
+                        .end => s.view.end(),
+                        .thinking => s.view.toggle(.thought),
+                        .card => s.view.toggle(.bash),
+                        else => unreachable,
+                    }
+                },
+            }
+        },
+    }
+}
+fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
+    _ = frame.reset(.retain_capacity);
+    var size = try s.tty.getWinsize();
+    if (size.cols == 0) size.cols = 80;
+    if (size.rows == 0) size.rows = 24;
+    if (size.cols != s.terminal.screen.width or size.rows != s.terminal.screen.height) try s.terminal.resize(s.a, s.tty.writer(), size);
+    try s.view.mutex.lock(s.io);
+    defer s.view.mutex.unlock(s.io);
+    const w = s.tty.writer();
+    // hc 0.1.17 reports its immutable launch directory and separately samples the
+    // foreground process cwd. Mirror only committed cwd, never an in-flight Bash cd.
+    if (s.view.cwd_dirty) {
+        s.view.cwd_dirty = false;
+        std.process.setCurrentPath(s.io, s.view.cwd.items) catch |err| try s.view.note(@errorName(err));
+    }
+    if (s.view.pending.items.len != 0) {
+        try w.writeAll(s.view.pending.items);
+        try w.flush();
+        s.view.pending.clearRetainingCapacity();
+    }
+    try s.view.render(frame.allocator(), s.terminal.window(), &s.editor);
+    try s.terminal.render(w);
+    if (!s.view.ready) {
+        s.view.ready = true;
+        try s.view.emitStatus();
+        try w.writeAll(s.view.pending.items);
+        try w.flush();
+        s.view.pending.clearRetainingCapacity();
+    } // first idle only after the first rendered, input-ready frame
+    // A purely decorative repaint must leave a quiet interval for hc's input-settle gate.
+    // Keyboard, resize, tool bytes and phase changes still wake poll immediately.
+    return if (s.view.status == .working) 1000 else -1;
+}
+fn loop(s: *App, initial: ?[]const u8) !void {
+    var frame = std.heap.ArenaAllocator.init(s.a);
+    defer frame.deinit();
+    var first = initial;
+    while (!s.quitting) {
+        try s.endTurn();
+        var timeout = try s.draw(&frame);
+        if (first) |msg| {
+            first = null;
+            try s.start(msg);
+        }
+        if (s.decoder.len != 0 and !s.decoder.pasting) {
+            const left: i32 = @intCast(std.math.clamp(s.esc_at - Io.Clock.awake.now(s.io).toMilliseconds(), 0, 1000));
+            timeout = if (timeout < 0) left else @min(left, timeout);
+        }
+        var fds = [_]posix.pollfd{ .{ .fd = s.tty.fd.handle, .events = posix.POLL.IN }, .{ .fd = s.efd, .events = posix.POLL.IN } };
+        var n = try posix.poll(&fds, timeout);
+        if (n == 0 and s.decoder.len != 0 and !s.decoder.pasting and Io.Clock.awake.now(s.io).toMilliseconds() >= s.esc_at) try s.decoder.expire(s);
+        while (n > 0 and !s.quitting) {
+            if (fds[1].revents != 0) {
+                var word: u64 = undefined;
+                _ = try posix.read(s.efd, std.mem.asBytes(&word));
+                try s.endTurn();
+            }
+            if (fds[0].revents != 0) {
+                var buf: [8192]u8 = undefined;
+                const got = try s.tty.read(&buf);
+                if (got == 0) return;
+                try s.decoder.feed(s, buf[0..got]);
+                s.esc_at = Io.Clock.awake.now(s.io).toMilliseconds() + @as(i64, if (s.decoder.len == 1 and s.decoder.buf[0] == 27) 25 else 500);
+            }
+            n = try posix.poll(&fds, 0);
+        }
+    }
+}
+pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, out: *Io.Writer) !void {
+    const raw = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+    if (linux.errno(raw) != .SUCCESS) return error.NoWakeDescriptor;
+    const fd: posix.fd_t = @intCast(raw);
+    defer _ = linux.close(fd);
+    var hb: [posix.HOST_NAME_MAX]u8 = undefined;
+    const host = posix.gethostname(&hb) catch "localhost";
+    const launch_dir = try Io.Dir.cwd().openDir(io, ".", .{});
+    defer launch_dir.close(io);
+    defer std.process.setCurrentDir(io, launch_dir) catch {};
+    var ttybuf: [16384]u8 = undefined;
+    var tty = try v.tty.PosixTty.init(io, &ttybuf);
+    defer {
+        tty.deinit();
+        out.print("Hanu session {s} · hanu --resume {s} · hanu log {s}\n", .{ opts.session_id, opts.session_id, opts.session_id }) catch {};
+        out.flush() catch {};
+    }
+    var vx = try v.init(io, gpa, base, .{ .kitty_keyboard_flags = .{ .report_all_as_ctl_seqs = false, .report_text = false } });
+    defer {
+        const reset_unicode = vx.caps.unicode == .unicode and !vx.caps.explicit_width;
+        vx.deinit(gpa, tty.writer());
+        if (reset_unicode) tty.writer().writeAll(v.ctlseqs.unicode_reset) catch {};
+        tty.writer().writeAll(proto.clear) catch {};
+        tty.writer().flush() catch {};
+    }
+    var app: App = .{ .a = gpa, .io = io, .engine = undefined, .view = .{ .a = gpa, .io = io, .host = host, .model = opts.model, .effort = opts.reasoning_effort, .branch = "main" }, .skills = opts.skills, .efd = fd, .terminal = &vx, .tty = &tty };
+    defer app.view.deinit();
+    var engine = try rt.init(gpa, io, dir, base, cwd, opts, resuming, .{ .ptr = &app, .receive = observe });
+    defer engine.deinit();
+    app.engine = &engine;
+    defer app.stop();
+    const branch = try gpa.dupe(u8, engine.session.meta.branch);
+    defer gpa.free(branch);
+    app.view.branch = branch;
+    try app.view.restore(&engine);
+    try app.view.update(.{ .cwd = engine.session.meta.cwd });
+    try app.view.update(.{ .status = .idle });
+    const resize = v.tty.PosixTty.SignalHandler{ .context = &app, .callback = resized };
+    try v.tty.PosixTty.notifyWinsize(resize);
+    defer v.tty.PosixTty.removeWinsize(resize);
+    try vx.enterAltScreen(tty.writer());
+    // Layout supplies measured grapheme widths. Do not force an unqueried global terminal mode.
+    try vx.enableDetectedFeatures(tty.writer());
+    try vx.setBracketedPaste(tty.writer(), true);
+    try vx.setMouseMode(tty.writer(), true);
+    try tty.writer().writeAll("\x1b[?u");
+    try tty.writer().flush();
+    try app.loop(initial);
+}
+
+test "real layout renders card, footer and restored scroll anchors without a native tty" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, tty.writer());
+    try vx.resize(t.allocator, tty.writer(), .{ .rows = 12, .cols = 90, .x_pixel = 0, .y_pixel = 0 });
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .branch = "main", .effort = "low" };
+    defer ui.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try ui.update(.{ .user = "request" });
+    try ui.update(.{ .reasoning = "hidden words" });
+    try ui.update(.{ .tool_call = .{ .call_id = "x", .args = .{ .command = "echo hello" } } });
+    try ui.update(.{ .tool_started = "x" });
+    try ui.update(.{ .tool_preview = .{ .id = "x", .text = "live tail", .total = 9 } });
+    try ui.render(a, vx.window(), &.{});
+    try vx.render(tty.writer());
+    var grid: std.ArrayList(u8) = .empty;
+    for (0..vx.window().height) |y| {
+        for (0..vx.window().width) |x| {
+            const cell = vx.window().readCell(@intCast(x), @intCast(y)).?;
+            try grid.appendSlice(a, cell.char.grapheme);
+        }
+        try grid.append(a, '\n');
+    }
+    try t.expect(std.mem.find(u8, grid.items, "live tail") != null);
+    try t.expect(tty.tty_writer.written().len > 0);
+    var long: std.ArrayList(u8) = .empty;
+    for (0..100) |i| try long.print(a, "history-{d:0>3}\n", .{i});
+    try ui.update(.{ .answer = long.items });
+    ui.home();
+    try ui.render(a, vx.window(), &.{});
+    try t.expect(ui.anchor != null);
+    ui.scroll(8);
+    try ui.render(a, vx.window(), &.{});
+    const anchor = ui.anchor.?;
+    try ui.update(.{ .text = "append" });
+    try ui.render(a, vx.window(), &.{});
+    try t.expectEqual(anchor, ui.anchor.?);
+    ui.toggle(.thought);
+    ui.end();
+    try ui.render(a, vx.window(), &.{});
+    try t.expect(ui.anchor == null);
+}
+test {
+    _ = @import("render_text.zig");
+    _ = input;
+}
+
+test "a completed /skill command resolves to its advertised absolute path" {
+    const t = std.testing;
+    const skills = [_][]const u8{"sample (/mnt/project/sample/SKILL.md): verify"};
+    const selected = (try skillPrompt(t.allocator, &skills, "/skill sample")).?;
+    defer t.allocator.free(selected);
+    try t.expectEqualStrings("Use skill sample (/mnt/project/sample/SKILL.md): verify", selected);
+    try t.expect(try skillPrompt(t.allocator, &skills, "/skill missing") == null);
+}

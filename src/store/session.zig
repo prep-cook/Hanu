@@ -16,6 +16,22 @@ pub const Meta = struct {
     epoch: m.Epoch,
     context_hash: m.BlobHash,
     intents: []const []const u8,
+    // Optional on read for pre-telemetry sessions. Rebuild from the selected lineage on recovery.
+    status: std.meta.Tag(m.ProgramStatus) = .idle,
+    turn_count: u64 = 0,
+    usage: m.MeterSnapshot = .{},
+    context_edits: u64 = 0,
+    cwd: []const u8 = "",
+    fn account(meta: *Meta, k: m.NodeKind) void {
+        switch (k) {
+            .context_edit => meta.context_edits += 1,
+            .model_turn => |v| if (v.status == .completed) {
+                meta.usage.include(v.usage);
+                meta.turn_count = meta.usage.turn;
+            },
+            else => {},
+        }
+    }
 };
 const Record = struct { hash: []const u8, nodes: []const m.EventNode };
 pub const Guard = struct { epoch: m.Epoch, pre_head: m.NodeId, pre_hash: m.BlobHash };
@@ -100,6 +116,7 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash) !Session {
     }
     var next = meta;
     next.epoch = try advance(meta.epoch);
+    try s.restoreTelemetry(tmp, &next, snap.shell.cwd);
     try s.writeMeta(next);
     try fs.atomic(io, s.working, "context.jsonl", snap.bytes);
     try s.removeDraft(meta.epoch);
@@ -247,6 +264,32 @@ fn writeMeta(s: *Session, meta: Meta) !void {
     s.meta_mem = fresh;
     s.meta = owned;
 }
+fn restoreTelemetry(s: *Session, a: A, next: *Meta, cwd: []const u8) !void {
+    next.status = .idle;
+    next.usage = .{};
+    next.context_edits = 0;
+    next.turn_count = 0;
+    next.cwd = cwd;
+    var path: std.ArrayList(*const m.EventNode) = .empty;
+    var id: ?m.NodeId = next.head;
+    while (id) |n| {
+        const node = try s.tree().get(n);
+        try path.append(a, node);
+        id = node.parent_id;
+    }
+    var i = path.items.len;
+    while (i != 0) {
+        i -= 1;
+        next.account(path.items[i].kind);
+    }
+}
+pub fn setStatus(s: *Session, state: std.meta.Tag(m.ProgramStatus)) !void {
+    if (!s.usable) return error.ReopenRequired;
+    if (s.meta.status == state) return;
+    var next = s.meta;
+    next.status = state;
+    try s.writeMeta(next);
+}
 fn publish(s: *Session, a: A, nodes: []const m.EventNode) !void {
     const canon = try std.json.Stringify.valueAlloc(a, nodes, .{});
     const h = m.BlobHash.of(canon);
@@ -269,6 +312,8 @@ fn publish(s: *Session, a: A, nodes: []const m.EventNode) !void {
     try s.journal.sync(s.io);
     var next = s.meta;
     next.head = head;
+    next.cwd = snap.shell.cwd;
+    for (nodes) |n| next.account(n.kind);
     next.branches = branches;
     next.context_hash = m.BlobHash.of(snap.bytes);
     next.intents = &.{};
@@ -442,7 +487,9 @@ pub fn selectHead(s: *Session, name: []const u8, head: m.NodeId) !void {
         }
     } else try branches.append(a, .{ .name = name, .head = head });
     const old = s.meta.epoch;
-    try s.writeMeta(.{ .head = head, .epoch = try advance(old), .branch = name, .branches = branches.items, .intents = &.{}, .context_hash = m.BlobHash.of(snap.bytes) });
+    var next: Meta = .{ .head = head, .epoch = try advance(old), .branch = name, .branches = branches.items, .intents = &.{}, .context_hash = m.BlobHash.of(snap.bytes) };
+    try s.restoreTelemetry(a, &next, snap.shell.cwd);
+    try s.writeMeta(next);
     errdefer s.usable = false;
     try fs.atomic(s.io, s.working, "context.jsonl", snap.bytes);
     s.active = false;

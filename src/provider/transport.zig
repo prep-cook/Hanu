@@ -95,6 +95,8 @@ pub const Session = struct {
     previous: ?[]u8 = null,
     clock: seg.Link,
     preferred: codec.Wire,
+    segment_seq: u64 = 0,
+    last_wire: ?codec.Wire = null,
     last_model: ?[]u8 = null,
     pub fn init(a: A, io: Io, opts: Options) !Session {
         try opts.policy.validate();
@@ -108,6 +110,7 @@ pub const Session = struct {
         if (s.previous) |id| s.client.allocator.free(id);
         s.previous = null;
         s.clock.opened_ms = null;
+        s.last_wire = null;
     }
     pub fn deinit(s: *Session) void {
         s.reset();
@@ -231,8 +234,12 @@ pub const Session = struct {
                 },
                 .ok => |opened| if (wire == .ws) {
                     s.link = try Link.start(opened, s.client.allocator, io);
+                    s.last_wire = .ws;
+                    s.segment_seq += 1;
                     s.clock.opened_ms = Io.Clock.awake.now(io).toMilliseconds();
                 } else {
+                    if (s.last_wire != .sse) s.segment_seq += 1;
+                    s.last_wire = .sse;
                     defer opened.close(s.client.allocator);
                     var resp: Client.Response = .{ .request = &opened.req, .head = opened.head };
                     var buf: [8192]u8 = undefined;

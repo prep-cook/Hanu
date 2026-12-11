@@ -9,7 +9,9 @@ const Map = std.process.Environ.Map;
 pub const snapshot = @import("snapshot.zig");
 pub const Sink = @import("sink.zig");
 pub const Cancellation = std.atomic.Value(bool);
-pub const Options = struct { scratch: Io.Dir, host_env: []const m.EnvEntry = &.{}, spill: *Io.Writer, spill_path: []const u8, call_id: []const u8, cancel: *const Cancellation };
+/// Borrow the existing sink ring for the duration of this call, never a fourth payload buffer.
+pub const Preview = struct { ptr: *anyopaque, update: *const fn (*anyopaque, [2][]const u8, u64) void };
+pub const Options = struct { preview: ?Preview = null, scratch: Io.Dir, host_env: []const m.EnvEntry = &.{}, spill: *Io.Writer, spill_path: []const u8, call_id: []const u8, cancel: *const Cancellation };
 const wrapper =
     \\readonly __h_command=$1 __h_fd=$2 __h_env=$3
     \\shift 3
@@ -73,6 +75,8 @@ fn supervise(io: Io, child: *const std.process.Child, deadline: i64, sink: *Sink
     var term_at: ?i64 = null;
     var kill_at: ?i64 = null;
     var exit_at: ?i64 = null;
+    var preview_at: i64 = -1;
+    var previewed: u64 = 0;
     while (true) {
         const ms = now(io);
         if (exit_at == null and try exited(pid)) exit_at = ms;
@@ -97,6 +101,11 @@ fn supervise(io: Io, child: *const std.process.Child, deadline: i64, sink: *Sink
                 break;
             } // e.g. a detached holder of a write end
         }
+        if (opts.preview) |p| if (ms >= preview_at and previewed != sink.total) {
+            p.update(p.ptr, sink.previewParts(), sink.total);
+            preview_at = ms + 40;
+            previewed = sink.total;
+        };
         _ = try posix.poll(&fds, 10);
         for (&fds) |*p| {
             if (p.fd < 0 or p.revents == 0) continue;

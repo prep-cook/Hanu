@@ -1,11 +1,14 @@
 const std = @import("std");
+// Keep dependency diagnostics from painting over the live terminal.
+pub const std_options: std.Options = .{ .log_level = .warn };
 const config = @import("config");
 const provider = @import("hanu_provider");
 const headless = @import("headless");
 const runtime = @import("hanu_runtime");
 const usage =
-    \\Usage: hanu -p PROMPT [--json-events] [--resume SESSION] [options]
-    \\       hanu --resume SESSION [--json-events]    Restore the committed head without issuing a request.
+    \\Usage: hanu [FIRST_MESSAGE] [--resume SESSION]  Start the interactive terminal UI.
+    \\       hanu -p PROMPT [--json-events] [--resume SESSION] [options]
+    \\       hanu --resume SESSION [--json-events]    Restore the session (interactive on a TTY unless --json-events).
     \\       hanu log SESSION                       Read published history as JSONL (no credentials).
     \\       hanu <probe|skills> [options]
     \\  probe    Send one authenticated store:false Responses request per selected transport.
@@ -27,13 +30,15 @@ pub fn main(init: std.process.Init) !u8 {
     var buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buf);
     const out = &stdout.interface;
-    if (args.len < 2 or std.mem.eql(u8, args[1], "--help")) {
+    const has_tui = @import("features").tui;
+    const tty = has_tui and try std.Io.File.stdin().isTty(init.io) and try std.Io.File.stdout().isTty(init.io);
+    if ((args.len < 2 and !tty) or (args.len >= 2 and std.mem.eql(u8, args[1], "--help"))) {
         try out.writeAll(usage);
         try out.flush();
         return 0;
     }
     const Kind = enum { skills, probe, log, agent };
-    const command = std.meta.stringToEnum(Kind, args[1]) orelse if (std.mem.startsWith(u8, args[1], "-")) Kind.agent else {
+    const command = if (args.len == 1) Kind.agent else std.meta.stringToEnum(Kind, args[1]) orelse if (tty or std.mem.startsWith(u8, args[1], "-")) Kind.agent else {
         try out.writeAll(usage);
         try out.flush();
         return 2;
@@ -42,6 +47,7 @@ pub fn main(init: std.process.Init) !u8 {
     var session: ?[]const u8 = null;
     var prompt: ?[]const u8 = null;
     var json = false;
+    var print_once = false;
     if (command == .log) {
         if (args.len < 3) return error.MissingSession;
         session = args[2];
@@ -53,6 +59,11 @@ pub fn main(init: std.process.Init) !u8 {
         var i = start;
         while (i < args.len) : (i += 1) {
             const f = args[i];
+            if (tty and !std.mem.startsWith(u8, f, "-")) {
+                if (prompt != null) return error.DuplicateOption;
+                prompt = f;
+                continue;
+            }
             if (std.mem.eql(u8, f, "--json-events")) {
                 json = true;
                 continue;
@@ -63,6 +74,7 @@ pub fn main(init: std.process.Init) !u8 {
                 if (std.mem.eql(u8, f, "-p")) {
                     if (prompt != null) return error.DuplicateOption;
                     prompt = args[i];
+                    print_once = true;
                 } else {
                     if (session != null) return error.DuplicateOption;
                     session = args[i];
@@ -76,7 +88,7 @@ pub fn main(init: std.process.Init) !u8 {
                 try flags.append(arena, args[i]);
             }
         }
-        if (session == null and prompt == null) return error.MissingPrompt;
+        if (session == null and prompt == null and (!tty or json)) return error.MissingPrompt;
     } else try flags.appendSlice(arena, args[start..]);
     if (session) |id| {
         if (id.len == 0 or id.len > 64) return error.InvalidSession;
@@ -85,8 +97,9 @@ pub fn main(init: std.process.Init) !u8 {
     const cfg = try config.load(arena, init.io, .cwd(), init.environ_map, flags.items);
     switch (command) {
         .agent, .log => {
-            const key = if (command == .agent and prompt != null) init.environ_map.get(cfg.settings.api_key_env) orelse "" else "";
-            if (command == .agent and prompt != null and key.len == 0) {
+            const interactive = tty and !print_once and !json and command == .agent;
+            const key = if (command == .agent and (interactive or prompt != null)) init.environ_map.get(cfg.settings.api_key_env) orelse "" else "";
+            if (!interactive and command == .agent and prompt != null and key.len == 0) {
                 try out.writeAll(if (json) "{\"skip\":\"missing credential; no request sent\"}\n" else "SKIP: missing credential; no request sent\n");
                 try out.flush();
                 return 77;
@@ -113,6 +126,12 @@ pub fn main(init: std.process.Init) !u8 {
             _ = base.swapRemove(cfg.settings.api_key_env);
             const idx = try config.skills.scan(arena, init.io, .cwd(), cfg.settings.skills_dirs, cfg.home);
             const opts: runtime.Options = .{ .link = .{ .url = cfg.urls.http, .key = key, .headers = cfg.settings.extra_headers, .mode = cfg.settings.transport, .policy = cfg.settings.retry, .soft_s = cfg.settings.ws_soft_ttl_s, .idle_s = cfg.settings.ws_idle_ttl_s }, .model = cfg.settings.model, .session_id = id, .reasoning_effort = cfg.settings.reasoning_effort, .store = cfg.settings.store, .skills = try idx.forPrompt(arena) };
+            if (comptime has_tui) {
+                if (interactive) {
+                    try @import("tui").run(init.gpa, init.io, dir, &base, try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena), opts, session != null, prompt, out);
+                    return 0;
+                }
+            }
             headless.run(init.gpa, init.io, dir, &base, try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena), opts, session != null, prompt, json, out) catch |err| switch (err) {
                 error.Canceled => return 130,
                 else => {

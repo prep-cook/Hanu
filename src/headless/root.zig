@@ -41,8 +41,7 @@ const View = struct {
 fn parse(line: []const u8) !rt.Command {
     if (std.mem.eql(u8, line, "/clear")) return .clear;
     if (std.mem.eql(u8, line, "/cancel")) return .cancel;
-    if (std.mem.eql(u8, line, "/retry") or std.mem.eql(u8, line, "/retry status")) return .{ .retry = null };
-    if (std.mem.cutPrefix(u8, line, "/retry ")) |v| return .{ .retry = if (std.mem.eql(u8, v, "on")) true else if (std.mem.eql(u8, v, "off")) false else return error.InvalidCommand };
+    if (std.mem.eql(u8, line, "/retry") or std.mem.startsWith(u8, line, "/retry ")) return rt.retryCommand(line);
     if (std.mem.cutPrefix(u8, line, "/rewind ")) |v| return .{ .rewind = @fromBackingInt(try std.fmt.parseUnsigned(u64, v, 10)) };
     if (std.mem.cutPrefix(u8, line, "/branch ")) |v| {
         const args = std.mem.cutScalar(u8, v, ' ') orelse return error.InvalidCommand;

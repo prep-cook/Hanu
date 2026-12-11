@@ -30,20 +30,18 @@ pub fn build(b: *Build) void {
     app.addImport("headless", headless);
     app.addImport("hanu_provider", provider); // DI for the explicit M0 probe only
 
-    if (b.option(bool, "tui", "Build the libvaxis frontend probe") orelse true) {
+    const tui_enabled = b.option(bool, "tui", "Build the interactive libvaxis frontend") orelse true;
+    const features = b.addOptions();
+    features.addOption(bool, "tui", tui_enabled);
+    app.addOptions("features", features);
+    if (tui_enabled) {
         if (b.lazyDependency("vaxis", .{ .target = target, .optimize = optimize })) |dep| {
-            const tui = layer(b, "tui/probe", target, optimize);
+            const tui = layer(b, "tui/app", target, optimize);
             tui.addImport("vaxis", dep.module("vaxis"));
             tui.addImport("hanu_model", model);
             tui.addImport("hanu_runtime", runtime);
             tui.addImport("term_proto", proto);
             app.addImport("tui", tui);
-            // Compile the real (non-test) TTY path. Never execute it in a build/test gate.
-            const probe = b.addExecutable(.{ .name = "tui-probe", .root_module = tui });
-            const step = b.step("tui-probe", "Compile a real vaxis frame without opening a TTY");
-            step.dependOn(&probe.step);
-            b.getInstallStep().dependOn(step);
-            tests.dependOn(step);
             moduleTest(b, tests, tui);
         }
     }
@@ -62,6 +60,11 @@ pub fn build(b: *Build) void {
 
     const exe = b.addExecutable(.{ .name = "hanu", .root_module = app });
     b.installArtifact(exe);
+    if (tui_enabled) {
+        const step = b.step("tui-probe", "Compile the real interactive executable (never open a TTY)");
+        step.dependOn(&exe.step);
+        tests.dependOn(step);
+    }
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     b.step("run", "Run hanu").dependOn(&run.step);

@@ -10,8 +10,14 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const Runtime = @This();
 pub const Command = Mail.Command;
+pub fn retryCommand(line: []const u8) !Command {
+    if (std.mem.eql(u8, line, "/retry") or std.mem.eql(u8, line, "/retry status")) return .{ .retry = null };
+    if (std.mem.eql(u8, line, "/retry on")) return .{ .retry = true };
+    if (std.mem.eql(u8, line, "/retry off")) return .{ .retry = false };
+    return error.InvalidCommand;
+}
 pub const Options = struct { link: tr.Options, model: []const u8, session_id: []const u8, reasoning_effort: []const u8 = "medium", store: bool = false, skills: []const []const u8 = &.{} };
-pub const Report = union(enum) { status: m.ProgramStatus, text: []const u8, reasoning: []const u8, answer: []const u8, cwd: []const u8, tool_ready: []const u8, tool_started: []const u8, tool_finished: []const u8, meter: m.MeterSnapshot, retrying: struct { epoch: m.Epoch, attempt: u8, max_attempts: u8, wait_ms: u32, reason: []const u8 }, retry_enabled: bool, rollback, steering_full };
+pub const Report = union(enum) { user: []const u8, tool_call: m.Call, tool_preview: struct { id: []const u8, text: []const u8, total: u64 }, tool_summary: struct { id: []const u8, output: []const u8, code: ?u8, failed: bool, bytes: u64, ms: u64, spill: bool }, reasoning_done: []const u8, steering_count: usize, context_edited, connecting: []const u8, link_state: struct { name: []const u8, seq: u64 }, status: m.ProgramStatus, text: []const u8, reasoning: []const u8, answer: []const u8, cwd: []const u8, tool_ready: []const u8, tool_started: []const u8, tool_finished: []const u8, meter: m.MeterSnapshot, retrying: struct { epoch: m.Epoch, attempt: u8, max_attempts: u8, wait_ms: u32, reason: []const u8 }, retry_enabled: bool, rollback, steering_full };
 pub const Observer = struct { ptr: ?*anyopaque = null, receive: ?*const fn (*anyopaque, Report) anyerror!void = null };
 const Batch = struct { guard: Store.Guard, shell: m.ShellSnapshot, results: std.ArrayList(m.ToolExec) = .empty, meter: m.MeterSnapshot };
 const Target = struct { head: m.NodeId, branch: []const u8 };
@@ -43,7 +49,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     conn.session_id = opts.session_id;
     const link = try tr.Session.init(a, io, conn);
     var r: Runtime = .{ .io = io, .gpa = a, .session = session, .link = link, .opts = opts, .base = base, .observer = observer };
-    r.restoreMeter();
+    r.meter = r.session.meta.usage;
     return r;
 }
 pub fn deinit(r: *Runtime) void {
@@ -60,28 +66,9 @@ fn dropSteering(r: *Runtime) void {
     for (r.steering[0..r.steered]) |v| r.gpa.free(v);
     r.steered = 0;
 }
-fn restoreMeter(r: *Runtime) void {
-    r.meter = .{};
-    var id: ?m.NodeId = r.session.meta.head;
-    var latest = true;
-    while (id) |cur| {
-        const n = r.session.tree().get(cur) catch unreachable;
-        if (n.kind == .model_turn and n.kind.model_turn.status == .completed) {
-            const u = n.kind.model_turn.usage;
-            r.meter.input +|= u.input;
-            r.meter.cached +|= u.cached;
-            r.meter.output +|= u.output;
-            r.meter.turn += 1;
-            if (latest) {
-                r.meter.context = u.context;
-                latest = false;
-            }
-        }
-        id = n.parent_id;
-    }
-}
 fn set(r: *Runtime, status: m.ProgramStatus) !void {
     r.status = status;
+    try r.session.setStatus(status);
     try r.report(.{ .status = status });
 }
 pub fn post(r: *Runtime, c: Command) !void {
@@ -96,6 +83,7 @@ fn command(r: *Runtime, c: Command) !void {
             }
             r.steering[r.steered] = try r.gpa.dupe(u8, v);
             r.steered += 1;
+            try r.report(.{ .steering_count = r.steered });
         },
         .retry => |on| {
             if (on) |v| r.link.opts.policy.enabled = v;
@@ -123,7 +111,9 @@ fn command(r: *Runtime, c: Command) !void {
 fn reconcileTo(r: *Runtime, target: Target) !void {
     r.link.reset();
     try r.session.selectHead(target.branch, target.head);
-    r.restoreMeter();
+    r.meter = r.session.meta.usage;
+    try r.report(.{ .meter = r.meter });
+    try r.report(.{ .steering_count = r.steered });
     var ar = std.heap.ArenaAllocator.init(r.gpa);
     defer ar.deinit();
     try r.report(.{ .cwd = (try r.session.snapshot(ar.allocator())).shell.cwd });
@@ -159,9 +149,15 @@ const ExecJob = struct {
     call: m.Call,
     opts: exec.Options,
     out: anyerror!m.ToolExec = error.NotStarted,
+    fn preview(ptr: *anyopaque, parts: [2][]const u8, total: u64) void {
+        const j: *ExecJob = @ptrCast(@alignCast(ptr));
+        const r = j.pub_.rt;
+        r.queue.output(r.io, r.gpa, j.pub_.key, j.call.call_id, parts, total);
+    }
     fn run(j: *ExecJob) void {
         defer j.pub_.end(.exec);
         const r = j.pub_.rt;
+        if (r.observer.receive != null) j.opts.preview = .{ .ptr = j, .update = ExecJob.preview };
         j.out = exec.run(j.a, r.io, r.base, j.shell, j.call.args, j.opts);
     }
 };
@@ -193,9 +189,13 @@ fn wait(r: *Runtime, a: A, batch: *Batch, key: Mail.Key, k: Mail.Kind, f: *Io.Fu
                     .reasoning => |v| try r.report(.{ .reasoning = v }),
                     .ready => |call| {
                         try r.dispatch(a, batch, key, .parameters, &.{call});
+                        try r.report(.{ .tool_call = call });
                         try r.report(.{ .tool_ready = call.call_id });
                     },
                 }
+            },
+            .output => |v| if (std.meta.eql(key, ev.key) and ev.key.epoch == r.epoch) {
+                try r.report(.{ .tool_preview = .{ .id = v.id, .text = v.text, .total = v.total } });
             },
             .ended => {
                 if (!std.meta.eql(key, ev.key)) continue;
@@ -229,6 +229,7 @@ fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, phase: enum { parameter
         const env = [_]m.EnvEntry{.{ .key = "HANU_CONTEXT_FILE", .value = draft }};
         var job: ExecJob = .{ .pub_ = .{ .rt = r, .key = key }, .a = a, .shell = b.shell, .call = call, .opts = .{ .scratch = r.session.dir, .host_env = &env, .spill = &w.interface, .spill_path = dest, .call_id = call.call_id, .cancel = &r.stop } };
         try r.session.markIntent(b.guard, call.call_id);
+        try r.report(.{ .tool_call = call });
         try r.report(.{ .tool_started = call.call_id });
         var f = try r.io.concurrent(ExecJob.run, .{&job});
         _ = try r.wait(a, b, key, .exec, &f);
@@ -242,6 +243,7 @@ fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, phase: enum { parameter
             result.next_shell = null;
         }
         if (result.next_shell) |shell| b.shell = shell;
+        if (key.epoch == r.epoch) try r.report(.{ .tool_summary = .{ .id = call.call_id, .output = result.head_tail_output, .code = result.exit_code, .failed = result.cancelled or result.timed_out or result.exit_code != 0, .bytes = result.total_bytes, .ms = result.duration_ms, .spill = result.spill_path != null } });
         result.head_tail_output = try a.print("{s}\n{s}", .{ result.head_tail_output, try b.meter.formatForModel(a) });
         try b.results.append(a, result);
         if (key.epoch == r.epoch) try r.report(.{ .tool_finished = call.call_id });
@@ -268,9 +270,13 @@ fn retryStatus(r: *Runtime, attempt: u8, max: u8, ms: u32, f: provider.segment.F
     try r.set(.{ .working = .{ .msg = msg } });
     try r.report(.{ .retrying = .{ .epoch = r.epoch, .attempt = attempt, .max_attempts = max, .wait_ms = ms, .reason = reason } });
 }
-fn loop(r: *Runtime, prompt: []const u8) !void {
+fn loop(r: *Runtime, prompt: ?[]const u8) !void {
     var original: ?[]const u8 = prompt;
     var new_outputs: usize = 0;
+    if (r.opts.link.key.len == 0) {
+        try r.set(.{ .blocked = .{ .kind = .auth, .msg = "provider credential missing" } });
+        return error.MissingCredential;
+    }
     try r.set(.{ .working = .{} });
     const start = Io.Clock.awake.now(r.io);
     while (true) {
@@ -293,6 +299,8 @@ fn loop(r: *Runtime, prompt: []const u8) !void {
             try nodes.append(a, .{ .user_message = .{ .text = msg, .source = .steer } });
         }
         r.dropSteering();
+        try r.report(.{ .steering_count = 0 });
+        for (msgs.items) |msg| try r.report(.{ .user = msg });
         const input: provider.codec.Input = .{ .history = snap.bytes, .blobs = try r.blobs(a, snap.bytes), .messages = msgs.items, .new_outputs = new_outputs, .model = r.opts.model, .effort = r.opts.reasoning_effort, .store = r.opts.store, .instructions = try m.prompt.build(a, snap.shell.cwd, "Linux", "bash", r.opts.skills) };
         var budget = r.link.budget(msgs.items.len != 0);
         var ticket = r.fence.issue();
@@ -300,6 +308,7 @@ fn loop(r: *Runtime, prompt: []const u8) !void {
         while (true) {
             try ticket.check();
             try budget.issue(r.link.opts.policy);
+            try r.report(.{ .connecting = @tagName(budget.wire) });
             if (budget.used > 1) try r.set(.{ .working = .{} });
             var attempt_ar = std.heap.ArenaAllocator.init(r.gpa);
             defer attempt_ar.deinit();
@@ -308,6 +317,7 @@ fn loop(r: *Runtime, prompt: []const u8) !void {
             var f = try r.io.concurrent(ModelJob.run, .{&job});
             _ = try r.wait(a, &batch, key, .model, &f);
             if (r.target != null) return error.Canceled;
+            if (r.link.last_wire) |wire| try r.report(.{ .link_state = .{ .name = @tagName(wire), .seq = r.link.segment_seq } });
             switch (try job.out) {
                 .failed => |failure| {
                     const d = r.link.afterFailure(&budget, failure.why, r.session.meta.intents.len != 0 or batch.results.items.len != 0);
@@ -339,20 +349,20 @@ fn loop(r: *Runtime, prompt: []const u8) !void {
                         const hash = try r.session.putBlob(blob.bytes);
                         if (!hash.eql(blob.hash)) return error.BlobMismatch;
                     }
-                    const u = v.model.usage;
-                    batch.meter.input +|= u.input;
-                    batch.meter.cached +|= u.cached;
-                    batch.meter.output +|= u.output;
-                    batch.meter.context = u.context;
-                    batch.meter.turn += 1;
-                    batch.meter.elapsed_s = @intCast(@divTrunc(@max(0, start.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds()), 1000));
-                    try nodes.append(a, .{ .model_turn = v.model });
+                    var recorded = v.model;
+                    recorded.usage.elapsed_s = @intCast(@divTrunc(@max(0, start.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds()), 1000));
+                    batch.meter.include(recorded.usage);
+                    if (recorded.reasoning_summary.len != 0) try r.report(.{ .reasoning_done = recorded.reasoning_summary });
+                    try nodes.append(a, .{ .model_turn = recorded });
                     try r.dispatch(a, &batch, key, .completed, v.model.tool_calls);
                     for (batch.results.items) |result| try nodes.append(a, .{ .tool_exec = result });
                     const before = r.session.tree().nodes.len;
                     _ = try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds());
                     if (r.target != null) return error.Canceled;
-                    if (r.session.tree().nodes[before].kind == .context_edit) r.link.reset();
+                    if (r.session.tree().nodes[before].kind == .context_edit) {
+                        r.link.reset();
+                        try r.report(.context_edited);
+                    }
                     r.meter = batch.meter;
                     try r.report(.{ .meter = r.meter });
                     if (!std.mem.eql(u8, batch.shell.cwd, snap.shell.cwd)) try r.report(.{ .cwd = batch.shell.cwd });
@@ -368,10 +378,11 @@ fn loop(r: *Runtime, prompt: []const u8) !void {
         }
     }
 }
-pub fn run(r: *Runtime, prompt: []const u8) !void {
+pub fn run(r: *Runtime, prompt: ?[]const u8) !void {
     r.provider_error = null;
     r.stop.store(false, .release);
     r.loop(prompt) catch |err| {
+        if (err == error.MissingCredential) return err;
         if (r.target) |v| {
             defer {
                 r.gpa.free(v.branch);
@@ -385,6 +396,20 @@ pub fn run(r: *Runtime, prompt: []const u8) !void {
         try r.set(.{ .@"error" = .{ .msg = r.provider_error orelse @errorName(err) } });
         return err;
     };
+}
+/// Owner-only between turns; covers input arriving just as a model worker finishes.
+pub fn drainCommands(r: *Runtime) !void {
+    while (r.queue.popCommand(r.io)) |ev| {
+        defer ev.release(r.gpa);
+        try r.command(ev.data.command);
+    }
+    if (r.target) |v| {
+        defer {
+            r.gpa.free(v.branch);
+            r.target = null;
+        }
+        try r.reconcileTo(v);
+    }
 }
 pub fn log(a: A, io: Io, dir: Io.Dir, w: *Io.Writer) !void {
     return Store.writeLog(a, io, dir, w);
@@ -539,4 +564,21 @@ test "256 event slots reserve terminal/control capacity; 16 steering messages" {
     try t.expect(e.data == .command and e.data.command == .cancel);
     for (0..17) |_| try r.command(.{ .steer = "hi" });
     try t.expectEqual(@as(usize, 16), r.steered);
+}
+
+test "latest exec preview borrows ring parts and leaves terminal slots free" {
+    const t = std.testing;
+    var q: Mail = .{};
+    defer q.clear(t.io, t.allocator);
+    const key: Mail.Key = .{ .epoch = .initial, .attempt = 4 };
+    var tail: [4096]u8 = @splat('x');
+    for (0..300) |i| {
+        tail[4095] = @truncate(i);
+        q.output(t.io, t.allocator, key, "foo", .{ "old", &tail }, 4099 + i);
+    }
+    try t.expectEqual(@as(usize, 1), q.len);
+    const e = try q.take(t.io, .exec);
+    defer e.release(t.allocator);
+    try t.expectEqualSlices(u8, &tail, e.data.output.text);
+    try t.expectEqual(@as(u64, 4398), e.data.output.total);
 }
