@@ -1,6 +1,78 @@
-//! Stable identity in the semantic event tree. Node zero is reserved for its root.
+//! Domain values borrow immutable bytes; the caller owns their lifetime.
+const std = @import("std");
+pub const context = @import("context.zig");
+pub const prompt = @import("prompt.zig");
 pub const NodeId = enum(u64) { root = 0, _ };
+pub const Epoch = enum(u64) { initial = 1, _ };
+pub const BlobHash = struct {
+    digest: [32]u8,
+    pub fn of(bytes: []const u8) BlobHash {
+        var h: BlobHash = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &h.digest, .{});
+        return h;
+    }
+    pub fn hex(h: BlobHash) [64]u8 {
+        return std.fmt.bytesToHex(h.digest, .lower);
+    }
+    pub fn parse(text: []const u8) !BlobHash {
+        var h: BlobHash = undefined;
+        if (text.len != 64) return error.InvalidHash;
+        _ = std.fmt.hexToBytes(&h.digest, text) catch return error.InvalidHash;
+        return h;
+    }
+    pub fn eql(a: BlobHash, b: BlobHash) bool {
+        return std.mem.eql(u8, &a.digest, &b.digest);
+    }
+};
+pub const EnvEntry = struct { key: []const u8, value: ?[]const u8 }; // null means unset, not empty
+pub const ShellSnapshot = struct { cwd: []const u8, env_delta: []const EnvEntry = &.{} };
+pub const ProgramStatus = union(enum) {
+    idle,
+    working: struct { msg: ?[]const u8 = null, progress: ?u8 = null },
+    done: struct { msg: ?[]const u8 = null },
+    blocked: struct { kind: enum { permission, question, auth }, msg: ?[]const u8 = null },
+    @"error": struct { msg: ?[]const u8 = null },
+};
+pub const MeterSnapshot = struct {
+    context: u64 = 0,
+    capacity: u64 = 0,
+    input: u64 = 0,
+    cached: u64 = 0,
+    output: u64 = 0,
+    cost_microusd: u64 = 0,
+    turn: u64 = 0,
+    elapsed_s: u64 = 0,
+    pub fn formatForModel(m: MeterSnapshot, a: std.mem.Allocator) ![]const u8 {
+        return a.print("[meter ctx={d}/{d} in={d} cached={d} out={d} cost=${d}.{d:0>6} turn={d} elapsed={d}s]", .{ m.context, m.capacity, m.input, m.cached, m.output, m.cost_microusd / 1_000_000, m.cost_microusd % 1_000_000, m.turn, m.elapsed_s });
+    }
+};
+pub const CommandSpec = struct { command: []const u8, timeout_s: u32 = 120, cwd: ?[]const u8 = null };
+pub const Call = struct { call_id: []const u8, name: []const u8 = "bash", args: CommandSpec };
+pub const SessionInit = struct { initial_shell: ShellSnapshot, base_env_hash: BlobHash, model: []const u8, prompt_hash: BlobHash };
+pub const ModelTurn = struct { assistant_text: []const u8 = "", reasoning_summary: []const u8 = "", tool_calls: []const Call = &.{}, opaque_blobs: []const BlobHash = &.{}, usage: MeterSnapshot = .{}, status: enum { completed, incomplete } = .completed };
+pub const ToolExec = struct { call_id: []const u8, command: []const u8 = "", effective_cwd: []const u8 = "", exit_code: ?u8 = null, timed_out: bool = false, cancelled: bool = false, head_tail_output: []const u8 = "", total_bytes: u64 = 0, spill_path: ?[]const u8 = null, log_incomplete: bool = false, duration_ms: u64 = 0, next_shell: ?ShellSnapshot = null };
+pub const NodeKind = union(enum) {
+    session_init: SessionInit,
+    user_message: struct { text: []const u8, source: enum { prompt, steer } = .prompt },
+    model_turn: ModelTurn,
+    tool_exec: ToolExec,
+    context_edit: struct { prev_hash: BlobHash, snapshot_blob: BlobHash }, // snapshot_blob is also the post hash
+};
+pub const EventNode = struct { id: NodeId, parent_id: ?NodeId, kind: NodeKind, ts_ms: i64 = 0 };
+pub const EventTree = struct {
+    nodes: []const EventNode,
+    pub fn get(tree: EventTree, id: NodeId) !*const EventNode {
+        const i = @backingInt(id);
+        if (i >= tree.nodes.len) return error.InvalidNode;
+        const n = &tree.nodes[@intCast(i)];
+        if (n.id != id or (i == 0) != (n.kind == .session_init) or (i == 0) != (n.parent_id == null)) return error.InvalidNode;
+        if (n.parent_id) |p| if (@backingInt(p) >= i) return error.InvalidParent;
+        return n;
+    }
+};
 
-test "root is the reserved zero ID" {
-    try @import("std").testing.expectEqual(@as(u64, 0), @backingInt(NodeId.root));
+test {
+    _ = context;
+    _ = prompt;
+    _ = @import("model_test.zig");
 }
