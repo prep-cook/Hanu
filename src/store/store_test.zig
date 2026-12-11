@@ -34,7 +34,7 @@ test "valid edit before new nodes, stable branch head, torn tail repaired after 
         try t.expect(std.mem.startsWith(u8, (try s.snapshot(a)).bytes, note));
         const b = try s.putBlob(note);
         try t.expect(b.eql(s.tree().nodes[1].kind.context_edit.snapshot_blob));
-        try s.selectHead("alternate", .root);
+        try s.selectHead("alternate", .root, null);
         end = try s.journal.length(t.io);
         try s.journal.writePositionalAll(t.io, "{\"half", end);
     }
@@ -45,7 +45,7 @@ test "valid edit before new nodes, stable branch head, torn tail repaired after 
         try t.expectEqual(m.NodeId.root, s.meta.head);
         try t.expectEqualStrings("alternate", s.meta.branch);
         try t.expectEqualStrings("", (try s.snapshot(a)).bytes);
-        try s.selectHead("main", head);
+        try s.selectHead("main", head, null);
         try t.expect(std.mem.startsWith(u8, (try s.snapshot(a)).bytes, note));
     }
     try t.expectError(error.BaseEnvironmentMismatch, S.recover(t.allocator, t.io, tmp.dir, m.BlobHash.of("changed")));
@@ -173,6 +173,116 @@ test "telemetry travels with the published head and rebuilds old-format meta on 
     try t.expectEqual(.idle, r.meta.status);
     try t.expectEqual(@as(u64, 1), r.meta.turn_count);
     try t.expectEqual(@as(u64, 3), r.meta.usage.output);
-    try r.selectHead("main", .root);
+    try r.selectHead("main", .root, null);
     try t.expectEqual(@as(u64, 0), r.meta.turn_count);
+}
+
+test "selecting a head settles exactly the joined generation, never a recovered unknown effect" {
+    var d = t.tmpDir(.{});
+    defer d.cleanup();
+    var s = try S.create(t.allocator, t.io, d.dir, init());
+    defer s.close();
+    const g = try s.begin();
+    try s.markIntent(g, "joined");
+    const bad = [_]m.ToolExec{.{ .call_id = "other" }};
+    try t.expectError(error.MissingResult, s.selectHead("alt", .root, .{ .guard = g, .results = &bad }));
+    try t.expectError(error.EffectsUnknown, s.selectHead("alt", .root, null));
+    const joined = [_]m.ToolExec{.{ .call_id = "joined", .cancelled = true }};
+    try s.selectHead("alt", .root, .{ .guard = g, .results = &joined });
+    try t.expectEqual(@as(usize, 0), s.meta.intents.len);
+    try t.expectEqual(@as(usize, 1), s.tree().nodes.len);
+    try t.expectError(error.StaleTurn, s.commit(g, &turn, 0));
+}
+
+test "fuzz multi-branch rewind and resume against independent parent and reference tables" {
+    try t.fuzz({}, lineage, .{});
+}
+fn lineage(_: void, smith: *t.Smith) !void {
+    var d = t.tmpDir(.{});
+    defer d.cleanup();
+    var store = try S.create(t.allocator, t.io, d.dir, init());
+    var open = true;
+    defer if (open) store.close();
+    const names = [_][]const u8{ "main", "a", "b", "c" };
+    var refs = [_]?usize{ 0, null, null, null };
+    var branch: usize = 0;
+    var parents: [14]usize = undefined;
+    var count: usize = 0;
+    for (0..13) |step| {
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const op = if (step == 0) 0 else if (step == 1) 1 else if (step == 12) 3 else smith.valueRangeAtMost(u8, 0, 3);
+        switch (op) {
+            0 => {
+                count += 1;
+                parents[count] = refs[branch].?;
+                const name = try a.print("node:{d}", .{count});
+                _ = try store.commit(try store.begin(), &.{.{ .model_turn = .{ .assistant_text = name, .usage = .{ .output = 1 } } }}, 0);
+                refs[branch] = count;
+            },
+            1, 2 => {
+                const dest = if (step == 1) 1 else smith.valueRangeAtMost(u8, 0, 3);
+                const head = if (op == 1) refs[dest] orelse refs[branch].? else smith.valueRangeAtMost(u8, 0, @intCast(count));
+                try store.selectHead(names[dest], @fromBackingInt(head), null);
+                branch = dest;
+                refs[dest] = head;
+            },
+            else => {
+                store.close();
+                open = false;
+                store = try S.recover(t.allocator, t.io, d.dir, init().base_env_hash);
+                open = true;
+            },
+        }
+        for (names, refs) |name, ref| try t.expectEqual(if (ref) |v| @as(?m.NodeId, @fromBackingInt(v)) else null, store.branchHead(name));
+        try t.expectEqualStrings(names[branch], store.meta.branch);
+        try t.expectEqual(refs[branch].?, @backingInt(store.meta.head));
+        var cur = refs[branch].?;
+        var path: [14]usize = undefined;
+        var depth: usize = 0;
+        while (cur != 0) : (depth += 1) {
+            path[depth] = cur;
+            cur = parents[cur];
+        }
+        try t.expectEqual(depth, store.meta.usage.output);
+        const bytes = try store.working.readFileAlloc(t.io, "context.jsonl", a, .limited(8192));
+        try t.expectEqualStrings(bytes, (try store.snapshot(a)).bytes);
+        var rows = std.mem.tokenizeScalar(u8, bytes, '\n');
+        while (depth != 0) {
+            depth -= 1;
+            const row = try std.json.parseFromSliceLeaky(m.context.Row, a, rows.next() orelse return error.MissingRow, .{});
+            try t.expectEqualStrings(try a.print("node:{d}", .{path[depth]}), row.text.?);
+        }
+        try t.expect(rows.next() == null);
+    }
+}
+
+test "the picker can revisit detached published ends but never adopt a synced unpublished batch" {
+    var d = t.tmpDir(.{});
+    defer d.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var kept: m.NodeId = undefined;
+    var hidden: m.NodeId = undefined;
+    {
+        var s = try S.create(t.allocator, t.io, d.dir, init());
+        defer s.close();
+        kept = (try s.commit(try s.begin(), &turn, 0)).head;
+        try s.selectHead("main", .root, null);
+        const g = try s.begin();
+        const published = try d.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
+        hidden = (try s.commit(g, &turn, 1)).head;
+        try fs.atomic(t.io, s.dir, "meta.json", published);
+    }
+    for (0..2) |_| {
+        var s = try S.recover(t.allocator, t.io, d.dir, init().base_env_hash);
+        defer s.close();
+        try t.expect(s.boundary(kept) and !s.boundary(hidden));
+        try t.expectError(error.InvalidBranch, s.selectHead("bad", hidden, null));
+        try s.selectHead("detached", kept, null);
+        _ = try s.commit(try s.begin(), &turn, 2);
+        try t.expect(!s.boundary(hidden));
+    }
 }

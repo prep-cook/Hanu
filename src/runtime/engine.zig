@@ -16,8 +16,27 @@ pub fn retryCommand(line: []const u8) !Command {
     if (std.mem.eql(u8, line, "/retry off")) return .{ .retry = false };
     return error.InvalidCommand;
 }
+/// Controls have exactly the same grammar in both frontends. Unknown slash text stays a prompt.
+pub fn control(line: []const u8) !?Command {
+    var words = std.mem.tokenizeAny(u8, line, " \t");
+    const verb = words.next() orelse return null;
+    const eql = std.mem.eql;
+    const cmd: Command = if (eql(u8, verb, "/branch")) blk: {
+        const name = words.next() orelse return error.InvalidCommand;
+        if (name.len > 96) return error.InvalidCommand;
+        for (name) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "-._/", c) == null) return error.InvalidCommand;
+        break :blk .{ .branch = .{ .name = name, .head = if (words.next()) |v| try nodeId(v) else null } };
+    } else if (eql(u8, verb, "/rewind")) .{ .rewind = try nodeId(words.next() orelse return error.InvalidCommand) } else if (eql(u8, verb, "/segment")) .segment else if (eql(u8, verb, "/clear")) .clear else if (eql(u8, verb, "/cancel")) .cancel else if (eql(u8, verb, "/retry")) return try retryCommand(line) else return null;
+    if (words.next() != null) return error.InvalidCommand;
+    return cmd;
+}
+fn nodeId(s: []const u8) !m.NodeId {
+    if (std.mem.eql(u8, s, "root")) return .root;
+    for (s) |b| if (!std.ascii.isDigit(b)) return error.InvalidCommand;
+    return @fromBackingInt(std.fmt.parseUnsigned(u64, s, 10) catch return error.InvalidCommand);
+}
 pub const Options = struct { link: tr.Options, model: []const u8, session_id: []const u8, reasoning_effort: []const u8 = "medium", store: bool = false, skills: []const []const u8 = &.{} };
-pub const Report = union(enum) { user: []const u8, tool_call: m.Call, tool_preview: struct { id: []const u8, text: []const u8, total: u64 }, tool_summary: struct { id: []const u8, output: []const u8, code: ?u8, failed: bool, bytes: u64, ms: u64, spill: bool }, reasoning_done: []const u8, steering_count: usize, context_edited, connecting: []const u8, link_state: struct { name: []const u8, seq: u64 }, status: m.ProgramStatus, text: []const u8, reasoning: []const u8, answer: []const u8, cwd: []const u8, tool_ready: []const u8, tool_started: []const u8, tool_finished: []const u8, meter: m.MeterSnapshot, retrying: struct { epoch: m.Epoch, attempt: u8, max_attempts: u8, wait_ms: u32, reason: []const u8 }, retry_enabled: bool, rollback, steering_full };
+pub const Report = union(enum) { inspect: Mail.Inspect, reconciled: struct { branch: []const u8, head: m.NodeId }, diagnostic: []const u8, user: []const u8, tool_call: m.Call, tool_preview: struct { id: []const u8, text: []const u8, total: u64 }, tool_summary: struct { id: []const u8, output: []const u8, code: ?u8, failed: bool, bytes: u64, ms: u64, archive: ?[]const u8 = null }, reasoning_done: []const u8, steering_count: usize, context_edited, connecting: []const u8, link_state: struct { name: []const u8, seq: u64 }, status: m.ProgramStatus, text: []const u8, reasoning: []const u8, answer: []const u8, cwd: []const u8, tool_ready: []const u8, tool_started: []const u8, tool_finished: []const u8, meter: m.MeterSnapshot, retrying: struct { epoch: m.Epoch, attempt: u8, max_attempts: u8, wait_ms: u32, reason: []const u8 }, retry_enabled: bool, rollback, steering_full };
 pub const Observer = struct { ptr: ?*anyopaque = null, receive: ?*const fn (*anyopaque, Report) anyerror!void = null };
 const Batch = struct { guard: Store.Guard, shell: m.ShellSnapshot, results: std.ArrayList(m.ToolExec) = .empty, meter: m.MeterSnapshot };
 const Target = struct { head: m.NodeId, branch: []const u8 };
@@ -76,7 +95,9 @@ pub fn post(r: *Runtime, c: Command) !void {
 }
 fn command(r: *Runtime, c: Command) !void {
     switch (c) {
+        .inspect => |kind| try r.report(.{ .inspect = kind }),
         .steer => |v| {
+            if (r.target != null) return;
             if (r.steered == 16) {
                 try r.report(.steering_full);
                 return;
@@ -93,30 +114,35 @@ fn command(r: *Runtime, c: Command) !void {
             const id = switch (c) {
                 .rewind => |v| v,
                 .clear => m.NodeId.root,
-                .branch => |v| v.head,
+                .branch => |v| v.head orelse r.session.branchHead(v.name) orelse r.session.meta.head,
                 else => r.session.meta.head,
             };
             const branch = if (c == .branch) c.branch.name else r.session.meta.branch;
+            if (!r.session.boundary(id)) return r.report(.{ .diagnostic = "Not a committed boundary node" });
             const copy = try r.gpa.dupe(u8, branch);
             if (r.target) |old| r.gpa.free(old.branch);
             r.target = .{ .head = id, .branch = copy };
             r.epoch = @fromBackingInt(try std.math.add(u64, @backingInt(r.epoch), 1));
             r.fence.invalidate();
             r.stop.store(true, .release);
-            r.dropSteering();
         },
     }
 }
-/// Called by the owner only, after joining old I/O and settling any known tool results.
-fn reconcileTo(r: *Runtime, target: Target) !void {
+fn takeTarget(r: *Runtime) ?Target {
+    const target = r.target;
+    r.target = null;
+    return target;
+}
+/// The owner has already advanced the epoch, fenced sends and joined the old task.
+fn reconcileTo(r: *Runtime, target: Target, joined: ?Store.Joined) !void {
+    try r.session.selectHead(target.branch, target.head, joined);
+    try r.report(.{ .cwd = r.session.meta.cwd });
     r.link.reset();
-    try r.session.selectHead(target.branch, target.head);
+    r.dropSteering();
     r.meter = r.session.meta.usage;
     try r.report(.{ .meter = r.meter });
-    try r.report(.{ .steering_count = r.steered });
-    var ar = std.heap.ArenaAllocator.init(r.gpa);
-    defer ar.deinit();
-    try r.report(.{ .cwd = (try r.session.snapshot(ar.allocator())).shell.cwd });
+    try r.report(.{ .steering_count = 0 });
+    try r.report(.{ .reconciled = .{ .branch = r.session.meta.branch, .head = r.session.meta.head } });
     try r.set(.idle);
 }
 const Publish = struct {
@@ -171,7 +197,7 @@ fn wait(r: *Runtime, a: A, batch: *Batch, key: Mail.Key, k: Mail.Kind, f: *Io.Fu
         f.cancel(r.io);
     }
     while (true) {
-        const ev = try r.queue.take(r.io, k);
+        const ev = try r.queue.take(r.io, k, r.target != null);
         defer ev.release(r.gpa);
         switch (ev.data) {
             .command => |cmd| {
@@ -214,10 +240,7 @@ fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, phase: enum { parameter
     if (phase != .completed) return;
     for (calls) |call| try r.session.checkIntent(b.guard, call.call_id); // preflight the entire set before the first spawn
     for (calls) |call| {
-        if (r.target != null) {
-            try b.results.append(a, .{ .call_id = call.call_id, .cancelled = true, .head_tail_output = "not started: turn cancelled" });
-            continue;
-        }
+        if (r.target != null) break; // never claim an unlaunched call as a joined result
         // Never use model-controlled IDs as filesystem paths. A name is unique to this turn and call.
         const artifact = try a.print("artifacts/{d}-{s}.log", .{ @backingInt(b.guard.epoch), m.BlobHash.of(call.call_id).hex() });
         try r.session.dir.createDirPath(r.io, "artifacts");
@@ -243,7 +266,7 @@ fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, phase: enum { parameter
             result.next_shell = null;
         }
         if (result.next_shell) |shell| b.shell = shell;
-        if (key.epoch == r.epoch) try r.report(.{ .tool_summary = .{ .id = call.call_id, .output = result.head_tail_output, .code = result.exit_code, .failed = result.cancelled or result.timed_out or result.exit_code != 0, .bytes = result.total_bytes, .ms = result.duration_ms, .spill = result.spill_path != null } });
+        if (key.epoch == r.epoch) try r.report(.{ .tool_summary = .{ .id = call.call_id, .output = result.head_tail_output, .code = result.exit_code, .failed = result.cancelled or result.timed_out or result.exit_code != 0, .bytes = result.total_bytes, .ms = result.duration_ms, .archive = result.spill_path } });
         result.head_tail_output = try a.print("{s}\n{s}", .{ result.head_tail_output, try b.meter.formatForModel(a) });
         try b.results.append(a, result);
         if (key.epoch == r.epoch) try r.report(.{ .tool_finished = call.call_id });
@@ -355,10 +378,17 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
                     if (recorded.reasoning_summary.len != 0) try r.report(.{ .reasoning_done = recorded.reasoning_summary });
                     try nodes.append(a, .{ .model_turn = recorded });
                     try r.dispatch(a, &batch, key, .completed, v.model.tool_calls);
+                    // One terminal decision owns the request and the joined results. Either
+                    // select the requested boundary with proof of reap, OR publish this turn.
+                    const navigation = r.takeTarget();
+                    defer if (navigation) |nav| r.gpa.free(nav.branch);
+                    if (key.epoch != r.epoch) {
+                        try r.reconcileTo(navigation.?, .{ .guard = g, .results = batch.results.items });
+                        return error.Reconciled;
+                    }
                     for (batch.results.items) |result| try nodes.append(a, .{ .tool_exec = result });
                     const before = r.session.tree().nodes.len;
                     _ = try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds());
-                    if (r.target != null) return error.Canceled;
                     if (r.session.tree().nodes[before].kind == .context_edit) {
                         r.link.reset();
                         try r.report(.context_edited);
@@ -383,16 +413,14 @@ pub fn run(r: *Runtime, prompt: ?[]const u8) !void {
     r.stop.store(false, .release);
     r.loop(prompt) catch |err| {
         if (err == error.MissingCredential) return err;
-        if (r.target) |v| {
-            defer {
-                r.gpa.free(v.branch);
-                r.target = null;
-            }
-            try r.reconcileTo(v);
+        if (err == error.Reconciled) return error.Canceled;
+        if (r.takeTarget()) |v| {
+            defer r.gpa.free(v.branch);
+            try r.reconcileTo(v, null);
             return error.Canceled;
         }
         r.link.reset();
-        if (r.session.usable and r.session.meta.intents.len == 0 and r.session.active) try r.session.selectHead(r.session.meta.branch, r.session.meta.head);
+        if (r.session.usable and r.session.meta.intents.len == 0 and r.session.active) try r.session.selectHead(r.session.meta.branch, r.session.meta.head, null);
         try r.set(.{ .@"error" = .{ .msg = r.provider_error orelse @errorName(err) } });
         return err;
     };
@@ -402,13 +430,10 @@ pub fn drainCommands(r: *Runtime) !void {
     while (r.queue.popCommand(r.io)) |ev| {
         defer ev.release(r.gpa);
         try r.command(ev.data.command);
-    }
-    if (r.target) |v| {
-        defer {
-            r.gpa.free(v.branch);
-            r.target = null;
+        if (r.takeTarget()) |v| {
+            defer r.gpa.free(v.branch);
+            try r.reconcileTo(v, null);
         }
-        try r.reconcileTo(v);
     }
 }
 pub fn log(a: A, io: Io, dir: Io.Dir, w: *Io.Writer) !void {
@@ -559,7 +584,7 @@ test "256 event slots reserve terminal/control capacity; 16 steering messages" {
     try t.expectEqual(@as(usize, 248), r.queue.len);
     try r.queue.post(t.io, t.allocator, .{ .key = k, .data = .{ .ended = .model } });
     try r.post(.cancel);
-    const e = try r.queue.take(t.io, .model);
+    const e = try r.queue.take(t.io, .model, false);
     defer e.release(t.allocator);
     try t.expect(e.data == .command and e.data.command == .cancel);
     for (0..17) |_| try r.command(.{ .steer = "hi" });
@@ -577,8 +602,35 @@ test "latest exec preview borrows ring parts and leaves terminal slots free" {
         q.output(t.io, t.allocator, key, "foo", .{ "old", &tail }, 4099 + i);
     }
     try t.expectEqual(@as(usize, 1), q.len);
-    const e = try q.take(t.io, .exec);
+    const e = try q.take(t.io, .exec, false);
     defer e.release(t.allocator);
     try t.expectEqualSlices(u8, &tail, e.data.output.text);
     try t.expectEqual(@as(u64, 4398), e.data.output.total);
+}
+
+test "navigation grammar does not conflate omitted head, explicit root or malformed ids" {
+    const t = std.testing;
+    try t.expect((try control("/branch feature/ui")).?.branch.head == null);
+    try t.expectEqual(m.NodeId.root, (try control("/branch alt root")).?.branch.head.?);
+    try t.expect((try control("/segment")).? == .segment);
+    for ([_][]const u8{ "/rewind -1", "/rewind", "/branch x nan", "/clear extra", "/branch x\x1b" }) |v| try t.expectError(error.InvalidCommand, control(v));
+}
+
+test "owner orders pending navigation and discards only steering superseded by it" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var base = std.process.Environ.Map.init(t.allocator);
+    defer base.deinit();
+    var r = try init(t.allocator, t.io, tmp.dir, &base, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .model = "m", .session_id = "s" }, false, .{});
+    defer r.deinit();
+    try r.post(.{ .steer = "old" });
+    try r.post(.{ .branch = .{ .name = "a" } });
+    try r.post(.{ .branch = .{ .name = "b" } });
+    try r.post(.{ .steer = "new" });
+    try r.drainCommands();
+    try t.expectEqual(m.NodeId.root, r.session.branchHead("a").?);
+    try t.expectEqualStrings("b", r.session.meta.branch);
+    try t.expectEqual(@as(usize, 1), r.steered);
+    try t.expectEqualStrings("new", r.steering[0]);
 }

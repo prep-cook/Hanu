@@ -18,6 +18,7 @@ const usage =
     \\         --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
     \\         --reasoning-effort LEVEL  --store | --no-store  --ws-soft-ttl-s S  --ws-idle-ttl-s S
     \\         --extra-headers JSON. While busy, input lines steer; /retry on|off|status; Esc/Ctrl-C cancels.
+    \\         Local controls: /rewind ID, /branch NAME [ID], /segment, /clear (also with -p).
     \\Environment: HANU_BASE_URL, HANU_MODEL, HANU_TRANSPORT, HANU_API_KEY_ENV,
     \\             HANU_AUTO_RETRY, HANU_RETRY_MAX, HANU_RETRY_MAX_DELAY_MS.
     \\Precedence: CLI > HANU_* environment > .hanu/config.json > ~/.config/hanu/config.json.
@@ -99,7 +100,7 @@ pub fn main(init: std.process.Init) !u8 {
         .agent, .log => {
             const interactive = tty and !print_once and !json and command == .agent;
             const key = if (command == .agent and (interactive or prompt != null)) init.environ_map.get(cfg.settings.api_key_env) orelse "" else "";
-            if (!interactive and command == .agent and prompt != null and key.len == 0) {
+            if (!interactive and command == .agent and prompt != null and key.len == 0 and try runtime.control(prompt.?) == null) {
                 try out.writeAll(if (json) "{\"skip\":\"missing credential; no request sent\"}\n" else "SKIP: missing credential; no request sent\n");
                 try out.flush();
                 return 77;

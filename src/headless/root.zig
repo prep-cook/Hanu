@@ -39,14 +39,7 @@ const View = struct {
     }
 };
 fn parse(line: []const u8) !rt.Command {
-    if (std.mem.eql(u8, line, "/clear")) return .clear;
-    if (std.mem.eql(u8, line, "/cancel")) return .cancel;
-    if (std.mem.eql(u8, line, "/retry") or std.mem.startsWith(u8, line, "/retry ")) return rt.retryCommand(line);
-    if (std.mem.cutPrefix(u8, line, "/rewind ")) |v| return .{ .rewind = @fromBackingInt(try std.fmt.parseUnsigned(u64, v, 10)) };
-    if (std.mem.cutPrefix(u8, line, "/branch ")) |v| {
-        const args = std.mem.cutScalar(u8, v, ' ') orelse return error.InvalidCommand;
-        return .{ .branch = .{ .name = args[0], .head = @fromBackingInt(try std.fmt.parseUnsigned(u64, args[1], 10)) } };
-    }
+    if (try rt.control(line)) |cmd| return cmd;
     return .{ .steer = line };
 }
 fn input(r: *rt) Io.Cancelable!void {
@@ -118,7 +111,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
     defer ar.deinit();
     const snap = try engine.session.snapshot(ar.allocator());
     if (json) {
-        try std.json.Stringify.value(.{ .session = opts.session_id, .head = @backingInt(engine.session.meta.head) }, .{}, out);
+        try std.json.Stringify.value(.{ .session = opts.session_id, .head = @backingInt(engine.session.meta.head), .branch = engine.session.meta.branch, .branches = engine.session.meta.branches, .meter = engine.meter }, .{}, out);
         try out.writeByte('\n');
     } else try out.print("[session {s}]\n", .{opts.session_id});
     try out.flush();
@@ -130,7 +123,13 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
         try group.concurrent(io, input, .{&engine});
     }
     try View.emit(&view, .{ .status = .idle });
-    if (prompt) |msg| try engine.run(msg);
+    if (prompt) |msg| {
+        if (try rt.control(msg)) |cmd| try engine.post(cmd) else engine.run(msg) catch |err| {
+            try engine.drainCommands();
+            return err;
+        };
+        try engine.drainCommands();
+    }
 }
 test "headless compiles with only domain, runtime and terminal protocol" {
     _ = @import("hanu_model").NodeId.root;

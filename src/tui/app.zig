@@ -4,6 +4,7 @@ const v = @import("vaxis");
 const rt = @import("hanu_runtime");
 const proto = @import("term_proto");
 const View = @import("view.zig");
+const Overlay = @import("overlays.zig");
 const input = @import("input.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -21,7 +22,7 @@ decoder: input.Decoder = .{},
 worker: ?Io.Future(void) = null,
 finished: std.atomic.Value(bool) = .init(false),
 quitting: bool = false,
-clear_on_idle: bool = false,
+overlay: ?Overlay = null,
 esc_at: i64 = 0,
 next_stream_frame: i64 = 0,
 terminal: *v.Vaxis,
@@ -42,7 +43,21 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
     const s: *App = @ptrCast(@alignCast(ptr));
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
-    try s.view.update(e);
+    switch (e) {
+        .inspect => |kind| {
+            const next = switch (kind) {
+                .tree => try Overlay.tree(s.a, s.engine),
+                .context => try Overlay.context(s.a, s.engine),
+            };
+            s.closeOverlay();
+            s.overlay = next;
+        },
+        .reconciled => {
+            s.closeOverlay();
+            try s.view.restore(s.engine);
+        },
+        else => try s.view.update(e),
+    }
     // hc also waits for a pause before injecting text. Coalesce passive deltas while
     // keeping key/resize, phase changes and the first preview responsive.
     switch (e) {
@@ -81,10 +96,6 @@ fn endTurn(s: *App) !void {
     s.worker.?.await(s.io);
     s.worker = null;
     try s.engine.drainCommands();
-    if (s.clear_on_idle) {
-        s.view.clearHistory();
-        s.clear_on_idle = false;
-    }
     if (s.engine.steered != 0) try s.start(null);
 }
 fn stop(s: *App) void {
@@ -92,6 +103,7 @@ fn stop(s: *App) void {
         s.engine.post(.cancel) catch {};
         f.await(s.io);
     }
+    s.closeOverlay();
     s.editor.deinit(s.a);
 }
 fn ctl(s: *App, c: rt.Command) !void {
@@ -103,10 +115,22 @@ fn note(s: *App, msg: []const u8) !void {
     defer s.view.mutex.unlock(s.io);
     try s.view.note(msg);
 }
+fn closeOverlay(s: *App) void {
+    if (s.overlay) |*o| o.deinit();
+    s.overlay = null;
+}
+fn openPager(s: *App) !void {
+    try s.view.mutex.lock(s.io);
+    defer s.view.mutex.unlock(s.io);
+    const b = s.view.visibleBlock(.bash) orelse return s.view.note("No Bash card in this history");
+    const next = Overlay.pager(s.a, s.engine, b.archive, &b.doc) catch |err| return s.view.note(@errorName(err));
+    s.closeOverlay();
+    s.overlay = next;
+}
 fn complete(s: *App) !void {
     const prefix = s.editor.bytes.items;
     if (!std.mem.startsWith(u8, prefix, "/")) return;
-    for ([_][]const u8{ "/retry status", "/retry on", "/retry off", "/clear", "/help", "/skill " }) |name| if (std.mem.startsWith(u8, name, prefix) and name.len > prefix.len) {
+    for ([_][]const u8{ "/retry status", "/retry on", "/retry off", "/clear", "/help", "/skill ", "/rewind", "/branch ", "/context", "/segment", "/pager" }) |name| if (std.mem.startsWith(u8, name, prefix) and name.len > prefix.len) {
         try s.editor.set(s.a, name);
         return;
     };
@@ -135,22 +159,13 @@ fn submit(s: *App) !void {
     if (std.mem.eql(u8, line, "/help")) {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        try s.view.banner("/retry [on|off|status] · /clear · /skill NAME (Tab) · /help\nPgUp/PgDn, wheel, Home/End · Ctrl+O Bash · Ctrl+T Thinking · Alt/Shift+Enter newline");
+        try s.view.banner("/retry [on|off|status] · /clear · /skill NAME (Tab) · /help\n/rewind [ID] · /branch NAME [ID] · /context · /segment · /pager\nPgUp/PgDn, wheel, Home/End · Ctrl+O Bash · Ctrl+P pager · Ctrl+T Thinking · Alt/Shift+Enter newline");
         return;
     }
-    if (std.mem.eql(u8, line, "/clear")) {
-        try s.ctl(.clear);
-        if (s.worker != null) s.clear_on_idle = true else s.view.clearHistory();
-        return;
-    }
-    if (std.mem.eql(u8, line, "/retry") or std.mem.startsWith(u8, line, "/retry ")) {
-        const cmd = rt.retryCommand(line) catch {
-            try s.note("/retry [on|off|status]");
-            return;
-        };
-        try s.ctl(cmd);
-        return;
-    }
+    if (std.mem.eql(u8, line, "/rewind")) return s.ctl(.{ .inspect = .tree });
+    if (std.mem.eql(u8, line, "/context")) return s.ctl(.{ .inspect = .context });
+    if (std.mem.eql(u8, line, "/pager")) return s.openPager();
+    if (rt.control(line) catch return s.note("Invalid control; see /help")) |cmd| return s.ctl(cmd);
     var temp = std.heap.ArenaAllocator.init(s.a);
     defer temp.deinit();
     var msg: []const u8 = line;
@@ -182,9 +197,22 @@ pub fn event(s: *App, e: input.Event) !void {
         .wheel => |dy| {
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
-            s.view.scroll(@as(i64, dy) * 3);
+            if (s.overlay) |*o| o.scroll(@as(i64, dy) * 3) else s.view.scroll(@as(i64, dy) * 3);
         },
         .key => |k| {
+            const modal: ?Overlay.Action = blk: {
+                try s.view.mutex.lock(s.io);
+                defer s.view.mutex.unlock(s.io);
+                const o = if (s.overlay) |*o| o else break :blk null;
+                const act: Overlay.Action = if (k.pasted) .none else o.key(k.k);
+                if (act != .none) s.closeOverlay();
+                break :blk act;
+            };
+            if (modal) |action| {
+                if (action == .rewind) try s.ctl(.{ .rewind = action.rewind });
+                return; // never forward modal keys (including Esc) to the editor/runtime
+            }
+            if (!k.pasted and k.k.matches('p', .{ .ctrl = true })) return s.openPager();
             const now = Io.Clock.awake.now(s.io).toMilliseconds();
             const action = try s.editor.press(s.a, k.k, k.pasted, s.worker != null, now);
             switch (action) {
@@ -232,7 +260,7 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
         try w.flush();
         s.view.pending.clearRetainingCapacity();
     }
-    try s.view.render(frame.allocator(), s.terminal.window(), &s.editor);
+    if (s.overlay) |*o| try o.render(frame.allocator(), s.terminal.window()) else try s.view.render(frame.allocator(), s.terminal.window(), &s.editor);
     try s.terminal.render(w);
     if (!s.view.ready) {
         s.view.ready = true;
@@ -305,15 +333,12 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
         tty.writer().writeAll(proto.clear) catch {};
         tty.writer().flush() catch {};
     }
-    var app: App = .{ .a = gpa, .io = io, .engine = undefined, .view = .{ .a = gpa, .io = io, .host = host, .model = opts.model, .effort = opts.reasoning_effort, .branch = "main" }, .skills = opts.skills, .efd = fd, .terminal = &vx, .tty = &tty };
+    var app: App = .{ .a = gpa, .io = io, .engine = undefined, .view = .{ .a = gpa, .io = io, .host = host, .model = opts.model, .effort = opts.reasoning_effort }, .skills = opts.skills, .efd = fd, .terminal = &vx, .tty = &tty };
     defer app.view.deinit();
     var engine = try rt.init(gpa, io, dir, base, cwd, opts, resuming, .{ .ptr = &app, .receive = observe });
     defer engine.deinit();
     app.engine = &engine;
     defer app.stop();
-    const branch = try gpa.dupe(u8, engine.session.meta.branch);
-    defer gpa.free(branch);
-    app.view.branch = branch;
     try app.view.restore(&engine);
     try app.view.update(.{ .cwd = engine.session.meta.cwd });
     try app.view.update(.{ .status = .idle });
@@ -339,7 +364,7 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     var vx = try v.init(t.io, t.allocator, &env, .{});
     defer vx.deinit(t.allocator, tty.writer());
     try vx.resize(t.allocator, tty.writer(), .{ .rows = 12, .cols = 90, .x_pixel = 0, .y_pixel = 0 });
-    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .branch = "main", .effort = "low" };
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     defer ui.deinit();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -379,6 +404,7 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     try t.expect(ui.anchor == null);
 }
 test {
+    _ = Overlay;
     _ = @import("render_text.zig");
     _ = input;
 }

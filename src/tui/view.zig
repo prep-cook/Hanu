@@ -26,7 +26,7 @@ const Block = struct {
     phase: Phase = .ready,
     expanded: bool = false,
     failed: bool = false,
-    spill: bool = false,
+    archive: ?[]const u8 = null,
     code: ?u8 = null,
     total: u64 = 0,
     ms: u64 = 0,
@@ -37,6 +37,7 @@ const Block = struct {
         b.doc.deinit(a);
         a.free(b.id);
         a.free(b.cmd);
+        if (b.archive) |path| a.free(path);
     }
     fn lines(b: *const Block) usize {
         const n = b.doc.rows.items.len;
@@ -50,7 +51,7 @@ const Block = struct {
             return switch (b.phase) {
                 .ready => 0,
                 .running => @min(n, 10),
-                .finished => if (n <= 10 and !b.spill) n else @min(n, if (b.failed) @as(usize, 12) else 4),
+                .finished => if (n <= 10 and b.archive == null) n else @min(n, if (b.failed) @as(usize, 12) else 4),
             };
         }
         return n;
@@ -65,7 +66,7 @@ io: Io,
 host: []const u8,
 model: []const u8,
 effort: []const u8,
-branch: []const u8,
+branch: Bytes = .empty,
 mutex: Io.Mutex = .init,
 blocks: std.ArrayList(Block) = .empty,
 assistant: ?usize = null,
@@ -96,7 +97,7 @@ fn now(s: *View) i64 {
 pub fn deinit(s: *View) void {
     s.clearHistory();
     s.blocks.deinit(s.a);
-    inline for (.{ "state_record", "cwd", "pending", "hint", "retry_reason" }) |f| @field(s, f).deinit(s.a);
+    inline for (.{ "state_record", "branch", "cwd", "pending", "hint", "retry_reason" }) |f| @field(s, f).deinit(s.a);
 }
 pub fn clearHistory(s: *View) void {
     for (s.blocks.items) |*b| b.free(s.a);
@@ -171,6 +172,8 @@ pub fn emitStatus(s: *View) !void {
 }
 pub fn update(s: *View, e: rt.Report) !void {
     switch (e) {
+        .inspect, .reconciled => {}, // owner-synchronous actions handled by App
+        .diagnostic => |text| try s.note(text),
         .status => |st| {
             const prev = s.status;
             s.status = st;
@@ -241,7 +244,9 @@ pub fn update(s: *View, e: rt.Report) !void {
             b.code = result.code;
             b.total = result.bytes;
             b.ms = result.ms;
-            b.spill = result.spill;
+            const archive = if (result.archive) |path| try s.a.dupe(u8, path) else null;
+            if (b.archive) |path| s.a.free(path);
+            b.archive = archive;
             try b.doc.replace(s.a, result.output);
             s.running = null;
         },
@@ -272,6 +277,10 @@ pub fn update(s: *View, e: rt.Report) !void {
     }
 }
 pub fn restore(s: *View, r: *rt) !void {
+    s.clearHistory();
+    try put(s.a, &s.branch, r.session.meta.branch);
+    s.wire = "offline";
+    s.seq = 0;
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
     const a = ar.allocator();
@@ -296,13 +305,13 @@ pub fn restore(s: *View, r: *rt) !void {
             },
             .tool_exec => |tool| {
                 const data = if (mem.cutLast(u8, tool.head_tail_output, "\n[meter ")) |pair| pair[0] else tool.head_tail_output;
-                try s.update(.{ .tool_summary = .{ .id = tool.call_id, .output = data, .failed = tool.exit_code != 0 or tool.cancelled or tool.timed_out, .code = tool.exit_code, .ms = tool.duration_ms, .bytes = tool.total_bytes, .spill = tool.spill_path != null } });
+                try s.update(.{ .tool_summary = .{ .id = tool.call_id, .output = data, .failed = tool.exit_code != 0 or tool.cancelled or tool.timed_out, .code = tool.exit_code, .ms = tool.duration_ms, .bytes = tool.total_bytes, .archive = tool.spill_path } });
             },
         }
     }
     s.meter = r.meter;
 }
-pub fn toggle(s: *View, k: Kind) void {
+pub fn visibleBlock(s: *View, k: Kind) ?*Block {
     var i = s.blocks.items.len;
     if (s.anchor) |p| {
         i = @min(p.block, s.blocks.items.len);
@@ -314,10 +323,13 @@ pub fn toggle(s: *View, k: Kind) void {
     while (i != 0) {
         i -= 1;
         if (s.blocks.items[i].kind == k) {
-            s.blocks.items[i].expanded = !s.blocks.items[i].expanded;
-            return;
+            return &s.blocks.items[i];
         }
     }
+    return null;
+}
+pub fn toggle(s: *View, k: Kind) void {
+    if (s.visibleBlock(k)) |b| b.expanded = !b.expanded;
 }
 pub fn scroll(s: *View, step: i64) void {
     s.shift +|= step;
@@ -384,7 +396,7 @@ fn caption(_: *View, a: A, b: *Block, now_ms: i64) ![]const u8 {
                 .running => try a.print("{s} {d}ms / {d}s", .{ spinner(now_ms), @max(0, now_ms - b.since), b.timeout }),
                 .finished => try a.print("{s} exit={?d} {d}ms · {d} bytes · {d}/{d} lines", .{ if (b.failed) @as([]const u8, "✗") else "✓", b.code, b.ms, b.total, b.bodyCount(), b.lines() }),
             };
-            break :blk try a.print("{s} [{s}] $ {s}  Ctrl+O", .{ if (b.expanded) @as([]const u8, "▾") else "▸", label_, brief });
+            break :blk try a.print("{s} [{s}] Ctrl+P pager · Ctrl+O  $ {s}", .{ if (b.expanded) @as([]const u8, "▾") else "▸", label_, brief });
         },
     };
 }
@@ -396,7 +408,7 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     win.clear();
     const tick = s.now();
     const full = win.width;
-    const header = try a.print(" Hanu │ {s} ({s}) │ {s} · {s}", .{ s.cwd.items, s.branch, s.model, s.effort });
+    const header = try a.print(" Hanu │ {s} ({s}) │ {s} · {s}", .{ s.cwd.items, s.branch.items, s.model, s.effort });
     try Doc.label(a, win, 0, header, .{ .bold = true, .fg = .{ .index = 6 } });
     var ed: Doc = .{};
     try ed.replace(a, editor.bytes.items);
@@ -464,7 +476,7 @@ test "running Bash tail ten, folded success four, error twelve, short output inl
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .branch = "main", .effort = "low" };
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     defer ui.deinit();
     var lines: Bytes = .empty;
     for (1..31) |i| try lines.print(a, "row-{d}\n", .{i});
@@ -475,7 +487,7 @@ test "running Bash tail ten, folded success four, error twelve, short output inl
     try b.doc.layout(a, 40);
     try t.expectEqual(@as(usize, 10), b.bodyCount());
     for ([_]bool{ false, true }) |failed| {
-        try ui.update(.{ .tool_summary = .{ .id = "k", .output = lines.items, .code = if (failed) @as(u8, 1) else 0, .failed = failed, .bytes = lines.items.len, .ms = 180, .spill = false } });
+        try ui.update(.{ .tool_summary = .{ .id = "k", .output = lines.items, .code = if (failed) @as(u8, 1) else 0, .failed = failed, .bytes = lines.items.len, .ms = 180 } });
         try b.doc.layout(a, 40);
         try t.expectEqual(if (failed) @as(usize, 12) else 4, b.bodyCount());
         ui.toggle(.bash);

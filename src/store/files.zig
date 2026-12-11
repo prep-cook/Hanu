@@ -21,7 +21,7 @@ pub fn atomic(io: Io, dir: Io.Dir, path: []const u8, bytes: []const u8) !void {
 }
 pub const Read = struct { bytes: []const u8, oversize: bool };
 // Nonblocking/no-follow open before fstat: a replaced FIFO must never hang the store.
-pub fn bounded(a: std.mem.Allocator, io: Io, dir: Io.Dir, path: []const u8, max: usize) !Read {
+pub fn regular(io: Io, dir: Io.Dir, path: []const u8) !Io.File {
     const name = try std.posix.toPosixPath(path);
     const fd = linux.openat(dir.handle, &name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0);
     switch (linux.errno(fd)) {
@@ -31,9 +31,14 @@ pub fn bounded(a: std.mem.Allocator, io: Io, dir: Io.Dir, path: []const u8, max:
         else => return error.OpenFailed,
     }
     const f: Io.File = .{ .handle = @intCast(fd), .flags = .{ .nonblocking = true } };
+    errdefer f.close(io);
+    if ((try f.stat(io)).kind != .file) return error.NotRegular;
+    return f;
+}
+pub fn bounded(a: std.mem.Allocator, io: Io, dir: Io.Dir, path: []const u8, max: usize) !Read {
+    const f = try regular(io, dir, path);
     defer f.close(io);
     const stat = try f.stat(io);
-    if (stat.kind != .file) return error.NotRegular;
     const buf = try a.alloc(u8, @intCast(@min(max, stat.size)));
     errdefer a.free(buf);
     const n = try f.readPositionalAll(io, buf, 0);

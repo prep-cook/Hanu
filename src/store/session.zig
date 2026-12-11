@@ -16,6 +16,10 @@ pub const Meta = struct {
     epoch: m.Epoch,
     context_hash: m.BlobHash,
     intents: []const []const u8,
+    // A synced journal line can precede its meta publication. Remember its physical
+    // extent, not just the active branch tip (which can legitimately move backward).
+    record_tip: ?m.NodeId = null,
+    unpublished: []const m.NodeId = &.{},
     // Optional on read for pre-telemetry sessions. Rebuild from the selected lineage on recovery.
     status: std.meta.Tag(m.ProgramStatus) = .idle,
     turn_count: u64 = 0,
@@ -93,6 +97,19 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash) !Session {
     const meta = try std.json.parseFromSliceLeaky(Meta, s.meta_mem.allocator(), meta_file.bytes, .{ .allocate = .alloc_always });
     const scan = try s.scanJournal(a, null);
     if (s.nodes.items.len == 0 or !s.nodes.items[0].kind.session_init.base_env_hash.eql(base_env_hash)) return error.BaseEnvironmentMismatch;
+    s.meta = meta;
+    if (meta.record_tip) |tip| if (!s.recordEnd(tip)) return error.InvalidMeta;
+    var excluded: std.ArrayList(m.NodeId) = .empty;
+    for (meta.unpublished) |id| {
+        if (id == .root or !s.recordEnd(id) or meta.record_tip == null or @backingInt(id) > @backingInt(meta.record_tip.?)) return error.InvalidMeta;
+        if (excluded.getLastOrNull()) |prev| if (@backingInt(id) <= @backingInt(prev)) return error.InvalidMeta;
+        try excluded.append(tmp, id);
+    }
+    // Preserve complete but never-published records as evidence, never as picker
+    // destinations. Older journals have no watermark: retain their existing catalog.
+    if (meta.record_tip) |tip| for (s.ends.items) |id| {
+        if (@backingInt(id) > @backingInt(tip)) try excluded.append(tmp, id);
+    };
     var seen = std.StringHashMap(void).init(tmp);
     var selected = false;
     for (meta.branches) |br| {
@@ -103,7 +120,6 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash) !Session {
         }
     }
     if (!selected) return error.InvalidHead;
-    s.meta = meta;
     if (@backingInt(meta.epoch) == 0) return error.InvalidMeta;
     var intents = std.StringHashMap(void).init(tmp);
     for (meta.intents) |id| if (id.len == 0 or (try intents.getOrPut(id)).found_existing) return error.InvalidIntent;
@@ -115,6 +131,8 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash) !Session {
         try s.journal.sync(io);
     }
     var next = meta;
+    next.unpublished = excluded.items;
+    next.record_tip = s.ends.items[s.ends.items.len - 1];
     next.epoch = try advance(meta.epoch);
     try s.restoreTelemetry(tmp, &next, snap.shell.cwd);
     try s.writeMeta(next);
@@ -159,6 +177,7 @@ pub fn writeLog(a: A, io: Io, dir: Io.Dir, w: *Io.Writer) !void {
     const file = try fs.bounded(tmp, io, s.dir, "meta.json", c.max_bytes);
     if (file.oversize) return error.InvalidMeta;
     const meta = try std.json.parseFromSliceLeaky(Meta, tmp, file.bytes, .{});
+    s.meta = meta;
     _ = try s.scanJournal(a, meta.head);
     if (!s.boundary(meta.head)) return error.InvalidHead;
     var rows: std.ArrayList(*const m.EventNode) = .empty;
@@ -178,11 +197,30 @@ pub fn writeLog(a: A, io: Io, dir: Io.Dir, w: *Io.Writer) !void {
 fn advance(e: m.Epoch) !m.Epoch {
     return @fromBackingInt(@intCast(try std.math.add(u64, @backingInt(e), 1)));
 }
-fn boundary(s: *const Session, id: m.NodeId) bool {
-    return mem.indexOfScalar(m.NodeId, s.ends.items, id) != null;
+pub fn boundary(s: *const Session, id: m.NodeId) bool {
+    if (s.meta.record_tip) |tip| if (@backingInt(id) > @backingInt(tip)) return false;
+    return s.recordEnd(id) and std.sort.binarySearch(m.NodeId, s.meta.unpublished, id, orderId) == null;
+}
+fn orderId(a: m.NodeId, b: m.NodeId) std.math.Order {
+    return std.math.order(@backingInt(a), @backingInt(b));
+}
+fn recordEnd(s: *const Session, id: m.NodeId) bool {
+    return std.sort.binarySearch(m.NodeId, s.ends.items, id, orderId) != null;
 }
 pub fn tree(s: *const Session) m.EventTree {
     return .{ .nodes = s.nodes.items };
+}
+/// An archive ref from a journal is data, not an arbitrary path to open. Resolve
+/// just an epoch/hash leaf under this session's no-follow artifacts descriptor.
+pub fn openArchive(s: *const Session, path: []const u8) !Io.File {
+    const leaf = Io.Dir.path.basename(path);
+    const stem = mem.cutSuffix(u8, leaf, ".log") orelse return error.InvalidArtifact;
+    const pair = mem.cutScalar(u8, stem, '-') orelse return error.InvalidArtifact;
+    _ = std.fmt.parseUnsigned(u64, pair[0], 10) catch return error.InvalidArtifact;
+    _ = m.BlobHash.parse(pair[1]) catch return error.InvalidArtifact;
+    const artifacts = try s.dir.openDir(s.io, "artifacts", .{ .follow_symlinks = false });
+    defer artifacts.close(s.io);
+    return fs.regular(s.io, artifacts, leaf);
 }
 pub fn getBlob(s: *const Session, a: A, h: m.BlobHash) ![]const u8 {
     return fs.readBlob(a, s.io, s.blobs, h, max_record);
@@ -224,7 +262,7 @@ fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
         if (@backingInt(n.id) != base + i) return error.InvalidNode;
         _ = try s.tree().get(n.id);
         if (i > 0 and n.parent_id != batch[i - 1].id) return error.InvalidParent;
-        if (i == 0 and n.parent_id != null and !s.boundary(n.parent_id.?)) return error.InvalidParent;
+        if (i == 0 and n.parent_id != null and !s.recordEnd(n.parent_id.?)) return error.InvalidParent;
         if (n.kind == .session_init and batch.len != 1) return error.InvalidBatch;
         if (n.kind == .context_edit and i != 0) return error.InvalidBatch;
         var ar = std.heap.ArenaAllocator.init(s.gpa);
@@ -311,6 +349,7 @@ fn publish(s: *Session, a: A, nodes: []const m.EventNode) !void {
     try s.journal.writePositionalAll(s.io, "\n", offset + line.len);
     try s.journal.sync(s.io);
     var next = s.meta;
+    next.record_tip = head;
     next.head = head;
     next.cwd = snap.shell.cwd;
     for (nodes) |n| next.account(n.kind);
@@ -469,9 +508,20 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     return .{ .head = s.meta.head, .diagnostic = diagnosis };
 }
 /// Publish a branch reference, not a second copy of its history. No filesystem rewind.
-pub fn selectHead(s: *Session, name: []const u8, head: m.NodeId) !void {
+pub const Joined = struct { guard: Guard, results: []const m.ToolExec };
+pub fn branchHead(s: *const Session, name: []const u8) ?m.NodeId {
+    for (s.meta.branches) |br| if (mem.eql(u8, br.name, name)) return br.head;
+    return null;
+}
+pub fn selectHead(s: *Session, name: []const u8, head: m.NodeId, joined: ?Joined) !void {
     if (!s.usable) return error.ReopenRequired;
-    if (s.meta.intents.len != 0) return error.EffectsUnknown;
+    // Only the live owner can settle its own generation, and only after all launched
+    // children returned. A crash/reopen has no such evidence: preserve EffectsUnknown.
+    if (joined) |j| {
+        try s.check(j.guard);
+        if (s.meta.intents.len != j.results.len) return error.MissingResult;
+        for (s.meta.intents, j.results) |id, res| if (!mem.eql(u8, id, res.call_id)) return error.MissingResult;
+    } else if (s.meta.intents.len != 0) return error.EffectsUnknown;
     if (name.len == 0 or !s.boundary(head)) return error.InvalidBranch;
     var ar = std.heap.ArenaAllocator.init(s.gpa);
     defer ar.deinit();
@@ -487,7 +537,7 @@ pub fn selectHead(s: *Session, name: []const u8, head: m.NodeId) !void {
         }
     } else try branches.append(a, .{ .name = name, .head = head });
     const old = s.meta.epoch;
-    var next: Meta = .{ .head = head, .epoch = try advance(old), .branch = name, .branches = branches.items, .intents = &.{}, .context_hash = m.BlobHash.of(snap.bytes) };
+    var next: Meta = .{ .record_tip = s.meta.record_tip, .unpublished = s.meta.unpublished, .head = head, .epoch = try advance(old), .branch = name, .branches = branches.items, .intents = &.{}, .context_hash = m.BlobHash.of(snap.bytes) };
     try s.restoreTelemetry(a, &next, snap.shell.cwd);
     try s.writeMeta(next);
     errdefer s.usable = false;

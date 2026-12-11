@@ -4,7 +4,8 @@ const m = @import("hanu_model");
 const p = @import("hanu_provider");
 const Io = std.Io;
 const Q = @This();
-pub const Command = union(enum) { cancel, clear, rewind: m.NodeId, branch: struct { name: []const u8, head: m.NodeId }, steer: []const u8, retry: ?bool };
+pub const Inspect = enum { tree, context };
+pub const Command = union(enum) { cancel, clear, segment, inspect: Inspect, rewind: m.NodeId, branch: struct { name: []const u8, head: ?m.NodeId = null }, steer: []const u8, retry: ?bool };
 pub const Kind = enum { model, exec, timer };
 pub const Key = struct { epoch: m.Epoch, attempt: u64 };
 pub const Event = struct {
@@ -24,7 +25,7 @@ mutex: Io.Mutex = .init,
 ready: Io.Condition = .init,
 fn urgent(e: Event) bool {
     return e.data == .command and switch (e.data.command) {
-        .cancel, .clear, .rewind, .branch => true,
+        .cancel, .clear, .segment, .rewind, .branch => true,
         else => false,
     };
 }
@@ -40,12 +41,9 @@ pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
     var e = in;
     if (e.data == .preview and q.len >= 248) return;
     if (e.data == .command and !urgent(e) and q.len >= 252) return error.QueueFull;
-    if (urgent(e)) {
-        for (q.items[0..q.len], 0..) |prev, i| if (urgent(prev)) {
-            q.remove(i).release(a);
-            break;
-        };
-    }
+    // Reserve two slots for joined workers. Keep distinct commands in arrival order:
+    // e.g. a branch followed by a rewind must create the branch before moving it.
+    if (urgent(e) and q.len >= 254) return error.QueueFull;
     if (q.len == 256) return error.QueueFull; // At most two joined workers may own a terminal slot.
     if (e.data == .preview or (e.data == .command and (e.data.command == .steer or e.data.command == .branch))) {
         const ar = try a.create(std.heap.ArenaAllocator);
@@ -120,13 +118,13 @@ pub fn popCommand(q: *Q, io: Io) ?Event {
     for (q.items[0..q.len], 0..) |e, i| if (e.data == .command) return q.remove(i);
     return null;
 }
-pub fn take(q: *Q, io: Io, want: Kind) !Event {
+pub fn take(q: *Q, io: Io, want: Kind, joining: bool) !Event {
     try q.mutex.lock(io);
     defer q.mutex.unlock(io);
     while (true) {
-        for (q.items[0..q.len], 0..) |e, i| if (urgent(e)) return q.remove(i);
+        if (!joining) for (q.items[0..q.len], 0..) |e, i| if (e.data == .command) return q.remove(i);
         for (q.items[0..q.len], 0..) |e, i| switch (e.data) {
-            .command => return q.remove(i),
+            .command => {},
             .preview => if (want == .model) return q.remove(i),
             .output => if (want == .exec) return q.remove(i),
             .ended => |k| if (k == want) return q.remove(i),

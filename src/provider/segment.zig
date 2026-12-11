@@ -65,11 +65,11 @@ pub const Budget = struct {
         if (f.kind == .canceled) return .canceled;
         if (f.kind == .incomplete or (f.partial and (!p.retry_on_midstream_drop or effect or (f.kind != .drop and f.kind != .closed)))) return .incomplete;
         if (effect or !p.enabled or b.used >= p.max_attempts) return .stop;
-        const fallback = f.kind == .http and f.handshake and b.mode == .auto and b.wire == .ws and switch (f.status) {
+        const reset = f.code == .websocket_connection_limit_reached or f.code == .previous_response_not_found;
+        const fallback = !reset and f.kind == .http and f.handshake and b.mode == .auto and b.wire == .ws and switch (f.status) {
             400, 404, 426, 501 => true,
             else => false,
         };
-        const reset = f.code == .websocket_connection_limit_reached or f.code == .previous_response_not_found;
         const transient = switch (f.kind) {
             .tls, .protocol => false,
             .drop => true,
@@ -159,4 +159,15 @@ pub fn retryAfter(raw: []const u8, wall_s: i64, cap: u32) ?u32 {
 fn weekday(v: []const u8, long: bool) bool {
     for ([_][]const u8{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" }) |d| if (std.mem.eql(u8, v, if (long) d else d[0..3])) return true;
     return false;
+}
+
+test "HTTP 400 naming an expired WS segment retries WS before generic upgrade fallback" {
+    const t = std.testing;
+    for ([_]codec.FailureCode{ .websocket_connection_limit_reached, .previous_response_not_found }) |c| {
+        var b = Budget.init(.auto);
+        try b.issue(.{});
+        try t.expect(b.failed(.{}, .{ .kind = .http, .handshake = true, .status = 400, .code = c }, false, 0) == .retry);
+        try t.expectEqual(Wire.ws, b.wire);
+        try t.expectEqual(@as(u8, 1), b.used);
+    }
 }
