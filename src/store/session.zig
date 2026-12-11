@@ -9,7 +9,14 @@ const mem = std.mem;
 const Session = @This();
 const max_record = 64 * 1024 * 1024;
 const Branch = struct { name: []const u8, head: m.NodeId };
-pub const Meta = struct { head: m.NodeId, branch: []const u8, branches: []const Branch, epoch: m.Epoch, context_hash: m.BlobHash, intents: []const []const u8 };
+pub const Meta = struct {
+    head: m.NodeId,
+    branch: []const u8,
+    branches: []const Branch,
+    epoch: m.Epoch,
+    context_hash: m.BlobHash,
+    intents: []const []const u8,
+};
 const Record = struct { hash: []const u8, nodes: []const m.EventNode };
 pub const Guard = struct { epoch: m.Epoch, pre_head: m.NodeId, pre_hash: m.BlobHash };
 const zero_hash = m.BlobHash{ .digest = @splat(0) };
@@ -102,6 +109,9 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash) !Session {
     }
     if (!selected) return error.InvalidHead;
     s.meta = meta;
+    if (@backingInt(meta.epoch) == 0) return error.InvalidMeta;
+    var intents = std.StringHashMap(void).init(tmp);
+    for (meta.intents) |id| if (id.len == 0 or (try intents.getOrPut(id)).found_existing) return error.InvalidIntent;
     const snap = try s.snapshot(tmp);
     if (!snap.closed or !m.BlobHash.of(snap.bytes).eql(meta.context_hash)) return error.InvalidHead;
     // Validate every complete record and the selected reference BEFORE repairing the torn tail.
@@ -142,11 +152,12 @@ fn project(s: *Session, a: A, head: m.NodeId) !c.WorkingSnapshot {
     var id: ?m.NodeId = head;
     var blobs: [1]c.ResolvedBlob = undefined;
     var n: usize = 0;
+    defer if (n != 0) s.gpa.free(blobs[0].bytes);
     while (id) |cur| {
         const node = try s.tree().get(cur);
         if (node.kind == .context_edit) {
             const h = node.kind.context_edit.snapshot_blob;
-            blobs[0] = .{ .hash = h, .bytes = try fs.readBlob(a, s.io, s.blobs, h, c.max_bytes) };
+            blobs[0] = .{ .hash = h, .bytes = try fs.readBlob(s.gpa, s.io, s.blobs, h, c.max_bytes) };
             n = 1;
             break;
         }
@@ -309,7 +320,7 @@ fn validateEdit(s: *Session, a: A, bytes: []const u8) !void {
         if (n.kind == .model_turn and n.kind.model_turn.status == .completed) try allowed.appendSlice(a, n.kind.model_turn.opaque_blobs);
         id = n.parent_id;
     }
-    try c.validateWorkingContext(a, bytes, allowed.items);
+    try c.validateForTurn(a, bytes, allowed.items, s.meta.intents);
 }
 pub const Commit = struct { head: m.NodeId, diagnostic: ?[]const u8 };
 pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Commit {
@@ -385,6 +396,7 @@ pub fn selectHead(s: *Session, name: []const u8, head: m.NodeId) !void {
     defer ar.deinit();
     const a = ar.allocator();
     const snap = try s.project(a, head);
+    if (!snap.closed) return error.OpenTurn;
     var branches: std.ArrayList(Branch) = .empty;
     try branches.appendSlice(a, s.meta.branches);
     for (branches.items) |*br| {

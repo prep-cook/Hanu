@@ -61,6 +61,28 @@ fn fuzz(_: void, s: *t.Smith) !void {
     const n = s.valueRangeAtMost(u16, 0, 256);
     s.bytes(buf[0..n]);
     c.validateWorkingContext(t.allocator, buf[0..n], &.{}) catch |err| if (err == error.OutOfMemory) return err;
-    const both = s.value(bool);
-    if (both) try c.validateWorkingContext(t.allocator, call ++ result, &.{}) else try t.expectError(error.OpenTurn, c.validateWorkingContext(t.allocator, call, &.{}));
+    const call2 = "{\"kind\":\"assistant\",\"tool_calls\":[{\"call_id\":\"a\",\"args\":{\"command\":\"a\"}},{\"call_id\":\"b\",\"args\":{\"command\":\"b\"}}]}\n";
+    const shape = s.value(enum { valid, swapped, orphan, crossed, missing, duplicate });
+    const a = t.allocator;
+    const output = try std.json.Stringify.valueAlloc(a, .{ .kind = "tool_output", .call_id = if (shape == .swapped) @as([]const u8, "b") else "a", .output = buf[0..n] }, .{});
+    defer a.free(output);
+    const tail = "{\"kind\":\"tool_output\",\"call_id\":\"b\",\"output\":\"\"}\n";
+    const script = try std.mem.concat(a, u8, &.{ if (shape == .orphan) @as([]const u8, "") else user ++ call2, output, "\n", if (shape == .crossed) @as([]const u8, user) else "", if (shape == .missing) @as([]const u8, "") else tail, if (shape == .duplicate) @as([]const u8, tail) else "" });
+    defer a.free(script);
+    if (c.validateWorkingContext(a, script, &.{})) try t.expect(shape == .valid) else |err| {
+        if (err == error.OutOfMemory) return err;
+        try t.expect(shape != .valid);
+    }
+}
+
+test "edit cannot jump over an unfinished turn or borrow a future opaque reference" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const bytes = try a.print("{{\"kind\":\"assistant\",\"opaque_ref\":\"{s}\"}}\n", .{h.hex()});
+    const blobs = [_]c.ResolvedBlob{.{ .hash = m.BlobHash.of(bytes), .bytes = bytes }};
+    var nodes = [_]m.EventNode{ .{ .id = .root, .parent_id = null, .kind = .{ .session_init = .{ .initial_shell = .{ .cwd = "/" }, .model = "m", .prompt_hash = h, .base_env_hash = h } } }, .{ .id = @fromBackingInt(@intCast(1)), .parent_id = .root, .kind = .{ .user_message = .{ .text = "pending" } } }, .{ .id = @fromBackingInt(@intCast(2)), .parent_id = @fromBackingInt(@intCast(1)), .kind = .{ .context_edit = .{ .prev_hash = m.BlobHash.of(""), .snapshot_blob = blobs[0].hash } } }, .{ .id = @fromBackingInt(@intCast(3)), .parent_id = @fromBackingInt(@intCast(2)), .kind = .{ .model_turn = .{ .opaque_blobs = &.{h} } } } };
+    try t.expectError(error.InvalidEditBase, c.materialize(a, .{ .nodes = &nodes }, nodes[3].id, &blobs));
+    nodes[2].parent_id = .root;
+    try t.expectError(error.UnauthorizedBlob, c.materialize(a, .{ .nodes = &nodes }, nodes[3].id, &blobs));
 }

@@ -130,3 +130,21 @@ test "complete corruption, invalid parents, missing or altered blobs fail closed
     try tmp.dir.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = record });
     try t.expectError(error.InvalidNode, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash));
 }
+
+test "a closed draft cannot steal the call ID of the about-to-be-published batch" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, init());
+    defer s.close();
+    const g = try s.begin();
+    try s.markIntent(g, "live");
+    const collision = "{\"kind\":\"assistant\",\"tool_calls\":[{\"call_id\":\"live\",\"args\":{\"command\":\"true\"}}]}\n{\"kind\":\"tool_output\",\"call_id\":\"live\",\"output\":\"stale\"}\n";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = collision });
+    const result = try s.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "live", .args = .{ .command = "true" } }} } }, .{ .tool_exec = .{ .call_id = "live", .exit_code = 0 } } }, 0);
+    try t.expectEqualStrings("DuplicateCall", result.diagnostic.?);
+    try t.expectEqualStrings(collision, try s.working.readFileAlloc(t.io, "context.jsonl.rejected", a, .unlimited));
+    try t.expectEqual(@as(usize, 0), s.meta.intents.len);
+}

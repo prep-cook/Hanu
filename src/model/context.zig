@@ -24,11 +24,16 @@ fn authorize(ref: []const u8, allowed: []const m.BlobHash) !void {
 }
 
 pub fn validateWorkingContext(gpa: A, bytes: []const u8, allowed: []const m.BlobHash) !void {
+    return validateForTurn(gpa, bytes, allowed, &.{});
+}
+/// An edited past must not introduce a call ID that is already in the in-flight batch.
+pub fn validateForTurn(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, reserved: []const []const u8) !void {
     if (bytes.len > max_bytes) return error.ContextTooLarge;
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
     var seen = std.StringHashMap(void).init(a);
+    for (reserved) |id| try seen.put(id, {});
     var pending: []const m.Call = &.{};
     var user_open = false;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -97,32 +102,29 @@ pub fn materialize(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const Re
     var shell = path.items[0].kind.session_init.initial_shell;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
-    for (path.items, 0..) |n, i| switch (n.kind) {
-        .context_edit => start = i,
-        .model_turn => |turn| {
-            if (turn.status == .completed) try allowed.appendSlice(tmp, turn.opaque_blobs);
-        },
-        else => {},
+    for (path.items, 0..) |n, i| if (n.kind == .context_edit) {
+        start = i;
     };
-    if (start != 0) {
-        for (path.items[0..start]) |n| if (n.kind == .tool_exec) {
-            if (n.kind.tool_exec.next_shell) |s| {
-                shell = s;
-            }
-        };
-        const baseline = try lookup(resolved, path.items[start].kind.context_edit.snapshot_blob);
-        try validateWorkingContext(tmp, baseline, allowed.items);
-        try out.appendSlice(a, baseline);
-    }
-    var committed = out.items.len;
+    var committed: usize = 0;
     var staged_shell = shell;
     var pending: []const m.Call = &.{};
     var closed = true;
-    for (path.items[start + 1 ..]) |n| switch (n.kind) {
-        .session_init, .context_edit => unreachable,
+    // Check/advance shell and turn boundaries for the whole lineage, but serialize
+    // only the suffix following the last edit. Later blobs cannot authorize an earlier edit.
+    for (path.items[1..], 1..) |n, i| switch (n.kind) {
+        .session_init => unreachable,
+        .context_edit => |edit| {
+            if (!closed) return error.InvalidEditBase;
+            if (i == start) {
+                const baseline = try lookup(resolved, edit.snapshot_blob);
+                try validateWorkingContext(tmp, baseline, allowed.items);
+                try out.appendSlice(a, baseline);
+                committed = out.items.len;
+            }
+        },
         .user_message => |msg| {
             if (pending.len != 0) return error.UnclosedCalls;
-            try appendRow(a, &out, .{ .kind = .user, .text = msg.text });
+            if (i > start) try appendRow(a, &out, .{ .kind = .user, .text = msg.text });
             closed = false;
         },
         .model_turn => |turn| {
@@ -132,18 +134,24 @@ pub fn materialize(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const Re
                 closed = true;
                 continue;
             }
-            const refs = try tmp.alloc([]const u8, turn.opaque_blobs.len);
-            for (turn.opaque_blobs, refs) |hash, *ref| {
-                ref.* = try tmp.dupe(u8, &hash.hex());
+            try allowed.appendSlice(tmp, turn.opaque_blobs);
+            if (i > start) {
+                const refs = try tmp.alloc([]const u8, turn.opaque_blobs.len);
+                for (turn.opaque_blobs, refs) |hash, *ref| {
+                    ref.* = try tmp.dupe(u8, &hash.hex());
+                }
+                try appendRow(a, &out, .{ .kind = .assistant, .text = turn.assistant_text, .tool_calls = if (turn.tool_calls.len == 0) null else turn.tool_calls, .opaque_ref = if (refs.len == 1) refs[0] else null, .opaque_refs = if (refs.len > 1) refs else null });
             }
-            try appendRow(a, &out, .{ .kind = .assistant, .text = turn.assistant_text, .tool_calls = if (turn.tool_calls.len == 0) null else turn.tool_calls, .opaque_ref = if (refs.len == 1) refs[0] else null, .opaque_refs = if (refs.len > 1) refs else null });
             pending = turn.tool_calls;
             closed = pending.len == 0;
             if (closed) committed = out.items.len;
         },
         .tool_exec => |tool| {
             if (pending.len == 0 or !std.mem.eql(u8, pending[0].call_id, tool.call_id)) return error.UnmatchedOutput;
-            try appendRow(a, &out, .{ .kind = .tool_output, .call_id = tool.call_id, .output = tool.head_tail_output });
+            if (i > start) {
+                const text = if (tool.spill_path) |p| try tmp.print("{s}\n[archive: {s}; {d} bytes observed{s}]", .{ tool.head_tail_output, p, tool.total_bytes, if (tool.log_incomplete) "; incomplete" else "" }) else if (tool.log_incomplete) try tmp.print("{s}\n[output incomplete]", .{tool.head_tail_output}) else tool.head_tail_output;
+                try appendRow(a, &out, .{ .kind = .tool_output, .call_id = tool.call_id, .output = text });
+            }
             pending = pending[1..];
             if (tool.next_shell) |s| {
                 if (tool.cancelled or tool.timed_out or tool.exit_code == null) return error.InvalidShellCommit;

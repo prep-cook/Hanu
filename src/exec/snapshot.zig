@@ -1,0 +1,102 @@
+const std = @import("std");
+const m = @import("hanu_model");
+const A = std.mem.Allocator;
+const Map = std.process.Environ.Map;
+const mem = std.mem;
+pub const marker = "\x00HANU_END\x00";
+fn hook(k: []const u8) bool {
+    return mem.eql(u8, k, "BASH_ENV") or mem.eql(u8, k, "ENV") or mem.eql(u8, k, "SHELLOPTS") or mem.eql(u8, k, "BASHOPTS") or mem.startsWith(u8, k, "BASH_FUNC_");
+}
+fn stable(k: []const u8) bool {
+    if (hook(k)) return false;
+    for ([_][]const u8{ "HANU_", "HC_", "REX_", "__h_" }) |pre| if (mem.startsWith(u8, k, pre)) return false;
+    for ([_][]const u8{ "_", "SHLVL", "PWD", "OLDPWD", "PPID", "BASHPID", "EUID", "UID" }) |name| if (mem.eql(u8, k, name)) return false;
+    return true;
+}
+fn byKey(_: void, l: m.EnvEntry, r: m.EnvEntry) bool {
+    return mem.lessThan(u8, l.key, r.key);
+}
+/// The stable launch environment is compared on resume without persisting its values.
+pub fn fingerprint(a: A, base: *const Map) !m.BlobHash {
+    var rows: std.ArrayList(m.EnvEntry) = .empty;
+    defer rows.deinit(a);
+    var it = base.iterator();
+    while (it.next()) |e| {
+        if (stable(e.key_ptr.*)) try rows.append(a, .{ .key = e.key_ptr.*, .value = e.value_ptr.* });
+    }
+    mem.sort(m.EnvEntry, rows.items, {}, byKey);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    for (rows.items) |r| {
+        hash.update(r.key);
+        hash.update("\x00");
+        hash.update(r.value.?);
+        hash.update("\x00");
+    }
+    return .{ .digest = hash.finalResult() };
+}
+fn set(map: *Map, e: m.EnvEntry) !void {
+    if (e.key.len == 0 or mem.findAny(u8, e.key, "=\x00") != null) return error.InvalidEnvironment;
+    if (e.value) |v| {
+        if (mem.findScalar(u8, v, 0) != null) return error.InvalidEnvironment;
+        try map.put(e.key, v);
+    } else _ = map.swapRemove(e.key);
+}
+pub fn environment(a: A, base: *const Map, shell: m.ShellSnapshot, host: []const m.EnvEntry) !Map {
+    var env = try base.clone(a);
+    errdefer env.deinit();
+    var it = base.iterator();
+    while (it.next()) |e| {
+        if (hook(e.key_ptr.*)) _ = env.swapRemove(e.key_ptr.*);
+    }
+    if (shell.env_delta.len > 512) return error.DeltaTooLarge;
+    var size: usize = 0;
+    for (shell.env_delta) |e| {
+        if (!stable(e.key)) return error.ReservedEnvironmentKey;
+        size += e.key.len + (if (e.value) |v| v.len else 0) + 2;
+        if (size > 65536) return error.DeltaTooLarge;
+        try set(&env, e);
+    }
+    for (host) |e| {
+        if (!mem.startsWith(u8, e.key, "HANU_")) return error.InvalidHostKey;
+        try set(&env, e);
+    }
+    return env;
+}
+/// Capture format: physical pwd including its one output LF, NUL, env -0, a distinct trailer.
+/// Return slices owned by the result arena, not by the capture file or base map.
+pub fn parse(a: A, base: *const Map, bytes: []const u8) !m.ShellSnapshot {
+    const body = mem.cutSuffix(u8, bytes, marker) orelse return error.IncompleteCapture;
+    var fields = mem.splitScalar(u8, body, 0);
+    const cwd = mem.cutSuffix(u8, fields.next() orelse return error.InvalidCapture, "\n") orelse return error.InvalidCapture;
+    if (!std.Io.Dir.path.isAbsolute(cwd) or !mem.endsWith(u8, body, "\x00")) return error.InvalidCapture;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    var seen = std.StringHashMap(void).init(tmp);
+    var diff: std.ArrayList(m.EnvEntry) = .empty;
+    var size: usize = 0;
+    while (fields.next()) |f| {
+        if (f.len == 0 and fields.index == null) break;
+        const kv = mem.cutScalar(u8, f, '=') orelse return error.InvalidCapture;
+        if (kv[0].len == 0) return error.InvalidCapture;
+        if (!stable(kv[0])) continue;
+        if ((try seen.getOrPut(kv[0])).found_existing) return error.InvalidCapture;
+        if (base.get(kv[0])) |old| {
+            if (mem.eql(u8, old, kv[1])) continue;
+        }
+        try addDelta(tmp, &diff, &size, .{ .key = kv[0], .value = kv[1] });
+    }
+    var it = base.iterator();
+    while (it.next()) |e| {
+        if (stable(e.key_ptr.*) and !seen.contains(e.key_ptr.*)) try addDelta(tmp, &diff, &size, .{ .key = e.key_ptr.*, .value = null });
+    }
+    mem.sort(m.EnvEntry, diff.items, {}, byKey);
+    const result = try a.alloc(m.EnvEntry, diff.items.len);
+    for (result, diff.items) |*out, e| out.* = .{ .key = try a.dupe(u8, e.key), .value = if (e.value) |v| try a.dupe(u8, v) else null };
+    return .{ .cwd = try a.dupe(u8, cwd), .env_delta = result };
+}
+fn addDelta(a: A, list: *std.ArrayList(m.EnvEntry), size: *usize, e: m.EnvEntry) !void {
+    size.* += e.key.len + (if (e.value) |v| v.len else 0) + 2;
+    if (list.items.len >= 512 or size.* > 65536) return error.DeltaTooLarge;
+    try list.append(a, e);
+}

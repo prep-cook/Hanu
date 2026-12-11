@@ -48,6 +48,12 @@ pub fn build(b: *Build) void {
     }
 
     for ([_]*Module{ model, store, provider, exec, runtime, config, proto, headless, app }) |m| moduleTest(b, tests, m);
+    // Test assembly only: exercise both data planes without adding a peer production edge.
+    const local = layer(b, "exec/integration/roundtrip_test", target, optimize);
+    local.addImport("hanu_store", store);
+    local.addImport("hanu_exec", exec);
+    local.addImport("hanu_model", model);
+    moduleTest(b, tests, local);
     forbidden(b, dag, model, "src/model/deny_runtime.zig", "no module named 'hanu_runtime' available within module 'root'");
     forbidden(b, dag, store, "src/store/deny_exec.zig", "no module named 'hanu_exec' available within module 'root'");
     forbidden(b, dag, store, "src/store/deny_relative.zig", "import of file outside module path");

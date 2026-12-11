@@ -1,3 +1,220 @@
-test "domain types are available" {
-    _ = @import("hanu_model").NodeId.root;
+//! Single-owner Linux process group and transaction. Only commit() publishes captured state.
+const std = @import("std");
+const Io = std.Io;
+const m = @import("hanu_model");
+const linux = std.os.linux;
+const posix = std.posix;
+const A = std.mem.Allocator;
+const Map = std.process.Environ.Map;
+pub const snapshot = @import("snapshot.zig");
+pub const Sink = @import("sink.zig");
+pub const Cancellation = std.atomic.Value(bool);
+pub const Options = struct { scratch: Io.Dir, host_env: []const m.EnvEntry = &.{}, spill: *Io.Writer, spill_path: []const u8, call_id: []const u8, cancel: *const Cancellation };
+const wrapper =
+    \\readonly __h_command=$1 __h_fd=$2 __h_env=$3
+    \\shift 3
+    \\__h_capture() {
+    \\  builtin trap - EXIT
+    \\  { builtin pwd -P && builtin printf '\0' && "$__h_env" -0 && builtin printf '\0HANU_END\0'; } 2>/dev/null >&"$__h_fd" || :
+    \\}
+    \\readonly -f __h_capture
+    \\builtin trap '__h_rc=$?; __h_capture; builtin exit "$__h_rc"' EXIT
+    \\readonly __h_trap=$(builtin trap -p EXIT)
+    \\builtin eval -- "$__h_command"
+    \\__h_rc=$?
+    \\if [[ $(builtin trap -p EXIT) == "$__h_trap" ]]; then __h_capture; fi
+    \\builtin exit "$__h_rc"
+;
+fn program(a: A, io: Io, base: *const Map, name: []const u8) ![]const u8 {
+    var paths = std.mem.splitScalar(u8, base.get("PATH") orelse return error.NoExecutable, ':');
+    while (paths.next()) |p| {
+        if (!Io.Dir.path.isAbsolute(p)) continue;
+        const path = try Io.Dir.path.join(a, &.{ p, name });
+        Io.Dir.accessAbsolute(io, path, .{ .execute = true }) catch |err| switch (err) {
+            error.FileNotFound, error.AccessDenied, error.PermissionDenied => continue,
+            else => return err,
+        };
+        return path;
+    }
+    return error.NoExecutable;
+}
+fn captureFile(io: Io, dir: Io.Dir) !Io.File {
+    var nonce: [16]u8 = undefined;
+    try io.randomSecure(&nonce);
+    const name = std.fmt.bytesToHex(nonce, .lower);
+    const f = try dir.createFile(io, &name, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
+    errdefer f.close(io);
+    try dir.deleteFile(io, &name);
+    return f;
+}
+fn signalGroup(pid: posix.pid_t, sig: posix.SIG) !void {
+    std.debug.assert(pid > 1);
+    posix.kill(-pid, sig) catch |err| if (err != error.ProcessNotFound) return err;
+}
+fn exited(pid: posix.pid_t) !bool {
+    var info: linux.siginfo_t = undefined;
+    while (true) {
+        info.fields.common.first.piduid.pid = 0;
+        switch (linux.errno(linux.waitid(.PID, pid, &info, linux.W.EXITED | linux.W.NOWAIT | linux.W.NOHANG, null))) {
+            .SUCCESS => return info.fields.common.first.piduid.pid != 0,
+            .INTR => continue,
+            else => return error.WaitObservationFailed,
+        }
+    }
+}
+fn now(io: Io) i64 {
+    return Io.Clock.awake.now(io).toMilliseconds();
+}
+const Drain = struct { timed_out: bool = false, cancelled: bool = false, cut_short: bool = false };
+fn supervise(io: Io, child: *const std.process.Child, deadline: i64, sink: *Sink, opts: Options) !Drain {
+    const pid = child.id.?;
+    var fds = [_]posix.pollfd{ .{ .fd = child.stdout.?.handle, .events = posix.POLL.IN }, .{ .fd = child.stderr.?.handle, .events = posix.POLL.IN } };
+    var state: Drain = .{};
+    var term_at: ?i64 = null;
+    var kill_at: ?i64 = null;
+    var exit_at: ?i64 = null;
+    while (true) {
+        const ms = now(io);
+        if (exit_at == null and try exited(pid)) exit_at = ms;
+        const task_cancel = if (io.checkCancel()) false else |_| true;
+        if (term_at == null and (task_cancel or opts.cancel.load(.acquire) or ms >= deadline)) {
+            state.cancelled = task_cancel or opts.cancel.load(.acquire);
+            state.timed_out = !state.cancelled;
+            try signalGroup(pid, .TERM);
+            term_at = ms;
+        }
+        // Keep the unreaped leader as the group identity throughout escalation, even when pipes reach EOF.
+        if (term_at) |at| {
+            if (kill_at == null and ms - at >= 2000) {
+                try signalGroup(pid, .KILL);
+                kill_at = ms;
+            }
+        }
+        if (exit_at != null and (term_at == null or kill_at != null)) {
+            if (fds[0].fd == -1 and fds[1].fd == -1) break;
+            if (ms - (kill_at orelse exit_at.?) >= 150) {
+                state.cut_short = true;
+                break;
+            } // e.g. a detached holder of a write end
+        }
+        _ = try posix.poll(&fds, 10);
+        for (&fds) |*p| {
+            if (p.fd < 0 or p.revents == 0) continue;
+            const n = try posix.read(p.fd, sink.writable());
+            if (n == 0) p.fd = -1 else sink.advance(opts.spill, n);
+        }
+    }
+    return state;
+}
+const Pending = struct {
+    tool: m.ToolExec,
+    candidate: ?m.ShellSnapshot,
+    fn commit(p: Pending, cancel: *const Cancellation) m.ToolExec {
+        var result = p.tool;
+        result.cancelled = result.cancelled or cancel.load(.acquire);
+        if (!result.cancelled and !result.timed_out) result.next_shell = p.candidate;
+        return result;
+    }
+};
+pub fn run(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !m.ToolExec {
+    return (try capture(arena, io, base, shell, spec, opts)).commit(opts.cancel);
+}
+fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !Pending {
+    if (opts.cancel.load(.acquire)) return error.Canceled;
+    if (spec.timeout_s < 1 or spec.timeout_s > 86400 or !Io.Dir.path.isAbsolute(shell.cwd) or std.mem.findScalar(u8, spec.command, 0) != null) return error.InvalidCommand;
+    var ar = std.heap.ArenaAllocator.init(arena);
+    defer ar.deinit();
+    const tmp = ar.allocator();
+    const bash = try program(tmp, io, base, "bash");
+    const env_bin = try program(tmp, io, base, "env");
+    const cwd = if (spec.cwd) |override| if (Io.Dir.path.isAbsolute(override)) override else try Io.Dir.path.join(tmp, &.{ shell.cwd, override }) else shell.cwd;
+    if (std.mem.findScalar(u8, cwd, 0) != null) return error.InvalidCommand;
+    var env = try snapshot.environment(tmp, base, shell, opts.host_env);
+    defer env.deinit();
+    const state = try captureFile(io, opts.scratch);
+    defer state.close(io);
+    if (state.handle <= 2) return error.InvalidCaptureDescriptor;
+    try io.checkCancel();
+    const start = now(io);
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ bash, "-c", wrapper, "hanu-bash", spec.command, try tmp.print("{d}", .{state.handle}), env_bin },
+        .environ_map = &env,
+        .cwd = .{ .path = cwd },
+        .pgid = 0,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .inherit_files = &.{state},
+    });
+    var sink: Sink = .{};
+    // After spawn, all paths converge on exactly one wait. Don't let task cancellation interrupt the reap.
+    const drained = supervise(io, &child, start + @as(i64, spec.timeout_s) * 1000, &sink, opts);
+    if (std.meta.isError(drained)) signalGroup(child.id.?, .KILL) catch {};
+    const protection = io.swapCancelProtection(.blocked);
+    const term = child.wait(io);
+    _ = io.swapCancelProtection(protection);
+    const ended = try term;
+    const flags = try drained;
+    sink.finish(opts.spill);
+    var next: ?m.ShellSnapshot = null;
+    if (ended == .exited) {
+        const len = try state.length(io);
+        if (len != 0 and len <= 8 * 1024 * 1024) {
+            const bytes = try tmp.alloc(u8, @intCast(len));
+            if (try state.readPositionalAll(io, bytes, 0) == len) {
+                next = snapshot.parse(arena, base, bytes) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => null,
+                };
+            }
+        }
+    }
+    // An explicit cwd is invocation-local; exports still propagate, its cwd never does.
+    if (spec.cwd != null) if (next) |*s| {
+        s.cwd = try arena.dupe(u8, shell.cwd);
+    };
+    return .{
+        .tool = .{
+            .call_id = opts.call_id,
+            .command = spec.command,
+            .effective_cwd = try arena.dupe(u8, cwd),
+            .exit_code = if (ended == .exited) ended.exited else null,
+            .timed_out = flags.timed_out,
+            .cancelled = flags.cancelled,
+            .head_tail_output = try sink.headTail(arena),
+            .total_bytes = sink.total,
+            .spill_path = if (sink.spilled) opts.spill_path else null,
+            .log_incomplete = sink.incomplete or flags.cut_short,
+            .duration_ms = @intCast(now(io) - start),
+        },
+        .candidate = next,
+    };
+}
+
+test {
+    _ = @import("exec_test.zig");
+}
+test "cancel after real capture: next real shell must observe old cwd and env" {
+    const t = std.testing;
+    const fixture = @import("exec_test.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = try fixture.baseEnv(a);
+    try env.put("VALUE", "old");
+    var stop = Cancellation.init(false);
+    var w = Io.Writer.fixed(&.{});
+    const opts = fixture.options(tmp.dir, &w, &stop);
+    const old: m.ShellSnapshot = .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) };
+    try tmp.dir.createDir(t.io, "changed", .default_dir);
+    const staged = try capture(a, t.io, &env, old, .{ .command = "cd changed; export VALUE=dirty" }, opts);
+    try t.expect(staged.candidate != null);
+    stop.store(true, .release);
+    const cancelled = staged.commit(&stop);
+    try t.expect(cancelled.cancelled);
+    var fresh = Cancellation.init(false);
+    const next = try run(a, t.io, &env, cancelled.next_shell orelse old, .{ .command = "printf '%s:%s' \"$PWD\" \"$VALUE\"" }, fixture.options(tmp.dir, &w, &fresh));
+    try t.expectEqualStrings(try a.print("{s}:old", .{old.cwd}), next.head_tail_output);
 }

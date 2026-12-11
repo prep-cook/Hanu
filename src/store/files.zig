@@ -35,12 +35,14 @@ pub fn bounded(a: std.mem.Allocator, io: Io, dir: Io.Dir, path: []const u8, max:
     const stat = try f.stat(io);
     if (stat.kind != .file) return error.NotRegular;
     const buf = try a.alloc(u8, @intCast(@min(max, stat.size)));
+    errdefer a.free(buf);
     const n = try f.readPositionalAll(io, buf, 0);
     if (n != buf.len or (try f.length(io)) != stat.size) return error.FileChanged;
     return .{ .bytes = buf, .oversize = stat.size > max };
 }
 pub fn readBlob(a: std.mem.Allocator, io: Io, dir: Io.Dir, h: m.BlobHash, max: usize) ![]const u8 {
     const r = try bounded(a, io, dir, &h.hex(), max);
+    errdefer a.free(r.bytes);
     if (r.oversize or !m.BlobHash.of(r.bytes).eql(h)) return error.BlobMismatch;
     return r.bytes;
 }

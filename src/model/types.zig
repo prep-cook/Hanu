@@ -49,8 +49,28 @@ pub const MeterSnapshot = struct {
 pub const CommandSpec = struct { command: []const u8, timeout_s: u32 = 120, cwd: ?[]const u8 = null };
 pub const Call = struct { call_id: []const u8, name: []const u8 = "bash", args: CommandSpec };
 pub const SessionInit = struct { initial_shell: ShellSnapshot, base_env_hash: BlobHash, model: []const u8, prompt_hash: BlobHash };
-pub const ModelTurn = struct { assistant_text: []const u8 = "", reasoning_summary: []const u8 = "", tool_calls: []const Call = &.{}, opaque_blobs: []const BlobHash = &.{}, usage: MeterSnapshot = .{}, status: enum { completed, incomplete } = .completed };
-pub const ToolExec = struct { call_id: []const u8, command: []const u8 = "", effective_cwd: []const u8 = "", exit_code: ?u8 = null, timed_out: bool = false, cancelled: bool = false, head_tail_output: []const u8 = "", total_bytes: u64 = 0, spill_path: ?[]const u8 = null, log_incomplete: bool = false, duration_ms: u64 = 0, next_shell: ?ShellSnapshot = null };
+pub const ModelTurn = struct {
+    assistant_text: []const u8 = "",
+    reasoning_summary: []const u8 = "",
+    tool_calls: []const Call = &.{},
+    opaque_blobs: []const BlobHash = &.{},
+    usage: MeterSnapshot = .{},
+    status: enum { completed, incomplete } = .completed,
+};
+pub const ToolExec = struct {
+    call_id: []const u8,
+    command: []const u8 = "",
+    effective_cwd: []const u8 = "",
+    exit_code: ?u8 = null,
+    timed_out: bool = false,
+    cancelled: bool = false,
+    head_tail_output: []const u8 = "",
+    total_bytes: u64 = 0,
+    spill_path: ?[]const u8 = null,
+    log_incomplete: bool = false,
+    duration_ms: u64 = 0,
+    next_shell: ?ShellSnapshot = null,
+};
 pub const NodeKind = union(enum) {
     session_init: SessionInit,
     user_message: struct { text: []const u8, source: enum { prompt, steer } = .prompt },

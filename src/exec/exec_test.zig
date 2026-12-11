@@ -1,0 +1,270 @@
+const std = @import("std");
+const t = std.testing;
+const Io = std.Io;
+const m = @import("hanu_model");
+const bash = @import("bash.zig");
+const Sink = bash.Sink;
+const mem = std.mem;
+pub fn baseEnv(a: mem.Allocator) !std.process.Environ.Map {
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH") orelse return error.NoPath);
+    return env;
+}
+pub fn options(dir: Io.Dir, w: *Io.Writer, stop: *const bash.Cancellation) bash.Options {
+    return .{ .scratch = dir, .call_id = "test", .spill = w, .spill_path = "artifact", .cancel = stop };
+}
+
+fn feed(s: *Sink, w: *Io.Writer, input: []const u8) void {
+    var rest = input;
+    while (rest.len > 0) {
+        const slot = s.writable();
+        const n = @min(slot.len, rest.len);
+        @memcpy(slot[0..n], rest[0..n]);
+        s.advance(w, n);
+        rest = rest[n..];
+    }
+}
+test "spill prefix SHA-256: first threshold, crossing chunk and rest exactly once" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var a = std.heap.ArenaAllocator.init(t.allocator);
+    defer a.deinit();
+    const g = a.allocator();
+    var input: [92001]u8 = undefined;
+    for (&input, 0..) |*b, i| b.* = @intCast('a' + i % 26);
+    const file = try tmp.dir.createFile(t.io, "spill", .{});
+    defer file.close(t.io);
+    var w = file.writerStreaming(t.io, &.{});
+    var s: Sink = .{};
+    feed(&s, &w.interface, input[0..16384]);
+    try t.expect(!s.spilled);
+    feed(&s, &w.interface, input[16384..25001]);
+    feed(&s, &w.interface, input[25001..]);
+    s.finish(&w.interface);
+    const actual = try tmp.dir.readFileAlloc(t.io, "spill", g, .unlimited);
+    try t.expectEqual(m.BlobHash.of(&input), m.BlobHash.of(actual));
+    try t.expectEqualSlices(u8, &input, actual);
+    try t.expect(s.spilled and !s.incomplete);
+    try t.expectEqual(@as(usize, 48 * 1024), Sink.payload_capacity);
+    const model = try s.headTail(g);
+    try t.expectEqualSlices(u8, input[0..4096], model[0..4096]);
+    try t.expectEqualSlices(u8, input[input.len - 12288 ..], model[4096..]);
+    const p = s.previewParts();
+    const preview = try mem.concat(g, u8, &p);
+    try t.expectEqualSlices(u8, input[input.len - 32768 ..], preview);
+}
+test "line threshold with unterminated last line; write failure still drains" {
+    var lines: [200]u8 = @splat('\n');
+    var output: [201]u8 = undefined;
+    var writer = Io.Writer.fixed(&output);
+    var s: Sink = .{};
+    feed(&s, &writer, &lines);
+    try t.expect(!s.spilled);
+    feed(&s, &writer, "x");
+    s.finish(&writer);
+    try t.expect(s.spilled and !s.incomplete);
+    try t.expectEqualStrings(&lines, writer.buffered()[0..200]);
+    const f = try Io.Dir.openFileAbsolute(t.io, "/dev/full", .{ .mode = .write_only });
+    defer f.close(t.io);
+    var fw = f.writerStreaming(t.io, &.{});
+    var failed: Sink = .{};
+    for (0..400) |_| feed(&failed, &fw.interface, &lines);
+    failed.finish(&fw.interface);
+    try t.expect(failed.incomplete);
+    try t.expectEqual(@as(u64, 80000), failed.total);
+}
+test "fuzz spill chunks around both hard thresholds" {
+    try t.fuzz({}, sinkFuzz, .{});
+}
+fn sinkFuzz(_: void, smith: *t.Smith) !void {
+    var data: [16385]u8 = undefined;
+    const lf = smith.value(bool);
+    const n: usize = (if (lf) @as(usize, 199) else 16383) + smith.valueRangeAtMost(u16, 0, 2);
+    const bytes = data[0..n];
+    @memset(bytes, if (lf) '\n' else 'x');
+    var out: [16385]u8 = undefined;
+    var w = Io.Writer.fixed(&out);
+    var sink: Sink = .{};
+    var at: usize = 0;
+    while (at < n) {
+        const end = @min(n, at + smith.valueRangeAtMost(u16, 1, 2048));
+        feed(&sink, &w, bytes[at..end]);
+        at = end;
+    }
+    sink.finish(&w);
+    try t.expectEqual(if (lf) n > 200 else n > 16384, sink.spilled);
+    try t.expectEqualSlices(u8, if (sink.spilled) bytes else "", w.buffered());
+}
+
+test "capture grammar and bounded base-relative delta" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var b = std.process.Environ.Map.init(a);
+    try b.put("DROP", "old");
+    const s = try bash.snapshot.parse(a, &b, "/dir\n\n\x00X=one\n=two\x00EMPTY=\x00SHLVL=8\x00HC_X=new\x00" ++ bash.snapshot.marker);
+    try t.expectEqualStrings("/dir\n", s.cwd);
+    try t.expectEqual(@as(usize, 3), s.env_delta.len);
+    try t.expect(s.env_delta[0].value == null);
+    try t.expectEqualStrings("", s.env_delta[1].value.?);
+    try t.expectEqualStrings("one\n=two", s.env_delta[2].value.?);
+    try t.expectError(error.IncompleteCapture, bash.snapshot.parse(a, &b, "/\n\x00X=a\x00"));
+    try t.expectError(error.InvalidCapture, bash.snapshot.parse(a, &b, "/\n\x00X=a\x00X=b\x00" ++ bash.snapshot.marker));
+    var large: std.ArrayList(u8) = .empty;
+    try large.appendSlice(a, "/\n\x00");
+    for (0..513) |i| try large.print(a, "K{d}=v\x00", .{i});
+    try large.appendSlice(a, bash.snapshot.marker);
+    try t.expectError(error.DeltaTooLarge, bash.snapshot.parse(a, &b, large.items));
+    large.clearRetainingCapacity();
+    try large.appendSlice(a, "/\n\x00X=");
+    try large.appendNTimes(a, 'x', 65536);
+    try large.appendSlice(a, "\x00" ++ bash.snapshot.marker);
+    try t.expectError(error.DeltaTooLarge, bash.snapshot.parse(a, &b, large.items));
+}
+test "fuzz NUL environment capture" {
+    try t.fuzz({}, envFuzz, .{});
+}
+fn envFuzz(_: void, s: *t.Smith) !void {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var b = std.process.Environ.Map.init(a);
+    const n = s.valueRangeAtMost(u16, 0, 256);
+    var buf: [256]u8 = undefined;
+    s.bytes(buf[0..n]);
+    _ = bash.snapshot.parse(a, &b, buf[0..n]) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => null,
+    };
+    for (buf[0..n]) |*ch| if (ch.* == 0) {
+        ch.* = '=';
+    };
+    const framed = try mem.concat(a, u8, &.{ "/w\n\x00K=", buf[0..n], "\x00" ++ bash.snapshot.marker });
+    const got = try bash.snapshot.parse(a, &b, framed);
+    try t.expectEqualStrings(buf[0..n], got.env_delta[0].value.?);
+}
+
+test "two real shells: cwd, venv, env-0, unset, no startup hook, nonzero normal exit" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = try baseEnv(a);
+    try env.put("DROP", "base");
+    try env.put("HC_TEST", "hc");
+    try env.put("REX_TEST", "rex");
+    try env.put("HANU_OVERRIDE", "wrong");
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "sub\n/.venv/bin");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "hook", .data = "echo bad-hook; export HOOK_RAN=1" });
+    try env.put("BASH_ENV", try tmp.dir.realPathFileAlloc(t.io, "hook", a));
+    var sink = Io.Writer.fixed(&.{});
+    var stop = bash.Cancellation.init(false);
+    var opts = options(tmp.dir, &sink, &stop);
+    opts.host_env = &.{.{ .key = "HANU_OVERRIDE", .value = "host" }};
+    const first = try bash.run(a, t.io, &env, .{ .cwd = cwd }, .{ .command = "cd $'sub\\n'; export PATH=\"$PWD/.venv/bin:$PATH\" X=$'one\\ntwo=three' EMPTY=; unset DROP; printf first; exit 7" }, opts);
+    try t.expectEqual(@as(?u8, 7), first.exit_code);
+    try t.expectEqualStrings("first", first.head_tail_output);
+    const shell = first.next_shell orelse return error.MissingSnapshot;
+    try t.expectEqualStrings(try a.print("{s}/sub\n", .{cwd}), shell.cwd);
+    const second = try bash.run(a, t.io, &env, shell, .{ .command = "[[ $PATH == \"$PWD/.venv/bin:\"* && $X == $'one\\ntwo=three' && ${EMPTY+x} == x && -z $EMPTY && ! -v DROP && ! -v HOOK_RAN && $HC_TEST == hc && $REX_TEST == rex && $HANU_OVERRIDE == host ]] && printf OK" }, opts);
+    try t.expectEqual(@as(?u8, 0), second.exit_code);
+    try t.expectEqualStrings("OK", second.head_tail_output);
+    try t.expect(env.contains("DROP"));
+    const local = try bash.run(a, t.io, &env, shell, .{ .command = "cd /; export SAVED=y", .cwd = cwd }, opts);
+    try t.expectEqualStrings(shell.cwd, local.next_shell.?.cwd);
+    for ([_][]const u8{ "export DIRTY=1; exec true", "trap ':' EXIT; export DIRTY=1; exit 9", "trap ':' EXIT; export DIRTY=1" }) |cmd| {
+        const r = try bash.run(a, t.io, &env, shell, .{ .command = cmd }, opts);
+        try t.expect(r.next_shell == null);
+    }
+    const errexit = try bash.run(a, t.io, &env, shell, .{ .command = "set -e; export SAVED=yes; false; echo never" }, opts);
+    try t.expectEqual(@as(?u8, 1), errexit.exit_code);
+    try t.expect(errexit.next_shell != null);
+    try t.expectEqualStrings("", errexit.head_tail_output);
+    try t.expectError(error.FileNotFound, bash.run(a, t.io, &env, shell, .{ .command = "true", .cwd = "missing" }, opts));
+}
+fn checkGone(a: mem.Allocator, text: []const u8) !void {
+    var ids = mem.tokenizeAny(u8, text, " \n");
+    while (ids.next()) |id| {
+        const pid = try std.fmt.parseUnsigned(u32, id, 10);
+        try t.expect(pid > 1);
+        const path = try a.print("/proc/{d}/stat", .{pid});
+        try t.expectError(error.FileNotFound, Io.Dir.accessAbsolute(t.io, path, .{}));
+    }
+}
+test "timeout escalates TERM-resistant leader to group KILL and reaps it" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    var w = Io.Writer.fixed(&.{});
+    var stop = bash.Cancellation.init(false);
+    const r = try bash.run(a, t.io, &env, .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) }, .{ .command = "trap '' TERM; echo $$ > pids; exec sleep 30", .timeout_s = 1 }, options(tmp.dir, &w, &stop));
+    try t.expect(r.timed_out and !r.cancelled and r.next_shell == null and r.exit_code == null);
+    try t.expect(r.duration_ms >= 2950 and r.duration_ms < 10000);
+    try checkGone(a, try tmp.dir.readFileAlloc(t.io, "pids", a, .limited(128)));
+}
+test "cancel busy group: grandchild terminates and both proc entries disappear" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    var w = Io.Writer.fixed(&.{});
+    var stop = bash.Cancellation.init(false);
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const args = .{ a, t.io, &env, m.ShellSnapshot{ .cwd = cwd }, m.CommandSpec{ .command = "sleep 30 & p=$!; trap 'wait \"$p\"; exit 23' TERM; echo \"$$ $p\" > pids; wait \"$p\"", .timeout_s = 15 }, options(tmp.dir, &w, &stop) };
+    var f = try t.io.concurrent(bash.run, args);
+    defer {
+        stop.store(true, .release);
+        _ = f.await(t.io) catch {};
+    }
+    var buf: [128]u8 = undefined;
+    var ids: []const u8 = "";
+    for (0..500) |_| {
+        ids = tmp.dir.readFile(t.io, "pids", &buf) catch |err| switch (err) {
+            error.FileNotFound => "",
+            else => return err,
+        };
+        if (mem.endsWith(u8, ids, "\n")) break;
+        try t.io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.NotReady;
+    stop.store(true, .release);
+    const r = try f.await(t.io);
+    try t.expect(r.cancelled and !r.timed_out and r.next_shell == null);
+    try checkGone(a, ids);
+}
+test "inherited output descriptors cannot keep a finished shell waiting for EOF" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    var w = Io.Writer.fixed(&.{});
+    var stop = bash.Cancellation.init(false);
+    const r = try bash.run(a, t.io, &env, .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) }, .{ .command = "sleep 1 & printf ended" }, options(tmp.dir, &w, &stop));
+    try t.expect(r.log_incomplete and !r.timed_out and r.duration_ms < 900);
+    try t.expectEqualStrings("ended", r.head_tail_output);
+}
+
+test "real pipes continue draining after archive ENOSPC" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    const full = try Io.Dir.openFileAbsolute(t.io, "/dev/full", .{ .mode = .write_only });
+    defer full.close(t.io);
+    var writer = full.writerStreaming(t.io, &.{});
+    var stop = bash.Cancellation.init(false);
+    const r = try bash.run(a, t.io, &env, .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) }, .{ .command = "printf '%0200000d' 0; printf '%0200000d' 0 >&2", .timeout_s = 5 }, options(tmp.dir, &writer.interface, &stop));
+    try t.expectEqual(@as(?u8, 0), r.exit_code);
+    try t.expect(r.log_incomplete and !r.timed_out and r.next_shell != null);
+    try t.expectEqual(@as(u64, 400000), r.total_bytes);
+}
