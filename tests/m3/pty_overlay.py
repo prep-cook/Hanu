@@ -1,5 +1,5 @@
 """Byte oracle: Tab completion, wheel input, bounded archive and resumed OSC cwd."""
-import os, pathlib, socket, sys
+import os, pathlib, socket, sys, termios
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, locate, project, setup, tool, users
 
@@ -14,7 +14,21 @@ def main():
             def key(data,marker):
                 at=len(term.raw);os.write(term.fd,data);term.until(at,[marker]);return bytes(term.raw[at:])
             page=len(term.raw);key(b'/pag\t\r',b'512 KiB');assert b'truncated' in term.raw[page:];assert b'UNTRUSTED-CAPTION' not in term.raw[page:] and b'\x1b]2;UNTRUSTED-CAPTION' not in term.raw
-            tick=b'\x1b[?2026l';key(b'\x1b[<65;3;4M',tick);key(b'\x1b[<64;3;4M',tick);key(b'\x1b[F',tick);key(b'\x1b[H',tick);assert b'BEYOND-THE-CAP' not in term.raw[page:];key(b'q',b'Hanu')
+            tick=b'\x1b[?2026l'
+            term.until(term.raw.index(b'512 KiB',page),[tick])
+            def first_line():
+                # A one-column resize requests a full paint instead of a vaxis cell diff.
+                # Both widths fit every numbered body row, so neither wraps nor shifts the top.
+                rows,cols=termios.tcgetwinsize(term.fd);at=len(term.raw)
+                termios.tcsetwinsize(term.fd,(rows,111 if cols==110 else 110))
+                term.until(at,[b'Bash log pager']);term.until(at,[b'line-'])
+                start=term.raw.index(b'line-',at)+len(b'line-');term.until(start,[tick])
+                return int(term.raw[start:start+5])
+            top=first_line();key(b'\x1b[<65;3;4M',tick);down=first_line()
+            key(b'\x1b[<64;3;4M',tick);up=first_line()
+            print('SGR 1006 pager first lines (start, down, up):',top,down,up,flush=True)
+            assert (top,down,up)==(0,3,0),(top,down,up)
+            key(b'\x1b[F',tick);key(b'\x1b[H',tick);assert b'BEYOND-THE-CAP' not in term.raw[page:];key(b'q',b'Hanu')
             key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'(read only)');key(b'q',b'Hanu');assert len(lab.wires)==2
         with Terminal('raw-resumed',['--resume',sd.name]) as term:
             cwd=str(project/'bounded').encode();assert b'\x1b]7;file://'+socket.gethostname().encode()+cwd+b'\x1b\\' in term.raw and b'\x1b]2;'+cwd+b'\x1b\\' in term.raw

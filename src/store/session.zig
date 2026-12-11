@@ -485,12 +485,12 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     try s.removeDraft(g.epoch);
     return .{ .head = s.meta.head, .diagnostic = diagnosis };
 }
-/// Publish a branch reference, not a second copy of its history. No filesystem rewind.
 pub const Joined = struct { guard: Guard, results: []const m.ToolExec };
 pub fn branchHead(s: *const Session, name: []const u8) ?m.NodeId {
     for (s.meta.branches) |br| if (mem.eql(u8, br.name, name)) return br.head;
     return null;
 }
+/// Publish a branch reference, not a second copy of its history. No filesystem rewind.
 pub fn selectHead(s: *Session, name: []const u8, head: m.NodeId, joined: ?Joined) !void {
     if (!s.usable) return error.ReopenRequired;
     // Only the live owner can settle its own generation, and only after all launched

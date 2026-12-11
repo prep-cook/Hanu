@@ -447,12 +447,6 @@ pub fn drainCommands(r: *Runtime) !void {
     }
 }
 pub const log = Store.writeLog;
-test "runtime can use each data plane" {
-    _ = m.NodeId.root;
-    _ = Store;
-    _ = provider;
-    _ = exec;
-}
 
 const TestTrace = struct {
     working: usize = 0,

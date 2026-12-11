@@ -58,8 +58,8 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
         },
         else => try s.view.update(e),
     }
-    // hc also waits for a pause before injecting text. Coalesce passive deltas while
-    // keeping key/resize, phase changes and the first preview responsive.
+    // Update the view on every report, but wake for passive streams at most once per
+    // 1000 ms settle window. Keys, resize and phase changes do not wait for that window.
     switch (e) {
         .text, .reasoning, .tool_preview => {
             const ms = Io.Clock.awake.now(s.io).toMilliseconds();
@@ -276,7 +276,7 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
         s.view.pending.clearRetainingCapacity();
     } // first idle only after the first rendered, input-ready frame
     // A purely decorative repaint must leave a quiet interval for hc's input-settle gate.
-    // Keyboard, resize, tool bytes and phase changes still wake poll immediately.
+    // Keyboard, resize and phase changes wake poll without waiting for this timeout.
     return if (s.view.status == .working) 1000 else -1;
 }
 fn loop(s: *App, initial: ?[]const u8) !void {

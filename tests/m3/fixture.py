@@ -78,6 +78,7 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         return not drop
     def do_GET(self):
         env=self.server.env
+        conn=None
         try:
             self.guard();env.gets+=1;conn=env.gets
             status,err=env.handshake(conn)
@@ -92,7 +93,8 @@ class Gateway(http.server.BaseHTTPRequestHandler):
                 if not self.exchange(json.loads(b),True,conn):return
         except (ConnectionResetError,BrokenPipeError):pass
         except Exception:env.errors.append(traceback.format_exc())
-        finally:env.record({'closed':conn,'at':time.monotonic()})
+        finally:
+            if conn is not None:env.record({'closed':conn,'at':time.monotonic()})
     def do_POST(self):
         env=self.server.env
         try:
@@ -107,13 +109,18 @@ class Lab:
         self.name=name; self.reply=reply; self.handshake=handshake; self.wires=[]; self.gets=0; self.posts=0; self.errors=[]
         self.log=(records/(name+'-wire.jsonl')).open('w',buffering=1); self.lock=threading.Lock()
         self.srv=http.server.ThreadingHTTPServer(('127.0.0.1',0),Gateway); self.srv.env=self
+        self.srv.daemon_threads=False  # server_close joins handlers before their wire log closes
         self.thread=threading.Thread(target=self.srv.serve_forever,daemon=True);self.thread.start()
         (project/'.hanu/config.json').write_text(json.dumps({'model':'fixture','base_url':f'http://127.0.0.1:{self.srv.server_port}/v1','transport':mode,'retry':{'initial_delay_ms':0,'jitter':False,'max_attempts':4,**(retry or {})}}))
     def record(self, obj):
         with self.lock: self.log.write(json.dumps(obj,ensure_ascii=False)+'\n')
     def __enter__(self):return self
     def __exit__(self,*exc):
-        self.srv.shutdown();self.srv.server_close();self.thread.join();assert not self.errors,self.errors
+        try:
+            self.srv.shutdown();self.srv.server_close();self.thread.join()
+        finally:
+            self.log.close()
+        assert not self.errors,self.errors
     def cli(self,*args,code=0,timeout=15):
         res=subprocess.run([exe,*args],cwd=project,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=timeout)
         self.record({'argv':args,'rc':res.returncode,'stdout':res.stdout,'stderr':res.stderr}); assert res.returncode==code,(res.returncode,res.stderr[-1500:]);return [json.loads(l) for l in res.stdout.splitlines()]

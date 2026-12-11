@@ -40,7 +40,11 @@ def main():
                     if work=='stream':assert pending.wait(5)
                     elif work=='bash':wait(active.exists,'real Bash alive')
                     else:assert ready.wait(5)
-                    before=lab.gets;at=time.monotonic();p.stdin.write(cmd+'\n');p.stdin.flush();rc=p.wait(6);elapsed=time.monotonic()-at;assert rc==130 and elapsed<5,(work,cmd,rc,p.stderr.read());th.join(2);assert any(e.get('status')=={'idle':{}} or 'idle' in e.get('status',{}) for e in seen)
+                    before=lab.gets;at=time.monotonic();p.stdin.write(cmd+'\n');p.stdin.flush();rc=p.wait(6);elapsed=time.monotonic()-at;assert rc==130 and elapsed<5,(work,cmd,rc,p.stderr.read())
+                    th.join(2);assert not th.is_alive()
+                    statuses=[e['status'] for e in seen if 'status' in e]
+                    lab.record({'work':work,'control':cmd,'statuses':statuses,'exit':rc})
+                    assert any('working' in s for s in statuses) and statuses[-1]=={'idle':{}},(work,cmd,statuses)
                     m,ctx,h=lab.snapshot(sd,work+'-'+cmd.split()[0][1:]);assert m['status']=='idle' and m['intents']==[] and not any(n['kind'].get('user_message',{}).get('text')=='ACTIVE' for n in h);assert m['head']==('root' if cmd.startswith(('/branch','/clear')) else meta1['head']);assert not ctx if m['head']=='root' else ctx==ctx1
                     if work=='retry':assert lab.gets==before
                     print(work,cmd,'->',m['branch'],m['head'],f'{elapsed:.3f}s',flush=True)

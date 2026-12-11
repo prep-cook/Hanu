@@ -46,6 +46,15 @@ test "virtual clock: 128 schedules cover segmentation, classifications, full jit
     }
     try t.expectEqual(@as(?u32, 30000), seg.retryAfter("9999999999999999999999999", 0, 30000));
     try t.expect(seg.retryAfter("broken", 0, 30000) == null);
+    // No Retry-After floor: sample both ends and the midpoint of the first 1000 ms window.
+    const policy: seg.Policy = .{ .jitter = true, .initial_delay_ms = 1000 };
+    for ([_]u32{ 0, 0x8000_0000, std.math.maxInt(u32) }, [_]u32{ 0, 500, 1000 }) |random, expected| {
+        var b = seg.Budget.init(.ws);
+        try b.issue(policy);
+        const decision = b.failed(policy, .{ .kind = .drop }, false, random);
+        try t.expect(decision == .retry);
+        try t.expectEqual(expected, decision.retry);
+    }
     var clock: i64 = 0;
     for (0..128) |i| {
         var b = seg.Budget.init(.auto);

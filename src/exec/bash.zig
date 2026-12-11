@@ -9,7 +9,8 @@ const Map = std.process.Environ.Map;
 pub const snapshot = @import("snapshot.zig");
 pub const Sink = @import("sink.zig");
 pub const Cancellation = std.atomic.Value(bool);
-/// Borrow the existing sink ring for the duration of this call, never a fourth payload buffer.
+/// These spans borrow the collector ring only during update. The runtime mailbox may
+/// copy a bounded UTF-8 preview; that copy is outside the 48 KiB collector payload.
 pub const Preview = struct { ptr: *anyopaque, update: *const fn (*anyopaque, [2][]const u8, u64) void };
 pub const Options = struct { preview: ?Preview = null, scratch: Io.Dir, host_env: []const m.EnvEntry = &.{}, spill: *Io.Writer, spill_path: []const u8, call_id: []const u8, cancel: *const Cancellation };
 const wrapper =
