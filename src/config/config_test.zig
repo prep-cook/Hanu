@@ -1,0 +1,122 @@
+const std = @import("std");
+const config = @import("config.zig");
+const t = std.testing;
+const mem = std.mem;
+
+test "load merges retry field-by-field; CLI > env > project > user" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var a = std.heap.ArenaAllocator.init(t.allocator);
+    defer a.deinit();
+    const g = a.allocator();
+    var env = std.process.Environ.Map.init(g);
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", g);
+    try t.expect((try config.load(g, t.io, tmp.dir, &env, &.{})).session_root == null);
+    try env.put("HOME", home);
+    const d = try config.load(g, t.io, tmp.dir, &env, &.{});
+    try t.expectEqualStrings("http://127.0.0.1:8317/v1/responses", d.urls.http);
+    try t.expectEqualStrings("ws://127.0.0.1:8317/v1/responses", d.urls.ws);
+    try t.expectEqual(@as(u8, 8), d.settings.retry.max_attempts);
+    try t.expect(mem.startsWith(u8, d.session_root.?, try g.print("{s}/.local/share/hanu/sessions/", .{home})));
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data =
+        \\{"base_url":"http://user/v1","retry":{"max_attempts":2,"backoff_factor":3,"jitter":false}}
+    });
+    const u = try config.load(g, t.io, tmp.dir, &env, &.{});
+    try t.expectEqual(@as(u8, 2), u.settings.retry.max_attempts);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
+        \\{"base_url":"https://project/proxy/v1/","retry":{"max_attempts":3,"enabled":false}}
+    });
+    const p = try config.load(g, t.io, tmp.dir, &env, &.{});
+    try t.expectEqual(@as(u8, 3), p.settings.retry.max_attempts);
+    try t.expectEqualStrings("wss://project/proxy/v1/responses", p.urls.ws);
+    try env.put("HANU_RETRY_MAX", "4");
+    try env.put("HANU_BASE_URL", "http://env/p");
+    try env.put("HANU_AUTO_RETRY", "true");
+    try env.put("XDG_DATA_HOME", "/xdg/data");
+    const e = try config.load(g, t.io, tmp.dir, &env, &.{});
+    try t.expect(e.settings.retry.enabled);
+    try t.expectEqual(@as(u8, 4), e.settings.retry.max_attempts);
+    try t.expectEqualStrings("http://env/p/responses", e.urls.http);
+    const c = try config.load(g, t.io, tmp.dir, &env, &.{ "--base-url", "https://cli/v1/responses/", "--no-auto-retry", "--retry-max", "64", "--retry-max-delay-ms", "300000" });
+    try t.expect(!c.settings.retry.enabled and !c.settings.retry.jitter);
+    try t.expectEqual(@as(f64, 3), c.settings.retry.backoff_factor);
+    try t.expectEqual(@as(u8, 64), c.settings.retry.max_attempts);
+    try t.expectEqual(@as(u32, 300000), c.settings.retry.max_delay_ms);
+    try t.expectEqualStrings("wss://cli/v1/responses", c.urls.ws);
+    try t.expectEqualStrings(std.Io.Dir.path.basename(d.session_root.?), std.Io.Dir.path.basename(c.session_root.?));
+    try t.expect(mem.startsWith(u8, c.session_root.?, "/xdg/data/hanu/sessions/"));
+    try t.expectEqual(@as(usize, 64), std.Io.Dir.path.basename(c.session_root.?).len);
+    try t.expectError(error.InvalidRetry, config.load(g, t.io, tmp.dir, &env, &.{ "--retry-max", "65" }));
+    try t.expectError(error.InvalidRetry, config.load(g, t.io, tmp.dir, &env, &.{ "--retry-max", "0" }));
+    try t.expectError(error.InvalidRetry, config.load(g, t.io, tmp.dir, &env, &.{ "--retry-max-delay-ms", "300001" }));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"retry\":{\"backoff_factor\":0.9}}" });
+    try t.expectError(error.InvalidRetry, config.load(g, t.io, tmp.dir, &env, &.{}));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{}{}" });
+    try t.expectError(error.SyntaxError, config.load(g, t.io, tmp.dir, &env, &.{}));
+}
+
+test "normalized URLs are idempotent and reject credentials or ambiguous suffixes" {
+    var a = std.heap.ArenaAllocator.init(t.allocator);
+    defer a.deinit();
+    const g = a.allocator();
+    const urls = try config.endpoints(g, "HTTPS://[::1]:443/v1/responses///responses///");
+    try t.expectEqualStrings("https://[::1]:443/v1/responses", urls.http);
+    try t.expectEqualStrings("wss://[::1]:443/v1/responses", urls.ws);
+    for ([_][]const u8{ "", "ws://h", "http:///p", "http://u:k@h", "http://h\r\n", "http://h:65536", "http://h/v?q", "http://h/#fragment" }) |bad|
+        try t.expectError(error.InvalidBaseUrl, config.endpoints(g, bad));
+}
+
+test "scan accepts only closed frontmatter, sorts and bounds the index, project overrides" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var a = std.heap.ArenaAllocator.init(t.allocator);
+    defer a.deinit();
+    const g = a.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", g);
+    for (0..65) |i| {
+        const d = try g.print("global/s{d:0>2}", .{i});
+        try tmp.dir.createDirPath(t.io, d);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try g.print("{s}/SKILL.md", .{d}), .data = try g.print("---\r\nname: s{d:0>2}\r\ndescription: \"global\"\r\n---\r\nignored body", .{i}) });
+    }
+    try tmp.dir.createDirPath(t.io, "local/override");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "local/override/SKILL.md", .data = "---\nname: s00\ndescription: >-\n  revised\n  locally\n---\n" });
+    const idx = try config.skills.scan(g, t.io, tmp.dir, &.{ "~/global", "missing", "local" }, home);
+    try t.expect(idx.truncated);
+    try t.expectEqual(@as(usize, 64), idx.len);
+    try t.expectEqualStrings("s00: revised locally", idx.entries[0].text());
+    try t.expectEqualStrings("s63: global", idx.entries[63].text());
+    try t.expect(config.skills.parse("body\n---\nname: bad\n") == null);
+    try t.expect(config.skills.parse("---\nname: bad\ndescription: x") == null);
+    var long: [480]u8 = undefined;
+    for (0..160) |i| @memcpy(long[i * 3 ..][0..3], "界");
+    const line = config.skills.parse(try g.print("---\nname: z\ndescription: {s}\n---\n", .{&long})) orelse return error.ExpectedSkill;
+    try t.expect(line.shortened);
+    try t.expectEqual(@as(usize, 160), try std.unicode.utf8CountCodepoints(line.text()));
+}
+
+test "fuzz URL normalization, retry bounds, and SKILL.md line invariants" {
+    try t.fuzz({}, fuzzInput, .{});
+}
+fn fuzzInput(_: void, smith: *t.Smith) !void {
+    var a = std.heap.ArenaAllocator.init(t.allocator);
+    defer a.deinit();
+    const g = a.allocator();
+    var bytes: [650]u8 = undefined;
+    const n = smith.valueRangeAtMost(u16, 0, bytes.len);
+    smith.bytes(bytes[0..n]);
+    const raw = bytes[0..n];
+    const url = try g.print("https://fixture/{s}", .{raw});
+    if (config.endpoints(g, url)) |u| {
+        try t.expect(mem.endsWith(u8, u.http, "/responses"));
+        try t.expectEqualStrings(u.http, (try config.endpoints(g, u.http)).http);
+    } else |err| if (err != error.InvalidBaseUrl) return err;
+    if (config.skills.parse(try g.print("---\nname: fuzz\ndescription: {s}\n---\n", .{raw}))) |s| {
+        try t.expect(try std.unicode.utf8CountCodepoints(s.text()) <= 160);
+        try t.expect(mem.findAny(u8, s.text(), "\r\n") == null);
+    }
+    const r: config.Retry = .{ .max_attempts = smith.value(u8), .max_delay_ms = smith.valueRangeAtMost(u32, 0, 300001), .backoff_factor = @bitCast(smith.value(u64)) };
+    const valid = r.max_attempts >= 1 and r.max_attempts <= 64 and r.max_delay_ms <= 300000 and std.math.isFinite(r.backoff_factor) and r.backoff_factor >= 1;
+    if (valid) try r.validate() else try t.expectError(error.InvalidRetry, r.validate());
+}
