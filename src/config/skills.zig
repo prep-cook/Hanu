@@ -7,6 +7,7 @@ const Skill = struct {
     len: usize = 0,
     name_len: usize,
     shortened: bool = false,
+    path: []const u8 = "",
     pub fn text(s: *const Skill) []const u8 {
         return s.bytes[0..s.len];
     }
@@ -81,8 +82,17 @@ pub const Index = struct {
     len: usize = 0,
     truncated: bool = false,
 
+    pub fn forPrompt(idx: *const Index, a: mem.Allocator) ![]const []const u8 {
+        var lines: std.ArrayList([]const u8) = .empty;
+        for (idx.entries[0..idx.len]) |*s| {
+            if (!std.unicode.utf8ValidateSlice(s.path) or mem.findAny(u8, s.path, "\r\n\x1b") != null) continue;
+            if ((try std.unicode.utf8CountCodepoints(s.path)) + s.name_len + 5 > 160) continue; // never advertise a truncated path
+            try lines.append(a, try a.print("{s} ({s}): {s}", .{ s.text()[0..s.name_len], s.path, s.text()[s.name_len + 2 ..] }));
+        }
+        return lines.items;
+    }
     // Keep the first 64 names lexically, independent of readdir order. Later directories override.
-    fn insert(idx: *Index, skill: Skill) void {
+    fn insert(idx: *Index, skill: Skill) ?*Skill {
         idx.truncated = idx.truncated or skill.shortened;
         var at: usize = 0;
         while (at < idx.len) : (at += 1) {
@@ -90,16 +100,17 @@ pub const Index = struct {
             switch (mem.order(u8, old.bytes[0..old.name_len], skill.bytes[0..skill.name_len])) {
                 .eq => {
                     idx.entries[at] = skill;
-                    return;
+                    return &idx.entries[at];
                 },
                 .gt => break,
                 .lt => {},
             }
         }
         if (idx.len == idx.entries.len) idx.truncated = true else idx.len += 1;
-        if (at >= idx.len) return;
+        if (at >= idx.len) return null;
         mem.copyBackwards(Skill, idx.entries[at + 1 .. idx.len], idx.entries[at .. idx.len - 1]);
         idx.entries[at] = skill;
+        return &idx.entries[at];
     }
 };
 
@@ -125,7 +136,9 @@ pub fn scan(arena: mem.Allocator, io: Io, project: Io.Dir, dirs: []const []const
                 error.FileNotFound, error.IsDir => continue,
                 else => return err,
             };
-            if (parse(prefix)) |s| idx.insert(s);
+            if (parse(prefix)) |s| if (idx.insert(s)) |entry_ptr| {
+                entry_ptr.path = try child.realPathFileAlloc(io, "SKILL.md", arena);
+            };
         }
     }
     return idx;

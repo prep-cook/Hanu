@@ -120,3 +120,30 @@ fn fuzzInput(_: void, smith: *t.Smith) !void {
     const valid = r.max_attempts >= 1 and r.max_attempts <= 64 and r.max_delay_ms <= 300000 and std.math.isFinite(r.backoff_factor) and r.backoff_factor >= 1;
     if (valid) try r.validate() else try t.expectError(error.InvalidRetry, r.validate());
 }
+
+test "provider options are layered, extra headers validated, skill paths usable by prompt" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try tmp.dir.createDirPath(t.io, ".hanu/skills/ex");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/skills/ex/SKILL.md", .data = "---\nname: ex\ndescription: example\n---\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"reasoning_effort\":\"low\",\"store\":true,\"ws_soft_ttl_s\":30,\"ws_idle_ttl_s\":5,\"extra_headers\":{\"X-Test\":\"file\",\"X-Used\":\"y\"}}" });
+    try env.put("HANU_WS_IDLE_TTL_S", "10");
+    try env.put("HANU_EXTRA_HEADERS", "{\"x-test\":\"env\"}");
+    const s = (try config.load(a, t.io, tmp.dir, &env, &.{ "--no-store", "--reasoning-effort", "high", "--ws-soft-ttl-s", "45" })).settings;
+    try t.expect(!s.store);
+    try t.expectEqualStrings("high", s.reasoning_effort);
+    try t.expectEqual(@as(u32, 45), s.ws_soft_ttl_s);
+    try t.expectEqual(@as(u32, 10), s.ws_idle_ttl_s);
+    try t.expectEqual(@as(usize, 2), s.extra_headers.len);
+    try t.expectEqualStrings("env", s.extra_headers[0].value);
+    try t.expectError(error.ReservedHeader, config.load(a, t.io, tmp.dir, &env, &.{ "--extra-headers", "{\"Host\":\"x\"}" }));
+    const idx = try config.skills.scan(a, t.io, tmp.dir, s.skills_dirs, env.get("HOME").?);
+    const lines = try idx.forPrompt(a);
+    try t.expectEqual(@as(usize, 1), lines.len);
+    try t.expect(mem.find(u8, lines[0], try tmp.dir.realPathFileAlloc(t.io, ".hanu/skills/ex/SKILL.md", a)) != null);
+}

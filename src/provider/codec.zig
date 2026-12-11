@@ -47,7 +47,7 @@ pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
 pub const FailureCode = enum { unknown, rate_limit_exceeded, server_error, overloaded, auth_unavailable, websocket_connection_limit_reached, previous_response_not_found };
 const Fault = struct { code: ?[]const u8 = null, type: ?[]const u8 = null };
 const Response = struct { id: ?[]const u8 = null, status: ?[]const u8 = null, output: ?[]const Item = null, usage: ?Usage = null, store: ?bool = null, @"error": ?Fault = null };
-const Packet = struct { type: []const u8, response: ?Response = null, delta: ?[]const u8 = null, item: ?Item = null, item_id: ?[]const u8 = null, output_index: ?usize = null, arguments: ?[]const u8 = null, @"error": ?Fault = null, code: ?[]const u8 = null };
+const Packet = struct { type: []const u8, status: ?u16 = null, response: ?Response = null, delta: ?[]const u8 = null, item: ?Item = null, item_id: ?[]const u8 = null, output_index: ?usize = null, arguments: ?[]const u8 = null, @"error": ?Fault = null, code: ?[]const u8 = null };
 fn code(err: ?Fault, fallback: ?[]const u8) FailureCode {
     const name = if (err) |e| e.code orelse e.type orelse "" else fallback orelse "";
     return std.meta.stringToEnum(FailureCode, name) orelse .unknown;
@@ -58,8 +58,8 @@ pub fn httpError(a: A, body: []const u8) FailureCode {
 }
 pub const Complete = struct { model: m.ModelTurn, blobs: []const m.context.ResolvedBlob, usage: Usage };
 pub const Notice = union(enum) { text: []const u8, reasoning: []const u8, ready: m.Call };
-pub const Update = union(enum) { none, notice: Notice, completed: Complete, incomplete, failed: FailureCode };
-const Slot = struct { index: usize, item: Item, args: std.ArrayList(u8) = .empty, done: bool = false };
+pub const Update = union(enum) { none, notice: Notice, completed: Complete, incomplete, failed: struct { code: FailureCode, status: u16 } };
+const Slot = struct { index: usize, item: Item, args: std.ArrayList(u8) = .empty, done: bool = false, sealed_args: ?[]const u8 = null };
 fn asCall(a: A, item: Item, args: []const u8) !m.Call {
     const id = item.call_id orelse return error.InvalidCall;
     if (id.len == 0 or id.len > 256 or !eq(u8, item.name orelse "", "bash")) return error.InvalidCall;
@@ -106,6 +106,7 @@ pub const Stream = struct {
             const item = if (r.output) |out| out[i] else if (staged) |v| if (v.done) v.item else return error.UnfinishedItem else return error.MissingItem;
             if (staged) |v| {
                 if (!sameItem(v.item, item)) return error.ItemMismatch;
+                if (v.sealed_args) |args| if (!eq(u8, args, item.arguments orelse "")) return error.ArgumentMismatch;
                 if (v.done and v.item.arguments != null and !eq(u8, v.item.arguments.?, item.arguments orelse "")) return error.ArgumentMismatch;
             }
             if (item.status) |status| if (!eq(u8, status, "completed")) return error.UnfinishedItem;
@@ -147,7 +148,7 @@ pub const Stream = struct {
         }
         if (eq(u8, p.type, "response.failed") or eq(u8, p.type, "error")) {
             s.finished = true;
-            return .{ .failed = code(if (p.@"error" != null) p.@"error" else if (p.response) |r| r.@"error" else null, p.code) };
+            return .{ .failed = .{ .code = code(if (p.@"error" != null) p.@"error" else if (p.response) |r| r.@"error" else null, p.code), .status = p.status orelse 0 } };
         }
         const reasoning = eq(u8, p.type, "response.reasoning_summary_text.delta");
         if (reasoning or eq(u8, p.type, "response.output_text.delta")) {
@@ -163,6 +164,7 @@ pub const Stream = struct {
             const i = p.output_index orelse return error.MissingIndex;
             if (i >= 1024) return error.StreamLimit;
             const item = p.item orelse return error.MissingItem;
+            if (added and s.slot(i) != null) return error.DuplicateItem;
             const v = s.slot(i) orelse v: {
                 try s.slots.append(s.arena, .{ .index = i, .item = item });
                 break :v &s.slots.items[s.slots.items.len - 1];
@@ -173,6 +175,11 @@ pub const Stream = struct {
             if (done and eq(u8, item.type, "function_call")) {
                 const args = item.arguments orelse return error.InvalidArguments;
                 if (v.args.items.len != 0 and !eq(u8, args, v.args.items)) return error.ArgumentMismatch;
+                if (v.sealed_args) |prior| {
+                    if (!eq(u8, prior, args)) return error.ArgumentMismatch;
+                    return .none;
+                }
+                v.sealed_args = args;
                 return .{ .notice = .{ .ready = try asCall(s.arena, item, args) } };
             }
             return .none;
@@ -181,11 +188,12 @@ pub const Stream = struct {
         if (args_done or eq(u8, p.type, "response.function_call_arguments.delta")) {
             s.seen = true;
             const v = s.slot(p.output_index orelse return error.MissingIndex) orelse return error.MissingItem;
-            if (v.done or !eq(u8, v.item.type, "function_call")) return error.ItemMismatch;
+            if (v.done or v.sealed_args != null or !eq(u8, v.item.type, "function_call")) return error.ItemMismatch;
             if (p.item_id) |id| if (!eq(u8, v.item.id orelse "", id)) return error.ItemMismatch;
             if (args_done) {
                 const args = p.arguments orelse return error.InvalidArguments;
                 if (v.args.items.len != 0 and !eq(u8, args, v.args.items)) return error.ArgumentMismatch;
+                v.sealed_args = args;
                 return .{ .notice = .{ .ready = try asCall(s.arena, v.item, args) } };
             }
             try v.args.appendSlice(s.arena, p.delta orelse return error.MissingDelta);

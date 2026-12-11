@@ -6,22 +6,8 @@ const Allocator = std.mem.Allocator;
 const mem = std.mem;
 pub const skills = @import("skills.zig");
 
-pub const Retry = struct {
-    enabled: bool = true,
-    max_attempts: u8 = 8, // Includes the first request.
-    initial_delay_ms: u32 = 1000,
-    max_delay_ms: u32 = 30_000,
-    backoff_factor: f64 = 2,
-    jitter: bool = true,
-    respect_retry_after: bool = true,
-    retry_on_midstream_drop: bool = false,
-
-    pub fn validate(r: Retry) !void {
-        if (r.max_attempts == 0 or r.max_attempts > 64 or r.max_delay_ms > 300_000 or
-            !std.math.isFinite(r.backoff_factor) or r.backoff_factor < 1) return error.InvalidRetry;
-    }
-};
-
+const provider = @import("hanu_provider");
+pub const Retry = provider.segment.Policy;
 const RetryPatch = struct {
     enabled: ?bool = null,
     max_attempts: ?u8 = null,
@@ -32,12 +18,17 @@ const RetryPatch = struct {
     respect_retry_after: ?bool = null,
     retry_on_midstream_drop: ?bool = null,
 };
-pub const Transport = enum { auto, sse, ws };
+pub const Transport = provider.segment.Mode;
 const Patch = struct {
     base_url: ?[]const u8 = null,
     api_key_env: ?[]const u8 = null,
     model: ?[]const u8 = null,
     transport: ?Transport = null,
+    reasoning_effort: ?[]const u8 = null,
+    store: ?bool = null,
+    ws_soft_ttl_s: ?u32 = null,
+    ws_idle_ttl_s: ?u32 = null,
+    extra_headers: ?std.json.Value = null,
     skills_dirs: ?[]const []const u8 = null,
     retry: RetryPatch = .{},
 };
@@ -46,6 +37,11 @@ const Settings = struct {
     api_key_env: []const u8 = "HANU_API_KEY",
     model: []const u8 = "gpt-5.4",
     transport: Transport = .auto,
+    reasoning_effort: []const u8 = "medium",
+    store: bool = false,
+    ws_soft_ttl_s: u32 = 2700,
+    ws_idle_ttl_s: u32 = 480,
+    extra_headers: []const std.http.Header = &.{},
     skills_dirs: []const []const u8 = &.{ "~/.agents/skills", ".hanu/skills" },
     retry: Retry = .{},
 
@@ -55,14 +51,37 @@ const Settings = struct {
             else => return err,
         };
         const patch = try std.json.parseFromSliceLeaky(Patch, arena, bytes, .{});
-        inline for (.{ "base_url", "api_key_env", "model", "transport", "skills_dirs" }) |k|
+        inline for (.{ "base_url", "api_key_env", "model", "transport", "skills_dirs", "reasoning_effort", "store", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
             if (@field(patch, k)) |v| {
                 @field(s, k) = v;
             };
+        if (patch.extra_headers) |obj| try s.headers(arena, obj);
         inline for (@typeInfo(RetryPatch).@"struct".field_names) |k|
             if (@field(patch.retry, k)) |v| {
                 @field(s.retry, k) = v;
             };
+    }
+    fn headers(s: *Settings, a: Allocator, obj: std.json.Value) !void {
+        if (obj != .object) return error.InvalidHeader;
+        var list: std.ArrayList(std.http.Header) = .empty;
+        try list.appendSlice(a, s.extra_headers);
+        var it = obj.object.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.* != .string) return error.InvalidHeader;
+            const h: std.http.Header = .{ .name = kv.key_ptr.*, .value = kv.value_ptr.string };
+            try provider.transport.validateHeader(h);
+            if (h.name.len + h.value.len > 8192) return error.InvalidHeader;
+            for (list.items) |*prior| {
+                if (std.ascii.eqlIgnoreCase(prior.name, h.name)) {
+                    prior.* = h;
+                    break;
+                }
+            } else {
+                if (list.items.len >= 64) return error.TooManyHeaders;
+                try list.append(a, h);
+            }
+        }
+        s.extra_headers = list.items;
     }
 };
 
@@ -120,11 +139,20 @@ pub fn load(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: [
     if (env.get("HANU_RETRY_MAX")) |v| s.retry.max_attempts = try std.fmt.parseUnsigned(u8, v, 10);
     if (env.get("HANU_RETRY_MAX_DELAY_MS")) |v| s.retry.max_delay_ms = try std.fmt.parseUnsigned(u32, v, 10);
 
+    s.reasoning_effort = env.get("HANU_REASONING_EFFORT") orelse s.reasoning_effort;
+    if (env.get("HANU_STORE")) |v| s.store = try parseBool(v);
+    if (env.get("HANU_WS_SOFT_TTL_S")) |v| s.ws_soft_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
+    if (env.get("HANU_WS_IDLE_TTL_S")) |v| s.ws_idle_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
+    if (env.get("HANU_EXTRA_HEADERS")) |v| try s.headers(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, v, .{}));
     var i: usize = 0;
     while (i < flags.len) : (i += 1) {
         const arg = flags[i];
         if (mem.eql(u8, arg, "--auto-retry") or mem.eql(u8, arg, "--no-auto-retry")) {
             s.retry.enabled = mem.eql(u8, arg, "--auto-retry");
+            continue;
+        }
+        if (mem.eql(u8, arg, "--store") or mem.eql(u8, arg, "--no-store")) {
+            s.store = mem.eql(u8, arg, "--store");
             continue;
         }
         i += 1;
@@ -142,9 +170,18 @@ pub fn load(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: [
             s.api_key_env = v;
         } else if (mem.eql(u8, arg, "--transport")) {
             s.transport = try parseTransport(v);
+        } else if (mem.eql(u8, arg, "--reasoning-effort")) {
+            s.reasoning_effort = v;
+        } else if (mem.eql(u8, arg, "--ws-soft-ttl-s")) {
+            s.ws_soft_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
+        } else if (mem.eql(u8, arg, "--ws-idle-ttl-s")) {
+            s.ws_idle_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
+        } else if (mem.eql(u8, arg, "--extra-headers")) {
+            try s.headers(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, v, .{}));
         } else return error.UnknownOption;
     }
     try s.retry.validate();
+    if (s.ws_soft_ttl_s == 0 or s.ws_idle_ttl_s == 0 or std.meta.stringToEnum(enum { none, minimal, low, medium, high, xhigh }, s.reasoning_effort) == null) return error.InvalidConfig;
     if (s.model.len == 0 or s.api_key_env.len == 0 or mem.findAny(u8, s.api_key_env, "=\x00") != null) return error.InvalidConfig;
     const urls = try endpoints(arena, s.base_url);
     const data = absolute(env, "XDG_DATA_HOME") orelse if (home.len != 0) try Io.Dir.path.join(arena, &.{ home, ".local/share" }) else null;

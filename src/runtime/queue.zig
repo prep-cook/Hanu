@@ -1,0 +1,107 @@
+//! One mailbox. Previews are advisory; the terminal result carries complete, lossless semantics.
+const std = @import("std");
+const m = @import("hanu_model");
+const p = @import("hanu_provider");
+const Io = std.Io;
+const Q = @This();
+pub const Command = union(enum) { cancel, clear, rewind: m.NodeId, branch: struct { name: []const u8, head: m.NodeId }, steer: []const u8, retry: ?bool };
+pub const Kind = enum { model, exec, timer };
+pub const Key = struct { epoch: m.Epoch, attempt: u64 };
+pub const Event = struct {
+    key: Key,
+    data: union(enum) { command: Command, preview: p.codec.Notice, ended: Kind, wake: ?p.transport.Ticket },
+    owned: ?*std.heap.ArenaAllocator = null,
+    pub fn release(e: Event, a: std.mem.Allocator) void {
+        if (e.owned) |ar| {
+            ar.deinit();
+            a.destroy(ar);
+        }
+    }
+};
+items: [256]Event = undefined,
+len: usize = 0,
+mutex: Io.Mutex = .init,
+ready: Io.Condition = .init,
+fn urgent(e: Event) bool {
+    return e.data == .command and switch (e.data.command) {
+        .cancel, .clear, .rewind, .branch => true,
+        else => false,
+    };
+}
+fn remove(q: *Q, i: usize) Event {
+    const e = q.items[i];
+    std.mem.copyForwards(Event, q.items[i .. q.len - 1], q.items[i + 1 .. q.len]);
+    q.len -= 1;
+    return e;
+}
+pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    var e = in;
+    if (e.data == .preview and q.len >= 248) return;
+    if (e.data == .command and !urgent(e) and q.len >= 252) return error.QueueFull;
+    if (urgent(e)) {
+        for (q.items[0..q.len], 0..) |prev, i| if (urgent(prev)) {
+            q.remove(i).release(a);
+            break;
+        };
+    }
+    if (q.len == 256) return error.QueueFull; // At most two joined workers may own a terminal slot.
+    if (e.data == .preview or (e.data == .command and (e.data.command == .steer or e.data.command == .branch))) {
+        const ar = try a.create(std.heap.ArenaAllocator);
+        ar.* = .init(a);
+        e.owned = ar;
+        errdefer e.release(a);
+        const g = ar.allocator();
+        switch (e.data) {
+            .command => |*cmd| switch (cmd.*) {
+                .steer => |v| {
+                    if (v.len > 65536) return error.MessageTooLong;
+                    cmd.* = .{ .steer = try g.dupe(u8, v) };
+                },
+                .branch => |v| cmd.* = .{ .branch = .{ .head = v.head, .name = try g.dupe(u8, v.name) } },
+                else => {},
+            },
+            .preview => |*n| switch (n.*) {
+                .text, .reasoning => |v| {
+                    if (v.len > 8192) {
+                        e.release(a);
+                        return;
+                    }
+                    const copy = try g.dupe(u8, v);
+                    n.* = if (n.* == .text) .{ .text = copy } else .{ .reasoning = copy };
+                },
+                .ready => |v| {
+                    if (v.args.command.len + (if (v.args.cwd) |path| path.len else 0) > 8192) {
+                        e.release(a);
+                        return;
+                    }
+                    n.* = .{ .ready = .{ .call_id = try g.dupe(u8, v.call_id), .args = .{ .command = try g.dupe(u8, v.args.command), .timeout_s = v.args.timeout_s, .cwd = if (v.args.cwd) |s| try g.dupe(u8, s) else null } } };
+                },
+            },
+            else => unreachable,
+        }
+    }
+    q.items[q.len] = e;
+    q.len += 1;
+    q.ready.signal(io);
+}
+pub fn take(q: *Q, io: Io, want: Kind) !Event {
+    try q.mutex.lock(io);
+    defer q.mutex.unlock(io);
+    while (true) {
+        for (q.items[0..q.len], 0..) |e, i| if (urgent(e)) return q.remove(i);
+        for (q.items[0..q.len], 0..) |e, i| switch (e.data) {
+            .command => return q.remove(i),
+            .preview => if (want == .model) return q.remove(i),
+            .ended => |k| if (k == want) return q.remove(i),
+            .wake => if (want == .timer) return q.remove(i),
+        };
+        try q.ready.wait(io, &q.mutex);
+    }
+}
+pub fn clear(q: *Q, io: Io, a: std.mem.Allocator) void {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    while (q.len > 0) q.remove(q.len - 1).release(a);
+}

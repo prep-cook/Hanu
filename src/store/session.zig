@@ -34,17 +34,17 @@ meta: Meta = .{ .head = .root, .branch = "main", .branches = &.{.{ .name = "main
 usable: bool = true,
 active: bool = false,
 
-fn handles(a: A, io: Io, parent: Io.Dir, new: bool) !Session {
+fn handles(a: A, io: Io, parent: Io.Dir, mode: enum { create, recover, inspect }) !Session {
     const dir = try parent.openDir(io, ".", .{ .iterate = true });
     errdefer dir.close(io);
-    const journal = if (new) try dir.createFile(io, "session.jsonl", .{ .exclusive = true, .read = true, .lock = .exclusive, .lock_nonblocking = true, .permissions = fs.private }) else try dir.openFile(io, "session.jsonl", .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true, .follow_symlinks = false });
+    const journal = if (mode == .create) try dir.createFile(io, "session.jsonl", .{ .exclusive = true, .read = true, .lock = .exclusive, .lock_nonblocking = true, .permissions = fs.private }) else try dir.openFile(io, "session.jsonl", .{ .mode = if (mode == .inspect) .read_only else .read_write, .lock = if (mode == .inspect) .none else .exclusive, .lock_nonblocking = true, .follow_symlinks = false });
     errdefer journal.close(io);
     const opt: Io.Dir.CreateDirPathOpenOptions = .{ .open_options = .{ .iterate = true, .follow_symlinks = false }, .permissions = .fromMode(0o700) };
-    const blobs = try dir.createDirPathOpen(io, "blobs", opt);
+    const blobs = if (mode == .create) try dir.createDirPathOpen(io, "blobs", opt) else try dir.openDir(io, "blobs", opt.open_options);
     errdefer blobs.close(io);
-    const working = try dir.createDirPathOpen(io, "working", opt);
+    const working = if (mode == .create) try dir.createDirPathOpen(io, "working", opt) else try dir.openDir(io, "working", opt.open_options);
     errdefer working.close(io);
-    try fs.syncDir(dir);
+    if (mode == .create) try fs.syncDir(dir);
     return .{ .io = io, .gpa = a, .dir = dir, .journal = journal, .blobs = blobs, .working = working, .resident = .init(a), .meta_mem = .init(a) };
 }
 pub fn close(s: *Session) void {
@@ -59,7 +59,7 @@ pub fn close(s: *Session) void {
     s.* = undefined;
 }
 pub fn create(a: A, io: Io, dir: Io.Dir, init: m.SessionInit) !Session {
-    var s = try handles(a, io, dir, true);
+    var s = try handles(a, io, dir, .create);
     errdefer s.close();
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
@@ -67,7 +67,7 @@ pub fn create(a: A, io: Io, dir: Io.Dir, init: m.SessionInit) !Session {
     return s;
 }
 pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash) !Session {
-    var s = try handles(a, io, dir, false);
+    var s = try handles(a, io, dir, .recover);
     errdefer s.close();
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
@@ -75,28 +75,7 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash) !Session {
     const meta_file = try fs.bounded(tmp, io, s.dir, "meta.json", c.max_bytes);
     if (meta_file.oversize) return error.InvalidMeta;
     const meta = try std.json.parseFromSliceLeaky(Meta, s.meta_mem.allocator(), meta_file.bytes, .{ .allocate = .alloc_always });
-    var offset: u64 = 0;
-    var good: u64 = 0;
-    var buf: [16384]u8 = undefined;
-    var line: std.ArrayList(u8) = .empty;
-    defer line.deinit(a);
-    while (true) {
-        const n = try s.journal.readPositional(io, &.{&buf}, offset);
-        if (n == 0) break;
-        offset += n;
-        var rest = buf[0..n];
-        while (rest.len > 0) {
-            const lf = mem.findScalar(u8, rest, '\n');
-            const len = lf orelse rest.len;
-            if (len > max_record - line.items.len) return error.RecordTooLarge;
-            try line.appendSlice(a, rest[0..len]);
-            if (lf == null) break;
-            try s.ingest(line.items);
-            good += line.items.len + 1;
-            line.clearRetainingCapacity();
-            rest = rest[len + 1 ..];
-        }
-    }
+    const scan = try s.scanJournal(a, null);
     if (s.nodes.items.len == 0 or !s.nodes.items[0].kind.session_init.base_env_hash.eql(base_env_hash)) return error.BaseEnvironmentMismatch;
     var seen = std.StringHashMap(void).init(tmp);
     var selected = false;
@@ -115,8 +94,8 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash) !Session {
     const snap = try s.snapshot(tmp);
     if (!snap.closed or !m.BlobHash.of(snap.bytes).eql(meta.context_hash)) return error.InvalidHead;
     // Validate every complete record and the selected reference BEFORE repairing the torn tail.
-    if (offset != good) {
-        try s.journal.setLength(io, good);
+    if (scan.end != scan.good) {
+        try s.journal.setLength(io, scan.good);
         try s.journal.sync(io);
     }
     var next = meta;
@@ -125,6 +104,59 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash) !Session {
     try fs.atomic(io, s.working, "context.jsonl", snap.bytes);
     try s.removeDraft(meta.epoch);
     return s;
+}
+fn scanJournal(s: *Session, a: A, until: ?m.NodeId) !struct { end: u64, good: u64 } {
+    var offset: u64 = 0;
+    var good: u64 = 0;
+    var buf: [16384]u8 = undefined;
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(a);
+    while (true) {
+        const n = try s.journal.readPositional(s.io, &.{&buf}, offset);
+        if (n == 0) break;
+        offset += n;
+        var rest = buf[0..n];
+        while (rest.len > 0) {
+            const lf = mem.findScalar(u8, rest, '\n');
+            const len = lf orelse rest.len;
+            if (len > max_record - line.items.len) return error.RecordTooLarge;
+            try line.appendSlice(a, rest[0..len]);
+            if (lf == null) break;
+            try s.ingest(line.items);
+            good += line.items.len + 1;
+            if (until) |head| if (s.ends.items[s.ends.items.len - 1] == head) return .{ .end = offset, .good = good };
+            line.clearRetainingCapacity();
+            rest = rest[len + 1 ..];
+        }
+    }
+    return .{ .end = offset, .good = good };
+}
+/// Read exactly the lineage of the atomically published head without locking out a writer,
+/// repairing a tail, or touching the editable projection.
+pub fn writeLog(a: A, io: Io, dir: Io.Dir, w: *Io.Writer) !void {
+    var s = try handles(a, io, dir, .inspect);
+    defer s.close();
+    var ar = std.heap.ArenaAllocator.init(a);
+    defer ar.deinit();
+    const tmp = ar.allocator();
+    const file = try fs.bounded(tmp, io, s.dir, "meta.json", c.max_bytes);
+    if (file.oversize) return error.InvalidMeta;
+    const meta = try std.json.parseFromSliceLeaky(Meta, tmp, file.bytes, .{});
+    _ = try s.scanJournal(a, meta.head);
+    if (!s.boundary(meta.head)) return error.InvalidHead;
+    var rows: std.ArrayList(*const m.EventNode) = .empty;
+    var id: ?m.NodeId = meta.head;
+    while (id) |cur| {
+        const n = try s.tree().get(cur);
+        try rows.append(tmp, n);
+        id = n.parent_id;
+    }
+    var i = rows.items.len;
+    while (i > 0) {
+        i -= 1;
+        try std.json.Stringify.value(rows.items[i].*, .{}, w);
+        try w.writeByte('\n');
+    }
 }
 fn advance(e: m.Epoch) !m.Epoch {
     return @fromBackingInt(@intCast(try std.math.add(u64, @backingInt(e), 1)));
@@ -283,7 +315,7 @@ pub fn draftPath(s: *Session, a: A, g: Guard) ![]const u8 {
     var b: [48]u8 = undefined;
     return s.working.realPathFileAlloc(s.io, draft(&b, g.epoch), a);
 }
-pub fn markIntent(s: *Session, g: Guard, id: []const u8) !void {
+pub fn checkIntent(s: *const Session, g: Guard, id: []const u8) !void {
     try s.check(g);
     if (id.len == 0) return error.InvalidCall;
     var cursor: ?m.NodeId = s.meta.head;
@@ -293,6 +325,9 @@ pub fn markIntent(s: *Session, g: Guard, id: []const u8) !void {
         cursor = node.parent_id;
     }
     for (s.meta.intents) |v| if (mem.eql(u8, v, id)) return error.EffectsUnknown;
+}
+pub fn markIntent(s: *Session, g: Guard, id: []const u8) !void {
+    try s.checkIntent(g, id);
     var ids: std.ArrayList([]const u8) = .empty;
     defer ids.deinit(s.gpa);
     try ids.appendSlice(s.gpa, s.meta.intents);
@@ -334,6 +369,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     for (turn) |k| switch (k) {
         .context_edit, .session_init => return error.InvalidBatch,
         .tool_exec => |tool| {
+            if (executed == s.meta.intents.len and tool.cancelled and tool.exit_code == null and tool.next_shell == null) continue;
             if (executed >= s.meta.intents.len or !mem.eql(u8, s.meta.intents[executed], tool.call_id)) return error.MissingIntent;
             executed += 1;
         },

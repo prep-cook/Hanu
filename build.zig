@@ -25,6 +25,7 @@ pub fn build(b: *Build) void {
     headless.addImport("hanu_runtime", runtime);
     headless.addImport("term_proto", proto);
     app.addImport("hanu_runtime", runtime);
+    config.addImport("hanu_provider", provider); // consume the same retry value and header validation
     app.addImport("config", config);
     app.addImport("headless", headless);
     app.addImport("hanu_provider", provider); // DI for the explicit M0 probe only

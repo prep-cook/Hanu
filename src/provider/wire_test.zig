@@ -65,4 +65,80 @@ fn fuzz(_: void, s: *t.Smith) !void {
     defer valid.deinit(t.allocator);
     try t.expect((try valid.next(t.allocator, &r)) == .ping);
     try t.expectEqual(@as(usize, split) + 1, (try valid.next(t.allocator, &r)).text.len);
+    const ending = if (s.value(bool)) @as([]const u8, "\r\n") else "\n";
+    var safe: [32]u8 = undefined;
+    s.bytes(&safe);
+    const hex = std.fmt.bytesToHex(safe, .lower);
+    var ab: [256]u8 = undefined;
+    const framed = try std.fmt.bufPrint(&ab, "data: {s}{s}data: tail{s}{s}", .{ hex, ending, ending, ending });
+    var sb: [13]u8 = undefined;
+    var rr = t.Reader.init(&sb, &.{.{ .buffer = framed }});
+    rr.artificial_limit = .limited(s.valueRangeAtMost(u8, 1, 13));
+    var chunked: sse.Frames = .{};
+    defer chunked.deinit(t.allocator);
+    var expected: [69]u8 = undefined;
+    try t.expectEqualSlices(u8, try std.fmt.bufPrint(&expected, "{s}\ntail", .{hex}), try chunked.next(t.allocator, &rr.interface));
+}
+
+// Fix the domain clock and recorded tool outcome: the only varied input is the byte carrier.
+test "fragmented WS plus Ping and chunked multiline SSE yield identical EventTree and WorkingSnapshot" {
+    const m = @import("hanu_model");
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const call = .{ .type = "function_call", .id = "f1", .call_id = "x", .name = "bash", .arguments = "{\"command\":\"true\"}" };
+    const packets = [_][]const u8{ "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}", "{\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}", try std.json.Stringify.valueAlloc(a, .{ .type = "response.output_item.done", .output_index = 1, .item = call }, .{}), try std.json.Stringify.valueAlloc(a, .{ .type = "response.completed", .response = .{ .id = "r1", .status = "completed", .output = .{ .{ .type = "reasoning", .id = "rs", .encrypted_content = "sample", .summary = .{.{ .type = "summary_text", .text = "thinking" }} }, call }, .usage = .{ .input_tokens = 3, .output_tokens = 1 } } }, .{}) };
+    var encoded: [2][]const u8 = undefined;
+    var projected: [2][]const u8 = undefined;
+    for ([_]c.Wire{ .ws, .sse }, 0..) |wire, k| {
+        var bytes: Io.Writer.Allocating = .init(a);
+        for (packets) |p| {
+            if (wire == .sse) {
+                const j = std.mem.findScalar(u8, p, ',').? + 1;
+                try bytes.writer.print("data: {s}\r\ndata: {s}\r\n\r\n", .{ p[0..j], p[j..] });
+            } else {
+                var i: usize = 0;
+                while (i < p.len) {
+                    const n = @min(57, p.len - i);
+                    try bytes.writer.writeByte(@as(u8, if (i == 0) 1 else 0) | @as(u8, if (i + n == p.len) 128 else 0));
+                    try bytes.writer.writeByte(@intCast(n));
+                    try bytes.writer.writeAll(p[i..][0..n]);
+                    i += n;
+                    if (i != p.len) try bytes.writer.writeAll("\x89\x01?");
+                }
+            }
+        }
+        var buf: [16]u8 = undefined;
+        var r = t.Reader.init(&buf, &.{.{ .buffer = bytes.written() }});
+        r.artificial_limit = .limited(3);
+        var sf: sse.Frames = .{};
+        defer sf.deinit(a);
+        var wf: ws.Frames = .{};
+        defer wf.deinit(a);
+        var stream: c.Stream = .{ .arena = a };
+        var pings: usize = 0;
+        const final = while (true) {
+            const msg = if (wire == .sse) try sf.next(a, &r.interface) else switch (try wf.next(a, &r.interface)) {
+                .text => |p| p,
+                .ping => {
+                    pings += 1;
+                    continue;
+                },
+                else => return error.UnexpectedFrame,
+            };
+            const ev = try stream.feed(msg);
+            if (ev == .completed) break ev.completed;
+        };
+        if (wire == .ws) try t.expect(pings != 0);
+        const hash = m.BlobHash.of("fixture");
+        const nodes = [_]m.EventNode{ .{ .id = .root, .parent_id = null, .kind = .{ .session_init = .{ .initial_shell = .{ .cwd = "/" }, .base_env_hash = hash, .model = "m", .prompt_hash = hash } } }, .{ .id = @fromBackingInt(@intCast(1)), .parent_id = .root, .kind = .{ .user_message = .{ .text = "work" } } }, .{ .id = @fromBackingInt(@intCast(2)), .parent_id = @fromBackingInt(@intCast(1)), .kind = .{ .model_turn = final.model } }, .{ .id = @fromBackingInt(@intCast(3)), .parent_id = @fromBackingInt(@intCast(2)), .kind = .{ .tool_exec = .{ .call_id = "x", .exit_code = 0, .head_tail_output = "known result" } } } };
+        const tree: m.EventTree = .{ .nodes = &nodes };
+        const snap = try m.context.materialize(a, tree, nodes[3].id, final.blobs);
+        try t.expect(snap.closed);
+        encoded[k] = try std.json.Stringify.valueAlloc(a, tree, .{});
+        projected[k] = try std.json.Stringify.valueAlloc(a, snap, .{});
+    }
+    try t.expectEqualStrings(encoded[0], encoded[1]);
+    try t.expectEqualStrings(projected[0], projected[1]);
+    try t.expect(std.mem.find(u8, projected[0], "known result") != null);
 }

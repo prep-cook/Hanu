@@ -56,11 +56,11 @@ const Exchange = struct {
             .notice => |n| x.obs.emit(n),
             .completed => |v| x.result = .{ .complete = v },
             .incomplete => x.fail(.{ .kind = .incomplete }),
-            .failed => |c| x.fail(.{ .kind = .remote, .code = c }),
+            .failed => |c| x.fail(.{ .kind = .remote, .code = c.code, .status = c.status }),
         }
     }
 };
-pub const Options = struct { url: []const u8, key: []const u8, headers: []const std.http.Header = &.{}, mode: seg.Mode = .auto, policy: seg.Policy = .{}, soft_s: u32 = 2700, idle_s: u32 = 480 };
+pub const Options = struct { session_id: ?[]const u8 = null, url: []const u8, key: []const u8, headers: []const std.http.Header = &.{}, mode: seg.Mode = .auto, policy: seg.Policy = .{}, soft_s: u32 = 2700, idle_s: u32 = 480 };
 pub fn validateHeader(h: std.http.Header) !void {
     if (h.name.len == 0) return error.InvalidHeader;
     for (h.name) |b| if (!std.ascii.isAlphanumeric(b) and std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", b) == null) return error.InvalidHeader;
@@ -95,6 +95,7 @@ pub const Session = struct {
     previous: ?[]u8 = null,
     clock: seg.Link,
     preferred: codec.Wire,
+    last_model: ?[]u8 = null,
     pub fn init(a: A, io: Io, opts: Options) !Session {
         try opts.policy.validate();
         for (opts.headers) |h| try validateHeader(h);
@@ -110,9 +111,13 @@ pub const Session = struct {
     }
     pub fn deinit(s: *Session) void {
         s.reset();
+        if (s.last_model) |v| s.client.allocator.free(v);
         s.client.deinit();
     }
     pub fn budget(s: *Session, user: bool) seg.Budget {
+        if (s.link) |l| {
+            if (l.isBroken()) s.reset();
+        }
         if (s.clock.roll(Io.Clock.awake.now(s.client.io).toMilliseconds(), if (user) .user else .tools)) s.reset();
         var b = seg.Budget.init(s.opts.mode);
         b.wire = s.preferred;
@@ -163,6 +168,9 @@ pub const Session = struct {
             while (it.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "Retry-After")) {
                 why.retry_after = seg.retryAfter(h.value, @divFloor(Io.Clock.real.now(io).toMilliseconds(), 1000), s.opts.policy.max_delay_ms);
             };
+            // Authentication, permission and missing routes are definitive at the head.
+            // Never wait for their (possibly unending) body or reinterpret them as a connect timeout.
+            if (why.status == 401 or why.status == 403 or why.status == 404 or why.status == 422) return .{ .failed = why };
             var buf: [2048]u8 = undefined;
             const error_body = resp.reader(&buf).allocRemaining(tmp, .limited(65536)) catch "";
             why.code = codec.httpError(tmp, error_body);
@@ -197,7 +205,17 @@ pub const Session = struct {
             },
         }
     }
-    pub fn attempt(s: *Session, arena: A, wire: codec.Wire, in: codec.Input, t: Ticket, obs: Observer) !Outcome {
+    pub fn attempt(s: *Session, arena: A, budget_: seg.Budget, supplied: codec.Input, t: Ticket, obs: Observer) !Outcome {
+        try t.check();
+        const wire = budget_.wire;
+        var in = supplied;
+        in.cache_key = s.opts.session_id;
+        if (s.last_model == null or !std.mem.eql(u8, s.last_model.?, in.model)) {
+            const name = try s.client.allocator.dupe(u8, in.model);
+            s.reset();
+            if (s.last_model) |v| s.client.allocator.free(v);
+            s.last_model = name;
+        }
         var x: Exchange = .{ .stream = .{ .arena = arena, .store = in.store }, .obs = obs };
         const body = try codec.encode(arena, wire, in, if (wire == .ws) s.previous else null);
         const io = s.client.io;
@@ -248,51 +266,77 @@ pub const Session = struct {
         return result;
     }
 };
+// The reader is also the only writer. In particular TLS 1.3 KeyUpdate can mutate both
+// directions while reading. Do not run a second TLS writer concurrently with it.
 const Link = struct {
     opened: *Opened,
     a: A,
     io: Io,
     group: Io.Group = .init,
-    active: ?*Exchange = null,
-    failed: ?seg.Failure = null,
     lock: Io.Mutex = .init,
-    writer: Io.Mutex = .init,
+    failed: ?seg.Failure = null,
+    active: ?*Exchange = null,
+    pending: ?struct { t: Ticket, body: []const u8 } = null,
+    stopping: std.atomic.Value(bool) = .init(false),
+    wake_fd: std.posix.fd_t,
     fn start(opened: *Opened, a: A, io: Io) !*Link {
         errdefer opened.close(a);
         const l = try a.create(Link);
         errdefer a.destroy(l);
-        l.* = .{ .opened = opened, .a = a, .io = io };
-        errdefer l.group.cancel(io);
+        const linux = std.os.linux;
+        const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        if (linux.errno(rc) != .SUCCESS) return error.NoWakeDescriptor;
+        l.* = .{ .io = io, .a = a, .opened = opened, .wake_fd = @intCast(rc) };
+        errdefer _ = linux.close(l.wake_fd);
         try l.group.concurrent(io, receive, .{l});
-        try l.group.concurrent(io, heartbeat, .{l});
         return l;
     }
-    fn close(l: *Link) void {
+    fn signal(l: *Link) void {
+        const word: u64 = 1;
+        while (true) switch (std.os.linux.errno(std.os.linux.write(l.wake_fd, std.mem.asBytes(&word), 8))) {
+            .SUCCESS, .AGAIN => return,
+            .INTR => continue,
+            else => unreachable,
+        };
+    }
+    fn join(l: *Link) void {
+        l.stopping.store(true, .release);
+        l.signal();
         l.group.cancel(l.io);
+    }
+    fn close(l: *Link) void {
+        l.join();
+        _ = std.os.linux.close(l.wake_fd);
         l.opened.close(l.a);
         l.a.destroy(l);
     }
+    fn isBroken(l: *Link) bool {
+        l.lock.lockUncancelable(l.io);
+        defer l.lock.unlock(l.io);
+        return l.failed != null;
+    }
     fn exchange(l: *Link, x: *Exchange, t: Ticket, body: []const u8) !void {
         l.lock.lockUncancelable(l.io);
-        if (l.failed) |why| {
+        if (l.failed) |f| {
             l.lock.unlock(l.io);
-            x.fail(why);
+            x.fail(f);
             return;
         }
         std.debug.assert(l.active == null);
         l.active = x;
+        l.pending = .{ .t = t, .body = body };
         l.lock.unlock(l.io);
+        l.signal();
         defer {
             l.lock.lockUncancelable(l.io);
             l.active = null;
+            l.pending = null;
             l.lock.unlock(l.io);
         }
-        {
-            try l.writer.lock(l.io);
-            defer l.writer.unlock(l.io);
-            try t.create(l.io, l.opened.req.connection.?.writer(), body);
-        }
-        try x.done.wait(l.io);
+        x.done.wait(l.io) catch |err| {
+            l.join();
+            return err;
+        }; // don't release borrowed body/stream until the sole owner is out
     }
     fn broken(l: *Link, why: seg.Failure) void {
         l.lock.lockUncancelable(l.io);
@@ -304,29 +348,65 @@ const Link = struct {
         };
     }
     fn control(l: *Link, op: u4, p: []const u8) !void {
-        try l.writer.lock(l.io);
-        defer l.writer.unlock(l.io);
-        try ws.write(l.io, l.opened.req.connection.?.writer(), op, p);
+        const conn = l.opened.req.connection.?;
+        try ws.write(l.io, conn.writer(), op, p);
+        try conn.flush();
     }
-    fn heartbeat(l: *Link) Io.Cancelable!void {
-        while (true) {
-            try l.io.sleep(.fromSeconds(25), .awake);
-            try l.lock.lock(l.io);
-            const closed = l.failed != null;
-            l.lock.unlock(l.io);
-            if (closed) return;
-            l.control(9, "") catch |err| {
-                l.broken(classify(err, false));
-                return;
+    const Duplex = struct {
+        l: *Link,
+        ping_at: i64,
+        reader: Io.Reader,
+        err: ?anyerror = null,
+        fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+            const d: *Duplex = @fieldParentPtr("reader", r);
+            return d.pump(w, limit) catch |err| {
+                d.err = err;
+                return switch (err) {
+                    error.EndOfStream => error.EndOfStream,
+                    error.WriteFailed => error.WriteFailed,
+                    else => error.ReadFailed,
+                };
             };
         }
-    }
+        fn pump(d: *Duplex, w: *Io.Writer, limit: Io.Limit) !usize {
+            const l = d.l;
+            const conn = l.opened.req.connection.?;
+            const src = conn.reader();
+            while (!l.stopping.load(.acquire)) {
+                l.lock.lockUncancelable(l.io);
+                const pending = l.pending;
+                l.pending = null;
+                l.lock.unlock(l.io);
+                if (pending) |req| {
+                    try req.t.create(l.io, conn.writer(), req.body);
+                    try conn.flush();
+                }
+                const now = Io.Clock.awake.now(l.io).toMilliseconds();
+                if (now >= d.ping_at) {
+                    try l.control(9, "");
+                    d.ping_at = now + 25000;
+                }
+                if (src.bufferedLen() != 0 or conn.stream_reader.interface.bufferedLen() != 0) return src.stream(w, limit); // including header read-ahead
+                var fds = [_]std.posix.pollfd{ .{ .fd = conn.stream_reader.stream.socket.handle, .events = std.posix.POLL.IN }, .{ .fd = l.wake_fd, .events = std.posix.POLL.IN } };
+                _ = try std.posix.poll(&fds, @intCast(d.ping_at - now));
+                if (fds[1].revents != 0) {
+                    var word: u64 = undefined;
+                    _ = try std.posix.read(l.wake_fd, std.mem.asBytes(&word));
+                    continue;
+                }
+                if (fds[0].revents != 0) return src.stream(w, limit);
+            }
+            return error.Canceled;
+        }
+    };
     fn receive(l: *Link) Io.Cancelable!void {
-        var reader: ws.Frames = .{};
-        defer reader.deinit(l.a);
-        while (true) {
-            const f = reader.next(l.a, l.opened.req.connection.?.reader()) catch |err| {
-                l.broken(classify(err, false));
+        var frames: ws.Frames = .{};
+        defer frames.deinit(l.a);
+        var buf: [8192]u8 = undefined;
+        var d: Duplex = .{ .l = l, .ping_at = Io.Clock.awake.now(l.io).toMilliseconds() + 25000, .reader = .{ .buffer = &buf, .vtable = &.{ .stream = Duplex.stream }, .seek = 0, .end = 0 } };
+        while (!l.stopping.load(.acquire)) {
+            const f = frames.next(l.a, &d.reader) catch |err| {
+                l.broken(classify(d.err orelse err, false));
                 return;
             };
             switch (f) {

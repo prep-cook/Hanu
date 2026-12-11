@@ -79,6 +79,10 @@ fn fuzz(_: void, smith: *t.Smith) !void {
     var stream: c.Stream = .{ .arena = a };
     _ = stream.feed(v) catch {};
     if (seg.retryAfter(v, smith.value(i64), 300000)) |n| try t.expect(n <= 300000);
+    const sec = smith.value(u32);
+    const cap = smith.valueRangeAtMost(u32, 0, 300000);
+    const expected: u32 = @intCast(@min(@as(u64, sec) * 1000, cap));
+    try t.expectEqual(@as(?u32, expected), seg.retryAfter(try a.print("{d}", .{sec}), 0, cap));
     const event = try std.json.Stringify.valueAlloc(a, .{ .type = "response.output_text.delta", .delta = v }, .{});
     _ = stream.feed(event) catch {};
 }

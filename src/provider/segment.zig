@@ -16,7 +16,21 @@ pub const Policy = struct {
         if (p.max_attempts == 0 or p.max_attempts > 64 or p.max_delay_ms > 300000 or !std.math.isFinite(p.backoff_factor) or p.backoff_factor < 1) return error.InvalidRetry;
     }
 };
-pub const Failure = struct { kind: enum { http, remote, drop, closed, tls, protocol, incomplete, canceled }, handshake: bool = false, status: u16 = 0, code: codec.FailureCode = .unknown, retry_after: ?u32 = null, close_code: u16 = 1006, partial: bool = false };
+pub const Failure = struct {
+    kind: enum { http, remote, drop, closed, tls, protocol, incomplete, canceled },
+    handshake: bool = false,
+    status: u16 = 0,
+    code: codec.FailureCode = .unknown,
+    retry_after: ?u32 = null,
+    close_code: u16 = 1006,
+    partial: bool = false,
+    pub fn describe(f: Failure, buf: []u8) ![]const u8 {
+        const label = if (f.code != .unknown) @tagName(f.code) else @tagName(f.kind);
+        if (f.kind == .closed) return std.fmt.bufPrint(buf, "{s} {d}", .{ label, f.close_code });
+        if (f.status != 0) return std.fmt.bufPrint(buf, "{s} {d}", .{ label, f.status });
+        return std.fmt.bufPrint(buf, "{s}", .{label});
+    }
+};
 pub const Decision = union(enum) { stop, incomplete, canceled, retry: u32 };
 pub const Link = struct {
     opened_ms: ?i64 = null,
@@ -49,7 +63,7 @@ pub const Budget = struct {
     }
     pub fn failed(b: *Budget, p: Policy, f: Failure, effect: bool, random: u32) Decision {
         if (f.kind == .canceled) return .canceled;
-        if (f.kind == .incomplete or (f.partial and (!p.retry_on_midstream_drop or effect))) return .incomplete;
+        if (f.kind == .incomplete or (f.partial and (!p.retry_on_midstream_drop or effect or (f.kind != .drop and f.kind != .closed)))) return .incomplete;
         if (effect or !p.enabled or b.used >= p.max_attempts) return .stop;
         const fallback = f.kind == .http and f.handshake and b.mode == .auto and b.wire == .ws and switch (f.status) {
             400, 404, 426, 501 => true,
@@ -121,27 +135,28 @@ pub fn retryAfter(raw: []const u8, wall_s: i64, cap: u32) ?u32 {
         if (!std.ascii.isDigit(b)) break;
         seconds = seconds *| 10 +| (b - '0');
     } else return @intCast(@min(cap, seconds *| 1000));
-    var it = std.mem.tokenizeAny(u8, v, " ,-");
-    var a: [7][]const u8 = undefined;
-    var n: usize = 0;
-    while (it.next()) |tok| {
-        if (n == a.len) return null;
-        a[n] = tok;
-        n += 1;
-    }
-    if (n < 5) return null;
-    const valid_day = for ([_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" }) |d| {
-        if (std.mem.eql(u8, a[0], d)) break true;
-    } else false;
-    if (!valid_day) return null;
-    const stamp = if (n == 6 and std.mem.eql(u8, a[5], "GMT")) blk: {
-        var y = num(a[3]) orelse return null;
-        if (a[3].len == 2) {
-            const approx = 1970 + @divFloor(@divFloor(@max(wall_s, 0), 86400) * 400, 146097);
-            y += @divFloor(approx, 100) * 100;
-            if (y > approx + 50) y -= 100;
-        } else if (a[3].len != 4) return null;
-        break :blk date(y, a[2], num(a[1]) orelse return null, a[4]) orelse return null;
-    } else if (n == 5) date(num(a[4]) orelse return null, a[1], num(a[2]) orelse return null, a[3]) orelse return null else return null;
+    const stamp = stamp: {
+        if (v.len == 29 and v[3] == ',' and v[4] == ' ' and v[7] == ' ' and v[11] == ' ' and v[16] == ' ' and std.mem.eql(u8, v[25..], " GMT") and weekday(v[0..3], false))
+            break :stamp date(num(v[12..16]) orelse return null, v[8..11], num(v[5..7]) orelse return null, v[17..25]) orelse return null;
+        if (std.mem.cut(u8, v, ", ")) |pair| {
+            const d = pair[1];
+            if (!weekday(pair[0], true) or d.len != 22 or d[2] != '-' or d[6] != '-' or d[9] != ' ' or !std.mem.eql(u8, d[18..], " GMT")) return null;
+            const dayno = @divFloor(std.math.clamp(wall_s, days(1601, 1, 1) * 86400, days(9999, 12, 31) * 86400), 86400);
+            var year = 1970 + @divFloor(dayno * 400, 146097);
+            if (days(year + 1, 1, 1) <= dayno) year += 1;
+            if (days(year, 1, 1) > dayno) year -= 1;
+            var y = @divFloor(year, 100) * 100 + (num(d[7..9]) orelse return null);
+            if (y > year + 50) y -= 100;
+            break :stamp date(y, d[3..6], num(d[0..2]) orelse return null, d[10..18]) orelse return null;
+        }
+        if (v.len == 24 and weekday(v[0..3], false) and v[3] == ' ' and v[7] == ' ' and v[10] == ' ' and v[19] == ' ')
+            break :stamp date(num(v[20..24]) orelse return null, v[4..7], num(std.mem.trimStart(u8, v[8..10], " ")) orelse return null, v[11..19]) orelse return null;
+        return null;
+    };
     return @intCast(@min(@as(i64, cap), @max(0, stamp -| wall_s) *| 1000));
+}
+
+fn weekday(v: []const u8, long: bool) bool {
+    for ([_][]const u8{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" }) |d| if (std.mem.eql(u8, v, if (long) d else d[0..3])) return true;
+    return false;
 }
