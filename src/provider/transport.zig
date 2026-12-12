@@ -44,23 +44,67 @@ const Exchange = struct {
     stream: codec.Stream,
     obs: Observer,
     done: Io.Event = .unset,
+    idle_timeout_ms: u32,
+    deadline_ms: std.atomic.Value(i64) = .init(0),
     result: ?Outcome = null,
     fn fail(x: *Exchange, f: seg.Failure) void {
         var why = f;
         why.partial = x.stream.seen;
         x.result = .{ .failed = .{ .why = why, .partial = x.stream.partial() } };
     }
-    fn feed(x: *Exchange, raw: []const u8) !void {
+    fn advance(x: *Exchange, io: Io) void {
+        x.deadline_ms.store(Io.Clock.awake.now(io).toMilliseconds() + x.idle_timeout_ms, .release);
+    }
+    // Only the receiver advances the deadline. No wakeup per delta: on expiry
+    // the owner rechecks progress, even if the receiver is blocked mid-frame.
+    fn wait(x: *Exchange, io: Io) !void {
+        while (!x.done.isSet()) {
+            const deadline = x.deadline_ms.load(.acquire);
+            const until: Io.Clock.Timestamp = .{ .clock = .awake, .raw = .fromNanoseconds(@as(i96, deadline) * std.time.ns_per_ms) };
+            x.done.waitTimeout(io, .{ .deadline = until }) catch |err| {
+                if (err == error.Timeout and x.deadline_ms.load(.acquire) > deadline) continue;
+                return err;
+            };
+        }
+    }
+    fn feed(x: *Exchange, io: Io, raw: []const u8) !void {
         switch (try x.stream.feed(raw)) {
+            .ignored => return,
             .none => {},
             .notice => |n| x.obs.emit(n),
             .completed => |v| x.result = .{ .complete = v },
             .incomplete => x.fail(.{ .kind = .incomplete }),
             .failed => |c| x.fail(.{ .kind = .remote, .code = c.code, .status = c.status }),
         }
+        x.advance(io);
+    }
+    fn receiveSse(x: *Exchange, io: Io, a: A, opened: *Opened) void {
+        defer x.done.set(io);
+        var resp: Client.Response = .{ .request = &opened.req, .head = opened.head };
+        var buf: [8192]u8 = undefined;
+        const r = resp.reader(&buf);
+        var frames: sse.Frames = .{};
+        defer frames.deinit(a);
+        while (x.result == null) {
+            const msg = frames.next(a, r) catch |err| {
+                x.fail(classify(if (err == error.IncompleteResponse) error.EndOfStream else err, false));
+                return;
+            };
+            x.feed(io, msg) catch x.fail(.{ .kind = .protocol });
+        }
     }
 };
-pub const Options = struct { session_id: ?[]const u8 = null, url: []const u8, key: []const u8, headers: []const std.http.Header = &.{}, mode: seg.Mode = .auto, policy: seg.Policy = .{}, soft_s: u32 = seg.default_soft_s, idle_s: u32 = seg.default_idle_s };
+pub const Options = struct {
+    session_id: ?[]const u8 = null,
+    url: []const u8,
+    key: []const u8,
+    headers: []const std.http.Header = &.{},
+    mode: seg.Mode = .auto,
+    policy: seg.Policy = .{},
+    soft_s: u32 = seg.default_soft_s,
+    idle_s: u32 = seg.default_idle_s,
+    idle_timeout_ms: u32 = seg.default_idle_timeout_ms,
+};
 pub fn validateHeader(h: std.http.Header) !void {
     if (h.name.len == 0) return error.InvalidHeader;
     for (h.name) |b| if (!std.ascii.isAlphanumeric(b) and std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", b) == null) return error.InvalidHeader;
@@ -222,7 +266,7 @@ pub const Session = struct {
         const wire = budget_.wire;
         var in = supplied;
         in.cache_key = s.opts.session_id;
-        var x: Exchange = .{ .stream = .{ .arena = arena, .store = in.store }, .obs = obs };
+        var x: Exchange = .{ .stream = .{ .arena = arena, .store = in.store }, .obs = obs, .idle_timeout_ms = s.opts.idle_timeout_ms };
         const body = try codec.encode(arena, wire, in, s.prefix(budget_));
         const io = s.client.io;
         if (wire == .sse or s.link == null) {
@@ -244,25 +288,18 @@ pub const Session = struct {
                     if (s.last_wire != .sse) s.segment_seq += 1;
                     s.last_wire = .sse;
                     defer opened.close(s.client.allocator);
-                    var resp: Client.Response = .{ .request = &opened.req, .head = opened.head };
-                    var buf: [8192]u8 = undefined;
-                    const r = resp.reader(&buf);
-                    var frames: sse.Frames = .{};
-                    defer frames.deinit(s.client.allocator);
-                    while (x.result == null) {
-                        const msg = frames.next(s.client.allocator, r) catch |err| {
-                            x.fail(classify(if (err == error.IncompleteResponse) error.EndOfStream else err, false));
-                            break;
-                        };
-                        x.feed(msg) catch {
-                            x.fail(.{ .kind = .protocol });
-                        };
+                    x.advance(io);
+                    var receiver = try io.concurrent(Exchange.receiveSse, .{ &x, io, s.client.allocator, opened });
+                    if (x.wait(io)) receiver.await(io) else |err| {
+                        receiver.cancel(io);
+                        x.fail(classify(err, false));
                     }
                 },
             }
         }
         if (wire == .ws) {
             s.link.?.exchange(&x, t, body) catch |err| {
+                s.reset();
                 x.fail(classify(err, false));
             };
         }
@@ -333,6 +370,7 @@ const Link = struct {
             return;
         }
         std.debug.assert(l.active == null);
+        x.advance(l.io);
         l.active = x;
         l.pending = .{ .t = t, .body = body };
         l.lock.unlock(l.io);
@@ -343,10 +381,9 @@ const Link = struct {
             l.pending = null;
             l.lock.unlock(l.io);
         }
-        x.done.wait(l.io) catch |err| {
-            l.join();
-            return err;
-        }; // don't release borrowed body/stream until the sole owner is out
+        // On timeout/cancel, attempt resets the link (joining its sole owner)
+        // before inspecting the partial stream or releasing the borrowed body.
+        try x.wait(l.io);
     }
     fn broken(l: *Link, why: seg.Failure) void {
         l.lock.lockUncancelable(l.io);
@@ -441,7 +478,7 @@ const Link = struct {
                         l.failed = .{ .kind = .protocol };
                         return;
                     }
-                    x.feed(p) catch {
+                    x.feed(l.io, p) catch {
                         x.fail(.{ .kind = .protocol });
                     };
                     if (x.result != null) x.done.set(l.io);

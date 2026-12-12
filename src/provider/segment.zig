@@ -34,6 +34,7 @@ pub const Failure = struct {
 pub const Decision = union(enum) { stop, incomplete, canceled, retry: u32 };
 pub const default_soft_s = 2700;
 pub const default_idle_s = 480;
+pub const default_idle_timeout_ms = 300_000; // active request, independent of connection rollover
 pub const Link = struct {
     opened_ms: ?i64 = null,
     last_ms: i64 = 0,

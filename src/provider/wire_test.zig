@@ -142,3 +142,94 @@ test "fragmented WS plus Ping and chunked multiline SSE yield identical EventTre
     try t.expectEqualStrings(projected[0], projected[1]);
     try t.expect(std.mem.find(u8, projected[0], "known result") != null);
 }
+
+const tr = @import("transport.zig");
+const Stall = enum { silent, keepalive, partial, cancel };
+fn sawDelta(ptr: *anyopaque, _: c.Notice) void {
+    const ready: *Io.Event = @ptrCast(@alignCast(ptr));
+    ready.set(t.io);
+}
+fn stalledExchange(wire: c.Wire, stall: Stall) !void {
+    const io = t.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const url = try ar.allocator().print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
+    var s = try tr.Session.init(t.allocator, io, .{ .url = url, .key = "test", .mode = if (wire == .ws) .ws else .sse, .idle_timeout_ms = if (stall == .cancel) 300_000 else 400 });
+    defer s.deinit();
+    var budget = try s.budget(true, "test");
+    try budget.issue(s.opts.policy);
+    var fence: tr.Fence = .{};
+    var ready: Io.Event = .unset;
+    var job = try io.concurrent(tr.Session.attempt, .{ &s, ar.allocator(), budget, c.Input{ .model = "test" }, fence.issue(), tr.Observer{ .ptr = &ready, .notify = sawDelta } });
+    defer _ = job.cancel(io) catch {};
+
+    const stream = try listener.accept(io);
+    defer stream.close(io);
+    var in: [8192]u8 = undefined;
+    var out: [512]u8 = undefined;
+    var reader = stream.reader(io, &in);
+    var writer = stream.writer(io, &out);
+    const w = &writer.interface;
+    var http = std.http.Server.init(&reader.interface, w);
+    var request = try http.receiveHead();
+    if (wire == .ws) {
+        var socket = try request.respondWebSocket(.{ .key = request.upgradeRequested().websocket.? });
+        try w.flush();
+        _ = try socket.readSmallMessage();
+    } else {
+        _ = try request.readerExpectNone(&.{}).discardRemaining();
+        try w.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+        try w.flush();
+    }
+    const start = Io.Clock.awake.now(io);
+    if (stall == .partial or stall == .cancel) {
+        // A real delta extends the deadline; subsequent silence must still expire.
+        if (stall == .partial) try io.sleep(.fromMilliseconds(220), .awake);
+        const delta = "{\"type\":\"response.output_text.delta\",\"delta\":\"draft\"}";
+        try w.writeAll(if (wire == .ws) "\x81" ++ [1]u8{delta.len} ++ delta else "data: " ++ delta ++ "\n\n");
+        try w.flush();
+        try ready.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+        if (stall == .cancel) _ = try job.cancel(io);
+    }
+    // Require client teardown, not just a returned error or a server-side EOF.
+    var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN }};
+    while (try std.posix.poll(&fds, 75) == 0) {
+        try t.expect(start.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 1500);
+        if (stall == .keepalive) {
+            try w.writeAll(if (wire == .ws) "\x8a\x00" else ": ping\n\ndata: {\"type\":\"keepalive\"}\n\n");
+            try w.flush();
+        }
+    }
+    try t.expectError(error.EndOfStream, reader.interface.takeByte());
+    const elapsed = start.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+    const failure = (try job.await(io)).failed;
+    const decision = s.afterFailure(&budget, failure.why, false);
+    try t.expectEqual(wire, budget.wire);
+    if (stall == .cancel) {
+        try t.expect(elapsed < 1000 and decision == .canceled);
+        return;
+    }
+    try t.expect(failure.why.kind == .drop and !failure.why.handshake);
+    if (stall == .partial) {
+        try t.expect(elapsed >= 580 and decision == .incomplete);
+        try t.expectEqualStrings("draft", failure.partial.assistant_text);
+        try t.expect(failure.partial.status == .incomplete);
+        try t.expect(budget.failed(.{ .retry_on_midstream_drop = true }, failure.why, false, 0) == .retry);
+        try t.expect(budget.failed(.{ .retry_on_midstream_drop = true }, failure.why, true, 0) == .incomplete);
+    } else try t.expect(elapsed >= 350 and decision == .retry);
+}
+test "active exchange deadline: silence after SSE 200, comments and WS Pongs are not progress" {
+    for ([_]c.Wire{ .sse, .ws }) |wire| {
+        try stalledExchange(wire, .silent);
+        try stalledExchange(wire, .keepalive);
+    }
+}
+test "active exchange deadline: partial output renews idle time and obeys midstream policy" {
+    for ([_]c.Wire{ .sse, .ws }) |wire| try stalledExchange(wire, .partial);
+}
+test "cancel interrupts an active SSE or WS read without waiting for the idle deadline" {
+    for ([_]c.Wire{ .sse, .ws }) |wire| try stalledExchange(wire, .cancel);
+}

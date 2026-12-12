@@ -69,7 +69,7 @@ pub fn httpError(a: A, body: []const u8) FailureCode {
 }
 pub const Complete = struct { model: m.ModelTurn, blobs: []const m.context.ResolvedBlob, usage: Usage };
 pub const Notice = union(enum) { text: []const u8, reasoning: []const u8, ready: m.Call };
-pub const Update = union(enum) { none, notice: Notice, completed: Complete, incomplete, failed: struct { code: FailureCode, status: u16 } };
+pub const Update = union(enum) { ignored, none, notice: Notice, completed: Complete, incomplete, failed: struct { code: FailureCode, status: u16 } };
 const Slot = struct { index: usize, item: Item, args: std.ArrayList(u8) = .empty, done: bool = false, sealed_args: ?[]const u8 = null };
 fn asCall(a: A, item: Item, args: []const u8) !m.Call {
     const id = item.call_id orelse return error.InvalidCall;
@@ -145,6 +145,7 @@ pub const Stream = struct {
         if (s.finished or raw.len > 1024 * 1024 or s.bytes + raw.len > 16 * 1024 * 1024) return error.StreamLimit;
         s.bytes += raw.len;
         const p = try std.json.parseFromSliceLeaky(Packet, s.arena, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        if (!std.mem.startsWith(u8, p.type, "response.") and !eq(u8, p.type, "error")) return .ignored;
         if (p.response) |r| if (r.id) |id| {
             if (s.id) |old| if (!eq(u8, old, id)) return error.ResponseMismatch;
             s.id = id;
