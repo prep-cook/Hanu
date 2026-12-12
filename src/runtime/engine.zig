@@ -320,7 +320,8 @@ fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, usage: m.MeterSnapshot)
     // A completed response has measured this input. Never promote the staged
     // measurement over the committed head on cancellation or observer failure.
     const prior = r.budget;
-    r.budget = prior.measured(usage);
+    const snap = &b.guard.snapshot;
+    r.budget = snap.budget.measured(usage).projected(snap.budget.file, snap.last_edit_turn).configured(r.opts.context_window);
     defer r.budget = prior;
     r.executeCalls(a, b, key) catch |err| {
         if (b.results.items.len != 0 and b.results.items.len == r.session.meta.intents.len) _ = try r.session.selectHead(r.session.meta.branch, b.guard.pre_head, .{ .guard = b.guard, .results = b.results.items });
@@ -399,12 +400,11 @@ fn retryStatus(r: *Runtime, attempt: u8, max: u8, ms: u32, f: provider.segment.F
     try r.set(.{ .working = .{ .msg = msg } });
     try r.report(.{ .retrying = .{ .epoch = r.epoch, .attempt = attempt, .max_attempts = max, .wait_ms = ms, .reason = reason } });
 }
-fn commit(r: *Runtime, g: Store.Guard, nodes: []const m.NodeKind) !void {
-    const result = try r.session.commit(g, nodes, Io.Clock.real.now(r.io).toMilliseconds());
+fn reportCommit(r: *Runtime, result: Store.Commit) !void {
     r.budget = result.budget.configured(r.opts.context_window);
-    if (result.edit) |id| {
+    if (result.edit) |summary| {
         r.link.reset();
-        try r.report(.{ .context_edited = try r.session.editSummary(id) });
+        try r.report(.{ .context_edited = summary });
     }
     if (result.diagnostic) |why| try r.report(.{ .diagnostic = why });
     try r.report(.{ .budget = r.budget });
@@ -478,7 +478,7 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
                             r.provider_error = try failure.why.describe(&r.retry_buf);
                             if (failure.why.partial or d == .incomplete) {
                                 try nodes.append(a, .{ .model_turn = failure.partial });
-                                try r.commit(g, nodes.items);
+                                try r.reportCommit(try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds()));
                                 try r.report(.{ .turn_incomplete = .{
                                     .text = failure.partial.assistant_text,
                                     .reasoning = failure.partial.reasoning_summary,
@@ -516,7 +516,7 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
                     try r.dispatch(a, &batch, key, recorded.usage);
                     if (r.takeTarget()) |nav| return r.reconcileTo(nav, &batch);
                     for (batch.results.items) |result| try nodes.append(a, .{ .tool_exec = result });
-                    try r.commit(g, nodes.items);
+                    try r.reportCommit(try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds()));
                     for (batch.results.items) |result| summary.include(result);
                     if (!std.mem.eql(u8, batch.shell.cwd, snap.shell.cwd)) try r.report(.{ .cwd = batch.shell.cwd });
                     if (v.model.assistant_text.len != 0) try r.report(.{ .answer = v.model.assistant_text });
@@ -801,6 +801,12 @@ test "summary failure settles precisely the prefix of Bash calls actually reaped
             var fail: Fail = .{ .remaining = fail_at };
             var r = try init(t.allocator, t.io, tmp.dir, &base, cwd, opts, false, .{ .ptr = &fail, .receive = Fail.receive });
             defer r.deinit();
+            if (fail_at == 2) {
+                const pre = try r.session.begin(a);
+                try r.session.working.writeFile(t.io, .{ .sub_path = try r.session.draftPath(a, pre), .data = "{\"kind\":\"note\",\"text\":\"cut\"}\n" });
+                try r.reportCommit(try r.session.commit(pre, &.{.{ .model_turn = .{ .usage = .{ .input = 17 } } }}, 0));
+                try t.expect(r.budget.last_stale);
+            }
             const g = try r.session.begin(a);
             var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell };
             const calls = [_]m.Call{ .{ .call_id = "one", .args = .{ .command = "printf 1 >> ran" } }, .{ .call_id = "two", .args = .{ .command = "printf 2 >> ran" } }, .{ .call_id = "three", .args = .{ .command = "printf 3 >> ran" } } };
@@ -830,6 +836,47 @@ test "configured context_window populates budget capacity across init and reconc
     try r.post(.segment);
     try r.drainCommands();
     try t.expectEqual(@as(u64, 922000), r.budget.capacity);
+}
+
+test "live edit and budget reports need no blob after publication" {
+    const t = std.testing;
+    const Capture = struct {
+        edit: ?m.EditSummary = null,
+        budget: ?m.Budget = null,
+        fn receive(ptr: *anyopaque, e: Report) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            switch (e) {
+                .context_edited => |summary| self.edit = summary,
+                .budget => |b| self.budget = b,
+                else => return error.UnexpectedReport,
+            }
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var capture: Capture = .{};
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{ .model = "local", .session_id = "s", .link = .{ .url = "http://fixture.invalid", .key = "" } }, false, .{ .ptr = &capture, .receive = Capture.receive });
+    defer r.deinit();
+    const s = &r.session;
+    _ = try s.commit(try s.begin(a), &.{ .{ .user_message = .{ .text = "old" } }, .{ .model_turn = .{} } }, 1);
+    const guard = try s.begin(a);
+    const draft = "{\"kind\":\"note\",\"text\":\"short\"}\n";
+    try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, guard), .data = draft });
+    const result = try s.commit(guard, &.{.{ .model_turn = .{ .usage = .{ .input = 5 } } }}, 2);
+    const id = (try s.tree().get(result.head)).parent_id.?;
+    const expected = try s.editSummary(id);
+    try t.expectEqual(1, expected.users_removed);
+    try t.expectEqualDeep(expected, result.edit.?);
+    try s.blobs.deleteFile(t.io, &m.BlobHash.of(draft).hex());
+    try t.expectError(error.FileNotFound, s.editSummary(id));
+    try r.reportCommit(result);
+    try t.expectEqualDeep(expected, capture.edit.?);
+    try t.expectEqualDeep(result.budget, capture.budget.?);
+    try t.expectEqualDeep(result.budget, r.budget);
 }
 
 test {

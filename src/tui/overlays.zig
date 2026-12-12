@@ -269,15 +269,18 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     const end = pal.write(win, 0, 1, title, .{ .fg = pal.iris, .bg = pal.overlay, .bold = true });
     if (win.width -| end > badge.len + 1) _ = pal.write(win, 0, win.width - 1 - @as(u16, @intCast(badge.len)), badge, .{ .fg = pal.foam, .bg = pal.surface });
     pal.rule(win, 1, pal.highlight_med);
+    const old_header = o.scrollHeader();
+    const resized = o.height != 0 and o.height != win.height;
     o.height = win.height;
     try o.layout(win.width);
+    const header = o.scrollHeader();
+    if (resized and header != old_header) o.top = (o.top -| old_header) +| header;
     const footer = win.height - 1;
     var y: u16 = 2;
     if (!o.picker()) {
         if (o.find.hit) |at| o.top = o.rowAt(at);
         o.top = @min(o.top, o.last());
     }
-    const header = o.scrollHeader();
     for (o.info.rows.items[@min(header, o.top)..]) |row| {
         if (y >= footer) break;
         o.info.paint(pal, win, y, row, .{ .fg = pal.subtle });
@@ -727,4 +730,34 @@ test "short context overlay scrolls past the ledger and finds only working rows"
     _ = try o.key(.{ .codepoint = v.Key.end }, false);
     try o.render(a, w, pal);
     try t.expectEqualStrings("l", w.readCell(0, 6).?.char.grapheme);
+}
+
+test "context height changes preserve the first body row across pinned and scrolling headers" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var screen = try v.Screen.init(a, .{ .cols = 100, .rows = 9, .x_pixel = 0, .y_pixel = 0 });
+    const tall: v.Window = .{ .screen = &screen, .width = 100, .height = 9, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const short = tall.child(.{ .height = 8 });
+    const pal = theme.palette(.main);
+    var o: O = .{ .a = a, .kind = .context };
+    try o.info.replace(a, try contextInfo(a, .root, .{}, 0, .{ .cwd = "/" }));
+    try o.body.replace(a, "A\nB\nC\nD\nE\nF\nG\nH\nI");
+    try o.render(a, short, pal);
+    try t.expectEqual(5, o.scrollHeader());
+    try t.expectEqualStrings("h", short.readCell(0, 2).?.char.grapheme);
+    try o.scroll(6);
+    for ([_]v.Window{ short, tall, short, tall }) |w| {
+        try o.render(a, w, pal);
+        try t.expect(o.find.hit == null);
+        try t.expectEqual(2, o.firstByte());
+        try t.expectEqualStrings("B", w.readCell(0, if (w.height == 8) 2 else 7).?.char.grapheme);
+    }
+    try o.scroll(2);
+    try o.render(a, short, pal);
+    try t.expectEqualStrings("D", short.readCell(0, 2).?.char.grapheme);
+    _ = try o.key(.{ .codepoint = v.Key.home }, false);
+    try o.render(a, short, pal);
+    try t.expectEqualStrings("h", short.readCell(0, 2).?.char.grapheme);
 }

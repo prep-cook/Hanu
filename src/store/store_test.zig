@@ -538,10 +538,12 @@ test "closed user and tool edits are accepted, reported against their own parent
             _ = try s.selectHead("main", base.head, null);
             const guard = try s.begin(a);
             try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, guard), .data = case.draft });
+            const index = s.tree().nodes.len;
             const result = try s.commit(guard, &turn, 2);
             try t.expect(result.diagnostic == null);
-            const id = result.edit.?;
-            const summary = try s.editSummary(id);
+            const id = s.tree().nodes[index].id;
+            const summary = result.edit.?;
+            try t.expectEqualDeep(try s.editSummary(id), summary);
             try t.expectEqualDeep(m.EditSummary{
                 .before_bytes = guard.snapshot.bytes.len,
                 .after_bytes = case.draft.len,
@@ -610,10 +612,100 @@ test "incomplete turns roll back pending users and do not refresh a pre-edit mea
     try t.expectEqual(2, fresh.lineage_users);
     const g = try r.begin(a);
     try r.working.writeFile(t.io, .{ .sub_path = try r.draftPath(a, g), .data = note });
+    const edit_index = r.tree().nodes.len;
     const next = try r.commit(g, &complete, 5);
     try t.expect(next.budget.last_stale and next.budget.context_edits == 2);
-    const summary = try r.editSummary(next.edit.?);
+    const summary = next.edit.?;
+    try t.expectEqualDeep(try r.editSummary(r.tree().nodes[edit_index].id), summary);
     try t.expectEqual(2, summary.users_removed);
     try t.expectEqual(5, summary.before_rows);
     try t.expectEqualStrings(try a.print("context edited · bytes {d} → {d} · rows 5 → 1 · notes 1 · users removed 2, added 0 · tools altered 0", .{ fresh.file.bytes, note.len }), try m.feedback.editSummary(a, summary));
+}
+
+test "an edit on an incomplete turn keeps receipts and published budgets in step through recovery" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var commits: [2]S.Commit = undefined;
+    const expected = [_][]const u8{ "[meter last_in=(pre-edit)/200(cfg)", "[meter last_in=42/200(cfg)" };
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, init());
+        defer s.close();
+        _ = try s.commit(try s.begin(a), &turn, 1);
+        const guard = try s.begin(a);
+        try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, guard), .data = note });
+        const partial = try s.commit(guard, &.{.{ .model_turn = .{ .status = .incomplete } }}, 2);
+        try t.expect(partial.edit != null and partial.budget.last_stale and partial.budget.usage.turn == 1);
+        for (&commits, [_][]const u8{ "a", "b" }, 0..) |*result, id, i| {
+            const g = try s.begin(a);
+            try s.markIntent(g, .{ .call_id = id });
+            const calls = [_]m.Call{.{ .call_id = id, .args = .{ .command = "true" } }};
+            result.* = try s.commit(g, &.{
+                .{ .model_turn = .{ .tool_calls = &calls, .usage = .{ .input = 41 + i, .capacity = 200 } } },
+                .{ .tool_exec = .{ .call_id = id, .exit_code = 0 } },
+            }, 3);
+            try t.expectEqual(i == 0, result.budget.last_stale);
+            try t.expectEqual(41 + i, result.budget.last_in.?);
+            const receipt = (try s.tree().get(result.head)).kind.tool_exec.head_tail_output;
+            try t.expect(std.mem.find(u8, receipt, expected[i]) != null);
+        }
+    }
+    var r = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash);
+    defer r.close();
+    try t.expectEqualDeep(commits[1].budget, (try r.snapshot(a)).budget);
+    for (commits, expected) |result, marker| {
+        const receipt = (try r.tree().get(result.head)).kind.tool_exec.head_tail_output;
+        try t.expect(std.mem.find(u8, receipt, marker) != null);
+        try t.expectEqualDeep(result.budget, try r.selectHead("main", result.head, null));
+    }
+}
+
+test "ordered call groups count changed rows without blocking closed edits" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, init());
+    defer s.close();
+    const lhs = "{\"kind\":\"assistant\",\"tool_calls\":[";
+    const rhs = "]}\n";
+    const x = "{\"call_id\":\"x\",\"args\":{\"command\":\"true\"}}";
+    const y = "{\"call_id\":\"y\",\"args\":{\"command\":\"true\"}}";
+    const out_x = "{\"kind\":\"tool_output\",\"call_id\":\"x\",\"output\":\"X\"}\n";
+    const out_y = "{\"kind\":\"tool_output\",\"call_id\":\"y\",\"output\":\"Y\"}\n";
+    const xy = lhs ++ x ++ "," ++ y ++ rhs;
+    const g = try s.begin(a);
+    try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = xy ++ out_x ++ out_y });
+    const base = try s.commit(g, turn[1..], 1);
+    const reflow = "{ \"tool_calls\": [{\"args\":{\"timeout_s\":120, \"command\":\"true\"},\"name\":\"bash\",\"call_id\":\"x\"}," ++ y ++ "], \"kind\":\"assistant\" }\n";
+    const changed_x = "{\"call_id\":\"x\",\"args\":{\"command\":\"true\",\"timeout_s\":15}}";
+    const changed_y = "{\"call_id\":\"y\",\"args\":{\"command\":\"false\",\"cwd\":\"/tmp\"}}";
+    const fake_y = "{\"kind\":\"tool_output\",\"call_id\":\"y\",\"output\":\"other\"}\n";
+    const z = "{\"call_id\":\"z\",\"args\":{\"command\":\"true\"}}";
+    const out_z = "{\"kind\":\"tool_output\",\"call_id\":\"z\",\"output\":\"Z\"}\n";
+    const Case = struct { draft: []const u8, altered: usize };
+    for ([_]Case{
+        .{ .draft = reflow ++ out_x ++ out_y, .altered = 0 },
+        .{ .draft = note, .altered = 0 },
+        .{ .draft = lhs ++ y ++ "," ++ x ++ rhs ++ out_y ++ out_x, .altered = 1 },
+        .{ .draft = lhs ++ x ++ rhs ++ out_x ++ lhs ++ y ++ rhs ++ out_y, .altered = 2 },
+        .{ .draft = lhs ++ x ++ rhs ++ out_x, .altered = 1 },
+        .{ .draft = lhs ++ x ++ "," ++ y ++ "," ++ z ++ rhs ++ out_x ++ out_y ++ out_z, .altered = 2 },
+        .{ .draft = lhs ++ x ++ "," ++ changed_y ++ rhs ++ out_x ++ out_y, .altered = 1 },
+        .{ .draft = lhs ++ changed_x ++ "," ++ changed_y ++ rhs ++ out_x ++ out_y, .altered = 1 },
+        .{ .draft = xy ++ out_x ++ fake_y, .altered = 1 },
+        .{ .draft = lhs ++ x ++ "," ++ changed_y ++ rhs ++ out_x ++ fake_y, .altered = 2 },
+    }) |case| {
+        _ = try s.selectHead("main", base.head, null);
+        const guard = try s.begin(a);
+        try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, guard), .data = case.draft });
+        const result = try s.commit(guard, turn[1..], 2);
+        try t.expect(result.diagnostic == null and result.edit != null);
+        try t.expectEqual(case.altered, result.edit.?.tools_altered);
+        try t.expectEqual(case.altered != 0, m.feedback.editWarning(result.edit.?) != null);
+        try t.expect(std.mem.startsWith(u8, (try s.snapshot(a)).bytes, case.draft));
+    }
 }

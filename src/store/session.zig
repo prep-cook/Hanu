@@ -439,21 +439,21 @@ fn readEdit(s: *Session, a: A, g: Guard) !fs.Read {
 /// Seal results against the closed baseline that will actually be published.
 /// Only here do we know whether an edit was accepted. Always start from raw
 /// receipts, including when a too-large edit falls back to the original file.
-fn seal(a: A, base: m.Budget, edited: ?c.FileStats, turn: []const m.NodeKind, nodes: []m.EventNode) !void {
-    var view = base;
+fn seal(a: A, base: *const c.WorkingSnapshot, edited: ?c.FileStats, turn: []const m.NodeKind, nodes: []m.EventNode) !void {
+    var view = base.budget;
+    const last_edit = if (edited != null) view.usage.turn else base.last_edit_turn;
     for (turn, nodes) |kind, *node| {
         node.kind = kind;
         switch (kind) {
             .model_turn => |v| if (v.status == .completed) {
-                view = view.measured(v.usage).configured(v.usage.capacity);
-                if (edited) |file| view = view.projected(file, base.usage.turn);
+                view = view.measured(v.usage).configured(v.usage.capacity).projected(edited orelse view.file, last_edit);
             },
             .tool_exec => |tool| node.kind.tool_exec.head_tail_output = try m.feedback.formatForModel(a, view, tool),
             else => {},
         }
     }
 }
-pub const Commit = struct { head: m.NodeId, diagnostic: ?[]const u8, budget: m.Budget, edit: ?m.NodeId };
+pub const Commit = struct { head: m.NodeId, diagnostic: ?[]const u8, budget: m.Budget, edit: ?m.EditSummary };
 pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Commit {
     try s.check(g);
     if (turn.len == 0) return error.EmptyBatch;
@@ -471,7 +471,6 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     };
     if (executed != s.meta.intents.len) return error.MissingResult;
     const storage = try a.alloc(m.EventNode, turn.len + 1);
-    var nodes = storage[1..];
     var edited: ?c.FileStats = null;
     var diagnosis: ?[]const u8 = null;
     const edit = s.readEdit(a, g) catch |err| switch (err) {
@@ -483,18 +482,18 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     };
     if (edit.oversize) diagnosis = "ContextTooLarge";
     if (diagnosis == null and !m.BlobHash.of(edit.bytes).eql(g.pre_hash)) {
-        edited = c.validateForTurn(a, edit.bytes, g.snapshot.allowed, s.meta.intents) catch |err| blk: {
+        if (c.validateForTurn(a, edit.bytes, g.snapshot.allowed, s.meta.intents)) |file| {
+            edited = file;
+            storage[0].kind = .{ .context_edit = .{ .prev_hash = g.pre_hash, .snapshot_blob = try s.putBlob(edit.bytes) } };
+        } else |err| {
             if (err == error.OutOfMemory) return err;
             diagnosis = @errorName(err);
-            break :blk null;
-        };
-        if (edited != null) {
-            storage[0].kind = .{ .context_edit = .{ .prev_hash = g.pre_hash, .snapshot_blob = try s.putBlob(edit.bytes) } };
-            nodes = storage;
         }
     }
+    const summary = if (edited != null) try c.editSummary(s.gpa, g.snapshot.bytes, edit.bytes) else null;
     const budget = while (true) {
-        try seal(a, g.snapshot.budget, edited, turn, storage[1..]);
+        const nodes = if (edited != null) storage else storage[1..];
+        try seal(a, &g.snapshot, edited, turn, storage[1..]);
         if (diagnosis) |why| {
             try fs.atomic(s.io, s.working, "context.jsonl.rejected", edit.bytes);
             try fs.atomic(s.io, s.working, "context.jsonl", g.snapshot.bytes);
@@ -513,15 +512,14 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
         try s.check(g);
         break s.publish(a, nodes) catch |err| {
             if (err != error.ContextTooLarge or !s.usable) return err;
-            if (nodes.len > turn.len) {
-                nodes = storage[1..];
+            if (edited != null) {
                 edited = null;
                 diagnosis = @errorName(err);
                 continue;
             }
             // A full baseline may fit the result but not its extra rejection annotation.
             if (diagnosis != null) {
-                try seal(a, g.snapshot.budget, null, turn, nodes);
+                try seal(a, &g.snapshot, null, turn, nodes);
                 if (s.publish(a, nodes)) |view| break view else |plain| if (plain != error.ContextTooLarge or !s.usable) return plain;
             }
             // All intents matched live results above. No journal mutation; never do this on recovery.
@@ -533,7 +531,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     };
     s.active = false;
     try s.removeDraft(g.epoch);
-    return .{ .head = s.meta.head, .diagnostic = diagnosis, .budget = budget, .edit = if (edited != null) nodes[0].id else null };
+    return .{ .head = s.meta.head, .diagnostic = diagnosis, .budget = budget, .edit = if (edited != null) summary else null };
 }
 pub const Joined = struct { guard: Guard, results: []const m.ToolExec };
 pub fn branchHead(s: *const Session, name: []const u8) ?m.NodeId {

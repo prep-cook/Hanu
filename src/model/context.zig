@@ -4,7 +4,7 @@ const m = @import("types.zig");
 const A = std.mem.Allocator;
 pub const max_bytes = 8 * 1024 * 1024;
 pub const ResolvedBlob = struct { hash: m.BlobHash, bytes: []const u8 };
-pub const WorkingSnapshot = struct { bytes: []const u8, shell: m.ShellSnapshot, closed: bool, allowed: []const m.BlobHash, budget: m.Budget };
+pub const WorkingSnapshot = struct { bytes: []const u8, shell: m.ShellSnapshot, closed: bool, allowed: []const m.BlobHash, budget: m.Budget, last_edit_turn: ?u64 };
 pub const FileStats = struct { bytes: usize = 0, limit: usize = max_bytes, rows: usize = 0, notes: usize = 0, users: usize = 0 };
 pub const Row = struct {
     kind: enum { user, assistant, tool_output, note },
@@ -17,6 +17,11 @@ pub const Row = struct {
     call_id: ?[]const u8 = null,
     output: ?[]const u8 = null,
     meter: ?[]const u8 = null,
+    // Canonicalize typed groups, preserving every field and array order, not JSON spelling.
+    fn callGroupKey(row: *const Row, a: A) !?[]const u8 {
+        const calls = row.tool_calls orelse return null;
+        return if (calls.len == 0) null else try std.json.Stringify.valueAlloc(a, calls, .{});
+    }
     pub fn refs(row: *const Row) []const []const u8 {
         return if (row.opaque_ref) |*ref| @as(*const [1][]const u8, ref) else row.opaque_refs orelse &.{};
     }
@@ -45,12 +50,6 @@ const Rows = struct {
     }
 };
 
-fn sameCall(old: m.Call, new: m.Call) bool {
-    const eql = std.mem.eql;
-    if (!eql(u8, old.name, new.name) or !eql(u8, old.args.command, new.args.command) or old.args.timeout_s != new.args.timeout_s) return false;
-    return if (old.args.cwd) |cwd| eql(u8, cwd, new.args.cwd orelse return false) else new.args.cwd == null;
-}
-
 /// Compare two closed projections, not the journal or the next turn. Deleting a
 /// call and its results is compression; only surviving or added facts can differ.
 pub fn editSummary(gpa: A, before: []const u8, after: []const u8) !m.EditSummary {
@@ -58,7 +57,7 @@ pub fn editSummary(gpa: A, before: []const u8, after: []const u8) !m.EditSummary
     defer scratch.deinit();
     const a = scratch.allocator();
     var users = std.StringHashMap(usize).init(a);
-    var calls = std.StringHashMap(m.Call).init(a);
+    var groups = std.StringHashMap(void).init(a);
     var outputs = std.StringHashMap([]const u8).init(a);
     var old = try Rows.init(before);
     var new = try Rows.init(after);
@@ -67,7 +66,7 @@ pub fn editSummary(gpa: A, before: []const u8, after: []const u8) !m.EditSummary
             const n = try users.getOrPutValue(row.text orelse return error.InvalidRow, 0);
             n.value_ptr.* += 1;
         },
-        .assistant => for (row.tool_calls orelse &.{}) |call| try calls.put(call.call_id, call),
+        .assistant => if (try row.callGroupKey(a)) |key| try groups.put(key, {}),
         .tool_output => try outputs.put(row.call_id orelse return error.InvalidRow, row.output orelse return error.InvalidRow),
         .note => {},
     };
@@ -80,10 +79,8 @@ pub fn editSummary(gpa: A, before: []const u8, after: []const u8) !m.EditSummary
                 matched += 1;
             }
         },
-        .assistant => for (row.tool_calls orelse &.{}) |call| {
-            if (calls.get(call.call_id)) |prior| if (sameCall(prior, call)) continue;
-            altered += 1;
-            break;
+        .assistant => if (try row.callGroupKey(a)) |key| {
+            if (!groups.contains(key)) altered += 1;
         },
         .tool_output => {
             const output = row.output orelse return error.InvalidRow;
@@ -260,5 +257,5 @@ pub fn materialize(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const Re
     const file = try validateForTurn(tmp, out.items, allowed.items, &.{});
     const refs = try a.dupe(m.BlobHash, allowed.items);
     errdefer a.free(refs);
-    return .{ .bytes = try out.toOwnedSlice(a), .shell = shell, .closed = closed, .allowed = refs, .budget = budget.projected(file, last_edit) };
+    return .{ .bytes = try out.toOwnedSlice(a), .shell = shell, .closed = closed, .allowed = refs, .budget = budget.projected(file, last_edit), .last_edit_turn = last_edit };
 }
