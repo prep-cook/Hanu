@@ -46,8 +46,7 @@ pub const Part = struct {
 };
 a: A,
 doc: *Doc,
-wide: u16,
-narrow: u16,
+width: u16,
 
 fn begin(l: *Layout, start: usize, end: usize) !void {
     try l.doc.rows.append(l.a, .{ .start = start, .end = end, .first = @intCast(l.doc.parts.items.len) });
@@ -64,7 +63,7 @@ fn fill(l: *Layout, x: u16, n: u16, glyph: []const u8, style: Style) !void {
 }
 fn picture(l: *Layout, start: usize, end: usize, alt: []const u8, path: []const u8) !void {
     const card = try l.doc.media_cache.get(l.a, alt, path);
-    try card.layout(l.a, l.wide);
+    try card.layout(l.a, l.width);
     const count = if (card.rows == 0) 1 else card.rows + 2;
     for (0..count) |i| {
         try l.begin(start, end);
@@ -137,15 +136,51 @@ const Flow = struct {
     fn more(f: *const Flow) bool {
         return f.pending != null or f.tokens.rest.len > 0;
     }
+    // A word may cross inline style boundaries. Save both the source cursor
+    // and the display-list cut so a soft break can put all of it on the next row.
+    const Break = struct { used: u16, count: u32, prefix: Part, next: Flow };
+    fn skipSpaces(f: *Flow) void {
+        while (f.pending orelse f.tokens.next()) |span| {
+            f.pending = null;
+            var it = v.unicode.graphemeIterator(span.text);
+            while (it.next()) |g| {
+                if (Doc.isSpace(g.bytes(span.text))) continue;
+                f.pending = .{ .text = span.text[g.start..], .style = span.style };
+                return;
+            }
+        }
+    }
     fn take(f: *Flow, l: *Layout, start: u16, width: u16) !u16 {
+        const row = &l.doc.rows.items[l.doc.rows.items.len - 1];
+        var gap: ?Break = null;
+        var spaced = true;
         var used: u16 = 0;
         while (f.pending orelse f.tokens.next()) |span| {
             f.pending = null;
             var it = v.unicode.graphemeIterator(span.text);
             const x = start + used;
             while (it.next()) |g| {
-                const n = v.gwidth.gwidth(g.bytes(span.text), .unicode);
+                const glyph = g.bytes(span.text);
+                if (!f.tokens.literal) {
+                    const space = Doc.isSpace(glyph);
+                    if (space and !spaced) gap = .{
+                        .used = used,
+                        .count = row.count,
+                        .prefix = .{ .x = x, .text = span.text[0..g.start], .style = span.style },
+                        .next = .{ .tokens = f.tokens, .pending = .{ .text = span.text[g.start..], .style = span.style } },
+                    };
+                    spaced = space;
+                }
+                const n = v.gwidth.gwidth(glyph, .unicode);
                 if (n > width - used) {
+                    if (gap) |br| {
+                        row.count = br.count;
+                        l.doc.parts.shrinkRetainingCapacity(row.first + row.count);
+                        if (br.prefix.text.len != 0) try l.add(br.prefix);
+                        f.* = br.next;
+                        f.skipSpaces();
+                        return br.used;
+                    }
                     try l.put(x, span.text[0..g.start], span.style);
                     var tail = g.start;
                     if (used == 0) {
@@ -154,6 +189,7 @@ const Flow = struct {
                         used = width;
                     }
                     if (tail < span.text.len) f.pending = .{ .text = span.text[tail..], .style = span.style };
+                    if (!f.tokens.literal and tail != g.start) f.skipSpaces();
                     return used;
                 }
                 used += n;
@@ -174,16 +210,15 @@ const Line = struct {
     code: bool = false,
 };
 fn wrap(l: *Layout, start: usize, end: usize, text: []const u8, line: Line) !void {
-    const width = if (line.code) l.wide else l.narrow;
-    const hang = @min(width - 1, line.hang);
+    const hang = @min(l.width - 1, line.hang);
     var flow: Flow = .{ .tokens = .{ .rest = text, .base = line.style, .literal = line.code } };
     var off = start;
     while (true) {
         try l.begin(off, end);
-        if (line.code) try l.fill(0, width, " ", line.style);
+        if (line.code) try l.fill(0, l.width, " ", line.style);
         if ((line.rail or off == start) and hang >= line.indent +| t.width(line.marker))
             try l.put(line.indent, line.marker, .{ .fg = line.accent, .bg = line.style.bg });
-        _ = try flow.take(l, hang, width - hang);
+        _ = try flow.take(l, hang, l.width - hang);
         if (!flow.more()) break;
         const next = if (flow.pending) |span| span.text else flow.tokens.rest;
         off = @intFromPtr(next.ptr) - @intFromPtr(l.doc.text.items.ptr);
@@ -232,10 +267,10 @@ fn ordinary(l: *Layout, start: usize, end: usize, s: []const u8) !void {
     const trim = mem.trim(u8, s, " ");
     if (mem.eql(u8, trim, "---") or mem.eql(u8, trim, "***") or mem.eql(u8, trim, "___")) {
         try l.begin(start, end);
-        return l.fill(0, l.narrow, "─", border_style);
+        return l.fill(0, l.width, "─", border_style);
     }
     const left = mem.trimStart(u8, s, " ");
-    const indent: u16 = @intCast(@min(s.len - left.len, l.narrow - 1));
+    const indent: u16 = @intCast(@min(s.len - left.len, l.width - 1));
     for ([_][]const u8{ "# ", "## ", "### " }, [_]Role{ .iris, .rose, .foam }) |prefix, fg| {
         if (mem.cutPrefix(u8, left, prefix)) |text| return l.paragraph(start, end, text, .{ .style = .{ .fg = fg, .bold = true } });
     }
@@ -253,18 +288,18 @@ const Fence = struct { mark: u8, count: usize, diff: bool };
 fn fence(l: *Layout, start: usize, end: usize, lang: ?[]const u8) !void {
     try l.begin(start, end);
     try l.put(0, if (lang != null) "╭" else "╰", border_style);
-    try l.fill(1, l.wide - 1, "─", border_style);
+    try l.fill(1, l.width - 1, "─", border_style);
     if (lang) |label| {
-        if (label.len > 0 and l.wide > 5) {
+        if (label.len > 0 and l.width > 5) {
             try l.put(2, " ", border_style);
             try l.put(3, label, .{ .fg = .rose });
-            if (t.width(label) < l.wide - 3) try l.put(3 + t.width(label), " ", border_style);
+            if (t.width(label) < l.width - 3) try l.put(3 + t.width(label), " ", border_style);
         }
     }
 }
 
 pub fn layout(d: *Doc, a: A, width: u16) !void {
-    var l: Layout = .{ .a = a, .doc = d, .wide = width, .narrow = @min(116, width) };
+    var l: Layout = .{ .a = a, .doc = d, .width = width };
     const s = d.text.items;
     if (d.preview) return l.picture(0, s.len, "", s);
     var inside: ?Fence = null;
@@ -302,7 +337,7 @@ pub fn layout(d: *Doc, a: A, width: u16) !void {
     }
 }
 
-const max_columns = 48; // two cells + border per column in the widest (144) viewport
+const max_columns = 48; // bound stack storage per table, independent of terminal width
 const Column = struct {
     alignment: enum { left, center, right } = .left,
     natural: u16 = 2,
@@ -399,7 +434,7 @@ fn table(l: *Layout, start: usize, header: []const u8, pos: *usize) !bool {
         count += 1;
     }
     // When even an unpadded grid cannot hold one CJK glyph per column, keep the text.
-    if (heads.next() != null or count == 0 or l.wide < count * 3 + 1) return false;
+    if (heads.next() != null or count == 0 or l.width < count * 3 + 1) return false;
     const cols = storage[0..count];
     measure(cols, header);
     const body = pos.* + sep.len + 1;
@@ -410,8 +445,8 @@ fn table(l: *Layout, start: usize, header: []const u8, pos: *usize) !bool {
         measure(cols, line);
         end += line.len + 1;
     }
-    const pad: u16 = @intFromBool(l.wide >= count * 5 + 1);
-    var budget: usize = l.wide - 1 - count * (1 + 2 * pad);
+    const pad: u16 = @intFromBool(l.width >= count * 5 + 1);
+    var budget: usize = l.width - 1 - count * (1 + 2 * pad);
     var total: usize = 0;
     for (cols) |c| total += c.natural;
     // Reserve the minimum, then distribute spare cells in proportion to demand.
@@ -506,7 +541,7 @@ test "headings, hanging markers, rules, balanced spans and cards are Markdown-on
     try test_.expectEqualStrings("12.", rowParts(&d, 4)[0].text);
     try test_.expectEqualStrings("▎", rowParts(&d, 5)[0].text);
     try test_.expect(rowParts(&d, 5)[1].style.italic);
-    for (6..9) |i| try test_.expectEqual(116, rowParts(&d, i)[0].repeat);
+    for (6..9) |i| try test_.expectEqual(120, rowParts(&d, i)[0].repeat);
     const inline_parts = rowParts(&d, 9);
     try test_.expect(inline_parts[0].style.bold);
     try test_.expectEqualStrings("bold", inline_parts[0].text);
@@ -520,6 +555,45 @@ test "headings, hanging markers, rules, balanced spans and cards are Markdown-on
     try test_.expectEqualStrings("after", rowParts(&d, 12)[0].text);
     try test_.expectEqualStrings("![literal](ignored) **x**", rowParts(&d, 14)[2].text);
     try test_.expect(d.media_cache.head.?.next == null);
+}
+
+test "words wrap across inline styles and align under markers and in table cells" {
+    const test_ = std.testing;
+    const a = test_.allocator;
+    var d: Doc = .{ .mode = .markdown };
+    defer d.deinit(a);
+    try d.replace(a, "alpha **ch**ange\n- alpha   change\n> alpha change\n1. hello change\n```\nalpha change\n```\n@@ a change");
+    try d.layout(a, 9);
+    try test_.expectEqualStrings("alpha", rowParts(&d, 0)[0].text);
+    const styled = rowParts(&d, 1);
+    try test_.expectEqualStrings("ch", styled[0].text);
+    try test_.expect(styled[0].style.bold);
+    try test_.expectEqualStrings("ange", styled[1].text);
+    for ([_]usize{ 3, 5, 7 }, [_]u16{ 2, 2, 3 }) |i, indent| {
+        const continuation = rowParts(&d, i);
+        const word = continuation[continuation.len - 1];
+        try test_.expectEqual(indent, word.x);
+        try test_.expectEqualStrings("change", word.text);
+    }
+    try test_.expectEqualStrings("▎", rowParts(&d, 5)[0].text);
+    try test_.expectEqualStrings("alpha c", rowParts(&d, 9)[2].text);
+    try test_.expectEqualStrings("hange", rowParts(&d, 10)[2].text);
+    try test_.expectEqualStrings("@@ a ch", rowParts(&d, 12)[2].text);
+
+    try d.replace(a, "界  x");
+    try d.layout(a, 1);
+    try test_.expectEqual(2, d.rows.items.len);
+    try test_.expectEqualStrings("…", rowParts(&d, 0)[0].text);
+    try test_.expectEqualStrings("x", rowParts(&d, 1)[0].text);
+
+    try d.replace(a, "| Value |\n| --- |\n| alpha change |");
+    try d.layout(a, 11);
+    for ([_][]const u8{ "alpha", "change" }, 3..) |word, i| {
+        const cell = rowParts(&d, i);
+        try test_.expectEqualStrings(word, cell[1].text);
+        try test_.expectEqual(2, cell[1].x);
+        try test_.expectEqual(10, cell[2].x);
+    }
 }
 
 test "pipe tables: bytewise streaming, rendered grapheme widths, alignment and wrapping" {

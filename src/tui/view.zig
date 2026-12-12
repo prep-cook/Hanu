@@ -20,7 +20,6 @@ fn put(a: A, b: *Bytes, s: []const u8) !void {
 }
 const Kind = enum { user, assistant, thought, bash, banner, divider, image };
 const Phase = enum { ready, running, finished };
-const bash_width = 132;
 fn bashInset(width: u16) u16 {
     return if (width < 32) 1 else 2; // border plus optional padding
 }
@@ -133,9 +132,9 @@ const Block = struct {
     }
     fn layout(b: *Block, s: *View, width: u16) !void {
         const cols = switch (b.kind) {
-            .user => @min(width, 116) -| 2,
-            .bash => @min(width, bash_width) -| (2 * bashInset(width) + 2),
-            .thought => if (b.expanded) @min(width, 116) -| 4 else return,
+            .user => width -| 2,
+            .bash => width -| (2 * bashInset(width) + 2),
+            .thought => if (b.expanded) width -| 4 else return,
             .divider => return,
             else => width,
         };
@@ -205,6 +204,7 @@ pub fn clearHistory(s: *View) void {
 fn block(s: *View, k: Kind, text: []const u8, staged: bool) !usize {
     var b: Block = .{ .kind = k, .staged = staged };
     errdefer b.free(s.a);
+    if (k == .user or k == .thought) b.doc.mode = .prose;
     if (k == .assistant or k == .image) {
         b.doc.mode = .markdown;
         b.doc.preview = k == .image;
@@ -517,6 +517,9 @@ fn top(s: *View, total: usize, height: u16) usize {
         for (s.blocks.items, 0..) |*b, i| {
             if (i == p.block) {
                 pos += atOffset(b, p);
+                // When a wider row absorbs the anchored byte, retain the byte
+                // rather than snapping back to a different word on each resize.
+                if (s.shift == 0 and p.byte != null and b.bodyCount() != 0) return @min(pos, bottom);
                 break;
             }
             pos += b.height();
@@ -602,12 +605,7 @@ fn bashBorder(a: A, pal: *const theme.Palette, w: v.Window, y: u16, title: ?*con
     _ = pal.write(w, y, 0, if (title != null) "╭" else "╰", border);
     if (w.width < 2) return;
     _ = pal.write(w, y, w.width - 1, if (title != null) "╮" else "╯", border);
-    const inner = theme.strip(w, 0, w.width - 1);
-    if (title) |b| return bashTitle(a, pal, inner, y, b);
-    const hint = " ^O expand · ^P log ";
-    const label = if (w.width >= theme.width(hint) + 3) hint else " ^O · ^P ";
-    const x = @max(2, inner.width -| theme.width(label));
-    _ = pal.write(inner, y, x, label, .{ .fg = pal.subtle });
+    if (title) |b| try bashTitle(a, pal, theme.strip(w, 0, w.width - 1), y, b);
 }
 fn bashCommand(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block, tick: i64) !void {
     const state = b.state();
@@ -708,20 +706,19 @@ fn caption(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block
     }
 }
 fn blockRow(a: A, pal: *const theme.Palette, win: v.Window, y: u16, b: *const Block, j: usize, tick: i64) !void {
-    if (b.kind == .bash) return bashRow(a, pal, theme.strip(win, 0, bash_width), y, b, j, tick);
+    if (b.kind == .bash) return bashRow(a, pal, win, y, b, j, tick);
     if (j < b.header()) return caption(a, pal, win, y, b);
     if (j + 1 == b.height()) return; // breathing room
     const row = b.doc.rows.items[j - b.header()];
-    const narrow = theme.strip(win, 0, @min(win.width, 116));
     switch (b.kind) {
         .user => {
-            pal.bar(narrow, y, pal.surface);
-            _ = pal.write(narrow, y, 0, "┃", .{ .fg = pal.foam, .bg = pal.surface });
-            b.doc.paint(pal, theme.strip(narrow, 2, narrow.width), y, row, .{ .fg = pal.text, .bg = pal.surface });
+            pal.bar(win, y, pal.surface);
+            _ = pal.write(win, y, 0, "┃", .{ .fg = pal.foam, .bg = pal.surface });
+            b.doc.paint(pal, theme.strip(win, 2, win.width), y, row, .{ .fg = pal.text, .bg = pal.surface });
         },
         .thought => {
-            _ = pal.write(narrow, y, 2, "│", .{ .fg = pal.highlight_med });
-            b.doc.paint(pal, theme.strip(narrow, 4, narrow.width), y, row, .{ .fg = pal.subtle, .italic = true });
+            _ = pal.write(win, y, 2, "│", .{ .fg = pal.highlight_med });
+            b.doc.paint(pal, theme.strip(win, 4, win.width), y, row, .{ .fg = pal.subtle, .italic = true });
         },
         else => b.doc.paint(pal, win, y, row, .{ .fg = pal.subtle }),
     }
@@ -915,7 +912,7 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     try s.header(a, win, cwd, model);
     const top_rule = try s.composer(a, win, editor);
     const pad: u16 = if (win.width < 32) 0 else 2;
-    const body = win.child(.{ .x_off = pad, .y_off = 2, .width = @min(win.width - 2 * pad, 144), .height = top_rule -| 2 });
+    const body = win.child(.{ .x_off = pad, .y_off = 2, .width = win.width - 2 * pad, .height = top_rule -| 2 });
     try s.transcript(a, body, tick, cwd, model);
     try s.footer(a, win, tick);
 }
@@ -962,7 +959,106 @@ fn rowText(a: A, w: v.Window, y: u16) ![]const u8 {
     return mem.trimEnd(u8, text.items, " ");
 }
 
-test "Bash siblings share one surface and shortcut, with distinct command, failure and preview styles" {
+fn expectBashBorder(w: v.Window, y: u16) !void {
+    const t = std.testing;
+    try t.expectEqualStrings("╰", w.readCell(0, y).?.char.grapheme);
+    if (w.width == 1) return;
+    for (1..w.width - 1) |x| try t.expectEqualStrings("─", w.readCell(@intCast(x), y).?.char.grapheme);
+    try t.expectEqualStrings("╯", w.readCell(w.width - 1, y).?.char.grapheme);
+}
+
+test "transcript fills the viewport with symmetric margins and a bare Bash border" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    var vx = try v.init(t.io, a, &env, .{});
+    defer vx.deinit(a, tty.writer());
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .theme_name = .dawn };
+    const pal = ui.palette();
+    const text: [196]u8 = @splat('x');
+    for ([_]u16{ 200, 80, 32, 31, 14, 3, 2, 1 }) |cols| {
+        ui.clearHistory();
+        try vx.resize(a, tty.writer(), .{ .rows = 24, .cols = cols, .x_pixel = 0, .y_pixel = 0 });
+        const w = vx.window();
+        const pad: u16 = if (cols < 32) 0 else 2;
+        const width = cols - 2 * pad;
+        const right = cols - pad - 1;
+        try ui.update(.{ .user = text[0..@max(1, width -| 2)] });
+        try ui.update(.{ .reasoning_done = text[0..@max(1, width -| 4)] });
+        ui.toggle(.thought);
+        try ui.update(.{ .answer = try a.print("{s}\n---", .{text[0..width]}) });
+        try ui.update(.{ .tool_call = .{ .call_id = "a", .args = .{ .command = "echo" } } });
+        const output = text[0..@max(1, width -| (2 * bashInset(width) + 2))];
+        try ui.update(.{ .tool_summary = .{ .id = "a", .output = output, .code = 0, .failed = false, .bytes = output.len, .ms = 1 } });
+        try ui.render(a, w, &.{});
+        try t.expectEqualStrings("┃", w.readCell(pad, 2).?.char.grapheme);
+        try t.expectEqual(pal.surface, w.readCell(right, 2).?.style.bg);
+        if (width > 4) {
+            for ([_]u16{ 2, 5, 8 }) |y| try t.expectEqualStrings("x", w.readCell(right, y).?.char.grapheme);
+        }
+        try t.expectEqualStrings("─", w.readCell(right, 9).?.char.grapheme);
+        try t.expectEqualStrings("╭", w.readCell(pad, 11).?.char.grapheme);
+        try expectBashBorder(theme.strip(w, pad, width), 14);
+        if (width > 1) {
+            try t.expectEqualStrings("╮", w.readCell(right, 11).?.char.grapheme);
+            for ([_]u16{ 12, 13 }) |y| try t.expectEqualStrings("│", w.readCell(right, y).?.char.grapheme);
+        }
+        if (pad != 0) {
+            for ([_]u16{ 0, 1, cols - 2, cols - 1 }) |x| {
+                for (2..15) |y| {
+                    const cell = w.readCell(x, @intCast(y)).?;
+                    try t.expectEqual(v.Color.default, cell.style.bg);
+                    try t.expectEqualStrings(" ", cell.char.grapheme);
+                }
+            }
+        }
+        if (cols >= 80) try t.expect(mem.find(u8, try rowText(a, w, 23), "^O bash · ^P log") != null);
+    }
+}
+
+test "prose wraps whole words and retains its byte anchor across append and resize" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    var vx = try v.init(t.io, a, &env, .{});
+    defer vx.deinit(a, tty.writer());
+    try vx.resize(a, tty.writer(), .{ .rows = 12, .cols = 14, .x_pixel = 0, .y_pixel = 0 });
+    const w = vx.window();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    try ui.update(.{ .user = "0123456789 change" });
+    try ui.update(.{ .reasoning = "a successful" });
+    ui.toggle(.thought);
+    ui.palette().canvas(w);
+    try ui.transcript(a, w, 0, "", "");
+    try t.expectEqualStrings("┃ 0123456789", try rowText(a, w, 0));
+    try t.expectEqualStrings("┃ change", try rowText(a, w, 1));
+    try t.expectEqualStrings("  │ a", try rowText(a, w, 4));
+    try t.expectEqualStrings("  │ successful", try rowText(a, w, 5));
+
+    ui.clearHistory();
+    try ui.update(.{ .text = "alpha change beta gamma delta epsilon\nmore\nmore\nmore" });
+    ui.home();
+    ui.scroll(2);
+    for ([_]u16{ 7, 12, 9, 7 }, 0..) |width, i| {
+        if (i != 0) try ui.update(.{ .text = " tail" });
+        const pane = w.child(.{ .width = width, .height = 3 });
+        ui.palette().canvas(pane);
+        try ui.transcript(a, pane, 0, "", "");
+        try t.expectEqual(6, ui.anchor.?.byte.?);
+        try t.expectEqualStrings(if (width == 12) "alpha change" else "change", try rowText(a, pane, 0));
+        if (i == 1) try ui.transcript(a, w, 0, "", ""); // even when everything temporarily fits
+    }
+}
+
+test "Bash siblings share one full-width surface and clean lower border, with distinct command, failure and preview styles" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -984,7 +1080,7 @@ test "Bash siblings share one surface and shortcut, with distinct command, failu
     try ui.update(.{ .tool_call = .{ .call_id = "d", .args = .{ .command = "cat long-name-here" } } });
     try ui.update(.{ .tool_started = "d" });
     try ui.update(.{ .tool_preview = .{ .id = "d", .text = "1\n2\n3\n4\n5\n6\n", .total = 12 } });
-    try vx.resize(a, tty.writer(), .{ .rows = 21, .cols = 144, .x_pixel = 0, .y_pixel = 0 });
+    try vx.resize(a, tty.writer(), .{ .rows = 21, .cols = 186, .x_pixel = 0, .y_pixel = 0 });
     const w = vx.window();
     const pal = ui.palette();
     pal.canvas(w);
@@ -996,9 +1092,8 @@ test "Bash siblings share one surface and shortcut, with distinct command, failu
     for (3..8) |i| {
         const y: u16 = @intCast(i);
         try t.expectEqualStrings("│", w.readCell(0, y).?.char.grapheme);
-        try t.expectEqualStrings("│", w.readCell(131, y).?.char.grapheme);
-        try t.expectEqual(v.Color.default, w.readCell(132, y).?.style.bg);
-        for (0..132) |x| try t.expectEqual(pal.surface, w.readCell(@intCast(x), y).?.style.bg);
+        try t.expectEqualStrings("│", w.readCell(w.width - 1, y).?.char.grapheme);
+        for (0..w.width) |x| try t.expectEqual(pal.surface, w.readCell(@intCast(x), y).?.style.bg);
         try t.expect(mem.find(u8, try rowText(a, w, y), "^O") == null);
     }
     const first = try rowText(a, w, 3);
@@ -1017,14 +1112,14 @@ test "Bash siblings share one surface and shortcut, with distinct command, failu
     try t.expect(code.bold and v.Color.eql(code.fg, pal.love));
     try t.expectEqual(pal.love, w.readCell(2, 6).?.style.fg);
     try t.expectEqual(pal.love, w.readCell(2, 7).?.style.fg);
-    try t.expect(mem.endsWith(u8, try rowText(a, w, 8), "─ ^O expand · ^P log ╯"));
+    try expectBashBorder(w, 8);
     try t.expectEqualStrings("", try rowText(a, w, 9));
     try t.expectEqualStrings("◆ Hanu", try rowText(a, w, 10));
     try t.expect(mem.startsWith(u8, try rowText(a, w, 13), "╭─ Bash · 1 running · "));
     try t.expectEqual(pal.gold, w.readCell(2, 14).?.style.fg);
     try t.expectEqualStrings("2", w.readCell(4, 15).?.char.grapheme);
     try t.expectEqualStrings("6", w.readCell(4, 19).?.char.grapheme);
-    try t.expectEqualStrings("╯", w.readCell(131, 20).?.char.grapheme);
+    try t.expectEqualStrings("╯", w.readCell(w.width - 1, 20).?.char.grapheme);
     for (1..33) |cols| {
         const narrow = theme.strip(w, 0, @intCast(cols));
         pal.canvas(narrow);
@@ -1153,7 +1248,7 @@ test "scroll and toggle target a single call within a compact Bash group" {
     ui.end();
     try ui.transcript(a, w, 0, "", "");
     try t.expect(ui.anchor == null);
-    try t.expect(mem.endsWith(u8, try rowText(a, w, 3), "^P log ╯"));
+    try expectBashBorder(w, 3);
 }
 
 test "restore marks incomplete answers even when only reasoning survived" {
@@ -1222,6 +1317,8 @@ test "switching palettes repaints the canvas and cached Markdown without a resiz
         try t.expectEqual(pal.rose, win.readCell(7, 3).?.style.fg);
         try t.expectEqual(pal.diff_add_bg, win.readCell(4, 5).?.style.bg);
         try t.expectEqual(pal.diff_del_bg, win.readCell(4, 6).?.style.bg);
+        try t.expectEqual(pal.highlight_med, win.readCell(2, 4).?.style.fg);
+        try t.expectEqual(v.Color.default, win.readCell(2, 4).?.style.bg);
         try t.expectEqual(v.Color.default, win.readCell(0, 0).?.style.bg);
         try t.expectEqual(v.Color.default, win.readCell(0, 13).?.style.bg);
         try t.expectEqual(v.Color.default, win.readCell(0, 15).?.style.bg);

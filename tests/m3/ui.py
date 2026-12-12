@@ -57,8 +57,11 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             send('BASECARD');status('done');m1,c1,h1=lab.snapshot(sd,'base');assert m1['cwd']==str(project/'known') and m1['context_edits']==1 and m1['usage']['turn']==2
             log=next((sd/'artifacts').glob('*.log'));assert log.stat().st_size>49152
             keys('ctrl+p');assert 'artifacts/' in find('PAGER-BEGIN');keys('end');find('PAGER-END');keys('home');find('PAGER-BEGIN')
-            keys(*(['pagedown']*12));mid=screen();assert 'PAGER-BEGIN' not in mid and 'PAGER-END' not in mid and 'row-' in mid;keys('pageup');keys('q');txt=find('^P log');assert 'Bash log pager' not in txt and '^O expand' in txt and 'Ctrl+P pager' not in next(line for line in txt.splitlines() if '$ cd known' in line)
-            assert '╭─ Bash ─' in txt and txt.count('^O expand · ^P log')==1 and 'PAGER-END' not in txt
+            keys(*(['pagedown']*12));mid=screen();assert 'PAGER-BEGIN' not in mid and 'PAGER-END' not in mid and 'row-' in mid;keys('pageup');keys('q');txt=find('^P log');assert 'Bash log pager' not in txt and '^O bash · ^P log' in txt and 'Ctrl+P pager' not in next(line for line in txt.splitlines() if '$ cd known' in line)
+            assert '╭─ Bash ─' in txt and '^O expand' not in txt and '^O · ^P' not in txt and 'PAGER-END' not in txt
+            border=next(line.rstrip() for line in txt.splitlines() if line.strip().startswith('╰'))
+            width=len(next(line for line in txt.splitlines() if set(line)=={'─'}))
+            assert border=='  ╰'+'─'*(width-6)+'╯',border
             keys('ctrl+o');find('PAGER-END');keys('ctrl+o');assert 'PAGER-END' not in find('╭─ Bash ─')
             send('/context');txt=find('Context ·');assert '8 MiB' in txt and '1 opaque blobs' in txt and '1 context edits' in txt and 'env_delta' in txt and 'summary before card' in txt;keys('end');keys('home');keys('esc');find('BASE-ANSWER')
             size=journal.stat().st_size;send('/image pair.png');assert '▀▀' in find('pair.png · 2×2')
@@ -81,7 +84,8 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             assert replay['input'][0]=={'role':'assistant','content':'[context note]\nsummary before card'}
             # An earlier, restored exit=0 call must still open its full archive, not its preview or the latest inline result.
             keys('ctrl+p');txt=find('Bash calls · logs');assert '2/2' in txt and '#1 OK $cd known' in txt and '#2 OK $printf' in txt and '[log]' in txt
-            keys('up','enter');txt=find('PAGER-BEGIN');assert 'artifacts/' in txt and 'b calls' in txt
+            # hc can sample a partial repaint. Wait for the new footer, then check the archive in the same frame.
+            keys('up','enter');txt=find('b calls');assert 'artifacts/' in txt and 'PAGER-BEGIN' in txt
             keys(*(['pagedown']*12));mid=screen();assert 'row-' in mid and 'PAGER-BEGIN' not in mid and 'bytes omitted' not in mid
             keys('b');assert '1/2' in find('Bash calls · logs');keys('esc');find('CHECKED')
             send('/logs');assert '2/2' in find('Bash calls · logs');keys('enter');find('inline output');keys('q');find('CHECKED')

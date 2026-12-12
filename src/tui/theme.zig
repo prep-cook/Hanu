@@ -121,7 +121,7 @@ const palettes = std.enums.EnumArray(Name, Palette).init(.{
     .dawn = .{
         .surface = rgb(0xfffaf3),
         .overlay = rgb(0xf2e9e1),
-        .highlight_med = rgb(0xdfdad9),
+        .highlight_med = rgb(0xb8b1b8),
         .muted = rgb(0x9893a5),
         .subtle = rgb(0x797593),
         .text = rgb(0x575279),
@@ -150,8 +150,9 @@ pub fn strip(w: v.Window, x: u16, cols: u16) v.Window {
 
 test "Rosé Pine styles keep default backgrounds transparent while supplying foregrounds" {
     const t = std.testing;
-    for ([_]Name{ .main, .moon, .dawn }, [_]u24{ 0xe0def4, 0xe0def4, 0x575279 }) |name, fg| {
+    for ([_]Name{ .main, .moon, .dawn }, [_]u24{ 0xe0def4, 0xe0def4, 0x575279 }, [_]u24{ 0x403d52, 0x44415a, 0xb8b1b8 }) |name, fg, border| {
         const pal = palette(name);
+        try t.expectEqual(rgb(border), pal.highlight_med);
         try t.expectEqual(v.Color.default, pal.style(.{ .fg = pal.iris }).bg);
         try t.expectEqual(rgb(fg), pal.style(.{ .bg = pal.surface }).fg);
     }

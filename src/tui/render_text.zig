@@ -11,7 +11,7 @@ const media = @import("media.zig");
 const theme = @import("theme.zig");
 pub const Row = struct { start: usize, end: usize, first: u32 = 0, count: u32 = 0 };
 const State = enum { normal, esc, esc_intermediate, csi, osc, string, osc_esc, string_esc };
-const Mode = enum { raw, markdown };
+const Mode = enum { raw, prose, markdown };
 mode: Mode = .raw,
 preview: bool = false,
 media_cache: media.Cache = .{},
@@ -223,12 +223,22 @@ pub fn layout(d: *Doc, a: A, cols: u16) !void {
     d.width = width;
     d.laid = d.text.items.len;
 }
+// Tabs are already expanded by the decoder. Keep non-breaking spaces in words.
+pub fn isSpace(glyph: []const u8) bool {
+    if (glyph.len == 1) return glyph[0] == ' ';
+    if (glyph.len != 3 or glyph[0] < 0xe0) return false;
+    return switch (std.unicode.utf8Decode(glyph) catch return false) {
+        0x1680, 0x2000...0x2006, 0x2008...0x200a, 0x205f, 0x3000 => true,
+        else => false,
+    };
+}
 fn wrap(d: *Doc, a: A, width: u16) !void {
     var start: usize = 0;
     if (d.width == width and d.rows.items.len != 0) {
         start = d.rows.pop().?.start;
     } else d.rows.clearRetainingCapacity();
-    var col: u16 = 0;
+    var col: usize = 0;
+    var gap: ?struct { end: usize, next: usize, after: usize } = null;
     const s = d.text.items;
     const suffix = s[start..];
     const origin = start;
@@ -237,20 +247,35 @@ fn wrap(d: *Doc, a: A, width: u16) !void {
         const at = origin + g.start;
         const glyph = g.bytes(suffix);
         if (std.mem.eql(u8, glyph, "\n")) {
-            try d.rows.append(a, .{ .start = start, .end = at });
+            try d.rows.append(a, .{ .start = start, .end = if (col > width) gap.?.end else at });
             start = at + 1;
             col = 0;
+            gap = null;
             continue;
         }
         const cells = @min(width, v.gwidth.gwidth(glyph, .unicode));
-        if (col != 0 and cells > width - col) {
-            try d.rows.append(a, .{ .start = start, .end = at });
-            start = at;
-            col = 0;
+        if (d.mode == .prose and col != 0 and isSpace(glyph)) {
+            // Defer the decision until the next word; a whole run is one break.
+            col += cells;
+            const end = if (gap != null and gap.?.next == at) gap.?.end else at;
+            gap = .{ .end = end, .next = at + glyph.len, .after = col };
+            continue;
+        }
+        if (col + cells > width) {
+            if (gap) |br| {
+                try d.rows.append(a, .{ .start = start, .end = br.end });
+                start = br.next;
+                col -= br.after;
+                gap = null;
+            } else {
+                try d.rows.append(a, .{ .start = start, .end = at });
+                start = at;
+                col = 0;
+            }
         }
         col += cells;
     }
-    try d.rows.append(a, .{ .start = start, .end = s.len });
+    try d.rows.append(a, .{ .start = start, .end = if (col > width) gap.?.end else s.len });
 }
 pub fn paint(d: *const Doc, pal: *const theme.Palette, w: v.Window, y: u16, row: Row, st: v.Style) void {
     const s = d.text.items;
@@ -314,6 +339,42 @@ test "incremental split SGR and control strings do not escape into CJK or diff r
     try t.expectEqualStrings("@@ ", d.text.items[d.rows.items[2].start..d.rows.items[2].end]);
     try t.expectEqual(@as(usize, 0), d.parts.items.len);
 }
+test "prose skips wrap spaces without losing graphemes, raw output stays literal" {
+    const t = std.testing;
+    const a = t.allocator;
+    var d: Doc = .{ .mode = .prose };
+    defer d.deinit(a);
+    const input = "alpha   change\nexactly\twide\n/abcdefghij\n一二三四👩‍🚀é\nabc　word";
+    for (input) |byte| {
+        try d.append(a, &.{byte});
+        try d.layout(a, 7);
+    }
+    const expected = [_][]const u8{ "alpha", "change", "exactly", "wide", "/abcdef", "ghij", "一二三", "四👩‍🚀é", "abc", "word" };
+    try t.expectEqual(expected.len, d.rows.items.len);
+    for (d.rows.items, expected) |row, text| try t.expectEqualStrings(text, d.text.items[row.start..row.end]);
+    for ([_]Mode{ .prose, .markdown }) |mode| {
+        d.mode = mode;
+        try d.replace(a, "一二三四👩‍🚀é/abcdefghij");
+        for (2..9) |width| {
+            try d.layout(a, @intCast(width));
+            var off: usize = 0;
+            for (d.rows.items) |row| {
+                const text = if (mode == .prose) d.text.items[row.start..row.end] else d.parts.items[row.first].text;
+                try t.expectEqual(off, row.start);
+                try t.expect(std.unicode.utf8ValidateSlice(text));
+                try t.expect(theme.width(text) <= width);
+                off += text.len;
+            }
+            try t.expectEqual(d.text.items.len, off);
+        }
+    }
+    d.mode = .raw;
+    try d.replace(a, "alpha change");
+    try d.layout(a, 7);
+    try t.expectEqualStrings("alpha c", d.text.items[0..d.rows.items[0].end]);
+    try t.expectEqualStrings("hange", d.text.items[d.rows.items[1].start..]);
+}
+
 test "fuzz render_text: split VT strings, Markdown, unified diff and Unicode wraps" {
     try std.testing.fuzz({}, fuzz, .{});
 }
@@ -326,7 +387,7 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
     const s = try std.mem.concat(a, u8, &.{ "## 界\n```diff\n+\x1b[32m", raw, "\x1b\\\n-👩‍🚀\n@@\n```" });
     defer a.free(s);
     const width = smith.valueRangeAtMost(u8, 1, 26);
-    for ([_]Mode{ .raw, .markdown }) |mode| {
+    for ([_]Mode{ .raw, .prose, .markdown }) |mode| {
         var d: Doc = .{ .mode = mode };
         defer d.deinit(a);
         var other: Doc = .{ .mode = mode };
