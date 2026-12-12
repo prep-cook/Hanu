@@ -171,10 +171,10 @@ fn complete(s: *App) !void {
     const prefix = s.editor.bytes.items;
     if (!std.mem.startsWith(u8, prefix, "/")) return;
     const commands = [_][]const u8{
-        "/retry status", "/retry on", "/retry off",  "/clear",      "/help",       "/skill ",
-        "/rewind",       "/branch ",  "/context",    "/segment",    "/pager",      "/image ",
-        "/theme",        "/theme ",   "/theme main", "/theme moon", "/theme dawn", "/logs",
-        "/ack-effects",
+        "/retry status", "/retry on",    "/retry off",  "/clear",      "/help",       "/skill ",
+        "/rewind",       "/branch ",     "/context",    "/segment",    "/pager",      "/image ",
+        "/theme",        "/theme ",      "/theme main", "/theme moon", "/theme dawn", "/theme linen",
+        "/logs",         "/ack-effects",
     };
     for (commands) |name| if (std.mem.startsWith(u8, name, prefix) and name.len > prefix.len) {
         try s.editor.set(s.a, name);
@@ -199,7 +199,7 @@ fn skillPrompt(a: A, skills: []const []const u8, line: []const u8) !?[]const u8 
     for (skills) |skill| if (std.mem.eql(u8, std.mem.sliceTo(skill, ' '), name)) return try a.print("Use skill {s}", .{skill});
     return null;
 }
-const theme_usage = "/theme [main|moon|dawn]";
+const theme_usage = "/theme [main|moon|dawn|linen]";
 fn themeArg(line: []const u8) ?[]const u8 {
     const rest = std.mem.cutPrefix(u8, line, "/theme") orelse return null;
     if (rest.len > 0 and !std.ascii.isWhitespace(rest[0])) return null;
@@ -678,7 +678,9 @@ test "theme completion, selection and cycling stay local even with a busy worker
     defer s.editor.deinit(s.a);
     const head = engine.session.meta.head;
     try t.expectEqual(.main, s.view.theme_name);
-    for ([_][]const u8{ "/th", "/theme ma", "/theme mo", "/theme da" }, [_][]const u8{ "/theme", "/theme main", "/theme moon", "/theme dawn" }) |prefix, completed| {
+    const prefixes = [_][]const u8{ "/th", "/theme ma", "/theme mo", "/theme da", "/theme li" };
+    const completions = [_][]const u8{ "/theme", "/theme main", "/theme moon", "/theme dawn", "/theme linen" };
+    for (prefixes, completions) |prefix, completed| {
         try s.editor.set(s.a, prefix);
         try s.decoder.feed(&s, "\t");
         try t.expectEqualStrings(completed, s.editor.bytes.items);
@@ -687,28 +689,28 @@ test "theme completion, selection and cycling stay local even with a busy worker
     s.repaint = false;
     try s.decoder.feed(&s, "\r");
     try t.expect(s.repaint and s.worker == null);
-    try t.expectEqual(.dawn, s.view.theme_name);
-    try t.expectEqualStrings("theme: rose-pine dawn", s.view.hint.items);
+    try t.expectEqual(.linen, s.view.theme_name);
+    try t.expectEqualStrings("theme: rose-pine linen", s.view.hint.items);
     s.view.status = .done;
     try s.decoder.feed(&s, "/theme moon\r");
     try t.expectEqual(.moon, s.view.theme_name);
     try t.expectEqualStrings("theme: rose-pine moon", s.view.hint.items);
     s.worker = .{ .any_future = null, .result = {} };
     s.view.status = .working;
-    for ([_]theme.Name{ .dawn, .main, .moon }) |name| {
+    for ([_]theme.Name{ .dawn, .linen, .main, .moon }) |name| {
         try s.decoder.feed(&s, "/theme\r");
         try t.expectEqual(name, s.view.theme_name);
         try t.expectEqual(0, s.editor.bytes.items.len);
         try t.expectEqual(0, s.editor.cursor);
     }
-    for ([_][]const u8{ "/theme bad", "/theme main dawn", "/theme dawn\nmore" }) |draft| {
+    for ([_][]const u8{ "/theme bad", "/theme Linen", "/theme 3", "/theme main dawn", "/theme dawn\nmore" }) |draft| {
         try s.editor.set(s.a, draft);
         s.editor.cursor = 8;
         try s.decoder.feed(&s, "\r");
         try t.expectEqual(.moon, s.view.theme_name);
         try t.expectEqualStrings(draft, s.editor.bytes.items);
         try t.expectEqual(8, s.editor.cursor);
-        try t.expectEqualStrings("Usage: /theme [main|moon|dawn]", s.view.hint.items);
+        try t.expectEqualStrings("Usage: /theme [main|moon|dawn|linen]", s.view.hint.items);
     }
     try s.editor.set(s.a, "/theme main");
     try s.decoder.feed(&s, "\r");

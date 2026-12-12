@@ -18,7 +18,7 @@ const usage =
     \\         --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
     \\         --reasoning-effort LEVEL  --store | --no-store  --ws-soft-ttl-s S  --ws-idle-ttl-s S
     \\         --extra-headers JSON. While busy, input lines steer; /retry on|off|status; Esc/Ctrl-C cancels.
-    \\         TUI: --theme main|moon|dawn (default main); /theme [main|moon|dawn] selects or cycles.
+    \\         TUI: --theme main|moon|dawn|linen (default main); /theme [main|moon|dawn|linen] selects or cycles.
     \\         Local controls: /rewind ID, /branch NAME [ID], /segment, /clear (also with -p).
     \\         Navigation does not revert workspace files or Git.
     \\         /ack-effects unlocks a resumed session after you check pending effects; no automatic rerun.

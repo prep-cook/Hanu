@@ -1391,12 +1391,17 @@ test "Bash siblings share one full-width surface and clean lower border, with di
     try ui.update(.{ .tool_preview = .{ .id = "d", .text = "1\n2\n3\n4\n5\n6\n", .total = 12 } });
     try vx.resize(a, tty.writer(), .{ .rows = 21, .cols = 186, .x_pixel = 0, .y_pixel = 0 });
     const w = vx.window();
-    for ([_]theme.Name{ .main, .moon, .dawn }) |name| {
+    for (std.enums.values(theme.Name)) |name| {
         ui.theme_name = name;
-        ui.palette().canvas(w);
+        const colors = ui.palette();
+        colors.canvas(w);
         try ui.transcript(a, w, ui.now(), "", "");
+        try t.expectEqual(colors.highlight_med, w.readCell(0, 2).?.style.fg);
+        try t.expectEqual(colors.love, w.readCell(2, 6).?.style.fg);
+        try t.expectEqual(colors.love, w.readCell(2, 7).?.style.fg);
+        try t.expectEqual(colors.gold, w.readCell(2, 14).?.style.fg);
         for ([_]u16{ 2, 8, 13, 20 }) |y| {
-            for (0..w.width) |x| try t.expectEqual(ui.palette().surface, w.readCell(@intCast(x), y).?.style.bg);
+            for (0..w.width) |x| try t.expectEqual(colors.surface, w.readCell(@intCast(x), y).?.style.bg);
         }
     }
     const pal = ui.palette();
@@ -1424,13 +1429,10 @@ test "Bash siblings share one full-width surface and clean lower border, with di
     const exit = mem.find(u8, failed, "exit=1") orelse return error.MissingExit;
     const code = w.readCell(theme.width(failed[0..exit]), 6).?.style;
     try t.expect(code.bold and v.Color.eql(code.fg, pal.love));
-    try t.expectEqual(pal.love, w.readCell(2, 6).?.style.fg);
-    try t.expectEqual(pal.love, w.readCell(2, 7).?.style.fg);
     try expectBashBorder(w, 8);
     try t.expectEqualStrings("", try rowText(a, w, 9));
     try t.expectEqualStrings("◆ Hanu", try rowText(a, w, 10));
     try t.expect(mem.startsWith(u8, try rowText(a, w, 13), "╭─ Bash · 1 running · "));
-    try t.expectEqual(pal.gold, w.readCell(2, 14).?.style.fg);
     try t.expectEqualStrings("2", w.readCell(4, 15).?.char.grapheme);
     try t.expectEqualStrings("6", w.readCell(4, 19).?.char.grapheme);
     try t.expectEqualStrings("╯", w.readCell(w.width - 1, 20).?.char.grapheme);
@@ -1615,6 +1617,7 @@ test "switching palettes repaints the canvas and cached Markdown without a resiz
         .{ .main, .{ 0xe0, 0xde, 0xf4 } },
         .{ .moon, .{ 0xe0, 0xde, 0xf4 } },
         .{ .dawn, .{ 0x57, 0x52, 0x79 } },
+        .{ .linen, .{ 0x47, 0x41, 0x5d } },
     };
     for (cases) |case| {
         const name, const fg = case;
@@ -1629,6 +1632,8 @@ test "switching palettes repaints the canvas and cached Markdown without a resiz
         }
         try t.expectEqual(pal.overlay, win.readCell(5, 1).?.style.bg);
         try t.expectEqual(pal.rose, win.readCell(5, 1).?.style.fg);
+        try t.expectEqual(pal.sage, win.readCell(2, 3).?.style.fg);
+        try t.expectEqual(pal.love, win.readCell(2, 4).?.style.fg);
         try t.expectEqual(pal.diff_add_bg, win.readCell(2, 3).?.style.bg);
         try t.expectEqual(pal.diff_del_bg, win.readCell(2, 4).?.style.bg);
         try t.expectEqual(pal.highlight_med, win.readCell(0, 2).?.style.fg);

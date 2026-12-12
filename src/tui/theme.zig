@@ -6,12 +6,14 @@ pub const Name = enum {
     main,
     moon,
     dawn,
+    linen,
 
     pub fn next(name: Name) Name {
         return switch (name) {
             .main => .moon,
             .moon => .dawn,
-            .dawn => .main,
+            .dawn => .linen,
+            .linen => .main,
         };
     }
 };
@@ -135,6 +137,23 @@ const palettes = std.enums.EnumArray(Name, Palette).init(.{
         .diff_add_bg = rgb(0xe6f0ea),
         .diff_del_bg = rgb(0xf6e4e7),
     },
+    .linen = .{
+        .surface = rgb(0xece1da),
+        .overlay = rgb(0xded0cc),
+        .highlight_med = rgb(0x81707b),
+        .muted = rgb(0x605769),
+        .subtle = rgb(0x574e69),
+        .text = rgb(0x47415d),
+        .love = rgb(0x933850),
+        .gold = rgb(0x79501d),
+        .rose = rgb(0x86494c),
+        .pine = rgb(0x225674),
+        .foam = rgb(0x326062),
+        .iris = rgb(0x654b80),
+        .sage = rgb(0x386150),
+        .diff_add_bg = rgb(0xd9e8dc),
+        .diff_del_bg = rgb(0xf2dce0),
+    },
 });
 
 /// Width of sanitized text. Unlike gwidth on a whole log line, cannot overflow u16.
@@ -150,7 +169,7 @@ pub fn strip(w: v.Window, x: u16, cols: u16) v.Window {
 
 test "Rosé Pine styles keep default backgrounds transparent while supplying foregrounds" {
     const t = std.testing;
-    for ([_]Name{ .main, .moon, .dawn }, [_]u24{ 0xe0def4, 0xe0def4, 0x575279 }, [_]u24{ 0x403d52, 0x44415a, 0xb8b1b8 }) |name, fg, border| {
+    for (std.enums.values(Name), [_]u24{ 0xe0def4, 0xe0def4, 0x575279, 0x47415d }, [_]u24{ 0x403d52, 0x44415a, 0xb8b1b8, 0x81707b }) |name, fg, border| {
         const pal = palette(name);
         try t.expectEqual(rgb(border), pal.highlight_med);
         try t.expectEqual(v.Color.default, pal.style(.{ .fg = pal.iris }).bg);

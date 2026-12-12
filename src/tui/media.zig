@@ -340,24 +340,30 @@ test "local PNG, transparent pixels, cached half-block and Kitty placement lifet
     for (0..2) |_| card.paint(pal, &g, vx.window(), 1, 1);
     try test_.expectEqual(card.native.?.id, vx.window().readCell(x, 1).?.image.?.img_id);
     try test_.expectEqual(@as(u32, 2), vx.next_img_id);
-    const dawn = t.palette(.dawn);
-    card.paint(dawn, null, vx.window(), 1, 1);
-    const light = vx.window().readCell(x, 1).?;
-    try test_.expectEqual(RGB{ 241, 37, 59 }, light.style.fg.rgb);
-    try test_.expectEqual(RGB{ 0xff, 0xfa, 0xf3 }, light.style.bg.rgb);
-    for (0..2) |_| card.paint(dawn, &g, vx.window(), 1, 1);
-    try test_.expectEqual(@as(u32, 3), vx.next_img_id);
-    try test_.expectEqual(@as(u32, 2), vx.window().readCell(x, 1).?.image.?.img_id);
-    try test_.expectEqual(dawn.surface, vx.window().readCell(x, 1).?.style.bg);
-    const expected = [_]RGB{ .{ 241, 37, 59 }, .{ 241, 37, 59 }, dawn.surface.rgb, dawn.surface.rgb };
-    var encoded: [16]u8 = undefined;
-    const payload = std.base64.standard.Encoder.encode(&encoded, mem.asBytes(&expected));
-    try test_.expect(mem.find(u8, tty.tty_writer.written(), payload) != null);
+    for ([_]t.Name{ .dawn, .linen }, [_]RGB{ .{ 0xff, 0xfa, 0xf3 }, .{ 236, 225, 218 } }, 2..) |name, surface, id| {
+        const light = t.palette(name);
+        card.paint(light, null, vx.window(), 1, 1);
+        const half = vx.window().readCell(x, 1).?;
+        try test_.expectEqualStrings("▀", half.char.grapheme);
+        try test_.expectEqual(RGB{ 241, 37, 59 }, half.style.fg.rgb);
+        try test_.expectEqual(surface, half.style.bg.rgb);
+        for (0..2) |_| card.paint(light, &g, vx.window(), 1, 1);
+        const placed = vx.window().readCell(x, 1).?;
+        try test_.expectEqual(id + 1, vx.next_img_id);
+        try test_.expectEqual(id, placed.image.?.img_id);
+        try test_.expectEqual(surface, placed.style.bg.rgb);
+        const expected = [_]RGB{ .{ 241, 37, 59 }, .{ 241, 37, 59 }, surface, surface };
+        var encoded: [16]u8 = undefined;
+        const payload = std.base64.standard.Encoder.encode(&encoded, mem.asBytes(&expected));
+        try test_.expect(mem.find(u8, tty.tty_writer.written(), payload) != null);
+    }
     try test_.expect(mem.find(u8, tty.tty_writer.written(), "a=d,d=I,i=1;") != null);
+    try test_.expect(mem.find(u8, tty.tty_writer.written(), "a=d,d=I,i=2;") != null);
+    try test_.expect(mem.find(u8, tty.tty_writer.written(), "a=d,d=I,i=3;") == null);
     cache.deinit(a);
     try test_.expect(g.retired != null);
     g.drain(a);
-    try test_.expect(mem.find(u8, tty.tty_writer.written(), "a=d,d=I,i=2;") != null);
+    try test_.expect(mem.find(u8, tty.tty_writer.written(), "a=d,d=I,i=3;") != null);
 }
 
 test "bounded aspect, local URI only, missing, oversized and undecodable image cards" {

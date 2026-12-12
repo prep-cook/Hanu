@@ -67,25 +67,35 @@ test "theme: main by default, then user, project, HANU_THEME and CLI; names only
     try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
     try t.expectEqual(.main, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
     try tmp.dir.createDirPath(t.io, ".config/hanu");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"theme\":\"moon\"}" });
+    const user = ".config/hanu/config.json";
+    const linen = "{\"theme\":\"linen\"}";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = user, .data = linen });
+    try t.expectEqual(.linen, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = user, .data = "{\"theme\":\"moon\"}" });
     try tmp.dir.createDirPath(t.io, ".hanu");
     const path = ".hanu/config.json";
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{}" });
     try t.expectEqual(.moon, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = linen });
+    try t.expectEqual(.linen, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{\"theme\":\"dawn\"}" });
     try t.expectEqual(.dawn, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
-    try env.put("HANU_THEME", "main");
-    try t.expectEqual(.main, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
-    for ([_]config.Theme{ .dawn, .moon, .main }) |name| {
+    try env.put("HANU_THEME", "linen");
+    try t.expectEqual(.linen, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
+    for (std.enums.values(config.Theme)) |name| {
         const cfg = try config.load(a, t.io, tmp.dir, &env, &.{ "--theme", @tagName(name) });
         try t.expectEqual(name, cfg.settings.theme);
         try env.put("HANU_THEME", @tagName(name));
+        try t.expectEqual(name, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
     }
-    try t.expectError(error.InvalidTheme, config.load(a, t.io, tmp.dir, &env, &.{ "--theme", "neon" }));
-    try env.put("HANU_THEME", "Dawn");
-    try t.expectError(error.InvalidTheme, config.load(a, t.io, tmp.dir, &env, &.{}));
+    for ([_][]const u8{ "neon", "Dawn", "Linen", "3" }) |bad| {
+        try t.expectError(error.InvalidTheme, config.load(a, t.io, tmp.dir, &env, &.{ "--theme", bad }));
+        try env.put("HANU_THEME", bad);
+        try t.expectError(error.InvalidTheme, config.load(a, t.io, tmp.dir, &env, &.{}));
+        _ = env.swapRemove("HANU_THEME");
+    }
     try env.put("HANU_THEME", "moon");
-    for ([_][]const u8{ "\"neon\"", "\"0\"", "1", "false" }) |bad| {
+    for ([_][]const u8{ "\"neon\"", "\"Linen\"", "\"0\"", "\"3\"", "1", "3", "false" }) |bad| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = try a.print("{{\"theme\":{s}}}", .{bad}) });
         try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{}));
     }

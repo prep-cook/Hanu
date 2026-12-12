@@ -396,8 +396,8 @@ test "rewind picker moves the foam selector and overlay highlight on real vaxis 
     try vx.resize(a, tty.writer(), .{ .rows = 8, .cols = 50, .x_pixel = 0, .y_pixel = 0 });
     var o: O = .{ .a = a, .kind = .tree };
     try o.entries.appendSlice(a, &.{ .{ .id = .root, .label = "root" }, .{ .id = @fromBackingInt(1), .label = "leaf" } });
-    const pal = theme.palette(.main);
-    for (0..2) |selected| {
+    for (0..2) |selected| for (std.enums.values(theme.Name)) |name| {
+        const pal = theme.palette(name);
         o.selected = selected;
         try o.render(a, vx.window(), pal);
         var found: usize = 0;
@@ -407,14 +407,15 @@ test "rewind picker moves the foam selector and overlay highlight on real vaxis 
             if (!std.mem.eql(u8, cell.char.grapheme, "r") and !std.mem.eql(u8, cell.char.grapheme, "l")) continue;
             const active = selected == @intFromBool(cell.char.grapheme[0] == 'l');
             try t.expect(!cell.style.reverse);
-            try t.expectEqual(active, v.Color.eql(cell.style.bg, pal.overlay));
+            try t.expectEqual(if (active) pal.overlay else v.Color.default, cell.style.bg);
+            try t.expectEqual(if (active) pal.text else pal.subtle, cell.style.fg);
             const indicator = vx.window().readCell(0, row).?;
             try t.expectEqual(active, std.mem.eql(u8, indicator.char.grapheme, "▸"));
             if (active) try t.expectEqual(pal.foam, indicator.style.fg);
             found += 1;
         }
         try t.expectEqual(@as(usize, 2), found);
-    }
+    };
 }
 
 test "logs reuse the rewind selector, show live call states and navigate by page" {
@@ -587,7 +588,7 @@ test "pager repaints blank cells, raw text and SGR resets in the active palette"
     try o.info.replace(a, "inline output");
     try o.body.replace(a, "a\x1b[31mb\x1b[0mc");
     const win = vx.window();
-    for ([_]theme.Name{ .main, .moon, .dawn }) |name| {
+    for (std.enums.values(theme.Name)) |name| {
         const pal = theme.palette(name);
         try o.render(a, win, pal);
         try t.expectEqual(pal.overlay, win.readCell(0, 0).?.style.bg);

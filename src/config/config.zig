@@ -23,6 +23,7 @@ pub const Theme = enum {
     main,
     moon,
     dawn,
+    linen,
 
     fn parse(name: []const u8) !Theme {
         return std.meta.stringToEnum(Theme, name) orelse error.InvalidTheme;
