@@ -53,6 +53,9 @@ pub const Palette = struct {
     }
     /// Trusted or already sanitized single-line text only. Truncate at grapheme boundaries.
     pub fn write(pal: *const Palette, w: v.Window, y: u16, start: u16, s: []const u8, st: v.Style) u16 {
+        return pal.writeLinked(w, y, start, s, st, .{});
+    }
+    pub fn writeLinked(pal: *const Palette, w: v.Window, y: u16, start: u16, s: []const u8, st: v.Style, link: v.Cell.Hyperlink) u16 {
         const cell_style = pal.style(st);
         var x = start;
         var it = v.unicode.graphemeIterator(s);
@@ -66,12 +69,33 @@ pub const Palette = struct {
                 pal.fill(w, y, x, x + 1, "…", st);
                 return x + 1;
             }
-            w.writeCell(x, y, .{ .char = .{ .grapheme = glyph, .width = @intCast(n) }, .style = cell_style });
+            glyphCell(w, x, y, glyph, n, cell_style, link);
             x += n;
         }
         return x;
     }
 };
+
+/// Vaxis skips continuation cells when emitting a wide glyph. Keep both halves
+/// clickable via the same readCell lookup, even when the label isn't ASCII.
+pub fn glyphCell(w: v.Window, x: u16, y: u16, glyph: []const u8, n: u16, style: v.Style, link: v.Cell.Hyperlink) void {
+    w.writeCell(x, y, .{ .char = .{ .grapheme = glyph, .width = @intCast(n) }, .style = style, .link = link });
+    if (link.uri.len != 0) for (1..n) |i| w.writeCell(x + @as(u16, @intCast(i)), y, .{ .style = style, .link = link });
+}
+
+/// Vaxis forgets the active URI on a cursor reposition. Allow autowrap after
+/// a linked right edge so the next cell emits the OSC 8 transition/close.
+/// Both full-screen layouts reserve their bottom row for unlinked chrome.
+pub fn wrapLinks(win: v.Window) void {
+    if (win.width == 0 or win.height < 2) return;
+    for (1..win.height) |i| {
+        const y: u16 = @intCast(i);
+        if (win.readCell(win.width - 1, y - 1).?.link.uri.len == 0) continue;
+        var next = win.readCell(0, y).?;
+        next.wrapped = true;
+        win.writeCell(0, y, next);
+    }
+}
 
 fn rgb(hex: u24) v.Color {
     return .{ .rgb = .{ @truncate(hex >> 16), @truncate(hex >> 8), @truncate(hex) } };

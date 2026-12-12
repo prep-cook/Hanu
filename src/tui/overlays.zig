@@ -24,7 +24,7 @@ height: u16 = 0,
 entries: std.ArrayList(Entry) = .empty,
 // App holds the view mutex for all modal input and painting. Keep ordinals,
 // never pointers into the growing transcript or copies of unselected logs.
-log_view: ?*const View = null,
+view: ?*View = null,
 from_logs: bool = false,
 top: usize = 0,
 selected: usize = 0,
@@ -140,7 +140,7 @@ fn picker(o: *const O) bool {
 }
 fn entryCount(o: *const O) usize {
     if (o.kind == .tree) return o.entries.items.len;
-    return if (o.log_view) |ui| ui.calls.items.len else 0;
+    return if (o.view) |ui| ui.calls.items.len else 0;
 }
 fn backToLogs(o: *const O) bool {
     return o.kind == .pager and (o.from_logs or o.entryCount() > 1);
@@ -250,6 +250,8 @@ pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
     return .none;
 }
 pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
+    const links = if (o.view) |ui| ui.links() else null;
+    defer theme.wrapLinks(win);
     pal.canvas(win);
     win.hideCursor();
     if (win.width == 0 or win.height == 0) return;
@@ -283,7 +285,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     }
     for (o.info.rows.items[@min(header, o.top)..]) |row| {
         if (y >= footer) break;
-        o.info.paint(pal, win, y, row, .{ .fg = pal.subtle });
+        o.info.paint(pal, win, y, row, .{ .fg = pal.subtle }, links);
         y += 1;
     }
     if (o.picker()) {
@@ -298,19 +300,21 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
             const row = theme.strip(win, 2, win.width);
             const style: v.Style = .{ .fg = if (active) pal.text else pal.subtle, .bg = if (active) pal.selection_bg else .default };
             if (o.kind == .logs) {
-                try o.log_view.?.logRow(frame, row, y, i, style);
-            } else try Doc.label(frame, pal, row, y, o.entries.items[i].label, style);
+                try o.view.?.logRow(frame, row, y, i, style);
+            } else try Doc.label(frame, pal, row, y, o.entries.items[i].label, style, links);
             y += 1;
         }
     } else {
         for (o.body.rows.items[o.top -| header..]) |row| {
             if (y >= footer) break;
-            o.body.paint(pal, win, y, row, .{ .fg = pal.text });
+            o.body.paint(pal, win, y, row, .{ .fg = pal.text }, links);
             o.find.highlight(win, pal, y, o.body.text.items, row);
             y += 1;
         }
     }
-    const hint = if (o.picker())
+    const hint = if (o.view != null and o.view.?.link_hint.items.len != 0)
+        o.view.?.link_hint.items
+    else if (o.picker())
         " ↑/↓ · PgUp/PgDn · Enter selects · Esc/q closes"
     else if (try o.find.hint(frame)) |msg|
         msg
@@ -318,7 +322,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         " b calls · / find · n/N next/prev · PgUp/PgDn · Home/End · wheel · Esc/q closes"
     else
         " / find · n/N next/prev · PgUp/PgDn · Home/End · wheel · Esc/q closes";
-    try Doc.label(frame, pal, win, footer, hint, .{ .fg = pal.subtle });
+    _ = pal.write(win, footer, 0, try Doc.single(frame, hint), .{ .fg = pal.subtle });
 }
 
 test "fuzz overlay navigation, resize and bounded chunked pager" {
@@ -445,7 +449,7 @@ test "logs reuse the rewind selector, show live call states and navigate by page
             .archive = if (i == 0) "out.log" else null,
         } });
     }
-    var o: O = .{ .a = a, .kind = .logs, .log_view = &ui, .selected = 6 };
+    var o: O = .{ .a = a, .kind = .logs, .view = &ui, .selected = 6 };
     const pal = ui.palette();
     const w = vx.window();
     try o.render(a, w, pal);

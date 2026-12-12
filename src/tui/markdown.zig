@@ -34,14 +34,20 @@ pub const Part = struct {
     x: u16,
     text: []const u8 = "",
     style: Style = .{},
+    link: ?[]const u8 = null,
     repeat: u16 = 0,
     card: ?*media.Card = null,
 
-    pub fn paint(p: Part, pal: *const t.Palette, w: v.Window, y: u16, g: ?*media.Graphics) void {
+    pub fn paint(p: Part, pal: *const t.Palette, w: v.Window, y: u16, g: ?*media.Graphics, links: ?Doc.Links) void {
         if (p.card) |card| return card.paint(pal, g, w, y, p.x);
-        const style = p.style.resolve(pal);
+        var style = p.style.resolve(pal);
         if (p.repeat != 0) return pal.fill(w, y, p.x, p.x + p.repeat, p.text, style);
-        _ = pal.write(w, y, p.x, p.text, style);
+        const link: v.Cell.Hyperlink = if (links != null and p.link != null) links.?.get(p.link.?) else .{};
+        if (p.link != null and link.uri.len == 0) {
+            style.fg = pal.text;
+            style.ul_style = .off;
+        }
+        _ = pal.writeLinked(w, y, p.x, p.text, style, link);
     }
 };
 a: A,
@@ -71,11 +77,26 @@ fn picture(l: *Layout, start: usize, end: usize, alt: []const u8, path: []const 
     }
 }
 
-const Span = struct { text: []const u8, style: Style, image: ?[]const u8 = null };
+const Span = struct {
+    text: []const u8,
+    style: Style,
+    image: ?[]const u8 = null,
+    link: ?[]const u8 = null,
+
+    fn part(span: Span, x: u16, text: []const u8) Part {
+        return .{ .x = x, .text = text, .style = span.style, .link = span.link };
+    }
+    fn suffix(span: Span, at: usize) Span {
+        var tail = span;
+        tail.text = span.text[at..];
+        return tail;
+    }
+};
 const Inline = struct {
     rest: []const u8,
     base: Style,
     literal: bool = false,
+    prose: ?Span = null,
     fn match(it: *Inline, s: []const u8) ?struct { Span, usize } {
         var style = it.base;
         if (s[0] == '\\' and s.len > 1 and s[1] == '|') return .{ .{ .text = s[1..2], .style = style }, 2 };
@@ -105,12 +126,12 @@ const Inline = struct {
                 if (depth != 0) continue;
                 style.fg = .link;
                 style.ul_style = .single;
-                return .{ .{ .text = label, .style = style, .image = if (image) target[0..i] else null }, s.len - target.len + i + 1 };
+                return .{ .{ .text = label, .style = style, .image = if (image) target[0..i] else null, .link = if (image) null else target[0..i] }, s.len - target.len + i + 1 };
             }
         }
         return null;
     }
-    fn next(it: *Inline) ?Span {
+    fn markup(it: *Inline) ?Span {
         const s = it.rest;
         if (s.len == 0) return null;
         var i: usize = 0;
@@ -127,14 +148,36 @@ const Inline = struct {
         it.rest = "";
         return .{ .text = s, .style = it.base };
     }
+    fn next(it: *Inline) ?Span {
+        var span = it.prose orelse it.markup() orelse return null;
+        it.prose = null;
+        if (it.literal or span.style.fg == .code or span.image != null or span.link != null) return span;
+        var at: usize = 0;
+        while (mem.findAnyPos(u8, span.text, at, "hf")) |i| : (at = i + 1) {
+            const url = Doc.bareUrl(span.text[i..]) orelse continue;
+            if (i != 0) {
+                it.prose = span.suffix(i);
+                span.text = span.text[0..i];
+                break;
+            }
+            if (url.len < span.text.len) it.prose = span.suffix(url.len);
+            span.text = url;
+            span.link = url;
+            span.style.fg = .link;
+            span.style.ul_style = .single;
+            break;
+        }
+        return span;
+    }
 };
 
 /// One cursor per column; retain a partly consumed span across soft rows.
 const Flow = struct {
     tokens: Inline,
     pending: ?Span = null,
-    fn more(f: *const Flow) bool {
-        return f.pending != null or f.tokens.rest.len > 0;
+    fn rest(f: *const Flow) []const u8 {
+        if (f.pending orelse f.tokens.prose) |span| return span.text;
+        return f.tokens.rest;
     }
     // A word may cross inline style boundaries. Save both the source cursor
     // and the display-list cut so a soft break can put all of it on the next row.
@@ -145,7 +188,7 @@ const Flow = struct {
             var it = v.unicode.graphemeIterator(span.text);
             while (it.next()) |g| {
                 if (Doc.isSpace(g.bytes(span.text))) continue;
-                f.pending = .{ .text = span.text[g.start..], .style = span.style };
+                f.pending = span.suffix(g.start);
                 return;
             }
         }
@@ -166,8 +209,8 @@ const Flow = struct {
                     if (space and !spaced) gap = .{
                         .used = used,
                         .count = row.count,
-                        .prefix = .{ .x = x, .text = span.text[0..g.start], .style = span.style },
-                        .next = .{ .tokens = f.tokens, .pending = .{ .text = span.text[g.start..], .style = span.style } },
+                        .prefix = span.part(x, span.text[0..g.start]),
+                        .next = .{ .tokens = f.tokens, .pending = span.suffix(g.start) },
                     };
                     spaced = space;
                 }
@@ -181,20 +224,20 @@ const Flow = struct {
                         f.skipSpaces();
                         return br.used;
                     }
-                    try l.put(x, span.text[0..g.start], span.style);
+                    if (g.start != 0) try l.add(span.part(x, span.text[0..g.start]));
                     var tail = g.start;
                     if (used == 0) {
-                        try l.put(x, "…", span.style);
+                        try l.add(span.part(x, "…"));
                         tail += g.bytes(span.text).len;
                         used = width;
                     }
-                    if (tail < span.text.len) f.pending = .{ .text = span.text[tail..], .style = span.style };
+                    if (tail < span.text.len) f.pending = span.suffix(tail);
                     if (!f.tokens.literal and tail != g.start) f.skipSpaces();
                     return used;
                 }
                 used += n;
             }
-            try l.put(x, span.text, span.style);
+            if (span.text.len != 0) try l.add(span.part(x, span.text));
         }
         return used;
     }
@@ -219,8 +262,8 @@ fn wrap(l: *Layout, start: usize, end: usize, text: []const u8, line: Line) !voi
         if ((line.rail or off == start) and hang >= line.indent +| t.width(line.marker))
             try l.put(line.indent, line.marker, .{ .fg = line.accent, .bg = line.style.bg });
         _ = try flow.take(l, hang, l.width - hang);
-        if (!flow.more()) break;
-        const next = if (flow.pending) |span| span.text else flow.tokens.rest;
+        const next = flow.rest();
+        if (next.len == 0) break;
         off = @intFromPtr(next.ptr) - @intFromPtr(l.doc.text.items.ptr);
     }
 }
@@ -409,7 +452,7 @@ fn tableRow(l: *Layout, off: usize, line: []const u8, cols: []Column, pad: u16, 
                 .center => gap / 2,
             };
             for (l.doc.parts.items[first..]) |*part| part.x += shift;
-            more = more or cell.more();
+            more = more or cell.rest().len != 0;
             x += n;
             try l.put(x, "│", border_style);
             x += 1;
@@ -641,5 +684,42 @@ test "pipe tables: bytewise streaming, rendered grapheme widths, alignment and w
             }
             try test_.expectEqual(4, edges);
         }
+    }
+}
+
+test "a wrapped label or bare URL retains one borrowed target across word and grapheme breaks" {
+    const T = std.testing;
+    const a = T.allocator;
+    var d: Doc = .{ .mode = .markdown };
+    defer d.deinit(a);
+    const url = "https://a.test/b(c)[d]{e}";
+    const target = "./a b#L5";
+    try d.replace(a, "see [long link 界面](" ++ target ++ ") and **here (" ++ url ++ ")).,;:!?**\n" ++
+        "`https://inline` src/foo.zig:483\n```\nhttps://code\n```\n");
+    for ([_]u16{ 3, 6, 11, 80 }) |width| {
+        try d.layout(a, width);
+        var label: std.ArrayList(u8) = .empty;
+        defer label.deinit(a);
+        var bare: std.ArrayList(u8) = .empty;
+        defer bare.deinit(a);
+        for (d.parts.items) |part| {
+            const link = part.link orelse continue;
+            try T.expectEqual(.link, part.style.fg);
+            try T.expectEqual(.single, part.style.ul_style);
+            if (mem.eql(u8, link, target)) {
+                for (part.text) |b| if (b != ' ') try label.append(a, b);
+            } else {
+                try T.expectEqualStrings(url, link);
+                try T.expect(part.style.bold);
+                try bare.appendSlice(a, part.text);
+            }
+        }
+        try T.expectEqualStrings("longlink界面", label.items);
+        try T.expectEqualStrings(url, bare.items);
+    }
+    for ([_][]const u8{ " ", "\n", "\u{3000}", "\"", "<", ">", "\u{9c}", "\x9c", "\x1b" }) |sep| {
+        const raw = try a.print("http://h/x(a))]}}.{s}tail", .{sep});
+        defer a.free(raw);
+        try T.expectEqualStrings("http://h/x(a)", Doc.bareUrl(raw).?);
     }
 }

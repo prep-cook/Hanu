@@ -1,5 +1,6 @@
 //! One TTY owner: drain input and worker notifications, then paint one vaxis frame.
 const std = @import("std");
+const builtin = @import("builtin");
 const v = @import("vaxis");
 const rt = @import("hanu_runtime");
 const m = @import("hanu_model");
@@ -23,6 +24,7 @@ wake_fds: [2]posix.fd_t,
 editor: input.Editor = .{},
 decoder: input.Decoder = .{},
 worker: ?Io.Future(void) = null,
+openers: Io.Group = .init,
 finished: std.atomic.Value(bool) = .init(false),
 quitting: bool = false,
 repaint: bool = true,
@@ -55,10 +57,11 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
     defer s.view.mutex.unlock(s.io);
     switch (e) {
         .inspect => |kind| {
-            const next = switch (kind) {
+            var next = switch (kind) {
                 .tree => try Overlay.tree(s.a, s.engine),
                 .context => try Overlay.context(s.a, s.engine),
             };
+            next.view = &s.view;
             s.closeOverlay();
             s.overlay = next;
         },
@@ -118,6 +121,7 @@ fn endTurn(s: *App) !void {
     if (s.engine.steered != 0) try s.start(null);
 }
 fn stop(s: *App) void {
+    s.openers.cancel(s.io);
     if (s.worker) |*f| {
         s.engine.post(.cancel) catch {};
         f.await(s.io);
@@ -159,7 +163,7 @@ fn openLog(s: *App, mode: enum { smart, logs, pager }) !bool {
         return false;
     }
     if (mode == .logs or (mode == .smart and count > 1)) {
-        s.overlay = .{ .a = s.a, .kind = .logs, .log_view = &s.view, .selected = @min(selected, count - 1) };
+        s.overlay = .{ .a = s.a, .kind = .logs, .view = &s.view, .selected = @min(selected, count - 1) };
         return true;
     }
     const b = s.view.callAt(selected);
@@ -168,7 +172,7 @@ fn openLog(s: *App, mode: enum { smart, logs, pager }) !bool {
         return false;
     };
     next.selected = selected;
-    next.log_view = &s.view;
+    next.view = &s.view;
     next.from_logs = from_picker;
     s.overlay = next;
     return true;
@@ -283,7 +287,114 @@ fn submit(s: *App) !void {
     try s.editor.remember(s.a, line);
     s.editor.clear(s.a);
 }
+const desktop = switch (builtin.os.tag) {
+    .macos => .{ .opener = "open", .linux = false },
+    .linux => .{ .opener = "xdg-open", .linux = true },
+    else => @compileError("unsupported Hanu host"),
+};
+fn nonempty(env: *const std.process.Environ.Map, name: []const u8) bool {
+    const value = env.get(name) orelse return false;
+    return value.len != 0;
+}
+fn copyOnly(env: *const std.process.Environ.Map) bool {
+    return nonempty(env, "SSH_CONNECTION") or nonempty(env, "SSH_TTY") or
+        (desktop.linux and !nonempty(env, "DISPLAY") and !nonempty(env, "WAYLAND_DISPLAY"));
+}
+const LinkResult = enum { remote, unavailable, opened };
+fn linkResult(s: *App, uri: []const u8, result: LinkResult) !void {
+    s.view.mutex.lockUncancelable(s.io);
+    defer s.view.mutex.unlock(s.io);
+    const hint = &s.view.link_hint;
+    hint.clearRetainingCapacity();
+    if (result == .opened) return hint.print(s.a, "opened {s}", .{uri});
+    const record = try proto.clipboard(s.a, uri);
+    defer s.a.free(record);
+    try s.view.pending.appendSlice(s.a, record);
+    try hint.appendSlice(s.a, if (result == .remote) "copied link (remote/no display)" else "copied link (opener unavailable)");
+}
+fn spawnOpener(s: *App, uri: []const u8) !std.process.Child {
+    // Never search the (possibly tool-changed) cwd, or pass the provider key.
+    var paths = std.mem.splitScalar(u8, s.engine.base.get("PATH") orelse "", ':');
+    while (paths.next()) |dir| {
+        if (!Io.Dir.path.isAbsolute(dir)) continue;
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const exe = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, desktop.opener }) catch continue;
+        Io.Dir.accessAbsolute(s.io, exe, .{ .execute = true }) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => continue,
+        };
+        return std.process.spawn(s.io, .{
+            .argv = &.{ exe, uri },
+            .environ_map = s.engine.base,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        }) catch |err| {
+            // Zig 0.17 on Linux returns exec failure without the forked PID.
+            // Reap only this opener task's child, never a runtime worker's Bash.
+            if (desktop.linux) {
+                const linux = std.os.linux;
+                const nothread = 0x20000000; // __WNOTHREAD
+                var status: i32 = undefined;
+                while (linux.errno(linux.wait4(0, &status, nothread, null)) == .INTR) {}
+            }
+            return err;
+        };
+    }
+    return error.FileNotFound;
+}
+/// The URI is interned until after stop joins this group. Only the TTY owner
+/// writes the queued OSC. Neither PATH lookup nor waiting holds the view lock.
+fn launch(s: *App, uri: []const u8) void {
+    var child = s.spawnOpener(uri) catch {
+        s.linkResult(uri, .unavailable) catch return;
+        return s.wake();
+    };
+    s.linkResult(uri, .opened) catch {};
+    s.wake();
+    // Threaded.wait invalidates its handle even on cancellation. Retain the
+    // original for uncancelable cleanup if shutdown interrupted the wait.
+    var waiter = child;
+    _ = waiter.wait(s.io) catch {
+        posix.kill(child.id.?, .KILL) catch {};
+        child.kill(s.io);
+    };
+}
+fn mouseEvent(s: *App, mouse: input.Mouse) !void {
+    switch (mouse.kind) {
+        .release, .drag => return,
+        .wheel_up, .wheel_down => {
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            const by: i64 = if (mouse.kind == .wheel_up) -3 else 3;
+            if (s.overlay) |*o| {
+                o.scroll(by) catch |err| {
+                    s.closeOverlay();
+                    try s.view.note(@errorName(err));
+                };
+            } else s.view.scroll(by);
+        },
+        .move, .press => {
+            if (mouse.kind == .press and !(mouse.ctrl and mouse.button == .left)) return;
+            const uri = if (s.terminal.window().readCell(mouse.col, mouse.row)) |cell| cell.link.uri else "";
+            if (mouse.kind == .move) {
+                const shape: v.Mouse.Shape = if (uri.len != 0) .pointer else .default;
+                if (s.terminal.screen.mouse_shape == shape) return;
+                s.terminal.setMouseShape(shape);
+            } else {
+                if (!proto.isUrl(uri)) return;
+                if (copyOnly(s.engine.base)) {
+                    try s.linkResult(uri, .remote);
+                } else {
+                    s.openers.concurrent(s.io, launch, .{ s, uri }) catch try s.linkResult(uri, .unavailable);
+                }
+            }
+        },
+    }
+    s.repaint = true;
+}
 pub fn event(s: *App, e: input.Event) !void {
+    if (e == .mouse) return s.mouseEvent(e.mouse);
     // Placement ACKs are APCs too. Repainting in response to each one would
     // continuously resend placements and defeat the idle poll.
     if (e == .graphics and s.terminal.caps.kitty_graphics) return;
@@ -301,21 +412,12 @@ pub fn event(s: *App, e: input.Event) !void {
                 try s.terminal.enableDetectedFeatures(s.tty.writer());
             }
         },
-        .wheel => |dy| {
-            try s.view.mutex.lock(s.io);
-            defer s.view.mutex.unlock(s.io);
-            const by = @as(i64, dy) * 3;
-            if (s.overlay) |*o| {
-                o.scroll(by) catch |err| {
-                    s.closeOverlay();
-                    try s.view.note(@errorName(err));
-                };
-            } else s.view.scroll(by);
-        },
+        .mouse => unreachable,
         .key => |k| {
             const modal: ?Overlay.Action = blk: {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
+                s.view.link_hint.clearRetainingCapacity();
                 // Dismiss transient hints with the next input, without an idle timer.
                 if (s.view.status != .@"error" and s.view.status != .blocked) s.view.hint.clearRetainingCapacity();
                 const o = if (s.overlay) |*o| o else {
@@ -471,6 +573,7 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     vx.sgr = .legacy; // Semicolon truecolor works on terminals that ignore vaxis's colon form.
     defer {
         const reset_unicode = vx.caps.unicode == .unicode and !vx.caps.explicit_width;
+        if (vx.screen.mouse_shape != .default) tty.writer().print(v.ctlseqs.osc22_mouse_shape, .{"default"}) catch {};
         vx.deinit(gpa, tty.writer());
         if (reset_unicode) tty.writer().writeAll(v.ctlseqs.unicode_reset) catch {};
         tty.writer().writeAll(proto.clear) catch {};
@@ -948,4 +1051,87 @@ test "draw schedules a poll timeout only while working" {
         try app.view.update(.{ .status = state });
         try t.expectEqual(@as(i32, if (state == .working) View.frame_ms else -1), try app.draw(&frame));
     }
+}
+
+test "Ctrl-click reads stable painted links across view, overlay, frame reset and diff; motion is quiet" {
+    const t = std.testing;
+    const a = t.allocator;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try t.expectEqual(desktop.linux, copyOnly(&env));
+    try env.put("DISPLAY", ":1");
+    try env.put("SSH_CONNECTION", "");
+    try t.expect(!copyOnly(&env));
+    try env.put("SSH_CONNECTION", "remote");
+    try t.expect(copyOnly(&env));
+    var engine: rt = undefined;
+    engine.base = &env;
+    var app = testApp(&engine);
+    defer app.view.deinit();
+    defer app.stop();
+    var out = Io.Writer.Allocating.init(a);
+    defer out.deinit();
+    var vx = try v.init(t.io, a, &env, .{});
+    defer vx.deinit(a, &out.writer);
+    app.terminal = &vx;
+    try vx.enterAltScreen(&out.writer);
+    try vx.resize(a, &out.writer, .{ .rows = 12, .cols = 20, .x_pixel = 0, .y_pixel = 0 });
+    const w = vx.window();
+    var frame = std.heap.ArenaAllocator.init(a);
+    defer frame.deinit();
+    try app.view.update(.{ .cwd = "/tmp" });
+    app.view.pending.clearRetainingCapacity();
+    try app.view.update(.{ .answer = "[界](foo bar#L5) [no](javascript:alert(1))" });
+    const file = "file://local/tmp/foo%20bar#L5";
+    for (0..3) |_| {
+        try app.view.render(frame.allocator(), w, &.{});
+        try vx.render(&out.writer);
+        _ = frame.reset(.free_all);
+        try t.expectEqualStrings(file, w.readCell(1, 1).?.link.uri);
+        try t.expectEqualStrings("", w.readCell(3, 1).?.link.uri);
+        try t.expectEqualStrings("", w.readCell(19, 11).?.link.uri);
+    }
+    try t.expect(std.mem.find(u8, out.written(), "\x1b]8;id=hanu-1;" ++ file ++ "\x1b\\") != null);
+    app.repaint = false;
+    try app.decoder.feed(&app, "\x1b[<35;9;2M\x1b[<0;2;2M\x1b[<16;2;2m\x1b[<18;2;2M\x1b[<16;91;91M");
+    try t.expect(!app.repaint and app.view.pending.items.len == 0);
+    try app.decoder.feed(&app, "\x1b[<35;2;2M");
+    try t.expect(app.repaint and vx.screen.mouse_shape == .pointer);
+    app.repaint = false;
+    try app.decoder.feed(&app, "\x1b[<35;1;2M");
+    try t.expect(!app.repaint);
+    try app.decoder.feed(&app, "\x1b[<35;4;2M");
+    try t.expect(app.repaint and vx.screen.mouse_shape == .default);
+    app.view.clearHistory(); // no document left when a late click arrives
+    try app.decoder.feed(&app, "\x1b[<16;2;2M");
+    const record = try proto.clipboard(a, file);
+    defer a.free(record);
+    try t.expectEqualStrings(record, app.view.pending.items);
+    try t.expectEqualStrings("copied link (remote/no display)", app.view.link_hint.items);
+    app.view.pending.clearRetainingCapacity();
+    app.overlay = .{ .kind = .pager, .a = a, .view = &app.view };
+    const url = "https://example.test";
+    try app.overlay.?.body.replace(a, "http://a.test/\x1b[31mlong/wrapped\x1b[0m.\n\n\n\n\n\n\n" ++ url);
+    out.clearRetainingCapacity();
+    try app.overlay.?.render(frame.allocator(), w, app.view.palette());
+    try vx.render(&out.writer);
+    _ = frame.reset(.free_all);
+    const left = w.readCell(0, 2).?;
+    try t.expectEqualStrings("http://a.test/long/wrapped", left.link.uri);
+    try t.expectEqualStrings(left.link.params, w.readCell(1, 3).?.link.params);
+    try t.expectEqual(app.view.palette().link, left.style.fg);
+    try t.expectEqual(.single, left.style.ul_style);
+    try t.expectEqualStrings(url, w.readCell(19, 10).?.link.uri);
+    try t.expectEqualStrings("", w.readCell(19, 11).?.link.uri);
+    const last = std.mem.findLast(u8, out.written(), "\x1b]8;").?;
+    try t.expect(std.mem.startsWith(u8, out.written()[last..], v.ctlseqs.osc8_clear));
+    try app.decoder.feed(&app, "\x1b[<16;20;11M");
+    const copied = try proto.clipboard(a, url);
+    defer a.free(copied);
+    try t.expectEqualStrings(copied, app.view.pending.items);
+    app.closeOverlay();
+    try t.expectEqualStrings(url, w.readCell(19, 10).?.link.uri);
+    try app.view.render(frame.allocator(), w, &.{});
+    try vx.render(&out.writer);
+    try t.expectEqualStrings("", w.readCell(19, 10).?.link.uri);
 }

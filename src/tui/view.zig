@@ -144,6 +144,8 @@ const Anchor = struct { block: usize, byte: ?usize, subrow: usize = 0 };
 a: A,
 io: Io,
 host: []const u8,
+link_pool: Doc.LinkPool = .{},
+link_hint: Bytes = .empty,
 active: theme.Active = .{},
 home_dir: []const u8 = "",
 graphics: ?*media.Graphics = null,
@@ -180,6 +182,9 @@ began: i64 = 0,
 retry_at: i64 = 0,
 retry_n: u8 = 0,
 retry_max: u8 = 0,
+pub fn links(s: *View) Doc.Links {
+    return .{ .a = s.a, .pool = &s.link_pool, .host = s.host, .cwd = s.cwd.items };
+}
 pub fn palette(s: *const View) *const theme.Palette {
     return &s.active.colors;
 }
@@ -189,6 +194,8 @@ fn now(s: *const View) i64 {
 pub fn deinit(s: *View) void {
     s.clearHistory();
     if (s.graphics) |g| g.drain(s.a);
+    s.link_pool.deinit(s.a);
+    s.link_hint.deinit(s.a);
     s.blocks.deinit(s.a);
     s.calls.deinit(s.a);
     inline for (.{ "state_record", "branch", "cwd", "pending", "hint", "done_msg", "retry_reason" }) |f| @field(s, f).deinit(s.a);
@@ -334,6 +341,7 @@ fn rollback(s: *View) void {
     s.running = null;
 }
 pub fn note(s: *View, text: []const u8) !void {
+    s.link_hint.clearRetainingCapacity();
     try put(s.a, &s.hint, text);
 }
 pub fn emitStatus(s: *View) !void {
@@ -737,7 +745,7 @@ fn bashCommand(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const B
     const x = pal.write(left, y, 4, head, .{ .fg = pal.tool_cmd, .bg = pal.tool_bg, .bold = true });
     _ = pal.write(left, y, x, command[head.len..], .{ .fg = pal.text, .bg = pal.tool_bg });
 }
-pub fn logRow(s: *const View, a: A, w: v.Window, y: u16, i: usize, style: v.Style) !void {
+pub fn logRow(s: *View, a: A, w: v.Window, y: u16, i: usize, style: v.Style) !void {
     const b = s.callAt(i);
     const pal = s.palette();
     var x = pal.write(w, y, 0, try a.print("#{d} ", .{i + 1}), style);
@@ -751,9 +759,9 @@ pub fn logRow(s: *const View, a: A, w: v.Window, y: u16, i: usize, style: v.Styl
         _ = pal.write(w, y, right, stat, .{ .fg = if (b.log_incomplete) pal.warning else pal.subtle, .bg = style.bg });
         right -= 2;
     }
-    _ = pal.write(theme.strip(w, 0, right), y, x, try b.brief(a), style);
+    try Doc.label(a, pal, theme.strip(w, x, right -| x), y, try b.brief(a), style, s.links());
 }
-fn bashRow(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block, j: usize, tick: i64) !void {
+fn bashRow(s: *View, a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block, j: usize, tick: i64) !void {
     if (j == 0 and b.group.calls > 0) return bashBorder(a, pal, w, y, b);
     const end_row = b.header() + b.bodyCount();
     if (j == end_row) return bashBorder(a, pal, w, y, null);
@@ -768,7 +776,7 @@ fn bashRow(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block
     if (j < b.header()) return bashCommand(a, pal, inner, y, b, tick);
     _ = pal.write(inner, y, 0, "│", .{ .fg = if (b.state == .ok or b.state == .running) pal.border else pal.@"error", .bg = pal.tool_bg });
     const row = b.bodyRows()[j - b.header()];
-    b.doc.paint(pal, theme.strip(inner, 2, inner.width), y, row, .{ .fg = pal.text, .bg = pal.tool_bg });
+    b.doc.paint(pal, theme.strip(inner, 2, inner.width), y, row, .{ .fg = pal.text, .bg = pal.tool_bg }, s.links());
 }
 fn brand(pal: *const theme.Palette, w: v.Window, y: u16) u16 {
     return pal.write(w, y, 0, if (w.width < 3) "◆" else "◆ Hanu", .{ .fg = pal.accent, .bold = true });
@@ -787,8 +795,8 @@ fn caption(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block
         else => unreachable,
     }
 }
-fn blockRow(a: A, pal: *const theme.Palette, win: v.Window, y: u16, b: *const Block, j: usize, tick: i64) !void {
-    if (b.kind == .bash) return bashRow(a, pal, win, y, b, j, tick);
+fn blockRow(s: *View, a: A, pal: *const theme.Palette, win: v.Window, y: u16, b: *const Block, j: usize, tick: i64) !void {
+    if (b.kind == .bash) return s.bashRow(a, pal, win, y, b, j, tick);
     if (j < b.header()) return caption(a, pal, win, y, b);
     if (j + 1 == b.height()) return; // breathing room
     const row = b.doc.rows.items[j - b.header()];
@@ -809,13 +817,13 @@ fn blockRow(a: A, pal: *const theme.Palette, win: v.Window, y: u16, b: *const Bl
             const rail = if (b.kind == .user) pal.user_border else if (b.kind == .effects) pal.@"error" else pal.warning;
             if (bg != .default) pal.bar(win, y, bg);
             _ = pal.write(win, y, 0, "┃", .{ .fg = rail, .bg = bg });
-            b.doc.paint(pal, theme.strip(win, 2, win.width), y, row, .{ .fg = fg, .bg = bg });
+            b.doc.paint(pal, theme.strip(win, 2, win.width), y, row, .{ .fg = fg, .bg = bg }, s.links());
         },
         .thought => {
             _ = pal.write(win, y, 2, "│", .{ .fg = pal.border });
-            b.doc.paint(pal, theme.strip(win, 4, win.width), y, row, .{ .fg = pal.subtle, .italic = true });
+            b.doc.paint(pal, theme.strip(win, 4, win.width), y, row, .{ .fg = pal.subtle, .italic = true }, s.links());
         },
-        else => b.doc.paint(pal, win, y, row, .{ .fg = pal.subtle }),
+        else => b.doc.paint(pal, win, y, row, .{ .fg = pal.subtle }, s.links()),
     }
 }
 fn shortCwd(s: *View, a: A) ![]const u8 {
@@ -892,10 +900,10 @@ fn transcript(s: *View, a: A, w: v.Window, tick: i64, cwd: []const u8, model: []
         // Keep the summary at the live edge of a clipped group. Never displace
         // the last command or a row the user has explicitly scrolled to.
         if (s.anchor == null and index <= first and b.kind == .bash and !b.group.last) {
-            try blockRow(a, pal, w, 0, &blocks[group_start], 0, tick);
+            try s.blockRow(a, pal, w, 0, &blocks[group_start], 0, tick);
             start += 1;
         }
-        for (start..stop) |j| try blockRow(a, pal, w, @intCast(index + j - first), b, j, tick);
+        for (start..stop) |j| try s.blockRow(a, pal, w, @intCast(index + j - first), b, j, tick);
     }
 }
 fn scrollHint(s: *const View, a: A, w: v.Window, y: u16) !void {
@@ -940,7 +948,7 @@ fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
     for (ed.rows.items[from..][0..@min(rows, ed.rows.items.len - from)], 0..) |r, i| {
         const line_y = y + @as(u16, @intCast(i));
         if (pal.composer_bg != .default) pal.bar(w, line_y, pal.composer_bg);
-        ed.paint(pal, input, line_y, r, .{ .fg = pal.text, .bg = pal.composer_bg });
+        ed.paint(pal, input, line_y, r, .{ .fg = pal.text, .bg = pal.composer_bg }, null);
     }
     if (prompt > 0) _ = pal.write(w, y, 0, if (from > 0) "⋮" else if (busy) "↳" else "❯", .{ .fg = accent, .bg = pal.composer_bg, .bold = true });
     if (editor.bytes.items.len == 0) _ = pal.write(input, y, 0, if (busy) "Steer this turn…" else "Ask a question…  /help · Tab", .{ .fg = pal.muted, .bg = pal.composer_bg });
@@ -953,7 +961,7 @@ fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
 fn footer(s: *View, a: A, w: v.Window, tick: i64) !void {
     const pal = s.palette();
     const y = if (w.height == 2) 1 else w.height - 2;
-    const hint = try Doc.single(a, s.hint.items);
+    const hint = try Doc.single(a, if (s.link_hint.items.len != 0) s.link_hint.items else s.hint.items);
     var accent = pal.focus;
     const state: []const u8 = if (s.unknown_effects != 0) blk: {
         accent = pal.@"error";
@@ -1055,6 +1063,7 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     if (win.height == 0 or win.width == 0) return;
     const pal = s.palette();
     pal.canvas(win);
+    defer theme.wrapLinks(win);
     const tick = s.now();
     const cwd = try s.shortCwd(a);
     const model = try Doc.single(a, s.model);

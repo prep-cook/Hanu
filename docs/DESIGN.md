@@ -40,7 +40,7 @@ graph TB
         MAIN["main.zig · config.zig\nCLI / 配置合并 / Skills 扫描 / DI 装配"]
         TUI["tui (直接使用 libvaxis)\nAlt-Screen 视口 · BashCard · Editor · Footer"]
         HEAD["headless\n纯文本 / JSONL 事件流前端"]
-        TP["term_proto\n纯函数 OSC 7501 / OSC 7 / OSC 2"]
+        TP["term_proto\n纯函数 OSC 7501 / 7 / 2 / 8 / 52"]
     end
 
     subgraph L2["L2 · runtime (唯一核心控制面)"]
@@ -84,7 +84,7 @@ graph TB
 | **L0** | `hanu_model` | `honk-ebpf-common` + IR | 封闭 ADT、强类型 ID、`EventTree`（仅 5 种语义节点）、纯函数 `materialize`/`validate`、`ShellSnapshot`、`ProgramStatus`、`MeterSnapshot`、FreeHand ~200 词 Prompt | 仅 `std` | **零 I/O**、零 `std.Io`、零 OpenAI 字段（无 `response_id`/`segment_id`/`prompt_cache_key`）、零 `libvaxis`、零转义符 |
 | **L1** | `hanu_store`<br>`hanu_provider`<br>`hanu_exec` | `honk-outbound` + `honk-nfqueue` + 持久化 | 三大**互相零依赖**的数据面：持久化与内容寻址 Blob；Responses 协议栈与 WS/SSE 分段；真 `bash -c` + `ShellSnapshot` 执行与有界输出采集。全部仅接收窄 `Opts` 值结构。 | `L0` + `std` | 互相零依赖；**零依赖 `config`**；仅 store 管理持久树，provider/exec 不直接改树 |
 | **L2** | `hanu_runtime` | `honk-core` 控制面 + 代际注册表 | 唯一控制决策者：单一有界 `EventQueue`、**Epoch Fencing**、内联 `reconcileTo()` 对账、Steering 队列、权威派生 `ProgramStatus` 与同步前端观察者分发。 | `L0` + `L1` | **零 `libvaxis` 依赖**、零转义符、不持第二套事件队列 |
-| **L3** | `hanu_app`<br>(`config` / `term_proto` / `tui` / `headless` / `main`) | `honk-config` + `observe` + UI/CLI 入口 | 分层配置加载与 Skills 扫描、纯函数 OSC 7501/7/2 编码、直接使用 `libvaxis` 的偏 `omp` TUI、Headless 前端、DI 装配。 | `L0`–`L2`（仅 `tui` 依赖 `libvaxis`） | 不直接发网络请求或起业务子进程、不改写 `EventTree`、不包装假 `libvaxis` 转发壳 |
+| **L3** | `hanu_app`<br>(`config` / `term_proto` / `tui` / `headless` / `main`) | `honk-config` + `observe` + UI/CLI 入口 | 分层配置加载与 Skills 扫描、纯函数 OSC 7501/7/2/52 编码与 OSC 8 目标校验、直接使用 `libvaxis` 的偏 `omp` TUI、Headless 前端、DI 装配。 | `L0`–`L2`（仅 `tui` 依赖 `libvaxis`） | 不直接发网络请求或起业务子进程、不改写 `EventTree`、不包装假 `libvaxis` 转发壳 |
 
 ### 1.1 五大同构合一与唯一实证性能豁免
 
@@ -267,6 +267,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 | `Left/Right`、`Backspace/Delete` | 按字素簇移动或删除，不拆开组合字符和 ZWJ 表情 |
 | `Ctrl+O` / `Ctrl+T`；`Ctrl+P` 或 `/pager` | 折展 Bash / Thinking 卡；打开当前 Bash 的全屏 Pager。大归档一次只读 `512 KiB`，显示字节区间；初始及 `Home` 显示文件头，`End` 切到文件尾并显示真实末行 |
 | `PgUp/PgDn`、`Home/End`、滚轮 | 滚动；有草稿时 `Home/End` 移至编辑器当前行首/行尾，空输入时移至历史首尾。在浮层中只作用于浮层。`Esc` / `q` 关闭浮层，不中断后台轮次 |
+| `Ctrl+左键`（Ctrl+Click） | 打开对话或浮层中的链接。桌面直接调用 `open`（macOS）或 `xdg-open`（Linux），不经过 Shell。SSH、Linux 无图形环境或找不到打开程序时改用 OSC 52 请求终端复制链接，Footer 提示结果 |
 | `/rewind` 或 `/rewind ID`；`/branch NAME [ID]` | 打开已提交边界选择器（Enter 选择），或直接换头；创建/切换会话分支。ID 可为 `root`，不操作 Git |
 | `/segment`、`/clear`、`/cancel` | 保持 head 并重置段；回到根；取消当前轮。都不撤销工作区文件 |
 | `/theme [name]` | 指定或重载主题。省略参数按 `main` → `moon` → `dawn` → `mist` → 按名称排序的用户主题循环。Tab 补全使用同一列表（去重，最多 64 项）；只在本地重绘，不入队、不写会话或配置 |
@@ -283,6 +284,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 |---|---|
 | OSC 7501 | 发送五种 `ProgramStatus` 的状态、可选 kind/msg；退出时另发 `term_proto.clear`。`hc get`、`hc wait`、`hc send --wait` / `--if` 可据此同步 |
 | OSC 7 / OSC 2 | 启动或提交 cwd 后报告转义的目录 URI 和标题；换头恢复亦然。`herdr-core 0.1.17` 顶层 `cwd` 是启动目录；TUI 同步自身的前台 cwd，`hc get --json` 的 **`foreground.cwd`** 才反映已提交目录 |
+| OSC 8 / OSC 52（仅 TUI） | 正文识别 `http://`、`https://`、`file://`；仅 Markdown 显式链接还可指向本地路径，按已提交 cwd 解析并转义。链接目标限 2048 字节，驻留池限 1024 条 / 512 KiB。折行共用链接 ID；点击与悬停直接读 vaxis 单元格，指针形状不变时不重绘。复制是否生效取决于终端权限 |
 | 首题与多行输入 | 首个 `idle` 在输入就绪的首帧绘制之后发出；可接收 `hc` 的首题投递。`hc send` 粘贴块先完整进入编辑器，最终 Enter 只提交一次 |
 | `hc read --lines N` | Alt-Screen 允许 hc 翻页拼接并恢复视口；这是读屏，不是会话日志 API。要取已发布谱系，使用 §3.1 的只读 `hanu log <sid>` |
 | 中断与退出 | 编辑器中忙时 Esc / 单次 Ctrl+C 取消本轮，不退出进程；空闲时 Esc 不退出，空输入上 1.5 秒内双 Ctrl+C 才退出。已有输入时第一次 Ctrl+C 清输入 |

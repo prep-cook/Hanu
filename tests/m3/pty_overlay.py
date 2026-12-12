@@ -1,7 +1,8 @@
 """Byte oracle: Tab completion, wheel input, bounded archive and resumed OSC cwd."""
-import os, pathlib, socket, subprocess, sys, termios
+import base64, json, os, pathlib, re, socket, subprocess, sys, termios
+from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, Terminal, answer, complete, exe, locate, project, setup, tool, users, write_png
+from fixture import Lab, Terminal, answer, complete, exe, locate, project, setup, tool, users, wait, write_png
 
 
 def main():
@@ -107,5 +108,64 @@ def main():
         finally:
             os.close(slave);os.close(master)
         print('real PTY: Tab opened three modals; bounded 512 KiB, both wheel directions, Home/End, Esc/q resumed OSC 7/2, first frame before idle, semicolon RGB on moon/dawn/mist/main/moon, distinct mist user colors, dawn/mist/user JSON Tab, invalid startup rejected, Kitty opt-in and cleanup; no extra creates',flush=True)
+    check_links()
+
+def check_links():
+    # All PATH entries, environment changes, processes and files are private to namespace.sh.
+    url = b'https://example.test/a?x=$HOME&y=2;z=3'
+    answer_text = '[open](' + url.decode() + ') [local](./a b#L7) [unsafe](javascript:alert(1))'
+    tick = b'\x1b[?2026l'
+    clip = b'\x1b]52;c;' + base64.b64encode(url) + b'\x1b\\'
+    click = b'\x1b[<16;1;4M'
+    opener = project/'xdg-open'
+    receipt, release = project/'opened', project/'release'
+    script = f'''#!{sys.executable}
+import json, os, pathlib, sys, time
+assert 'HANU_API_KEY' not in os.environ
+pathlib.Path('{receipt}').write_text(json.dumps([os.getpid(), sys.argv[1:]]))
+for i in range(800):
+    if pathlib.Path('{release}').exists(): break
+    time.sleep(.01)
+'''
+    def reply(b,i,c): return [complete(str(i),answer(answer_text))],False
+    with Lab('links',reply):
+        for case in ('headless','ssh','missing','broken','local','shutdown'):
+            receipt.unlink(missing_ok=True);release.unlink(missing_ok=True);opener.unlink(missing_ok=True)
+            if case != 'missing':
+                opener.write_text('#!/no/such/interpreter\n' if case == 'broken' else script)
+                opener.chmod(0o700)
+            env = dict(PATH=str(project), DISPLAY='' if case == 'headless' else ':42',
+                       SSH_TTY='private' if case == 'ssh' else '', WAYLAND_DISPLAY='', SSH_CONNECTION='')
+            with patch.dict(os.environ,env), Terminal('links-'+case) as term:
+                at = term.submit('see ' + url.decode() + ').')
+                term.until(at,[b'unsafe']);term.until(term.raw.index(b'unsafe',at),[tick])
+                termios.tcsetwinsize(term.fd,(32,111))
+                at = len(term.raw);term.until(at,[b'unsafe']);term.until(term.raw.index(b'unsafe',at),[tick])
+                links = re.findall(rb'\x1b\]8;id=hanu-(\d+);([^\x1b]+)\x1b\\',term.raw[at:])
+                assert len(links)==3 and links[0]==links[1] and links[0][1]==url,links
+                assert links[2][1].startswith(b'file://') and links[2][1].endswith(b'/tmp/project/a%20b#L7'),links
+                def send(data,marker):
+                    start=len(term.raw);os.write(term.fd,data);term.until(start,[marker]);return start
+                send(b'\x1b[<35;1;4M',b'\x1b]22;pointer\x1b\\')
+                if case in ('local','shutdown'):
+                    send(click,b'opened '+url)
+                    wait(lambda:receipt.exists() and receipt.stat().st_size,'opener argv')
+                    pid,argv=json.loads(receipt.read_text());proc=pathlib.Path('/proc')/str(pid)
+                    assert argv==[url.decode()] and proc.exists() and clip not in term.raw
+                    # Even a blocking desktop opener cannot block input or terminal updates.
+                    send(b'\x1b[<35;1;1M',b'\x1b]22;default\x1b\\')
+                    if case=='shutdown': term.exit()
+                    else: release.touch()
+                    wait(lambda:not proc.exists(),'opener reaped',3)
+                else:
+                    start=send(click,clip)
+                    reason=b'opener unavailable' if case in ('missing','broken') else b'remote/no display'
+                    term.until(start,[b'copied link ('+reason+b')'])
+                    assert not receipt.exists() and term.raw.count(clip)==1
+                    assert not any(p.read_text().strip() for p in pathlib.Path(f'/proc/{term.pid}/task').glob('*/children'))
+            for frame in term.raw.split(tick):
+                last=frame.rfind(b'\x1b]8;')
+                assert last<0 or frame[last:].startswith(b'\x1b]8;;\x1b\\'),frame[last:last+120]
+            print('PTY OSC 8 closed, Ctrl-click:',case,flush=True)
 
 if __name__=='__main__':main()

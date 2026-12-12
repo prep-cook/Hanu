@@ -9,6 +9,109 @@ const Run = struct { at: usize, style: v.Style };
 const Markdown = @import("markdown.zig");
 const media = @import("media.zig");
 const theme = @import("theme.zig");
+const proto = @import("term_proto");
+const Hyperlink = v.Cell.Hyperlink;
+
+/// Never evict: both the terminal diff and a mouse event can still refer to a
+/// previous frame after the document, overlay or frame arena has gone away.
+pub const LinkPool = struct {
+    entries: std.StringHashMapUnmanaged(Hyperlink) = .empty,
+    bytes: usize = 0,
+
+    pub fn deinit(pool: *LinkPool, a: A) void {
+        var it = pool.entries.valueIterator();
+        while (it.next()) |link| {
+            a.free(link.uri);
+            a.free(link.params);
+        }
+        pool.entries.deinit(a);
+    }
+    fn intern(pool: *LinkPool, a: A, uri: []const u8) !Hyperlink {
+        if (pool.entries.get(uri)) |link| return link;
+        const count = pool.entries.count();
+        if (count >= 1024 or pool.bytes + uri.len + "id=hanu-1024".len > 512 * 1024) return .{};
+        const key = try a.dupe(u8, uri);
+        errdefer a.free(key);
+        const id = try a.print("id=hanu-{d}", .{count + 1});
+        errdefer a.free(id);
+        const link: Hyperlink = .{ .uri = key, .params = id };
+        try pool.entries.putNoClobber(a, key, link);
+        pool.bytes += key.len + id.len;
+        return link;
+    }
+};
+
+/// Borrow the current committed cwd for one paint, not for the life of the pool.
+pub const Links = struct {
+    a: A,
+    pool: *LinkPool,
+    host: []const u8,
+    cwd: []const u8,
+
+    pub fn get(ctx: Links, raw: []const u8) Hyperlink {
+        if (raw.len > proto.max_link) return .{};
+        if (ctx.pool.entries.get(raw)) |link| return link;
+        var buf: [8 * proto.max_link]u8 = undefined;
+        var scratch = std.heap.FixedBufferAllocator.init(&buf);
+        const uri = (proto.linkUri(scratch.allocator(), ctx.host, ctx.cwd, raw) catch return .{}) orelse return .{};
+        return ctx.pool.intern(ctx.a, uri) catch .{};
+    }
+};
+
+/// Match at the start of sanitized UTF-8. Leave sentence punctuation and
+/// unmatched closing delimiters to the surrounding prose.
+pub fn bareUrl(s: []const u8) ?[]const u8 {
+    if (!proto.isUrl(s)) return null;
+    var balance = [_]isize{ 0, 0, 0 };
+    var end: usize = 0;
+    while (end < s.len) {
+        const n = std.unicode.utf8ByteSequenceLength(s[end]) catch break;
+        if (n > s.len - end) break;
+        const cp = std.unicode.utf8Decode(s[end..][0..n]) catch break;
+        if (proto.urlSpace(cp) or cp == '<' or cp == '>' or cp == '"') break;
+        if (end + n > proto.max_link) return null;
+        if (cp < 128) {
+            const b: u8 = @intCast(cp);
+            if (std.mem.findScalar(u8, "([{", b)) |i| balance[i] += 1;
+            if (std.mem.findScalar(u8, ")]}", b)) |i| balance[i] -= 1;
+        }
+        end += n;
+    }
+    while (end != 0) : (end -= 1) {
+        const b = s[end - 1];
+        if (std.mem.findScalar(u8, ".,;:!?", b) != null) continue;
+        const i = std.mem.findScalar(u8, ")]}", b) orelse break;
+        if (balance[i] >= 0) break;
+        balance[i] += 1;
+    }
+    return s[0..end];
+}
+
+/// A visible raw row can start in a soft-wrapped URL. Look back at most one
+/// target, and keep a single link across graphemes and ANSI run boundaries.
+const RawLinks = struct {
+    next: usize,
+    link: Hyperlink = .{},
+
+    fn at(r: *RawLinks, ctx: Links, text: []const u8, pos: usize, limit: usize) Hyperlink {
+        while (r.next <= pos) {
+            r.link = .{};
+            const start = std.mem.findAnyPos(u8, text[0..limit], r.next, "hf") orelse limit;
+            if (start > pos) {
+                r.next = start;
+                break;
+            }
+            const url = bareUrl(text[start..]) orelse {
+                r.next = start + 1;
+                continue;
+            };
+            r.next = start + url.len;
+            if (r.next > pos) r.link = ctx.get(url);
+        }
+        return r.link;
+    }
+};
+
 pub const Row = struct { start: usize, end: usize, first: u32 = 0, count: u32 = 0 };
 const State = enum { normal, esc, esc_intermediate, csi, osc, string, osc_esc, string_esc };
 const Mode = enum { raw, prose, markdown };
@@ -284,10 +387,10 @@ fn wrap(d: *Doc, a: A, width: u16) !void {
     }
     try d.rows.append(a, .{ .start = start, .end = if (col > width) gap.?.end else s.len });
 }
-pub fn paint(d: *const Doc, pal: *const theme.Palette, w: v.Window, y: u16, row: Row, st: v.Style) void {
+pub fn paint(d: *const Doc, pal: *const theme.Palette, w: v.Window, y: u16, row: Row, st: v.Style, links: ?Links) void {
     const s = d.text.items;
     if (d.mode == .markdown) {
-        for (d.parts.items[row.first..][0..row.count]) |part| part.paint(pal, w, y, d.media_cache.graphics);
+        for (d.parts.items[row.first..][0..row.count]) |part| part.paint(pal, w, y, d.media_cache.graphics, links);
         return;
     }
     const base = pal.style(st);
@@ -300,6 +403,10 @@ pub fn paint(d: *const Doc, pal: *const theme.Palette, w: v.Window, y: u16, row:
     var ansi = if (lo > 0) d.runs.items[lo - 1].style else v.Style{};
     var col: u16 = 0;
     const text = s[row.start..row.end];
+    var scan: RawLinks = .{ .next = row.start -| proto.max_link };
+    if (links != null) {
+        if (std.mem.findLastAny(u8, s[scan.next..row.start], " \n<>\"")) |i| scan.next += i + 1;
+    }
     var it = v.unicode.graphemeIterator(text);
     while (it.next()) |g| {
         while (lo < d.runs.items.len and d.runs.items[lo].at <= row.start + g.start) : (lo += 1) ansi = d.runs.items[lo].style;
@@ -318,7 +425,12 @@ pub fn paint(d: *const Doc, pal: *const theme.Palette, w: v.Window, y: u16, row:
             w.writeCell(col, y, .{ .char = .{ .grapheme = "…", .width = 1 }, .style = style });
             break;
         }
-        w.writeCell(col, y, .{ .char = .{ .grapheme = glyph, .width = @intCast(n) }, .style = style });
+        const link: Hyperlink = if (links) |ctx| scan.at(ctx, s, row.start + g.start, row.end) else .{};
+        if (link.uri.len > 0) {
+            style.fg = pal.link;
+            style.ul_style = .single;
+        }
+        theme.glyphCell(w, col, y, glyph, n, style, link);
         col += n;
     }
 }
@@ -330,8 +442,14 @@ pub fn single(a: A, text: []const u8) ![]const u8 {
     try d.replace(a, text);
     return std.mem.sliceTo(d.text.items, '\n');
 }
-pub fn label(a: A, pal: *const theme.Palette, w: v.Window, y: u16, text: []const u8, style: v.Style) !void {
-    _ = pal.write(w, y, 0, try single(a, text), style);
+pub fn label(a: A, pal: *const theme.Palette, w: v.Window, y: u16, text: []const u8, style: v.Style, links: ?Links) !void {
+    var d: Doc = .{};
+    try d.replace(a, text);
+    d.runs.clearRetainingCapacity();
+    const line = std.mem.sliceTo(d.text.items, '\n');
+    if (links == null or std.mem.find(u8, line, "://") == null) {
+        _ = pal.write(w, y, 0, line, style);
+    } else d.paint(pal, w, y, .{ .start = 0, .end = line.len }, style, links);
 }
 
 test "incremental split SGR and control strings do not escape into CJK or diff rows" {
@@ -418,4 +536,31 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
             try t.expect(std.unicode.utf8ValidateSlice(d.text.items[r.start..r.end]));
         }
     }
+}
+
+test "interned links are canonical, bounded and stable across cwd changes and map growth" {
+    const t = std.testing;
+    var count = std.testing.FailingAllocator.init(t.allocator, .{});
+    const a = count.allocator();
+    var pool: LinkPool = .{};
+    defer pool.deinit(a);
+    var ctx: Links = .{ .a = a, .pool = &pool, .host = "local", .cwd = "/one" };
+    const first = ctx.get("./src/a");
+    try t.expectEqualStrings("file://local/one/src/a", first.uri);
+    const before = count.allocations;
+    for (0..20) |_| {
+        try t.expect(ctx.get("src/a").uri.ptr == first.uri.ptr);
+        try t.expect(ctx.get(first.uri).params.ptr == first.params.ptr);
+        try t.expect(ctx.get("javascript:x").uri.len == 0);
+    }
+    try t.expectEqual(before, count.allocations);
+    ctx.cwd = "/two";
+    try t.expectEqualStrings("file://local/two/src/a", ctx.get("src/a").uri);
+    for (2..1024) |i| {
+        var buf: [64]u8 = undefined;
+        try t.expect(ctx.get(try std.fmt.bufPrint(&buf, "http://h/{d}", .{i})).uri.len != 0);
+    }
+    try t.expect(ctx.get("http://h/full").uri.len == 0);
+    try t.expectEqualStrings("id=hanu-1", ctx.get(first.uri).params);
+    try t.expectEqualStrings("file://local/one/src/a", first.uri);
 }

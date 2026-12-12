@@ -3,7 +3,49 @@ const std = @import("std");
 const v = @import("vaxis");
 const A = std.mem.Allocator;
 const mem = std.mem;
-pub const Event = union(enum) { key: struct { k: v.Key, pasted: bool }, wheel: i8, keyboard, graphics, query };
+pub const Mouse = struct {
+    kind: enum { press, release, drag, move, wheel_up, wheel_down },
+    button: enum { left, middle, right, none },
+    col: u16,
+    row: u16,
+    shift: bool = false,
+    alt: bool = false,
+    ctrl: bool = false,
+
+    fn parse(args: []const u8, release: bool) ?Mouse {
+        for (args) |c| if (!std.ascii.isDigit(c) and c != ';') return null;
+        var parts = mem.splitScalar(u8, args, ';');
+        const b = std.fmt.parseUnsigned(u8, parts.first(), 10) catch return null;
+        const col = std.fmt.parseUnsigned(u16, parts.next() orelse return null, 10) catch return null;
+        const row = std.fmt.parseUnsigned(u16, parts.next() orelse return null, 10) catch return null;
+        if (parts.next() != null or col == 0 or row == 0) return null;
+        const code = b & ~@as(u8, 4 | 8 | 16);
+        if (release and code > 2) return null;
+        return .{
+            .kind = switch (code) {
+                0...2 => if (release) .release else .press,
+                32...34 => .drag,
+                35 => .move,
+                64 => .wheel_up,
+                65 => .wheel_down,
+                else => return null,
+            },
+            .button = switch (code) {
+                0, 32 => .left,
+                1, 33 => .middle,
+                2, 34 => .right,
+                else => .none,
+            },
+            .col = col - 1,
+            .row = row - 1,
+            .shift = b & 4 != 0,
+            .alt = b & 8 != 0,
+            .ctrl = b & 16 != 0,
+        };
+    }
+};
+
+pub const Event = union(enum) { key: struct { k: v.Key, pasted: bool }, mouse: Mouse, keyboard, graphics, query };
 pub const Decoder = struct {
     buf: [512]u8 = undefined,
     len: usize = 0,
@@ -11,6 +53,7 @@ pub const Decoder = struct {
     cr: bool = false,
     parser: v.Parser = .{},
     skip: enum { none, csi, string } = .none,
+    discard_mouse: bool = false,
     was_esc: bool = false,
     const end = "\x1b[201~";
     fn key(s: *Decoder, h: anytype, k: v.Key) !void {
@@ -40,21 +83,6 @@ pub const Decoder = struct {
         }
         if (b.len < 3) return;
         const last = b[b.len - 1];
-        if (b[1] == '[' and b[2] == '<' and (last == 'M' or last == 'm')) {
-            if (b.len < 5 or last == 'm') return;
-            var parts = mem.splitScalar(u8, b[3 .. b.len - 1], ';');
-            const button = std.fmt.parseUnsigned(u16, parts.first(), 10) catch return;
-            for (0..2) |_| {
-                _ = std.fmt.parseUnsigned(u16, parts.next() orelse return, 10) catch return;
-            }
-            if (parts.next() != null) return;
-            switch (button & 0xc3) {
-                64 => try h.event(.{ .wheel = -1 }),
-                65 => try h.event(.{ .wheel = 1 }),
-                else => {},
-            }
-            return;
-        }
         if (b.len > 64 or (b[1] != 'O' and b[1] != '[') or mem.findScalar(u8, "ABCDHF~u", last) == null) return;
         for (b[2 .. b.len - 1]) |ch| if (!std.ascii.isDigit(ch) and ch != ';' and ch != ':') return;
         if (b[1] == 'O' and (b.len != 3 or last == '~' or last == 'u')) return;
@@ -68,6 +96,13 @@ pub const Decoder = struct {
         };
     }
     fn step(s: *Decoder, h: anytype, b: []const u8) !usize {
+        if (s.discard_mouse) {
+            // Retain one byte so an unterminated overlong report still expires.
+            const i = mem.findAny(u8, b, "Mm\x1b") orelse return b.len - 1;
+            s.discard_mouse = false;
+            if (b[i] != 27) return i + 1;
+            if (i != 0) return i;
+        }
         if (s.skip != .none) {
             for (b, 0..) |ch, i| {
                 const done = if (s.skip == .csi) ch >= 0x40 and ch <= 0x7e else ch == 7 or (s.was_esc and ch == '\\');
@@ -105,6 +140,23 @@ pub const Decoder = struct {
         } else if (ch == 27) {
             if (b.len < 2) return 0;
             const kind = b[1];
+            if (mem.startsWith(u8, b, "\x1b[<")) {
+                // Frame the entire report even for non-numeric fields. A stray
+                // CSI final in a bad field must not expose the remaining digits.
+                for (b[3..], 3..) |c, i| switch (c) {
+                    'M', 'm' => {
+                        if (Mouse.parse(b[3..i], c == 'm')) |mouse| try h.event(.{ .mouse = mouse });
+                        return i + 1;
+                    },
+                    27 => return i,
+                    else => {},
+                };
+                if (b.len == s.buf.len) {
+                    s.discard_mouse = true;
+                    return b.len - 1;
+                }
+                return 0;
+            }
             if (kind == '[' or kind == 'O') {
                 for (b[2..], 2..) |c, i| if (c >= 0x40 and c <= 0x7e) {
                     try s.seq(h, b[0 .. i + 1]);
@@ -194,6 +246,7 @@ pub const Decoder = struct {
         }
     }
     pub fn expire(s: *Decoder, h: anytype) !void {
+        s.discard_mouse = false;
         if (!s.pasting and s.len == 1 and s.buf[0] == 27) try s.key(h, .{ .codepoint = v.Key.escape });
         s.len = 0;
     }
@@ -436,6 +489,7 @@ const Capture = struct {
     e: Editor = .{},
     submits: usize = 0,
     pages: usize = 0,
+    mouse: ?Mouse = null,
     queries: usize = 0,
     graphics: usize = 0,
     last: []const u8 = "",
@@ -446,13 +500,53 @@ const Capture = struct {
                 s.last = try s.a.dupe(u8, s.e.bytes.items);
                 s.e.clear(s.a);
             },
-            .wheel => s.pages += 1,
+            .mouse => |mouse| {
+                s.mouse = mouse;
+                if (mouse.kind == .wheel_up or mouse.kind == .wheel_down) s.pages += 1;
+            },
             .query => s.queries += 1,
             .keyboard => {},
             .graphics => s.graphics += 1,
         }
     }
 };
+test "SGR 1006 fragmented coordinates, modifiers, motion and wheel" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var d: Decoder = .{};
+    for ([_]struct { []const u8, Mouse }{
+        .{ "28;1;4M", .{ .kind = .press, .button = .left, .col = 0, .row = 3, .shift = true, .alt = true, .ctrl = true } },
+        .{ "17;5;1m", .{ .kind = .release, .button = .middle, .col = 4, .row = 0, .ctrl = true } },
+        .{ "42;2;7M", .{ .kind = .drag, .button = .right, .col = 1, .row = 6, .alt = true } },
+        .{ "35;65535;1M", .{ .kind = .move, .button = .none, .col = 65534, .row = 0 } },
+        .{ "68;1;2M", .{ .kind = .wheel_up, .button = .none, .col = 0, .row = 1, .shift = true } },
+        .{ "65;3;4M", .{ .kind = .wheel_down, .button = .none, .col = 2, .row = 3 } },
+    }) |case| {
+        try d.feed(&h, "\x1b[<");
+        for (case[0]) |b| try d.feed(&h, &.{b});
+        try t.expectEqualDeep(case[1], h.mouse.?);
+    }
+    try t.expectEqual(2, h.pages);
+    try t.expectEqual(0, h.e.bytes.items.len);
+}
+
+test "malformed, oversized and incomplete SGR mouse frames never become editor text" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var d: Decoder = .{};
+    const long: [600]u8 = @splat('1');
+    for ([_][]const u8{ "0;0;1M", "1;2;0m", "64;1;65536M", "0;1;2;3M", "0;1M", "0;;1M", "64;1;1m", "66;2;3M", "128;1;2M", "0;1_2;2M", "x;3;4M", "0;1;" ++ long ++ "M", "", "16;2;", &long }) |bad| {
+        try d.feed(&h, "\x1b[<");
+        try d.feed(&h, bad);
+        try d.expire(&h);
+    }
+    try d.feed(&h, "ok");
+    try t.expect(h.mouse == null);
+    try t.expectEqualStrings("ok", h.e.bytes.items);
+}
+
 test "fragmented paste and CRLF produce one multiline submit only after Enter" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
