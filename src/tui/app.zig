@@ -30,7 +30,7 @@ overlay: ?Overlay = null,
 esc_at: i64 = 0,
 next_stream_frame: i64 = 0,
 terminal: *v.Vaxis,
-tty: *v.tty.PosixTty,
+tty: *v.Tty,
 fn wake(s: *App) void {
     const one: u64 = 1;
     while (true) switch (linux.errno(linux.write(s.efd, std.mem.asBytes(&one), 8))) {
@@ -383,7 +383,7 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     s.repaint = false;
     // A purely decorative repaint must leave a quiet interval for hc's input-settle gate.
     // Keyboard, resize and phase changes wake poll without waiting for this timeout.
-    return if (s.view.status == .working) 1000 else -1;
+    return if (s.view.status == .working) View.frame_ms else -1;
 }
 fn loop(s: *App, initial: ?[]const u8) !void {
     var frame = std.heap.ArenaAllocator.init(s.a);
@@ -519,19 +519,19 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     try t.expect(std.mem.find(u8, grid.items, "~/repo") != null);
     try t.expect(std.mem.find(u8, grid.items, "▸ Thought · 12 B") != null);
     const pal = ui.palette();
-    try t.expectEqual(v.Color.default, vx.window().readCell(0, 0).?.style.bg);
-    try t.expectEqual(pal.iris, vx.window().readCell(1, 0).?.style.fg);
-    try t.expectEqual(pal.highlight_med, vx.window().readCell(0, 1).?.style.fg);
-    const rail = vx.window().readCell(2, 2).?;
+    try t.expectEqual(v.Color.default, vx.window().readCell(0, 13).?.style.bg);
+    try t.expectEqual(pal.iris, vx.window().readCell(0, 13).?.style.fg);
+    try t.expectEqual(pal.highlight_med, vx.window().readCell(0, 11).?.style.fg);
+    const rail = vx.window().readCell(0, 0).?;
     try t.expectEqualStrings("┃", rail.char.grapheme);
     try t.expectEqual(pal.foam, rail.style.fg);
     try t.expectEqual(pal.surface, rail.style.bg);
-    try t.expectEqual(v.Color.default, vx.window().readCell(2, 3).?.style.bg);
-    try t.expectEqual(pal.highlight_med, vx.window().readCell(0, 10).?.style.fg);
-    try t.expectEqualStrings("❯", vx.window().readCell(0, 11).?.char.grapheme);
-    try t.expectEqual(v.Color.default, vx.window().readCell(0, 11).?.style.bg);
+    try t.expectEqual(v.Color.default, vx.window().readCell(0, 1).?.style.bg);
+    try t.expectEqual(pal.highlight_med, vx.window().readCell(0, 9).?.style.fg);
+    try t.expectEqualStrings("❯", vx.window().readCell(0, 10).?.char.grapheme);
+    try t.expectEqual(v.Color.default, vx.window().readCell(0, 10).?.style.bg);
     try t.expect(tty.tty_writer.written().len > 0);
-    const footer = vx.window().readCell(0, vx.window().height - 1).?.style;
+    const footer = vx.window().readCell(0, vx.window().height - 2).?.style;
     try t.expect(!footer.reverse);
     try t.expectEqual(v.Color.default, footer.bg);
     try t.expect(std.mem.find(u8, grid.items, "^P log") != null);
@@ -558,8 +558,8 @@ test "real layout renders card, footer and restored scroll anchors without a nat
         try vx.resize(t.allocator, tty.writer(), .{ .rows = @min(12, cols), .cols = cols, .x_pixel = 0, .y_pixel = 0 });
         try ui.render(a, vx.window(), &.{});
     }
-    try t.expectEqual(pal.gold, vx.window().readCell(0, 8).?.style.fg);
-    try t.expectEqualStrings("↳", vx.window().readCell(0, 9).?.char.grapheme);
+    try t.expectEqual(pal.gold, vx.window().readCell(0, 7).?.style.fg);
+    try t.expectEqualStrings("↳", vx.window().readCell(0, 8).?.char.grapheme);
 }
 test {
     _ = Overlay;
@@ -835,5 +835,26 @@ test "wheel and keyboard close the pager on a short archive read" {
         try s.decoder.feed(&s, keys);
         try t.expect(s.overlay == null);
         try t.expectEqualStrings("EndOfStream", s.view.hint.items);
+    }
+}
+
+test "draw schedules a poll timeout only while working" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, tty.writer());
+    var frame = std.heap.ArenaAllocator.init(t.allocator);
+    defer frame.deinit();
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    app.tty = &tty;
+    app.terminal = &vx;
+    try t.expect(View.frame_ms >= 200 and View.frame_ms <= 250);
+    for ([_]m.ProgramStatus{ .idle, .{ .working = .{} }, .{ .done = .{} }, .{ .blocked = .{ .kind = .auth } }, .{ .@"error" = .{} }, .idle }) |state| {
+        try app.view.update(.{ .status = state });
+        try t.expectEqual(@as(i32, if (state == .working) View.frame_ms else -1), try app.draw(&frame));
     }
 }

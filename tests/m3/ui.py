@@ -62,7 +62,7 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             assert '╭─ Bash ─' in txt and '^O expand' not in txt and '^O · ^P' not in txt and 'PAGER-END' not in txt
             border=next(line.rstrip() for line in txt.splitlines() if line.strip().startswith('╰'))
             width=len(next(line for line in txt.splitlines() if set(line)=={'─'}))
-            assert border=='  ╰'+'─'*(width-6)+'╯',border
+            assert border=='╰'+'─'*(width-2)+'╯',border
             keys('ctrl+o');find('PAGER-END');keys('ctrl+o');assert 'PAGER-END' not in find('╭─ Bash ─')
             send('/context');txt=find('Context ·');assert '8 MiB' in txt and '1 opaque blobs' in txt and '1 context edits' in txt and 'env_delta' in txt and 'summary before card' in txt;keys('end');keys('home');keys('esc');find('BASE-ANSWER')
             size=journal.stat().st_size;send('/image pair.png');assert '▀▀' in find('pair.png · 2×2')

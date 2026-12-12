@@ -6,6 +6,7 @@ import re
 import sys
 import termios
 import threading
+import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, locate, outputs, project, setup, tool, users
@@ -41,15 +42,23 @@ def frame(t, title='Hanu', width=110):
     width += termios.tcgetwinsize(t.fd)[1] == width
     termios.tcsetwinsize(t.fd, (48, width))
     start, end = b'\x1b[?2026h', b'\x1b[?2026l'
-    for _ in range(10):
-        t.until(at, [start])
+    # Pending tool/animation diffs may precede SIGWINCH. Bound the whole wait,
+    # not the number of frames, and accept only a complete paint at the new width.
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        t.until(at, [start], deadline - time.monotonic())
         pos = t.raw.index(start, at) + len(start)
-        t.until(pos, [end])
+        t.until(pos, [end], deadline - time.monotonic())
         at = t.raw.index(end, pos)
         raw = bytes(t.raw[pos:at]).decode()
         rows = re.split(r'\x1b\[\d+;1H', raw)
-        text = [re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', row).strip() for row in rows]
-        if len(text) >= 49 and title in text[1] and text[2] == '─' * width:
+        if len(rows) < 49:
+            continue
+        text = [re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', row).rstrip() for row in rows]
+        if title == 'Hanu':
+            if text[48].startswith('◆ Hanu') and text[46] == '─' * width:
+                return raw, '\n'.join(text[1:]), text[47]
+        elif title in text[1] and text[2] == '─' * width:
             return raw, '\n'.join(text[1:]), text[48]
     raise AssertionError(('missing full repaint', title, width))
 
@@ -65,9 +74,12 @@ def context(t):
 
 
 def warning(raw, text):
-    assert 'users removed 2, added 1' in text and 'tools altered 1' in text, text
-    for fact in ['check /context', 'users removed 2', 'tools altered 1']:
-        colors = re.findall(r'\x1b\[38;2;(\d+;\d+;\d+)m', raw[:raw.index(fact)])
+    # At full width the divider can wrap between "tools" and "altered".
+    joined = ' '.join(text.replace('─', ' ').split())
+    assert 'users removed 2, added 1 · tools altered 1' in joined, text
+    start = raw.index('check /context')
+    for fact in ['check /context', 'users removed 2', 'tools', 'altered 1']:
+        colors = re.findall(r'\x1b\[38;2;(\d+;\d+;\d+)m', raw[:raw.index(fact, start)])
         assert colors[-1] == GOLD, (fact, colors[-1])
 
 
