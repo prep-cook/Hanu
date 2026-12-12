@@ -172,7 +172,7 @@ hint: Bytes = .empty,
 done_msg: Bytes = .empty,
 unknown_effects: usize = 0,
 retry_reason: Bytes = .empty,
-meter: m.MeterSnapshot = .{},
+budget: m.Budget = .{},
 queued: usize = 0,
 wire: []const u8 = "offline",
 seq: u64 = 0,
@@ -418,7 +418,7 @@ pub fn update(s: *View, e: rt.Report) !void {
             s.running = null;
         },
         .tool_finished => {},
-        .meter => |meter| s.meter = meter,
+        .budget => |budget| s.budget = budget,
         .context_edited => _ = try s.block(.divider, "context edited", false),
         .connecting => |name| {
             if (s.seq == 0) s.wire = if (mem.eql(u8, name, "ws")) "ws?" else "sse?";
@@ -456,8 +456,12 @@ pub fn restore(s: *View, r: *rt) !void {
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
     const a = ar.allocator();
-    for (try r.session.tree().lineage(a, r.session.meta.head)) |node| try s.restoreNode(a, node.kind);
-    s.meter = r.meter;
+    for (try r.session.tree().lineage(a, r.session.meta.head)) |node| {
+        if (node.kind == .context_edit) {
+            try s.update(.{ .context_edited = try r.session.editSummary(node.id) });
+        } else try s.restoreNode(a, node.kind);
+    }
+    s.budget = r.budget;
     const intents = try r.session.pendingIntents(a);
     s.unknown_effects = intents.len;
     if (intents.len != 0) {
@@ -476,7 +480,7 @@ fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
     switch (kind) {
         .session_init => {},
         .user_message => |u| try s.update(.{ .user = u.text }),
-        .context_edit => try s.update(.context_edited),
+        .context_edit => unreachable,
         .model_turn => |turn| {
             if (turn.status == .incomplete) return s.finishIncomplete(turn.assistant_text, turn.reasoning_summary, turn.tool_calls);
             if (turn.reasoning_summary.len != 0) try s.final(.thought, turn.reasoning_summary, false);
@@ -971,15 +975,14 @@ fn footer(s: *View, a: A, w: v.Window, tick: i64) !void {
             right -|= 2;
         }
     }
-    const mtr = s.meter;
-    const turn = try a.print("turn {d}", .{mtr.turn});
-    const metrics = try a.print("ctx {s}/{s} · {s}", .{ try tokens(a, mtr.context), if (mtr.capacity == 0) "?" else try tokens(a, mtr.capacity), turn });
+    const b = s.budget;
+    const turn = try a.print("turn {d}", .{b.usage.turn});
+    const input = if (b.last_stale) "pre-edit" else if (b.last_in) |n| try tokens(a, n) else "?";
+    const metrics = try a.print("ctx {s}/{s} · {s}", .{ input, if (b.capacity == 0) "?" else try tokens(a, b.capacity), turn });
     const bar_len = 8;
-    const cache = mtr.capacity == 0;
-    const used = if (cache) mtr.cached else mtr.context;
-    const limit = if (cache) mtr.input else mtr.capacity;
-    const pct: u16 = @intCast(@min(100, @as(u128, used) * 100 / @max(1, limit)));
-    const percent = try a.print(" {d}%{s}  ", .{ pct, if (cache) " cache" else "" });
+    const cache = b.capacity == 0;
+    const pct = if (cache) b.cachePercent() else b.inputPercent();
+    const percent = if (pct) |p| try a.print(" {d}%{s}  ", .{ p, if (cache) " cache" else "" }) else " ?  ";
     const meter_width = theme.width(metrics) + bar_len + theme.width(percent);
     const room = right -| left;
     for ([_][]const u8{ "^O bash · ^P log · ^T think", "^O bash · ^P log", "^P log" }, 0..) |keys, i| {
@@ -995,9 +998,11 @@ fn footer(s: *View, a: A, w: v.Window, tick: i64) !void {
     const size = if (avail >= meter_width) meter_width else theme.width(text);
     var x = std.math.clamp((w.width - size) / 2, left, right - size);
     if (avail >= meter_width) {
-        const fill = (pct * bar_len + 50) / 100;
-        pal.fill(w, y, x, x + fill, "━", .{ .fg = pal.iris });
-        pal.fill(w, y, x + fill, x + bar_len, "─", .{ .fg = pal.highlight_med });
+        if (pct) |p| {
+            const fill = (@as(u16, p) * bar_len + 50) / 100;
+            pal.fill(w, y, x, x + fill, "━", .{ .fg = pal.iris });
+            pal.fill(w, y, x + fill, x + bar_len, "─", .{ .fg = pal.highlight_med });
+        }
         x = pal.write(w, y, x + bar_len, percent, quiet);
     }
     _ = pal.write(w, y, x, text, quiet);
@@ -1099,7 +1104,7 @@ test "scroll hint counts visual rows and clears unread output on fit, End and re
     try ui.update(.{ .text = "a\nb\nc\nd\ne\nf\ng\nabcdefghijklmnopqrstuvwxyz" });
     ui.scroll(-3);
     try ui.render(a, w, &.{});
-    try ui.update(.{ .meter = .{} });
+    try ui.update(.{ .budget = .{} });
     try ui.render(a, w, &.{});
     try t.expectEqualStrings("  b", try rowText(a, w, 2));
     try t.expect(mem.endsWith(u8, try rowText(a, w, 6), " ↑ 3L · End ↓ ──"));

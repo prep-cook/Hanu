@@ -34,7 +34,7 @@ test "valid edit before new nodes, stable branch head, torn tail repaired after 
         try t.expect(std.mem.startsWith(u8, (try s.snapshot(a)).bytes, note));
         const b = try s.putBlob(note);
         try t.expect(b.eql(s.tree().nodes[1].kind.context_edit.snapshot_blob));
-        try s.selectHead("alternate", .root, null);
+        _ = try s.selectHead("alternate", .root, null);
         end = try s.journal.length(t.io);
         try s.journal.writePositionalAll(t.io, "{\"half", end);
     }
@@ -45,7 +45,7 @@ test "valid edit before new nodes, stable branch head, torn tail repaired after 
         try t.expectEqual(m.NodeId.root, s.meta.head);
         try t.expectEqualStrings("alternate", s.meta.branch);
         try t.expectEqualStrings("", (try s.snapshot(a)).bytes);
-        try s.selectHead("main", head, null);
+        _ = try s.selectHead("main", head, null);
         try t.expect(std.mem.startsWith(u8, (try s.snapshot(a)).bytes, note));
     }
     try t.expectError(error.BaseEnvironmentMismatch, S.recover(t.allocator, t.io, tmp.dir, m.BlobHash.of("changed")));
@@ -173,7 +173,7 @@ test "telemetry travels with the published head and rebuilds old-format meta on 
     try t.expectEqual(.idle, r.meta.status);
     try t.expectEqual(@as(u64, 1), r.meta.turn_count);
     try t.expectEqual(@as(u64, 3), r.meta.usage.output);
-    try r.selectHead("main", .root, null);
+    _ = try r.selectHead("main", .root, null);
     try t.expectEqual(@as(u64, 0), r.meta.turn_count);
 }
 
@@ -191,7 +191,7 @@ test "selecting a head settles exactly the joined generation, never a recovered 
     try t.expectError(error.MissingResult, s.selectHead("alt", .root, .{ .guard = g, .results = &bad }));
     try t.expectError(error.EffectsUnknown, s.selectHead("alt", .root, null));
     const joined = [_]m.ToolExec{.{ .call_id = "joined", .cancelled = true }};
-    try s.selectHead("alt", .root, .{ .guard = g, .results = &joined });
+    _ = try s.selectHead("alt", .root, .{ .guard = g, .results = &joined });
     try t.expectEqual(@as(usize, 0), s.meta.intents.len);
     try t.expectEqual(0, s.meta.intent_details.len);
     try t.expectEqual(@as(usize, 1), s.tree().nodes.len);
@@ -228,7 +228,7 @@ fn lineage(_: void, smith: *t.Smith) !void {
             1, 2 => {
                 const dest = if (step == 1) 1 else smith.valueRangeAtMost(u8, 0, 3);
                 const head = if (op == 1) refs[dest] orelse refs[branch].? else smith.valueRangeAtMost(u8, 0, @intCast(count));
-                try store.selectHead(names[dest], @fromBackingInt(head), null);
+                _ = try store.selectHead(names[dest], @fromBackingInt(head), null);
                 branch = dest;
                 refs[dest] = head;
             },
@@ -274,7 +274,7 @@ test "the picker can revisit detached published ends but never adopt a synced un
         var s = try S.create(t.allocator, t.io, d.dir, init());
         defer s.close();
         kept = (try s.commit(try s.begin(a), &turn, 0)).head;
-        try s.selectHead("main", .root, null);
+        _ = try s.selectHead("main", .root, null);
         const g = try s.begin(a);
         const published = try d.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
         hidden = (try s.commit(g, &turn, 1)).head;
@@ -285,7 +285,7 @@ test "the picker can revisit detached published ends but never adopt a synced un
         defer s.close();
         try t.expect(s.boundary(kept) and !s.boundary(hidden));
         try t.expectError(error.InvalidBranch, s.selectHead("bad", hidden, null));
-        try s.selectHead("detached", kept, null);
+        _ = try s.selectHead("detached", kept, null);
         _ = try s.commit(try s.begin(a), &turn, 2);
         try t.expect(!s.boundary(hidden));
     }
@@ -312,10 +312,14 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
         try s.markIntent(g, .{ .call_id = call.call_id });
         const pass = try s.commit(g, &tool_turn, 1);
         try t.expectEqualStrings("ContextTooLarge", pass.diagnostic.?);
+        try t.expect(!pass.budget.last_stale and pass.edit == null);
+        const receipt = (try s.tree().get(pass.head)).kind.tool_exec.head_tail_output;
+        try t.expectEqual(1, std.mem.count(u8, receipt, "\n[meter "));
+        try t.expect(std.mem.find(u8, receipt, "pre-edit") == null);
         try t.expectEqualStrings(draft, try s.working.readFileAlloc(t.io, "context.jsonl.rejected", a, .unlimited));
         try t.expect(s.nodes.items.len == 3 and s.nodes.items[1].kind == .model_turn);
         try t.expect(std.mem.find(u8, (try s.snapshot(a)).bytes, "context edit rejected: ContextTooLarge") != null);
-        try s.selectHead("big", .root, null);
+        _ = try s.selectHead("big", .root, null);
         head = (try s.commit(try s.begin(a), &.{.{ .model_turn = .{ .assistant_text = payload } }}, 2)).head;
         const before = try s.begin(a);
         const len = s.nodes.items.len;
@@ -332,7 +336,7 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
     var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash);
     defer s.close();
     try t.expectEqual(head, (try s.begin(a)).pre_head);
-    try s.selectHead("main", .root, null);
+    _ = try s.selectHead("main", .root, null);
     _ = try s.commit(try s.begin(a), &turn, 4);
 }
 
@@ -419,7 +423,7 @@ test "acknowledge effects refuses live work and only advances idle metadata" {
         var s = try S.create(t.allocator, t.io, tmp.dir, init());
         defer s.close();
         const head = (try s.commit(try s.begin(a), &turn, 0)).head;
-        try s.selectHead("kept", head, null);
+        _ = try s.selectHead("kept", head, null);
         const g = try s.begin(a);
         try s.markIntent(g, .{ .call_id = "busy", .command = "touch never", .cwd = "/" });
         try t.expectError(error.TurnActive, s.acknowledgeEffects());
@@ -447,4 +451,169 @@ test "acknowledge effects refuses live work and only advances idle metadata" {
     try t.expectEqual(0, try s.acknowledgeEffects());
     try t.expectEqual(resolved.inode, (try tmp.dir.statFile(t.io, "meta.json", .{})).inode);
     _ = try s.begin(a);
+}
+
+test "frozen legacy journal checksum and receipt survive recovery without treating output as input" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    // Fixed hash of the pre-W4 canonical nodes, not computed by the code under test.
+    const line =
+        \\{"hash":"281d5fa0ee497884c8737d2f0ed852829ea8650db77df53ee82618f56881f817","nodes":[{"id":1,"parent_id":"root","kind":{"model_turn":{"assistant_text":"","reasoning_summary":"","tool_calls":[{"call_id":"x","name":"bash","args":{"command":"true","timeout_s":120,"cwd":null}}],"opaque_blobs":[],"usage":{"context":17,"capacity":4096,"input":12,"cached":5,"output":5,"cost_microusd":0,"turn":0,"elapsed_s":1},"status":"completed"}},"ts_ms":1},{"id":2,"parent_id":1,"kind":{"tool_exec":{"call_id":"x","command":"true","effective_cwd":"/","exit_code":0,"timed_out":false,"cancelled":false,"head_tail_output":"ok\n[meter ctx=0/0 in=0 cached=0 out=0 cost=$0.000000 turn=0 elapsed=0s]","total_bytes":2,"spill_path":null,"log_incomplete":false,"duration_ms":1,"next_shell":null}},"ts_ms":1}]}
+        \\
+    ;
+    const context =
+        \\{"kind":"assistant","text":"","tool_calls":[{"call_id":"x","name":"bash","args":{"command":"true","timeout_s":120}}]}
+        \\{"kind":"tool_output","call_id":"x","output":"ok\n[meter ctx=0/0 in=0 cached=0 out=0 cost=$0.000000 turn=0 elapsed=0s]"}
+        \\
+    ;
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, init());
+        defer s.close();
+        try s.journal.writePositionalAll(t.io, line, try s.journal.length(t.io));
+        const meta = try std.json.Stringify.valueAlloc(a, .{ .head = 2, .branch = "main", .branches = .{.{ .name = "main", .head = 2 }}, .epoch = 2, .intents = &[_][]const u8{}, .context_hash = m.BlobHash.of(context) }, .{});
+        try fs.atomic(t.io, s.dir, "meta.json", meta);
+    }
+    const original = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+    var r = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash);
+    defer r.close();
+    const snap = try r.snapshot(a);
+    try t.expectEqualStrings(original, try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
+    try t.expectEqualStrings(context, snap.bytes);
+    try t.expectEqualStrings(context, try r.working.readFileAlloc(t.io, "context.jsonl", a, .unlimited));
+    const b = snap.budget;
+    try t.expectEqualDeep(r.meta.usage, b.usage);
+    try t.expectEqual(17, b.usage.context);
+    try t.expectEqual(12, b.last_in.?);
+    try t.expectEqual(5, b.last_cached.?);
+    try t.expectEqual(5, b.last_out.?);
+    try t.expect(b.capacity == 0 and b.usage.capacity == 4096 and b.inputPercent() == null);
+    const configured = b.configured(120);
+    try t.expectEqualDeep(r.meta.usage, configured.usage);
+    try t.expectEqual(@as(?u8, 10), configured.inputPercent());
+    try t.expectEqual(1, b.usage.turn);
+}
+
+test "closed user and tool edits are accepted, reported against their own parent and recoverable" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const user = "{\"kind\":\"user\",\"text\":\"hello\"}\n";
+    const done = "{\"kind\":\"assistant\",\"text\":\"ok\"}\n";
+    const call = "{\"kind\":\"assistant\",\"text\":\"\",\"tool_calls\":[{\"call_id\":\"x\",\"args\":{\"command\":\"true\"}}]}\n";
+    const forged =
+        \\{"kind":"assistant","tool_calls":[{"call_id":"fake","args":{"command":"true"}}]}
+        \\{"kind":"tool_output","call_id":"fake","output":"ok"}
+    ;
+    var edits: std.ArrayList(struct { id: m.NodeId, summary: m.EditSummary }) = .empty;
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, init());
+        defer s.close();
+        const g = try s.begin(a);
+        try s.markIntent(g, .{ .call_id = "x" });
+        const base = try s.commit(g, &.{
+            turn[0],
+            .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "x", .args = .{ .command = "true" } }} } },
+            .{ .tool_exec = .{ .call_id = "x", .head_tail_output = "ok", .exit_code = 0 } },
+        }, 1);
+        const output = (try s.tree().get(base.head)).kind.tool_exec.head_tail_output;
+        const preserved = try a.print("{{ \"output\": {f}, \"call_id\": \"x\", \"kind\": \"tool_output\" }}\n", .{std.json.fmt(output, .{})});
+        const reflow = "{ \"text\": \"hello\", \"kind\": \"user\" }\n" ++
+            "{\"tool_calls\":[{\"args\":{\"timeout_s\":120,\"command\":\"true\"}, \"name\":\"bash\", \"call_id\":\"x\"}],\"text\":\"\",\"kind\":\"assistant\"}\n";
+        const changed = user ++ "{\"kind\":\"assistant\",\"tool_calls\":[{\"call_id\":\"x\",\"args\":{\"command\":\"false\"}}]}\n";
+        const Case = struct { draft: []const u8, rows: usize = 3, notes: usize = 0, removed: usize = 0, added: usize = 0, altered: usize = 0 };
+        for ([_]Case{
+            .{ .draft = user ++ done ++ note, .notes = 1 },
+            .{ .draft = note, .rows = 1, .notes = 1, .removed = 1 },
+            .{ .draft = "{\"kind\":\"user\",\"text\":\"other\"}\n" ++ done, .rows = 2, .removed = 1, .added = 1 },
+            .{ .draft = try std.mem.concat(a, u8, &.{ changed, preserved }), .altered = 1 },
+            .{ .draft = user ++ call ++ "{\"kind\":\"tool_output\",\"call_id\":\"x\",\"output\":\"fake\"}\n", .altered = 1 },
+            .{ .draft = user ++ forged, .altered = 2 },
+            .{ .draft = try std.mem.concat(a, u8, &.{ reflow, preserved }) },
+        }) |case| {
+            _ = try s.selectHead("main", base.head, null);
+            const guard = try s.begin(a);
+            try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, guard), .data = case.draft });
+            const result = try s.commit(guard, &turn, 2);
+            try t.expect(result.diagnostic == null);
+            const id = result.edit.?;
+            const summary = try s.editSummary(id);
+            try t.expectEqualDeep(m.EditSummary{
+                .before_bytes = guard.snapshot.bytes.len,
+                .after_bytes = case.draft.len,
+                .before_rows = 3,
+                .after_rows = case.rows,
+                .after_notes = case.notes,
+                .users_removed = case.removed,
+                .users_added = case.added,
+                .tools_altered = case.altered,
+            }, summary);
+            try t.expect(std.mem.startsWith(u8, (try s.snapshot(a)).bytes, case.draft));
+            try t.expectEqual(case.rows + 2, result.budget.file.rows);
+            try t.expectEqual(case.notes, result.budget.file.notes);
+            try t.expectEqual(2, result.budget.lineage_users);
+            try t.expectEqual(2 - case.removed + case.added, result.budget.file.users);
+            try edits.append(a, .{ .id = id, .summary = summary });
+        }
+    }
+    var r = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash);
+    defer r.close();
+    const head = r.meta.head;
+    const epoch = r.meta.epoch;
+    for (edits.items) |edit| try t.expectEqualDeep(edit.summary, try r.editSummary(edit.id));
+    try t.expectEqual(head, r.meta.head);
+    try t.expectEqual(epoch, r.meta.epoch);
+    try t.expectError(error.InvalidEditBase, r.editSummary(head));
+}
+
+test "incomplete turns roll back pending users and do not refresh a pre-edit measurement" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const partial = [_]m.NodeKind{
+        .{ .user_message = .{ .text = "gone" } },
+        .{ .user_message = .{ .text = "also gone", .source = .steer } },
+        .{ .model_turn = .{ .status = .incomplete, .usage = .{ .input = 99, .cached = 88, .output = 77, .cost_microusd = 66 } } },
+    };
+    const complete = [_]m.NodeKind{
+        .{ .user_message = .{ .text = "kept" } },
+        .{ .model_turn = .{ .assistant_text = "answer", .usage = .{ .input = 3, .cached = 1, .output = 2 } } },
+    };
+    var stale: m.Budget = undefined;
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, init());
+        defer s.close();
+        const g = try s.begin(a);
+        try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = note });
+        const zero = (try s.commit(g, &partial, 1)).budget;
+        try t.expect(zero.last_stale and zero.usage.turn == 0 and zero.last_in == null);
+        try t.expectEqual(0, zero.lineage_users);
+        stale = (try s.commit(try s.begin(a), &complete, 2)).budget;
+        try t.expect(stale.last_stale and stale.last_in == 3 and stale.last_cached == 1 and stale.last_out == 2);
+        try t.expectEqual(1, stale.lineage_users);
+        try t.expectEqual(1, stale.file.users);
+        try t.expectEqualDeep(stale, (try s.commit(try s.begin(a), &partial, 3)).budget);
+        try t.expectEqualDeep(stale.usage, s.meta.usage);
+    }
+    var r = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash);
+    defer r.close();
+    try t.expectEqualDeep(stale, (try r.snapshot(a)).budget);
+    const fresh = (try r.commit(try r.begin(a), &complete, 4)).budget;
+    try t.expect(!fresh.last_stale and fresh.usage.turn == 2);
+    try t.expectEqual(2, fresh.file.users);
+    try t.expectEqual(2, fresh.lineage_users);
+    const g = try r.begin(a);
+    try r.working.writeFile(t.io, .{ .sub_path = try r.draftPath(a, g), .data = note });
+    const next = try r.commit(g, &complete, 5);
+    try t.expect(next.budget.last_stale and next.budget.context_edits == 2);
+    const summary = try r.editSummary(next.edit.?);
+    try t.expectEqual(2, summary.users_removed);
+    try t.expectEqual(5, summary.before_rows);
+    try t.expectEqualStrings(try a.print("context edited · bytes {d} → {d} · rows 5 → 1 · notes 1 · users removed 2, added 0 · tools altered 0", .{ fresh.file.bytes, note.len }), try m.feedback.editSummary(a, summary));
 }

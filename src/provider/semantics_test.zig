@@ -11,7 +11,10 @@ test "one codec: hydrate authorized reasoning, full vs incremental input and exa
     _ = try s.feed("{\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}");
     _ = try s.feed("{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"why\"}");
     const turn = (try s.feed("{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs\",\"encrypted_content\":\"cipher\"},{\"type\":\"function_call\",\"call_id\":\"x\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}],\"usage\":{\"input_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":3},\"output_tokens\":2,\"total_tokens\":7}}}")).completed;
+    try t.expectEqual(@as(u64, 5), turn.model.usage.context);
+    try t.expectEqual(@as(u64, 5), turn.model.usage.input);
     try t.expectEqual(@as(u64, 3), turn.model.usage.cached);
+    try t.expectEqual(@as(u64, 2), turn.model.usage.output);
     try t.expectEqualStrings("why", turn.model.reasoning_summary);
     try t.expectEqualStrings("true", turn.model.tool_calls[0].args.command);
     const history = try a.print("{{\"kind\":\"assistant\",\"opaque_ref\":\"{s}\",\"tool_calls\":[{{\"call_id\":\"x\",\"args\":{{\"command\":\"true\"}}}}]}}\n{{\"kind\":\"tool_output\",\"call_id\":\"x\",\"output\":\"ok\"}}\n", .{turn.blobs[0].hash.hex()});

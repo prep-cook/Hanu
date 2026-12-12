@@ -63,3 +63,61 @@ pub fn failureSummary(a: A, s: m.TurnSummary) !?[]const u8 {
     if (s.failed == 0 and s.timed_out == 0 and s.cancelled == 0) return null;
     return try a.print("Bash: {d} call{s} · {d} failed · {d} timed out · {d} cancelled", .{ s.total, if (s.total == 1) "" else "s", s.failed, s.timed_out, s.cancelled });
 }
+
+fn amount(buf: *[20]u8, n: ?u64) []const u8 {
+    return std.fmt.bufPrint(buf, "{d}", .{n orelse return "?"}) catch unreachable;
+}
+
+fn cost(buf: *[24]u8, micro: u64) []const u8 {
+    if (micro == 0) return "?";
+    return std.fmt.bufPrint(buf, "${d}.{d:0>6}", .{ micro / 1_000_000, micro % 1_000_000 }) catch unreachable;
+}
+
+fn capacity(buf: *[25]u8, n: u64) []const u8 {
+    if (n == 0) return "?";
+    return std.fmt.bufPrint(buf, "{d}(cfg)", .{n}) catch unreachable;
+}
+
+/// Seal only new receipts. Historical output (including its meter) is data.
+pub fn formatForModel(a: A, b: m.Budget, tool: m.ToolExec) ![]const u8 {
+    var input: [20]u8 = undefined;
+    var cap: [25]u8 = undefined;
+    var price: [24]u8 = undefined;
+    var exit: [8]u8 = undefined;
+    const result = switch (tool.state()) {
+        .cancelled => "cancelled",
+        .timed_out => "timeout",
+        .ok, .failed => if (tool.exit_code) |code| try std.fmt.bufPrint(&exit, "exit:{d}", .{code}) else "no_exit_code",
+        .queued, .running, .not_started, .unknown => unreachable,
+    };
+    const u = b.usage;
+    return a.print("{s}\n[meter last_in={s}/{s} file={d}/{d} total_in={d} cached={d} total_out={d} cost={s} turn={d} elapsed={d}s result={s}]", .{
+        tool.head_tail_output, if (b.last_stale) "(pre-edit)" else amount(&input, b.last_in), capacity(&cap, b.capacity),
+        b.file.bytes,          b.file.limit,                                                  u.input,
+        u.cached,              u.output,                                                      cost(&price, u.cost_microusd),
+        u.turn,                u.elapsed_s,                                                   result,
+    });
+}
+
+pub fn budgetSummary(a: A, b: m.Budget) ![]const u8 {
+    var input: [20]u8 = undefined;
+    var cached: [20]u8 = undefined;
+    var output: [20]u8 = undefined;
+    var cap: [25]u8 = undefined;
+    var price: [24]u8 = undefined;
+    var rate: [4]u8 = undefined;
+    const hit = if (b.cachePercent()) |pct| try std.fmt.bufPrint(&rate, "{d}%", .{pct}) else "?";
+    const u = b.usage;
+    return a.print("last_in={s}{s}/{s} last_cached={s} last_out={s} · total_in={d} cached={d} ({s}) total_out={d} cost={s} turn={d} elapsed={d}s · file={d}/{d} bytes rows={d} notes={d} users={d} lineage_users={d}", .{
+        amount(&input, b.last_in), if (b.last_stale) "(pre-edit)" else "", capacity(&cap, b.capacity), amount(&cached, b.last_cached), amount(&output, b.last_out),
+        u.input,                   u.cached,                               hit,                        u.output,                       cost(&price, u.cost_microusd),
+        u.turn,                    u.elapsed_s,                            b.file.bytes,               b.file.limit,                   b.file.rows,
+        b.file.notes,              b.file.users,                           b.lineage_users,
+    });
+}
+
+pub fn editSummary(a: A, e: m.EditSummary) ![]const u8 {
+    return a.print("context edited · bytes {d} → {d} · rows {d} → {d} · notes {d} · users removed {d}, added {d} · tools altered {d}", .{
+        e.before_bytes, e.after_bytes, e.before_rows, e.after_rows, e.after_notes, e.users_removed, e.users_added, e.tools_altered,
+    });
+}

@@ -4,7 +4,8 @@ const m = @import("types.zig");
 const A = std.mem.Allocator;
 pub const max_bytes = 8 * 1024 * 1024;
 pub const ResolvedBlob = struct { hash: m.BlobHash, bytes: []const u8 };
-pub const WorkingSnapshot = struct { bytes: []const u8, shell: m.ShellSnapshot, closed: bool, allowed: []const m.BlobHash };
+pub const WorkingSnapshot = struct { bytes: []const u8, shell: m.ShellSnapshot, closed: bool, allowed: []const m.BlobHash, budget: m.Budget };
+pub const FileStats = struct { bytes: usize = 0, limit: usize = max_bytes, rows: usize = 0, notes: usize = 0, users: usize = 0 };
 pub const Row = struct {
     kind: enum { user, assistant, tool_output, note },
     id: ?[]const u8 = null,
@@ -20,6 +21,89 @@ pub const Row = struct {
         return if (row.opaque_ref) |*ref| @as(*const [1][]const u8, ref) else row.opaque_refs orelse &.{};
     }
 };
+
+const Rows = struct {
+    lines: std.mem.SplitIterator(u8, .scalar),
+    stats: FileStats,
+
+    fn init(bytes: []const u8) !Rows {
+        if (bytes.len > max_bytes) return error.ContextTooLarge;
+        return .{ .lines = std.mem.splitScalar(u8, bytes, '\n'), .stats = .{ .bytes = bytes.len } };
+    }
+
+    fn next(rows: *Rows, a: A) !?Row {
+        const raw = rows.lines.next() orelse return null;
+        if (raw.len == 0 and rows.lines.index == null) return null;
+        const row = std.json.parseFromSliceLeaky(Row, a, raw, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidJsonl,
+        };
+        rows.stats.rows += 1;
+        if (row.kind == .note) rows.stats.notes += 1;
+        if (row.kind == .user) rows.stats.users += 1;
+        return row;
+    }
+};
+
+fn sameCall(old: m.Call, new: m.Call) bool {
+    const eql = std.mem.eql;
+    if (!eql(u8, old.name, new.name) or !eql(u8, old.args.command, new.args.command) or old.args.timeout_s != new.args.timeout_s) return false;
+    return if (old.args.cwd) |cwd| eql(u8, cwd, new.args.cwd orelse return false) else new.args.cwd == null;
+}
+
+/// Compare two closed projections, not the journal or the next turn. Deleting a
+/// call and its results is compression; only surviving or added facts can differ.
+pub fn editSummary(gpa: A, before: []const u8, after: []const u8) !m.EditSummary {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var users = std.StringHashMap(usize).init(a);
+    var calls = std.StringHashMap(m.Call).init(a);
+    var outputs = std.StringHashMap([]const u8).init(a);
+    var old = try Rows.init(before);
+    var new = try Rows.init(after);
+    while (try old.next(a)) |row| switch (row.kind) {
+        .user => {
+            const n = try users.getOrPutValue(row.text orelse return error.InvalidRow, 0);
+            n.value_ptr.* += 1;
+        },
+        .assistant => for (row.tool_calls orelse &.{}) |call| try calls.put(call.call_id, call),
+        .tool_output => try outputs.put(row.call_id orelse return error.InvalidRow, row.output orelse return error.InvalidRow),
+        .note => {},
+    };
+    var matched: usize = 0;
+    var altered: usize = 0;
+    while (try new.next(a)) |row| switch (row.kind) {
+        .user => if (users.getPtr(row.text orelse return error.InvalidRow)) |n| {
+            if (n.* != 0) {
+                n.* -= 1;
+                matched += 1;
+            }
+        },
+        .assistant => for (row.tool_calls orelse &.{}) |call| {
+            if (calls.get(call.call_id)) |prior| if (sameCall(prior, call)) continue;
+            altered += 1;
+            break;
+        },
+        .tool_output => {
+            const output = row.output orelse return error.InvalidRow;
+            if (outputs.get(row.call_id orelse return error.InvalidRow)) |prior| if (std.mem.eql(u8, prior, output)) continue;
+            altered += 1;
+        },
+        .note => {},
+    };
+    return .{
+        .before_bytes = before.len,
+        .after_bytes = after.len,
+        .before_rows = old.stats.rows,
+        .after_rows = new.stats.rows,
+        .after_notes = new.stats.notes,
+        .users_removed = old.stats.users - matched,
+        .users_added = new.stats.users - matched,
+        .tools_altered = altered,
+    };
+}
+
 fn authorize(ref: []const u8, allowed: []const m.BlobHash) !void {
     const h = m.BlobHash.parse(ref) catch return error.InvalidOpaqueRef;
     for (allowed) |ok| if (h.eql(ok)) return;
@@ -27,11 +111,11 @@ fn authorize(ref: []const u8, allowed: []const m.BlobHash) !void {
 }
 
 pub fn validateWorkingContext(gpa: A, bytes: []const u8, allowed: []const m.BlobHash) !void {
-    return validateForTurn(gpa, bytes, allowed, &.{});
+    _ = try validateForTurn(gpa, bytes, allowed, &.{});
 }
 /// An edited past must not introduce a call ID that is already in the in-flight batch.
-pub fn validateForTurn(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, reserved: []const []const u8) !void {
-    if (bytes.len > max_bytes) return error.ContextTooLarge;
+pub fn validateForTurn(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, reserved: []const []const u8) !FileStats {
+    var rows = try Rows.init(bytes);
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
@@ -39,13 +123,7 @@ pub fn validateForTurn(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, r
     for (reserved) |id| try seen.put(id, {});
     var pending: []const m.Call = &.{};
     var user_open = false;
-    var lines = std.mem.splitScalar(u8, bytes, '\n');
-    while (lines.next()) |raw| {
-        if (raw.len == 0 and lines.index == null) break;
-        const row = std.json.parseFromSliceLeaky(Row, a, raw, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return error.InvalidJsonl,
-        };
+    while (try rows.next(a)) |row| {
         if (row.kind != .tool_output and (pending.len != 0 or row.call_id != null or row.output != null or row.meter != null)) return error.UnclosedCalls;
         if (row.kind != .assistant and (row.opaque_ref != null or row.opaque_refs != null or row.tool_calls != null)) return error.InvalidRow;
         switch (row.kind) {
@@ -71,6 +149,7 @@ pub fn validateForTurn(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, r
         }
     }
     if (pending.len != 0 or user_open) return error.OpenTurn;
+    return rows.stats;
 }
 fn appendRow(a: A, out: *std.ArrayList(u8), row: Row) !void {
     const line = try std.json.Stringify.valueAlloc(a, row, .{ .emit_null_optional_fields = false });
@@ -101,68 +180,85 @@ pub fn materialize(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const Re
     for (path, 0..) |n, i| if (n.kind == .context_edit) {
         start = i;
     };
+    var budget: m.Budget = .{};
+    var staged_users: usize = 0;
+    var staged_usage: ?m.MeterSnapshot = null;
+    var last_edit: ?u64 = null;
     var committed: usize = 0;
     var staged_shell = shell;
     var pending: []const m.Call = &.{};
     var closed = true;
     // Check/advance shell and turn boundaries for the whole lineage, but serialize
     // only the suffix following the last edit. Later blobs cannot authorize an earlier edit.
-    for (path[1..], 1..) |n, i| switch (n.kind) {
-        .session_init => unreachable,
-        .context_edit => |edit| {
-            if (!closed) return error.InvalidEditBase;
-            if (i == start) {
-                const baseline = try lookup(resolved, edit.snapshot_blob);
-                try validateWorkingContext(tmp, baseline, allowed.items);
-                try out.appendSlice(a, baseline);
-                committed = out.items.len;
-            }
-        },
-        .user_message => |msg| {
-            if (pending.len != 0) return error.UnclosedCalls;
-            if (i > start) try appendRow(a, &out, .{ .kind = .user, .text = msg.text });
-            closed = false;
-        },
-        .model_turn => |turn| {
-            if (pending.len != 0) return error.UnclosedCalls;
-            if (turn.status == .incomplete) {
-                out.shrinkRetainingCapacity(committed);
-                closed = true;
-                continue;
-            }
-            try allowed.appendSlice(tmp, turn.opaque_blobs);
-            if (i > start) {
-                const refs = try tmp.alloc([]const u8, turn.opaque_blobs.len);
-                for (turn.opaque_blobs, refs) |hash, *ref| {
-                    ref.* = try tmp.dupe(u8, &hash.hex());
+    for (path[1..], 1..) |n, i| {
+        switch (n.kind) {
+            .session_init => unreachable,
+            .context_edit => |edit| {
+                if (!closed) return error.InvalidEditBase;
+                budget.context_edits += 1;
+                last_edit = budget.usage.turn;
+                if (i == start) {
+                    const baseline = try lookup(resolved, edit.snapshot_blob);
+                    try validateWorkingContext(tmp, baseline, allowed.items);
+                    try out.appendSlice(a, baseline);
                 }
-                try appendRow(a, &out, .{ .kind = .assistant, .text = turn.assistant_text, .tool_calls = if (turn.tool_calls.len == 0) null else turn.tool_calls, .opaque_ref = if (refs.len == 1) refs[0] else null, .opaque_refs = if (refs.len > 1) refs else null });
+            },
+            .user_message => |msg| {
+                if (pending.len != 0) return error.UnclosedCalls;
+                staged_users += 1;
+                if (i > start) try appendRow(a, &out, .{ .kind = .user, .text = msg.text });
+                closed = false;
+            },
+            .model_turn => |turn| {
+                if (pending.len != 0) return error.UnclosedCalls;
+                if (turn.status == .incomplete) {
+                    staged_users = 0;
+                    out.shrinkRetainingCapacity(committed);
+                    closed = true;
+                    continue;
+                }
+                staged_usage = turn.usage;
+                try allowed.appendSlice(tmp, turn.opaque_blobs);
+                if (i > start) {
+                    const refs = try tmp.alloc([]const u8, turn.opaque_blobs.len);
+                    for (turn.opaque_blobs, refs) |hash, *ref| {
+                        ref.* = try tmp.dupe(u8, &hash.hex());
+                    }
+                    try appendRow(a, &out, .{ .kind = .assistant, .text = turn.assistant_text, .tool_calls = if (turn.tool_calls.len == 0) null else turn.tool_calls, .opaque_ref = if (refs.len == 1) refs[0] else null, .opaque_refs = if (refs.len > 1) refs else null });
+                }
+                pending = turn.tool_calls;
+                closed = pending.len == 0;
+            },
+            .tool_exec => |tool| {
+                if (pending.len == 0 or !std.mem.eql(u8, pending[0].call_id, tool.call_id)) return error.UnmatchedOutput;
+                if (i > start) {
+                    const text = if (tool.spill_path) |p| try tmp.print("{s}\n[archive: {s}; {d} bytes observed{s}]", .{ tool.head_tail_output, p, tool.total_bytes, if (tool.log_incomplete) "; incomplete" else "" }) else if (tool.log_incomplete) try tmp.print("{s}\n[output incomplete]", .{tool.head_tail_output}) else tool.head_tail_output;
+                    try appendRow(a, &out, .{ .kind = .tool_output, .call_id = tool.call_id, .output = text });
+                }
+                pending = pending[1..];
+                if (tool.next_shell) |s| {
+                    if (tool.cancelled or tool.timed_out or tool.exit_code == null) return error.InvalidShellCommit;
+                    staged_shell = s;
+                }
+                if (pending.len == 0) {
+                    closed = true;
+                    shell = staged_shell;
+                }
+            },
+        }
+        if (closed) {
+            committed = out.items.len;
+            if (staged_usage) |usage| {
+                budget = budget.measured(usage);
+                budget.lineage_users += staged_users;
+                staged_users = 0;
+                staged_usage = null;
             }
-            pending = turn.tool_calls;
-            closed = pending.len == 0;
-            if (closed) committed = out.items.len;
-        },
-        .tool_exec => |tool| {
-            if (pending.len == 0 or !std.mem.eql(u8, pending[0].call_id, tool.call_id)) return error.UnmatchedOutput;
-            if (i > start) {
-                const text = if (tool.spill_path) |p| try tmp.print("{s}\n[archive: {s}; {d} bytes observed{s}]", .{ tool.head_tail_output, p, tool.total_bytes, if (tool.log_incomplete) "; incomplete" else "" }) else if (tool.log_incomplete) try tmp.print("{s}\n[output incomplete]", .{tool.head_tail_output}) else tool.head_tail_output;
-                try appendRow(a, &out, .{ .kind = .tool_output, .call_id = tool.call_id, .output = text });
-            }
-            pending = pending[1..];
-            if (tool.next_shell) |s| {
-                if (tool.cancelled or tool.timed_out or tool.exit_code == null) return error.InvalidShellCommit;
-                staged_shell = s;
-            }
-            if (pending.len == 0) {
-                closed = true;
-                committed = out.items.len;
-                shell = staged_shell;
-            }
-        },
-    };
+        }
+    }
     out.shrinkRetainingCapacity(committed);
-    try validateWorkingContext(tmp, out.items, allowed.items);
+    const file = try validateForTurn(tmp, out.items, allowed.items, &.{});
     const refs = try a.dupe(m.BlobHash, allowed.items);
     errdefer a.free(refs);
-    return .{ .bytes = try out.toOwnedSlice(a), .shell = shell, .closed = closed, .allowed = refs };
+    return .{ .bytes = try out.toOwnedSlice(a), .shell = shell, .closed = closed, .allowed = refs, .budget = budget.projected(file, last_edit) };
 }

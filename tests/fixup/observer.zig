@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) !void {
             obs.fail_cwd = true;
             try std.testing.expectError(error.ObserverRejected, r.drainCommands());
             try r.run("THREE"); // do not mask a reset regression by recreating the runtime
-            try std.testing.expectEqual(@as(u64, 2), r.meter.turn);
+            try std.testing.expectEqual(@as(u64, 2), r.budget.usage.turn);
             return;
         }
         try std.testing.expectError(error.ObserverRejected, r.run("BATCH"));

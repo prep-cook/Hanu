@@ -53,21 +53,69 @@ pub const MeterSnapshot = struct {
         m.cost_microusd +|= turn_usage.cost_microusd;
         m.elapsed_s = turn_usage.elapsed_s;
     }
-    /// Seal a newly observed result; historical tool output is replayed verbatim.
-    pub fn formatForModel(m: MeterSnapshot, a: std.mem.Allocator, tool: ToolExec) ![]const u8 {
-        var capacity_buf: [20]u8 = undefined;
-        var cost_buf: [24]u8 = undefined;
-        var exit_buf: [8]u8 = undefined;
-        const capacity = if (m.capacity == 0) "?" else try std.fmt.bufPrint(&capacity_buf, "{d}", .{m.capacity});
-        const cost = if (m.cost_microusd == 0) "?" else try std.fmt.bufPrint(&cost_buf, "${d}.{d:0>6}", .{ m.cost_microusd / 1_000_000, m.cost_microusd % 1_000_000 });
-        const result = switch (tool.state()) {
-            .cancelled => "cancelled",
-            .timed_out => "timeout",
-            .ok, .failed => if (tool.exit_code) |code| try std.fmt.bufPrint(&exit_buf, "exit:{d}", .{code}) else "no_exit_code",
-            .queued, .running, .not_started, .unknown => unreachable,
-        };
-        return a.print("{s}\n[meter ctx={d}/{s} in={d} cached={d} out={d} cost={s} turn={d} elapsed={d}s result={s}]", .{ tool.head_tail_output, m.context, capacity, m.input, m.cached, m.output, cost, m.turn, m.elapsed_s, result });
+};
+
+/// A projection, never part of a journal node. Preserve usage verbatim for
+/// meta; neither its historical context nor its capacity drives this view.
+pub const Budget = struct {
+    usage: MeterSnapshot = .{},
+    capacity: u64 = 0,
+    last_in: ?u64 = null,
+    last_cached: ?u64 = null,
+    last_out: ?u64 = null,
+    last_stale: bool = false,
+    file: context.FileStats = .{},
+    lineage_users: usize = 0,
+    context_edits: u64 = 0,
+
+    pub fn configured(b: Budget, window: u64) Budget {
+        var view = b;
+        view.capacity = window;
+        return view;
     }
+
+    pub fn measured(b: Budget, u: MeterSnapshot) Budget {
+        var next = b;
+        next.usage.include(u);
+        next.last_in = u.input;
+        next.last_cached = u.cached;
+        next.last_out = u.output;
+        next.last_stale = false;
+        return next;
+    }
+
+    /// An edit precedes the turn whose tools made it in the journal. Only the
+    /// second completed turn after that node has measured the changed input.
+    pub fn projected(b: Budget, file: context.FileStats, last_edit: ?u64) Budget {
+        var view = b;
+        view.file = file;
+        if (last_edit) |at| view.last_stale = view.usage.turn - at <= 1;
+        return view;
+    }
+
+    fn percent(used: ?u64, limit: u64) ?u8 {
+        if (limit == 0) return null;
+        return @intCast(@min(100, @as(u128, used orelse return null) * 100 / limit));
+    }
+
+    pub fn inputPercent(b: Budget) ?u8 {
+        return if (b.last_stale) null else percent(b.last_in, b.capacity);
+    }
+
+    pub fn cachePercent(b: Budget) ?u8 {
+        return percent(b.usage.cached, b.usage.input);
+    }
+};
+
+pub const EditSummary = struct {
+    before_bytes: usize = 0,
+    after_bytes: usize = 0,
+    before_rows: usize = 0,
+    after_rows: usize = 0,
+    after_notes: usize = 0,
+    users_removed: usize = 0,
+    users_added: usize = 0,
+    tools_altered: usize = 0,
 };
 pub const CommandSpec = struct { command: []const u8, timeout_s: u32 = 120, cwd: ?[]const u8 = null };
 pub const Call = struct { call_id: []const u8, name: []const u8 = "bash", args: CommandSpec };

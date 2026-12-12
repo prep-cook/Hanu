@@ -31,15 +31,11 @@ pub const Meta = struct {
         meta.intents = &.{};
         meta.intent_details = &.{};
     }
-    fn account(meta: *Meta, k: m.NodeKind) void {
-        switch (k) {
-            .context_edit => meta.context_edits += 1,
-            .model_turn => |v| if (v.status == .completed) {
-                meta.usage.include(v.usage);
-                meta.turn_count = meta.usage.turn;
-            },
-            else => {},
-        }
+    fn project(meta: *Meta, snap: c.WorkingSnapshot) void {
+        meta.cwd = snap.shell.cwd;
+        meta.usage = snap.budget.usage;
+        meta.turn_count = meta.usage.turn;
+        meta.context_edits = snap.budget.context_edits;
     }
 };
 const Record = struct { hash: []const u8, nodes: []const m.EventNode };
@@ -88,7 +84,7 @@ pub fn create(a: A, io: Io, dir: Io.Dir, init: m.SessionInit) !Session {
     errdefer s.close();
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
-    try s.publish(ar.allocator(), &.{.{ .id = .root, .parent_id = null, .kind = .{ .session_init = init } }});
+    _ = try s.publish(ar.allocator(), &.{.{ .id = .root, .parent_id = null, .kind = .{ .session_init = init } }});
     return s;
 }
 pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash) !Session {
@@ -138,7 +134,8 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash) !Session {
     next.unpublished = excluded.items;
     next.record_tip = s.ends.items[s.ends.items.len - 1];
     next.epoch = try advance(meta.epoch);
-    try s.restoreTelemetry(tmp, &next, snap.shell.cwd);
+    next.status = .idle;
+    next.project(snap);
     try s.writeMeta(next);
     try fs.atomic(io, s.working, "context.jsonl", snap.bytes);
     try s.removeDraft(meta.epoch);
@@ -230,7 +227,7 @@ pub fn putBlob(s: *Session, bytes: []const u8) !m.BlobHash {
     try fs.atomic(s.io, s.blobs, &h.hex(), bytes);
     return h;
 }
-fn project(s: *Session, a: A, candidate: m.EventTree, head: m.NodeId) !c.WorkingSnapshot {
+fn project(s: *const Session, a: A, candidate: m.EventTree, head: m.NodeId) !c.WorkingSnapshot {
     var walk = candidate.ancestors(head);
     while (try walk.next()) |node| if (node.kind == .context_edit) {
         const h = node.kind.context_edit.snapshot_blob;
@@ -240,8 +237,23 @@ fn project(s: *Session, a: A, candidate: m.EventTree, head: m.NodeId) !c.Working
     };
     return c.materialize(a, candidate, head, &.{});
 }
-pub fn snapshot(s: *Session, a: A) !c.WorkingSnapshot {
+pub fn snapshot(s: *const Session, a: A) !c.WorkingSnapshot {
     return s.project(a, s.tree(), s.meta.head);
+}
+const Edit = struct { before: []const u8, after: []const u8 };
+fn readChange(s: *const Session, a: A, node: *const m.EventNode) !Edit {
+    if (node.kind != .context_edit) return error.InvalidEditBase;
+    const edit = node.kind.context_edit;
+    const prior = try s.project(a, s.tree(), node.parent_id.?);
+    if (!prior.closed or !m.BlobHash.of(prior.bytes).eql(edit.prev_hash)) return error.InvalidEditBase;
+    return .{ .before = prior.bytes, .after = try fs.readBlob(a, s.io, s.blobs, edit.snapshot_blob, c.max_bytes) };
+}
+/// The working file may already be a draft for another generation or branch.
+pub fn editSummary(s: *const Session, id: m.NodeId) !m.EditSummary {
+    var ar = std.heap.ArenaAllocator.init(s.gpa);
+    defer ar.deinit();
+    const change = try s.readChange(ar.allocator(), try s.tree().get(id));
+    return c.editSummary(s.gpa, change.before, change.after);
 }
 fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
     if (batch.len == 0) return error.EmptyBatch;
@@ -259,11 +271,7 @@ fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
             .model_turn => |turn| for (turn.opaque_blobs) |h| {
                 _ = try s.getBlob(ar.allocator(), h);
             },
-            .context_edit => |edit| {
-                const prior = try s.project(ar.allocator(), s.tree(), n.parent_id.?);
-                if (!prior.closed or !m.BlobHash.of(prior.bytes).eql(edit.prev_hash)) return error.InvalidEditBase;
-                _ = try fs.readBlob(ar.allocator(), s.io, s.blobs, edit.snapshot_blob, c.max_bytes);
-            },
+            .context_edit => _ = try s.readChange(ar.allocator(), &n),
             else => {},
         }
     }
@@ -290,14 +298,6 @@ fn writeMeta(s: *Session, meta: Meta) !void {
     s.meta_mem = fresh;
     s.meta = owned;
 }
-fn restoreTelemetry(s: *Session, a: A, next: *Meta, cwd: []const u8) !void {
-    next.status = .idle;
-    next.usage = .{};
-    next.context_edits = 0;
-    next.turn_count = 0;
-    next.cwd = cwd;
-    for (try s.tree().lineage(a, next.head)) |node| next.account(node.kind);
-}
 pub fn setStatus(s: *Session, state: std.meta.Tag(m.ProgramStatus)) !void {
     if (!s.usable) return error.ReopenRequired;
     if (s.meta.status == state) return;
@@ -305,7 +305,7 @@ pub fn setStatus(s: *Session, state: std.meta.Tag(m.ProgramStatus)) !void {
     next.status = state;
     try s.writeMeta(next);
 }
-fn publish(s: *Session, a: A, nodes: []const m.EventNode) !void {
+fn publish(s: *Session, a: A, nodes: []const m.EventNode) !m.Budget {
     const head = nodes[nodes.len - 1].id;
     const snap = try s.project(a, .{ .nodes = s.nodes.items, .pending = nodes }, head);
     if (!snap.closed) return error.OpenTurn;
@@ -323,8 +323,8 @@ fn publish(s: *Session, a: A, nodes: []const m.EventNode) !void {
     var next = s.meta;
     next.record_tip = head;
     next.head = head;
-    for (nodes) |n| next.account(n.kind);
     try s.point(a, next, snap);
+    return snap.budget;
 }
 /// The journal watermark may advance, move sideways, or stay put after a rejected live turn.
 /// In all three cases meta publishes the same closed head, branch and working projection.
@@ -337,7 +337,7 @@ fn point(s: *Session, a: A, meta: Meta, snap: c.WorkingSnapshot) !void {
         next.branches = branches[0..s.meta.branches.len];
         break;
     };
-    next.cwd = snap.shell.cwd;
+    next.project(snap);
     next.context_hash = m.BlobHash.of(snap.bytes);
     next.clearIntents();
     try s.writeMeta(next);
@@ -436,7 +436,24 @@ fn readEdit(s: *Session, a: A, g: Guard) !fs.Read {
     if (!mem.eql(u8, target, draft(&b, g.epoch))) return error.InvalidDraftLink;
     return fs.bounded(a, s.io, s.working, target, c.max_bytes);
 }
-pub const Commit = struct { head: m.NodeId, diagnostic: ?[]const u8 };
+/// Seal results against the closed baseline that will actually be published.
+/// Only here do we know whether an edit was accepted. Always start from raw
+/// receipts, including when a too-large edit falls back to the original file.
+fn seal(a: A, base: m.Budget, edited: ?c.FileStats, turn: []const m.NodeKind, nodes: []m.EventNode) !void {
+    var view = base;
+    for (turn, nodes) |kind, *node| {
+        node.kind = kind;
+        switch (kind) {
+            .model_turn => |v| if (v.status == .completed) {
+                view = view.measured(v.usage).configured(v.usage.capacity);
+                if (edited) |file| view = view.projected(file, base.usage.turn);
+            },
+            .tool_exec => |tool| node.kind.tool_exec.head_tail_output = try m.feedback.formatForModel(a, view, tool),
+            else => {},
+        }
+    }
+}
+pub const Commit = struct { head: m.NodeId, diagnostic: ?[]const u8, budget: m.Budget, edit: ?m.NodeId };
 pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Commit {
     try s.check(g);
     if (turn.len == 0) return error.EmptyBatch;
@@ -455,7 +472,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     if (executed != s.meta.intents.len) return error.MissingResult;
     const storage = try a.alloc(m.EventNode, turn.len + 1);
     var nodes = storage[1..];
-    for (turn, nodes) |k, *n| n.kind = k;
+    var edited: ?c.FileStats = null;
     var diagnosis: ?[]const u8 = null;
     const edit = s.readEdit(a, g) catch |err| switch (err) {
         error.FileNotFound, error.NotRegular, error.NotLink, error.InvalidDraftLink, error.FileChanged => r: {
@@ -466,16 +483,18 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     };
     if (edit.oversize) diagnosis = "ContextTooLarge";
     if (diagnosis == null and !m.BlobHash.of(edit.bytes).eql(g.pre_hash)) {
-        c.validateForTurn(a, edit.bytes, g.snapshot.allowed, s.meta.intents) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => diagnosis = @errorName(err),
+        edited = c.validateForTurn(a, edit.bytes, g.snapshot.allowed, s.meta.intents) catch |err| blk: {
+            if (err == error.OutOfMemory) return err;
+            diagnosis = @errorName(err);
+            break :blk null;
         };
-        if (diagnosis == null) {
+        if (edited != null) {
             storage[0].kind = .{ .context_edit = .{ .prev_hash = g.pre_hash, .snapshot_blob = try s.putBlob(edit.bytes) } };
             nodes = storage;
         }
     }
-    while (true) {
+    const budget = while (true) {
+        try seal(a, g.snapshot.budget, edited, turn, storage[1..]);
         if (diagnosis) |why| {
             try fs.atomic(s.io, s.working, "context.jsonl.rejected", edit.bytes);
             try fs.atomic(s.io, s.working, "context.jsonl", g.snapshot.bytes);
@@ -492,17 +511,18 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
             parent = n.id;
         }
         try s.check(g);
-        s.publish(a, nodes) catch |err| {
+        break s.publish(a, nodes) catch |err| {
             if (err != error.ContextTooLarge or !s.usable) return err;
             if (nodes.len > turn.len) {
                 nodes = storage[1..];
+                edited = null;
                 diagnosis = @errorName(err);
                 continue;
             }
             // A full baseline may fit the result but not its extra rejection annotation.
             if (diagnosis != null) {
-                for (nodes, turn) |*n, k| n.kind = k;
-                if (s.publish(a, nodes)) break else |plain| if (plain != error.ContextTooLarge or !s.usable) return plain;
+                try seal(a, g.snapshot.budget, null, turn, nodes);
+                if (s.publish(a, nodes)) |view| break view else |plain| if (plain != error.ContextTooLarge or !s.usable) return plain;
             }
             // All intents matched live results above. No journal mutation; never do this on recovery.
             try s.point(a, s.meta, g.snapshot);
@@ -510,11 +530,10 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
             try s.removeDraft(g.epoch);
             return err;
         };
-        break;
-    }
+    };
     s.active = false;
     try s.removeDraft(g.epoch);
-    return .{ .head = s.meta.head, .diagnostic = diagnosis };
+    return .{ .head = s.meta.head, .diagnostic = diagnosis, .budget = budget, .edit = if (edited != null) nodes[0].id else null };
 }
 pub const Joined = struct { guard: Guard, results: []const m.ToolExec };
 pub fn branchHead(s: *const Session, name: []const u8) ?m.NodeId {
@@ -522,7 +541,7 @@ pub fn branchHead(s: *const Session, name: []const u8) ?m.NodeId {
     return null;
 }
 /// Publish a branch reference, not a second copy of its history. No filesystem rewind.
-pub fn selectHead(s: *Session, name: []const u8, head: m.NodeId, joined: ?Joined) !void {
+pub fn selectHead(s: *Session, name: []const u8, head: m.NodeId, joined: ?Joined) !m.Budget {
     if (!s.usable) return error.ReopenRequired;
     // Only the live owner can settle its own generation, and only after all launched
     // children returned. A crash/reopen has no such evidence: preserve EffectsUnknown.
@@ -538,11 +557,11 @@ pub fn selectHead(s: *Session, name: []const u8, head: m.NodeId, joined: ?Joined
     const snap = try s.project(a, s.tree(), head);
     if (!snap.closed) return error.OpenTurn;
     const old = s.meta.epoch;
-    var next: Meta = .{ .record_tip = s.meta.record_tip, .unpublished = s.meta.unpublished, .epoch = try advance(old), .head = head, .branch = name, .branches = s.meta.branches, .context_hash = s.meta.context_hash, .intents = s.meta.intents };
-    try s.restoreTelemetry(a, &next, snap.shell.cwd);
+    const next: Meta = .{ .record_tip = s.meta.record_tip, .unpublished = s.meta.unpublished, .epoch = try advance(old), .head = head, .branch = name, .branches = s.meta.branches, .context_hash = s.meta.context_hash, .intents = s.meta.intents };
     try s.point(a, next, snap);
     s.active = false;
     try s.removeDraft(old);
+    return snap.budget;
 }
 test {
     _ = @import("store_test.zig");

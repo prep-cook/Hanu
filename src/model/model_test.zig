@@ -34,9 +34,11 @@ test "every branch exposes only a closed prefix and resolved edit bytes" {
     const open = try c.materialize(a, tree, @fromBackingInt(@intCast(4)), &blobs);
     try t.expectEqualStrings(note, open.bytes);
     try t.expect(!open.closed);
+    try t.expect(open.budget.usage.turn == 0 and open.budget.lineage_users == 0 and open.budget.last_in == null);
     try t.expectEqualStrings("/", open.shell.cwd);
     const whole = try c.materialize(a, tree, @fromBackingInt(@intCast(5)), &blobs);
     try t.expect(whole.closed);
+    try t.expect(whole.budget.usage.turn == 1 and whole.budget.lineage_users == 1);
     try t.expectEqualStrings("/next", whole.shell.cwd);
     try c.validateWorkingContext(a, whole.bytes, &.{});
     const branch = try c.materialize(a, tree, @fromBackingInt(@intCast(6)), &blobs);
@@ -51,16 +53,26 @@ test "domain prompt and meter have bounded, shared facts" {
     const p = try m.prompt.build(a, "/tmp", "Linux", "bash", &.{"review: check changes"});
     try t.expect(std.mem.find(u8, p, "$HANU_CONTEXT_FILE") != null);
     try t.expect(std.mem.endsWith(u8, p, "- review: check changes\n"));
-    const known: m.MeterSnapshot = .{ .capacity = 123, .cost_microusd = 41000 };
-    try t.expectEqualStrings("ok\n[meter ctx=0/123 in=0 cached=0 out=0 cost=$0.041000 turn=0 elapsed=0s result=exit:0]", try known.formatForModel(a, .{ .call_id = "x", .head_tail_output = "ok", .exit_code = 0 }));
+    for ([_][]const u8{ "last_in", "file", "total_*", "?", "pre-edit" }) |fact| try t.expect(std.mem.find(u8, p, fact) != null);
+    const initial: m.Budget = .{ .capacity = 123, .file = .{ .bytes = 47 } };
+    const first = initial.measured(.{ .input = 6, .cached = 2, .output = 3, .cost_microusd = 41000 });
+    var known = first.measured(.{ .input = 8, .output = 1, .elapsed_s = 3 });
+    const tool: m.ToolExec = .{ .call_id = "x", .head_tail_output = "ok", .exit_code = 0 };
+    try t.expectEqualStrings("ok\n[meter last_in=8/123(cfg) file=47/8388608 total_in=14 cached=2 total_out=4 cost=$0.041000 turn=2 elapsed=3s result=exit:0]", try m.feedback.formatForModel(a, known, tool));
+    try t.expectEqual(@as(?u8, 6), known.inputPercent());
+    try t.expectEqual(@as(?u8, 14), known.cachePercent());
+    known.last_stale = true;
+    try t.expect(known.inputPercent() == null);
+    try t.expectEqualStrings("ok\n[meter last_in=(pre-edit)/123(cfg) file=47/8388608 total_in=14 cached=2 total_out=4 cost=$0.041000 turn=2 elapsed=3s result=exit:0]", try m.feedback.formatForModel(a, known, tool));
+    try t.expectEqualStrings("last_in=8(pre-edit)/123(cfg) last_cached=0 last_out=1 · total_in=14 cached=2 (14%) total_out=4 cost=$0.041000 turn=2 elapsed=3s · file=47/8388608 bytes rows=0 notes=0 users=0 lineage_users=0", try m.feedback.budgetSummary(a, known));
 }
 test "same output distinguishes all Bash terminal states in the new meter" {
-    const meter: m.MeterSnapshot = .{};
+    const meter: m.Budget = .{};
     for ([_]?u8{ 0, 7, 137, 143, null }, [_]bool{ false, false, true, true, false }, [_]bool{ false, false, false, true, false }, [_][]const u8{ "exit:0", "exit:7", "timeout", "cancelled", "no_exit_code" }) |code, timeout, cancel, status| {
-        const output = try meter.formatForModel(t.allocator, .{ .call_id = "x", .head_tail_output = "same", .exit_code = code, .timed_out = timeout, .cancelled = cancel });
+        const output = try m.feedback.formatForModel(t.allocator, meter, .{ .call_id = "x", .head_tail_output = "same", .exit_code = code, .timed_out = timeout, .cancelled = cancel });
         defer t.allocator.free(output);
-        var buf: [128]u8 = undefined;
-        try t.expectEqualStrings(try std.fmt.bufPrint(&buf, "same\n[meter ctx=0/? in=0 cached=0 out=0 cost=? turn=0 elapsed=0s result={s}]", .{status}), output);
+        var buf: [160]u8 = undefined;
+        try t.expectEqualStrings(try std.fmt.bufPrint(&buf, "same\n[meter last_in=?/? file=0/8388608 total_in=0 cached=0 total_out=0 cost=? turn=0 elapsed=0s result={s}]", .{status}), output);
     }
 }
 test "pre-Wave-A history retains byte-identical context hash" {
@@ -160,4 +172,42 @@ test "legacy IDs keep their positions and pending guidance quotes controls" {
     const msg = try m.feedback.pendingEffects(a, intents);
     try t.expect(std.mem.findScalar(u8, msg, 27) == null);
     for ([_][]const u8{ "old", "/here", "echo", "not automatically rerun", "git status", "/ack-effects", "new session" }) |part| try t.expect(std.mem.find(u8, msg, part) != null);
+}
+
+test "unknown measurement, capacity, cost and cache denominator are not zero" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const root: m.Budget = .{};
+    const zero = root.measured(.{ .output = 2 });
+    try t.expect(root.last_in == null and root.last_cached == null and root.last_out == null);
+    try t.expect(root.usage.turn == 0 and root.capacity == 0 and root.configured(1024).inputPercent() == null);
+    try t.expect(zero.last_in == 0 and zero.last_cached == 0 and zero.last_out == 2);
+    for ([_]m.Budget{ root, zero }) |b| {
+        try t.expect(b.inputPercent() == null and b.cachePercent() == null);
+        const summary = try m.feedback.budgetSummary(a, b);
+        try t.expect(std.mem.find(u8, summary, "cached=0 (?)") != null);
+        try t.expect(std.mem.find(u8, summary, "cost=?") != null and std.mem.find(u8, summary, "$0") == null);
+        if (b.usage.turn == 0) try t.expect(std.mem.startsWith(u8, summary, "last_in=?/? last_cached=? last_out=?"));
+    }
+    const uncached = zero.measured(.{ .input = 1 });
+    try t.expect(uncached.cachePercent() == 0 and uncached.inputPercent() == null);
+    try t.expectEqual(@as(?u8, 100), uncached.measured(.{ .input = std.math.maxInt(u64), .cached = std.math.maxInt(u64) }).cachePercent());
+}
+test "edit comparison matches repeated users by decoded text and compares every call argument" {
+    const base = user ++ user ++ call ++ result;
+    const reformatted = "{ \"text\" : \"h\\u0069\", \"kind\": \"user\" }\n";
+    const changed = try c.editSummary(t.allocator, base, reformatted ++ done);
+    try t.expectEqual(1, changed.users_removed);
+    try t.expectEqual(0, changed.users_added);
+    try t.expectEqual(0, changed.tools_altered);
+    const extra = try c.editSummary(t.allocator, base, user ++ reformatted ++ user ++ done);
+    try t.expectEqual(0, extra.users_removed);
+    try t.expectEqual(1, extra.users_added);
+    for ([_][]const u8{ ",\"cwd\":\"\"", ",\"timeout_s\":42", "" }, [_]usize{ 1, 1, 0 }) |args, expected| {
+        const candidate = try t.allocator.print("{{\"kind\":\"assistant\",\"tool_calls\":[{{\"call_id\":\"x\",\"args\":{{\"command\":\"true\"{s}}}}}]}}\n" ++ "{s}", .{ args, result });
+        defer t.allocator.free(candidate);
+        const summary = try c.editSummary(t.allocator, base, candidate);
+        try t.expectEqual(expected, summary.tools_altered);
+    }
 }

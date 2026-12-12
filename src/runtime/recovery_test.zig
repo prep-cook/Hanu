@@ -11,12 +11,14 @@ const Trace = struct {
     runtime: *R = undefined,
     stop_at: ?std.meta.Tag(R.Report) = null,
     events: std.ArrayList(R.Report) = .empty,
+    dispatches: std.ArrayList(m.Budget) = .empty,
 
     fn observe(ptr: *anyopaque, e: R.Report) !void {
         const self: *Trace = @ptrCast(@alignCast(ptr));
         // Consume event fields synchronously, like a JSONL observer.
         const bytes = try std.json.Stringify.valueAlloc(self.a, e, .{});
         try self.events.append(self.a, try std.json.parseFromSliceLeaky(R.Report, self.a, bytes, .{}));
+        if (e == .tool_started) try self.dispatches.append(self.a, self.runtime.budget);
         if (e == .turn_incomplete) {
             const session = &self.runtime.session;
             try t.expect(!session.active);
@@ -86,7 +88,10 @@ fn exercise(trace: *Trace, dir: Io.Dir, replies: []const []const u8, failure: ?a
     if (failure) |err| try t.expectError(err, r.run("go")) else try r.run("go");
     try peer.await(t.io);
     try t.expect(!r.session.active and r.session.meta.intents.len == 0 and r.session.meta.intent_details.len == 0);
-    if (failure != null and failure.? == error.Canceled) try t.expectEqual(m.NodeId.root, r.session.meta.head);
+    if (failure != null and failure.? == error.Canceled) {
+        try t.expectEqual(m.NodeId.root, r.session.meta.head);
+        try t.expectEqualDeep(m.Budget{}, r.budget);
+    }
 }
 
 fn complete(comptime items: []const u8) []const u8 {
@@ -163,6 +168,8 @@ test "incomplete report follows durable sealed turn but context stays empty" {
     try exercise(&trace, tmp.dir, &.{sealed}, error.ProviderFailed);
     const all = trace.events.items;
     try t.expect(all[all.len - 2] == .turn_incomplete and all[all.len - 1].status == .@"error");
+    const b = all[all.len - 3].budget;
+    try t.expect(b.usage.turn == 0 and b.last_in == null and b.lineage_users == 0 and b.file.users == 0);
     const event = all[all.len - 2].turn_incomplete;
     try t.expectEqualStrings("draft", event.text);
     try t.expectEqualStrings("thinking", event.reasoning);
@@ -252,4 +259,74 @@ test "only explicit idle ack unlocks a recovered session; refusals do not flash 
     try t.expectEqual(m.Action.clear, all[all.len - 2].reconciled.action);
     try t.expect(trace.events.getLast().status == .idle);
     for (all) |event| try t.expect(event != .interrupted);
+}
+
+test "an edit stales only its own measurement across dispatch, commit, resume, rewind and clear" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var trace: Trace = .{ .a = a };
+    const before = complete(
+        \\{"type":"function_call","name":"bash","call_id":"before","arguments":"{\"command\":\"true\"}"}
+    );
+    const draft = "{\"kind\":\"note\",\"text\":\"cut\"}";
+    const edit = complete(
+        \\{"type":"function_call","name":"bash","call_id":"edit","arguments":"{\"command\":\"printf '%s' '{\\\"kind\\\":\\\"note\\\",\\\"text\\\":\\\"cut\\\"}' > \\\"$HANU_CONTEXT_FILE\\\"\"}"}
+    );
+    const fresh =
+        \\data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","name":"bash","call_id":"fresh","arguments":"{\"command\":\"true\"}"}],"usage":{"input_tokens":31,"input_tokens_details":{"cached_tokens":7},"output_tokens":4}}}
+        \\
+        \\
+    ;
+    try exercise(&trace, tmp.dir, &.{ before, edit, fresh, complete("") }, null);
+    var reports: std.ArrayList(m.Budget) = .empty;
+    var edits: std.ArrayList(m.EditSummary) = .empty;
+    for (trace.events.items) |e| switch (e) {
+        .budget => |b| try reports.append(a, b),
+        .context_edited => |summary| try edits.append(a, summary),
+        else => {},
+    };
+    try t.expectEqual(4, reports.items.len);
+    try t.expectEqual(1, edits.items.len);
+    const first, const stale, const measured, const last = reports.items[0..4].*;
+    try t.expect(!first.last_stale);
+    try t.expect(stale.last_stale);
+    try t.expect(!measured.last_stale and !last.last_stale);
+    try t.expectEqual(1, stale.lineage_users);
+    try t.expectEqual(0, stale.file.users);
+    try t.expectEqual(1, stale.file.notes);
+    try t.expectEqual(3, stale.file.rows);
+    try t.expectEqualDeep(m.EditSummary{ .before_bytes = first.file.bytes, .before_rows = 3, .after_bytes = draft.len, .after_rows = 1, .after_notes = 1, .users_removed = 1 }, edits.items[0]);
+    try t.expectEqual(3, trace.dispatches.items.len);
+    const live = trace.dispatches.items[2];
+    try t.expect(!live.last_stale);
+    try t.expectEqualDeep(stale.file, live.file);
+    try t.expectEqualDeep(measured.usage, live.usage);
+    try t.expect(live.last_in == 31 and live.last_cached == 7 and live.last_out == 4);
+    try t.expect(measured.usage.input == 33 and measured.usage.cached == 7 and measured.usage.output == 8 and measured.usage.turn == 3);
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    const opts: R.Options = .{ .model = "local", .session_id = "s", .link = .{ .url = "http://fixture.invalid", .key = "" } };
+    var r = try R.init(t.allocator, t.io, tmp.dir, &env, "/", opts, true, .{});
+    defer r.deinit();
+    try t.expectEqualDeep(last, r.budget);
+    try t.expectEqual(last.file.bytes, (try tmp.dir.statFile(t.io, "working/context.jsonl", .{})).size);
+    const nodes = r.session.tree().nodes;
+    try t.expectEqualDeep(edits.items[0], try r.session.editSummary(nodes[4].id));
+    const old_receipt = nodes[6].kind.tool_exec.head_tail_output;
+    try t.expect(std.mem.startsWith(u8, old_receipt, try a.print("\n[meter last_in=(pre-edit)/? file={d}/8388608 ", .{draft.len})));
+    const receipt = nodes[8].kind.tool_exec.head_tail_output;
+    try t.expect(std.mem.startsWith(u8, receipt, try a.print("\n[meter last_in=31/? file={d}/8388608 total_in=33 cached=7 total_out=8 cost=? turn=3 ", .{stale.file.bytes})));
+    try r.post(.{ .rewind = nodes[6].id });
+    try r.drainCommands();
+    try t.expectEqualDeep(stale, r.budget);
+    try r.post(.{ .rewind = nodes[3].id });
+    try r.drainCommands();
+    try t.expectEqualDeep(first, r.budget);
+    try r.post(.clear);
+    try r.drainCommands();
+    try t.expectEqualDeep(m.Budget{}, r.budget);
 }

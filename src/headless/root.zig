@@ -182,7 +182,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
                 .head = @backingInt(meta.head),
                 .branch = meta.branch,
                 .branches = meta.branches,
-                .meter = engine.meter,
+                .meter = meta.usage,
+                .budget = engine.budget,
                 .unknown_effects = unknown,
                 .auto_rerun = false,
             }, .{})});
@@ -259,7 +260,7 @@ test "compact plain output owns one bounded command and quotes every terminal fa
     const at = out.written().len;
     try View.emit(&v, .{ .status = .{ .done = .{} } });
     try t.expectEqual(at, out.written().len);
-    try View.emit(&v, .context_edited);
+    try View.emit(&v, .{ .context_edited = .{} });
     try View.emit(&v, .{ .answer = "answer\x1b" });
     try View.emit(&v, .{ .status = .{ .blocked = .{ .kind = .auth, .msg = "missing" } } });
     try View.emit(&v, .{ .status = .{ .@"error" = .{ .msg = "drop\x07" } } });

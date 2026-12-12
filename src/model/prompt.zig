@@ -6,7 +6,7 @@ const instruction =
     \\
     \\$HANU_CONTEXT_FILE points to editable JSONL containing closed history, not the current unfinished tool batch. Keep one JSON object per line. Preserve the order of calls and their matching outputs within each assistant turn. Keep authorized opaque references intact or remove the associated item. You may replace old material with a concise note. Write edits atomically; invalid edits are rejected and the previous history is restored.
     \\
-    \\Read the meter for context usage, cost and elapsed time; ? means unknown. Use available skills when they fit; inspect their instructions before acting.
+    \\Meter: last_in is measured input/configured capacity, file is working bytes/limit, total_* are cumulative tokens; ? means unknown, pre-edit means stale. Use available skills when they fit; inspect their instructions before acting.
 ;
 pub fn build(a: std.mem.Allocator, cwd: []const u8, os: []const u8, shell: []const u8, skills: []const []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;

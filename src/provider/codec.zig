@@ -157,7 +157,7 @@ pub const Stream = struct {
         }
         const hashes = try s.arena.alloc(m.BlobHash, blobs.items.len);
         for (hashes, blobs.items) |*h, b| h.* = b.hash;
-        return .{ .model = .{ .assistant_text = if (txt.items.len != 0) txt.items else s.text.items, .reasoning_summary = if (summary.items.len != 0) summary.items else s.reasoning.items, .tool_calls = calls.items, .opaque_blobs = hashes, .usage = .{ .input = u.input_tokens, .cached = cached, .output = u.output_tokens, .context = total } }, .blobs = blobs.items, .usage = u };
+        return .{ .model = .{ .assistant_text = if (txt.items.len != 0) txt.items else s.text.items, .reasoning_summary = if (summary.items.len != 0) summary.items else s.reasoning.items, .tool_calls = calls.items, .opaque_blobs = hashes, .usage = .{ .input = u.input_tokens, .cached = cached, .output = u.output_tokens, .context = u.input_tokens } }, .blobs = blobs.items, .usage = u };
     }
     pub fn feed(s: *Stream, raw: []const u8) !Update {
         if (s.finished or raw.len > 1024 * 1024 or s.bytes + raw.len > 16 * 1024 * 1024) return error.StreamLimit;

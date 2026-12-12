@@ -62,7 +62,7 @@ pub const Report = union(enum) {
     tool_summary: struct { id: []const u8, output: []const u8, code: ?u8, failed: bool, timed_out: bool = false, cancelled: bool = false, bytes: u64, ms: u64, archive: ?[]const u8 = null, log_incomplete: bool = false },
     reasoning_done: []const u8,
     steering_count: usize,
-    context_edited,
+    context_edited: m.EditSummary,
     connecting: []const u8,
     link_state: struct { name: []const u8, seq: u64 },
     status: m.ProgramStatus,
@@ -73,7 +73,7 @@ pub const Report = union(enum) {
     tool_ready: []const u8,
     tool_started: []const u8,
     tool_finished: []const u8,
-    meter: m.MeterSnapshot,
+    budget: m.Budget,
     retrying: struct { epoch: m.Epoch, attempt: u8, max_attempts: u8, wait_ms: u32, reason: []const u8 },
     retry_enabled: bool,
     rollback,
@@ -83,7 +83,6 @@ pub const Observer = struct { ptr: ?*anyopaque = null, receive: ?*const fn (*any
 const Batch = struct {
     guard: Store.Guard,
     shell: m.ShellSnapshot,
-    meter: m.MeterSnapshot,
     first_node: usize = 0,
     planned: []const m.Call = &.{},
     results: std.ArrayList(m.ToolExec) = .empty,
@@ -117,7 +116,7 @@ steering: [16][]const u8 = undefined,
 steered: usize = 0,
 retry_buf: [160]u8 = undefined,
 provider_error: ?[]const u8 = null,
-meter: m.MeterSnapshot = .{},
+budget: m.Budget,
 pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd: []const u8, opts: Options, resuming: bool, observer: Observer) !Runtime {
     const hash = try exec.snapshot.fingerprint(a, base);
     const prompt = try m.prompt.build(a, cwd, "Linux", "bash", opts.skills);
@@ -126,15 +125,11 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     errdefer session.close();
     var conn = opts.link;
     conn.session_id = opts.session_id;
+    var ar = std.heap.ArenaAllocator.init(a);
+    defer ar.deinit();
+    const view = if (resuming) (try session.snapshot(ar.allocator())).budget else m.Budget{};
     const link = try tr.Session.init(a, io, conn);
-    var r: Runtime = .{ .io = io, .gpa = a, .session = session, .link = link, .opts = opts, .base = base, .observer = observer };
-    r.meter = r.configuredMeter();
-    return r;
-}
-fn configuredMeter(r: *const Runtime) m.MeterSnapshot {
-    var meter = r.session.meta.usage;
-    if (r.opts.context_window != 0) meter.capacity = r.opts.context_window;
-    return meter;
+    return .{ .io = io, .gpa = a, .session = session, .link = link, .opts = opts, .base = base, .observer = observer, .budget = view.configured(opts.context_window) };
 }
 pub fn deinit(r: *Runtime) void {
     r.dropSteering();
@@ -210,12 +205,12 @@ fn takeTarget(r: *Runtime) ?Target {
 /// The owner has already advanced the epoch, fenced sends and joined the old task.
 fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
     defer r.gpa.free(target.branch);
-    try r.session.selectHead(target.branch, target.head, if (live) |b| .{ .guard = b.guard, .results = b.results.items } else null);
+    const view = try r.session.selectHead(target.branch, target.head, if (live) |b| .{ .guard = b.guard, .results = b.results.items } else null);
     r.link.reset();
     r.dropSteering();
-    r.meter = r.configuredMeter();
+    r.budget = view.configured(r.opts.context_window);
     try r.report(.{ .cwd = r.session.meta.cwd });
-    try r.report(.{ .meter = r.meter });
+    try r.report(.{ .budget = r.budget });
     try r.report(.{ .steering_count = 0 });
     try r.report(.{ .reconciled = .{ .branch = r.session.meta.branch, .head = r.session.meta.head, .action = target.action } });
     if (live) |b| {
@@ -321,9 +316,14 @@ fn wait(r: *Runtime, key: Mail.Key, k: Mail.Kind, f: *Io.Future(void)) anyerror!
         }
     }
 }
-fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key) anyerror!void {
+fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, usage: m.MeterSnapshot) anyerror!void {
+    // A completed response has measured this input. Never promote the staged
+    // measurement over the committed head on cancellation or observer failure.
+    const prior = r.budget;
+    r.budget = prior.measured(usage);
+    defer r.budget = prior;
     r.executeCalls(a, b, key) catch |err| {
-        if (b.results.items.len != 0 and b.results.items.len == r.session.meta.intents.len) try r.session.selectHead(r.session.meta.branch, b.guard.pre_head, .{ .guard = b.guard, .results = b.results.items });
+        if (b.results.items.len != 0 and b.results.items.len == r.session.meta.intents.len) _ = try r.session.selectHead(r.session.meta.branch, b.guard.pre_head, .{ .guard = b.guard, .results = b.results.items });
         return err;
     };
 }
@@ -380,7 +380,6 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
             .archive = result.spill_path,
             .log_incomplete = result.log_incomplete,
         } });
-        b.results.items[b.results.items.len - 1].head_tail_output = try b.meter.formatForModel(a, result);
         try r.report(.{ .tool_finished = call.call_id });
     }
 }
@@ -400,6 +399,16 @@ fn retryStatus(r: *Runtime, attempt: u8, max: u8, ms: u32, f: provider.segment.F
     try r.set(.{ .working = .{ .msg = msg } });
     try r.report(.{ .retrying = .{ .epoch = r.epoch, .attempt = attempt, .max_attempts = max, .wait_ms = ms, .reason = reason } });
 }
+fn commit(r: *Runtime, g: Store.Guard, nodes: []const m.NodeKind) !void {
+    const result = try r.session.commit(g, nodes, Io.Clock.real.now(r.io).toMilliseconds());
+    r.budget = result.budget.configured(r.opts.context_window);
+    if (result.edit) |id| {
+        r.link.reset();
+        try r.report(.{ .context_edited = try r.session.editSummary(id) });
+    }
+    if (result.diagnostic) |why| try r.report(.{ .diagnostic = why });
+    try r.report(.{ .budget = r.budget });
+}
 fn loop(r: *Runtime, prompt: ?[]const u8) !void {
     if (r.session.meta.intents.len != 0) return error.EffectsUnknown;
     const first_node = r.session.tree().nodes.len;
@@ -418,7 +427,7 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
         const a = ar.allocator();
         const g = try r.session.begin(a);
         const snap = g.snapshot;
-        var batch: Batch = .{ .guard = g, .shell = snap.shell, .meter = r.meter, .first_node = first_node };
+        var batch: Batch = .{ .guard = g, .shell = snap.shell, .first_node = first_node };
         var nodes: std.ArrayList(m.NodeKind) = .empty;
         var msgs: std.ArrayList([]const u8) = .empty;
         if (original) |v| {
@@ -469,7 +478,7 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
                             r.provider_error = try failure.why.describe(&r.retry_buf);
                             if (failure.why.partial or d == .incomplete) {
                                 try nodes.append(a, .{ .model_turn = failure.partial });
-                                _ = try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds());
+                                try r.commit(g, nodes.items);
                                 try r.report(.{ .turn_incomplete = .{
                                     .text = failure.partial.assistant_text,
                                     .reasoning = failure.partial.reasoning_summary,
@@ -501,23 +510,14 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
                     }
                     var recorded = v.model;
                     recorded.usage.elapsed_s = @intCast(@divTrunc(@max(0, start.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds()), 1000));
-                    if (recorded.usage.capacity == 0) recorded.usage.capacity = r.opts.context_window;
-                    batch.meter.include(recorded.usage);
+                    recorded.usage.capacity = r.opts.context_window;
                     if (recorded.reasoning_summary.len != 0) try r.report(.{ .reasoning_done = recorded.reasoning_summary });
                     try nodes.append(a, .{ .model_turn = recorded });
-                    try r.dispatch(a, &batch, key);
+                    try r.dispatch(a, &batch, key, recorded.usage);
                     if (r.takeTarget()) |nav| return r.reconcileTo(nav, &batch);
                     for (batch.results.items) |result| try nodes.append(a, .{ .tool_exec = result });
-                    const before = r.session.tree().nodes.len;
-                    const committed = try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds());
+                    try r.commit(g, nodes.items);
                     for (batch.results.items) |result| summary.include(result);
-                    if (committed.diagnostic) |why| try r.report(.{ .diagnostic = why });
-                    if (r.session.tree().nodes[before].kind == .context_edit) {
-                        r.link.reset();
-                        try r.report(.context_edited);
-                    }
-                    r.meter = batch.meter;
-                    try r.report(.{ .meter = r.meter });
                     if (!std.mem.eql(u8, batch.shell.cwd, snap.shell.cwd)) try r.report(.{ .cwd = batch.shell.cwd });
                     if (v.model.assistant_text.len != 0) try r.report(.{ .answer = v.model.assistant_text });
                     new_outputs = v.model.tool_calls.len;
@@ -539,7 +539,7 @@ pub fn run(r: *Runtime, prompt: ?[]const u8) !void {
         if (err == error.Reconciled) return error.Canceled;
         if (r.takeTarget()) |v| r.gpa.free(v.branch);
         r.link.reset();
-        if (r.session.usable and r.session.meta.intents.len == 0 and r.session.active) try r.session.selectHead(r.session.meta.branch, r.session.meta.head, null);
+        if (r.session.usable and r.session.meta.intents.len == 0 and r.session.active) _ = try r.session.selectHead(r.session.meta.branch, r.session.meta.head, null);
         try r.set(.{ .@"error" = .{ .msg = r.provider_error orelse @errorName(err) } });
         return err;
     };
@@ -646,7 +646,7 @@ test "arguments ready then drop: zero Bash starts on failed attempt; one on comp
     var r = try init(t.allocator, t.io, tmp.dir, &base, cwd, .{ .link = .{ .url = "http://fixture.invalid/v1/responses", .key = "fixture", .policy = .{ .retry_on_midstream_drop = true, .max_attempts = 2 } }, .model = "fixture", .session_id = "local" }, false, .{});
     defer r.deinit();
     const g = try r.session.begin(a);
-    var b: Batch = .{ .guard = g, .shell = .{ .cwd = cwd }, .meter = .{} };
+    var b: Batch = .{ .guard = g, .shell = .{ .cwd = cwd } };
     var budget = try r.link.budget(true, r.opts.model);
     try budget.issue(r.link.opts.policy);
     const item = .{ .type = "function_call", .name = "bash", .id = "i1", .call_id = "local-call", .arguments = "{\"command\":\"printf x >> starts\"}" };
@@ -674,7 +674,7 @@ test "arguments ready then drop: zero Bash starts on failed attempt; one on comp
     const final = (try next.feed(packet)).completed;
     const retry_key: Mail.Key = .{ .epoch = r.epoch, .attempt = r.fence.issue().generation };
     b.planned = final.model.tool_calls;
-    try r.dispatch(a, &b, retry_key);
+    try r.dispatch(a, &b, retry_key, final.model.usage);
     _ = try r.session.commit(g, &.{ .{ .model_turn = final.model }, .{ .tool_exec = b.results.items[0] } }, 0);
     try t.expectEqualStrings("x", try tmp.dir.readFileAlloc(t.io, "starts", a, .limited(64)));
     try t.expectEqual(@as(u8, 2), budget.used);
@@ -764,9 +764,9 @@ test "scheduler refuses the real exec job before an intent can become durable" {
         var r = try init(t.allocator, limited.io(), tmp.dir, &base, cwd, opts, false, .{});
         defer r.deinit();
         const g = try r.session.begin(a);
-        var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell, .meter = .{} };
+        var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell };
         batch.planned = &.{.{ .call_id = "never", .args = .{ .command = "touch ran" } }};
-        try t.expectError(error.ConcurrencyUnavailable, r.dispatch(a, &batch, .{ .epoch = r.epoch, .attempt = 1 }));
+        try t.expectError(error.ConcurrencyUnavailable, r.dispatch(a, &batch, .{ .epoch = r.epoch, .attempt = 1 }, .{}));
         try t.expect(r.session.meta.intents.len == 0);
     }
     var resumed = try init(t.allocator, t.io, tmp.dir, &base, cwd, opts, true, .{});
@@ -802,13 +802,14 @@ test "summary failure settles precisely the prefix of Bash calls actually reaped
             var r = try init(t.allocator, t.io, tmp.dir, &base, cwd, opts, false, .{ .ptr = &fail, .receive = Fail.receive });
             defer r.deinit();
             const g = try r.session.begin(a);
-            var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell, .meter = .{} };
+            var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell };
             const calls = [_]m.Call{ .{ .call_id = "one", .args = .{ .command = "printf 1 >> ran" } }, .{ .call_id = "two", .args = .{ .command = "printf 2 >> ran" } }, .{ .call_id = "three", .args = .{ .command = "printf 3 >> ran" } } };
             batch.planned = &calls;
-            try t.expectError(error.SummaryFailed, r.dispatch(a, &batch, .{ .epoch = r.epoch, .attempt = 1 }));
+            try t.expectError(error.SummaryFailed, r.dispatch(a, &batch, .{ .epoch = r.epoch, .attempt = 1 }, .{}));
             try t.expectEqual(fail_at, batch.results.items.len);
             try t.expectEqualStrings("123"[0..fail_at], try tmp.dir.readFileAlloc(t.io, "ran", a, .limited(32)));
             try t.expectEqual(g.pre_head, r.session.meta.head);
+            try t.expectEqualDeep(g.snapshot.budget, r.budget);
             try t.expectEqual(0, r.session.meta.intents.len);
         }
         var resumed = try init(t.allocator, t.io, tmp.dir, &base, cwd, opts, true, .{});
@@ -817,7 +818,7 @@ test "summary failure settles precisely the prefix of Bash calls actually reaped
     }
 }
 
-test "configured context_window populates meter capacity across init and reconcile" {
+test "configured context_window populates budget capacity across init and reconcile" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -825,10 +826,10 @@ test "configured context_window populates meter capacity across init and reconci
     defer env.deinit();
     var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{ .model = "gpt-6.3-astra", .context_window = 922000, .session_id = "cap", .link = .{ .url = "http://fixture.invalid", .key = "" } }, false, .{});
     defer r.deinit();
-    try t.expectEqual(@as(u64, 922000), r.meter.capacity);
+    try t.expectEqual(@as(u64, 922000), r.budget.capacity);
     try r.post(.segment);
     try r.drainCommands();
-    try t.expectEqual(@as(u64, 922000), r.meter.capacity);
+    try t.expectEqual(@as(u64, 922000), r.budget.capacity);
 }
 
 test {
