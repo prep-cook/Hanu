@@ -128,18 +128,28 @@ fn closeOverlay(s: *App) void {
     if (s.overlay) |*o| o.deinit();
     s.overlay = null;
 }
-fn openPager(s: *App) !bool {
-    try s.view.mutex.lock(s.io);
-    defer s.view.mutex.unlock(s.io);
-    const b = s.view.visibleBlock(.bash) orelse {
+// Caller holds view.mutex across selection, archive lookup and modal replacement.
+fn openLog(s: *App, mode: enum { smart, logs, pager }) !bool {
+    const count = s.view.calls.items.len;
+    const from_picker = if (s.overlay) |*o| o.kind == .logs else false;
+    const selected = if (s.overlay) |*o| o.selected else s.view.visibleCall() orelse count -| 1;
+    s.closeOverlay();
+    if (count == 0) {
         try s.view.note("No Bash card in this history");
         return false;
-    };
-    const next = Overlay.pager(s.a, s.engine, b.archive, &b.doc) catch |err| {
+    }
+    if (mode == .logs or (mode == .smart and count > 1)) {
+        s.overlay = .{ .a = s.a, .kind = .logs, .log_view = &s.view, .selected = @min(selected, count - 1) };
+        return true;
+    }
+    const b = s.view.callAt(selected);
+    var next = Overlay.pager(s.a, s.engine, b.archive, &b.doc) catch |err| {
         try s.view.note(@errorName(err));
         return false;
     };
-    s.closeOverlay();
+    next.selected = selected;
+    next.log_view = &s.view;
+    next.from_logs = from_picker;
     s.overlay = next;
     return true;
 }
@@ -149,7 +159,7 @@ fn complete(s: *App) !void {
     const commands = [_][]const u8{
         "/retry status", "/retry on", "/retry off",  "/clear",      "/help",       "/skill ",
         "/rewind",       "/branch ",  "/context",    "/segment",    "/pager",      "/image ",
-        "/theme",        "/theme ",   "/theme main", "/theme moon", "/theme dawn",
+        "/theme",        "/theme ",   "/theme main", "/theme moon", "/theme dawn", "/logs",
     };
     for (commands) |name| if (std.mem.startsWith(u8, name, prefix) and name.len > prefix.len) {
         try s.editor.set(s.a, name);
@@ -194,15 +204,17 @@ fn submit(s: *App) !void {
     } else if (std.mem.eql(u8, line, "/help")) {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        try s.view.banner("/retry [on|off|status] · /clear · /skill NAME (Tab) · " ++ theme_usage ++ " · /help\n/rewind [ID] · /branch NAME [ID] · /context · /segment · /pager · /image PATH\nPgUp/PgDn, wheel, Home/End · Ctrl+O Bash · Ctrl+P pager · Ctrl+T Thinking · Alt/Shift+Enter newline");
+        try s.view.banner("/retry [on|off|status] · /clear · /skill NAME (Tab) · " ++ theme_usage ++ " · /help\n/rewind [ID] · /branch NAME [ID] · /context · /segment · /image PATH\n/logs pick a Bash call · /pager latest · Ctrl+P log or picker · b back to calls\nPgUp/PgDn, wheel, Home/End · Ctrl+O Bash · Ctrl+T Thinking · Alt/Shift+Enter newline");
     } else if (std.mem.eql(u8, line, "/image") or std.mem.startsWith(u8, line, "/image ")) {
         const path = std.mem.trim(u8, line[6..], " ");
         if (path.len == 0 or std.mem.findScalar(u8, path, '\n') != null) return s.note("Usage: /image PATH (local file)");
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
         try s.view.previewImage(path);
-    } else if (std.mem.eql(u8, line, "/pager")) {
-        if (!try s.openPager()) return;
+    } else if (std.mem.eql(u8, line, "/pager") or std.mem.eql(u8, line, "/logs")) {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        if (!try s.openLog(if (std.mem.eql(u8, line, "/logs")) .logs else .pager)) return;
     } else {
         var cmd: ?rt.Command = if (std.mem.eql(u8, line, "/rewind"))
             .{ .inspect = .tree }
@@ -255,21 +267,28 @@ pub fn event(s: *App, e: input.Event) !void {
                 defer s.view.mutex.unlock(s.io);
                 // Dismiss transient hints with the next input, without an idle timer.
                 if (s.view.status != .@"error" and s.view.status != .blocked) s.view.hint.clearRetainingCapacity();
-                const o = if (s.overlay) |*o| o else break :blk null;
+                const o = if (s.overlay) |*o| o else {
+                    if (!k.pasted and k.k.matches('p', .{ .ctrl = true })) {
+                        _ = try s.openLog(.smart);
+                        return;
+                    }
+                    break :blk null;
+                };
                 const act: Overlay.Action = if (k.pasted) .none else o.key(k.k) catch |err| close: {
                     try s.view.note(@errorName(err));
                     break :close .close;
                 };
-                if (act != .none) s.closeOverlay();
+                switch (act) {
+                    .none => {},
+                    .close, .rewind => s.closeOverlay(),
+                    .logs => _ = try s.openLog(.logs),
+                    .pager => _ = try s.openLog(.pager),
+                }
                 break :blk act;
             };
             if (modal) |action| {
                 if (action == .rewind) try s.ctl(.{ .rewind = action.rewind });
                 return; // never forward modal keys (including Esc) to the editor/runtime
-            }
-            if (!k.pasted and k.k.matches('p', .{ .ctrl = true })) {
-                _ = try s.openPager();
-                return;
             }
             const now = Io.Clock.awake.now(s.io).toMilliseconds();
             const action = try s.editor.press(s.a, k.k, k.pasted, s.worker != null, now);
@@ -643,4 +662,72 @@ test "theme completion, selection and cycling stay local even with a busy worker
     try t.expectEqual(head, engine.session.meta.head);
     try t.expect(engine.queue.popCommand(s.io) == null);
     try t.expectEqual(0, s.view.blocks.items.len);
+}
+
+test "smart Ctrl+P, /logs and /pager open the selected archive or inline output without editing" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .session_id = "test", .model = "m" }, false, .{});
+    defer engine.deinit();
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    defer s.stop();
+    try s.decoder.feed(&s, "/lo\t");
+    try t.expectEqualStrings("/logs", s.editor.bytes.items);
+    try s.decoder.feed(&s, "\r");
+    try t.expect(s.overlay == null);
+    try t.expectEqualStrings("No Bash card in this history", s.view.hint.items);
+    s.editor.clear();
+
+    try tmp.dir.createDirPath(t.io, "artifacts");
+    const path = "artifacts/1-" ++ @as([64]u8, @splat('b')) ++ ".log";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "first full output\n" });
+    try s.view.update(.{ .tool_call = .{ .call_id = "first", .args = .{ .command = "echo first" } } });
+    try s.view.update(.{ .tool_summary = .{ .id = "first", .output = "preview", .archive = path, .code = 0, .failed = false, .bytes = 18, .ms = 7 } });
+    try s.decoder.feed(&s, "\x10b");
+    try t.expectEqual(.pager, s.overlay.?.kind);
+    try t.expectEqualStrings("first full output\n", s.overlay.?.body.text.items);
+    try s.decoder.feed(&s, "q/logs\r");
+    try t.expectEqual(.logs, s.overlay.?.kind);
+    try s.decoder.feed(&s, "\rb");
+    try t.expectEqual(.logs, s.overlay.?.kind);
+    try s.decoder.feed(&s, "q");
+    try t.expect(s.overlay == null);
+
+    try s.view.update(.{ .answer = "between calls" });
+    try s.view.update(.{ .tool_call = .{ .call_id = "last", .args = .{ .command = "echo last" } } });
+    try s.view.update(.{ .tool_summary = .{ .id = "last", .output = "last inline\n", .code = 0, .failed = false, .bytes = 12, .ms = 5 } });
+    try s.decoder.feed(&s, "draft\x10");
+    try t.expectEqual(.logs, s.overlay.?.kind);
+    try t.expectEqual(1, s.overlay.?.selected);
+    try s.decoder.feed(&s, "\r");
+    try t.expectEqualStrings("last inline\n", s.overlay.?.body.text.items);
+    try s.decoder.feed(&s, "\x7f\x1b[A\r");
+    try t.expectEqual(.pager, s.overlay.?.kind);
+    try t.expect(s.overlay.?.archive != null);
+    try t.expectEqualStrings("first full output\n", s.overlay.?.body.text.items);
+    try s.decoder.feed(&s, "b");
+    try t.expectEqual(.logs, s.overlay.?.kind);
+    try t.expectEqual(0, s.overlay.?.selected);
+    try s.decoder.feed(&s, "\r\x1b");
+    try s.decoder.expire(&s);
+    try t.expect(s.overlay == null);
+    try t.expectEqualStrings("draft", s.editor.bytes.items);
+    s.editor.clear();
+    try s.decoder.feed(&s, "/pager\r");
+    try t.expectEqual(.pager, s.overlay.?.kind);
+    try t.expectEqualStrings("last inline\n", s.overlay.?.body.text.items);
+    try s.decoder.feed(&s, "b");
+    try t.expectEqual(.logs, s.overlay.?.kind);
+    try s.decoder.feed(&s, "\rq");
+    try t.expect(s.overlay == null and s.editor.bytes.items.len == 0);
+    s.view.home();
+    try s.decoder.feed(&s, "\x10");
+    try t.expectEqual(0, s.overlay.?.selected);
+    try s.decoder.feed(&s, "q/pager\r");
+    try t.expectEqualStrings("first full output\n", s.overlay.?.body.text.items);
+    try t.expect(engine.queue.popCommand(s.io) == null);
 }

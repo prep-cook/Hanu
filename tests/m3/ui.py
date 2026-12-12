@@ -53,7 +53,7 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             send('/image absent.png');find('absent.png (unavailable)')
             send('/image https://invalid.test/a');find('https://invalid.test/a (unavailable)')
             assert not lab.wires and journal.read_bytes()==before
-            send('/help');helptext=find('/rewind [ID]');assert '/pager' in helptext and '/segment' in helptext
+            send('/help');helptext=find('/rewind [ID]');assert '/pager' in helptext and '/segment' in helptext and '/logs' in helptext
             send('BASECARD');status('done');m1,c1,h1=lab.snapshot(sd,'base');assert m1['cwd']==str(project/'known') and m1['context_edits']==1 and m1['usage']['turn']==2
             log=next((sd/'artifacts').glob('*.log'));assert log.stat().st_size>49152
             keys('ctrl+p');assert 'artifacts/' in find('PAGER-BEGIN');keys('end');find('PAGER-END');keys('home');find('PAGER-BEGIN')
@@ -79,8 +79,14 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             wait(lambda:hc('get','--json',ui).get('foreground',{}).get('cwd')==m1['cwd'],'foreground cwd sample');send('/pager');find('PAGER-BEGIN');keys('esc');send('/branch feature');find('FORK-ANSWER');before=meta()['epoch'];send('/segment');wait(lambda:meta()['epoch']!=before,'segment reset');status('idle');send('CHECK');status('done');assert (project/'checked').read_text().strip()==m1['cwd']+':old'
             replay=lab.wires[-2][1];assert users(replay)==['BASECARD','OTHER','CHECK'] and 'previous_response_id' not in replay
             assert replay['input'][0]=={'role':'assistant','content':'[context note]\nsummary before card'}
+            # An earlier, restored exit=0 call must still open its full archive, not its preview or the latest inline result.
+            keys('ctrl+p');txt=find('Bash calls · logs');assert '2/2' in txt and '#1 OK $cd known' in txt and '#2 OK $printf' in txt and '[log]' in txt
+            keys('up','enter');txt=find('PAGER-BEGIN');assert 'artifacts/' in txt and 'b calls' in txt
+            keys(*(['pagedown']*12));mid=screen();assert 'row-' in mid and 'PAGER-BEGIN' not in mid and 'bytes omitted' not in mid
+            keys('b');assert '1/2' in find('Bash calls · logs');keys('esc');find('CHECKED')
+            send('/logs');assert '2/2' in find('Bash calls · logs');keys('enter');find('inline output');keys('q');find('CHECKED')
             send('/clear');status('idle');find('Ask a question.');mc,cc,hcrows=lab.snapshot(sd,'cleared');assert mc['head']=='root' and cc=='' and len(hcrows)==1 and mc['cwd']==str(project) and mc['usage']['turn']==0;exit_ui()
-            print(f'hc: zero idle ticks, local previews, Markdown, tables, raw context, 60-line read, help, spill {log.stat().st_size} bytes, page/home/end, context, modal Esc/q while working, branch/segment/clear and TUI restart passed',flush=True)
+            print(f'hc: zero idle ticks, local previews, Markdown, tables, raw context, 60-line read, help, spill {log.stat().st_size} bytes, page/home/end, multi-call log picker, context, modal Esc/q while working, branch/segment/clear and TUI restart passed',flush=True)
         finally:
             release.set()
             if pid is not None:

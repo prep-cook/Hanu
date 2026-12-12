@@ -32,6 +32,8 @@ const Block = struct {
     phase: Phase = .ready,
     expanded: bool = false,
     failed: bool = false,
+    timed_out: bool = false,
+    cancelled: bool = false,
     archive: ?[]const u8 = null,
     code: ?u8 = null,
     total: u64 = 0,
@@ -41,7 +43,16 @@ const Block = struct {
     staged: bool = false,
     incomplete: bool = false,
     // Derived each layout. The first call owns the title, the last owns the footer and gap.
-    group: struct { calls: usize = 0, ms: u64 = 0, last: bool = false } = .{},
+    group: struct {
+        calls: usize = 0,
+        ms: u64 = 0,
+        running: usize = 0,
+        queued: usize = 0,
+        failed: usize = 0,
+        timed_out: usize = 0,
+        cancelled: usize = 0,
+        last: bool = false,
+    } = .{},
     fn free(b: *Block, a: A) void {
         b.doc.deinit(a);
         a.free(b.id);
@@ -79,6 +90,43 @@ const Block = struct {
     fn elapsed(b: *const Block, tick: i64) u64 {
         return if (b.phase == .running) @intCast(@max(0, tick - b.since)) else b.ms;
     }
+    // The card, group and picker must agree even when a timeout also has an exit code.
+    fn state(b: *const Block) enum { queued, running, cancelled, timed_out, failed, ok } {
+        return switch (b.phase) {
+            .ready => .queued,
+            .running => .running,
+            .finished => if (b.cancelled) .cancelled else if (b.timed_out) .timed_out else if (b.code != 0) .failed else .ok,
+        };
+    }
+    fn badge(b: *const Block, a: A) ![]const u8 {
+        return switch (b.state()) {
+            .queued => "QUEUED",
+            .running => "RUN",
+            .cancelled => "CANCELLED",
+            .timed_out => "TIMEOUT",
+            .failed => if (b.code) |code| try a.print("exit={d}", .{code}) else "NO_EXIT",
+            .ok => "OK",
+        };
+    }
+    fn accent(b: *const Block, pal: *const theme.Palette) v.Color {
+        return switch (b.state()) {
+            .queued => pal.muted,
+            .running => pal.gold,
+            .ok => pal.sage,
+            else => pal.love,
+        };
+    }
+    fn brief(b: *const Block, a: A) ![]const u8 {
+        const line = mem.sliceTo(b.cmd[0..@min(b.cmd.len, 1024)], '\n');
+        const clean = mem.trimStart(u8, try Doc.single(a, line), " ");
+        return if (line.len < b.cmd.len) try a.print("{s}…", .{clean}) else clean;
+    }
+    fn stats(b: *const Block, a: A, tick: i64, log_suffix: []const u8) ![]const u8 {
+        // Logical lines don't depend on a prior transcript paint or the pane width.
+        const text = b.doc.text.items;
+        const count = mem.countScalar(u8, text, '\n') + @intFromBool(text.len != 0 and text[text.len - 1] != '\n');
+        return a.print("{d}ms · {s} · {d}L{s}", .{ b.elapsed(tick), try bytes(a, b.total), count, if (b.archive != null) log_suffix else "" });
+    }
     fn height(b: *const Block) usize {
         const after: usize = if (b.kind != .bash) 1 else if (b.group.last) 2 else 0;
         return b.header() + b.bodyCount() + after;
@@ -107,6 +155,8 @@ effort: []const u8,
 branch: Bytes = .empty,
 mutex: Io.Mutex = .init,
 blocks: std.ArrayList(Block) = .empty,
+// Chronological Bash ordinals stay valid across block reallocations and reflow.
+calls: std.ArrayList(usize) = .empty,
 assistant: ?usize = null,
 thought: ?usize = null,
 running: ?usize = null,
@@ -132,18 +182,20 @@ retry_max: u8 = 0,
 pub fn palette(s: *const View) *const theme.Palette {
     return theme.palette(s.theme_name);
 }
-fn now(s: *View) i64 {
+fn now(s: *const View) i64 {
     return Io.Clock.awake.now(s.io).toMilliseconds();
 }
 pub fn deinit(s: *View) void {
     s.clearHistory();
     if (s.graphics) |g| g.drain(s.a);
     s.blocks.deinit(s.a);
+    s.calls.deinit(s.a);
     inline for (.{ "state_record", "branch", "cwd", "pending", "hint", "retry_reason" }) |f| @field(s, f).deinit(s.a);
 }
 pub fn clearHistory(s: *View) void {
     for (s.blocks.items) |*b| b.free(s.a);
     s.blocks.clearRetainingCapacity();
+    s.calls.clearRetainingCapacity();
     s.anchor = null;
     s.shift = 0;
     s.assistant = null;
@@ -170,19 +222,25 @@ pub fn previewImage(s: *View, path: []const u8) !void {
     _ = try s.block(.image, path, false);
     s.end();
 }
-fn findCall(s: *View, id: []const u8) ?usize {
-    var i = s.blocks.items.len;
+pub fn callAt(s: *const View, ordinal: usize) *const Block {
+    return &s.blocks.items[s.calls.items[ordinal]];
+}
+fn findCall(s: *const View, id: []const u8) ?usize {
+    var i = s.calls.items.len;
     while (i != 0) {
         i -= 1;
-        const b = &s.blocks.items[i];
-        if (b.kind == .bash and mem.eql(u8, id, b.id)) return i;
+        if (mem.eql(u8, id, s.callAt(i).id)) return s.calls.items[i];
     }
     return null;
 }
 fn card(s: *View, id: []const u8) !*Block {
     if (s.findCall(id)) |i| return &s.blocks.items[i];
+    try s.calls.ensureUnusedCapacity(s.a, 1);
+    const owned = try s.a.dupe(u8, id);
+    errdefer s.a.free(owned);
     const i = try s.block(.bash, "", true);
-    s.blocks.items[i].id = try s.a.dupe(u8, id);
+    s.blocks.items[i].id = owned;
+    s.calls.appendAssumeCapacity(i);
     return &s.blocks.items[i];
 }
 fn stream(s: *View, k: Kind, delta: []const u8) !void {
@@ -211,6 +269,7 @@ fn rollback(s: *View) void {
         const b = &s.blocks.items[i];
         if (b.kind == .image or b.kind == .banner) continue;
         if (!b.staged) break;
+        if (b.kind == .bash) _ = s.calls.pop();
         var removed = s.blocks.orderedRemove(i);
         removed.free(s.a);
     }
@@ -296,6 +355,8 @@ pub fn update(s: *View, e: rt.Report) !void {
             b.phase = .finished;
             b.staged = false;
             b.failed = result.failed;
+            b.timed_out = result.timed_out;
+            b.cancelled = result.cancelled;
             b.code = result.code;
             b.total = result.bytes;
             b.ms = result.ms;
@@ -364,11 +425,21 @@ fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
         },
         .tool_exec => |tool| {
             const data = try withoutMeter(a, tool.head_tail_output);
-            try s.update(.{ .tool_summary = .{ .id = tool.call_id, .output = data, .failed = tool.exit_code != 0 or tool.cancelled or tool.timed_out, .code = tool.exit_code, .ms = tool.duration_ms, .bytes = tool.total_bytes, .archive = tool.spill_path } });
+            try s.update(.{ .tool_summary = .{
+                .id = tool.call_id,
+                .output = data,
+                .failed = tool.exit_code != 0 or tool.cancelled or tool.timed_out,
+                .timed_out = tool.timed_out,
+                .cancelled = tool.cancelled,
+                .code = tool.exit_code,
+                .ms = tool.duration_ms,
+                .bytes = tool.total_bytes,
+                .archive = tool.spill_path,
+            } });
         },
     }
 }
-pub fn visibleBlock(s: *View, k: Kind) ?*Block {
+fn visibleEnd(s: *const View) usize {
     var i = s.blocks.items.len;
     if (s.anchor) |p| {
         i = @min(p.block, s.blocks.items.len);
@@ -378,6 +449,19 @@ pub fn visibleBlock(s: *View, k: Kind) ?*Block {
             remaining -|= s.blocks.items[i].height();
         }
     }
+    return i;
+}
+pub fn visibleCall(s: *const View) ?usize {
+    const end_block = s.visibleEnd();
+    var i = s.calls.items.len;
+    while (i != 0) {
+        i -= 1;
+        if (s.calls.items[i] < end_block) return i;
+    }
+    return null;
+}
+pub fn visibleBlock(s: *View, k: Kind) ?*Block {
+    var i = s.visibleEnd();
     while (i != 0) {
         i -= 1;
         if (s.blocks.items[i].kind == k) {
@@ -468,63 +552,129 @@ fn tokens(a: A, n: u64) ![]const u8 {
     if (n < 1000) return a.print("{d}", .{n});
     return a.print("{d:.1}k", .{@as(f64, @floatFromInt(n)) / 1000});
 }
-fn bashBorder(pal: *const theme.Palette, w: v.Window, y: u16, title: ?[]const u8) void {
+fn duration(a: A, ms: u64) ![]const u8 {
+    if (ms < 1000) return a.print("{d}ms", .{ms});
+    const tenths = ms / 100 % 10;
+    if (tenths == 0) return a.print("{d}s", .{ms / 1000});
+    return a.print("{d}.{d}s", .{ ms / 1000, tenths });
+}
+fn bashTitle(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block) !void {
+    const g = &b.group;
+    const quiet: v.Style = .{ .fg = pal.subtle };
+    const name = if (g.calls == 1) " Bash" else try a.print(" Bash · {d} calls", .{g.calls});
+    var x = pal.write(w, y, 2, name, quiet);
+    const counts = [_]struct { usize, []const u8, []const u8, v.Color }{
+        .{ g.failed, "failed", "F", pal.love },
+        .{ g.timed_out, "timeout", "TO", pal.love },
+        .{ g.cancelled, "cancelled", "can", pal.love },
+        .{ g.running, "running", "run", pal.gold },
+        .{ g.queued, "queued", "Q", pal.muted },
+    };
+    // Lose the time and then the separators before shortening any status.
+    var needed: usize = x + 1;
+    var separators: usize = 0;
+    for (counts) |entry| {
+        const n, const label, _, _ = entry;
+        if (n == 0) continue;
+        needed += std.fmt.count(" {d} {s}", .{ n, label });
+        separators += 2;
+    }
+    const sep = if (needed + separators <= w.width) " · " else " ";
+    for (counts) |entry| {
+        const n, const label, const short, const color = entry;
+        if (n == 0) continue;
+        x = pal.write(w, y, x, sep, quiet);
+        const text = if (needed <= w.width) try a.print("{d} {s}", .{ n, label }) else try a.print("{d}{s}", .{ n, short });
+        x = pal.write(w, y, x, text, .{ .fg = color, .bold = true });
+    }
+    if (g.calls > 1 or separators > 0) {
+        const time = try duration(a, g.ms);
+        if (w.width -| x >= time.len + 4) {
+            x = pal.write(w, y, x, " · ", quiet);
+            x = pal.write(w, y, x, time, quiet);
+        }
+    }
+    _ = pal.write(w, y, x, " ", quiet);
+}
+fn bashBorder(a: A, pal: *const theme.Palette, w: v.Window, y: u16, title: ?*const Block) !void {
     const border: v.Style = .{ .fg = pal.highlight_med };
     pal.rule(w, y, pal.highlight_med);
     _ = pal.write(w, y, 0, if (title != null) "╭" else "╰", border);
     if (w.width < 2) return;
     _ = pal.write(w, y, w.width - 1, if (title != null) "╮" else "╯", border);
+    const inner = theme.strip(w, 0, w.width - 1);
+    if (title) |b| return bashTitle(a, pal, inner, y, b);
     const hint = " ^O expand · ^P log ";
-    const label = title orelse if (w.width >= theme.width(hint) + 3) hint else " ^O · ^P ";
-    const x = if (title != null) 2 else @max(2, w.width -| (theme.width(label) + 1));
-    _ = pal.write(theme.strip(w, 0, w.width - 1), y, x, label, .{ .fg = pal.subtle });
+    const label = if (w.width >= theme.width(hint) + 3) hint else " ^O · ^P ";
+    const x = @max(2, inner.width -| theme.width(label));
+    _ = pal.write(inner, y, x, label, .{ .fg = pal.subtle });
 }
 fn bashCommand(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block, tick: i64) !void {
-    const done = b.phase == .finished;
-    const glyph: []const u8 = if (!done) spinner(tick) else if (b.failed) "✗" else "✓";
-    const accent = if (!done) pal.gold else if (b.failed) pal.love else pal.sage;
-    const quiet: v.Style = .{ .fg = pal.muted, .bg = pal.surface };
-    _ = pal.write(w, y, 0, glyph, .{ .fg = accent, .bg = pal.surface, .bold = true });
-    _ = pal.write(w, y, 2, "$", quiet);
-
-    // Drop stats before displacing a failure code or crowding out the command.
-    const stat = switch (b.phase) {
-        .ready => "ready",
-        .running => try a.print("{d}ms / {d}s", .{ b.elapsed(tick), b.timeout }),
-        .finished => try a.print("{d}ms · {s} · {d}L{s}", .{ b.ms, try bytes(a, b.total), b.lines(), if (b.archive != null) " · log" else "" }),
+    const state = b.state();
+    const glyph: []const u8 = switch (state) {
+        .queued => "○",
+        .running => spinner(tick),
+        .cancelled => "⊘",
+        .timed_out => "!",
+        .failed => "✗",
+        .ok => "✓",
     };
-    const exit = if (b.code) |code| try a.print("exit={d}", .{code}) else "";
-    const bad_exit = (b.code orelse 0) != 0;
-    const stat_width = theme.width(stat);
-    const exit_width = theme.width(exit);
+    const accent: v.Style = .{ .fg = b.accent(pal), .bg = pal.surface, .bold = state != .queued };
+    const quiet: v.Style = .{ .fg = pal.muted, .bg = pal.surface };
+    _ = pal.write(w, y, 0, glyph, accent);
+
+    // Reserve the state and a readable command before admitting optional stats.
+    var badge: []const u8 = if (state == .ok) "" else try b.badge(a);
+    if (state == .running) {
+        const live = try a.print("RUN {d}ms/{d}s", .{ b.elapsed(tick), b.timeout });
+        if (w.width >= live.len + 10) badge = live;
+    }
+    const badge_width = theme.width(badge);
     var right = w.width;
-    if (right >= stat_width + 14 + (if (bad_exit) exit_width + 2 else 0)) {
-        right -= stat_width;
-        _ = pal.write(w, y, right, stat, quiet);
+    if (b.phase == .finished) {
+        const stat = try b.stats(a, tick, " · log");
+        const size = theme.width(stat);
+        if (right >= size + badge_width + 20) {
+            right -= size;
+            _ = pal.write(w, y, right, stat, quiet);
+            right -= 2;
+        }
+    }
+    if (badge_width > 0 and right >= badge_width + 2) {
+        right -= badge_width;
+        _ = pal.write(w, y, right, badge, accent);
         right -= 2;
     }
-    if (exit_width > 0 and (bad_exit or right < w.width) and right >= exit_width + 10) {
-        right -= exit_width;
-        _ = pal.write(w, y, right, exit, if (bad_exit) .{ .fg = pal.love, .bg = pal.surface, .bold = true } else quiet);
-        right -= 2;
-    }
-    const brief = mem.sliceTo(b.cmd[0..@min(b.cmd.len, 1024)], '\n');
-    const clean = mem.trimStart(u8, try Doc.single(a, brief), " ");
-    const command = if (brief.len < b.cmd.len) try a.print("{s}…", .{clean}) else clean;
+    const command = try b.brief(a);
     const verb = mem.sliceTo(command, ' ');
     const left = theme.strip(w, 0, right);
+    _ = pal.write(left, y, 2, "$", quiet);
     // If the verb fills the whole slot, include the arguments in the truncation decision.
     const head = if (theme.width(verb) >= right -| 4) command else verb;
     const x = pal.write(left, y, 4, head, .{ .fg = pal.pine, .bg = pal.surface, .bold = true });
     _ = pal.write(left, y, x, command[head.len..], .{ .fg = pal.text, .bg = pal.surface });
 }
-fn bashRow(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block, j: usize, tick: i64) !void {
-    if (j == 0 and b.group.calls > 0) {
-        const title = if (b.group.calls == 1) " Bash " else try a.print(" Bash · {d} calls · {d}ms ", .{ b.group.calls, b.group.ms });
-        return bashBorder(pal, w, y, title);
+pub fn logRow(s: *const View, a: A, w: v.Window, y: u16, i: usize, style: v.Style) !void {
+    const b = s.callAt(i);
+    const pal = s.palette();
+    var x = pal.write(w, y, 0, try a.print("#{d} ", .{i + 1}), style);
+    x = pal.write(w, y, x, try b.badge(a), .{ .fg = b.accent(pal), .bg = style.bg, .bold = true });
+    x = pal.write(w, y, x, " $", style);
+    var stat = try b.stats(a, s.now(), " [log]");
+    if (b.archive != null and w.width -| x < theme.width(stat) + 8) stat = "[log]";
+    const size = theme.width(stat);
+    var right = w.width;
+    if (right -| x >= size + 8) {
+        right -= size;
+        _ = pal.write(w, y, right, stat, .{ .fg = pal.subtle, .bg = style.bg });
+        right -= 2;
     }
+    _ = pal.write(theme.strip(w, 0, right), y, x, try b.brief(a), style);
+}
+fn bashRow(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block, j: usize, tick: i64) !void {
+    if (j == 0 and b.group.calls > 0) return bashBorder(a, pal, w, y, b);
     const end_row = b.header() + b.bodyCount();
-    if (j == end_row) return bashBorder(pal, w, y, null);
+    if (j == end_row) return bashBorder(a, pal, w, y, null);
     if (j > end_row) return; // group gap
 
     pal.bar(w, y, pal.surface);
@@ -621,6 +771,14 @@ fn transcript(s: *View, a: A, w: v.Window, tick: i64, cwd: []const u8, model: []
             const group = &blocks[group_start].group;
             group.calls += 1;
             group.ms +|= b.elapsed(tick);
+            switch (b.state()) {
+                .running => group.running += 1,
+                .queued => group.queued += 1,
+                .failed => group.failed += 1,
+                .timed_out => group.timed_out += 1,
+                .cancelled => group.cancelled += 1,
+                .ok => {},
+            }
         } else group_start = i + 1;
         total += b.height();
     }
@@ -628,13 +786,20 @@ fn transcript(s: *View, a: A, w: v.Window, tick: i64, cwd: []const u8, model: []
     const first = s.top(total, w.height);
     if (total == 0) return welcome(a, pal, w, cwd, model);
     var index: usize = 0;
-    for (s.blocks.items) |*b| {
+    for (blocks, 0..) |*b, i| {
+        if (b.group.calls != 0) group_start = i;
         const count = b.height();
         defer index += count;
         if (index + count <= first) continue;
         if (index >= first + w.height) break;
-        const start = first -| index;
+        var start = first -| index;
         const stop = @min(count, first + w.height - index);
+        // Keep the summary at the live edge of a clipped group. Never displace
+        // the last command or a row the user has explicitly scrolled to.
+        if (s.anchor == null and index <= first and b.kind == .bash and !b.group.last) {
+            try blockRow(a, pal, w, 0, &blocks[group_start], 0, tick);
+            start += 1;
+        }
         for (start..stop) |j| try blockRow(a, pal, w, @intCast(index + j - first), b, j, tick);
     }
 }
@@ -825,7 +990,7 @@ test "Bash siblings share one surface and shortcut, with distinct command, failu
     pal.canvas(w);
     try ui.transcript(a, w, ui.now(), "", "");
     try t.expectEqualStrings("", try rowText(a, w, 1));
-    try t.expect(mem.startsWith(u8, try rowText(a, w, 2), "╭─ Bash · 3 calls · 20ms ─"));
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 2), "╭─ Bash · 3 calls · 1 failed · 20ms ─"));
     try t.expectEqual(v.Color.default, w.readCell(3, 2).?.style.bg);
     try t.expectEqual(pal.subtle, w.readCell(3, 2).?.style.fg);
     for (3..8) |i| {
@@ -855,7 +1020,7 @@ test "Bash siblings share one surface and shortcut, with distinct command, failu
     try t.expect(mem.endsWith(u8, try rowText(a, w, 8), "─ ^O expand · ^P log ╯"));
     try t.expectEqualStrings("", try rowText(a, w, 9));
     try t.expectEqualStrings("◆ Hanu", try rowText(a, w, 10));
-    try t.expect(mem.startsWith(u8, try rowText(a, w, 13), "╭─ Bash ─"));
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 13), "╭─ Bash · 1 running · "));
     try t.expectEqual(pal.gold, w.readCell(2, 14).?.style.fg);
     try t.expectEqualStrings("2", w.readCell(4, 15).?.char.grapheme);
     try t.expectEqualStrings("6", w.readCell(4, 19).?.char.grapheme);
@@ -866,6 +1031,82 @@ test "Bash siblings share one surface and shortcut, with distinct command, failu
         try ui.transcript(a, narrow, ui.now(), "", "");
         if (cols > 1) try t.expectEqualStrings("│", narrow.readCell(narrow.width - 1, 3).?.char.grapheme);
         if (cols == 14) try t.expect(mem.endsWith(u8, try rowText(a, narrow, 3), "…│"));
+    }
+}
+
+test "ten Bash calls: exclusive counts, restored results and narrow textual badges" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    var vx = try v.init(t.io, a, &env, .{});
+    defer vx.deinit(a, tty.writer());
+    try vx.resize(a, tty.writer(), .{ .rows = 12, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const pal = ui.palette();
+    for (0..10) |i| {
+        const id = try a.print("call-{d}", .{i});
+        try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = "printf a-very-long-command-with-wide-arguments-界" } } });
+        switch (i) {
+            0 => try ui.update(.{ .tool_summary = .{ .id = id, .output = "", .code = 7, .failed = true, .bytes = 1200000, .ms = 4000 } }),
+            1 => try ui.restoreNode(a, .{ .tool_exec = .{ .call_id = id, .exit_code = 137, .timed_out = true } }),
+            2 => try ui.restoreNode(a, .{ .tool_exec = .{ .call_id = id, .exit_code = 143, .timed_out = true, .cancelled = true } }),
+            8 => try ui.update(.{ .tool_started = id }),
+            9 => {},
+            else => try ui.update(.{ .tool_summary = .{ .id = id, .output = "", .code = 0, .failed = false, .bytes = 0, .ms = 0 } }),
+        }
+    }
+    const tick = ui.callAt(8).since + 1200;
+    for ([_]u16{ 120, 80, 48, 44 }) |cols| {
+        const w = theme.strip(vx.window(), 0, cols - 4); // transcript padding
+        pal.canvas(w);
+        try ui.transcript(a, w, tick, "", "");
+        const title = try rowText(a, w, 0);
+        try t.expect(mem.startsWith(u8, title, "╭─ Bash · 10 calls"));
+        if (cols >= 80) {
+            for ([_][]const u8{ "1 failed", "1 timeout", "1 cancelled", "1 running", "1 queued" }, [_]v.Color{ pal.love, pal.love, pal.love, pal.gold, pal.muted }) |label, color| {
+                const pos = mem.find(u8, title, label) orelse return error.MissingCount;
+                try t.expectEqual(color, w.readCell(theme.width(title[0..pos]), 0).?.style.fg);
+            }
+            if (cols == 120) try t.expect(mem.find(u8, title, " · 5.2s ") != null);
+        }
+        const cases = [_]struct { u16, []const u8, []const u8, v.Color }{
+            .{ 1, "✗", "exit=7", pal.love },
+            .{ 2, "!", "TIMEOUT", pal.love },
+            .{ 3, "⊘", "CANCELLED", pal.love },
+            .{ 9, spinner(tick), "RUN 1200ms/120s", pal.gold },
+            .{ 10, "○", "QUEUED", pal.muted },
+        };
+        for (cases) |case| {
+            const y, const glyph, const label, const color = case;
+            const text = try rowText(a, w, y);
+            const cell = w.readCell(2, y).?;
+            try t.expectEqualStrings(glyph, cell.char.grapheme);
+            try t.expectEqual(color, cell.style.fg);
+            try t.expect(mem.find(u8, text, "$ printf") != null);
+            try t.expect(mem.find(u8, text, label) != null);
+            if (y == 2 or y == 3) try t.expect(mem.find(u8, text, "exit=") == null);
+            if (y == 10) try t.expect(mem.find(u8, text, spinner(tick)) == null);
+        }
+    }
+    const split = vx.window().child(.{ .width = 76, .height = 6 });
+    try ui.transcript(a, split, tick, "", "");
+    try t.expect(mem.startsWith(u8, try rowText(a, split, 0), "╭─ Bash · 10 calls"));
+    try t.expect(mem.find(u8, try rowText(a, split, 3), "RUN 1200ms/120s") != null);
+    try t.expect(mem.find(u8, try rowText(a, split, 4), "QUEUED") != null);
+    ui.scroll(-1);
+    try ui.transcript(a, split, tick, "", "");
+    try t.expect(mem.startsWith(u8, try rowText(a, split, 0), "│ ✓ $ printf"));
+    ui.end();
+    try ui.update(.{ .tool_summary = .{ .id = "call-0", .output = "", .code = null, .failed = true, .bytes = 0, .ms = 1 } });
+    for ([_]u16{ 120, 80, 48, 44 }) |cols| {
+        const w = theme.strip(vx.window(), 0, cols - 4);
+        try ui.transcript(a, w, tick + 1000, "", "");
+        try t.expect(mem.find(u8, try rowText(a, w, 1), "NO_EXIT") != null);
+        try t.expectEqualStrings("○", w.readCell(2, 10).?.char.grapheme);
     }
 }
 
@@ -890,6 +1131,8 @@ test "scroll and toggle target a single call within a compact Bash group" {
     ui.home();
     try ui.transcript(a, w, 0, "", "");
     try t.expectEqualStrings("call-3", ui.visibleBlock(.bash).?.id);
+    try t.expectEqual(2, ui.visibleCall().?);
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 0), "╭─ Bash · 8 calls · 8ms ─"));
     ui.scroll(2);
     try ui.transcript(a, w, 0, "", "");
     try t.expectEqualStrings("call-5", ui.visibleBlock(.bash).?.id);

@@ -57,7 +57,8 @@ TUI 默认使用 Rosé Pine `main`。可用 `hanu --theme moon`、环境变量 `
 | 想做什么 | 在 TUI 中操作 |
 |---|---|
 | 发消息或补充指令 | `Enter` 提交；忙时排入下一轮。`Alt+Enter` / `Shift+Enter` 换行，`Tab` 补全；粘贴多行后按一次 `Enter` |
-| 查看工具和上下文 | `Ctrl+O` 折展 Bash，`Ctrl+T` 折展 Thinking；`Ctrl+P` / `/pager` 看日志，`/context` 看已提交上下文。翻页键或滚轮滚动，`q` / `Esc` 关闭浮层 |
+| 查看工具和上下文 | `Ctrl+O` 折展 Bash，`Ctrl+T` 折展 Thinking；`/context` 看已提交上下文。翻页键或滚轮滚动，`q` / `Esc` 关闭浮层 |
+| 查看 Bash 输出 | `Ctrl+P` 只有一次调用时直接看日志，多次时打开 `/logs` 列表。用 `↑` / `↓` 选任意调用，`Enter` 查看输出或归档，`b` / `Backspace` 返回列表。`/pager` 直接看当前视口最近一次调用；大归档用 `Home` / `End` 切换首尾 512 KiB |
 | 回到某轮或另开分支 | `/rewind` 选边界（Enter 确认），`/rewind ID` 直接回退，`/branch NAME [ID]` 新建或切换分支；`/clear` 回到根 |
 | 控制请求与工具 | `/retry` 查重试状态，`/retry on`、`/retry off` 切换；`/segment` 重置连接段。编辑器中忙时 `Esc` / `Ctrl+C` 或 `/cancel` 中断；空闲且输入为空，1.5 秒内双 `Ctrl+C` 退出 |
 | 切换主题 | `/theme` 按 `main` → `moon` → `dawn` → `main` 循环，或用 `/theme dawn` 直接选择。只影响当前界面，忙时也可切换 |

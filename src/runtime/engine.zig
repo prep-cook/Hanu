@@ -36,7 +36,7 @@ fn nodeId(s: []const u8) !m.NodeId {
     return @fromBackingInt(std.fmt.parseUnsigned(u64, s, 10) catch return error.InvalidCommand);
 }
 pub const Options = struct { link: tr.Options, model: []const u8, context_window: u64 = 0, session_id: []const u8, reasoning_effort: []const u8 = "medium", store: bool = false, skills: []const []const u8 = &.{} };
-pub const Report = union(enum) { inspect: Mail.Inspect, reconciled: struct { branch: []const u8, head: m.NodeId }, diagnostic: []const u8, user: []const u8, tool_call: m.Call, tool_preview: struct { id: []const u8, text: []const u8, total: u64 }, tool_summary: struct { id: []const u8, output: []const u8, code: ?u8, failed: bool, bytes: u64, ms: u64, archive: ?[]const u8 = null }, reasoning_done: []const u8, steering_count: usize, context_edited, connecting: []const u8, link_state: struct { name: []const u8, seq: u64 }, status: m.ProgramStatus, text: []const u8, reasoning: []const u8, answer: []const u8, cwd: []const u8, tool_ready: []const u8, tool_started: []const u8, tool_finished: []const u8, meter: m.MeterSnapshot, retrying: struct { epoch: m.Epoch, attempt: u8, max_attempts: u8, wait_ms: u32, reason: []const u8 }, retry_enabled: bool, rollback, steering_full };
+pub const Report = union(enum) { inspect: Mail.Inspect, reconciled: struct { branch: []const u8, head: m.NodeId }, diagnostic: []const u8, user: []const u8, tool_call: m.Call, tool_preview: struct { id: []const u8, text: []const u8, total: u64 }, tool_summary: struct { id: []const u8, output: []const u8, code: ?u8, failed: bool, timed_out: bool = false, cancelled: bool = false, bytes: u64, ms: u64, archive: ?[]const u8 = null }, reasoning_done: []const u8, steering_count: usize, context_edited, connecting: []const u8, link_state: struct { name: []const u8, seq: u64 }, status: m.ProgramStatus, text: []const u8, reasoning: []const u8, answer: []const u8, cwd: []const u8, tool_ready: []const u8, tool_started: []const u8, tool_finished: []const u8, meter: m.MeterSnapshot, retrying: struct { epoch: m.Epoch, attempt: u8, max_attempts: u8, wait_ms: u32, reason: []const u8 }, retry_enabled: bool, rollback, steering_full };
 pub const Observer = struct { ptr: ?*anyopaque = null, receive: ?*const fn (*anyopaque, Report) anyerror!void = null };
 const Batch = struct { guard: Store.Guard, shell: m.ShellSnapshot, results: std.ArrayList(m.ToolExec) = .empty, meter: m.MeterSnapshot };
 const Target = struct { head: m.NodeId, branch: []const u8 };
@@ -293,7 +293,17 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key, calls: []const m.Ca
         if (result.spill_path == null) try r.session.dir.deleteFile(r.io, artifact);
         if (wait_error) |err| return err;
         if (result.next_shell) |shell| b.shell = shell;
-        if (key.epoch == r.epoch) try r.report(.{ .tool_summary = .{ .id = call.call_id, .output = result.head_tail_output, .code = result.exit_code, .failed = result.cancelled or result.timed_out or result.exit_code != 0, .bytes = result.total_bytes, .ms = result.duration_ms, .archive = result.spill_path } });
+        if (key.epoch == r.epoch) try r.report(.{ .tool_summary = .{
+            .id = call.call_id,
+            .output = result.head_tail_output,
+            .code = result.exit_code,
+            .failed = result.cancelled or result.timed_out or result.exit_code != 0,
+            .timed_out = result.timed_out,
+            .cancelled = result.cancelled,
+            .bytes = result.total_bytes,
+            .ms = result.duration_ms,
+            .archive = result.spill_path,
+        } });
         b.results.items[b.results.items.len - 1].head_tail_output = try b.meter.formatForModel(a, result);
         if (key.epoch == r.epoch) try r.report(.{ .tool_finished = call.call_id });
     }
