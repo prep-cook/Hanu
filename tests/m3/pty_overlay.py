@@ -38,13 +38,13 @@ def main():
             key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'(read only)');key(b'q',b'Hanu');assert len(lab.wires)==2
         with Terminal('raw-resumed',['--resume',sd.name,'--theme','moon']) as term:
             cwd=str(project/'bounded').encode();assert b'\x1b]7;file://'+socket.gethostname().encode()+cwd+b'\x1b\\' in term.raw and b'\x1b]2;'+cwd+b'\x1b\\' in term.raw
-            def truecolor(frame,base,text):
-                assert b'\x1b[48;2;'+base+b'm' in frame and b'\x1b[38;2;'+text+b'm' in frame
+            def truecolor(frame,overlay,text):
+                assert b'\x1b[48;2;'+overlay+b'm' in frame and b'\x1b[38;2;'+text+b'm' in frame
                 assert b'\x1b[48:2:' not in frame and b'\x1b[38:2:' not in frame
-            truecolor(term.raw,b'35;33;54',b'224;222;244')
-            for keys,name,base,text in [(b'/theme da\t\r',b'dawn',b'250;244;237',b'87;82;121'),(b'/theme\r',b'main',b'25;23;36',b'224;222;244')]:
+            truecolor(term.raw,b'57;53;82',b'224;222;244')
+            for keys,name,overlay,text in [(b'/theme da\t\r',b'dawn',b'242;233;225',b'87;82;121'),(b'/theme\r',b'main',b'38;35;58',b'224;222;244')]:
                 at=len(term.raw);os.write(term.fd,keys);term.until(at,[b'theme: rose-pine '+name]);term.until(at,[tick])
-                truecolor(term.raw[at:],base,text)
+                truecolor(term.raw[at:],overlay,text)
             assert len(lab.wires)==2
             write_png(project/'bounded'/'pair.png')
             at=term.submit('/image pair.png',None);term.until(at,['▀'.encode()]);term.until(at,[tick])

@@ -1,4 +1,4 @@
-//! Immutable Rosé Pine palettes. Every frame supplies its own canvas colors.
+//! Immutable Rosé Pine palettes. Main canvas and chrome keep transparent terminal backgrounds.
 const std = @import("std");
 const v = @import("vaxis");
 
@@ -17,7 +17,6 @@ pub const Name = enum {
 };
 
 pub const Palette = struct {
-    base: v.Color,
     surface: v.Color,
     overlay: v.Color,
     highlight_med: v.Color,
@@ -34,15 +33,14 @@ pub const Palette = struct {
     diff_add_bg: v.Color,
     diff_del_bg: v.Color,
 
-    /// A vaxis cell replaces the underlying cell, including both colors.
+    /// Apply the palette foreground while keeping default backgrounds transparent.
     pub fn style(pal: *const Palette, st: v.Style) v.Style {
         var result = st;
         if (result.fg == .default) result.fg = pal.text;
-        if (result.bg == .default) result.bg = pal.base;
         return result;
     }
     pub fn canvas(pal: *const Palette, w: v.Window) void {
-        w.fill(.{ .style = pal.style(.{}) });
+        w.fill(.{ .style = .{ .fg = pal.text, .bg = .default } });
     }
     pub fn fill(pal: *const Palette, w: v.Window, y: u16, start: u16, end: u16, glyph: []const u8, st: v.Style) void {
         const cell_style = pal.style(st);
@@ -87,7 +85,6 @@ pub fn palette(name: Name) *const Palette {
 
 const palettes = std.enums.EnumArray(Name, Palette).init(.{
     .main = .{
-        .base = rgb(0x191724),
         .surface = rgb(0x1f1d2e),
         .overlay = rgb(0x26233a),
         .highlight_med = rgb(0x403d52),
@@ -105,7 +102,6 @@ const palettes = std.enums.EnumArray(Name, Palette).init(.{
         .diff_del_bg = rgb(0x2d1f2b),
     },
     .moon = .{
-        .base = rgb(0x232136),
         .surface = rgb(0x2a273f),
         .overlay = rgb(0x393552),
         .highlight_med = rgb(0x44415a),
@@ -123,7 +119,6 @@ const palettes = std.enums.EnumArray(Name, Palette).init(.{
         .diff_del_bg = rgb(0x362538),
     },
     .dawn = .{
-        .base = rgb(0xfaf4ed),
         .surface = rgb(0xfffaf3),
         .overlay = rgb(0xf2e9e1),
         .highlight_med = rgb(0xdfdad9),
@@ -153,11 +148,11 @@ pub fn strip(w: v.Window, x: u16, cols: u16) v.Window {
     return w.child(.{ .x_off = x, .y_off = 0, .width = @min(cols, w.width -| x), .height = w.height });
 }
 
-test "Rosé Pine canvas colors are explicit, including on partially styled cells" {
+test "Rosé Pine styles keep default backgrounds transparent while supplying foregrounds" {
     const t = std.testing;
-    for ([_]Name{ .main, .moon, .dawn }, [_]u24{ 0x191724, 0x232136, 0xfaf4ed }, [_]u24{ 0xe0def4, 0xe0def4, 0x575279 }) |name, bg, fg| {
+    for ([_]Name{ .main, .moon, .dawn }, [_]u24{ 0xe0def4, 0xe0def4, 0x575279 }) |name, fg| {
         const pal = palette(name);
-        try t.expectEqual(rgb(bg), pal.style(.{ .fg = pal.iris }).bg);
+        try t.expectEqual(v.Color.default, pal.style(.{ .fg = pal.iris }).bg);
         try t.expectEqual(rgb(fg), pal.style(.{ .bg = pal.surface }).fg);
     }
 }

@@ -202,7 +202,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
                 pal.bar(win, y, pal.overlay);
                 _ = pal.write(win, y, 0, "▸", .{ .fg = pal.foam, .bg = pal.overlay });
             }
-            try Doc.label(frame, pal, theme.strip(win, 2, win.width), y, row.label, .{ .fg = if (active) pal.text else pal.subtle, .bg = if (active) pal.overlay else pal.base });
+            try Doc.label(frame, pal, theme.strip(win, 2, win.width), y, row.label, .{ .fg = if (active) pal.text else pal.subtle, .bg = if (active) pal.overlay else .default });
             y += 1;
         }
     } else {
@@ -214,8 +214,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
             y += 1;
         }
     }
-    pal.bar(win, footer, pal.surface);
-    try Doc.label(frame, pal, win, footer, if (o.kind == .tree) " ↑/↓ · PgUp/PgDn · Enter selects · Esc/q closes" else " PgUp/PgDn · Home/End · wheel · Esc/q closes", .{ .fg = pal.subtle, .bg = pal.surface });
+    try Doc.label(frame, pal, win, footer, if (o.kind == .tree) " ↑/↓ · PgUp/PgDn · Enter selects · Esc/q closes" else " PgUp/PgDn · Home/End · wheel · Esc/q closes", .{ .fg = pal.subtle });
 }
 
 test "fuzz overlay navigation, resize and bounded chunked pager" {
@@ -359,12 +358,12 @@ test "pager repaints blank cells, raw text and SGR resets in the active palette"
         const pal = theme.palette(name);
         try o.render(a, win, pal);
         try t.expectEqual(pal.overlay, win.readCell(0, 0).?.style.bg);
-        try t.expectEqual(pal.base, win.readCell(0, 1).?.style.bg);
-        try t.expectEqual(pal.base, win.readCell(1, 3).?.style.bg);
+        try t.expectEqual(v.Color.default, win.readCell(0, 1).?.style.bg);
+        try t.expectEqual(v.Color.default, win.readCell(1, 3).?.style.bg);
         try t.expectEqual(1, win.readCell(1, 3).?.style.fg.index);
         for ([_]u16{ 0, 2, 49 }) |x| {
             try t.expectEqual(pal.text, win.readCell(x, 3).?.style.fg);
-            try t.expectEqual(pal.base, win.readCell(x, 3).?.style.bg);
+            try t.expectEqual(v.Color.default, win.readCell(x, 3).?.style.bg);
         }
     }
 }

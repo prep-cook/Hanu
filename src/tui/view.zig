@@ -584,23 +584,22 @@ fn shortCwd(s: *View, a: A) ![]const u8 {
 }
 fn header(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8) !void {
     const pal = s.palette();
-    pal.bar(w, 0, pal.surface);
     pal.rule(w, 1, pal.highlight_med);
-    const left = pal.write(w, 0, 1, "◆ Hanu", .{ .fg = pal.iris, .bold = true, .bg = pal.surface }) +| 2;
+    const left = pal.write(w, 0, 1, "◆ Hanu", .{ .fg = pal.iris, .bold = true }) +| 2;
     const effort = try Doc.single(a, s.effort);
     var right = w.width -| 1;
     const size = theme.width(model) +| 3 +| theme.width(effort);
     if (right > left +| size +| 6) {
         right -= size;
-        var x = pal.write(w, 0, right, model, .{ .fg = pal.rose, .bg = pal.surface });
-        x = pal.write(w, 0, x, " · ", .{ .fg = pal.muted, .bg = pal.surface });
-        _ = pal.write(w, 0, x, effort, .{ .fg = pal.gold, .bg = pal.surface });
+        var x = pal.write(w, 0, right, model, .{ .fg = pal.rose });
+        x = pal.write(w, 0, x, " · ", .{ .fg = pal.muted });
+        _ = pal.write(w, 0, x, effort, .{ .fg = pal.gold });
         right -= 2;
     }
     const branch = try a.print("({s})", .{try Doc.single(a, s.branch.items)});
     const stop = right -| (theme.width(branch) +| 1);
-    const x = pal.write(theme.strip(w, 0, stop), 0, left, cwd, .{ .fg = pal.text, .bg = pal.surface });
-    _ = pal.write(theme.strip(w, 0, right), 0, x +| 1, branch, .{ .fg = pal.foam, .bg = pal.surface });
+    const x = pal.write(theme.strip(w, 0, stop), 0, left, cwd, .{ .fg = pal.text });
+    _ = pal.write(theme.strip(w, 0, right), 0, x +| 1, branch, .{ .fg = pal.foam });
 }
 fn welcome(a: A, pal: *const theme.Palette, w: v.Window, cwd: []const u8, model: []const u8) !void {
     const y: u16 = if (w.height > 5) 1 else 0;
@@ -651,7 +650,7 @@ fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
     const y = bottom -| rows;
     const busy = s.status == .working;
     const accent = if (busy) pal.gold else pal.foam;
-    if (y != 0) pal.rule(w, y - 1, accent);
+    if (y != 0) pal.rule(w, y - 1, if (busy) pal.gold else pal.highlight_med);
     pal.rule(w, bottom, pal.highlight_med);
     var caret: usize = 0;
     for (ed.rows.items, 0..) |row, i| {
@@ -661,11 +660,10 @@ fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
     const input = theme.strip(w, prompt, ew);
     for (ed.rows.items[from..][0..@min(rows, ed.rows.items.len - from)], 0..) |r, i| {
         const line_y = y + @as(u16, @intCast(i));
-        pal.bar(w, line_y, pal.surface);
-        ed.paint(pal, input, line_y, r, .{ .fg = pal.text, .bg = pal.surface });
+        ed.paint(pal, input, line_y, r, .{ .fg = pal.text });
     }
-    if (prompt > 0) _ = pal.write(w, y, 0, if (busy) "↳" else "❯", .{ .fg = accent, .bg = pal.surface, .bold = true });
-    if (editor.bytes.items.len == 0) _ = pal.write(input, y, 0, if (busy) "Steer this turn…" else "Ask a question…  /help · Tab", .{ .fg = pal.muted, .bg = pal.surface });
+    if (prompt > 0) _ = pal.write(w, y, 0, if (busy) "↳" else "❯", .{ .fg = accent, .bold = true });
+    if (editor.bytes.items.len == 0) _ = pal.write(input, y, 0, if (busy) "Steer this turn…" else "Ask a question…  /help · Tab", .{ .fg = pal.muted });
     const line = ed.rows.items[caret];
     const cursor = @min(editor.cursor, line.end);
     const col = if (cursor >= line.start and std.unicode.utf8ValidateSlice(ed.text.items[line.start..cursor])) theme.width(ed.text.items[line.start..cursor]) else 0;
@@ -675,7 +673,6 @@ fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
 fn footer(s: *View, a: A, w: v.Window, tick: i64) !void {
     const pal = s.palette();
     const y = w.height - 1;
-    pal.bar(w, y, pal.surface);
     const hint = try Doc.single(a, s.hint.items);
     var accent = pal.foam;
     const state: []const u8 = if (s.retry_at != 0 and hint.len == 0) blk: {
@@ -698,18 +695,18 @@ fn footer(s: *View, a: A, w: v.Window, tick: i64) !void {
         },
         else => "● idle",
     };
-    var left = pal.write(w, y, 1, state, .{ .fg = accent, .bg = pal.surface });
+    var left = pal.write(w, y, 1, state, .{ .fg = accent });
     const wire = if (s.seq == 0) s.wire else try a.print("{s}#{d}", .{ s.wire, s.seq });
     const color = if (mem.startsWith(u8, wire, "ws")) pal.pine else if (mem.startsWith(u8, wire, "sse")) pal.gold else pal.muted;
     if (w.width -| left >= theme.width(wire) + 3) left = pal.write(w, y, left + 2, wire, .{ .fg = color, .bg = pal.overlay });
     left +|= 2;
     var right = w.width - 1;
-    const quiet: v.Style = .{ .fg = pal.subtle, .bg = pal.surface };
+    const quiet: v.Style = .{ .fg = pal.subtle };
     if (s.queued > 0) {
         const steer = try a.print("steer {d}", .{s.queued});
         if (right -| left >= theme.width(steer)) {
             right -= theme.width(steer);
-            _ = pal.write(w, y, right, steer, .{ .fg = pal.gold, .bg = pal.surface });
+            _ = pal.write(w, y, right, steer, .{ .fg = pal.gold });
             right -|= 2;
         }
     }
@@ -727,7 +724,7 @@ fn footer(s: *View, a: A, w: v.Window, tick: i64) !void {
     for ([_][]const u8{ "^O bash · ^P log · ^T think", "^O bash · ^P log", "^P log" }, 0..) |keys, i| {
         if (room < theme.width(keys) + 2 + (if (i == 2) theme.width(turn) else if (i == 1) theme.width(metrics) else meter_width)) continue;
         right -= theme.width(keys);
-        _ = pal.write(w, y, right, keys, .{ .fg = pal.muted, .bg = pal.surface });
+        _ = pal.write(w, y, right, keys, .{ .fg = pal.muted });
         right -= 2;
         break;
     }
@@ -738,8 +735,8 @@ fn footer(s: *View, a: A, w: v.Window, tick: i64) !void {
     var x = std.math.clamp((w.width - size) / 2, left, right - size);
     if (avail >= meter_width) {
         const fill = (pct * bar_len + 50) / 100;
-        pal.fill(w, y, x, x + fill, "━", .{ .fg = pal.iris, .bg = pal.surface });
-        pal.fill(w, y, x + fill, x + bar_len, "─", .{ .fg = pal.highlight_med, .bg = pal.surface });
+        pal.fill(w, y, x, x + fill, "━", .{ .fg = pal.iris });
+        pal.fill(w, y, x + fill, x + bar_len, "─", .{ .fg = pal.highlight_med });
         x = pal.write(w, y, x + bar_len, percent, quiet);
     }
     _ = pal.write(w, y, x, text, quiet);
@@ -829,13 +826,13 @@ test "Bash siblings share one surface and shortcut, with distinct command, failu
     try ui.transcript(a, w, ui.now(), "", "");
     try t.expectEqualStrings("", try rowText(a, w, 1));
     try t.expect(mem.startsWith(u8, try rowText(a, w, 2), "╭─ Bash · 3 calls · 20ms ─"));
-    try t.expectEqual(pal.base, w.readCell(3, 2).?.style.bg);
+    try t.expectEqual(v.Color.default, w.readCell(3, 2).?.style.bg);
     try t.expectEqual(pal.subtle, w.readCell(3, 2).?.style.fg);
     for (3..8) |i| {
         const y: u16 = @intCast(i);
         try t.expectEqualStrings("│", w.readCell(0, y).?.char.grapheme);
         try t.expectEqualStrings("│", w.readCell(131, y).?.char.grapheme);
-        try t.expectEqual(pal.base, w.readCell(132, y).?.style.bg);
+        try t.expectEqual(v.Color.default, w.readCell(132, y).?.style.bg);
         for (0..132) |x| try t.expectEqual(pal.surface, w.readCell(@intCast(x), y).?.style.bg);
         try t.expect(mem.find(u8, try rowText(a, w, y), "^O") == null);
     }
@@ -962,28 +959,29 @@ test "switching palettes repaints the canvas and cached Markdown without a resiz
     try s.update(.{ .answer = "Text `code`\n```diff\n+add\n-del\n```" });
     const win = vx.window();
     const RGB = [3]u8;
-    const cases = [_]struct { theme.Name, RGB, RGB }{
-        .{ .main, .{ 0x19, 0x17, 0x24 }, .{ 0xe0, 0xde, 0xf4 } },
-        .{ .moon, .{ 0x23, 0x21, 0x36 }, .{ 0xe0, 0xde, 0xf4 } },
-        .{ .dawn, .{ 0xfa, 0xf4, 0xed }, .{ 0x57, 0x52, 0x79 } },
+    const cases = [_]struct { theme.Name, RGB }{
+        .{ .main, .{ 0xe0, 0xde, 0xf4 } },
+        .{ .moon, .{ 0xe0, 0xde, 0xf4 } },
+        .{ .dawn, .{ 0x57, 0x52, 0x79 } },
     };
     for (cases) |case| {
-        const name, const bg, const fg = case;
+        const name, const fg = case;
         s.theme_name = name;
         try s.render(a, win, &.{});
         const pal = s.palette();
         try t.expectEqualStrings("T", win.readCell(2, 3).?.char.grapheme);
         for ([_]u16{ 0, 2, 63 }) |x| {
             const style = win.readCell(x, 3).?.style;
-            try t.expectEqual(bg, style.bg.rgb);
+            try t.expectEqual(v.Color.default, style.bg);
             try t.expectEqual(fg, style.fg.rgb);
         }
         try t.expectEqual(pal.overlay, win.readCell(7, 3).?.style.bg);
         try t.expectEqual(pal.rose, win.readCell(7, 3).?.style.fg);
         try t.expectEqual(pal.diff_add_bg, win.readCell(4, 5).?.style.bg);
         try t.expectEqual(pal.diff_del_bg, win.readCell(4, 6).?.style.bg);
-        try t.expectEqual(pal.surface, win.readCell(0, 0).?.style.bg);
-        try t.expectEqual(pal.surface, win.readCell(0, 15).?.style.bg);
-        for (vx.screen.buf) |cell| try t.expect(cell.style.bg == .rgb and cell.style.fg == .rgb);
+        try t.expectEqual(v.Color.default, win.readCell(0, 0).?.style.bg);
+        try t.expectEqual(v.Color.default, win.readCell(0, 13).?.style.bg);
+        try t.expectEqual(v.Color.default, win.readCell(0, 15).?.style.bg);
+        for (vx.screen.buf) |cell| try t.expect(cell.style.fg == .rgb);
     }
 }

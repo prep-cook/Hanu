@@ -14,7 +14,7 @@ const Layout = @This();
 const Role = std.meta.FieldEnum(t.Palette);
 const Style = struct {
     fg: Role = .text,
-    bg: Role = .base,
+    bg: ?Role = null,
     bold: bool = false,
     italic: bool = false,
     ul_style: v.Style.Underline = .off,
@@ -25,7 +25,7 @@ const Style = struct {
         };
     }
     fn resolve(st: Style, pal: *const t.Palette) v.Style {
-        return .{ .fg = color(pal, st.fg), .bg = color(pal, st.bg), .bold = st.bold, .italic = st.italic, .ul_style = st.ul_style };
+        return .{ .fg = color(pal, st.fg), .bg = if (st.bg) |r| color(pal, r) else .default, .bold = st.bold, .italic = st.italic, .ul_style = st.ul_style };
     }
 };
 const border_style: Style = .{ .fg = .highlight_med };
