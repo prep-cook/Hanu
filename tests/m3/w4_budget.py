@@ -226,13 +226,14 @@ def headless(lab):
 
 def main():
     setup()
-    # Explicit and missing upstream zero are indistinguishable in the recorded schema.
+    zero_cases = ('omitted', 'explicit')
+
     def zero(body, i, conn):
-        packet = complete(str(i), tool('zero','true') if i==1 else answer('ok'))
+        packet = complete(str(i), tool(zero_cases[i-1], 'true') if i <= 2 else answer('ok'))
         usage = packet['response']['usage']
-        if i==1:
+        if i == 1:
             del usage['input_tokens_details']
-        else:
+        elif i == 2:
             usage['input_tokens_details']['cached_tokens'] = 0
         return [packet], False
 
@@ -268,13 +269,26 @@ def main():
         assert len(lab.wires) == 18
     with Lab('zero', zero) as lab:
         row, *events = lab.cli('-p', 'zero', '--json-events')
-        assert ' last_cached=0* ' in outputs(lab.wires[1][1])[0]['output']
-        assert [v['budget']['last_cached'] for v in events if 'budget' in v] == [0,0]
-        args = ['--resume',row['session']]
-        assert 'last_cached=0*' in plain(lab,*args)
-        with Terminal('zero',args) as t:
-            assert 'hit 0*' in frame(t)[2] and 'cached 0*' in context(t)
-        print('cache: omitted and explicit zero → 0* on wire, plain, Footer and /context; JSON 0')
+        budgets = [e['budget'] for e in events if 'budget' in e]
+        assert [b['last_cached'] for b in budgets] == [0, 0, 4]  # distinct final answer
+        assert all(type(b['last_cached']) is int for b in budgets)
+        args = ['--resume', row['session']]
+        tools = [n for n in lab.cli('log', row['session']) if 'tool_exec' in n['kind']]
+        assert len(tools) == 2 and len(lab.wires) == 3
+        for i, name in enumerate(zero_cases):
+            receipt = outputs(lab.wires[i+1][1])[-1]
+            assert receipt['call_id'] == tools[i]['kind']['tool_exec']['call_id'] == name
+            assert ' last_cached=0* ' in receipt['output']
+            # Inspect the very same tool turn, never the subsequent answer.
+            restored = lab.cli(*args, '-p', f"/rewind {tools[i]['id']}", '--json-events')
+            assert event(restored[1:], 'budget') == budgets[i]
+            assert 'last_cached=0*' in plain(lab, *args)
+            with Terminal('zero-' + name, args) as t:
+                footer = frame(t)[2]
+                assert 'hit 0*' in footer and f'turn {i+1}' in footer, footer
+                assert 'cached 0* · out 3' in context(t)
+            print(f'cache: {name} zero → 0* on wire, plain, Footer and /context; JSON 0')
+        assert len(lab.wires) == 3
 
 
 if __name__ == '__main__':

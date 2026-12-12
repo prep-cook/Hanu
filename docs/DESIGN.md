@@ -134,7 +134,7 @@ graph TB
 3. 在改动内存节点或追加日志**之前**，检查含本轮消息、模型和工具结果的最终投影。合法编辑作为同一批的首个 `context_edit`；发布后断开旧前缀。草稿不合法或追加后超 `8 MiB`，将已读草稿存入 `working/context.jsonl.rejected`，恢复原基线，尝试在其上提交本轮；能放得下时把诊断附于最后一个工具结果。若原基线也放不下，保留旧 head，只结清能逐项核对的已返回结果；真实崩溃留下的未决 intent 仍是 `EffectsUnknown`。
 4. 加密推理内容存入 `blobs/<sha256>`，投影只留引用。全量重放时读取并校验所需 blob；可续传的 WS 只编码新增工具结果和消息，不读取旧密文。
 
-扫描在解析每行前计数（从 1 开始，末尾 LF 不另计）。拒稿只传错误码和按值位置，不带原文或 ID。例如 `UnclosedCalls at line 10; assistant@9 expects tool_output #1`、`OpenTurn at EOF after 1; open user@1`。读/链接错误标 `(read)`，草稿超限为 `ContextTooLarge (draft)`，追加超限沿用 `ContextTooLarge`。批末 `[context edit rejected: …]` 与同步诊断共用格式；仅注解放不下时，从原始结果去注解重封，仍向人报告原因。
+扫描在解析每行前计数（从 1 开始，末尾 LF 不另计）。拒稿只传错误码和按值位置，不带原文或 ID。例如 `UnclosedCalls at line 10; assistant@9 expects tool_output #1`、`OpenTurn at EOF after 1; open user@1`。仅可恢复的草稿读取或链接错误（`FileNotFound`、`NotRegular`、`NotLink`、`InvalidDraftLink`、`FileChanged`）标 `(read)`；其他系统 I/O 错误直接上抛，不转为拒稿。草稿超限为 `ContextTooLarge (draft)`，追加超限沿用 `ContextTooLarge`。批末 `[context edit rejected: …]` 与同步诊断共用格式；仅注解放不下时，从原始结果去注解重封，仍向人报告原因。
 
 ### 2.3 FreeHand 极简 Prompt 与双向 Meter
 

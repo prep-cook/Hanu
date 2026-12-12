@@ -38,6 +38,9 @@ test "one scan locates malformed lines and open groups without echoing draft con
         .{ "{\"role\":\"user\"}", error.InvalidJsonl, "InvalidJsonl at line 1: unknown field" },
         .{ "{\"type\":\"note\"}", error.InvalidJsonl, "InvalidJsonl at line 1: unknown field" },
         .{ note ++ "{}", error.InvalidJsonl, "InvalidJsonl at line 2: missing field" },
+        .{ "{\"kind\":\"other\"}", error.InvalidJsonl, "InvalidJsonl at line 1: invalid value" },
+        .{ "{\"kind\":\"note\",\"kind\":\"user\"}", error.InvalidJsonl, "InvalidJsonl at line 1: duplicate field" },
+        .{ "{\"kind\":\"note\",\"text\":42}", error.InvalidJsonl, "InvalidJsonl at line 1: unexpected token" },
         .{ user, error.OpenTurn, "OpenTurn at EOF after 1; open user@1" },
         .{ call ++ note, error.UnclosedCalls, "UnclosedCalls at line 2; assistant@1 expects tool_output #1" },
         .{ pair ++ wrong ++ result, error.UnmatchedOutput, "UnmatchedOutput at line 2; assistant@1 expects tool_output #1" },
@@ -98,6 +101,15 @@ test "every branch exposes only a closed prefix and resolved edit bytes" {
     try t.expectEqualStrings("/", branch.shell.cwd);
     try t.expectError(error.MissingBlob, c.materialize(a, tree, @fromBackingInt(@intCast(1)), &.{}));
 }
+test "start_dir is an escaped JSON string or unknown for invalid UTF-8" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const quoted = try m.prompt.build(ar.allocator(), "/a \"\\\n\t\x1b\u{2028}", "Linux", "bash", &.{});
+    try t.expect(std.mem.startsWith(u8, quoted, "start_dir: \"/a \\\"\\\\\\n\\t\\u001b\\u2028\"\nos: Linux\n"));
+    const invalid = try m.prompt.build(ar.allocator(), "/\xff", "Linux", "bash", &.{});
+    try t.expect(std.mem.startsWith(u8, invalid, "start_dir: ?\nos: Linux\n"));
+}
+
 test "domain prompt and meter have bounded, shared facts" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();

@@ -1249,19 +1249,21 @@ fn footer(s: *View, a: A, w: v.Window, tick: i64) !void {
     const compact = minimum + theme.width(current);
     const detail = compact + theme.width(totals);
     const full = detail + theme.width(cost) + if (pct != null) bar_len + theme.width(percent) else 0;
-    for ([_][]const u8{ "^O bash · ^P log · ^T think", "^O bash · ^P log", "^P log" }, [_]u16{ full, detail, minimum }) |keys, need| {
+    // Only add hit once the shortcuts can no longer expand and displace it.
+    const full_keys = for ([_][]const u8{ "^O bash · ^P log · ^T think", "^O bash · ^P log", "^P log" }, [_]u16{ full, detail, minimum }, 0..) |keys, need, i| {
         if (room < theme.width(keys) + 2 + need) continue;
         right -= theme.width(keys);
         _ = pal.write(w, y, right, keys, .{ .fg = pal.muted });
         right -= 2;
-        break;
-    }
+        break i == 0;
+    } else false;
     const avail = right - left;
     const wide = full + theme.width(hit);
-    const size = if (avail >= wide) wide else if (avail >= full) full else if (avail >= detail) detail else if (avail >= compact) compact else if (avail >= minimum) minimum else theme.width(turn);
+    const show_hit = full_keys and avail >= wide;
+    const size = if (show_hit) wide else if (avail >= full) full else if (avail >= detail) detail else if (avail >= compact) compact else if (avail >= minimum) minimum else theme.width(turn);
     var x = std.math.clamp((w.width - size) / 2, left, right - size);
     if (avail >= minimum) x = pal.write(w, y, x, file, .{ .fg = if (hot) pal.warning else pal.subtle });
-    if (avail >= wide) x = pal.write(w, y, x, hit, quiet);
+    if (show_hit) x = pal.write(w, y, x, hit, quiet);
     if (avail >= full) {
         if (pct) |p| {
             const fill = (@as(u16, p) * bar_len + 50) / 100;
@@ -2113,6 +2115,29 @@ test "footer keeps last input, totals and shortcuts distinct through width chang
     const unknown = try rowText(a, screen, 7);
     try t.expect(mem.find(u8, unknown, "150.2k/? · Σ 420.0k/18.4k · turn 12 · cost ?") != null);
     for ([_][]const u8{ "%", "━", "─", "cache", "$0" }) |bad| try t.expect(mem.find(u8, unknown, bad) == null);
+}
+
+test "footer hit stays visible as wider shortcuts appear" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const screen = try testWindow(a, 120, 9);
+    const root: m.Budget = .{ .capacity = 100 };
+    for ([_]u64{ 0, 5 }, [_][]const u8{ "hit 0* · ", "hit 5 · " }) |cached, label| {
+        try ui.update(.{ .budget = root.measured(.{ .input = 43, .cached = cached, .output = 6 }) });
+        var visible = false;
+        for (1..121) |cols| {
+            const w = theme.strip(screen, 0, @intCast(cols));
+            try ui.render(a, w, &.{});
+            const line = try rowText(a, w, 7);
+            const shown = mem.find(u8, line, label) != null;
+            try t.expect(!visible or shown);
+            visible = shown;
+        }
+        try t.expect(visible);
+    }
 }
 
 test "footer replaces stale share with file size and warns from exactly six MiB" {

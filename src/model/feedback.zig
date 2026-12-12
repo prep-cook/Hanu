@@ -94,6 +94,9 @@ pub fn rejection(buf: *[256]u8, why: m.context.Rejection) []const u8 {
     if (p.parse) |err| w.writeAll(switch (err) {
         error.UnknownField => ": unknown field",
         error.MissingField => ": missing field",
+        error.InvalidEnumTag => ": invalid value",
+        error.DuplicateField => ": duplicate field",
+        error.UnexpectedToken => ": unexpected token",
         else => ": syntax",
     }) catch return code;
     if (p.assistant) |n| w.print("; assistant@{d} expects tool_output #{d}", .{ n, p.n - n + @intFromBool(eof) }) catch return code;

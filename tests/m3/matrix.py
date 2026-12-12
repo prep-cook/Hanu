@@ -29,6 +29,7 @@ def live():
         if b['input'][-1].get('role')!='user':return one('complete_'+str(i),answer('boundary '+str(i)))
         text=users(b)[-1]
         if text=='must not cross rewind':return one('leaked-steering',answer('old steering'))
+        if text=='AFTER-BRANCH':return one('branch',answer('ok'))
         if text=='BASE': cmd='cd baseline && export BASE_M3=old && printf baseline'
         elif text=='LIVE':cmd='cd ../dirty && export LEAK_M3=stale; printf "dirty side effect" > workfile; sleep 150 & p=$!; trap \'wait "$p"; exit 23\' TERM; printf "%s %s\\n" "$$" "$p" > pids; printf "running in %s" "$PWD"; wait "$p"'
         else:assert text=='PROBE';cmd='printf "%s:%s:%s\\n" "$PWD" "$BASE_M3" "${LEAK_M3-unset}" | tee /tmp/project/turn3.result'
@@ -53,6 +54,9 @@ def live():
         assert json.loads((sd/'meta.json').read_text())['cwd'] == str(project)
         at = term.submit('/branch main', 'idle')
         assert ctx_cwd(baseline) in term.raw[at:]
+        before = len(lab.wires)
+        term.submit('AFTER-BRANCH')
+        assert len(lab.wires) == before + 1 and users(lab.wires[-1][1])[-1] == 'AFTER-BRANCH'
         digest = bytes(h1[0]['kind']['session_init']['prompt_hash']['digest'])
         assert all(hashlib.sha256(b['instructions'].encode()).digest() == digest for _, b in lab.wires)
 
@@ -103,7 +107,9 @@ def stable_start_dir_across_cd():
             assert all(receipts[key].endswith('result=exit:0]') for key in ('override','out','back','resume'))
             assert [v['role'] for v in bodies[4]['input'][:3]] == ['assistant','user','assistant']
             assert [v['call_id'] for v in outputs(bodies[4])] == ['edit'] and outputs(bodies[4])[0]['output'].endswith(tag)
-            for result in outputs(bodies[2])[-2:]:
+            tail = outputs(bodies[2])[-2:]
+            assert [v['call_id'] for v in tail] == ['current', 'override'], tail
+            for result in tail:
                 assert 'last_in=80/? last_cached=5 ' in result['output'] and ' total=180/95/6 ' in result['output'], result
             budgets = [e['budget'] for e in events_json[1:] if 'budget' in e]
             assert [b['last_cached'] for b in budgets[:2]] == [90,5] and resumed[0]['budget'] == budgets[-1]

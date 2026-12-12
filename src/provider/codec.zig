@@ -13,6 +13,11 @@ const tool = .{ .type = "function", .name = "bash", .description = "Run a shell 
 fn value(a: A, v: anytype) !std.json.Value {
     return std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, v, .{}), .{});
 }
+// Legacy JSON byte arrays can decode to non-UTF-8 slices. Wire text must stay a string.
+fn wireText(a: A, bytes: []const u8) ![]const u8 {
+    if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
+    return a.print("{f}", .{std.unicode.fmtUtf8(bytes)});
+}
 fn hydrate(a: A, ref: []const u8, blobs: []const m.context.ResolvedBlob) !std.json.Value {
     const hash = try m.BlobHash.parse(ref);
     for (blobs) |b| if (hash.eql(b.hash)) {
@@ -38,21 +43,24 @@ pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
     var items: std.ArrayList(std.json.Value) = .empty;
     if (previous != null) for (in.history) |row| if (row.kind != .tool_output) return error.InvalidContinuation;
     for (in.history) |row| switch (row.kind) {
-        .note => try items.append(a, try value(a, .{ .role = "assistant", .content = try a.print("[context note]\n{s}", .{row.text orelse return error.InvalidRow}) })),
-        .user => try items.append(a, try value(a, .{ .role = "user", .content = row.text orelse return error.InvalidRow })),
+        .note => {
+            const text = try wireText(a, row.text orelse return error.InvalidRow);
+            try items.append(a, try value(a, .{ .role = "assistant", .content = try a.print("[context note]\n{s}", .{text}) }));
+        },
+        .user => try items.append(a, try value(a, .{ .role = "user", .content = try wireText(a, row.text orelse return error.InvalidRow) })),
         .assistant => {
             for (row.refs()) |ref| try items.append(a, try hydrate(a, ref, in.blobs));
             if (row.text) |text| if (text.len > 0) {
-                try items.append(a, try value(a, .{ .role = "assistant", .content = text }));
+                try items.append(a, try value(a, .{ .role = "assistant", .content = try wireText(a, text) }));
             };
             for (row.tool_calls orelse &.{}) |call| try items.append(a, try value(a, .{ .type = "function_call", .call_id = call.call_id, .name = call.name, .arguments = try std.json.Stringify.valueAlloc(a, call.args, .{ .emit_null_optional_fields = false }) }));
         },
         .tool_output => {
             const output = row.output orelse return error.InvalidRow;
-            try items.append(a, try value(a, .{ .type = "function_call_output", .call_id = row.call_id orelse return error.InvalidRow, .output = if (std.unicode.utf8ValidateSlice(output)) output else try a.print("{f}", .{std.unicode.fmtUtf8(output)}) }));
+            try items.append(a, try value(a, .{ .type = "function_call_output", .call_id = row.call_id orelse return error.InvalidRow, .output = try wireText(a, output) }));
         },
     };
-    for (in.messages) |msg| try items.append(a, try value(a, .{ .role = "user", .content = msg }));
+    for (in.messages) |msg| try items.append(a, try value(a, .{ .role = "user", .content = try wireText(a, msg) }));
     return std.json.Stringify.valueAlloc(a, .{ .type = if (wire == .ws) @as(?[]const u8, "response.create") else null, .stream = if (wire == .sse) @as(?bool, true) else null, .model = in.model, .instructions = in.instructions, .input = items.items, .tools = .{tool}, .reasoning = .{ .effort = in.effort }, .include = .{"reasoning.encrypted_content"}, .store = in.store, .previous_response_id = previous, .prompt_cache_key = in.cache_key }, .{ .emit_null_optional_fields = false });
 }
 pub const FailureCode = enum { unknown, rate_limit_exceeded, server_error, overloaded, auth_unavailable, websocket_connection_limit_reached, previous_response_not_found };

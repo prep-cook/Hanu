@@ -13,7 +13,11 @@ const instruction =
 pub fn build(a: std.mem.Allocator, start_dir: []const u8, os: []const u8, shell: []const u8, skills: []const []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
-    try out.print(a, "start_dir: {f}\nos: {s}\nshell: {s}\n\n{s}\n", .{ std.json.fmt(start_dir, .{ .escape_unicode = true }), os, shell, instruction });
+    try out.appendSlice(a, "start_dir: ");
+    if (std.unicode.utf8ValidateSlice(start_dir)) {
+        try out.print(a, "{f}", .{std.json.fmt(start_dir, .{ .escape_unicode = true })});
+    } else try out.append(a, '?');
+    try out.print(a, "\nos: {s}\nshell: {s}\n\n{s}\n", .{ os, shell, instruction });
     for (skills[0..@min(skills.len, 64)]) |line| {
         var it = (try std.unicode.Utf8View.init(line)).iterator();
         try out.appendSlice(a, "- ");

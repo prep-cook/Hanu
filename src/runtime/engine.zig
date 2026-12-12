@@ -85,6 +85,7 @@ pub const Report = union(enum) {
     rollback,
     steering_full,
 };
+/// Report slices are borrowed only for the duration of the synchronous receive callback.
 pub const Observer = struct { ptr: ?*anyopaque = null, receive: ?*const fn (*anyopaque, Report) anyerror!void = null };
 const Batch = struct {
     guard: Store.Guard,
@@ -376,7 +377,7 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
         if (wait_error) |err| return err;
         // A navigation racing an already reaped child must not relabel its receipt.
         if (key.epoch != r.epoch) break;
-        if (result.next_shell) |shell| b.shell = shell;
+        b.shell = try m.context.afterTool(b.shell, result);
         try r.report(.{ .tool_summary = .{
             .id = call.call_id,
             .output = result.head_tail_output,

@@ -130,6 +130,31 @@ test "full replay distinguishes context notes from user and steering input" {
     }
 }
 
+test "WS and SSE keep byte-array history and steering text as strings" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const draft =
+        \\{"kind":"user","text":"q"}
+        \\{"kind":"note","text":[255]}
+        \\{"kind":"user","text":[117,255]}
+        \\{"kind":"assistant","text":[97,255]}
+    ;
+    try m.context.validateWorkingContext(a, draft, &.{});
+    const in: c.Input = .{ .model = "m", .history = try c.rows(a, draft, null), .messages = &.{"s\xff"} };
+    for ([_]c.Wire{ .ws, .sse }) |wire| {
+        const body = try std.json.parseFromSliceLeaky(std.json.Value, a, try c.encode(a, wire, in, null), .{});
+        const items = body.object.get("input").?.array.items;
+        const expected = [_][]const u8{ "q", "[context note]\n�", "u�", "a�", "s�" };
+        try t.expectEqual(expected.len, items.len);
+        for (items, expected) |item, text| {
+            const content = item.object.get("content").?;
+            try t.expectEqual(.string, std.meta.activeTag(content));
+            try t.expectEqualStrings(text, content.string);
+        }
+    }
+}
+
 test "partial keeps only sealed calls in output order, one per ID" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
