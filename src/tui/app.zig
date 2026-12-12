@@ -441,7 +441,7 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     const fds = Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch return error.NoWakeDescriptor;
     defer for (fds) |fd| Io.Threaded.closeFd(fd);
     const uts = posix.uname();
-    const host = std.mem.sliceTo(&uts.nodename, 0);
+    const host = proto.host(std.mem.sliceTo(&uts.nodename, 0));
     const launch_dir = try Io.Dir.cwd().openDir(io, ".", .{});
     defer launch_dir.close(io);
     defer std.process.setCurrentDir(io, launch_dir) catch {};

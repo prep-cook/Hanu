@@ -113,6 +113,7 @@ test "capture grammar and bounded base-relative delta" {
     try t.expect(s.env_delta[0].value == null);
     try t.expectEqualStrings("", s.env_delta[1].value.?);
     try t.expectEqualStrings("one\n=two", s.env_delta[2].value.?);
+    try t.expectError(error.InvalidCapture, bash.snapshot.parse(a, &b, "/\n\x00" ++ bash.snapshot.marker));
     try t.expectError(error.IncompleteCapture, bash.snapshot.parse(a, &b, "/\n\x00X=a\x00"));
     try t.expectError(error.InvalidCapture, bash.snapshot.parse(a, &b, "/\n\x00X=a\x00X=b\x00" ++ bash.snapshot.marker));
     var large: std.ArrayList(u8) = .empty;
@@ -198,19 +199,44 @@ test "env lacking -0 fails explicitly before eval, without forwarding probe outp
     var env = try baseEnv(a);
     const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     try env.put("PATH", try a.print("{s}:{s}", .{ cwd, env.get("PATH").? }));
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "env", .flags = .{ .permissions = .fromMode(0o700) }, .data =
-        \\#!/bin/sh
-        \\[ "$1" = -0 ] || exit 0
-        \\echo probe-output; echo probe-error >&2; exit 1
-    });
     var stop = bash.Cancellation.init(false);
     var w = Io.Writer.fixed(&.{});
-    const r = try bash.run(a, t.io, &env, .{ .cwd = cwd }, .{ .command = "echo ran > marker" }, options(tmp.dir, &w, &stop));
-    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "marker", .{}));
-    try t.expectEqual(.failed, r.state());
-    try t.expectEqual(@as(?u8, 126), r.exit_code);
-    try t.expectEqualStrings("NoExecutable: env -0 required\n", r.head_tail_output);
-    try t.expect(r.next_shell == null);
+    for ([_][]const u8{ "printf 'HANU_PROBE=1\\0'; exit 1", "exit 0", "echo HANU_PROBE=1" }) |script| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "env", .flags = .{ .permissions = .fromMode(0o700) }, .data = try a.print("#!/bin/sh\necho probe-error >&2\n{s}\n", .{script}) });
+        const r = try bash.run(a, t.io, &env, .{ .cwd = cwd }, .{ .command = "echo ran > marker" }, options(tmp.dir, &w, &stop));
+        try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "marker", .{}));
+        try t.expectEqual(.failed, r.state());
+        try t.expectEqual(@as(?u8, 126), r.exit_code);
+        try t.expectEqualStrings("NoExecutable: env -0 required\n", r.head_tail_output);
+        try t.expect(r.next_shell == null);
+    }
+}
+
+test "spawn unblocks SIGINT in Bash and restores a blocked caller on success and error" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    const shell: m.ShellSnapshot = .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) };
+    var stop = bash.Cancellation.init(false);
+    var w = Io.Writer.fixed(&.{});
+    const opts = options(tmp.dir, &w, &stop);
+    var mask = posix.sigemptyset();
+    posix.sigaddset(&mask, .INT);
+    var old: posix.sigset_t = undefined;
+    posix.sigprocmask(posix.SIG.BLOCK, &mask, &old);
+    defer posix.sigprocmask(posix.SIG.SETMASK, &old, null);
+    const r = try bash.run(a, t.io, &env, shell, .{ .command = "trap 'printf unblocked; exit 0' INT; kill -s INT \"$$\"; exit 1" }, opts);
+    try t.expectEqualStrings("unblocked", r.head_tail_output);
+    try t.expectEqual(@as(?u8, 0), r.exit_code);
+    var current: posix.sigset_t = undefined;
+    posix.sigprocmask(posix.SIG.BLOCK, null, &current);
+    try t.expect(posix.sigismember(&current, .INT));
+    try t.expectError(error.FileNotFound, bash.run(a, t.io, &env, shell, .{ .command = "true", .cwd = "missing" }, opts));
+    posix.sigprocmask(posix.SIG.BLOCK, null, &current);
+    try t.expect(posix.sigismember(&current, .INT));
 }
 
 test "EXIT alone captures normal failure with set -au; trap removal and closed FD never publish" {
@@ -224,6 +250,11 @@ test "EXIT alone captures normal failure with set -au; trap removal and closed F
     var stop = bash.Cancellation.init(false);
     var w = Io.Writer.fixed(&.{});
     const opts = options(tmp.dir, &w, &stop);
+    const explicit = try bash.run(a, t.io, &env, shell, .{ .command = "set -euo pipefail; export USER_EXIT=yes; exit 126" }, opts);
+    try t.expectEqual(@as(?u8, 126), explicit.exit_code);
+    try t.expectEqualStrings("", explicit.head_tail_output);
+    const check = try bash.run(a, t.io, &env, explicit.next_shell.?, .{ .command = "printf %s \"$USER_EXIT\"" }, opts);
+    try t.expectEqualStrings("yes", check.head_tail_output);
     const first = try bash.run(a, t.io, &env, shell, .{ .command = "set -au; KEEP=$'a=1\\nb'; false" }, opts);
     try t.expectEqual(@as(?u8, 1), first.exit_code);
     try t.expectEqualStrings("", first.head_tail_output);

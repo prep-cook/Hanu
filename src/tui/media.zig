@@ -183,7 +183,7 @@ pub const Card = struct {
         defer temp.deinit();
         const tmp = temp.allocator();
         const full = if (Io.Dir.path.isAbsolute(path)) path else try Io.Dir.path.join(tmp, &.{ cwd, path });
-        // Follow local links but avoid opening devices. Recheck the actual fd after any replacement.
+        // Pre-screen existing devices; read only a verified regular fd even if the path changes.
         const dir = Io.Dir.cwd();
         if ((try dir.statFile(io, full, .{})).kind != .file) return error.InvalidSize;
         const bytes = blk: {
@@ -445,6 +445,8 @@ test "preview rejects FIFO and bad data, accepts exact byte and dimension limits
     // An ancillary chunk ending exactly at EOF is not a replacement for IEND.
     try file.setLength(T.io, png.len);
     try file.writePositionalAll(T.io, "tEXt", png.len - 8);
-    var broken: Card = .{ .next = null, .path = card.path };
-    try T.expectError(error.Unseekable, broken.load(a, T.io, cwd));
+    var cache: Cache = .{ .io = T.io, .cwd = cwd };
+    defer cache.deinit(a);
+    const broken = try cache.get(a, "", card.path);
+    try T.expect(broken.pixels.len == 0 and mem.endsWith(u8, broken.label, "(unavailable)"));
 }

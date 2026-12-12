@@ -68,7 +68,7 @@ pub fn parse(a: A, base: *const Map, bytes: []const u8) !m.ShellSnapshot {
     const body = mem.cutSuffix(u8, bytes, marker) orelse return error.IncompleteCapture;
     var fields = mem.splitScalar(u8, body, 0);
     const cwd = mem.cutSuffix(u8, fields.next() orelse return error.InvalidCapture, "\n") orelse return error.InvalidCapture;
-    if (!std.Io.Dir.path.isAbsolute(cwd) or !mem.endsWith(u8, body, "\x00")) return error.InvalidCapture;
+    if (!std.Io.Dir.path.isAbsolute(cwd) or fields.rest().len == 0 or !mem.endsWith(u8, body, "\x00")) return error.InvalidCapture;
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const tmp = scratch.allocator();

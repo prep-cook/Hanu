@@ -604,7 +604,10 @@ test "session prompt hash and actual request instructions agree on the host OS" 
     var r = try init(t.allocator, t.io, tmp.dir, &base, cwd, opts, false, .{});
     defer r.deinit();
     const hash = (try r.session.tree().get(.root)).kind.session_init.prompt_hash;
-    const expected = try m.prompt.build(a, cwd, host_os, "bash", opts.skills);
+    const uts = std.posix.uname();
+    const sys = std.mem.sliceTo(&uts.sysname, 0);
+    const os: []const u8 = if (std.mem.eql(u8, sys, "Darwin")) "macOS" else if (std.mem.eql(u8, sys, "Linux")) "Linux" else return error.UnexpectedHost;
+    const expected = try m.prompt.build(a, cwd, os, "bash", opts.skills);
     try t.expect(hash.eql(m.BlobHash.of(expected)));
     var peer = try t.io.concurrent(Peer.receive, .{ &listener, a });
     defer _ = peer.cancel(t.io) catch {};

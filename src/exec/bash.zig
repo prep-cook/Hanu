@@ -17,7 +17,12 @@ pub const Options = struct { preview: ?Preview = null, scratch: Io.Dir, host_env
 const wrapper =
     \\readonly __h_command=$1 __h_fd=$2 __h_env=$3
     \\shift 3
-    \\"$__h_env" -0 >/dev/null 2>&1 || { builtin printf 'NoExecutable: env -0 required\n' >&2; builtin exit 126; }
+    \\(
+    \\  set -o pipefail
+    \\  "$__h_env" -0 -i HANU_PROBE=1 | {
+    \\    IFS= read -r -d '' probe && [[ $probe == HANU_PROBE=1 ]] && ! IFS= read -r -d '' -n 1 extra
+    \\  }
+    \\) >/dev/null 2>&1 || { builtin printf 'NoExecutable: env -0 required\n' >&2; builtin exit 126; }
     \\builtin trap '
     \\  __h_rc=$?
     \\  builtin trap - EXIT
@@ -174,7 +179,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     if (state.handle <= 2) return error.InvalidCaptureDescriptor;
     try io.checkCancel();
     const start = now(io);
-    var child = try std.process.spawn(io, .{
+    const spawn: std.process.SpawnOptions = .{
         .argv = &.{ bash, "-c", wrapper, "hanu-bash", spec.command, try tmp.print("{d}", .{state.handle}), env_bin },
         .environ_map = &env,
         .cwd = .{ .path = cwd },
@@ -183,7 +188,16 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
         .stdout = .pipe,
         .stderr = .pipe,
         .inherit_files = &.{state},
-    });
+    };
+    // A pooled execution thread may have inherited a blocked SIGINT.
+    var child = blk: {
+        var mask = posix.sigemptyset();
+        posix.sigaddset(&mask, .INT);
+        var old: posix.sigset_t = undefined;
+        posix.sigprocmask(posix.SIG.UNBLOCK, &mask, &old);
+        defer posix.sigprocmask(posix.SIG.SETMASK, &old, null);
+        break :blk try std.process.spawn(io, spawn);
+    };
     var sink: Sink = .{};
     // After spawn, all paths converge on exactly one wait. Don't let task cancellation interrupt the reap.
     const drained = supervise(io, &child, start + @as(i64, spec.timeout_s) * 1000, &sink, opts);

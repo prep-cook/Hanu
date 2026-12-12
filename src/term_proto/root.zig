@@ -59,13 +59,20 @@ pub fn title(a: A, text: []const u8) ![]const u8 {
     var buf: [192]u8 = undefined;
     return a.print("\x1b]2;{s}" ++ st, .{clean(&buf, text, false)});
 }
-pub fn cwd(a: A, host: []const u8, path: []const u8) ![]const u8 {
+fn validHost(raw: []const u8) bool {
+    if (raw.len == 0 or raw.len > 253) return false;
+    for (raw) |b| if (!std.ascii.isAlphanumeric(b) and std.mem.findScalar(u8, ".:-[]", b) == null) return false;
+    return true;
+}
+pub fn host(raw: []const u8) []const u8 {
+    return if (validHost(raw)) raw else "localhost";
+}
+pub fn cwd(a: A, name: []const u8, path: []const u8) ![]const u8 {
     if (path.len == 0 or path[0] != '/') return error.InvalidDirectory;
-    if (host.len == 0 or host.len > 253) return error.InvalidHost;
-    for (host) |b| if (!std.ascii.isAlphanumeric(b) and std.mem.findScalar(u8, ".:-[]", b) == null) return error.InvalidHost;
+    if (!validHost(name)) return error.InvalidHost;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
-    try out.print(a, "\x1b]7;file://{s}", .{host});
+    try out.print(a, "\x1b]7;file://{s}", .{name});
     const hex = "0123456789ABCDEF";
     for (path) |b| {
         if (std.ascii.isAlphanumeric(b) or std.mem.findScalar(u8, "/-._~", b) != null) try out.append(a, b) else try out.appendSlice(a, &.{ '%', hex[b >> 4], hex[b & 15] });
@@ -75,6 +82,17 @@ pub fn cwd(a: A, host: []const u8, path: []const u8) ![]const u8 {
 }
 test "domain types are available" {
     _ = m.NodeId.root;
+}
+test "local OSC 7 host fallback leaves explicit URI and directory checks strict" {
+    const t = std.testing;
+    const long: [254]u8 = @splat('a');
+    for ([_][]const u8{ "work-1.example", "[::1]", long[0..253] }) |name|
+        try t.expectEqualStrings(name, host(name));
+    for ([_][]const u8{ "", "my mac", "my_mac", "a/b", "\x1b", "界", &long }) |name| {
+        try t.expectEqualStrings("localhost", host(name));
+        try t.expectError(error.InvalidHost, cwd(t.allocator, name, "/"));
+    }
+    try t.expectError(error.InvalidDirectory, cwd(t.allocator, host(""), "relative"));
 }
 test "complete OSC records: standard base64, clear outside L0 and escaped file URI" {
     const t = std.testing;
