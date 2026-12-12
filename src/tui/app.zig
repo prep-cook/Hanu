@@ -3,6 +3,8 @@ const std = @import("std");
 const v = @import("vaxis");
 const rt = @import("hanu_runtime");
 const proto = @import("term_proto");
+const media = @import("media.zig");
+const theme = @import("theme.zig");
 const View = @import("view.zig");
 const Overlay = @import("overlays.zig");
 const input = @import("input.zig");
@@ -22,6 +24,7 @@ decoder: input.Decoder = .{},
 worker: ?Io.Future(void) = null,
 finished: std.atomic.Value(bool) = .init(false),
 quitting: bool = false,
+repaint: bool = true,
 overlay: ?Overlay = null,
 esc_at: i64 = 0,
 next_stream_frame: i64 = 0,
@@ -143,7 +146,7 @@ fn openPager(s: *App) !bool {
 fn complete(s: *App) !void {
     const prefix = s.editor.bytes.items;
     if (!std.mem.startsWith(u8, prefix, "/")) return;
-    for ([_][]const u8{ "/retry status", "/retry on", "/retry off", "/clear", "/help", "/skill ", "/rewind", "/branch ", "/context", "/segment", "/pager" }) |name| if (std.mem.startsWith(u8, name, prefix) and name.len > prefix.len) {
+    for ([_][]const u8{ "/retry status", "/retry on", "/retry off", "/clear", "/help", "/skill ", "/rewind", "/branch ", "/context", "/segment", "/pager", "/image " }) |name| if (std.mem.startsWith(u8, name, prefix) and name.len > prefix.len) {
         try s.editor.set(s.a, name);
         return;
     };
@@ -171,7 +174,13 @@ fn submit(s: *App) !void {
     if (std.mem.eql(u8, line, "/help")) {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        try s.view.banner("/retry [on|off|status] · /clear · /skill NAME (Tab) · /help\n/rewind [ID] · /branch NAME [ID] · /context · /segment · /pager\nPgUp/PgDn, wheel, Home/End · Ctrl+O Bash · Ctrl+P pager · Ctrl+T Thinking · Alt/Shift+Enter newline");
+        try s.view.banner("/retry [on|off|status] · /clear · /skill NAME (Tab) · /help\n/rewind [ID] · /branch NAME [ID] · /context · /segment · /pager · /image PATH\nPgUp/PgDn, wheel, Home/End · Ctrl+O Bash · Ctrl+P pager · Ctrl+T Thinking · Alt/Shift+Enter newline");
+    } else if (std.mem.eql(u8, line, "/image") or std.mem.startsWith(u8, line, "/image ")) {
+        const path = std.mem.trim(u8, line[6..], " ");
+        if (path.len == 0 or std.mem.findScalar(u8, path, '\n') != null) return s.note("Usage: /image PATH (local file)");
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        try s.view.previewImage(path);
     } else if (std.mem.eql(u8, line, "/pager")) {
         if (!try s.openPager()) return;
     } else {
@@ -198,7 +207,12 @@ fn submit(s: *App) !void {
     s.editor.clear();
 }
 pub fn event(s: *App, e: input.Event) !void {
+    // Placement ACKs are APCs too. Repainting in response to each one would
+    // continuously resend placements and defeat the idle poll.
+    if (e == .graphics and s.terminal.caps.kitty_graphics) return;
+    s.repaint = true;
     switch (e) {
+        .graphics => s.terminal.caps.kitty_graphics = true,
         .query => {
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
@@ -219,6 +233,8 @@ pub fn event(s: *App, e: input.Event) !void {
             const modal: ?Overlay.Action = blk: {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
+                // Dismiss transient hints with the next input, without an idle timer.
+                if (s.view.status != .@"error" and s.view.status != .blocked) s.view.hint.clearRetainingCapacity();
                 const o = if (s.overlay) |*o| o else break :blk null;
                 const act: Overlay.Action = if (k.pasted) .none else o.key(k.k) catch |err| close: {
                     try s.view.note(@errorName(err));
@@ -271,6 +287,7 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     const w = s.tty.writer();
+    if (s.view.graphics) |g| g.drain(s.a);
     // hc 0.1.17 reports its immutable launch directory and separately samples the
     // foreground process cwd. Mirror only committed cwd, never an in-flight Bash cd.
     if (s.view.cwd_dirty) {
@@ -291,6 +308,7 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
         try w.flush();
         s.view.pending.clearRetainingCapacity();
     } // first idle only after the first rendered, input-ready frame
+    s.repaint = false;
     // A purely decorative repaint must leave a quiet interval for hc's input-settle gate.
     // Keyboard, resize and phase changes wake poll without waiting for this timeout.
     return if (s.view.status == .working) 1000 else -1;
@@ -299,9 +317,11 @@ fn loop(s: *App, initial: ?[]const u8) !void {
     var frame = std.heap.ArenaAllocator.init(s.a);
     defer frame.deinit();
     var first = initial;
+    var interval: i32 = -1;
     while (!s.quitting) {
         try s.endTurn();
-        var timeout = try s.draw(&frame);
+        if (s.repaint) interval = try s.draw(&frame);
+        var timeout = interval;
         if (first) |msg| {
             first = null;
             try s.start(msg);
@@ -312,9 +332,11 @@ fn loop(s: *App, initial: ?[]const u8) !void {
         }
         var fds = [_]posix.pollfd{ .{ .fd = s.tty.fd.handle, .events = posix.POLL.IN }, .{ .fd = s.efd, .events = posix.POLL.IN } };
         var n = try posix.poll(&fds, timeout);
+        if (n == 0) s.repaint = true;
         if (n == 0 and s.decoder.len != 0 and !s.decoder.pasting and Io.Clock.awake.now(s.io).toMilliseconds() >= s.esc_at) try s.decoder.expire(s);
         while (n > 0 and !s.quitting) {
             if (fds[1].revents != 0) {
+                s.repaint = true;
                 var word: u64 = undefined;
                 _ = try posix.read(s.efd, std.mem.asBytes(&word));
                 try s.endTurn();
@@ -355,7 +377,8 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
         tty.writer().writeAll(proto.clear) catch {};
         tty.writer().flush() catch {};
     }
-    var app: App = .{ .a = gpa, .io = io, .engine = undefined, .view = .{ .a = gpa, .io = io, .host = host, .model = opts.model, .effort = opts.reasoning_effort }, .skills = opts.skills, .efd = fd, .terminal = &vx, .tty = &tty };
+    var graphics: media.Graphics = .{ .allocator = gpa, .vx = &vx, .writer = tty.writer() };
+    var app: App = .{ .a = gpa, .io = io, .engine = undefined, .view = .{ .a = gpa, .io = io, .host = host, .home_dir = base.get("HOME") orelse "", .graphics = &graphics, .model = opts.model, .effort = opts.reasoning_effort }, .skills = opts.skills, .efd = fd, .terminal = &vx, .tty = &tty };
     defer app.view.deinit();
     var engine = try rt.init(gpa, io, dir, base, cwd, opts, resuming, .{ .ptr = &app, .receive = observe });
     defer engine.deinit();
@@ -372,7 +395,7 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     try vx.enableDetectedFeatures(tty.writer());
     try vx.setBracketedPaste(tty.writer(), true);
     try vx.setMouseMode(tty.writer(), true);
-    try tty.writer().writeAll("\x1b[?u");
+    try tty.writer().writeAll("\x1b[?u\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
     try tty.writer().flush();
     try app.loop(initial);
 }
@@ -391,6 +414,8 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    ui.home_dir = "/home/user";
+    try ui.update(.{ .cwd = "/home/user/repo" });
     try ui.update(.{ .user = "request" });
     try ui.update(.{ .reasoning = "hidden words" });
     try ui.update(.{ .tool_call = .{ .call_id = "x", .args = .{ .command = "echo hello" } } });
@@ -407,8 +432,24 @@ test "real layout renders card, footer and restored scroll anchors without a nat
         try grid.append(a, '\n');
     }
     try t.expect(std.mem.find(u8, grid.items, "live tail") != null);
+    try t.expect(std.mem.find(u8, grid.items, "~/repo") != null);
+    try t.expect(std.mem.find(u8, grid.items, "▸ Thought · 12 B") != null);
+    try t.expectEqual(theme.surface, vx.window().readCell(0, 0).?.style.bg);
+    try t.expectEqual(theme.iris, vx.window().readCell(1, 0).?.style.fg);
+    try t.expectEqual(theme.highlight_med, vx.window().readCell(0, 1).?.style.fg);
+    const rail = vx.window().readCell(2, 2).?;
+    try t.expectEqualStrings("┃", rail.char.grapheme);
+    try t.expectEqual(theme.foam, rail.style.fg);
+    try t.expectEqual(theme.surface, rail.style.bg);
+    try t.expectEqual(v.Color.default, vx.window().readCell(2, 3).?.style.bg);
+    try t.expectEqual(theme.foam, vx.window().readCell(0, 8).?.style.fg);
+    try t.expectEqualStrings("❯", vx.window().readCell(0, 9).?.char.grapheme);
     try t.expect(tty.tty_writer.written().len > 0);
-    try t.expect(vx.window().readCell(0, vx.window().height - 1).?.style.reverse);
+    const footer = vx.window().readCell(0, vx.window().height - 1).?.style;
+    try t.expect(!footer.reverse);
+    try t.expectEqual(theme.surface, footer.bg);
+    try t.expect(std.mem.find(u8, grid.items, "^P log") != null);
+    try t.expect(std.mem.find(u8, grid.items, "Ctrl+P pager") == null);
     var long: std.ArrayList(u8) = .empty;
     for (0..100) |i| try long.print(a, "history-{d:0>3}\n", .{i});
     try ui.update(.{ .answer = long.items });
@@ -425,10 +466,19 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     ui.end();
     try ui.render(a, vx.window(), &.{});
     try t.expect(ui.anchor == null);
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try ui.update(.{ .answer = "| Name | Count |\n|---|---:|\n| **界** | 5 |\n![alt](missing)" });
+    for ([_]u16{ 1, 2, 3, 5, 9, 16, 31, 32, 80, 160 }) |cols| {
+        try vx.resize(t.allocator, tty.writer(), .{ .rows = @min(12, cols), .cols = cols, .x_pixel = 0, .y_pixel = 0 });
+        try ui.render(a, vx.window(), &.{});
+    }
+    try t.expectEqual(theme.gold, vx.window().readCell(0, 8).?.style.fg);
+    try t.expectEqualStrings("↳", vx.window().readCell(0, 9).?.char.grapheme);
 }
 test {
     _ = Overlay;
     _ = @import("render_text.zig");
+    _ = media;
     _ = input;
 }
 

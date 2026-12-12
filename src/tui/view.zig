@@ -6,6 +6,8 @@ const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
 const proto = @import("term_proto");
 const Doc = @import("render_text.zig");
+const theme = @import("theme.zig");
+const media = @import("media.zig");
 const Editor = @import("input.zig").Editor;
 const A = std.mem.Allocator;
 const Io = std.Io;
@@ -16,7 +18,7 @@ fn put(a: A, b: *Bytes, s: []const u8) !void {
     b.clearRetainingCapacity();
     try b.appendSlice(a, s);
 }
-const Kind = enum { user, assistant, thought, bash, banner };
+const Kind = enum { user, assistant, thought, bash, banner, divider, image };
 const Phase = enum { ready, running, finished };
 const Block = struct {
     kind: Kind,
@@ -33,6 +35,7 @@ const Block = struct {
     since: i64 = 0,
     timeout: u32 = 120,
     staged: bool = false,
+    incomplete: bool = false,
     fn free(b: *Block, a: A) void {
         b.doc.deinit(a);
         a.free(b.id);
@@ -40,30 +43,53 @@ const Block = struct {
         if (b.archive) |path| a.free(path);
     }
     fn lines(b: *const Block) usize {
+        if (b.doc.text.items.len == 0) return 0;
         const n = b.doc.rows.items.len;
-        return if (b.kind == .bash and n > 0 and b.doc.rows.items[n - 1].start == b.doc.text.items.len) n - 1 else n;
+        return if (n > 0 and mem.endsWith(u8, b.doc.text.items, "\n") and b.doc.rows.items[n - 1].start == b.doc.text.items.len) n - 1 else n;
     }
     fn bodyCount(b: *const Block) usize {
         const n = b.lines();
-        if (b.kind == .thought and !b.expanded) return 0;
-        if (b.doc.text.items.len == 0) return 0;
+        if ((b.kind == .thought and !b.expanded) or b.kind == .divider) return 0;
         if (b.kind == .bash and !b.expanded) {
             return switch (b.phase) {
                 .ready => 0,
                 .running => @min(n, 10),
-                .finished => if (n <= 10 and b.archive == null) n else @min(n, if (b.failed) @as(usize, 12) else 4),
+                .finished => if (n <= 8 and b.archive == null) n else @min(n, if (b.failed) @as(usize, 8) else 3),
             };
         }
         return n;
     }
+    fn header(b: *const Block) usize {
+        return switch (b.kind) {
+            .assistant, .bash, .thought, .divider => 1,
+            else => 0,
+        };
+    }
+    fn folded(b: *const Block) bool {
+        return b.kind == .bash and b.phase == .finished and (b.archive != null or b.lines() > b.bodyCount());
+    }
+    // Include a gap after each block; the transcript drops the very last gap.
     fn height(b: *const Block) usize {
-        return 1 + b.bodyCount();
+        return b.header() + b.bodyCount() + @as(usize, @intFromBool(b.folded())) + 1;
+    }
+    fn layout(b: *Block, s: *View, width: u16) !void {
+        const cols = switch (b.kind) {
+            .user => @min(width, 116) -| 2,
+            .bash => width -| 4,
+            .thought => if (b.expanded) @min(width, 116) -| 4 else return,
+            .divider => return,
+            else => width,
+        };
+        b.doc.media_cache.cwd = s.cwd.items;
+        try b.doc.layout(s.a, cols);
     }
 };
-const Anchor = struct { block: usize, byte: ?usize };
+const Anchor = struct { block: usize, byte: ?usize, subrow: usize = 0 };
 a: A,
 io: Io,
 host: []const u8,
+home_dir: []const u8 = "",
+graphics: ?*media.Graphics = null,
 model: []const u8,
 effort: []const u8,
 branch: Bytes = .empty,
@@ -96,6 +122,7 @@ fn now(s: *View) i64 {
 }
 pub fn deinit(s: *View) void {
     s.clearHistory();
+    if (s.graphics) |g| g.drain(s.a);
     s.blocks.deinit(s.a);
     inline for (.{ "state_record", "branch", "cwd", "pending", "hint", "retry_reason" }) |f| @field(s, f).deinit(s.a);
 }
@@ -111,6 +138,11 @@ pub fn clearHistory(s: *View) void {
 fn block(s: *View, k: Kind, text: []const u8, staged: bool) !usize {
     var b: Block = .{ .kind = k, .staged = staged };
     errdefer b.free(s.a);
+    if (k == .assistant or k == .image) {
+        b.doc.mode = .markdown;
+        b.doc.preview = k == .image;
+        b.doc.media_cache = .{ .io = s.io, .graphics = s.graphics };
+    }
     try b.doc.append(s.a, text);
     const i = s.blocks.items.len;
     try s.blocks.append(s.a, b);
@@ -118,6 +150,10 @@ fn block(s: *View, k: Kind, text: []const u8, staged: bool) !usize {
 }
 pub fn banner(s: *View, text: []const u8) !void {
     _ = try s.block(.banner, text, false);
+}
+pub fn previewImage(s: *View, path: []const u8) !void {
+    _ = try s.block(.image, path, false);
+    s.end();
 }
 fn findCall(s: *View, id: []const u8) ?usize {
     var i = s.blocks.items.len;
@@ -154,9 +190,13 @@ fn rollback(s: *View) void {
         b.failed = true;
         b.ms = @intCast(@max(0, s.now() - b.since));
     }
-    while (s.blocks.getLastOrNull()) |b| {
+    var i = s.blocks.items.len;
+    while (i > 0) {
+        i -= 1;
+        const b = &s.blocks.items[i];
+        if (b.kind == .image or b.kind == .banner) continue;
         if (!b.staged) break;
-        var removed = s.blocks.pop().?;
+        var removed = s.blocks.orderedRemove(i);
         removed.free(s.a);
     }
     s.assistant = null;
@@ -252,15 +292,15 @@ pub fn update(s: *View, e: rt.Report) !void {
         },
         .tool_finished => {},
         .meter => |meter| s.meter = meter,
-        .context_edited => try s.banner("── Context edited ──"),
+        .context_edited => _ = try s.block(.divider, "context edited", false),
         .connecting => |name| {
             if (s.seq == 0) s.wire = if (mem.eql(u8, name, "ws")) "ws?" else "sse?";
         },
         .link_state => |l| {
             if (s.seq != 0 and (l.seq != s.seq or !mem.eql(u8, l.name, s.wire))) {
-                const msg = try s.a.print("── {s} segment #{d} ──", .{ l.name, l.seq });
+                const msg = try s.a.print("{s} segment #{d}", .{ l.name, l.seq });
                 defer s.a.free(msg);
-                try s.banner(msg);
+                _ = try s.block(.divider, msg, false);
             }
             s.wire = if (mem.eql(u8, l.name, "ws")) "ws" else "sse";
             s.seq = l.seq;
@@ -301,8 +341,10 @@ fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
         .context_edit => try s.update(.context_edited),
         .model_turn => |turn| {
             if (turn.reasoning_summary.len != 0) try s.final(.thought, turn.reasoning_summary);
-            const text = if (turn.status == .incomplete) try a.print("[incomplete — not in model context]\n{s}", .{turn.assistant_text}) else turn.assistant_text;
-            if (text.len != 0) try s.final(.assistant, text);
+            if (turn.assistant_text.len != 0 or turn.status == .incomplete) {
+                try s.final(.assistant, turn.assistant_text);
+                s.blocks.items[s.blocks.items.len - 1].incomplete = turn.status == .incomplete;
+            }
             for (turn.tool_calls) |call| try s.update(.{ .tool_call = call });
         },
         .tool_exec => |tool| {
@@ -316,6 +358,7 @@ pub fn visibleBlock(s: *View, k: Kind) ?*Block {
     if (s.anchor) |p| {
         i = @min(p.block, s.blocks.items.len);
         var remaining = s.page_size + 1;
+        if (i < s.blocks.items.len) remaining += atOffset(&s.blocks.items[i], p);
         while (i < s.blocks.items.len and remaining != 0) : (i += 1) {
             remaining -|= s.blocks.items[i].height();
         }
@@ -342,16 +385,30 @@ pub fn end(s: *View) void {
     s.anchor = null;
     s.shift = 0;
 }
-fn atOffset(b: *const Block, off: usize) usize {
-    if (b.bodyCount() == 0) return 0;
-    var lo = b.lines() - b.bodyCount();
-    const start = lo;
-    var hi = b.lines();
+fn atOffset(b: *const Block, p: Anchor) usize {
+    const count = b.bodyCount();
+    const off = p.byte orelse return @min(p.subrow, b.height() - 1);
+    if (count == 0) return 0;
+    const rows = b.doc.rows.items[b.lines() - count ..][0..count];
+    var lo: usize = 0;
+    var hi = rows.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        if (b.doc.rows.items[mid].start <= off) lo = mid + 1 else hi = mid;
+        if (rows[mid].start < off) lo = mid + 1 else hi = mid;
     }
-    return @max(lo - start, 1);
+    var row = if (lo < rows.len and rows[lo].start == off) lo else lo -| 1;
+    // A grid row or image can get shorter on resize. Keep the anchor inside it.
+    while (row < lo + p.subrow and row + 1 < count and rows[row + 1].start == off) row += 1;
+    return b.header() + row;
+}
+fn rowAnchor(b: *const Block, i: usize, row: usize) Anchor {
+    const count = b.bodyCount();
+    if (row < b.header() or row >= b.header() + count) return .{ .block = i, .byte = null, .subrow = row };
+    const rows = b.doc.rows.items[b.lines() - count ..][0..count];
+    const r = row - b.header();
+    var first = r;
+    while (first > 0 and rows[first - 1].start == rows[r].start) first -= 1;
+    return .{ .block = i, .byte = rows[r].start, .subrow = r - first };
 }
 fn top(s: *View, total: usize, height: u16) usize {
     const bottom = total -| height;
@@ -360,7 +417,7 @@ fn top(s: *View, total: usize, height: u16) usize {
         pos = 0;
         for (s.blocks.items, 0..) |*b, i| {
             if (i == p.block) {
-                if (p.byte) |o| pos += atOffset(b, o);
+                pos += atOffset(b, p);
                 break;
             }
             pos += b.height();
@@ -374,7 +431,7 @@ fn top(s: *View, total: usize, height: u16) usize {
         var rem = offset;
         for (s.blocks.items, 0..) |*b, i| {
             if (rem < b.height()) {
-                s.anchor = .{ .block = i, .byte = if (rem == 0) null else b.doc.rows.items[b.lines() - b.bodyCount() + rem - 1].start };
+                s.anchor = rowAnchor(b, i, rem);
                 break;
             }
             rem -= b.height();
@@ -382,96 +439,265 @@ fn top(s: *View, total: usize, height: u16) usize {
     }
     return offset;
 }
-fn caption(_: *View, a: A, b: *Block, now_ms: i64) ![]const u8 {
-    return switch (b.kind) {
-        .user => "┃ you",
-        .assistant => "◆ Hanu",
-        .thought => try a.print("{s} Thinking · {d} bytes  Ctrl+T", .{ if (b.expanded) @as([]const u8, "▾") else "▸", b.doc.text.items.len }),
-        .banner => "─ session ─",
-        .bash => blk: {
-            const command = mem.sliceTo(b.cmd, '\n');
-            const brief = command[0..@min(command.len, 320)];
-            const label_ = switch (b.phase) {
-                .ready => "ready",
-                .running => try a.print("{s} {d}ms / {d}s", .{ spinner(now_ms), @max(0, now_ms - b.since), b.timeout }),
-                .finished => try a.print("{s} exit={?d} {d}ms · {d} bytes · {d}/{d} lines", .{ if (b.failed) @as([]const u8, "✗") else "✓", b.code, b.ms, b.total, b.bodyCount(), b.lines() }),
-            };
-            break :blk try a.print("{s} [{s}] Ctrl+P pager · Ctrl+O  $ {s}", .{ if (b.expanded) @as([]const u8, "▾") else "▸", label_, brief });
-        },
-    };
-}
 fn spinner(ms: i64) []const u8 {
     return ([_][]const u8{ "⠋", "⠙", "⠹", "⠸" })[@intCast(@mod(@divFloor(ms, 1000), 4))];
 }
-pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
-    if (win.height == 0 or win.width == 0) return;
-    win.clear();
-    const tick = s.now();
-    const full = win.width;
-    const header = try a.print(" Hanu │ {s} ({s}) │ {s} · {s}", .{ s.cwd.items, s.branch.items, s.model, s.effort });
-    try Doc.label(a, win, 0, header, .{ .bold = true, .fg = .{ .index = 6 } });
-    var ed: Doc = .{};
-    try ed.replace(a, editor.bytes.items);
-    const ew = @max(full -| 2, 1);
-    try ed.layout(a, ew);
-    const editor_rows: u16 = @intCast(@min(ed.rows.items.len, 4, @max(1, win.height / 3)));
-    const footer = win.height - 1;
-    const editor_y = footer -| editor_rows;
-    const h = editor_y -| 1;
-    s.page_size = @max(h -| 1, 1);
+
+fn bytes(a: A, n: u64) ![]const u8 {
+    if (n < 1024) return a.print("{d} B", .{n});
+    const mib = n >= 1024 * 1024;
+    const unit: f64 = if (mib) 1024 * 1024 else 1024;
+    return a.print("{d:.1} {s}", .{ @as(f64, @floatFromInt(n)) / unit, if (mib) "MiB" else "KiB" });
+}
+fn tokens(a: A, n: u64) ![]const u8 {
+    if (n < 1000) return a.print("{d}", .{n});
+    return a.print("{d:.1}k", .{@as(f64, @floatFromInt(n)) / 1000});
+}
+fn bashHeader(a: A, w: v.Window, y: u16, b: *const Block, tick: i64) !void {
+    const done = b.phase == .finished;
+    const glyph: []const u8 = if (!done) spinner(tick) else if (b.failed) "✗" else "✓";
+    _ = theme.write(w, y, 0, if (b.expanded) "▾" else "▸", .{ .fg = theme.muted });
+    _ = theme.write(w, y, 2, glyph, .{ .fg = if (!done) theme.gold else if (b.failed) theme.love else theme.sage });
+    const stat = switch (b.phase) {
+        .ready => "ready",
+        .running => try a.print("{d}ms / {d}s", .{ @max(0, tick - b.since), b.timeout }),
+        .finished => try a.print("{d}ms · {s} · {d}L{s}", .{ b.ms, try bytes(a, b.total), b.lines(), if (b.archive != null) " · log" else "" }),
+    };
+    const exit = if (b.code != null and b.code.? != 0) try a.print("exit={d}", .{b.code.?}) else "";
+    var right = w.width;
+    if (right >= theme.width(stat) + theme.width(exit) + 15) {
+        right -= theme.width(stat);
+        _ = theme.write(w, y, right, stat, .{ .fg = theme.muted });
+        right -= 2;
+    }
+    if (exit.len > 0 and right >= theme.width(exit) + 6) {
+        right -= theme.width(exit);
+        _ = theme.write(w, y, right, exit, .{ .fg = theme.love });
+        right -= 1;
+    }
+    const brief = mem.sliceTo(b.cmd[0..@min(b.cmd.len, 1024)], '\n');
+    const command = try Doc.single(a, brief);
+    _ = theme.write(theme.strip(w, 0, right), y, 4, try a.print("$ {s}{s}", .{ command, if (brief.len < b.cmd.len) "…" else "" }), .{ .fg = theme.text });
+}
+fn caption(a: A, w: v.Window, y: u16, b: *const Block, tick: i64) !void {
+    switch (b.kind) {
+        .assistant => {
+            _ = theme.write(w, y, 0, "◆ Hanu", theme.brand);
+            if (b.incomplete) _ = theme.write(w, y, 8, " incomplete · not in context ", .{ .fg = theme.gold, .bg = theme.overlay });
+        },
+        .thought => {
+            const label = try a.print("{s} Thought · {s}", .{ if (b.expanded) @as([]const u8, "▾") else "▸", try bytes(a, b.doc.text.items.len) });
+            _ = theme.write(w, y, 0, label, .{ .fg = theme.muted, .bg = theme.surface });
+        },
+        .divider => {
+            const msg = try a.print(" {s} ", .{b.doc.text.items});
+            theme.rule(w, y, theme.highlight_med);
+            _ = theme.write(w, y, (w.width -| theme.width(msg)) / 2, msg, .{ .fg = theme.muted });
+        },
+        .bash => try bashHeader(a, w, y, b, tick),
+        else => unreachable,
+    }
+}
+fn blockRow(a: A, win: v.Window, y: u16, b: *const Block, j: usize, tick: i64) !void {
+    if (j < b.header()) return caption(a, win, y, b, tick);
+    if (j + 1 == b.height()) return; // breathing room
+    const index = j - b.header();
+    const count = b.bodyCount();
+    if (index == count) {
+        const more = b.lines() - count;
+        const what = if (more != 0) try a.print("{d} more lines", .{more}) else "full log archived";
+        const tail = try a.print("  ╰ … {s} ({s}^P log)", .{ what, if (more != 0) "^O expand · " else "" });
+        _ = theme.write(win, y, 0, tail, .{ .fg = theme.muted });
+        return;
+    }
+    const row = b.doc.rows.items[b.lines() - count + index];
+    const narrow = theme.strip(win, 0, @min(win.width, 116));
+    switch (b.kind) {
+        .user => {
+            theme.bar(narrow, y, theme.surface);
+            _ = theme.write(narrow, y, 0, "┃", .{ .fg = theme.foam, .bg = theme.surface });
+            b.doc.paint(theme.strip(narrow, 2, narrow.width), y, row, .{ .fg = theme.text, .bg = theme.surface });
+        },
+        .bash, .thought => {
+            const thought = b.kind == .thought;
+            const w = if (thought) narrow else win;
+            _ = theme.write(w, y, 2, "│", .{ .fg = if (b.failed) theme.love else theme.highlight_med });
+            b.doc.paint(theme.strip(w, 4, w.width), y, row, .{ .fg = if (thought) theme.subtle else if (b.expanded) theme.text else theme.muted, .italic = thought });
+        },
+        else => b.doc.paint(win, y, row, .{ .fg = theme.subtle }),
+    }
+}
+fn shortCwd(s: *View, a: A) ![]const u8 {
+    const cwd = try Doc.single(a, s.cwd.items);
+    const dir = mem.trimEnd(u8, s.home_dir, "/");
+    if (dir.len > 0 and mem.startsWith(u8, cwd, dir) and (cwd.len == dir.len or cwd[dir.len] == '/')) return a.print("~{s}", .{cwd[dir.len..]});
+    return cwd;
+}
+fn header(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8) !void {
+    theme.bar(w, 0, theme.surface);
+    theme.rule(w, 1, theme.highlight_med);
+    const left = theme.write(w, 0, 1, "◆ Hanu", .{ .fg = theme.iris, .bold = true, .bg = theme.surface }) +| 2;
+    const effort = try Doc.single(a, s.effort);
+    var right = w.width -| 1;
+    const size = theme.width(model) +| 3 +| theme.width(effort);
+    if (right > left +| size +| 6) {
+        right -= size;
+        var x = theme.write(w, 0, right, model, .{ .fg = theme.rose, .bg = theme.surface });
+        x = theme.write(w, 0, x, " · ", .{ .fg = theme.muted, .bg = theme.surface });
+        _ = theme.write(w, 0, x, effort, .{ .fg = theme.gold, .bg = theme.surface });
+        right -= 2;
+    }
+    const branch = try a.print("({s})", .{try Doc.single(a, s.branch.items)});
+    const stop = right -| (theme.width(branch) +| 1);
+    const x = theme.write(theme.strip(w, 0, stop), 0, left, cwd, .{ .fg = theme.text, .bg = theme.surface });
+    _ = theme.write(theme.strip(w, 0, right), 0, x +| 1, branch, .{ .fg = theme.foam, .bg = theme.surface });
+}
+fn welcome(a: A, w: v.Window, cwd: []const u8, model: []const u8) !void {
+    const y: u16 = if (w.height > 5) 1 else 0;
+    _ = theme.write(w, y, 2, "◆ Hanu", theme.brand);
+    _ = theme.write(w, y + 1, 2, try a.print("{s} · {s}", .{ model, cwd }), .{ .fg = theme.subtle });
+    _ = theme.write(w, y + 3, 2, "Ask a question.", .{ .fg = theme.text });
+    _ = theme.write(w, y + 4, 2, "Enter send · Alt+Enter newline · /help · Tab complete · ^O bash · ^P log", .{ .fg = theme.muted });
+}
+fn transcript(s: *View, a: A, w: v.Window, tick: i64, cwd: []const u8, model: []const u8) !void {
+    s.page_size = @max(w.height -| 1, 1);
     var total: usize = 0;
     for (s.blocks.items) |*b| {
-        if (b.kind != .thought or b.expanded) try b.doc.layout(s.a, full);
+        try b.layout(s, w.width);
         total += b.height();
     }
-    const first = s.top(total, h);
+    total -|= 1;
+    const first = s.top(total, w.height);
+    if (total == 0) return welcome(a, w, cwd, model);
     var index: usize = 0;
     for (s.blocks.items) |*b| {
         const count = b.height();
         defer index += count;
         if (index + count <= first) continue;
-        if (index >= first + h) break;
+        if (index >= first + w.height) break;
         const start = first -| index;
-        const stop = @min(count, first + h - index);
-        for (start..stop) |j| {
-            const y: u16 = @intCast(1 + index + j - first);
-            if (j == 0) {
-                const st: v.Style = .{ .bold = b.kind != .thought, .dim = b.kind == .thought, .fg = .{ .index = if (b.kind == .user) 6 else if (b.failed) 1 else if (b.kind == .bash) 3 else 5 } };
-                try Doc.label(a, win, y, try s.caption(a, b, tick), st);
-            } else {
-                const row = b.doc.rows.items[b.lines() - b.bodyCount() + j - 1];
-                b.doc.paint(win, y, row, .{ .dim = b.kind == .thought });
-            }
+        const stop = @min(count, first + w.height - index);
+        for (start..stop) |j| try blockRow(a, w, @intCast(index + j - first), b, j, tick);
+    }
+}
+fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
+    var ed: Doc = .{};
+    try ed.replace(a, editor.bytes.items);
+    const prompt: u16 = if (w.width > 2) 2 else 0;
+    const ew = w.width - prompt;
+    try ed.layout(a, ew);
+    const rows: u16 = @intCast(@min(ed.rows.items.len, 4, @max(1, w.height / 3)));
+    const bottom = w.height -| 2;
+    const y = bottom -| rows;
+    const busy = s.status == .working;
+    const accent = if (busy) theme.gold else theme.foam;
+    if (y != 0) theme.rule(w, y - 1, accent);
+    theme.rule(w, bottom, theme.highlight_med);
+    var caret: usize = 0;
+    for (ed.rows.items, 0..) |row, i| {
+        if (row.start <= editor.cursor) caret = i else break;
+    }
+    const from = caret + 1 -| rows;
+    const input = theme.strip(w, prompt, ew);
+    for (ed.rows.items[from..][0..@min(rows, ed.rows.items.len - from)], 0..) |r, i| {
+        const line_y = y + @as(u16, @intCast(i));
+        theme.bar(w, line_y, theme.surface);
+        ed.paint(input, line_y, r, .{ .fg = theme.text, .bg = theme.surface });
+    }
+    if (prompt > 0) _ = theme.write(w, y, 0, if (busy) "↳" else "❯", .{ .fg = accent, .bg = theme.surface, .bold = true });
+    if (editor.bytes.items.len == 0) _ = theme.write(input, y, 0, if (busy) "Steer this turn…" else "Ask a question…  /help · Tab", .{ .fg = theme.muted, .bg = theme.surface });
+    const line = ed.rows.items[caret];
+    const cursor = @min(editor.cursor, line.end);
+    const col = if (cursor >= line.start and std.unicode.utf8ValidateSlice(ed.text.items[line.start..cursor])) theme.width(ed.text.items[line.start..cursor]) else 0;
+    w.showCursor(@min(w.width - 1, prompt +| col), @min(w.height - 1, y + @as(u16, @intCast(caret - from))));
+    return y -| 1;
+}
+fn footer(s: *View, a: A, w: v.Window, tick: i64) !void {
+    const y = w.height - 1;
+    theme.bar(w, y, theme.surface);
+    const hint = try Doc.single(a, s.hint.items);
+    var accent = theme.foam;
+    const state: []const u8 = if (s.retry_at != 0) blk: {
+        accent = theme.gold;
+        break :blk try a.print("◐ retry {d}/{d} in {d}ms ({s})", .{ s.retry_n, s.retry_max, @max(0, s.retry_at - tick), try Doc.single(a, s.retry_reason.items) });
+    } else if (s.status == .@"error" or s.status == .blocked) blk: {
+        accent = theme.love;
+        break :blk try a.print("▲ {s} {s}", .{ @tagName(s.status), hint });
+    } else if (hint.len > 0) blk: {
+        accent = theme.rose;
+        break :blk hint;
+    } else switch (s.status) {
+        .working => blk: {
+            accent = theme.gold;
+            break :blk try a.print("◐ working {d}s", .{@divFloor(@max(0, tick - s.began), 1000)});
+        },
+        .done => blk: {
+            accent = theme.sage;
+            break :blk "● done";
+        },
+        else => "● idle",
+    };
+    var left = theme.write(w, y, 1, state, .{ .fg = accent, .bg = theme.surface });
+    const wire = if (s.seq == 0) s.wire else try a.print("{s}#{d}", .{ s.wire, s.seq });
+    const color = if (mem.startsWith(u8, wire, "ws")) theme.pine else if (mem.startsWith(u8, wire, "sse")) theme.gold else theme.muted;
+    if (w.width -| left >= theme.width(wire) + 3) left = theme.write(w, y, left + 2, wire, .{ .fg = color, .bg = theme.overlay });
+    left +|= 2;
+    var right = w.width - 1;
+    const quiet: v.Style = .{ .fg = theme.subtle, .bg = theme.surface };
+    if (s.queued > 0) {
+        const steer = try a.print("steer {d}", .{s.queued});
+        if (right -| left >= theme.width(steer)) {
+            right -= theme.width(steer);
+            _ = theme.write(w, y, right, steer, .{ .fg = theme.gold, .bg = theme.surface });
+            right -|= 2;
         }
     }
-    if (total == 0 and h > 0) try Doc.label(a, win, 1, "Ask a question.  Enter sends · /help · Tab completes", .{ .dim = true });
-    var caret_row: usize = 0;
-    for (ed.rows.items, 0..) |row, i| {
-        if (row.start <= editor.cursor) caret_row = i else break;
-    }
-    const from = caret_row + 1 -| editor_rows;
-    const editor_window = win.child(.{ .x_off = @intCast(@min(2, full)), .y_off = @intCast(editor_y), .width = ew, .height = editor_rows });
-    for (ed.rows.items[from..][0..@min(editor_rows, ed.rows.items.len - from)], 0..) |r, i| ed.paint(editor_window, @intCast(i), r, .{});
-    try Doc.label(a, win, editor_y, ">", .{ .bold = true, .fg = .{ .index = 6 } });
-    // Cursor is measured with the same Unicode cell policy as wrapping, not byte length.
-    const line = ed.rows.items[caret_row];
-    const cursor = @min(editor.cursor, line.end);
-    const col = if (cursor >= line.start and std.unicode.utf8ValidateSlice(ed.text.items[line.start..cursor])) v.gwidth.gwidth(ed.text.items[line.start..cursor], .unicode) else 0;
-    win.showCursor(@min(full - 1, 2 +| col), @min(footer, editor_y + @as(u16, @intCast(caret_row - from))));
     const mtr = s.meter;
-    const pct = @as(u64, @intCast(@min(100, (@as(u128, mtr.cached) * 100) / @max(1, mtr.input))));
-    // Unknown model capacity is not a context percentage. Label the bar as cached input instead.
-    const fill: usize = if (mtr.capacity == 0) @intCast(pct * 6 / 100) else @intCast(@min(6, @as(u128, mtr.context) * 6 / mtr.capacity));
-    var bar: [6]u8 = @splat('.');
-    @memset(bar[0..fill], '#');
-    const metrics = if (mtr.capacity == 0) try a.print("ctx {d}/? cache [{s}] {d}%", .{ mtr.context, &bar, pct }) else try a.print("ctx {d}/{d} [{s}] cache {d}%", .{ mtr.context, mtr.capacity, &bar, pct });
-    const timer = if (s.retry_at != 0) try a.print("retry {d}/{d} in {d}ms ({s})", .{ s.retry_n, s.retry_max, @max(0, s.retry_at - tick), s.retry_reason.items }) else if (s.hint.items.len != 0) s.hint.items else @tagName(s.status);
-    const elapsed = if (s.status == .working) @as(u64, @intCast(@divFloor(@max(0, tick - s.began), 1000))) else mtr.elapsed_s;
-    const foot = try a.print("{s} │ {s} │ {s}#{d} │ {s} turn {d} {d}s steer {d}", .{ timer, s.model, s.wire, s.seq, metrics, mtr.turn, elapsed, s.queued });
-    try Doc.label(a, win, footer, foot, .{ .reverse = true });
+    const turn = try a.print("turn {d}", .{mtr.turn});
+    const metrics = try a.print("ctx {s}/{s} · {s}", .{ try tokens(a, mtr.context), if (mtr.capacity == 0) "?" else try tokens(a, mtr.capacity), turn });
+    const bar_len = 8;
+    const cache = mtr.capacity == 0;
+    const used = if (cache) mtr.cached else mtr.context;
+    const limit = if (cache) mtr.input else mtr.capacity;
+    const pct: u16 = @intCast(@min(100, @as(u128, used) * 100 / @max(1, limit)));
+    const percent = try a.print(" {d}%{s}  ", .{ pct, if (cache) " cache" else "" });
+    const meter_width = theme.width(metrics) + bar_len + theme.width(percent);
+    const room = right -| left;
+    for ([_][]const u8{ "^O bash · ^P log · ^T think", "^O bash · ^P log", "^P log" }, 0..) |keys, i| {
+        if (room < theme.width(keys) + 2 + (if (i == 2) theme.width(turn) else if (i == 1) theme.width(metrics) else meter_width)) continue;
+        right -= theme.width(keys);
+        _ = theme.write(w, y, right, keys, .{ .fg = theme.muted, .bg = theme.surface });
+        right -= 2;
+        break;
+    }
+    const avail = right -| left;
+    const text = if (avail >= theme.width(metrics)) metrics else turn;
+    if (avail < theme.width(text)) return;
+    const size = if (avail >= meter_width) meter_width else theme.width(text);
+    var x = std.math.clamp((w.width - size) / 2, left, right - size);
+    if (avail >= meter_width) {
+        const fill = (pct * bar_len + 50) / 100;
+        theme.fill(w, y, x, x + fill, "━", .{ .fg = theme.iris, .bg = theme.surface });
+        theme.fill(w, y, x + fill, x + bar_len, "─", .{ .fg = theme.highlight_med, .bg = theme.surface });
+        x = theme.write(w, y, x + bar_len, percent, quiet);
+    }
+    _ = theme.write(w, y, x, text, quiet);
+}
+pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
+    if (win.height == 0 or win.width == 0) return;
+    win.clear();
+    const tick = s.now();
+    const cwd = try s.shortCwd(a);
+    const model = try Doc.single(a, s.model);
+    try s.header(a, win, cwd, model);
+    const top_rule = try s.composer(a, win, editor);
+    const pad: u16 = if (win.width < 32) 0 else 2;
+    const body = win.child(.{ .x_off = pad, .y_off = 2, .width = @min(win.width - 2 * pad, 144), .height = top_rule -| 2 });
+    try s.transcript(a, body, tick, cwd, model);
+    try s.footer(a, win, tick);
 }
 
-test "running Bash tail ten, folded success four, error twelve, short output inline" {
+test "running Bash tail ten, folded success three, error eight, short output inline" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -489,7 +715,7 @@ test "running Bash tail ten, folded success four, error twelve, short output inl
     for ([_]bool{ false, true }) |failed| {
         try ui.update(.{ .tool_summary = .{ .id = "k", .output = lines.items, .code = if (failed) @as(u8, 1) else 0, .failed = failed, .bytes = lines.items.len, .ms = 180 } });
         try b.doc.layout(a, 40);
-        try t.expectEqual(if (failed) @as(usize, 12) else 4, b.bodyCount());
+        try t.expectEqual(if (failed) @as(usize, 8) else 3, b.bodyCount());
         ui.toggle(.bash);
         try t.expectEqual(@as(usize, 30), b.bodyCount());
         ui.toggle(.bash);
@@ -497,6 +723,9 @@ test "running Bash tail ten, folded success four, error twelve, short output inl
     try b.doc.replace(a, "one\ntwo\n");
     try b.doc.layout(a, 40);
     try t.expectEqual(@as(usize, 2), b.bodyCount());
+    try b.doc.replace(a, "");
+    try b.doc.layout(a, 40);
+    try t.expect(b.lines() == 0 and !b.folded());
 }
 
 test "restore marks incomplete answers even when only reasoning survived" {
@@ -506,10 +735,13 @@ test "restore marks incomplete answers even when only reasoning survived" {
     const a = ar.allocator();
     var s: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     try s.restoreNode(a, .{ .model_turn = .{ .assistant_text = "draft", .status = .incomplete } });
-    try t.expectEqualStrings("[incomplete — not in model context]\ndraft", s.visibleBlock(.assistant).?.doc.text.items);
+    try t.expect(s.visibleBlock(.assistant).?.incomplete);
+    try t.expectEqualStrings("draft", s.visibleBlock(.assistant).?.doc.text.items);
     try s.restoreNode(a, .{ .model_turn = .{ .reasoning_summary = "thinking", .status = .incomplete } });
-    try t.expect(mem.startsWith(u8, s.visibleBlock(.assistant).?.doc.text.items, "[incomplete"));
+    try t.expect(s.visibleBlock(.assistant).?.incomplete);
+    try t.expectEqualStrings("", s.visibleBlock(.assistant).?.doc.text.items);
     try s.restoreNode(a, .{ .model_turn = .{ .assistant_text = "answer" } });
+    try t.expect(!s.visibleBlock(.assistant).?.incomplete);
     try t.expectEqualStrings("answer", s.visibleBlock(.assistant).?.doc.text.items);
 }
 

@@ -1,7 +1,7 @@
 """Byte oracle: Tab completion, wheel input, bounded archive and resumed OSC cwd."""
 import os, pathlib, socket, sys, termios
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, Terminal, answer, complete, locate, project, setup, tool, users
+from fixture import Lab, Terminal, answer, complete, locate, project, setup, tool, users, write_png
 
 
 def main():
@@ -10,6 +10,8 @@ def main():
     def reply(b,i,c):return [complete(str(i),tool('big',cmd) if i==1 else answer('finished'))],False
     with Lab('bound',reply) as lab:
         with Terminal('bounded') as term:
+            idle=term.raw.index(term.osc('idle'))
+            assert b'\x1b_Gi=31,' in term.raw[:idle] and b'Ask a question' in term.raw[:idle] and b'\x1b[?2026l' in term.raw[:idle]
             term.submit('BIG');sd=locate();log=next((sd/'artifacts').glob('*.log'));size=log.stat().st_size;cap=512*1024;assert size>2*cap
             def key(data,marker):
                 at=len(term.raw);os.write(term.fd,data);term.until(at,[marker]);return bytes(term.raw[at:])
@@ -36,6 +38,15 @@ def main():
             key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'(read only)');key(b'q',b'Hanu');assert len(lab.wires)==2
         with Terminal('raw-resumed',['--resume',sd.name]) as term:
             cwd=str(project/'bounded').encode();assert b'\x1b]7;file://'+socket.gethostname().encode()+cwd+b'\x1b\\' in term.raw and b'\x1b]2;'+cwd+b'\x1b\\' in term.raw
-        print('real PTY: Tab opened three modals; bounded 512 KiB, both wheel directions, Home/End, Esc/q and resumed OSC 7/2; no extra creates',flush=True)
+            write_png(project/'bounded'/'pair.png')
+            at=term.submit('/image pair.png',None);term.until(at,['▀'.encode()]);term.until(at,[tick])
+            upload=b'\x1b_Gf=24,s=2,v=2,i=1;';placement=b'\x1b_Ga=p,i=1'
+            assert upload not in term.raw
+            at=len(term.raw);os.write(term.fd,b'\x1b_Gi=31;OK\x1b\\');term.until(at,[placement]);term.until(at,[tick])
+            assert term.raw.count(upload)==1 and term.raw.count(placement)==1
+            os.write(term.fd,b'\x1b_Gi=1;OK\x1b\\');term.pump(.2)
+            assert term.raw.count(placement)==1  # no placement ACK -> repaint loop
+            at=term.submit('/clear','idle');term.until(at,[b'\x1b_Ga=d,d=I,i=1;']);assert len(lab.wires)==2
+        print('real PTY: Tab opened three modals; bounded 512 KiB, both wheel directions, Home/End, Esc/q resumed OSC 7/2, first frame before idle, Kitty opt-in and cleanup; no extra creates',flush=True)
 
 if __name__=='__main__':main()

@@ -1,7 +1,7 @@
 """A single disposable hc server exercises the real vaxis alternate-screen frontend."""
 import json, os, pathlib, subprocess, sys, threading, time
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, P, answer, complete, dump, locate, outputs, project, records, setup, tool, users, wait
+from fixture import Lab, P, answer, complete, dump, locate, outputs, project, records, setup, tool, users, wait, write_png
 
 
 def main():
@@ -16,6 +16,10 @@ def main():
     def keys(*k):hc('keys',ui,*k)
     def launch(*args):
         o=hc('run','--bg','--no-parent','--no-notify','--name',ui,'--cwd',str(project),'hanu',*args);assert o['state']=='live';status('idle')
+    def check_idle():
+        proc=P('/proc')/str(status('idle')['pid'])
+        def ticks():return tuple(map(int,(proc/'stat').read_text().split()[13:15]))
+        time.sleep(.3);before=ticks();time.sleep(1.2);assert ticks()==before
     def exit_ui():
         keys('ctrl+c','ctrl+c');o=wait(lambda:(lambda o:o if o['state']=='finished' else None)(hc('get','--json',ui)),'finished');assert o['exit_code']==0
     card=r'''cd known && export BASE_M3=old
@@ -24,12 +28,14 @@ printf '\033[31mPAGER-BEGIN\033[0m\n'
 for ((i=0;i<1600;i++)); do printf 'row-%04d public archive, not just the folded head or tail 1234567890\n' "$i"; done
 printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
     (project/'known').mkdir(); cipher={'type':'reasoning','id':'rs','encrypted_content':'synthetic-opaque','summary':[]}
+    write_png(project/'known'/'pair.png')
+    rich='FORK-ANSWER\n## Summary\n| Name | Count |\n|:---|---:|\n| **界** | `7` |\n![pair](pair.png)'
     def reply(b,i,c):
         if b['input'][-1].get('role')!='user':items=[answer('BASE-ANSWER' if outputs(b)[-1]['call_id']=='card' else 'CHECKED')]
         else:
             u=users(b)[-1]
             if u=='BASECARD':items=[cipher,tool('card',card)]
-            elif u=='OTHER':items=[answer('FORK-ANSWER')]
+            elif u=='OTHER':items=[answer(rich)]
             elif u=='CHECK':items=[tool('check',r'''printf '%s:%s\n' "$PWD" "$BASE_M3" > /tmp/project/checked''')]
             elif u=='HOLD':
                 def stream():
@@ -41,13 +47,26 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
         try:
             start=hc('server','start');pid=start['pid'];assert pid>1 and start['live']==0 and start['finished']==0 and os.path.samefile(f'/proc/{pid}/exe','/tmp/bin/herdr-core')
             assert P('/tmp/run/herdr-core/default.sock').is_socket() and not hc('ls','--all')['terminals'];print('exclusive disposable hc',start,flush=True)
-            launch();sd=locate();meta=lambda:json.loads((sd/'meta.json').read_text());send('/help');helptext=find('/rewind [ID]');assert '/pager' in helptext and '/segment' in helptext
+            launch();sd=locate();meta=lambda:json.loads((sd/'meta.json').read_text())
+            assert '◆ Hanu' in find('Ask a question.');check_idle()
+            journal=sd/'session.jsonl';before=journal.read_bytes()
+            send('/image absent.png');find('absent.png (unavailable)')
+            send('/image https://invalid.test/a');find('https://invalid.test/a (unavailable)')
+            assert not lab.wires and journal.read_bytes()==before
+            send('/help');helptext=find('/rewind [ID]');assert '/pager' in helptext and '/segment' in helptext
             send('BASECARD');status('done');m1,c1,h1=lab.snapshot(sd,'base');assert m1['cwd']==str(project/'known') and m1['context_edits']==1 and m1['usage']['turn']==2
             log=next((sd/'artifacts').glob('*.log'));assert log.stat().st_size>49152
             keys('ctrl+p');assert 'artifacts/' in find('PAGER-BEGIN');keys('end');find('PAGER-END');keys('home');find('PAGER-BEGIN')
-            keys(*(['pagedown']*12));mid=screen();assert 'PAGER-BEGIN' not in mid and 'PAGER-END' not in mid and 'row-' in mid;keys('pageup');keys('q');find('Ctrl+P pager');assert 'Bash log pager' not in screen()
+            keys(*(['pagedown']*12));mid=screen();assert 'PAGER-BEGIN' not in mid and 'PAGER-END' not in mid and 'row-' in mid;keys('pageup');keys('q');txt=find('^P log');assert 'Bash log pager' not in txt and '^O expand' in txt and 'Ctrl+P pager' not in next(line for line in txt.splitlines() if '$ cd known' in line)
             send('/context');txt=find('Context ·');assert '8 MiB' in txt and '1 opaque blobs' in txt and '1 context edits' in txt and 'env_delta' in txt and 'summary before card' in txt;keys('end');keys('home');keys('esc');find('BASE-ANSWER')
-            journal=sd/'session.jsonl';size=journal.stat().st_size;send('/branch feature');find('(feature)');assert journal.stat().st_size==size;send('OTHER');status('done');m2,_,_=lab.snapshot(sd,'feature');assert m1['head']!=m2['head'];send('/branch stash');find('(stash)');size=journal.stat().st_size
+            size=journal.stat().st_size;send('/image pair.png');assert '▀▀' in find('pair.png · 2×2')
+            assert len(lab.wires)==2 and journal.stat().st_size==size
+            send('/branch feature');find('(feature)');assert journal.stat().st_size==size;send('OTHER');status('done');m2,_,_=lab.snapshot(sd,'feature');assert m1['head']!=m2['head']
+            find('pair · 2×2');txt=hc('read','--json','--lines','60',ui)['text']
+            assert all(part in txt for part in ['FORK-ANSWER','Summary','│ Name','├','┼','│ 界','7 │','pair · 2×2','▀▀','^P log']),txt
+            assert all(part not in txt for part in ['## Summary','**界**','`7`','![pair]','\x1b']),txt
+            send('/context');assert '![pair](pair.png)' in find('**界**');keys('q');find('FORK-ANSWER')
+            send('/branch stash');find('(stash)');size=journal.stat().st_size
             send('/rewind');txt=find('committed boundary tree');compact=' '.join(txt.split());assert all(s in compact for s in ['working/context.jsonl','ShellSnapshot','WS chain ONLY','Workspace files and Git are NOT reverted','[feature]','[*stash]']),compact
             keys('pageup','pagedown','up','enter');txt=find('(stash)');assert 'FORK-ANSWER' not in txt and 'turn 2' in txt and 'BASE-ANSWER' in txt;mr,cr,_=lab.snapshot(sd,'selected');assert mr['head']==m1['head'] and cr==c1 and mr['usage']==m1['usage'] and journal.stat().st_size==size
             expected={'main':m1['head'],'feature':m2['head'],'stash':m1['head']};assert {x['name']:x['head'] for x in mr['branches']}==expected
@@ -59,7 +78,7 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             replay=lab.wires[-2][1];assert users(replay)==['BASECARD','OTHER','CHECK'] and 'previous_response_id' not in replay
             assert replay['input'][0]=={'role':'assistant','content':'[context note]\nsummary before card'}
             send('/clear');status('idle');find('Ask a question.');mc,cc,hcrows=lab.snapshot(sd,'cleared');assert mc['head']=='root' and cc=='' and len(hcrows)==1 and mc['cwd']==str(project) and mc['usage']['turn']==0;exit_ui()
-            print(f'hc: help, spill {log.stat().st_size} bytes, page/home/end, context, modal Esc/q while working, branch/segment/clear and TUI restart passed',flush=True)
+            print(f'hc: zero idle ticks, local previews, Markdown, tables, raw context, 60-line read, help, spill {log.stat().st_size} bytes, page/home/end, context, modal Esc/q while working, branch/segment/clear and TUI restart passed',flush=True)
         finally:
             release.set()
             if pid is not None:

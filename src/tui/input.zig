@@ -3,7 +3,7 @@ const std = @import("std");
 const v = @import("vaxis");
 const A = std.mem.Allocator;
 const mem = std.mem;
-pub const Event = union(enum) { key: struct { k: v.Key, pasted: bool }, wheel: i8, keyboard, query };
+pub const Event = union(enum) { key: struct { k: v.Key, pasted: bool }, wheel: i8, keyboard, graphics, query };
 pub const Decoder = struct {
     buf: [512]u8 = undefined,
     len: usize = 0,
@@ -25,6 +25,10 @@ pub const Decoder = struct {
             return;
         }
         if (mem.eql(u8, b, end)) return;
+        if (mem.startsWith(u8, b, "\x1b_G") and mem.endsWith(u8, b, ";OK\x1b\\")) {
+            try h.event(.graphics);
+            return;
+        }
         if (@import("term_proto").isStatusQuery(b)) {
             try h.event(.query);
             return;
@@ -295,6 +299,7 @@ const Capture = struct {
     submits: usize = 0,
     pages: usize = 0,
     queries: usize = 0,
+    graphics: usize = 0,
     last: []const u8 = "",
     pub fn event(s: *Capture, vv: Event) !void {
         switch (vv) {
@@ -306,6 +311,7 @@ const Capture = struct {
             .wheel => s.pages += 1,
             .query => s.queries += 1,
             .keyboard => {},
+            .graphics => s.graphics += 1,
         }
     }
 };
@@ -385,4 +391,16 @@ test "composer arrows and deletion preserve combining and ZWJ grapheme boundarie
     _ = try e.press(t.allocator, .{ .codepoint = v.Key.left }, false, false, 0);
     _ = try e.insert(t.allocator, "\u{200d}");
     try t.expectEqual(e.bytes.items.len, e.cursor);
+}
+
+test "only a complete successful Kitty APC advertises graphics" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(t.allocator);
+    var d: Decoder = .{};
+    try d.feed(&h, "\x1b_Gi=1;EINVAL\x1b\\\x1b]Gi=1;OK\x07");
+    try t.expectEqual(@as(usize, 0), h.graphics);
+    for ("\x1b_Gi=1;OK\x1b\\") |b| try d.feed(&h, &.{b});
+    try t.expectEqual(@as(usize, 1), h.graphics);
+    try t.expectEqual(@as(usize, 0), h.e.bytes.items.len);
 }

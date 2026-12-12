@@ -1,6 +1,6 @@
 """Black-box helpers. Refuse to start without the disposable namespace.sh sandbox."""
 import base64, fcntl, hashlib, http.server, json, os, pathlib, pty, select, signal
-import socket, struct, subprocess, termios, threading, time, traceback
+import socket, struct, subprocess, termios, threading, time, traceback, zlib
 
 P = pathlib.Path
 project, records = P('/tmp/project'), P('/tmp/records')
@@ -17,6 +17,14 @@ def setup():
     assert len(links) == 1 and ': lo:' in links[0]
     records.mkdir(); (project / '.hanu').mkdir(); os.environ['HANU_API_KEY'] = 'fixture-only'
     print('PID 1; /root masked, sockets initially empty; private loopback only:', links[0], flush=True)
+
+
+def write_png(path):
+    # A 2x2 red/blue pixel pair for both the hc and Kitty paths.
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    path.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 2, 2, 8, 2, 0, 0, 0))
+                     + chunk(b'IDAT', zlib.compress(b'\0' + b'\xff\0\0' * 2 + b'\0' + b'\0\0\xff' * 2)) + chunk(b'IEND', b''))
 
 
 def dump(name, obj):

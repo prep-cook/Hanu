@@ -1,13 +1,21 @@
 //! Streaming text -> sanitized UTF-8, style runs and width-dependent visual rows.
-//! Store offsets, not slices into growable buffers. Painting never emits input bytes to the tty.
+//! Raw documents retain incremental byte offsets. Markdown layout is invalidated by
+//! edits, not by a paint, and shares its source anchors with the raw viewport.
 const std = @import("std");
 const v = @import("vaxis");
 const A = std.mem.Allocator;
 const Doc = @This();
 const Run = struct { at: usize, style: v.Style };
-const Context = enum { plain, code, diff, hunk };
-pub const Row = struct { start: usize, end: usize, logical: usize, context: Context };
+const Markdown = @import("markdown.zig");
+const media = @import("media.zig");
+const theme = @import("theme.zig");
+pub const Row = struct { start: usize, end: usize, first: u32 = 0, count: u32 = 0 };
 const State = enum { normal, esc, esc_intermediate, csi, osc, string, osc_esc, string_esc };
+const Mode = enum { raw, markdown };
+mode: Mode = .raw,
+preview: bool = false,
+media_cache: media.Cache = .{},
+parts: std.ArrayList(Markdown.Part) = .empty,
 text: std.ArrayList(u8) = .empty,
 runs: std.ArrayList(Run) = .empty,
 rows: std.ArrayList(Row) = .empty,
@@ -22,11 +30,14 @@ need: u3 = 0,
 width: u16 = 0,
 laid: usize = 0,
 pub fn deinit(d: *Doc, a: A) void {
+    d.parts.deinit(a);
+    d.media_cache.deinit(a);
     d.text.deinit(a);
     d.runs.deinit(a);
     d.rows.deinit(a);
 }
 pub fn reset(d: *Doc) void {
+    d.parts.clearRetainingCapacity();
     d.text.clearRetainingCapacity();
     d.runs.clearRetainingCapacity();
     d.rows.clearRetainingCapacity();
@@ -199,35 +210,23 @@ pub fn replace(d: *Doc, a: A, bytes: []const u8) !void {
     try d.append(a, bytes);
     try d.finish(a);
 }
-fn fence(s: []const u8) bool {
-    return std.mem.startsWith(u8, s, "```") or std.mem.startsWith(u8, s, "~~~");
-}
-fn diffHeader(line: []const u8) bool {
-    return std.mem.startsWith(u8, line, "@@") or std.mem.startsWith(u8, line, "--- ") or std.mem.startsWith(u8, line, "+++ ");
-}
-fn nextContext(context: Context, line: []const u8) Context {
-    if (fence(line)) {
-        if (context == .code or context == .diff) return .plain;
-        const lang = std.mem.sliceTo(std.mem.trimStart(u8, line[3..], " "), ' ');
-        return if (std.ascii.eqlIgnoreCase(lang, "diff") or std.ascii.eqlIgnoreCase(lang, "patch")) .diff else .code;
-    }
-    if (context == .code or context == .diff) return context;
-    if (diffHeader(line)) return .hunk;
-    if (context == .hunk and line.len != 0 and std.mem.findScalar(u8, " +-\\", line[0]) != null) return .hunk;
-    return .plain;
-}
-/// Only the last soft row may change when more bytes arrive (including a combining mark).
+/// Markdown lookahead (balanced markers, table widths) can change earlier rows.
+/// Raw streams only need the last soft row reparsed, even for split graphemes.
 pub fn layout(d: *Doc, a: A, cols: u16) !void {
     const width = @max(cols, 1);
     if (d.width == width and d.laid == d.text.items.len and d.rows.items.len != 0) return;
+    if (d.mode == .markdown) {
+        d.parts.clearRetainingCapacity();
+        d.rows.clearRetainingCapacity();
+        try Markdown.layout(d, a, width);
+    } else try d.wrap(a, width);
+    d.width = width;
+    d.laid = d.text.items.len;
+}
+fn wrap(d: *Doc, a: A, width: u16) !void {
     var start: usize = 0;
-    var logical: usize = 0;
-    var context: Context = .plain;
     if (d.width == width and d.rows.items.len != 0) {
-        const last = d.rows.pop().?;
-        start = last.start;
-        logical = last.logical;
-        context = last.context;
+        start = d.rows.pop().?.start;
     } else d.rows.clearRetainingCapacity();
     var col: u16 = 0;
     const s = d.text.items;
@@ -238,51 +237,27 @@ pub fn layout(d: *Doc, a: A, cols: u16) !void {
         const at = origin + g.start;
         const glyph = g.bytes(suffix);
         if (std.mem.eql(u8, glyph, "\n")) {
-            try d.rows.append(a, .{ .start = start, .end = at, .logical = logical, .context = context });
-            context = nextContext(context, s[logical..at]);
+            try d.rows.append(a, .{ .start = start, .end = at });
             start = at + 1;
-            logical = start;
             col = 0;
             continue;
         }
         const cells = @min(width, v.gwidth.gwidth(glyph, .unicode));
         if (col != 0 and cells > width - col) {
-            try d.rows.append(a, .{ .start = start, .end = at, .logical = logical, .context = context });
+            try d.rows.append(a, .{ .start = start, .end = at });
             start = at;
             col = 0;
         }
         col += cells;
     }
-    try d.rows.append(a, .{ .start = start, .end = s.len, .logical = logical, .context = context });
-    d.width = width;
-    d.laid = s.len;
-}
-fn lineStyle(s: []const u8, row: Row, base: v.Style) v.Style {
-    var b = base;
-    const line = s[row.logical..];
-    const diff = row.context == .diff or row.context == .hunk or diffHeader(line);
-    if (fence(line)) {
-        b.fg = .{ .index = 5 };
-    } else if (row.context == .code) {
-        b.fg = .{ .index = 3 };
-    } else if (std.mem.startsWith(u8, line, "@@")) {
-        b.fg = .{ .index = 6 };
-        b.bold = true;
-    } else if (diff and std.mem.startsWith(u8, line, "+")) {
-        b.fg = .{ .index = 2 };
-    } else if (diff and std.mem.startsWith(u8, line, "-")) {
-        b.fg = .{ .index = 1 };
-    } else if (row.context == .diff) {
-        b.fg = .{ .index = 3 };
-    } else if (std.mem.startsWith(u8, line, "#")) {
-        b.bold = true;
-        b.fg = .{ .index = 6 };
-    }
-    return b;
+    try d.rows.append(a, .{ .start = start, .end = s.len });
 }
 pub fn paint(d: *const Doc, w: v.Window, y: u16, row: Row, base: v.Style) void {
     const s = d.text.items;
-    const md = lineStyle(s, row, base);
+    if (d.mode == .markdown) {
+        for (d.parts.items[row.first..][0..row.count]) |part| part.paint(w, y, d.media_cache.graphics);
+        return;
+    }
     var lo: usize = 0;
     var hi = d.runs.items.len;
     while (lo < hi) {
@@ -296,11 +271,12 @@ pub fn paint(d: *const Doc, w: v.Window, y: u16, row: Row, base: v.Style) void {
     while (it.next()) |g| {
         while (lo < d.runs.items.len and d.runs.items[lo].at <= row.start + g.start) : (lo += 1) ansi = d.runs.items[lo].style;
         var style = ansi;
-        if (style.fg == .default) style.fg = md.fg;
-        style.bold = style.bold or md.bold;
-        style.dim = style.dim or md.dim;
-        style.italic = style.italic or md.italic;
-        style.reverse = style.reverse or md.reverse;
+        if (style.fg == .default) style.fg = base.fg;
+        if (style.bg == .default) style.bg = base.bg;
+        style.bold = style.bold or base.bold;
+        style.dim = style.dim or base.dim;
+        style.italic = style.italic or base.italic;
+        style.reverse = style.reverse or base.reverse;
         const glyph = g.bytes(text);
         const n = v.gwidth.gwidth(glyph, .unicode);
         if (n == 0) continue;
@@ -314,13 +290,15 @@ pub fn paint(d: *const Doc, w: v.Window, y: u16, row: Row, base: v.Style) void {
     }
 }
 
-// Draw only the first sanitized visual row of an untrusted one-line label.
-pub fn label(a: A, w: v.Window, y: u16, text: []const u8, style: v.Style) !void {
-    if (w.width == 0 or y >= w.height) return;
+/// Sanitize a label without letting embedded SGR override widget colors. The frame
+/// arena outlives the vaxis cells, including the final terminal.render() call.
+pub fn single(a: A, text: []const u8) ![]const u8 {
     var d: Doc = .{};
     try d.replace(a, text);
-    try d.layout(a, w.width);
-    d.paint(w, y, d.rows.items[0], style);
+    return std.mem.sliceTo(d.text.items, '\n');
+}
+pub fn label(a: A, w: v.Window, y: u16, text: []const u8, style: v.Style) !void {
+    _ = theme.write(w, y, 0, try single(a, text), style);
 }
 
 test "incremental split SGR and control strings do not escape into CJK or diff rows" {
@@ -332,7 +310,8 @@ test "incremental split SGR and control strings do not escape into CJK or diff r
     try t.expectEqual(@as(u8, 1), d.runs.items[0].style.fg.index);
     try d.layout(t.allocator, 3);
     try t.expectEqualStrings("+界", d.text.items[0..d.rows.items[0].end]);
-    try t.expectEqual(@as(u8, 6), lineStyle(d.text.items, d.rows.items[2], .{}).fg.index);
+    try t.expectEqualStrings("@@ ", d.text.items[d.rows.items[2].start..d.rows.items[2].end]);
+    try t.expectEqual(@as(usize, 0), d.parts.items.len);
 }
 test "fuzz render_text: split VT strings, Markdown, unified diff and Unicode wraps" {
     try std.testing.fuzz({}, fuzz, .{});
@@ -346,44 +325,28 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
     const s = try std.mem.concat(a, u8, &.{ "## 界\n```diff\n+\x1b[32m", raw, "\x1b\\\n-👩‍🚀\n@@\n```" });
     defer a.free(s);
     const width = smith.valueRangeAtMost(u8, 1, 26);
-    var d: Doc = .{};
-    defer d.deinit(a);
-    var other: Doc = .{};
-    defer other.deinit(a);
-    try other.replace(a, s);
-    try other.layout(a, width);
-    var i: usize = 0;
-    while (i < s.len) {
-        const n = @min(s.len - i, smith.valueRangeAtMost(u8, 1, 23));
-        try d.append(a, s[i..][0..n]);
+    for ([_]Mode{ .raw, .markdown }) |mode| {
+        var d: Doc = .{ .mode = mode };
+        defer d.deinit(a);
+        var other: Doc = .{ .mode = mode };
+        defer other.deinit(a);
+        try other.replace(a, s);
+        try other.layout(a, width);
+        var i: usize = 0;
+        while (i < s.len) {
+            const n = @min(s.len - i, smith.valueRangeAtMost(u8, 1, 23));
+            try d.append(a, s[i..][0..n]);
+            try d.layout(a, width);
+            i += n;
+        }
+        try d.finish(a);
         try d.layout(a, width);
-        i += n;
-    }
-    try d.finish(a);
-    try d.layout(a, width);
-    try t.expect(std.unicode.utf8ValidateSlice(d.text.items));
-    try t.expectEqualStrings(other.text.items, d.text.items);
-    try t.expect(std.mem.findAny(u8, d.text.items, "\x1b\x07\r") == null);
-    for (d.rows.items) |r| {
-        try t.expect(std.unicode.utf8ValidateSlice(d.text.items[r.start..r.end]));
-    }
-}
-
-test "Markdown bullets are plain, fenced code is code, and only diffs color changes" {
-    const t = std.testing;
-    var d: Doc = .{};
-    defer d.deinit(t.allocator);
-    const lines = [_]struct { []const u8, ?u8 }{
-        .{ "- item", null }, .{ "+ list", null }, .{ "```zig", 5 },     .{ "- item", 3 },     .{ "@@ not a hunk", 3 }, .{ "```", 5 },
-        .{ "```diff", 5 },   .{ "- removed", 1 }, .{ "+ added", 2 },    .{ "```", 5 },        .{ "- item", null },     .{ "~~~patch", 5 },
-        .{ "+ added", 2 },   .{ "~~~", 5 },       .{ "--- a/file", 1 }, .{ "+++ b/file", 2 }, .{ "@@ -1 +1 @@", 6 },   .{ "-old", 1 },
-        .{ "+new", 2 },      .{ "", null },       .{ "- item", null },
-    };
-    for (lines, 0..) |pair, i| {
-        try d.append(t.allocator, pair[0]);
-        try d.layout(t.allocator, 80);
-        const fg = lineStyle(d.text.items, d.rows.items[i], .{}).fg;
-        if (pair[1]) |index| try t.expectEqual(index, fg.index) else try t.expect(fg == .default);
-        try d.append(t.allocator, "\n");
+        try t.expect(std.unicode.utf8ValidateSlice(d.text.items));
+        try t.expectEqualStrings(other.text.items, d.text.items);
+        try t.expectEqualSlices(Row, other.rows.items, d.rows.items);
+        try t.expect(std.mem.findAny(u8, d.text.items, "\x1b\x07\r") == null);
+        for (d.rows.items) |r| {
+            try t.expect(std.unicode.utf8ValidateSlice(d.text.items[r.start..r.end]));
+        }
     }
 }

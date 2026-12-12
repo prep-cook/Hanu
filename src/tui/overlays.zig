@@ -4,6 +4,7 @@ const std = @import("std");
 const v = @import("vaxis");
 const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
+const theme = @import("theme.zig");
 const Doc = @import("render_text.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
@@ -168,17 +169,26 @@ pub fn render(o: *O, frame: A, win: v.Window) !void {
     win.clear();
     win.hideCursor();
     if (win.width == 0 or win.height == 0) return;
-    try Doc.label(frame, win, 0, switch (o.kind) {
+    const title: []const u8 = switch (o.kind) {
         .tree => "Rewind · committed boundary tree",
         .context => "Context · working/context.jsonl (read only)",
         .pager => "Bash log pager",
-    }, .{ .bold = true });
+    };
+    const badge = switch (o.kind) {
+        .tree => try frame.print(" {d}/{d} ", .{ @min(o.selected + 1, o.entries.items.len), o.entries.items.len }),
+        .context => " snapshot ",
+        .pager => if (o.archive == null) " inline " else " archive ",
+    };
+    theme.bar(win, 0, theme.overlay);
+    const end = theme.write(win, 0, 1, title, .{ .fg = theme.iris, .bg = theme.overlay, .bold = true });
+    if (win.width -| end > badge.len + 1) _ = theme.write(win, 0, win.width - 1 - @as(u16, @intCast(badge.len)), badge, .{ .fg = theme.foam, .bg = theme.surface });
+    theme.rule(win, 1, theme.highlight_med);
     try o.info.layout(o.a, win.width);
     const footer = win.height - 1;
-    var y: u16 = 1;
+    var y: u16 = 2;
     for (o.info.rows.items) |row| {
         if (y >= footer) break;
-        o.info.paint(win, y, row, .{ .fg = .{ .index = 3 } });
+        o.info.paint(win, y, row, .{ .fg = theme.subtle });
         y += 1;
     }
     o.page = @max(1, footer -| y);
@@ -187,7 +197,12 @@ pub fn render(o: *O, frame: A, win: v.Window) !void {
         o.top = std.math.clamp(o.top, o.selected + 1 -| o.page, o.selected);
         for (o.entries.items[o.top..], o.top..) |row, i| {
             if (y >= footer) break;
-            try Doc.label(frame, win, y, try frame.print("{s} {s}", .{ if (i == o.selected) @as([]const u8, ">") else " ", row.label }), .{ .reverse = i == o.selected });
+            const active = i == o.selected;
+            if (active) {
+                theme.bar(win, y, theme.overlay);
+                _ = theme.write(win, y, 0, "▸", .{ .fg = theme.foam, .bg = theme.overlay });
+            }
+            try Doc.label(frame, theme.strip(win, 2, win.width), y, row.label, .{ .fg = if (active) theme.text else theme.subtle, .bg = if (active) theme.overlay else .default });
             y += 1;
         }
     } else {
@@ -195,11 +210,12 @@ pub fn render(o: *O, frame: A, win: v.Window) !void {
         o.top = @min(o.top, o.last());
         for (o.body.rows.items[o.top..]) |row| {
             if (y >= footer) break;
-            o.body.paint(win, y, row, .{});
+            o.body.paint(win, y, row, .{ .fg = theme.text });
             y += 1;
         }
     }
-    try Doc.label(frame, win, footer, if (o.kind == .tree) "Up/Down · PgUp/PgDn · Enter selects · Esc/q closes" else "PgUp/PgDn · Home/End · wheel · Esc/q closes", .{ .dim = true });
+    theme.bar(win, footer, theme.surface);
+    try Doc.label(frame, win, footer, if (o.kind == .tree) " ↑/↓ · PgUp/PgDn · Enter selects · Esc/q closes" else " PgUp/PgDn · Home/End · wheel · Esc/q closes", .{ .fg = theme.subtle, .bg = theme.surface });
 }
 
 test "fuzz overlay navigation, resize and bounded chunked pager" {
@@ -237,7 +253,7 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
-test "rewind picker moves reverse video on real vaxis cells" {
+test "rewind picker moves the foam selector and overlay highlight on real vaxis cells" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -258,7 +274,12 @@ test "rewind picker moves reverse video on real vaxis cells" {
             const row: u16 = @intCast(y);
             const cell = vx.window().readCell(2, row).?;
             if (!std.mem.eql(u8, cell.char.grapheme, "r") and !std.mem.eql(u8, cell.char.grapheme, "l")) continue;
-            try t.expectEqual(selected == @intFromBool(cell.char.grapheme[0] == 'l'), cell.style.reverse);
+            const active = selected == @intFromBool(cell.char.grapheme[0] == 'l');
+            try t.expect(!cell.style.reverse);
+            try t.expectEqual(active, v.Color.eql(cell.style.bg, theme.overlay));
+            const indicator = vx.window().readCell(0, row).?;
+            try t.expectEqual(active, std.mem.eql(u8, indicator.char.grapheme, "▸"));
+            if (active) try t.expectEqual(theme.foam, indicator.style.fg);
             found += 1;
         }
         try t.expectEqual(@as(usize, 2), found);
