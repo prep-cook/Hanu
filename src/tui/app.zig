@@ -25,6 +25,8 @@ editor: input.Editor = .{},
 decoder: input.Decoder = .{},
 worker: ?Io.Future(void) = null,
 openers: Io.Group = .init,
+opening: u8 = 0, // protected by view.mutex, like the corresponding feedback
+pointer: ?input.Mouse = null,
 finished: std.atomic.Value(bool) = .init(false),
 quitting: bool = false,
 repaint: bool = true,
@@ -228,7 +230,10 @@ fn submit(s: *App) !void {
     if (localArg(line, "/copy")) |arg| {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        try s.view.copyCommand(arg);
+        s.view.copyCommand(arg) catch |err| switch (err) {
+            error.InvalidCopyArgument => return s.view.showFeedback("Usage: /copy [code|bash]"),
+            else => return err,
+        };
     } else if (localArg(line, "/theme")) |arg| {
         // Only the TTY owner switches themes. Do file I/O outside the view lock,
         // including for the current name so that resubmitting reloads it.
@@ -311,17 +316,9 @@ fn copyOnly(env: *const std.process.Environ.Map) bool {
     return nonempty(env, "SSH_CONNECTION") or nonempty(env, "SSH_TTY") or
         (desktop.linux and !nonempty(env, "DISPLAY") and !nonempty(env, "WAYLAND_DISPLAY"));
 }
-const LinkResult = enum { remote, unavailable, opened };
-fn linkResult(s: *App, uri: []const u8, result: LinkResult) !void {
-    s.view.mutex.lockUncancelable(s.io);
-    defer s.view.mutex.unlock(s.io);
-    const hint = &s.view.feedback;
-    hint.clearRetainingCapacity();
-    if (result == .opened) return hint.print(s.a, "opened {s}", .{uri});
-    const record = try proto.clipboard(s.a, uri);
-    defer s.a.free(record);
-    try s.view.pending.appendSlice(s.a, record);
-    try hint.appendSlice(s.a, if (result == .remote) "copied link (remote/no display)" else "copied link (opener unavailable)");
+fn copyLink(s: *App, uri: []const u8, remote: bool) !void {
+    try s.view.enqueueCopy(uri);
+    try s.view.showFeedback(if (remote) "copied link (remote/no display)" else "copied link (opener unavailable)");
 }
 fn spawnOpener(s: *App, uri: []const u8) !std.process.Child {
     // Never search the (possibly tool-changed) cwd, or pass the provider key.
@@ -356,43 +353,62 @@ fn spawnOpener(s: *App, uri: []const u8) !std.process.Child {
 }
 /// The URI is interned until after stop joins this group. Only the TTY owner
 /// writes the queued OSC. Neither PATH lookup nor waiting holds the view lock.
-fn launch(s: *App, uri: []const u8) void {
-    var child = s.spawnOpener(uri) catch {
-        s.linkResult(uri, .unavailable) catch return;
-        return s.wake();
-    };
-    s.linkResult(uri, .opened) catch {};
-    s.wake();
+fn launch(s: *App, uri: []const u8, id: usize) void {
+    var result: ?bool = null;
+    defer {
+        s.view.mutex.lockUncancelable(s.io);
+        defer s.view.mutex.unlock(s.io);
+        s.opening -= 1;
+        if (id == s.view.feedback_id) {
+            if (result) |ok| {
+                s.view.clearFeedback();
+                s.view.feedback.print(s.a, "{s} {s}", .{ if (ok) "opened" else "open failed", uri }) catch {};
+            } else s.copyLink(uri, false) catch {};
+            s.wake();
+        }
+    }
+    var child = s.spawnOpener(uri) catch return;
+    result = false;
     // Threaded.wait invalidates its handle even on cancellation. Retain the
     // original for uncancelable cleanup if shutdown interrupted the wait.
     var waiter = child;
-    _ = waiter.wait(s.io) catch {
+    const term = waiter.wait(s.io) catch {
         posix.kill(child.id.?, .KILL) catch {};
         child.kill(s.io);
+        return;
     };
+    result = term == .exited and term.exited == 0;
+}
+fn syncPointer(s: *App) bool {
+    const mouse = s.pointer orelse return false;
+    const uri = if (s.terminal.window().readCell(mouse.col, mouse.row)) |cell| cell.link.uri else "";
+    const shape: v.Mouse.Shape = if (uri.len != 0) .pointer else .default;
+    if (s.terminal.screen.mouse_shape == shape) return false;
+    s.terminal.setMouseShape(shape);
+    return true;
 }
 fn mouseEvent(s: *App, mouse: input.Mouse) !void {
+    s.pointer = mouse;
     switch (mouse.kind) {
         .release, .drag, .press => {
             if (mouse.button != .left) return;
-            {
-                try s.view.mutex.lock(s.io);
-                defer s.view.mutex.unlock(s.io);
-                if (mouse.kind == .press and s.view.feedback.items.len > 0) {
-                    s.view.feedback.clearRetainingCapacity();
-                    s.repaint = true;
-                }
-                const changed = if (s.overlay) |*o| try o.mouse(mouse) else try s.view.mouse(mouse);
-                if (changed) s.repaint = true;
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            if (mouse.kind == .press and s.view.feedback.items.len > 0) {
+                s.view.clearFeedback();
+                s.repaint = true;
             }
+            const changed = if (s.overlay) |*o| try o.mouse(mouse) else try s.view.mouse(mouse);
+            if (changed) s.repaint = true;
             if (!mouse.ctrl or mouse.kind != .press) return;
             const uri = if (s.terminal.window().readCell(mouse.col, mouse.row)) |cell| cell.link.uri else return;
             if (!proto.isUrl(uri)) return;
-            if (copyOnly(s.engine.base)) {
-                try s.linkResult(uri, .remote);
-            } else {
-                s.openers.concurrent(s.io, launch, .{ s, uri }) catch try s.linkResult(uri, .unavailable);
-            }
+            s.repaint = true;
+            if (copyOnly(s.engine.base)) return s.copyLink(uri, true);
+            if (s.opening >= 4) return s.view.showFeedback("Link opener busy");
+            try s.view.feedback.print(s.a, "opening {s}", .{uri});
+            s.openers.concurrent(s.io, launch, .{ s, uri, s.view.feedback_id }) catch return s.copyLink(uri, false);
+            s.opening += 1;
         },
         .wheel_up, .wheel_down => {
             try s.view.mutex.lock(s.io);
@@ -405,12 +421,7 @@ fn mouseEvent(s: *App, mouse: input.Mouse) !void {
                 };
             } else s.view.scroll(by);
         },
-        .move => {
-            const uri = if (s.terminal.window().readCell(mouse.col, mouse.row)) |cell| cell.link.uri else "";
-            const shape: v.Mouse.Shape = if (uri.len != 0) .pointer else .default;
-            if (s.terminal.screen.mouse_shape == shape) return;
-            s.terminal.setMouseShape(shape);
-        },
+        .move => if (!s.syncPointer()) return,
     }
     s.repaint = true;
 }
@@ -438,7 +449,7 @@ pub fn event(s: *App, e: input.Event) !void {
             const modal: ?Overlay.Action = blk: {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
-                s.view.feedback.clearRetainingCapacity();
+                s.view.clearFeedback();
                 s.view.selection.clear();
                 // Dismiss transient hints with the next input, without an idle timer.
                 if (s.view.status != .@"error" and s.view.status != .blocked) s.view.hint.clearRetainingCapacity();
@@ -497,7 +508,12 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     var size = try s.tty.getWinsize();
     if (size.cols == 0) size.cols = 80;
     if (size.rows == 0) size.rows = 24;
-    if (size.cols != s.terminal.screen.width or size.rows != s.terminal.screen.height) try s.terminal.resize(s.a, s.tty.writer(), size);
+    if (size.cols != s.terminal.screen.width or size.rows != s.terminal.screen.height) {
+        // Resize replaces both screens, not the terminal's actual OSC 22 shape.
+        const sent = s.terminal.screen_last.mouse_shape;
+        try s.terminal.resize(s.a, s.tty.writer(), size);
+        s.terminal.screen_last.mouse_shape = sent;
+    }
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     const w = s.tty.writer();
@@ -514,6 +530,7 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
         s.view.pending.clearRetainingCapacity();
     }
     if (s.overlay) |*o| try o.render(frame.allocator(), s.terminal.window(), s.view.palette()) else try s.view.render(frame.allocator(), s.terminal.window(), &s.editor);
+    _ = s.syncPointer();
     try s.terminal.render(w);
     if (!s.view.ready) {
         s.view.ready = true;
@@ -595,7 +612,7 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     vx.sgr = .legacy; // Semicolon truecolor works on terminals that ignore vaxis's colon form.
     defer {
         const reset_unicode = vx.caps.unicode == .unicode and !vx.caps.explicit_width;
-        if (vx.screen.mouse_shape != .default) tty.writer().print(v.ctlseqs.osc22_mouse_shape, .{"default"}) catch {};
+        if (vx.screen_last.mouse_shape != .default) tty.writer().print(v.ctlseqs.osc22_mouse_shape, .{"default"}) catch {};
         vx.deinit(gpa, tty.writer());
         if (reset_unicode) tty.writer().writeAll(v.ctlseqs.unicode_reset) catch {};
         tty.writer().writeAll(proto.clear) catch {};
@@ -1192,7 +1209,7 @@ test "SGR drag sends one OSC 52 only on release; plain click clears, Ctrl-C and 
     try t.expect(s.quitting);
 }
 
-test "local copy command completes, chooses last complete fence or Bash without meter, rejects oversize and misses" {
+test "local copy completes, chooses last complete fence or raw Bash, rejects oversize and misses" {
     const t = std.testing;
     var s = testApp(undefined);
     defer s.view.deinit();
@@ -1201,16 +1218,26 @@ test "local copy command completes, chooses last complete fence or Bash without 
     try t.expectEqualStrings("/copy", s.editor.bytes.items);
     try s.decoder.feed(&s, "\r");
     try t.expectEqualStrings("No assistant answer to copy", s.view.feedback.items);
-    try s.decoder.feed(&s, "/copy bad\r");
-    try t.expectEqualStrings("Usage: /copy [code|bash]", s.view.feedback.items);
+    const history = s.editor.history.items.len;
+    for ([_][]const u8{ "/copy bad", "/copy code\nnotes" }) |draft| {
+        try s.editor.set(s.a, draft);
+        s.editor.cursor = 4;
+        try s.decoder.feed(&s, "\r");
+        try t.expectEqualStrings("Usage: /copy [code|bash]", s.view.feedback.items);
+        try t.expectEqualStrings(draft, s.editor.bytes.items);
+        try t.expectEqual(4, s.editor.cursor);
+        try t.expectEqual(history, s.editor.history.items.len);
+        try s.decoder.feed(&s, "\x03");
+    }
     try s.decoder.feed(&s, "/copy bash\r");
     try t.expectEqualStrings("No Bash output to copy", s.view.feedback.items);
     try t.expectEqual(0, s.view.pending.items.len);
     const answer = "```\nignored\n```\n~~~~lang\n  code\n~~~\n~~~~\n```open";
     try s.view.update(.{ .answer = answer });
     try s.view.update(.{ .answer = " " });
-    try s.view.update(.{ .tool_summary = .{ .id = "a", .output = "hello\n[meter last_in=123]", .code = 0, .failed = false, .bytes = 5, .ms = 1 } });
-    for ([_][]const u8{ "/copy\r", "/copy c\t\r", "/copy b\t\r" }, [_][]const u8{ answer, "  code\n~~~\n", "hello" }) |keys, text| {
+    const raw = "hello\n[meter reading]\n";
+    try s.view.update(.{ .tool_summary = .{ .id = "a", .output = raw, .code = 0, .failed = false, .bytes = raw.len, .ms = 1 } });
+    for ([_][]const u8{ "/copy\r", "/copy c\t\r", "/copy b\t\r" }, [_][]const u8{ answer, "  code\n~~~\n", raw }) |keys, text| {
         try s.decoder.feed(&s, keys);
         const record = try proto.clipboard(t.allocator, text);
         defer t.allocator.free(record);
@@ -1220,7 +1247,7 @@ test "local copy command completes, chooses last complete fence or Bash without 
     try s.view.update(.{ .answer = "no fence here" });
     try s.decoder.feed(&s, "/copy code\r");
     try t.expectEqualStrings("No fenced code in last answer", s.view.feedback.items);
-    const huge = try s.a.alloc(u8, 1024 * 1024 + 1);
+    const huge = try s.a.alloc(u8, proto.max_clipboard + 1);
     defer s.a.free(huge);
     @memset(huge, 'x');
     try s.view.copy(huge);
@@ -1236,7 +1263,7 @@ test "overlay y copies selection or loaded body, never steals a search or paste"
     inline for (.{ .context, .help, .pager }) |kind| {
         s.overlay = .{ .kind = kind, .a = s.a, .view = &s.view };
         const o = &s.overlay.?;
-        const text = "abc xyz\ntail\n";
+        const text = "abc xyz\ntail\n\treal    spaces\n";
         try o.body.replace(s.a, text);
         try o.body.layout(s.a, 4);
         o.selection.range = .{ .anchor = .{ .row = 1, .col = 0 }, .focus = .{ .row = 1, .col = 2 } };
@@ -1248,10 +1275,54 @@ test "overlay y copies selection or loaded body, never steals a search or paste"
             s.view.pending.clearRetainingCapacity();
             o.selection.clear();
         }
+        o.selection.range = .{ .anchor = .{ .row = 1, .col = 3 }, .focus = .{ .row = 1, .col = 6 } };
+        try s.decoder.feed(&s, "y");
+        try t.expect(o.selection.range == null and s.view.pending.items.len == 0);
         try s.decoder.feed(&s, "\x1b[200~y\x1b[201~/y");
         try t.expectEqual(1, o.find.input.?.len);
         try t.expectEqual('y', o.find.input.?.buf[0]);
         try t.expectEqual(0, s.view.pending.items.len);
         s.closeOverlay();
+    }
+}
+
+test "real TAB and four spaces stay distinct in OSC 52 for answer, code, Bash and inline pager" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.stop();
+    const body = "all:\n\techo a\n    echo b\n";
+    const answer = "\tbefore\n  ```make\n" ++ body ++ "  ```";
+    try s.view.update(.{ .answer = "\tbefore\r\n  ```make\r\nall:\r\n\t\x1b[31mecho a\x1b[0m\r\n    echo b\r\n  ```" });
+    try s.view.update(.{ .tool_summary = .{ .id = "x", .output = body, .code = 0, .failed = false, .bytes = body.len, .ms = 1 } });
+    try t.expectEqualStrings("all:\n    echo a\n    echo b\n", s.view.callAt(0).doc.text.items);
+    for ([_][]const u8{ "/copy\r", "/copy code\r", "/copy bash\r", "/pager\ry" }, [_][]const u8{ answer, body, body, body }) |keys, expected| {
+        try s.decoder.feed(&s, keys);
+        const record = try proto.clipboard(s.a, expected);
+        defer s.a.free(record);
+        try t.expectEqualStrings(record, s.view.pending.items);
+        s.view.pending.clearRetainingCapacity();
+    }
+}
+
+test "Ctrl-C resynchronizes partial and overlong SGR reports outside paste" {
+    const t = std.testing;
+    const long: [600]u8 = @splat('1');
+    for ([_][]const u8{ "\x1b[<0;1;", "\x1b[<32;" ++ long }) |prefix| {
+        var s = testApp(undefined);
+        defer s.view.deinit();
+        defer s.stop();
+        try s.decoder.feed(&s, "draft");
+        try s.decoder.feed(&s, prefix);
+        try s.decoder.feed(&s, "\x03");
+        try t.expectEqual(0, s.editor.bytes.items.len);
+        try t.expect(!s.quitting and s.editor.armed == null);
+        try s.decoder.feed(&s, "\x1b[200~\x03\x1b[201~");
+        try t.expect(s.editor.armed == null);
+        for ([_]bool{ false, true }) |quit| {
+            try s.decoder.feed(&s, prefix);
+            try s.decoder.feed(&s, "\x03");
+            try t.expectEqual(quit, s.quitting);
+        }
     }
 }

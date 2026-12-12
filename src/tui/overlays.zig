@@ -134,6 +134,7 @@ pub fn pager(a: A, runtime: *rt, archive: ?[]const u8, inline_doc: *const Doc) !
         try o.info.replace(a, "inline output");
         try o.body.text.appendSlice(a, inline_doc.text.items);
         try o.body.runs.appendSlice(a, inline_doc.runs.items);
+        try o.body.tabs.appendSlice(a, inline_doc.tabs.items);
     }
     return o;
 }
@@ -166,19 +167,26 @@ fn layout(o: *O, width: u16) !void {
     o.page = @max(1, o.height -| 3 -| (o.info.rows.items.len - o.scrollHeader()));
     if (!o.picker()) try o.body.layout(o.a, width);
 }
-fn rowAt(o: *const O, pos: usize) usize {
-    const rows = o.body.rows.items;
+fn rowAt(doc: *const Doc, pos: usize) usize {
+    const rows = doc.rows.items;
     var lo: usize = 0;
     var hi = rows.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         if (rows[mid].start <= pos) lo = mid + 1 else hi = mid;
     }
-    return o.scrollHeader() + (lo -| 1);
+    return lo -| 1;
 }
 fn firstByte(o: *const O) usize {
     const row = o.top -| o.scrollHeader();
     return if (row < o.body.rows.items.len) o.body.rows.items[row].start else 0;
+}
+fn syncTop(o: *O) void {
+    if (o.picker()) {
+        const bottom = o.entryCount() -| o.page;
+        o.top = std.math.clamp(o.top, o.selected + 1 -| o.page, @min(o.selected, bottom));
+    }
+    o.selection.port.top = o.top;
 }
 pub fn scroll(o: *O, by: i64) !void {
     o.find.moved();
@@ -195,10 +203,11 @@ pub fn scroll(o: *O, by: i64) !void {
                 .delta = @as(i64, @intCast(o.firstByte())) - @as(i64, @intCast(if (down) o.body.text.items.len else 0)),
             });
             try o.layout(width);
-            o.top = o.rowAt(at);
+            o.top = o.scrollHeader() + rowAt(&o.body, at);
         }
     }
     pos.* = @intCast(std.math.clamp(@as(i64, @intCast(pos.*)) +| by, 0, @as(i64, @intCast(o.last()))));
+    o.syncTop();
 }
 fn seek(o: *O, reverse: bool) !void {
     const width = o.body.width;
@@ -207,14 +216,15 @@ fn seek(o: *O, reverse: bool) !void {
         if (o.find.scan != null) return;
         if (o.archive != null) o.selection = .{};
         try o.layout(width);
-        o.top = @min(o.rowAt(at), o.last());
+        o.top = @min(o.scrollHeader() + rowAt(&o.body, at), o.last());
+        o.syncTop();
     }
 }
 pub fn selectionRow(o: *const O, index: usize) ?Selection.Row {
     if (o.picker() or index >= o.totalRows()) return null;
     const header = o.scrollHeader();
-    if (index < header) return Selection.Row.fromDoc(&o.info, index, 0);
-    return Selection.Row.fromDoc(&o.body, index - header, 0);
+    if (index < header) return null;
+    return Selection.Row.fromDoc(&o.body, index - header);
 }
 pub fn mouse(o: *O, m_event: @import("input.zig").Mouse) !bool {
     const ui = o.view orelse return false;
@@ -235,8 +245,7 @@ pub const Action = union(enum) { none, close, logs, pager, rewind: m.NodeId };
 pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
     if (!o.picker() and !pasted and o.find.input == null and k.matches('y', .{})) {
         if (o.view) |ui| {
-            if (o.selection.range) |span| try ui.copySelection(o, span);
-            if (o.selection.range == null) try ui.copy(o.body.text.items);
+            if (o.selection.range) |span| try ui.copySelection(o, span) else try ui.copyDoc(&o.body, o.body.text.items);
         }
         return .none;
     }
@@ -277,6 +286,7 @@ pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
             }
             const pos = if (o.picker()) &o.selected else &o.top;
             pos.* = if (!end) 0 else if (!o.picker() and o.body.rows.items.len == 0) std.math.maxInt(i64) else o.last();
+            o.syncTop();
         },
         v.Key.enter => if (o.picker() and o.selected < o.entryCount()) {
             if (o.kind == .logs) return .pager;
@@ -313,9 +323,12 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     const end = pal.write(win, 0, 1, title, .{ .fg = pal.accent, .bg = pal.overlay_bg, .bold = true });
     if (win.width -| end > badge.len + 1) _ = pal.write(win, 0, win.width - 1 - @as(u16, @intCast(badge.len)), badge, .{ .fg = pal.focus, .bg = pal.tool_bg });
     pal.rule(win, 1, pal.border);
-    const old_header = o.scrollHeader();
     const old = o.selection.port;
-    const resized = o.height != 0 and (o.height != win.height or old.width != win.width);
+    const resized = old.width != 0 and (o.height != win.height or old.width != win.width);
+    // The two documents have independent byte origins. Keep a scrolling header
+    // anchored in the header, not at the first byte of the body.
+    const in_header = o.top < o.scrollHeader();
+    const anchor = if (in_header) o.info.rows.items[o.top].start else o.firstByte();
     o.height = win.height;
     // A loaded document is immutable until an archive seek. Don't re-wrap
     // an entire window at both widths on every drag or search keystroke.
@@ -323,7 +336,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     try o.layout(cols);
     if (cols == win.width and cols >= 4 and o.totalRows() > o.page) try o.layout(cols - 1);
     const header = o.scrollHeader();
-    if (resized and header != old_header) o.top = (o.top -| old_header) +| header;
+
     const pinned = @min(o.info.rows.items.len - header, win.height -| 4);
     const height: u16 = @intCast(win.height -| 3 -| pinned);
     var port: Selection.Viewport = .{ .width = win.width, .y = win.height -| 1 -| height, .height = height, .total = o.totalRows() };
@@ -331,16 +344,20 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     const footer = win.height - 1;
     var y: u16 = 2;
     if (!o.picker()) {
-        if (o.find.hit) |at| o.top = o.rowAt(at);
+        if (o.find.hit) |at| {
+            o.top = header + rowAt(&o.body, at);
+        } else if (resized) {
+            o.top = if (in_header) @min(header, rowAt(&o.info, anchor)) else header + rowAt(&o.body, anchor);
+        }
         o.top = @min(o.top, o.last());
     }
+    o.syncTop();
     for (o.info.rows.items[@min(header, o.top)..]) |row| {
         if (y >= footer or (o.picker() and y >= port.y)) break;
         o.info.paint(pal, body, y, row, .{ .fg = pal.subtle }, links);
         y += 1;
     }
     if (o.picker()) {
-        o.top = std.math.clamp(o.top, o.selected + 1 -| o.page, o.selected);
         for (o.top..o.entryCount()) |i| {
             if (y >= footer) break;
             const active = i == o.selected;
@@ -861,4 +878,88 @@ test "all overlays reserve exactly one column on overflow, pickers drag without 
         try t.expectEqual(18, o.selection.port.cols());
         if (!o.picker()) try t.expectEqual(18, o.body.width);
     }
+}
+
+test "picker resize clamps top to the last full page and keeps the entire thumb in bounds" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var screen = try v.Screen.init(a, .{ .cols = 40, .rows = 14, .x_pixel = 0, .y_pixel = 0 });
+    const tall: v.Window = .{ .screen = &screen, .width = 40, .height = 14, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    inline for (.{ .logs, .tree }) |kind| {
+        var o: O = .{ .kind = kind, .a = a, .view = &ui, .selected = 9 };
+        for (0..10) |i| {
+            const id = try a.print("entry-{d}", .{i});
+            if (kind == .tree) try o.entries.append(a, .{ .id = .root, .label = id }) else try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+        }
+        for ([_]u16{ 6, 10, 14 }, [_]usize{ 7, 3, 0 }) |height, top| {
+            try o.render(a, tall.child(.{ .height = height }), ui.palette());
+            const p = o.selection.port;
+            try t.expectEqual(top, p.top);
+            try t.expect(p.top <= p.total -| p.height);
+            if (p.thumb()) |bar| try t.expect(bar.y >= p.y and bar.y + bar.len <= p.y + p.height);
+            try t.expectEqualStrings("▸", tall.readCell(0, @intCast(p.y + o.selected - top)).?.char.grapheme);
+        }
+    }
+}
+
+test "overlay anchors header and body bytes independently and applies wheel before drag" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var screen = try v.Screen.init(a, .{ .cols = 12, .rows = 8, .x_pixel = 0, .y_pixel = 0 });
+    const w: v.Window = .{ .screen = &screen, .width = 12, .height = 8, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    var o: O = .{ .a = a, .kind = .pager, .view = &ui };
+    try o.info.replace(a, "inline output");
+    try o.body.replace(a, "1234567890\nB\nC\nD\nE\nF\nG\nH\nI\nJ");
+    for ([_]u16{ 12, 7 }) |width| {
+        try o.render(a, w.child(.{ .height = 5, .width = width }), ui.palette());
+        try t.expectEqual(0, o.top);
+        try t.expect(o.scrollHeader() > 0 and o.selectionRow(0) == null);
+        try t.expectEqualStrings("i", w.readCell(0, 2).?.char.grapheme);
+    }
+    try o.render(a, w.child(.{ .width = 11 }), ui.palette());
+    try o.scroll(1);
+    for ([_]u16{ 11, 6, 11 }) |width| {
+        try o.render(a, w.child(.{ .width = width }), ui.palette());
+        try t.expectEqual(11, o.firstByte());
+        try t.expectEqualStrings("B", w.readCell(0, o.selection.port.y).?.char.grapheme);
+    }
+    for ([_]bool{ false, true }) |paint| {
+        o = .{ .a = a, .kind = .help, .view = &ui };
+        try o.body.replace(a, "a\nb\nc\nd\ne\nf\ng\nh\ni\nj");
+        try o.render(a, w, ui.palette());
+        _ = try o.mouse(.{ .row = 3, .col = 0, .kind = .press, .button = .left });
+        try o.scroll(3);
+        if (paint) try o.render(a, w, ui.palette());
+        _ = try o.mouse(.{ .row = 6, .col = 0, .kind = .drag, .button = .left });
+        _ = try o.mouse(.{ .row = 6, .col = 0, .kind = .release, .button = .left });
+        try t.expectEqual(4, o.top);
+        try t.expectEqualStrings(try @import("term_proto").clipboard(a, "b\nc\nd\ne\nf\ng\nh\ni"), ui.pending.items);
+        ui.pending.clearRetainingCapacity();
+    }
+}
+
+test "archive y restores only TABs in the loaded window, not decoder look-behind" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    const tail = "    abc\tdef\n";
+    const file = try tmp.dir.createFile(t.io, "log", .{ .read = true });
+    try file.writePositionalAll(t.io, "\tbefore\n" ++ tail, 0);
+    const size = try file.length(t.io);
+    var o: O = .{ .a = a, .kind = .pager, .view = &ui, .archive = .{ .file = file, .io = t.io, .size = size, .span = tail.len, .name = try a.dupe(u8, "log") } };
+    defer o.deinit();
+    _ = try o.archive.?.window(a, &o.body, &o.info, .{ .raw = size });
+    _ = try o.key(.{ .codepoint = 'y' }, false);
+    const record = try @import("term_proto").clipboard(a, tail);
+    defer a.free(record);
+    try t.expectEqualStrings(record, ui.pending.items);
 }

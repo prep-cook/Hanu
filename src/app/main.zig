@@ -133,7 +133,14 @@ pub fn main(init: std.process.Init) !u8 {
             const idx = try config.skills.scan(arena, init.io, .cwd(), cfg.settings.skills_dirs, cfg.home);
             const opts: runtime.Options = .{ .link = .{ .url = cfg.urls.http, .key = key, .headers = cfg.settings.extra_headers, .mode = cfg.settings.transport, .policy = cfg.settings.retry, .soft_s = cfg.settings.ws_soft_ttl_s, .idle_s = cfg.settings.ws_idle_ttl_s }, .model = cfg.settings.model, .context_window = cfg.settings.context_window, .session_id = id, .reasoning_effort = cfg.settings.reasoning_effort, .store = cfg.settings.store, .skills = try idx.forPrompt(arena) };
             const cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
-            if (has_tui and interactive) try @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{ .theme = cfg.settings.theme, .config_dir = cfg.config_dir, .home = cfg.home }, out) else headless.run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, json, out) catch |err| switch (err) {
+            if (has_tui and interactive) {
+                @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{ .theme = cfg.settings.theme, .config_dir = cfg.config_dir, .home = cfg.home }, out) catch |err| {
+                    // Theme loading precedes session initialization. Only rmdir
+                    // our own still-empty directory, never a --resume target.
+                    if (err == error.InvalidTheme and session == null) root.deleteDir(init.io, id) catch {};
+                    return err;
+                };
+            } else headless.run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, json, out) catch |err| switch (err) {
                 error.Canceled => return 130,
                 else => {
                     std.log.err("{t}", .{err});

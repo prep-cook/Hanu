@@ -2,6 +2,7 @@
 //! only while answering an event; no screen snapshot, clock or terminal I/O.
 const std = @import("std");
 const v = @import("vaxis");
+const proto = @import("term_proto");
 const Doc = @import("render_text.zig");
 const Part = @import("markdown.zig").Part;
 const Mouse = @import("input.zig").Mouse;
@@ -24,30 +25,82 @@ pub const Range = struct {
             (i < r.focus.row or (i == r.focus.row and g.first <= r.focus.col));
     }
     fn append(a: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
-        if (bytes.len > 1024 * 1024 - out.items.len) return error.ClipboardTooLarge;
+        if (bytes.len > proto.max_clipboard - out.items.len) return error.ClipboardTooLarge;
         try out.appendSlice(a, bytes);
+    }
+    // A table is painted row-major but copied column-major within each record.
+    // Walk the actual cell rails (including empty slots), never inferred gaps.
+    fn record(r: Range, a: std.mem.Allocator, out: *std.ArrayList(u8), src: anytype, start: usize, row: Row, prior: *bool) !usize {
+        var end = start + 1;
+        while (end <= r.focus.row) : (end += 1) {
+            const next = src.selectionRow(end) orelse break;
+            if (!next.table() or next.join == null) break;
+        }
+        var left: u16 = 0;
+        var sep: []const u8 = if (prior.*) "\n" else "";
+        for (row.parts[1..]) |edge| {
+            if (edge.kind != .cell) continue;
+            defer left = edge.x;
+            var selected = false;
+            var gaps: []const Part = &.{};
+            for (start..end) |i| {
+                const cell = src.selectionRow(i).?.cell(left, edge.x);
+                // Include an empty slot if its interior is in the range. Never
+                // turn a drag over just a rail or alignment padding into text.
+                const whole = (i > r.anchor.row or r.anchor.col <= left + 1) and
+                    (i < r.focus.row or r.focus.col >= edge.x - 1);
+                var it = cell.glyphs();
+                var hit = false;
+                while (it.next()) |g| {
+                    if (!r.includes(i, g)) continue;
+                    if (!selected) try append(a, out, sep);
+                    if (!hit) for (gaps) |gap| try append(a, out, gap.text);
+                    try append(a, out, g.text);
+                    selected = true;
+                    hit = true;
+                }
+                if (whole and !selected) {
+                    try append(a, out, sep);
+                    selected = true;
+                }
+                gaps = if (hit) cell.gaps() else &.{};
+            }
+            if (selected) {
+                prior.* = true;
+                sep = "\t";
+            }
+        }
+        return end;
     }
     pub fn extract(r: Range, a: std.mem.Allocator, src: anytype) !std.ArrayList(u8) {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(a);
         const span = r.ordered();
         var prior = false;
-        for (span.anchor.row..span.focus.row + 1) |i| {
-            const row = src.selectionRow(i) orelse continue;
+        var i = span.anchor.row;
+        while (i <= span.focus.row) {
+            const row = src.selectionRow(i) orelse {
+                i += 1;
+                continue;
+            };
+            if (row.table()) {
+                i = try span.record(a, &out, src, i, row, &prior);
+                continue;
+            }
             var it = row.glyphs();
-            var last: ?u16 = null;
+            var hit = false;
             while (it.next()) |g| {
                 if (!span.includes(i, g)) continue;
-                if (last) |x| {
-                    if (g.first > x +| 1) try append(a, &out, "\t"); // separate table cells, not their padding
-                } else if (prior) try append(a, &out, row.join orelse "\n");
+                if (!hit and prior) {
+                    try append(a, &out, row.join orelse "\n");
+                    for (row.skipped) |gap| try append(a, &out, gap.text);
+                }
                 try append(a, &out, g.text);
-                last = g.last;
+                hit = true;
             }
-            if (row.empty()) {
-                if (prior) try append(a, &out, "\n");
-                prior = true;
-            } else if (last != null) prior = true;
+            if (row.empty() and prior) try append(a, &out, "\n");
+            prior = prior or hit or row.empty();
+            i += 1;
         }
         return out;
     }
@@ -61,34 +114,56 @@ pub const Row = struct {
     text: []const u8 = "",
     parts: []const Part = &.{},
     join: ?[]const u8 = null,
+    skipped: []const Part = &.{},
 
-    pub fn fromDoc(d: *const Doc, index: usize, x: u16) ?Row {
+    fn table(row: Row) bool {
+        return row.parts.len != 0 and row.parts[0].kind == .cell;
+    }
+    fn cell(row: Row, left: u16, right: u16) Row {
+        var first: usize = 0;
+        for (row.parts, 0..) |p, i| {
+            if (p.kind != .cell) continue;
+            if (p.x == left) first = i + 1;
+            if (p.x == right) return .{ .parts = row.parts[first..i] };
+        }
+        unreachable;
+    }
+    fn gaps(row: Row) []const Part {
+        var i = row.parts.len;
+        while (i > 0 and row.parts[i - 1].kind == .gap) i -= 1;
+        return row.parts[i..];
+    }
+
+    pub fn fromDoc(d: *const Doc, index: usize) ?Row {
         // A stream may have replaced/reallocated text since the last paint.
         if (index >= d.rows.items.len or d.laid != d.text.items.len) return null;
         const row = d.rows.items[index];
-        var result: Row = .{ .x = x };
-        if (index > 0 and row.start > 0 and d.text.items[row.start - 1] != '\n') {
+        var result: Row = .{ .limit = d.width };
+        if (d.mode == .markdown) result.parts = d.parts.items[row.first..][0..row.count];
+        if (index > 0) {
             const prev = d.rows.items[index - 1];
-            if (prev.end <= row.start) {
-                const gap = d.text.items[prev.end..row.start];
-                // The next styled span can start just inside a Markdown marker.
-                var it = v.unicode.graphemeIterator(gap);
-                result.join = gap;
-                while (it.next()) |g| if (!Doc.isSpace(g.bytes(gap))) {
-                    result.join = gap[0..g.start];
-                    break;
-                };
+            if (result.table()) {
+                if (prev.start == row.start and prev.end == row.end) result.join = "";
+            } else if (prev.end <= row.start and row.start > 0 and d.text.items[row.start - 1] != '\n') {
+                result.join = d.text.items[prev.end..row.start];
+                if (d.mode == .markdown) {
+                    const before: Row = .{ .parts = d.parts.items[prev.first..][0..prev.count] };
+                    result.skipped = before.gaps();
+                }
             }
         }
         if (d.mode == .markdown) {
-            result.parts = d.parts.items[row.first..][0..row.count];
+            if (result.table()) return result;
             // Rules, fences, table borders and media have no selectable text.
             for (result.parts) |p| {
-                if (p.content) return result;
+                if (p.kind == .content) return result;
             }
             if (row.start != row.end or (result.parts.len > 0 and result.parts[0].repeat == 0)) return null;
             result.parts = &.{};
-        } else result.text = d.text.items[row.start..row.end];
+        } else {
+            result.text = d.text.items[row.start..row.end];
+            if (d.width == 1 and @import("theme.zig").width(result.text) > 1) result.text = "…";
+        }
         return result;
     }
     fn empty(row: Row) bool {
@@ -119,7 +194,7 @@ const Glyphs = struct {
             if (g.parts.len == 0) return null;
             const part = g.parts[0];
             g.parts = g.parts[1..];
-            if (!part.content) continue;
+            if (part.kind != .content) continue;
             g.x = part.x;
             g.it = v.unicode.graphemeIterator(part.text);
         }
@@ -143,12 +218,12 @@ fn expand(src: anytype, p: Point, line: bool) ?Range {
     while (first > 0) : (first -= 1) {
         const row = src.selectionRow(first) orelse break;
         const gap = row.join orelse break;
-        if ((!line and gap.len != 0) or src.selectionRow(first - 1) == null) break;
+        if ((!line and (gap.len != 0 or row.skipped.len != 0 or row.table())) or src.selectionRow(first - 1) == null) break;
     }
     var last = p.row;
     while (src.selectionRow(last + 1)) |row| {
         const gap = row.join orelse break;
-        if (!line and gap.len != 0) break;
+        if (!line and (gap.len != 0 or row.skipped.len != 0 or row.table())) break;
         last += 1;
     }
     if (line) return .{ .anchor = .{ .row = first, .col = 0 }, .focus = .{ .row = last, .col = max_col } };
@@ -178,15 +253,18 @@ pub const Viewport = struct {
     height: u16 = 0,
     total: usize = 0,
     top: usize = 0,
+    reserved: bool = false,
 
     pub fn overflow(p: Viewport) bool {
-        return p.width >= 4 and p.height > 0 and p.total > p.height;
+        return p.width >= 4 and p.height > 0 and (p.reserved or p.total > p.height);
     }
     pub fn cols(p: Viewport) u16 {
         return p.width - @as(u16, @intFromBool(p.overflow()));
     }
     pub fn thumb(p: Viewport) ?Thumb {
         if (!p.overflow()) return null;
+        // A grid can collapse to shorter plain text after the column is reserved.
+        if (p.total <= p.height) return .{ .y = p.y, .len = p.height };
         const len: u16 = @intCast(@max(1, @as(usize, p.height) * p.height / p.total));
         const bottom = p.total - p.height;
         const offset = (p.top * (p.height - len) + bottom / 2) / bottom;
@@ -199,7 +277,9 @@ pub const Viewport = struct {
         return (@as(usize, at) * (p.total - p.height) + travel / 2) / travel;
     }
     fn point(p: Viewport, m: Mouse) Point {
-        return .{ .row = @min(p.total - 1, p.top + @min(m.row -| p.y, p.height - 1)), .col = @min(m.col, p.cols() - 1) };
+        const row = p.top + @min(m.row -| p.y, p.height - 1);
+        if (row >= p.total) return .{ .row = p.total - 1, .col = p.cols() - 1 };
+        return .{ .row = row, .col = @min(m.col, p.cols() - 1) };
     }
 };
 const Thumb = struct { y: u16, len: u16 };
@@ -214,7 +294,7 @@ pub fn clear(s: *Selection) void {
     s.* = .{ .port = s.port };
 }
 pub fn place(s: *Selection, port: Viewport) void {
-    if (s.port.cols() != port.cols() or s.port.y != port.y or s.port.height != port.height or port.total < s.port.total or s.port.overflow() != port.overflow()) s.clear();
+    if (s.port.cols() != port.cols() or s.port.y != port.y or s.port.height != port.height or s.port.overflow() != port.overflow()) s.clear();
     s.port = port;
 }
 

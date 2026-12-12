@@ -19,7 +19,10 @@ def main():
     def check_idle():
         proc=P('/proc')/str(status('idle')['pid'])
         def ticks():return tuple(map(int,(proc/'stat').read_text().split()[13:15]))
-        time.sleep(.3);before=ticks();time.sleep(1.2);assert ticks()==before
+        time.sleep(.3);before=ticks();time.sleep(1.2)
+        delta=tuple(end-start for start,end in zip(before,ticks()))
+        print('idle 1.2s delta (utime, stime):',delta,flush=True)
+        assert delta==(0,0)
     def exit_ui():
         keys('ctrl+c','ctrl+c');o=wait(lambda:(lambda o:o if o['state']=='finished' else None)(hc('get','--json',ui)),'finished');assert o['exit_code']==0
     card=r'''cd known && export BASE_M3=old

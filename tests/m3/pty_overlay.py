@@ -102,9 +102,12 @@ def main():
         (themes/'moon.json').write_text('{')
         master,slave=os.openpty()
         try:
-            for args in ([],['absent'],['moon']):
-                proc=subprocess.run([exe,'--resume',sd.name,'--theme',*args],cwd=project,stdin=slave,stdout=slave,stderr=subprocess.PIPE,timeout=5)
-                assert proc.returncode!=0 and b'error: InvalidTheme' in proc.stderr,proc.stderr[-800:]
+            prior=set(sd.parent.iterdir())
+            for resume in ([],['--resume',sd.name]):
+                for args in ([],['absent'],['moon']):
+                    proc=subprocess.run([exe,*resume,'--theme',*args],cwd=project,stdin=slave,stdout=slave,stderr=subprocess.PIPE,timeout=5)
+                    assert proc.returncode!=0 and b'error: InvalidTheme' in proc.stderr,proc.stderr[-800:]
+                    assert sd.is_dir() and set(sd.parent.iterdir())==prior
         finally:
             os.close(slave);os.close(master)
         print('real PTY: Tab opened three modals; bounded 512 KiB, both wheel directions, Home/End, Esc/q resumed OSC 7/2, first frame before idle, semicolon RGB on moon/dawn/mist/main/moon, distinct mist user colors, dawn/mist/user JSON Tab, invalid startup rejected, Kitty opt-in and cleanup; no extra creates',flush=True)
@@ -123,14 +126,15 @@ def check_links():
     script = f'''#!{sys.executable}
 import json, os, pathlib, sys, time
 assert 'HANU_API_KEY' not in os.environ
-pathlib.Path('{receipt}').write_text(json.dumps([os.getpid(), sys.argv[1:]]))
+with open('{receipt}','a') as f: print(json.dumps([os.getpid(), sys.argv[1:]]),file=f)
 for i in range(800):
     if pathlib.Path('{release}').exists(): break
     time.sleep(.01)
+sys.exit(int(pathlib.Path('{release}').read_text() or 0))
 '''
     def reply(b,i,c): return [complete(str(i),answer(answer_text))],False
     with Lab('links',reply):
-        for case in ('headless','ssh','missing','broken','local','shutdown'):
+        for case in ('headless','ssh','missing','broken','local','failed','superseded','limit','shutdown'):
             receipt.unlink(missing_ok=True);release.unlink(missing_ok=True);opener.unlink(missing_ok=True)
             if case != 'missing':
                 opener.write_text('#!/no/such/interpreter\n' if case == 'broken' else script)
@@ -148,21 +152,53 @@ for i in range(800):
                 def send(data,marker):
                     start=len(term.raw);os.write(term.fd,data);term.until(start,[marker]);return start
                 send(b'\x1b[<35;1;4M',b'\x1b]22;pointer\x1b\\')
-                if case in ('local','shutdown'):
-                    send(click,b'opened '+url)
+                if case=='local':
+                    # Both vaxis screens are replaced, but OSC 22 is terminal state.
+                    for rows,shape in ((5,b'default'),(32,b'pointer')):
+                        at=len(term.raw);termios.tcsetwinsize(term.fd,(rows,111))
+                        term.until(at,[b'\x1b]22;'+shape+b'\x1b\\'])
+                if case in ('local','failed','superseded','limit','shutdown'):
+                    at=send(click,b'opening '+url)
                     wait(lambda:receipt.exists() and receipt.stat().st_size,'opener argv')
                     pid,argv=json.loads(receipt.read_text());proc=pathlib.Path('/proc')/str(pid)
-                    assert argv==[url.decode()] and proc.exists() and clip not in term.raw
+                    assert argv==[url.decode()] and proc.exists() and b'opened ' not in term.raw[at:]
                     # Even a blocking desktop opener cannot block input or terminal updates.
                     send(b'\x1b[<35;1;1M',b'\x1b]22;default\x1b\\')
+                    if case=='limit':
+                        send(click*4,b'Link opener busy')
+                        wait(lambda:receipt.read_text().count('\n')==4,'four openers')
+                    if case=='superseded': send(b'/copy\r',b'copied ')
+                    at=len(term.raw)
                     if case=='shutdown': term.exit()
-                    else: release.touch()
+                    else:
+                        ready=release.with_suffix('.tmp')
+                        ready.write_text('1' if case in ('failed','superseded') else '0');ready.rename(release)
                     wait(lambda:not proc.exists(),'opener reaped',3)
+                    if case=='limit':
+                        children=[pathlib.Path('/proc')/str(json.loads(line)[0]) for line in receipt.read_text().splitlines()]
+                        assert len(children)==4
+                        wait(lambda:not any(p.exists() for p in children),'all four reaped')
+                        release.unlink();send(click,b'opening ')
+                        wait(lambda:receipt.read_text().count('\n')==5,'slot reused')
+                        release.touch()
+                    if case in ('local','failed','superseded'):
+                        # Diff may only include the changed suffix of "opening".
+                        if case!='superseded': term.until(at,[tick])
+                        at=len(term.raw);termios.tcsetwinsize(term.fd,(32,110))
+                        expected={'local':b'opened '+url,'failed':b'open failed '+url,'superseded':b'copied '}[case]
+                        term.until(at,[expected]);term.until(term.raw.index(expected,at),[tick])
+                        if case!='failed': assert b'open failed' not in term.raw[at:]
+                    assert clip not in term.raw
+                    if case=='failed': assert b'\x1b]52;' not in term.raw
                 else:
                     start=send(click,clip)
                     reason=b'opener unavailable' if case in ('missing','broken') else b'remote/no display'
                     term.until(start,[b'copied link ('+reason+b')'])
                     assert not receipt.exists() and term.raw.count(clip)==1
+                    if case=='broken':
+                        # Every failed spawn must release its slot.
+                        for _ in range(4): send(click,clip)
+                        assert term.raw.count(clip)==5
                     assert not any(p.read_text().strip() for p in pathlib.Path(f'/proc/{term.pid}/task').glob('*/children'))
             for frame in term.raw.split(tick):
                 last=frame.rfind(b'\x1b]8;')
@@ -173,9 +209,9 @@ def check_selection():
     tick, thumb = b'\x1b[?2026l', '▕'.encode()
     osc = re.compile(rb'\x1b\]52;c;([A-Za-z0-9+/=]*)\x1b\\')
     prompt = 'select_word more words'
-    output = 'BEGIN ' + '0'*120 + ' END\nLAST\n'
-    command = r"printf 'BEGIN %0120d END\nLAST\n' 0"
-    code = '  final();\n'
+    output = 'BEGIN ' + '0'*120 + ' END\nLAST\tTAB    spaces\n'
+    command = r"printf 'BEGIN %0120d END\nLAST\tTAB    spaces\n' 0"
+    code = '\tfinal();    literal();\n'
     text = 'Answer\n```txt\nfirst\n```\n```zig\n' + code + '```\nTAIL-ANSWER'
     release = [threading.Event(), threading.Event()]
     def reply(b,i,c):
@@ -203,7 +239,7 @@ def check_selection():
         # User rail to Bash lower frame: one command, two hard output lines,
         # no group title, badges, box drawing, padding or soft-wrap newline.
         assert not clips(send(b'\x1b[<0;1;1M\x1b[<32;110;8M'))
-        expected=prompt+'\n'+command+'\n'+output.rstrip('\n')
+        expected=prompt+'\n'+command+'\n'+output.replace('\t','    ').rstrip('\n')
         frame=send(b'\x1b[<0;110;8m',f'copied {len(expected)} chars'.encode())
         assert clips(frame)==[expected],clips(frame)
         click=b'\x1b[<0;5;1M\x1b[<0;5;1m'
@@ -234,15 +270,15 @@ def check_selection():
         assert b'TAIL-ANSWER' in resize(11)
         assert thumb not in resize(32) and len(clips(term.raw))==count
         assert len(lab.wires)==2 and journal.read_bytes()==before
-        send(b'draft',b'draft');send(b'\x03',b'Ask a question')
+        send(b'draft',b'draft');send(b'\x1b[<0;3;\x03',b'Ask a question')
         try:
-            for i,cancel in enumerate((b'\x1b',b'\x03')):
+            for i,cancel in enumerate((b'\x1b',b'\x1b[<32;'+b'1'*600+b'\x03')):
                 at=term.submit('HOLD','working');term.until(at,[b'WAITING'])
                 copied(b'\x1b[<0;3;1M\x1b[<32;8;1M\x1b[<0;8;1m','select')
                 send(cancel,term.osc('idle'));release[i].set()
         finally:
             for event in release:event.set()
         assert b'UNWANTED' not in term.raw and len(lab.wires)==4
-        print('PTY selection: exact decoded OSC 52 on release, double/triple, clear, /copy Tab, pager/context/help y, track and thumb, unchanged journal, Ctrl-C and busy Esc passed',flush=True)
+        print('PTY selection: exact decoded OSC 52 on release, double/triple, clear, /copy completion, literal TAB vs spaces, pager/context/help y, track and thumb, unchanged journal, partial SGR + Ctrl-C idle/busy and busy Esc passed',flush=True)
 
 if __name__=='__main__':main()

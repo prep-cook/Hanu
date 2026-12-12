@@ -282,7 +282,7 @@ pub const Card = struct {
                 img.draw(region, .{ .scale = .fill, .clip_region = .{ .y = @intCast(start), .height = @intCast(end - start) } }) catch return;
                 // Image.draw replaces the placement cell, including its style.
                 var cell = region.readCell(0, 0) orelse return;
-                cell.style = pal.style(.{ .bg = pal.tool_bg });
+                cell.style = .{ .fg = pal.text, .bg = pal.tool_bg };
                 region.writeCell(0, 0, cell);
                 return;
             }

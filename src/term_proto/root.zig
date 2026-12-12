@@ -163,8 +163,9 @@ pub fn linkUri(a: A, host_name: []const u8, base_cwd: []const u8, raw: []const u
     return try out.toOwnedSlice(a);
 }
 
+pub const max_clipboard = 1024 * 1024;
 pub fn clipboard(a: A, text: []const u8) ![]const u8 {
-    if (text.len > 1024 * 1024) return error.ClipboardTooLarge;
+    if (text.len > max_clipboard) return error.ClipboardTooLarge;
     return a.print("\x1b]52;c;{b64}" ++ st, .{text});
 }
 
@@ -223,7 +224,7 @@ test "OSC 52 is standard base64 with a 1 MiB input limit" {
     const record = try clipboard(a, "a\x1b\x07\n");
     defer a.free(record);
     try t.expectEqualStrings("\x1b]52;c;YRsHCg==" ++ st, record);
-    const bytes = try a.alloc(u8, 1024 * 1024 + 1);
+    const bytes = try a.alloc(u8, max_clipboard + 1);
     defer a.free(bytes);
     @memset(bytes, 0xff);
     try t.expectError(error.ClipboardTooLarge, clipboard(a, bytes));

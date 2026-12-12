@@ -79,6 +79,12 @@ pub fn bareUrl(s: []const u8) ?[]const u8 {
     }
     while (end != 0) : (end -= 1) {
         const b = s[end - 1];
+        if (b >= 128) {
+            // Only strip whole three-byte punctuation, never a byte suffix.
+            if (end < 3 or std.mem.find(u8, "。，；：！？）】》」』、…", s[end - 3 .. end]) == null) break;
+            end -= 2;
+            continue;
+        }
         if (std.mem.findScalar(u8, ".,;:!?", b) != null) continue;
         const i = std.mem.findScalar(u8, ")]}", b) orelse break;
         if (balance[i] >= 0) break;
@@ -131,6 +137,8 @@ preview: bool = false,
 media_cache: media.Cache = .{},
 parts: std.ArrayList(Markdown.Part) = .empty,
 text: std.ArrayList(u8) = .empty,
+// Display offsets only; copy never guesses which spaces came from a TAB.
+tabs: std.ArrayList(usize) = .empty,
 runs: std.ArrayList(Run) = .empty,
 rows: std.ArrayList(Row) = .empty,
 decoder: Decoder = .{},
@@ -141,12 +149,14 @@ pub fn deinit(d: *Doc, a: A) void {
     d.parts.deinit(a);
     d.media_cache.deinit(a);
     d.text.deinit(a);
+    d.tabs.deinit(a);
     d.runs.deinit(a);
     d.rows.deinit(a);
 }
 pub fn reset(d: *Doc) void {
     d.parts.clearRetainingCapacity();
     d.text.clearRetainingCapacity();
+    d.tabs.clearRetainingCapacity();
     d.runs.clearRetainingCapacity();
     d.rows.clearRetainingCapacity();
     d.decoder = .{};
@@ -268,6 +278,7 @@ fn code(doc: *Doc, a: A, cp: u21, bytes: []const u8) !void {
         },
         .normal => {
             if (cp == '\t') {
+                try doc.tabs.append(a, doc.text.items.len);
                 try doc.emit(a, "    ");
             } else if (cp == '\n' or cp == 0x2028 or cp == 0x2029) {
                 try doc.emit(a, "\n");
@@ -279,6 +290,8 @@ fn code(doc: *Doc, a: A, cp: u21, bytes: []const u8) !void {
     }
 }
 pub fn append(doc: *Doc, a: A, bytes: []const u8) !void {
+    // Archive look-behind discards decoded bytes but keeps the decoder.
+    if (doc.text.items.len == 0) doc.tabs.clearRetainingCapacity();
     const d = &doc.decoder;
     for (bytes) |b| {
         if (d.un != 0) {
@@ -387,13 +400,12 @@ fn wrap(d: *Doc, a: A, width: u16) !void {
     }
     try d.rows.append(a, .{ .start = start, .end = if (col > width) gap.?.end else s.len });
 }
-pub fn paint(d: *const Doc, pal: *const theme.Palette, w: v.Window, y: u16, row: Row, st: v.Style, links: ?Links) void {
+pub fn paint(d: *const Doc, pal: *const theme.Palette, w: v.Window, y: u16, row: Row, base: v.Style, links: ?Links) void {
     const s = d.text.items;
     if (d.mode == .markdown) {
         for (d.parts.items[row.first..][0..row.count]) |part| part.paint(pal, w, y, d.media_cache.graphics, links);
         return;
     }
-    const base = pal.style(st);
     var lo: usize = 0;
     var hi = d.runs.items.len;
     while (lo < hi) {

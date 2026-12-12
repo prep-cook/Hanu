@@ -19,7 +19,7 @@ fn put(a: A, b: *Bytes, s: []const u8) !void {
     b.clearRetainingCapacity();
     try b.appendSlice(a, s);
 }
-const Kind = enum { user, assistant, thought, bash, banner, divider, image, effects, interruption };
+const Kind = enum { user, assistant, thought, bash, divider, image, effects, interruption };
 fn bashInset(width: u16) u16 {
     return if (width < 32) 1 else 2; // border plus optional padding
 }
@@ -28,7 +28,6 @@ const Block = struct {
     first_row: usize = 0,
     full_lines: ?usize = null,
     inset: u16 = 0,
-    command_cols: u16 = 0,
     doc: Doc = .{},
     id: []const u8 = "",
     cmd: []const u8 = "",
@@ -159,6 +158,7 @@ io: Io,
 host: []const u8,
 link_pool: Doc.LinkPool = .{},
 feedback: Bytes = .empty,
+feedback_id: usize = 0,
 active: theme.Active = .{},
 home_dir: []const u8 = "",
 graphics: ?*media.Graphics = null,
@@ -178,7 +178,8 @@ unread: bool = false,
 shift: i64 = 0,
 page_size: usize = 1,
 selection: Selection = .{},
-laid_blocks: usize = 0,
+laid_blocks: usize = 0, // immutable prefix of the published layout
+layout_tick: i64 = 0,
 ready: bool = false,
 status: std.meta.Tag(m.ProgramStatus) = .idle,
 state_record: Bytes = .empty,
@@ -242,10 +243,6 @@ fn block(s: *View, k: Kind, text: []const u8, staged: bool) !usize {
     try s.blocks.append(s.a, b);
     return i;
 }
-pub fn banner(s: *View, text: []const u8) !void {
-    _ = try s.block(.banner, text, false);
-    s.end();
-}
 pub fn previewImage(s: *View, path: []const u8) !void {
     _ = try s.block(.image, path, false);
     s.end();
@@ -262,7 +259,10 @@ fn findCall(s: *const View, id: []const u8) ?usize {
     return null;
 }
 fn card(s: *View, id: []const u8) !*Block {
-    if (s.findCall(id)) |i| return &s.blocks.items[i];
+    if (s.findCall(id)) |i| {
+        s.invalidate(i);
+        return &s.blocks.items[i];
+    }
     return s.newCard(id);
 }
 fn newCard(s: *View, id: []const u8) !*Block {
@@ -278,6 +278,7 @@ fn stream(s: *View, k: Kind, delta: []const u8) !void {
     const which = if (k == .thought) &s.thought else &s.assistant;
     const i = which.* orelse try s.block(k, "", true);
     which.* = i;
+    s.invalidate(i);
     try s.blocks.items[i].doc.append(s.a, delta);
 }
 fn final(s: *View, k: Kind, text: []const u8, incomplete: bool) !void {
@@ -303,6 +304,7 @@ fn final(s: *View, k: Kind, text: []const u8, incomplete: bool) !void {
             }
         }
     }
+    s.invalidate(i);
     try s.blocks.items[i].doc.replace(s.a, text);
     s.blocks.items[i].staged = false;
     s.blocks.items[i].incomplete = incomplete;
@@ -312,7 +314,10 @@ fn plan(s: *View, c: m.Call) !*Block {
     // Only an outstanding preview belongs to this plan. An incomplete turn
     // does not reserve its call IDs against a later request (or vice versa).
     const b = blk: {
-        if (s.findCall(c.call_id)) |i| if (s.blocks.items[i].state == .queued) break :blk &s.blocks.items[i];
+        if (s.findCall(c.call_id)) |i| if (s.blocks.items[i].state == .queued) {
+            s.invalidate(i);
+            break :blk &s.blocks.items[i];
+        };
         break :blk try s.newCard(c.call_id);
     };
     if (!mem.eql(u8, b.cmd, c.args.command)) {
@@ -333,14 +338,15 @@ fn finishIncomplete(s: *View, text: []const u8, reasoning: []const u8, calls: []
         const b = try s.plan(call);
         b.state = .not_started;
         b.staged = false;
-        const slot = &s.blocks.items[s.calls.items[ordinal]];
+        const index = s.calls.items[ordinal];
+        s.invalidate(index);
+        const slot = &s.blocks.items[index];
         if (slot != b) mem.swap(Block, b, slot);
     }
 }
 fn rollback(s: *View) void {
-    s.selection = .{};
-    s.laid_blocks = 0;
     if (s.running) |i| {
+        s.invalidate(i);
         const b = &s.blocks.items[i];
         b.state = .unknown;
         b.ms = @intCast(@max(0, s.now() - b.since));
@@ -349,8 +355,9 @@ fn rollback(s: *View) void {
     while (i > 0) {
         i -= 1;
         const b = &s.blocks.items[i];
-        if (b.kind == .image or b.kind == .banner or b.kind == .divider) continue;
+        if (b.kind == .image or b.kind == .divider) continue;
         if (!b.staged) break;
+        s.invalidate(i);
         if (b.kind == .bash) _ = s.calls.pop();
         var removed = s.blocks.orderedRemove(i);
         removed.free(s.a);
@@ -359,28 +366,36 @@ fn rollback(s: *View) void {
     s.thought = null;
     s.running = null;
 }
-pub fn note(s: *View, text: []const u8) !void {
+pub fn clearFeedback(s: *View) void {
+    s.feedback_id +%= 1;
     s.feedback.clearRetainingCapacity();
+}
+pub fn note(s: *View, text: []const u8) !void {
+    s.clearFeedback();
     try put(s.a, &s.hint, text);
 }
-fn copyNotice(s: *View, text: []const u8) !void {
-    try put(s.a, &s.feedback, text);
+pub fn showFeedback(s: *View, text: []const u8) !void {
+    s.clearFeedback();
+    try s.feedback.appendSlice(s.a, text);
 }
 const too_large = "Cannot copy: OSC 52 limit is 1 MiB";
-pub fn copy(s: *View, text: []const u8) !void {
-    if (text.len == 0) return s.copyNotice("Nothing to copy");
-    const record = proto.clipboard(s.a, text) catch |err| switch (err) {
-        error.ClipboardTooLarge => return s.copyNotice(too_large),
-        else => return err,
-    };
+pub fn enqueueCopy(s: *View, text: []const u8) !void {
+    const record = try proto.clipboard(s.a, text);
     defer s.a.free(record);
     try s.pending.appendSlice(s.a, record);
+}
+pub fn copy(s: *View, text: []const u8) !void {
+    if (text.len == 0) return s.showFeedback("Nothing to copy");
+    s.enqueueCopy(text) catch |err| switch (err) {
+        error.ClipboardTooLarge => return s.showFeedback(too_large),
+        else => return err,
+    };
     var buf: [64]u8 = undefined;
-    try s.copyNotice(try std.fmt.bufPrint(&buf, "copied {d} chars", .{try std.unicode.utf8CountCodepoints(text)}));
+    try s.showFeedback(try std.fmt.bufPrint(&buf, "copied {d} chars", .{try std.unicode.utf8CountCodepoints(text)}));
 }
 pub fn copySelection(s: *View, src: anytype, span: Selection.Range) !void {
     var out = span.extract(s.a, src) catch |err| switch (err) {
-        error.ClipboardTooLarge => return s.copyNotice(too_large),
+        error.ClipboardTooLarge => return s.showFeedback(too_large),
         else => return err,
     };
     defer out.deinit(s.a);
@@ -390,28 +405,43 @@ pub fn copySelection(s: *View, src: anytype, span: Selection.Range) !void {
     }
     try s.copy(out.items);
 }
+/// A complete document or fenced body always starts/ends on a line boundary.
+pub fn copyDoc(s: *View, doc: *const Doc, text: []const u8) !void {
+    if (doc.tabs.items.len == 0 or text.len == 0) return s.copy(text);
+    const start = @intFromPtr(text.ptr) - @intFromPtr(doc.text.items.ptr);
+    var tabs = doc.tabs.items;
+    while (tabs.len != 0 and tabs[0] < start) tabs = tabs[1..];
+    while (tabs.len != 0 and tabs[tabs.len - 1] >= start + text.len) tabs = tabs[0 .. tabs.len - 1];
+    const size = text.len - 3 * tabs.len;
+    if (size > proto.max_clipboard) return s.showFeedback(too_large);
+    const buf = try s.a.alloc(u8, size);
+    defer s.a.free(buf);
+    var out = Io.Writer.fixed(buf);
+    var pos: usize = 0;
+    for (tabs) |at| {
+        try out.writeAll(text[pos .. at - start]);
+        try out.writeByte('\t');
+        pos = at - start + 4;
+    }
+    try out.writeAll(text[pos..]);
+    try s.copy(buf);
+}
 pub fn copyCommand(s: *View, arg: []const u8) !void {
     if (mem.eql(u8, arg, "bash")) {
-        const i = s.calls.getLastOrNull() orelse return s.copyNotice("No Bash output to copy");
-        const text = s.blocks.items[i].doc.text.items;
-        // Replay already removes the receipt. Never remove a meter-like
-        // line printed in the middle of the actual command output.
-        if (mem.cutLast(u8, text, "\n[meter ")) |parts| {
-            const tail = mem.trimEnd(u8, parts[1], "\n");
-            if (mem.endsWith(u8, tail, "]") and mem.findScalar(u8, tail, '\n') == null) return s.copy(parts[0]);
-        }
-        return s.copy(text);
+        const i = s.calls.getLastOrNull() orelse return s.showFeedback("No Bash output to copy");
+        const doc = &s.blocks.items[i].doc;
+        return s.copyDoc(doc, doc.text.items);
     }
-    if (arg.len != 0 and !mem.eql(u8, arg, "code")) return s.copyNotice("Usage: /copy [code|bash]");
+    if (arg.len != 0 and !mem.eql(u8, arg, "code")) return error.InvalidCopyArgument;
     var it = mem.reverseIterator(s.blocks.items);
     while (it.nextPtr()) |b| {
         if (b.kind != .assistant) continue;
         const text = b.doc.text.items;
         if (mem.trim(u8, text, " \n").len == 0) continue;
-        if (arg.len == 0) return s.copy(text);
-        return s.copy(@import("markdown.zig").lastCode(text) orelse return s.copyNotice("No fenced code in last answer"));
+        if (arg.len == 0) return s.copyDoc(&b.doc, text);
+        return s.copyDoc(&b.doc, @import("markdown.zig").lastCode(text) orelse return s.showFeedback("No fenced code in last answer"));
     }
-    return s.copyNotice("No assistant answer to copy");
+    return s.showFeedback("No assistant answer to copy");
 }
 pub fn emitStatus(s: *View) !void {
     if (!s.ready) return;
@@ -528,6 +558,7 @@ pub fn update(s: *View, e: rt.Report) !void {
             try put(s.a, &s.retry_reason, r.reason);
         },
     }
+    _ = try s.checkSelection();
     // A delta can change the last row without adding any visual lines.
     if (s.hidden_rows != 0) switch (e) {
         .user, .text, .answer, .reasoning, .reasoning_done, .turn_incomplete, .tool_call, .tool_started, .tool_preview, .tool_summary, .context_edited => s.unread = true,
@@ -622,20 +653,30 @@ pub fn visibleBlock(s: *View, k: Kind) ?*Block {
     return null;
 }
 pub fn toggle(s: *View, k: Kind) void {
-    s.selection.clear();
+    s.selection = .{};
     if (s.visibleBlock(k)) |b| {
         if (b.state != .not_started) b.expanded = !b.expanded;
         if (b.kind == .thought) b.full_lines = null;
     }
 }
 pub fn scroll(s: *View, step: i64) void {
-    s.shift +|= step;
+    const p = &s.selection.port;
+    if (p.height == 0) {
+        // No viewport yet (initial layout or a fold change).
+        s.shift +|= step;
+        return;
+    }
+    const bottom = p.total -| p.height;
+    p.top = @intCast(std.math.clamp(@as(i64, @intCast(p.top)) +| step, 0, @as(i64, @intCast(bottom))));
+    s.moveTo(p.top, bottom);
 }
 pub fn home(s: *View) void {
+    s.selection.port.top = 0;
     s.anchor = .{ .block = 0, .byte = null };
     s.shift = 0;
 }
 pub fn end(s: *View) void {
+    s.selection.port.top = s.selection.port.total -| s.selection.port.height;
     s.anchor = null;
     s.hidden_rows = 0;
     s.unread = false;
@@ -773,6 +814,24 @@ fn bashBorder(a: A, pal: *const theme.Palette, w: v.Window, y: u16, title: ?*con
     _ = pal.write(w, y, w.width - 1, if (title != null) "╮" else "╯", border);
     if (title) |b| try bashTitle(a, pal, theme.strip(w, 0, w.width - 1), y, b);
 }
+// Layout does not depend on whether the command has ever entered the viewport.
+const Command = struct { badge: []const u8, stat: []const u8, right: u16, cols: u16 };
+fn commandLayout(a: A, b: *const Block, width: u16, tick: i64) !Command {
+    const state = b.state;
+    var badge: []const u8 = if (state == .ok) "" else try b.badge(a);
+    if (state == .running) {
+        const live = try a.print("RUN {d}ms/{d}s", .{ b.elapsed(tick), b.timeout });
+        if (width >= live.len + 10) badge = live;
+    }
+    const size = theme.width(badge);
+    const stat = if (state == .queued or state == .running) "" else try b.stats(a, tick, " · log", width -| size -| (if (b.log_incomplete) @as(u16, 11) else 20));
+    var right = width;
+    if (stat.len != 0) right -= theme.width(stat) + 2;
+    if (size > 0 and right >= size + 2) right -= size + 2 else badge = "";
+    var cols = right -| 4;
+    if (theme.width(b.cmd) > cols) cols -|= 1; // ellipsis
+    return .{ .badge = badge, .stat = stat, .right = right, .cols = cols };
+}
 fn bashCommand(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *Block, tick: i64) !void {
     const state = b.state;
     const glyph: []const u8 = switch (state) {
@@ -788,31 +847,11 @@ fn bashCommand(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *Block, 
     const quiet: v.Style = .{ .fg = pal.muted, .bg = pal.tool_bg };
     _ = pal.write(w, y, 0, glyph, accent);
 
-    // Reserve the state and a readable command before admitting optional stats.
-    var badge: []const u8 = if (state == .ok) "" else try b.badge(a);
-    if (state == .running) {
-        const live = try a.print("RUN {d}ms/{d}s", .{ b.elapsed(tick), b.timeout });
-        if (w.width >= live.len + 10) badge = live;
-    }
-    const badge_width = theme.width(badge);
-    var right = w.width;
-    if (state != .queued and state != .running) {
-        const stat = try b.stats(a, tick, " · log", right -| badge_width -| (if (b.log_incomplete) @as(u16, 11) else 20));
-        const size = theme.width(stat);
-        if (size > 0) {
-            right -= size;
-            _ = pal.write(w, y, right, stat, if (b.log_incomplete) .{ .fg = pal.warning, .bg = pal.tool_bg } else quiet);
-            right -= 2;
-        }
-    }
-    if (badge_width > 0 and right >= badge_width + 2) {
-        right -= badge_width;
-        _ = pal.write(w, y, right, badge, accent);
-        right -= 2;
-    }
+    const layout = try commandLayout(a, b, w.width, tick);
+    if (layout.stat.len != 0) _ = pal.write(w, y, w.width - theme.width(layout.stat), layout.stat, if (b.log_incomplete) .{ .fg = pal.warning, .bg = pal.tool_bg } else quiet);
+    const right = layout.right;
+    if (layout.badge.len != 0) _ = pal.write(w, y, right + 2, layout.badge, accent);
     const command = b.cmd;
-    b.command_cols = right -| 4;
-    if (theme.width(command) > b.command_cols) b.command_cols -|= 1; // ellipsis
     const verb = mem.sliceTo(command, ' ');
     const left = theme.strip(w, 0, right);
     _ = pal.write(left, y, 2, "$", quiet);
@@ -933,6 +972,22 @@ fn welcome(a: A, pal: *const theme.Palette, w: v.Window, cwd: []const u8, model:
     _ = pal.write(w, 3, 0, "Ask a question.", .{ .fg = pal.text });
     _ = pal.write(w, 4, 0, "Enter send · Alt+Enter newline · /help · Tab complete · ^O bash · ^P log", .{ .fg = pal.muted });
 }
+// A block edit invalidates its own row identities and can move every later
+// block, even if the number of rows stays the same. Do not invalidate history.
+fn invalidate(s: *View, index: usize) void {
+    s.laid_blocks = @min(s.laid_blocks, index);
+}
+fn checkSelection(s: *View) !bool {
+    const sel = &s.selection;
+    const last = if (sel.range) |span| span.ordered().focus else sel.press orelse return false;
+    if (s.laid_blocks != 0) {
+        const b = &s.blocks.items[s.laid_blocks - 1];
+        if (last.row < b.first_row + b.height()) return false;
+    }
+    sel.clear();
+    try s.showFeedback("Selection cancelled: output changed");
+    return true;
+}
 /// Locate an already measured row, without scanning the transcript for every
 /// line of a large selection. Gaps, captions and Bash frames have no content.
 pub fn selectionRow(s: *const View, index: usize) ?Selection.Row {
@@ -949,13 +1004,18 @@ pub fn selectionRow(s: *const View, index: usize) ?Selection.Row {
     const j = index - b.first_row;
     const width = s.selection.port.cols();
     if (j < b.header()) {
-        if (b.kind != .bash or j + 1 != b.header() or b.command_cols == 0) return null;
+        if (b.kind != .bash or j + 1 != b.header()) return null;
+        // Only bounded numeric stats and a badge, not the command itself.
+        var buf: [512]u8 = undefined;
+        var scratch = std.heap.FixedBufferAllocator.init(&buf);
+        const layout = commandLayout(scratch.allocator(), b, width -| 2 * b.inset, s.layout_tick) catch unreachable;
+        if (layout.cols == 0) return null;
         const x = b.inset + 4;
-        return .{ .text = b.cmd, .x = x, .limit = x +| b.command_cols };
+        return .{ .text = b.cmd, .x = x, .limit = x +| layout.cols };
     }
     if (j >= b.header() + b.bodyCount()) return null;
     const row = b.lines() - b.bodyCount() + j - b.header();
-    var content = Selection.Row.fromDoc(&b.doc, row, 0) orelse return null;
+    var content = Selection.Row.fromDoc(&b.doc, row) orelse return null;
     content.x = switch (b.kind) {
         .user, .effects, .interruption => 2,
         .thought => 4,
@@ -963,10 +1023,15 @@ pub fn selectionRow(s: *const View, index: usize) ?Selection.Row {
         .divider => (width -| theme.width(content.text)) / 2,
         else => 0,
     };
+    content.limit = if (b.kind == .bash) width -| b.inset else width;
+    if (content.x >= content.limit) return null;
     return content;
 }
 pub fn mouse(s: *View, m_event: @import("input.zig").Mouse) !bool {
-    switch (s.selection.mouse(s, m_event, s.now(), true)) {
+    const action = s.selection.mouse(s, m_event, s.now(), true);
+    // An event may also enter the dirty suffix before the next frame.
+    if (try s.checkSelection()) return true;
+    switch (action) {
         .none => return false,
         .paint => {},
         .copy => try s.copySelection(s, s.selection.range.?),
@@ -1013,6 +1078,7 @@ fn transcript(s: *View, a: A, win: v.Window, tick: i64, cwd: []const u8, model: 
     const pal = s.palette();
     s.page_size = @max(win.height -| 1, 1);
     var p: Selection.Viewport = .{ .width = win.width, .height = win.height, .total = try s.measure(win.width, tick) };
+    p.reserved = p.overflow(); // freeze the full-width decision across table fallback
     const w = theme.strip(win, 0, p.cols());
     const blocks = s.blocks.items;
     var total: usize = 0;
@@ -1021,11 +1087,14 @@ fn transcript(s: *View, a: A, win: v.Window, tick: i64, cwd: []const u8, model: 
         try b.layout(s, w.width);
         total += b.height();
     }
+    s.layout_tick = tick;
     s.laid_blocks = blocks.len;
     total -|= 1;
     p.total = total;
     const first = s.top(total, w.height);
     p.top = first;
+    if (s.selection.port.cols() != p.cols() and (s.selection.range != null or s.selection.press != null))
+        try s.showFeedback("Selection cancelled: layout changed");
     s.selection.place(p);
     var group_start: usize = 0;
     s.hidden_rows = total -| first -| w.height;
@@ -1214,15 +1283,14 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     const cwd = try s.shortCwd(a);
     const model = try Doc.single(a, s.model);
     const top_rule = try s.composer(a, win, editor);
-    if (win.height >= 2) try s.footer(a, win, tick);
-    if (win.height >= 3) try s.identity(a, win, cwd, model);
     if (top_rule == 0) {
         s.selection = .{};
-        return;
+    } else {
+        try s.transcript(a, win.child(.{ .height = top_rule }), tick, cwd, model);
+        if (s.hidden_rows != 0) try s.scrollHint(a, win, top_rule);
     }
-    const body = win.child(.{ .height = top_rule });
-    try s.transcript(a, body, tick, cwd, model);
-    if (s.hidden_rows != 0) try s.scrollHint(a, win, top_rule);
+    if (win.height >= 2) try s.footer(a, win, tick);
+    if (win.height >= 3) try s.identity(a, win, cwd, model);
 }
 
 test "Bash folds long or archived successes, preserves short output and tails previews and failures" {
@@ -1790,12 +1858,18 @@ test "restored Bash strips one meter line, retaining output and context rejectio
     defer ar.deinit();
     const a = ar.allocator();
     var s: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
-    const output = "before\n[meter printed by Bash]\nafter";
+    const output = "before\n[meter printed by Bash]\nafter\n[meter reading]";
     const receipt = "\n[meter ctx=1/? result=exit:0]";
     const diagnostic = "\n[context edit rejected: InvalidJson]";
     try s.restoreNode(a, .{ .tool_exec = .{ .call_id = "x", .exit_code = 0, .head_tail_output = output ++ receipt ++ diagnostic } });
     try t.expectEqualStrings(output ++ diagnostic, s.visibleBlock(.bash).?.doc.text.items);
+    try s.copyCommand("bash");
+    try t.expectEqualStrings(try proto.clipboard(a, output ++ diagnostic), s.pending.items);
+    s.pending.clearRetainingCapacity();
+    try s.restoreNode(a, .{ .tool_exec = .{ .call_id = "y", .exit_code = 0, .head_tail_output = output ++ receipt } });
     try t.expectEqualStrings(output, try withoutMeter(a, output ++ receipt));
+    try s.copyCommand("bash");
+    try t.expectEqualStrings(try proto.clipboard(a, output), s.pending.items);
 }
 
 test "switching palettes repaints the canvas and cached Markdown without a resize" {
@@ -2169,7 +2243,7 @@ test "selection restores soft wraps and hard breaks, never rails, Markdown marku
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     const prompt = "one   two   three   four   five\n\nnext";
     const body = "http://example.test/a/very/long/path\n│ literal";
-    try ui.banner("Start");
+    try ui.update(.{ .user = "Start" });
     try ui.update(.{ .user = prompt });
     try ui.update(.{ .reasoning = "thinking" });
     ui.toggle(.thought);
@@ -2215,4 +2289,156 @@ test "selection hits either half of a cluster, preserves both OSC 8 cells and sc
     try ui.transcript(a, w, 0, "", "");
     try t.expect(ui.anchor == null and ui.selection.range == null and ui.pending.items.len == 0);
     try t.expectEqualStrings("▕", w.readCell(14, 3).?.char.grapheme);
+}
+
+test "streaming invalidation cancels the entire drag before or after reflow, not static history" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const w = try testWindow(a, 48, 14);
+    for ([_]bool{ false, true }) |paint| {
+        for (0..4) |case| {
+            var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+            try ui.update(.{ .user = "ask" });
+            if (case == 2) {
+                try ui.update(.{ .tool_started = "demo" });
+                try ui.update(.{ .tool_preview = .{ .id = "demo", .text = "one\ntwo\nthree\nfour\nfive", .total = 23 } });
+            } else try ui.update(.{ .text = if (case == 1) "**hello" else "abc def" });
+            try ui.transcript(a, w, 0, "", "");
+            const y: u16 = switch (case) {
+                2 => 4,
+                3 => 0,
+                else => 3,
+            };
+            _ = try ui.mouse(.{ .row = if (case == 0) 0 else y, .col = if (case == 2) 4 else 2, .kind = .press, .button = .left });
+            _ = try ui.mouse(.{ .row = y, .col = switch (case) {
+                0 => 2,
+                3 => 4,
+                else => 6,
+            }, .kind = .drag, .button = .left });
+            try t.expect(ui.selection.range != null);
+            if (case == 2) {
+                try ui.update(.{ .tool_preview = .{ .id = "demo", .text = "one\ntwo\nthree\nfour\nfive\nsix", .total = 27 } });
+            } else try ui.update(.{ .text = if (case == 1) "**" else "g" });
+            if (paint) try ui.transcript(a, w, 0, "", "");
+            _ = try ui.mouse(.{ .row = y, .col = 6, .kind = .release, .button = .left });
+            if (case == 3) {
+                try t.expectEqualStrings(try proto.clipboard(a, "ask"), ui.pending.items);
+            } else {
+                try t.expectEqual(0, ui.pending.items.len);
+                try t.expect(ui.selection.range == null and ui.selection.press == null);
+                try t.expectEqualStrings("Selection cancelled: output changed", ui.feedback.items);
+            }
+        }
+    }
+}
+
+test "wheel then drag is frame independent and can select an unpainted Bash command" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]bool{ false, true }) |paint| {
+        var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+        const w = try testWindow(a, 24, 9);
+        try ui.update(.{ .answer = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj" });
+        try ui.render(a, w, &.{});
+        try t.expectEqual(7, ui.selection.port.top);
+        _ = try ui.mouse(.{ .row = 2, .col = 0, .kind = .press, .button = .left });
+        ui.scroll(-3);
+        if (paint) try ui.render(a, w, &.{});
+        _ = try ui.mouse(.{ .row = 0, .col = 0, .kind = .drag, .button = .left });
+        _ = try ui.mouse(.{ .row = 0, .col = 0, .kind = .release, .button = .left });
+        try t.expectEqual(3, ui.selection.port.top);
+        try t.expectEqualStrings(try proto.clipboard(a, "c\nd\ne\nf\ng\nh\ni"), ui.pending.items);
+    }
+    const w = try testWindow(a, 40, 9);
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    try ui.update(.{ .tool_call = .{ .call_id = "a", .args = .{ .command = "demo" } } });
+    try ui.update(.{ .tool_summary = .{ .id = "a", .output = "data", .code = 0, .failed = false, .bytes = 4, .ms = 1 } });
+    try ui.update(.{ .answer = "a\nb\nc\nd\ne" });
+    try ui.render(a, w, &.{});
+    _ = try ui.mouse(.{ .row = 2, .col = 0, .kind = .press, .button = .left });
+    for (0..10) |_| _ = try ui.mouse(.{ .row = 0, .col = 0, .kind = .drag, .button = .left });
+    _ = try ui.mouse(.{ .row = 0, .col = 0, .kind = .release, .button = .left });
+    const text = "demo\ndata\na\nb\nc\nd";
+    try t.expectEqualStrings(try proto.clipboard(a, text), ui.pending.items);
+    try ui.render(a, w, &.{});
+    try t.expectEqualStrings(text, (try ui.selection.range.?.extract(a, &ui)).items);
+}
+
+test "table selection retains empty slots, logical records, clipped glyphs and skipped span spaces" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    const examples = [_]struct { u16, []const u8, []const u8 }{
+        .{ 40, "|A|B|C|\n|---|---|---|\n|X||Z|\n||Y||\n||||", "A\tB\tC\nX\t\tZ\n\tY\t\n\t\t" },
+        .{ 6, "**abc **   def\nabc   **def**", "abc    def\nabc   def" },
+        .{ 7, "|A|B|\n|---|---|\n|abcd|WXYZ|\n|a b|**cd**|", "A\tB\nabcd\tWXYZ\na b\tcd" },
+    };
+    for (examples) |case| {
+        ui.clearHistory();
+        try ui.update(.{ .answer = case[1] });
+        try ui.transcript(a, try testWindow(a, case[0], 20), 0, "", "");
+        const reverse: Selection.Range = .{ .anchor = .{ .row = ui.selection.port.total - 1, .col = case[0] - 1 }, .focus = .{ .row = 0, .col = 0 } };
+        try t.expectEqualStrings(case[2], (try reverse.extract(a, &ui)).items);
+    }
+    const partial: Selection.Range = .{ .anchor = .{ .row = 4, .col = 2 }, .focus = .{ .row = 4, .col = 4 } };
+    try t.expectEqualStrings("b\tW", (try partial.extract(a, &ui)).items);
+    for (0..3) |ms| {
+        _ = ui.selection.mouse(&ui, .{ .row = 5, .col = 1, .kind = .press, .button = .left }, @intCast(ms), true);
+        _ = ui.selection.mouse(&ui, .{ .row = 5, .col = 1, .kind = .release, .button = .left }, @intCast(ms), true);
+    }
+    try t.expectEqualStrings("abcd\tWXYZ", (try ui.selection.range.?.extract(a, &ui)).items);
+}
+
+test "selection ends at actual last column, skips invisible bodies and uses one table width per frame" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    try ui.update(.{ .user = "abcdef" });
+    try ui.render(a, try testWindow(a, 20, 12), &.{});
+    _ = try ui.mouse(.{ .row = 0, .col = 4, .kind = .press, .button = .left });
+    _ = try ui.mouse(.{ .row = 2, .col = 0, .kind = .drag, .button = .left });
+    _ = try ui.mouse(.{ .row = 2, .col = 0, .kind = .release, .button = .left });
+    try t.expectEqualStrings(try proto.clipboard(a, "cdef"), ui.pending.items);
+    try ui.render(a, try testWindow(a, 2, 12), &.{});
+    try t.expect(ui.selectionRow(0) == null);
+    ui.clearHistory();
+    try ui.update(.{ .answer = "|A|B|\n|---|---|\n|1|2|" });
+    const w = try testWindow(a, 7, 10);
+    for (0..2) |_| {
+        try ui.render(a, w, &.{});
+        const port = ui.selection.port;
+        try t.expectEqual(6, ui.blocks.items[0].doc.width);
+        try t.expectEqual(ui.blocks.items[0].doc.width, port.cols());
+        try t.expectEqual(port.height, port.thumb().?.len);
+        try t.expectEqualStrings("▕", w.readCell(port.cols(), 0).?.char.grapheme);
+    }
+}
+
+test "invalid links keep heading and quote colors; explicit Chinese punctuation stays in the URI" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    const w = try testWindow(a, 70, 10);
+    const url = "https://example.test/docs";
+    try ui.update(.{ .answer = "# [x](unsupported:x)\n> [y](unsupported:y)\n[z](" ++ url ++ "。) " ++ url ++ "。，；：！？）】》」" });
+    try ui.transcript(a, w, 0, "", "");
+    const h = w.readCell(0, 1).?;
+    const q = w.readCell(2, 2).?;
+    try t.expect(h.style.bold and q.style.italic and h.style.ul_style == .off and q.style.ul_style == .off);
+    try t.expectEqual(ui.palette().accent, h.style.fg);
+    try t.expectEqual(ui.palette().subtle, q.style.fg);
+    try t.expectEqualStrings(url ++ "%E3%80%82", w.readCell(0, 3).?.link.uri);
+    try t.expectEqualStrings(url, w.readCell(2, 3).?.link.uri);
+    try t.expectEqual(ui.palette().link, w.readCell(0, 3).?.style.fg);
+    try t.expectEqual(.single, w.readCell(0, 3).?.style.ul_style);
 }

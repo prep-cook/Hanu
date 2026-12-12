@@ -31,23 +31,15 @@ pub const Palette = struct {
     warning: v.Color,
     @"error": v.Color,
 
-    /// Only an omitted foreground inherits text. An explicit .default is intentional.
-    pub fn style(pal: *const Palette, attrs: anytype) v.Style {
-        if (@TypeOf(attrs) == v.Style) return attrs;
-        var result: v.Style = .{ .fg = pal.text };
-        inline for (@typeInfo(@TypeOf(attrs)).@"struct".field_names) |key| @field(result, key) = @field(attrs, key);
-        return result;
-    }
     pub fn canvas(pal: *const Palette, w: v.Window) void {
         w.fill(.{ .style = .{ .fg = pal.text, .bg = .default } });
     }
-    pub fn fill(pal: *const Palette, w: v.Window, y: u16, start: u16, end: u16, glyph: []const u8, st: v.Style) void {
-        const cell_style = pal.style(st);
+    pub fn fill(_: *const Palette, w: v.Window, y: u16, start: u16, end: u16, glyph: []const u8, st: v.Style) void {
         var x = start;
-        while (x < @min(w.width, end)) : (x += 1) w.writeCell(x, y, .{ .char = .{ .grapheme = glyph, .width = 1 }, .style = cell_style });
+        while (x < @min(w.width, end)) : (x += 1) w.writeCell(x, y, .{ .char = .{ .grapheme = glyph, .width = 1 }, .style = st });
     }
     pub fn bar(pal: *const Palette, w: v.Window, y: u16, color: v.Color) void {
-        pal.fill(w, y, 0, w.width, " ", pal.style(.{ .bg = color }));
+        pal.fill(w, y, 0, w.width, " ", .{ .fg = pal.text, .bg = color });
     }
     /// Composite onto the existing cells, including OSC 8 continuation cells.
     pub fn selection(pal: *const Palette, w: v.Window, s: *const Selection, src: anytype) void {
@@ -82,7 +74,6 @@ pub const Palette = struct {
         return pal.writeLinked(w, y, start, s, st, .{});
     }
     pub fn writeLinked(pal: *const Palette, w: v.Window, y: u16, start: u16, s: []const u8, st: v.Style, link: v.Cell.Hyperlink) u16 {
-        const cell_style = pal.style(st);
         var x = start;
         var it = v.unicode.graphemeIterator(s);
         while (it.next()) |g| {
@@ -95,7 +86,7 @@ pub const Palette = struct {
                 pal.fill(w, y, x, x + 1, "…", st);
                 return x + 1;
             }
-            glyphCell(w, x, y, glyph, n, cell_style, link);
+            glyphCell(w, x, y, glyph, n, st, link);
             x += n;
         }
         return x;
@@ -393,13 +384,19 @@ pub fn listNames(io: Io, config_dir: ?[]const u8) !Names {
 test "builtins keep transparent chrome and composer with independent user and tool roles" {
     const t = std.testing;
     try t.expectEqual(21, std.meta.fieldNames(Palette).len);
+    var screen = try v.Screen.init(t.allocator, .{ .cols = 2, .rows = 1, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(t.allocator);
+    const w: v.Window = .{ .screen = &screen, .width = 2, .height = 1, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
     for (std.enums.values(Builtin), [_]u24{ 0x403d52, 0x44415a, 0xb8b1b8, 0x879eb2 }, [_]u24{ 0x393552, 0x4b466a, 0xdfdad9, 0xc2daf0 }) |name, border, selection| {
         const pal = palette(name);
         try t.expectEqual(rgb(border), pal.border);
         try t.expectEqual(rgb(selection), pal.selection_bg);
         try t.expectEqual(v.Color.default, pal.composer_bg);
-        try t.expectEqual(v.Color.default, pal.style(.{ .fg = pal.accent }).bg);
-        try t.expectEqual(pal.text, pal.style(.{ .bg = pal.tool_bg }).fg);
+        pal.bar(w, 0, pal.tool_bg);
+        _ = pal.write(w, 0, 0, "x", .{ .fg = .default });
+        try t.expectEqual(v.Color.default, w.readCell(0, 0).?.style.fg);
+        try t.expectEqual(v.Color.default, w.readCell(0, 0).?.style.bg);
+        try t.expectEqual(pal.text, w.readCell(1, 0).?.style.fg);
         try t.expect(!v.Color.eql(pal.user_bg, pal.tool_bg));
         try t.expect(!v.Color.eql(pal.user_fg, pal.text));
     }

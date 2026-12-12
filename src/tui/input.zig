@@ -98,9 +98,9 @@ pub const Decoder = struct {
     fn step(s: *Decoder, h: anytype, b: []const u8) !usize {
         if (s.discard_mouse) {
             // Retain one byte so an unterminated overlong report still expires.
-            const i = mem.findAny(u8, b, "Mm\x1b") orelse return b.len - 1;
+            const i = mem.findAny(u8, b, "Mm\x1b\x03") orelse return b.len - 1;
             s.discard_mouse = false;
-            if (b[i] != 27) return i + 1;
+            if (b[i] == 'M' or b[i] == 'm') return i + 1;
             if (i != 0) return i;
         }
         if (s.skip != .none) {
@@ -148,7 +148,7 @@ pub const Decoder = struct {
                         if (Mouse.parse(b[3..i], c == 'm')) |mouse| try h.event(.{ .mouse = mouse });
                         return i + 1;
                     },
-                    27 => return i,
+                    27, 3 => return i, // resync at ESC or Ctrl-C, leaving the key for step
                     else => {},
                 };
                 if (b.len == s.buf.len) {
