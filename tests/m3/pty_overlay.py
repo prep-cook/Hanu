@@ -1,5 +1,5 @@
 """Byte oracle: Tab completion, wheel input, bounded archive and resumed OSC cwd."""
-import base64, json, os, pathlib, re, socket, subprocess, sys, termios
+import base64, json, os, pathlib, re, socket, subprocess, sys, termios, threading
 from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, exe, locate, project, setup, tool, users, wait, write_png
@@ -54,7 +54,7 @@ def main():
             key(b'\x0f',b'UNIQUE-REAL-EOF');key(b'\x1b[H','L · End ↓'.encode())
             help_at=len(term.raw);key(b'/help\r',b'/rewind [ID]');term.until(help_at,[b'n/N next/previous'])
             assert b'/theme [main|moon|dawn|mist]' in term.raw[help_at:]
-            key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'(read only)');key(b'q',b'Hanu');assert len(lab.wires)==2
+            key(b'q',b'Hanu');key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'(read only)');key(b'q',b'Hanu');assert len(lab.wires)==2
         # A project may select a theme but cannot supply (or poison) the palette.
         shadow=project/'.hanu/themes';shadow.mkdir();(shadow/'moon.json').write_text('{')
         with Terminal('raw-resumed',['--resume',sd.name,'--theme','moon']) as term:
@@ -109,6 +109,7 @@ def main():
             os.close(slave);os.close(master)
         print('real PTY: Tab opened three modals; bounded 512 KiB, both wheel directions, Home/End, Esc/q resumed OSC 7/2, first frame before idle, semicolon RGB on moon/dawn/mist/main/moon, distinct mist user colors, dawn/mist/user JSON Tab, invalid startup rejected, Kitty opt-in and cleanup; no extra creates',flush=True)
     check_links()
+    check_selection()
 
 def check_links():
     # All PATH entries, environment changes, processes and files are private to namespace.sh.
@@ -167,5 +168,81 @@ for i in range(800):
                 last=frame.rfind(b'\x1b]8;')
                 assert last<0 or frame[last:].startswith(b'\x1b]8;;\x1b\\'),frame[last:last+120]
             print('PTY OSC 8 closed, Ctrl-click:',case,flush=True)
+
+def check_selection():
+    tick, thumb = b'\x1b[?2026l', '▕'.encode()
+    osc = re.compile(rb'\x1b\]52;c;([A-Za-z0-9+/=]*)\x1b\\')
+    prompt = 'select_word more words'
+    output = 'BEGIN ' + '0'*120 + ' END\nLAST\n'
+    command = r"printf 'BEGIN %0120d END\nLAST\n' 0"
+    code = '  final();\n'
+    text = 'Answer\n```txt\nfirst\n```\n```zig\n' + code + '```\nTAIL-ANSWER'
+    release = [threading.Event(), threading.Event()]
+    def reply(b,i,c):
+        if i <= 2: return [complete(str(i),tool('wrap',command) if i==1 else answer(text))],False
+        def stream():
+            yield {'type':'response.output_text.delta','delta':'WAITING'}
+            release[i-3].wait(12)
+            yield complete('discarded',answer('UNWANTED'))
+        return stream(),False
+    def sessions():return set(pathlib.Path('/tmp/data/hanu/sessions').glob('*/*/session.jsonl'))
+    prior=sessions()
+    with Lab('selection',reply) as lab, Terminal('selection') as term:
+        def send(keys, marker=tick):
+            at=len(term.raw);os.write(term.fd,keys);term.until(at,[marker]);return bytes(term.raw[at:])
+        def clips(frame): return [base64.b64decode(b,validate=True).decode() for b in osc.findall(frame)]
+        def copied(keys,expected):
+            frame=send(keys,b'\x1b]52;c;'+base64.b64encode(expected.encode())+b'\x1b\\')
+            assert clips(frame)==[expected],clips(frame)
+        def resize(rows,cols=110):
+            at=len(term.raw);termios.tcsetwinsize(term.fd,(rows,cols));term.until(at,[tick]);return bytes(term.raw[at:])
+        at=term.submit(prompt);term.until(at,[b'TAIL-ANSWER']);term.until(term.raw.index(b'TAIL-ANSWER',at),[tick])
+        assert thumb not in term.raw[at:]
+        journal,=sessions()-prior
+        sd=journal.parent;before=journal.read_bytes()
+        # User rail to Bash lower frame: one command, two hard output lines,
+        # no group title, badges, box drawing, padding or soft-wrap newline.
+        assert not clips(send(b'\x1b[<0;1;1M\x1b[<32;110;8M'))
+        expected=prompt+'\n'+command+'\n'+output.rstrip('\n')
+        frame=send(b'\x1b[<0;110;8m',f'copied {len(expected)} chars'.encode())
+        assert clips(frame)==[expected],clips(frame)
+        click=b'\x1b[<0;5;1M\x1b[<0;5;1m'
+        assert not clips(send(click))
+        copied(click,'select_word');copied(click,prompt)
+        assert not clips(send(b'\x1b[<0;9;1M\x1b[<0;9;1m'))
+        copied(b'/cop\t\r',text);copied(b'/copy c\t\r',code);copied(b'/copy b\t\r',output)
+        send(b'/pager\r',b'Bash log pager');copied(b'y',output)
+        copied(b'\x1b[<0;1;4M\x1b[<32;5;4M\x1b[<0;5;4m','BEGIN');copied(b'y','BEGIN')
+        assert not clips(send(b'/y',b'/y'))
+        send(b'\x1b');send(b'q',b'TAIL-ANSWER')
+        send(b'/context\r',b'(read only)');copied(b'y',(sd/'working/context.jsonl').read_text());send(b'q',b'TAIL-ANSWER')
+        send(b'/help\r',b'Help');copied(b'\x1b[<0;1;3M\x1b[<32;6;3M\x1b[<0;6;3m','/retry');copied(b'y','/retry')
+        assert thumb in resize(9)
+        count=len(clips(term.raw))
+        # Force a full paint for assertions: diffs can omit common letters.
+        send(b'\x1b[<0;110;8M\x1b[<0;110;8m')
+        assert b'y copy selection or loaded text' in resize(9,111)
+        send(b'\x1b[<0;111;8M\x1b[<32;111;3M\x1b[<0;111;3m')
+        assert b'/retry [on|off|status]' in resize(9)
+        send(b'q',b'TAIL-ANSWER')
+        assert thumb in resize(11)
+        # Six transcript rows. The live thumb starts at the bottom. Drag up,
+        # jump down via the bare track. Neither gesture is a copy event.
+        send(b'\x1b[<0;110;6M\x1b[<32;110;1M\x1b[<0;110;1m')
+        assert prompt.encode() in resize(11,111)
+        send(b'\x1b[<0;111;6M\x1b[<0;111;6m')
+        assert b'TAIL-ANSWER' in resize(11)
+        assert thumb not in resize(32) and len(clips(term.raw))==count
+        assert len(lab.wires)==2 and journal.read_bytes()==before
+        send(b'draft',b'draft');send(b'\x03',b'Ask a question')
+        try:
+            for i,cancel in enumerate((b'\x1b',b'\x03')):
+                at=term.submit('HOLD','working');term.until(at,[b'WAITING'])
+                copied(b'\x1b[<0;3;1M\x1b[<32;8;1M\x1b[<0;8;1m','select')
+                send(cancel,term.osc('idle'));release[i].set()
+        finally:
+            for event in release:event.set()
+        assert b'UNWANTED' not in term.raw and len(lab.wires)==4
+        print('PTY selection: exact decoded OSC 52 on release, double/triple, clear, /copy Tab, pager/context/help y, track and thumb, unchanged journal, Ctrl-C and busy Esc passed',flush=True)
 
 if __name__=='__main__':main()

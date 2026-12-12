@@ -6,12 +6,13 @@ const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
 const theme = @import("theme.zig");
 const Doc = @import("render_text.zig");
+const Selection = @import("selection.zig");
 const View = @import("view.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const O = @This();
 const Entry = struct { id: m.NodeId, label: []const u8 };
-const Kind = enum { tree, context, logs, pager };
+const Kind = enum { tree, context, logs, pager, help };
 const Archive = @import("pager.zig");
 const Find = @import("find.zig");
 kind: Kind,
@@ -21,6 +22,7 @@ body: Doc = .{},
 archive: ?Archive = null,
 find: Find = .{},
 height: u16 = 0,
+selection: Selection = .{},
 entries: std.ArrayList(Entry) = .empty,
 // App holds the view mutex for all modal input and painting. Keep ordinals,
 // never pointers into the growing transcript or copies of unselected logs.
@@ -145,16 +147,19 @@ fn entryCount(o: *const O) usize {
 fn backToLogs(o: *const O) bool {
     return o.kind == .pager and (o.from_logs or o.entryCount() > 1);
 }
-// Keep the ledger pinned when it fits. In a short window scroll it with
-// the JSONL, without adding host text to the searchable model document.
+// Pin metadata when it fits. In a short window scroll it with the text
+// without adding host labels to the searchable/copyable body.
 fn scrollHeader(o: *const O) usize {
     const n = o.info.rows.items.len;
-    return if (o.kind == .context and n >= o.height -| 3) n else 0;
+    return if (!o.picker() and n >= o.height -| 3) n else 0;
+}
+fn totalRows(o: *const O) usize {
+    if (o.picker()) return o.entryCount();
+    const trailing = std.mem.endsWith(u8, o.body.text.items, "\n");
+    return o.scrollHeader() + o.body.rows.items.len -| @intFromBool(trailing);
 }
 fn last(o: *const O) usize {
-    if (o.picker()) return o.entryCount() -| 1;
-    const trailing = o.kind == .pager and std.mem.endsWith(u8, o.body.text.items, "\n");
-    return o.scrollHeader() + o.body.rows.items.len -| @intFromBool(trailing) -| o.page;
+    return o.totalRows() -| if (o.picker()) @as(usize, 1) else o.page;
 }
 fn layout(o: *O, width: u16) !void {
     if (o.info.text.items.len != 0) try o.info.layout(o.a, width);
@@ -183,6 +188,7 @@ pub fn scroll(o: *O, by: i64) !void {
         const up = by < 0 and o.top == 0 and arc.offset > 0;
         if (down or up) {
             const width = o.body.width;
+            o.selection = .{};
             const at = try arc.window(o.a, &o.body, &o.info, .{
                 .raw = if (down) arc.end else arc.offset,
                 .seed = if (down) arc.start else null,
@@ -199,12 +205,42 @@ fn seek(o: *O, reverse: bool) !void {
     try o.find.seek(o.a, &o.body, if (o.archive) |*arc| arc else null, &o.info, o.firstByte(), reverse);
     if (o.find.hit) |at| {
         if (o.find.scan != null) return;
+        if (o.archive != null) o.selection = .{};
         try o.layout(width);
         o.top = @min(o.rowAt(at), o.last());
     }
 }
+pub fn selectionRow(o: *const O, index: usize) ?Selection.Row {
+    if (o.picker() or index >= o.totalRows()) return null;
+    const header = o.scrollHeader();
+    if (index < header) return Selection.Row.fromDoc(&o.info, index, 0);
+    return Selection.Row.fromDoc(&o.body, index - header, 0);
+}
+pub fn mouse(o: *O, m_event: @import("input.zig").Mouse) !bool {
+    const ui = o.view orelse return false;
+    const ms = Io.Clock.awake.now(ui.io).toMilliseconds();
+    switch (o.selection.mouse(o, m_event, ms, !o.picker())) {
+        .none => return false,
+        .paint => {},
+        .copy => try ui.copySelection(o, o.selection.range.?),
+        .scroll => {
+            o.find.moved();
+            o.top = o.selection.port.top;
+            if (o.picker()) o.selected = std.math.clamp(o.selected, o.top, o.top + o.page - 1);
+        },
+    }
+    return true;
+}
 pub const Action = union(enum) { none, close, logs, pager, rewind: m.NodeId };
 pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
+    if (!o.picker() and !pasted and o.find.input == null and k.matches('y', .{})) {
+        if (o.view) |ui| {
+            if (o.selection.range) |span| try ui.copySelection(o, span);
+            if (o.selection.range == null) try ui.copy(o.body.text.items);
+        }
+        return .none;
+    }
+    o.selection.clear();
     if (!o.picker() and o.find.input != null) {
         if (o.find.edit(k, pasted)) try o.seek(false);
         return .none;
@@ -234,6 +270,7 @@ pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
             if (o.archive) |*arc| {
                 if (if (end) arc.end < arc.size else arc.offset > 0) {
                     const width = o.body.width;
+                    o.selection = .{};
                     _ = try arc.window(o.a, &o.body, &o.info, .{ .raw = if (end) arc.size else 0 });
                     if (width != 0) try o.layout(width);
                 }
@@ -254,17 +291,22 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     defer theme.wrapLinks(win);
     pal.canvas(win);
     win.hideCursor();
-    if (win.width == 0 or win.height == 0) return;
+    if (win.width == 0 or win.height == 0) {
+        o.selection = .{};
+        return;
+    }
     if (o.picker()) o.selected = @min(o.selected, o.last());
     const title: []const u8 = switch (o.kind) {
         .tree => "Rewind · committed boundary tree",
         .context => "Context · working/context.jsonl (read only)",
         .logs => "Bash calls · logs",
         .pager => "Bash log pager",
+        .help => "Help · Hanu",
     };
     const badge = switch (o.kind) {
         .tree, .logs => try frame.print(" {d}/{d} ", .{ @min(o.selected + 1, o.entryCount()), o.entryCount() }),
         .context => " snapshot ",
+        .help => "",
         .pager => if (o.archive == null) " inline " else " archive ",
     };
     pal.bar(win, 0, pal.overlay_bg);
@@ -272,11 +314,20 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     if (win.width -| end > badge.len + 1) _ = pal.write(win, 0, win.width - 1 - @as(u16, @intCast(badge.len)), badge, .{ .fg = pal.focus, .bg = pal.tool_bg });
     pal.rule(win, 1, pal.border);
     const old_header = o.scrollHeader();
-    const resized = o.height != 0 and o.height != win.height;
+    const old = o.selection.port;
+    const resized = o.height != 0 and (o.height != win.height or old.width != win.width);
     o.height = win.height;
-    try o.layout(win.width);
+    // A loaded document is immutable until an archive seek. Don't re-wrap
+    // an entire window at both widths on every drag or search keystroke.
+    const cols = if (!resized and old.overflow()) old.cols() else win.width;
+    try o.layout(cols);
+    if (cols == win.width and cols >= 4 and o.totalRows() > o.page) try o.layout(cols - 1);
     const header = o.scrollHeader();
     if (resized and header != old_header) o.top = (o.top -| old_header) +| header;
+    const pinned = @min(o.info.rows.items.len - header, win.height -| 4);
+    const height: u16 = @intCast(win.height -| 3 -| pinned);
+    var port: Selection.Viewport = .{ .width = win.width, .y = win.height -| 1 -| height, .height = height, .total = o.totalRows() };
+    const body = theme.strip(win, 0, port.cols());
     const footer = win.height - 1;
     var y: u16 = 2;
     if (!o.picker()) {
@@ -284,8 +335,8 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         o.top = @min(o.top, o.last());
     }
     for (o.info.rows.items[@min(header, o.top)..]) |row| {
-        if (y >= footer) break;
-        o.info.paint(pal, win, y, row, .{ .fg = pal.subtle }, links);
+        if (y >= footer or (o.picker() and y >= port.y)) break;
+        o.info.paint(pal, body, y, row, .{ .fg = pal.subtle }, links);
         y += 1;
     }
     if (o.picker()) {
@@ -294,10 +345,10 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
             if (y >= footer) break;
             const active = i == o.selected;
             if (active) {
-                pal.bar(win, y, pal.selection_bg);
-                _ = pal.write(win, y, 0, "▸", .{ .fg = pal.focus, .bg = pal.selection_bg });
+                pal.bar(body, y, pal.selection_bg);
+                _ = pal.write(body, y, 0, "▸", .{ .fg = pal.focus, .bg = pal.selection_bg });
             }
-            const row = theme.strip(win, 2, win.width);
+            const row = theme.strip(body, 2, body.width);
             const style: v.Style = .{ .fg = if (active) pal.text else pal.subtle, .bg = if (active) pal.selection_bg else .default };
             if (o.kind == .logs) {
                 try o.view.?.logRow(frame, row, y, i, style);
@@ -307,21 +358,24 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     } else {
         for (o.body.rows.items[o.top -| header..]) |row| {
             if (y >= footer) break;
-            o.body.paint(pal, win, y, row, .{ .fg = pal.text }, links);
-            o.find.highlight(win, pal, y, o.body.text.items, row);
+            o.body.paint(pal, body, y, row, .{ .fg = pal.text }, links);
+            o.find.highlight(body, pal, y, o.body.text.items, row);
             y += 1;
         }
     }
-    const hint = if (o.view != null and o.view.?.link_hint.items.len != 0)
-        o.view.?.link_hint.items
+    port.top = o.top;
+    o.selection.place(port);
+    pal.selection(win, &o.selection, o);
+    const hint = if (o.view != null and o.view.?.feedback.items.len != 0)
+        o.view.?.feedback.items
     else if (o.picker())
         " ↑/↓ · PgUp/PgDn · Enter selects · Esc/q closes"
     else if (try o.find.hint(frame)) |msg|
         msg
     else if (o.backToLogs())
-        " b calls · / find · n/N next/prev · PgUp/PgDn · Home/End · wheel · Esc/q closes"
+        " b calls · y copy · / find · n/N next/prev · PgUp/PgDn · Home/End · wheel · Esc/q closes"
     else
-        " / find · n/N next/prev · PgUp/PgDn · Home/End · wheel · Esc/q closes";
+        " y copy · / find · n/N next/prev · PgUp/PgDn · Home/End · wheel · Esc/q closes";
     _ = pal.write(win, footer, 0, try Doc.single(frame, hint), .{ .fg = pal.subtle });
 }
 
@@ -765,4 +819,46 @@ test "context height changes preserve the first body row across pinned and scrol
     _ = try o.key(.{ .codepoint = v.Key.home }, false);
     try o.render(a, short, pal);
     try t.expectEqualStrings("h", short.readCell(0, 2).?.char.grapheme);
+}
+
+test "all overlays reserve exactly one column on overflow, pickers drag without selecting text" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var screen = try v.Screen.init(a, .{ .cols = 18, .rows = 12, .x_pixel = 0, .y_pixel = 0 });
+    const tall: v.Window = .{ .screen = &screen, .width = 18, .height = 12, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const win = tall.child(.{ .height = 7 });
+    const pal = theme.palette(.main);
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    for (std.enums.values(Kind)) |kind| {
+        var o: O = .{ .a = a, .kind = kind, .view = &ui };
+        if (o.picker()) {
+            for (0..8) |i| {
+                const id = try a.print("test-{d}", .{i});
+                if (kind == .tree) try o.entries.append(a, .{ .id = .root, .label = id }) else try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+            }
+        } else try o.body.replace(a, "0\n1\n2\n3\n4\n5\n6\n7\n");
+        try o.render(a, win, pal);
+        try t.expectEqualStrings("▕", win.readCell(17, 2).?.char.grapheme);
+        try t.expectEqual(pal.muted, win.readCell(17, 3).?.style.fg);
+        try t.expect(try o.mouse(.{ .col = 17, .row = 3, .kind = .press, .button = .left }));
+        try t.expect(try o.mouse(.{ .col = 16, .row = 5, .kind = .drag, .button = .left }));
+        try o.render(a, win, pal);
+        try t.expectEqual(4, o.top);
+        try t.expectEqual(pal.subtle, win.readCell(17, 5).?.style.fg);
+        try t.expect(try o.mouse(.{ .col = 16, .row = 5, .kind = .release, .button = .left }));
+        if (o.picker()) {
+            try t.expectEqual(4, o.selected);
+            _ = try o.mouse(.{ .col = 1, .row = 3, .kind = .press, .button = .left });
+            _ = try o.mouse(.{ .col = 4, .row = 4, .kind = .drag, .button = .left });
+            _ = try o.mouse(.{ .col = 4, .row = 4, .kind = .release, .button = .left });
+            _ = try o.key(.{ .codepoint = v.Key.down }, false);
+            try t.expectEqual(5, o.selected);
+        } else try t.expectEqual(17, o.body.width);
+        try t.expect(o.selection.range == null and ui.pending.items.len == 0);
+        try o.render(a, tall, pal);
+        try t.expectEqual(18, o.selection.port.cols());
+        if (!o.picker()) try t.expectEqual(18, o.body.width);
+    }
 }

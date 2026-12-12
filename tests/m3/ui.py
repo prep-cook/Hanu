@@ -55,6 +55,7 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             assert not lab.wires and journal.read_bytes()==before
             send('/help');helptext=find('Alt+Backspace');assert '/rewind [ID]' in helptext and '/pager' in helptext and '/segment' in helptext and '/logs' in helptext
             assert all(key in helptext for key in ['Up/Down','history','Ctrl+A/E','Ctrl+U/K','Ctrl+W','Alt+B/F'])
+            keys('q');find('Ask a question…')
             send('BASECARD');status('done');m1,c1,h1=lab.snapshot(sd,'base');assert m1['cwd']==str(project/'known') and m1['context_edits']==1 and m1['usage']['turn']==2
             log=next((sd/'artifacts').glob('*.log'));assert log.stat().st_size>49152
             keys('ctrl+p');assert 'artifacts/' in find('PAGER-BEGIN');keys('end');find('PAGER-END');keys('home');find('PAGER-BEGIN')

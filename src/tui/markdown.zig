@@ -36,6 +36,7 @@ pub const Part = struct {
     style: Style = .{},
     link: ?[]const u8 = null,
     repeat: u16 = 0,
+    content: bool = false, // only inline spans, never generated rails, fills or frames
     card: ?*media.Card = null,
 
     pub fn paint(p: Part, pal: *const t.Palette, w: v.Window, y: u16, g: ?*media.Graphics, links: ?Doc.Links) void {
@@ -84,7 +85,7 @@ const Span = struct {
     link: ?[]const u8 = null,
 
     fn part(span: Span, x: u16, text: []const u8) Part {
-        return .{ .x = x, .text = text, .style = span.style, .link = span.link };
+        return .{ .x = x, .text = text, .style = span.style, .link = span.link, .content = true };
     }
     fn suffix(span: Span, at: usize) Span {
         var tail = span;
@@ -175,6 +176,7 @@ const Inline = struct {
 const Flow = struct {
     tokens: Inline,
     pending: ?Span = null,
+    gap_start: ?usize = null,
     fn rest(f: *const Flow) []const u8 {
         if (f.pending orelse f.tokens.prose) |span| return span.text;
         return f.tokens.rest;
@@ -195,6 +197,7 @@ const Flow = struct {
     }
     fn take(f: *Flow, l: *Layout, start: u16, width: u16) !u16 {
         const row = &l.doc.rows.items[l.doc.rows.items.len - 1];
+        f.gap_start = null;
         var gap: ?Break = null;
         var spaced = true;
         var used: u16 = 0;
@@ -221,6 +224,7 @@ const Flow = struct {
                         l.doc.parts.shrinkRetainingCapacity(row.first + row.count);
                         if (br.prefix.text.len != 0) try l.add(br.prefix);
                         f.* = br.next;
+                        f.gap_start = @intFromPtr(f.pending.?.text.ptr) - @intFromPtr(l.doc.text.items.ptr);
                         f.skipSpaces();
                         return br.used;
                     }
@@ -265,6 +269,9 @@ fn wrap(l: *Layout, start: usize, end: usize, text: []const u8, line: Line) !voi
         const next = flow.rest();
         if (next.len == 0) break;
         off = @intFromPtr(next.ptr) - @intFromPtr(l.doc.text.items.ptr);
+        // Like raw rows, leave the wrap separator between end and the next
+        // start. The visible spans themselves need not be contiguous in source.
+        l.doc.rows.items[l.doc.rows.items.len - 1].end = flow.gap_start orelse off;
     }
 }
 fn paragraph(l: *Layout, start: usize, end: usize, s: []const u8, line: Line) !void {
@@ -327,7 +334,44 @@ fn ordinary(l: *Layout, start: usize, end: usize, s: []const u8) !void {
     try l.paragraph(start, end, s, .{});
 }
 
-const Fence = struct { mark: u8, count: usize, diff: bool };
+const Fence = struct {
+    mark: u8,
+    count: usize,
+    lang: []const u8,
+
+    fn parse(trim: []const u8) ?Fence {
+        if (trim.len < 3 or (trim[0] != '`' and trim[0] != '~')) return null;
+        var count: usize = 1;
+        while (count < trim.len and trim[count] == trim[0]) count += 1;
+        if (count < 3) return null;
+        return .{ .mark = trim[0], .count = count, .lang = mem.sliceTo(mem.trimStart(u8, trim[count..], " "), ' ') };
+    }
+    fn closes(open: Fence, trim: []const u8) bool {
+        return trim.len >= open.count and mem.trimStart(u8, trim, &.{open.mark}).len == 0;
+    }
+};
+
+/// Borrow the literal body of the last complete fence, including its final LF.
+pub fn lastCode(text: []const u8) ?[]const u8 {
+    var body: ?[]const u8 = null;
+    var inside: ?Fence = null;
+    var from: usize = 0;
+    var lines = mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const trim = mem.trim(u8, line, " ");
+        const at = @intFromPtr(line.ptr) - @intFromPtr(text.ptr);
+        if (inside) |f| {
+            if (f.closes(trim)) {
+                body = text[from..at];
+                inside = null;
+            }
+        } else if (Fence.parse(trim)) |f| {
+            inside = f;
+            from = at + line.len + 1;
+        }
+    }
+    return body;
+}
 fn fence(l: *Layout, start: usize, end: usize, lang: ?[]const u8) !void {
     try l.begin(start, end);
     try l.put(0, if (lang != null) "╭" else "╰", border_style);
@@ -346,6 +390,7 @@ pub fn layout(d: *Doc, a: A, width: u16) !void {
     const s = d.text.items;
     if (d.preview) return l.picture(0, s.len, "", s);
     var inside: ?Fence = null;
+    var diff = false;
     var hunk = false;
     var pos: usize = 0;
     while (pos <= s.len) {
@@ -354,20 +399,18 @@ pub fn layout(d: *Doc, a: A, width: u16) !void {
         const start = pos;
         pos = end + 1;
         const trim = mem.trim(u8, line, " ");
-        var count: usize = 0;
-        while (count < trim.len and trim[count] == trim[0]) count += 1;
         if (inside) |f| {
-            if (count >= f.count and count == trim.len and trim[0] == f.mark) {
+            if (f.closes(trim)) {
                 inside = null;
                 try l.fence(start, end, null);
-            } else try l.wrap(start, end, line, codeLine(line, f.diff));
+            } else try l.wrap(start, end, line, codeLine(line, diff));
             continue;
         }
-        if (count >= 3 and (trim[0] == '`' or trim[0] == '~')) {
-            const lang = mem.sliceTo(mem.trimStart(u8, trim[count..], " "), ' ');
+        if (Fence.parse(trim)) |f| {
             hunk = false;
-            inside = .{ .mark = trim[0], .count = count, .diff = std.ascii.eqlIgnoreCase(lang, "diff") or std.ascii.eqlIgnoreCase(lang, "patch") };
-            try l.fence(start, end, lang);
+            inside = f;
+            diff = std.ascii.eqlIgnoreCase(f.lang, "diff") or std.ascii.eqlIgnoreCase(f.lang, "patch");
+            try l.fence(start, end, f.lang);
             continue;
         }
         hunk = mem.startsWith(u8, line, "@@") or mem.startsWith(u8, line, "--- ") or mem.startsWith(u8, line, "+++ ") or

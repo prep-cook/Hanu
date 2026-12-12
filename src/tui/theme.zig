@@ -1,6 +1,7 @@
 //! A theme is a value: neither the display list nor the active palette borrows JSON.
 const std = @import("std");
 const v = @import("vaxis");
+const Selection = @import("selection.zig");
 const Io = std.Io;
 const mem = std.mem;
 const A = mem.Allocator;
@@ -47,6 +48,31 @@ pub const Palette = struct {
     }
     pub fn bar(pal: *const Palette, w: v.Window, y: u16, color: v.Color) void {
         pal.fill(w, y, 0, w.width, " ", pal.style(.{ .bg = color }));
+    }
+    /// Composite onto the existing cells, including OSC 8 continuation cells.
+    pub fn selection(pal: *const Palette, w: v.Window, s: *const Selection, src: anytype) void {
+        const p = s.port;
+        if (p.thumb()) |bar_pos| {
+            for (bar_pos.y..bar_pos.y + bar_pos.len) |y|
+                _ = pal.write(w, @intCast(y), p.cols(), "▕", .{ .fg = if (s.grab != null) pal.subtle else pal.muted });
+        }
+        const span = (s.range orelse return).ordered();
+        const start = @max(p.top, span.anchor.row);
+        const end = @min(p.top + p.height, span.focus.row + 1, p.total);
+        if (start >= end) return;
+        for (start..end) |i| {
+            const row = src.selectionRow(i) orelse continue;
+            const y: u16 = @intCast(p.y + i - p.top);
+            var it = row.glyphs();
+            while (it.next()) |g| {
+                if (!span.includes(i, g) or g.first >= p.cols()) continue;
+                for (g.first..@min(p.cols(), g.last + 1)) |x| {
+                    var cell = w.readCell(@intCast(x), y).?;
+                    cell.style.bg = pal.selection_bg;
+                    w.writeCell(@intCast(x), y, cell);
+                }
+            }
+        }
     }
     pub fn rule(pal: *const Palette, w: v.Window, y: u16, color: v.Color) void {
         pal.fill(w, y, 0, w.width, "─", .{ .fg = color });

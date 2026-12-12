@@ -267,12 +267,19 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 | `Left/Right`、`Backspace/Delete` | 按字素簇移动或删除，不拆开组合字符和 ZWJ 表情 |
 | `Ctrl+O` / `Ctrl+T`；`Ctrl+P` 或 `/pager` | 折展 Bash / Thinking 卡；打开当前 Bash 的全屏 Pager。大归档一次只读 `512 KiB`，显示字节区间；初始及 `Home` 显示文件头，`End` 切到文件尾并显示真实末行 |
 | `PgUp/PgDn`、`Home/End`、滚轮 | 滚动；有草稿时 `Home/End` 移至编辑器当前行首/行尾，空输入时移至历史首尾。在浮层中只作用于浮层。`Esc` / `q` 关闭浮层，不中断后台轮次 |
+| 左键拖选、双击、三击 | 对话及 Pager、Context、Help 正文中分别选择文本、词、逻辑行，松手即复制；单击清选区。拖到首末行时每次拖动事件滚一行，不启空闲计时器 |
+| 右侧细滑块 | 对话及所有浮层仅溢出时让出最右一列。左键点轨道跳转，拖滑块滚动；主视图拖到底恢复跟随输出，不触发复制 |
+| `/copy`、`/copy code`、`/copy bash` | 复制最近非空助手回答、该回答中最后一个完整围栏的代码正文（保留末尾换行）、最近 Bash 卡的输出（不含模型计量尾行）。支持 Tab 补全，不发模型请求，不写会话 |
+| 浮层 `y` | Pager、Context、Help 中复制选区；无选区时复制当前装载的正文（归档仅当前窗口）。`/` 搜索输入时 `y` 仍是普通字符 |
+| 主视图 `Esc`、`Ctrl+C` | 忙时均取消本轮。空闲时 `Esc` 清选区；`Ctrl+C` 清草稿，空草稿时 1.5 秒内双按退出，不用于复制 |
 | `Ctrl+左键`（Ctrl+Click） | 打开对话或浮层中的链接。桌面直接调用 `open`（macOS）或 `xdg-open`（Linux），不经过 Shell。SSH、Linux 无图形环境或找不到打开程序时改用 OSC 52 请求终端复制链接，Footer 提示结果 |
 | `/rewind` 或 `/rewind ID`；`/branch NAME [ID]` | 打开已提交边界选择器（Enter 选择），或直接换头；创建/切换会话分支。ID 可为 `root`，不操作 Git |
 | `/segment`、`/clear`、`/cancel` | 保持 head 并重置段；回到根；取消当前轮。都不撤销工作区文件 |
 | `/theme [name]` | 指定或重载主题。省略参数按 `main` → `moon` → `dawn` → `mist` → 按名称排序的用户主题循环。Tab 补全使用同一列表（去重，最多 64 项）；只在本地重绘，不入队、不写会话或配置 |
 | `/context`、`/skill NAME`、`/help` | 查看已提交投影；请求模型使用已索引的 Skill；查看交互帮助 |
 | `/retry [on\|off\|status]` | 切换或查询当前自动重试策略 |
+
+选区锚定折行后的虚拟行，沿用正文布局，按完整字素簇高亮和抽取；去掉卡片框线与填充，拼回软折行及折行处的空白，保留硬换行。复制经 OSC 52 请求终端写入剪贴板，原文上限 `1 MiB`，超限不发送。Footer 反馈发送结果，实际写入取决于终端授权。
 
 `/rewind ID`、`/branch NAME [ID]`、`/segment`、`/clear`、`/cancel`、`/retry` 也可作为 headless `-p` 的本地控制。没有 ID 的 `/rewind` 选择器和其他浮层属于 TUI。
 
@@ -338,7 +345,7 @@ src/
 ├── config/{config,skills}.zig                                      # L3：配置与 Skills
 ├── term_proto/root.zig                                             # L3：OSC 编码
 ├── headless/root.zig                                               # L3：纯文本 / JSONL
-└── tui/{app,input,render_text,view,overlays}.zig                    # L3：交互前端
+└── tui/{app,input,render_text,view,overlays,selection}.zig          # L3：交互前端
 ```
 
 ### 7.2 已验收里程碑（M0 → M3）

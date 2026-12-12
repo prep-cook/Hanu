@@ -181,9 +181,10 @@ fn complete(s: *App) !void {
     const prefix = s.editor.bytes.items;
     if (!std.mem.startsWith(u8, prefix, "/")) return;
     const commands = [_][]const u8{
-        "/retry status", "/retry on", "/retry off", "/clear",       "/help",  "/skill ",
-        "/rewind",       "/branch ",  "/context",   "/segment",     "/pager", "/image ",
-        "/theme",        "/theme ",   "/logs",      "/ack-effects",
+        "/retry status", "/retry on",  "/retry off", "/clear",       "/help",  "/skill ",
+        "/rewind",       "/branch ",   "/context",   "/segment",     "/pager", "/image ",
+        "/theme",        "/theme ",    "/logs",      "/ack-effects", "/copy",  "/copy ",
+        "/copy code",    "/copy bash",
     };
     for (commands) |name| if (std.mem.startsWith(u8, name, prefix) and name.len > prefix.len) {
         try s.editor.set(s.a, name);
@@ -217,14 +218,18 @@ fn skillPrompt(a: A, skills: []const []const u8, line: []const u8) !?[]const u8 
     return null;
 }
 const theme_usage = "/theme [main|moon|dawn|mist] or /theme NAME (Tab)";
-fn themeArg(line: []const u8) ?[]const u8 {
-    const rest = std.mem.cutPrefix(u8, line, "/theme") orelse return null;
+fn localArg(line: []const u8, name: []const u8) ?[]const u8 {
+    const rest = std.mem.cutPrefix(u8, line, name) orelse return null;
     if (rest.len > 0 and !std.ascii.isWhitespace(rest[0])) return null;
     return std.mem.trim(u8, rest, " ");
 }
 fn submit(s: *App) !void {
     const line = s.editor.bytes.items;
-    if (themeArg(line)) |arg| {
+    if (localArg(line, "/copy")) |arg| {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        try s.view.copyCommand(arg);
+    } else if (localArg(line, "/theme")) |arg| {
         // Only the TTY owner switches themes. Do file I/O outside the view lock,
         // including for the current name so that resubmitting reloads it.
         const names = if (arg.len == 0) theme.listNames(s.io, s.config_dir) catch return s.note("Cannot list themes") else null;
@@ -241,7 +246,9 @@ fn submit(s: *App) !void {
     } else if (std.mem.eql(u8, line, "/help")) {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        try s.view.banner("/retry [on|off|status] · /clear · /skill NAME (Tab) · " ++ theme_usage ++ " · /help\n" ++
+        var help: Overlay = .{ .a = s.a, .kind = .help, .view = &s.view };
+        errdefer help.deinit();
+        try help.body.replace(s.a, "/retry [on|off|status] · /clear · /skill NAME (Tab) · " ++ theme_usage ++ " · /help\n" ++
             "/rewind [ID] · /branch NAME [ID] · /context · /segment · /image PATH\n" ++
             "/rewind, /branch and /clear: " ++ m.feedback.workspace ++ "\n" ++
             "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
@@ -249,7 +256,11 @@ fn submit(s: *App) !void {
             "PgUp/PgDn, wheel, Home/End · Ctrl+O Bash · Ctrl+T Thinking · Alt/Shift+Enter newline\n" ++
             "Up/Down lines or history at edges · Ctrl+A/E line start/end · Ctrl+U/K erase to start/end\n" ++
             "Ctrl/Alt+Left/Right or Alt+B/F move by word · Ctrl+W or Alt+Backspace erase word\n" ++
-            "Pager and context: / find (smart case) · Enter search · n/N next/previous · Esc cancel");
+            "/copy [code|bash] · drag to copy · double click word · triple click line · Ctrl+click link\n" ++
+            "Pager, context and help: / find (smart case) · Enter search · n/N next/previous · Esc cancel\n" ++
+            "y copy selection or loaded text · Esc/q close");
+        s.closeOverlay();
+        s.overlay = help;
     } else if (std.mem.eql(u8, line, "/image") or std.mem.startsWith(u8, line, "/image ")) {
         const path = std.mem.trim(u8, line[6..], " ");
         if (path.len == 0 or std.mem.findScalar(u8, path, '\n') != null) return s.note("Usage: /image PATH (local file)");
@@ -304,7 +315,7 @@ const LinkResult = enum { remote, unavailable, opened };
 fn linkResult(s: *App, uri: []const u8, result: LinkResult) !void {
     s.view.mutex.lockUncancelable(s.io);
     defer s.view.mutex.unlock(s.io);
-    const hint = &s.view.link_hint;
+    const hint = &s.view.feedback;
     hint.clearRetainingCapacity();
     if (result == .opened) return hint.print(s.a, "opened {s}", .{uri});
     const record = try proto.clipboard(s.a, uri);
@@ -362,7 +373,27 @@ fn launch(s: *App, uri: []const u8) void {
 }
 fn mouseEvent(s: *App, mouse: input.Mouse) !void {
     switch (mouse.kind) {
-        .release, .drag => return,
+        .release, .drag, .press => {
+            if (mouse.button != .left) return;
+            {
+                try s.view.mutex.lock(s.io);
+                defer s.view.mutex.unlock(s.io);
+                if (mouse.kind == .press and s.view.feedback.items.len > 0) {
+                    s.view.feedback.clearRetainingCapacity();
+                    s.repaint = true;
+                }
+                const changed = if (s.overlay) |*o| try o.mouse(mouse) else try s.view.mouse(mouse);
+                if (changed) s.repaint = true;
+            }
+            if (!mouse.ctrl or mouse.kind != .press) return;
+            const uri = if (s.terminal.window().readCell(mouse.col, mouse.row)) |cell| cell.link.uri else return;
+            if (!proto.isUrl(uri)) return;
+            if (copyOnly(s.engine.base)) {
+                try s.linkResult(uri, .remote);
+            } else {
+                s.openers.concurrent(s.io, launch, .{ s, uri }) catch try s.linkResult(uri, .unavailable);
+            }
+        },
         .wheel_up, .wheel_down => {
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
@@ -374,21 +405,11 @@ fn mouseEvent(s: *App, mouse: input.Mouse) !void {
                 };
             } else s.view.scroll(by);
         },
-        .move, .press => {
-            if (mouse.kind == .press and !(mouse.ctrl and mouse.button == .left)) return;
+        .move => {
             const uri = if (s.terminal.window().readCell(mouse.col, mouse.row)) |cell| cell.link.uri else "";
-            if (mouse.kind == .move) {
-                const shape: v.Mouse.Shape = if (uri.len != 0) .pointer else .default;
-                if (s.terminal.screen.mouse_shape == shape) return;
-                s.terminal.setMouseShape(shape);
-            } else {
-                if (!proto.isUrl(uri)) return;
-                if (copyOnly(s.engine.base)) {
-                    try s.linkResult(uri, .remote);
-                } else {
-                    s.openers.concurrent(s.io, launch, .{ s, uri }) catch try s.linkResult(uri, .unavailable);
-                }
-            }
+            const shape: v.Mouse.Shape = if (uri.len != 0) .pointer else .default;
+            if (s.terminal.screen.mouse_shape == shape) return;
+            s.terminal.setMouseShape(shape);
         },
     }
     s.repaint = true;
@@ -417,7 +438,8 @@ pub fn event(s: *App, e: input.Event) !void {
             const modal: ?Overlay.Action = blk: {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
-                s.view.link_hint.clearRetainingCapacity();
+                s.view.feedback.clearRetainingCapacity();
+                s.view.selection.clear();
                 // Dismiss transient hints with the next input, without an idle timer.
                 if (s.view.status != .@"error" and s.view.status != .blocked) s.view.hint.clearRetainingCapacity();
                 const o = if (s.overlay) |*o| o else {
@@ -510,7 +532,7 @@ fn loop(s: *App, initial: ?[]const u8) !void {
     defer frame.deinit();
     var first = initial;
     if (initial) |line| {
-        if (themeArg(line) != null) {
+        if (localArg(line, "/theme") != null or localArg(line, "/copy") != null) {
             try s.editor.set(s.a, line);
             try s.submit();
             first = null;
@@ -780,7 +802,8 @@ test "submit keeps draft bytes and cursor on rejection, clears only after accept
     try s.decoder.feed(&s, "\r");
     try t.expectEqual(@as(usize, 0), s.editor.bytes.items.len);
     try t.expectEqual(@as(usize, 0), s.editor.cursor);
-    try s.decoder.feed(&s, "\x1b[A");
+    try t.expectEqual(.help, s.overlay.?.kind);
+    try s.decoder.feed(&s, "q\x1b[A");
     try t.expectEqualStrings("/help", s.editor.bytes.items);
 }
 
@@ -1107,7 +1130,7 @@ test "Ctrl-click reads stable painted links across view, overlay, frame reset an
     const record = try proto.clipboard(a, file);
     defer a.free(record);
     try t.expectEqualStrings(record, app.view.pending.items);
-    try t.expectEqualStrings("copied link (remote/no display)", app.view.link_hint.items);
+    try t.expectEqualStrings("copied link (remote/no display)", app.view.feedback.items);
     app.view.pending.clearRetainingCapacity();
     app.overlay = .{ .kind = .pager, .a = a, .view = &app.view };
     const url = "https://example.test";
@@ -1134,4 +1157,101 @@ test "Ctrl-click reads stable painted links across view, overlay, frame reset an
     try app.view.render(frame.allocator(), w, &.{});
     try vx.render(&out.writer);
     try t.expectEqualStrings("", w.readCell(19, 10).?.link.uri);
+}
+
+test "SGR drag sends one OSC 52 only on release; plain click clears, Ctrl-C and Esc retain editor policy" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.stop();
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var screen = try v.Screen.init(a, .{ .cols = 12, .rows = 10, .x_pixel = 0, .y_pixel = 0 });
+    const win: v.Window = .{ .screen = &screen, .width = 12, .height = 10, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    try s.view.update(.{ .user = "abc界xyz" });
+    try s.view.render(a, win, &s.editor);
+    const drag = "\x1b[<0;6;1M\x1b[<32;4;1M";
+    const release = "\x1b[<0;4;1m";
+    try s.decoder.feed(&s, drag);
+    try t.expect(s.view.pending.items.len == 0 and s.view.selection.range != null);
+    try s.decoder.feed(&s, release ++ release);
+    try t.expectEqualStrings(try proto.clipboard(a, "bc界"), s.view.pending.items);
+    try t.expectEqualStrings("copied 3 chars", s.view.feedback.items);
+    s.view.pending.clearRetainingCapacity();
+    try s.decoder.feed(&s, "\x1b[<0;3;1M\x1b[<0;3;1m");
+    try t.expect(s.view.pending.items.len == 0 and s.view.selection.range == null);
+    try s.decoder.feed(&s, "draft" ++ drag ++ "\x03" ++ release);
+    try t.expect(s.view.pending.items.len == 0 and s.editor.bytes.items.len == 0 and !s.quitting);
+    try s.decoder.feed(&s, drag ++ "\x1b");
+    try s.decoder.expire(&s);
+    try t.expect(!s.quitting and s.view.selection.range == null);
+    try s.decoder.feed(&s, drag ++ "\x03");
+    try t.expect(!s.quitting and s.view.pending.items.len == 0);
+    try s.decoder.feed(&s, "\x03");
+    try t.expect(s.quitting);
+}
+
+test "local copy command completes, chooses last complete fence or Bash without meter, rejects oversize and misses" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.stop();
+    try s.decoder.feed(&s, "/cop\t");
+    try t.expectEqualStrings("/copy", s.editor.bytes.items);
+    try s.decoder.feed(&s, "\r");
+    try t.expectEqualStrings("No assistant answer to copy", s.view.feedback.items);
+    try s.decoder.feed(&s, "/copy bad\r");
+    try t.expectEqualStrings("Usage: /copy [code|bash]", s.view.feedback.items);
+    try s.decoder.feed(&s, "/copy bash\r");
+    try t.expectEqualStrings("No Bash output to copy", s.view.feedback.items);
+    try t.expectEqual(0, s.view.pending.items.len);
+    const answer = "```\nignored\n```\n~~~~lang\n  code\n~~~\n~~~~\n```open";
+    try s.view.update(.{ .answer = answer });
+    try s.view.update(.{ .answer = " " });
+    try s.view.update(.{ .tool_summary = .{ .id = "a", .output = "hello\n[meter last_in=123]", .code = 0, .failed = false, .bytes = 5, .ms = 1 } });
+    for ([_][]const u8{ "/copy\r", "/copy c\t\r", "/copy b\t\r" }, [_][]const u8{ answer, "  code\n~~~\n", "hello" }) |keys, text| {
+        try s.decoder.feed(&s, keys);
+        const record = try proto.clipboard(t.allocator, text);
+        defer t.allocator.free(record);
+        try t.expectEqualStrings(record, s.view.pending.items);
+        s.view.pending.clearRetainingCapacity();
+    }
+    try s.view.update(.{ .answer = "no fence here" });
+    try s.decoder.feed(&s, "/copy code\r");
+    try t.expectEqualStrings("No fenced code in last answer", s.view.feedback.items);
+    const huge = try s.a.alloc(u8, 1024 * 1024 + 1);
+    defer s.a.free(huge);
+    @memset(huge, 'x');
+    try s.view.copy(huge);
+    try t.expect(std.mem.find(u8, s.view.feedback.items, "1 MiB") != null);
+    try t.expect(s.worker == null and s.view.pending.items.len == 0);
+}
+
+test "overlay y copies selection or loaded body, never steals a search or paste" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.stop();
+    inline for (.{ .context, .help, .pager }) |kind| {
+        s.overlay = .{ .kind = kind, .a = s.a, .view = &s.view };
+        const o = &s.overlay.?;
+        const text = "abc xyz\ntail\n";
+        try o.body.replace(s.a, text);
+        try o.body.layout(s.a, 4);
+        o.selection.range = .{ .anchor = .{ .row = 1, .col = 0 }, .focus = .{ .row = 1, .col = 2 } };
+        for ([_][]const u8{ "xyz", text }) |expected| {
+            try s.decoder.feed(&s, "y");
+            const record = try proto.clipboard(t.allocator, expected);
+            defer t.allocator.free(record);
+            try t.expectEqualStrings(record, s.view.pending.items);
+            s.view.pending.clearRetainingCapacity();
+            o.selection.clear();
+        }
+        try s.decoder.feed(&s, "\x1b[200~y\x1b[201~/y");
+        try t.expectEqual(1, o.find.input.?.len);
+        try t.expectEqual('y', o.find.input.?.buf[0]);
+        try t.expectEqual(0, s.view.pending.items.len);
+        s.closeOverlay();
+    }
 }
