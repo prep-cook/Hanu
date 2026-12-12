@@ -5,7 +5,8 @@ const v = @import("vaxis");
 const A = std.mem.Allocator;
 const Doc = @This();
 const Run = struct { at: usize, style: v.Style };
-pub const Row = struct { start: usize, end: usize, logical: usize, fenced: bool };
+const Context = enum { plain, code, diff, hunk };
+pub const Row = struct { start: usize, end: usize, logical: usize, context: Context };
 const State = enum { normal, esc, esc_intermediate, csi, osc, string, osc_esc, string_esc };
 text: std.ArrayList(u8) = .empty,
 runs: std.ArrayList(Run) = .empty,
@@ -201,18 +202,32 @@ pub fn replace(d: *Doc, a: A, bytes: []const u8) !void {
 fn fence(s: []const u8) bool {
     return std.mem.startsWith(u8, s, "```") or std.mem.startsWith(u8, s, "~~~");
 }
+fn diffHeader(line: []const u8) bool {
+    return std.mem.startsWith(u8, line, "@@") or std.mem.startsWith(u8, line, "--- ") or std.mem.startsWith(u8, line, "+++ ");
+}
+fn nextContext(context: Context, line: []const u8) Context {
+    if (fence(line)) {
+        if (context == .code or context == .diff) return .plain;
+        const lang = std.mem.sliceTo(std.mem.trimStart(u8, line[3..], " "), ' ');
+        return if (std.ascii.eqlIgnoreCase(lang, "diff") or std.ascii.eqlIgnoreCase(lang, "patch")) .diff else .code;
+    }
+    if (context == .code or context == .diff) return context;
+    if (diffHeader(line)) return .hunk;
+    if (context == .hunk and line.len != 0 and std.mem.findScalar(u8, " +-\\", line[0]) != null) return .hunk;
+    return .plain;
+}
 /// Only the last soft row may change when more bytes arrive (including a combining mark).
 pub fn layout(d: *Doc, a: A, cols: u16) !void {
     const width = @max(cols, 1);
     if (d.width == width and d.laid == d.text.items.len and d.rows.items.len != 0) return;
     var start: usize = 0;
     var logical: usize = 0;
-    var fenced = false;
+    var context: Context = .plain;
     if (d.width == width and d.rows.items.len != 0) {
         const last = d.rows.pop().?;
         start = last.start;
         logical = last.logical;
-        fenced = last.fenced;
+        context = last.context;
     } else d.rows.clearRetainingCapacity();
     var col: u16 = 0;
     const s = d.text.items;
@@ -223,8 +238,8 @@ pub fn layout(d: *Doc, a: A, cols: u16) !void {
         const at = origin + g.start;
         const glyph = g.bytes(suffix);
         if (std.mem.eql(u8, glyph, "\n")) {
-            try d.rows.append(a, .{ .start = start, .end = at, .logical = logical, .fenced = fenced });
-            if (fence(s[logical..at])) fenced = !fenced;
+            try d.rows.append(a, .{ .start = start, .end = at, .logical = logical, .context = context });
+            context = nextContext(context, s[logical..at]);
             start = at + 1;
             logical = start;
             col = 0;
@@ -232,29 +247,32 @@ pub fn layout(d: *Doc, a: A, cols: u16) !void {
         }
         const cells = @min(width, v.gwidth.gwidth(glyph, .unicode));
         if (col != 0 and cells > width - col) {
-            try d.rows.append(a, .{ .start = start, .end = at, .logical = logical, .fenced = fenced });
+            try d.rows.append(a, .{ .start = start, .end = at, .logical = logical, .context = context });
             start = at;
             col = 0;
         }
         col += cells;
     }
-    try d.rows.append(a, .{ .start = start, .end = s.len, .logical = logical, .fenced = fenced });
+    try d.rows.append(a, .{ .start = start, .end = s.len, .logical = logical, .context = context });
     d.width = width;
     d.laid = s.len;
 }
 fn lineStyle(s: []const u8, row: Row, base: v.Style) v.Style {
     var b = base;
     const line = s[row.logical..];
-    if (std.mem.startsWith(u8, line, "@@")) {
+    const diff = row.context == .diff or row.context == .hunk or diffHeader(line);
+    if (fence(line)) {
+        b.fg = .{ .index = 5 };
+    } else if (row.context == .code) {
+        b.fg = .{ .index = 3 };
+    } else if (std.mem.startsWith(u8, line, "@@")) {
         b.fg = .{ .index = 6 };
         b.bold = true;
-    } else if (std.mem.startsWith(u8, line, "+")) {
+    } else if (diff and std.mem.startsWith(u8, line, "+")) {
         b.fg = .{ .index = 2 };
-    } else if (std.mem.startsWith(u8, line, "-")) {
+    } else if (diff and std.mem.startsWith(u8, line, "-")) {
         b.fg = .{ .index = 1 };
-    } else if (fence(line)) {
-        b.fg = .{ .index = 5 };
-    } else if (row.fenced) {
+    } else if (row.context == .diff) {
         b.fg = .{ .index = 3 };
     } else if (std.mem.startsWith(u8, line, "#")) {
         b.bold = true;
@@ -348,5 +366,24 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
     try t.expect(std.mem.findAny(u8, d.text.items, "\x1b\x07\r") == null);
     for (d.rows.items) |r| {
         try t.expect(std.unicode.utf8ValidateSlice(d.text.items[r.start..r.end]));
+    }
+}
+
+test "Markdown bullets are plain, fenced code is code, and only diffs color changes" {
+    const t = std.testing;
+    var d: Doc = .{};
+    defer d.deinit(t.allocator);
+    const lines = [_]struct { []const u8, ?u8 }{
+        .{ "- item", null }, .{ "+ list", null }, .{ "```zig", 5 },     .{ "- item", 3 },     .{ "@@ not a hunk", 3 }, .{ "```", 5 },
+        .{ "```diff", 5 },   .{ "- removed", 1 }, .{ "+ added", 2 },    .{ "```", 5 },        .{ "- item", null },     .{ "~~~patch", 5 },
+        .{ "+ added", 2 },   .{ "~~~", 5 },       .{ "--- a/file", 1 }, .{ "+++ b/file", 2 }, .{ "@@ -1 +1 @@", 6 },   .{ "-old", 1 },
+        .{ "+new", 2 },      .{ "", null },       .{ "- item", null },
+    };
+    for (lines, 0..) |pair, i| {
+        try d.append(t.allocator, pair[0]);
+        try d.layout(t.allocator, 80);
+        const fg = lineStyle(d.text.items, d.rows.items[i], .{}).fg;
+        if (pair[1]) |index| try t.expectEqual(index, fg.index) else try t.expect(fg == .default);
+        try d.append(t.allocator, "\n");
     }
 }

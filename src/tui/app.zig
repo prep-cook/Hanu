@@ -125,13 +125,20 @@ fn closeOverlay(s: *App) void {
     if (s.overlay) |*o| o.deinit();
     s.overlay = null;
 }
-fn openPager(s: *App) !void {
+fn openPager(s: *App) !bool {
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
-    const b = s.view.visibleBlock(.bash) orelse return s.view.note("No Bash card in this history");
-    const next = Overlay.pager(s.a, s.engine, b.archive, &b.doc) catch |err| return s.view.note(@errorName(err));
+    const b = s.view.visibleBlock(.bash) orelse {
+        try s.view.note("No Bash card in this history");
+        return false;
+    };
+    const next = Overlay.pager(s.a, s.engine, b.archive, &b.doc) catch |err| {
+        try s.view.note(@errorName(err));
+        return false;
+    };
     s.closeOverlay();
     s.overlay = next;
+    return true;
 }
 fn complete(s: *App) !void {
     const prefix = s.editor.bytes.items;
@@ -161,31 +168,34 @@ fn skillPrompt(a: A, skills: []const []const u8, line: []const u8) !?[]const u8 
 }
 fn submit(s: *App) !void {
     const line = s.editor.bytes.items;
-    defer s.editor.clear();
     if (std.mem.eql(u8, line, "/help")) {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
         try s.view.banner("/retry [on|off|status] · /clear · /skill NAME (Tab) · /help\n/rewind [ID] · /branch NAME [ID] · /context · /segment · /pager\nPgUp/PgDn, wheel, Home/End · Ctrl+O Bash · Ctrl+P pager · Ctrl+T Thinking · Alt/Shift+Enter newline");
-        return;
-    }
-    if (std.mem.eql(u8, line, "/rewind")) return s.ctl(.{ .inspect = .tree });
-    if (std.mem.eql(u8, line, "/context")) return s.ctl(.{ .inspect = .context });
-    if (std.mem.eql(u8, line, "/pager")) return s.openPager();
-    if (rt.control(line) catch return s.note("Invalid control; see /help")) |cmd| return s.ctl(cmd);
-    var temp = std.heap.ArenaAllocator.init(s.a);
-    defer temp.deinit();
-    var msg: []const u8 = line;
-    if (std.mem.eql(u8, line, "/skill") or std.mem.startsWith(u8, line, "/skill ")) {
-        msg = (try skillPrompt(temp.allocator(), s.skills, line)) orelse {
-            try s.note("Type /skill and press Tab to complete a skill name");
-            return;
+    } else if (std.mem.eql(u8, line, "/pager")) {
+        if (!try s.openPager()) return;
+    } else {
+        var cmd: ?rt.Command = if (std.mem.eql(u8, line, "/rewind"))
+            .{ .inspect = .tree }
+        else if (std.mem.eql(u8, line, "/context"))
+            .{ .inspect = .context }
+        else
+            rt.control(line) catch return s.note("Invalid control; see /help");
+        var temp = std.heap.ArenaAllocator.init(s.a);
+        defer temp.deinit();
+        if (cmd == null) {
+            const msg = if (std.mem.eql(u8, line, "/skill") or std.mem.startsWith(u8, line, "/skill "))
+                (try skillPrompt(temp.allocator(), s.skills, line)) orelse return s.note("Type /skill and press Tab to complete a skill name")
+            else
+                line;
+            if (s.worker != null) cmd = .{ .steer = msg } else try s.start(msg);
+        }
+        if (cmd) |c| s.ctl(c) catch |err| switch (err) {
+            error.QueueFull => return s.note("input queue full; not sent"),
+            else => return err,
         };
     }
-    if (s.worker != null) {
-        s.ctl(.{ .steer = msg }) catch |err| if (err == error.QueueFull) {
-            try s.note("input queue full; not sent");
-        } else return err;
-    } else try s.start(msg);
+    s.editor.clear();
 }
 pub fn event(s: *App, e: input.Event) !void {
     switch (e) {
@@ -210,7 +220,10 @@ pub fn event(s: *App, e: input.Event) !void {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
                 const o = if (s.overlay) |*o| o else break :blk null;
-                const act: Overlay.Action = if (k.pasted) .none else o.key(k.k);
+                const act: Overlay.Action = if (k.pasted) .none else o.key(k.k) catch |err| close: {
+                    try s.view.note(@errorName(err));
+                    break :close .close;
+                };
                 if (act != .none) s.closeOverlay();
                 break :blk act;
             };
@@ -218,7 +231,10 @@ pub fn event(s: *App, e: input.Event) !void {
                 if (action == .rewind) try s.ctl(.{ .rewind = action.rewind });
                 return; // never forward modal keys (including Esc) to the editor/runtime
             }
-            if (!k.pasted and k.k.matches('p', .{ .ctrl = true })) return s.openPager();
+            if (!k.pasted and k.k.matches('p', .{ .ctrl = true })) {
+                _ = try s.openPager();
+                return;
+            }
             const now = Io.Clock.awake.now(s.io).toMilliseconds();
             const action = try s.editor.press(s.a, k.k, k.pasted, s.worker != null, now);
             switch (action) {
@@ -423,4 +439,73 @@ test "a completed /skill command resolves to its advertised absolute path" {
     defer t.allocator.free(selected);
     try t.expectEqualStrings("Use skill sample (/mnt/project/sample/SKILL.md): verify", selected);
     try t.expect(try skillPrompt(t.allocator, &skills, "/skill missing") == null);
+}
+
+fn testApp(engine: *rt) App {
+    const t = std.testing;
+    return .{ .a = t.allocator, .io = t.io, .engine = engine, .view = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" }, .skills = &.{"sample (/tmp/SKILL.md): test"}, .efd = -1, .terminal = undefined, .tty = undefined };
+}
+
+test "submit keeps draft bytes and cursor on rejection, clears only after acceptance" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .session_id = "test", .model = "m" }, false, .{});
+    defer engine.deinit();
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    for ([_][]const u8{ "/retry 界\n未完", "/skill 界\n未完" }) |draft| {
+        try s.editor.set(s.a, draft);
+        const pos = draft.len - "未完".len;
+        s.editor.cursor = pos;
+        try s.decoder.feed(&s, "\r");
+        try t.expectEqualStrings(draft, s.editor.bytes.items);
+        try t.expectEqual(pos, s.editor.cursor);
+    }
+    try s.editor.set(s.a, "/skill sam");
+    s.editor.cursor = 8;
+    try s.decoder.feed(&s, "\r\t");
+    try t.expectEqualStrings("/skill sample", s.editor.bytes.items);
+    s.worker = .{ .any_future = null, .result = {} };
+    try s.decoder.feed(&s, "\r");
+    try t.expectEqual(@as(usize, 0), s.editor.bytes.items.len);
+    try t.expectEqual(@as(usize, 0), s.editor.cursor);
+    const queued = engine.queue.popCommand(s.io).?;
+    defer queued.release(s.a);
+    try t.expectEqualStrings("Use skill sample (/tmp/SKILL.md): test", queued.data.command.steer);
+    while (true) engine.post(.{ .retry = null }) catch |err| switch (err) {
+        error.QueueFull => break,
+        else => return err,
+    };
+    const draft = "排队\n👩‍🚀!";
+    try s.editor.set(s.a, draft);
+    s.editor.cursor = "排队".len;
+    try s.decoder.feed(&s, "\r");
+    try t.expectEqualStrings(draft, s.editor.bytes.items);
+    try t.expectEqual(@as(usize, "排队".len), s.editor.cursor);
+    try t.expectEqualStrings("input queue full; not sent", s.view.hint.items);
+    try s.editor.set(s.a, "/help");
+    try s.decoder.feed(&s, "\r");
+    try t.expectEqual(@as(usize, 0), s.editor.bytes.items.len);
+    try t.expectEqual(@as(usize, 0), s.editor.cursor);
+}
+
+test "Home and End target the composer line or the transcript when empty" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    try s.decoder.feed(&s, "\x1b[H");
+    try t.expect(s.view.anchor != null);
+    try s.editor.set(s.a, "one\n界abc\nthree");
+    s.editor.cursor = "one\n界".len;
+    try s.decoder.feed(&s, "\x1b[F");
+    try t.expect(s.view.anchor != null and s.editor.cursor == "one\n界abc".len);
+    try s.decoder.feed(&s, "\x1b[H");
+    try t.expectEqual(@as(usize, "one\n".len), s.editor.cursor);
+    try s.decoder.feed(&s, "\x03\x1b[F");
+    try t.expect(s.view.anchor == null and s.editor.bytes.items.len == 0);
 }

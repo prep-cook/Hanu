@@ -284,21 +284,32 @@ pub fn restore(s: *View, r: *rt) !void {
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
     const a = ar.allocator();
-    for (try r.session.tree().lineage(a, r.session.meta.head)) |node| switch (node.kind) {
+    for (try r.session.tree().lineage(a, r.session.meta.head)) |node| try s.restoreNode(a, node.kind);
+    s.meter = r.meter;
+}
+fn withoutMeter(a: A, output: []const u8) ![]const u8 {
+    const before, const rest = mem.cutLast(u8, output, "\n[meter ") orelse return output;
+    const line = mem.sliceTo(rest, '\n');
+    if (!mem.endsWith(u8, line, "]")) return output;
+    if (line.len == rest.len) return before;
+    return mem.concat(a, u8, &.{ before, rest[line.len..] });
+}
+fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
+    switch (kind) {
         .session_init => {},
         .user_message => |u| try s.update(.{ .user = u.text }),
         .context_edit => try s.update(.context_edited),
         .model_turn => |turn| {
             if (turn.reasoning_summary.len != 0) try s.final(.thought, turn.reasoning_summary);
-            if (turn.assistant_text.len != 0) try s.final(.assistant, turn.assistant_text);
+            const text = if (turn.status == .incomplete) try a.print("[incomplete — not in model context]\n{s}", .{turn.assistant_text}) else turn.assistant_text;
+            if (text.len != 0) try s.final(.assistant, text);
             for (turn.tool_calls) |call| try s.update(.{ .tool_call = call });
         },
         .tool_exec => |tool| {
-            const data = if (mem.cutLast(u8, tool.head_tail_output, "\n[meter ")) |pair| pair[0] else tool.head_tail_output;
+            const data = try withoutMeter(a, tool.head_tail_output);
             try s.update(.{ .tool_summary = .{ .id = tool.call_id, .output = data, .failed = tool.exit_code != 0 or tool.cancelled or tool.timed_out, .code = tool.exit_code, .ms = tool.duration_ms, .bytes = tool.total_bytes, .archive = tool.spill_path } });
         },
-    };
-    s.meter = r.meter;
+    }
 }
 pub fn visibleBlock(s: *View, k: Kind) ?*Block {
     var i = s.blocks.items.len;
@@ -486,4 +497,32 @@ test "running Bash tail ten, folded success four, error twelve, short output inl
     try b.doc.replace(a, "one\ntwo\n");
     try b.doc.layout(a, 40);
     try t.expectEqual(@as(usize, 2), b.bodyCount());
+}
+
+test "restore marks incomplete answers even when only reasoning survived" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    try s.restoreNode(a, .{ .model_turn = .{ .assistant_text = "draft", .status = .incomplete } });
+    try t.expectEqualStrings("[incomplete — not in model context]\ndraft", s.visibleBlock(.assistant).?.doc.text.items);
+    try s.restoreNode(a, .{ .model_turn = .{ .reasoning_summary = "thinking", .status = .incomplete } });
+    try t.expect(mem.startsWith(u8, s.visibleBlock(.assistant).?.doc.text.items, "[incomplete"));
+    try s.restoreNode(a, .{ .model_turn = .{ .assistant_text = "answer" } });
+    try t.expectEqualStrings("answer", s.visibleBlock(.assistant).?.doc.text.items);
+}
+
+test "restored Bash strips one meter line, retaining output and context rejection" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const output = "before\n[meter printed by Bash]\nafter";
+    const receipt = "\n[meter ctx=1/? result=exit:0]";
+    const diagnostic = "\n[context edit rejected: InvalidJson]";
+    try s.restoreNode(a, .{ .tool_exec = .{ .call_id = "x", .exit_code = 0, .head_tail_output = output ++ receipt ++ diagnostic } });
+    try t.expectEqualStrings(output ++ diagnostic, s.visibleBlock(.bash).?.doc.text.items);
+    try t.expectEqualStrings(output, try withoutMeter(a, output ++ receipt));
 }

@@ -220,13 +220,16 @@ graph TB
 
 ### 5.2 单一权威 `libvaxis` TUI（删伪双模、删假转发壳）
 
-唯一交互前端是 Alt-Screen：直接用 `vaxis.Window` / `Style` / `Key` 绘制消息、可折叠 Thinking/Bash 卡、编辑器和 Footer。卡片布局和折行按终端宽度计算；`render_text.zig` 保留可显示的 SGR 样式，去掉能改标题等状态的控制串。键盘、resize 与阶段变化可立即唤醒绘制；被动文本/推理/工具预览在 1000 ms 窗口内合并。空闲时阻塞等事件，退出后在主屏打印会话 ID 与恢复/日志命令。
+唯一交互前端是 Alt-Screen：直接用 `vaxis.Window` / `Style` / `Key` 绘制消息、可折叠 Thinking/Bash 卡、编辑器和 Footer。卡片布局和折行按终端宽度计算；`render_text.zig` 保留可显示的 SGR 样式，去掉能改标题等状态的控制串。只有 `diff` / `patch` 代码块和统一差异片段按增删着色，普通 Markdown 列表不着色。键盘、resize 与阶段变化可立即唤醒绘制；被动文本/推理/工具预览在 1000 ms 窗口内合并。空闲时阻塞等事件，退出后在主屏打印会话 ID 与恢复/日志命令。
+
+`--resume` 和换头重建历史时，未完成的模型轮次明确标注 `[incomplete — not in model context]`；Bash 卡仅移除附加的单行 `[meter …]`，保留其后的上下文编辑拒绝诊断。
 
 | 操作 | 语义 |
 |---|---|
-| 编辑器 `Enter`；`Alt/Shift+Enter`；`Tab` | 提交（忙时排队）；换行；补全命令或 Skill。Bracketed Paste 中的换行不提交 |
-| `Ctrl+O` / `Ctrl+T`；`Ctrl+P` 或 `/pager` | 折展 Bash / Thinking 卡；打开当前 Bash 的全屏 Pager（归档最多读前 512 KiB）。不是用编辑器 Enter 开 Pager |
-| `PgUp/PgDn`、`Home/End`、滚轮 | 滚动；在浮层中只作用于浮层。`Esc` / `q` 关闭浮层，不中断后台轮次 |
+| 编辑器 `Enter`；`Alt/Shift+Enter`；`Tab` | 提交（忙时排队）；换行；补全命令或 Skill。Bracketed Paste 中的换行不提交。控制命令语法错误、Skill 未匹配或入队失败时保留原文和光标 |
+| `Left/Right`、`Backspace/Delete` | 按字素簇移动或删除，不拆开组合字符和 ZWJ 表情 |
+| `Ctrl+O` / `Ctrl+T`；`Ctrl+P` 或 `/pager` | 折展 Bash / Thinking 卡；打开当前 Bash 的全屏 Pager。大归档一次只读 `512 KiB`，显示字节区间；初始及 `Home` 显示文件头，`End` 切到文件尾并显示真实末行 |
+| `PgUp/PgDn`、`Home/End`、滚轮 | 滚动；有草稿时 `Home/End` 移至编辑器当前行首/行尾，空输入时移至历史首尾。在浮层中只作用于浮层。`Esc` / `q` 关闭浮层，不中断后台轮次 |
 | `/rewind` 或 `/rewind ID`；`/branch NAME [ID]` | 打开已提交边界选择器（Enter 选择），或直接换头；创建/切换会话分支。ID 可为 `root`，不操作 Git |
 | `/segment`、`/clear`、`/cancel` | 保持 head 并重置段；回到根；取消当前轮。都不撤销工作区文件 |
 | `/context`、`/skill NAME`、`/help` | 查看已提交投影；请求模型使用已索引的 Skill；查看交互帮助 |

@@ -12,16 +12,22 @@ const Entry = struct { id: m.NodeId, label: []const u8 };
 const Kind = enum { tree, context, pager };
 const notice = "Rewinds conversation tree, working/context.jsonl, ShellSnapshot and WS chain ONLY. Workspace files and Git are NOT reverted.";
 const pager_limit = 512 * 1024;
+const Archive = struct { file: Io.File, io: Io, name: []const u8, size: u64, offset: u64 = 0 };
 kind: Kind,
 a: A,
 info: Doc = .{},
 body: Doc = .{},
+archive: ?Archive = null,
 entries: std.ArrayList(Entry) = .empty,
 top: usize = 0,
 selected: usize = 0,
 page: usize = 1,
 
 pub fn deinit(o: *O) void {
+    if (o.archive) |arc| {
+        arc.file.close(arc.io);
+        o.a.free(arc.name);
+    }
     for (o.entries.items) |e| o.a.free(e.label);
     o.entries.deinit(o.a);
     o.body.deinit(o.a);
@@ -73,31 +79,49 @@ pub fn context(a: A, r: *rt) !O {
     try o.body.replace(a, snap.bytes);
     return o;
 }
-// Open no more than a bounded prefix, always in small chunks. Preserve the SGR/UTF-8
-// decoder across chunk boundaries; finish a partial last codepoint safely at the cap.
-fn load(o: *O, r: *Io.Reader, size: u64, limit: usize, buf: []u8) !void {
-    var left = @min(size, limit);
+// Reuse one bounded window and keep the decoder alive across chunk boundaries.
+fn load(o: *O, r: *Io.Reader, size: u64, offset: u64, buf: []u8) !void {
+    o.body.reset();
+    var left: usize = @min(size - offset, pager_limit);
+    try o.body.text.ensureTotalCapacityPrecise(o.a, left);
+    var leading = offset != 0;
     while (left != 0) {
         const part = buf[0..@min(buf.len, left)];
         try r.readSliceAll(part);
-        try o.body.append(o.a, part);
+        var start: usize = 0;
+        if (leading) {
+            while (start < part.len and part[start] & 0xc0 == 0x80) start += 1;
+            leading = start == part.len;
+        }
+        try o.body.append(o.a, part[start..]);
         left -= part.len;
     }
     try o.body.finish(o.a);
+}
+fn window(o: *O, offset: u64) !void {
+    const arc = &o.archive.?;
+    var reader = arc.file.reader(arc.io, &.{});
+    try reader.seekTo(offset);
+    var buf: [8192]u8 = undefined;
+    try o.load(&reader.interface, arc.size, offset, &buf);
+    arc.offset = offset;
+    const label = if (arc.size > pager_limit)
+        try o.a.print("bytes {d}..{d} of {d} · 512 KiB window · artifacts/{s}", .{ offset, offset + pager_limit, arc.size, arc.name })
+    else
+        try o.a.print("artifacts/{s} · {d} bytes", .{ arc.name, arc.size });
+    defer o.a.free(label);
+    try o.info.replace(o.a, label);
 }
 pub fn pager(a: A, runtime: *rt, archive: ?[]const u8, inline_doc: *const Doc) !O {
     var o: O = .{ .kind = .pager, .a = a };
     errdefer o.deinit();
     if (archive) |path| {
-        const f = try runtime.session.openArchive(path);
-        defer f.close(runtime.io);
-        const size = try f.length(runtime.io);
-        var buf: [8192]u8 = undefined;
-        var reader = f.reader(runtime.io, &.{});
-        try o.load(&reader.interface, size, pager_limit, &buf);
-        const label = try a.print("artifacts/{s} · {d} bytes{s}", .{ Io.Dir.path.basename(path), size, if (size > pager_limit) @as([]const u8, " · truncated to first 512 KiB") else "" });
-        defer a.free(label);
-        try o.info.replace(a, label);
+        o.archive = blk: {
+            const file = try runtime.session.openArchive(path);
+            errdefer file.close(runtime.io);
+            break :blk .{ .file = file, .io = runtime.io, .size = try file.length(runtime.io), .name = try a.dupe(u8, Io.Dir.path.basename(path)) };
+        };
+        try o.window(0);
     } else {
         try o.info.replace(a, "inline output");
         try o.body.text.appendSlice(a, inline_doc.text.items);
@@ -106,22 +130,35 @@ pub fn pager(a: A, runtime: *rt, archive: ?[]const u8, inline_doc: *const Doc) !
     return o;
 }
 fn last(o: *const O) usize {
-    return if (o.kind == .tree) o.entries.items.len -| 1 else o.body.rows.items.len -| o.page;
+    if (o.kind == .tree) return o.entries.items.len -| 1;
+    const trailing = o.kind == .pager and std.mem.endsWith(u8, o.body.text.items, "\n");
+    return o.body.rows.items.len -| @intFromBool(trailing) -| o.page;
 }
 pub fn scroll(o: *O, by: i64) void {
     const pos = if (o.kind == .tree) &o.selected else &o.top;
     pos.* = @intCast(std.math.clamp(@as(i64, @intCast(pos.*)) +| by, 0, @as(i64, @intCast(o.last()))));
 }
 pub const Action = union(enum) { none, close, rewind: m.NodeId };
-pub fn key(o: *O, k: v.Key) Action {
+pub fn key(o: *O, k: v.Key) !Action {
     if (k.matches('q', .{}) or k.codepoint == v.Key.escape) return .close;
     switch (k.codepoint) {
         v.Key.up => o.scroll(-1),
         v.Key.down => o.scroll(1),
         v.Key.page_up => o.scroll(-@as(i64, @intCast(o.page))),
         v.Key.page_down => o.scroll(@intCast(o.page)),
-        v.Key.home => o.scroll(std.math.minInt(i64)),
-        v.Key.end => o.scroll(std.math.maxInt(i64)),
+        v.Key.home, v.Key.end => {
+            const end = k.codepoint == v.Key.end;
+            if (o.archive) |arc| {
+                const offset = if (end) arc.size -| pager_limit else 0;
+                if (arc.offset != offset) try o.window(offset);
+                if (o.body.rows.items.len == 0) {
+                    // Clamp against the new header height and wrapped rows on the next paint.
+                    o.top = if (end) std.math.maxInt(i64) else 0;
+                    return .none;
+                }
+            }
+            o.scroll(if (end) std.math.maxInt(i64) else std.math.minInt(i64));
+        },
         v.Key.enter => if (o.kind == .tree and o.selected < o.entries.items.len) return .{ .rewind = o.entries.items[o.selected].id },
         else => {},
     }
@@ -180,7 +217,7 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
     var buf: [20]u8 = undefined;
     var rd = Io.Reader.fixed(bytes);
     const cap = smith.valueRangeAtMost(u16, 0, @intCast(bytes.len));
-    try o.load(&rd, bytes.len, cap, buf[0..smith.valueRangeAtMost(u8, 1, buf.len)]);
+    try o.load(&rd, cap, 0, buf[0..smith.valueRangeAtMost(u8, 1, buf.len)]);
     var oracle: Doc = .{};
     try oracle.replace(a, bytes[0..cap]);
     try t.expectEqualStrings(oracle.text.items, o.body.text.items);
@@ -193,7 +230,7 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
         try o.body.layout(a, smith.valueRangeAtMost(u8, 1, 40));
         o.page = smith.valueRangeAtMost(u8, 1, 22);
         o.scroll(smith.value(i8));
-        const act = o.key(.{ .codepoint = keys[smith.valueRangeAtMost(u8, 0, keys.len - 1)] });
+        const act = try o.key(.{ .codepoint = keys[smith.valueRangeAtMost(u8, 0, keys.len - 1)] });
         if (act == .rewind) try t.expect(o.kind == .tree and o.entries.items[o.selected].id == act.rewind);
         if (o.kind == .tree) try t.expect(o.selected < @max(1, o.entries.items.len)) else try t.expect(o.top <= o.last());
         for (o.body.rows.items) |row| try t.expect(std.unicode.utf8ValidateSlice(o.body.text.items[row.start..row.end]));
@@ -225,5 +262,58 @@ test "rewind picker moves reverse video on real vaxis cells" {
             found += 1;
         }
         try t.expectEqual(@as(usize, 2), found);
+    }
+}
+
+test "pager End and Home seek a single validated 512 KiB window across a UTF-8 boundary" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var engine = try rt.init(a, t.io, tmp.dir, &env, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .session_id = "test", .model = "m" }, false, .{});
+    defer engine.deinit();
+    try tmp.dir.createDirPath(t.io, "artifacts");
+    const path = "artifacts/1-" ++ @as([64]u8, @splat('a')) ++ ".log";
+    const size = 3 * pager_limit;
+    const marker = "UNIQUE-FINAL-LINE\n";
+    {
+        const f = try tmp.dir.createFile(t.io, path, .{});
+        defer f.close(t.io);
+        var chunk: [4096]u8 = @splat('x');
+        for (0..64) |i| chunk[i * 64 + 63] = '\n';
+        for (0..size / chunk.len) |i| try f.writePositionalAll(t.io, &chunk, i * chunk.len);
+        try f.writePositionalAll(t.io, "HEAD\n", 0);
+        try f.writePositionalAll(t.io, "界TAIL\n", size - pager_limit - 1);
+        try f.writePositionalAll(t.io, "\n" ++ marker, size - marker.len - 1);
+    }
+    var o = try pager(a, &engine, path, &.{});
+    defer o.deinit();
+    try tmp.dir.deleteFile(t.io, path); // navigation must not reopen an untrusted path
+    var ar = std.heap.ArenaAllocator.init(a);
+    defer ar.deinit();
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    var vx = try v.init(t.io, a, &env, .{});
+    defer vx.deinit(a, tty.writer());
+    try vx.resize(a, tty.writer(), .{ .rows = 12, .cols = 90, .x_pixel = 0, .y_pixel = 0 });
+    for ([_]?u21{ null, v.Key.end, v.Key.home }) |keycode| {
+        if (keycode) |k| _ = try o.key(.{ .codepoint = k });
+        try o.render(ar.allocator(), vx.window());
+        const text = o.body.text.items;
+        if (keycode == v.Key.end) {
+            try t.expect(std.mem.startsWith(u8, o.info.text.items, "bytes 1048576..1572864"));
+            try t.expectEqual(@as(usize, pager_limit - 2), text.len);
+            try t.expect(std.mem.startsWith(u8, text, "TAIL\n"));
+            try t.expect(o.top > 0 and o.top == o.last());
+            const bottom = o.body.rows.items[o.top + o.page - 1];
+            try t.expectEqualStrings(marker, text[bottom.start..]);
+        } else {
+            try t.expect(std.mem.startsWith(u8, o.info.text.items, "bytes 0..524288"));
+            try t.expectEqual(@as(usize, pager_limit), text.len);
+            try t.expect(o.top == 0 and std.mem.startsWith(u8, text, "HEAD\n"));
+            try t.expect(std.mem.find(u8, text, marker) == null);
+        }
     }
 }

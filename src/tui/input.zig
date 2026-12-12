@@ -189,10 +189,30 @@ pub const Editor = struct {
         e.cursor = 0;
         e.armed = null;
     }
+    fn lineStart(prefix: []const u8) usize {
+        return if (mem.findScalarLast(u8, prefix, '\n')) |i| i + 1 else 0;
+    }
+    // Grapheme boundaries depend on the preceding text, but not on earlier lines.
+    fn before(e: *const Editor) v.unicode.Grapheme {
+        const start = lineStart(e.bytes.items[0 .. e.cursor - 1]);
+        var it = v.unicode.graphemeIterator(e.bytes.items[start..]);
+        while (it.next()) |g| {
+            if (start + g.start + g.len >= e.cursor) return .{ .start = start + g.start, .len = g.len };
+        }
+        unreachable;
+    }
+    fn snap(e: *Editor) void {
+        // Inserting a joiner or removing a separator can fuse the two sides.
+        if (e.cursor == 0 or e.cursor == e.bytes.items.len) return;
+        if (e.bytes.items[e.cursor - 1] < 128 and e.bytes.items[e.cursor] < 128) return;
+        const g = e.before();
+        e.cursor = g.start + g.len;
+    }
     fn insert(e: *Editor, a: A, s: []const u8) !Action {
         if (s.len > 65536 - e.bytes.items.len) return .too_long;
         try e.bytes.insertSlice(a, e.cursor, s);
         e.cursor += s.len;
+        e.snap();
         return .none;
     }
     pub fn set(e: *Editor, a: A, s: []const u8) !void {
@@ -226,21 +246,31 @@ pub const Editor = struct {
                 v.Key.escape => return if (busy) .cancel else .none,
                 v.Key.page_up => return .page_up,
                 v.Key.page_down => return .page_down,
-                v.Key.home => return .home,
-                v.Key.end => return .end,
+                v.Key.home, v.Key.end => {
+                    const home = k.codepoint == v.Key.home;
+                    const text = e.bytes.items;
+                    if (text.len == 0) return if (home) .home else .end;
+                    e.cursor = if (home) lineStart(text[0..e.cursor]) else mem.findScalarPos(u8, text, e.cursor, '\n') orelse text.len;
+                    return .none;
+                },
                 v.Key.tab => return .complete,
                 v.Key.left, v.Key.backspace => {
-                    var i = e.cursor -| 1;
-                    while (i > 0 and (e.bytes.items[i] & 0xc0) == 0x80) i -= 1;
-                    if (k.codepoint == v.Key.backspace) try e.bytes.replaceRange(a, i, e.cursor - i, "");
-                    e.cursor = i;
+                    if (e.cursor == 0) return .none;
+                    const g = e.before();
+                    e.cursor = g.start;
+                    if (k.codepoint == v.Key.backspace) {
+                        try e.bytes.replaceRange(a, g.start, g.len, "");
+                        e.snap();
+                    }
                     return .none;
                 },
                 v.Key.right, v.Key.delete => {
-                    if (e.cursor < e.bytes.items.len) {
-                        const n = try std.unicode.utf8ByteSequenceLength(e.bytes.items[e.cursor]);
-                        if (k.codepoint == v.Key.delete) try e.bytes.replaceRange(a, e.cursor, n, "") else e.cursor += n;
-                    }
+                    var it = v.unicode.graphemeIterator(e.bytes.items[e.cursor..]);
+                    const g = it.next() orelse return .none;
+                    if (k.codepoint == v.Key.delete) {
+                        try e.bytes.replaceRange(a, e.cursor, g.len, "");
+                        e.snap();
+                    } else e.cursor += g.len;
                     return .none;
                 },
                 else => {},
@@ -330,4 +360,29 @@ fn fuzz(_: void, s: *std.testing.Smith) !void {
     try std.testing.expectEqual(@as(usize, 0), h.submits);
     try dec.feed(&h, "\r");
     try std.testing.expectEqualStrings("one\n两\nthree", h.last);
+}
+
+test "composer arrows and deletion preserve combining and ZWJ grapheme boundaries" {
+    const t = std.testing;
+    var e: Editor = .{};
+    defer e.deinit(t.allocator);
+    for ([_][]const u8{ "e\u{301}", "👩‍🚀" }) |glyph| {
+        try e.set(t.allocator, "a");
+        _ = try e.insert(t.allocator, glyph);
+        _ = try e.insert(t.allocator, "b");
+        for ([_]u21{ v.Key.left, v.Key.left, v.Key.right, v.Key.backspace }, [_]usize{ 1 + glyph.len, 1, 1 + glyph.len, 1 }) |key, pos| {
+            _ = try e.press(t.allocator, .{ .codepoint = key }, false, false, 0);
+            try t.expectEqual(pos, e.cursor);
+        }
+        try t.expectEqualStrings("ab", e.bytes.items);
+        _ = try e.insert(t.allocator, glyph);
+        _ = try e.press(t.allocator, .{ .codepoint = v.Key.left }, false, false, 0);
+        _ = try e.press(t.allocator, .{ .codepoint = v.Key.delete }, false, false, 0);
+        try t.expectEqualStrings("ab", e.bytes.items);
+        try t.expectEqual(@as(usize, 1), e.cursor);
+    }
+    try e.set(t.allocator, "👩🚀");
+    _ = try e.press(t.allocator, .{ .codepoint = v.Key.left }, false, false, 0);
+    _ = try e.insert(t.allocator, "\u{200d}");
+    try t.expectEqual(e.bytes.items.len, e.cursor);
 }

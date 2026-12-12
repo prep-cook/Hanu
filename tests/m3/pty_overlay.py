@@ -6,29 +6,33 @@ from fixture import Lab, Terminal, answer, complete, locate, project, setup, too
 
 def main():
     setup();(project/'bounded').mkdir()
-    cmd="""cd bounded && python3 -c 'import sys; w=sys.stdout.buffer.write; w(b"\\x1b]2;UNTRUSTED-CAPTION\\x07"); [w(("line-%05d " % i + "b"*48 + "\\n").encode()) for i in range(10000)]; w(b"BEYOND-THE-CAP\\n")'"""
+    cmd="""cd bounded && python3 -c 'import sys; w=sys.stdout.buffer.write; w(b"\\x1b]2;UNTRUSTED-CAPTION\\x07"); [w(("line-%05d " % i + "b"*48 + "\\n").encode()) for i in range(20000)]; w(b"UNIQUE-REAL-EOF\\n")'"""
     def reply(b,i,c):return [complete(str(i),tool('big',cmd) if i==1 else answer('finished'))],False
     with Lab('bound',reply) as lab:
         with Terminal('bounded') as term:
-            term.submit('BIG');sd=locate();log=next((sd/'artifacts').glob('*.log'));assert log.stat().st_size>512*1024
+            term.submit('BIG');sd=locate();log=next((sd/'artifacts').glob('*.log'));size=log.stat().st_size;cap=512*1024;assert size>2*cap
             def key(data,marker):
                 at=len(term.raw);os.write(term.fd,data);term.until(at,[marker]);return bytes(term.raw[at:])
-            page=len(term.raw);key(b'/pag\t\r',b'512 KiB');assert b'truncated' in term.raw[page:];assert b'UNTRUSTED-CAPTION' not in term.raw[page:] and b'\x1b]2;UNTRUSTED-CAPTION' not in term.raw
+            page=len(term.raw);key(b'/pag\t\r',b'512 KiB');assert b'bytes 0..524288' in term.raw[page:];assert b'UNTRUSTED-CAPTION' not in term.raw[page:] and b'\x1b]2;UNTRUSTED-CAPTION' not in term.raw
             tick=b'\x1b[?2026l'
             term.until(term.raw.index(b'512 KiB',page),[tick])
-            def first_line():
+            def first_line(tail=False):
                 # A one-column resize requests a full paint instead of a vaxis cell diff.
                 # Both widths fit every numbered body row, so neither wraps nor shifts the top.
                 rows,cols=termios.tcgetwinsize(term.fd);at=len(term.raw)
                 termios.tcsetwinsize(term.fd,(rows,111 if cols==110 else 110))
                 term.until(at,[b'Bash log pager']);term.until(at,[b'line-'])
                 start=term.raw.index(b'line-',at)+len(b'line-');term.until(start,[tick])
+                frame=term.raw[at:];offset=size-cap if tail else 0
+                assert f'bytes {offset}..{offset+cap} of {size}'.encode() in frame
+                assert b'512 KiB window' in frame and (b'UNIQUE-REAL-EOF' in frame)==tail
                 return int(term.raw[start:start+5])
             top=first_line();key(b'\x1b[<65;3;4M',tick);down=first_line()
             key(b'\x1b[<64;3;4M',tick);up=first_line()
             print('SGR 1006 pager first lines (start, down, up):',top,down,up,flush=True)
             assert (top,down,up)==(0,3,0),(top,down,up)
-            key(b'\x1b[F',tick);key(b'\x1b[H',tick);assert b'BEYOND-THE-CAP' not in term.raw[page:];key(b'q',b'Hanu')
+            key(b'\x1b[F',tick);assert first_line(tail=True)>19900
+            key(b'\x1b[H',tick);assert first_line()==0;key(b'q',b'Hanu')
             key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'(read only)');key(b'q',b'Hanu');assert len(lab.wires)==2
         with Terminal('raw-resumed',['--resume',sd.name]) as term:
             cwd=str(project/'bounded').encode();assert b'\x1b]7;file://'+socket.gethostname().encode()+cwd+b'\x1b\\' in term.raw and b'\x1b]2;'+cwd+b'\x1b\\' in term.raw
