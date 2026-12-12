@@ -160,6 +160,8 @@ assistant: ?usize = null,
 thought: ?usize = null,
 running: ?usize = null,
 anchor: ?Anchor = null,
+hidden_rows: usize = 0,
+unread: bool = false,
 shift: i64 = 0,
 page_size: usize = 1,
 ready: bool = false,
@@ -195,8 +197,7 @@ pub fn clearHistory(s: *View) void {
     for (s.blocks.items) |*b| b.free(s.a);
     s.blocks.clearRetainingCapacity();
     s.calls.clearRetainingCapacity();
-    s.anchor = null;
-    s.shift = 0;
+    s.end();
     s.assistant = null;
     s.thought = null;
     s.running = null;
@@ -217,6 +218,7 @@ fn block(s: *View, k: Kind, text: []const u8, staged: bool) !usize {
 }
 pub fn banner(s: *View, text: []const u8) !void {
     _ = try s.block(.banner, text, false);
+    s.end();
 }
 pub fn previewImage(s: *View, path: []const u8) !void {
     _ = try s.block(.image, path, false);
@@ -391,6 +393,11 @@ pub fn update(s: *View, e: rt.Report) !void {
             try put(s.a, &s.retry_reason, r.reason);
         },
     }
+    // A delta can change the last row without adding any visual lines.
+    if (s.hidden_rows != 0) switch (e) {
+        .user, .text, .answer, .reasoning, .reasoning_done, .tool_call, .tool_started, .tool_preview, .tool_summary => s.unread = true,
+        else => {},
+    };
 }
 pub fn restore(s: *View, r: *rt) !void {
     s.clearHistory();
@@ -482,6 +489,8 @@ pub fn home(s: *View) void {
 }
 pub fn end(s: *View) void {
     s.anchor = null;
+    s.hidden_rows = 0;
+    s.unread = false;
     s.shift = 0;
 }
 fn atOffset(b: *const Block, p: Anchor) usize {
@@ -516,10 +525,10 @@ fn top(s: *View, total: usize, height: u16) usize {
         pos = 0;
         for (s.blocks.items, 0..) |*b, i| {
             if (i == p.block) {
-                pos += atOffset(b, p);
-                // When a wider row absorbs the anchored byte, retain the byte
-                // rather than snapping back to a different word on each resize.
-                if (s.shift == 0 and p.byte != null and b.bodyCount() != 0) return @min(pos, bottom);
+                // Clamp the viewport, not the anchor: even a Bash command with
+                // no body byte must survive a temporary fit on a taller screen.
+                pos = @min(pos + atOffset(b, p), bottom);
+                if (s.shift == 0) return pos;
                 break;
             }
             pos += b.height();
@@ -731,8 +740,8 @@ fn shortCwd(s: *View, a: A) ![]const u8 {
 }
 fn header(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8) !void {
     const pal = s.palette();
-    pal.rule(w, 1, pal.highlight_med);
-    const left = pal.write(w, 0, 1, "◆ Hanu", .{ .fg = pal.iris, .bold = true }) +| 2;
+    const tiny = w.width < 3;
+    const left = pal.write(w, 0, @intFromBool(!tiny), if (tiny) "◆" else "◆ Hanu", .{ .fg = pal.iris, .bold = true }) +| 2;
     const effort = try Doc.single(a, s.effort);
     var right = w.width -| 1;
     const size = theme.width(model) +| 3 +| theme.width(effort);
@@ -781,6 +790,8 @@ fn transcript(s: *View, a: A, w: v.Window, tick: i64, cwd: []const u8, model: []
     }
     total -|= 1;
     const first = s.top(total, w.height);
+    s.hidden_rows = total -| first -| w.height;
+    if (s.hidden_rows == 0) s.unread = false;
     if (total == 0) return welcome(a, pal, w, cwd, model);
     var index: usize = 0;
     for (blocks, 0..) |*b, i| {
@@ -800,6 +811,24 @@ fn transcript(s: *View, a: A, w: v.Window, tick: i64, cwd: []const u8, model: []
         for (start..stop) |j| try blockRow(a, pal, w, @intCast(index + j - first), b, j, tick);
     }
 }
+fn scrollHint(s: *const View, a: A, w: v.Window, y: u16) !void {
+    const arrow: []const u8 = if (s.unread) "↓" else "↑";
+    const tag = if (s.unread) "new" else arrow;
+    const full = if (s.unread)
+        try a.print(" ↓ new output · {d}L · End ", .{s.hidden_rows})
+    else
+        try a.print(" ↑ {d}L · End ↓ ", .{s.hidden_rows});
+    const short = try a.print("{s} {d}L End", .{ tag, s.hidden_rows });
+    const available = if (w.width >= 5) w.width - 2 else w.width;
+    for ([_][]const u8{ full, short, short[0 .. short.len - " End".len], tag, arrow }) |label| {
+        const width = theme.width(label);
+        if (width > available) continue;
+        const room = w.width - width;
+        const pal = s.palette();
+        _ = pal.write(w, y, room - @min(2, room / 2), label, .{ .fg = if (s.unread) pal.gold else pal.foam, .bold = s.unread });
+        break;
+    }
+}
 fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
     const pal = s.palette();
     var ed: Doc = .{};
@@ -809,11 +838,11 @@ fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
     try ed.layout(a, ew);
     const rows: u16 = @intCast(@min(ed.rows.items.len, 4, @max(1, w.height / 3)));
     const bottom = w.height -| 2;
-    const y = bottom -| rows;
+    const y = if (w.height < 4) bottom else bottom - rows;
     const busy = s.status == .working;
     const accent = if (busy) pal.gold else pal.foam;
-    if (y != 0) pal.rule(w, y - 1, if (busy) pal.gold else pal.highlight_med);
-    pal.rule(w, bottom, pal.highlight_med);
+    if (y > 1) pal.rule(w, y - 1, if (busy) pal.gold else pal.highlight_med);
+    if (w.height >= 4) pal.rule(w, bottom, pal.highlight_med);
     var caret: usize = 0;
     for (ed.rows.items, 0..) |row, i| {
         if (row.start <= editor.cursor) caret = i else break;
@@ -857,7 +886,8 @@ fn footer(s: *View, a: A, w: v.Window, tick: i64) !void {
         },
         else => "● idle",
     };
-    var left = pal.write(w, y, 1, state, .{ .fg = accent });
+    const tiny = w.width < 3;
+    var left = pal.write(w, y, @intFromBool(!tiny), if (tiny) mem.sliceTo(state, ' ') else state, .{ .fg = accent });
     const wire = if (s.seq == 0) s.wire else try a.print("{s}#{d}", .{ s.wire, s.seq });
     const color = if (mem.startsWith(u8, wire, "ws")) pal.pine else if (mem.startsWith(u8, wire, "sse")) pal.gold else pal.muted;
     if (w.width -| left >= theme.width(wire) + 3) left = pal.write(w, y, left + 2, wire, .{ .fg = color, .bg = pal.overlay });
@@ -905,16 +935,20 @@ fn footer(s: *View, a: A, w: v.Window, tick: i64) !void {
 }
 pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     if (win.height == 0 or win.width == 0) return;
-    s.palette().canvas(win);
+    const pal = s.palette();
+    pal.canvas(win);
     const tick = s.now();
     const cwd = try s.shortCwd(a);
     const model = try Doc.single(a, s.model);
-    try s.header(a, win, cwd, model);
+    if (win.height >= 3) try s.header(a, win, cwd, model);
     const top_rule = try s.composer(a, win, editor);
+    if (win.height >= 2) try s.footer(a, win, tick);
+    if (top_rule > 1) pal.rule(win, 1, pal.highlight_med);
+    if (top_rule <= 2) return;
     const pad: u16 = if (win.width < 32) 0 else 2;
-    const body = win.child(.{ .x_off = pad, .y_off = 2, .width = win.width - 2 * pad, .height = top_rule -| 2 });
+    const body = win.child(.{ .x_off = pad, .y_off = 2, .width = win.width - 2 * pad, .height = top_rule - 2 });
     try s.transcript(a, body, tick, cwd, model);
-    try s.footer(a, win, tick);
+    if (s.hidden_rows != 0) try s.scrollHint(a, win, top_rule);
 }
 
 test "Bash folds long or archived successes, preserves short output and tails previews and failures" {
@@ -957,6 +991,145 @@ fn rowText(a: A, w: v.Window, y: u16) ![]const u8 {
     var text: Bytes = .empty;
     for (0..w.width) |x| try text.appendSlice(a, w.readCell(@intCast(x), y).?.char.grapheme);
     return mem.trimEnd(u8, text.items, " ");
+}
+
+fn testWindow(a: A, cols: u16, rows: u16) !v.Window {
+    const screen = try a.create(v.Screen);
+    screen.* = try v.Screen.init(a, .{ .rows = rows, .cols = cols, .x_pixel = 0, .y_pixel = 0 });
+    return .{ .screen = screen, .width = cols, .height = rows, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+}
+fn expectRule(w: v.Window, y: u16) !void {
+    for (0..w.width) |x| try std.testing.expectEqualStrings("─", w.readCell(@intCast(x), y).?.char.grapheme);
+}
+
+test "scroll hint counts visual rows and clears unread output on fit, End and restore" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const tall = try testWindow(a, 48, 18);
+    const w = tall.child(.{ .height = 10 }); // four transcript rows
+    try ui.update(.{ .text = "a\nb\nc\nd\ne\nf\ng\nabcdefghijklmnopqrstuvwxyz" });
+    ui.scroll(-3);
+    try ui.render(a, w, &.{});
+    try ui.update(.{ .meter = .{} });
+    try ui.render(a, w, &.{});
+    try t.expectEqualStrings("  b", try rowText(a, w, 2));
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 6), " ↑ 3L · End ↓ ──"));
+    try ui.update(.{ .text = "!" }); // no extra line
+    try ui.render(a, w, &.{});
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 6), " ↓ new output · 3L · End ──"));
+    const narrow = theme.strip(w, 0, 14);
+    try ui.render(a, narrow, &.{});
+    try t.expectEqualStrings("──new 4L End──", try rowText(a, narrow, 6));
+    try ui.render(a, tall, &.{});
+    try expectRule(tall, 14);
+    try t.expect(ui.anchor != null and !ui.unread);
+    try ui.render(a, w, &.{});
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 6), " ↑ 3L · End ↓ ──"));
+    ui.scroll(3);
+    try ui.render(a, w, &.{});
+    try expectRule(w, 6);
+    for ([_]rt.Report{
+        .{ .reasoning = "thinking" },
+        .{ .reasoning = "..." },
+        .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "echo" } } },
+        .{ .tool_started = "x" },
+        .{ .tool_preview = .{ .id = "x", .text = "live", .total = 4 } },
+        .{ .tool_summary = .{ .id = "x", .output = "done", .code = 0, .failed = false, .bytes = 4, .ms = 1 } },
+    }) |report| {
+        ui.end();
+        ui.scroll(-1);
+        try ui.render(a, w, &.{});
+        try t.expect(mem.endsWith(u8, try rowText(a, w, 6), " ↑ 1L · End ↓ ──"));
+        try ui.update(report);
+        try ui.render(a, w, &.{});
+        try t.expect(mem.find(u8, try rowText(a, w, 6), "new output") != null);
+    }
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(a);
+    var engine = try rt.init(a, t.io, tmp.dir, &env, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .session_id = "test", .model = "m" }, false, .{});
+    defer engine.deinit();
+    try ui.restore(&engine);
+    try t.expect(ui.anchor == null and !ui.unread and ui.hidden_rows == 0);
+    try ui.render(a, w, &.{});
+    try expectRule(w, 6);
+}
+
+test "four-row header and tiny chrome stay clear of transcript and scroll hints" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    var editor: Editor = .{};
+    try editor.set(a, "X");
+    try ui.update(.{ .text = "a\nb\nc\nd\ne\nf" });
+    const screen = try testWindow(a, 32, 9);
+    for (0..32) |i| {
+        const cols: u16 = @intCast(32 - i);
+        const narrow = theme.strip(screen, 0, cols);
+        ui.end();
+        ui.home();
+        try ui.render(a, narrow, &editor);
+        try t.expect(mem.find(u8, try rowText(a, narrow, 5), "↑") != null);
+        try ui.update(.{ .text = "!" });
+        for ([_]u16{ 4, 1, 2, 3, 5, 6, 7, 8, 9 }) |rows| {
+            const w = narrow.child(.{ .height = rows });
+            try ui.render(a, w, &editor);
+            const x: u16 = @intFromBool(cols > 2);
+            if (rows >= 3) try t.expectEqualStrings("◆", w.readCell(x, 0).?.char.grapheme);
+            if (rows >= 2) try t.expectEqualStrings("●", w.readCell(x, rows - 1).?.char.grapheme);
+            const y = if (rows >= 4) rows - 3 else rows -| 2;
+            try t.expectEqualStrings("X", w.readCell(2 * x, y).?.char.grapheme);
+            if (cols > 2) try t.expectEqualStrings("❯", w.readCell(0, y).?.char.grapheme);
+            if (rows >= 4) try expectRule(w, rows - 2);
+            if (rows >= 5) try expectRule(w, 1);
+            if (rows >= 7) {
+                try t.expect(mem.find(u8, try rowText(a, w, y - 1), if (cols < 3) "↓" else "new") != null);
+                if (cols >= 5) for ([_]u16{ 0, cols - 1 }) |edge| try t.expectEqualStrings("─", w.readCell(edge, y - 1).?.char.grapheme);
+            }
+        }
+    }
+}
+
+test "Bash command anchor survives growing groups, live previews, tables and temporary fit" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const tall = try testWindow(a, 80, 48);
+    const short = tall.child(.{ .height = 9 });
+    const narrow = theme.strip(short, 0, 24);
+    for ([_][]const u8{ "first", "pin", "third", "fourth" }) |id| try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+    ui.scroll(-1);
+    try ui.render(a, short, &.{});
+    const pin = try rowText(a, short, 2);
+    try t.expect(mem.find(u8, pin, "$ pin") != null);
+    for ([_][]const u8{ "fifth", "sixth", "seventh" }) |id| {
+        try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+        try ui.update(.{ .tool_started = id });
+        for ([_][]const u8{ "1", "1\n2\n3", "1\n2\n3\n4\n5\n6" }) |preview| {
+            try ui.update(.{ .tool_preview = .{ .id = id, .text = preview, .total = preview.len } });
+            try ui.render(a, narrow, &.{});
+            try t.expect(mem.find(u8, try rowText(a, narrow, 2), "$ pin") != null);
+            try ui.render(a, tall, &.{});
+            try ui.render(a, short, &.{});
+            try t.expectEqualStrings(pin, try rowText(a, short, 2));
+        }
+        try ui.update(.{ .tool_summary = .{ .id = id, .output = "ok", .code = 0, .failed = false, .bytes = 2, .ms = 1 } });
+    }
+    try ui.update(.{ .text = "| Name | Value |\n|---|---|\n" });
+    for (0..5) |_| {
+        try ui.update(.{ .text = "| **item** | a longer wrapped value |\n" });
+        try ui.render(a, narrow, &.{});
+        try t.expect(mem.find(u8, try rowText(a, narrow, 2), "$ pin") != null);
+        try ui.render(a, short, &.{});
+        try t.expectEqualStrings(pin, try rowText(a, short, 2));
+    }
 }
 
 fn expectBashBorder(w: v.Window, y: u16) !void {

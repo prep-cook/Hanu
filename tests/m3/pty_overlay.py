@@ -35,6 +35,8 @@ def main():
             assert (top,down,up)==(0,3,0),(top,down,up)
             key(b'\x1b[F',tick);assert first_line(tail=True)>19900
             key(b'\x1b[H',tick);assert first_line()==0;key(b'q',b'Hanu')
+            key(b'\x0f',b'UNIQUE-REAL-EOF');key(b'\x1b[H','L · End ↓'.encode())
+            key(b'/help\r',b'/rewind [ID]')
             key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'(read only)');key(b'q',b'Hanu');assert len(lab.wires)==2
         with Terminal('raw-resumed',['--resume',sd.name,'--theme','moon']) as term:
             cwd=str(project/'bounded').encode();assert b'\x1b]7;file://'+socket.gethostname().encode()+cwd+b'\x1b\\' in term.raw and b'\x1b]2;'+cwd+b'\x1b\\' in term.raw
