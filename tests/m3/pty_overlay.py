@@ -6,7 +6,7 @@ from fixture import Lab, Terminal, answer, complete, locate, project, setup, too
 
 def main():
     setup();(project/'bounded').mkdir()
-    cmd="""cd bounded && python3 -c 'import sys; w=sys.stdout.buffer.write; w(b"\\x1b]2;UNTRUSTED-CAPTION\\x07"); [w(("line-%05d " % i + "b"*48 + "\\n").encode()) for i in range(20000)]; w(b"UNIQUE-REAL-EOF\\n")'"""
+    cmd="""cd bounded && python3 -c 'import sys; w=sys.stdout.buffer.write; w(b"\\x1b]2;UNTRUSTED-CAPTION\\x07"); [w(("line-%05d " % i + ("\\x1b[1mFail\\x1b[0med" if i in (10200,18500) else "b"*48) + "\\n").encode()) for i in range(20000)]; w(b"UNIQUE-REAL-EOF\\n")'"""
     def reply(b,i,c):return [complete(str(i),tool('big',cmd) if i==1 else answer('finished'))],False
     with Lab('bound',reply) as lab:
         with Terminal('bounded') as term:
@@ -18,14 +18,14 @@ def main():
             page=len(term.raw);key(b'/pag\t\r',b'512 KiB');assert b'bytes 0..524288' in term.raw[page:];assert b'UNTRUSTED-CAPTION' not in term.raw[page:] and b'\x1b]2;UNTRUSTED-CAPTION' not in term.raw
             tick=b'\x1b[?2026l'
             term.until(term.raw.index(b'512 KiB',page),[tick])
-            def first_line(tail=False):
+            def first_line(tail=False,offset=0):
                 # A one-column resize requests a full paint instead of a vaxis cell diff.
                 # Both widths fit every numbered body row, so neither wraps nor shifts the top.
                 rows,cols=termios.tcgetwinsize(term.fd);at=len(term.raw)
                 termios.tcsetwinsize(term.fd,(rows,111 if cols==110 else 110))
                 term.until(at,[b'Bash log pager']);term.until(at,[b'line-'])
                 start=term.raw.index(b'line-',at)+len(b'line-');term.until(start,[tick])
-                frame=term.raw[at:];offset=size-cap if tail else 0
+                frame=term.raw[at:];offset=size-cap if tail else offset
                 assert f'bytes {offset}..{offset+cap} of {size}'.encode() in frame
                 assert b'512 KiB window' in frame and (b'UNIQUE-REAL-EOF' in frame)==tail
                 return int(term.raw[start:start+5])
@@ -33,10 +33,25 @@ def main():
             key(b'\x1b[<64;3;4M',tick);up=first_line()
             print('SGR 1006 pager first lines (start, down, up):',top,down,up,flush=True)
             assert (top,down,up)==(0,3,0),(top,down,up)
+            # Reach the first seam via page keys. The partial last line counts once.
+            page_rows=32-5  # wrapped archive label occupies two rows
+            last=(cap-len(b'\x1b]2;UNTRUSTED-CAPTION\x07')+59)//60-page_rows
+            key(b'\x1b[6~'*((last+page_rows-1)//page_rows),tick)
+            assert first_line()==last
+            key(b'\x1b[<65;3;4M',tick);assert first_line(offset=cap//2)==last+3
+            key(b'\x1b[H',tick);assert first_line()==0
+            key(b'/\x1b[200~failed\x1b[201~\r',b'match')
+            def matched(line):
+                at=len(term.raw);rows,cols=termios.tcgetwinsize(term.fd)
+                termios.tcsetwinsize(term.fd,(rows,111 if cols==110 else 110))
+                term.until(at,[b'Bash log pager']);term.until(at,[tick])
+                frame=term.raw[at:];assert ('line-%05d'%line).encode() in frame and b'Failed' in frame,frame[-600:]
+            matched(10200);key(b'n',tick);matched(18500);key(b'N',tick);matched(10200)
+            print('middle window via PgDn + wheel; pasted /failed, n, N: 10200 18500 10200',flush=True)
             key(b'\x1b[F',tick);assert first_line(tail=True)>19900
             key(b'\x1b[H',tick);assert first_line()==0;key(b'q',b'Hanu')
             key(b'\x0f',b'UNIQUE-REAL-EOF');key(b'\x1b[H','L · End ↓'.encode())
-            key(b'/help\r',b'/rewind [ID]')
+            key(b'/help\r',b'/rewind [ID]');term.until(page,[b'n/N next/previous'])
             key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'(read only)');key(b'q',b'Hanu');assert len(lab.wires)==2
         with Terminal('raw-resumed',['--resume',sd.name,'--theme','moon']) as term:
             cwd=str(project/'bounded').encode();assert b'\x1b]7;file://'+socket.gethostname().encode()+cwd+b'\x1b\\' in term.raw and b'\x1b]2;'+cwd+b'\x1b\\' in term.raw

@@ -12,6 +12,17 @@ const theme = @import("theme.zig");
 pub const Row = struct { start: usize, end: usize, first: u32 = 0, count: u32 = 0 };
 const State = enum { normal, esc, esc_intermediate, csi, osc, string, osc_esc, string_esc };
 const Mode = enum { raw, prose, markdown };
+// A checkpoint carries only the VT/UTF-8 state, never the decoded window.
+pub const Decoder = struct {
+    state: State = .normal,
+    style: v.Style = .{},
+    params: [96]u8 = undefined,
+    pn: usize = 0,
+    overflow: bool = false,
+    utf: [4]u8 = undefined,
+    un: u3 = 0,
+    need: u3 = 0,
+};
 mode: Mode = .raw,
 preview: bool = false,
 media_cache: media.Cache = .{},
@@ -19,14 +30,8 @@ parts: std.ArrayList(Markdown.Part) = .empty,
 text: std.ArrayList(u8) = .empty,
 runs: std.ArrayList(Run) = .empty,
 rows: std.ArrayList(Row) = .empty,
-state: State = .normal,
-style: v.Style = .{},
-params: [96]u8 = undefined,
-pn: usize = 0,
-overflow: bool = false,
-utf: [4]u8 = undefined,
-un: u3 = 0,
-need: u3 = 0,
+decoder: Decoder = .{},
+text_limit: usize = std.math.maxInt(usize),
 width: u16 = 0,
 laid: usize = 0,
 pub fn deinit(d: *Doc, a: A) void {
@@ -41,18 +46,17 @@ pub fn reset(d: *Doc) void {
     d.text.clearRetainingCapacity();
     d.runs.clearRetainingCapacity();
     d.rows.clearRetainingCapacity();
-    d.state = .normal;
-    d.style = .{};
-    d.un = 0;
+    d.decoder = .{};
     d.width = 0;
     d.laid = 0;
 }
 fn emit(d: *Doc, a: A, bytes: []const u8) !void {
+    if (bytes.len > d.text_limit -| d.text.items.len) return error.TextTooLong;
     const prior = if (d.runs.getLastOrNull()) |r| r.style else v.Style{};
-    if (!v.Style.eql(d.style, prior)) try d.runs.append(a, .{ .at = d.text.items.len, .style = d.style });
+    if (!v.Style.eql(d.decoder.style, prior)) try d.runs.append(a, .{ .at = d.text.items.len, .style = d.decoder.style });
     try d.text.appendSlice(a, bytes);
 }
-fn sgr(d: *Doc) void {
+fn sgr(d: *Decoder) void {
     if (d.overflow) return;
     var vals: [48]u16 = undefined;
     var n: usize = 0;
@@ -103,7 +107,8 @@ fn sgr(d: *Doc) void {
         else => {},
     };
 }
-fn code(d: *Doc, a: A, cp: u21, bytes: []const u8) !void {
+fn code(doc: *Doc, a: A, cp: u21, bytes: []const u8) !void {
+    const d = &doc.decoder;
     switch (d.state) {
         .osc, .string, .osc_esc, .string_esc => {
             const osc = d.state == .osc or d.state == .osc_esc;
@@ -151,7 +156,7 @@ fn code(d: *Doc, a: A, cp: u21, bytes: []const u8) !void {
         },
         .csi => {
             if (cp >= 0x40 and cp <= 0x7e) {
-                if (cp == 'm') d.sgr();
+                if (cp == 'm') sgr(d);
                 d.state = .normal;
             } else if (cp <= 127 and d.pn < d.params.len) {
                 d.params[d.pn] = @intCast(cp);
@@ -160,17 +165,18 @@ fn code(d: *Doc, a: A, cp: u21, bytes: []const u8) !void {
         },
         .normal => {
             if (cp == '\t') {
-                try d.emit(a, "    ");
+                try doc.emit(a, "    ");
             } else if (cp == '\n' or cp == 0x2028 or cp == 0x2029) {
-                try d.emit(a, "\n");
+                try doc.emit(a, "\n");
             } else if (cp >= 32 and !(cp >= 127 and cp <= 159)) {
-                try d.emit(a, bytes);
+                try doc.emit(a, bytes);
             }
         },
         else => unreachable,
     }
 }
-pub fn append(d: *Doc, a: A, bytes: []const u8) !void {
+pub fn append(doc: *Doc, a: A, bytes: []const u8) !void {
+    const d = &doc.decoder;
     for (bytes) |b| {
         if (d.un != 0) {
             if ((b & 0xc0) == 0x80) {
@@ -180,29 +186,30 @@ pub fn append(d: *Doc, a: A, bytes: []const u8) !void {
                     const raw = d.utf[0..d.un];
                     d.un = 0;
                     const cp = std.unicode.utf8Decode(raw) catch {
-                        try d.code(a, 0xfffd, "�");
+                        try doc.code(a, 0xfffd, "�");
                         continue;
                     };
-                    try d.code(a, cp, raw);
+                    try doc.code(a, cp, raw);
                 }
                 continue;
             }
             d.un = 0;
-            try d.code(a, 0xfffd, "�");
+            try doc.code(a, 0xfffd, "�");
         }
         if (b < 0xa0) {
-            try d.code(a, b, &.{b});
+            try doc.code(a, b, &.{b});
         } else if (std.unicode.utf8ByteSequenceLength(b)) |n| {
             d.need = n;
             d.utf[0] = b;
             d.un = 1;
-        } else |_| try d.code(a, 0xfffd, "�");
+        } else |_| try doc.code(a, 0xfffd, "�");
     }
 }
-pub fn finish(d: *Doc, a: A) !void {
+pub fn finish(doc: *Doc, a: A) !void {
+    const d = &doc.decoder;
     if (d.un != 0) {
         d.un = 0;
-        try d.code(a, 0xfffd, "�");
+        try doc.code(a, 0xfffd, "�");
     }
 }
 pub fn replace(d: *Doc, a: A, bytes: []const u8) !void {

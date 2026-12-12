@@ -213,7 +213,8 @@ fn submit(s: *App) !void {
             "/logs pick a Bash call · /pager latest · Ctrl+P log or picker · b back to calls\n" ++
             "PgUp/PgDn, wheel, Home/End · Ctrl+O Bash · Ctrl+T Thinking · Alt/Shift+Enter newline\n" ++
             "Up/Down lines or history at edges · Ctrl+A/E line start/end · Ctrl+U/K erase to start/end\n" ++
-            "Ctrl/Alt+Left/Right or Alt+B/F move by word · Ctrl+W or Alt+Backspace erase word");
+            "Ctrl/Alt+Left/Right or Alt+B/F move by word · Ctrl+W or Alt+Backspace erase word\n" ++
+            "Pager and context: / find (smart case) · Enter search · n/N next/previous · Esc cancel");
     } else if (std.mem.eql(u8, line, "/image") or std.mem.startsWith(u8, line, "/image ")) {
         const path = std.mem.trim(u8, line[6..], " ");
         if (path.len == 0 or std.mem.findScalar(u8, path, '\n') != null) return s.note("Usage: /image PATH (local file)");
@@ -272,7 +273,13 @@ pub fn event(s: *App, e: input.Event) !void {
         .wheel => |dy| {
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
-            if (s.overlay) |*o| o.scroll(@as(i64, dy) * 3) else s.view.scroll(@as(i64, dy) * 3);
+            const by = @as(i64, dy) * 3;
+            if (s.overlay) |*o| {
+                o.scroll(by) catch |err| {
+                    s.closeOverlay();
+                    try s.view.note(@errorName(err));
+                };
+            } else s.view.scroll(by);
         },
         .key => |k| {
             const modal: ?Overlay.Action = blk: {
@@ -287,7 +294,7 @@ pub fn event(s: *App, e: input.Event) !void {
                     }
                     break :blk null;
                 };
-                const act: Overlay.Action = if (k.pasted) .none else o.key(k.k) catch |err| close: {
+                const act: Overlay.Action = o.key(k.k, k.pasted) catch |err| close: {
                     try s.view.note(@errorName(err));
                     break :close .close;
                 };
@@ -767,4 +774,53 @@ test "smart Ctrl+P, /logs and /pager open the selected archive or inline output 
     try s.decoder.feed(&s, "q/pager\r");
     try t.expectEqualStrings("first full output\n", s.overlay.?.body.text.items);
     try t.expect(engine.queue.popCommand(s.io) == null);
+}
+
+test "search owns q b Esc and bounded single-line pasted text without touching the draft" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.stop();
+    try s.editor.set(s.a, "keep");
+    s.overlay = .{ .kind = .pager, .a = s.a, .from_logs = true };
+    try s.overlay.?.body.replace(s.a, "a match: 问题");
+    try s.decoder.feed(&s, "\x1b[200~/qb\r\x1b[201~");
+    try t.expect(s.overlay != null and s.overlay.?.find.input == null);
+    try s.decoder.feed(&s, "/qb");
+    try t.expect(s.overlay != null and s.overlay.?.kind == .pager);
+    try t.expectEqual(2, s.overlay.?.find.input.?.len);
+    try s.decoder.feed(&s, "\x7f\x1b");
+    try t.expectEqual(1, s.overlay.?.find.input.?.len);
+    try s.decoder.expire(&s);
+    try t.expect(s.overlay != null and s.overlay.?.find.input == null);
+    try s.decoder.feed(&s, "/\x1b[200~问\n\x07题\r\x1b[201~");
+    try t.expectEqual("问题".len, s.overlay.?.find.input.?.len);
+    try t.expect(s.overlay.?.find.hit == null);
+    try s.decoder.feed(&s, "\r");
+    try t.expectEqual("a match: ".len, s.overlay.?.find.hit.?);
+    const long: [256]u8 = @splat('a');
+    try s.decoder.feed(&s, "/\x1b[200~" ++ long[0..255] ++ "界aa\x1b[201~");
+    const q = &s.overlay.?.find.input.?;
+    try t.expectEqualStrings(&long, q.buf[0..q.len]);
+    try t.expectEqualStrings("keep", s.editor.bytes.items);
+}
+
+test "wheel and keyboard close the pager on a short archive read" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.stop();
+    for ([_][]const u8{ "\x1b[<65;3;4M", "\x1b[B" }) |keys| {
+        const file = try tmp.dir.createFile(t.io, "log", .{ .read = true });
+        try file.setLength(t.io, 1024 * 1024);
+        s.overlay = .{ .kind = .pager, .a = s.a, .archive = .{ .io = t.io, .file = file, .name = try s.a.dupe(u8, "log"), .size = try file.length(t.io) } };
+        const o = &s.overlay.?;
+        _ = try o.archive.?.window(s.a, &o.body, &o.info, .{ .raw = 0 });
+        try file.setLength(t.io, 0);
+        try s.decoder.feed(&s, keys);
+        try t.expect(s.overlay == null);
+        try t.expectEqualStrings("EndOfStream", s.view.hint.items);
+    }
 }

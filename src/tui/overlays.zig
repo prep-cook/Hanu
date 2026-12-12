@@ -13,13 +13,15 @@ const O = @This();
 const Entry = struct { id: m.NodeId, label: []const u8 };
 const Kind = enum { tree, context, logs, pager };
 const notice = "Rewinds conversation tree, working/context.jsonl, ShellSnapshot and WS chain ONLY. Workspace files and Git are NOT reverted.";
-const pager_limit = 512 * 1024;
-const Archive = struct { file: Io.File, io: Io, name: []const u8, size: u64, offset: u64 = 0 };
+const Archive = @import("pager.zig");
+const Find = @import("find.zig");
 kind: Kind,
 a: A,
 info: Doc = .{},
 body: Doc = .{},
 archive: ?Archive = null,
+find: Find = .{},
+height: u16 = 0,
 entries: std.ArrayList(Entry) = .empty,
 // App holds the view mutex for all modal input and painting. Keep ordinals,
 // never pointers into the growing transcript or copies of unselected logs.
@@ -85,39 +87,6 @@ pub fn context(a: A, r: *rt) !O {
     try o.body.replace(a, snap.bytes);
     return o;
 }
-// Reuse one bounded window and keep the decoder alive across chunk boundaries.
-fn load(o: *O, r: *Io.Reader, size: u64, offset: u64, buf: []u8) !void {
-    o.body.reset();
-    var left: usize = @min(size - offset, pager_limit);
-    try o.body.text.ensureTotalCapacityPrecise(o.a, left);
-    var leading = offset != 0;
-    while (left != 0) {
-        const part = buf[0..@min(buf.len, left)];
-        try r.readSliceAll(part);
-        var start: usize = 0;
-        if (leading) {
-            while (start < part.len and part[start] & 0xc0 == 0x80) start += 1;
-            leading = start == part.len;
-        }
-        try o.body.append(o.a, part[start..]);
-        left -= part.len;
-    }
-    try o.body.finish(o.a);
-}
-fn window(o: *O, offset: u64) !void {
-    const arc = &o.archive.?;
-    var reader = arc.file.reader(arc.io, &.{});
-    try reader.seekTo(offset);
-    var buf: [8192]u8 = undefined;
-    try o.load(&reader.interface, arc.size, offset, &buf);
-    arc.offset = offset;
-    const label = if (arc.size > pager_limit)
-        try o.a.print("bytes {d}..{d} of {d} · 512 KiB window · artifacts/{s}", .{ offset, offset + pager_limit, arc.size, arc.name })
-    else
-        try o.a.print("artifacts/{s} · {d} bytes", .{ arc.name, arc.size });
-    defer o.a.free(label);
-    try o.info.replace(o.a, label);
-}
 pub fn pager(a: A, runtime: *rt, archive: ?[]const u8, inline_doc: *const Doc) !O {
     var o: O = .{ .kind = .pager, .a = a };
     errdefer o.deinit();
@@ -127,7 +96,7 @@ pub fn pager(a: A, runtime: *rt, archive: ?[]const u8, inline_doc: *const Doc) !
             errdefer file.close(runtime.io);
             break :blk .{ .file = file, .io = runtime.io, .size = try file.length(runtime.io), .name = try a.dupe(u8, Io.Dir.path.basename(path)) };
         };
-        try o.window(0);
+        _ = try o.archive.?.window(a, &o.body, &o.info, .{ .raw = 0 });
     } else {
         try o.info.replace(a, "inline output");
         try o.body.text.appendSlice(a, inline_doc.text.items);
@@ -150,31 +119,89 @@ fn last(o: *const O) usize {
     const trailing = o.kind == .pager and std.mem.endsWith(u8, o.body.text.items, "\n");
     return o.body.rows.items.len -| @intFromBool(trailing) -| o.page;
 }
-pub fn scroll(o: *O, by: i64) void {
+fn layout(o: *O, width: u16) !void {
+    if (o.info.text.items.len != 0) try o.info.layout(o.a, width);
+    o.page = @max(1, o.height -| 3 -| o.info.rows.items.len);
+    if (!o.picker()) try o.body.layout(o.a, width);
+}
+fn rowAt(o: *const O, pos: usize) usize {
+    const rows = o.body.rows.items;
+    var lo: usize = 0;
+    var hi = rows.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (rows[mid].start <= pos) lo = mid + 1 else hi = mid;
+    }
+    return lo -| 1;
+}
+fn firstByte(o: *const O) usize {
+    return if (o.top < o.body.rows.items.len) o.body.rows.items[o.top].start else 0;
+}
+pub fn scroll(o: *O, by: i64) !void {
+    o.find.moved();
     const pos = if (o.picker()) &o.selected else &o.top;
+    if (o.archive) |*arc| {
+        const down = by > 0 and o.top == o.last() and arc.end < arc.size;
+        const up = by < 0 and o.top == 0 and arc.offset > 0;
+        if (down or up) {
+            const width = o.body.width;
+            const at = try arc.window(o.a, &o.body, &o.info, .{
+                .raw = if (down) arc.end else arc.offset,
+                .seed = if (down) arc.start else null,
+                .delta = @as(i64, @intCast(o.firstByte())) - @as(i64, @intCast(if (down) o.body.text.items.len else 0)),
+            });
+            try o.layout(width);
+            o.top = o.rowAt(at);
+        }
+    }
     pos.* = @intCast(std.math.clamp(@as(i64, @intCast(pos.*)) +| by, 0, @as(i64, @intCast(o.last()))));
 }
+fn seek(o: *O, reverse: bool) !void {
+    const width = o.body.width;
+    try o.find.seek(o.a, &o.body, if (o.archive) |*arc| arc else null, &o.info, o.firstByte(), reverse);
+    if (o.find.hit) |at| {
+        if (o.find.scan != null) return;
+        try o.layout(width);
+        o.top = @min(o.rowAt(at), o.last());
+    }
+}
 pub const Action = union(enum) { none, close, logs, pager, rewind: m.NodeId };
-pub fn key(o: *O, k: v.Key) !Action {
+pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
+    if (!o.picker() and o.find.input != null) {
+        if (o.find.edit(k, pasted)) try o.seek(false);
+        return .none;
+    }
+    if (pasted) return .none;
+    if (!o.picker()) {
+        if (k.matches('/', .{})) {
+            o.find.input = .{};
+            return .none;
+        }
+        const prev = k.matches('N', .{}) or k.matches('n', .{ .shift = true });
+        if (prev or k.matches('n', .{})) {
+            try o.seek(prev);
+            return .none;
+        }
+    }
     if (k.matches('q', .{}) or k.codepoint == v.Key.escape) return .close;
     if (o.backToLogs() and (k.matches('b', .{}) or k.matches(v.Key.backspace, .{}))) return .logs;
     switch (k.codepoint) {
-        v.Key.up => o.scroll(-1),
-        v.Key.down => o.scroll(1),
-        v.Key.page_up => o.scroll(-@as(i64, @intCast(o.page))),
-        v.Key.page_down => o.scroll(@intCast(o.page)),
+        v.Key.up => try o.scroll(-1),
+        v.Key.down => try o.scroll(1),
+        v.Key.page_up => try o.scroll(-@as(i64, @intCast(o.page))),
+        v.Key.page_down => try o.scroll(@intCast(o.page)),
         v.Key.home, v.Key.end => {
             const end = k.codepoint == v.Key.end;
-            if (o.archive) |arc| {
-                const offset = if (end) arc.size -| pager_limit else 0;
-                if (arc.offset != offset) try o.window(offset);
-                if (o.body.rows.items.len == 0) {
-                    // Clamp against the new header height and wrapped rows on the next paint.
-                    o.top = if (end) std.math.maxInt(i64) else 0;
-                    return .none;
+            o.find.moved();
+            if (o.archive) |*arc| {
+                if (if (end) arc.end < arc.size else arc.offset > 0) {
+                    const width = o.body.width;
+                    _ = try arc.window(o.a, &o.body, &o.info, .{ .raw = if (end) arc.size else 0 });
+                    if (width != 0) try o.layout(width);
                 }
             }
-            o.scroll(if (end) std.math.maxInt(i64) else std.math.minInt(i64));
+            const pos = if (o.picker()) &o.selected else &o.top;
+            pos.* = if (!end) 0 else if (!o.picker() and o.body.rows.items.len == 0) std.math.maxInt(i64) else o.last();
         },
         v.Key.enter => if (o.picker() and o.selected < o.entryCount()) {
             if (o.kind == .logs) return .pager;
@@ -204,7 +231,8 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     const end = pal.write(win, 0, 1, title, .{ .fg = pal.iris, .bg = pal.overlay, .bold = true });
     if (win.width -| end > badge.len + 1) _ = pal.write(win, 0, win.width - 1 - @as(u16, @intCast(badge.len)), badge, .{ .fg = pal.foam, .bg = pal.surface });
     pal.rule(win, 1, pal.highlight_med);
-    if (o.info.text.items.len != 0) try o.info.layout(o.a, win.width);
+    o.height = win.height;
+    try o.layout(win.width);
     const footer = win.height - 1;
     var y: u16 = 2;
     for (o.info.rows.items) |row| {
@@ -212,7 +240,6 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         o.info.paint(pal, win, y, row, .{ .fg = pal.subtle });
         y += 1;
     }
-    o.page = @max(1, footer -| y);
     if (o.picker()) {
         o.top = std.math.clamp(o.top, o.selected + 1 -| o.page, o.selected);
         for (o.top..o.entryCount()) |i| {
@@ -230,20 +257,23 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
             y += 1;
         }
     } else {
-        try o.body.layout(o.a, win.width);
+        if (o.find.hit) |at| o.top = o.rowAt(at);
         o.top = @min(o.top, o.last());
         for (o.body.rows.items[o.top..]) |row| {
             if (y >= footer) break;
             o.body.paint(pal, win, y, row, .{});
+            o.find.highlight(win, pal, y, o.body.text.items, row);
             y += 1;
         }
     }
     const hint = if (o.picker())
         " ↑/↓ · PgUp/PgDn · Enter selects · Esc/q closes"
+    else if (try o.find.hint(frame)) |msg|
+        msg
     else if (o.backToLogs())
-        " b calls · PgUp/PgDn · Home/End · wheel · Esc/q closes"
+        " b calls · / find · n/N next/prev · PgUp/PgDn · Home/End · wheel · Esc/q closes"
     else
-        " PgUp/PgDn · Home/End · wheel · Esc/q closes";
+        " / find · n/N next/prev · PgUp/PgDn · Home/End · wheel · Esc/q closes";
     try Doc.label(frame, pal, win, footer, hint, .{ .fg = pal.subtle });
 }
 
@@ -262,23 +292,50 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
     var buf: [20]u8 = undefined;
     var rd = Io.Reader.fixed(bytes);
     const cap = smith.valueRangeAtMost(u16, 0, @intCast(bytes.len));
-    try o.load(&rd, cap, 0, buf[0..smith.valueRangeAtMost(u8, 1, buf.len)]);
+    try Archive.read(&o.body, a, &rd, cap, buf[0..smith.valueRangeAtMost(u8, 1, buf.len)]);
+    try o.body.finish(a);
     var oracle: Doc = .{};
     try oracle.replace(a, bytes[0..cap]);
     try t.expectEqualStrings(oracle.text.items, o.body.text.items);
     try t.expect(std.unicode.utf8ValidateSlice(o.body.text.items));
     try t.expect(std.mem.findAny(u8, o.body.text.items, "\x07\x1b") == null);
     for (0..smith.valueRangeAtMost(u8, 0, 16)) |i| try o.entries.append(a, .{ .id = @fromBackingInt(i), .label = "entry" });
-    const keys = [_]u21{ v.Key.home, v.Key.end, v.Key.page_up, v.Key.page_down, v.Key.up, v.Key.down, v.Key.enter, v.Key.backspace, v.Key.escape, 'b', 'q' };
+    const keys = [_]u21{ v.Key.home, v.Key.end, v.Key.page_up, v.Key.page_down, v.Key.up, v.Key.down, v.Key.enter, v.Key.backspace, v.Key.escape, 'b', 'q', '/', 'n', 'N' };
     for (0..20) |_| {
         o.kind = smith.value(Kind);
         try o.body.layout(a, smith.valueRangeAtMost(u8, 1, 40));
         o.page = smith.valueRangeAtMost(u8, 1, 22);
-        o.scroll(smith.value(i8));
-        const act = try o.key(.{ .codepoint = keys[smith.valueRangeAtMost(u8, 0, keys.len - 1)] });
+        try o.scroll(smith.value(i8));
+        const act = try o.key(.{ .codepoint = keys[smith.valueRangeAtMost(u8, 0, keys.len - 1)] }, smith.value(bool));
         if (act == .rewind) try t.expect(o.kind == .tree and o.entries.items[o.selected].id == act.rewind);
         if (o.picker()) try t.expect(o.selected < @max(1, o.entryCount())) else try t.expect(o.top <= o.last());
         for (o.body.rows.items) |row| try t.expect(std.unicode.utf8ValidateSlice(o.body.text.items[row.start..row.end]));
+    }
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "archive", .{ .read = true });
+    defer file.close(t.io);
+    try file.writePositionalAll(t.io, bytes, 0);
+    o = .{ .a = a, .kind = .pager, .height = 10, .archive = .{ .io = t.io, .file = file, .name = "archive", .size = bytes.len, .span = 80 } };
+    _ = try o.archive.?.window(a, &o.body, &o.info, .{ .raw = 0 });
+    try o.layout(32);
+    o.top = o.last();
+    try o.scroll(3);
+    try t.expect(o.archive.?.offset > 0);
+    _ = try o.key(.{ .codepoint = '/' }, false);
+    _ = try o.key(.{ .codepoint = 'x', .text = bytes }, true);
+    const input = &o.find.input.?;
+    try t.expect(std.unicode.utf8ValidateSlice(input.buf[0..input.len]));
+    try t.expect(std.mem.findAny(u8, input.buf[0..input.len], "\x1b\r\n\x07") == null);
+    _ = try o.key(.{ .codepoint = 'x' }, false);
+    for ([_]u21{ v.Key.enter, 'n', 'N', v.Key.home, v.Key.end, v.Key.up }) |cp| {
+        o.height = smith.valueRangeAtMost(u8, 1, 24);
+        try o.layout(smith.valueRangeAtMost(u8, 1, 80));
+        try o.scroll(smith.value(i8));
+        _ = try o.key(.{ .codepoint = cp }, false);
+        try t.expect(o.top <= o.last() and o.archive.?.end <= bytes.len);
+        try t.expect(std.unicode.utf8ValidateSlice(o.body.text.items));
+        try t.expect(std.mem.findAny(u8, o.body.text.items, "\x1b\x07") == null);
     }
 }
 
@@ -361,14 +418,14 @@ test "logs reuse the rewind selector, show live call states and navigate by page
     try t.expectEqualStrings("▸", w.readCell(0, 8).?.char.grapheme);
     o.page = 3;
     for ([_]u21{ v.Key.up, v.Key.page_up, v.Key.home, v.Key.down, v.Key.page_down, v.Key.end }, [_]usize{ 5, 2, 0, 1, 4, 6 }) |k, i| {
-        try t.expect(try o.key(.{ .codepoint = k }) == .none);
+        try t.expect(try o.key(.{ .codepoint = k }, false) == .none);
         try t.expectEqual(i, o.selected);
     }
-    try t.expect(try o.key(.{ .codepoint = v.Key.enter }) == .pager);
+    try t.expect(try o.key(.{ .codepoint = v.Key.enter }, false) == .pager);
     o.kind = .pager;
     try o.render(a, w, pal);
     try t.expectEqualStrings("b", w.readCell(1, 9).?.char.grapheme);
-    try t.expect(try o.key(.{ .codepoint = v.Key.backspace }) == .logs);
+    try t.expect(try o.key(.{ .codepoint = v.Key.backspace }, false) == .logs);
 }
 
 test "pager End and Home seek a single validated 512 KiB window across a UTF-8 boundary" {
@@ -382,16 +439,23 @@ test "pager End and Home seek a single validated 512 KiB window across a UTF-8 b
     defer engine.deinit();
     try tmp.dir.createDirPath(t.io, "artifacts");
     const path = "artifacts/1-" ++ @as([64]u8, @splat('a')) ++ ".log";
-    const size = 3 * pager_limit;
+    const size = 3 * Archive.limit;
     const marker = "UNIQUE-FINAL-LINE\n";
     {
         const f = try tmp.dir.createFile(t.io, path, .{});
         defer f.close(t.io);
         var chunk: [4096]u8 = @splat('x');
         for (0..64) |i| chunk[i * 64 + 63] = '\n';
-        for (0..size / chunk.len) |i| try f.writePositionalAll(t.io, &chunk, i * chunk.len);
+        for (0..size / chunk.len) |i| {
+            for (0..64) |j| _ = try std.fmt.bufPrint(chunk[j * 64 ..][0..6], "{d:0>6}", .{i * 64 + j});
+            try f.writePositionalAll(t.io, &chunk, i * chunk.len);
+        }
+        try f.writePositionalAll(t.io, "\x1b[31mred\x1b[0m", Archive.limit + 1024 + 12);
+        try f.writePositionalAll(t.io, "\x1b]2;UNTRUSTED-CAPTION\x07", Archive.limit + 2048);
+        try f.writePositionalAll(t.io, "\x1b[1mfail\x1b[0med", Archive.limit + 32768 - 9);
+        try f.writePositionalAll(t.io, "Failed", size - 2048);
         try f.writePositionalAll(t.io, "HEAD\n", 0);
-        try f.writePositionalAll(t.io, "界TAIL\n", size - pager_limit - 1);
+        try f.writePositionalAll(t.io, "界TAIL\n", size - Archive.limit - 1);
         try f.writePositionalAll(t.io, "\n" ++ marker, size - marker.len - 1);
     }
     var o = try pager(a, &engine, path, &.{});
@@ -405,23 +469,63 @@ test "pager End and Home seek a single validated 512 KiB window across a UTF-8 b
     defer vx.deinit(a, tty.writer());
     try vx.resize(a, tty.writer(), .{ .rows = 12, .cols = 90, .x_pixel = 0, .y_pixel = 0 });
     for ([_]?u21{ null, v.Key.end, v.Key.home }) |keycode| {
-        if (keycode) |k| _ = try o.key(.{ .codepoint = k });
+        if (keycode) |k| _ = try o.key(.{ .codepoint = k }, false);
         try o.render(ar.allocator(), vx.window(), theme.palette(.main));
         const text = o.body.text.items;
         if (keycode == v.Key.end) {
             try t.expect(std.mem.startsWith(u8, o.info.text.items, "bytes 1048576..1572864"));
-            try t.expectEqual(@as(usize, pager_limit - 2), text.len);
+            try t.expectEqual(@as(usize, Archive.limit - 2), text.len);
             try t.expect(std.mem.startsWith(u8, text, "TAIL\n"));
             try t.expect(o.top > 0 and o.top == o.last());
             const bottom = o.body.rows.items[o.top + o.page - 1];
             try t.expectEqualStrings(marker, text[bottom.start..]);
         } else {
             try t.expect(std.mem.startsWith(u8, o.info.text.items, "bytes 0..524288"));
-            try t.expectEqual(@as(usize, pager_limit), text.len);
+            try t.expectEqual(@as(usize, Archive.limit), text.len);
             try t.expect(o.top == 0 and std.mem.startsWith(u8, text, "HEAD\n"));
             try t.expect(std.mem.find(u8, text, marker) == null);
         }
     }
+    for ([_]u21{ v.Key.down, v.Key.page_down }) |k| {
+        o.top = o.last();
+        const before = try lineNumber(&o);
+        const step = if (k == v.Key.down) 1 else o.page;
+        _ = try o.key(.{ .codepoint = k }, false);
+        try t.expectEqual(Archive.limit / 2, o.archive.?.offset);
+        try t.expectEqual(before + step, try lineNumber(&o));
+        o.top = 0;
+        const first = try lineNumber(&o);
+        _ = try o.key(.{ .codepoint = if (k == v.Key.down) v.Key.up else v.Key.page_up }, false);
+        try t.expectEqual(0, o.archive.?.offset);
+        try t.expectEqual(first - step, try lineNumber(&o));
+    }
+    o.top = o.last();
+    const edge = try lineNumber(&o);
+    try o.scroll(3);
+    try t.expectEqual(edge + 3, try lineNumber(&o));
+    o.top = 0;
+    const first = try lineNumber(&o);
+    try o.scroll(-3);
+    try t.expectEqual(first - 3, try lineNumber(&o));
+    _ = try o.key(.{ .codepoint = v.Key.home }, false);
+    try lookup(&o, "UNTRUSTED-CAPTION");
+    try t.expectEqual(.missing, o.find.status);
+    try t.expectEqual(0, o.archive.?.offset);
+    try lookup(&o, "failed");
+    try t.expectEqual(.found, o.find.status);
+    try t.expectEqualStrings("failed", o.body.text.items[o.find.hit.?..][0..6]);
+    try t.expect(o.archive.?.offset > 0 and o.archive.?.end < size);
+    try t.expect(o.firstByte() <= o.find.hit.? and o.find.hit.? - o.firstByte() < 64);
+    _ = try o.key(.{ .codepoint = 'n' }, false);
+    try t.expectEqualStrings("Failed", o.body.text.items[o.find.hit.?..][0..6]);
+    _ = try o.key(.{ .codepoint = 'N' }, false);
+    try t.expectEqualStrings("failed", o.body.text.items[o.find.hit.?..][0..6]);
+    const old = o.top;
+    const offset = o.archive.?.offset;
+    try lookup(&o, "UNTRUSTED-CAPTION");
+    try t.expectEqual(.missing, o.find.status);
+    try t.expect(o.top == old and offset == o.archive.?.offset);
+    try t.expect(o.body.text.capacity <= Archive.limit);
 }
 
 test "pager repaints blank cells, raw text and SGR resets in the active palette" {
@@ -451,4 +555,75 @@ test "pager repaints blank cells, raw text and SGR resets in the active palette"
             try t.expectEqual(v.Color.default, win.readCell(x, 3).?.style.bg);
         }
     }
+}
+
+fn lookup(o: *O, text: []const u8) !void {
+    _ = try o.key(.{ .codepoint = '/' }, false);
+    _ = try o.key(.{ .codepoint = 'x', .text = text }, true);
+    _ = try o.key(.{ .codepoint = v.Key.enter }, false);
+}
+fn lineNumber(o: *const O) !usize {
+    return std.fmt.parseUnsigned(usize, o.body.text.items[o.firstByte()..][0..6], 10);
+}
+
+test "context and inline pager share smart case, highlights, wrap and miss position" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var screen = try v.Screen.init(a, .{ .cols = 48, .rows = 7, .x_pixel = 0, .y_pixel = 0 });
+    const w: v.Window = .{ .screen = &screen, .width = 48, .height = 7, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const pal = theme.palette(.moon);
+    for ([_]Kind{ .context, .pager }) |kind| {
+        var o: O = .{ .kind = kind, .a = a };
+        try o.body.replace(a, "A\x1b[31mlpha\x1b[0m alpha\nother\nlast\nALPHA\nend");
+        try o.render(a, w, pal);
+        try lookup(&o, "alpha");
+        try t.expectEqual(0, o.find.hit.?);
+        try o.render(a, w, pal);
+        try t.expectEqual(pal.gold, w.readCell(3, 2).?.style.bg);
+        try t.expectEqual(pal.foam, w.readCell(6, 2).?.style.bg);
+        try t.expectEqual(v.Color.default, w.readCell(5, 2).?.style.bg);
+        _ = try o.key(.{ .codepoint = 'n' }, false);
+        try t.expectEqual(6, o.find.hit.?);
+        _ = try o.key(.{ .codepoint = 'N' }, false);
+        _ = try o.key(.{ .codepoint = 'N' }, false);
+        try t.expectEqual(.wrapped, o.find.status);
+        try t.expectEqual(1, o.top);
+        try lookup(&o, "Alpha");
+        try t.expectEqual(.wrapped, o.find.status);
+        try t.expectEqual(0, o.find.hit.?);
+        _ = try o.key(.{ .codepoint = 'n' }, false);
+        try t.expectEqual(.wrapped, o.find.status);
+        try o.scroll(1);
+        try lookup(&o, "aLPha");
+        try t.expectEqual(.missing, o.find.status);
+        try t.expectEqual(1, o.top);
+    }
+}
+
+test "archive scan pauses at 16 MiB and resumes with decoder and overlap intact" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "big", .{ .read = true });
+    const boundary = Archive.limit + 16 * 1024 * 1024;
+    try file.writePositionalAll(t.io, "fail\x1b[0med\n", boundary - 6);
+    var o: O = .{ .a = a, .kind = .pager, .height = 12, .archive = .{ .file = file, .io = t.io, .size = try file.length(t.io), .name = try a.dupe(u8, "big") } };
+    defer o.deinit();
+    _ = try o.archive.?.window(a, &o.body, &o.info, .{ .raw = 0 });
+    try o.layout(80);
+    try lookup(&o, "failed");
+    try t.expectEqual(.limited, o.find.status);
+    try t.expectEqual(boundary, o.find.scan.?.pos);
+    try t.expect(std.mem.find(u8, (try o.find.hint(a)).?, "n/N continue") != null);
+    try t.expectEqual(0, o.archive.?.offset);
+    _ = try o.key(.{ .codepoint = 'n' }, false);
+    try t.expectEqual(.found, o.find.status);
+    try t.expectEqualStrings("failed\n", o.body.text.items[o.find.hit.?..]);
+    _ = try o.key(.{ .codepoint = 'N' }, false);
+    try t.expectEqual(.limited, o.find.status);
+    _ = try o.key(.{ .codepoint = 'N' }, false);
+    try t.expectEqual(.wrapped, o.find.status);
 }
