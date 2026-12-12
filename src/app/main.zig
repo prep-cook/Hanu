@@ -20,6 +20,8 @@ const usage =
     \\         --extra-headers JSON. While busy, input lines steer; /retry on|off|status; Esc/Ctrl-C cancels.
     \\         TUI: --theme main|moon|dawn (default main); /theme [main|moon|dawn] selects or cycles.
     \\         Local controls: /rewind ID, /branch NAME [ID], /segment, /clear (also with -p).
+    \\         Navigation does not revert workspace files or Git.
+    \\         /ack-effects unlocks a resumed session after you check pending effects; no automatic rerun.
     \\Environment: HANU_BASE_URL, HANU_MODEL, HANU_CONTEXT_WINDOW, HANU_TRANSPORT, HANU_API_KEY_ENV, HANU_THEME,
     \\             HANU_AUTO_RETRY, HANU_RETRY_MAX, HANU_RETRY_MAX_DELAY_MS.
     \\Precedence: CLI > HANU_* environment > .hanu/config.json > ~/.config/hanu/config.json.

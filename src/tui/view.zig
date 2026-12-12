@@ -18,8 +18,7 @@ fn put(a: A, b: *Bytes, s: []const u8) !void {
     b.clearRetainingCapacity();
     try b.appendSlice(a, s);
 }
-const Kind = enum { user, assistant, thought, bash, banner, divider, image };
-const Phase = enum { ready, running, finished };
+const Kind = enum { user, assistant, thought, bash, banner, divider, image, effects, interruption };
 fn bashInset(width: u16) u16 {
     return if (width < 32) 1 else 2; // border plus optional padding
 }
@@ -28,11 +27,9 @@ const Block = struct {
     doc: Doc = .{},
     id: []const u8 = "",
     cmd: []const u8 = "",
-    phase: Phase = .ready,
+    state: m.CallState = .queued,
     expanded: bool = false,
-    failed: bool = false,
-    timed_out: bool = false,
-    cancelled: bool = false,
+    log_incomplete: bool = false,
     archive: ?[]const u8 = null,
     code: ?u8 = null,
     total: u64 = 0,
@@ -47,6 +44,7 @@ const Block = struct {
         ms: u64 = 0,
         running: usize = 0,
         queued: usize = 0,
+        not_started: usize = 0,
         failed: usize = 0,
         timed_out: usize = 0,
         cancelled: usize = 0,
@@ -66,11 +64,13 @@ const Block = struct {
     fn bodyCount(b: *const Block) usize {
         const n = b.lines();
         if ((b.kind == .thought and !b.expanded) or b.kind == .divider) return 0;
-        if (b.kind == .bash and !b.expanded) {
-            return switch (b.phase) {
-                .ready => 0,
+        if (b.kind == .bash) {
+            if (b.state == .not_started) return 0;
+            if (!b.expanded) return switch (b.state) {
+                .queued, .not_started => 0,
                 .running => @min(n, 5),
-                .finished => if (b.failed) @min(n, 8) else if (n <= 3 and b.archive == null) n else 0,
+                .ok => if (n <= 3 and b.archive == null) n else 0,
+                .failed, .timed_out, .cancelled, .unknown => @min(n, 8),
             };
         }
         return n;
@@ -87,19 +87,13 @@ const Block = struct {
         };
     }
     fn elapsed(b: *const Block, tick: i64) u64 {
-        return if (b.phase == .running) @intCast(@max(0, tick - b.since)) else b.ms;
-    }
-    // The card, group and picker must agree even when a timeout also has an exit code.
-    fn state(b: *const Block) enum { queued, running, cancelled, timed_out, failed, ok } {
-        return switch (b.phase) {
-            .ready => .queued,
-            .running => .running,
-            .finished => if (b.cancelled) .cancelled else if (b.timed_out) .timed_out else if (b.code != 0) .failed else .ok,
-        };
+        return if (b.state == .running) @intCast(@max(0, tick - b.since)) else b.ms;
     }
     fn badge(b: *const Block, a: A) ![]const u8 {
-        return switch (b.state()) {
+        return switch (b.state) {
             .queued => "QUEUED",
+            .not_started => "NOT STARTED",
+            .unknown => "UNKNOWN",
             .running => "RUN",
             .cancelled => "CANCELLED",
             .timed_out => "TIMEOUT",
@@ -108,8 +102,8 @@ const Block = struct {
         };
     }
     fn accent(b: *const Block, pal: *const theme.Palette) v.Color {
-        return switch (b.state()) {
-            .queued => pal.muted,
+        return switch (b.state) {
+            .queued, .not_started => pal.muted,
             .running => pal.gold,
             .ok => pal.sage,
             else => pal.love,
@@ -120,11 +114,15 @@ const Block = struct {
         const clean = mem.trimStart(u8, try Doc.single(a, line), " ");
         return if (line.len < b.cmd.len) try a.print("{s}…", .{clean}) else clean;
     }
-    fn stats(b: *const Block, a: A, tick: i64, log_suffix: []const u8) ![]const u8 {
+    fn stats(b: *const Block, a: A, tick: i64, log_suffix: []const u8, available: u16) ![]const u8 {
+        if (b.state == .not_started or available == 0) return "";
         // Logical lines don't depend on a prior transcript paint or the pane width.
         const text = b.doc.text.items;
         const count = mem.countScalar(u8, text, '\n') + @intFromBool(text.len != 0 and text[text.len - 1] != '\n');
-        return a.print("{d}ms · {s} · {d}L{s}", .{ b.elapsed(tick), try bytes(a, b.total), count, if (b.archive != null) log_suffix else "" });
+        const full = try a.print("{d}ms · {s} · {d}L{s}{s}", .{ b.elapsed(tick), try bytes(a, b.total), count, if (b.archive != null) log_suffix else "", if (b.log_incomplete) " · output incomplete" else "" });
+        if (theme.width(full) <= available) return full;
+        if (b.log_incomplete) return if (available >= 10) "incomplete" else "!";
+        return if (b.archive != null and available >= 5) "[log]" else "";
     }
     fn height(b: *const Block) usize {
         const after: usize = if (b.kind != .bash) 1 else if (b.group.last) 2 else 0;
@@ -132,7 +130,7 @@ const Block = struct {
     }
     fn layout(b: *Block, s: *View, width: u16) !void {
         const cols = switch (b.kind) {
-            .user => width -| 2,
+            .user, .effects, .interruption => width -| 2,
             .bash => width -| (2 * bashInset(width) + 2),
             .thought => if (b.expanded) width -| 4 else return,
             .divider => return,
@@ -171,6 +169,8 @@ cwd: Bytes = .empty,
 cwd_dirty: bool = false,
 pending: Bytes = .empty,
 hint: Bytes = .empty,
+done_msg: Bytes = .empty,
+unknown_effects: usize = 0,
 retry_reason: Bytes = .empty,
 meter: m.MeterSnapshot = .{},
 queued: usize = 0,
@@ -191,12 +191,14 @@ pub fn deinit(s: *View) void {
     if (s.graphics) |g| g.drain(s.a);
     s.blocks.deinit(s.a);
     s.calls.deinit(s.a);
-    inline for (.{ "state_record", "branch", "cwd", "pending", "hint", "retry_reason" }) |f| @field(s, f).deinit(s.a);
+    inline for (.{ "state_record", "branch", "cwd", "pending", "hint", "done_msg", "retry_reason" }) |f| @field(s, f).deinit(s.a);
 }
 pub fn clearHistory(s: *View) void {
     for (s.blocks.items) |*b| b.free(s.a);
     s.blocks.clearRetainingCapacity();
     s.calls.clearRetainingCapacity();
+    s.unknown_effects = 0;
+    s.done_msg.clearRetainingCapacity();
     s.end();
     s.assistant = null;
     s.thought = null;
@@ -205,7 +207,7 @@ pub fn clearHistory(s: *View) void {
 fn block(s: *View, k: Kind, text: []const u8, staged: bool) !usize {
     var b: Block = .{ .kind = k, .staged = staged };
     errdefer b.free(s.a);
-    if (k == .user or k == .thought) b.doc.mode = .prose;
+    if (k == .user or k == .thought or k == .effects or k == .interruption) b.doc.mode = .prose;
     if (k == .assistant or k == .image) {
         b.doc.mode = .markdown;
         b.doc.preview = k == .image;
@@ -237,6 +239,9 @@ fn findCall(s: *const View, id: []const u8) ?usize {
 }
 fn card(s: *View, id: []const u8) !*Block {
     if (s.findCall(id)) |i| return &s.blocks.items[i];
+    return s.newCard(id);
+}
+fn newCard(s: *View, id: []const u8) !*Block {
     try s.calls.ensureUnusedCapacity(s.a, 1);
     const owned = try s.a.dupe(u8, id);
     errdefer s.a.free(owned);
@@ -251,25 +256,74 @@ fn stream(s: *View, k: Kind, delta: []const u8) !void {
     which.* = i;
     try s.blocks.items[i].doc.append(s.a, delta);
 }
-fn final(s: *View, k: Kind, text: []const u8) !void {
+fn final(s: *View, k: Kind, text: []const u8, incomplete: bool) !void {
     const which = if (k == .thought) &s.thought else &s.assistant;
-    const i = which.* orelse try s.block(k, "", false);
+    var i = which.* orelse try s.block(k, "", false);
+    // A ready notice can precede either text stream. Seal in replay order
+    // (thought, answer, calls), keeping the live documents and their expansion.
+    if (incomplete) {
+        const from = i;
+        while (i > 0 and s.blocks.items[i - 1].staged) i -= 1;
+        if (i != from) {
+            mem.rotate(Block, s.blocks.items[i .. from + 1], from - i);
+            if (s.anchor) |*p| {
+                if (p.block == from) p.block = i else if (p.block >= i and p.block < from) p.block += 1;
+            }
+            if (s.assistant) |*idx| {
+                if (idx.* >= i and idx.* < from) idx.* += 1;
+            }
+            var it = mem.reverseIterator(s.calls.items);
+            while (it.nextPtr()) |idx| {
+                if (idx.* < i) break;
+                if (idx.* < from) idx.* += 1;
+            }
+        }
+    }
     try s.blocks.items[i].doc.replace(s.a, text);
     s.blocks.items[i].staged = false;
+    s.blocks.items[i].incomplete = incomplete;
     which.* = null;
+}
+fn plan(s: *View, c: m.Call) !*Block {
+    // Only an outstanding preview belongs to this plan. An incomplete turn
+    // does not reserve its call IDs against a later request (or vice versa).
+    const b = blk: {
+        if (s.findCall(c.call_id)) |i| if (s.blocks.items[i].state == .queued) break :blk &s.blocks.items[i];
+        break :blk try s.newCard(c.call_id);
+    };
+    if (!mem.eql(u8, b.cmd, c.args.command)) {
+        const cmd = try s.a.dupe(u8, c.args.command);
+        s.a.free(b.cmd);
+        b.cmd = cmd;
+    }
+    b.timeout = c.args.timeout_s;
+    return b;
+}
+fn finishIncomplete(s: *View, text: []const u8, reasoning: []const u8, calls: []const m.Call) !void {
+    if (reasoning.len != 0 or s.thought != null) try s.final(.thought, reasoning, true);
+    try s.final(.assistant, text, true);
+    // Sparse or out-of-order previews are advisory; the sealed list is ordered.
+    var first = s.calls.items.len;
+    while (first != 0 and s.callAt(first - 1).staged) first -= 1;
+    for (calls, first..) |call, ordinal| {
+        const b = try s.plan(call);
+        b.state = .not_started;
+        b.staged = false;
+        const slot = &s.blocks.items[s.calls.items[ordinal]];
+        if (slot != b) mem.swap(Block, b, slot);
+    }
 }
 fn rollback(s: *View) void {
     if (s.running) |i| {
         const b = &s.blocks.items[i];
-        b.phase = .finished;
-        b.failed = true;
+        b.state = .unknown;
         b.ms = @intCast(@max(0, s.now() - b.since));
     }
     var i = s.blocks.items.len;
     while (i > 0) {
         i -= 1;
         const b = &s.blocks.items[i];
-        if (b.kind == .image or b.kind == .banner) continue;
+        if (b.kind == .image or b.kind == .banner or b.kind == .divider) continue;
         if (!b.staged) break;
         if (b.kind == .bash) _ = s.calls.pop();
         var removed = s.blocks.orderedRemove(i);
@@ -288,12 +342,19 @@ pub fn emitStatus(s: *View) !void {
 }
 pub fn update(s: *View, e: rt.Report) !void {
     switch (e) {
-        .inspect, .reconciled => {}, // owner-synchronous actions handled by App
-        .turn_incomplete, .interrupted, .effects_resolved => {},
+        .inspect, .reconciled, .effects_resolved => {}, // owner-synchronous actions handled by App
+        .turn_incomplete => |turn| try s.finishIncomplete(turn.text, turn.reasoning, turn.calls),
+        .interrupted => |event| {
+            const text = try m.feedback.interrupted(s.a, event);
+            defer s.a.free(text);
+            _ = try s.block(.interruption, text, false);
+            try s.note("Turn interrupted · " ++ m.feedback.workspace);
+        },
         .diagnostic => |text| try s.note(text),
         .status => |st| {
             const prev = s.status;
             s.status = st;
+            try put(s.a, &s.done_msg, if (st == .done) st.done.msg orelse "" else "");
             if (prev != .working and st == .working) s.began = s.now();
             s.retry_at = 0;
             const record = try proto.status(s.a, st);
@@ -304,11 +365,7 @@ pub fn update(s: *View, e: rt.Report) !void {
                 const msg = if (st == .blocked) st.blocked.msg else st.@"error".msg;
                 try s.note(msg orelse @tagName(st));
             }
-            if (st == .@"error" and prev == .working) s.rollback();
-            if (st == .idle and prev == .working) {
-                s.rollback();
-                try s.note("turn cancelled");
-            }
+            if ((st == .@"error" or st == .idle) and prev == .working) s.rollback();
         },
         .cwd => |path| {
             try put(s.a, &s.cwd, path);
@@ -321,6 +378,7 @@ pub fn update(s: *View, e: rt.Report) !void {
             try s.pending.appendSlice(s.a, title);
         },
         .user => |text| {
+            s.done_msg.clearRetainingCapacity();
             _ = try s.block(.user, text, false);
             s.thought = null;
             s.assistant = null;
@@ -328,22 +386,14 @@ pub fn update(s: *View, e: rt.Report) !void {
         },
         .text => |delta| try s.stream(.assistant, delta),
         .reasoning => |delta| try s.stream(.thought, delta),
-        .reasoning_done => |text| try s.final(.thought, text),
-        .answer => |text| try s.final(.assistant, text),
+        .reasoning_done => |text| try s.final(.thought, text, false),
+        .answer => |text| try s.final(.assistant, text, false),
         .rollback => s.rollback(),
-        .tool_call => |c| {
-            const b = try s.card(c.call_id);
-            if (!mem.eql(u8, b.cmd, c.args.command)) {
-                const cmd = try s.a.dupe(u8, c.args.command);
-                s.a.free(b.cmd);
-                b.cmd = cmd;
-            }
-            b.timeout = c.args.timeout_s;
-        },
+        .tool_call => |c| _ = try s.plan(c),
         .tool_ready => {},
         .tool_started => |id| {
             const b = try s.card(id);
-            b.phase = .running;
+            b.state = .running;
             b.staged = false;
             b.since = s.now();
             s.running = s.findCall(id);
@@ -355,11 +405,9 @@ pub fn update(s: *View, e: rt.Report) !void {
         },
         .tool_summary => |result| {
             const b = try s.card(result.id);
-            b.phase = .finished;
+            b.state = m.CallState.terminal(result.code, result.timed_out, result.cancelled);
             b.staged = false;
-            b.failed = result.failed;
-            b.timed_out = result.timed_out;
-            b.cancelled = result.cancelled;
+            b.log_incomplete = result.log_incomplete;
             b.code = result.code;
             b.total = result.bytes;
             b.ms = result.ms;
@@ -396,7 +444,7 @@ pub fn update(s: *View, e: rt.Report) !void {
     }
     // A delta can change the last row without adding any visual lines.
     if (s.hidden_rows != 0) switch (e) {
-        .user, .text, .answer, .reasoning, .reasoning_done, .tool_call, .tool_started, .tool_preview, .tool_summary => s.unread = true,
+        .user, .text, .answer, .reasoning, .reasoning_done, .turn_incomplete, .tool_call, .tool_started, .tool_preview, .tool_summary => s.unread = true,
         else => {},
     };
 }
@@ -410,6 +458,12 @@ pub fn restore(s: *View, r: *rt) !void {
     const a = ar.allocator();
     for (try r.session.tree().lineage(a, r.session.meta.head)) |node| try s.restoreNode(a, node.kind);
     s.meter = r.meter;
+    const intents = try r.session.pendingIntents(a);
+    s.unknown_effects = intents.len;
+    if (intents.len != 0) {
+        const i = try s.block(.effects, try m.feedback.pendingEffects(a, intents), false);
+        if (r.session.meta.unpublished.len != 0) try s.blocks.items[i].doc.append(s.a, "\nUnpublished journal batches were not adopted as head.");
+    }
 }
 fn withoutMeter(a: A, output: []const u8) ![]const u8 {
     const before, const rest = mem.cutLast(u8, output, "\n[meter ") orelse return output;
@@ -424,11 +478,9 @@ fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
         .user_message => |u| try s.update(.{ .user = u.text }),
         .context_edit => try s.update(.context_edited),
         .model_turn => |turn| {
-            if (turn.reasoning_summary.len != 0) try s.final(.thought, turn.reasoning_summary);
-            if (turn.assistant_text.len != 0 or turn.status == .incomplete) {
-                try s.final(.assistant, turn.assistant_text);
-                s.blocks.items[s.blocks.items.len - 1].incomplete = turn.status == .incomplete;
-            }
+            if (turn.status == .incomplete) return s.finishIncomplete(turn.assistant_text, turn.reasoning_summary, turn.tool_calls);
+            if (turn.reasoning_summary.len != 0) try s.final(.thought, turn.reasoning_summary, false);
+            if (turn.assistant_text.len != 0) try s.final(.assistant, turn.assistant_text, false);
             for (turn.tool_calls) |call| try s.update(.{ .tool_call = call });
         },
         .tool_exec => |tool| {
@@ -436,7 +488,8 @@ fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
             try s.update(.{ .tool_summary = .{
                 .id = tool.call_id,
                 .output = data,
-                .failed = tool.exit_code != 0 or tool.cancelled or tool.timed_out,
+                .failed = tool.state() != .ok,
+                .log_incomplete = tool.log_incomplete,
                 .timed_out = tool.timed_out,
                 .cancelled = tool.cancelled,
                 .code = tool.exit_code,
@@ -479,7 +532,9 @@ pub fn visibleBlock(s: *View, k: Kind) ?*Block {
     return null;
 }
 pub fn toggle(s: *View, k: Kind) void {
-    if (s.visibleBlock(k)) |b| b.expanded = !b.expanded;
+    if (s.visibleBlock(k)) |b| {
+        if (b.state != .not_started) b.expanded = !b.expanded;
+    }
 }
 pub fn scroll(s: *View, step: i64) void {
     s.shift +|= step;
@@ -582,6 +637,7 @@ fn bashTitle(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Blo
         .{ g.cancelled, "cancelled", "can", pal.love },
         .{ g.running, "running", "run", pal.gold },
         .{ g.queued, "queued", "Q", pal.muted },
+        .{ g.not_started, "not started", "NS", pal.muted },
     };
     // Lose the time and then the separators before shortening any status.
     var needed: usize = x + 1;
@@ -600,7 +656,7 @@ fn bashTitle(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Blo
         const text = if (needed <= w.width) try a.print("{d} {s}", .{ n, label }) else try a.print("{d}{s}", .{ n, short });
         x = pal.write(w, y, x, text, .{ .fg = color, .bold = true });
     }
-    if (g.calls > 1 or separators > 0) {
+    if (g.calls > g.not_started and (g.calls > 1 or separators > 0)) {
         const time = try duration(a, g.ms);
         if (w.width -| x >= time.len + 4) {
             x = pal.write(w, y, x, " · ", quiet);
@@ -618,16 +674,17 @@ fn bashBorder(a: A, pal: *const theme.Palette, w: v.Window, y: u16, title: ?*con
     if (title) |b| try bashTitle(a, pal, theme.strip(w, 0, w.width - 1), y, b);
 }
 fn bashCommand(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block, tick: i64) !void {
-    const state = b.state();
+    const state = b.state;
     const glyph: []const u8 = switch (state) {
-        .queued => "○",
+        .queued, .not_started => "○",
+        .unknown => "?",
         .running => spinner(tick),
         .cancelled => "⊘",
         .timed_out => "!",
         .failed => "✗",
         .ok => "✓",
     };
-    const accent: v.Style = .{ .fg = b.accent(pal), .bg = pal.surface, .bold = state != .queued };
+    const accent: v.Style = .{ .fg = b.accent(pal), .bg = pal.surface, .bold = state != .queued and state != .not_started };
     const quiet: v.Style = .{ .fg = pal.muted, .bg = pal.surface };
     _ = pal.write(w, y, 0, glyph, accent);
 
@@ -639,12 +696,12 @@ fn bashCommand(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const B
     }
     const badge_width = theme.width(badge);
     var right = w.width;
-    if (b.phase == .finished) {
-        const stat = try b.stats(a, tick, " · log");
+    if (state != .queued and state != .running) {
+        const stat = try b.stats(a, tick, " · log", right -| badge_width -| (if (b.log_incomplete) @as(u16, 11) else 20));
         const size = theme.width(stat);
-        if (right >= size + badge_width + 20) {
+        if (size > 0) {
             right -= size;
-            _ = pal.write(w, y, right, stat, quiet);
+            _ = pal.write(w, y, right, stat, if (b.log_incomplete) .{ .fg = pal.gold, .bg = pal.surface } else quiet);
             right -= 2;
         }
     }
@@ -668,13 +725,12 @@ pub fn logRow(s: *const View, a: A, w: v.Window, y: u16, i: usize, style: v.Styl
     var x = pal.write(w, y, 0, try a.print("#{d} ", .{i + 1}), style);
     x = pal.write(w, y, x, try b.badge(a), .{ .fg = b.accent(pal), .bg = style.bg, .bold = true });
     x = pal.write(w, y, x, " $", style);
-    var stat = try b.stats(a, s.now(), " [log]");
-    if (b.archive != null and w.width -| x < theme.width(stat) + 8) stat = "[log]";
+    const stat = try b.stats(a, s.now(), " [log]", w.width -| x -| 8);
     const size = theme.width(stat);
     var right = w.width;
-    if (right -| x >= size + 8) {
+    if (size > 0) {
         right -= size;
-        _ = pal.write(w, y, right, stat, .{ .fg = pal.subtle, .bg = style.bg });
+        _ = pal.write(w, y, right, stat, .{ .fg = if (b.log_incomplete) pal.gold else pal.subtle, .bg = style.bg });
         right -= 2;
     }
     _ = pal.write(theme.strip(w, 0, right), y, x, try b.brief(a), style);
@@ -692,20 +748,21 @@ fn bashRow(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block
     const pad = bashInset(w.width);
     const inner = theme.strip(w, pad, w.width -| (2 * pad));
     if (j < b.header()) return bashCommand(a, pal, inner, y, b, tick);
-    _ = pal.write(inner, y, 0, "│", .{ .fg = if (b.failed) pal.love else pal.highlight_med, .bg = pal.surface });
+    _ = pal.write(inner, y, 0, "│", .{ .fg = if (b.state == .ok or b.state == .running) pal.highlight_med else pal.love, .bg = pal.surface });
     const row = b.bodyRows()[j - b.header()];
-    const short = b.phase == .finished and !b.failed and !b.expanded;
+    const short = b.state == .ok and !b.expanded;
     b.doc.paint(pal, theme.strip(inner, 2, inner.width), y, row, .{ .fg = if (short) pal.subtle else pal.text, .bg = pal.surface });
 }
 fn caption(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block) !void {
     switch (b.kind) {
         .assistant => {
             _ = pal.write(w, y, 0, "◆ Hanu", .{ .fg = pal.iris, .bold = true });
-            if (b.incomplete) _ = pal.write(w, y, 8, " incomplete · not in context ", .{ .fg = pal.gold, .bg = pal.overlay });
+            if (b.incomplete) _ = pal.write(w, y, 8, m.feedback.incomplete, .{ .fg = pal.gold, .bg = pal.overlay });
         },
         .thought => {
             const label = try a.print("{s} Thought · {s}", .{ if (b.expanded) @as([]const u8, "▾") else "▸", try bytes(a, b.doc.text.items.len) });
-            _ = pal.write(w, y, 0, label, .{ .fg = pal.muted, .bg = pal.surface });
+            const x = pal.write(w, y, 0, label, .{ .fg = pal.muted, .bg = pal.surface });
+            if (b.incomplete) _ = pal.write(w, y, x +| 2, m.feedback.incomplete, .{ .fg = pal.gold, .bg = pal.overlay });
         },
         .divider => {
             const msg = try a.print(" {s} ", .{b.doc.text.items});
@@ -721,9 +778,10 @@ fn blockRow(a: A, pal: *const theme.Palette, win: v.Window, y: u16, b: *const Bl
     if (j + 1 == b.height()) return; // breathing room
     const row = b.doc.rows.items[j - b.header()];
     switch (b.kind) {
-        .user => {
+        .user, .effects, .interruption => {
             pal.bar(win, y, pal.surface);
-            _ = pal.write(win, y, 0, "┃", .{ .fg = pal.foam, .bg = pal.surface });
+            const rail = if (b.kind == .effects) pal.love else if (b.kind == .interruption) pal.gold else pal.foam;
+            _ = pal.write(win, y, 0, "┃", .{ .fg = rail, .bg = pal.surface });
             b.doc.paint(pal, theme.strip(win, 2, win.width), y, row, .{ .fg = pal.text, .bg = pal.surface });
         },
         .thought => {
@@ -778,9 +836,11 @@ fn transcript(s: *View, a: A, w: v.Window, tick: i64, cwd: []const u8, model: []
             const group = &blocks[group_start].group;
             group.calls += 1;
             group.ms +|= b.elapsed(tick);
-            switch (b.state()) {
+            switch (b.state) {
                 .running => group.running += 1,
                 .queued => group.queued += 1,
+                .not_started => group.not_started += 1,
+                .unknown => {},
                 .failed => group.failed += 1,
                 .timed_out => group.timed_out += 1,
                 .cancelled => group.cancelled += 1,
@@ -867,12 +927,20 @@ fn footer(s: *View, a: A, w: v.Window, tick: i64) !void {
     const y = w.height - 1;
     const hint = try Doc.single(a, s.hint.items);
     var accent = pal.foam;
-    const state: []const u8 = if (s.retry_at != 0 and hint.len == 0) blk: {
+    const state: []const u8 = if (s.unknown_effects != 0) blk: {
+        accent = pal.love;
+        const label = if (w.width < 38) "▲ unknown /ack-effects" else try a.print("▲ effects unknown ({d}) · /ack-effects", .{s.unknown_effects});
+        break :blk if (hint.len > 0) try a.print("{s} · {s}", .{ label, hint }) else label;
+    } else if (s.retry_at != 0 and hint.len == 0) blk: {
         accent = pal.gold;
         break :blk try a.print("◐ retry {d}/{d} in {d}ms ({s})", .{ s.retry_n, s.retry_max, @max(0, s.retry_at - tick), try Doc.single(a, s.retry_reason.items) });
     } else if (s.status == .@"error" or s.status == .blocked) blk: {
         accent = pal.love;
         break :blk try a.print("▲ {s} {s}", .{ @tagName(s.status), hint });
+    } else if (s.done_msg.items.len != 0) blk: {
+        accent = pal.gold;
+        const summary = try a.print("● done · {s}", .{try Doc.single(a, s.done_msg.items)});
+        break :blk if (hint.len > 0) try a.print("{s} · {s}", .{ summary, hint }) else summary;
     } else if (hint.len > 0) blk: {
         accent = pal.rose;
         break :blk hint;
@@ -975,7 +1043,7 @@ test "Bash folds long or archived successes, preserves short output and tails pr
         try t.expectEqual(@as(usize, 30), b.bodyCount());
         ui.toggle(.bash);
     }
-    b.failed = false;
+    b.state = .ok;
     for ([_][]const u8{ "", "one", "one\ntwo\n", "one\ntwo\nthree", "1\n2\n3\n4\n" }, 0..) |text, n| {
         try b.doc.replace(a, text);
         try b.doc.layout(a, 40);
@@ -1515,4 +1583,137 @@ test "switching palettes repaints the canvas and cached Markdown without a resiz
         try t.expectEqual(v.Color.default, win.readCell(0, 15).?.style.bg);
         for (vx.screen.buf) |cell| try t.expect(cell.style.fg == .rgb);
     }
+}
+
+test "sealed cards and both partial captions survive live rollback and replay" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const calls = [_]m.Call{ .{ .call_id = "x", .args = .{ .command = "never" } }, .{ .call_id = "y", .args = .{ .command = "also never" } } };
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    for ([_]bool{ false, true }) |resumed| {
+        ui.clearHistory();
+        if (resumed) {
+            try ui.restoreNode(a, .{ .model_turn = .{ .status = .incomplete, .assistant_text = "draft", .reasoning_summary = "why", .tool_calls = &calls } });
+        } else {
+            try ui.update(.{ .status = .{ .working = .{} } });
+            try ui.update(.{ .tool_call = calls[1] }); // first preview missing
+            try ui.update(.{ .text = "dr" });
+            try ui.update(.{ .reasoning = "wh" });
+            try ui.update(.{ .turn_incomplete = .{ .text = "draft", .reasoning = "why", .calls = &calls, .reason = "drop" } });
+            try ui.update(.{ .status = .{ .@"error" = .{ .msg = "drop" } } });
+        }
+        try t.expectEqual(4, ui.blocks.items.len);
+        const thought = ui.visibleBlock(.thought).?;
+        const answer = ui.visibleBlock(.assistant).?;
+        try t.expect(thought.incomplete and answer.incomplete and !thought.staged and !answer.staged);
+        try t.expectEqualStrings("why", thought.doc.text.items);
+        try t.expectEqualStrings("draft", answer.doc.text.items);
+        ui.toggle(.bash);
+        try t.expectEqual(2, ui.calls.items.len);
+        for (calls, 0..) |call, i| {
+            const b = ui.callAt(i);
+            try t.expectEqualStrings(call.call_id, b.id);
+            try t.expect(b.state == .not_started and !b.staged and !b.expanded and b.bodyCount() == 0);
+        }
+        const w = try testWindow(a, 80, 12);
+        try ui.transcript(a, w, 0, "", "");
+        for ([_]u16{ 0, 2 }) |y| try t.expect(mem.find(u8, try rowText(a, w, y), m.feedback.incomplete) != null);
+        const title = try rowText(a, w, 5);
+        try t.expect(mem.find(u8, title, "2 not started") != null and mem.find(u8, title, "0ms") == null);
+        try t.expectEqualStrings("○", w.readCell(2, 6).?.char.grapheme);
+        try t.expectEqual(ui.palette().muted, w.readCell(2, 6).?.style.fg);
+        try ui.logRow(a, w, 10, 0, .{});
+        for ([_]u16{ 6, 7, 10 }) |y| {
+            const row = try rowText(a, w, y);
+            try t.expect(mem.find(u8, row, "NOT STARTED") != null);
+            try t.expect(mem.find(u8, row, "0ms") == null and mem.find(u8, row, "0 B") == null);
+        }
+        try ui.transcript(a, theme.strip(w, 0, 28), 0, "", "");
+        try t.expect(mem.find(u8, try rowText(a, w, 5), "2NS") != null);
+        // Neither a second partial nor a later real execution owns the original card.
+        try ui.update(.{ .tool_call = calls[0] });
+        try t.expectEqual(3, ui.calls.items.len);
+        try t.expectEqual(m.CallState.not_started, ui.callAt(0).state);
+    }
+}
+
+test "incomplete output stays visible on the command and in logs" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    try ui.update(.{ .tool_call = .{ .call_id = "x", .args = .{ .command = "echo" } } });
+    try ui.restoreNode(a, .{ .tool_exec = .{ .call_id = "x", .exit_code = 0, .log_incomplete = true, .spill_path = "out.log" } });
+    for ([_]u16{ 80, 36 }) |width| {
+        const w = try testWindow(a, width, 6);
+        try ui.transcript(a, w, 0, "", "");
+        try ui.logRow(a, w, 5, 0, .{});
+        for ([_]u16{ 1, 5 }) |y| try t.expect(mem.find(u8, try rowText(a, w, y), "incomplete") != null);
+    }
+}
+
+test "warning rails wrap the entire narrow body and idle preserves the interruption" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const pal = ui.palette();
+    for ([_]Kind{ .effects, .interruption }) |kind| {
+        ui.clearHistory();
+        const text = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        _ = try ui.block(kind, text, false);
+        for ([_]u16{ 3, 7, 11, 20 }) |width| {
+            const w = try testWindow(a, width, 40);
+            try ui.transcript(a, w, 0, "", "");
+            try t.expectEqual(.prose, ui.blocks.items[0].doc.mode);
+            var visible: Bytes = .empty;
+            for (0..ui.blocks.items[0].bodyCount()) |i| {
+                const y: u16 = @intCast(i);
+                const rail = w.readCell(0, y).?;
+                try t.expectEqualStrings("┃", rail.char.grapheme);
+                try t.expectEqual(if (kind == .effects) pal.love else pal.gold, rail.style.fg);
+                try t.expectEqual(pal.surface, w.readCell(width - 1, y).?.style.bg);
+                try visible.appendSlice(a, try rowText(a, theme.strip(w, 2, width - 2), y));
+            }
+            try t.expectEqualStrings(text, visible.items);
+        }
+    }
+    ui.clearHistory();
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try ui.update(.{ .interrupted = .{ .action = .cancel, .calls = &.{} } });
+    try ui.update(.{ .status = .idle });
+    try t.expectEqual(.interruption, ui.blocks.items[0].kind);
+    try t.expect(mem.find(u8, ui.hint.items, m.feedback.workspace) != null);
+}
+
+test "done owns its failure message in gold until the next turn; clean done stays green" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    const w = try testWindow(a, 80, 8);
+    var msg = "1 failed".*;
+    try ui.update(.{ .status = .{ .done = .{ .msg = &msg } } });
+    @memset(&msg, 'x');
+    try ui.render(a, w, &.{});
+    try t.expect(mem.find(u8, try rowText(a, w, 7), "● done · 1 failed") != null);
+    try t.expectEqual(ui.palette().gold, w.readCell(1, 7).?.style.fg);
+    try ui.update(.{ .user = "new" });
+    try t.expectEqual(0, ui.done_msg.items.len);
+    try ui.update(.{ .status = .{ .done = .{} } });
+    try ui.render(a, w, &.{});
+    try t.expectEqual(ui.palette().sage, w.readCell(1, 7).?.style.fg);
+    try ui.update(.{ .status = .{ .done = .{ .msg = "bad" } } });
+    try ui.update(.{ .status = .idle });
+    try t.expectEqual(0, ui.done_msg.items.len);
+    try ui.update(.{ .status = .{ .done = .{ .msg = "bad" } } });
+    ui.clearHistory();
+    try t.expectEqual(0, ui.done_msg.items.len);
 }

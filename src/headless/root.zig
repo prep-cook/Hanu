@@ -3,6 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const posix = std.posix;
 const linux = std.os.linux;
+const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
 const proto = @import("term_proto");
 const View = struct {
@@ -11,15 +12,77 @@ const View = struct {
     tty: ?*Io.Writer,
     host: []const u8,
     json: bool,
+    // Execution is serial. Only retain the most recent call, never borrowed
+    // preview bytes: runtime repeats tool_call immediately before tool_started.
+    call: std.ArrayList(u8) = .empty,
+    id_len: usize = 0,
+
+    fn line(v: *View, a: std.mem.Allocator, text: []const u8) !void {
+        try v.out.writeAll(try proto.printable(a, text));
+        try v.out.writeByte('\n');
+    }
+    fn plain(v: *View, a: std.mem.Allocator, e: rt.Report) !void {
+        const text = switch (e) {
+            .tool_call => |c| {
+                v.call.clearRetainingCapacity();
+                try v.call.appendSlice(v.a, c.call_id); // provider caps IDs at 256 bytes
+                v.id_len = c.call_id.len;
+                const cmd = c.args.command;
+                if (cmd.len <= 4096) return v.call.appendSlice(v.a, cmd);
+                var end: usize = 4096 - "…".len;
+                while (end > 0 and cmd[end] & 0xc0 == 0x80) end -= 1;
+                try v.call.appendSlice(v.a, cmd[0..end]);
+                return v.call.appendSlice(v.a, "…");
+            },
+            .rollback => return v.call.clearRetainingCapacity(),
+            .tool_summary => |r| blk: {
+                defer v.call.clearRetainingCapacity();
+                const bytes = v.call.items;
+                const match = bytes.len >= v.id_len and std.mem.eql(u8, bytes[0..v.id_len], r.id);
+                break :blk try m.feedback.toolLine(a, .{
+                    .call_id = r.id,
+                    .command = if (match) bytes[v.id_len..] else "",
+                    .state = m.CallState.terminal(r.code, r.timed_out, r.cancelled),
+                    .code = r.code,
+                    .bytes = r.bytes,
+                    .ms = r.ms,
+                    .archive = r.archive,
+                    .log_incomplete = r.log_incomplete,
+                });
+            },
+            .answer => |answer| answer,
+            .turn_incomplete => |turn| {
+                v.call.clearRetainingCapacity();
+                if (turn.text.len != 0) try v.line(a, turn.text);
+                try v.line(a, try a.print("[" ++ m.feedback.incomplete ++ " · {s}]", .{turn.reason}));
+                for (turn.calls) |call| try v.line(a, try m.feedback.toolLine(a, .{ .call_id = call.call_id, .command = call.args.command, .state = .not_started }));
+                return;
+            },
+            .interrupted => |event| try m.feedback.interrupted(a, event),
+            .reconciled => |nav| blk: {
+                v.call.clearRetainingCapacity();
+                break :blk try a.print("[/{t}] branch={s} head=#{d} · " ++ m.feedback.navigation, .{ nav.action, nav.branch, @backingInt(nav.head) });
+            },
+            .effects_resolved => |ack| try a.print("[effects acknowledged: {d}] branch={s} head=#{d} · " ++ m.feedback.workspace, .{ ack.cleared, ack.branch, @backingInt(ack.head) }),
+            .status => |st| switch (st) {
+                .done => |done| try a.print("[done] {s}", .{done.msg orelse return}),
+                .blocked => |blocked| try a.print("[blocked: {t}] {s}", .{ blocked.kind, blocked.msg orelse "" }),
+                .@"error" => |err| try a.print("[error] {s}", .{err.msg orelse ""}),
+                .idle, .working => return,
+            },
+            .context_edited => "[context edited]",
+            .diagnostic => |msg| return std.log.warn("{s}", .{try proto.printable(a, msg)}),
+            else => return,
+        };
+        try v.line(a, text);
+    }
     fn emit(ptr: *anyopaque, e: rt.Report) !void {
         const v: *View = @ptrCast(@alignCast(ptr));
         var ar = std.heap.ArenaAllocator.init(v.a);
         defer ar.deinit();
         const a = ar.allocator();
-        if (v.json or e == .answer) {
-            if (v.json) try v.out.print("{f}\n", .{std.json.fmt(e, .{})}) else try v.out.print("{s}\n", .{try proto.printable(a, e.answer)});
-            try v.out.flush();
-        } else if (e == .diagnostic) std.log.warn("{s}", .{e.diagnostic});
+        if (v.json) try v.out.print("{f}\n", .{std.json.fmt(e, .{})}) else try v.plain(a, e);
+        try v.out.flush();
         if (v.tty) |w| {
             switch (e) {
                 .status => |s| try w.writeAll(try proto.status(a, s)),
@@ -104,11 +167,30 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
     var hostbuf: [std.posix.HOST_NAME_MAX]u8 = undefined;
     const host = std.posix.gethostname(&hostbuf) catch "localhost";
     var view: View = .{ .a = gpa, .out = out, .tty = if (tty != null) &tw.interface else null, .host = host, .json = json };
+    defer view.call.deinit(gpa);
     var engine = try rt.init(gpa, io, dir, env, cwd, opts, resuming, .{ .ptr = &view, .receive = View.emit });
     defer engine.deinit();
-    if (json) {
-        try out.print("{f}\n", .{std.json.fmt(.{ .session = opts.session_id, .head = @backingInt(engine.session.meta.head), .branch = engine.session.meta.branch, .branches = engine.session.meta.branches, .meter = engine.meter }, .{})});
-    } else try out.print("[session {s}]\n", .{opts.session_id});
+    {
+        var ar = std.heap.ArenaAllocator.init(gpa);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const meta = engine.session.meta;
+        const unknown = try engine.session.pendingIntents(a);
+        if (json) {
+            try out.print("{f}\n", .{std.json.fmt(.{
+                .session = opts.session_id,
+                .head = @backingInt(meta.head),
+                .branch = meta.branch,
+                .branches = meta.branches,
+                .meter = engine.meter,
+                .unknown_effects = unknown,
+                .auto_rerun = false,
+            }, .{})});
+        } else {
+            try view.line(a, try a.print("[session {s}] branch={s} head=#{d}", .{ opts.session_id, meta.branch, @backingInt(meta.head) }));
+            if (unknown.len != 0) try view.line(a, try m.feedback.pendingEffects(a, unknown));
+        }
+    }
     try out.flush();
     try View.emit(&view, .{ .cwd = engine.session.meta.cwd });
     const msg = prompt orelse return View.emit(&view, .{ .status = .idle });
@@ -138,4 +220,49 @@ test "busy headless commands share one control input" {
     try std.testing.expect((try parse("/retry off")).retry.? == false);
     try std.testing.expect((try parse("/cancel")) == .cancel);
     try std.testing.expectEqualStrings("next", (try parse("next")).steer);
+}
+
+test "compact plain output owns one bounded command and quotes every terminal fact" {
+    const t = std.testing;
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var v: View = .{ .a = t.allocator, .out = &out.writer, .tty = null, .host = "local", .json = false };
+    defer v.call.deinit(t.allocator);
+    const long: [1400][3]u8 = @splat("界".*);
+    try View.emit(&v, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = std.mem.asBytes(&long) } } });
+    try t.expect(v.call.items.len <= 4097 and std.unicode.utf8ValidateSlice(v.call.items));
+    try t.expect(std.mem.endsWith(u8, v.call.items, "…"));
+    try View.emit(&v, .rollback);
+    try t.expectEqual(0, v.call.items.len);
+    for ([_][]const u8{ "ok exit=0", "failed exit=3", "failed no exit code", "timed_out", "cancelled" }, 0..) |label, i| {
+        var command = "echo \x1b\n".*;
+        try View.emit(&v, .{ .tool_call = .{ .call_id = "id", .args = .{ .command = &command } } });
+        @memset(&command, 'z');
+        const at = out.written().len;
+        try View.emit(&v, .{ .tool_summary = .{
+            .id = "id",
+            .code = if (i == 0) 0 else if (i == 2) null else 3,
+            .failed = i != 0,
+            .timed_out = i >= 3,
+            .cancelled = i == 4,
+            .output = "never echo the tool body",
+            .bytes = 99,
+            .ms = 3,
+            .archive = "out.log",
+            .log_incomplete = true,
+        } });
+        const line = out.written()[at..];
+        try t.expectEqual(1, std.mem.countScalar(u8, line, '\n'));
+        for ([_][]const u8{ label, "echo", "archive=\"out.log\"", "output incomplete" }) |fact| try t.expect(std.mem.find(u8, line, fact) != null);
+        try t.expect(std.mem.find(u8, line, "tool body") == null and v.call.items.len == 0);
+    }
+    const at = out.written().len;
+    try View.emit(&v, .{ .status = .{ .done = .{} } });
+    try t.expectEqual(at, out.written().len);
+    try View.emit(&v, .context_edited);
+    try View.emit(&v, .{ .answer = "answer\x1b" });
+    try View.emit(&v, .{ .status = .{ .blocked = .{ .kind = .auth, .msg = "missing" } } });
+    try View.emit(&v, .{ .status = .{ .@"error" = .{ .msg = "drop\x07" } } });
+    try t.expectEqualStrings("[context edited]\nanswer\n[blocked: auth] missing\n[error] drop\n", out.written()[at..]);
+    try t.expect(std.mem.findScalar(u8, out.written(), 27) == null);
 }

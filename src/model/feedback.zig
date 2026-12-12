@@ -4,7 +4,8 @@ const m = @import("types.zig");
 const A = std.mem.Allocator;
 const Text = std.ArrayList(u8);
 
-pub const navigation = "Rewinds conversation tree, working/context.jsonl, ShellSnapshot and WS chain ONLY. Workspace files and Git are NOT reverted.";
+pub const workspace = "Workspace files and Git are NOT reverted.";
+pub const navigation = "Rewinds conversation tree, working/context.jsonl, ShellSnapshot and WS chain ONLY. " ++ workspace;
 pub const incomplete = "incomplete · not in model context";
 
 pub fn pendingEffects(a: A, intents: []const m.Intent) ![]const u8 {

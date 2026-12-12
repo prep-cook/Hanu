@@ -12,7 +12,6 @@ const Io = std.Io;
 const O = @This();
 const Entry = struct { id: m.NodeId, label: []const u8 };
 const Kind = enum { tree, context, logs, pager };
-const notice = "Rewinds conversation tree, working/context.jsonl, ShellSnapshot and WS chain ONLY. Workspace files and Git are NOT reverted.";
 const Archive = @import("pager.zig");
 const Find = @import("find.zig");
 kind: Kind,
@@ -44,7 +43,7 @@ pub fn deinit(o: *O) void {
 pub fn tree(a: A, r: *rt) !O {
     var o: O = .{ .kind = .tree, .a = a };
     errdefer o.deinit();
-    try o.info.replace(a, notice);
+    try o.info.replace(a, m.feedback.navigation);
     var start: usize = 0;
     for (r.session.ends.items) |id| {
         var ar = std.heap.ArenaAllocator.init(a);

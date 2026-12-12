@@ -2,6 +2,7 @@
 const std = @import("std");
 const v = @import("vaxis");
 const rt = @import("hanu_runtime");
+const m = @import("hanu_model");
 const proto = @import("term_proto");
 const media = @import("media.zig");
 const theme = @import("theme.zig");
@@ -55,9 +56,15 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
             s.closeOverlay();
             s.overlay = next;
         },
-        .reconciled => {
+        .reconciled, .effects_resolved => {
             s.closeOverlay();
             try s.view.restore(s.engine);
+            if (e == .effects_resolved) {
+                const ack = e.effects_resolved;
+                const receipt = try s.a.print("Unlocked {s} #{d} · " ++ m.feedback.workspace, .{ ack.branch, @backingInt(ack.head) });
+                defer s.a.free(receipt);
+                try s.view.note(receipt);
+            } else try s.view.note(m.feedback.workspace);
         },
         else => try s.view.update(e),
     }
@@ -74,6 +81,9 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
     }
     s.wake();
 }
+fn refusal(err: anyerror) []const u8 {
+    return if (err == error.EffectsUnknown) "EffectsUnknown: verify before /ack-effects" else @errorName(err);
+}
 fn turn(s: *App, msg: ?[]const u8) void {
     defer {
         if (msg) |b| s.a.free(b);
@@ -84,7 +94,7 @@ fn turn(s: *App, msg: ?[]const u8) void {
         if (err != error.Canceled and err != error.ProviderFailed and err != error.MissingCredential) {
             s.view.mutex.lockUncancelable(s.io);
             defer s.view.mutex.unlock(s.io);
-            s.view.note(@errorName(err)) catch {};
+            s.view.note(refusal(err)) catch {};
         }
     };
 }
@@ -112,7 +122,7 @@ fn stop(s: *App) void {
 fn drain(s: *App) !bool {
     s.engine.drainCommands() catch |err| switch (err) {
         error.NotCommittedBoundary, error.EffectsUnknown => {
-            try s.note(@errorName(err));
+            try s.note(refusal(err));
             return false;
         },
         else => return err,
@@ -164,6 +174,7 @@ fn complete(s: *App) !void {
         "/retry status", "/retry on", "/retry off",  "/clear",      "/help",       "/skill ",
         "/rewind",       "/branch ",  "/context",    "/segment",    "/pager",      "/image ",
         "/theme",        "/theme ",   "/theme main", "/theme moon", "/theme dawn", "/logs",
+        "/ack-effects",
     };
     for (commands) |name| if (std.mem.startsWith(u8, name, prefix) and name.len > prefix.len) {
         try s.editor.set(s.a, name);
@@ -210,6 +221,8 @@ fn submit(s: *App) !void {
         defer s.view.mutex.unlock(s.io);
         try s.view.banner("/retry [on|off|status] · /clear · /skill NAME (Tab) · " ++ theme_usage ++ " · /help\n" ++
             "/rewind [ID] · /branch NAME [ID] · /context · /segment · /image PATH\n" ++
+            "/rewind, /branch and /clear: " ++ m.feedback.workspace ++ "\n" ++
+            "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
             "/logs pick a Bash call · /pager latest · Ctrl+P log or picker · b back to calls\n" ++
             "PgUp/PgDn, wheel, Home/End · Ctrl+O Bash · Ctrl+T Thinking · Alt/Shift+Enter newline\n" ++
             "Up/Down lines or history at edges · Ctrl+A/E line start/end · Ctrl+U/K erase to start/end\n" ++
