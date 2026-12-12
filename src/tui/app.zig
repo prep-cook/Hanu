@@ -98,7 +98,7 @@ fn endTurn(s: *App) !void {
     if (s.worker == null or !s.finished.load(.acquire)) return;
     s.worker.?.await(s.io);
     s.worker = null;
-    try s.drain();
+    _ = try s.drain();
     if (s.engine.steered != 0) try s.start(null);
 }
 fn stop(s: *App) void {
@@ -109,15 +109,19 @@ fn stop(s: *App) void {
     s.closeOverlay();
     s.editor.deinit(s.a);
 }
-fn drain(s: *App) !void {
+fn drain(s: *App) !bool {
     s.engine.drainCommands() catch |err| switch (err) {
-        error.NotCommittedBoundary, error.EffectsUnknown => try s.note(@errorName(err)),
+        error.NotCommittedBoundary, error.EffectsUnknown => {
+            try s.note(@errorName(err));
+            return false;
+        },
         else => return err,
     };
+    return true;
 }
-fn ctl(s: *App, c: rt.Command) !void {
+fn ctl(s: *App, c: rt.Command) !bool {
     try s.engine.post(c);
-    if (s.worker == null) try s.drain();
+    return s.worker != null or try s.drain();
 }
 fn note(s: *App, msg: []const u8) !void {
     try s.view.mutex.lock(s.io);
@@ -204,7 +208,12 @@ fn submit(s: *App) !void {
     } else if (std.mem.eql(u8, line, "/help")) {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        try s.view.banner("/retry [on|off|status] · /clear · /skill NAME (Tab) · " ++ theme_usage ++ " · /help\n/rewind [ID] · /branch NAME [ID] · /context · /segment · /image PATH\n/logs pick a Bash call · /pager latest · Ctrl+P log or picker · b back to calls\nPgUp/PgDn, wheel, Home/End · Ctrl+O Bash · Ctrl+T Thinking · Alt/Shift+Enter newline");
+        try s.view.banner("/retry [on|off|status] · /clear · /skill NAME (Tab) · " ++ theme_usage ++ " · /help\n" ++
+            "/rewind [ID] · /branch NAME [ID] · /context · /segment · /image PATH\n" ++
+            "/logs pick a Bash call · /pager latest · Ctrl+P log or picker · b back to calls\n" ++
+            "PgUp/PgDn, wheel, Home/End · Ctrl+O Bash · Ctrl+T Thinking · Alt/Shift+Enter newline\n" ++
+            "Up/Down lines or history at edges · Ctrl+A/E line start/end · Ctrl+U/K erase to start/end\n" ++
+            "Ctrl/Alt+Left/Right or Alt+B/F move by word · Ctrl+W or Alt+Backspace erase word");
     } else if (std.mem.eql(u8, line, "/image") or std.mem.startsWith(u8, line, "/image ")) {
         const path = std.mem.trim(u8, line[6..], " ");
         if (path.len == 0 or std.mem.findScalar(u8, path, '\n') != null) return s.note("Usage: /image PATH (local file)");
@@ -231,12 +240,16 @@ fn submit(s: *App) !void {
                 line;
             if (s.worker != null) cmd = .{ .steer = msg } else try s.start(msg);
         }
-        if (cmd) |c| s.ctl(c) catch |err| switch (err) {
-            error.QueueFull => return s.note("input queue full; not sent"),
-            else => return err,
-        };
+        if (cmd) |c| {
+            const accepted = s.ctl(c) catch |err| switch (err) {
+                error.QueueFull => return s.note("input queue full; not sent"),
+                else => return err,
+            };
+            if (!accepted) return s.editor.clear(s.a);
+        }
     }
-    s.editor.clear();
+    try s.editor.remember(s.a, line);
+    s.editor.clear(s.a);
 }
 pub fn event(s: *App, e: input.Event) !void {
     // Placement ACKs are APCs too. Repainting in response to each one would
@@ -287,7 +300,7 @@ pub fn event(s: *App, e: input.Event) !void {
                 break :blk act;
             };
             if (modal) |action| {
-                if (action == .rewind) try s.ctl(.{ .rewind = action.rewind });
+                if (action == .rewind) _ = try s.ctl(.{ .rewind = action.rewind });
                 return; // never forward modal keys (including Esc) to the editor/runtime
             }
             const now = Io.Clock.awake.now(s.io).toMilliseconds();
@@ -297,7 +310,7 @@ pub fn event(s: *App, e: input.Event) !void {
                 .submit => try s.submit(),
                 .exit => s.quitting = true,
                 .hint => try s.note("Ctrl-C again within 1.5s to exit"),
-                .cancel => try s.ctl(.cancel),
+                .cancel => _ = try s.ctl(.cancel),
                 .complete => try s.complete(),
                 .too_long => try s.note("editor limit: 64 KiB"),
                 else => {
@@ -371,6 +384,7 @@ fn loop(s: *App, initial: ?[]const u8) !void {
         if (first) |msg| {
             first = null;
             try s.start(msg);
+            try s.editor.remember(s.a, msg);
         }
         if (s.decoder.len != 0 and !s.decoder.pasting) {
             const left: i32 = @intCast(std.math.clamp(s.esc_at - Io.Clock.awake.now(s.io).toMilliseconds(), 0, 1000));
@@ -433,6 +447,8 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     app.engine = &engine;
     defer app.stop();
     try app.view.restore(&engine);
+    // Seed once from the selected lineage, never on a later branch switch or rewind.
+    for (app.view.blocks.items) |*b| if (b.kind == .user) try app.editor.remember(gpa, b.doc.text.items);
     try app.view.update(.{ .cwd = engine.session.meta.cwd });
     try app.view.update(.{ .status = .idle });
     const resize = v.tty.PosixTty.SignalHandler{ .context = &app, .callback = resized };
@@ -565,6 +581,9 @@ test "submit keeps draft bytes and cursor on rejection, clears only after accept
         try t.expectEqualStrings(draft, s.editor.bytes.items);
         try t.expectEqual(pos, s.editor.cursor);
     }
+    try s.decoder.feed(&s, "\x03/rewind 999\r");
+    try t.expectEqualStrings("NotCommittedBoundary", s.view.hint.items);
+    try t.expectEqual(0, s.editor.history.items.len);
     try s.editor.set(s.a, "/skill sam");
     s.editor.cursor = 8;
     try s.decoder.feed(&s, "\r\t");
@@ -587,10 +606,24 @@ test "submit keeps draft bytes and cursor on rejection, clears only after accept
     try t.expectEqualStrings(draft, s.editor.bytes.items);
     try t.expectEqual(@as(usize, "排队".len), s.editor.cursor);
     try t.expectEqualStrings("input queue full; not sent", s.view.hint.items);
+    try t.expectEqual(1, s.editor.history.items.len);
+    try t.expectEqualStrings("/skill sample", s.editor.history.items[0]);
     try s.editor.set(s.a, "/help");
     try s.decoder.feed(&s, "\r");
     try t.expectEqual(@as(usize, 0), s.editor.bytes.items.len);
     try t.expectEqual(@as(usize, 0), s.editor.cursor);
+    try s.decoder.feed(&s, "\x1b[A");
+    try t.expectEqualStrings("/help", s.editor.bytes.items);
+}
+
+test "Tab completion of recalled input discards the stashed draft" {
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    try s.editor.remember(s.a, "/the");
+    try s.decoder.feed(&s, "draft\x1b[A\t\x1b[B");
+    try std.testing.expectEqualStrings("/theme", s.editor.bytes.items);
+    try std.testing.expect(s.editor.draft == null);
 }
 
 test "Home and End target the composer line or the transcript when empty" {
@@ -598,7 +631,9 @@ test "Home and End target the composer line or the transcript when empty" {
     var s = testApp(undefined);
     defer s.view.deinit();
     defer s.editor.deinit(s.a);
-    try s.decoder.feed(&s, "\x1b[H");
+    try s.decoder.feed(&s, "\x01");
+    try t.expect(s.view.anchor == null);
+    try s.decoder.feed(&s, "\x1b[H\x05");
     try t.expect(s.view.anchor != null);
     try s.editor.set(s.a, "one\n界abc\nthree");
     s.editor.cursor = "one\n界".len;
@@ -680,7 +715,7 @@ test "smart Ctrl+P, /logs and /pager open the selected archive or inline output 
     try s.decoder.feed(&s, "\r");
     try t.expect(s.overlay == null);
     try t.expectEqualStrings("No Bash card in this history", s.view.hint.items);
-    s.editor.clear();
+    s.editor.clear(s.a);
 
     try tmp.dir.createDirPath(t.io, "artifacts");
     const path = "artifacts/1-" ++ @as([64]u8, @splat('b')) ++ ".log";
@@ -705,6 +740,8 @@ test "smart Ctrl+P, /logs and /pager open the selected archive or inline output 
     try t.expectEqual(1, s.overlay.?.selected);
     try s.decoder.feed(&s, "\r");
     try t.expectEqualStrings("last inline\n", s.overlay.?.body.text.items);
+    try s.decoder.feed(&s, "\x1bb\x1b\x7f");
+    try t.expectEqual(.pager, s.overlay.?.kind);
     try s.decoder.feed(&s, "\x7f\x1b[A\r");
     try t.expectEqual(.pager, s.overlay.?.kind);
     try t.expect(s.overlay.?.archive != null);
@@ -716,7 +753,7 @@ test "smart Ctrl+P, /logs and /pager open the selected archive or inline output 
     try s.decoder.expire(&s);
     try t.expect(s.overlay == null);
     try t.expectEqualStrings("draft", s.editor.bytes.items);
-    s.editor.clear();
+    s.editor.clear(s.a);
     try s.decoder.feed(&s, "/pager\r");
     try t.expectEqual(.pager, s.overlay.?.kind);
     try t.expectEqualStrings("last inline\n", s.overlay.?.body.text.items);

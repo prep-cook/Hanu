@@ -157,7 +157,7 @@ pub fn scroll(o: *O, by: i64) void {
 pub const Action = union(enum) { none, close, logs, pager, rewind: m.NodeId };
 pub fn key(o: *O, k: v.Key) !Action {
     if (k.matches('q', .{}) or k.codepoint == v.Key.escape) return .close;
-    if (o.backToLogs() and (k.matches('b', .{}) or k.codepoint == v.Key.backspace)) return .logs;
+    if (o.backToLogs() and (k.matches('b', .{}) or k.matches(v.Key.backspace, .{}))) return .logs;
     switch (k.codepoint) {
         v.Key.up => o.scroll(-1),
         v.Key.down => o.scroll(1),

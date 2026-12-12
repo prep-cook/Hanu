@@ -53,7 +53,8 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             send('/image absent.png');find('absent.png (unavailable)')
             send('/image https://invalid.test/a');find('https://invalid.test/a (unavailable)')
             assert not lab.wires and journal.read_bytes()==before
-            send('/help');helptext=find('/rewind [ID]');assert '/pager' in helptext and '/segment' in helptext and '/logs' in helptext
+            send('/help');helptext=find('Alt+Backspace');assert '/rewind [ID]' in helptext and '/pager' in helptext and '/segment' in helptext and '/logs' in helptext
+            assert all(key in helptext for key in ['Up/Down','history','Ctrl+A/E','Ctrl+U/K','Ctrl+W','Alt+B/F'])
             send('BASECARD');status('done');m1,c1,h1=lab.snapshot(sd,'base');assert m1['cwd']==str(project/'known') and m1['context_edits']==1 and m1['usage']['turn']==2
             log=next((sd/'artifacts').glob('*.log'));assert log.stat().st_size>49152
             keys('ctrl+p');assert 'artifacts/' in find('PAGER-BEGIN');keys('end');find('PAGER-END');keys('home');find('PAGER-BEGIN')
@@ -79,7 +80,10 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             # Esc in a modal during a real partial stream must NOT cancel that stream.
             send('HOLD');assert started.wait(4);status('working');send('/context');find('8 MiB');keys('esc');find('stream in flight');status('working');send('/rewind');find('committed boundary tree');keys('q');status('working');send('/segment');status('idle');release.set();assert meta()['head']==m1['head'] and 'LATE-UNWANTED' not in screen()
             exit_ui();ui='m3-restored';launch('--resume',sd.name);txt=find('(stash)');assert 'BASE-ANSWER' in txt and 'FORK-ANSWER' not in txt and 'turn 2' in txt
-            wait(lambda:hc('get','--json',ui).get('foreground',{}).get('cwd')==m1['cwd'],'foreground cwd sample');send('/pager');find('PAGER-BEGIN');keys('esc');send('/branch feature');find('FORK-ANSWER');before=meta()['epoch'];send('/segment');wait(lambda:meta()['epoch']!=before,'segment reset');status('idle');send('CHECK');status('done');assert (project/'checked').read_text().strip()==m1['cwd']+':old'
+            keys('up');find('❯ BASECARD');keys('down');find('❯ Ask a question')
+            wait(lambda:hc('get','--json',ui).get('foreground',{}).get('cwd')==m1['cwd'],'foreground cwd sample');send('/pager');find('PAGER-BEGIN');keys('esc');send('/branch feature');find('FORK-ANSWER')
+            keys('up');find('❯ /branch feature');keys('up');find('❯ /pager');keys('up');find('❯ BASECARD');keys('down','down','down');find('❯ Ask a question')
+            before=meta()['epoch'];send('/segment');wait(lambda:meta()['epoch']!=before,'segment reset');status('idle');send('CHECK');status('done');assert (project/'checked').read_text().strip()==m1['cwd']+':old'
             replay=lab.wires[-2][1];assert users(replay)==['BASECARD','OTHER','CHECK'] and 'previous_response_id' not in replay
             assert replay['input'][0]=={'role':'assistant','content':'[context note]\nsummary before card'}
             # An earlier, restored exit=0 call must still open its full archive, not its preview or the latest inline result.

@@ -853,7 +853,7 @@ fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
         const line_y = y + @as(u16, @intCast(i));
         ed.paint(pal, input, line_y, r, .{ .fg = pal.text });
     }
-    if (prompt > 0) _ = pal.write(w, y, 0, if (busy) "↳" else "❯", .{ .fg = accent, .bold = true });
+    if (prompt > 0) _ = pal.write(w, y, 0, if (from > 0) "⋮" else if (busy) "↳" else "❯", .{ .fg = accent, .bold = true });
     if (editor.bytes.items.len == 0) _ = pal.write(input, y, 0, if (busy) "Steer this turn…" else "Ask a question…  /help · Tab", .{ .fg = pal.muted });
     const line = ed.rows.items[caret];
     const cursor = @min(editor.cursor, line.end);
@@ -1000,6 +1000,23 @@ fn testWindow(a: A, cols: u16, rows: u16) !v.Window {
 }
 fn expectRule(w: v.Window, y: u16) !void {
     for (0..w.width) |x| try std.testing.expectEqualStrings("─", w.readCell(@intCast(x), y).?.char.grapheme);
+}
+
+test "composer shows continuation only with rows above the visible four" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const w = try testWindow(a, 40, 12);
+    var editor: Editor = .{};
+    try editor.set(a, "one\ntwo\nthree\nfour\nfive");
+    try ui.render(a, w, &editor);
+    try t.expectEqualStrings("⋮ two", try rowText(a, w, 6));
+    try t.expectEqualStrings("  five", try rowText(a, w, 9));
+    _ = try editor.press(a, .{ .codepoint = v.Key.up }, false, false, 0);
+    try ui.render(a, w, &editor);
+    try t.expectEqualStrings("❯ one", try rowText(a, w, 6));
 }
 
 test "scroll hint counts visual rows and clears unread output on fit, End and restore" {

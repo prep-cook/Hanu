@@ -57,6 +57,11 @@ pub const Decoder = struct {
         }
         if (b.len > 64 or (b[1] != 'O' and b[1] != '[') or mem.findScalar(u8, "ABCDHF~u", last) == null) return;
         for (b[2 .. b.len - 1]) |ch| if (!std.ascii.isDigit(ch) and ch != ';' and ch != ':') return;
+        if (b[1] == 'O' and (b.len != 3 or last == '~' or last == 'u')) return;
+        if (last != '~' and last != 'u') {
+            const first = mem.sliceTo(b[2 .. b.len - 1], ';');
+            if (first.len != 0 and !mem.eql(u8, first, "1")) return;
+        }
         const result = s.parser.parse(b, null) catch return;
         if (result.event) |e| if (e == .key_press) {
             try s.key(h, e.key_press);
@@ -129,10 +134,23 @@ pub const Decoder = struct {
                 try s.key(h, .{ .codepoint = v.Key.escape });
                 return 1;
             }
-            if (kind == '\r' or kind == '\n') {
-                try s.key(h, .{ .codepoint = v.Key.enter, .mods = .{ .alt = true } });
-                return 2;
+            if (kind >= 0x20 and kind <= 0x2f) {
+                // ESC intermediates, e.g. a terminal character set selection.
+                for (b[2..], 2..) |c, i| if (c < 0x20 or c > 0x2f) return i + 1;
+                return if (b.len == s.buf.len) b.len else 0;
             }
+            const alt: u21 = switch (kind) {
+                '\r', '\n' => v.Key.enter,
+                'b', 'B' => 'b',
+                'f', 'F' => 'f',
+                8, 127 => v.Key.backspace,
+                else => {
+                    // Ignore the entire unbound Alt character, including UTF-8 continuations.
+                    const n = std.unicode.utf8ByteSequenceLength(kind) catch return 2;
+                    return if (b.len > n) 1 + n else 0;
+                },
+            };
+            try s.key(h, .{ .codepoint = alt, .mods = .{ .alt = true } });
             return 2;
         }
         const n = std.unicode.utf8ByteSequenceLength(ch) catch {
@@ -144,7 +162,7 @@ pub const Decoder = struct {
             try s.key(h, .{ .codepoint = 0xfffd, .text = "�" });
             return 1;
         };
-        if (cp >= 127 and cp <= 159 and cp != 127) return n;
+        if ((cp > 127 and cp <= 159) or (cp >= 0x1c and cp < 32)) return n;
         if (ch == '\n') {
             try s.key(h, .{ .codepoint = v.Key.enter });
             return 1;
@@ -182,19 +200,115 @@ pub const Decoder = struct {
 };
 pub const Action = enum { none, submit, cancel, exit, hint, complete, page_up, page_down, home, end, thinking, card, too_long };
 pub const Editor = struct {
+    const limit = 64 * 1024;
+
     bytes: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
     armed: ?i64 = null,
+    goal: ?usize = null,
+    history: std.ArrayList([]const u8) = .empty,
+    history_bytes: usize = 0,
+    draft: ?struct { text: []u8, cursor: usize, index: usize } = null,
+
     pub fn deinit(e: *Editor, a: A) void {
+        e.detach(a);
+        for (e.history.items) |text| a.free(text);
+        e.history.deinit(a);
         e.bytes.deinit(a);
     }
-    pub fn clear(e: *Editor) void {
+    fn detach(e: *Editor, a: A) void {
+        if (e.draft) |d| a.free(d.text);
+        e.draft = null;
+        e.goal = null;
+    }
+    pub fn clear(e: *Editor, a: A) void {
+        e.detach(a);
         e.bytes.clearRetainingCapacity();
         e.cursor = 0;
         e.armed = null;
     }
+    pub fn remember(e: *Editor, a: A, text: []const u8) !void {
+        const budget = 256 * 1024;
+        if (text.len == 0 or text.len > budget or !std.unicode.utf8ValidateSlice(text)) return;
+        if (e.history.getLastOrNull()) |last| if (mem.eql(u8, last, text)) return;
+        while (e.history.items.len >= 128 or e.history_bytes + text.len > budget) {
+            const old = e.history.orderedRemove(0);
+            e.history_bytes -= old.len;
+            a.free(old);
+        }
+        try e.history.ensureUnusedCapacity(a, 1);
+        e.history.appendAssumeCapacity(try a.dupe(u8, text));
+        e.history_bytes += text.len;
+    }
+    fn recall(e: *Editor, a: A, up: bool) !void {
+        const entries = e.history.items;
+        if (e.draft == null) {
+            if (!up or entries.len == 0) return;
+            e.draft = .{ .text = try a.dupe(u8, e.bytes.items), .cursor = e.cursor, .index = entries.len };
+        }
+        errdefer e.detach(a);
+        const d = &e.draft.?;
+        if (up and d.index == 0) return;
+        const index = if (up) d.index - 1 else d.index + 1;
+        if (index == entries.len) {
+            e.bytes.replaceRangeAssumeCapacity(0, e.bytes.items.len, d.text);
+            e.cursor = d.cursor;
+            e.detach(a);
+        } else {
+            try e.bytes.replaceRange(a, 0, e.bytes.items.len, entries[index]);
+            d.index = index;
+            e.cursor = e.bytes.items.len;
+            e.goal = null;
+        }
+    }
     fn lineStart(prefix: []const u8) usize {
         return if (mem.findScalarLast(u8, prefix, '\n')) |i| i + 1 else 0;
+    }
+    fn lineEnd(text: []const u8, at: usize) usize {
+        return mem.findScalarPos(u8, text, at, '\n') orelse text.len;
+    }
+    fn vertical(e: *Editor, a: A, up: bool) !void {
+        const text = e.bytes.items;
+        // Consecutive recalls skip whole entries until the cursor moves into the text.
+        if (e.draft != null and e.cursor == text.len) return e.recall(a, up);
+        const start = lineStart(text[0..e.cursor]);
+        const end = lineEnd(text, e.cursor);
+        if ((up and start == 0) or (!up and end == text.len)) return e.recall(a, up);
+        if (e.goal == null) {
+            const prefix = text[start..e.cursor];
+            var it = v.unicode.graphemeIterator(prefix);
+            var col: usize = 0;
+            while (it.next()) |g| col += v.gwidth.gwidth(g.bytes(prefix), .unicode);
+            e.goal = col;
+        }
+        e.cursor = if (up) lineStart(text[0 .. start - 1]) else end + 1;
+        const line = mem.sliceTo(text[e.cursor..], '\n');
+        var it = v.unicode.graphemeIterator(line);
+        var left = e.goal.?;
+        while (it.next()) |g| {
+            const width = v.gwidth.gwidth(g.bytes(line), .unicode);
+            if (width > left) break;
+            left -= width;
+            e.cursor += g.len;
+        }
+    }
+    // Scan forward even for a backward jump: grapheme boundaries need left context.
+    fn word(e: *const Editor, forward: bool) usize {
+        const text = if (forward) e.bytes.items[e.cursor..] else e.bytes.items[0..e.cursor];
+        var it = v.unicode.graphemeIterator(text);
+        var start: usize = 0;
+        var inside = false;
+        while (it.next()) |g| {
+            var cp = std.unicode.Utf8View.initUnchecked(g.bytes(text)).iterator();
+            const space = switch (cp.nextCodepoint().?) {
+                9...13, 32, 0x85, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => true,
+                else => false,
+            };
+            if (inside and space and forward) return e.cursor + g.start;
+            if (!inside and !space) start = g.start;
+            inside = !space;
+        }
+        return if (forward) e.bytes.items.len else start;
     }
     // Grapheme boundaries depend on the preceding text, but not on earlier lines.
     fn before(e: *const Editor) v.unicode.Grapheme {
@@ -212,30 +326,46 @@ pub const Editor = struct {
         const g = e.before();
         e.cursor = g.start + g.len;
     }
+    fn erase(e: *Editor, a: A, start: usize, end: usize) Action {
+        e.detach(a);
+        e.bytes.replaceRangeAssumeCapacity(start, end - start, "");
+        e.cursor = start;
+        e.snap();
+        return .none;
+    }
     fn insert(e: *Editor, a: A, s: []const u8) !Action {
-        if (s.len > 65536 - e.bytes.items.len) return .too_long;
+        if (s.len > limit -| e.bytes.items.len) return .too_long;
+        e.detach(a);
         try e.bytes.insertSlice(a, e.cursor, s);
         e.cursor += s.len;
         e.snap();
         return .none;
     }
     pub fn set(e: *Editor, a: A, s: []const u8) !void {
-        e.clear();
+        e.clear(a);
         _ = try e.insert(a, s);
     }
     pub fn press(e: *Editor, a: A, k: v.Key, pasted: bool, busy: bool, now: i64) !Action {
+        if (!pasted and (k.codepoint == v.Key.up or k.codepoint == v.Key.down)) {
+            e.armed = null;
+            try e.vertical(a, k.codepoint == v.Key.up);
+            return .none;
+        }
+        e.goal = null;
         if (k.codepoint == v.Key.enter) {
             e.armed = null;
             if (pasted or k.mods.alt or k.mods.shift) return e.insert(a, "\n");
+            if (e.bytes.items.len > limit) return .too_long;
             return if (e.bytes.items.len != 0) .submit else .none;
         }
         if (!pasted and k.matches('c', .{ .ctrl = true })) {
             if (busy) {
+                e.detach(a);
                 e.armed = null;
                 return .cancel;
             }
             if (e.bytes.items.len != 0) {
-                e.clear();
+                e.clear(a);
                 return .none;
             }
             if (e.armed) |ms| if (now - ms >= 0 and now - ms <= 1500) return .exit;
@@ -244,37 +374,45 @@ pub const Editor = struct {
         }
         e.armed = null;
         if (!pasted) {
-            if (k.matches('t', .{ .ctrl = true })) return .thinking;
-            if (k.matches('o', .{ .ctrl = true })) return .card;
+            const ctrl: v.Key.Modifiers = .{ .ctrl = true };
+            const alt: v.Key.Modifiers = .{ .alt = true };
+            const text = e.bytes.items;
+            if (k.matches('t', ctrl)) return .thinking;
+            if (k.matches('o', ctrl)) return .card;
+            if (k.matches('u', ctrl)) return e.erase(a, lineStart(text[0..e.cursor]), e.cursor);
+            if (k.matches('k', ctrl)) return e.erase(a, e.cursor, lineEnd(text, e.cursor));
+            if (k.matches('w', ctrl) or k.matches(v.Key.backspace, alt)) return e.erase(a, e.word(false), e.cursor);
+            const back = k.matches('b', alt) or k.matches(v.Key.left, alt) or k.matches(v.Key.left, ctrl);
+            if (back or k.matches('f', alt) or k.matches(v.Key.right, alt) or k.matches(v.Key.right, ctrl)) {
+                e.cursor = e.word(!back);
+                return .none;
+            }
+            if (text.len == 0 and k.codepoint == v.Key.home) return .home;
+            if (text.len == 0 and k.codepoint == v.Key.end) return .end;
+            const home = k.codepoint == v.Key.home or k.matches('a', ctrl);
+            if (home or k.codepoint == v.Key.end or k.matches('e', ctrl)) {
+                e.cursor = if (home) lineStart(text[0..e.cursor]) else lineEnd(text, e.cursor);
+                return .none;
+            }
             switch (k.codepoint) {
                 v.Key.escape => return if (busy) .cancel else .none,
                 v.Key.page_up => return .page_up,
                 v.Key.page_down => return .page_down,
-                v.Key.home, v.Key.end => {
-                    const home = k.codepoint == v.Key.home;
-                    const text = e.bytes.items;
-                    if (text.len == 0) return if (home) .home else .end;
-                    e.cursor = if (home) lineStart(text[0..e.cursor]) else mem.findScalarPos(u8, text, e.cursor, '\n') orelse text.len;
-                    return .none;
+                v.Key.tab => {
+                    e.detach(a);
+                    return .complete;
                 },
-                v.Key.tab => return .complete,
                 v.Key.left, v.Key.backspace => {
-                    if (e.cursor == 0) return .none;
-                    const g = e.before();
-                    e.cursor = g.start;
-                    if (k.codepoint == v.Key.backspace) {
-                        try e.bytes.replaceRange(a, g.start, g.len, "");
-                        e.snap();
-                    }
+                    const start = if (e.cursor == 0) 0 else e.before().start;
+                    if (k.codepoint == v.Key.backspace) return e.erase(a, start, e.cursor);
+                    e.cursor = start;
                     return .none;
                 },
                 v.Key.right, v.Key.delete => {
-                    var it = v.unicode.graphemeIterator(e.bytes.items[e.cursor..]);
-                    const g = it.next() orelse return .none;
-                    if (k.codepoint == v.Key.delete) {
-                        try e.bytes.replaceRange(a, e.cursor, g.len, "");
-                        e.snap();
-                    } else e.cursor += g.len;
+                    var it = v.unicode.graphemeIterator(text[e.cursor..]);
+                    const end = if (it.next()) |g| e.cursor + g.len else e.cursor;
+                    if (k.codepoint == v.Key.delete) return e.erase(a, e.cursor, end);
+                    e.cursor = end;
                     return .none;
                 },
                 else => {},
@@ -306,7 +444,7 @@ const Capture = struct {
             .key => |v_| if (try s.e.press(s.a, v_.k, v_.pasted, false, 0) == .submit) {
                 s.submits += 1;
                 s.last = try s.a.dupe(u8, s.e.bytes.items);
-                s.e.clear();
+                s.e.clear(s.a);
             },
             .wheel => s.pages += 1,
             .query => s.queries += 1,
@@ -348,12 +486,18 @@ fn fuzz(_: void, s: *std.testing.Smith) !void {
     const a = ar.allocator();
     var dec: Decoder = .{};
     var h: Capture = .{ .a = a };
+    try h.e.remember(a, "a\n界e\u{301}👩‍🚀");
     var raw: [600]u8 = undefined;
     const n = s.valueRangeAtMost(u16, 0, raw.len);
     s.bytes(raw[0..n]);
     try dec.feed(&h, raw[0..n]);
     try dec.expire(&h);
     try std.testing.expect(std.unicode.utf8ValidateSlice(h.e.bytes.items));
+    try std.testing.expect(h.e.cursor <= h.e.bytes.items.len);
+    if (h.e.cursor > 0) {
+        const g = h.e.before();
+        try std.testing.expectEqual(h.e.cursor, g.start + g.len);
+    }
     dec = .{};
     h = .{ .a = a };
     const script = "\x1b[200~one\r\n两\nthree\x1b[201~";
@@ -403,4 +547,122 @@ test "only a complete successful Kitty APC advertises graphics" {
     for ("\x1b_Gi=1;OK\x1b\\") |b| try d.feed(&h, &.{b});
     try t.expectEqual(@as(usize, 1), h.graphics);
     try t.expectEqual(@as(usize, 0), h.e.bytes.items.len);
+}
+
+test "vertical arrows retain display column across short lines and whole graphemes" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var dec: Decoder = .{};
+    const mixed = "界e\u{301}👩‍🚀";
+    const prefix = mixed ++ "!\nx\n";
+    try h.e.set(h.a, prefix ++ "12345");
+    try dec.feed(&h, "\x1b[A");
+    try t.expectEqual(prefix.len - 1, h.e.cursor);
+    try dec.feed(&h, "\x1b[A");
+    try t.expectEqual(mixed.len, h.e.cursor);
+    try dec.feed(&h, "\x1b[B\x1b[B");
+    try t.expectEqual(prefix.len + 5, h.e.cursor);
+    try dec.feed(&h, "\x1b[D\x1b[A\x1b[A"); // column 4 falls inside the ZWJ emoji
+    try t.expectEqual("界e\u{301}".len, h.e.cursor);
+    try dec.feed(&h, "\x1b[C!");
+    try t.expectEqualStrings(mixed ++ "!!\nx\n12345", h.e.bytes.items);
+}
+
+test "history crosses multiline entries and restores only an untouched draft" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var dec: Decoder = .{};
+    const up = "\x1b[A";
+    const down = "\x1b[B";
+    try h.e.remember(h.a, "older\nline");
+    try h.e.remember(h.a, "newer\nentry");
+    try h.e.set(h.a, "界here\nab");
+    try dec.feed(&h, up ++ up);
+    try t.expectEqualStrings("newer\nentry", h.e.bytes.items);
+    try dec.feed(&h, up ++ up);
+    try t.expectEqualStrings("older\nline", h.e.bytes.items);
+    try dec.feed(&h, down ++ down);
+    try t.expectEqualStrings("界here\nab", h.e.bytes.items);
+    try t.expectEqual("界".len, h.e.cursor);
+    for ([_][]const u8{ "!", "\x7f", "\x01\x1b[3~", "\x03", "\t", "\x17", "\x15", "\x01\x0b", "\x1b[200~paste\x1b[201~" }) |edit| {
+        try h.e.set(h.a, "draft");
+        try dec.feed(&h, up);
+        try dec.feed(&h, edit);
+        try dec.feed(&h, down);
+        try t.expect(h.e.draft == null and !mem.eql(u8, "draft", h.e.bytes.items));
+        try t.expectEqualStrings("newer\nentry", h.e.history.items[1]);
+    }
+}
+
+test "history skips empty and adjacent duplicates and evicts by count and bytes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var e: Editor = .{};
+    defer e.deinit(a);
+    for (0..129) |i| {
+        var buf: [4]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "{d}", .{i});
+        try e.remember(a, text);
+        try e.remember(a, "");
+        try e.remember(a, text);
+    }
+    try t.expectEqual(128, e.history.items.len);
+    try t.expectEqualStrings("1", e.history.items[0]);
+    try t.expectEqualStrings("128", e.history.items[127]);
+    const large = try a.alloc(u8, 256 * 1024 + 1);
+    defer a.free(large);
+    @memset(large, 'a');
+    for ("abab") |ch| {
+        large[0] = ch;
+        try e.remember(a, large[0..65536]);
+    }
+    try t.expectEqual(4, e.history.items.len);
+    try t.expectEqual(256 * 1024, e.history_bytes);
+    try e.remember(a, "z");
+    try e.remember(a, large);
+    try t.expectEqual(4, e.history.items.len);
+    try t.expectEqual('b', e.history.items[0][0]);
+    try t.expectEqualStrings("z", e.history.items[3]);
+    try t.expectEqual(3 * 65536 + 1, e.history_bytes);
+    try e.remember(a, large[1..]);
+    try t.expectEqual(1, e.history.items.len);
+    _ = try e.press(a, .{ .codepoint = v.Key.up }, false, false, 0);
+    try t.expectEqual(Action.too_long, try e.press(a, .{ .codepoint = 'z' }, false, false, 0));
+    try t.expectEqual(Action.too_long, try e.press(a, .{ .codepoint = v.Key.enter }, false, false, 0));
+}
+
+test "terminal line edits and fragmented word keys never split graphemes" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var dec: Decoder = .{};
+    const word = "e\u{301}👩‍🚀";
+    const start = "head\n";
+    const left = start ++ "界  ";
+    const line = left ++ word;
+    try h.e.set(h.a, line ++ "\ntail");
+    try dec.feed(&h, "\x1b[A\x01");
+    try t.expectEqual(start.len, h.e.cursor);
+    try dec.feed(&h, "\x05");
+    try t.expectEqual(line.len, h.e.cursor);
+    for ([_][]const u8{ "\x1b[1;5D", "\x1b[1;3D", "\x1bb", "\x1bB" }, [_][]const u8{ "\x1b[1;5C", "\x1b[1;3C", "\x1bf", "\x1bF" }) |back, forward| {
+        for (back) |b| try dec.feed(&h, &.{b});
+        try t.expectEqual(left.len, h.e.cursor);
+        for (forward) |b| try dec.feed(&h, &.{b});
+        try t.expectEqual(line.len, h.e.cursor);
+    }
+    try dec.feed(&h, "\x1bb\x15");
+    try t.expectEqualStrings(start ++ word ++ "\ntail", h.e.bytes.items);
+    try dec.feed(&h, "\x0b");
+    try t.expectEqualStrings(start ++ "\ntail", h.e.bytes.items);
+    for ([_][]const u8{ "\x17", "\x1b\x7f", "\x1b\x08" }) |erase| {
+        try h.e.set(h.a, line ++ " \u{3000}");
+        try dec.feed(&h, erase);
+        try t.expectEqualStrings(left, h.e.bytes.items);
+    }
+    try h.e.remember(h.a, "ignored");
+    for ("\x1bq\x1b界\x1b(B\x1b[999~\x1b[999A\x1b[?25h\x1b]2;ignored\x07\x1c") |b| try dec.feed(&h, &.{b});
+    try t.expectEqualStrings(left, h.e.bytes.items);
 }
