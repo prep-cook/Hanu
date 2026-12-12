@@ -142,6 +142,8 @@ test "provider options are layered, extra headers validated, skill paths usable 
     try t.expectEqual(@as(usize, 2), s.extra_headers.len);
     try t.expectEqualStrings("env", s.extra_headers[0].value);
     try t.expectError(error.ReservedHeader, config.load(a, t.io, tmp.dir, &env, &.{ "--extra-headers", "{\"Host\":\"x\"}" }));
+    try t.expectEqualStrings("max", (try config.load(a, t.io, tmp.dir, &env, &.{ "--reasoning-effort", "max" })).settings.reasoning_effort);
+    try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{ "--reasoning-effort", "extreme" }));
     const idx = try config.skills.scan(a, t.io, tmp.dir, s.skills_dirs, env.get("HOME").?);
     const lines = try idx.forPrompt(a);
     try t.expectEqual(@as(usize, 1), lines.len);

@@ -181,7 +181,7 @@ pub fn load(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: [
         } else return error.UnknownOption;
     }
     try s.retry.validate();
-    if (s.ws_soft_ttl_s == 0 or s.ws_idle_ttl_s == 0 or std.meta.stringToEnum(enum { none, minimal, low, medium, high, xhigh }, s.reasoning_effort) == null) return error.InvalidConfig;
+    if (s.ws_soft_ttl_s == 0 or s.ws_idle_ttl_s == 0 or std.meta.stringToEnum(enum { none, minimal, low, medium, high, xhigh, max }, s.reasoning_effort) == null) return error.InvalidConfig;
     if (s.model.len == 0 or s.api_key_env.len == 0 or mem.findAny(u8, s.api_key_env, "=\x00") != null) return error.InvalidConfig;
     const urls = try endpoints(arena, s.base_url);
     return .{ .settings = s, .urls = urls, .home = home, .session_root = try sessionRoot(arena, io, project, env) };
