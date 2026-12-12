@@ -6,6 +6,7 @@ pub fn build(b: *Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const tests = b.step("test", "Run all enabled module tests and forbidden-import checks");
+    const compile_tests = b.step("test-compile", "Compile all enabled test suites without running them");
     const dag = b.step("test-dag", "Check that forbidden imports fail to compile");
     tests.dependOn(dag);
 
@@ -43,18 +44,18 @@ pub fn build(b: *Build) void {
             tui.addImport("hanu_runtime", runtime);
             tui.addImport("term_proto", proto);
             app.addImport("tui", tui);
-            moduleTest(b, tests, tui);
+            moduleTest(b, tests, compile_tests, tui);
             fuzz(b, "fuzz-overlay", tui, "fuzz overlay navigation");
         }
     }
 
-    for ([_]*Module{ model, store, provider, exec, runtime, config, proto, headless, app }) |m| moduleTest(b, tests, m);
+    for ([_]*Module{ model, store, provider, exec, runtime, config, proto, headless, app }) |m| moduleTest(b, tests, compile_tests, m);
     // Test assembly only: exercise both data planes without adding a peer production edge.
     const local = layer(b, "exec/integration/roundtrip_test", target, optimize);
     local.addImport("hanu_store", store);
     local.addImport("hanu_exec", exec);
     local.addImport("hanu_model", model);
-    moduleTest(b, tests, local);
+    moduleTest(b, tests, compile_tests, local);
     forbidden(b, dag, model, "src/model/deny_runtime.zig", "no module named 'hanu_runtime' available within module 'root'");
     forbidden(b, dag, store, "src/store/deny_exec.zig", "no module named 'hanu_exec' available within module 'root'");
     forbidden(b, dag, store, "src/store/deny_relative.zig", "import of file outside module path");
@@ -76,8 +77,9 @@ fn layer(b: *Build, comptime root: []const u8, target: Build.ResolvedTarget, opt
     return b.createModule(.{ .root_source_file = b.path("src/" ++ root ++ ".zig"), .target = target, .optimize = optimize });
 }
 
-fn moduleTest(b: *Build, step: *Build.Step, m: *Module) void {
+fn moduleTest(b: *Build, step: *Build.Step, compile_tests: *Build.Step, m: *Module) void {
     const unit = b.addTest(.{ .root_module = m });
+    compile_tests.dependOn(&unit.step);
     step.dependOn(&b.addRunArtifact(unit).step);
 }
 

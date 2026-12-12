@@ -1,5 +1,6 @@
 //! A renderer and input source for the same runtime that a TUI can drive.
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const posix = std.posix;
 const linux = std.os.linux;
@@ -131,17 +132,114 @@ fn input(r: *rt) Io.Cancelable!void {
         };
     }
 }
-// Only the process leader waits on signalfd. Relay process-directed INT delivered on an
-// unblocked worker to that thread; the handler has no shared state and execve resets it.
-fn relay(_: posix.SIG) callconv(.c) void {
-    const pid = linux.getpid();
-    if (linux.gettid() != pid) _ = linux.tgkill(pid, pid, .INT);
+// The source is owned by this run. Neither handler borrows a descriptor or a Runtime.
+const Interrupt = switch (builtin.os.tag) {
+    .linux => struct {
+        fds: [2]posix.pollfd,
+
+        // Relay process-directed INT delivered on an unblocked worker to the
+        // process leader waiting on signalfd. execve resets this handler.
+        fn handler(_: posix.SIG) callconv(.c) void {
+            const pid = linux.getpid();
+            if (linux.gettid() != pid) _ = linux.tgkill(pid, pid, .INT);
+        }
+        fn changeMask(how: u32, set: *const posix.sigset_t) !posix.sigset_t {
+            var old: posix.sigset_t = undefined;
+            posix.sigprocmask(how, set, &old);
+            return old;
+        }
+        fn open(mask: *const posix.sigset_t) !@This() {
+            const fd = try posix.signalfd(-1, mask, linux.SFD.CLOEXEC);
+            return .{ .fds = .{ .{ .fd = fd, .events = posix.POLL.IN }, undefined } };
+        }
+        fn watch(s: *@This(), done: posix.fd_t, _: *const posix.sigset_t) !void {
+            s.fds[1] = .{ .fd = done, .events = posix.POLL.IN };
+        }
+        fn interrupted(s: *@This()) !bool {
+            if (try posix.poll(&s.fds, -1) == 0 or s.fds[1].revents != 0) return false;
+            var info: linux.signalfd_siginfo = undefined;
+            _ = try posix.read(s.fds[0].fd, std.mem.asBytes(&info));
+            return true;
+        }
+        fn close(s: @This(), _: *const posix.sigset_t) void {
+            _ = linux.close(s.fds[0].fd);
+        }
+    },
+    .macos => struct {
+        const c = std.c;
+        fd: posix.fd_t,
+
+        // Catch, don't ignore: execve must restore SIG_DFL in Bash.
+        fn handler(_: posix.SIG) callconv(.c) void {}
+        fn changeMask(how: c_int, set: *const posix.sigset_t) !posix.sigset_t {
+            var old: posix.sigset_t = undefined;
+            if (c.pthread_sigmask(how, set, &old) != 0) return error.SignalMaskFailed;
+            return old;
+        }
+        fn open(_: *const posix.sigset_t) !@This() {
+            const fd = c.kqueue();
+            if (fd < 0) return error.NoWakeDescriptor;
+            errdefer Io.Threaded.closeFd(fd);
+            while (true) switch (posix.errno(c.fcntl(fd, posix.F.SETFD, @as(c_int, posix.FD_CLOEXEC)))) {
+                .SUCCESS => return .{ .fd = fd },
+                .INTR => continue,
+                else => return error.NoWakeDescriptor,
+            };
+        }
+        fn kevent(s: @This(), changes: []const posix.Kevent, events: []posix.Kevent) !usize {
+            while (true) {
+                const n = c.kevent(s.fd, changes.ptr, @intCast(changes.len), events.ptr, @intCast(events.len), null);
+                switch (posix.errno(n)) {
+                    .SUCCESS => return @intCast(n),
+                    .INTR => continue,
+                    else => return error.InterruptWaitFailed,
+                }
+            }
+        }
+        fn watch(s: @This(), done: posix.fd_t, mask: *const posix.sigset_t) !void {
+            const changes = [_]posix.Kevent{
+                .{ .ident = @backingInt(posix.SIG.INT), .filter = c.EVFILT.SIGNAL, .flags = c.EV.ADD | c.EV.CLEAR, .fflags = 0, .data = 0, .udata = 0 },
+                .{ .ident = @intCast(done), .filter = c.EVFILT.READ, .flags = c.EV.ADD, .fflags = 0, .data = 0, .udata = 0 },
+            };
+            // No event slots: registration errors are returned by kevent itself.
+            _ = try s.kevent(&changes, &.{});
+            _ = try changeMask(posix.SIG.UNBLOCK, mask);
+        }
+        fn interrupted(s: @This()) !bool {
+            var events: [2]posix.Kevent = undefined;
+            while (true) {
+                // A pipe EOF wins even if INT was first in the batch.
+                const n = try s.kevent(&.{}, &events);
+                var failed = false;
+                var signal = false;
+                for (events[0..n]) |event| {
+                    if (event.flags & c.EV.ERROR != 0) {
+                        failed = true;
+                    } else switch (event.filter) {
+                        c.EVFILT.READ => return false,
+                        c.EVFILT.SIGNAL => signal = true,
+                        else => unreachable,
+                    }
+                }
+                if (failed) return error.InterruptWaitFailed;
+                if (signal) return true;
+            }
+        }
+        fn close(s: @This(), mask: *const posix.sigset_t) void {
+            // Block across teardown and restoration of the saved disposition.
+            _ = changeMask(posix.SIG.BLOCK, mask) catch |err| std.log.err("blocking SIGINT: {t}", .{err});
+            Io.Threaded.closeFd(s.fd); // removes all filters, even after a partial add
+        }
+    },
+    else => @compileError("unsupported headless signal source"),
+};
+fn restoreMask(old: *const posix.sigset_t) void {
+    _ = Interrupt.changeMask(posix.SIG.SETMASK, old) catch |err| std.log.err("restoring signal mask: {t}", .{err});
 }
 fn drive(r: *rt, msg: []const u8, mask: *const posix.sigset_t, done: posix.fd_t) anyerror!void {
     defer Io.Threaded.closeFd(done); // pollable completion, including errors
-    var old: posix.sigset_t = undefined;
-    posix.sigprocmask(posix.SIG.UNBLOCK, mask, &old);
-    defer posix.sigprocmask(posix.SIG.SETMASK, &old, null);
+    const old = try Interrupt.changeMask(posix.SIG.UNBLOCK, mask);
+    defer restoreMask(&old);
     var reader = try r.io.concurrent(input, .{r});
     defer reader.cancel(r.io) catch {};
     const result = if (try rt.control(msg)) |cmd| r.post(cmd) else r.run(msg);
@@ -151,14 +249,14 @@ fn drive(r: *rt, msg: []const u8, mask: *const posix.sigset_t, done: posix.fd_t)
 pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, prompt: ?[]const u8, json: bool, out: *Io.Writer) !void {
     var mask = posix.sigemptyset();
     posix.sigaddset(&mask, .INT);
-    var old: posix.sigset_t = undefined;
-    posix.sigprocmask(posix.SIG.BLOCK, &mask, &old);
-    defer posix.sigprocmask(posix.SIG.SETMASK, &old, null);
+    const old = try Interrupt.changeMask(posix.SIG.BLOCK, &mask);
+    defer restoreMask(&old);
     var previous: posix.Sigaction = undefined;
-    posix.sigaction(.INT, &.{ .handler = .{ .handler = relay }, .mask = posix.sigemptyset(), .flags = linux.SA.RESTART }, &previous);
+    const action: posix.Sigaction = .{ .handler = .{ .handler = Interrupt.handler }, .mask = posix.sigemptyset(), .flags = posix.SA.RESTART };
+    if (posix.errno(posix.system.sigaction(.INT, &action, &previous)) != .SUCCESS) return error.SignalActionFailed;
     defer posix.sigaction(.INT, &previous, null);
-    const fd = try posix.signalfd(-1, &mask, linux.SFD.CLOEXEC);
-    defer _ = linux.close(fd);
+    var source = try Interrupt.open(&mask);
+    defer source.close(&mask);
     const tty: ?Io.File = if (!json and try Io.File.stdout().isTty(io)) Io.Dir.openFileAbsolute(io, "/dev/tty", .{ .mode = .write_only }) catch null else null;
     var tty_buf: [4096]u8 = undefined;
     var tw: Io.File.Writer = undefined;
@@ -216,23 +314,45 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
     try View.emit(&view, .{ .status = .idle });
     const ends = Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return error.NoWakeDescriptor;
     defer Io.Threaded.closeFd(ends[0]);
-    var worker = io.concurrent(drive, .{ &engine, msg, &mask, ends[1] }) catch |err| {
-        Io.Threaded.closeFd(ends[1]);
-        return err;
+    var worker = blk: {
+        errdefer Io.Threaded.closeFd(ends[1]);
+        try source.watch(ends[0], &mask);
+        break :blk try io.concurrent(drive, .{ &engine, msg, &mask, ends[1] });
     };
     defer _ = worker.cancel(io) catch {};
-    var poll = [_]posix.pollfd{ .{ .fd = fd, .events = posix.POLL.IN }, .{ .fd = ends[0], .events = posix.POLL.IN } };
-    while (try posix.poll(&poll, -1) != 0 and poll[1].revents == 0) {
-        var info: linux.signalfd_siginfo = undefined;
-        _ = try posix.read(fd, std.mem.asBytes(&info));
-        try engine.post(.cancel);
-    }
+    while (try source.interrupted()) try engine.post(.cancel);
     try worker.await(io);
 }
 test "headless compiles with only domain, runtime and terminal protocol" {
     _ = @import("hanu_model").NodeId.root;
     _ = rt;
     _ = proto;
+}
+test "no prompt and startup output failure both restore SIGINT disposition and mask" {
+    const t = std.testing;
+    var before: posix.Sigaction = undefined;
+    posix.sigaction(.INT, null, &before);
+    defer posix.sigaction(.INT, &before, null);
+    var set = posix.sigemptyset();
+    posix.sigaddset(&set, .INT);
+    const original = try Interrupt.changeMask(posix.SIG.UNBLOCK, &set);
+    defer restoreMask(&original);
+    const opts: rt.Options = .{ .model = "local", .session_id = "s", .link = .{ .url = "http://fixture.invalid", .key = "" } };
+    const env = std.process.Environ.Map.init(t.allocator);
+    for ([_]bool{ false, true }) |fail| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var out: Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        var failing = Io.Writer.failing;
+        const result = run(t.allocator, t.io, tmp.dir, &env, "/", opts, false, null, true, if (fail) &failing else &out.writer);
+        if (fail) try t.expectError(error.WriteFailed, result) else try result;
+        var after: posix.Sigaction = undefined;
+        posix.sigaction(.INT, null, &after);
+        try t.expectEqual(before.handler.handler, after.handler.handler);
+        const current = try Interrupt.changeMask(posix.SIG.BLOCK, &posix.sigemptyset());
+        try t.expect(!posix.sigismember(&current, .INT));
+    }
 }
 test "busy headless commands share one control input" {
     try std.testing.expect((try parse("/retry off")).retry.? == false);

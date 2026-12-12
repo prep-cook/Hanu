@@ -1,5 +1,6 @@
-//! Single-owner Linux process group and transaction. Only commit() publishes captured state.
+//! Single-owner process group and transaction. Only commit() publishes captured state.
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const m = @import("hanu_model");
 const linux = std.os.linux;
@@ -53,6 +54,29 @@ fn signalGroup(pid: posix.pid_t, sig: posix.SIG) !void {
     posix.kill(-pid, sig) catch |err| if (err != error.ProcessNotFound) return err;
 }
 fn exited(pid: posix.pid_t) !bool {
+    if (builtin.os.tag == .macos) {
+        // Darwin sys/wait.h: observe the leader without releasing the PGID anchor.
+        const Darwin = struct {
+            const P_PID = 1;
+            const WEXITED = 0x04;
+            const WNOWAIT = 0x20;
+            const WNOHANG = 1;
+            extern "c" fn waitid(c_int, u32, *std.c.siginfo_t, c_int) c_int;
+        };
+        while (true) {
+            var info: std.c.siginfo_t = std.mem.zeroes(std.c.siginfo_t);
+            const rc = Darwin.waitid(Darwin.P_PID, @intCast(pid), &info, Darwin.WEXITED | Darwin.WNOWAIT | Darwin.WNOHANG);
+            switch (posix.errno(rc)) {
+                .SUCCESS => {
+                    if (info.pid == 0) return false;
+                    if (info.pid == pid) return true;
+                    return error.WaitObservationFailed;
+                },
+                .INTR => continue,
+                else => return error.WaitObservationFailed,
+            }
+        }
+    }
     var info: linux.siginfo_t = undefined;
     while (true) {
         info.fields.common.first.piduid.pid = 0;

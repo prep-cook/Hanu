@@ -1,5 +1,6 @@
 //! Single control owner. Workers post observations; only this reducer can authorize a tool.
 const std = @import("std");
+const builtin = @import("builtin");
 const m = @import("hanu_model");
 const Store = @import("hanu_store");
 const provider = @import("hanu_provider");
@@ -9,6 +10,11 @@ const tr = provider.transport;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const Runtime = @This();
+const host_os = switch (builtin.os.tag) {
+    .linux => "Linux",
+    .macos => "macOS",
+    else => @compileError("unsupported Hanu host"),
+};
 pub const Command = Mail.Command;
 pub fn retryCommand(line: []const u8) !Command {
     if (std.mem.eql(u8, line, "/retry") or std.mem.eql(u8, line, "/retry status")) return .{ .retry = null };
@@ -119,7 +125,7 @@ provider_error: ?[]const u8 = null,
 budget: m.Budget,
 pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd: []const u8, opts: Options, resuming: bool, observer: Observer) !Runtime {
     const hash = try exec.snapshot.fingerprint(a, base);
-    const prompt = try m.prompt.build(a, cwd, "Linux", "bash", opts.skills);
+    const prompt = try m.prompt.build(a, cwd, host_os, "bash", opts.skills);
     defer a.free(prompt);
     var session = if (resuming) try Store.recover(a, io, dir, hash) else try Store.create(a, io, dir, .{ .initial_shell = .{ .cwd = cwd }, .base_env_hash = hash, .model = opts.model, .prompt_hash = m.BlobHash.of(prompt) });
     errdefer session.close();
@@ -443,7 +449,7 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
         r.dropSteering();
         try r.report(.{ .steering_count = 0 });
         for (msgs.items) |msg| try r.report(.{ .user = msg });
-        const instructions = try m.prompt.build(a, snap.shell.cwd, "Linux", "bash", r.opts.skills);
+        const instructions = try m.prompt.build(a, snap.shell.cwd, host_os, "bash", r.opts.skills);
         var budget = try r.link.budget(msgs.items.len != 0, r.opts.model);
         var ticket = r.fence.issue();
 
@@ -564,6 +570,50 @@ const TestTrace = struct {
         }
     }
 };
+test "session prompt hash and actual request instructions agree on the host OS" {
+    const t = std.testing;
+    const Peer = struct {
+        fn receive(listener: *Io.net.Server, a: A) ![]const u8 {
+            const stream = try listener.accept(t.io);
+            defer stream.close(t.io);
+            var in: [8192]u8 = undefined;
+            var out: [1024]u8 = undefined;
+            var reader = stream.reader(t.io, &in);
+            var writer = stream.writer(t.io, &out);
+            var server = std.http.Server.init(&reader.interface, &writer.interface);
+            var request = try server.receiveHead();
+            const body = try request.readerExpectNone(&.{}).allocRemaining(a, .limited(64 * 1024));
+            try request.respond("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n", .{
+                .extra_headers = &.{.{ .name = "Content-Type", .value = "text/event-stream" }},
+            });
+            return body;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
+    const opts: Options = .{ .model = "local", .session_id = "s", .skills = &.{"demo"}, .link = .{ .mode = .sse, .url = url, .key = "fixture", .policy = .{ .max_attempts = 1 } } };
+    const base = std.process.Environ.Map.init(a);
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var r = try init(t.allocator, t.io, tmp.dir, &base, cwd, opts, false, .{});
+    defer r.deinit();
+    const hash = (try r.session.tree().get(.root)).kind.session_init.prompt_hash;
+    const expected = try m.prompt.build(a, cwd, host_os, "bash", opts.skills);
+    try t.expect(hash.eql(m.BlobHash.of(expected)));
+    var peer = try t.io.concurrent(Peer.receive, .{ &listener, a });
+    defer _ = peer.cancel(t.io) catch {};
+    try r.run("go");
+    const body = try peer.await(t.io);
+    const wire = try std.json.parseFromSliceLeaky(struct { instructions: []const u8 }, a, body, .{ .ignore_unknown_fields = true });
+    try t.expectEqualStrings(expected, wire.instructions);
+}
+
 test "retry wake delivered after Esc cannot emit another response.create" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

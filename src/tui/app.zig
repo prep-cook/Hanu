@@ -490,11 +490,11 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     const t = std.testing;
     var env = std.process.Environ.Map.init(t.allocator);
     defer env.deinit();
-    var tty = try v.Tty.init(t.io, &.{});
+    var tty = Io.Writer.Allocating.init(t.allocator);
     defer tty.deinit();
     var vx = try v.init(t.io, t.allocator, &env, .{});
-    defer vx.deinit(t.allocator, tty.writer());
-    try vx.resize(t.allocator, tty.writer(), .{ .rows = 14, .cols = 90, .x_pixel = 0, .y_pixel = 0 });
+    defer vx.deinit(t.allocator, &tty.writer);
+    try vx.resize(t.allocator, &tty.writer, .{ .rows = 14, .cols = 90, .x_pixel = 0, .y_pixel = 0 });
     var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     defer ui.deinit();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -508,7 +508,7 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     try ui.update(.{ .tool_started = "x" });
     try ui.update(.{ .tool_preview = .{ .id = "x", .text = "live tail", .total = 9 } });
     try ui.render(a, vx.window(), &.{});
-    try vx.render(tty.writer());
+    try vx.render(&tty.writer);
     var grid: std.ArrayList(u8) = .empty;
     for (0..vx.window().height) |y| {
         for (0..vx.window().width) |x| {
@@ -532,7 +532,7 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     try t.expectEqual(pal.highlight_med, vx.window().readCell(0, 9).?.style.fg);
     try t.expectEqualStrings("❯", vx.window().readCell(0, 10).?.char.grapheme);
     try t.expectEqual(v.Color.default, vx.window().readCell(0, 10).?.style.bg);
-    try t.expect(tty.tty_writer.written().len > 0);
+    try t.expect(tty.written().len > 0);
     const footer = vx.window().readCell(0, vx.window().height - 2).?.style;
     try t.expect(!footer.reverse);
     try t.expectEqual(v.Color.default, footer.bg);
@@ -557,7 +557,7 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     try ui.update(.{ .status = .{ .working = .{} } });
     try ui.update(.{ .answer = "| Name | Count |\n|---|---:|\n| **界** | 5 |\n![alt](missing)" });
     for ([_]u16{ 1, 2, 3, 5, 9, 16, 31, 32, 80, 160 }) |cols| {
-        try vx.resize(t.allocator, tty.writer(), .{ .rows = @min(12, cols), .cols = cols, .x_pixel = 0, .y_pixel = 0 });
+        try vx.resize(t.allocator, &tty.writer, .{ .rows = @min(12, cols), .cols = cols, .x_pixel = 0, .y_pixel = 0 });
         try ui.render(a, vx.window(), &.{});
     }
     try t.expectEqual(pal.gold, vx.window().readCell(0, 7).?.style.fg);
