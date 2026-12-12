@@ -38,11 +38,13 @@ def main():
             key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'(read only)');key(b'q',b'Hanu');assert len(lab.wires)==2
         with Terminal('raw-resumed',['--resume',sd.name,'--theme','moon']) as term:
             cwd=str(project/'bounded').encode();assert b'\x1b]7;file://'+socket.gethostname().encode()+cwd+b'\x1b\\' in term.raw and b'\x1b]2;'+cwd+b'\x1b\\' in term.raw
-            # SGR may use colons or semicolons. A switch must repaint the entire canvas, not just chrome.
-            assert b'48:2:35:33:54m' in term.raw.replace(b';',b':')
-            for keys,name,base in [(b'/theme da\t\r',b'dawn',b'250:244:237'),(b'/theme\r',b'main',b'25:23:36')]:
+            def truecolor(frame,base,text):
+                assert b'\x1b[48;2;'+base+b'm' in frame and b'\x1b[38;2;'+text+b'm' in frame
+                assert b'\x1b[48:2:' not in frame and b'\x1b[38:2:' not in frame
+            truecolor(term.raw,b'35;33;54',b'224;222;244')
+            for keys,name,base,text in [(b'/theme da\t\r',b'dawn',b'250;244;237',b'87;82;121'),(b'/theme\r',b'main',b'25;23;36',b'224;222;244')]:
                 at=len(term.raw);os.write(term.fd,keys);term.until(at,[b'theme: rose-pine '+name]);term.until(at,[tick])
-                assert b'48:2:'+base+b'm' in term.raw[at:].replace(b';',b':')
+                truecolor(term.raw[at:],base,text)
             assert len(lab.wires)==2
             write_png(project/'bounded'/'pair.png')
             at=term.submit('/image pair.png',None);term.until(at,['▀'.encode()]);term.until(at,[tick])
@@ -53,6 +55,6 @@ def main():
             os.write(term.fd,b'\x1b_Gi=1;OK\x1b\\');term.pump(.2)
             assert term.raw.count(placement)==1  # no placement ACK -> repaint loop
             at=term.submit('/clear','idle');term.until(at,[b'\x1b_Ga=d,d=I,i=1;']);assert len(lab.wires)==2
-        print('real PTY: Tab opened three modals; bounded 512 KiB, both wheel directions, Home/End, Esc/q resumed OSC 7/2, first frame before idle, Kitty opt-in and cleanup; no extra creates',flush=True)
+        print('real PTY: Tab opened three modals; bounded 512 KiB, both wheel directions, Home/End, Esc/q resumed OSC 7/2, first frame before idle, semicolon RGB on moon/dawn/main, Kitty opt-in and cleanup; no extra creates',flush=True)
 
 if __name__=='__main__':main()

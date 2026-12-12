@@ -398,6 +398,7 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
         out.flush() catch {};
     }
     var vx = try v.init(io, gpa, base, .{ .kitty_keyboard_flags = .{ .report_all_as_ctl_seqs = false, .report_text = false } });
+    vx.sgr = .legacy; // Semicolon truecolor works on terminals that ignore vaxis's colon form.
     defer {
         const reset_unicode = vx.caps.unicode == .unicode and !vx.caps.explicit_width;
         vx.deinit(gpa, tty.writer());
@@ -436,7 +437,7 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     defer tty.deinit();
     var vx = try v.init(t.io, t.allocator, &env, .{});
     defer vx.deinit(t.allocator, tty.writer());
-    try vx.resize(t.allocator, tty.writer(), .{ .rows = 12, .cols = 90, .x_pixel = 0, .y_pixel = 0 });
+    try vx.resize(t.allocator, tty.writer(), .{ .rows = 14, .cols = 90, .x_pixel = 0, .y_pixel = 0 });
     var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     defer ui.deinit();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -471,8 +472,8 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     try t.expectEqual(pal.foam, rail.style.fg);
     try t.expectEqual(pal.surface, rail.style.bg);
     try t.expectEqual(pal.base, vx.window().readCell(2, 3).?.style.bg);
-    try t.expectEqual(pal.foam, vx.window().readCell(0, 8).?.style.fg);
-    try t.expectEqualStrings("❯", vx.window().readCell(0, 9).?.char.grapheme);
+    try t.expectEqual(pal.foam, vx.window().readCell(0, 10).?.style.fg);
+    try t.expectEqualStrings("❯", vx.window().readCell(0, 11).?.char.grapheme);
     try t.expect(tty.tty_writer.written().len > 0);
     const footer = vx.window().readCell(0, vx.window().height - 1).?.style;
     try t.expect(!footer.reverse);

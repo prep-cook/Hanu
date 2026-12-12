@@ -58,6 +58,8 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             log=next((sd/'artifacts').glob('*.log'));assert log.stat().st_size>49152
             keys('ctrl+p');assert 'artifacts/' in find('PAGER-BEGIN');keys('end');find('PAGER-END');keys('home');find('PAGER-BEGIN')
             keys(*(['pagedown']*12));mid=screen();assert 'PAGER-BEGIN' not in mid and 'PAGER-END' not in mid and 'row-' in mid;keys('pageup');keys('q');txt=find('^P log');assert 'Bash log pager' not in txt and '^O expand' in txt and 'Ctrl+P pager' not in next(line for line in txt.splitlines() if '$ cd known' in line)
+            assert '╭─ Bash ─' in txt and txt.count('^O expand · ^P log')==1 and 'PAGER-END' not in txt
+            keys('ctrl+o');find('PAGER-END');keys('ctrl+o');assert 'PAGER-END' not in find('╭─ Bash ─')
             send('/context');txt=find('Context ·');assert '8 MiB' in txt and '1 opaque blobs' in txt and '1 context edits' in txt and 'env_delta' in txt and 'summary before card' in txt;keys('end');keys('home');keys('esc');find('BASE-ANSWER')
             size=journal.stat().st_size;send('/image pair.png');assert '▀▀' in find('pair.png · 2×2')
             assert len(lab.wires)==2 and journal.stat().st_size==size
