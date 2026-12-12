@@ -17,6 +17,7 @@ a: A,
 io: Io,
 engine: *rt,
 view: View,
+config_dir: ?[]const u8 = null,
 skills: []const []const u8,
 wake_fds: [2]posix.fd_t,
 editor: input.Editor = .{},
@@ -176,15 +177,22 @@ fn complete(s: *App) !void {
     const prefix = s.editor.bytes.items;
     if (!std.mem.startsWith(u8, prefix, "/")) return;
     const commands = [_][]const u8{
-        "/retry status", "/retry on",    "/retry off",  "/clear",      "/help",       "/skill ",
-        "/rewind",       "/branch ",     "/context",    "/segment",    "/pager",      "/image ",
-        "/theme",        "/theme ",      "/theme main", "/theme moon", "/theme dawn", "/theme linen",
-        "/logs",         "/ack-effects",
+        "/retry status", "/retry on", "/retry off", "/clear",       "/help",  "/skill ",
+        "/rewind",       "/branch ",  "/context",   "/segment",     "/pager", "/image ",
+        "/theme",        "/theme ",   "/logs",      "/ack-effects",
     };
     for (commands) |name| if (std.mem.startsWith(u8, name, prefix) and name.len > prefix.len) {
         try s.editor.set(s.a, name);
         return;
     };
+    if (std.mem.cutPrefix(u8, prefix, "/theme ")) |partial| {
+        const names = theme.listNames(s.io, s.config_dir) catch return s.note("Cannot list themes");
+        for (names.items[0..names.len]) |*name| {
+            if (name.len <= partial.len or !std.mem.startsWith(u8, name.text(), partial)) continue;
+            var buf: [64]u8 = undefined;
+            return s.editor.set(s.a, try std.fmt.bufPrint(&buf, "/theme {s}", .{name.text()}));
+        }
+    }
     if (std.mem.cutPrefix(u8, prefix, "/skill ")) |name| {
         for (s.skills) |line| {
             const skill = std.mem.sliceTo(line, ' ');
@@ -204,7 +212,7 @@ fn skillPrompt(a: A, skills: []const []const u8, line: []const u8) !?[]const u8 
     for (skills) |skill| if (std.mem.eql(u8, std.mem.sliceTo(skill, ' '), name)) return try a.print("Use skill {s}", .{skill});
     return null;
 }
-const theme_usage = "/theme [main|moon|dawn|linen]";
+const theme_usage = "/theme [main|moon|dawn|mist] or /theme NAME (Tab)";
 fn themeArg(line: []const u8) ?[]const u8 {
     const rest = std.mem.cutPrefix(u8, line, "/theme") orelse return null;
     if (rest.len > 0 and !std.ascii.isWhitespace(rest[0])) return null;
@@ -213,14 +221,19 @@ fn themeArg(line: []const u8) ?[]const u8 {
 fn submit(s: *App) !void {
     const line = s.editor.bytes.items;
     if (themeArg(line)) |arg| {
+        // Only the TTY owner switches themes. Do file I/O outside the view lock,
+        // including for the current name so that resubmitting reloads it.
+        const names = if (arg.len == 0) theme.listNames(s.io, s.config_dir) catch return s.note("Cannot list themes") else null;
+        const name = if (names) |*list| list.next(s.view.active.name.text()) else arg;
+        const active = theme.load(s.a, s.io, s.config_dir, name) catch |err| switch (err) {
+            error.InvalidTheme => return s.note("Invalid theme; check name or JSON"),
+            else => return err,
+        };
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        const name = if (arg.len == 0) s.view.theme_name.next() else std.meta.stringToEnum(theme.Name, arg) orelse
-            return s.view.note("Usage: " ++ theme_usage);
-        s.view.theme_name = name;
-        try s.view.note(switch (name) {
-            inline else => |tag| "theme: rose-pine " ++ @tagName(tag),
-        });
+        s.view.active = active;
+        var buf: [64]u8 = undefined;
+        try s.view.note(try std.fmt.bufPrint(&buf, "theme: {s}", .{name}));
     } else if (std.mem.eql(u8, line, "/help")) {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
@@ -436,8 +449,10 @@ fn loop(s: *App, initial: ?[]const u8) !void {
         }
     }
 }
-pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, theme_tag: []const u8, out: *Io.Writer) !void {
-    const theme_name = std.meta.stringToEnum(theme.Name, theme_tag) orelse return error.InvalidTheme;
+pub const Preferences = struct { theme: []const u8, config_dir: ?[]const u8, home: []const u8 };
+
+pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer) !void {
+    const active = try theme.load(gpa, io, prefs.config_dir, prefs.theme);
     const fds = Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch return error.NoWakeDescriptor;
     defer for (fds) |fd| Io.Threaded.closeFd(fd);
     const uts = posix.uname();
@@ -462,7 +477,7 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
         tty.writer().flush() catch {};
     }
     var graphics: media.Graphics = .{ .allocator = gpa, .vx = &vx, .writer = tty.writer() };
-    var app: App = .{ .a = gpa, .io = io, .engine = undefined, .view = .{ .a = gpa, .io = io, .host = host, .theme_name = theme_name, .home_dir = base.get("HOME") orelse "", .graphics = &graphics, .model = opts.model, .effort = opts.reasoning_effort }, .skills = opts.skills, .wake_fds = fds, .terminal = &vx, .tty = &tty };
+    var app: App = .{ .a = gpa, .io = io, .engine = undefined, .view = .{ .a = gpa, .io = io, .host = host, .active = active, .home_dir = prefs.home, .graphics = &graphics, .model = opts.model, .effort = opts.reasoning_effort }, .config_dir = prefs.config_dir, .skills = opts.skills, .wake_fds = fds, .terminal = &vx, .tty = &tty };
     defer app.view.deinit();
     var engine = try rt.init(gpa, io, dir, base, cwd, opts, resuming, .{ .ptr = &app, .receive = observe });
     defer engine.deinit();
@@ -522,14 +537,14 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     try t.expect(std.mem.find(u8, grid.items, "▸ Thought · 12 B") != null);
     const pal = ui.palette();
     try t.expectEqual(v.Color.default, vx.window().readCell(0, 13).?.style.bg);
-    try t.expectEqual(pal.iris, vx.window().readCell(0, 13).?.style.fg);
-    try t.expectEqual(pal.highlight_med, vx.window().readCell(0, 11).?.style.fg);
+    try t.expectEqual(pal.accent, vx.window().readCell(0, 13).?.style.fg);
+    try t.expectEqual(pal.border, vx.window().readCell(0, 11).?.style.fg);
     const rail = vx.window().readCell(0, 0).?;
     try t.expectEqualStrings("┃", rail.char.grapheme);
-    try t.expectEqual(pal.foam, rail.style.fg);
-    try t.expectEqual(pal.surface, rail.style.bg);
+    try t.expectEqual(pal.user_border, rail.style.fg);
+    try t.expectEqual(pal.user_bg, rail.style.bg);
     try t.expectEqual(v.Color.default, vx.window().readCell(0, 1).?.style.bg);
-    try t.expectEqual(pal.highlight_med, vx.window().readCell(0, 9).?.style.fg);
+    try t.expectEqual(pal.border, vx.window().readCell(0, 9).?.style.fg);
     try t.expectEqualStrings("❯", vx.window().readCell(0, 10).?.char.grapheme);
     try t.expectEqual(v.Color.default, vx.window().readCell(0, 10).?.style.bg);
     try t.expect(tty.written().len > 0);
@@ -560,7 +575,7 @@ test "real layout renders card, footer and restored scroll anchors without a nat
         try vx.resize(t.allocator, &tty.writer, .{ .rows = @min(12, cols), .cols = cols, .x_pixel = 0, .y_pixel = 0 });
         try ui.render(a, vx.window(), &.{});
     }
-    try t.expectEqual(pal.gold, vx.window().readCell(0, 7).?.style.fg);
+    try t.expectEqual(pal.warning, vx.window().readCell(0, 7).?.style.fg);
     try t.expectEqualStrings("↳", vx.window().readCell(0, 8).?.char.grapheme);
 }
 test {
@@ -707,9 +722,9 @@ test "theme completion, selection and cycling stay local even with a busy worker
     defer s.view.deinit();
     defer s.editor.deinit(s.a);
     const head = engine.session.meta.head;
-    try t.expectEqual(.main, s.view.theme_name);
-    const prefixes = [_][]const u8{ "/th", "/theme ma", "/theme mo", "/theme da", "/theme li" };
-    const completions = [_][]const u8{ "/theme", "/theme main", "/theme moon", "/theme dawn", "/theme linen" };
+    try t.expectEqualStrings("main", s.view.active.name.text());
+    const prefixes = [_][]const u8{ "/th", "/theme ma", "/theme mo", "/theme da", "/theme mi" };
+    const completions = [_][]const u8{ "/theme", "/theme main", "/theme moon", "/theme dawn", "/theme mist" };
     for (prefixes, completions) |prefix, completed| {
         try s.editor.set(s.a, prefix);
         try s.decoder.feed(&s, "\t");
@@ -719,36 +734,80 @@ test "theme completion, selection and cycling stay local even with a busy worker
     s.repaint = false;
     try s.decoder.feed(&s, "\r");
     try t.expect(s.repaint and s.worker == null);
-    try t.expectEqual(.linen, s.view.theme_name);
-    try t.expectEqualStrings("theme: rose-pine linen", s.view.hint.items);
+    try t.expectEqualStrings("mist", s.view.active.name.text());
+    try t.expectEqualStrings("theme: mist", s.view.hint.items);
     s.view.status = .done;
     try s.decoder.feed(&s, "/theme moon\r");
-    try t.expectEqual(.moon, s.view.theme_name);
-    try t.expectEqualStrings("theme: rose-pine moon", s.view.hint.items);
+    try t.expectEqualStrings("moon", s.view.active.name.text());
+    try t.expectEqualStrings("theme: moon", s.view.hint.items);
     s.worker = .{ .any_future = null, .result = {} };
     s.view.status = .working;
-    for ([_]theme.Name{ .dawn, .linen, .main, .moon }) |name| {
+    for ([_]theme.Builtin{ .dawn, .mist, .main, .moon }) |name| {
         try s.decoder.feed(&s, "/theme\r");
-        try t.expectEqual(name, s.view.theme_name);
+        try t.expectEqualStrings(@tagName(name), s.view.active.name.text());
         try t.expectEqual(0, s.editor.bytes.items.len);
         try t.expectEqual(0, s.editor.cursor);
     }
-    for ([_][]const u8{ "/theme bad", "/theme Linen", "/theme 3", "/theme main dawn", "/theme dawn\nmore" }) |draft| {
+    for ([_][]const u8{ "/theme bad", "/theme Mist", "/theme 3", "/theme main dawn", "/theme dawn\nmore" }) |draft| {
         try s.editor.set(s.a, draft);
         s.editor.cursor = 8;
         try s.decoder.feed(&s, "\r");
-        try t.expectEqual(.moon, s.view.theme_name);
+        try t.expectEqualStrings("moon", s.view.active.name.text());
         try t.expectEqualStrings(draft, s.editor.bytes.items);
         try t.expectEqual(8, s.editor.cursor);
-        try t.expectEqualStrings("Usage: /theme [main|moon|dawn|linen]", s.view.hint.items);
+        try t.expectEqualStrings("Invalid theme; check name or JSON", s.view.hint.items);
     }
     try s.editor.set(s.a, "/theme main");
     try s.decoder.feed(&s, "\r");
-    try t.expectEqual(.main, s.view.theme_name);
+    try t.expectEqualStrings("main", s.view.active.name.text());
     try t.expectEqual(.working, s.view.status);
     try t.expectEqual(head, engine.session.meta.head);
     try t.expect(engine.queue.popCommand(s.io) == null);
     try t.expectEqual(0, s.view.blocks.items.len);
+}
+
+test "user themes are discovered on demand, same-name reload is atomic and failed drafts survive" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", s.a);
+    defer s.a.free(dir);
+    s.config_dir = dir;
+    try s.decoder.feed(&s, "/theme mist\r");
+    const path = "themes/local-blue.json";
+    try tmp.dir.createDir(t.io, "themes", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data =
+        \\{"base":"dawn","colors":{}}
+    });
+    try s.decoder.feed(&s, "/theme\r");
+    try t.expectEqualStrings("local-blue", s.view.active.name.text());
+    try t.expectEqualDeep(theme.palette(.dawn).*, s.view.active.colors);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data =
+        \\{"base":"moon","colors":{"user_bg":""}}
+    });
+    try s.decoder.feed(&s, "/theme lo\t");
+    try t.expectEqualStrings("/theme local-blue", s.editor.bytes.items);
+    try s.decoder.feed(&s, "\r");
+    try t.expectEqualStrings("theme: local-blue", s.view.hint.items);
+    try t.expectEqual(v.Color.default, s.view.active.colors.user_bg);
+    try t.expectEqual(theme.palette(.moon).tool_bg, s.view.active.colors.tool_bg);
+    const before = s.view.active.colors;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{" });
+    try s.editor.set(s.a, "/theme local-blue");
+    s.editor.cursor = 9;
+    try s.decoder.feed(&s, "\r");
+    try t.expectEqualStrings("Invalid theme; check name or JSON", s.view.hint.items);
+    try t.expectEqualStrings("/theme local-blue", s.editor.bytes.items);
+    try t.expectEqual(9, s.editor.cursor);
+    try t.expectEqualStrings("local-blue", s.view.active.name.text());
+    try t.expectEqualDeep(before, s.view.active.colors);
+    try tmp.dir.deleteFile(t.io, path);
+    try s.editor.set(s.a, "/theme");
+    try s.decoder.feed(&s, "\r");
+    try t.expectEqualStrings("main", s.view.active.name.text());
 }
 
 test "smart Ctrl+P, /logs and /pager open the selected archive or inline output without editing" {

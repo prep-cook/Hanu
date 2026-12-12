@@ -239,7 +239,25 @@ graph TB
 
 唯一交互前端是 Alt-Screen：直接用 `vaxis.Window` / `Style` / `Key` 绘制消息、可折叠 Thinking/Bash 卡、编辑器和 Footer。卡片布局和折行按终端宽度计算；`render_text.zig` 保留可显示的 SGR 样式，去掉能改标题等状态的控制串。只有 `diff` / `patch` 代码块和统一差异片段按增删着色，普通 Markdown 列表不着色。键盘、resize 与阶段变化可立即唤醒绘制；被动文本/推理/工具预览在 1000 ms 窗口内合并。空闲时阻塞等事件，退出后在主屏打印会话 ID 与恢复/日志命令。
 
-主题由 `--theme main|moon|dawn|linen`、`HANU_THEME` 或 `theme` 配置项指定，默认 `main`。入口只把主题名传给 TUI。主画布保持透明（`.bg = .default`），沿用终端底色；卡片、浮层标题和选中行按当前色板着色。`linen` 专为 Rosé Pine Dawn 终端底色（`#faf4ed`）设计，以柔和的暖灰色区分层次。Markdown 缓存颜色角色，透明图片按当前 `surface` 合成。
+主题名按 `--theme NAME` → `HANU_THEME` → 项目配置 → 用户配置选择，默认 `main`。配置层只校验 `^[a-z][a-z0-9_-]{0,31}$`，并把解析好的用户配置目录传给 TUI；`-Dtui=false` 不依赖 vaxis，也不加载主题文件。内置 `main`、`moon`、`dawn`、`mist` 保持主画布和输入框透明。`mist` 用浅蓝色区分对话和工具卡，适合 Rosé Pine Dawn 终端底色（`#faf4ed`）。
+
+TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.json` 加载主题（只认绝对根目录，常规文件，不超过 16 KiB）。项目只能选择名称，不能提供色板。用户文件优先于同名内置主题；只有找不到文件或没有配置目录时才查内置。启动时无法解析所选主题报 `InvalidTheme`；运行中则在 Footer 提示，保留当前主题、草稿和光标。
+
+例如，将以下内容保存为 `~/.config/hanu/themes/sky.json`，执行 `/theme sky`。修改后再次执行同一命令即可重读文件，不需要后台监听。Markdown 缓存角色而非 RGB，切换时可直接重绘。
+
+```json
+{
+  "base": "mist",
+  "vars": { "ink": "#164767" },
+  "colors": { "user_fg": "ink", "link": "ink", "composer_bg": "" }
+}
+```
+
+`base` 可选，只引用一套内置色板，不递归读取同名文件。`vars` 可选，只能定义 `#RRGGBB` 或 `""`（终端默认色，背景即透明）。`colors` 必填，值可直接写颜色或引用变量名。未知键、未定义变量和非法值都会报错。省略 `base` 时须写全 21 个角色：
+
+- 文字与结构：`text`、`subtle`、`muted`、`border`、`accent`。
+- 背景：`tool_bg`、`overlay_bg`、`user_bg`、`selection_bg`、`composer_bg`、`diff_add_bg`、`diff_del_bg`。透明图片依次选用 `tool_bg`、`overlay_bg` 中的 RGB 底色合成，均透明时使用 `#1f1d2e`。
+- 前景与状态：`user_fg`、`user_border`、`focus`、`link`、`tool_cmd`、`code`、`success`、`warning`、`error`。
 
 `--resume` 和换头重建历史时，未完成的模型轮次明确标注 `[incomplete — not in model context]`；Bash 卡仅移除附加的单行 `[meter …]`，保留其后的上下文编辑拒绝诊断。
 
@@ -251,7 +269,7 @@ graph TB
 | `PgUp/PgDn`、`Home/End`、滚轮 | 滚动；有草稿时 `Home/End` 移至编辑器当前行首/行尾，空输入时移至历史首尾。在浮层中只作用于浮层。`Esc` / `q` 关闭浮层，不中断后台轮次 |
 | `/rewind` 或 `/rewind ID`；`/branch NAME [ID]` | 打开已提交边界选择器（Enter 选择），或直接换头；创建/切换会话分支。ID 可为 `root`，不操作 Git |
 | `/segment`、`/clear`、`/cancel` | 保持 head 并重置段；回到根；取消当前轮。都不撤销工作区文件 |
-| `/theme [main\|moon\|dawn\|linen]` | 指定主题，省略参数则按 `main` → `moon` → `dawn` → `linen` → `main` 循环。支持 Tab 补全；只在本地重绘，不入队、不写会话或配置 |
+| `/theme [name]` | 指定或重载主题。省略参数按 `main` → `moon` → `dawn` → `mist` → 按名称排序的用户主题循环。Tab 补全使用同一列表（去重，最多 64 项）；只在本地重绘，不入队、不写会话或配置 |
 | `/context`、`/skill NAME`、`/help` | 查看已提交投影；请求模型使用已索引的 Skill；查看交互帮助 |
 | `/retry [on\|off\|status]` | 切换或查询当前自动重试策略 |
 

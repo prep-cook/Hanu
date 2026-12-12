@@ -265,10 +265,10 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         .context => " snapshot ",
         .pager => if (o.archive == null) " inline " else " archive ",
     };
-    pal.bar(win, 0, pal.overlay);
-    const end = pal.write(win, 0, 1, title, .{ .fg = pal.iris, .bg = pal.overlay, .bold = true });
-    if (win.width -| end > badge.len + 1) _ = pal.write(win, 0, win.width - 1 - @as(u16, @intCast(badge.len)), badge, .{ .fg = pal.foam, .bg = pal.surface });
-    pal.rule(win, 1, pal.highlight_med);
+    pal.bar(win, 0, pal.overlay_bg);
+    const end = pal.write(win, 0, 1, title, .{ .fg = pal.accent, .bg = pal.overlay_bg, .bold = true });
+    if (win.width -| end > badge.len + 1) _ = pal.write(win, 0, win.width - 1 - @as(u16, @intCast(badge.len)), badge, .{ .fg = pal.focus, .bg = pal.tool_bg });
+    pal.rule(win, 1, pal.border);
     const old_header = o.scrollHeader();
     const resized = o.height != 0 and o.height != win.height;
     o.height = win.height;
@@ -292,11 +292,11 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
             if (y >= footer) break;
             const active = i == o.selected;
             if (active) {
-                pal.bar(win, y, pal.overlay);
-                _ = pal.write(win, y, 0, "▸", .{ .fg = pal.foam, .bg = pal.overlay });
+                pal.bar(win, y, pal.selection_bg);
+                _ = pal.write(win, y, 0, "▸", .{ .fg = pal.focus, .bg = pal.selection_bg });
             }
             const row = theme.strip(win, 2, win.width);
-            const style: v.Style = .{ .fg = if (active) pal.text else pal.subtle, .bg = if (active) pal.overlay else .default };
+            const style: v.Style = .{ .fg = if (active) pal.text else pal.subtle, .bg = if (active) pal.selection_bg else .default };
             if (o.kind == .logs) {
                 try o.log_view.?.logRow(frame, row, y, i, style);
             } else try Doc.label(frame, pal, row, y, o.entries.items[i].label, style);
@@ -305,7 +305,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     } else {
         for (o.body.rows.items[o.top -| header..]) |row| {
             if (y >= footer) break;
-            o.body.paint(pal, win, y, row, .{});
+            o.body.paint(pal, win, y, row, .{ .fg = pal.text });
             o.find.highlight(win, pal, y, o.body.text.items, row);
             y += 1;
         }
@@ -383,7 +383,7 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
-test "rewind picker moves the foam selector and overlay highlight on real vaxis cells" {
+test "rewind picker moves the focus indicator and selection background on real vaxis cells" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -396,7 +396,7 @@ test "rewind picker moves the foam selector and overlay highlight on real vaxis 
     try vx.resize(a, tty.writer(), .{ .rows = 8, .cols = 50, .x_pixel = 0, .y_pixel = 0 });
     var o: O = .{ .a = a, .kind = .tree };
     try o.entries.appendSlice(a, &.{ .{ .id = .root, .label = "root" }, .{ .id = @fromBackingInt(1), .label = "leaf" } });
-    for (0..2) |selected| for (std.enums.values(theme.Name)) |name| {
+    for (0..2) |selected| for (std.enums.values(theme.Builtin)) |name| {
         const pal = theme.palette(name);
         o.selected = selected;
         try o.render(a, vx.window(), pal);
@@ -407,11 +407,11 @@ test "rewind picker moves the foam selector and overlay highlight on real vaxis 
             if (!std.mem.eql(u8, cell.char.grapheme, "r") and !std.mem.eql(u8, cell.char.grapheme, "l")) continue;
             const active = selected == @intFromBool(cell.char.grapheme[0] == 'l');
             try t.expect(!cell.style.reverse);
-            try t.expectEqual(if (active) pal.overlay else v.Color.default, cell.style.bg);
+            try t.expectEqual(if (active) pal.selection_bg else v.Color.default, cell.style.bg);
             try t.expectEqual(if (active) pal.text else pal.subtle, cell.style.fg);
             const indicator = vx.window().readCell(0, row).?;
             try t.expectEqual(active, std.mem.eql(u8, indicator.char.grapheme, "▸"));
-            if (active) try t.expectEqual(pal.foam, indicator.style.fg);
+            if (active) try t.expectEqual(pal.focus, indicator.style.fg);
             found += 1;
         }
         try t.expectEqual(@as(usize, 2), found);
@@ -458,7 +458,7 @@ test "logs reuse the rewind selector, show live call states and navigate by page
         const label = try a.print("#{d} {s} $printf test…", .{ i + 1, state });
         try t.expect(std.mem.find(u8, text.items, label) != null);
         if (i == 0) try t.expect(std.mem.endsWith(u8, text.items, "9ms · 2.0 KiB · 2L [log]"));
-        try t.expectEqual(i == 6, v.Color.eql(w.readCell(2, y).?.style.bg, pal.overlay));
+        try t.expectEqual(i == 6, v.Color.eql(w.readCell(2, y).?.style.bg, pal.selection_bg));
     }
     try t.expectEqualStrings("▸", w.readCell(0, 8).?.char.grapheme);
     o.page = 3;
@@ -588,10 +588,10 @@ test "pager repaints blank cells, raw text and SGR resets in the active palette"
     try o.info.replace(a, "inline output");
     try o.body.replace(a, "a\x1b[31mb\x1b[0mc");
     const win = vx.window();
-    for (std.enums.values(theme.Name)) |name| {
+    for (std.enums.values(theme.Builtin)) |name| {
         const pal = theme.palette(name);
         try o.render(a, win, pal);
-        try t.expectEqual(pal.overlay, win.readCell(0, 0).?.style.bg);
+        try t.expectEqual(pal.overlay_bg, win.readCell(0, 0).?.style.bg);
         try t.expectEqual(v.Color.default, win.readCell(0, 1).?.style.bg);
         try t.expectEqual(v.Color.default, win.readCell(1, 3).?.style.bg);
         try t.expectEqual(1, win.readCell(1, 3).?.style.fg.index);
@@ -626,8 +626,8 @@ test "context and inline pager share smart case, highlights, wrap and miss posit
         try lookup(&o, "alpha");
         try t.expectEqual(0, o.find.hit.?);
         try o.render(a, w, pal);
-        try t.expectEqual(pal.gold, w.readCell(3, 2).?.style.bg);
-        try t.expectEqual(pal.foam, w.readCell(6, 2).?.style.bg);
+        try t.expectEqual(pal.warning, w.readCell(3, 2).?.style.bg);
+        try t.expectEqual(pal.focus, w.readCell(6, 2).?.style.bg);
         try t.expectEqual(v.Color.default, w.readCell(5, 2).?.style.bg);
         _ = try o.key(.{ .codepoint = 'n' }, false);
         try t.expectEqual(6, o.find.hit.?);

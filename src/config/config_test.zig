@@ -76,25 +76,30 @@ test "XDG roots require absolute paths and work independently without HOME; sess
     try tmp.dir.createDirPath(t.io, ".config/hanu");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"theme\":\"moon\"}" });
     try project.createDirPath(t.io, "custom/hanu");
-    try project.writeFile(t.io, .{ .sub_path = "custom/hanu/config.json", .data = "{\"theme\":\"linen\"}" });
+    try project.writeFile(t.io, .{ .sub_path = "custom/hanu/config.json", .data = "{\"theme\":\"mist\"}" });
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", home);
     try env.put("XDG_CONFIG_HOME", "custom");
     try env.put("XDG_DATA_HOME", "data");
     const fallback = try config.load(a, t.io, alias, &env, &.{});
-    try t.expectEqual(.moon, fallback.settings.theme);
+    try t.expectEqualStrings("moon", fallback.settings.theme);
+    try t.expectEqualStrings(try a.print("{s}/.config/hanu", .{home}), fallback.config_dir.?);
     try t.expectEqualStrings(try a.print("{s}/.local/share{s}", .{ home, suffix }), fallback.session_root.?);
     try t.expectEqualStrings(fallback.session_root.?, (try config.sessionRoot(a, t.io, project, &env)).?);
     _ = env.swapRemove("HOME");
     const none = try config.load(a, t.io, project, &env, &.{});
-    try t.expect(none.session_root == null and none.home.len == 0 and none.settings.theme == .main);
+    try t.expect(none.session_root == null and none.home.len == 0 and none.config_dir == null);
+    try t.expectEqualStrings("main", none.settings.theme);
     try env.put("XDG_CONFIG_HOME", try project.realPathFileAlloc(t.io, "custom", a));
     const cfg = try config.load(a, t.io, project, &env, &.{});
-    try t.expect(cfg.session_root == null and cfg.settings.theme == .linen);
+    try t.expect(cfg.session_root == null);
+    try t.expectEqualStrings("mist", cfg.settings.theme);
+    try t.expectEqualStrings(try project.realPathFileAlloc(t.io, "custom/hanu", a), cfg.config_dir.?);
     _ = env.swapRemove("XDG_CONFIG_HOME");
     try env.put("XDG_DATA_HOME", try a.print("{s}/data", .{home}));
     const data = try config.load(a, t.io, alias, &env, &.{});
-    try t.expectEqual(.main, data.settings.theme);
+    try t.expectEqualStrings("main", data.settings.theme);
+    try t.expect(data.config_dir == null);
     try t.expectEqualStrings(try a.print("{s}/data{s}", .{ home, suffix }), data.session_root.?);
 }
 
@@ -106,37 +111,32 @@ test "theme: main by default, then user, project, HANU_THEME and CLI; names only
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
-    try t.expectEqual(.main, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
+    try t.expectEqualStrings("main", (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
     try tmp.dir.createDirPath(t.io, ".config/hanu");
-    const user = ".config/hanu/config.json";
-    const linen = "{\"theme\":\"linen\"}";
-    try tmp.dir.writeFile(t.io, .{ .sub_path = user, .data = linen });
-    try t.expectEqual(.linen, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
-    try tmp.dir.writeFile(t.io, .{ .sub_path = user, .data = "{\"theme\":\"moon\"}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"theme\":\"my-blue_2\"}" });
     try tmp.dir.createDirPath(t.io, ".hanu");
     const path = ".hanu/config.json";
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{}" });
-    try t.expectEqual(.moon, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
-    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = linen });
-    try t.expectEqual(.linen, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
+    try t.expectEqualStrings("my-blue_2", (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{\"theme\":\"dawn\"}" });
-    try t.expectEqual(.dawn, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
-    try env.put("HANU_THEME", "linen");
-    try t.expectEqual(.linen, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
-    for (std.enums.values(config.Theme)) |name| {
-        const cfg = try config.load(a, t.io, tmp.dir, &env, &.{ "--theme", @tagName(name) });
-        try t.expectEqual(name, cfg.settings.theme);
-        try env.put("HANU_THEME", @tagName(name));
-        try t.expectEqual(name, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
+    try t.expectEqualStrings("dawn", (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
+    try env.put("HANU_THEME", "mist");
+    try t.expectEqualStrings("mist", (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
+    for ([_][]const u8{ "moon", "a", "abcdefghijklmnopqrstuvwxyz123456", "my-2_blue" }) |name| {
+        const cfg = try config.load(a, t.io, tmp.dir, &env, &.{ "--theme", name });
+        try t.expectEqualStrings(name, cfg.settings.theme);
+        try env.put("HANU_THEME", name);
+        try t.expectEqualStrings(name, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
     }
-    for ([_][]const u8{ "neon", "Dawn", "Linen", "3" }) |bad| {
+    try t.expectError(error.InvalidTheme, config.load(a, t.io, tmp.dir, &env, &.{"--theme"}));
+    for ([_][]const u8{ "", "Dawn", "Mist", "aB", "0", "3", "3d", "../x", "a/b", "a b", "-x", "a.b", "abcdefghijklmnopqrstuvwxyz1234567", "蓝" }) |bad| {
         try t.expectError(error.InvalidTheme, config.load(a, t.io, tmp.dir, &env, &.{ "--theme", bad }));
         try env.put("HANU_THEME", bad);
         try t.expectError(error.InvalidTheme, config.load(a, t.io, tmp.dir, &env, &.{}));
         _ = env.swapRemove("HANU_THEME");
     }
     try env.put("HANU_THEME", "moon");
-    for ([_][]const u8{ "\"neon\"", "\"Linen\"", "\"0\"", "\"3\"", "1", "3", "false" }) |bad| {
+    for ([_][]const u8{ "\"\"", "\"../x\"", "\"Dawn\"", "\"0\"", "\"3\"", "1", "3", "false", "null", "[97]", "{}" }) |bad| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = try a.print("{{\"theme\":{s}}}", .{bad}) });
         try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{}));
     }

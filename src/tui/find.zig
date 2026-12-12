@@ -227,7 +227,7 @@ pub fn highlight(f: *const Find, win: v.Window, pal: *const theme.Palette, y: u1
         }
         var cell = win.readCell(x, y) orelse break;
         if (at < start + q.len and at + g.len > start) {
-            cell.style = .{ .fg = pal.surface, .bg = if (f.hit == start) pal.gold else pal.foam, .bold = true };
+            cell.style = .{ .fg = pal.tool_bg, .bg = if (f.hit == start) pal.warning else pal.focus, .bold = true };
             win.writeCell(x, y, cell);
         }
         x +|= v.gwidth.gwidth(g.bytes(text[row.start..row.end]), .unicode);

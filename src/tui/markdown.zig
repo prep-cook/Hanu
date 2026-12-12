@@ -28,7 +28,7 @@ const Style = struct {
         return .{ .fg = color(pal, st.fg), .bg = if (st.bg) |r| color(pal, r) else .default, .bold = st.bold, .italic = st.italic, .ul_style = st.ul_style };
     }
 };
-const border_style: Style = .{ .fg = .highlight_med };
+const border_style: Style = .{ .fg = .border };
 
 pub const Part = struct {
     x: u16,
@@ -85,8 +85,8 @@ const Inline = struct {
             const body, const tail = mem.cut(u8, s[delim.len..], delim) orelse return null;
             if (body.len == 0) return null;
             if (code) {
-                style.fg = .rose;
-                style.bg = .overlay;
+                style.fg = .code;
+                style.bg = .overlay_bg;
             } else style.bold = true;
             return .{ .{ .text = body, .style = style }, s.len - tail.len };
         }
@@ -103,7 +103,7 @@ const Inline = struct {
                 if (ch == '(') depth += 1;
                 if (ch == ')') depth -= 1;
                 if (depth != 0) continue;
-                style.fg = .foam;
+                style.fg = .link;
                 style.ul_style = .single;
                 return .{ .{ .text = label, .style = style, .image = if (image) target[0..i] else null }, s.len - target.len + i + 1 };
             }
@@ -203,7 +203,7 @@ const Flow = struct {
 const Line = struct {
     style: Style = .{},
     marker: []const u8 = "",
-    accent: Role = .rose,
+    accent: Role = .accent,
     indent: u16 = 0,
     hang: u16 = 0,
     rail: bool = false,
@@ -248,20 +248,20 @@ fn paragraph(l: *Layout, start: usize, end: usize, s: []const u8, line: Line) !v
     try l.wrap(off, end, text, line);
 }
 fn codeLine(line: []const u8, diff: bool) Line {
-    var st: Style = .{ .fg = .text, .bg = .surface };
+    var st: Style = .{ .fg = .text, .bg = .tool_bg };
     if (diff and line.len != 0) {
         if (mem.startsWith(u8, line, "@@")) {
-            st.fg = .foam;
+            st.fg = .focus;
             st.bold = true;
         } else if (line[0] == '+') {
-            st.fg = .sage;
+            st.fg = .success;
             st.bg = .diff_add_bg;
         } else if (line[0] == '-') {
-            st.fg = .love;
+            st.fg = .@"error";
             st.bg = .diff_del_bg;
         }
     }
-    return .{ .code = true, .marker = "│", .rail = true, .hang = 2, .accent = .highlight_med, .style = st };
+    return .{ .code = true, .marker = "│", .rail = true, .hang = 2, .accent = .border, .style = st };
 }
 fn ordinary(l: *Layout, start: usize, end: usize, s: []const u8) !void {
     const trim = mem.trim(u8, s, " ");
@@ -271,12 +271,12 @@ fn ordinary(l: *Layout, start: usize, end: usize, s: []const u8) !void {
     }
     const left = mem.trimStart(u8, s, " ");
     const indent: u16 = @intCast(@min(s.len - left.len, l.width - 1));
-    for ([_][]const u8{ "# ", "## ", "### " }, [_]Role{ .iris, .rose, .foam }) |prefix, fg| {
+    for ([_][]const u8{ "# ", "## ", "### " }, [_]Role{ .accent, .focus, .text }) |prefix, fg| {
         if (mem.cutPrefix(u8, left, prefix)) |text| return l.paragraph(start, end, text, .{ .style = .{ .fg = fg, .bold = true } });
     }
     if (left.len >= 2 and left[1] == ' ') {
         if (left[0] == '-' or left[0] == '*') return l.paragraph(start, end, left[2..], .{ .marker = "•", .indent = indent, .hang = indent +| 2 });
-        if (left[0] == '>') return l.paragraph(start, end, left[2..], .{ .marker = "▎", .accent = .iris, .indent = indent, .hang = indent +| 2, .rail = true, .style = .{ .fg = .subtle, .italic = true } });
+        if (left[0] == '>') return l.paragraph(start, end, left[2..], .{ .marker = "▎", .accent = .accent, .indent = indent, .hang = indent +| 2, .rail = true, .style = .{ .fg = .subtle, .italic = true } });
     }
     var n: usize = 0;
     while (n < left.len and std.ascii.isDigit(left[n])) n += 1;
@@ -292,7 +292,7 @@ fn fence(l: *Layout, start: usize, end: usize, lang: ?[]const u8) !void {
     if (lang) |label| {
         if (label.len > 0 and l.width > 5) {
             try l.put(2, " ", border_style);
-            try l.put(3, label, .{ .fg = .rose });
+            try l.put(3, label, .{ .fg = .code });
             if (t.width(label) < l.width - 3) try l.put(3 + t.width(label), " ", border_style);
         }
     }
@@ -389,7 +389,7 @@ fn border(l: *Layout, off: usize, cols: []Column, pad: u16, symbols: [3][]const 
 fn tableRow(l: *Layout, off: usize, line: []const u8, cols: []Column, pad: u16, header: bool) !void {
     var cells: [max_columns]Flow = undefined;
     var p = Pipes.init(line);
-    const base: Style = if (header) .{ .bold = true, .fg = .iris, .bg = .surface } else .{};
+    const base: Style = if (header) .{ .bold = true, .fg = .accent, .bg = .tool_bg } else .{};
     for (cells[0..cols.len]) |*cell| cell.* = .{ .tokens = .{ .rest = p.next() orelse "", .base = base } };
     var more = true;
     while (more) {
@@ -483,15 +483,15 @@ test "streaming Markdown: bullets are not deletions; only patches and hunks colo
     var d: Doc = .{ .mode = .markdown };
     defer d.deinit(a);
     const cases = [_]struct { []const u8, []const u8, Role }{
-        .{ "- item", "item", .text },           .{ "+ list", "+ list", .text },               .{ "```zig", "zig", .rose },
-        .{ "- item", "- item", .text },         .{ "@@ not a hunk", "@@ not a hunk", .text },
-        .{ "```", "╰", .highlight_med },
-        .{ "```diff", "diff", .rose },          .{ "- removed", "- removed", .love },         .{ "+ added", "+ added", .sage },
-        .{ "```", "╰", .highlight_med },
-        .{ "- item", "item", .text },           .{ "~~~patch", "patch", .rose },              .{ "+ added", "+ added", .sage },
-        .{ "~~~", "╰", .highlight_med },
-        .{ "--- a/file", "--- a/file", .love }, .{ "+++ b/file", "+++ b/file", .sage },       .{ "@@ -1 +1 @@", "@@ -1 +1 @@", .foam },
-        .{ "-old", "-old", .love },             .{ "+new", "+new", .sage },                   .{ "", "", .text },
+        .{ "- item", "item", .text },               .{ "+ list", "+ list", .text },               .{ "```zig", "zig", .code },
+        .{ "- item", "- item", .text },             .{ "@@ not a hunk", "@@ not a hunk", .text },
+        .{ "```", "╰", .border },
+        .{ "```diff", "diff", .code },              .{ "- removed", "- removed", .@"error" },     .{ "+ added", "+ added", .success },
+        .{ "```", "╰", .border },
+        .{ "- item", "item", .text },               .{ "~~~patch", "patch", .code },              .{ "+ added", "+ added", .success },
+        .{ "~~~", "╰", .border },
+        .{ "--- a/file", "--- a/file", .@"error" }, .{ "+++ b/file", "+++ b/file", .success },    .{ "@@ -1 +1 @@", "@@ -1 +1 @@", .focus },
+        .{ "-old", "-old", .@"error" },             .{ "+new", "+new", .success },                .{ "", "", .text },
         .{ "- item", "item", .text },
     };
     for (cases, 0..) |case, i| {
@@ -503,14 +503,14 @@ test "streaming Markdown: bullets are not deletions; only patches and hunks colo
         } else for (parts) |part| {
             if (!mem.eql(u8, part.text, case[1])) continue;
             try test_.expectEqual(case[2], part.style.fg);
-            if (case[2] == .love) try test_.expectEqual(.diff_del_bg, part.style.bg);
-            if (case[2] == .sage) try test_.expectEqual(.diff_add_bg, part.style.bg);
-            if (case[2] == .foam) try test_.expect(part.style.bold);
+            if (case[2] == .@"error") try test_.expectEqual(.diff_del_bg, part.style.bg);
+            if (case[2] == .success) try test_.expectEqual(.diff_add_bg, part.style.bg);
+            if (case[2] == .focus) try test_.expect(part.style.bold);
             break;
         } else return error.MissingPart;
         try d.append(a, "\n");
     }
-    try test_.expectEqual(.surface, rowParts(&d, 3)[0].style.bg);
+    try test_.expectEqual(.tool_bg, rowParts(&d, 3)[0].style.bg);
     try test_.expectEqualStrings("│", rowParts(&d, 3)[1].text);
     try test_.expectEqualStrings("•", rowParts(&d, 20)[0].text);
 }
@@ -529,7 +529,7 @@ test "headings, hanging markers, rules, balanced spans and cards are Markdown-on
     d.mode = .markdown;
     try d.replace(a, input);
     try d.layout(a, 120);
-    for ([_]Role{ .iris, .rose, .foam }, 0..) |color, i| {
+    for ([_]Role{ .accent, .focus, .text }, 0..) |color, i| {
         const h = rowParts(&d, i)[0];
         try test_.expect(h.style.bold and h.text.len == 1);
         try test_.expectEqual(color, h.style.fg);
@@ -537,7 +537,7 @@ test "headings, hanging markers, rules, balanced spans and cards are Markdown-on
     const bullet = rowParts(&d, 3)[0];
     try test_.expectEqualStrings("•", bullet.text);
     try test_.expectEqual(2, bullet.x);
-    try test_.expectEqual(.rose, bullet.style.fg);
+    try test_.expectEqual(.accent, bullet.style.fg);
     try test_.expectEqualStrings("12.", rowParts(&d, 4)[0].text);
     try test_.expectEqualStrings("▎", rowParts(&d, 5)[0].text);
     try test_.expect(rowParts(&d, 5)[1].style.italic);
@@ -545,9 +545,10 @@ test "headings, hanging markers, rules, balanced spans and cards are Markdown-on
     const inline_parts = rowParts(&d, 9);
     try test_.expect(inline_parts[0].style.bold);
     try test_.expectEqualStrings("bold", inline_parts[0].text);
-    try test_.expectEqual(.overlay, inline_parts[2].style.bg);
-    try test_.expectEqual(.rose, inline_parts[2].style.fg);
+    try test_.expectEqual(.overlay_bg, inline_parts[2].style.bg);
+    try test_.expectEqual(.code, inline_parts[2].style.fg);
     try test_.expectEqualStrings("go", inline_parts[4].text);
+    try test_.expectEqual(.link, inline_parts[4].style.fg);
     try test_.expectEqual(.single, inline_parts[4].style.ul_style);
     try test_.expectEqualStrings(" **open", inline_parts[5].text);
     try test_.expectEqualStrings("before", rowParts(&d, 10)[0].text);
@@ -611,14 +612,14 @@ test "pipe tables: bytewise streaming, rendered grapheme widths, alignment and w
     const header = rowParts(&d, 1)[2];
     try test_.expectEqualStrings("Key", header.text);
     try test_.expect(header.style.bold);
-    try test_.expectEqual(.iris, header.style.fg);
-    try test_.expectEqual(.surface, header.style.bg);
+    try test_.expectEqual(.accent, header.style.fg);
+    try test_.expectEqual(.tool_bg, header.style.bg);
     const row = rowParts(&d, 3);
     try test_.expectEqualStrings("界", row[1].text);
     try test_.expect(row[1].style.bold);
     try test_.expectEqual(2, row[1].x);
     try test_.expectEqualStrings("👩‍🚀", row[3].text);
-    try test_.expectEqual(.overlay, row[3].style.bg);
+    try test_.expectEqual(.overlay_bg, row[3].style.bg);
     try test_.expectEqual(10, row[3].x);
     try test_.expectEqual(21, row[5].x);
     try test_.expectEqual(23, row[6].x);
@@ -633,7 +634,7 @@ test "pipe tables: bytewise streaming, rendered grapheme widths, alignment and w
         for (d.rows.items, 0..) |_, i| {
             var edges: usize = 0;
             for (rowParts(&d, i)) |p| {
-                if (p.repeat == 0 and p.style.fg == .highlight_med) {
+                if (p.repeat == 0 and p.style.fg == .border) {
                     try test_.expectEqual(top[2 * edges].x, p.x);
                     edges += 1;
                 } else try test_.expect(p.x + @max(p.repeat, t.width(p.text)) <= top[2 * edges].x);

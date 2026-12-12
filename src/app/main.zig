@@ -18,7 +18,9 @@ const usage =
     \\         --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
     \\         --reasoning-effort LEVEL  --store | --no-store  --ws-soft-ttl-s S  --ws-idle-ttl-s S
     \\         --extra-headers JSON. While busy, input lines steer; /retry on|off|status; Esc/Ctrl-C cancels.
-    \\         TUI: --theme main|moon|dawn|linen (default main); /theme [main|moon|dawn|linen] selects or cycles.
+    \\         TUI: --theme NAME (default main). Builtins: main|moon|dawn|mist.
+    \\              User themes: ~/.config/hanu/themes/<name>.json.
+    \\              /theme [name] selects, reloads or cycles; Tab completes names.
     \\         Local controls: /rewind ID, /branch NAME [ID], /segment, /clear (also with -p).
     \\         Navigation does not revert workspace files or Git.
     \\         /ack-effects unlocks a resumed session after you check pending effects; no automatic rerun.
@@ -81,7 +83,7 @@ pub fn main(init: std.process.Init) !u8 {
             try flags.append(arena, f);
             if (!std.mem.eql(u8, f, "--auto-retry") and !std.mem.eql(u8, f, "--no-auto-retry") and !std.mem.eql(u8, f, "--store") and !std.mem.eql(u8, f, "--no-store")) {
                 i += 1;
-                if (i >= args.len) return error.MissingOptionValue;
+                if (i >= args.len) return if (std.mem.eql(u8, f, "--theme")) error.InvalidTheme else error.MissingOptionValue;
                 try flags.append(arena, args[i]);
             }
         }
@@ -131,7 +133,7 @@ pub fn main(init: std.process.Init) !u8 {
             const idx = try config.skills.scan(arena, init.io, .cwd(), cfg.settings.skills_dirs, cfg.home);
             const opts: runtime.Options = .{ .link = .{ .url = cfg.urls.http, .key = key, .headers = cfg.settings.extra_headers, .mode = cfg.settings.transport, .policy = cfg.settings.retry, .soft_s = cfg.settings.ws_soft_ttl_s, .idle_s = cfg.settings.ws_idle_ttl_s }, .model = cfg.settings.model, .context_window = cfg.settings.context_window, .session_id = id, .reasoning_effort = cfg.settings.reasoning_effort, .store = cfg.settings.store, .skills = try idx.forPrompt(arena) };
             const cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
-            if (has_tui and interactive) try @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, @tagName(cfg.settings.theme), out) else headless.run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, json, out) catch |err| switch (err) {
+            if (has_tui and interactive) try @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{ .theme = cfg.settings.theme, .config_dir = cfg.config_dir, .home = cfg.home }, out) else headless.run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, json, out) catch |err| switch (err) {
                 error.Canceled => return 130,
                 else => {
                     std.log.err("{t}", .{err});

@@ -235,7 +235,7 @@ pub const Card = struct {
         card.native = try g.vx.transmitImage(g.allocator, g.writer, &img, .rgb);
     }
     pub fn paint(card: *Card, pal: *const t.Palette, graphics: ?*Graphics, w: v.Window, y: u16, line: u16) void {
-        const border: v.Style = .{ .fg = pal.highlight_med };
+        const border: v.Style = .{ .fg = pal.border };
         const edge = @min(w.width, @max(card.cols + 4, card.label_width +| 7));
         if (line == 0 or line > card.rows) {
             const top = line == 0;
@@ -243,24 +243,29 @@ pub const Card = struct {
             _ = pal.write(w, y, 0, if (top) "╭" else "╰", border);
             _ = pal.write(w, y, edge -| 1, if (top) "╮" else "╯", border);
             if (top and edge > 6) {
-                const style: v.Style = .{ .fg = if (card.rows == 0) pal.muted else pal.rose };
+                const style: v.Style = .{ .fg = if (card.rows == 0) pal.muted else pal.accent };
                 const suffix = " (unavailable)";
                 const clipped = card.rows == 0 and card.label_width > edge - 6 and edge >= suffix.len + 10;
                 const stop = if (clipped) edge - 3 - @as(u16, suffix.len) else edge - 3;
                 var end = pal.write(t.strip(w, 0, stop), y, 3, card.label, style);
                 if (clipped) end = pal.write(w, y, end, suffix, style);
-                pal.fill(w, y, 2, 3, " ", .{});
-                pal.fill(w, y, end, end + 1, " ", .{});
+                pal.fill(w, y, 2, 3, " ", .{ .fg = pal.text });
+                pal.fill(w, y, end, end + 1, " ", .{ .fg = pal.text });
             }
             return;
         }
-        pal.fill(w, y, 1, edge -| 1, " ", .{ .bg = pal.surface });
+        pal.fill(w, y, 1, edge -| 1, " ", .{ .fg = pal.text, .bg = pal.tool_bg });
         _ = pal.write(w, y, 0, "│", border);
         _ = pal.write(w, y, edge -| 1, "│", border);
         if (edge < card.cols + 4) return;
         const left = (edge - card.cols) / 2;
         const row = line - 1;
-        const surface = pal.surface.rgb;
+        const surface: RGB = if (pal.tool_bg == .rgb)
+            pal.tool_bg.rgb
+        else if (pal.overlay_bg == .rgb)
+            pal.overlay_bg.rgb
+        else
+            .{ 0x1f, 0x1d, 0x2e };
         if (graphics) |g| if (g.vx.caps.kitty_graphics) {
             // Kitty retains opaque RGB. Retire a stale upload on the TTY thread.
             if (card.upload_surface == null or !mem.eql(u8, &card.upload_surface.?, &surface)) {
@@ -277,7 +282,7 @@ pub const Card = struct {
                 img.draw(region, .{ .scale = .fill, .clip_region = .{ .y = @intCast(start), .height = @intCast(end - start) } }) catch return;
                 // Image.draw replaces the placement cell, including its style.
                 var cell = region.readCell(0, 0) orelse return;
-                cell.style = pal.style(.{ .bg = pal.surface });
+                cell.style = pal.style(.{ .bg = pal.tool_bg });
                 region.writeCell(0, 0, cell);
                 return;
             }
@@ -330,12 +335,20 @@ test "local PNG, transparent pixels, cached half-block and Kitty placement lifet
     const cell = vx.window().readCell(x, 1).?;
     try test_.expectEqualStrings("▀", cell.char.grapheme);
     try test_.expectEqual(RGB{ 241, 37, 59 }, cell.style.fg.rgb);
-    try test_.expectEqual(pal.surface, cell.style.bg);
+    try test_.expectEqual(pal.tool_bg, cell.style.bg);
+    var transparent = try t.parseJson(a,
+        \\{"base":"mist","colors":{"tool_bg":""}}
+    );
+    card.paint(&transparent, null, vx.window(), 1, 1);
+    try test_.expectEqual(transparent.overlay_bg, vx.window().readCell(x, 1).?.style.bg);
+    transparent.overlay_bg = .default;
+    card.paint(&transparent, null, vx.window(), 1, 1);
+    try test_.expectEqual(RGB{ 0x1f, 0x1d, 0x2e }, vx.window().readCell(x, 1).?.style.bg.rgb);
     vx.caps.kitty_graphics = true;
     for (0..2) |_| card.paint(pal, &g, vx.window(), 1, 1);
     try test_.expectEqual(card.native.?.id, vx.window().readCell(x, 1).?.image.?.img_id);
     try test_.expectEqual(@as(u32, 2), vx.next_img_id);
-    for ([_]t.Name{ .dawn, .linen }, [_]RGB{ .{ 0xff, 0xfa, 0xf3 }, .{ 236, 225, 218 } }, 2..) |name, surface, id| {
+    for ([_]t.Builtin{ .dawn, .mist }, [_]RGB{ .{ 0xff, 0xfa, 0xf3 }, .{ 0xe5, 0xef, 0xf6 } }, 2..) |name, surface, id| {
         const light = t.palette(name);
         card.paint(light, null, vx.window(), 1, 1);
         const half = vx.window().readCell(x, 1).?;
