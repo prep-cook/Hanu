@@ -198,6 +198,7 @@ graph TB
   "base_url": "http://127.0.0.1:8317/v1",
   "api_key_env": "HANU_API_KEY",
   "model": "gpt-5.4",
+  "theme": "main",
   "reasoning_effort": "medium",
   "transport": "auto",
   "store": false,
@@ -222,6 +223,8 @@ graph TB
 
 唯一交互前端是 Alt-Screen：直接用 `vaxis.Window` / `Style` / `Key` 绘制消息、可折叠 Thinking/Bash 卡、编辑器和 Footer。卡片布局和折行按终端宽度计算；`render_text.zig` 保留可显示的 SGR 样式，去掉能改标题等状态的控制串。只有 `diff` / `patch` 代码块和统一差异片段按增删着色，普通 Markdown 列表不着色。键盘、resize 与阶段变化可立即唤醒绘制；被动文本/推理/工具预览在 1000 ms 窗口内合并。空闲时阻塞等事件，退出后在主屏打印会话 ID 与恢复/日志命令。
 
+Rosé Pine 主题由 `--theme main|moon|dawn`、`HANU_THEME` 或 `theme` 配置项指定，默认 `main`。入口只把主题名传给 TUI。视图和浮层按当前色板绘制整屏，不依赖终端底色；Markdown 缓存颜色角色，透明图片按当前 `surface` 合成。
+
 `--resume` 和换头重建历史时，未完成的模型轮次明确标注 `[incomplete — not in model context]`；Bash 卡仅移除附加的单行 `[meter …]`，保留其后的上下文编辑拒绝诊断。
 
 | 操作 | 语义 |
@@ -232,6 +235,7 @@ graph TB
 | `PgUp/PgDn`、`Home/End`、滚轮 | 滚动；有草稿时 `Home/End` 移至编辑器当前行首/行尾，空输入时移至历史首尾。在浮层中只作用于浮层。`Esc` / `q` 关闭浮层，不中断后台轮次 |
 | `/rewind` 或 `/rewind ID`；`/branch NAME [ID]` | 打开已提交边界选择器（Enter 选择），或直接换头；创建/切换会话分支。ID 可为 `root`，不操作 Git |
 | `/segment`、`/clear`、`/cancel` | 保持 head 并重置段；回到根；取消当前轮。都不撤销工作区文件 |
+| `/theme [main\|moon\|dawn]` | 指定主题，省略参数则按 `main` → `moon` → `dawn` → `main` 循环。支持 Tab 补全；只在本地重绘，不入队、不写会话或配置 |
 | `/context`、`/skill NAME`、`/help` | 查看已提交投影；请求模型使用已索引的 Skill；查看交互帮助 |
 | `/retry [on\|off\|status]` | 切换或查询当前自动重试策略 |
 

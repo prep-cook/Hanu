@@ -36,8 +36,14 @@ def main():
             key(b'\x1b[F',tick);assert first_line(tail=True)>19900
             key(b'\x1b[H',tick);assert first_line()==0;key(b'q',b'Hanu')
             key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'(read only)');key(b'q',b'Hanu');assert len(lab.wires)==2
-        with Terminal('raw-resumed',['--resume',sd.name]) as term:
+        with Terminal('raw-resumed',['--resume',sd.name,'--theme','moon']) as term:
             cwd=str(project/'bounded').encode();assert b'\x1b]7;file://'+socket.gethostname().encode()+cwd+b'\x1b\\' in term.raw and b'\x1b]2;'+cwd+b'\x1b\\' in term.raw
+            # SGR may use colons or semicolons. A switch must repaint the entire canvas, not just chrome.
+            assert b'48:2:35:33:54m' in term.raw.replace(b';',b':')
+            for keys,name,base in [(b'/theme da\t\r',b'dawn',b'250:244:237'),(b'/theme\r',b'main',b'25:23:36')]:
+                at=len(term.raw);os.write(term.fd,keys);term.until(at,[b'theme: rose-pine '+name]);term.until(at,[tick])
+                assert b'48:2:'+base+b'm' in term.raw[at:].replace(b';',b':')
+            assert len(lab.wires)==2
             write_png(project/'bounded'/'pair.png')
             at=term.submit('/image pair.png',None);term.until(at,['▀'.encode()]);term.until(at,[tick])
             upload=b'\x1b_Gf=24,s=2,v=2,i=1;';placement=b'\x1b_Ga=p,i=1'

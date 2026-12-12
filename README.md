@@ -28,6 +28,8 @@ hanu skills                      # 列出本地 Skills，无需模型调用
 
 `probe` 每种选定传输只尝试一次；有凭据但探测失败时退出 1，不会报 SKIP。`hanu --help` 列出参数。优先级为 CLI > `HANU_*` > `.hanu/config.json` > 用户配置 > 默认值。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取 `$HOME/.config/hanu/config.json`（需要绝对 `HOME`）。
 
+TUI 默认使用 Rosé Pine `main`。可用 `hanu --theme moon`、环境变量 `HANU_THEME` 或配置项 `"theme": "dawn"` 选择 `main`、`moon` 或浅色的 `dawn`。
+
 ## 会话与交互
 
 在**原启动目录**运行 `hanu --resume <sid>` 可继续会话；稳定启动环境的指纹须匹配。`hanu log <sid>` 只读扫描已发布 head 的谱系，输出 JSONL，不加载模型或重试配置，也不用密钥。会话保存在 `${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`；忽略相对 `XDG_DATA_HOME`，若也没有绝对 `HOME` 就不能持久化。
@@ -38,6 +40,7 @@ hanu skills                      # 列出本地 Skills，无需模型调用
 | 查看工具和上下文 | `Ctrl+O` 折展 Bash，`Ctrl+T` 折展 Thinking；`Ctrl+P` / `/pager` 看日志，`/context` 看已提交上下文。翻页键或滚轮滚动，`q` / `Esc` 关闭浮层 |
 | 回到某轮或另开分支 | `/rewind` 选边界（Enter 确认），`/rewind ID` 直接回退，`/branch NAME [ID]` 新建或切换分支；`/clear` 回到根 |
 | 控制请求与工具 | `/retry` 查重试状态，`/retry on`、`/retry off` 切换；`/segment` 重置连接段。编辑器中忙时 `Esc` / `Ctrl+C` 或 `/cancel` 中断；空闲且输入为空，1.5 秒内双 `Ctrl+C` 退出 |
+| 切换主题 | `/theme` 按 `main` → `moon` → `dawn` → `main` 循环，或用 `/theme dawn` 直接选择。只影响当前界面，忙时也可切换 |
 | 使用技能或查看帮助 | `/skill NAME` 请求使用已索引的 Skill；`/help` 查看快捷键 |
 
 **`/rewind` 不是 `git reset`**：它移动会话 head，恢复上下文和已提交的 Bash 目录/导出环境，重置 WS 前缀。已改写的工作区文件、Git 引用和其他外部副作用都不会回滚。

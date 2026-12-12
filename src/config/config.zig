@@ -19,7 +19,23 @@ const RetryPatch = struct {
     retry_on_midstream_drop: ?bool = null,
 };
 pub const Transport = provider.segment.Mode;
+pub const Theme = enum {
+    main,
+    moon,
+    dawn,
+
+    fn parse(name: []const u8) !Theme {
+        return std.meta.stringToEnum(Theme, name) orelse error.InvalidTheme;
+    }
+    // The default JSON enum decoder would also accept ordinals (including "0").
+    pub fn jsonParse(a: Allocator, source: anytype, options: std.json.ParseOptions) !Theme {
+        if (try source.peekNextTokenType() != .string) return error.InvalidEnumTag;
+        const name = try std.json.innerParse([]const u8, a, source, options);
+        return parse(name) catch error.InvalidEnumTag;
+    }
+};
 const Patch = struct {
+    theme: ?Theme = null,
     base_url: ?[]const u8 = null,
     api_key_env: ?[]const u8 = null,
     model: ?[]const u8 = null,
@@ -33,6 +49,7 @@ const Patch = struct {
     retry: RetryPatch = .{},
 };
 const Settings = struct {
+    theme: Theme = .main,
     base_url: []const u8 = "http://127.0.0.1:8317/v1",
     api_key_env: []const u8 = "HANU_API_KEY",
     model: []const u8 = "gpt-5.4",
@@ -50,8 +67,11 @@ const Settings = struct {
             error.FileNotFound => return,
             else => return err,
         };
-        const patch = try std.json.parseFromSliceLeaky(Patch, arena, bytes, .{});
-        inline for (.{ "base_url", "api_key_env", "model", "transport", "skills_dirs", "reasoning_effort", "store", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
+        const patch = std.json.parseFromSliceLeaky(Patch, arena, bytes, .{}) catch |err| switch (err) {
+            error.InvalidEnumTag => return error.InvalidConfig,
+            else => return err,
+        };
+        inline for (.{ "theme", "base_url", "api_key_env", "model", "transport", "skills_dirs", "reasoning_effort", "store", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
             if (@field(patch, k)) |v| {
                 @field(s, k) = v;
             };
@@ -134,6 +154,7 @@ pub fn load(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: [
     s.base_url = env.get("HANU_BASE_URL") orelse s.base_url;
     s.api_key_env = env.get("HANU_API_KEY_ENV") orelse s.api_key_env;
     s.model = env.get("HANU_MODEL") orelse s.model;
+    if (env.get("HANU_THEME")) |v| s.theme = try Theme.parse(v);
     if (env.get("HANU_TRANSPORT")) |v| s.transport = try parseTransport(v);
     if (env.get("HANU_AUTO_RETRY")) |v| s.retry.enabled = try parseBool(v);
     if (env.get("HANU_RETRY_MAX")) |v| s.retry.max_attempts = try std.fmt.parseUnsigned(u8, v, 10);
@@ -168,6 +189,8 @@ pub fn load(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: [
             s.model = v;
         } else if (mem.eql(u8, arg, "--api-key-env")) {
             s.api_key_env = v;
+        } else if (mem.eql(u8, arg, "--theme")) {
+            s.theme = try Theme.parse(v);
         } else if (mem.eql(u8, arg, "--transport")) {
             s.transport = try parseTransport(v);
         } else if (mem.eql(u8, arg, "--reasoning-effort")) {

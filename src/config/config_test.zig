@@ -57,6 +57,40 @@ test "load merges retry field-by-field; CLI > env > project > user" {
     try t.expectError(error.SyntaxError, config.load(g, t.io, tmp.dir, &env, &.{}));
 }
 
+test "theme: main by default, then user, project, HANU_THEME and CLI; names only" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try t.expectEqual(.main, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"theme\":\"moon\"}" });
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    const path = ".hanu/config.json";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{}" });
+    try t.expectEqual(.moon, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{\"theme\":\"dawn\"}" });
+    try t.expectEqual(.dawn, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
+    try env.put("HANU_THEME", "main");
+    try t.expectEqual(.main, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
+    for ([_]config.Theme{ .dawn, .moon, .main }) |name| {
+        const cfg = try config.load(a, t.io, tmp.dir, &env, &.{ "--theme", @tagName(name) });
+        try t.expectEqual(name, cfg.settings.theme);
+        try env.put("HANU_THEME", @tagName(name));
+    }
+    try t.expectError(error.InvalidTheme, config.load(a, t.io, tmp.dir, &env, &.{ "--theme", "neon" }));
+    try env.put("HANU_THEME", "Dawn");
+    try t.expectError(error.InvalidTheme, config.load(a, t.io, tmp.dir, &env, &.{}));
+    try env.put("HANU_THEME", "moon");
+    for ([_][]const u8{ "\"neon\"", "\"0\"", "1", "false" }) |bad| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = try a.print("{{\"theme\":{s}}}", .{bad}) });
+        try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{}));
+    }
+}
+
 test "normalized URLs are idempotent and reject credentials or ambiguous suffixes" {
     var a = std.heap.ArenaAllocator.init(t.allocator);
     defer a.deinit();

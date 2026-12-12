@@ -252,12 +252,13 @@ fn wrap(d: *Doc, a: A, width: u16) !void {
     }
     try d.rows.append(a, .{ .start = start, .end = s.len });
 }
-pub fn paint(d: *const Doc, w: v.Window, y: u16, row: Row, base: v.Style) void {
+pub fn paint(d: *const Doc, pal: *const theme.Palette, w: v.Window, y: u16, row: Row, st: v.Style) void {
     const s = d.text.items;
     if (d.mode == .markdown) {
-        for (d.parts.items[row.first..][0..row.count]) |part| part.paint(w, y, d.media_cache.graphics);
+        for (d.parts.items[row.first..][0..row.count]) |part| part.paint(pal, w, y, d.media_cache.graphics);
         return;
     }
+    const base = pal.style(st);
     var lo: usize = 0;
     var hi = d.runs.items.len;
     while (lo < hi) {
@@ -297,8 +298,8 @@ pub fn single(a: A, text: []const u8) ![]const u8 {
     try d.replace(a, text);
     return std.mem.sliceTo(d.text.items, '\n');
 }
-pub fn label(a: A, w: v.Window, y: u16, text: []const u8, style: v.Style) !void {
-    _ = theme.write(w, y, 0, try single(a, text), style);
+pub fn label(a: A, pal: *const theme.Palette, w: v.Window, y: u16, text: []const u8, style: v.Style) !void {
+    _ = pal.write(w, y, 0, try single(a, text), style);
 }
 
 test "incremental split SGR and control strings do not escape into CJK or diff rows" {

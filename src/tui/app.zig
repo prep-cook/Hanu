@@ -146,7 +146,12 @@ fn openPager(s: *App) !bool {
 fn complete(s: *App) !void {
     const prefix = s.editor.bytes.items;
     if (!std.mem.startsWith(u8, prefix, "/")) return;
-    for ([_][]const u8{ "/retry status", "/retry on", "/retry off", "/clear", "/help", "/skill ", "/rewind", "/branch ", "/context", "/segment", "/pager", "/image " }) |name| if (std.mem.startsWith(u8, name, prefix) and name.len > prefix.len) {
+    const commands = [_][]const u8{
+        "/retry status", "/retry on", "/retry off",  "/clear",      "/help",       "/skill ",
+        "/rewind",       "/branch ",  "/context",    "/segment",    "/pager",      "/image ",
+        "/theme",        "/theme ",   "/theme main", "/theme moon", "/theme dawn",
+    };
+    for (commands) |name| if (std.mem.startsWith(u8, name, prefix) and name.len > prefix.len) {
         try s.editor.set(s.a, name);
         return;
     };
@@ -169,12 +174,27 @@ fn skillPrompt(a: A, skills: []const []const u8, line: []const u8) !?[]const u8 
     for (skills) |skill| if (std.mem.eql(u8, std.mem.sliceTo(skill, ' '), name)) return try a.print("Use skill {s}", .{skill});
     return null;
 }
+const theme_usage = "/theme [main|moon|dawn]";
+fn themeArg(line: []const u8) ?[]const u8 {
+    const rest = std.mem.cutPrefix(u8, line, "/theme") orelse return null;
+    if (rest.len > 0 and !std.ascii.isWhitespace(rest[0])) return null;
+    return std.mem.trim(u8, rest, " ");
+}
 fn submit(s: *App) !void {
     const line = s.editor.bytes.items;
-    if (std.mem.eql(u8, line, "/help")) {
+    if (themeArg(line)) |arg| {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        try s.view.banner("/retry [on|off|status] · /clear · /skill NAME (Tab) · /help\n/rewind [ID] · /branch NAME [ID] · /context · /segment · /pager · /image PATH\nPgUp/PgDn, wheel, Home/End · Ctrl+O Bash · Ctrl+P pager · Ctrl+T Thinking · Alt/Shift+Enter newline");
+        const name = if (arg.len == 0) s.view.theme_name.next() else std.meta.stringToEnum(theme.Name, arg) orelse
+            return s.view.note("Usage: " ++ theme_usage);
+        s.view.theme_name = name;
+        try s.view.note(switch (name) {
+            inline else => |tag| "theme: rose-pine " ++ @tagName(tag),
+        });
+    } else if (std.mem.eql(u8, line, "/help")) {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        try s.view.banner("/retry [on|off|status] · /clear · /skill NAME (Tab) · " ++ theme_usage ++ " · /help\n/rewind [ID] · /branch NAME [ID] · /context · /segment · /pager · /image PATH\nPgUp/PgDn, wheel, Home/End · Ctrl+O Bash · Ctrl+P pager · Ctrl+T Thinking · Alt/Shift+Enter newline");
     } else if (std.mem.eql(u8, line, "/image") or std.mem.startsWith(u8, line, "/image ")) {
         const path = std.mem.trim(u8, line[6..], " ");
         if (path.len == 0 or std.mem.findScalar(u8, path, '\n') != null) return s.note("Usage: /image PATH (local file)");
@@ -299,7 +319,7 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
         try w.flush();
         s.view.pending.clearRetainingCapacity();
     }
-    if (s.overlay) |*o| try o.render(frame.allocator(), s.terminal.window()) else try s.view.render(frame.allocator(), s.terminal.window(), &s.editor);
+    if (s.overlay) |*o| try o.render(frame.allocator(), s.terminal.window(), s.view.palette()) else try s.view.render(frame.allocator(), s.terminal.window(), &s.editor);
     try s.terminal.render(w);
     if (!s.view.ready) {
         s.view.ready = true;
@@ -317,6 +337,13 @@ fn loop(s: *App, initial: ?[]const u8) !void {
     var frame = std.heap.ArenaAllocator.init(s.a);
     defer frame.deinit();
     var first = initial;
+    if (initial) |line| {
+        if (themeArg(line) != null) {
+            try s.editor.set(s.a, line);
+            try s.submit();
+            first = null;
+        }
+    }
     var interval: i32 = -1;
     while (!s.quitting) {
         try s.endTurn();
@@ -352,7 +379,8 @@ fn loop(s: *App, initial: ?[]const u8) !void {
         }
     }
 }
-pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, out: *Io.Writer) !void {
+pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, theme_tag: []const u8, out: *Io.Writer) !void {
+    const theme_name = std.meta.stringToEnum(theme.Name, theme_tag) orelse return error.InvalidTheme;
     const raw = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
     if (linux.errno(raw) != .SUCCESS) return error.NoWakeDescriptor;
     const fd: posix.fd_t = @intCast(raw);
@@ -378,7 +406,7 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
         tty.writer().flush() catch {};
     }
     var graphics: media.Graphics = .{ .allocator = gpa, .vx = &vx, .writer = tty.writer() };
-    var app: App = .{ .a = gpa, .io = io, .engine = undefined, .view = .{ .a = gpa, .io = io, .host = host, .home_dir = base.get("HOME") orelse "", .graphics = &graphics, .model = opts.model, .effort = opts.reasoning_effort }, .skills = opts.skills, .efd = fd, .terminal = &vx, .tty = &tty };
+    var app: App = .{ .a = gpa, .io = io, .engine = undefined, .view = .{ .a = gpa, .io = io, .host = host, .theme_name = theme_name, .home_dir = base.get("HOME") orelse "", .graphics = &graphics, .model = opts.model, .effort = opts.reasoning_effort }, .skills = opts.skills, .efd = fd, .terminal = &vx, .tty = &tty };
     defer app.view.deinit();
     var engine = try rt.init(gpa, io, dir, base, cwd, opts, resuming, .{ .ptr = &app, .receive = observe });
     defer engine.deinit();
@@ -434,20 +462,21 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     try t.expect(std.mem.find(u8, grid.items, "live tail") != null);
     try t.expect(std.mem.find(u8, grid.items, "~/repo") != null);
     try t.expect(std.mem.find(u8, grid.items, "▸ Thought · 12 B") != null);
-    try t.expectEqual(theme.surface, vx.window().readCell(0, 0).?.style.bg);
-    try t.expectEqual(theme.iris, vx.window().readCell(1, 0).?.style.fg);
-    try t.expectEqual(theme.highlight_med, vx.window().readCell(0, 1).?.style.fg);
+    const pal = ui.palette();
+    try t.expectEqual(pal.surface, vx.window().readCell(0, 0).?.style.bg);
+    try t.expectEqual(pal.iris, vx.window().readCell(1, 0).?.style.fg);
+    try t.expectEqual(pal.highlight_med, vx.window().readCell(0, 1).?.style.fg);
     const rail = vx.window().readCell(2, 2).?;
     try t.expectEqualStrings("┃", rail.char.grapheme);
-    try t.expectEqual(theme.foam, rail.style.fg);
-    try t.expectEqual(theme.surface, rail.style.bg);
-    try t.expectEqual(v.Color.default, vx.window().readCell(2, 3).?.style.bg);
-    try t.expectEqual(theme.foam, vx.window().readCell(0, 8).?.style.fg);
+    try t.expectEqual(pal.foam, rail.style.fg);
+    try t.expectEqual(pal.surface, rail.style.bg);
+    try t.expectEqual(pal.base, vx.window().readCell(2, 3).?.style.bg);
+    try t.expectEqual(pal.foam, vx.window().readCell(0, 8).?.style.fg);
     try t.expectEqualStrings("❯", vx.window().readCell(0, 9).?.char.grapheme);
     try t.expect(tty.tty_writer.written().len > 0);
     const footer = vx.window().readCell(0, vx.window().height - 1).?.style;
     try t.expect(!footer.reverse);
-    try t.expectEqual(theme.surface, footer.bg);
+    try t.expectEqual(pal.surface, footer.bg);
     try t.expect(std.mem.find(u8, grid.items, "^P log") != null);
     try t.expect(std.mem.find(u8, grid.items, "Ctrl+P pager") == null);
     var long: std.ArrayList(u8) = .empty;
@@ -472,7 +501,7 @@ test "real layout renders card, footer and restored scroll anchors without a nat
         try vx.resize(t.allocator, tty.writer(), .{ .rows = @min(12, cols), .cols = cols, .x_pixel = 0, .y_pixel = 0 });
         try ui.render(a, vx.window(), &.{});
     }
-    try t.expectEqual(theme.gold, vx.window().readCell(0, 8).?.style.fg);
+    try t.expectEqual(pal.gold, vx.window().readCell(0, 8).?.style.fg);
     try t.expectEqualStrings("↳", vx.window().readCell(0, 9).?.char.grapheme);
 }
 test {
@@ -558,4 +587,58 @@ test "Home and End target the composer line or the transcript when empty" {
     try t.expectEqual(@as(usize, "one\n".len), s.editor.cursor);
     try s.decoder.feed(&s, "\x03\x1b[F");
     try t.expect(s.view.anchor == null and s.editor.bytes.items.len == 0);
+}
+
+test "theme completion, selection and cycling stay local even with a busy worker" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .session_id = "test", .model = "m" }, false, .{});
+    defer engine.deinit();
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    const head = engine.session.meta.head;
+    try t.expectEqual(.main, s.view.theme_name);
+    for ([_][]const u8{ "/th", "/theme ma", "/theme mo", "/theme da" }, [_][]const u8{ "/theme", "/theme main", "/theme moon", "/theme dawn" }) |prefix, completed| {
+        try s.editor.set(s.a, prefix);
+        try s.decoder.feed(&s, "\t");
+        try t.expectEqualStrings(completed, s.editor.bytes.items);
+        try t.expectEqual(completed.len, s.editor.cursor);
+    }
+    s.repaint = false;
+    try s.decoder.feed(&s, "\r");
+    try t.expect(s.repaint and s.worker == null);
+    try t.expectEqual(.dawn, s.view.theme_name);
+    try t.expectEqualStrings("theme: rose-pine dawn", s.view.hint.items);
+    s.view.status = .done;
+    try s.decoder.feed(&s, "/theme moon\r");
+    try t.expectEqual(.moon, s.view.theme_name);
+    try t.expectEqualStrings("theme: rose-pine moon", s.view.hint.items);
+    s.worker = .{ .any_future = null, .result = {} };
+    s.view.status = .working;
+    for ([_]theme.Name{ .dawn, .main, .moon }) |name| {
+        try s.decoder.feed(&s, "/theme\r");
+        try t.expectEqual(name, s.view.theme_name);
+        try t.expectEqual(0, s.editor.bytes.items.len);
+        try t.expectEqual(0, s.editor.cursor);
+    }
+    for ([_][]const u8{ "/theme bad", "/theme main dawn", "/theme dawn\nmore" }) |draft| {
+        try s.editor.set(s.a, draft);
+        s.editor.cursor = 8;
+        try s.decoder.feed(&s, "\r");
+        try t.expectEqual(.moon, s.view.theme_name);
+        try t.expectEqualStrings(draft, s.editor.bytes.items);
+        try t.expectEqual(8, s.editor.cursor);
+        try t.expectEqualStrings("Usage: /theme [main|moon|dawn]", s.view.hint.items);
+    }
+    try s.editor.set(s.a, "/theme main");
+    try s.decoder.feed(&s, "\r");
+    try t.expectEqual(.main, s.view.theme_name);
+    try t.expectEqual(.working, s.view.status);
+    try t.expectEqual(head, engine.session.meta.head);
+    try t.expect(engine.queue.popCommand(s.io) == null);
+    try t.expectEqual(0, s.view.blocks.items.len);
 }

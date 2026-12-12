@@ -88,6 +88,7 @@ const Anchor = struct { block: usize, byte: ?usize, subrow: usize = 0 };
 a: A,
 io: Io,
 host: []const u8,
+theme_name: theme.Name = .main,
 home_dir: []const u8 = "",
 graphics: ?*media.Graphics = null,
 model: []const u8,
@@ -117,6 +118,9 @@ began: i64 = 0,
 retry_at: i64 = 0,
 retry_n: u8 = 0,
 retry_max: u8 = 0,
+pub fn palette(s: *const View) *const theme.Palette {
+    return theme.palette(s.theme_name);
+}
 fn now(s: *View) i64 {
     return Io.Clock.awake.now(s.io).toMilliseconds();
 }
@@ -453,11 +457,11 @@ fn tokens(a: A, n: u64) ![]const u8 {
     if (n < 1000) return a.print("{d}", .{n});
     return a.print("{d:.1}k", .{@as(f64, @floatFromInt(n)) / 1000});
 }
-fn bashHeader(a: A, w: v.Window, y: u16, b: *const Block, tick: i64) !void {
+fn bashHeader(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block, tick: i64) !void {
     const done = b.phase == .finished;
     const glyph: []const u8 = if (!done) spinner(tick) else if (b.failed) "✗" else "✓";
-    _ = theme.write(w, y, 0, if (b.expanded) "▾" else "▸", .{ .fg = theme.muted });
-    _ = theme.write(w, y, 2, glyph, .{ .fg = if (!done) theme.gold else if (b.failed) theme.love else theme.sage });
+    _ = pal.write(w, y, 0, if (b.expanded) "▾" else "▸", .{ .fg = pal.muted });
+    _ = pal.write(w, y, 2, glyph, .{ .fg = if (!done) pal.gold else if (b.failed) pal.love else pal.sage });
     const stat = switch (b.phase) {
         .ready => "ready",
         .running => try a.print("{d}ms / {d}s", .{ @max(0, tick - b.since), b.timeout }),
@@ -467,39 +471,39 @@ fn bashHeader(a: A, w: v.Window, y: u16, b: *const Block, tick: i64) !void {
     var right = w.width;
     if (right >= theme.width(stat) + theme.width(exit) + 15) {
         right -= theme.width(stat);
-        _ = theme.write(w, y, right, stat, .{ .fg = theme.muted });
+        _ = pal.write(w, y, right, stat, .{ .fg = pal.muted });
         right -= 2;
     }
     if (exit.len > 0 and right >= theme.width(exit) + 6) {
         right -= theme.width(exit);
-        _ = theme.write(w, y, right, exit, .{ .fg = theme.love });
+        _ = pal.write(w, y, right, exit, .{ .fg = pal.love });
         right -= 1;
     }
     const brief = mem.sliceTo(b.cmd[0..@min(b.cmd.len, 1024)], '\n');
     const command = try Doc.single(a, brief);
-    _ = theme.write(theme.strip(w, 0, right), y, 4, try a.print("$ {s}{s}", .{ command, if (brief.len < b.cmd.len) "…" else "" }), .{ .fg = theme.text });
+    _ = pal.write(theme.strip(w, 0, right), y, 4, try a.print("$ {s}{s}", .{ command, if (brief.len < b.cmd.len) "…" else "" }), .{ .fg = pal.text });
 }
-fn caption(a: A, w: v.Window, y: u16, b: *const Block, tick: i64) !void {
+fn caption(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block, tick: i64) !void {
     switch (b.kind) {
         .assistant => {
-            _ = theme.write(w, y, 0, "◆ Hanu", theme.brand);
-            if (b.incomplete) _ = theme.write(w, y, 8, " incomplete · not in context ", .{ .fg = theme.gold, .bg = theme.overlay });
+            _ = pal.write(w, y, 0, "◆ Hanu", .{ .fg = pal.iris, .bold = true });
+            if (b.incomplete) _ = pal.write(w, y, 8, " incomplete · not in context ", .{ .fg = pal.gold, .bg = pal.overlay });
         },
         .thought => {
             const label = try a.print("{s} Thought · {s}", .{ if (b.expanded) @as([]const u8, "▾") else "▸", try bytes(a, b.doc.text.items.len) });
-            _ = theme.write(w, y, 0, label, .{ .fg = theme.muted, .bg = theme.surface });
+            _ = pal.write(w, y, 0, label, .{ .fg = pal.muted, .bg = pal.surface });
         },
         .divider => {
             const msg = try a.print(" {s} ", .{b.doc.text.items});
-            theme.rule(w, y, theme.highlight_med);
-            _ = theme.write(w, y, (w.width -| theme.width(msg)) / 2, msg, .{ .fg = theme.muted });
+            pal.rule(w, y, pal.highlight_med);
+            _ = pal.write(w, y, (w.width -| theme.width(msg)) / 2, msg, .{ .fg = pal.muted });
         },
-        .bash => try bashHeader(a, w, y, b, tick),
+        .bash => try bashHeader(a, pal, w, y, b, tick),
         else => unreachable,
     }
 }
-fn blockRow(a: A, win: v.Window, y: u16, b: *const Block, j: usize, tick: i64) !void {
-    if (j < b.header()) return caption(a, win, y, b, tick);
+fn blockRow(a: A, pal: *const theme.Palette, win: v.Window, y: u16, b: *const Block, j: usize, tick: i64) !void {
+    if (j < b.header()) return caption(a, pal, win, y, b, tick);
     if (j + 1 == b.height()) return; // breathing room
     const index = j - b.header();
     const count = b.bodyCount();
@@ -507,24 +511,24 @@ fn blockRow(a: A, win: v.Window, y: u16, b: *const Block, j: usize, tick: i64) !
         const more = b.lines() - count;
         const what = if (more != 0) try a.print("{d} more lines", .{more}) else "full log archived";
         const tail = try a.print("  ╰ … {s} ({s}^P log)", .{ what, if (more != 0) "^O expand · " else "" });
-        _ = theme.write(win, y, 0, tail, .{ .fg = theme.muted });
+        _ = pal.write(win, y, 0, tail, .{ .fg = pal.muted });
         return;
     }
     const row = b.doc.rows.items[b.lines() - count + index];
     const narrow = theme.strip(win, 0, @min(win.width, 116));
     switch (b.kind) {
         .user => {
-            theme.bar(narrow, y, theme.surface);
-            _ = theme.write(narrow, y, 0, "┃", .{ .fg = theme.foam, .bg = theme.surface });
-            b.doc.paint(theme.strip(narrow, 2, narrow.width), y, row, .{ .fg = theme.text, .bg = theme.surface });
+            pal.bar(narrow, y, pal.surface);
+            _ = pal.write(narrow, y, 0, "┃", .{ .fg = pal.foam, .bg = pal.surface });
+            b.doc.paint(pal, theme.strip(narrow, 2, narrow.width), y, row, .{ .fg = pal.text, .bg = pal.surface });
         },
         .bash, .thought => {
             const thought = b.kind == .thought;
             const w = if (thought) narrow else win;
-            _ = theme.write(w, y, 2, "│", .{ .fg = if (b.failed) theme.love else theme.highlight_med });
-            b.doc.paint(theme.strip(w, 4, w.width), y, row, .{ .fg = if (thought) theme.subtle else if (b.expanded) theme.text else theme.muted, .italic = thought });
+            _ = pal.write(w, y, 2, "│", .{ .fg = if (b.failed) pal.love else pal.highlight_med });
+            b.doc.paint(pal, theme.strip(w, 4, w.width), y, row, .{ .fg = if (thought) pal.subtle else if (b.expanded) pal.text else pal.muted, .italic = thought });
         },
-        else => b.doc.paint(win, y, row, .{ .fg = theme.subtle }),
+        else => b.doc.paint(pal, win, y, row, .{ .fg = pal.subtle }),
     }
 }
 fn shortCwd(s: *View, a: A) ![]const u8 {
@@ -534,32 +538,34 @@ fn shortCwd(s: *View, a: A) ![]const u8 {
     return cwd;
 }
 fn header(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8) !void {
-    theme.bar(w, 0, theme.surface);
-    theme.rule(w, 1, theme.highlight_med);
-    const left = theme.write(w, 0, 1, "◆ Hanu", .{ .fg = theme.iris, .bold = true, .bg = theme.surface }) +| 2;
+    const pal = s.palette();
+    pal.bar(w, 0, pal.surface);
+    pal.rule(w, 1, pal.highlight_med);
+    const left = pal.write(w, 0, 1, "◆ Hanu", .{ .fg = pal.iris, .bold = true, .bg = pal.surface }) +| 2;
     const effort = try Doc.single(a, s.effort);
     var right = w.width -| 1;
     const size = theme.width(model) +| 3 +| theme.width(effort);
     if (right > left +| size +| 6) {
         right -= size;
-        var x = theme.write(w, 0, right, model, .{ .fg = theme.rose, .bg = theme.surface });
-        x = theme.write(w, 0, x, " · ", .{ .fg = theme.muted, .bg = theme.surface });
-        _ = theme.write(w, 0, x, effort, .{ .fg = theme.gold, .bg = theme.surface });
+        var x = pal.write(w, 0, right, model, .{ .fg = pal.rose, .bg = pal.surface });
+        x = pal.write(w, 0, x, " · ", .{ .fg = pal.muted, .bg = pal.surface });
+        _ = pal.write(w, 0, x, effort, .{ .fg = pal.gold, .bg = pal.surface });
         right -= 2;
     }
     const branch = try a.print("({s})", .{try Doc.single(a, s.branch.items)});
     const stop = right -| (theme.width(branch) +| 1);
-    const x = theme.write(theme.strip(w, 0, stop), 0, left, cwd, .{ .fg = theme.text, .bg = theme.surface });
-    _ = theme.write(theme.strip(w, 0, right), 0, x +| 1, branch, .{ .fg = theme.foam, .bg = theme.surface });
+    const x = pal.write(theme.strip(w, 0, stop), 0, left, cwd, .{ .fg = pal.text, .bg = pal.surface });
+    _ = pal.write(theme.strip(w, 0, right), 0, x +| 1, branch, .{ .fg = pal.foam, .bg = pal.surface });
 }
-fn welcome(a: A, w: v.Window, cwd: []const u8, model: []const u8) !void {
+fn welcome(a: A, pal: *const theme.Palette, w: v.Window, cwd: []const u8, model: []const u8) !void {
     const y: u16 = if (w.height > 5) 1 else 0;
-    _ = theme.write(w, y, 2, "◆ Hanu", theme.brand);
-    _ = theme.write(w, y + 1, 2, try a.print("{s} · {s}", .{ model, cwd }), .{ .fg = theme.subtle });
-    _ = theme.write(w, y + 3, 2, "Ask a question.", .{ .fg = theme.text });
-    _ = theme.write(w, y + 4, 2, "Enter send · Alt+Enter newline · /help · Tab complete · ^O bash · ^P log", .{ .fg = theme.muted });
+    _ = pal.write(w, y, 2, "◆ Hanu", .{ .fg = pal.iris, .bold = true });
+    _ = pal.write(w, y + 1, 2, try a.print("{s} · {s}", .{ model, cwd }), .{ .fg = pal.subtle });
+    _ = pal.write(w, y + 3, 2, "Ask a question.", .{ .fg = pal.text });
+    _ = pal.write(w, y + 4, 2, "Enter send · Alt+Enter newline · /help · Tab complete · ^O bash · ^P log", .{ .fg = pal.muted });
 }
 fn transcript(s: *View, a: A, w: v.Window, tick: i64, cwd: []const u8, model: []const u8) !void {
+    const pal = s.palette();
     s.page_size = @max(w.height -| 1, 1);
     var total: usize = 0;
     for (s.blocks.items) |*b| {
@@ -568,7 +574,7 @@ fn transcript(s: *View, a: A, w: v.Window, tick: i64, cwd: []const u8, model: []
     }
     total -|= 1;
     const first = s.top(total, w.height);
-    if (total == 0) return welcome(a, w, cwd, model);
+    if (total == 0) return welcome(a, pal, w, cwd, model);
     var index: usize = 0;
     for (s.blocks.items) |*b| {
         const count = b.height();
@@ -577,10 +583,11 @@ fn transcript(s: *View, a: A, w: v.Window, tick: i64, cwd: []const u8, model: []
         if (index >= first + w.height) break;
         const start = first -| index;
         const stop = @min(count, first + w.height - index);
-        for (start..stop) |j| try blockRow(a, w, @intCast(index + j - first), b, j, tick);
+        for (start..stop) |j| try blockRow(a, pal, w, @intCast(index + j - first), b, j, tick);
     }
 }
 fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
+    const pal = s.palette();
     var ed: Doc = .{};
     try ed.replace(a, editor.bytes.items);
     const prompt: u16 = if (w.width > 2) 2 else 0;
@@ -590,9 +597,9 @@ fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
     const bottom = w.height -| 2;
     const y = bottom -| rows;
     const busy = s.status == .working;
-    const accent = if (busy) theme.gold else theme.foam;
-    if (y != 0) theme.rule(w, y - 1, accent);
-    theme.rule(w, bottom, theme.highlight_med);
+    const accent = if (busy) pal.gold else pal.foam;
+    if (y != 0) pal.rule(w, y - 1, accent);
+    pal.rule(w, bottom, pal.highlight_med);
     var caret: usize = 0;
     for (ed.rows.items, 0..) |row, i| {
         if (row.start <= editor.cursor) caret = i else break;
@@ -601,11 +608,11 @@ fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
     const input = theme.strip(w, prompt, ew);
     for (ed.rows.items[from..][0..@min(rows, ed.rows.items.len - from)], 0..) |r, i| {
         const line_y = y + @as(u16, @intCast(i));
-        theme.bar(w, line_y, theme.surface);
-        ed.paint(input, line_y, r, .{ .fg = theme.text, .bg = theme.surface });
+        pal.bar(w, line_y, pal.surface);
+        ed.paint(pal, input, line_y, r, .{ .fg = pal.text, .bg = pal.surface });
     }
-    if (prompt > 0) _ = theme.write(w, y, 0, if (busy) "↳" else "❯", .{ .fg = accent, .bg = theme.surface, .bold = true });
-    if (editor.bytes.items.len == 0) _ = theme.write(input, y, 0, if (busy) "Steer this turn…" else "Ask a question…  /help · Tab", .{ .fg = theme.muted, .bg = theme.surface });
+    if (prompt > 0) _ = pal.write(w, y, 0, if (busy) "↳" else "❯", .{ .fg = accent, .bg = pal.surface, .bold = true });
+    if (editor.bytes.items.len == 0) _ = pal.write(input, y, 0, if (busy) "Steer this turn…" else "Ask a question…  /help · Tab", .{ .fg = pal.muted, .bg = pal.surface });
     const line = ed.rows.items[caret];
     const cursor = @min(editor.cursor, line.end);
     const col = if (cursor >= line.start and std.unicode.utf8ValidateSlice(ed.text.items[line.start..cursor])) theme.width(ed.text.items[line.start..cursor]) else 0;
@@ -613,42 +620,43 @@ fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
     return y -| 1;
 }
 fn footer(s: *View, a: A, w: v.Window, tick: i64) !void {
+    const pal = s.palette();
     const y = w.height - 1;
-    theme.bar(w, y, theme.surface);
+    pal.bar(w, y, pal.surface);
     const hint = try Doc.single(a, s.hint.items);
-    var accent = theme.foam;
-    const state: []const u8 = if (s.retry_at != 0) blk: {
-        accent = theme.gold;
+    var accent = pal.foam;
+    const state: []const u8 = if (s.retry_at != 0 and hint.len == 0) blk: {
+        accent = pal.gold;
         break :blk try a.print("◐ retry {d}/{d} in {d}ms ({s})", .{ s.retry_n, s.retry_max, @max(0, s.retry_at - tick), try Doc.single(a, s.retry_reason.items) });
     } else if (s.status == .@"error" or s.status == .blocked) blk: {
-        accent = theme.love;
+        accent = pal.love;
         break :blk try a.print("▲ {s} {s}", .{ @tagName(s.status), hint });
     } else if (hint.len > 0) blk: {
-        accent = theme.rose;
+        accent = pal.rose;
         break :blk hint;
     } else switch (s.status) {
         .working => blk: {
-            accent = theme.gold;
+            accent = pal.gold;
             break :blk try a.print("◐ working {d}s", .{@divFloor(@max(0, tick - s.began), 1000)});
         },
         .done => blk: {
-            accent = theme.sage;
+            accent = pal.sage;
             break :blk "● done";
         },
         else => "● idle",
     };
-    var left = theme.write(w, y, 1, state, .{ .fg = accent, .bg = theme.surface });
+    var left = pal.write(w, y, 1, state, .{ .fg = accent, .bg = pal.surface });
     const wire = if (s.seq == 0) s.wire else try a.print("{s}#{d}", .{ s.wire, s.seq });
-    const color = if (mem.startsWith(u8, wire, "ws")) theme.pine else if (mem.startsWith(u8, wire, "sse")) theme.gold else theme.muted;
-    if (w.width -| left >= theme.width(wire) + 3) left = theme.write(w, y, left + 2, wire, .{ .fg = color, .bg = theme.overlay });
+    const color = if (mem.startsWith(u8, wire, "ws")) pal.pine else if (mem.startsWith(u8, wire, "sse")) pal.gold else pal.muted;
+    if (w.width -| left >= theme.width(wire) + 3) left = pal.write(w, y, left + 2, wire, .{ .fg = color, .bg = pal.overlay });
     left +|= 2;
     var right = w.width - 1;
-    const quiet: v.Style = .{ .fg = theme.subtle, .bg = theme.surface };
+    const quiet: v.Style = .{ .fg = pal.subtle, .bg = pal.surface };
     if (s.queued > 0) {
         const steer = try a.print("steer {d}", .{s.queued});
         if (right -| left >= theme.width(steer)) {
             right -= theme.width(steer);
-            _ = theme.write(w, y, right, steer, .{ .fg = theme.gold, .bg = theme.surface });
+            _ = pal.write(w, y, right, steer, .{ .fg = pal.gold, .bg = pal.surface });
             right -|= 2;
         }
     }
@@ -666,7 +674,7 @@ fn footer(s: *View, a: A, w: v.Window, tick: i64) !void {
     for ([_][]const u8{ "^O bash · ^P log · ^T think", "^O bash · ^P log", "^P log" }, 0..) |keys, i| {
         if (room < theme.width(keys) + 2 + (if (i == 2) theme.width(turn) else if (i == 1) theme.width(metrics) else meter_width)) continue;
         right -= theme.width(keys);
-        _ = theme.write(w, y, right, keys, .{ .fg = theme.muted, .bg = theme.surface });
+        _ = pal.write(w, y, right, keys, .{ .fg = pal.muted, .bg = pal.surface });
         right -= 2;
         break;
     }
@@ -677,15 +685,15 @@ fn footer(s: *View, a: A, w: v.Window, tick: i64) !void {
     var x = std.math.clamp((w.width - size) / 2, left, right - size);
     if (avail >= meter_width) {
         const fill = (pct * bar_len + 50) / 100;
-        theme.fill(w, y, x, x + fill, "━", .{ .fg = theme.iris, .bg = theme.surface });
-        theme.fill(w, y, x + fill, x + bar_len, "─", .{ .fg = theme.highlight_med, .bg = theme.surface });
-        x = theme.write(w, y, x + bar_len, percent, quiet);
+        pal.fill(w, y, x, x + fill, "━", .{ .fg = pal.iris, .bg = pal.surface });
+        pal.fill(w, y, x + fill, x + bar_len, "─", .{ .fg = pal.highlight_med, .bg = pal.surface });
+        x = pal.write(w, y, x + bar_len, percent, quiet);
     }
-    _ = theme.write(w, y, x, text, quiet);
+    _ = pal.write(w, y, x, text, quiet);
 }
 pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     if (win.height == 0 or win.width == 0) return;
-    win.clear();
+    s.palette().canvas(win);
     const tick = s.now();
     const cwd = try s.shortCwd(a);
     const model = try Doc.single(a, s.model);
@@ -757,4 +765,45 @@ test "restored Bash strips one meter line, retaining output and context rejectio
     try s.restoreNode(a, .{ .tool_exec = .{ .call_id = "x", .exit_code = 0, .head_tail_output = output ++ receipt ++ diagnostic } });
     try t.expectEqualStrings(output ++ diagnostic, s.visibleBlock(.bash).?.doc.text.items);
     try t.expectEqualStrings(output, try withoutMeter(a, output ++ receipt));
+}
+
+test "switching palettes repaints the canvas and cached Markdown without a resize" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    var vx = try v.init(t.io, a, &env, .{});
+    defer vx.deinit(a, tty.writer());
+    try vx.resize(a, tty.writer(), .{ .rows = 16, .cols = 64, .x_pixel = 0, .y_pixel = 0 });
+    var s: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    try s.update(.{ .answer = "Text `code`\n```diff\n+add\n-del\n```" });
+    const win = vx.window();
+    const RGB = [3]u8;
+    const cases = [_]struct { theme.Name, RGB, RGB }{
+        .{ .main, .{ 0x19, 0x17, 0x24 }, .{ 0xe0, 0xde, 0xf4 } },
+        .{ .moon, .{ 0x23, 0x21, 0x36 }, .{ 0xe0, 0xde, 0xf4 } },
+        .{ .dawn, .{ 0xfa, 0xf4, 0xed }, .{ 0x57, 0x52, 0x79 } },
+    };
+    for (cases) |case| {
+        const name, const bg, const fg = case;
+        s.theme_name = name;
+        try s.render(a, win, &.{});
+        const pal = s.palette();
+        try t.expectEqualStrings("T", win.readCell(2, 3).?.char.grapheme);
+        for ([_]u16{ 0, 2, 63 }) |x| {
+            const style = win.readCell(x, 3).?.style;
+            try t.expectEqual(bg, style.bg.rgb);
+            try t.expectEqual(fg, style.fg.rgb);
+        }
+        try t.expectEqual(pal.overlay, win.readCell(7, 3).?.style.bg);
+        try t.expectEqual(pal.rose, win.readCell(7, 3).?.style.fg);
+        try t.expectEqual(pal.diff_add_bg, win.readCell(4, 5).?.style.bg);
+        try t.expectEqual(pal.diff_del_bg, win.readCell(4, 6).?.style.bg);
+        try t.expectEqual(pal.surface, win.readCell(0, 0).?.style.bg);
+        try t.expectEqual(pal.surface, win.readCell(0, 15).?.style.bg);
+        for (vx.screen.buf) |cell| try t.expect(cell.style.bg == .rgb and cell.style.fg == .rgb);
+    }
 }

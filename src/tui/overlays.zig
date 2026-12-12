@@ -165,8 +165,8 @@ pub fn key(o: *O, k: v.Key) !Action {
     }
     return .none;
 }
-pub fn render(o: *O, frame: A, win: v.Window) !void {
-    win.clear();
+pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
+    pal.canvas(win);
     win.hideCursor();
     if (win.width == 0 or win.height == 0) return;
     const title: []const u8 = switch (o.kind) {
@@ -179,16 +179,16 @@ pub fn render(o: *O, frame: A, win: v.Window) !void {
         .context => " snapshot ",
         .pager => if (o.archive == null) " inline " else " archive ",
     };
-    theme.bar(win, 0, theme.overlay);
-    const end = theme.write(win, 0, 1, title, .{ .fg = theme.iris, .bg = theme.overlay, .bold = true });
-    if (win.width -| end > badge.len + 1) _ = theme.write(win, 0, win.width - 1 - @as(u16, @intCast(badge.len)), badge, .{ .fg = theme.foam, .bg = theme.surface });
-    theme.rule(win, 1, theme.highlight_med);
+    pal.bar(win, 0, pal.overlay);
+    const end = pal.write(win, 0, 1, title, .{ .fg = pal.iris, .bg = pal.overlay, .bold = true });
+    if (win.width -| end > badge.len + 1) _ = pal.write(win, 0, win.width - 1 - @as(u16, @intCast(badge.len)), badge, .{ .fg = pal.foam, .bg = pal.surface });
+    pal.rule(win, 1, pal.highlight_med);
     try o.info.layout(o.a, win.width);
     const footer = win.height - 1;
     var y: u16 = 2;
     for (o.info.rows.items) |row| {
         if (y >= footer) break;
-        o.info.paint(win, y, row, .{ .fg = theme.subtle });
+        o.info.paint(pal, win, y, row, .{ .fg = pal.subtle });
         y += 1;
     }
     o.page = @max(1, footer -| y);
@@ -199,10 +199,10 @@ pub fn render(o: *O, frame: A, win: v.Window) !void {
             if (y >= footer) break;
             const active = i == o.selected;
             if (active) {
-                theme.bar(win, y, theme.overlay);
-                _ = theme.write(win, y, 0, "▸", .{ .fg = theme.foam, .bg = theme.overlay });
+                pal.bar(win, y, pal.overlay);
+                _ = pal.write(win, y, 0, "▸", .{ .fg = pal.foam, .bg = pal.overlay });
             }
-            try Doc.label(frame, theme.strip(win, 2, win.width), y, row.label, .{ .fg = if (active) theme.text else theme.subtle, .bg = if (active) theme.overlay else .default });
+            try Doc.label(frame, pal, theme.strip(win, 2, win.width), y, row.label, .{ .fg = if (active) pal.text else pal.subtle, .bg = if (active) pal.overlay else pal.base });
             y += 1;
         }
     } else {
@@ -210,12 +210,12 @@ pub fn render(o: *O, frame: A, win: v.Window) !void {
         o.top = @min(o.top, o.last());
         for (o.body.rows.items[o.top..]) |row| {
             if (y >= footer) break;
-            o.body.paint(win, y, row, .{ .fg = theme.text });
+            o.body.paint(pal, win, y, row, .{});
             y += 1;
         }
     }
-    theme.bar(win, footer, theme.surface);
-    try Doc.label(frame, win, footer, if (o.kind == .tree) " ↑/↓ · PgUp/PgDn · Enter selects · Esc/q closes" else " PgUp/PgDn · Home/End · wheel · Esc/q closes", .{ .fg = theme.subtle, .bg = theme.surface });
+    pal.bar(win, footer, pal.surface);
+    try Doc.label(frame, pal, win, footer, if (o.kind == .tree) " ↑/↓ · PgUp/PgDn · Enter selects · Esc/q closes" else " PgUp/PgDn · Home/End · wheel · Esc/q closes", .{ .fg = pal.subtle, .bg = pal.surface });
 }
 
 test "fuzz overlay navigation, resize and bounded chunked pager" {
@@ -266,9 +266,10 @@ test "rewind picker moves the foam selector and overlay highlight on real vaxis 
     try vx.resize(a, tty.writer(), .{ .rows = 8, .cols = 50, .x_pixel = 0, .y_pixel = 0 });
     var o: O = .{ .a = a, .kind = .tree };
     try o.entries.appendSlice(a, &.{ .{ .id = .root, .label = "root" }, .{ .id = @fromBackingInt(1), .label = "leaf" } });
+    const pal = theme.palette(.main);
     for (0..2) |selected| {
         o.selected = selected;
-        try o.render(a, vx.window());
+        try o.render(a, vx.window(), pal);
         var found: usize = 0;
         for (0..8) |y| {
             const row: u16 = @intCast(y);
@@ -276,10 +277,10 @@ test "rewind picker moves the foam selector and overlay highlight on real vaxis 
             if (!std.mem.eql(u8, cell.char.grapheme, "r") and !std.mem.eql(u8, cell.char.grapheme, "l")) continue;
             const active = selected == @intFromBool(cell.char.grapheme[0] == 'l');
             try t.expect(!cell.style.reverse);
-            try t.expectEqual(active, v.Color.eql(cell.style.bg, theme.overlay));
+            try t.expectEqual(active, v.Color.eql(cell.style.bg, pal.overlay));
             const indicator = vx.window().readCell(0, row).?;
             try t.expectEqual(active, std.mem.eql(u8, indicator.char.grapheme, "▸"));
-            if (active) try t.expectEqual(theme.foam, indicator.style.fg);
+            if (active) try t.expectEqual(pal.foam, indicator.style.fg);
             found += 1;
         }
         try t.expectEqual(@as(usize, 2), found);
@@ -321,7 +322,7 @@ test "pager End and Home seek a single validated 512 KiB window across a UTF-8 b
     try vx.resize(a, tty.writer(), .{ .rows = 12, .cols = 90, .x_pixel = 0, .y_pixel = 0 });
     for ([_]?u21{ null, v.Key.end, v.Key.home }) |keycode| {
         if (keycode) |k| _ = try o.key(.{ .codepoint = k });
-        try o.render(ar.allocator(), vx.window());
+        try o.render(ar.allocator(), vx.window(), theme.palette(.main));
         const text = o.body.text.items;
         if (keycode == v.Key.end) {
             try t.expect(std.mem.startsWith(u8, o.info.text.items, "bytes 1048576..1572864"));
@@ -335,6 +336,35 @@ test "pager End and Home seek a single validated 512 KiB window across a UTF-8 b
             try t.expectEqual(@as(usize, pager_limit), text.len);
             try t.expect(o.top == 0 and std.mem.startsWith(u8, text, "HEAD\n"));
             try t.expect(std.mem.find(u8, text, marker) == null);
+        }
+    }
+}
+
+test "pager repaints blank cells, raw text and SGR resets in the active palette" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    var vx = try v.init(t.io, a, &env, .{});
+    defer vx.deinit(a, tty.writer());
+    try vx.resize(a, tty.writer(), .{ .rows = 8, .cols = 50, .x_pixel = 0, .y_pixel = 0 });
+    var o: O = .{ .a = a, .kind = .pager };
+    try o.info.replace(a, "inline output");
+    try o.body.replace(a, "a\x1b[31mb\x1b[0mc");
+    const win = vx.window();
+    for ([_]theme.Name{ .main, .moon, .dawn }) |name| {
+        const pal = theme.palette(name);
+        try o.render(a, win, pal);
+        try t.expectEqual(pal.overlay, win.readCell(0, 0).?.style.bg);
+        try t.expectEqual(pal.base, win.readCell(0, 1).?.style.bg);
+        try t.expectEqual(pal.base, win.readCell(1, 3).?.style.bg);
+        try t.expectEqual(1, win.readCell(1, 3).?.style.fg.index);
+        for ([_]u16{ 0, 2, 49 }) |x| {
+            try t.expectEqual(pal.text, win.readCell(x, 3).?.style.fg);
+            try t.expectEqual(pal.base, win.readCell(x, 3).?.style.bg);
         }
     }
 }
