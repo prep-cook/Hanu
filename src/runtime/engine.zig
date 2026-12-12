@@ -35,7 +35,7 @@ fn nodeId(s: []const u8) !m.NodeId {
     for (s) |b| if (!std.ascii.isDigit(b)) return error.InvalidCommand;
     return @fromBackingInt(std.fmt.parseUnsigned(u64, s, 10) catch return error.InvalidCommand);
 }
-pub const Options = struct { link: tr.Options, model: []const u8, session_id: []const u8, reasoning_effort: []const u8 = "medium", store: bool = false, skills: []const []const u8 = &.{} };
+pub const Options = struct { link: tr.Options, model: []const u8, context_window: u64 = 0, session_id: []const u8, reasoning_effort: []const u8 = "medium", store: bool = false, skills: []const []const u8 = &.{} };
 pub const Report = union(enum) { inspect: Mail.Inspect, reconciled: struct { branch: []const u8, head: m.NodeId }, diagnostic: []const u8, user: []const u8, tool_call: m.Call, tool_preview: struct { id: []const u8, text: []const u8, total: u64 }, tool_summary: struct { id: []const u8, output: []const u8, code: ?u8, failed: bool, bytes: u64, ms: u64, archive: ?[]const u8 = null }, reasoning_done: []const u8, steering_count: usize, context_edited, connecting: []const u8, link_state: struct { name: []const u8, seq: u64 }, status: m.ProgramStatus, text: []const u8, reasoning: []const u8, answer: []const u8, cwd: []const u8, tool_ready: []const u8, tool_started: []const u8, tool_finished: []const u8, meter: m.MeterSnapshot, retrying: struct { epoch: m.Epoch, attempt: u8, max_attempts: u8, wait_ms: u32, reason: []const u8 }, retry_enabled: bool, rollback, steering_full };
 pub const Observer = struct { ptr: ?*anyopaque = null, receive: ?*const fn (*anyopaque, Report) anyerror!void = null };
 const Batch = struct { guard: Store.Guard, shell: m.ShellSnapshot, results: std.ArrayList(m.ToolExec) = .empty, meter: m.MeterSnapshot };
@@ -67,8 +67,13 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     conn.session_id = opts.session_id;
     const link = try tr.Session.init(a, io, conn);
     var r: Runtime = .{ .io = io, .gpa = a, .session = session, .link = link, .opts = opts, .base = base, .observer = observer };
-    r.meter = r.session.meta.usage;
+    r.meter = r.configuredMeter();
     return r;
+}
+fn configuredMeter(r: *const Runtime) m.MeterSnapshot {
+    var meter = r.session.meta.usage;
+    if (r.opts.context_window != 0) meter.capacity = r.opts.context_window;
+    return meter;
 }
 pub fn deinit(r: *Runtime) void {
     r.dropSteering();
@@ -136,7 +141,7 @@ fn reconcileTo(r: *Runtime, target: Target, joined: ?Store.Joined) !void {
     try r.session.selectHead(target.branch, target.head, joined);
     r.link.reset();
     r.dropSteering();
-    r.meter = r.session.meta.usage;
+    r.meter = r.configuredMeter();
     try r.report(.{ .cwd = r.session.meta.cwd });
     try r.report(.{ .meter = r.meter });
     try r.report(.{ .steering_count = 0 });
@@ -393,6 +398,7 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
                     }
                     var recorded = v.model;
                     recorded.usage.elapsed_s = @intCast(@divTrunc(@max(0, start.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds()), 1000));
+                    if (recorded.usage.capacity == 0) recorded.usage.capacity = r.opts.context_window;
                     batch.meter.include(recorded.usage);
                     if (recorded.reasoning_summary.len != 0) try r.report(.{ .reasoning_done = recorded.reasoning_summary });
                     try nodes.append(a, .{ .model_turn = recorded });
@@ -713,4 +719,17 @@ test "summary failure settles precisely the prefix of Bash calls actually reaped
         defer resumed.deinit();
         _ = try resumed.session.begin(a);
     }
+}
+
+test "configured context_window populates meter capacity across init and reconcile" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{ .model = "gpt-6.3-astra", .context_window = 922000, .session_id = "cap", .link = .{ .url = "http://fixture.invalid", .key = "" } }, false, .{});
+    defer r.deinit();
+    try t.expectEqual(@as(u64, 922000), r.meter.capacity);
+    try r.reconcileTo(.{ .branch = "main", .head = .root }, null);
+    try t.expectEqual(@as(u64, 922000), r.meter.capacity);
 }

@@ -178,6 +178,11 @@ test "provider options are layered, extra headers validated, skill paths usable 
     try t.expectError(error.ReservedHeader, config.load(a, t.io, tmp.dir, &env, &.{ "--extra-headers", "{\"Host\":\"x\"}" }));
     try t.expectEqualStrings("max", (try config.load(a, t.io, tmp.dir, &env, &.{ "--reasoning-effort", "max" })).settings.reasoning_effort);
     try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{ "--reasoning-effort", "extreme" }));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"context_window\":256000}" });
+    try t.expectEqual(@as(u64, 256000), (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_window);
+    try env.put("HANU_CONTEXT_WINDOW", "512000");
+    try t.expectEqual(@as(u64, 512000), (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_window);
+    try t.expectEqual(@as(u64, 922000), (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-window", "922000" })).settings.context_window);
     const idx = try config.skills.scan(a, t.io, tmp.dir, s.skills_dirs, env.get("HOME").?);
     const lines = try idx.forPrompt(a);
     try t.expectEqual(@as(usize, 1), lines.len);

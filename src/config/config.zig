@@ -39,6 +39,7 @@ const Patch = struct {
     base_url: ?[]const u8 = null,
     api_key_env: ?[]const u8 = null,
     model: ?[]const u8 = null,
+    context_window: ?u64 = null,
     transport: ?Transport = null,
     reasoning_effort: ?[]const u8 = null,
     store: ?bool = null,
@@ -53,6 +54,7 @@ const Settings = struct {
     base_url: []const u8 = "http://127.0.0.1:8317/v1",
     api_key_env: []const u8 = "HANU_API_KEY",
     model: []const u8 = "gpt-5.4",
+    context_window: u64 = 0,
     transport: Transport = .auto,
     reasoning_effort: []const u8 = "medium",
     store: bool = false,
@@ -71,7 +73,7 @@ const Settings = struct {
             error.InvalidEnumTag => return error.InvalidConfig,
             else => return err,
         };
-        inline for (.{ "theme", "base_url", "api_key_env", "model", "transport", "skills_dirs", "reasoning_effort", "store", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
+        inline for (.{ "theme", "base_url", "api_key_env", "model", "context_window", "transport", "skills_dirs", "reasoning_effort", "store", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
             if (@field(patch, k)) |v| {
                 @field(s, k) = v;
             };
@@ -154,6 +156,7 @@ pub fn load(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: [
     s.base_url = env.get("HANU_BASE_URL") orelse s.base_url;
     s.api_key_env = env.get("HANU_API_KEY_ENV") orelse s.api_key_env;
     s.model = env.get("HANU_MODEL") orelse s.model;
+    if (env.get("HANU_CONTEXT_WINDOW")) |v| s.context_window = try std.fmt.parseUnsigned(u64, v, 10);
     if (env.get("HANU_THEME")) |v| s.theme = try Theme.parse(v);
     if (env.get("HANU_TRANSPORT")) |v| s.transport = try parseTransport(v);
     if (env.get("HANU_AUTO_RETRY")) |v| s.retry.enabled = try parseBool(v);
@@ -187,6 +190,8 @@ pub fn load(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: [
             s.base_url = v;
         } else if (mem.eql(u8, arg, "--model")) {
             s.model = v;
+        } else if (mem.eql(u8, arg, "--context-window")) {
+            s.context_window = try std.fmt.parseUnsigned(u64, v, 10);
         } else if (mem.eql(u8, arg, "--api-key-env")) {
             s.api_key_env = v;
         } else if (mem.eql(u8, arg, "--theme")) {
