@@ -51,7 +51,34 @@ test "domain prompt and meter have bounded, shared facts" {
     const p = try m.prompt.build(a, "/tmp", "Linux", "bash", &.{"review: check changes"});
     try t.expect(std.mem.find(u8, p, "$HANU_CONTEXT_FILE") != null);
     try t.expect(std.mem.endsWith(u8, p, "- review: check changes\n"));
-    try t.expect(std.mem.find(u8, try (m.MeterSnapshot{ .cost_microusd = 41000 }).formatForModel(a), "$0.041000") != null);
+    const known: m.MeterSnapshot = .{ .capacity = 123, .cost_microusd = 41000 };
+    try t.expectEqualStrings("ok\n[meter ctx=0/123 in=0 cached=0 out=0 cost=$0.041000 turn=0 elapsed=0s result=exit:0]", try known.formatForModel(a, .{ .call_id = "x", .head_tail_output = "ok", .exit_code = 0 }));
+}
+test "same output distinguishes all Bash terminal states in the new meter" {
+    const meter: m.MeterSnapshot = .{};
+    for ([_]?u8{ 0, 7, 137, 143, null }, [_]bool{ false, false, true, true, false }, [_]bool{ false, false, false, true, false }, [_][]const u8{ "exit:0", "exit:7", "timeout", "cancelled", "no_exit_code" }) |code, timeout, cancel, status| {
+        const output = try meter.formatForModel(t.allocator, .{ .call_id = "x", .head_tail_output = "same", .exit_code = code, .timed_out = timeout, .cancelled = cancel });
+        defer t.allocator.free(output);
+        var buf: [128]u8 = undefined;
+        try t.expectEqualStrings(try std.fmt.bufPrint(&buf, "same\n[meter ctx=0/? in=0 cached=0 out=0 cost=? turn=0 elapsed=0s result={s}]", .{status}), output);
+    }
+}
+test "pre-Wave-A history retains byte-identical context hash" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const old = "same\n[meter ctx=0/0 in=0 cached=0 out=0 cost=$0.000000 turn=0 elapsed=0s]";
+    const nodes = [_]m.EventNode{
+        .{ .id = .root, .parent_id = null, .kind = .{ .session_init = .{ .initial_shell = .{ .cwd = "/" }, .model = "m", .base_env_hash = h, .prompt_hash = h } } },
+        .{ .id = @fromBackingInt(1), .parent_id = .root, .kind = .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "x", .args = .{ .command = "false" } }} } } },
+        .{ .id = @fromBackingInt(2), .parent_id = @fromBackingInt(1), .kind = .{ .tool_exec = .{ .call_id = "x", .head_tail_output = old, .exit_code = 1 } } },
+    };
+    const snap = try c.materialize(ar.allocator(), .{ .nodes = &nodes }, nodes[2].id, &.{});
+    const golden =
+        \\{"kind":"assistant","text":"","tool_calls":[{"call_id":"x","name":"bash","args":{"command":"false","timeout_s":120}}]}
+        \\{"kind":"tool_output","call_id":"x","output":"same\n[meter ctx=0/0 in=0 cached=0 out=0 cost=$0.000000 turn=0 elapsed=0s]"}
+        \\
+    ;
+    try t.expectEqualStrings(golden, snap.bytes);
 }
 test "fuzz closed JSONL and arbitrary bytes" {
     try t.fuzz({}, fuzz, .{});

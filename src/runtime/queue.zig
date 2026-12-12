@@ -102,7 +102,7 @@ pub fn output(q: *Q, io: Io, a: std.mem.Allocator, key: Key, id: []const u8, par
     defer e.release(a);
     const last = parts[1][parts[1].len - @min(parts[1].len, 4096) ..];
     const first = parts[0][parts[0].len - @min(parts[0].len, 4096 - last.len) ..];
-    var tail = @import("hanu_exec").Sink.text(g, &.{ first, last }, 0) catch return;
+    var tail = @import("hanu_exec").Sink.text(g, &.{ first, last }) catch return;
     while (tail.len > 4096) tail = tail[(std.unicode.utf8ByteSequenceLength(tail[0]) catch unreachable)..];
     e.data = .{ .output = .{ .id = g.dupe(u8, id) catch return, .text = tail, .total = total } };
     q.items[q.len] = e;

@@ -72,8 +72,8 @@ def binary():
         with Lab('binary-'+mode,reply,mode=mode) as lab:
             log=lab.cli('-p','binary','--json-events');sd=locate(log[0]['session']);previews=[e['tool_preview']['text'] for e in log if e.get('tool_preview',{}).get('total')==len(raw)]
             assert previews and all(isinstance(s,str) and '\ufffd' in s and len(s.encode())<=4096 for s in previews)
-            text=outputs(lab.wires[1][1])[0]['output'];expected=raw[:4096].decode(errors='replace')+raw[-12288:].decode(errors='replace');assert isinstance(text,str) and text.startswith(expected+'\n[meter ')
-            archived=list((sd/'artifacts').glob('*.log'));assert len(archived)==1 and archived[0].read_bytes()==raw
+            text=outputs(lab.wires[1][1])[0]['output'];expected=raw[:4096].decode(errors='replace')+'\n[... 47616 bytes omitted ...]\n'+raw[-12288:].decode(errors='replace');assert isinstance(text,str) and text.startswith(expected+'\n[meter ')
+            archived=list((sd/'artifacts').glob('*.log'));assert len(archived)==1 and hashlib.sha256(archived[0].read_bytes()).digest()==hashlib.sha256(raw).digest()
             print(mode,'output type=string; exact split replacements, preview bytes',len(previews[-1].encode()),'raw SHA256',hashlib.sha256(raw).hexdigest(),flush=True)
 
 

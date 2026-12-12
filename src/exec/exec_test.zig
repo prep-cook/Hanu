@@ -38,6 +38,7 @@ test "spill prefix SHA-256: first threshold, crossing chunk and rest exactly onc
     var s: Sink = .{};
     feed(&s, &w.interface, input[0..16384]);
     try t.expect(!s.spilled);
+    try t.expectEqualSlices(u8, input[0..16384], try s.headTail(g));
     feed(&s, &w.interface, input[16384..25001]);
     feed(&s, &w.interface, input[25001..]);
     s.finish(&w.interface);
@@ -48,7 +49,9 @@ test "spill prefix SHA-256: first threshold, crossing chunk and rest exactly onc
     try t.expectEqual(@as(usize, 48 * 1024), Sink.payload_capacity);
     const model = try s.headTail(g);
     try t.expectEqualSlices(u8, input[0..4096], model[0..4096]);
-    try t.expectEqualSlices(u8, input[input.len - 12288 ..], model[4096..]);
+    const seam = "\n[... 75617 bytes omitted ...]\n";
+    try t.expectEqualStrings(seam, model[4096..][0..seam.len]);
+    try t.expectEqualSlices(u8, input[input.len - 12288 ..], model[4096 + seam.len ..]);
     const p = s.previewParts();
     const preview = try mem.concat(g, u8, &p);
     try t.expectEqualSlices(u8, input[input.len - 32768 ..], preview);
@@ -64,6 +67,9 @@ test "line threshold with unterminated last line; write failure still drains" {
     s.finish(&writer);
     try t.expect(s.spilled and !s.incomplete);
     try t.expectEqualStrings(&lines, writer.buffered()[0..200]);
+    const shown = try s.headTail(t.allocator);
+    defer t.allocator.free(shown);
+    try t.expectEqualStrings(writer.buffered(), shown);
     const f = try Io.Dir.openFileAbsolute(t.io, "/dev/full", .{ .mode = .write_only });
     defer f.close(t.io);
     var fw = f.writerStreaming(t.io, &.{});

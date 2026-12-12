@@ -334,3 +334,20 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
     try s.selectHead("main", .root, null);
     _ = try s.commit(try s.begin(a), &turn, 4);
 }
+
+test "crash before any joined receipt does not settle a durable intent" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, init());
+        defer s.close();
+        try s.markIntent(try s.begin(a), "unjoined");
+    }
+    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash);
+    defer s.close();
+    try t.expectError(error.EffectsUnknown, s.begin(a));
+    try t.expectEqualStrings("unjoined", s.meta.intents[0]);
+}

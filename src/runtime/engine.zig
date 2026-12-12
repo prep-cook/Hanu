@@ -241,6 +241,13 @@ fn wait(r: *Runtime, a: A, batch: *Batch, key: Mail.Key, k: Mail.Kind, f: *Io.Fu
 }
 fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, phase: enum { parameters, completed }, calls: []const m.Call) anyerror!void {
     if (phase != .completed) return;
+    r.executeCalls(a, b, key, calls) catch |err| {
+        if (b.results.items.len != 0 and b.results.items.len == r.session.meta.intents.len) try r.session.selectHead(r.session.meta.branch, b.guard.pre_head, .{ .guard = b.guard, .results = b.results.items });
+        return err;
+    };
+}
+fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key, calls: []const m.Call) !void {
+    try b.results.ensureUnusedCapacity(a, calls.len);
     for (calls) |call| try r.session.checkIntent(b.guard, call.call_id); // preflight the entire set before the first spawn
     for (calls) |call| {
         if (r.target != null) break; // never claim an unlaunched call as a joined result
@@ -263,20 +270,26 @@ fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, phase: enum { parameter
             return err;
         };
         job.authorized.set(r.io);
-        _ = try r.wait(a, b, key, .exec, &f);
+        // wait joins the worker even on observer error. Preserve any concrete receipt first.
+        var wait_error: ?anyerror = null;
+        _ = r.wait(a, b, key, .exec, &f) catch |err| blk: {
+            wait_error = err;
+            break :blk null;
+        };
         var result = job.out catch |err| switch (err) {
             error.FileNotFound, error.NotDir, error.InvalidCommand, error.NoExecutable, error.PermissionDenied, error.AccessDenied, error.Canceled => m.ToolExec{ .call_id = call.call_id, .command = call.args.command, .cancelled = err == error.Canceled, .head_tail_output = @errorName(err) },
             else => return err,
         };
-        if (result.spill_path == null) try r.session.dir.deleteFile(r.io, artifact);
         if (r.target != null) {
             result.cancelled = true;
             result.next_shell = null;
         }
+        b.results.appendAssumeCapacity(result);
+        if (result.spill_path == null) try r.session.dir.deleteFile(r.io, artifact);
+        if (wait_error) |err| return err;
         if (result.next_shell) |shell| b.shell = shell;
         if (key.epoch == r.epoch) try r.report(.{ .tool_summary = .{ .id = call.call_id, .output = result.head_tail_output, .code = result.exit_code, .failed = result.cancelled or result.timed_out or result.exit_code != 0, .bytes = result.total_bytes, .ms = result.duration_ms, .archive = result.spill_path } });
-        result.head_tail_output = try a.print("{s}\n{s}", .{ result.head_tail_output, try b.meter.formatForModel(a) });
-        try b.results.append(a, result);
+        b.results.items[b.results.items.len - 1].head_tail_output = try b.meter.formatForModel(a, result);
         if (key.epoch == r.epoch) try r.report(.{ .tool_finished = call.call_id });
     }
 }
@@ -383,10 +396,7 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
                     batch.meter.include(recorded.usage);
                     if (recorded.reasoning_summary.len != 0) try r.report(.{ .reasoning_done = recorded.reasoning_summary });
                     try nodes.append(a, .{ .model_turn = recorded });
-                    r.dispatch(a, &batch, key, .completed, v.model.tool_calls) catch |err| {
-                        if (batch.results.items.len != 0 and batch.results.items.len == r.session.meta.intents.len) try r.session.selectHead(r.session.meta.branch, g.pre_head, .{ .guard = g, .results = batch.results.items });
-                        return err;
-                    };
+                    try r.dispatch(a, &batch, key, .completed, v.model.tool_calls);
                     // One terminal decision owns the request and the joined results. Either
                     // select the requested boundary with proof of reap, OR publish this turn.
                     const navigation = r.takeTarget();
@@ -662,4 +672,45 @@ test "scheduler refuses the real exec job before an intent can become durable" {
     defer resumed.deinit();
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "ran", .{}));
     _ = try resumed.session.begin(a);
+}
+
+test "summary failure settles precisely the prefix of Bash calls actually reaped" {
+    const t = std.testing;
+    const Fail = struct {
+        remaining: usize,
+        fn receive(ptr: *anyopaque, e: Report) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (e == .tool_summary) {
+                self.remaining -= 1;
+                if (self.remaining == 0) return error.SummaryFailed;
+            }
+        }
+    };
+    for ([_]usize{ 1, 2 }) |fail_at| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var base = std.process.Environ.Map.init(a);
+        try base.put("PATH", t.environ.getPosix("PATH").?);
+        const opts: Options = .{ .model = "local", .session_id = "only", .link = .{ .url = "http://fixture.invalid", .key = "" } };
+        const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+        {
+            var fail: Fail = .{ .remaining = fail_at };
+            var r = try init(t.allocator, t.io, tmp.dir, &base, cwd, opts, false, .{ .ptr = &fail, .receive = Fail.receive });
+            defer r.deinit();
+            const g = try r.session.begin(a);
+            var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell, .meter = .{} };
+            const calls = [_]m.Call{ .{ .call_id = "one", .args = .{ .command = "printf 1 >> ran" } }, .{ .call_id = "two", .args = .{ .command = "printf 2 >> ran" } }, .{ .call_id = "three", .args = .{ .command = "printf 3 >> ran" } } };
+            try t.expectError(error.SummaryFailed, r.dispatch(a, &batch, .{ .epoch = r.epoch, .attempt = 1 }, .completed, &calls));
+            try t.expectEqual(fail_at, batch.results.items.len);
+            try t.expectEqualStrings("123"[0..fail_at], try tmp.dir.readFileAlloc(t.io, "ran", a, .limited(32)));
+            try t.expectEqual(g.pre_head, r.session.meta.head);
+            try t.expectEqual(0, r.session.meta.intents.len);
+        }
+        var resumed = try init(t.allocator, t.io, tmp.dir, &base, cwd, opts, true, .{});
+        defer resumed.deinit();
+        _ = try resumed.session.begin(a);
+    }
 }

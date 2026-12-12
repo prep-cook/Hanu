@@ -52,8 +52,15 @@ pub const MeterSnapshot = struct {
         m.cost_microusd +|= turn_usage.cost_microusd;
         m.elapsed_s = turn_usage.elapsed_s;
     }
-    pub fn formatForModel(m: MeterSnapshot, a: std.mem.Allocator) ![]const u8 {
-        return a.print("[meter ctx={d}/{d} in={d} cached={d} out={d} cost=${d}.{d:0>6} turn={d} elapsed={d}s]", .{ m.context, m.capacity, m.input, m.cached, m.output, m.cost_microusd / 1_000_000, m.cost_microusd % 1_000_000, m.turn, m.elapsed_s });
+    /// Seal a newly observed result; historical tool output is replayed verbatim.
+    pub fn formatForModel(m: MeterSnapshot, a: std.mem.Allocator, tool: ToolExec) ![]const u8 {
+        var capacity_buf: [20]u8 = undefined;
+        var cost_buf: [24]u8 = undefined;
+        var exit_buf: [8]u8 = undefined;
+        const capacity = if (m.capacity == 0) "?" else try std.fmt.bufPrint(&capacity_buf, "{d}", .{m.capacity});
+        const cost = if (m.cost_microusd == 0) "?" else try std.fmt.bufPrint(&cost_buf, "${d}.{d:0>6}", .{ m.cost_microusd / 1_000_000, m.cost_microusd % 1_000_000 });
+        const result = if (tool.cancelled) "cancelled" else if (tool.timed_out) "timeout" else if (tool.exit_code) |code| try std.fmt.bufPrint(&exit_buf, "exit:{d}", .{code}) else "no_exit_code";
+        return a.print("{s}\n[meter ctx={d}/{s} in={d} cached={d} out={d} cost={s} turn={d} elapsed={d}s result={s}]", .{ tool.head_tail_output, m.context, capacity, m.input, m.cached, m.output, cost, m.turn, m.elapsed_s, result });
     }
 };
 pub const CommandSpec = struct { command: []const u8, timeout_s: u32 = 120, cwd: ?[]const u8 = null };

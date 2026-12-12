@@ -38,7 +38,8 @@ pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
     var items: std.ArrayList(std.json.Value) = .empty;
     if (previous != null) for (in.history) |row| if (row.kind != .tool_output) return error.InvalidContinuation;
     for (in.history) |row| switch (row.kind) {
-        .user, .note => try items.append(a, try value(a, .{ .role = "user", .content = row.text orelse return error.InvalidRow })),
+        .note => try items.append(a, try value(a, .{ .role = "assistant", .content = try a.print("[context note]\n{s}", .{row.text orelse return error.InvalidRow}) })),
+        .user => try items.append(a, try value(a, .{ .role = "user", .content = row.text orelse return error.InvalidRow })),
         .assistant => {
             for (row.refs()) |ref| try items.append(a, try hydrate(a, ref, in.blobs));
             if (row.text) |text| if (text.len > 0) {

@@ -70,15 +70,17 @@ pub fn finish(s: *Sink, w: *Writer) void {
     };
 }
 /// Join physically wrapped spans before decoding, but never synthesize a codepoint across omitted bytes.
-pub fn text(a: std.mem.Allocator, parts: []const []const u8, gap: usize) ![]const u8 {
+pub fn text(a: std.mem.Allocator, parts: []const []const u8) ![]const u8 {
     const raw = try std.mem.concat(a, u8, parts);
-    if (std.unicode.utf8ValidateSlice(raw[0..gap]) and std.unicode.utf8ValidateSlice(raw[gap..])) return raw;
+    if (std.unicode.utf8ValidateSlice(raw)) return raw;
     defer a.free(raw);
-    return a.print("{f}{f}", .{ std.unicode.fmtUtf8(raw[0..gap]), std.unicode.fmtUtf8(raw[gap..]) });
+    return a.print("{f}", .{std.unicode.fmtUtf8(raw)});
 }
 pub fn headTail(s: *const Sink, a: std.mem.Allocator) ![]const u8 {
     const p = s.tail.parts();
-    return text(a, &.{ s.head[0..s.head_len], p[0], p[1] }, if (s.total > head_cap + tail_cap) s.head_len else 0);
+    var buf: [48]u8 = undefined;
+    const seam = if (s.total > head_cap + tail_cap) try std.fmt.bufPrint(&buf, "\n[... {d} bytes omitted ...]\n", .{s.total - head_cap - tail_cap}) else "";
+    return text(a, &.{ s.head[0..s.head_len], seam, p[0], p[1] });
 }
 pub fn previewParts(s: *const Sink) [2][]const u8 {
     return s.preview.parts();

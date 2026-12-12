@@ -111,6 +111,8 @@ graph TB
 {"kind":"note","text":"已核对编解码器；保留此摘要。"}
 ```
 
+全量重放把 `note` 编为带 `[context note]` 前缀的 assistant 消息，不冒充用户输入。
+
 1. `response.completed` 才派发 Bash；参数就绪事件只作预览。调用按序执行，启动前持久化 intent。
 2. 全部结果返回后，L0 校验草稿：行类型合法、调用 ID 唯一、输出逐项按序匹配、轮次闭合。assistant 行的 `opaque_ref`（单个）和 `opaque_refs`（多个）互斥；每个引用必须是祖先已授权 blob 的**完整 SHA-256（64 个十六进制字符）**。
 3. 在改动内存节点或追加日志**之前**，检查含本轮消息、模型和工具结果的最终投影。合法编辑作为同一批的首个 `context_edit`；发布后断开旧前缀。草稿不合法或追加后超 `8 MiB`，将已读草稿存入 `working/context.jsonl.rejected`，恢复原基线，尝试在其上提交本轮；能放得下时把诊断附于最后一个工具结果。若原基线也放不下，保留旧 head，只结清能逐项核对的已返回结果；真实崩溃留下的未决 intent 仍是 `EffectsUnknown`。
@@ -119,7 +121,7 @@ graph TB
 ### 2.3 FreeHand 极简 Prompt 与双向 Meter
 
 - **System Prompt（~200 词，`model/prompt.zig`）**：仅陈述 `cwd`/`os`/`shell`、唯一工具 `bash(command, timeout_s?, cwd?)`、`$HANU_CONTEXT_FILE` 的 JSONL 格式与原子写/配对规则、`[meter ...]` 读法，以及（如有）L3 扫描传入的紧凑 Skills 单行索引（每条 `<= 160` 字符、上限 `64` 条）。
-- **同一份 `MeterSnapshot`**：工具输出末尾是 `[meter ctx=…/… in=… cached=… out=… cost=$… turn=… elapsed=…s]`；TUI Footer 显示当前状态、模型、链路/段号、上下文、缓存命中、轮数、耗时和 Steering 数量。未取得的容量在 Footer 显示 `?`；没有费用来源时模型侧的零值不是实际账单。
+- **同一份 `MeterSnapshot`**：新工具结果附带 `[meter ctx=…/… in=… cached=… out=… cost=… turn=… elapsed=…s result=…]`，终态依次取 `cancelled`、`timeout`、`exit:<code>`、`no_exit_code`；历史结果原样重放；TUI Footer 显示当前状态、模型、链路/段号、上下文、缓存命中、轮数、耗时和 Steering 数量。未知容量两端均显示 `?`；没有费用数据时显示 `cost=?`，已测得的零缓存仍显示 `cached=0`。
 
 ---
 
@@ -169,7 +171,7 @@ graph TB
   2. 每次执行：在 `spawn` 时通过 OS 原生 `chdir(effective_cwd)` 与 `execve(base_env + snapshot.env_delta + HANU_*)` 注入环境（**零 shell 转义注入、零 `/etc/profile` 重置 `PATH`**），运行非登录 `bash -c <wrapper>`，子进程 `setpgid(0, 0)`，`stdin = /dev/null`。
   3. 退出捕获：wrapper 在正常尾声（+ 防重入 `EXIT` trap 兜底提前 `exit`/`set -e`）把 `pwd` 与 `env -0` 写入宿主私有临时状态文件，绝不碰 `stdout`/`stderr` 与 `$?`。
   4. 事务提交：过滤瞬态变量（如 `PWD`、`SHLVL`、`HANU_*`、`HC_*`、`REX_*`）算出紧凑 `env_delta`（上限 `64 KiB` / `512` 条）；仅在进程正常退出、状态捕获有效且未取消/超时时接受候选快照（退出码不必为 0），超时或 `Esc` 强杀（`SIGTERM(-pgid) -> 2s -> SIGKILL(-pgid) -> waitpid`）时保留原快照；显式 `cwd` 覆盖仅对该调用有效。
-- **输出的两个契约**：stdout/stderr 按观测排空顺序进入同一收集器。超过 `16 KiB` 或 `200` 行时，先补写此前字节，再将后续原始字节流写到 `artifacts/<epoch>-<sha256(call_id)>.log`，不把模型提供的 ID 当作路径。归档是 best-effort：写入失败仍继续排空，`log_incomplete` 表示可能不完整；成功归档逐字节保真。模型头尾文本和送往 UI 的预览才作 UTF-8 替换（包括截在字符中间的边界），所以线上 `function_call_output.output` 是字符串。
+- **输出的两个契约**：stdout/stderr 按观测排空顺序进入同一收集器。超过 `16 KiB` 或 `200` 行时，先补写此前字节，再将后续原始字节流写到 `artifacts/<epoch>-<sha256(call_id)>.log`，不把模型提供的 ID 当作路径。归档是 best-effort：写入失败仍继续排空，`log_incomplete` 表示可能不完整；成功归档逐字节保真。仅在头尾之间实际省略字节时，展示文本插入标明省略字节数的分隔行。模型头尾文本和送往 UI 的预览才作 UTF-8 替换（包括截在字符中间的边界），所以线上 `function_call_output.output` 是字符串。
 
 ---
 

@@ -104,3 +104,19 @@ fn fuzz(_: void, smith: *t.Smith) !void {
     const event = try std.json.Stringify.valueAlloc(a, .{ .type = "response.output_text.delta", .delta = v }, .{});
     _ = stream.feed(event) catch {};
 }
+
+test "full replay distinguishes context notes from user and steering input" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const in: c.Input = .{ .model = "m", .history = &.{ .{ .kind = .note, .text = "summary" }, .{ .kind = .user, .text = "request" } }, .messages = &.{"steer"} };
+    for ([_]c.Wire{ .ws, .sse }) |wire| {
+        const body = try std.json.parseFromSliceLeaky(std.json.Value, a, try c.encode(a, wire, in, null), .{});
+        const items = body.object.get("input").?.array.items;
+        try t.expectEqual(3, items.len);
+        for (items, [_][]const u8{ "assistant", "user", "user" }, [_][]const u8{ "[context note]\nsummary", "request", "steer" }) |item, role, content| {
+            try t.expectEqualStrings(role, item.object.get("role").?.string);
+            try t.expectEqualStrings(content, item.object.get("content").?.string);
+        }
+    }
+}
