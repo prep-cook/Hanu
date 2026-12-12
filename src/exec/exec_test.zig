@@ -228,6 +228,10 @@ test "spawn unblocks SIGINT in Bash and restores a blocked caller on success and
     var old: posix.sigset_t = undefined;
     posix.sigprocmask(posix.SIG.BLOCK, &mask, &old);
     defer posix.sigprocmask(posix.SIG.SETMASK, &old, null);
+    // Bash cannot trap INT if it was ignored on entry, even when unblocked.
+    var previous: posix.Sigaction = undefined;
+    posix.sigaction(.INT, &.{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, &previous);
+    defer posix.sigaction(.INT, &previous, null);
     const r = try bash.run(a, t.io, &env, shell, .{ .command = "trap 'printf unblocked; exit 0' INT; kill -s INT \"$$\"; exit 1" }, opts);
     try t.expectEqualStrings("unblocked", r.head_tail_output);
     try t.expectEqual(@as(?u8, 0), r.exit_code);
