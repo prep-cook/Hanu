@@ -1235,6 +1235,8 @@ fn footer(s: *View, a: A, w: v.Window, tick: i64) !void {
         if (b.capacity == 0) "?" else try tokens(a, b.capacity),
     });
     const totals = if (b.usage.turn == 0) "" else try a.print("Σ {s}/{s} · ", .{ try tokens(a, b.usage.input), try tokens(a, b.usage.output) });
+    var cached: [20]u8 = undefined;
+    const hit = if (b.last_stale or b.last_cached == null) "" else try a.print("hit {s} · ", .{m.feedback.lastCached(&cached, b)});
     const bar_len = 8;
     const pct = b.inputPercent();
     const percent = if (pct) |p| try a.print(" ~{d}%  ", .{p}) else "";
@@ -1255,9 +1257,11 @@ fn footer(s: *View, a: A, w: v.Window, tick: i64) !void {
         break;
     }
     const avail = right - left;
-    const size = if (avail >= full) full else if (avail >= detail) detail else if (avail >= compact) compact else if (avail >= minimum) minimum else theme.width(turn);
+    const wide = full + theme.width(hit);
+    const size = if (avail >= wide) wide else if (avail >= full) full else if (avail >= detail) detail else if (avail >= compact) compact else if (avail >= minimum) minimum else theme.width(turn);
     var x = std.math.clamp((w.width - size) / 2, left, right - size);
     if (avail >= minimum) x = pal.write(w, y, x, file, .{ .fg = if (hot) pal.warning else pal.subtle });
+    if (avail >= wide) x = pal.write(w, y, x, hit, quiet);
     if (avail >= full) {
         if (pct) |p| {
             const fill = (@as(u16, p) * bar_len + 50) / 100;
@@ -1860,8 +1864,11 @@ test "restored Bash strips one meter line, retaining output and context rejectio
     var s: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     const output = "before\n[meter printed by Bash]\nafter\n[meter reading]";
     const receipt = "\n[meter ctx=1/? result=exit:0]";
-    const diagnostic = "\n[context edit rejected: InvalidJson]";
-    try s.restoreNode(a, .{ .tool_exec = .{ .call_id = "x", .exit_code = 0, .head_tail_output = output ++ receipt ++ diagnostic } });
+    const old = "\n[meter last_in=10/? file=0/8388608 total_in=10 cached=4 total_out=3 cost=? turn=1 elapsed=0s result=exit:0]";
+    try t.expectEqualStrings(output, try withoutMeter(a, output ++ old));
+    const diagnostic = "\n[context edit rejected: UnclosedCalls at line 10; assistant@9 expects tool_output #1]";
+    const fresh = try m.feedback.formatForModel(a, .{}, .{ .call_id = "x", .head_tail_output = output, .exit_code = 0 }, "/a\"\n]");
+    try s.restoreNode(a, .{ .tool_exec = .{ .call_id = "x", .exit_code = 0, .head_tail_output = try mem.concat(a, u8, &.{ fresh, diagnostic }) } });
     try t.expectEqualStrings(output ++ diagnostic, s.visibleBlock(.bash).?.doc.text.items);
     try s.copyCommand("bash");
     try t.expectEqualStrings(try proto.clipboard(a, output ++ diagnostic), s.pending.items);
@@ -2075,7 +2082,7 @@ test "footer keeps last input, totals and shortcuts distinct through width chang
         try ui.render(a, screen, &editor);
         const line = try rowText(a, screen, 7);
         try t.expect(mem.find(u8, line, expected) != null);
-        for ([_][]const u8{ "%", "━", "─", "cache", "Σ" }) |bad| try t.expect(mem.find(u8, line, bad) == null);
+        for ([_][]const u8{ "%", "━", "─", "cache", "Σ", "hit" }) |bad| try t.expect(mem.find(u8, line, bad) == null);
     }
     const b: m.Budget = .{ .capacity = 922000, .last_in = 150200, .last_cached = 75000, .last_out = 50, .usage = .{ .context = 150250, .input = 420000, .output = 18400, .cached = 400000, .turn = 12 } };
     try ui.update(.{ .budget = b });
@@ -2096,6 +2103,8 @@ test "footer keeps last input, totals and shortcuts distinct through width chang
         if (tier >= 3) try t.expect(mem.find(u8, line, "Σ 420.0k/18.4k · turn 12") != null);
         try t.expectEqual(tier == 4, mem.find(u8, line, "━─────── ~16%") != null);
         if (cols >= 100) try t.expectEqual(4, tier);
+        if (cols <= 64) try t.expect(mem.find(u8, line, "hit") == null);
+        if (cols == 120 or mem.find(u8, line, "hit") != null) try t.expect(mem.find(u8, line, "hit 75000 · ") != null);
         if (cols >= 110) try t.expect(mem.endsWith(u8, line, "^O bash · ^P log · ^T think"));
     }
     for (tiers) |seen| try t.expect(seen);
@@ -2124,6 +2133,7 @@ test "footer replaces stale share with file size and warns from exactly six MiB"
             try ui.render(a, w, &.{});
             const line = try rowText(a, w, 7);
             try t.expectEqual(!stale, mem.find(u8, line, "~43%  43/100") != null);
+            try t.expectEqual(!stale, mem.find(u8, line, "hit 0* · ") != null);
             try t.expectEqual(stale, mem.find(u8, line, "edited · file ") != null);
             try t.expect(mem.find(u8, line, "Σ 43/6 · turn 1") != null);
             if (stale) {

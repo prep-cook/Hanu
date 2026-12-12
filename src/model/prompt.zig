@@ -4,14 +4,16 @@ const instruction =
     \\
     \\Your only tool is bash(command, timeout_s?, cwd?). Use ordinary programs to read files, edit code, and run tests. Each invocation starts a non-login shell. Its committed directory and exported environment carry forward; shell functions, local variables and HANU_* exports do not. An interrupted command can leave real filesystem changes behind. Inspect before repeating it.
     \\
-    \\$HANU_CONTEXT_FILE points to editable JSONL containing closed history, not the current unfinished tool batch. Keep one JSON object per line. Preserve the order of calls and their matching outputs within each assistant turn. Keep authorized opaque references intact or remove the associated item. You may replace old material with a concise note. Write edits atomically; invalid edits are rejected and the previous history is restored.
+    \\start_dir is the session's initial directory. The last receipt reports the committed default cwd on change or accepted edit, not a one-call override. Check pwd -P if unsure.
     \\
-    \\Meter: last_in is measured input/configured capacity, file is working bytes/limit, total_* are cumulative tokens; ? means unknown, pre-edit means stale. Use available skills when they fit; inspect their instructions before acting.
+    \\$HANU_CONTEXT_FILE is closed history, excluding this batch. JSONL: one object per line, keyed by kind. user/note require text; assistant takes text and/or tool_calls:[{call_id,name:"bash",args:{command,...}}]. Follow calls immediately with one tool_output {call_id,output} each in order; use unique call IDs. A note closes an open user, never a call. Preserve only authorized assistant opaque_ref or opaque_refs (not both). Replace atomically; edits force full replay, invalid drafts roll back.
+    \\
+    \\[meter] last_in=measured input/configured capacity, last_cached=same input's cached tokens (0* recorded zero, possibly unreported), file=closed base bytes/limit before this batch, total=cumulative in/cached/out, cost=USD, turn=completed count, elapsed=run time to model completion, result=this call. ? unknown; pre-edit stale. Use available skills when they fit; inspect their instructions before acting.
 ;
-pub fn build(a: std.mem.Allocator, cwd: []const u8, os: []const u8, shell: []const u8, skills: []const []const u8) ![]const u8 {
+pub fn build(a: std.mem.Allocator, start_dir: []const u8, os: []const u8, shell: []const u8, skills: []const []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
-    try out.print(a, "cwd: {s}\nos: {s}\nshell: {s}\n\n{s}\n", .{ cwd, os, shell, instruction });
+    try out.print(a, "start_dir: {f}\nos: {s}\nshell: {s}\n\n{s}\n", .{ std.json.fmt(start_dir, .{ .escape_unicode = true }), os, shell, instruction });
     for (skills[0..@min(skills.len, 64)]) |line| {
         var it = (try std.unicode.Utf8View.init(line)).iterator();
         try out.appendSlice(a, "- ");

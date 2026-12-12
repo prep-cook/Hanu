@@ -317,9 +317,9 @@ test "an edit stales only its own measurement across dispatch, commit, resume, r
     const nodes = r.session.tree().nodes;
     try t.expectEqualDeep(edits.items[0], try r.session.editSummary(nodes[4].id));
     const old_receipt = nodes[6].kind.tool_exec.head_tail_output;
-    try t.expect(std.mem.startsWith(u8, old_receipt, try a.print("\n[meter last_in=(pre-edit)/? file={d}/8388608 ", .{draft.len})));
+    try t.expect(std.mem.startsWith(u8, old_receipt, try a.print("\n[meter last_in=(pre-edit)/? last_cached=? file={d}/8388608 ", .{draft.len})));
     const receipt = nodes[8].kind.tool_exec.head_tail_output;
-    try t.expect(std.mem.startsWith(u8, receipt, try a.print("\n[meter last_in=31/? file={d}/8388608 total_in=33 cached=7 total_out=8 cost=? turn=3 ", .{stale.file.bytes})));
+    try t.expect(std.mem.startsWith(u8, receipt, try a.print("\n[meter last_in=31/? last_cached=7 file={d}/8388608 total=33/7/8 cost=? turn=3 ", .{stale.file.bytes})));
     try r.post(.{ .rewind = nodes[6].id });
     try r.drainCommands();
     try t.expectEqualDeep(stale, r.budget);

@@ -439,21 +439,26 @@ fn readEdit(s: *Session, a: A, g: Guard) !fs.Read {
 /// Seal results against the closed baseline that will actually be published.
 /// Only here do we know whether an edit was accepted. Always start from raw
 /// receipts, including when a too-large edit falls back to the original file.
-fn seal(a: A, base: *const c.WorkingSnapshot, edited: ?c.FileStats, turn: []const m.NodeKind, nodes: []m.EventNode) !void {
+fn seal(a: A, base: *const c.WorkingSnapshot, edited: ?c.FileStats, turn: []const m.NodeKind, nodes: []m.EventNode, last_tool: ?usize) !void {
+    var shell = base.shell;
     var view = base.budget;
     const last_edit = if (edited != null) view.usage.turn else base.last_edit_turn;
-    for (turn, nodes) |kind, *node| {
+    for (turn, nodes, 0..) |kind, *node, i| {
         node.kind = kind;
         switch (kind) {
             .model_turn => |v| if (v.status == .completed) {
                 view = view.measured(v.usage).configured(v.usage.capacity).projected(edited orelse view.file, last_edit);
             },
-            .tool_exec => |tool| node.kind.tool_exec.head_tail_output = try m.feedback.formatForModel(a, view, tool),
+            .tool_exec => |tool| {
+                shell = try c.afterTool(shell, tool);
+                const report = i == last_tool and (edited != null or !mem.eql(u8, shell.cwd, base.shell.cwd));
+                node.kind.tool_exec.head_tail_output = try m.feedback.formatForModel(a, view, tool, if (report) shell.cwd else null);
+            },
             else => {},
         }
     }
 }
-pub const Commit = struct { head: m.NodeId, diagnostic: ?[]const u8, budget: m.Budget, edit: ?m.EditSummary };
+pub const Commit = struct { head: m.NodeId, diagnostic: ?c.Rejection, budget: m.Budget, edit: ?m.EditSummary };
 pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Commit {
     try s.check(g);
     if (turn.len == 0) return error.EmptyBatch;
@@ -461,48 +466,50 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     defer ar.deinit();
     const a = ar.allocator();
     var executed: usize = 0;
-    for (turn) |k| switch (k) {
+    var last_tool: ?usize = null;
+    for (turn, 0..) |k, i| switch (k) {
         .context_edit, .session_init => return error.InvalidBatch,
         .tool_exec => |tool| {
             if (executed >= s.meta.intents.len or !mem.eql(u8, s.meta.intents[executed], tool.call_id)) return error.MissingIntent;
             executed += 1;
+            last_tool = i;
         },
         else => {},
     };
     if (executed != s.meta.intents.len) return error.MissingResult;
     const storage = try a.alloc(m.EventNode, turn.len + 1);
     var edited: ?c.FileStats = null;
-    var diagnosis: ?[]const u8 = null;
+    var diagnosis: ?c.Rejection = null;
     const edit = s.readEdit(a, g) catch |err| switch (err) {
         error.FileNotFound, error.NotRegular, error.NotLink, error.InvalidDraftLink, error.FileChanged => r: {
-            diagnosis = @errorName(err);
+            diagnosis = .{ .err = err, .at = .read };
             break :r fs.Read{ .bytes = "", .oversize = false };
         },
         else => return err,
     };
-    if (edit.oversize) diagnosis = "ContextTooLarge";
+    if (edit.oversize) diagnosis = .{ .err = error.ContextTooLarge, .at = .draft };
     if (diagnosis == null and !m.BlobHash.of(edit.bytes).eql(g.pre_hash)) {
-        if (c.validateForTurn(a, edit.bytes, g.snapshot.allowed, s.meta.intents)) |file| {
+        var pos: c.Position = undefined;
+        if (c.validateForTurn(a, edit.bytes, g.snapshot.allowed, s.meta.intents, &pos)) |file| {
             edited = file;
             storage[0].kind = .{ .context_edit = .{ .prev_hash = g.pre_hash, .snapshot_blob = try s.putBlob(edit.bytes) } };
         } else |err| {
             if (err == error.OutOfMemory) return err;
-            diagnosis = @errorName(err);
+            diagnosis = .{ .err = err, .at = pos };
         }
     }
     const summary = if (edited != null) try c.editSummary(s.gpa, g.snapshot.bytes, edit.bytes) else null;
     const budget = while (true) {
         const nodes = if (edited != null) storage else storage[1..];
-        try seal(a, &g.snapshot, edited, turn, storage[1..]);
+        try seal(a, &g.snapshot, edited, turn, storage[1..], last_tool);
         if (diagnosis) |why| {
             try fs.atomic(s.io, s.working, "context.jsonl.rejected", edit.bytes);
             try fs.atomic(s.io, s.working, "context.jsonl", g.snapshot.bytes);
-            var it = mem.reverseIterator(nodes);
-            while (it.nextPtr()) |n| if (n.kind == .tool_exec) {
-                const tool = &n.kind.tool_exec;
-                tool.head_tail_output = try a.print("{s}\n[context edit rejected: {s}]", .{ tool.head_tail_output, why });
-                break;
-            };
+            if (last_tool) |i| {
+                const tool = &storage[1 + i].kind.tool_exec;
+                var buf: [256]u8 = undefined;
+                tool.head_tail_output = try a.print("{s}\n[context edit rejected: {s}]", .{ tool.head_tail_output, m.feedback.rejection(&buf, why) });
+            }
         }
         var parent = g.pre_head;
         for (nodes, 0..) |*n, i| {
@@ -514,12 +521,12 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
             if (err != error.ContextTooLarge or !s.usable) return err;
             if (edited != null) {
                 edited = null;
-                diagnosis = @errorName(err);
+                diagnosis = .{ .err = err, .at = .projection };
                 continue;
             }
             // A full baseline may fit the result but not its extra rejection annotation.
             if (diagnosis != null) {
-                try seal(a, &g.snapshot, null, turn, nodes);
+                try seal(a, &g.snapshot, null, turn, nodes, last_tool);
                 if (s.publish(a, nodes)) |view| break view else |plain| if (plain != error.ContextTooLarge or !s.usable) return plain;
             }
             // All intents matched live results above. No journal mutation; never do this on recovery.

@@ -459,7 +459,7 @@ test "plain budget and edit reports are complete, one line each and never silent
     const text = out.written();
     try t.expectEqual(6, std.mem.countScalar(u8, text, '\n'));
     try t.expectEqual(3, std.mem.count(u8, text, "[budget] "));
-    for ([_][]const u8{ "last_in=80/200(cfg)", "last_in=80(pre-edit)/200(cfg)", "input share pre-edit (stale)", "total_in=130 cached=5 (3%) total_out=5", "users removed 1", "added 1", "tools altered 1" }) |fact| try t.expect(std.mem.find(u8, text, fact) != null);
+    for ([_][]const u8{ "last_in=80/200(cfg) last_cached=0*", "last_in=80(pre-edit)/200(cfg) last_cached=?", "input share pre-edit (stale)", "total_in=130 cached=5 (3%) total_out=5", "users removed 1", "added 1", "tools altered 1" }) |fact| try t.expect(std.mem.find(u8, text, fact) != null);
     try t.expectEqual(1, std.mem.count(u8, text, "~40%"));
     try t.expect(std.mem.find(u8, text, "$0") == null and std.mem.findScalar(u8, text, 27) == null);
 }

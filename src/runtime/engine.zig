@@ -125,9 +125,11 @@ provider_error: ?[]const u8 = null,
 budget: m.Budget,
 pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd: []const u8, opts: Options, resuming: bool, observer: Observer) !Runtime {
     const hash = try exec.snapshot.fingerprint(a, base);
-    const prompt = try m.prompt.build(a, cwd, host_os, "bash", opts.skills);
-    defer a.free(prompt);
-    var session = if (resuming) try Store.recover(a, io, dir, hash) else try Store.create(a, io, dir, .{ .initial_shell = .{ .cwd = cwd }, .base_env_hash = hash, .model = opts.model, .prompt_hash = m.BlobHash.of(prompt) });
+    var session = if (resuming) try Store.recover(a, io, dir, hash) else create: {
+        const prompt = try m.prompt.build(a, cwd, host_os, "bash", opts.skills);
+        defer a.free(prompt);
+        break :create try Store.create(a, io, dir, .{ .initial_shell = .{ .cwd = cwd }, .base_env_hash = hash, .model = opts.model, .prompt_hash = m.BlobHash.of(prompt) });
+    };
     errdefer session.close();
     var conn = opts.link;
     conn.session_id = opts.session_id;
@@ -412,7 +414,8 @@ fn reportCommit(r: *Runtime, result: Store.Commit) !void {
         r.link.reset();
         try r.report(.{ .context_edited = summary });
     }
-    if (result.diagnostic) |why| try r.report(.{ .diagnostic = why });
+    var buf: [256]u8 = undefined;
+    if (result.diagnostic) |why| try r.report(.{ .diagnostic = m.feedback.rejection(&buf, why) });
     try r.report(.{ .budget = r.budget });
 }
 fn loop(r: *Runtime, prompt: ?[]const u8) !void {
@@ -449,7 +452,8 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
         r.dropSteering();
         try r.report(.{ .steering_count = 0 });
         for (msgs.items) |msg| try r.report(.{ .user = msg });
-        const instructions = try m.prompt.build(a, snap.shell.cwd, host_os, "bash", r.opts.skills);
+        const root = (try r.session.tree().get(.root)).kind.session_init;
+        const instructions = try m.prompt.build(a, root.initial_shell.cwd, host_os, "bash", r.opts.skills);
         var budget = try r.link.budget(msgs.items.len != 0, r.opts.model);
         var ticket = r.fence.issue();
 
@@ -601,20 +605,22 @@ test "session prompt hash and actual request instructions agree on the host OS" 
     const opts: Options = .{ .model = "local", .session_id = "s", .skills = &.{"demo"}, .link = .{ .mode = .sse, .url = url, .key = "fixture", .policy = .{ .max_attempts = 1 } } };
     const base = std.process.Environ.Map.init(a);
     const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    var r = try init(t.allocator, t.io, tmp.dir, &base, cwd, opts, false, .{});
-    defer r.deinit();
-    const hash = (try r.session.tree().get(.root)).kind.session_init.prompt_hash;
     const uts = std.posix.uname();
     const sys = std.mem.sliceTo(&uts.sysname, 0);
     const os: []const u8 = if (std.mem.eql(u8, sys, "Darwin")) "macOS" else if (std.mem.eql(u8, sys, "Linux")) "Linux" else return error.UnexpectedHost;
     const expected = try m.prompt.build(a, cwd, os, "bash", opts.skills);
-    try t.expect(hash.eql(m.BlobHash.of(expected)));
-    var peer = try t.io.concurrent(Peer.receive, .{ &listener, a });
-    defer _ = peer.cancel(t.io) catch {};
-    try r.run("go");
-    const body = try peer.await(t.io);
-    const wire = try std.json.parseFromSliceLeaky(struct { instructions: []const u8 }, a, body, .{ .ignore_unknown_fields = true });
-    try t.expectEqualStrings(expected, wire.instructions);
+    for ([_]bool{ false, true }) |resuming| {
+        var r = try init(t.allocator, t.io, tmp.dir, &base, if (resuming) "/different" else cwd, opts, resuming, .{});
+        defer r.deinit();
+        const hash = (try r.session.tree().get(.root)).kind.session_init.prompt_hash;
+        try t.expect(hash.eql(m.BlobHash.of(expected)));
+        var peer = try t.io.concurrent(Peer.receive, .{ &listener, a });
+        defer _ = peer.cancel(t.io) catch {};
+        try r.run("go");
+        const body = try peer.await(t.io);
+        const wire = try std.json.parseFromSliceLeaky(struct { instructions: []const u8 }, a, body, .{ .ignore_unknown_fields = true });
+        try t.expectEqualStrings(expected, wire.instructions);
+    }
 }
 
 test "retry wake delivered after Esc cannot emit another response.create" {

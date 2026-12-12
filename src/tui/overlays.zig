@@ -95,7 +95,7 @@ fn contextInfo(a: A, head: m.NodeId, b: m.Budget, blobs: usize, shell: m.ShellSn
         m.feedback.amount(&input, b.last_in),
         m.feedback.capacity(&cap, b.capacity),
         try m.feedback.inputShare(a, b),
-        m.feedback.amount(&cached, b.last_cached),
+        m.feedback.lastCached(&cached, b),
         m.feedback.amount(&output, b.last_out),
     });
     try w.print("Σ in {d} · cached {d} ({s}) · out {d} · cost {s} · turn {d}\n", .{ u.input, u.cached, hit, u.output, m.feedback.cost(&price, u.cost_microusd), u.turn });
@@ -777,11 +777,14 @@ test "context ledger separates last and cumulative usage, unknowns and lineage d
         "Σ in 30 · cached 15 (50%) · out 9 · cost ? · turn 3",
         "cwd /repo · env_delta 1",
     }) |field| try t.expect(std.mem.find(u8, info, field) != null);
+    b.last_cached = 0;
+    try t.expect(std.mem.find(u8, try contextInfo(a, .root, b, 2, shell), "cached 0* · out 4") != null);
     b.last_stale = true;
     b.usage.cost_microusd = 2500001;
     const stale = try contextInfo(a, .root, b, 2, shell);
     try t.expect(std.mem.find(u8, stale, "pre-edit (stale)") != null and std.mem.find(u8, stale, "~20%") == null);
     try t.expect(std.mem.find(u8, stale, "cost $2.500001") != null);
+    try t.expect(std.mem.find(u8, stale, "cached ? · out 4") != null);
 }
 
 test "short context overlay scrolls past the ledger and finds only working rows" {

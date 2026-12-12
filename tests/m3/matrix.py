@@ -1,7 +1,7 @@
 """Run only via namespace.sh BOX BINARY python3 -IB /tmp/matrix.py CASE."""
-import os, pathlib, signal, socket, sys, time, urllib.parse
+import base64, hashlib, json, os, pathlib, re, shlex, signal, socket, subprocess, sys, time, urllib.parse
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, P, Terminal, answer, complete, dump, locate, outputs, project, setup, tool, users, wait
+from fixture import Lab, P, Terminal, answer, complete, dump, exe, locate, outputs, project, setup, tool, users, wait
 
 
 def fact(text):print(text,flush=True)
@@ -34,7 +34,8 @@ def live():
         else:assert text=='PROBE';cmd='printf "%s:%s:%s\\n" "$PWD" "$BASE_M3" "${LEAK_M3-unset}" | tee /tmp/project/turn3.result'
         return one('call_'+str(i),tool(text,cmd))
     with Lab('live',reply) as lab, Terminal('live') as term:
-        term.submit('BASE');sd=locate();m1,c1,_=lab.snapshot(sd,'turn1');assert m1['cwd']==str(baseline)
+        term.submit('BASE');sd=locate();m1,c1,h1=lab.snapshot(sd,'turn1');assert m1['cwd']==str(baseline)
+        assert ctx_cwd(baseline) in term.raw and outputs(lab.wires[1][1])[0]['output'].endswith(' cwd="/tmp/project/baseline"]')
         term.submit('LIVE',end='working');wait(pids.exists,'live Bash pids');ids=[int(x) for x in pids.read_text().split()];group=os.getpgid(ids[0]);assert os.getpgid(ids[1])==group==ids[0];m2,_,_=lab.snapshot(sd,'inflight');assert m2['intents']==['LIVE']
         term.submit('must not cross rewind',end=None);time.sleep(.06)
         at=term.submit('/rewind '+str(m1['head']),end=['idle','done']);mr,cr,hr=lab.snapshot(sd,'after-navigation');restored=ctx_cwd(baseline) in term.raw[at:];title=(b'\x1b]2;'+str(baseline).encode()+b'\x1b\\') in term.raw[at:]
@@ -47,6 +48,117 @@ def live():
         assert not stale, f'late ExecExit published stale tool_exec on active lineage: {stale}'
         assert actual==str(baseline)+':old:unset' and m1['head']==mr['head'] and m1['usage']==mr['usage'] and cr==c1 and mr['status']=='idle' and mr['intents']==[] and restored and title
         assert all(v['text'] not in ('must not cross rewind','LIVE') for v in events(hf,'user_message')) and [t['call_id'] for t in events(hf,'tool_exec')]==['BASE','PROBE']
+
+        term.submit('/branch clean 0', 'idle')
+        assert json.loads((sd/'meta.json').read_text())['cwd'] == str(project)
+        at = term.submit('/branch main', 'idle')
+        assert ctx_cwd(baseline) in term.raw[at:]
+        digest = bytes(h1[0]['kind']['session_init']['prompt_hash']['digest'])
+        assert all(hashlib.sha256(b['instructions'].encode()).digest() == digest for _, b in lab.wires)
+
+
+def stable_start_dir_across_cd():
+    changed = []
+    for mode in ('ws', 'sse'):
+        path = project / (mode + ' "quoted"\t\nend')
+        path.mkdir()
+        cd = 'cd -- ' + shlex.quote(str(path))
+        override = tool('override', 'pwd -P; cd /')
+        override['arguments'] = json.dumps(dict(command='pwd -P; cd /', cwd=str(project)))
+        draft = ''.join(json.dumps(dict(kind=k, text=k))+'\n' for k in ('note','user','note'))
+        edit = 'printf %s ' + shlex.quote(draft) + ' > "$HANU_CONTEXT_FILE.tmp" && mv "$HANU_CONTEXT_FILE.tmp" "$HANU_CONTEXT_FILE"'
+        batches = [[tool('move', cd+' && false'), tool('timeout', 'cd ..; sleep 3', 1)],
+                   [tool('current', 'pwd -P'), override], [tool('out', 'cd ..'), tool('back', cd)],
+                   [tool('edit', edit)], [answer('ok')], [tool('resume','pwd -P')], [answer('end')]]
+
+        def reply(body, i, conn):
+            packet = complete('r'+str(i), *batches[i-1])
+            if i <= 2:
+                measured, cached = [(100,90), (80,5)][i-1]
+                packet['response']['usage'].update(input_tokens=measured, input_tokens_details=dict(cached_tokens=cached))
+            return [packet], False
+
+        with Lab(mode+'-cwd', reply, mode=mode) as lab:
+            events_json = lab.cli('-p','move','--json-events')
+            sd = locate(events_json[0]['session'])
+            resumed = lab.cli('--resume',sd.name,'-p','verify','--json-events')
+            meta, ctx, hist = lab.snapshot(sd, 'restored')
+            root = hist[0]['kind']['session_init']
+            digest = bytes(root['prompt_hash']['digest'])
+            bodies = [body for _, body in lab.wires]
+            assert len(bodies) == 7 and bodies[0]['instructions'].startswith('start_dir: "/tmp/project"\nos: Linux\nshell: bash\n')
+            assert prev(bodies[1]) == ('r1' if mode == 'ws' else None) and prev(bodies[4]) is prev(bodies[5]) is None
+            assert (lab.gets,lab.posts) == ((3,0) if mode == 'ws' else (0,7))
+            for i, body in enumerate(bodies):
+                if hashlib.sha256(body['instructions'].encode()).digest() != digest:
+                    changed.append((mode, 'continue' if prev(body) else 'full', i+1))
+            assert root['initial_shell']['cwd'] == str(project) and meta['cwd'] == str(path)
+            receipts = {t['call_id']:t['head_tail_output'] for t in events(hist,'tool_exec')}
+            assert [k for k,v in receipts.items() if ' cwd=' in v] == ['timeout','edit'], receipts
+            assert receipts['move'].endswith('result=exit:1]')
+            tag = ' cwd='+json.dumps(str(path))+']'
+            assert receipts['timeout'].endswith('result=timeout'+tag) and receipts['edit'].endswith(tag)
+            assert receipts['current'].startswith(str(path)+'\n') and receipts['resume'].startswith(str(path)+'\n')
+            assert receipts['override'].startswith(str(project)+'\n') and meta['context_edits']==1
+            assert all(receipts[key].endswith('result=exit:0]') for key in ('override','out','back','resume'))
+            assert [v['role'] for v in bodies[4]['input'][:3]] == ['assistant','user','assistant']
+            assert [v['call_id'] for v in outputs(bodies[4])] == ['edit'] and outputs(bodies[4])[0]['output'].endswith(tag)
+            for result in outputs(bodies[2])[-2:]:
+                assert 'last_in=80/? last_cached=5 ' in result['output'] and ' total=180/95/6 ' in result['output'], result
+            budgets = [e['budget'] for e in events_json[1:] if 'budget' in e]
+            assert [b['last_cached'] for b in budgets[:2]] == [90,5] and resumed[0]['budget'] == budgets[-1]
+            fact(f'{mode}: {len(bodies)} frames, root hash {digest.hex()}, cd/exit/timeout/override/round trip/edit/resume passed')
+    assert not changed, ('stable_start_dir_across_cd: instructions drift', changed)
+
+
+def diagnosis_survives_commit():
+    draft = '{"kind":"note","text":"ok"}\n' * 8 + '{"kind":"assistant","tool_calls":[{"call_id":"untrusted","args":{"command":"true"}}]}\n{"kind":"note","text":"bad"}\n'
+    why = 'UnclosedCalls at line 10; assistant@9 expects tool_output #1'
+    def reply(b, i, c):
+        if i==1: return one('calls',tool('write','printf %s '+shlex.quote(draft)+' > "$HANU_CONTEXT_FILE"'),tool('tail','printf kept'))
+        return one('end',answer('ok'))
+    with Lab('diagnostic',reply) as lab:
+        log = lab.cli('-p','edit','--json-events')
+        sd = locate(log[0]['session'])
+        assert (sd/'working/context.jsonl.rejected').read_text() == draft
+        reported = [v['diagnostic'] for v in log if 'diagnostic' in v]
+        first,last = outputs(lab.wires[1][1])
+        annotation = '[context edit rejected: '+why+']'
+        assert 'rejected' not in first['output'] and last['output'].count('\n[meter ') == 1
+        with Terminal('rejected',['--resume',sd.name]) as term:
+            at = term.submit('/copy bash',None)
+            term.until(at,[b'copied '])
+            clip = re.search(rb'\x1b\]52;c;([A-Za-z0-9+/=]+)',term.raw[at:])
+            card = base64.b64decode(clip[1]).decode()
+        actual = reported, last['output'].splitlines()[-1], card
+        assert actual == ([why], annotation, 'kept\n'+annotation), actual
+        fact('draft preserved; Report, final wire receipt and recovered Bash card: '+why)
+
+
+def no_effect_replay():
+    mark = project/'starts'
+    def reply(b,i,c):
+        if i==1: return one('first',tool('once','printf x >> starts'))
+        if i==2: return one('conflict',tool('new','printf y >> starts'),tool('once','printf z >> starts'))
+        assert i==3 and users(b)==['crash']
+        return one('crash',tool('unknown','printf u >> starts; echo $$ > pid; exec sleep 60'))
+    with Lab('preflight',reply) as lab:
+        log = lab.cli('-p','preflight','--json-events',code=1)
+        assert mark.read_text() == 'x', ('no_effect_replay: preflight',mark.read_text())
+        assert len(lab.wires)==2 and 'CallAlreadyExecuted' in str(log)
+        with subprocess.Popen([exe,'-p','crash','--json-events'],cwd=project,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE) as child:
+            sd = locate(json.loads(child.stdout.readline())['session'])
+            pid = int(wait(lambda: (project/'pid').exists() and (project/'pid').read_text(), 'running child'))
+            assert pid>1 and os.getpgid(pid)==pid and json.loads((sd/'meta.json').read_text())['intents']==['unknown']
+            child.kill()
+            child.wait(timeout=5)
+            os.killpg(pid,signal.SIGKILL)
+            os.waitpid(pid,0)
+        for _ in range(2):
+            view = lab.cli('--resume',sd.name,'--json-events')[0]
+            assert not view['auto_rerun'] and view['unknown_effects'][0]['call_id']=='unknown'
+        assert len(lab.wires)==3 and mark.read_text()=='xu'
+        fact('preflight: first=1, conflicting batch=0; SIGKILL after durable intent, two resumes: unknown=1, reruns=0')
 
 
 def segmentation():
@@ -102,4 +214,7 @@ def drops():
 
 
 if __name__=='__main__':
-    setup();{'live':live,'prefix':prefix,'segment':segmentation,'hard':hard,'drops':drops}[sys.argv[1]]()
+    setup()
+    cases = {'live':live, 'prefix':prefix, 'segment':segmentation, 'hard':hard, 'drops':drops,
+             'cwd':stable_start_dir_across_cd, 'diagnosis':diagnosis_survives_commit, 'effects':no_effect_replay}
+    cases[sys.argv[1]]()

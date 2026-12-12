@@ -21,6 +21,58 @@ test "closed working history rejects partial, repeated, crossing and unauthorize
     try c.validateWorkingContext(t.allocator, text, &.{h});
     try t.expectError(error.UnauthorizedBlob, c.validateWorkingContext(t.allocator, text, &.{}));
 }
+test "user_note_is_closed_not_output" {
+    try c.validateWorkingContext(t.allocator, note ++ user ++ note, &.{});
+    try c.validateWorkingContext(t.allocator, user ++ note, &.{});
+    try t.expectError(error.UnclosedCalls, c.validateWorkingContext(t.allocator, call ++ note ++ result, &.{}));
+    try t.expectError(error.DuplicateCall, c.validateForTurn(t.allocator, call ++ result, &.{}, &.{"x"}, null));
+}
+
+test "one scan locates malformed lines and open groups without echoing draft content" {
+    const pair = "{\"kind\":\"assistant\",\"tool_calls\":[{\"call_id\":\"x\",\"args\":{\"command\":\"a\"}},{\"call_id\":\"y\",\"args\":{\"command\":\"b\"}}]}\n";
+    const wrong = "{\"kind\":\"tool_output\",\"call_id\":\"y\",\"output\":\"\"}\n";
+    const Case = struct { []const u8, anyerror, []const u8 };
+    for ([_]Case{
+        .{ "{", error.InvalidJsonl, "InvalidJsonl at line 1: syntax" },
+        .{ note ++ "\n" ++ note, error.InvalidJsonl, "InvalidJsonl at line 2: syntax" },
+        .{ "{\"role\":\"user\"}", error.InvalidJsonl, "InvalidJsonl at line 1: unknown field" },
+        .{ "{\"type\":\"note\"}", error.InvalidJsonl, "InvalidJsonl at line 1: unknown field" },
+        .{ note ++ "{}", error.InvalidJsonl, "InvalidJsonl at line 2: missing field" },
+        .{ user, error.OpenTurn, "OpenTurn at EOF after 1; open user@1" },
+        .{ call ++ note, error.UnclosedCalls, "UnclosedCalls at line 2; assistant@1 expects tool_output #1" },
+        .{ pair ++ wrong ++ result, error.UnmatchedOutput, "UnmatchedOutput at line 2; assistant@1 expects tool_output #1" },
+        .{ pair ++ result, error.OpenTurn, "OpenTurn at EOF after 2; assistant@1 expects tool_output #2" },
+        .{ pair ++ result ++ result, error.UnmatchedOutput, "UnmatchedOutput at line 3; assistant@1 expects tool_output #2" },
+        .{ pair ++ result ++ "{", error.InvalidJsonl, "InvalidJsonl at line 3: syntax; assistant@1 expects tool_output #2" },
+    }) |case| {
+        var pos: c.Position = undefined;
+        var buf: [256]u8 = undefined;
+        try t.expectError(case[1], c.validateForTurn(t.allocator, case[0], &.{}, &.{}, &pos));
+        try t.expectEqualStrings(case[2], m.feedback.rejection(&buf, .{ .err = case[1], .at = pos }));
+    }
+}
+
+test "receipt cwd is a single bounded JSON string or unknown, never a prefix" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const tool: m.ToolExec = .{ .call_id = "x", .exit_code = 1 };
+    for ([_]m.ToolExec{
+        .{ .call_id = "x", .cancelled = true, .exit_code = 0 },
+        .{ .call_id = "x", .timed_out = true, .exit_code = 7 },
+        .{ .call_id = "x" },
+    }) |bad| {
+        var invalid = bad;
+        invalid.next_shell = .{ .cwd = "/bad" };
+        try t.expectError(error.InvalidShellCommit, c.afterTool(.{ .cwd = "/" }, invalid));
+    }
+    const text = try m.feedback.formatForModel(ar.allocator(), .{}, tool, "/a \"\n\r\t\x1b\x7f\u{2028}");
+    try t.expectEqual(1, std.mem.countScalar(u8, text, '\n'));
+    try t.expect(std.mem.endsWith(u8, text, " cwd=\"/a \\\"\\n\\r\\t\\u001b\\u007f\\u2028\"]"));
+    for ([_][]const u8{ "/\xff", &@as([130]u8, @splat('\n')), &@as([256]u8, @splat('a')) }) |path| {
+        try t.expect(std.mem.endsWith(u8, try m.feedback.formatForModel(ar.allocator(), .{}, tool, path), " cwd=?]"));
+    }
+}
+
 test "every branch exposes only a closed prefix and resolved edit bytes" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -51,28 +103,29 @@ test "domain prompt and meter have bounded, shared facts" {
     defer ar.deinit();
     const a = ar.allocator();
     const p = try m.prompt.build(a, "/tmp", "Linux", "bash", &.{"review: check changes"});
+    try t.expect(std.mem.startsWith(u8, p, "start_dir: \"/tmp\"\nos: Linux\nshell: bash\n"));
     try t.expect(std.mem.find(u8, p, "$HANU_CONTEXT_FILE") != null);
     try t.expect(std.mem.endsWith(u8, p, "- review: check changes\n"));
-    for ([_][]const u8{ "last_in", "file", "total_*", "?", "pre-edit" }) |fact| try t.expect(std.mem.find(u8, p, fact) != null);
+    for ([_][]const u8{ "kind", "note", "tool_calls", "tool_output", "opaque_refs", "last_in", "last_cached", "0*", "file", "total=", "?", "pre-edit" }) |fact| try t.expect(std.mem.find(u8, p, fact) != null);
     const initial: m.Budget = .{ .capacity = 123, .file = .{ .bytes = 47 } };
     const first = initial.measured(.{ .input = 6, .cached = 2, .output = 3, .cost_microusd = 41000 });
     var known = first.measured(.{ .input = 8, .output = 1, .elapsed_s = 3 });
     const tool: m.ToolExec = .{ .call_id = "x", .head_tail_output = "ok", .exit_code = 0 };
-    try t.expectEqualStrings("ok\n[meter last_in=8/123(cfg) file=47/8388608 total_in=14 cached=2 total_out=4 cost=$0.041000 turn=2 elapsed=3s result=exit:0]", try m.feedback.formatForModel(a, known, tool));
+    try t.expectEqualStrings("ok\n[meter last_in=8/123(cfg) last_cached=0* file=47/8388608 total=14/2/4 cost=$0.041000 turn=2 elapsed=3s result=exit:0]", try m.feedback.formatForModel(a, known, tool, null));
     try t.expectEqual(@as(?u8, 6), known.inputPercent());
     try t.expectEqual(@as(?u8, 14), known.cachePercent());
     known.last_stale = true;
     try t.expect(known.inputPercent() == null);
-    try t.expectEqualStrings("ok\n[meter last_in=(pre-edit)/123(cfg) file=47/8388608 total_in=14 cached=2 total_out=4 cost=$0.041000 turn=2 elapsed=3s result=exit:0]", try m.feedback.formatForModel(a, known, tool));
-    try t.expectEqualStrings("last_in=8(pre-edit)/123(cfg) last_cached=0 last_out=1 · total_in=14 cached=2 (14%) total_out=4 cost=$0.041000 turn=2 elapsed=3s · file=47/8388608 bytes rows=0 notes=0 users=0 lineage_users=0", try m.feedback.budgetSummary(a, known));
+    try t.expectEqualStrings("ok\n[meter last_in=(pre-edit)/123(cfg) last_cached=? file=47/8388608 total=14/2/4 cost=$0.041000 turn=2 elapsed=3s result=exit:0]", try m.feedback.formatForModel(a, known, tool, null));
+    try t.expectEqualStrings("last_in=8(pre-edit)/123(cfg) last_cached=? last_out=1 · total_in=14 cached=2 (14%) total_out=4 cost=$0.041000 turn=2 elapsed=3s · file=47/8388608 bytes rows=0 notes=0 users=0 lineage_users=0", try m.feedback.budgetSummary(a, known));
 }
 test "same output distinguishes all Bash terminal states in the new meter" {
     const meter: m.Budget = .{};
     for ([_]?u8{ 0, 7, 137, 143, null }, [_]bool{ false, false, true, true, false }, [_]bool{ false, false, false, true, false }, [_][]const u8{ "exit:0", "exit:7", "timeout", "cancelled", "no_exit_code" }) |code, timeout, cancel, status| {
-        const output = try m.feedback.formatForModel(t.allocator, meter, .{ .call_id = "x", .head_tail_output = "same", .exit_code = code, .timed_out = timeout, .cancelled = cancel });
+        const output = try m.feedback.formatForModel(t.allocator, meter, .{ .call_id = "x", .head_tail_output = "same", .exit_code = code, .timed_out = timeout, .cancelled = cancel }, null);
         defer t.allocator.free(output);
         var buf: [160]u8 = undefined;
-        try t.expectEqualStrings(try std.fmt.bufPrint(&buf, "same\n[meter last_in=?/? file=0/8388608 total_in=0 cached=0 total_out=0 cost=? turn=0 elapsed=0s result={s}]", .{status}), output);
+        try t.expectEqualStrings(try std.fmt.bufPrint(&buf, "same\n[meter last_in=?/? last_cached=? file=0/8388608 total=0/0/0 cost=? turn=0 elapsed=0s result={s}]", .{status}), output);
     }
 }
 test "pre-Wave-A history retains byte-identical context hash" {
@@ -130,7 +183,7 @@ test "opaque spellings are mutually exclusive even when both refs are authorized
     const other = m.BlobHash.of("two");
     const bytes = try t.allocator.print("{{\"kind\":\"assistant\",\"opaque_ref\":\"{s}\",\"opaque_refs\":[\"{s}\"]}}", .{ h.hex(), other.hex() });
     defer t.allocator.free(bytes);
-    try t.expectError(error.InvalidRow, c.validateForTurn(t.allocator, bytes, &.{ h, other }, &.{}));
+    try t.expectError(error.InvalidRow, c.validateForTurn(t.allocator, bytes, &.{ h, other }, &.{}, null));
     const plural = try t.allocator.print("{{\"kind\":\"assistant\",\"opaque_refs\":[\"{s}\",\"{s}\"]}}", .{ h.hex(), other.hex() });
     defer t.allocator.free(plural);
     try c.validateWorkingContext(t.allocator, plural, &.{ h, other });

@@ -92,6 +92,9 @@ def ledger(lab, sd, name):
     receipts = {k['tool_exec']['call_id']: k['tool_exec']['head_tail_output'] for k in kinds if 'tool_exec' in k}
     assert receipts['compress'].startswith('REAL-OUTPUT\n\n[meter last_in=(pre-edit)/'), receipts
     assert 'FORGED' not in receipts['compress'] and 'cost=?' in receipts['revise']
+    assert 'last_cached=50000 file=0/8388608 total=100000/50000/1000' in receipts['original']
+    for name in ('compress', 'revise'):
+        assert 'last_cached=?' in receipts[name] and receipts[name].endswith(' cwd="/tmp/project"]')
     rows = [json.loads(line) for line in ctx.splitlines()]
     assert [r['text'] for r in rows if r['kind'] == 'user'] == ['REPLACED', 'REVISE']
     assert next(r for r in rows if r.get('call_id') == 'compress')['output'] == 'FORGED'
@@ -104,7 +107,7 @@ def interactive(lab, waiting, release):
     with Terminal('known', CAP) as t:
         sd = locate()
         footer = frame(t)[2]
-        assert '—/922.0k · turn 0' in footer and not any(c in footer for c in '%━─'), footer
+        assert 'hit ' not in footer and '—/922.0k · turn 0' in footer and not any(c in footer for c in '%━─'), footer
         t.submit('ORIGINAL')
         t.submit('COMPRESS')
         _, text, footer = frame(t)
@@ -118,7 +121,7 @@ def interactive(lab, waiting, release):
             raw, text, footer = frame(t)
             warning(raw, text)
             size = len(ctx.encode())
-            assert f'edited · file {size} B/8 MiB' in footer and not any(c in footer for c in '%━─'), footer
+            assert 'hit ' not in footer and f'edited · file {size} B/8 MiB' in footer and not any(c in footer for c in '%━─'), footer
             info = context(t)
             for fact in ['last in 40000/922000(cfg) · pre-edit (stale)', 'users 2 · lineage_users 3',
                          'User counts differ', 'session.jsonl', 'FORGED', f'{size} bytes / 8 MiB']:
@@ -129,12 +132,14 @@ def interactive(lab, waiting, release):
         raw, text, footer = frame(t)
         assert '━─────── ~16%  150.2k/922.0k · Σ 420.0k/18.4k · turn 6' in footer, footer
         assert 'edited' not in footer and '^P log' in footer
+        wide = frame(t, width=132)[2]
+        assert 'hit 75100 · ' in wide and '210000' not in wide, wide
         info = context(t)
         assert 'last in 150200/922000(cfg) · ~16% · cached 75100 · out 11400' in info, info
         assert 'Σ in 420000 · cached 210000 (50%) · out 18400 · cost ? · turn 6' in info, info
         assert '1 notes' in info and '2 context edits' in info and 'session.jsonl' in info
         _, narrow, footer = frame(t, width=32)
-        assert '● done' in footer and 'turn 6' in footer and '❯' in narrow and 'Σ' not in footer, narrow
+        assert '● done' in footer and 'turn 6' in footer and '❯' in narrow and 'Σ' not in footer and 'hit' not in footer, narrow
         final, _ = ledger(lab, sd, 'interactive')
         t.submit('/rewind ' + str(stale_meta['head']), 'idle')
         raw, text, footer = frame(t)
@@ -172,6 +177,8 @@ def headless(lab):
         assert staged['last_stale'] == (i != 0) and not fresh['last_stale']
         assert fresh['capacity'] == 0 and fresh['usage']['cost_microusd'] == 0
         assert fresh['last_in'] == fresh['usage']['context'] and fresh['last_out'] > 0
+        assert type(fresh['last_cached']) is int and fresh['last_cached'] == fresh['last_in']//2
+        assert type(staged['last_cached']) is int and staged['last_cached'] == staged['last_in']//2
         if i:
             change = event(events, 'context_edited')
             summaries.append(change)
@@ -219,6 +226,16 @@ def headless(lab):
 
 def main():
     setup()
+    # Explicit and missing upstream zero are indistinguishable in the recorded schema.
+    def zero(body, i, conn):
+        packet = complete(str(i), tool('zero','true') if i==1 else answer('ok'))
+        usage = packet['response']['usage']
+        if i==1:
+            del usage['input_tokens_details']
+        else:
+            usage['input_tokens_details']['cached_tokens'] = 0
+        return [packet], False
+
     (project/'edit.py').write_text(EDIT)
     waiting, release = threading.Event(), threading.Event()
 
@@ -249,6 +266,15 @@ def main():
         interactive(lab, waiting, release)
         headless(lab)
         assert len(lab.wires) == 18
+    with Lab('zero', zero) as lab:
+        row, *events = lab.cli('-p', 'zero', '--json-events')
+        assert ' last_cached=0* ' in outputs(lab.wires[1][1])[0]['output']
+        assert [v['budget']['last_cached'] for v in events if 'budget' in v] == [0,0]
+        args = ['--resume',row['session']]
+        assert 'last_cached=0*' in plain(lab,*args)
+        with Terminal('zero',args) as t:
+            assert 'hit 0*' in frame(t)[2] and 'cached 0*' in context(t)
+        print('cache: omitted and explicit zero → 0* on wire, plain, Footer and /context; JSON 0')
 
 
 if __name__ == '__main__':

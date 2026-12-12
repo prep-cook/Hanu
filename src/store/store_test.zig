@@ -86,8 +86,15 @@ test "invalid, oversized and unauthorized drafts never replace the closed baseli
     const f = try tmp.dir.openFile(t.io, try s.draftPath(a, g), .{ .mode = .write_only });
     defer f.close(t.io);
     try f.setLength(t.io, m.context.max_bytes + 1);
-    try t.expectEqualStrings("ContextTooLarge", (try s.commit(g, &turn, 0)).diagnostic.?);
+    var buf: [256]u8 = undefined;
+    const large = (try s.commit(g, &turn, 0)).diagnostic.?;
+    try t.expectEqualStrings("ContextTooLarge (draft)", m.feedback.rejection(&buf, large));
     try t.expectEqual(m.context.max_bytes, (try s.working.statFile(t.io, "context.jsonl.rejected", .{})).size);
+    const broken = try s.begin(a);
+    try s.working.deleteFile(t.io, "context.jsonl");
+    try s.working.symLink(t.io, "invalid", "context.jsonl", .{});
+    const link = (try s.commit(broken, &turn, 0)).diagnostic.?;
+    try t.expectEqualStrings("InvalidDraftLink (read)", m.feedback.rejection(&buf, link));
 }
 test "unpublished complete batch is not the head; pending intent means effects unknown" {
     var tmp = t.tmpDir(.{});
@@ -159,9 +166,52 @@ test "a closed draft cannot steal the call ID of the about-to-be-published batch
     const collision = "{\"kind\":\"assistant\",\"tool_calls\":[{\"call_id\":\"live\",\"args\":{\"command\":\"true\"}}]}\n{\"kind\":\"tool_output\",\"call_id\":\"live\",\"output\":\"stale\"}\n";
     try tmp.dir.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = collision });
     const result = try s.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "live", .args = .{ .command = "true" } }} } }, .{ .tool_exec = .{ .call_id = "live", .exit_code = 0 } } }, 0);
-    try t.expectEqualStrings("DuplicateCall", result.diagnostic.?);
+    var buf: [256]u8 = undefined;
+    try t.expectEqualStrings("DuplicateCall at line 1", m.feedback.rejection(&buf, result.diagnostic.?));
     try t.expectEqualStrings(collision, try s.working.readFileAlloc(t.io, "context.jsonl.rejected", a, .unlimited));
     try t.expectEqual(@as(usize, 0), s.meta.intents.len);
+}
+
+test "diagnosis_survives_commit: last_not_total and only the batch tail reports the committed shell" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const draft = note ++ note ++ note ++ note ++ note ++ note ++ note ++ note ++
+        "{\"kind\":\"assistant\",\"tool_calls\":[{\"call_id\":\"private\\nID\",\"args\":{\"command\":\"true\"}}]}\n" ++ note;
+    const calls = [_]m.Call{
+        .{ .call_id = "one", .args = .{ .command = "cd next; false" } },
+        .{ .call_id = "two", .args = .{ .command = "sleep 9" } },
+    };
+    const why = "UnclosedCalls at line 10; assistant@9 expects tool_output #1";
+    var pass: S.Commit = undefined;
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, init());
+        defer s.close();
+        _ = try s.commit(try s.begin(a), &.{.{ .model_turn = .{ .assistant_text = "kept", .usage = .{ .input = 100, .cached = 90 } } }}, 0);
+        const g = try s.begin(a);
+        try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = draft });
+        for (calls) |call| try s.markIntent(g, .{ .call_id = call.call_id });
+        pass = try s.commit(g, &.{
+            .{ .model_turn = .{ .tool_calls = &calls, .usage = .{ .input = 80, .cached = 5 } } },
+            .{ .tool_exec = .{ .call_id = "one", .exit_code = 7, .next_shell = .{ .cwd = "/next" } } },
+            .{ .tool_exec = .{ .call_id = "two", .timed_out = true, .effective_cwd = "/override" } },
+        }, 1);
+        try t.expect(pass.edit == null and pass.head == s.meta.head and s.meta.intents.len == 0);
+        try t.expectEqualStrings(draft, try s.working.readFileAlloc(t.io, "context.jsonl.rejected", a, .unlimited));
+        try t.expect(std.mem.startsWith(u8, (try s.snapshot(a)).bytes, g.snapshot.bytes));
+    }
+    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash);
+    defer s.close();
+    var buf: [256]u8 = undefined;
+    const base = "{\"kind\":\"assistant\",\"text\":\"kept\"}\n";
+    const prefix = try a.print("\n[meter last_in=80/? last_cached=5 file={d}/8388608 total=180/95/0 cost=? turn=2 elapsed=0s result=", .{base.len});
+    const nodes = s.tree().nodes;
+    try t.expectEqualStrings(try a.print("{s}exit:7]", .{prefix}), nodes[3].kind.tool_exec.head_tail_output);
+    try t.expectEqualStrings(why, m.feedback.rejection(&buf, pass.diagnostic.?));
+    try t.expectEqualStrings(try a.print("{s}timeout cwd=\"/next\"]\n[context edit rejected: {s}]", .{ prefix, why }), nodes[4].kind.tool_exec.head_tail_output);
+    try t.expectEqualStrings("/next", s.meta.cwd);
 }
 
 test "telemetry travels with the published head and rebuilds old-format meta on recovery" {
@@ -326,14 +376,30 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
         try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = draft });
         try s.markIntent(g, .{ .call_id = call.call_id });
         const pass = try s.commit(g, &tool_turn, 1);
-        try t.expectEqualStrings("ContextTooLarge", pass.diagnostic.?);
+        try t.expect(pass.diagnostic.?.at == .projection and pass.diagnostic.?.err == error.ContextTooLarge);
         try t.expect(!pass.budget.last_stale and pass.edit == null);
         const receipt = (try s.tree().get(pass.head)).kind.tool_exec.head_tail_output;
         try t.expectEqual(1, std.mem.count(u8, receipt, "\n[meter "));
-        try t.expect(std.mem.find(u8, receipt, "pre-edit") == null);
+        try t.expect(std.mem.find(u8, receipt, "pre-edit") == null and std.mem.find(u8, receipt, " cwd=") == null);
+        try t.expect(std.mem.find(u8, receipt, "file=0/8388608") != null and s.meta.intents.len == 0);
         try t.expectEqualStrings(draft, try s.working.readFileAlloc(t.io, "context.jsonl.rejected", a, .unlimited));
         try t.expect(s.nodes.items.len == 3 and s.nodes.items[1].kind == .model_turn);
         try t.expect(std.mem.find(u8, (try s.snapshot(a)).bytes, "context edit rejected: ContextTooLarge") != null);
+        // Leave ~310 B: enough for the assistant and one sealed receipt, not its rejection line.
+        _ = try s.selectHead("tight", .root, null);
+        _ = try s.commit(try s.begin(a), &.{.{ .model_turn = .{ .assistant_text = payload[0 .. m.context.max_bytes - 340] } }}, 2);
+        const tight = try s.begin(a);
+        try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, tight), .data = note ++ "{}" });
+        try s.markIntent(tight, .{ .call_id = call.call_id });
+        const plain = try s.commit(tight, &tool_turn, 2);
+        var buf: [256]u8 = undefined;
+        const why = m.feedback.rejection(&buf, plain.diagnostic.?);
+        try t.expectEqualStrings("InvalidJsonl at line 2: missing field", why);
+        try t.expect(plain.budget.file.bytes + why.len > m.context.max_bytes);
+        try t.expect(plain.head == s.meta.head and plain.head != tight.pre_head and s.meta.intents.len == 0);
+        const sealed = (try s.tree().get(plain.head)).kind.tool_exec.head_tail_output;
+        try t.expectEqual(1, std.mem.count(u8, sealed, "\n[meter "));
+        try t.expect(std.mem.endsWith(u8, sealed, "result=exit:0]"));
         _ = try s.selectHead("big", .root, null);
         head = (try s.commit(try s.begin(a), &.{.{ .model_turn = .{ .assistant_text = payload } }}, 2)).head;
         const before = try s.begin(a);
@@ -644,7 +710,7 @@ test "an edit on an incomplete turn keeps receipts and published budgets in step
     defer ar.deinit();
     const a = ar.allocator();
     var commits: [2]S.Commit = undefined;
-    const expected = [_][]const u8{ "[meter last_in=(pre-edit)/200(cfg)", "[meter last_in=42/200(cfg)" };
+    const expected = [_][]const u8{ "[meter last_in=(pre-edit)/200(cfg) last_cached=?", "[meter last_in=42/200(cfg) last_cached=0*" };
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, init());
         defer s.close();

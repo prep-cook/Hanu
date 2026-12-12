@@ -78,8 +78,38 @@ pub fn capacity(buf: *[25]u8, n: u64) []const u8 {
     return std.fmt.bufPrint(buf, "{d}(cfg)", .{n}) catch unreachable;
 }
 
+pub fn lastCached(buf: *[20]u8, b: m.Budget) []const u8 {
+    if (b.last_stale) return "?";
+    return if (b.last_cached == 0) "0*" else amount(buf, b.last_cached);
+}
+
+pub fn rejection(buf: *[256]u8, why: m.context.Rejection) []const u8 {
+    const code = @errorName(why.err);
+    if (why.at == .projection) return code; // Keep the existing projection overflow diagnostic.
+    if (why.at != .line) return std.fmt.bufPrint(buf, "{s} ({t})", .{ code, why.at }) catch code;
+    const p = why.at.line;
+    const eof = why.err == error.OpenTurn;
+    var w = std.Io.Writer.fixed(buf);
+    w.print("{s} at {s} {d}", .{ code, if (eof) "EOF after" else "line", p.n }) catch return code;
+    if (p.parse) |err| w.writeAll(switch (err) {
+        error.UnknownField => ": unknown field",
+        error.MissingField => ": missing field",
+        else => ": syntax",
+    }) catch return code;
+    if (p.assistant) |n| w.print("; assistant@{d} expects tool_output #{d}", .{ n, p.n - n + @intFromBool(eof) }) catch return code;
+    if (p.user) |n| w.print("; open user@{d}", .{n}) catch return code;
+    return w.buffered();
+}
+
+fn cwdTag(buf: *[256]u8, path: []const u8) []const u8 {
+    if (!std.unicode.utf8ValidateSlice(path)) return " cwd=?";
+    return std.fmt.bufPrint(buf, " cwd={f}", .{std.json.fmt(path, .{ .escape_unicode = true })}) catch " cwd=?";
+}
+
 /// Seal only new receipts. Historical output (including its meter) is data.
-pub fn formatForModel(a: A, b: m.Budget, tool: m.ToolExec) ![]const u8 {
+pub fn formatForModel(a: A, b: m.Budget, tool: m.ToolExec, cwd: ?[]const u8) ![]const u8 {
+    var path: [256]u8 = undefined;
+    var cached: [20]u8 = undefined;
     var input: [20]u8 = undefined;
     var cap: [25]u8 = undefined;
     var price: [24]u8 = undefined;
@@ -91,11 +121,11 @@ pub fn formatForModel(a: A, b: m.Budget, tool: m.ToolExec) ![]const u8 {
         .queued, .running, .not_started, .unknown => unreachable,
     };
     const u = b.usage;
-    return a.print("{s}\n[meter last_in={s}/{s} file={d}/{d} total_in={d} cached={d} total_out={d} cost={s} turn={d} elapsed={d}s result={s}]", .{
-        tool.head_tail_output, if (b.last_stale) "(pre-edit)" else amount(&input, b.last_in), capacity(&cap, b.capacity),
-        b.file.bytes,          b.file.limit,                                                  u.input,
-        u.cached,              u.output,                                                      cost(&price, u.cost_microusd),
-        u.turn,                u.elapsed_s,                                                   result,
+    return a.print("{s}\n[meter last_in={s}/{s} last_cached={s} file={d}/{d} total={d}/{d}/{d} cost={s} turn={d} elapsed={d}s result={s}{s}]", .{
+        tool.head_tail_output, if (b.last_stale) "(pre-edit)" else amount(&input, b.last_in), capacity(&cap, b.capacity), lastCached(&cached, b),
+        b.file.bytes,          b.file.limit,                                                  u.input,                    u.cached,
+        u.output,              cost(&price, u.cost_microusd),                                 u.turn,                     u.elapsed_s,
+        result,                if (cwd) |dir| cwdTag(&path, dir) else "",
     });
 }
 
@@ -114,9 +144,9 @@ pub fn budgetSummary(a: A, b: m.Budget) ![]const u8 {
     const hit = if (b.cachePercent()) |pct| try std.fmt.bufPrint(&rate, "{d}%", .{pct}) else "?";
     const u = b.usage;
     return a.print("last_in={s}{s}/{s} last_cached={s} last_out={s} · total_in={d} cached={d} ({s}) total_out={d} cost={s} turn={d} elapsed={d}s · file={d}/{d} bytes rows={d} notes={d} users={d} lineage_users={d}", .{
-        amount(&input, b.last_in), if (b.last_stale) "(pre-edit)" else "", capacity(&cap, b.capacity), amount(&cached, b.last_cached), amount(&output, b.last_out),
-        u.input,                   u.cached,                               hit,                        u.output,                       cost(&price, u.cost_microusd),
-        u.turn,                    u.elapsed_s,                            b.file.bytes,               b.file.limit,                   b.file.rows,
+        amount(&input, b.last_in), if (b.last_stale) "(pre-edit)" else "", capacity(&cap, b.capacity), lastCached(&cached, b), amount(&output, b.last_out),
+        u.input,                   u.cached,                               hit,                        u.output,               cost(&price, u.cost_microusd),
+        u.turn,                    u.elapsed_s,                            b.file.bytes,               b.file.limit,           b.file.rows,
         b.file.notes,              b.file.users,                           b.lineage_users,
     });
 }

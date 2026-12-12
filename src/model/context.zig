@@ -27,9 +27,18 @@ pub const Row = struct {
     }
 };
 
+pub const Position = union(enum) {
+    read,
+    draft,
+    projection,
+    line: struct { n: usize, parse: ?anyerror, assistant: ?usize, user: ?usize },
+};
+pub const Rejection = struct { err: anyerror, at: Position };
+
 const Rows = struct {
     lines: std.mem.SplitIterator(u8, .scalar),
     stats: FileStats,
+    parse: ?anyerror = null,
 
     fn init(bytes: []const u8) !Rows {
         if (bytes.len > max_bytes) return error.ContextTooLarge;
@@ -39,11 +48,11 @@ const Rows = struct {
     fn next(rows: *Rows, a: A) !?Row {
         const raw = rows.lines.next() orelse return null;
         if (raw.len == 0 and rows.lines.index == null) return null;
-        const row = std.json.parseFromSliceLeaky(Row, a, raw, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return error.InvalidJsonl,
-        };
         rows.stats.rows += 1;
+        const row = std.json.parseFromSliceLeaky(Row, a, raw, .{}) catch |err| {
+            rows.parse = err;
+            return if (err == error.OutOfMemory) err else error.InvalidJsonl;
+        };
         if (row.kind == .note) rows.stats.notes += 1;
         if (row.kind == .user) rows.stats.users += 1;
         return row;
@@ -108,10 +117,11 @@ fn authorize(ref: []const u8, allowed: []const m.BlobHash) !void {
 }
 
 pub fn validateWorkingContext(gpa: A, bytes: []const u8, allowed: []const m.BlobHash) !void {
-    _ = try validateForTurn(gpa, bytes, allowed, &.{});
+    _ = try validateForTurn(gpa, bytes, allowed, &.{}, null);
 }
 /// An edited past must not introduce a call ID that is already in the in-flight batch.
-pub fn validateForTurn(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, reserved: []const []const u8) !FileStats {
+pub fn validateForTurn(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, reserved: []const []const u8, pos: ?*Position) !FileStats {
+    if (pos) |p| p.* = .draft;
     var rows = try Rows.init(bytes);
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
@@ -119,14 +129,18 @@ pub fn validateForTurn(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, r
     var seen = std.StringHashMap(void).init(a);
     for (reserved) |id| try seen.put(id, {});
     var pending: []const m.Call = &.{};
-    var user_open = false;
+    var user: ?usize = null;
+    var assistant: ?usize = null;
+    errdefer if (pos) |p| {
+        p.* = .{ .line = .{ .n = rows.stats.rows, .parse = rows.parse, .assistant = assistant, .user = user } };
+    };
     while (try rows.next(a)) |row| {
         if (row.kind != .tool_output and (pending.len != 0 or row.call_id != null or row.output != null or row.meter != null)) return error.UnclosedCalls;
         if (row.kind != .assistant and (row.opaque_ref != null or row.opaque_refs != null or row.tool_calls != null)) return error.InvalidRow;
         switch (row.kind) {
             .user, .note => {
                 if (row.text == null) return error.InvalidRow;
-                if (row.kind == .user) user_open = true;
+                user = if (row.kind == .user) rows.stats.rows else null;
             },
             .assistant => {
                 if (row.opaque_ref != null and row.opaque_refs != null) return error.InvalidRow;
@@ -137,15 +151,17 @@ pub fn validateForTurn(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, r
                     if ((try seen.getOrPut(call.call_id)).found_existing) return error.DuplicateCall;
                 }
                 for (row.refs()) |ref| try authorize(ref, allowed);
-                user_open = false;
+                user = null;
+                if (pending.len != 0) assistant = rows.stats.rows;
             },
             .tool_output => {
                 if (row.text != null or row.output == null or pending.len == 0 or !std.mem.eql(u8, row.call_id orelse return error.InvalidRow, pending[0].call_id)) return error.UnmatchedOutput;
                 pending = pending[1..];
+                if (pending.len == 0) assistant = null;
             },
         }
     }
-    if (pending.len != 0 or user_open) return error.OpenTurn;
+    if (pending.len != 0 or user != null) return error.OpenTurn;
     return rows.stats;
 }
 fn appendRow(a: A, out: *std.ArrayList(u8), row: Row) !void {
@@ -163,6 +179,10 @@ fn lookup(resolved: []const ResolvedBlob, h: m.BlobHash) ![]const u8 {
         return b.bytes;
     };
     return error.MissingBlob;
+}
+pub fn afterTool(shell: m.ShellSnapshot, tool: m.ToolExec) !m.ShellSnapshot {
+    if (tool.next_shell != null and (tool.cancelled or tool.timed_out or tool.exit_code == null)) return error.InvalidShellCommit;
+    return tool.next_shell orelse shell;
 }
 pub fn materialize(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const ResolvedBlob) !WorkingSnapshot {
     var scratch = std.heap.ArenaAllocator.init(a);
@@ -233,10 +253,7 @@ pub fn materialize(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const Re
                     try appendRow(a, &out, .{ .kind = .tool_output, .call_id = tool.call_id, .output = text });
                 }
                 pending = pending[1..];
-                if (tool.next_shell) |s| {
-                    if (tool.cancelled or tool.timed_out or tool.exit_code == null) return error.InvalidShellCommit;
-                    staged_shell = s;
-                }
+                staged_shell = try afterTool(staged_shell, tool);
                 if (pending.len == 0) {
                     closed = true;
                     shell = staged_shell;
@@ -254,7 +271,7 @@ pub fn materialize(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const Re
         }
     }
     out.shrinkRetainingCapacity(committed);
-    const file = try validateForTurn(tmp, out.items, allowed.items, &.{});
+    const file = try validateForTurn(tmp, out.items, allowed.items, &.{}, null);
     const refs = try a.dupe(m.BlobHash, allowed.items);
     errdefer a.free(refs);
     return .{ .bytes = try out.toOwnedSlice(a), .shell = shell, .closed = closed, .allowed = refs, .budget = budget.projected(file, last_edit), .last_edit_turn = last_edit };

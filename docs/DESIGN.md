@@ -92,7 +92,7 @@ graph TB
   1. **WS 与 HTTP SSE**：100% 共享 `provider/codec.zig` 与 `provider/segment.zig`，差异仅限于极薄字节载体（`wire_ws` / `wire_sse`）。
   2. **TUI 与 Headless**：共享同一 `L2.Runtime` 与同一 `L3.term_proto`（OSC 7501/7/2），内核零 `if (is_tui)` 分叉。
   3. **推进 / `ContextEdit` / `/rewind` / `--resume` / WS 重放**：全部收敛为 L0 单一纯函数 `materialize(tree, head)`。
-  4. **模型 `[meter ...]` 与人类 TUI Footer**：同一 `L0.MeterSnapshot` 的两个纯渲染视图。
+  4. **模型 `[meter ...]` 与人类 TUI Footer**：同一 `L0.Budget` 的两个纯渲染视图，累计用量来自 `MeterSnapshot`。
   5. **内容寻址存储**：`ContextEdit` 快照与 provider `opaque_blobs` 共用 L1 单一 `blobs/<sha256>` 存储；TUI 实时流与模型截断结果共用 L1 单一 `exec/sink.zig`。
 - **唯一预挂牌的性能豁免位**：
   - **`L1 exec/sink.zig`（`KEEP(性能豁免)`）**：采集器的 payload 固定为 `48 KiB`（`4 KiB` head + `12 KiB` tail + `32 KiB` preview 环）。两个管道直接读入环；超过 `16 KiB` 或 `200` 行走同一条溢出归档路径（§3.3）。这不是单次调用或进程的总内存上限。
@@ -127,17 +127,30 @@ graph TB
 {"kind":"note","text":"已核对编解码器；保留此摘要。"}
 ```
 
-全量重放把 `note` 编为带 `[context note]` 前缀的 assistant 消息，不冒充用户输入。
+判别键是 `kind`，不是 `role` 或 `type`。`user`、`note` 要有 `text`。`note` 可以闭合开放的 `user`，故 `user → note` 和 `note → user → note` 都合法；单独 `user` 到 EOF 仍然拒绝。**不能用 note 代替或分隔工具输出**：`assistant.tool_calls` 后须紧跟等量、同序、同 ID 的 `tool_output`。WS/SSE 全量重放把 `note` 编为带 `[context note]` 前缀的 assistant 消息，不冒充用户输入。
 
 1. `response.completed` 才派发 Bash；参数就绪事件只作预览。调用按序执行，启动前持久化 intent。
-2. 全部结果返回后，L0 校验草稿：行类型合法、调用 ID 唯一、输出逐项按序匹配、轮次闭合。assistant 行的 `opaque_ref`（单个）和 `opaque_refs`（多个）互斥；每个引用必须是祖先已授权 blob 的**完整 SHA-256（64 个十六进制字符）**。
+2. 通过原子替换写草稿。全部结果返回后，L0 校验草稿：行类型合法、调用 ID 唯一且不与本批冲突、输出逐项按序匹配、轮次闭合。assistant 行的 `opaque_ref`（单个）和 `opaque_refs`（多个）互斥；每个引用必须是祖先已授权 blob 的**完整 SHA-256（64 个十六进制字符）**。
 3. 在改动内存节点或追加日志**之前**，检查含本轮消息、模型和工具结果的最终投影。合法编辑作为同一批的首个 `context_edit`；发布后断开旧前缀。草稿不合法或追加后超 `8 MiB`，将已读草稿存入 `working/context.jsonl.rejected`，恢复原基线，尝试在其上提交本轮；能放得下时把诊断附于最后一个工具结果。若原基线也放不下，保留旧 head，只结清能逐项核对的已返回结果；真实崩溃留下的未决 intent 仍是 `EffectsUnknown`。
 4. 加密推理内容存入 `blobs/<sha256>`，投影只留引用。全量重放时读取并校验所需 blob；可续传的 WS 只编码新增工具结果和消息，不读取旧密文。
 
+扫描在解析每行前计数（从 1 开始，末尾 LF 不另计）。拒稿只传错误码和按值位置，不带原文或 ID。例如 `UnclosedCalls at line 10; assistant@9 expects tool_output #1`、`OpenTurn at EOF after 1; open user@1`。读/链接错误标 `(read)`，草稿超限为 `ContextTooLarge (draft)`，追加超限沿用 `ContextTooLarge`。批末 `[context edit rejected: …]` 与同步诊断共用格式；仅注解放不下时，从原始结果去注解重封，仍向人报告原因。
+
 ### 2.3 FreeHand 极简 Prompt 与双向 Meter
 
-- **System Prompt（~200 词，`model/prompt.zig`）**：仅陈述 `cwd`/`os`/`shell`、唯一工具 `bash(command, timeout_s?, cwd?)`、`$HANU_CONTEXT_FILE` 的 JSONL 格式与原子写/配对规则、`[meter ...]` 读法，以及（如有）L3 扫描传入的紧凑 Skills 单行索引（每条 `<= 160` 字符、上限 `64` 条）。
-- **同一份 `MeterSnapshot`**：新工具结果附带 `[meter ctx=…/… in=… cached=… out=… cost=… turn=… elapsed=…s result=…]`，终态依次取 `cancelled`、`timeout`、`exit:<code>`、`no_exit_code`；历史结果原样重放；TUI Footer 显示当前状态、模型、链路/段号、上下文、缓存命中、轮数、耗时和 Steering 数量。未知容量两端均显示 `?`；没有费用数据时显示 `cost=?`，已测得的零缓存仍显示 `cached=0`。
+`model/prompt.zig` 在创建会话及每次请求时按 `start_dir`、`os`、`shell`、指令、Skills 索引的固定顺序构造首部。`start_dir` 是根 `session_init.initial_shell.cwd`，不是当前目录。`--resume` 沿用原根，不改旧 `prompt_hash`。版本或 Skills 变化仍可改变首部；首部稳定不保证上游缓存命中。唯一工具是 `bash(command, timeout_s?, cwd?)`。
+
+每个新工具结果附加一行，例如：
+
+```text
+[meter last_in=80/200(cfg) last_cached=5 file=420/8388608 total=180/95/6 cost=? turn=2 elapsed=3s result=exit:0]
+[meter last_in=(pre-edit)/200(cfg) last_cached=? file=42/8388608 total=220/105/9 cost=? turn=3 elapsed=4s result=exit:7 cwd="/work"]
+```
+
+- `last_in` 是该次实测输入 / 配置容量；`last_cached` 只取同轮缓存数。`0*` 表示记录为零（上游可能未报）；`?` 表示未知。编辑获准时输入测自编辑前，标 `(pre-edit)`，不报旧命中。宽屏 Footer 显示 `hit`，陈旧、未知或空间不足则整项让位；`/context` 和 headless 文本同口径，JSON 事件保留原数值或 null。
+- `file` 是**追加本批 user、assistant 和工具行之前**的闭合基线字节数 / 上限。接受编辑用新基线，回退从 raw 按旧基线重封。发布后人端 Budget 才含本批完整投影。
+- `total` 是当前谱系累计 in/cached/out，费用未知为 `cost=?`。`turn` 按已完成模型轮次计，`elapsed` 从本次运行开始到该模型完成；同批多工具不重复累加。每条 `result` 分别取 `cancelled`、`timeout`、`exit:<code>` 或 `no_exit_code`。
+- 从批前 `ShellSnapshot` 依次应用有效 `next_shell`。只有批末默认目录发生变化或本批接受编辑时，才在最后一条工具回执附 `cwd`。它不是命令的单次覆盖目录；非零正常退出可能提交，超时/取消不提交。回执路径为单行 JSON 字符串，不可表示时用 `cwd=?`，可用 `pwd -P` 核实。无工具不补发；旧回执作为数据原样重放，TUI 与 OSC 7/2 只取权威快照。
 
 ---
 
@@ -309,6 +322,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 
 | 模块 | 资源 | 编译期常量 / 默认上界 | 饱和/超限行为 |
 |---|---|---|---|
+| **L0 `feedback`** | 批末 `cwd` 字段（含前导空格）/ 拒稿诊断正文 | 各 `256 B` | 路径转义后放不下用 `cwd=?`，诊断回退短错码 |
 | **L2 `engine`** | 邮箱 / Steering | `256` 个事件 / `16` 条消息 | 可舍弃预览，为控制和 worker 结束事件留位；Steering 满则拒入并提示 |
 | **L1 `exec/sink`** | 采集器 payload（非进程 RSS） | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | 超 `16 KiB` 或 `200` 行尽力归档原始字节；邮箱的 UTF-8 预览副本另计 |
 | **L1 `exec/bash`** | 超时 / 候选 `env_delta` | 默认 `120s`、最多 `86400s` / `64 KiB`、`512` 条 | 超时/取消按 PGID 发 TERM，再升级 KILL 并回收；delta 超限**整份候选快照作废**，保留上一份，不截断提交 |
