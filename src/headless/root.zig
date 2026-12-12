@@ -70,7 +70,11 @@ const View = struct {
                 .@"error" => |err| try a.print("[error] {s}", .{err.msg orelse ""}),
                 .idle, .working => return,
             },
-            .context_edited => "[context edited]",
+            .context_edited => |edit| if (m.feedback.editWarning(edit)) |warning|
+                try a.print("[warning] {s} · {s} in TUI · execution facts remain in session.jsonl", .{ try m.feedback.editSummary(a, edit), warning })
+            else
+                try m.feedback.editSummary(a, edit),
+            .budget => |b| try a.print("[budget] {s} · input share {s}", .{ try m.feedback.budgetSummary(a, b), try m.feedback.inputShare(a, b) }),
             .diagnostic => |msg| return std.log.warn("{s}", .{try proto.printable(a, msg)}),
             else => return,
         };
@@ -176,6 +180,14 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
         const a = ar.allocator();
         const meta = engine.session.meta;
         const unknown = try engine.session.pendingIntents(a);
+        // Keep historical edits separate from new events and follow the selected
+        // lineage only. A later compression does not erase a prior warning.
+        var restored: std.ArrayList(struct { node: m.NodeId, summary: m.EditSummary }) = .empty;
+        if (engine.budget.context_edits != 0) {
+            for (try engine.session.tree().lineage(a, meta.head)) |node| {
+                if (node.kind == .context_edit) try restored.append(a, .{ .node = node.id, .summary = try engine.session.editSummary(node.id) });
+            }
+        }
         if (json) {
             try out.print("{f}\n", .{std.json.fmt(.{
                 .session = opts.session_id,
@@ -184,12 +196,18 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
                 .branches = meta.branches,
                 .meter = meta.usage,
                 .budget = engine.budget,
+                .restored_edits = restored.items,
                 .unknown_effects = unknown,
                 .auto_rerun = false,
             }, .{})});
         } else {
             try view.line(a, try a.print("[session {s}] branch={s} head=#{d}", .{ opts.session_id, meta.branch, @backingInt(meta.head) }));
             if (unknown.len != 0) try view.line(a, try m.feedback.pendingEffects(a, unknown));
+            for (restored.items) |edit| {
+                try out.print("[restored #{d}] ", .{@backingInt(edit.node)});
+                try view.plain(a, .{ .context_edited = edit.summary });
+            }
+            try view.plain(a, .{ .budget = engine.budget });
         }
     }
     try out.flush();
@@ -264,6 +282,34 @@ test "compact plain output owns one bounded command and quotes every terminal fa
     try View.emit(&v, .{ .answer = "answer\x1b" });
     try View.emit(&v, .{ .status = .{ .blocked = .{ .kind = .auth, .msg = "missing" } } });
     try View.emit(&v, .{ .status = .{ .@"error" = .{ .msg = "drop\x07" } } });
-    try t.expectEqualStrings("[context edited]\nanswer\n[blocked: auth] missing\n[error] drop\n", out.written()[at..]);
+    try t.expectEqualStrings("context edited · bytes 0 → 0 · rows 0 → 0 · notes 0 · users removed 0, added 0 · tools altered 0\nanswer\n[blocked: auth] missing\n[error] drop\n", out.written()[at..]);
     try t.expect(std.mem.findScalar(u8, out.written(), 27) == null);
+}
+
+test "plain budget and edit reports are complete, one line each and never silently stale" {
+    const t = std.testing;
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var v: View = .{ .a = t.allocator, .out = &out.writer, .tty = null, .host = "local", .json = false };
+    try View.emit(&v, .{ .budget = .{} });
+    const initial = out.written();
+    try t.expect(std.mem.startsWith(u8, initial, "[budget] last_in=?/? last_cached=? last_out=?"));
+    try t.expect(std.mem.find(u8, initial, "cost=?") != null and std.mem.find(u8, initial, "0%") == null);
+    const root: m.Budget = .{ .capacity = 200 };
+    const b = root.measured(.{ .input = 50, .cached = 5, .output = 3 }).measured(.{ .input = 80, .output = 2 });
+    try View.emit(&v, .{ .budget = b });
+    try View.emit(&v, .{ .budget = b.projected(.{ .bytes = 31 }, 1) });
+    for ([_]m.EditSummary{ .{ .users_added = 1 }, .{ .users_removed = 1 }, .{ .tools_altered = 1 } }) |edit| {
+        const offset = out.written().len;
+        try View.emit(&v, .{ .context_edited = edit });
+        const line = out.written()[offset..];
+        try t.expect(std.mem.startsWith(u8, line, "[warning] context edited"));
+        try t.expect(std.mem.find(u8, line, "check /context") != null and std.mem.find(u8, line, "session.jsonl") != null);
+    }
+    const text = out.written();
+    try t.expectEqual(6, std.mem.countScalar(u8, text, '\n'));
+    try t.expectEqual(3, std.mem.count(u8, text, "[budget] "));
+    for ([_][]const u8{ "last_in=80/200(cfg)", "last_in=80(pre-edit)/200(cfg)", "input share pre-edit (stale)", "total_in=130 cached=5 (3%) total_out=5", "users removed 1", "added 1", "tools altered 1" }) |fact| try t.expect(std.mem.find(u8, text, fact) != null);
+    try t.expectEqual(1, std.mem.count(u8, text, "~40%"));
+    try t.expect(std.mem.find(u8, text, "$0") == null and std.mem.findScalar(u8, text, 27) == null);
 }

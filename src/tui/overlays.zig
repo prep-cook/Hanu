@@ -68,6 +68,38 @@ pub fn tree(a: A, r: *rt) !O {
     }
     return o;
 }
+fn contextInfo(a: A, head: m.NodeId, b: m.Budget, blobs: usize, shell: m.ShellSnapshot) ![]const u8 {
+    const f = b.file;
+    const u = b.usage;
+    const pct = f.bytes * 100 / f.limit;
+    const fill = if (pct == 0) "<1%" else try a.print("{d}%", .{pct});
+    const hit = if (b.cachePercent()) |rate| try a.print("{d}%", .{rate}) else "?";
+    const provenance = if (f.users != b.lineage_users)
+        "\n▲ User counts differ · immutable execution facts remain in session.jsonl"
+    else if (b.context_edits != 0)
+        "\nEdited projection · immutable execution facts remain in session.jsonl"
+    else
+        "";
+    var input: [20]u8 = undefined;
+    var cached: [20]u8 = undefined;
+    var output: [20]u8 = undefined;
+    var cap: [25]u8 = undefined;
+    var price: [24]u8 = undefined;
+    var info: Io.Writer.Allocating = .init(a);
+    const w = &info.writer;
+    try w.print("head #{d} · {d} rows · {d} notes · {d} opaque blobs · {d} context edits\n", .{ @backingInt(head), f.rows, f.notes, blobs, b.context_edits });
+    try w.print("file {d} bytes / {d} MiB ({s}) · users {d} · lineage_users {d}{s}\n", .{ f.bytes, f.limit / (1024 * 1024), fill, f.users, b.lineage_users, provenance });
+    try w.print("last in {s}/{s} · {s} · cached {s} · out {s}\n", .{
+        m.feedback.amount(&input, b.last_in),
+        m.feedback.capacity(&cap, b.capacity),
+        try m.feedback.inputShare(a, b),
+        m.feedback.amount(&cached, b.last_cached),
+        m.feedback.amount(&output, b.last_out),
+    });
+    try w.print("Σ in {d} · cached {d} ({s}) · out {d} · cost {s} · turn {d}\n", .{ u.input, u.cached, hit, u.output, m.feedback.cost(&price, u.cost_microusd), u.turn });
+    try w.print("cwd {s} · env_delta {d}", .{ try Doc.single(a, shell.cwd), shell.env_delta.len });
+    return info.written();
+}
 pub fn context(a: A, r: *rt) !O {
     var o: O = .{ .kind = .context, .a = a };
     errdefer o.deinit();
@@ -77,12 +109,12 @@ pub fn context(a: A, r: *rt) !O {
     const snap = try r.session.snapshot(tmp); // committed head, NOT the live Bash edit draft
     var refs = std.AutoHashMap([32]u8, void).init(tmp);
     var lines = std.mem.tokenizeScalar(u8, snap.bytes, '\n');
-    var count: usize = 0;
-    while (lines.next()) |line| : (count += 1) {
+    while (lines.next()) |line| {
         const row = try std.json.parseFromSliceLeaky(m.context.Row, tmp, line, .{});
         for (row.refs()) |ref| try refs.put((try m.BlobHash.parse(ref)).digest, {});
     }
-    try o.info.replace(a, try tmp.print("head #{d} · {d} rows · {d} bytes / 8 MiB · {d} opaque blobs · {d} context edits\ncwd {s} · env_delta {d}", .{ @backingInt(r.session.meta.head), count, snap.bytes.len, refs.count(), r.session.meta.context_edits, snap.shell.cwd, snap.shell.env_delta.len }));
+    o.info.mode = .prose;
+    try o.info.replace(a, try contextInfo(tmp, r.session.meta.head, snap.budget.configured(r.budget.capacity), refs.count(), snap.shell));
     try o.body.replace(a, snap.bytes);
     return o;
 }
@@ -113,14 +145,20 @@ fn entryCount(o: *const O) usize {
 fn backToLogs(o: *const O) bool {
     return o.kind == .pager and (o.from_logs or o.entryCount() > 1);
 }
+// Keep the ledger pinned when it fits. In a short window scroll it with
+// the JSONL, without adding host text to the searchable model document.
+fn scrollHeader(o: *const O) usize {
+    const n = o.info.rows.items.len;
+    return if (o.kind == .context and n >= o.height -| 3) n else 0;
+}
 fn last(o: *const O) usize {
     if (o.picker()) return o.entryCount() -| 1;
     const trailing = o.kind == .pager and std.mem.endsWith(u8, o.body.text.items, "\n");
-    return o.body.rows.items.len -| @intFromBool(trailing) -| o.page;
+    return o.scrollHeader() + o.body.rows.items.len -| @intFromBool(trailing) -| o.page;
 }
 fn layout(o: *O, width: u16) !void {
     if (o.info.text.items.len != 0) try o.info.layout(o.a, width);
-    o.page = @max(1, o.height -| 3 -| o.info.rows.items.len);
+    o.page = @max(1, o.height -| 3 -| (o.info.rows.items.len - o.scrollHeader()));
     if (!o.picker()) try o.body.layout(o.a, width);
 }
 fn rowAt(o: *const O, pos: usize) usize {
@@ -131,10 +169,11 @@ fn rowAt(o: *const O, pos: usize) usize {
         const mid = lo + (hi - lo) / 2;
         if (rows[mid].start <= pos) lo = mid + 1 else hi = mid;
     }
-    return lo -| 1;
+    return o.scrollHeader() + (lo -| 1);
 }
 fn firstByte(o: *const O) usize {
-    return if (o.top < o.body.rows.items.len) o.body.rows.items[o.top].start else 0;
+    const row = o.top -| o.scrollHeader();
+    return if (row < o.body.rows.items.len) o.body.rows.items[row].start else 0;
 }
 pub fn scroll(o: *O, by: i64) !void {
     o.find.moved();
@@ -234,7 +273,12 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     try o.layout(win.width);
     const footer = win.height - 1;
     var y: u16 = 2;
-    for (o.info.rows.items) |row| {
+    if (!o.picker()) {
+        if (o.find.hit) |at| o.top = o.rowAt(at);
+        o.top = @min(o.top, o.last());
+    }
+    const header = o.scrollHeader();
+    for (o.info.rows.items[@min(header, o.top)..]) |row| {
         if (y >= footer) break;
         o.info.paint(pal, win, y, row, .{ .fg = pal.subtle });
         y += 1;
@@ -256,9 +300,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
             y += 1;
         }
     } else {
-        if (o.find.hit) |at| o.top = o.rowAt(at);
-        o.top = @min(o.top, o.last());
-        for (o.body.rows.items[o.top..]) |row| {
+        for (o.body.rows.items[o.top -| header..]) |row| {
             if (y >= footer) break;
             o.body.paint(pal, win, y, row, .{});
             o.find.highlight(win, pal, y, o.body.text.items, row);
@@ -625,4 +667,64 @@ test "archive scan pauses at 16 MiB and resumes with decoder and overlap intact"
     try t.expectEqual(.limited, o.find.status);
     _ = try o.key(.{ .codepoint = 'N' }, false);
     try t.expectEqual(.wrapped, o.find.status);
+}
+
+test "context ledger separates last and cumulative usage, unknowns and lineage differences" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const shell: m.ShellSnapshot = .{ .cwd = "/repo", .env_delta = &.{.{ .key = "A", .value = "B" }} };
+    const empty = try contextInfo(a, .root, .{}, 0, shell);
+    for ([_][]const u8{ "head #0", "last in ?/? · ? · cached ? · out ?", "Σ in 0 · cached 0 (?) · out 0 · cost ? · turn 0" }) |field| try t.expect(std.mem.find(u8, empty, field) != null);
+    for ([_][]const u8{ "0%", "$0", "(cfg)", "counts differ" }) |bad| try t.expect(std.mem.find(u8, empty, bad) == null);
+    var b: m.Budget = .{
+        .usage = .{ .input = 30, .cached = 15, .output = 9, .turn = 3 },
+        .last_in = 12,
+        .last_cached = 5,
+        .last_out = 4,
+        .capacity = 60,
+        .file = .{ .rows = 7, .notes = 2, .users = 1, .bytes = 6 * 1024 * 1024 },
+        .context_edits = 1,
+        .lineage_users = 2,
+    };
+    const info = try contextInfo(a, @fromBackingInt(8), b, 2, shell);
+    for ([_][]const u8{
+        "head #8 · 7 rows · 2 notes · 2 opaque blobs · 1 context edits",
+        "6291456 bytes / 8 MiB (75%) · users 1 · lineage_users 2",
+        "User counts differ",
+        "immutable execution facts remain in session.jsonl",
+        "last in 12/60(cfg) · ~20% · cached 5 · out 4",
+        "Σ in 30 · cached 15 (50%) · out 9 · cost ? · turn 3",
+        "cwd /repo · env_delta 1",
+    }) |field| try t.expect(std.mem.find(u8, info, field) != null);
+    b.last_stale = true;
+    b.usage.cost_microusd = 2500001;
+    const stale = try contextInfo(a, .root, b, 2, shell);
+    try t.expect(std.mem.find(u8, stale, "pre-edit (stale)") != null and std.mem.find(u8, stale, "~20%") == null);
+    try t.expect(std.mem.find(u8, stale, "cost $2.500001") != null);
+}
+
+test "short context overlay scrolls past the ledger and finds only working rows" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var screen = try v.Screen.init(a, .{ .cols = 40, .rows = 8, .x_pixel = 0, .y_pixel = 0 });
+    const w: v.Window = .{ .screen = &screen, .width = 40, .height = 8, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    var o: O = .{ .a = a, .kind = .context };
+    try o.info.replace(a, try contextInfo(a, .root, .{}, 0, .{ .cwd = "/" }));
+    try o.body.replace(a, "first\nsecond\nturn\nthird\nfourth\nfifth\nlast");
+    const pal = theme.palette(.main);
+    try o.render(a, w, pal);
+    try t.expectEqualStrings("h", w.readCell(0, 2).?.char.grapheme);
+    _ = try o.key(.{ .codepoint = '/' }, false);
+    _ = try o.key(.{ .codepoint = 't', .text = "turn" }, true);
+    _ = try o.key(.{ .codepoint = v.Key.enter }, false);
+    try o.render(a, w, pal);
+    try t.expectEqual(13, o.find.hit.?);
+    try t.expectEqualStrings("t", w.readCell(0, 2).?.char.grapheme);
+    _ = try o.key(.{ .codepoint = v.Key.end }, false);
+    try o.render(a, w, pal);
+    try t.expectEqualStrings("l", w.readCell(0, 6).?.char.grapheme);
 }

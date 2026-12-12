@@ -38,6 +38,7 @@ const Block = struct {
     timeout: u32 = 120,
     staged: bool = false,
     incomplete: bool = false,
+    edit_warning: bool = false,
     // Derived each layout. The first call owns the title, the last owns the footer and gap.
     group: struct {
         calls: usize = 0,
@@ -63,7 +64,7 @@ const Block = struct {
     }
     fn bodyCount(b: *const Block) usize {
         const n = b.lines();
-        if ((b.kind == .thought and !b.expanded) or b.kind == .divider) return 0;
+        if (b.kind == .thought and !b.expanded) return 0;
         if (b.kind == .bash) {
             if (b.state == .not_started) return 0;
             if (!b.expanded) return switch (b.state) {
@@ -82,7 +83,7 @@ const Block = struct {
     fn header(b: *const Block) usize {
         return switch (b.kind) {
             .bash => if (b.group.calls > 0) 2 else 1,
-            .assistant, .thought, .divider => 1,
+            .assistant, .thought => 1,
             else => 0,
         };
     }
@@ -130,10 +131,9 @@ const Block = struct {
     }
     fn layout(b: *Block, s: *View, width: u16) !void {
         const cols = switch (b.kind) {
-            .user, .effects, .interruption => width -| 2,
+            .user, .effects, .interruption, .divider => width -| 2,
             .bash => width -| (2 * bashInset(width) + 2),
             .thought => if (b.expanded) width -| 4 else return,
-            .divider => return,
             else => width,
         };
         b.doc.media_cache.cwd = s.cwd.items;
@@ -207,7 +207,7 @@ pub fn clearHistory(s: *View) void {
 fn block(s: *View, k: Kind, text: []const u8, staged: bool) !usize {
     var b: Block = .{ .kind = k, .staged = staged };
     errdefer b.free(s.a);
-    if (k == .user or k == .thought or k == .effects or k == .interruption) b.doc.mode = .prose;
+    if (k == .user or k == .thought or k == .divider or k == .effects or k == .interruption) b.doc.mode = .prose;
     if (k == .assistant or k == .image) {
         b.doc.mode = .markdown;
         b.doc.preview = k == .image;
@@ -419,7 +419,16 @@ pub fn update(s: *View, e: rt.Report) !void {
         },
         .tool_finished => {},
         .budget => |budget| s.budget = budget,
-        .context_edited => _ = try s.block(.divider, "context edited", false),
+        .context_edited => |edit| {
+            const summary = try m.feedback.editSummary(s.a, edit);
+            defer s.a.free(summary);
+            if (m.feedback.editWarning(edit)) |warning| {
+                const message = try s.a.print("▲ {s} · {s}", .{ warning, summary });
+                defer s.a.free(message);
+                const i = try s.block(.divider, message, false);
+                s.blocks.items[i].edit_warning = true;
+            } else _ = try s.block(.divider, summary, false);
+        },
         .connecting => |name| {
             if (s.seq == 0) s.wire = if (mem.eql(u8, name, "ws")) "ws?" else "sse?";
         },
@@ -444,7 +453,7 @@ pub fn update(s: *View, e: rt.Report) !void {
     }
     // A delta can change the last row without adding any visual lines.
     if (s.hidden_rows != 0) switch (e) {
-        .user, .text, .answer, .reasoning, .reasoning_done, .turn_incomplete, .tool_call, .tool_started, .tool_preview, .tool_summary => s.unread = true,
+        .user, .text, .answer, .reasoning, .reasoning_done, .turn_incomplete, .tool_call, .tool_started, .tool_preview, .tool_summary, .context_edited => s.unread = true,
         else => {},
     };
 }
@@ -768,11 +777,6 @@ fn caption(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block
             const x = pal.write(w, y, 0, label, .{ .fg = pal.muted, .bg = pal.surface });
             if (b.incomplete) _ = pal.write(w, y, x +| 2, m.feedback.incomplete, .{ .fg = pal.gold, .bg = pal.overlay });
         },
-        .divider => {
-            const msg = try a.print(" {s} ", .{b.doc.text.items});
-            pal.rule(w, y, pal.highlight_med);
-            _ = pal.write(w, y, (w.width -| theme.width(msg)) / 2, msg, .{ .fg = pal.muted });
-        },
         else => unreachable,
     }
 }
@@ -782,6 +786,16 @@ fn blockRow(a: A, pal: *const theme.Palette, win: v.Window, y: u16, b: *const Bl
     if (j + 1 == b.height()) return; // breathing room
     const row = b.doc.rows.items[j - b.header()];
     switch (b.kind) {
+        .divider => {
+            // A warning is transcript content: reflow it instead of ellipsizing away the changes.
+            const text = b.doc.text.items[row.start..row.end];
+            const x = (win.width -| theme.width(text)) / 2;
+            const color = if (b.edit_warning) pal.gold else pal.muted;
+            const rule: v.Style = .{ .fg = if (b.edit_warning) pal.gold else pal.highlight_med };
+            pal.fill(win, y, 0, x -| 1, "─", rule);
+            const edge = pal.write(win, y, x, text, .{ .fg = color });
+            pal.fill(win, y, edge +| 1, win.width, "─", rule);
+        },
         .user, .effects, .interruption => {
             pal.bar(win, y, pal.surface);
             const rail = if (b.kind == .effects) pal.love else if (b.kind == .interruption) pal.gold else pal.foam;
@@ -977,35 +991,55 @@ fn footer(s: *View, a: A, w: v.Window, tick: i64) !void {
     }
     const b = s.budget;
     const turn = try a.print("turn {d}", .{b.usage.turn});
-    const input = if (b.last_stale) "pre-edit" else if (b.last_in) |n| try tokens(a, n) else "?";
-    const metrics = try a.print("ctx {s}/{s} · {s}", .{ input, if (b.capacity == 0) "?" else try tokens(a, b.capacity), turn });
-    const bar_len = 8;
-    const cache = b.capacity == 0;
-    const pct = if (cache) b.cachePercent() else b.inputPercent();
-    const percent = if (pct) |p| try a.print(" {d}%{s}  ", .{ p, if (cache) " cache" else "" }) else " ?  ";
-    const meter_width = theme.width(metrics) + bar_len + theme.width(percent);
     const room = right -| left;
-    for ([_][]const u8{ "^O bash · ^P log · ^T think", "^O bash · ^P log", "^P log" }, 0..) |keys, i| {
-        if (room < theme.width(keys) + 2 + (if (i == 2) theme.width(turn) else if (i == 1) theme.width(metrics) else meter_width)) continue;
+    if (room < theme.width(turn)) return;
+
+    const hot = b.file.bytes >= b.file.limit * 3 / 4;
+    const file = if (hot or b.last_stale) blk: {
+        const mib = 1024 * 1024;
+        const size = if (b.file.bytes >= mib) try a.print("{d:.1}", .{@as(f64, @floatFromInt(b.file.bytes)) / mib}) else try bytes(a, b.file.bytes);
+        break :blk try a.print("{s}file {s}/{d} MiB · ", .{ if (b.last_stale) "edited · " else "", size, b.file.limit / mib });
+    } else "";
+    const current = if (b.last_stale) "" else try a.print("{s}/{s} · ", .{
+        if (b.last_in) |n| try tokens(a, n) else "—",
+        if (b.capacity == 0) "?" else try tokens(a, b.capacity),
+    });
+    const totals = if (b.usage.turn == 0) "" else try a.print("Σ {s}/{s} · ", .{ try tokens(a, b.usage.input), try tokens(a, b.usage.output) });
+    const bar_len = 8;
+    const pct = b.inputPercent();
+    const percent = if (pct) |p| try a.print(" ~{d}%  ", .{p}) else "";
+    var price: [24]u8 = undefined;
+    const cost = if (b.capacity == 0) try a.print(" · cost {s}", .{m.feedback.cost(&price, b.usage.cost_microusd)}) else "";
+
+    // Reserve complete labels, never fragments. Drop the bar before totals,
+    // and retain the file warning in preference to the token readout.
+    const minimum = theme.width(file) + theme.width(turn);
+    const compact = minimum + theme.width(current);
+    const detail = compact + theme.width(totals);
+    const full = detail + theme.width(cost) + if (pct != null) bar_len + theme.width(percent) else 0;
+    for ([_][]const u8{ "^O bash · ^P log · ^T think", "^O bash · ^P log", "^P log" }, [_]u16{ full, detail, minimum }) |keys, need| {
+        if (room < theme.width(keys) + 2 + need) continue;
         right -= theme.width(keys);
         _ = pal.write(w, y, right, keys, .{ .fg = pal.muted });
         right -= 2;
         break;
     }
-    const avail = right -| left;
-    const text = if (avail >= theme.width(metrics)) metrics else turn;
-    if (avail < theme.width(text)) return;
-    const size = if (avail >= meter_width) meter_width else theme.width(text);
+    const avail = right - left;
+    const size = if (avail >= full) full else if (avail >= detail) detail else if (avail >= compact) compact else if (avail >= minimum) minimum else theme.width(turn);
     var x = std.math.clamp((w.width - size) / 2, left, right - size);
-    if (avail >= meter_width) {
+    if (avail >= minimum) x = pal.write(w, y, x, file, .{ .fg = if (hot) pal.gold else pal.subtle });
+    if (avail >= full) {
         if (pct) |p| {
             const fill = (@as(u16, p) * bar_len + 50) / 100;
             pal.fill(w, y, x, x + fill, "━", .{ .fg = pal.iris });
             pal.fill(w, y, x + fill, x + bar_len, "─", .{ .fg = pal.highlight_med });
+            x = pal.write(w, y, x + bar_len, percent, quiet);
         }
-        x = pal.write(w, y, x + bar_len, percent, quiet);
     }
-    _ = pal.write(w, y, x, text, quiet);
+    if (avail >= compact) x = pal.write(w, y, x, current, quiet);
+    if (avail >= detail) x = pal.write(w, y, x, totals, quiet);
+    x = pal.write(w, y, x, turn, quiet);
+    if (avail >= full) _ = pal.write(w, y, x, cost, quiet);
 }
 pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     if (win.height == 0 or win.width == 0) return;
@@ -1721,4 +1755,116 @@ test "done owns its failure message in gold until the next turn; clean done stay
     try ui.update(.{ .status = .{ .done = .{ .msg = "bad" } } });
     ui.clearHistory();
     try t.expectEqual(0, ui.done_msg.items.len);
+}
+
+test "footer keeps last input, totals and shortcuts distinct through width changes" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const screen = try testWindow(a, 120, 9);
+    var editor: Editor = .{};
+    try editor.set(a, "X");
+    for ([_]u64{ 0, 922000 }, [_][]const u8{ "—/? · turn 0", "—/922.0k · turn 0" }) |cap, expected| {
+        try ui.update(.{ .budget = .{ .capacity = cap } });
+        try ui.render(a, screen, &editor);
+        const line = try rowText(a, screen, 8);
+        try t.expect(mem.find(u8, line, expected) != null);
+        for ([_][]const u8{ "%", "━", "─", "cache", "Σ" }) |bad| try t.expect(mem.find(u8, line, bad) == null);
+    }
+    const b: m.Budget = .{ .capacity = 922000, .last_in = 150200, .last_cached = 75000, .last_out = 50, .usage = .{ .context = 150250, .input = 420000, .output = 18400, .cached = 400000, .turn = 12 } };
+    try ui.update(.{ .budget = b });
+    var tiers: [5]bool = @splat(false);
+    var previous: usize = 0;
+    for (1..121) |cols| {
+        const w = theme.strip(screen, 0, @intCast(cols));
+        try ui.render(a, w, &editor);
+        const line = try rowText(a, w, 8);
+        try t.expectEqualStrings("X", w.readCell(if (cols < 3) 0 else 2, 6).?.char.grapheme);
+        try t.expectEqualStrings("●", w.readCell(@intFromBool(cols >= 3), 8).?.char.grapheme);
+        if (cols >= 10) try t.expect(mem.find(u8, line, "● idle") != null);
+        const tier: usize = if (mem.find(u8, line, "~16%") != null) 4 else if (mem.find(u8, line, "Σ") != null) 3 else if (mem.find(u8, line, "150.2k") != null) 2 else @intFromBool(mem.find(u8, line, "turn 12") != null);
+        try t.expect(tier >= previous);
+        tiers[tier] = true;
+        previous = tier;
+        if (tier >= 2) try t.expect(mem.find(u8, line, "150.2k/922.0k") != null);
+        if (tier >= 3) try t.expect(mem.find(u8, line, "Σ 420.0k/18.4k · turn 12") != null);
+        try t.expectEqual(tier == 4, mem.find(u8, line, "━─────── ~16%") != null);
+        if (cols >= 100) try t.expectEqual(4, tier);
+        if (cols >= 110) try t.expect(mem.endsWith(u8, line, "^O bash · ^P log · ^T think"));
+    }
+    for (tiers) |seen| try t.expect(seen);
+    try ui.update(.{ .budget = b.configured(0) });
+    try ui.render(a, screen, &editor);
+    const unknown = try rowText(a, screen, 8);
+    try t.expect(mem.find(u8, unknown, "150.2k/? · Σ 420.0k/18.4k · turn 12 · cost ?") != null);
+    for ([_][]const u8{ "%", "━", "─", "cache", "$0" }) |bad| try t.expect(mem.find(u8, unknown, bad) == null);
+}
+
+test "footer replaces stale share with file size and warns from exactly six MiB" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const w = try testWindow(a, 120, 9);
+    const root: m.Budget = .{ .capacity = 100 };
+    var b = root.measured(.{ .input = 43, .output = 6 });
+    const threshold = 6 * 1024 * 1024;
+    for ([_]bool{ false, true }) |stale| {
+        b.last_stale = stale;
+        for ([_]usize{ 123, threshold - 1, threshold }) |size| {
+            b.file.bytes = size;
+            try ui.update(.{ .budget = b });
+            try ui.render(a, w, &.{});
+            const line = try rowText(a, w, 8);
+            try t.expectEqual(!stale, mem.find(u8, line, "~43%  43/100") != null);
+            try t.expectEqual(stale, mem.find(u8, line, "edited · file ") != null);
+            try t.expect(mem.find(u8, line, "Σ 43/6 · turn 1") != null);
+            if (stale) {
+                for ([_][]const u8{ "%", "─", "━", "43/100" }) |bad| try t.expect(mem.find(u8, line, bad) == null);
+                if (size == 123) try t.expect(mem.find(u8, line, "123 B/8 MiB") != null);
+            }
+            if (mem.find(u8, line, "file ")) |at| {
+                try t.expectEqual(if (size == threshold) ui.palette().gold else ui.palette().subtle, w.readCell(theme.width(line[0..at]), 8).?.style.fg);
+            } else try t.expect(!stale and size < threshold);
+        }
+    }
+}
+
+test "edit divider wraps facts and warns in gold for each kind of changed history" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const screen = try testWindow(a, 120, 16);
+    for ([_]m.EditSummary{ .{}, .{ .users_removed = 1 }, .{ .users_added = 1 }, .{ .tools_altered = 1 } }, 0..) |change, i| {
+        var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+        var edit = change;
+        edit.before_bytes = 456;
+        edit.after_bytes = 87;
+        edit.before_rows = 8;
+        edit.after_rows = 3;
+        edit.after_notes = 1;
+        try ui.update(.{ .context_edited = edit });
+        for ([_]u16{ 120, 31 }) |width| {
+            const w = theme.strip(screen, 0, width);
+            ui.palette().canvas(w);
+            try ui.transcript(a, w, 0, "", "");
+            var text: Bytes = .empty;
+            for (0..ui.blocks.items[0].bodyCount()) |y| {
+                const line = try rowText(a, w, @intCast(y));
+                var it = v.unicode.graphemeIterator(line);
+                while (it.next()) |g| {
+                    if (mem.eql(u8, g.bytes(line), "─") or mem.eql(u8, g.bytes(line), " ")) continue;
+                    try t.expectEqual(if (i == 0) ui.palette().muted else ui.palette().gold, w.readCell(theme.width(line[0..g.start]), @intCast(y)).?.style.fg);
+                    try text.appendSlice(a, g.bytes(line));
+                }
+            }
+            try t.expectEqual(i != 0, mem.find(u8, text.items, "check/context") != null);
+            try t.expect(mem.find(u8, text.items, "contextedited·bytes456→87·rows8→3·notes1") != null);
+            if (i != 0) try t.expect(mem.find(u8, text.items, ([_][]const u8{ "usersremoved1", "added1", "toolsaltered1" })[i - 1]) != null);
+        }
+    }
 }

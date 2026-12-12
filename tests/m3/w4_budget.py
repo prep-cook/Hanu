@@ -1,0 +1,243 @@
+"""Real Bash edits, sealed receipts, full PTY repaints and both headless modes. Run via namespace.sh."""
+import json
+import os
+import pathlib
+import re
+import sys
+import termios
+import threading
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from fixture import Lab, Terminal, answer, complete, locate, outputs, project, setup, tool, users
+from w3_recovery import event, plain
+
+
+CAP = ['--context-window', '922000']
+GOLD = '246;193;119'
+PROMPTS = ['ORIGINAL', 'COMPRESS', 'REVISE']
+# The second edit rewrites a user without changing its count AND drops a different user.
+EDIT = '''import json, os, pathlib, sys
+p = pathlib.Path(os.environ['HANU_CONTEXT_FILE'])
+rows = [json.loads(line) for line in p.read_text().splitlines()]
+if sys.argv[1] == 'compress':
+    rows = [rows[0], rows[-1], dict(kind='note', text='short summary')]
+    print('REAL-OUTPUT')
+else:
+    assert rows.pop(0)['text'] == 'ORIGINAL'
+    for r in rows:
+        if r['kind'] == 'user':
+            r['text'] = 'REPLACED'
+        if r['kind'] == 'tool_output':
+            r['output'] = 'FORGED'
+tmp = p.with_suffix('.tmp')
+tmp.write_text(''.join(json.dumps(row, sort_keys=True) + '\\n' for row in rows))
+tmp.replace(p)
+'''
+
+
+def frame(t, title='Hanu', width=110):
+    # Never match a prior diff: resizing forces vaxis to redraw every cell.
+    at = len(t.raw)
+    width += termios.tcgetwinsize(t.fd)[1] == width
+    termios.tcsetwinsize(t.fd, (48, width))
+    start, end = b'\x1b[?2026h', b'\x1b[?2026l'
+    for _ in range(10):
+        t.until(at, [start])
+        pos = t.raw.index(start, at) + len(start)
+        t.until(pos, [end])
+        at = t.raw.index(end, pos)
+        raw = bytes(t.raw[pos:at]).decode()
+        rows = re.split(r'\x1b\[\d+;1H', raw)
+        text = [re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', row).strip() for row in rows]
+        if len(text) >= 49 and title in text[1] and text[2] == '─' * width:
+            return raw, '\n'.join(text[1:]), text[48]
+    raise AssertionError(('missing full repaint', title, width))
+
+
+def context(t):
+    at = t.submit('/context', None)
+    t.until(at, [b'(read only)'])
+    _, text, _ = frame(t, 'Context')
+    at = len(t.raw)
+    os.write(t.fd, b'q')
+    t.until(at, [b'Hanu'])
+    return text
+
+
+def warning(raw, text):
+    assert 'users removed 2, added 1' in text and 'tools altered 1' in text, text
+    for fact in ['check /context', 'users removed 2', 'tools altered 1']:
+        colors = re.findall(r'\x1b\[38;2;(\d+;\d+;\d+)m', raw[:raw.index(fact)])
+        assert colors[-1] == GOLD, (fact, colors[-1])
+
+
+def ledger(lab, sd, name):
+    meta, ctx, history = lab.snapshot(sd, name)
+    journal = [n for line in (sd/'session.jsonl').read_text().splitlines() for n in json.loads(line)['nodes']]
+    assert history == journal  # linear selected branch; `hanu log` must not read the edited projection
+    kinds = [n['kind'] for n in history]
+    assert [k['user_message']['text'] for k in kinds if 'user_message' in k] == PROMPTS
+    receipts = {k['tool_exec']['call_id']: k['tool_exec']['head_tail_output'] for k in kinds if 'tool_exec' in k}
+    assert receipts['compress'].startswith('REAL-OUTPUT\n\n[meter last_in=(pre-edit)/'), receipts
+    assert 'FORGED' not in receipts['compress'] and 'cost=?' in receipts['revise']
+    rows = [json.loads(line) for line in ctx.splitlines()]
+    assert [r['text'] for r in rows if r['kind'] == 'user'] == ['REPLACED', 'REVISE']
+    assert next(r for r in rows if r.get('call_id') == 'compress')['output'] == 'FORGED'
+    assert meta['context_edits'] == 2 and meta['usage']['turn'] == 6
+    assert (meta['usage']['context'], meta['usage']['input'], meta['usage']['output']) == (150200, 420000, 18400)
+    return meta, len(ctx.encode())
+
+
+def interactive(lab, waiting, release):
+    with Terminal('known', CAP) as t:
+        sd = locate()
+        footer = frame(t)[2]
+        assert '—/922.0k · turn 0' in footer and not any(c in footer for c in '%━─'), footer
+        t.submit('ORIGINAL')
+        t.submit('COMPRESS')
+        _, text, footer = frame(t)
+        assert 'context edited · bytes' in text and 'notes 1' in text and 'check /context' not in text, text
+        assert '39.8k/922.0k · Σ 229.8k/5.0k · turn 4' in footer, footer
+        at = t.submit('REVISE', 'working')
+        try:
+            assert waiting.wait(8)
+            stale_meta, ctx, _ = lab.snapshot(sd, 'pending')
+            assert stale_meta['usage']['turn'] == 5
+            raw, text, footer = frame(t)
+            warning(raw, text)
+            size = len(ctx.encode())
+            assert f'edited · file {size} B/8 MiB' in footer and not any(c in footer for c in '%━─'), footer
+            info = context(t)
+            for fact in ['last in 40000/922000(cfg) · pre-edit (stale)', 'users 2 · lineage_users 3',
+                         'User counts differ', 'session.jsonl', 'FORGED', f'{size} bytes / 8 MiB']:
+                assert fact in info, (fact, info)
+        finally:
+            release.set()
+        t.until(at, [t.osc('done')])
+        raw, text, footer = frame(t)
+        assert '━─────── ~16%  150.2k/922.0k · Σ 420.0k/18.4k · turn 6' in footer, footer
+        assert 'edited' not in footer and '^P log' in footer
+        info = context(t)
+        assert 'last in 150200/922000(cfg) · ~16% · cached 75100 · out 11400' in info, info
+        assert 'Σ in 420000 · cached 210000 (50%) · out 18400 · cost ? · turn 6' in info, info
+        assert '1 notes' in info and '2 context edits' in info and 'session.jsonl' in info
+        _, narrow, footer = frame(t, width=32)
+        assert '● done' in footer and 'turn 6' in footer and '❯' in narrow and 'Σ' not in footer, narrow
+        final, _ = ledger(lab, sd, 'interactive')
+        t.submit('/rewind ' + str(stale_meta['head']), 'idle')
+        raw, text, footer = frame(t)
+        warning(raw, text)
+        assert 'edited' in footer and '~16%' not in footer, footer
+    with Terminal('restored', [*CAP, '--resume', sd.name]) as t:
+        raw, text, footer = frame(t)
+        warning(raw, text)
+        assert 'edited · file' in footer and 'turn 5' in footer and '~' not in footer, footer
+        assert 'pre-edit (stale)' in context(t)
+        t.submit('/rewind ' + str(final['head']), 'idle')
+        assert 'last in 150200/922000(cfg) · ~16%' in context(t)
+    print('PTY: known capacity, clean compression, gold alert, stale → fresh, 32 columns, rewind and restore')
+
+
+def headless(lab):
+    with Terminal('unknown-initial') as t:
+        footer = frame(t)[2]
+        assert '—/? · turn 0 · cost ?' in footer and not any(c in footer for c in '%━─'), footer
+        info = context(t)
+        assert 'last in ?/? · ? · cached ? · out ?' in info and 'cached 0 (?)' in info, info
+        assert 'cost ?' in info and '$0' not in info and '0%' not in info, info
+    args = []
+    summaries = []
+    for i, prompt in enumerate(PROMPTS):
+        first, *events = lab.cli(*args, '-p', prompt, '--json-events')
+        sd = locate(first['session'])
+        args = ['--resume', sd.name]
+        assert first['meter'] == first['budget']['usage'] and first['budget']['capacity'] == 0
+        assert [v['summary'] for v in first['restored_edits']] == summaries
+        if i == 0:
+            assert all(first['budget'][key] is None for key in ['last_in', 'last_cached', 'last_out'])
+        assert not any('meter' in row or 'diagnostic' in row for row in events)
+        staged, fresh = [row['budget'] for row in events if 'budget' in row]
+        assert staged['last_stale'] == (i != 0) and not fresh['last_stale']
+        assert fresh['capacity'] == 0 and fresh['usage']['cost_microusd'] == 0
+        assert fresh['last_in'] == fresh['usage']['context'] and fresh['last_out'] > 0
+        if i:
+            change = event(events, 'context_edited')
+            summaries.append(change)
+            assert change['before_bytes'] == first['budget']['file']['bytes']
+            assert change['before_rows'] == first['budget']['file']['rows'] and change['after_notes'] == 1
+            assert change['after_rows'] + 3 == staged['file']['rows']
+            assert (change['users_removed'], change['users_added'], change['tools_altered']) == ((0, 0, 0) if i == 1 else (2, 1, 1))
+            assert f'file={change["after_bytes"]}/8388608' in outputs(lab.wires[-1][1])[-1]['output']
+    meta, size = ledger(lab, sd, 'json')
+    assert fresh['file']['bytes'] == size and fresh['file']['users'] == 2 and fresh['lineage_users'] == 3
+    restored = lab.cli(*args, '--json-events')[0]
+    assert restored['meter'] == meta['usage'] and restored['budget'] == fresh
+    assert [v['summary'] for v in restored['restored_edits']] == summaries
+    with Terminal('unknown', args) as t:
+        raw, text, footer = frame(t)
+        warning(raw, text)
+        assert '150.2k/? · Σ 420.0k/18.4k · turn 6 · cost ?' in footer and not any(c in footer for c in '%━─'), footer
+        info = context(t)
+        assert 'last in 150200/? · ? · cached 75100 · out 11400' in info and 'cost ?' in info and '$0' not in info, info
+    print('JSONL: typed budgets, exact EditSummary vs sealed receipts, immutable log, unknown-capacity PTY restore')
+
+    args = []
+    for i, prompt in enumerate(PROMPTS):
+        text = plain(lab, *args, '-p', prompt)
+        args = ['--resume', text.split(']')[0].split()[1]]
+        initial, staged, fresh = [line for line in text.splitlines() if line.startswith('[budget]')]
+        assert '$0' not in text and 'cost=?' in fresh and '/?' in fresh
+        if i == 0:
+            assert 'last_in=?/?' in initial and '0%' not in initial and 'turn=0' in initial
+        else:
+            assert '(pre-edit)/?' in staged and 'pre-edit' not in fresh
+            assert 'context edited · bytes' in text and 'rows' in text and 'notes 1' in text
+            assert ('[warning]' in text) == (i == 2), text
+    assert 'users removed 2, added 1 · tools altered 1' in text and 'check /context' in text
+    assert 'last_in=150200/? last_cached=75100 last_out=11400' in fresh and 'total_in=420000 cached=210000 (50%) total_out=18400' in fresh
+    ledger(lab, locate(args[1]), 'plain')
+    restored = plain(lab, *args)
+    assert fresh in restored and '[restored #' in restored and '[warning]' in restored and 'session.jsonl' in restored
+    plain(lab, *args, '-p', '/clear')
+    cleared = lab.cli(*args, '--json-events')[0]
+    assert not cleared['restored_edits'] and cleared['budget']['last_in'] is None
+    assert '[warning]' not in plain(lab, *args)
+    print('Plain: per-commit budget and warnings, stale and fresh lines, restored warnings and cleared lineage')
+
+
+def main():
+    setup()
+    (project/'edit.py').write_text(EDIT)
+    waiting, release = threading.Event(), threading.Event()
+
+    def reply(body, i, conn):
+        if body['input'][-1].get('role') == 'user':
+            index = PROMPTS.index(users(body)[-1])
+            item = tool(PROMPTS[index].lower(), ['printf seed', 'python3 edit.py compress', 'python3 edit.py revise'][index])
+            slot = 2 * index
+        else:
+            calls = outputs(body)
+            last = calls[-1]
+            index = PROMPTS.index(last['call_id'].upper())
+            cap = '922000(cfg)' if not release.is_set() else '?'
+            expected = '(pre-edit)' if index else '100000'
+            assert f'[meter last_in={expected}/{cap} ' in last['output'] and 'cost=?' in last['output'], last
+            if index == 2:
+                assert users(body) == ['REPLACED', 'REVISE'] and calls[0]['output'] == 'FORGED'
+                waiting.set()
+                assert release.wait(15)
+            item, slot = answer('acknowledged'), 2 * index + 1
+        packet = complete(str(i), item)
+        n = [100000, 50000, 40000, 39800, 40000, 150200][slot]
+        packet['response']['usage'] = dict(input_tokens=n, input_tokens_details=dict(cached_tokens=n//2),
+                                           output_tokens=[1000, 2000, 1000, 1000, 2000, 11400][slot])
+        return [packet], False
+
+    with Lab('w4', reply) as lab:
+        interactive(lab, waiting, release)
+        headless(lab)
+        assert len(lab.wires) == 18
+
+
+if __name__ == '__main__':
+    main()

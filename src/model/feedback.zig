@@ -64,16 +64,16 @@ pub fn failureSummary(a: A, s: m.TurnSummary) !?[]const u8 {
     return try a.print("Bash: {d} call{s} · {d} failed · {d} timed out · {d} cancelled", .{ s.total, if (s.total == 1) "" else "s", s.failed, s.timed_out, s.cancelled });
 }
 
-fn amount(buf: *[20]u8, n: ?u64) []const u8 {
+pub fn amount(buf: *[20]u8, n: ?u64) []const u8 {
     return std.fmt.bufPrint(buf, "{d}", .{n orelse return "?"}) catch unreachable;
 }
 
-fn cost(buf: *[24]u8, micro: u64) []const u8 {
+pub fn cost(buf: *[24]u8, micro: u64) []const u8 {
     if (micro == 0) return "?";
     return std.fmt.bufPrint(buf, "${d}.{d:0>6}", .{ micro / 1_000_000, micro % 1_000_000 }) catch unreachable;
 }
 
-fn capacity(buf: *[25]u8, n: u64) []const u8 {
+pub fn capacity(buf: *[25]u8, n: u64) []const u8 {
     if (n == 0) return "?";
     return std.fmt.bufPrint(buf, "{d}(cfg)", .{n}) catch unreachable;
 }
@@ -99,6 +99,11 @@ pub fn formatForModel(a: A, b: m.Budget, tool: m.ToolExec) ![]const u8 {
     });
 }
 
+pub fn inputShare(a: A, b: m.Budget) ![]const u8 {
+    if (b.last_stale) return "pre-edit (stale)";
+    return if (b.inputPercent()) |pct| try a.print("~{d}%", .{pct}) else "?";
+}
+
 pub fn budgetSummary(a: A, b: m.Budget) ![]const u8 {
     var input: [20]u8 = undefined;
     var cached: [20]u8 = undefined;
@@ -114,6 +119,11 @@ pub fn budgetSummary(a: A, b: m.Budget) ![]const u8 {
         u.turn,                    u.elapsed_s,                            b.file.bytes,               b.file.limit,                   b.file.rows,
         b.file.notes,              b.file.users,                           b.lineage_users,
     });
+}
+
+pub fn editWarning(e: m.EditSummary) ?[]const u8 {
+    if (e.users_removed == 0 and e.users_added == 0 and e.tools_altered == 0) return null;
+    return "check /context";
 }
 
 pub fn editSummary(a: A, e: m.EditSummary) ![]const u8 {
