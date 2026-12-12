@@ -1,0 +1,255 @@
+//! Exercise the public owner/observer API with a real SSE peer and real Bash.
+const std = @import("std");
+const t = std.testing;
+const Io = std.Io;
+const A = std.mem.Allocator;
+const R = @import("engine.zig");
+const m = @import("hanu_model");
+
+const Trace = struct {
+    a: A,
+    runtime: *R = undefined,
+    stop_at: ?std.meta.Tag(R.Report) = null,
+    events: std.ArrayList(R.Report) = .empty,
+
+    fn observe(ptr: *anyopaque, e: R.Report) !void {
+        const self: *Trace = @ptrCast(@alignCast(ptr));
+        // Consume event fields synchronously, like a JSONL observer.
+        const bytes = try std.json.Stringify.valueAlloc(self.a, e, .{});
+        try self.events.append(self.a, try std.json.parseFromSliceLeaky(R.Report, self.a, bytes, .{}));
+        if (e == .turn_incomplete) {
+            const session = &self.runtime.session;
+            try t.expect(!session.active);
+            try t.expect((try session.tree().get(session.meta.head)).kind.model_turn.status == .incomplete);
+        }
+        if (self.stop_at != std.meta.activeTag(e)) return;
+        self.stop_at = null;
+        if (e == .tool_preview) {
+            const session = &self.runtime.session;
+            const intents = try session.pendingIntents(self.a);
+            try t.expectEqual(2, intents.len);
+            try t.expectEqualStrings("two", intents[1].call_id);
+            try t.expect(std.mem.endsWith(u8, intents[1].cwd, "/sub/nested"));
+            try self.runtime.post(.ack_effects);
+        }
+        try self.runtime.post(.cancel);
+    }
+
+    fn interruption(self: Trace) ![]const m.CallFact {
+        const all = self.events.items;
+        try t.expect(all.len >= 3);
+        const tail = all[all.len - 3 ..];
+        try t.expect(tail[0] == .reconciled and tail[1] == .interrupted and tail[2] == .status and tail[2].status == .idle);
+        try t.expect(!tail[0].reconciled.workspace_reverted and tail[0].reconciled.action == .cancel);
+        try t.expectEqual(m.Action.cancel, tail[1].interrupted.action);
+        return tail[1].interrupted.calls;
+    }
+};
+
+fn serve(listener: *Io.net.Server, replies: []const []const u8, hold: bool) !void {
+    for (replies) |reply| {
+        const stream = try listener.accept(t.io);
+        defer stream.close(t.io);
+        var in: [8192]u8 = undefined;
+        var out: [1024]u8 = undefined;
+        var reader = stream.reader(t.io, &in);
+        var writer = stream.writer(t.io, &out);
+        var server = std.http.Server.init(&reader.interface, &writer.interface);
+        var req = try server.receiveHead();
+        _ = try req.readerExpectNone(&.{}).discardRemaining();
+        try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+        try writer.interface.writeAll(reply);
+        try writer.interface.flush();
+        if (hold) try t.expectError(error.EndOfStream, reader.interface.takeByte());
+    }
+}
+fn exercise(trace: *Trace, dir: Io.Dir, replies: []const []const u8, failure: ?anyerror) !void {
+    const a = trace.a;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
+    const opts: R.Options = .{ .model = "local", .session_id = "s", .link = .{
+        .url = url,
+        .key = "fixture",
+        .mode = .sse,
+        .idle_timeout_ms = 3000,
+        .policy = .{ .max_attempts = 2, .retry_on_midstream_drop = trace.stop_at == .retrying, .jitter = false },
+    } };
+    var base = std.process.Environ.Map.init(a);
+    try base.put("PATH", t.environ.getPosix("PATH").?);
+    var r = try R.init(t.allocator, t.io, dir, &base, try dir.realPathFileAlloc(t.io, ".", a), opts, false, .{ .ptr = trace, .receive = Trace.observe });
+    defer r.deinit();
+    trace.runtime = &r;
+    var peer = try t.io.concurrent(serve, .{ &listener, replies, trace.stop_at == .tool_ready });
+    defer peer.cancel(t.io) catch {};
+    if (failure) |err| try t.expectError(err, r.run("go")) else try r.run("go");
+    try peer.await(t.io);
+    try t.expect(!r.session.active and r.session.meta.intents.len == 0 and r.session.meta.intent_details.len == 0);
+    if (failure != null and failure.? == error.Canceled) try t.expectEqual(m.NodeId.root, r.session.meta.head);
+}
+
+fn complete(comptime items: []const u8) []const u8 {
+    return "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[" ++ items ++ "],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n";
+}
+const sealed =
+    \\data: {"type":"response.output_text.delta","delta":"draft"}
+    \\
+    \\data: {"type":"response.reasoning_summary_text.delta","delta":"thinking"}
+    \\
+    \\data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","name":"bash","call_id":"waiting","arguments":"{\"command\":\"touch never\"}"}}
+    \\
+    \\
+;
+
+test "cancel a running Bash batch: finished, cancelled, not_started" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var trace: Trace = .{ .a = ar.allocator(), .stop_at = .tool_preview };
+    try tmp.dir.createDirPath(t.io, "sub/nested");
+    const batch = complete(
+        \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"touch kept; cd sub\"}"},
+        \\data: {"type":"function_call","name":"bash","call_id":"two","arguments":"{\"command\":\"while :; do echo busy; sleep 0.1; done\",\"cwd\":\"nested\",\"timeout_s\":5}"},
+        \\data: {"type":"function_call","name":"bash","call_id":"three","arguments":"{\"command\":\"touch never\"}"}
+    );
+    try exercise(&trace, tmp.dir, &.{batch}, error.Canceled);
+    const calls = try trace.interruption();
+    try t.expectEqual(3, calls.len);
+    for (calls, [_][]const u8{ "one", "two", "three" }, [_]m.CallState{ .ok, .cancelled, .not_started }) |call, id, state| {
+        try t.expectEqualStrings(id, call.call_id);
+        try t.expectEqual(state, call.state);
+    }
+    try tmp.dir.access(t.io, "kept", .{});
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "sub/never", .{}));
+    for (trace.events.items) |event| {
+        if (event == .diagnostic and std.mem.find(u8, event.diagnostic, "refused") != null) break;
+    } else return error.MissingLiveRefusal;
+}
+
+test "cancel at ready includes sealed plan; rollback drops it before retry sleep" {
+    for ([_]std.meta.Tag(R.Report){ .tool_ready, .retrying }) |stop| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        var trace: Trace = .{ .a = ar.allocator(), .stop_at = stop };
+        try exercise(&trace, tmp.dir, &.{sealed}, error.Canceled);
+        const calls = try trace.interruption();
+        try t.expectEqual(@as(usize, if (stop == .tool_ready) 1 else 0), calls.len);
+        if (stop == .tool_ready) {
+            try t.expectEqualStrings("waiting", calls[0].call_id);
+            try t.expectEqual(m.CallState.not_started, calls[0].state);
+        }
+        var rolled_back = false;
+        for (trace.events.items) |event| switch (event) {
+            .rollback => rolled_back = true,
+            .tool_started, .turn_incomplete => return error.UnexpectedPublication,
+            else => {},
+        };
+        try t.expectEqual(stop == .retrying, rolled_back);
+        try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "never", .{}));
+    }
+}
+
+test "incomplete report follows durable sealed turn but context stays empty" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var trace: Trace = .{ .a = a };
+    try exercise(&trace, tmp.dir, &.{sealed}, error.ProviderFailed);
+    const all = trace.events.items;
+    try t.expect(all[all.len - 2] == .turn_incomplete and all[all.len - 1].status == .@"error");
+    const event = all[all.len - 2].turn_incomplete;
+    try t.expectEqualStrings("draft", event.text);
+    try t.expectEqualStrings("thinking", event.reasoning);
+    try t.expectEqualStrings("drop", event.reason);
+    try t.expectEqual(1, event.calls.len);
+    try t.expectEqualStrings("waiting", event.calls[0].call_id);
+    const bytes = try tmp.dir.readFileAlloc(t.io, "working/context.jsonl", a, .unlimited);
+    try t.expectEqualStrings("", bytes);
+    try m.context.validateWorkingContext(a, bytes, &.{});
+    var log: Io.Writer.Allocating = .init(a);
+    try R.log(t.allocator, t.io, tmp.dir, &log.writer);
+    var lines = std.mem.tokenizeScalar(u8, log.written(), '\n');
+    _ = lines.next();
+    _ = lines.next();
+    const stored = (try std.json.parseFromSliceLeaky(m.EventNode, a, lines.next().?, .{})).kind.model_turn;
+    try t.expect(stored.status == .incomplete and lines.next() == null);
+    try t.expectEqualDeep(event.calls, stored.tool_calls);
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "never", .{}));
+}
+
+test "done summarizes only committed failed or timed out calls across batches" {
+    const success = complete(
+        \\{"type":"function_call","name":"bash","call_id":"ok","arguments":"{\"command\":\"true\"}"}
+    );
+    const failed = complete(
+        \\{"type":"function_call","name":"bash","call_id":"bad","arguments":"{\"command\":\"false\"}"},
+        \\data: {"type":"function_call","name":"bash","call_id":"slow","arguments":"{\"command\":\"sleep 5\",\"timeout_s\":1}"}
+    );
+    const replies = [_][]const u8{ failed, success, complete("") };
+    for (0..3) |start| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        var trace: Trace = .{ .a = ar.allocator() };
+        try exercise(&trace, tmp.dir, replies[start..], null);
+        const done = trace.events.getLast().status.done;
+        if (start == 0) {
+            try t.expect(done.msg != null);
+            try t.expectEqualStrings("Bash: 3 calls · 1 failed · 1 timed out · 0 cancelled", done.msg.?);
+        } else try t.expect(done.msg == null);
+    }
+}
+
+test "only explicit idle ack unlocks a recovered session; refusals do not flash working" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var base = std.process.Environ.Map.init(a);
+    const opts: R.Options = .{ .model = "offline", .session_id = "s", .link = .{ .url = "http://fixture.invalid", .key = "" } };
+    {
+        var r = try R.init(t.allocator, t.io, tmp.dir, &base, "/", opts, false, .{});
+        defer r.deinit();
+        try r.session.markIntent(try r.session.begin(a), .{ .call_id = "crash", .command = "touch unknown", .cwd = "/" });
+    }
+    var trace: Trace = .{ .a = a };
+    var r = try R.init(t.allocator, t.io, tmp.dir, &base, "/", opts, true, .{ .ptr = &trace, .receive = Trace.observe });
+    defer r.deinit();
+    const before = try tmp.dir.statFile(t.io, "meta.json", .{});
+    try t.expectError(error.InvalidCommand, R.control("/ack-effects now"));
+    try t.expectError(error.InvalidCommand, R.control("/ack-effects\tforce"));
+    for ([_][]const u8{ "/rewind root", "/branch new", "/clear", "/segment" }) |line| {
+        try r.post((try R.control(line)).?);
+        try t.expectError(error.EffectsUnknown, r.drainCommands());
+    }
+    try t.expectError(error.EffectsUnknown, r.run("no"));
+    try t.expectEqual(0, trace.events.items.len);
+    try t.expectEqual(before.inode, (try tmp.dir.statFile(t.io, "meta.json", .{})).inode);
+    r.link.previous = try t.allocator.dupe(u8, "old-prefix");
+    try r.post((try R.control("/ack-effects")).?);
+    try r.drainCommands();
+    try t.expect(r.link.previous == null and r.session.meta.intents.len == 0);
+    try t.expectEqual(2, trace.events.items.len);
+    const resolved = trace.events.items[0].effects_resolved;
+    try t.expectEqualStrings("main", resolved.branch);
+    try t.expectEqual(m.NodeId.root, resolved.head);
+    try t.expectEqual(1, resolved.cleared);
+    try t.expect(trace.events.items[1].status == .idle);
+    try r.post(.ack_effects);
+    try r.drainCommands();
+    try t.expect(trace.events.getLast() == .diagnostic);
+    try r.post(.clear);
+    try r.drainCommands();
+    const all = trace.events.items;
+    try t.expectEqual(m.Action.clear, all[all.len - 2].reconciled.action);
+    try t.expect(trace.events.getLast().status == .idle);
+    for (all) |event| try t.expect(event != .interrupted);
+}

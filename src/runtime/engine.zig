@@ -26,7 +26,20 @@ pub fn control(line: []const u8) !?Command {
         if (name.len > 96) return error.InvalidCommand;
         for (name) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "-._/", c) == null) return error.InvalidCommand;
         break :blk .{ .branch = .{ .name = name, .head = if (words.next()) |v| try nodeId(v) else null } };
-    } else if (eql(u8, verb, "/rewind")) .{ .rewind = try nodeId(words.next() orelse return error.InvalidCommand) } else if (eql(u8, verb, "/segment")) .segment else if (eql(u8, verb, "/clear")) .clear else if (eql(u8, verb, "/cancel")) .cancel else if (eql(u8, verb, "/retry")) return try retryCommand(line) else return null;
+    } else if (eql(u8, verb, "/rewind"))
+        .{ .rewind = try nodeId(words.next() orelse return error.InvalidCommand) }
+    else if (eql(u8, verb, "/segment"))
+        .segment
+    else if (eql(u8, verb, "/clear"))
+        .clear
+    else if (eql(u8, verb, "/cancel"))
+        .cancel
+    else if (eql(u8, verb, "/ack-effects"))
+        .ack_effects
+    else if (eql(u8, verb, "/retry"))
+        return try retryCommand(line)
+    else
+        return null;
     if (words.next() != null) return error.InvalidCommand;
     return cmd;
 }
@@ -36,10 +49,58 @@ fn nodeId(s: []const u8) !m.NodeId {
     return @fromBackingInt(std.fmt.parseUnsigned(u64, s, 10) catch return error.InvalidCommand);
 }
 pub const Options = struct { link: tr.Options, model: []const u8, context_window: u64 = 0, session_id: []const u8, reasoning_effort: []const u8 = "medium", store: bool = false, skills: []const []const u8 = &.{} };
-pub const Report = union(enum) { inspect: Mail.Inspect, reconciled: struct { branch: []const u8, head: m.NodeId }, diagnostic: []const u8, user: []const u8, tool_call: m.Call, tool_preview: struct { id: []const u8, text: []const u8, total: u64 }, tool_summary: struct { id: []const u8, output: []const u8, code: ?u8, failed: bool, timed_out: bool = false, cancelled: bool = false, bytes: u64, ms: u64, archive: ?[]const u8 = null }, reasoning_done: []const u8, steering_count: usize, context_edited, connecting: []const u8, link_state: struct { name: []const u8, seq: u64 }, status: m.ProgramStatus, text: []const u8, reasoning: []const u8, answer: []const u8, cwd: []const u8, tool_ready: []const u8, tool_started: []const u8, tool_finished: []const u8, meter: m.MeterSnapshot, retrying: struct { epoch: m.Epoch, attempt: u8, max_attempts: u8, wait_ms: u32, reason: []const u8 }, retry_enabled: bool, rollback, steering_full };
+pub const Report = union(enum) {
+    inspect: Mail.Inspect,
+    reconciled: struct { branch: []const u8, head: m.NodeId, action: m.Action, workspace_reverted: bool = false },
+    interrupted: m.Interruption,
+    effects_resolved: struct { branch: []const u8, head: m.NodeId, cleared: usize },
+    turn_incomplete: struct { text: []const u8, reasoning: []const u8, calls: []const m.Call, reason: []const u8 },
+    diagnostic: []const u8,
+    user: []const u8,
+    tool_call: m.Call,
+    tool_preview: struct { id: []const u8, text: []const u8, total: u64 },
+    tool_summary: struct { id: []const u8, output: []const u8, code: ?u8, failed: bool, timed_out: bool = false, cancelled: bool = false, bytes: u64, ms: u64, archive: ?[]const u8 = null, log_incomplete: bool = false },
+    reasoning_done: []const u8,
+    steering_count: usize,
+    context_edited,
+    connecting: []const u8,
+    link_state: struct { name: []const u8, seq: u64 },
+    status: m.ProgramStatus,
+    text: []const u8,
+    reasoning: []const u8,
+    answer: []const u8,
+    cwd: []const u8,
+    tool_ready: []const u8,
+    tool_started: []const u8,
+    tool_finished: []const u8,
+    meter: m.MeterSnapshot,
+    retrying: struct { epoch: m.Epoch, attempt: u8, max_attempts: u8, wait_ms: u32, reason: []const u8 },
+    retry_enabled: bool,
+    rollback,
+    steering_full,
+};
 pub const Observer = struct { ptr: ?*anyopaque = null, receive: ?*const fn (*anyopaque, Report) anyerror!void = null };
-const Batch = struct { guard: Store.Guard, shell: m.ShellSnapshot, results: std.ArrayList(m.ToolExec) = .empty, meter: m.MeterSnapshot };
-const Target = struct { head: m.NodeId, branch: []const u8 };
+const Batch = struct {
+    guard: Store.Guard,
+    shell: m.ShellSnapshot,
+    meter: m.MeterSnapshot,
+    first_node: usize = 0,
+    planned: []const m.Call = &.{},
+    results: std.ArrayList(m.ToolExec) = .empty,
+
+    fn facts(b: *const Batch, a: A, tree: m.EventTree) ![]const m.CallFact {
+        var calls: std.ArrayList(m.CallFact) = .empty;
+        // Earlier batches of this prompt are already durable. Only the current
+        // batch borrows the attempt's plan and the joined prefix of receipts.
+        for (tree.nodes[b.first_node..]) |node| if (node.kind == .tool_exec) {
+            try calls.append(a, .finished(node.kind.tool_exec));
+        };
+        for (b.results.items) |tool| try calls.append(a, .finished(tool));
+        for (b.planned[b.results.items.len..]) |call| try calls.append(a, .{ .call_id = call.call_id, .command = call.args.command, .state = .not_started });
+        return calls.items;
+    }
+};
+const Target = struct { head: m.NodeId, branch: []const u8, action: m.Action };
 io: Io,
 gpa: A,
 base: *const std.process.Environ.Map,
@@ -99,7 +160,16 @@ pub fn post(r: *Runtime, c: Command) !void {
 fn command(r: *Runtime, c: Command) !void {
     switch (c) {
         .inspect => |kind| try r.report(.{ .inspect = kind }),
+        .ack_effects => {
+            if (r.session.active) return r.report(.{ .diagnostic = "Turn active; /ack-effects refused" });
+            if (r.session.meta.intents.len == 0) return r.report(.{ .diagnostic = "No pending effects to acknowledge" });
+            const cleared = try r.session.acknowledgeEffects();
+            r.link.reset();
+            try r.report(.{ .effects_resolved = .{ .branch = r.session.meta.branch, .head = r.session.meta.head, .cleared = cleared } });
+            try r.set(.idle);
+        },
         .steer => |v| {
+            if (!r.session.active and r.session.meta.intents.len != 0) return error.EffectsUnknown;
             if (r.target != null) return;
             if (r.steered == 16) {
                 try r.report(.steering_full);
@@ -113,7 +183,8 @@ fn command(r: *Runtime, c: Command) !void {
             if (on) |v| r.link.opts.policy.enabled = v;
             try r.report(.{ .retry_enabled = r.link.opts.policy.enabled });
         },
-        else => {
+        inline .cancel, .clear, .segment, .rewind, .branch => |_, tag| {
+            if (!r.session.active and r.session.meta.intents.len != 0) return error.EffectsUnknown;
             const id = switch (c) {
                 .rewind => |v| v,
                 .clear => m.NodeId.root,
@@ -124,7 +195,7 @@ fn command(r: *Runtime, c: Command) !void {
             if (!r.session.boundary(id)) return error.NotCommittedBoundary;
             const copy = try r.gpa.dupe(u8, branch);
             if (r.target) |old| r.gpa.free(old.branch);
-            r.target = .{ .head = id, .branch = copy };
+            r.target = .{ .head = id, .branch = copy, .action = @field(m.Action, @tagName(tag)) };
             r.epoch = @fromBackingInt(try std.math.add(u64, @backingInt(r.epoch), 1));
             r.fence.invalidate();
             r.stop.store(true, .release);
@@ -137,16 +208,23 @@ fn takeTarget(r: *Runtime) ?Target {
     return target;
 }
 /// The owner has already advanced the epoch, fenced sends and joined the old task.
-fn reconcileTo(r: *Runtime, target: Target, joined: ?Store.Joined) !void {
-    try r.session.selectHead(target.branch, target.head, joined);
+fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
+    defer r.gpa.free(target.branch);
+    try r.session.selectHead(target.branch, target.head, if (live) |b| .{ .guard = b.guard, .results = b.results.items } else null);
     r.link.reset();
     r.dropSteering();
     r.meter = r.configuredMeter();
     try r.report(.{ .cwd = r.session.meta.cwd });
     try r.report(.{ .meter = r.meter });
     try r.report(.{ .steering_count = 0 });
-    try r.report(.{ .reconciled = .{ .branch = r.session.meta.branch, .head = r.session.meta.head } });
+    try r.report(.{ .reconciled = .{ .branch = r.session.meta.branch, .head = r.session.meta.head, .action = target.action } });
+    if (live) |b| {
+        var ar = std.heap.ArenaAllocator.init(r.gpa);
+        defer ar.deinit();
+        try r.report(.{ .interrupted = .{ .action = target.action, .calls = try b.facts(ar.allocator(), r.session.tree()) } });
+    }
     try r.set(.idle);
+    if (live != null) return error.Reconciled;
 }
 const Publish = struct {
     rt: *Runtime,
@@ -196,7 +274,7 @@ fn timer(p: Publish, t: tr.Ticket, ms: u32) void {
     const wake = t.wait(p.rt.io, ms) catch null;
     p.rt.queue.post(p.rt.io, p.rt.gpa, .{ .key = p.key, .data = .{ .wake = wake } }) catch unreachable;
 }
-fn wait(r: *Runtime, a: A, batch: *Batch, key: Mail.Key, k: Mail.Kind, f: *Io.Future(void)) anyerror!?tr.Ticket {
+fn wait(r: *Runtime, key: Mail.Key, k: Mail.Kind, f: *Io.Future(void)) anyerror!?tr.Ticket {
     errdefer {
         r.stop.store(true, .release);
         f.cancel(r.io);
@@ -222,7 +300,6 @@ fn wait(r: *Runtime, a: A, batch: *Batch, key: Mail.Key, k: Mail.Kind, f: *Io.Fu
                     .text => |v| try r.report(.{ .text = v }),
                     .reasoning => |v| try r.report(.{ .reasoning = v }),
                     .ready => |call| {
-                        try r.dispatch(a, batch, key, .parameters, &.{call});
                         try r.report(.{ .tool_call = call });
                         try r.report(.{ .tool_ready = call.call_id });
                     },
@@ -244,17 +321,16 @@ fn wait(r: *Runtime, a: A, batch: *Batch, key: Mail.Key, k: Mail.Kind, f: *Io.Fu
         }
     }
 }
-fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, phase: enum { parameters, completed }, calls: []const m.Call) anyerror!void {
-    if (phase != .completed) return;
-    r.executeCalls(a, b, key, calls) catch |err| {
+fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key) anyerror!void {
+    r.executeCalls(a, b, key) catch |err| {
         if (b.results.items.len != 0 and b.results.items.len == r.session.meta.intents.len) try r.session.selectHead(r.session.meta.branch, b.guard.pre_head, .{ .guard = b.guard, .results = b.results.items });
         return err;
     };
 }
-fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key, calls: []const m.Call) !void {
-    try b.results.ensureUnusedCapacity(a, calls.len);
-    for (calls) |call| try r.session.checkIntent(b.guard, call.call_id); // preflight the entire set before the first spawn
-    for (calls) |call| {
+fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
+    try b.results.ensureUnusedCapacity(a, b.planned.len);
+    for (b.planned) |call| try r.session.checkIntent(b.guard, call.call_id); // preflight the entire set before the first spawn
+    for (b.planned) |call| {
         if (r.target != null) break; // never claim an unlaunched call as a joined result
         // Never use model-controlled IDs as filesystem paths. A name is unique to this turn and call.
         const artifact = try a.print("artifacts/{d}-{s}.log", .{ @backingInt(b.guard.epoch), m.BlobHash.of(call.call_id).hex() });
@@ -267,45 +343,45 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key, calls: []const m.Ca
         const env = [_]m.EnvEntry{.{ .key = "HANU_CONTEXT_FILE", .value = draft }};
         var job: ExecJob = .{ .pub_ = .{ .rt = r, .key = key }, .a = a, .shell = b.shell, .call = call, .opts = .{ .scratch = r.session.dir, .host_env = &env, .spill = &w.interface, .spill_path = dest, .call_id = call.call_id, .cancel = &r.stop } };
         errdefer if (!job.authorized.isSet()) r.session.dir.deleteFile(r.io, artifact) catch {};
+        const cwd = try exec.effectiveCwd(a, b.shell, call.args);
         try r.report(.{ .tool_call = call });
         try r.report(.{ .tool_started = call.call_id });
         var f = try r.io.concurrent(ExecJob.run, .{&job});
-        r.session.markIntent(b.guard, call.call_id) catch |err| {
+        r.session.markIntent(b.guard, .{ .call_id = call.call_id, .command = call.args.command, .cwd = cwd }) catch |err| {
             f.cancel(r.io);
             return err;
         };
         job.authorized.set(r.io);
         // wait joins the worker even on observer error. Preserve any concrete receipt first.
         var wait_error: ?anyerror = null;
-        _ = r.wait(a, b, key, .exec, &f) catch |err| blk: {
+        _ = r.wait(key, .exec, &f) catch |err| blk: {
             wait_error = err;
             break :blk null;
         };
-        var result = job.out catch |err| switch (err) {
-            error.FileNotFound, error.NotDir, error.InvalidCommand, error.NoExecutable, error.PermissionDenied, error.AccessDenied, error.Canceled => m.ToolExec{ .call_id = call.call_id, .command = call.args.command, .cancelled = err == error.Canceled, .head_tail_output = @errorName(err) },
+        const result = job.out catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.InvalidCommand, error.NoExecutable, error.PermissionDenied, error.AccessDenied, error.Canceled => m.ToolExec{ .call_id = call.call_id, .command = call.args.command, .effective_cwd = cwd, .cancelled = err == error.Canceled, .head_tail_output = @errorName(err) },
             else => return err,
         };
-        if (r.target != null) {
-            result.cancelled = true;
-            result.next_shell = null;
-        }
         b.results.appendAssumeCapacity(result);
         if (result.spill_path == null) try r.session.dir.deleteFile(r.io, artifact);
         if (wait_error) |err| return err;
+        // A navigation racing an already reaped child must not relabel its receipt.
+        if (key.epoch != r.epoch) break;
         if (result.next_shell) |shell| b.shell = shell;
-        if (key.epoch == r.epoch) try r.report(.{ .tool_summary = .{
+        try r.report(.{ .tool_summary = .{
             .id = call.call_id,
             .output = result.head_tail_output,
             .code = result.exit_code,
-            .failed = result.cancelled or result.timed_out or result.exit_code != 0,
+            .failed = result.state() != .ok,
             .timed_out = result.timed_out,
             .cancelled = result.cancelled,
             .bytes = result.total_bytes,
             .ms = result.duration_ms,
             .archive = result.spill_path,
+            .log_incomplete = result.log_incomplete,
         } });
         b.results.items[b.results.items.len - 1].head_tail_output = try b.meter.formatForModel(a, result);
-        if (key.epoch == r.epoch) try r.report(.{ .tool_finished = call.call_id });
+        try r.report(.{ .tool_finished = call.call_id });
     }
 }
 fn blobs(r: *Runtime, a: A, rows: []const m.context.Row) ![]const m.context.ResolvedBlob {
@@ -325,6 +401,9 @@ fn retryStatus(r: *Runtime, attempt: u8, max: u8, ms: u32, f: provider.segment.F
     try r.report(.{ .retrying = .{ .epoch = r.epoch, .attempt = attempt, .max_attempts = max, .wait_ms = ms, .reason = reason } });
 }
 fn loop(r: *Runtime, prompt: ?[]const u8) !void {
+    if (r.session.meta.intents.len != 0) return error.EffectsUnknown;
+    const first_node = r.session.tree().nodes.len;
+    var summary: m.TurnSummary = .{};
     var original: ?[]const u8 = prompt;
     var new_outputs: usize = 0;
     if (r.opts.link.key.len == 0) {
@@ -339,7 +418,7 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
         const a = ar.allocator();
         const g = try r.session.begin(a);
         const snap = g.snapshot;
-        var batch: Batch = .{ .guard = g, .shell = snap.shell, .meter = r.meter };
+        var batch: Batch = .{ .guard = g, .shell = snap.shell, .meter = r.meter, .first_node = first_node };
         var nodes: std.ArrayList(m.NodeKind) = .empty;
         var msgs: std.ArrayList([]const u8) = .empty;
         if (original) |v| {
@@ -372,8 +451,14 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
             const rows = try provider.codec.rows(tmp, snap.bytes, if (full) null else new_outputs);
             var job: ModelJob = .{ .pub_ = .{ .rt = r, .key = key }, .a = tmp, .budget = budget, .t = ticket, .input = .{ .instructions = instructions, .history = rows, .blobs = if (full) try r.blobs(tmp, rows) else &.{}, .messages = msgs.items, .model = r.opts.model, .effort = r.opts.reasoning_effort, .store = r.opts.store } };
             var f = try r.io.concurrent(ModelJob.run, .{&job});
-            _ = try r.wait(a, &batch, key, .model, &f);
-            if (r.target != null) return error.Canceled;
+            _ = try r.wait(key, .model, &f);
+            // Observe the joined stream, not a (possibly dropped) preview. Both
+            // complete and sealed-only plans live until this attempt is released.
+            batch.planned = if (job.out) |out| switch (out) {
+                .complete => |v| v.model.tool_calls,
+                .failed => |failure| failure.partial.tool_calls,
+            } else |_| &.{};
+            if (r.takeTarget()) |nav| return r.reconcileTo(nav, &batch);
             if (r.link.last_wire) |wire| try r.report(.{ .link_state = .{ .name = @tagName(wire), .seq = r.link.segment_seq } });
             switch (try job.out) {
                 .failed => |failure| {
@@ -385,16 +470,24 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
                             if (failure.why.partial or d == .incomplete) {
                                 try nodes.append(a, .{ .model_turn = failure.partial });
                                 _ = try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds());
+                                try r.report(.{ .turn_incomplete = .{
+                                    .text = failure.partial.assistant_text,
+                                    .reasoning = failure.partial.reasoning_summary,
+                                    .calls = failure.partial.tool_calls,
+                                    .reason = r.provider_error.?,
+                                } });
                             }
                             return error.ProviderFailed;
                         },
                         .retry => |ms| {
+                            batch.planned = &.{};
                             if (failure.why.partial) try r.report(.rollback);
                             ticket = r.fence.issue();
                             try r.retryStatus(budget.used + 1, r.link.opts.policy.max_attempts, ms, failure.why);
                             const retry_key: Mail.Key = .{ .epoch = r.epoch, .attempt = ticket.generation };
                             var waiter = try r.io.concurrent(timer, .{ Publish{ .rt = r, .key = retry_key }, ticket, ms });
-                            const wake = try r.wait(a, &batch, retry_key, .timer, &waiter);
+                            const wake = try r.wait(retry_key, .timer, &waiter);
+                            if (r.takeTarget()) |nav| return r.reconcileTo(nav, &batch);
                             if (!r.link.opts.policy.enabled) return error.RetryDisabled;
                             ticket = wake orelse return error.Canceled;
                             continue;
@@ -412,18 +505,12 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
                     batch.meter.include(recorded.usage);
                     if (recorded.reasoning_summary.len != 0) try r.report(.{ .reasoning_done = recorded.reasoning_summary });
                     try nodes.append(a, .{ .model_turn = recorded });
-                    try r.dispatch(a, &batch, key, .completed, v.model.tool_calls);
-                    // One terminal decision owns the request and the joined results. Either
-                    // select the requested boundary with proof of reap, OR publish this turn.
-                    const navigation = r.takeTarget();
-                    defer if (navigation) |nav| r.gpa.free(nav.branch);
-                    if (key.epoch != r.epoch) {
-                        try r.reconcileTo(navigation.?, .{ .guard = g, .results = batch.results.items });
-                        return error.Reconciled;
-                    }
+                    try r.dispatch(a, &batch, key);
+                    if (r.takeTarget()) |nav| return r.reconcileTo(nav, &batch);
                     for (batch.results.items) |result| try nodes.append(a, .{ .tool_exec = result });
                     const before = r.session.tree().nodes.len;
                     const committed = try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds());
+                    for (batch.results.items) |result| summary.include(result);
                     if (committed.diagnostic) |why| try r.report(.{ .diagnostic = why });
                     if (r.session.tree().nodes[before].kind == .context_edit) {
                         r.link.reset();
@@ -435,7 +522,7 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
                     if (v.model.assistant_text.len != 0) try r.report(.{ .answer = v.model.assistant_text });
                     new_outputs = v.model.tool_calls.len;
                     if (new_outputs == 0 and r.steered == 0) {
-                        try r.set(.{ .done = .{} });
+                        try r.set(.{ .done = .{ .msg = try m.feedback.failureSummary(a, summary) } });
                         return;
                     }
                     break;
@@ -448,13 +535,9 @@ pub fn run(r: *Runtime, prompt: ?[]const u8) !void {
     r.provider_error = null;
     r.stop.store(false, .release);
     r.loop(prompt) catch |err| {
-        if (err == error.MissingCredential) return err;
+        if (err == error.MissingCredential or err == error.EffectsUnknown) return err;
         if (err == error.Reconciled) return error.Canceled;
-        if (r.takeTarget()) |v| {
-            defer r.gpa.free(v.branch);
-            try r.reconcileTo(v, null);
-            return error.Canceled;
-        }
+        if (r.takeTarget()) |v| r.gpa.free(v.branch);
         r.link.reset();
         if (r.session.usable and r.session.meta.intents.len == 0 and r.session.active) try r.session.selectHead(r.session.meta.branch, r.session.meta.head, null);
         try r.set(.{ .@"error" = .{ .msg = r.provider_error orelse @errorName(err) } });
@@ -466,10 +549,7 @@ pub fn drainCommands(r: *Runtime) !void {
     while (r.queue.popCommand(r.io)) |ev| {
         defer ev.release(r.gpa);
         try r.command(ev.data.command);
-        if (r.takeTarget()) |v| {
-            defer r.gpa.free(v.branch);
-            try r.reconcileTo(v, null);
-        }
+        if (r.takeTarget()) |v| try r.reconcileTo(v, null);
     }
 }
 pub const log = Store.writeLog;
@@ -519,11 +599,11 @@ test "retry wake delivered after Esc cannot emit another response.create" {
     try r.retryStatus(2, 8, d.retry, failure);
     const ticket = r.fence.issue();
     const key: Mail.Key = .{ .epoch = r.epoch, .attempt = ticket.generation };
-    var b: Batch = .{ .guard = try r.session.begin(a), .shell = .{ .cwd = "/" }, .meter = .{} };
+    _ = try r.session.begin(a);
     var sleeper = try t.io.concurrent(timer, .{ Publish{ .rt = &r, .key = key }, ticket, d.retry });
     sleeper.await(t.io); // timer is ready and in the REAL mailbox
     try r.post(.cancel);
-    const wake = (try r.wait(a, &b, key, .timer, &sleeper)).?;
+    const wake = (try r.wait(key, .timer, &sleeper)).?;
     try t.expect(r.epoch != epoch and r.target != null);
     wake.create(t.io, &sent.interface, body) catch |err| if (err != error.Canceled) return err;
     try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.shutdown(client.handle, 1)));
@@ -579,7 +659,7 @@ test "arguments ready then drop: zero Bash starts on failed attempt; one on comp
     var pub_ = Publish{ .rt = &r, .key = key };
     Publish.notify(&pub_, preview);
     var worker = try t.io.concurrent(Publish.end, .{ pub_, .model });
-    _ = try r.wait(a, &b, key, .model, &worker);
+    _ = try r.wait(key, .model, &worker);
     const premature = tmp.dir.readFileAlloc(t.io, "starts", a, .limited(64)) catch |err| switch (err) {
         error.FileNotFound => "",
         else => return err,
@@ -593,7 +673,8 @@ test "arguments ready then drop: zero Bash starts on failed attempt; one on comp
     const packet = try std.json.Stringify.valueAlloc(a, .{ .type = "response.completed", .response = .{ .status = "completed", .output = .{item}, .usage = .{ .input_tokens = 2, .output_tokens = 1 } } }, .{});
     const final = (try next.feed(packet)).completed;
     const retry_key: Mail.Key = .{ .epoch = r.epoch, .attempt = r.fence.issue().generation };
-    try r.dispatch(a, &b, retry_key, .completed, final.model.tool_calls);
+    b.planned = final.model.tool_calls;
+    try r.dispatch(a, &b, retry_key);
     _ = try r.session.commit(g, &.{ .{ .model_turn = final.model }, .{ .tool_exec = b.results.items[0] } }, 0);
     try t.expectEqualStrings("x", try tmp.dir.readFileAlloc(t.io, "starts", a, .limited(64)));
     try t.expectEqual(@as(u8, 2), budget.used);
@@ -611,6 +692,9 @@ test "256 event slots reserve terminal/control capacity; 16 steering messages" {
     for (0..260) |_| try r.queue.post(t.io, t.allocator, .{ .key = k, .data = .{ .preview = .{ .text = "delta" } } });
     try t.expectEqual(@as(usize, 248), r.queue.len);
     try r.queue.post(t.io, t.allocator, .{ .key = k, .data = .{ .ended = .model } });
+    for (0..3) |_| try r.post(.{ .retry = null });
+    try t.expectError(error.QueueFull, r.post(.ack_effects));
+    for (0..3) |_| r.queue.popCommand(t.io).?.release(t.allocator);
     try r.post(.cancel);
     const e = try r.queue.take(t.io, .model, false);
     defer e.release(t.allocator);
@@ -681,7 +765,8 @@ test "scheduler refuses the real exec job before an intent can become durable" {
         defer r.deinit();
         const g = try r.session.begin(a);
         var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell, .meter = .{} };
-        try t.expectError(error.ConcurrencyUnavailable, r.dispatch(a, &batch, .{ .epoch = r.epoch, .attempt = 1 }, .completed, &.{.{ .call_id = "never", .args = .{ .command = "touch ran" } }}));
+        batch.planned = &.{.{ .call_id = "never", .args = .{ .command = "touch ran" } }};
+        try t.expectError(error.ConcurrencyUnavailable, r.dispatch(a, &batch, .{ .epoch = r.epoch, .attempt = 1 }));
         try t.expect(r.session.meta.intents.len == 0);
     }
     var resumed = try init(t.allocator, t.io, tmp.dir, &base, cwd, opts, true, .{});
@@ -719,7 +804,8 @@ test "summary failure settles precisely the prefix of Bash calls actually reaped
             const g = try r.session.begin(a);
             var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell, .meter = .{} };
             const calls = [_]m.Call{ .{ .call_id = "one", .args = .{ .command = "printf 1 >> ran" } }, .{ .call_id = "two", .args = .{ .command = "printf 2 >> ran" } }, .{ .call_id = "three", .args = .{ .command = "printf 3 >> ran" } } };
-            try t.expectError(error.SummaryFailed, r.dispatch(a, &batch, .{ .epoch = r.epoch, .attempt = 1 }, .completed, &calls));
+            batch.planned = &calls;
+            try t.expectError(error.SummaryFailed, r.dispatch(a, &batch, .{ .epoch = r.epoch, .attempt = 1 }));
             try t.expectEqual(fail_at, batch.results.items.len);
             try t.expectEqualStrings("123"[0..fail_at], try tmp.dir.readFileAlloc(t.io, "ran", a, .limited(32)));
             try t.expectEqual(g.pre_head, r.session.meta.head);
@@ -740,6 +826,11 @@ test "configured context_window populates meter capacity across init and reconci
     var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{ .model = "gpt-6.3-astra", .context_window = 922000, .session_id = "cap", .link = .{ .url = "http://fixture.invalid", .key = "" } }, false, .{});
     defer r.deinit();
     try t.expectEqual(@as(u64, 922000), r.meter.capacity);
-    try r.reconcileTo(.{ .branch = "main", .head = .root }, null);
+    try r.post(.segment);
+    try r.drainCommands();
     try t.expectEqual(@as(u64, 922000), r.meter.capacity);
+}
+
+test {
+    _ = @import("recovery_test.zig");
 }

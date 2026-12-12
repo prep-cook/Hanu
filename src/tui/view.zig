@@ -289,6 +289,7 @@ pub fn emitStatus(s: *View) !void {
 pub fn update(s: *View, e: rt.Report) !void {
     switch (e) {
         .inspect, .reconciled => {}, // owner-synchronous actions handled by App
+        .turn_incomplete, .interrupted, .effects_resolved => {},
         .diagnostic => |text| try s.note(text),
         .status => |st| {
             const prev = s.status;

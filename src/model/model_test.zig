@@ -123,3 +123,41 @@ test "opaque spellings are mutually exclusive even when both refs are authorized
     defer t.allocator.free(plural);
     try c.validateWorkingContext(t.allocator, plural, &.{ h, other });
 }
+
+test "one execution vocabulary for terminal lines, interruptions and done" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var summary: m.TurnSummary = .{};
+    try t.expect(try m.feedback.failureSummary(a, summary) == null);
+    const results = [_]m.ToolExec{
+        .{ .call_id = "ok", .exit_code = 0 },
+        .{ .call_id = "fail", .exit_code = 7, .log_incomplete = true },
+        .{ .call_id = "timeout", .exit_code = 143, .timed_out = true },
+        .{ .call_id = "stop", .exit_code = 143, .timed_out = true, .cancelled = true },
+        .{ .call_id = "no_exit" },
+    };
+    for (results, [_]m.CallState{ .ok, .failed, .timed_out, .cancelled, .failed }) |tool, expected| {
+        try t.expectEqual(expected, tool.state());
+        summary.include(tool);
+    }
+    try t.expectEqualStrings("Bash: 5 calls · 2 failed · 1 timed out · 1 cancelled", (try m.feedback.failureSummary(a, summary)).?);
+    const line = try m.feedback.toolLine(a, .finished(results[1]));
+    try t.expect(std.mem.find(u8, line, "failed exit=7") != null and std.mem.find(u8, line, "output incomplete") != null);
+    const report = try m.feedback.interrupted(a, .{ .action = .cancel, .calls = &.{ .finished(results[0]), .finished(results[3]), .{ .call_id = "last", .state = .not_started, .command = "echo deferred" } } });
+    for ([_][]const u8{ "Result available", "partial side effects possible", "never started; no side effects", "Workspace files and Git are NOT reverted" }) |msg| try t.expect(std.mem.find(u8, report, msg) != null);
+    try t.expectEqualStrings("incomplete · not in model context", m.feedback.incomplete);
+}
+
+test "legacy IDs keep their positions and pending guidance quotes controls" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const intents = try m.Intent.join(a, &.{ "x", "old", "z" }, &.{ .{ .call_id = "z", .command = "echo \x1b" }, .{ .call_id = "x", .cwd = "/here" } });
+    try t.expectEqualStrings("/here", intents[0].cwd);
+    try t.expectEqualStrings("old", intents[1].call_id);
+    try t.expectEqualStrings("", intents[1].command);
+    const msg = try m.feedback.pendingEffects(a, intents);
+    try t.expect(std.mem.findScalar(u8, msg, 27) == null);
+    for ([_][]const u8{ "old", "/here", "echo", "not automatically rerun", "git status", "/ack-effects", "new session" }) |part| try t.expect(std.mem.find(u8, msg, part) != null);
+}

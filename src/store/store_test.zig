@@ -84,8 +84,8 @@ test "unpublished complete batch is not the head; pending intent means effects u
         var s = try S.create(t.allocator, t.io, tmp.dir, init());
         defer s.close();
         const g = try s.begin(a);
-        try s.markIntent(g, "x");
-        try t.expectError(error.EffectsUnknown, s.markIntent(g, "x"));
+        try s.markIntent(g, .{ .call_id = "x" });
+        try t.expectError(error.EffectsUnknown, s.markIntent(g, .{ .call_id = "x" }));
         const prior = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
         _ = try s.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "x", .args = .{ .command = "true" } }} } }, .{ .tool_exec = .{ .call_id = "x", .exit_code = 0 } } }, 0);
         // Disk image at the log-sync / head-publication boundary.
@@ -140,7 +140,7 @@ test "a closed draft cannot steal the call ID of the about-to-be-published batch
     var s = try S.create(t.allocator, t.io, tmp.dir, init());
     defer s.close();
     const g = try s.begin(a);
-    try s.markIntent(g, "live");
+    try s.markIntent(g, .{ .call_id = "live" });
     const collision = "{\"kind\":\"assistant\",\"tool_calls\":[{\"call_id\":\"live\",\"args\":{\"command\":\"true\"}}]}\n{\"kind\":\"tool_output\",\"call_id\":\"live\",\"output\":\"stale\"}\n";
     try tmp.dir.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = collision });
     const result = try s.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "live", .args = .{ .command = "true" } }} } }, .{ .tool_exec = .{ .call_id = "live", .exit_code = 0 } } }, 0);
@@ -186,13 +186,14 @@ test "selecting a head settles exactly the joined generation, never a recovered 
     var s = try S.create(t.allocator, t.io, d.dir, init());
     defer s.close();
     const g = try s.begin(a);
-    try s.markIntent(g, "joined");
+    try s.markIntent(g, .{ .call_id = "joined" });
     const bad = [_]m.ToolExec{.{ .call_id = "other" }};
     try t.expectError(error.MissingResult, s.selectHead("alt", .root, .{ .guard = g, .results = &bad }));
     try t.expectError(error.EffectsUnknown, s.selectHead("alt", .root, null));
     const joined = [_]m.ToolExec{.{ .call_id = "joined", .cancelled = true }};
     try s.selectHead("alt", .root, .{ .guard = g, .results = &joined });
     try t.expectEqual(@as(usize, 0), s.meta.intents.len);
+    try t.expectEqual(0, s.meta.intent_details.len);
     try t.expectEqual(@as(usize, 1), s.tree().nodes.len);
     try t.expectError(error.StaleTurn, s.commit(g, &turn, 0));
 }
@@ -308,7 +309,7 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
         const draft = try a.print("{{\"kind\":\"note\",\"text\":\"{s}\"}}\n", .{payload});
         try m.context.validateWorkingContext(a, draft, &.{});
         try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = draft });
-        try s.markIntent(g, call.call_id);
+        try s.markIntent(g, .{ .call_id = call.call_id });
         const pass = try s.commit(g, &tool_turn, 1);
         try t.expectEqualStrings("ContextTooLarge", pass.diagnostic.?);
         try t.expectEqualStrings(draft, try s.working.readFileAlloc(t.io, "context.jsonl.rejected", a, .unlimited));
@@ -321,7 +322,7 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
         const ends = s.ends.items.len;
         const journal = try s.journal.length(t.io);
         try t.expectError(error.MissingIntent, s.commit(before, &.{ .{ .model_turn = tool_turn[0].model_turn }, .{ .tool_exec = .{ .cancelled = true, .call_id = call.call_id } } }, 2));
-        try s.markIntent(before, call.call_id);
+        try s.markIntent(before, .{ .call_id = call.call_id });
         try t.expectError(error.ContextTooLarge, s.commit(before, &tool_turn, 3));
         try t.expect(s.usable and !s.active and s.meta.intents.len == 0 and s.nodes.items.len == len and s.ends.items.len == ends);
         try t.expectEqual(head, s.meta.head);
@@ -344,10 +345,106 @@ test "crash before any joined receipt does not settle a durable intent" {
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, init());
         defer s.close();
-        try s.markIntent(try s.begin(a), "unjoined");
+        try s.markIntent(try s.begin(a), .{ .call_id = "unjoined" });
     }
     var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash);
     defer s.close();
     try t.expectError(error.EffectsUnknown, s.begin(a));
     try t.expectEqualStrings("unjoined", s.meta.intents[0]);
+}
+
+test "durable intent details bound both fields at UTF-8 boundaries" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const globes: [1024][4]u8 = @splat("🌐".*);
+    const chars: [1500][3]u8 = @splat("界".*);
+    const exact = std.mem.asBytes(&globes);
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, init());
+        defer s.close();
+        const g = try s.begin(a);
+        try s.markIntent(g, .{ .call_id = "cut", .command = std.mem.asBytes(&chars), .cwd = try a.print("/{s}", .{exact}) });
+        try s.markIntent(g, .{ .call_id = "keep", .command = exact, .cwd = "/" });
+    }
+    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash);
+    defer s.close();
+    const pending = try s.pendingIntents(a);
+    try t.expectEqual(2, pending.len);
+    try t.expectEqual(4095, pending[0].command.len);
+    try t.expectEqual(4096, pending[0].cwd.len);
+    try t.expectEqualStrings(try a.print("{s}…", .{std.mem.asBytes(&chars)[0..4092]}), pending[0].command);
+    try t.expectEqualStrings(try a.print("/{s}…", .{exact[0..4092]}), pending[0].cwd);
+    try t.expectEqualStrings(exact, pending[1].command);
+}
+
+test "recover rejects orphan and duplicate details but accepts old ID-only metadata" {
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const old = blk: {
+        var s = try S.create(t.allocator, t.io, tmp.dir, init());
+        defer s.close();
+        break :blk try std.json.Stringify.valueAlloc(a, .{ .head = s.meta.head, .branches = s.meta.branches, .branch = s.meta.branch, .epoch = s.meta.epoch, .context_hash = s.meta.context_hash, .intents = .{"legacy"} }, .{});
+    };
+    var meta = try std.json.parseFromSliceLeaky(S.Meta, a, old, .{});
+    for ([_][]const m.Intent{ &.{.{ .call_id = "orphan" }}, &.{ .{ .call_id = "legacy" }, .{ .call_id = "legacy" } } }) |bad| {
+        meta.intent_details = bad;
+        const invalid = try std.json.Stringify.valueAlloc(a, meta, .{});
+        try fs.atomic(t.io, tmp.dir, "meta.json", invalid);
+        try t.expectError(error.InvalidIntent, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash));
+        try t.expectEqualStrings(invalid, try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited));
+    }
+    try fs.atomic(t.io, tmp.dir, "meta.json", old);
+    var resumed = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash);
+    defer resumed.close();
+    const pending = try resumed.pendingIntents(a);
+    try t.expectEqual(1, pending.len);
+    try t.expectEqualStrings("legacy", pending[0].call_id);
+    try t.expectEqualStrings("", pending[0].cwd);
+    try t.expectError(error.EffectsUnknown, resumed.begin(a));
+}
+
+test "acknowledge effects refuses live work and only advances idle metadata" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const head = blk: {
+        var s = try S.create(t.allocator, t.io, tmp.dir, init());
+        defer s.close();
+        const head = (try s.commit(try s.begin(a), &turn, 0)).head;
+        try s.selectHead("kept", head, null);
+        const g = try s.begin(a);
+        try s.markIntent(g, .{ .call_id = "busy", .command = "touch never", .cwd = "/" });
+        try t.expectError(error.TurnActive, s.acknowledgeEffects());
+        try t.expectEqual(g.epoch, s.meta.epoch);
+        try t.expectEqual(1, s.meta.intent_details.len);
+        break :blk head;
+    };
+    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash);
+    defer s.close();
+    const epoch = s.meta.epoch;
+    const journal = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+    const working = try s.working.statFile(t.io, "context.jsonl", .{});
+    try t.expectError(error.EffectsUnknown, s.selectHead("other", .root, null));
+    try t.expectError(error.EffectsUnknown, s.begin(a));
+    try t.expectEqual(1, try s.acknowledgeEffects());
+    try t.expectEqual(@backingInt(epoch) + 1, @backingInt(s.meta.epoch));
+    try t.expectEqual(head, s.meta.head);
+    try t.expectEqualStrings("kept", s.meta.branch);
+    try t.expect(s.meta.intents.len == 0 and s.meta.intent_details.len == 0);
+    try t.expectEqualStrings(journal, try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
+    try t.expectEqual(working.inode, (try s.working.statFile(t.io, "context.jsonl", .{})).inode);
+    const disk = try std.json.parseFromSliceLeaky(S.Meta, a, try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited), .{});
+    try t.expectEqualDeep(s.meta, disk);
+    const resolved = try tmp.dir.statFile(t.io, "meta.json", .{});
+    try t.expectEqual(0, try s.acknowledgeEffects());
+    try t.expectEqual(resolved.inode, (try tmp.dir.statFile(t.io, "meta.json", .{})).inode);
+    _ = try s.begin(a);
 }

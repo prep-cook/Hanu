@@ -120,3 +120,23 @@ test "full replay distinguishes context notes from user and steering input" {
         }
     }
 }
+
+test "partial keeps only sealed calls in output order, one per ID" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var stream: c.Stream = .{ .arena = a };
+    for ([_]usize{ 6, 3, 1, 4 }, [_][]const u8{ "dup", "other", "dup", "open" }) |i, id| {
+        const item = .{ .type = "function_call", .call_id = id, .name = "bash", .arguments = try a.print("{{\"command\":\"echo {d}\"}}", .{i}) };
+        _ = try stream.feed(try std.json.Stringify.valueAlloc(a, .{ .type = if (i == 3 or i == 4) @as([]const u8, "response.output_item.added") else "response.output_item.done", .output_index = i, .item = item }, .{}));
+        if (i == 3) _ = try stream.feed(try std.json.Stringify.valueAlloc(a, .{ .type = "response.function_call_arguments.done", .output_index = i, .arguments = item.arguments }, .{}));
+    }
+    try t.expectError(error.InvalidArguments, stream.feed(
+        \\{"type":"response.function_call_arguments.done","output_index":4,"arguments":"{\"command\":\"invalid\",\"timeout_s\":0}"}
+    ));
+    const partial = stream.partial();
+    try t.expect(partial.status == .incomplete);
+    try t.expectEqual(2, partial.tool_calls.len);
+    try t.expectEqualStrings("echo 1", partial.tool_calls[0].args.command);
+    try t.expectEqualStrings("other", partial.tool_calls[1].call_id);
+}

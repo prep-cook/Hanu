@@ -16,6 +16,7 @@ pub const Meta = struct {
     epoch: m.Epoch,
     context_hash: m.BlobHash,
     intents: []const []const u8,
+    intent_details: []const m.Intent = &.{},
     // A synced journal line can precede its meta publication. Remember its physical
     // extent, not just the active branch tip (which can legitimately move backward).
     record_tip: ?m.NodeId = null,
@@ -26,6 +27,10 @@ pub const Meta = struct {
     usage: m.MeterSnapshot = .{},
     context_edits: u64 = 0,
     cwd: []const u8 = "",
+    fn clearIntents(meta: *Meta) void {
+        meta.intents = &.{};
+        meta.intent_details = &.{};
+    }
     fn account(meta: *Meta, k: m.NodeKind) void {
         switch (k) {
             .context_edit => meta.context_edits += 1,
@@ -121,8 +126,7 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash) !Session {
     }
     if (!selected) return error.InvalidHead;
     if (@backingInt(meta.epoch) == 0) return error.InvalidMeta;
-    var intents = std.StringHashMap(void).init(tmp);
-    for (meta.intents) |id| if (id.len == 0 or (try intents.getOrPut(id)).found_existing) return error.InvalidIntent;
+    _ = try s.pendingIntents(tmp);
     const snap = try s.snapshot(tmp);
     if (!snap.closed or !m.BlobHash.of(snap.bytes).eql(meta.context_hash)) return error.InvalidHead;
     // Validate every complete record and the selected reference BEFORE repairing the torn tail.
@@ -335,7 +339,7 @@ fn point(s: *Session, a: A, meta: Meta, snap: c.WorkingSnapshot) !void {
     };
     next.cwd = snap.shell.cwd;
     next.context_hash = m.BlobHash.of(snap.bytes);
-    next.intents = &.{};
+    next.clearIntents();
     try s.writeMeta(next);
     errdefer s.usable = false;
     try fs.atomic(s.io, s.working, "context.jsonl", snap.bytes);
@@ -386,13 +390,40 @@ pub fn checkIntent(s: *const Session, g: Guard, id: []const u8) !void {
     while (try walk.next()) |node| if (node.kind == .tool_exec and mem.eql(u8, node.kind.tool_exec.call_id, id)) return error.CallAlreadyExecuted;
     for (s.meta.intents) |v| if (mem.eql(u8, v, id)) return error.EffectsUnknown;
 }
-pub fn markIntent(s: *Session, g: Guard, id: []const u8) !void {
-    try s.checkIntent(g, id);
-    const ids = try mem.concat(s.gpa, []const u8, &.{ s.meta.intents, &.{id} });
-    defer s.gpa.free(ids);
+const DetailBuffer = [4096]u8;
+fn boundedDetail(buf: *DetailBuffer, text: []const u8) ![]const u8 {
+    if (text.len <= buf.len) return text;
+    var end = buf.len - "…".len;
+    while (end > 0 and text[end] & 0xc0 == 0x80) end -= 1;
+    return std.fmt.bufPrint(buf, "{s}…", .{text[0..end]});
+}
+pub fn markIntent(s: *Session, g: Guard, intent: m.Intent) !void {
+    try s.checkIntent(g, intent.call_id);
+    var command: DetailBuffer = undefined;
+    var cwd: DetailBuffer = undefined;
+    const detail: m.Intent = .{ .call_id = intent.call_id, .command = try boundedDetail(&command, intent.command), .cwd = try boundedDetail(&cwd, intent.cwd) };
     var next = s.meta;
-    next.intents = ids;
+    next.intents = try mem.concat(s.gpa, []const u8, &.{ s.meta.intents, &.{intent.call_id} });
+    defer s.gpa.free(next.intents);
+    next.intent_details = try mem.concat(s.gpa, m.Intent, &.{ s.meta.intent_details, &.{detail} });
+    defer s.gpa.free(next.intent_details);
     try s.writeMeta(next);
+}
+/// The list belongs to the caller; strings borrow meta until the next publication.
+pub fn pendingIntents(s: *const Session, a: A) ![]const m.Intent {
+    return m.Intent.join(a, s.meta.intents, s.meta.intent_details);
+}
+/// Acknowledge uncertainty, not success. Never rematerialize a projection or move a ref.
+pub fn acknowledgeEffects(s: *Session) !usize {
+    if (!s.usable) return error.ReopenRequired;
+    if (s.active) return error.TurnActive;
+    const count = s.meta.intents.len;
+    if (count == 0) return 0;
+    var next = s.meta;
+    next.epoch = try advance(next.epoch);
+    next.clearIntents();
+    try s.writeMeta(next);
+    return count;
 }
 fn readEdit(s: *Session, a: A, g: Guard) !fs.Read {
     var link: [Io.Dir.max_path_bytes]u8 = undefined;

@@ -33,7 +33,7 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
             \\printf '%s\n' '{"kind":"note","text":"known baseline"}' > "$HANU_CONTEXT_FILE.tmp" && mv "$HANU_CONTEXT_FILE.tmp" "$HANU_CONTEXT_FILE" || exit 2
             \\printf 'first'
         };
-        try s.markIntent(guard, "one");
+        try s.markIntent(guard, .{ .call_id = "one", .command = spec.command, .cwd = start });
         const result = try bash.run(a, t.io, &base, (try s.snapshot(a)).shell, spec, .{ .cancel = &stop, .call_id = "one", .scratch = root, .host_env = &.{.{ .key = "HANU_CONTEXT_FILE", .value = try s.draftPath(a, guard) }}, .spill = &spill, .spill_path = "unused" });
         try t.expectEqual(@as(?u8, 0), result.exit_code);
         const commit = try s.commit(guard, &.{ .{ .user_message = .{ .text = "setup" } }, .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "one", .args = spec }} } }, .{ .tool_exec = result } }, 1000);
@@ -55,7 +55,7 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
         const file = try root.createFile(t.io, path, .{});
         defer file.close(t.io);
         var writer = file.writerStreaming(t.io, &.{});
-        try s.markIntent(g, "two");
+        try s.markIntent(g, .{ .call_id = "two", .command = spec.command, .cwd = pre.shell.cwd });
         const result = try bash.run(a, t.io, &base, pre.shell, spec, .{ .cancel = &stop, .call_id = "two", .scratch = root, .host_env = &.{.{ .key = "HANU_CONTEXT_FILE", .value = try s.draftPath(a, g) }}, .spill = &writer.interface, .spill_path = path });
         try t.expectEqual(@as(?u8, 0), result.exit_code);
         try t.expect(!result.log_incomplete);
@@ -78,5 +78,5 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
     defer resumed.close();
     try t.expectEqual(@as(usize, 0), resumed.meta.intents.len);
     const g = try resumed.begin(a);
-    try t.expectError(error.CallAlreadyExecuted, resumed.markIntent(g, "two"));
+    try t.expectError(error.CallAlreadyExecuted, resumed.markIntent(g, .{ .call_id = "two" }));
 }

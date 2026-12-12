@@ -1,6 +1,7 @@
 //! Domain values borrow immutable bytes; the caller owns their lifetime.
 const std = @import("std");
 pub const context = @import("context.zig");
+pub const feedback = @import("feedback.zig");
 pub const prompt = @import("prompt.zig");
 pub const NodeId = enum(u64) { root = 0, _ };
 pub const Epoch = enum(u64) { initial = 1, _ };
@@ -59,12 +60,100 @@ pub const MeterSnapshot = struct {
         var exit_buf: [8]u8 = undefined;
         const capacity = if (m.capacity == 0) "?" else try std.fmt.bufPrint(&capacity_buf, "{d}", .{m.capacity});
         const cost = if (m.cost_microusd == 0) "?" else try std.fmt.bufPrint(&cost_buf, "${d}.{d:0>6}", .{ m.cost_microusd / 1_000_000, m.cost_microusd % 1_000_000 });
-        const result = if (tool.cancelled) "cancelled" else if (tool.timed_out) "timeout" else if (tool.exit_code) |code| try std.fmt.bufPrint(&exit_buf, "exit:{d}", .{code}) else "no_exit_code";
+        const result = switch (tool.state()) {
+            .cancelled => "cancelled",
+            .timed_out => "timeout",
+            .ok, .failed => if (tool.exit_code) |code| try std.fmt.bufPrint(&exit_buf, "exit:{d}", .{code}) else "no_exit_code",
+            .queued, .running, .not_started, .unknown => unreachable,
+        };
         return a.print("{s}\n[meter ctx={d}/{s} in={d} cached={d} out={d} cost={s} turn={d} elapsed={d}s result={s}]", .{ tool.head_tail_output, m.context, capacity, m.input, m.cached, m.output, cost, m.turn, m.elapsed_s, result });
     }
 };
 pub const CommandSpec = struct { command: []const u8, timeout_s: u32 = 120, cwd: ?[]const u8 = null };
 pub const Call = struct { call_id: []const u8, name: []const u8 = "bash", args: CommandSpec };
+pub const Intent = struct {
+    call_id: []const u8,
+    command: []const u8 = "",
+    cwd: []const u8 = "",
+
+    /// IDs are authoritative. A legacy or partially detailed list is still locked.
+    pub fn join(a: std.mem.Allocator, ids: []const []const u8, details: []const Intent) ![]const Intent {
+        var positions = std.StringHashMap(usize).init(a);
+        defer positions.deinit();
+        const out = try a.alloc(Intent, ids.len);
+        errdefer a.free(out);
+        for (ids, 0..) |id, i| {
+            const entry = try positions.getOrPut(id);
+            if (id.len == 0 or entry.found_existing) return error.InvalidIntent;
+            entry.value_ptr.* = i;
+            out[i] = .{ .call_id = id };
+        }
+        for (details) |detail| {
+            const entry = positions.fetchRemove(detail.call_id) orelse return error.InvalidIntent;
+            out[entry.value] = detail;
+        }
+        return out;
+    }
+};
+pub const Action = enum { cancel, rewind, branch, clear, segment };
+pub const CallState = enum {
+    queued,
+    not_started,
+    running,
+    ok,
+    failed,
+    timed_out,
+    cancelled,
+    unknown,
+
+    /// A returned tool with no exit code failed; an unreaped intent is unknown.
+    pub fn terminal(code: ?u8, timed_out: bool, cancelled: bool) CallState {
+        if (cancelled) return .cancelled;
+        if (timed_out) return .timed_out;
+        return if (code != 0) .failed else .ok;
+    }
+};
+pub const CallFact = struct {
+    call_id: []const u8,
+    command: []const u8,
+    state: CallState,
+    code: ?u8 = null,
+    bytes: u64 = 0,
+    ms: u64 = 0,
+    archive: ?[]const u8 = null,
+    log_incomplete: bool = false,
+
+    pub fn finished(tool: ToolExec) CallFact {
+        return .{
+            .call_id = tool.call_id,
+            .command = tool.command,
+            .state = tool.state(),
+            .code = tool.exit_code,
+            .bytes = tool.total_bytes,
+            .ms = tool.duration_ms,
+            .archive = tool.spill_path,
+            .log_incomplete = tool.log_incomplete,
+        };
+    }
+};
+pub const Interruption = struct { action: Action, calls: []const CallFact };
+pub const TurnSummary = struct {
+    total: usize = 0,
+    failed: usize = 0,
+    timed_out: usize = 0,
+    cancelled: usize = 0,
+
+    pub fn include(s: *TurnSummary, tool: ToolExec) void {
+        s.total += 1;
+        switch (tool.state()) {
+            .ok => {},
+            .failed => s.failed += 1,
+            .timed_out => s.timed_out += 1,
+            .cancelled => s.cancelled += 1,
+            .queued, .running, .not_started, .unknown => unreachable,
+        }
+    }
+};
 pub const SessionInit = struct { initial_shell: ShellSnapshot, base_env_hash: BlobHash, model: []const u8, prompt_hash: BlobHash };
 pub const ModelTurn = struct {
     assistant_text: []const u8 = "",
@@ -87,6 +176,9 @@ pub const ToolExec = struct {
     log_incomplete: bool = false,
     duration_ms: u64 = 0,
     next_shell: ?ShellSnapshot = null,
+    pub fn state(tool: ToolExec) CallState {
+        return CallState.terminal(tool.exit_code, tool.timed_out, tool.cancelled);
+    }
 };
 pub const NodeKind = union(enum) {
     session_init: SessionInit,

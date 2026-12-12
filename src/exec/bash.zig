@@ -126,19 +126,25 @@ const Pending = struct {
         return result;
     }
 };
+/// Exactly the spelling passed to spawn; relative overrides follow this call's shell.
+pub fn effectiveCwd(arena: A, shell: m.ShellSnapshot, spec: m.CommandSpec) ![]const u8 {
+    if (!Io.Dir.path.isAbsolute(shell.cwd)) return error.InvalidCommand;
+    const cwd = if (spec.cwd) |override| if (Io.Dir.path.isAbsolute(override)) override else try Io.Dir.path.join(arena, &.{ shell.cwd, override }) else shell.cwd;
+    if (std.mem.findScalar(u8, cwd, 0) != null) return error.InvalidCommand;
+    return cwd;
+}
 pub fn run(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !m.ToolExec {
     return (try capture(arena, io, base, shell, spec, opts)).commit(opts.cancel);
 }
 fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !Pending {
     if (opts.cancel.load(.acquire)) return error.Canceled;
-    if (spec.timeout_s < 1 or spec.timeout_s > 86400 or !Io.Dir.path.isAbsolute(shell.cwd) or std.mem.findScalar(u8, spec.command, 0) != null) return error.InvalidCommand;
+    if (spec.timeout_s < 1 or spec.timeout_s > 86400 or std.mem.findScalar(u8, spec.command, 0) != null) return error.InvalidCommand;
     var ar = std.heap.ArenaAllocator.init(arena);
     defer ar.deinit();
     const tmp = ar.allocator();
     const bash = try program(tmp, io, base, "bash");
     const env_bin = try program(tmp, io, base, "env");
-    const cwd = if (spec.cwd) |override| if (Io.Dir.path.isAbsolute(override)) override else try Io.Dir.path.join(tmp, &.{ shell.cwd, override }) else shell.cwd;
-    if (std.mem.findScalar(u8, cwd, 0) != null) return error.InvalidCommand;
+    const cwd = try effectiveCwd(tmp, shell, spec);
     var env = try snapshot.environment(tmp, base, shell, opts.host_env);
     defer env.deinit();
     const state = try captureFile(io, opts.scratch);

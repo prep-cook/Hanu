@@ -5,7 +5,7 @@ const p = @import("hanu_provider");
 const Io = std.Io;
 const Q = @This();
 pub const Inspect = enum { tree, context };
-pub const Command = union(enum) { cancel, clear, segment, inspect: Inspect, rewind: m.NodeId, branch: struct { name: []const u8, head: ?m.NodeId = null }, steer: []const u8, retry: ?bool };
+pub const Command = union(enum) { cancel, clear, segment, ack_effects, inspect: Inspect, rewind: m.NodeId, branch: struct { name: []const u8, head: ?m.NodeId = null }, steer: []const u8, retry: ?bool };
 pub const Kind = enum { model, exec, timer };
 pub const Key = struct { epoch: m.Epoch, attempt: u64 };
 pub const Event = struct {

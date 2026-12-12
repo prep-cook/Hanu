@@ -87,10 +87,28 @@ pub const Stream = struct {
     finished: bool = false,
     bytes: usize = 0,
     slots: std.ArrayList(Slot) = .empty,
+    ready: std.MultiArrayList(struct { index: usize, call: m.Call }) = .empty,
     text: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
     pub fn partial(s: *const Stream) m.ModelTurn {
-        return .{ .assistant_text = s.text.items, .reasoning_summary = s.reasoning.items, .status = .incomplete };
+        return .{ .assistant_text = s.text.items, .reasoning_summary = s.reasoning.items, .tool_calls = s.ready.items(.call), .status = .incomplete };
+    }
+    // Capture only validated calls at the same boundary as .ready. Unlike the
+    // advisory mailbox this receipt is lossless, including on cancellation.
+    fn seal(s: *Stream, v: *Slot, args: []const u8) !Update {
+        if (v.args.items.len != 0 and !eq(u8, args, v.args.items)) return error.ArgumentMismatch;
+        const call = try asCall(s.arena, v.item, args);
+        const update: Update = .{ .notice = .{ .ready = call } };
+        v.sealed_args = args;
+        for (s.ready.items(.call), 0..) |old, i| if (eq(u8, old.call_id, call.call_id)) {
+            if (s.ready.items(.index)[i] < v.index) return update;
+            s.ready.orderedRemove(i);
+            break;
+        };
+        var at = s.ready.len;
+        while (at > 0 and s.ready.items(.index)[at - 1] > v.index) at -= 1;
+        try s.ready.insert(s.arena, at, .{ .index = v.index, .call = call });
+        return update;
     }
     fn slot(s: *Stream, i: usize) ?*Slot {
         for (s.slots.items) |*v| if (v.index == i) return v;
@@ -186,13 +204,11 @@ pub const Stream = struct {
             v.done = done;
             if (done and eq(u8, item.type, "function_call")) {
                 const args = item.arguments orelse return error.InvalidArguments;
-                if (v.args.items.len != 0 and !eq(u8, args, v.args.items)) return error.ArgumentMismatch;
                 if (v.sealed_args) |prior| {
                     if (!eq(u8, prior, args)) return error.ArgumentMismatch;
                     return .none;
                 }
-                v.sealed_args = args;
-                return .{ .notice = .{ .ready = try asCall(s.arena, item, args) } };
+                return s.seal(v, args);
             }
             return .none;
         }
@@ -202,12 +218,7 @@ pub const Stream = struct {
             const v = s.slot(p.output_index orelse return error.MissingIndex) orelse return error.MissingItem;
             if (v.done or v.sealed_args != null or !eq(u8, v.item.type, "function_call")) return error.ItemMismatch;
             if (p.item_id) |id| if (!eq(u8, v.item.id orelse "", id)) return error.ItemMismatch;
-            if (args_done) {
-                const args = p.arguments orelse return error.InvalidArguments;
-                if (v.args.items.len != 0 and !eq(u8, args, v.args.items)) return error.ArgumentMismatch;
-                v.sealed_args = args;
-                return .{ .notice = .{ .ready = try asCall(s.arena, v.item, args) } };
-            }
+            if (args_done) return s.seal(v, p.arguments orelse return error.InvalidArguments);
             try v.args.appendSlice(s.arena, p.delta orelse return error.MissingDelta);
         }
         return .none; // created/in_progress and forward-compatible informational events
