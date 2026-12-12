@@ -138,7 +138,7 @@ fn relay(_: posix.SIG) callconv(.c) void {
     if (linux.gettid() != pid) _ = linux.tgkill(pid, pid, .INT);
 }
 fn drive(r: *rt, msg: []const u8, mask: *const posix.sigset_t, done: posix.fd_t) anyerror!void {
-    defer _ = linux.close(done); // pollable completion, including errors
+    defer Io.Threaded.closeFd(done); // pollable completion, including errors
     var old: posix.sigset_t = undefined;
     posix.sigprocmask(posix.SIG.UNBLOCK, mask, &old);
     defer posix.sigprocmask(posix.SIG.SETMASK, &old, null);
@@ -168,8 +168,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
         tw.interface.flush() catch {};
         f.close(io);
     };
-    var hostbuf: [std.posix.HOST_NAME_MAX]u8 = undefined;
-    const host = std.posix.gethostname(&hostbuf) catch "localhost";
+    const uts = posix.uname();
+    const host = std.mem.sliceTo(&uts.nodename, 0);
     var view: View = .{ .a = gpa, .out = out, .tty = if (tty != null) &tw.interface else null, .host = host, .json = json };
     defer view.call.deinit(gpa);
     var engine = try rt.init(gpa, io, dir, env, cwd, opts, resuming, .{ .ptr = &view, .receive = View.emit });
@@ -214,11 +214,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
     try View.emit(&view, .{ .cwd = engine.session.meta.cwd });
     const msg = prompt orelse return View.emit(&view, .{ .status = .idle });
     try View.emit(&view, .{ .status = .idle });
-    var ends: [2]posix.fd_t = undefined;
-    if (linux.errno(linux.pipe2(&ends, .{ .CLOEXEC = true })) != .SUCCESS) return error.NoWakeDescriptor;
-    defer _ = linux.close(ends[0]);
+    const ends = Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return error.NoWakeDescriptor;
+    defer Io.Threaded.closeFd(ends[0]);
     var worker = io.concurrent(drive, .{ &engine, msg, &mask, ends[1] }) catch |err| {
-        _ = linux.close(ends[1]);
+        Io.Threaded.closeFd(ends[1]);
         return err;
     };
     defer _ = worker.cancel(io) catch {};

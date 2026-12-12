@@ -580,33 +580,32 @@ test "retry wake delivered after Esc cannot emit another response.create" {
     const epoch = r.epoch;
     try budget.issue(r.link.opts.policy);
     const body = try provider.codec.encode(a, .ws, .{ .model = "fixture", .messages = &.{"hello"} }, null);
-    const linux = std.os.linux;
-    var fds: [2]std.posix.fd_t = undefined;
-    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)) != .SUCCESS) return error.FixtureSocket;
-    const client: Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
-    defer client.close(t.io);
-    const peer: Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    const fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const peer: Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
     defer peer.close(t.io);
-    var wb: [1024]u8 = undefined;
-    var sent = client.writerStreaming(t.io, &wb);
-    try r.fence.issue().create(t.io, &sent.interface, body);
-    try r.set(.{ .working = .{} });
-    var stream: provider.codec.Stream = .{ .arena = a };
-    const nack = (try stream.feed("{\"type\":\"error\",\"status\":503,\"error\":{\"code\":\"auth_unavailable\"}}")).failed;
-    const failure: provider.segment.Failure = .{ .kind = .remote, .status = nack.status, .code = nack.code };
-    const d = r.link.afterFailure(&budget, failure, false);
-    try t.expect(d == .retry);
-    try r.retryStatus(2, 8, d.retry, failure);
-    const ticket = r.fence.issue();
-    const key: Mail.Key = .{ .epoch = r.epoch, .attempt = ticket.generation };
-    _ = try r.session.begin(a);
-    var sleeper = try t.io.concurrent(timer, .{ Publish{ .rt = &r, .key = key }, ticket, d.retry });
-    sleeper.await(t.io); // timer is ready and in the REAL mailbox
-    try r.post(.cancel);
-    const wake = (try r.wait(key, .timer, &sleeper)).?;
-    try t.expect(r.epoch != epoch and r.target != null);
-    wake.create(t.io, &sent.interface, body) catch |err| if (err != error.Canceled) return err;
-    try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.shutdown(client.handle, 1)));
+    {
+        const client: Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+        defer client.close(t.io);
+        var wb: [1024]u8 = undefined;
+        var sent = client.writerStreaming(t.io, &wb);
+        try r.fence.issue().create(t.io, &sent.interface, body);
+        try r.set(.{ .working = .{} });
+        var stream: provider.codec.Stream = .{ .arena = a };
+        const nack = (try stream.feed("{\"type\":\"error\",\"status\":503,\"error\":{\"code\":\"auth_unavailable\"}}")).failed;
+        const failure: provider.segment.Failure = .{ .kind = .remote, .status = nack.status, .code = nack.code };
+        const d = r.link.afterFailure(&budget, failure, false);
+        try t.expect(d == .retry);
+        try r.retryStatus(2, 8, d.retry, failure);
+        const ticket = r.fence.issue();
+        const key: Mail.Key = .{ .epoch = r.epoch, .attempt = ticket.generation };
+        _ = try r.session.begin(a);
+        var sleeper = try t.io.concurrent(timer, .{ Publish{ .rt = &r, .key = key }, ticket, d.retry });
+        sleeper.await(t.io); // timer is ready and in the REAL mailbox
+        try r.post(.cancel);
+        const wake = (try r.wait(key, .timer, &sleeper)).?;
+        try t.expect(r.epoch != epoch and r.target != null);
+        wake.create(t.io, &sent.interface, body) catch |err| if (err != error.Canceled) return err;
+    }
     var rb: [1024]u8 = undefined;
     var reader = peer.readerStreaming(t.io, &rb);
     const rd = &reader.interface;
@@ -628,8 +627,7 @@ test "retry wake delivered after Esc cannot emit another response.create" {
         try t.expectEqualStrings("response.create", decoded.type);
         creates += 1;
     } else |err| if (err != error.EndOfStream) return err;
-    try t.expect(creates >= 1);
-    try t.expectEqual(@as(usize, 0), creates - 1);
+    try t.expectEqual(@as(usize, 1), creates);
     try t.expectEqual(@as(usize, 0), trace.other);
     try t.expectEqual(@as(usize, 2), trace.working);
 }

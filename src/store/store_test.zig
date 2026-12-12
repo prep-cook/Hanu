@@ -8,6 +8,21 @@ fn init() m.SessionInit {
 }
 const note = "{\"kind\":\"note\",\"text\":\"summary\"}\n";
 const turn = [_]m.NodeKind{ .{ .user_message = .{ .text = "hello" } }, .{ .model_turn = .{ .assistant_text = "world" } } };
+test "regular store reads reject a writerless FIFO and final symlink, but distinguish missing files" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var fifo = try std.process.spawn(t.io, .{ .argv = &.{ "mkfifo", "pipe" }, .cwd = .{ .dir = tmp.dir } });
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try fifo.wait(t.io));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "abc" });
+    try tmp.dir.symLink(t.io, "file", "link", .{});
+    for ([_][]const u8{ "pipe", "link", "." }) |path|
+        try t.expectError(error.NotRegular, fs.regular(t.io, tmp.dir, path));
+    try t.expectError(error.FileNotFound, fs.regular(t.io, tmp.dir, "missing"));
+    const r = try fs.bounded(t.allocator, t.io, tmp.dir, "file", 2);
+    defer t.allocator.free(r.bytes);
+    try t.expect(r.oversize);
+    try t.expectEqualStrings("ab", r.bytes);
+}
 test "valid edit before new nodes, stable branch head, torn tail repaired after validation" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

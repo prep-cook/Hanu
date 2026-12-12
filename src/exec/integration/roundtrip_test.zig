@@ -46,7 +46,7 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
         try t.expect(std.mem.endsWith(u8, pre.shell.cwd, "/sub"));
         const g = try s.begin(a);
         const spec: m.CommandSpec = .{ .command =
-            \\[[ ! -v DROP && $VIRTUAL_ENV == "$PWD/.venv" && $PATH == "$VIRTUAL_ENV/bin:"* && $(<"$HANU_CONTEXT_FILE") == *'known baseline'* ]] || exit 3
+            \\[[ -z ${DROP+x} && $VIRTUAL_ENV == "$PWD/.venv" && $PATH == "$VIRTUAL_ENV/bin:"* && $(<"$HANU_CONTEXT_FILE") == *'known baseline'* ]] || exit 3
             \\printf 'broken draft' > "$HANU_CONTEXT_FILE"
             \\printf '%040000d' 0; printf '%040000d' 0 >&2
         };

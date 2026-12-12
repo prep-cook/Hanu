@@ -183,25 +183,21 @@ pub const Card = struct {
         defer temp.deinit();
         const tmp = temp.allocator();
         const full = if (Io.Dir.path.isAbsolute(path)) path else try Io.Dir.path.join(tmp, &.{ cwd, path });
-        // Pin the inode before opening it for reading: never block the input loop on a FIFO.
+        // Follow local links but avoid opening devices. Recheck the actual fd after any replacement.
         const dir = Io.Dir.cwd();
-        const pin = try dir.openFile(io, full, .{ .path_only = true });
-        defer pin.close(io);
-        const stat = try pin.stat(io);
-        if (stat.kind != .file or stat.size > max_bytes or stat.size == 0) return error.InvalidSize;
-        const name = try tmp.print("/proc/self/fd/{d}", .{pin.handle});
-        const bytes = try dir.readFileAlloc(io, name, tmp, .limited(max_bytes));
+        if ((try dir.statFile(io, full, .{})).kind != .file) return error.InvalidSize;
+        const bytes = blk: {
+            const fd = try std.posix.openat(dir.handle, full, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true, .NOCTTY = true }, 0);
+            const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+            defer file.close(io);
+            const stat = try file.stat(io);
+            if (stat.kind != .file or stat.size == 0 or stat.size > max_bytes) return error.InvalidSize;
+            const data = try tmp.alloc(u8, @intCast(stat.size));
+            if (try file.readPositionalAll(io, data, 0) != data.len or try file.length(io) != stat.size) return error.FileChanged;
+            break :blk data;
+        };
         const dims = dimensions(bytes) orelse return error.UnknownFormat;
         for (dims) |n| if (n == 0 or n > max_dim) return error.InvalidSize;
-        // fromFilePath reopens its argument. Give it an anonymous snapshot of
-        // exactly the checked bytes, even if the source is concurrently rewritten.
-        const snap: Io.File = .{
-            .handle = try std.posix.memfd_createZ("hanu-preview", std.os.linux.MFD.CLOEXEC),
-            .flags = .{ .nonblocking = false },
-        };
-        defer snap.close(io);
-        try snap.writeStreamingAll(io, bytes);
-        const source = try tmp.print("/proc/self/fd/{d}", .{snap.handle});
         // Frames and decoder scratch must also be bounded (e.g. animated GIFs).
         // Reserve address space; only pages actually used by zigimg are touched.
         const pages = std.heap.page_allocator;
@@ -209,8 +205,7 @@ pub const Card = struct {
         const buf = pages.rawAlloc(limit, .@"1", @returnAddress()) orelse return error.OutOfMemory;
         defer pages.rawFree(buf[0..limit], .@"1", @returnAddress());
         var pool = std.heap.FixedBufferAllocator.init(buf[0..limit]);
-        var scratch: [16384]u8 = undefined;
-        var img = try Image.fromFilePath(pool.allocator(), io, source, &scratch);
+        var img = try Image.fromMemory(pool.allocator(), bytes);
         if (img.width != dims[0] or img.height != dims[1]) return error.InvalidSize;
         try img.convert(pool.allocator(), .rgba32);
         if (img.pixels.rgba32.len != img.width * img.height) return error.InvalidSize;
@@ -391,4 +386,65 @@ test "bounded aspect, local URI only, missing, oversized and undecodable image c
         try test_.expectEqual(@as(u16, 0), card.rows);
         try test_.expect(mem.endsWith(u8, card.label, "(unavailable)"));
     }
+}
+
+test "exact-length JPEG, GIF, BMP, QOI and PNG previews through a local symlink" {
+    const T = std.testing;
+    const a = T.allocator;
+    var tmp = T.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(T.io, ".", a);
+    defer a.free(cwd);
+    try tmp.dir.symLink(T.io, "source", "alias", .{});
+    var img = try Image.create(a, 8, 8, .rgb24);
+    defer img.deinit(a);
+    @memset(img.pixels.rgb24, .{ .r = 220, .g = 20, .b = 40 });
+    var buf: [8192]u8 = undefined;
+    for ([_]Image.EncoderOptions{ .{ .jpeg = .{} }, .{ .gif = .{ .auto_convert = true } }, .{ .qoi = .{} }, .{ .png = .{} }, .{ .bmp = .{} } }) |format| {
+        try img.convert(a, if (format == .bmp) .bgr24 else .rgb24);
+        const encoded = try img.writeToMemory(a, &buf, format);
+        try tmp.dir.writeFile(T.io, .{ .sub_path = "source", .data = encoded });
+        var card: Card = .{ .next = null, .path = "alias" };
+        try card.load(a, T.io, cwd);
+        defer a.free(card.pixels);
+        try T.expect(card.width == 8 and card.height == 8 and card.pixels.len == 64);
+        try T.expect(card.pixels[0].r > 190 and card.pixels[0].a == 255);
+    }
+}
+
+test "preview rejects FIFO and bad data, accepts exact byte and dimension limits" {
+    const T = std.testing;
+    const a = T.allocator;
+    var tmp = T.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(T.io, ".", a);
+    defer a.free(cwd);
+    var fifo = try std.process.spawn(T.io, .{ .argv = &.{ "mkfifo", "pipe" }, .cwd = .{ .dir = tmp.dir } });
+    try T.expectEqual(std.process.Child.Term{ .exited = 0 }, try fifo.wait(T.io));
+    var card: Card = .{ .next = null, .path = "pipe" };
+    try T.expectError(error.InvalidSize, card.load(a, T.io, cwd));
+    card.path = "picture";
+    const file = try tmp.dir.createFile(T.io, card.path, .{});
+    defer file.close(T.io);
+    try T.expectError(error.InvalidSize, card.load(a, T.io, cwd));
+    var img = try Image.create(a, max_dim, 1, .rgb24);
+    defer img.deinit(a);
+    @memset(img.pixels.rgb24, .{ .r = 1, .g = 2, .b = 3 });
+    var buf: [8192]u8 = undefined;
+    const png = try img.writeToMemory(a, &buf, .{ .png = .{} });
+    try file.writePositionalAll(T.io, png, 0);
+    try file.writePositionalAll(T.io, "\x00\x00\x10\x01", 16);
+    try T.expectError(error.InvalidSize, card.load(a, T.io, cwd));
+    try file.writePositionalAll(T.io, png[16..20], 16);
+    try file.setLength(T.io, max_bytes + 1);
+    try T.expectError(error.InvalidSize, card.load(a, T.io, cwd));
+    try file.setLength(T.io, max_bytes);
+    try card.load(a, T.io, cwd);
+    defer a.free(card.pixels);
+    try T.expectEqual(max_dim, card.width);
+    // An ancillary chunk ending exactly at EOF is not a replacement for IEND.
+    try file.setLength(T.io, png.len);
+    try file.writePositionalAll(T.io, "tEXt", png.len - 8);
+    var broken: Card = .{ .next = null, .path = card.path };
+    try T.expectError(error.Unseekable, broken.load(a, T.io, cwd));
 }

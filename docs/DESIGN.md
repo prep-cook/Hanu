@@ -186,7 +186,7 @@ graph TB
 - **非登录 `bash -c` + 原生 `execve`/`chdir`（修复 `bash -lc` 覆盖 `.venv` `PATH` 漏洞）**：
   1. Hanu 启动时采样一次 `base_env`（去掉配置选中的 API 密钥变量，保留用户 `PATH` 及 `HC_TERMINAL_ID` / `HC_TERMINAL_SOCKET` / `REX_BLOCK`）。
   2. 每次执行：在 `spawn` 时通过 OS 原生 `chdir(effective_cwd)` 与 `execve(base_env + snapshot.env_delta + HANU_*)` 注入环境（**零 shell 转义注入、零 `/etc/profile` 重置 `PATH`**），运行非登录 `bash -c <wrapper>`，子进程 `setpgid(0, 0)`，`stdin = /dev/null`。
-  3. 退出捕获：wrapper 在正常尾声（+ 防重入 `EXIT` trap 兜底提前 `exit`/`set -e`）把 `pwd` 与 `env -0` 写入宿主私有临时状态文件，绝不碰 `stdout`/`stderr` 与 `$?`。
+  3. 退出捕获：wrapper 先静默探测已解析的绝对路径 `env -0`，不支持则明示依赖失败（退出 126），不执行用户命令。探测通过后安装本 shell 的唯一 `EXIT` trap；正常尾声 `builtin exit "$?"`、提前 `exit` 与 `set -e` 均由它将 `pwd -P` 与 `env -0` 写入宿主私有临时状态文件，保留命令输出与退出码。
   4. 事务提交：过滤瞬态变量（如 `PWD`、`SHLVL`、`HANU_*`、`HC_*`、`REX_*`）算出紧凑 `env_delta`（上限 `64 KiB` / `512` 条）；仅在进程正常退出、状态捕获有效且未取消/超时时接受候选快照（退出码不必为 0），超时或 `Esc` 强杀（`SIGTERM(-pgid) -> 2s -> SIGKILL(-pgid) -> waitpid`）时保留原快照；显式 `cwd` 覆盖仅对该调用有效。
 - **输出的两个契约**：stdout/stderr 按观测排空顺序进入同一收集器。超过 `16 KiB` 或 `200` 行时，先补写此前字节，再将后续原始字节流写到 `artifacts/<epoch>-<sha256(call_id)>.log`，不把模型提供的 ID 当作路径。归档是 best-effort：写入失败仍继续排空，`log_incomplete` 表示可能不完整；成功归档逐字节保真。仅在头尾之间实际省略字节时，展示文本插入标明省略字节数的分隔行。模型头尾文本和送往 UI 的预览才作 UTF-8 替换（包括截在字符中间的边界），所以线上 `function_call_output.output` 是字符串。
 
@@ -296,7 +296,7 @@ graph TB
 | 3 | WS/SSE 半流断连（已有部分输出/参数） | 默认 `retry_on_midstream_drop = false`：落盘 `model_turn(status = .incomplete)`，不静默重复副作用；即使开启也仅允许在尚未发出工具调用副作用时丢弃半轮后重试。 |
 | 4 | `cook-router` 重启 / `store: false` 缓存丢失 | L0+L1 持有完整 `WorkingSnapshot` 与 `blobs/`，收到 `previous_response_not_found` 在预算允许时开新段全量重放。 |
 | 5 | 模型写坏 `working/context.jsonl` 或孤立 `call_id` | 仅在闭合历史上校验，失败留 `.rejected` 并回滚，诊断回传模型自修正。 |
-| 6 | 命令覆盖 `trap EXIT` 且显式 `exit` 绕过状态捕获 | 正常尾声优先采集；退出钩子被替换或未得到完整捕获时保持上一有效 `ShellSnapshot`，绝不污染 `$?` 与输出。 |
+| 6 | 命令覆盖或清除 `EXIT` trap，或 `exec` 绕过状态捕获 | 正常尾声不另采集；未得到完整捕获时保持上一有效 `ShellSnapshot`，绝不污染 `$?` 与输出。 |
 | 7 | 非导出局部 shell 变量/函数不跨轮保留 | 仅持久化 `cwd` 与导出环境变量（`export`/`PATH`/`.venv`），防止 completion 函数膨胀快照。 |
 
 ---

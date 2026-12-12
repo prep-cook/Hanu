@@ -1,4 +1,4 @@
-//! One Linux TTY owner: drain input and worker notifications, then paint one vaxis frame.
+//! One TTY owner: drain input and worker notifications, then paint one vaxis frame.
 const std = @import("std");
 const v = @import("vaxis");
 const rt = @import("hanu_runtime");
@@ -11,7 +11,6 @@ const Overlay = @import("overlays.zig");
 const input = @import("input.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
-const linux = std.os.linux;
 const posix = std.posix;
 const App = @This();
 a: A,
@@ -19,7 +18,7 @@ io: Io,
 engine: *rt,
 view: View,
 skills: []const []const u8,
-efd: posix.fd_t,
+wake_fds: [2]posix.fd_t,
 editor: input.Editor = .{},
 decoder: input.Decoder = .{},
 worker: ?Io.Future(void) = null,
@@ -32,12 +31,18 @@ next_stream_frame: i64 = 0,
 terminal: *v.Vaxis,
 tty: *v.Tty,
 fn wake(s: *App) void {
-    const one: u64 = 1;
-    while (true) switch (linux.errno(linux.write(s.efd, std.mem.asBytes(&one), 8))) {
+    while (true) switch (posix.errno(posix.system.write(s.wake_fds[1], "\x01", 1))) {
         .SUCCESS, .AGAIN => return,
         .INTR => continue,
         else => return,
     };
+}
+fn drainWake(s: *App, events: i16) !void {
+    if (events != posix.POLL.IN) return error.WakeClosed;
+    var buf: [256]u8 = undefined;
+    while (posix.read(s.wake_fds[0], &buf)) |n| {
+        if (n == 0) return error.WakeClosed;
+    } else |err| if (err != error.WouldBlock) return err;
 }
 fn resized(ptr: *anyopaque) void {
     const s: *App = @ptrCast(@alignCast(ptr));
@@ -410,15 +415,14 @@ fn loop(s: *App, initial: ?[]const u8) !void {
             const left: i32 = @intCast(std.math.clamp(s.esc_at - Io.Clock.awake.now(s.io).toMilliseconds(), 0, 1000));
             timeout = if (timeout < 0) left else @min(left, timeout);
         }
-        var fds = [_]posix.pollfd{ .{ .fd = s.tty.fd.handle, .events = posix.POLL.IN }, .{ .fd = s.efd, .events = posix.POLL.IN } };
+        var fds = [_]posix.pollfd{ .{ .fd = s.tty.fd.handle, .events = posix.POLL.IN }, .{ .fd = s.wake_fds[0], .events = posix.POLL.IN } };
         var n = try posix.poll(&fds, timeout);
         if (n == 0) s.repaint = true;
         if (n == 0 and s.decoder.len != 0 and !s.decoder.pasting and Io.Clock.awake.now(s.io).toMilliseconds() >= s.esc_at) try s.decoder.expire(s);
         while (n > 0 and !s.quitting) {
             if (fds[1].revents != 0) {
+                try s.drainWake(fds[1].revents);
                 s.repaint = true;
-                var word: u64 = undefined;
-                _ = try posix.read(s.efd, std.mem.asBytes(&word));
                 try s.endTurn();
             }
             if (fds[0].revents != 0) {
@@ -434,12 +438,10 @@ fn loop(s: *App, initial: ?[]const u8) !void {
 }
 pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, theme_tag: []const u8, out: *Io.Writer) !void {
     const theme_name = std.meta.stringToEnum(theme.Name, theme_tag) orelse return error.InvalidTheme;
-    const raw = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-    if (linux.errno(raw) != .SUCCESS) return error.NoWakeDescriptor;
-    const fd: posix.fd_t = @intCast(raw);
-    defer _ = linux.close(fd);
-    var hb: [posix.HOST_NAME_MAX]u8 = undefined;
-    const host = posix.gethostname(&hb) catch "localhost";
+    const fds = Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch return error.NoWakeDescriptor;
+    defer for (fds) |fd| Io.Threaded.closeFd(fd);
+    const uts = posix.uname();
+    const host = std.mem.sliceTo(&uts.nodename, 0);
     const launch_dir = try Io.Dir.cwd().openDir(io, ".", .{});
     defer launch_dir.close(io);
     defer std.process.setCurrentDir(io, launch_dir) catch {};
@@ -460,7 +462,7 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
         tty.writer().flush() catch {};
     }
     var graphics: media.Graphics = .{ .allocator = gpa, .vx = &vx, .writer = tty.writer() };
-    var app: App = .{ .a = gpa, .io = io, .engine = undefined, .view = .{ .a = gpa, .io = io, .host = host, .theme_name = theme_name, .home_dir = base.get("HOME") orelse "", .graphics = &graphics, .model = opts.model, .effort = opts.reasoning_effort }, .skills = opts.skills, .efd = fd, .terminal = &vx, .tty = &tty };
+    var app: App = .{ .a = gpa, .io = io, .engine = undefined, .view = .{ .a = gpa, .io = io, .host = host, .theme_name = theme_name, .home_dir = base.get("HOME") orelse "", .graphics = &graphics, .model = opts.model, .effort = opts.reasoning_effort }, .skills = opts.skills, .wake_fds = fds, .terminal = &vx, .tty = &tty };
     defer app.view.deinit();
     var engine = try rt.init(gpa, io, dir, base, cwd, opts, resuming, .{ .ptr = &app, .receive = observe });
     defer engine.deinit();
@@ -579,7 +581,35 @@ test "a completed /skill command resolves to its advertised absolute path" {
 
 fn testApp(engine: *rt) App {
     const t = std.testing;
-    return .{ .a = t.allocator, .io = t.io, .engine = engine, .view = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" }, .skills = &.{"sample (/tmp/SKILL.md): test"}, .efd = -1, .terminal = undefined, .tty = undefined };
+    return .{ .a = t.allocator, .io = t.io, .engine = engine, .view = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" }, .skills = &.{"sample (/tmp/SKILL.md): test"}, .wake_fds = .{ -1, -1 }, .terminal = undefined, .tty = undefined };
+}
+
+test "wake hints coalesce on a full pipe, drain to WouldBlock, and distinguish closure" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    s.wake_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    const rd = s.wake_fds[0];
+    defer Io.Threaded.closeFd(rd);
+    var poll = [_]posix.pollfd{.{ .fd = rd, .events = posix.POLL.IN }};
+    {
+        defer Io.Threaded.closeFd(s.wake_fds[1]);
+        s.wake();
+        try t.expectEqual(1, try posix.poll(&poll, 0));
+        while (true) switch (posix.errno(posix.system.write(s.wake_fds[1], "x", 1))) {
+            .SUCCESS, .INTR => continue,
+            .AGAIN => break,
+            else => return error.WriteFailed,
+        };
+        s.wake();
+        try s.drainWake(poll[0].revents);
+        try t.expectEqual(0, try posix.poll(&poll, 0));
+        s.wake();
+        try t.expectEqual(1, try posix.poll(&poll, 0));
+        try s.drainWake(poll[0].revents);
+    }
+    try t.expectEqual(1, try posix.poll(&poll, 0));
+    try t.expectError(error.WakeClosed, s.drainWake(poll[0].revents));
+    try t.expectError(error.WakeClosed, s.drainWake(posix.POLL.IN)); // read EOF
 }
 
 test "submit keeps draft bytes and cursor on rejection, clears only after acceptance" {

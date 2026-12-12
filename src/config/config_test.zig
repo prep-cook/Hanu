@@ -57,6 +57,47 @@ test "load merges retry field-by-field; CLI > env > project > user" {
     try t.expectError(error.SyntaxError, config.load(g, t.io, tmp.dir, &env, &.{}));
 }
 
+test "XDG roots require absolute paths and work independently without HOME; sessions use physical cwd" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const name = "my 项目";
+    const project = try tmp.dir.createDirPathOpen(t.io, name, .{});
+    defer project.close(t.io);
+    try tmp.dir.symLink(t.io, name, "alias", .{ .is_directory = true });
+    const alias = try tmp.dir.openDir(t.io, "alias", .{});
+    defer alias.close(t.io);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(try a.print("{s}/" ++ name, .{home}), &digest, .{});
+    const suffix = try a.print("/hanu/sessions/{s}", .{std.fmt.bytesToHex(digest, .lower)});
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"theme\":\"moon\"}" });
+    try project.createDirPath(t.io, "custom/hanu");
+    try project.writeFile(t.io, .{ .sub_path = "custom/hanu/config.json", .data = "{\"theme\":\"linen\"}" });
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", home);
+    try env.put("XDG_CONFIG_HOME", "custom");
+    try env.put("XDG_DATA_HOME", "data");
+    const fallback = try config.load(a, t.io, alias, &env, &.{});
+    try t.expectEqual(.moon, fallback.settings.theme);
+    try t.expectEqualStrings(try a.print("{s}/.local/share{s}", .{ home, suffix }), fallback.session_root.?);
+    try t.expectEqualStrings(fallback.session_root.?, (try config.sessionRoot(a, t.io, project, &env)).?);
+    _ = env.swapRemove("HOME");
+    const none = try config.load(a, t.io, project, &env, &.{});
+    try t.expect(none.session_root == null and none.home.len == 0 and none.settings.theme == .main);
+    try env.put("XDG_CONFIG_HOME", try project.realPathFileAlloc(t.io, "custom", a));
+    const cfg = try config.load(a, t.io, project, &env, &.{});
+    try t.expect(cfg.session_root == null and cfg.settings.theme == .linen);
+    _ = env.swapRemove("XDG_CONFIG_HOME");
+    try env.put("XDG_DATA_HOME", try a.print("{s}/data", .{home}));
+    const data = try config.load(a, t.io, alias, &env, &.{});
+    try t.expectEqual(.main, data.settings.theme);
+    try t.expectEqualStrings(try a.print("{s}/data{s}", .{ home, suffix }), data.session_root.?);
+}
+
 test "theme: main by default, then user, project, HANU_THEME and CLI; names only" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

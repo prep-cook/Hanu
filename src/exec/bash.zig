@@ -16,17 +16,15 @@ pub const Options = struct { preview: ?Preview = null, scratch: Io.Dir, host_env
 const wrapper =
     \\readonly __h_command=$1 __h_fd=$2 __h_env=$3
     \\shift 3
-    \\__h_capture() {
+    \\"$__h_env" -0 >/dev/null 2>&1 || { builtin printf 'NoExecutable: env -0 required\n' >&2; builtin exit 126; }
+    \\builtin trap '
+    \\  __h_rc=$?
     \\  builtin trap - EXIT
-    \\  { builtin pwd -P && builtin printf '\0' && "$__h_env" -0 && builtin printf '\0HANU_END\0'; } 2>/dev/null >&"$__h_fd" || :
-    \\}
-    \\readonly -f __h_capture
-    \\builtin trap '__h_rc=$?; __h_capture; builtin exit "$__h_rc"' EXIT
-    \\readonly __h_trap=$(builtin trap -p EXIT)
+    \\  { builtin pwd -P && builtin printf "\0" && "$__h_env" -0 && builtin printf "\0HANU_END\0"; } 2>/dev/null >&"$__h_fd" || :
+    \\  builtin exit "$__h_rc"
+    \\' EXIT
     \\builtin eval -- "$__h_command"
-    \\__h_rc=$?
-    \\if [[ $(builtin trap -p EXIT) == "$__h_trap" ]]; then __h_capture; fi
-    \\builtin exit "$__h_rc"
+    \\builtin exit "$?"
 ;
 fn program(a: A, io: Io, base: *const Map, name: []const u8) ![]const u8 {
     var paths = std.mem.splitScalar(u8, base.get("PATH") orelse return error.NoExecutable, ':');

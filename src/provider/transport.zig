@@ -2,6 +2,7 @@
 const std = @import("std");
 const m = @import("hanu_model");
 const Io = std.Io;
+const posix = std.posix;
 const A = std.mem.Allocator;
 const Client = std.http.Client;
 const codec = @import("codec.zig");
@@ -325,35 +326,29 @@ const Link = struct {
     active: ?*Exchange = null,
     pending: ?struct { t: Ticket, body: []const u8 } = null,
     stopping: std.atomic.Value(bool) = .init(false),
-    wake_fd: std.posix.fd_t,
+    wake_fds: [2]posix.fd_t,
     fn start(opened: *Opened, a: A, io: Io) !*Link {
         errdefer opened.close(a);
         const l = try a.create(Link);
         errdefer a.destroy(l);
-        const linux = std.os.linux;
-        const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-        if (linux.errno(rc) != .SUCCESS) return error.NoWakeDescriptor;
-        l.* = .{ .io = io, .a = a, .opened = opened, .wake_fd = @intCast(rc) };
-        errdefer _ = linux.close(l.wake_fd);
+        const fds = Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch return error.NoWakeDescriptor;
+        errdefer for (fds) |fd| Io.Threaded.closeFd(fd);
+        l.* = .{ .io = io, .a = a, .opened = opened, .wake_fds = fds };
         try l.group.concurrent(io, receive, .{l});
         return l;
     }
     fn signal(l: *Link) void {
-        const word: u64 = 1;
-        while (true) switch (std.os.linux.errno(std.os.linux.write(l.wake_fd, std.mem.asBytes(&word), 8))) {
+        while (true) switch (posix.errno(posix.system.write(l.wake_fds[1], "\x01", 1))) {
             .SUCCESS, .AGAIN => return,
             .INTR => continue,
             else => unreachable,
         };
     }
-    fn join(l: *Link) void {
+    fn close(l: *Link) void {
         l.stopping.store(true, .release);
         l.signal();
         l.group.cancel(l.io);
-    }
-    fn close(l: *Link) void {
-        l.join();
-        _ = std.os.linux.close(l.wake_fd);
+        for (l.wake_fds) |fd| Io.Threaded.closeFd(fd);
         l.opened.close(l.a);
         l.a.destroy(l);
     }
@@ -434,12 +429,15 @@ const Link = struct {
                     d.ping_at = now + 25000;
                 }
                 if (src.bufferedLen() != 0 or conn.stream_reader.interface.bufferedLen() != 0) return src.stream(w, limit); // including header read-ahead
-                var fds = [_]std.posix.pollfd{ .{ .fd = conn.stream_reader.stream.socket.handle, .events = std.posix.POLL.IN }, .{ .fd = l.wake_fd, .events = std.posix.POLL.IN } };
-                _ = try std.posix.poll(&fds, @intCast(d.ping_at - now));
+                var fds = [_]posix.pollfd{ .{ .fd = conn.stream_reader.stream.socket.handle, .events = posix.POLL.IN }, .{ .fd = l.wake_fds[0], .events = posix.POLL.IN } };
+                _ = try posix.poll(&fds, @intCast(d.ping_at - now));
                 if (fds[1].revents != 0) {
-                    var word: u64 = undefined;
-                    _ = try std.posix.read(l.wake_fd, std.mem.asBytes(&word));
-                    continue;
+                    if (fds[1].revents != posix.POLL.IN) return error.WakeClosed;
+                    var buf: [256]u8 = undefined;
+                    while (posix.read(l.wake_fds[0], &buf)) |n| {
+                        if (n == 0) return error.WakeClosed;
+                    } else |err| if (err != error.WouldBlock) return err;
+                    continue; // Recheck stopping and pending after draining coalesced wakes.
                 }
                 if (fds[0].revents != 0) return src.stream(w, limit);
             }

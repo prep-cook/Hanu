@@ -1,11 +1,11 @@
-//! Publication primitives for the Linux session store. Rename alone is not durable.
+//! Publication primitives for the session store. Rename alone is not durable.
 const std = @import("std");
 const Io = std.Io;
-const linux = std.os.linux;
+const posix = std.posix;
 const m = @import("hanu_model");
 pub const private = Io.File.Permissions.fromMode(0o600);
 pub fn syncDir(dir: Io.Dir) !void {
-    while (true) switch (linux.errno(linux.fsync(dir.handle))) {
+    while (true) switch (posix.errno(posix.system.fsync(dir.handle))) {
         .SUCCESS => return,
         .INTR => continue,
         else => return error.DirectorySyncFailed,
@@ -22,15 +22,12 @@ pub fn atomic(io: Io, dir: Io.Dir, path: []const u8, bytes: []const u8) !void {
 pub const Read = struct { bytes: []const u8, oversize: bool };
 // Nonblocking/no-follow open before fstat: a replaced FIFO must never hang the store.
 pub fn regular(io: Io, dir: Io.Dir, path: []const u8) !Io.File {
-    const name = try std.posix.toPosixPath(path);
-    const fd = linux.openat(dir.handle, &name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0);
-    switch (linux.errno(fd)) {
-        .SUCCESS => {},
-        .NOENT => return error.FileNotFound,
-        .LOOP => return error.NotRegular,
+    const fd = posix.openat(dir.handle, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0) catch |err| switch (err) {
+        error.SymLinkLoop => return error.NotRegular,
+        error.FileNotFound, error.NameTooLong => return err,
         else => return error.OpenFailed,
-    }
-    const f: Io.File = .{ .handle = @intCast(fd), .flags = .{ .nonblocking = true } };
+    };
+    const f: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     errdefer f.close(io);
     if ((try f.stat(io)).kind != .file) return error.NotRegular;
     return f;

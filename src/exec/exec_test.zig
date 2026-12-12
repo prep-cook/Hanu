@@ -1,6 +1,7 @@
 const std = @import("std");
 const t = std.testing;
 const Io = std.Io;
+const posix = std.posix;
 const m = @import("hanu_model");
 const bash = @import("bash.zig");
 const Sink = bash.Sink;
@@ -70,12 +71,10 @@ test "line threshold with unterminated last line; write failure still drains" {
     const shown = try s.headTail(t.allocator);
     defer t.allocator.free(shown);
     try t.expectEqualStrings(writer.buffered(), shown);
-    const f = try Io.Dir.openFileAbsolute(t.io, "/dev/full", .{ .mode = .write_only });
-    defer f.close(t.io);
-    var fw = f.writerStreaming(t.io, &.{});
+    var fw = Io.Writer.failing;
     var failed: Sink = .{};
-    for (0..400) |_| feed(&failed, &fw.interface, &lines);
-    failed.finish(&fw.interface);
+    for (0..400) |_| feed(&failed, &fw, &lines);
+    failed.finish(&fw);
     try t.expect(failed.incomplete);
     try t.expectEqual(@as(u64, 80000), failed.total);
 }
@@ -174,7 +173,7 @@ test "two real shells: cwd, venv, env-0, unset, no startup hook, nonzero normal 
     try t.expectEqualStrings("first", first.head_tail_output);
     const shell = first.next_shell orelse return error.MissingSnapshot;
     try t.expectEqualStrings(try a.print("{s}/sub\n", .{cwd}), shell.cwd);
-    const second = try bash.run(a, t.io, &env, shell, .{ .command = "[[ $PATH == \"$PWD/.venv/bin:\"* && $X == $'one\\ntwo=three' && ${EMPTY+x} == x && -z $EMPTY && ! -v DROP && ! -v HOOK_RAN && $HC_TEST == hc && $REX_TEST == rex && $HANU_OVERRIDE == host ]] && printf OK" }, opts);
+    const second = try bash.run(a, t.io, &env, shell, .{ .command = "[[ $PATH == \"$PWD/.venv/bin:\"* && $X == $'one\\ntwo=three' && ${EMPTY+x} == x && -z $EMPTY && -z ${DROP+x} && -z ${HOOK_RAN+x} && $HC_TEST == hc && $REX_TEST == rex && $HANU_OVERRIDE == host ]] && printf OK" }, opts);
     try t.expectEqual(@as(?u8, 0), second.exit_code);
     try t.expectEqualStrings("OK", second.head_tail_output);
     try t.expect(env.contains("DROP"));
@@ -190,14 +189,68 @@ test "two real shells: cwd, venv, env-0, unset, no startup hook, nonzero normal 
     try t.expectEqualStrings("", errexit.head_tail_output);
     try t.expectError(error.FileNotFound, bash.run(a, t.io, &env, shell, .{ .command = "true", .cwd = "missing" }, opts));
 }
-fn checkGone(a: mem.Allocator, text: []const u8) !void {
-    var ids = mem.tokenizeAny(u8, text, " \n");
-    while (ids.next()) |id| {
-        const pid = try std.fmt.parseUnsigned(u32, id, 10);
-        try t.expect(pid > 1);
-        const path = try a.print("/proc/{d}/stat", .{pid});
-        try t.expectError(error.FileNotFound, Io.Dir.accessAbsolute(t.io, path, .{}));
+test "env lacking -0 fails explicitly before eval, without forwarding probe output" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = try baseEnv(a);
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try env.put("PATH", try a.print("{s}:{s}", .{ cwd, env.get("PATH").? }));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "env", .flags = .{ .permissions = .fromMode(0o700) }, .data =
+        \\#!/bin/sh
+        \\[ "$1" = -0 ] || exit 0
+        \\echo probe-output; echo probe-error >&2; exit 1
+    });
+    var stop = bash.Cancellation.init(false);
+    var w = Io.Writer.fixed(&.{});
+    const r = try bash.run(a, t.io, &env, .{ .cwd = cwd }, .{ .command = "echo ran > marker" }, options(tmp.dir, &w, &stop));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "marker", .{}));
+    try t.expectEqual(.failed, r.state());
+    try t.expectEqual(@as(?u8, 126), r.exit_code);
+    try t.expectEqualStrings("NoExecutable: env -0 required\n", r.head_tail_output);
+    try t.expect(r.next_shell == null);
+}
+
+test "EXIT alone captures normal failure with set -au; trap removal and closed FD never publish" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    const shell: m.ShellSnapshot = .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) };
+    var stop = bash.Cancellation.init(false);
+    var w = Io.Writer.fixed(&.{});
+    const opts = options(tmp.dir, &w, &stop);
+    const first = try bash.run(a, t.io, &env, shell, .{ .command = "set -au; KEEP=$'a=1\\nb'; false" }, opts);
+    try t.expectEqual(@as(?u8, 1), first.exit_code);
+    try t.expectEqualStrings("", first.head_tail_output);
+    const next = try bash.run(a, t.io, &env, first.next_shell.?, .{ .command = "printf %s \"$KEEP\"" }, opts);
+    try t.expectEqualStrings("a=1\nb", next.head_tail_output);
+    for ([_][]const u8{ "trap - EXIT; export DIRTY=x; false", "eval \"exec $__h_fd>&-\"; export DIRTY=x; false" }) |cmd| {
+        const result = try bash.run(a, t.io, &env, shell, .{ .command = cmd }, opts);
+        try t.expect(result.next_shell == null);
+        try t.expectEqual(@as(?u8, 1), result.exit_code);
+        try t.expectEqualStrings("", result.head_tail_output);
     }
+}
+
+fn parsePid(text: []const u8) !posix.pid_t {
+    const pid = try std.fmt.parseUnsigned(posix.pid_t, mem.trimEnd(u8, text, "\n"), 10);
+    try t.expect(pid > 1);
+    return pid;
+}
+fn expectGone(id: posix.pid_t) !void {
+    for (0..100) |_| {
+        posix.kill(id, @fromBackingInt(0)) catch |err| switch (err) {
+            error.ProcessNotFound => return,
+            else => return err,
+        };
+        try t.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return error.ProcessStillAlive;
 }
 test "timeout escalates TERM-resistant leader to group KILL and reaps it" {
     var tmp = t.tmpDir(.{});
@@ -211,9 +264,11 @@ test "timeout escalates TERM-resistant leader to group KILL and reaps it" {
     const r = try bash.run(a, t.io, &env, .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) }, .{ .command = "trap '' TERM; echo $$ > pids; exec sleep 30", .timeout_s = 1 }, options(tmp.dir, &w, &stop));
     try t.expect(r.timed_out and !r.cancelled and r.next_shell == null and r.exit_code == null);
     try t.expect(r.duration_ms >= 2950 and r.duration_ms < 10000);
-    try checkGone(a, try tmp.dir.readFileAlloc(t.io, "pids", a, .limited(128)));
+    const pid = try parsePid(try tmp.dir.readFileAlloc(t.io, "pids", a, .limited(128)));
+    try expectGone(pid);
+    try expectGone(-pid);
 }
-test "cancel busy group: grandchild terminates and both proc entries disappear" {
+test "cancel busy group: both PIDs and the process group disappear" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -239,10 +294,17 @@ test "cancel busy group: grandchild terminates and both proc entries disappear" 
         if (mem.endsWith(u8, ids, "\n")) break;
         try t.io.sleep(.fromMilliseconds(10), .awake);
     } else return error.NotReady;
+    const pair = mem.cutScalar(u8, ids, ' ') orelse return error.MissingPid;
+    const leader = try parsePid(pair[0]);
+    const child = try parsePid(pair[1]);
+    try posix.kill(-leader, @fromBackingInt(0));
+    try posix.kill(child, @fromBackingInt(0));
     stop.store(true, .release);
     const r = try f.await(t.io);
     try t.expect(r.cancelled and !r.timed_out and r.next_shell == null);
-    try checkGone(a, ids);
+    try expectGone(leader);
+    try expectGone(child);
+    try expectGone(-leader);
 }
 test "inherited output descriptors cannot keep a finished shell waiting for EOF" {
     var tmp = t.tmpDir(.{});
@@ -258,18 +320,16 @@ test "inherited output descriptors cannot keep a finished shell waiting for EOF"
     try t.expectEqualStrings("ended", r.head_tail_output);
 }
 
-test "real pipes continue draining after archive ENOSPC" {
+test "real stdout and stderr continue draining after archive write failure" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     const env = try baseEnv(a);
-    const full = try Io.Dir.openFileAbsolute(t.io, "/dev/full", .{ .mode = .write_only });
-    defer full.close(t.io);
-    var writer = full.writerStreaming(t.io, &.{});
+    var writer = Io.Writer.failing;
     var stop = bash.Cancellation.init(false);
-    const r = try bash.run(a, t.io, &env, .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) }, .{ .command = "printf '%0200000d' 0; printf '%0200000d' 0 >&2", .timeout_s = 5 }, options(tmp.dir, &writer.interface, &stop));
+    const r = try bash.run(a, t.io, &env, .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) }, .{ .command = "printf '%0200000d' 0; printf '%0200000d' 0 >&2", .timeout_s = 5 }, options(tmp.dir, &writer, &stop));
     try t.expectEqual(@as(?u8, 0), r.exit_code);
     try t.expect(r.log_incomplete and !r.timed_out and r.next_shell != null);
     try t.expectEqual(@as(u64, 400000), r.total_bytes);
