@@ -15,7 +15,8 @@ const usage =
     \\           auto checks both. No retries. No key: SKIP (exit 77); any failed check: exit 1.
     \\  skills   Print the bounded, sorted local skill index.
     \\Options: --base-url URL  --transport auto|ws|sse  --model MODEL  --api-key-env NAME
-    \\         --context-window N  --context-budget VALUE (soft: 0 to disable, tokens, or a window fraction like 0.5)
+    \\         --context-window N  --context-budget VALUE (soft: 0 to disable, tokens, or a fraction like 0.5)
+    \\         Fractions require a known window; token budgets cannot exceed a known window.
     \\         --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
     \\         --reasoning-effort LEVEL  --store | --no-store  --ws-soft-ttl-s S  --ws-idle-ttl-s S
     \\         --extra-headers JSON. While busy, input lines steer; /retry on|off|status; Esc/Ctrl-C cancels.

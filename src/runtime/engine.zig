@@ -883,23 +883,48 @@ test "summary failure settles precisely the prefix of Bash calls actually reaped
     }
 }
 
-test "current window and soft budget apply on init, commit and navigation" {
+test "current window and soft budget apply on init, commit, live cancellation and navigation" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var env = std.process.Environ.Map.init(t.allocator);
-    defer env.deinit();
-    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{ .model = "gpt-6.3-astra", .context_window = 922000, .context_budget = 461000, .session_id = "cap", .link = .{ .url = "http://fixture.invalid", .key = "" } }, false, .{});
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, cwd, .{ .model = "gpt-6.3-astra", .context_window = 922000, .context_budget = 461000, .session_id = "cap", .link = .{ .url = "http://fixture.invalid", .key = "" } }, false, .{});
     defer r.deinit();
     try t.expectEqual(@as(u64, 922000), r.budget.capacity);
     try t.expectEqual(461000, r.budget.soft_budget);
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const g = try r.session.begin(ar.allocator());
+    const g = try r.session.begin(a);
     const result = try r.session.commit(g, &.{.{ .model_turn = .{ .usage = .{ .input = 600000 } } }}, 1);
     try r.reportCommit(result);
     const measured = result.budget.configured(922000, 461000);
     try t.expectEqualDeep(measured, r.budget);
+
+    const CancelOnPreview = struct {
+        fn receive(ptr: *anyopaque, e: Report) !void {
+            if (e != .tool_preview) return;
+            const rt: *Runtime = @ptrCast(@alignCast(ptr));
+            try t.expectEqual(461000, rt.budget.soft_budget);
+            try t.expectEqual(42, rt.budget.last_in.?);
+            try rt.post(.cancel);
+        }
+    };
+    r.observer = .{ .ptr = &r, .receive = CancelOnPreview.receive };
+    var live = try r.session.begin(a);
+    live.soft_budget = r.opts.context_budget;
+    var batch: Batch = .{ .guard = live, .shell = live.snapshot.shell, .planned = &.{.{
+        .call_id = "busy",
+        .args = .{ .command = "while :; do echo busy; sleep 0.1; done", .timeout_s = 5 },
+    }} };
+    try r.dispatch(a, &batch, .{ .epoch = r.epoch, .attempt = 1 }, .{ .input = 42 });
+    try t.expect(batch.results.items[0].cancelled);
+    try t.expectEqualDeep(measured, r.budget);
+    try t.expectError(error.Reconciled, r.reconcileTo(r.takeTarget().?, &batch));
+    try t.expectEqualDeep(measured, r.budget);
+
     for ([_]Command{ .segment, .{ .branch = .{ .name = "fork" } }, .clear, .{ .rewind = result.head } }) |cmd| {
         try r.post(cmd);
         try r.drainCommands();

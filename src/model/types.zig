@@ -105,10 +105,10 @@ pub const Budget = struct {
     }
 
     /// Unlike the capacity bar, a soft budget reports the full overrun.
-    pub fn softPercent(b: Budget) ?u64 {
+    pub fn softPercent(b: Budget) ?u128 {
         if (b.soft_budget == 0 or b.last_stale) return null;
         const used = b.last_in orelse return null;
-        return @intCast(@as(u128, used) * 100 / b.soft_budget);
+        return @as(u128, used) * 100 / b.soft_budget;
     }
 
     pub fn softExceeded(b: Budget) bool {

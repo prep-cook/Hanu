@@ -114,7 +114,7 @@ const stale_share = "pre-edit (stale)";
 /// Include the separator here so an unconfigured budget leaves no trace.
 pub fn softShare(buf: *[64]u8, b: m.Budget, audience: enum { model, human }) []const u8 {
     if (b.soft_budget == 0) return "";
-    var rate: [21]u8 = undefined;
+    var rate: [23]u8 = undefined; // maxInt(u64) * 100 and the percent sign
     const share = if (b.softPercent()) |pct|
         std.fmt.bufPrint(&rate, "{d}%", .{pct}) catch unreachable
     else if (audience == .human and b.last_stale) stale_share else "?";

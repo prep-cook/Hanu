@@ -894,10 +894,9 @@ test "context ledger separates last and cumulative usage, unknowns and lineage d
     b.last_stale = true;
     b.usage.cost_microusd = 2500001;
     const stale = try contextInfo(a, .root, b, 2, shell);
-    try t.expect(std.mem.find(u8, stale, "pre-edit (stale)") != null and std.mem.find(u8, stale, "~20%") == null);
-    try t.expect(std.mem.find(u8, stale, " · soft 10 (pre-edit (stale)) · cached ?") != null);
+    try t.expect(std.mem.find(u8, stale, "last in 12/60(cfg) · pre-edit (stale) · soft 10 (pre-edit (stale)) · cached ? · out 4") != null);
+    try t.expect(std.mem.find(u8, stale, "~20%") == null);
     try t.expect(std.mem.find(u8, stale, "cost $2.500001") != null);
-    try t.expect(std.mem.find(u8, stale, "cached ? · out 4") != null);
 }
 
 test "short context overlay scrolls past the ledger and finds only working rows" {

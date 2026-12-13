@@ -31,7 +31,7 @@ fn themeName(name: []const u8) ![]const u8 {
 const SoftBudget = union(enum) {
     off,
     tokens: u64,
-    ratio: f64,
+    ratio: []const u8, // Fractional digits borrow the JSON arena, environment or argv through resolve.
 
     fn digits(text: []const u8) bool {
         for (text) |c| if (!std.ascii.isDigit(c)) return false;
@@ -41,24 +41,29 @@ const SoftBudget = union(enum) {
     fn parse(text: []const u8) !SoftBudget {
         if (mem.eql(u8, text, "0")) return .off;
         if (mem.cutPrefix(u8, text, "0.")) |fraction| {
-            if (!digits(fraction)) return error.InvalidConfig;
-            const r = std.fmt.parseFloat(f64, text) catch return error.InvalidConfig;
-            if (!(r > 0 and r < 1)) return error.InvalidConfig;
-            return .{ .ratio = r };
+            if (!digits(fraction) or mem.allEqual(u8, fraction, '0')) return error.InvalidConfig;
+            return .{ .ratio = fraction };
         }
-        if (!digits(text)) return error.InvalidConfig;
-        const n = std.fmt.parseUnsigned(u64, text, 10) catch return error.InvalidConfig;
-        if (n == 0) return error.InvalidConfig;
-        return .{ .tokens = n };
+        if (!digits(text) or text[0] == '0') return error.InvalidConfig;
+        return .{ .tokens = std.fmt.parseUnsigned(u64, text, 10) catch return error.InvalidConfig };
     }
 
     fn resolve(b: SoftBudget, window: u64) !u64 {
         return switch (b) {
             .off => 0,
             .tokens => |n| if (window != 0 and n > window) error.InvalidConfig else n,
-            .ratio => |r| blk: {
+            .ratio => |fraction| blk: {
                 if (window == 0) return error.InvalidConfig;
-                const n: u64 = @intFromFloat(@round(@as(f64, @floatFromInt(window)) * r));
+                // Long multiplication keeps carry < window; only the last discarded digit rounds.
+                var carry: u128 = 0;
+                var tenth: u8 = 0;
+                var it = mem.reverseIterator(fraction);
+                while (it.next()) |c| {
+                    const product = @as(u128, window) * (c - '0') + carry;
+                    tenth = @intCast(product % 10);
+                    carry = product / 10;
+                }
+                const n = @as(u64, @intCast(carry)) + @intFromBool(tenth >= 5);
                 if (n == 0 or n >= window) return error.InvalidConfig;
                 break :blk n;
             },

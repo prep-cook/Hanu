@@ -138,7 +138,7 @@ test "soft budget truncates only the latest input, without a 100 percent ceiling
     const root: m.Budget = .{ .capacity = 922000, .soft_budget = 461000 };
     try t.expect(root.softPercent() == null and !root.softExceeded());
     var b = root;
-    for ([_]u64{ 0, 460999, 461000, 600000, 922000 }, [_]u64{ 0, 99, 100, 130, 200 }) |used, pct| {
+    for ([_]u64{ 0, 460999, 461000, 600000, 922000 }, [_]u128{ 0, 99, 100, 130, 200 }) |used, pct| {
         b = b.measured(.{ .input = used, .cached = used });
         try t.expectEqual(pct, b.softPercent().?);
         try t.expectEqual(pct >= 100, b.softExceeded());
@@ -146,7 +146,19 @@ test "soft budget truncates only the latest input, without a 100 percent ceiling
     const off = b.configured(922000, 0);
     try t.expect(off.softPercent() == null and !off.softExceeded());
     const max = std.math.maxInt(u64);
-    try t.expectEqual(max, b.configured(0, 100).measured(.{ .input = max }).softPercent().?);
+    try t.expectEqual(@as(u128, max), b.configured(0, 100).measured(.{ .input = max }).softPercent().?);
+}
+
+test "one-token soft budget preserves the entire percentage beyond u64" {
+    var buf: [64]u8 = undefined;
+    inline for ([_]u64{ std.math.maxInt(u64), 184467440737095516, 184467440737095517 }, .{
+        "1844674407370955161500%", "18446744073709551600%", "18446744073709551700%",
+    }) |used, rate| {
+        const b: m.Budget = .{ .last_in = used, .soft_budget = 1 };
+        try t.expectEqual(@as(u128, used) * 100, b.softPercent().?);
+        try t.expectEqualStrings(" soft=1(" ++ rate ++ ")", m.feedback.softShare(&buf, b, .model));
+        try t.expectEqualStrings(" · soft 1 (" ++ rate ++ ")", m.feedback.softShare(&buf, b, .human));
+    }
 }
 
 test "soft meter and budget summary distinguish fresh, pre-edit and unknown input" {

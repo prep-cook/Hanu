@@ -281,6 +281,27 @@ test "context budget resolves against the final window after all four layers mer
     try t.expectEqual(5, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", "0.5", "--context-window", "10" })).settings.context_budget);
 }
 
+test "context budget rounds exact decimal fractions against the full u64 window" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try t.expectEqual(15, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-window", "50", "--context-budget", "0.29" })).settings.context_budget);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
+        \\{"context_budget":0.145,"context_window":100}
+    });
+    try t.expectEqual(15, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_budget);
+    try env.put("HANU_CONTEXT_BUDGET", "0.2499999999999999999");
+    try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{ "--context-window", "2" }));
+    try env.put("HANU_CONTEXT_BUDGET", "0.5");
+    try t.expectEqual(4503599627370497, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-window", "9007199254740993" })).settings.context_budget);
+    try env.put("HANU_CONTEXT_BUDGET", "0.9999999999999999999");
+    try t.expectEqual(18446744073709551613, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-window", "18446744073709551615" })).settings.context_budget);
+}
+
 test "context budget allows absolute tokens without a window but ratios must round inside it" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -293,7 +314,7 @@ test "context budget allows absolute tokens without a window but ratios must rou
     try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", "0.5" }));
     try env.put("HANU_CONTEXT_WINDOW", "100");
     try t.expectEqual(100, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", "100" })).settings.context_budget);
-    for ([_][]const u8{ "101", "0.0001", "0.9999", "0.0", "1.0", "2.5", "-0.5", "NaN", "inf", "0.5e0", "5E-1", "0.5 ", " 1", "0.", ".5", "+1", "1_0", "０", "", "18446744073709551616" }) |bad| {
+    for ([_][]const u8{ "101", "00", "010", "0.0001", "0.9999", "0.0", "0.000", "1.0", "2.5", "-0.5", "NaN", "inf", "0.5e0", "5E-1", "0.5 ", " 1", "0.", ".5", "+1", "1_0", "０", "", "18446744073709551616" }) |bad| {
         try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", bad }));
         try env.put("HANU_CONTEXT_BUDGET", bad);
         try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{}));
@@ -304,4 +325,8 @@ test "context budget allows absolute tokens without a window but ratios must rou
         try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = try a.print("{{\"context_budget\":{s}}}", .{bad}) });
         try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{}));
     }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
+        \\{"context_budget":010}
+    });
+    try t.expectError(error.SyntaxError, config.load(a, t.io, tmp.dir, &env, &.{}));
 }

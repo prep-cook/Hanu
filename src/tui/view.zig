@@ -1238,7 +1238,7 @@ fn identity(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8) !vo
         pal.fill(w, y, x + fill, x + 8, "─", .{ .fg = pal.border });
         x += bar;
     }
-    const fg = if (hot or (!file and b.softExceeded())) pal.warning else pal.subtle;
+    const fg = if (hot or b.softExceeded()) pal.warning else pal.subtle;
     if (show_pct) x = pal.write(w, y, x, percent, .{ .fg = fg });
     _ = pal.write(w, y, x, core, .{ .fg = fg });
 }
@@ -2412,6 +2412,16 @@ test "soft threshold changes only the footer usage color, not the bar or text" {
         const color = if (warn) pal.warning else pal.subtle;
         try t.expectEqual(color, w.readCell(x + 9, 8).?.style.fg);
         try t.expectEqual(color, w.readCell(x + 15, 8).?.style.fg);
+
+        try ui.update(.{ .budget = .{ .last_in = 43, .soft_budget = soft } });
+        for ([_]u16{ 5, 12, 32, 59, 60, 100 }) |cols| {
+            const narrow = theme.strip(w, 0, cols);
+            try ui.render(a, narrow, &.{});
+            const unknown = try rowText(a, narrow, 8);
+            const pos = mem.find(u8, unknown, "43/?").?;
+            try t.expectEqual(color, narrow.readCell(theme.width(unknown[0..pos]), 8).?.style.fg);
+            for ([_][]const u8{ "%", "━", "─" }) |bad| try t.expect(mem.find(u8, unknown, bad) == null);
+        }
     }
     try ui.update(.{ .budget = .{ .soft_budget = 1 } });
     try ui.render(a, w, &.{});

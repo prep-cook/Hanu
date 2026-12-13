@@ -363,7 +363,7 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
     defer ar.deinit();
     const a = ar.allocator();
     const call: m.Call = .{ .call_id = "joined", .args = .{ .command = "pwd" } };
-    const tool_turn = [_]m.NodeKind{ .{ .model_turn = .{ .tool_calls = &.{call} } }, .{ .tool_exec = .{ .call_id = call.call_id, .exit_code = 0, .head_tail_output = "joined" } } };
+    const tool_turn = [_]m.NodeKind{ .{ .model_turn = .{ .tool_calls = &.{call}, .usage = .{ .input = 8 } } }, .{ .tool_exec = .{ .call_id = call.call_id, .exit_code = 0, .head_tail_output = "joined" } } };
     const payload = try a.alloc(u8, m.context.max_bytes - 80);
     @memset(payload, 'x');
     var head: m.NodeId = undefined;
@@ -385,21 +385,25 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
         try t.expectEqualStrings(draft, try s.working.readFileAlloc(t.io, "context.jsonl.rejected", a, .unlimited));
         try t.expect(s.nodes.items.len == 3 and s.nodes.items[1].kind == .model_turn);
         try t.expect(std.mem.find(u8, (try s.snapshot(a)).bytes, "context edit rejected: ContextTooLarge") != null);
-        // Leave ~310 B: enough for the assistant and one sealed receipt, not its rejection line.
+        // Leave room for the assistant and one sealed receipt, not its rejection line.
+        const soft = " soft=4(200%)";
         _ = try s.selectHead("tight", .root, null);
-        _ = try s.commit(try s.begin(a), &.{.{ .model_turn = .{ .assistant_text = payload[0 .. m.context.max_bytes - 340] } }}, 2);
-        const tight = try s.begin(a);
+        _ = try s.commit(try s.begin(a), &.{.{ .model_turn = .{ .assistant_text = payload[0 .. m.context.max_bytes - 340 - soft.len] } }}, 2);
+        var tight = try s.begin(a);
+        tight.soft_budget = 4;
         try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, tight), .data = note ++ "{}" });
         try s.markIntent(tight, .{ .call_id = call.call_id });
         const plain = try s.commit(tight, &tool_turn, 2);
         var buf: [256]u8 = undefined;
         const why = m.feedback.rejection(&buf, plain.diagnostic.?);
         try t.expectEqualStrings("InvalidJsonl at line 2: missing field", why);
-        try t.expect(plain.budget.file.bytes + why.len > m.context.max_bytes);
         try t.expect(plain.head == s.meta.head and plain.head != tight.pre_head and s.meta.intents.len == 0);
         const sealed = (try s.tree().get(plain.head)).kind.tool_exec.head_tail_output;
         try t.expectEqual(1, std.mem.count(u8, sealed, "\n[meter "));
+        try t.expectEqual(1, std.mem.count(u8, sealed, soft));
+        try t.expect(std.mem.find(u8, sealed, "[context edit rejected:") == null);
         try t.expect(std.mem.endsWith(u8, sealed, "result=exit:0]"));
+        try t.expect(plain.budget.file.bytes + why.len > m.context.max_bytes);
         _ = try s.selectHead("big", .root, null);
         head = (try s.commit(try s.begin(a), &.{.{ .model_turn = .{ .assistant_text = payload } }}, 2)).head;
         const before = try s.begin(a);
@@ -572,7 +576,7 @@ test "frozen legacy journal checksum and receipt survive recovery without treati
     try t.expectEqual(5, b.last_out.?);
     try t.expect(b.capacity == 0 and b.usage.capacity == 4096 and b.inputPercent() == null);
     const configured = b.configured(120, 10);
-    try t.expectEqual(@as(?u64, 120), configured.softPercent());
+    try t.expectEqual(@as(?u128, 120), configured.softPercent());
     try t.expectEqualDeep(r.meta.usage, configured.usage);
     try t.expectEqual(@as(?u8, 10), configured.inputPercent());
     try t.expectEqual(1, b.usage.turn);
