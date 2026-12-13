@@ -14,7 +14,7 @@ pub fn load(a: mem.Allocator, io: Io, home: Text) !Override {
     };
 }
 fn read(a: mem.Allocator, io: Io, home: Text) !Override {
-    const dir = try fs.directory(io, .cwd(), try Io.Dir.path.join(a, &.{ home, ".config/hanu" }), false);
+    const dir = try fs.directory(io, .cwd(), .{ .root = home, .relative = ".config/hanu" }, false);
     defer dir.close(io);
     try fs.checkDir(io, dir, .user);
     const raw = try fs.read(a, io, dir, "advisor.md", .user, 16384);

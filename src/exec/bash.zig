@@ -216,22 +216,12 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
         if (len != 0 and len <= 8 * 1024 * 1024) {
             const bytes = try tmp.alloc(u8, @intCast(len));
             if (try state.readPositionalAll(io, bytes, 0) == len) {
-                next = snapshot.parse(arena, base, bytes) catch |err| switch (err) {
+                next = snapshot.parse(arena, base, opts.private_env, bytes) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => null,
                 };
             }
         }
-    }
-    if (next) |*candidate| {
-        const entries = @constCast(candidate.env_delta);
-        var n: usize = 0;
-        outer: for (entries) |e| {
-            for (opts.private_env) |name| if (std.mem.eql(u8, name, e.key)) continue :outer;
-            entries[n] = e;
-            n += 1;
-        }
-        candidate.env_delta = entries[0..n];
     }
     // An explicit cwd is invocation-local; exports still propagate, its cwd never does.
     if (spec.cwd != null) if (next) |*s| {

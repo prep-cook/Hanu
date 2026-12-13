@@ -9,7 +9,14 @@ const Text = []const u8;
 const eq = std.mem.eql;
 const gateway_secret = "test-gateway-marker";
 const aa_secret = "test-aa-marker";
+const Reply = struct {
+    target: Text,
+    body: Text = "{}",
+    headers: ?Text = null,
+    slow: enum { no, head, body } = .no,
+};
 const Peer = struct {
+    script: []const Reply = &.{},
     listener: Io.net.Server,
     aa: bool,
     fn init(aa: bool) !Peer {
@@ -49,6 +56,20 @@ const Peer = struct {
                 }
             }
             try t.expect(if (p.aa) key and !auth and !header else auth and header and !key);
+            if (p.script.len != 0) {
+                const step = p.script[page - 1];
+                try t.expectEqualStrings(step.target, r.head.target);
+                if (step.slow != .head) {
+                    if (step.headers) |headers| {
+                        try wr.interface.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n{s}\r\n{s}", .{ headers, step.body });
+                        try wr.interface.flush();
+                    } else try r.respond(step.body, .{ .status = status, .keep_alive = false, .extra_headers = &.{.{ .name = "Content-Type", .value = "application/json" }} });
+                }
+                if (step.slow != .no) {
+                    io.sleep(.fromSeconds(15), .awake) catch |err| if (err != error.Canceled) return err;
+                }
+                continue;
+            }
             var buf: [2048]u8 = undefined;
             const body: Text = if (p.aa) blk: {
                 var target: [64]u8 = undefined;
@@ -78,12 +99,12 @@ const Peer = struct {
     }
 };
 
-fn collect(a: std.mem.Allocator, input: cache.Input, g: *Peer, aa: *Peer, gets: usize, gs: std.http.Status, pages: usize, status: std.http.Status) !cache.Result {
+fn collect(a: std.mem.Allocator, input: config.models.Input, g: *Peer, aa: *Peer, gets: usize, gs: std.http.Status, pages: usize, status: std.http.Status) !config.models.Result {
     var first = try io.concurrent(Peer.serve, .{ g, gets, gs });
     defer _ = first.cancel(io) catch {};
     var second = try io.concurrent(Peer.serve, .{ aa, pages, status });
     defer _ = second.cancel(io) catch {};
-    const result = try cache.collect(a, io, input);
+    const result = try config.models.collect(a, io, input);
     // Cancel also joins: a missing connection must fail the test rather than hanging it.
     try first.cancel(io);
     try second.cancel(io);
@@ -104,7 +125,7 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
     defer aa.listener.deinit(io);
     const home = try tmp.dir.realPathFileAlloc(io, ".", a);
     const base = try g.url(a);
-    var in: cache.Input = .{ .path = try a.print("{s}/.cache/hanu", .{home}), .base = base, .aa_url = try aa.url(a), .headers = &.{.{ .name = "x-proxy", .value = "local" }}, .query = .{}, .directory = .empty, .gateway_key = gateway_secret, .aa_key = aa_secret, .now = 100000 };
+    var in: config.models.Input = .{ .path = .{ .root = home, .relative = ".cache/hanu" }, .base = base, .aa_url = try aa.url(a), .headers = &.{.{ .name = "x-proxy", .value = "local" }}, .query = .{}, .directory = .empty, .gateway_key = gateway_secret, .aa_key = aa_secret };
     const first = try collect(a, in, &g, &aa, 1, .ok, 4, .ok);
     try t.expect(first.gateway_status.state == .fresh and first.aa_status.state == .fresh);
     try t.expectEqual(4, first.aa.variants.len);
@@ -118,33 +139,43 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
     const raw = try tmp.dir.readFileAlloc(io, name, a, .unlimited);
     for ([_]Text{ gateway_secret, aa_secret, "x-proxy", base }) |marker| try t.expect(std.mem.find(u8, raw, marker) == null);
     in.query.id = "gpt-6.3-astra";
-    in.now += 3599;
+    try t.expect(cache.fresh(100000 + 3599, 100000, cache.gateway_ttl));
+    try t.expect(!cache.fresh(100000 + 3600, 100000, cache.gateway_ttl));
     const hot = try collect(a, in, &g, &aa, 0, .ok, 0, .ok);
     try t.expectEqual(4, hot.aa.variants.len);
-    try t.expectEqual(100000, hot.gateway_status.fetched_at.?);
+    try t.expectEqual(first.gateway.listTime(), hot.gateway_status.fetched_at);
     in.query.id = "vendor/m?#%";
     const detail = try collect(a, in, &g, &aa, 1, .ok, 0, .ok);
     try t.expectEqualStrings(in.query.id.?, detail.gateway.details[0].id);
-    try t.expectEqual(100000, detail.gateway.list.?.fetched_at);
+    try t.expectEqual(first.gateway.listTime(), detail.gateway.listTime());
     try t.expect(st.inode != (try tmp.dir.statFile(io, name, .{})).inode);
     in.query = .{};
-    in.now += 1;
+    var disk = cache.Disk{ .gateway = detail.gateway, .aa = detail.aa };
+    disk.gateway.?.list.?.fetched_at -= 3600;
+    disk.aa.fetched_at.? -= 120;
+    try seed(tmp.dir, a, disk);
     _ = try collect(a, in, &g, &aa, 1, .ok, 0, .ok);
     in.query.refresh = true;
-    in.now += 1;
     const partial = try collect(a, in, &g, &aa, 1, .ok, 3, .too_many_requests);
-    try t.expectEqual(in.now, partial.gateway.list.?.fetched_at);
-    try t.expect(partial.aa_status.reason == .rate_limited and partial.aa.fetched_at == 100000 and partial.aa.variants.len == 4);
-    try t.expectEqual(in.now + 120, partial.aa.retry_at);
-    in.now += 1;
+    try t.expect(partial.gateway.list.?.fetched_at >= first.now and partial.gateway.details.len == 0);
+    try t.expect(partial.aa_status.reason == .rate_limited and partial.aa.fetched_at == disk.aa.fetched_at and partial.aa.variants.len == 4);
+    try t.expect(partial.aa_status.refresh_failed and partial.aa_status.age_s.? >= 120);
+    try t.expect(partial.aa.retry_at >= partial.gateway.list.?.fetched_at + 120 and partial.aa.retry_at <= partial.now + 120);
     const denied = try collect(a, in, &g, &aa, 1, .forbidden, 0, .ok);
     try t.expect(denied.gateway_status.reason == .denied and denied.aa_status.reason == .rate_limited);
     try t.expectEqual(partial.gateway.list.?.fetched_at, denied.gateway.list.?.fetched_at);
-    in.now += 120;
+    try t.expect(denied.gateway_status.refresh_failed and denied.aa_status.refresh_failed);
+    disk = .{ .gateway = denied.gateway, .aa = denied.aa };
+    disk.aa.retry_at = denied.now;
+    try seed(tmp.dir, a, disk);
     const reverse = try collect(a, in, &g, &aa, 1, .forbidden, 4, .ok);
-    try t.expectEqual(in.now, reverse.aa.fetched_at.?);
+    try t.expect(reverse.aa.fetched_at.? >= denied.now);
     try t.expectEqual(partial.gateway.list.?.fetched_at, reverse.gateway.list.?.fetched_at);
-    in.now += 86400;
+    disk = .{ .gateway = reverse.gateway, .aa = reverse.aa };
+    disk.gateway.?.retry_at = 0;
+    disk.gateway.?.list.?.fetched_at -= 86400;
+    disk.aa.fetched_at.? -= 86400;
+    try seed(tmp.dir, a, disk);
     in.query = .{ .offline = true };
     const offline = try collect(a, in, &g, &aa, 0, .ok, 0, .ok);
     try t.expect(offline.gateway_status.state == .stale and offline.aa_status.state == .stale);
@@ -152,11 +183,13 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
     const other = try collect(a, in, &g, &aa, 0, .ok, 0, .ok);
     try t.expect(other.gateway.list == null and other.aa.variants.len == 4);
     in.base = base;
-    in.now = 99000;
+    disk.gateway.?.list.?.fetched_at = reverse.now + 600;
+    disk.aa.fetched_at = reverse.now + 600;
+    try seed(tmp.dir, a, disk);
     const future = try collect(a, in, &g, &aa, 0, .ok, 0, .ok);
     try t.expect(future.gateway_status.state == .stale and future.aa_status.state == .stale);
     in.query = .{};
-    const held = try tmp.dir.openFile(io, ".cache/hanu/models-cache.lock", .{ .lock = .exclusive });
+    const held = try tmp.dir.openFile(io, ".cache/hanu/models-cache.lock", .{ .mode = .read_write, .lock = .exclusive });
     const busy = try collect(a, in, &g, &aa, 0, .ok, 0, .ok);
     held.close(io);
     try t.expect(busy.warnings.len == 1 and busy.warnings[0] == .refresh_in_progress);
@@ -169,11 +202,297 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
     try env.put("HANU_BASE_URL", base);
     try env.put("HANU_API_KEY", gateway_secret);
     try env.put(config.default_aa_env, aa_secret);
-    const cfg = try config.load(a, io, tmp.dir, &env, &.{});
+    const cfg = try config.resolve(a, io, tmp.dir, &env, &.{}, .models);
     var out: Io.Writer.Allocating = .init(a);
     try t.expectEqual(0, try config.models.run(a, io, cfg, &env, .{ .offline = true, .json = true }, &out.writer));
     for ([_]Text{ gateway_secret, aa_secret, "astra-mini" }) |marker| try t.expect(std.mem.find(u8, out.written(), marker) == null);
     for ([_]Text{ "\"level\":\"max\"", "\"level\":\"none\"", "\"supported\":null", "\"context_window\":null" }) |value| try t.expect(std.mem.find(u8, out.written(), value) != null);
     try g.quiet();
     try aa.quiet();
+}
+
+fn seed(dir: Io.Dir, a: std.mem.Allocator, disk: anytype) !void {
+    const file = try dir.createFile(io, ".cache/hanu/models-cache.json", .{ .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    try file.writeStreamingAll(io, try std.json.Stringify.valueAlloc(a, disk, .{}));
+}
+
+const list_path = "/proxy/v1/models";
+const first_page = "/free?page=1";
+const page1 = "{\"pagination\":{\"page\":1,\"page_size\":1,\"total_pages\":2,\"has_more\":true},\"data\":[{\"slug\":\"m\",\"name\":\"M\"}]}";
+const page2 = "{\"pagination\":{\"page\":2,\"page_size\":1,\"total_pages\":2,\"has_more\":false},\"data\":";
+const model = "{\"slug\":\"n\",\"name\":\"N\"}";
+const empty_list = "{\"data\":[]}";
+fn peerInput(a: std.mem.Allocator, dir: Io.Dir, g: *Peer, aa: *Peer) !config.models.Input {
+    return .{ .path = .{ .root = try dir.realPathFileAlloc(io, ".", a), .relative = ".cache/hanu" }, .base = try g.url(a), .aa_url = try aa.url(a), .headers = &.{.{ .name = "x-proxy", .value = "local" }}, .query = .{}, .directory = .empty, .gateway_key = gateway_secret, .aa_key = aa_secret };
+}
+
+test "short Content-Length with valid JSON cannot publish an empty gateway list" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var g = try Peer.init(false);
+    defer g.listener.deinit(io);
+    var aa = try Peer.init(true);
+    defer aa.listener.deinit(io);
+    var in = try peerInput(a, tmp.dir, &g, &aa);
+    in.aa_key = "";
+    const good = try collect(a, in, &g, &aa, 1, .ok, 0, .ok);
+    in.query.id = "vendor/m?#%";
+    _ = try collect(a, in, &g, &aa, 1, .ok, 0, .ok);
+    in.query = .{ .refresh = true };
+    for ([_]Reply{
+        .{ .target = list_path, .headers = "Content-Length: 12\r\n", .body = empty_list },
+        .{ .target = list_path, .headers = "Content-Length: 2097153\r\n", .body = empty_list },
+        .{ .target = list_path, .body = "{\"data\":[],\"has_more\":\"true\"}" },
+        .{ .target = list_path, .body = "{\"data\":[],\"has_more\":null}" },
+        .{ .target = list_path, .body = "{\"data\":[{\"id\":\"M\\u00a0N\"}]}" },
+    }) |reply| {
+        g.script = &.{reply};
+        const fail = try collect(a, in, &g, &aa, 1, .ok, 0, .ok);
+        try t.expect(fail.gateway_status.refresh_failed);
+        try t.expectEqualDeep(good.gateway.list, fail.gateway.list);
+        try t.expectEqual(1, fail.gateway.details.len);
+    }
+    g.script = &.{.{ .target = list_path, .body = empty_list }};
+    const redirect = try collect(a, in, &g, &aa, 1, .found, 0, .ok);
+    try t.expect(redirect.gateway_status.refresh_failed);
+    try t.expectEqualDeep(good.gateway.list, redirect.gateway.list);
+    for ([_]Reply{
+        .{ .target = list_path, .headers = "", .body = empty_list },
+        .{ .target = list_path, .headers = "Transfer-Encoding: chunked\r\n", .body = "b\r\n" ++ empty_list ++ "\r\n0\r\n\r\n" },
+    }) |reply| {
+        g.script = &.{reply};
+        const ok = try collect(a, in, &g, &aa, 1, .ok, 0, .ok);
+        try t.expect(!ok.gateway_status.refresh_failed and ok.gateway.list.?.rows.len == 0 and ok.gateway.details.len == 0);
+    }
+}
+
+test "AA pages reject changing shape, wrong number, repeated projection and typed containers atomically" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var g = try Peer.init(false);
+    defer g.listener.deinit(io);
+    var aa = try Peer.init(true);
+    defer aa.listener.deinit(io);
+    var in = try peerInput(a, tmp.dir, &g, &aa);
+    const good = try collect(a, in, &g, &aa, 1, .ok, 4, .ok);
+    in.query.refresh = true;
+    in.gateway_key = "";
+    for ([_]Text{
+        page2 ++ "{\"models\":[" ++ model ++ "]}}",
+        "{\"pagination\":{\"page\":1,\"page_size\":1,\"total_pages\":2,\"has_more\":false},\"data\":[" ++ model ++ "]}",
+        page2 ++ "[{\"slug\":\"m\",\"name\":\"M\"}]}",
+        page2 ++ "[]}",
+        page2 ++ "[{\"slug\":\"n\",\"name\":\"N\",\"model_creator\":[]}]}",
+        page2 ++ "[{\"slug\":\"n\",\"name\":\"N\",\"pricing\":[]}]}",
+        page2 ++ "[{\"slug\":\"n\",\"name\":\"N\",\"evaluations\":false}]}",
+        page2 ++ "[{\"slug\":\"n\",\"name\":\"N\",\"performance_v3\":7}]}",
+        page2 ++ "[{\"slug\":\"n\",\"name\":\"N\",\"artificial_analysis_intelligence_index_cost\":[]}]}",
+        page2 ++ "[{\"slug\":\"n\",\"name\":\"N\",\"artificial_analysis_intelligence_index_cost\":{\"cost_per_task\":false}}]}",
+    }) |body| {
+        aa.script = &.{ .{ .target = first_page, .body = page1 }, .{ .target = "/free?page=2", .body = body } };
+        const fail = try collect(a, in, &g, &aa, 0, .ok, 2, .ok);
+        try t.expect(fail.aa_status.refresh_failed);
+        try t.expectEqual(good.aa.fetched_at, fail.aa.fetched_at);
+        try t.expectEqualDeep(good.aa.variants, fail.aa.variants);
+    }
+    aa.script = &.{ .{ .target = first_page, .body = page1 }, .{ .target = "/free?page=2", .body = page2 ++ "[{\"slug\":\"n\",\"name\":\"N\",\"pricing\":null}]}" } };
+    const after = try collect(a, in, &g, &aa, 0, .ok, 2, .ok);
+    try t.expect(!after.aa_status.refresh_failed and after.aa.variants.len == 2);
+}
+
+test "bounded GET interrupts a slow gateway head and an incomplete AA body" {
+    const catalog = @import("hanu_provider").catalog;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var g = try Peer.init(false);
+    defer g.listener.deinit(io);
+    var aa = try Peer.init(true);
+    defer aa.listener.deinit(io);
+    g.script = &.{.{ .target = list_path, .slow = .head }};
+    aa.script = &.{.{ .target = first_page, .headers = "Content-Length: 300\r\n", .slow = .body }};
+    var first = try io.concurrent(Peer.serve, .{ &g, 1, .ok });
+    defer _ = first.cancel(io) catch {};
+    var second = try io.concurrent(Peer.serve, .{ &aa, 1, .ok });
+    defer _ = second.cancel(io) catch {};
+    var failure: catalog.Failure = .{};
+    try t.expectError(error.Timeout, catalog.gateway(a, io, try g.url(a), null, gateway_secret, &.{.{ .name = "x-proxy", .value = "local" }}, &failure));
+    try first.cancel(io);
+    try t.expectError(error.Timeout, catalog.artificialAnalysis(a, io, try aa.url(a), aa_secret, &failure));
+    try second.cancel(io);
+}
+
+const Output = struct {
+    version: u8,
+    query: ?Text,
+    sources: struct { gateway: cache.Status, aa: cache.Status },
+    models: []const struct { id: Text, availability: Text, owned_by: ?Text },
+    @"error": ?Text,
+};
+fn query(a: std.mem.Allocator, cfg: config.Config, env: *const std.process.Environ.Map, q: config.models.Query, code: u8) !Output {
+    var out: Io.Writer.Allocating = .init(a);
+    try t.expectEqual(code, try config.models.run(a, io, cfg, env, q, &out.writer));
+    const reply = try std.json.parseFromSliceLeaky(Output, a, out.written(), .{ .ignore_unknown_fields = true });
+    try t.expectEqual(1, reply.version);
+    try t.expectEqualDeep(q.id, reply.query);
+    return reply;
+}
+
+test "detail 404 is local: A then list then B; a 5xx is not a negative observation" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var g = try Peer.init(false);
+    defer g.listener.deinit(io);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(io, ".", a));
+    try env.put("HANU_BASE_URL", try g.url(a));
+    try env.put("HANU_EXTRA_HEADERS", "{\"x-proxy\":\"local\"}");
+    try env.put("HANU_API_KEY", gateway_secret);
+    const cfg = try config.resolve(a, io, tmp.dir, &env, &.{}, .models);
+    const Case = struct { id: ?Text, status: std.http.Status, body: Text = "{}", result: ?Text = null, reason: ?cache.Reason = null, refresh: bool = false };
+    for ([_]Case{
+        .{ .id = "A", .status = .not_found, .reason = .detail_unavailable },
+        .{ .id = null, .status = .ok, .body = "{\"data\":[{\"id\":\"M\"}]}", .result = "M" },
+        .{ .id = "B", .status = .ok, .body = "{\"id\":\"B\"}", .result = "B" },
+        .{ .id = "B", .status = .not_found, .result = "B", .reason = .detail_unavailable, .refresh = true },
+        .{ .id = "C", .status = .internal_server_error, .reason = .server_error },
+    }) |case| {
+        g.script = &.{.{ .target = if (case.id) |id| try a.print(list_path ++ "/{s}", .{id}) else list_path, .body = case.body }};
+        var server = try io.concurrent(Peer.serve, .{ &g, 1, case.status });
+        defer _ = server.cancel(io) catch {};
+        const reply = try query(a, cfg, &env, .{ .json = true, .id = case.id, .refresh = case.refresh }, @intFromBool(case.result == null));
+        try server.cancel(io);
+        try g.quiet();
+        try t.expectEqual(case.reason, reply.sources.gateway.reason);
+        try t.expectEqual(case.reason != null, reply.sources.gateway.refresh_failed);
+        if (case.result) |id| {
+            try t.expect(reply.@"error" == null and reply.models.len == 1);
+            try t.expectEqualStrings(id, reply.models[0].id);
+        } else {
+            try t.expectEqualStrings("CatalogUnavailable", reply.@"error".?);
+            try t.expectEqual(0, reply.models.len);
+        }
+    }
+}
+
+test "one observation drives rollback, exact hits, unlisted static rows and detail eviction" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var g = try Peer.init(false);
+    defer g.listener.deinit(io);
+    var aa = try Peer.init(true);
+    defer aa.listener.deinit(io);
+    var in = try peerInput(a, tmp.dir, &g, &aa);
+    in.aa_key = "";
+    const good = try collect(a, in, &g, &aa, 1, .ok, 0, .ok);
+    var gw = good.gateway;
+    const now = good.now;
+    gw.list.?.fetched_at = now - 50;
+    const id = "gpt-6.3-astra";
+    try gw.upsert(a, .{ .id = id, .owned_by = "future" }, now + 60);
+    try seed(tmp.dir, a, cache.Disk{ .gateway = gw });
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", in.path.?.root);
+    try env.put("HANU_BASE_URL", in.base);
+    try env.put("HANU_API_KEY", gateway_secret);
+    var cfg = try config.resolve(a, io, tmp.dir, &env, &.{}, .models);
+    try cfg.directory.put(a, "static", .{});
+    const hit = try query(a, cfg, &env, .{ .id = id, .json = true }, 0);
+    try t.expectEqualStrings("unit", hit.models[0].owned_by.?);
+    try t.expectEqualStrings("listed", hit.models[0].availability);
+    try t.expectEqual(now - 50, hit.sources.gateway.fetched_at.?);
+    for ([_]?Text{ null, "static" }) |target| {
+        const result = try query(a, cfg, &env, .{ .offline = true, .json = true, .id = target }, 0);
+        try t.expect(result.sources.gateway.state == .fresh);
+        for (result.models) |item| {
+            if (eq(u8, item.id, "static")) {
+                try t.expectEqualStrings("not_listed", item.availability);
+                break;
+            }
+        } else return error.ExpectedStatic;
+    }
+    try g.quiet();
+    var full: [256]@TypeOf(gw.details[0]) = undefined;
+    for (&full, 0..) |*d, i| {
+        const name = try a.print("old-{d}", .{i});
+        d.* = .{ .id = name, .row = .{ .id = name }, .fetched_at = now + 120 };
+    }
+    gw.details = &full;
+    try seed(tmp.dir, a, cache.Disk{ .gateway = gw });
+    in.query.id = "vendor/m?#%";
+    const confirmed = try collect(a, in, &g, &aa, 1, .ok, 0, .ok);
+    try t.expect(confirmed.known.get(in.query.id.?).?.detail);
+    try t.expect(confirmed.gateway_status.state == .fresh);
+    in.query.offline = true;
+    const saved = try collect(a, in, &g, &aa, 0, .ok, 0, .ok);
+    try t.expectEqual(256, saved.gateway.details.len);
+    try t.expect(!saved.known.contains(in.query.id.?));
+}
+
+test "bad AA source or page count drops only AA; lock rereads and write failures are not busy" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var g = try Peer.init(false);
+    defer g.listener.deinit(io);
+    var aa = try Peer.init(true);
+    defer aa.listener.deinit(io);
+    var in = try peerInput(a, tmp.dir, &g, &aa);
+    const good = try collect(a, in, &g, &aa, 1, .ok, 4, .ok);
+    in.query.offline = true;
+    const many = try a.alloc(@import("hanu_provider").catalog.Variant, 251);
+    @memset(many, good.aa.variants[0]);
+    inline for (.{
+        .{ .fetched_at = good.now, .pages = 4, .variants = good.aa.variants },
+        .{ .source = good.aa.source, .fetched_at = good.now, .pages = 5, .variants = good.aa.variants },
+        .{ .source = good.aa.source, .fetched_at = good.now, .pages = 1, .variants = many },
+    }) |bad| {
+        try seed(tmp.dir, a, .{ .version = 1, .gateway = good.gateway, .aa = bad });
+        const partial = try collect(a, in, &g, &aa, 0, .ok, 0, .ok);
+        try t.expectEqualDeep(good.gateway, partial.gateway);
+        try t.expect(partial.aa.fetched_at == null and partial.warnings[0] == .cache_invalid);
+    }
+    var old = cache.Disk{ .gateway = good.gateway, .aa = good.aa };
+    old.gateway.?.list.?.fetched_at -= 7200;
+    {
+        var tx: cache.Transaction = .{};
+        defer tx.deinit(io);
+        tx.load(a, io, in.path);
+        try t.expect(tx.invalid);
+        try seed(tmp.dir, a, old);
+        try tx.prepare(a, io, in.path);
+        try t.expect(!tx.invalid);
+        try t.expectEqualDeep(old, tx.disk);
+    }
+    const lock = ".cache/hanu/models-cache.lock";
+    try tmp.dir.deleteFile(io, lock);
+    try tmp.dir.createDir(io, lock, .fromMode(0o700));
+    in.query.offline = false;
+    const unavailable = try collect(a, in, &g, &aa, 0, .ok, 0, .ok);
+    try t.expect(unavailable.warnings[0] == .cache_unavailable and unavailable.gateway_status.reason == .cache_unavailable);
+    try t.expectEqualDeep(old.gateway.?, unavailable.gateway);
+    try tmp.dir.deleteDir(io, lock);
+    const name = ".cache/hanu/models-cache.json";
+    try tmp.dir.deleteFile(io, name);
+    try tmp.dir.createDir(io, name, .fromMode(0o700));
+    in.query.refresh = true;
+    in.aa_key = "";
+    const transient = try collect(a, in, &g, &aa, 1, .ok, 0, .ok);
+    try t.expect(transient.gateway_status.state == .fresh);
+    try t.expect(std.mem.findScalar(cache.Warning, transient.warnings, .cache_write_failed) != null);
 }

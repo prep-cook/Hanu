@@ -4,6 +4,7 @@ const Io = std.Io;
 const Env = std.process.Environ.Map;
 const Allocator = std.mem.Allocator;
 const mem = std.mem;
+const files = @import("files.zig");
 pub const advisor = @import("advisor.zig");
 pub const models = @import("models.zig");
 pub const default_aa_env = "ARTIFICIAL_ANALYSIS_API_KEY";
@@ -133,24 +134,28 @@ const Settings = struct {
     skills_dirs: []const []const u8 = &.{ "~/.agents/skills", ".hanu/skills" },
     retry: Retry = .{},
 
-    fn read(s: *Settings, arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, layer: *Layer, user: bool, directory_only: bool) !void {
+    fn subset(comptime names: anytype, arena: Allocator, bytes: []const u8) !Patch {
+        const obj = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
+        if (obj != .object) return error.InvalidConfig;
+        var patch: Patch = .{};
+        inline for (names) |name| if (obj.object.get(name)) |v| {
+            @field(patch, name) = try std.json.parseFromValueLeaky(@FieldType(Patch, name), arena, v, .{});
+        };
+        return patch;
+    }
+    fn read(s: *Settings, arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, layer: *Layer, user: bool, purpose: Purpose) !void {
         const bytes = dir.readFileAlloc(io, path, arena, .limited(64 * 1024)) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
         };
-        if (directory_only) {
-            const Gateway = struct { base_url: ?[]const u8 = null, api_key_env: ?[]const u8 = null, aa_api_key_env: ?[]const u8 = null, extra_headers: ?std.json.Value = null };
-            const p = try std.json.parseFromSliceLeaky(Gateway, arena, bytes, .{ .ignore_unknown_fields = true });
-            if (p.base_url) |url| s.base_url = url;
-            if (p.api_key_env) |v| s.api_key_env = v;
-            if (p.aa_api_key_env) |v| {
-                if (!user) return error.InvalidConfig;
-                s.aa_api_key_env = v;
-            }
-            if (p.extra_headers) |h| try s.headers(arena, h);
-            return;
-        }
-        const patch = std.json.parseFromSliceLeaky(Patch, arena, bytes, .{}) catch |err| switch (err) {
+        // Diagnostics parse only what they consume; a broken run budget or AA
+        // configuration must not disable the local index or transport probe.
+        const patch = switch (purpose) {
+            .run => std.json.parseFromSliceLeaky(Patch, arena, bytes, .{}),
+            .models => subset(.{ "base_url", "api_key_env", "aa_api_key_env", "extra_headers" }, arena, bytes),
+            .skills => subset(.{"skills_dirs"}, arena, bytes),
+            .probe => subset(.{ "base_url", "api_key_env", "extra_headers", "model", "transport", "reasoning_effort" }, arena, bytes),
+        } catch |err| switch (err) {
             error.InvalidEnumTag => return error.InvalidConfig,
             else => return err,
         };
@@ -216,7 +221,7 @@ pub fn endpoints(arena: Allocator, url: []const u8) !Endpoints {
 pub const Config = struct {
     settings: Settings,
     directory: models.Directory,
-    cache_dir: ?[]const u8,
+    cache_dir: ?files.Path,
     urls: Endpoints,
     config_dir: ?[]const u8,
     session_root: ?[]const u8, // No persistent sessions without an absolute data home.
@@ -236,39 +241,37 @@ fn absolute(env: *const Env, key: []const u8) ?[]const u8 {
     return if (Io.Dir.path.isAbsolute(v)) v else null;
 }
 
-pub fn load(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8) !Config {
-    return resolve(arena, io, project, env, flags, .run);
+const Purpose = enum { run, probe, skills, models };
+fn location(env: *const Env, key: []const u8, home: []const u8, fallback: []const u8) ?files.Path {
+    if (absolute(env, key)) |root| return .{ .root = root, .relative = "hanu" };
+    return if (home.len != 0) .{ .root = home, .relative = fallback } else null;
 }
-const Purpose = enum { run, diagnostic, models };
 pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, purpose: Purpose) !Config {
     const home = absolute(env, "HOME") orelse "";
     var s: Settings = .{};
     var layers: [4]Layer = @splat(.{});
     const cli = &layers[3];
-    const directory_only = purpose == .models;
-    const config_dir = if (absolute(env, "XDG_CONFIG_HOME")) |root|
-        try Io.Dir.path.join(arena, &.{ root, "hanu" })
-    else if (home.len != 0)
-        try Io.Dir.path.join(arena, &.{ home, ".config/hanu" })
-    else
-        null;
-    if (config_dir) |dir| try s.read(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" }), &layers[0], true, directory_only);
-    try s.read(arena, io, project, ".hanu/config.json", &layers[1], false, directory_only);
+    const user = location(env, "XDG_CONFIG_HOME", home, ".config/hanu");
+    const config_dir = if (user) |path| try Io.Dir.path.join(arena, &.{ path.root, path.relative }) else null;
+    if (config_dir) |dir| try s.read(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" }), &layers[0], true, purpose);
+    try s.read(arena, io, project, ".hanu/config.json", &layers[1], false, purpose);
+    if (purpose == .skills) return .{ .settings = s, .directory = .empty, .cache_dir = null, .urls = try endpoints(arena, s.base_url), .home = home, .config_dir = config_dir, .session_root = null };
     s.base_url = env.get("HANU_BASE_URL") orelse s.base_url;
     s.api_key_env = env.get("HANU_API_KEY_ENV") orelse s.api_key_env;
     s.aa_api_key_env = env.get("HANU_AA_API_KEY_ENV") orelse s.aa_api_key_env;
-    if (!directory_only) {
+    if (purpose == .run or purpose == .probe) {
         s.model = env.get("HANU_MODEL") orelse s.model;
         layers[2].id = s.model;
+        layers[2].effort = env.get("HANU_REASONING_EFFORT");
+        if (env.get("HANU_TRANSPORT")) |v| s.transport = try parseTransport(v);
+    }
+    if (purpose == .run) {
         if (env.get("HANU_CONTEXT_WINDOW")) |v| layers[2].window = try std.fmt.parseUnsigned(u64, v, 10);
         if (env.get("HANU_CONTEXT_BUDGET")) |v| layers[2].budget = try SoftBudget.parse(v);
         if (env.get("HANU_THEME")) |v| s.theme = try themeName(v);
-        if (env.get("HANU_TRANSPORT")) |v| s.transport = try parseTransport(v);
         if (env.get("HANU_AUTO_RETRY")) |v| s.retry.enabled = try parseBool(v);
         if (env.get("HANU_RETRY_MAX")) |v| s.retry.max_attempts = try std.fmt.parseUnsigned(u8, v, 10);
         if (env.get("HANU_RETRY_MAX_DELAY_MS")) |v| s.retry.max_delay_ms = try std.fmt.parseUnsigned(u32, v, 10);
-
-        layers[2].effort = env.get("HANU_REASONING_EFFORT");
         if (env.get("HANU_STORE")) |v| s.store = try parseBool(v);
         if (env.get("HANU_WS_SOFT_TTL_S")) |v| s.ws_soft_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
         if (env.get("HANU_WS_IDLE_TTL_S")) |v| s.ws_idle_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
@@ -318,8 +321,8 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         } else return error.UnknownOption;
     }
     cli.id = s.model;
-    const dir = if (purpose == .diagnostic) models.Directory.empty else try models.loadDirectory(arena, io, project, config_dir);
-    if (!directory_only) {
+    const dir = if (purpose == .probe) models.Directory.empty else try models.loadDirectory(arena, io, project, user);
+    if (purpose == .run or purpose == .probe) {
         const entry = dir.get(s.model) orelse models.Entry{};
         var budget = entry.context_budget orelse SoftBudget.off;
         var effort: ?[]const u8 = null;
@@ -336,11 +339,14 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     try s.retry.validate();
     if (s.ws_soft_ttl_s == 0 or s.ws_idle_ttl_s == 0) return error.InvalidConfig;
     if (!models.validId(s.model) or s.api_key_env.len == 0 or mem.findAny(u8, s.api_key_env, "=\x00") != null) return error.InvalidConfig;
-    if (s.aa_api_key_env.len == 0 or s.aa_api_key_env.len > 128 or std.ascii.isDigit(s.aa_api_key_env[0]) or mem.eql(u8, s.api_key_env, s.aa_api_key_env) or mem.eql(u8, s.api_key_env, default_aa_env)) return error.InvalidConfig;
-    for (s.aa_api_key_env) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidConfig;
-    const cache_dir = if (absolute(env, "XDG_CACHE_HOME")) |root| try Io.Dir.path.join(arena, &.{ root, "hanu" }) else if (home.len != 0) try Io.Dir.path.join(arena, &.{ home, ".cache/hanu" }) else null;
+    if (mem.eql(u8, s.api_key_env, s.aa_api_key_env) or mem.eql(u8, s.api_key_env, default_aa_env)) return error.InvalidConfig;
+    if (purpose != .probe) {
+        if (s.aa_api_key_env.len == 0 or s.aa_api_key_env.len > 128 or std.ascii.isDigit(s.aa_api_key_env[0])) return error.InvalidConfig;
+        for (s.aa_api_key_env) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidConfig;
+    }
+    const cache_dir = location(env, "XDG_CACHE_HOME", home, ".cache/hanu");
     const urls = try endpoints(arena, s.base_url);
-    return .{ .settings = s, .directory = dir, .cache_dir = cache_dir, .urls = urls, .home = home, .config_dir = config_dir, .session_root = try sessionRoot(arena, io, project, env) };
+    return .{ .settings = s, .directory = dir, .cache_dir = cache_dir, .urls = urls, .home = home, .config_dir = config_dir, .session_root = if (purpose == .run) try sessionRoot(arena, io, project, env) else null };
 }
 pub fn sessionRoot(arena: Allocator, io: Io, project: Io.Dir, env: *const Env) !?[]const u8 {
     const dir = absolute(env, "XDG_DATA_HOME") orelse try Io.Dir.path.join(arena, &.{ absolute(env, "HOME") orelse return null, ".local/share" });

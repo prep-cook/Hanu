@@ -14,11 +14,11 @@ const Args = struct {
     query: config.models.Query = .{},
     flags: []const Text = &.{},
 };
-const Option = enum { literal, once, resume_id, events, model, short_id, json, offline, refresh, gateway, effort, boolean, value, help };
+const Option = enum { literal, once, resume_id, events, model, short_id, json, offline, refresh, base_url, key_env, headers, effort, boolean, value, help };
 const options = std.StaticStringMap(Option).initComptime(.{
     .{ "--", .literal },            .{ "--help", .help },               .{ "-p", .once },                    .{ "--json-events", .events },    .{ "--resume", .resume_id },
     .{ "-m", .short_id },           .{ "--model", .model },             .{ "--json", .json },                .{ "--offline", .offline },       .{ "--refresh", .refresh },
-    .{ "--effort", .effort },       .{ "--reasoning-effort", .effort }, .{ "--base-url", .gateway },         .{ "--extra-headers", .gateway }, .{ "--api-key-env", .gateway },
+    .{ "--effort", .effort },       .{ "--reasoning-effort", .effort }, .{ "--base-url", .base_url },        .{ "--extra-headers", .headers }, .{ "--api-key-env", .key_env },
     .{ "--store", .boolean },       .{ "--no-store", .boolean },        .{ "--auto-retry", .boolean },       .{ "--no-auto-retry", .boolean }, .{ "--transport", .value },
     .{ "--theme", .value },         .{ "--retry-max", .value },         .{ "--retry-max-delay-ms", .value }, .{ "--context-window", .value },  .{ "--context-budget", .value },
     .{ "--ws-soft-ttl-s", .value }, .{ "--ws-idle-ttl-s", .value },
@@ -46,8 +46,7 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool) !Args {
         },
     } else if (!tty and !std.mem.startsWith(u8, argv[1], "-")) return .{ .action = .usage };
     var flags: std.ArrayList(Text) = .empty;
-    var effort = false;
-    var model = false;
+    var seen: std.EnumSet(Option) = .empty;
     while (i < argv.len) {
         const arg = argv[i];
         i += 1;
@@ -63,10 +62,18 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool) !Args {
             .offline, .json, .refresh, .short_id => args.action == .models,
             .value, .boolean => args.action != .models,
             .effort => args.action == .run or args.action == .probe,
-            .gateway, .model => true,
+            .base_url, .key_env, .headers, .model => true,
             .help => false,
         };
         if (!allowed) return error.UnknownOption;
+        const canonical = if (opt == .short_id) Option.model else opt;
+        const single = switch (canonical) {
+            .model, .effort, .once, .resume_id, .json, .offline, .refresh => true,
+            .base_url, .key_env => args.action == .models,
+            else => false,
+        };
+        if (single and seen.contains(canonical)) return error.DuplicateOption;
+        seen.insert(canonical);
         switch (opt) {
             .json, .offline, .refresh => {
                 const field = switch (opt) {
@@ -74,7 +81,6 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool) !Args {
                     .offline => &args.query.offline,
                     else => &args.query.refresh,
                 };
-                if (field.*) return error.DuplicateOption;
                 field.* = true;
                 if (args.query.offline and args.query.refresh) return error.ConflictingOptions;
                 continue;
@@ -100,22 +106,15 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool) !Args {
                 args.print_once = opt == .once;
             },
             .resume_id => {
-                if (args.session != null) return error.DuplicateOption;
                 args.session = try sessionId(v);
             },
             else => {
-                if (opt == .model or opt == .short_id) {
-                    if (model) return error.DuplicateOption;
-                    model = true;
+                if (canonical == .model) {
                     if (!config.models.validId(v)) return error.InvalidConfig;
                     if (args.action == .models) {
                         args.query.id = v;
                         continue;
                     }
-                }
-                if (opt == .effort) {
-                    if (effort) return error.DuplicateOption;
-                    effort = true;
                 }
                 try flags.appendSlice(a, &.{ arg, v });
             },
@@ -153,4 +152,7 @@ test "explicit agent starts at the next argument; verbs only at argv[1]" {
     try t.expectError(error.DuplicateOption, parse(a, &.{ "hanu", "models", "-m", "a", "--model", "b" }, false));
     try t.expectError(error.ConflictingOptions, parse(a, &.{ "hanu", "models", "--refresh", "--offline" }, true));
     for ([_]Text{ "-p", "--resume", "--effort", "--theme", "--json-events" }) |flag| try t.expectError(error.UnknownOption, parse(a, &.{ "hanu", "models", flag }, false));
+    for ([_]Text{ "--base-url", "--api-key-env", "--model" }) |flag| try t.expectError(error.DuplicateOption, parse(a, &.{ "hanu", "models", flag, "a", flag, "b" }, false));
+    try t.expectEqual(4, (try parse(a, &.{ "hanu", "models", "--extra-headers", "{}", "--extra-headers", "{}" }, false)).flags.len);
+    try t.expectEqual(2, (try parse(a, &.{ "hanu", "--store", "--no-store", "-p", "x" }, false)).flags.len);
 }

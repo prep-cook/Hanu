@@ -62,9 +62,13 @@ pub fn environment(a: A, base: *const Map, shell: m.ShellSnapshot, host: []const
     }
     return env;
 }
+fn retained(key: []const u8, private_env: []const []const u8) bool {
+    for (private_env) |name| if (mem.eql(u8, name, key)) return false;
+    return stable(key);
+}
 /// Capture format: physical pwd including its one output LF, NUL, env -0, a distinct trailer.
 /// Return slices owned by the result arena, not by the capture file or base map.
-pub fn parse(a: A, base: *const Map, bytes: []const u8) !m.ShellSnapshot {
+pub fn parse(a: A, base: *const Map, private_env: []const []const u8, bytes: []const u8) !m.ShellSnapshot {
     const body = mem.cutSuffix(u8, bytes, marker) orelse return error.IncompleteCapture;
     var fields = mem.splitScalar(u8, body, 0);
     const cwd = mem.cutSuffix(u8, fields.next() orelse return error.InvalidCapture, "\n") orelse return error.InvalidCapture;
@@ -79,7 +83,7 @@ pub fn parse(a: A, base: *const Map, bytes: []const u8) !m.ShellSnapshot {
         if (f.len == 0 and fields.index == null) break;
         const kv = mem.cutScalar(u8, f, '=') orelse return error.InvalidCapture;
         if (kv[0].len == 0) return error.InvalidCapture;
-        if (!stable(kv[0])) continue;
+        if (!retained(kv[0], private_env)) continue;
         if ((try seen.getOrPut(kv[0])).found_existing) return error.InvalidCapture;
         if (base.get(kv[0])) |old| {
             if (mem.eql(u8, old, kv[1])) continue;
@@ -88,7 +92,7 @@ pub fn parse(a: A, base: *const Map, bytes: []const u8) !m.ShellSnapshot {
     }
     var it = base.iterator();
     while (it.next()) |e| {
-        if (stable(e.key_ptr.*) and !seen.contains(e.key_ptr.*)) try addDelta(tmp, &diff, &size, .{ .key = e.key_ptr.*, .value = null });
+        if (retained(e.key_ptr.*, private_env) and !seen.contains(e.key_ptr.*)) try addDelta(tmp, &diff, &size, .{ .key = e.key_ptr.*, .value = null });
     }
     mem.sort(m.EnvEntry, diff.items, {}, byKey);
     const result = try a.alloc(m.EnvEntry, diff.items.len);

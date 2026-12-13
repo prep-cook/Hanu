@@ -33,7 +33,7 @@ pub const Variant = struct {
     first_answer_s: ?f64 = null,
 };
 pub const Dataset = struct { pages: u8, variants: []const Variant };
-pub const Failure = struct { status: u16 = 0, retry_s: ?u32 = null };
+pub const Failure = struct { status: u16 = 0, retry_at: ?i64 = null };
 const Request = struct {
     url: Text,
     limit: usize,
@@ -70,14 +70,20 @@ fn get(a: A, io: Io, req: Request, failure: *Failure) !Text {
         failure.status = @backingInt(resp.head.status);
         var it = resp.head.iterateHeaders();
         while (it.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "Retry-After")) {
-            if (segment.retryAfter(h.value, @divFloor(Io.Clock.real.now(io).toMilliseconds(), 1000), 86400000)) |ms| failure.retry_s = ms / 1000;
+            const now = @divFloor(Io.Clock.real.now(io).toMilliseconds(), 1000);
+            if (segment.retryAfter(h.value, now, 86400000)) |ms| failure.retry_at = now + @max(60, ms / 1000);
         };
         return error.HttpStatus;
     }
     var mime = std.mem.splitScalar(u8, resp.head.content_type orelse return error.InvalidResponse, ';');
     if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, mime.first(), " \t"), "application/json") or resp.head.content_encoding != .identity) return error.InvalidResponse;
+    // A socket EOF can also end allocRemaining before a fixed-length body is complete.
+    const length = if (resp.head.transfer_encoding == .none) resp.head.content_length else null;
+    if (length) |n| if (n > req.limit) return error.ResponseTooLarge;
     var buf: [8192]u8 = undefined;
-    return resp.reader(&buf).allocRemaining(a, .limited(req.limit));
+    const bytes = try resp.reader(&buf).allocRemaining(a, .limited(req.limit));
+    if (length) |n| if (bytes.len != n) return error.TruncatedResponse;
+    return bytes;
 }
 
 fn bounded(a: A, io: Io, req: Request, failure: *Failure, ms: i64) !Text {
@@ -87,7 +93,7 @@ fn bounded(a: A, io: Io, req: Request, failure: *Failure, ms: i64) !Text {
     var race = Io.Select(Event).init(io, &storage);
     defer race.cancelDiscard();
     try race.concurrent(.body, get, .{ a, io, req, failure });
-    try race.concurrent(.timeout, Io.sleep, .{ io, .fromMilliseconds(@min(ms, 4000)), .awake });
+    try race.concurrent(.timeout, Io.sleep, .{ io, .fromMilliseconds(ms), .awake });
     return switch (try race.await()) {
         .body => |b| try b,
         .timeout => |result| {
@@ -117,16 +123,29 @@ fn number(v: V) !?f64 {
     if (x < 0 or !std.math.isFinite(x)) return error.InvalidNumber;
     return x;
 }
+pub fn clean(value: Text, max: usize) bool {
+    if (value.len > max) return false;
+    var it = (std.unicode.Utf8View.init(value) catch return false).iterator();
+    while (it.nextCodepoint()) |cp| if (cp < 32 or (cp >= 127 and cp <= 159) or cp == 0x2028 or cp == 0x2029) return false;
+    return true;
+}
+pub fn validId(id: Text) bool {
+    if (id.len == 0 or id.len > 256 or eq(u8, id, ".") or eq(u8, id, "..")) return false;
+    var it = (std.unicode.Utf8View.init(id) catch return false).iterator();
+    while (it.nextCodepoint()) |cp| switch (cp) {
+        0...32, 127...0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => return false,
+        else => {},
+    };
+    return true;
+}
 fn text(a: A, v: V, key: Text, max: usize) !?Text {
     if (v == .null) return null;
-    if (v != .string or v.string.len > max or std.mem.find(u8, v.string, key) != null) return error.InvalidField;
-    var it = (try std.unicode.Utf8View.init(v.string)).iterator();
-    while (it.nextCodepoint()) |cp| if (cp < 32 or (cp >= 127 and cp <= 159) or cp == 0x2028 or cp == 0x2029) return error.InvalidField;
+    if (v != .string or !clean(v.string, max) or std.mem.find(u8, v.string, key) != null) return error.InvalidField;
     return try a.dupe(u8, v.string);
 }
 fn model(a: A, v: V, key: Text) !Model {
     const id = try text(a, field(v, "id"), key, 256) orelse return error.MissingId;
-    if (id.len == 0 or eq(u8, id, ".") or eq(u8, id, "..") or std.mem.findScalar(u8, id, ' ') != null) return error.InvalidId;
+    if (!validId(id)) return error.InvalidId;
     const created = field(v, "created");
     return .{ .id = id, .object = try text(a, field(v, "object"), key, 64), .owned_by = try text(a, field(v, "owned_by"), key, 256), .created = switch (created) {
         .null => null,
@@ -140,7 +159,7 @@ pub fn gateway(a: A, io: Io, base: Text, id: ?Text, key: Text, headers: []const 
     defer ar.deinit();
     const tmp = ar.allocator();
     const url = if (id) |name| try tmp.print("{s}/models/{f}", .{ base, std.fmt.alt(std.Uri.Component{ .raw = name }, .formatEscaped) }) else try tmp.print("{s}/models", .{base});
-    const bytes = try bounded(tmp, io, .{ .url = url, .limit = 2 * 1024 * 1024, .credential = .{ .bearer = .{ .key = key, .headers = headers } } }, failure, 4000);
+    const bytes = try bounded(tmp, io, .{ .url = url, .limit = 2 * 1024 * 1024, .credential = .{ .bearer = .{ .key = key, .headers = headers } } }, failure, 5000);
     const root = try parseObject(tmp, bytes);
     if (id) |name| {
         const rows = try a.alloc(Model, 1);
@@ -149,7 +168,8 @@ pub fn gateway(a: A, io: Io, base: Text, id: ?Text, key: Text, headers: []const 
         return rows;
     }
     const data = field(root, "data");
-    if (data != .array or data.array.items.len > 4096 or field(root, "has_more") == .bool and field(root, "has_more").bool) return error.InvalidList;
+    if (data != .array or data.array.items.len > 4096) return error.InvalidList;
+    if (root.object.get("has_more")) |more| if (more != .bool or more.bool) return error.InvalidList;
     const rows = try a.alloc(Model, data.array.items.len);
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (data.array.items, rows) |v, *row| {
@@ -159,18 +179,22 @@ pub fn gateway(a: A, io: Io, base: Text, id: ?Text, key: Text, headers: []const 
     return rows;
 }
 
+fn object(v: V, name: Text) !V {
+    const child = field(v, name);
+    return if (child == .null or child == .object) child else error.InvalidField;
+}
 fn variant(a: A, v: V, key: Text) !Variant {
-    const eval = field(v, "evaluations");
-    const pricing = field(v, "pricing");
-    const perf = field(v, "performance_v3");
-    const cost = field(field(v, "artificial_analysis_intelligence_index_cost"), "cost_per_task");
+    const eval = try object(v, "evaluations");
+    const pricing = try object(v, "pricing");
+    const perf = try object(v, "performance_v3");
+    const cost = try object(try object(v, "artificial_analysis_intelligence_index_cost"), "cost_per_task");
     const slug = try text(a, field(v, "slug"), key, 192) orelse return error.MissingSlug;
     const name = try text(a, field(v, "name"), key, 512) orelse return error.MissingName;
     if (slug.len == 0 or name.len == 0) return error.InvalidVariant;
     return .{
         .slug = slug,
         .name = name,
-        .creator = try text(a, field(field(v, "model_creator"), "name"), key, 256),
+        .creator = try text(a, field(try object(v, "model_creator"), "name"), key, 256),
         .release_date = try text(a, field(v, "release_date"), key, 64),
         .iq = try number(field(eval, "artificial_analysis_intelligence_index")),
         .engineering = try number(field(eval, "artificial_analysis_engineering_index")),
@@ -193,8 +217,9 @@ fn count(v: V, max: u16) !u16 {
 }
 /// No data escapes to the caller until all pages have been checked.
 pub fn artificialAnalysis(a: A, io: Io, url: Text, key: Text, failure: *Failure) !Dataset {
-    const deadline = Io.Clock.awake.now(io).toMilliseconds() + 15000;
+    const deadline = Io.Clock.awake.now(io).toMilliseconds() + 24000;
     var variants: std.ArrayList(Variant) = .empty;
+    var nested = false;
     var pages: u16 = 0;
     var size: u16 = 0;
     var remaining: usize = 24 * 1024 * 1024;
@@ -206,7 +231,7 @@ pub fn artificialAnalysis(a: A, io: Io, url: Text, key: Text, failure: *Failure)
         const tmp = ar.allocator();
         const target = try tmp.print("{s}?page={d}", .{ url, page });
         if (remaining == 0) return error.ResponseTooLarge;
-        const bytes = try bounded(tmp, io, .{ .url = target, .limit = @min(remaining, 4 * 1024 * 1024), .credential = .{ .aa = key } }, failure, deadline - Io.Clock.awake.now(io).toMilliseconds());
+        const bytes = try bounded(tmp, io, .{ .url = target, .limit = @min(remaining, 4 * 1024 * 1024), .credential = .{ .aa = key } }, failure, @min(8000, deadline - Io.Clock.awake.now(io).toMilliseconds()));
         remaining -= bytes.len;
         const root = try parseObject(tmp, bytes);
         const meta = field(root, "pagination");
@@ -219,7 +244,9 @@ pub fn artificialAnalysis(a: A, io: Io, url: Text, key: Text, failure: *Failure)
         }
         if (try count(field(meta, "page"), 8) != page or pages != total or per != size or more != .bool or more.bool != (page < pages)) return error.InvalidPagination;
         var data = field(root, "data");
-        if (data == .object) data = field(data, "models");
+        if (page == 1) nested = data == .object;
+        if ((data == .object) != nested) return error.InvalidPage;
+        if (nested) data = field(data, "models");
         if (data != .array or data.array.items.len == 0 or data.array.items.len > size) return error.InvalidPage;
         // Some proxies repeat page 1 with updated pagination. Do not publish a partial dataset.
         const start = variants.items.len;

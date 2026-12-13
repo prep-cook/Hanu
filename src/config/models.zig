@@ -29,21 +29,17 @@ pub const Entry = struct {
     pub fn select(e: Entry, level: ?Text) !Text {
         if (e.api) |api| if (api != .unknown and api != .responses) return error.UnsupportedApi;
         const selected = if (level) |v| std.meta.stringToEnum(Effort, v) orelse return error.InvalidConfig else e.default_effort orelse Effort.medium;
-        if (!(e.supports(selected) orelse true)) return if (level == null) error.EffortRequired else error.UnsupportedEffort;
+        if (!(e.supports(selected) orelse true)) {
+            if (level != null) return error.UnsupportedEffort;
+            std.log.warn("EffortRequired: choose --effort from {f}", .{std.json.fmt(e.efforts.?, .{})});
+            return error.EffortRequired;
+        }
         return @tagName(selected);
     }
 };
 pub const Directory = std.StringHashMapUnmanaged(Entry);
 
-pub fn clean(value: Text, max: usize) bool {
-    if (value.len > max) return false;
-    var it = (std.unicode.Utf8View.init(value) catch return false).iterator();
-    while (it.nextCodepoint()) |cp| if (cp < 32 or (cp >= 127 and cp <= 159) or cp == 0x2028 or cp == 0x2029) return false;
-    return true;
-}
-pub fn validId(id: Text) bool {
-    return id.len != 0 and clean(id, 256) and std.mem.findScalar(u8, id, ' ') == null and !eq(u8, id, ".") and !eq(u8, id, "..");
-}
+pub const validId = catalog.validId;
 fn validSlug(s: Text) bool {
     if (s.len == 0 or s.len > 160 or s[0] == '-' or s[s.len - 1] == '-' or std.mem.find(u8, s, "--") != null) return false;
     for (s) |b| if (!std.ascii.isLower(b) and !std.ascii.isDigit(b) and b != '-') return false;
@@ -74,20 +70,20 @@ fn overlay(a: A, e: *Entry, obj: Value, source: Source) !void {
             },
             .default_effort => e.default_effort = try effort(v),
             .api => e.api = if (v == .string) std.meta.stringToEnum(Api, v.string) orelse return error.InvalidApi else return error.InvalidApi,
-            .notes => e.notes = if (v == .string and clean(v.string, 1024)) v.string else return error.InvalidNotes,
+            .notes => e.notes = if (v == .string and catalog.clean(v.string, 1024)) v.string else return error.InvalidNotes,
         }
         switch (key) {
             inline else => |k| @field(e.field_sources, @tagName(k)) = source,
         }
     }
 }
-fn loadFile(a: A, io: Io, project: Io.Dir, path: Text, source: Source, dir: *Directory) !void {
+fn loadFile(a: A, io: Io, project: Io.Dir, path: files.Path, source: Source, dir: *Directory) !void {
     const d = try files.directory(io, project, path, false);
     defer d.close(io);
     const access: files.Access = if (source == .user) .user else .project;
     const raw = try files.read(a, io, d, "models.json", access, 256 * 1024);
     try files.checkDir(io, d, access);
-    const root = try std.json.parseFromSliceLeaky(Value, a, raw, .{ .parse_numbers = false });
+    const root = try std.json.parseFromSliceLeaky(Value, a, raw, .{ .parse_numbers = false, .duplicate_field_behavior = .@"error" });
     if (root != .object or root.object.count() != 2) return error.InvalidSchema;
     const version = root.object.get("version") orelse return error.InvalidSchema;
     const entries = root.object.get("models") orelse return error.InvalidSchema;
@@ -100,10 +96,10 @@ fn loadFile(a: A, io: Io, project: Io.Dir, path: Text, source: Source, dir: *Dir
         try overlay(a, stored.value_ptr, p.value_ptr.*, source);
     }
 }
-pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?Text) !Directory {
+pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path) !Directory {
     var dir: Directory = .empty;
     for ([_]Source{ .user, .project }) |source| {
-        loadFile(a, io, project, if (source == .user) user orelse continue else ".hanu", source, &dir) catch |err| switch (err) {
+        loadFile(a, io, project, if (source == .user) user orelse continue else .{ .relative = ".hanu" }, source, &dir) catch |err| switch (err) {
             error.FileNotFound => continue,
             error.OutOfMemory => return err,
             else => return error.InvalidModelsCatalog,
@@ -122,18 +118,6 @@ fn family(entry: Entry, id: Text, buf: *[256]u8) ?Text {
     for (id, 0..) |b, i| buf[i] = if (b == '.') '-' else std.ascii.toLower(b);
     return if (validSlug(buf[0..id.len])) buf[0..id.len] else null;
 }
-pub fn hasCandidate(dir: Directory, g: cache.Gateway, target: ?Text) bool {
-    var buf: [256]u8 = undefined;
-    if (target) |id| return (dir.contains(id) or g.timestamp(id) != null) and family(dir.get(id) orelse .{}, id, &buf) != null;
-    var it = dir.iterator();
-    while (it.next()) |kv| if (family(kv.value_ptr.*, kv.key_ptr.*, &buf) != null) return true;
-    if (g.list) |list| for (list.rows) |row| {
-        if (family(dir.get(row.id) orelse .{}, row.id, &buf) != null) return true;
-    };
-    for (g.details) |d| if (family(dir.get(d.id) orelse .{}, d.id, &buf) != null) return true;
-    return false;
-}
-
 fn namedLevel(name: Text) ?Effort {
     const prefix = std.mem.cutSuffix(u8, std.mem.trimEnd(u8, name, " \t"), ")") orelse return null;
     const pair = std.mem.cutLast(u8, prefix, "(") orelse return null;
@@ -231,25 +215,19 @@ fn budgetNumber(a: A, b: Budget) !Value {
         .ratio => |r| try a.print("0.{s}", .{r}),
     } };
 }
-fn listRows(a: A, dir: Directory, res: cache.Result, target: ?Text, now: i64) ![]const Row {
-    var known: std.StringArrayHashMapUnmanaged(Observation) = .empty;
-    var ids = dir.keyIterator();
-    while (ids.next()) |id| try known.put(a, id.*, .{});
-    if (res.gateway.list) |list| for (list.rows) |item| {
-        try known.put(a, item.id, .{ .row = item, .at = list.fetched_at });
-    };
-    for (res.gateway.details) |d| try known.put(a, d.id, .{ .row = d.row, .at = d.fetched_at, .detail = true });
+fn listRows(a: A, dir: Directory, res: Result) ![]const Row {
+    const known = res.known;
+    const now = res.now;
     const index = try indexAA(a, res.aa.variants);
     var rows: std.ArrayList(Row) = .empty;
     for (known.keys(), known.values()) |id, observed| {
-        if (target) |name| if (!eq(u8, name, id)) continue;
         const e = dir.get(id) orelse Entry{};
         var buf: [256]u8 = undefined;
         const key = if (family(e, id, &buf)) |k| try a.dupe(u8, k) else null;
         const m = if (key) |k| try match(a, index, k, e) else Match{};
         try rows.append(a, .{
             .id = id,
-            .availability = if (observed.row == null) (if (res.gateway.list != null and res.gateway_status.state == .fresh) .not_listed else .configured_only) else if (!cache.fresh(now, observed.at, cache.gateway_ttl)) .stale else if (observed.detail) .detail else .listed,
+            .availability = if (observed.row == null) (if (cache.fresh(now, res.gateway.listTime(), cache.gateway_ttl)) .not_listed else .configured_only) else if (!cache.fresh(now, observed.at, cache.gateway_ttl)) .stale else if (observed.detail) .detail else .listed,
             .owned_by = if (observed.row) |r| r.owned_by else null,
             .created = if (observed.row) |r| r.created else null,
             .api = e.api,
@@ -302,28 +280,177 @@ fn display(w: *Io.Writer, row: Row, detail: bool) !void {
         try w.print(" {s} {s}{s}\n", .{ r.slug, r.creator orelse "?", if (v.ambiguous) " ambiguous" else "" });
     }
 }
+pub const Input = struct {
+    path: ?files.Path,
+    base: Text,
+    headers: []const std.http.Header,
+    aa_url: Text = catalog.aa_url,
+    gateway_key: Text,
+    aa_key: Text,
+    query: Query,
+    directory: Directory,
+};
+const Known = std.StringArrayHashMapUnmanaged(Observation);
+pub const Result = struct {
+    gateway: cache.Gateway,
+    aa: cache.Analysis,
+    known: Known,
+    now: i64,
+    gateway_status: cache.Status,
+    aa_status: cache.Status,
+    warnings: []const cache.Warning,
+};
+fn seconds(io: Io) i64 {
+    return @divFloor(Io.Clock.real.now(io).toMilliseconds(), 1000);
+}
+
+// A complete list is the baseline. On clock rollback prefer usable observations
+// over future ones; equal seconds favor the detail (list refresh clears details).
+fn preferDetail(now: i64, list: ?i64, detail: i64) bool {
+    const stamp = list orelse return true;
+    if ((stamp <= now) != (detail <= now)) return detail <= now;
+    return detail >= stamp;
+}
+const Plan = struct {
+    known: Known = .empty,
+    at: ?i64,
+    gateway: cache.Fetch,
+    aa: cache.Fetch,
+};
+fn plan(a: A, in: Input, g: cache.Gateway, aa: cache.Analysis, now: i64, blocked: ?cache.Reason) !Plan {
+    const q = in.query;
+    var known: Known = .empty;
+    if (q.id) |id| {
+        if (in.directory.contains(id)) try known.put(a, id, .{});
+    } else {
+        var ids = in.directory.keyIterator();
+        while (ids.next()) |id| try known.put(a, id.*, .{});
+    }
+    if (g.list) |list| for (list.rows) |item| {
+        if (q.id) |id| if (!eq(u8, id, item.id)) continue;
+        try known.put(a, item.id, .{ .row = item, .at = list.fetched_at });
+    };
+    var latest: ?i64 = null;
+    for (g.details) |d| {
+        if (q.id) |id| if (!eq(u8, id, d.id)) continue;
+        if (!preferDetail(now, g.listTime(), d.fetched_at)) continue;
+        try known.put(a, d.id, .{ .row = d.row, .at = d.fetched_at, .detail = true });
+        if (preferDetail(now, latest, d.fetched_at)) latest = d.fetched_at;
+    }
+    const at = if (q.id) |id| (known.get(id) orelse Observation{}).at else g.listTime();
+    var buf: [256]u8 = undefined;
+    const candidate = for (known.keys()) |id| {
+        if (family(in.directory.get(id) orelse .{}, id, &buf) != null) break true;
+    } else false;
+    return .{
+        .known = known,
+        .at = at orelse g.listTime() orelse latest,
+        .gateway = cache.schedule(g, now, at, cache.gateway_ttl, q.refresh, in.gateway_key.len != 0, blocked),
+        .aa = if (candidate) cache.schedule(aa, now, aa.fetched_at, cache.aa_ttl, q.refresh, in.aa_key.len != 0, blocked) else .skip,
+    };
+}
+
+pub fn collect(a: A, io: Io, in: Input) !Result {
+    const q = in.query;
+    const key = try cache.baseKey(a, in.base);
+    var tx: cache.Transaction = .{};
+    defer tx.deinit(io);
+    tx.load(a, io, in.path);
+    var warnings: std.ArrayList(cache.Warning) = .empty;
+    var blocked: ?cache.Reason = if (q.offline) .offline else null;
+    var g = cache.visible(tx.disk, key);
+    var work = try plan(a, in, g, tx.disk.aa, seconds(io), blocked);
+    if (work.gateway == .get or work.aa == .get) {
+        tx.prepare(a, io, in.path) catch |err| {
+            const busy = err == error.WouldBlock;
+            try warnings.append(a, if (busy) .refresh_in_progress else .cache_unavailable);
+            const old = cache.visible(tx.disk, key);
+            if (busy) blocked = .refresh_in_progress else if (!q.refresh and (old.list != null or old.details.len != 0 or tx.disk.aa.fetched_at != null)) blocked = .cache_unavailable;
+        };
+        g = cache.visible(tx.disk, key);
+        work = try plan(a, in, g, tx.disk.aa, seconds(io), blocked);
+    }
+    if (tx.invalid) try warnings.append(a, .cache_invalid);
+    var dirty = false;
+    const gateway = work.gateway;
+    var gr = gateway.reason();
+    if (gateway == .get) {
+        var failure: catalog.Failure = .{};
+        if (catalog.gateway(a, io, in.base, q.id, in.gateway_key, in.headers, &failure)) |rows| {
+            const at = seconds(io);
+            if (q.id != null) try g.upsert(a, rows[0], at) else g = .{ .base_key = key, .list = .{ .fetched_at = at, .rows = rows } };
+            g.reason = null;
+            g.retry_at = 0;
+            work = try plan(a, in, g, tx.disk.aa, at, blocked);
+            dirty = true;
+        } else |err| {
+            if (err == error.Canceled or err == error.OutOfMemory) return err;
+            if (failure.status == 404 and q.id != null) {
+                gr = .detail_unavailable;
+            } else {
+                cache.failed(&g, seconds(io), failure);
+                gr = g.reason;
+                dirty = tx.disk.gateway == null or eq(u8, tx.disk.gateway.?.base_key, key);
+            }
+        }
+        if (dirty) tx.disk.gateway = g;
+    }
+    const aa = &tx.disk.aa;
+    var ar = work.aa.reason();
+    if (work.aa == .get) {
+        var failure: catalog.Failure = .{};
+        if (catalog.artificialAnalysis(a, io, in.aa_url, in.aa_key, &failure)) |data| {
+            aa.* = .{ .fetched_at = seconds(io), .variants = data.variants, .pages = data.pages };
+        } else |err| {
+            if (err == error.Canceled or err == error.OutOfMemory) return err;
+            cache.failed(aa, seconds(io), failure);
+            ar = aa.reason;
+        }
+        dirty = true;
+    }
+    if (dirty) tx.publish(a, io) catch try warnings.append(a, .cache_write_failed);
+    const now = seconds(io);
+    return .{
+        .gateway = g,
+        .aa = aa.*,
+        .known = work.known,
+        .now = now,
+        .warnings = warnings.items,
+        .gateway_status = cache.status(now, work.at, cache.gateway_ttl, gr, gr != null and (q.refresh or gateway == .get)),
+        .aa_status = cache.status(now, aa.fetched_at, cache.aa_ttl, ar, ar != null and (q.refresh or work.aa == .get)),
+    };
+}
+
 pub fn run(a: A, io: Io, cfg: config.Config, env: *const std.process.Environ.Map, q: Query, w: *Io.Writer) !u8 {
-    const now = @divFloor(Io.Clock.real.now(io).toMilliseconds(), 1000);
-    const res = try cache.collect(a, io, .{
+    const res = try collect(a, io, .{
         .path = cfg.cache_dir,
         .base = std.mem.cutSuffix(u8, cfg.urls.http, "/responses").?,
         .headers = cfg.settings.extra_headers,
-        .aa_url = catalog.aa_url,
         .gateway_key = if (q.offline) "" else env.get(cfg.settings.api_key_env) orelse "",
         .aa_key = if (q.offline) "" else env.get(cfg.settings.aa_api_key_env) orelse "",
         .query = q,
         .directory = cfg.directory,
-        .now = now,
     });
-    const rows = try listRows(a, cfg.directory, res, q.id, now);
+    const rows = try listRows(a, cfg.directory, res);
     const sources = .{ .gateway = res.gateway_status, .aa = res.aa_status };
-    const problem: ?Text = if (rows.len != 0 or (q.id == null and res.gateway.list != null)) null else if (q.offline) "OfflineMiss" else if (res.gateway_status.reason == .detail_unavailable or res.gateway.list != null) "ModelNotFound" else if (res.gateway_status.reason == .missing_key) "MissingCredential" else "CatalogUnavailable";
+    const problem: ?Text = if (rows.len != 0 or (q.id == null and res.gateway.list != null))
+        null
+    else if (q.offline)
+        "OfflineMiss"
+    else if (sources.gateway.reason != .missing_key)
+        "CatalogUnavailable"
+    else if (cache.fresh(res.now, res.gateway.listTime(), cache.gateway_ttl))
+        "ModelNotFound"
+    else
+        "MissingCredential";
     if (q.json) {
         try std.json.Stringify.value(.{ .version = 1, .query = q.id, .sources = sources, .models = rows, .warnings = res.warnings, .@"error" = problem }, .{}, w);
         try w.writeByte('\n');
     } else {
-        try w.print("gateway={t} AA={t}\n", .{ sources.gateway.state, sources.aa.state });
-        inline for (.{ "gateway", "aa" }) |name| if (@field(sources, name).reason) |r| try w.print("{s}: {t}\n", .{ name, r });
+        inline for (.{ "gateway", "aa" }) |name| {
+            const st = @field(sources, name);
+            try w.print("{s}={t} age_s={?d} fetched_at={?d} refresh_failed={} reason={s}\n", .{ name, st.state, st.age_s, st.fetched_at, st.refresh_failed, label(st.reason) });
+        }
         for (res.warnings) |warn| try w.print("warning: {t}\n", .{warn});
         for (rows) |row| try display(w, row, q.id != null);
         if (problem) |err| try w.print("{s}\n", .{err});
@@ -340,7 +467,7 @@ test "AA exact families, non-reasoning alias, conflicts, duplicates and support"
         .{ .slug = "gpt-6-1-sol-mini", .name = "Sol Mini" },
         .{ .slug = "gpt-6-1-sol-mini-high", .name = "Sol Mini (High)" },
         .{ .slug = "gpt-6-1-sol-preview", .name = "Sol Preview" },
-        .{ .slug = "gpt-6-1-terra-non-reasoning", .name = "GPT-6.1 Terra (Non-reasoning)" },
+        .{ .slug = "gpt-6-1-terra-non-reasoning", .name = "GPT-6.1 Terra" },
         .{ .slug = "gpt-6-3-astra", .name = "Astra (Max)", .iq = 64 },
         .{ .slug = "gpt-6-3-astra", .name = "Astra (Max)", .iq = 64 },
         .{ .slug = "gpt-6-3-astra-low", .name = "Astra (Low)", .iq = 43 },

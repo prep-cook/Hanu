@@ -121,14 +121,14 @@ pub fn scan(arena: mem.Allocator, io: Io, project: Io.Dir, dirs: []const []const
 /// Advisor never consumes the configurable project index, including via symlinks.
 pub fn advisor(arena: mem.Allocator, io: Io, home: []const u8) !Index {
     if (!Io.Dir.path.isAbsolute(home)) return .{};
-    return scanDirs(arena, io, .cwd(), &.{"~/.agents/skills"}, home, true);
+    return scanDirs(arena, io, .cwd(), &.{".agents/skills"}, home, true);
 }
 fn scanDirs(arena: mem.Allocator, io: Io, project: Io.Dir, dirs: []const []const u8, home: []const u8, trusted: bool) !Index {
     var idx: Index = .{};
     var buf: [8192]u8 = undefined;
     for (dirs) |dir_name| {
         const path = if (mem.cutPrefix(u8, dir_name, "~/")) |rel| if (home.len > 0) try Io.Dir.path.join(arena, &.{ home, rel }) else continue else dir_name;
-        var dir = if (trusted) fs.directory(io, project, path, false) catch continue else project.openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        var dir = if (trusted) fs.directory(io, project, .{ .root = home, .relative = path }, false) catch continue else project.openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
@@ -144,7 +144,7 @@ fn scanDirs(arena: mem.Allocator, io: Io, project: Io.Dir, dirs: []const []const
             defer child.close(io);
             const prefix = if (trusted) blk: {
                 fs.checkDir(io, child, .user) catch continue;
-                const file = fs.regular(io, child, "SKILL.md", .user) catch continue;
+                const file = fs.regular(io, child, "SKILL.md", .user, .RDONLY) catch continue;
                 defer file.close(io);
                 break :blk buf[0 .. file.readPositionalAll(io, &buf, 0) catch continue];
             } else child.readFile(io, "SKILL.md", &buf) catch |err| switch (err) {

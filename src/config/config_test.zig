@@ -11,9 +11,9 @@ test "load merges retry field-by-field; CLI > env > project > user" {
     const g = a.allocator();
     var env = std.process.Environ.Map.init(g);
     const home = try tmp.dir.realPathFileAlloc(t.io, ".", g);
-    try t.expect((try config.load(g, t.io, tmp.dir, &env, &.{})).session_root == null);
+    try t.expect((try config.resolve(g, t.io, tmp.dir, &env, &.{}, .run)).session_root == null);
     try env.put("HOME", home);
-    const d = try config.load(g, t.io, tmp.dir, &env, &.{});
+    const d = try config.resolve(g, t.io, tmp.dir, &env, &.{}, .run);
     try t.expectEqualStrings("http://127.0.0.1:8317/v1/responses", d.urls.http);
     try t.expectEqualStrings("ws://127.0.0.1:8317/v1/responses", d.urls.ws);
     try t.expectEqual(@as(u8, 8), d.settings.retry.max_attempts);
@@ -22,24 +22,24 @@ test "load merges retry field-by-field; CLI > env > project > user" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data =
         \\{"base_url":"http://user/v1","retry":{"max_attempts":2,"backoff_factor":3,"jitter":false}}
     });
-    const u = try config.load(g, t.io, tmp.dir, &env, &.{});
+    const u = try config.resolve(g, t.io, tmp.dir, &env, &.{}, .run);
     try t.expectEqual(@as(u8, 2), u.settings.retry.max_attempts);
     try tmp.dir.createDirPath(t.io, ".hanu");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
         \\{"base_url":"https://project/proxy/v1/","retry":{"max_attempts":3,"enabled":false}}
     });
-    const p = try config.load(g, t.io, tmp.dir, &env, &.{});
+    const p = try config.resolve(g, t.io, tmp.dir, &env, &.{}, .run);
     try t.expectEqual(@as(u8, 3), p.settings.retry.max_attempts);
     try t.expectEqualStrings("wss://project/proxy/v1/responses", p.urls.ws);
     try env.put("HANU_RETRY_MAX", "4");
     try env.put("HANU_BASE_URL", "http://env/p");
     try env.put("HANU_AUTO_RETRY", "true");
     try env.put("XDG_DATA_HOME", "/xdg/data");
-    const e = try config.load(g, t.io, tmp.dir, &env, &.{});
+    const e = try config.resolve(g, t.io, tmp.dir, &env, &.{}, .run);
     try t.expect(e.settings.retry.enabled);
     try t.expectEqual(@as(u8, 4), e.settings.retry.max_attempts);
     try t.expectEqualStrings("http://env/p/responses", e.urls.http);
-    const c = try config.load(g, t.io, tmp.dir, &env, &.{ "--base-url", "https://cli/v1/responses/", "--no-auto-retry", "--retry-max", "64", "--retry-max-delay-ms", "300000" });
+    const c = try config.resolve(g, t.io, tmp.dir, &env, &.{ "--base-url", "https://cli/v1/responses/", "--no-auto-retry", "--retry-max", "64", "--retry-max-delay-ms", "300000" }, .run);
     try t.expect(!c.settings.retry.enabled and !c.settings.retry.jitter);
     try t.expectEqual(@as(f64, 3), c.settings.retry.backoff_factor);
     try t.expectEqual(@as(u8, 64), c.settings.retry.max_attempts);
@@ -48,13 +48,13 @@ test "load merges retry field-by-field; CLI > env > project > user" {
     try t.expectEqualStrings(std.Io.Dir.path.basename(d.session_root.?), std.Io.Dir.path.basename(c.session_root.?));
     try t.expect(mem.startsWith(u8, c.session_root.?, "/xdg/data/hanu/sessions/"));
     try t.expectEqual(@as(usize, 64), std.Io.Dir.path.basename(c.session_root.?).len);
-    try t.expectError(error.InvalidRetry, config.load(g, t.io, tmp.dir, &env, &.{ "--retry-max", "65" }));
-    try t.expectError(error.InvalidRetry, config.load(g, t.io, tmp.dir, &env, &.{ "--retry-max", "0" }));
-    try t.expectError(error.InvalidRetry, config.load(g, t.io, tmp.dir, &env, &.{ "--retry-max-delay-ms", "300001" }));
+    try t.expectError(error.InvalidRetry, config.resolve(g, t.io, tmp.dir, &env, &.{ "--retry-max", "65" }, .run));
+    try t.expectError(error.InvalidRetry, config.resolve(g, t.io, tmp.dir, &env, &.{ "--retry-max", "0" }, .run));
+    try t.expectError(error.InvalidRetry, config.resolve(g, t.io, tmp.dir, &env, &.{ "--retry-max-delay-ms", "300001" }, .run));
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"retry\":{\"backoff_factor\":0.9}}" });
-    try t.expectError(error.InvalidRetry, config.load(g, t.io, tmp.dir, &env, &.{}));
+    try t.expectError(error.InvalidRetry, config.resolve(g, t.io, tmp.dir, &env, &.{}, .run));
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{}{}" });
-    try t.expectError(error.SyntaxError, config.load(g, t.io, tmp.dir, &env, &.{}));
+    try t.expectError(error.SyntaxError, config.resolve(g, t.io, tmp.dir, &env, &.{}, .run));
 }
 
 test "XDG roots require absolute paths and work independently without HOME; sessions use physical cwd" {
@@ -81,23 +81,23 @@ test "XDG roots require absolute paths and work independently without HOME; sess
     try env.put("HOME", home);
     try env.put("XDG_CONFIG_HOME", "custom");
     try env.put("XDG_DATA_HOME", "data");
-    const fallback = try config.load(a, t.io, alias, &env, &.{});
+    const fallback = try config.resolve(a, t.io, alias, &env, &.{}, .run);
     try t.expectEqualStrings("moon", fallback.settings.theme);
     try t.expectEqualStrings(try a.print("{s}/.config/hanu", .{home}), fallback.config_dir.?);
     try t.expectEqualStrings(try a.print("{s}/.local/share{s}", .{ home, suffix }), fallback.session_root.?);
     try t.expectEqualStrings(fallback.session_root.?, (try config.sessionRoot(a, t.io, project, &env)).?);
     _ = env.swapRemove("HOME");
-    const none = try config.load(a, t.io, project, &env, &.{});
+    const none = try config.resolve(a, t.io, project, &env, &.{}, .run);
     try t.expect(none.session_root == null and none.home.len == 0 and none.config_dir == null);
     try t.expectEqualStrings("main", none.settings.theme);
     try env.put("XDG_CONFIG_HOME", try project.realPathFileAlloc(t.io, "custom", a));
-    const cfg = try config.load(a, t.io, project, &env, &.{});
+    const cfg = try config.resolve(a, t.io, project, &env, &.{}, .run);
     try t.expect(cfg.session_root == null);
     try t.expectEqualStrings("mist", cfg.settings.theme);
     try t.expectEqualStrings(try project.realPathFileAlloc(t.io, "custom/hanu", a), cfg.config_dir.?);
     _ = env.swapRemove("XDG_CONFIG_HOME");
     try env.put("XDG_DATA_HOME", try a.print("{s}/data", .{home}));
-    const data = try config.load(a, t.io, alias, &env, &.{});
+    const data = try config.resolve(a, t.io, alias, &env, &.{}, .run);
     try t.expectEqualStrings("main", data.settings.theme);
     try t.expect(data.config_dir == null);
     try t.expectEqualStrings(try a.print("{s}/data{s}", .{ home, suffix }), data.session_root.?);
@@ -111,34 +111,34 @@ test "theme: main by default, then user, project, HANU_THEME and CLI; names only
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
-    try t.expectEqualStrings("main", (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
+    try t.expectEqualStrings("main", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.theme);
     try tmp.dir.createDirPath(t.io, ".config/hanu");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"theme\":\"my-blue_2\"}" });
     try tmp.dir.createDirPath(t.io, ".hanu");
     const path = ".hanu/config.json";
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{}" });
-    try t.expectEqualStrings("my-blue_2", (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
+    try t.expectEqualStrings("my-blue_2", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.theme);
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{\"theme\":\"dawn\"}" });
-    try t.expectEqualStrings("dawn", (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
+    try t.expectEqualStrings("dawn", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.theme);
     try env.put("HANU_THEME", "mist");
-    try t.expectEqualStrings("mist", (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
+    try t.expectEqualStrings("mist", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.theme);
     for ([_][]const u8{ "moon", "a", "abcdefghijklmnopqrstuvwxyz123456", "my-2_blue" }) |name| {
-        const cfg = try config.load(a, t.io, tmp.dir, &env, &.{ "--theme", name });
+        const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{ "--theme", name }, .run);
         try t.expectEqualStrings(name, cfg.settings.theme);
         try env.put("HANU_THEME", name);
-        try t.expectEqualStrings(name, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.theme);
+        try t.expectEqualStrings(name, (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.theme);
     }
-    try t.expectError(error.InvalidTheme, config.load(a, t.io, tmp.dir, &env, &.{"--theme"}));
+    try t.expectError(error.InvalidTheme, config.resolve(a, t.io, tmp.dir, &env, &.{"--theme"}, .run));
     for ([_][]const u8{ "", "Dawn", "Mist", "aB", "0", "3", "3d", "../x", "a/b", "a b", "-x", "a.b", "abcdefghijklmnopqrstuvwxyz1234567", "蓝" }) |bad| {
-        try t.expectError(error.InvalidTheme, config.load(a, t.io, tmp.dir, &env, &.{ "--theme", bad }));
+        try t.expectError(error.InvalidTheme, config.resolve(a, t.io, tmp.dir, &env, &.{ "--theme", bad }, .run));
         try env.put("HANU_THEME", bad);
-        try t.expectError(error.InvalidTheme, config.load(a, t.io, tmp.dir, &env, &.{}));
+        try t.expectError(error.InvalidTheme, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
         _ = env.swapRemove("HANU_THEME");
     }
     try env.put("HANU_THEME", "moon");
     for ([_][]const u8{ "\"\"", "\"../x\"", "\"Dawn\"", "\"0\"", "\"3\"", "1", "3", "false", "null", "[97]", "{}" }) |bad| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = try a.print("{{\"theme\":{s}}}", .{bad}) });
-        try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{}));
+        try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
     }
 }
 
@@ -219,21 +219,21 @@ test "provider options are layered, extra headers validated, skill paths usable 
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"reasoning_effort\":\"low\",\"store\":true,\"ws_soft_ttl_s\":30,\"ws_idle_ttl_s\":5,\"extra_headers\":{\"X-Test\":\"file\",\"X-Used\":\"y\"}}" });
     try env.put("HANU_WS_IDLE_TTL_S", "10");
     try env.put("HANU_EXTRA_HEADERS", "{\"x-test\":\"env\"}");
-    const s = (try config.load(a, t.io, tmp.dir, &env, &.{ "--no-store", "--reasoning-effort", "high", "--ws-soft-ttl-s", "45" })).settings;
+    const s = (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--no-store", "--reasoning-effort", "high", "--ws-soft-ttl-s", "45" }, .run)).settings;
     try t.expect(!s.store);
     try t.expectEqualStrings("high", s.reasoning_effort);
     try t.expectEqual(@as(u32, 45), s.ws_soft_ttl_s);
     try t.expectEqual(@as(u32, 10), s.ws_idle_ttl_s);
     try t.expectEqual(@as(usize, 2), s.extra_headers.len);
     try t.expectEqualStrings("env", s.extra_headers[0].value);
-    try t.expectError(error.ReservedHeader, config.load(a, t.io, tmp.dir, &env, &.{ "--extra-headers", "{\"Host\":\"x\"}" }));
-    try t.expectEqualStrings("max", (try config.load(a, t.io, tmp.dir, &env, &.{ "--reasoning-effort", "max" })).settings.reasoning_effort);
-    try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{ "--reasoning-effort", "extreme" }));
+    try t.expectError(error.ReservedHeader, config.resolve(a, t.io, tmp.dir, &env, &.{ "--extra-headers", "{\"Host\":\"x\"}" }, .run));
+    try t.expectEqualStrings("max", (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--reasoning-effort", "max" }, .run)).settings.reasoning_effort);
+    try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{ "--reasoning-effort", "extreme" }, .run));
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"context_window\":256000}" });
-    try t.expectEqual(@as(u64, 256000), (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_window);
+    try t.expectEqual(@as(u64, 256000), (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.context_window);
     try env.put("HANU_CONTEXT_WINDOW", "512000");
-    try t.expectEqual(@as(u64, 512000), (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_window);
-    try t.expectEqual(@as(u64, 922000), (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-window", "922000" })).settings.context_window);
+    try t.expectEqual(@as(u64, 512000), (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.context_window);
+    try t.expectEqual(@as(u64, 922000), (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--context-window", "922000" }, .run)).settings.context_window);
     const idx = try config.skills.scan(a, t.io, tmp.dir, s.skills_dirs, env.get("HOME").?);
     const lines = try idx.forPrompt(a);
     try t.expectEqual(@as(usize, 1), lines.len);
@@ -248,37 +248,37 @@ test "context budget resolves against the final window after all four layers mer
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
-    try t.expectEqual(0, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_budget);
+    try t.expectEqual(0, (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.context_budget);
     try tmp.dir.createDirPath(t.io, ".config/hanu");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data =
         \\{"context_budget":0.5}
     });
-    try t.expectEqual(100000, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-window", "200000" })).settings.context_budget);
-    try t.expectEqual(0, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", "0" })).settings.context_budget);
+    try t.expectEqual(100000, (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--context-window", "200000" }, .run)).settings.context_budget);
+    try t.expectEqual(0, (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--context-budget", "0" }, .run)).settings.context_budget);
     try tmp.dir.createDirPath(t.io, ".hanu");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
         \\{"context_window":201}
     });
-    try t.expectEqual(101, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_budget);
+    try t.expectEqual(101, (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.context_budget);
     try env.put("HANU_CONTEXT_WINDOW", "922000");
-    try t.expectEqual(461000, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_budget);
+    try t.expectEqual(461000, (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.context_budget);
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
         \\{"context_budget":0}
     });
-    try t.expectEqual(0, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_budget);
+    try t.expectEqual(0, (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.context_budget);
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
         \\{"context_budget":12345}
     });
-    try t.expectEqual(12345, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_budget);
+    try t.expectEqual(12345, (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.context_budget);
     try env.put("HANU_CONTEXT_BUDGET", "0");
-    try t.expectEqual(0, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_budget);
+    try t.expectEqual(0, (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.context_budget);
     try env.put("HANU_CONTEXT_BUDGET", "654");
-    try t.expectEqual(654, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_budget);
+    try t.expectEqual(654, (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.context_budget);
     try env.put("HANU_CONTEXT_BUDGET", "0.25");
-    try t.expectEqual(50000, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-window", "200000" })).settings.context_budget);
-    try t.expectEqual(0, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", "0" })).settings.context_budget);
-    try t.expectEqual(1, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", "1" })).settings.context_budget);
-    try t.expectEqual(5, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", "0.5", "--context-window", "10" })).settings.context_budget);
+    try t.expectEqual(50000, (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--context-window", "200000" }, .run)).settings.context_budget);
+    try t.expectEqual(0, (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--context-budget", "0" }, .run)).settings.context_budget);
+    try t.expectEqual(1, (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--context-budget", "1" }, .run)).settings.context_budget);
+    try t.expectEqual(5, (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--context-budget", "0.5", "--context-window", "10" }, .run)).settings.context_budget);
 }
 
 test "context budget rounds exact decimal fractions against the full u64 window" {
@@ -288,18 +288,18 @@ test "context budget rounds exact decimal fractions against the full u64 window"
     defer ar.deinit();
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
-    try t.expectEqual(15, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-window", "50", "--context-budget", "0.29" })).settings.context_budget);
+    try t.expectEqual(15, (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--context-window", "50", "--context-budget", "0.29" }, .run)).settings.context_budget);
     try tmp.dir.createDirPath(t.io, ".hanu");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
         \\{"context_budget":0.145,"context_window":100}
     });
-    try t.expectEqual(15, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_budget);
+    try t.expectEqual(15, (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.context_budget);
     try env.put("HANU_CONTEXT_BUDGET", "0.2499999999999999999");
-    try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{ "--context-window", "2" }));
+    try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{ "--context-window", "2" }, .run));
     try env.put("HANU_CONTEXT_BUDGET", "0.5");
-    try t.expectEqual(4503599627370497, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-window", "9007199254740993" })).settings.context_budget);
+    try t.expectEqual(4503599627370497, (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--context-window", "9007199254740993" }, .run)).settings.context_budget);
     try env.put("HANU_CONTEXT_BUDGET", "0.9999999999999999999");
-    try t.expectEqual(18446744073709551613, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-window", "18446744073709551615" })).settings.context_budget);
+    try t.expectEqual(18446744073709551613, (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--context-window", "18446744073709551615" }, .run)).settings.context_budget);
 }
 
 test "context budget allows absolute tokens without a window but ratios must round inside it" {
@@ -309,26 +309,26 @@ test "context budget allows absolute tokens without a window but ratios must rou
     defer ar.deinit();
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
-    try t.expectError(error.MissingOptionValue, config.load(a, t.io, tmp.dir, &env, &.{"--context-budget"}));
-    try t.expectEqual(461000, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", "461000" })).settings.context_budget);
-    try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", "0.5" }));
+    try t.expectError(error.MissingOptionValue, config.resolve(a, t.io, tmp.dir, &env, &.{"--context-budget"}, .run));
+    try t.expectEqual(461000, (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--context-budget", "461000" }, .run)).settings.context_budget);
+    try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{ "--context-budget", "0.5" }, .run));
     try env.put("HANU_CONTEXT_WINDOW", "100");
-    try t.expectEqual(100, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", "100" })).settings.context_budget);
+    try t.expectEqual(100, (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--context-budget", "100" }, .run)).settings.context_budget);
     for ([_][]const u8{ "101", "00", "010", "0.0001", "0.9999", "0.0", "0.000", "1.0", "2.5", "-0.5", "NaN", "inf", "0.5e0", "5E-1", "0.5 ", " 1", "0.", ".5", "+1", "1_0", "０", "", "18446744073709551616" }) |bad| {
-        try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", bad }));
+        try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{ "--context-budget", bad }, .run));
         try env.put("HANU_CONTEXT_BUDGET", bad);
-        try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{}));
+        try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
         _ = env.swapRemove("HANU_CONTEXT_BUDGET");
     }
     try tmp.dir.createDirPath(t.io, ".hanu");
     for ([_][]const u8{ "101", "0.001", "0.9999", "0.0", "1.0", "-0.5", "-1", "NaN", "0.5e0", "5E-1", "\"0.5\"", "\"42\"", "null", "true", "[]", "{}", "18446744073709551616" }) |bad| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = try a.print("{{\"context_budget\":{s}}}", .{bad}) });
-        try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{}));
+        try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
     }
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
         \\{"context_budget":010}
     });
-    try t.expectError(error.SyntaxError, config.load(a, t.io, tmp.dir, &env, &.{}));
+    try t.expectError(error.SyntaxError, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
 }
 
 test "scoped model settings never borrow another window, budget, or effort" {
@@ -344,10 +344,10 @@ test "scoped model settings never borrow another window, budget, or effort" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data =
         \\{"model":"A","context_window":922000,"context_budget":0.5,"reasoning_effort":"high"}
     });
-    const original = (try config.load(a, t.io, tmp.dir, &env, &.{ "--model", "A" })).settings;
+    const original = (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "A" }, .run)).settings;
     try t.expectEqual(922000, original.context_window);
     try t.expectEqual(461000, original.context_budget);
-    const changed = (try config.load(a, t.io, tmp.dir, &env, &.{ "--model", "B" })).settings;
+    const changed = (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "B" }, .run)).settings;
     try t.expectEqual(0, changed.context_window);
     try t.expectEqual(0, changed.context_budget);
     try t.expectEqualStrings("medium", changed.reasoning_effort);
@@ -357,18 +357,18 @@ test "scoped model settings never borrow another window, budget, or effort" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
         \\{"version":1,"models":{"B":{"default_effort":"low","aa_slug":null}}}
     });
-    const b = try config.load(a, t.io, tmp.dir, &env, &.{ "--model", "B" });
+    const b = try config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "B" }, .run);
     try t.expectEqual(50000, b.settings.context_budget);
     try t.expectEqualStrings("low", b.settings.reasoning_effort);
     try t.expect(b.directory.get("B").?.aa_slug == null);
-    try t.expectError(error.UnsupportedEffort, config.load(a, t.io, tmp.dir, &env, &.{ "--model", "B", "--effort", "max" }));
-    try t.expectError(error.EffortRequired, config.load(a, t.io, tmp.dir, &env, &.{ "--model", "C" }));
-    try t.expectError(error.UnsupportedApi, config.load(a, t.io, tmp.dir, &env, &.{ "--model", "D" }));
+    try t.expectError(error.UnsupportedEffort, config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "B", "--effort", "max" }, .run));
+    try t.expectError(error.EffortRequired, config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "C" }, .run));
+    try t.expectError(error.UnsupportedApi, config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "D" }, .run));
     try env.put("HANU_MODEL", "B");
     try env.put("HANU_CONTEXT_WINDOW", "80000");
-    try t.expectEqual(80000, (try config.load(a, t.io, tmp.dir, &env, &.{ "--model", "B" })).settings.context_window);
-    try t.expectEqual(922000, (try config.load(a, t.io, tmp.dir, &env, &.{ "--model", "A" })).settings.context_window);
-    const cli = (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-window", "0", "--context-budget", "0", "--effort", "high", "--model", "B" })).settings;
+    try t.expectEqual(80000, (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "B" }, .run)).settings.context_window);
+    try t.expectEqual(922000, (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "A" }, .run)).settings.context_window);
+    const cli = (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--context-window", "0", "--context-budget", "0", "--effort", "high", "--model", "B" }, .run)).settings;
     try t.expectEqual(0, cli.context_window);
     try t.expectEqual(0, cli.context_budget);
     try t.expectEqualStrings("high", cli.reasoning_effort);
@@ -377,7 +377,7 @@ test "scoped model settings never borrow another window, budget, or effort" {
     _ = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .models);
     for ([_][]const u8{ "{\"x\":1}", "{\"efforts\":[\"low\",\"low\"]}", "{\"notes\":[97]}", "{\"context_budget\":1e-1}", "{\"default_effort\":\"max\"}", "{\"api\":\"unknown\",\"api\":\"messages\"}" }) |bad| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data = try a.print("{{\"version\":1,\"models\":{{\"B\":{s}}}}}", .{bad}) });
-        try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, b.config_dir));
+        try t.expectError(error.InvalidModelsCatalog, config.resolve(a, t.io, tmp.dir, &env, &.{}, .models));
     }
 }
 
@@ -418,5 +418,39 @@ test "Advisor accepts only bounded private user overrides and ignores project sk
     try tmp.dir.symLink(t.io, "../../.hanu/advisor.md", leaf, .{});
     try t.expectError(error.InvalidAdvisorPrompt, config.advisor.load(a, t.io, home));
     try tmp.dir.symLink(t.io, ".", "alias", .{ .is_directory = true });
-    try t.expectError(error.InvalidAdvisorPrompt, config.advisor.load(a, t.io, try a.print("{s}/alias", .{home})));
+    try tmp.dir.deleteFile(t.io, leaf);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = leaf, .data = "trusted" });
+    const alias = try a.print("{s}/alias", .{home});
+    try t.expectEqualStrings("trusted", (try config.advisor.load(a, t.io, alias)).text);
+    try t.expectEqual(1, (try config.skills.advisor(a, t.io, alias)).len);
+    try tmp.dir.rename(".config", tmp.dir, "other", t.io);
+    try tmp.dir.symLink(t.io, "other", ".config", .{ .is_directory = true });
+    try t.expectError(error.InvalidAdvisorPrompt, config.advisor.load(a, t.io, alias));
+}
+
+test "strict catalog keys, unicode model IDs and diagnostic scopes" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    for ([_][]const u8{
+        "{\"version\":1,\"version\":1,\"models\":{}}",
+        "{\"version\":1,\"models\":{\"m\":{},\"m\":{}}}",
+        "{\"version\":1,\"models\":{\"m\":{\"api\":\"unknown\",\"\\u0061pi\":\"responses\"}}}",
+        "{\"version\":1,\"models\":{\"a\\u3000b\":{}}}",
+    }) |bad| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data = bad });
+        try t.expectError(error.InvalidModelsCatalog, config.resolve(a, t.io, tmp.dir, &env, &.{}, .models));
+    }
+    for ([_][]const u8{ "a\u{a0}b", "a\u{1680}b", "a\u{2007}b", "a\u{202f}b", "a\u{205f}b", "a\u{3000}b" }) |id|
+        try t.expect(!config.models.validId(id));
+    try t.expect(config.models.validId("vendor/模型"));
+    try env.put("HANU_AA_API_KEY_ENV", "1BAD");
+    try env.put("HANU_CONTEXT_BUDGET", "bad");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"context_budget\":\"bad\",\"model\":\"m\",\"skills_dirs\":[\"test\"]}" });
+    try t.expectEqualStrings("test", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .skills)).settings.skills_dirs[0]);
+    try t.expectEqualStrings("m", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .probe)).settings.model);
 }

@@ -1207,9 +1207,16 @@ fn identity(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8) !vo
     const pct = if (file) null else b.inputPercent();
     const percent = if (pct) |p| try a.print("~{d}%  ", .{p}) else "";
     const core_cols = theme.width(core);
-    const name = identityName(s.role, w.width -| core_cols -| 2);
-    const small = w.width < theme.width(name) + 2 + core_cols;
-    const left = if (small) pal.write(w, y, 0, "◆", .{ .fg = pal.accent }) + @as(u16, @intFromBool(w.width > core_cols + 1)) else pal.write(w, y, 0, name, .{ .fg = pal.accent, .bold = true }) + 2;
+    if (w.width <= core_cols) {
+        // Never leave a partial number. Agent always keeps its leading diamond.
+        if (s.role == .advisor and w.width == core_cols) {
+            _ = pal.write(w, y, 0, core, .{ .fg = if (hot or b.softExceeded()) pal.warning else pal.subtle });
+        } else _ = pal.write(w, y, 0, "◆", .{ .fg = pal.accent });
+        return;
+    }
+    const room = w.width - core_cols;
+    const name = identityName(s.role, room -| 2);
+    const left = @min(room, pal.write(w, y, 0, name, .{ .fg = pal.accent, .bold = true }) + 2);
     const avail = w.width -| left;
     const show_pct = pct != null and avail >= core_cols + theme.width(percent);
     const bar: u16 = if (show_pct and w.width >= 60 and avail >= core_cols + theme.width(percent) + 9) 9 else 0;
@@ -1245,11 +1252,12 @@ fn identity(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8) !vo
     _ = pal.write(w, y, x, core, .{ .fg = fg });
 }
 fn identityName(role: m.Role, width: u16) []const u8 {
-    if (role == .agent) return "◆ Hanu";
-    return if (width >= theme.width("◆ Hanu Advisor")) "◆ Hanu Advisor" else "◆ Adv";
+    const full: []const u8 = if (role == .agent) "◆ Hanu" else "◆ Hanu Advisor";
+    if (theme.width(full) <= width) return full;
+    return if (role == .advisor and theme.width("◆ Adv") <= width) "◆ Adv" else "◆";
 }
 fn welcome(s: *View, a: A, pal: *const theme.Palette, w: v.Window, cwd: []const u8, model: []const u8) !void {
-    _ = pal.write(w, 0, 0, if (w.width < 3) "◆" else identityName(s.role, w.width), .{ .fg = pal.accent, .bold = true });
+    _ = pal.write(w, 0, 0, identityName(s.role, w.width), .{ .fg = pal.accent, .bold = true });
     _ = pal.write(w, 1, 0, try a.print("{s} · {s}", .{ model, cwd }), .{ .fg = pal.subtle });
     _ = pal.write(w, 3, 0, "Ask a question.", .{ .fg = pal.text });
     _ = pal.write(w, 4, 0, "Enter send · Alt+Enter newline · /help · Tab complete · ^O bash · ^P logs", .{ .fg = pal.muted });
@@ -2541,11 +2549,12 @@ test "Advisor branding preserves the budget on narrow screens" {
     var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "fixture", .effort = "low", .role = .advisor };
     var editor: Editor = .{};
     ui.budget = .{ .last_in = 42, .capacity = 200 };
-    for ([_]u16{ 108, 16, 9 }) |width| {
+    for ([_]u16{ 108, 16, 9, 6, 5, 4, 3 }) |width| {
         const w = try testWindow(a, width, 13);
         try ui.render(a, w, &editor);
         const footer = try rowText(a, w, 12);
-        try t.expect(mem.find(u8, footer, "42/200") != null);
+        if (width >= 6) try t.expect(mem.find(u8, footer, "42/200") != null) else try t.expectEqualStrings("◆", footer);
+        if (width <= 6) try t.expectEqualStrings(if (width < 5) "◆" else "◆ Adv", try rowText(a, w, 1));
         if (width == 108) {
             try t.expectEqualStrings("◆ Hanu Advisor", try rowText(a, w, 1));
             try t.expect(mem.startsWith(u8, footer, "◆ Hanu Advisor"));

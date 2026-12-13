@@ -68,7 +68,9 @@ pub fn main(init: std.process.Init) !u8 {
     const cfg = try config.resolve(arena, init.io, .cwd(), init.environ_map, parsed.flags, switch (command) {
         .run => .run,
         .models => .models,
-        else => .diagnostic,
+        .skills => .skills,
+        .probe => .probe,
+        else => unreachable,
     });
     switch (command) {
         .log, .usage, .help => unreachable,
@@ -79,16 +81,10 @@ pub fn main(init: std.process.Init) !u8 {
         },
         .run => {
             const interactive = tty and !parsed.print_once and !json;
-            const root_path = cfg.session_root orelse return error.MissingDataHome;
-            const root = if (session != null) try std.Io.Dir.openDirAbsolute(init.io, root_path, .{}) else try std.Io.Dir.cwd().createDirPathOpen(init.io, root_path, .{ .permissions = .fromMode(0o700) });
-            defer root.close(init.io);
-            const identity: runtime.Identity = if (session) |sid| blk: {
-                const d = try root.openDir(init.io, sid, .{ .follow_symlinks = false });
-                defer d.close(init.io);
-                const disk = try runtime.inspectIdentity(init.gpa, init.io, d);
-                if (parsed.role) |role| if (role != disk.role) return error.RoleMismatch;
-                break :blk disk;
-            } else .{ .role = parsed.role orelse .agent };
+            const resumed = if (session) |sid| try std.Io.Dir.openDirAbsolute(init.io, try std.Io.Dir.path.join(arena, &.{ cfg.session_root orelse return error.MissingDataHome, sid }), .{ .follow_symlinks = false }) else null;
+            defer if (resumed) |d| d.close(init.io);
+            const identity: runtime.Identity = if (resumed) |d| try runtime.inspectIdentity(init.gpa, init.io, d) else .{ .role = parsed.role orelse .agent };
+            if (parsed.role) |role| if (role != identity.role) return error.RoleMismatch;
             const advisor: config.advisor.Override = if (identity.role == .advisor) try config.advisor.load(arena, init.io, cfg.home) else .{};
             const key = if (interactive or prompt != null) init.environ_map.get(cfg.settings.api_key_env) orelse "" else "";
             if (!interactive and prompt != null and key.len == 0 and try runtime.control(prompt.?) == null) {
@@ -108,23 +104,27 @@ pub fn main(init: std.process.Init) !u8 {
             while (it.next()) |entry| if (std.mem.startsWith(u8, entry.key_ptr.*, "HANU_TASK_")) {
                 _ = base.swapRemove(entry.key_ptr.*);
             };
+            const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
+            if (entry.api == null or entry.api == .unknown) std.log.warn("API unconfirmed; assuming Responses", .{});
+            const root = if (session == null) try std.Io.Dir.cwd().createDirPathOpen(init.io, cfg.session_root orelse return error.MissingDataHome, .{ .permissions = .fromMode(0o700) }) else null;
+            defer if (root) |d| d.close(init.io);
             var random: [16]u8 = undefined;
             var hex: [32]u8 = undefined;
             const id = session orelse new: {
                 try init.io.randomSecure(&random);
                 hex = std.fmt.bytesToHex(random, .lower);
-                try root.createDir(init.io, &hex, .fromMode(0o700));
+                try root.?.createDir(init.io, &hex, .fromMode(0o700));
                 break :new &hex;
             };
-            const dir = try root.openDir(init.io, id, .{ .follow_symlinks = false });
-            defer dir.close(init.io);
+            const dir = resumed orelse try root.?.openDir(init.io, id, .{ .follow_symlinks = false });
+            defer if (resumed == null) dir.close(init.io);
             const opts: runtime.Options = .{ .link = .{ .url = cfg.urls.http, .key = key, .headers = cfg.settings.extra_headers, .mode = cfg.settings.transport, .policy = cfg.settings.retry, .soft_s = cfg.settings.ws_soft_ttl_s, .idle_s = cfg.settings.ws_idle_ttl_s }, .model = cfg.settings.model, .context_window = cfg.settings.context_window, .context_budget = cfg.settings.context_budget, .session_id = id, .reasoning_effort = cfg.settings.reasoning_effort, .store = cfg.settings.store, .skills = lines, .identity = identity, .legacy_hash = legacy, .private_env = &private, .advisor_text = advisor.text, .replace_advisor = advisor.replace };
             const cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
             if (has_tui and interactive) {
                 @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{ .theme = cfg.settings.theme, .config_dir = cfg.config_dir, .home = cfg.home }, out) catch |err| {
                     // Theme loading precedes session initialization. Only rmdir
                     // our own still-empty directory, never a --resume target.
-                    if (err == error.InvalidTheme and session == null) root.deleteDir(init.io, id) catch {};
+                    if (err == error.InvalidTheme and session == null) root.?.deleteDir(init.io, id) catch {};
                     return err;
                 };
             } else headless.run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, json, out) catch |err| switch (err) {

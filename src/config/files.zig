@@ -4,10 +4,13 @@ const Io = std.Io;
 const posix = std.posix;
 pub const private = Io.File.Permissions.fromMode(0o600);
 
-pub fn directory(io: Io, base: Io.Dir, path: []const u8, create: bool) !Io.Dir {
-    var dir = try base.openDir(io, if (Io.Dir.path.isAbsolute(path)) "/" else ".", .{ .iterate = true });
+/// The caller supplies the trusted root (including OS aliases). Only descendants
+/// owned by Hanu are walked one component at a time with NOFOLLOW.
+pub const Path = struct { root: []const u8 = ".", relative: []const u8 };
+pub fn directory(io: Io, base: Io.Dir, path: Path, create: bool) !Io.Dir {
+    var dir = try base.openDir(io, path.root, .{ .iterate = true });
     errdefer dir.close(io);
-    var it = std.mem.tokenizeScalar(u8, path, '/');
+    var it = std.mem.tokenizeScalar(u8, path.relative, '/');
     while (it.next()) |part| {
         if (std.mem.eql(u8, part, "..")) return error.UnsafePath;
         if (std.mem.eql(u8, part, ".")) continue;
@@ -15,6 +18,7 @@ pub fn directory(io: Io, base: Io.Dir, path: []const u8, create: bool) !Io.Dir {
         const next = try dir.openDir(io, part, .{ .iterate = true, .follow_symlinks = false });
         dir.close(io);
         dir = next;
+        if (it.peek() != null) try checkDir(io, dir, .user);
     }
     return dir;
 }
@@ -35,8 +39,8 @@ pub fn checkDir(io: Io, dir: Io.Dir, access: Access) !void {
     if ((access != .project and !owned(dir.handle)) or mode & 0o022 != 0 or (access == .cache and mode & 0o777 != 0o700)) return error.UnsafeDirectory;
 }
 
-pub fn regular(io: Io, dir: Io.Dir, path: []const u8, access: Access) !Io.File {
-    const fd = try posix.openat(dir.handle, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0);
+pub fn regular(io: Io, dir: Io.Dir, path: []const u8, access: Access, mode_flag: posix.ACCMODE) !Io.File {
+    const fd = try posix.openat(dir.handle, path, .{ .ACCMODE = mode_flag, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0);
     const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     errdefer file.close(io);
     const st = try file.stat(io);
@@ -46,7 +50,7 @@ pub fn regular(io: Io, dir: Io.Dir, path: []const u8, access: Access) !Io.File {
 }
 
 pub fn read(a: std.mem.Allocator, io: Io, dir: Io.Dir, path: []const u8, access: Access, limit: usize) ![]const u8 {
-    const file = try regular(io, dir, path, access);
+    const file = try regular(io, dir, path, access, .RDONLY);
     defer file.close(io);
     const st = try file.stat(io);
     if (st.size > limit) return error.FileTooLarge;

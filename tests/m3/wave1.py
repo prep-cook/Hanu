@@ -1,0 +1,160 @@
+"""Real CLI, frozen pre-role session, PTY and both Responses wires. M3 only."""
+import hashlib, json, os, pathlib, subprocess, sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from fixture import Lab, P, Terminal, answer, complete, exe, locate, project, setup, users
+
+
+# Generated once by adf1ce439c472ed61bc0d78a68f6b54500f5a84f Store + snapshot.
+# The final complete batch has no corresponding meta publication, then a torn line.
+FROZEN = {
+    'blobs/f738a4fada216fae8c20b2b949adc362fc1527edf16e6ef96bc0edd0c61cb0fe': (
+        b'{"kind":"note","text":"frozen edit"}\n'
+    ),
+    'meta.json': (
+        b'{"head":6,"branch":"fork","branches":[{"name":"main","head":3},{"name":"fork","head":6}],"epoch":4,"context_hash":{"digest":[235,239,147,166,140,197,59,32,67,136,207,117,184,29,75,98,179,181,50,72,13,51,233,245,54,114,76,85,181,176,221,238]},"intents":[],"intent_details":[],"record_tip":6,"unpublished":[],"status":"idle","turn_count":2,"usage":{"context":0,"capacity":0,"input":0,"cached":0,"output":0,"cost_microusd":0,"turn":2,"elapsed_s":0},"context_edits":1,"cwd":"/tmp/project"}'
+    ),
+    'session.jsonl': (
+        b'{"hash":"8759a588d4ac8cf486ed5acf5f4b16c0b49cbe8b8b8878021f842e36ba7c6911","nodes":[{"id":"root","parent_id":null,"kind":{"session_init":{"initial_shell":{"cwd":"/tmp/project","env_delta":[]},"base_env_hash":{"digest":[191,233,119,123,102,169,118,98,0,234,87,214,167,75,229,80,114,169,117,131,106,87,142,149,249,131,33,162,143,208,156,109]},"model":"legacy","prompt_hash":{"digest":[135,117,155,33,197,94,251,231,136,23,89,190,36,91,199,56,173,135,25,61,223,235,17,16,136,203,63,253,27,149,49,202]}}},"ts_ms":0}]}\n'
+        b'{"hash":"0acad25c91cc7f0fe036b6cd5266b9bda419928a1651e205ec4b9dbcb22c6a92","nodes":[{"id":1,"parent_id":"root","kind":{"user_message":{"text":"old question","source":"prompt"}},"ts_ms":1},{"id":2,"parent_id":1,"kind":{"model_turn":{"assistant_text":"","reasoning_summary":"","tool_calls":[{"call_id":"check","name":"bash","args":{"command":"true","timeout_s":120,"cwd":null}}],"opaque_blobs":[],"usage":{"context":0,"capacity":0,"input":0,"cached":0,"output":0,"cost_microusd":0,"turn":0,"elapsed_s":0},"status":"completed"}},"ts_ms":1},{"id":3,"parent_id":2,"kind":{"tool_exec":{"call_id":"check","command":"","effective_cwd":"","exit_code":0,"timed_out":false,"cancelled":false,"head_tail_output":"ok\\n[meter last_in=0/? last_cached=0* file=0/8388608 total=0/0/0 cost=? turn=1 elapsed=0s result=exit:0]","total_bytes":0,"spill_path":null,"log_incomplete":false,"duration_ms":0,"next_shell":null}},"ts_ms":1}]}\n'
+        b'{"hash":"90d7d9b58ccf9269a12e087327808cff5ef5d8c7b1be7282dda194c3961ee7b1","nodes":[{"id":4,"parent_id":3,"kind":{"context_edit":{"prev_hash":{"digest":[15,225,169,194,240,45,166,190,42,45,101,102,23,71,10,36,149,82,64,131,202,230,225,121,179,19,110,76,95,51,108,63]},"snapshot_blob":{"digest":[247,56,164,250,218,33,111,174,140,32,178,185,73,173,195,98,252,21,39,237,241,110,110,249,107,192,237,208,198,28,176,254]}}},"ts_ms":2},{"id":5,"parent_id":4,"kind":{"user_message":{"text":"second","source":"prompt"}},"ts_ms":2},{"id":6,"parent_id":5,"kind":{"model_turn":{"assistant_text":"done","reasoning_summary":"","tool_calls":[],"opaque_blobs":[],"usage":{"context":0,"capacity":0,"input":0,"cached":0,"output":0,"cost_microusd":0,"turn":0,"elapsed_s":0},"status":"completed"}},"ts_ms":2}]}\n'
+        b'{"hash":"794e001a2ff18796b3b949fdb4b94ed0f5d82d0188bcea811f9f16222a8b8bb4","nodes":[{"id":7,"parent_id":6,"kind":{"user_message":{"text":"unpublished","source":"prompt"}},"ts_ms":3},{"id":8,"parent_id":7,"kind":{"model_turn":{"assistant_text":"hidden","reasoning_summary":"","tool_calls":[],"opaque_blobs":[],"usage":{"context":0,"capacity":0,"input":0,"cached":0,"output":0,"cost_microusd":0,"turn":0,"elapsed_s":0},"status":"completed"}},"ts_ms":3}]}\n'
+        b'{"torn'
+    ),
+    'working/context.jsonl': (
+        b'{"kind":"note","text":"frozen edit"}\n'
+        b'{"kind":"user","text":"second"}\n'
+        b'{"kind":"assistant","text":"done"}\n'
+    ),
+}
+
+
+def invoke(env, *args, code=0, error=''):
+    r = subprocess.run([exe, *args], env=env, cwd=project, stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=12)
+    assert r.returncode == code and error in r.stderr, (args, r.returncode, r.stderr[-800:])
+    return r
+
+
+def skip():
+    for env in ({}, {'XDG_DATA_HOME': '/sys'}, {'XDG_DATA_HOME': '/tmp/data'}):
+        for role in ('agent', 'advisor'):
+            r = invoke(env, role, '-p', 'x', '--json-events', code=77)
+            assert 'skip' in json.loads(r.stdout)
+            assert not (P('/tmp/data') / 'hanu').exists()
+    print('PASS SKIP/77 before data root', flush=True)
+
+
+def diagnostics():
+    env = dict(HANU_AA_API_KEY_ENV='1BAD', HANU_CONTEXT_BUDGET='bad')
+    invoke(env, 'skills')
+    assert 'SKIP' in invoke(env, 'probe', code=77).stdout
+    for option in ('--api-key-env', '--base-url'):
+        r = invoke({}, 'models', '--offline', option, 'A', option, 'B', code=1, error='DuplicateOption')
+        assert not r.stdout
+    catalog = project / '.hanu/models.json'
+    catalog.write_text(json.dumps({'version': 1, 'models': {'test': {'efforts': ['low', 'max']}}}))
+    try:
+        r = invoke({}, 'agent', '--model', 'test', '-p', 'x', '--json-events', code=1, error='EffortRequired')
+        assert not r.stdout and 'low' in r.stderr and 'max' in r.stderr
+    finally:
+        catalog.unlink()
+    print('PASS diagnostic scopes, duplicates and effort choices on stderr', flush=True)
+
+
+def frozen():
+    sid = 'frozen'
+    sd = P('/tmp/data/hanu/sessions') / hashlib.sha256(bytes(project)).hexdigest() / sid
+    for name, content in FROZEN.items():
+        path = sd / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    env = dict(HOME='/tmp/home', XDG_DATA_HOME='/tmp/data', ARTIFICIAL_ANALYSIS_API_KEY='fixture-only-aa',
+               WIRE_NAME='fixture-only', HANU_API_KEY_ENV='WIRE_NAME')
+    resume = ('--resume', sid, '--json-events')
+
+    def image():
+        return {p.relative_to(sd): (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                for p in sd.rglob('*')}
+
+    before = image()
+    log = [json.loads(line) for line in invoke(env, 'log', sid).stdout.splitlines()]
+    assert image() == before
+    assert [next(iter(n['kind'])) for n in log] == ['session_init', 'user_message', 'model_turn',
+                                                    'tool_exec', 'context_edit', 'user_message', 'model_turn']
+    invoke(env, 'advisor', *resume, code=1, error='RoleMismatch')
+    assert image() == before
+    invoke(dict(env, ARTIFICIAL_ANALYSIS_API_KEY='changed'), *resume, code=1, error='BaseEnvironmentMismatch')
+    assert image() == before
+    journal = sd / 'session.jsonl'
+    original = FROZEN['session.jsonl']
+    journal.write_bytes(original.replace(b'8759a588', b'9759a588', 1))
+    damaged = image()
+    invoke(env, *resume, code=1, error='RecordHashMismatch')
+    assert image() == damaged
+    journal.write_bytes(original)
+    restored = invoke(env, *resume, error='API unconfirmed')
+    report = [json.loads(line) for line in restored.stdout.splitlines()][0]
+    assert report['role'] == 'agent' and report['branch'] == 'fork' and report['head'] == 6
+    assert report['restored_edits'][0]['node'] == 4 and not report['auto_rerun']
+    assert journal.read_bytes() == original.removesuffix(b'{"torn')
+    meta = json.loads((sd / 'meta.json').read_bytes())
+    assert meta['env_hash_version'] == 1 and meta['unpublished'] == [8] and meta['record_tip'] == 8
+    assert meta['branches'] == json.loads(FROZEN['meta.json'])['branches']
+    for name in FROZEN.keys() - {'session.jsonl', 'meta.json'}:
+        assert (sd / name).read_bytes() == FROZEN[name]
+    assert [json.loads(line) for line in invoke(env, 'log', sid).stdout.splitlines()] == log
+    print('PASS frozen v1 CLI: log, mismatch, digest, edit, branch, unpublished and torn tail', flush=True)
+
+
+def roles(mode):
+    prompt = P('/tmp/home/.config/hanu/advisor.md')
+    prompt.parent.mkdir(parents=True, exist_ok=True)
+    prompt.write_text('EXTRA')
+    with Lab('roles-' + mode, lambda b, i, c: ([complete('r' + str(i), answer('ok'))], False), mode=mode) as lab:
+        def run(role, *args):
+            first = lab.cli(*args, '--json-events')[0]
+            assert first['role'] == role and first['unknown_effects'] == [] and first['auto_rerun'] is False
+            return first['session']
+
+        def wire(sid, msg):
+            conn, body = lab.wires[-1]
+            assert (conn > 0) == (mode == 'ws') and users(body) == [msg], body
+            instructions = body['instructions']
+            root = lab.cli('log', sid)[0]['kind']['session_init']
+            assert bytes(root['prompt_hash']['digest']) == hashlib.sha256(instructions.encode()).digest()
+            return instructions
+
+        with Terminal('empty-' + mode, ['agent']):
+            assert not lab.wires
+        assert not lab.wires and lab.gets == lab.posts == 0
+        sid = run('agent', 'agent', '-p', 'x')
+        agent = wire(sid, 'x')
+        assert 'EXTRA' not in agent and 'Hanu Advisor' not in agent
+        os.environ['ARTIFICIAL_ANALYSIS_API_KEY'] = 'fixture-only-aa'
+        sid = run('advisor', 'advisor', '-p', 'first')
+        instructions = wire(sid, 'first')
+        assert 'You are Hanu Advisor.' in instructions and 'EXTRA\nHost: background tasks disabled.' in instructions
+        del os.environ['ARTIFICIAL_ANALYSIS_API_KEY']
+        assert run('advisor', '--resume', sid) == sid
+        for control in ('/branch other', '/clear'):
+            assert run('advisor', '--resume', sid, '-p', control) == sid
+        assert len(lab.wires) == 2
+        assert run('advisor', '--resume', sid, '-p', 'again') == sid
+        assert wire(sid, 'again') == instructions
+        prompt.write_text('<!-- hanu:replace -->\nCUSTOM')
+        new = run('advisor', 'advisor', '-p', 'new')
+        replacement = wire(new, 'new')
+        assert 'You are Hanu Advisor.' not in replacement and 'CUSTOM\nHost: background tasks disabled.' in replacement
+        assert run('advisor', '--resume', sid, '-p', 'updated') == sid
+        assert lab.wires[-1][1]['instructions'] == replacement and len(lab.wires) == 5
+        assert bytes(lab.cli('log', sid)[0]['kind']['session_init']['prompt_hash']['digest']) == hashlib.sha256(instructions.encode()).digest()
+        assert json.loads((locate(sid) / 'meta.json').read_bytes())['env_hash_version'] == 2
+    print('PASS', mode, 'PTY, role, instructions, prompt hashes and v2 resume', flush=True)
+
+
+setup()
+skip()
+diagnostics()
+frozen()
+for transport in ('sse', 'ws'):
+    roles(transport)

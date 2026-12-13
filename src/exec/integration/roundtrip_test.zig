@@ -40,7 +40,7 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
         try t.expect(commit.diagnostic == null and s.tree().nodes[1].kind == .context_edit);
     }
     {
-        var s = try Store.recover(t.allocator, t.io, root, base_hash, null);
+        var s = try Store.recover(t.allocator, t.io, root, base_hash, .{});
         defer s.close();
         const pre = try s.snapshot(a);
         try t.expect(std.mem.endsWith(u8, pre.shell.cwd, "/sub"));
@@ -74,7 +74,7 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
         try t.expect(std.mem.find(u8, closed.bytes, path) != null);
         try t.expectEqualStrings(closed.bytes, try s.working.readFileAlloc(t.io, "context.jsonl", a, .unlimited));
     }
-    var resumed = try Store.recover(t.allocator, t.io, root, base_hash, null);
+    var resumed = try Store.recover(t.allocator, t.io, root, base_hash, .{});
     defer resumed.close();
     try t.expectEqual(@as(usize, 0), resumed.meta.intents.len);
     const g = try resumed.begin(a);

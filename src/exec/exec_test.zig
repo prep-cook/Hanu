@@ -107,25 +107,28 @@ test "capture grammar and bounded base-relative delta" {
     const a = ar.allocator();
     var b = std.process.Environ.Map.init(a);
     try b.put("DROP", "old");
-    const s = try bash.snapshot.parse(a, &b, "/dir\n\n\x00X=one\n=two\x00EMPTY=\x00SHLVL=8\x00HC_X=new\x00" ++ bash.snapshot.marker);
+    const s = try bash.snapshot.parse(a, &b, &.{}, "/dir\n\n\x00X=one\n=two\x00EMPTY=\x00SHLVL=8\x00HC_X=new\x00" ++ bash.snapshot.marker);
     try t.expectEqualStrings("/dir\n", s.cwd);
     try t.expectEqual(@as(usize, 3), s.env_delta.len);
     try t.expect(s.env_delta[0].value == null);
     try t.expectEqualStrings("", s.env_delta[1].value.?);
     try t.expectEqualStrings("one\n=two", s.env_delta[2].value.?);
-    try t.expectError(error.InvalidCapture, bash.snapshot.parse(a, &b, "/\n\x00" ++ bash.snapshot.marker));
-    try t.expectError(error.IncompleteCapture, bash.snapshot.parse(a, &b, "/\n\x00X=a\x00"));
-    try t.expectError(error.InvalidCapture, bash.snapshot.parse(a, &b, "/\n\x00X=a\x00X=b\x00" ++ bash.snapshot.marker));
+    try t.expectError(error.InvalidCapture, bash.snapshot.parse(a, &b, &.{}, "/\n\x00" ++ bash.snapshot.marker));
+    try t.expectError(error.IncompleteCapture, bash.snapshot.parse(a, &b, &.{}, "/\n\x00X=a\x00"));
+    try t.expectError(error.InvalidCapture, bash.snapshot.parse(a, &b, &.{}, "/\n\x00X=a\x00X=b\x00" ++ bash.snapshot.marker));
     var large: std.ArrayList(u8) = .empty;
     try large.appendSlice(a, "/\n\x00");
     for (0..513) |i| try large.print(a, "K{d}=v\x00", .{i});
     try large.appendSlice(a, bash.snapshot.marker);
-    try t.expectError(error.DeltaTooLarge, bash.snapshot.parse(a, &b, large.items));
+    try t.expectError(error.DeltaTooLarge, bash.snapshot.parse(a, &b, &.{}, large.items));
+    const filtered = try bash.snapshot.parse(a, &b, &.{ "DROP", "K512" }, large.items);
+    try t.expectEqual(512, filtered.env_delta.len);
+    for (filtered.env_delta) |e| try t.expect(e.value != null and !mem.eql(u8, e.key, "K512"));
     large.clearRetainingCapacity();
     try large.appendSlice(a, "/\n\x00X=");
     try large.appendNTimes(a, 'x', 65536);
     try large.appendSlice(a, "\x00" ++ bash.snapshot.marker);
-    try t.expectError(error.DeltaTooLarge, bash.snapshot.parse(a, &b, large.items));
+    try t.expectError(error.DeltaTooLarge, bash.snapshot.parse(a, &b, &.{}, large.items));
 }
 test "fuzz NUL environment capture" {
     try t.fuzz({}, envFuzz, .{});
@@ -138,7 +141,7 @@ fn envFuzz(_: void, s: *t.Smith) !void {
     const n = s.valueRangeAtMost(u16, 0, 256);
     var buf: [256]u8 = undefined;
     s.bytes(buf[0..n]);
-    _ = bash.snapshot.parse(a, &b, buf[0..n]) catch |err| switch (err) {
+    _ = bash.snapshot.parse(a, &b, &.{}, buf[0..n]) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => null,
     };
@@ -146,7 +149,7 @@ fn envFuzz(_: void, s: *t.Smith) !void {
         ch.* = '=';
     };
     const framed = try mem.concat(a, u8, &.{ "/w\n\x00K=", buf[0..n], "\x00" ++ bash.snapshot.marker });
-    const got = try bash.snapshot.parse(a, &b, framed);
+    const got = try bash.snapshot.parse(a, &b, &.{}, framed);
     try t.expectEqualStrings(buf[0..n], got.env_delta[0].value.?);
 }
 

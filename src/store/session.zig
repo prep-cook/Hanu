@@ -109,26 +109,37 @@ pub fn create(a: A, io: Io, dir: Io.Dir, init: m.SessionInit, role: m.Role) !Ses
     _ = try s.publish(ar.allocator(), &.{.{ .id = .root, .parent_id = null, .kind = .{ .session_init = init } }});
     return s;
 }
+// The default enum/int decoders also accept ordinals and quoted numbers.
+// Check the two identity tokens before allowing those conversions in legacy fields.
+fn readMeta(a: A, io: Io, dir: Io.Dir) !Meta {
+    const file = try fs.bounded(a, io, dir, "meta.json", c.max_bytes);
+    if (file.oversize) return error.InvalidMeta;
+    const Wire = struct {
+        role: std.json.Value = .null,
+        env_hash_version: std.json.Value = .{ .number_string = "1" },
+    };
+    const wire = try std.json.parseFromSliceLeaky(Wire, a, file.bytes, .{ .ignore_unknown_fields = true, .parse_numbers = false });
+    if (wire.role != .null and (wire.role != .string or std.meta.stringToEnum(m.Role, wire.role.string) == null)) return error.InvalidMeta;
+    const version = wire.env_hash_version;
+    if (version != .number_string or !(mem.eql(u8, version.number_string, "1") or mem.eql(u8, version.number_string, "2"))) return error.InvalidMeta;
+    const meta = try std.json.parseFromSliceLeaky(Meta, a, file.bytes, .{});
+    _ = try meta.identity();
+    return meta;
+}
 /// Read-only preflight for selecting prompt and fingerprint. Rechecked under the journal lock.
 pub fn inspectIdentity(a: A, io: Io, dir: Io.Dir) !Identity {
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
-    const file = try fs.bounded(ar.allocator(), io, dir, "meta.json", c.max_bytes);
-    if (file.oversize) return error.InvalidMeta;
-    const meta = try std.json.parseFromSliceLeaky(Meta, ar.allocator(), file.bytes, .{});
-    return meta.identity();
+    return (try readMeta(ar.allocator(), io, dir)).identity();
 }
-pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash, expected: ?Identity) !Session {
+pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash, expected: Identity) !Session {
     var s = try handles(a, io, dir, .recover);
     errdefer s.close();
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
     const tmp = ar.allocator();
-    const meta_file = try fs.bounded(tmp, io, s.dir, "meta.json", c.max_bytes);
-    if (meta_file.oversize) return error.InvalidMeta;
-    const meta = try std.json.parseFromSliceLeaky(Meta, s.meta_mem.allocator(), meta_file.bytes, .{ .allocate = .alloc_always });
-    const actual = try meta.identity();
-    if (expected) |identity| if (!std.meta.eql(identity, actual)) return error.RoleMismatch;
+    const meta = try readMeta(s.meta_mem.allocator(), io, s.dir);
+    if (!std.meta.eql(expected, try meta.identity())) return error.RoleMismatch;
     const scan = try s.scanJournal(a, null);
     if (s.nodes.items.len == 0 or !s.nodes.items[0].kind.session_init.base_env_hash.eql(base_env_hash)) return error.BaseEnvironmentMismatch;
     s.meta = meta;
@@ -208,9 +219,7 @@ pub fn writeLog(a: A, io: Io, dir: Io.Dir, w: *Io.Writer) !void {
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
     const tmp = ar.allocator();
-    const file = try fs.bounded(tmp, io, s.dir, "meta.json", c.max_bytes);
-    if (file.oversize) return error.InvalidMeta;
-    const meta = try std.json.parseFromSliceLeaky(Meta, tmp, file.bytes, .{});
+    const meta = try readMeta(tmp, io, s.dir);
     s.meta = meta;
     _ = try s.scanJournal(a, meta.head);
     if (!s.boundary(meta.head)) return error.InvalidHead;
