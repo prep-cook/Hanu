@@ -1433,7 +1433,7 @@ fn updateCover(s: *View, first: usize) !void {
 fn transcript(s: *View, a: A, win: v.Window, tick: i64, cwd: []const u8, model: []const u8) !void {
     const pal = s.palette();
     s.page_size = @max(win.height -| 1, 1);
-    var p: Selection.Viewport = .{ .width = win.width, .height = win.height, .total = try s.measure(a, win.width, tick) };
+    var p: Selection.Viewport = .{ .width = win.width, .y = @intCast(win.y_off), .height = win.height, .total = try s.measure(a, win.width, tick) };
     p.reserved = p.overflow(); // freeze the full-width decision across table fallback
     const w = theme.strip(win, 0, p.cols());
     const blocks = s.blocks.items;
@@ -1468,7 +1468,7 @@ fn transcript(s: *View, a: A, win: v.Window, tick: i64, cwd: []const u8, model: 
     p.total = total;
     const first = s.top(total, w.height);
     p.top = first;
-    if ((s.selection.port.cols() != p.cols() or s.selection.port.height != p.height) and (s.selection.range != null or s.selection.press != null)) try s.cancelLayout();
+    if ((s.selection.port.cols() != p.cols() or s.selection.port.y != p.y or s.selection.port.height != p.height) and (s.selection.range != null or s.selection.press != null)) try s.cancelLayout();
     try s.updateCover(first);
     s.selection.place(p);
     var group_start: usize = 0;
@@ -1491,7 +1491,6 @@ fn transcript(s: *View, a: A, win: v.Window, tick: i64, cwd: []const u8, model: 
         }
         for (start..stop) |j| try s.blockRow(a, pal, w, @intCast(index + j - first), b, j, tick, layouts);
     }
-    pal.selection(win, &s.selection, s);
 }
 fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
     const pal = s.palette();
@@ -1614,8 +1613,11 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
         s.selection = .{};
         s.hidden_rows = 0;
     } else {
-        const height = if (status_y >= 2) status_y - 1 else status_y;
-        try s.transcript(a, win.child(.{ .height = height }), tick, cwd, model);
+        // Keep card backgrounds out of terminal padding that extends row zero.
+        const top_pad: u16 = @intFromBool(status_y >= 3);
+        const height = @max(1, status_y - 1 - top_pad);
+        try s.transcript(a, win.child(.{ .y_off = top_pad, .height = height }), tick, cwd, model);
+        pal.selection(win, &s.selection, s); // viewport.y is already in screen coordinates
     }
     if (win.height >= 2) try s.statusLine(a, win, status_y, tick);
     if (win.height >= 3) try s.identity(a, win, cwd, model);
@@ -1668,6 +1670,14 @@ fn testWindow(a: A, cols: u16, rows: u16) !v.Window {
     screen.* = try v.Screen.init(a, .{ .rows = rows, .cols = cols, .x_pixel = 0, .y_pixel = 0 });
     return .{ .screen = screen, .width = cols, .height = rows, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
 }
+fn expectBlank(w: v.Window, y: u16) !void {
+    for (0..w.width) |x| {
+        const cell = w.readCell(@intCast(x), y).?;
+        try std.testing.expectEqual(v.Color.default, cell.style.bg);
+        try std.testing.expectEqualStrings(" ", cell.char.grapheme);
+        try std.testing.expectEqualStrings("", cell.link.uri);
+    }
+}
 fn expectRule(w: v.Window, y: u16) !void {
     for (0..w.width) |x| try std.testing.expectEqualStrings("─", w.readCell(@intCast(x), y).?.char.grapheme);
 }
@@ -1692,15 +1702,16 @@ test "user and Bash have independent rails, text and fills; composer can opt int
     }) |pal| {
         ui.active.colors = pal;
         try ui.render(a, w, &editor);
-        try t.expectEqualStrings("┃ request", try rowText(a, w, 0));
-        try t.expectEqual(pal.user_border, w.readCell(0, 0).?.style.fg);
-        try t.expectEqual(pal.user_fg, w.readCell(2, 0).?.style.fg);
-        try t.expectEqualStrings("o", w.readCell(4, 3).?.char.grapheme);
-        try t.expectEqual(pal.text, w.readCell(4, 3).?.style.fg);
+        try expectBlank(w, 0);
+        try t.expectEqualStrings("┃ request", try rowText(a, w, 1));
+        try t.expectEqual(pal.user_border, w.readCell(0, 1).?.style.fg);
+        try t.expectEqual(pal.user_fg, w.readCell(2, 1).?.style.fg);
+        try t.expectEqualStrings("o", w.readCell(4, 4).?.char.grapheme);
+        try t.expectEqual(pal.text, w.readCell(4, 4).?.style.fg);
         for (0..w.width) |i| {
             const x: u16 = @intCast(i);
-            try t.expectEqual(pal.user_bg, w.readCell(x, 0).?.style.bg);
-            try t.expectEqual(v.Color.default, w.readCell(x, 3).?.style.bg);
+            try t.expectEqual(pal.user_bg, w.readCell(x, 1).?.style.bg);
+            try t.expectEqual(v.Color.default, w.readCell(x, 4).?.style.bg);
             for ([_]u16{ 12, 13 }) |y| try t.expectEqual(pal.composer_bg, w.readCell(x, y).?.style.bg);
         }
         try t.expectEqual(pal.text, w.readCell(2, 12).?.style.fg);
@@ -1734,28 +1745,28 @@ test "scroll hint counts visual rows and clears unread output on fit, End and re
     const a = ar.allocator();
     var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     const tall = try testWindow(a, 48, 18);
-    const w = tall.child(.{ .height = 10 }); // four transcript rows
+    const w = tall.child(.{ .height = 11 }); // four transcript rows
     try ui.update(.{ .text = "a\nb\nc\nd\ne\nf\ng\nabcdefghijklmnopqrstuvwxyz" });
     ui.scroll(-3);
     try ui.render(a, w, &.{});
     try ui.update(.{ .budget = .{} });
     try ui.render(a, w, &.{});
-    try t.expectEqualStrings("b", try rowText(a, w, 0));
-    try t.expect(mem.endsWith(u8, try rowText(a, w, 5), " ↑ 3L · End ↓"));
+    try t.expectEqualStrings("b", try rowText(a, w, 1));
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 6), " ↑ 3L · End ↓"));
     try ui.update(.{ .text = "!" }); // no extra line
     try ui.render(a, w, &.{});
-    try t.expect(mem.endsWith(u8, try rowText(a, w, 5), " ↓ new output · 3L · End"));
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 6), " ↓ new output · 3L · End"));
     const narrow = theme.strip(w, 0, 14);
     try ui.render(a, narrow, &.{});
-    try t.expectEqualStrings("● idle  new 5L", try rowText(a, narrow, 5));
+    try t.expectEqualStrings("● idle  new 5L", try rowText(a, narrow, 6));
     try ui.render(a, tall, &.{});
     try expectRule(tall, 14);
     try t.expect(ui.anchor != null and !ui.unread);
     try ui.render(a, w, &.{});
-    try t.expect(mem.endsWith(u8, try rowText(a, w, 5), " ↑ 3L · End ↓"));
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 6), " ↑ 3L · End ↓"));
     ui.scroll(3);
     try ui.render(a, w, &.{});
-    try expectRule(w, 6);
+    try expectRule(w, 7);
     for ([_]rt.Report{
         .{ .reasoning = "thinking" },
         .{ .reasoning = "..." },
@@ -1767,10 +1778,10 @@ test "scroll hint counts visual rows and clears unread output on fit, End and re
         ui.end();
         ui.scroll(-1);
         try ui.render(a, w, &.{});
-        try t.expect(mem.endsWith(u8, try rowText(a, w, 5), " ↑ 1L · End ↓"));
+        try t.expect(mem.endsWith(u8, try rowText(a, w, 6), " ↑ 1L · End ↓"));
         try ui.update(report);
         try ui.render(a, w, &.{});
-        try t.expect(mem.find(u8, try rowText(a, w, 5), "new output") != null);
+        try t.expect(mem.find(u8, try rowText(a, w, 6), "new output") != null);
     }
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1780,7 +1791,7 @@ test "scroll hint counts visual rows and clears unread output on fit, End and re
     try ui.restore(&engine);
     try t.expect(ui.anchor == null and !ui.unread and ui.hidden_rows == 0);
     try ui.render(a, w, &.{});
-    try expectRule(w, 6);
+    try expectRule(w, 7);
 }
 
 test "tiny chrome keeps the input and cursor clear of both footers and scroll hints" {
@@ -1804,6 +1815,12 @@ test "tiny chrome keeps the input and cursor clear of both footers and scroll hi
         for ([_]u16{ 4, 1, 2, 3, 5, 6, 7, 8, 9 }) |rows| {
             const w = narrow.child(.{ .height = rows });
             try ui.render(a, w, &editor);
+            if (rows >= 6) {
+                try t.expectEqual(@as(u16, @intFromBool(rows >= 8)), ui.selection.port.y);
+                try t.expectEqual(@max(1, rows -| 7), ui.selection.port.height);
+                if (rows >= 8) try expectBlank(w, 0);
+                if (rows >= 7) try expectBlank(w, rows - 6);
+            }
             if (rows >= 3) try t.expectEqualStrings("◆", w.readCell(0, rows - 1).?.char.grapheme);
             if (rows >= 2) try t.expectEqualStrings("●", w.readCell(0, rows -| 5).?.char.grapheme);
             const y: u16 = if (rows < 4) @min(1, rows - 1) else rows - 3;
@@ -1827,7 +1844,7 @@ test "Bash command anchor survives growing groups, live previews, tables and tem
     const a = ar.allocator();
     var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     const tall = try testWindow(a, 80, 48);
-    const short = tall.child(.{ .height = 9 });
+    const short = tall.child(.{ .height = 10 });
     const narrow = theme.strip(short, 0, 24);
     for ([_][]const u8{ "first", "pin", "second", "third", "fourth" }) |id| {
         try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
@@ -1836,7 +1853,7 @@ test "Bash command anchor survives growing groups, live previews, tables and tem
     ui.toggle(.bash);
     ui.scroll(-1);
     try ui.render(a, short, &.{});
-    const pin = try rowText(a, theme.strip(short, 0, 79), 0);
+    const pin = try rowText(a, theme.strip(short, 0, 79), 1);
     try t.expect(mem.find(u8, pin, "#2 · pin") != null);
     for ([_][]const u8{ "fifth", "sixth", "seventh" }) |id| {
         try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
@@ -1844,10 +1861,10 @@ test "Bash command anchor survives growing groups, live previews, tables and tem
         for ([_][]const u8{ "1", "1\n2\n3", "1\n2\n3\n4\n5\n6" }) |preview| {
             try ui.update(.{ .tool_preview = .{ .id = id, .text = preview, .total = preview.len } });
             try ui.render(a, narrow, &.{});
-            try t.expect(mem.find(u8, try rowText(a, narrow, 0), "#2 · pin") != null);
+            try t.expect(mem.find(u8, try rowText(a, narrow, 1), "#2 · pin") != null);
             try ui.render(a, tall, &.{});
             try ui.render(a, short, &.{});
-            try t.expectEqualStrings(pin, try rowText(a, theme.strip(short, 0, 79), 0));
+            try t.expectEqualStrings(pin, try rowText(a, theme.strip(short, 0, 79), 1));
         }
         try ui.update(.{ .tool_summary = .{ .id = id, .output = "ok", .code = 0, .failed = false, .bytes = 2, .ms = 1 } });
     }
@@ -1855,13 +1872,13 @@ test "Bash command anchor survives growing groups, live previews, tables and tem
     for (0..5) |_| {
         try ui.update(.{ .text = "| **item** | a longer wrapped value |\n" });
         try ui.render(a, narrow, &.{});
-        try t.expect(mem.find(u8, try rowText(a, narrow, 0), "#2 · pin") != null);
+        try t.expect(mem.find(u8, try rowText(a, narrow, 1), "#2 · pin") != null);
         try ui.render(a, short, &.{});
-        try t.expectEqualStrings(pin, try rowText(a, theme.strip(short, 0, 79), 0));
+        try t.expectEqualStrings(pin, try rowText(a, theme.strip(short, 0, 79), 1));
     }
 }
 
-test "transcript starts at the origin and both footer rows reach the viewport edges" {
+test "transcript starts below the transparent top margin and both footer rows reach the viewport edges" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -1887,16 +1904,17 @@ test "transcript starts at the origin and both footer rows reach the viewport ed
         const output = text[0..@max(1, cols -| (4))];
         try ui.update(.{ .tool_summary = .{ .id = "a", .output = output, .code = 0, .failed = false, .bytes = output.len, .ms = 1 } });
         try ui.render(a, w, &.{});
-        try t.expectEqualStrings("┃", w.readCell(0, 0).?.char.grapheme);
-        try t.expectEqual(pal.user_bg, w.readCell(right, 0).?.style.bg);
+        try expectBlank(w, 0);
+        try t.expectEqualStrings("┃", w.readCell(0, 1).?.char.grapheme);
+        try t.expectEqual(pal.user_bg, w.readCell(right, 1).?.style.bg);
         if (cols > 4) {
-            for ([_]u16{ 0, 3, 6 }) |y| try t.expectEqualStrings("x", w.readCell(right, y).?.char.grapheme);
+            for ([_]u16{ 1, 4, 7 }) |y| try t.expectEqualStrings("x", w.readCell(right, y).?.char.grapheme);
         }
-        try t.expectEqualStrings("◆", w.readCell(0, 5).?.char.grapheme);
-        try t.expectEqualStrings("─", w.readCell(right, 7).?.char.grapheme);
-        for ([_]u16{ 9, 10 }) |y| try t.expectEqualStrings("│", w.readCell(0, y).?.char.grapheme);
-        if (cols > 4) try t.expectEqualStrings("x", w.readCell(right, 10).?.char.grapheme);
-        try t.expectEqualStrings("", try rowText(a, w, 11));
+        try t.expectEqualStrings("◆", w.readCell(0, 6).?.char.grapheme);
+        try t.expectEqualStrings("─", w.readCell(right, 8).?.char.grapheme);
+        for ([_]u16{ 10, 11 }) |y| try t.expectEqualStrings("│", w.readCell(0, y).?.char.grapheme);
+        if (cols > 4) try t.expectEqualStrings("x", w.readCell(right, 11).?.char.grapheme);
+        try t.expectEqualStrings("", try rowText(a, w, 12));
         try expectRule(w, 20);
         try expectRule(w, 22);
         try t.expectEqualStrings("●", w.readCell(0, 19).?.char.grapheme);
@@ -1995,7 +2013,7 @@ test "completed siblings collapse to one summary and two amber anchors, live sin
     for (1..41) |cols| {
         const narrow = theme.strip(w, 0, @intCast(cols));
         try ui.render(a, narrow, &.{});
-        try t.expectEqualStrings("│", narrow.readCell(0, 0).?.char.grapheme);
+        try t.expectEqualStrings("│", narrow.readCell(0, 1).?.char.grapheme);
     }
 }
 
@@ -2046,7 +2064,7 @@ test "a command remains anchored when new calls displace the live tail and the g
     defer ar.deinit();
     const a = ar.allocator();
     var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
-    const w = try testWindow(a, 80, 10);
+    const w = try testWindow(a, 80, 11);
     for (0..12) |i| {
         const id = try a.print("call-{d}", .{i});
         try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
@@ -2057,12 +2075,12 @@ test "a command remains anchored when new calls displace the live tail and the g
         if (i >= 5) {
             try ui.render(a, w, &.{});
             try t.expectEqual(2, ui.anchor.?.block);
-            try t.expect(mem.startsWith(u8, try rowText(a, w, 0), "│ #3 · call-2"));
-            if (i > 5) try t.expect(mem.find(u8, try rowText(a, w, 5), "↓ new output") != null);
+            try t.expect(mem.startsWith(u8, try rowText(a, w, 1), "│ #3 · call-2"));
+            if (i > 5) try t.expect(mem.find(u8, try rowText(a, w, 6), "↓ new output") != null);
         }
         try ui.update(.{ .tool_summary = .{ .id = id, .output = "done", .code = 0, .failed = false, .bytes = 4, .ms = 1 } });
         try ui.render(a, w, &.{});
-        if (i >= 5) try t.expect(mem.startsWith(u8, try rowText(a, w, 0), "│ #3 · call-2"));
+        if (i >= 5) try t.expect(mem.startsWith(u8, try rowText(a, w, 1), "│ #3 · call-2"));
     }
     ui.end();
     try ui.render(a, w, &.{});
@@ -2070,12 +2088,14 @@ test "a command remains anchored when new calls displace the live tail and the g
     ui.toggle(.bash);
     try ui.render(a, w, &.{});
     try t.expectEqual(13, ui.selection.port.total);
-    try t.expect(mem.startsWith(u8, try rowText(a, w, 0), "│ ▾ Bash · 12 calls"));
-    try t.expect(mem.find(u8, try rowText(a, w, 3), "#12 · call-11") != null);
+    try expectBlank(w, 0);
+    try t.expect(ui.covered == ui.selection.port.top);
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 1), "│ ▾ Bash · 12 calls"));
+    try t.expect(mem.find(u8, try rowText(a, w, 4), "#12 · call-11") != null);
     ui.home();
     try ui.render(a, w, &.{});
     try t.expectEqual(2, ui.visibleCall().?);
-    try t.expect(mem.find(u8, try rowText(a, w, 1), "1ms · 4 B · 1L") != null);
+    try t.expect(mem.find(u8, try rowText(a, w, 2), "1ms · 4 B · 1L") != null);
     ui.toggle(.bash);
     try ui.render(a, w, &.{});
     try t.expectEqual(1, ui.selection.port.total);
@@ -2147,20 +2167,20 @@ test "switching palettes repaints the canvas and cached Markdown without a resiz
         s.active = try theme.load(a, t.io, null, @tagName(name));
         try s.render(a, win, &.{});
         const pal = s.palette();
-        try t.expectEqualStrings("T", win.readCell(0, 1).?.char.grapheme);
+        try t.expectEqualStrings("T", win.readCell(0, 2).?.char.grapheme);
         for ([_]u16{ 0, 2, 63 }) |x| {
-            const style = win.readCell(x, 1).?.style;
+            const style = win.readCell(x, 2).?.style;
             try t.expectEqual(v.Color.default, style.bg);
             try t.expectEqual(fg, style.fg.rgb);
         }
-        try t.expectEqual(pal.overlay_bg, win.readCell(5, 1).?.style.bg);
-        try t.expectEqual(pal.code, win.readCell(5, 1).?.style.fg);
-        try t.expectEqual(pal.success, win.readCell(2, 3).?.style.fg);
-        try t.expectEqual(pal.@"error", win.readCell(2, 4).?.style.fg);
-        try t.expectEqual(pal.diff_add_bg, win.readCell(2, 3).?.style.bg);
-        try t.expectEqual(pal.diff_del_bg, win.readCell(2, 4).?.style.bg);
-        try t.expectEqual(pal.border, win.readCell(0, 2).?.style.fg);
-        try t.expectEqual(v.Color.default, win.readCell(0, 2).?.style.bg);
+        try t.expectEqual(pal.overlay_bg, win.readCell(5, 2).?.style.bg);
+        try t.expectEqual(pal.code, win.readCell(5, 2).?.style.fg);
+        try t.expectEqual(pal.success, win.readCell(2, 4).?.style.fg);
+        try t.expectEqual(pal.@"error", win.readCell(2, 5).?.style.fg);
+        try t.expectEqual(pal.diff_add_bg, win.readCell(2, 4).?.style.bg);
+        try t.expectEqual(pal.diff_del_bg, win.readCell(2, 5).?.style.bg);
+        try t.expectEqual(pal.border, win.readCell(0, 3).?.style.fg);
+        try t.expectEqual(v.Color.default, win.readCell(0, 3).?.style.bg);
         try t.expectEqual(v.Color.default, win.readCell(0, 0).?.style.bg);
         try t.expectEqual(v.Color.default, win.readCell(0, 12).?.style.bg);
         try t.expectEqual(v.Color.default, win.readCell(0, 14).?.style.bg);
@@ -2171,9 +2191,9 @@ test "switching palettes repaints the canvas and cached Markdown without a resiz
         \\{"base":"mist","colors":{"code":"#112233","overlay_bg":"","error":"#654321"}}
     );
     try s.render(a, win, &.{});
-    try t.expectEqual(RGB{ 0x11, 0x22, 0x33 }, win.readCell(5, 1).?.style.fg.rgb);
-    try t.expectEqual(v.Color.default, win.readCell(5, 1).?.style.bg);
-    try t.expectEqual(RGB{ 0x65, 0x43, 0x21 }, win.readCell(2, 4).?.style.fg.rgb);
+    try t.expectEqual(RGB{ 0x11, 0x22, 0x33 }, win.readCell(5, 2).?.style.fg.rgb);
+    try t.expectEqual(v.Color.default, win.readCell(5, 2).?.style.bg);
+    try t.expectEqual(RGB{ 0x65, 0x43, 0x21 }, win.readCell(2, 5).?.style.fg.rgb);
 }
 
 test "sealed cards and both partial captions survive live rollback and replay" {
@@ -2451,10 +2471,11 @@ test "welcome and identity use the left edge and leave the full-width composer c
     const line: [106]u8 = @splat('x');
     try editor.set(a, &line);
     try ui.render(a, w, &editor);
-    try t.expectEqualStrings("◆ Hanu", try rowText(a, w, 0));
-    try t.expectEqualStrings("fixture · /repo", try rowText(a, w, 1));
-    try t.expectEqualStrings("Ask a question.", try rowText(a, w, 3));
-    try t.expect(mem.startsWith(u8, try rowText(a, w, 4), "Enter send"));
+    try expectBlank(w, 0);
+    try t.expectEqualStrings("◆ Hanu", try rowText(a, w, 1));
+    try t.expectEqualStrings("fixture · /repo", try rowText(a, w, 2));
+    try t.expectEqualStrings("Ask a question.", try rowText(a, w, 4));
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 5), "Enter send"));
     try expectRule(w, 9);
     try t.expectEqualStrings("❯ " ++ line, try rowText(a, w, 10));
     try expectRule(w, 11);
@@ -2532,28 +2553,29 @@ test "selection hits either half of a cluster, preserves both OSC 8 cells and sc
     const a = ar.allocator();
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     try ui.update(.{ .answer = "[界👩‍🚀](https://example.test)\n2\n3\n4\n5\n6" });
-    const w = try testWindow(a, 15, 4);
+    const w = try testWindow(a, 15, 11);
     ui.home();
-    try ui.transcript(a, w, 0, "", "");
+    try ui.render(a, w, &.{});
+    try t.expectEqualStrings("▕", w.readCell(14, 1).?.char.grapheme);
     for (0..4) |x| {
         const pt: Selection.Point = .{ .row = 1, .col = @intCast(x) };
         ui.selection.range = .{ .anchor = pt, .focus = pt };
-        try ui.transcript(a, w, 0, "", "");
+        try ui.render(a, w, &.{});
         const text = try ui.selection.range.?.extract(a, &ui);
         try t.expectEqualStrings(if (x < 2) "界" else "👩‍🚀", text.items);
         for (0..2) |i| {
-            const cell = w.readCell(@intCast((x & 2) + i), 1).?;
+            const cell = w.readCell(@intCast((x & 2) + i), 2).?;
             try t.expectEqual(ui.palette().selection_bg, cell.style.bg);
             try t.expectEqualStrings("https://example.test", cell.link.uri);
         }
-        ui.palette().canvas(w);
+        try expectBlank(w, 0);
     }
-    try t.expect(try ui.mouse(.{ .col = 14, .row = 0, .kind = .press, .button = .left }));
-    try t.expect(try ui.mouse(.{ .col = 10, .row = 3, .kind = .drag, .button = .left }));
-    try t.expect(try ui.mouse(.{ .col = 10, .row = 3, .kind = .release, .button = .left }));
-    try ui.transcript(a, w, 0, "", "");
+    try t.expect(try ui.mouse(.{ .col = 14, .row = 1, .kind = .press, .button = .left }));
+    try t.expect(try ui.mouse(.{ .col = 10, .row = 4, .kind = .drag, .button = .left }));
+    try t.expect(try ui.mouse(.{ .col = 10, .row = 4, .kind = .release, .button = .left }));
+    try ui.render(a, w, &.{});
     try t.expect(ui.anchor == null and ui.selection.range == null and ui.pending.items.len == 0);
-    try t.expectEqualStrings("▕", w.readCell(14, 3).?.char.grapheme);
+    try t.expectEqualStrings("▕", w.readCell(14, 4).?.char.grapheme);
 }
 
 test "streaming invalidation cancels the entire drag before or after reflow, not static history" {
@@ -2606,27 +2628,27 @@ test "wheel then drag is frame independent and can select an unpainted Bash comm
     const a = ar.allocator();
     for ([_]bool{ false, true }) |paint| {
         var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
-        const w = try testWindow(a, 24, 10);
+        const w = try testWindow(a, 24, 11);
         try ui.update(.{ .answer = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj" });
         try ui.render(a, w, &.{});
         try t.expectEqual(7, ui.selection.port.top);
-        _ = try ui.mouse(.{ .row = 2, .col = 0, .kind = .press, .button = .left });
+        _ = try ui.mouse(.{ .row = 3, .col = 0, .kind = .press, .button = .left });
         ui.scroll(-3);
         if (paint) try ui.render(a, w, &.{});
-        _ = try ui.mouse(.{ .row = 0, .col = 0, .kind = .drag, .button = .left });
-        _ = try ui.mouse(.{ .row = 0, .col = 0, .kind = .release, .button = .left });
+        _ = try ui.mouse(.{ .row = 1, .col = 0, .kind = .drag, .button = .left });
+        _ = try ui.mouse(.{ .row = 1, .col = 0, .kind = .release, .button = .left });
         try t.expectEqual(3, ui.selection.port.top);
         try t.expectEqualStrings(try proto.clipboard(a, "c\nd\ne\nf\ng\nh\ni"), ui.pending.items);
     }
-    const w = try testWindow(a, 40, 10);
+    const w = try testWindow(a, 40, 11);
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     try ui.update(.{ .tool_call = .{ .call_id = "a", .args = .{ .command = "demo" } } });
     try ui.update(.{ .tool_summary = .{ .id = "a", .output = "data", .code = 0, .failed = false, .bytes = 4, .ms = 1 } });
     try ui.update(.{ .answer = "a\nb\nc\nd\ne" });
     try ui.render(a, w, &.{});
-    _ = try ui.mouse(.{ .row = 2, .col = 0, .kind = .press, .button = .left });
-    for (0..10) |_| _ = try ui.mouse(.{ .row = 0, .col = 0, .kind = .drag, .button = .left });
-    _ = try ui.mouse(.{ .row = 0, .col = 0, .kind = .release, .button = .left });
+    _ = try ui.mouse(.{ .row = 3, .col = 0, .kind = .press, .button = .left });
+    for (0..10) |_| _ = try ui.mouse(.{ .row = 1, .col = 0, .kind = .drag, .button = .left });
+    _ = try ui.mouse(.{ .row = 1, .col = 0, .kind = .release, .button = .left });
     const text = "demo\ndata\na\nb\nc\nd";
     try t.expectEqualStrings(try proto.clipboard(a, text), ui.pending.items);
     try ui.render(a, w, &.{});
@@ -2668,22 +2690,22 @@ test "selection ends at actual last column, skips invisible bodies and uses one 
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     try ui.update(.{ .user = "abcdef" });
     try ui.render(a, try testWindow(a, 20, 12), &.{});
-    _ = try ui.mouse(.{ .row = 0, .col = 4, .kind = .press, .button = .left });
-    _ = try ui.mouse(.{ .row = 2, .col = 0, .kind = .drag, .button = .left });
-    _ = try ui.mouse(.{ .row = 2, .col = 0, .kind = .release, .button = .left });
+    _ = try ui.mouse(.{ .row = 1, .col = 4, .kind = .press, .button = .left });
+    _ = try ui.mouse(.{ .row = 3, .col = 0, .kind = .drag, .button = .left });
+    _ = try ui.mouse(.{ .row = 3, .col = 0, .kind = .release, .button = .left });
     try t.expectEqualStrings(try proto.clipboard(a, "cdef"), ui.pending.items);
     try ui.render(a, try testWindow(a, 2, 12), &.{});
     try t.expect(ui.selectionRow(0) == null);
     ui.clearHistory();
     try ui.update(.{ .answer = "|A|B|\n|---|---|\n|1|2|" });
-    const w = try testWindow(a, 7, 11);
+    const w = try testWindow(a, 7, 12);
     for (0..2) |_| {
         try ui.render(a, w, &.{});
         const port = ui.selection.port;
         try t.expectEqual(6, ui.blocks.items[0].doc.width);
         try t.expectEqual(ui.blocks.items[0].doc.width, port.cols());
         try t.expectEqual(port.height, port.thumb().?.len);
-        try t.expectEqualStrings("▕", w.readCell(port.cols(), 0).?.char.grapheme);
+        try t.expectEqualStrings("▕", w.readCell(port.cols(), 1).?.char.grapheme);
     }
 }
 
@@ -2726,8 +2748,8 @@ test "only intact hc envelopes get a label; projected paths and full URL stay al
     try ui.render(a, win, &.{});
     try t.expectEqualStrings(request, ui.blocks.items[0].original_user.?);
     for (ui.blocks.items[1..]) |b| try t.expect(b.original_user == null);
-    try t.expectEqualStrings("┃ hc:t86  See …/a1/brief.md", try rowText(a, win, 0));
-    try t.expectEqualStrings(url, win.readCell(2, 1).?.link.uri);
+    try t.expectEqualStrings("┃ hc:t86  See …/a1/brief.md", try rowText(a, win, 1));
+    try t.expectEqualStrings(url, win.readCell(2, 2).?.link.uri);
     const span: Selection.Range = .{ .anchor = .{ .row = 0, .col = 14 }, .focus = .{ .row = 0, .col = 26 } };
     try t.expectEqualStrings("…/a1/brief.md", (try span.extract(a, &ui)).items);
 }
@@ -2764,7 +2786,7 @@ test "nonconsecutive prefixes, wide glyphs and clipping share one preview with s
             try t.expectEqualStrings("search needle tree", ui.selectionRow(2).?.text);
             try t.expectEqualStrings("… cat 界界-target.txt…", line.text);
         } else try t.expect(mem.endsWith(u8, line.text, "…"));
-        try t.expectEqualStrings("…", win.readCell(line.x, 3).?.char.grapheme);
+        try t.expectEqualStrings("…", win.readCell(line.x, 4).?.char.grapheme);
     }
 }
 
@@ -3028,7 +3050,7 @@ test "quiet history is transparent, only running and hard heads fill, observatio
     try t.expect(ui.last_output_ms == null);
     const win = try testWindow(a, 108, 26);
     try ui.render(a, win, &.{});
-    try t.expect(mem.find(u8, try rowText(a, win, 5), " ago") == null);
+    try t.expect(mem.find(u8, try rowText(a, win, 6), " ago") == null);
     try ui.update(.{ .tool_preview = .{ .id = "live", .text = "preview", .total = 7 } });
     const at = ui.last_output_ms.?;
     try ui.update(.{ .tool_preview = .{ .id = "live", .text = "preview", .total = 7 } });
@@ -3057,7 +3079,7 @@ test "quiet history is transparent, only running and hard heads fill, observatio
     try t.expect(ui.last_output_ms == null);
 }
 
-test "breathing row separates the transcript thumb and status line even at the live edge" {
+test "transparent margins bound the transcript, track and edge drag" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -3066,11 +3088,28 @@ test "breathing row separates the transcript thumb and status line even at the l
     const w = try testWindow(a, 108, 26);
     for (0..45) |_| try ui.update(.{ .text = "transcript\n" });
     try ui.render(a, w, &.{});
-    try t.expectEqual(20, ui.selection.port.height);
+    try expectBlank(w, 0);
+    try t.expectEqual(1, ui.selection.port.y);
+    try t.expectEqual(19, ui.selection.port.height);
     try t.expectEqualStrings("▕", w.readCell(107, 19).?.char.grapheme);
-    try t.expectEqualStrings("", try rowText(a, w, 20));
-    for (0..w.width) |x| try t.expectEqual(v.Color.default, w.readCell(@intCast(x), 20).?.style.bg);
+    try expectBlank(w, 20);
     try t.expect(mem.startsWith(u8, try rowText(a, w, 21), "● idle"));
-    try ui.render(a, w.child(.{ .height = 6 }), &.{});
-    try t.expectEqual(1, ui.selection.port.height);
+    // Neither margin belongs to the track. Clicking the first track row
+    // moves to the beginning without selecting any text.
+    for ([_]u16{ 0, 20 }) |y| {
+        _ = try ui.mouse(.{ .row = y, .col = 107, .kind = .press, .button = .left });
+        try t.expect(ui.selection.grab == null and ui.anchor == null);
+    }
+    _ = try ui.mouse(.{ .row = 1, .col = 107, .kind = .press, .button = .left });
+    _ = try ui.mouse(.{ .row = 1, .col = 107, .kind = .release, .button = .left });
+    try t.expectEqual(0, ui.selection.port.top);
+    try t.expect(ui.pending.items.len == 0);
+    _ = try ui.mouse(.{ .row = 3, .col = 0, .kind = .press, .button = .left });
+    for ([_]u16{ 18, 19, 20, 1, 0 }, [_]usize{ 0, 1, 2, 1, 0 }) |y, expected_top| {
+        _ = try ui.mouse(.{ .row = y, .col = 2, .kind = .drag, .button = .left });
+        try ui.render(a, w, &.{});
+        try t.expectEqual(expected_top, ui.selection.port.top);
+        try expectBlank(w, 0);
+        try expectBlank(w, 20);
+    }
 }

@@ -711,11 +711,11 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     try t.expectEqual(v.Color.default, vx.window().readCell(0, 13).?.style.bg);
     try t.expectEqual(pal.accent, vx.window().readCell(0, 13).?.style.fg);
     try t.expectEqual(pal.border, vx.window().readCell(0, 12).?.style.fg);
-    const rail = vx.window().readCell(0, 0).?;
+    const rail = vx.window().readCell(0, 1).?;
     try t.expectEqualStrings("┃", rail.char.grapheme);
     try t.expectEqual(pal.user_border, rail.style.fg);
     try t.expectEqual(pal.user_bg, rail.style.bg);
-    try t.expectEqual(v.Color.default, vx.window().readCell(0, 1).?.style.bg);
+    try t.expectEqual(v.Color.default, vx.window().readCell(0, 2).?.style.bg);
     try t.expectEqual(pal.border, vx.window().readCell(0, 10).?.style.fg);
     try t.expectEqualStrings("❯", vx.window().readCell(0, 11).?.char.grapheme);
     try t.expectEqual(v.Color.default, vx.window().readCell(0, 11).?.style.bg);
@@ -1160,23 +1160,23 @@ test "Ctrl-click reads stable painted links across view, overlay, frame reset an
         try app.view.render(frame.allocator(), w, &.{});
         try vx.render(&out.writer);
         _ = frame.reset(.free_all);
-        try t.expectEqualStrings(file, w.readCell(1, 1).?.link.uri);
-        try t.expectEqualStrings("", w.readCell(3, 1).?.link.uri);
+        try t.expectEqualStrings(file, w.readCell(1, 2).?.link.uri);
+        try t.expectEqualStrings("", w.readCell(3, 2).?.link.uri);
         try t.expectEqualStrings("", w.readCell(19, 11).?.link.uri);
     }
     try t.expect(std.mem.find(u8, out.written(), "\x1b]8;id=hanu-1;" ++ file ++ "\x1b\\") != null);
     app.repaint = false;
-    try app.decoder.feed(&app, "\x1b[<35;9;2M\x1b[<0;2;2M\x1b[<16;2;2m\x1b[<18;2;2M\x1b[<16;91;91M");
+    try app.decoder.feed(&app, "\x1b[<35;9;3M\x1b[<0;2;3M\x1b[<16;2;3m\x1b[<18;2;3M\x1b[<16;91;91M");
     try t.expect(!app.repaint and app.view.pending.items.len == 0);
-    try app.decoder.feed(&app, "\x1b[<35;2;2M");
+    try app.decoder.feed(&app, "\x1b[<35;2;3M");
     try t.expect(app.repaint and vx.screen.mouse_shape == .pointer);
     app.repaint = false;
-    try app.decoder.feed(&app, "\x1b[<35;1;2M");
+    try app.decoder.feed(&app, "\x1b[<35;1;3M");
     try t.expect(!app.repaint);
-    try app.decoder.feed(&app, "\x1b[<35;4;2M");
+    try app.decoder.feed(&app, "\x1b[<35;4;3M");
     try t.expect(app.repaint and vx.screen.mouse_shape == .default);
     app.view.clearHistory(); // no document left when a late click arrives
-    try app.decoder.feed(&app, "\x1b[<16;2;2M");
+    try app.decoder.feed(&app, "\x1b[<16;2;3M");
     const record = try proto.clipboard(a, file);
     defer a.free(record);
     try t.expectEqualStrings(record, app.view.pending.items);
@@ -1221,15 +1221,18 @@ test "SGR drag sends one OSC 52 only on release; plain click clears, Ctrl-C and 
     const win: v.Window = .{ .screen = &screen, .width = 12, .height = 10, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
     try s.view.update(.{ .user = "abc界xyz" });
     try s.view.render(a, win, &s.editor);
-    const drag = "\x1b[<0;6;1M\x1b[<32;4;1M";
-    const release = "\x1b[<0;4;1m";
+    const drag = "\x1b[<0;6;2M\x1b[<32;4;2M";
+    const release = "\x1b[<0;4;2m";
     try s.decoder.feed(&s, drag);
     try t.expect(s.view.pending.items.len == 0 and s.view.selection.range != null);
+    try s.view.render(a, win, &s.editor);
+    try t.expectEqual(s.view.palette().selection_bg, win.readCell(3, 1).?.style.bg);
+    try t.expectEqual(v.Color.default, win.readCell(3, 2).?.style.bg);
     try s.decoder.feed(&s, release ++ release);
     try t.expectEqualStrings(try proto.clipboard(a, "bc界"), s.view.pending.items);
     try t.expectEqualStrings("copied 3 chars", s.view.feedback.items);
     s.view.pending.clearRetainingCapacity();
-    try s.decoder.feed(&s, "\x1b[<0;3;1M\x1b[<0;3;1m");
+    try s.decoder.feed(&s, "\x1b[<0;3;2M\x1b[<0;3;2m");
     try t.expect(s.view.pending.items.len == 0 and s.view.selection.range == null);
     try s.decoder.feed(&s, "draft" ++ drag ++ "\x03" ++ release);
     try t.expect(s.view.pending.items.len == 0 and s.editor.bytes.items.len == 0 and !s.quitting);
@@ -1240,6 +1243,37 @@ test "SGR drag sends one OSC 52 only on release; plain click clears, Ctrl-C and 
     try t.expect(!s.quitting and s.view.pending.items.len == 0);
     try s.decoder.feed(&s, "\x03");
     try t.expect(s.quitting);
+}
+
+test "SGR skips the margin and maps clicks and wheel to the first transcript row" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.stop();
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var screen = try v.Screen.init(a, .{ .cols = 16, .rows = 10, .x_pixel = 0, .y_pixel = 0 });
+    const win: v.Window = .{ .screen = &screen, .width = 16, .height = 10, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    try s.view.update(.{ .user = "first word\nb\nc\nd\ne\nf" });
+    try s.view.render(a, win, &s.editor);
+    try s.decoder.feed(&s, "\x1b[<64;4;2M");
+    try s.view.render(a, win, &s.editor);
+    try t.expectEqual(0, s.view.selection.port.top);
+    try t.expectEqualStrings("f", win.readCell(2, 1).?.char.grapheme);
+    try s.decoder.feed(&s, "\x1b[<0;4;1M\x1b[<32;8;2M\x1b[<0;8;2m");
+    const click = "\x1b[<0;4;2M\x1b[<0;4;2m";
+    try s.decoder.feed(&s, click);
+    try t.expect(s.view.pending.items.len == 0 and s.view.selection.range == null);
+    for ([_][]const u8{ "first", "first word" }) |text| {
+        try s.decoder.feed(&s, click);
+        try t.expectEqualStrings(try proto.clipboard(a, text), s.view.pending.items);
+        s.view.pending.clearRetainingCapacity();
+    }
+    try s.decoder.feed(&s, "\x1b[<65;4;2M");
+    try s.view.render(a, win, &s.editor);
+    try t.expectEqual(3, s.view.selection.port.top);
+    try t.expectEqualStrings("d", win.readCell(2, 1).?.char.grapheme);
 }
 
 test "local copy completes, chooses last complete fence or raw Bash, rejects oversize and misses" {

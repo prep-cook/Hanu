@@ -123,7 +123,7 @@ def check_links():
     answer_text = '[open](' + url.decode() + ') [local](./a b#L7) [unsafe](javascript:alert(1))'
     tick = b'\x1b[?2026l'
     clip = b'\x1b]52;c;' + base64.b64encode(url) + b'\x1b\\'
-    click = b'\x1b[<16;1;4M'
+    click = b'\x1b[<16;1;5M'
     opener = project/'xdg-open'
     receipt, release = project/'opened', project/'release'
     script = f'''#!{sys.executable}
@@ -154,7 +154,7 @@ sys.exit(int(pathlib.Path('{release}').read_text() or 0))
                 assert links[2][1].startswith(b'file://') and links[2][1].endswith(b'/tmp/project/a%20b#L7'),links
                 def send(data,marker):
                     start=len(term.raw);os.write(term.fd,data);term.until(start,[marker]);return start
-                send(b'\x1b[<35;1;4M',b'\x1b]22;pointer\x1b\\')
+                send(b'\x1b[<35;1;5M',b'\x1b]22;pointer\x1b\\')
                 if case=='local':
                     # Both vaxis screens are replaced, but OSC 22 is terminal state.
                     for rows,shape in ((5,b'default'),(32,b'pointer')):
@@ -241,14 +241,14 @@ def check_selection():
         sd=journal.parent;before=journal.read_bytes()
         # User rail to Bash group gap: one command, two hard output lines,
         # no group title, badges, box drawing, padding or soft-wrap newline.
-        assert not clips(send(b'\x1b[<0;1;1M\x1b[<32;110;7M'))
+        assert not clips(send(b'\x1b[<0;1;2M\x1b[<32;110;8M'))
         expected=prompt+'\n'+command+'\n'+output.replace('\t','    ').rstrip('\n')
-        frame=send(b'\x1b[<0;110;7m',f'copied {len(expected)} chars'.encode())
+        frame=send(b'\x1b[<0;110;8m',f'copied {len(expected)} chars'.encode())
         assert clips(frame)==[expected],clips(frame)
-        click=b'\x1b[<0;5;1M\x1b[<0;5;1m'
+        click=b'\x1b[<0;5;2M\x1b[<0;5;2m'
         assert not clips(send(click))
         copied(click,'select_word');copied(click,prompt)
-        assert not clips(send(b'\x1b[<0;9;1M\x1b[<0;9;1m'))
+        assert not clips(send(b'\x1b[<0;9;2M\x1b[<0;9;2m'))
         copied(b'/cop\t\r',text);copied(b'/copy c\t\r',code);copied(b'/copy b\t\r',output)
         send(b'/pager\r',b'Bash log pager');copied(b'y',output)
         copied(b'\x1b[<0;1;4M\x1b[<32;5;4M\x1b[<0;5;4m','BEGIN');copied(b'y','BEGIN')
@@ -264,20 +264,20 @@ def check_selection():
         send(b'\x1b[<0;111;8M\x1b[<32;111;3M\x1b[<0;111;3m')
         assert b'/retry [on|off|status]' in resize(9)
         send(b'q',b'TAIL-ANSWER')
-        assert thumb in resize(12)
+        assert thumb in resize(13)
         # Six transcript rows. The live thumb starts at the bottom. Drag up,
         # jump down via the bare track. Neither gesture is a copy event.
-        send(b'\x1b[<0;110;6M\x1b[<32;110;1M\x1b[<0;110;1m')
-        assert prompt.encode() in resize(12,111)
-        send(b'\x1b[<0;111;6M\x1b[<0;111;6m')
-        assert b'TAIL-ANSWER' in resize(12)
+        send(b'\x1b[<0;110;7M\x1b[<32;110;2M\x1b[<0;110;2m')
+        assert prompt.encode() in resize(13,111)
+        send(b'\x1b[<0;111;7M\x1b[<0;111;7m')
+        assert b'TAIL-ANSWER' in resize(13)
         assert thumb not in resize(32) and len(clips(term.raw))==count
         assert len(lab.wires)==2 and journal.read_bytes()==before
         send(b'draft',b'draft');send(b'\x1b[<0;3;\x03',b'Ask a question')
         try:
             for i,cancel in enumerate((b'\x1b',b'\x1b[<32;'+b'1'*600+b'\x03')):
                 at=term.submit('HOLD','working');term.until(at,[b'WAITING'])
-                copied(b'\x1b[<0;3;1M\x1b[<32;8;1M\x1b[<0;8;1m','select')
+                copied(b'\x1b[<0;3;2M\x1b[<32;8;2M\x1b[<0;8;2m','select')
                 send(cancel,term.osc('idle'));release[i].set()
         finally:
             for event in release:event.set()
@@ -401,7 +401,8 @@ def check_hierarchy():
         assert 'working ' in live[21] and live[21].endswith('^O all · ^P logs · /context'), 'status above composer'
         assert live[22] == live[24] == '─'*108 and live[23].startswith('↳ ')
         assert live[25].startswith('◆ Hanu  /tmp/project (main)') and '━━────── ~22%  209k/922k' in live[25] and 'fixture · ' in live[25]
-        assert live[20] == '' and '▕' not in live[20]
+        assert live[0] == live[20] == '' and live[1].startswith('┃ hc:t86')
+        assert '48;2;' not in raw[0] and '48;2;212;228;244m' in raw[1]
         assert [int(m[1]) for row in live if (m := re.match(r'│ #(\d+) ', row))] == [61, 62, 63]
         title = next(row for row in live if '64 calls' in row)
         assert title.endswith('──') and '^O' not in title and '^P' not in title
@@ -429,14 +430,14 @@ def check_hierarchy():
         full()
         send(b'\x1b[5~')  # PgUp within the expanded group in the original 108x26 pane
         original = full()[0]
-        assert original[20] == '' and any('▕' in r for r in original[:20])
-        assert re.match(r'│ #\d+ ', original[0]) and '↑ ' in original[21]
+        assert original[0] == original[20] == '' and any('▕' in r for r in original[1:20])
+        assert re.match(r'│ #\d+ ', original[1]) and '↑ ' in original[21]
         at = len(t.raw)
         (project / 'pulse').touch()
         t.until(at, [b'new output'], 4)
         pulsed = full()[0]
-        assert pulsed[0] == original[0] and '↓ new output' in pulsed[21], (original[0], pulsed)
-        print('108x26 stable history during live delta:',pulsed[0],pulsed[21],flush=True)
+        assert pulsed[1] == original[1] and '↓ new output' in pulsed[21], (original[1], pulsed)
+        print('108x26 stable history during live delta:',pulsed[1],pulsed[21],flush=True)
         send(b'\x1b[F', b'EXTRA-64')
         send(b'\x0f')
         assert 'earlier calls' in '\n'.join(full()[0])
@@ -484,16 +485,16 @@ def check_hierarchy():
 
         # Six transcript lines, so scrolling three rows targets the oldest
         # live-tail success. It is not an anomaly, nor explicitly expanded.
-        full(12)
+        full(13)
         send(b'\x1b[<64;2;2M')
-        pin = full(12)[0][0]
+        pin = full(13)[0][1]
         assert pin.startswith('│ #61 · … cat src/probe61.zig'), pin
         (project / 'release64').touch()
         wait(lambda: (project / 'reached70').exists(), 'seventieth command')
-        anchored = full(12)[0]
-        assert anchored[0] == pin, ('call anchor drift', pin, anchored)
-        assert '↓ new output' in anchored[7], anchored
-        print('pin #61 across 64→70:',pin,anchored[7],flush=True)
+        anchored = full(13)[0]
+        assert anchored[1] == pin, ('call anchor drift', pin, anchored)
+        assert '↓ new output' in anchored[8], anchored
+        print('pin #61 across 64→70:',pin,anchored[8],flush=True)
         send(b'\x1b[F')
         current = '\n'.join(full()[0])
         assert 'probe61.zig' not in current and 'probe70.zig' in current and 'new output' not in current
@@ -501,7 +502,7 @@ def check_hierarchy():
         (project / 'release70').touch()
         t.until(at, [t.osc('done')])
         finished, quiet_raw = full()
-        assert all(bg not in row for row in quiet_raw) and not finished[20]
+        assert all(bg not in row for row in quiet_raw) and finished[0] == finished[20] == ''
         assert finished[21].endswith('^O expand · ^P logs · /context')
         print('108x26 done:\n'+'\n'.join(row for row in finished if row),flush=True)
         assert sum(row.startswith('│') for row in finished)==2 and answer_text in finished
@@ -529,10 +530,11 @@ def check_hierarchy():
             print('108x26 102 real ready notices:\n'+'\n'.join(queue),flush=True)
             summary = next(r for r in queue if '102 calls' in r)
             assert all(part in summary for part in ('1 no exit','1 running','100 queued')), summary
-            assert sum('QUEUED' in r for r in queue) == 2 and not queue[20]
+            assert sum('QUEUED' in r for r in queue) == 2 and queue[0] == queue[20] == ''
             hard = next(i for i,r in enumerate(queue) if 'NO_EXIT' in r)
             live_index = next(i for i,r in enumerate(queue) if 'echo LIVE-QUEUE' in r)
-            assert queue[live_index+1].endswith('LIVE-QUEUE') and ' ago' in queue[live_index]
+            assert queue[19].endswith('▕') and 'READY BURST' in '\n'.join(queue[1:20])
+            assert queue[live_index+1].removesuffix('▕').rstrip() == '│ │ LIVE-QUEUE' and ' ago' in queue[live_index]
             assert [i for i,r in enumerate(queue_raw) if bg in r] == [hard,live_index]
             send(b'/theme sky\r')
             custom, custom_raw = full()
