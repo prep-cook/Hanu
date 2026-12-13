@@ -7,13 +7,18 @@ const theme = @import("theme.zig");
 const A = std.mem.Allocator;
 const Find = @This();
 const mem = std.mem;
-const Query = struct {
+pub const Query = struct {
     buf: [256]u8 = undefined,
     len: usize = 0,
     exact: bool = false,
 
-    fn text(q: *const Query) []const u8 {
+    pub fn text(q: *const Query) []const u8 {
         return q.buf[0..q.len];
+    }
+    fn smartCase(q: *Query) void {
+        q.exact = for (q.text()) |b| {
+            if (std.ascii.isUpper(b)) break true;
+        } else false;
     }
     fn push(q: *Query, bytes: []const u8) void {
         const utf = std.unicode.Utf8View.init(bytes) catch return;
@@ -26,7 +31,7 @@ const Query = struct {
             q.len += s.len;
         }
     }
-    fn find(q: *const Query, bytes: []const u8, reverse: bool) ?usize {
+    pub fn find(q: *const Query, bytes: []const u8, reverse: bool) ?usize {
         if (q.len == 0 or bytes.len < q.len) return null;
         if (q.exact) return if (reverse) mem.findLast(u8, bytes, q.text()) else mem.find(u8, bytes, q.text());
         if (!reverse) return std.ascii.findIgnoreCase(bytes, q.text());
@@ -88,10 +93,6 @@ pub fn edit(f: *Find, k: v.Key, pasted: bool) bool {
         },
         v.Key.enter => {
             f.query = q.*;
-            for (q.text()) |b| if (std.ascii.isUpper(b)) {
-                f.query.exact = true;
-                break;
-            };
             f.input = null;
             f.moved();
             return f.query.len != 0;
@@ -99,6 +100,7 @@ pub fn edit(f: *Find, k: v.Key, pasted: bool) bool {
         v.Key.backspace => {
             var it = v.unicode.graphemeIterator(q.text());
             while (it.next()) |g| q.len = g.start;
+            q.smartCase();
             return false;
         },
         else => {},
@@ -111,6 +113,7 @@ pub fn edit(f: *Find, k: v.Key, pasted: bool) bool {
         const n = std.unicode.utf8Encode(k.codepoint, &buf) catch return false;
         q.push(buf[0..n]);
     }
+    q.smartCase();
     return false;
 }
 
@@ -206,9 +209,9 @@ pub fn hint(f: *const Find, a: A) !?[]const u8 {
         .found => "match",
         .wrapped => "wrapped",
         .missing => "not found",
-        .limited => return " 16 MiB limit · n/N continue · Esc/q closes",
+        .limited => return " 16 MiB limit · n/N continue · q closes",
     };
-    return try a.print(" {s} · /{s} · n/N next/prev · Esc/q closes", .{ state, f.query.text() });
+    return try a.print(" {s} · /{s} · n/N next/prev · q closes", .{ state, f.query.text() });
 }
 
 pub fn highlight(f: *const Find, win: v.Window, pal: *const theme.Palette, y: u16, text: []const u8, row: Doc.Row) void {

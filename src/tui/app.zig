@@ -80,7 +80,10 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
         else => {
             const serial = if (s.overlay) |*o| o.focusedCall() else null;
             try s.view.update(e);
-            if (serial) |identity| s.overlay.?.followCall(identity);
+            if (s.overlay) |*o| switch (e) {
+                .tool_call, .tool_started, .tool_preview, .tool_summary, .turn_incomplete, .rollback, .status => o.followCall(serial),
+                else => {},
+            };
         },
     }
     // Update the view on every report, but wake for passive streams at most once per
@@ -161,25 +164,27 @@ fn closeOverlay(s: *App) void {
 // Caller holds view.mutex across selection, archive lookup and modal replacement.
 fn openLog(s: *App, mode: enum { smart, logs, pager }) !bool {
     const count = s.view.calls.items.len;
-    const from_picker = if (s.overlay) |*o| o.kind == .logs else false;
-    const selected = if (s.overlay) |*o| o.selected else s.view.visibleCall() orelse count -| 1;
-    s.closeOverlay();
-    if (count == 0) {
+    const origin = if (s.overlay) |*o| o.bookmark() else null;
+    const selected = if (s.overlay) |*o| o.selectedCall() else s.view.visibleCall() orelse count -| 1;
+    if (count == 0 and origin == null) {
+        s.closeOverlay();
         try s.view.note("No Bash card in this history");
         return false;
     }
     if (mode == .logs or (mode == .smart and count > 1)) {
-        s.overlay = .{ .a = s.a, .kind = .logs, .view = &s.view, .selected = @min(selected, count - 1) };
+        s.closeOverlay();
+        s.overlay = Overlay.logs(s.a, &s.view, @min(selected, count -| 1), origin);
         return true;
     }
     const b = s.view.callAt(selected);
     var next = Overlay.pager(s.a, s.engine, b.archive, &b.doc) catch |err| {
-        try s.view.note(@errorName(err));
+        try s.view.showFeedback(@errorName(err));
         return false;
     };
+    s.closeOverlay();
     next.selected = selected;
     next.view = &s.view;
-    next.from_logs = from_picker;
+    next.back = origin;
     s.overlay = next;
     return true;
 }
@@ -282,6 +287,7 @@ fn submit(s: *App) !void {
             "/rewind, /branch and /clear: " ++ m.feedback.workspace ++ "\n" ++
             "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
             "/logs pick a Bash call · /pager current · Ctrl+P log or picker · c command · b calls\n" ++
+            "Logs: f issues only · / filter #, command, retained output · b/Esc back from pager · q closes\n" ++
             "PgUp/PgDn, wheel, Home/End · Ctrl+O Bash group · Ctrl+T Thinking · Alt/Shift+Enter newline\n" ++
             "Up/Down lines or history at edges · Ctrl+A/E line start/end · Ctrl+U/K erase to start/end\n" ++
             "Ctrl/Alt+Left/Right or Alt+B/F move by word · Ctrl+W or Alt+Backspace erase word\n" ++
@@ -1029,6 +1035,9 @@ test "smart Ctrl+P, /logs and /pager open the selected archive or inline output 
     try t.expectEqual(0, s.overlay.?.selected);
     try s.decoder.feed(&s, "\r\x1b");
     try s.decoder.expire(&s);
+    try t.expectEqual(.logs, s.overlay.?.kind);
+    try t.expectEqual(0, s.overlay.?.selected);
+    try s.decoder.feed(&s, "q");
     try t.expect(s.overlay == null);
     try t.expectEqualStrings("draft", s.editor.bytes.items);
     s.editor.clear(s.a);
@@ -1053,7 +1062,7 @@ test "search owns q b Esc and bounded single-line pasted text without touching t
     defer s.view.deinit();
     defer s.stop();
     try s.editor.set(s.a, "keep");
-    s.overlay = .{ .kind = .pager, .a = s.a, .from_logs = true };
+    s.overlay = .{ .kind = .pager, .a = s.a, .back = .{} };
     try s.overlay.?.body.replace(s.a, "a match: 问题");
     try s.decoder.feed(&s, "\x1b[200~/qb\r\x1b[201~");
     try t.expect(s.overlay != null and s.overlay.?.find.input == null);
@@ -1437,4 +1446,93 @@ test "whole-output copy refuses a live tail, incomplete log and length mismatch"
     var doc: @import("render_text.zig") = .{};
     defer doc.deinit(s.a);
     try t.expectError(error.EndOfStream, arc.complete(s.a, arc.size, &doc));
+}
+
+test "log filters restore original ordinal, query, issues and scroll position from both pages" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.stop();
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var screen = try v.Screen.init(a, .{ .cols = 80, .rows = 7, .x_pixel = 0, .y_pixel = 0 });
+    const w: v.Window = .{ .screen = &screen, .width = 80, .height = 7, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const pal = s.view.palette();
+    for (1..21) |n| {
+        const id = try a.print("id{d}", .{n});
+        try observe(&s, .{ .tool_call = .{ .call_id = id, .args = .{ .command = try a.print("command\nbody-{d}", .{n}) } } });
+        try observe(&s, .{ .tool_summary = .{ .id = id, .output = try a.print("\x1b[31mApple {d}\x1b[0m", .{n}), .code = if (n % 2 == 0) 5 else 0, .failed = n % 2 == 0, .log_incomplete = n == 1, .bytes = 12, .ms = 10 } });
+    }
+    try s.decoder.feed(&s, "draft\x10f/apple");
+    try s.overlay.?.render(a, w, pal);
+    try t.expectEqual(11, s.overlay.?.selection.port.total);
+    try s.decoder.feed(&s, "\r\x1b[A\x1b[A");
+    try s.overlay.?.render(a, w, pal);
+    try t.expectEqual(7, s.overlay.?.top);
+    try t.expectEqual(15, s.overlay.?.selectedCall());
+    for ([_][]const u8{ "c", "\r", "\rc" }, 0..) |keys, i| {
+        try s.decoder.feed(&s, keys);
+        try t.expectEqualStrings(if (i == 1) "Apple 16" else "command\nbody-16", s.overlay.?.body.text.items);
+        try s.decoder.feed(&s, "/bqcfynN/\x1b");
+        try s.decoder.expire(&s);
+        try t.expect(s.overlay.?.find.input == null and s.overlay.?.kind != .logs);
+        try s.decoder.feed(&s, if (i == 0) "b" else "\x1b");
+        try s.decoder.expire(&s);
+        try s.overlay.?.render(a, w, pal);
+        try t.expectEqual(.logs, s.overlay.?.kind);
+        try t.expectEqualStrings("apple", s.overlay.?.find.query.text());
+        try t.expect(s.overlay.?.only);
+        try t.expectEqual(7, s.overlay.?.top);
+        try t.expectEqual(15, s.overlay.?.selectedCall());
+    }
+    try s.decoder.feed(&s, "/aP");
+    try s.overlay.?.render(a, w, pal);
+    try t.expectEqual(0, s.overlay.?.selection.port.total);
+    try s.decoder.feed(&s, "\x7fp");
+    try s.overlay.?.render(a, w, pal);
+    try t.expectEqual(11, s.overlay.?.selection.port.total);
+    try s.decoder.feed(&s, "\x1b[200~cbfqynN/\x1b[201~");
+    try t.expectEqualStrings("apcbfqynN/", s.overlay.?.find.input.?.text());
+    try s.decoder.feed(&s, "\x1b");
+    try s.decoder.expire(&s);
+    try t.expectEqualStrings("apple", s.overlay.?.find.query.text());
+    try s.decoder.feed(&s, "/no-match\r\rc\x1b[F");
+    try t.expectEqual(.logs, s.overlay.?.kind);
+    try s.overlay.?.render(a, w, pal);
+    try t.expectEqual(0, s.overlay.?.selection.port.total);
+    try s.decoder.feed(&s, "/#12\rc");
+    try t.expectEqualStrings("command\nbody-12", s.overlay.?.body.text.items);
+    try s.decoder.feed(&s, "b/body-18\r\r");
+    try t.expectEqualStrings("Apple 18", s.overlay.?.body.text.items);
+    try s.decoder.feed(&s, "q");
+    try t.expect(s.overlay == null and s.view.pending.items.len == 0);
+    try t.expectEqualStrings("draft", s.editor.bytes.items);
+}
+
+test "a filtered log list follows reordered starts and changes membership on rollback and output" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.stop();
+    const a = m.Call{ .call_id = "a", .args = .{ .command = "job A" } };
+    const b = m.Call{ .call_id = "b", .args = .{ .command = "job B" } };
+    try observe(&s, .{ .tool_call = b });
+    try s.decoder.feed(&s, "/logs\r/job\r\x1b[H");
+    try observe(&s, .{ .tool_call = a });
+    try observe(&s, .{ .tool_started = "a" });
+    try s.decoder.feed(&s, "c");
+    try t.expectEqual(1, s.overlay.?.selected);
+    try t.expectEqualStrings("job B", s.overlay.?.body.text.items);
+    try s.decoder.feed(&s, "b/live\r\r");
+    try t.expectEqual(.logs, s.overlay.?.kind);
+    try observe(&s, .{ .tool_preview = .{ .id = "a", .text = "live", .total = 4 } });
+    try s.decoder.feed(&s, "\r");
+    try t.expectEqualStrings("live", s.overlay.?.body.text.items);
+    try s.decoder.feed(&s, "b/job B\r\x1b[H");
+    try observe(&s, .rollback);
+    try s.decoder.feed(&s, "\rc");
+    try t.expectEqual(.logs, s.overlay.?.kind);
+    try s.decoder.feed(&s, "/\rfc");
+    try t.expectEqualStrings("job A", s.overlay.?.body.text.items);
 }

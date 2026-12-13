@@ -22,7 +22,7 @@ pub fn common(left: []const u8, right: []const u8) usize {
     return if (boundary != 0) boundary else space;
 }
 
-fn under(path: []const u8, root: []const u8) ?[]const u8 {
+pub fn under(path: []const u8, root: []const u8) ?[]const u8 {
     const dir = mem.trimEnd(u8, root, "/");
     if (dir.len == 0 or !mem.startsWith(u8, path, dir)) return null;
     const rest = path[dir.len..];

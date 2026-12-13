@@ -53,7 +53,8 @@ def main():
             key(b'\x1b[H',tick);assert first_line()==0;key(b'q',b'Hanu')
             assert b'\x1b]52;' not in key(b'/copy bash\r', b'OSC 52 limit is 1 MiB')
             key(b'\x0f',b'UNIQUE-REAL-EOF');key(b'\x1b[H','L · End ↓'.encode())
-            help_at=len(term.raw);key(b'/help\r',b'/rewind [ID]');term.until(help_at,[b'n/N next/previous'])
+            key(b'/help\r', b'/rewind [ID]')
+            help_at=len(term.raw);termios.tcsetwinsize(term.fd,(33,112));term.until(help_at,[b'n/N next/previous'])
             assert b'/theme [main|moon|dawn|mist]' in term.raw[help_at:]
             key(b'q',b'Hanu');key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'(read only)');key(b'q',b'Hanu');assert len(lab.wires)==2
         # A project may select a theme but cannot supply (or poison) the palette.
@@ -68,7 +69,7 @@ def main():
             }
             def truecolor(frame,name):
                 tool_bg,text=colors[name]
-                assert b'\x1b[48;2;'+tool_bg+b'm' in frame and b'\x1b[38;2;'+text+b'm' in frame
+                assert b'\x1b[48;2;'+tool_bg+b'm' not in frame and b'\x1b[38;2;'+text+b'm' in frame
                 if name==b'mist':
                     user=frame[:frame.index(b'BIG')]
                     assert b'\x1b[48;2;212;228;244m' in user and b'\x1b[38;2;30;75;107m' in user
@@ -263,13 +264,13 @@ def check_selection():
         send(b'\x1b[<0;111;8M\x1b[<32;111;3M\x1b[<0;111;3m')
         assert b'/retry [on|off|status]' in resize(9)
         send(b'q',b'TAIL-ANSWER')
-        assert thumb in resize(11)
+        assert thumb in resize(12)
         # Six transcript rows. The live thumb starts at the bottom. Drag up,
         # jump down via the bare track. Neither gesture is a copy event.
         send(b'\x1b[<0;110;6M\x1b[<32;110;1M\x1b[<0;110;1m')
-        assert prompt.encode() in resize(11,111)
+        assert prompt.encode() in resize(12,111)
         send(b'\x1b[<0;111;6M\x1b[<0;111;6m')
-        assert b'TAIL-ANSWER' in resize(11)
+        assert b'TAIL-ANSWER' in resize(12)
         assert thumb not in resize(32) and len(clips(term.raw))==count
         assert len(lab.wires)==2 and journal.read_bytes()==before
         send(b'draft',b'draft');send(b'\x1b[<0;3;\x03',b'Ask a question')
@@ -290,7 +291,8 @@ def check_hierarchy():
     prose = 'Checking the workspace before the final gate.'
     answer_text = 'GATE COMPLETE. One optional file was absent.'
     prefix = 'g(){ git --no-optional-locks -C /tmp/project/very/long/repeated/workspace/location "$@"; }; '
-    archive = 'FIRST-62\n' + ('archive payload ' * 6 + '\n') * 5700 + 'LAST-62\n'
+    half = ('archive payload ' * 6 + '\n') * 2850
+    archive = 'FIRST-62\n' + half + 'ARCHIVE-MIDDLE-62\n' + half + 'LAST-62\n'
     last = 'BEGIN-70\n' + 'TAB\tand    literal spaces\n' * 2400 + 'LAST-70\n'
     source = project / 'src'
     source.mkdir()
@@ -317,7 +319,20 @@ def check_hierarchy():
         commands[n] = prefix + cmd
 
     def reply(body, i, conn):
-        assert i <= 4
+        assert i <= 6
+        if i == 5:
+            assert users(body)[-1] == 'READY BURST'
+            # A known missing cwd yields a real receipt without an exit code.
+            bad = tool('missing-cwd', 'pwd')
+            bad['arguments'] = json.dumps(dict(command='pwd', cwd='absent-queue-directory'))
+            busy = tool('busy', 'echo LIVE-QUEUE; while [[ ! -e finish-queue ]]; do sleep .05; done')
+            batch = [bad, busy] + [tool(f'queued{n}', f'true queue-{n}') for n in range(100)]
+            ready = [dict(type='response.output_item.done', output_index=n, item=item)
+                     for n, item in enumerate(batch)]
+            return [*ready, complete('r5', *batch)], False
+        if i == 6:
+            assert outputs(body)[-1]['call_id'] == 'queued99'
+            return [complete('r6', answer('QUEUE DONE'))], False
         if i == 1:
             assert users(body) == [prompt]
         else:
@@ -366,6 +381,7 @@ def check_hierarchy():
             pos = t.raw.index(marker, at) + len(marker)
             t.until(pos, [st], 3)
             clip = base64.b64decode(t.raw[pos:t.raw.index(st, pos)], validate=True).decode()
+            t.until(t.raw.index(st, pos), [end])  # do not mistake copy feedback for the next Esc repaint
             assert clip == expected, ('OSC 52 mismatch', clip[:100], expected[:100], len(clip), len(expected))
 
         full()
@@ -385,6 +401,15 @@ def check_hierarchy():
         assert 'working ' in live[21] and live[21].endswith('^O all · ^P logs · /context'), 'status above composer'
         assert live[22] == live[24] == '─'*108 and live[23].startswith('↳ ')
         assert live[25].startswith('◆ Hanu  /tmp/project (main)') and '━━────── ~22%  209k/922k' in live[25] and 'fixture · ' in live[25]
+        assert live[20] == '' and '▕' not in live[20]
+        assert [int(m[1]) for row in live if (m := re.match(r'│ #(\d+) ', row))] == [61, 62, 63]
+        title = next(row for row in live if '64 calls' in row)
+        assert title.endswith('──') and '^O' not in title and '^P' not in title
+        assert screen.count('^O all') == screen.count('^P logs') == 1
+        running = next(i for i,row in enumerate(live) if 'probe64.zig' in row)
+        assert re.search(r'out \d+s ago · \d+s/120s', live[running]), live[running]
+        bg = '48;2;229;239;246m'
+        assert [i for i,row in enumerate(raw) if bg in row] == [running]
         amber = next(row for row in raw if 'exit=1' in row)
         assert '38;2;154;96;22m' in amber and '38;2;166;61;87m' not in amber
         y, row = next((y,row) for y,row in enumerate(live, 1) if 'probe63.zig' in row)
@@ -404,6 +429,7 @@ def check_hierarchy():
         full()
         send(b'\x1b[5~')  # PgUp within the expanded group in the original 108x26 pane
         original = full()[0]
+        assert original[20] == '' and any('▕' in r for r in original[:20])
         assert re.match(r'│ #\d+ ', original[0]) and '↑ ' in original[21]
         at = len(t.raw)
         (project / 'pulse').touch()
@@ -418,37 +444,65 @@ def check_hierarchy():
         send(b'\x1b[A\x1b[A')
         logs, _ = full()
         assert '62/64' in logs[0] and any('#62 OK $g(){ git --no-optional-locks' in row for row in logs)
-        send(b'c')
+        send(b'f')
+        issues = full()[0]
+        assert '1/1' in issues[0] and '#41 exit=1' in issues[2] and 'retained' in issues[-1]
+        send(b'/missing41')
+        assert '1/1' in full()[0][0]
+        send(b'\rc')
+        copied(b'y', commands[41])
+        send(b'\x1b', '▸'.encode())  # wait for the picker, not a pending diff or the Esc deadline
+        restored = full()[0]
+        assert '1/1' in restored[0] and '#41 exit=1' in restored[2] and 'f issues' in restored[-1] and '/missing41' in restored[-1]
+        send(b'f/\x1b[200~cbfqynN/\x1b[201~')
+        empty = full()[0]
+        assert '0/0' in empty[0] and 'cbfqynN/' in empty[-1] and not any(' $' in row for row in empty)
+        send(b'\x1b', '▸'.encode())
+        assert '/missing41' in full()[0][-1]
+        send(b'/ARCHIVE-MIDDLE-62')
+        assert '0/0' in full()[0][0], 'the list must not walk unretained spill data'
+        send(b'\r/FIRST-62')
+        matched = full()[0]
+        assert '1/1' in matched[0] and '#62 OK' in matched[2] and 'retained' in matched[-1]
+        send(b'\r/#62\rc')
         command_page = full()[0]
         assert 'Bash command' in command_page[0] and 'c command' not in command_page[-1]
         copied(b'y', commands[62])
         send(b'b')
+        restored = full()[0]
+        assert '1/1' in restored[0] and '#62 OK' in restored[2] and '/#62' in restored[-1]
         send(b'\r', b'512 KiB')
         header = '\n'.join(full()[0])
         assert 'FIRST-62' in header and 'bytes 0..524288' in header
         send(b'\x1b[F', b'LAST-62')
+        send(b'\x1b', '▸'.encode())  # wait for the picker, not a pending diff or the Esc deadline
+        restored = full()[0]
+        assert '1/1' in restored[0] and '#62 OK' in restored[2] and '/#62' in restored[-1]
         send(b'q')
+        print('live f and /: issues #41, retained output and ordinal #62, empty paste, c/b and pager/Esc restored', flush=True)
         print('picker #62: exact multiline command via c/y; archive first 512 KiB + real EOF',flush=True)
 
         # Six transcript lines, so scrolling three rows targets the oldest
         # live-tail success. It is not an anomaly, nor explicitly expanded.
-        full(11)
+        full(12)
         send(b'\x1b[<64;2;2M')
-        pin = full(11)[0][0]
-        assert 'probe61.zig' in pin, pin
+        pin = full(12)[0][0]
+        assert pin.startswith('│ #61 · … cat src/probe61.zig'), pin
         (project / 'release64').touch()
         wait(lambda: (project / 'reached70').exists(), 'seventieth command')
-        anchored = full(11)[0]
+        anchored = full(12)[0]
         assert anchored[0] == pin, ('call anchor drift', pin, anchored)
-        assert '↓ new output' in anchored[6], anchored
-        print('pin #61 across 64→70:',pin,anchored[6],flush=True)
+        assert '↓ new output' in anchored[7], anchored
+        print('pin #61 across 64→70:',pin,anchored[7],flush=True)
         send(b'\x1b[F')
         current = '\n'.join(full()[0])
         assert 'probe61.zig' not in current and 'probe70.zig' in current and 'new output' not in current
         at = len(t.raw)
         (project / 'release70').touch()
         t.until(at, [t.osc('done')])
-        finished = full()[0]
+        finished, quiet_raw = full()
+        assert all(bg not in row for row in quiet_raw) and not finished[20]
+        assert finished[21].endswith('^O expand · ^P logs · /context')
         print('108x26 done:\n'+'\n'.join(row for row in finished if row),flush=True)
         assert sum(row.startswith('│') for row in finished)==2 and answer_text in finished
         assert '▸ Bash · 70 calls · 1 exit≠0' in '\n'.join(finished) and '^O expand · ^P logs' in '\n'.join(finished)
@@ -465,5 +519,35 @@ def check_hierarchy():
         send(b'\x0f'); assert '#70 ' not in '\n'.join(full()[0])
         assert len(lab.wires)==4 and all(p.read_bytes()==data for p,data in snapshots.items())
         print(f'70 calls /copy bash {len(final_output)} bytes including spill middle, /copy answer, unchanged journal/context/logs',flush=True)
+
+        at = t.submit('READY BURST', 'working')
+        try:
+            t.until(at, [b'LIVE-QUEUE'], 5)
+            # The command itself mentions the marker, so wait for a preview too.
+            t.until(at, [b' ago'], 5)
+            queue, queue_raw = full()
+            print('108x26 102 real ready notices:\n'+'\n'.join(queue),flush=True)
+            summary = next(r for r in queue if '102 calls' in r)
+            assert all(part in summary for part in ('1 no exit','1 running','100 queued')), summary
+            assert sum('QUEUED' in r for r in queue) == 2 and not queue[20]
+            hard = next(i for i,r in enumerate(queue) if 'NO_EXIT' in r)
+            live_index = next(i for i,r in enumerate(queue) if 'echo LIVE-QUEUE' in r)
+            assert queue[live_index+1].endswith('LIVE-QUEUE') and ' ago' in queue[live_index]
+            assert [i for i,r in enumerate(queue_raw) if bg in r] == [hard,live_index]
+            send(b'/theme sky\r')
+            custom, custom_raw = full()
+            assert 'theme: sky' in custom[21]
+            assert [i for i,r in enumerate(custom_raw) if '48;2;18;52;86m' in r] == [hard,live_index]
+            send(b'\x10f')
+            errors = full()[0]
+            assert '/2' in errors[0] and '#41 exit=1' in errors[2] and '#71 NO_EXIT' in errors[3]
+            send(b'q')
+        finally:
+            (project/'finish-queue').touch()
+        t.until(at,[t.osc('done')])
+        after = full()[0]
+        assert 'QUEUE DONE' in after and 'done · 1 no exit' in after[21]
+        assert len(lab.wires) == 6
+        print('102 ready: red hard and running heads only (mist and sky); two queued rows; f excludes all queued', flush=True)
 
 if __name__=='__main__':main()

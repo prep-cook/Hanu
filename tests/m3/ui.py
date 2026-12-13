@@ -66,10 +66,11 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             assert 'Bash log pager' not in txt and '^O bash · ^P logs · /context' in txt
             assert '│ Bash · cd known' in txt and '╭─ Bash' not in txt and 'PAGER-END' not in txt
             rows=txt.splitlines();state_y=next(i for i,line in enumerate(rows) if '^O bash' in line)
+            assert not rows[state_y-1].strip(), 'missing transcript breathing row'
             assert set(rows[state_y+1])==set(rows[state_y+3])=={'─'} and rows[state_y+2].startswith('❯')
             assert rows[state_y+4].startswith('◆ Hanu') and '/?' in rows[state_y+4] and 'turn ' not in rows[state_y+4]
             keys('ctrl+o');find('PAGER-END');keys('ctrl+o');assert 'PAGER-END' not in find('^O bash')
-            send('/context');txt=find('Context ·');assert '8 MiB' in txt and '1 opaque blobs' in txt and '1 context edits' in txt and 'env_delta' in txt and 'summary before card' in txt;keys('end');keys('home');keys('esc');find('BASE-ANSWER')
+            send('/context');txt=find('Context ·');assert '8 MiB' in txt and '1 opaque blobs' in txt and '1 context edits' in txt and 'env_delta' in txt and 'turn 2' in txt and 'summary before card' in txt;keys('end');keys('home');keys('esc');find('BASE-ANSWER')
             size=journal.stat().st_size;send('/image pair.png');assert '▀▀' in find('pair.png · 2×2')
             assert len(lab.wires)==2 and journal.stat().st_size==size
             send('/branch feature');find('(feature)');assert journal.stat().st_size==size;send('OTHER');status('done');m2,_,_=lab.snapshot(sd,'feature');assert m1['head']!=m2['head']

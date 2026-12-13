@@ -15,6 +15,7 @@ const Entry = struct { id: m.NodeId, label: []const u8 };
 const Kind = enum { tree, context, logs, pager, command, help };
 const Archive = @import("pager.zig");
 const Find = @import("find.zig");
+const Bookmark = struct { only: bool = false, query: Find.Query = .{}, top: usize = 0 };
 kind: Kind,
 a: A,
 info: Doc = .{},
@@ -27,13 +28,19 @@ entries: std.ArrayList(Entry) = .empty,
 // App holds the view mutex for all modal input and painting. Keep ordinals,
 // never pointers into the growing transcript or copies of unselected logs.
 view: ?*View = null,
-from_logs: bool = false,
+// Picker coordinates are visible positions. The pager retains a raw call
+// index and a small return bookmark, never the match list or log contents.
+back: ?Bookmark = null,
+only: bool = false,
+matches: ?std.ArrayList(usize) = null,
+remap: ?usize = null,
 top: usize = 0,
 selected: usize = 0,
 page: usize = 1,
 
 pub fn deinit(o: *O) void {
     if (o.archive) |arc| arc.close(o.a);
+    if (o.matches) |*list| list.deinit(o.a);
     for (o.entries.items) |e| o.a.free(e.label);
     o.entries.deinit(o.a);
     o.body.deinit(o.a);
@@ -138,28 +145,85 @@ fn picker(o: *const O) bool {
 }
 fn entryCount(o: *const O) usize {
     if (o.kind == .tree) return o.entries.items.len;
+    if (o.kind == .logs) if (o.matches) |list| return list.items.len;
     return if (o.view) |ui| ui.calls.items.len else 0;
 }
-pub fn focusedCall(o: *const O) ?usize {
-    if ((o.kind == .logs or o.kind == .pager or o.kind == .command) and o.selected < o.entryCount()) return o.view.?.callAt(o.selected).serial;
-    return null;
+fn rawIndex(o: *const O, visible: usize) usize {
+    return if (o.matches) |list| list.items[visible] else visible;
 }
-pub fn followCall(o: *O, serial: usize) void {
-    if (o.focusedCall() == serial) return;
-    for (0..o.entryCount()) |i| if (o.view.?.callAt(i).serial == serial) {
-        o.selected = i;
-        return;
-    };
-    o.selected = if (o.kind == .logs) @min(o.selected, o.last()) else std.math.maxInt(usize);
+pub fn selectedCall(o: *const O) usize {
+    return o.remap orelse if (o.selected < o.entryCount()) o.rawIndex(o.selected) else 0;
+}
+pub fn focusedCall(o: *const O) ?usize {
+    if (o.kind != .logs and o.kind != .pager and o.kind != .command) return null;
+    const ui = o.view orelse return null;
+    const i = if (o.kind == .logs) o.selectedCall() else o.selected;
+    return if (i < ui.calls.items.len) ui.callAt(i).serial else null;
+}
+pub fn followCall(o: *O, serial: ?usize) void {
+    if (o.kind != .logs and o.kind != .pager and o.kind != .command) return;
+    const ui = o.view orelse return;
+    var raw = if (o.kind == .logs) o.selectedCall() else o.selected;
+    if (serial != null and o.focusedCall() != serial) {
+        raw = for (0..ui.calls.items.len) |i| {
+            if (ui.callAt(i).serial == serial) break i;
+        } else std.math.maxInt(usize);
+    }
+    if (o.kind != .logs) {
+        o.selected = raw;
+    } else if (o.matches == null and o.remap == null) {
+        o.selected = @min(raw, o.last());
+    } else o.remap = raw;
+}
+fn query(o: *const O) *const Find.Query {
+    return if (o.find.input) |*q| q else &o.find.query;
+}
+// Coalesce pasted characters and background updates. No scanning on a clock
+// tick, no archive access, and a following key need not wait for a paint.
+fn refresh(o: *O) !void {
+    if (o.kind != .logs) return;
+    const raw = o.remap orelse return;
+    const q = o.query();
+    if (o.only or q.len != 0) {
+        if (o.matches == null) o.matches = .empty;
+        const list = &o.matches.?;
+        list.clearRetainingCapacity();
+        var pos: usize = 0;
+        if (o.view) |ui| for (0..ui.calls.items.len) |i| {
+            const b = ui.callAt(i);
+            if (o.only and !b.exceptional()) continue;
+            if (q.len != 0) {
+                var buf: [32]u8 = undefined;
+                const number = try std.fmt.bufPrint(&buf, "#{d}", .{b.ordinal});
+                if (q.find(number, false) == null and q.find(b.cmd, false) == null and q.find(b.doc.text.items, false) == null) continue;
+            }
+            if (i <= raw) pos = list.items.len;
+            try list.append(o.a, i);
+        };
+        o.selected = pos;
+    } else {
+        if (o.matches) |*list| list.deinit(o.a);
+        o.matches = null;
+        o.selected = @min(raw, o.last());
+    }
+    o.remap = null;
+    o.selection.clear();
+}
+pub fn bookmark(o: *const O) ?Bookmark {
+    return if (o.kind == .logs) .{ .only = o.only, .query = o.find.query, .top = o.top } else o.back;
+}
+pub fn logs(a: A, ui: *View, selected: usize, origin: ?Bookmark) O {
+    const saved = origin orelse Bookmark{};
+    return .{ .kind = .logs, .view = ui, .a = a, .only = saved.only, .find = .{ .query = saved.query }, .top = saved.top, .selected = selected, .remap = if (origin != null) selected else null };
 }
 fn backToLogs(o: *const O) bool {
-    return o.kind == .command or (o.kind == .pager and (o.from_logs or o.entryCount() > 1));
+    return o.kind == .command or (o.kind == .pager and (o.back != null or o.entryCount() > 1));
 }
 // Pin metadata when it fits. In a short window scroll it with the text
 // without adding host labels to the searchable/copyable body.
 fn scrollHeader(o: *const O) usize {
     const n = o.info.rows.items.len;
-    return if (!o.picker() and n >= o.height -| 3) n else 0;
+    return if (!o.picker() and o.height > 4 and n >= o.height - 3) n else 0;
 }
 fn totalRows(o: *const O) usize {
     if (o.picker()) return o.entryCount();
@@ -196,6 +260,7 @@ fn syncTop(o: *O) void {
     o.selection.port.top = o.top;
 }
 pub fn scroll(o: *O, by: i64) !void {
+    try o.refresh();
     o.find.moved();
     const pos = if (o.picker()) &o.selected else &o.top;
     if (o.archive) |*arc| {
@@ -235,6 +300,11 @@ pub fn selectionRow(o: *const O, index: usize) ?Selection.Row {
 }
 pub fn mouse(o: *O, m_event: @import("input.zig").Mouse) !bool {
     const ui = o.view orelse return false;
+    if (o.remap != null) {
+        try o.refresh();
+        o.syncTop();
+        o.selection.port.total = o.totalRows();
+    }
     const ms = Io.Clock.awake.now(ui.io).toMilliseconds();
     switch (o.selection.mouse(o, m_event, ms, !o.picker())) {
         .none => return false,
@@ -257,32 +327,41 @@ pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
         return .none;
     }
     o.selection.clear();
-    if (!o.picker() and o.find.input != null) {
-        if (o.find.edit(k, pasted)) try o.seek(false);
+    if (o.kind != .tree and o.find.input != null) {
+        const accepted = o.find.edit(k, pasted);
+        if (o.kind == .logs) o.remap = o.selectedCall() else if (accepted) try o.seek(false);
         return .none;
     }
     if (pasted) return .none;
+    try o.refresh();
+    if (o.kind == .logs and k.matches('f', .{})) {
+        o.remap = o.selectedCall();
+        o.only = !o.only;
+        return .none;
+    }
+    if (o.kind != .tree and k.matches('/', .{})) {
+        if (o.kind == .logs) o.remap = o.selectedCall();
+        o.find.input = .{};
+        return .none;
+    }
     // Use a separate document so even very long, multiline commands are
     // searchable and copyable, without contaminating the output clipboard.
     if ((o.kind == .logs or o.kind == .pager) and k.matches('c', .{}) and o.selected < o.entryCount()) {
-        var cmd: O = .{ .a = o.a, .kind = .command, .view = o.view, .selected = o.selected, .from_logs = true };
+        var cmd: O = .{ .a = o.a, .kind = .command, .view = o.view, .selected = o.selectedCall(), .back = o.bookmark() };
         errdefer cmd.deinit();
-        try cmd.body.replace(o.a, o.view.?.callAt(o.selected).cmd);
+        try cmd.body.replace(o.a, o.view.?.callAt(cmd.selected).cmd);
         o.deinit();
         o.* = cmd;
         return .none;
     }
     if (!o.picker()) {
-        if (k.matches('/', .{})) {
-            o.find.input = .{};
-            return .none;
-        }
         const prev = k.matches('N', .{}) or k.matches('n', .{ .shift = true });
         if (prev or k.matches('n', .{})) {
             try o.seek(prev);
             return .none;
         }
     }
+    if (k.codepoint == v.Key.escape and o.back != null) return .logs;
     if (k.matches('q', .{}) or k.codepoint == v.Key.escape) return .close;
     if (o.backToLogs() and (k.matches('b', .{}) or k.matches(v.Key.backspace, .{}))) return .logs;
     switch (k.codepoint) {
@@ -322,6 +401,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         o.selection = .{};
         return;
     }
+    try o.refresh();
     if (o.picker()) o.selected = @min(o.selected, o.last());
     const title: []const u8 = switch (o.kind) {
         .tree => "Rewind · committed boundary tree",
@@ -372,7 +452,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     }
     o.syncTop();
     for (o.info.rows.items[@min(header, o.top)..]) |row| {
-        if (y >= footer or (o.picker() and y >= port.y)) break;
+        if (o.height <= 4 or y >= footer or (o.picker() and y >= port.y)) break;
         o.info.paint(pal, body, y, row, .{ .fg = pal.subtle }, links);
         y += 1;
     }
@@ -387,7 +467,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
             const row = theme.strip(body, 2, body.width);
             const style: v.Style = .{ .fg = if (active) pal.text else pal.subtle, .bg = if (active) pal.selection_bg else .default };
             if (o.kind == .logs) {
-                try o.view.?.logRow(frame, row, y, i, style);
+                try o.view.?.logRow(frame, row, y, o.rawIndex(i), style);
             } else try Doc.label(frame, pal, row, y, o.entries.items[i].label, style, links);
             y += 1;
         }
@@ -405,20 +485,20 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     if (footer == win.height) return;
     const hint = if (o.view != null and o.view.?.feedback.items.len != 0)
         o.view.?.feedback.items
+    else if (o.kind == .logs and o.find.input != null)
+        try frame.print(" /{s} · # / command / retained output · Enter apply · Esc cancel", .{o.query().text()})
     else if (o.kind == .logs)
-        " ↑/↓ · PgUp/PgDn · Enter log · c command · Esc/q closes"
+        try frame.print(" f {s} · /{s} (retained) · ↑/↓ · Enter log · c command · Esc/q closes", .{ if (o.only) @as([]const u8, "issues") else "all", o.query().text() })
     else if (o.picker())
         " ↑/↓ · PgUp/PgDn · Enter selects · Esc/q closes"
     else if (try o.find.hint(frame)) |msg|
         msg
-    else if (o.kind == .command)
-        " b calls · y copy · / find · n/N next/prev · PgUp/PgDn · Home/End · wheel · Esc/q closes"
-    else if (o.backToLogs())
-        " b calls · c command · y copy · / find · n/N next/prev · PgUp/PgDn · Home/End · wheel · Esc/q closes"
-    else if (o.kind == .pager)
-        " c command · y copy · / find · n/N next/prev · PgUp/PgDn · Home/End · wheel · Esc/q closes"
     else
-        " y copy · / find · n/N next/prev · PgUp/PgDn · Home/End · wheel · Esc/q closes";
+        try frame.print("{s}{s} y copy · / find · n/N next/prev · {s}", .{
+            if (o.backToLogs()) @as([]const u8, " b calls ·") else "",
+            if (o.kind == .pager) @as([]const u8, " c command ·") else "",
+            if (o.back != null) @as([]const u8, "Esc back · q closes") else "PgUp/PgDn · Home/End · wheel · Esc/q closes",
+        });
     _ = pal.write(win, footer, 0, try Doc.single(frame, hint), .{ .fg = pal.subtle });
 }
 
@@ -993,4 +1073,25 @@ test "archive y restores only TABs in the loaded window, not decoder look-behind
     const record = try @import("term_proto").clipboard(a, tail);
     defer a.free(record);
     try t.expectEqualStrings(record, ui.pending.items);
+}
+
+test "tiny modal windows keep one usable row, not just the title and metadata" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var screen = try v.Screen.init(a, .{ .cols = 32, .rows = 6, .x_pixel = 0, .y_pixel = 0 });
+    const w: v.Window = .{ .screen = &screen, .width = 32, .height = 6, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    try ui.update(.{ .tool_call = .{ .call_id = "a", .args = .{ .command = "cmd" } } });
+    for ([_]Kind{ .logs, .pager, .command }) |kind| {
+        var o: O = .{ .a = a, .kind = kind, .view = &ui };
+        if (kind == .pager) try o.info.replace(a, "inline output");
+        try o.body.replace(a, "XYZ");
+        for (1..5) |rows| for (1..33) |cols| {
+            const win = w.child(.{ .height = @intCast(rows), .width = @intCast(cols) });
+            try o.render(a, win, ui.palette());
+            try t.expectEqualStrings(if (kind == .logs) "▸" else "X", win.readCell(0, o.selection.port.y).?.char.grapheme);
+        };
+    }
 }
