@@ -9,7 +9,12 @@ const mem = std.mem;
 const Session = @This();
 const max_record = 64 * 1024 * 1024;
 const Branch = struct { name: []const u8, head: m.NodeId };
+pub const Identity = struct { role: m.Role = .agent, env_hash_version: u8 = 2 };
+
 pub const Meta = struct {
+    role: ?m.Role = null,
+    env_hash_version: u8 = 1,
+
     head: m.NodeId,
     branch: []const u8,
     branches: []const Branch,
@@ -27,6 +32,14 @@ pub const Meta = struct {
     usage: m.MeterSnapshot = .{},
     context_edits: u64 = 0,
     cwd: []const u8 = "",
+    fn identity(meta: *const Meta) !Identity {
+        return switch (meta.env_hash_version) {
+            1 => if (meta.role == null) .{ .env_hash_version = 1 } else error.InvalidMeta,
+            2 => .{ .role = meta.role orelse return error.InvalidMeta },
+            else => error.InvalidMeta,
+        };
+    }
+
     fn clearIntents(meta: *Meta) void {
         meta.intents = &.{};
         meta.intent_details = &.{};
@@ -86,15 +99,26 @@ pub fn close(s: *Session) void {
     s.dir.close(s.io);
     s.* = undefined;
 }
-pub fn create(a: A, io: Io, dir: Io.Dir, init: m.SessionInit) !Session {
+pub fn create(a: A, io: Io, dir: Io.Dir, init: m.SessionInit, role: m.Role) !Session {
     var s = try handles(a, io, dir, .create);
     errdefer s.close();
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
+    s.meta.role = role;
+    s.meta.env_hash_version = 2;
     _ = try s.publish(ar.allocator(), &.{.{ .id = .root, .parent_id = null, .kind = .{ .session_init = init } }});
     return s;
 }
-pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash) !Session {
+/// Read-only preflight for selecting prompt and fingerprint. Rechecked under the journal lock.
+pub fn inspectIdentity(a: A, io: Io, dir: Io.Dir) !Identity {
+    var ar = std.heap.ArenaAllocator.init(a);
+    defer ar.deinit();
+    const file = try fs.bounded(ar.allocator(), io, dir, "meta.json", c.max_bytes);
+    if (file.oversize) return error.InvalidMeta;
+    const meta = try std.json.parseFromSliceLeaky(Meta, ar.allocator(), file.bytes, .{});
+    return meta.identity();
+}
+pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash, expected: ?Identity) !Session {
     var s = try handles(a, io, dir, .recover);
     errdefer s.close();
     var ar = std.heap.ArenaAllocator.init(a);
@@ -103,6 +127,8 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash) !Session {
     const meta_file = try fs.bounded(tmp, io, s.dir, "meta.json", c.max_bytes);
     if (meta_file.oversize) return error.InvalidMeta;
     const meta = try std.json.parseFromSliceLeaky(Meta, s.meta_mem.allocator(), meta_file.bytes, .{ .allocate = .alloc_always });
+    const actual = try meta.identity();
+    if (expected) |identity| if (!std.meta.eql(identity, actual)) return error.RoleMismatch;
     const scan = try s.scanJournal(a, null);
     if (s.nodes.items.len == 0 or !s.nodes.items[0].kind.session_init.base_env_hash.eql(base_env_hash)) return error.BaseEnvironmentMismatch;
     s.meta = meta;
@@ -570,7 +596,11 @@ pub fn selectHead(s: *Session, name: []const u8, head: m.NodeId, joined: ?Joined
     const snap = try s.project(a, s.tree(), head);
     if (!snap.closed) return error.OpenTurn;
     const old = s.meta.epoch;
-    const next: Meta = .{ .record_tip = s.meta.record_tip, .unpublished = s.meta.unpublished, .epoch = try advance(old), .head = head, .branch = name, .branches = s.meta.branches, .context_hash = s.meta.context_hash, .intents = s.meta.intents };
+    var next = s.meta;
+    next.epoch = try advance(old);
+    next.head = head;
+    next.branch = name;
+    next.status = .idle;
     try s.point(a, next, snap);
     s.active = false;
     s.removeDraft(old);

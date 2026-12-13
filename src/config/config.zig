@@ -4,6 +4,9 @@ const Io = std.Io;
 const Env = std.process.Environ.Map;
 const Allocator = std.mem.Allocator;
 const mem = std.mem;
+pub const advisor = @import("advisor.zig");
+pub const models = @import("models.zig");
+pub const default_aa_env = "ARTIFICIAL_ANALYSIS_API_KEY";
 pub const skills = @import("skills.zig");
 
 const provider = @import("hanu_provider");
@@ -28,7 +31,7 @@ fn themeName(name: []const u8) ![]const u8 {
 }
 
 // Keep the winning value in its original unit until the window is final.
-const SoftBudget = union(enum) {
+pub const SoftBudget = union(enum) {
     off,
     tokens: u64,
     ratio: []const u8, // Fractional digits borrow the JSON arena, environment or argv through resolve.
@@ -38,7 +41,7 @@ const SoftBudget = union(enum) {
         return text.len != 0;
     }
 
-    fn parse(text: []const u8) !SoftBudget {
+    pub fn parse(text: []const u8) !SoftBudget {
         if (mem.eql(u8, text, "0")) return .off;
         if (mem.cutPrefix(u8, text, "0.")) |fraction| {
             if (!digits(fraction) or mem.allEqual(u8, fraction, '0')) return error.InvalidConfig;
@@ -48,7 +51,7 @@ const SoftBudget = union(enum) {
         return .{ .tokens = std.fmt.parseUnsigned(u64, text, 10) catch return error.InvalidConfig };
     }
 
-    fn resolve(b: SoftBudget, window: u64) !u64 {
+    pub fn resolve(b: SoftBudget, window: u64) !u64 {
         return switch (b) {
             .off => 0,
             .tokens => |n| if (window != 0 and n > window) error.InvalidConfig else n,
@@ -71,7 +74,15 @@ const SoftBudget = union(enum) {
     }
 };
 
+// Each assignment belongs to the effective model of its own layer, not an argv position.
+const Layer = struct {
+    id: []const u8 = "",
+    window: ?u64 = null,
+    budget: ?SoftBudget = null,
+    effort: ?[]const u8 = null,
+};
 const Patch = struct {
+    aa_api_key_env: ?[]const u8 = null,
     // An absent key inherits; explicit null and JSON byte arrays are not names.
     theme: struct {
         value: ?[]const u8 = null,
@@ -109,6 +120,7 @@ const Settings = struct {
     theme: []const u8 = "main",
     base_url: []const u8 = "http://127.0.0.1:8317/v1",
     api_key_env: []const u8 = "HANU_API_KEY",
+    aa_api_key_env: []const u8 = default_aa_env,
     model: []const u8 = "gpt-5.4",
     context_window: u64 = 0,
     context_budget: u64 = 0,
@@ -121,18 +133,34 @@ const Settings = struct {
     skills_dirs: []const []const u8 = &.{ "~/.agents/skills", ".hanu/skills" },
     retry: Retry = .{},
 
-    fn read(s: *Settings, arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, budget: *SoftBudget) !void {
+    fn read(s: *Settings, arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, layer: *Layer, user: bool, directory_only: bool) !void {
         const bytes = dir.readFileAlloc(io, path, arena, .limited(64 * 1024)) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
         };
+        if (directory_only) {
+            const Gateway = struct { base_url: ?[]const u8 = null, api_key_env: ?[]const u8 = null, aa_api_key_env: ?[]const u8 = null, extra_headers: ?std.json.Value = null };
+            const p = try std.json.parseFromSliceLeaky(Gateway, arena, bytes, .{ .ignore_unknown_fields = true });
+            if (p.base_url) |url| s.base_url = url;
+            if (p.api_key_env) |v| s.api_key_env = v;
+            if (p.aa_api_key_env) |v| {
+                if (!user) return error.InvalidConfig;
+                s.aa_api_key_env = v;
+            }
+            if (p.extra_headers) |h| try s.headers(arena, h);
+            return;
+        }
         const patch = std.json.parseFromSliceLeaky(Patch, arena, bytes, .{}) catch |err| switch (err) {
             error.InvalidEnumTag => return error.InvalidConfig,
             else => return err,
         };
         if (patch.theme.value) |name| s.theme = name;
-        if (patch.context_budget.value) |v| budget.* = v;
-        inline for (.{ "base_url", "api_key_env", "model", "context_window", "transport", "skills_dirs", "reasoning_effort", "store", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
+        if (patch.aa_api_key_env) |v| {
+            if (!user) return error.InvalidConfig;
+            s.aa_api_key_env = v;
+        }
+        layer.* = .{ .id = patch.model orelse s.model, .budget = patch.context_budget.value, .window = patch.context_window, .effort = patch.reasoning_effort };
+        inline for (.{ "base_url", "api_key_env", "model", "transport", "skills_dirs", "store", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
             if (@field(patch, k)) |v| {
                 @field(s, k) = v;
             };
@@ -187,6 +215,8 @@ pub fn endpoints(arena: Allocator, url: []const u8) !Endpoints {
 
 pub const Config = struct {
     settings: Settings,
+    directory: models.Directory,
+    cache_dir: ?[]const u8,
     urls: Endpoints,
     config_dir: ?[]const u8,
     session_root: ?[]const u8, // No persistent sessions without an absolute data home.
@@ -207,32 +237,42 @@ fn absolute(env: *const Env, key: []const u8) ?[]const u8 {
 }
 
 pub fn load(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8) !Config {
+    return resolve(arena, io, project, env, flags, .run);
+}
+const Purpose = enum { run, diagnostic, models };
+pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, purpose: Purpose) !Config {
     const home = absolute(env, "HOME") orelse "";
     var s: Settings = .{};
-    var budget: SoftBudget = .off;
+    var layers: [4]Layer = @splat(.{});
+    const cli = &layers[3];
+    const directory_only = purpose == .models;
     const config_dir = if (absolute(env, "XDG_CONFIG_HOME")) |root|
         try Io.Dir.path.join(arena, &.{ root, "hanu" })
     else if (home.len != 0)
         try Io.Dir.path.join(arena, &.{ home, ".config/hanu" })
     else
         null;
-    if (config_dir) |dir| try s.read(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" }), &budget);
-    try s.read(arena, io, project, ".hanu/config.json", &budget);
+    if (config_dir) |dir| try s.read(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" }), &layers[0], true, directory_only);
+    try s.read(arena, io, project, ".hanu/config.json", &layers[1], false, directory_only);
     s.base_url = env.get("HANU_BASE_URL") orelse s.base_url;
     s.api_key_env = env.get("HANU_API_KEY_ENV") orelse s.api_key_env;
-    s.model = env.get("HANU_MODEL") orelse s.model;
-    if (env.get("HANU_CONTEXT_WINDOW")) |v| s.context_window = try std.fmt.parseUnsigned(u64, v, 10);
-    if (env.get("HANU_CONTEXT_BUDGET")) |v| budget = try SoftBudget.parse(v);
-    if (env.get("HANU_THEME")) |v| s.theme = try themeName(v);
-    if (env.get("HANU_TRANSPORT")) |v| s.transport = try parseTransport(v);
-    if (env.get("HANU_AUTO_RETRY")) |v| s.retry.enabled = try parseBool(v);
-    if (env.get("HANU_RETRY_MAX")) |v| s.retry.max_attempts = try std.fmt.parseUnsigned(u8, v, 10);
-    if (env.get("HANU_RETRY_MAX_DELAY_MS")) |v| s.retry.max_delay_ms = try std.fmt.parseUnsigned(u32, v, 10);
+    s.aa_api_key_env = env.get("HANU_AA_API_KEY_ENV") orelse s.aa_api_key_env;
+    if (!directory_only) {
+        s.model = env.get("HANU_MODEL") orelse s.model;
+        layers[2].id = s.model;
+        if (env.get("HANU_CONTEXT_WINDOW")) |v| layers[2].window = try std.fmt.parseUnsigned(u64, v, 10);
+        if (env.get("HANU_CONTEXT_BUDGET")) |v| layers[2].budget = try SoftBudget.parse(v);
+        if (env.get("HANU_THEME")) |v| s.theme = try themeName(v);
+        if (env.get("HANU_TRANSPORT")) |v| s.transport = try parseTransport(v);
+        if (env.get("HANU_AUTO_RETRY")) |v| s.retry.enabled = try parseBool(v);
+        if (env.get("HANU_RETRY_MAX")) |v| s.retry.max_attempts = try std.fmt.parseUnsigned(u8, v, 10);
+        if (env.get("HANU_RETRY_MAX_DELAY_MS")) |v| s.retry.max_delay_ms = try std.fmt.parseUnsigned(u32, v, 10);
 
-    s.reasoning_effort = env.get("HANU_REASONING_EFFORT") orelse s.reasoning_effort;
-    if (env.get("HANU_STORE")) |v| s.store = try parseBool(v);
-    if (env.get("HANU_WS_SOFT_TTL_S")) |v| s.ws_soft_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
-    if (env.get("HANU_WS_IDLE_TTL_S")) |v| s.ws_idle_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
+        layers[2].effort = env.get("HANU_REASONING_EFFORT");
+        if (env.get("HANU_STORE")) |v| s.store = try parseBool(v);
+        if (env.get("HANU_WS_SOFT_TTL_S")) |v| s.ws_soft_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
+        if (env.get("HANU_WS_IDLE_TTL_S")) |v| s.ws_idle_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
+    }
     if (env.get("HANU_EXTRA_HEADERS")) |v| try s.headers(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, v, .{}));
     var i: usize = 0;
     while (i < flags.len) : (i += 1) {
@@ -257,17 +297,18 @@ pub fn load(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: [
         } else if (mem.eql(u8, arg, "--model")) {
             s.model = v;
         } else if (mem.eql(u8, arg, "--context-window")) {
-            s.context_window = try std.fmt.parseUnsigned(u64, v, 10);
+            cli.window = try std.fmt.parseUnsigned(u64, v, 10);
         } else if (mem.eql(u8, arg, "--context-budget")) {
-            budget = try SoftBudget.parse(v);
+            cli.budget = try SoftBudget.parse(v);
         } else if (mem.eql(u8, arg, "--api-key-env")) {
             s.api_key_env = v;
         } else if (mem.eql(u8, arg, "--theme")) {
             s.theme = try themeName(v);
         } else if (mem.eql(u8, arg, "--transport")) {
             s.transport = try parseTransport(v);
-        } else if (mem.eql(u8, arg, "--reasoning-effort")) {
-            s.reasoning_effort = v;
+        } else if (mem.eql(u8, arg, "--reasoning-effort") or mem.eql(u8, arg, "--effort")) {
+            if (cli.effort != null) return error.DuplicateOption;
+            cli.effort = v;
         } else if (mem.eql(u8, arg, "--ws-soft-ttl-s")) {
             s.ws_soft_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
         } else if (mem.eql(u8, arg, "--ws-idle-ttl-s")) {
@@ -276,12 +317,30 @@ pub fn load(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: [
             try s.headers(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, v, .{}));
         } else return error.UnknownOption;
     }
-    s.context_budget = try budget.resolve(s.context_window);
+    cli.id = s.model;
+    const dir = if (purpose == .diagnostic) models.Directory.empty else try models.loadDirectory(arena, io, project, config_dir);
+    if (!directory_only) {
+        const entry = dir.get(s.model) orelse models.Entry{};
+        var budget = entry.context_budget orelse SoftBudget.off;
+        var effort: ?[]const u8 = null;
+        s.context_window = entry.context_window orelse 0;
+        for (layers) |layer| {
+            if (!mem.eql(u8, layer.id, s.model)) continue;
+            if (layer.window) |v| s.context_window = v;
+            if (layer.budget) |v| budget = v;
+            if (layer.effort) |v| effort = v;
+        }
+        s.context_budget = try budget.resolve(s.context_window);
+        s.reasoning_effort = try entry.select(effort);
+    }
     try s.retry.validate();
-    if (s.ws_soft_ttl_s == 0 or s.ws_idle_ttl_s == 0 or std.meta.stringToEnum(enum { none, minimal, low, medium, high, xhigh, max }, s.reasoning_effort) == null) return error.InvalidConfig;
-    if (s.model.len == 0 or s.api_key_env.len == 0 or mem.findAny(u8, s.api_key_env, "=\x00") != null) return error.InvalidConfig;
+    if (s.ws_soft_ttl_s == 0 or s.ws_idle_ttl_s == 0) return error.InvalidConfig;
+    if (!models.validId(s.model) or s.api_key_env.len == 0 or mem.findAny(u8, s.api_key_env, "=\x00") != null) return error.InvalidConfig;
+    if (s.aa_api_key_env.len == 0 or s.aa_api_key_env.len > 128 or std.ascii.isDigit(s.aa_api_key_env[0]) or mem.eql(u8, s.api_key_env, s.aa_api_key_env) or mem.eql(u8, s.api_key_env, default_aa_env)) return error.InvalidConfig;
+    for (s.aa_api_key_env) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidConfig;
+    const cache_dir = if (absolute(env, "XDG_CACHE_HOME")) |root| try Io.Dir.path.join(arena, &.{ root, "hanu" }) else if (home.len != 0) try Io.Dir.path.join(arena, &.{ home, ".cache/hanu" }) else null;
     const urls = try endpoints(arena, s.base_url);
-    return .{ .settings = s, .urls = urls, .home = home, .config_dir = config_dir, .session_root = try sessionRoot(arena, io, project, env) };
+    return .{ .settings = s, .directory = dir, .cache_dir = cache_dir, .urls = urls, .home = home, .config_dir = config_dir, .session_root = try sessionRoot(arena, io, project, env) };
 }
 pub fn sessionRoot(arena: Allocator, io: Io, project: Io.Dir, env: *const Env) !?[]const u8 {
     const dir = absolute(env, "XDG_DATA_HOME") orelse try Io.Dir.path.join(arena, &.{ absolute(env, "HOME") orelse return null, ".local/share" });
@@ -293,5 +352,7 @@ pub fn sessionRoot(arena: Allocator, io: Io, project: Io.Dir, env: *const Env) !
 
 test {
     _ = skills;
+    _ = models;
+    _ = @import("catalog_test.zig");
     _ = @import("config_test.zig");
 }

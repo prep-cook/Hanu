@@ -54,7 +54,29 @@ fn nodeId(s: []const u8) !m.NodeId {
     for (s) |b| if (!std.ascii.isDigit(b)) return error.InvalidCommand;
     return @fromBackingInt(std.fmt.parseUnsigned(u64, s, 10) catch return error.InvalidCommand);
 }
-pub const Options = struct { link: tr.Options, model: []const u8, context_window: u64 = 0, context_budget: u64 = 0, session_id: []const u8, reasoning_effort: []const u8 = "medium", store: bool = false, skills: []const []const u8 = &.{} };
+pub const Role = m.Role;
+pub const Identity = Store.Identity;
+pub const inspectIdentity = Store.inspectIdentity;
+pub const fingerprint = exec.snapshot.fingerprint;
+pub const Options = struct {
+    identity: Identity = .{},
+    legacy_hash: ?m.BlobHash = null,
+    private_env: []const []const u8 = &.{},
+    advisor_text: []const u8 = "",
+    replace_advisor: bool = false,
+    link: tr.Options,
+    model: []const u8,
+    context_window: u64 = 0,
+    context_budget: u64 = 0,
+    session_id: []const u8,
+    reasoning_effort: []const u8 = "medium",
+    store: bool = false,
+    skills: []const []const u8 = &.{},
+
+    fn instructions(o: Options, a: A, cwd: []const u8) ![]const u8 {
+        return m.prompt.build(a, cwd, host_os, "bash", o.skills, .{ .role = o.identity.role, .extra = o.advisor_text, .replace = o.replace_advisor });
+    }
+};
 pub const Report = union(enum) {
     inspect: Mail.Inspect,
     reconciled: struct { branch: []const u8, head: m.NodeId, action: m.Action, workspace_reverted: bool = false },
@@ -125,11 +147,11 @@ retry_buf: [160]u8 = undefined,
 provider_error: ?[]const u8 = null,
 budget: m.Budget,
 pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd: []const u8, opts: Options, resuming: bool, observer: Observer) !Runtime {
-    const hash = try exec.snapshot.fingerprint(a, base);
-    var session = if (resuming) try Store.recover(a, io, dir, hash) else create: {
-        const prompt = try m.prompt.build(a, cwd, host_os, "bash", opts.skills);
+    const hash = if (opts.identity.env_hash_version == 1) opts.legacy_hash orelse return error.BaseEnvironmentMismatch else try fingerprint(a, base);
+    var session = if (resuming) try Store.recover(a, io, dir, hash, opts.identity) else create: {
+        const prompt = try opts.instructions(a, cwd);
         defer a.free(prompt);
-        break :create try Store.create(a, io, dir, .{ .initial_shell = .{ .cwd = cwd }, .base_env_hash = hash, .model = opts.model, .prompt_hash = m.BlobHash.of(prompt) });
+        break :create try Store.create(a, io, dir, .{ .initial_shell = .{ .cwd = cwd }, .base_env_hash = hash, .model = opts.model, .prompt_hash = m.BlobHash.of(prompt) }, opts.identity.role);
     };
     errdefer session.close();
     var conn = opts.link;
@@ -351,7 +373,7 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
         const draft = try r.session.draftPath(a, b.guard);
         const dest = try r.session.dir.realPathFileAlloc(r.io, artifact, a);
         const env = [_]m.EnvEntry{.{ .key = "HANU_CONTEXT_FILE", .value = draft }};
-        var job: ExecJob = .{ .pub_ = .{ .rt = r, .key = key }, .a = a, .shell = b.shell, .call = call, .opts = .{ .scratch = r.session.dir, .host_env = &env, .spill = &w.interface, .spill_path = dest, .call_id = call.call_id, .cancel = &r.stop } };
+        var job: ExecJob = .{ .pub_ = .{ .rt = r, .key = key }, .a = a, .shell = b.shell, .call = call, .opts = .{ .scratch = r.session.dir, .host_env = &env, .private_env = r.opts.private_env, .spill = &w.interface, .spill_path = dest, .call_id = call.call_id, .cancel = &r.stop } };
         errdefer if (!job.authorized.isSet()) r.session.dir.deleteFile(r.io, artifact) catch {};
         const cwd = try exec.effectiveCwd(a, b.shell, call.args);
         try r.report(.{ .tool_call = call });
@@ -455,7 +477,7 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
         try r.report(.{ .steering_count = 0 });
         for (msgs.items) |msg| try r.report(.{ .user = msg });
         const root = (try r.session.tree().get(.root)).kind.session_init;
-        const instructions = try m.prompt.build(a, root.initial_shell.cwd, host_os, "bash", r.opts.skills);
+        const instructions = try r.opts.instructions(a, root.initial_shell.cwd);
         var budget = try r.link.budget(msgs.items.len != 0, r.opts.model);
         var ticket = r.fence.issue();
 
@@ -610,7 +632,7 @@ test "session prompt hash and actual request instructions agree on the host OS" 
     const uts = std.posix.uname();
     const sys = std.mem.sliceTo(&uts.sysname, 0);
     const os: []const u8 = if (std.mem.eql(u8, sys, "Darwin")) "macOS" else if (std.mem.eql(u8, sys, "Linux")) "Linux" else return error.UnexpectedHost;
-    const expected = try m.prompt.build(a, cwd, os, "bash", opts.skills);
+    const expected = try m.prompt.build(a, cwd, os, "bash", opts.skills, .{});
     for ([_]bool{ false, true }) |resuming| {
         var r = try init(t.allocator, t.io, tmp.dir, &base, if (resuming) "/different" else cwd, opts, resuming, .{});
         defer r.deinit();

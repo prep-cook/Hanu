@@ -5,12 +5,17 @@ const config = @import("config");
 const provider = @import("hanu_provider");
 const headless = @import("headless");
 const runtime = @import("hanu_runtime");
+const cli = @import("cli.zig");
 const usage =
-    \\Usage: hanu [FIRST_MESSAGE] [--resume SESSION]  Start the interactive terminal UI.
-    \\       hanu -p PROMPT [--json-events] [--resume SESSION] [options]
+    \\Usage: hanu [agent|advisor] [FIRST_MESSAGE] [--resume SESSION]  Start the interactive terminal UI.
+    \\       hanu [agent|advisor] -p PROMPT [--json-events] [--resume SESSION] [options]
     \\       hanu --resume SESSION [--json-events]    Restore the session (interactive on a TTY unless --json-events).
     \\       hanu log SESSION                       Read published history as JSONL (no credentials).
     \\       hanu <probe|skills> [options]
+    \\       hanu models [-m|--model ID] [--json] [--offline|--refresh] [gateway options]
+    \\  models   List gateway models and local metadata. AA metrics are estimates, not capability claims.
+    \\  advisor  Use the Advisor prompt (+ ~/.config/hanu/advisor.md); background tasks disabled.
+    \\  agent    Default role. Use -- FIRST_MESSAGE for a literal verb or option in the TUI.
     \\  probe    Send one authenticated store:false Responses request per selected transport.
     \\           auto checks both. No retries. No key: SKIP (exit 77); any failed check: exit 1.
     \\  skills   Print the bounded, sorted local skill index.
@@ -18,7 +23,7 @@ const usage =
     \\         --context-window N  --context-budget VALUE (soft: 0 to disable, tokens, or a fraction like 0.5)
     \\         Fractions require a known window; token budgets cannot exceed a known window.
     \\         --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
-    \\         --reasoning-effort LEVEL  --store | --no-store  --ws-soft-ttl-s S  --ws-idle-ttl-s S
+    \\         --effort LEVEL (alias --reasoning-effort)  --store | --no-store  --ws-soft-ttl-s S  --ws-idle-ttl-s S
     \\         --extra-headers JSON. While busy, input lines steer; /retry on|off|status; Esc/Ctrl-C cancels.
     \\         TUI: --theme NAME (default main). Builtins: main|moon|dawn|mist.
     \\              User themes: ~/.config/hanu/themes/<name>.json.
@@ -27,7 +32,7 @@ const usage =
     \\         Navigation does not revert workspace files or Git.
     \\         /ack-effects unlocks a resumed session after you check pending effects; no automatic rerun.
     \\Environment: HANU_BASE_URL, HANU_MODEL, HANU_CONTEXT_WINDOW, HANU_CONTEXT_BUDGET, HANU_TRANSPORT,
-    \\             HANU_API_KEY_ENV, HANU_THEME, HANU_AUTO_RETRY, HANU_RETRY_MAX, HANU_RETRY_MAX_DELAY_MS.
+    \\             HANU_API_KEY_ENV, HANU_AA_API_KEY_ENV, HANU_REASONING_EFFORT, HANU_THEME, HANU_AUTO_RETRY, HANU_RETRY_MAX, HANU_RETRY_MAX_DELAY_MS.
     \\Precedence: CLI > HANU_* environment > .hanu/config.json > ~/.config/hanu/config.json.
     \\
 ;
@@ -40,63 +45,17 @@ pub fn main(init: std.process.Init) !u8 {
     const out = &stdout.interface;
     const has_tui = @import("features").tui;
     const tty = has_tui and try std.Io.File.stdin().isTty(init.io) and try std.Io.File.stdout().isTty(init.io);
-    if ((args.len < 2 and !tty) or (args.len >= 2 and std.mem.eql(u8, args[1], "--help"))) {
+    const parsed = try cli.parse(arena, args, tty);
+    const command = parsed.action;
+    if (command == .help or command == .usage) {
         try out.writeAll(usage);
         try out.flush();
-        return 0;
+        return if (command == .help) 0 else 2;
     }
-    const Kind = enum { skills, probe, log, agent };
-    const command = if (args.len == 1) Kind.agent else std.meta.stringToEnum(Kind, args[1]) orelse if (tty or std.mem.startsWith(u8, args[1], "-")) Kind.agent else {
-        try out.writeAll(usage);
-        try out.flush();
-        return 2;
-    };
-    var session: ?[]const u8 = null;
-    var prompt: ?[]const u8 = null;
-    var json = false;
-    var print_once = false;
-    var flags: std.ArrayList([]const u8) = .empty;
-    if (command == .agent) {
-        var i: usize = 1;
-        while (i < args.len) : (i += 1) {
-            const f = args[i];
-            if (tty and !std.mem.startsWith(u8, f, "-")) {
-                if (prompt != null) return error.DuplicateOption;
-                prompt = f;
-                continue;
-            }
-            if (std.mem.eql(u8, f, "--json-events")) {
-                json = true;
-                continue;
-            }
-            if (std.mem.eql(u8, f, "-p") or std.mem.eql(u8, f, "--resume")) {
-                i += 1;
-                if (i >= args.len) return error.MissingOptionValue;
-                if (std.mem.eql(u8, f, "-p")) {
-                    if (prompt != null) return error.DuplicateOption;
-                    prompt = args[i];
-                    print_once = true;
-                } else {
-                    if (session != null) return error.DuplicateOption;
-                    session = args[i];
-                }
-                continue;
-            }
-            try flags.append(arena, f);
-            if (!std.mem.eql(u8, f, "--auto-retry") and !std.mem.eql(u8, f, "--no-auto-retry") and !std.mem.eql(u8, f, "--store") and !std.mem.eql(u8, f, "--no-store")) {
-                i += 1;
-                if (i >= args.len) return if (std.mem.eql(u8, f, "--theme")) error.InvalidTheme else error.MissingOptionValue;
-                try flags.append(arena, args[i]);
-            }
-        }
-        if (session == null and prompt == null and (!tty or json)) return error.MissingPrompt;
-    } else if (command == .log) {
-        if (args.len != 3) return error.ExpectedSessionId;
-        session = args[2];
-    } else try flags.appendSlice(arena, args[2..]);
+    const session = parsed.session;
+    const prompt = parsed.prompt;
+    const json = parsed.json;
     if (session) |id| {
-        if (id.len == 0 or id.len > 64) return error.InvalidSession;
-        for (id) |b| if (!std.ascii.isAlphanumeric(b) and b != '-' and b != '_') return error.InvalidSession;
         if (command == .log) {
             const root = try config.sessionRoot(arena, init.io, .cwd(), init.environ_map) orelse return error.MissingDataHome;
             const dir = try std.Io.Dir.openDirAbsolute(init.io, try std.Io.Dir.path.join(arena, &.{ root, id }), .{ .follow_symlinks = false });
@@ -106,20 +65,49 @@ pub fn main(init: std.process.Init) !u8 {
             return 0;
         }
     }
-    const cfg = try config.load(arena, init.io, .cwd(), init.environ_map, flags.items);
+    const cfg = try config.resolve(arena, init.io, .cwd(), init.environ_map, parsed.flags, switch (command) {
+        .run => .run,
+        .models => .models,
+        else => .diagnostic,
+    });
     switch (command) {
-        .log => unreachable,
-        .agent => {
-            const interactive = tty and !print_once and !json;
+        .log, .usage, .help => unreachable,
+        .models => {
+            const code = try config.models.run(arena, init.io, cfg, init.environ_map, parsed.query, out);
+            try out.flush();
+            return code;
+        },
+        .run => {
+            const interactive = tty and !parsed.print_once and !json;
+            const root_path = cfg.session_root orelse return error.MissingDataHome;
+            const root = if (session != null) try std.Io.Dir.openDirAbsolute(init.io, root_path, .{}) else try std.Io.Dir.cwd().createDirPathOpen(init.io, root_path, .{ .permissions = .fromMode(0o700) });
+            defer root.close(init.io);
+            const identity: runtime.Identity = if (session) |sid| blk: {
+                const d = try root.openDir(init.io, sid, .{ .follow_symlinks = false });
+                defer d.close(init.io);
+                const disk = try runtime.inspectIdentity(init.gpa, init.io, d);
+                if (parsed.role) |role| if (role != disk.role) return error.RoleMismatch;
+                break :blk disk;
+            } else .{ .role = parsed.role orelse .agent };
+            const advisor: config.advisor.Override = if (identity.role == .advisor) try config.advisor.load(arena, init.io, cfg.home) else .{};
             const key = if (interactive or prompt != null) init.environ_map.get(cfg.settings.api_key_env) orelse "" else "";
             if (!interactive and prompt != null and key.len == 0 and try runtime.control(prompt.?) == null) {
                 try out.writeAll(if (json) "{\"skip\":\"missing credential; no request sent\"}\n" else "SKIP: missing credential; no request sent\n");
                 try out.flush();
                 return 77;
             }
-            const root_path = cfg.session_root orelse return error.MissingDataHome;
-            const root = if (session != null) try std.Io.Dir.openDirAbsolute(init.io, root_path, .{}) else try std.Io.Dir.cwd().createDirPathOpen(init.io, root_path, .{ .permissions = .fromMode(0o700) });
-            defer root.close(init.io);
+            const idx = if (identity.role == .advisor) try config.skills.advisor(arena, init.io, cfg.home) else try config.skills.scan(arena, init.io, .cwd(), cfg.settings.skills_dirs, cfg.home);
+            const lines = try idx.forPrompt(arena);
+            var base = try init.environ_map.clone(arena);
+            _ = base.swapRemove(cfg.settings.api_key_env);
+            const legacy = if (identity.env_hash_version == 1) try runtime.fingerprint(init.gpa, &base) else null;
+            const private = [_][]const u8{ cfg.settings.api_key_env, config.default_aa_env, cfg.settings.aa_api_key_env };
+            for (private) |name| _ = base.swapRemove(name);
+            _ = base.swapRemove("HANU_CONTEXT_FILE");
+            var it = init.environ_map.iterator();
+            while (it.next()) |entry| if (std.mem.startsWith(u8, entry.key_ptr.*, "HANU_TASK_")) {
+                _ = base.swapRemove(entry.key_ptr.*);
+            };
             var random: [16]u8 = undefined;
             var hex: [32]u8 = undefined;
             const id = session orelse new: {
@@ -130,10 +118,7 @@ pub fn main(init: std.process.Init) !u8 {
             };
             const dir = try root.openDir(init.io, id, .{ .follow_symlinks = false });
             defer dir.close(init.io);
-            var base = try init.environ_map.clone(arena);
-            _ = base.swapRemove(cfg.settings.api_key_env);
-            const idx = try config.skills.scan(arena, init.io, .cwd(), cfg.settings.skills_dirs, cfg.home);
-            const opts: runtime.Options = .{ .link = .{ .url = cfg.urls.http, .key = key, .headers = cfg.settings.extra_headers, .mode = cfg.settings.transport, .policy = cfg.settings.retry, .soft_s = cfg.settings.ws_soft_ttl_s, .idle_s = cfg.settings.ws_idle_ttl_s }, .model = cfg.settings.model, .context_window = cfg.settings.context_window, .context_budget = cfg.settings.context_budget, .session_id = id, .reasoning_effort = cfg.settings.reasoning_effort, .store = cfg.settings.store, .skills = try idx.forPrompt(arena) };
+            const opts: runtime.Options = .{ .link = .{ .url = cfg.urls.http, .key = key, .headers = cfg.settings.extra_headers, .mode = cfg.settings.transport, .policy = cfg.settings.retry, .soft_s = cfg.settings.ws_soft_ttl_s, .idle_s = cfg.settings.ws_idle_ttl_s }, .model = cfg.settings.model, .context_window = cfg.settings.context_window, .context_budget = cfg.settings.context_budget, .session_id = id, .reasoning_effort = cfg.settings.reasoning_effort, .store = cfg.settings.store, .skills = lines, .identity = identity, .legacy_hash = legacy, .private_env = &private, .advisor_text = advisor.text, .replace_advisor = advisor.replace };
             const cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
             if (has_tui and interactive) {
                 @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{ .theme = cfg.settings.theme, .config_dir = cfg.config_dir, .home = cfg.home }, out) catch |err| {
@@ -187,6 +172,7 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 test "app assembles the headless frontend and runtime" {
+    _ = cli;
     _ = @import("headless");
     _ = @import("hanu_runtime");
 }

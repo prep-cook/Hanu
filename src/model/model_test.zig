@@ -104,9 +104,9 @@ test "every branch exposes only a closed prefix and resolved edit bytes" {
 test "start_dir is an escaped JSON string or unknown for invalid UTF-8" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
-    const quoted = try m.prompt.build(ar.allocator(), "/a \"\\\n\t\x1b\u{2028}", "Linux", "bash", &.{});
+    const quoted = try m.prompt.build(ar.allocator(), "/a \"\\\n\t\x1b\u{2028}", "Linux", "bash", &.{}, .{});
     try t.expect(std.mem.startsWith(u8, quoted, "start_dir: \"/a \\\"\\\\\\n\\t\\u001b\\u2028\"\nos: Linux\n"));
-    const invalid = try m.prompt.build(ar.allocator(), "/\xff", "Linux", "bash", &.{});
+    const invalid = try m.prompt.build(ar.allocator(), "/\xff", "Linux", "bash", &.{}, .{});
     try t.expect(std.mem.startsWith(u8, invalid, "start_dir: ?\nos: Linux\n"));
 }
 
@@ -114,7 +114,7 @@ test "domain prompt and meter have bounded, shared facts" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const p = try m.prompt.build(a, "/tmp", "Linux", "bash", &.{"review: check changes"});
+    const p = try m.prompt.build(a, "/tmp", "Linux", "bash", &.{"review: check changes"}, .{});
     try t.expect(std.mem.startsWith(u8, p, "start_dir: \"/tmp\"\nos: Linux\nshell: bash\n"));
     try t.expect(std.mem.find(u8, p, "$HANU_CONTEXT_FILE") != null);
     try t.expect(std.mem.endsWith(u8, p, "- review: check changes\n"));
@@ -325,4 +325,17 @@ test "edit comparison matches repeated users by decoded text and compares every 
         const summary = try c.editSummary(t.allocator, base, candidate);
         try t.expectEqual(expected, summary.tools_altered);
     }
+}
+
+test "Advisor core is fifteen lines; replacing it does not replace host facts" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const prompt = try m.prompt.build(a, "/", "Linux", "bash", &.{}, .{ .role = .advisor, .extra = "APPEND" });
+    const body = std.mem.cut(u8, prompt, "You are Hanu Advisor.").?[1];
+    try t.expectEqual(16, std.mem.count(u8, std.mem.cut(u8, body, "APPEND").?[0], "\n"));
+    const replacement = try m.prompt.build(a, "/", "Linux", "bash", &.{}, .{ .role = .advisor, .extra = "REPLACE", .replace = true });
+    try t.expect(std.mem.find(u8, replacement, "You are Hanu Advisor.") == null);
+    try t.expect(std.mem.find(u8, replacement, "REPLACE\nHost: background tasks disabled.") != null);
+    try t.expect(std.mem.find(u8, replacement, "$HANU_CONTEXT_FILE") != null);
 }

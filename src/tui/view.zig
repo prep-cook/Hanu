@@ -222,6 +222,7 @@ feedback_id: usize = 0,
 active: theme.Active = .{},
 home_dir: []const u8 = "",
 graphics: ?*media.Graphics = null,
+role: m.Role = .agent,
 model: []const u8,
 effort: []const u8,
 branch: Bytes = .empty,
@@ -1206,8 +1207,9 @@ fn identity(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8) !vo
     const pct = if (file) null else b.inputPercent();
     const percent = if (pct) |p| try a.print("~{d}%  ", .{p}) else "";
     const core_cols = theme.width(core);
-    const small = w.width < 8 + core_cols;
-    const left = if (small) pal.write(w, y, 0, "◆", .{ .fg = pal.accent }) + @as(u16, @intFromBool(w.width > core_cols + 1)) else brand(pal, w, y) + 2;
+    const name = identityName(s.role, w.width -| core_cols -| 2);
+    const small = w.width < theme.width(name) + 2 + core_cols;
+    const left = if (small) pal.write(w, y, 0, "◆", .{ .fg = pal.accent }) + @as(u16, @intFromBool(w.width > core_cols + 1)) else pal.write(w, y, 0, name, .{ .fg = pal.accent, .bold = true }) + 2;
     const avail = w.width -| left;
     const show_pct = pct != null and avail >= core_cols + theme.width(percent);
     const bar: u16 = if (show_pct and w.width >= 60 and avail >= core_cols + theme.width(percent) + 9) 9 else 0;
@@ -1242,8 +1244,12 @@ fn identity(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8) !vo
     if (show_pct) x = pal.write(w, y, x, percent, .{ .fg = fg });
     _ = pal.write(w, y, x, core, .{ .fg = fg });
 }
-fn welcome(a: A, pal: *const theme.Palette, w: v.Window, cwd: []const u8, model: []const u8) !void {
-    _ = brand(pal, w, 0);
+fn identityName(role: m.Role, width: u16) []const u8 {
+    if (role == .agent) return "◆ Hanu";
+    return if (width >= theme.width("◆ Hanu Advisor")) "◆ Hanu Advisor" else "◆ Adv";
+}
+fn welcome(s: *View, a: A, pal: *const theme.Palette, w: v.Window, cwd: []const u8, model: []const u8) !void {
+    _ = pal.write(w, 0, 0, if (w.width < 3) "◆" else identityName(s.role, w.width), .{ .fg = pal.accent, .bold = true });
     _ = pal.write(w, 1, 0, try a.print("{s} · {s}", .{ model, cwd }), .{ .fg = pal.subtle });
     _ = pal.write(w, 3, 0, "Ask a question.", .{ .fg = pal.text });
     _ = pal.write(w, 4, 0, "Enter send · Alt+Enter newline · /help · Tab complete · ^O bash · ^P logs", .{ .fg = pal.muted });
@@ -1475,7 +1481,7 @@ fn transcript(s: *View, a: A, win: v.Window, tick: i64, cwd: []const u8, model: 
     var group_start: usize = 0;
     s.hidden_rows = total -| first -| w.height;
     if (s.hidden_rows == 0) s.unread = false;
-    if (total == 0) return welcome(a, pal, w, cwd, model);
+    if (total == 0) return s.welcome(a, pal, w, cwd, model);
     for (blocks, 0..) |*b, i| {
         const index = b.first_row;
         if (b.group.calls != 0) group_start = i;
@@ -2525,6 +2531,26 @@ test "welcome and identity use the left edge and leave the full-width composer c
     try t.expect(mem.startsWith(u8, identity_line, "◆ Hanu  /repo (topic)") and mem.endsWith(u8, identity_line, "fixture · high"));
     try t.expectEqual(w.width, theme.width(status));
     try t.expectEqual(w.width, theme.width(identity_line));
+}
+
+test "Advisor branding preserves the budget on narrow screens" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "fixture", .effort = "low", .role = .advisor };
+    var editor: Editor = .{};
+    ui.budget = .{ .last_in = 42, .capacity = 200 };
+    for ([_]u16{ 108, 16, 9 }) |width| {
+        const w = try testWindow(a, width, 13);
+        try ui.render(a, w, &editor);
+        const footer = try rowText(a, w, 12);
+        try t.expect(mem.find(u8, footer, "42/200") != null);
+        if (width == 108) {
+            try t.expectEqualStrings("◆ Hanu Advisor", try rowText(a, w, 1));
+            try t.expect(mem.startsWith(u8, footer, "◆ Hanu Advisor"));
+        } else if (width == 16) try t.expect(mem.startsWith(u8, footer, "◆ Adv"));
+    }
 }
 
 test "working and retry breathe one cell per frame and static states do not animate" {

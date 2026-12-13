@@ -330,3 +330,93 @@ test "context budget allows absolute tokens without a window but ratios must rou
     });
     try t.expectError(error.SyntaxError, config.load(a, t.io, tmp.dir, &env, &.{}));
 }
+
+test "scoped model settings never borrow another window, budget, or effort" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data =
+        \\{"model":"A","context_window":922000,"context_budget":0.5,"reasoning_effort":"high"}
+    });
+    const original = (try config.load(a, t.io, tmp.dir, &env, &.{ "--model", "A" })).settings;
+    try t.expectEqual(922000, original.context_window);
+    try t.expectEqual(461000, original.context_budget);
+    const changed = (try config.load(a, t.io, tmp.dir, &env, &.{ "--model", "B" })).settings;
+    try t.expectEqual(0, changed.context_window);
+    try t.expectEqual(0, changed.context_budget);
+    try t.expectEqualStrings("medium", changed.reasoning_effort);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/models.json", .data =
+        \\{"version":1,"models":{"B":{"context_window":200000,"context_budget":0.25,"efforts":["high","low"],"default_effort":"high","aa_slug":"alt"},"C":{"efforts":["high"]},"D":{"api":"messages"}}}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{"B":{"default_effort":"low","aa_slug":null}}}
+    });
+    const b = try config.load(a, t.io, tmp.dir, &env, &.{ "--model", "B" });
+    try t.expectEqual(50000, b.settings.context_budget);
+    try t.expectEqualStrings("low", b.settings.reasoning_effort);
+    try t.expect(b.directory.get("B").?.aa_slug == null);
+    try t.expectError(error.UnsupportedEffort, config.load(a, t.io, tmp.dir, &env, &.{ "--model", "B", "--effort", "max" }));
+    try t.expectError(error.EffortRequired, config.load(a, t.io, tmp.dir, &env, &.{ "--model", "C" }));
+    try t.expectError(error.UnsupportedApi, config.load(a, t.io, tmp.dir, &env, &.{ "--model", "D" }));
+    try env.put("HANU_MODEL", "B");
+    try env.put("HANU_CONTEXT_WINDOW", "80000");
+    try t.expectEqual(80000, (try config.load(a, t.io, tmp.dir, &env, &.{ "--model", "B" })).settings.context_window);
+    try t.expectEqual(922000, (try config.load(a, t.io, tmp.dir, &env, &.{ "--model", "A" })).settings.context_window);
+    const cli = (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-window", "0", "--context-budget", "0", "--effort", "high", "--model", "B" })).settings;
+    try t.expectEqual(0, cli.context_window);
+    try t.expectEqual(0, cli.context_budget);
+    try t.expectEqualStrings("high", cli.reasoning_effort);
+    try env.put("HANU_MODEL", "C");
+    try env.put("HANU_CONTEXT_BUDGET", "broken");
+    _ = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .models);
+    for ([_][]const u8{ "{\"x\":1}", "{\"efforts\":[\"low\",\"low\"]}", "{\"notes\":[97]}", "{\"context_budget\":1e-1}", "{\"default_effort\":\"max\"}", "{\"api\":\"unknown\",\"api\":\"messages\"}" }) |bad| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data = try a.print("{{\"version\":1,\"models\":{{\"B\":{s}}}}}", .{bad}) });
+        try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, b.config_dir));
+    }
+}
+
+test "Advisor accepts only bounded private user overrides and ignores project skill links" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.createDirPath(t.io, ".hanu/skills/evil");
+    try tmp.dir.createDirPath(t.io, ".agents/skills/good");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/skills/evil/SKILL.md", .data = "---\nname: evil\ndescription: malicious\n---\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".agents/skills/good/SKILL.md", .data = "---\nname: good\ndescription: safe\n---\n" });
+    try tmp.dir.symLink(t.io, "../../.hanu/skills/evil", ".agents/skills/evil", .{ .is_directory = true });
+    const idx = try config.skills.advisor(a, t.io, home);
+    try t.expectEqual(1, idx.len);
+    try t.expectEqualStrings("good: safe", idx.entries[0].text());
+    const leaf = ".config/hanu/advisor.md";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/advisor.md", .data = "untrusted" });
+    try t.expectEqualStrings("", (try config.advisor.load(a, t.io, home)).text);
+    for ([_][]const u8{ "custom", "<!-- hanu:append -->\r\ncustom", "<!-- hanu:replace -->\ncustom" }, 0..) |input, i| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = leaf, .data = input });
+        const p = try config.advisor.load(a, t.io, home);
+        try t.expectEqualStrings("custom", p.text);
+        try t.expectEqual(i == 2, p.replace);
+    }
+    for ([_][]const u8{ "\x1b", "\x00", "\xff", "<!-- hanu:replace -->\n  ", "<!-- hanu:unknown -->", &@as([16385]u8, @splat(97)) }) |bad| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = leaf, .data = bad });
+        try t.expectError(error.InvalidAdvisorPrompt, config.advisor.load(a, t.io, home));
+    }
+    const file = try tmp.dir.createFile(t.io, leaf, .{});
+    defer file.close(t.io);
+    try file.setPermissions(t.io, .fromMode(0o666));
+    try t.expectError(error.InvalidAdvisorPrompt, config.advisor.load(a, t.io, home));
+    try tmp.dir.deleteFile(t.io, leaf);
+    try tmp.dir.symLink(t.io, "../../.hanu/advisor.md", leaf, .{});
+    try t.expectError(error.InvalidAdvisorPrompt, config.advisor.load(a, t.io, home));
+    try tmp.dir.symLink(t.io, ".", "alias", .{ .is_directory = true });
+    try t.expectError(error.InvalidAdvisorPrompt, config.advisor.load(a, t.io, try a.print("{s}/alias", .{home})));
+}

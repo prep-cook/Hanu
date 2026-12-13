@@ -3,6 +3,7 @@ const std = @import("std");
 pub const context = @import("context.zig");
 pub const feedback = @import("feedback.zig");
 pub const prompt = @import("prompt.zig");
+pub const Role = enum { agent, advisor };
 pub const NodeId = enum(u64) { root = 0, _ };
 pub const Epoch = enum(u64) { initial = 1, _ };
 pub const BlobHash = struct {

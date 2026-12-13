@@ -1,5 +1,6 @@
 //! The explicit M0 diagnostic is a one-attempt consumer of the production provider.
 const std = @import("std");
+pub const catalog = @import("catalog.zig");
 pub const codec = @import("codec.zig");
 pub const segment = @import("segment.zig");
 pub const transport = @import("transport.zig");

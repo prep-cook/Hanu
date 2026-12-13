@@ -13,7 +13,7 @@ pub const Cancellation = std.atomic.Value(bool);
 /// These spans borrow the collector ring only during update. The runtime mailbox may
 /// copy a bounded UTF-8 preview; that copy is outside the 48 KiB collector payload.
 pub const Preview = struct { ptr: *anyopaque, update: *const fn (*anyopaque, [2][]const u8, u64) void };
-pub const Options = struct { preview: ?Preview = null, scratch: Io.Dir, host_env: []const m.EnvEntry = &.{}, spill: *Io.Writer, spill_path: []const u8, call_id: []const u8, cancel: *const Cancellation };
+pub const Options = struct { private_env: []const []const u8 = &.{}, preview: ?Preview = null, scratch: Io.Dir, host_env: []const m.EnvEntry = &.{}, spill: *Io.Writer, spill_path: []const u8, call_id: []const u8, cancel: *const Cancellation };
 const wrapper =
     \\readonly __h_command=$1 __h_fd=$2 __h_env=$3
     \\shift 3
@@ -174,6 +174,8 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     const cwd = try effectiveCwd(tmp, shell, spec);
     var env = try snapshot.environment(tmp, base, shell, opts.host_env);
     defer env.deinit();
+    // Even an older session may have exported a now-reserved variable.
+    for (opts.private_env) |name| _ = env.swapRemove(name);
     const state = try captureFile(io, opts.scratch);
     defer state.close(io);
     if (state.handle <= 2) return error.InvalidCaptureDescriptor;
@@ -220,6 +222,16 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
                 };
             }
         }
+    }
+    if (next) |*candidate| {
+        const entries = @constCast(candidate.env_delta);
+        var n: usize = 0;
+        outer: for (entries) |e| {
+            for (opts.private_env) |name| if (std.mem.eql(u8, name, e.key)) continue :outer;
+            entries[n] = e;
+            n += 1;
+        }
+        candidate.env_delta = entries[0..n];
     }
     // An explicit cwd is invocation-local; exports still propagate, its cwd never does.
     if (spec.cwd != null) if (next) |*s| {

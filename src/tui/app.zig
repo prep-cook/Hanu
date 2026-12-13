@@ -649,7 +649,7 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
         tty.writer().flush() catch {};
     }
     var graphics: media.Graphics = .{ .allocator = gpa, .vx = &vx, .writer = tty.writer() };
-    var app: App = .{ .a = gpa, .io = io, .engine = undefined, .view = .{ .a = gpa, .io = io, .host = host, .active = active, .home_dir = prefs.home, .graphics = &graphics, .model = opts.model, .effort = opts.reasoning_effort }, .config_dir = prefs.config_dir, .skills = opts.skills, .wake_fds = fds, .terminal = &vx, .tty = &tty };
+    var app: App = .{ .a = gpa, .io = io, .engine = undefined, .view = .{ .a = gpa, .io = io, .host = host, .active = active, .home_dir = prefs.home, .graphics = &graphics, .role = opts.identity.role, .model = opts.model, .effort = opts.reasoning_effort }, .config_dir = prefs.config_dir, .skills = opts.skills, .wake_fds = fds, .terminal = &vx, .tty = &tty };
     defer app.view.deinit();
     var engine = try rt.init(gpa, io, dir, base, cwd, opts, resuming, .{ .ptr = &app, .receive = observe });
     defer engine.deinit();

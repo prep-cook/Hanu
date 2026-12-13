@@ -312,6 +312,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
         if (json) {
             try out.print("{f}\n", .{std.json.fmt(.{
                 .session = opts.session_id,
+                .role = opts.identity.role,
                 .head = @backingInt(meta.head),
                 .branch = meta.branch,
                 .branches = meta.branches,
