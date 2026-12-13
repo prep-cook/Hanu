@@ -102,7 +102,7 @@ fn contextInfo(a: A, head: m.NodeId, b: m.Budget, blobs: usize, shell: m.ShellSn
     try w.print("cwd {s} · env_delta {d}", .{ try Doc.single(a, shell.cwd), shell.env_delta.len });
     return info.written();
 }
-pub fn context(a: A, r: *rt) !O {
+pub fn context(a: A, r: *rt, ui: *const View) !O {
     var o: O = .{ .kind = .context, .a = a };
     errdefer o.deinit();
     var ar = std.heap.ArenaAllocator.init(a);
@@ -117,6 +117,8 @@ pub fn context(a: A, r: *rt) !O {
     }
     o.info.mode = .prose;
     try o.info.replace(a, try contextInfo(tmp, r.session.meta.head, snap.budget.configured(r.budget.capacity), refs.count(), snap.shell));
+    const wire = if (ui.seq == 0) ui.wire else try tmp.print("{s}#{d}", .{ ui.wire, ui.seq });
+    try o.info.append(a, try tmp.print(" · {s}", .{wire}));
     try o.body.replace(a, snap.bytes);
     return o;
 }
@@ -255,6 +257,17 @@ pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
         return .none;
     }
     if (pasted) return .none;
+    // Use a separate document so even very long, multiline commands are
+    // searchable and copyable, without contaminating the output clipboard.
+    if ((o.kind == .logs or o.kind == .pager) and k.matches('c', .{}) and o.selected < o.entryCount()) {
+        var cmd: O = .{ .a = o.a, .kind = .pager, .view = o.view, .selected = o.selected, .from_logs = true };
+        errdefer cmd.deinit();
+        try cmd.info.replace(o.a, "Bash command");
+        try cmd.body.replace(o.a, o.view.?.callAt(o.selected).cmd);
+        o.deinit();
+        o.* = cmd;
+        return .none;
+    }
     if (!o.picker()) {
         if (k.matches('/', .{})) {
             o.find.input = .{};
@@ -385,12 +398,16 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     pal.selection(win, &o.selection, o);
     const hint = if (o.view != null and o.view.?.feedback.items.len != 0)
         o.view.?.feedback.items
+    else if (o.kind == .logs)
+        " ↑/↓ · PgUp/PgDn · Enter log · c command · Esc/q closes"
     else if (o.picker())
         " ↑/↓ · PgUp/PgDn · Enter selects · Esc/q closes"
     else if (try o.find.hint(frame)) |msg|
         msg
     else if (o.backToLogs())
-        " b calls · y copy · / find · n/N next/prev · PgUp/PgDn · Home/End · wheel · Esc/q closes"
+        " b calls · c command · y copy · / find · n/N next/prev · PgUp/PgDn · Home/End · wheel · Esc/q closes"
+    else if (o.kind == .pager)
+        " c command · y copy · / find · n/N next/prev · PgUp/PgDn · Home/End · wheel · Esc/q closes"
     else
         " y copy · / find · n/N next/prev · PgUp/PgDn · Home/End · wheel · Esc/q closes";
     _ = pal.write(win, footer, 0, try Doc.single(frame, hint), .{ .fg = pal.subtle });
@@ -532,6 +549,8 @@ test "logs reuse the rewind selector, show live call states and navigate by page
         for (0..w.width) |x| try text.appendSlice(a, w.readCell(@intCast(x), y).?.char.grapheme);
         const label = try a.print("#{d} {s} $printf test…", .{ i + 1, state });
         try t.expect(std.mem.find(u8, text.items, label) != null);
+        if (i == 1) try t.expectEqual(pal.warning, w.readCell(5, y).?.style.fg);
+        if (i >= 2 and i <= 4) try t.expectEqual(pal.@"error", w.readCell(5, y).?.style.fg);
         if (i == 0) try t.expect(std.mem.endsWith(u8, text.items, "9ms · 2.0 KiB · 2L [log]"));
         try t.expectEqual(i == 6, v.Color.eql(w.readCell(2, y).?.style.bg, pal.selection_bg));
     }

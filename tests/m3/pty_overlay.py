@@ -1,8 +1,8 @@
 """Byte oracle: Tab completion, wheel input, bounded archive and resumed OSC cwd."""
-import base64, json, os, pathlib, re, socket, subprocess, sys, termios, threading
+import base64, json, os, pathlib, re, socket, subprocess, sys, termios, threading, time
 from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, Terminal, answer, complete, exe, locate, project, setup, tool, users, wait, write_png
+from fixture import Lab, Terminal, answer, complete, exe, locate, outputs, project, setup, tool, users, wait, write_png
 
 
 def main():
@@ -51,6 +51,7 @@ def main():
             print('middle window via PgDn + wheel; pasted /failed, n, N: 10200 18500 10200',flush=True)
             key(b'\x1b[F',tick);assert first_line(tail=True)>19900
             key(b'\x1b[H',tick);assert first_line()==0;key(b'q',b'Hanu')
+            assert b'\x1b]52;' not in key(b'/copy bash\r', b'OSC 52 limit is 1 MiB')
             key(b'\x0f',b'UNIQUE-REAL-EOF');key(b'\x1b[H','L · End ↓'.encode())
             help_at=len(term.raw);key(b'/help\r',b'/rewind [ID]');term.until(help_at,[b'n/N next/previous'])
             assert b'/theme [main|moon|dawn|mist]' in term.raw[help_at:]
@@ -60,14 +61,14 @@ def main():
         with Terminal('raw-resumed',['--resume',sd.name,'--theme','moon']) as term:
             cwd=str(project/'bounded').encode();assert b'\x1b]7;file://'+socket.gethostname().encode()+cwd+b'\x1b\\' in term.raw and b'\x1b]2;'+cwd+b'\x1b\\' in term.raw
             colors={
-                b'main':(b'38;35;58',b'224;222;244'),
-                b'moon':(b'57;53;82',b'224;222;244'),
-                b'dawn':(b'242;233;225',b'87;82;121'),
-                b'mist':(b'220;231;241',b'51;65;85'),
+                b'main':(b'31;29;46',b'224;222;244'),
+                b'moon':(b'42;39;63',b'224;222;244'),
+                b'dawn':(b'255;250;243',b'87;82;121'),
+                b'mist':(b'229;239;246',b'51;65;85'),
             }
             def truecolor(frame,name):
-                overlay,text=colors[name]
-                assert b'\x1b[48;2;'+overlay+b'm' in frame and b'\x1b[38;2;'+text+b'm' in frame
+                tool_bg,text=colors[name]
+                assert b'\x1b[48;2;'+tool_bg+b'm' in frame and b'\x1b[38;2;'+text+b'm' in frame
                 if name==b'mist':
                     user=frame[:frame.index(b'BIG')]
                     assert b'\x1b[48;2;212;228;244m' in user and b'\x1b[38;2;30;75;107m' in user
@@ -85,7 +86,7 @@ def main():
             for name in (b'dawn',b'mist',b'main',b'moon'):switch(b'/theme',name)
             switch(b'/theme da\t',b'dawn');switch(b'/theme mi\t',b'mist')
             themes=pathlib.Path(os.environ['XDG_CONFIG_HOME'])/'hanu/themes';themes.mkdir(parents=True)
-            (themes/'sky.json').write_text('{"base":"mist","colors":{"overlay_bg":"#123456","text":"#456789"}}')
+            (themes/'sky.json').write_text('{"base":"mist","colors":{"tool_bg":"#123456","text":"#456789"}}')
             colors[b'sky']=(b'18;52;86',b'69;103;137')
             switch(b'/theme sk\t',b'sky')
             assert len(lab.wires)==2
@@ -113,6 +114,7 @@ def main():
         print('real PTY: Tab opened three modals; bounded 512 KiB, both wheel directions, Home/End, Esc/q resumed OSC 7/2, first frame before idle, semicolon RGB on moon/dawn/mist/main/moon, distinct mist user colors, dawn/mist/user JSON Tab, invalid startup rejected, Kitty opt-in and cleanup; no extra creates',flush=True)
     check_links()
     check_selection()
+    check_hierarchy()
 
 def check_links():
     # All PATH entries, environment changes, processes and files are private to namespace.sh.
@@ -236,11 +238,11 @@ def check_selection():
         assert thumb not in term.raw[at:]
         journal,=sessions()-prior
         sd=journal.parent;before=journal.read_bytes()
-        # User rail to Bash lower frame: one command, two hard output lines,
+        # User rail to Bash group gap: one command, two hard output lines,
         # no group title, badges, box drawing, padding or soft-wrap newline.
-        assert not clips(send(b'\x1b[<0;1;1M\x1b[<32;110;8M'))
+        assert not clips(send(b'\x1b[<0;1;1M\x1b[<32;110;7M'))
         expected=prompt+'\n'+command+'\n'+output.replace('\t','    ').rstrip('\n')
-        frame=send(b'\x1b[<0;110;8m',f'copied {len(expected)} chars'.encode())
+        frame=send(b'\x1b[<0;110;7m',f'copied {len(expected)} chars'.encode())
         assert clips(frame)==[expected],clips(frame)
         click=b'\x1b[<0;5;1M\x1b[<0;5;1m'
         assert not clips(send(click))
@@ -280,5 +282,186 @@ def check_selection():
             for event in release:event.set()
         assert b'UNWANTED' not in term.raw and len(lab.wires)==4
         print('PTY selection: exact decoded OSC 52 on release, double/triple, clear, /copy completion, literal TAB vs spaces, pager/context/help y, track and thumb, unchanged journal, partial SGR + Ctrl-C idle/busy and busy Esc passed',flush=True)
+
+
+def check_hierarchy():
+    """Real dispatch + spill + streaming. Only read full sync frames, never screen diffs."""
+    prompt = '<hc from="t86">Verify the workspace gate and report.</hc>'
+    prose = 'Checking the workspace before the final gate.'
+    answer_text = 'GATE COMPLETE. One optional file was absent.'
+    prefix = 'g(){ git --no-optional-locks -C /tmp/project/very/long/repeated/workspace/location "$@"; }; '
+    archive = 'FIRST-62\n' + ('archive payload ' * 6 + '\n') * 5700 + 'LAST-62\n'
+    last = 'BEGIN-70\n' + 'TAB\tand    literal spaces\n' * 2400 + 'LAST-70\n'
+    source = project / 'src'
+    source.mkdir()
+    (source / 'archive62.zig').write_text(archive)
+    (source / 'final70.zig').write_text(last)
+    commands = {}
+    for n in range(1, 71):
+        target = f'src/probe{n}.zig'
+        if n == 41:
+            cmd = 'test -e src/missing41.zig'
+        elif n == 62:
+            cmd = 'cat src/archive62.zig\n# raw multiline command, not the preview'
+        elif n in (64, 70):
+            (project / target).write_text(f'omitted\n2\n3\n4\n5\nLIVE-{n}\n')
+            cmd = f'cat {target}; touch reached{n}; '
+            if n == 64:
+                cmd += 'while [[ ! -e pulse ]]; do sleep .05; done; echo EXTRA-64; '
+            cmd += f'while [[ ! -e release{n} ]]; do sleep .05; done'
+            if n == 70:
+                cmd += '; cat src/final70.zig'
+        else:
+            (project / target).write_text(f'content {n}\n')
+            cmd = 'cat ' + target
+        commands[n] = prefix + cmd
+
+    def reply(body, i, conn):
+        assert i <= 4
+        if i == 1:
+            assert users(body) == [prompt]
+        else:
+            assert outputs(body)[-1]['call_id'] == f'k{(1,64,70)[i-2]}'
+        calls = [tool(f'k{n}', commands[n], 120) for n in (range(1, 2), range(2, 65), range(65, 71), ())[i-1]]
+        pkt = complete(f'r{i}', *calls) if calls else complete('r4', answer(answer_text))
+        pkt['response']['usage']['input_tokens'] = 209000
+        events = [{'type':'response.output_text.delta', 'delta':prose}] if i == 1 else []
+        return [*events, pkt], False
+
+    sessions = lambda: set(pathlib.Path('/tmp/data/hanu/sessions').glob('*/*/session.jsonl'))
+    before = sessions()
+    with Lab('hierarchy', reply) as lab, Terminal('hierarchy', ['--theme','mist','--context-window','922000']) as t:
+        journal, = sessions() - before
+        start, end = b'\x1b[?2026h', b'\x1b[?2026l'
+
+        def send(keys, marker=end):
+            at = len(t.raw)
+            os.write(t.fd, keys)
+            t.until(at, [marker])
+            return bytes(t.raw[at:])
+
+        def full(height=26, width=108):
+            # Perturb height only: the returned frame is exactly 108 columns.
+            if termios.tcgetwinsize(t.fd) == (height, width):
+                full(height+1, width)
+            at = len(t.raw)
+            termios.tcsetwinsize(t.fd, (height, width))
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                t.until(at, [start], deadline-time.monotonic())
+                pos = t.raw.index(start, at) + len(start)
+                t.until(pos, [end], deadline-time.monotonic())
+                at = t.raw.index(end, pos)
+                raw = bytes(t.raw[pos:at]).decode()
+                rows = re.split(r'\x1b\[\d+;1H', raw)[1:]
+                if len(rows) != height:
+                    continue
+                return [re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', row).rstrip() for row in rows], rows
+            raise AssertionError(('no full frame', height, width))
+
+        def copied(keys, expected):
+            marker, st = b'\x1b]52;c;', b'\x1b\\'
+            at = len(t.raw)
+            send(keys, marker)
+            pos = t.raw.index(marker, at) + len(marker)
+            t.until(pos, [st], 3)
+            clip = base64.b64decode(t.raw[pos:t.raw.index(st, pos)], validate=True).decode()
+            assert clip == expected, ('OSC 52 mismatch', clip[:100], expected[:100], len(clip), len(expected))
+
+        full()
+        began = time.monotonic()
+        at = t.submit(prompt, 'working')
+        t.until(at, [b'LIVE-64'], 5)
+        live, raw = full()
+        elapsed = time.monotonic()-began
+        print(f'108x26 live after {elapsed:.3f}s\n'+'\n'.join(live), flush=True)
+        assert elapsed < 5
+        screen = '\n'.join(live)
+        assert all(label in screen for label in ['┃ hc:t86  Verify the workspace gate and report.', prose,
+            '│ ▾ Bash · 64 calls · 1 exit≠0 · 1 running', '^O all · ^P logs',
+            '… 60 earlier calls (59 ok · 1 exit≠0)', 'exit=1', '#41 · log', 'LIVE-64', 's/120s']), screen
+        assert all('… cat src/'+name in screen for name in ['probe61.zig', 'archive62.zig', 'probe63.zig', 'probe64.zig']), 'prefix hides target filenames'
+        assert not any(x in screen for x in ('╭─ Bash', '╰─', 'failed', '✗', '✓', 'g(){', '<hc ', 'omitted', 'ms ·'))
+        assert 'working ' in live[21] and live[21].endswith('^O all · ^P logs · /context'), 'status above composer'
+        assert live[22] == live[24] == '─'*108 and live[23].startswith('↳ ')
+        assert live[25].startswith('◆ Hanu  /tmp/project (main)') and '━━────── ~22%  209k/922k' in live[25] and 'fixture · ' in live[25]
+        amber = next(row for row in raw if 'exit=1' in row)
+        assert '38;2;154;96;22m' in amber and '38;2;166;61;87m' not in amber
+        y, row = next((y,row) for y,row in enumerate(live, 1) if 'probe63.zig' in row)
+        selected = '… cat src/probe63.zig'
+        x = row.index(selected)+1
+        right = x+len(selected)-1
+        copied(f'\x1b[<0;{x};{y}M\x1b[<32;{right};{y}M\x1b[<0;{right};{y}m'.encode(), selected)
+        print('exact visible drag:',selected,flush=True)
+
+        send(b'\x0f')
+        expanded, _ = full(82)
+        numbers = [int(m[1]) for row in expanded if (m:=re.match(r'│ #(\d+) ', row))]
+        assert numbers == list(range(1,65)), numbers
+        assert all('ms · ' in row and 'L' in row for row in expanded if row.startswith('│ #') and not row.startswith('│ #64 '))
+        assert '^O fold' in '\n'.join(expanded)
+        print('expanded:', next(row for row in expanded if '#62 ' in row), flush=True)
+        full()
+        send(b'\x1b[5~')  # PgUp within the expanded group in the original 108x26 pane
+        original = full()[0]
+        assert re.match(r'│ #\d+ ', original[0]) and '↑ ' in original[21]
+        at = len(t.raw)
+        (project / 'pulse').touch()
+        t.until(at, [b'new output'], 4)
+        pulsed = full()[0]
+        assert pulsed[0] == original[0] and '↓ new output' in pulsed[21], (original[0], pulsed)
+        print('108x26 stable history during live delta:',pulsed[0],pulsed[21],flush=True)
+        send(b'\x1b[F', b'EXTRA-64')
+        send(b'\x0f')
+        assert 'earlier calls' in '\n'.join(full()[0])
+        send(b'\x10', b'Bash calls')
+        send(b'\x1b[A\x1b[A')
+        logs, _ = full()
+        assert '62/64' in logs[0] and any('#62 OK $g(){ git --no-optional-locks' in row for row in logs)
+        send(b'c', b'Bash command')
+        copied(b'y', commands[62])
+        send(b'b')
+        send(b'\r', b'512 KiB')
+        header = '\n'.join(full()[0])
+        assert 'FIRST-62' in header and 'bytes 0..524288' in header
+        send(b'\x1b[F', b'LAST-62')
+        send(b'q')
+        print('picker #62: exact multiline command via c/y; archive first 512 KiB + real EOF',flush=True)
+
+        # Six transcript lines, so scrolling three rows targets the oldest
+        # live-tail success. It is not an anomaly, nor explicitly expanded.
+        full(11)
+        send(b'\x1b[<64;2;2M')
+        pin = full(11)[0][0]
+        assert 'probe61.zig' in pin, pin
+        (project / 'release64').touch()
+        wait(lambda: (project / 'reached70').exists(), 'seventieth command')
+        anchored = full(11)[0]
+        assert anchored[0] == pin, ('call anchor drift', pin, anchored)
+        assert '↓ new output' in anchored[6], anchored
+        print('pin #61 across 64→70:',pin,anchored[6],flush=True)
+        send(b'\x1b[F')
+        current = '\n'.join(full()[0])
+        assert 'probe61.zig' not in current and 'probe70.zig' in current and 'new output' not in current
+        at = len(t.raw)
+        (project / 'release70').touch()
+        t.until(at, [t.osc('done')])
+        finished = full()[0]
+        print('108x26 done:\n'+'\n'.join(row for row in finished if row),flush=True)
+        assert sum(row.startswith('│') for row in finished)==2 and answer_text in finished
+        assert '▸ Bash · 70 calls · 1 exit≠0' in '\n'.join(finished) and '^O expand · ^P logs' in '\n'.join(finished)
+        assert '● done · 1 exit≠0' in finished[21] and 'failed' not in '\n'.join(finished)
+        context = journal.parent / 'working/context.jsonl'
+        snapshots = {p:p.read_bytes() for p in [journal, context, *(journal.parent/'artifacts').glob('*.log')]}
+        rows = [json.loads(line) for line in context.read_text().splitlines()]
+        assert rows[0]['text'] == prompt
+        assert [c['args']['command'] for r in rows for c in r.get('tool_calls', [])] == list(commands.values())
+        final_output = 'omitted\n2\n3\n4\n5\nLIVE-70\n'+last
+        copied(b'/copy bash\r', final_output)
+        copied(b'/copy\r', answer_text)
+        send(b'\x0f'); assert '#70 ' in '\n'.join(full()[0])
+        send(b'\x0f'); assert '#70 ' not in '\n'.join(full()[0])
+        assert len(lab.wires)==4 and all(p.read_bytes()==data for p,data in snapshots.items())
+        print(f'70 calls /copy bash {len(final_output)} bytes including spill middle, /copy answer, unchanged journal/context/logs',flush=True)
 
 if __name__=='__main__':main()

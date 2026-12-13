@@ -56,8 +56,8 @@ def frame(t, title='Hanu', width=110):
             continue
         text = [re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', row).rstrip() for row in rows]
         if title == 'Hanu':
-            if text[48].startswith('◆ Hanu') and text[46] == '─' * width:
-                return raw, '\n'.join(text[1:]), text[47]
+            if text[48].startswith('◆ Hanu') and text[45] == text[47] == '─' * width:
+                return raw, '\n'.join(text[1:]), text[48]
         elif title in text[1] and text[2] == '─' * width:
             return raw, '\n'.join(text[1:]), text[48]
     raise AssertionError(('missing full repaint', title, width))
@@ -107,12 +107,12 @@ def interactive(lab, waiting, release):
     with Terminal('known', CAP) as t:
         sd = locate()
         footer = frame(t)[2]
-        assert 'hit ' not in footer and '—/922.0k · turn 0' in footer and not any(c in footer for c in '%━─'), footer
+        assert 'hit ' not in footer and '—/922k' in footer and not any(c in footer for c in '%━─'), footer
         t.submit('ORIGINAL')
         t.submit('COMPRESS')
         _, text, footer = frame(t)
         assert 'context edited · bytes' in text and 'notes 1' in text and 'check /context' not in text, text
-        assert '39.8k/922.0k · Σ 229.8k/5.0k · turn 4' in footer, footer
+        assert '39.8k/922k' in footer, footer
         at = t.submit('REVISE', 'working')
         try:
             assert waiting.wait(8)
@@ -130,16 +130,16 @@ def interactive(lab, waiting, release):
             release.set()
         t.until(at, [t.osc('done')])
         raw, text, footer = frame(t)
-        assert '━─────── ~16%  150.2k/922.0k · Σ 420.0k/18.4k · turn 6' in footer, footer
-        assert 'edited' not in footer and '^P log' in footer
+        assert '━─────── ~16%  150.2k/922k' in footer, footer
+        assert 'edited' not in footer and '^P logs' in text.splitlines()[43] and '^P' not in footer
         wide = frame(t, width=132)[2]
-        assert 'hit 75100 · ' in wide and '210000' not in wide, wide
+        assert '150.2k/922k' in wide and not any(s in wide for s in ('hit ', '210000', 'turn ', 'Σ ', 'ws#', 'cost')), wide
         info = context(t)
         assert 'last in 150200/922000(cfg) · ~16% · cached 75100 · out 11400' in info, info
         assert 'Σ in 420000 · cached 210000 (50%) · out 18400 · cost ? · turn 6' in info, info
-        assert '1 notes' in info and '2 context edits' in info and 'session.jsonl' in info
+        assert '1 notes' in info and '2 context edits' in info and 'session.jsonl' in info and 'ws#' in info
         _, narrow, footer = frame(t, width=32)
-        assert '● done' in footer and 'turn 6' in footer and '❯' in narrow and 'Σ' not in footer and 'hit' not in footer, narrow
+        assert '● done' in narrow.splitlines()[43] and '150.2k/922k' in footer and '❯' in narrow and 'Σ' not in footer and 'hit' not in footer, narrow
         final, _ = ledger(lab, sd, 'interactive')
         t.submit('/rewind ' + str(stale_meta['head']), 'idle')
         raw, text, footer = frame(t)
@@ -148,7 +148,7 @@ def interactive(lab, waiting, release):
     with Terminal('restored', [*CAP, '--resume', sd.name]) as t:
         raw, text, footer = frame(t)
         warning(raw, text)
-        assert 'edited · file' in footer and 'turn 5' in footer and '~' not in footer, footer
+        assert 'edited · file' in footer and 'turn 5' not in footer and '~' not in footer, footer
         assert 'pre-edit (stale)' in context(t)
         t.submit('/rewind ' + str(final['head']), 'idle')
         assert 'last in 150200/922000(cfg) · ~16%' in context(t)
@@ -158,7 +158,7 @@ def interactive(lab, waiting, release):
 def headless(lab):
     with Terminal('unknown-initial') as t:
         footer = frame(t)[2]
-        assert '—/? · turn 0 · cost ?' in footer and not any(c in footer for c in '%━─'), footer
+        assert '—/?' in footer and not any(c in footer for c in '%━─'), footer
         info = context(t)
         assert 'last in ?/? · ? · cached ? · out ?' in info and 'cached 0 (?)' in info, info
         assert 'cost ?' in info and '$0' not in info and '0%' not in info, info
@@ -195,7 +195,7 @@ def headless(lab):
     with Terminal('unknown', args) as t:
         raw, text, footer = frame(t)
         warning(raw, text)
-        assert '150.2k/? · Σ 420.0k/18.4k · turn 6 · cost ?' in footer and not any(c in footer for c in '%━─'), footer
+        assert '150.2k/?' in footer and not any(c in footer for c in '%━─'), footer
         info = context(t)
         assert 'last in 150200/? · ? · cached 75100 · out 11400' in info and 'cost ?' in info and '$0' not in info, info
     print('JSONL: typed budgets, exact EditSummary vs sealed receipts, immutable log, unknown-capacity PTY restore')
@@ -285,9 +285,10 @@ def main():
             assert 'last_cached=0*' in plain(lab, *args)
             with Terminal('zero-' + name, args) as t:
                 footer = frame(t)[2]
-                assert 'hit 0*' in footer and f'turn {i+1}' in footer, footer
-                assert 'cached 0* · out 3' in context(t)
-            print(f'cache: {name} zero → 0* on wire, plain, Footer and /context; JSON 0')
+                assert 'hit' not in footer and 'turn ' not in footer, footer
+                info = context(t)
+                assert 'cached 0* · out 3' in info and f'turn {i+1}' in info
+            print(f'cache: {name} zero → 0* on wire, plain and /context; JSON 0')
         assert len(lab.wires) == 3
 
 

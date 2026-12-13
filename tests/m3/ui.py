@@ -62,12 +62,13 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             send('BASECARD');status('done');m1,c1,h1=lab.snapshot(sd,'base');assert m1['cwd']==str(project/'known') and m1['context_edits']==1 and m1['usage']['turn']==2
             log=next((sd/'artifacts').glob('*.log'));assert log.stat().st_size>49152
             keys('ctrl+p');assert 'artifacts/' in find('PAGER-BEGIN');keys('end');find('PAGER-END');keys('home');find('PAGER-BEGIN')
-            keys(*(['pagedown']*12));mid=screen();assert 'PAGER-BEGIN' not in mid and 'PAGER-END' not in mid and 'row-' in mid;keys('pageup');keys('q');txt=find('^P log');assert 'Bash log pager' not in txt and '^O bash · ^P log' in txt and 'Ctrl+P pager' not in next(line for line in txt.splitlines() if '$ cd known' in line)
-            assert '╭─ Bash ─' in txt and '^O expand' not in txt and '^O · ^P' not in txt and 'PAGER-END' not in txt
-            border=next(line.rstrip() for line in txt.splitlines() if line.strip().startswith('╰'))
-            width=len(next(line for line in txt.splitlines() if set(line)=={'─'}))
-            assert border=='╰'+'─'*(width-2)+'╯',border
-            keys('ctrl+o');find('PAGER-END');keys('ctrl+o');assert 'PAGER-END' not in find('╭─ Bash ─')
+            keys(*(['pagedown']*12));mid=screen();assert 'PAGER-BEGIN' not in mid and 'PAGER-END' not in mid and 'row-' in mid;keys('pageup');keys('q');txt=find('^P logs')
+            assert 'Bash log pager' not in txt and '^O bash · ^P logs · /context' in txt
+            assert '│ Bash · cd known' in txt and '╭─ Bash' not in txt and 'PAGER-END' not in txt
+            rows=txt.splitlines();state_y=next(i for i,line in enumerate(rows) if '^O bash' in line)
+            assert set(rows[state_y+1])==set(rows[state_y+3])=={'─'} and rows[state_y+2].startswith('❯')
+            assert rows[state_y+4].startswith('◆ Hanu') and '/?' in rows[state_y+4] and 'turn ' not in rows[state_y+4]
+            keys('ctrl+o');find('PAGER-END');keys('ctrl+o');assert 'PAGER-END' not in find('^O bash')
             send('/context');txt=find('Context ·');assert '8 MiB' in txt and '1 opaque blobs' in txt and '1 context edits' in txt and 'env_delta' in txt and 'summary before card' in txt;keys('end');keys('home');keys('esc');find('BASE-ANSWER')
             size=journal.stat().st_size;send('/image pair.png');assert '▀▀' in find('pair.png · 2×2')
             assert len(lab.wires)==2 and journal.stat().st_size==size
@@ -78,12 +79,12 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             send('/context');assert '![pair](pair.png)' in find('**界**');keys('q');find('FORK-ANSWER')
             send('/branch stash');find('(stash)');size=journal.stat().st_size
             send('/rewind');txt=find('committed boundary tree');compact=' '.join(txt.split());assert all(s in compact for s in ['working/context.jsonl','ShellSnapshot','WS chain ONLY','Workspace files and Git are NOT reverted','[feature]','[*stash]']),compact
-            keys('pageup','pagedown','up','enter');txt=find('(stash)');assert 'FORK-ANSWER' not in txt and 'turn 2' in txt and 'BASE-ANSWER' in txt;mr,cr,_=lab.snapshot(sd,'selected');assert mr['head']==m1['head'] and cr==c1 and mr['usage']==m1['usage'] and journal.stat().st_size==size
+            keys('pageup','pagedown','up','enter');txt=find('(stash)');assert 'FORK-ANSWER' not in txt and '10/?' in txt and 'turn 2' not in txt and 'BASE-ANSWER' in txt;mr,cr,_=lab.snapshot(sd,'selected');assert mr['head']==m1['head'] and cr==c1 and mr['usage']==m1['usage'] and journal.stat().st_size==size
             expected={'main':m1['head'],'feature':m2['head'],'stash':m1['head']};assert {x['name']:x['head'] for x in mr['branches']}==expected
             wait(lambda:hc('get','--json',ui).get('foreground',{}).get('cwd')==m1['cwd'],'foreground cwd sample');print('picker selected committed ancestor; restored viewport + telemetry; branch table:',expected,flush=True)
             # Esc in a modal during a real partial stream must NOT cancel that stream.
             send('HOLD');assert started.wait(4);status('working');send('/context');find('8 MiB');keys('esc');find('stream in flight');status('working');send('/rewind');find('committed boundary tree');keys('q');status('working');send('/segment');status('idle');release.set();assert meta()['head']==m1['head'] and 'LATE-UNWANTED' not in screen()
-            exit_ui();ui='m3-restored';launch('--resume',sd.name);txt=find('(stash)');assert 'BASE-ANSWER' in txt and 'FORK-ANSWER' not in txt and 'turn 2' in txt
+            exit_ui();ui='m3-restored';launch('--resume',sd.name);txt=find('(stash)');assert 'BASE-ANSWER' in txt and 'FORK-ANSWER' not in txt and '10/?' in txt and 'turn 2' not in txt
             keys('up');find('❯ BASECARD');keys('down');find('❯ Ask a question')
             wait(lambda:hc('get','--json',ui).get('foreground',{}).get('cwd')==m1['cwd'],'foreground cwd sample');send('/pager');find('PAGER-BEGIN');keys('esc');send('/branch feature');find('FORK-ANSWER')
             keys('up');find('❯ /branch feature');keys('up');find('❯ /pager');keys('up');find('❯ BASECARD');keys('down','down','down');find('❯ Ask a question')

@@ -38,7 +38,7 @@ Hanu 保留 FreeHand 的灵魂，并补齐三个维度：
 graph TB
     subgraph L3["L3 · app & frontend (装配 · 配置 · 同构前端 · 终端协议)"]
         MAIN["main.zig · config.zig\nCLI / 配置合并 / Skills 扫描 / DI 装配"]
-        TUI["tui (直接使用 libvaxis)\nAlt-Screen 视口 · BashCard · Editor · Footer"]
+        TUI["tui (直接使用 libvaxis)\nAlt-Screen 视口 · Bash 组 · 状态行 · Editor · 底栏"]
         HEAD["headless\n纯文本 / JSONL 事件流前端"]
         TP["term_proto\n纯函数 OSC 7501 / 7 / 2 / 8 / 52"]
     end
@@ -92,7 +92,7 @@ graph TB
   1. **WS 与 HTTP SSE**：100% 共享 `provider/codec.zig` 与 `provider/segment.zig`，差异仅限于极薄字节载体（`wire_ws` / `wire_sse`）。
   2. **TUI 与 Headless**：共享同一 `L2.Runtime` 与同一 `L3.term_proto`（OSC 7501/7/2），内核零 `if (is_tui)` 分叉。
   3. **推进 / `ContextEdit` / `/rewind` / `--resume` / WS 重放**：全部收敛为 L0 单一纯函数 `materialize(tree, head)`。
-  4. **模型 `[meter ...]` 与人类 TUI Footer**：同一 `L0.Budget` 的两个纯渲染视图，累计用量来自 `MeterSnapshot`。
+  4. **模型 `[meter ...]` 与 TUI 底栏、`/context`**：同一 `L0.Budget` 的两个纯渲染视图，累计用量来自 `MeterSnapshot`。
   5. **内容寻址存储**：`ContextEdit` 快照与 provider `opaque_blobs` 共用 L1 单一 `blobs/<sha256>` 存储；TUI 实时流与模型截断结果共用 L1 单一 `exec/sink.zig`。
 - **唯一预挂牌的性能豁免位**：
   - **`L1 exec/sink.zig`（`KEEP(性能豁免)`）**：采集器的 payload 固定为 `48 KiB`（`4 KiB` head + `12 KiB` tail + `32 KiB` preview 环）。两个管道直接读入环；超过 `16 KiB` 或 `200` 行走同一条溢出归档路径（§3.3）。这不是单次调用或进程的总内存上限。
@@ -147,7 +147,7 @@ graph TB
 [meter last_in=(pre-edit)/200(cfg) last_cached=? file=42/8388608 total=220/105/9 cost=? turn=3 elapsed=4s result=exit:7 cwd="/work"]
 ```
 
-- `last_in` 是该次实测输入 / 配置容量；`last_cached` 只取同轮缓存数。`0*` 表示记录为零（上游可能未报）；`?` 表示未知。编辑获准时输入测自编辑前，标 `(pre-edit)`，不报旧命中。宽屏 Footer 显示 `hit`，陈旧、未知或空间不足则整项让位；`/context` 和 headless 文本同口径，JSON 事件保留原数值或 null。
+- `last_in` 是该次实测输入 / 配置容量；`last_cached` 只取同轮缓存数。`0*` 表示记录为零（上游可能未报）；`?` 表示未知。编辑获准时输入测自编辑前，标 `(pre-edit)`，不报旧命中。底栏不展示缓存明细；`/context` 和 headless 文本同口径，JSON 事件保留原数值或 null。
 - `file` 是**追加本批 user、assistant 和工具行之前**的闭合基线字节数 / 上限。接受编辑用新基线，回退从 raw 按旧基线重封。发布后人端 Budget 才含本批完整投影。
 - `total` 是当前谱系累计 in/cached/out，费用未知为 `cost=?`。`turn` 按已完成模型轮次计，`elapsed` 从本次运行开始到该模型完成；同批多工具不重复累加。每条 `result` 分别取 `cancelled`、`timeout`、`exit:<code>` 或 `no_exit_code`。
 - 从批前 `ShellSnapshot` 依次应用有效 `next_shell`。只有批末默认目录发生变化或本批接受编辑时，才在最后一条工具回执附 `cwd`。它不是命令的单次覆盖目录；非零正常退出可能提交，超时/取消不提交。回执路径为单行 JSON 字符串，不可表示时用 `cwd=?`，可用 `pwd -P` 核实。无工具不补发；旧回执作为数据原样重放，TUI 与 OSC 7/2 只取权威快照。
@@ -189,7 +189,7 @@ graph TB
 
 - **请求进度超时**：SSE 收到成功响应头、WS 开始一次请求后，连续 `300 s` 没有新的 Responses 事件就断开，按下述断链规则处理。只由解码后的事件续期，SSE 注释和 WS Ping/Pong 不续期。此期限可立即取消，不是整轮时限，也不是请求间的 `ws_idle_ttl_s`。
 - **可重试**：首个内容前的传输中断、超时、HTTP `408/429/500/502/503/504/529`、`server_error` 等已知临时错误，以及 WS 关闭码 `1001/1006/1011/1012/1013`。半流断链默认记录 `incomplete`；只有显式开启 `retry_on_midstream_drop` 且未产生工具副作用才允许回滚半轮再试。
-- **退避**：从首次请求计入 `max_attempts`。指数延时 `ms = min(max_delay_ms, initial_delay_ms × backoff_factor^(attempt−1))`，Full Jitter 在 `[0, ms]` 取整数；启用 `respect_retry_after` 时再取不低于 `Retry-After` 的延时（受 `max_delay_ms` 限制）。等待期间仍为 `.working`，Footer 显示下次尝试、原因与剩余时间；取消或 `/retry off` 可打断等待。
+- **退避**：从首次请求计入 `max_attempts`。指数延时 `ms = min(max_delay_ms, initial_delay_ms × backoff_factor^(attempt−1))`，Full Jitter 在 `[0, ms]` 取整数；启用 `respect_retry_after` 时再取不低于 `Retry-After` 的延时（受 `max_delay_ms` 限制）。等待期间仍为 `.working`，输入框上方状态行显示下次尝试、原因与剩余时间；取消或 `/retry off` 可打断等待。
 - **收发所有权**：一个独立任务独占 WS 的读写，Bash 运行期间也能收帧；每 25 s 发 Ping，对 Ping 回 Pong，对 Close 尽力刷出回帧再报告断链。SSE 发送完整历史，不依赖 WS 前缀。
 
 ### 3.3 `hanu_exec`：真 `bash -c` + 宿主托管 `ShellSnapshot`（方案 C）与有界 Sink
@@ -250,11 +250,21 @@ graph TB
 
 ### 5.2 单一权威 `libvaxis` TUI（删伪双模、删假转发壳）
 
-唯一交互前端是 Alt-Screen：直接用 `vaxis.Window` / `Style` / `Key` 绘制消息、可折叠 Thinking/Bash 卡、编辑器和 Footer。卡片布局和折行按终端宽度计算；`render_text.zig` 保留可显示的 SGR 样式，去掉能改标题等状态的控制串。只有 `diff` / `patch` 代码块和统一差异片段按增删着色，普通 Markdown 列表不着色。键盘、resize 与阶段变化可立即唤醒绘制；被动文本/推理/工具预览在 1000 ms 窗口内合并。空闲时阻塞等事件，退出后在主屏打印会话 ID 与恢复/日志命令。
+唯一交互前端是 Alt-Screen：直接用 `vaxis.Window` / `Style` / `Key` 绘制消息、可折叠 Thinking/Bash 组、状态行、编辑器和单行底栏。卡片布局和折行按终端宽度计算；`render_text.zig` 保留可显示的 SGR 样式，去掉能改标题等状态的控制串。只有 `diff` / `patch` 代码块和统一差异片段按增删着色，普通 Markdown 列表不着色。键盘、resize 与阶段变化可立即唤醒绘制；被动文本/推理/工具预览在 1000 ms 窗口内合并。空闲时阻塞等事件，退出后在主屏打印会话 ID 与恢复/日志命令。
+
+**从上到下**，先是可滚动的对话，再是状态行、上分隔线、1–4 行输入框、下分隔线和一行底栏。`108×26`、单行输入时对话占 21 行。工作时上分隔线为 `warning`，空闲为 `border`。极短窗口优先保住输入和光标，再保留状态、身份与分隔线。
+
+- 状态行左边显示 `working 23m28s`、完成/空闲、重试、错误、待确认副作用或临时操作反馈，排队数 `steer N` 紧跟其后。耗时按秒、分秒、小时分钟递进。右边通常是 `^O`、`^P`、`/context`；回看时替换为隐藏的视觉行数与 `End`，有新输出时提示 `↓ new output`，不覆盖横线。回看按块和正文偏移或命令行锚定，新调用、旧调用移出尾窗或自动折叠都不抢走首行；主动 `End` 恢复跟随。
+- 底栏左边是 `◆ Hanu`、短 cwd 与会话分支，中间为八格占用条、近似百分比和本次输入/容量，右边是模型与 effort。窄屏优先保留核心数字。容量未知时显示 `/?`，不画占用条或百分比。已编辑的陈旧读数或工作文件达到 6 MiB 时改报 `edited · file …` 或 `file …`。链路段、精确缓存数（含 `0*`）、累计输入输出、费用和轮次在 `/context` 查看。
+- 整段 `<hc from="ID">…</hc>` 用户消息显示为 `┃ hc:ID  …`，可缩短独立的深层路径；历史输入、链接目标与模型消息仍用原文。拖选以屏幕预览的实际字素和列为准，不会复制未显示的命令前缀；`/copy` 系列和日志核查不读预览。
+
+**连续 Bash 调用**共享 `tool_bg` 和一条左轨，组间空一行。单次调用在头行显示命令，未归档且不超过三行的输出直接内联。多调用进行时只列最近三条已结束调用、当前动作（耗时/超时秒数与最多五行尾输出）、排队项和更早调用数。完成后只留一行组摘要。两种视图都会额外挂出超时、取消、无退出码、未知状态和不完整日志（红色，最多四行尾输出）；折叠区中另保留最近两条普通非零退出（琥珀色 `exit=N`，不据此宣判任务失败）。`#N` 对应日志选择器中的历史调用序号。展开后列出每条命令和耗时、字节、保留输出的逻辑行数、归档标识；不为计算行数而扫描归档。
+
+预览只机械省略同组至少两条命令在空格、换行、`; ` 或 `&& ` 边界上相同的至少 24 字节前缀。简单查找、读取与 Git 命令可显示为 `search`、`read` 和 `git 子命令`，路径可相对 cwd 或 HOME；复合或多行 Shell 不解释，仅做前缀省略和单行截断。以上均不改变执行参数、原始日志、事件或持久化内容。
 
 主题名按 `--theme NAME` → `HANU_THEME` → 项目配置 → 用户配置选择，默认 `main`。配置层只校验 `^[a-z][a-z0-9_-]{0,31}$`，并把解析好的用户配置目录传给 TUI；`-Dtui=false` 不依赖 vaxis，也不加载主题文件。内置 `main`、`moon`、`dawn`、`mist` 保持主画布和输入框透明。`mist` 用浅蓝色区分对话和工具卡，适合 Rosé Pine Dawn 终端底色（`#faf4ed`）。
 
-TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.json` 加载主题（只认绝对根目录，常规文件，不超过 16 KiB）。项目只能选择名称，不能提供色板。用户文件优先于同名内置主题；只有找不到文件或没有配置目录时才查内置。启动时无法解析所选主题报 `InvalidTheme`，不遗留新建的空会话目录，不删除 `--resume` 目标；运行中则在 Footer 提示，保留当前主题、草稿和光标。
+TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.json` 加载主题（只认绝对根目录，常规文件，不超过 16 KiB）。项目只能选择名称，不能提供色板。用户文件优先于同名内置主题；只有找不到文件或没有配置目录时才查内置。启动时无法解析所选主题报 `InvalidTheme`，不遗留新建的空会话目录，不删除 `--resume` 目标；运行中则在状态行提示，保留当前主题、草稿和光标。
 
 例如，将以下内容保存为 `~/.config/hanu/themes/sky.json`，执行 `/theme sky`。修改后再次执行同一命令即可重读文件，不需要后台监听。Markdown 缓存角色而非 RGB，切换时可直接重绘。
 
@@ -278,14 +288,14 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 |---|---|
 | 编辑器 `Enter`；`Alt/Shift+Enter`；`Tab` | 提交（忙时排队）；换行；补全命令或 Skill。Bracketed Paste 中的换行不提交。控制命令语法错误、Skill 未匹配或入队失败时保留原文和光标 |
 | `Left/Right`、`Backspace/Delete` | 按字素簇移动或删除，不拆开组合字符和 ZWJ 表情 |
-| `Ctrl+O` / `Ctrl+T`；`Ctrl+P` 或 `/pager` | 折展 Bash / Thinking 卡；打开当前 Bash 的全屏 Pager。大归档一次只读 `512 KiB`，显示字节区间；初始及 `Home` 显示文件头，`End` 切到文件尾并显示真实末行 |
+| `Ctrl+O` / `Ctrl+T`；`Ctrl+P` 或 `/pager` | 折展当前 Bash 组（单次调用则折展输出）/ Thinking；`Ctrl+P` 多次调用时打开日志列表，单次直接进入 Pager；`/logs` 列表、`/pager` 直接查看输出。列表 `Enter` 打开所选日志，列表或 Pager 按 `c` 核查整条原命令，`b` 返回列表。大归档一次只读 `512 KiB`，显示字节区间；初始及 `Home` 显示文件头，`End` 切到文件尾并显示真实末行 |
 | `PgUp/PgDn`、`Home/End`、滚轮 | 滚动；有草稿时 `Home/End` 移至编辑器当前行首/行尾，空输入时移至历史首尾。滚轮、拖选和滑块即时共享同一滚动位置。在浮层中只作用于浮层；改变宽度时以正文首字节或搜索命中重定位，仍在滚动头部时按头部字节定位。`Esc` / `q` 关闭浮层，不中断后台轮次 |
 | 左键拖选、双击、三击 | 对话及 Pager、Context、Help 正文中分别选择文本、词、逻辑行，松手即复制；单击清选区。拖到首末行时每次拖动事件滚一行，不启空闲计时器 |
 | 右侧细滑块 | 按全宽布局判断溢出，每帧只决定一次是否让出最右一列；若窄表格退化成普通文本后刚好装下，滑块占满轨道。左键点轨道跳转，拖滑块滚动；主视图拖到底恢复跟随输出，不触发复制 |
-| `/copy`、`/copy code`、`/copy bash` | 复制最近非空助手回答、该回答中最后一个完整围栏的代码正文（保留末尾换行）、最近 Bash 卡的输出（仅恢复时移除附加回执，不删除命令打印的 `[meter …]`）。无效参数保留草稿及光标。支持 Tab 补全，不发模型请求，不写会话 |
+| `/copy`、`/copy code`、`/copy bash` | 复制最近非空助手回答、该回答中最后一个完整围栏的代码正文（保留末尾换行）、最近 Bash 输出（有归档时读取完整归档，超过 1 MiB 则提示而不复制截断片段；恢复内联输出时仅移除附加回执，不删除命令打印的 `[meter …]`）。无效参数保留草稿及光标。支持 Tab 补全，不发模型请求，不写会话 |
 | 浮层 `y` | Pager、Context、Help 中复制选区；无选区时复制当前装载的正文（归档仅当前窗口）。固定或滚动的元数据都不属于正文；空范围不会在同一次按键下退化为全文复制。`/` 搜索输入时 `y` 仍是普通字符 |
 | 主视图 `Esc`、`Ctrl+C` | 忙时均取消本轮。空闲时 `Esc` 清选区；`Ctrl+C` 清草稿，空草稿时 1.5 秒内双按退出，不用于复制。残缺或超长鼠标帧不会吞掉非粘贴态的中断键 |
-| `Ctrl+左键`（Ctrl+Click） | 打开对话或浮层中的链接。桌面直接调用 `open`（macOS）或 `xdg-open`（Linux），不经过 Shell。最多 4 个在途任务，满时提示忙，不排队。SSH、Linux 无图形环境或无法启动程序时改用 OSC 52 复制链接；启动后按退出结果更新 Footer，非零或异常退出不复制，不覆盖较新的操作反馈 |
+| `Ctrl+左键`（Ctrl+Click） | 打开对话或浮层中的链接。桌面直接调用 `open`（macOS）或 `xdg-open`（Linux），不经过 Shell。最多 4 个在途任务，满时提示忙，不排队。SSH、Linux 无图形环境或无法启动程序时改用 OSC 52 复制链接；启动后按退出结果更新状态行，非零或异常退出不复制，不覆盖较新的操作反馈 |
 | `/rewind` 或 `/rewind ID`；`/branch NAME [ID]` | 打开已提交边界选择器（Enter 选择），或直接换头；创建/切换会话分支。ID 可为 `root`，不操作 Git |
 | `/segment`、`/clear`、`/cancel` | 保持 head 并重置段；回到根；取消当前轮。都不撤销工作区文件 |
 | `/theme [name]` | 指定或重载主题。省略参数按 `main` → `moon` → `dawn` → `mist` → 按名称排序的用户主题循环。Tab 补全使用同一列表（去重，最多 64 项）；只在本地重绘，不入队、不写会话或配置 |
@@ -294,7 +304,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 
 选区锚定折行后的虚拟行，沿用正文布局，按完整字素簇高亮和抽取；去掉卡片框线与填充，拼回软折行及折行处的空白，保留硬换行。表格按逻辑行、列槽抽取，列内合并软折行，列间用 TAB 分隔，保留空列和空行。流式修改或替换块使该块及后续行定位失效，触及失效区的选区整体取消并提示，不复制残片；未受影响的历史选区保留。
 
-正文显示将 TAB 展开成四个空格。`/copy` 系列与浮层整段 `y` 保留净化后的原始 TAB，换行统一为 LF。渲染与 `/copy code` 共用围栏规则：最多缩进三个空格，反引号围栏的说明中不能再含反引号。复制经 OSC 52 请求终端写入剪贴板，原文上限 `1 MiB`，超限不发送。Footer 反馈发送结果，实际写入取决于终端授权。
+正文显示将 TAB 展开成四个空格。`/copy` 系列与浮层整段 `y` 保留净化后的原始 TAB，换行统一为 LF。渲染与 `/copy code` 共用围栏规则：最多缩进三个空格，反引号围栏的说明中不能再含反引号。复制经 OSC 52 请求终端写入剪贴板，原文上限 `1 MiB`，超限不发送。状态行反馈发送结果，实际写入取决于终端授权。
 
 `/rewind ID`、`/branch NAME [ID]`、`/segment`、`/clear`、`/cancel`、`/retry` 也可作为 headless `-p` 的本地控制。没有 ID 的 `/rewind` 选择器和其他浮层属于 TUI。
 

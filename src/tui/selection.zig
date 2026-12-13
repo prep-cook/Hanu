@@ -267,7 +267,9 @@ pub const Viewport = struct {
         if (p.total <= p.height) return .{ .y = p.y, .len = p.height };
         const len: u16 = @intCast(@max(1, @as(usize, p.height) * p.height / p.total));
         const bottom = p.total - p.height;
-        const offset = (p.top * (p.height - len) + bottom / 2) / bottom;
+        // Automatic compaction below a reader may leave blank space at the
+        // bottom. Clamp the thumb to its track, not the reader to the tail.
+        const offset = (@min(p.top, bottom) * (p.height - len) + bottom / 2) / bottom;
         return .{ .y = p.y + @as(u16, @intCast(offset)), .len = len };
     }
     fn target(p: Viewport, y: u16, grab: u16) usize {

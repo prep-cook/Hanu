@@ -61,7 +61,7 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
         .inspect => |kind| {
             var next = switch (kind) {
                 .tree => try Overlay.tree(s.a, s.engine),
-                .context => try Overlay.context(s.a, s.engine),
+                .context => try Overlay.context(s.a, s.engine, &s.view),
             };
             next.view = &s.view;
             s.closeOverlay();
@@ -230,7 +230,7 @@ fn submit(s: *App) !void {
     if (localArg(line, "/copy")) |arg| {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        s.view.copyCommand(arg) catch |err| switch (err) {
+        s.view.copyCommand(arg, s.engine) catch |err| switch (err) {
             error.InvalidCopyArgument => return s.view.showFeedback("Usage: /copy [code|bash]"),
             else => return err,
         };
@@ -257,8 +257,8 @@ fn submit(s: *App) !void {
             "/rewind [ID] · /branch NAME [ID] · /context · /segment · /image PATH\n" ++
             "/rewind, /branch and /clear: " ++ m.feedback.workspace ++ "\n" ++
             "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
-            "/logs pick a Bash call · /pager latest · Ctrl+P log or picker · b back to calls\n" ++
-            "PgUp/PgDn, wheel, Home/End · Ctrl+O Bash · Ctrl+T Thinking · Alt/Shift+Enter newline\n" ++
+            "/logs pick a Bash call · /pager latest · Ctrl+P log or picker · c command · b calls\n" ++
+            "PgUp/PgDn, wheel, Home/End · Ctrl+O Bash group · Ctrl+T Thinking · Alt/Shift+Enter newline\n" ++
             "Up/Down lines or history at edges · Ctrl+A/E line start/end · Ctrl+U/K erase to start/end\n" ++
             "Ctrl/Alt+Left/Right or Alt+B/F move by word · Ctrl+W or Alt+Backspace erase word\n" ++
             "/copy [code|bash] · drag to copy · double click word · triple click line · Ctrl+click link\n" ++
@@ -627,7 +627,7 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     defer app.stop();
     try app.view.restore(&engine);
     // Seed once from the selected lineage, never on a later branch switch or rewind.
-    for (app.view.blocks.items) |*b| if (b.kind == .user) try app.editor.remember(gpa, b.doc.text.items);
+    for (app.view.blocks.items) |*b| if (b.kind == .user) try app.editor.remember(gpa, b.original_user orelse b.doc.text.items);
     try app.view.update(.{ .cwd = engine.session.meta.cwd });
     try app.view.update(.{ .status = .idle });
     const resize = v.tty.PosixTty.SignalHandler{ .context = &app, .callback = resized };
@@ -680,17 +680,17 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     const pal = ui.palette();
     try t.expectEqual(v.Color.default, vx.window().readCell(0, 13).?.style.bg);
     try t.expectEqual(pal.accent, vx.window().readCell(0, 13).?.style.fg);
-    try t.expectEqual(pal.border, vx.window().readCell(0, 11).?.style.fg);
+    try t.expectEqual(pal.border, vx.window().readCell(0, 12).?.style.fg);
     const rail = vx.window().readCell(0, 0).?;
     try t.expectEqualStrings("┃", rail.char.grapheme);
     try t.expectEqual(pal.user_border, rail.style.fg);
     try t.expectEqual(pal.user_bg, rail.style.bg);
     try t.expectEqual(v.Color.default, vx.window().readCell(0, 1).?.style.bg);
-    try t.expectEqual(pal.border, vx.window().readCell(0, 9).?.style.fg);
-    try t.expectEqualStrings("❯", vx.window().readCell(0, 10).?.char.grapheme);
-    try t.expectEqual(v.Color.default, vx.window().readCell(0, 10).?.style.bg);
+    try t.expectEqual(pal.border, vx.window().readCell(0, 10).?.style.fg);
+    try t.expectEqualStrings("❯", vx.window().readCell(0, 11).?.char.grapheme);
+    try t.expectEqual(v.Color.default, vx.window().readCell(0, 11).?.style.bg);
     try t.expect(tty.written().len > 0);
-    const footer = vx.window().readCell(0, vx.window().height - 2).?.style;
+    const footer = vx.window().readCell(0, vx.window().height - 5).?.style;
     try t.expect(!footer.reverse);
     try t.expectEqual(v.Color.default, footer.bg);
     try t.expect(std.mem.find(u8, grid.items, "^P log") != null);
@@ -717,8 +717,8 @@ test "real layout renders card, footer and restored scroll anchors without a nat
         try vx.resize(t.allocator, &tty.writer, .{ .rows = @min(12, cols), .cols = cols, .x_pixel = 0, .y_pixel = 0 });
         try ui.render(a, vx.window(), &.{});
     }
-    try t.expectEqual(pal.warning, vx.window().readCell(0, 7).?.style.fg);
-    try t.expectEqualStrings("↳", vx.window().readCell(0, 8).?.char.grapheme);
+    try t.expectEqual(pal.warning, vx.window().readCell(0, 8).?.style.fg);
+    try t.expectEqualStrings("↳", vx.window().readCell(0, 9).?.char.grapheme);
 }
 test {
     _ = Overlay;
