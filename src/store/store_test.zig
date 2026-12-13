@@ -96,6 +96,185 @@ test "invalid, oversized and unauthorized drafts never replace the closed baseli
     const link = (try s.commit(broken, &turn, 0)).diagnostic.?;
     try t.expectEqualStrings("InvalidDraftLink (read)", m.feedback.rejection(&buf, link));
 }
+
+fn blockDraft(s: *S, a: std.mem.Allocator, g: S.Guard) ![]const u8 {
+    const path = try s.draftPath(a, g);
+    try s.working.deleteFile(t.io, path);
+    try s.working.createDir(t.io, path, .default_dir);
+    return path;
+}
+
+fn expectDirectory(s: *S, path: []const u8) !void {
+    try t.expectEqual(.directory, (try s.working.statFile(t.io, path, .{ .follow_symlinks = false })).kind);
+}
+
+fn expectSettled(s: *S, a: std.mem.Allocator, head: m.NodeId) !void {
+    try t.expect(s.usable and !s.active);
+    try t.expectEqual(head, s.meta.head);
+    try t.expectEqual(0, s.meta.intents.len);
+    try t.expectEqual(0, s.meta.intent_details.len);
+    const disk = try s.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
+    try t.expectEqualDeep(s.meta, try std.json.parseFromSliceLeaky(S.Meta, a, disk, .{}));
+    const context = try fs.bounded(a, t.io, s.working, "context.jsonl", m.context.max_bytes);
+    try t.expect(!context.oversize);
+    try t.expectEqualStrings((try s.snapshot(a)).bytes, context.bytes);
+}
+
+fn commitJoined(s: *S, g: S.Guard) !S.Commit {
+    const call: m.Call = .{ .call_id = "joined", .args = .{ .command = "true" } };
+    try s.markIntent(g, .{ .call_id = call.call_id });
+    return s.commit(g, &.{
+        .{ .model_turn = .{ .tool_calls = &.{call}, .usage = .{ .input = 80, .cached = 5 } } },
+        .{ .tool_exec = .{ .call_id = call.call_id, .exit_code = 0 } },
+    }, 1);
+}
+
+test "commit returns the published head and receipt when the draft is a directory" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var head: m.NodeId = undefined;
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, init());
+        defer s.close();
+        const g = try s.begin(a);
+        const path = try blockDraft(&s, a, g);
+        const result = try commitJoined(&s, g);
+        head = result.head;
+        try t.expect(head != g.pre_head and result.edit == null);
+        try expectSettled(&s, a, head);
+        try expectDirectory(&s, path);
+        var buf: [256]u8 = undefined;
+        try t.expectEqualStrings("NotRegular (read)", m.feedback.rejection(&buf, result.diagnostic.?));
+    }
+    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash);
+    defer s.close();
+    try t.expectEqual(head, s.meta.head);
+    const receipt = (try s.tree().get(head)).kind.tool_exec.head_tail_output;
+    try t.expectEqualStrings("\n[meter last_in=80/? last_cached=5 file=0/8388608 total=80/5/0 cost=? turn=1 elapsed=0s result=exit:0]\n[context edit rejected: NotRegular (read)]", receipt);
+}
+
+test "baseline overflow still settles intents and returns ContextTooLarge when the draft is a directory" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, init());
+    defer s.close();
+    const payload = try a.alloc(u8, m.context.max_bytes - 80);
+    @memset(payload, 'x');
+    _ = try s.commit(try s.begin(a), &.{.{ .model_turn = .{ .assistant_text = payload } }}, 0);
+    const g = try s.begin(a);
+    const path = try blockDraft(&s, a, g);
+    const size = try s.journal.length(t.io);
+    try t.expectError(error.ContextTooLarge, commitJoined(&s, g));
+    try t.expectEqual(size, try s.journal.length(t.io));
+    try expectSettled(&s, a, g.pre_head);
+    try expectDirectory(&s, path);
+}
+
+test "selectHead publishes the joined switch and target budget when the draft is a directory" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, init());
+    defer s.close();
+    const target = try s.commit(try s.begin(a), &turn, 1);
+    _ = try s.commit(try s.begin(a), &turn, 2);
+    const g = try s.begin(a);
+    try s.markIntent(g, .{ .call_id = "joined" });
+    const path = try blockDraft(&s, a, g);
+    const budget = try s.selectHead("alt", target.head, .{ .guard = g, .results = &.{.{ .call_id = "joined", .cancelled = true }} });
+    try t.expectEqualDeep(target.budget, budget);
+    try t.expectEqualStrings("alt", s.meta.branch);
+    try expectSettled(&s, a, target.head);
+    try expectDirectory(&s, path);
+}
+
+test "begin links a usable new generation when the previous draft is a directory" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, init());
+    defer s.close();
+    const old = try s.begin(a);
+    const path = try blockDraft(&s, a, old);
+    const g = try s.begin(a);
+    try t.expect(s.usable and s.active);
+    try t.expectEqual(@backingInt(old.epoch) + 1, @backingInt(g.epoch));
+    try t.expectEqualStrings(try s.draftPath(a, g), try s.working.realPathFileAlloc(t.io, "context.jsonl", a));
+    try expectDirectory(&s, path);
+}
+
+test "first recover restores the projection when the crashed generation's draft is a directory" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var g: S.Guard = undefined;
+    var path: []const u8 = undefined;
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, init());
+        defer s.close();
+        _ = try s.commit(try s.begin(a), &turn, 1);
+        g = try s.begin(a);
+        path = try blockDraft(&s, a, g);
+    }
+    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash);
+    defer s.close();
+    try t.expectEqual(@backingInt(g.epoch) + 1, @backingInt(s.meta.epoch));
+    try expectSettled(&s, a, g.pre_head);
+    try expectDirectory(&s, path);
+}
+
+test "a directory at context.jsonl.rejected cannot strand a joined intent" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, init());
+    defer s.close();
+    const g = try s.begin(a);
+    try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = "{}" });
+    try s.working.createDir(t.io, "context.jsonl.rejected", .default_dir);
+    const result = try commitJoined(&s, g);
+    var buf: [256]u8 = undefined;
+    try t.expectEqualStrings("InvalidJsonl at line 1: missing field", m.feedback.rejection(&buf, result.diagnostic.?));
+    try t.expect(result.head != g.pre_head and result.edit == null);
+    try expectSettled(&s, a, result.head);
+    try expectDirectory(&s, "context.jsonl.rejected");
+    _ = try s.begin(a);
+}
+
+test "a directory at authoritative context.jsonl still fails commit and poisons a published point" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, init());
+    defer s.close();
+    const g = try s.begin(a);
+    try s.working.deleteFile(t.io, "context.jsonl");
+    try s.working.createDir(t.io, "context.jsonl", .default_dir);
+    try t.expectError(error.IsDir, s.commit(g, &turn, 1));
+    try t.expect(s.usable and s.meta.head == g.pre_head);
+    try t.expectError(error.IsDir, s.selectHead("alt", .root, null));
+    try t.expectEqualStrings("alt", s.meta.branch);
+    try t.expect(!s.usable);
+    try t.expectError(error.ReopenRequired, s.begin(a));
+    try expectDirectory(&s, "context.jsonl");
+}
+
 test "unpublished complete batch is not the head; pending intent means effects unknown" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

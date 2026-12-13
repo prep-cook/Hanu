@@ -932,6 +932,56 @@ test "current window and soft budget apply on init, commit, live cancellation an
     }
 }
 
+test "reportCommit adopts the published budget when the draft is a directory" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{ .model = "local", .context_window = 200, .context_budget = 40, .session_id = "s", .link = .{ .url = "http://fixture.invalid", .key = "" } }, false, .{});
+    defer r.deinit();
+    const s = &r.session;
+    var g = try s.begin(a);
+    g.soft_budget = r.opts.context_budget;
+    const path = try s.draftPath(a, g);
+    try s.working.deleteFile(t.io, path);
+    try s.working.createDir(t.io, path, .default_dir);
+    const result = try s.commit(g, &.{.{ .model_turn = .{ .assistant_text = "new", .usage = .{ .input = 80 } } }}, 1);
+    try r.reportCommit(result);
+    try t.expectEqual(80, r.budget.last_in.?);
+    try t.expectEqual(40, r.budget.soft_budget);
+    try t.expectEqualDeep((try s.snapshot(a)).budget.configured(200, 40), r.budget);
+}
+
+test "reconcileTo adopts the selected budget when the draft is a directory" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{ .model = "local", .context_window = 200, .context_budget = 40, .session_id = "s", .link = .{ .url = "http://fixture.invalid", .key = "" } }, false, .{});
+    defer r.deinit();
+    const s = &r.session;
+    const target = try s.commit(try s.begin(a), &.{.{ .model_turn = .{ .usage = .{ .input = 25 } } }}, 1);
+    try r.reportCommit(target);
+    try r.reportCommit(try s.commit(try s.begin(a), &.{.{ .model_turn = .{ .usage = .{ .input = 80 } } }}, 2));
+    try t.expectEqual(80, r.budget.last_in.?);
+    const g = try s.begin(a);
+    const path = try s.draftPath(a, g);
+    try s.working.deleteFile(t.io, path);
+    try s.working.createDir(t.io, path, .default_dir);
+    try r.command(.{ .rewind = target.head });
+    try t.expectError(error.Reconciled, r.reconcileTo(r.takeTarget().?, &.{ .guard = g, .shell = g.snapshot.shell }));
+    try t.expectEqual(target.head, s.meta.head);
+    try t.expectEqual(25, r.budget.last_in.?);
+    try t.expectEqual(40, r.budget.soft_budget);
+    try t.expectEqualDeep((try s.snapshot(a)).budget.configured(200, 40), r.budget);
+}
+
 test "live edit and budget reports need no blob after publication" {
     const t = std.testing;
     const Capture = struct {

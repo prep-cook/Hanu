@@ -131,7 +131,7 @@ graph TB
 
 1. `response.completed` 才派发 Bash；参数就绪事件只作预览。调用按序执行，启动前持久化 intent。
 2. 通过原子替换写草稿。全部结果返回后，L0 校验草稿：行类型合法、调用 ID 唯一且不与本批冲突、输出逐项按序匹配、轮次闭合。assistant 行的 `opaque_ref`（单个）和 `opaque_refs`（多个）互斥；每个引用必须是祖先已授权 blob 的**完整 SHA-256（64 个十六进制字符）**。
-3. 在改动内存节点或追加日志**之前**，检查含本轮消息、模型和工具结果的最终投影。合法编辑作为同一批的首个 `context_edit`；发布后断开旧前缀。草稿不合法或追加后超 `8 MiB`，将已读草稿存入 `working/context.jsonl.rejected`，恢复原基线，尝试在其上提交本轮；能放得下时把诊断附于最后一个工具结果。若原基线也放不下，保留旧 head，只结清能逐项核对的已返回结果；真实崩溃留下的未决 intent 仍是 `EffectsUnknown`。
+3. 在改动内存节点或追加日志**之前**，检查含本轮消息、模型和工具结果的最终投影。合法编辑作为同一批的首个 `context_edit`；发布后断开旧前缀。草稿不合法或追加后超 `8 MiB`，尽力将已读草稿存入 `working/context.jsonl.rejected`，恢复原基线，尝试在其上提交本轮；能放得下时把诊断附于最后一个工具结果。若原基线也放不下，保留旧 head，只结清能逐项核对的已返回结果；真实崩溃留下的未决 intent 仍是 `EffectsUnknown`。
 4. 加密推理内容存入 `blobs/<sha256>`，投影只留引用。全量重放时读取并校验所需 blob；可续传的 WS 只编码新增工具结果和消息，不读取旧密文。
 
 扫描在解析每行前计数（从 1 开始，末尾 LF 不另计）。拒稿只传错误码和按值位置，不带原文或 ID。例如 `UnclosedCalls at line 10; assistant@9 expects tool_output #1`、`OpenTurn at EOF after 1; open user@1`。仅可恢复的草稿读取或链接错误（`FileNotFound`、`NotRegular`、`NotLink`、`InvalidDraftLink`、`FileChanged`）标 `(read)`；其他系统 I/O 错误直接上抛，不转为拒稿。草稿超限为 `ContextTooLarge (draft)`，追加超限沿用 `ContextTooLarge`。批末 `[context edit rejected: …]` 与同步诊断共用格式；仅注解放不下时，从原始结果去注解重封，仍向人报告原因。
@@ -167,10 +167,12 @@ graph TB
 ├── session.jsonl                  # 单写者；每行是带校验和的一批节点
 ├── meta.json                      # 原子发布 head、分支表、epoch、context_hash、intents 和遥测
 ├── working/context.jsonl          # 闭合投影；执行期间可编辑本代 edit-<epoch>.jsonl
-├── working/context.jsonl.rejected # 最近一次拒稿的已读内容
+├── working/context.jsonl.rejected # 最近一次成功留证的拒稿内容
 ├── blobs/<sha256>                 # 编辑基线和 opaque reasoning 共用
 └── artifacts/<epoch>-<sha256(call_id)>.log
 ```
+
+清理已退役的 `edit-<epoch>.jsonl` 和写入 `working/context.jsonl.rejected` 留证均为 best-effort：不递归删除目录，失败不阻断发布或恢复，也不使已发布状态失效。`session.jsonl`、`meta.json`、`working/context.jsonl` 的写入和同步错误仍须上抛。
 
 `meta.json` 的遥测字段是 `status`（状态标签）、`turn_count`、`usage`（含 `cost_microusd`）、`context_edits`、`cwd`；初始模型名在 `session_init`。恢复时先验证日志、已发布边界和环境指纹，再修复半行并按所选谱系重建投影和遥测。
 

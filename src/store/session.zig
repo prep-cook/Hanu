@@ -145,7 +145,7 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash) !Session {
     next.project(snap);
     try s.writeMeta(next);
     try fs.atomic(io, s.working, "context.jsonl", snap.bytes);
-    try s.removeDraft(meta.epoch);
+    s.removeDraft(meta.epoch);
     return s;
 }
 fn scanJournal(s: *Session, a: A, until: ?m.NodeId) !struct { end: u64, good: u64 } {
@@ -355,9 +355,9 @@ fn point(s: *Session, a: A, meta: Meta, snap: c.WorkingSnapshot) !void {
 fn draft(buf: []u8, epoch: m.Epoch) []const u8 {
     return std.fmt.bufPrint(buf, "edit-{d}.jsonl", .{@backingInt(epoch)}) catch unreachable;
 }
-fn removeDraft(s: *Session, e: m.Epoch) !void {
+fn removeDraft(s: *Session, e: m.Epoch) void {
     var b: [48]u8 = undefined;
-    s.working.deleteFile(s.io, draft(&b, e)) catch |err| if (err != error.FileNotFound) return err;
+    s.working.deleteFile(s.io, draft(&b, e)) catch {};
 }
 pub fn begin(s: *Session, arena: A) !Guard {
     if (!s.usable) return error.ReopenRequired;
@@ -377,7 +377,7 @@ pub fn begin(s: *Session, arena: A) !Guard {
     try s.working.symLink(s.io, name, ".next", .{});
     try s.working.rename(".next", s.working, "context.jsonl", s.io);
     try fs.syncDir(s.working);
-    try s.removeDraft(old);
+    s.removeDraft(old);
     s.active = true;
     return .{ .epoch = s.meta.epoch, .pre_head = s.meta.head, .pre_hash = s.meta.context_hash, .snapshot = snap };
 }
@@ -511,7 +511,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
         const nodes = if (edited != null) storage else storage[1..];
         try seal(a, &g, edited, turn, storage[1..], last_tool);
         if (diagnosis) |why| {
-            try fs.atomic(s.io, s.working, "context.jsonl.rejected", edit.bytes);
+            fs.atomic(s.io, s.working, "context.jsonl.rejected", edit.bytes) catch {};
             try fs.atomic(s.io, s.working, "context.jsonl", g.snapshot.bytes);
             if (last_tool) |i| {
                 const tool = &storage[1 + i].kind.tool_exec;
@@ -540,12 +540,12 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
             // All intents matched live results above. No journal mutation; never do this on recovery.
             try s.point(a, s.meta, g.snapshot);
             s.active = false;
-            try s.removeDraft(g.epoch);
+            s.removeDraft(g.epoch);
             return err;
         };
     };
     s.active = false;
-    try s.removeDraft(g.epoch);
+    s.removeDraft(g.epoch);
     return .{ .head = s.meta.head, .diagnostic = diagnosis, .budget = budget, .edit = if (edited != null) summary else null };
 }
 pub const Joined = struct { guard: Guard, results: []const m.ToolExec };
@@ -573,7 +573,7 @@ pub fn selectHead(s: *Session, name: []const u8, head: m.NodeId, joined: ?Joined
     const next: Meta = .{ .record_tip = s.meta.record_tip, .unpublished = s.meta.unpublished, .epoch = try advance(old), .head = head, .branch = name, .branches = s.meta.branches, .context_hash = s.meta.context_hash, .intents = s.meta.intents };
     try s.point(a, next, snap);
     s.active = false;
-    try s.removeDraft(old);
+    s.removeDraft(old);
     return snap.budget;
 }
 test {
