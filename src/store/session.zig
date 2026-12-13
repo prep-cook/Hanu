@@ -39,6 +39,9 @@ pub const Meta = struct {
     context_hash: m.BlobHash,
     intents: []const []const u8,
     pending_bg: []const PendingBg = &.{},
+    // Session policy, not lineage telemetry. Moving the head never replenishes it.
+    auto_used: u8 = 0,
+    auto_tripped: bool = false,
     intent_details: []const m.Intent = &.{},
     // A synced journal line can precede its meta publication. Remember its physical
     // extent, not just the active branch tip (which can legitimately move backward).
@@ -70,7 +73,10 @@ pub const Meta = struct {
     }
 };
 const Record = struct { hash: []const u8, nodes: []const m.EventNode };
+pub const Origin = enum { human, background };
 pub const Guard = struct {
+    origin: Origin,
+    reset_auto: bool = false,
     epoch: m.Epoch,
     pre_head: m.NodeId,
     pre_hash: m.BlobHash,
@@ -126,16 +132,18 @@ pub fn create(a: A, io: Io, dir: Io.Dir, init: m.SessionInit, role: m.Role) !Ses
     defer ar.deinit();
     s.meta.role = role;
     s.meta.env_hash_version = 2;
-    _ = try s.publish(ar.allocator(), &.{.{ .id = .root, .parent_id = null, .kind = .{ .session_init = init } }}, &.{});
+    _ = try s.publish(ar.allocator(), &.{.{ .id = .root, .parent_id = null, .kind = .{ .session_init = init } }}, s.meta);
     return s;
 }
 // The default enum/int decoders also accept ordinals and quoted numbers.
-// Check the two identity tokens before allowing those conversions in legacy fields.
+// Require native tokens for identity, pending tasks and automatic admission.
 fn readMeta(a: A, io: Io, dir: Io.Dir) !Meta {
     const file = try fs.bounded(a, io, dir, "meta.json", c.max_bytes);
     if (file.oversize) return error.InvalidMeta;
     const Wire = struct {
         role: std.json.Value = .null,
+        auto_used: std.json.Value = .{ .number_string = "0" },
+        auto_tripped: std.json.Value = .{ .bool = false },
         pending_bg: std.json.Value = .{ .array = .init(std.heap.page_allocator) },
         env_hash_version: std.json.Value = .{ .number_string = "1" },
     };
@@ -145,7 +153,10 @@ fn readMeta(a: A, io: Io, dir: Io.Dir) !Meta {
     if (version != .number_string or !(mem.eql(u8, version.number_string, "1") or mem.eql(u8, version.number_string, "2"))) return error.InvalidMeta;
     if (wire.pending_bg != .array or wire.pending_bg.array.items.len > 4) return error.InvalidMeta;
     m.task.strict([]const PendingBg, wire.pending_bg) catch return error.InvalidMeta;
+    m.task.strict(u8, wire.auto_used) catch return error.InvalidMeta;
+    m.task.strict(bool, wire.auto_tripped) catch return error.InvalidMeta;
     const meta = std.json.parseFromSliceLeaky(Meta, a, file.bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidMeta;
+    if (meta.auto_used > m.task.auto_limit) return error.InvalidMeta;
     _ = try meta.identity();
     // Both log and recovery binary-search this exclusion set.
     var prev: m.NodeId = .root;
@@ -442,17 +453,16 @@ pub fn setStatus(s: *Session, state: std.meta.Tag(m.ProgramStatus)) !void {
     next.status = state;
     try s.writeMeta(next);
 }
-fn publish(s: *Session, a: A, nodes: []const m.EventNode, pending: []const PendingBg) !m.Budget {
+fn publish(s: *Session, a: A, nodes: []const m.EventNode, proposed: Meta) !m.Budget {
     const head = nodes[nodes.len - 1].id;
     const snap = try s.project(a, .{ .nodes = s.nodes.items, .pending = nodes }, head);
     if (!snap.closed) return error.OpenTurn;
-    if (snap.bytes.len + 128 * pending.len > c.max_bytes) return error.ContextTooLarge;
+    if (snap.bytes.len + 128 * proposed.pending_bg.len > c.max_bytes) return error.ContextTooLarge;
     const canon = try std.json.Stringify.valueAlloc(a, nodes, .{});
     const h = m.BlobHash.of(canon);
     const line = try std.json.Stringify.valueAlloc(a, Record{ .hash = &h.hex(), .nodes = nodes }, .{});
     if (line.len > max_record) return error.RecordTooLarge;
-    var next = s.meta;
-    next.pending_bg = pending;
+    var next = proposed;
     next.record_tip = head;
     next.head = head;
     const prepared = try s.preparePoint(a, next, snap);
@@ -499,11 +509,20 @@ fn removeDraft(s: *Session, e: m.Epoch) void {
     s.working.deleteFile(s.io, draft(&b, e)) catch {};
 }
 pub fn begin(s: *Session, arena: A) !Guard {
+    return s.beginRequest(arena, .human);
+}
+/// One durable debit per logical request. Transport attempts share this guard.
+pub fn beginRequest(s: *Session, arena: A, origin: Origin) !Guard {
     if (!s.usable) return error.ReopenRequired;
     if (s.unknown() or s.meta.intents.len != 0) return error.EffectsUnknown;
+    var next = s.meta;
+    if (origin == .background) {
+        if (next.auto_tripped) return error.AutoTripped;
+        if (next.auto_used >= m.task.auto_limit) return error.AutoBudgetExhausted;
+        next.auto_used += 1;
+    }
     const snap = try s.snapshot(arena);
     const old = s.meta.epoch;
-    var next = s.meta;
     next.epoch = try advance(old);
     var b: [48]u8 = undefined;
     const name = draft(&b, next.epoch);
@@ -518,7 +537,7 @@ pub fn begin(s: *Session, arena: A) !Guard {
     try fs.syncDir(s.working);
     s.removeDraft(old);
     s.active = true;
-    return .{ .epoch = s.meta.epoch, .pre_head = s.meta.head, .pre_hash = s.meta.context_hash, .snapshot = snap };
+    return .{ .origin = origin, .epoch = s.meta.epoch, .pre_head = s.meta.head, .pre_hash = s.meta.context_hash, .snapshot = snap };
 }
 /// A failed owner must not mask durable intents or release a newer turn.
 pub fn releaseGuard(s: *Session, g: Guard) void {
@@ -612,7 +631,7 @@ fn seal(a: A, g: *const Guard, edited: ?c.FileStats, turn: []const m.NodeKind, n
         }
     }
 }
-pub const Commit = struct { head: m.NodeId, diagnostic: ?c.Rejection, budget: m.Budget, edit: ?m.EditSummary };
+pub const Commit = struct { head: m.NodeId, reset_auto: bool, diagnostic: ?c.Rejection, budget: m.Budget, edit: ?m.EditSummary };
 pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Commit {
     try s.check(g);
     if (turn.len == 0) return error.EmptyBatch;
@@ -621,15 +640,19 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     const a = ar.allocator();
     var executed: usize = 0;
     var last_tool: ?usize = null;
+    var human = false;
+    var complete = false;
     for (turn, 0..) |k, i| switch (k) {
+        .user_message => |msg| human = human or mem.trim(u8, msg.text, &std.ascii.whitespace).len != 0,
+        .model_turn => |v| complete = v.status == .completed,
         .context_edit, .session_init, .background_result => return error.InvalidBatch,
         .tool_exec => |tool| {
             if (executed >= s.meta.intents.len or !mem.eql(u8, s.meta.intents[executed], tool.call_id)) return error.MissingIntent;
             executed += 1;
             last_tool = i;
         },
-        else => {},
     };
+    const reset_auto = g.origin == .human and g.reset_auto and human and complete;
     if (executed != s.meta.intents.len) return error.MissingResult;
     const storage = try a.alloc(m.EventNode, turn.len + 1);
     var edited: ?c.FileStats = null;
@@ -671,8 +694,13 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
             parent = n.id;
         }
         try s.check(g);
-        const pending = try s.plan(a, g.background, nodes);
-        break s.publish(a, nodes, pending) catch |err| {
+        var next = s.meta;
+        next.pending_bg = try s.plan(a, g.background, nodes);
+        if (reset_auto) {
+            next.auto_used = 0;
+            next.auto_tripped = false;
+        }
+        break s.publish(a, nodes, next) catch |err| {
             if (err != error.ContextTooLarge or !s.usable) return err;
             if (edited != null) {
                 edited = null;
@@ -682,7 +710,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
             // A full baseline may fit the result but not its extra rejection annotation.
             if (diagnosis != null) {
                 try seal(a, &g, null, turn, nodes, last_tool);
-                if (s.publish(a, nodes, pending)) |view| break view else |plain| if (plain != error.ContextTooLarge or !s.usable) return plain;
+                if (s.publish(a, nodes, next)) |view| break view else |plain| if (plain != error.ContextTooLarge or !s.usable) return plain;
             }
             // All intents matched live results above. No journal mutation; never do this on recovery.
             try s.point(try s.preparePoint(a, s.meta, g.snapshot), g.snapshot);
@@ -693,7 +721,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     };
     s.active = false;
     s.removeDraft(g.epoch);
-    return .{ .head = s.meta.head, .diagnostic = diagnosis, .budget = budget, .edit = if (edited != null) summary else null };
+    return .{ .head = s.meta.head, .reset_auto = reset_auto, .diagnostic = diagnosis, .budget = budget, .edit = if (edited != null) summary else null };
 }
 pub const Joined = struct { guard: Guard, results: []const m.ToolExec };
 pub fn branchHead(s: *const Session, name: []const u8) ?m.NodeId {
@@ -824,7 +852,7 @@ pub fn markCancel(s: *Session, mask: u4) !void {
     try s.writeMeta(next);
 }
 /// A pure settlement does not open an editable draft or impersonate a model turn.
-pub fn commitBackground(s: *Session, results: []const Settlement) !m.Budget {
+pub fn commitBackground(s: *Session, results: []const Settlement, trip: bool) !m.Budget {
     if (!s.usable) return error.ReopenRequired;
     if (s.active) return error.TurnActive;
     if (s.unknown() or s.meta.intents.len != 0) return error.EffectsUnknown;
@@ -852,7 +880,10 @@ pub fn commitBackground(s: *Session, results: []const Settlement) !m.Budget {
         } else try pending.append(a, p);
     };
     if (nodes.items.len != results.len) return error.InvalidBackground;
-    const budget = try s.publish(a, nodes.items, pending.items);
+    var next = s.meta;
+    next.pending_bg = pending.items;
+    if (trip) next.auto_tripped = true;
+    const budget = try s.publish(a, nodes.items, next);
     for (results) |settled| s.local[settled.token.slot] = null;
     return budget;
 }

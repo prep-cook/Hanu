@@ -143,6 +143,7 @@ else
     m3 "$tui" matrix.py prefix
     m3 "$tui" wave1.py
     m3 "$tui" wave2.py
+    m3 "$tui" wave3.py
 fi
 
 if [[ $profile == nightly ]]; then

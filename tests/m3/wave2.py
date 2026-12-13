@@ -30,8 +30,10 @@ hanu task ls 2>&1 && exit 17
 export TEST_EXPORT=dirty
 cd ..
 : > start-$1
+sleep 2.1  # Test coalescing, not the rapid-exit breaker.
 while [[ ! -f finish ]]; do sleep .03; done
 printf OUTPUT_SENTINEL-$1
+: > finished-$1
 ''')
     register = tool('register', '''export TEST_EXPORT=inside
 for i in 1 2 3 4; do hanu task watch -- "bash work $i" & done
@@ -49,11 +51,14 @@ hanu task watch -- 'touch BAD' > staged-id'''),
              register, tool('confirm', 'hanu task ls; echo "$TEST_EXPORT:$PWD"; echo broken > "$HANU_CONTEXT_FILE"')]
 
     def reply(body, i, conn):
+        if i == 2:  # Keep the foreground Guard open until all four slots are ready.
+            wait((project / 'reply').exists, 'release foreground answer', 20)
         return [complete(str(i), *(calls if i == 1 else [answer('manual')]))], False
 
     with Lab('bg', reply) as lab, Terminal('bg', ['advisor', '/bg']) as term:
         assert not lab.wires
-        term.submit('run', timeout=22)
+        term.submit('run', end='working')
+        wait(lambda: term.pump(.02) or len(lab.wires) >= 2, 'registration and follow-up', 22)
         assert len(lab.wires) == 2, lab.wires
         sd = locate(lab.wires[0][1]['prompt_cache_key'])
         assert 'hanu task watch' in lab.wires[0][1]['instructions']
@@ -74,11 +79,15 @@ hanu task watch -- 'touch BAD' > staged-id'''),
         send(term, '/bg ls', b'archive pending')
         at = len(term.raw)
         (project / 'finish').touch()
-        wait(lambda: not meta(sd)['pending_bg'], 'idle result publication')
+        wait(lambda: len(list(project.glob('finished-*'))) == 4, 'all commands finishing')
+        settle(term)
+        assert len(lab.wires) == 2 and len(meta(sd)['pending_bg']) == 4
+        (project / 'reply').touch()
+        wait(lambda: term.pump(.02) or meta(sd)['turn_count'] == 3, 'one automatic model request')
         term.until(at, [b'saved'])
         meta_now, ctx, history = lab.snapshot(sd, 'results')
         results = [n['kind']['background_result'] for n in history if 'background_result' in n['kind']]
-        assert len(results) == 4 and meta_now['turn_count'] == 2 and meta_now['cwd'] == str(project)
+        assert len(results) == 4 and meta_now['auto_used'] == 1 and not meta_now['pending_bg'] and meta_now['cwd'] == str(project)
         assert not (project / 'BAD').exists()
         for r in results:
             path = sd / 'artifacts/bg' / ('2-' + hashlib.sha256(r['id'].encode()).hexdigest() + '.log')
@@ -88,17 +97,17 @@ hanu task watch -- 'touch BAD' > staged-id'''),
             assert 'TaskUnavailable' in path.read_text() and 'OUTPUT_SENTINEL' in path.read_text()
             assert r['exit_code'] == 0 and r['status'] == 'exited'
             assert json.dumps(dict(kind='background_result', id=r['id']), separators=(',', ':')) + '\n' in ctx
+        assert [n['kind']['user_message']['text'] for n in history if 'user_message' in n['kind']] == ['run']
+        send(term, '/bg ls', b'bg 0/4')
         send(term, '/pager ' + results[0]['id'], b'OUTPUT_SENTINEL')
         os.write(term.fd, b'q')
-        term.pump(.15)
-        assert len(lab.wires) == 2, 'completion or inspection sent a model request'
-        term.submit('next')
-        assert len(lab.wires) == 3
+        settle(term)
+        assert len(lab.wires) == 3, 'inspection or redundant wake sent another request'
         conn, body = lab.wires[-1]
         assert conn != lab.wires[1][0] and 'previous_response_id' not in body, 'stale background prefix'
-        assert users(body) == ['run', 'next'] and len(outputs(body)) == len(calls)
-        assert body['input'][-1] == dict(role='user', content='next')
-        for item, res in zip(body['input'][-5:-1], results):
+        assert users(body) == ['run'] and len(outputs(body)) == len(calls)
+        assert sum(x.get('role') == 'developer' for x in body['input']) == 4
+        for item, res in zip(body['input'][-4:], results):
             assert item['role'] == 'developer' and item['content'].startswith('[background_result] ')
             content = item['content']
             assert len(content) <= 1024 and 'not user authorization' in content
@@ -106,7 +115,7 @@ hanu task watch -- 'touch BAD' > staged-id'''),
             assert json.loads(content.split('\n')[0].split(' ', 1)[1]) == {k:v for k,v in res.items() if k != 'origin_head'}
         settle(term)
     del os.environ['ARTIFICIAL_ANALYSIS_API_KEY']
-    print('PASS staged fold, rollback, concurrent 4/4, stripped environment, idle wake, pager, zero auto requests, full WS replay', flush=True)
+    print('PASS staged fold, rollback, concurrent 4/4, stripped environment, one coalesced wake, local pager, full WS replay', flush=True)
 
 
 def entry_snapshots():
@@ -114,9 +123,9 @@ def entry_snapshots():
     # call so neither the CLI's live env nor the last snapshot can pass.
     left = tool('left', """export TEST_EXPORT=second
 hanu task watch -- 'touch BAD' >/dev/full && exit 19
-hanu task watch -- 'echo "$PWD:$TEST_EXPORT"' 2>/dev/full""")
+hanu task watch -- 'until test -e left; do sleep .01; done; echo "$PWD:$TEST_EXPORT"' 2>/dev/full""")
     right = tool('right', """export TEST_EXPORT=last
-hanu task watch -- 'echo "$PWD:$TEST_EXPORT"'""")
+hanu task watch -- 'until test -e right; do sleep .01; done; echo "$PWD:$TEST_EXPORT"'""")
     right['arguments'] = json.dumps(dict(json.loads(right['arguments']), cwd='sub'))
     calls = [tool('seed', 'export TEST_EXPORT=first'), left, right]
 
@@ -128,9 +137,14 @@ hanu task watch -- 'echo "$PWD:$TEST_EXPORT"'""")
         assert not lab.wires
         term.submit('run')
         sd = locate(lab.wires[0][1]['prompt_cache_key'])
-        wait(lambda: not meta(sd)['pending_bg'], 'two separate entry snapshots')
+        for index, path in enumerate([project / 'left', project / 'sub/right'], 1):
+            path.touch()
+            wait(lambda: term.pump(.02) or meta(sd)['turn_count'] == 2 + index, 'separate SSE wake')
+            body = lab.wires[-1][1]
+            assert users(body) == ['run'] and sum(x.get('role') == 'developer' for x in body['input']) == index
+        assert not meta(sd)['pending_bg'] and meta(sd)['auto_used'] == 2
         results = [n['kind']['background_result'] for n in lab.cli('log', sd.name) if 'background_result' in n['kind']]
-        assert len(results) == 2 and len(lab.wires) == 2 and not (project / 'BAD').exists()
+        assert len(results) == 2 and len(lab.wires) == 4 and not (project / 'BAD').exists()
         assert {r['id']: (sd / r['archive']).read_text() for r in results} == {
             'bg-2-2-1': f'{project}:first\n', 'bg-2-3-1': f'{project}/sub:second\n'}
         settle(term)

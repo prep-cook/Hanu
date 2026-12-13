@@ -8,6 +8,9 @@ pub const capacity = 4;
 pub const max_saved = 64 * 1024 * 1024;
 pub const max_batch = 64;
 pub const max_call = 16;
+pub const auto_limit = 6;
+pub const paused = "Auto paused 6/6 · send a message";
+pub const rapid = "rapid exits · /bg · send a message";
 
 fn decimal(comptime T: type, s: Text) !T {
     if (s.len == 0 or s[0] == '0') return error.InvalidTask;

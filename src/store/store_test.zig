@@ -1104,9 +1104,12 @@ fn register(s: *S, a: std.mem.Allocator, before: ?*[]const u8) !m.task.Token {
     return .{ .slot = 2, .generation = 3, .control = 2, .id = m.BlobHash.of(task_id), .branch = m.BlobHash.of("main"), .origin_head = result.head };
 }
 fn finish(s: *S, token: m.task.Token) !void {
+    try settle(s, token, false);
+}
+fn settle(s: *S, token: m.task.Token, trip: bool) !void {
     const hash = token.branch.hex();
     const settled: S.Settlement = .{ .token = token, .result = .{ .id = task_id, .origin_head = token.origin_head, .branch_ref = &hash, .status = .spawn_failed, .exit_code = null, .observed_bytes = 0, .saved_bytes = 0, .duration_ms = 0, .archive = null, .log_incomplete = false } };
-    _ = try s.commitBackground(&.{settled});
+    _ = try s.commitBackground(&.{settled}, trip);
 }
 test "pending_bg without local ownership is EffectsUnknown; only ack clears both sources" {
     var tmp = t.tmpDir(.{});
@@ -1486,5 +1489,109 @@ test "ingest rejects open tool groups and duplicate background results even beyo
             try s.journal.writePositionalAll(t.io, record, try s.journal.length(t.io));
         }
         try t.expectError(if (open) error.UnclosedCalls else error.InvalidBackground, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor }));
+    }
+}
+
+test "automatic policy requires native tokens before tail repair; legacy omissions default to disarmed values" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+        defer s.close();
+        try s.journal.writePositionalAll(t.io, "TORN", try s.journal.length(t.io));
+    }
+    const bytes = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
+    const at = std.mem.find(u8, bytes, "\"auto_used\":0,\"auto_tripped\":false,").?;
+    const after = bytes[at + "\"auto_used\":0,\"auto_tripped\":false,".len ..];
+    for ([_][]const u8{
+        "\"auto_used\":7,",    "\"auto_used\":\"1\",",       "\"auto_used\":1.0,",     "\"auto_used\":1e0,", "\"auto_used\":-0,", "\"auto_used\":null,",
+        "\"auto_tripped\":1,", "\"auto_tripped\":\"true\",", "\"auto_tripped\":null,", "",
+    }) |fields| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "meta.json", .data = try std.mem.concat(a, u8, &.{ bytes[0..at], fields, after }) });
+        const open = S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor });
+        if (fields.len == 0) {
+            var old = try open;
+            defer old.close();
+            try t.expect(old.meta.auto_used == 0 and !old.meta.auto_tripped);
+        } else {
+            try t.expectError(error.InvalidMeta, open);
+            try t.expect(std.mem.endsWith(u8, try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited), "TORN"));
+        }
+    }
+}
+
+test "automatic debit precedes guard return; non-human selection and acknowledgement never refund" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+        defer s.close();
+        for (1..7) |count| {
+            const g = try s.beginRequest(a, .background);
+            const disk = try std.json.parseFromSliceLeaky(S.Meta, a, try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited), .{});
+            try t.expectEqual(count, disk.auto_used);
+            try t.expectEqual(g.epoch, disk.epoch);
+            if (count == 6) {
+                try s.markIntent(g, .{ .call_id = "lost" });
+                break;
+            }
+            _ = try s.selectHead("fork", .root, null);
+            try t.expectEqual(count, s.meta.auto_used);
+        }
+    }
+    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor });
+    defer s.close();
+    try t.expectEqual(1, try s.acknowledgeEffects());
+    try t.expectEqual(6, s.meta.auto_used);
+    try t.expectError(error.AutoBudgetExhausted, s.beginRequest(a, .background));
+    var g = try s.begin(a);
+    g.reset_auto = true;
+    const data = try a.alloc(u8, m.context.max_bytes);
+    @memset(data, 'x');
+    try t.expectError(error.ContextTooLarge, s.commit(g, &.{ turn[0], .{ .model_turn = .{ .assistant_text = data } } }, 0));
+    try t.expectEqual(6, s.meta.auto_used);
+}
+
+test "settlement publishes the latch with the head; only trusted complete human input resets both" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]bool{ false, true }) |trip| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        {
+            var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+            defer s.close();
+            const token = try register(&s, a, null);
+            s.claim(token);
+            const g = try s.beginRequest(a, .background);
+            _ = try s.commit(g, turn[1..], 0);
+            try settle(&s, token, trip);
+        }
+        var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor });
+        defer s.close();
+        try t.expect(s.meta.pending_bg.len == 0 and (try s.tree().get(s.meta.head)).kind == .background_result);
+        if (trip) try t.expectError(error.AutoTripped, s.beginRequest(a, .background));
+        _ = try s.selectHead("alternate", .root, null);
+        _ = try s.commit(try s.begin(a), &turn, 0); // untrusted source
+        for ([_][]const m.NodeKind{
+            turn[1..],
+            &.{ .{ .user_message = .{ .text = " \t\n" } }, turn[1] },
+            &.{ turn[0], .{ .model_turn = .{ .status = .incomplete } } },
+            &turn,
+        }) |batch| {
+            var g = try s.beginRequest(a, .human);
+            try t.expectEqual(trip, s.meta.auto_tripped);
+            try t.expectEqual(1, s.meta.auto_used);
+            g.reset_auto = true;
+            _ = try s.commit(g, batch, 0);
+        }
+        try t.expect(!s.meta.auto_tripped and s.meta.auto_used == 0);
     }
 }

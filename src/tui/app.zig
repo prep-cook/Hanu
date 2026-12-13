@@ -102,13 +102,13 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
 fn refusal(err: anyerror) []const u8 {
     return if (err == error.EffectsUnknown) "EffectsUnknown: verify before /ack-effects" else @errorName(err);
 }
-fn turn(s: *App, msg: ?[]const u8) void {
+fn turn(s: *App, origin: rt.Origin, msg: ?[]const u8) void {
     defer {
         if (msg) |b| s.a.free(b);
         s.finished.store(true, .release);
         s.wake();
     }
-    s.engine.run(msg) catch |err| {
+    s.engine.runTurn(origin, msg) catch |err| {
         if (err != error.Canceled and err != error.ProviderFailed and err != error.MissingCredential) {
             s.view.mutex.lockUncancelable(s.io);
             defer s.view.mutex.unlock(s.io);
@@ -116,24 +116,28 @@ fn turn(s: *App, msg: ?[]const u8) void {
         }
     };
 }
-fn start(s: *App, msg: ?[]const u8) !void {
+fn startHuman(s: *App, msg: ?[]const u8) !void {
     const owned = if (msg) |b| try s.a.dupe(u8, b) else null;
     errdefer if (owned) |b| s.a.free(b);
     s.finished.store(false, .release);
-    s.worker = try s.io.concurrent(turn, .{ s, owned });
+    s.worker = try s.io.concurrent(turn, .{ s, .human, owned });
 }
-fn joinFinished(s: *App) !void {
-    if (s.worker == null or !s.finished.load(.acquire)) return;
+fn startBackground(s: *App) !void {
+    s.finished.store(false, .release);
+    s.worker = try s.io.concurrent(turn, .{ s, .background, null });
+}
+fn joinFinished(s: *App) !bool {
+    if (s.worker == null or !s.finished.load(.acquire)) return true;
     s.worker.?.await(s.io);
     s.worker = null;
-    _ = try s.drain();
+    return s.drain();
 }
 fn endTurn(s: *App) !void {
-    try s.joinFinished();
-    if (s.worker != null) return;
+    if (!try s.joinFinished() or s.worker != null) return;
     if (s.engine.queue.readyMask(s.io) != 0 and !try s.drain()) return;
-    // Only human steering can request another turn. An idle wake cannot.
-    if (s.engine.steered != 0 and !s.engine.session.unknown()) try s.start(null);
+    if (s.quitting or s.engine.session.unknown()) return;
+    if (s.engine.steered != 0) return s.startHuman(null);
+    if (s.engine.canAutoWake()) try s.startBackground();
 }
 fn stop(s: *App) void {
     s.openers.cancel(s.io);
@@ -261,7 +265,8 @@ fn copyBash(s: *App) !void {
     try ui.copyDoc(&doc, doc.text.items);
 }
 fn submit(s: *App, raw: []const u8) !void {
-    const line = std.mem.trim(u8, raw, " \t\r\n");
+    const line = std.mem.trim(u8, raw, &std.ascii.whitespace);
+    if (line.len == 0) return;
     if (localArg(line, "/copy")) |arg| {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
@@ -345,7 +350,7 @@ fn submit(s: *App, raw: []const u8) !void {
                 (try skillPrompt(temp.allocator(), s.skills, line)) orelse return s.note("Type /skill and press Tab to complete a skill name")
             else
                 raw;
-            if (s.worker != null or s.engine.steered != 0) cmd = .{ .steer = msg } else try s.start(msg);
+            if (s.worker != null or s.engine.steered != 0) cmd = .{ .steer = msg } else try s.startHuman(msg);
         }
         if (cmd) |c| {
             const accepted = s.ctl(c) catch |err| switch (err) {
@@ -629,7 +634,7 @@ fn loop(s: *App, initial: ?[]const u8) !void {
         while (n > 0 and !s.quitting) {
             if (fds[1].revents != 0) {
                 try s.drainWake(fds[1].revents);
-                try s.joinFinished();
+                _ = try s.joinFinished();
                 s.repaint = true;
             }
             if (fds[0].revents != 0) {
@@ -1602,11 +1607,14 @@ test "unknown effects block steering restart before and after acknowledgement" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const env = std.process.Environ.Map.init(t.allocator);
-    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .session_id = "test", .model = "m" }, false, .{});
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{ .interactive = true, .identity = .{ .role = .advisor }, .link = .{ .url = "http://fixture.invalid", .key = "fixture" }, .session_id = "test", .model = "m" }, false, .{});
     defer engine.deinit();
     var s = testApp(&engine);
     defer s.view.deinit();
     defer s.stop();
+    engine.armed = true;
+    engine.pending_wake = .{ .head = .root, .control = engine.control_generation, .last_id = m.BlobHash.of("task") };
+    try t.expect(engine.canAutoWake());
     try t.expect(try s.ctl(.{ .steer = "never replay" }));
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -1660,4 +1668,57 @@ test "background pager shares copy and mouse selection but never binds a Bash ca
     try s.decoder.feed(&s, "q");
     try s.submit("/pager\t ");
     try t.expect(s.overlay.?.kind == .pager and !s.overlay.?.background);
+}
+
+test "endTurn prioritizes steering over wake and never steals a live editor draft" {
+    const t = std.testing;
+    const Trace = struct {
+        users: usize = 0,
+        fn receive(ptr: *anyopaque, e: rt.Report) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (e == .user) {
+                try t.expectEqualStrings("steering", e.user);
+                self.users += 1;
+            }
+            if (e == .connecting) return error.StopBeforeTransport;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var trace: Trace = .{};
+    const env = std.process.Environ.Map.init(t.allocator);
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .interactive = true,
+        .identity = .{ .role = .advisor },
+        .link = .{ .url = "http://fixture.invalid", .key = "fixture" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{ .ptr = &trace, .receive = Trace.receive });
+    defer engine.deinit();
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    defer s.stop();
+    try s.editor.remember(s.a, "previous");
+    try s.editor.set(s.a, "draft 保留");
+    const cursor = s.editor.cursor;
+    for ([_]bool{ true, false }) |steering| {
+        engine.armed = true;
+        engine.pending_wake = .{ .head = engine.session.meta.head, .control = engine.control_generation, .last_id = m.BlobHash.of("task") };
+        try t.expect(engine.canAutoWake());
+        if (steering) try t.expect(try s.ctl(.{ .steer = "steering" }));
+        s.quitting = true;
+        try s.endTurn();
+        try t.expect(s.worker == null);
+        s.quitting = false;
+        try s.endTurn();
+        try t.expect(s.worker != null);
+        s.worker.?.await(t.io);
+        try t.expect(try s.joinFinished());
+        try t.expectEqual(1, trace.users);
+        try t.expectEqual(@as(u8, @intFromBool(!steering)), engine.session.meta.auto_used);
+        try t.expectEqualStrings("draft 保留", s.editor.bytes.items);
+        try t.expectEqual(cursor, s.editor.cursor);
+        try t.expectEqual(1, s.editor.history.items.len);
+        try t.expectEqualStrings("previous", s.editor.history.items[0]);
+    }
 }

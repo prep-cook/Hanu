@@ -645,6 +645,11 @@ pub fn update(s: *View, e: rt.Report) !void {
                 var g: Group = .{};
                 for (s.calls.items[@min(s.turn_start, s.calls.items.len)..]) |index| g.include(&s.blocks.items[index], 0);
                 s.done_hard = false;
+                if (st.done.msg) |msg| {
+                    for ([_][]const u8{ m.task.paused, m.task.rapid }) |pause| {
+                        if (mem.startsWith(u8, msg, pause)) try s.done_msg.appendSlice(s.a, pause);
+                    }
+                }
                 for (std.enums.values(Issue)) |issue| {
                     const n = g.issues.get(issue);
                     if (n == 0) continue;
@@ -788,6 +793,7 @@ pub fn restore(s: *View, r: *rt) !void {
     s.batch_start = s.calls.items.len;
     const intents = try r.session.pendingIntents(a);
     s.unknown_effects = intents.len;
+    if (!r.session.unknown()) if (r.pauseReason()) |why| try s.note(why);
     for (r.session.meta.pending_bg) |p| {
         if (r.session.local[p.slot] != null) {
             s.bg_count += 1;
