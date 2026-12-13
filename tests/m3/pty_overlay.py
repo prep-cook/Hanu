@@ -418,7 +418,9 @@ def check_hierarchy():
         send(b'\x1b[A\x1b[A')
         logs, _ = full()
         assert '62/64' in logs[0] and any('#62 OK $g(){ git --no-optional-locks' in row for row in logs)
-        send(b'c', b'Bash command')
+        send(b'c')
+        command_page = full()[0]
+        assert 'Bash command' in command_page[0] and 'c command' not in command_page[-1]
         copied(b'y', commands[62])
         send(b'b')
         send(b'\r', b'512 KiB')

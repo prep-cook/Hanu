@@ -23,17 +23,31 @@ fn put(a: A, b: *Bytes, s: []const u8) !void {
 const Kind = enum { user, assistant, thought, bash, divider, image, effects, interruption };
 // Only the first call owns the title and earlier summary. Other calls can
 // contribute zero rows, but retain their own document, ID and log ordinal.
+const Issue = enum {
+    nonzero,
+    timed_out,
+    cancelled,
+    no_exit,
+    unknown,
+    incomplete,
+    fn label(i: Issue) []const u8 {
+        return switch (i) {
+            .nonzero => "exit≠0",
+            .timed_out => "timeout",
+            .cancelled => "cancelled",
+            .no_exit => "no exit",
+            .unknown => "unknown",
+            .incomplete => "incomplete",
+        };
+    }
+};
 const Group = struct {
     calls: usize = 0,
     ms: u64 = 0,
     running: usize = 0,
     queued: usize = 0,
     not_started: usize = 0,
-    nonzero: usize = 0,
-    timed_out: usize = 0,
-    cancelled: usize = 0,
-    unknown: usize = 0,
-    incomplete: usize = 0,
+    issues: std.enums.EnumArray(Issue, usize) = .initFill(0),
     earlier: usize = 0,
     earlier_ok: usize = 0,
     earlier_nonzero: usize = 0,
@@ -44,29 +58,26 @@ const Group = struct {
     fn include(g: *Group, b: *const Block, tick: i64) void {
         g.calls += 1;
         g.ms +|= b.elapsed(tick);
-        if (b.log_incomplete) g.incomplete += 1;
+        if (b.log_incomplete) g.issues.getPtr(.incomplete).* += 1;
+        if (b.issue()) |i| g.issues.getPtr(i).* += 1;
         switch (b.state) {
             .running => g.running += 1,
             .queued => g.queued += 1,
             .not_started => g.not_started += 1,
-            .unknown => g.unknown += 1,
-            .failed => if (b.code != null) {
-                g.nonzero += 1;
-            } else {
-                g.unknown += 1;
-            },
-            .timed_out => g.timed_out += 1,
-            .cancelled => g.cancelled += 1,
-            .ok => {},
+            else => {},
         }
     }
 };
+const Role = enum { single, hidden, recent, row, expanded };
 const Block = struct {
     kind: Kind,
     first_row: usize = 0,
     full_lines: ?usize = null,
     original_user: ?[]const u8 = null,
     ordinal: usize = 0,
+    serial: usize = 0, // stable across reordering and reuse of advisory IDs
+    base: []const u8 = "",
+    logical_lines: usize = 0,
     skip: usize = 0,
     prefix_dirty: bool = false,
     preview: Bytes = .empty,
@@ -88,14 +99,16 @@ const Block = struct {
     incomplete: bool = false,
     edit_warning: bool = false,
     group: Group = .{},
-    multi: bool = false,
+    role: Role = .single,
     last: bool = true,
-    shown: bool = true,
-    pinned_body: bool = false,
+    pin: ?usize = null,
+    // Measured identity of the last published row range, not a second layout.
+    published: struct { header: usize = 0, first_body: usize = 0, height: usize = 0 } = .{},
     fn free(b: *Block, a: A) void {
         b.doc.deinit(a);
         a.free(b.id);
         a.free(b.cmd);
+        a.free(b.base);
         if (b.original_user) |text| a.free(text);
         b.preview.deinit(a);
         if (b.archive) |path| a.free(path);
@@ -110,15 +123,14 @@ const Block = struct {
     }
     fn bodyFor(b: *const Block, n: usize) usize {
         if (b.kind == .thought and !b.expanded) return 0;
-        if (b.kind == .bash) {
-            if (!b.shown or b.state == .not_started or b.state == .queued) return 0;
-            if (b.pinned_body or (!b.multi and b.expanded)) return n;
-            if (b.hard()) return @min(n, 4);
-            if (b.state == .running) return @min(n, 5);
-            // Reserving the scrollbar must not itself collapse a short success.
-            if (b.multi or (b.full_lines orelse n) > 3 or b.archive != null) return 0;
-        }
-        return n;
+        if (b.kind != .bash) return n;
+        if (b.role == .hidden or b.state == .not_started or b.state == .queued) return 0;
+        if (b.role == .single and b.expanded) return n;
+        const limit: usize = if (b.hard()) 4 else if (b.state == .running) 5 else if (b.role == .single and (b.full_lines orelse n) <= 3 and b.archive == null) n else 0;
+        // Pin only when the existing tail can no longer show this byte. A
+        // drag inside the tail must not insert older rows under the pointer.
+        if (b.pin) |off| if (n > limit and (limit == 0 or n > b.doc.rows.items.len or off < b.doc.rows.items[n - limit].start)) return n;
+        return @min(n, limit);
     }
     fn bodyRows(b: *const Block) []const Doc.Row {
         const n = b.lines();
@@ -126,7 +138,7 @@ const Block = struct {
     }
     fn header(b: *const Block) usize {
         return switch (b.kind) {
-            .bash => @as(usize, @intFromBool(b.group.calls > 1)) + @intFromBool(b.group.earlier > 0) + @intFromBool(b.shown),
+            .bash => @as(usize, @intFromBool(b.group.calls > 1)) + @intFromBool(b.group.earlier > 0) + @intFromBool(b.role != .hidden),
             .assistant, .thought => 1,
             else => 0,
         };
@@ -146,8 +158,17 @@ const Block = struct {
             .ok => "OK",
         };
     }
+    fn issue(b: *const Block) ?Issue {
+        return switch (b.state) {
+            .failed => if (b.code == null) .no_exit else .nonzero,
+            .timed_out => .timed_out,
+            .cancelled => .cancelled,
+            .unknown => .unknown,
+            .running, .queued, .not_started, .ok => null,
+        };
+    }
     fn hard(b: *const Block) bool {
-        return b.log_incomplete or b.state == .timed_out or b.state == .cancelled or b.state == .unknown or (b.state == .failed and b.code == null);
+        return b.log_incomplete or (b.issue() orelse return false) != .nonzero;
     }
     fn accent(b: *const Block, pal: *const theme.Palette) v.Color {
         if (b.hard()) return pal.@"error";
@@ -159,9 +180,7 @@ const Block = struct {
     }
     fn stats(b: *const Block, a: A, tick: i64, log_suffix: []const u8, available: u16) ![]const u8 {
         if (b.state == .not_started or b.state == .queued or available == 0) return "";
-        // Logical lines don't depend on a prior transcript paint or the pane width.
-        const text = b.doc.text.items;
-        const count = mem.countScalar(u8, text, '\n') + @intFromBool(text.len != 0 and text[text.len - 1] != '\n');
+        const count = b.logical_lines;
         const full = try a.print("{d}ms · {s} · {d}L{s}{s}", .{ b.elapsed(tick), try bytes(a, b.total), count, if (b.archive != null) log_suffix else "", if (b.log_incomplete) " · output incomplete" else "" });
         if (theme.width(full) <= available) return full;
         if (b.log_incomplete) return if (available >= 10) "incomplete" else "!";
@@ -170,7 +189,7 @@ const Block = struct {
     // A clipped group may repeat its summary at the live edge. Use the same
     // predicate for painting and selection; never overwrite an exception.
     fn sticky(b: *const Block) bool {
-        return b.multi and !b.last and !b.hard() and b.state != .failed and b.state != .running;
+        return b.role != .single and !b.last and !b.hard() and b.state != .failed and b.state != .running;
     }
     fn height(b: *const Block) usize {
         return b.heightFor(b.lines());
@@ -207,6 +226,8 @@ mutex: Io.Mutex = .init,
 blocks: std.ArrayList(Block) = .empty,
 // Chronological Bash ordinals stay valid across block reallocations and reflow.
 calls: std.ArrayList(usize) = .empty,
+serial: usize = 0,
+covered: ?usize = null,
 assistant: ?usize = null,
 thought: ?usize = null,
 running: ?usize = null,
@@ -218,6 +239,7 @@ page_size: usize = 1,
 selection: Selection = .{},
 laid_blocks: usize = 0, // immutable prefix of the published layout
 turn_start: usize = 0,
+batch_start: usize = 0,
 ready: bool = false,
 status: std.meta.Tag(m.ProgramStatus) = .idle,
 state_record: Bytes = .empty,
@@ -225,6 +247,7 @@ cwd: Bytes = .empty,
 cwd_dirty: bool = false,
 pending: Bytes = .empty,
 hint: Bytes = .empty,
+problem: Bytes = .empty,
 done_msg: Bytes = .empty,
 done_hard: bool = false,
 unknown_effects: usize = 0,
@@ -253,15 +276,17 @@ pub fn deinit(s: *View) void {
     s.feedback.deinit(s.a);
     s.blocks.deinit(s.a);
     s.calls.deinit(s.a);
-    inline for (.{ "state_record", "branch", "cwd", "pending", "hint", "done_msg", "retry_reason" }) |f| @field(s, f).deinit(s.a);
+    inline for (.{ "state_record", "branch", "cwd", "pending", "hint", "problem", "done_msg", "retry_reason" }) |f| @field(s, f).deinit(s.a);
 }
 pub fn clearHistory(s: *View) void {
     s.selection = .{};
     s.laid_blocks = 0;
+    s.covered = null;
     for (s.blocks.items) |*b| b.free(s.a);
     s.blocks.clearRetainingCapacity();
     s.calls.clearRetainingCapacity();
     s.turn_start = 0;
+    s.batch_start = 0;
     s.unknown_effects = 0;
     s.done_msg.clearRetainingCapacity();
     s.end();
@@ -320,6 +345,9 @@ fn newCard(s: *View, id: []const u8) !*Block {
     s.blocks.items[i].id = owned;
     s.calls.appendAssumeCapacity(i);
     s.blocks.items[i].ordinal = s.calls.items.len;
+    s.serial += 1;
+    s.blocks.items[i].serial = s.serial;
+    s.membersChanged(i);
     return &s.blocks.items[i];
 }
 fn stream(s: *View, k: Kind, delta: []const u8) !void {
@@ -371,12 +399,13 @@ fn plan(s: *View, c: m.Call) !*Block {
     if (!mem.eql(u8, b.cmd, c.args.command)) {
         const cmd = try s.a.dupe(u8, c.args.command);
         b.preview_cols = null;
-        const index = s.calls.items[b.ordinal - 1];
-        const start = s.groupStart(index);
-        s.blocks.items[start].prefix_dirty = true;
-        s.invalidate(start);
+        s.membersChanged(s.calls.items[b.ordinal - 1]);
         s.a.free(b.cmd);
         b.cmd = cmd;
+        // An override or a preceding tool in the same batch can make the
+        // execution directory unknowable. Never rebase a historical command.
+        if (c.args.cwd == null and b.ordinal == s.batch_start + 1 and b.base.len == 0)
+            b.base = try s.a.dupe(u8, s.cwd.items);
     }
     b.timeout = c.args.timeout_s;
     return b;
@@ -385,20 +414,42 @@ fn finishIncomplete(s: *View, text: []const u8, reasoning: []const u8, calls: []
     if (reasoning.len != 0 or s.thought != null) try s.final(.thought, reasoning, true);
     try s.final(.assistant, text, true);
     // Sparse or out-of-order previews are advisory; the sealed list is ordered.
-    var first = s.calls.items.len;
-    while (first != 0 and s.callAt(first - 1).staged) first -= 1;
-    for (calls, first..) |call, ordinal| {
-        const b = try s.plan(call);
+    for (calls) |call| {
+        const b = s.orderCall(try s.plan(call));
         b.state = .not_started;
         b.staged = false;
-        const index = s.calls.items[ordinal];
-        s.invalidate(index);
-        const slot = &s.blocks.items[index];
-        if (slot != b) {
-            mem.swap(Block, b, slot);
-            mem.swap(usize, &b.ordinal, &slot.ordinal);
+    }
+    s.batch_start = s.calls.items.len;
+}
+fn membersChanged(s: *View, i: usize) void {
+    const start = s.groupStart(i);
+    s.blocks.items[start].prefix_dirty = true;
+    s.laid_blocks = @min(s.laid_blocks, start);
+}
+// Both execution and sealing are ordered, ready notices are not. Keep
+// expansion on the slot and the reader on the actual call.
+fn orderCall(s: *View, b: *Block) *Block {
+    var first = b.ordinal - 1;
+    while (first > 0 and s.callAt(first - 1).state == .queued) first -= 1;
+    if (first == b.ordinal - 1) return b;
+    const from = s.calls.items[b.ordinal - 1];
+    const to = s.calls.items[first];
+    const slot = &s.blocks.items[to];
+    mem.swap(Block, b, slot);
+    mem.swap(usize, &b.ordinal, &slot.ordinal);
+    mem.swap(bool, &b.expanded, &slot.expanded);
+    // The former first ready call is no longer first: its cwd is uncertain.
+    s.a.free(b.base);
+    b.base = "";
+    b.preview_cols = null;
+    if (s.anchor) |*p| {
+        if (p.on_command or p.byte != null) {
+            if (p.block == from) p.block = to else if (p.block == to) p.block = from;
         }
     }
+    s.membersChanged(to);
+    s.membersChanged(from);
+    return slot;
 }
 fn rollback(s: *View) void {
     if (s.running) |i| {
@@ -413,8 +464,10 @@ fn rollback(s: *View) void {
         const b = &s.blocks.items[i];
         if (b.kind == .image or b.kind == .divider) continue;
         if (!b.staged) break;
-        s.invalidate(i);
-        if (b.kind == .bash) _ = s.calls.pop();
+        if (b.kind == .bash) {
+            s.membersChanged(i);
+            _ = s.calls.pop();
+        } else s.invalidate(i);
         var removed = s.blocks.orderedRemove(i);
         removed.free(s.a);
     }
@@ -434,7 +487,7 @@ pub fn showFeedback(s: *View, text: []const u8) !void {
     s.clearFeedback();
     try s.feedback.appendSlice(s.a, text);
 }
-const too_large = "Cannot copy: OSC 52 limit is 1 MiB";
+pub const too_large = "Cannot copy: OSC 52 limit is 1 MiB";
 pub fn enqueueCopy(s: *View, text: []const u8) !void {
     const record = try proto.clipboard(s.a, text);
     defer s.a.free(record);
@@ -482,27 +535,19 @@ pub fn copyDoc(s: *View, doc: *const Doc, text: []const u8) !void {
     try out.writeAll(text[pos..]);
     try s.copy(buf);
 }
-pub fn copyCommand(s: *View, arg: []const u8, runtime: *rt) !void {
-    if (mem.eql(u8, arg, "bash")) {
-        const i = s.calls.getLastOrNull() orelse return s.showFeedback("No Bash output to copy");
+/// Borrow an archive only until the caller opens it under the view lock.
+pub fn copyBash(s: *View) !?*const Block {
+    if (s.calls.getLastOrNull()) |i| {
         const b = &s.blocks.items[i];
-        if (b.archive) |path| {
-            // The transcript can contain only head+tail. Copy a complete
-            // bounded archive or explicitly decline; never copy that omission.
-            const file = runtime.session.openArchive(path) catch return s.showFeedback("Cannot open Bash log");
-            defer file.close(s.io);
-            const size = file.length(s.io) catch return s.showFeedback("Cannot read Bash log");
-            if (size > proto.max_clipboard) return s.showFeedback(too_large);
-            var doc: Doc = .{};
-            defer doc.deinit(s.a);
-            var reader = file.reader(s.io, &.{});
-            var buf: [8192]u8 = undefined;
-            @import("pager.zig").read(&doc, s.a, &reader.interface, size, &buf) catch return s.showFeedback("Cannot read Bash log");
-            try doc.finish(s.a);
-            return s.copyDoc(&doc, doc.text.items);
-        }
-        return s.copyDoc(&b.doc, b.doc.text.items);
-    }
+        if (b.state == .running or b.state == .queued or b.state == .not_started or b.state == .unknown) {
+            try s.showFeedback("Cannot copy: latest Bash has no result");
+        } else if (b.log_incomplete) {
+            try s.showFeedback("Cannot copy: incomplete Bash output");
+        } else if (b.archive != null) return b else try s.copyDoc(&b.doc, b.doc.text.items);
+    } else try s.showFeedback("No Bash output to copy");
+    return null;
+}
+pub fn copyCommand(s: *View, arg: []const u8) !void {
     if (arg.len != 0 and !mem.eql(u8, arg, "code")) return error.InvalidCopyArgument;
     var it = mem.reverseIterator(s.blocks.items);
     while (it.nextPtr()) |b| {
@@ -513,6 +558,36 @@ pub fn copyCommand(s: *View, arg: []const u8, runtime: *rt) !void {
         return s.copyDoc(&b.doc, @import("markdown.zig").lastCode(text) orelse return s.showFeedback("No fenced code in last answer"));
     }
     return s.showFeedback("No assistant answer to copy");
+}
+// Offsets refer to a decoded, sliding snapshot. Match a unique bounded
+// neighbourhood, never subtract a raw byte count from a display offset.
+fn relocate(old: []const u8, text: []const u8, off: usize) ?usize {
+    if (off >= old.len) return null;
+    const start = off -| 64;
+    const needle = old[start..@min(old.len, off + 64)];
+    const pos = mem.find(u8, text, needle) orelse return null;
+    if (needle.len == 0) return null;
+    if (mem.findLast(u8, text, needle) != pos or mem.find(u8, old, needle) != start or mem.findLast(u8, old, needle) != start) return null;
+    return pos + off - start;
+}
+fn replaceOutput(s: *View, b: *Block, bytes_in: []const u8, total: u64) !void {
+    const reader = if (s.anchor) |*p| (if (p.block == s.calls.items[b.ordinal - 1] and p.byte != null) p else null) else null;
+    var old: Doc = .{};
+    defer old.deinit(s.a);
+    if (reader != null) mem.swap(Doc, &old, &b.doc);
+    try b.doc.replace(s.a, bytes_in);
+    if (reader) |p| {
+        const off = p.byte.?;
+        const unchanged = b.total <= 4096 and (b.state != .running or total <= 4096) and mem.startsWith(u8, b.doc.text.items, old.text.items);
+        p.byte = if (unchanged) off else if (total -| b.total >= 4096 and b.state == .running) null else relocate(old.text.items, b.doc.text.items, off);
+        if (p.byte == null) {
+            p.on_command = true;
+            try s.showFeedback("Output moved; returned to command");
+        }
+    }
+    const text = b.doc.text.items;
+    b.logical_lines = mem.countScalar(u8, text, '\n') + @intFromBool(text.len != 0 and text[text.len - 1] != '\n');
+    b.total = total;
 }
 pub fn emitStatus(s: *View) !void {
     if (!s.ready) return;
@@ -532,6 +607,11 @@ pub fn update(s: *View, e: rt.Report) !void {
         .status => |st| {
             const prev = s.status;
             s.status = st;
+            if (prev != s.status) {
+                s.clearFeedback();
+                if (st != .idle) s.hint.clearRetainingCapacity();
+            }
+            s.problem.clearRetainingCapacity();
             s.done_msg.clearRetainingCapacity();
             if (prev != .working and st == .working) {
                 s.began = s.now();
@@ -541,9 +621,12 @@ pub fn update(s: *View, e: rt.Report) !void {
                 // Render the actual calls, not a rewrite of the runtime's wire message.
                 var g: Group = .{};
                 for (s.calls.items[@min(s.turn_start, s.calls.items.len)..]) |index| g.include(&s.blocks.items[index], 0);
-                s.done_hard = g.timed_out + g.cancelled + g.unknown + g.incomplete > 0;
-                for ([_]usize{ g.nonzero, g.timed_out, g.cancelled, g.unknown, g.incomplete }, [_][]const u8{ "exit≠0", "timeout", "cancelled", "unknown", "incomplete" }) |n, label| {
+                s.done_hard = false;
+                for (std.enums.values(Issue)) |issue| {
+                    const n = g.issues.get(issue);
                     if (n == 0) continue;
+                    if (issue != .nonzero) s.done_hard = true;
+                    const label = issue.label();
                     if (s.done_msg.items.len != 0) try s.done_msg.appendSlice(s.a, " · ");
                     try s.done_msg.print(s.a, "{d} {s}", .{ n, label });
                 }
@@ -555,14 +638,12 @@ pub fn update(s: *View, e: rt.Report) !void {
             try s.emitStatus();
             if (st == .@"error" or st == .blocked) {
                 const msg = if (st == .blocked) st.blocked.msg else st.@"error".msg;
-                try s.note(msg orelse @tagName(st));
+                try put(s.a, &s.problem, msg orelse "");
             }
             if ((st == .@"error" or st == .idle) and prev == .working) s.rollback();
         },
         .cwd => |path| {
             try put(s.a, &s.cwd, path);
-            for (s.calls.items) |idx| s.blocks.items[idx].preview_cols = null;
-            if (s.calls.items.len > 0) s.invalidate(s.calls.items[0]);
             s.cwd_dirty = true;
             const dir = try proto.cwd(s.a, s.host, path);
             defer s.a.free(dir);
@@ -586,11 +667,11 @@ pub fn update(s: *View, e: rt.Report) !void {
         .tool_call => |c| _ = try s.plan(c),
         .tool_ready => {},
         .tool_started => |id| {
-            const b = try s.card(id);
+            const b = s.orderCall(try s.card(id));
             b.state = .running;
             b.staged = false;
             b.since = s.now();
-            s.running = s.findCall(id);
+            s.running = s.calls.items[b.ordinal - 1];
         },
         .tool_preview => |preview| {
             // Preview deltas cannot change which *earlier* siblings are
@@ -605,8 +686,7 @@ pub fn update(s: *View, e: rt.Report) !void {
                 }
                 break :blk try s.card(preview.id);
             };
-            b.total = preview.total;
-            try b.doc.replace(s.a, preview.text);
+            try s.replaceOutput(b, preview.text, preview.total);
         },
         .tool_summary => |result| {
             const b = try s.card(result.id);
@@ -614,16 +694,18 @@ pub fn update(s: *View, e: rt.Report) !void {
             b.staged = false;
             b.log_incomplete = result.log_incomplete;
             b.code = result.code;
-            b.total = result.bytes;
             b.ms = result.ms;
             const archive = if (result.archive) |path| try s.a.dupe(u8, path) else null;
             if (b.archive) |path| s.a.free(path);
             b.archive = archive;
-            try b.doc.replace(s.a, result.output);
+            try s.replaceOutput(b, result.output, result.bytes);
             s.running = null;
         },
         .tool_finished => {},
-        .budget => |budget| s.budget = budget,
+        .budget => |budget| {
+            s.budget = budget;
+            s.batch_start = s.calls.items.len;
+        },
         .context_edited => |edit| {
             const summary = try m.feedback.editSummary(s.a, edit);
             defer s.a.free(summary);
@@ -677,6 +759,7 @@ pub fn restore(s: *View, r: *rt) !void {
         } else try s.restoreNode(a, node.kind);
     }
     s.budget = r.budget;
+    s.batch_start = s.calls.items.len;
     const intents = try r.session.pendingIntents(a);
     s.unknown_effects = intents.len;
     if (intents.len != 0) {
@@ -704,6 +787,13 @@ fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
         },
         .tool_exec => |tool| {
             const data = try withoutMeter(a, tool.head_tail_output);
+            if (s.findCall(tool.call_id)) |idx| {
+                const b = &s.blocks.items[idx];
+                const base = try s.a.dupe(u8, tool.effective_cwd);
+                s.a.free(b.base);
+                b.base = base;
+                b.preview_cols = null;
+            }
             try s.update(.{ .tool_summary = .{
                 .id = tool.call_id,
                 .output = data,
@@ -723,7 +813,7 @@ fn visibleEnd(s: *const View) usize {
     var i = s.blocks.items.len;
     if (s.anchor) |p| {
         i = @min(p.block, s.blocks.items.len);
-        var remaining = s.page_size + 1;
+        var remaining: usize = @max(1, s.selection.port.height);
         if (i < s.blocks.items.len) remaining += atOffset(&s.blocks.items[i], p);
         while (i < s.blocks.items.len and remaining != 0) : (i += 1) {
             remaining -|= s.blocks.items[i].height();
@@ -818,7 +908,7 @@ fn atOffset(b: *const Block, p: Anchor) usize {
 }
 fn rowAnchor(b: *const Block, i: usize, row: usize) Anchor {
     const count = b.bodyCount();
-    if (b.kind == .bash and b.shown and row + 1 == b.header()) return .{ .block = i, .byte = null, .on_command = true };
+    if (b.kind == .bash and b.role != .hidden and row + 1 == b.header()) return .{ .block = i, .byte = null, .on_command = true };
     if (row < b.header() or row >= b.header() + count) return .{ .block = i, .byte = null, .subrow = row };
     const rows = b.bodyRows();
     const r = row - b.header();
@@ -835,6 +925,14 @@ fn top(s: *View, total: usize, height: u16) usize {
             if (i == p.block) {
                 // Keep the byte/command stable even when everything now fits.
                 pos += atOffset(b, p);
+                if (total == 0) {
+                    s.end();
+                    return 0;
+                }
+                if (pos >= total) {
+                    pos = total - 1;
+                    s.moveTo(pos, bottom);
+                }
                 if (s.shift == 0) return pos;
                 break;
             }
@@ -892,11 +990,12 @@ fn bashTitle(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Blo
     var x = pal.write(w, y, 2, if (b.expanded or g.active()) "▾ Bash" else "▸ Bash", .{ .fg = pal.subtle, .bg = pal.tool_bg, .bold = true });
     x = pal.write(w, y, x, try a.print(" · {d} calls", .{g.calls}), quiet);
     const counts = [_]struct { usize, []const u8, []const u8, v.Color }{
-        .{ g.nonzero, "exit≠0", "≠0", pal.warning },
-        .{ g.timed_out, "timeout", "TO", pal.@"error" },
-        .{ g.cancelled, "cancelled", "can", pal.@"error" },
-        .{ g.unknown, "unknown", "?", pal.@"error" },
-        .{ g.incomplete, "incomplete", "!", pal.@"error" },
+        .{ g.issues.get(.nonzero), Issue.nonzero.label(), "≠0", pal.warning },
+        .{ g.issues.get(.timed_out), Issue.timed_out.label(), "TO", pal.@"error" },
+        .{ g.issues.get(.cancelled), Issue.cancelled.label(), "can", pal.@"error" },
+        .{ g.issues.get(.no_exit), Issue.no_exit.label(), "NE", pal.@"error" },
+        .{ g.issues.get(.unknown), Issue.unknown.label(), "?", pal.@"error" },
+        .{ g.issues.get(.incomplete), Issue.incomplete.label(), "!", pal.@"error" },
         .{ g.running, "running", "run", pal.warning },
         .{ g.queued, "queued", "Q", pal.muted },
         .{ g.not_started, "not started", "NS", pal.muted },
@@ -935,13 +1034,16 @@ fn earlierRow(a: A, pal: *const theme.Palette, w: v.Window, y: u16, g: Group) !v
 }
 const Command = struct { left: []const u8, badge: []const u8, stat: []const u8, x: u16, cols: u16 };
 fn commandLayout(a: A, b: *const Block, width: u16, tick: i64) !Command {
-    const number = b.multi and b.expanded;
-    const left = if (number) try a.print("#{d} ", .{b.ordinal}) else if (!b.multi and width >= 16) "Bash " else if (b.multi and b.state != .running) "  " else "";
+    const number = b.role == .expanded;
+    const expanded = number or (b.role == .single and b.expanded);
     const status_badge = switch (b.state) {
-        .ok, .running, .queued => "",
+        .ok => "",
+        .running => if (width < 16) "RUN" else "",
         else => try b.badge(a),
     };
     const badge = if (!b.log_incomplete) status_badge else if (status_badge.len == 0) "incomplete" else try a.print("{s} incomplete", .{status_badge});
+    const prefix = if (number) try a.print("#{d} ", .{b.ordinal}) else if (b.role == .single) "Bash " else if (b.state != .running) "  " else "";
+    const left = if (width >= @max(16, 5 + theme.width(prefix) + theme.width(badge))) prefix else "";
     const x = 4 + theme.width(left) + if (badge.len != 0) theme.width(badge) + 1 else @as(u16, 0);
     const avail = width -| x;
     const diag = b.hard() or b.state == .failed;
@@ -949,7 +1051,7 @@ fn commandLayout(a: A, b: *const Block, width: u16, tick: i64) !Command {
         const elapsed = try a.print("{s}/{d}s", .{ try duration(a, b.elapsed(tick)), b.timeout });
         const detail = if (number) try b.stats(a, tick, "", avail -| theme.width(elapsed) -| 12) else "";
         break :blk if (detail.len == 0) elapsed else try a.print("{s} · {s}", .{ elapsed, detail });
-    } else if (b.expanded)
+    } else if (expanded)
         try b.stats(a, tick, " · log", avail -| 10)
     else if (diag)
         try a.print("#{d} · log", .{b.ordinal})
@@ -957,8 +1059,7 @@ fn commandLayout(a: A, b: *const Block, width: u16, tick: i64) !Command {
     const keep = stat.len != 0 and avail >= theme.width(stat) + 6;
     return .{ .left = left, .badge = badge, .stat = if (keep) stat else "", .x = x, .cols = if (keep) avail - theme.width(stat) - 2 else avail };
 }
-fn bashCommand(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block, tick: i64) !void {
-    const layout = try commandLayout(a, b, w.width, tick);
+fn bashCommand(pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block, tick: i64, layout: Command) void {
     const quiet: v.Style = .{ .fg = pal.muted, .bg = pal.tool_bg };
     const accent: v.Style = if (b.state == .ok and !b.log_incomplete) quiet else .{ .fg = b.accent(pal), .bg = pal.tool_bg, .bold = b.hard() or b.state == .failed or b.state == .running };
     const glyph = switch (b.state) {
@@ -983,8 +1084,12 @@ fn bashCommand(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const B
 pub fn logRow(s: *View, a: A, w: v.Window, y: u16, i: usize, style: v.Style) !void {
     const b = s.callAt(i);
     const pal = s.palette();
-    var x = pal.write(w, y, 0, try a.print("#{d} ", .{i + 1}), style);
-    x = pal.write(w, y, x, try b.badge(a), .{ .fg = b.accent(pal), .bg = style.bg, .bold = true });
+    const badge = try b.badge(a);
+    const number = try a.print("#{d} ", .{i + 1});
+    const marker: []const u8 = if (b.log_incomplete) "!" else "";
+    var x: u16 = if (w.width >= number.len + badge.len + marker.len) pal.write(w, y, 0, number, style) else 0;
+    x = pal.write(w, y, x, marker, .{ .fg = pal.@"error", .bg = style.bg, .bold = true });
+    x = pal.write(w, y, x, badge, .{ .fg = b.accent(pal), .bg = style.bg, .bold = true });
     x = pal.write(w, y, x, " $", style);
     const stat = try b.stats(a, s.now(), " [log]", w.width -| x -| 8);
     const size = theme.width(stat);
@@ -996,7 +1101,7 @@ pub fn logRow(s: *View, a: A, w: v.Window, y: u16, i: usize, style: v.Style) !vo
     }
     try Doc.label(a, pal, theme.strip(w, x, right -| x), y, try command.literal(a, b.cmd), style, s.links());
 }
-fn bashRow(s: *View, a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *Block, j: usize, tick: i64) !void {
+fn bashRow(s: *View, a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *Block, j: usize, tick: i64, layouts: []const Command) !void {
     if (j >= b.header() + b.bodyCount()) return; // group gap
     pal.bar(w, y, pal.tool_bg);
     const title = b.group.calls > 1 and j == 0;
@@ -1005,7 +1110,7 @@ fn bashRow(s: *View, a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *B
     _ = pal.write(w, y, 0, "│", .{ .fg = rail, .bg = pal.tool_bg });
     if (title) return bashTitle(a, pal, w, y, b);
     if (earlier) return earlierRow(a, pal, w, y, b.group);
-    if (j < b.header()) return bashCommand(a, pal, w, y, b, tick);
+    if (j < b.header()) return bashCommand(pal, w, y, b, tick, layouts[b.ordinal - 1]);
     _ = pal.write(w, y, 2, "│", .{ .fg = pal.border, .bg = pal.tool_bg });
     const row = b.bodyRows()[j - b.header()];
     b.doc.paint(pal, theme.strip(w, 4, w.width), y, row, .{ .fg = pal.text, .bg = pal.tool_bg }, s.links());
@@ -1027,8 +1132,8 @@ fn caption(a: A, pal: *const theme.Palette, w: v.Window, y: u16, b: *const Block
         else => unreachable,
     }
 }
-fn blockRow(s: *View, a: A, pal: *const theme.Palette, win: v.Window, y: u16, b: *Block, j: usize, tick: i64) !void {
-    if (b.kind == .bash) return s.bashRow(a, pal, win, y, b, j, tick);
+fn blockRow(s: *View, a: A, pal: *const theme.Palette, win: v.Window, y: u16, b: *Block, j: usize, tick: i64, layouts: []const Command) !void {
+    if (b.kind == .bash) return s.bashRow(a, pal, win, y, b, j, tick, layouts);
     if (j < b.header()) return caption(a, pal, win, y, b);
     if (j + 1 == b.height()) return; // breathing room
     const row = b.doc.rows.items[j - b.header()];
@@ -1076,7 +1181,11 @@ fn identity(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8) !vo
     const core = if (file) blk: {
         const mib = 1024 * 1024;
         const size = if (b.file.bytes >= mib) try a.print("{d:.1}", .{@as(f64, @floatFromInt(b.file.bytes)) / mib}) else try bytes(a, b.file.bytes);
-        break :blk try a.print("{s}file {s}/{d} MiB", .{ if (b.last_stale) "edited · " else "", size, b.file.limit / mib });
+        const usage = try a.print("{s}/{d} MiB", .{ size, b.file.limit / mib });
+        const prefix: []const u8 = if (b.last_stale) "edited · file " else "file ";
+        if (w.width > theme.width(prefix) + theme.width(usage)) break :blk try a.print("{s}{s}", .{ prefix, usage });
+        if (w.width > theme.width(usage)) break :blk usage;
+        break :blk try a.print("{d}K/{d}M", .{ b.file.bytes / 1024, b.file.limit / mib });
     } else try a.print("{s}/{s}", .{
         if (b.last_in) |n| try tokens(a, n) else "—",
         if (b.capacity == 0) "?" else try tokens(a, b.capacity),
@@ -1085,7 +1194,7 @@ fn identity(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8) !vo
     const percent = if (pct) |p| try a.print("~{d}%  ", .{p}) else "";
     const core_cols = theme.width(core);
     const small = w.width < 8 + core_cols;
-    const left = if (small) pal.write(w, y, 0, "◆", .{ .fg = pal.accent }) + 1 else brand(pal, w, y) + 2;
+    const left = if (small) pal.write(w, y, 0, "◆", .{ .fg = pal.accent }) + @as(u16, @intFromBool(w.width > core_cols + 1)) else brand(pal, w, y) + 2;
     const avail = w.width -| left;
     const show_pct = pct != null and avail >= core_cols + theme.width(percent);
     const bar: u16 = if (show_pct and w.width >= 60 and avail >= core_cols + theme.width(percent) + 9) 9 else 0;
@@ -1146,26 +1255,32 @@ fn checkSelection(s: *View) !bool {
 }
 /// Locate an already measured row, without scanning the transcript for every
 /// line of a large selection. Gaps, captions and Bash frames have no content.
-pub fn selectionRow(s: *const View, index: usize) ?Selection.Row {
-    if (index >= s.selection.port.total) return null;
+fn blockAt(s: *const View, index: usize) ?*const Block {
     var lo: usize = 0;
     var hi = @min(s.blocks.items.len, s.laid_blocks);
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         if (s.blocks.items[mid].first_row <= index) lo = mid + 1 else hi = mid;
     }
-    if (lo == 0) return null;
-    const b = &s.blocks.items[lo - 1];
-    if (s.anchor == null and index == s.selection.port.top and b.sticky()) return null;
+    return if (lo == 0) null else &s.blocks.items[lo - 1];
+}
+pub fn selectionRow(s: *const View, index: usize) ?Selection.Row {
+    if (index >= s.selection.port.total) return null;
+    const b = s.blockAt(index) orelse return null;
+    if (s.covered == index) return null;
     const j = index - b.first_row;
     const width = s.selection.port.cols();
     if (j < b.header()) {
-        if (b.kind != .bash or !b.shown or j + 1 != b.header() or b.preview.items.len == 0) return null;
+        if (b.kind != .bash or b.role == .hidden or j + 1 != b.header() or b.preview.items.len == 0) return null;
         return .{ .text = b.preview.items, .x = b.preview_x, .limit = width };
     }
     if (j >= b.header() + b.bodyCount()) return null;
     const row = b.lines() - b.bodyCount() + j - b.header();
     var content = Selection.Row.fromDoc(&b.doc, row) orelse return null;
+    if (j == b.header() and row != 0) {
+        content.join = null;
+        content.skipped = &.{};
+    }
     content.x = switch (b.kind) {
         .user, .effects, .interruption => 2,
         .thought => 4,
@@ -1188,6 +1303,7 @@ pub fn mouse(s: *View, m_event: @import("input.zig").Mouse) !bool {
         .scroll => {
             const p = s.selection.port;
             s.moveTo(p.top, p.total -| p.height);
+            try s.updateCover(p.top);
         },
     }
     return true;
@@ -1219,36 +1335,45 @@ fn groupCalls(s: *View, a: A, start: usize, end_index: usize, tick: i64) !void {
     for (calls) |*b| {
         b.group = .{};
         b.last = false;
-        b.multi = calls.len > 1;
-        b.expanded = first.expanded;
         g.include(b, tick);
     }
     calls[calls.len - 1].last = true;
     var tail: usize = if (g.active()) 3 else 0;
     var anchors: usize = 2;
+    var queued = g.queued;
     var i = end_index;
     while (i > start) {
         i -= 1;
         const b = &s.blocks.items[i];
-        const pinned = if (s.anchor) |p| p.block == i and (p.on_command or p.byte != null) else false;
-        b.pinned_body = pinned and s.anchor.?.byte != null;
-        b.shown = true;
-        if (!b.multi or b.expanded or b.state == .running or b.state == .queued) continue;
+        b.pin = null;
+        const pinned = if (s.anchor) |p| blk: {
+            if (p.block != i) break :blk false;
+            b.pin = p.byte;
+            break :blk p.on_command or p.byte != null;
+        } else false;
+        b.role = if (calls.len == 1) .single else if (first.expanded) .expanded else .row;
+        if (b.role != .row or b.state == .running) continue;
+        if (b.state == .queued) {
+            if (queued > 2 and !pinned) b.role = .hidden;
+            queued -= 1;
+            continue;
+        }
         if (tail > 0 and b.state != .not_started) {
             tail -= 1;
+            b.role = .recent;
             continue;
         }
         if (g.active() and b.state != .not_started) {
             g.earlier += 1;
             if (b.state == .ok and !b.log_incomplete) g.earlier_ok += 1;
-            if (b.state == .failed and b.code != null) g.earlier_nonzero += 1;
+            if (b.issue() == .nonzero) g.earlier_nonzero += 1;
         }
         if (b.hard() or pinned) continue;
         if (b.state == .failed and anchors > 0) {
             anchors -= 1;
             continue;
         }
-        b.shown = false;
+        b.role = .hidden;
     }
     first.group = g;
 }
@@ -1263,7 +1388,8 @@ fn measure(s: *View, a: A, width: u16, tick: i64) !usize {
         } else if (b.kind != .bash) group_start = i + 1;
         // Most members have no body at all; don't wrap megabytes of hidden
         // output just to determine whether the scrollbar is needed.
-        if (b.multi and b.bodyFor(1) == 0) {
+        if (b.role != .single and b.bodyFor(1) == 0) {
+            b.full_lines = null;
             total += b.heightFor(0);
             continue;
         }
@@ -1276,6 +1402,19 @@ fn measure(s: *View, a: A, width: u16, tick: i64) !usize {
     }
     return total -| 1;
 }
+fn cancelLayout(s: *View) !void {
+    s.selection.clear();
+    try s.showFeedback("Selection cancelled: layout changed");
+}
+fn updateCover(s: *View, first: usize) !void {
+    const b = s.blockAt(first);
+    const next: ?usize = if (s.anchor == null and b != null and b.?.sticky()) first else null;
+    if (s.covered == next) return;
+    for ([_]?usize{ s.covered, next }) |row| if (row) |i| {
+        if (s.selection.touches(i, i + 1)) try s.cancelLayout();
+    };
+    s.covered = next;
+}
 fn transcript(s: *View, a: A, win: v.Window, tick: i64, cwd: []const u8, model: []const u8) !void {
     const pal = s.palette();
     s.page_size = @max(win.height -| 1, 1);
@@ -1283,27 +1422,39 @@ fn transcript(s: *View, a: A, win: v.Window, tick: i64, cwd: []const u8, model: 
     p.reserved = p.overflow(); // freeze the full-width decision across table fallback
     const w = theme.strip(win, 0, p.cols());
     const blocks = s.blocks.items;
+    // Strings in a Command live for this frame only. Pointer events keep the
+    // owned preview and its published origin, including for off-screen calls.
+    const layouts = try a.alloc(Command, s.calls.items.len);
     var total: usize = 0;
     for (blocks) |*b| {
-        b.first_row = total;
-        if (b.kind == .bash and b.shown) {
+        if (b.kind != .bash or b.bodyCount() != 0) try b.layout(s, w.width);
+        const height = b.height();
+        const old = b.published;
+        const first_body = b.lines() - b.bodyCount();
+        if (s.selection.touches(b.first_row, b.first_row + old.height) and
+            (b.first_row != total or old.header != b.header() or old.first_body != first_body or old.height != height)) try s.cancelLayout();
+        if (b.kind == .bash and b.role != .hidden) {
             const layout = try commandLayout(a, b, w.width, tick);
-            if (b.preview_cols != layout.cols) {
-                try put(s.a, &b.preview, try command.preview(a, b.cmd, b.skip, s.cwd.items, s.home_dir, layout.cols));
-                b.preview_cols = layout.cols;
-            }
+            layouts[b.ordinal - 1] = layout;
+            const changed = b.preview_cols != layout.cols;
+            const text = if (changed) try command.preview(a, b.cmd, b.skip, b.base, s.home_dir, layout.cols) else b.preview.items;
+            const row = total + b.header() - 1;
+            if (s.selection.touches(row, row + 1) and (layout.x != b.preview_x or !mem.eql(u8, text, b.preview.items))) try s.cancelLayout();
+            if (changed) try put(s.a, &b.preview, text);
+            b.preview_cols = layout.cols;
             b.preview_x = layout.x;
         }
-        if (b.kind != .bash or b.bodyCount() != 0) try b.layout(s, w.width);
-        total += b.height();
+        b.published = .{ .height = height, .header = b.header(), .first_body = first_body };
+        b.first_row = total;
+        total += height;
     }
     s.laid_blocks = blocks.len;
     total -|= 1;
     p.total = total;
     const first = s.top(total, w.height);
     p.top = first;
-    if (s.selection.port.cols() != p.cols() and (s.selection.range != null or s.selection.press != null))
-        try s.showFeedback("Selection cancelled: layout changed");
+    if ((s.selection.port.cols() != p.cols() or s.selection.port.height != p.height) and (s.selection.range != null or s.selection.press != null)) try s.cancelLayout();
+    try s.updateCover(first);
     s.selection.place(p);
     var group_start: usize = 0;
     s.hidden_rows = total -| first -| w.height;
@@ -1319,18 +1470,21 @@ fn transcript(s: *View, a: A, win: v.Window, tick: i64, cwd: []const u8, model: 
         const stop = @min(count, first + w.height - index);
         // Keep the summary at the live edge of a clipped group. Never displace
         // the last command or a row the user has explicitly scrolled to.
-        if (s.anchor == null and index <= first and b.sticky()) {
-            try s.blockRow(a, pal, w, 0, &blocks[group_start], 0, tick);
+        if (s.covered == first and index <= first) {
+            try s.blockRow(a, pal, w, 0, &blocks[group_start], 0, tick, layouts);
             start += 1;
         }
-        for (start..stop) |j| try s.blockRow(a, pal, w, @intCast(index + j - first), b, j, tick);
+        for (start..stop) |j| try s.blockRow(a, pal, w, @intCast(index + j - first), b, j, tick, layouts);
     }
     pal.selection(win, &s.selection, s);
 }
 fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
     const pal = s.palette();
     var ed: Doc = .{};
-    try ed.replace(a, editor.bytes.items);
+    try ed.append(a, editor.bytes.items[0..editor.cursor]);
+    const display_cursor = ed.text.items.len;
+    try ed.append(a, editor.bytes.items[editor.cursor..]);
+    try ed.finish(a);
     const prompt: u16 = if (w.width > 2) 2 else 0;
     const ew = w.width - prompt;
     try ed.layout(a, ew);
@@ -1344,7 +1498,7 @@ fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
     if (w.height >= 4) pal.rule(w, bottom, pal.border);
     var caret: usize = 0;
     for (ed.rows.items, 0..) |row, i| {
-        if (row.start <= editor.cursor) caret = i else break;
+        if (row.start <= display_cursor) caret = i else break;
     }
     const from = caret + 1 -| rows;
     const input = theme.strip(w, prompt, ew);
@@ -1356,7 +1510,7 @@ fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
     if (prompt > 0) _ = pal.write(w, y, 0, if (from > 0) "⋮" else if (busy) "↳" else "❯", .{ .fg = accent, .bg = pal.composer_bg, .bold = true });
     if (editor.bytes.items.len == 0) _ = pal.write(input, y, 0, if (busy) "Steer this turn…" else "Ask a question…  /help · Tab", .{ .fg = pal.muted, .bg = pal.composer_bg });
     const line = ed.rows.items[caret];
-    const cursor = @min(editor.cursor, line.end);
+    const cursor = @min(display_cursor, line.end);
     const col = if (cursor >= line.start and std.unicode.utf8ValidateSlice(ed.text.items[line.start..cursor])) theme.width(ed.text.items[line.start..cursor]) else 0;
     w.showCursor(@min(w.width - 1, prompt +| col), @min(w.height - 1, y + @as(u16, @intCast(caret - from))));
     return y -| 2;
@@ -1367,20 +1521,16 @@ fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64) !void {
     var accent = pal.focus;
     const state: []const u8 = if (s.unknown_effects != 0) blk: {
         accent = pal.@"error";
-        const label = if (w.width < 38) "▲ unknown /ack-effects" else try a.print("▲ effects unknown ({d}) · /ack-effects", .{s.unknown_effects});
-        break :blk if (hint.len > 0) try a.print("{s} · {s}", .{ label, hint }) else label;
-    } else if (s.retry_at != 0 and hint.len == 0) blk: {
+        break :blk if (w.width < 38) "▲ unknown /ack-effects" else try a.print("▲ effects unknown ({d}) · /ack-effects", .{s.unknown_effects});
+    } else if (s.retry_at != 0) blk: {
         accent = pal.warning;
         break :blk try a.print("{s} retry {d}/{d} in {d}ms ({s})", .{ flower(tick - s.began), s.retry_n, s.retry_max, @max(0, s.retry_at - tick), try Doc.single(a, s.retry_reason.items) });
     } else if (s.status == .@"error" or s.status == .blocked) blk: {
         accent = pal.@"error";
-        break :blk try a.print("▲ {s} {s}", .{ @tagName(s.status), hint });
-    } else if (s.done_msg.items.len != 0 and hint.len == 0) blk: {
+        break :blk try a.print("▲ {s} {s}", .{ @tagName(s.status), try Doc.single(a, s.problem.items) });
+    } else if (s.done_msg.items.len != 0) blk: {
         accent = if (s.done_hard) pal.@"error" else pal.warning;
         break :blk try a.print("● done · {s}", .{s.done_msg.items});
-    } else if (hint.len > 0) blk: {
-        accent = pal.focus;
-        break :blk hint;
     } else switch (s.status) {
         .working => blk: {
             accent = pal.warning;
@@ -1392,12 +1542,21 @@ fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64) !void {
         },
         else => "● idle",
     };
-    const primary = if (s.queued != 0) try a.print("{s} · steer {d}", .{ state, s.queued }) else state;
-    const icon = mem.sliceTo(primary, ' ');
-    const short = w.width < 3 or (s.hidden_rows != 0 and w.width == 3);
-    const label = if (short) icon else primary;
     const left = if (s.hidden_rows > 0 and w.width >= 3) theme.strip(w, 0, w.width - 2) else w;
-    const used = pal.write(left, y, 0, label, .{ .fg = accent });
+    const steer = if (s.queued == 0) "" else try a.print("steer {d}", .{s.queued});
+    const show_steer = steer.len > 0 and left.width >= steer.len + 2;
+    const reserved: u16 = if (show_steer) @intCast(steer.len + (if (left.width >= theme.width(state) + steer.len + 3) @as(usize, 3) else 1)) else 0;
+    const available = left.width - reserved;
+    const label = if (available < 3) mem.sliceTo(state, ' ') else state;
+    var used = pal.write(theme.strip(left, 0, available), y, 0, label, .{ .fg = accent });
+    if (show_steer) {
+        if (reserved > steer.len + 1) used = pal.write(left, y, used, " ·", .{ .fg = pal.muted });
+        used = pal.write(left, y, used + 1, steer, .{ .fg = pal.warning });
+    }
+    if (hint.len > 0 and left.width -| used > 3) {
+        used = pal.write(left, y, used, " · ", .{ .fg = pal.muted });
+        used = pal.write(left, y, used, hint, .{ .fg = pal.focus });
+    }
     const room = w.width -| used -| 1;
     if (s.hidden_rows != 0) {
         const arrow: []const u8 = if (s.unread) "↓" else "↑";
@@ -1652,18 +1811,22 @@ test "Bash command anchor survives growing groups, live previews, tables and tem
     const tall = try testWindow(a, 80, 48);
     const short = tall.child(.{ .height = 8 });
     const narrow = theme.strip(short, 0, 24);
-    for ([_][]const u8{ "first", "pin", "second", "third", "fourth" }) |id| try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+    for ([_][]const u8{ "first", "pin", "second", "third", "fourth" }) |id| {
+        try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+        try ui.update(.{ .tool_summary = .{ .id = id, .output = "", .failed = false, .code = 0, .bytes = 0, .ms = 1 } });
+    }
+    ui.toggle(.bash);
     ui.scroll(-1);
     try ui.render(a, short, &.{});
     const pin = try rowText(a, theme.strip(short, 0, 79), 0);
-    try t.expect(mem.find(u8, pin, "○ pin") != null);
+    try t.expect(mem.find(u8, pin, "#2 · pin") != null);
     for ([_][]const u8{ "fifth", "sixth", "seventh" }) |id| {
         try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
         try ui.update(.{ .tool_started = id });
         for ([_][]const u8{ "1", "1\n2\n3", "1\n2\n3\n4\n5\n6" }) |preview| {
             try ui.update(.{ .tool_preview = .{ .id = id, .text = preview, .total = preview.len } });
             try ui.render(a, narrow, &.{});
-            try t.expect(mem.find(u8, try rowText(a, narrow, 0), "○ pin") != null);
+            try t.expect(mem.find(u8, try rowText(a, narrow, 0), "#2 · pin") != null);
             try ui.render(a, tall, &.{});
             try ui.render(a, short, &.{});
             try t.expectEqualStrings(pin, try rowText(a, theme.strip(short, 0, 79), 0));
@@ -1674,7 +1837,7 @@ test "Bash command anchor survives growing groups, live previews, tables and tem
     for (0..5) |_| {
         try ui.update(.{ .text = "| **item** | a longer wrapped value |\n" });
         try ui.render(a, narrow, &.{});
-        try t.expect(mem.find(u8, try rowText(a, narrow, 0), "○ pin") != null);
+        try t.expect(mem.find(u8, try rowText(a, narrow, 0), "#2 · pin") != null);
         try ui.render(a, short, &.{});
         try t.expectEqualStrings(pin, try rowText(a, theme.strip(short, 0, 79), 0));
     }
@@ -1838,7 +2001,7 @@ test "hard outcomes stay visible with four tail lines, exclusive counts and actu
     const tick = ui.callAt(10).since + 1200;
     try ui.transcript(a, w, tick, "", "");
     const title = try rowText(a, w, 0);
-    for ([_][]const u8{ "1 timeout", "1 cancelled", "1 unknown", "1 incomplete", "1 running", "1 queued" }) |label| try t.expect(mem.find(u8, title, label) != null);
+    for ([_][]const u8{ "1 timeout", "1 cancelled", "1 no exit", "1 incomplete", "1 running", "1 queued" }) |label| try t.expect(mem.find(u8, title, label) != null);
     try t.expectEqualStrings("│   … 7 earlier calls (3 ok · 1 exit≠0)", try rowText(a, w, 1));
     for ([_][]const u8{ "TIMEOUT", "CANCELLED", "NO_EXIT", "incomplete" }, 0..) |label, i| {
         const y: u16 = @intCast(2 + 5 * i);
@@ -1931,12 +2094,12 @@ test "restored Bash strips one meter line, retaining output and context rejectio
     const fresh = try m.feedback.formatForModel(a, .{}, .{ .call_id = "x", .head_tail_output = output, .exit_code = 0 }, "/a\"\n]");
     try s.restoreNode(a, .{ .tool_exec = .{ .call_id = "x", .exit_code = 0, .head_tail_output = try mem.concat(a, u8, &.{ fresh, diagnostic }) } });
     try t.expectEqualStrings(output ++ diagnostic, s.visibleBlock(.bash).?.doc.text.items);
-    try s.copyCommand("bash", undefined);
+    try t.expect(try s.copyBash() == null);
     try t.expectEqualStrings(try proto.clipboard(a, output ++ diagnostic), s.pending.items);
     s.pending.clearRetainingCapacity();
     try s.restoreNode(a, .{ .tool_exec = .{ .call_id = "y", .exit_code = 0, .head_tail_output = output ++ receipt } });
     try t.expectEqualStrings(output, try withoutMeter(a, output ++ receipt));
-    try s.copyCommand("bash", undefined);
+    try t.expect(try s.copyBash() == null);
     try t.expectEqualStrings(try proto.clipboard(a, output), s.pending.items);
 }
 
@@ -2560,13 +2723,18 @@ test "nonconsecutive prefixes, wide glyphs and clipping share one preview with s
     defer ui.deinit();
     const setup = "export PROJECT=/very/long/path && ";
     const raw = setup ++ "cat 界界-target.txt\nnext";
+    try ui.update(.{ .cwd = "/tmp/project" });
     for ([_][]const u8{ setup ++ "make", "rg needle /tmp/project/tree", raw }, 0..) |cmd, i| {
         const id = try a.print("{d}", .{i});
         try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = cmd } } });
+        if (i == 2) try ui.update(.{ .tool_started = id }) else {
+            try ui.update(.{ .tool_summary = .{ .id = id, .output = "", .failed = false, .code = 0, .bytes = 0, .ms = 1 } });
+            try ui.update(.{ .budget = .{} });
+        }
     }
-    try ui.update(.{ .cwd = "/tmp/project" });
+    try ui.update(.{ .cwd = "/else" });
     const w = try testWindow(a, 80, 15);
-    for ([_]u16{ 80, 20, 13, 80 }) |cols| {
+    for ([_]u16{ 80, 24, 15, 80 }) |cols| {
         const win = theme.strip(w, 0, cols);
         try ui.render(a, win, &.{});
         try t.expectEqualStrings(raw, ui.callAt(2).cmd);
@@ -2580,4 +2748,250 @@ test "nonconsecutive prefixes, wide glyphs and clipping share one preview with s
         } else try t.expect(mem.endsWith(u8, line.text, "…"));
         try t.expectEqualStrings("…", win.readCell(line.x, 3).?.char.grapheme);
     }
+}
+
+test "tail edge drag copies identical cells across intermediate frames, hard and running" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const win = try testWindow(a, 40, 3);
+    for ([_]bool{ false, true }) |hard| for ([_]bool{ false, true }) |paint| {
+        var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+        const text = "1\n2\n3\n4\n5\n6\n7\n8";
+        try ui.update(.{ .tool_call = .{ .call_id = "x", .args = .{ .command = "cmd" } } });
+        try ui.update(.{ .tool_started = "x" });
+        if (hard) try ui.update(.{ .tool_summary = .{ .id = "x", .output = text, .code = null, .timed_out = true, .failed = true, .ms = 1, .bytes = text.len } }) else try ui.update(.{ .tool_preview = .{ .id = "x", .text = text, .total = text.len } });
+        try ui.transcript(a, win, 0, "", "");
+        _ = try ui.mouse(.{ .row = 1, .col = 4, .kind = .press, .button = .left });
+        _ = try ui.mouse(.{ .row = 0, .col = 4, .kind = .drag, .button = .left });
+        if (paint) try ui.transcript(a, win, 1000, "", "");
+        _ = try ui.mouse(.{ .row = 0, .col = 4, .kind = .release, .button = .left });
+        try t.expectEqualStrings(try proto.clipboard(a, "5\n6\n7"), ui.pending.items);
+    };
+}
+
+test "timer changes cancel only a drag whose command preview changes" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]i64{ 9000, 59000 }, [_]u16{ 22, 23 }) |ms, width| {
+        var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+        const win = try testWindow(a, width, 5);
+        try ui.update(.{ .tool_call = .{ .call_id = "x", .args = .{ .command = "abcdefghijklmno" } } });
+        try ui.update(.{ .tool_started = "x" });
+        const tick = ui.callAt(0).since + ms;
+        try ui.transcript(a, win, tick - 1000, "", "");
+        _ = try ui.mouse(.{ .row = 0, .col = 9, .kind = .press, .button = .left });
+        _ = try ui.mouse(.{ .row = 0, .col = 12, .kind = .drag, .button = .left });
+        try ui.transcript(a, win, tick, "", "");
+        try t.expectEqualStrings("abc…", (try ui.selection.range.?.extract(a, &ui)).items);
+        try ui.transcript(a, win, tick + 1000, "", "");
+        _ = try ui.mouse(.{ .row = 0, .col = 12, .kind = .release, .button = .left });
+        try t.expect(ui.selection.range == null and ui.pending.items.len == 0);
+        try t.expectEqualStrings("Selection cancelled: layout changed", ui.feedback.items);
+    }
+}
+
+test "moving sticky mask never copies a subset of a drag on prior calls" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    for ([_][]const u8{ "one", "two", "three", "last" }, 0..) |id, i| {
+        try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+        if (i < 3) try ui.update(.{ .tool_summary = .{ .id = id, .output = "", .code = 0, .failed = false, .bytes = 0, .ms = 1 } });
+    }
+    try ui.update(.{ .tool_started = "last" });
+    const win = try testWindow(a, 50, 4);
+    try ui.transcript(a, win, 0, "", "");
+    try t.expectEqual(1, ui.covered.?);
+    _ = try ui.mouse(.{ .row = 1, .col = 0, .kind = .press, .button = .left });
+    _ = try ui.mouse(.{ .row = 2, .col = 30, .kind = .drag, .button = .left });
+    try ui.update(.{ .tool_preview = .{ .id = "last", .text = "pulse", .total = 5 } });
+    try t.expect(ui.selection.range != null);
+    try ui.transcript(a, win, 0, "", "");
+    try t.expectEqual(2, ui.covered.?);
+    _ = try ui.mouse(.{ .row = 2, .col = 30, .kind = .release, .button = .left });
+    try t.expect(ui.selection.range == null and ui.pending.items.len == 0);
+    try t.expectEqualStrings("Selection cancelled: layout changed", ui.feedback.items);
+}
+
+test "cut soft tail starts a new selection and the 4096 byte snapshot has a moving origin" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    try ui.update(.{ .tool_call = .{ .call_id = "x", .args = .{ .command = "cmd" } } });
+    try ui.update(.{ .tool_started = "x" });
+    const data: [48]u8 = @splat('a');
+    try ui.update(.{ .tool_preview = .{ .id = "x", .text = &data, .total = data.len } });
+    try ui.transcript(a, try testWindow(a, 12, 9), 0, "", "");
+    const span: Selection.Range = .{ .anchor = .{ .row = 0, .col = 0 }, .focus = .{ .row = 1, .col = 11 } };
+    try t.expectEqualStrings("cmd\naaaaaaaa", (try span.extract(a, &ui)).items);
+    var text: Bytes = .empty;
+    for (1..514) |i| try text.print(a, "{d:0>7}\n", .{i});
+    try ui.update(.{ .tool_preview = .{ .id = "x", .text = text.items[0..4096], .total = 4096 } });
+    const w = try testWindow(a, 40, 3);
+    try ui.transcript(a, w, 0, "", "");
+    ui.scroll(-1);
+    try t.expectEqual(4064, ui.anchor.?.byte.?);
+    try ui.update(.{ .tool_preview = .{ .id = "x", .text = text.items[8..], .total = 4104 } });
+    try ui.transcript(a, w, 0, "", "");
+    try t.expectEqual(4056, ui.anchor.?.byte.?);
+    try t.expectEqualStrings("0000509", ui.selectionRow(ui.selection.port.top).?.text);
+    try ui.update(.{ .tool_summary = .{ .id = "x", .output = text.items, .code = 0, .failed = false, .bytes = 4104, .ms = 50 } });
+    try ui.transcript(a, w, 0, "", "");
+    try t.expectEqualStrings("0000509", ui.selectionRow(ui.selection.port.top).?.text);
+    try ui.update(.{ .tool_summary = .{ .id = "x", .output = "unrelated", .code = 0, .failed = false, .bytes = 9, .ms = 50 } });
+    try t.expect(ui.anchor.?.on_command and ui.anchor.?.byte == null);
+    try t.expect(mem.find(u8, ui.feedback.items, "returned to command") != null);
+}
+
+test "ready queue bounds, hidden width cache, retired gap and prefix invalidation" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    const w = try testWindow(a, 108, 20);
+    for ([_]usize{ 64, 100, 128 }) |count| {
+        ui.clearHistory();
+        for (0..count) |i| {
+            const id = try a.print("job-{d}", .{i});
+            try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+            try ui.update(.{ .tool_ready = id });
+        }
+        try ui.update(.{ .tool_started = "job-0" });
+        try ui.update(.{ .tool_preview = .{ .id = "job-0", .text = "1\n2\n3\n4\n5", .total = 9 } });
+        try ui.transcript(a, w, 0, "", "");
+        try t.expectEqualStrings("job-0", ui.selectionRow(1).?.text);
+        try t.expectEqualStrings("5", ui.selectionRow(6).?.text);
+        try t.expectEqual(count - 1, ui.callAt(0).group.queued);
+        try t.expectEqual(9, ui.selection.port.total);
+        ui.toggle(.bash);
+        try ui.transcript(a, w, 0, "", "");
+        try t.expectEqual(count + 6, ui.selection.port.total);
+    }
+    ui.clearHistory();
+    const setup = "export a_repeated_long_prefix=1 && ";
+    const data: [64]u8 = @splat('a');
+    try ui.update(.{ .tool_call = .{ .call_id = "a", .args = .{ .command = setup ++ "cat a" } } });
+    try ui.update(.{ .tool_summary = .{ .id = "a", .output = &data, .code = 0, .failed = false, .bytes = 64, .ms = 0 } });
+    try ui.transcript(a, w, 0, "", "");
+    try ui.update(.{ .tool_call = .{ .call_id = "b", .args = .{ .command = setup ++ "cat b" } } });
+    const narrow = try testWindow(a, 16, 5);
+    try ui.transcript(a, narrow, 0, "", "");
+    try t.expect(ui.callAt(0).skip > 0 and ui.callAt(0).full_lines == null);
+    try ui.update(.rollback);
+    try ui.update(.{ .tool_call = .{ .call_id = "c", .args = .{ .command = "" } } });
+    try ui.transcript(a, narrow, 0, "", "");
+    try t.expectEqual(0, ui.callAt(0).skip);
+    try ui.update(.rollback);
+    try ui.transcript(a, narrow, 0, "", "");
+    try t.expectEqual(0, ui.callAt(0).bodyCount());
+    try t.expectEqual(16, ui.selection.port.cols());
+    try ui.update(.{ .text = "1\n2\n3\n4" });
+    const small = try testWindow(a, 90, 3);
+    try ui.transcript(a, small, 0, "", "");
+    ui.scroll(-3);
+    try t.expectEqual(2, ui.selection.port.top);
+    try ui.update(.rollback);
+    try ui.transcript(a, small, 0, "", "");
+    try t.expectEqual(1, ui.selection.port.top);
+    try t.expectEqualStrings(&data, ui.selectionRow(1).?.text);
+}
+
+test "durable status survives feedback, narrow states, raw TAB cursor and core digits" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    const w = try testWindow(a, 90, 11);
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try ui.update(.{ .retrying = .{ .epoch = .initial, .attempt = 2, .max_attempts = 5, .wait_ms = 1000, .reason = "transient" } });
+    try ui.note("auto-retry on");
+    ui.queued = 4;
+    try ui.statusLine(a, theme.strip(w, 0, 24), 6, ui.began);
+    const row = try rowText(a, w, 6);
+    try t.expect(mem.find(u8, row, "retry") != null and mem.endsWith(u8, row, "steer 4"));
+    try ui.showFeedback("copied 2 chars");
+    try ui.update(.{ .tool_summary = .{ .id = "a", .output = "", .code = null, .failed = true, .bytes = 0, .ms = 0 } });
+    try ui.update(.{ .status = .{ .done = .{} } });
+    try t.expectEqual(0, ui.feedback.items.len);
+    try ui.showFeedback("copied 3 chars");
+    try ui.render(a, w, &.{});
+    try t.expect(mem.find(u8, try rowText(a, w, 6), "done · 1 no exit") != null);
+    try ui.update(.{ .status = .{ .@"error" = .{ .msg = "lost" } } });
+    try ui.note("theme: mist");
+    try ui.render(a, w, &.{});
+    try t.expect(mem.find(u8, try rowText(a, w, 6), "error lost") != null);
+    var ed: Editor = .{};
+    try ed.remember(a, "a\tb");
+    _ = try ed.press(a, .{ .codepoint = v.Key.up }, false, false, 0);
+    try ui.render(a, w, &ed);
+    try t.expectEqual(8, w.screen.cursor.col);
+    ui.budget = .{ .last_in = 150200, .capacity = 922000 };
+    const narrow = theme.strip(w, 0, 12);
+    try ui.render(a, narrow, &.{});
+    try t.expectEqualStrings("◆150.2k/922k", try rowText(a, narrow, 10));
+    ui.budget.last_stale = true;
+    ui.budget.file.bytes = 123;
+    try ui.render(a, theme.strip(w, 0, 16), &.{});
+    try t.expect(mem.find(u8, try rowText(a, w, 10), "123 B/8 MiB") != null);
+}
+
+test "sparse live starts and sealed replay agree on command, alert ordinal and last result" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const calls = [_]m.Call{ .{ .call_id = "a", .args = .{ .command = "first" } }, .{ .call_id = "b", .args = .{ .command = "second" } } };
+    const w = try testWindow(a, 80, 9);
+    for ([_][]const usize{ &.{1}, &.{ 1, 0 }, &.{}, &.{} }, 0..) |ready, case| {
+        var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+        if (case == 3) try ui.restoreNode(a, .{ .model_turn = .{ .tool_calls = &calls } });
+        for (ready) |i| try ui.update(.{ .tool_call = calls[i] });
+        for (calls, 0..) |call, i| {
+            if (case != 3) {
+                try ui.update(.{ .tool_call = call });
+                try ui.update(.{ .tool_started = call.call_id });
+            }
+            try ui.restoreNode(a, .{ .tool_exec = .{ .call_id = call.call_id, .exit_code = if (i == 0) 0 else 7, .head_tail_output = if (i == 0) "A" else "B" } });
+        }
+        try ui.transcript(a, w, 0, "", "");
+        const alert = try rowText(a, w, 1);
+        try t.expect(mem.find(u8, alert, "exit=7 second") != null and mem.endsWith(u8, alert, "#2 · log"));
+        try t.expect(try ui.copyBash() == null);
+        try t.expectEqualStrings(try proto.clipboard(a, "B"), ui.pending.items);
+    }
+}
+
+test "one visible row excludes a call below it and narrow labels keep their facts" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    try ui.update(.{ .user = "request" });
+    try ui.update(.{ .tool_call = .{ .call_id = "a", .args = .{ .command = "first" } } });
+    const w = try testWindow(a, 16, 6);
+    ui.home();
+    ui.scroll(1);
+    try ui.transcript(a, w.child(.{ .height = 1 }), 0, "", "");
+    try t.expect(ui.visibleCall() == null);
+    ui.end();
+    try ui.transcript(a, w, 0, "", "");
+    try t.expect(mem.find(u8, try rowText(a, w, 2), "QUEUED") != null);
+    ui.blocks.items[1].state = .not_started;
+    try ui.transcript(a, w, 0, "", "");
+    try t.expect(mem.find(u8, try rowText(a, w, 2), "NOT STARTED") != null);
+    ui.blocks.items[1].state = .ok;
+    ui.blocks.items[1].log_incomplete = true;
+    try ui.logRow(a, w, 5, 0, .{});
+    try t.expect(mem.find(u8, try rowText(a, w, 5), "!OK") != null);
 }

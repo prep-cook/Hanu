@@ -12,7 +12,7 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const O = @This();
 const Entry = struct { id: m.NodeId, label: []const u8 };
-const Kind = enum { tree, context, logs, pager, help };
+const Kind = enum { tree, context, logs, pager, command, help };
 const Archive = @import("pager.zig");
 const Find = @import("find.zig");
 kind: Kind,
@@ -33,10 +33,7 @@ selected: usize = 0,
 page: usize = 1,
 
 pub fn deinit(o: *O) void {
-    if (o.archive) |arc| {
-        arc.file.close(arc.io);
-        o.a.free(arc.name);
-    }
+    if (o.archive) |arc| arc.close(o.a);
     for (o.entries.items) |e| o.a.free(e.label);
     o.entries.deinit(o.a);
     o.body.deinit(o.a);
@@ -126,11 +123,7 @@ pub fn pager(a: A, runtime: *rt, archive: ?[]const u8, inline_doc: *const Doc) !
     var o: O = .{ .kind = .pager, .a = a };
     errdefer o.deinit();
     if (archive) |path| {
-        o.archive = blk: {
-            const file = try runtime.session.openArchive(path);
-            errdefer file.close(runtime.io);
-            break :blk .{ .file = file, .io = runtime.io, .size = try file.length(runtime.io), .name = try a.dupe(u8, Io.Dir.path.basename(path)) };
-        };
+        o.archive = try Archive.open(a, runtime, path);
         _ = try o.archive.?.window(a, &o.body, &o.info, .{ .raw = 0 });
     } else {
         try o.info.replace(a, "inline output");
@@ -147,8 +140,20 @@ fn entryCount(o: *const O) usize {
     if (o.kind == .tree) return o.entries.items.len;
     return if (o.view) |ui| ui.calls.items.len else 0;
 }
+pub fn focusedCall(o: *const O) ?usize {
+    if ((o.kind == .logs or o.kind == .pager or o.kind == .command) and o.selected < o.entryCount()) return o.view.?.callAt(o.selected).serial;
+    return null;
+}
+pub fn followCall(o: *O, serial: usize) void {
+    if (o.focusedCall() == serial) return;
+    for (0..o.entryCount()) |i| if (o.view.?.callAt(i).serial == serial) {
+        o.selected = i;
+        return;
+    };
+    o.selected = if (o.kind == .logs) @min(o.selected, o.last()) else std.math.maxInt(usize);
+}
 fn backToLogs(o: *const O) bool {
-    return o.kind == .pager and (o.from_logs or o.entryCount() > 1);
+    return o.kind == .command or (o.kind == .pager and (o.from_logs or o.entryCount() > 1));
 }
 // Pin metadata when it fits. In a short window scroll it with the text
 // without adding host labels to the searchable/copyable body.
@@ -260,9 +265,8 @@ pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
     // Use a separate document so even very long, multiline commands are
     // searchable and copyable, without contaminating the output clipboard.
     if ((o.kind == .logs or o.kind == .pager) and k.matches('c', .{}) and o.selected < o.entryCount()) {
-        var cmd: O = .{ .a = o.a, .kind = .pager, .view = o.view, .selected = o.selected, .from_logs = true };
+        var cmd: O = .{ .a = o.a, .kind = .command, .view = o.view, .selected = o.selected, .from_logs = true };
         errdefer cmd.deinit();
-        try cmd.info.replace(o.a, "Bash command");
         try cmd.body.replace(o.a, o.view.?.callAt(o.selected).cmd);
         o.deinit();
         o.* = cmd;
@@ -324,18 +328,21 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         .context => "Context · working/context.jsonl (read only)",
         .logs => "Bash calls · logs",
         .pager => "Bash log pager",
+        .command => "Bash command",
         .help => "Help · Hanu",
     };
     const badge = switch (o.kind) {
         .tree, .logs => try frame.print(" {d}/{d} ", .{ @min(o.selected + 1, o.entryCount()), o.entryCount() }),
         .context => " snapshot ",
-        .help => "",
+        .help, .command => "",
         .pager => if (o.archive == null) " inline " else " archive ",
     };
-    pal.bar(win, 0, pal.overlay_bg);
-    const end = pal.write(win, 0, 1, title, .{ .fg = pal.accent, .bg = pal.overlay_bg, .bold = true });
-    if (win.width -| end > badge.len + 1) _ = pal.write(win, 0, win.width - 1 - @as(u16, @intCast(badge.len)), badge, .{ .fg = pal.focus, .bg = pal.tool_bg });
-    pal.rule(win, 1, pal.border);
+    if (win.height > 1) {
+        pal.bar(win, 0, pal.overlay_bg);
+        const end = pal.write(win, 0, 1, title, .{ .fg = pal.accent, .bg = pal.overlay_bg, .bold = true });
+        if (win.width -| end > badge.len + 1) _ = pal.write(win, 0, win.width - 1 - @as(u16, @intCast(badge.len)), badge, .{ .fg = pal.focus, .bg = pal.tool_bg });
+        if (win.height >= 4) pal.rule(win, 1, pal.border);
+    }
     const old = o.selection.port;
     const resized = old.width != 0 and (o.height != win.height or old.width != win.width);
     // The two documents have independent byte origins. Keep a scrolling header
@@ -350,12 +357,11 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     if (cols == win.width and cols >= 4 and o.totalRows() > o.page) try o.layout(cols - 1);
     const header = o.scrollHeader();
 
-    const pinned = @min(o.info.rows.items.len - header, win.height -| 4);
-    const height: u16 = @intCast(win.height -| 3 -| pinned);
-    var port: Selection.Viewport = .{ .width = win.width, .y = win.height -| 1 -| height, .height = height, .total = o.totalRows() };
+    const height: u16 = @intCast(o.page);
+    const footer = if (win.height >= 3) win.height - 1 else win.height;
+    var port: Selection.Viewport = .{ .width = win.width, .y = footer - height, .height = height, .total = o.totalRows() };
     const body = theme.strip(win, 0, port.cols());
-    const footer = win.height - 1;
-    var y: u16 = 2;
+    var y: u16 = @min(2, port.y);
     if (!o.picker()) {
         if (o.find.hit) |at| {
             o.top = header + rowAt(&o.body, at);
@@ -396,6 +402,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     port.top = o.top;
     o.selection.place(port);
     pal.selection(win, &o.selection, o);
+    if (footer == win.height) return;
     const hint = if (o.view != null and o.view.?.feedback.items.len != 0)
         o.view.?.feedback.items
     else if (o.kind == .logs)
@@ -404,6 +411,8 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         " ↑/↓ · PgUp/PgDn · Enter selects · Esc/q closes"
     else if (try o.find.hint(frame)) |msg|
         msg
+    else if (o.kind == .command)
+        " b calls · y copy · / find · n/N next/prev · PgUp/PgDn · Home/End · wheel · Esc/q closes"
     else if (o.backToLogs())
         " b calls · c command · y copy · / find · n/N next/prev · PgUp/PgDn · Home/End · wheel · Esc/q closes"
     else if (o.kind == .pager)

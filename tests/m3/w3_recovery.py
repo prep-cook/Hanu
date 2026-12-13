@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import termios
+import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, exe, locate, project, setup, tool, wait
@@ -23,15 +24,23 @@ def frame(t, marker='Hanu'):
     # vanished warnings and sealed drafts cannot pass via stale PTY bytes.
     rows, cols = termios.tcgetwinsize(t.fd)
     at = len(t.raw)
-    termios.tcsetwinsize(t.fd, (rows, 111 if cols == 110 else 110))
-    token = marker.encode()
-    t.until(at, [token])
-    pos = t.raw.index(token, at)
-    end = b'\x1b[?2026l'
-    t.until(pos, [end])
-    raw = bytes(t.raw[at:t.raw.index(end, pos)]).split(b'\x1b[?2026h')[-1]
-    text = re.sub(r'\x1b\[[0-9;?]*[a-zA-Z]', '', raw.decode())
-    return ' '.join(text.replace('┃', ' ').split())
+    width = 111 if cols == 110 else 110
+    termios.tcsetwinsize(t.fd, (rows, width))
+    # The preceding status OSC can arrive before its cell diff. Even a diff
+    # containing "Hanu" is not a full repaint (it may skip unchanged letters).
+    start, end = b'\x1b[?2026h', b'\x1b[?2026l'
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        t.until(at, [start], deadline-time.monotonic())
+        pos = t.raw.index(start, at) + len(start)
+        t.until(pos, [end], deadline-time.monotonic())
+        at = t.raw.index(end, pos)
+        raw = bytes(t.raw[pos:at]).decode()
+        if marker not in raw or '─'*width not in raw or len(re.findall(r'\x1b\[\d+;1H', raw)) < rows:
+            continue
+        text = re.sub(r'\x1b\[[0-9;?]*[a-zA-Z]', '', raw)
+        return ' '.join(text.replace('┃', ' ').split())
+    raise AssertionError(('missing full repaint', marker, rows, width))
 
 
 def plain(lab, *args, code=0, error=None):
@@ -195,7 +204,7 @@ def drop(lab):
         resumed = frame(t)
     for screen in [live, resumed]:
         assert screen.count(PARTIAL) == 2 and 'partial answer' in screen, screen
-        assert '1 not started' in screen and 'NOT STARTED' in screen and 'touch never' in screen, screen
+        assert 'NOT STARTED touch never' in screen, screen
         assert 'QUEUED' not in screen and '0ms' not in screen, screen
     print('Drop: matching live/restored TUI captions + NOT STARTED, plain and JSONL, 3 closed empty projections')
 
@@ -217,10 +226,10 @@ def failure(lab):
         at = t.submit('FAIL')
         assert t.osc('done') + b':msg=' in t.raw[at:]
         screen = frame(t)
-        assert 'exit=7' in screen and '● done · ' + SUMMARY in screen, screen
+        assert 'exit=7' in screen and '● done · 1 exit≠0' in screen, screen
         t.submit('/rewind root', 'idle')
         screen = frame(t)
-        assert WORKSPACE in screen and 'Ask a question.' in screen and SUMMARY not in screen, screen
+        assert WORKSPACE in screen and 'Ask a question.' in screen and not any(x in screen for x in (SUMMARY, '● done · 1 exit≠0', 'exit=7')), screen
         t.submit('/clear', 'idle')
         assert 'Ask a question.' in frame(t)
     assert marker.read_text() == 'xxx'

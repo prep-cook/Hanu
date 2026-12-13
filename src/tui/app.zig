@@ -77,7 +77,11 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
                 try s.view.note(receipt);
             } else try s.view.note(m.feedback.workspace);
         },
-        else => try s.view.update(e),
+        else => {
+            const serial = if (s.overlay) |*o| o.focusedCall() else null;
+            try s.view.update(e);
+            if (serial) |identity| s.overlay.?.followCall(identity);
+        },
     }
     // Update the view on every report, but wake for passive streams at most once per
     // 1000 ms settle window. Keys, resize and phase changes do not wait for that window.
@@ -225,12 +229,32 @@ fn localArg(line: []const u8, name: []const u8) ?[]const u8 {
     if (rest.len > 0 and !std.ascii.isWhitespace(rest[0])) return null;
     return std.mem.trim(u8, rest, " ");
 }
+fn copyBash(s: *App) !void {
+    const ui = &s.view;
+    const b = (try ui.copyBash()) orelse return;
+    const total = b.total;
+    const arc = @import("pager.zig").open(s.a, s.engine, b.archive.?) catch return ui.showFeedback("Cannot open Bash log");
+    defer arc.close(s.a);
+    var doc: @import("render_text.zig") = .{};
+    defer doc.deinit(s.a);
+    // Hold only an owned descriptor across the read, never a transcript pointer.
+    ui.mutex.unlock(s.io);
+    const result = arc.complete(s.a, total, &doc);
+    ui.mutex.lockUncancelable(s.io);
+    result catch |err| return ui.showFeedback(switch (err) {
+        error.SizeMismatch => "Cannot copy: Bash log size mismatch",
+        error.ClipboardTooLarge => View.too_large,
+        error.EndOfStream => "Cannot copy: short read of Bash log",
+        else => "Cannot read Bash log",
+    });
+    try ui.copyDoc(&doc, doc.text.items);
+}
 fn submit(s: *App) !void {
     const line = s.editor.bytes.items;
     if (localArg(line, "/copy")) |arg| {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        s.view.copyCommand(arg, s.engine) catch |err| switch (err) {
+        if (std.mem.eql(u8, arg, "bash")) try s.copyBash() else s.view.copyCommand(arg) catch |err| switch (err) {
             error.InvalidCopyArgument => return s.view.showFeedback("Usage: /copy [code|bash]"),
             else => return err,
         };
@@ -257,7 +281,7 @@ fn submit(s: *App) !void {
             "/rewind [ID] · /branch NAME [ID] · /context · /segment · /image PATH\n" ++
             "/rewind, /branch and /clear: " ++ m.feedback.workspace ++ "\n" ++
             "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
-            "/logs pick a Bash call · /pager latest · Ctrl+P log or picker · c command · b calls\n" ++
+            "/logs pick a Bash call · /pager current · Ctrl+P log or picker · c command · b calls\n" ++
             "PgUp/PgDn, wheel, Home/End · Ctrl+O Bash group · Ctrl+T Thinking · Alt/Shift+Enter newline\n" ++
             "Up/Down lines or history at edges · Ctrl+A/E line start/end · Ctrl+U/K erase to start/end\n" ++
             "Ctrl/Alt+Left/Right or Alt+B/F move by word · Ctrl+W or Alt+Backspace erase word\n" ++
@@ -452,7 +476,7 @@ pub fn event(s: *App, e: input.Event) !void {
                 s.view.clearFeedback();
                 s.view.selection.clear();
                 // Dismiss transient hints with the next input, without an idle timer.
-                if (s.view.status != .@"error" and s.view.status != .blocked) s.view.hint.clearRetainingCapacity();
+                s.view.hint.clearRetainingCapacity();
                 const o = if (s.overlay) |*o| o else {
                     if (!k.pasted and k.k.matches('p', .{ .ctrl = true })) {
                         _ = try s.openLog(.smart);
@@ -1325,4 +1349,92 @@ test "Ctrl-C resynchronizes partial and overlong SGR reports outside paste" {
             try t.expectEqual(quit, s.quitting);
         }
     }
+}
+
+test "ordered starts repair missing or out-of-order ready calls, anchors and open log selection" {
+    const t = std.testing;
+    const calls = [_]m.Call{ .{ .call_id = "a", .args = .{ .command = "first" } }, .{ .call_id = "b", .args = .{ .command = "second\nline" } } };
+    for ([_][]const usize{ &.{1}, &.{ 1, 0 }, &.{}, &.{ 0, 1 } }, 0..) |previews, case| {
+        var s = testApp(undefined);
+        defer s.view.deinit();
+        defer s.stop();
+        for (previews) |i| try observe(&s, .{ .tool_call = calls[i] });
+        if (case < 2) {
+            try s.decoder.feed(&s, "/logs\r\x1b[H");
+            s.view.anchor = .{ .block = 0, .on_command = true, .byte = null };
+        }
+        for (calls, 0..) |call, i| {
+            if (case != 3) {
+                try observe(&s, .{ .tool_call = call });
+                try observe(&s, .{ .tool_started = call.call_id });
+            }
+            try observe(&s, .{ .tool_summary = .{ .id = call.call_id, .output = if (i == 0) "A" else "B", .code = if (i == 0) 0 else 7, .failed = i != 0, .bytes = 1, .ms = 3 } });
+            try t.expectEqual(i + 1, s.view.callAt(i).ordinal);
+            try t.expectEqualStrings(call.args.command, s.view.callAt(i).cmd);
+        }
+        if (case < 2) {
+            try t.expectEqual(1, s.overlay.?.selected);
+            try t.expectEqual(1, s.view.anchor.?.block);
+            s.view.end();
+        } else try s.decoder.feed(&s, "\x10");
+        try s.decoder.feed(&s, "cy");
+        try t.expectEqual(.command, s.overlay.?.kind);
+        const raw = try proto.clipboard(s.a, calls[1].args.command);
+        defer s.a.free(raw);
+        try t.expectEqualStrings(raw, s.view.pending.items);
+        s.view.pending.clearRetainingCapacity();
+        try s.decoder.feed(&s, "b\ry");
+        const result = try proto.clipboard(s.a, "B");
+        defer s.a.free(result);
+        try t.expectEqualStrings(result, s.view.pending.items);
+        s.view.pending.clearRetainingCapacity();
+        try s.decoder.feed(&s, "q/copy bash\r");
+        try t.expectEqualStrings(result, s.view.pending.items);
+    }
+}
+
+test "whole-output copy refuses a live tail, incomplete log and length mismatch" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .session_id = "test", .model = "m" }, false, .{});
+    defer engine.deinit();
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    defer s.stop();
+    const path = "artifacts/1-" ++ @as([64]u8, @splat('d')) ++ ".log";
+    try tmp.dir.createDirPath(t.io, "artifacts");
+    const file = try tmp.dir.createFile(t.io, path, .{});
+    defer file.close(t.io);
+    try file.writePositionalAll(t.io, "A\tB\n", 0);
+    try s.view.update(.{ .tool_call = .{ .call_id = "x", .args = .{ .command = "demo" } } });
+    try s.decoder.feed(&s, "/copy bash\r");
+    try t.expect(s.view.pending.items.len == 0);
+    try s.view.update(.{ .tool_started = "x" });
+    try s.view.update(.{ .tool_preview = .{ .id = "x", .text = "tail", .total = 6000 } });
+    try s.decoder.feed(&s, "/copy bash\r");
+    try t.expect(s.view.pending.items.len == 0);
+    const max = proto.max_clipboard;
+    for ([_]u64{ 4, 999, max + 1, max, max - 1 }, 0..) |total, i| {
+        if (i >= 2) try file.setLength(t.io, total);
+        try s.view.update(.{ .tool_summary = .{ .id = "x", .output = "omitted", .archive = path, .log_incomplete = i == 0, .code = 0, .failed = false, .bytes = total, .ms = 0 } });
+        try s.decoder.feed(&s, "/copy bash\r");
+        if (i < 3) {
+            try t.expect(s.view.pending.items.len == 0);
+            try t.expect(std.mem.find(u8, s.view.feedback.items, ([_][]const u8{ "incomplete", "size mismatch", "1 MiB" })[i]) != null);
+        } else {
+            const record = try proto.clipboard(s.a, "A\tB\n");
+            defer s.a.free(record);
+            try t.expectEqualStrings(record, s.view.pending.items);
+            s.view.pending.clearRetainingCapacity();
+        }
+    }
+    const arc = try @import("pager.zig").open(s.a, &engine, path);
+    defer arc.close(s.a);
+    try file.setLength(t.io, 2);
+    var doc: @import("render_text.zig") = .{};
+    defer doc.deinit(s.a);
+    try t.expectError(error.EndOfStream, arc.complete(s.a, arc.size, &doc));
 }

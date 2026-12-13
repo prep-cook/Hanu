@@ -16,6 +16,25 @@ end: u64 = 0,
 span: usize = limit,
 start: Checkpoint = .{},
 
+pub fn open(a: A, runtime: *@import("hanu_runtime"), path: []const u8) !Archive {
+    const file = try runtime.session.openArchive(path);
+    errdefer file.close(runtime.io);
+    return .{ .file = file, .io = runtime.io, .size = try file.length(runtime.io), .name = try a.dupe(u8, Io.Dir.path.basename(path)) };
+}
+pub fn close(arc: Archive, a: A) void {
+    arc.file.close(arc.io);
+    a.free(arc.name);
+}
+pub fn complete(arc: Archive, a: A, total: u64, doc: *Doc) !void {
+    if (arc.size != total) return error.SizeMismatch;
+    if (arc.size > @import("term_proto").max_clipboard) return error.ClipboardTooLarge;
+    var reader = arc.file.reader(arc.io, &.{});
+    var buf: [8192]u8 = undefined;
+    try read(doc, a, &reader.interface, arc.size, &buf);
+    if (try arc.file.length(arc.io) != total) return error.SizeMismatch;
+    try doc.finish(a);
+}
+
 pub const Checkpoint = struct { pos: u64 = 0, decoder: Doc.Decoder = .{} };
 
 // The raw cut is shared by both windows. Distances from it are measured in

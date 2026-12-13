@@ -292,6 +292,14 @@ press: ?Point = null,
 grab: ?u16 = null,
 click: ?struct { at: Point, ms: i64, count: u8 } = null,
 
+pub fn touches(s: *const Selection, start: usize, stop: usize) bool {
+    if (start >= stop) return false;
+    if (s.range) |r| {
+        const span = r.ordered();
+        return span.focus.row >= start and span.anchor.row < stop;
+    }
+    return if (s.press) |p| p.row >= start and p.row < stop else false;
+}
 pub fn clear(s: *Selection) void {
     s.* = .{ .port = s.port };
 }
