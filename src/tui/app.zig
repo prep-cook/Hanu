@@ -108,7 +108,7 @@ fn turn(s: *App, origin: rt.Origin, msg: ?[]const u8) void {
         s.finished.store(true, .release);
         s.wake();
     }
-    s.engine.runTurn(origin, msg) catch |err| {
+    s.engine.run(origin, msg) catch |err| {
         if (err != error.Canceled and err != error.ProviderFailed and err != error.MissingCredential) {
             s.view.mutex.lockUncancelable(s.io);
             defer s.view.mutex.unlock(s.io);
@@ -135,7 +135,7 @@ fn joinFinished(s: *App) !bool {
 fn endTurn(s: *App) !void {
     if (!try s.joinFinished() or s.worker != null) return;
     if (s.engine.queue.readyMask(s.io) != 0 and !try s.drain()) return;
-    if (s.quitting or s.engine.session.unknown()) return;
+    if (s.quitting or !s.engine.session.usable or s.engine.session.unknown()) return;
     if (s.engine.steered != 0) return s.startHuman(null);
     if (s.engine.canAutoWake()) try s.startBackground();
 }
@@ -265,8 +265,8 @@ fn copyBash(s: *App) !void {
     try ui.copyDoc(&doc, doc.text.items);
 }
 fn submit(s: *App, raw: []const u8) !void {
+    if (m.isBlank(raw)) return;
     const line = std.mem.trim(u8, raw, &std.ascii.whitespace);
-    if (line.len == 0) return;
     if (localArg(line, "/copy")) |arg| {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
@@ -1613,12 +1613,14 @@ test "unknown effects block steering restart before and after acknowledgement" {
     defer s.view.deinit();
     defer s.stop();
     engine.armed = true;
-    engine.pending_wake = .{ .head = .root, .control = engine.control_generation, .last_id = m.BlobHash.of("task") };
+    try rt.testWatches(&engine, &.{"true"});
+    engine.slots[0].awaitWorker();
+    try t.expect(try engine.drainBackground());
     try t.expect(engine.canAutoWake());
     try t.expect(try s.ctl(.{ .steer = "never replay" }));
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
-    const g = try engine.session.begin(ar.allocator());
+    const g = try engine.session.begin(ar.allocator(), .human);
     try engine.session.markIntent(g, .{ .call_id = "lost" });
     engine.session.releaseGuard(g);
     try t.expect(engine.steered == 1 and engine.session.unknown());
@@ -1703,7 +1705,9 @@ test "endTurn prioritizes steering over wake and never steals a live editor draf
     const cursor = s.editor.cursor;
     for ([_]bool{ true, false }) |steering| {
         engine.armed = true;
-        engine.pending_wake = .{ .head = engine.session.meta.head, .control = engine.control_generation, .last_id = m.BlobHash.of("task") };
+        try rt.testWatches(&engine, &.{"true"});
+        engine.slots[0].awaitWorker();
+        try t.expect(try engine.drainBackground());
         try t.expect(engine.canAutoWake());
         if (steering) try t.expect(try s.ctl(.{ .steer = "steering" }));
         s.quitting = true;
@@ -1721,4 +1725,39 @@ test "endTurn prioritizes steering over wake and never steals a live editor draf
         try t.expectEqual(1, s.editor.history.items.len);
         try t.expectEqualStrings("previous", s.editor.history.items[0]);
     }
+}
+
+test "missing credential consumes queued steering once and leaves endTurn idle" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{ .interactive = true, .identity = .{ .role = .advisor }, .link = .{ .url = "http://fixture.invalid", .key = "" }, .session_id = "test", .model = "m" }, false, .{});
+    defer engine.deinit();
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    defer s.stop();
+    engine.observer = .{ .ptr = &s, .receive = observe };
+    for ([_][]const u8{ "\u{3000}", "\u{a0}", " \t\u{3000}\u{a0}" }) |blank| {
+        try s.submit(blank);
+        try s.editor.set(s.a, blank);
+        try t.expectEqual(input.Action.none, try s.editor.press(s.a, .{ .codepoint = v.Key.enter }, false, false, 0));
+        try t.expect(s.worker == null and !engine.armed and s.editor.history.items.len == 0);
+    }
+    try t.expect(try s.ctl(.{ .steer = "waiting" }));
+    try t.expectEqual(1, s.view.queued);
+    try s.endTurn();
+    s.worker.?.await(t.io);
+    try t.expect(try s.joinFinished());
+    try t.expectEqual(0, engine.steered);
+    try t.expect(s.view.queued == 0 and s.view.status == .blocked);
+    try s.endTurn();
+    try t.expect(s.worker == null);
+    try t.expect(try s.ctl(.{ .steer = "cannot start" }));
+    engine.session.usable = false;
+    try s.endTurn();
+    try t.expect(s.worker == null);
+    engine.opts.link.key = "fixture";
+    try t.expectError(error.ReopenRequired, engine.run(.human, null));
+    try t.expect(engine.steered == 0 and s.view.queued == 0);
 }

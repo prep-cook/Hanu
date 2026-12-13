@@ -1,6 +1,7 @@
 //! Byte framing and editor semantics are separate: in a paste, CR/LF are text, not keys.
 const std = @import("std");
 const v = @import("vaxis");
+const m = @import("hanu_model");
 const A = std.mem.Allocator;
 const mem = std.mem;
 pub const Mouse = struct {
@@ -353,10 +354,7 @@ pub const Editor = struct {
         var inside = false;
         while (it.next()) |g| {
             var cp = std.unicode.Utf8View.initUnchecked(g.bytes(text)).iterator();
-            const space = switch (cp.nextCodepoint().?) {
-                9...13, 32, 0x85, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => true,
-                else => false,
-            };
+            const space = m.isBlank(cp.nextCodepointSlice().?);
             if (inside and space and forward) return e.cursor + g.start;
             if (!inside and !space) start = g.start;
             inside = !space;
@@ -409,7 +407,7 @@ pub const Editor = struct {
             e.armed = null;
             if (pasted or k.mods.alt or k.mods.shift) return e.insert(a, "\n");
             if (e.bytes.items.len > limit) return .too_long;
-            return if (e.bytes.items.len != 0) .submit else .none;
+            return if (m.isBlank(e.bytes.items)) .none else .submit;
         }
         if (!pasted and k.matches('c', .{ .ctrl = true })) {
             if (busy) {

@@ -6,6 +6,17 @@ pub const prompt = @import("prompt.zig");
 pub const task = @import("task.zig");
 pub const BackgroundResult = task.Result;
 pub const Role = enum { agent, advisor };
+
+/// Unicode White_Space. Decide admission without normalizing the user's bytes.
+pub fn isBlank(text: []const u8) bool {
+    var it = (std.unicode.Utf8View.init(text) catch return false).iterator();
+    while (it.nextCodepoint()) |cp| switch (cp) {
+        9...13, 32, 0x85, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => {},
+        else => return false,
+    };
+    return true;
+}
+
 pub const NodeId = enum(u64) { root = 0, _ };
 pub const Epoch = enum(u64) { initial = 1, _ };
 pub const BlobHash = struct {
@@ -289,4 +300,9 @@ test {
     _ = task;
     _ = prompt;
     _ = @import("model_test.zig");
+}
+
+test "human input rejects only Unicode White_Space" {
+    try std.testing.expect(isBlank("\t\n\x0b\x0c\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}"));
+    for ([_][]const u8{ " \xff", "hi\u{3000}there", "\u{200b}", "\u{feff}" }) |s| try std.testing.expect(!isBlank(s));
 }

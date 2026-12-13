@@ -85,7 +85,7 @@ fn exercise(trace: *Trace, dir: Io.Dir, replies: []const []const u8, failure: ?a
     trace.runtime = &r;
     var peer = try t.io.concurrent(serve, .{ &listener, replies, trace.stop_at == .tool_ready });
     defer peer.cancel(t.io) catch {};
-    if (failure) |err| try t.expectError(err, r.run("go")) else try r.run("go");
+    if (failure) |err| try t.expectError(err, r.run(.human, "go")) else try r.run(.human, "go");
     try peer.await(t.io);
     try t.expect(!r.session.active and r.session.meta.intents.len == 0 and r.session.meta.intent_details.len == 0);
     if (failure != null and failure.? == error.Canceled) {
@@ -225,7 +225,7 @@ test "only explicit idle ack unlocks a recovered session; refusals do not flash 
     {
         var r = try R.init(t.allocator, t.io, tmp.dir, &base, "/", opts, false, .{});
         defer r.deinit();
-        try r.session.markIntent(try r.session.begin(a), .{ .call_id = "crash", .command = "touch unknown", .cwd = "/" });
+        try r.session.markIntent(try r.session.begin(a, .human), .{ .call_id = "crash", .command = "touch unknown", .cwd = "/" });
     }
     var trace: Trace = .{ .a = a };
     var r = try R.init(t.allocator, t.io, tmp.dir, &base, "/", opts, true, .{ .ptr = &trace, .receive = Trace.observe });
@@ -237,7 +237,7 @@ test "only explicit idle ack unlocks a recovered session; refusals do not flash 
         try r.post((try R.control(line)).?);
         try t.expectError(error.EffectsUnknown, r.drainCommands());
     }
-    try t.expectError(error.EffectsUnknown, r.run("no"));
+    try t.expectError(error.EffectsUnknown, r.run(.human, "no"));
     try t.expectEqual(0, trace.events.items.len);
     try t.expectEqual(before.inode, (try tmp.dir.statFile(t.io, "meta.json", .{})).inode);
     r.link.previous = try t.allocator.dupe(u8, "old-prefix");

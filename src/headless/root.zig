@@ -53,6 +53,7 @@ const View = struct {
             },
             .answer => |answer| answer,
             .background_result => |result| try m.feedback.background(a, result),
+            .effects_unknown => |lost| try m.feedback.unknownBackground(a, lost.bg_id),
             .turn_incomplete => |turn| {
                 v.call.clearRetainingCapacity();
                 if (turn.text.len != 0) try v.line(a, turn.text);
@@ -105,14 +106,15 @@ const View = struct {
 fn parse(line: []const u8) !rt.Command {
     return try rt.control(line) orelse .{ .steer = line };
 }
-fn input(r: *rt) Io.Cancelable!void {
+fn input(r: *rt) error{TuiOnly}!void {
     var buf: [4096]u8 = undefined;
     var line: std.ArrayList(u8) = .empty;
     defer line.deinit(r.gpa);
     var overflow = false;
+    var refused = false;
     while (true) {
-        const n = Io.File.stdin().readStreaming(r.io, &.{&buf}) catch return;
-        if (n == 0) return;
+        const n = Io.File.stdin().readStreaming(r.io, &.{&buf}) catch break;
+        if (n == 0) break;
         for (buf[0..n]) |b| switch (b) {
             0x1b, 3, '\n' => {
                 defer {
@@ -124,7 +126,16 @@ fn input(r: *rt) Io.Cancelable!void {
                     continue;
                 }
                 const text = std.mem.trimEnd(u8, line.items, "\r");
-                if (!overflow and text.len != 0) r.post(parse(text) catch .invalid_control) catch |err| if (err != error.QueueFull) return;
+                if (overflow or text.len == 0) continue;
+                const command = parse(text) catch |err| switch (err) {
+                    error.TuiOnly => {
+                        // Reject the line, not the rest of stdin (notably a later /cancel).
+                        refused = true;
+                        continue;
+                    },
+                    else => .invalid_control,
+                };
+                r.post(command) catch |err| if (err != error.QueueFull) return;
             },
             else => {
                 if (line.items.len >= 65536) overflow = true;
@@ -132,6 +143,7 @@ fn input(r: *rt) Io.Cancelable!void {
             },
         };
     }
+    if (refused) return error.TuiOnly;
 }
 // The source is owned by this run. Neither handler borrows a descriptor or a Runtime.
 const Interrupt = switch (builtin.os.tag) {
@@ -264,11 +276,13 @@ fn drive(r: *rt, msg: []const u8, mask: *const posix.sigset_t, done: posix.fd_t)
     defer Io.Threaded.closeFd(done); // pollable completion, including errors
     const old = try Interrupt.changeMask(posix.SIG.UNBLOCK, mask);
     defer restoreMask(&old);
+    const control = try rt.control(msg);
     var reader = try r.io.concurrent(input, .{r});
-    defer reader.cancel(r.io) catch {};
-    const result = if (try rt.control(msg)) |cmd| r.post(cmd) else r.run(msg);
+    const result = if (control) |cmd| r.post(cmd) else r.run(.human, msg);
+    const read = reader.cancel(r.io);
     try r.drainCommands();
-    return result;
+    try result;
+    return read;
 }
 pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, prompt: ?[]const u8, json: bool, out: *Io.Writer) !void {
     var mask = posix.sigemptyset();
@@ -398,6 +412,9 @@ test "busy headless commands share one control input" {
     try std.testing.expect((try parse("/retry off")).retry.? == false);
     try std.testing.expect((try parse("/cancel")) == .cancel);
     try std.testing.expectEqualStrings("next", (try parse("next")).steer);
+    for ([_][]const u8{ "/context", "/theme moon", "/copy bash", "/pager id", "/logs", "/help", "/image file", "/rewind" }) |s|
+        try std.testing.expectError(error.TuiOnly, parse(s));
+    try std.testing.expectEqualStrings("/contextual", (try parse("/contextual")).steer);
 }
 
 test "compact plain output owns one bounded command and quotes every terminal fact" {

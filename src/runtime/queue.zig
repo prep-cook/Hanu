@@ -32,6 +32,8 @@ mutex: Io.Mutex = .init,
 ready: Io.Condition = .init,
 cancel_pending: bool = false,
 ready_mask: u4 = 0,
+completion_seq: u64 = 0,
+completed: [4]struct { ms: i64 = 0, seq: u64 = 0 } = @splat(.{}),
 expected: [4]?m.task.Token = @splat(null),
 fn urgent(e: Event) bool {
     return e.data == .command and switch (e.data.command) {
@@ -120,6 +122,14 @@ pub fn output(q: *Q, io: Io, a: std.mem.Allocator, key: Key, id: []const u8, par
     q.len += 1;
     q.ready.signal(io);
 }
+/// The empty observation is the admission point for the next guard.
+pub fn hasPendingWork(q: *Q, io: Io) bool {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    if (q.ready_mask != 0 or q.cancel_pending) return true;
+    for (q.items[0..q.len]) |e| if (e.data == .command) return true;
+    return false;
+}
 pub fn popCommand(q: *Q, io: Io) ?Event {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
@@ -167,8 +177,13 @@ pub fn complete(q: *Q, io: Io, t: m.task.Token) bool {
     defer q.mutex.unlock(io);
     const expected_token = q.expected[t.slot] orelse return false;
     if (!std.meta.eql(expected_token, t)) return false;
-    q.ready_mask |= @as(u4, 1) << @intCast(t.slot);
-    q.ready.signal(io);
+    const bit = @as(u4, 1) << @intCast(t.slot);
+    if (q.ready_mask & bit == 0) {
+        q.completion_seq += 1;
+        q.completed[t.slot] = .{ .ms = Io.Clock.awake.now(io).toMilliseconds(), .seq = q.completion_seq };
+        q.ready_mask |= bit;
+        q.ready.signal(io);
+    }
     return true;
 }
 pub fn readyMask(q: *Q, io: Io) u4 {
@@ -176,12 +191,18 @@ pub fn readyMask(q: *Q, io: Io) u4 {
     defer q.mutex.unlock(io);
     return q.ready_mask;
 }
-pub fn collect(q: *Q, io: Io) [4]?m.task.Token {
+pub fn watermark(q: *Q, io: Io) u64 {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
-    var out: [4]?m.task.Token = @splat(null);
+    return q.completion_seq;
+}
+pub const Completion = struct { token: m.task.Token, ms: i64, seq: u64 };
+pub fn collect(q: *Q, io: Io) [4]?Completion {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    var out: [4]?Completion = @splat(null);
     for (&q.expected, 0..) |*item, i| if (q.ready_mask & (@as(u4, 1) << @intCast(i)) != 0) {
-        out[i] = item.*;
+        out[i] = .{ .token = item.*.?, .ms = q.completed[i].ms, .seq = q.completed[i].seq };
         item.* = null;
     };
     q.ready_mask = 0;

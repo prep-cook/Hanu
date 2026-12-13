@@ -23,21 +23,21 @@ pub fn main(init: std.process.Init) !void {
         var r = try R.init(init.gpa, init.io, dir, init.environ_map, cwd, opts, false, .{ .ptr = &obs, .receive = Obs.receive });
         defer r.deinit();
         if (std.mem.eql(u8, args[1], "rewind")) {
-            try r.run("ONE");
+            try r.run(.human, "ONE");
             const head = r.session.meta.head;
-            try r.run("TWO");
+            try r.run(.human, "TWO");
             try r.post(.{ .steer = "discarded steering" });
             try r.post(.{ .rewind = head });
             obs.fail_cwd = true;
             try std.testing.expectError(error.ObserverRejected, r.drainCommands());
-            try r.run("THREE"); // do not mask a reset regression by recreating the runtime
+            try r.run(.human, "THREE"); // do not mask a reset regression by recreating the runtime
             try std.testing.expectEqual(@as(u64, 2), r.budget.usage.turn);
             return;
         }
-        try std.testing.expectError(error.ObserverRejected, r.run("BATCH"));
+        try std.testing.expectError(error.ObserverRejected, r.run(.human, "BATCH"));
         try std.testing.expect(r.session.usable and !r.session.active and r.session.meta.intents.len == 0);
     }
     var resumed = try R.init(init.gpa, init.io, dir, init.environ_map, cwd, opts, true, .{});
     defer resumed.deinit();
-    try resumed.run("NEXT");
+    try resumed.run(.human, "NEXT");
 }

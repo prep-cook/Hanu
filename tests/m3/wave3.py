@@ -1,7 +1,8 @@
 """Interactive Advisor: wire-level automatic arbitration, durable brakes and real detached Agent."""
-import base64, hashlib, json, os, pathlib, shlex, sys, time
+import base64, hashlib, json, os, pathlib, shlex, subprocess, sys, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, Terminal, answer, complete, locate, outputs, project, setup, tool, users, wait
+from fixture import Lab, Terminal, answer, complete, exe, locate, outputs, project, setup, tool, users, wait
+from wave2 import wait_ready
 
 
 def meta(sd):
@@ -43,7 +44,26 @@ def paused(term, at, why, *, blocked):
     term.until(at, [why.split(' · ')[0].encode()])
 
 
+def headless_refusals(lab, sd):
+    before = (sd / 'meta.json').read_bytes()
+    count = len(lab.wires)
+    for command in ['/context', '/theme', '/copy bash', '/pager', '/logs', '/help', '/image file', '/rewind']:
+        p = subprocess.run([exe, '--resume', sd.name, '-p', command], cwd=project,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        assert len(lab.wires) == count, f'{command} reached the model'
+        assert p.returncode == 1 and b'TuiOnly' in p.stderr and not p.stdout, p
+        assert (sd / 'meta.json').read_bytes() == before
+    sessions = pathlib.Path('/tmp/data/hanu/sessions')
+    dirs = set(sessions.glob('*/*'))
+    env = {k: v for k, v in os.environ.items() if k != 'HANU_API_KEY'}
+    p = subprocess.run([exe, 'advisor', '-p', '/context'], cwd=project, env=env,
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+    assert p.returncode == 1 and b'TuiOnly' in p.stderr and not p.stdout, p
+    assert set(sessions.glob('*/*')) == dirs and len(lab.wires) == count
+
+
 def resume(lab, sd, used, tripped):
+    headless_refusals(lab, sd)
     count = len(lab.wires)
     with Terminal(lab.name + '-resume', ['--resume', sd.name]) as term:
         local(term, '/bg ls', b'0/4')
@@ -67,7 +87,7 @@ def restart(name):
 def hard_cap():
     def watch(n):
         return (f"hanu task watch -- 'sleep 2.1; touch started-{n}; "
-                f"until test -e go-{n}; do sleep .01; done; echo job-{n}; touch ended-{n}'")
+                f"until test -e go-{n}; do sleep .01; done; echo job-{n}'")
 
     def release(n):
         wait((project / f'started-{n}').exists, f'long job {n}')
@@ -79,9 +99,7 @@ def hard_cap():
         elif 3 <= i <= 5:
             # Free one slot at a time. The next job finishes inside this request;
             # the tool follow-up must consume it, not trigger a second wake.
-            release(i - 1)
-            wait((project / f'ended-{i-1}').exists, 'job finishing during model request')
-            time.sleep(.2)  # allow reap while the foreground Guard remains open
+            wait((project / f'allow-{i}').exists, 'owner saw ready during request', 20)
             item = tool(f'add-{i}', watch(i + 2))
         elif i == 9:
             item = restart('cap')
@@ -94,7 +112,14 @@ def hard_cap():
             term.submit('chain')
             sd = locate(lab.wires[0][1]['prompt_cache_key'])
             assert len(meta(sd)['pending_bg']) == 4 and meta(sd)['auto_used'] == 0
+            starts = meta(sd)['pending_bg']
             release(1)
+            for i in range(3, 6):
+                until(term, lambda: len(lab.wires) == i, f'active request {i}')
+                release(i - 1)
+                wait_ready(term, [starts[i-2]['id']])
+                assert len(lab.wires) == i and meta(sd)['auto_used'] == i - 2
+                (project / f'allow-{i}').touch()
             until(term, lambda: meta(sd)['turn_count'] == 6 and meta(sd)['status'] == 'done', 'four automatic requests')
             assert len(meta(sd)['pending_bg']) == 3 and meta(sd)['auto_used'] == 4
             local(term, '/theme', b'theme:')
@@ -166,33 +191,35 @@ def tool_chain():
 
 
 def rapid():
+    # Register one fast task per wake. Release it at the immediately following
+    # request, never after waiting for other tasks, PTY frames or model answers.
     def reply(body, i, conn):
-        if i == 1:
-            jobs = [f"hanu task watch -- 'until test -e rapid-{n}; do sleep .01; done; {cmd}'"
-                    for n, cmd in enumerate(['true', 'exit 1', 'true'])]
-            item = tool('fast', '\n'.join(jobs))
+        if i in (1, 3, 5):
+            cmd = 'exit 1' if i == 3 else 'true'
+            item = tool(f'fast-{i}', f"hanu task watch -- 'until test -e rapid-{i}; do sleep .01; done; {cmd}'")
+        elif i in (2, 4, 6):
+            assert outputs(body)[-1]['call_id'] == f'fast-{i-1}'
+            (project / f'rapid-{i-1}').touch()
+            item = answer('fast result')
         else:
-            item = restart('rapid') if i == 5 else answer('fast result')
+            item = restart('rapid') if i == 7 else answer('done')
         return [complete(str(i), item)], False
 
     with Lab('rapid', reply) as lab:
         with Terminal('rapid', ['advisor']) as term:
-            term.submit('quick')
+            at = term.submit('quick', end='working')
+            until(term, lambda: lab.wires, 'quick request')
             sd = locate(lab.wires[0][1]['prompt_cache_key'])
-            for n in range(3):
-                at = len(term.raw)
-                (project / f'rapid-{n}').touch()
-                if n < 2:
-                    term.until(at, [term.osc('done')])
-                    replay(lab.wires[-1][1], ['quick'], n + 1)
-                    assert not meta(sd)['auto_tripped']
             paused(term, at, 'rapid exits · /bg · send a message', blocked=True)
             quiet(term)
-            assert len(lab.wires) == 4 and meta(sd)['auto_used'] == 2 and meta(sd)['auto_tripped']
+            # Two wakes and their two tool follow-ups; no third wake.
+            assert len(lab.wires) == 6 and meta(sd)['auto_used'] == 4 and meta(sd)['auto_tripped']
+            for n in (1, 2):
+                replay(lab.wires[2*n][1], ['quick'], n)
             assert not meta(sd)['pending_bg']
             results = [n['kind']['background_result'] for n in lab.cli('log', sd.name) if 'background_result' in n['kind']]
             assert [r['exit_code'] for r in results] == [0, 1, 0] and max(r['duration_ms'] for r in results) <= 2000
-        resume(lab, sd, 2, True)
+        resume(lab, sd, 4, True)
     print('PASS live rapid exits latch before third wake, persist across resume, reset only on human publication', flush=True)
 
 

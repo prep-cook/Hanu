@@ -68,7 +68,9 @@ pub const Slot = struct {
     shell: m.ShellSnapshot = undefined,
     token: task.Token = undefined,
     start_ms: i64 = 0,
+    // Only the owner writes these, retaining the original stamp on publication failure.
     completed_ms: i64 = 0,
+    completion_seq: u64 = 0,
     stop: exec.Cancellation = .init(false),
     future: ?Io.Future(void) = null,
     result: ?m.BackgroundResult = null,
@@ -114,7 +116,6 @@ pub const Slot = struct {
         };
     }
     fn notify(s: *Slot, w: Worker) void {
-        s.completed_ms = Io.Clock.awake.now(s.io).toMilliseconds();
         if (w.queue.complete(s.io, s.token)) {
             if (w.wake.notifyIdle) |f| f(w.wake.ptr.?);
         }

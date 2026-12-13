@@ -607,6 +607,14 @@ pub fn emitStatus(s: *View) !void {
 pub fn update(s: *View, e: rt.Report) !void {
     switch (e) {
         .inspect, .reconciled, .effects_resolved => {}, // owner-synchronous actions handled by App
+        .effects_unknown => |lost| {
+            s.unknown_effects = lost.intents;
+            s.unknown_bg += 1;
+            s.bg_count -|= 1;
+            const text = try m.feedback.unknownBackground(s.a, lost.bg_id);
+            defer s.a.free(text);
+            _ = try s.block(.effects, text, false);
+        },
         .bg_count => |n| s.bg_count = n,
         .bg_list => |text| {
             _ = try s.block(.background, text, false);
@@ -794,14 +802,10 @@ pub fn restore(s: *View, r: *rt) !void {
     const intents = try r.session.pendingIntents(a);
     s.unknown_effects = intents.len;
     if (!r.session.unknown()) if (r.pauseReason()) |why| try s.note(why);
-    for (r.session.meta.pending_bg) |p| {
-        if (r.session.local[p.slot] != null) {
-            s.bg_count += 1;
-            continue;
-        }
-        s.unknown_bg += 1;
-        _ = try s.block(.effects, try m.feedback.unknownBackground(a, p.id), false);
-    }
+    s.bg_count = r.session.meta.pending_bg.len;
+    for (r.session.meta.pending_bg) |p| if (r.session.local[p.slot] == null) {
+        try s.update(.{ .effects_unknown = .{ .intents = intents.len, .bg_id = p.id } });
+    };
     if (intents.len != 0) {
         const i = try s.block(.effects, try m.feedback.pendingEffects(a, intents), false);
         if (r.session.meta.unpublished.len != 0) try s.blocks.items[i].doc.append(s.a, "\nUnpublished journal batches were not adopted as head.");
@@ -3222,4 +3226,44 @@ test "transparent margins bound the transcript, track and edge drag" {
         try expectBlank(w, 0);
         try expectBlank(w, 20);
     }
+}
+
+test "lost live background receipt replaces working OSC and survives transient feedback until ack" {
+    const t = std.testing;
+    const Observer = struct {
+        fn receive(ptr: *anyopaque, e: rt.Report) !void {
+            const ui: *View = @ptrCast(@alignCast(ptr));
+            try ui.update(e);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low", .ready = true };
+    defer ui.deinit();
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{ .interactive = true, .identity = .{ .role = .advisor }, .link = .{ .url = "http://fixture.invalid", .key = "" }, .session_id = "test", .model = "m" }, false, .{ .ptr = &ui, .receive = Observer.receive });
+    defer r.deinit();
+    try rt.testWatches(&r, &.{"true"});
+    try ui.restore(&r);
+    try t.expectEqual(1, ui.bg_count);
+    try ui.update(.{ .status = .{ .working = .{} } });
+    r.slots[0].awaitWorker();
+    r.slots[0].result = null;
+    try t.expectError(error.EffectsUnknown, r.drainBackground());
+    try t.expect(ui.unknown_bg == 1 and ui.bg_count == 0 and ui.status == .@"error");
+    try t.expect(mem.find(u8, ui.state_record.items, "state=error") != null and mem.endsWith(u8, ui.pending.items, ui.state_record.items));
+    const receipt = ui.blocks.items[ui.blocks.items.len - 1];
+    try t.expect(receipt.kind == .effects and mem.find(u8, receipt.doc.text.items, r.session.meta.pending_bg[0].id) != null);
+    try ui.note("theme: moon");
+    const w = try testWindow(a, 90, 8);
+    try ui.statusLine(a, w, 3, ui.began);
+    try t.expect(mem.find(u8, try rowText(a, w, 3), "effects unknown (0 + bg 1) · /ack-effects") != null);
+    try r.post(.ack_effects);
+    try r.drainCommands();
+    try ui.restore(&r);
+    try t.expect(ui.unknown_bg == 0 and ui.status == .idle);
 }

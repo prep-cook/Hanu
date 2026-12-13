@@ -1,5 +1,5 @@
 """Wave 2: real task subprocesses, Bash groups, idle PTY and Responses replay."""
-import hashlib, json, os, pathlib, subprocess, sys, time
+import hashlib, json, os, pathlib, subprocess, sys, termios, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, exe, locate, outputs, project, setup, tool, users, wait
 
@@ -20,6 +20,27 @@ def settle(term):
         term.pump(.02)
 
 
+def wait_ready(term, ids):
+    # The foreground Guard holds these slots until the peer is released. Only
+    # the owner can attest to ready (after reap, archive sync and notification).
+    start = len(term.raw)
+    needles = [(task + ' ready').encode() for task in ids]
+
+    def ready():
+        term.submit('/bg ls', end=None)
+        # Repaint the whole table, not just the cells changed since the last ls.
+        rows, cols = termios.tcgetwinsize(term.fd)
+        termios.tcsetwinsize(term.fd, (rows, 111 if cols == 110 else 110))
+        deadline = time.monotonic() + .1
+        while time.monotonic() < deadline:
+            term.pump(.02)
+            if all(term.raw.find(needle, start) >= 0 for needle in needles):
+                return True
+        return False
+
+    wait(ready, f'mailbox ready: {ids}', 12)
+
+
 def replay():
     (project / 'sub').mkdir()
     os.environ['ARTIFICIAL_ANALYSIS_API_KEY'] = 'private-sentinel'
@@ -33,7 +54,6 @@ cd ..
 sleep 2.1  # Test coalescing, not the rapid-exit breaker.
 while [[ ! -f finish ]]; do sleep .03; done
 printf OUTPUT_SENTINEL-$1
-: > finished-$1
 ''')
     register = tool('register', '''export TEST_EXPORT=inside
 for i in 1 2 3 4; do hanu task watch -- "bash work $i" & done
@@ -79,8 +99,7 @@ hanu task watch -- 'touch BAD' > staged-id'''),
         send(term, '/bg ls', b'archive pending')
         at = len(term.raw)
         (project / 'finish').touch()
-        wait(lambda: len(list(project.glob('finished-*'))) == 4, 'all commands finishing')
-        settle(term)
+        wait_ready(term, [p['id'] for p in starts])
         assert len(lab.wires) == 2 and len(meta(sd)['pending_bg']) == 4
         (project / 'reply').touch()
         wait(lambda: term.pump(.02) or meta(sd)['turn_count'] == 3, 'one automatic model request')
@@ -251,9 +270,10 @@ def recovery():
     print('PASS staging/published hard crash, dual EffectsUnknown, no launch or rerun on recovery and ack', flush=True)
 
 
-setup()
-replay()
-entry_snapshots()
-controls()
-recovery()
-unavailable()
+if __name__ == '__main__':
+    setup()
+    replay()
+    entry_snapshots()
+    controls()
+    recovery()
+    unavailable()

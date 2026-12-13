@@ -508,11 +508,8 @@ fn removeDraft(s: *Session, e: m.Epoch) void {
     var b: [48]u8 = undefined;
     s.working.deleteFile(s.io, draft(&b, e)) catch {};
 }
-pub fn begin(s: *Session, arena: A) !Guard {
-    return s.beginRequest(arena, .human);
-}
 /// One durable debit per logical request. Transport attempts share this guard.
-pub fn beginRequest(s: *Session, arena: A, origin: Origin) !Guard {
+pub fn begin(s: *Session, arena: A, origin: Origin) !Guard {
     if (!s.usable) return error.ReopenRequired;
     if (s.unknown() or s.meta.intents.len != 0) return error.EffectsUnknown;
     var next = s.meta;
@@ -643,7 +640,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     var human = false;
     var complete = false;
     for (turn, 0..) |k, i| switch (k) {
-        .user_message => |msg| human = human or mem.trim(u8, msg.text, &std.ascii.whitespace).len != 0,
+        .user_message => |msg| human = human or !m.isBlank(msg.text),
         .model_turn => |v| complete = v.status == .completed,
         .context_edit, .session_init, .background_result => return error.InvalidBatch,
         .tool_exec => |tool| {

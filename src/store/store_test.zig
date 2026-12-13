@@ -35,9 +35,9 @@ test "valid edit before new nodes, stable branch head, torn tail repaired after 
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
         defer s.close();
         try t.expectError(error.WouldBlock, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{}));
-        const stale = try s.begin(a);
+        const stale = try s.begin(a, .human);
         const old = try s.draftPath(a, stale);
-        const g = try s.begin(a);
+        const g = try s.begin(a, .human);
         try t.expectError(error.StaleTurn, s.commit(stale, &turn, 0));
         try tmp.dir.writeFile(t.io, .{ .sub_path = old, .data = "late garbage" });
         // Simulate an editor replacing the visible file, not just writing through a symlink.
@@ -75,14 +75,14 @@ test "invalid, oversized and unauthorized drafts never replace the closed baseli
     defer s.close();
     const h = try s.putBlob("not authorized by any ancestor");
     for ([_][]const u8{ "{broken", try a.print("{{\"kind\":\"assistant\",\"opaque_ref\":\"{s}\"}}", .{h.hex()}) }) |bad| {
-        const g = try s.begin(a);
+        const g = try s.begin(a, .human);
         try tmp.dir.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = bad });
         const result = try s.commit(g, &turn, 0);
         try t.expect(result.diagnostic != null);
         try t.expectEqualStrings(bad, try s.working.readFileAlloc(t.io, "context.jsonl.rejected", a, .unlimited));
         try m.context.validateWorkingContext(a, (try s.snapshot(a)).bytes, &.{});
     }
-    const g = try s.begin(a);
+    const g = try s.begin(a, .human);
     const f = try tmp.dir.openFile(t.io, try s.draftPath(a, g), .{ .mode = .write_only });
     defer f.close(t.io);
     try f.setLength(t.io, m.context.max_bytes + 1);
@@ -90,7 +90,7 @@ test "invalid, oversized and unauthorized drafts never replace the closed baseli
     const large = (try s.commit(g, &turn, 0)).diagnostic.?;
     try t.expectEqualStrings("ContextTooLarge (draft)", m.feedback.rejection(&buf, large));
     try t.expectEqual(m.context.max_bytes, (try s.working.statFile(t.io, "context.jsonl.rejected", .{})).size);
-    const broken = try s.begin(a);
+    const broken = try s.begin(a, .human);
     try s.working.deleteFile(t.io, "context.jsonl");
     try s.working.symLink(t.io, "invalid", "context.jsonl", .{});
     const link = (try s.commit(broken, &turn, 0)).diagnostic.?;
@@ -139,7 +139,7 @@ test "commit returns the published head and receipt when the draft is a director
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
         defer s.close();
-        const g = try s.begin(a);
+        const g = try s.begin(a, .human);
         const path = try blockDraft(&s, a, g);
         const result = try commitJoined(&s, g);
         head = result.head;
@@ -166,8 +166,8 @@ test "baseline overflow still settles intents and returns ContextTooLarge when t
     defer s.close();
     const payload = try a.alloc(u8, m.context.max_bytes - 80);
     @memset(payload, 'x');
-    _ = try s.commit(try s.begin(a), &.{.{ .model_turn = .{ .assistant_text = payload } }}, 0);
-    const g = try s.begin(a);
+    _ = try s.commit(try s.begin(a, .human), &.{.{ .model_turn = .{ .assistant_text = payload } }}, 0);
+    const g = try s.begin(a, .human);
     const path = try blockDraft(&s, a, g);
     const size = try s.journal.length(t.io);
     try t.expectError(error.ContextTooLarge, commitJoined(&s, g));
@@ -184,9 +184,9 @@ test "selectHead publishes the joined switch and target budget when the draft is
     const a = ar.allocator();
     var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
     defer s.close();
-    const target = try s.commit(try s.begin(a), &turn, 1);
-    _ = try s.commit(try s.begin(a), &turn, 2);
-    const g = try s.begin(a);
+    const target = try s.commit(try s.begin(a, .human), &turn, 1);
+    _ = try s.commit(try s.begin(a, .human), &turn, 2);
+    const g = try s.begin(a, .human);
     try s.markIntent(g, .{ .call_id = "joined" });
     const path = try blockDraft(&s, a, g);
     const budget = try s.selectHead("alt", target.head, .{ .guard = g, .results = &.{.{ .call_id = "joined", .cancelled = true }} });
@@ -204,9 +204,9 @@ test "begin links a usable new generation when the previous draft is a directory
     const a = ar.allocator();
     var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
     defer s.close();
-    const old = try s.begin(a);
+    const old = try s.begin(a, .human);
     const path = try blockDraft(&s, a, old);
-    const g = try s.begin(a);
+    const g = try s.begin(a, .human);
     try t.expect(s.usable and s.active);
     try t.expectEqual(@backingInt(old.epoch) + 1, @backingInt(g.epoch));
     try t.expectEqualStrings(try s.draftPath(a, g), try s.working.realPathFileAlloc(t.io, "context.jsonl", a));
@@ -224,8 +224,8 @@ test "first recover restores the projection when the crashed generation's draft 
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
         defer s.close();
-        _ = try s.commit(try s.begin(a), &turn, 1);
-        g = try s.begin(a);
+        _ = try s.commit(try s.begin(a, .human), &turn, 1);
+        g = try s.begin(a, .human);
         path = try blockDraft(&s, a, g);
     }
     var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
@@ -243,7 +243,7 @@ test "a directory at context.jsonl.rejected cannot strand a joined intent" {
     const a = ar.allocator();
     var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
     defer s.close();
-    const g = try s.begin(a);
+    const g = try s.begin(a, .human);
     try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = "{}" });
     try s.working.createDir(t.io, "context.jsonl.rejected", .default_dir);
     const result = try commitJoined(&s, g);
@@ -252,7 +252,7 @@ test "a directory at context.jsonl.rejected cannot strand a joined intent" {
     try t.expect(result.head != g.pre_head and result.edit == null);
     try expectSettled(&s, a, result.head);
     try expectDirectory(&s, "context.jsonl.rejected");
-    _ = try s.begin(a);
+    _ = try s.begin(a, .human);
 }
 
 test "a directory at authoritative context.jsonl still fails commit and poisons a published point" {
@@ -263,7 +263,7 @@ test "a directory at authoritative context.jsonl still fails commit and poisons 
     const a = ar.allocator();
     var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
     defer s.close();
-    const g = try s.begin(a);
+    const g = try s.begin(a, .human);
     try s.working.deleteFile(t.io, "context.jsonl");
     try s.working.createDir(t.io, "context.jsonl", .default_dir);
     try t.expectError(error.IsDir, s.commit(g, &turn, 1));
@@ -271,7 +271,7 @@ test "a directory at authoritative context.jsonl still fails commit and poisons 
     try t.expectError(error.IsDir, s.selectHead("alt", .root, null));
     try t.expectEqualStrings("alt", s.meta.branch);
     try t.expect(!s.usable);
-    try t.expectError(error.ReopenRequired, s.begin(a));
+    try t.expectError(error.ReopenRequired, s.begin(a, .human));
     try expectDirectory(&s, "context.jsonl");
 }
 
@@ -284,7 +284,7 @@ test "unpublished complete batch is not the head; pending intent means effects u
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
         defer s.close();
-        const g = try s.begin(a);
+        const g = try s.begin(a, .human);
         try s.markIntent(g, .{ .call_id = "x" });
         try t.expectError(error.EffectsUnknown, s.markIntent(g, .{ .call_id = "x" }));
         const prior = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
@@ -296,7 +296,7 @@ test "unpublished complete batch is not the head; pending intent means effects u
     defer s.close();
     try t.expectEqual(m.NodeId.root, s.meta.head);
     try t.expectEqualStrings("x", s.meta.intents[0]);
-    try t.expectError(error.EffectsUnknown, s.begin(a));
+    try t.expectError(error.EffectsUnknown, s.begin(a, .human));
 }
 test "complete corruption, invalid parents, missing or altered blobs fail closed" {
     var tmp = t.tmpDir(.{});
@@ -309,7 +309,7 @@ test "complete corruption, invalid parents, missing or altered blobs fail closed
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
         defer s.close();
         h = try s.putBlob("private");
-        const g = try s.begin(a);
+        const g = try s.begin(a, .human);
         _ = try s.commit(g, &.{.{ .model_turn = .{ .opaque_blobs = &.{h} } }}, 0);
     }
     const journal = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
@@ -340,7 +340,7 @@ test "a closed draft cannot steal the call ID of the about-to-be-published batch
     const a = ar.allocator();
     var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
     defer s.close();
-    const g = try s.begin(a);
+    const g = try s.begin(a, .human);
     try s.markIntent(g, .{ .call_id = "live" });
     const collision = "{\"kind\":\"assistant\",\"tool_calls\":[{\"call_id\":\"live\",\"args\":{\"command\":\"true\"}}]}\n{\"kind\":\"tool_output\",\"call_id\":\"live\",\"output\":\"stale\"}\n";
     try tmp.dir.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = collision });
@@ -368,8 +368,8 @@ test "diagnosis_survives_commit: last_not_total and only the batch tail reports 
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
         defer s.close();
-        _ = try s.commit(try s.begin(a), &.{.{ .model_turn = .{ .assistant_text = "kept", .usage = .{ .input = 100, .cached = 90 } } }}, 0);
-        const g = try s.begin(a);
+        _ = try s.commit(try s.begin(a, .human), &.{.{ .model_turn = .{ .assistant_text = "kept", .usage = .{ .input = 100, .cached = 90 } } }}, 0);
+        const g = try s.begin(a, .human);
         try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = draft });
         for (calls) |call| try s.markIntent(g, .{ .call_id = call.call_id });
         pass = try s.commit(g, &.{
@@ -403,7 +403,7 @@ test "telemetry travels with the published head and rebuilds old-format meta on 
         var s = try S.create(t.allocator, t.io, d.dir, init(), .agent);
         defer s.close();
         try s.setStatus(.working);
-        const g = try s.begin(a);
+        const g = try s.begin(a, .human);
         _ = try s.commit(g, &.{.{ .model_turn = .{ .assistant_text = "ok", .usage = .{ .input = 5, .cached = 2, .output = 3 } } }}, 0);
         try t.expectEqualStrings("/", s.meta.cwd);
         try t.expectEqual(@as(u64, 1), s.meta.turn_count);
@@ -429,7 +429,7 @@ test "selecting a head settles exactly the joined generation, never a recovered 
     defer d.cleanup();
     var s = try S.create(t.allocator, t.io, d.dir, init(), .agent);
     defer s.close();
-    const g = try s.begin(a);
+    const g = try s.begin(a, .human);
     try s.markIntent(g, .{ .call_id = "joined" });
     const bad = [_]m.ToolExec{.{ .call_id = "other" }};
     try t.expectError(error.MissingResult, s.selectHead("alt", .root, .{ .guard = g, .results = &bad }));
@@ -466,7 +466,7 @@ fn lineage(_: void, smith: *t.Smith) !void {
                 count += 1;
                 parents[count] = refs[branch].?;
                 const name = try a.print("node:{d}", .{count});
-                _ = try store.commit(try store.begin(a), &.{.{ .model_turn = .{ .assistant_text = name, .usage = .{ .output = 1 } } }}, 0);
+                _ = try store.commit(try store.begin(a, .human), &.{.{ .model_turn = .{ .assistant_text = name, .usage = .{ .output = 1 } } }}, 0);
                 refs[branch] = count;
             },
             1, 2 => {
@@ -517,9 +517,9 @@ test "the picker can revisit detached published ends but never adopt a synced un
     {
         var s = try S.create(t.allocator, t.io, d.dir, init(), .agent);
         defer s.close();
-        kept = (try s.commit(try s.begin(a), &turn, 0)).head;
+        kept = (try s.commit(try s.begin(a, .human), &turn, 0)).head;
         _ = try s.selectHead("main", .root, null);
-        const g = try s.begin(a);
+        const g = try s.begin(a, .human);
         const published = try d.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
         hidden = (try s.commit(g, &turn, 1)).head;
         try fs.atomic(t.io, s.dir, "meta.json", published);
@@ -530,7 +530,7 @@ test "the picker can revisit detached published ends but never adopt a synced un
         try t.expect(s.boundary(kept) and !s.boundary(hidden));
         try t.expectError(error.InvalidBranch, s.selectHead("bad", hidden, null));
         _ = try s.selectHead("detached", kept, null);
-        _ = try s.commit(try s.begin(a), &turn, 2);
+        _ = try s.commit(try s.begin(a, .human), &turn, 2);
         try t.expect(!s.boundary(hidden));
     }
 }
@@ -549,7 +549,7 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
         defer s.close();
-        const g = try s.begin(a);
+        const g = try s.begin(a, .human);
         const draft = try a.print("{{\"kind\":\"note\",\"text\":\"{s}\"}}\n", .{payload});
         try m.context.validateWorkingContext(a, draft, &.{});
         try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = draft });
@@ -567,8 +567,8 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
         // Leave room for the assistant and one sealed receipt, not its rejection line.
         const soft = " soft=4(200%)";
         _ = try s.selectHead("tight", .root, null);
-        _ = try s.commit(try s.begin(a), &.{.{ .model_turn = .{ .assistant_text = payload[0 .. m.context.max_bytes - 340 - soft.len] } }}, 2);
-        var tight = try s.begin(a);
+        _ = try s.commit(try s.begin(a, .human), &.{.{ .model_turn = .{ .assistant_text = payload[0 .. m.context.max_bytes - 340 - soft.len] } }}, 2);
+        var tight = try s.begin(a, .human);
         tight.soft_budget = 4;
         try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, tight), .data = note ++ "{}" });
         try s.markIntent(tight, .{ .call_id = call.call_id });
@@ -584,8 +584,8 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
         try t.expect(std.mem.endsWith(u8, sealed, "result=exit:0]"));
         try t.expect(plain.budget.file.bytes + why.len > m.context.max_bytes);
         _ = try s.selectHead("big", .root, null);
-        head = (try s.commit(try s.begin(a), &.{.{ .model_turn = .{ .assistant_text = payload } }}, 2)).head;
-        const before = try s.begin(a);
+        head = (try s.commit(try s.begin(a, .human), &.{.{ .model_turn = .{ .assistant_text = payload } }}, 2)).head;
+        const before = try s.begin(a, .human);
         const len = s.nodes.items.len;
         const ends = s.ends.items.len;
         const journal = try s.journal.length(t.io);
@@ -599,9 +599,9 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
     }
     var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
     defer s.close();
-    try t.expectEqual(head, (try s.begin(a)).pre_head);
+    try t.expectEqual(head, (try s.begin(a, .human)).pre_head);
     _ = try s.selectHead("main", .root, null);
-    _ = try s.commit(try s.begin(a), &turn, 4);
+    _ = try s.commit(try s.begin(a, .human), &turn, 4);
 }
 
 test "crash before any joined receipt does not settle a durable intent" {
@@ -613,11 +613,11 @@ test "crash before any joined receipt does not settle a durable intent" {
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
         defer s.close();
-        try s.markIntent(try s.begin(a), .{ .call_id = "unjoined" });
+        try s.markIntent(try s.begin(a, .human), .{ .call_id = "unjoined" });
     }
     var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
     defer s.close();
-    try t.expectError(error.EffectsUnknown, s.begin(a));
+    try t.expectError(error.EffectsUnknown, s.begin(a, .human));
     try t.expectEqualStrings("unjoined", s.meta.intents[0]);
 }
 
@@ -633,7 +633,7 @@ test "durable intent details bound both fields at UTF-8 boundaries" {
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
         defer s.close();
-        const g = try s.begin(a);
+        const g = try s.begin(a, .human);
         try s.markIntent(g, .{ .call_id = "cut", .command = std.mem.asBytes(&chars), .cwd = try a.print("/{s}", .{exact}) });
         try s.markIntent(g, .{ .call_id = "keep", .command = exact, .cwd = "/" });
     }
@@ -674,7 +674,7 @@ test "recover rejects orphan and duplicate details but accepts old ID-only metad
     try t.expectEqual(1, pending.len);
     try t.expectEqualStrings("legacy", pending[0].call_id);
     try t.expectEqualStrings("", pending[0].cwd);
-    try t.expectError(error.EffectsUnknown, resumed.begin(a));
+    try t.expectError(error.EffectsUnknown, resumed.begin(a, .human));
 }
 
 test "acknowledge effects refuses live work and only advances idle metadata" {
@@ -686,9 +686,9 @@ test "acknowledge effects refuses live work and only advances idle metadata" {
     const head = blk: {
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
         defer s.close();
-        const head = (try s.commit(try s.begin(a), &turn, 0)).head;
+        const head = (try s.commit(try s.begin(a, .human), &turn, 0)).head;
         _ = try s.selectHead("kept", head, null);
-        const g = try s.begin(a);
+        const g = try s.begin(a, .human);
         try s.markIntent(g, .{ .call_id = "busy", .command = "touch never", .cwd = "/" });
         try t.expectError(error.TurnActive, s.acknowledgeEffects());
         try t.expectEqual(g.epoch, s.meta.epoch);
@@ -701,7 +701,7 @@ test "acknowledge effects refuses live work and only advances idle metadata" {
     const journal = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
     const working = try s.working.statFile(t.io, "context.jsonl", .{});
     try t.expectError(error.EffectsUnknown, s.selectHead("other", .root, null));
-    try t.expectError(error.EffectsUnknown, s.begin(a));
+    try t.expectError(error.EffectsUnknown, s.begin(a, .human));
     try t.expectEqual(1, try s.acknowledgeEffects());
     try t.expectEqual(@backingInt(epoch) + 1, @backingInt(s.meta.epoch));
     try t.expectEqual(head, s.meta.head);
@@ -714,7 +714,7 @@ test "acknowledge effects refuses live work and only advances idle metadata" {
     const resolved = try tmp.dir.statFile(t.io, "meta.json", .{});
     try t.expectEqual(0, try s.acknowledgeEffects());
     try t.expectEqual(resolved.inode, (try tmp.dir.statFile(t.io, "meta.json", .{})).inode);
-    _ = try s.begin(a);
+    _ = try s.begin(a, .human);
 }
 
 test "frozen legacy journal checksum and receipt survive recovery without treating output as input" {
@@ -775,7 +775,7 @@ test "only new receipts use the committing batch's soft budget" {
     }) |soft, id, expected| {
         var s = if (previous.len == 0) try S.create(t.allocator, t.io, tmp.dir, init(), .agent) else try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
         defer s.close();
-        var g = try s.begin(a);
+        var g = try s.begin(a, .human);
         g.soft_budget = soft;
         try t.expectEqualStrings(previous, g.snapshot.bytes);
         try s.markIntent(g, .{ .call_id = id });
@@ -810,7 +810,7 @@ test "closed user and tool edits are accepted, reported against their own parent
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
         defer s.close();
-        const g = try s.begin(a);
+        const g = try s.begin(a, .human);
         try s.markIntent(g, .{ .call_id = "x" });
         const base = try s.commit(g, &.{
             turn[0],
@@ -833,7 +833,7 @@ test "closed user and tool edits are accepted, reported against their own parent
             .{ .draft = try std.mem.concat(a, u8, &.{ reflow, preserved }) },
         }) |case| {
             _ = try s.selectHead("main", base.head, null);
-            const guard = try s.begin(a);
+            const guard = try s.begin(a, .human);
             try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, guard), .data = case.draft });
             const index = s.tree().nodes.len;
             const result = try s.commit(guard, &turn, 2);
@@ -888,26 +888,26 @@ test "incomplete turns roll back pending users and do not refresh a pre-edit mea
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
         defer s.close();
-        const g = try s.begin(a);
+        const g = try s.begin(a, .human);
         try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = note });
         const zero = (try s.commit(g, &partial, 1)).budget;
         try t.expect(zero.last_stale and zero.usage.turn == 0 and zero.last_in == null);
         try t.expectEqual(0, zero.lineage_users);
-        stale = (try s.commit(try s.begin(a), &complete, 2)).budget;
+        stale = (try s.commit(try s.begin(a, .human), &complete, 2)).budget;
         try t.expect(stale.last_stale and stale.last_in == 3 and stale.last_cached == 1 and stale.last_out == 2);
         try t.expectEqual(1, stale.lineage_users);
         try t.expectEqual(1, stale.file.users);
-        try t.expectEqualDeep(stale, (try s.commit(try s.begin(a), &partial, 3)).budget);
+        try t.expectEqualDeep(stale, (try s.commit(try s.begin(a, .human), &partial, 3)).budget);
         try t.expectEqualDeep(stale.usage, s.meta.usage);
     }
     var r = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
     defer r.close();
     try t.expectEqualDeep(stale, (try r.snapshot(a)).budget);
-    const fresh = (try r.commit(try r.begin(a), &complete, 4)).budget;
+    const fresh = (try r.commit(try r.begin(a, .human), &complete, 4)).budget;
     try t.expect(!fresh.last_stale and fresh.usage.turn == 2);
     try t.expectEqual(2, fresh.file.users);
     try t.expectEqual(2, fresh.lineage_users);
-    const g = try r.begin(a);
+    const g = try r.begin(a, .human);
     try r.working.writeFile(t.io, .{ .sub_path = try r.draftPath(a, g), .data = note });
     const edit_index = r.tree().nodes.len;
     const next = try r.commit(g, &complete, 5);
@@ -930,13 +930,13 @@ test "an edit on an incomplete turn keeps receipts and published budgets in step
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
         defer s.close();
-        _ = try s.commit(try s.begin(a), &turn, 1);
-        const guard = try s.begin(a);
+        _ = try s.commit(try s.begin(a, .human), &turn, 1);
+        const guard = try s.begin(a, .human);
         try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, guard), .data = note });
         const partial = try s.commit(guard, &.{.{ .model_turn = .{ .status = .incomplete } }}, 2);
         try t.expect(partial.edit != null and partial.budget.last_stale and partial.budget.usage.turn == 1);
         for (&commits, [_][]const u8{ "a", "b" }, 0..) |*result, id, i| {
-            const g = try s.begin(a);
+            const g = try s.begin(a, .human);
             try s.markIntent(g, .{ .call_id = id });
             const calls = [_]m.Call{.{ .call_id = id, .args = .{ .command = "true" } }};
             result.* = try s.commit(g, &.{
@@ -974,7 +974,7 @@ test "ordered call groups count changed rows without blocking closed edits" {
     const out_x = "{\"kind\":\"tool_output\",\"call_id\":\"x\",\"output\":\"X\"}\n";
     const out_y = "{\"kind\":\"tool_output\",\"call_id\":\"y\",\"output\":\"Y\"}\n";
     const xy = lhs ++ x ++ "," ++ y ++ rhs;
-    const g = try s.begin(a);
+    const g = try s.begin(a, .human);
     try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = xy ++ out_x ++ out_y });
     const base = try s.commit(g, turn[1..], 1);
     const reflow = "{ \"tool_calls\": [{\"args\":{\"timeout_s\":120, \"command\":\"true\"},\"name\":\"bash\",\"call_id\":\"x\"}," ++ y ++ "], \"kind\":\"assistant\" }\n";
@@ -997,7 +997,7 @@ test "ordered call groups count changed rows without blocking closed edits" {
         .{ .draft = lhs ++ x ++ "," ++ changed_y ++ rhs ++ out_x ++ fake_y, .altered = 2 },
     }) |case| {
         _ = try s.selectHead("main", base.head, null);
-        const guard = try s.begin(a);
+        const guard = try s.begin(a, .human);
         try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, guard), .data = case.draft });
         const result = try s.commit(guard, turn[1..], 2);
         try t.expect(result.diagnostic == null and result.edit != null);
@@ -1094,7 +1094,7 @@ test "identity tokens reject ordinal roles and quoted or fractional versions bef
 
 const task_id = "bg-2-1-1";
 fn register(s: *S, a: std.mem.Allocator, before: ?*[]const u8) !m.task.Token {
-    var g = try s.begin(a);
+    var g = try s.begin(a, .human);
     const cmd = "echo staged";
     const call: m.Call = .{ .call_id = "reg", .args = .{ .command = cmd } };
     try s.markIntent(g, .{ .call_id = call.call_id });
@@ -1122,18 +1122,18 @@ test "pending_bg without local ownership is EffectsUnknown; only ack clears both
         defer s.close();
         const token = try register(&s, a, null);
         try t.expect(s.unknown());
-        try t.expectError(error.EffectsUnknown, s.begin(a));
+        try t.expectError(error.EffectsUnknown, s.begin(a, .human));
         s.claim(token);
         try t.expect(!s.unknown());
         try t.expectError(error.TurnActive, s.acknowledgeEffects());
-        const g = try s.begin(a);
+        const g = try s.begin(a, .human);
         try t.expectError(error.TurnActive, finish(&s, token));
         _ = try s.commit(g, &turn, 2);
         try t.expectEqual(1, s.meta.pending_bg.len);
         _ = try s.selectHead("main", s.meta.head, null);
         try t.expectEqual(1, s.meta.pending_bg.len);
         try t.expectError(error.BackgroundActive, s.selectHead("fork", s.meta.head, null));
-        try s.markIntent(try s.begin(a), .{ .call_id = "crash" });
+        try s.markIntent(try s.begin(a, .human), .{ .call_id = "crash" });
     }
     var restored = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor });
     defer restored.close();
@@ -1181,7 +1181,7 @@ test "crash cuts: unpublished registration, unowned pending, unpublished settlem
         try t.expectEqualStrings(snap.bytes, try s.working.readFileAlloc(t.io, "context.jsonl", a, .unlimited));
         try t.expectEqual(@as(usize, @intFromBool(cut == 3)), snap.background.len);
         if (s.unknown()) {
-            try t.expectError(error.EffectsUnknown, s.begin(a));
+            try t.expectError(error.EffectsUnknown, s.begin(a, .human));
             try t.expectEqual(1, try s.acknowledgeEffects());
             try t.expectEqual(0, (try s.snapshot(a)).background.len);
         }
@@ -1249,24 +1249,24 @@ test "authorization is the ordered parent projection; deleting a result survives
         try t.expectError(error.UnauthorizedBackground, m.context.validateWorkingContext(a, line, &.{}));
         try t.expectError(error.UnauthorizedBackground, m.context.editSummary(a, snap.bytes, line ++ line));
         for ([_][]const u8{ line ++ line, "{\"kind\":\"background_result\",\"id\":\"bg-2-1-1\",\"text\":null}", "{\"kind\":\"user\",\"text\":\"open\"}\n" ++ line, "{\"kind\":\"background_result\",\"id\":\"bg-2-1-2\"}" }) |bad| {
-            const g = try s.begin(a);
+            const g = try s.begin(a, .human);
             try fs.atomic(t.io, s.working, "context.jsonl", bad);
             const result = try s.commit(g, &turn, 2);
             try t.expect(result.diagnostic != null);
         }
         _ = try s.selectHead("other", token.origin_head, null);
-        const fork = try s.begin(a);
+        const fork = try s.begin(a, .human);
         try fs.atomic(t.io, s.working, "context.jsonl", line);
         try t.expect((try s.commit(fork, &turn, 3)).diagnostic != null);
         _ = try s.selectHead("main", head, null);
-        const del = try s.begin(a);
+        const del = try s.begin(a, .human);
         try fs.atomic(t.io, s.working, "context.jsonl", note);
         try t.expect((try s.commit(del, &turn, 4)).edit != null);
         try t.expectEqual(0, (try s.snapshot(a)).background.len);
     }
     var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor });
     defer s.close();
-    const g = try s.begin(a);
+    const g = try s.begin(a, .human);
     try fs.atomic(t.io, s.working, "context.jsonl", line);
     try t.expect((try s.commit(g, &turn, 5)).diagnostic != null);
     try t.expectEqual(0, (try s.snapshot(a)).background.len);
@@ -1284,7 +1284,7 @@ test "pending reserves 128 bytes even on edit fallback and keeps capacity for re
     const snap = try s.snapshot(a);
     const empty = [_]m.NodeKind{.{ .model_turn = .{} }};
     const overhead = "{\"kind\":\"assistant\",\"text\":\"\"}\n".len;
-    const g = try s.begin(a);
+    const g = try s.begin(a, .human);
     const draft = try a.alloc(u8, m.context.max_bytes - overhead - 127);
     const prefix = "{\"kind\":\"note\",\"text\":\"";
     const suffix = "\"}\n";
@@ -1301,9 +1301,9 @@ test "pending reserves 128 bytes even on edit fallback and keeps capacity for re
     const data = try a.alloc(u8, m.context.max_bytes - resealed.bytes.len - overhead - 127);
     @memset(data, 'x');
     const too_big = [_]m.NodeKind{.{ .model_turn = .{ .assistant_text = data } }};
-    try t.expectError(error.ContextTooLarge, s.commit(try s.begin(a), &too_big, 0));
+    try t.expectError(error.ContextTooLarge, s.commit(try s.begin(a, .human), &too_big, 0));
     try t.expect(s.meta.head == fallback.head and !s.active);
-    _ = try s.commit(try s.begin(a), &.{.{ .model_turn = .{ .assistant_text = data[0 .. data.len - 1] } }}, 1);
+    _ = try s.commit(try s.begin(a, .human), &.{.{ .model_turn = .{ .assistant_text = data[0 .. data.len - 1] } }}, 1);
     try t.expectEqual(m.context.max_bytes - 128, (try s.snapshot(a)).bytes.len);
     try finish(&s, token);
     try t.expect(s.meta.pending_bg.len == 0 and (try s.snapshot(a)).bytes.len <= m.context.max_bytes);
@@ -1427,18 +1427,18 @@ test "releaseGuard fences stale owners and preserves unmatched foreground intent
     const a = ar.allocator();
     var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
     defer s.close();
-    const empty = try s.begin(a);
+    const empty = try s.begin(a, .human);
     s.releaseGuard(empty);
     try t.expect(!s.active and !s.unknown());
     try t.expectEqual(0, try s.acknowledgeEffects());
-    const g = try s.begin(a);
+    const g = try s.begin(a, .human);
     try s.markIntent(g, .{ .call_id = "no-receipt" });
     s.releaseGuard(empty);
     try t.expect(s.active and !s.unknown());
     s.releaseGuard(g);
     try t.expect(!s.active and s.unknown());
     try t.expectEqualStrings("no-receipt", s.meta.intents[0]);
-    try t.expectError(error.EffectsUnknown, s.begin(a));
+    try t.expectError(error.EffectsUnknown, s.begin(a, .human));
     try t.expectEqual(1, try s.acknowledgeEffects());
 }
 
@@ -1455,7 +1455,7 @@ test "unpublished result ancestor invalidates log and recovery before tail repai
         s.claim(token);
         try finish(&s, token);
         const result = s.meta.head;
-        _ = try s.commit(try s.begin(a), &turn, 0);
+        _ = try s.commit(try s.begin(a, .human), &turn, 0);
         var meta = s.meta;
         meta.unpublished = &.{result};
         try fs.atomic(t.io, s.dir, "meta.json", try std.json.Stringify.valueAlloc(a, meta, .{}));
@@ -1533,7 +1533,7 @@ test "automatic debit precedes guard return; non-human selection and acknowledge
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
         defer s.close();
         for (1..7) |count| {
-            const g = try s.beginRequest(a, .background);
+            const g = try s.begin(a, .background);
             const disk = try std.json.parseFromSliceLeaky(S.Meta, a, try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited), .{});
             try t.expectEqual(count, disk.auto_used);
             try t.expectEqual(g.epoch, disk.epoch);
@@ -1549,8 +1549,8 @@ test "automatic debit precedes guard return; non-human selection and acknowledge
     defer s.close();
     try t.expectEqual(1, try s.acknowledgeEffects());
     try t.expectEqual(6, s.meta.auto_used);
-    try t.expectError(error.AutoBudgetExhausted, s.beginRequest(a, .background));
-    var g = try s.begin(a);
+    try t.expectError(error.AutoBudgetExhausted, s.begin(a, .background));
+    var g = try s.begin(a, .human);
     g.reset_auto = true;
     const data = try a.alloc(u8, m.context.max_bytes);
     @memset(data, 'x');
@@ -1570,23 +1570,26 @@ test "settlement publishes the latch with the head; only trusted complete human 
             defer s.close();
             const token = try register(&s, a, null);
             s.claim(token);
-            const g = try s.beginRequest(a, .background);
+            const g = try s.begin(a, .background);
             _ = try s.commit(g, turn[1..], 0);
             try settle(&s, token, trip);
         }
         var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor });
         defer s.close();
         try t.expect(s.meta.pending_bg.len == 0 and (try s.tree().get(s.meta.head)).kind == .background_result);
-        if (trip) try t.expectError(error.AutoTripped, s.beginRequest(a, .background));
+        if (trip) try t.expectError(error.AutoTripped, s.begin(a, .background));
         _ = try s.selectHead("alternate", .root, null);
-        _ = try s.commit(try s.begin(a), &turn, 0); // untrusted source
+        _ = try s.commit(try s.begin(a, .human), &turn, 0); // untrusted source
         for ([_][]const m.NodeKind{
             turn[1..],
             &.{ .{ .user_message = .{ .text = " \t\n" } }, turn[1] },
+            &.{ .{ .user_message = .{ .text = "\u{3000}" } }, turn[1] },
+            &.{ .{ .user_message = .{ .text = "\u{a0}" } }, turn[1] },
+            &.{ .{ .user_message = .{ .text = " \t\u{3000}\n\u{a0}" } }, turn[1] },
             &.{ turn[0], .{ .model_turn = .{ .status = .incomplete } } },
-            &turn,
+            &.{ .{ .user_message = .{ .text = "hi\u{3000}there" } }, turn[1] },
         }) |batch| {
-            var g = try s.beginRequest(a, .human);
+            var g = try s.begin(a, .human);
             try t.expectEqual(trip, s.meta.auto_tripped);
             try t.expectEqual(1, s.meta.auto_used);
             g.reset_auto = true;
@@ -1594,4 +1597,61 @@ test "settlement publishes the latch with the head; only trusted complete human 
         }
         try t.expect(!s.meta.auto_tripped and s.meta.auto_used == 0);
     }
+}
+
+test "100 interleaved registrations, cancellations and settlements reuse only four slots" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+    defer s.close();
+    var lifetime = std.heap.ArenaAllocator.init(t.allocator);
+    defer lifetime.deinit();
+    const branch = m.BlobHash.of("main");
+    const hex = branch.hex();
+    var receipts: [4]S.Settlement = undefined;
+    var ids = std.StringHashMap(void).init(lifetime.allocator());
+    // Fill four, settle the oldest, then register in that slot while the other three stay live.
+    for (0..103) |i| {
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        if (i < 100) {
+            const slot: u8 = @intCast(i % 4);
+            var g = try s.begin(a, .human);
+            const id = try lifetime.allocator().print("bg-{d}-1-1", .{@backingInt(g.epoch)});
+            try ids.putNoClobber(id, {});
+            const call: m.Call = .{ .call_id = id, .args = .{ .command = "watch" } };
+            try s.markIntent(g, .{ .call_id = id });
+            g.background = .{ .new = &.{.{ .id = id, .slot = slot, .timeout_s = 1, .command_hash = m.BlobHash.of("job") }} };
+            const reg = try s.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{call} } }, .{ .tool_exec = .{ .call_id = id, .exit_code = 0 } } }, 0);
+            const token: m.task.Token = .{ .slot = slot, .id = m.BlobHash.of(id), .origin_head = reg.head, .branch = branch, .control = 1, .generation = i + 1 };
+            s.claim(token);
+            if (i >= 4) try t.expectError(error.InvalidBackground, s.commitBackground(&.{receipts[slot]}, false));
+            receipts[slot] = .{ .token = token, .result = .{ .id = id, .origin_head = reg.head, .branch_ref = &hex, .status = .cancelled, .exit_code = null, .observed_bytes = 0, .saved_bytes = 0, .duration_ms = 1, .archive = null, .log_incomplete = false } };
+            try t.expectEqual(@min(4, i + 1), s.meta.pending_bg.len);
+        }
+        if (i < 3) continue;
+        const slot: u2 = @intCast((i - 3) % 4);
+        const count = s.meta.pending_bg.len;
+        try s.markCancel(@as(u4, 1) << slot);
+        try t.expectEqual(count, s.meta.pending_bg.len);
+        for (s.meta.pending_bg) |pending| try t.expectEqual(pending.slot == slot, pending.cancel_requested);
+        var receipt = receipts[slot];
+        // A racing exit wins over the earlier cancel request on alternating rounds.
+        if (i % 2 == 0) {
+            receipt.result.status = .exited;
+            receipt.result.exit_code = 0;
+        }
+        _ = try s.commitBackground(&.{receipt}, false);
+        try t.expectEqual(count - 1, s.meta.pending_bg.len);
+        try t.expectEqual(receipt.result.status, (try s.tree().get(s.meta.head)).kind.background_result.status);
+        try t.expectError(error.InvalidBackground, s.commitBackground(&.{receipt}, false));
+        try t.expect(s.local[slot] == null and !s.unknown());
+    }
+    try t.expectEqual(0, s.meta.pending_bg.len);
+    try t.expectEqual(100, ids.count());
+    for (s.tree().nodes) |node| if (node.kind == .background_result) {
+        try t.expect(ids.remove(node.kind.background_result.id));
+    };
+    try t.expectEqual(0, ids.count());
 }

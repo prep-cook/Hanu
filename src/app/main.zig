@@ -96,10 +96,10 @@ pub fn main(init: std.process.Init) !u8 {
             if (parsed.role) |role| if (role != identity.role) return error.RoleMismatch;
             const advisor: config.advisor.Override = if (identity.role == .advisor) try config.advisor.load(arena, init.io, cfg.home) else .{};
             const key = if (interactive or prompt != null) init.environ_map.get(cfg.settings.api_key_env) orelse "" else "";
-            if (!interactive and prompt != null and key.len == 0 and (runtime.control(prompt.?) catch |err| {
+            if (!interactive and prompt != null and (runtime.control(prompt.?) catch |err| {
                 std.log.err("{t}", .{err});
                 return 1;
-            }) == null) {
+            }) == null and key.len == 0) {
                 try out.writeAll(if (json) "{\"skip\":\"missing credential; no request sent\"}\n" else "SKIP: missing credential; no request sent\n");
                 try out.flush();
                 return 77;
