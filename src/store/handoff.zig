@@ -36,7 +36,7 @@ fn owned(fd: std.posix.fd_t) !void {
 }
 fn directory(io: Io, dir: Io.Dir, absolute: Text) !void {
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    if (!eq(u8, absolute, buf[0..try dir.realPath(io, &buf)]) or (try dir.stat(io)).permissions.toMode() & 0o7777 != 0o700) return error.TaskUnavailable;
+    if (!eq(u8, absolute, buf[0..try dir.realPath(io, &buf)]) or (try dir.stat(io)).permissions.toMode() & 0o5777 != 0o700) return error.TaskUnavailable;
     try owned(dir.handle);
 }
 fn read(a: A, io: Io, file: Io.File, max: usize) !Text {
@@ -59,10 +59,10 @@ fn acquire(io: Io, dir: Io.Dir, absolute: Text, lock: Io.File) !void {
     defer current.close(io);
     if ((try current.stat(io)).inode != (try lock.stat(io)).inode) return error.TaskUnavailable;
 }
-fn staging(a: A, io: Io, dir: Io.Dir) !task.Staging {
+fn staging(a: A, io: Io, dir: Io.Dir) !Text {
     const f = try fs.regular(io, dir, staging_name);
     defer f.close(io);
-    return task.decode(task.Staging, a, try read(a, io, f, max_staging));
+    return read(a, io, f, max_staging);
 }
 fn checkName(a: A, s: task.State, absolute: Text) !void {
     if (!eq(u8, path.basename(absolute), try a.print("task-{d}-{d}-{s}", .{ s.epoch, s.call, s.tx })) or !eq(u8, path.basename(path.dirname(absolute) orelse return error.TaskUnavailable), "working")) return error.TaskUnavailable;
@@ -112,11 +112,11 @@ pub fn seal(h: Handoff, a: A) !Accepted {
     // Waiters on the old descriptor must recheck the name under that same lock.
     try h.dir.deleteFile(h.io, state_name);
     const s = try task.decode(task.State, a, bytes);
-    const ops = try staging(a, h.io, h.dir);
+    const ops = try task.decode(task.Staging, a, try staging(a, h.io, h.dir));
     return .{ .table = try task.fold(s, ops), .ops = ops.ops };
 }
-pub const Reply = struct { text: Text, watch: bool = false };
-pub fn cli(a: A, io: Io, env: *const std.process.Environ.Map, args: []const Text) !Reply {
+/// Return true only for a staged watch. Stdout is part of the locked transaction.
+pub fn cli(a: A, io: Io, env: *const std.process.Environ.Map, args: []const Text, out: *Io.Writer) !bool {
     const state_path = env.get("HANU_TASK_STATE") orelse return error.TaskUnavailable;
     const staging_path = env.get("HANU_TASK_STAGING") orelse return error.TaskUnavailable;
     const absolute = std.mem.cutSuffix(u8, state_path, "/" ++ state_name) orelse return error.TaskUnavailable;
@@ -129,17 +129,36 @@ pub fn cli(a: A, io: Io, env: *const std.process.Environ.Map, args: []const Text
     defer lock.unlock(io);
     var s = task.decode(task.State, a, read(a, io, lock, max_state) catch return error.TaskUnavailable) catch return error.TaskUnavailable;
     try checkName(a, s, absolute);
-    var ops = staging(a, io, dir) catch return error.TaskUnavailable;
+    const before = staging(a, io, dir) catch return error.TaskUnavailable;
+    var ops = task.decode(task.Staging, a, before) catch return error.TaskUnavailable;
     const t = task.fold(s, ops) catch return error.TaskUnavailable;
     const op = try task.request(args, a, .{ .epoch = s.epoch, .call = s.call, .op = @intCast(1 + ops.ops.len) }) orelse {
         var buf: [4]task.Slot = undefined;
         s.slots = t.list(&buf);
         s.remaining_ops -= @intCast(ops.ops.len);
-        return .{ .text = try std.json.Stringify.valueAlloc(a, s, .{}) };
+        try out.print("{f}\n", .{std.json.fmt(s, .{})});
+        try out.flush();
+        return false;
     };
     ops.ops = try std.mem.concat(a, task.Op, &.{ ops.ops, &.{op} });
     _ = try task.fold(s, ops);
-    const reply: Reply = if (op.op == .watch) .{ .text = op.id, .watch = true } else .{ .text = try std.json.Stringify.valueAlloc(a, .{ .id = op.id, .status = "staged" }, .{}) };
-    try write(a, io, dir, ops);
-    return reply;
+    // fs.atomic can still fail at directory sync after rename. Invalidate the
+    // handoff if the exact preimage cannot be restored under this same lock.
+    var replaced = false;
+    errdefer if (replaced) {
+        fs.atomic(io, dir, staging_name, before) catch {
+            dir.deleteFile(io, state_name) catch lock.setPermissions(io, .fromMode(0o400)) catch {};
+        };
+    };
+    write(a, io, dir, ops) catch |err| {
+        replaced = err == error.DirectorySyncFailed;
+        return err;
+    };
+    replaced = true;
+    switch (op.op) {
+        .watch => try out.print("{s}\n", .{op.id}),
+        .cancel => try out.print("{f}\n", .{std.json.fmt(.{ .id = op.id, .status = "staged" }, .{})}),
+    }
+    try out.flush();
+    return op.op == .watch;
 }

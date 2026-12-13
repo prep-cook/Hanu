@@ -147,6 +147,12 @@ fn readMeta(a: A, io: Io, dir: Io.Dir) !Meta {
     m.task.strict([]const PendingBg, wire.pending_bg) catch return error.InvalidMeta;
     const meta = std.json.parseFromSliceLeaky(Meta, a, file.bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidMeta;
     _ = try meta.identity();
+    // Both log and recovery binary-search this exclusion set.
+    var prev: m.NodeId = .root;
+    for (meta.unpublished) |id| {
+        if (@backingInt(id) <= @backingInt(prev) or meta.record_tip == null or @backingInt(id) > @backingInt(meta.record_tip.?)) return error.InvalidMeta;
+        prev = id;
+    }
     return meta;
 }
 /// Read-only preflight for selecting prompt and fingerprint. Rechecked under the journal lock.
@@ -169,8 +175,7 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash, expected: I
     if (meta.record_tip) |tip| if (!s.recordEnd(tip)) return error.InvalidMeta;
     var excluded: std.ArrayList(m.NodeId) = .empty;
     for (meta.unpublished) |id| {
-        if (id == .root or !s.recordEnd(id) or meta.record_tip == null or @backingInt(id) > @backingInt(meta.record_tip.?)) return error.InvalidMeta;
-        if (excluded.getLastOrNull()) |prev| if (@backingInt(id) <= @backingInt(prev)) return error.InvalidMeta;
+        if (!s.recordEnd(id)) return error.InvalidMeta;
         try excluded.append(tmp, id);
     }
     // Preserve complete but never-published records as evidence, never as picker
@@ -181,7 +186,8 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash, expected: I
     var seen = std.StringHashMap(void).init(tmp);
     var selected = false;
     for (meta.branches) |br| {
-        if (br.name.len == 0 or !s.boundary(br.head) or (try seen.getOrPut(br.name)).found_existing) return error.InvalidBranch;
+        if (br.name.len == 0 or (try seen.getOrPut(br.name)).found_existing) return error.InvalidBranch;
+        try s.checkPublished(br.head);
         if (mem.eql(u8, br.name, meta.branch)) {
             if (meta.head != br.head) return error.InvalidHead;
             selected = true;
@@ -247,7 +253,7 @@ pub fn writeLog(a: A, io: Io, dir: Io.Dir, w: *Io.Writer) !void {
     const meta = try readMeta(tmp, io, s.dir);
     s.meta = meta;
     _ = try s.scanJournal(a, meta.head);
-    if (!s.boundary(meta.head)) return error.InvalidHead;
+    try s.checkPublished(meta.head);
     for (try s.tree().lineage(tmp, meta.head)) |node| {
         try std.json.Stringify.value(node.*, .{}, w);
         try w.writeByte('\n');
@@ -259,6 +265,14 @@ fn advance(e: m.Epoch) !m.Epoch {
 pub fn boundary(s: *const Session, id: m.NodeId) bool {
     if (s.meta.record_tip) |tip| if (@backingInt(id) > @backingInt(tip)) return false;
     return s.recordEnd(id) and std.sort.binarySearch(m.NodeId, s.meta.unpublished, id, orderId) == null;
+}
+fn checkPublished(s: *const Session, head: m.NodeId) !void {
+    if (!s.boundary(head)) return error.InvalidMeta;
+    // Parents strictly precede their children. Below the watermark the only
+    // possible holes are explicit exclusions, including on inactive branches.
+    if (s.meta.unpublished.len == 0) return;
+    var walk = s.tree().ancestors(head);
+    while (try walk.next()) |n| if (s.recordEnd(n.id) and !s.boundary(n.id)) return error.InvalidMeta;
 }
 fn orderId(a: m.NodeId, b: m.NodeId) std.math.Order {
     return std.math.order(@backingInt(a), @backingInt(b));
@@ -278,7 +292,7 @@ pub fn createBackgroundArchive(io: Io, dir: Io.Dir, id: []const u8) !Io.File {
     defer artifacts.close(io);
     const bg = try artifacts.createDirPathOpen(io, "bg", opt);
     defer bg.close(io);
-    if ((try bg.stat(io)).permissions.toMode() & 0o7777 != 0o700) return error.InvalidArtifact;
+    if ((try bg.stat(io)).permissions.toMode() & 0o5777 != 0o700) return error.InvalidArtifact;
     const f = try bg.createFile(io, leaf, .{ .exclusive = true, .permissions = fs.private });
     errdefer f.close(io);
     const stat = try f.stat(io);
@@ -359,6 +373,9 @@ fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
     const pure = batch[0].kind == .background_result;
     if (pure and batch.len > 4) return error.InvalidBatch;
     const base = s.nodes.items.len - batch.len;
+    // Only closed records enter ends. Thus a result's parent is already
+    // closed, without re-serializing the entire lineage for every result.
+    var pending: []const m.Call = &.{};
     for (batch, 0..) |n, i| {
         if ((n.kind == .background_result) != pure) return error.InvalidBatch;
         if (@backingInt(n.id) != base + i) return error.InvalidNode;
@@ -367,11 +384,17 @@ fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
         if (i == 0 and n.parent_id != null and !s.recordEnd(n.parent_id.?)) return error.InvalidParent;
         if (n.kind == .session_init and batch.len != 1) return error.InvalidBatch;
         if (n.kind == .context_edit and i != 0) return error.InvalidBatch;
+        if (pending.len != 0 and n.kind != .tool_exec) return error.UnclosedCalls;
         var ar = std.heap.ArenaAllocator.init(s.gpa);
         defer ar.deinit();
         switch (n.kind) {
-            .model_turn => |turn| for (turn.opaque_blobs) |h| {
-                _ = try s.getBlob(ar.allocator(), h);
+            .model_turn => |turn| {
+                for (turn.opaque_blobs) |h| _ = try s.getBlob(ar.allocator(), h);
+                if (turn.status == .completed) pending = turn.tool_calls;
+            },
+            .tool_exec => |tool| {
+                if (pending.len == 0 or !mem.eql(u8, pending[0].call_id, tool.call_id)) return error.UnmatchedOutput;
+                pending = pending[1..];
             },
             .context_edit => _ = try s.readChange(ar.allocator(), &n),
             .background_result => |result| {
@@ -379,11 +402,16 @@ fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
                 const parent = batch[0].parent_id orelse return error.InvalidBatch;
                 if (!s.validOrigin(parent, result.origin_head, try m.task.Id.parse(result.id))) return error.InvalidBackground;
                 if (i != 0 and !mem.eql(u8, batch[0].kind.background_result.branch_ref, result.branch_ref)) return error.InvalidBackground;
-                if (i + 1 == batch.len) _ = try s.project(ar.allocator(), s.tree(), n.id);
+                // Include earlier members of this same batch, even for IDs
+                // later removed from the editable projection.
+                var walk = s.tree().ancestors(n.parent_id.?);
+                while (try walk.next()) |prior| if (prior.kind == .background_result and mem.eql(u8, prior.kind.background_result.id, result.id)) return error.InvalidBackground;
             },
-            else => {},
+            .user_message => if (i + 1 == batch.len) return error.OpenTurn,
+            .session_init => {},
         }
     }
+    if (pending.len != 0) return error.UnclosedCalls;
 }
 fn ingest(s: *Session, line: []const u8) !void {
     const r = try std.json.parseFromSliceLeaky(Record, s.resident.allocator(), line, .{ .allocate = .alloc_always });
@@ -491,6 +519,10 @@ pub fn begin(s: *Session, arena: A) !Guard {
     s.removeDraft(old);
     s.active = true;
     return .{ .epoch = s.meta.epoch, .pre_head = s.meta.head, .pre_hash = s.meta.context_hash, .snapshot = snap };
+}
+/// A failed owner must not mask durable intents or release a newer turn.
+pub fn releaseGuard(s: *Session, g: Guard) void {
+    if (s.active and s.meta.epoch == g.epoch) s.active = false;
 }
 fn check(s: *const Session, g: Guard) !void {
     if (!s.usable) return error.ReopenRequired;

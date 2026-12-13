@@ -211,6 +211,10 @@ fn command(r: *Runtime, c: Command) !void {
         .bg => |op| try r.backgroundCommand(op),
         .inspect => |kind| try r.report(.{ .inspect = kind }),
         .ack_effects => {
+            if (r.session.unknown() and r.steered != 0) {
+                r.dropSteering();
+                try r.report(.{ .steering_count = 0 });
+            }
             if (r.session.active) return r.report(.{ .diagnostic = "Turn active; /ack-effects refused" });
             if (!r.session.unknown()) return r.report(.{ .diagnostic = "No pending effects to acknowledge" });
             for (&r.slots) |*slot| if (slot.phase != .free) return r.report(.{ .diagnostic = "Unsettled background receipts; reopen before /ack-effects" });
@@ -263,6 +267,7 @@ fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
     defer r.gpa.free(target.branch);
     const navigate = target.action == .branch or target.action == .rewind or target.action == .clear;
     var joined: ?Store.Joined = if (live) |b| .{ .guard = b.guard, .results = b.results.items } else null;
+    const discarded = if (live) |b| b.plan.reserved != 0 or b.plan.cancel != 0 else false;
     if (r.planning) |p| p.discard(&r.slots);
     if (navigate) {
         if (r.session.meta.pending_bg.len != 0) {
@@ -286,7 +291,7 @@ fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
         var ar = std.heap.ArenaAllocator.init(r.gpa);
         defer ar.deinit();
         try r.report(.{ .interrupted = .{ .action = target.action, .calls = try b.facts(ar.allocator(), r.session.tree()) } });
-        if (r.opts.canTask() and b.results.items.len != 0) try r.report(.{ .bg_list = "Unpublished task operations discarded on interruption" });
+        if (discarded) try r.report(.{ .bg_list = "Unpublished task operations discarded on interruption" });
     }
     try r.set(.idle);
     if (live != null) return error.Reconciled;
@@ -528,7 +533,20 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
         defer ar.deinit();
         const a = ar.allocator();
         if (try r.drainBackground()) new_outputs = 0;
+        if (r.session.unknown()) return error.EffectsUnknown;
+        try r.pollControls();
+        if (r.takeTarget()) |nav| {
+            try r.reconcileTo(nav, null);
+            return error.Reconciled;
+        }
         var g = try r.session.begin(a);
+        defer r.session.releaseGuard(g);
+        // Restore an abandoned draft only when no effect needs evidence.
+        errdefer if (r.session.usable and r.session.active and r.session.meta.epoch == g.epoch and r.session.meta.intents.len == 0) {
+            _ = r.session.selectHead(r.session.meta.branch, g.pre_head, null) catch {
+                r.session.usable = false;
+            };
+        };
         g.soft_budget = r.opts.context_budget;
         const snap = g.snapshot;
         var batch: Batch = .{ .guard = g, .shell = snap.shell, .first_node = first_node };
@@ -652,6 +670,7 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
 pub fn run(r: *Runtime, prompt: ?[]const u8) !void {
     r.provider_error = null;
     r.stop.store(false, .release);
+    defer if (r.session.unknown()) r.dropSteering();
     r.loop(prompt) catch |err| {
         if (err == error.MissingCredential or err == error.EffectsUnknown) return err;
         if (err == error.Reconciled) {
@@ -660,7 +679,6 @@ pub fn run(r: *Runtime, prompt: ?[]const u8) !void {
         }
         if (r.takeTarget()) |v| r.gpa.free(v.branch);
         r.link.reset();
-        if (r.session.usable and r.session.meta.intents.len == 0 and r.session.active) _ = try r.session.selectHead(r.session.meta.branch, r.session.meta.head, null);
         if (r.session.usable and !r.session.active) _ = try r.drainBackground();
         try r.set(.{ .@"error" = .{ .msg = r.provider_error orelse @errorName(err) } });
         return err;
@@ -722,23 +740,32 @@ pub fn drainBackground(r: *Runtime) !bool {
     while (true) {
         const tokens = r.queue.collect(r.io);
         var receipts: [4]Store.Settlement = undefined;
+        var lost = false;
         var n: usize = 0;
         for (&r.slots, tokens) |*s, token| {
             if (token) |t| {
                 std.debug.assert(s.phase == .running and std.meta.eql(t, s.token));
                 s.awaitWorker();
                 s.phase = .joined;
-                if (s.result == null) r.session.local[t.slot] = null;
+                if (s.result == null) {
+                    r.session.local[t.slot] = null;
+                    s.free(); // The only remaining evidence is the durable pending ID.
+                    lost = true;
+                }
             }
             if (s.phase == .joined and s.result != null) {
                 receipts[n] = .{ .token = s.token, .result = s.result.? };
                 n += 1;
             }
         }
-        if (n == 0) {
-            for (&r.slots) |*s| if (s.phase == .joined) return error.EffectsUnknown;
-            return changed;
+        // Consume every collected token before returning. Real receipts stay
+        // joined, even if another slot in this drain has lost its evidence.
+        if (lost) {
+            r.dropSteering();
+            try r.report(.{ .steering_count = 0 });
+            return error.EffectsUnknown;
         }
+        if (n == 0) return changed;
         const budget = try r.session.commitBackground(receipts[0..n]);
         r.link.reset();
         changed = true;
@@ -828,25 +855,27 @@ const TestTrace = struct {
         }
     }
 };
+const TestPeer = struct {
+    const t = std.testing;
+    fn receive(listener: *Io.net.Server, a: A, items: []const u8) ![]const u8 {
+        const stream = try listener.accept(t.io);
+        defer stream.close(t.io);
+        var in: [8192]u8 = undefined;
+        var out: [1024]u8 = undefined;
+        var reader = stream.reader(t.io, &in);
+        var writer = stream.writer(t.io, &out);
+        var server = std.http.Server.init(&reader.interface, &writer.interface);
+        var request = try server.receiveHead();
+        const body = try request.readerExpectNone(&.{}).allocRemaining(a, .limited(64 * 1024));
+        try request.respond(try std.mem.concat(a, u8, &.{ "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[", items, "],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" }), .{
+            .keep_alive = false,
+            .extra_headers = &.{.{ .name = "Content-Type", .value = "text/event-stream" }},
+        });
+        return body;
+    }
+};
 test "session prompt hash and actual request instructions agree on the host OS" {
     const t = std.testing;
-    const Peer = struct {
-        fn receive(listener: *Io.net.Server, a: A) ![]const u8 {
-            const stream = try listener.accept(t.io);
-            defer stream.close(t.io);
-            var in: [8192]u8 = undefined;
-            var out: [1024]u8 = undefined;
-            var reader = stream.reader(t.io, &in);
-            var writer = stream.writer(t.io, &out);
-            var server = std.http.Server.init(&reader.interface, &writer.interface);
-            var request = try server.receiveHead();
-            const body = try request.readerExpectNone(&.{}).allocRemaining(a, .limited(64 * 1024));
-            try request.respond("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n", .{
-                .extra_headers = &.{.{ .name = "Content-Type", .value = "text/event-stream" }},
-            });
-            return body;
-        }
-    };
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -868,7 +897,7 @@ test "session prompt hash and actual request instructions agree on the host OS" 
         defer r.deinit();
         const hash = (try r.session.tree().get(.root)).kind.session_init.prompt_hash;
         try t.expect(hash.eql(m.BlobHash.of(expected)));
-        var peer = try t.io.concurrent(Peer.receive, .{ &listener, a });
+        var peer = try t.io.concurrent(TestPeer.receive, .{ &listener, a, "" });
         defer _ = peer.cancel(t.io) catch {};
         try r.run("go");
         const body = try peer.await(t.io);
@@ -1279,13 +1308,13 @@ test {
     _ = @import("recovery_test.zig");
 }
 
-test "ABA late token cannot set a reused slot at full mailbox pressure" {
+test "saturated mailbox delivers coalesced cancel and rejects ABA on slot reuse" {
     const t = std.testing;
     var q: Mail = .{};
     defer q.clear(t.io, t.allocator);
     const key: Mail.Key = .{ .attempt = 1, .epoch = .initial };
     for (0..252) |_| try q.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .{ .retry = null } } });
-    for (0..2) |_| try q.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .cancel } });
+    for (0..2) |_| try q.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .{ .bg = .all } } });
     for (0..2) |_| try q.post(t.io, t.allocator, .{ .key = key, .data = .{ .ended = .model } });
     var token: m.task.Token = .{ .slot = 1, .generation = 7, .control = 10, .id = m.BlobHash.of("old"), .origin_head = @fromBackingInt(2), .branch = m.BlobHash.of("main") };
     q.expect(t.io, token);
@@ -1299,6 +1328,17 @@ test "ABA late token cannot set a reused slot at full mailbox pressure" {
     try t.expect(q.complete(t.io, token));
     try t.expectEqual(2, q.readyMask(t.io));
     try t.expectEqual(256, q.len);
+    const stop: Mail.Event = .{ .key = key, .data = .{ .command = .cancel } };
+    try q.post(t.io, t.allocator, stop);
+    try q.post(t.io, t.allocator, stop);
+    try t.expect(q.popCommand(t.io).?.data.command == .cancel);
+    try t.expect(!q.cancel_pending and q.len == 256);
+    try q.post(t.io, t.allocator, stop);
+    try t.expect((try q.take(t.io, .model, true)).data == .ended);
+    try t.expect((try q.take(t.io, .model, false)).data.command == .cancel);
+    try q.post(t.io, t.allocator, stop);
+    q.clear(t.io, t.allocator);
+    try t.expect(q.popCommand(t.io) == null);
 }
 
 test "four workers join through a saturated mailbox and invalidate the prefix before observer failure" {
@@ -1328,28 +1368,12 @@ test "four workers join through a saturated mailbox and invalidate the prefix be
     const key: Mail.Key = .{ .epoch = .initial, .attempt = 1 };
     for (0..254) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .cancel } });
     for (0..2) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .ended = .model } });
-    {
-        var ar = std.heap.ArenaAllocator.init(t.allocator);
-        defer ar.deinit();
-        const a = ar.allocator();
-        var g = try r.session.begin(a);
-        var p: bg.Plan = .{};
-        defer p.discard(&r.slots);
-        const s: m.task.State = .{ .v = 1, .tx = "0123456789abcdef0123456789abcdef", .epoch = 2, .call = 1, .capacity = 4, .remaining_ops = 64, .slots = &.{} };
-        var ops = m.task.empty(s);
-        ops.ops = &.{
-            .{ .op = .watch, .id = "bg-2-1-1", .command = "printf '%s' \"$HANU_TASK_STATE$HANU_CONTEXT_FILE$HANU_TASK_STAGING$PRIVATE$KEPT\"; cd /tmp; export KEPT=changed", .timeout_s = 10 },
-            .{ .op = .watch, .id = "bg-2-1-2", .command = "dd if=/dev/zero bs=1048576 count=65 2>/dev/null", .timeout_s = 60 },
-            .{ .op = .watch, .id = "bg-2-1-3", .command = "exit 7", .timeout_s = 10 },
-            .{ .op = .watch, .id = "bg-2-1-4", .command = "kill -TERM $$", .timeout_s = 10 },
-        };
-        try p.accept(&r.slots, &r.session, .{ .table = try m.task.fold(s, ops), .ops = ops.ops }, .{ .cwd = "/", .env_delta = &.{.{ .key = "KEPT", .value = try a.dupe(u8, "small") }} }, try a.dupe(u8, "/"));
-        var regs: [4]Store.Registration = undefined;
-        g.background = p.delta(&r.slots, &regs);
-        try r.session.markIntent(g, .{ .call_id = "watch" });
-        const reg = try r.session.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "watch", .args = .{ .command = "register" } }} } }, .{ .tool_exec = .{ .call_id = "watch", .exit_code = 0 } } }, 0);
-        r.activate(&p, reg.head);
-    }
+    try testWatches(&r, &.{
+        "printf '%s' \"$HANU_TASK_STATE$HANU_CONTEXT_FILE$HANU_TASK_STAGING$PRIVATE$KEPT\"; cd /tmp; export KEPT=changed",
+        "dd if=/dev/zero bs=1048576 count=65 2>/dev/null",
+        "exit 7",
+        "kill -TERM $$",
+    });
     r.link.previous = try t.allocator.dupe(u8, "previous");
     for (&r.slots) |*s| s.awaitWorker();
     try t.expectEqual(4, trace.wakeups.load(.acquire));
@@ -1376,4 +1400,196 @@ test "four workers join through a saturated mailbox and invalidate the prefix be
     try t.expectEqual(64 * 1024 * 1024, try archive.length(t.io));
     try t.expectEqual(7, results[2].exit_code.?);
     try t.expect(results[3].status == .signaled and results[3].exit_code == null);
+}
+
+test "clear posted during tool commit reaches the owner before a second SSE request" {
+    const t = std.testing;
+    const Trace = struct {
+        runtime: *Runtime = undefined,
+        sends: usize = 0,
+        cleared: bool = false,
+        fn observe(ptr: *anyopaque, event: Report) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (event == .connecting) self.sends += 1;
+            if (event == .budget and !self.cleared) {
+                try t.expect(!self.runtime.session.active and self.runtime.session.meta.head != .root);
+                self.cleared = true;
+                try self.runtime.post(.clear);
+            }
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var trace: Trace = .{};
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{ .model = "test", .session_id = "local", .link = .{ .url = url, .mode = .sse, .key = "fixture", .policy = .{ .max_attempts = 1 } } }, false, .{ .ptr = &trace, .receive = Trace.observe });
+    defer r.deinit();
+    trace.runtime = &r;
+    const item =
+        \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"true\"}"}
+    ;
+    var peer = try t.io.concurrent(TestPeer.receive, .{ &listener, a, item });
+    defer _ = peer.cancel(t.io) catch {};
+    try t.expectError(error.Canceled, r.run("go"));
+    _ = try peer.await(t.io);
+    try t.expect(trace.cleared and r.session.meta.head == .root and !r.session.active);
+    try t.expectEqual(1, trace.sends);
+    // TestPeer always closes the response: another request needs a second connection.
+    var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN }};
+    try t.expectEqual(0, try std.posix.poll(&fds, 0));
+}
+
+fn testWatches(r: *Runtime, commands: []const []const u8) !void {
+    var ar = std.heap.ArenaAllocator.init(r.gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var g = try r.session.begin(a);
+    defer r.session.releaseGuard(g);
+    const s: m.task.State = .{ .v = 1, .tx = "0123456789abcdef0123456789abcdef", .epoch = @backingInt(g.epoch), .call = 1, .capacity = 4, .remaining_ops = 64, .slots = &.{} };
+    var staged = m.task.empty(s);
+    const ops = try a.alloc(m.task.Op, commands.len);
+    for (ops, commands, 1..) |*op, cmd, index| {
+        const id: m.task.Id = .{ .epoch = s.epoch, .call = 1, .op = @intCast(index) };
+        op.* = .{ .op = .watch, .id = try id.text(a), .command = cmd, .timeout_s = 60 };
+    }
+    staged.ops = ops;
+    var plan: bg.Plan = .{};
+    defer plan.discard(&r.slots);
+    var shell = g.snapshot.shell;
+    shell.env_delta = &.{.{ .key = "KEPT", .value = try a.dupe(u8, "small") }};
+    try plan.accept(&r.slots, &r.session, .{ .table = try m.task.fold(s, staged), .ops = ops }, shell, try a.dupe(u8, shell.cwd));
+    const call_id = try a.print("register-{d}", .{s.epoch});
+    var regs: [4]Store.Registration = undefined;
+    g.background = plan.delta(&r.slots, &regs);
+    try r.session.markIntent(g, .{ .call_id = call_id });
+    const reg = try r.session.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = call_id, .args = .{ .command = "register" } }} } }, .{ .tool_exec = .{ .call_id = call_id, .exit_code = 0 } } }, 0);
+    r.activate(&plan, reg.head);
+}
+
+test "lost background evidence frees joined storage but retains unknown until human ack" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
+    defer r.deinit();
+    try testWatches(&r, &.{"true"});
+    const slot = &r.slots[0];
+    slot.awaitWorker();
+    try t.expect(slot.result.?.status == .exited);
+    slot.result = null; // Model loss of post-spawn evidence, after the real worker joined.
+    try r.command(.{ .steer = "stale" });
+    const head = r.session.meta.head;
+    try t.expectError(error.EffectsUnknown, r.drainBackground());
+    try t.expectEqual(.free, slot.phase);
+    try t.expect(r.session.unknown() and r.session.local[0] == null and r.steered == 0);
+    try t.expectEqual(1, r.session.meta.pending_bg.len);
+    try t.expectError(error.EffectsUnknown, r.command(.{ .steer = "late" }));
+    try r.command(.ack_effects);
+    try t.expect(!r.session.unknown() and r.session.meta.pending_bg.len == 0 and r.session.meta.head == head);
+}
+
+const test_advisor: Options = .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .model = "fixture", .session_id = "local", .identity = .{ .role = .advisor }, .interactive = true };
+
+test "failed settlement retains joined receipt; spawn_failed publishes and slot can be reused" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
+    defer r.deinit();
+    const slot = &r.slots[0];
+    try testWatches(&r, &.{"true"}); // no PATH, no executable
+    slot.awaitWorker();
+    const token = slot.token;
+    try t.expectEqual(.spawn_failed, slot.result.?.status);
+    slot.result.?.exit_code = 7;
+    try t.expectError(error.InvalidBackground, r.drainBackground());
+    try t.expectEqual(.joined, slot.phase);
+    try t.expectEqual(0, r.queue.readyMask(t.io));
+    try t.expect(r.session.meta.pending_bg.len == 1 and std.meta.eql(token, r.session.local[0].?));
+    try t.expectError(error.TurnActive, r.session.acknowledgeEffects());
+    slot.result.?.exit_code = null;
+    try t.expect(try r.drainBackground());
+    try t.expectEqual(.spawn_failed, (try r.session.tree().get(r.session.meta.head)).kind.background_result.status);
+    try t.expect(slot.phase == .free and r.session.meta.pending_bg.len == 0);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    try testWatches(&r, &.{"exit 0"});
+    try t.expect(slot.token.generation > token.generation);
+    slot.awaitWorker();
+    try t.expect(try r.drainBackground());
+    try t.expectEqual(.exited, (try r.session.tree().get(r.session.meta.head)).kind.background_result.status);
+    try t.expect(slot.phase == .free and r.session.meta.pending_bg.len == 0);
+}
+
+test "background leader exit preserves code and cleans same-group descendants with or without pipes" {
+    const t = std.testing;
+    const posix = std.posix;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(cwd);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, cwd, test_advisor, false, .{});
+    defer r.deinit();
+    for ([_][]const u8{ "sleep 30 & echo $! > pid; exit 0", "trap '' TERM; sleep 30 >/dev/null 2>&1 & echo $! > pid; exit 0" }) |cmd| {
+        try testWatches(&r, &.{cmd});
+        r.slots[0].awaitWorker();
+        const receipt = r.slots[0].result.?;
+        try t.expectEqual(.exited, receipt.status);
+        try t.expectEqual(0, receipt.exit_code.?);
+        var buf: [64]u8 = undefined;
+        const child = try std.fmt.parseUnsigned(posix.pid_t, std.mem.trimEnd(u8, try tmp.dir.readFile(t.io, "pid", &buf), "\n"), 10);
+        try t.expect(child > 1);
+        // Allow the system reaper to collect a terminated orphan.
+        for (0..100) |_| {
+            posix.kill(child, @fromBackingInt(0)) catch |err| if (err == error.ProcessNotFound) break else return err;
+            try t.io.sleep(.fromMilliseconds(10), .awake);
+        } else {
+            posix.kill(child, .KILL) catch {};
+            return error.BackgroundDescendantStillAlive;
+        }
+        try t.expect(try r.drainBackground());
+    }
+}
+
+test "only a net task plan earns the interruption discard notice" {
+    const t = std.testing;
+    const Notices = struct {
+        fn observe(ptr: *anyopaque, e: Report) !void {
+            const n: *usize = @ptrCast(@alignCast(ptr));
+            if (e == .bg_list) n.* += 1;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(a);
+    var notices: usize = 0;
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{ .ptr = &notices, .receive = Notices.observe });
+    defer r.deinit();
+    for ([_]u4{ 0, 1 }) |cancel| {
+        const g = try r.session.begin(a);
+        var b: Batch = .{ .guard = g, .shell = g.snapshot.shell, .plan = .{ .cancel = cancel }, .planned = &.{.{ .call_id = "tool", .args = .{ .command = "true" } }} };
+        try r.session.markIntent(g, .{ .call_id = "tool" });
+        try b.results.append(a, .{ .call_id = "tool", .exit_code = 0 });
+        try r.command(.cancel);
+        try t.expectError(error.Reconciled, r.reconcileTo(r.takeTarget().?, &b));
+        try t.expectEqual(@as(usize, cancel), notices);
+    }
 }

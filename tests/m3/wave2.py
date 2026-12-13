@@ -1,7 +1,7 @@
 """Wave 2: real task subprocesses, Bash groups, idle PTY and Responses replay."""
-import hashlib, json, os, pathlib, sys, time
+import hashlib, json, os, pathlib, subprocess, sys, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, Terminal, answer, complete, locate, outputs, project, setup, tool, users, wait
+from fixture import Lab, Terminal, answer, complete, exe, locate, outputs, project, setup, tool, users, wait
 
 
 def meta(sd):
@@ -109,6 +109,34 @@ hanu task watch -- 'touch BAD' > staged-id'''),
     print('PASS staged fold, rollback, concurrent 4/4, stripped environment, idle wake, pager, zero auto requests, full WS replay', flush=True)
 
 
+def entry_snapshots():
+    # Both watches survive the same publication. Change the shell inside each
+    # call so neither the CLI's live env nor the last snapshot can pass.
+    left = tool('left', """export TEST_EXPORT=second
+hanu task watch -- 'touch BAD' >/dev/full && exit 19
+hanu task watch -- 'echo "$PWD:$TEST_EXPORT"' 2>/dev/full""")
+    right = tool('right', """export TEST_EXPORT=last
+hanu task watch -- 'echo "$PWD:$TEST_EXPORT"'""")
+    right['arguments'] = json.dumps(dict(json.loads(right['arguments']), cwd='sub'))
+    calls = [tool('seed', 'export TEST_EXPORT=first'), left, right]
+
+    def reply(body, i, conn):
+        return [complete(str(i), *(calls if i == 1 else [answer('manual')]))], False
+
+    with Lab('snapshots', reply, mode='sse') as lab, Terminal('snapshots', ['advisor', '/retry status']) as term:
+        term.until(0, [b'auto-retry'])
+        assert not lab.wires
+        term.submit('run')
+        sd = locate(lab.wires[0][1]['prompt_cache_key'])
+        wait(lambda: not meta(sd)['pending_bg'], 'two separate entry snapshots')
+        results = [n['kind']['background_result'] for n in lab.cli('log', sd.name) if 'background_result' in n['kind']]
+        assert len(results) == 2 and len(lab.wires) == 2 and not (project / 'BAD').exists()
+        assert {r['id']: (sd / r['archive']).read_text() for r in results} == {
+            'bg-2-2-1': f'{project}:first\n', 'bg-2-3-1': f'{project}/sub:second\n'}
+        settle(term)
+    print('PASS distinct surviving entry cwd/env; stdout rollback, advisory stderr, local initial control', flush=True)
+
+
 def controls():
     def reply(body, i, conn):
         if i % 2 == 0:
@@ -149,6 +177,13 @@ def controls():
 
 
 def unavailable():
+    env = {k: v for k, v in os.environ.items() if k != 'HANU_API_KEY'}
+    sessions = pathlib.Path('/tmp/data/hanu/sessions')
+    before = set(sessions.glob('*/*'))
+    bad = subprocess.run([exe, 'advisor', '-p', '/bg cancel'], cwd=project, env=env, stdin=subprocess.DEVNULL,
+                         capture_output=True, text=True, timeout=5)
+    assert bad.returncode == 1 and not bad.stdout and bad.stderr.strip() == 'error: InvalidCommand', bad
+    assert set(sessions.glob('*/*')) == before
     def reply(body, i, conn):
         return [complete(str(i), tool('deny', 'hanu task ls') if i % 2 else answer('ok'))], False
     with Lab('off', reply, mode='sse') as lab:
@@ -156,6 +191,9 @@ def unavailable():
             lab.cli(role, '-p', 'off', '--json-events')
             assert 'TaskUnavailable' in outputs(lab.wires[-1][1])[0]['output']
             lab.cli(role, '-p', '/bg', '--json-events', code=1)
+        with Terminal('invalid', ['advisor', '/branch']) as term:
+            term.until(0, [b'Invalid control'])
+            assert len(lab.wires) == 4
         with Terminal('agent', ['agent', '/bg invalid']) as term:
             assert len(lab.wires) == 4
             os.write(term.fd, b'\x15')
@@ -201,6 +239,7 @@ def recovery():
 
 setup()
 replay()
+entry_snapshots()
 controls()
 recovery()
 unavailable()

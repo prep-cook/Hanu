@@ -131,14 +131,14 @@ fn joinFinished(s: *App) !void {
 fn endTurn(s: *App) !void {
     try s.joinFinished();
     if (s.worker != null) return;
-    if (s.engine.queue.readyMask(s.io) != 0) _ = try s.drain();
+    if (s.engine.queue.readyMask(s.io) != 0 and !try s.drain()) return;
     // Only human steering can request another turn. An idle wake cannot.
-    if (s.engine.steered != 0) try s.start(null);
+    if (s.engine.steered != 0 and !s.engine.session.unknown()) try s.start(null);
 }
 fn stop(s: *App) void {
     s.openers.cancel(s.io);
     if (s.worker) |*f| {
-        s.engine.post(.cancel) catch {};
+        s.engine.post(.cancel) catch unreachable; // coalesces even at capacity
         f.await(s.io);
     }
     s.closeOverlay();
@@ -238,7 +238,7 @@ const theme_usage = "/theme [main|moon|dawn|mist] or /theme NAME (Tab)";
 fn localArg(line: []const u8, name: []const u8) ?[]const u8 {
     const rest = std.mem.cutPrefix(u8, line, name) orelse return null;
     if (rest.len > 0 and !std.ascii.isWhitespace(rest[0])) return null;
-    return std.mem.trim(u8, rest, " ");
+    return std.mem.trim(u8, rest, " \t\r\n");
 }
 fn copyBash(s: *App) !void {
     const ui = &s.view;
@@ -260,8 +260,8 @@ fn copyBash(s: *App) !void {
     });
     try ui.copyDoc(&doc, doc.text.items);
 }
-fn submit(s: *App) !void {
-    const line = s.editor.bytes.items;
+fn submit(s: *App, raw: []const u8) !void {
+    const line = std.mem.trim(u8, raw, " \t\r\n");
     if (localArg(line, "/copy")) |arg| {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
@@ -309,23 +309,28 @@ fn submit(s: *App) !void {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
         try s.view.previewImage(path);
-    } else if (std.mem.startsWith(u8, line, "/pager ")) {
-        const id = std.mem.trim(u8, line[7..], " ");
-        _ = m.task.Id.parse(id) catch return s.note("Usage: /pager bg-EPOCH-CALL-OP");
+    } else if (localArg(line, "/pager")) |id| {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        for (s.view.blocks.items) |*b| {
-            if (b.kind != .background or !std.mem.eql(u8, id, b.id)) continue;
-            const archive = b.archive orelse return s.view.note("No archive");
-            const next = Overlay.pager(s.a, s.engine, archive, &b.doc) catch |err| return s.view.note(@errorName(err));
-            s.closeOverlay();
-            s.overlay = next;
-            break;
-        } else return s.view.note("No background result for that ID");
-    } else if (std.mem.eql(u8, line, "/pager") or std.mem.eql(u8, line, "/logs")) {
+        if (id.len == 0) {
+            if (!try s.openLog(.pager)) return;
+        } else {
+            _ = m.task.Id.parse(id) catch return s.view.note("Usage: /pager bg-EPOCH-CALL-OP");
+            for (s.view.blocks.items) |*b| {
+                if (b.kind != .background or !std.mem.eql(u8, id, b.id)) continue;
+                const archive = b.archive orelse return s.view.note("No archive");
+                var next = Overlay.pager(s.a, s.engine, archive, &b.doc) catch |err| return s.view.note(@errorName(err));
+                next.view = &s.view;
+                next.background = true;
+                s.closeOverlay();
+                s.overlay = next;
+                break;
+            } else return s.view.note("No background result for that ID");
+        }
+    } else if (std.mem.eql(u8, line, "/logs")) {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        if (!try s.openLog(if (std.mem.eql(u8, line, "/logs")) .logs else .pager)) return;
+        if (!try s.openLog(.logs)) return;
     } else {
         var cmd: ?rt.Command = if (std.mem.eql(u8, line, "/rewind"))
             .{ .inspect = .tree }
@@ -339,7 +344,7 @@ fn submit(s: *App) !void {
             const msg = if (std.mem.eql(u8, line, "/skill") or std.mem.startsWith(u8, line, "/skill "))
                 (try skillPrompt(temp.allocator(), s.skills, line)) orelse return s.note("Type /skill and press Tab to complete a skill name")
             else
-                line;
+                raw;
             if (s.worker != null or s.engine.steered != 0) cmd = .{ .steer = msg } else try s.start(msg);
         }
         if (cmd) |c| {
@@ -350,7 +355,7 @@ fn submit(s: *App) !void {
             if (!accepted) return s.editor.clear(s.a);
         }
     }
-    try s.editor.remember(s.a, line);
+    try s.editor.remember(s.a, raw);
     s.editor.clear(s.a);
 }
 const desktop = switch (builtin.os.tag) {
@@ -530,7 +535,7 @@ pub fn event(s: *App, e: input.Event) !void {
             const action = try s.editor.press(s.a, k.k, k.pasted, s.worker != null, now);
             switch (action) {
                 .none => {},
-                .submit => try s.submit(),
+                .submit => try s.submit(s.editor.bytes.items),
                 .exit => s.quitting = true,
                 .hint => try s.note("Ctrl-C again within 1.5s to exit"),
                 .cancel => _ = try s.ctl(.cancel),
@@ -598,13 +603,6 @@ fn loop(s: *App, initial: ?[]const u8) !void {
     var frame = std.heap.ArenaAllocator.init(s.a);
     defer frame.deinit();
     var first = initial;
-    if (initial) |line| {
-        if (localArg(line, "/theme") != null or localArg(line, "/copy") != null or localArg(std.mem.trimStart(u8, line, " \t\r\n"), "/bg") != null or localArg(line, "/pager") != null) {
-            try s.editor.set(s.a, line);
-            try s.submit();
-            first = null;
-        }
-    }
     var interval: i32 = -1;
     while (!s.quitting) {
         try s.endTurn();
@@ -612,8 +610,13 @@ fn loop(s: *App, initial: ?[]const u8) !void {
         var timeout = interval;
         if (first) |msg| {
             first = null;
-            try s.start(msg);
-            try s.editor.remember(s.a, msg);
+            // The first submitted line uses exactly the editor grammar, after
+            // the initial idle frame. Local controls may not wake a worker.
+            try s.submit(msg);
+            if (s.worker == null) {
+                s.repaint = true;
+                continue;
+            }
         }
         if (s.decoder.len != 0 and !s.decoder.pasting) {
             const left: i32 = @intCast(std.math.clamp(s.esc_at - Io.Clock.awake.now(s.io).toMilliseconds(), 0, 1000));
@@ -1592,4 +1595,69 @@ test "a filtered log list follows reordered starts and changes membership on rol
     try t.expectEqual(.logs, s.overlay.?.kind);
     try s.decoder.feed(&s, "/\rfc");
     try t.expectEqualStrings("job A", s.overlay.?.body.text.items);
+}
+
+test "unknown effects block steering restart before and after acknowledgement" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .session_id = "test", .model = "m" }, false, .{});
+    defer engine.deinit();
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    defer s.stop();
+    try t.expect(try s.ctl(.{ .steer = "never replay" }));
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const g = try engine.session.begin(ar.allocator());
+    try engine.session.markIntent(g, .{ .call_id = "lost" });
+    engine.session.releaseGuard(g);
+    try t.expect(engine.steered == 1 and engine.session.unknown());
+    try s.endTurn();
+    try t.expect(s.worker == null);
+    try t.expect(try s.ctl(.ack_effects));
+    try s.endTurn();
+    try t.expect(s.worker == null and engine.steered == 0 and !engine.session.unknown());
+}
+
+test "background pager shares copy and mouse selection but never binds a Bash call" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .session_id = "test", .model = "m" }, false, .{});
+    defer engine.deinit();
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    defer s.stop();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var screen = try v.Screen.init(a, .{ .cols = 96, .rows = 14, .x_pixel = 0, .y_pixel = 0 });
+    const win: v.Window = .{ .screen = &screen, .width = 96, .height = 14, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    for ([_][]const u8{ "a", "b" }) |id| try s.view.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = "other" } } });
+    const text = "data from archive";
+    const task_id = "bg-2-1-1";
+    var buf: [128]u8 = undefined;
+    const path = try m.task.archivePath(&buf, task_id);
+    try tmp.dir.createDirPath(t.io, "artifacts/bg");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = text });
+    try s.view.update(.{ .background_result = .{ .id = task_id, .archive = path, .branch_ref = &m.BlobHash.of("main").hex(), .origin_head = @fromBackingInt(1), .observed_bytes = text.len, .saved_bytes = text.len, .duration_ms = 1, .log_incomplete = false, .status = .exited, .exit_code = 0 } });
+    try s.submit(" /pager\t" ++ task_id ++ " ");
+    const o = &s.overlay.?;
+    try t.expect(o.background and o.focusedCall() == null);
+    try o.render(a, win, s.view.palette());
+    try s.decoder.feed(&s, "cby");
+    try t.expect(o.kind == .pager and o.background);
+    try t.expectEqualStrings(try proto.clipboard(a, text), s.view.pending.items);
+    s.view.pending.clearRetainingCapacity();
+    const y = o.selection.port.y;
+    _ = try o.mouse(.{ .row = y, .col = 0, .kind = .press, .button = .left });
+    _ = try o.mouse(.{ .row = y, .col = 3, .kind = .drag, .button = .left });
+    _ = try o.mouse(.{ .row = y, .col = 3, .kind = .release, .button = .left });
+    try t.expectEqualStrings(try proto.clipboard(a, "data"), s.view.pending.items);
+    try s.decoder.feed(&s, "q");
+    try s.submit("/pager\t ");
+    try t.expect(s.overlay.?.kind == .pager and !s.overlay.?.background);
 }

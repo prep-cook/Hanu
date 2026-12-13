@@ -30,6 +30,7 @@ items: [256]Event = undefined,
 len: usize = 0,
 mutex: Io.Mutex = .init,
 ready: Io.Condition = .init,
+cancel_pending: bool = false,
 ready_mask: u4 = 0,
 expected: [4]?m.task.Token = @splat(null),
 fn urgent(e: Event) bool {
@@ -53,7 +54,12 @@ pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
     if (e.data == .command and !urgent(e) and q.len >= 252) return error.QueueFull;
     // Reserve two slots for joined workers. Keep distinct commands in arrival order:
     // e.g. a branch followed by a rewind must create the branch before moving it.
-    if (urgent(e) and q.len >= 254) return error.QueueFull;
+    if (urgent(e) and q.len >= 254) {
+        if (e.data.command != .cancel) return error.QueueFull;
+        q.cancel_pending = true;
+        q.ready.signal(io);
+        return;
+    }
     if (q.len == 256) return error.QueueFull; // At most two joined workers may own a terminal slot.
     if (e.data == .preview or (e.data == .command and (e.data.command == .steer or e.data.command == .branch))) {
         const g = try e.arena(a);
@@ -117,6 +123,13 @@ pub fn output(q: *Q, io: Io, a: std.mem.Allocator, key: Key, id: []const u8, par
 pub fn popCommand(q: *Q, io: Io) ?Event {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
+    return q.commandLocked();
+}
+fn commandLocked(q: *Q) ?Event {
+    if (q.cancel_pending) {
+        q.cancel_pending = false;
+        return .{ .key = .{ .epoch = .initial, .attempt = 0 }, .data = .{ .command = .cancel } };
+    }
     for (q.items[0..q.len], 0..) |e, i| if (e.data == .command) return q.remove(i);
     return null;
 }
@@ -124,7 +137,7 @@ pub fn take(q: *Q, io: Io, want: Kind, joining: bool) !Event {
     try q.mutex.lock(io);
     defer q.mutex.unlock(io);
     while (true) {
-        if (!joining) for (q.items[0..q.len], 0..) |e, i| if (e.data == .command) return q.remove(i);
+        if (!joining) if (q.commandLocked()) |e| return e;
         for (q.items[0..q.len], 0..) |e, i| switch (e.data) {
             .command => {},
             .preview => if (want == .model) return q.remove(i),
@@ -138,6 +151,7 @@ pub fn take(q: *Q, io: Io, want: Kind, joining: bool) !Event {
 pub fn clear(q: *Q, io: Io, a: std.mem.Allocator) void {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
+    q.cancel_pending = false;
     while (q.len > 0) q.remove(q.len - 1).release(a);
 }
 

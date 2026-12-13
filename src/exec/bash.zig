@@ -55,9 +55,14 @@ fn captureFile(io: Io, dir: Io.Dir) !Io.File {
     try dir.deleteFile(io, &name);
     return f;
 }
-fn signalGroup(pid: posix.pid_t, sig: posix.SIG) !void {
+fn signalGroup(pid: posix.pid_t, sig: posix.SIG, post_exit: bool) !void {
     std.debug.assert(pid > 1);
-    posix.kill(-pid, sig) catch |err| if (err != error.ProcessNotFound) return err;
+    posix.kill(-pid, sig) catch |err| switch (err) {
+        error.ProcessNotFound => {},
+        // Darwin may report EPERM when only the unreaped anchor remains.
+        error.PermissionDenied => if (!post_exit or builtin.os.tag != .macos) return err,
+        else => return err,
+    };
 }
 fn exited(pid: posix.pid_t) !bool {
     if (builtin.os.tag == .macos) {
@@ -110,16 +115,24 @@ fn supervise(io: Io, child: *const std.process.Child, deadline: i64, sink: *Sink
         const ms = now(io);
         if (exit_at == null and try exited(pid)) exit_at = ms;
         const task_cancel = if (io.checkCancel()) false else |_| true;
-        if ((opts.background == null or exit_at == null) and term_at == null and (task_cancel or opts.cancel.load(.acquire) or ms >= deadline)) {
-            state.cancelled = task_cancel or opts.cancel.load(.acquire);
-            state.timed_out = !state.cancelled;
-            try signalGroup(pid, .TERM);
+        // A dead background leader fixes its own status, not the lifetime of
+        // siblings still in the PGID (even with both pipes redirected).
+        const post_exit = opts.background != null and exit_at != null;
+        const cancel = task_cancel or opts.cancel.load(.acquire);
+        if (term_at == null and (post_exit or cancel or ms >= deadline)) {
+            if (!post_exit) {
+                state.cancelled = cancel;
+                state.timed_out = !cancel;
+            }
+            try signalGroup(pid, .TERM, post_exit);
             term_at = ms;
         }
-        // Keep the unreaped leader as the group identity throughout escalation, even when pipes reach EOF.
+        // Hold the unreaped anchor through escalation; keep the full grace
+        // period for cancellation/timeout initiated against a live leader.
         if (term_at) |at| {
-            if (kill_at == null and ms - at >= 2000) {
-                try signalGroup(pid, .KILL);
+            const grace_ms: i64 = if (state.cancelled or state.timed_out) 2000 else 50;
+            if (kill_at == null and ms - at >= grace_ms) {
+                try signalGroup(pid, .KILL, post_exit);
                 kill_at = ms;
             }
         }
@@ -207,7 +220,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     var sink: Sink = if (background) .{ .spilled = true, .limit = m.task.max_saved } else .{};
     // After spawn, all paths converge on exactly one wait. Don't let task cancellation interrupt the reap.
     const drained = supervise(io, &child, start + @as(i64, spec.timeout_s) * 1000, &sink, opts);
-    if (std.meta.isError(drained)) signalGroup(child.id.?, .KILL) catch {};
+    if (std.meta.isError(drained)) signalGroup(child.id.?, .KILL, false) catch {};
     const protection = io.swapCancelProtection(.blocked);
     const term = child.wait(io);
     _ = io.swapCancelProtection(protection);

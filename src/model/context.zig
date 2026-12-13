@@ -72,6 +72,16 @@ const Rows = struct {
     }
 };
 
+// Advance through either the prior row IDs or the typed authorization table.
+fn matchBackground(prior: anytype, cursor: *usize, id: []const u8) !usize {
+    while (cursor.* < prior.len) {
+        const i = cursor.*;
+        cursor.* += 1;
+        if (std.mem.eql(u8, id, prior[i].id)) return i;
+    }
+    return error.UnauthorizedBackground;
+}
+
 /// Compare two closed projections, not the journal or the next turn. Deleting a
 /// call and its results is compression; only surviving or added facts can differ.
 pub fn editSummary(gpa: A, before: []const u8, after: []const u8) !m.EditSummary {
@@ -81,7 +91,7 @@ pub fn editSummary(gpa: A, before: []const u8, after: []const u8) !m.EditSummary
     var users = std.StringHashMap(usize).init(a);
     var groups = std.StringHashMap(void).init(a);
     var outputs = std.StringHashMap([]const u8).init(a);
-    var events: std.ArrayList([]const u8) = .empty;
+    var events: std.ArrayList(struct { id: []const u8 }) = .empty;
     var old = try Rows.init(before);
     var new = try Rows.init(after);
     while (try old.next(a)) |row| switch (row.kind) {
@@ -91,7 +101,7 @@ pub fn editSummary(gpa: A, before: []const u8, after: []const u8) !m.EditSummary
         },
         .assistant => if (try row.callGroupKey(a)) |key| try groups.put(key, {}),
         .tool_output => try outputs.put(row.call_id orelse return error.InvalidRow, row.output orelse return error.InvalidRow),
-        .background_result => try events.append(a, row.id.?),
+        .background_result => try events.append(a, .{ .id = row.id.? }),
         .note => {},
     };
     var cursor: usize = 0;
@@ -112,11 +122,7 @@ pub fn editSummary(gpa: A, before: []const u8, after: []const u8) !m.EditSummary
             if (outputs.get(row.call_id orelse return error.InvalidRow)) |prior| if (std.mem.eql(u8, prior, output)) continue;
             altered += 1;
         },
-        .background_result => {
-            while (cursor < events.items.len and !std.mem.eql(u8, row.id.?, events.items[cursor])) cursor += 1;
-            if (cursor == events.items.len) return error.UnauthorizedBackground;
-            cursor += 1;
-        },
+        .background_result => _ = try matchBackground(events.items, &cursor, row.id.?),
         .note => {},
     };
     return .{
@@ -166,11 +172,8 @@ pub fn validateEdit(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, rese
         switch (row.kind) {
             .background_result => {
                 if (user != null) return error.OpenTurn;
-                const id = try row.backgroundId();
-                while (cursor < background.len and !std.mem.eql(u8, id, background[cursor].id)) cursor += 1;
-                if (cursor == background.len) return error.UnauthorizedBackground;
-                if (retained) |out| try out.append(gpa, background[cursor]);
-                cursor += 1;
+                const index = try matchBackground(background, &cursor, row.id.?);
+                if (retained) |out| try out.append(gpa, background[index]);
             },
             .user, .note => {
                 if (row.text == null) return error.InvalidRow;

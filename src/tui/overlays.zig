@@ -28,6 +28,7 @@ entries: std.ArrayList(Entry) = .empty,
 // App holds the view mutex for all modal input and painting. Keep ordinals,
 // never pointers into the growing transcript or copies of unselected logs.
 view: ?*View = null,
+background: bool = false,
 // Picker coordinates are visible positions. The pager retains a raw call
 // index and a small return bookmark, never the match list or log contents.
 back: ?Bookmark = null,
@@ -158,13 +159,13 @@ pub fn selectedCall(o: *const O) usize {
     return o.remap orelse if (o.selected < o.entryCount()) o.rawIndex(o.selected) else 0;
 }
 pub fn focusedCall(o: *const O) ?usize {
-    if (o.kind != .logs and o.kind != .pager and o.kind != .command) return null;
+    if (o.background or (o.kind != .logs and o.kind != .pager and o.kind != .command)) return null;
     const ui = o.view orelse return null;
     const i = if (o.kind == .logs) o.selectedCall() else o.selected;
     return if (i < ui.calls.items.len) ui.callAt(i).serial else null;
 }
 pub fn followCall(o: *O, serial: ?usize) void {
-    if (o.kind != .logs and o.kind != .pager and o.kind != .command) return;
+    if (o.background or (o.kind != .logs and o.kind != .pager and o.kind != .command)) return;
     const ui = o.view orelse return;
     var raw = if (o.kind == .logs) o.selectedCall() else o.selected;
     if (serial != null and o.focusedCall() != serial) {
@@ -220,7 +221,7 @@ pub fn logs(a: A, ui: *View, selected: usize, origin: ?Bookmark) O {
     return .{ .kind = .logs, .view = ui, .a = a, .only = saved.only, .find = .{ .query = saved.query }, .top = saved.top, .selected = selected, .remap = if (origin != null) selected else null };
 }
 fn backToLogs(o: *const O) bool {
-    return o.kind == .command or (o.kind == .pager and (o.back != null or o.entryCount() > 1));
+    return !o.background and (o.kind == .command or (o.kind == .pager and (o.back != null or o.entryCount() > 1)));
 }
 // Pin metadata when it fits. In a short window scroll it with the text
 // without adding host labels to the searchable/copyable body.
@@ -349,7 +350,7 @@ pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
     }
     // Use a separate document so even very long, multiline commands are
     // searchable and copyable, without contaminating the output clipboard.
-    if ((o.kind == .logs or o.kind == .pager) and k.matches('c', .{}) and o.selected < o.entryCount()) {
+    if (!o.background and (o.kind == .logs or o.kind == .pager) and k.matches('c', .{}) and o.selected < o.entryCount()) {
         var cmd: O = .{ .a = o.a, .kind = .command, .view = o.view, .selected = o.selectedCall(), .back = o.bookmark() };
         errdefer cmd.deinit();
         try cmd.body.replace(o.a, o.view.?.callAt(cmd.selected).cmd);
@@ -410,7 +411,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         .tree => "Rewind · committed boundary tree",
         .context => "Context · working/context.jsonl (read only)",
         .logs => "Bash calls · logs",
-        .pager => if (o.view == null and o.archive != null) "Background log pager" else "Bash log pager",
+        .pager => if (o.background) "Background log pager" else "Bash log pager",
         .command => "Bash command",
         .help => "Help · Hanu",
     };
@@ -499,7 +500,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     else
         try frame.print("{s}{s} y copy · / find · n/N next/prev · {s}", .{
             if (o.backToLogs()) @as([]const u8, " b calls ·") else "",
-            if (o.kind == .pager and o.view != null) @as([]const u8, " c command ·") else "",
+            if (o.kind == .pager and !o.background) @as([]const u8, " c command ·") else "",
             if (o.back != null) @as([]const u8, "Esc back · q closes") else "PgUp/PgDn · Home/End · wheel · Esc/q closes",
         });
     _ = pal.write(win, footer, 0, try Doc.single(frame, hint), .{ .fg = pal.subtle });

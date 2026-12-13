@@ -86,10 +86,10 @@ pub fn strict(comptime T: type, v: std.json.Value) !void {
             for (v.array.items) |item| try strict(p.child, item);
         },
         .@"enum" => if (T == m.NodeId) {
-            if (v != .number_string or v.number_string[0] == '-') return error.InvalidTask;
-        } else if (v != .string) return error.InvalidTask,
+            try strict(u64, v);
+        } else if (v != .string or std.meta.stringToEnum(T, v.string) == null) return error.InvalidTask,
         .int => {
-            if (v != .number_string) return error.InvalidTask;
+            if (v != .number_string or v.number_string.len == 0) return error.InvalidTask;
             for (v.number_string) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidTask;
         },
         .bool => if (v != .bool) return error.InvalidTask,
@@ -210,4 +210,19 @@ test "strict native task tokens and limits; cancellation does not free running c
     try t.expectError(error.InvalidTask, fold(s, st));
     ops[15] = .{ .op = .cancel, .id = "bg-1-1-3" };
     try t.expectError(error.AlreadyFinished, fold(s, st));
+}
+
+test "handoff enums require names and origin heads require unsigned integer tokens" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]Text{ "\"0\"", "\"1\"", "0", "1" }) |tag| {
+        const wire = try a.print("{{\"op\":{s},\"id\":\"bg-1-1-1\"}}", .{tag});
+        try t.expectError(error.InvalidTask, decode(Op, a, wire));
+    }
+    try t.expect((try decode(Op, a, "{\"op\":\"cancel\",\"id\":\"bg-1-1-1\"}")).op == .cancel);
+    for ([_]Text{ "", "-1", "1.0", "1e0" }) |token| try t.expectError(error.InvalidTask, strict(m.NodeId, .{ .number_string = token }));
+    try t.expectError(error.InvalidTask, strict(m.NodeId, .{ .string = "1" }));
+    try strict(m.NodeId, .{ .number_string = "42" });
 }

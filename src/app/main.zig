@@ -54,13 +54,11 @@ pub fn main(init: std.process.Init) !u8 {
         return if (command == .help) 0 else 2;
     }
     if (command == .task) {
-        const reply = runtime.taskCli(arena, init.io, init.environ_map, parsed.flags) catch |err| {
+        const watch = runtime.taskCli(arena, init.io, init.environ_map, parsed.flags, out) catch |err| {
             std.log.err("{t}", .{err});
             return 1;
         };
-        try out.print("{s}\n", .{reply.text});
-        try out.flush();
-        if (reply.watch) try std.Io.File.stderr().writeStreamingAll(init.io, "staged, not started\n");
+        if (watch) std.Io.File.stderr().writeStreamingAll(init.io, "staged, not started\n") catch {};
         return 0;
     }
     const session = parsed.session;
@@ -98,7 +96,10 @@ pub fn main(init: std.process.Init) !u8 {
             if (parsed.role) |role| if (role != identity.role) return error.RoleMismatch;
             const advisor: config.advisor.Override = if (identity.role == .advisor) try config.advisor.load(arena, init.io, cfg.home) else .{};
             const key = if (interactive or prompt != null) init.environ_map.get(cfg.settings.api_key_env) orelse "" else "";
-            if (!interactive and prompt != null and key.len == 0 and try runtime.control(prompt.?) == null) {
+            if (!interactive and prompt != null and key.len == 0 and (runtime.control(prompt.?) catch |err| {
+                std.log.err("{t}", .{err});
+                return 1;
+            }) == null) {
                 try out.writeAll(if (json) "{\"skip\":\"missing credential; no request sent\"}\n" else "SKIP: missing credential; no request sent\n");
                 try out.flush();
                 return 77;

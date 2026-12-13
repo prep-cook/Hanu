@@ -210,6 +210,8 @@ test "developer background replay is typed and cannot promote command or stdout 
     input.background = &.{};
     try t.expectError(error.UnauthorizedBackground, c.encode(a, .ws, input, null));
     input.background = &.{result};
+    const duplicate: c.Input = .{ .model = "test", .history = &.{ history[3], history[3] }, .background = &.{ result, result } };
+    try t.expectError(error.UnauthorizedBackground, c.encode(a, .ws, duplicate, null));
     history[3].opaque_refs = &.{};
     try t.expectError(error.InvalidBackground, c.encode(a, .ws, input, null));
     try t.expectError(error.InvalidBackground, c.rows(a, "{\"kind\":\"background_result\",\"id\":\"bg-419-2-1\",\"text\":null}", null));

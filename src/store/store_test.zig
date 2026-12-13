@@ -1093,11 +1093,12 @@ test "identity tokens reject ordinal roles and quoted or fractional versions bef
 }
 
 const task_id = "bg-2-1-1";
-fn register(s: *S, a: std.mem.Allocator) !m.task.Token {
+fn register(s: *S, a: std.mem.Allocator, before: ?*[]const u8) !m.task.Token {
     var g = try s.begin(a);
     const cmd = "echo staged";
     const call: m.Call = .{ .call_id = "reg", .args = .{ .command = cmd } };
     try s.markIntent(g, .{ .call_id = call.call_id });
+    if (before) |out| out.* = try s.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
     g.background = .{ .new = &.{.{ .slot = 2, .id = task_id, .timeout_s = 120, .command_hash = m.BlobHash.of(cmd) }} };
     const result = try s.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{call} } }, .{ .tool_exec = .{ .call_id = call.call_id, .exit_code = 0 } } }, 1);
     return .{ .slot = 2, .generation = 3, .control = 2, .id = m.BlobHash.of(task_id), .branch = m.BlobHash.of("main"), .origin_head = result.head };
@@ -1116,7 +1117,7 @@ test "pending_bg without local ownership is EffectsUnknown; only ack clears both
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
         defer s.close();
-        const token = try register(&s, a);
+        const token = try register(&s, a, null);
         try t.expect(s.unknown());
         try t.expectError(error.EffectsUnknown, s.begin(a));
         s.claim(token);
@@ -1150,8 +1151,8 @@ test "crash cuts: unpublished registration, unowned pending, unpublished settlem
         {
             var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
             defer s.close();
-            const before = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
-            const token = try register(&s, a);
+            var before: []const u8 = undefined;
+            const token = try register(&s, a, &before);
             const pending = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
             if (cut >= 2) {
                 s.claim(token);
@@ -1166,7 +1167,12 @@ test "crash cuts: unpublished registration, unowned pending, unpublished settlem
         }
         var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor });
         defer s.close();
-        try t.expectEqual(cut == 1 or cut == 2, s.unknown());
+        try t.expectEqual(cut != 3, s.unknown());
+        if (cut == 0) {
+            try t.expectEqualStrings("reg", s.meta.intents[0]);
+            try t.expect(s.meta.pending_bg.len == 0 and s.meta.head == .root);
+            try t.expect(!s.boundary(s.ends.items[1]));
+        }
         try t.expectEqual(@as(usize, @intFromBool(cut == 0 or cut == 2)), s.meta.unpublished.len);
         const snap = try s.snapshot(a);
         try t.expectEqualStrings(snap.bytes, try s.working.readFileAlloc(t.io, "context.jsonl", a, .unlimited));
@@ -1188,12 +1194,12 @@ test "invalid pending metadata fails before repairing the tail" {
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
         defer s.close();
-        _ = try register(&s, a);
+        _ = try register(&s, a, null);
         meta = try std.json.parseFromSliceLeaky(S.Meta, a, try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited), .{});
         try s.journal.writePositionalAll(t.io, "TORN", try s.journal.length(t.io));
     }
     const orig = meta.pending_bg[0];
-    for (0..9) |case| {
+    for (0..10) |case| {
         var p = orig;
         switch (case) {
             0 => p.slot = 4,
@@ -1203,13 +1209,15 @@ test "invalid pending metadata fails before repairing the tail" {
             4 => p.timeout_s = 0,
             5 => p.origin_head = .root,
             6 => p.id = "bg-2-2-1",
-            7, 8 => {},
+            7, 8, 9 => {},
             else => unreachable,
         }
-        const many: [5]S.PendingBg = @splat(p);
+        var many: [5]S.PendingBg = @splat(p);
+        if (case == 7) many[1].id = "bg-2-1-2"; // only slot collides
+        if (case == 8) many[1].slot = 1; // only ID collides
         meta.pending_bg = many[0..switch (case) {
-            7 => @as(usize, 2),
-            8 => 5,
+            7, 8 => @as(usize, 2),
+            9 => 5,
             else => 1,
         }];
         try tmp.dir.writeFile(t.io, .{ .sub_path = "meta.json", .data = try std.json.Stringify.valueAlloc(a, meta, .{}) });
@@ -1227,7 +1235,7 @@ test "authorization is the ordered parent projection; deleting a result survives
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
         defer s.close();
-        const token = try register(&s, a);
+        const token = try register(&s, a, null);
         s.claim(token);
         try finish(&s, token);
         const head = s.meta.head;
@@ -1236,6 +1244,7 @@ test "authorization is the ordered parent projection; deleting a result survives
         try t.expectEqual(1, snap.budget.usage.turn);
         try t.expect(std.mem.endsWith(u8, snap.bytes, line));
         try t.expectError(error.UnauthorizedBackground, m.context.validateWorkingContext(a, line, &.{}));
+        try t.expectError(error.UnauthorizedBackground, m.context.editSummary(a, snap.bytes, line ++ line));
         for ([_][]const u8{ line ++ line, "{\"kind\":\"background_result\",\"id\":\"bg-2-1-1\",\"text\":null}", "{\"kind\":\"user\",\"text\":\"open\"}\n" ++ line, "{\"kind\":\"background_result\",\"id\":\"bg-2-1-2\"}" }) |bad| {
             const g = try s.begin(a);
             try fs.atomic(t.io, s.working, "context.jsonl", bad);
@@ -1267,15 +1276,30 @@ test "pending reserves 128 bytes even on edit fallback and keeps capacity for re
     const a = ar.allocator();
     var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
     defer s.close();
-    const token = try register(&s, a);
+    const token = try register(&s, a, null);
     s.claim(token);
     const snap = try s.snapshot(a);
+    const empty = [_]m.NodeKind{.{ .model_turn = .{} }};
     const overhead = "{\"kind\":\"assistant\",\"text\":\"\"}\n".len;
-    const data = try a.alloc(u8, m.context.max_bytes - snap.bytes.len - overhead - 127);
+    const g = try s.begin(a);
+    const draft = try a.alloc(u8, m.context.max_bytes - overhead - 127);
+    const prefix = "{\"kind\":\"note\",\"text\":\"";
+    const suffix = "\"}\n";
+    @memset(draft, 'x');
+    @memcpy(draft[0..prefix.len], prefix);
+    @memcpy(draft[draft.len - suffix.len ..], suffix);
+    try fs.atomic(t.io, s.working, "context.jsonl", draft);
+    const fallback = try s.commit(g, &empty, 0);
+    try t.expect(fallback.edit == null and fallback.diagnostic.?.err == error.ContextTooLarge and fallback.diagnostic.?.at == .projection);
+    try t.expectEqual(snap.bytes.len + overhead, fallback.budget.file.bytes);
+    try t.expectEqual(1, s.meta.pending_bg.len);
+    const resealed = try s.snapshot(a);
+    try t.expect(std.mem.startsWith(u8, resealed.bytes, snap.bytes));
+    const data = try a.alloc(u8, m.context.max_bytes - resealed.bytes.len - overhead - 127);
     @memset(data, 'x');
     const too_big = [_]m.NodeKind{.{ .model_turn = .{ .assistant_text = data } }};
     try t.expectError(error.ContextTooLarge, s.commit(try s.begin(a), &too_big, 0));
-    try t.expect(s.meta.head == token.origin_head and !s.active);
+    try t.expect(s.meta.head == fallback.head and !s.active);
     _ = try s.commit(try s.begin(a), &.{.{ .model_turn = .{ .assistant_text = data[0 .. data.len - 1] } }}, 1);
     try t.expectEqual(m.context.max_bytes - 128, (try s.snapshot(a)).bytes.len);
     try finish(&s, token);
@@ -1291,22 +1315,24 @@ test "handoff state inode lock, strict typed files, sealed and replaced paths" {
     var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
     defer s.close();
     var env = std.process.Environ.Map.init(a);
+    var buf: [256]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
     const ls = &.{"ls"};
     const watch = &.{ "watch", "--", "echo hi" };
-    try t.expectError(error.TaskUnavailable, S.Handoff.cli(a, t.io, &env, ls));
+    try t.expectError(error.TaskUnavailable, S.Handoff.cli(a, t.io, &env, ls, &out));
     for (0..8) |case| {
         const h = try S.Handoff.create(a, t.io, s.working, .initial, 1, if (case == 0) 1 else 64, &.{});
         defer h.close();
         try env.put("HANU_TASK_STATE", h.state_path);
         try env.put("HANU_TASK_STAGING", h.staging_path);
-        const id = try S.Handoff.cli(a, t.io, &env, watch);
-        try t.expect(id.watch);
-        try t.expectEqualStrings("bg-1-1-1", id.text);
+        out.end = 0;
+        try t.expect(try S.Handoff.cli(a, t.io, &env, watch, &out));
+        try t.expectEqualStrings("bg-1-1-1\n", out.buffered());
         switch (case) {
             0 => {
-                try t.expectError(error.TaskLimit, S.Handoff.cli(a, t.io, &env, watch));
+                try t.expectError(error.TaskLimit, S.Handoff.cli(a, t.io, &env, watch, &out));
                 try t.expectEqual(1, (try h.seal(a)).ops.len);
-                try t.expectError(error.TaskUnavailable, S.Handoff.cli(a, t.io, &env, ls));
+                try t.expectError(error.TaskUnavailable, S.Handoff.cli(a, t.io, &env, ls, &out));
                 continue;
             },
             1 => try fs.atomic(t.io, h.dir, "state.json", h.original),
@@ -1323,7 +1349,7 @@ test "handoff state inode lock, strict typed files, sealed and replaced paths" {
             },
             7 => {
                 try h.lock.lock(t.io, .exclusive);
-                try t.expectError(error.TaskBusy, S.Handoff.cli(a, t.io, &env, watch));
+                try t.expectError(error.TaskBusy, S.Handoff.cli(a, t.io, &env, watch, &out));
                 h.lock.unlock(t.io);
                 try t.expectEqual(1, (try h.seal(a)).ops.len);
                 continue;
@@ -1331,5 +1357,134 @@ test "handoff state inode lock, strict typed files, sealed and replaced paths" {
             else => unreachable,
         }
         if (h.seal(a)) |_| return error.AcceptedChangedFile else |_| {}
+    }
+}
+
+test "failed stdout rolls back watch and cancel under the state lock" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+    defer s.close();
+    var env = std.process.Environ.Map.init(a);
+    const watch = &.{ "watch", "--", "true" };
+    for ([_]bool{ false, true }) |cancel| {
+        const h = try S.Handoff.create(a, t.io, s.working, .initial, 1, 64, &.{});
+        defer h.close();
+        try env.put("HANU_TASK_STATE", h.state_path);
+        try env.put("HANU_TASK_STAGING", h.staging_path);
+        var ok = std.Io.Writer.Discarding.init(&.{});
+        if (cancel) try t.expect(try S.Handoff.cli(a, t.io, &env, watch, &ok.writer));
+        const before = try h.dir.readFileAlloc(t.io, "staging.json", a, .unlimited);
+        var failing = std.Io.Writer.failing;
+        try t.expectError(error.WriteFailed, S.Handoff.cli(a, t.io, &env, if (cancel) &.{ "cancel", "bg-1-1-1" } else watch, &failing));
+        const after = try h.dir.readFileAlloc(t.io, "staging.json", a, .unlimited);
+        const sealed = try h.seal(a);
+        try t.expectEqual(@as(usize, @intFromBool(cancel)), sealed.ops.len);
+        try t.expectEqualStrings(before, after);
+    }
+}
+
+test "handoff and archive allow inherited setgid only on private directories" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+    defer s.close();
+    try s.working.setPermissions(t.io, .fromMode(0o2700));
+    try s.dir.setPermissions(t.io, .fromMode(0o2700));
+    const h = try S.Handoff.create(a, t.io, s.working, .initial, 1, 64, &.{});
+    defer h.close();
+    const f = try S.createBackgroundArchive(t.io, s.dir, task_id);
+    defer f.close(t.io);
+    const bg = try s.dir.openDir(t.io, "artifacts/bg", .{ .iterate = true });
+    defer bg.close(t.io);
+    // Also exercise a filesystem which doesn't propagate setgid at mkdir.
+    try bg.setPermissions(t.io, .fromMode(0o2700));
+    (try S.createBackgroundArchive(t.io, s.dir, "bg-2-1-2")).close(t.io);
+    for ([_]u16{ 0o750, 0o770, 0o1700 }) |mode| {
+        try h.dir.setPermissions(t.io, .fromMode(mode));
+        try t.expectError(error.TaskUnavailable, h.seal(a));
+        try bg.setPermissions(t.io, .fromMode(mode));
+        try t.expectError(error.InvalidArtifact, S.createBackgroundArchive(t.io, s.dir, "bg-2-1-3"));
+    }
+    try h.dir.setPermissions(t.io, .fromMode(0o2700));
+    _ = try h.seal(a);
+}
+
+test "releaseGuard fences stale owners and preserves unmatched foreground intents" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+    defer s.close();
+    const empty = try s.begin(a);
+    s.releaseGuard(empty);
+    try t.expect(!s.active and !s.unknown());
+    try t.expectEqual(0, try s.acknowledgeEffects());
+    const g = try s.begin(a);
+    try s.markIntent(g, .{ .call_id = "no-receipt" });
+    s.releaseGuard(empty);
+    try t.expect(s.active and !s.unknown());
+    s.releaseGuard(g);
+    try t.expect(!s.active and s.unknown());
+    try t.expectEqualStrings("no-receipt", s.meta.intents[0]);
+    try t.expectError(error.EffectsUnknown, s.begin(a));
+    try t.expectEqual(1, try s.acknowledgeEffects());
+}
+
+test "unpublished result ancestor invalidates log and recovery before tail repair" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+        defer s.close();
+        const token = try register(&s, a, null);
+        s.claim(token);
+        try finish(&s, token);
+        const result = s.meta.head;
+        _ = try s.commit(try s.begin(a), &turn, 0);
+        var meta = s.meta;
+        meta.unpublished = &.{result};
+        try fs.atomic(t.io, s.dir, "meta.json", try std.json.Stringify.valueAlloc(a, meta, .{}));
+        try s.journal.writePositionalAll(t.io, "TORN", try s.journal.length(t.io));
+    }
+    var log = std.Io.Writer.Allocating.init(a);
+    try t.expectError(error.InvalidMeta, S.writeLog(t.allocator, t.io, tmp.dir, &log.writer));
+    try t.expectEqual(0, log.written().len);
+    try t.expectError(error.InvalidMeta, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor }));
+    try t.expect(std.mem.endsWith(u8, try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited), "TORN"));
+}
+
+test "ingest rejects open tool groups and duplicate background results even beyond the watermark" {
+    for ([_]bool{ false, true }) |open| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        {
+            var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+            defer s.close();
+            const token = try register(&s, a, null);
+            s.claim(token);
+            try finish(&s, token);
+            const parent = try s.tree().get(s.meta.head);
+            const bad: m.NodeKind = if (open) .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "open", .args = .{ .command = "true" } }} } } else parent.kind;
+            const nodes = [_]m.EventNode{.{ .id = @fromBackingInt(@intCast(s.nodes.items.len)), .parent_id = parent.id, .kind = bad }};
+            const canon = try std.json.Stringify.valueAlloc(a, nodes, .{});
+            const record = try a.print("{{\"hash\":\"{s}\",\"nodes\":{s}}}\n", .{ m.BlobHash.of(canon).hex(), canon });
+            try s.journal.writePositionalAll(t.io, record, try s.journal.length(t.io));
+        }
+        try t.expectError(if (open) error.UnclosedCalls else error.InvalidBackground, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor }));
     }
 }
