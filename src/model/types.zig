@@ -60,6 +60,7 @@ pub const MeterSnapshot = struct {
 pub const Budget = struct {
     usage: MeterSnapshot = .{},
     capacity: u64 = 0,
+    soft_budget: u64 = 0,
     last_in: ?u64 = null,
     last_cached: ?u64 = null,
     last_out: ?u64 = null,
@@ -68,9 +69,10 @@ pub const Budget = struct {
     lineage_users: usize = 0,
     context_edits: u64 = 0,
 
-    pub fn configured(b: Budget, window: u64) Budget {
+    pub fn configured(b: Budget, window: u64, soft: u64) Budget {
         var view = b;
         view.capacity = window;
+        view.soft_budget = soft;
         return view;
     }
 
@@ -100,6 +102,17 @@ pub const Budget = struct {
 
     pub fn inputPercent(b: Budget) ?u8 {
         return if (b.last_stale) null else percent(b.last_in, b.capacity);
+    }
+
+    /// Unlike the capacity bar, a soft budget reports the full overrun.
+    pub fn softPercent(b: Budget) ?u64 {
+        if (b.soft_budget == 0 or b.last_stale) return null;
+        const used = b.last_in orelse return null;
+        return @intCast(@as(u128, used) * 100 / b.soft_budget);
+    }
+
+    pub fn softExceeded(b: Budget) bool {
+        return !b.last_stale and b.soft_budget != 0 and (b.last_in orelse 0) >= b.soft_budget;
     }
 
     pub fn cachePercent(b: Budget) ?u8 {

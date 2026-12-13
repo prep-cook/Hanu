@@ -1238,8 +1238,9 @@ fn identity(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8) !vo
         pal.fill(w, y, x + fill, x + 8, "─", .{ .fg = pal.border });
         x += bar;
     }
-    if (show_pct) x = pal.write(w, y, x, percent, .{ .fg = pal.subtle });
-    _ = pal.write(w, y, x, core, .{ .fg = if (hot) pal.warning else pal.subtle });
+    const fg = if (hot or (!file and b.softExceeded())) pal.warning else pal.subtle;
+    if (show_pct) x = pal.write(w, y, x, percent, .{ .fg = fg });
+    _ = pal.write(w, y, x, core, .{ .fg = fg });
 }
 fn welcome(a: A, pal: *const theme.Palette, w: v.Window, cwd: []const u8, model: []const u8) !void {
     _ = brand(pal, w, 0);
@@ -2369,7 +2370,7 @@ test "one bottom bar keeps input share, not exact telemetry, separate from statu
         if (cols == 17) try t.expect(mem.endsWith(u8, status, "^O · ^P"));
         if (cols == 10) try t.expect(mem.endsWith(u8, status, "^P"));
     }
-    try ui.update(.{ .budget = b.configured(0) });
+    try ui.update(.{ .budget = b.configured(0, 0) });
     try ui.render(a, screen, &editor);
     const unknown = try rowText(a, screen, 8);
     try t.expect(mem.find(u8, unknown, "150.2k/?") != null);
@@ -2390,6 +2391,35 @@ test "clock boundaries and steering stay on the status row" {
     }
 }
 
+test "soft threshold changes only the footer usage color, not the bar or text" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const w = try testWindow(a, 100, 9);
+    const pal = ui.palette();
+    var baseline: ?[]const u8 = null;
+    for ([_]u64{ 0, 44, 43, 30 }, [_]bool{ false, false, true, true }) |soft, warn| {
+        try ui.update(.{ .budget = .{ .capacity = 100, .last_in = 43, .soft_budget = soft } });
+        try ui.render(a, w, &.{});
+        const line = try rowText(a, w, 8);
+        if (baseline) |text| try t.expectEqualStrings(text, line) else baseline = line;
+        const at = mem.find(u8, line, "━━━───── ~43%  43/100").?;
+        const x = theme.width(line[0..at]);
+        try t.expectEqual(pal.accent, w.readCell(x, 8).?.style.fg);
+        try t.expectEqual(pal.border, w.readCell(x + 7, 8).?.style.fg);
+        const color = if (warn) pal.warning else pal.subtle;
+        try t.expectEqual(color, w.readCell(x + 9, 8).?.style.fg);
+        try t.expectEqual(color, w.readCell(x + 15, 8).?.style.fg);
+    }
+    try ui.update(.{ .budget = .{ .soft_budget = 1 } });
+    try ui.render(a, w, &.{});
+    const line = try rowText(a, w, 8);
+    const at = mem.find(u8, line, "—/?").?;
+    try t.expectEqual(pal.subtle, w.readCell(theme.width(line[0..at]), 8).?.style.fg);
+}
+
 test "footer replaces stale share with file size and warns from exactly six MiB" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -2397,7 +2427,7 @@ test "footer replaces stale share with file size and warns from exactly six MiB"
     const a = ar.allocator();
     var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     const w = try testWindow(a, 120, 9);
-    const root: m.Budget = .{ .capacity = 100 };
+    const root: m.Budget = .{ .capacity = 100, .soft_budget = 43 };
     var b = root.measured(.{ .input = 43, .output = 6 });
     const threshold = 6 * 1024 * 1024;
     for ([_]bool{ false, true }) |stale| {

@@ -90,15 +90,17 @@ fn contextInfo(a: A, head: m.NodeId, b: m.Budget, blobs: usize, shell: m.ShellSn
     var cached: [20]u8 = undefined;
     var output: [20]u8 = undefined;
     var cap: [25]u8 = undefined;
+    var soft: [64]u8 = undefined;
     var price: [24]u8 = undefined;
     var info: Io.Writer.Allocating = .init(a);
     const w = &info.writer;
     try w.print("head #{d} · {d} rows · {d} notes · {d} opaque blobs · {d} context edits\n", .{ @backingInt(head), f.rows, f.notes, blobs, b.context_edits });
     try w.print("file {d} bytes / {d} MiB ({s}) · users {d} · lineage_users {d}{s}\n", .{ f.bytes, f.limit / (1024 * 1024), fill, f.users, b.lineage_users, provenance });
-    try w.print("last in {s}/{s} · {s} · cached {s} · out {s}\n", .{
+    try w.print("last in {s}/{s} · {s}{s} · cached {s} · out {s}\n", .{
         m.feedback.amount(&input, b.last_in),
         m.feedback.capacity(&cap, b.capacity),
         try m.feedback.inputShare(a, b),
+        m.feedback.softShare(&soft, b, .human),
         m.feedback.lastCached(&cached, b),
         m.feedback.amount(&output, b.last_out),
     });
@@ -120,7 +122,7 @@ pub fn context(a: A, r: *rt, ui: *const View) !O {
         for (row.refs()) |ref| try refs.put((try m.BlobHash.parse(ref)).digest, {});
     }
     o.info.mode = .prose;
-    try o.info.replace(a, try contextInfo(tmp, r.session.meta.head, snap.budget.configured(r.budget.capacity), refs.count(), snap.shell));
+    try o.info.replace(a, try contextInfo(tmp, r.session.meta.head, snap.budget.configured(r.budget.capacity, r.budget.soft_budget), refs.count(), snap.shell));
     const wire = if (ui.seq == 0) ui.wire else try tmp.print("{s}#{d}", .{ ui.wire, ui.seq });
     try o.info.append(a, try tmp.print(" · {s}", .{wire}));
     try o.body.replace(a, snap.bytes);
@@ -885,12 +887,15 @@ test "context ledger separates last and cumulative usage, unknowns and lineage d
         "Σ in 30 · cached 15 (50%) · out 9 · cost ? · turn 3",
         "cwd /repo · env_delta 1",
     }) |field| try t.expect(std.mem.find(u8, info, field) != null);
+    b.soft_budget = 10;
+    try t.expect(std.mem.find(u8, try contextInfo(a, .root, b, 2, shell), "last in 12/60(cfg) · ~20% · soft 10 (120%) · cached 5") != null);
     b.last_cached = 0;
     try t.expect(std.mem.find(u8, try contextInfo(a, .root, b, 2, shell), "cached 0* · out 4") != null);
     b.last_stale = true;
     b.usage.cost_microusd = 2500001;
     const stale = try contextInfo(a, .root, b, 2, shell);
     try t.expect(std.mem.find(u8, stale, "pre-edit (stale)") != null and std.mem.find(u8, stale, "~20%") == null);
+    try t.expect(std.mem.find(u8, stale, " · soft 10 (pre-edit (stale)) · cached ?") != null);
     try t.expect(std.mem.find(u8, stale, "cost $2.500001") != null);
     try t.expect(std.mem.find(u8, stale, "cached ? · out 4") != null);
 }

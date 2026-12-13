@@ -39,7 +39,14 @@ pub const Meta = struct {
     }
 };
 const Record = struct { hash: []const u8, nodes: []const m.EventNode };
-pub const Guard = struct { epoch: m.Epoch, pre_head: m.NodeId, pre_hash: m.BlobHash, snapshot: c.WorkingSnapshot };
+pub const Guard = struct {
+    epoch: m.Epoch,
+    pre_head: m.NodeId,
+    pre_hash: m.BlobHash,
+    snapshot: c.WorkingSnapshot,
+    // Per-batch input to commit, never part of the snapshot or journal usage.
+    soft_budget: u64 = 0,
+};
 const zero_hash = m.BlobHash{ .digest = @splat(0) };
 io: Io,
 gpa: A,
@@ -439,7 +446,7 @@ fn readEdit(s: *Session, a: A, g: Guard) !fs.Read {
 /// Seal results against the closed baseline that will actually be published.
 /// Only here do we know whether an edit was accepted. Always start from raw
 /// receipts, including when a too-large edit falls back to the original file.
-fn seal(a: A, base: *const c.WorkingSnapshot, edited: ?c.FileStats, turn: []const m.NodeKind, nodes: []m.EventNode, last_tool: ?usize) !void {
+fn seal(a: A, base: *const c.WorkingSnapshot, edited: ?c.FileStats, turn: []const m.NodeKind, nodes: []m.EventNode, last_tool: ?usize, soft_budget: u64) !void {
     var shell = base.shell;
     var view = base.budget;
     const last_edit = if (edited != null) view.usage.turn else base.last_edit_turn;
@@ -447,7 +454,7 @@ fn seal(a: A, base: *const c.WorkingSnapshot, edited: ?c.FileStats, turn: []cons
         node.kind = kind;
         switch (kind) {
             .model_turn => |v| if (v.status == .completed) {
-                view = view.measured(v.usage).configured(v.usage.capacity).projected(edited orelse view.file, last_edit);
+                view = view.measured(v.usage).configured(v.usage.capacity, soft_budget).projected(edited orelse view.file, last_edit);
             },
             .tool_exec => |tool| {
                 shell = try c.afterTool(shell, tool);
@@ -501,7 +508,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     const summary = if (edited != null) try c.editSummary(s.gpa, g.snapshot.bytes, edit.bytes) else null;
     const budget = while (true) {
         const nodes = if (edited != null) storage else storage[1..];
-        try seal(a, &g.snapshot, edited, turn, storage[1..], last_tool);
+        try seal(a, &g.snapshot, edited, turn, storage[1..], last_tool, g.soft_budget);
         if (diagnosis) |why| {
             try fs.atomic(s.io, s.working, "context.jsonl.rejected", edit.bytes);
             try fs.atomic(s.io, s.working, "context.jsonl", g.snapshot.bytes);
@@ -526,7 +533,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
             }
             // A full baseline may fit the result but not its extra rejection annotation.
             if (diagnosis != null) {
-                try seal(a, &g.snapshot, null, turn, nodes, last_tool);
+                try seal(a, &g.snapshot, null, turn, nodes, last_tool, g.soft_budget);
                 if (s.publish(a, nodes)) |view| break view else |plain| if (plain != error.ContextTooLarge or !s.usable) return plain;
             }
             // All intents matched live results above. No journal mutation; never do this on recovery.

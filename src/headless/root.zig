@@ -463,3 +463,20 @@ test "plain budget and edit reports are complete, one line each and never silent
     try t.expectEqual(1, std.mem.count(u8, text, "~40%"));
     try t.expect(std.mem.find(u8, text, "$0") == null and std.mem.findScalar(u8, text, 27) == null);
 }
+
+test "plain soft share and JSON budget use the same measurement, never journal usage" {
+    const t = std.testing;
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var v: View = .{ .a = t.allocator, .out = &out.writer, .tty = null, .host = "local", .json = false };
+    const b: m.Budget = .{ .soft_budget = 40, .last_in = 52 };
+    try View.emit(&v, .{ .budget = b });
+    try t.expect(std.mem.find(u8, out.written(), " · soft 40 (130%) · ") != null);
+    const offset = out.written().len;
+    v.json = true;
+    try View.emit(&v, .{ .budget = b });
+    const row = try std.json.parseFromSlice(struct { budget: m.Budget }, t.allocator, out.written()[offset..], .{});
+    defer row.deinit();
+    try t.expectEqualDeep(b, row.value.budget);
+    try t.expectEqual(1, std.mem.count(u8, out.written()[offset..], "\"soft_budget\""));
+}

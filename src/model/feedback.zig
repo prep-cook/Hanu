@@ -109,12 +109,28 @@ fn cwdTag(buf: *[256]u8, path: []const u8) []const u8 {
     return std.fmt.bufPrint(buf, " cwd={f}", .{std.json.fmt(path, .{ .escape_unicode = true })}) catch " cwd=?";
 }
 
+const stale_share = "pre-edit (stale)";
+
+/// Include the separator here so an unconfigured budget leaves no trace.
+pub fn softShare(buf: *[64]u8, b: m.Budget, audience: enum { model, human }) []const u8 {
+    if (b.soft_budget == 0) return "";
+    var rate: [21]u8 = undefined;
+    const share = if (b.softPercent()) |pct|
+        std.fmt.bufPrint(&rate, "{d}%", .{pct}) catch unreachable
+    else if (audience == .human and b.last_stale) stale_share else "?";
+    return switch (audience) {
+        .model => std.fmt.bufPrint(buf, " soft={d}({s})", .{ b.soft_budget, share }),
+        .human => std.fmt.bufPrint(buf, " · soft {d} ({s})", .{ b.soft_budget, share }),
+    } catch unreachable;
+}
+
 /// Seal only new receipts. Historical output (including its meter) is data.
 pub fn formatForModel(a: A, b: m.Budget, tool: m.ToolExec, cwd: ?[]const u8) ![]const u8 {
     var path: [256]u8 = undefined;
     var cached: [20]u8 = undefined;
     var input: [20]u8 = undefined;
     var cap: [25]u8 = undefined;
+    var soft: [64]u8 = undefined;
     var price: [24]u8 = undefined;
     var exit: [8]u8 = undefined;
     const result = switch (tool.state()) {
@@ -124,16 +140,15 @@ pub fn formatForModel(a: A, b: m.Budget, tool: m.ToolExec, cwd: ?[]const u8) ![]
         .queued, .running, .not_started, .unknown => unreachable,
     };
     const u = b.usage;
-    return a.print("{s}\n[meter last_in={s}/{s} last_cached={s} file={d}/{d} total={d}/{d}/{d} cost={s} turn={d} elapsed={d}s result={s}{s}]", .{
-        tool.head_tail_output, if (b.last_stale) "(pre-edit)" else amount(&input, b.last_in), capacity(&cap, b.capacity), lastCached(&cached, b),
-        b.file.bytes,          b.file.limit,                                                  u.input,                    u.cached,
-        u.output,              cost(&price, u.cost_microusd),                                 u.turn,                     u.elapsed_s,
-        result,                if (cwd) |dir| cwdTag(&path, dir) else "",
+    return a.print("{s}\n[meter last_in={s}/{s}{s} last_cached={s} file={d}/{d} total={d}/{d}/{d} cost={s} turn={d} elapsed={d}s result={s}{s}]", .{
+        tool.head_tail_output,         if (b.last_stale) "(pre-edit)" else amount(&input, b.last_in), capacity(&cap, b.capacity), softShare(&soft, b, .model), lastCached(&cached, b),
+        b.file.bytes,                  b.file.limit,                                                  u.input,                    u.cached,                    u.output,
+        cost(&price, u.cost_microusd), u.turn,                                                        u.elapsed_s,                result,                      if (cwd) |dir| cwdTag(&path, dir) else "",
     });
 }
 
 pub fn inputShare(a: A, b: m.Budget) ![]const u8 {
-    if (b.last_stale) return "pre-edit (stale)";
+    if (b.last_stale) return stale_share;
     return if (b.inputPercent()) |pct| try a.print("~{d}%", .{pct}) else "?";
 }
 
@@ -142,15 +157,16 @@ pub fn budgetSummary(a: A, b: m.Budget) ![]const u8 {
     var cached: [20]u8 = undefined;
     var output: [20]u8 = undefined;
     var cap: [25]u8 = undefined;
+    var soft: [64]u8 = undefined;
     var price: [24]u8 = undefined;
     var rate: [4]u8 = undefined;
     const hit = if (b.cachePercent()) |pct| try std.fmt.bufPrint(&rate, "{d}%", .{pct}) else "?";
     const u = b.usage;
-    return a.print("last_in={s}{s}/{s} last_cached={s} last_out={s} · total_in={d} cached={d} ({s}) total_out={d} cost={s} turn={d} elapsed={d}s · file={d}/{d} bytes rows={d} notes={d} users={d} lineage_users={d}", .{
-        amount(&input, b.last_in), if (b.last_stale) "(pre-edit)" else "", capacity(&cap, b.capacity), lastCached(&cached, b), amount(&output, b.last_out),
-        u.input,                   u.cached,                               hit,                        u.output,               cost(&price, u.cost_microusd),
-        u.turn,                    u.elapsed_s,                            b.file.bytes,               b.file.limit,           b.file.rows,
-        b.file.notes,              b.file.users,                           b.lineage_users,
+    return a.print("last_in={s}{s}/{s} last_cached={s} last_out={s}{s} · total_in={d} cached={d} ({s}) total_out={d} cost={s} turn={d} elapsed={d}s · file={d}/{d} bytes rows={d} notes={d} users={d} lineage_users={d}", .{
+        amount(&input, b.last_in), if (b.last_stale) "(pre-edit)" else "", capacity(&cap, b.capacity), lastCached(&cached, b), amount(&output, b.last_out),   softShare(&soft, b, .human),
+        u.input,                   u.cached,                               hit,                        u.output,               cost(&price, u.cost_microusd), u.turn,
+        u.elapsed_s,               b.file.bytes,                           b.file.limit,               b.file.rows,            b.file.notes,                  b.file.users,
+        b.lineage_users,
     });
 }
 

@@ -239,3 +239,69 @@ test "provider options are layered, extra headers validated, skill paths usable 
     try t.expectEqual(@as(usize, 1), lines.len);
     try t.expect(mem.find(u8, lines[0], try tmp.dir.realPathFileAlloc(t.io, ".hanu/skills/ex/SKILL.md", a)) != null);
 }
+
+test "context budget resolves against the final window after all four layers merge" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try t.expectEqual(0, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_budget);
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data =
+        \\{"context_budget":0.5}
+    });
+    try t.expectEqual(100000, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-window", "200000" })).settings.context_budget);
+    try t.expectEqual(0, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", "0" })).settings.context_budget);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
+        \\{"context_window":201}
+    });
+    try t.expectEqual(101, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_budget);
+    try env.put("HANU_CONTEXT_WINDOW", "922000");
+    try t.expectEqual(461000, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_budget);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
+        \\{"context_budget":0}
+    });
+    try t.expectEqual(0, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_budget);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
+        \\{"context_budget":12345}
+    });
+    try t.expectEqual(12345, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_budget);
+    try env.put("HANU_CONTEXT_BUDGET", "0");
+    try t.expectEqual(0, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_budget);
+    try env.put("HANU_CONTEXT_BUDGET", "654");
+    try t.expectEqual(654, (try config.load(a, t.io, tmp.dir, &env, &.{})).settings.context_budget);
+    try env.put("HANU_CONTEXT_BUDGET", "0.25");
+    try t.expectEqual(50000, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-window", "200000" })).settings.context_budget);
+    try t.expectEqual(0, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", "0" })).settings.context_budget);
+    try t.expectEqual(1, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", "1" })).settings.context_budget);
+    try t.expectEqual(5, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", "0.5", "--context-window", "10" })).settings.context_budget);
+}
+
+test "context budget allows absolute tokens without a window but ratios must round inside it" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try t.expectError(error.MissingOptionValue, config.load(a, t.io, tmp.dir, &env, &.{"--context-budget"}));
+    try t.expectEqual(461000, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", "461000" })).settings.context_budget);
+    try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", "0.5" }));
+    try env.put("HANU_CONTEXT_WINDOW", "100");
+    try t.expectEqual(100, (try config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", "100" })).settings.context_budget);
+    for ([_][]const u8{ "101", "0.0001", "0.9999", "0.0", "1.0", "2.5", "-0.5", "NaN", "inf", "0.5e0", "5E-1", "0.5 ", " 1", "0.", ".5", "+1", "1_0", "０", "", "18446744073709551616" }) |bad| {
+        try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{ "--context-budget", bad }));
+        try env.put("HANU_CONTEXT_BUDGET", bad);
+        try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{}));
+        _ = env.swapRemove("HANU_CONTEXT_BUDGET");
+    }
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    for ([_][]const u8{ "101", "0.001", "0.9999", "0.0", "1.0", "-0.5", "-1", "NaN", "0.5e0", "5E-1", "\"0.5\"", "\"42\"", "null", "true", "[]", "{}", "18446744073709551616" }) |bad| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = try a.print("{{\"context_budget\":{s}}}", .{bad}) });
+        try t.expectError(error.InvalidConfig, config.load(a, t.io, tmp.dir, &env, &.{}));
+    }
+}

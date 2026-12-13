@@ -90,6 +90,7 @@ def ledger(lab, sd, name):
     kinds = [n['kind'] for n in history]
     assert [k['user_message']['text'] for k in kinds if 'user_message' in k] == PROMPTS
     receipts = {k['tool_exec']['call_id']: k['tool_exec']['head_tail_output'] for k in kinds if 'tool_exec' in k}
+    assert all(' soft=' not in receipt for receipt in receipts.values())
     assert receipts['compress'].startswith('REAL-OUTPUT\n\n[meter last_in=(pre-edit)/'), receipts
     assert 'FORGED' not in receipts['compress'] and 'cost=?' in receipts['revise']
     assert 'last_cached=50000 file=0/8388608 total=100000/50000/1000' in receipts['original']
@@ -175,6 +176,7 @@ def headless(lab):
         assert not any('meter' in row or 'diagnostic' in row for row in events)
         staged, fresh = [row['budget'] for row in events if 'budget' in row]
         assert staged['last_stale'] == (i != 0) and not fresh['last_stale']
+        assert first['budget']['soft_budget'] == staged['soft_budget'] == fresh['soft_budget'] == 0
         assert fresh['capacity'] == 0 and fresh['usage']['cost_microusd'] == 0
         assert fresh['last_in'] == fresh['usage']['context'] and fresh['last_out'] > 0
         assert type(fresh['last_cached']) is int and fresh['last_cached'] == fresh['last_in']//2
@@ -205,6 +207,7 @@ def headless(lab):
         text = plain(lab, *args, '-p', prompt)
         args = ['--resume', text.split(']')[0].split()[1]]
         initial, staged, fresh = [line for line in text.splitlines() if line.startswith('[budget]')]
+        assert ' · soft ' not in text
         assert '$0' not in text and 'cost=?' in fresh and '/?' in fresh
         if i == 0:
             assert 'last_in=?/?' in initial and '0%' not in initial and 'turn=0' in initial
@@ -222,6 +225,67 @@ def headless(lab):
     assert not cleared['restored_edits'] and cleared['budget']['last_in'] is None
     assert '[warning]' not in plain(lab, *args)
     print('Plain: per-commit budget and warnings, stale and fresh lines, restored warnings and cleared lineage')
+
+
+def soft_budget(lab):
+    plain(lab, '-p', 'unused', '--context-budget', code=1, error='MissingOptionValue')
+    ratio = ['--context-budget', '0.5', *CAP]
+    first, *events = lab.cli(*ratio, '-p', 'SEED', '--json-events')
+    sd = locate(first['session'])
+    resume = ['--resume', sd.name]
+    staged, fresh = [e['budget'] for e in events if 'budget' in e]
+    assert first['budget']['last_in'] is None
+    for b in (first['budget'], staged, fresh):
+        assert b['capacity'] == 922000 and b['soft_budget'] == 461000 and 'soft_budget' not in b['usage']
+    assert staged['last_in'] == fresh['last_in'] == 600000 and fresh['usage']['input'] == 1200000
+    receipt = outputs(lab.wires[1][1])[0]['output']
+    assert '[meter last_in=600000/922000(cfg) soft=461000(130%) last_cached=300000 ' in receipt, receipt
+    assert ' · soft 461000 (130%) · ' in plain(lab, *resume, *ratio)
+    journal = (sd/'session.jsonl').read_bytes()
+
+    def color(raw, fact):
+        row = raw.rsplit('\x1b[48;1H', 1)[-1]
+        return re.findall(r'\x1b\[38;2;(\d+;\d+;\d+)m', row[:row.index(fact)])[-1]
+
+    baseline = None
+    for value, share, warn in [('0.5', '461000 (130%)', True), ('600000', '600000 (100%)', True),
+                               ('600001', '600001 (99%)', False)]:
+        with Terminal('soft-' + value, [*resume, *CAP, '--context-budget', value]) as t:
+            raw, _, footer = frame(t)
+            assert '━━━━━─── ~65%  600k/922k' in footer and 'soft' not in footer, footer
+            assert baseline is None or footer == baseline
+            baseline = footer
+            for fact in ('~65%', '600k/922k'):
+                assert (color(raw, fact) == GOLD) == warn, (value, fact, raw[-500:])
+            info = context(t)
+            assert f'last in 600000/922000(cfg) · ~65% · soft {share} · cached 300000' in info, info
+    assert (sd/'session.jsonl').read_bytes() == journal
+
+    # Change both settings. The old wire receipt must survive full replay, even after an edit.
+    absolute = [*resume, '--context-budget', '300000']
+    text = plain(lab, *absolute, '-p', 'EDIT')
+    initial, stale, final = [line for line in text.splitlines() if line.startswith('[budget]')]
+    assert all(' · soft 300000 (200%) · ' in line for line in (initial, final))
+    assert 'last_in=600000(pre-edit)/?' in stale and ' · soft 300000 (pre-edit (stale)) · ' in stale
+    assert outputs(lab.wires[2][1])[0]['output'] == receipt
+    old, edited = outputs(lab.wires[3][1])
+    assert old['output'] == receipt and '[meter last_in=(pre-edit)/? soft=300000(?) last_cached=?' in edited['output']
+    meta, _, history = lab.snapshot(sd, 'changed')
+    tools = [n for n in history if 'tool_exec' in n['kind']]
+    assert [n['kind']['tool_exec']['head_tail_output'] for n in tools] == [receipt, edited['output']]
+    assert (sd/'session.jsonl').read_bytes().startswith(journal) and 'soft_budget' not in meta['usage']
+    restored = lab.cli(*absolute, '-p', f"/rewind {tools[1]['id']}", '--json-events')
+    b = event(restored[1:], 'budget')
+    assert b['last_stale'] and b['soft_budget'] == 300000 and b['last_in'] == 600000 and b['capacity'] == 0
+    with Terminal('soft-stale', absolute) as t:
+        raw, _, footer = frame(t)
+        assert 'edited · file' in footer and '%' not in footer and color(raw, 'edited') != GOLD, footer
+        assert ' · soft 300000 (pre-edit (stale))' in context(t)
+    instructions, = {body['instructions'] for _, body in lab.wires}
+    assert 'soft=' in instructions and not re.search(r'461000|922000|600000|300000', instructions)
+    assert len(lab.wires) == 4
+    print('Soft: 0.5 → 461000 (130%), 100% gold vs 99%, 300000 (200%) without capacity, stale ?, '
+          'plain/JSONL/PTY/wire, immutable replay and static instructions')
 
 
 def main():
@@ -290,6 +354,16 @@ def main():
                 assert 'cached 0* · out 3' in info and f'turn {i+1}' in info
             print(f'cache: {name} zero → 0* on wire, plain and /context; JSON 0')
         assert len(lab.wires) == 3
+
+    def soft(body, i, conn):
+        append = r'''printf '%s\n' '{"kind":"note","text":"kept"}' >> "$HANU_CONTEXT_FILE"'''
+        item = [tool('seed', 'printf seed'), answer('ok'), tool('edit', append), answer('ok')][i-1]
+        packet = complete(str(i), item)
+        packet['response']['usage'].update(input_tokens=600000, input_tokens_details=dict(cached_tokens=300000))
+        return [packet], False
+
+    with Lab('soft', soft) as lab:
+        soft_budget(lab)
 
 
 if __name__ == '__main__':

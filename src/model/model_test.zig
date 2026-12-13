@@ -119,6 +119,8 @@ test "domain prompt and meter have bounded, shared facts" {
     try t.expect(std.mem.find(u8, p, "$HANU_CONTEXT_FILE") != null);
     try t.expect(std.mem.endsWith(u8, p, "- review: check changes\n"));
     for ([_][]const u8{ "kind", "note", "tool_calls", "tool_output", "opaque_refs", "last_in", "last_cached", "0*", "file", "total=", "?", "pre-edit" }) |fact| try t.expect(std.mem.find(u8, p, fact) != null);
+    try t.expect(std.mem.find(u8, p, "soft=optional user budget") != null);
+    for ([_][]const u8{ "461000", "922000", "600000" }) |value| try t.expect(std.mem.find(u8, p, value) == null);
     const initial: m.Budget = .{ .capacity = 123, .file = .{ .bytes = 47 } };
     const first = initial.measured(.{ .input = 6, .cached = 2, .output = 3, .cost_microusd = 41000 });
     var known = first.measured(.{ .input = 8, .output = 1, .elapsed_s = 3 });
@@ -131,6 +133,42 @@ test "domain prompt and meter have bounded, shared facts" {
     try t.expectEqualStrings("ok\n[meter last_in=(pre-edit)/123(cfg) last_cached=? file=47/8388608 total=14/2/4 cost=$0.041000 turn=2 elapsed=3s result=exit:0]", try m.feedback.formatForModel(a, known, tool, null));
     try t.expectEqualStrings("last_in=8(pre-edit)/123(cfg) last_cached=? last_out=1 · total_in=14 cached=2 (14%) total_out=4 cost=$0.041000 turn=2 elapsed=3s · file=47/8388608 bytes rows=0 notes=0 users=0 lineage_users=0", try m.feedback.budgetSummary(a, known));
 }
+
+test "soft budget truncates only the latest input, without a 100 percent ceiling" {
+    const root: m.Budget = .{ .capacity = 922000, .soft_budget = 461000 };
+    try t.expect(root.softPercent() == null and !root.softExceeded());
+    var b = root;
+    for ([_]u64{ 0, 460999, 461000, 600000, 922000 }, [_]u64{ 0, 99, 100, 130, 200 }) |used, pct| {
+        b = b.measured(.{ .input = used, .cached = used });
+        try t.expectEqual(pct, b.softPercent().?);
+        try t.expectEqual(pct >= 100, b.softExceeded());
+    }
+    const off = b.configured(922000, 0);
+    try t.expect(off.softPercent() == null and !off.softExceeded());
+    const max = std.math.maxInt(u64);
+    try t.expectEqual(max, b.configured(0, 100).measured(.{ .input = max }).softPercent().?);
+}
+
+test "soft meter and budget summary distinguish fresh, pre-edit and unknown input" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const root: m.Budget = .{ .capacity = 922000, .soft_budget = 461000 };
+    const b = root.measured(.{ .input = 600000, .cached = 300000 });
+    const stale = b.projected(.{}, 0);
+    const tool: m.ToolExec = .{ .call_id = "x", .exit_code = 0 };
+    for ([_]m.Budget{ b, stale, root }, [_][]const u8{
+        "last_in=600000/922000(cfg) soft=461000(130%) last_cached=300000",
+        "last_in=(pre-edit)/922000(cfg) soft=461000(?) last_cached=?",
+        "last_in=?/922000(cfg) soft=461000(?) last_cached=?",
+    }, [_][]const u8{ "130%", "pre-edit (stale)", "?" }) |view, meter, share| {
+        try t.expectStringStartsWith(try m.feedback.formatForModel(a, view, tool, null), try a.print("\n[meter {s} ", .{meter}));
+        const fact = try a.print(" · soft 461000 ({s}) · ", .{share});
+        try t.expect(std.mem.find(u8, try m.feedback.budgetSummary(a, view), fact) != null);
+    }
+    try t.expect(stale.softPercent() == null and !stale.softExceeded());
+}
+
 test "same output distinguishes all Bash terminal states in the new meter" {
     const meter: m.Budget = .{};
     for ([_]?u8{ 0, 7, 137, 143, null }, [_]bool{ false, false, true, true, false }, [_]bool{ false, false, false, true, false }, [_][]const u8{ "exit:0", "exit:7", "timeout", "cancelled", "no_exit_code" }) |code, timeout, cancel, status| {
@@ -246,7 +284,7 @@ test "unknown measurement, capacity, cost and cache denominator are not zero" {
     const root: m.Budget = .{};
     const zero = root.measured(.{ .output = 2 });
     try t.expect(root.last_in == null and root.last_cached == null and root.last_out == null);
-    try t.expect(root.usage.turn == 0 and root.capacity == 0 and root.configured(1024).inputPercent() == null);
+    try t.expect(root.usage.turn == 0 and root.capacity == 0 and root.configured(1024, 0).inputPercent() == null);
     try t.expect(zero.last_in == 0 and zero.last_cached == 0 and zero.last_out == 2);
     for ([_]m.Budget{ root, zero }) |b| {
         try t.expect(b.inputPercent() == null and b.cachePercent() == null);

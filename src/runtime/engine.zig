@@ -54,7 +54,7 @@ fn nodeId(s: []const u8) !m.NodeId {
     for (s) |b| if (!std.ascii.isDigit(b)) return error.InvalidCommand;
     return @fromBackingInt(std.fmt.parseUnsigned(u64, s, 10) catch return error.InvalidCommand);
 }
-pub const Options = struct { link: tr.Options, model: []const u8, context_window: u64 = 0, session_id: []const u8, reasoning_effort: []const u8 = "medium", store: bool = false, skills: []const []const u8 = &.{} };
+pub const Options = struct { link: tr.Options, model: []const u8, context_window: u64 = 0, context_budget: u64 = 0, session_id: []const u8, reasoning_effort: []const u8 = "medium", store: bool = false, skills: []const []const u8 = &.{} };
 pub const Report = union(enum) {
     inspect: Mail.Inspect,
     reconciled: struct { branch: []const u8, head: m.NodeId, action: m.Action, workspace_reverted: bool = false },
@@ -138,7 +138,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     defer ar.deinit();
     const view = if (resuming) (try session.snapshot(ar.allocator())).budget else m.Budget{};
     const link = try tr.Session.init(a, io, conn);
-    return .{ .io = io, .gpa = a, .session = session, .link = link, .opts = opts, .base = base, .observer = observer, .budget = view.configured(opts.context_window) };
+    return .{ .io = io, .gpa = a, .session = session, .link = link, .opts = opts, .base = base, .observer = observer, .budget = view.configured(opts.context_window, opts.context_budget) };
 }
 pub fn deinit(r: *Runtime) void {
     r.dropSteering();
@@ -217,7 +217,7 @@ fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
     const view = try r.session.selectHead(target.branch, target.head, if (live) |b| .{ .guard = b.guard, .results = b.results.items } else null);
     r.link.reset();
     r.dropSteering();
-    r.budget = view.configured(r.opts.context_window);
+    r.budget = view.configured(r.opts.context_window, r.opts.context_budget);
     try r.report(.{ .cwd = r.session.meta.cwd });
     try r.report(.{ .budget = r.budget });
     try r.report(.{ .steering_count = 0 });
@@ -330,7 +330,7 @@ fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, usage: m.MeterSnapshot)
     // measurement over the committed head on cancellation or observer failure.
     const prior = r.budget;
     const snap = &b.guard.snapshot;
-    r.budget = snap.budget.measured(usage).projected(snap.budget.file, snap.last_edit_turn).configured(r.opts.context_window);
+    r.budget = snap.budget.measured(usage).projected(snap.budget.file, snap.last_edit_turn).configured(r.opts.context_window, r.opts.context_budget);
     defer r.budget = prior;
     r.executeCalls(a, b, key) catch |err| {
         if (b.results.items.len != 0 and b.results.items.len == r.session.meta.intents.len) _ = try r.session.selectHead(r.session.meta.branch, b.guard.pre_head, .{ .guard = b.guard, .results = b.results.items });
@@ -410,7 +410,7 @@ fn retryStatus(r: *Runtime, attempt: u8, max: u8, ms: u32, f: provider.segment.F
     try r.report(.{ .retrying = .{ .epoch = r.epoch, .attempt = attempt, .max_attempts = max, .wait_ms = ms, .reason = reason } });
 }
 fn reportCommit(r: *Runtime, result: Store.Commit) !void {
-    r.budget = result.budget.configured(r.opts.context_window);
+    r.budget = result.budget.configured(r.opts.context_window, r.opts.context_budget);
     if (result.edit) |summary| {
         r.link.reset();
         try r.report(.{ .context_edited = summary });
@@ -435,7 +435,8 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
         var ar = std.heap.ArenaAllocator.init(r.gpa);
         defer ar.deinit();
         const a = ar.allocator();
-        const g = try r.session.begin(a);
+        var g = try r.session.begin(a);
+        g.soft_budget = r.opts.context_budget;
         const snap = g.snapshot;
         var batch: Batch = .{ .guard = g, .shell = snap.shell, .first_node = first_node };
         var nodes: std.ArrayList(m.NodeKind) = .empty;
@@ -882,18 +883,28 @@ test "summary failure settles precisely the prefix of Bash calls actually reaped
     }
 }
 
-test "configured context_window populates budget capacity across init and reconcile" {
+test "current window and soft budget apply on init, commit and navigation" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var env = std.process.Environ.Map.init(t.allocator);
     defer env.deinit();
-    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{ .model = "gpt-6.3-astra", .context_window = 922000, .session_id = "cap", .link = .{ .url = "http://fixture.invalid", .key = "" } }, false, .{});
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{ .model = "gpt-6.3-astra", .context_window = 922000, .context_budget = 461000, .session_id = "cap", .link = .{ .url = "http://fixture.invalid", .key = "" } }, false, .{});
     defer r.deinit();
     try t.expectEqual(@as(u64, 922000), r.budget.capacity);
-    try r.post(.segment);
-    try r.drainCommands();
-    try t.expectEqual(@as(u64, 922000), r.budget.capacity);
+    try t.expectEqual(461000, r.budget.soft_budget);
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const g = try r.session.begin(ar.allocator());
+    const result = try r.session.commit(g, &.{.{ .model_turn = .{ .usage = .{ .input = 600000 } } }}, 1);
+    try r.reportCommit(result);
+    const measured = result.budget.configured(922000, 461000);
+    try t.expectEqualDeep(measured, r.budget);
+    for ([_]Command{ .segment, .{ .branch = .{ .name = "fork" } }, .clear, .{ .rewind = result.head } }) |cmd| {
+        try r.post(cmd);
+        try r.drainCommands();
+        try t.expectEqualDeep(if (cmd == .clear) (m.Budget{}).configured(922000, 461000) else measured, r.budget);
+    }
 }
 
 test "live edit and budget reports need no blob after publication" {

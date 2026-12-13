@@ -14,7 +14,8 @@ const usage =
     \\  probe    Send one authenticated store:false Responses request per selected transport.
     \\           auto checks both. No retries. No key: SKIP (exit 77); any failed check: exit 1.
     \\  skills   Print the bounded, sorted local skill index.
-    \\Options: --base-url URL  --transport auto|ws|sse  --model MODEL  --context-window N  --api-key-env NAME
+    \\Options: --base-url URL  --transport auto|ws|sse  --model MODEL  --api-key-env NAME
+    \\         --context-window N  --context-budget VALUE (soft: 0 to disable, tokens, or a window fraction like 0.5)
     \\         --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
     \\         --reasoning-effort LEVEL  --store | --no-store  --ws-soft-ttl-s S  --ws-idle-ttl-s S
     \\         --extra-headers JSON. While busy, input lines steer; /retry on|off|status; Esc/Ctrl-C cancels.
@@ -24,8 +25,8 @@ const usage =
     \\         Local controls: /rewind ID, /branch NAME [ID], /segment, /clear (also with -p).
     \\         Navigation does not revert workspace files or Git.
     \\         /ack-effects unlocks a resumed session after you check pending effects; no automatic rerun.
-    \\Environment: HANU_BASE_URL, HANU_MODEL, HANU_CONTEXT_WINDOW, HANU_TRANSPORT, HANU_API_KEY_ENV, HANU_THEME,
-    \\             HANU_AUTO_RETRY, HANU_RETRY_MAX, HANU_RETRY_MAX_DELAY_MS.
+    \\Environment: HANU_BASE_URL, HANU_MODEL, HANU_CONTEXT_WINDOW, HANU_CONTEXT_BUDGET, HANU_TRANSPORT,
+    \\             HANU_API_KEY_ENV, HANU_THEME, HANU_AUTO_RETRY, HANU_RETRY_MAX, HANU_RETRY_MAX_DELAY_MS.
     \\Precedence: CLI > HANU_* environment > .hanu/config.json > ~/.config/hanu/config.json.
     \\
 ;
@@ -131,7 +132,7 @@ pub fn main(init: std.process.Init) !u8 {
             var base = try init.environ_map.clone(arena);
             _ = base.swapRemove(cfg.settings.api_key_env);
             const idx = try config.skills.scan(arena, init.io, .cwd(), cfg.settings.skills_dirs, cfg.home);
-            const opts: runtime.Options = .{ .link = .{ .url = cfg.urls.http, .key = key, .headers = cfg.settings.extra_headers, .mode = cfg.settings.transport, .policy = cfg.settings.retry, .soft_s = cfg.settings.ws_soft_ttl_s, .idle_s = cfg.settings.ws_idle_ttl_s }, .model = cfg.settings.model, .context_window = cfg.settings.context_window, .session_id = id, .reasoning_effort = cfg.settings.reasoning_effort, .store = cfg.settings.store, .skills = try idx.forPrompt(arena) };
+            const opts: runtime.Options = .{ .link = .{ .url = cfg.urls.http, .key = key, .headers = cfg.settings.extra_headers, .mode = cfg.settings.transport, .policy = cfg.settings.retry, .soft_s = cfg.settings.ws_soft_ttl_s, .idle_s = cfg.settings.ws_idle_ttl_s }, .model = cfg.settings.model, .context_window = cfg.settings.context_window, .context_budget = cfg.settings.context_budget, .session_id = id, .reasoning_effort = cfg.settings.reasoning_effort, .store = cfg.settings.store, .skills = try idx.forPrompt(arena) };
             const cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
             if (has_tui and interactive) {
                 @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{ .theme = cfg.settings.theme, .config_dir = cfg.config_dir, .home = cfg.home }, out) catch |err| {

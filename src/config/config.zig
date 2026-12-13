@@ -26,6 +26,46 @@ fn themeName(name: []const u8) ![]const u8 {
     for (name[1..]) |c| if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '-' and c != '_') return error.InvalidTheme;
     return name;
 }
+
+// Keep the winning value in its original unit until the window is final.
+const SoftBudget = union(enum) {
+    off,
+    tokens: u64,
+    ratio: f64,
+
+    fn digits(text: []const u8) bool {
+        for (text) |c| if (!std.ascii.isDigit(c)) return false;
+        return text.len != 0;
+    }
+
+    fn parse(text: []const u8) !SoftBudget {
+        if (mem.eql(u8, text, "0")) return .off;
+        if (mem.cutPrefix(u8, text, "0.")) |fraction| {
+            if (!digits(fraction)) return error.InvalidConfig;
+            const r = std.fmt.parseFloat(f64, text) catch return error.InvalidConfig;
+            if (!(r > 0 and r < 1)) return error.InvalidConfig;
+            return .{ .ratio = r };
+        }
+        if (!digits(text)) return error.InvalidConfig;
+        const n = std.fmt.parseUnsigned(u64, text, 10) catch return error.InvalidConfig;
+        if (n == 0) return error.InvalidConfig;
+        return .{ .tokens = n };
+    }
+
+    fn resolve(b: SoftBudget, window: u64) !u64 {
+        return switch (b) {
+            .off => 0,
+            .tokens => |n| if (window != 0 and n > window) error.InvalidConfig else n,
+            .ratio => |r| blk: {
+                if (window == 0) return error.InvalidConfig;
+                const n: u64 = @intFromFloat(@round(@as(f64, @floatFromInt(window)) * r));
+                if (n == 0 or n >= window) return error.InvalidConfig;
+                break :blk n;
+            },
+        };
+    }
+};
+
 const Patch = struct {
     // An absent key inherits; explicit null and JSON byte arrays are not names.
     theme: struct {
@@ -41,6 +81,16 @@ const Patch = struct {
     api_key_env: ?[]const u8 = null,
     model: ?[]const u8 = null,
     context_window: ?u64 = null,
+    context_budget: struct {
+        value: ?SoftBudget = null,
+
+        // Parse the numeric lexeme, not a coerced string, exponent or null.
+        pub fn jsonParse(_: Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
+            const token = source.next() catch return error.InvalidEnumTag;
+            if (token != .number) return error.InvalidEnumTag;
+            return .{ .value = SoftBudget.parse(token.number) catch return error.InvalidEnumTag };
+        }
+    } = .{},
     transport: ?Transport = null,
     reasoning_effort: ?[]const u8 = null,
     store: ?bool = null,
@@ -56,6 +106,7 @@ const Settings = struct {
     api_key_env: []const u8 = "HANU_API_KEY",
     model: []const u8 = "gpt-5.4",
     context_window: u64 = 0,
+    context_budget: u64 = 0,
     transport: Transport = .auto,
     reasoning_effort: []const u8 = "medium",
     store: bool = false,
@@ -65,7 +116,7 @@ const Settings = struct {
     skills_dirs: []const []const u8 = &.{ "~/.agents/skills", ".hanu/skills" },
     retry: Retry = .{},
 
-    fn read(s: *Settings, arena: Allocator, io: Io, dir: Io.Dir, path: []const u8) !void {
+    fn read(s: *Settings, arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, budget: *SoftBudget) !void {
         const bytes = dir.readFileAlloc(io, path, arena, .limited(64 * 1024)) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
@@ -75,6 +126,7 @@ const Settings = struct {
             else => return err,
         };
         if (patch.theme.value) |name| s.theme = name;
+        if (patch.context_budget.value) |v| budget.* = v;
         inline for (.{ "base_url", "api_key_env", "model", "context_window", "transport", "skills_dirs", "reasoning_effort", "store", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
             if (@field(patch, k)) |v| {
                 @field(s, k) = v;
@@ -152,18 +204,20 @@ fn absolute(env: *const Env, key: []const u8) ?[]const u8 {
 pub fn load(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8) !Config {
     const home = absolute(env, "HOME") orelse "";
     var s: Settings = .{};
+    var budget: SoftBudget = .off;
     const config_dir = if (absolute(env, "XDG_CONFIG_HOME")) |root|
         try Io.Dir.path.join(arena, &.{ root, "hanu" })
     else if (home.len != 0)
         try Io.Dir.path.join(arena, &.{ home, ".config/hanu" })
     else
         null;
-    if (config_dir) |dir| try s.read(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" }));
-    try s.read(arena, io, project, ".hanu/config.json");
+    if (config_dir) |dir| try s.read(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" }), &budget);
+    try s.read(arena, io, project, ".hanu/config.json", &budget);
     s.base_url = env.get("HANU_BASE_URL") orelse s.base_url;
     s.api_key_env = env.get("HANU_API_KEY_ENV") orelse s.api_key_env;
     s.model = env.get("HANU_MODEL") orelse s.model;
     if (env.get("HANU_CONTEXT_WINDOW")) |v| s.context_window = try std.fmt.parseUnsigned(u64, v, 10);
+    if (env.get("HANU_CONTEXT_BUDGET")) |v| budget = try SoftBudget.parse(v);
     if (env.get("HANU_THEME")) |v| s.theme = try themeName(v);
     if (env.get("HANU_TRANSPORT")) |v| s.transport = try parseTransport(v);
     if (env.get("HANU_AUTO_RETRY")) |v| s.retry.enabled = try parseBool(v);
@@ -199,6 +253,8 @@ pub fn load(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: [
             s.model = v;
         } else if (mem.eql(u8, arg, "--context-window")) {
             s.context_window = try std.fmt.parseUnsigned(u64, v, 10);
+        } else if (mem.eql(u8, arg, "--context-budget")) {
+            budget = try SoftBudget.parse(v);
         } else if (mem.eql(u8, arg, "--api-key-env")) {
             s.api_key_env = v;
         } else if (mem.eql(u8, arg, "--theme")) {
@@ -215,6 +271,7 @@ pub fn load(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: [
             try s.headers(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, v, .{}));
         } else return error.UnknownOption;
     }
+    s.context_budget = try budget.resolve(s.context_window);
     try s.retry.validate();
     if (s.ws_soft_ttl_s == 0 or s.ws_idle_ttl_s == 0 or std.meta.stringToEnum(enum { none, minimal, low, medium, high, xhigh, max }, s.reasoning_effort) == null) return error.InvalidConfig;
     if (s.model.len == 0 or s.api_key_env.len == 0 or mem.findAny(u8, s.api_key_env, "=\x00") != null) return error.InvalidConfig;

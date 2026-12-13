@@ -571,10 +571,43 @@ test "frozen legacy journal checksum and receipt survive recovery without treati
     try t.expectEqual(5, b.last_cached.?);
     try t.expectEqual(5, b.last_out.?);
     try t.expect(b.capacity == 0 and b.usage.capacity == 4096 and b.inputPercent() == null);
-    const configured = b.configured(120);
+    const configured = b.configured(120, 10);
+    try t.expectEqual(@as(?u64, 120), configured.softPercent());
     try t.expectEqualDeep(r.meta.usage, configured.usage);
     try t.expectEqual(@as(?u8, 10), configured.inputPercent());
     try t.expectEqual(1, b.usage.turn);
+}
+
+test "only new receipts use the committing batch's soft budget" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var previous: []const u8 = "";
+    for ([_]u64{ 0, 40, 100 }, [_][]const u8{ "a", "b", "c" }, [_][]const u8{
+        "last_in=80/200(cfg) last_cached=0*",
+        "last_in=80/200(cfg) soft=40(200%) last_cached=0*",
+        "last_in=80/200(cfg) soft=100(80%) last_cached=0*",
+    }) |soft, id, expected| {
+        var s = if (previous.len == 0) try S.create(t.allocator, t.io, tmp.dir, init()) else try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash);
+        defer s.close();
+        var g = try s.begin(a);
+        g.soft_budget = soft;
+        try t.expectEqualStrings(previous, g.snapshot.bytes);
+        try s.markIntent(g, .{ .call_id = id });
+        const calls = [_]m.Call{.{ .call_id = id, .args = .{ .command = "true" } }};
+        const result = try s.commit(g, &.{
+            .{ .model_turn = .{ .tool_calls = &calls, .usage = .{ .input = 80, .capacity = 200 } } },
+            .{ .tool_exec = .{ .call_id = id, .exit_code = 0 } },
+        }, 1);
+        const receipt = (try s.tree().get(result.head)).kind.tool_exec.head_tail_output;
+        try t.expect(std.mem.find(u8, receipt, expected) != null);
+        const snap = try s.snapshot(a);
+        try t.expectEqual(0, snap.budget.soft_budget);
+        try t.expect(std.mem.startsWith(u8, snap.bytes, previous));
+        previous = snap.bytes;
+    }
 }
 
 test "closed user and tool edits are accepted, reported against their own parent and recoverable" {
