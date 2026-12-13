@@ -1,4 +1,4 @@
-"""Black-box helpers. Refuse to start without the disposable namespace.sh sandbox."""
+"""Black-box helpers. Refuse to start without a disposable Linux sandbox."""
 import base64, fcntl, hashlib, http.server, json, os, pathlib, pty, select, signal
 import socket, struct, subprocess, termios, threading, time, traceback, zlib
 
@@ -8,15 +8,21 @@ exe = '/tmp/bin/hanu'
 
 
 def setup():
-    assert os.getpid() == 1 and not P('/proc/4186077').exists()
-    assert P('/root').is_mount() and any(l.split()[4]=='/tmp' for l in P('/proc/self/mountinfo').read_text().splitlines()) and not any(k.startswith('HC_') for k in os.environ)
-    assert all(v.startswith('/tmp/') for k, v in os.environ.items() if k.startswith('XDG_') or k == 'HOME')
+    # An `assert __debug__` alone would itself be stripped by python -O.
+    if not __debug__:
+        raise AssertionError('M3 requires Python assertions')
+    assert os.getpid() == 1, 'M3 must be PID 1'
+    assert P('/root').is_mount(), '/root not masked'
+    assert any(line.split()[4] == '/tmp' for line in P('/proc/self/mountinfo').read_text().splitlines())
+    assert not any(k.startswith('HC_') for k in os.environ)
+    assert 'HOME' in os.environ
+    assert all(v.startswith('/tmp/') and P('/tmp') in P(v).resolve().parents
+               for k, v in os.environ.items() if k.startswith('XDG_') or k == 'HOME')
     assert not any(p.is_socket() for p in P('/tmp').rglob('*'))
-    subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
-    links = subprocess.check_output(['ip', '-o', 'link'], text=True).splitlines()
-    assert len(links) == 1 and ': lo:' in links[0]
+    assert sorted(os.listdir('/sys/class/net')) == ['lo'], 'expected only loopback'
+    assert (int(P('/sys/class/net/lo/flags').read_text(), 16) & 1) == 1, 'loopback down'
     records.mkdir(); (project / '.hanu').mkdir(); os.environ['HANU_API_KEY'] = 'fixture-only'
-    print('PID 1; /root masked, sockets initially empty; private loopback only:', links[0], flush=True)
+    print('PID 1; /root masked; /tmp mounted, sockets initially empty; only lo UP', flush=True)
 
 
 def write_png(path):

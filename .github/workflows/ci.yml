@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '37 3 * * *'
+  workflow_dispatch:
+    inputs:
+      profile:
+        type: choice
+        options: [fast, nightly]
+        default: fast
+        required: true
+
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  HANU_M3_IMAGE: docker.io/library/python@sha256:a01e48f10f90ac3ee65ef6937b9d7c831a3570c81b98d39a547ff09fb359de7f
+
+jobs:
+  linux-fast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - &cache
+        id: cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/zig-tool
+            ${{ runner.temp }}/zig-pkg
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-${{ hashFiles('build.zig.zon') }}
+      - &setup
+        name: Verify Zig and prepare read-only packages
+        id: setup
+        env:
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          exec > >(tee -a "$RUNNER_TEMP/hanu.log") 2>&1
+          bash tests/ci/install-zig.sh "$RUNNER_TEMP/zig-tool"
+          export PATH="$RUNNER_TEMP/zig-tool:$PATH"
+          echo "$RUNNER_TEMP/zig-tool" >> "$GITHUB_PATH"
+          PKG_DIR="$RUNNER_TEMP/zig-pkg"
+          echo "PKG_DIR=$PKG_DIR" >> "$GITHUB_ENV"
+          if [[ $CACHE_HIT != true ]]; then
+            mkdir -p "$PKG_DIR"
+            ZIG_LOCAL_PKG_DIR="$PKG_DIR" zig build --fetch=all
+          fi
+          chmod -R a-w "$PKG_DIR"
+      - &pull
+        name: Preload offline M3 image
+        run: docker pull "$HANU_M3_IMAGE"
+      - name: Fast checks
+        run: HANU_ZIG_PKG_DIR="$PKG_DIR" HANU_M3_RUNNER=container bash tests/check.sh fast
+      - name: Supplementary macOS cross-compilation (not a native run)
+        run: |
+          for target in aarch64-macos x86_64-macos; do
+            zig build install test-compile -Dtarget="$target" --system "$PKG_DIR" \
+              -p "$RUNNER_TEMP/$target" --summary all
+          done
+
+  macos-report:
+    runs-on: macos-15
+    continue-on-error: true
+    timeout-minutes: 45
+    steps:
+      - name: Start native report
+        run: |
+          { sw_vers; uname -m; bash --version; command -v env; } 2>&1 | tee "$RUNNER_TEMP/hanu.log"
+          test "$(uname -m)" = arm64
+      - *checkout
+      - *cache
+      - *setup
+      - name: Native fast checks
+        id: fast
+        run: HANU_ZIG_PKG_DIR="$PKG_DIR" bash tests/check.sh fast 2>&1 | tee -a "$RUNNER_TEMP/hanu.log"
+      - name: Preserve raw first-run log
+        if: always()
+        id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: macos-15-arm64-report
+          path: ${{ runner.temp }}/hanu.log
+          if-no-files-found: error
+      - name: Report actual outcomes
+        if: always()
+        run: |
+          {
+            echo '### Native macOS 15 arm64 (non-blocking first-run report)'
+            echo 'Job: **${{ job.status }}** · setup: **${{ steps.setup.outcome }}** · fast: **${{ steps.fast.outcome }}** · raw log: **${{ steps.upload.outcome }}**'
+            echo '${{ steps.upload.outputs.artifact-url }}'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  linux-nightly:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.profile == 'nightly')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - *checkout
+      - *cache
+      - *setup
+      - *pull
+      - name: Nightly checks
+        run: HANU_ZIG_PKG_DIR="$PKG_DIR" HANU_M3_RUNNER=container bash tests/check.sh nightly
+      - name: matrix.py hard (482 real seconds)
+        timeout-minutes: 20
+        run: HANU_ZIG_PKG_DIR="$PKG_DIR" HANU_M3_RUNNER=container bash tests/check.sh nightly --hard-only
+
+  ci-gate:
+    if: always()
+    needs: [linux-fast]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require linux-fast success
+        run: test "${{ needs.linux-fast.result == 'success' }}" = true

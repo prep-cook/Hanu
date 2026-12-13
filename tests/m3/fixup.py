@@ -125,6 +125,8 @@ def controls():
         res=cli('--resume',sid,'-p','/branch denied');assert res.returncode!=0 and 'EffectsUnknown' in res.stderr
         with Terminal('unknown-control',['--resume',sid]) as t:
             visible(t,'/branch denied',b'EffectsUnknown');visible(t,'/help',b'/pager');now=json.loads((sd/'meta.json').read_text());assert now['head']==before['head'] and now['branch']=='still-alive' and now['intents']==['unjoined']
+            # Close the help overlay before Terminal.exit sends the editor's double Ctrl+C.
+            at=len(t.raw);os.write(t.fd,b'q');t.until(at,[b'Hanu'])
         def fingerprint():return {str(p.relative_to(sd)):hashlib.sha256(p.read_bytes()).hexdigest() for p in sd.rglob('*') if p.is_file()}
         old=fingerprint();(project/'.hanu/config.json').write_text('{broken');os.environ['HANU_RETRY_MAX']='not-a-number';os.environ['HANU_MODEL']='';os.environ.pop('HANU_API_KEY');assert lab.cli('log',sid)==hist and fingerprint()==old and len(lab.wires)==2
         print('headless rejects in plain/JSON; live TUI survives non-boundary and unknown intent; log under malformed config and no key leaves session byte-identical')

@@ -1,17 +1,85 @@
-# M3 offline integration fixtures (Linux)
+# Offline checks and M3 black boxes
 
-Build Hanu, then from the repository root run e.g.:
+From the repository root, use the same entrypoint as GitHub Actions:
 
 ```sh
-box=$(mktemp -d)/case
-bash tests/m3/namespace.sh "$box" "$PWD/zig-out/bin/hanu" python3 -IB /tmp/matrix.py live
+bash tests/check.sh fast
+bash tests/check.sh nightly
+bash tests/check.sh hc-ui       # Linux only, never part of the hosted score
 ```
 
-Use a **new** case directory each time. Never run fixtures/`hc` directly on your own server. The launcher requires permission to create mount, PID and network namespaces; it masks HOME, buses and host PTYs, provisions private HOME/XDG paths, copies `herdr-core` from `/root/.local/bin`, and raises only private loopback. No real credentials or gateway are needed. Raw peer frames, selected lineages and PTY/hc observations are in `case/records`.
+Use Zig **0.17.1**, Bash, Python 3 (3.11+ for Linux PTY suites) and the
+packages from `build.zig.zon` in `zig-pkg/` or `$HANU_ZIG_PKG_DIR`. The
+checks do not fetch anything. On a connected staging machine, provision
+`tests/ci/install-zig.sh /path/to/zig-tool` (put that directory first on
+`PATH`), `ZIG_LOCAL_PKG_DIR=/path/to/zig-pkg zig build --fetch=all` and,
+for Linux containers:
 
-* `matrix.py live|prefix|segment|drops`: active PGID/epoch, actual WS prefix, carrier errors, budget, TTL and partial streams.
-* `matrix.py hard`: **482 real seconds** in Bash to cross `min(soft+480,3300)` before the next tool continuation. This is not a clock mock.
-* `resume.py`: headless restarts and 12 in-flight commands across Bash, partial model streams and retry timers.
-* `ui.py`: actual disposable hc server and fullscreen vaxis UI; tests picker, context, spill, branch refs and restart. Stops only its own verified server.
-* `pty_overlay.py`: private PTY byte assertions for completion, pager cap/navigation and OSC on restart.
-* `zig build fuzz-lineage -Dtui=false -Doptimize=ReleaseFast --fuzz=1000` and `zig build fuzz-overlay -Doptimize=ReleaseFast --fuzz=1000`: independent state-machine and decoder fuzz oracles.
+```sh
+docker pull docker.io/library/python@sha256:a01e48f10f90ac3ee65ef6937b9d7c831a3570c81b98d39a547ff09fb359de7f
+```
+
+`fast` checks formatting and syntax, then tests and installs both binaries
+with separate temporary caches. Headless must work with an empty `--system`;
+`tui-probe` must fail there for missing vaxis. TUI uses the read-only package
+tree. Both binaries must pass `--help` and skip `probe` with exit 77 and no
+key. Linux runs the five fast cases below. On Darwin, `tests/ci/macos_smoke.py`
+instead checks native tools, loopback WS, log, budget, SIGINT/PGID and a
+controlling PTY. The hosted arm64 first-run log is non-blocking; Linux's
+cross-builds are not a substitute for it.
+
+`nightly` adds dual ReleaseSafe tests and, on Linux, all remaining non-hc
+cases and 1,000 iterations each of `fuzz-lineage` and `fuzz-overlay` in
+ReleaseFast. Include the real TTL test locally with `HANU_RUN_HARD=1`;
+CI runs `nightly --hard-only` as a separate timed step.
+
+## Linux: one fresh sandbox per case
+
+By default `HANU_M3_RUNNER=container` requires a Docker-compatible engine
+and the preloaded image above (`HANU_M3_IMAGE` overrides it). No pull,
+network, capabilities, checkout or host HOME mount. Only a staged binary
+and the Python inputs are mounted read-only; records disappear with the
+container. For example, with a previously built TUI binary:
+
+```sh
+tests/m3/container.sh zig-out/bin/hanu matrix.py live
+tests/m3/container.sh zig-out/bin/hanu w4_budget.py
+```
+
+Alternatively set `HANU_M3_RUNNER=namespace`. This requires `unshare`,
+`mount`, `ip` and permission to create PID, mount and network namespaces.
+For retained raw wire logs, snapshots and PTY bytes use the launcher
+directly with a **new** case directory. Remove its parent when finished:
+
+```sh
+scratch=$(mktemp -d)
+tests/m3/namespace.sh "$scratch/case" "$PWD/zig-out/bin/hanu" python3 -IB /tmp/matrix.py live
+ls "$scratch/case/records"
+bash tests/fixup/build-observer.sh "$scratch/observer"
+tests/m3/container.sh "$scratch/observer" fixup.py rewind
+rm -rf "$scratch"
+```
+
+`namespace.sh` stages the case and `private-hc.sh` verifies namespace
+inodes, mounts private `/tmp`, sysfs and PTYs, masks `/root` and buses,
+and raises private loopback. `fixture.py` checks PID 1, mounts, environment,
+absence of sockets and only `lo` UP before starting any loopback peer.
+Never run M3 Python cases directly. `hc-ui` requires a private copy of the
+binary from `$HANU_M3_HC` or `/root/.local/bin/herdr-core`; `container.sh`
+rejects `ui.py`. There is no automatic fallback or skip.
+
+| Case | Coverage |
+| --- | --- |
+| `matrix.py drops`, `matrix.py effects` (fast, headless) | partial WS/SSE, retry and durable effects without replay |
+| `fixup.py wire` (fast, headless) | transport failure and retry boundaries |
+| `w4_budget.py soft-headless` (fast, headless) | CLI, JSONL, wire and plain budgets, stale edits, immutable receipts and static instructions |
+| `matrix.py prefix` (fast, TUI) | real post-rewind WS prefix |
+| `matrix.py cwd`, `diagnosis`, `live`, `segment` | stable start directory, rejected drafts, live PGID/epoch, segmentation, budgets and TTL |
+| `matrix.py hard` | 482 real seconds in Bash to cross `min(soft+480,3300)` before continuation |
+| `fixup.py binary`, `projection`, `signals`, `controls`, `opaque` | byte boundaries, edit size, signal escalation, rejected controls and opaque replay |
+| `fixup.py rewind`, `batch` | observer rejection; substitute the executable from `tests/fixup/observer.zig` |
+| `resume.py` | headless restarts and 12 commands across Bash, partial streams and retry timers |
+| `w3_recovery.py` | real process loss, interrupted batches, partial and failed turns |
+| `w4_budget.py` | full edits, cache accounting, soft budgets, warning colors and PTY restores |
+| `pty_overlay.py` | completion, pager, themes, OSC, selection, links, Bash hierarchy and queue |
+| `ui.py` (hc-ui only) | disposable hc server, idle ticks, picker, context, spill, branch refs and restart |

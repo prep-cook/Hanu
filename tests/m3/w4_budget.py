@@ -1,4 +1,4 @@
-"""Real Bash edits, sealed receipts, full PTY repaints and both headless modes. Run via namespace.sh."""
+"""Real Bash edits, sealed receipts, full PTY repaints and both headless modes. Run via container.sh or namespace.sh."""
 import json
 import os
 import pathlib
@@ -227,7 +227,27 @@ def headless(lab):
     print('Plain: per-commit budget and warnings, stale and fresh lines, restored warnings and cleared lineage')
 
 
-def soft_budget(lab):
+def color(raw, fact):
+    row = raw.rsplit('\x1b[48;1H', 1)[-1]
+    return re.findall(r'\x1b\[38;2;(\d+;\d+;\d+)m', row[:row.index(fact)])[-1]
+
+
+def soft_footer(resume):
+    baseline = None
+    for value, share, warn in [('0.5', '461000 (130%)', True), ('600000', '600000 (100%)', True),
+                               ('600001', '600001 (99%)', False)]:
+        with Terminal('soft-' + value, [*resume, *CAP, '--context-budget', value]) as t:
+            raw, _, footer = frame(t)
+            assert '━━━━━─── ~65%  600k/922k' in footer and 'soft' not in footer, footer
+            assert baseline is None or footer == baseline
+            baseline = footer
+            for fact in ('~65%', '600k/922k'):
+                assert (color(raw, fact) == GOLD) == warn, (value, fact, raw[-500:])
+            info = context(t)
+            assert f'last in 600000/922000(cfg) · ~65% · soft {share} · cached 300000' in info, info
+
+
+def soft_budget(lab, *, pty):
     plain(lab, '-p', 'unused', '--context-budget', code=1, error='MissingOptionValue')
     ratio = ['--context-budget', '0.5', *CAP]
     first, *events = lab.cli(*ratio, '-p', 'SEED', '--json-events')
@@ -243,22 +263,8 @@ def soft_budget(lab):
     assert ' · soft 461000 (130%) · ' in plain(lab, *resume, *ratio)
     journal = (sd/'session.jsonl').read_bytes()
 
-    def color(raw, fact):
-        row = raw.rsplit('\x1b[48;1H', 1)[-1]
-        return re.findall(r'\x1b\[38;2;(\d+;\d+;\d+)m', row[:row.index(fact)])[-1]
-
-    baseline = None
-    for value, share, warn in [('0.5', '461000 (130%)', True), ('600000', '600000 (100%)', True),
-                               ('600001', '600001 (99%)', False)]:
-        with Terminal('soft-' + value, [*resume, *CAP, '--context-budget', value]) as t:
-            raw, _, footer = frame(t)
-            assert '━━━━━─── ~65%  600k/922k' in footer and 'soft' not in footer, footer
-            assert baseline is None or footer == baseline
-            baseline = footer
-            for fact in ('~65%', '600k/922k'):
-                assert (color(raw, fact) == GOLD) == warn, (value, fact, raw[-500:])
-            info = context(t)
-            assert f'last in 600000/922000(cfg) · ~65% · soft {share} · cached 300000' in info, info
+    if pty:
+        soft_footer(resume)
     assert (sd/'session.jsonl').read_bytes() == journal
 
     # Change both settings. The old wire receipt must survive full replay, even after an edit.
@@ -277,19 +283,19 @@ def soft_budget(lab):
     restored = lab.cli(*absolute, '-p', f"/rewind {tools[1]['id']}", '--json-events')
     b = event(restored[1:], 'budget')
     assert b['last_stale'] and b['soft_budget'] == 300000 and b['last_in'] == 600000 and b['capacity'] == 0
-    with Terminal('soft-stale', absolute) as t:
-        raw, _, footer = frame(t)
-        assert 'edited · file' in footer and '%' not in footer and color(raw, 'edited') != GOLD, footer
-        assert ' · soft 300000 (pre-edit (stale))' in context(t)
+    if pty:
+        with Terminal('soft-stale', absolute) as t:
+            raw, _, footer = frame(t)
+            assert 'edited · file' in footer and '%' not in footer and color(raw, 'edited') != GOLD, footer
+            assert ' · soft 300000 (pre-edit (stale))' in context(t)
     instructions, = {body['instructions'] for _, body in lab.wires}
     assert 'soft=' in instructions and not re.search(r'461000|922000|600000|300000', instructions)
     assert len(lab.wires) == 4
-    print('Soft: 0.5 → 461000 (130%), 100% gold vs 99%, 300000 (200%) without capacity, stale ?, '
-          'plain/JSONL/PTY/wire, immutable replay and static instructions')
+    print('Soft: 0.5 → 461000 (130%), 300000 (200%) without capacity, stale ?, '
+          'plain/JSONL/wire, immutable replay and static instructions' + (', PTY 100% gold vs 99%' if pty else ''))
 
 
-def main():
-    setup()
+def full_suite():
     zero_cases = ('omitted', 'explicit')
 
     def zero(body, i, conn):
@@ -355,6 +361,15 @@ def main():
             print(f'cache: {name} zero → 0* on wire, plain and /context; JSON 0')
         assert len(lab.wires) == 3
 
+
+def main():
+    if sys.argv[1:] not in ([], ['soft-headless']):
+        raise SystemExit('usage: w4_budget.py [soft-headless]')
+    setup()
+    pty = len(sys.argv) == 1
+    if pty:
+        full_suite()
+
     def soft(body, i, conn):
         append = r'''printf '%s\n' '{"kind":"note","text":"kept"}' >> "$HANU_CONTEXT_FILE"'''
         item = [tool('seed', 'printf seed'), answer('ok'), tool('edit', append), answer('ok')][i-1]
@@ -363,7 +378,7 @@ def main():
         return [packet], False
 
     with Lab('soft', soft) as lab:
-        soft_budget(lab)
+        soft_budget(lab, pty=pty)
 
 
 if __name__ == '__main__':
