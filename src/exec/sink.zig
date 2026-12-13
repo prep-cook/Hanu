@@ -33,6 +33,7 @@ preview: Ring(preview_cap) = .{},
 total: u64 = 0,
 newlines: u64 = 0,
 spilled: bool = false,
+limit: u64 = std.math.maxInt(u64),
 incomplete: bool = false,
 fn write(s: *Sink, w: *Writer, b: []const u8) void {
     if (!s.incomplete) w.writeAll(b) catch {
@@ -56,7 +57,11 @@ pub fn advance(s: *Sink, w: *Writer, count: usize) void {
         s.spilled = true;
         s.writePrefix(w);
     }
-    if (s.spilled) s.write(w, b);
+    if (s.spilled) {
+        const keep = @min(b.len, s.limit -| (s.total - b.len));
+        if (keep != 0) s.write(w, b[0..keep]);
+        if (keep < b.len) s.incomplete = true;
+    }
     const n = @min(b.len, head_cap - s.head_len);
     @memcpy(s.head[s.head_len..][0..n], b[0..n]);
     s.head_len += n;
@@ -65,7 +70,7 @@ pub fn advance(s: *Sink, w: *Writer, count: usize) void {
     s.preview.len = @min(preview_cap, s.preview.len + b.len);
 }
 pub fn finish(s: *Sink, w: *Writer) void {
-    if (s.spilled and !s.incomplete) w.flush() catch {
+    if (s.spilled) w.flush() catch {
         s.incomplete = true;
     };
 }

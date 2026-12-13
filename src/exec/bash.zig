@@ -13,7 +13,8 @@ pub const Cancellation = std.atomic.Value(bool);
 /// These spans borrow the collector ring only during update. The runtime mailbox may
 /// copy a bounded UTF-8 preview; that copy is outside the 48 KiB collector payload.
 pub const Preview = struct { ptr: *anyopaque, update: *const fn (*anyopaque, [2][]const u8, u64) void };
-pub const Options = struct { private_env: []const []const u8 = &.{}, preview: ?Preview = null, scratch: Io.Dir, host_env: []const m.EnvEntry = &.{}, spill: *Io.Writer, spill_path: []const u8, call_id: []const u8, cancel: *const Cancellation };
+pub const Background = struct { spawned: bool = false };
+pub const Options = struct { background: ?*Background = null, private_env: []const []const u8 = &.{}, preview: ?Preview = null, scratch: Io.Dir, host_env: []const m.EnvEntry = &.{}, spill: *Io.Writer, spill_path: []const u8, call_id: []const u8, cancel: *const Cancellation };
 const wrapper =
     \\readonly __h_command=$1 __h_fd=$2 __h_env=$3
     \\shift 3
@@ -109,7 +110,7 @@ fn supervise(io: Io, child: *const std.process.Child, deadline: i64, sink: *Sink
         const ms = now(io);
         if (exit_at == null and try exited(pid)) exit_at = ms;
         const task_cancel = if (io.checkCancel()) false else |_| true;
-        if (term_at == null and (task_cancel or opts.cancel.load(.acquire) or ms >= deadline)) {
+        if ((opts.background == null or exit_at == null) and term_at == null and (task_cancel or opts.cancel.load(.acquire) or ms >= deadline)) {
             state.cancelled = task_cancel or opts.cancel.load(.acquire);
             state.timed_out = !state.cancelled;
             try signalGroup(pid, .TERM);
@@ -161,7 +162,9 @@ pub fn effectiveCwd(arena: A, shell: m.ShellSnapshot, spec: m.CommandSpec) ![]co
     return cwd;
 }
 pub fn run(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !m.ToolExec {
-    return (try capture(arena, io, base, shell, spec, opts)).commit(opts.cancel);
+    const pending = try capture(arena, io, base, shell, spec, opts);
+    // A cancellation racing an already exited background child cannot rewrite its status.
+    return if (opts.background != null) pending.tool else pending.commit(opts.cancel);
 }
 fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !Pending {
     if (opts.cancel.load(.acquire)) return error.Canceled;
@@ -170,26 +173,26 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     defer ar.deinit();
     const tmp = ar.allocator();
     const bash = try program(tmp, io, base, "bash");
-    const env_bin = try program(tmp, io, base, "env");
+    const background = opts.background != null;
     const cwd = try effectiveCwd(tmp, shell, spec);
-    var env = try snapshot.environment(tmp, base, shell, opts.host_env);
+    var env = try snapshot.environment(tmp, base, shell, if (background) &.{} else opts.host_env);
     defer env.deinit();
     // Even an older session may have exported a now-reserved variable.
     for (opts.private_env) |name| _ = env.swapRemove(name);
-    const state = try captureFile(io, opts.scratch);
-    defer state.close(io);
-    if (state.handle <= 2) return error.InvalidCaptureDescriptor;
+    const state = if (background) null else try captureFile(io, opts.scratch);
+    defer if (state) |f| f.close(io);
+    if (state != null and state.?.handle <= 2) return error.InvalidCaptureDescriptor;
     try io.checkCancel();
     const start = now(io);
     const spawn: std.process.SpawnOptions = .{
-        .argv = &.{ bash, "-c", wrapper, "hanu-bash", spec.command, try tmp.print("{d}", .{state.handle}), env_bin },
+        .argv = if (background) &.{ bash, "-c", spec.command, "hanu-bg" } else &.{ bash, "-c", wrapper, "hanu-bash", spec.command, try tmp.print("{d}", .{state.?.handle}), try program(tmp, io, base, "env") },
         .environ_map = &env,
         .cwd = .{ .path = cwd },
         .pgid = 0,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
-        .inherit_files = &.{state},
+        .inherit_files = if (background) &.{} else &.{state.?},
     };
     // A pooled execution thread may have inherited a blocked SIGINT.
     var child = blk: {
@@ -200,7 +203,8 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
         defer posix.sigprocmask(posix.SIG.SETMASK, &old, null);
         break :blk try std.process.spawn(io, spawn);
     };
-    var sink: Sink = .{};
+    if (opts.background) |bg| bg.spawned = true;
+    var sink: Sink = if (background) .{ .spilled = true, .limit = m.task.max_saved } else .{};
     // After spawn, all paths converge on exactly one wait. Don't let task cancellation interrupt the reap.
     const drained = supervise(io, &child, start + @as(i64, spec.timeout_s) * 1000, &sink, opts);
     if (std.meta.isError(drained)) signalGroup(child.id.?, .KILL) catch {};
@@ -211,11 +215,11 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     const flags = try drained;
     sink.finish(opts.spill);
     var next: ?m.ShellSnapshot = null;
-    if (ended == .exited) {
-        const len = try state.length(io);
+    if (!background and ended == .exited) {
+        const len = try state.?.length(io);
         if (len != 0 and len <= 8 * 1024 * 1024) {
             const bytes = try tmp.alloc(u8, @intCast(len));
-            if (try state.readPositionalAll(io, bytes, 0) == len) {
+            if (try state.?.readPositionalAll(io, bytes, 0) == len) {
                 next = snapshot.parse(arena, base, opts.private_env, bytes) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => null,
@@ -231,11 +235,11 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
         .tool = .{
             .call_id = opts.call_id,
             .command = spec.command,
-            .effective_cwd = try arena.dupe(u8, cwd),
+            .effective_cwd = if (background) shell.cwd else try arena.dupe(u8, cwd),
             .exit_code = if (ended == .exited) ended.exited else null,
             .timed_out = flags.timed_out,
             .cancelled = flags.cancelled,
-            .head_tail_output = try sink.headTail(arena),
+            .head_tail_output = if (background) "" else try sink.headTail(arena),
             .total_bytes = sink.total,
             .spill_path = if (sink.spilled) opts.spill_path else null,
             .log_incomplete = sink.incomplete or flags.cut_short,

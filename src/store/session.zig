@@ -5,12 +5,29 @@ const A = std.mem.Allocator;
 const m = @import("hanu_model");
 const c = m.context;
 const fs = @import("files.zig");
+pub const Handoff = @import("handoff.zig");
 const mem = std.mem;
 const Session = @This();
 const max_record = 64 * 1024 * 1024;
 const Branch = struct { name: []const u8, head: m.NodeId };
 pub const Identity = struct { role: m.Role = .agent, env_hash_version: u8 = 2 };
 
+pub const PendingBg = struct {
+    slot: u8,
+    id: []const u8,
+    origin_epoch: u64,
+    origin_head: m.NodeId,
+    branch: []const u8,
+    timeout_s: u32,
+    command_sha256: []const u8,
+    cancel_requested: bool,
+    fn matches(p: PendingBg, t: m.task.Token) bool {
+        return p.slot == t.slot and p.origin_head == t.origin_head and t.id.eql(m.BlobHash.of(p.id)) and t.branch.eql(m.BlobHash.of(p.branch));
+    }
+};
+pub const Registration = struct { slot: u8, id: []const u8, timeout_s: u32, command_hash: m.BlobHash };
+pub const Delta = struct { new: []const Registration = &.{}, cancel: u4 = 0 };
+pub const Settlement = struct { token: m.task.Token, result: m.BackgroundResult };
 pub const Meta = struct {
     role: ?m.Role = null,
     env_hash_version: u8 = 1,
@@ -21,6 +38,7 @@ pub const Meta = struct {
     epoch: m.Epoch,
     context_hash: m.BlobHash,
     intents: []const []const u8,
+    pending_bg: []const PendingBg = &.{},
     intent_details: []const m.Intent = &.{},
     // A synced journal line can precede its meta publication. Remember its physical
     // extent, not just the active branch tip (which can legitimately move backward).
@@ -59,6 +77,7 @@ pub const Guard = struct {
     snapshot: c.WorkingSnapshot,
     // Per-batch input to commit, never part of the snapshot or journal usage.
     soft_budget: u64 = 0,
+    background: Delta = .{},
 };
 const zero_hash = m.BlobHash{ .digest = @splat(0) };
 io: Io,
@@ -74,6 +93,7 @@ ends: std.ArrayList(m.NodeId) = .empty,
 meta: Meta = .{ .head = .root, .branch = "main", .branches = &.{.{ .name = "main", .head = .root }}, .epoch = .initial, .context_hash = zero_hash, .intents = &.{} },
 usable: bool = true,
 active: bool = false,
+local: [4]?m.task.Token = @splat(null),
 
 fn handles(a: A, io: Io, parent: Io.Dir, mode: enum { create, recover, inspect }) !Session {
     const dir = try parent.openDir(io, ".", .{ .iterate = true });
@@ -106,7 +126,7 @@ pub fn create(a: A, io: Io, dir: Io.Dir, init: m.SessionInit, role: m.Role) !Ses
     defer ar.deinit();
     s.meta.role = role;
     s.meta.env_hash_version = 2;
-    _ = try s.publish(ar.allocator(), &.{.{ .id = .root, .parent_id = null, .kind = .{ .session_init = init } }});
+    _ = try s.publish(ar.allocator(), &.{.{ .id = .root, .parent_id = null, .kind = .{ .session_init = init } }}, &.{});
     return s;
 }
 // The default enum/int decoders also accept ordinals and quoted numbers.
@@ -116,13 +136,16 @@ fn readMeta(a: A, io: Io, dir: Io.Dir) !Meta {
     if (file.oversize) return error.InvalidMeta;
     const Wire = struct {
         role: std.json.Value = .null,
+        pending_bg: std.json.Value = .{ .array = .init(std.heap.page_allocator) },
         env_hash_version: std.json.Value = .{ .number_string = "1" },
     };
-    const wire = try std.json.parseFromSliceLeaky(Wire, a, file.bytes, .{ .ignore_unknown_fields = true, .parse_numbers = false });
+    const wire = std.json.parseFromSliceLeaky(Wire, a, file.bytes, .{ .ignore_unknown_fields = true, .parse_numbers = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidMeta;
     if (wire.role != .null and (wire.role != .string or std.meta.stringToEnum(m.Role, wire.role.string) == null)) return error.InvalidMeta;
     const version = wire.env_hash_version;
     if (version != .number_string or !(mem.eql(u8, version.number_string, "1") or mem.eql(u8, version.number_string, "2"))) return error.InvalidMeta;
-    const meta = try std.json.parseFromSliceLeaky(Meta, a, file.bytes, .{});
+    if (wire.pending_bg != .array or wire.pending_bg.array.items.len > 4) return error.InvalidMeta;
+    m.task.strict([]const PendingBg, wire.pending_bg) catch return error.InvalidMeta;
+    const meta = std.json.parseFromSliceLeaky(Meta, a, file.bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidMeta;
     _ = try meta.identity();
     return meta;
 }
@@ -167,7 +190,9 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash, expected: I
     if (!selected) return error.InvalidHead;
     if (@backingInt(meta.epoch) == 0) return error.InvalidMeta;
     _ = try s.pendingIntents(tmp);
+    try s.validatePending();
     const snap = try s.snapshot(tmp);
+    if (snap.bytes.len + 128 * meta.pending_bg.len > c.max_bytes) return error.InvalidMeta;
     if (!snap.closed or !m.BlobHash.of(snap.bytes).eql(meta.context_hash)) return error.InvalidHead;
     // Validate every complete record and the selected reference BEFORE repairing the torn tail.
     if (scan.end != scan.good) {
@@ -244,6 +269,24 @@ fn recordEnd(s: *const Session, id: m.NodeId) bool {
 pub fn tree(s: *const Session) m.EventTree {
     return .{ .nodes = s.nodes.items };
 }
+/// Create only a derived, exclusive leaf. A worker owns its own session directory FD.
+pub fn createBackgroundArchive(io: Io, dir: Io.Dir, id: []const u8) !Io.File {
+    var buf: [128]u8 = undefined;
+    const leaf = Io.Dir.path.basename(try m.task.archivePath(&buf, id));
+    const opt: Io.Dir.CreateDirPathOpenOptions = .{ .open_options = .{ .iterate = true, .follow_symlinks = false }, .permissions = .fromMode(0o700) };
+    const artifacts = try dir.createDirPathOpen(io, "artifacts", opt);
+    defer artifacts.close(io);
+    const bg = try artifacts.createDirPathOpen(io, "bg", opt);
+    defer bg.close(io);
+    if ((try bg.stat(io)).permissions.toMode() & 0o7777 != 0o700) return error.InvalidArtifact;
+    const f = try bg.createFile(io, leaf, .{ .exclusive = true, .permissions = fs.private });
+    errdefer f.close(io);
+    const stat = try f.stat(io);
+    if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o7777 != 0o600) return error.InvalidArtifact;
+    try fs.syncDir(bg);
+    try fs.syncDir(artifacts);
+    return f;
+}
 /// An archive ref from a journal is data, not an arbitrary path to open. Resolve
 /// just an epoch/hash leaf under this session's no-follow artifacts descriptor.
 pub fn openArchive(s: *const Session, path: []const u8) !Io.File {
@@ -254,6 +297,16 @@ pub fn openArchive(s: *const Session, path: []const u8) !Io.File {
     _ = m.BlobHash.parse(pair[1]) catch return error.InvalidArtifact;
     const artifacts = try s.dir.openDir(s.io, "artifacts", .{ .follow_symlinks = false });
     defer artifacts.close(s.io);
+    if (mem.startsWith(u8, path, "artifacts/bg/")) {
+        if (!mem.eql(u8, path["artifacts/bg/".len..], leaf) or !m.task.validHex(pair[1], 64) or pair[0].len == 0 or pair[0][0] == '0') return error.InvalidArtifact;
+        for (pair[0]) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidArtifact;
+        const bg = try artifacts.openDir(s.io, "bg", .{ .follow_symlinks = false });
+        defer bg.close(s.io);
+        const f = try fs.regular(s.io, bg, leaf);
+        errdefer f.close(s.io);
+        if ((try f.stat(s.io)).nlink != 1) return error.InvalidArtifact;
+        return f;
+    }
     return fs.regular(s.io, artifacts, leaf);
 }
 pub fn getBlob(s: *const Session, a: A, h: m.BlobHash) ![]const u8 {
@@ -275,7 +328,9 @@ fn project(s: *const Session, a: A, candidate: m.EventTree, head: m.NodeId) !c.W
         const h = node.kind.context_edit.snapshot_blob;
         const bytes = try fs.readBlob(s.gpa, s.io, s.blobs, h, c.max_bytes);
         defer s.gpa.free(bytes);
-        return c.materialize(a, candidate, head, &.{.{ .hash = h, .bytes = bytes }});
+        // Each immutable edit was checked by readChange on ingest. A candidate
+        // has also passed validateEdit against the guard, and is rechecked at ingest.
+        return c.materializeJournal(a, candidate, head, .{ .hash = h, .bytes = bytes });
     };
     return c.materialize(a, candidate, head, &.{});
 }
@@ -288,7 +343,9 @@ fn readChange(s: *const Session, a: A, node: *const m.EventNode) !Edit {
     const edit = node.kind.context_edit;
     const prior = try s.project(a, s.tree(), node.parent_id.?);
     if (!prior.closed or !m.BlobHash.of(prior.bytes).eql(edit.prev_hash)) return error.InvalidEditBase;
-    return .{ .before = prior.bytes, .after = try fs.readBlob(a, s.io, s.blobs, edit.snapshot_blob, c.max_bytes) };
+    const after = try fs.readBlob(a, s.io, s.blobs, edit.snapshot_blob, c.max_bytes);
+    _ = try c.validateEdit(a, after, prior.allowed, &.{}, null, prior.background, null);
+    return .{ .before = prior.bytes, .after = after };
 }
 /// The working file may already be a draft for another generation or branch.
 pub fn editSummary(s: *const Session, id: m.NodeId) !m.EditSummary {
@@ -299,8 +356,11 @@ pub fn editSummary(s: *const Session, id: m.NodeId) !m.EditSummary {
 }
 fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
     if (batch.len == 0) return error.EmptyBatch;
+    const pure = batch[0].kind == .background_result;
+    if (pure and batch.len > 4) return error.InvalidBatch;
     const base = s.nodes.items.len - batch.len;
     for (batch, 0..) |n, i| {
+        if ((n.kind == .background_result) != pure) return error.InvalidBatch;
         if (@backingInt(n.id) != base + i) return error.InvalidNode;
         _ = try s.tree().get(n.id);
         if (i > 0 and n.parent_id != batch[i - 1].id) return error.InvalidParent;
@@ -314,6 +374,13 @@ fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
                 _ = try s.getBlob(ar.allocator(), h);
             },
             .context_edit => _ = try s.readChange(ar.allocator(), &n),
+            .background_result => |result| {
+                try result.validate();
+                const parent = batch[0].parent_id orelse return error.InvalidBatch;
+                if (!s.validOrigin(parent, result.origin_head, try m.task.Id.parse(result.id))) return error.InvalidBackground;
+                if (i != 0 and !mem.eql(u8, batch[0].kind.background_result.branch_ref, result.branch_ref)) return error.InvalidBackground;
+                if (i + 1 == batch.len) _ = try s.project(ar.allocator(), s.tree(), n.id);
+            },
             else => {},
         }
     }
@@ -347,14 +414,20 @@ pub fn setStatus(s: *Session, state: std.meta.Tag(m.ProgramStatus)) !void {
     next.status = state;
     try s.writeMeta(next);
 }
-fn publish(s: *Session, a: A, nodes: []const m.EventNode) !m.Budget {
+fn publish(s: *Session, a: A, nodes: []const m.EventNode, pending: []const PendingBg) !m.Budget {
     const head = nodes[nodes.len - 1].id;
     const snap = try s.project(a, .{ .nodes = s.nodes.items, .pending = nodes }, head);
     if (!snap.closed) return error.OpenTurn;
+    if (snap.bytes.len + 128 * pending.len > c.max_bytes) return error.ContextTooLarge;
     const canon = try std.json.Stringify.valueAlloc(a, nodes, .{});
     const h = m.BlobHash.of(canon);
     const line = try std.json.Stringify.valueAlloc(a, Record{ .hash = &h.hex(), .nodes = nodes }, .{});
     if (line.len > max_record) return error.RecordTooLarge;
+    var next = s.meta;
+    next.pending_bg = pending;
+    next.record_tip = head;
+    next.head = head;
+    const prepared = try s.preparePoint(a, next, snap);
     // Validate and reserve before any journal write. On uncertain I/O, stop instead of retrying effects.
     errdefer s.usable = false;
     try s.ingest(line);
@@ -362,15 +435,12 @@ fn publish(s: *Session, a: A, nodes: []const m.EventNode) !m.Budget {
     try s.journal.writePositionalAll(s.io, line, offset);
     try s.journal.writePositionalAll(s.io, "\n", offset + line.len);
     try s.journal.sync(s.io);
-    var next = s.meta;
-    next.record_tip = head;
-    next.head = head;
-    try s.point(a, next, snap);
+    try s.point(prepared, snap);
     return snap.budget;
 }
 /// The journal watermark may advance, move sideways, or stay put after a rejected live turn.
 /// In all three cases meta publishes the same closed head, branch and working projection.
-fn point(s: *Session, a: A, meta: Meta, snap: c.WorkingSnapshot) !void {
+fn preparePoint(s: *Session, a: A, meta: Meta, snap: c.WorkingSnapshot) !Meta {
     var next = meta;
     const branches = try mem.concat(a, Branch, &.{ s.meta.branches, &.{.{ .name = next.branch, .head = next.head }} });
     next.branches = branches;
@@ -382,6 +452,12 @@ fn point(s: *Session, a: A, meta: Meta, snap: c.WorkingSnapshot) !void {
     next.project(snap);
     next.context_hash = m.BlobHash.of(snap.bytes);
     next.clearIntents();
+    var count: Io.Writer.Discarding = .init(&.{});
+    try std.json.Stringify.value(next, .{}, &count.writer);
+    if (count.fullCount() > c.max_bytes) return error.InvalidMeta;
+    return next;
+}
+fn point(s: *Session, next: Meta, snap: c.WorkingSnapshot) !void {
     try s.writeMeta(next);
     errdefer s.usable = false;
     try fs.atomic(s.io, s.working, "context.jsonl", snap.bytes);
@@ -396,7 +472,7 @@ fn removeDraft(s: *Session, e: m.Epoch) void {
 }
 pub fn begin(s: *Session, arena: A) !Guard {
     if (!s.usable) return error.ReopenRequired;
-    if (s.meta.intents.len != 0) return error.EffectsUnknown;
+    if (s.unknown() or s.meta.intents.len != 0) return error.EffectsUnknown;
     const snap = try s.snapshot(arena);
     const old = s.meta.epoch;
     var next = s.meta;
@@ -418,6 +494,7 @@ pub fn begin(s: *Session, arena: A) !Guard {
 }
 fn check(s: *const Session, g: Guard) !void {
     if (!s.usable) return error.ReopenRequired;
+    if (s.unknown()) return error.EffectsUnknown;
     if (!s.active or s.meta.epoch != g.epoch or s.meta.head != g.pre_head or !s.meta.context_hash.eql(g.pre_hash)) return error.StaleTurn;
 }
 pub fn draftPath(s: *Session, a: A, g: Guard) ![]const u8 {
@@ -459,11 +536,13 @@ pub fn pendingIntents(s: *const Session, a: A) ![]const m.Intent {
 pub fn acknowledgeEffects(s: *Session) !usize {
     if (!s.usable) return error.ReopenRequired;
     if (s.active) return error.TurnActive;
-    const count = s.meta.intents.len;
+    for (s.local) |owner| if (owner != null) return error.TurnActive;
+    const count = s.meta.intents.len + s.meta.pending_bg.len;
     if (count == 0) return 0;
     var next = s.meta;
     next.epoch = try advance(next.epoch);
     next.clearIntents();
+    next.pending_bg = &.{};
     try s.writeMeta(next);
     return count;
 }
@@ -511,7 +590,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     var executed: usize = 0;
     var last_tool: ?usize = null;
     for (turn, 0..) |k, i| switch (k) {
-        .context_edit, .session_init => return error.InvalidBatch,
+        .context_edit, .session_init, .background_result => return error.InvalidBatch,
         .tool_exec => |tool| {
             if (executed >= s.meta.intents.len or !mem.eql(u8, s.meta.intents[executed], tool.call_id)) return error.MissingIntent;
             executed += 1;
@@ -533,7 +612,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     if (edit.oversize) diagnosis = .{ .err = error.ContextTooLarge, .at = .draft };
     if (diagnosis == null and !m.BlobHash.of(edit.bytes).eql(g.pre_hash)) {
         var pos: c.Position = undefined;
-        if (c.validateForTurn(a, edit.bytes, g.snapshot.allowed, s.meta.intents, &pos)) |file| {
+        if (c.validateEdit(a, edit.bytes, g.snapshot.allowed, s.meta.intents, &pos, g.snapshot.background, null)) |file| {
             edited = file;
             storage[0].kind = .{ .context_edit = .{ .prev_hash = g.pre_hash, .snapshot_blob = try s.putBlob(edit.bytes) } };
         } else |err| {
@@ -560,7 +639,8 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
             parent = n.id;
         }
         try s.check(g);
-        break s.publish(a, nodes) catch |err| {
+        const pending = try s.plan(a, g.background, nodes);
+        break s.publish(a, nodes, pending) catch |err| {
             if (err != error.ContextTooLarge or !s.usable) return err;
             if (edited != null) {
                 edited = null;
@@ -570,10 +650,10 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
             // A full baseline may fit the result but not its extra rejection annotation.
             if (diagnosis != null) {
                 try seal(a, &g, null, turn, nodes, last_tool);
-                if (s.publish(a, nodes)) |view| break view else |plain| if (plain != error.ContextTooLarge or !s.usable) return plain;
+                if (s.publish(a, nodes, pending)) |view| break view else |plain| if (plain != error.ContextTooLarge or !s.usable) return plain;
             }
             // All intents matched live results above. No journal mutation; never do this on recovery.
-            try s.point(a, s.meta, g.snapshot);
+            try s.point(try s.preparePoint(a, s.meta, g.snapshot), g.snapshot);
             s.active = false;
             s.removeDraft(g.epoch);
             return err;
@@ -591,6 +671,8 @@ pub fn branchHead(s: *const Session, name: []const u8) ?m.NodeId {
 /// Publish a branch reference, not a second copy of its history. No filesystem rewind.
 pub fn selectHead(s: *Session, name: []const u8, head: m.NodeId, joined: ?Joined) !m.Budget {
     if (!s.usable) return error.ReopenRequired;
+    if (s.unknown()) return error.EffectsUnknown;
+    if (s.meta.pending_bg.len != 0 and (head != s.meta.head or !mem.eql(u8, name, s.meta.branch))) return error.BackgroundActive;
     // Only the live owner can settle its own generation, and only after all launched
     // children returned. A crash/reopen has no such evidence: preserve EffectsUnknown.
     if (joined) |j| {
@@ -610,11 +692,139 @@ pub fn selectHead(s: *Session, name: []const u8, head: m.NodeId, joined: ?Joined
     next.head = head;
     next.branch = name;
     next.status = .idle;
-    try s.point(a, next, snap);
+    try s.point(try s.preparePoint(a, next, snap), snap);
     s.active = false;
     s.removeDraft(old);
     return snap.budget;
 }
+
+fn successful(nodes: []const m.EventNode, call: u16) bool {
+    var i: usize = 0;
+    for (nodes) |n| if (n.kind == .tool_exec) {
+        i += 1;
+        if (i == call) return n.kind.tool_exec.state() == .ok;
+    };
+    return false;
+}
+fn validOrigin(s: *const Session, head: m.NodeId, origin: m.NodeId, id: m.task.Id) bool {
+    if (!s.recordEnd(origin) or origin == .root) return false;
+    var walk = s.tree().ancestors(head);
+    while (walk.next() catch return false) |node| if (node.id == origin) {
+        const i = std.sort.binarySearch(m.NodeId, s.ends.items, origin, orderId).?;
+        return successful(s.nodes.items[@backingInt(s.ends.items[i - 1]) + 1 .. @backingInt(origin) + 1], id.call);
+    };
+    return false;
+}
+fn validatePending(s: *const Session) !void {
+    const meta = s.meta;
+    if (meta.pending_bg.len > 4) return error.InvalidMeta;
+    for (meta.pending_bg, 0..) |p, i| {
+        const id = m.task.Id.parse(p.id) catch return error.InvalidMeta;
+        if (meta.role != .advisor or p.slot >= 4 or p.origin_epoch != id.epoch or p.origin_epoch > @backingInt(meta.epoch)) return error.InvalidMeta;
+        if (!m.task.validBranch(p.branch) or !mem.eql(u8, p.branch, meta.branch) or !m.task.validHex(p.command_sha256, 64)) return error.InvalidMeta;
+        if (p.timeout_s == 0 or p.timeout_s > 86400 or !s.boundary(p.origin_head) or !s.validOrigin(meta.head, p.origin_head, id)) return error.InvalidMeta;
+        for (meta.pending_bg[0..i]) |prev| if (prev.slot == p.slot or mem.eql(u8, prev.id, p.id)) return error.InvalidMeta;
+        for (s.ends.items, 0..) |end, j| if (s.boundary(end) and s.nodes.items[@backingInt(end)].kind == .background_result) {
+            for (s.nodes.items[@backingInt(s.ends.items[j - 1]) + 1 .. @backingInt(end) + 1]) |n| if (mem.eql(u8, n.kind.background_result.id, p.id)) return error.InvalidMeta;
+        };
+    }
+}
+pub fn unknown(s: *const Session) bool {
+    if (!s.active and s.meta.intents.len != 0) return true;
+    for (s.meta.pending_bg) |p| if (!p.matches(s.local[p.slot] orelse return true)) return true;
+    return false;
+}
+/// Only after publication, with all slot memory prepared. Never reconstructed by recover().
+pub fn claim(s: *Session, token: m.task.Token) void {
+    std.debug.assert(s.local[token.slot] == null);
+    for (s.meta.pending_bg) |p| if (p.matches(token)) {
+        s.local[token.slot] = token;
+        return;
+    };
+    unreachable;
+}
+fn bit(slot: u8) u4 {
+    return @as(u4, 1) << @intCast(slot);
+}
+fn plan(s: *const Session, a: A, delta: Delta, nodes: []const m.EventNode) ![]const PendingBg {
+    if (delta.new.len == 0 and delta.cancel == 0) return s.meta.pending_bg;
+    if (nodes[nodes.len - 1].kind != .tool_exec) return error.InvalidTask;
+    if (s.meta.role != .advisor or !m.task.validBranch(s.meta.branch) or delta.new.len > 4 - s.meta.pending_bg.len) return error.InvalidTask;
+    var cancel = delta.cancel;
+    var slots: [4]?PendingBg = @splat(null);
+    for (s.meta.pending_bg) |p| {
+        slots[p.slot] = p;
+        if (cancel & bit(p.slot) != 0) slots[p.slot].?.cancel_requested = true;
+        cancel &= ~bit(p.slot);
+    }
+    if (cancel != 0) return error.InvalidTask;
+    for (delta.new) |r| {
+        const id = try m.task.Id.parse(r.id);
+        if (r.slot >= 4 or slots[r.slot] != null or id.epoch != @backingInt(s.meta.epoch) or r.timeout_s < 1 or r.timeout_s > 86400 or !successful(nodes, id.call)) return error.InvalidTask;
+        for (slots) |maybe| if (maybe) |p| {
+            if (mem.eql(u8, p.id, r.id)) return error.InvalidTask;
+        };
+        slots[r.slot] = .{
+            .slot = r.slot,
+            .id = r.id,
+            .origin_epoch = id.epoch,
+            .origin_head = nodes[nodes.len - 1].id,
+            .branch = s.meta.branch,
+            .timeout_s = r.timeout_s,
+            .command_sha256 = try a.dupe(u8, &r.command_hash.hex()),
+            .cancel_requested = false,
+        };
+    }
+    var pending: std.ArrayList(PendingBg) = .empty;
+    for (slots) |maybe| if (maybe) |p| try pending.append(a, p);
+    return pending.items;
+}
+pub fn markCancel(s: *Session, mask: u4) !void {
+    if (!s.usable) return error.ReopenRequired;
+    if (s.unknown()) return error.EffectsUnknown;
+    var buf: [4]PendingBg = undefined;
+    var next = s.meta;
+    for (next.pending_bg, 0..) |p, i| {
+        buf[i] = p;
+        if (mask & bit(p.slot) != 0) buf[i].cancel_requested = true;
+    }
+    next.pending_bg = buf[0..next.pending_bg.len];
+    try s.writeMeta(next);
+}
+/// A pure settlement does not open an editable draft or impersonate a model turn.
+pub fn commitBackground(s: *Session, results: []const Settlement) !m.Budget {
+    if (!s.usable) return error.ReopenRequired;
+    if (s.active) return error.TurnActive;
+    if (s.unknown() or s.meta.intents.len != 0) return error.EffectsUnknown;
+    if (results.len == 0 or results.len > 4) return error.InvalidBatch;
+    var ar = std.heap.ArenaAllocator.init(s.gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var nodes: std.ArrayList(m.EventNode) = .empty;
+    var pending: std.ArrayList(PendingBg) = .empty;
+    var parent = s.meta.head;
+    const now = Io.Clock.real.now(s.io).toMilliseconds();
+    for (0..4) |slot| for (s.meta.pending_bg) |p| {
+        if (p.slot != slot) continue;
+        for (results) |settled| {
+            if (settled.token.slot != slot) continue;
+            const r = settled.result;
+            if (!std.meta.eql(s.local[slot].?, settled.token) or !mem.eql(u8, p.id, r.id) or p.origin_head != r.origin_head) return error.InvalidBackground;
+            if (!mem.eql(u8, r.branch_ref, &m.BlobHash.of(s.meta.branch).hex()) or !mem.eql(u8, s.meta.branch, p.branch)) return error.InvalidBackground;
+            if (!s.validOrigin(s.meta.head, p.origin_head, try m.task.Id.parse(r.id))) return error.InvalidBackground;
+            try r.validate();
+            const id: m.NodeId = @fromBackingInt(@intCast(s.nodes.items.len + nodes.items.len));
+            try nodes.append(a, .{ .id = id, .parent_id = parent, .ts_ms = now, .kind = .{ .background_result = r } });
+            parent = id;
+            break;
+        } else try pending.append(a, p);
+    };
+    if (nodes.items.len != results.len) return error.InvalidBackground;
+    const budget = try s.publish(a, nodes.items, pending.items);
+    for (results) |settled| s.local[settled.token.slot] = null;
+    return budget;
+}
+
 test {
     _ = @import("store_test.zig");
 }

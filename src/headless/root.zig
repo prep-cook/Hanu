@@ -52,6 +52,7 @@ const View = struct {
                 });
             },
             .answer => |answer| answer,
+            .background_result => |result| try m.feedback.background(a, result),
             .turn_incomplete => |turn| {
                 v.call.clearRetainingCapacity();
                 if (turn.text.len != 0) try v.line(a, turn.text);
@@ -123,7 +124,7 @@ fn input(r: *rt) Io.Cancelable!void {
                     continue;
                 }
                 const text = std.mem.trimEnd(u8, line.items, "\r");
-                if (!overflow and text.len != 0) r.post(parse(text) catch continue) catch |err| if (err != error.QueueFull) return;
+                if (!overflow and text.len != 0) r.post(parse(text) catch .invalid_control) catch |err| if (err != error.QueueFull) return;
             },
             else => {
                 if (line.items.len >= 65536) overflow = true;
@@ -293,7 +294,9 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
     const host = proto.host(std.mem.sliceTo(&uts.nodename, 0));
     var view: View = .{ .a = gpa, .out = out, .tty = if (tty != null) &tw.interface else null, .host = host, .json = json };
     defer view.call.deinit(gpa);
-    var engine = try rt.init(gpa, io, dir, env, cwd, opts, resuming, .{ .ptr = &view, .receive = View.emit });
+    var noninteractive = opts;
+    noninteractive.interactive = false;
+    var engine = try rt.init(gpa, io, dir, env, cwd, noninteractive, resuming, .{ .ptr = &view, .receive = View.emit });
     defer engine.deinit();
     {
         var ar = std.heap.ArenaAllocator.init(gpa);
@@ -301,6 +304,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
         const a = ar.allocator();
         const meta = engine.session.meta;
         const unknown = try engine.session.pendingIntents(a);
+        const recent = try engine.recent(a);
         // Keep historical edits separate from new events and follow the selected
         // lineage only. A later compression does not erase a prior warning.
         var restored: std.ArrayList(struct { node: m.NodeId, summary: m.EditSummary }) = .empty;
@@ -320,11 +324,15 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
                 .budget = engine.budget,
                 .restored_edits = restored.items,
                 .unknown_effects = unknown,
+                .unknown_bg = meta.pending_bg,
+                .recent_bg = recent,
                 .auto_rerun = false,
             }, .{})});
         } else {
             try view.line(a, try a.print("[session {s}] branch={s} head=#{d}", .{ opts.session_id, meta.branch, @backingInt(meta.head) }));
             if (unknown.len != 0) try view.line(a, try m.feedback.pendingEffects(a, unknown));
+            for (meta.pending_bg) |p| try view.line(a, try m.feedback.unknownBackground(a, p.id));
+            for (recent) |result| try view.plain(a, .{ .background_result = result });
             for (restored.items) |edit| {
                 try out.print("[restored #{d}] ", .{@backingInt(edit.node)});
                 try view.plain(a, .{ .context_edited = edit.summary });

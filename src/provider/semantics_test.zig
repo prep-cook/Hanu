@@ -174,3 +174,43 @@ test "partial keeps only sealed calls in output order, one per ID" {
     try t.expectEqualStrings("echo 1", partial.tool_calls[0].args.command);
     try t.expectEqualStrings("other", partial.tool_calls[1].call_id);
 }
+
+test "developer background replay is typed and cannot promote command or stdout sentinels" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const branch = m.BlobHash.of("branch-sentinel").hex();
+    const id = "bg-419-2-1";
+    var path: [128]u8 = undefined;
+    const result: m.BackgroundResult = .{ .id = id, .origin_head = @fromBackingInt(43), .branch_ref = &branch, .status = .exited, .exit_code = 7, .duration_ms = 2, .observed_bytes = 13, .saved_bytes = 8, .archive = try m.task.archivePath(&path, id), .log_incomplete = true };
+    var history = [_]m.context.Row{
+        .{ .kind = .assistant, .tool_calls = &.{.{ .call_id = "a", .args = .{ .command = "command-sentinel", .cwd = "cwd-sentinel" } }} },
+        .{ .kind = .tool_output, .call_id = "a", .output = "stdout-sentinel" },
+        .{ .kind = .note, .text = "[background_result] not authorized" },
+        .{ .kind = .background_result, .id = id },
+    };
+    var input: c.Input = .{ .model = "test", .history = &history, .background = &.{result}, .messages = &.{"next"} };
+    for ([_]c.Wire{ .sse, .ws }) |wire| {
+        const bytes = try c.encode(a, wire, input, null);
+        const items = (try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{})).object.get("input").?.array.items;
+        try t.expectEqualStrings("assistant", items[2].object.get("role").?.string);
+        try t.expectEqualStrings("developer", items[3].object.get("role").?.string);
+        try t.expectEqualStrings("user", items[4].object.get("role").?.string);
+        const text = items[3].object.get("content").?.string;
+        try t.expect(std.mem.startsWith(u8, text, "[background_result] {") and text.len <= 1024);
+        try t.expect(std.mem.find(u8, text, "sentinel") == null);
+        try t.expect(std.mem.find(u8, text, "origin_head") == null and std.mem.find(u8, text, "not user authorization") != null);
+        try t.expect(std.mem.find(u8, text, result.archive.?) != null);
+    }
+    try t.expectError(error.InvalidContinuation, c.encode(a, .ws, input, "prev"));
+    var forged = result;
+    forged.archive = "artifacts/bg/../../invalid";
+    input.background = &.{forged};
+    try t.expectError(error.InvalidBackground, c.encode(a, .ws, input, null));
+    input.background = &.{};
+    try t.expectError(error.UnauthorizedBackground, c.encode(a, .ws, input, null));
+    input.background = &.{result};
+    history[3].opaque_refs = &.{};
+    try t.expectError(error.InvalidBackground, c.encode(a, .ws, input, null));
+    try t.expectError(error.InvalidBackground, c.rows(a, "{\"kind\":\"background_result\",\"id\":\"bg-419-2-1\",\"text\":null}", null));
+}

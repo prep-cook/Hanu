@@ -20,7 +20,7 @@ fn put(a: A, b: *Bytes, s: []const u8) !void {
     b.clearRetainingCapacity();
     try b.appendSlice(a, s);
 }
-const Kind = enum { user, assistant, thought, bash, divider, image, effects, interruption };
+const Kind = enum { user, assistant, thought, bash, divider, image, effects, interruption, background };
 // Only the first call owns the title and earlier summary. Other calls can
 // contribute zero rows, but retain their own document, ID and log ordinal.
 const Issue = enum {
@@ -203,7 +203,7 @@ const Block = struct {
     }
     fn layout(b: *Block, s: *View, width: u16) !void {
         const cols = switch (b.kind) {
-            .user, .effects, .interruption, .divider => width -| 2,
+            .user, .effects, .interruption, .background, .divider => width -| 2,
             .bash => width -| 4,
             .thought => if (b.expanded) width -| 4 else return,
             else => width,
@@ -256,6 +256,8 @@ problem: Bytes = .empty,
 done_msg: Bytes = .empty,
 done_hard: bool = false,
 unknown_effects: usize = 0,
+unknown_bg: usize = 0,
+bg_count: usize = 0,
 retry_reason: Bytes = .empty,
 budget: m.Budget = .{},
 queued: usize = 0,
@@ -293,6 +295,8 @@ pub fn clearHistory(s: *View) void {
     s.turn_start = 0;
     s.batch_start = 0;
     s.unknown_effects = 0;
+    s.unknown_bg = 0;
+    s.bg_count = 0;
     s.done_msg.clearRetainingCapacity();
     s.end();
     s.assistant = null;
@@ -303,7 +307,7 @@ pub fn clearHistory(s: *View) void {
 fn block(s: *View, k: Kind, text: []const u8, staged: bool) !usize {
     var b: Block = .{ .kind = k, .staged = staged };
     errdefer b.free(s.a);
-    if (k == .user or k == .thought or k == .divider or k == .effects or k == .interruption) b.doc.mode = .prose;
+    if (k == .user or k == .thought or k == .divider or k == .effects or k == .interruption or k == .background) b.doc.mode = .prose;
     if (k == .assistant or k == .image) {
         b.doc.mode = .markdown;
         b.doc.preview = k == .image;
@@ -468,7 +472,7 @@ fn rollback(s: *View) void {
     while (i > 0) {
         i -= 1;
         const b = &s.blocks.items[i];
-        if (b.kind == .image or b.kind == .divider) continue;
+        if (b.kind == .image or b.kind == .divider or b.kind == .background) continue;
         if (!b.staged) break;
         if (b.kind == .bash) {
             s.membersChanged(i);
@@ -603,6 +607,18 @@ pub fn emitStatus(s: *View) !void {
 pub fn update(s: *View, e: rt.Report) !void {
     switch (e) {
         .inspect, .reconciled, .effects_resolved => {}, // owner-synchronous actions handled by App
+        .bg_count => |n| s.bg_count = n,
+        .bg_list => |text| {
+            _ = try s.block(.background, text, false);
+        },
+        .background_result => |result| {
+            var ar = std.heap.ArenaAllocator.init(s.a);
+            defer ar.deinit();
+            const i = try s.block(.background, try m.feedback.background(ar.allocator(), result), false);
+            const b = &s.blocks.items[i];
+            b.id = try s.a.dupe(u8, result.id);
+            if (result.archive) |path| b.archive = try s.a.dupe(u8, path);
+        },
         .turn_incomplete => |turn| try s.finishIncomplete(turn.text, turn.reasoning, turn.calls),
         .interrupted => |event| {
             const text = try m.feedback.interrupted(s.a, event);
@@ -772,6 +788,14 @@ pub fn restore(s: *View, r: *rt) !void {
     s.batch_start = s.calls.items.len;
     const intents = try r.session.pendingIntents(a);
     s.unknown_effects = intents.len;
+    for (r.session.meta.pending_bg) |p| {
+        if (r.session.local[p.slot] != null) {
+            s.bg_count += 1;
+            continue;
+        }
+        s.unknown_bg += 1;
+        _ = try s.block(.effects, try m.feedback.unknownBackground(a, p.id), false);
+    }
     if (intents.len != 0) {
         const i = try s.block(.effects, try m.feedback.pendingEffects(a, intents), false);
         if (r.session.meta.unpublished.len != 0) try s.blocks.items[i].doc.append(s.a, "\nUnpublished journal batches were not adopted as head.");
@@ -787,6 +811,7 @@ fn withoutMeter(a: A, output: []const u8) ![]const u8 {
 fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
     switch (kind) {
         .session_init => {},
+        .background_result => |result| try s.update(.{ .background_result = result }),
         .user_message => |u| try s.update(.{ .user = u.text }),
         .context_edit => unreachable,
         .model_turn => |turn| {
@@ -1163,10 +1188,10 @@ fn blockRow(s: *View, a: A, pal: *const theme.Palette, win: v.Window, y: u16, b:
             const edge = pal.write(win, y, x, text, .{ .fg = color });
             pal.fill(win, y, edge +| 1, win.width, "─", rule);
         },
-        .user, .effects, .interruption => {
+        .user, .effects, .interruption, .background => {
             const bg = if (b.kind == .user) pal.user_bg else pal.tool_bg;
             const fg = if (b.kind == .user) pal.user_fg else pal.text;
-            const rail = if (b.kind == .user) pal.user_border else if (b.kind == .effects) pal.@"error" else pal.warning;
+            const rail = if (b.kind == .user) pal.user_border else if (b.kind == .effects) pal.@"error" else if (b.kind == .background) pal.muted else pal.warning;
             if (bg != .default) pal.bar(win, y, bg);
             _ = pal.write(win, y, 0, "┃", .{ .fg = rail, .bg = bg });
             b.doc.paint(pal, theme.strip(win, 2, win.width), y, row, .{ .fg = fg, .bg = bg }, s.links());
@@ -1310,7 +1335,7 @@ pub fn selectionRow(s: *const View, index: usize) ?Selection.Row {
         content.skipped = &.{};
     }
     content.x = switch (b.kind) {
-        .user, .effects, .interruption => 2,
+        .user, .effects, .interruption, .background => 2,
         .thought => 4,
         .bash => 4,
         .divider => (width -| theme.width(content.text)) / 2,
@@ -1548,7 +1573,10 @@ fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64) !void {
     const pal = s.palette();
     const hint = try Doc.single(a, if (s.feedback.items.len != 0) s.feedback.items else s.hint.items);
     var accent = pal.focus;
-    const state: []const u8 = if (s.unknown_effects != 0) blk: {
+    const state: []const u8 = if (s.unknown_bg != 0) blk: {
+        accent = pal.@"error";
+        break :blk if (w.width < 46) "▲ unknown /ack-effects" else try a.print("▲ effects unknown ({d} + bg {d}) · /ack-effects", .{ s.unknown_effects, s.unknown_bg });
+    } else if (s.unknown_effects != 0) blk: {
         accent = pal.@"error";
         break :blk if (w.width < 38) "▲ unknown /ack-effects" else try a.print("▲ effects unknown ({d}) · /ack-effects", .{s.unknown_effects});
     } else if (s.retry_at != 0) blk: {
@@ -1582,6 +1610,7 @@ fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64) !void {
         if (reserved > steer.len + 1) used = pal.write(left, y, used, " ·", .{ .fg = pal.muted });
         used = pal.write(left, y, used + 1, steer, .{ .fg = pal.warning });
     }
+    if (s.bg_count != 0 and left.width -| used >= 7) used = pal.write(left, y, used, try a.print(" · bg {d}", .{s.bg_count}), .{ .fg = pal.muted });
     if (hint.len > 0 and left.width -| used > 3) {
         used = pal.write(left, y, used, " · ", .{ .fg = pal.muted });
         used = pal.write(left, y, used, hint, .{ .fg = pal.focus });

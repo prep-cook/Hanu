@@ -3,6 +3,8 @@ const std = @import("std");
 pub const context = @import("context.zig");
 pub const feedback = @import("feedback.zig");
 pub const prompt = @import("prompt.zig");
+pub const task = @import("task.zig");
+pub const BackgroundResult = task.Result;
 pub const Role = enum { agent, advisor };
 pub const NodeId = enum(u64) { root = 0, _ };
 pub const Epoch = enum(u64) { initial = 1, _ };
@@ -248,6 +250,7 @@ pub const NodeKind = union(enum) {
     model_turn: ModelTurn,
     tool_exec: ToolExec,
     context_edit: struct { prev_hash: BlobHash, snapshot_blob: BlobHash }, // snapshot_blob is also the post hash
+    background_result: BackgroundResult,
 };
 pub const EventNode = struct { id: NodeId, parent_id: ?NodeId, kind: NodeKind, ts_ms: i64 = 0 };
 pub const EventTree = struct {
@@ -283,6 +286,7 @@ pub const EventTree = struct {
 
 test {
     _ = context;
+    _ = task;
     _ = prompt;
     _ = @import("model_test.zig");
 }

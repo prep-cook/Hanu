@@ -72,7 +72,7 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
             try s.view.restore(s.engine);
             if (e == .effects_resolved) {
                 const ack = e.effects_resolved;
-                const receipt = try s.a.print("Unlocked {s} #{d} · " ++ m.feedback.workspace, .{ ack.branch, @backingInt(ack.head) });
+                const receipt = try s.a.print("Unlocked {s} #{d} · acknowledged {d} · " ++ m.feedback.workspace, .{ ack.branch, @backingInt(ack.head), ack.cleared });
                 defer s.a.free(receipt);
                 try s.view.note(receipt);
             } else try s.view.note(m.feedback.workspace);
@@ -122,11 +122,17 @@ fn start(s: *App, msg: ?[]const u8) !void {
     s.finished.store(false, .release);
     s.worker = try s.io.concurrent(turn, .{ s, owned });
 }
-fn endTurn(s: *App) !void {
+fn joinFinished(s: *App) !void {
     if (s.worker == null or !s.finished.load(.acquire)) return;
     s.worker.?.await(s.io);
     s.worker = null;
     _ = try s.drain();
+}
+fn endTurn(s: *App) !void {
+    try s.joinFinished();
+    if (s.worker != null) return;
+    if (s.engine.queue.readyMask(s.io) != 0) _ = try s.drain();
+    // Only human steering can request another turn. An idle wake cannot.
     if (s.engine.steered != 0) try s.start(null);
 }
 fn stop(s: *App) void {
@@ -140,7 +146,7 @@ fn stop(s: *App) void {
 }
 fn drain(s: *App) !bool {
     s.engine.drainCommands() catch |err| switch (err) {
-        error.NotCommittedBoundary, error.EffectsUnknown => {
+        error.NotCommittedBoundary, error.EffectsUnknown, error.TaskUnavailable => {
             try s.note(refusal(err));
             return false;
         },
@@ -192,10 +198,10 @@ fn complete(s: *App) !void {
     const prefix = s.editor.bytes.items;
     if (!std.mem.startsWith(u8, prefix, "/")) return;
     const commands = [_][]const u8{
-        "/retry status", "/retry on",  "/retry off", "/clear",       "/help",  "/skill ",
-        "/rewind",       "/branch ",   "/context",   "/segment",     "/pager", "/image ",
-        "/theme",        "/theme ",    "/logs",      "/ack-effects", "/copy",  "/copy ",
-        "/copy code",    "/copy bash",
+        "/retry status", "/retry on",  "/retry off", "/clear",       "/help",       "/skill ",
+        "/rewind",       "/branch ",   "/context",   "/segment",     "/pager",      "/image ",
+        "/theme",        "/theme ",    "/logs",      "/ack-effects", "/copy",       "/copy ",
+        "/copy code",    "/copy bash", "/bg",        "/bg ls",       "/bg cancel ", "/bg cancel all",
     };
     for (commands) |name| if (std.mem.startsWith(u8, name, prefix) and name.len > prefix.len) {
         try s.editor.set(s.a, name);
@@ -286,6 +292,7 @@ fn submit(s: *App) !void {
             "/rewind [ID] · /branch NAME [ID] · /context · /segment · /image PATH\n" ++
             "/rewind, /branch and /clear: " ++ m.feedback.workspace ++ "\n" ++
             "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
+            "Advisor: /bg [ls|cancel ID|cancel all] · /pager bg-ID opens a background archive\n" ++
             "/logs pick a Bash call · /pager current · Ctrl+P log or picker · c command · b calls\n" ++
             "Logs: f issues only · / filter #, command, retained output · b/Esc back from pager · q closes\n" ++
             "PgUp/PgDn, wheel, Home/End · Ctrl+O Bash group · Ctrl+T Thinking · Alt/Shift+Enter newline\n" ++
@@ -302,6 +309,19 @@ fn submit(s: *App) !void {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
         try s.view.previewImage(path);
+    } else if (std.mem.startsWith(u8, line, "/pager ")) {
+        const id = std.mem.trim(u8, line[7..], " ");
+        _ = m.task.Id.parse(id) catch return s.note("Usage: /pager bg-EPOCH-CALL-OP");
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        for (s.view.blocks.items) |*b| {
+            if (b.kind != .background or !std.mem.eql(u8, id, b.id)) continue;
+            const archive = b.archive orelse return s.view.note("No archive");
+            const next = Overlay.pager(s.a, s.engine, archive, &b.doc) catch |err| return s.view.note(@errorName(err));
+            s.closeOverlay();
+            s.overlay = next;
+            break;
+        } else return s.view.note("No background result for that ID");
     } else if (std.mem.eql(u8, line, "/pager") or std.mem.eql(u8, line, "/logs")) {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
@@ -320,7 +340,7 @@ fn submit(s: *App) !void {
                 (try skillPrompt(temp.allocator(), s.skills, line)) orelse return s.note("Type /skill and press Tab to complete a skill name")
             else
                 line;
-            if (s.worker != null) cmd = .{ .steer = msg } else try s.start(msg);
+            if (s.worker != null or s.engine.steered != 0) cmd = .{ .steer = msg } else try s.start(msg);
         }
         if (cmd) |c| {
             const accepted = s.ctl(c) catch |err| switch (err) {
@@ -579,7 +599,7 @@ fn loop(s: *App, initial: ?[]const u8) !void {
     defer frame.deinit();
     var first = initial;
     if (initial) |line| {
-        if (localArg(line, "/theme") != null or localArg(line, "/copy") != null) {
+        if (localArg(line, "/theme") != null or localArg(line, "/copy") != null or localArg(std.mem.trimStart(u8, line, " \t\r\n"), "/bg") != null or localArg(line, "/pager") != null) {
             try s.editor.set(s.a, line);
             try s.submit();
             first = null;
@@ -606,8 +626,8 @@ fn loop(s: *App, initial: ?[]const u8) !void {
         while (n > 0 and !s.quitting) {
             if (fds[1].revents != 0) {
                 try s.drainWake(fds[1].revents);
+                try s.joinFinished();
                 s.repaint = true;
-                try s.endTurn();
             }
             if (fds[0].revents != 0) {
                 var buf: [8192]u8 = undefined;
@@ -651,10 +671,13 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     var graphics: media.Graphics = .{ .allocator = gpa, .vx = &vx, .writer = tty.writer() };
     var app: App = .{ .a = gpa, .io = io, .engine = undefined, .view = .{ .a = gpa, .io = io, .host = host, .active = active, .home_dir = prefs.home, .graphics = &graphics, .role = opts.identity.role, .model = opts.model, .effort = opts.reasoning_effort }, .config_dir = prefs.config_dir, .skills = opts.skills, .wake_fds = fds, .terminal = &vx, .tty = &tty };
     defer app.view.deinit();
-    var engine = try rt.init(gpa, io, dir, base, cwd, opts, resuming, .{ .ptr = &app, .receive = observe });
+    var engine = try rt.init(gpa, io, dir, base, cwd, opts, resuming, .{ .ptr = &app, .receive = observe, .notifyIdle = resized });
     defer engine.deinit();
     app.engine = &engine;
-    defer app.stop();
+    defer {
+        app.stop();
+        engine.shutdownBackground() catch |err| std.log.err("background shutdown: {t}", .{err});
+    }
     try app.view.restore(&engine);
     // Seed once from the selected lineage, never on a later branch switch or rewind.
     for (app.view.blocks.items) |*b| if (b.kind == .user) try app.editor.remember(gpa, b.original_user orelse b.doc.text.items);

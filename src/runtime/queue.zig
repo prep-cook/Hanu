@@ -5,7 +5,8 @@ const p = @import("hanu_provider");
 const Io = std.Io;
 const Q = @This();
 pub const Inspect = enum { tree, context };
-pub const Command = union(enum) { cancel, clear, segment, ack_effects, inspect: Inspect, rewind: m.NodeId, branch: struct { name: []const u8, head: ?m.NodeId = null }, steer: []const u8, retry: ?bool };
+pub const Background = union(enum) { list, all, cancel: m.task.Id };
+pub const Command = union(enum) { bg: Background, invalid_control, cancel, clear, segment, ack_effects, inspect: Inspect, rewind: m.NodeId, branch: struct { name: []const u8, head: ?m.NodeId = null }, steer: []const u8, retry: ?bool };
 pub const Kind = enum { model, exec, timer };
 pub const Key = struct { epoch: m.Epoch, attempt: u64 };
 pub const Event = struct {
@@ -29,8 +30,11 @@ items: [256]Event = undefined,
 len: usize = 0,
 mutex: Io.Mutex = .init,
 ready: Io.Condition = .init,
+ready_mask: u4 = 0,
+expected: [4]?m.task.Token = @splat(null),
 fn urgent(e: Event) bool {
     return e.data == .command and switch (e.data.command) {
+        .bg => |bg| bg != .list,
         .cancel, .clear, .segment, .rewind, .branch => true,
         else => false,
     };
@@ -135,4 +139,37 @@ pub fn clear(q: *Q, io: Io, a: std.mem.Allocator) void {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
     while (q.len > 0) q.remove(q.len - 1).release(a);
+}
+
+/// Level-triggered completions share the mailbox lock, never an Event slot.
+pub fn expect(q: *Q, io: Io, t: m.task.Token) void {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    std.debug.assert(q.expected[t.slot] == null);
+    q.expected[t.slot] = t;
+}
+pub fn complete(q: *Q, io: Io, t: m.task.Token) bool {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    const expected_token = q.expected[t.slot] orelse return false;
+    if (!std.meta.eql(expected_token, t)) return false;
+    q.ready_mask |= @as(u4, 1) << @intCast(t.slot);
+    q.ready.signal(io);
+    return true;
+}
+pub fn readyMask(q: *Q, io: Io) u4 {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    return q.ready_mask;
+}
+pub fn collect(q: *Q, io: Io) [4]?m.task.Token {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    var out: [4]?m.task.Token = @splat(null);
+    for (&q.expected, 0..) |*item, i| if (q.ready_mask & (@as(u4, 1) << @intCast(i)) != 0) {
+        out[i] = item.*;
+        item.* = null;
+    };
+    q.ready_mask = 0;
+    return out;
 }

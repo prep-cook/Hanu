@@ -5,6 +5,7 @@ const m = @import("hanu_model");
 const Store = @import("hanu_store");
 const provider = @import("hanu_provider");
 const exec = @import("hanu_exec");
+const bg = @import("background.zig");
 const Mail = @import("queue.zig");
 const tr = provider.transport;
 const Io = std.Io;
@@ -24,13 +25,18 @@ pub fn retryCommand(line: []const u8) !Command {
 }
 /// Controls have exactly the same grammar in both frontends. Unknown slash text stays a prompt.
 pub fn control(line: []const u8) !?Command {
-    var words = std.mem.tokenizeAny(u8, line, " \t");
+    var words = std.mem.tokenizeAny(u8, line, " \t\r\n");
     const verb = words.next() orelse return null;
     const eql = std.mem.eql;
-    const cmd: Command = if (eql(u8, verb, "/branch")) blk: {
+    const cmd: Command = if (eql(u8, verb, "/bg")) blk: {
+        const arg = words.next() orelse "ls";
+        if (eql(u8, arg, "ls")) break :blk .{ .bg = .list };
+        if (!eql(u8, arg, "cancel")) return error.InvalidCommand;
+        const id = words.next() orelse return error.InvalidCommand;
+        break :blk .{ .bg = if (eql(u8, id, "all")) .all else .{ .cancel = m.task.Id.parse(id) catch return error.InvalidCommand } };
+    } else if (eql(u8, verb, "/branch")) blk: {
         const name = words.next() orelse return error.InvalidCommand;
-        if (name.len > 96) return error.InvalidCommand;
-        for (name) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "-._/", c) == null) return error.InvalidCommand;
+        if (!m.task.validBranch(name)) return error.InvalidCommand;
         break :blk .{ .branch = .{ .name = name, .head = if (words.next()) |v| try nodeId(v) else null } };
     } else if (eql(u8, verb, "/rewind"))
         .{ .rewind = try nodeId(words.next() orelse return error.InvalidCommand) }
@@ -55,10 +61,12 @@ fn nodeId(s: []const u8) !m.NodeId {
     return @fromBackingInt(std.fmt.parseUnsigned(u64, s, 10) catch return error.InvalidCommand);
 }
 pub const Role = m.Role;
+pub const taskCli = Store.Handoff.cli;
 pub const Identity = Store.Identity;
 pub const inspectIdentity = Store.inspectIdentity;
 pub const fingerprint = exec.snapshot.fingerprint;
 pub const Options = struct {
+    interactive: bool = false,
     identity: Identity = .{},
     legacy_hash: ?m.BlobHash = null,
     private_env: []const []const u8 = &.{},
@@ -73,12 +81,18 @@ pub const Options = struct {
     store: bool = false,
     skills: []const []const u8 = &.{},
 
+    fn canTask(o: Options) bool {
+        return o.interactive and o.identity.role == .advisor;
+    }
     fn instructions(o: Options, a: A, cwd: []const u8) ![]const u8 {
-        return m.prompt.build(a, cwd, host_os, "bash", o.skills, .{ .role = o.identity.role, .extra = o.advisor_text, .replace = o.replace_advisor });
+        return m.prompt.build(a, cwd, host_os, "bash", o.skills, .{ .role = o.identity.role, .can_task = o.canTask(), .extra = o.advisor_text, .replace = o.replace_advisor });
     }
 };
 pub const Report = union(enum) {
     inspect: Mail.Inspect,
+    background_result: m.BackgroundResult,
+    bg_count: usize,
+    bg_list: []const u8,
     reconciled: struct { branch: []const u8, head: m.NodeId, action: m.Action, workspace_reverted: bool = false },
     interrupted: m.Interruption,
     effects_resolved: struct { branch: []const u8, head: m.NodeId, cleared: usize },
@@ -108,8 +122,9 @@ pub const Report = union(enum) {
     steering_full,
 };
 /// Report slices are borrowed only for the duration of the synchronous receive callback.
-pub const Observer = struct { ptr: ?*anyopaque = null, receive: ?*const fn (*anyopaque, Report) anyerror!void = null };
+pub const Observer = struct { notifyIdle: ?*const fn (*anyopaque) void = null, ptr: ?*anyopaque = null, receive: ?*const fn (*anyopaque, Report) anyerror!void = null };
 const Batch = struct {
+    plan: bg.Plan = .{},
     guard: Store.Guard,
     shell: m.ShellSnapshot,
     first_node: usize = 0,
@@ -137,6 +152,10 @@ session: Store,
 link: tr.Session,
 observer: Observer,
 queue: Mail = .{},
+slots: [4]bg.Slot = @splat(.{}),
+planning: ?*bg.Plan = null,
+control_generation: u64 = 1,
+slot_generation: u64 = 0,
 epoch: m.Epoch = .initial,
 fence: tr.Fence = .{},
 stop: exec.Cancellation = .init(false),
@@ -163,6 +182,9 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     return .{ .io = io, .gpa = a, .session = session, .link = link, .opts = opts, .base = base, .observer = observer, .budget = view.configured(opts.context_window, opts.context_budget) };
 }
 pub fn deinit(r: *Runtime) void {
+    r.shutdownBackground() catch {};
+    // On I/O failure leave the published pending evidence for recovery.
+    for (&r.slots) |*slot| slot.free();
     r.dropSteering();
     if (r.target) |v| r.gpa.free(v.branch);
     r.queue.clear(r.io, r.gpa);
@@ -185,17 +207,20 @@ pub fn post(r: *Runtime, c: Command) !void {
 }
 fn command(r: *Runtime, c: Command) !void {
     switch (c) {
+        .invalid_control => try r.report(.{ .diagnostic = "Invalid control" }),
+        .bg => |op| try r.backgroundCommand(op),
         .inspect => |kind| try r.report(.{ .inspect = kind }),
         .ack_effects => {
             if (r.session.active) return r.report(.{ .diagnostic = "Turn active; /ack-effects refused" });
-            if (r.session.meta.intents.len == 0) return r.report(.{ .diagnostic = "No pending effects to acknowledge" });
+            if (!r.session.unknown()) return r.report(.{ .diagnostic = "No pending effects to acknowledge" });
+            for (&r.slots) |*slot| if (slot.phase != .free) return r.report(.{ .diagnostic = "Unsettled background receipts; reopen before /ack-effects" });
             const cleared = try r.session.acknowledgeEffects();
             r.link.reset();
             try r.report(.{ .effects_resolved = .{ .branch = r.session.meta.branch, .head = r.session.meta.head, .cleared = cleared } });
             try r.set(.idle);
         },
         .steer => |v| {
-            if (!r.session.active and r.session.meta.intents.len != 0) return error.EffectsUnknown;
+            if (r.session.unknown()) return error.EffectsUnknown;
             if (r.target != null) return;
             if (r.steered == 16) {
                 try r.report(.steering_full);
@@ -210,7 +235,7 @@ fn command(r: *Runtime, c: Command) !void {
             try r.report(.{ .retry_enabled = r.link.opts.policy.enabled });
         },
         inline .cancel, .clear, .segment, .rewind, .branch => |_, tag| {
-            if (!r.session.active and r.session.meta.intents.len != 0) return error.EffectsUnknown;
+            if (r.session.unknown()) return error.EffectsUnknown;
             const id = switch (c) {
                 .rewind => |v| v,
                 .clear => m.NodeId.root,
@@ -236,7 +261,20 @@ fn takeTarget(r: *Runtime) ?Target {
 /// The owner has already advanced the epoch, fenced sends and joined the old task.
 fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
     defer r.gpa.free(target.branch);
-    const view = try r.session.selectHead(target.branch, target.head, if (live) |b| .{ .guard = b.guard, .results = b.results.items } else null);
+    const navigate = target.action == .branch or target.action == .rewind or target.action == .clear;
+    var joined: ?Store.Joined = if (live) |b| .{ .guard = b.guard, .results = b.results.items } else null;
+    if (r.planning) |p| p.discard(&r.slots);
+    if (navigate) {
+        if (r.session.meta.pending_bg.len != 0) {
+            // First reconcile the foreground on its own head. The requested target
+            // was frozen when the command arrived, before the old branch's results.
+            if (joined != null) _ = try r.session.selectHead(r.session.meta.branch, r.session.meta.head, joined);
+            joined = null;
+            try r.shutdownBackground();
+        }
+        r.control_generation += 1;
+    }
+    const view = try r.session.selectHead(target.branch, target.head, joined);
     r.link.reset();
     r.dropSteering();
     r.budget = view.configured(r.opts.context_window, r.opts.context_budget);
@@ -248,6 +286,7 @@ fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
         var ar = std.heap.ArenaAllocator.init(r.gpa);
         defer ar.deinit();
         try r.report(.{ .interrupted = .{ .action = target.action, .calls = try b.facts(ar.allocator(), r.session.tree()) } });
+        if (r.opts.canTask() and b.results.items.len != 0) try r.report(.{ .bg_list = "Unpublished task operations discarded on interruption" });
     }
     try r.set(.idle);
     if (live != null) return error.Reconciled;
@@ -311,7 +350,7 @@ fn wait(r: *Runtime, key: Mail.Key, k: Mail.Kind, f: *Io.Future(void)) anyerror!
         switch (ev.data) {
             .command => |cmd| {
                 r.command(cmd) catch |err| switch (err) {
-                    error.NotCommittedBoundary => try r.report(.{ .diagnostic = @errorName(err) }),
+                    error.NotCommittedBoundary, error.TaskUnavailable => try r.report(.{ .diagnostic = @errorName(err) }),
                     else => return err,
                 };
                 if (r.target != null and k != .exec) f.cancel(r.io);
@@ -362,18 +401,44 @@ fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, usage: m.MeterSnapshot)
 fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
     try b.results.ensureUnusedCapacity(a, b.planned.len);
     for (b.planned) |call| try r.session.checkIntent(b.guard, call.call_id); // preflight the entire set before the first spawn
-    for (b.planned) |call| {
+    for (b.planned, 1..) |call, index| {
+        try r.pollControls();
         if (r.target != null) break; // never claim an unlaunched call as a joined result
         // Never use model-controlled IDs as filesystem paths. A name is unique to this turn and call.
         const artifact = try a.print("artifacts/{d}-{s}.log", .{ @backingInt(b.guard.epoch), m.BlobHash.of(call.call_id).hex() });
-        try r.session.dir.createDirPath(r.io, "artifacts");
+        _ = try r.session.dir.createDirPathStatus(r.io, "artifacts", .fromMode(0o700));
         const file = try r.session.dir.createFile(r.io, artifact, .{ .exclusive = true, .permissions = .fromMode(0o600) });
         defer file.close(r.io);
         var w = file.writerStreaming(r.io, &.{});
         const draft = try r.session.draftPath(a, b.guard);
         const dest = try r.session.dir.realPathFileAlloc(r.io, artifact, a);
-        const env = [_]m.EnvEntry{.{ .key = "HANU_CONTEXT_FILE", .value = draft }};
-        var job: ExecJob = .{ .pub_ = .{ .rt = r, .key = key }, .a = a, .shell = b.shell, .call = call, .opts = .{ .scratch = r.session.dir, .host_env = &env, .private_env = r.opts.private_env, .spill = &w.interface, .spill_path = dest, .call_id = call.call_id, .cancel = &r.stop } };
+        var scratch = std.heap.ArenaAllocator.init(r.gpa);
+        defer scratch.deinit();
+        const tmp = scratch.allocator();
+        var env: [3]m.EnvEntry = undefined;
+        env[0] = .{ .key = "HANU_CONTEXT_FILE", .value = draft };
+        var slots: [4]m.task.Slot = undefined;
+        const handoff = if (r.opts.canTask() and !b.plan.inhibit) try Store.Handoff.create(tmp, r.io, r.session.working, b.guard.epoch, @intCast(index), b.plan.remaining, r.table().list(&slots)) else null;
+        defer if (handoff) |h| h.close();
+        if (handoff) |h| {
+            env[1] = .{ .key = "HANU_TASK_STATE", .value = h.state_path };
+            env[2] = .{ .key = "HANU_TASK_STAGING", .value = h.staging_path };
+        }
+        var job: ExecJob = .{
+            .pub_ = .{ .rt = r, .key = key },
+            .a = a,
+            .shell = b.shell,
+            .call = call,
+            .opts = .{
+                .scratch = r.session.dir,
+                .host_env = env[0..if (handoff != null) @as(usize, 3) else 1],
+                .private_env = r.opts.private_env,
+                .spill = &w.interface,
+                .spill_path = dest,
+                .call_id = call.call_id,
+                .cancel = &r.stop,
+            },
+        };
         errdefer if (!job.authorized.isSet()) r.session.dir.deleteFile(r.io, artifact) catch {};
         const cwd = try exec.effectiveCwd(a, b.shell, call.args);
         try r.report(.{ .tool_call = call });
@@ -399,10 +464,14 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
         if (wait_error) |err| return err;
         // A navigation racing an already reaped child must not relabel its receipt.
         if (key.epoch != r.epoch) break;
+        if (handoff) |h| {
+            const receipt = try r.accept(tmp, b, h, result, cwd);
+            if (receipt) |msg| b.results.items[b.results.items.len - 1].head_tail_output = try a.print("{s}\n[host: {s}]", .{ result.head_tail_output, msg });
+        }
         b.shell = try m.context.afterTool(b.shell, result);
         try r.report(.{ .tool_summary = .{
             .id = call.call_id,
-            .output = result.head_tail_output,
+            .output = b.results.items[b.results.items.len - 1].head_tail_output,
             .code = result.exit_code,
             .failed = result.state() != .ok,
             .timed_out = result.timed_out,
@@ -414,6 +483,7 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
         } });
         try r.report(.{ .tool_finished = call.call_id });
     }
+    try r.pollControls();
 }
 fn blobs(r: *Runtime, a: A, rows: []const m.context.Row) ![]const m.context.ResolvedBlob {
     var out: std.ArrayList(m.context.ResolvedBlob) = .empty;
@@ -442,7 +512,7 @@ fn reportCommit(r: *Runtime, result: Store.Commit) !void {
     try r.report(.{ .budget = r.budget });
 }
 fn loop(r: *Runtime, prompt: ?[]const u8) !void {
-    if (r.session.meta.intents.len != 0) return error.EffectsUnknown;
+    if (r.session.unknown() or r.session.meta.intents.len != 0) return error.EffectsUnknown;
     const first_node = r.session.tree().nodes.len;
     var summary: m.TurnSummary = .{};
     var original: ?[]const u8 = prompt;
@@ -457,10 +527,16 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
         var ar = std.heap.ArenaAllocator.init(r.gpa);
         defer ar.deinit();
         const a = ar.allocator();
+        if (try r.drainBackground()) new_outputs = 0;
         var g = try r.session.begin(a);
         g.soft_budget = r.opts.context_budget;
         const snap = g.snapshot;
         var batch: Batch = .{ .guard = g, .shell = snap.shell, .first_node = first_node };
+        r.planning = &batch.plan;
+        defer {
+            batch.plan.discard(&r.slots);
+            r.planning = null;
+        }
         var nodes: std.ArrayList(m.NodeKind) = .empty;
         var msgs: std.ArrayList([]const u8) = .empty;
         if (original) |v| {
@@ -492,7 +568,7 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
             const tmp = attempt_ar.allocator();
             const full = r.link.prefix(budget) == null;
             const rows = try provider.codec.rows(tmp, snap.bytes, if (full) null else new_outputs);
-            var job: ModelJob = .{ .pub_ = .{ .rt = r, .key = key }, .a = tmp, .budget = budget, .t = ticket, .input = .{ .instructions = instructions, .history = rows, .blobs = if (full) try r.blobs(tmp, rows) else &.{}, .messages = msgs.items, .model = r.opts.model, .effort = r.opts.reasoning_effort, .store = r.opts.store } };
+            var job: ModelJob = .{ .pub_ = .{ .rt = r, .key = key }, .a = tmp, .budget = budget, .t = ticket, .input = .{ .instructions = instructions, .history = rows, .background = if (full) snap.background else &.{}, .blobs = if (full) try r.blobs(tmp, rows) else &.{}, .messages = msgs.items, .model = r.opts.model, .effort = r.opts.reasoning_effort, .store = r.opts.store } };
             var f = try r.io.concurrent(ModelJob.run, .{&job});
             _ = try r.wait(key, .model, &f);
             // Observe the joined stream, not a (possibly dropped) preview. Both
@@ -550,7 +626,15 @@ fn loop(r: *Runtime, prompt: ?[]const u8) !void {
                     try r.dispatch(a, &batch, key, recorded.usage);
                     if (r.takeTarget()) |nav| return r.reconcileTo(nav, &batch);
                     for (batch.results.items) |result| try nodes.append(a, .{ .tool_exec = result });
-                    try r.reportCommit(try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds()));
+                    var registrations: [4]Store.Registration = undefined;
+                    g.background = batch.plan.delta(&r.slots, &registrations);
+                    const committed = r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds()) catch |err| {
+                        if (r.session.usable and r.session.active) _ = try r.session.selectHead(r.session.meta.branch, g.pre_head, .{ .guard = g, .results = batch.results.items });
+                        return err;
+                    };
+                    r.activate(&batch.plan, committed.head);
+                    try r.reportCommit(committed);
+                    if (g.background.new.len != 0) try r.report(.{ .bg_count = r.session.meta.pending_bg.len });
                     for (batch.results.items) |result| summary.include(result);
                     if (!std.mem.eql(u8, batch.shell.cwd, snap.shell.cwd)) try r.report(.{ .cwd = batch.shell.cwd });
                     if (v.model.assistant_text.len != 0) try r.report(.{ .answer = v.model.assistant_text });
@@ -570,13 +654,18 @@ pub fn run(r: *Runtime, prompt: ?[]const u8) !void {
     r.stop.store(false, .release);
     r.loop(prompt) catch |err| {
         if (err == error.MissingCredential or err == error.EffectsUnknown) return err;
-        if (err == error.Reconciled) return error.Canceled;
+        if (err == error.Reconciled) {
+            _ = try r.drainBackground();
+            return error.Canceled;
+        }
         if (r.takeTarget()) |v| r.gpa.free(v.branch);
         r.link.reset();
         if (r.session.usable and r.session.meta.intents.len == 0 and r.session.active) _ = try r.session.selectHead(r.session.meta.branch, r.session.meta.head, null);
+        if (r.session.usable and !r.session.active) _ = try r.drainBackground();
         try r.set(.{ .@"error" = .{ .msg = r.provider_error orelse @errorName(err) } });
         return err;
     };
+    _ = try r.drainBackground();
 }
 /// Owner-only between turns; covers input arriving just as a model worker finishes.
 pub fn drainCommands(r: *Runtime) !void {
@@ -585,7 +674,148 @@ pub fn drainCommands(r: *Runtime) !void {
         try r.command(ev.data.command);
         if (r.takeTarget()) |v| try r.reconcileTo(v, null);
     }
+    _ = try r.drainBackground();
 }
+fn pollControls(r: *Runtime) !void {
+    while (r.target == null) {
+        const ev = r.queue.popCommand(r.io) orelse break;
+        defer ev.release(r.gpa);
+        r.command(ev.data.command) catch |err| switch (err) {
+            error.NotCommittedBoundary, error.TaskUnavailable => try r.report(.{ .diagnostic = @errorName(err) }),
+            else => return err,
+        };
+    }
+}
+fn table(r: *Runtime) m.task.Table {
+    var out: m.task.Table = .{};
+    const ready = r.queue.readyMask(r.io);
+    const staged = if (r.planning) |p| p.cancel else 0;
+    for (&r.slots, 0..) |*s, i| {
+        if (s.phase == .free) continue;
+        out.slots[i] = .{ .slot = @intCast(i), .id = s.id, .state = if (s.phase == .reserved) .staged else if (s.phase == .joined or ready & bg.bit(i) != 0) .ready else if (s.stop.load(.acquire) or staged & bg.bit(i) != 0) .cancel_requested else .running };
+    }
+    return out;
+}
+fn accept(r: *Runtime, a: A, b: *Batch, h: Store.Handoff, result: m.ToolExec, cwd: []const u8) !?[]const u8 {
+    const accepted = h.seal(a) catch |err| return try a.print("task operations discarded: {t}", .{err});
+    if (accepted.ops.len == 0) return null;
+    if (b.plan.inhibit) return "task operations discarded: /bg cancel all";
+    if (result.state() != .ok) return "task operations discarded: Bash did not exit successfully";
+    try b.plan.accept(&r.slots, &r.session, accepted, b.shell, cwd);
+    return "task operations staged for batch publication";
+}
+/// No allocation or fallible observer between the Meta point and live ownership.
+fn activate(r: *Runtime, p: *bg.Plan, head: m.NodeId) void {
+    for (&r.slots, 0..) |*s, i| if (p.reserved & bg.bit(i) != 0) {
+        r.slot_generation += 1;
+        s.token = .{ .generation = r.slot_generation, .control = r.control_generation, .slot = @intCast(i), .origin_head = head, .id = m.BlobHash.of(s.id), .branch = m.BlobHash.of(r.session.meta.branch) };
+        r.session.claim(s.token);
+    };
+    for (&r.slots, 0..) |*s, i| if (p.cancel & bg.bit(i) != 0) s.stop.store(true, .release);
+    for (&r.slots, 0..) |*s, i| if (p.reserved & bg.bit(i) != 0) s.launch(.{ .queue = &r.queue, .base = r.base, .private_env = r.opts.private_env, .wake = .{ .ptr = r.observer.ptr, .notifyIdle = r.observer.notifyIdle } });
+    p.reserved = 0;
+}
+/// The only publication path for completions. Deliberately never starts a turn.
+pub fn drainBackground(r: *Runtime) !bool {
+    if (r.session.active) return false;
+    var changed = false;
+    while (true) {
+        const tokens = r.queue.collect(r.io);
+        var receipts: [4]Store.Settlement = undefined;
+        var n: usize = 0;
+        for (&r.slots, tokens) |*s, token| {
+            if (token) |t| {
+                std.debug.assert(s.phase == .running and std.meta.eql(t, s.token));
+                s.awaitWorker();
+                s.phase = .joined;
+                if (s.result == null) r.session.local[t.slot] = null;
+            }
+            if (s.phase == .joined and s.result != null) {
+                receipts[n] = .{ .token = s.token, .result = s.result.? };
+                n += 1;
+            }
+        }
+        if (n == 0) {
+            for (&r.slots) |*s| if (s.phase == .joined) return error.EffectsUnknown;
+            return changed;
+        }
+        const budget = try r.session.commitBackground(receipts[0..n]);
+        r.link.reset();
+        changed = true;
+        r.budget = budget.configured(r.opts.context_window, r.opts.context_budget);
+        for (receipts[0..n]) |entry| r.slots[entry.token.slot].free();
+        const nodes = r.session.tree().nodes;
+        try r.report(.{ .bg_count = r.session.meta.pending_bg.len });
+        for (nodes[nodes.len - n ..]) |node| try r.report(.{ .background_result = node.kind.background_result });
+        try r.report(.{ .budget = r.budget });
+    }
+}
+pub fn shutdownBackground(r: *Runtime) !void {
+    for (&r.slots) |*s| if (s.phase == .running) s.stop.store(true, .release);
+    for (&r.slots) |*s| if (s.phase == .running) s.awaitWorker();
+    // Never assume an open guard has been reconciled during an error shutdown.
+    if (r.session.active) {
+        for (&r.slots) |*s| if (s.phase == .running) {
+            s.phase = .joined;
+        };
+        if (r.session.meta.pending_bg.len != 0) return error.EffectsUnknown;
+        return;
+    }
+    _ = try r.drainBackground();
+}
+fn backgroundCommand(r: *Runtime, op: Mail.Background) !void {
+    if (!r.opts.canTask()) return error.TaskUnavailable;
+    var ar = std.heap.ArenaAllocator.init(r.gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const view = r.table();
+    if (op == .list) {
+        var list: std.ArrayList(u8) = .empty;
+        const reserved = if (r.planning) |p| @popCount(p.reserved) else 0;
+        try list.print(a, "bg {d}/4 · {s}", .{ r.session.meta.pending_bg.len + reserved, r.session.meta.branch });
+        for (r.session.meta.pending_bg) |p| if (r.session.local[p.slot] == null) try list.print(a, "\n{s}", .{try m.feedback.unknownBackground(a, p.id)});
+        for (view.slots, &r.slots) |item, *s| if (item) |v| {
+            const staged = v.state == .staged;
+            const elapsed = if (staged) 0 else @max(0, Io.Clock.awake.now(r.io).toMilliseconds() - s.start_ms);
+            try list.print(a, "\nslot {d} {s} {t} · origin #{d} · {d}ms · archive pending", .{ v.slot, v.id, v.state, @backingInt(if (staged) r.session.meta.head else s.token.origin_head), elapsed });
+        };
+        for (try r.recent(a)) |res| try list.print(a, "\n{s}", .{try m.feedback.background(a, res)});
+        return r.report(.{ .bg_list = list.items });
+    }
+    if (r.session.unknown()) return error.EffectsUnknown;
+    const id = if (op == .cancel) try op.cancel.text(a) else null;
+    var mask: u4 = 0;
+    var found = false;
+    if (op == .all) if (r.planning) |p| {
+        p.inhibit = true;
+    };
+    for (view.slots, &r.slots, 0..) |item, *s, i| if (item) |v| {
+        if (id != null and !std.mem.eql(u8, id.?, v.id)) continue;
+        found = true;
+        switch (v.state) {
+            .staged => r.planning.?.revoke(s, i),
+            .ready => if (id != null) return r.report(.{ .bg_list = "AlreadyFinished" }),
+            .running, .cancel_requested => mask |= bg.bit(i),
+        }
+    };
+    if (id != null and !found) return r.report(.{ .bg_list = "TaskNotFound: not registered" });
+    if (mask != 0) {
+        try r.session.markCancel(mask);
+        for (&r.slots, 0..) |*s, i| if (mask & bg.bit(i) != 0) s.stop.store(true, .release);
+    }
+    try r.report(.{ .bg_list = "bg cancellation requested" });
+}
+pub fn recent(r: *Runtime, a: A) ![]const m.BackgroundResult {
+    var out: std.ArrayList(m.BackgroundResult) = .empty;
+    var walk = r.session.tree().ancestors(r.session.meta.head);
+    const branch = m.BlobHash.of(r.session.meta.branch).hex();
+    while (try walk.next()) |node| if (node.kind == .background_result and std.mem.eql(u8, &branch, node.kind.background_result.branch_ref)) {
+        try out.append(a, node.kind.background_result);
+        if (out.items.len == 16) break;
+    };
+    return out.items;
+}
+
 pub const log = Store.writeLog;
 
 const TestTrace = struct {
@@ -1047,4 +1277,103 @@ test "live edit and budget reports need no blob after publication" {
 
 test {
     _ = @import("recovery_test.zig");
+}
+
+test "ABA late token cannot set a reused slot at full mailbox pressure" {
+    const t = std.testing;
+    var q: Mail = .{};
+    defer q.clear(t.io, t.allocator);
+    const key: Mail.Key = .{ .attempt = 1, .epoch = .initial };
+    for (0..252) |_| try q.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .{ .retry = null } } });
+    for (0..2) |_| try q.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .cancel } });
+    for (0..2) |_| try q.post(t.io, t.allocator, .{ .key = key, .data = .{ .ended = .model } });
+    var token: m.task.Token = .{ .slot = 1, .generation = 7, .control = 10, .id = m.BlobHash.of("old"), .origin_head = @fromBackingInt(2), .branch = m.BlobHash.of("main") };
+    q.expect(t.io, token);
+    try t.expect(q.complete(t.io, token) and q.complete(t.io, token));
+    try t.expectEqual(token, q.collect(t.io)[1].?);
+    const old = token;
+    token.generation += 1;
+    q.expect(t.io, token);
+    try t.expect(!q.complete(t.io, old));
+    try t.expectEqual(0, q.readyMask(t.io));
+    try t.expect(q.complete(t.io, token));
+    try t.expectEqual(2, q.readyMask(t.io));
+    try t.expectEqual(256, q.len);
+}
+
+test "four workers join through a saturated mailbox and invalidate the prefix before observer failure" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH") orelse return error.NoPath);
+    try env.put("HANU_TASK_STATE", "inherited");
+    try env.put("HANU_CONTEXT_FILE", "inherited");
+    try env.put("HANU_TASK_STAGING", "inherited");
+    try env.put("PRIVATE", "secret");
+    const Trace = struct {
+        wakeups: std.atomic.Value(u32) = .init(0),
+        fn notify(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.wakeups.fetchAdd(1, .monotonic);
+        }
+        fn fail(_: *anyopaque, _: Report) !void {
+            return error.ObserverFailed;
+        }
+    };
+    var trace: Trace = .{};
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .model = "fixture", .session_id = "local", .identity = .{ .role = .advisor }, .interactive = true, .private_env = &.{"PRIVATE"} }, false, .{ .ptr = &trace, .receive = Trace.fail, .notifyIdle = Trace.notify });
+    defer r.deinit();
+    const key: Mail.Key = .{ .epoch = .initial, .attempt = 1 };
+    for (0..254) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .cancel } });
+    for (0..2) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .ended = .model } });
+    {
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var g = try r.session.begin(a);
+        var p: bg.Plan = .{};
+        defer p.discard(&r.slots);
+        const s: m.task.State = .{ .v = 1, .tx = "0123456789abcdef0123456789abcdef", .epoch = 2, .call = 1, .capacity = 4, .remaining_ops = 64, .slots = &.{} };
+        var ops = m.task.empty(s);
+        ops.ops = &.{
+            .{ .op = .watch, .id = "bg-2-1-1", .command = "printf '%s' \"$HANU_TASK_STATE$HANU_CONTEXT_FILE$HANU_TASK_STAGING$PRIVATE$KEPT\"; cd /tmp; export KEPT=changed", .timeout_s = 10 },
+            .{ .op = .watch, .id = "bg-2-1-2", .command = "dd if=/dev/zero bs=1048576 count=65 2>/dev/null", .timeout_s = 60 },
+            .{ .op = .watch, .id = "bg-2-1-3", .command = "exit 7", .timeout_s = 10 },
+            .{ .op = .watch, .id = "bg-2-1-4", .command = "kill -TERM $$", .timeout_s = 10 },
+        };
+        try p.accept(&r.slots, &r.session, .{ .table = try m.task.fold(s, ops), .ops = ops.ops }, .{ .cwd = "/", .env_delta = &.{.{ .key = "KEPT", .value = try a.dupe(u8, "small") }} }, try a.dupe(u8, "/"));
+        var regs: [4]Store.Registration = undefined;
+        g.background = p.delta(&r.slots, &regs);
+        try r.session.markIntent(g, .{ .call_id = "watch" });
+        const reg = try r.session.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "watch", .args = .{ .command = "register" } }} } }, .{ .tool_exec = .{ .call_id = "watch", .exit_code = 0 } } }, 0);
+        r.activate(&p, reg.head);
+    }
+    r.link.previous = try t.allocator.dupe(u8, "previous");
+    for (&r.slots) |*s| s.awaitWorker();
+    try t.expectEqual(4, trace.wakeups.load(.acquire));
+    try t.expectEqual(15, r.queue.readyMask(t.io));
+    try t.expectEqual(4, r.session.meta.pending_bg.len);
+    try t.expectError(error.ObserverFailed, r.drainBackground());
+    try t.expect(r.link.previous == null);
+    try t.expectEqual(0, r.session.meta.pending_bg.len);
+    try t.expectEqual(256, r.queue.len);
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const snapshot = try r.session.snapshot(a);
+    try t.expectEqualStrings("/", snapshot.shell.cwd);
+    try t.expect(snapshot.shell.env_delta.len == 0 and snapshot.budget.usage.turn == 1);
+    const results = snapshot.background;
+    try t.expectEqual(4, results.len);
+    try t.expectEqualStrings("small", try tmp.dir.readFileAlloc(t.io, results[0].archive.?, a, .unlimited));
+    try t.expectEqual(65 * 1024 * 1024, results[1].observed_bytes);
+    try t.expectEqual(64 * 1024 * 1024, results[1].saved_bytes);
+    try t.expect(results[1].log_incomplete);
+    const archive = try r.session.openArchive(results[1].archive.?);
+    defer archive.close(t.io);
+    try t.expectEqual(64 * 1024 * 1024, try archive.length(t.io));
+    try t.expectEqual(7, results[2].exit_code.?);
+    try t.expect(results[3].status == .signaled and results[3].exit_code == null);
 }

@@ -63,6 +63,7 @@ pub fn tree(a: A, r: *rt) !O {
         try w.print("#{d}", .{@backingInt(id)});
         if (batch[0].parent_id) |p| try w.print(" <- #{d}", .{@backingInt(p)}) else try w.writeAll(" root");
         for (r.session.meta.branches) |br| if (br.head == id) try w.print(" [{s}{s}]", .{ if (std.mem.eql(u8, br.name, r.session.meta.branch)) @as([]const u8, "*") else "", br.name });
+        if (batch[0].kind == .background_result) for (batch) |n| try w.print("  {s}", .{n.kind.background_result.id});
         for (batch) |n| if (n.kind == .user_message) {
             const text = std.mem.sliceTo(n.kind.user_message.text, '\n');
             try w.print("  {s}", .{text[0..@min(120, text.len)]});
@@ -409,7 +410,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         .tree => "Rewind · committed boundary tree",
         .context => "Context · working/context.jsonl (read only)",
         .logs => "Bash calls · logs",
-        .pager => "Bash log pager",
+        .pager => if (o.view == null and o.archive != null) "Background log pager" else "Bash log pager",
         .command => "Bash command",
         .help => "Help · Hanu",
     };
@@ -498,7 +499,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     else
         try frame.print("{s}{s} y copy · / find · n/N next/prev · {s}", .{
             if (o.backToLogs()) @as([]const u8, " b calls ·") else "",
-            if (o.kind == .pager) @as([]const u8, " c command ·") else "",
+            if (o.kind == .pager and o.view != null) @as([]const u8, " c command ·") else "",
             if (o.back != null) @as([]const u8, "Esc back · q closes") else "PgUp/PgDn · Home/End · wheel · Esc/q closes",
         });
     _ = pal.write(win, footer, 0, try Doc.single(frame, hint), .{ .fg = pal.subtle });

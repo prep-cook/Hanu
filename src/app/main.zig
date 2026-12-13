@@ -10,11 +10,12 @@ const usage =
     \\Usage: hanu [agent|advisor] [FIRST_MESSAGE] [--resume SESSION]  Start the interactive terminal UI.
     \\       hanu [agent|advisor] -p PROMPT [--json-events] [--resume SESSION] [options]
     \\       hanu --resume SESSION [--json-events]    Restore the session (interactive on a TTY unless --json-events).
+    \\       hanu task watch [--timeout-s N] -- 'ONE SHELL COMMAND' | task ls | task cancel ID
     \\       hanu log SESSION                       Read published history as JSONL (no credentials).
     \\       hanu <probe|skills> [options]
     \\       hanu models [-m|--model ID] [--json] [--offline|--refresh] [gateway options]
     \\  models   List gateway models and local metadata. AA metrics are estimates, not capability claims.
-    \\  advisor  Use the Advisor prompt (+ ~/.config/hanu/advisor.md); background tasks disabled.
+    \\  advisor  Use the Advisor prompt (+ ~/.config/hanu/advisor.md); interactive /bg [ls|cancel ID|cancel all].
     \\  agent    Default role. Use -- FIRST_MESSAGE for a literal verb or option in the TUI.
     \\  probe    Send one authenticated store:false Responses request per selected transport.
     \\           auto checks both. No retries. No key: SKIP (exit 77); any failed check: exit 1.
@@ -52,6 +53,16 @@ pub fn main(init: std.process.Init) !u8 {
         try out.flush();
         return if (command == .help) 0 else 2;
     }
+    if (command == .task) {
+        const reply = runtime.taskCli(arena, init.io, init.environ_map, parsed.flags) catch |err| {
+            std.log.err("{t}", .{err});
+            return 1;
+        };
+        try out.print("{s}\n", .{reply.text});
+        try out.flush();
+        if (reply.watch) try std.Io.File.stderr().writeStreamingAll(init.io, "staged, not started\n");
+        return 0;
+    }
     const session = parsed.session;
     const prompt = parsed.prompt;
     const json = parsed.json;
@@ -73,7 +84,7 @@ pub fn main(init: std.process.Init) !u8 {
         else => unreachable,
     });
     switch (command) {
-        .log, .usage, .help => unreachable,
+        .log, .usage, .help, .task => unreachable,
         .models => {
             const code = try config.models.run(arena, init.io, cfg, init.environ_map, parsed.query, out);
             try out.flush();
@@ -118,7 +129,7 @@ pub fn main(init: std.process.Init) !u8 {
             };
             const dir = resumed orelse try root.?.openDir(init.io, id, .{ .follow_symlinks = false });
             defer if (resumed == null) dir.close(init.io);
-            const opts: runtime.Options = .{ .link = .{ .url = cfg.urls.http, .key = key, .headers = cfg.settings.extra_headers, .mode = cfg.settings.transport, .policy = cfg.settings.retry, .soft_s = cfg.settings.ws_soft_ttl_s, .idle_s = cfg.settings.ws_idle_ttl_s }, .model = cfg.settings.model, .context_window = cfg.settings.context_window, .context_budget = cfg.settings.context_budget, .session_id = id, .reasoning_effort = cfg.settings.reasoning_effort, .store = cfg.settings.store, .skills = lines, .identity = identity, .legacy_hash = legacy, .private_env = &private, .advisor_text = advisor.text, .replace_advisor = advisor.replace };
+            const opts: runtime.Options = .{ .interactive = interactive, .link = .{ .url = cfg.urls.http, .key = key, .headers = cfg.settings.extra_headers, .mode = cfg.settings.transport, .policy = cfg.settings.retry, .soft_s = cfg.settings.ws_soft_ttl_s, .idle_s = cfg.settings.ws_idle_ttl_s }, .model = cfg.settings.model, .context_window = cfg.settings.context_window, .context_budget = cfg.settings.context_budget, .session_id = id, .reasoning_effort = cfg.settings.reasoning_effort, .store = cfg.settings.store, .skills = lines, .identity = identity, .legacy_hash = legacy, .private_env = &private, .advisor_text = advisor.text, .replace_advisor = advisor.replace };
             const cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
             if (has_tui and interactive) {
                 @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{ .theme = cfg.settings.theme, .config_dir = cfg.config_dir, .home = cfg.home }, out) catch |err| {

@@ -4,10 +4,10 @@ const m = @import("types.zig");
 const A = std.mem.Allocator;
 pub const max_bytes = 8 * 1024 * 1024;
 pub const ResolvedBlob = struct { hash: m.BlobHash, bytes: []const u8 };
-pub const WorkingSnapshot = struct { bytes: []const u8, shell: m.ShellSnapshot, closed: bool, allowed: []const m.BlobHash, budget: m.Budget, last_edit_turn: ?u64 };
+pub const WorkingSnapshot = struct { bytes: []const u8, shell: m.ShellSnapshot, closed: bool, allowed: []const m.BlobHash, background: []const m.BackgroundResult = &.{}, budget: m.Budget, last_edit_turn: ?u64 };
 pub const FileStats = struct { bytes: usize = 0, limit: usize = max_bytes, rows: usize = 0, notes: usize = 0, users: usize = 0 };
 pub const Row = struct {
-    kind: enum { user, assistant, tool_output, note },
+    kind: enum { user, assistant, tool_output, note, background_result },
     id: ?[]const u8 = null,
     tokens_est: ?u64 = null,
     text: ?[]const u8 = null,
@@ -17,6 +17,18 @@ pub const Row = struct {
     call_id: ?[]const u8 = null,
     output: ?[]const u8 = null,
     meter: ?[]const u8 = null,
+    pub fn backgroundId(row: Row) ![]const u8 {
+        const id = row.id orelse return error.InvalidBackground;
+        if (row.kind != .background_result or row.text != null or row.tokens_est != null or row.tool_calls != null or row.opaque_ref != null or row.opaque_refs != null or row.call_id != null or row.output != null or row.meter != null) return error.InvalidBackground;
+        _ = try m.task.Id.parse(id);
+        return id;
+    }
+    pub fn checkSpelling(row: Row, raw: []const u8) !void {
+        if (row.kind != .background_result) return;
+        var buf: [126]u8 = undefined;
+        const canonical = try std.fmt.bufPrint(&buf, "{{\"kind\":\"background_result\",\"id\":\"{s}\"}}", .{try row.backgroundId()});
+        if (!std.mem.eql(u8, canonical, raw)) return error.InvalidBackground;
+    }
     // Canonicalize typed groups, preserving every field and array order, not JSON spelling.
     fn callGroupKey(row: *const Row, a: A) !?[]const u8 {
         const calls = row.tool_calls orelse return null;
@@ -53,6 +65,7 @@ const Rows = struct {
             rows.parse = err;
             return if (err == error.OutOfMemory) err else error.InvalidJsonl;
         };
+        try row.checkSpelling(raw);
         if (row.kind == .note) rows.stats.notes += 1;
         if (row.kind == .user) rows.stats.users += 1;
         return row;
@@ -68,6 +81,7 @@ pub fn editSummary(gpa: A, before: []const u8, after: []const u8) !m.EditSummary
     var users = std.StringHashMap(usize).init(a);
     var groups = std.StringHashMap(void).init(a);
     var outputs = std.StringHashMap([]const u8).init(a);
+    var events: std.ArrayList([]const u8) = .empty;
     var old = try Rows.init(before);
     var new = try Rows.init(after);
     while (try old.next(a)) |row| switch (row.kind) {
@@ -77,8 +91,10 @@ pub fn editSummary(gpa: A, before: []const u8, after: []const u8) !m.EditSummary
         },
         .assistant => if (try row.callGroupKey(a)) |key| try groups.put(key, {}),
         .tool_output => try outputs.put(row.call_id orelse return error.InvalidRow, row.output orelse return error.InvalidRow),
+        .background_result => try events.append(a, row.id.?),
         .note => {},
     };
+    var cursor: usize = 0;
     var matched: usize = 0;
     var altered: usize = 0;
     while (try new.next(a)) |row| switch (row.kind) {
@@ -95,6 +111,11 @@ pub fn editSummary(gpa: A, before: []const u8, after: []const u8) !m.EditSummary
             const output = row.output orelse return error.InvalidRow;
             if (outputs.get(row.call_id orelse return error.InvalidRow)) |prior| if (std.mem.eql(u8, prior, output)) continue;
             altered += 1;
+        },
+        .background_result => {
+            while (cursor < events.items.len and !std.mem.eql(u8, row.id.?, events.items[cursor])) cursor += 1;
+            if (cursor == events.items.len) return error.UnauthorizedBackground;
+            cursor += 1;
         },
         .note => {},
     };
@@ -121,6 +142,11 @@ pub fn validateWorkingContext(gpa: A, bytes: []const u8, allowed: []const m.Blob
 }
 /// An edited past must not introduce a call ID that is already in the in-flight batch.
 pub fn validateForTurn(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, reserved: []const []const u8, pos: ?*Position) !FileStats {
+    return validateEdit(gpa, bytes, allowed, reserved, pos, &.{}, null);
+}
+/// Results surviving an edit form an ordered subsequence of its immediate parent.
+pub fn validateEdit(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, reserved: []const []const u8, pos: ?*Position, background: []const m.BackgroundResult, retained: ?*std.ArrayList(m.BackgroundResult)) !FileStats {
+    var cursor: usize = 0;
     if (pos) |p| p.* = .draft;
     var rows = try Rows.init(bytes);
     var scratch = std.heap.ArenaAllocator.init(gpa);
@@ -138,6 +164,14 @@ pub fn validateForTurn(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, r
         if (row.kind != .tool_output and (pending.len != 0 or row.call_id != null or row.output != null or row.meter != null)) return error.UnclosedCalls;
         if (row.kind != .assistant and (row.opaque_ref != null or row.opaque_refs != null or row.tool_calls != null)) return error.InvalidRow;
         switch (row.kind) {
+            .background_result => {
+                if (user != null) return error.OpenTurn;
+                const id = try row.backgroundId();
+                while (cursor < background.len and !std.mem.eql(u8, id, background[cursor].id)) cursor += 1;
+                if (cursor == background.len) return error.UnauthorizedBackground;
+                if (retained) |out| try out.append(gpa, background[cursor]);
+                cursor += 1;
+            },
             .user, .note => {
                 if (row.text == null) return error.InvalidRow;
                 user = if (row.kind == .user) rows.stats.rows else null;
@@ -185,9 +219,20 @@ pub fn afterTool(shell: m.ShellSnapshot, tool: m.ToolExec) !m.ShellSnapshot {
     return tool.next_shell orelse shell;
 }
 pub fn materialize(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const ResolvedBlob) !WorkingSnapshot {
+    return project(a, tree, head, resolved, false);
+}
+/// A journal reader checks every edit against its immediate parent on ingest.
+/// Only the last verified blob is needed to recover the surviving subsequence;
+/// raw trees (materialize above) must supply every relevant intermediate edit.
+pub fn materializeJournal(a: A, tree: m.EventTree, head: m.NodeId, baseline: ResolvedBlob) !WorkingSnapshot {
+    return project(a, tree, head, &.{baseline}, true);
+}
+fn project(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const ResolvedBlob, checked_edits: bool) !WorkingSnapshot {
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const tmp = scratch.allocator();
+    var background: std.ArrayList(m.BackgroundResult) = .empty;
+    var seen = std.StringHashMap(void).init(tmp);
     const path = try tree.lineage(tmp, head);
     var allowed: std.ArrayList(m.BlobHash) = .empty;
     var start: usize = 0;
@@ -214,11 +259,20 @@ pub fn materialize(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const Re
                 if (!closed) return error.InvalidEditBase;
                 budget.context_edits += 1;
                 last_edit = budget.usage.turn;
-                if (i == start) {
+                if (i == start or (!checked_edits and seen.count() != 0)) {
                     const baseline = try lookup(resolved, edit.snapshot_blob);
-                    try validateWorkingContext(tmp, baseline, allowed.items);
-                    try out.appendSlice(a, baseline);
+                    var kept: std.ArrayList(m.BackgroundResult) = .empty;
+                    _ = try validateEdit(tmp, baseline, allowed.items, &.{}, null, background.items, &kept);
+                    background = kept;
+                    if (i == start) try out.appendSlice(a, baseline);
                 }
+            },
+            .background_result => |r| {
+                if (!closed or pending.len != 0) return error.OpenTurn;
+                try r.validate();
+                if ((try seen.getOrPut(r.id)).found_existing) return error.InvalidBackground;
+                try background.append(tmp, r);
+                if (i > start) try appendRow(a, &out, .{ .kind = .background_result, .id = r.id });
             },
             .user_message => |msg| {
                 if (pending.len != 0) return error.UnclosedCalls;
@@ -271,8 +325,10 @@ pub fn materialize(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const Re
         }
     }
     out.shrinkRetainingCapacity(committed);
-    const file = try validateForTurn(tmp, out.items, allowed.items, &.{}, null);
+    const file = try validateEdit(tmp, out.items, allowed.items, &.{}, null, background.items, null);
+    const bg = try a.dupe(m.BackgroundResult, background.items);
+    errdefer a.free(bg);
     const refs = try a.dupe(m.BlobHash, allowed.items);
     errdefer a.free(refs);
-    return .{ .bytes = try out.toOwnedSlice(a), .shell = shell, .closed = closed, .allowed = refs, .budget = budget.projected(file, last_edit), .last_edit_turn = last_edit };
+    return .{ .bytes = try out.toOwnedSlice(a), .shell = shell, .closed = closed, .allowed = refs, .background = bg, .budget = budget.projected(file, last_edit), .last_edit_turn = last_edit };
 }

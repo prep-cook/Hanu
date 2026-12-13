@@ -1091,3 +1091,245 @@ test "identity tokens reject ordinal roles and quoted or fractional versions bef
         try t.expectEqualStrings(journal, try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
     }
 }
+
+const task_id = "bg-2-1-1";
+fn register(s: *S, a: std.mem.Allocator) !m.task.Token {
+    var g = try s.begin(a);
+    const cmd = "echo staged";
+    const call: m.Call = .{ .call_id = "reg", .args = .{ .command = cmd } };
+    try s.markIntent(g, .{ .call_id = call.call_id });
+    g.background = .{ .new = &.{.{ .slot = 2, .id = task_id, .timeout_s = 120, .command_hash = m.BlobHash.of(cmd) }} };
+    const result = try s.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{call} } }, .{ .tool_exec = .{ .call_id = call.call_id, .exit_code = 0 } } }, 1);
+    return .{ .slot = 2, .generation = 3, .control = 2, .id = m.BlobHash.of(task_id), .branch = m.BlobHash.of("main"), .origin_head = result.head };
+}
+fn finish(s: *S, token: m.task.Token) !void {
+    const hash = token.branch.hex();
+    const settled: S.Settlement = .{ .token = token, .result = .{ .id = task_id, .origin_head = token.origin_head, .branch_ref = &hash, .status = .spawn_failed, .exit_code = null, .observed_bytes = 0, .saved_bytes = 0, .duration_ms = 0, .archive = null, .log_incomplete = false } };
+    _ = try s.commitBackground(&.{settled});
+}
+test "pending_bg without local ownership is EffectsUnknown; only ack clears both sources" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+        defer s.close();
+        const token = try register(&s, a);
+        try t.expect(s.unknown());
+        try t.expectError(error.EffectsUnknown, s.begin(a));
+        s.claim(token);
+        try t.expect(!s.unknown());
+        try t.expectError(error.TurnActive, s.acknowledgeEffects());
+        const g = try s.begin(a);
+        try t.expectError(error.TurnActive, finish(&s, token));
+        _ = try s.commit(g, &turn, 2);
+        try t.expectEqual(1, s.meta.pending_bg.len);
+        _ = try s.selectHead("main", s.meta.head, null);
+        try t.expectEqual(1, s.meta.pending_bg.len);
+        try t.expectError(error.BackgroundActive, s.selectHead("fork", s.meta.head, null));
+        try s.markIntent(try s.begin(a), .{ .call_id = "crash" });
+    }
+    var restored = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor });
+    defer restored.close();
+    const head = restored.meta.head;
+    try t.expectError(error.EffectsUnknown, restored.selectHead("fork", .root, null));
+    const epoch = @backingInt(restored.meta.epoch);
+    try t.expectEqual(2, try restored.acknowledgeEffects());
+    try t.expectEqual(epoch + 1, @backingInt(restored.meta.epoch));
+    try t.expect(!restored.unknown() and restored.meta.pending_bg.len == 0 and restored.meta.head == head);
+}
+test "crash cuts: unpublished registration, unowned pending, unpublished settlement and published terminal" {
+    for (0..4) |cut| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        {
+            var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+            defer s.close();
+            const before = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
+            const token = try register(&s, a);
+            const pending = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
+            if (cut >= 2) {
+                s.claim(token);
+                var stale = token;
+                stale.generation += 1;
+                try t.expectError(error.InvalidBackground, finish(&s, stale));
+                try finish(&s, token);
+                try t.expectError(error.InvalidBackground, finish(&s, token));
+            }
+            if (cut == 0 or cut == 2) try fs.atomic(t.io, s.dir, "meta.json", if (cut == 0) before else pending);
+            try fs.atomic(t.io, s.working, "context.jsonl", "stale");
+        }
+        var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor });
+        defer s.close();
+        try t.expectEqual(cut == 1 or cut == 2, s.unknown());
+        try t.expectEqual(@as(usize, @intFromBool(cut == 0 or cut == 2)), s.meta.unpublished.len);
+        const snap = try s.snapshot(a);
+        try t.expectEqualStrings(snap.bytes, try s.working.readFileAlloc(t.io, "context.jsonl", a, .unlimited));
+        try t.expectEqual(@as(usize, @intFromBool(cut == 3)), snap.background.len);
+        if (s.unknown()) {
+            try t.expectError(error.EffectsUnknown, s.begin(a));
+            try t.expectEqual(1, try s.acknowledgeEffects());
+            try t.expectEqual(0, (try s.snapshot(a)).background.len);
+        }
+    }
+}
+test "invalid pending metadata fails before repairing the tail" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var meta: S.Meta = undefined;
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+        defer s.close();
+        _ = try register(&s, a);
+        meta = try std.json.parseFromSliceLeaky(S.Meta, a, try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited), .{});
+        try s.journal.writePositionalAll(t.io, "TORN", try s.journal.length(t.io));
+    }
+    const orig = meta.pending_bg[0];
+    for (0..9) |case| {
+        var p = orig;
+        switch (case) {
+            0 => p.slot = 4,
+            1 => p.branch = "other",
+            2 => p.command_sha256 = "BAD",
+            3 => p.origin_epoch = 3,
+            4 => p.timeout_s = 0,
+            5 => p.origin_head = .root,
+            6 => p.id = "bg-2-2-1",
+            7, 8 => {},
+            else => unreachable,
+        }
+        const many: [5]S.PendingBg = @splat(p);
+        meta.pending_bg = many[0..switch (case) {
+            7 => @as(usize, 2),
+            8 => 5,
+            else => 1,
+        }];
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "meta.json", .data = try std.json.Stringify.valueAlloc(a, meta, .{}) });
+        try t.expectError(error.InvalidMeta, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor }));
+        try t.expect(std.mem.endsWith(u8, try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited), "TORN"));
+    }
+}
+test "authorization is the ordered parent projection; deleting a result survives edits, branches and recovery" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const line = "{\"kind\":\"background_result\",\"id\":\"bg-2-1-1\"}\n";
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+        defer s.close();
+        const token = try register(&s, a);
+        s.claim(token);
+        try finish(&s, token);
+        const head = s.meta.head;
+        const snap = try s.snapshot(a);
+        try t.expectEqual(1, snap.background.len);
+        try t.expectEqual(1, snap.budget.usage.turn);
+        try t.expect(std.mem.endsWith(u8, snap.bytes, line));
+        try t.expectError(error.UnauthorizedBackground, m.context.validateWorkingContext(a, line, &.{}));
+        for ([_][]const u8{ line ++ line, "{\"kind\":\"background_result\",\"id\":\"bg-2-1-1\",\"text\":null}", "{\"kind\":\"user\",\"text\":\"open\"}\n" ++ line, "{\"kind\":\"background_result\",\"id\":\"bg-2-1-2\"}" }) |bad| {
+            const g = try s.begin(a);
+            try fs.atomic(t.io, s.working, "context.jsonl", bad);
+            const result = try s.commit(g, &turn, 2);
+            try t.expect(result.diagnostic != null);
+        }
+        _ = try s.selectHead("other", token.origin_head, null);
+        const fork = try s.begin(a);
+        try fs.atomic(t.io, s.working, "context.jsonl", line);
+        try t.expect((try s.commit(fork, &turn, 3)).diagnostic != null);
+        _ = try s.selectHead("main", head, null);
+        const del = try s.begin(a);
+        try fs.atomic(t.io, s.working, "context.jsonl", note);
+        try t.expect((try s.commit(del, &turn, 4)).edit != null);
+        try t.expectEqual(0, (try s.snapshot(a)).background.len);
+    }
+    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor });
+    defer s.close();
+    const g = try s.begin(a);
+    try fs.atomic(t.io, s.working, "context.jsonl", line);
+    try t.expect((try s.commit(g, &turn, 5)).diagnostic != null);
+    try t.expectEqual(0, (try s.snapshot(a)).background.len);
+}
+test "pending reserves 128 bytes even on edit fallback and keeps capacity for real settlement" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+    defer s.close();
+    const token = try register(&s, a);
+    s.claim(token);
+    const snap = try s.snapshot(a);
+    const overhead = "{\"kind\":\"assistant\",\"text\":\"\"}\n".len;
+    const data = try a.alloc(u8, m.context.max_bytes - snap.bytes.len - overhead - 127);
+    @memset(data, 'x');
+    const too_big = [_]m.NodeKind{.{ .model_turn = .{ .assistant_text = data } }};
+    try t.expectError(error.ContextTooLarge, s.commit(try s.begin(a), &too_big, 0));
+    try t.expect(s.meta.head == token.origin_head and !s.active);
+    _ = try s.commit(try s.begin(a), &.{.{ .model_turn = .{ .assistant_text = data[0 .. data.len - 1] } }}, 1);
+    try t.expectEqual(m.context.max_bytes - 128, (try s.snapshot(a)).bytes.len);
+    try finish(&s, token);
+    try t.expect(s.meta.pending_bg.len == 0 and (try s.snapshot(a)).bytes.len <= m.context.max_bytes);
+}
+
+test "handoff state inode lock, strict typed files, sealed and replaced paths" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+    defer s.close();
+    var env = std.process.Environ.Map.init(a);
+    const ls = &.{"ls"};
+    const watch = &.{ "watch", "--", "echo hi" };
+    try t.expectError(error.TaskUnavailable, S.Handoff.cli(a, t.io, &env, ls));
+    for (0..8) |case| {
+        const h = try S.Handoff.create(a, t.io, s.working, .initial, 1, if (case == 0) 1 else 64, &.{});
+        defer h.close();
+        try env.put("HANU_TASK_STATE", h.state_path);
+        try env.put("HANU_TASK_STAGING", h.staging_path);
+        const id = try S.Handoff.cli(a, t.io, &env, watch);
+        try t.expect(id.watch);
+        try t.expectEqualStrings("bg-1-1-1", id.text);
+        switch (case) {
+            0 => {
+                try t.expectError(error.TaskLimit, S.Handoff.cli(a, t.io, &env, watch));
+                try t.expectEqual(1, (try h.seal(a)).ops.len);
+                try t.expectError(error.TaskUnavailable, S.Handoff.cli(a, t.io, &env, ls));
+                continue;
+            },
+            1 => try fs.atomic(t.io, h.dir, "state.json", h.original),
+            2 => try h.dir.writeFile(t.io, .{ .sub_path = "state.json", .data = "{}" }),
+            3 => try h.dir.writeFile(t.io, .{ .sub_path = "staging.json", .data = "{}{}" }),
+            4, 5, 6 => {
+                try h.dir.deleteFile(t.io, "staging.json");
+                var p = try std.process.spawn(t.io, .{ .cwd = .{ .dir = h.dir }, .argv = switch (case) {
+                    4 => &.{ "mkfifo", "staging.json" },
+                    5 => &.{ "ln", "state.json", "staging.json" },
+                    else => &.{ "ln", "-s", "state.json", "staging.json" },
+                } });
+                try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try p.wait(t.io));
+            },
+            7 => {
+                try h.lock.lock(t.io, .exclusive);
+                try t.expectError(error.TaskBusy, S.Handoff.cli(a, t.io, &env, watch));
+                h.lock.unlock(t.io);
+                try t.expectEqual(1, (try h.seal(a)).ops.len);
+                continue;
+            },
+            else => unreachable,
+        }
+        if (h.seal(a)) |_| return error.AcceptedChangedFile else |_| {}
+    }
+}

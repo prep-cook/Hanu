@@ -3,9 +3,9 @@ const config = @import("config");
 const Role = @import("hanu_runtime").Role;
 const Text = []const u8;
 const eq = std.mem.eql;
-const Verb = enum { agent, advisor, models, probe, skills, log };
+const Verb = enum { agent, advisor, models, task, probe, skills, log };
 const Args = struct {
-    action: enum { run, models, probe, skills, log, help, usage } = .run,
+    action: enum { run, models, task, probe, skills, log, help, usage } = .run,
     role: ?Role = null,
     session: ?Text = null,
     prompt: ?Text = null,
@@ -37,6 +37,7 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool) !Args {
     if (verb) |cmd| switch (cmd) {
         .agent => args.role = .agent,
         .advisor => args.role = .advisor,
+        .task => return .{ .action = .task, .flags = argv[2..] },
         .models => args.action = .models,
         .probe => args.action = .probe,
         .skills => args.action = .skills,

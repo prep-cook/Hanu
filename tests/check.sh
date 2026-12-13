@@ -142,6 +142,7 @@ else
     m3 "$headless" w4_budget.py soft-headless
     m3 "$tui" matrix.py prefix
     m3 "$tui" wave1.py
+    m3 "$tui" wave2.py
 fi
 
 if [[ $profile == nightly ]]; then

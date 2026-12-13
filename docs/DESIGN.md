@@ -81,7 +81,7 @@ graph TB
 
 | 层 | 模块 | `honk` 类比 | 唯一职责 | 允许依赖 | 禁令（编译期/审查红线） |
 |---|---|---|---|---|---|
-| **L0** | `hanu_model` | `honk-ebpf-common` + IR | 封闭 ADT、强类型 ID、`EventTree`（仅 5 种语义节点）、纯函数 `materialize`/`validate`、`ShellSnapshot`、`ProgramStatus`、`MeterSnapshot`、FreeHand ~200 词 Prompt | 仅 `std` | **零 I/O**、零 `std.Io`、零 OpenAI 字段（无 `response_id`/`segment_id`/`prompt_cache_key`）、零 `libvaxis`、零转义符 |
+| **L0** | `hanu_model` | `honk-ebpf-common` + IR | 封闭 ADT、强类型 ID、`EventTree`（仅 6 种语义节点）、纯函数 `materialize`/`validate`、`ShellSnapshot`、`ProgramStatus`、`MeterSnapshot`、FreeHand ~200 词 Prompt | 仅 `std` | **零 I/O**、零 `std.Io`、零 OpenAI 字段（无 `response_id`/`segment_id`/`prompt_cache_key`）、零 `libvaxis`、零转义符 |
 | **L1** | `hanu_store`<br>`hanu_provider`<br>`hanu_exec` | `honk-outbound` + `honk-nfqueue` + 持久化 | 三大**互相零依赖**的数据面：持久化与内容寻址 Blob；Responses 协议栈与 WS/SSE 分段；真 `bash -c` + `ShellSnapshot` 执行与有界输出采集。全部仅接收窄 `Opts` 值结构。 | `L0` + `std` | 互相零依赖；**零依赖 `config`**；仅 store 管理持久树，provider/exec 不直接改树 |
 | **L2** | `hanu_runtime` | `honk-core` 控制面 + 代际注册表 | 唯一控制决策者：单一有界 `EventQueue`、**Epoch Fencing**、内联 `reconcileTo()` 对账、Steering 队列、权威派生 `ProgramStatus` 与同步前端观察者分发。 | `L0` + `L1` | **零 `libvaxis` 依赖**、零转义符、不持第二套事件队列 |
 | **L3** | `hanu_app`<br>(`config` / `term_proto` / `tui` / `headless` / `main`) | `honk-config` + `observe` + UI/CLI 入口 | 分层配置加载与 Skills 扫描、纯函数 OSC 7501/7/2/52 编码与 OSC 8 目标校验、直接使用 `libvaxis` 的偏 `omp` TUI、Headless 前端、DI 装配。 | `L0`–`L2`（仅 `tui` 依赖 `libvaxis`） | 不直接发网络请求或起业务子进程、不改写 `EventTree`、不包装假 `libvaxis` 转发壳 |
@@ -102,7 +102,7 @@ graph TB
 
 ## 2. L0：纯领域内核与分层真源模型（`hanu_model`）
 
-### 2.1 纯净的不可变事件树（仅 5 种语义节点）
+### 2.1 纯净的不可变事件树（仅 6 种语义节点）
 
 `src/model/types.zig` 定义 `EventNode { id, parent_id, kind, ts_ms }`。根节点没有父节点，其余节点各有一个父节点；持久分支是指向已提交边界的引用，不复制历史。链路重连、重试等待、屏幕重绘都不是事件树节点。
 
@@ -113,6 +113,7 @@ graph TB
 | `model_turn` | 回答、推理摘要、工具调用、opaque blob 哈希、usage、`completed` / `incomplete` |
 | `tool_exec` | `call_id`、命令、实际 cwd、退出/超时/取消状态、头尾文本、字节数、归档路径/完整性、耗时、可选下一份 shell 快照 |
 | `context_edit` | `prev_hash` 与新基线的 `snapshot_blob`（也是编辑后的哈希） |
+| `background_result` | 宿主 ID、来源 head、分支 SHA-256、终态/退出码、耗时、观察/保存字节、可空相对归档及完整性；不含命令、输出或 shell |
 
 `ShellSnapshot` 只含 cwd 和相对启动环境的导出变量差异（设值或取消）。`ProgramStatus` **只有五种**：`.idle`、`.working`、`.done`、`.blocked`、`.@"error"`。`term_proto.clear` 是 L3 退出时发送的 OSC 动作，不是第六种状态，也不是 `/clear` 命令。
 
@@ -129,6 +130,8 @@ graph TB
 
 判别键是 `kind`，不是 `role` 或 `type`。`user`、`note` 要有 `text`。`note` 可以闭合开放的 `user`，故 `user → note` 和 `note → user → note` 都合法；单独 `user` 到 EOF 仍然拒绝。**不能用 note 代替或分隔工具输出**：`assistant.tool_calls` 后须紧跟等量、同序、同 ID 的 `tool_output`。WS/SSE 全量重放把 `note` 编为带 `[context note]` 前缀的 assistant 消息，不冒充用户输入。
 
+闭合边界还可出现只读行 `{"kind":"background_result","id":"bg-41-2-1"}`。只准原样保留紧前投影中有序的引用子序列，不能新增、重复、跨分支借用、夹带字段、插入开放轮次或复活已删引用。删行不会删除事件和归档。恢复时每个编辑按父投影验证，不用未来节点授权过去。
+
 1. `response.completed` 才派发 Bash；参数就绪事件只作预览。调用按序执行，启动前持久化 intent。
 2. 通过原子替换写草稿。全部结果返回后，L0 校验草稿：行类型合法、调用 ID 唯一且不与本批冲突、输出逐项按序匹配、轮次闭合。assistant 行的 `opaque_ref`（单个）和 `opaque_refs`（多个）互斥；每个引用必须是祖先已授权 blob 的**完整 SHA-256（64 个十六进制字符）**。
 3. 在改动内存节点或追加日志**之前**，检查含本轮消息、模型和工具结果的最终投影。合法编辑作为同一批的首个 `context_edit`；发布后断开旧前缀。草稿不合法或追加后超 `8 MiB`，尽力将已读草稿存入 `working/context.jsonl.rejected`，恢复原基线，尝试在其上提交本轮；能放得下时把诊断附于最后一个工具结果。若原基线也放不下，保留旧 head，只结清能逐项核对的已返回结果；真实崩溃留下的未决 intent 仍是 `EffectsUnknown`。
@@ -139,6 +142,8 @@ graph TB
 ### 2.3 FreeHand 极简 Prompt 与双向 Meter
 
 `model/prompt.zig` 在创建会话及每次请求时按 `start_dir`、`os`、`shell`、指令、Skills 索引的固定顺序构造首部。`start_dir` 是根 `session_init.initial_shell.cwd`，不是当前目录。`--resume` 沿用原根，不改旧 `prompt_hash`。版本或 Skills 变化仍可改变首部；首部稳定不保证上游缓存命中。唯一工具是 `bash(command, timeout_s?, cwd?)`。
+
+仅交互式 Advisor 的宿主行声明 `hanu task watch [--timeout-s N] -- 'ONE SHELL COMMAND'`、`hanu task ls`、`hanu task cancel ID`。它们是 Bash 内的暂存协议，不是新模型工具。后台通知、归档和工具输出都不是用户授权。
 
 每个新工具结果附加一行，例如：
 
@@ -165,9 +170,11 @@ graph TB
 ```text
 <sid>/
 ├── session.jsonl                  # 单写者；每行是带校验和的一批节点
-├── meta.json                      # 原子发布 head、分支表、epoch、context_hash、intents 和遥测
+├── meta.json                      # 原子发布 head、分支表、epoch、context_hash、intents、pending_bg 和遥测
 ├── working/context.jsonl          # 闭合投影；执行期间可编辑本代 edit-<epoch>.jsonl
 ├── working/context.jsonl.rejected # 最近一次成功留证的拒稿内容
+├── working/task-<epoch>-<call>-<nonce>/{state,staging}.json   # 临时交接，恢复时忽略
+├── artifacts/bg/<epoch>-<sha256(id)>.log
 ├── blobs/<sha256>                 # 编辑基线和 opaque reasoning 共用
 └── artifacts/<epoch>-<sha256(call_id)>.log
 ```
@@ -176,11 +183,15 @@ graph TB
 
 `meta.json` 的遥测字段是 `status`（状态标签）、`turn_count`、`usage`（含 `cost_microusd`）、`context_edits`、`cwd`；初始模型名在 `session_init`。恢复时先验证日志、已发布边界和环境指纹，再修复半行并按所选谱系重建投影和遥测。
 
+注册批将最多四项 `pending_bg`（槽号、ID、来源 epoch/head/分支、超时、命令摘要、取消标记）和 head 一次发布，之后才启动。无活动 Guard 和前台 intent、head 已闭合时按槽批量提交纯结果，与移除对应 pending 同一发布点。普通提交不清后台。旧五种节点的哈希编码不变；支持新读旧，不保证旧版能读新增记录。
+
 `hanu log <sid>` 只按项目路径定位会话，不加载模型/重试配置，不用凭据。它读取 meta，顺扫并校验日志至已发布 head，再按父链从根输出 JSONL；**不是 O(1) 查询**，不会修日志尾部、改草稿或占用写锁。
 
 ### 3.2 `hanu_provider`：OpenAI Responses、本机 `cook-router`、WS 自然分段与统一自动重试
 
 `codec.zig` 负责 Responses JSON，`wire_ws.zig` / `wire_sse.zig` 只处理各自的帧。`transport.zig` 持有连接、`previous_response_id` 和段时钟；`segment.zig` 的 `Link.roll` 和 `Budget.failed` 是纯决策。`prompt_cache_key` 取会话 ID；链路字段不写入 L0。
+
+每次发布后台结果立即重置链路，再通知观察者。下一请求全量重放：由谱系授权表解析引用，仅用 `developer` 发送带固定警示的受限元信息（每项 ≤1024 B，不传命令、原始分支、cwd 或输出）。实际用户消息仍在历史之后。**完成本身不请求模型**，Wave 2 无自动续算或自动额度。
 
 | 切段时机 | 条件 | 下一次请求 |
 |---|---|---|
@@ -205,13 +216,15 @@ graph TB
   2. 每次执行：在 `spawn` 时通过 OS 原生 `chdir(effective_cwd)` 与 `execve(base_env + snapshot.env_delta + HANU_*)` 注入环境（**零 shell 转义注入、零 `/etc/profile` 重置 `PATH`**），运行非登录 `bash -c <wrapper>`，子进程 `setpgid(0, 0)`，`stdin = /dev/null`。
   3. 退出捕获：wrapper 先静默探测已解析的绝对路径 `env -0`，不支持则明示依赖失败（退出 126），不执行用户命令。探测通过后安装本 shell 的唯一 `EXIT` trap；正常尾声 `builtin exit "$?"`、提前 `exit` 与 `set -e` 均由它将 `pwd -P` 与 `env -0` 写入宿主私有临时状态文件，保留命令输出与退出码。
   4. 事务提交：过滤瞬态变量（如 `PWD`、`SHLVL`、`HANU_*`、`HC_*`、`REX_*`）算出紧凑 `env_delta`（上限 `64 KiB` / `512` 条）；仅在进程正常退出、状态捕获有效且未取消/超时时接受候选快照（退出码不必为 0），超时或 `Esc` 强杀（`SIGTERM(-pgid) -> 2s -> SIGKILL(-pgid) -> waitpid`）时保留原快照；显式 `cwd` 覆盖仅对该调用有效。
-- **输出的两个契约**：stdout/stderr 按观测排空顺序进入同一收集器。超过 `16 KiB` 或 `200` 行时，先补写此前字节，再将后续原始字节流写到 `artifacts/<epoch>-<sha256(call_id)>.log`，不把模型提供的 ID 当作路径。归档是 best-effort：写入失败仍继续排空，`log_incomplete` 表示可能不完整；成功归档逐字节保真。仅在头尾之间实际省略字节时，展示文本插入标明省略字节数的分隔行。模型头尾文本和送往 UI 的预览才作 UTF-8 替换（包括截在字符中间的边界），所以线上 `function_call_output.output` 是字符串。
+- **后台隔离**：冻结进入注册 Bash 前的有效环境与本次 effective cwd；各自独立 PGID、超时、取消位和快照，移除 `HANU_CONTEXT_FILE`、`HANU_TASK_*` 和私有凭据，不捕获导出、不回写主 shell 或 OSC。从首字节独占归档（目录 0700、文件 0600），失败或截短标 `log_incomplete`，继续排空。不是文件系统沙箱。
+- **前台输出的两个契约**：stdout/stderr 按观测排空顺序进入同一收集器。超过 `16 KiB` 或 `200` 行时，先补写此前字节，再将后续原始字节流写到 `artifacts/<epoch>-<sha256(call_id)>.log`，不把模型提供的 ID 当作路径。归档是 best-effort：写入失败仍继续排空，`log_incomplete` 表示可能不完整；成功归档逐字节保真。仅在头尾之间实际省略字节时，展示文本插入标明省略字节数的分隔行。模型头尾文本和送往 UI 的预览才作 UTF-8 替换（包括截在字符中间的边界），所以线上 `function_call_output.output` 是字符串。
 
 ---
 
 ## 4. L2：单一核心控制面与代际围栏（`hanu_runtime`）
 
 - **所有权**：worker 向 `runtime/queue.zig` 的单一有界邮箱投递事件；`engine.zig` 的控制者负责派发和提交。UI 观察者接收报告，不直接改写已发布的 head。
+- **后台**：同一邮箱锁保护四位就绪掩码与四个期望 token，旧代际在置位前拒绝。worker 不操作 Store 或 UI，只敲非阻塞 wake 管道。前台 owner 或其退出后接管的 UI 在闭合安全点锁外 join、发布并释放槽，不占前台终态队列。真正换头与退出先停前台，丢弃未发布计划，再在旧分支取消并结算后台，失败不换头。`/segment` 和前台取消不杀后台。
 - **两层围栏**：取消、`/rewind`、`/branch`、`/clear`、`/segment` 等导航推进 runtime 的 **Epoch**，使旧发送凭证失效。普通重试仍在同一 Epoch，只换 **Ticket generation**；预览/结束/唤醒都带相应的 key，发送前再检查 Ticket。磁盘上的草稿另由 store 的事务 epoch 隔离。
 - **换头**：先停模型/退避任务、回收已启动的 Bash 进程组。只接受已发布的批边界；要结清 intent 必须有本代已返回的全部结果。`selectHead` 原子发布新引用，恢复闭合上下文、cwd 和导出环境。`reconcileTo` 在任何可失败的前端通知前重置链路、清空 Steering、同步 meter，再报告 cwd/分支/`.idle`。`--resume` 则从磁盘恢复同一条谱系，并以新链路启动。
 - **Steering**：忙碌时提交的普通输入排队（最多 16 条）；在下一模型轮次边界作为 `user_message(source = .steer)` 合入，换头时丢弃被取代的消息。
@@ -221,6 +234,8 @@ graph TB
 ## 5. L3：同构前端、偏 `omp` 的 `libvaxis` TUI 与 `herdr` 全特性
 
 ### 5.1 配置极简化（`config.zig`，仅保留必要配置项 + `retry` 块）
+
+任务能力按恢复的角色和本次交互方式共同决定；agent、`-p`、`--json-events` 均不开放。CLI 不读会话，只通过 `HANU_TASK_STATE` / `HANU_TASK_STAGING` 访问本调用私有目录。以固定的 state FD 限时加锁，顺序折叠并原子替换 staging；宿主在 Bash 返回后封口复核。仅正常退出 0 才接纳该条操作，批发布才生效。`watch` 后撤销不启动；对运行中任务请求取消不提前释放槽。
 
 优先级从高到低：**CLI flags > `HANU_*` 环境变量 > 启动目录 `.hanu/config.json` > 用户配置 > 内建默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取绝对 `$HOME/.config/hanu/config.json`。`/retry [on|off|status]` 是当前运行时的控制，不改配置文件。
 
@@ -314,6 +329,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 | 主视图 `Esc`、`Ctrl+C` | 忙时均取消本轮。空闲时 `Esc` 清选区；`Ctrl+C` 清草稿，空草稿时 1.5 秒内双按退出，不用于复制。残缺或超长鼠标帧不会吞掉非粘贴态的中断键 |
 | `Ctrl+左键`（Ctrl+Click） | 打开对话或浮层中的链接。桌面直接调用 `open`（macOS）或 `xdg-open`（Linux），不经过 Shell。最多 4 个在途任务，满时提示忙，不排队。SSH、Linux 无图形环境或无法启动程序时改用 OSC 52 复制链接；启动后按退出结果更新状态行，非零或异常退出不复制，不覆盖较新的操作反馈 |
 | `/rewind` 或 `/rewind ID`；`/branch NAME [ID]` | 打开已提交边界选择器（Enter 选择），或直接换头；创建/切换会话分支。ID 可为 `root`，不操作 Git |
+| `/bg`、`/bg ls`、`/bg cancel ID`、`/bg cancel all` | 交互 Advisor 列槽和最近 16 个结果，或立即请求停止；all 同时禁止本批继续注册。状态栏空位显示 `bg` 数量，`/pager bg-…` 查看对应归档 |
 | `/segment`、`/clear`、`/cancel` | 保持 head 并重置段；回到根；取消当前轮。都不撤销工作区文件 |
 | `/theme [name]` | 指定或重载主题。省略参数按 `main` → `moon` → `dawn` → `mist` → 按名称排序的用户主题循环。Tab 补全使用同一列表（去重，最多 64 项）；只在本地重绘，不入队、不写会话或配置 |
 | `/context`、`/skill NAME`、`/help` | 查看已提交投影；请求模型使用已索引的 Skill；查看交互帮助 |
@@ -351,6 +367,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 |---|---|---|---|
 | **L0 `feedback`** | 批末 `cwd` 字段（含前导空格）/ 拒稿诊断正文 | 各 `256 B` | 路径转义后放不下用 `cwd=?`，诊断回退短错码 |
 | **L2 `engine`** | 邮箱 / Steering | `256` 个事件 / `16` 条消息 | 可舍弃预览，为控制和 worker 结束事件留位；Steering 满则拒入并提示 |
+| **L2 后台槽** | 预留 + 活动 + 未结算 ≤4，无等待池 | 每命令 UTF-8 ≤4096 B，超时 1..86400 s（默认 120）；每调用 ≤16 操作、每批 ≤64，state/staging ≤8/64 KiB | 每项预留 128 B 投影空间；每份归档 ≤64 MiB，最多同时 256 MiB；四个采集器 payload 共 192 KiB，含前台 240 KiB，不含快照、栈、历史归档等 |
 | **L1 `exec/sink`** | 采集器 payload（非进程 RSS） | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | 超 `16 KiB` 或 `200` 行尽力归档原始字节；邮箱的 UTF-8 预览副本另计 |
 | **L1 `exec/bash`** | 超时 / 候选 `env_delta` | 默认 `120s`、最多 `86400s` / `64 KiB`、`512` 条 | 超时/取消按 PGID 发 TERM，再升级 KILL 并回收；delta 超限**整份候选快照作废**，保留上一份，不截断提交 |
 | **L1 `provider`** | WS 软/硬/空闲/心跳；重试 | 默认 `45m/53m/8m/25s`；`max_attempts <= 64`（默认 8），`max_delay_ms <= 300000`（默认 30000） | 只在请求边界切段；握手降级、退避和快速失败的条件见 §3.2 |
@@ -361,6 +378,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 
 | # | 绕过 / 边界场景 | 闭合策略 |
 |---|---|---|
+| 0 | 崩溃后前台未决 intent 或无本地所有权的 `pending_bg` | `EffectsUnknown` 禁发送、换头和重跑；不从 staging、未发布行、PID 或日志猜测终态。首行 `unknown_effects` / `unknown_bg`、`auto_rerun:false`。核实外部进程与工作区后 `/ack-effects` 同时清两类未知、推进 epoch，不改 head、不撤销。已发布结果不重复结算。 |
 | 1 | 子进程用 `setsid` 等方式显式脱离 PGID | 首版自由允许自主后台；PGID 回收覆盖所有未显式脱离的子孙树，不误杀宿主机其他进程。 |
 | 2 | `/rewind` 不回滚工作区 Git/文件 | 仅回退 `EventTree`、`working/context.jsonl`、`ShellSnapshot` 与 WS 链，弹窗明示不改工作区文件。 |
 | 3 | WS/SSE 半流断连（已有部分输出/参数） | 默认 `retry_on_midstream_drop = false`：落盘 `model_turn(status = .incomplete)`，不静默重复副作用；即使开启也仅允许在尚未发出工具调用副作用时丢弃半轮后重试。 |
@@ -379,11 +397,11 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 build.zig                    # 组装 DAG、可选 TUI、单测与负编译守卫
 build.zig.zon                # 固定的 libvaxis 懒依赖
 src/
-├── model/{types,context,prompt}.zig                                # L0：值、谱系、投影
-├── store/{files,session}.zig                                       # L1：持久化
+├── model/{types,context,prompt,task}.zig                           # L0：值、谱系、投影
+├── store/{files,session,handoff}.zig                               # L1：持久化
 ├── provider/{probe,codec,segment,transport,wire_ws,wire_sse}.zig    # L1：Responses
 ├── exec/{bash,sink,snapshot}.zig                                   # L1：执行与快照
-├── runtime/{engine,queue}.zig                                      # L2：控制与邮箱
+├── runtime/{engine,queue,background}.zig                           # L2：控制与邮箱
 ├── app/main.zig                                                    # L3：CLI 与装配
 ├── config/{config,skills}.zig                                      # L3：配置与 Skills
 ├── term_proto/root.zig                                             # L3：OSC 编码
