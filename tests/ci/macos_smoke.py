@@ -32,16 +32,6 @@ def prerequisites():
     assert probe.returncode == 0 and probe.stdout == b'HANU_PROBE=1\0'
 
 
-def no_key(binary):
-    for arg, code, text in [('--help', 0, 'Usage: hanu'), ('probe', 77, 'SKIP:')]:
-        p = subprocess.run([binary, arg], stdin=subprocess.DEVNULL, capture_output=True,
-                           cwd=fx.project, text=True, timeout=10)
-        print(binary, arg, p.returncode, p.stdout.splitlines()[:1])
-        assert p.returncode == code and text in p.stdout, (p.stdout, p.stderr)
-        if arg == 'probe':
-            assert 'no gateway request sent' in p.stdout
-
-
 def controlling_pty(tui):
     # Terminal uses pty.fork + exec. Do this BEFORE starting any Lab/server threads.
     assert threading.active_count() == 1
@@ -89,6 +79,8 @@ def positive():
         assert [k['user_message']['text'] for k in kinds if 'user_message' in k] == ['SMOKE']
         tool, = [k['tool_exec'] for k in kinds if 'tool_exec' in k]
         assert tool['call_id'] == receipt['call_id'] == 'echo' and tool['head_tail_output'] == text
+        assert tool['exit_code'] == 0 and not tool.get('timed_out') and not tool.get('cancelled'), tool
+        assert text.endswith('result=exit:0]'), text
         assert kinds[-1]['model_turn']['assistant_text'] == 'committed'
         print(f'WS: two frames, {text!r}; hanu log {sid}: committed through #{history[-1]["id"]}')
 
@@ -119,8 +111,9 @@ wait "$child"'''
         try:
             fx.wait(lambda: ready.exists() and ready.read_text().endswith('\n'), 'Bash PGID marker')
             leader, child = map(int, ready.read_text().split())
-            assert leader > 1 and os.getpgid(leader) == leader == os.getpgid(child)
+            assert leader > 1 and os.getpgid(leader) == leader
             pgid = leader
+            assert os.getpgid(child) == pgid
             p.send_signal(signal.SIGINT)
             out, err = p.communicate(timeout=10)
             assert p.returncode == 130, (p.returncode, out, err)
@@ -134,12 +127,20 @@ wait "$child"'''
             assert meta['status'] == 'idle' and not meta['intents'], meta
             fx.wait(lambda: group_gone(pgid), f'PGID {pgid} still present', timeout=3)
             print(f'SIGINT to hanu → 130, interrupted, idle; PGID {pgid} gone')
+            pgid = None
         finally:
             if p.poll() is None:
-                p.kill()
-                p.wait()
-            if pgid and not group_gone(pgid):
-                os.killpg(pgid, signal.SIGKILL)
+                p.send_signal(signal.SIGINT)  # Let Hanu cancel and reap its own tool first.
+                try:
+                    p.communicate(timeout=4)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
 
 def main():
@@ -161,8 +162,6 @@ def main():
         (fx.project / '.hanu').mkdir(parents=True)
         fx.records.mkdir()
         prerequisites()
-        no_key(headless)
-        no_key(tui)
         controlling_pty(tui)
         fx.exe = headless
         os.environ['HANU_API_KEY'] = 'fixture-only'

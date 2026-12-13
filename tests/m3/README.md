@@ -8,9 +8,10 @@ bash tests/check.sh nightly
 bash tests/check.sh hc-ui       # Linux only, never part of the hosted score
 ```
 
-Use Zig **0.17.1**, Bash, Python 3 (3.11+ for Linux PTY suites) and the
-packages from `build.zig.zon` in `zig-pkg/` or `$HANU_ZIG_PKG_DIR`. The
-checks do not fetch anything. On a connected staging machine, provision
+The host needs Zig **0.17.1**, Bash, Python 3.9+ and `env` with `-0` support.
+The full Linux PTY suites require Python 3.11+ in the container or namespace.
+Keep the packages from `build.zig.zon` in `zig-pkg/` or `$HANU_ZIG_PKG_DIR`.
+The checks do not fetch anything. On a connected staging machine, provision
 `tests/ci/install-zig.sh /path/to/zig-tool` (put that directory first on
 `PATH`), `ZIG_LOCAL_PKG_DIR=/path/to/zig-pkg zig build --fetch=all` and,
 for Linux containers:
@@ -21,8 +22,10 @@ docker pull docker.io/library/python@sha256:a01e48f10f90ac3ee65ef6937b9d7c831a35
 
 `fast` checks formatting and syntax, then tests and installs both binaries
 with separate temporary caches. Headless must work with an empty `--system`;
-`tui-probe` must fail there for missing vaxis. TUI uses the read-only package
-tree. Both binaries must pass `--help` and skip `probe` with exit 77 and no
+`tui-probe` must fail there for missing vaxis. For TUI, `--system` makes Zig's
+package lookup read-only and disables fetching; it does not change filesystem
+permissions. The cache stays writable for restore, save and cleanup.
+Both binaries must print usage for `--help` and skip `probe` with exit 77 and no
 key. Linux runs the five fast cases below. On Darwin, `tests/ci/macos_smoke.py`
 instead checks native tools, loopback WS, log, budget, SIGINT/PGID and a
 controlling PTY. The hosted arm64 first-run log is non-blocking; Linux's
@@ -36,7 +39,8 @@ CI runs `nightly --hard-only` as a separate timed step.
 ## Linux: one fresh sandbox per case
 
 By default `HANU_M3_RUNNER=container` requires a Docker-compatible engine
-and the preloaded image above (`HANU_M3_IMAGE` overrides it). No pull,
+and the preloaded image above (`HANU_M3_IMAGE` may override it with a
+nonempty reference without whitespace or a leading dash). No pull,
 network, capabilities, checkout or host HOME mount. Only a staged binary
 and the Python inputs are mounted read-only; records disappear with the
 container. For example, with a previously built TUI binary:

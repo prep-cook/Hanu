@@ -26,7 +26,9 @@ fi
 case $os in
     Linux)
         case $runner in
-            container) command -v docker >/dev/null || die 'need Docker or set HANU_M3_RUNNER=namespace' ;;
+            container)
+                tests/m3/container.sh --print-image >/dev/null
+                command -v docker >/dev/null || die 'need Docker or set HANU_M3_RUNNER=namespace' ;;
             namespace) ;;
             *) die 'HANU_M3_RUNNER must be container or namespace' ;;
         esac ;;
@@ -35,6 +37,14 @@ case $os in
 esac
 
 echo "== $os $* / static checks =="
+# No engine (or other external command) is available to the negative control.
+if msg=$(PATH=/dev/null HANU_M3_IMAGE=--help "$BASH" tests/m3/container.sh tests/check.sh matrix.py drops 2>&1) ||
+    [[ $msg != 'invalid HANU_M3_IMAGE:'* ]]; then
+    die 'container launcher must reject --help before invoking docker'
+fi
+pinned=$(unset HANU_M3_IMAGE; tests/m3/container.sh --print-image)
+[[ $pinned =~ @sha256:[0-9a-f]{64}$ ]] && grep -Fxq "  HANU_M3_IMAGE: $pinned" .github/workflows/ci.yml ||
+    die 'M3 image digest missing or different from CI'
 zig fmt --check build.zig build.zig.zon src tests/fixup
 "$python" -IB - <<'PY'
 import ast, pathlib, subprocess
@@ -49,6 +59,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/hanu-check.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+work=$(cd "$work" && pwd -P)
 EMPTY_DIR=$work/empty
 PKG_DIR=${HANU_ZIG_PKG_DIR:-$PWD/zig-pkg}
 H_OUT=$work/headless
@@ -71,7 +82,8 @@ smoke() (
     mkdir "$1.home"
     cd "$1.home"
     clean=(env -i HOME="$PWD" PATH="$PATH" "$1")
-    "${clean[@]}" --help >/dev/null
+    "${clean[@]}" --help >"$work/help.log"
+    grep -Fq 'Usage: hanu' "$work/help.log" || die "$1 --help: missing usage"
     rc=0
     "${clean[@]}" probe >"$work/probe.log" || rc=$?
     cat "$work/probe.log"
@@ -111,7 +123,8 @@ if ZIG_LOCAL_CACHE_DIR=$H_OUT/local ZIG_GLOBAL_CACHE_DIR=$H_OUT/global \
 fi
 cat "$work/negative.log"
 grep -Fq "lazy dependency package not found: $EMPTY_DIR/vaxis-" "$work/negative.log" || die 'unrelated negative control failure'
-[[ -z $(ls -A "$EMPTY_DIR") ]] || die 'empty --system was populated'
+entries=$(ls -A "$EMPTY_DIR")
+[[ -z $entries ]] || die 'empty --system was populated'
 echo 'PASS: empty --system rejected tui-probe (missing vaxis)'
 
 echo "== TUI / offline --system $PKG_DIR =="

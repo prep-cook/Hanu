@@ -1,5 +1,5 @@
 """Black-box helpers. Refuse to start without a disposable Linux sandbox."""
-import base64, fcntl, hashlib, http.server, json, os, pathlib, pty, select, signal
+import base64, errno, fcntl, hashlib, http.server, json, os, pathlib, pty, select, signal
 import socket, struct, subprocess, termios, threading, time, traceback, zlib
 
 P = pathlib.Path
@@ -148,34 +148,99 @@ def locate(sid=None):
 
 
 class Terminal:
-    def __init__(self,name,args=()):
-        self.raw=bytearray();self.log=(records/(name+'.pty')).open('wb');self.pid,self.fd=pty.fork()
-        if self.pid==0:
-            os.chdir(project);fcntl.ioctl(0,termios.TIOCSWINSZ,struct.pack('HHHH',32,110,0,0));os.execv(exe,['hanu',*args])
-        self.exited=False;self.until(0,[self.osc('idle')]);self.pump(.08)
+    def __init__(self, name, args=()):
+        self.raw = bytearray()
+        self.exited = self.closed = False
+        self.log = (records / (name + '.pty')).open('wb')
+        try:
+            self.pid, self.fd = pty.fork()
+        except BaseException:
+            self.log.close()
+            raise
+        if self.pid == 0:
+            try:
+                os.chdir(project)
+                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 32, 110, 0, 0))
+                os.execv(exe, ['hanu', *args])
+            finally:
+                os._exit(127)
+        try:
+            self.until(0, [self.osc('idle')])
+            self.pump(.08)
+        except BaseException:
+            self._close()
+            raise
+
     @staticmethod
     def osc(state):return b'\x1b]7501;state='+state.encode()+b':app=hanu'
-    def pump(self,t):
-        if not select.select([self.fd],[],[],t)[0]:return
-        try:block=os.read(self.fd,65536)
-        except OSError:return
-        self.raw.extend(block);self.log.write(block);self.log.flush()
-    def until(self,start,needles,seconds=12):
-        end=time.monotonic()+seconds
-        while not any(self.raw.find(n,start)>=0 for n in needles):
-            if time.monotonic()>=end:raise AssertionError(('PTY timeout',needles,bytes(self.raw[-850:])))
+
+    def pump(self, t):
+        if self.closed or not select.select([self.fd], [], [], t)[0]:
+            return
+        try:
+            block = os.read(self.fd, 65536)
+        except OSError as err:
+            if err.errno != errno.EIO:
+                raise
+            block = b''  # A closed slave can report EIO instead of EOF.
+        if not block:
+            self.closed = True
+            return
+        self.raw.extend(block)
+        self.log.write(block)
+        self.log.flush()
+
+    def until(self, start, needles, seconds=12):
+        end = time.monotonic() + seconds
+        while not any(self.raw.find(n, start) >= 0 for n in needles):
+            if self.closed or time.monotonic() >= end:
+                raise AssertionError(('PTY closed' if self.closed else 'PTY timeout', needles, bytes(self.raw[-850:])))
             self.pump(.05)
+
     def submit(self,text,end='done',timeout=12):
         at=len(self.raw);os.write(self.fd,b'\x1b[200~'+text.encode()+b'\x1b[201~\r');
         if end:self.until(at,[self.osc(s) for s in ([end] if isinstance(end,str) else end)],timeout)
         return at
+
+    def _close(self):
+        if self.log.closed:
+            return
+        try:
+            if not self.exited:
+                try:
+                    os.kill(self.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                os.waitpid(self.pid, 0)
+                self.exited = True
+        finally:
+            try:
+                os.close(self.fd)
+            finally:
+                self.log.close()
+
     def exit(self):
-        if self.exited:return
-        at=len(self.raw);os.write(self.fd,b'\x03\x03');self.until(at,[b'hanu log ']);_,st=os.waitpid(self.pid,0);self.exited=True;assert os.waitstatus_to_exitcode(st)==0;os.close(self.fd);self.log.close()
+        if self.exited:
+            return
+        try:
+            at = len(self.raw)
+            os.write(self.fd, b'\x03\x03')
+            self.until(at, [b'hanu log '])
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                pid, status = os.waitpid(self.pid, os.WNOHANG)
+                if pid:
+                    self.exited = True
+                    assert os.waitstatus_to_exitcode(status) == 0, status
+                    return
+                time.sleep(.015)
+            raise AssertionError('PTY exit timeout')
+        finally:
+            self._close()
+
     def __enter__(self):return self
-    def __exit__(self,typ,*exc):
-        if typ is None:return self.exit()
-        if not self.exited:
-            try:os.kill(self.pid,signal.SIGKILL);os.waitpid(self.pid,0)
-            except ProcessLookupError:pass
-            os.close(self.fd);self.log.close()
+    def __exit__(self, typ, *exc):
+        if typ is None:
+            self.exit()
+        else:
+            self._close()

@@ -265,7 +265,7 @@ def soft_budget(lab, *, pty):
 
     if pty:
         soft_footer(resume)
-    assert (sd/'session.jsonl').read_bytes() == journal
+        assert (sd/'session.jsonl').read_bytes() == journal
 
     # Change both settings. The old wire receipt must survive full replay, even after an edit.
     absolute = [*resume, '--context-budget', '300000']

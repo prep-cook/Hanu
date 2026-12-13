@@ -26,4 +26,6 @@ HOST_PID_NS=$(readlink /proc/self/ns/pid)
 HOST_NET_NS=$(readlink /proc/self/ns/net)
 HOST_MNT_NS=$(readlink /proc/self/ns/mnt)
 export PRIVATE_PATH PRIVATE_SHELL HOST_PID_NS HOST_NET_NS HOST_MNT_NS
-exec unshare -m -p -f -n --mount-proc --propagation private "$PRIVATE_SHELL" "$box/enter.sh" "$box" "$@"
+opts=(-m -p -f -n --mount-proc --propagation private)
+if [[ $(unshare --help 2>&1) == *--kill-child* ]]; then opts+=(--kill-child); fi
+exec unshare "${opts[@]}" "$PRIVATE_SHELL" "$box/enter.sh" "$box" "$@"

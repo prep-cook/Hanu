@@ -43,24 +43,36 @@ jobs:
           path: |
             ${{ runner.temp }}/zig-tool
             ${{ runner.temp }}/zig-pkg
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-${{ hashFiles('build.zig.zon') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-v2-${{ hashFiles('build.zig.zon') }}
       - &setup
-        name: Verify Zig and prepare read-only packages
+        name: Verify Zig and prepare offline packages
         id: setup
         env:
           CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
         run: |
-          exec > >(tee -a "$RUNNER_TEMP/hanu.log") 2>&1
-          bash tests/ci/install-zig.sh "$RUNNER_TEMP/zig-tool"
-          export PATH="$RUNNER_TEMP/zig-tool:$PATH"
-          echo "$RUNNER_TEMP/zig-tool" >> "$GITHUB_PATH"
-          PKG_DIR="$RUNNER_TEMP/zig-pkg"
-          echo "PKG_DIR=$PKG_DIR" >> "$GITHUB_ENV"
-          if [[ $CACHE_HIT != true ]]; then
-            mkdir -p "$PKG_DIR"
-            ZIG_LOCAL_PKG_DIR="$PKG_DIR" zig build --fetch=all
+          setup() {
+            bash tests/ci/install-zig.sh "$RUNNER_TEMP/zig-tool"
+            export PATH="$RUNNER_TEMP/zig-tool:$PATH"
+            echo "$RUNNER_TEMP/zig-tool" >> "$GITHUB_PATH"
+            PKG_DIR="$RUNNER_TEMP/zig-pkg"
+            if [[ $CACHE_HIT != true ]]; then
+              mkdir -p "$PKG_DIR"
+              ZIG_LOCAL_PKG_DIR="$PKG_DIR" zig build --fetch=all
+            fi
+            for dep in "$PKG_DIR"/vaxis-*; do
+              if [[ -d $dep && -f $dep/build.zig ]]; then
+                echo "PKG_DIR=$PKG_DIR" >> "$GITHUB_ENV"
+                return
+              fi
+            done
+            echo "Incomplete Zig packages: missing vaxis in $PKG_DIR; invalidate the CI cache and rerun" >&2
+            return 1
+          }
+          if [[ $RUNNER_OS == macOS ]]; then
+            setup 2>&1 | tee -a "$RUNNER_TEMP/hanu.log"
+          else
+            setup
           fi
-          chmod -R a-w "$PKG_DIR"
       - &pull
         name: Preload offline M3 image
         run: docker pull "$HANU_M3_IMAGE"
@@ -80,7 +92,11 @@ jobs:
     steps:
       - name: Start native report
         run: |
-          { sw_vers; uname -m; bash --version; command -v env; } 2>&1 | tee "$RUNNER_TEMP/hanu.log"
+          {
+            sw_vers; uname -m; bash --version; python3 --version; command -v env
+            echo 'env -0 -i (expect HANU_PROBE=1 followed by NUL):'
+            env -0 -i HANU_PROBE=1 | od -An -tc
+          } 2>&1 | tee "$RUNNER_TEMP/hanu.log"
           test "$(uname -m)" = arm64
       - *checkout
       - *cache
