@@ -245,7 +245,7 @@ graph TB
 
 优先级从高到低：**CLI flags > `HANU_*` 环境变量 > 启动目录 `.hanu/config.json` > 用户配置 > 内建默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取绝对 `$HOME/.config/hanu/config.json`。`/retry [on|off|status]` 是当前运行时的控制，不改配置文件。
 
-**信任边界（V0）**：项目可以无弹窗覆盖 `base_url`、`api_key_env`、附加头和 Skills 目录。所选环境变量的值会作为 Bearer 凭据发给最终端点。先审查不熟悉项目的配置，再提供凭据或运行模型；Bash 使用当前用户权限，无命令审批或内置沙箱。下列为默认配置：
+**信任边界（V0）**：项目可以无弹窗覆盖 Skills 目录，但不能设置 `base_url`、`api_key_env`、`extra_headers` 或 `aa_api_key_env`：读取某项的命令遇到启动目录 `.hanu/config.json` 中的非 null 值即报 `InvalidConfig`，不读取该项的命令会忽略它。只有用户配置、`HANU_*` 环境变量和 CLI 参数能覆盖这些项的内建默认值；`aa_api_key_env` 有 `HANU_AA_API_KEY_ENV`，没有 CLI 参数。所选环境变量的值会作为 Bearer 凭据发给最终端点。先审查不熟悉项目的配置，再提供凭据或运行模型；Bash 使用当前用户权限，无命令审批或内置沙箱。下列为默认配置：
 
 ```json
 {
