@@ -355,6 +355,12 @@ Body rendering expands TAB to 4 spaces; `/copy` commands and whole-body overlay 
 
 `src/term_proto/root.zig` is a pure encoder that never opens a terminal. The TUI emits OSC sequences and answers `OSC 7501 ; ?`; headless plain text emits OSC only when `stdout` is a TTY and `/dev/tty` can be opened. **`-p --json-events` outputs JSONL only and never emits OSC**; its `stdin` carries Steering/control commands rather than status queries.
 
+`--json-events` emits one `result` record per turn, before any queued post-turn controls. Control commands emit no `result`. `status` is `cancelled` for an interrupted turn. Otherwise it uses the last terminal status, defaulting to `error` on failure or `idle` on success if none was reported. `input_tokens` and `output_tokens` total the meter readings from completed responses in this turn only. `duration_ms` is monotonic elapsed time in milliseconds; `session_id` matches the session header. Additive changes keep `schema: 1`; breaking changes increment it. Other events remain unversioned.
+
+```jsonl
+{"result":{"schema":1,"status":"done","input_tokens":3,"output_tokens":2,"duration_ms":15,"session_id":"turn-session"}}
+```
+
 | Capability | Observable Behavior |
 |---|---|
 | OSC 7501 | Emits the five `ProgramStatus` states with optional `kind`/`msg`; emits `term_proto.clear` on exit. Synchronizes `hc get`, `hc wait`, and `hc send --wait` / `--if` |

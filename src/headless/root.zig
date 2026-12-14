@@ -15,6 +15,8 @@ const View = struct {
     tty: ?*Io.Writer,
     host: []const u8,
     json: bool,
+    terminal_status: ?std.meta.Tag(m.ProgramStatus) = null,
+    turn_usage: m.MeterSnapshot = .{},
     // Execution is serial. Only retain the most recent call, never borrowed
     // preview bytes: runtime repeats tool_call immediately before tool_started.
     call: std.ArrayList(u8) = .empty,
@@ -93,6 +95,11 @@ const View = struct {
 
     fn emit(ptr: *anyopaque, e: rt.Report) !void {
         const v: *View = @ptrCast(@alignCast(ptr));
+        if (v.json and e == .status) switch (e.status) {
+            .done, .blocked, .@"error" => v.terminal_status = std.meta.activeTag(e.status),
+            .working => v.terminal_status = null, // a settlement pause can precede work
+            .idle => {},
+        };
         var ar = std.heap.ArenaAllocator.init(v.a);
         defer ar.deinit();
         const a = ar.allocator();
@@ -109,6 +116,19 @@ const View = struct {
             }
             try w.flush();
         }
+    }
+
+    fn writeResult(v: *View, outcome: anyerror!void, duration_ms: u64, session_id: []const u8) !void {
+        const status = if (outcome == error.Canceled) "cancelled" else if (v.terminal_status) |tag| @tagName(tag) else if (outcome) |_| "idle" else |_| "error";
+        try v.out.print("{f}\n", .{std.json.fmt(.{ .result = .{
+            .schema = 1,
+            .status = status,
+            .input_tokens = v.turn_usage.input,
+            .output_tokens = v.turn_usage.output,
+            .duration_ms = duration_ms,
+            .session_id = session_id,
+        } }, .{})});
+        try v.out.flush();
     }
 };
 
@@ -311,13 +331,21 @@ fn restoreMask(old: *const posix.sigset_t) void {
     _ = Interrupt.changeMask(posix.SIG.SETMASK, old) catch |err| std.log.err("restoring signal mask: {t}", .{err});
 }
 
-fn drive(r: *rt, msg: []const u8, mask: *const posix.sigset_t, done: posix.fd_t) anyerror!void {
+fn drive(r: *rt, v: *View, msg: []const u8, mask: *const posix.sigset_t, done: posix.fd_t) anyerror!void {
     defer Io.Threaded.closeFd(done); // pollable completion, including errors
     const old = try Interrupt.changeMask(posix.SIG.UNBLOCK, mask);
     defer restoreMask(&old);
     const control = try rt.control(msg);
     var reader = try r.io.concurrent(input, .{r});
-    const result = if (control) |cmd| r.post(cmd) else r.run(.human, msg);
+    const result = if (control) |cmd| r.post(cmd) else blk: {
+        const start = if (v.json) Io.Clock.awake.now(r.io) else null;
+        const outcome = r.run(.human, msg);
+        if (start) |at| {
+            const ms = at.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds();
+            v.writeResult(outcome, @intCast(ms), r.opts.session_id) catch |err| std.log.warn("writing result: {t}", .{err});
+        }
+        break :blk outcome;
+    };
     const read = reader.cancel(r.io);
     try r.drainCommands();
     try result;
@@ -360,7 +388,11 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
     defer view.call.deinit(gpa);
     var noninteractive = opts;
     noninteractive.interactive = false;
-    var engine = try rt.init(gpa, io, dir, env, cwd, noninteractive, resuming, .{ .ptr = &view, .receive = View.emit });
+    var engine = try rt.init(gpa, io, dir, env, cwd, noninteractive, resuming, .{
+        .ptr = &view,
+        .receive = View.emit,
+        .turn_meter = if (json) &view.turn_usage else null,
+    });
     defer engine.deinit();
     {
         var ar = std.heap.ArenaAllocator.init(gpa);
@@ -413,7 +445,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
     var worker = blk: {
         errdefer Io.Threaded.closeFd(ends[1]);
         try source.watch(ends[0], &mask);
-        break :blk try io.concurrent(drive, .{ &engine, msg, &mask, ends[1] });
+        break :blk try io.concurrent(drive, .{ &engine, &view, msg, &mask, ends[1] });
     };
     defer _ = worker.cancel(io) catch {};
     while (try source.interrupted()) try engine.post(.cancel);
@@ -567,29 +599,33 @@ test "plain soft share and JSON budget use the same measurement, never journal u
     try t.expectEqual(1, std.mem.count(u8, out.written()[offset..], "\"soft_budget\""));
 }
 
+const test_effects_opts: rt.Options = .{
+    .interactive = true,
+    .identity = .{ .role = .advisor },
+    .model = "local",
+    .session_id = "s",
+    .link = .{ .url = "http://fixture.invalid", .key = "" },
+};
+
+fn leaveUnknownEffects(dir: Io.Dir, env: *const std.process.Environ.Map) !void {
+    const t = std.testing;
+    var r = try rt.init(t.allocator, t.io, dir, env, "/", test_effects_opts, false, .{});
+    defer r.deinit();
+    try rt.testWatches(&r, &.{"never expose this command"});
+    r.slots[0].awaitWorker();
+    r.slots[0].result = null;
+    try t.expectError(error.EffectsUnknown, r.drainBackground());
+}
+
 test "JSON events retain the exact restore and ack sequence without a task projection" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const env = std.process.Environ.Map.init(t.allocator);
-    const opts: rt.Options = .{
-        .interactive = true,
-        .identity = .{ .role = .advisor },
-        .model = "local",
-        .session_id = "s",
-        .link = .{ .url = "http://fixture.invalid", .key = "" },
-    };
-    {
-        var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
-        defer r.deinit();
-        try rt.testWatches(&r, &.{"never expose this command"});
-        r.slots[0].awaitWorker();
-        r.slots[0].result = null;
-        try t.expectError(error.EffectsUnknown, r.drainBackground());
-    }
+    try leaveUnknownEffects(tmp.dir, &env);
     var out: Io.Writer.Allocating = .init(t.allocator);
     defer out.deinit();
-    try run(t.allocator, t.io, tmp.dir, &env, "/", opts, true, "/ack-effects", true, &out.writer);
+    try run(t.allocator, t.io, tmp.dir, &env, "/", test_effects_opts, true, "/ack-effects", true, &out.writer);
     const bytes = out.written();
     try t.expect(std.mem.findScalar(u8, bytes, 27) == null and std.mem.find(u8, bytes, "never expose") == null);
     var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
@@ -603,12 +639,40 @@ test "JSON events retain the exact restore and ack sequence without a task proje
         try t.expect(row.value.object.count() == 1 and row.value.object.contains(key));
     }
     try t.expect(lines.next() == null);
+
+    const at = bytes.len;
+    try run(t.allocator, t.io, tmp.dir, &env, "/", test_effects_opts, true, "/rewind root", true, &out.writer);
+    const rewind = out.written()[at..];
+    try t.expect(std.mem.find(u8, rewind, "\"reconciled\":") != null);
+    try t.expect(std.mem.find(u8, rewind, "\"result\":") == null);
 }
 
-test "headless JSON normal turn and steer cancel keep event order and never emit the unsent sentinel" {
+test "headless result uses error for unknown effects and preserves a reported auth block" {
     const t = std.testing;
-    const Peer = struct {
-        fn reply(listener: *Io.net.Server) !void {
+    for ([_]bool{ true, false }) |unknown| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const env = std.process.Environ.Map.init(a);
+        if (unknown) try leaveUnknownEffects(tmp.dir, &env);
+        var out: Io.Writer.Allocating = .init(a);
+        try t.expectError(if (unknown) error.EffectsUnknown else error.MissingCredential, run(t.allocator, t.io, tmp.dir, &env, "/", test_effects_opts, unknown, "go", true, &out.writer));
+        try expectResultRows(a, out.written(), 0, test_effects_opts.session_id, if (unknown) "error" else "blocked", 0, 0);
+    }
+}
+
+const TestPeer = struct {
+    const Reply = struct { body: []const u8, status: std.http.Status = .ok };
+
+    fn complete(comptime items: []const u8) Reply {
+        return .{ .body = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[" ++ items ++ "],\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n" };
+    }
+
+    fn reply(listener: *Io.net.Server, replies: []const Reply) !void {
+        const t = std.testing;
+        for (replies) |response| {
             const stream = try listener.accept(t.io);
             defer stream.close(t.io);
             var in: [8192]u8 = undefined;
@@ -617,14 +681,84 @@ test "headless JSON normal turn and steer cancel keep event order and never emit
             var writer = stream.writer(t.io, &buffer);
             var server = std.http.Server.init(&reader.interface, &writer.interface);
             var request = try server.receiveHead();
-            const body = try request.readerExpectNone(&.{}).allocRemaining(t.allocator, .limited(64 * 1024));
-            defer t.allocator.free(body);
-            try request.respond("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n", .{
+            _ = try request.readerExpectNone(&.{}).discardRemaining();
+            try request.respond(response.body, .{
+                .status = response.status,
                 .keep_alive = false,
                 .extra_headers = &.{.{ .name = "Content-Type", .value = "text/event-stream" }},
             });
         }
-    };
+    }
+};
+
+test "headless result ends a successful turn" {
+    try expectResult(&.{TestPeer.complete("")}, null, "done", 3, 2);
+}
+
+test "headless result ends a failed provider turn" {
+    try expectResult(&.{.{ .body = "bad request", .status = .bad_request }}, error.ProviderFailed, "error", 0, 0);
+}
+
+test "headless result covers both requests of a tool continuation" {
+    const call =
+        \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"true\"}"}
+    ;
+    try expectResult(&.{ TestPeer.complete(call), TestPeer.complete("") }, null, "done", 6, 4);
+}
+
+fn expectResult(replies: []const TestPeer.Reply, failure: ?anyerror, status: []const u8, input_tokens: u64, output_tokens: u64) !void {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var out: Io.Writer.Allocating = .init(a);
+    var peer = try t.io.concurrent(TestPeer.reply, .{ &listener, replies });
+    defer peer.cancel(t.io) catch {};
+    const outcome = run(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), .{
+        .model = "fixture",
+        .session_id = "turn-session",
+        .link = .{ .url = url, .key = "fixture", .mode = .sse, .policy = .{ .max_attempts = 1 } },
+    }, false, "go", true, &out.writer);
+    if (failure) |err| try t.expectError(err, outcome) else try outcome;
+    try expectResultRows(a, out.written(), replies.len, "turn-session", status, input_tokens, output_tokens);
+    try peer.await(t.io);
+}
+
+fn expectResultRows(a: std.mem.Allocator, bytes: []const u8, request_count: usize, session_id: []const u8, status: []const u8, input_tokens: u64, output_tokens: u64) !void {
+    const t = std.testing;
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    var requests: usize = 0;
+    var results: usize = 0;
+    while (lines.next()) |line| {
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{});
+        if (row.object.contains("connecting")) requests += 1;
+        if (row.object.contains("result")) {
+            results += 1;
+            try t.expect(lines.peek() == null);
+            const result = try std.json.parseFromSliceLeaky(struct {
+                result: struct { schema: u32, status: []const u8, input_tokens: u64, output_tokens: u64, duration_ms: u64, session_id: []const u8 },
+            }, a, line, .{});
+            try t.expectEqual(1, result.result.schema);
+            try t.expectEqualStrings(status, result.result.status);
+            try t.expectEqual(input_tokens, result.result.input_tokens);
+            try t.expectEqual(output_tokens, result.result.output_tokens);
+            try t.expectEqualStrings(session_id, result.result.session_id);
+        }
+    }
+    try t.expectEqual(request_count, requests);
+    try t.expectEqual(1, results);
+}
+
+test "headless JSON normal turn and steer cancel keep event order and never emit the unsent sentinel" {
+    const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var out: Io.Writer.Allocating = .init(t.allocator);
@@ -642,7 +776,7 @@ test "headless JSON normal turn and steer cancel keep event order and never emit
         .link = .{ .url = url, .key = "fixture", .mode = .sse },
     }, false, .{ .ptr = &view, .receive = View.emit });
     defer r.deinit();
-    var peer = try t.io.concurrent(Peer.reply, .{&listener});
+    var peer = try t.io.concurrent(TestPeer.reply, .{ &listener, &.{TestPeer.complete("")} });
     defer peer.cancel(t.io) catch {};
     try r.run(.human, "sent");
     try peer.await(t.io);

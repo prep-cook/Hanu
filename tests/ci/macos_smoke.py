@@ -118,6 +118,8 @@ wait "$child"'''
             out, err = p.communicate(timeout=10)
             assert p.returncode == 130, (p.returncode, out, err)
             events = [json.loads(line) for line in out.splitlines()]
+            result = events.pop()['result']
+            assert result['status'] == 'cancelled' and result['session_id'] == events[0]['session'], result
             calls = events[-2]['interrupted']['calls']
             assert [(c['call_id'], c['state']) for c in calls] == [('live', 'cancelled')], calls
             assert events[-1] == {'status': {'idle': {}}} and len(lab.wires) == 1, events[-3:]

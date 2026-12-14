@@ -177,6 +177,8 @@ pub const Observer = struct {
     steering: ?*const fn (*anyopaque, SteeringView, bool) void = null,
     /// The turn starts no further request or tool; called before its final task refresh.
     ended: ?*const fn (*anyopaque) void = null,
+    /// Optional meter for completed provider responses in this run, independent of head changes.
+    turn_meter: ?*m.MeterSnapshot = null,
     /// Borrowed original text; true acknowledges a completed, infallible copy.
     recall: ?*const fn (*anyopaque, u64, ?[]const u8) bool = null,
     notifyIdle: ?*const fn (*anyopaque) void = null,
@@ -931,7 +933,10 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
             // Observe the joined stream, not a (possibly dropped) preview. Both
             // complete and sealed-only plans live until this attempt is released.
             batch.planned = if (job.out) |out| switch (out) {
-                .complete => |v| v.model.tool_calls,
+                .complete => |v| blk: {
+                    if (r.observer.turn_meter) |meter| meter.include(v.model.usage);
+                    break :blk v.model.tool_calls;
+                },
                 .failed => |failure| failure.partial.tool_calls,
             } else |_| &.{};
             if (r.takeTarget()) |nav| return r.reconcileTo(nav, &batch);
@@ -1027,6 +1032,7 @@ fn finish(r: *Runtime, a: A, summary: m.TurnSummary) !void {
 
 pub fn run(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     std.debug.assert(origin == .human or prompt == null);
+    if (r.observer.turn_meter) |meter| meter.* = .{};
     r.provider_error = null;
     r.stop.store(false, .release);
     defer if (r.session.unknown() or !r.session.usable or r.exiting.load(.acquire)) r.clearInputs();

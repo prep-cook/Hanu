@@ -157,6 +157,8 @@ def cancel(lab):
         assert p.returncode == 130 and marker.read_text() == '12', (out, err)
         if json_mode:
             events = [json.loads(line) for line in out.splitlines()]
+            result = events.pop()['result']
+            assert result['status'] == 'cancelled' and result['session_id'] == events[0]['session'], result
             assert events[-3]['reconciled']['workspace_reverted'] is False and events[-1] == {'status': {'idle': {}}}, events[-3:]
             calls = events[-2]['interrupted']['calls']
             assert [(c['call_id'], c['state']) for c in calls] == [('first', 'ok'), ('live', 'cancelled'), ('last', 'not_started')]
@@ -214,6 +216,7 @@ def failure(lab):
     rows = lab.cli('-p', 'FAIL', '--json-events')
     result = event(rows, 'tool_summary')
     assert result['failed'] and result['code'] == 7 and not result['log_incomplete']
+    assert rows.pop()['result']['status'] == 'done'
     assert rows[-1]['status']['done']['msg'] == SUMMARY and marker.read_text() == 'x'
     rewind = lab.cli('--resume', rows[0]['session'], '-p', '/rewind root', '--json-events')
     assert event(rewind, 'reconciled') == dict(action='rewind', branch='main', head='root', workspace_reverted=False)
