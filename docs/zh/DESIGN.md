@@ -328,6 +328,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 |---|---|
 | 编辑器 `Enter`；`Alt/Shift+Enter`；`Tab` | 提交（忙时排队）；换行；补全命令或 Skill。Bracketed Paste 中的换行不提交。控制命令语法错误、Skill 未匹配或入队失败时保留原文和光标 |
 | `Left/Right`、`Backspace/Delete` | 按字素簇移动或删除，不拆开组合字符和 ZWJ 表情 |
+| `Ctrl+Y`、`Alt+Y`；`Ctrl+_` | `Ctrl+U`、`Ctrl+K`、`Ctrl+W`、`Alt+Backspace` 删除的文本进入 8 项 kill ring，`Backspace`/`Delete` 不进入。`Ctrl+Y` 在光标处粘回最新一项；紧接 yank 后按 `Alt+Y` 换成更早一项，到底后回到最新。`Ctrl+_`（终端也可能发送 `Ctrl+/` 或 `Ctrl+7`）撤销上一次草稿编辑并恢复光标：连续输入按词合并，一次粘贴或一次 yank 连同其后的 `Alt+Y` 各算一步，最多 64 步、1 MiB。提交、`Ctrl+C` 清空、历史回溯、补全和 `Alt+↑` 会丢弃撤销记录；不支持重做 |
 | `Ctrl+O` / `Ctrl+T`；`Ctrl+P` 或 `/pager` | 折展当前 Bash 组（单次调用则折展输出）/ Thinking；`Ctrl+P` 多次调用时打开日志列表，单次直接进入 Pager；`/logs` 默认无筛选，`/pager` 直接查看当前调用输出。列表 `Enter` 打开所选日志，列表或 Pager 按 `c` 查看 `Bash command` 原命令页；从列表进入的两种页面按 `b` 或 `Esc` 返回并保留筛选、选中调用与滚动位置。大归档一次只读 `512 KiB`，显示字节区间；初始及 `Home` 显示文件头，`End` 切到文件尾并显示真实末行 |
 | 日志列表 `f` 与 `/` | `f` 切换全部/仅非零退出和硬异常（含日志不完整）；`/` 实时筛选原 `#N`、完整命令和保留的净化输出（`retained`），不读取归档中段。最多 256 字节，有 ASCII 大写则区分大小写。`Enter` 确认，空查询清除，`Esc` 取消编辑；筛选不改变原序号。完整归档请进入 Pager 搜索 |
 | `PgUp/PgDn`、`Home/End`、滚轮 | 滚动；有草稿时 `Home/End` 移至编辑器当前行首/行尾，空输入时移至历史首尾。滚轮、拖选和滑块即时共享同一滚动位置。在浮层中只作用于浮层；改变宽度时以正文首字节或搜索命中重定位，仍在滚动头部时按头部字节定位。非编辑态 `q` 关闭浮层；`Esc` 优先返回来源列表，无来源则关闭，均不中断后台轮次 |

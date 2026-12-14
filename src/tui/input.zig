@@ -53,6 +53,8 @@ pub const Event = union(enum) {
     mouse: Mouse,
     keyboard,
     paste_start,
+    /// A user key with no binding; it only ends the editor's edit chains.
+    unbound,
     graphics,
     query,
 };
@@ -98,6 +100,9 @@ pub const Decoder = struct {
         }
         if (b.len < 3) return;
         const last = b[b.len - 1];
+        // SS3 only carries keys; legacy Shift+Tab is the one unbound CSI key.
+        if (b[1] == 'O' and b.len == 3 and mem.findScalar(u8, "ABCDHF", last) == null) return h.event(.unbound);
+        if (mem.eql(u8, b, "\x1b[Z")) return h.event(.unbound);
         if (b.len > 64 or (b[1] != 'O' and b[1] != '[') or mem.findScalar(u8, "ABCDHF~u", last) == null) return;
         for (b[2 .. b.len - 1]) |ch| if (!std.ascii.isDigit(ch) and ch != ';' and ch != ':') return;
         if (b[1] == 'O' and (b.len != 3 or last == '~' or last == 'u')) return;
@@ -211,11 +216,14 @@ pub const Decoder = struct {
                 '\r', '\n' => v.Key.enter,
                 'b', 'B' => 'b',
                 'f', 'F' => 'f',
+                'y', 'Y' => 'y',
                 8, 127 => v.Key.backspace,
                 else => {
-                    // Ignore the entire unbound Alt character, including UTF-8 continuations.
+                    // Consume the entire unbound Alt character, including UTF-8 continuations.
                     const n = std.unicode.utf8ByteSequenceLength(kind) catch return 2;
-                    return if (b.len > n) 1 + n else 0;
+                    if (b.len <= n) return 0;
+                    try h.event(.unbound);
+                    return 1 + n;
                 },
             };
             try s.key(h, .{ .codepoint = alt, .mods = .{ .alt = true } });
@@ -230,7 +238,12 @@ pub const Decoder = struct {
             try s.key(h, .{ .codepoint = 0xfffd, .text = "�" });
             return 1;
         };
-        if ((cp > 127 and cp <= 159) or (cp >= 0x1c and cp < 32)) return n;
+        // vaxis reports 0x1c-0x1f as bare codepoints. 0x1f is Ctrl+_ (also Ctrl+/ and Ctrl+7).
+        if (ch >= 0x1c and ch < 32) {
+            if (ch == 0x1f) try s.key(h, .{ .codepoint = '_', .mods = .{ .ctrl = true } }) else try h.event(.unbound);
+            return 1;
+        }
+        if (cp > 127 and cp <= 159) return n;
         if (ch == '\n') {
             try s.key(h, .{ .codepoint = v.Key.enter });
             return 1;
@@ -289,6 +302,12 @@ pub const Action = enum {
 
 pub const Editor = struct {
     pub const limit = 64 * 1024;
+    const undo_depth = 64;
+    const undo_budget = 1024 * 1024;
+    const ring = 8;
+
+    /// Edit kinds that may coalesce into the previous undo step.
+    const Chain = enum { none, word, blank, paste, yank };
 
     bytes: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
@@ -297,12 +316,34 @@ pub const Editor = struct {
     history: std.ArrayList([]const u8) = .empty,
     history_bytes: usize = 0,
     draft: ?struct { text: []u8, cursor: usize, index: usize } = null,
+    undo: std.ArrayList(struct { text: []u8, cursor: usize }) = .empty,
+    undo_bytes: usize = 0,
+    chain: Chain = .none,
+    kills: std.ArrayList([]u8) = .empty,
+    yank: struct { start: usize = 0, len: usize = 0, index: usize = 0 } = .{},
 
     pub fn deinit(e: *Editor, a: A) void {
         e.detach(a);
+        e.forget(a);
+        e.undo.deinit(a);
+        for (e.kills.items) |text| a.free(text);
+        e.kills.deinit(a);
         for (e.history.items) |text| a.free(text);
         e.history.deinit(a);
         e.bytes.deinit(a);
+    }
+
+    /// Ends typing, paste and yank chains for input that never reaches `press`.
+    pub fn interrupt(e: *Editor) void {
+        e.chain = .none;
+    }
+
+    /// Drops undo steps; call whenever the text is replaced from outside the editor.
+    pub fn forget(e: *Editor, a: A) void {
+        for (e.undo.items) |step| a.free(step.text);
+        e.undo.clearRetainingCapacity();
+        e.undo_bytes = 0;
+        e.chain = .none;
     }
 
     fn detach(e: *Editor, a: A) void {
@@ -313,6 +354,7 @@ pub const Editor = struct {
 
     pub fn clear(e: *Editor, a: A) void {
         e.detach(a);
+        e.forget(a);
         e.bytes.clearRetainingCapacity();
         e.cursor = 0;
         e.armed = null;
@@ -341,6 +383,7 @@ pub const Editor = struct {
         errdefer e.detach(a);
         const d = &e.draft.?;
         if (up and d.index == 0) return;
+        e.forget(a);
         const index = if (up) d.index - 1 else d.index + 1;
         if (index == entries.len) {
             e.bytes.replaceRangeAssumeCapacity(0, e.bytes.items.len, d.text);
@@ -422,7 +465,48 @@ pub const Editor = struct {
         e.cursor = g.start + g.len;
     }
 
-    fn erase(e: *Editor, a: A, start: usize, end: usize) Action {
+    // Typing coalesces per word (a blank joins the word before it); a paste is one step.
+    fn record(e: *Editor, a: A, prev: Chain, next: Chain) !void {
+        defer e.chain = next;
+        const joined = switch (next) {
+            .word => prev == .word,
+            .blank => prev == .word or prev == .blank,
+            .paste => prev == .paste,
+            .none, .yank => false,
+        };
+        if (joined) return;
+        const text = e.bytes.items;
+        while (e.undo.items.len != 0 and (e.undo.items.len >= undo_depth or e.undo_bytes + text.len > undo_budget)) {
+            const old = e.undo.orderedRemove(0);
+            e.undo_bytes -= old.text.len;
+            a.free(old.text);
+        }
+        try e.undo.ensureUnusedCapacity(a, 1);
+        e.undo.appendAssumeCapacity(.{ .text = try a.dupe(u8, text), .cursor = e.cursor });
+        e.undo_bytes += text.len;
+    }
+
+    fn revert(e: *Editor, a: A) !Action {
+        const step = e.undo.pop() orelse return .none;
+        defer a.free(step.text);
+        e.undo_bytes -= step.text.len;
+        e.detach(a);
+        try e.bytes.replaceRange(a, 0, e.bytes.items.len, step.text);
+        e.cursor = step.cursor;
+        return .none;
+    }
+
+    fn kill(e: *Editor, a: A, start: usize, end: usize, prev: Chain) !Action {
+        if (start != end) {
+            if (e.kills.items.len == ring) a.free(e.kills.orderedRemove(0));
+            try e.kills.ensureUnusedCapacity(a, 1);
+            e.kills.appendAssumeCapacity(try a.dupe(u8, e.bytes.items[start..end]));
+        }
+        return e.erase(a, start, end, prev);
+    }
+
+    fn erase(e: *Editor, a: A, start: usize, end: usize, prev: Chain) !Action {
+        if (start != end) try e.record(a, prev, .none);
         e.detach(a);
         e.bytes.replaceRangeAssumeCapacity(start, end - start, "");
         e.cursor = start;
@@ -430,12 +514,41 @@ pub const Editor = struct {
         return .none;
     }
 
+    fn fits(e: *const Editor, add: usize, remove: usize) bool {
+        return add -| remove <= limit -| e.bytes.items.len;
+    }
+
     fn insert(e: *Editor, a: A, s: []const u8) !Action {
-        if (s.len > limit -| e.bytes.items.len) return .too_long;
+        if (!e.fits(s.len, 0)) return .too_long;
         e.detach(a);
         try e.bytes.insertSlice(a, e.cursor, s);
         e.cursor += s.len;
         e.snap();
+        return .none;
+    }
+
+    fn typed(e: *Editor, a: A, s: []const u8, prev: Chain, next: Chain) !Action {
+        if (!e.fits(s.len, 0)) return .too_long;
+        try e.record(a, prev, next);
+        return e.insert(a, s);
+    }
+
+    fn kind(s: []const u8, pasted: bool) Chain {
+        return if (pasted) .paste else if (m.isBlank(s)) .blank else .word;
+    }
+
+    // Alt+Y swaps the text of the last yank for the next older kill.
+    fn cycle(e: *Editor, a: A) !Action {
+        e.chain = .yank;
+        const y = &e.yank;
+        const n = e.kills.items.len;
+        const index = (y.index + 1) % n;
+        const s = e.kills.items[n - 1 - index];
+        if (!e.fits(s.len, y.len)) return .too_long;
+        try e.bytes.replaceRange(a, y.start, y.len, s);
+        e.cursor = y.start + s.len;
+        e.snap();
+        y.* = .{ .start = y.start, .len = s.len, .index = index };
         return .none;
     }
 
@@ -445,6 +558,8 @@ pub const Editor = struct {
     }
 
     pub fn press(e: *Editor, a: A, k: v.Key, pasted: bool, busy: bool, now: i64) !Action {
+        const prev = e.chain;
+        e.chain = .none;
         if (!pasted and k.matchExact(v.Key.up, .{ .alt = true })) return .recall;
         if (!pasted and (k.codepoint == v.Key.up or k.codepoint == v.Key.down)) {
             e.armed = null;
@@ -454,7 +569,7 @@ pub const Editor = struct {
         e.goal = null;
         if (k.codepoint == v.Key.enter) {
             e.armed = null;
-            if (pasted or k.mods.alt or k.mods.shift) return e.insert(a, "\n");
+            if (pasted or k.mods.alt or k.mods.shift) return e.typed(a, "\n", prev, if (pasted) .paste else .none);
             if (e.bytes.items.len > limit) return .too_long;
             return if (m.isBlank(e.bytes.items)) .none else .submit;
         }
@@ -476,11 +591,20 @@ pub const Editor = struct {
             const ctrl: v.Key.Modifiers = .{ .ctrl = true };
             const alt: v.Key.Modifiers = .{ .alt = true };
             const text = e.bytes.items;
+            if (k.matches('_', ctrl) or k.matches('/', ctrl) or k.matches('7', ctrl)) return e.revert(a);
+            if (k.matches('y', ctrl)) {
+                const s = e.kills.getLastOrNull() orelse return .none;
+                const start = e.cursor;
+                const action = try e.typed(a, s, prev, .yank);
+                if (action == .none) e.yank = .{ .start = start, .len = s.len, .index = 0 };
+                return action;
+            }
+            if (k.matches('y', alt)) return if (prev == .yank) e.cycle(a) else .none;
             if (k.matches('t', ctrl)) return .thinking;
             if (k.matches('o', ctrl)) return .card;
-            if (k.matches('u', ctrl)) return e.erase(a, lineStart(text[0..e.cursor]), e.cursor);
-            if (k.matches('k', ctrl)) return e.erase(a, e.cursor, lineEnd(text, e.cursor));
-            if (k.matches('w', ctrl) or k.matches(v.Key.backspace, alt)) return e.erase(a, e.word(false), e.cursor);
+            if (k.matches('u', ctrl)) return e.kill(a, lineStart(text[0..e.cursor]), e.cursor, prev);
+            if (k.matches('k', ctrl)) return e.kill(a, e.cursor, lineEnd(text, e.cursor), prev);
+            if (k.matches('w', ctrl) or k.matches(v.Key.backspace, alt)) return e.kill(a, e.word(false), e.cursor, prev);
             const back = k.matches('b', alt) or k.matches(v.Key.left, alt) or k.matches(v.Key.left, ctrl);
             if (back or k.matches('f', alt) or k.matches(v.Key.right, alt) or k.matches(v.Key.right, ctrl)) {
                 e.cursor = e.word(!back);
@@ -503,14 +627,14 @@ pub const Editor = struct {
                 },
                 v.Key.left, v.Key.backspace => {
                     const start = if (e.cursor == 0) 0 else e.before().start;
-                    if (k.codepoint == v.Key.backspace) return e.erase(a, start, e.cursor);
+                    if (k.codepoint == v.Key.backspace) return e.erase(a, start, e.cursor, prev);
                     e.cursor = start;
                     return .none;
                 },
                 v.Key.right, v.Key.delete => {
                     var it = v.unicode.graphemeIterator(text[e.cursor..]);
                     const end = if (it.next()) |g| e.cursor + g.len else e.cursor;
-                    if (k.codepoint == v.Key.delete) return e.erase(a, e.cursor, end);
+                    if (k.codepoint == v.Key.delete) return e.erase(a, e.cursor, end, prev);
                     e.cursor = end;
                     return .none;
                 },
@@ -520,12 +644,12 @@ pub const Editor = struct {
         if (k.mods.ctrl or k.mods.alt or k.mods.super) return .none;
         if (k.text) |txt| {
             if (!std.unicode.utf8ValidateSlice(txt) or mem.findAny(u8, txt, "\r\n\x1b\x00") != null) return .none;
-            return e.insert(a, txt);
+            return e.typed(a, txt, prev, kind(txt, pasted));
         }
         if (k.codepoint >= 32 and (k.codepoint < 57344 or k.codepoint > 63743)) {
             var b: [4]u8 = undefined;
             const n = std.unicode.utf8Encode(k.codepoint, &b) catch return .none;
-            return e.insert(a, b[0..n]);
+            return e.typed(a, b[0..n], prev, kind(b[0..n], pasted));
         }
         return .none;
     }
@@ -553,7 +677,8 @@ const Capture = struct {
                 if (mouse.kind == .wheel_up or mouse.kind == .wheel_down) s.pages += 1;
             },
             .query => s.queries += 1,
-            .keyboard, .paste_start => {},
+            .keyboard => {},
+            .paste_start, .unbound => s.e.interrupt(),
             .graphics => s.graphics += 1,
         }
     }
@@ -836,5 +961,214 @@ test "busy Ctrl-C and Esc preserve the stashed history draft and cursor" {
         try t.expectEqualStrings("界draft", e.bytes.items);
         try t.expectEqual("界".len, e.cursor);
         try t.expect(e.draft == null);
+    }
+}
+
+test "kill ring: Ctrl+Y yanks the newest kill and Alt+Y cycles only right after a yank" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var dec: Decoder = .{};
+    try dec.feed(&h, "\x19\x1by");
+    try t.expectEqual(0, h.e.bytes.items.len);
+    try h.e.set(h.a, "one two three");
+    try dec.feed(&h, "\x17\x17");
+    try t.expectEqualStrings("one ", h.e.bytes.items);
+    try dec.feed(&h, "\x19");
+    try t.expectEqualStrings("one two ", h.e.bytes.items);
+    try dec.feed(&h, "\x1by");
+    try t.expectEqualStrings("one three", h.e.bytes.items);
+    try t.expectEqual("one three".len, h.e.cursor);
+    try dec.feed(&h, "\x1b[121;3u"); // Kitty Alt+Y wraps to the newest
+    try t.expectEqualStrings("one two ", h.e.bytes.items);
+    try dec.feed(&h, "\x1b[D\x1by");
+    try t.expectEqualStrings("one two ", h.e.bytes.items);
+    try h.e.set(h.a, "head\ntail");
+    h.e.cursor = 2;
+    try dec.feed(&h, "\x0b\x15");
+    try t.expectEqualStrings("\ntail", h.e.bytes.items);
+    try dec.feed(&h, "\x19\x1by");
+    try t.expectEqualStrings("ad\ntail", h.e.bytes.items);
+    try h.e.set(h.a, "x界y");
+    try dec.feed(&h, "\x7f\x1b[D\x1b[3~\x19");
+    try t.expectEqualStrings("xhe", h.e.bytes.items);
+    try h.e.set(h.a, "a b");
+    try dec.feed(&h, "\x1b\x7f\x19\x19");
+    try t.expectEqualStrings("a bb", h.e.bytes.items);
+}
+
+test "undo coalesces each typed word and restores erased text with its cursor" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var dec: Decoder = .{};
+    try dec.feed(&h, "hello world");
+    try dec.feed(&h, "\x1f");
+    try t.expectEqualStrings("hello ", h.e.bytes.items);
+    try dec.feed(&h, "\x1b[47;5u"); // Kitty Ctrl+/
+    try t.expectEqualStrings("", h.e.bytes.items);
+    try dec.feed(&h, "\x1f");
+    try t.expectEqualStrings("", h.e.bytes.items);
+    try h.e.set(h.a, "alpha beta gamma");
+    h.e.cursor = "alpha beta".len;
+    try dec.feed(&h, "\x17");
+    try t.expectEqualStrings("alpha  gamma", h.e.bytes.items);
+    try dec.feed(&h, "\x1b[55;5u"); // Kitty Ctrl+7
+    try t.expectEqualStrings("alpha beta gamma", h.e.bytes.items);
+    try t.expectEqual("alpha beta".len, h.e.cursor);
+    // Backspace and a paste are one step each.
+    try dec.feed(&h, "\x7f\x1b[200~x\ny\x1b[201~");
+    try t.expectEqualStrings("alpha betx\ny gamma", h.e.bytes.items);
+    try dec.feed(&h, "\x1b[45:95;6u"); // Kitty Ctrl+Shift+- reports '_' as shifted
+    try t.expectEqualStrings("alpha bet gamma", h.e.bytes.items);
+    try dec.feed(&h, "\x1f");
+    try t.expectEqualStrings("alpha beta gamma", h.e.bytes.items);
+    try t.expectEqual("alpha beta".len, h.e.cursor);
+}
+
+test "set, clear, submit and history recall reset undo" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var dec: Decoder = .{};
+    try dec.feed(&h, "abc\x1f");
+    try t.expectEqualStrings("", h.e.bytes.items);
+    try dec.feed(&h, "abc");
+    try h.e.set(h.a, "/theme moon");
+    try dec.feed(&h, "\x1f");
+    try t.expectEqualStrings("/theme moon", h.e.bytes.items);
+    try dec.feed(&h, "x\x03\x1f");
+    try t.expectEqualStrings("", h.e.bytes.items);
+    try dec.feed(&h, "sent\r\x1f");
+    h.a.free(h.last);
+    try t.expectEqualStrings("", h.e.bytes.items);
+    try h.e.remember(h.a, "older");
+    try dec.feed(&h, "draft\x1b[A\x1f");
+    try t.expectEqualStrings("older", h.e.bytes.items);
+    try dec.feed(&h, "\x1b[B\x1f");
+    try t.expectEqualStrings("draft", h.e.bytes.items);
+}
+
+test "kill ring and undo stack stay bounded; forget drops undo" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var dec: Decoder = .{};
+    for (0..100) |_| try dec.feed(&h, "x\x1b[D");
+    try t.expectEqual(Editor.undo_depth, h.e.undo.items.len);
+    for (0..100) |_| try dec.feed(&h, "\x1f");
+    try t.expectEqual(100 - Editor.undo_depth, h.e.bytes.items.len);
+    try t.expectEqual(0, h.e.undo_bytes);
+    const big: [60 * 1024]u8 = @splat('b');
+    try h.e.set(h.a, &big);
+    for (0..Editor.undo_depth) |_| try dec.feed(&h, "\x7f");
+    try t.expect(h.e.undo_bytes <= Editor.undo_budget and h.e.undo.items.len == Editor.undo_budget / big.len);
+    for (0..20) |i| {
+        var buf: [4]u8 = undefined;
+        try h.e.set(h.a, try std.fmt.bufPrint(&buf, "k{d}", .{i}));
+        try dec.feed(&h, "\x15");
+    }
+    try t.expectEqual(Editor.ring, h.e.kills.items.len);
+    try dec.feed(&h, "\x19");
+    try t.expectEqualStrings("k19", h.e.bytes.items);
+    for (0..Editor.ring - 1) |_| try dec.feed(&h, "\x1by");
+    try t.expectEqualStrings("k12", h.e.bytes.items);
+    try dec.feed(&h, "\x1by");
+    try t.expectEqualStrings("k19", h.e.bytes.items);
+    try h.e.set(h.a, "");
+    try dec.feed(&h, "gone\x7f\x7f\x7f\x7f");
+    h.e.forget(h.a); // what queued-input recall does before loading its text
+    try dec.feed(&h, "\x1f");
+    try t.expectEqual(0, h.e.bytes.items.len);
+    try t.expectEqual(0, h.e.undo.items.len);
+}
+
+test "undo after a yank and its Alt+Y swap restores the draft and cursor" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var dec: Decoder = .{};
+    try h.e.set(h.a, "one 界界 \u{e9} tail");
+    h.e.cursor = "one 界界 \u{e9}".len;
+    try dec.feed(&h, "\x17\x17");
+    try t.expectEqualStrings("one  tail", h.e.bytes.items);
+    try t.expectEqual(4, h.e.cursor);
+    try dec.feed(&h, "\x19\x1by");
+    try t.expectEqualStrings("one \u{e9} tail", h.e.bytes.items);
+    try t.expectEqual("one \u{e9}".len, h.e.cursor);
+    try dec.feed(&h, "\x1f");
+    try t.expectEqualStrings("one  tail", h.e.bytes.items);
+    try t.expectEqual(4, h.e.cursor);
+    try dec.feed(&h, "\x1f");
+    try t.expectEqualStrings("one 界界  tail", h.e.bytes.items);
+    try t.expectEqual("one 界界 ".len, h.e.cursor);
+}
+
+test "a new paste starts a new undo step even when its delimiters split across reads" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var dec: Decoder = .{};
+    for ([_][]const u8{ "\x1b[200~o", "ne\x1b[20", "1~\x1b[2", "00~two\x1b[201~" }) |chunk| try dec.feed(&h, chunk);
+    try t.expectEqualStrings("onetwo", h.e.bytes.items);
+    try dec.feed(&h, "\x1f");
+    try t.expectEqualStrings("one", h.e.bytes.items);
+    try dec.feed(&h, "\x1f");
+    try t.expectEqualStrings("", h.e.bytes.items);
+}
+
+test "unbound keys end a yank chain; terminal replies do not" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var dec: Decoder = .{};
+    try h.e.set(h.a, "one two");
+    try dec.feed(&h, "\x17\x17");
+    for ([_][]const u8{ "\x1bq", "\x1b\x01", "\x1bOP", "\x1c" }) |key| {
+        try h.e.set(h.a, "");
+        try dec.feed(&h, "\x19");
+        try dec.feed(&h, key);
+        try dec.feed(&h, "\x1by");
+        try t.expectEqualStrings("one ", h.e.bytes.items);
+    }
+    try h.e.set(h.a, "");
+    try dec.feed(&h, "\x19\x1b[<0;1;1M\x1b[I\x1b[?62;4c\x1b]11;rgb:0/0/0\x07\x1b[?1u\x1by");
+    try t.expectEqualStrings("two", h.e.bytes.items);
+}
+
+test "ESC y split across reads is Alt+Y before expire and Esc, y after; pasted ESC y and 0x1f stay text" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var dec: Decoder = .{};
+    try h.e.set(h.a, "one two");
+    try dec.feed(&h, "\x17\x17\x19\x1b");
+    try dec.feed(&h, "y");
+    try t.expectEqualStrings("two", h.e.bytes.items);
+    try h.e.set(h.a, "");
+    try dec.feed(&h, "\x19\x1b");
+    try dec.expire(&h);
+    try dec.feed(&h, "y");
+    try t.expectEqualStrings("one y", h.e.bytes.items);
+    try h.e.set(h.a, "");
+    try dec.feed(&h, "\x19\x1b[200~a\x1byb\x1fc\x1b[201~");
+    try t.expectEqualStrings("one aybc", h.e.bytes.items);
+    try dec.feed(&h, "\x1f");
+    try t.expectEqualStrings("one ", h.e.bytes.items);
+}
+
+test "legacy Shift+Tab ends a yank chain, even split across reads" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var dec: Decoder = .{};
+    try h.e.set(h.a, "one two");
+    try dec.feed(&h, "\x17\x17");
+    for ([_][]const []const u8{ &.{"\x1b[Z"}, &.{ "\x1b", "[", "Z" } }) |chunks| {
+        try h.e.set(h.a, "");
+        try dec.feed(&h, "\x19");
+        for (chunks) |chunk| try dec.feed(&h, chunk);
+        try dec.feed(&h, "\x1by");
+        try t.expectEqualStrings("one ", h.e.bytes.items);
     }
 }
