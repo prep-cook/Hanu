@@ -1,6 +1,8 @@
+[English](../en/DESIGN.md) | **简体中文**
+
 # Hanu 架构设计文档（V2 · 分层同构收敛版）
 
-> **定位**：结合 [FreeHand](https://github.com/microsoft/FreeHand) 的极简高自主权模型契约、[The Harness Playbook](https://stencil.so/blog/harness-playbook) 的统一状态树与确定性对账、以及 [`daeuniverse/honk`](https://github.com/daeuniverse/honk) 的严格单向分层同构纪律，用 **Zig `0.17.x` + `libvaxis`** 构建轻量、低延迟、高信息密度且原生适配 **`herdr-core` (`hc`)** 的 Agent Harness。
+> **定位**：结合 [FreeHand](https://github.com/microsoft/FreeHand) 的极简高自主权模型契约、[The Harness Playbook](https://stencil.so/blog/harness-playbook) 的统一状态树与确定性对账、以及 [`daeuniverse/honk`](https://github.com/daeuniverse/honk) 的严格单向分层同构纪律，用 **Zig `0.17.x` + `libvaxis`** 构建轻量、低延迟、高信息密度且原生适配 **`herdr-core` (`hc`)** 的 Agent Harness（支持 Linux 与 macOS）。
 
 ---
 
@@ -37,24 +39,24 @@ Hanu 保留 FreeHand 的灵魂，并补齐三个维度：
 ```mermaid
 graph TB
     subgraph L3["L3 · app & frontend (装配 · 配置 · 同构前端 · 终端协议)"]
-        MAIN["main.zig · config.zig\nCLI / 配置合并 / Skills 扫描 / DI 装配"]
+        MAIN["main.zig · cli.zig · config\nCLI / 配置合并 / 模型目录 / Skills 扫描 / DI 装配"]
         TUI["tui (直接使用 libvaxis)\nAlt-Screen 视口 · Bash 组 · 状态行 · Editor · 底栏"]
         HEAD["headless\n纯文本 / JSONL 事件流前端"]
         TP["term_proto\n纯函数 OSC 7501 / 7 / 2 / 8 / 52"]
     end
 
     subgraph L2["L2 · runtime (唯一核心控制面)"]
-        ENG["hanu_runtime (engine.zig)\n单线程状态机 · 单一 EventQueue · Epoch Fencing\n换头对账 reconcileTo() · Steering"]
+        ENG["hanu_runtime (engine.zig · queue.zig · background.zig)\n单线程状态机 · 单一 EventQueue · Epoch Fencing\n换头对账 reconcileTo() · Steering · 后台槽与自动唤醒"]
     end
 
     subgraph L1["L1 · dataplane (三大互相零依赖 I/O 数据面)"]
-        STR["hanu_store\nsession.jsonl · meta.json · 单内容寻址 blobs · working/context.jsonl"]
-        PROV["hanu_provider\nOpenAI Responses 同构编解码 · 纯分段状态机\nWS 帧载体 / SSE 帧载体"]
+        STR["hanu_store\nsession.jsonl · meta.json · 单内容寻址 blobs · working/context.jsonl · handoff"]
+        PROV["hanu_provider\nOpenAI Responses 同构编解码 · 纯分段状态机\nWS 帧载体 / SSE 帧载体 · 模型目录观测"]
         EXEC["hanu_exec\n真 bash -c + ShellSnapshot 事务 · PGID\n48 KiB Head+Tail+Preview · 原始字节归档"]
     end
 
     subgraph L0["L0 · model (零 I/O 纯领域内核)"]
-        MOD["hanu_model\nEventTree · WorkingContext 纯物化/校验\nShellSnapshot · ProgramStatus · MeterSnapshot · Prompt"]
+        MOD["hanu_model\nEventTree · WorkingContext 纯物化/校验\nShellSnapshot · ProgramStatus · MeterSnapshot · Prompt · Task"]
     end
 
     MAIN --> PROV
@@ -83,8 +85,8 @@ graph TB
 |---|---|---|---|---|---|
 | **L0** | `hanu_model` | `honk-ebpf-common` + IR | 封闭 ADT、强类型 ID、`EventTree`（仅 6 种语义节点）、纯函数 `materialize`/`validate`、`ShellSnapshot`、`ProgramStatus`、`MeterSnapshot`、FreeHand ~200 词 Prompt | 仅 `std` | **零 I/O**、零 `std.Io`、零 OpenAI 字段（无 `response_id`/`segment_id`/`prompt_cache_key`）、零 `libvaxis`、零转义符 |
 | **L1** | `hanu_store`<br>`hanu_provider`<br>`hanu_exec` | `honk-outbound` + `honk-nfqueue` + 持久化 | 三大**互相零依赖**的数据面：持久化与内容寻址 Blob；Responses 协议栈与 WS/SSE 分段；真 `bash -c` + `ShellSnapshot` 执行与有界输出采集。全部仅接收窄 `Opts` 值结构。 | `L0` + `std` | 互相零依赖；**零依赖 `config`**；仅 store 管理持久树，provider/exec 不直接改树 |
-| **L2** | `hanu_runtime` | `honk-core` 控制面 + 代际注册表 | 唯一控制决策者：单一有界 `EventQueue`、**Epoch Fencing**、内联 `reconcileTo()` 对账、Steering 队列、权威派生 `ProgramStatus` 与同步前端观察者分发。 | `L0` + `L1` | **零 `libvaxis` 依赖**、零转义符、不持第二套事件队列 |
-| **L3** | `hanu_app`<br>(`config` / `term_proto` / `tui` / `headless` / `main`) | `honk-config` + `observe` + UI/CLI 入口 | 分层配置加载与 Skills 扫描、纯函数 OSC 7501/7/2/52 编码与 OSC 8 目标校验、直接使用 `libvaxis` 的偏 `omp` TUI、Headless 前端、DI 装配。 | `L0`–`L2`（仅 `tui` 依赖 `libvaxis`） | 不直接发网络请求或起业务子进程、不改写 `EventTree`、不包装假 `libvaxis` 转发壳 |
+| **L2** | `hanu_runtime` | `honk-core` 控制面 + 代际注册表 | 唯一控制决策者：单一有界 `EventQueue`、**Epoch Fencing**、内联 `reconcileTo()` 对账、Steering 队列、后台槽与自动唤醒、权威派生 `ProgramStatus` 与同步前端观察者分发。 | `L0` + `L1` | **零 `libvaxis` 依赖**、零转义符、不持第二套事件队列 |
+| **L3** | `hanu_app`<br>(`config` / `term_proto` / `tui` / `headless` / `main`) | `honk-config` + `observe` + UI/CLI 入口 | 分层配置加载、模型目录与 Skills 扫描、纯函数 OSC 7501/7/2/52 编码与 OSC 8 目标校验、直接使用 `libvaxis` 的偏 `omp` TUI、Headless 前端、DI 装配。 | `L0`–`L2`（仅 `tui` 依赖 `libvaxis`） | 不直接发网络请求或起业务子进程、不改写 `EventTree`、不包装假 `libvaxis` 转发壳 |
 
 ### 1.1 五大同构合一与唯一实证性能豁免
 
@@ -403,16 +405,16 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 build.zig                    # 组装 DAG、可选 TUI、单测与负编译守卫
 build.zig.zon                # 固定的 libvaxis 懒依赖
 src/
-├── model/{types,context,prompt,task}.zig                           # L0：值、谱系、投影
-├── store/{files,session,handoff}.zig                               # L1：持久化
-├── provider/{probe,codec,segment,transport,wire_ws,wire_sse}.zig    # L1：Responses
-├── exec/{bash,sink,snapshot}.zig                                   # L1：执行与快照
-├── runtime/{engine,queue,background}.zig                           # L2：控制与邮箱
-├── app/main.zig                                                    # L3：CLI 与装配
-├── config/{config,skills}.zig                                      # L3：配置与 Skills
-├── term_proto/root.zig                                             # L3：OSC 编码
-├── headless/root.zig                                               # L3：纯文本 / JSONL
-└── tui/{app,command,input,render_text,view,overlays,selection,find,pager,markdown,media,theme}.zig          # L3：交互前端
+├── model/{types,context,prompt,feedback,task}.zig                           # L0：值、谱系、投影、反馈、任务
+├── store/{files,session,handoff}.zig                                        # L1：持久化与交接
+├── provider/{probe,codec,segment,transport,wire_ws,wire_sse,catalog}.zig    # L1：Responses 与目录观测
+├── exec/{bash,sink,snapshot}.zig                                            # L1：执行与快照
+├── runtime/{engine,queue,background}.zig                                    # L2：控制、邮箱与后台槽
+├── app/{main,cli}.zig                                                       # L3：CLI 与装配
+├── config/{config,skills,models,advisor,cache,files}.zig                    # L3：配置、模型目录与 Skills
+├── term_proto/root.zig                                                      # L3：OSC 编码
+├── headless/root.zig                                                        # L3：纯文本 / JSONL
+└── tui/{app,command,input,render_text,view,overlays,selection,find,pager,markdown,media,theme}.zig # L3：交互前端
 ```
 
 ### 7.2 已验收里程碑（M0 → M3）
@@ -420,7 +422,7 @@ src/
 | 里程碑 | 实现与验证边界 |
 |---|---|
 | M0 | 锁定模块图、依赖与配置优先级；编译真实 libvaxis 和探针。缺凭据时 `probe` 返回 SKIP，不是鉴权成功 |
-| M1a | 五节点事件树、单写者事务、Bash 快照及有界采集；用跨重启执行和归档原始字节验收 |
+| M1a | 事件树、单写者事务、Bash 快照及有界采集；用跨重启执行和归档原始字节验收 |
 | M1b | WS/SSE 共享编解码/预算，headless 驱动同一控制者；以对端实收帧和真实 Bash 启动次数验证围栏 |
 | M2 | Alt-Screen 编辑器、卡片、滚动、状态协议；在私有 PTY / hc server 验证首题、粘贴、翻页、Steering 和中断 |
 | M3 | 分支与换头、`/context`、Pager、恢复；验证运行中取消和重放、TTL 切段、握手降级及保存的宿主遥测 |

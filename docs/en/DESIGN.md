@@ -1,0 +1,444 @@
+**English** | [简体中文](../zh/DESIGN.md)
+
+# Hanu Architecture & Design (V2 · Converged Layered Isomorphism)
+
+> **Positioning**: Combines [FreeHand](https://github.com/microsoft/FreeHand)'s minimal, high-autonomy model contract, [The Harness Playbook](https://stencil.so/blog/harness-playbook)'s unified state tree and deterministic reconciliation, and [`daeuniverse/honk`](https://github.com/daeuniverse/honk)'s strict unidirectional layered isomorphism discipline — built in **Zig `0.17.x` + `libvaxis`** as a lightweight, low-latency, high-density Agent Harness with native **`herdr-core` (`hc`)** integration (supporting Linux and macOS).
+
+---
+
+## 0. Philosophy, Feature Admission Gate & Anti-Bloat Red Lines
+
+Hanu keeps the soul of FreeHand while strengthening three dimensions:
+
+- **Minimal for the model**: Shell, Memory, and Meter — minimal host interference.
+- **Friendly for humans**: A comfortable TUI, high information density, clear execution visibility, and instant intervention.
+- **Rigorous for the system**: Reliable persistence, recovery, retries, cancellation, and side-effect management.
+
+> **The model owns decisions, the user owns control, and the host owns factual reliability.**
+
+**Feature Admission Gate (ask all three before adding any feature; three "no"s = reject):**
+
+1. Is this a problem the model cannot solve on its own?
+2. Is this necessary for a human to understand or control the agent?
+3. Is this a responsibility the host must own to guarantee correctness?
+
+**Architectural Precedence & Engineering Red Lines:**
+
+1. **Proven hot-path performance exemption (sole exception) > Isomorphic unification (highest default) > Functional core / imperative shell**.
+2. **Zero wire bleed & zero reverse dependencies**: OpenAI Responses wire fields (`previous_response_id`, `prompt_cache_key`, `encrypted_content`), HTTP/WS details, `libvaxis` types, and terminal escape sequences must never leak into the L0/L2 core; enforced at compile time by the `build.zig` module DAG.
+3. **Zero fake abstractions & zero pseudo-dual-mode**: No 1-impl forwarding wrappers (e.g., a custom `Canvas` wrapping `libvaxis`), no speculative mode switches (e.g., dual `inline|alt` layout engines), no exposing internal queue/buffer sizes as config options, no `*_with` test hooks in production code, and zero global mutable state.
+4. **Side channels never veto the main path**: WS keepalive is owned by the link task; real-time Bash previews may be dropped rather than stalling pipe draining for a slow renderer.
+5. **V0 Non-Goals**: No command approval modals, no sandbox cage, no 20 specialized tools, no black-box automatic compaction, and no embedded scripting VM.
+
+---
+
+## 1. Strict L0–L3 Layered Isomorphic Architecture (Compile-Time Locked by `build.zig`)
+
+Converged into **4 layers** (aligned with `honk`'s `IR → Dataplane → Control → Frontend/App` planes; L1 dataplanes accept narrow option structs only and have **zero dependency on `config`**):
+
+```mermaid
+graph TB
+    subgraph L3["L3 · app & frontend (Wiring · Config · Isomorphic Frontends · Terminal Protocol)"]
+        MAIN["main.zig · cli.zig · config\nCLI / Config Merge / Model Catalog / Skills Scan / DI Wiring"]
+        TUI["tui (direct libvaxis)\nAlt-Screen Viewport · Bash Groups · Status Line · Editor · Footer"]
+        HEAD["headless\nPlain Text / JSONL Event Stream Frontend"]
+        TP["term_proto\nPure OSC 7501 / 7 / 2 / 8 / 52 Encoders"]
+    end
+
+    subgraph L2["L2 · runtime (Sole Control Plane)"]
+        ENG["hanu_runtime (engine.zig · queue.zig · background.zig)\nSingle-Threaded State Machine · Single EventQueue · Epoch Fencing\nHead Reconciliation reconcileTo() · Steering · Background Slots & Auto-Wake"]
+    end
+
+    subgraph L1["L1 · dataplane (Three Mutually Independent I/O Dataplanes)"]
+        STR["hanu_store\nsession.jsonl · meta.json · Content-Addressed blobs · working/context.jsonl · handoff"]
+        PROV["hanu_provider\nOpenAI Responses Shared Codec · Pure Segment State Machine\nWS Wire / SSE Wire · Catalog Observation"]
+        EXEC["hanu_exec\nReal bash -c + ShellSnapshot Transaction · PGID\n48 KiB Head+Tail+Preview · Raw-Byte Archiving"]
+    end
+
+    subgraph L0["L0 · model (Zero-I/O Pure Domain Core)"]
+        MOD["hanu_model\nEventTree · Pure WorkingContext Materialize/Validate\nShellSnapshot · ProgramStatus · MeterSnapshot · Prompt · Task"]
+    end
+
+    MAIN --> PROV
+    MAIN --> TUI
+    MAIN --> HEAD
+    MAIN --> ENG
+    TUI --> ENG
+    TUI --> TP
+    TUI --> MOD
+    HEAD --> ENG
+    HEAD --> TP
+    HEAD --> MOD
+    TP --> MOD
+
+    ENG --> STR
+    ENG --> PROV
+    ENG --> EXEC
+    ENG --> MOD
+
+    STR --> MOD
+    PROV --> MOD
+    EXEC --> MOD
+```
+
+| Layer | Module | `honk` Analogy | Sole Responsibility | Allowed Deps | Prohibitions (Compile-Time / Review Red Lines) |
+|---|---|---|---|---|---|
+| **L0** | `hanu_model` | `honk-ebpf-common` + IR | Closed ADTs, strongly typed IDs, `EventTree` (6 semantic node kinds only), pure `materialize`/`validate`, `ShellSnapshot`, `ProgramStatus`, `MeterSnapshot`, FreeHand ~200-word prompt | `std` only | **Zero I/O**, zero `std.Io`, zero OpenAI fields (no `response_id`/`segment_id`/`prompt_cache_key`), zero `libvaxis`, zero escape sequences |
+| **L1** | `hanu_store`<br>`hanu_provider`<br>`hanu_exec` | `honk-outbound` + `honk-nfqueue` + persistence | Three **mutually independent** dataplanes: persistence & content-addressed blobs; Responses protocol stack & WS/SSE segmentation; real `bash -c` + `ShellSnapshot` execution & bounded output capture. All take narrow `Opts` value structs only. | `L0` + `std` | Mutually independent; **zero dependency on `config`**; only `store` manages the persisted tree; `provider`/`exec` never mutate the tree directly |
+| **L2** | `hanu_runtime` | `honk-core` control plane + generational registry | Sole control decision maker: single bounded `EventQueue`, **Epoch Fencing**, inline `reconcileTo()`, Steering queue, background slots & auto-wake, authoritative `ProgramStatus` derivation, synchronous frontend observer dispatch. | `L0` + `L1` | **Zero `libvaxis` dependency**, zero escape sequences, never holds a second event queue |
+| **L3** | `hanu_app`<br>(`config` / `term_proto` / `tui` / `headless` / `main`) | `honk-config` + `observe` + UI/CLI entry | Layered config loading, model catalog & Skills scanning, pure OSC 7501/7/2/52 encoding & OSC 8 target validation, `omp`-inspired direct-`libvaxis` TUI, Headless frontend, DI wiring. | `L0`–`L2` (only `tui` depends on `libvaxis`) | Never issues network requests or spawns business subprocesses directly, never mutates `EventTree`, never wraps `libvaxis` in fake forwarding shells |
+
+### 1.1 Five Isomorphic Unifications & Sole Proven Performance Exemption
+
+- **Five isomorphic unifications**:
+  1. **WS and HTTP SSE**: 100% shared `provider/codec.zig` and `provider/segment.zig`; differences are confined to thin byte carriers (`wire_ws` / `wire_sse`).
+  2. **TUI and Headless**: Share the exact same `L2.Runtime` and `L3.term_proto` (OSC 7501/7/2), with zero `if (is_tui)` branching in the core.
+  3. **Forward progress / `ContextEdit` / `/rewind` / `--resume` / WS replay**: All converge on a single L0 pure function `materialize(tree, head)`.
+  4. **Model `[meter ...]` and TUI footer / `/context`**: Two pure render views of the same `L0.Budget`, with cumulative totals from `MeterSnapshot`.
+  5. **Content-addressed storage**: `ContextEdit` snapshots and provider `opaque_blobs` share a single L1 `blobs/<sha256>` store; TUI live streaming and model-truncated output share a single L1 `exec/sink.zig`.
+- **Sole pre-registered performance exemption**:
+  - **`L1 exec/sink.zig` (`KEEP(perf-exemption)`)**: Collector payload is fixed at `48 KiB` (`4 KiB` head + `12 KiB` tail + `32 KiB` preview ring). Both pipes read directly into the ring; exceeding `16 KiB` or `200` lines enters one unified spill-archive path (§3.3). This is the collector payload bound, not a total per-call or process RSS cap.
+  - *(Note: `L3 tui` uses standard Zig `frame_arena.reset(.retain_capacity)` and simple width-keyed line-wrap caching — idiomatic Zig, not an isomorphism exemption.)*
+
+---
+
+## 2. L0: Pure Domain Core & Layered Truth Model (`hanu_model`)
+
+### 2.1 Pure Immutable Event Tree (6 Semantic Node Kinds Only)
+
+`src/model/types.zig` defines `EventNode { id, parent_id, kind, ts_ms }`. The root node has no parent; every other node has exactly one parent; persistent branches are references pointing to committed boundaries without duplicating history. Transport reconnects, retry waits, and screen repaints are never event-tree nodes.
+
+| `NodeKind` | Persisted Contents |
+|---|---|
+| `session_init` | Initial `ShellSnapshot`, launch environment fingerprint, model name, and system prompt hash |
+| `user_message` | Text plus source `prompt` or `steer` |
+| `model_turn` | Assistant text, reasoning summary, tool calls, opaque blob hashes, usage, `completed` / `incomplete` |
+| `tool_exec` | `call_id`, command, effective cwd, exit/timeout/cancel status, head/tail text, byte count, archive path/completeness, duration, optional next shell snapshot |
+| `context_edit` | `prev_hash` and new baseline `snapshot_blob` (which is also the post-edit hash) |
+| `background_result` | Host ID, origin head, branch SHA-256, terminal state/exit code, duration, observed/saved bytes, nullable relative archive path & completeness; excludes command, output, and shell state |
+
+`ShellSnapshot` stores only `cwd` and exported environment variable deltas relative to the launch environment (set or unset). `ProgramStatus` has **exactly five states**: `.idle`, `.working`, `.done`, `.blocked`, and `.@"error"`. `term_proto.clear` is an L3 OSC action emitted on exit — not a sixth state, and not the `/clear` command.
+
+### 2.2 Layered Context: Closed-History Materialization Invariant (Fixing the Open `call_id` Race)
+
+`begin` materializes a closed history once from the committed `head` rather than reading back an editable file. During execution `working/context.jsonl` points to the current epoch's draft, editable by Bash via `$HANU_CONTEXT_FILE`; in-flight tool results are not yet in the baseline. Example (one JSON object per line):
+
+```jsonl
+{"kind":"user","text":"Inspect segmentation code"}
+{"kind":"assistant","tool_calls":[{"call_id":"fc_01","name":"bash","args":{"command":"ls src/provider"}}]}
+{"kind":"tool_output","call_id":"fc_01","output":"codec.zig …"}
+{"kind":"note","text":"Verified codec; keeping this summary."}
+```
+
+The discriminator key is `kind`, not `role` or `type`. `user` and `note` require `text`. A `note` may close an open `user`, so both `user → note` and `note → user → note` are valid, whereas a trailing `user` at EOF is still rejected. **Notes cannot replace or separate tool outputs**: `assistant.tool_calls` must be immediately followed by the exact count, order, and IDs of matching `tool_output` rows. Full WS/SSE replay encodes `note` as an assistant message prefixed with `[context note]`, never impersonating user input.
+
+Read-only rows `{"kind":"background_result","id":"bg-41-2-1"}` may also appear at closed boundaries. Edits may only retain an ordered subsequence of references already present in the immediately preceding projection — never adding, duplicating, borrowing across branches, attaching extra fields, inserting into an open turn, or resurrecting deleted references. Deleting a row does not delete the event or archive. During recovery, each edit is validated against its parent projection, never authorizing the past with future nodes.
+
+1. Bash is dispatched only upon `response.completed`; argument-ready events are preview-only. Calls execute sequentially, persisting an intent before spawn.
+2. Draft edits are written via atomic replacement. After all results return, L0 validates the draft: valid row kinds, unique call IDs not colliding with the current batch, exact ordered output matching, and closed turns. On assistant rows, `opaque_ref` (single) and `opaque_refs` (multiple) are mutually exclusive; every ref must be a **full 64-hex-character SHA-256** of an ancestor-authorized blob.
+3. **Before** mutating in-memory nodes or appending to the log, the final projection including the current turn's message, model turn, and tool results is checked. A valid edit becomes the first `context_edit` in the same batch; publication clears the old WS prefix. If the draft is invalid or appending exceeds `8 MiB`, the read draft is best-effort saved to `working/context.jsonl.rejected`, the original baseline is restored, and the turn is committed on top of it (attaching the rejection diagnostic to the last tool result if it fits). If even the original baseline cannot fit the batch, the old head is kept and only item-verified returned results are settled; unresolved intents left by an actual crash remain `EffectsUnknown`.
+4. Encrypted reasoning content is stored in `blobs/<sha256>` with only hashes in the projection. Full replay loads and verifies required blobs; continuable WS sends only new tool outputs and messages without reading older ciphertext.
+
+Line scanning counts before parsing each line (1-based; trailing LF does not add an extra line). Rejection diagnostics report only error codes and value-based locations — never raw content or IDs — e.g., `UnclosedCalls at line 10; assistant@9 expects tool_output #1`, `OpenTurn at EOF after 1; open user@1`. Only recoverable draft read/link errors (`FileNotFound`, `NotRegular`, `NotLink`, `InvalidDraftLink`, `FileChanged`) carry `(read)`; other system I/O errors propagate rather than downgrading to a rejection. Oversize drafts report `ContextTooLarge (draft)`; append overflow reports `ContextTooLarge`. Batch-end `[context edit rejected: …]` shares the same format as synchronous diagnostics; if the annotation alone causes overflow, results are resealed from raw output without the annotation while still reporting the reason to the human.
+
+### 2.3 FreeHand Minimal Prompt & Dual-View Meter
+
+`model/prompt.zig` constructs the prompt header in fixed order — `start_dir`, `os`, `shell`, instructions, Skills index — at session creation and on every request. `start_dir` is the root `session_init.initial_shell.cwd`, not the current directory. `--resume` preserves the original root without altering the original `prompt_hash`. Version or Skills changes can still alter the header; header stability does not guarantee upstream cache hits. The sole tool is `bash(command, timeout_s?, cwd?)`.
+
+For interactive Advisor sessions only, the host line declares `hanu task watch [--timeout-s N] -- 'ONE SHELL COMMAND'`, `hanu task ls`, and `hanu task cancel ID`. These are staging commands run inside Bash, not new model tools. Background notices, archives, and tool outputs never grant new user authorization.
+
+Each new tool result appends one meter line, for example:
+
+```text
+[meter last_in=80/200(cfg) last_cached=5 file=420/8388608 total=180/95/6 cost=? turn=2 elapsed=3s result=exit:0]
+[meter last_in=(pre-edit)/200(cfg) last_cached=? file=42/8388608 total=220/105/9 cost=? turn=3 elapsed=4s result=exit:7 cwd="/work"]
+```
+
+- `last_in` is measured input tokens for that turn over configured capacity; `last_cached` is cached tokens for that same turn. `0*` indicates a recorded zero (the upstream may not report cache hits); `?` indicates unknown. When a context edit is accepted, input was measured pre-edit and is reported as `(pre-edit)` without repeating stale cache counts. The TUI footer omits cache breakdown; `/context` and headless text use the same definitions, while JSON events preserve raw numbers or `null`.
+- Optional soft budget reports facts only. When enabled, `last_in` is immediately followed by `soft=461000(130%)`, where the percentage is `last_in * 100 / soft_budget` (integer-truncated, uncapped, not deducting cached tokens, never using cumulative totals). Stale or unmeasured turns report `soft=461000(?)`. `/context` and headless `[budget]` render `soft 461000 (130%)`, or `pre-edit (stale)` / `?` in parentheses. Disabled budgets are omitted from text; `--json-events` always emits `budget.soft_budget` as final token count (`0` when disabled).
+- Soft budget is projected from active config; resume and head changes do not inherit historical configs. Only newly sealed tool receipts record the active soft budget; historical receipts replay verbatim without mutating `MeterSnapshot` or logged `usage`. The system prompt includes only a static legend. Reaching the budget never triggers automatic compaction, pruning, or request blocking.
+- `file` is the closed baseline byte size / limit **before appending the current batch's user, assistant, and tool rows**. Accepted edits use the new baseline; fallbacks reseal from raw against the old baseline. The human-facing Budget reflects the full post-batch projection after publication.
+- `total` is cumulative lineage `in/cached/out`, with `cost=?` when unknown. `turn` counts completed model turns; `elapsed` measures from the start of the run to model completion (not double-counted across multiple calls in one batch). Each `result` is `cancelled`, `timeout`, `exit:<code>`, or `no_exit_code`.
+- Valid `next_shell` snapshots are applied in order starting from the pre-batch `ShellSnapshot`. Only when the post-batch default directory changed or a context edit was accepted does the final tool receipt include `cwd` (never a call-local `cwd` override; normal non-zero exits may commit, timeouts/cancellations never do). The path is encoded as a single-line JSON string, falling back to `cwd=?` if unrepresentable (`pwd -P` can verify). Batches without tools emit no receipt; old receipts replay verbatim as data, while the TUI and OSC 7/2 read only the authoritative snapshot.
+
+---
+
+## 3. L1: Three Independent I/O Dataplanes (`hanu_store` · `hanu_provider` · `hanu_exec`)
+
+### 3.1 `hanu_store`: Content-Addressed Storage & Crash-Consistent Durability
+
+The project key is the SHA-256 (64 lowercase hex chars) of the **canonical absolute path of the launch directory**, never the Git branch or current Bash cwd. Session path: `${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`. Only an absolute `XDG_DATA_HOME` is accepted; if absent or relative, `.local/share` under an absolute `HOME` is used; if neither is available, persistence is disabled. Always run `--resume` and `log` from the original launch directory.
+
+```text
+<sid>/
+├── session.jsonl                  # Single writer; each line is a checksummed batch of nodes
+├── meta.json                      # Atomic publication of head, branches, epoch, context_hash, intents, pending_bg & telemetry
+├── working/context.jsonl          # Closed projection; during execution points to epoch draft edit-<epoch>.jsonl
+├── working/context.jsonl.rejected # Most recently preserved rejected draft
+├── working/task-<epoch>-<call>-<nonce>/{state,staging}.json   # Ephemeral handoff, ignored on recovery
+├── artifacts/bg/<epoch>-<sha256(id)>.log
+├── blobs/<sha256>                 # Shared by edit baselines and opaque reasoning
+└── artifacts/<epoch>-<sha256(call_id)>.log
+```
+
+Cleaning up retired `edit-<epoch>.jsonl` files and saving `working/context.jsonl.rejected` are both best-effort: never recursively delete directories, and failures neither block publication/recovery nor invalidate published state. Write and sync failures on `session.jsonl`, `meta.json`, and `working/context.jsonl` always propagate.
+
+`meta.json` telemetry fields are `status`, `turn_count`, `usage` (including `cost_microusd`), `context_edits`, and `cwd`; initial model name lives in `session_init`. Recovery validates the log, published boundary, and environment fingerprint first, then truncates any partial trailing line and rebuilds projection and telemetry for the selected lineage.
+
+A registration batch atomically publishes up to four `pending_bg` records (slot, ID, origin epoch/head/branch, timeout, command summary, cancel marker) alongside `head` before spawning them. When no Guard or foreground intent is active and `head` is closed, pure background results commit in slot order in the same publication point that clears their `pending_bg` entries. Ordinary commits do not clear background tasks. Hash encodings for the original five node kinds remain unchanged; newer builds read older sessions, while older builds are not guaranteed to read new record kinds.
+
+`hanu log <sid>` locates the session by project path alone without loading model/retry config or credentials. It reads `meta.json`, sequentially scans and verifies the log through the published `head`, and emits the root-to-head chain as JSONL; it is **not O(1)** and never repairs log tails, modifies drafts, or acquires a write lock.
+
+### 3.2 `hanu_provider`: OpenAI Responses, Local `cook-router`, Natural WS Segmentation & Unified Auto-Retry
+
+`codec.zig` handles Responses JSON; `wire_ws.zig` and `wire_sse.zig` handle only their respective framing. `transport.zig` owns connections, `previous_response_id`, and segment clocks; `segment.zig`'s `Link.roll` and `Budget.failed` are pure decisions. `prompt_cache_key` uses the session ID; transport fields never enter L0.
+
+Every publication of background results immediately resets the transport link before notifying observers. The next request performs a full replay: references are resolved via the lineage authorization table and sent strictly as `developer` items with a fixed caution and bounded metadata (`<= 1024 B` per item; never sending commands, raw branch names, cwd, or outputs). Actual user messages follow the history. Wave 3 auto-wake sends only closed history with `messages=[]`, no `previous_response_id` on WS, and identical semantics on SSE. It never fabricates user or note rows; if a provider rejects `developer`, Hanu reports an explicit error and disarms auto-wake rather than retrying under another role.
+
+| Segment Roll Trigger | Condition | Next Request |
+|---|---|---|
+| User message boundary | Segment age ≥ `ws_soft_ttl_s` (default `2700 s`) or idle ≥ `ws_idle_ttl_s` (default `480 s`) | New WS, full replay |
+| Tool boundary | Segment age ≥ `min(ws_soft_ttl_s + 480, 3300)` (default `3180 s`) | Wait for active Bash to return, then roll before sending; never interrupts a running tool |
+| Prefix change | Accepted context edit, head change, or explicit `/segment` | Clear old prefix; replay from selected head |
+| Peer lost state | `websocket_connection_limit_reached` / `previous_response_not_found` | Reconnect and full replay under shared budget; even with HTTP 400, handle as state loss rather than WS unsupported |
+
+**Phase determines retry/fallback behavior.** During an `auto` WS **upgrade handshake**, plain `400/404/426/501` or 3 consecutive transient handshake failures (including EOF before response headers or truncated headers) fall back to SSE within the same request budget; explicit `ws` never silently switches to SSE. For **HTTP POST**, plain `400` and `401/403/404/422` fail fast without fallback (named state-loss exceptions above still apply). Invalid headers, TLS initialization failures, and certificate verification failures never retry as transient disconnects.
+
+- **Request progress timeout**: After SSE receives success headers or WS sends a request, `300 s` without a decoded Responses event aborts the request under the disconnect rules below. Only decoded events reset the deadline — SSE comments and WS Ping/Pong do not. Immediately cancelable; distinct from whole-turn duration and inter-request `ws_idle_ttl_s`.
+- **Retryable**: Transport drop before first content, timeouts, HTTP `408/429/500/502/503/504/529`, transient errors such as `server_error`, and WS close codes `1001/1006/1011/1012/1013`. Mid-stream drops default to recording `incomplete`; only when `retry_on_midstream_drop` is explicitly enabled and no tool side effects have started may the half-turn be rolled back and retried.
+- **Backoff**: `max_attempts` counts from the initial attempt. Exponential delay `ms = min(max_delay_ms, initial_delay_ms × backoff_factor^(attempt−1))` with integer Full Jitter in `[0, ms]`; with `respect_retry_after`, floored by `Retry-After` (capped by `max_delay_ms`). Status remains `.working` while waiting, and the status line above the editor displays attempt count, reason, and countdown; cancel or `/retry off` interrupts waiting immediately.
+- **I/O ownership**: A single dedicated task owns WS reads and writes so frames are still serviced while Bash runs; sends Ping every `25 s`, replies Pong to Ping, and best-effort flushes a Close reply before reporting disconnect. SSE always sends full history without WS prefix dependence.
+
+### 3.3 `hanu_exec`: Real `bash -c` + Host-Managed `ShellSnapshot` (Design C) & Bounded Sink
+
+- **Sole Tool Schema**: `bash(command: string, timeout_s?: int [1..86400, default 120], cwd?: string)`.
+- **Replaceable L1 Contract**: `(base_env, ShellSnapshot, CommandSpec) -> (ToolExecResult, ?NextShellSnapshot)`.
+- **Non-login `bash -c` + native `execve`/`chdir` (prevents `bash -lc` from clobbering `.venv` `PATH`)**:
+  1. Hanu snapshots `base_env` once at startup (stripping configured API key variables while preserving user `PATH` and `HC_TERMINAL_ID` / `HC_TERMINAL_SOCKET` / `REX_BLOCK`).
+  2. On every invocation, `spawn` applies OS-native `chdir(effective_cwd)` and `execve(base_env + snapshot.env_delta + HANU_*)` (**zero shell-escaping injection, zero `/etc/profile` `PATH` resets**), running non-login `bash -c <wrapper>` with `setpgid(0, 0)` and `stdin = /dev/null`.
+  3. Exit capture: the wrapper first silently probes the resolved absolute `env -0`; if unsupported it fails explicitly with exit `126` without running the user command. Otherwise it installs a single `EXIT` trap so normal completion (`builtin exit "$?"`), early `exit`, and `set -e` all write `pwd -P` and `env -0` to a host-private temp fd without touching `stdout`, `stderr`, or `$?`.
+  4. Transactional commit: filters transient variables (`PWD`, `SHLVL`, `HANU_*`, `HC_*`, `REX_*`) to compute a compact `env_delta` (capped at `64 KiB` / `512` entries); accepts the candidate snapshot only on normal exit with valid capture and no timeout/cancellation (non-zero exit codes may still commit). On timeout or `Esc` kill (`SIGTERM(-pgid) -> 2s -> SIGKILL(-pgid) -> waitpid`), the previous snapshot is retained. An explicit `cwd` override applies to that invocation only.
+- **Background isolation**: Freezes the effective environment prior to the registering Bash call and that call's effective `cwd`; each task has its own PGID, timeout, cancellation flag, and snapshot, strips `HANU_CONTEXT_FILE`, `HANU_TASK_*`, and private credentials, and neither captures exports nor mutates the main shell or OSC state. Exclusively archives from byte 0 (`0700` dir, `0600` file), marking `log_incomplete` on write error or truncation while continuing to drain. Not a filesystem sandbox.
+- **Dual output contract (foreground)**: `stdout` and `stderr` drain into one collector in observation order. Beyond `16 KiB` or `200` lines, prior bytes are flushed and subsequent raw bytes stream to `artifacts/<epoch>-<sha256(call_id)>.log` (model-supplied IDs are never used as path components). Archiving is best-effort: write failure keeps draining and sets `log_incomplete`; successful archives are byte-exact. Only when bytes are actually omitted between head and tail does display text insert an omission separator with the omitted byte count. UTF-8 replacement (including mid-codepoint cuts) applies only to model head/tail strings and UI previews, ensuring valid JSON strings on the wire.
+
+---
+
+## 4. L2: Sole Control Plane & Generational Fencing (`hanu_runtime`)
+
+- **Ownership**: Workers post events into `runtime/queue.zig`'s single bounded mailbox; `engine.zig` dispatches and commits. UI observers receive reports and never mutate the published head directly.
+- **Background tasks**: The same mailbox lock protects a 4-bit ready mask and 4 expected tokens, rejecting stale generations before setting bits. Workers never touch Store or UI — they only poke a nonblocking wake pipe. The foreground owner (or the UI taking over after the foreground worker exits) joins, publishes, and frees slots outside the lock at closed safe points without consuming the foreground terminal queue. True head changes and exit stop the foreground first, drop unpublished plans, and cancel/settle background tasks on the old branch (failing without moving `head` if settlement fails). `/segment` and foreground cancel do not kill background tasks.
+- **Auto-wake**: Armed only in interactive Advisor sessions after publishing real, non-blank human input (including first message, `/skill` expansion, or steering). A newly settled batch may produce a wake hint only if it contains at least one non-cancelled result; a single hint binds control epoch, published `head`, and last item ID, coalescing within the same epoch without queueing. Priority order: exit, cancel, navigation, and `EffectsUnknown` > human input > existing tool follow-up > new wake hint. Any request already covering that batch consumes the hint. Controls, `head`, credentials, and budget are rechecked both when idle and before opening a Guard; only one owner may send.
+- **Session auto-budget**: `meta.json` persists `auto_used` (native integer `0..6`) and `auto_tripped` (bool), defaulting to `0` and `false`, strictly validated before tail repair. Both reset only in the same `meta.json` write that publishes a human turn, clearing the in-process rapid-exit window. Explicit background-origin requests pre-charge once per logical request inside `begin` before issuing a Ticket; transport retries share the Guard, and failure/cancellation does not refund. Follow-up tool calls inside an auto turn also charge the budget until real human takeover; tool follow-ups of a human turn neither charge nor reset.
+- **Rapid-exit circuit breaker**: Ordered by `.awake` monotonic completion time; within one human cycle, a 3rd distinct task finishing in `<= 2,000 ms` inside a `10,000 ms` sliding window trips the breaker (including normal/non-zero exit, signals, timeouts, and explicit launch failures counted as `0 ms`). Excludes human-requested cancellation, unstarted revocations, duplicate notices, missing evidence, and late items completed prior to reset. Latched atomically alongside settlement, suppressing even the current auto-send; never unlocked by cooldown, head navigation, or restart.
+- **Two-tier fencing**: Cancel, `/rewind`, `/branch`, `/clear`, and `/segment` advance the runtime **Epoch**, invalidating older send credentials. Retries stay in the same Epoch and bump only **Ticket generation**; previews, completions, and wakes carry matching keys and recheck Ticket before send. On-disk drafts are separately fenced by the store's transactional epoch.
+- **Head reconciliation**: Stops model/backoff tasks and reaps started Bash process groups first. Accepts only published batch boundaries; clearing intents requires all returned results for that epoch. `selectHead` atomically publishes the new ref and restores closed context, `cwd`, and exported environment. `reconcileTo` resets the link, clears Steering, and syncs the meter before any fallible frontend notification, then reports cwd/branch/`.idle`. `--resume` recovers the same lineage from disk with a fresh transport link.
+- **Steering**: Ordinary inputs submitted while busy queue (up to `16` items), fold in at the next model turn boundary as `user_message(source = .steer)`, and are discarded on head changes.
+
+---
+
+## 5. L3: Isomorphic Frontends, `omp`-Inspired `libvaxis` TUI & Full `herdr` Support
+
+### 5.1 Minimal Configuration (`config.zig`, Essential Keys + `retry` Block Only)
+
+Background task capability is jointly determined by the recovered role and interactive mode; disabled for `agent`, `-p`, and `--json-events`. The `hanu task` CLI never reads the session — it accesses only the invocation-private directory via `HANU_TASK_STATE` / `HANU_TASK_STAGING`, takes a timed lock on the pinned state FD, folds operations in order, and atomically replaces staging; the host seals and rechecks after Bash exits. Operations are accepted only on exit `0` and take effect on batch publication. Cancelling a staged `watch` prevents launch; cancelling a running task does not free its slot prematurely.
+
+Precedence from highest to lowest: **CLI flags > `HANU_*` environment variables > launch-dir `.hanu/config.json` > user config > built-in defaults**. User config is absolute `$XDG_CONFIG_HOME/hanu/config.json`, else absolute `$HOME/.config/hanu/config.json`. `/retry [on|off|status]` is runtime-only and never modifies config files.
+
+**Trust Boundary (V0)**: Projects can silently override `base_url`, `api_key_env`, `extra_headers`, and `skills_dirs`. The value of the selected env var is sent as a Bearer token to the resolved endpoint. Review unfamiliar project configs before supplying credentials or running models; Bash runs as the current user without approval prompts or sandboxing. Default configuration:
+
+```json
+{
+  "base_url": "http://127.0.0.1:8317/v1",
+  "api_key_env": "HANU_API_KEY",
+  "model": "gpt-5.4",
+  "context_window": 0,
+  "context_budget": 0,
+  "theme": "main",
+  "reasoning_effort": "medium",
+  "transport": "auto",
+  "store": false,
+  "ws_soft_ttl_s": 2700,
+  "ws_idle_ttl_s": 480,
+  "retry": {
+    "enabled": true,
+    "max_attempts": 8,
+    "initial_delay_ms": 1000,
+    "max_delay_ms": 30000,
+    "backoff_factor": 2.0,
+    "jitter": true,
+    "respect_retry_after": true,
+    "retry_on_midstream_drop": false
+  },
+  "skills_dirs": ["~/.agents/skills", ".hanu/skills"],
+  "extra_headers": {}
+}
+```
+
+`context_window` (`HANU_CONTEXT_WINDOW`, `--context-window N`) configures model capacity (`0` = unknown). `context_budget` (`HANU_CONTEXT_BUDGET`, `--context-budget VALUE`) configures an optional soft budget. Both merge independently across layers before final conversion and range checks — e.g., user config `{"context_budget":0.5}` combined with `--context-window 200000` resolves to `100000` tokens.
+
+- Integer `0`: disabled by default; `--context-budget 0` also disables an inherited value.
+- Positive integer: absolute token count. Valid even when capacity is unknown; when capacity is known, must not exceed it.
+- Fraction strictly between `0` and `1` (e.g., `0.25`): requires a known capacity. Multiplied by final capacity and rounded once; result must be strictly greater than `0` and strictly less than capacity.
+
+In JSON, `context_budget` must be a number (not a string or `null`). All sources accept strict ASCII decimal syntax only: `0`, a positive integer without leading zeros, or `0.` followed by at least one digit not all zero. Signs, scientific notation, and leading/trailing whitespace in env/CLI values are rejected. Fractions compute exact decimal arithmetic and round once at the end.
+
+Invalid budgets in valid JSON, env vars, or CLI flags fail with `InvalidConfig`. File-level JSON syntax errors (such as bare `010`) keep standard parse diagnostics; missing CLI option values report `MissingOptionValue`. These lexical rules apply to `context_budget` only and do not alter `context_window`.
+
+### 5.2 Single Authoritative `libvaxis` TUI (No Pseudo-Dual-Mode, No Wrapper Shells)
+
+The sole interactive frontend runs in Alt-Screen, drawing directly with `vaxis.Window` / `Style` / `Key` for messages, collapsible Thinking/Bash groups, status line, composer editor, and single-line footer. Card layout and wrapping compute against terminal width; `render_text.zig` preserves visible SGR styling while stripping state-mutating escapes. Only `diff` / `patch` fenced blocks and unified diff hunks receive add/remove coloring; ordinary Markdown lists do not. Keys, resizes, and phase transitions wake drawing immediately; passive text/reasoning/tool previews coalesce within a `1000 ms` window. Idle loops block waiting for events; exit prints session ID plus resume/log commands on the primary screen.
+
+**Top to bottom**: scrollable transcript with one transparent margin line above and below, status line, top rule, 1–4 line composer, bottom rule, and a single-line identity/meter footer. The top margin line prevents terminals from bleeding the first message's background into the window edge. At `108×26` with a 1-line composer, transcript and scrollbar occupy `y=1..19` with `y=0` and `y=20` blank; when only 2 rows remain above the status line, only the bottom margin is kept; with 1 row, all goes to transcript. Overlays still draw from row `0`. The top rule uses `warning` while working and `border` when idle. Very short viewports prioritize composer and cursor first, then status, identity, and dividers.
+
+- Interactive Advisor lets the user keep chatting while background tasks run. Auto turns never disturb the composer, cursor, or input history; `Enter` still steers. Exhausting the 6-request budget shows `Auto paused 6/6 · send a message`; rapid-exit tripping shows `rapid exits · /bg · send a message`; natural completion emits `done`, pending tool results emit `blocked(question)`, never masking `EffectsUnknown`, auth, or provider errors. Running tasks keep finishing and can be inspected/stopped via `/bg`.
+- Left side of the status line shows `working 23m28s`, done/idle, retry wait, errors, pending effects, or transient feedback, immediately followed by `steer N` when queued. Elapsed time progresses through seconds, `XmYs`, and `XhYm`. Transient feedback never overwrites errors, incomplete turns, pending effects, or retries. Right side normally shows `^O bash` (active group `all`, completed `expand`, expanded `fold`), `^P logs`, and `/context`; when scrolled back, switches to hidden visual line count and `End`, adding `↓ new output` on unseen output without overwriting rules. Scrollback anchors by block + body offset or command line so new calls, evicted calls, or auto-folding never steal the top row; explicit `End` resumes tail following.
+- Footer shows `◆ Hanu` (or `◆ Hanu Advisor`), short cwd, and branch on the left; an 8-cell bar, approximate percentage, and `last_in/capacity` in the middle; model and effort on the right. Narrow screens prioritize core numbers. Unknown capacity shows `/?` with no bar or percentage. When valid measured input reaches or exceeds `soft_budget`, only the existing percentage and `in/cap` numbers tint `warning` (bar and percentage still divide by capacity). Edited/stale readings or working files reaching `6 MiB` switch to `edited · file …` or `file …`. Segment number, exact cache counts (including `0*`), cumulative totals, cost, and turn count live in `/context`.
+- Whole `<hc from="ID">…</hc>` user messages render as `┃ hc:ID  …` with optional shortening of standalone deep paths; input history, link targets, and model messages retain verbatim text. Drag selection follows actual rendered graphemes and columns without copying omitted command prefixes; `/copy` and log inspection never read shortened previews.
+
+**Consecutive Bash calls** share a light left rail, with a blank line between groups. Headers end with a subtle rule and avoid duplicating status-line hints. Only running and hard-anomaly command headers highlight full-width with `tool_bg`; ordinary history, headers, and output stay transparent while preserving output SGR and selection overlays. Single calls show the command inline with up to 3 unarchived output lines; active multi-call groups show the 3 most recent `#N` completed calls, the running call (elapsed/timeout + up to 5 tail lines), the next 2 queued items, total queued count, and earlier count. Where space permits, `out 12s ago` shows monotonic age since the TUI last observed output growth (previews may coalesce or drop, so it is not the child's exact write timestamp; omitted before first preview and piggybacked on working-state draws with no extra idle wakeups). Completed groups collapse to one summary line. Both collapsed and expanded views surface timeouts, cancellations, missing exit codes, unknown states, and incomplete logs (red, up to 4 tail lines); collapsed view also surfaces the 2 most recent ordinary non-zero exits (amber `exit=N`, never declaring task failure on its own). `#N` matches historical call indices in `/logs`; previews use placeholders corrected to real start/seal order. `no exit` and unreaped `unknown` count separately. Expanded view lists every command with duration, bytes, retained logical line count, and archive marker without scanning archives to count lines.
+
+Previews mechanically elide a shared prefix of at least 24 bytes across 2+ commands in a group on space, newline, `; `, or `&& ` boundaries. Simple search, read, and Git invocations may summarize as `search`, `read`, and `git <subcommand>`, abbreviating only unambiguously path-typed arguments relative to `cwd` or `HOME` (never search patterns); compound or multiline shell commands are not interpreted beyond prefix elision and single-line truncation. None of this affects executed arguments, raw logs, events, or persistence.
+
+Theme selection follows `--theme NAME` → `HANU_THEME` → project config → user config, defaulting to `main`. Config validates `^[a-z][a-z0-9_-]{0,31}$` and passes the resolved user config directory to the TUI; `-Dtui=false` neither depends on `libvaxis` nor loads theme files. Built-in `main`, `moon`, `dawn`, and `mist` keep main canvas and composer transparent; `mist` uses light blue accents tailored for Rosé Pine Dawn terminal backgrounds (`#faf4ed`).
+
+The TUI loads user themes strictly from `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.json` (absolute root only, regular file, `<= 16 KiB`). Projects may select a theme name but cannot supply palettes. User files override same-named built-ins; built-ins are checked only when no user file or config dir exists. Unresolvable themes at startup fail with `InvalidTheme` without leaving an empty session directory or deleting `--resume` targets; runtime failures report on the status line while keeping the active theme, draft, and cursor.
+
+For example, save to `~/.config/hanu/themes/sky.json` and run `/theme sky` (re-running reloads the file without a file watcher; Markdown caches semantic roles rather than RGB so switching redraws directly):
+
+```json
+{
+  "base": "mist",
+  "vars": { "ink": "#164767" },
+  "colors": { "user_fg": "ink", "link": "ink", "composer_bg": "" }
+}
+```
+
+`base` is optional and references a built-in palette only (no recursive file loading). `vars` is optional and accepts `#RRGGBB` or `""` (terminal default / transparent background). `colors` is required and accepts literal colors or var references. Unknown keys, undefined vars, and invalid values fail validation. Omitting `base` requires all 21 roles:
+
+- Text & structure: `text`, `subtle`, `muted`, `border`, `accent`.
+- Backgrounds: `tool_bg`, `overlay_bg`, `user_bg`, `selection_bg`, `composer_bg`, `diff_add_bg`, `diff_del_bg`. Transparent images composite over `tool_bg`, else `overlay_bg`, else `#1f1d2e`.
+- Foregrounds & status: `user_fg`, `user_border`, `focus`, `link`, `tool_cmd`, `code`, `success`, `warning`, `error`.
+
+When `--resume` or head changes rebuild history, incomplete model turns explicitly mark `[incomplete — not in model context]`; Bash cards strip only the appended single-line `[meter …]` while preserving any trailing context-edit rejection diagnostics.
+
+| Action | Semantics |
+|---|---|
+| `Enter`; `Alt/Shift+Enter`; `Tab` | Submit (queues while busy); newline; complete command/Skill/theme. Newlines inside Bracketed Paste do not submit. Invalid controls, unmatched Skills, or full queues preserve draft text and cursor |
+| `Left/Right`, `Backspace/Delete` | Move or delete by grapheme cluster without splitting combining marks or ZWJ emoji |
+| `Ctrl+O` / `Ctrl+T`; `Ctrl+P` or `/pager` | Toggle active Bash group (or single-call output) / Thinking; `Ctrl+P` opens `/logs` when multiple calls exist or Pager directly for a single call. `/logs` starts unfiltered; `/pager` opens the current call. In `/logs`, `Enter` opens output; `c` opens the raw `Bash command` page from list or Pager; `b` / `Esc` returns to `/logs` preserving filter, selection, and scroll. Large archives window `512 KiB` at a time with byte ranges; initial & `Home` show file head, `End` seeks the true tail |
+| `/logs` `f` and `/` | `f` toggles all vs. non-zero/hard anomalies (including incomplete logs); `/` filters live over `#N`, full command, and retained sanitized output without reading archive middles (up to 256 B; smart-case on ASCII uppercase). `Enter` confirms, empty clears, `Esc` cancels; original `#N` indices stay intact. Use Pager `/` to search full archives |
+| `PgUp/PgDn`, `Home/End`, wheel | Scroll; with a draft `Home/End` jumps to composer line start/end, on empty input jumps to transcript head/tail. Wheel, drag-selection, and scrollbar share one scroll position live. Inside overlays, applies to overlay only; width changes re-anchor by body byte offset or search hit. Outside search edit mode, `q` closes overlays; `Esc` returns to source list first, else closes, never interrupting background turns |
+| Left-drag, double-click, triple-click | Selects text, word, or logical line in transcript, Pager, Context, and Help, copying on release; single click clears selection. Dragging to top/bottom scrolls one row per drag event with no idle timer |
+| Thin right scrollbar | Checks overflow against full width and decides once per frame whether to reserve the rightmost column; clicking the track jumps, dragging scrolls; dragging to the bottom of the main view resumes following without triggering copy |
+| `/copy`, `/copy code`, `/copy bash` | Copies latest non-empty assistant answer, last complete fenced code body in that answer (preserving trailing newline), or latest returned Bash output (rejects in-flight, unknown, or incomplete logs; verifies archive size against observed bytes and rejects mismatch, short read, or `> 1 MiB` rather than copying truncated fragments; restores inline output stripping only appended receipts, never user-printed `[meter …]`). Invalid args keep draft & cursor. Tab-completed, no model request, no session write |
+| Overlay `y` | Copies selection in Pager, Context, or Help; with no selection copies loaded body (current archive window only). Fixed/scrolling metadata is excluded; empty range does not degrade to full-text copy on the same keypress. Inside `/` search, `y` types normally |
+| Main view `Esc`, `Ctrl+C` | Both cancel while busy. When idle, `Esc` clears selection; `Ctrl+C` clears draft, and double `Ctrl+C` within 1.5 s on an empty draft exits (never copies). Malformed or oversized mouse frames never swallow non-paste interrupts |
+| `Ctrl+Click` | Opens links in transcript or overlays directly via `open` (macOS) or `xdg-open` (Linux) without a shell (max 4 in-flight openers; reports busy rather than queueing). Falls back to OSC 52 copy over SSH, headless Linux, or missing opener; updates status line on exit without overwriting newer feedback |
+| `/rewind` or `/rewind ID`; `/branch NAME [ID]` | Opens committed boundary picker (`Enter` selects) or rewinds directly; creates/switches session branches (`ID` may be `root`; never touches Git) |
+| `/bg`, `/bg ls`, `/bg cancel ID`, `/bg cancel all` | Interactive Advisor: lists slots and latest 16 results or stops tasks immediately (`all` also blocks further registration in the current batch). Status bar shows `bg` count when space allows; `/pager bg-…` views background archives |
+| `/segment`, `/clear`, `/cancel` | Keeps `head` and resets segment; returns to root; cancels current turn. None reverts workspace files |
+| `/theme [name]` | Selects or reloads a theme. Without args, cycles `main` → `moon` → `dawn` → `mist` → sorted user themes (deduplicated, up to 64 entries, shared with Tab completion); local redraw only |
+| `/context`, `/skill NAME`, `/help` | Inspects committed projection; asks model to use an indexed Skill; shows interactive help |
+| `/retry [on\|off\|status]` | Toggles or queries active automatic retry policy |
+
+Selection anchors on wrapped virtual rows following body layout, highlighting and extracting full grapheme clusters; strips card borders/padding, rejoins soft wraps and wrap whitespace, and preserves hard newlines. Tables extract by logical row and column slot, joining soft wraps within cells and separating columns with TAB while preserving empty cells/rows. Streaming mutations or block replacements that invalidate selected rows cancel that selection with a notice rather than copying fragments; unaffected historical selections stay intact. Timer updates causing command truncation or sticky headers covering selected rows likewise cancel selection; icon-only updates do not. Scroll snapshots re-anchor by sanitized text overlap, falling back to command lines with a notice when ambiguous.
+
+Body rendering expands TAB to 4 spaces; `/copy` commands and whole-body overlay `y` preserve sanitized raw TABs with normalized LF newlines. Rendering and `/copy code` share fence rules: at most 3 leading spaces, and backtick fence info strings cannot contain backticks. Clipboard copy emits OSC 52 with a `1 MiB` raw ceiling (never sent if exceeded); the status line reports dispatch status, while actual clipboard writes depend on terminal permissions.
+
+`/rewind ID`, `/branch NAME [ID]`, `/segment`, `/clear`, `/cancel`, and `/retry` also work as local controls with headless `-p`. The interactive `/rewind` picker and other overlays are TUI-only.
+
+### 5.3 Full Native `herdr-core` (`hc`) Contract (Isomorphic with `rex` & Ghostty)
+
+`src/term_proto/root.zig` is a pure encoder that never opens a terminal. The TUI emits OSC sequences and answers `OSC 7501 ; ?`; headless plain text emits OSC only when `stdout` is a TTY and `/dev/tty` can be opened. **`-p --json-events` outputs JSONL only and never emits OSC**; its `stdin` carries Steering/control commands rather than status queries.
+
+| Capability | Observable Behavior |
+|---|---|
+| OSC 7501 | Emits the five `ProgramStatus` states with optional `kind`/`msg`; emits `term_proto.clear` on exit. Synchronizes `hc get`, `hc wait`, and `hc send --wait` / `--if` |
+| OSC 7 / OSC 2 | Reports escaped directory URI and title on startup, committed `cwd` change, and head restore. `herdr-core 0.1.17` top-level `cwd` is the launch directory; the TUI mirrors committed `cwd` so `hc get --json`'s **`foreground.cwd`** reflects it |
+| OSC 8 / OSC 52 (TUI only) | Detects `http://`, `https://`, and `file://`; explicit Markdown links may also target local paths resolved and escaped against committed `cwd`. Targets capped at `2048 B`, intern pool at `1024` entries / `512 KiB`. Bare URLs trim common ASCII/CJK sentence-ending punctuation; explicit targets do not; invalid links keep surrounding style. Wrapped lines share one link ID; hover/click read vaxis cells directly and re-calibrate on redraw, emitting OSC 22 only on cursor shape change |
+| First message & multiline input | First `idle` emits only after the first rendered, input-ready frame so `hc` can deliver an initial prompt. `hc send` paste blocks enter the editor intact and the final Enter submits once |
+| `hc read --lines N` | Alt-Screen allows `hc` to page-stitch and restore the viewport; this is screen reading, not a session log API. For published lineage, use read-only `hanu log <sid>` (§3.1) |
+| Interrupt & exit | While busy, `Esc` / single `Ctrl+C` cancels the turn without exiting; when idle, `Esc` does not exit and double `Ctrl+C` within `1.5 s` on an empty prompt exits. With draft text, first `Ctrl+C` clears the draft |
+| Host environment | Bash inherits launch-time `HC_*` / `REX_*` variables without persisting them in cross-turn `env_delta` |
+
+---
+
+## 6. Module Contracts, Bounded Resources & Negative-Space Audit (Hard Invariants)
+
+> Any PR changing any capacity, budget, or phase below must update this table in the same commit.
+
+### 6.1 Compile-Time Bounded Resource Contracts
+
+| Module | Resource | Compile-Time Constant / Default Upper Bound | Saturation / Overflow Behavior |
+|---|---|---|---|
+| **L0 `feedback`** | Batch-end `cwd` field (incl. leading space) / rejection diagnostic body | `256 B` each | Falls back to `cwd=?` if escaped path overflows; diagnostic falls back to short error code |
+| **L2 `engine`** | Mailbox / Steering | `256` events / `16` messages | Drops previews to reserve room for control and worker-exit events; full Steering rejects with notice |
+| **L2 auto-wake** | Logical requests per human cycle | At most 1 coalesced hint, 3 rapid-exit timestamps | 6th request may close authorized tools, but 6/6 or tripped breaker rejects new auto `watch`; unfollowed batches clear WS prefix and replay on next human turn |
+| **L2 background slots** | Reserved + active + unsettled `<= 4`, no wait queue | Command UTF-8 `<= 4096 B`, timeout `1..86400 s` (default `120`); `<= 16` ops/call, `<= 64`/batch, state/staging `<= 8/64 KiB` | Reserves `128 B` projection space per item; `<= 64 MiB` per archive (`256 MiB` concurrent max); 4 collector payloads = `192 KiB` (`240 KiB` incl. foreground), excluding snapshots, stacks, and historical archives |
+| **L1 `exec/sink`** | Collector payload (not process RSS) | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | Beyond `16 KiB` or `200` lines best-effort archives raw bytes; mailbox UTF-8 preview copies counted separately |
+| **L1 `exec/bash`** | Timeout / candidate `env_delta` | Default `120 s`, max `86400 s` / `64 KiB`, `512` entries | Timeout/cancel sends `SIGTERM(-pgid)`, escalates to `SIGKILL` and reaps; delta overflow **discards the entire candidate snapshot**, keeping the previous one without truncation |
+| **L1 `provider`** | WS soft/hard/idle/ping; retries | Defaults `45m/53m/8m/25s`; `max_attempts <= 64` (default `8`), `max_delay_ms <= 300000` (default `30000`) | Rolls segments at request boundaries only; handshake fallback, backoff, and fail-fast rules in §3.2 |
+| **L1 `store`** | Draft & final closed projection | `8 MiB` | Rejected drafts saved to `.rejected` (oversize drafts keep bounded read prefix); if original baseline + turn cannot fit, head does not advance (§2.2) |
+| **L3 `config`** | Skills index (not scan time limit) | `64` entries / `160` codepoints each | Sorted, deduplicated; `hanu skills` warns on truncation |
+
+### 6.2 Explicit Negative-Space Checklist
+
+| # | Bypass / Boundary Scenario | Closure Policy |
+|---|---|---|
+| 0 | Pending foreground intent or unowned `pending_bg` after crash | `EffectsUnknown` blocks sending, head changes, and reruns; never guesses final state from staging, unpublished lines, PIDs, or logs. First line reports `unknown_effects` / `unknown_bg` and `auto_rerun:false`. After verifying external processes and workspace, `/ack-effects` clears both, advances epoch, leaves `head` untouched, and reverts nothing. Published results never double-settle. |
+| 1 | Child explicitly leaves PGID via `setsid` etc. | V0 allows autonomous background daemons; PGID reaping covers all descendants that did not detach, never killing unrelated host processes. |
+| 2 | `/rewind` does not revert workspace Git/files | Rewinds only `EventTree`, `working/context.jsonl`, `ShellSnapshot`, and WS chain; picker explicitly warns workspace files are untouched. |
+| 3 | WS/SSE mid-stream drop (after partial text/args) | Defaults to `retry_on_midstream_drop = false`: commits `model_turn(status = .incomplete)` without silently duplicating side effects; even if enabled, only rolls back and retries before any tool side effects begin. |
+| 4 | `cook-router` restart / `store: false` cache eviction | L0+L1 hold complete `WorkingSnapshot` and `blobs/`; `previous_response_not_found` opens a fresh segment and replays in full within budget. |
+| 5 | Model corrupts `working/context.jsonl` or orphans a `call_id` | Validated strictly on closed history; failure preserves `.rejected`, rolls back to prior baseline, and returns diagnostics for self-correction. |
+| 6 | Command overwrites/clears `EXIT` trap or uses `exec` to bypass capture | No secondary normal-exit capture; incomplete capture retains prior valid `ShellSnapshot` without polluting `$?` or output. |
+| 7 | Non-exported local shell variables/functions do not persist across turns | Persists only `cwd` and exported env vars (`export`/`PATH`/`.venv`), preventing completion functions from bloating snapshots. |
+| 8 | Attempting to replenish auto-budget via restart, rewind, local controls, or edited history | Counters and latches never move with lineage. Authorization is never reconstructed from history, turn count, or idle state; startup and `--resume` start disarmed. `/cancel`, `/segment`, navigation, exit, and terminal provider errors clear hints and disarm; read-only controls (`/bg`, `/theme`, `/retry`, `/ack-effects`) never replenish budget. |
+
+---
+
+## 7. Zig `0.17.x` Source Layout & Accepted Milestones
+
+### 7.1 Directory Tree (brace notation groups sibling files; tests and forbidden-import fixtures omitted)
+
+```text
+build.zig                    # Module DAG assembly, optional TUI, unit tests & negative compile guards
+build.zig.zon                # Pinned lazy libvaxis dependency
+src/
+├── model/{types,context,prompt,feedback,task}.zig                           # L0: values, lineage, projection, feedback, tasks
+├── store/{files,session,handoff}.zig                                        # L1: persistence & handoff
+├── provider/{probe,codec,segment,transport,wire_ws,wire_sse,catalog}.zig    # L1: Responses & catalog observation
+├── exec/{bash,sink,snapshot}.zig                                            # L1: execution & snapshots
+├── runtime/{engine,queue,background}.zig                                    # L2: control plane, mailbox & background slots
+├── app/{main,cli}.zig                                                       # L3: CLI & wiring
+├── config/{config,skills,models,advisor,cache,files}.zig                    # L3: config, model catalog & Skills
+├── term_proto/root.zig                                                      # L3: OSC encoding
+├── headless/root.zig                                                        # L3: plain text / JSONL frontend
+└── tui/{app,command,input,render_text,view,overlays,selection,find,pager,markdown,media,theme}.zig # L3: interactive frontend
+```
+
+### 7.2 Accepted Milestones (M0 → M3)
+
+| Milestone | Implementation & Verification Boundary |
+|---|---|
+| M0 | Lock module DAG, dependencies, and config precedence; compile real `libvaxis` and `probe`. Missing credentials return `SKIP`, never auth success |
+| M1a | Event tree, single-writer transactions, Bash snapshots, and bounded output capture; verified across restarts and byte-exact archives |
+| M1b | Shared WS/SSE codec/budget, headless frontend driving the same runtime; verified by peer-observed wire frames and real Bash spawn counts under fencing |
+| M2 | Alt-Screen editor, cards, scrolling, and status protocol; verified in private PTY / `hc` server for first prompt, paste, paging, Steering, and interrupts |
+| M3 | Branches & head reconciliation, `/context`, Pager, and crash recovery; verified for in-flight cancel & replay, TTL segmentation, handshake fallback, and persisted host telemetry |
+
+---
+
+## 8. Appendix: Future Directions (M4, Not Yet Implemented)
+
+V0–V1 **strictly prohibit speculative empty interfaces or unused config keys**; M4 extensions grow naturally from existing boundaries:
+- **MCP (`hanu_mcp` in L1)**: Host-managed persistent connection pool (stdio / Streamable HTTP) + session UDS `$HANU_CONTROL_SOCK`; invoked by default via `bash` using `hanu mcp list/schema/call` (**zero `tools[]` token tax**, UDS close emits `notifications/cancelled`, large outputs flow through `exec/sink.zig`); only user-pinned `pin_native` tools surface directly via L0's existing `Call.name`.
+- **Plugins / Hooks / RPC (`hanu_ext` in L3)**: Never embed a JS/Lua/WASM VM. Capability plugins = Skill + CLI or MCP; Hooks separate default async read-only `Observer` (bounded concurrency `4`, timeout `10 s`, non-blocking) from explicit opt-in hard-timeout (`3 s`) synchronous `pre_turn_inject` (persisted into `EventTree` for deterministic Rewind) and `pre_exec_gate`; external orchestration/ACP reuses L2's existing `Command / DomainEvent` protocol.
+
+---
+
+## 9. Fixed Deployment Defaults (M0–M3)
+
+1. **Gateway**: Defaults to `http://127.0.0.1:8317/v1` targeting `/v1/responses`, reading the Bearer token from `HANU_API_KEY`; regular sessions default to `transport=auto`, `store=false`. Verify WS/SSE support and credentials against any deployment with `hanu probe`; exits `77` without networking when credentials are missing.
+2. **Session location**: Stored under the XDG user data directory rather than inside the project, isolated by the SHA-256 of the canonical absolute launch path (§3.1). `.hanu/config.json` is project config, not a session store.
+3. **Segmentation windows**: Soft TTL `2700 s`, idle TTL `480 s`, tool hard guardrail `min(soft + 480, 3300) s`. These are client-side boundary policies and do not guarantee upstream socket longevity; premature disconnects follow §3.2.
