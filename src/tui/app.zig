@@ -35,6 +35,7 @@ openers: Io.Group = .init,
 opening: u8 = 0, // protected by view.mutex, like the corresponding feedback
 pointer: ?input.Mouse = null,
 finished: std.atomic.Value(bool) = .init(false),
+turn_ended: std.atomic.Value(bool) = .init(false), // the worker is only cleaning up before join
 quitting: bool = false,
 repaint: bool = true,
 overlay: ?Overlay = null,
@@ -65,7 +66,12 @@ fn resized(ptr: *anyopaque) void {
 }
 
 fn observer(s: *App) rt.Observer {
-    return .{ .ptr = s, .receive = observe, .notifyIdle = resized, .tasks = observeTasks, .steering = observeSteering, .recall = transfer };
+    return .{ .ptr = s, .receive = observe, .notifyIdle = resized, .tasks = observeTasks, .steering = observeSteering, .recall = transfer, .ended = observeEnded };
+}
+
+fn observeEnded(ptr: *anyopaque) void {
+    const s: *App = @ptrCast(@alignCast(ptr));
+    s.turn_ended.store(true, .release);
 }
 
 fn observeTasks(ptr: *anyopaque, tasks: rt.TaskViews) void {
@@ -208,11 +214,13 @@ fn startHuman(s: *App, msg: ?[]const u8) !void {
     const owned = if (msg) |b| try s.a.dupe(u8, b) else null;
     errdefer if (owned) |b| s.a.free(b);
     s.finished.store(false, .release);
+    s.turn_ended.store(false, .release);
     s.worker = try s.io.concurrent(turn, .{ s, .human, owned });
 }
 
 fn startBackground(s: *App) !void {
     s.finished.store(false, .release);
+    s.turn_ended.store(false, .release);
     s.worker = try s.io.concurrent(turn, .{ s, .background, null });
 }
 
@@ -695,7 +703,7 @@ pub fn event(s: *App, e: input.Event) !void {
                 return; // never forward modal keys (including Esc) to the editor/runtime
             }
             const now = Io.Clock.awake.now(s.io).toMilliseconds();
-            const action = try s.editor.press(s.a, k.k, k.pasted, s.worker != null, now);
+            const action = try s.editor.press(s.a, k.k, k.pasted, s.worker != null and !s.turn_ended.load(.acquire), now);
             switch (action) {
                 .none => {},
                 .submit => try s.submit(s.editor.bytes.items),
@@ -1782,6 +1790,57 @@ test "Ctrl-C resynchronizes partial and overlong SGR reports outside paste" {
             try t.expectEqual(quit, s.quitting);
         }
     }
+}
+
+test "double Ctrl-C exits once the turn ends while the worker is still joining" {
+    const t = std.testing;
+    for ([_]bool{ true, false }) |turn_ended| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const env = std.process.Environ.Map.init(t.allocator);
+        var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+        defer r.deinit();
+        var s = testApp(&r);
+        defer s.view.deinit();
+        defer s.stop();
+        r.observer = s.observer();
+        s.worker = .{ .any_future = null, .result = {} }; // not yet joined
+        try observe(&s, .{ .status = .{ .done = .{} } });
+        if (turn_ended) r.observer.ended.?(r.observer.ptr.?);
+        try s.decoder.feed(&s, "\x03\x03");
+        try t.expectEqual(turn_ended, s.quitting);
+    }
+}
+
+test "a settlement pause keeps Esc and Ctrl-C on cancel until the turn ends" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    r.observer = s.observer();
+    s.worker = .{ .any_future = null, .result = {} };
+    // A human turn can drain a paused settlement before reporting working.
+    try observe(&s, .{ .status = .{ .blocked = .{ .kind = .question, .msg = "paused" } } });
+    for ([_][]const u8{ "\x1b", "draft\x03" }) |keys| {
+        try s.decoder.feed(&s, keys);
+        try s.decoder.expire(&s);
+        const ev = r.queue.popCommand(t.io) orelse return error.TestUnexpectedResult;
+        defer ev.release(t.allocator);
+        try t.expect(ev.data.command == .cancel and r.queue.popCommand(t.io) == null);
+    }
+    try t.expect(!s.quitting and s.editor.armed == null);
+    try t.expectEqualStrings("draft", s.editor.bytes.items);
+    try observe(&s, .{ .status = .{ .working = .{} } });
+    r.observer.ended.?(r.observer.ptr.?);
+    try s.decoder.feed(&s, "\x03");
+    try t.expect(!s.quitting and s.editor.bytes.items.len == 0);
+    try s.decoder.feed(&s, "\x03\x03");
+    try t.expect(s.quitting);
 }
 
 test "ordered starts repair missing or out-of-order ready calls, anchors and open log selection" {

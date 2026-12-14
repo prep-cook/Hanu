@@ -175,6 +175,8 @@ pub const Observer = struct {
     /// Interactive projection only. Never part of the Report/JSONL stream.
     tasks: ?*const fn (*anyopaque, TaskViews) void = null,
     steering: ?*const fn (*anyopaque, SteeringView, bool) void = null,
+    /// The turn starts no further request or tool; called before its final task refresh.
+    ended: ?*const fn (*anyopaque) void = null,
     /// Borrowed original text; true acknowledges a completed, infallible copy.
     recall: ?*const fn (*anyopaque, u64, ?[]const u8) bool = null,
     notifyIdle: ?*const fn (*anyopaque) void = null,
@@ -800,6 +802,8 @@ pub fn canAutoWake(r: *const Runtime) bool {
 }
 
 fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
+    var ended = false;
+    defer if (!ended) r.endTurn(); // returns before a batch exists
     if (!r.session.usable) return error.ReopenRequired;
     if (r.session.unknown() or r.session.meta.intents.len != 0) return error.EffectsUnknown;
     const first_node = r.session.tree().nodes.len;
@@ -869,6 +873,11 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
             r.planning = null;
             r.refreshTasks();
         }
+        var next = false; // only falling off this body continues the turn
+        defer if (!next) {
+            ended = true;
+            r.endTurn();
+        };
         var nodes: std.ArrayList(m.NodeKind) = .empty;
         var msgs: std.ArrayList([]const u8) = .empty;
         if (original) |v| {
@@ -1003,6 +1012,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                 },
             }
         }
+        next = true;
     }
 }
 
@@ -1104,6 +1114,10 @@ pub fn taskViews(r: *Runtime) TaskViews {
         out[p.slot] = bg.TaskView.init(p.id, p.timeout_s);
     }
     return out;
+}
+
+fn endTurn(r: *Runtime) void {
+    if (r.observer.ended) |f| f(r.observer.ptr.?);
 }
 
 fn refreshTasks(r: *Runtime) void {
@@ -2056,6 +2070,66 @@ test "clear posted during tool commit reaches the owner before a second SSE requ
     // TestPeer always closes the response: another request needs a second connection.
     var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN }};
     try t.expectEqual(0, try std.posix.poll(&fds, 0));
+}
+
+test "a tool continuation does not end the turn; done ends it before the final task refresh" {
+    const t = std.testing;
+    const item =
+        \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"true\"}"}
+    ;
+    const Trace = struct {
+        log: [64]u8 = undefined,
+        n: usize = 0,
+
+        fn push(self: *@This(), c: u8) void {
+            self.log[self.n] = c;
+            self.n += 1;
+        }
+        fn observe(ptr: *anyopaque, event: Report) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (event == .connecting) self.push('c');
+            if (event == .status and event.status == .done) self.push('d');
+        }
+        fn tasks(ptr: *anyopaque, _: TaskViews) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.push('t');
+        }
+        fn ended(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.push('e');
+        }
+        fn serve(listener: *Io.net.Server, a: A) !void {
+            _ = try TestPeer.receive(listener, a, item);
+            _ = try TestPeer.receive(listener, a, "");
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var trace: Trace = .{};
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .model = "test",
+        .session_id = "local",
+        .link = .{ .url = url, .mode = .sse, .key = "fixture", .policy = .{ .max_attempts = 1 } },
+    }, false, .{ .ptr = &trace, .receive = Trace.observe, .tasks = Trace.tasks, .ended = Trace.ended });
+    defer r.deinit();
+    var peer = try t.io.concurrent(Trace.serve, .{ &listener, a });
+    defer _ = peer.cancel(t.io) catch {};
+    try r.run(.human, "go");
+    try peer.await(t.io);
+    const seen = trace.log[0..trace.n];
+    try t.expectEqual(2, std.mem.count(u8, seen, "c"));
+    try t.expectEqual(1, std.mem.count(u8, seen, "e"));
+    try t.expect(std.mem.lastIndexOfScalar(u8, seen, 'c').? < std.mem.indexOfScalar(u8, seen, 'd').?);
+    try t.expect(std.mem.endsWith(u8, seen, "det"));
 }
 
 pub fn testWatches(r: *Runtime, commands: []const []const u8) !void {
