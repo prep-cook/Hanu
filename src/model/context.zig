@@ -1,11 +1,30 @@
 //! One closed-history grammar, shared by editing, publication and replay.
+
 const std = @import("std");
 const m = @import("types.zig");
 const A = std.mem.Allocator;
+
 pub const max_bytes = 8 * 1024 * 1024;
 pub const ResolvedBlob = struct { hash: m.BlobHash, bytes: []const u8 };
-pub const WorkingSnapshot = struct { bytes: []const u8, shell: m.ShellSnapshot, closed: bool, allowed: []const m.BlobHash, background: []const m.BackgroundResult = &.{}, budget: m.Budget, last_edit_turn: ?u64 };
-pub const FileStats = struct { bytes: usize = 0, limit: usize = max_bytes, rows: usize = 0, notes: usize = 0, users: usize = 0 };
+
+pub const WorkingSnapshot = struct {
+    bytes: []const u8,
+    shell: m.ShellSnapshot,
+    closed: bool,
+    allowed: []const m.BlobHash,
+    background: []const m.BackgroundResult = &.{},
+    budget: m.Budget,
+    last_edit_turn: ?u64,
+};
+
+pub const FileStats = struct {
+    bytes: usize = 0,
+    limit: usize = max_bytes,
+    rows: usize = 0,
+    notes: usize = 0,
+    users: usize = 0,
+};
+
 pub const Row = struct {
     kind: enum { user, assistant, tool_output, note, background_result },
     id: ?[]const u8 = null,
@@ -17,23 +36,27 @@ pub const Row = struct {
     call_id: ?[]const u8 = null,
     output: ?[]const u8 = null,
     meter: ?[]const u8 = null,
+
     pub fn backgroundId(row: Row) ![]const u8 {
         const id = row.id orelse return error.InvalidBackground;
         if (row.kind != .background_result or row.text != null or row.tokens_est != null or row.tool_calls != null or row.opaque_ref != null or row.opaque_refs != null or row.call_id != null or row.output != null or row.meter != null) return error.InvalidBackground;
         _ = try m.task.Id.parse(id);
         return id;
     }
+
     pub fn checkSpelling(row: Row, raw: []const u8) !void {
         if (row.kind != .background_result) return;
         var buf: [126]u8 = undefined;
         const canonical = try std.fmt.bufPrint(&buf, "{{\"kind\":\"background_result\",\"id\":\"{s}\"}}", .{try row.backgroundId()});
         if (!std.mem.eql(u8, canonical, raw)) return error.InvalidBackground;
     }
+
     // Canonicalize typed groups, preserving every field and array order, not JSON spelling.
     fn callGroupKey(row: *const Row, a: A) !?[]const u8 {
         const calls = row.tool_calls orelse return null;
         return if (calls.len == 0) null else try std.json.Stringify.valueAlloc(a, calls, .{});
     }
+
     pub fn refs(row: *const Row) []const []const u8 {
         return if (row.opaque_ref) |*ref| @as(*const [1][]const u8, ref) else row.opaque_refs orelse &.{};
     }
@@ -45,6 +68,7 @@ pub const Position = union(enum) {
     projection,
     line: struct { n: usize, parse: ?anyerror, assistant: ?usize, user: ?usize },
 };
+
 pub const Rejection = struct { err: anyerror, at: Position };
 
 const Rows = struct {
@@ -146,10 +170,12 @@ fn authorize(ref: []const u8, allowed: []const m.BlobHash) !void {
 pub fn validateWorkingContext(gpa: A, bytes: []const u8, allowed: []const m.BlobHash) !void {
     _ = try validateForTurn(gpa, bytes, allowed, &.{}, null);
 }
+
 /// An edited past must not introduce a call ID that is already in the in-flight batch.
 pub fn validateForTurn(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, reserved: []const []const u8, pos: ?*Position) !FileStats {
     return validateEdit(gpa, bytes, allowed, reserved, pos, &.{}, null);
 }
+
 /// Results surviving an edit form an ordered subsequence of its immediate parent.
 pub fn validateEdit(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, reserved: []const []const u8, pos: ?*Position, background: []const m.BackgroundResult, retained: ?*std.ArrayList(m.BackgroundResult)) !FileStats {
     var cursor: usize = 0;
@@ -201,6 +227,7 @@ pub fn validateEdit(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, rese
     if (pending.len != 0 or user != null) return error.OpenTurn;
     return rows.stats;
 }
+
 fn appendRow(a: A, out: *std.ArrayList(u8), row: Row) !void {
     const line = try std.json.Stringify.valueAlloc(a, row, .{ .emit_null_optional_fields = false });
     defer a.free(line);
@@ -210,6 +237,7 @@ fn appendRow(a: A, out: *std.ArrayList(u8), row: Row) !void {
     try out.appendSlice(a, line);
     try out.append(a, '\n');
 }
+
 fn lookup(resolved: []const ResolvedBlob, h: m.BlobHash) ![]const u8 {
     for (resolved) |b| if (b.hash.eql(h)) {
         if (!m.BlobHash.of(b.bytes).eql(h)) return error.BlobMismatch;
@@ -217,19 +245,23 @@ fn lookup(resolved: []const ResolvedBlob, h: m.BlobHash) ![]const u8 {
     };
     return error.MissingBlob;
 }
+
 pub fn afterTool(shell: m.ShellSnapshot, tool: m.ToolExec) !m.ShellSnapshot {
     if (tool.next_shell != null and (tool.cancelled or tool.timed_out or tool.exit_code == null)) return error.InvalidShellCommit;
     return tool.next_shell orelse shell;
 }
+
 pub fn materialize(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const ResolvedBlob) !WorkingSnapshot {
     return project(a, tree, head, resolved, false);
 }
+
 /// A journal reader checks every edit against its immediate parent on ingest.
 /// Only the last verified blob is needed to recover the surviving subsequence;
 /// raw trees (materialize above) must supply every relevant intermediate edit.
 pub fn materializeJournal(a: A, tree: m.EventTree, head: m.NodeId, baseline: ResolvedBlob) !WorkingSnapshot {
     return project(a, tree, head, &.{baseline}, true);
 }
+
 fn project(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const ResolvedBlob, checked_edits: bool) !WorkingSnapshot {
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
@@ -298,7 +330,13 @@ fn project(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const ResolvedBl
                     for (turn.opaque_blobs, refs) |hash, *ref| {
                         ref.* = try tmp.dupe(u8, &hash.hex());
                     }
-                    try appendRow(a, &out, .{ .kind = .assistant, .text = turn.assistant_text, .tool_calls = if (turn.tool_calls.len == 0) null else turn.tool_calls, .opaque_ref = if (refs.len == 1) refs[0] else null, .opaque_refs = if (refs.len > 1) refs else null });
+                    try appendRow(a, &out, .{
+                        .kind = .assistant,
+                        .text = turn.assistant_text,
+                        .tool_calls = if (turn.tool_calls.len == 0) null else turn.tool_calls,
+                        .opaque_ref = if (refs.len == 1) refs[0] else null,
+                        .opaque_refs = if (refs.len > 1) refs else null,
+                    });
                 }
                 pending = turn.tool_calls;
                 closed = pending.len == 0;
@@ -333,5 +371,13 @@ fn project(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const ResolvedBl
     errdefer a.free(bg);
     const refs = try a.dupe(m.BlobHash, allowed.items);
     errdefer a.free(refs);
-    return .{ .bytes = try out.toOwnedSlice(a), .shell = shell, .closed = closed, .allowed = refs, .background = bg, .budget = budget.projected(file, last_edit), .last_edit_turn = last_edit };
+    return .{
+        .bytes = try out.toOwnedSlice(a),
+        .shell = shell,
+        .closed = closed,
+        .allowed = refs,
+        .background = bg,
+        .budget = budget.projected(file, last_edit),
+        .last_edit_turn = last_edit,
+    };
 }

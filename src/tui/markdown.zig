@@ -1,6 +1,7 @@
 //! Width-dependent display list for a sanitized Markdown document. A row borrows
 //! text until the next edit. Inline parsing, wrapping and table measurement share
 //! the same spans; no terminal escape sequences or padding bytes are synthesized.
+
 const std = @import("std");
 const v = @import("vaxis");
 const Doc = @import("render_text.zig");
@@ -12,6 +13,7 @@ const Layout = @This();
 
 // The display list outlives a theme change. Cache roles, not resolved RGB values.
 const Role = std.meta.FieldEnum(t.Palette);
+
 const Style = struct {
     fg: Role = .text,
     bg: ?Role = null,
@@ -23,10 +25,17 @@ const Style = struct {
             inline else => |key| @field(pal, @tagName(key)),
         };
     }
+
     fn resolve(st: Style, pal: *const t.Palette) v.Style {
-        return .{ .fg = color(pal, st.fg), .bg = if (st.bg) |r| color(pal, r) else .default, .bold = st.bold, .italic = st.italic };
+        return .{
+            .fg = color(pal, st.fg),
+            .bg = if (st.bg) |r| color(pal, r) else .default,
+            .bold = st.bold,
+            .italic = st.italic,
+        };
     }
 };
+
 const border_style: Style = .{ .fg = .border };
 
 pub const Part = struct {
@@ -51,6 +60,7 @@ pub const Part = struct {
         _ = pal.writeLinked(w, y, p.x, p.text, style, link);
     }
 };
+
 a: A,
 doc: *Doc,
 width: u16,
@@ -58,16 +68,20 @@ width: u16,
 fn begin(l: *Layout, start: usize, end: usize) !void {
     try l.doc.rows.append(l.a, .{ .start = start, .end = end, .first = @intCast(l.doc.parts.items.len) });
 }
+
 fn add(l: *Layout, part: Part) !void {
     try l.doc.parts.append(l.a, part);
     l.doc.rows.items[l.doc.rows.items.len - 1].count += 1;
 }
+
 fn put(l: *Layout, x: u16, text: []const u8, style: Style) !void {
     if (text.len != 0) try l.add(.{ .x = x, .text = text, .style = style });
 }
+
 fn fill(l: *Layout, x: u16, n: u16, glyph: []const u8, style: Style) !void {
     if (n > 0) try l.add(.{ .x = x, .text = glyph, .style = style, .repeat = n });
 }
+
 fn picture(l: *Layout, start: usize, end: usize, alt: []const u8, path: []const u8) !void {
     const card = try l.doc.media_cache.get(l.a, alt, path);
     try card.layout(l.a, l.width);
@@ -87,17 +101,20 @@ const Span = struct {
     fn part(span: Span, x: u16, text: []const u8) Part {
         return .{ .x = x, .text = text, .style = span.style, .link = span.link, .kind = .content };
     }
+
     fn suffix(span: Span, at: usize) Span {
         var tail = span;
         tail.text = span.text[at..];
         return tail;
     }
 };
+
 const Inline = struct {
     rest: []const u8,
     base: Style,
     literal: bool = false,
     prose: ?Span = null,
+
     fn match(it: *Inline, s: []const u8) ?struct { Span, usize } {
         var style = it.base;
         if (s[0] == '\\' and s.len > 1 and s[1] == '|') return .{ .{ .text = s[1..2], .style = style }, 2 };
@@ -125,11 +142,17 @@ const Inline = struct {
                 if (ch == '(') depth += 1;
                 if (ch == ')') depth -= 1;
                 if (depth != 0) continue;
-                return .{ .{ .text = label, .style = style, .image = if (image) target[0..i] else null, .link = if (image) null else target[0..i] }, s.len - target.len + i + 1 };
+                return .{ .{
+                    .text = label,
+                    .style = style,
+                    .image = if (image) target[0..i] else null,
+                    .link = if (image) null else target[0..i],
+                }, s.len - target.len + i + 1 };
             }
         }
         return null;
     }
+
     fn markup(it: *Inline) ?Span {
         const s = it.rest;
         if (s.len == 0) return null;
@@ -147,6 +170,7 @@ const Inline = struct {
         it.rest = "";
         return .{ .text = s, .style = it.base };
     }
+
     fn next(it: *Inline) ?Span {
         var span = it.prose orelse it.markup() orelse return null;
         it.prose = null;
@@ -172,13 +196,16 @@ const Inline = struct {
 const Flow = struct {
     tokens: Inline,
     pending: ?Span = null,
+
     fn rest(f: *const Flow) []const u8 {
         if (f.pending orelse f.tokens.prose) |span| return span.text;
         return f.tokens.rest;
     }
+
     // A word may cross inline style boundaries. Save both the source cursor
     // and the display-list cut so a soft break can put all of it on the next row.
     const Break = struct { used: u16, count: u32, prefix: Part, next: Flow };
+
     // Retain exactly the omitted spans. Markdown markers (including link
     // targets) between two runs of spaces must not reach the clipboard.
     fn skipSpaces(f: *Flow, l: *Layout, x: u16) !void {
@@ -195,6 +222,7 @@ const Flow = struct {
             }
         }
     }
+
     fn take(f: *Flow, l: *Layout, start: u16, width: u16) !u16 {
         const row = &l.doc.rows.items[l.doc.rows.items.len - 1];
         var gap: ?Break = null;
@@ -254,6 +282,7 @@ const Line = struct {
     rail: bool = false,
     code: bool = false,
 };
+
 fn wrap(l: *Layout, start: usize, end: usize, text: []const u8, line: Line) !void {
     const hang = @min(l.width - 1, line.hang);
     var flow: Flow = .{ .tokens = .{ .rest = text, .base = line.style, .literal = line.code } };
@@ -270,6 +299,7 @@ fn wrap(l: *Layout, start: usize, end: usize, text: []const u8, line: Line) !voi
         l.doc.rows.items[l.doc.rows.items.len - 1].end = off;
     }
 }
+
 fn paragraph(l: *Layout, start: usize, end: usize, s: []const u8, line: Line) !void {
     var text = s;
     var off = start;
@@ -293,6 +323,7 @@ fn paragraph(l: *Layout, start: usize, end: usize, s: []const u8, line: Line) !v
     }
     try l.wrap(off, end, text, line);
 }
+
 fn codeLine(line: []const u8, diff: bool) Line {
     var st: Style = .{ .fg = .text, .bg = .tool_bg };
     if (diff and line.len != 0) {
@@ -309,6 +340,7 @@ fn codeLine(line: []const u8, diff: bool) Line {
     }
     return .{ .code = true, .marker = "│", .rail = true, .hang = 2, .accent = .border, .style = st };
 }
+
 fn ordinary(l: *Layout, start: usize, end: usize, s: []const u8) !void {
     const trim = mem.trim(u8, s, " ");
     if (mem.eql(u8, trim, "---") or mem.eql(u8, trim, "***") or mem.eql(u8, trim, "___")) {
@@ -321,12 +353,28 @@ fn ordinary(l: *Layout, start: usize, end: usize, s: []const u8) !void {
         if (mem.cutPrefix(u8, left, prefix)) |text| return l.paragraph(start, end, text, .{ .style = .{ .fg = fg, .bold = true } });
     }
     if (left.len >= 2 and left[1] == ' ') {
-        if (left[0] == '-' or left[0] == '*') return l.paragraph(start, end, left[2..], .{ .marker = "•", .indent = indent, .hang = indent +| 2 });
-        if (left[0] == '>') return l.paragraph(start, end, left[2..], .{ .marker = "▎", .accent = .accent, .indent = indent, .hang = indent +| 2, .rail = true, .style = .{ .fg = .subtle, .italic = true } });
+        if (left[0] == '-' or left[0] == '*') return l.paragraph(start, end, left[2..], .{
+            .marker = "•",
+            .indent = indent,
+            .hang = indent +| 2,
+        });
+        if (left[0] == '>') return l.paragraph(start, end, left[2..], .{
+            .marker = "▎",
+            .accent = .accent,
+            .indent = indent,
+            .hang = indent +| 2,
+            .rail = true,
+            .style = .{ .fg = .subtle, .italic = true },
+        });
     }
     var n: usize = 0;
     while (n < left.len and std.ascii.isDigit(left[n])) n += 1;
-    if (n > 0 and n <= 9 and mem.startsWith(u8, left[n..], ". ")) return l.paragraph(start, end, left[n + 2 ..], .{ .marker = left[0 .. n + 1], .accent = .subtle, .indent = indent, .hang = indent +| @as(u16, @intCast(n + 2)) });
+    if (n > 0 and n <= 9 and mem.startsWith(u8, left[n..], ". ")) return l.paragraph(start, end, left[n + 2 ..], .{
+        .marker = left[0 .. n + 1],
+        .accent = .subtle,
+        .indent = indent,
+        .hang = indent +| @as(u16, @intCast(n + 2)),
+    });
     try l.paragraph(start, end, s, .{});
 }
 
@@ -342,8 +390,13 @@ const Fence = struct {
         var count: usize = 1;
         while (count < trim.len and trim[count] == trim[0]) count += 1;
         if (count < 3 or (trim[0] == '`' and mem.findScalar(u8, trim[count..], '`') != null)) return null;
-        return .{ .mark = trim[0], .count = count, .lang = mem.sliceTo(mem.trimStart(u8, trim[count..], " "), ' ') };
+        return .{
+            .mark = trim[0],
+            .count = count,
+            .lang = mem.sliceTo(mem.trimStart(u8, trim[count..], " "), ' '),
+        };
     }
+
     fn closes(open: Fence, line: []const u8) bool {
         const end = parse(line) orelse return false;
         return end.mark == open.mark and end.count >= open.count and end.lang.len == 0;
@@ -370,6 +423,7 @@ pub fn lastCode(text: []const u8) ?[]const u8 {
     }
     return body;
 }
+
 fn fence(l: *Layout, start: usize, end: usize, lang: ?[]const u8) !void {
     try l.begin(start, end);
     try l.put(0, if (lang != null) "╭" else "╰", border_style);
@@ -422,18 +476,22 @@ pub fn layout(d: *Doc, a: A, width: u16) !void {
 }
 
 const max_columns = 48; // bound stack storage per table, independent of terminal width
+
 const Column = struct {
     alignment: enum { left, center, right } = .left,
     natural: u16 = 2,
     width: u16 = 0,
 };
+
 const Pipes = struct {
     rest: ?[]const u8,
+
     fn init(line: []const u8) Pipes {
         const trimmed = mem.trim(u8, line, " ");
         const body = mem.cutPrefix(u8, trimmed, "|") orelse return .{ .rest = null };
         return .{ .rest = mem.cutSuffix(u8, body, "|") orelse body };
     }
+
     fn next(p: *Pipes) ?[]const u8 {
         const s = p.rest orelse return null;
         var i: usize = 0;
@@ -449,6 +507,7 @@ const Pipes = struct {
         return mem.trim(u8, s, " ");
     }
 };
+
 fn measure(cols: []Column, line: []const u8) void {
     var p = Pipes.init(line);
     for (cols) |*c| {
@@ -458,6 +517,7 @@ fn measure(cols: []Column, line: []const u8) void {
         c.natural = @max(c.natural, n);
     }
 }
+
 fn border(l: *Layout, off: usize, cols: []Column, pad: u16, symbols: [3][]const u8) !void {
     try l.begin(off, off);
     try l.put(0, symbols[0], border_style);
@@ -470,6 +530,7 @@ fn border(l: *Layout, off: usize, cols: []Column, pad: u16, symbols: [3][]const 
         x += 1;
     }
 }
+
 fn tableRow(l: *Layout, off: usize, line: []const u8, cols: []Column, pad: u16, header: bool) !void {
     var cells: [max_columns]Flow = undefined;
     var p = Pipes.init(line);
@@ -500,6 +561,7 @@ fn tableRow(l: *Layout, off: usize, line: []const u8, cols: []Column, pad: u16, 
         }
     }
 }
+
 fn table(l: *Layout, start: usize, header: []const u8, pos: *usize) !bool {
     if (header[header.len - 1] != '|') return false;
     const s = l.doc.text.items;

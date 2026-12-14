@@ -1,19 +1,23 @@
 //! One-shot catalog GETs. No Responses session, transport fallbacks, cache, or environment.
+
 const std = @import("std");
 const transport = @import("transport.zig");
 const segment = @import("segment.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
+
 const Text = []const u8;
 const V = std.json.Value;
 const eq = std.mem.eql;
 pub const aa_url = "https://artificialanalysis.ai/api/v2/language/models/free";
+
 pub const Model = struct {
     id: Text,
     object: ?Text = null,
     created: ?u64 = null,
     owned_by: ?Text = null,
 };
+
 pub const Variant = struct {
     slug: Text,
     name: Text,
@@ -32,8 +36,10 @@ pub const Variant = struct {
     ttft_s: ?f64 = null,
     first_answer_s: ?f64 = null,
 };
+
 pub const Dataset = struct { pages: u8, variants: []const Variant };
 pub const Failure = struct { status: u16 = 0, retry_at: ?i64 = null };
+
 const Request = struct {
     url: Text,
     limit: usize,
@@ -62,7 +68,12 @@ fn get(a: A, io: Io, req: Request, failure: *Failure) !Text {
             try headers.append(a, .{ .name = "Authorization", .value = try a.print("Bearer {s}", .{key}) });
         },
     }
-    var r = try client.request(.GET, try std.Uri.parse(req.url), .{ .keep_alive = false, .redirect_behavior = .unhandled, .headers = .{ .accept_encoding = .{ .override = "identity" } }, .extra_headers = headers.items });
+    var r = try client.request(.GET, try std.Uri.parse(req.url), .{
+        .keep_alive = false,
+        .redirect_behavior = .unhandled,
+        .headers = .{ .accept_encoding = .{ .override = "identity" } },
+        .extra_headers = headers.items,
+    });
     defer r.deinit();
     try r.sendBodiless();
     var resp = try r.receiveHead(&.{});
@@ -113,6 +124,7 @@ fn field(v: V, k: Text) V {
     if (v != .object) return .null;
     return v.object.get(k) orelse .null;
 }
+
 fn number(v: V) !?f64 {
     const x: f64 = switch (v) {
         .null => return null,
@@ -123,12 +135,14 @@ fn number(v: V) !?f64 {
     if (x < 0 or !std.math.isFinite(x)) return error.InvalidNumber;
     return x;
 }
+
 pub fn clean(value: Text, max: usize) bool {
     if (value.len > max) return false;
     var it = (std.unicode.Utf8View.init(value) catch return false).iterator();
     while (it.nextCodepoint()) |cp| if (cp < 32 or (cp >= 127 and cp <= 159) or cp == 0x2028 or cp == 0x2029) return false;
     return true;
 }
+
 pub fn validId(id: Text) bool {
     if (id.len == 0 or id.len > 256 or eq(u8, id, ".") or eq(u8, id, "..")) return false;
     var it = (std.unicode.Utf8View.init(id) catch return false).iterator();
@@ -138,11 +152,13 @@ pub fn validId(id: Text) bool {
     };
     return true;
 }
+
 fn text(a: A, v: V, key: Text, max: usize) !?Text {
     if (v == .null) return null;
     if (v != .string or !clean(v.string, max) or std.mem.find(u8, v.string, key) != null) return error.InvalidField;
     return try a.dupe(u8, v.string);
 }
+
 fn model(a: A, v: V, key: Text) !Model {
     const id = try text(a, field(v, "id"), key, 256) orelse return error.MissingId;
     if (!validId(id)) return error.InvalidId;
@@ -159,7 +175,11 @@ pub fn gateway(a: A, io: Io, base: Text, id: ?Text, key: Text, headers: []const 
     defer ar.deinit();
     const tmp = ar.allocator();
     const url = if (id) |name| try tmp.print("{s}/models/{f}", .{ base, std.fmt.alt(std.Uri.Component{ .raw = name }, .formatEscaped) }) else try tmp.print("{s}/models", .{base});
-    const bytes = try bounded(tmp, io, .{ .url = url, .limit = 2 * 1024 * 1024, .credential = .{ .bearer = .{ .key = key, .headers = headers } } }, failure, 5000);
+    const bytes = try bounded(tmp, io, .{
+        .url = url,
+        .limit = 2 * 1024 * 1024,
+        .credential = .{ .bearer = .{ .key = key, .headers = headers } },
+    }, failure, 5000);
     const root = try parseObject(tmp, bytes);
     if (id) |name| {
         const rows = try a.alloc(Model, 1);
@@ -183,6 +203,7 @@ fn object(v: V, name: Text) !V {
     const child = field(v, name);
     return if (child == .null or child == .object) child else error.InvalidField;
 }
+
 fn variant(a: A, v: V, key: Text) !Variant {
     const eval = try object(v, "evaluations");
     const pricing = try object(v, "pricing");
@@ -215,6 +236,7 @@ fn count(v: V, max: u16) !u16 {
     if (v != .integer or v.integer <= 0 or v.integer > max) return error.InvalidPagination;
     return @intCast(v.integer);
 }
+
 /// No data escapes to the caller until all pages have been checked.
 pub fn artificialAnalysis(a: A, io: Io, url: Text, key: Text, failure: *Failure) !Dataset {
     const deadline = Io.Clock.awake.now(io).toMilliseconds() + 24000;
@@ -231,7 +253,11 @@ pub fn artificialAnalysis(a: A, io: Io, url: Text, key: Text, failure: *Failure)
         const tmp = ar.allocator();
         const target = try tmp.print("{s}?page={d}", .{ url, page });
         if (remaining == 0) return error.ResponseTooLarge;
-        const bytes = try bounded(tmp, io, .{ .url = target, .limit = @min(remaining, 4 * 1024 * 1024), .credential = .{ .aa = key } }, failure, @min(8000, deadline - Io.Clock.awake.now(io).toMilliseconds()));
+        const bytes = try bounded(tmp, io, .{
+            .url = target,
+            .limit = @min(remaining, 4 * 1024 * 1024),
+            .credential = .{ .aa = key },
+        }, failure, @min(8000, deadline - Io.Clock.awake.now(io).toMilliseconds()));
         remaining -= bytes.len;
         const root = try parseObject(tmp, bytes);
         const meta = field(root, "pagination");

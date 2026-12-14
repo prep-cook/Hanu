@@ -184,6 +184,7 @@ test "scan accepts only closed frontmatter, sorts and bounds the index, project 
 test "fuzz URL normalization, retry bounds, and SKILL.md line invariants" {
     try t.fuzz({}, fuzzInput, .{});
 }
+
 fn fuzzInput(_: void, smith: *t.Smith) !void {
     var a = std.heap.ArenaAllocator.init(t.allocator);
     defer a.deinit();
@@ -201,7 +202,11 @@ fn fuzzInput(_: void, smith: *t.Smith) !void {
         try t.expect(try std.unicode.utf8CountCodepoints(s.text()) <= 160);
         try t.expect(mem.findAny(u8, s.text(), "\r\n") == null);
     }
-    const r: config.Retry = .{ .max_attempts = smith.value(u8), .max_delay_ms = smith.valueRangeAtMost(u32, 0, 300001), .backoff_factor = @bitCast(smith.value(u64)) };
+    const r: config.Retry = .{
+        .max_attempts = smith.value(u8),
+        .max_delay_ms = smith.valueRangeAtMost(u32, 0, 300001),
+        .backoff_factor = @bitCast(smith.value(u64)),
+    };
     const valid = r.max_attempts >= 1 and r.max_attempts <= 64 and r.max_delay_ms <= 300000 and std.math.isFinite(r.backoff_factor) and r.backoff_factor >= 1;
     if (valid) try r.validate() else try t.expectError(error.InvalidRetry, r.validate());
 }

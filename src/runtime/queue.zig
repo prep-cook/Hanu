@@ -1,24 +1,53 @@
 //! One mailbox. Previews are advisory; the terminal result carries complete, lossless semantics.
+
 const std = @import("std");
 const m = @import("hanu_model");
 const p = @import("hanu_provider");
 const Io = std.Io;
 const Q = @This();
+
 pub const Inspect = enum { tree, context };
 pub const Background = union(enum) { list, all, cancel: m.task.Id };
-pub const Command = union(enum) { bg: Background, invalid_control, cancel, clear, segment, ack_effects, inspect: Inspect, rewind: m.NodeId, branch: struct { name: []const u8, head: ?m.NodeId = null }, steer: []const u8, retry: ?bool };
+
+pub const Command = union(enum) {
+    bg: Background,
+    invalid_control,
+    cancel,
+    clear,
+    segment,
+    ack_effects,
+    inspect: Inspect,
+    rewind: m.NodeId,
+    branch: struct { name: []const u8, head: ?m.NodeId = null },
+    steer: []const u8,
+    retry: ?bool,
+};
+
 pub const Kind = enum { model, exec, timer };
 pub const Key = struct { epoch: m.Epoch, attempt: u64 };
+
 pub const Event = struct {
     key: Key,
-    data: union(enum) { command: Command, preview: p.codec.Notice, output: struct { id: []const u8, text: []const u8, total: u64 }, ended: Kind, wake: ?p.transport.Ticket },
+    data: union(enum) {
+        command: Command,
+        preview: p.codec.Notice,
+        output: struct {
+            id: []const u8,
+            text: []const u8,
+            total: u64,
+        },
+        ended: Kind,
+        wake: ?p.transport.Ticket,
+    },
     owned: ?*std.heap.ArenaAllocator = null,
+
     fn arena(e: *Event, a: std.mem.Allocator) !std.mem.Allocator {
         const ar = try a.create(std.heap.ArenaAllocator);
         ar.* = .init(a);
         e.owned = ar;
         return ar.allocator();
     }
+
     pub fn release(e: Event, a: std.mem.Allocator) void {
         if (e.owned) |ar| {
             ar.deinit();
@@ -26,6 +55,7 @@ pub const Event = struct {
         }
     }
 };
+
 items: [256]Event = undefined,
 len: usize = 0,
 mutex: Io.Mutex = .init,
@@ -35,6 +65,7 @@ ready_mask: u4 = 0,
 completion_seq: u64 = 0,
 completed: [4]struct { ms: i64 = 0, seq: u64 = 0 } = @splat(.{}),
 expected: [4]?m.task.Token = @splat(null),
+
 fn urgent(e: Event) bool {
     return e.data == .command and switch (e.data.command) {
         .bg => |bg| bg != .list,
@@ -42,12 +73,14 @@ fn urgent(e: Event) bool {
         else => false,
     };
 }
+
 fn remove(q: *Q, i: usize) Event {
     const e = q.items[i];
     std.mem.copyForwards(Event, q.items[i .. q.len - 1], q.items[i + 1 .. q.len]);
     q.len -= 1;
     return e;
 }
+
 pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
@@ -89,7 +122,11 @@ pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
                         e.release(a);
                         return;
                     }
-                    n.* = .{ .ready = .{ .call_id = try g.dupe(u8, v.call_id), .args = .{ .command = try g.dupe(u8, v.args.command), .timeout_s = v.args.timeout_s, .cwd = if (v.args.cwd) |s| try g.dupe(u8, s) else null } } };
+                    n.* = .{ .ready = .{ .call_id = try g.dupe(u8, v.call_id), .args = .{
+                        .command = try g.dupe(u8, v.args.command),
+                        .timeout_s = v.args.timeout_s,
+                        .cwd = if (v.args.cwd) |s| try g.dupe(u8, s) else null,
+                    } } };
                 },
             },
             else => unreachable,
@@ -99,6 +136,7 @@ pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
     q.len += 1;
     q.ready.signal(io);
 }
+
 // Advisory tail snapshot. Never wait for a full mailbox or for the renderer; replace an
 // older snapshot of the same call. The worker continues to drain both pipes on all paths.
 pub fn output(q: *Q, io: Io, a: std.mem.Allocator, key: Key, id: []const u8, parts: [2][]const u8, total: u64) void {
@@ -122,6 +160,7 @@ pub fn output(q: *Q, io: Io, a: std.mem.Allocator, key: Key, id: []const u8, par
     q.len += 1;
     q.ready.signal(io);
 }
+
 /// The empty observation is the admission point for the next guard.
 pub fn hasPendingWork(q: *Q, io: Io) bool {
     q.mutex.lockUncancelable(io);
@@ -130,11 +169,13 @@ pub fn hasPendingWork(q: *Q, io: Io) bool {
     for (q.items[0..q.len]) |e| if (e.data == .command) return true;
     return false;
 }
+
 pub fn popCommand(q: *Q, io: Io) ?Event {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
     return q.commandLocked();
 }
+
 fn commandLocked(q: *Q) ?Event {
     if (q.cancel_pending) {
         q.cancel_pending = false;
@@ -143,6 +184,7 @@ fn commandLocked(q: *Q) ?Event {
     for (q.items[0..q.len], 0..) |e, i| if (e.data == .command) return q.remove(i);
     return null;
 }
+
 pub fn take(q: *Q, io: Io, want: Kind, joining: bool) !Event {
     try q.mutex.lock(io);
     defer q.mutex.unlock(io);
@@ -158,6 +200,7 @@ pub fn take(q: *Q, io: Io, want: Kind, joining: bool) !Event {
         try q.ready.wait(io, &q.mutex);
     }
 }
+
 pub fn clear(q: *Q, io: Io, a: std.mem.Allocator) void {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
@@ -172,6 +215,7 @@ pub fn expect(q: *Q, io: Io, t: m.task.Token) void {
     std.debug.assert(q.expected[t.slot] == null);
     q.expected[t.slot] = t;
 }
+
 pub fn complete(q: *Q, io: Io, t: m.task.Token) bool {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
@@ -186,17 +230,21 @@ pub fn complete(q: *Q, io: Io, t: m.task.Token) bool {
     }
     return true;
 }
+
 pub fn readyMask(q: *Q, io: Io) u4 {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
     return q.ready_mask;
 }
+
 pub fn watermark(q: *Q, io: Io) u64 {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
     return q.completion_seq;
 }
+
 pub const Completion = struct { token: m.task.Token, ms: i64, seq: u64 };
+
 pub fn collect(q: *Q, io: Io) [4]?Completion {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);

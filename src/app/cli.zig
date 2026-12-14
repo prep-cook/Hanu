@@ -1,9 +1,11 @@
 const std = @import("std");
 const config = @import("config");
 const Role = @import("hanu_runtime").Role;
+
 const Text = []const u8;
 const eq = std.mem.eql;
 const Verb = enum { agent, advisor, models, task, probe, skills, log };
+
 const Args = struct {
     action: enum { run, models, task, probe, skills, log, help, usage } = .run,
     role: ?Role = null,
@@ -14,7 +16,26 @@ const Args = struct {
     query: config.models.Query = .{},
     flags: []const Text = &.{},
 };
-const Option = enum { literal, once, resume_id, events, model, short_id, json, offline, refresh, base_url, key_env, headers, effort, boolean, value, help };
+
+const Option = enum {
+    literal,
+    once,
+    resume_id,
+    events,
+    model,
+    short_id,
+    json,
+    offline,
+    refresh,
+    base_url,
+    key_env,
+    headers,
+    effort,
+    boolean,
+    value,
+    help,
+};
+
 const options = std.StaticStringMap(Option).initComptime(.{
     .{ "--", .literal },            .{ "--help", .help },               .{ "-p", .once },                    .{ "--json-events", .events },    .{ "--resume", .resume_id },
     .{ "-m", .short_id },           .{ "--model", .model },             .{ "--json", .json },                .{ "--offline", .offline },       .{ "--refresh", .refresh },
@@ -23,6 +44,7 @@ const options = std.StaticStringMap(Option).initComptime(.{
     .{ "--theme", .value },         .{ "--retry-max", .value },         .{ "--retry-max-delay-ms", .value }, .{ "--context-window", .value },  .{ "--context-budget", .value },
     .{ "--ws-soft-ttl-s", .value }, .{ "--ws-idle-ttl-s", .value },
 });
+
 fn sessionId(id: Text) !Text {
     if (id.len == 0 or id.len > 64) return error.InvalidSession;
     for (id) |b| if (!std.ascii.isAlphanumeric(b) and b != '-' and b != '_') return error.InvalidSession;

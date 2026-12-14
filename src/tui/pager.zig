@@ -1,9 +1,11 @@
 //! A single decoded window on an already validated archive handle.
+
 const std = @import("std");
 const Doc = @import("render_text.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const Archive = @This();
+
 pub const limit = 512 * 1024;
 pub const chunk = 32 * 1024;
 
@@ -19,12 +21,19 @@ start: Checkpoint = .{},
 pub fn open(a: A, runtime: *@import("hanu_runtime"), path: []const u8) !Archive {
     const file = try runtime.session.openArchive(path);
     errdefer file.close(runtime.io);
-    return .{ .file = file, .io = runtime.io, .size = try file.length(runtime.io), .name = try a.dupe(u8, Io.Dir.path.basename(path)) };
+    return .{
+        .file = file,
+        .io = runtime.io,
+        .size = try file.length(runtime.io),
+        .name = try a.dupe(u8, Io.Dir.path.basename(path)),
+    };
 }
+
 pub fn close(arc: Archive, a: A) void {
     arc.file.close(arc.io);
     a.free(arc.name);
 }
+
 pub fn complete(arc: Archive, a: A, total: u64, doc: *Doc) !void {
     if (arc.size != total) return error.SizeMismatch;
     if (arc.size > @import("term_proto").max_clipboard) return error.ClipboardTooLarge;

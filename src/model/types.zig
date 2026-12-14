@@ -1,9 +1,12 @@
 //! Domain values borrow immutable bytes; the caller owns their lifetime.
+
 const std = @import("std");
+
 pub const context = @import("context.zig");
 pub const feedback = @import("feedback.zig");
 pub const prompt = @import("prompt.zig");
 pub const task = @import("task.zig");
+
 pub const BackgroundResult = task.Result;
 pub const Role = enum { agent, advisor };
 
@@ -19,28 +22,35 @@ pub fn isBlank(text: []const u8) bool {
 
 pub const NodeId = enum(u64) { root = 0, _ };
 pub const Epoch = enum(u64) { initial = 1, _ };
+
 pub const BlobHash = struct {
     digest: [32]u8,
+
     pub fn of(bytes: []const u8) BlobHash {
         var h: BlobHash = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &h.digest, .{});
         return h;
     }
+
     pub fn hex(h: BlobHash) [64]u8 {
         return std.fmt.bytesToHex(h.digest, .lower);
     }
+
     pub fn parse(text: []const u8) !BlobHash {
         var h: BlobHash = undefined;
         if (text.len != 64) return error.InvalidHash;
         _ = std.fmt.hexToBytes(&h.digest, text) catch return error.InvalidHash;
         return h;
     }
+
     pub fn eql(a: BlobHash, b: BlobHash) bool {
         return std.mem.eql(u8, &a.digest, &b.digest);
     }
 };
+
 pub const EnvEntry = struct { key: []const u8, value: ?[]const u8 }; // null means unset, not empty
 pub const ShellSnapshot = struct { cwd: []const u8, env_delta: []const EnvEntry = &.{} };
+
 pub const ProgramStatus = union(enum) {
     idle,
     working: struct { msg: ?[]const u8 = null, progress: ?u8 = null },
@@ -48,6 +58,7 @@ pub const ProgramStatus = union(enum) {
     blocked: struct { kind: enum { permission, question, auth }, msg: ?[]const u8 = null },
     @"error": struct { msg: ?[]const u8 = null },
 };
+
 pub const MeterSnapshot = struct {
     context: u64 = 0,
     capacity: u64 = 0,
@@ -57,6 +68,7 @@ pub const MeterSnapshot = struct {
     cost_microusd: u64 = 0,
     turn: u64 = 0,
     elapsed_s: u64 = 0,
+
     pub fn include(m: *MeterSnapshot, turn_usage: MeterSnapshot) void {
         m.input +|= turn_usage.input;
         m.cached +|= turn_usage.cached;
@@ -144,8 +156,10 @@ pub const EditSummary = struct {
     users_added: usize = 0,
     tools_altered: usize = 0,
 };
+
 pub const CommandSpec = struct { command: []const u8, timeout_s: u32 = 120, cwd: ?[]const u8 = null };
 pub const Call = struct { call_id: []const u8, name: []const u8 = "bash", args: CommandSpec };
+
 pub const Intent = struct {
     call_id: []const u8,
     command: []const u8 = "",
@@ -170,7 +184,9 @@ pub const Intent = struct {
         return out;
     }
 };
+
 pub const Action = enum { cancel, rewind, branch, clear, segment };
+
 pub const CallState = enum {
     queued,
     not_started,
@@ -188,6 +204,7 @@ pub const CallState = enum {
         return if (code != 0) .failed else .ok;
     }
 };
+
 pub const CallFact = struct {
     call_id: []const u8,
     command: []const u8,
@@ -211,7 +228,9 @@ pub const CallFact = struct {
         };
     }
 };
+
 pub const Interruption = struct { action: Action, calls: []const CallFact };
+
 pub const TurnSummary = struct {
     total: usize = 0,
     failed: usize = 0,
@@ -229,7 +248,14 @@ pub const TurnSummary = struct {
         }
     }
 };
-pub const SessionInit = struct { initial_shell: ShellSnapshot, base_env_hash: BlobHash, model: []const u8, prompt_hash: BlobHash };
+
+pub const SessionInit = struct {
+    initial_shell: ShellSnapshot,
+    base_env_hash: BlobHash,
+    model: []const u8,
+    prompt_hash: BlobHash,
+};
+
 pub const ModelTurn = struct {
     assistant_text: []const u8 = "",
     reasoning_summary: []const u8 = "",
@@ -238,6 +264,7 @@ pub const ModelTurn = struct {
     usage: MeterSnapshot = .{},
     status: enum { completed, incomplete } = .completed,
 };
+
 pub const ToolExec = struct {
     call_id: []const u8,
     command: []const u8 = "",
@@ -251,10 +278,12 @@ pub const ToolExec = struct {
     log_incomplete: bool = false,
     duration_ms: u64 = 0,
     next_shell: ?ShellSnapshot = null,
+
     pub fn state(tool: ToolExec) CallState {
         return CallState.terminal(tool.exit_code, tool.timed_out, tool.cancelled);
     }
 };
+
 pub const NodeKind = union(enum) {
     session_init: SessionInit,
     user_message: struct { text: []const u8, source: enum { prompt, steer } = .prompt },
@@ -263,22 +292,28 @@ pub const NodeKind = union(enum) {
     context_edit: struct { prev_hash: BlobHash, snapshot_blob: BlobHash }, // snapshot_blob is also the post hash
     background_result: BackgroundResult,
 };
+
 pub const EventNode = struct { id: NodeId, parent_id: ?NodeId, kind: NodeKind, ts_ms: i64 = 0 };
+
 pub const EventTree = struct {
     nodes: []const EventNode,
     pending: []const EventNode = &.{}, // read-only candidate suffix; never published by a projection
+
     pub const Walk = struct {
         tree: EventTree,
         id: ?NodeId,
+
         pub fn next(w: *Walk) !?*const EventNode {
             const n = try w.tree.get(w.id orelse return null);
             w.id = n.parent_id;
             return n;
         }
     };
+
     pub fn ancestors(tree: EventTree, head: NodeId) Walk {
         return .{ .tree = tree, .id = head };
     }
+
     pub fn lineage(tree: EventTree, arena: std.mem.Allocator, head: NodeId) ![]const *const EventNode {
         var path: std.ArrayList(*const EventNode) = .empty;
         var walk = tree.ancestors(head);
@@ -286,6 +321,7 @@ pub const EventTree = struct {
         std.mem.reverse(*const EventNode, path.items);
         return path.items;
     }
+
     pub fn get(tree: EventTree, id: NodeId) !*const EventNode {
         const i = @backingInt(id);
         const n = if (i < tree.nodes.len) &tree.nodes[i] else if (i - tree.nodes.len < tree.pending.len) &tree.pending[i - tree.nodes.len] else return error.InvalidNode;

@@ -1,4 +1,5 @@
 //! Single-owner process group and transaction. Only commit() publishes captured state.
+
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -7,14 +8,29 @@ const linux = std.os.linux;
 const posix = std.posix;
 const A = std.mem.Allocator;
 const Map = std.process.Environ.Map;
+
 pub const snapshot = @import("snapshot.zig");
 pub const Sink = @import("sink.zig");
+
 pub const Cancellation = std.atomic.Value(bool);
+
 /// These spans borrow the collector ring only during update. The runtime mailbox may
 /// copy a bounded UTF-8 preview; that copy is outside the 48 KiB collector payload.
 pub const Preview = struct { ptr: *anyopaque, update: *const fn (*anyopaque, [2][]const u8, u64) void };
 pub const Background = struct { spawned: bool = false };
-pub const Options = struct { background: ?*Background = null, private_env: []const []const u8 = &.{}, preview: ?Preview = null, scratch: Io.Dir, host_env: []const m.EnvEntry = &.{}, spill: *Io.Writer, spill_path: []const u8, call_id: []const u8, cancel: *const Cancellation };
+
+pub const Options = struct {
+    background: ?*Background = null,
+    private_env: []const []const u8 = &.{},
+    preview: ?Preview = null,
+    scratch: Io.Dir,
+    host_env: []const m.EnvEntry = &.{},
+    spill: *Io.Writer,
+    spill_path: []const u8,
+    call_id: []const u8,
+    cancel: *const Cancellation,
+};
+
 const wrapper =
     \\readonly __h_command=$1 __h_fd=$2 __h_env=$3
     \\shift 3
@@ -33,6 +49,7 @@ const wrapper =
     \\builtin eval -- "$__h_command"
     \\builtin exit "$?"
 ;
+
 fn program(a: A, io: Io, base: *const Map, name: []const u8) ![]const u8 {
     var paths = std.mem.splitScalar(u8, base.get("PATH") orelse return error.NoExecutable, ':');
     while (paths.next()) |p| {
@@ -46,6 +63,7 @@ fn program(a: A, io: Io, base: *const Map, name: []const u8) ![]const u8 {
     }
     return error.NoExecutable;
 }
+
 fn captureFile(io: Io, dir: Io.Dir) !Io.File {
     var nonce: [16]u8 = undefined;
     try io.randomSecure(&nonce);
@@ -55,6 +73,7 @@ fn captureFile(io: Io, dir: Io.Dir) !Io.File {
     try dir.deleteFile(io, &name);
     return f;
 }
+
 fn signalGroup(pid: posix.pid_t, sig: posix.SIG, leader_exited: bool) !void {
     std.debug.assert(pid > 1);
     posix.kill(-pid, sig) catch |err| switch (err) {
@@ -64,6 +83,7 @@ fn signalGroup(pid: posix.pid_t, sig: posix.SIG, leader_exited: bool) !void {
         else => return err,
     };
 }
+
 fn exited(pid: posix.pid_t) !bool {
     if (builtin.os.tag == .macos) {
         // Darwin sys/wait.h: observe the leader without releasing the PGID anchor.
@@ -72,6 +92,7 @@ fn exited(pid: posix.pid_t) !bool {
             const WEXITED = 0x04;
             const WNOWAIT = 0x20;
             const WNOHANG = 1;
+
             extern "c" fn waitid(c_int, u32, *std.c.siginfo_t, c_int) c_int;
         };
         while (true) {
@@ -98,10 +119,13 @@ fn exited(pid: posix.pid_t) !bool {
         }
     }
 }
+
 fn now(io: Io) i64 {
     return Io.Clock.awake.now(io).toMilliseconds();
 }
+
 const Drain = struct { timed_out: bool = false, cancelled: bool = false, cut_short: bool = false };
+
 fn supervise(io: Io, child: *const std.process.Child, deadline: i64, sink: *Sink, opts: Options) !Drain {
     const pid = child.id.?;
     var fds = [_]posix.pollfd{ .{ .fd = child.stdout.?.handle, .events = posix.POLL.IN }, .{ .fd = child.stderr.?.handle, .events = posix.POLL.IN } };
@@ -157,9 +181,11 @@ fn supervise(io: Io, child: *const std.process.Child, deadline: i64, sink: *Sink
     }
     return state;
 }
+
 const Pending = struct {
     tool: m.ToolExec,
     candidate: ?m.ShellSnapshot,
+
     fn commit(p: Pending, cancel: *const Cancellation) m.ToolExec {
         var result = p.tool;
         result.cancelled = result.cancelled or cancel.load(.acquire);
@@ -167,6 +193,7 @@ const Pending = struct {
         return result;
     }
 };
+
 /// Exactly the spelling passed to spawn; relative overrides follow this call's shell.
 pub fn effectiveCwd(arena: A, shell: m.ShellSnapshot, spec: m.CommandSpec) ![]const u8 {
     if (!Io.Dir.path.isAbsolute(shell.cwd)) return error.InvalidCommand;
@@ -174,11 +201,13 @@ pub fn effectiveCwd(arena: A, shell: m.ShellSnapshot, spec: m.CommandSpec) ![]co
     if (std.mem.findScalar(u8, cwd, 0) != null) return error.InvalidCommand;
     return cwd;
 }
+
 pub fn run(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !m.ToolExec {
     const pending = try capture(arena, io, base, shell, spec, opts);
     // A cancellation racing an already exited background child cannot rewrite its status.
     return if (opts.background != null) pending.tool else pending.commit(opts.cancel);
 }
+
 fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !Pending {
     if (opts.cancel.load(.acquire)) return error.Canceled;
     if (spec.timeout_s < 1 or spec.timeout_s > 86400 or std.mem.findScalar(u8, spec.command, 0) != null) return error.InvalidCommand;
@@ -265,6 +294,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
 test {
     _ = @import("exec_test.zig");
 }
+
 test "cancel after real capture: next real shell must observe old cwd and env" {
     const t = std.testing;
     const fixture = @import("exec_test.zig");

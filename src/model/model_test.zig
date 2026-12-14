@@ -2,15 +2,18 @@ const std = @import("std");
 const t = std.testing;
 const m = @import("types.zig");
 const c = m.context;
+
 const call = "{\"kind\":\"assistant\",\"tool_calls\":[{\"call_id\":\"x\",\"args\":{\"command\":\"true\"}}]}\n";
 const result = "{\"kind\":\"tool_output\",\"call_id\":\"x\",\"output\":\"\"}\n";
 const user = "{\"kind\":\"user\",\"text\":\"hi\"}\n";
 const note = "{\"kind\":\"note\",\"text\":\"summary\"}\n";
 const done = "{\"kind\":\"assistant\",\"text\":\"ok\"}\n";
+
 const h = blk: {
     @setEvalBranchQuota(10000);
     break :blk m.BlobHash.of("opaque");
 };
+
 test "closed working history rejects partial, repeated, crossing and unauthorized calls" {
     for ([_][]const u8{ "", note, user ++ done, user ++ call ++ result }) |ok| try c.validateWorkingContext(t.allocator, ok, &.{});
     for ([_][]const u8{ "{}", user, result, call, call ++ user ++ result, call ++ result ++ result, call ++ result ++ call ++ result, "{\"kind\":\"other\"}\n" }) |bad| {
@@ -21,6 +24,7 @@ test "closed working history rejects partial, repeated, crossing and unauthorize
     try c.validateWorkingContext(t.allocator, text, &.{h});
     try t.expectError(error.UnauthorizedBlob, c.validateWorkingContext(t.allocator, text, &.{}));
 }
+
 test "user_note_is_closed_not_output" {
     try c.validateWorkingContext(t.allocator, note ++ user ++ note, &.{});
     try c.validateWorkingContext(t.allocator, user ++ note, &.{});
@@ -81,9 +85,22 @@ test "every branch exposes only a closed prefix and resolved edit bytes" {
     defer ar.deinit();
     const a = ar.allocator();
     const calls = [_]m.Call{ .{ .call_id = "a", .args = .{ .command = "a" } }, .{ .call_id = "b", .args = .{ .command = "b" } } };
-    const kinds = [_]m.NodeKind{ .{ .session_init = .{ .initial_shell = .{ .cwd = "/" }, .model = "m", .base_env_hash = h, .prompt_hash = h } }, .{ .context_edit = .{ .prev_hash = m.BlobHash.of(""), .snapshot_blob = m.BlobHash.of(note) } }, .{ .user_message = .{ .text = "test" } }, .{ .model_turn = .{ .tool_calls = &calls } }, .{ .tool_exec = .{ .call_id = "a", .exit_code = 0, .next_shell = .{ .cwd = "/next" } } }, .{ .tool_exec = .{ .call_id = "b" } }, .{ .model_turn = .{ .assistant_text = "alternate" } } };
+    const kinds = [_]m.NodeKind{ .{ .session_init = .{
+        .initial_shell = .{ .cwd = "/" },
+        .model = "m",
+        .base_env_hash = h,
+        .prompt_hash = h,
+    } }, .{ .context_edit = .{ .prev_hash = m.BlobHash.of(""), .snapshot_blob = m.BlobHash.of(note) } }, .{ .user_message = .{ .text = "test" } }, .{ .model_turn = .{ .tool_calls = &calls } }, .{ .tool_exec = .{
+        .call_id = "a",
+        .exit_code = 0,
+        .next_shell = .{ .cwd = "/next" },
+    } }, .{ .tool_exec = .{ .call_id = "b" } }, .{ .model_turn = .{ .assistant_text = "alternate" } } };
     var nodes: [kinds.len]m.EventNode = undefined;
-    for (&nodes, kinds, 0..) |*n, k, i| n.* = .{ .id = @fromBackingInt(@intCast(i)), .parent_id = if (i == 0) null else @fromBackingInt(@intCast(if (i == 6) 1 else i - 1)), .kind = k };
+    for (&nodes, kinds, 0..) |*n, k, i| n.* = .{
+        .id = @fromBackingInt(@intCast(i)),
+        .parent_id = if (i == 0) null else @fromBackingInt(@intCast(if (i == 6) 1 else i - 1)),
+        .kind = k,
+    };
     const tree: m.EventTree = .{ .nodes = &nodes };
     const blobs = [_]c.ResolvedBlob{.{ .hash = m.BlobHash.of(note), .bytes = note }};
     const open = try c.materialize(a, tree, @fromBackingInt(@intCast(4)), &blobs);
@@ -101,6 +118,7 @@ test "every branch exposes only a closed prefix and resolved edit bytes" {
     try t.expectEqualStrings("/", branch.shell.cwd);
     try t.expectError(error.MissingBlob, c.materialize(a, tree, @fromBackingInt(@intCast(1)), &.{}));
 }
+
 test "start_dir is an escaped JSON string or unknown for invalid UTF-8" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -184,20 +202,48 @@ test "soft meter and budget summary distinguish fresh, pre-edit and unknown inpu
 test "same output distinguishes all Bash terminal states in the new meter" {
     const meter: m.Budget = .{};
     for ([_]?u8{ 0, 7, 137, 143, null }, [_]bool{ false, false, true, true, false }, [_]bool{ false, false, false, true, false }, [_][]const u8{ "exit:0", "exit:7", "timeout", "cancelled", "no_exit_code" }) |code, timeout, cancel, status| {
-        const output = try m.feedback.formatForModel(t.allocator, meter, .{ .call_id = "x", .head_tail_output = "same", .exit_code = code, .timed_out = timeout, .cancelled = cancel }, null);
+        const output = try m.feedback.formatForModel(t.allocator, meter, .{
+            .call_id = "x",
+            .head_tail_output = "same",
+            .exit_code = code,
+            .timed_out = timeout,
+            .cancelled = cancel,
+        }, null);
         defer t.allocator.free(output);
         var buf: [160]u8 = undefined;
         try t.expectEqualStrings(try std.fmt.bufPrint(&buf, "same\n[meter last_in=?/? last_cached=? file=0/8388608 total=0/0/0 cost=? turn=0 elapsed=0s result={s}]", .{status}), output);
     }
 }
+
 test "pre-Wave-A history retains byte-identical context hash" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const old = "same\n[meter ctx=0/0 in=0 cached=0 out=0 cost=$0.000000 turn=0 elapsed=0s]";
     const nodes = [_]m.EventNode{
-        .{ .id = .root, .parent_id = null, .kind = .{ .session_init = .{ .initial_shell = .{ .cwd = "/" }, .model = "m", .base_env_hash = h, .prompt_hash = h } } },
-        .{ .id = @fromBackingInt(1), .parent_id = .root, .kind = .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "x", .args = .{ .command = "false" } }} } } },
-        .{ .id = @fromBackingInt(2), .parent_id = @fromBackingInt(1), .kind = .{ .tool_exec = .{ .call_id = "x", .head_tail_output = old, .exit_code = 1 } } },
+        .{
+            .id = .root,
+            .parent_id = null,
+            .kind = .{ .session_init = .{
+                .initial_shell = .{ .cwd = "/" },
+                .model = "m",
+                .base_env_hash = h,
+                .prompt_hash = h,
+            } },
+        },
+        .{
+            .id = @fromBackingInt(1),
+            .parent_id = .root,
+            .kind = .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "x", .args = .{ .command = "false" } }} } },
+        },
+        .{
+            .id = @fromBackingInt(2),
+            .parent_id = @fromBackingInt(1),
+            .kind = .{ .tool_exec = .{
+                .call_id = "x",
+                .head_tail_output = old,
+                .exit_code = 1,
+            } },
+        },
     };
     const snap = try c.materialize(ar.allocator(), .{ .nodes = &nodes }, nodes[2].id, &.{});
     const golden =
@@ -207,9 +253,11 @@ test "pre-Wave-A history retains byte-identical context hash" {
     ;
     try t.expectEqualStrings(golden, snap.bytes);
 }
+
 test "fuzz closed JSONL and arbitrary bytes" {
     try t.fuzz({}, fuzz, .{});
 }
+
 fn fuzz(_: void, s: *t.Smith) !void {
     var buf: [256]u8 = undefined;
     const n = s.valueRangeAtMost(u16, 0, 256);
@@ -218,7 +266,11 @@ fn fuzz(_: void, s: *t.Smith) !void {
     const call2 = "{\"kind\":\"assistant\",\"tool_calls\":[{\"call_id\":\"a\",\"args\":{\"command\":\"a\"}},{\"call_id\":\"b\",\"args\":{\"command\":\"b\"}}]}\n";
     const shape = s.value(enum { valid, swapped, orphan, crossed, missing, duplicate });
     const a = t.allocator;
-    const output = try std.json.Stringify.valueAlloc(a, .{ .kind = "tool_output", .call_id = if (shape == .swapped) @as([]const u8, "b") else "a", .output = buf[0..n] }, .{});
+    const output = try std.json.Stringify.valueAlloc(a, .{
+        .kind = "tool_output",
+        .call_id = if (shape == .swapped) @as([]const u8, "b") else "a",
+        .output = buf[0..n],
+    }, .{});
     defer a.free(output);
     const tail = "{\"kind\":\"tool_output\",\"call_id\":\"b\",\"output\":\"\"}\n";
     const script = try std.mem.concat(a, u8, &.{ if (shape == .orphan) @as([]const u8, "") else user ++ call2, output, "\n", if (shape == .crossed) @as([]const u8, user) else "", if (shape == .missing) @as([]const u8, "") else tail, if (shape == .duplicate) @as([]const u8, tail) else "" });
@@ -235,7 +287,28 @@ test "edit cannot jump over an unfinished turn or borrow a future opaque referen
     const a = ar.allocator();
     const bytes = try a.print("{{\"kind\":\"assistant\",\"opaque_ref\":\"{s}\"}}\n", .{h.hex()});
     const blobs = [_]c.ResolvedBlob{.{ .hash = m.BlobHash.of(bytes), .bytes = bytes }};
-    var nodes = [_]m.EventNode{ .{ .id = .root, .parent_id = null, .kind = .{ .session_init = .{ .initial_shell = .{ .cwd = "/" }, .model = "m", .prompt_hash = h, .base_env_hash = h } } }, .{ .id = @fromBackingInt(@intCast(1)), .parent_id = .root, .kind = .{ .user_message = .{ .text = "pending" } } }, .{ .id = @fromBackingInt(@intCast(2)), .parent_id = @fromBackingInt(@intCast(1)), .kind = .{ .context_edit = .{ .prev_hash = m.BlobHash.of(""), .snapshot_blob = blobs[0].hash } } }, .{ .id = @fromBackingInt(@intCast(3)), .parent_id = @fromBackingInt(@intCast(2)), .kind = .{ .model_turn = .{ .opaque_blobs = &.{h} } } } };
+    var nodes = [_]m.EventNode{ .{
+        .id = .root,
+        .parent_id = null,
+        .kind = .{ .session_init = .{
+            .initial_shell = .{ .cwd = "/" },
+            .model = "m",
+            .prompt_hash = h,
+            .base_env_hash = h,
+        } },
+    }, .{
+        .id = @fromBackingInt(@intCast(1)),
+        .parent_id = .root,
+        .kind = .{ .user_message = .{ .text = "pending" } },
+    }, .{
+        .id = @fromBackingInt(@intCast(2)),
+        .parent_id = @fromBackingInt(@intCast(1)),
+        .kind = .{ .context_edit = .{ .prev_hash = m.BlobHash.of(""), .snapshot_blob = blobs[0].hash } },
+    }, .{
+        .id = @fromBackingInt(@intCast(3)),
+        .parent_id = @fromBackingInt(@intCast(2)),
+        .kind = .{ .model_turn = .{ .opaque_blobs = &.{h} } },
+    } };
     try t.expectError(error.InvalidEditBase, c.materialize(a, .{ .nodes = &nodes }, nodes[3].id, &blobs));
     nodes[2].parent_id = .root;
     try t.expectError(error.UnauthorizedBlob, c.materialize(a, .{ .nodes = &nodes }, nodes[3].id, &blobs));
@@ -271,7 +344,11 @@ test "one execution vocabulary for terminal lines, interruptions and done" {
     try t.expectEqualStrings("Bash: 5 calls · 2 failed · 1 timed out · 1 cancelled", (try m.feedback.failureSummary(a, summary)).?);
     const line = try m.feedback.toolLine(a, .finished(results[1]));
     try t.expect(std.mem.find(u8, line, "failed exit=7") != null and std.mem.find(u8, line, "output incomplete") != null);
-    const report = try m.feedback.interrupted(a, .{ .action = .cancel, .calls = &.{ .finished(results[0]), .finished(results[3]), .{ .call_id = "last", .state = .not_started, .command = "echo deferred" } } });
+    const report = try m.feedback.interrupted(a, .{ .action = .cancel, .calls = &.{ .finished(results[0]), .finished(results[3]), .{
+        .call_id = "last",
+        .state = .not_started,
+        .command = "echo deferred",
+    } } });
     for ([_][]const u8{ "Result available", "partial side effects possible", "never started; no side effects", "Workspace files and Git are NOT reverted" }) |msg| try t.expect(std.mem.find(u8, report, msg) != null);
     try t.expectEqualStrings("incomplete · not in model context", m.feedback.incomplete);
 }
@@ -309,6 +386,7 @@ test "unknown measurement, capacity, cost and cache denominator are not zero" {
     try t.expect(uncached.cachePercent() == 0 and uncached.inputPercent() == null);
     try t.expectEqual(@as(?u8, 100), uncached.measured(.{ .input = std.math.maxInt(u64), .cached = std.math.maxInt(u64) }).cachePercent());
 }
+
 test "edit comparison matches repeated users by decoded text and compares every call argument" {
     const base = user ++ user ++ call ++ result;
     const reformatted = "{ \"text\" : \"h\\u0069\", \"kind\": \"user\" }\n";
@@ -334,7 +412,11 @@ test "Advisor core is fifteen lines; replacing it does not replace host facts" {
     const prompt = try m.prompt.build(a, "/", "Linux", "bash", &.{}, .{ .role = .advisor, .extra = "APPEND" });
     const body = std.mem.cut(u8, prompt, "You are Hanu Advisor.").?[1];
     try t.expectEqual(16, std.mem.count(u8, std.mem.cut(u8, body, "APPEND").?[0], "\n"));
-    const replacement = try m.prompt.build(a, "/", "Linux", "bash", &.{}, .{ .role = .advisor, .extra = "REPLACE", .replace = true });
+    const replacement = try m.prompt.build(a, "/", "Linux", "bash", &.{}, .{
+        .role = .advisor,
+        .extra = "REPLACE",
+        .replace = true,
+    });
     try t.expect(std.mem.find(u8, replacement, "You are Hanu Advisor.") == null);
     try t.expect(std.mem.find(u8, replacement, "REPLACE\nHost: background tasks disabled.") != null);
     try t.expect(std.mem.find(u8, replacement, "$HANU_CONTEXT_FILE") != null);

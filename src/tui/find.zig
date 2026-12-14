@@ -1,4 +1,5 @@
 //! Literal search over the same decoded text that the overlay paints.
+
 const std = @import("std");
 const v = @import("vaxis");
 const Doc = @import("render_text.zig");
@@ -7,6 +8,7 @@ const theme = @import("theme.zig");
 const A = std.mem.Allocator;
 const Find = @This();
 const mem = std.mem;
+
 pub const Query = struct {
     buf: [256]u8 = undefined,
     len: usize = 0,
@@ -15,11 +17,13 @@ pub const Query = struct {
     pub fn text(q: *const Query) []const u8 {
         return q.buf[0..q.len];
     }
+
     fn smartCase(q: *Query) void {
         q.exact = for (q.text()) |b| {
             if (std.ascii.isUpper(b)) break true;
         } else false;
     }
+
     fn push(q: *Query, bytes: []const u8) void {
         const utf = std.unicode.Utf8View.init(bytes) catch return;
         var it = utf.iterator();
@@ -31,6 +35,7 @@ pub const Query = struct {
             q.len += s.len;
         }
     }
+
     pub fn find(q: *const Query, bytes: []const u8, reverse: bool) ?usize {
         if (q.len == 0 or bytes.len < q.len) return null;
         if (q.exact) return if (reverse) mem.findLast(u8, bytes, q.text()) else mem.find(u8, bytes, q.text());
@@ -58,6 +63,7 @@ const Scan = struct {
         @memcpy(s.carry.buf[0..tail.len], tail);
         s.carry.len = tail.len;
     }
+
     fn begin(reverse: bool, wrapped: bool, arc: *const Archive, body: *const Doc, len: usize) Scan {
         var s: Scan = .{ .reverse = reverse, .wrapped = wrapped };
         if (reverse == wrapped) {
@@ -151,7 +157,11 @@ fn outside(f: *Find, a: A, arc: *const Archive, body: *const Doc, reverse: bool)
                 } else try block.finish(a);
             }
             if (f.query.find(block.text.items, reverse)) |at| {
-                s.best = .{ .raw = s.pos, .seed = s.prior, .delta = @as(i64, @intCast(at)) - @as(i64, @intCast(s.carry.len)) };
+                s.best = .{
+                    .raw = s.pos,
+                    .seed = s.prior,
+                    .delta = @as(i64, @intCast(at)) - @as(i64, @intCast(s.carry.len)),
+                };
                 if (!reverse) break;
             }
             s.overlap(block.text.items, f.query.len);
@@ -230,7 +240,11 @@ pub fn highlight(f: *const Find, win: v.Window, pal: *const theme.Palette, y: u1
         }
         var cell = win.readCell(x, y) orelse break;
         if (at < start + q.len and at + g.len > start) {
-            cell.style = .{ .fg = pal.tool_bg, .bg = if (f.hit == start) pal.warning else pal.focus, .bold = true };
+            cell.style = .{
+                .fg = pal.tool_bg,
+                .bg = if (f.hit == start) pal.warning else pal.focus,
+                .bold = true,
+            };
             win.writeCell(x, y, cell);
         }
         x +|= v.gwidth.gwidth(g.bytes(text[row.start..row.end]), .unicode);

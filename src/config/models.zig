@@ -1,18 +1,37 @@
 //! Static capabilities are local assertions. Remote observations never participate in startup.
+
 const std = @import("std");
 const config = @import("config.zig");
 const files = @import("files.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
+
 const Text = []const u8;
 const eq = std.mem.eql;
 const Value = std.json.Value;
 const Budget = config.SoftBudget;
-pub const Query = struct { id: ?Text = null, json: bool = false, offline: bool = false, refresh: bool = false };
+
+pub const Query = struct {
+    id: ?Text = null,
+    json: bool = false,
+    offline: bool = false,
+    refresh: bool = false,
+};
+
 pub const Effort = enum { none, minimal, low, medium, high, xhigh, max };
 const Api = enum { responses, chat_completions, messages, unknown };
 const Source = enum { user, project };
-const Sources = struct { aa_slug: ?Source = null, context_window: ?Source = null, context_budget: ?Source = null, efforts: ?Source = null, default_effort: ?Source = null, api: ?Source = null, notes: ?Source = null };
+
+const Sources = struct {
+    aa_slug: ?Source = null,
+    context_window: ?Source = null,
+    context_budget: ?Source = null,
+    efforts: ?Source = null,
+    default_effort: ?Source = null,
+    api: ?Source = null,
+    notes: ?Source = null,
+};
+
 pub const Entry = struct {
     aa_slug: ?Text = null,
     context_window: ?u64 = null,
@@ -26,6 +45,7 @@ pub const Entry = struct {
     fn supports(e: Entry, level: Effort) ?bool {
         return std.mem.findScalar(Effort, e.efforts orelse return null, level) != null;
     }
+
     pub fn select(e: Entry, level: ?Text) !Text {
         if (e.api) |api| if (api != .unknown and api != .responses) return error.UnsupportedApi;
         const selected = if (level) |v| std.meta.stringToEnum(Effort, v) orelse return error.InvalidConfig else e.default_effort orelse Effort.medium;
@@ -37,18 +57,22 @@ pub const Entry = struct {
         return @tagName(selected);
     }
 };
+
 pub const Directory = std.StringHashMapUnmanaged(Entry);
 
 pub const validId = catalog.validId;
+
 fn validSlug(s: Text) bool {
     if (s.len == 0 or s.len > 160 or s[0] == '-' or s[s.len - 1] == '-' or std.mem.find(u8, s, "--") != null) return false;
     for (s) |b| if (!std.ascii.isLower(b) and !std.ascii.isDigit(b) and b != '-') return false;
     return true;
 }
+
 fn effort(v: Value) !Effort {
     if (v != .string) return error.InvalidEffort;
     return std.meta.stringToEnum(Effort, v.string) orelse error.InvalidEffort;
 }
+
 fn overlay(a: A, e: *Entry, obj: Value, source: Source) !void {
     if (obj != .object) return error.InvalidModel;
     var fields = obj.object.iterator();
@@ -77,6 +101,7 @@ fn overlay(a: A, e: *Entry, obj: Value, source: Source) !void {
         }
     }
 }
+
 fn loadFile(a: A, io: Io, project: Io.Dir, path: files.Path, source: Source, dir: *Directory) !void {
     const d = try files.directory(io, project, path, false);
     defer d.close(io);
@@ -96,6 +121,7 @@ fn loadFile(a: A, io: Io, project: Io.Dir, path: files.Path, source: Source, dir
         try overlay(a, stored.value_ptr, p.value_ptr.*, source);
     }
 }
+
 pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path) !Directory {
     var dir: Directory = .empty;
     for ([_]Source{ .user, .project }) |source| {
@@ -112,12 +138,14 @@ pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path) !Director
 
 const catalog = @import("hanu_provider").catalog;
 const cache = @import("cache.zig");
+
 fn family(entry: Entry, id: Text, buf: *[256]u8) ?Text {
     if (entry.field_sources.aa_slug != null) return entry.aa_slug;
     if (id.len > buf.len) return null;
     for (id, 0..) |b, i| buf[i] = if (b == '.') '-' else std.ascii.toLower(b);
     return if (validSlug(buf[0..id.len])) buf[0..id.len] else null;
 }
+
 fn namedLevel(name: Text) ?Effort {
     const prefix = std.mem.cutSuffix(u8, std.mem.trimEnd(u8, name, " \t"), ")") orelse return null;
     const pair = std.mem.cutLast(u8, prefix, "(") orelse return null;
@@ -126,18 +154,22 @@ fn namedLevel(name: Text) ?Effort {
     for (std.enums.values(Effort)) |level| if (std.ascii.eqlIgnoreCase(word, @tagName(level))) return level;
     return null;
 }
+
 const Matched = struct {
     level: ?Effort,
     supported: ?bool,
     ambiguous: bool = false,
     metrics: *const catalog.Variant,
+
     fn less(_: void, x: Matched, y: Matched) bool {
         if (x.level != y.level) return if (x.level) |l| y.level == null or @backingInt(l) < @backingInt(y.level.?) else false;
         const order = std.mem.order(u8, x.metrics.slug, y.metrics.slug);
         return if (order == .eq) std.mem.lessThan(u8, x.metrics.name, y.metrics.name) else order == .lt;
     }
 };
+
 const Index = std.StringHashMapUnmanaged(std.ArrayList(*const catalog.Variant));
+
 fn indexAA(a: A, rows: []const catalog.Variant) !Index {
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var index: Index = .empty;
@@ -150,7 +182,13 @@ fn indexAA(a: A, rows: []const catalog.Variant) !Index {
     }
     return index;
 }
-const Match = struct { variants: []const Matched = &.{}, conflict: bool = false, ambiguous: bool = false };
+
+const Match = struct {
+    variants: []const Matched = &.{},
+    conflict: bool = false,
+    ambiguous: bool = false,
+};
+
 fn match(a: A, index: Index, key: Text, entry: Entry) !Match {
     var result: Match = .{};
     var rows: std.ArrayList(Matched) = .empty;
@@ -177,7 +215,11 @@ fn match(a: A, index: Index, key: Text, entry: Entry) !Match {
             }
             const level = by_name orelse by_slug;
             counts[if (level) |v| @backingInt(v) else 7] += 1;
-            try rows.append(a, .{ .level = level, .supported = if (level) |v| entry.supports(v) else null, .metrics = row });
+            try rows.append(a, .{
+                .level = level,
+                .supported = if (level) |v| entry.supports(v) else null,
+                .metrics = row,
+            });
         }
     }
     for (rows.items) |*row| {
@@ -190,6 +232,7 @@ fn match(a: A, index: Index, key: Text, entry: Entry) !Match {
 }
 
 const Observation = struct { row: ?catalog.Model = null, at: ?i64 = null, detail: bool = false };
+
 const Row = struct {
     id: Text,
     availability: enum { listed, detail, stale, configured_only, not_listed },
@@ -208,6 +251,7 @@ const Row = struct {
     conflict: bool,
     ambiguous: bool,
 };
+
 fn budgetNumber(a: A, b: Budget) !Value {
     return .{ .number_string = switch (b) {
         .tokens => |n| try a.print("{d}", .{n}),
@@ -215,6 +259,7 @@ fn budgetNumber(a: A, b: Budget) !Value {
         .ratio => |r| try a.print("0.{s}", .{r}),
     } };
 }
+
 fn listRows(a: A, dir: Directory, res: Result) ![]const Row {
     const known = res.known;
     const now = res.now;
@@ -253,12 +298,15 @@ fn listRows(a: A, dir: Directory, res: Result) ![]const Row {
     std.mem.sort(Row, rows.items, {}, Order.less);
     return rows.items;
 }
+
 fn label(v: anytype) Text {
     return if (v) |x| @tagName(x) else "?";
 }
+
 fn metric(w: *Io.Writer, n: ?f64) !void {
     if (n) |v| try w.print(" {d}", .{v}) else try w.writeAll(" ?");
 }
+
 fn display(w: *Io.Writer, row: Row, detail: bool) !void {
     try w.print("{s}  {t}  api={s} window=", .{ row.id, row.availability, label(row.api) });
     if (row.context_window) |v| try w.print("{d}", .{v}) else try w.writeByte('?');
@@ -280,6 +328,7 @@ fn display(w: *Io.Writer, row: Row, detail: bool) !void {
         try w.print(" {s} {s}{s}\n", .{ r.slug, r.creator orelse "?", if (v.ambiguous) " ambiguous" else "" });
     }
 }
+
 pub const Input = struct {
     path: ?files.Path,
     base: Text,
@@ -290,7 +339,9 @@ pub const Input = struct {
     query: Query,
     directory: Directory,
 };
+
 const Known = std.StringArrayHashMapUnmanaged(Observation);
+
 pub const Result = struct {
     gateway: cache.Gateway,
     aa: cache.Analysis,
@@ -300,6 +351,7 @@ pub const Result = struct {
     aa_status: cache.Status,
     warnings: []const cache.Warning,
 };
+
 fn seconds(io: Io) i64 {
     return @divFloor(Io.Clock.real.now(io).toMilliseconds(), 1000);
 }
@@ -311,12 +363,14 @@ fn preferDetail(now: i64, list: ?i64, detail: i64) bool {
     if ((stamp <= now) != (detail <= now)) return detail <= now;
     return detail >= stamp;
 }
+
 const Plan = struct {
     known: Known = .empty,
     at: ?i64,
     gateway: cache.Fetch,
     aa: cache.Fetch,
 };
+
 fn plan(a: A, in: Input, g: cache.Gateway, aa: cache.Analysis, now: i64, blocked: ?cache.Reason) !Plan {
     const q = in.query;
     var known: Known = .empty;
@@ -444,7 +498,14 @@ pub fn run(a: A, io: Io, cfg: config.Config, env: *const std.process.Environ.Map
     else
         "MissingCredential";
     if (q.json) {
-        try std.json.Stringify.value(.{ .version = 1, .query = q.id, .sources = sources, .models = rows, .warnings = res.warnings, .@"error" = problem }, .{}, w);
+        try std.json.Stringify.value(.{
+            .version = 1,
+            .query = q.id,
+            .sources = sources,
+            .models = rows,
+            .warnings = res.warnings,
+            .@"error" = problem,
+        }, .{}, w);
         try w.writeByte('\n');
     } else {
         inline for (.{ "gateway", "aa" }) |name| {

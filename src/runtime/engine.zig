@@ -1,4 +1,5 @@
 //! Single control owner. Workers post observations; only this reducer can authorize a tool.
+
 const std = @import("std");
 const builtin = @import("builtin");
 const m = @import("hanu_model");
@@ -11,18 +12,22 @@ const tr = provider.transport;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const Runtime = @This();
+
 const host_os = switch (builtin.os.tag) {
     .linux => "Linux",
     .macos => "macOS",
     else => @compileError("unsupported Hanu host"),
 };
+
 pub const Command = Mail.Command;
+
 pub fn retryCommand(line: []const u8) !Command {
     if (std.mem.eql(u8, line, "/retry") or std.mem.eql(u8, line, "/retry status")) return .{ .retry = null };
     if (std.mem.eql(u8, line, "/retry on")) return .{ .retry = true };
     if (std.mem.eql(u8, line, "/retry off")) return .{ .retry = false };
     return error.InvalidCommand;
 }
+
 /// Controls have exactly the same grammar in both frontends. Unknown slash text stays a prompt.
 pub fn control(line: []const u8) !?Command {
     var words = std.mem.tokenizeAny(u8, line, " \t\r\n");
@@ -58,16 +63,19 @@ pub fn control(line: []const u8) !?Command {
     if (words.next() != null) return error.InvalidCommand;
     return cmd;
 }
+
 fn nodeId(s: []const u8) !m.NodeId {
     if (std.mem.eql(u8, s, "root")) return .root;
     for (s) |b| if (!std.ascii.isDigit(b)) return error.InvalidCommand;
     return @fromBackingInt(std.fmt.parseUnsigned(u64, s, 10) catch return error.InvalidCommand);
 }
+
 pub const Role = m.Role;
 pub const taskCli = Store.Handoff.cli;
 pub const Identity = Store.Identity;
 pub const inspectIdentity = Store.inspectIdentity;
 pub const fingerprint = exec.snapshot.fingerprint;
+
 pub const Options = struct {
     interactive: bool = false,
     identity: Identity = .{},
@@ -87,25 +95,53 @@ pub const Options = struct {
     fn canTask(o: Options) bool {
         return o.interactive and o.identity.role == .advisor;
     }
+
     fn instructions(o: Options, a: A, cwd: []const u8) ![]const u8 {
-        return m.prompt.build(a, cwd, host_os, "bash", o.skills, .{ .role = o.identity.role, .can_task = o.canTask(), .extra = o.advisor_text, .replace = o.replace_advisor });
+        return m.prompt.build(a, cwd, host_os, "bash", o.skills, .{
+            .role = o.identity.role,
+            .can_task = o.canTask(),
+            .extra = o.advisor_text,
+            .replace = o.replace_advisor,
+        });
     }
 };
+
 pub const Report = union(enum) {
     inspect: Mail.Inspect,
     background_result: m.BackgroundResult,
     bg_count: usize,
     bg_list: []const u8,
-    reconciled: struct { branch: []const u8, head: m.NodeId, action: m.Action, workspace_reverted: bool = false },
+    reconciled: struct {
+        branch: []const u8,
+        head: m.NodeId,
+        action: m.Action,
+        workspace_reverted: bool = false,
+    },
     interrupted: m.Interruption,
     effects_unknown: struct { intents: usize, bg_id: []const u8 },
     effects_resolved: struct { branch: []const u8, head: m.NodeId, cleared: usize },
-    turn_incomplete: struct { text: []const u8, reasoning: []const u8, calls: []const m.Call, reason: []const u8 },
+    turn_incomplete: struct {
+        text: []const u8,
+        reasoning: []const u8,
+        calls: []const m.Call,
+        reason: []const u8,
+    },
     diagnostic: []const u8,
     user: []const u8,
     tool_call: m.Call,
     tool_preview: struct { id: []const u8, text: []const u8, total: u64 },
-    tool_summary: struct { id: []const u8, output: []const u8, code: ?u8, failed: bool, timed_out: bool = false, cancelled: bool = false, bytes: u64, ms: u64, archive: ?[]const u8 = null, log_incomplete: bool = false },
+    tool_summary: struct {
+        id: []const u8,
+        output: []const u8,
+        code: ?u8,
+        failed: bool,
+        timed_out: bool = false,
+        cancelled: bool = false,
+        bytes: u64,
+        ms: u64,
+        archive: ?[]const u8 = null,
+        log_incomplete: bool = false,
+    },
     reasoning_done: []const u8,
     steering_count: usize,
     context_edited: m.EditSummary,
@@ -125,8 +161,14 @@ pub const Report = union(enum) {
     rollback,
     steering_full,
 };
+
 /// Report slices are borrowed only for the duration of the synchronous receive callback.
-pub const Observer = struct { notifyIdle: ?*const fn (*anyopaque) void = null, ptr: ?*anyopaque = null, receive: ?*const fn (*anyopaque, Report) anyerror!void = null };
+pub const Observer = struct {
+    notifyIdle: ?*const fn (*anyopaque) void = null,
+    ptr: ?*anyopaque = null,
+    receive: ?*const fn (*anyopaque, Report) anyerror!void = null,
+};
+
 const Batch = struct {
     plan: bg.Plan = .{},
     guard: Store.Guard,
@@ -143,12 +185,18 @@ const Batch = struct {
             try calls.append(a, .finished(node.kind.tool_exec));
         };
         for (b.results.items) |tool| try calls.append(a, .finished(tool));
-        for (b.planned[b.results.items.len..]) |call| try calls.append(a, .{ .call_id = call.call_id, .command = call.args.command, .state = .not_started });
+        for (b.planned[b.results.items.len..]) |call| try calls.append(a, .{
+            .call_id = call.call_id,
+            .command = call.args.command,
+            .state = .not_started,
+        });
         return calls.items;
     }
 };
+
 pub const Origin = Store.Origin;
 const WakeHint = struct { control: u64, head: m.NodeId, last_id: m.BlobHash };
+
 const RapidWindow = struct {
     const Exit = struct {
         id: m.BlobHash,
@@ -163,6 +211,7 @@ const RapidWindow = struct {
             return std.mem.lessThan(u8, &x.id.digest, &y.id.digest);
         }
     };
+
     cycle_watermark: u64 = 0,
     recent: [3]Exit = undefined,
     len: usize = 0,
@@ -170,6 +219,7 @@ const RapidWindow = struct {
     fn reset(w: *RapidWindow, watermark: u64) void {
         w.* = .{ .cycle_watermark = watermark };
     }
+
     fn feed(w: *RapidWindow, batch: []Exit) bool {
         std.mem.sort(Exit, batch, {}, Exit.earlier);
         next: for (batch) |e| {
@@ -190,7 +240,9 @@ const RapidWindow = struct {
         return false;
     }
 };
+
 const Target = struct { head: m.NodeId, branch: []const u8, action: m.Action };
+
 io: Io,
 gpa: A,
 base: *const std.process.Environ.Map,
@@ -215,12 +267,18 @@ steered: usize = 0,
 retry_buf: [160]u8 = undefined,
 provider_error: ?[]const u8 = null,
 budget: m.Budget,
+
 pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd: []const u8, opts: Options, resuming: bool, observer: Observer) !Runtime {
     const hash = if (opts.identity.env_hash_version == 1) opts.legacy_hash orelse return error.BaseEnvironmentMismatch else try fingerprint(a, base);
     var session = if (resuming) try Store.recover(a, io, dir, hash, opts.identity) else create: {
         const prompt = try opts.instructions(a, cwd);
         defer a.free(prompt);
-        break :create try Store.create(a, io, dir, .{ .initial_shell = .{ .cwd = cwd }, .base_env_hash = hash, .model = opts.model, .prompt_hash = m.BlobHash.of(prompt) }, opts.identity.role);
+        break :create try Store.create(a, io, dir, .{
+            .initial_shell = .{ .cwd = cwd },
+            .base_env_hash = hash,
+            .model = opts.model,
+            .prompt_hash = m.BlobHash.of(prompt),
+        }, opts.identity.role);
     };
     errdefer session.close();
     var conn = opts.link;
@@ -229,8 +287,18 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     defer ar.deinit();
     const view = if (resuming) (try session.snapshot(ar.allocator())).budget else m.Budget{};
     const link = try tr.Session.init(a, io, conn);
-    return .{ .io = io, .gpa = a, .session = session, .link = link, .opts = opts, .base = base, .observer = observer, .budget = view.configured(opts.context_window, opts.context_budget) };
+    return .{
+        .io = io,
+        .gpa = a,
+        .session = session,
+        .link = link,
+        .opts = opts,
+        .base = base,
+        .observer = observer,
+        .budget = view.configured(opts.context_window, opts.context_budget),
+    };
 }
+
 pub fn deinit(r: *Runtime) void {
     r.shutdownBackground() catch {};
     // On I/O failure leave the published pending evidence for recovery.
@@ -241,20 +309,25 @@ pub fn deinit(r: *Runtime) void {
     r.link.deinit();
     r.session.close();
 }
+
 fn report(r: *Runtime, e: Report) !void {
     if (r.observer.receive) |f| try f(r.observer.ptr.?, e);
 }
+
 fn dropSteering(r: *Runtime) void {
     for (r.steering[0..r.steered]) |v| r.gpa.free(v);
     r.steered = 0;
 }
+
 fn set(r: *Runtime, status: m.ProgramStatus) !void {
     try r.session.setStatus(status);
     try r.report(.{ .status = status });
 }
+
 pub fn post(r: *Runtime, c: Command) !void {
     try r.queue.post(r.io, r.gpa, .{ .key = .{ .epoch = .initial, .attempt = 0 }, .data = .{ .command = c } });
 }
+
 fn command(r: *Runtime, c: Command) !void {
     switch (c) {
         .invalid_control => try r.report(.{ .diagnostic = "Invalid control" }),
@@ -271,7 +344,11 @@ fn command(r: *Runtime, c: Command) !void {
             r.disarm();
             const cleared = try r.session.acknowledgeEffects();
             r.link.reset();
-            try r.report(.{ .effects_resolved = .{ .branch = r.session.meta.branch, .head = r.session.meta.head, .cleared = cleared } });
+            try r.report(.{ .effects_resolved = .{
+                .branch = r.session.meta.branch,
+                .head = r.session.meta.head,
+                .cleared = cleared,
+            } });
             try r.set(.idle);
         },
         .steer => |v| {
@@ -308,11 +385,13 @@ fn command(r: *Runtime, c: Command) !void {
         },
     }
 }
+
 fn takeTarget(r: *Runtime) ?Target {
     const target = r.target;
     r.target = null;
     return target;
 }
+
 /// The owner has already advanced the epoch, fenced sends and joined the old task.
 fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
     defer r.gpa.free(target.branch);
@@ -338,7 +417,11 @@ fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
     try r.report(.{ .cwd = r.session.meta.cwd });
     try r.report(.{ .budget = r.budget });
     try r.report(.{ .steering_count = 0 });
-    try r.report(.{ .reconciled = .{ .branch = r.session.meta.branch, .head = r.session.meta.head, .action = target.action } });
+    try r.report(.{ .reconciled = .{
+        .branch = r.session.meta.branch,
+        .head = r.session.meta.head,
+        .action = target.action,
+    } });
     if (live) |b| {
         var ar = std.heap.ArenaAllocator.init(r.gpa);
         defer ar.deinit();
@@ -348,17 +431,21 @@ fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
     try r.set(.idle);
     if (live != null) return error.Reconciled;
 }
+
 const Publish = struct {
     rt: *Runtime,
     key: Mail.Key,
+
     fn notify(ptr: *anyopaque, n: provider.codec.Notice) void {
         const p: *Publish = @ptrCast(@alignCast(ptr));
         p.rt.queue.post(p.rt.io, p.rt.gpa, .{ .key = p.key, .data = .{ .preview = n } }) catch {};
     }
+
     fn end(p: Publish, k: Mail.Kind) void {
         p.rt.queue.post(p.rt.io, p.rt.gpa, .{ .key = p.key, .data = .{ .ended = k } }) catch unreachable;
     }
 };
+
 const ModelJob = struct {
     pub_: Publish,
     a: A,
@@ -366,11 +453,13 @@ const ModelJob = struct {
     input: provider.codec.Input,
     t: tr.Ticket,
     out: anyerror!tr.Outcome = error.NotStarted,
+
     fn run(j: *ModelJob) void {
         defer j.pub_.end(.model);
         j.out = j.pub_.rt.link.attempt(j.a, j.budget, j.input, j.t, .{ .ptr = &j.pub_, .notify = Publish.notify });
     }
 };
+
 const ExecJob = struct {
     pub_: Publish,
     a: A,
@@ -379,11 +468,13 @@ const ExecJob = struct {
     opts: exec.Options,
     authorized: Io.Event = .unset,
     out: anyerror!m.ToolExec = error.NotStarted,
+
     fn preview(ptr: *anyopaque, parts: [2][]const u8, total: u64) void {
         const j: *ExecJob = @ptrCast(@alignCast(ptr));
         const r = j.pub_.rt;
         r.queue.output(r.io, r.gpa, j.pub_.key, j.call.call_id, parts, total);
     }
+
     fn run(j: *ExecJob) void {
         const r = j.pub_.rt;
         j.authorized.wait(r.io) catch return;
@@ -392,10 +483,12 @@ const ExecJob = struct {
         j.out = exec.run(j.a, r.io, r.base, j.shell, j.call.args, j.opts);
     }
 };
+
 fn timer(p: Publish, t: tr.Ticket, ms: u32) void {
     const wake = t.wait(p.rt.io, ms) catch null;
     p.rt.queue.post(p.rt.io, p.rt.gpa, .{ .key = p.key, .data = .{ .wake = wake } }) catch unreachable;
 }
+
 fn wait(r: *Runtime, key: Mail.Key, k: Mail.Kind, f: *Io.Future(void)) anyerror!?tr.Ticket {
     errdefer {
         r.stop.store(true, .release);
@@ -443,6 +536,7 @@ fn wait(r: *Runtime, key: Mail.Key, k: Mail.Kind, f: *Io.Future(void)) anyerror!
         }
     }
 }
+
 fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, usage: m.MeterSnapshot) anyerror!void {
     // A completed response has measured this input. Never promote the staged
     // measurement over the committed head on cancellation or observer failure.
@@ -455,6 +549,7 @@ fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, usage: m.MeterSnapshot)
         return err;
     };
 }
+
 fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
     try b.results.ensureUnusedCapacity(a, b.planned.len);
     for (b.planned) |call| try r.session.checkIntent(b.guard, call.call_id); // preflight the entire set before the first spawn
@@ -501,7 +596,11 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
         try r.report(.{ .tool_call = call });
         try r.report(.{ .tool_started = call.call_id });
         var f = try r.io.concurrent(ExecJob.run, .{&job});
-        r.session.markIntent(b.guard, .{ .call_id = call.call_id, .command = call.args.command, .cwd = cwd }) catch |err| {
+        r.session.markIntent(b.guard, .{
+            .call_id = call.call_id,
+            .command = call.args.command,
+            .cwd = cwd,
+        }) catch |err| {
             f.cancel(r.io);
             return err;
         };
@@ -513,7 +612,13 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
             break :blk null;
         };
         const result = job.out catch |err| switch (err) {
-            error.FileNotFound, error.NotDir, error.InvalidCommand, error.NoExecutable, error.PermissionDenied, error.AccessDenied, error.Canceled => m.ToolExec{ .call_id = call.call_id, .command = call.args.command, .effective_cwd = cwd, .cancelled = err == error.Canceled, .head_tail_output = @errorName(err) },
+            error.FileNotFound, error.NotDir, error.InvalidCommand, error.NoExecutable, error.PermissionDenied, error.AccessDenied, error.Canceled => m.ToolExec{
+                .call_id = call.call_id,
+                .command = call.args.command,
+                .effective_cwd = cwd,
+                .cancelled = err == error.Canceled,
+                .head_tail_output = @errorName(err),
+            },
             else => return err,
         };
         b.results.appendAssumeCapacity(result);
@@ -542,6 +647,7 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
     }
     try r.pollControls();
 }
+
 fn blobs(r: *Runtime, a: A, rows: []const m.context.Row) ![]const m.context.ResolvedBlob {
     var out: std.ArrayList(m.context.ResolvedBlob) = .empty;
     var seen = std.AutoHashMap([32]u8, void).init(a);
@@ -551,13 +657,21 @@ fn blobs(r: *Runtime, a: A, rows: []const m.context.Row) ![]const m.context.Reso
     };
     return out.items;
 }
+
 fn retryStatus(r: *Runtime, attempt: u8, max: u8, ms: u32, f: provider.segment.Failure) !void {
     var reason_buf: [80]u8 = undefined;
     const reason = try f.describe(&reason_buf);
     const msg = try std.fmt.bufPrint(&r.retry_buf, "retry {d}/{d} in {d}ms ({s})", .{ attempt, max, ms, reason });
     try r.set(.{ .working = .{ .msg = msg } });
-    try r.report(.{ .retrying = .{ .epoch = r.epoch, .attempt = attempt, .max_attempts = max, .wait_ms = ms, .reason = reason } });
+    try r.report(.{ .retrying = .{
+        .epoch = r.epoch,
+        .attempt = attempt,
+        .max_attempts = max,
+        .wait_ms = ms,
+        .reason = reason,
+    } });
 }
+
 fn reportCommit(r: *Runtime, result: Store.Commit) !void {
     r.budget = result.budget.configured(r.opts.context_window, r.opts.context_budget);
     if (result.edit) |summary| {
@@ -568,15 +682,18 @@ fn reportCommit(r: *Runtime, result: Store.Commit) !void {
     if (result.diagnostic) |why| try r.report(.{ .diagnostic = m.feedback.rejection(&buf, why) });
     try r.report(.{ .budget = r.budget });
 }
+
 fn disarm(r: *Runtime) void {
     r.armed = false;
     r.pending_wake = null;
 }
+
 pub fn pauseReason(r: *const Runtime) ?[]const u8 {
     if (r.session.meta.auto_tripped) return m.task.rapid;
     if (r.session.meta.auto_used >= m.task.auto_limit) return m.task.paused;
     return null;
 }
+
 pub fn canAutoWake(r: *const Runtime) bool {
     const hint = r.pending_wake orelse return false;
     if (!r.opts.canTask() or !r.armed or hint.control != r.control_generation or
@@ -589,6 +706,7 @@ pub fn canAutoWake(r: *const Runtime) bool {
     }
     return false;
 }
+
 fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     if (r.session.unknown() or r.session.meta.intents.len != 0) return error.EffectsUnknown;
     const first_node = r.session.tree().nodes.len;
@@ -680,7 +798,22 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
             const tmp = attempt_ar.allocator();
             const full = r.link.prefix(budget) == null;
             const rows = try provider.codec.rows(tmp, snap.bytes, if (full) null else new_outputs);
-            var job: ModelJob = .{ .pub_ = .{ .rt = r, .key = key }, .a = tmp, .budget = budget, .t = ticket, .input = .{ .instructions = instructions, .history = rows, .background = if (full) snap.background else &.{}, .blobs = if (full) try r.blobs(tmp, rows) else &.{}, .messages = msgs.items, .model = r.opts.model, .effort = r.opts.reasoning_effort, .store = r.opts.store } };
+            var job: ModelJob = .{
+                .pub_ = .{ .rt = r, .key = key },
+                .a = tmp,
+                .budget = budget,
+                .t = ticket,
+                .input = .{
+                    .instructions = instructions,
+                    .history = rows,
+                    .background = if (full) snap.background else &.{},
+                    .blobs = if (full) try r.blobs(tmp, rows) else &.{},
+                    .messages = msgs.items,
+                    .model = r.opts.model,
+                    .effort = r.opts.reasoning_effort,
+                    .store = r.opts.store,
+                },
+            };
             var f = try r.io.concurrent(ModelJob.run, .{&job});
             _ = try r.wait(key, .model, &f);
             // Observe the joined stream, not a (possibly dropped) preview. Both
@@ -776,6 +909,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
         }
     }
 }
+
 pub fn run(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     std.debug.assert(origin == .human or prompt == null);
     r.provider_error = null;
@@ -801,6 +935,7 @@ pub fn run(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     };
     _ = try r.drainBackground();
 }
+
 /// Owner-only between turns; covers input arriving just as a model worker finishes.
 pub fn drainCommands(r: *Runtime) !void {
     while (r.queue.popCommand(r.io)) |ev| {
@@ -810,6 +945,7 @@ pub fn drainCommands(r: *Runtime) !void {
     }
     _ = try r.drainBackground();
 }
+
 fn pollControls(r: *Runtime) !void {
     while (r.target == null) {
         const ev = r.queue.popCommand(r.io) orelse break;
@@ -820,16 +956,22 @@ fn pollControls(r: *Runtime) !void {
         };
     }
 }
+
 fn table(r: *Runtime) m.task.Table {
     var out: m.task.Table = .{};
     const ready = r.queue.readyMask(r.io);
     const staged = if (r.planning) |p| p.cancel else 0;
     for (&r.slots, 0..) |*s, i| {
         if (s.phase == .free) continue;
-        out.slots[i] = .{ .slot = @intCast(i), .id = s.id, .state = if (s.phase == .reserved) .staged else if (s.phase == .joined or ready & bg.bit(i) != 0) .ready else if (s.stop.load(.acquire) or staged & bg.bit(i) != 0) .cancel_requested else .running };
+        out.slots[i] = .{
+            .slot = @intCast(i),
+            .id = s.id,
+            .state = if (s.phase == .reserved) .staged else if (s.phase == .joined or ready & bg.bit(i) != 0) .ready else if (s.stop.load(.acquire) or staged & bg.bit(i) != 0) .cancel_requested else .running,
+        };
     }
     return out;
 }
+
 fn accept(r: *Runtime, a: A, b: *Batch, h: Store.Handoff, result: m.ToolExec, cwd: []const u8) !?[]const u8 {
     const accepted = h.seal(a) catch |err| return try a.print("task operations discarded: {t}", .{err});
     if (accepted.ops.len == 0) return null;
@@ -844,17 +986,31 @@ fn accept(r: *Runtime, a: A, b: *Batch, h: Store.Handoff, result: m.ToolExec, cw
     try b.plan.accept(&r.slots, &r.session, accepted, b.shell, cwd);
     return "task operations staged for batch publication";
 }
+
 /// No allocation or fallible observer between the Meta point and live ownership.
 fn activate(r: *Runtime, p: *bg.Plan, head: m.NodeId) void {
     for (&r.slots, 0..) |*s, i| if (p.reserved & bg.bit(i) != 0) {
         r.slot_generation += 1;
-        s.token = .{ .generation = r.slot_generation, .control = r.control_generation, .slot = @intCast(i), .origin_head = head, .id = m.BlobHash.of(s.id), .branch = m.BlobHash.of(r.session.meta.branch) };
+        s.token = .{
+            .generation = r.slot_generation,
+            .control = r.control_generation,
+            .slot = @intCast(i),
+            .origin_head = head,
+            .id = m.BlobHash.of(s.id),
+            .branch = m.BlobHash.of(r.session.meta.branch),
+        };
         r.session.claim(s.token);
     };
     for (&r.slots, 0..) |*s, i| if (p.cancel & bg.bit(i) != 0) s.stop.store(true, .release);
-    for (&r.slots, 0..) |*s, i| if (p.reserved & bg.bit(i) != 0) s.launch(.{ .queue = &r.queue, .base = r.base, .private_env = r.opts.private_env, .wake = .{ .ptr = r.observer.ptr, .notifyIdle = r.observer.notifyIdle } });
+    for (&r.slots, 0..) |*s, i| if (p.reserved & bg.bit(i) != 0) s.launch(.{
+        .queue = &r.queue,
+        .base = r.base,
+        .private_env = r.opts.private_env,
+        .wake = .{ .ptr = r.observer.ptr, .notifyIdle = r.observer.notifyIdle },
+    });
     p.reserved = 0;
 }
+
 /// The only publication path for completions. Deliberately never starts a turn.
 pub fn drainBackground(r: *Runtime) !bool {
     if (r.session.active) return false;
@@ -884,7 +1040,13 @@ pub fn drainBackground(r: *Runtime) !bool {
             if (s.phase == .joined and s.result != null) {
                 const result = s.result.?;
                 receipts[n] = .{ .token = s.token, .result = result };
-                exits[n] = .{ .id = s.token.id, .ms = s.completed_ms, .seq = s.completion_seq, .duration_ms = result.duration_ms, .status = result.status };
+                exits[n] = .{
+                    .id = s.token.id,
+                    .ms = s.completed_ms,
+                    .seq = s.completion_seq,
+                    .duration_ms = result.duration_ms,
+                    .status = result.status,
+                };
                 if (result.status != .cancelled) reportable = true;
                 n += 1;
             }
@@ -913,7 +1075,11 @@ pub fn drainBackground(r: *Runtime) !bool {
         if (pause != null) {
             r.disarm();
         } else if (r.opts.canTask() and r.armed and reportable) {
-            r.pending_wake = .{ .control = r.control_generation, .head = r.session.meta.head, .last_id = receipts[n - 1].token.id };
+            r.pending_wake = .{
+                .control = r.control_generation,
+                .head = r.session.meta.head,
+                .last_id = receipts[n - 1].token.id,
+            };
         } else if (r.pending_wake) |*hint| {
             // Cancellation-only batches advance the same head, never create a hint.
             if (hint.head == prior) hint.head = r.session.meta.head;
@@ -932,6 +1098,7 @@ pub fn drainBackground(r: *Runtime) !bool {
         }
     }
 }
+
 pub fn shutdownBackground(r: *Runtime) !void {
     r.disarm();
     for (&r.slots) |*s| if (s.phase == .running) s.stop.store(true, .release);
@@ -946,6 +1113,7 @@ pub fn shutdownBackground(r: *Runtime) !void {
     }
     _ = try r.drainBackground();
 }
+
 fn backgroundCommand(r: *Runtime, op: Mail.Background) !void {
     if (!r.opts.canTask()) return error.TaskUnavailable;
     var ar = std.heap.ArenaAllocator.init(r.gpa);
@@ -988,6 +1156,7 @@ fn backgroundCommand(r: *Runtime, op: Mail.Background) !void {
     }
     try r.report(.{ .bg_list = "bg cancellation requested" });
 }
+
 pub fn recent(r: *Runtime, a: A) ![]const m.BackgroundResult {
     var out: std.ArrayList(m.BackgroundResult) = .empty;
     var walk = r.session.tree().ancestors(r.session.meta.head);
@@ -1004,6 +1173,7 @@ pub const log = Store.writeLog;
 const TestTrace = struct {
     working: usize = 0,
     other: usize = 0,
+
     fn observe(ptr: *anyopaque, e: Report) !void {
         const s: *@This() = @ptrCast(@alignCast(ptr));
         if (e == .status) {
@@ -1011,11 +1181,14 @@ const TestTrace = struct {
         }
     }
 };
+
 const TestPeer = struct {
     const t = std.testing;
+
     fn receive(listener: *Io.net.Server, a: A, items: []const u8) ![]const u8 {
         return respond(listener, a, .ok, items);
     }
+
     fn respond(listener: *Io.net.Server, a: A, status: std.http.Status, items: []const u8) ![]const u8 {
         const stream = try listener.accept(t.io);
         defer stream.close(t.io);
@@ -1037,6 +1210,7 @@ const TestPeer = struct {
         return body;
     }
 };
+
 test "session prompt hash and actual request instructions agree on the host OS" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -1048,7 +1222,17 @@ test "session prompt hash and actual request instructions agree on the host OS" 
     var listener = try addr.listen(t.io, .{});
     defer listener.deinit(t.io);
     const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
-    const opts: Options = .{ .model = "local", .session_id = "s", .skills = &.{"demo"}, .link = .{ .mode = .sse, .url = url, .key = "fixture", .policy = .{ .max_attempts = 1 } } };
+    const opts: Options = .{
+        .model = "local",
+        .session_id = "s",
+        .skills = &.{"demo"},
+        .link = .{
+            .mode = .sse,
+            .url = url,
+            .key = "fixture",
+            .policy = .{ .max_attempts = 1 },
+        },
+    };
     const base = std.process.Environ.Map.init(a);
     const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     const uts = std.posix.uname();
@@ -1076,7 +1260,15 @@ test "retry wake delivered after Esc cannot emit another response.create" {
     var base = std.process.Environ.Map.init(t.allocator);
     defer base.deinit();
     var trace: TestTrace = .{};
-    var r = try init(t.allocator, t.io, tmp.dir, &base, "/", .{ .link = .{ .url = "http://fixture.invalid/v1/responses", .key = "fixture", .policy = .{ .initial_delay_ms = 0 } }, .model = "fixture", .session_id = "local" }, false, .{ .ptr = &trace, .receive = TestTrace.observe });
+    var r = try init(t.allocator, t.io, tmp.dir, &base, "/", .{
+        .link = .{
+            .url = "http://fixture.invalid/v1/responses",
+            .key = "fixture",
+            .policy = .{ .initial_delay_ms = 0 },
+        },
+        .model = "fixture",
+        .session_id = "local",
+    }, false, .{ .ptr = &trace, .receive = TestTrace.observe });
     defer r.deinit();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -1136,6 +1328,7 @@ test "retry wake delivered after Esc cannot emit another response.create" {
     try t.expectEqual(@as(usize, 0), trace.other);
     try t.expectEqual(@as(usize, 2), trace.working);
 }
+
 test "arguments ready then drop: zero Bash starts on failed attempt; one on completion" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -1146,15 +1339,37 @@ test "arguments ready then drop: zero Bash starts on failed attempt; one on comp
     var base = std.process.Environ.Map.init(a);
     try base.put("PATH", t.environ.getPosix("PATH").?);
     const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    var r = try init(t.allocator, t.io, tmp.dir, &base, cwd, .{ .link = .{ .url = "http://fixture.invalid/v1/responses", .key = "fixture", .policy = .{ .retry_on_midstream_drop = true, .max_attempts = 2 } }, .model = "fixture", .session_id = "local" }, false, .{});
+    var r = try init(t.allocator, t.io, tmp.dir, &base, cwd, .{
+        .link = .{
+            .url = "http://fixture.invalid/v1/responses",
+            .key = "fixture",
+            .policy = .{ .retry_on_midstream_drop = true, .max_attempts = 2 },
+        },
+        .model = "fixture",
+        .session_id = "local",
+    }, false, .{});
     defer r.deinit();
     const g = try r.session.begin(a, .human);
     var b: Batch = .{ .guard = g, .shell = .{ .cwd = cwd } };
     var budget = try r.link.budget(true, r.opts.model);
     try budget.issue(r.link.opts.policy);
-    const item = .{ .type = "function_call", .name = "bash", .id = "i1", .call_id = "local-call", .arguments = "{\"command\":\"printf x >> starts\"}" };
-    const added = try std.json.Stringify.valueAlloc(a, .{ .type = "response.output_item.added", .output_index = 0, .item = item }, .{});
-    const done = try std.json.Stringify.valueAlloc(a, .{ .type = "response.output_item.done", .output_index = 0, .item = item }, .{});
+    const item = .{
+        .type = "function_call",
+        .name = "bash",
+        .id = "i1",
+        .call_id = "local-call",
+        .arguments = "{\"command\":\"printf x >> starts\"}",
+    };
+    const added = try std.json.Stringify.valueAlloc(a, .{
+        .type = "response.output_item.added",
+        .output_index = 0,
+        .item = item,
+    }, .{});
+    const done = try std.json.Stringify.valueAlloc(a, .{
+        .type = "response.output_item.done",
+        .output_index = 0,
+        .item = item,
+    }, .{});
     var stream: provider.codec.Stream = .{ .arena = a };
     _ = try stream.feed(added);
     const preview = (try stream.feed(done)).notice;
@@ -1173,7 +1388,11 @@ test "arguments ready then drop: zero Bash starts on failed attempt; one on comp
     try t.expect(d == .retry);
     try budget.issue(r.link.opts.policy);
     var next: provider.codec.Stream = .{ .arena = a };
-    const packet = try std.json.Stringify.valueAlloc(a, .{ .type = "response.completed", .response = .{ .status = "completed", .output = .{item}, .usage = .{ .input_tokens = 2, .output_tokens = 1 } } }, .{});
+    const packet = try std.json.Stringify.valueAlloc(a, .{ .type = "response.completed", .response = .{
+        .status = "completed",
+        .output = .{item},
+        .usage = .{ .input_tokens = 2, .output_tokens = 1 },
+    } }, .{});
     const final = (try next.feed(packet)).completed;
     const retry_key: Mail.Key = .{ .epoch = r.epoch, .attempt = r.fence.issue().generation };
     b.planned = final.model.tool_calls;
@@ -1183,13 +1402,18 @@ test "arguments ready then drop: zero Bash starts on failed attempt; one on comp
     try t.expectEqual(@as(u8, 2), budget.used);
     try t.expectEqual(key.epoch, r.epoch);
 }
+
 test "256 event slots reserve terminal/control capacity; 16 steering messages" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var base = std.process.Environ.Map.init(t.allocator);
     defer base.deinit();
-    var r = try init(t.allocator, t.io, tmp.dir, &base, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .model = "m", .session_id = "s" }, false, .{});
+    var r = try init(t.allocator, t.io, tmp.dir, &base, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .model = "m",
+        .session_id = "s",
+    }, false, .{});
     defer r.deinit();
     const k: Mail.Key = .{ .epoch = r.epoch, .attempt = 1 };
     for (0..260) |_| try r.queue.post(t.io, t.allocator, .{ .key = k, .data = .{ .preview = .{ .text = "delta" } } });
@@ -1238,7 +1462,11 @@ test "owner orders pending navigation and discards only steering superseded by i
     defer tmp.cleanup();
     var base = std.process.Environ.Map.init(t.allocator);
     defer base.deinit();
-    var r = try init(t.allocator, t.io, tmp.dir, &base, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .model = "m", .session_id = "s" }, false, .{});
+    var r = try init(t.allocator, t.io, tmp.dir, &base, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .model = "m",
+        .session_id = "s",
+    }, false, .{});
     defer r.deinit();
     try r.post(.{ .steer = "old" });
     try r.post(.{ .branch = .{ .name = "a" } });
@@ -1262,7 +1490,11 @@ test "scheduler refuses the real exec job before an intent can become durable" {
     try base.put("PATH", t.environ.getPosix("PATH").?);
     var limited = Io.Threaded.init(t.allocator, .{ .concurrent_limit = .nothing });
     defer limited.deinit();
-    const opts: Options = .{ .model = "local", .session_id = "only", .link = .{ .url = "http://fixture.invalid", .key = "" } };
+    const opts: Options = .{
+        .model = "local",
+        .session_id = "only",
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+    };
     const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     {
         var r = try init(t.allocator, limited.io(), tmp.dir, &base, cwd, opts, false, .{});
@@ -1283,6 +1515,7 @@ test "summary failure settles precisely the prefix of Bash calls actually reaped
     const t = std.testing;
     const Fail = struct {
         remaining: usize,
+
         fn receive(ptr: *anyopaque, e: Report) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (e == .tool_summary) {
@@ -1299,7 +1532,11 @@ test "summary failure settles precisely the prefix of Bash calls actually reaped
         const a = ar.allocator();
         var base = std.process.Environ.Map.init(a);
         try base.put("PATH", t.environ.getPosix("PATH").?);
-        const opts: Options = .{ .model = "local", .session_id = "only", .link = .{ .url = "http://fixture.invalid", .key = "" } };
+        const opts: Options = .{
+            .model = "local",
+            .session_id = "only",
+            .link = .{ .url = "http://fixture.invalid", .key = "" },
+        };
         const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
         {
             var fail: Fail = .{ .remaining = fail_at };
@@ -1338,7 +1575,13 @@ test "current window and soft budget apply on init, commit, live cancellation an
     var env = std.process.Environ.Map.init(a);
     try env.put("PATH", t.environ.getPosix("PATH").?);
     const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    var r = try init(t.allocator, t.io, tmp.dir, &env, cwd, .{ .model = "gpt-6.3-astra", .context_window = 922000, .context_budget = 461000, .session_id = "cap", .link = .{ .url = "http://fixture.invalid", .key = "" } }, false, .{});
+    var r = try init(t.allocator, t.io, tmp.dir, &env, cwd, .{
+        .model = "gpt-6.3-astra",
+        .context_window = 922000,
+        .context_budget = 461000,
+        .session_id = "cap",
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+    }, false, .{});
     defer r.deinit();
     try t.expectEqual(@as(u64, 922000), r.budget.capacity);
     try t.expectEqual(461000, r.budget.soft_budget);
@@ -1385,7 +1628,13 @@ test "reportCommit adopts the published budget when the draft is a directory" {
     defer ar.deinit();
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
-    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{ .model = "local", .context_window = 200, .context_budget = 40, .session_id = "s", .link = .{ .url = "http://fixture.invalid", .key = "" } }, false, .{});
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .model = "local",
+        .context_window = 200,
+        .context_budget = 40,
+        .session_id = "s",
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+    }, false, .{});
     defer r.deinit();
     const s = &r.session;
     var g = try s.begin(a, .human);
@@ -1408,7 +1657,13 @@ test "reconcileTo adopts the selected budget when the draft is a directory" {
     defer ar.deinit();
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
-    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{ .model = "local", .context_window = 200, .context_budget = 40, .session_id = "s", .link = .{ .url = "http://fixture.invalid", .key = "" } }, false, .{});
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .model = "local",
+        .context_window = 200,
+        .context_budget = 40,
+        .session_id = "s",
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+    }, false, .{});
     defer r.deinit();
     const s = &r.session;
     const target = try s.commit(try s.begin(a, .human), &.{.{ .model_turn = .{ .usage = .{ .input = 25 } } }}, 1);
@@ -1432,6 +1687,7 @@ test "live edit and budget reports need no blob after publication" {
     const Capture = struct {
         edit: ?m.EditSummary = null,
         budget: ?m.Budget = null,
+
         fn receive(ptr: *anyopaque, e: Report) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             switch (e) {
@@ -1448,7 +1704,11 @@ test "live edit and budget reports need no blob after publication" {
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
     var capture: Capture = .{};
-    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{ .model = "local", .session_id = "s", .link = .{ .url = "http://fixture.invalid", .key = "" } }, false, .{ .ptr = &capture, .receive = Capture.receive });
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .model = "local",
+        .session_id = "s",
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+    }, false, .{ .ptr = &capture, .receive = Capture.receive });
     defer r.deinit();
     const s = &r.session;
     _ = try s.commit(try s.begin(a, .human), &.{ .{ .user_message = .{ .text = "old" } }, .{ .model_turn = .{} } }, 1);
@@ -1480,7 +1740,14 @@ test "saturated mailbox delivers coalesced cancel and rejects ABA on slot reuse"
     for (0..252) |_| try q.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .{ .retry = null } } });
     for (0..2) |_| try q.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .{ .bg = .all } } });
     for (0..2) |_| try q.post(t.io, t.allocator, .{ .key = key, .data = .{ .ended = .model } });
-    var token: m.task.Token = .{ .slot = 1, .generation = 7, .control = 10, .id = m.BlobHash.of("old"), .origin_head = @fromBackingInt(2), .branch = m.BlobHash.of("main") };
+    var token: m.task.Token = .{
+        .slot = 1,
+        .generation = 7,
+        .control = 10,
+        .id = m.BlobHash.of("old"),
+        .origin_head = @fromBackingInt(2),
+        .branch = m.BlobHash.of("main"),
+    };
     q.expect(t.io, token);
     try t.expect(q.hasPendingWork(t.io));
     try t.expect(q.complete(t.io, token));
@@ -1529,16 +1796,29 @@ test "four workers join through a saturated mailbox and invalidate the prefix be
     try env.put("PRIVATE", "secret");
     const Trace = struct {
         wakeups: std.atomic.Value(u32) = .init(0),
+
         fn notify(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             _ = self.wakeups.fetchAdd(1, .monotonic);
         }
+
         fn fail(_: *anyopaque, _: Report) !void {
             return error.ObserverFailed;
         }
     };
     var trace: Trace = .{};
-    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .model = "fixture", .session_id = "local", .identity = .{ .role = .advisor }, .interactive = true, .private_env = &.{"PRIVATE"} }, false, .{ .ptr = &trace, .receive = Trace.fail, .notifyIdle = Trace.notify });
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .model = "fixture",
+        .session_id = "local",
+        .identity = .{ .role = .advisor },
+        .interactive = true,
+        .private_env = &.{"PRIVATE"},
+    }, false, .{
+        .ptr = &trace,
+        .receive = Trace.fail,
+        .notifyIdle = Trace.notify,
+    });
     defer r.deinit();
     const key: Mail.Key = .{ .epoch = .initial, .attempt = 1 };
     for (0..254) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .cancel } });
@@ -1583,6 +1863,7 @@ test "clear posted during tool commit reaches the owner before a second SSE requ
         runtime: *Runtime = undefined,
         sends: usize = 0,
         cleared: bool = false,
+
         fn observe(ptr: *anyopaque, event: Report) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (event == .connecting) self.sends += 1;
@@ -1605,7 +1886,16 @@ test "clear posted during tool commit reaches the owner before a second SSE requ
     var env = std.process.Environ.Map.init(a);
     try env.put("PATH", t.environ.getPosix("PATH").?);
     var trace: Trace = .{};
-    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{ .model = "test", .session_id = "local", .link = .{ .url = url, .mode = .sse, .key = "fixture", .policy = .{ .max_attempts = 1 } } }, false, .{ .ptr = &trace, .receive = Trace.observe });
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .model = "test",
+        .session_id = "local",
+        .link = .{
+            .url = url,
+            .mode = .sse,
+            .key = "fixture",
+            .policy = .{ .max_attempts = 1 },
+        },
+    }, false, .{ .ptr = &trace, .receive = Trace.observe });
     defer r.deinit();
     trace.runtime = &r;
     const item =
@@ -1629,7 +1919,15 @@ pub fn testWatches(r: *Runtime, commands: []const []const u8) !void {
     const a = ar.allocator();
     var g = try r.session.begin(a, .human);
     defer r.session.releaseGuard(g);
-    const s: m.task.State = .{ .v = 1, .tx = "0123456789abcdef0123456789abcdef", .epoch = @backingInt(g.epoch), .call = 1, .capacity = 4, .remaining_ops = 64, .slots = &.{} };
+    const s: m.task.State = .{
+        .v = 1,
+        .tx = "0123456789abcdef0123456789abcdef",
+        .epoch = @backingInt(g.epoch),
+        .call = 1,
+        .capacity = 4,
+        .remaining_ops = 64,
+        .slots = &.{},
+    };
     var staged = m.task.empty(s);
     const ops = try a.alloc(m.task.Op, commands.len);
     for (ops, commands, 1..) |*op, cmd, index| {
@@ -1676,7 +1974,13 @@ test "lost background evidence frees joined storage but retains unknown until hu
     try t.expect(!r.session.unknown() and r.session.meta.pending_bg.len == 0 and r.session.meta.head == head);
 }
 
-const test_advisor: Options = .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .model = "fixture", .session_id = "local", .identity = .{ .role = .advisor }, .interactive = true };
+const test_advisor: Options = .{
+    .link = .{ .url = "http://fixture.invalid", .key = "" },
+    .model = "fixture",
+    .session_id = "local",
+    .identity = .{ .role = .advisor },
+    .interactive = true,
+};
 
 test "failed settlement retains joined receipt; spawn_failed publishes and slot can be reused" {
     const t = std.testing;
@@ -1763,7 +2067,12 @@ test "only a net task plan earns the interruption discard notice" {
     defer r.deinit();
     for ([_]u4{ 0, 1 }) |cancel| {
         const g = try r.session.begin(a, .human);
-        var b: Batch = .{ .guard = g, .shell = g.snapshot.shell, .plan = .{ .cancel = cancel }, .planned = &.{.{ .call_id = "tool", .args = .{ .command = "true" } }} };
+        var b: Batch = .{
+            .guard = g,
+            .shell = g.snapshot.shell,
+            .plan = .{ .cancel = cancel },
+            .planned = &.{.{ .call_id = "tool", .args = .{ .command = "true" } }},
+        };
         try r.session.markIntent(g, .{ .call_id = "tool" });
         try b.results.append(a, .{ .call_id = "tool", .exit_code = 0 });
         try r.command(.cancel);
@@ -1796,7 +2105,13 @@ test "rapid window exact boundaries, distinct completions, late batches and rese
     w.reset(0);
     events[0].ms = 10_001;
     try t.expect(!w.feed(&events));
-    var next = [_]Exit{.{ .id = m.BlobHash.of("fourth"), .ms = 14_999, .seq = 4, .duration_ms = 0, .status = .spawn_failed }};
+    var next = [_]Exit{.{
+        .id = m.BlobHash.of("fourth"),
+        .ms = 14_999,
+        .seq = 4,
+        .duration_ms = 0,
+        .status = .spawn_failed,
+    }};
     try t.expect(w.feed(&next));
     w.reset(1);
     events = batch;
@@ -1872,6 +2187,7 @@ test "cancelled batch publishes but cannot wake; cancel and segment disarm late 
 }
 
 const AutoCase = enum { cap, retry, steer, reject, reject_human, handshake, human, foreground };
+
 const AutoTrace = struct {
     runtime: *Runtime = undefined,
     scenario: AutoCase,
@@ -1906,6 +2222,7 @@ const AutoTrace = struct {
             else => {},
         }
     }
+
     fn serve(listener: *Io.net.Server, a: A, scenario: AutoCase, bodies: *[8][]const u8) !void {
         for (bodies, 0..) |*dst, i| {
             const status: std.http.Status = if (scenario == .reject or scenario == .reject_human or scenario == .handshake) .bad_request else if (scenario == .retry and i == 0) .service_unavailable else .ok;
@@ -1936,7 +2253,12 @@ fn exerciseAuto(scenario: AutoCase) !void {
     try env.put("PATH", t.environ.getPosix("PATH").?);
     var trace: AutoTrace = .{ .scenario = scenario };
     var opts = test_advisor;
-    opts.link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse, .policy = .{ .initial_delay_ms = 0, .max_attempts = 2 } };
+    opts.link = .{
+        .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}),
+        .key = "fixture",
+        .mode = .sse,
+        .policy = .{ .initial_delay_ms = 0, .max_attempts = 2 },
+    };
     if (scenario == .handshake) opts.link.mode = .ws;
     var r = try init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), opts, false, .{ .ptr = &trace, .receive = AutoTrace.observe });
     defer r.deinit();
@@ -2008,12 +2330,14 @@ fn exerciseAuto(scenario: AutoCase) !void {
 test "Unicode whitespace cannot take over request six or bypass the tool-chain cap" {
     try exerciseAuto(.cap);
 }
+
 test "automatic retry reuses one guard; HTTP 400 on developer disarms without role substitution" {
     try exerciseAuto(.retry);
     try exerciseAuto(.reject);
     try exerciseAuto(.reject_human);
     try exerciseAuto(.handshake);
 }
+
 test "steering owns the next request; human and foreground tool snapshots consume settled hints" {
     try exerciseAuto(.steer);
     try exerciseAuto(.human);
@@ -2026,6 +2350,7 @@ test "pre-Guard settlement catches third rapid exit in control callback before d
         r: *Runtime,
         sends: usize = 0,
         released: bool = false,
+
         fn receive(ptr: *anyopaque, e: Report) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const r = self.r;
@@ -2083,7 +2408,14 @@ test "same-millisecond watermark distinguishes old and new exits across drains" 
     const t = std.testing;
     var q: Mail = .{};
     const id = m.BlobHash.of("old");
-    const token: m.task.Token = .{ .slot = 0, .generation = 1, .control = 1, .id = id, .origin_head = @fromBackingInt(2), .branch = m.BlobHash.of("main") };
+    const token: m.task.Token = .{
+        .slot = 0,
+        .generation = 1,
+        .control = 1,
+        .id = id,
+        .origin_head = @fromBackingInt(2),
+        .branch = m.BlobHash.of("main"),
+    };
     q.expect(t.io, token);
     try t.expect(q.complete(t.io, token));
     var w: RapidWindow = .{};
@@ -2100,7 +2432,13 @@ test "same-millisecond watermark distinguishes old and new exits across drains" 
     try t.expectEqual(2, w.len);
     try t.expectEqual(2, w.recent[0].seq);
     try t.expectEqual(3, w.recent[1].seq);
-    var last = [_]RapidWindow.Exit{.{ .ms = old.ms + 10_000, .seq = 4, .duration_ms = 1, .id = m.BlobHash.of("c"), .status = .signaled }};
+    var last = [_]RapidWindow.Exit{.{
+        .ms = old.ms + 10_000,
+        .seq = 4,
+        .duration_ms = 1,
+        .id = m.BlobHash.of("c"),
+        .status = .signaled,
+    }};
     try t.expect(w.feed(&last));
     // Delivery order differs from completion order. The closed interval is inclusive.
     for ([_]i64{ 10_000, 10_001 }) |gap| {
@@ -2147,6 +2485,7 @@ test "live WS prefix with two outputs, settlement and steering is fully replayed
     const t = std.testing;
     const Peer = struct {
         r: *Runtime,
+
         fn observe(ptr: *anyopaque, e: Report) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const r = self.r;
@@ -2158,6 +2497,7 @@ test "live WS prefix with two outputs, settlement and steering is fully replayed
             try t.expectEqual(1, r.queue.readyMask(r.io));
             try r.post(.{ .steer = "take over" });
         }
+
         fn serve(listener: *Io.net.Server, a: A, bodies: *[3][]const u8) !void {
             const replies = [_][]const u8{
                 \\{"type":"response.completed","response":{"id":"old","status":"completed","output":[{"type":"function_call","name":"bash","call_id":"first","arguments":"{\"command\":\"echo ONE\"}"},{"type":"function_call","name":"bash","call_id":"second","arguments":"{\"command\":\"echo TWO\"}"}],"usage":{"input_tokens":1,"output_tokens":1}}}
@@ -2196,7 +2536,13 @@ test "live WS prefix with two outputs, settlement and steering is fully replayed
     var env = std.process.Environ.Map.init(a);
     try env.put("PATH", t.environ.getPosix("PATH").?);
     var opts = test_advisor;
-    opts.link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .ws, .idle_timeout_ms = 3000, .policy = .{ .initial_delay_ms = 0, .max_attempts = 2 } };
+    opts.link = .{
+        .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}),
+        .key = "fixture",
+        .mode = .ws,
+        .idle_timeout_ms = 3000,
+        .policy = .{ .initial_delay_ms = 0, .max_attempts = 2 },
+    };
     var r = try init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), opts, false, .{});
     defer r.deinit();
     var trace: Peer = .{ .r = &r };

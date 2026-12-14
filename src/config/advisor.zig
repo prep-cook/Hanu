@@ -2,6 +2,7 @@ const std = @import("std");
 const fs = @import("files.zig");
 const mem = std.mem;
 const Io = std.Io;
+
 const Text = []const u8;
 pub const Override = struct { text: Text = "", replace: bool = false };
 
@@ -13,6 +14,7 @@ pub fn load(a: mem.Allocator, io: Io, home: Text) !Override {
         else => error.InvalidAdvisorPrompt,
     };
 }
+
 fn read(a: mem.Allocator, io: Io, home: Text) !Override {
     const dir = try fs.directory(io, .cwd(), .{ .root = home, .relative = ".config/hanu" }, false);
     defer dir.close(io);

@@ -1,4 +1,5 @@
 //! One TTY owner: drain input and worker notifications, then paint one vaxis frame.
+
 const std = @import("std");
 const builtin = @import("builtin");
 const v = @import("vaxis");
@@ -14,6 +15,7 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const posix = std.posix;
 const App = @This();
+
 a: A,
 io: Io,
 engine: *rt,
@@ -35,6 +37,7 @@ esc_at: i64 = 0,
 next_stream_frame: i64 = 0,
 terminal: *v.Vaxis,
 tty: *v.Tty,
+
 fn wake(s: *App) void {
     while (true) switch (posix.errno(posix.system.write(s.wake_fds[1], "\x01", 1))) {
         .SUCCESS, .AGAIN => return,
@@ -42,6 +45,7 @@ fn wake(s: *App) void {
         else => return,
     };
 }
+
 fn drainWake(s: *App, events: i16) !void {
     if (events != posix.POLL.IN) return error.WakeClosed;
     var buf: [256]u8 = undefined;
@@ -49,10 +53,12 @@ fn drainWake(s: *App, events: i16) !void {
         if (n == 0) return error.WakeClosed;
     } else |err| if (err != error.WouldBlock) return err;
 }
+
 fn resized(ptr: *anyopaque) void {
     const s: *App = @ptrCast(@alignCast(ptr));
     s.wake();
 }
+
 fn observe(ptr: *anyopaque, e: rt.Report) !void {
     const s: *App = @ptrCast(@alignCast(ptr));
     try s.view.mutex.lock(s.io);
@@ -99,9 +105,11 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
     }
     s.wake();
 }
+
 fn refusal(err: anyerror) []const u8 {
     return if (err == error.EffectsUnknown) "EffectsUnknown: verify before /ack-effects" else @errorName(err);
 }
+
 fn turn(s: *App, origin: rt.Origin, msg: ?[]const u8) void {
     defer {
         if (msg) |b| s.a.free(b);
@@ -116,22 +124,26 @@ fn turn(s: *App, origin: rt.Origin, msg: ?[]const u8) void {
         }
     };
 }
+
 fn startHuman(s: *App, msg: ?[]const u8) !void {
     const owned = if (msg) |b| try s.a.dupe(u8, b) else null;
     errdefer if (owned) |b| s.a.free(b);
     s.finished.store(false, .release);
     s.worker = try s.io.concurrent(turn, .{ s, .human, owned });
 }
+
 fn startBackground(s: *App) !void {
     s.finished.store(false, .release);
     s.worker = try s.io.concurrent(turn, .{ s, .background, null });
 }
+
 fn joinFinished(s: *App) !bool {
     if (s.worker == null or !s.finished.load(.acquire)) return true;
     s.worker.?.await(s.io);
     s.worker = null;
     return s.drain();
 }
+
 fn endTurn(s: *App) !void {
     if (!try s.joinFinished() or s.worker != null) return;
     if (s.engine.queue.readyMask(s.io) != 0 and !try s.drain()) return;
@@ -139,6 +151,7 @@ fn endTurn(s: *App) !void {
     if (s.engine.steered != 0) return s.startHuman(null);
     if (s.engine.canAutoWake()) try s.startBackground();
 }
+
 fn stop(s: *App) void {
     s.openers.cancel(s.io);
     if (s.worker) |*f| {
@@ -148,6 +161,7 @@ fn stop(s: *App) void {
     s.closeOverlay();
     s.editor.deinit(s.a);
 }
+
 fn drain(s: *App) !bool {
     s.engine.drainCommands() catch |err| switch (err) {
         error.NotCommittedBoundary, error.EffectsUnknown, error.TaskUnavailable => {
@@ -158,19 +172,23 @@ fn drain(s: *App) !bool {
     };
     return true;
 }
+
 fn ctl(s: *App, c: rt.Command) !bool {
     try s.engine.post(c);
     return s.worker != null or try s.drain();
 }
+
 fn note(s: *App, msg: []const u8) !void {
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     try s.view.note(msg);
 }
+
 fn closeOverlay(s: *App) void {
     if (s.overlay) |*o| o.deinit();
     s.overlay = null;
 }
+
 // Caller holds view.mutex across selection, archive lookup and modal replacement.
 fn openLog(s: *App, mode: enum { smart, logs, pager }) !bool {
     const count = s.view.calls.items.len;
@@ -198,6 +216,7 @@ fn openLog(s: *App, mode: enum { smart, logs, pager }) !bool {
     s.overlay = next;
     return true;
 }
+
 fn complete(s: *App) !void {
     const prefix = s.editor.bytes.items;
     if (!std.mem.startsWith(u8, prefix, "/")) return;
@@ -232,18 +251,22 @@ fn complete(s: *App) !void {
     }
     try s.note("no completion");
 }
+
 fn skillPrompt(a: A, skills: []const []const u8, line: []const u8) !?[]const u8 {
     const arg = std.mem.cutPrefix(u8, line, "/skill ") orelse return null;
     const name = std.mem.trim(u8, arg, " ");
     for (skills) |skill| if (std.mem.eql(u8, std.mem.sliceTo(skill, ' '), name)) return try a.print("Use skill {s}", .{skill});
     return null;
 }
+
 const theme_usage = "/theme [main|moon|dawn|mist] or /theme NAME (Tab)";
+
 fn localArg(line: []const u8, name: []const u8) ?[]const u8 {
     const rest = std.mem.cutPrefix(u8, line, name) orelse return null;
     if (rest.len > 0 and !std.ascii.isWhitespace(rest[0])) return null;
     return std.mem.trim(u8, rest, " \t\r\n");
 }
+
 fn copyBash(s: *App) !void {
     const ui = &s.view;
     const b = (try ui.copyBash()) orelse return;
@@ -264,6 +287,7 @@ fn copyBash(s: *App) !void {
     });
     try ui.copyDoc(&doc, doc.text.items);
 }
+
 fn submit(s: *App, raw: []const u8) !void {
     if (m.isBlank(raw)) return;
     const line = std.mem.trim(u8, raw, &std.ascii.whitespace);
@@ -363,23 +387,28 @@ fn submit(s: *App, raw: []const u8) !void {
     try s.editor.remember(s.a, raw);
     s.editor.clear(s.a);
 }
+
 const desktop = switch (builtin.os.tag) {
     .macos => .{ .opener = "open", .linux = false },
     .linux => .{ .opener = "xdg-open", .linux = true },
     else => @compileError("unsupported Hanu host"),
 };
+
 fn nonempty(env: *const std.process.Environ.Map, name: []const u8) bool {
     const value = env.get(name) orelse return false;
     return value.len != 0;
 }
+
 fn copyOnly(env: *const std.process.Environ.Map) bool {
     return nonempty(env, "SSH_CONNECTION") or nonempty(env, "SSH_TTY") or
         (desktop.linux and !nonempty(env, "DISPLAY") and !nonempty(env, "WAYLAND_DISPLAY"));
 }
+
 fn copyLink(s: *App, uri: []const u8, remote: bool) !void {
     try s.view.enqueueCopy(uri);
     try s.view.showFeedback(if (remote) "copied link (remote/no display)" else "copied link (opener unavailable)");
 }
+
 fn spawnOpener(s: *App, uri: []const u8) !std.process.Child {
     // Never search the (possibly tool-changed) cwd, or pass the provider key.
     var paths = std.mem.splitScalar(u8, s.engine.base.get("PATH") orelse "", ':');
@@ -411,6 +440,7 @@ fn spawnOpener(s: *App, uri: []const u8) !std.process.Child {
     }
     return error.FileNotFound;
 }
+
 /// The URI is interned until after stop joins this group. Only the TTY owner
 /// writes the queued OSC. Neither PATH lookup nor waiting holds the view lock.
 fn launch(s: *App, uri: []const u8, id: usize) void {
@@ -439,6 +469,7 @@ fn launch(s: *App, uri: []const u8, id: usize) void {
     };
     result = term == .exited and term.exited == 0;
 }
+
 fn syncPointer(s: *App) bool {
     const mouse = s.pointer orelse return false;
     const uri = if (s.terminal.window().readCell(mouse.col, mouse.row)) |cell| cell.link.uri else "";
@@ -447,6 +478,7 @@ fn syncPointer(s: *App) bool {
     s.terminal.setMouseShape(shape);
     return true;
 }
+
 fn mouseEvent(s: *App, mouse: input.Mouse) !void {
     s.pointer = mouse;
     switch (mouse.kind) {
@@ -485,6 +517,7 @@ fn mouseEvent(s: *App, mouse: input.Mouse) !void {
     }
     s.repaint = true;
 }
+
 pub fn event(s: *App, e: input.Event) !void {
     if (e == .mouse) return s.mouseEvent(e.mouse);
     // Placement ACKs are APCs too. Repainting in response to each one would
@@ -563,6 +596,7 @@ pub fn event(s: *App, e: input.Event) !void {
         },
     }
 }
+
 fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     _ = frame.reset(.retain_capacity);
     var size = try s.tty.getWinsize();
@@ -604,7 +638,9 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     // Keyboard, resize and phase changes wake poll without waiting for this timeout.
     return if (s.view.status == .working) View.frame_ms else -1;
 }
+
 const Ready = struct { count: usize, tty: bool, wake_events: i16 };
+
 fn waitReady(io: Io, tty_fd: posix.fd_t, wake_fd: posix.fd_t, timeout_ms: i32) !Ready {
     if (!builtin.os.tag.isDarwin()) {
         var fds = [_]posix.pollfd{ .{ .fd = tty_fd, .events = posix.POLL.IN }, .{ .fd = wake_fd, .events = posix.POLL.IN } };
@@ -614,12 +650,15 @@ fn waitReady(io: Io, tty_fd: posix.fd_t, wake_fd: posix.fd_t, timeout_ms: i32) !
     // On macOS/XNU, poll(2) on /dev/tty always returns POLLNVAL; select(2) supports /dev/tty.
     const DarwinSelect = struct {
         const FdSet = extern struct { bits: [32]u32 = @splat(0) };
+
         extern "c" fn select(nfds: c_int, readfds: ?*FdSet, writefds: ?*FdSet, errorfds: ?*FdSet, timeout: ?*std.c.timeval) c_int;
+
         fn set(s: *FdSet, fd: posix.fd_t) !void {
             if (fd < 0 or fd >= 1024) return error.SystemResources;
             const u: usize = @intCast(fd);
             s.bits[u >> 5] |= @as(u32, 1) << @as(u5, @intCast(u & 31));
         }
+
         fn isSet(s: *const FdSet, fd: posix.fd_t) bool {
             if (fd < 0 or fd >= 1024) return false;
             const u: usize = @intCast(fd);
@@ -650,6 +689,7 @@ fn waitReady(io: Io, tty_fd: posix.fd_t, wake_fd: posix.fd_t, timeout_ms: i32) !
         }
     }
 }
+
 fn loop(s: *App, initial: ?[]const u8) !void {
     var frame = std.heap.ArenaAllocator.init(s.a);
     defer frame.deinit();
@@ -693,6 +733,7 @@ fn loop(s: *App, initial: ?[]const u8) !void {
         }
     }
 }
+
 pub const Preferences = struct { theme: []const u8, config_dir: ?[]const u8, home: []const u8 };
 
 pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer) !void {
@@ -722,9 +763,33 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
         tty.writer().flush() catch {};
     }
     var graphics: media.Graphics = .{ .allocator = gpa, .vx = &vx, .writer = tty.writer() };
-    var app: App = .{ .a = gpa, .io = io, .engine = undefined, .view = .{ .a = gpa, .io = io, .host = host, .active = active, .home_dir = prefs.home, .graphics = &graphics, .role = opts.identity.role, .model = opts.model, .effort = opts.reasoning_effort }, .config_dir = prefs.config_dir, .skills = opts.skills, .wake_fds = fds, .terminal = &vx, .tty = &tty };
+    var app: App = .{
+        .a = gpa,
+        .io = io,
+        .engine = undefined,
+        .view = .{
+            .a = gpa,
+            .io = io,
+            .host = host,
+            .active = active,
+            .home_dir = prefs.home,
+            .graphics = &graphics,
+            .role = opts.identity.role,
+            .model = opts.model,
+            .effort = opts.reasoning_effort,
+        },
+        .config_dir = prefs.config_dir,
+        .skills = opts.skills,
+        .wake_fds = fds,
+        .terminal = &vx,
+        .tty = &tty,
+    };
     defer app.view.deinit();
-    var engine = try rt.init(gpa, io, dir, base, cwd, opts, resuming, .{ .ptr = &app, .receive = observe, .notifyIdle = resized });
+    var engine = try rt.init(gpa, io, dir, base, cwd, opts, resuming, .{
+        .ptr = &app,
+        .receive = observe,
+        .notifyIdle = resized,
+    });
     defer engine.deinit();
     app.engine = &engine;
     defer {
@@ -820,12 +885,18 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     try ui.update(.{ .status = .{ .working = .{} } });
     try ui.update(.{ .answer = "| Name | Count |\n|---|---:|\n| **界** | 5 |\n![alt](missing)" });
     for ([_]u16{ 1, 2, 3, 5, 9, 16, 31, 32, 80, 160 }) |cols| {
-        try vx.resize(t.allocator, &tty.writer, .{ .rows = @min(12, cols), .cols = cols, .x_pixel = 0, .y_pixel = 0 });
+        try vx.resize(t.allocator, &tty.writer, .{
+            .rows = @min(12, cols),
+            .cols = cols,
+            .x_pixel = 0,
+            .y_pixel = 0,
+        });
         try ui.render(a, vx.window(), &.{});
     }
     try t.expectEqual(pal.warning, vx.window().readCell(0, 8).?.style.fg);
     try t.expectEqualStrings("↳", vx.window().readCell(0, 9).?.char.grapheme);
 }
+
 test {
     _ = Overlay;
     _ = @import("render_text.zig");
@@ -844,7 +915,22 @@ test "a completed /skill command resolves to its advertised absolute path" {
 
 fn testApp(engine: *rt) App {
     const t = std.testing;
-    return .{ .a = t.allocator, .io = t.io, .engine = engine, .view = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" }, .skills = &.{"sample (/tmp/SKILL.md): test"}, .wake_fds = .{ -1, -1 }, .terminal = undefined, .tty = undefined };
+    return .{
+        .a = t.allocator,
+        .io = t.io,
+        .engine = engine,
+        .view = .{
+            .a = t.allocator,
+            .io = t.io,
+            .host = "local",
+            .model = "m",
+            .effort = "low",
+        },
+        .skills = &.{"sample (/tmp/SKILL.md): test"},
+        .wake_fds = .{ -1, -1 },
+        .terminal = undefined,
+        .tty = undefined,
+    };
 }
 
 test "wake hints coalesce on a full pipe, drain to WouldBlock, and distinguish closure" {
@@ -881,7 +967,11 @@ test "submit keeps draft bytes and cursor on rejection, clears only after accept
     defer tmp.cleanup();
     var env = std.process.Environ.Map.init(t.allocator);
     defer env.deinit();
-    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .session_id = "test", .model = "m" }, false, .{});
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
     defer engine.deinit();
     var s = testApp(&engine);
     defer s.view.deinit();
@@ -965,7 +1055,11 @@ test "theme completion, selection and cycling stay local even with a busy worker
     defer tmp.cleanup();
     var env = std.process.Environ.Map.init(t.allocator);
     defer env.deinit();
-    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .session_id = "test", .model = "m" }, false, .{});
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
     defer engine.deinit();
     var s = testApp(&engine);
     defer s.view.deinit();
@@ -1065,7 +1159,11 @@ test "smart Ctrl+P, /logs and /pager open the selected archive or inline output 
     defer tmp.cleanup();
     var env = std.process.Environ.Map.init(t.allocator);
     defer env.deinit();
-    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .session_id = "test", .model = "m" }, false, .{});
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
     defer engine.deinit();
     var s = testApp(&engine);
     defer s.view.deinit();
@@ -1081,7 +1179,15 @@ test "smart Ctrl+P, /logs and /pager open the selected archive or inline output 
     const path = "artifacts/1-" ++ @as([64]u8, @splat('b')) ++ ".log";
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "first full output\n" });
     try s.view.update(.{ .tool_call = .{ .call_id = "first", .args = .{ .command = "echo first" } } });
-    try s.view.update(.{ .tool_summary = .{ .id = "first", .output = "preview", .archive = path, .code = 0, .failed = false, .bytes = 18, .ms = 7 } });
+    try s.view.update(.{ .tool_summary = .{
+        .id = "first",
+        .output = "preview",
+        .archive = path,
+        .code = 0,
+        .failed = false,
+        .bytes = 18,
+        .ms = 7,
+    } });
     try s.decoder.feed(&s, "\x10b");
     try t.expectEqual(.pager, s.overlay.?.kind);
     try t.expectEqualStrings("first full output\n", s.overlay.?.body.text.items);
@@ -1094,7 +1200,14 @@ test "smart Ctrl+P, /logs and /pager open the selected archive or inline output 
 
     try s.view.update(.{ .answer = "between calls" });
     try s.view.update(.{ .tool_call = .{ .call_id = "last", .args = .{ .command = "echo last" } } });
-    try s.view.update(.{ .tool_summary = .{ .id = "last", .output = "last inline\n", .code = 0, .failed = false, .bytes = 12, .ms = 5 } });
+    try s.view.update(.{ .tool_summary = .{
+        .id = "last",
+        .output = "last inline\n",
+        .code = 0,
+        .failed = false,
+        .bytes = 12,
+        .ms = 5,
+    } });
     try s.decoder.feed(&s, "draft\x10");
     try t.expectEqual(.logs, s.overlay.?.kind);
     try t.expectEqual(1, s.overlay.?.selected);
@@ -1171,7 +1284,16 @@ test "wheel and keyboard close the pager on a short archive read" {
     for ([_][]const u8{ "\x1b[<65;3;4M", "\x1b[B" }) |keys| {
         const file = try tmp.dir.createFile(t.io, "log", .{ .read = true });
         try file.setLength(t.io, 1024 * 1024);
-        s.overlay = .{ .kind = .pager, .a = s.a, .archive = .{ .io = t.io, .file = file, .name = try s.a.dupe(u8, "log"), .size = try file.length(t.io) } };
+        s.overlay = .{
+            .kind = .pager,
+            .a = s.a,
+            .archive = .{
+                .io = t.io,
+                .file = file,
+                .name = try s.a.dupe(u8, "log"),
+                .size = try file.length(t.io),
+            },
+        };
         const o = &s.overlay.?;
         _ = try o.archive.?.window(s.a, &o.body, &o.info, .{ .raw = 0 });
         try file.setLength(t.io, 0);
@@ -1294,7 +1416,15 @@ test "SGR drag sends one OSC 52 only on release; plain click clears, Ctrl-C and 
     defer ar.deinit();
     const a = ar.allocator();
     var screen = try v.Screen.init(a, .{ .cols = 12, .rows = 10, .x_pixel = 0, .y_pixel = 0 });
-    const win: v.Window = .{ .screen = &screen, .width = 12, .height = 10, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const win: v.Window = .{
+        .screen = &screen,
+        .width = 12,
+        .height = 10,
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+    };
     try s.view.update(.{ .user = "abc界xyz" });
     try s.view.render(a, win, &s.editor);
     const drag = "\x1b[<0;6;2M\x1b[<32;4;2M";
@@ -1330,7 +1460,15 @@ test "SGR skips the margin and maps clicks and wheel to the first transcript row
     defer ar.deinit();
     const a = ar.allocator();
     var screen = try v.Screen.init(a, .{ .cols = 16, .rows = 10, .x_pixel = 0, .y_pixel = 0 });
-    const win: v.Window = .{ .screen = &screen, .width = 16, .height = 10, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const win: v.Window = .{
+        .screen = &screen,
+        .width = 16,
+        .height = 10,
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+    };
     try s.view.update(.{ .user = "first word\nb\nc\nd\ne\nf" });
     try s.view.render(a, win, &s.editor);
     try s.decoder.feed(&s, "\x1b[<64;4;2M");
@@ -1379,7 +1517,14 @@ test "local copy completes, chooses last complete fence or raw Bash, rejects ove
     try s.view.update(.{ .answer = answer });
     try s.view.update(.{ .answer = " " });
     const raw = "hello\n[meter reading]\n";
-    try s.view.update(.{ .tool_summary = .{ .id = "a", .output = raw, .code = 0, .failed = false, .bytes = raw.len, .ms = 1 } });
+    try s.view.update(.{ .tool_summary = .{
+        .id = "a",
+        .output = raw,
+        .code = 0,
+        .failed = false,
+        .bytes = raw.len,
+        .ms = 1,
+    } });
     for ([_][]const u8{ "/copy\r", "/copy c\t\r", "/copy b\t\r" }, [_][]const u8{ answer, "  code\n~~~\n", raw }) |keys, text| {
         try s.decoder.feed(&s, keys);
         const record = try proto.clipboard(t.allocator, text);
@@ -1437,7 +1582,14 @@ test "real TAB and four spaces stay distinct in OSC 52 for answer, code, Bash an
     const body = "all:\n\techo a\n    echo b\n";
     const answer = "\tbefore\n  ```make\n" ++ body ++ "  ```";
     try s.view.update(.{ .answer = "\tbefore\r\n  ```make\r\nall:\r\n\t\x1b[31mecho a\x1b[0m\r\n    echo b\r\n  ```" });
-    try s.view.update(.{ .tool_summary = .{ .id = "x", .output = body, .code = 0, .failed = false, .bytes = body.len, .ms = 1 } });
+    try s.view.update(.{ .tool_summary = .{
+        .id = "x",
+        .output = body,
+        .code = 0,
+        .failed = false,
+        .bytes = body.len,
+        .ms = 1,
+    } });
     try t.expectEqualStrings("all:\n    echo a\n    echo b\n", s.view.callAt(0).doc.text.items);
     for ([_][]const u8{ "/copy\r", "/copy code\r", "/copy bash\r", "/pager\ry" }, [_][]const u8{ answer, body, body, body }) |keys, expected| {
         try s.decoder.feed(&s, keys);
@@ -1487,7 +1639,14 @@ test "ordered starts repair missing or out-of-order ready calls, anchors and ope
                 try observe(&s, .{ .tool_call = call });
                 try observe(&s, .{ .tool_started = call.call_id });
             }
-            try observe(&s, .{ .tool_summary = .{ .id = call.call_id, .output = if (i == 0) "A" else "B", .code = if (i == 0) 0 else 7, .failed = i != 0, .bytes = 1, .ms = 3 } });
+            try observe(&s, .{ .tool_summary = .{
+                .id = call.call_id,
+                .output = if (i == 0) "A" else "B",
+                .code = if (i == 0) 0 else 7,
+                .failed = i != 0,
+                .bytes = 1,
+                .ms = 3,
+            } });
             try t.expectEqual(i + 1, s.view.callAt(i).ordinal);
             try t.expectEqualStrings(call.args.command, s.view.callAt(i).cmd);
         }
@@ -1518,7 +1677,11 @@ test "whole-output copy refuses a live tail, incomplete log and length mismatch"
     defer tmp.cleanup();
     var env = std.process.Environ.Map.init(t.allocator);
     defer env.deinit();
-    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .session_id = "test", .model = "m" }, false, .{});
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
     defer engine.deinit();
     var s = testApp(&engine);
     defer s.view.deinit();
@@ -1538,7 +1701,16 @@ test "whole-output copy refuses a live tail, incomplete log and length mismatch"
     const max = proto.max_clipboard;
     for ([_]u64{ 4, 999, max + 1, max, max - 1 }, 0..) |total, i| {
         if (i >= 2) try file.setLength(t.io, total);
-        try s.view.update(.{ .tool_summary = .{ .id = "x", .output = "omitted", .archive = path, .log_incomplete = i == 0, .code = 0, .failed = false, .bytes = total, .ms = 0 } });
+        try s.view.update(.{ .tool_summary = .{
+            .id = "x",
+            .output = "omitted",
+            .archive = path,
+            .log_incomplete = i == 0,
+            .code = 0,
+            .failed = false,
+            .bytes = total,
+            .ms = 0,
+        } });
         try s.decoder.feed(&s, "/copy bash\r");
         if (i < 3) {
             try t.expect(s.view.pending.items.len == 0);
@@ -1567,12 +1739,28 @@ test "log filters restore original ordinal, query, issues and scroll position fr
     defer ar.deinit();
     const a = ar.allocator();
     var screen = try v.Screen.init(a, .{ .cols = 80, .rows = 7, .x_pixel = 0, .y_pixel = 0 });
-    const w: v.Window = .{ .screen = &screen, .width = 80, .height = 7, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const w: v.Window = .{
+        .screen = &screen,
+        .width = 80,
+        .height = 7,
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+    };
     const pal = s.view.palette();
     for (1..21) |n| {
         const id = try a.print("id{d}", .{n});
         try observe(&s, .{ .tool_call = .{ .call_id = id, .args = .{ .command = try a.print("command\nbody-{d}", .{n}) } } });
-        try observe(&s, .{ .tool_summary = .{ .id = id, .output = try a.print("\x1b[31mApple {d}\x1b[0m", .{n}), .code = if (n % 2 == 0) 5 else 0, .failed = n % 2 == 0, .log_incomplete = n == 1, .bytes = 12, .ms = 10 } });
+        try observe(&s, .{ .tool_summary = .{
+            .id = id,
+            .output = try a.print("\x1b[31mApple {d}\x1b[0m", .{n}),
+            .code = if (n % 2 == 0) 5 else 0,
+            .failed = n % 2 == 0,
+            .log_incomplete = n == 1,
+            .bytes = 12,
+            .ms = 10,
+        } });
     }
     try s.decoder.feed(&s, "draft\x10f/apple");
     try s.overlay.?.render(a, w, pal);
@@ -1652,7 +1840,13 @@ test "unknown effects block steering restart before and after acknowledgement" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const env = std.process.Environ.Map.init(t.allocator);
-    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{ .interactive = true, .identity = .{ .role = .advisor }, .link = .{ .url = "http://fixture.invalid", .key = "fixture" }, .session_id = "test", .model = "m" }, false, .{});
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .interactive = true,
+        .identity = .{ .role = .advisor },
+        .link = .{ .url = "http://fixture.invalid", .key = "fixture" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
     defer engine.deinit();
     var s = testApp(&engine);
     defer s.view.deinit();
@@ -1681,7 +1875,11 @@ test "background pager shares copy and mouse selection but never binds a Bash ca
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const env = std.process.Environ.Map.init(t.allocator);
-    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .session_id = "test", .model = "m" }, false, .{});
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
     defer engine.deinit();
     var s = testApp(&engine);
     defer s.view.deinit();
@@ -1690,7 +1888,15 @@ test "background pager shares copy and mouse selection but never binds a Bash ca
     defer ar.deinit();
     const a = ar.allocator();
     var screen = try v.Screen.init(a, .{ .cols = 96, .rows = 14, .x_pixel = 0, .y_pixel = 0 });
-    const win: v.Window = .{ .screen = &screen, .width = 96, .height = 14, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const win: v.Window = .{
+        .screen = &screen,
+        .width = 96,
+        .height = 14,
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+    };
     for ([_][]const u8{ "a", "b" }) |id| try s.view.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = "other" } } });
     const text = "data from archive";
     const task_id = "bg-2-1-1";
@@ -1698,7 +1904,18 @@ test "background pager shares copy and mouse selection but never binds a Bash ca
     const path = try m.task.archivePath(&buf, task_id);
     try tmp.dir.createDirPath(t.io, "artifacts/bg");
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = text });
-    try s.view.update(.{ .background_result = .{ .id = task_id, .archive = path, .branch_ref = &m.BlobHash.of("main").hex(), .origin_head = @fromBackingInt(1), .observed_bytes = text.len, .saved_bytes = text.len, .duration_ms = 1, .log_incomplete = false, .status = .exited, .exit_code = 0 } });
+    try s.view.update(.{ .background_result = .{
+        .id = task_id,
+        .archive = path,
+        .branch_ref = &m.BlobHash.of("main").hex(),
+        .origin_head = @fromBackingInt(1),
+        .observed_bytes = text.len,
+        .saved_bytes = text.len,
+        .duration_ms = 1,
+        .log_incomplete = false,
+        .status = .exited,
+        .exit_code = 0,
+    } });
     try s.submit(" /pager\t" ++ task_id ++ " ");
     const o = &s.overlay.?;
     try t.expect(o.background and o.focusedCall() == null);
@@ -1721,6 +1938,7 @@ test "endTurn prioritizes steering over wake and never steals a live editor draf
     const t = std.testing;
     const Trace = struct {
         users: usize = 0,
+
         fn receive(ptr: *anyopaque, e: rt.Report) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (e == .user) {
@@ -1777,7 +1995,13 @@ test "missing credential consumes queued steering once and leaves endTurn idle" 
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const env = std.process.Environ.Map.init(t.allocator);
-    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{ .interactive = true, .identity = .{ .role = .advisor }, .link = .{ .url = "http://fixture.invalid", .key = "" }, .session_id = "test", .model = "m" }, false, .{});
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .interactive = true,
+        .identity = .{ .role = .advisor },
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
     defer engine.deinit();
     var s = testApp(&engine);
     defer s.view.deinit();

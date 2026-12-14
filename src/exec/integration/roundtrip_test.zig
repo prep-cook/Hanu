@@ -1,10 +1,12 @@
 //! Offline composition fixture, a distinct module from all three production roots.
+
 const std = @import("std");
 const m = @import("hanu_model");
 const Store = @import("hanu_store");
 const bash = @import("hanu_exec");
 const t = std.testing;
 const Io = std.Io;
+
 test "two closed local turns across restart, atomic good/bad edits, real dual-pipe spill" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -24,7 +26,12 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
     const start = try work.realPathFileAlloc(t.io, ".", a);
     var stop = bash.Cancellation.init(false);
     {
-        var s = try Store.create(t.allocator, t.io, root, .{ .initial_shell = .{ .cwd = start }, .base_env_hash = base_hash, .model = "offline", .prompt_hash = m.BlobHash.of("prompt") }, .agent);
+        var s = try Store.create(t.allocator, t.io, root, .{
+            .initial_shell = .{ .cwd = start },
+            .base_env_hash = base_hash,
+            .model = "offline",
+            .prompt_hash = m.BlobHash.of("prompt"),
+        }, .agent);
         defer s.close();
         const guard = try s.begin(a, .human);
         var spill = Io.Writer.fixed(&.{});
@@ -34,7 +41,14 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
             \\printf 'first'
         };
         try s.markIntent(guard, .{ .call_id = "one", .command = spec.command, .cwd = start });
-        const result = try bash.run(a, t.io, &base, (try s.snapshot(a)).shell, spec, .{ .cancel = &stop, .call_id = "one", .scratch = root, .host_env = &.{.{ .key = "HANU_CONTEXT_FILE", .value = try s.draftPath(a, guard) }}, .spill = &spill, .spill_path = "unused" });
+        const result = try bash.run(a, t.io, &base, (try s.snapshot(a)).shell, spec, .{
+            .cancel = &stop,
+            .call_id = "one",
+            .scratch = root,
+            .host_env = &.{.{ .key = "HANU_CONTEXT_FILE", .value = try s.draftPath(a, guard) }},
+            .spill = &spill,
+            .spill_path = "unused",
+        });
         try t.expectEqual(@as(?u8, 0), result.exit_code);
         const commit = try s.commit(guard, &.{ .{ .user_message = .{ .text = "setup" } }, .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "one", .args = spec }} } }, .{ .tool_exec = result } }, 1000);
         try t.expect(commit.diagnostic == null and s.tree().nodes[1].kind == .context_edit);
@@ -56,7 +70,14 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
         defer file.close(t.io);
         var writer = file.writerStreaming(t.io, &.{});
         try s.markIntent(g, .{ .call_id = "two", .command = spec.command, .cwd = pre.shell.cwd });
-        const result = try bash.run(a, t.io, &base, pre.shell, spec, .{ .cancel = &stop, .call_id = "two", .scratch = root, .host_env = &.{.{ .key = "HANU_CONTEXT_FILE", .value = try s.draftPath(a, g) }}, .spill = &writer.interface, .spill_path = path });
+        const result = try bash.run(a, t.io, &base, pre.shell, spec, .{
+            .cancel = &stop,
+            .call_id = "two",
+            .scratch = root,
+            .host_env = &.{.{ .key = "HANU_CONTEXT_FILE", .value = try s.draftPath(a, g) }},
+            .spill = &writer.interface,
+            .spill_path = path,
+        });
         try t.expectEqual(@as(?u8, 0), result.exit_code);
         try t.expect(!result.log_incomplete);
         try t.expectEqual(@as(u64, 80000), result.total_bytes);

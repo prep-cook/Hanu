@@ -1,7 +1,9 @@
 //! Plain host facts. Quote untrusted fields as data, not terminal instructions.
+
 const std = @import("std");
 const m = @import("types.zig");
 const A = std.mem.Allocator;
+
 const Text = std.ArrayList(u8);
 
 pub const workspace = "Workspace files and Git are NOT reverted.";
@@ -184,6 +186,7 @@ pub fn editSummary(a: A, e: m.EditSummary) ![]const u8 {
 pub fn background(a: A, res: m.BackgroundResult) ![]const u8 {
     return a.print("bg {s} · origin #{d} · {t}{s} · {d}ms · saved {d}/{d} B · {s}{s}", .{ res.id, @backingInt(res.origin_head), res.status, if (res.exit_code) |code| try a.print(":{d}", .{code}) else "", res.duration_ms, res.saved_bytes, res.observed_bytes, res.archive orelse "no archive", if (res.log_incomplete) " (incomplete)" else "" });
 }
+
 pub fn unknownBackground(a: A, id: []const u8) ![]const u8 {
     return a.print("EffectsUnknown: bg {s} may have run. Check external processes and workspace before /ack-effects. No automatic rerun or rollback.", .{id});
 }

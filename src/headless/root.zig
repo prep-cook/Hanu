@@ -1,4 +1,5 @@
 //! A renderer and input source for the same runtime that a TUI can drive.
+
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -7,6 +8,7 @@ const linux = std.os.linux;
 const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
 const proto = @import("term_proto");
+
 const View = struct {
     a: std.mem.Allocator,
     out: *Io.Writer,
@@ -22,6 +24,7 @@ const View = struct {
         try v.out.writeAll(try proto.printable(a, text));
         try v.out.writeByte('\n');
     }
+
     fn plain(v: *View, a: std.mem.Allocator, e: rt.Report) !void {
         const text = switch (e) {
             .tool_call => |c| {
@@ -58,7 +61,11 @@ const View = struct {
                 v.call.clearRetainingCapacity();
                 if (turn.text.len != 0) try v.line(a, turn.text);
                 try v.line(a, try a.print("[" ++ m.feedback.incomplete ++ " · {s}]", .{turn.reason}));
-                for (turn.calls) |call| try v.line(a, try m.feedback.toolLine(a, .{ .call_id = call.call_id, .command = call.args.command, .state = .not_started }));
+                for (turn.calls) |call| try v.line(a, try m.feedback.toolLine(a, .{
+                    .call_id = call.call_id,
+                    .command = call.args.command,
+                    .state = .not_started,
+                }));
                 return;
             },
             .interrupted => |event| try m.feedback.interrupted(a, event),
@@ -83,6 +90,7 @@ const View = struct {
         };
         try v.line(a, text);
     }
+
     fn emit(ptr: *anyopaque, e: rt.Report) !void {
         const v: *View = @ptrCast(@alignCast(ptr));
         var ar = std.heap.ArenaAllocator.init(v.a);
@@ -103,9 +111,11 @@ const View = struct {
         }
     }
 };
+
 fn parse(line: []const u8) !rt.Command {
     return try rt.control(line) orelse .{ .steer = line };
 }
+
 fn input(r: *rt) error{TuiOnly}!void {
     var buf: [4096]u8 = undefined;
     var line: std.ArrayList(u8) = .empty;
@@ -145,6 +155,7 @@ fn input(r: *rt) error{TuiOnly}!void {
     }
     if (refused) return error.TuiOnly;
 }
+
 // The source is owned by this run. Neither handler borrows a descriptor or a Runtime.
 const Interrupt = switch (builtin.os.tag) {
     .linux => struct {
@@ -156,18 +167,22 @@ const Interrupt = switch (builtin.os.tag) {
             const pid = linux.getpid();
             if (linux.gettid() != pid) _ = linux.tgkill(pid, pid, .INT);
         }
+
         fn changeMask(how: u32, set: *const posix.sigset_t) !posix.sigset_t {
             var old: posix.sigset_t = undefined;
             posix.sigprocmask(how, set, &old);
             return old;
         }
+
         fn open(mask: *const posix.sigset_t) !@This() {
             const fd = try posix.signalfd(-1, mask, linux.SFD.CLOEXEC | linux.SFD.NONBLOCK);
             return .{ .fds = .{ .{ .fd = fd, .events = posix.POLL.IN }, undefined } };
         }
+
         fn watch(s: *@This(), done: posix.fd_t, _: *const posix.sigset_t) !void {
             s.fds[1] = .{ .fd = done, .events = posix.POLL.IN };
         }
+
         fn interrupted(s: *@This()) !bool {
             var info: linux.signalfd_siginfo = undefined;
             while (try posix.poll(&s.fds, -1) != 0 and s.fds[0].revents != 0) {
@@ -181,6 +196,7 @@ const Interrupt = switch (builtin.os.tag) {
             }
             return false;
         }
+
         fn close(s: @This(), _: *const posix.sigset_t) void {
             _ = linux.close(s.fds[0].fd);
         }
@@ -204,15 +220,18 @@ const Interrupt = switch (builtin.os.tag) {
     },
     .macos => struct {
         const c = std.c;
+
         fd: posix.fd_t,
 
         // Catch, don't ignore: execve must restore SIG_DFL in Bash.
         fn handler(_: posix.SIG) callconv(.c) void {}
+
         fn changeMask(how: c_int, set: *const posix.sigset_t) !posix.sigset_t {
             var old: posix.sigset_t = undefined;
             if (c.pthread_sigmask(how, set, &old) != 0) return error.SignalMaskFailed;
             return old;
         }
+
         fn open(_: *const posix.sigset_t) !@This() {
             const fd = c.kqueue();
             if (fd < 0) return error.NoWakeDescriptor;
@@ -224,9 +243,17 @@ const Interrupt = switch (builtin.os.tag) {
             };
             // Subscribe before session recovery and the first flush, not just before the worker.
             const source: @This() = .{ .fd = fd };
-            _ = try source.kevent(&.{.{ .ident = @backingInt(posix.SIG.INT), .filter = c.EVFILT.SIGNAL, .flags = c.EV.ADD | c.EV.CLEAR, .fflags = 0, .data = 0, .udata = 0 }}, &.{});
+            _ = try source.kevent(&.{.{
+                .ident = @backingInt(posix.SIG.INT),
+                .filter = c.EVFILT.SIGNAL,
+                .flags = c.EV.ADD | c.EV.CLEAR,
+                .fflags = 0,
+                .data = 0,
+                .udata = 0,
+            }}, &.{});
             return source;
         }
+
         fn kevent(s: @This(), changes: []const posix.Kevent, events: []posix.Kevent) !usize {
             while (true) {
                 const n = c.kevent(s.fd, changes.ptr, @intCast(changes.len), events.ptr, @intCast(events.len), null);
@@ -237,10 +264,19 @@ const Interrupt = switch (builtin.os.tag) {
                 }
             }
         }
+
         fn watch(s: @This(), done: posix.fd_t, mask: *const posix.sigset_t) !void {
-            _ = try s.kevent(&.{.{ .ident = @intCast(done), .filter = c.EVFILT.READ, .flags = c.EV.ADD, .fflags = 0, .data = 0, .udata = 0 }}, &.{});
+            _ = try s.kevent(&.{.{
+                .ident = @intCast(done),
+                .filter = c.EVFILT.READ,
+                .flags = c.EV.ADD,
+                .fflags = 0,
+                .data = 0,
+                .udata = 0,
+            }}, &.{});
             _ = try changeMask(posix.SIG.UNBLOCK, mask);
         }
+
         fn interrupted(s: @This()) !bool {
             var events: [2]posix.Kevent = undefined;
             while (true) {
@@ -261,6 +297,7 @@ const Interrupt = switch (builtin.os.tag) {
                 if (signal) return true;
             }
         }
+
         fn close(s: @This(), mask: *const posix.sigset_t) void {
             // Block across teardown and restoration of the saved disposition.
             _ = changeMask(posix.SIG.BLOCK, mask) catch |err| std.log.err("blocking SIGINT: {t}", .{err});
@@ -269,9 +306,11 @@ const Interrupt = switch (builtin.os.tag) {
     },
     else => @compileError("unsupported headless signal source"),
 };
+
 fn restoreMask(old: *const posix.sigset_t) void {
     _ = Interrupt.changeMask(posix.SIG.SETMASK, old) catch |err| std.log.err("restoring signal mask: {t}", .{err});
 }
+
 fn drive(r: *rt, msg: []const u8, mask: *const posix.sigset_t, done: posix.fd_t) anyerror!void {
     defer Io.Threaded.closeFd(done); // pollable completion, including errors
     const old = try Interrupt.changeMask(posix.SIG.UNBLOCK, mask);
@@ -284,13 +323,18 @@ fn drive(r: *rt, msg: []const u8, mask: *const posix.sigset_t, done: posix.fd_t)
     try result;
     return read;
 }
+
 pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, prompt: ?[]const u8, json: bool, out: *Io.Writer) !void {
     var mask = posix.sigemptyset();
     posix.sigaddset(&mask, .INT);
     const old = try Interrupt.changeMask(posix.SIG.BLOCK, &mask);
     defer restoreMask(&old);
     var previous: posix.Sigaction = undefined;
-    const action: posix.Sigaction = .{ .handler = .{ .handler = Interrupt.handler }, .mask = posix.sigemptyset(), .flags = posix.SA.RESTART };
+    const action: posix.Sigaction = .{
+        .handler = .{ .handler = Interrupt.handler },
+        .mask = posix.sigemptyset(),
+        .flags = posix.SA.RESTART,
+    };
     if (posix.errno(posix.system.sigaction(.INT, &action, &previous)) != .SUCCESS) return error.SignalActionFailed;
     defer posix.sigaction(.INT, &previous, null);
     var source = try Interrupt.open(&mask);
@@ -306,7 +350,13 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
     };
     const uts = posix.uname();
     const host = proto.host(std.mem.sliceTo(&uts.nodename, 0));
-    var view: View = .{ .a = gpa, .out = out, .tty = if (tty != null) &tw.interface else null, .host = host, .json = json };
+    var view: View = .{
+        .a = gpa,
+        .out = out,
+        .tty = if (tty != null) &tw.interface else null,
+        .host = host,
+        .json = json,
+    };
     defer view.call.deinit(gpa);
     var noninteractive = opts;
     noninteractive.interactive = false;
@@ -369,6 +419,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
     while (try source.interrupted()) try engine.post(.cancel);
     try worker.await(io);
 }
+
 test "idle, startup error and local command restore the prior SIGINT action and thread mask" {
     const t = std.testing;
     const Prior = struct {
@@ -377,7 +428,11 @@ test "idle, startup error and local command restore the prior SIGINT action and 
     var action_mask = posix.sigemptyset();
     posix.sigaddset(&action_mask, .HUP);
     var saved: posix.Sigaction = undefined;
-    posix.sigaction(.INT, &.{ .handler = .{ .handler = Prior.handler }, .mask = action_mask, .flags = posix.SA.NODEFER }, &saved);
+    posix.sigaction(.INT, &.{
+        .handler = .{ .handler = Prior.handler },
+        .mask = action_mask,
+        .flags = posix.SA.NODEFER,
+    }, &saved);
     defer posix.sigaction(.INT, &saved, null);
     var before: posix.Sigaction = undefined;
     posix.sigaction(.INT, null, &before); // Include any kernel-added flags.
@@ -385,7 +440,11 @@ test "idle, startup error and local command restore the prior SIGINT action and 
     posix.sigaddset(&mask, .WINCH);
     const original = try Interrupt.changeMask(posix.SIG.SETMASK, &mask);
     defer restoreMask(&original);
-    const opts: rt.Options = .{ .model = "local", .session_id = "s", .link = .{ .url = "http://fixture.invalid", .key = "" } };
+    const opts: rt.Options = .{
+        .model = "local",
+        .session_id = "s",
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+    };
     const env = std.process.Environ.Map.init(t.allocator);
     for ([_]enum { idle, fail, control }{ .idle, .fail, .control }) |case| {
         var tmp = t.tmpDir(.{});
@@ -408,6 +467,7 @@ test "idle, startup error and local command restore the prior SIGINT action and 
         try t.expectEqual(mask, try Interrupt.changeMask(posix.SIG.BLOCK, &posix.sigemptyset()));
     }
 }
+
 test "busy headless commands share one control input" {
     try std.testing.expect((try parse("/retry off")).retry.? == false);
     try std.testing.expect((try parse("/cancel")) == .cancel);

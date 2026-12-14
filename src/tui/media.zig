@@ -1,5 +1,6 @@
 //! Local-only previews. A document owns its cards across reflow and streaming edits.
 //! The TTY owner alone uploads, places and deletes images (including after rollback).
+
 const std = @import("std");
 const v = @import("vaxis");
 const t = @import("theme.zig");
@@ -7,6 +8,7 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const mem = std.mem;
 const Image = v.zigimg.Image;
+
 const RGB = [3]u8;
 const RGBA = v.zigimg.color.Rgba32;
 const max_bytes = 8 * 1024 * 1024;
@@ -49,6 +51,7 @@ pub const Cache = struct {
             } else a.destroy(card);
         }
     }
+
     pub fn get(c: *Cache, a: A, alt: []const u8, path: []const u8) !*Card {
         var it = c.head;
         while (it) |card| : (it = card.next) {
@@ -113,6 +116,7 @@ fn dimensions(b: []const u8) ?[2]u32 {
 }
 
 const Size = struct { w: usize, h: usize };
+
 fn fit(w: usize, h: usize, cols: usize, rows: usize) Size {
     const x = @min(w, cols);
     const y = @min(h, rows);
@@ -187,7 +191,12 @@ pub const Card = struct {
         const dir = Io.Dir.cwd();
         if ((try dir.statFile(io, full, .{})).kind != .file) return error.InvalidSize;
         const bytes = blk: {
-            const fd = try std.posix.openat(dir.handle, full, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true, .NOCTTY = true }, 0);
+            const fd = try std.posix.openat(dir.handle, full, .{
+                .ACCMODE = .RDONLY,
+                .CLOEXEC = true,
+                .NONBLOCK = true,
+                .NOCTTY = true,
+            }, 0);
             const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
             defer file.close(io);
             const stat = try file.stat(io);
@@ -215,6 +224,7 @@ pub const Card = struct {
         card.source = fit(img.width, img.height, max_cols * 12, max_rows * 24);
         card.pixels = try sample(a, img.pixels.rgba32, img.width, img.height, card.source);
     }
+
     pub fn layout(card: *Card, a: A, width: u16) !void {
         if (card.pixels.len == 0) return;
         const size = fit(card.width, card.height, @min(max_cols, @max(1, width -| 4)), max_rows * 2);
@@ -226,6 +236,7 @@ pub const Card = struct {
         card.cols = @intCast(size.w);
         card.rows = @intCast(rows);
     }
+
     fn transmit(card: *Card, g: *Graphics, surface: RGB) !void {
         card.upload_surface = surface;
         const pixels = try g.allocator.alloc(RGB, card.pixels.len);
@@ -234,6 +245,7 @@ pub const Card = struct {
         const img = try Image.fromRawPixelsOwned(card.source.w, card.source.h, mem.sliceAsBytes(pixels), .rgb24);
         card.native = try g.vx.transmitImage(g.allocator, g.writer, &img, .rgb);
     }
+
     pub fn paint(card: *Card, pal: *const t.Palette, graphics: ?*Graphics, w: v.Window, y: u16, line: u16) void {
         const border: v.Style = .{ .fg = pal.border };
         const edge = @min(w.width, @max(card.cols + 4, card.label_width +| 7));

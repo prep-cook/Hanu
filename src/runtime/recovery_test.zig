@@ -1,4 +1,5 @@
 //! Exercise the public owner/observer API with a real SSE peer and real Bash.
+
 const std = @import("std");
 const t = std.testing;
 const Io = std.Io;
@@ -65,6 +66,7 @@ fn serve(listener: *Io.net.Server, replies: []const []const u8, hold: bool) !voi
         if (hold) try t.expectError(error.EndOfStream, reader.interface.takeByte());
     }
 }
+
 fn exercise(trace: *Trace, dir: Io.Dir, replies: []const []const u8, failure: ?anyerror) !void {
     const a = trace.a;
     const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
@@ -97,6 +99,7 @@ fn exercise(trace: *Trace, dir: Io.Dir, replies: []const []const u8, failure: ?a
 fn complete(comptime items: []const u8) []const u8 {
     return "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[" ++ items ++ "],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n";
 }
+
 const sealed =
     \\data: {"type":"response.output_text.delta","delta":"draft"}
     \\
@@ -221,11 +224,19 @@ test "only explicit idle ack unlocks a recovered session; refusals do not flash 
     defer ar.deinit();
     const a = ar.allocator();
     var base = std.process.Environ.Map.init(a);
-    const opts: R.Options = .{ .model = "offline", .session_id = "s", .link = .{ .url = "http://fixture.invalid", .key = "" } };
+    const opts: R.Options = .{
+        .model = "offline",
+        .session_id = "s",
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+    };
     {
         var r = try R.init(t.allocator, t.io, tmp.dir, &base, "/", opts, false, .{});
         defer r.deinit();
-        try r.session.markIntent(try r.session.begin(a, .human), .{ .call_id = "crash", .command = "touch unknown", .cwd = "/" });
+        try r.session.markIntent(try r.session.begin(a, .human), .{
+            .call_id = "crash",
+            .command = "touch unknown",
+            .cwd = "/",
+        });
     }
     var trace: Trace = .{ .a = a };
     var r = try R.init(t.allocator, t.io, tmp.dir, &base, "/", opts, true, .{ .ptr = &trace, .receive = Trace.observe });
@@ -298,7 +309,14 @@ test "an edit stales only its own measurement across dispatch, commit, resume, r
     try t.expectEqual(0, stale.file.users);
     try t.expectEqual(1, stale.file.notes);
     try t.expectEqual(3, stale.file.rows);
-    try t.expectEqualDeep(m.EditSummary{ .before_bytes = first.file.bytes, .before_rows = 3, .after_bytes = draft.len, .after_rows = 1, .after_notes = 1, .users_removed = 1 }, edits.items[0]);
+    try t.expectEqualDeep(m.EditSummary{
+        .before_bytes = first.file.bytes,
+        .before_rows = 3,
+        .after_bytes = draft.len,
+        .after_rows = 1,
+        .after_notes = 1,
+        .users_removed = 1,
+    }, edits.items[0]);
     try t.expectEqual(3, trace.dispatches.items.len);
     const live = trace.dispatches.items[2];
     try t.expect(!live.last_stale);
@@ -309,7 +327,11 @@ test "an edit stales only its own measurement across dispatch, commit, resume, r
 
     var env = std.process.Environ.Map.init(a);
     try env.put("PATH", t.environ.getPosix("PATH").?);
-    const opts: R.Options = .{ .model = "local", .session_id = "s", .link = .{ .url = "http://fixture.invalid", .key = "" } };
+    const opts: R.Options = .{
+        .model = "local",
+        .session_id = "s",
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+    };
     var r = try R.init(t.allocator, t.io, tmp.dir, &env, "/", opts, true, .{});
     defer r.deinit();
     try t.expectEqualDeep(last, r.budget);

@@ -1,4 +1,5 @@
 //! Display-only command lines. Never substitute these for a call's command.
+
 const std = @import("std");
 const v = @import("vaxis");
 const Doc = @import("render_text.zig");

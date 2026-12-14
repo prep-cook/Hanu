@@ -1,16 +1,20 @@
 //! Incremental SSE field parsing, independent of HTTP chunk boundaries. Only blank lines dispatch.
+
 const std = @import("std");
 const A = std.mem.Allocator;
 const limit = @import("wire_ws.zig").limit;
+
 pub const Frames = struct {
     line: std.ArrayList(u8) = .empty,
     data: std.ArrayList(u8) = .empty,
     first: bool = true,
     after_cr: bool = false,
+
     pub fn deinit(s: *Frames, a: A) void {
         s.line.deinit(a);
         s.data.deinit(a);
     }
+
     pub fn next(s: *Frames, a: A, r: *std.Io.Reader) ![]const u8 {
         s.data.clearRetainingCapacity();
         var field = false;

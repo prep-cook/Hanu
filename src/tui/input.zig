@@ -1,9 +1,11 @@
 //! Byte framing and editor semantics are separate: in a paste, CR/LF are text, not keys.
+
 const std = @import("std");
 const v = @import("vaxis");
 const m = @import("hanu_model");
 const A = std.mem.Allocator;
 const mem = std.mem;
+
 pub const Mouse = struct {
     kind: enum { press, release, drag, move, wheel_up, wheel_down },
     button: enum { left, middle, right, none },
@@ -46,7 +48,14 @@ pub const Mouse = struct {
     }
 };
 
-pub const Event = union(enum) { key: struct { k: v.Key, pasted: bool }, mouse: Mouse, keyboard, graphics, query };
+pub const Event = union(enum) {
+    key: struct { k: v.Key, pasted: bool },
+    mouse: Mouse,
+    keyboard,
+    graphics,
+    query,
+};
+
 pub const Decoder = struct {
     buf: [512]u8 = undefined,
     len: usize = 0,
@@ -56,10 +65,13 @@ pub const Decoder = struct {
     skip: enum { none, csi, string } = .none,
     discard_mouse: bool = false,
     was_esc: bool = false,
+
     const end = "\x1b[201~";
+
     fn key(s: *Decoder, h: anytype, k: v.Key) !void {
         try h.event(.{ .key = .{ .k = k, .pasted = s.pasting } });
     }
+
     /// Only a bounded numeric keyboard CSI is delegated to the vaxis key parser. Mouse
     /// coordinates and unrecognized terminal replies never enter the text editor.
     fn seq(s: *Decoder, h: anytype, b: []const u8) !void {
@@ -96,6 +108,7 @@ pub const Decoder = struct {
             try s.key(h, e.key_press);
         };
     }
+
     fn step(s: *Decoder, h: anytype, b: []const u8) !usize {
         if (s.discard_mouse) {
             // Retain one byte so an unterminated overlong report still expires.
@@ -229,6 +242,7 @@ pub const Decoder = struct {
         };
         return 1;
     }
+
     pub fn feed(s: *Decoder, h: anytype, bytes: []const u8) !void {
         var rest = bytes;
         while (rest.len != 0) {
@@ -246,13 +260,30 @@ pub const Decoder = struct {
             s.len -= used;
         }
     }
+
     pub fn expire(s: *Decoder, h: anytype) !void {
         s.discard_mouse = false;
         if (!s.pasting and s.len == 1 and s.buf[0] == 27) try s.key(h, .{ .codepoint = v.Key.escape });
         s.len = 0;
     }
 };
-pub const Action = enum { none, submit, cancel, exit, hint, complete, page_up, page_down, home, end, thinking, card, too_long };
+
+pub const Action = enum {
+    none,
+    submit,
+    cancel,
+    exit,
+    hint,
+    complete,
+    page_up,
+    page_down,
+    home,
+    end,
+    thinking,
+    card,
+    too_long,
+};
+
 pub const Editor = struct {
     const limit = 64 * 1024;
 
@@ -270,17 +301,20 @@ pub const Editor = struct {
         e.history.deinit(a);
         e.bytes.deinit(a);
     }
+
     fn detach(e: *Editor, a: A) void {
         if (e.draft) |d| a.free(d.text);
         e.draft = null;
         e.goal = null;
     }
+
     pub fn clear(e: *Editor, a: A) void {
         e.detach(a);
         e.bytes.clearRetainingCapacity();
         e.cursor = 0;
         e.armed = null;
     }
+
     pub fn remember(e: *Editor, a: A, text: []const u8) !void {
         const budget = 256 * 1024;
         if (text.len == 0 or text.len > budget or !std.unicode.utf8ValidateSlice(text)) return;
@@ -294,6 +328,7 @@ pub const Editor = struct {
         e.history.appendAssumeCapacity(try a.dupe(u8, text));
         e.history_bytes += text.len;
     }
+
     fn recall(e: *Editor, a: A, up: bool) !void {
         const entries = e.history.items;
         if (e.draft == null) {
@@ -315,12 +350,15 @@ pub const Editor = struct {
             e.goal = null;
         }
     }
+
     fn lineStart(prefix: []const u8) usize {
         return if (mem.findScalarLast(u8, prefix, '\n')) |i| i + 1 else 0;
     }
+
     fn lineEnd(text: []const u8, at: usize) usize {
         return mem.findScalarPos(u8, text, at, '\n') orelse text.len;
     }
+
     fn vertical(e: *Editor, a: A, up: bool) !void {
         const text = e.bytes.items;
         // Consecutive recalls skip whole entries until the cursor moves into the text.
@@ -346,6 +384,7 @@ pub const Editor = struct {
             e.cursor += g.len;
         }
     }
+
     // Scan forward even for a backward jump: grapheme boundaries need left context.
     fn word(e: *const Editor, forward: bool) usize {
         const text = if (forward) e.bytes.items[e.cursor..] else e.bytes.items[0..e.cursor];
@@ -361,6 +400,7 @@ pub const Editor = struct {
         }
         return if (forward) e.bytes.items.len else start;
     }
+
     // Grapheme boundaries depend on the preceding text, but not on earlier lines.
     fn before(e: *const Editor) v.unicode.Grapheme {
         const start = lineStart(e.bytes.items[0 .. e.cursor - 1]);
@@ -370,6 +410,7 @@ pub const Editor = struct {
         }
         unreachable;
     }
+
     fn snap(e: *Editor) void {
         // Inserting a joiner or removing a separator can fuse the two sides.
         if (e.cursor == 0 or e.cursor == e.bytes.items.len) return;
@@ -377,6 +418,7 @@ pub const Editor = struct {
         const g = e.before();
         e.cursor = g.start + g.len;
     }
+
     fn erase(e: *Editor, a: A, start: usize, end: usize) Action {
         e.detach(a);
         e.bytes.replaceRangeAssumeCapacity(start, end - start, "");
@@ -384,6 +426,7 @@ pub const Editor = struct {
         e.snap();
         return .none;
     }
+
     fn insert(e: *Editor, a: A, s: []const u8) !Action {
         if (s.len > limit -| e.bytes.items.len) return .too_long;
         e.detach(a);
@@ -392,10 +435,12 @@ pub const Editor = struct {
         e.snap();
         return .none;
     }
+
     pub fn set(e: *Editor, a: A, s: []const u8) !void {
         e.clear(a);
         _ = try e.insert(a, s);
     }
+
     pub fn press(e: *Editor, a: A, k: v.Key, pasted: bool, busy: bool, now: i64) !Action {
         if (!pasted and (k.codepoint == v.Key.up or k.codepoint == v.Key.down)) {
             e.armed = null;
@@ -482,6 +527,7 @@ pub const Editor = struct {
         return .none;
     }
 };
+
 const Capture = struct {
     a: A,
     e: Editor = .{},
@@ -491,6 +537,7 @@ const Capture = struct {
     queries: usize = 0,
     graphics: usize = 0,
     last: []const u8 = "",
+
     pub fn event(s: *Capture, vv: Event) !void {
         switch (vv) {
             .key => |v_| if (try s.e.press(s.a, v_.k, v_.pasted, false, 0) == .submit) {
@@ -508,13 +555,22 @@ const Capture = struct {
         }
     }
 };
+
 test "SGR 1006 fragmented coordinates, modifiers, motion and wheel" {
     const t = std.testing;
     var h: Capture = .{ .a = t.allocator };
     defer h.e.deinit(h.a);
     var d: Decoder = .{};
     for ([_]struct { []const u8, Mouse }{
-        .{ "28;1;4M", .{ .kind = .press, .button = .left, .col = 0, .row = 3, .shift = true, .alt = true, .ctrl = true } },
+        .{ "28;1;4M", .{
+            .kind = .press,
+            .button = .left,
+            .col = 0,
+            .row = 3,
+            .shift = true,
+            .alt = true,
+            .ctrl = true,
+        } },
         .{ "17;5;1m", .{ .kind = .release, .button = .middle, .col = 4, .row = 0, .ctrl = true } },
         .{ "42;2;7M", .{ .kind = .drag, .button = .right, .col = 1, .row = 6, .alt = true } },
         .{ "35;65535;1M", .{ .kind = .move, .button = .none, .col = 65534, .row = 0 } },
@@ -557,6 +613,7 @@ test "fragmented paste and CRLF produce one multiline submit only after Enter" {
     try std.testing.expectEqual(@as(usize, 1), h.pages);
     try std.testing.expectEqual(@as(usize, 1), h.queries);
 }
+
 test "interrupt policy: busy cancels; empty idle editor needs two Ctrl-C within 1.5s" {
     const t = std.testing;
     var e: Editor = .{};
@@ -569,9 +626,11 @@ test "interrupt policy: busy cancels; empty idle editor needs two Ctrl-C within 
     try t.expectEqual(Action.hint, try e.press(t.allocator, ctrl, false, false, 1521));
     try t.expectEqual(Action.exit, try e.press(t.allocator, ctrl, false, false, 3021));
 }
+
 test "fuzz input framing: arbitrary chunks, truncated escapes and bracketed paste" {
     try std.testing.fuzz({}, fuzz, .{});
 }
+
 fn fuzz(_: void, s: *std.testing.Smith) !void {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();

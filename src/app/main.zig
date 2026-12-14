@@ -1,4 +1,5 @@
 const std = @import("std");
+
 // Keep dependency diagnostics from painting over the live terminal.
 pub const std_options: std.Options = .{ .log_level = .warn };
 const config = @import("config");
@@ -6,6 +7,7 @@ const provider = @import("hanu_provider");
 const headless = @import("headless");
 const runtime = @import("hanu_runtime");
 const cli = @import("cli.zig");
+
 const usage =
     \\Usage: hanu [agent|advisor] [FIRST_MESSAGE] [--resume SESSION]  Start the interactive terminal UI.
     \\       hanu [agent|advisor] -p PROMPT [--json-events] [--resume SESSION] [options]
@@ -130,10 +132,37 @@ pub fn main(init: std.process.Init) !u8 {
             };
             const dir = resumed orelse try root.?.openDir(init.io, id, .{ .follow_symlinks = false });
             defer if (resumed == null) dir.close(init.io);
-            const opts: runtime.Options = .{ .interactive = interactive, .link = .{ .url = cfg.urls.http, .key = key, .headers = cfg.settings.extra_headers, .mode = cfg.settings.transport, .policy = cfg.settings.retry, .soft_s = cfg.settings.ws_soft_ttl_s, .idle_s = cfg.settings.ws_idle_ttl_s }, .model = cfg.settings.model, .context_window = cfg.settings.context_window, .context_budget = cfg.settings.context_budget, .session_id = id, .reasoning_effort = cfg.settings.reasoning_effort, .store = cfg.settings.store, .skills = lines, .identity = identity, .legacy_hash = legacy, .private_env = &private, .advisor_text = advisor.text, .replace_advisor = advisor.replace };
+            const opts: runtime.Options = .{
+                .interactive = interactive,
+                .link = .{
+                    .url = cfg.urls.http,
+                    .key = key,
+                    .headers = cfg.settings.extra_headers,
+                    .mode = cfg.settings.transport,
+                    .policy = cfg.settings.retry,
+                    .soft_s = cfg.settings.ws_soft_ttl_s,
+                    .idle_s = cfg.settings.ws_idle_ttl_s,
+                },
+                .model = cfg.settings.model,
+                .context_window = cfg.settings.context_window,
+                .context_budget = cfg.settings.context_budget,
+                .session_id = id,
+                .reasoning_effort = cfg.settings.reasoning_effort,
+                .store = cfg.settings.store,
+                .skills = lines,
+                .identity = identity,
+                .legacy_hash = legacy,
+                .private_env = &private,
+                .advisor_text = advisor.text,
+                .replace_advisor = advisor.replace,
+            };
             const cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
             if (has_tui and interactive) {
-                @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{ .theme = cfg.settings.theme, .config_dir = cfg.config_dir, .home = cfg.home }, out) catch |err| {
+                @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{
+                    .theme = cfg.settings.theme,
+                    .config_dir = cfg.config_dir,
+                    .home = cfg.home,
+                }, out) catch |err| {
                     // Theme loading precedes session initialization. Only rmdir
                     // our own still-empty directory, never a --resume target.
                     if (err == error.InvalidTheme and session == null) root.?.deleteDir(init.io, id) catch {};
@@ -162,7 +191,14 @@ pub fn main(init: std.process.Init) !u8 {
             var failed = false;
             for ([_]provider.Wire{ .ws, .sse }) |wire| {
                 if ((cfg.settings.transport == .ws and wire == .sse) or (cfg.settings.transport == .sse and wire == .ws)) continue;
-                const result = provider.run(init.gpa, init.io, .{ .http_url = cfg.urls.http, .headers = cfg.settings.extra_headers, .effort = cfg.settings.reasoning_effort, .key = key, .model = cfg.settings.model, .wire = wire }) catch |err| {
+                const result = provider.run(init.gpa, init.io, .{
+                    .http_url = cfg.urls.http,
+                    .headers = cfg.settings.extra_headers,
+                    .effort = cfg.settings.reasoning_effort,
+                    .key = key,
+                    .model = cfg.settings.model,
+                    .wire = wire,
+                }) catch |err| {
                     try out.print("{t} FAIL: {t}\n", .{ wire, err });
                     failed = true;
                     continue;

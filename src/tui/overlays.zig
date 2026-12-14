@@ -1,5 +1,6 @@
 //! Only the runtime owner builds tree/context snapshots; key handling
 //! and painting never traverse a mutating store. No second renderer or editor shortcuts.
+
 const std = @import("std");
 const v = @import("vaxis");
 const m = @import("hanu_model");
@@ -11,11 +12,13 @@ const View = @import("view.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const O = @This();
+
 const Entry = struct { id: m.NodeId, label: []const u8 };
 const Kind = enum { tree, context, logs, pager, command, help };
 const Archive = @import("pager.zig");
 const Find = @import("find.zig");
 const Bookmark = struct { only: bool = false, query: Find.Query = .{}, top: usize = 0 };
+
 kind: Kind,
 a: A,
 info: Doc = .{},
@@ -47,6 +50,7 @@ pub fn deinit(o: *O) void {
     o.body.deinit(o.a);
     o.info.deinit(o.a);
 }
+
 pub fn tree(a: A, r: *rt) !O {
     var o: O = .{ .kind = .tree, .a = a };
     errdefer o.deinit();
@@ -76,6 +80,7 @@ pub fn tree(a: A, r: *rt) !O {
     }
     return o;
 }
+
 fn contextInfo(a: A, head: m.NodeId, b: m.Budget, blobs: usize, shell: m.ShellSnapshot) ![]const u8 {
     const f = b.file;
     const u = b.usage;
@@ -110,6 +115,7 @@ fn contextInfo(a: A, head: m.NodeId, b: m.Budget, blobs: usize, shell: m.ShellSn
     try w.print("cwd {s} · env_delta {d}", .{ try Doc.single(a, shell.cwd), shell.env_delta.len });
     return info.written();
 }
+
 pub fn context(a: A, r: *rt, ui: *const View) !O {
     var o: O = .{ .kind = .context, .a = a };
     errdefer o.deinit();
@@ -130,6 +136,7 @@ pub fn context(a: A, r: *rt, ui: *const View) !O {
     try o.body.replace(a, snap.bytes);
     return o;
 }
+
 pub fn pager(a: A, runtime: *rt, archive: ?[]const u8, inline_doc: *const Doc) !O {
     var o: O = .{ .kind = .pager, .a = a };
     errdefer o.deinit();
@@ -144,26 +151,32 @@ pub fn pager(a: A, runtime: *rt, archive: ?[]const u8, inline_doc: *const Doc) !
     }
     return o;
 }
+
 fn picker(o: *const O) bool {
     return o.kind == .tree or o.kind == .logs;
 }
+
 fn entryCount(o: *const O) usize {
     if (o.kind == .tree) return o.entries.items.len;
     if (o.kind == .logs) if (o.matches) |list| return list.items.len;
     return if (o.view) |ui| ui.calls.items.len else 0;
 }
+
 fn rawIndex(o: *const O, visible: usize) usize {
     return if (o.matches) |list| list.items[visible] else visible;
 }
+
 pub fn selectedCall(o: *const O) usize {
     return o.remap orelse if (o.selected < o.entryCount()) o.rawIndex(o.selected) else 0;
 }
+
 pub fn focusedCall(o: *const O) ?usize {
     if (o.background or (o.kind != .logs and o.kind != .pager and o.kind != .command)) return null;
     const ui = o.view orelse return null;
     const i = if (o.kind == .logs) o.selectedCall() else o.selected;
     return if (i < ui.calls.items.len) ui.callAt(i).serial else null;
 }
+
 pub fn followCall(o: *O, serial: ?usize) void {
     if (o.background or (o.kind != .logs and o.kind != .pager and o.kind != .command)) return;
     const ui = o.view orelse return;
@@ -179,9 +192,11 @@ pub fn followCall(o: *O, serial: ?usize) void {
         o.selected = @min(raw, o.last());
     } else o.remap = raw;
 }
+
 fn query(o: *const O) *const Find.Query {
     return if (o.find.input) |*q| q else &o.find.query;
 }
+
 // Coalesce pasted characters and background updates. No scanning on a clock
 // tick, no archive access, and a following key need not wait for a paint.
 fn refresh(o: *O) !void {
@@ -213,35 +228,52 @@ fn refresh(o: *O) !void {
     o.remap = null;
     o.selection.clear();
 }
+
 pub fn bookmark(o: *const O) ?Bookmark {
     return if (o.kind == .logs) .{ .only = o.only, .query = o.find.query, .top = o.top } else o.back;
 }
+
 pub fn logs(a: A, ui: *View, selected: usize, origin: ?Bookmark) O {
     const saved = origin orelse Bookmark{};
-    return .{ .kind = .logs, .view = ui, .a = a, .only = saved.only, .find = .{ .query = saved.query }, .top = saved.top, .selected = selected, .remap = if (origin != null) selected else null };
+    return .{
+        .kind = .logs,
+        .view = ui,
+        .a = a,
+        .only = saved.only,
+        .find = .{ .query = saved.query },
+        .top = saved.top,
+        .selected = selected,
+        .remap = if (origin != null) selected else null,
+    };
 }
+
 fn backToLogs(o: *const O) bool {
     return !o.background and (o.kind == .command or (o.kind == .pager and (o.back != null or o.entryCount() > 1)));
 }
+
 // Pin metadata when it fits. In a short window scroll it with the text
 // without adding host labels to the searchable/copyable body.
 fn scrollHeader(o: *const O) usize {
     const n = o.info.rows.items.len;
     return if (!o.picker() and o.height > 4 and n >= o.height - 3) n else 0;
 }
+
 fn totalRows(o: *const O) usize {
     if (o.picker()) return o.entryCount();
     const trailing = std.mem.endsWith(u8, o.body.text.items, "\n");
     return o.scrollHeader() + o.body.rows.items.len -| @intFromBool(trailing);
 }
+
 fn last(o: *const O) usize {
     return o.totalRows() -| if (o.picker()) @as(usize, 1) else o.page;
 }
+
 fn layout(o: *O, width: u16) !void {
     if (o.info.text.items.len != 0) try o.info.layout(o.a, width);
     o.page = @max(1, o.height -| 3 -| (o.info.rows.items.len - o.scrollHeader()));
     if (!o.picker()) try o.body.layout(o.a, width);
 }
+
 fn rowAt(doc: *const Doc, pos: usize) usize {
     const rows = doc.rows.items;
     var lo: usize = 0;
@@ -252,10 +284,12 @@ fn rowAt(doc: *const Doc, pos: usize) usize {
     }
     return lo -| 1;
 }
+
 fn firstByte(o: *const O) usize {
     const row = o.top -| o.scrollHeader();
     return if (row < o.body.rows.items.len) o.body.rows.items[row].start else 0;
 }
+
 fn syncTop(o: *O) void {
     if (o.picker()) {
         const bottom = o.entryCount() -| o.page;
@@ -263,6 +297,7 @@ fn syncTop(o: *O) void {
     }
     o.selection.port.top = o.top;
 }
+
 pub fn scroll(o: *O, by: i64) !void {
     try o.refresh();
     o.find.moved();
@@ -285,6 +320,7 @@ pub fn scroll(o: *O, by: i64) !void {
     pos.* = @intCast(std.math.clamp(@as(i64, @intCast(pos.*)) +| by, 0, @as(i64, @intCast(o.last()))));
     o.syncTop();
 }
+
 fn seek(o: *O, reverse: bool) !void {
     const width = o.body.width;
     try o.find.seek(o.a, &o.body, if (o.archive) |*arc| arc else null, &o.info, o.firstByte(), reverse);
@@ -296,12 +332,14 @@ fn seek(o: *O, reverse: bool) !void {
         o.syncTop();
     }
 }
+
 pub fn selectionRow(o: *const O, index: usize) ?Selection.Row {
     if (o.picker() or index >= o.totalRows()) return null;
     const header = o.scrollHeader();
     if (index < header) return null;
     return Selection.Row.fromDoc(&o.body, index - header);
 }
+
 pub fn mouse(o: *O, m_event: @import("input.zig").Mouse) !bool {
     const ui = o.view orelse return false;
     if (o.remap != null) {
@@ -322,7 +360,9 @@ pub fn mouse(o: *O, m_event: @import("input.zig").Mouse) !bool {
     }
     return true;
 }
+
 pub const Action = union(enum) { none, close, logs, pager, rewind: m.NodeId };
+
 pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
     if (!o.picker() and !pasted and o.find.input == null and k.matches('y', .{})) {
         if (o.view) |ui| {
@@ -351,7 +391,13 @@ pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
     // Use a separate document so even very long, multiline commands are
     // searchable and copyable, without contaminating the output clipboard.
     if (!o.background and (o.kind == .logs or o.kind == .pager) and k.matches('c', .{}) and o.selected < o.entryCount()) {
-        var cmd: O = .{ .a = o.a, .kind = .command, .view = o.view, .selected = o.selectedCall(), .back = o.bookmark() };
+        var cmd: O = .{
+            .a = o.a,
+            .kind = .command,
+            .view = o.view,
+            .selected = o.selectedCall(),
+            .back = o.bookmark(),
+        };
         errdefer cmd.deinit();
         try cmd.body.replace(o.a, o.view.?.callAt(cmd.selected).cmd);
         o.deinit();
@@ -396,6 +442,7 @@ pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
     }
     return .none;
 }
+
 pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     const links = if (o.view) |ui| ui.links() else null;
     defer theme.wrapLinks(win);
@@ -443,7 +490,12 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
 
     const height: u16 = @intCast(o.page);
     const footer = if (win.height >= 3) win.height - 1 else win.height;
-    var port: Selection.Viewport = .{ .width = win.width, .y = footer - height, .height = height, .total = o.totalRows() };
+    var port: Selection.Viewport = .{
+        .width = win.width,
+        .y = footer - height,
+        .height = height,
+        .total = o.totalRows(),
+    };
     const body = theme.strip(win, 0, port.cols());
     var y: u16 = @min(2, port.y);
     if (!o.picker()) {
@@ -509,6 +561,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
 test "fuzz overlay navigation, resize and bounded chunked pager" {
     try std.testing.fuzz({}, fuzz, .{});
 }
+
 fn fuzz(_: void, smith: *std.testing.Smith) !void {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -545,7 +598,18 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
     const file = try tmp.dir.createFile(t.io, "archive", .{ .read = true });
     defer file.close(t.io);
     try file.writePositionalAll(t.io, bytes, 0);
-    o = .{ .a = a, .kind = .pager, .height = 10, .archive = .{ .io = t.io, .file = file, .name = "archive", .size = bytes.len, .span = 80 } };
+    o = .{
+        .a = a,
+        .kind = .pager,
+        .height = 10,
+        .archive = .{
+            .io = t.io,
+            .file = file,
+            .name = "archive",
+            .size = bytes.len,
+            .span = 80,
+        },
+    };
     _ = try o.archive.?.window(a, &o.body, &o.info, .{ .raw = 0 });
     try o.layout(32);
     o.top = o.last();
@@ -667,7 +731,11 @@ test "pager End and Home seek a single validated 512 KiB window across a UTF-8 b
     defer tmp.cleanup();
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
-    var engine = try rt.init(a, t.io, tmp.dir, &env, "/", .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .session_id = "test", .model = "m" }, false, .{});
+    var engine = try rt.init(a, t.io, tmp.dir, &env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
     defer engine.deinit();
     try tmp.dir.createDirPath(t.io, "artifacts");
     const path = "artifacts/1-" ++ @as([64]u8, @splat('a')) ++ ".log";
@@ -794,6 +862,7 @@ fn lookup(o: *O, text: []const u8) !void {
     _ = try o.key(.{ .codepoint = 'x', .text = text }, true);
     _ = try o.key(.{ .codepoint = v.Key.enter }, false);
 }
+
 fn lineNumber(o: *const O) !usize {
     return std.fmt.parseUnsigned(usize, o.body.text.items[o.firstByte()..][0..6], 10);
 }
@@ -804,7 +873,15 @@ test "context and inline pager share smart case, highlights, wrap and miss posit
     defer ar.deinit();
     const a = ar.allocator();
     var screen = try v.Screen.init(a, .{ .cols = 48, .rows = 7, .x_pixel = 0, .y_pixel = 0 });
-    const w: v.Window = .{ .screen = &screen, .width = 48, .height = 7, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const w: v.Window = .{
+        .screen = &screen,
+        .width = 48,
+        .height = 7,
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+    };
     const pal = theme.palette(.moon);
     for ([_]Kind{ .context, .pager }) |kind| {
         var o: O = .{ .kind = kind, .a = a };
@@ -842,7 +919,17 @@ test "archive scan pauses at 16 MiB and resumes with decoder and overlap intact"
     const file = try tmp.dir.createFile(t.io, "big", .{ .read = true });
     const boundary = Archive.limit + 16 * 1024 * 1024;
     try file.writePositionalAll(t.io, "fail\x1b[0med\n", boundary - 6);
-    var o: O = .{ .a = a, .kind = .pager, .height = 12, .archive = .{ .file = file, .io = t.io, .size = try file.length(t.io), .name = try a.dupe(u8, "big") } };
+    var o: O = .{
+        .a = a,
+        .kind = .pager,
+        .height = 12,
+        .archive = .{
+            .file = file,
+            .io = t.io,
+            .size = try file.length(t.io),
+            .name = try a.dupe(u8, "big"),
+        },
+    };
     defer o.deinit();
     _ = try o.archive.?.window(a, &o.body, &o.info, .{ .raw = 0 });
     try o.layout(80);
@@ -907,7 +994,15 @@ test "short context overlay scrolls past the ledger and finds only working rows"
     defer ar.deinit();
     const a = ar.allocator();
     var screen = try v.Screen.init(a, .{ .cols = 40, .rows = 8, .x_pixel = 0, .y_pixel = 0 });
-    const w: v.Window = .{ .screen = &screen, .width = 40, .height = 8, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const w: v.Window = .{
+        .screen = &screen,
+        .width = 40,
+        .height = 8,
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+    };
     var o: O = .{ .a = a, .kind = .context };
     try o.info.replace(a, try contextInfo(a, .root, .{}, 0, .{ .cwd = "/" }));
     try o.body.replace(a, "first\nsecond\nturn\nthird\nfourth\nfifth\nlast");
@@ -931,7 +1026,15 @@ test "context height changes preserve the first body row across pinned and scrol
     defer ar.deinit();
     const a = ar.allocator();
     var screen = try v.Screen.init(a, .{ .cols = 100, .rows = 9, .x_pixel = 0, .y_pixel = 0 });
-    const tall: v.Window = .{ .screen = &screen, .width = 100, .height = 9, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const tall: v.Window = .{
+        .screen = &screen,
+        .width = 100,
+        .height = 9,
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+    };
     const short = tall.child(.{ .height = 8 });
     const pal = theme.palette(.main);
     var o: O = .{ .a = a, .kind = .context };
@@ -961,7 +1064,15 @@ test "all overlays reserve exactly one column on overflow, pickers drag without 
     defer ar.deinit();
     const a = ar.allocator();
     var screen = try v.Screen.init(a, .{ .cols = 18, .rows = 12, .x_pixel = 0, .y_pixel = 0 });
-    const tall: v.Window = .{ .screen = &screen, .width = 18, .height = 12, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const tall: v.Window = .{
+        .screen = &screen,
+        .width = 18,
+        .height = 12,
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+    };
     const win = tall.child(.{ .height = 7 });
     const pal = theme.palette(.main);
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
@@ -1003,7 +1114,15 @@ test "picker resize clamps top to the last full page and keeps the entire thumb 
     defer ar.deinit();
     const a = ar.allocator();
     var screen = try v.Screen.init(a, .{ .cols = 40, .rows = 14, .x_pixel = 0, .y_pixel = 0 });
-    const tall: v.Window = .{ .screen = &screen, .width = 40, .height = 14, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const tall: v.Window = .{
+        .screen = &screen,
+        .width = 40,
+        .height = 14,
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+    };
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     inline for (.{ .logs, .tree }) |kind| {
         var o: O = .{ .kind = kind, .a = a, .view = &ui, .selected = 9 };
@@ -1028,7 +1147,15 @@ test "overlay anchors header and body bytes independently and applies wheel befo
     defer ar.deinit();
     const a = ar.allocator();
     var screen = try v.Screen.init(a, .{ .cols = 12, .rows = 8, .x_pixel = 0, .y_pixel = 0 });
-    const w: v.Window = .{ .screen = &screen, .width = 12, .height = 8, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const w: v.Window = .{
+        .screen = &screen,
+        .width = 12,
+        .height = 8,
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+    };
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     var o: O = .{ .a = a, .kind = .pager, .view = &ui };
     try o.info.replace(a, "inline output");
@@ -1072,7 +1199,18 @@ test "archive y restores only TABs in the loaded window, not decoder look-behind
     const file = try tmp.dir.createFile(t.io, "log", .{ .read = true });
     try file.writePositionalAll(t.io, "\tbefore\n" ++ tail, 0);
     const size = try file.length(t.io);
-    var o: O = .{ .a = a, .kind = .pager, .view = &ui, .archive = .{ .file = file, .io = t.io, .size = size, .span = tail.len, .name = try a.dupe(u8, "log") } };
+    var o: O = .{
+        .a = a,
+        .kind = .pager,
+        .view = &ui,
+        .archive = .{
+            .file = file,
+            .io = t.io,
+            .size = size,
+            .span = tail.len,
+            .name = try a.dupe(u8, "log"),
+        },
+    };
     defer o.deinit();
     _ = try o.archive.?.window(a, &o.body, &o.info, .{ .raw = size });
     _ = try o.key(.{ .codepoint = 'y' }, false);
@@ -1087,7 +1225,15 @@ test "tiny modal windows keep one usable row, not just the title and metadata" {
     defer ar.deinit();
     const a = ar.allocator();
     var screen = try v.Screen.init(a, .{ .cols = 32, .rows = 6, .x_pixel = 0, .y_pixel = 0 });
-    const w: v.Window = .{ .screen = &screen, .width = 32, .height = 6, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const w: v.Window = .{
+        .screen = &screen,
+        .width = 32,
+        .height = 6,
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+    };
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     try ui.update(.{ .tool_call = .{ .call_id = "a", .args = .{ .command = "cmd" } } });
     for ([_]Kind{ .logs, .pager, .command }) |kind| {

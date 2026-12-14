@@ -1,12 +1,16 @@
 //! Pure OSC records. Nothing here opens a terminal; clear is an output action, not domain state.
+
 const std = @import("std");
 const m = @import("hanu_model");
 const A = std.mem.Allocator;
+
 const st = "\x1b\\";
 pub const clear = "\x1b]7501;state=clear:app=hanu" ++ st;
+
 pub fn isStatusQuery(bytes: []const u8) bool {
     return std.mem.eql(u8, bytes, "\x1b]7501;?" ++ st) or std.mem.eql(u8, bytes, "\x1b]7501;?\x07");
 }
+
 fn clean(buf: []u8, text: []const u8, multiline: bool) []const u8 {
     var at: usize = 0;
     var i: usize = 0;
@@ -29,9 +33,11 @@ fn clean(buf: []u8, text: []const u8, multiline: bool) []const u8 {
     }
     return buf[0..at];
 }
+
 pub fn printable(a: A, text: []const u8) ![]const u8 {
     return clean(try a.alloc(u8, try std.math.mul(usize, text.len, 3)), text, true);
 }
+
 pub fn status(a: A, s: m.ProgramStatus) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
@@ -55,18 +61,22 @@ pub fn status(a: A, s: m.ProgramStatus) ![]const u8 {
     try out.appendSlice(a, st);
     return out.toOwnedSlice(a);
 }
+
 pub fn title(a: A, text: []const u8) ![]const u8 {
     var buf: [192]u8 = undefined;
     return a.print("\x1b]2;{s}" ++ st, .{clean(&buf, text, false)});
 }
+
 fn validHost(raw: []const u8) bool {
     if (raw.len == 0 or raw.len > 253) return false;
     for (raw) |b| if (!std.ascii.isAlphanumeric(b) and std.mem.findScalar(u8, ".:-[]", b) == null) return false;
     return true;
 }
+
 pub fn host(raw: []const u8) []const u8 {
     return if (validHost(raw)) raw else "localhost";
 }
+
 pub fn cwd(a: A, name: []const u8, path: []const u8) ![]const u8 {
     if (path.len == 0 or path[0] != '/') return error.InvalidDirectory;
     if (!validHost(name)) return error.InvalidHost;
@@ -77,6 +87,7 @@ pub fn cwd(a: A, name: []const u8, path: []const u8) ![]const u8 {
     try out.appendSlice(a, st);
     return out.toOwnedSlice(a);
 }
+
 fn encode(a: A, out: *std.ArrayList(u8), text: []const u8, kind: enum { path, fragment, uri }) !void {
     const hex = "0123456789ABCDEF";
     for (text) |b| {
@@ -164,6 +175,7 @@ pub fn linkUri(a: A, host_name: []const u8, base_cwd: []const u8, raw: []const u
 }
 
 pub const max_clipboard = 1024 * 1024;
+
 pub fn clipboard(a: A, text: []const u8) ![]const u8 {
     if (text.len > max_clipboard) return error.ClipboardTooLarge;
     return a.print("\x1b]52;c;{b64}" ++ st, .{text});
@@ -172,6 +184,7 @@ pub fn clipboard(a: A, text: []const u8) ![]const u8 {
 test "domain types are available" {
     _ = m.NodeId.root;
 }
+
 test "local OSC 7 host fallback leaves explicit URI and directory checks strict" {
     const t = std.testing;
     const long: [254]u8 = @splat('a');
@@ -183,6 +196,7 @@ test "local OSC 7 host fallback leaves explicit URI and directory checks strict"
     }
     try t.expectError(error.InvalidDirectory, cwd(t.allocator, host(""), "relative"));
 }
+
 test "complete OSC records: standard base64, clear outside L0 and escaped file URI" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -193,6 +207,7 @@ test "complete OSC records: standard base64, clear outside L0 and escaped file U
     try t.expectEqualStrings("\x1b]7;file://local/a%20b%23%25%E7%95%8C" ++ st, try cwd(a, "local", "/a b#%界"));
     try t.expectEqualStrings("\x1b]2;ab" ++ st, try title(a, "a\x07\x1bb"));
 }
+
 test "OSC 8 admits only well formed web and absolute file URIs or escaped local targets" {
     const t = std.testing;
     const a = t.allocator;
@@ -236,6 +251,7 @@ test "OSC 52 is standard base64 with a 1 MiB input limit" {
 test "fuzz OSC 7501/7/2/8/52 sanitization" {
     try std.testing.fuzz({}, fuzz, .{});
 }
+
 fn fuzz(_: void, s: *std.testing.Smith) !void {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();

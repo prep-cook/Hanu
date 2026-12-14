@@ -1,23 +1,79 @@
 //! Responses JSON lives here, not in the event tree. All working memory is per attempt.
+
 const std = @import("std");
 const m = @import("hanu_model");
 const A = std.mem.Allocator;
 const eq = std.mem.eql;
+
 pub const Wire = enum { ws, sse };
-pub const Usage = struct { input_tokens: u64, output_tokens: u64, total_tokens: ?u64 = null, input_tokens_details: ?struct { cached_tokens: u64 = 0 } = null, output_tokens_details: ?struct { reasoning_tokens: u64 = 0 } = null };
-pub const Input = struct { background: []const m.BackgroundResult = &.{}, history: []const m.context.Row = &.{}, blobs: []const m.context.ResolvedBlob = &.{}, messages: []const []const u8 = &.{}, instructions: []const u8 = "", model: []const u8, cache_key: ?[]const u8 = null, effort: []const u8 = "medium", store: bool = false };
+
+pub const Usage = struct {
+    input_tokens: u64,
+    output_tokens: u64,
+    total_tokens: ?u64 = null,
+    input_tokens_details: ?struct { cached_tokens: u64 = 0 } = null,
+    output_tokens_details: ?struct { reasoning_tokens: u64 = 0 } = null,
+};
+
+pub const Input = struct {
+    background: []const m.BackgroundResult = &.{},
+    history: []const m.context.Row = &.{},
+    blobs: []const m.context.ResolvedBlob = &.{},
+    messages: []const []const u8 = &.{},
+    instructions: []const u8 = "",
+    model: []const u8,
+    cache_key: ?[]const u8 = null,
+    effort: []const u8 = "medium",
+    store: bool = false,
+};
+
 const Part = struct { type: []const u8, text: []const u8 = "" };
-const Item = struct { type: []const u8, id: ?[]const u8 = null, call_id: ?[]const u8 = null, name: ?[]const u8 = null, arguments: ?[]const u8 = null, status: ?[]const u8 = null, content: []const Part = &.{}, summary: []const Part = &.{}, encrypted_content: ?[]const u8 = null };
-const ArgSchema = .{ .type = "object", .properties = .{ .command = .{ .type = "string" }, .timeout_s = .{ .type = "integer", .minimum = 1, .maximum = 86400 }, .cwd = .{ .type = "string" } }, .required = .{"command"}, .additionalProperties = false };
-const tool = .{ .type = "function", .name = "bash", .description = "Run a shell command and return its bounded output.", .parameters = ArgSchema, .strict = false };
+
+const Item = struct {
+    type: []const u8,
+    id: ?[]const u8 = null,
+    call_id: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+    arguments: ?[]const u8 = null,
+    status: ?[]const u8 = null,
+    content: []const Part = &.{},
+    summary: []const Part = &.{},
+    encrypted_content: ?[]const u8 = null,
+};
+
+const ArgSchema = .{
+    .type = "object",
+    .properties = .{
+        .command = .{ .type = "string" },
+        .timeout_s = .{
+            .type = "integer",
+            .minimum = 1,
+            .maximum = 86400,
+        },
+        .cwd = .{ .type = "string" },
+    },
+    .required = .{"command"},
+    .additionalProperties = false,
+};
+
+const tool = .{
+    .type = "function",
+    .name = "bash",
+    .description = "Run a shell command and return its bounded output.",
+    .parameters = ArgSchema,
+    .strict = false,
+};
+
 fn value(a: A, v: anytype) !std.json.Value {
     return std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, v, .{}), .{});
 }
+
 // Legacy JSON byte arrays can decode to non-UTF-8 slices. Wire text must stay a string.
 fn wireText(a: A, bytes: []const u8) ![]const u8 {
     if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
     return a.print("{f}", .{std.unicode.fmtUtf8(bytes)});
 }
+
 fn hydrate(a: A, ref: []const u8, blobs: []const m.context.ResolvedBlob) !std.json.Value {
     const hash = try m.BlobHash.parse(ref);
     for (blobs) |b| if (hash.eql(b.hash)) {
@@ -28,6 +84,7 @@ fn hydrate(a: A, ref: []const u8, blobs: []const m.context.ResolvedBlob) !std.js
     };
     return error.MissingBlob;
 }
+
 pub fn rows(a: A, bytes: []const u8, tail: ?usize) ![]const m.context.Row {
     var out: std.ArrayList(m.context.Row) = .empty;
     var lines = std.mem.splitBackwardsScalar(u8, std.mem.trimEnd(u8, bytes, "\n"), '\n');
@@ -43,6 +100,7 @@ pub fn rows(a: A, bytes: []const u8, tail: ?usize) ![]const m.context.Row {
     std.mem.reverse(m.context.Row, out.items);
     return out.items;
 }
+
 pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
     var items: std.ArrayList(std.json.Value) = .empty;
     if (previous != null) for (in.history) |row| if (row.kind != .tool_output) return error.InvalidContinuation;
@@ -80,33 +138,95 @@ pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
             if (row.text) |text| if (text.len > 0) {
                 try items.append(a, try value(a, .{ .role = "assistant", .content = try wireText(a, text) }));
             };
-            for (row.tool_calls orelse &.{}) |call| try items.append(a, try value(a, .{ .type = "function_call", .call_id = call.call_id, .name = call.name, .arguments = try std.json.Stringify.valueAlloc(a, call.args, .{ .emit_null_optional_fields = false }) }));
+            for (row.tool_calls orelse &.{}) |call| try items.append(a, try value(a, .{
+                .type = "function_call",
+                .call_id = call.call_id,
+                .name = call.name,
+                .arguments = try std.json.Stringify.valueAlloc(a, call.args, .{ .emit_null_optional_fields = false }),
+            }));
         },
         .tool_output => {
             const output = row.output orelse return error.InvalidRow;
-            try items.append(a, try value(a, .{ .type = "function_call_output", .call_id = row.call_id orelse return error.InvalidRow, .output = try wireText(a, output) }));
+            try items.append(a, try value(a, .{
+                .type = "function_call_output",
+                .call_id = row.call_id orelse return error.InvalidRow,
+                .output = try wireText(a, output),
+            }));
         },
     };
     if (bg != in.background.len) return error.UnauthorizedBackground;
     for (in.messages) |msg| try items.append(a, try value(a, .{ .role = "user", .content = try wireText(a, msg) }));
-    return std.json.Stringify.valueAlloc(a, .{ .type = if (wire == .ws) @as(?[]const u8, "response.create") else null, .stream = if (wire == .sse) @as(?bool, true) else null, .model = in.model, .instructions = in.instructions, .input = items.items, .tools = .{tool}, .reasoning = .{ .effort = in.effort }, .include = .{"reasoning.encrypted_content"}, .store = in.store, .previous_response_id = previous, .prompt_cache_key = in.cache_key }, .{ .emit_null_optional_fields = false });
+    return std.json.Stringify.valueAlloc(a, .{
+        .type = if (wire == .ws) @as(?[]const u8, "response.create") else null,
+        .stream = if (wire == .sse) @as(?bool, true) else null,
+        .model = in.model,
+        .instructions = in.instructions,
+        .input = items.items,
+        .tools = .{tool},
+        .reasoning = .{ .effort = in.effort },
+        .include = .{"reasoning.encrypted_content"},
+        .store = in.store,
+        .previous_response_id = previous,
+        .prompt_cache_key = in.cache_key,
+    }, .{ .emit_null_optional_fields = false });
 }
-pub const FailureCode = enum { unknown, rate_limit_exceeded, server_error, overloaded, auth_unavailable, websocket_connection_limit_reached, previous_response_not_found };
+
+pub const FailureCode = enum {
+    unknown,
+    rate_limit_exceeded,
+    server_error,
+    overloaded,
+    auth_unavailable,
+    websocket_connection_limit_reached,
+    previous_response_not_found,
+};
+
 const Fault = struct { code: ?[]const u8 = null, type: ?[]const u8 = null };
-const Response = struct { id: ?[]const u8 = null, status: ?[]const u8 = null, output: ?[]const Item = null, usage: ?Usage = null, store: ?bool = null, @"error": ?Fault = null };
-const Packet = struct { type: []const u8, status: ?u16 = null, response: ?Response = null, delta: ?[]const u8 = null, item: ?Item = null, item_id: ?[]const u8 = null, output_index: ?usize = null, arguments: ?[]const u8 = null, @"error": ?Fault = null, code: ?[]const u8 = null };
+
+const Response = struct {
+    id: ?[]const u8 = null,
+    status: ?[]const u8 = null,
+    output: ?[]const Item = null,
+    usage: ?Usage = null,
+    store: ?bool = null,
+    @"error": ?Fault = null,
+};
+
+const Packet = struct {
+    type: []const u8,
+    status: ?u16 = null,
+    response: ?Response = null,
+    delta: ?[]const u8 = null,
+    item: ?Item = null,
+    item_id: ?[]const u8 = null,
+    output_index: ?usize = null,
+    arguments: ?[]const u8 = null,
+    @"error": ?Fault = null,
+    code: ?[]const u8 = null,
+};
+
 fn code(err: ?Fault, fallback: ?[]const u8) FailureCode {
     const name = if (err) |e| e.code orelse e.type orelse "" else fallback orelse "";
     return std.meta.stringToEnum(FailureCode, name) orelse .unknown;
 }
+
 pub fn httpError(a: A, body: []const u8) FailureCode {
     const e = std.json.parseFromSliceLeaky(struct { @"error": ?Fault = null, code: ?[]const u8 = null }, a, body, .{ .ignore_unknown_fields = true }) catch return .unknown;
     return code(e.@"error", e.code);
 }
+
 pub const Complete = struct { model: m.ModelTurn, blobs: []const m.context.ResolvedBlob, usage: Usage };
 pub const Notice = union(enum) { text: []const u8, reasoning: []const u8, ready: m.Call };
 pub const Update = union(enum) { ignored, none, notice: Notice, completed: Complete, incomplete, failed: struct { code: FailureCode, status: u16 } };
-const Slot = struct { index: usize, item: Item, args: std.ArrayList(u8) = .empty, done: bool = false, sealed_args: ?[]const u8 = null };
+
+const Slot = struct {
+    index: usize,
+    item: Item,
+    args: std.ArrayList(u8) = .empty,
+    done: bool = false,
+    sealed_args: ?[]const u8 = null,
+};
+
 fn asCall(a: A, item: Item, args: []const u8) !m.Call {
     const id = item.call_id orelse return error.InvalidCall;
     if (id.len == 0 or id.len > 256 or !eq(u8, item.name orelse "", "bash")) return error.InvalidCall;
@@ -115,6 +235,7 @@ fn asCall(a: A, item: Item, args: []const u8) !m.Call {
     if (command.cwd) |p| if (p.len == 0 or std.mem.findScalar(u8, p, 0) != null) return error.InvalidArguments;
     return .{ .call_id = id, .args = command };
 }
+
 pub const Stream = struct {
     arena: A,
     store: bool = false,
@@ -126,9 +247,16 @@ pub const Stream = struct {
     ready: std.MultiArrayList(struct { index: usize, call: m.Call }) = .empty,
     text: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
+
     pub fn partial(s: *const Stream) m.ModelTurn {
-        return .{ .assistant_text = s.text.items, .reasoning_summary = s.reasoning.items, .tool_calls = s.ready.items(.call), .status = .incomplete };
+        return .{
+            .assistant_text = s.text.items,
+            .reasoning_summary = s.reasoning.items,
+            .tool_calls = s.ready.items(.call),
+            .status = .incomplete,
+        };
     }
+
     // Capture only validated calls at the same boundary as .ready. Unlike the
     // advisory mailbox this receipt is lossless, including on cancellation.
     fn seal(s: *Stream, v: *Slot, args: []const u8) !Update {
@@ -146,13 +274,16 @@ pub const Stream = struct {
         try s.ready.insert(s.arena, at, .{ .index = v.index, .call = call });
         return update;
     }
+
     fn slot(s: *Stream, i: usize) ?*Slot {
         for (s.slots.items) |*v| if (v.index == i) return v;
         return null;
     }
+
     fn sameItem(x: Item, y: Item) bool {
         return eq(u8, x.type, y.type) and (x.id == null or y.id == null or eq(u8, x.id.?, y.id.?)) and (x.call_id == null or y.call_id == null or eq(u8, x.call_id.?, y.call_id.?)) and (x.name == null or y.name == null or eq(u8, x.name.?, y.name.?));
     }
+
     fn finish(s: *Stream, r: Response) !Complete {
         if (!eq(u8, r.status orelse "", "completed") or (!s.store and r.store == true)) return error.UnexpectedResponse;
         const u = r.usage orelse return error.MissingUsage;
@@ -186,15 +317,36 @@ pub const Stream = struct {
             } else if (eq(u8, item.type, "reasoning")) {
                 for (item.summary) |part| try summary.appendSlice(s.arena, part.text);
                 if (item.encrypted_content != null) {
-                    const raw = try std.json.Stringify.valueAlloc(s.arena, .{ .type = "reasoning", .id = item.id, .summary = item.summary, .encrypted_content = item.encrypted_content }, .{ .emit_null_optional_fields = false });
+                    const raw = try std.json.Stringify.valueAlloc(s.arena, .{
+                        .type = "reasoning",
+                        .id = item.id,
+                        .summary = item.summary,
+                        .encrypted_content = item.encrypted_content,
+                    }, .{ .emit_null_optional_fields = false });
                     try blobs.append(s.arena, .{ .hash = m.BlobHash.of(raw), .bytes = raw });
                 }
             } else return error.UnknownOutputItem;
         }
         const hashes = try s.arena.alloc(m.BlobHash, blobs.items.len);
         for (hashes, blobs.items) |*h, b| h.* = b.hash;
-        return .{ .model = .{ .assistant_text = if (txt.items.len != 0) txt.items else s.text.items, .reasoning_summary = if (summary.items.len != 0) summary.items else s.reasoning.items, .tool_calls = calls.items, .opaque_blobs = hashes, .usage = .{ .input = u.input_tokens, .cached = cached, .output = u.output_tokens, .context = u.input_tokens } }, .blobs = blobs.items, .usage = u };
+        return .{
+            .model = .{
+                .assistant_text = if (txt.items.len != 0) txt.items else s.text.items,
+                .reasoning_summary = if (summary.items.len != 0) summary.items else s.reasoning.items,
+                .tool_calls = calls.items,
+                .opaque_blobs = hashes,
+                .usage = .{
+                    .input = u.input_tokens,
+                    .cached = cached,
+                    .output = u.output_tokens,
+                    .context = u.input_tokens,
+                },
+            },
+            .blobs = blobs.items,
+            .usage = u,
+        };
     }
+
     pub fn feed(s: *Stream, raw: []const u8) !Update {
         if (s.finished or raw.len > 1024 * 1024 or s.bytes + raw.len > 16 * 1024 * 1024) return error.StreamLimit;
         s.bytes += raw.len;

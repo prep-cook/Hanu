@@ -74,7 +74,11 @@ pub fn build(b: *Build) void {
 }
 
 fn layer(b: *Build, comptime root: []const u8, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *Module {
-    return b.createModule(.{ .root_source_file = b.path("src/" ++ root ++ ".zig"), .target = target, .optimize = optimize });
+    return b.createModule(.{
+        .root_source_file = b.path("src/" ++ root ++ ".zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 }
 
 fn moduleTest(b: *Build, step: *Build.Step, compile_tests: *Build.Step, m: *Module) void {
@@ -86,7 +90,11 @@ fn moduleTest(b: *Build, step: *Build.Step, compile_tests: *Build.Step, m: *Modu
 // Compile a sibling root in precisely the production module's import scope, not
 // a hand-written approximation of the DAG. An added edge must break the guard.
 fn forbidden(b: *Build, step: *Build.Step, actual: *Module, path: []const u8, diagnostic: []const u8) void {
-    const fixture = b.createModule(.{ .root_source_file = b.path(path), .target = actual.resolved_target, .optimize = actual.optimize });
+    const fixture = b.createModule(.{
+        .root_source_file = b.path(path),
+        .target = actual.resolved_target,
+        .optimize = actual.optimize,
+    });
     var edges = actual.import_table.iterator();
     while (edges.next()) |edge| fixture.addImport(edge.key_ptr.*, edge.value_ptr.*);
     const check = b.addTest(.{ .root_module = fixture });

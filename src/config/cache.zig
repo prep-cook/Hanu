@@ -1,20 +1,47 @@
 //! One gateway slot and one independent AA snapshot. Only a complete, validated source replaces its predecessor.
+
 const std = @import("std");
 const files = @import("files.zig");
 const catalog = @import("hanu_provider").catalog;
 const Io = std.Io;
 const A = std.mem.Allocator;
+
 const Text = []const u8;
 const eq = std.mem.eql;
 const filename = "models-cache.json";
 const max_bytes = 8 * 1024 * 1024;
 pub const gateway_ttl = 3600;
 pub const aa_ttl = 86400;
-pub const Reason = enum { rate_limited, denied, detail_unavailable, refresh_failed, server_error, missing_key, offline, refresh_in_progress, cache_unavailable };
+
+pub const Reason = enum {
+    rate_limited,
+    denied,
+    detail_unavailable,
+    refresh_failed,
+    server_error,
+    missing_key,
+    offline,
+    refresh_in_progress,
+    cache_unavailable,
+};
+
 pub const Warning = enum { cache_invalid, cache_unavailable, refresh_in_progress, cache_write_failed };
-pub const Status = struct { state: enum { fresh, stale, unavailable }, fetched_at: ?i64, age_s: ?i64, reason: ?Reason, refresh_failed: bool };
+
+pub const Status = struct {
+    state: enum {
+        fresh,
+        stale,
+        unavailable,
+    },
+    fetched_at: ?i64,
+    age_s: ?i64,
+    reason: ?Reason,
+    refresh_failed: bool,
+};
+
 const List = struct { fetched_at: i64, rows: []const catalog.Model };
 const Detail = struct { id: Text, fetched_at: i64, row: catalog.Model };
+
 pub const Gateway = struct {
     base_key: Text,
     list: ?List = null,
@@ -25,6 +52,7 @@ pub const Gateway = struct {
     pub fn listTime(self: Gateway) ?i64 {
         return if (self.list) |l| l.fetched_at else null;
     }
+
     pub fn upsert(self: *Gateway, a: A, row: catalog.Model, now: i64) !void {
         var details: std.ArrayList(Detail) = .empty;
         for (self.details) |d| if (!eq(u8, d.id, row.id)) {
@@ -41,7 +69,9 @@ pub const Gateway = struct {
         self.details = details.items;
     }
 };
+
 const dataset = "aa-v2-language-free-v1";
+
 pub const Analysis = struct {
     source: Text = dataset,
     fetched_at: ?i64 = null,
@@ -50,7 +80,9 @@ pub const Analysis = struct {
     retry_at: i64 = 0,
     reason: ?Reason = null,
 };
+
 pub const Disk = struct { version: u8 = 1, gateway: ?Gateway = null, aa: Analysis = .{} };
+
 pub fn baseKey(a: A, base: Text) !Text {
     var uri = try std.Uri.parse(base);
     uri.host = .{ .percent_encoded = try std.ascii.allocLowerString(a, uri.host.?.percent_encoded) };
@@ -58,9 +90,11 @@ pub fn baseKey(a: A, base: Text) !Text {
     std.crypto.hash.sha2.Sha256.hash(try a.print("{f}", .{uri}), &digest, .{});
     return try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
 }
+
 fn validModel(row: catalog.Model) bool {
     return catalog.validId(row.id) and catalog.clean(row.object orelse "", 64) and catalog.clean(row.owned_by orelse "", 256);
 }
+
 fn parseGateway(a: A, v: std.json.Value) !Gateway {
     var g = try std.json.parseFromValueLeaky(Gateway, a, v, .{});
     if (g.base_key.len != 64 or g.details.len > 256) return error.InvalidCache;
@@ -79,6 +113,7 @@ fn parseGateway(a: A, v: std.json.Value) !Gateway {
     }
     return g;
 }
+
 fn parseAA(a: A, v: std.json.Value) !Analysis {
     const aa = try std.json.parseFromValueLeaky(Analysis, a, v, .{});
     const pages: usize = aa.pages;
@@ -93,6 +128,7 @@ fn parseAA(a: A, v: std.json.Value) !Analysis {
     }
     return aa;
 }
+
 fn read(a: A, io: Io, dir: Io.Dir, invalid: *bool) !Disk {
     const bytes = try files.read(a, io, dir, filename, .cache, max_bytes);
     const obj = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
@@ -112,9 +148,14 @@ fn read(a: A, io: Io, dir: Io.Dir, invalid: *bool) !Disk {
     };
     return disk;
 }
+
 fn lock(io: Io, dir: Io.Dir) !Io.File {
     const name = "models-cache.lock";
-    const file = dir.createFile(io, name, .{ .read = true, .exclusive = true, .permissions = files.private }) catch |err| switch (err) {
+    const file = dir.createFile(io, name, .{
+        .read = true,
+        .exclusive = true,
+        .permissions = files.private,
+    }) catch |err| switch (err) {
         error.PathAlreadyExists => try files.regular(io, dir, name, .cache, .RDWR),
         else => return err,
     };
@@ -122,6 +163,7 @@ fn lock(io: Io, dir: Io.Dir) !Io.File {
     if (!try file.tryLock(io, .exclusive)) return error.WouldBlock;
     return file;
 }
+
 fn save(a: A, io: Io, dir: Io.Dir, tmp: *Io.File.Atomic, data: Disk) !void {
     var disk = data;
     if (disk.gateway) |*g| g.details = g.details[g.details.len -| 256..];
@@ -136,19 +178,29 @@ fn save(a: A, io: Io, dir: Io.Dir, tmp: *Io.File.Atomic, data: Disk) !void {
         else => return error.DirectorySyncFailed,
     };
 }
+
 fn open(io: Io, path: files.Path, create: bool) !Io.Dir {
     const dir = try files.directory(io, .cwd(), path, create);
     errdefer dir.close(io);
     try files.checkDir(io, dir, .cache);
     return dir;
 }
+
 pub fn fresh(now: i64, at: ?i64, ttl: i64) bool {
     const stamp = at orelse return false;
     return stamp <= now and now - stamp < ttl;
 }
+
 pub fn status(now: i64, at: ?i64, ttl: i64, reason: ?Reason, refresh_failed: bool) Status {
-    return .{ .state = if (at == null) .unavailable else if (fresh(now, at, ttl)) .fresh else .stale, .fetched_at = at, .age_s = if (at != null and at.? <= now) now - at.? else null, .reason = reason, .refresh_failed = refresh_failed };
+    return .{
+        .state = if (at == null) .unavailable else if (fresh(now, at, ttl)) .fresh else .stale,
+        .fetched_at = at,
+        .age_s = if (at != null and at.? <= now) now - at.? else null,
+        .reason = reason,
+        .refresh_failed = refresh_failed,
+    };
 }
+
 pub fn failed(source: anytype, now: i64, failure: catalog.Failure) void {
     source.reason = switch (failure.status) {
         401, 403 => .denied,
@@ -162,6 +214,7 @@ pub fn failed(source: anytype, now: i64, failure: catalog.Failure) void {
         else => now + 300,
     };
 }
+
 // Cache age, refresh eligibility and failure of *this* refresh are distinct.
 pub const Fetch = union(enum) {
     skip,
@@ -172,6 +225,7 @@ pub const Fetch = union(enum) {
         return if (self == .blocked) self.blocked else null;
     }
 };
+
 pub fn schedule(source: anytype, now: i64, at: ?i64, ttl: i64, force: bool, has_key: bool, blocked: ?Reason) Fetch {
     if (!force and fresh(now, at, ttl)) return .skip;
     if (blocked) |reason| return .{ .blocked = reason };
@@ -179,6 +233,7 @@ pub fn schedule(source: anytype, now: i64, at: ?i64, ttl: i64, force: bool, has_
         return .{ .blocked = source.reason orelse .refresh_failed };
     return if (has_key) .get else .{ .blocked = .missing_key };
 }
+
 pub fn visible(disk: Disk, key: Text) Gateway {
     if (disk.gateway) |g| if (eq(u8, g.base_key, key)) return g;
     return .{ .base_key = key };
@@ -197,6 +252,7 @@ pub const Transaction = struct {
         if (tx.handle) |f| f.close(io);
         if (tx.dir) |d| d.close(io);
     }
+
     pub fn load(tx: *Transaction, a: A, io: Io, path: ?files.Path) void {
         const d = tx.dir orelse open(io, path orelse return, false) catch return;
         tx.dir = d;
@@ -206,6 +262,7 @@ pub const Transaction = struct {
             break :blk .{};
         };
     }
+
     pub fn prepare(tx: *Transaction, a: A, io: Io, path: ?files.Path) !void {
         const d = tx.dir orelse try open(io, path orelse return error.NoCacheHome, true);
         tx.dir = d;
@@ -214,6 +271,7 @@ pub const Transaction = struct {
         // Reserve the actual publication file before spending requests on a refresh.
         tx.tmp = try d.createFileAtomic(io, filename, .{ .permissions = files.private, .replace = true });
     }
+
     pub fn publish(tx: *Transaction, a: A, io: Io) !void {
         if (tx.tmp) |*tmp| try save(a, io, tx.dir.?, tmp, tx.disk);
     }

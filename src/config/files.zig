@@ -1,12 +1,15 @@
 //! Config/cache are not session files. Walk by descriptor; never open a FIFO or follow a leaf link.
+
 const std = @import("std");
 const Io = std.Io;
 const posix = std.posix;
+
 pub const private = Io.File.Permissions.fromMode(0o600);
 
 /// The caller supplies the trusted root (including OS aliases). Only descendants
 /// owned by Hanu are walked one component at a time with NOFOLLOW.
 pub const Path = struct { root: []const u8 = ".", relative: []const u8 };
+
 pub fn directory(io: Io, base: Io.Dir, path: Path, create: bool) !Io.Dir {
     var dir = try base.openDir(io, path.root, .{ .iterate = true });
     errdefer dir.close(io);
@@ -34,13 +37,19 @@ pub fn owned(fd: posix.fd_t) bool {
 }
 
 pub const Access = enum { project, user, cache };
+
 pub fn checkDir(io: Io, dir: Io.Dir, access: Access) !void {
     const mode = (try dir.stat(io)).permissions.toMode();
     if ((access != .project and !owned(dir.handle)) or mode & 0o022 != 0 or (access == .cache and mode & 0o777 != 0o700)) return error.UnsafeDirectory;
 }
 
 pub fn regular(io: Io, dir: Io.Dir, path: []const u8, access: Access, mode_flag: posix.ACCMODE) !Io.File {
-    const fd = try posix.openat(dir.handle, path, .{ .ACCMODE = mode_flag, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0);
+    const fd = try posix.openat(dir.handle, path, .{
+        .ACCMODE = mode_flag,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    }, 0);
     const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     errdefer file.close(io);
     const st = try file.stat(io);

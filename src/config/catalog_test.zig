@@ -1,31 +1,38 @@
 //! Two distinct HTTP listeners. Observe real GET paths and headers, not an injected JSON provider.
+
 const std = @import("std");
 const t = std.testing;
 const io = t.io;
 const Io = std.Io;
 const cache = @import("cache.zig");
 const config = @import("config.zig");
+
 const Text = []const u8;
 const eq = std.mem.eql;
 const gateway_secret = "test-gateway-marker";
 const aa_secret = "test-aa-marker";
+
 const Reply = struct {
     target: Text,
     body: Text = "{}",
     headers: ?Text = null,
     slow: enum { no, head, body } = .no,
 };
+
 const Peer = struct {
     script: []const Reply = &.{},
     listener: Io.net.Server,
     aa: bool,
+
     fn init(aa: bool) !Peer {
         const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         return .{ .listener = try address.listen(io, .{}), .aa = aa };
     }
+
     fn url(p: *Peer, a: std.mem.Allocator) !Text {
         return a.print("http://127.0.0.1:{d}{s}", .{ p.listener.socket.address.getPort(), if (p.aa) "/free" else "/proxy/v1" });
     }
+
     fn serve(p: *Peer, n: usize, status: std.http.Status) !void {
         for (1..n + 1) |page| {
             const stream = try p.listener.accept(io);
@@ -63,7 +70,11 @@ const Peer = struct {
                     if (step.headers) |headers| {
                         try wr.interface.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n{s}\r\n{s}", .{ headers, step.body });
                         try wr.interface.flush();
-                    } else try r.respond(step.body, .{ .status = status, .keep_alive = false, .extra_headers = &.{.{ .name = "Content-Type", .value = "application/json" }} });
+                    } else try r.respond(step.body, .{
+                        .status = status,
+                        .keep_alive = false,
+                        .extra_headers = &.{.{ .name = "Content-Type", .value = "application/json" }},
+                    });
                 }
                 if (step.slow != .no) {
                     io.sleep(.fromSeconds(15), .awake) catch |err| if (err != error.Canceled) return err;
@@ -90,9 +101,14 @@ const Peer = struct {
                 try t.expectEqualStrings("/proxy/v1/models/vendor%2Fm%3F%23%25", r.head.target);
                 break :blk "{\"id\":\"vendor/m?#%\"}";
             };
-            try r.respond(body, .{ .status = if (page == n) status else .ok, .keep_alive = false, .extra_headers = &.{ .{ .name = "Content-Type", .value = "application/json; charset=utf-8" }, .{ .name = "Retry-After", .value = "120" } } });
+            try r.respond(body, .{
+                .status = if (page == n) status else .ok,
+                .keep_alive = false,
+                .extra_headers = &.{ .{ .name = "Content-Type", .value = "application/json; charset=utf-8" }, .{ .name = "Retry-After", .value = "120" } },
+            });
         }
     }
+
     fn quiet(p: *Peer) !void {
         var fds = [_]std.posix.pollfd{.{ .fd = p.listener.socket.handle, .events = std.posix.POLL.IN }};
         try t.expectEqual(0, try std.posix.poll(&fds, 0));
@@ -125,7 +141,16 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
     defer aa.listener.deinit(io);
     const home = try tmp.dir.realPathFileAlloc(io, ".", a);
     const base = try g.url(a);
-    var in: config.models.Input = .{ .path = .{ .root = home, .relative = ".cache/hanu" }, .base = base, .aa_url = try aa.url(a), .headers = &.{.{ .name = "x-proxy", .value = "local" }}, .query = .{}, .directory = .empty, .gateway_key = gateway_secret, .aa_key = aa_secret };
+    var in: config.models.Input = .{
+        .path = .{ .root = home, .relative = ".cache/hanu" },
+        .base = base,
+        .aa_url = try aa.url(a),
+        .headers = &.{.{ .name = "x-proxy", .value = "local" }},
+        .query = .{},
+        .directory = .empty,
+        .gateway_key = gateway_secret,
+        .aa_key = aa_secret,
+    };
     const first = try collect(a, in, &g, &aa, 1, .ok, 4, .ok);
     try t.expect(first.gateway_status.state == .fresh and first.aa_status.state == .fresh);
     try t.expectEqual(4, first.aa.variants.len);
@@ -223,8 +248,18 @@ const page1 = "{\"pagination\":{\"page\":1,\"page_size\":1,\"total_pages\":2,\"h
 const page2 = "{\"pagination\":{\"page\":2,\"page_size\":1,\"total_pages\":2,\"has_more\":false},\"data\":";
 const model = "{\"slug\":\"n\",\"name\":\"N\"}";
 const empty_list = "{\"data\":[]}";
+
 fn peerInput(a: std.mem.Allocator, dir: Io.Dir, g: *Peer, aa: *Peer) !config.models.Input {
-    return .{ .path = .{ .root = try dir.realPathFileAlloc(io, ".", a), .relative = ".cache/hanu" }, .base = try g.url(a), .aa_url = try aa.url(a), .headers = &.{.{ .name = "x-proxy", .value = "local" }}, .query = .{}, .directory = .empty, .gateway_key = gateway_secret, .aa_key = aa_secret };
+    return .{
+        .path = .{ .root = try dir.realPathFileAlloc(io, ".", a), .relative = ".cache/hanu" },
+        .base = try g.url(a),
+        .aa_url = try aa.url(a),
+        .headers = &.{.{ .name = "x-proxy", .value = "local" }},
+        .query = .{},
+        .directory = .empty,
+        .gateway_key = gateway_secret,
+        .aa_key = aa_secret,
+    };
 }
 
 test "short Content-Length with valid JSON cannot publish an empty gateway list" {
@@ -262,7 +297,11 @@ test "short Content-Length with valid JSON cannot publish an empty gateway list"
     try t.expectEqualDeep(good.gateway.list, redirect.gateway.list);
     for ([_]Reply{
         .{ .target = list_path, .headers = "", .body = empty_list },
-        .{ .target = list_path, .headers = "Transfer-Encoding: chunked\r\n", .body = "b\r\n" ++ empty_list ++ "\r\n0\r\n\r\n" },
+        .{
+            .target = list_path,
+            .headers = "Transfer-Encoding: chunked\r\n",
+            .body = "b\r\n" ++ empty_list ++ "\r\n0\r\n\r\n",
+        },
     }) |reply| {
         g.script = &.{reply};
         const ok = try collect(a, in, &g, &aa, 1, .ok, 0, .ok);
@@ -336,6 +375,7 @@ const Output = struct {
     models: []const struct { id: Text, availability: Text, owned_by: ?Text },
     @"error": ?Text,
 };
+
 fn query(a: std.mem.Allocator, cfg: config.Config, env: *const std.process.Environ.Map, q: config.models.Query, code: u8) !Output {
     var out: Io.Writer.Allocating = .init(a);
     try t.expectEqual(code, try config.models.run(a, io, cfg, env, q, &out.writer));
@@ -359,7 +399,14 @@ test "detail 404 is local: A then list then B; a 5xx is not a negative observati
     try env.put("HANU_EXTRA_HEADERS", "{\"x-proxy\":\"local\"}");
     try env.put("HANU_API_KEY", gateway_secret);
     const cfg = try config.resolve(a, io, tmp.dir, &env, &.{}, .models);
-    const Case = struct { id: ?Text, status: std.http.Status, body: Text = "{}", result: ?Text = null, reason: ?cache.Reason = null, refresh: bool = false };
+    const Case = struct {
+        id: ?Text,
+        status: std.http.Status,
+        body: Text = "{}",
+        result: ?Text = null,
+        reason: ?cache.Reason = null,
+        refresh: bool = false,
+    };
     for ([_]Case{
         .{ .id = "A", .status = .not_found, .reason = .detail_unavailable },
         .{ .id = null, .status = .ok, .body = "{\"data\":[{\"id\":\"M\"}]}", .result = "M" },
@@ -370,7 +417,11 @@ test "detail 404 is local: A then list then B; a 5xx is not a negative observati
         g.script = &.{.{ .target = if (case.id) |id| try a.print(list_path ++ "/{s}", .{id}) else list_path, .body = case.body }};
         var server = try io.concurrent(Peer.serve, .{ &g, 1, case.status });
         defer _ = server.cancel(io) catch {};
-        const reply = try query(a, cfg, &env, .{ .json = true, .id = case.id, .refresh = case.refresh }, @intFromBool(case.result == null));
+        const reply = try query(a, cfg, &env, .{
+            .json = true,
+            .id = case.id,
+            .refresh = case.refresh,
+        }, @intFromBool(case.result == null));
         try server.cancel(io);
         try g.quiet();
         try t.expectEqual(case.reason, reply.sources.gateway.reason);

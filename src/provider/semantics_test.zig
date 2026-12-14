@@ -3,6 +3,7 @@ const t = std.testing;
 const m = @import("hanu_model");
 const c = @import("codec.zig");
 const seg = @import("segment.zig");
+
 test "one codec: hydrate authorized reasoning, full vs incremental input and exact usage" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -18,7 +19,12 @@ test "one codec: hydrate authorized reasoning, full vs incremental input and exa
     try t.expectEqualStrings("why", turn.model.reasoning_summary);
     try t.expectEqualStrings("true", turn.model.tool_calls[0].args.command);
     const history = try a.print("{{\"kind\":\"assistant\",\"opaque_ref\":\"{s}\",\"tool_calls\":[{{\"call_id\":\"x\",\"args\":{{\"command\":\"true\"}}}}]}}\n{{\"kind\":\"tool_output\",\"call_id\":\"x\",\"output\":\"ok\"}}\n", .{turn.blobs[0].hash.hex()});
-    const in: c.Input = .{ .model = "m", .history = try c.rows(a, history, null), .blobs = turn.blobs, .cache_key = "session" };
+    const in: c.Input = .{
+        .model = "m",
+        .history = try c.rows(a, history, null),
+        .blobs = turn.blobs,
+        .cache_key = "session",
+    };
     const full = try c.encode(a, .sse, in, null);
     var incremental = in;
     incremental.history = try c.rows(a, history, 1);
@@ -36,6 +42,7 @@ test "one codec: hydrate authorized reasoning, full vs incremental input and exa
     const legacy = try std.json.parseFromSliceLeaky(std.json.Value, a, try c.encode(a, .ws, incremental, "r"), .{});
     try t.expectEqualStrings("�A", legacy.object.get("input").?.array.items[0].object.get("output").?.string);
 }
+
 test "virtual clock: 128 schedules cover segmentation, classifications, full jitter and one budget" {
     const l: seg.Link = .{ .opened_ms = 0, .last_ms = 2699999 };
     try t.expect(!l.roll(2699999, .user) and l.roll(2700000, .user));
@@ -64,7 +71,13 @@ test "virtual clock: 128 schedules cover segmentation, classifications, full jit
         const p: seg.Policy = .{ .max_attempts = 4, .retry_on_midstream_drop = i % 2 == 0 };
         for (0..3) |j| {
             try b.issue(p);
-            const d = b.failed(p, .{ .kind = .http, .handshake = true, .status = if (j == 0) 429 else 503, .code = .auth_unavailable, .retry_after = 1500 }, false, @intCast(i));
+            const d = b.failed(p, .{
+                .kind = .http,
+                .handshake = true,
+                .status = if (j == 0) 429 else 503,
+                .code = .auth_unavailable,
+                .retry_after = 1500,
+            }, false, @intCast(i));
             try t.expect(d == .retry and d.retry >= 1500 and d.retry <= 30000);
             clock += d.retry;
         }
@@ -87,9 +100,11 @@ test "virtual clock: 128 schedules cover segmentation, classifications, full jit
     }
     try t.expect(clock >= 128 * 4500);
 }
+
 test "fuzz malformed Responses JSON and Retry-After" {
     try t.fuzz({}, fuzz, .{});
 }
+
 fn fuzz(_: void, smith: *t.Smith) !void {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -161,9 +176,22 @@ test "partial keeps only sealed calls in output order, one per ID" {
     const a = ar.allocator();
     var stream: c.Stream = .{ .arena = a };
     for ([_]usize{ 6, 3, 1, 4 }, [_][]const u8{ "dup", "other", "dup", "open" }) |i, id| {
-        const item = .{ .type = "function_call", .call_id = id, .name = "bash", .arguments = try a.print("{{\"command\":\"echo {d}\"}}", .{i}) };
-        _ = try stream.feed(try std.json.Stringify.valueAlloc(a, .{ .type = if (i == 3 or i == 4) @as([]const u8, "response.output_item.added") else "response.output_item.done", .output_index = i, .item = item }, .{}));
-        if (i == 3) _ = try stream.feed(try std.json.Stringify.valueAlloc(a, .{ .type = "response.function_call_arguments.done", .output_index = i, .arguments = item.arguments }, .{}));
+        const item = .{
+            .type = "function_call",
+            .call_id = id,
+            .name = "bash",
+            .arguments = try a.print("{{\"command\":\"echo {d}\"}}", .{i}),
+        };
+        _ = try stream.feed(try std.json.Stringify.valueAlloc(a, .{
+            .type = if (i == 3 or i == 4) @as([]const u8, "response.output_item.added") else "response.output_item.done",
+            .output_index = i,
+            .item = item,
+        }, .{}));
+        if (i == 3) _ = try stream.feed(try std.json.Stringify.valueAlloc(a, .{
+            .type = "response.function_call_arguments.done",
+            .output_index = i,
+            .arguments = item.arguments,
+        }, .{}));
     }
     try t.expectError(error.InvalidArguments, stream.feed(
         \\{"type":"response.function_call_arguments.done","output_index":4,"arguments":"{\"command\":\"invalid\",\"timeout_s\":0}"}
@@ -182,14 +210,30 @@ test "developer background replay is typed and cannot promote command or stdout 
     const branch = m.BlobHash.of("branch-sentinel").hex();
     const id = "bg-419-2-1";
     var path: [128]u8 = undefined;
-    const result: m.BackgroundResult = .{ .id = id, .origin_head = @fromBackingInt(43), .branch_ref = &branch, .status = .exited, .exit_code = 7, .duration_ms = 2, .observed_bytes = 13, .saved_bytes = 8, .archive = try m.task.archivePath(&path, id), .log_incomplete = true };
+    const result: m.BackgroundResult = .{
+        .id = id,
+        .origin_head = @fromBackingInt(43),
+        .branch_ref = &branch,
+        .status = .exited,
+        .exit_code = 7,
+        .duration_ms = 2,
+        .observed_bytes = 13,
+        .saved_bytes = 8,
+        .archive = try m.task.archivePath(&path, id),
+        .log_incomplete = true,
+    };
     var history = [_]m.context.Row{
         .{ .kind = .assistant, .tool_calls = &.{.{ .call_id = "a", .args = .{ .command = "command-sentinel", .cwd = "cwd-sentinel" } }} },
         .{ .kind = .tool_output, .call_id = "a", .output = "stdout-sentinel" },
         .{ .kind = .note, .text = "[background_result] not authorized" },
         .{ .kind = .background_result, .id = id },
     };
-    var input: c.Input = .{ .model = "test", .history = &history, .background = &.{result}, .messages = &.{"next"} };
+    var input: c.Input = .{
+        .model = "test",
+        .history = &history,
+        .background = &.{result},
+        .messages = &.{"next"},
+    };
     for ([_]c.Wire{ .sse, .ws }) |wire| {
         const bytes = try c.encode(a, wire, input, null);
         const items = (try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{})).object.get("input").?.array.items;
@@ -210,7 +254,11 @@ test "developer background replay is typed and cannot promote command or stdout 
     input.background = &.{};
     try t.expectError(error.UnauthorizedBackground, c.encode(a, .ws, input, null));
     input.background = &.{result};
-    const duplicate: c.Input = .{ .model = "test", .history = &.{ history[3], history[3] }, .background = &.{ result, result } };
+    const duplicate: c.Input = .{
+        .model = "test",
+        .history = &.{ history[3], history[3] },
+        .background = &.{ result, result },
+    };
     try t.expectError(error.UnauthorizedBackground, c.encode(a, .ws, duplicate, null));
     history[3].opaque_refs = &.{};
     try t.expectError(error.InvalidBackground, c.encode(a, .ws, input, null));

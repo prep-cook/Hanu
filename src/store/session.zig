@@ -1,13 +1,17 @@
 //! Exclusive journal writer; a checksummed line is one closed batch. Only meta publishes it.
+
 const std = @import("std");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const m = @import("hanu_model");
 const c = m.context;
 const fs = @import("files.zig");
+
 pub const Handoff = @import("handoff.zig");
+
 const mem = std.mem;
 const Session = @This();
+
 const max_record = 64 * 1024 * 1024;
 const Branch = struct { name: []const u8, head: m.NodeId };
 pub const Identity = struct { role: m.Role = .agent, env_hash_version: u8 = 2 };
@@ -21,13 +25,16 @@ pub const PendingBg = struct {
     timeout_s: u32,
     command_sha256: []const u8,
     cancel_requested: bool,
+
     fn matches(p: PendingBg, t: m.task.Token) bool {
         return p.slot == t.slot and p.origin_head == t.origin_head and t.id.eql(m.BlobHash.of(p.id)) and t.branch.eql(m.BlobHash.of(p.branch));
     }
 };
+
 pub const Registration = struct { slot: u8, id: []const u8, timeout_s: u32, command_hash: m.BlobHash };
 pub const Delta = struct { new: []const Registration = &.{}, cancel: u4 = 0 };
 pub const Settlement = struct { token: m.task.Token, result: m.BackgroundResult };
+
 pub const Meta = struct {
     role: ?m.Role = null,
     env_hash_version: u8 = 1,
@@ -53,6 +60,7 @@ pub const Meta = struct {
     usage: m.MeterSnapshot = .{},
     context_edits: u64 = 0,
     cwd: []const u8 = "",
+
     fn identity(meta: *const Meta) !Identity {
         return switch (meta.env_hash_version) {
             1 => if (meta.role == null) .{ .env_hash_version = 1 } else error.InvalidMeta,
@@ -65,6 +73,7 @@ pub const Meta = struct {
         meta.intents = &.{};
         meta.intent_details = &.{};
     }
+
     fn project(meta: *Meta, snap: c.WorkingSnapshot) void {
         meta.cwd = snap.shell.cwd;
         meta.usage = snap.budget.usage;
@@ -72,8 +81,10 @@ pub const Meta = struct {
         meta.context_edits = snap.budget.context_edits;
     }
 };
+
 const Record = struct { hash: []const u8, nodes: []const m.EventNode };
 pub const Origin = enum { human, background };
+
 pub const Guard = struct {
     origin: Origin,
     reset_auto: bool = false,
@@ -85,7 +96,9 @@ pub const Guard = struct {
     soft_budget: u64 = 0,
     background: Delta = .{},
 };
+
 const zero_hash = m.BlobHash{ .digest = @splat(0) };
+
 io: Io,
 gpa: A,
 dir: Io.Dir,
@@ -96,7 +109,14 @@ resident: std.heap.ArenaAllocator,
 meta_mem: std.heap.ArenaAllocator,
 nodes: std.ArrayList(m.EventNode) = .empty,
 ends: std.ArrayList(m.NodeId) = .empty,
-meta: Meta = .{ .head = .root, .branch = "main", .branches = &.{.{ .name = "main", .head = .root }}, .epoch = .initial, .context_hash = zero_hash, .intents = &.{} },
+meta: Meta = .{
+    .head = .root,
+    .branch = "main",
+    .branches = &.{.{ .name = "main", .head = .root }},
+    .epoch = .initial,
+    .context_hash = zero_hash,
+    .intents = &.{},
+},
 usable: bool = true,
 active: bool = false,
 local: [4]?m.task.Token = @splat(null),
@@ -104,7 +124,18 @@ local: [4]?m.task.Token = @splat(null),
 fn handles(a: A, io: Io, parent: Io.Dir, mode: enum { create, recover, inspect }) !Session {
     const dir = try parent.openDir(io, ".", .{ .iterate = true });
     errdefer dir.close(io);
-    const journal = if (mode == .create) try dir.createFile(io, "session.jsonl", .{ .exclusive = true, .read = true, .lock = .exclusive, .lock_nonblocking = true, .permissions = fs.private }) else try dir.openFile(io, "session.jsonl", .{ .mode = if (mode == .inspect) .read_only else .read_write, .lock = if (mode == .inspect) .none else .exclusive, .lock_nonblocking = true, .follow_symlinks = false });
+    const journal = if (mode == .create) try dir.createFile(io, "session.jsonl", .{
+        .exclusive = true,
+        .read = true,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+        .permissions = fs.private,
+    }) else try dir.openFile(io, "session.jsonl", .{
+        .mode = if (mode == .inspect) .read_only else .read_write,
+        .lock = if (mode == .inspect) .none else .exclusive,
+        .lock_nonblocking = true,
+        .follow_symlinks = false,
+    });
     errdefer journal.close(io);
     const opt: Io.Dir.CreateDirPathOpenOptions = .{ .open_options = .{ .iterate = true, .follow_symlinks = false }, .permissions = .fromMode(0o700) };
     const blobs = if (mode == .create) try dir.createDirPathOpen(io, "blobs", opt) else try dir.openDir(io, "blobs", opt.open_options);
@@ -112,8 +143,18 @@ fn handles(a: A, io: Io, parent: Io.Dir, mode: enum { create, recover, inspect }
     const working = if (mode == .create) try dir.createDirPathOpen(io, "working", opt) else try dir.openDir(io, "working", opt.open_options);
     errdefer working.close(io);
     if (mode == .create) try fs.syncDir(dir);
-    return .{ .io = io, .gpa = a, .dir = dir, .journal = journal, .blobs = blobs, .working = working, .resident = .init(a), .meta_mem = .init(a) };
+    return .{
+        .io = io,
+        .gpa = a,
+        .dir = dir,
+        .journal = journal,
+        .blobs = blobs,
+        .working = working,
+        .resident = .init(a),
+        .meta_mem = .init(a),
+    };
 }
+
 pub fn close(s: *Session) void {
     s.ends.deinit(s.gpa);
     s.nodes.deinit(s.gpa);
@@ -125,6 +166,7 @@ pub fn close(s: *Session) void {
     s.dir.close(s.io);
     s.* = undefined;
 }
+
 pub fn create(a: A, io: Io, dir: Io.Dir, init: m.SessionInit, role: m.Role) !Session {
     var s = try handles(a, io, dir, .create);
     errdefer s.close();
@@ -132,9 +174,14 @@ pub fn create(a: A, io: Io, dir: Io.Dir, init: m.SessionInit, role: m.Role) !Ses
     defer ar.deinit();
     s.meta.role = role;
     s.meta.env_hash_version = 2;
-    _ = try s.publish(ar.allocator(), &.{.{ .id = .root, .parent_id = null, .kind = .{ .session_init = init } }}, s.meta);
+    _ = try s.publish(ar.allocator(), &.{.{
+        .id = .root,
+        .parent_id = null,
+        .kind = .{ .session_init = init },
+    }}, s.meta);
     return s;
 }
+
 // The default enum/int decoders also accept ordinals and quoted numbers.
 // Require native tokens for identity, pending tasks and automatic admission.
 fn readMeta(a: A, io: Io, dir: Io.Dir) !Meta {
@@ -166,12 +213,14 @@ fn readMeta(a: A, io: Io, dir: Io.Dir) !Meta {
     }
     return meta;
 }
+
 /// Read-only preflight for selecting prompt and fingerprint. Rechecked under the journal lock.
 pub fn inspectIdentity(a: A, io: Io, dir: Io.Dir) !Identity {
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
     return (try readMeta(ar.allocator(), io, dir)).identity();
 }
+
 pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash, expected: Identity) !Session {
     var s = try handles(a, io, dir, .recover);
     errdefer s.close();
@@ -227,6 +276,7 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash, expected: I
     s.removeDraft(meta.epoch);
     return s;
 }
+
 fn scanJournal(s: *Session, a: A, until: ?m.NodeId) !struct { end: u64, good: u64 } {
     var offset: u64 = 0;
     var good: u64 = 0;
@@ -253,6 +303,7 @@ fn scanJournal(s: *Session, a: A, until: ?m.NodeId) !struct { end: u64, good: u6
     }
     return .{ .end = offset, .good = good };
 }
+
 /// Read exactly the lineage of the atomically published head without locking out a writer,
 /// repairing a tail, or touching the editable projection.
 pub fn writeLog(a: A, io: Io, dir: Io.Dir, w: *Io.Writer) !void {
@@ -270,13 +321,16 @@ pub fn writeLog(a: A, io: Io, dir: Io.Dir, w: *Io.Writer) !void {
         try w.writeByte('\n');
     }
 }
+
 fn advance(e: m.Epoch) !m.Epoch {
     return @fromBackingInt(@intCast(try std.math.add(u64, @backingInt(e), 1)));
 }
+
 pub fn boundary(s: *const Session, id: m.NodeId) bool {
     if (s.meta.record_tip) |tip| if (@backingInt(id) > @backingInt(tip)) return false;
     return s.recordEnd(id) and std.sort.binarySearch(m.NodeId, s.meta.unpublished, id, orderId) == null;
 }
+
 fn checkPublished(s: *const Session, head: m.NodeId) !void {
     if (!s.boundary(head)) return error.InvalidMeta;
     // Parents strictly precede their children. Below the watermark the only
@@ -285,15 +339,19 @@ fn checkPublished(s: *const Session, head: m.NodeId) !void {
     var walk = s.tree().ancestors(head);
     while (try walk.next()) |n| if (s.recordEnd(n.id) and !s.boundary(n.id)) return error.InvalidMeta;
 }
+
 fn orderId(a: m.NodeId, b: m.NodeId) std.math.Order {
     return std.math.order(@backingInt(a), @backingInt(b));
 }
+
 fn recordEnd(s: *const Session, id: m.NodeId) bool {
     return std.sort.binarySearch(m.NodeId, s.ends.items, id, orderId) != null;
 }
+
 pub fn tree(s: *const Session) m.EventTree {
     return .{ .nodes = s.nodes.items };
 }
+
 /// Create only a derived, exclusive leaf. A worker owns its own session directory FD.
 pub fn createBackgroundArchive(io: Io, dir: Io.Dir, id: []const u8) !Io.File {
     var buf: [128]u8 = undefined;
@@ -312,6 +370,7 @@ pub fn createBackgroundArchive(io: Io, dir: Io.Dir, id: []const u8) !Io.File {
     try fs.syncDir(artifacts);
     return f;
 }
+
 /// An archive ref from a journal is data, not an arbitrary path to open. Resolve
 /// just an epoch/hash leaf under this session's no-follow artifacts descriptor.
 pub fn openArchive(s: *const Session, path: []const u8) !Io.File {
@@ -334,9 +393,11 @@ pub fn openArchive(s: *const Session, path: []const u8) !Io.File {
     }
     return fs.regular(s.io, artifacts, leaf);
 }
+
 pub fn getBlob(s: *const Session, a: A, h: m.BlobHash) ![]const u8 {
     return fs.readBlob(a, s.io, s.blobs, h, max_record);
 }
+
 pub fn putBlob(s: *Session, bytes: []const u8) !m.BlobHash {
     if (!s.usable) return error.ReopenRequired;
     if (bytes.len > max_record) return error.BlobTooLarge;
@@ -347,6 +408,7 @@ pub fn putBlob(s: *Session, bytes: []const u8) !m.BlobHash {
     try fs.atomic(s.io, s.blobs, &h.hex(), bytes);
     return h;
 }
+
 fn project(s: *const Session, a: A, candidate: m.EventTree, head: m.NodeId) !c.WorkingSnapshot {
     var walk = candidate.ancestors(head);
     while (try walk.next()) |node| if (node.kind == .context_edit) {
@@ -359,10 +421,13 @@ fn project(s: *const Session, a: A, candidate: m.EventTree, head: m.NodeId) !c.W
     };
     return c.materialize(a, candidate, head, &.{});
 }
+
 pub fn snapshot(s: *const Session, a: A) !c.WorkingSnapshot {
     return s.project(a, s.tree(), s.meta.head);
 }
+
 const Edit = struct { before: []const u8, after: []const u8 };
+
 fn readChange(s: *const Session, a: A, node: *const m.EventNode) !Edit {
     if (node.kind != .context_edit) return error.InvalidEditBase;
     const edit = node.kind.context_edit;
@@ -372,6 +437,7 @@ fn readChange(s: *const Session, a: A, node: *const m.EventNode) !Edit {
     _ = try c.validateEdit(a, after, prior.allowed, &.{}, null, prior.background, null);
     return .{ .before = prior.bytes, .after = after };
 }
+
 /// The working file may already be a draft for another generation or branch.
 pub fn editSummary(s: *const Session, id: m.NodeId) !m.EditSummary {
     var ar = std.heap.ArenaAllocator.init(s.gpa);
@@ -379,6 +445,7 @@ pub fn editSummary(s: *const Session, id: m.NodeId) !m.EditSummary {
     const change = try s.readChange(ar.allocator(), try s.tree().get(id));
     return c.editSummary(s.gpa, change.before, change.after);
 }
+
 fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
     if (batch.len == 0) return error.EmptyBatch;
     const pure = batch[0].kind == .background_result;
@@ -424,6 +491,7 @@ fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
     }
     if (pending.len != 0) return error.UnclosedCalls;
 }
+
 fn ingest(s: *Session, line: []const u8) !void {
     const r = try std.json.parseFromSliceLeaky(Record, s.resident.allocator(), line, .{ .allocate = .alloc_always });
     const canon = try std.json.Stringify.valueAlloc(s.gpa, r.nodes, .{});
@@ -433,6 +501,7 @@ fn ingest(s: *Session, line: []const u8) !void {
     try s.checkNodes(r.nodes);
     try s.ends.append(s.gpa, r.nodes[r.nodes.len - 1].id);
 }
+
 fn writeMeta(s: *Session, meta: Meta) !void {
     const bytes = try std.json.Stringify.valueAlloc(s.gpa, meta, .{});
     defer s.gpa.free(bytes);
@@ -446,6 +515,7 @@ fn writeMeta(s: *Session, meta: Meta) !void {
     s.meta_mem = fresh;
     s.meta = owned;
 }
+
 pub fn setStatus(s: *Session, state: std.meta.Tag(m.ProgramStatus)) !void {
     if (!s.usable) return error.ReopenRequired;
     if (s.meta.status == state) return;
@@ -453,6 +523,7 @@ pub fn setStatus(s: *Session, state: std.meta.Tag(m.ProgramStatus)) !void {
     next.status = state;
     try s.writeMeta(next);
 }
+
 fn publish(s: *Session, a: A, nodes: []const m.EventNode, proposed: Meta) !m.Budget {
     const head = nodes[nodes.len - 1].id;
     const snap = try s.project(a, .{ .nodes = s.nodes.items, .pending = nodes }, head);
@@ -476,6 +547,7 @@ fn publish(s: *Session, a: A, nodes: []const m.EventNode, proposed: Meta) !m.Bud
     try s.point(prepared, snap);
     return snap.budget;
 }
+
 /// The journal watermark may advance, move sideways, or stay put after a rejected live turn.
 /// In all three cases meta publishes the same closed head, branch and working projection.
 fn preparePoint(s: *Session, a: A, meta: Meta, snap: c.WorkingSnapshot) !Meta {
@@ -495,6 +567,7 @@ fn preparePoint(s: *Session, a: A, meta: Meta, snap: c.WorkingSnapshot) !Meta {
     if (count.fullCount() > c.max_bytes) return error.InvalidMeta;
     return next;
 }
+
 fn point(s: *Session, next: Meta, snap: c.WorkingSnapshot) !void {
     try s.writeMeta(next);
     errdefer s.usable = false;
@@ -504,10 +577,12 @@ fn point(s: *Session, next: Meta, snap: c.WorkingSnapshot) !void {
 fn draft(buf: []u8, epoch: m.Epoch) []const u8 {
     return std.fmt.bufPrint(buf, "edit-{d}.jsonl", .{@backingInt(epoch)}) catch unreachable;
 }
+
 fn removeDraft(s: *Session, e: m.Epoch) void {
     var b: [48]u8 = undefined;
     s.working.deleteFile(s.io, draft(&b, e)) catch {};
 }
+
 /// One durable debit per logical request. Transport attempts share this guard.
 pub fn begin(s: *Session, arena: A, origin: Origin) !Guard {
     if (!s.usable) return error.ReopenRequired;
@@ -534,22 +609,32 @@ pub fn begin(s: *Session, arena: A, origin: Origin) !Guard {
     try fs.syncDir(s.working);
     s.removeDraft(old);
     s.active = true;
-    return .{ .origin = origin, .epoch = s.meta.epoch, .pre_head = s.meta.head, .pre_hash = s.meta.context_hash, .snapshot = snap };
+    return .{
+        .origin = origin,
+        .epoch = s.meta.epoch,
+        .pre_head = s.meta.head,
+        .pre_hash = s.meta.context_hash,
+        .snapshot = snap,
+    };
 }
+
 /// A failed owner must not mask durable intents or release a newer turn.
 pub fn releaseGuard(s: *Session, g: Guard) void {
     if (s.active and s.meta.epoch == g.epoch) s.active = false;
 }
+
 fn check(s: *const Session, g: Guard) !void {
     if (!s.usable) return error.ReopenRequired;
     if (s.unknown()) return error.EffectsUnknown;
     if (!s.active or s.meta.epoch != g.epoch or s.meta.head != g.pre_head or !s.meta.context_hash.eql(g.pre_hash)) return error.StaleTurn;
 }
+
 pub fn draftPath(s: *Session, a: A, g: Guard) ![]const u8 {
     try s.check(g);
     var b: [48]u8 = undefined;
     return s.working.realPathFileAlloc(s.io, draft(&b, g.epoch), a);
 }
+
 pub fn checkIntent(s: *const Session, g: Guard, id: []const u8) !void {
     try s.check(g);
     if (id.len == 0) return error.InvalidCall;
@@ -557,18 +642,25 @@ pub fn checkIntent(s: *const Session, g: Guard, id: []const u8) !void {
     while (try walk.next()) |node| if (node.kind == .tool_exec and mem.eql(u8, node.kind.tool_exec.call_id, id)) return error.CallAlreadyExecuted;
     for (s.meta.intents) |v| if (mem.eql(u8, v, id)) return error.EffectsUnknown;
 }
+
 const DetailBuffer = [4096]u8;
+
 fn boundedDetail(buf: *DetailBuffer, text: []const u8) ![]const u8 {
     if (text.len <= buf.len) return text;
     var end = buf.len - "…".len;
     while (end > 0 and text[end] & 0xc0 == 0x80) end -= 1;
     return std.fmt.bufPrint(buf, "{s}…", .{text[0..end]});
 }
+
 pub fn markIntent(s: *Session, g: Guard, intent: m.Intent) !void {
     try s.checkIntent(g, intent.call_id);
     var command: DetailBuffer = undefined;
     var cwd: DetailBuffer = undefined;
-    const detail: m.Intent = .{ .call_id = intent.call_id, .command = try boundedDetail(&command, intent.command), .cwd = try boundedDetail(&cwd, intent.cwd) };
+    const detail: m.Intent = .{
+        .call_id = intent.call_id,
+        .command = try boundedDetail(&command, intent.command),
+        .cwd = try boundedDetail(&cwd, intent.cwd),
+    };
     var next = s.meta;
     next.intents = try mem.concat(s.gpa, []const u8, &.{ s.meta.intents, &.{intent.call_id} });
     defer s.gpa.free(next.intents);
@@ -576,10 +668,12 @@ pub fn markIntent(s: *Session, g: Guard, intent: m.Intent) !void {
     defer s.gpa.free(next.intent_details);
     try s.writeMeta(next);
 }
+
 /// The list belongs to the caller; strings borrow meta until the next publication.
 pub fn pendingIntents(s: *const Session, a: A) ![]const m.Intent {
     return m.Intent.join(a, s.meta.intents, s.meta.intent_details);
 }
+
 /// Acknowledge uncertainty, not success. Never rematerialize a projection or move a ref.
 pub fn acknowledgeEffects(s: *Session) !usize {
     if (!s.usable) return error.ReopenRequired;
@@ -594,6 +688,7 @@ pub fn acknowledgeEffects(s: *Session) !usize {
     try s.writeMeta(next);
     return count;
 }
+
 fn readEdit(s: *Session, a: A, g: Guard) !fs.Read {
     var link: [Io.Dir.max_path_bytes]u8 = undefined;
     var b: [48]u8 = undefined;
@@ -605,6 +700,7 @@ fn readEdit(s: *Session, a: A, g: Guard) !fs.Read {
     if (!mem.eql(u8, target, draft(&b, g.epoch))) return error.InvalidDraftLink;
     return fs.bounded(a, s.io, s.working, target, c.max_bytes);
 }
+
 /// Seal results against the closed baseline that will actually be published.
 /// Only here do we know whether an edit was accepted. Always start from raw
 /// receipts, including when a too-large edit falls back to the original file.
@@ -628,7 +724,15 @@ fn seal(a: A, g: *const Guard, edited: ?c.FileStats, turn: []const m.NodeKind, n
         }
     }
 }
-pub const Commit = struct { head: m.NodeId, reset_auto: bool, diagnostic: ?c.Rejection, budget: m.Budget, edit: ?m.EditSummary };
+
+pub const Commit = struct {
+    head: m.NodeId,
+    reset_auto: bool,
+    diagnostic: ?c.Rejection,
+    budget: m.Budget,
+    edit: ?m.EditSummary,
+};
+
 pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Commit {
     try s.check(g);
     if (turn.len == 0) return error.EmptyBatch;
@@ -687,7 +791,12 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
         }
         var parent = g.pre_head;
         for (nodes, 0..) |*n, i| {
-            n.* = .{ .id = @fromBackingInt(@intCast(s.nodes.items.len + i)), .parent_id = parent, .kind = n.kind, .ts_ms = ts_ms };
+            n.* = .{
+                .id = @fromBackingInt(@intCast(s.nodes.items.len + i)),
+                .parent_id = parent,
+                .kind = n.kind,
+                .ts_ms = ts_ms,
+            };
             parent = n.id;
         }
         try s.check(g);
@@ -718,13 +827,22 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     };
     s.active = false;
     s.removeDraft(g.epoch);
-    return .{ .head = s.meta.head, .reset_auto = reset_auto, .diagnostic = diagnosis, .budget = budget, .edit = if (edited != null) summary else null };
+    return .{
+        .head = s.meta.head,
+        .reset_auto = reset_auto,
+        .diagnostic = diagnosis,
+        .budget = budget,
+        .edit = if (edited != null) summary else null,
+    };
 }
+
 pub const Joined = struct { guard: Guard, results: []const m.ToolExec };
+
 pub fn branchHead(s: *const Session, name: []const u8) ?m.NodeId {
     for (s.meta.branches) |br| if (mem.eql(u8, br.name, name)) return br.head;
     return null;
 }
+
 /// Publish a branch reference, not a second copy of its history. No filesystem rewind.
 pub fn selectHead(s: *Session, name: []const u8, head: m.NodeId, joined: ?Joined) !m.Budget {
     if (!s.usable) return error.ReopenRequired;
@@ -763,6 +881,7 @@ fn successful(nodes: []const m.EventNode, call: u16) bool {
     };
     return false;
 }
+
 fn validOrigin(s: *const Session, head: m.NodeId, origin: m.NodeId, id: m.task.Id) bool {
     if (!s.recordEnd(origin) or origin == .root) return false;
     var walk = s.tree().ancestors(head);
@@ -772,6 +891,7 @@ fn validOrigin(s: *const Session, head: m.NodeId, origin: m.NodeId, id: m.task.I
     };
     return false;
 }
+
 fn validatePending(s: *const Session) !void {
     const meta = s.meta;
     if (meta.pending_bg.len > 4) return error.InvalidMeta;
@@ -786,11 +906,13 @@ fn validatePending(s: *const Session) !void {
         };
     }
 }
+
 pub fn unknown(s: *const Session) bool {
     if (!s.active and s.meta.intents.len != 0) return true;
     for (s.meta.pending_bg) |p| if (!p.matches(s.local[p.slot] orelse return true)) return true;
     return false;
 }
+
 /// Only after publication, with all slot memory prepared. Never reconstructed by recover().
 pub fn claim(s: *Session, token: m.task.Token) void {
     std.debug.assert(s.local[token.slot] == null);
@@ -800,9 +922,11 @@ pub fn claim(s: *Session, token: m.task.Token) void {
     };
     unreachable;
 }
+
 fn bit(slot: u8) u4 {
     return @as(u4, 1) << @intCast(slot);
 }
+
 fn plan(s: *const Session, a: A, delta: Delta, nodes: []const m.EventNode) ![]const PendingBg {
     if (delta.new.len == 0 and delta.cancel == 0) return s.meta.pending_bg;
     if (nodes[nodes.len - 1].kind != .tool_exec) return error.InvalidTask;
@@ -836,6 +960,7 @@ fn plan(s: *const Session, a: A, delta: Delta, nodes: []const m.EventNode) ![]co
     for (slots) |maybe| if (maybe) |p| try pending.append(a, p);
     return pending.items;
 }
+
 pub fn markCancel(s: *Session, mask: u4) !void {
     if (!s.usable) return error.ReopenRequired;
     if (s.unknown()) return error.EffectsUnknown;
@@ -848,6 +973,7 @@ pub fn markCancel(s: *Session, mask: u4) !void {
     next.pending_bg = buf[0..next.pending_bg.len];
     try s.writeMeta(next);
 }
+
 /// A pure settlement does not open an editable draft or impersonate a model turn.
 pub fn commitBackground(s: *Session, results: []const Settlement, trip: bool) !m.Budget {
     if (!s.usable) return error.ReopenRequired;
@@ -871,7 +997,12 @@ pub fn commitBackground(s: *Session, results: []const Settlement, trip: bool) !m
             if (!s.validOrigin(s.meta.head, p.origin_head, try m.task.Id.parse(r.id))) return error.InvalidBackground;
             try r.validate();
             const id: m.NodeId = @fromBackingInt(@intCast(s.nodes.items.len + nodes.items.len));
-            try nodes.append(a, .{ .id = id, .parent_id = parent, .ts_ms = now, .kind = .{ .background_result = r } });
+            try nodes.append(a, .{
+                .id = id,
+                .parent_id = parent,
+                .ts_ms = now,
+                .kind = .{ .background_result = r },
+            });
             parent = id;
             break;
         } else try pending.append(a, p);

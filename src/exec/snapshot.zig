@@ -3,19 +3,24 @@ const m = @import("hanu_model");
 const A = std.mem.Allocator;
 const Map = std.process.Environ.Map;
 const mem = std.mem;
+
 pub const marker = "\x00HANU_END\x00";
+
 fn hook(k: []const u8) bool {
     return mem.eql(u8, k, "BASH_ENV") or mem.eql(u8, k, "ENV") or mem.eql(u8, k, "SHELLOPTS") or mem.eql(u8, k, "BASHOPTS") or mem.startsWith(u8, k, "BASH_FUNC_");
 }
+
 fn stable(k: []const u8) bool {
     if (hook(k)) return false;
     for ([_][]const u8{ "HANU_", "HC_", "REX_", "__h_" }) |pre| if (mem.startsWith(u8, k, pre)) return false;
     for ([_][]const u8{ "_", "SHLVL", "PWD", "OLDPWD", "PPID", "BASHPID", "EUID", "UID" }) |name| if (mem.eql(u8, k, name)) return false;
     return true;
 }
+
 fn byKey(_: void, l: m.EnvEntry, r: m.EnvEntry) bool {
     return mem.lessThan(u8, l.key, r.key);
 }
+
 /// The stable launch environment is compared on resume without persisting its values.
 pub fn fingerprint(a: A, base: *const Map) !m.BlobHash {
     var rows: std.ArrayList(m.EnvEntry) = .empty;
@@ -34,6 +39,7 @@ pub fn fingerprint(a: A, base: *const Map) !m.BlobHash {
     }
     return .{ .digest = hash.finalResult() };
 }
+
 fn set(map: *Map, e: m.EnvEntry) !void {
     if (e.key.len == 0 or mem.findAny(u8, e.key, "=\x00") != null) return error.InvalidEnvironment;
     if (e.value) |v| {
@@ -41,6 +47,7 @@ fn set(map: *Map, e: m.EnvEntry) !void {
         try map.put(e.key, v);
     } else _ = map.swapRemove(e.key);
 }
+
 pub fn environment(a: A, base: *const Map, shell: m.ShellSnapshot, host: []const m.EnvEntry) !Map {
     var env = try base.clone(a);
     errdefer env.deinit();
@@ -62,10 +69,12 @@ pub fn environment(a: A, base: *const Map, shell: m.ShellSnapshot, host: []const
     }
     return env;
 }
+
 fn retained(key: []const u8, private_env: []const []const u8) bool {
     for (private_env) |name| if (mem.eql(u8, name, key)) return false;
     return stable(key);
 }
+
 /// Capture format: physical pwd including its one output LF, NUL, env -0, a distinct trailer.
 /// Return slices owned by the result arena, not by the capture file or base map.
 pub fn parse(a: A, base: *const Map, private_env: []const []const u8, bytes: []const u8) !m.ShellSnapshot {
@@ -99,6 +108,7 @@ pub fn parse(a: A, base: *const Map, private_env: []const []const u8, bytes: []c
     for (result, diff.items) |*out, e| out.* = .{ .key = try a.dupe(u8, e.key), .value = if (e.value) |v| try a.dupe(u8, v) else null };
     return .{ .cwd = try a.dupe(u8, cwd), .env_delta = result };
 }
+
 fn addDelta(a: A, list: *std.ArrayList(m.EnvEntry), size: *usize, e: m.EnvEntry) !void {
     size.* += e.key.len + (if (e.value) |v| v.len else 0) + 2;
     if (list.items.len >= 512 or size.* > 65536) return error.DeltaTooLarge;

@@ -1,8 +1,11 @@
 //! Test executable: exercise the normal Runtime/Observer API against an isolated wire peer.
+
 const std = @import("std");
 const R = @import("hanu_runtime");
+
 const Obs = struct {
     fail_cwd: bool = false,
+
     fn receive(ptr: *anyopaque, e: R.Report) !void {
         const o: *Obs = @ptrCast(@alignCast(ptr));
         if (e == .cwd and o.fail_cwd) {
@@ -12,12 +15,21 @@ const Obs = struct {
         if (e == .tool_started and std.mem.eql(u8, e.tool_started, "second")) return error.ObserverRejected;
     }
 };
+
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     const dir = std.Io.Dir.cwd();
     const cwd = try dir.realPathFileAlloc(init.io, ".", a);
-    const opts: R.Options = .{ .link = .{ .url = args[2], .key = "fixture-only", .mode = .ws }, .session_id = "observed", .model = "fixture" };
+    const opts: R.Options = .{
+        .link = .{
+            .url = args[2],
+            .key = "fixture-only",
+            .mode = .ws,
+        },
+        .session_id = "observed",
+        .model = "fixture",
+    };
     var obs: Obs = .{};
     {
         var r = try R.init(init.gpa, init.io, dir, init.environ_map, cwd, opts, false, .{ .ptr = &obs, .receive = Obs.receive });

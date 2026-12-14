@@ -1,14 +1,17 @@
 //! Index only direct <skills-dir>/<skill>/SKILL.md frontmatter. Never read the whole body.
+
 const std = @import("std");
 const mem = std.mem;
 const Io = std.Io;
 const fs = @import("files.zig");
+
 const Skill = struct {
     bytes: [160 * 4]u8 = undefined,
     len: usize = 0,
     name_len: usize,
     shortened: bool = false,
     path: []const u8 = "",
+
     pub fn text(s: *const Skill) []const u8 {
         return s.bytes[0..s.len];
     }
@@ -92,6 +95,7 @@ pub const Index = struct {
         }
         return lines.items;
     }
+
     // Keep the first 64 names lexically, independent of readdir order. Later directories override.
     fn insert(idx: *Index, skill: Skill) ?*Skill {
         idx.truncated = idx.truncated or skill.shortened;
@@ -118,11 +122,13 @@ pub const Index = struct {
 pub fn scan(arena: mem.Allocator, io: Io, project: Io.Dir, dirs: []const []const u8, home: []const u8) !Index {
     return scanDirs(arena, io, project, dirs, home, false);
 }
+
 /// Advisor never consumes the configurable project index, including via symlinks.
 pub fn advisor(arena: mem.Allocator, io: Io, home: []const u8) !Index {
     if (!Io.Dir.path.isAbsolute(home)) return .{};
     return scanDirs(arena, io, .cwd(), &.{".agents/skills"}, home, true);
 }
+
 fn scanDirs(arena: mem.Allocator, io: Io, project: Io.Dir, dirs: []const []const u8, home: []const u8, trusted: bool) !Index {
     var idx: Index = .{};
     var buf: [8192]u8 = undefined;

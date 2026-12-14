@@ -1,5 +1,6 @@
 //! Bounded worker storage. Only the owner changes phase; a worker can only fill
 //! its own receipt and ring the mailbox. Its arena never borrows a foreground batch.
+
 const std = @import("std");
 const m = @import("hanu_model");
 const Store = @import("hanu_store");
@@ -7,12 +8,14 @@ const exec = @import("hanu_exec");
 const Mail = @import("queue.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
+
 const Text = []const u8;
 const task = m.task;
 
 pub fn bit(i: usize) u4 {
     return @as(u4, 1) << @intCast(i);
 }
+
 pub const Plan = struct {
     reserved: u4 = 0,
     cancel: u4 = 0,
@@ -23,19 +26,27 @@ pub const Plan = struct {
         for (slots, 0..) |*s, i| if (p.reserved & bit(i) != 0) s.free();
         p.reserved = 0;
     }
+
     pub fn revoke(p: *Plan, s: *Slot, i: usize) void {
         std.debug.assert(s.phase == .reserved);
         s.free();
         p.reserved &= ~bit(i);
     }
+
     pub fn delta(p: Plan, slots: *[4]Slot, buf: *[4]Store.Registration) Store.Delta {
         var n: usize = 0;
         for (slots, 0..) |*s, i| if (p.reserved & bit(i) != 0) {
-            buf[n] = .{ .slot = @intCast(i), .id = s.id, .timeout_s = s.spec.timeout_s, .command_hash = m.BlobHash.of(s.spec.command) };
+            buf[n] = .{
+                .slot = @intCast(i),
+                .id = s.id,
+                .timeout_s = s.spec.timeout_s,
+                .command_hash = m.BlobHash.of(s.spec.command),
+            };
             n += 1;
         };
         return .{ .cancel = p.cancel, .new = buf[0..n] };
     }
+
     /// Replace only this call's net changes. An older staged slot removed by a
     /// human while Bash ran cannot be recreated from an old state snapshot.
     pub fn accept(p: *Plan, slots: *[4]Slot, store: *Store, accepted: Store.Handoff.Accepted, shell: m.ShellSnapshot, cwd: Text) !void {
@@ -54,8 +65,16 @@ pub const Plan = struct {
         }
     }
 };
+
 pub const Wake = struct { ptr: ?*anyopaque = null, notifyIdle: ?*const fn (*anyopaque) void = null };
-pub const Worker = struct { queue: *Mail, base: *const std.process.Environ.Map, private_env: []const Text, wake: Wake };
+
+pub const Worker = struct {
+    queue: *Mail,
+    base: *const std.process.Environ.Map,
+    private_env: []const Text,
+    wake: Wake,
+};
+
 pub const Slot = struct {
     phase: enum { free, reserved, running, joined } = .free,
     io: Io = undefined,
@@ -92,6 +111,7 @@ pub const Slot = struct {
         s.scratch = try store.dir.openDir(s.io, ".", .{});
         s.phase = .reserved;
     }
+
     pub fn free(s: *Slot) void {
         std.debug.assert(s.phase != .running and s.future == null);
         if (s.phase != .free) {
@@ -100,10 +120,12 @@ pub const Slot = struct {
             s.* = .{};
         }
     }
+
     pub fn awaitWorker(s: *Slot) void {
         if (s.future) |*f| f.await(s.io);
         s.future = null;
     }
+
     pub fn launch(s: *Slot, worker: Worker) void {
         std.debug.assert(s.phase == .reserved);
         s.phase = .running;
@@ -115,11 +137,13 @@ pub const Slot = struct {
             return;
         };
     }
+
     fn notify(s: *Slot, w: Worker) void {
         if (w.queue.complete(s.io, s.token)) {
             if (w.wake.notifyIdle) |f| f(w.wake.ptr.?);
         }
     }
+
     fn failure(s: *Slot, cancelled: bool) m.BackgroundResult {
         return .{
             .id = s.id,
@@ -134,6 +158,7 @@ pub const Slot = struct {
             .archive = null,
         };
     }
+
     fn run(s: *Slot, w: Worker) void {
         defer s.notify(w);
         const file = Store.createBackgroundArchive(s.io, s.scratch, s.id) catch null;

@@ -1,4 +1,5 @@
 //! A theme is a value: neither the display list nor the active palette borrows JSON.
+
 const std = @import("std");
 const v = @import("vaxis");
 const Selection = @import("selection.zig");
@@ -34,13 +35,16 @@ pub const Palette = struct {
     pub fn canvas(pal: *const Palette, w: v.Window) void {
         w.fill(.{ .style = .{ .fg = pal.text, .bg = .default } });
     }
+
     pub fn fill(_: *const Palette, w: v.Window, y: u16, start: u16, end: u16, glyph: []const u8, st: v.Style) void {
         var x = start;
         while (x < @min(w.width, end)) : (x += 1) w.writeCell(x, y, .{ .char = .{ .grapheme = glyph, .width = 1 }, .style = st });
     }
+
     pub fn bar(pal: *const Palette, w: v.Window, y: u16, color: v.Color) void {
         pal.fill(w, y, 0, w.width, " ", .{ .fg = pal.text, .bg = color });
     }
+
     /// Composite onto the existing cells, including OSC 8 continuation cells.
     pub fn selection(pal: *const Palette, w: v.Window, s: *const Selection, src: anytype) void {
         const p = s.port;
@@ -66,13 +70,16 @@ pub const Palette = struct {
             }
         }
     }
+
     pub fn rule(pal: *const Palette, w: v.Window, y: u16, color: v.Color) void {
         pal.fill(w, y, 0, w.width, "─", .{ .fg = color });
     }
+
     /// Trusted or already sanitized single-line text only. Truncate at grapheme boundaries.
     pub fn write(pal: *const Palette, w: v.Window, y: u16, start: u16, s: []const u8, st: v.Style) u16 {
         return pal.writeLinked(w, y, start, s, st, .{});
     }
+
     pub fn writeLinked(pal: *const Palette, w: v.Window, y: u16, start: u16, s: []const u8, st: v.Style, link: v.Cell.Hyperlink) u16 {
         var x = start;
         var it = v.unicode.graphemeIterator(s);
@@ -224,6 +231,7 @@ pub fn width(s: []const u8) u16 {
     while (it.next()) |g| n +|= v.gwidth.gwidth(g.bytes(s), .unicode);
     return n;
 }
+
 pub fn strip(w: v.Window, x: u16, cols: u16) v.Window {
     return w.child(.{ .x_off = x, .y_off = 0, .width = @min(cols, w.width -| x), .height = w.height });
 }
@@ -290,6 +298,7 @@ const Name = struct {
         @memcpy(result.bytes[0..s.len], s);
         return result;
     }
+
     pub fn text(name: *const Name) []const u8 {
         return name.bytes[0..name.len];
     }
@@ -309,13 +318,20 @@ fn openThemes(io: Io, config_dir: ?[]const u8, iterate: bool) !Io.Dir {
 }
 
 const file_limit = 16 * 1024;
+
 fn loadUser(a: A, io: Io, config_dir: ?[]const u8, name: Name) !Palette {
     const dir = try openThemes(io, config_dir, false);
     defer dir.close(io);
     var path_buf: [32 + ".json".len]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}.json", .{name.text()});
     // Open nonblocking before verifying the descriptor: a FIFO must not stall the TTY.
-    const fd = try std.posix.openat(dir.handle, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0);
+    const fd = try std.posix.openat(dir.handle, path, .{
+        .ACCMODE = .RDONLY,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+        .NOCTTY = true,
+    }, 0);
     const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     defer file.close(io);
     const stat = try file.stat(io);
@@ -386,7 +402,15 @@ test "builtins keep transparent chrome and composer with independent user and to
     try t.expectEqual(21, std.meta.fieldNames(Palette).len);
     var screen = try v.Screen.init(t.allocator, .{ .cols = 2, .rows = 1, .x_pixel = 0, .y_pixel = 0 });
     defer screen.deinit(t.allocator);
-    const w: v.Window = .{ .screen = &screen, .width = 2, .height = 1, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const w: v.Window = .{
+        .screen = &screen,
+        .width = 2,
+        .height = 1,
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+    };
     for (std.enums.values(Builtin), [_]u24{ 0x403d52, 0x44415a, 0xb8b1b8, 0x879eb2 }, [_]u24{ 0x393552, 0x4b466a, 0xdfdad9, 0xc2daf0 }) |name, border, selection| {
         const pal = palette(name);
         try t.expectEqual(rgb(border), pal.border);

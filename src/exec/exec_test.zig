@@ -6,11 +6,13 @@ const m = @import("hanu_model");
 const bash = @import("bash.zig");
 const Sink = bash.Sink;
 const mem = std.mem;
+
 pub fn baseEnv(a: mem.Allocator) !std.process.Environ.Map {
     var env = std.process.Environ.Map.init(a);
     try env.put("PATH", t.environ.getPosix("PATH") orelse return error.NoPath);
     return env;
 }
+
 pub fn options(dir: Io.Dir, w: *Io.Writer, stop: *const bash.Cancellation) bash.Options {
     return .{ .scratch = dir, .call_id = "test", .spill = w, .spill_path = "artifact", .cancel = stop };
 }
@@ -25,6 +27,7 @@ fn feed(s: *Sink, w: *Io.Writer, input: []const u8) void {
         rest = rest[n..];
     }
 }
+
 test "spill prefix SHA-256: first threshold, crossing chunk and rest exactly once" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -57,6 +60,7 @@ test "spill prefix SHA-256: first threshold, crossing chunk and rest exactly onc
     const preview = try mem.concat(g, u8, &p);
     try t.expectEqualSlices(u8, input[input.len - 32768 ..], preview);
 }
+
 test "line threshold with unterminated last line; write failure still drains" {
     var lines: [200]u8 = @splat('\n');
     var output: [201]u8 = undefined;
@@ -78,9 +82,11 @@ test "line threshold with unterminated last line; write failure still drains" {
     try t.expect(failed.incomplete);
     try t.expectEqual(@as(u64, 80000), failed.total);
 }
+
 test "fuzz spill chunks around both hard thresholds" {
     try t.fuzz({}, sinkFuzz, .{});
 }
+
 fn sinkFuzz(_: void, smith: *t.Smith) !void {
     var data: [16385]u8 = undefined;
     const lf = smith.value(bool);
@@ -130,9 +136,11 @@ test "capture grammar and bounded base-relative delta" {
     try large.appendSlice(a, "\x00" ++ bash.snapshot.marker);
     try t.expectError(error.DeltaTooLarge, bash.snapshot.parse(a, &b, &.{}, large.items));
 }
+
 test "fuzz NUL environment capture" {
     try t.fuzz({}, envFuzz, .{});
 }
+
 fn envFuzz(_: void, s: *t.Smith) !void {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -193,6 +201,7 @@ test "two real shells: cwd, venv, env-0, unset, no startup hook, nonzero normal 
     try t.expectEqualStrings("", errexit.head_tail_output);
     try t.expectError(error.FileNotFound, bash.run(a, t.io, &env, shell, .{ .command = "true", .cwd = "missing" }, opts));
 }
+
 test "env lacking -0 fails explicitly before eval, without forwarding probe output" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -205,7 +214,11 @@ test "env lacking -0 fails explicitly before eval, without forwarding probe outp
     var stop = bash.Cancellation.init(false);
     var w = Io.Writer.fixed(&.{});
     for ([_][]const u8{ "printf 'HANU_PROBE=1\\0'; exit 1", "exit 0", "echo HANU_PROBE=1" }) |script| {
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "env", .flags = .{ .permissions = .fromMode(0o700) }, .data = try a.print("#!/bin/sh\necho probe-error >&2\n{s}\n", .{script}) });
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "env",
+            .flags = .{ .permissions = .fromMode(0o700) },
+            .data = try a.print("#!/bin/sh\necho probe-error >&2\n{s}\n", .{script}),
+        });
         const r = try bash.run(a, t.io, &env, .{ .cwd = cwd }, .{ .command = "echo ran > marker" }, options(tmp.dir, &w, &stop));
         try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "marker", .{}));
         try t.expectEqual(.failed, r.state());
@@ -233,7 +246,11 @@ test "spawn unblocks SIGINT in Bash and restores a blocked caller on success and
     defer posix.sigprocmask(posix.SIG.SETMASK, &old, null);
     // Bash cannot trap INT if it was ignored on entry, even when unblocked.
     var previous: posix.Sigaction = undefined;
-    posix.sigaction(.INT, &.{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, &previous);
+    posix.sigaction(.INT, &.{
+        .handler = .{ .handler = posix.SIG.DFL },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    }, &previous);
     defer posix.sigaction(.INT, &previous, null);
     const r = try bash.run(a, t.io, &env, shell, .{ .command = "trap 'printf unblocked; exit 0' INT; kill -s INT \"$$\"; exit 1" }, opts);
     try t.expectEqualStrings("unblocked", r.head_tail_output);
@@ -280,6 +297,7 @@ fn parsePid(text: []const u8) !posix.pid_t {
     try t.expect(pid > 1);
     return pid;
 }
+
 fn expectGone(id: posix.pid_t) !void {
     for (0..100) |_| {
         posix.kill(id, @fromBackingInt(0)) catch |err| switch (err) {
@@ -290,6 +308,7 @@ fn expectGone(id: posix.pid_t) !void {
     }
     return error.ProcessStillAlive;
 }
+
 test "timeout escalates TERM-resistant leader to group KILL and reaps it" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -306,6 +325,7 @@ test "timeout escalates TERM-resistant leader to group KILL and reaps it" {
     try expectGone(pid);
     try expectGone(-pid);
 }
+
 test "cancel busy group: both PIDs and the process group disappear" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -344,6 +364,7 @@ test "cancel busy group: both PIDs and the process group disappear" {
     try expectGone(child);
     try expectGone(-leader);
 }
+
 test "inherited output descriptors cannot keep a finished shell waiting for EOF" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

@@ -1,10 +1,12 @@
 //! One generation, one immutable lock inode. No session discovery or journal access.
+
 const std = @import("std");
 const m = @import("hanu_model");
 const task = m.task;
 const fs = @import("files.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
+
 const Text = []const u8;
 const eq = std.mem.eql;
 const path = Io.Dir.path;
@@ -34,11 +36,13 @@ fn owned(fd: std.posix.fd_t) !void {
         if (std.c.fstat(fd, &stat) != 0 or stat.uid != std.c.geteuid()) return error.TaskUnavailable;
     }
 }
+
 fn directory(io: Io, dir: Io.Dir, absolute: Text) !void {
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     if (!eq(u8, absolute, buf[0..try dir.realPath(io, &buf)]) or (try dir.stat(io)).permissions.toMode() & 0o5777 != 0o700) return error.TaskUnavailable;
     try owned(dir.handle);
 }
+
 fn read(a: A, io: Io, file: Io.File, max: usize) !Text {
     try owned(file.handle);
     const stat = try file.stat(io);
@@ -47,6 +51,7 @@ fn read(a: A, io: Io, file: Io.File, max: usize) !Text {
     if (try file.readPositionalAll(io, buf, 0) != buf.len or try file.length(io) != buf.len) return error.FileChanged;
     return buf;
 }
+
 fn acquire(io: Io, dir: Io.Dir, absolute: Text, lock: Io.File) !void {
     const start = Io.Clock.awake.now(io);
     while (!try lock.tryLock(io, .exclusive)) {
@@ -59,24 +64,36 @@ fn acquire(io: Io, dir: Io.Dir, absolute: Text, lock: Io.File) !void {
     defer current.close(io);
     if ((try current.stat(io)).inode != (try lock.stat(io)).inode) return error.TaskUnavailable;
 }
+
 fn staging(a: A, io: Io, dir: Io.Dir) !Text {
     const f = try fs.regular(io, dir, staging_name);
     defer f.close(io);
     return read(a, io, f, max_staging);
 }
+
 fn checkName(a: A, s: task.State, absolute: Text) !void {
     if (!eq(u8, path.basename(absolute), try a.print("task-{d}-{d}-{s}", .{ s.epoch, s.call, s.tx })) or !eq(u8, path.basename(path.dirname(absolute) orelse return error.TaskUnavailable), "working")) return error.TaskUnavailable;
 }
+
 fn write(a: A, io: Io, dir: Io.Dir, ops: task.Staging) !void {
     const bytes = try std.json.Stringify.valueAlloc(a, ops, .{ .emit_null_optional_fields = false });
     if (bytes.len > max_staging) return error.TaskLimit;
     try fs.atomic(io, dir, staging_name, bytes);
 }
+
 pub fn create(a: A, io: Io, parent: Io.Dir, epoch: m.Epoch, call: u16, remaining: u8, slots: []const task.Slot) !Handoff {
     var random: [16]u8 = undefined;
     try io.randomSecure(&random);
     const tx = std.fmt.bytesToHex(random, .lower);
-    const s: task.State = .{ .v = 1, .tx = &tx, .epoch = @backingInt(epoch), .call = call, .capacity = 4, .remaining_ops = remaining, .slots = slots };
+    const s: task.State = .{
+        .v = 1,
+        .tx = &tx,
+        .epoch = @backingInt(epoch),
+        .call = call,
+        .capacity = 4,
+        .remaining_ops = remaining,
+        .slots = slots,
+    };
     _ = try task.fold(s, task.empty(s));
     const name = try a.print("task-{d}-{d}-{s}", .{ s.epoch, call, tx });
     const bytes = try std.json.Stringify.valueAlloc(a, s, .{});
@@ -87,15 +104,30 @@ pub fn create(a: A, io: Io, parent: Io.Dir, epoch: m.Epoch, call: u16, remaining
     errdefer dir.close(io);
     const absolute = try dir.realPathFileAlloc(io, ".", a);
     try directory(io, dir, absolute);
-    const lock = try dir.createFile(io, state_name, .{ .read = true, .exclusive = true, .permissions = fs.private });
+    const lock = try dir.createFile(io, state_name, .{
+        .read = true,
+        .exclusive = true,
+        .permissions = fs.private,
+    });
     errdefer lock.close(io);
     errdefer dir.deleteFile(io, state_name) catch {};
     try lock.writeStreamingAll(io, bytes);
     try lock.sync(io);
     errdefer dir.deleteFile(io, staging_name) catch {};
     try write(a, io, dir, task.empty(s));
-    return .{ .io = io, .parent = parent, .dir = dir, .lock = lock, .absolute = absolute, .name = name, .original = bytes, .state_path = try path.join(a, &.{ absolute, state_name }), .staging_path = try path.join(a, &.{ absolute, staging_name }) };
+    return .{
+        .io = io,
+        .parent = parent,
+        .dir = dir,
+        .lock = lock,
+        .absolute = absolute,
+        .name = name,
+        .original = bytes,
+        .state_path = try path.join(a, &.{ absolute, state_name }),
+        .staging_path = try path.join(a, &.{ absolute, staging_name }),
+    };
 }
+
 pub fn close(h: Handoff) void {
     h.lock.close(h.io);
     h.dir.deleteFile(h.io, state_name) catch {};
@@ -103,7 +135,9 @@ pub fn close(h: Handoff) void {
     h.dir.close(h.io);
     h.parent.deleteDir(h.io, h.name) catch {};
 }
+
 pub const Accepted = struct { table: task.Table, ops: []const task.Op };
+
 pub fn seal(h: Handoff, a: A) !Accepted {
     try acquire(h.io, h.dir, h.absolute, h.lock);
     defer h.lock.unlock(h.io);
@@ -115,6 +149,7 @@ pub fn seal(h: Handoff, a: A) !Accepted {
     const ops = try task.decode(task.Staging, a, try staging(a, h.io, h.dir));
     return .{ .table = try task.fold(s, ops), .ops = ops.ops };
 }
+
 /// Return true only for a staged watch. Stdout is part of the locked transaction.
 pub fn cli(a: A, io: Io, env: *const std.process.Environ.Map, args: []const Text, out: *Io.Writer) !bool {
     const state_path = env.get("HANU_TASK_STATE") orelse return error.TaskUnavailable;
@@ -132,7 +167,11 @@ pub fn cli(a: A, io: Io, env: *const std.process.Environ.Map, args: []const Text
     const before = staging(a, io, dir) catch return error.TaskUnavailable;
     var ops = task.decode(task.Staging, a, before) catch return error.TaskUnavailable;
     const t = task.fold(s, ops) catch return error.TaskUnavailable;
-    const op = try task.request(args, a, .{ .epoch = s.epoch, .call = s.call, .op = @intCast(1 + ops.ops.len) }) orelse {
+    const op = try task.request(args, a, .{
+        .epoch = s.epoch,
+        .call = s.call,
+        .op = @intCast(1 + ops.ops.len),
+    }) orelse {
         var buf: [4]task.Slot = undefined;
         s.slots = t.list(&buf);
         s.remaining_ops -= @intCast(ops.ops.len);

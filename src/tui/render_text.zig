@@ -1,10 +1,12 @@
 //! Streaming text -> sanitized UTF-8, style runs and width-dependent visual rows.
 //! Raw documents retain incremental byte offsets. Markdown layout is invalidated by
 //! edits, not by a paint, and shares its source anchors with the raw viewport.
+
 const std = @import("std");
 const v = @import("vaxis");
 const A = std.mem.Allocator;
 const Doc = @This();
+
 const Run = struct { at: usize, style: v.Style };
 const Markdown = @import("markdown.zig");
 const media = @import("media.zig");
@@ -26,6 +28,7 @@ pub const LinkPool = struct {
         }
         pool.entries.deinit(a);
     }
+
     fn intern(pool: *LinkPool, a: A, uri: []const u8) !Hyperlink {
         if (pool.entries.get(uri)) |link| return link;
         const count = pool.entries.count();
@@ -121,6 +124,7 @@ const RawLinks = struct {
 pub const Row = struct { start: usize, end: usize, first: u32 = 0, count: u32 = 0 };
 const State = enum { normal, esc, esc_intermediate, csi, osc, string, osc_esc, string_esc };
 const Mode = enum { raw, prose, markdown };
+
 // A checkpoint carries only the VT/UTF-8 state, never the decoded window.
 pub const Decoder = struct {
     state: State = .normal,
@@ -132,6 +136,7 @@ pub const Decoder = struct {
     un: u3 = 0,
     need: u3 = 0,
 };
+
 mode: Mode = .raw,
 preview: bool = false,
 media_cache: media.Cache = .{},
@@ -145,6 +150,7 @@ decoder: Decoder = .{},
 text_limit: usize = std.math.maxInt(usize),
 width: u16 = 0,
 laid: usize = 0,
+
 pub fn deinit(d: *Doc, a: A) void {
     d.parts.deinit(a);
     d.media_cache.deinit(a);
@@ -153,6 +159,7 @@ pub fn deinit(d: *Doc, a: A) void {
     d.runs.deinit(a);
     d.rows.deinit(a);
 }
+
 pub fn reset(d: *Doc) void {
     d.parts.clearRetainingCapacity();
     d.text.clearRetainingCapacity();
@@ -163,12 +170,14 @@ pub fn reset(d: *Doc) void {
     d.width = 0;
     d.laid = 0;
 }
+
 fn emit(d: *Doc, a: A, bytes: []const u8) !void {
     if (bytes.len > d.text_limit -| d.text.items.len) return error.TextTooLong;
     const prior = if (d.runs.getLastOrNull()) |r| r.style else v.Style{};
     if (!v.Style.eql(d.decoder.style, prior)) try d.runs.append(a, .{ .at = d.text.items.len, .style = d.decoder.style });
     try d.text.appendSlice(a, bytes);
 }
+
 fn sgr(d: *Decoder) void {
     if (d.overflow) return;
     var vals: [48]u16 = undefined;
@@ -220,6 +229,7 @@ fn sgr(d: *Decoder) void {
         else => {},
     };
 }
+
 fn code(doc: *Doc, a: A, cp: u21, bytes: []const u8) !void {
     const d = &doc.decoder;
     switch (d.state) {
@@ -289,6 +299,7 @@ fn code(doc: *Doc, a: A, cp: u21, bytes: []const u8) !void {
         else => unreachable,
     }
 }
+
 pub fn append(doc: *Doc, a: A, bytes: []const u8) !void {
     // Archive look-behind discards decoded bytes but keeps the decoder.
     if (doc.text.items.len == 0) doc.tabs.clearRetainingCapacity();
@@ -321,6 +332,7 @@ pub fn append(doc: *Doc, a: A, bytes: []const u8) !void {
         } else |_| try doc.code(a, 0xfffd, "�");
     }
 }
+
 pub fn finish(doc: *Doc, a: A) !void {
     const d = &doc.decoder;
     if (d.un != 0) {
@@ -328,11 +340,13 @@ pub fn finish(doc: *Doc, a: A) !void {
         try doc.code(a, 0xfffd, "�");
     }
 }
+
 pub fn replace(d: *Doc, a: A, bytes: []const u8) !void {
     d.reset();
     try d.append(a, bytes);
     try d.finish(a);
 }
+
 /// Markdown lookahead (balanced markers, table widths) can change earlier rows.
 /// Raw streams only need the last soft row reparsed, even for split graphemes.
 pub fn layout(d: *Doc, a: A, cols: u16) !void {
@@ -346,6 +360,7 @@ pub fn layout(d: *Doc, a: A, cols: u16) !void {
     d.width = width;
     d.laid = d.text.items.len;
 }
+
 // Tabs are already expanded by the decoder. Keep non-breaking spaces in words.
 pub fn isSpace(glyph: []const u8) bool {
     if (glyph.len == 1) return glyph[0] == ' ';
@@ -355,6 +370,7 @@ pub fn isSpace(glyph: []const u8) bool {
         else => false,
     };
 }
+
 fn wrap(d: *Doc, a: A, width: u16) !void {
     var start: usize = 0;
     if (d.width == width and d.rows.items.len != 0) {
@@ -400,6 +416,7 @@ fn wrap(d: *Doc, a: A, width: u16) !void {
     }
     try d.rows.append(a, .{ .start = start, .end = if (col > width) gap.?.end else s.len });
 }
+
 pub fn paint(d: *const Doc, pal: *const theme.Palette, w: v.Window, y: u16, row: Row, base: v.Style, links: ?Links) void {
     const s = d.text.items;
     if (d.mode == .markdown) {
@@ -454,6 +471,7 @@ pub fn single(a: A, text: []const u8) ![]const u8 {
     try d.replace(a, text);
     return std.mem.sliceTo(d.text.items, '\n');
 }
+
 pub fn label(a: A, pal: *const theme.Palette, w: v.Window, y: u16, text: []const u8, style: v.Style, links: ?Links) !void {
     var d: Doc = .{};
     try d.replace(a, text);
@@ -476,6 +494,7 @@ test "incremental split SGR and control strings do not escape into CJK or diff r
     try t.expectEqualStrings("@@ ", d.text.items[d.rows.items[2].start..d.rows.items[2].end]);
     try t.expectEqual(@as(usize, 0), d.parts.items.len);
 }
+
 test "prose skips wrap spaces without losing graphemes, raw output stays literal" {
     const t = std.testing;
     const a = t.allocator;
@@ -515,6 +534,7 @@ test "prose skips wrap spaces without losing graphemes, raw output stays literal
 test "fuzz render_text: split VT strings, Markdown, unified diff and Unicode wraps" {
     try std.testing.fuzz({}, fuzz, .{});
 }
+
 fn fuzz(_: void, smith: *std.testing.Smith) !void {
     const t = std.testing;
     var data: [256]u8 = undefined;

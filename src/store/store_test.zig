@@ -3,11 +3,19 @@ const t = std.testing;
 const m = @import("hanu_model");
 const S = @import("session.zig");
 const fs = @import("files.zig");
+
 fn init() m.SessionInit {
-    return .{ .initial_shell = .{ .cwd = "/" }, .model = "local", .prompt_hash = m.BlobHash.of("prompt"), .base_env_hash = m.BlobHash.of("base") };
+    return .{
+        .initial_shell = .{ .cwd = "/" },
+        .model = "local",
+        .prompt_hash = m.BlobHash.of("prompt"),
+        .base_env_hash = m.BlobHash.of("base"),
+    };
 }
+
 const note = "{\"kind\":\"note\",\"text\":\"summary\"}\n";
 const turn = [_]m.NodeKind{ .{ .user_message = .{ .text = "hello" } }, .{ .model_turn = .{ .assistant_text = "world" } } };
+
 test "regular store reads reject a writerless FIFO and final symlink, but distinguish missing files" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -23,6 +31,7 @@ test "regular store reads reject a writerless FIFO and final symlink, but distin
     try t.expect(r.oversize);
     try t.expectEqualStrings("ab", r.bytes);
 }
+
 test "valid edit before new nodes, stable branch head, torn tail repaired after validation" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -65,6 +74,7 @@ test "valid edit before new nodes, stable branch head, torn tail repaired after 
     }
     try t.expectError(error.BaseEnvironmentMismatch, S.recover(t.allocator, t.io, tmp.dir, m.BlobHash.of("changed"), .{}));
 }
+
 test "invalid, oversized and unauthorized drafts never replace the closed baseline" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -298,6 +308,7 @@ test "unpublished complete batch is not the head; pending intent means effects u
     try t.expectEqualStrings("x", s.meta.intents[0]);
     try t.expectError(error.EffectsUnknown, s.begin(a, .human));
 }
+
 test "complete corruption, invalid parents, missing or altered blobs fail closed" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -404,12 +415,23 @@ test "telemetry travels with the published head and rebuilds old-format meta on 
         defer s.close();
         try s.setStatus(.working);
         const g = try s.begin(a, .human);
-        _ = try s.commit(g, &.{.{ .model_turn = .{ .assistant_text = "ok", .usage = .{ .input = 5, .cached = 2, .output = 3 } } }}, 0);
+        _ = try s.commit(g, &.{.{ .model_turn = .{ .assistant_text = "ok", .usage = .{
+            .input = 5,
+            .cached = 2,
+            .output = 3,
+        } } }}, 0);
         try t.expectEqualStrings("/", s.meta.cwd);
         try t.expectEqual(@as(u64, 1), s.meta.turn_count);
         try t.expectEqual(@as(u64, 2), s.meta.usage.cached);
         try t.expectEqual(.working, s.meta.status);
-        const prior = try std.json.Stringify.valueAlloc(a, .{ .head = s.meta.head, .branches = s.meta.branches, .branch = s.meta.branch, .epoch = s.meta.epoch, .context_hash = s.meta.context_hash, .intents = s.meta.intents }, .{});
+        const prior = try std.json.Stringify.valueAlloc(a, .{
+            .head = s.meta.head,
+            .branches = s.meta.branches,
+            .branch = s.meta.branch,
+            .epoch = s.meta.epoch,
+            .context_hash = s.meta.context_hash,
+            .intents = s.meta.intents,
+        }, .{});
         try fs.atomic(t.io, s.dir, "meta.json", prior);
     }
     var r = try S.recover(t.allocator, t.io, d.dir, init().base_env_hash, .{ .env_hash_version = 1 });
@@ -445,6 +467,7 @@ test "selecting a head settles exactly the joined generation, never a recovered 
 test "fuzz multi-branch rewind and resume against independent parent and reference tables" {
     try t.fuzz({}, lineage, .{});
 }
+
 fn lineage(_: void, smith: *t.Smith) !void {
     var d = t.tmpDir(.{});
     defer d.cleanup();
@@ -542,7 +565,11 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
     defer ar.deinit();
     const a = ar.allocator();
     const call: m.Call = .{ .call_id = "joined", .args = .{ .command = "pwd" } };
-    const tool_turn = [_]m.NodeKind{ .{ .model_turn = .{ .tool_calls = &.{call}, .usage = .{ .input = 8 } } }, .{ .tool_exec = .{ .call_id = call.call_id, .exit_code = 0, .head_tail_output = "joined" } } };
+    const tool_turn = [_]m.NodeKind{ .{ .model_turn = .{ .tool_calls = &.{call}, .usage = .{ .input = 8 } } }, .{ .tool_exec = .{
+        .call_id = call.call_id,
+        .exit_code = 0,
+        .head_tail_output = "joined",
+    } } };
     const payload = try a.alloc(u8, m.context.max_bytes - 80);
     @memset(payload, 'x');
     var head: m.NodeId = undefined;
@@ -634,7 +661,11 @@ test "durable intent details bound both fields at UTF-8 boundaries" {
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
         defer s.close();
         const g = try s.begin(a, .human);
-        try s.markIntent(g, .{ .call_id = "cut", .command = std.mem.asBytes(&chars), .cwd = try a.print("/{s}", .{exact}) });
+        try s.markIntent(g, .{
+            .call_id = "cut",
+            .command = std.mem.asBytes(&chars),
+            .cwd = try a.print("/{s}", .{exact}),
+        });
         try s.markIntent(g, .{ .call_id = "keep", .command = exact, .cwd = "/" });
     }
     var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
@@ -657,7 +688,14 @@ test "recover rejects orphan and duplicate details but accepts old ID-only metad
     const old = blk: {
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
         defer s.close();
-        break :blk try std.json.Stringify.valueAlloc(a, .{ .head = s.meta.head, .branches = s.meta.branches, .branch = s.meta.branch, .epoch = s.meta.epoch, .context_hash = s.meta.context_hash, .intents = .{"legacy"} }, .{});
+        break :blk try std.json.Stringify.valueAlloc(a, .{
+            .head = s.meta.head,
+            .branches = s.meta.branches,
+            .branch = s.meta.branch,
+            .epoch = s.meta.epoch,
+            .context_hash = s.meta.context_hash,
+            .intents = .{"legacy"},
+        }, .{});
     };
     var meta = try std.json.parseFromSliceLeaky(S.Meta, a, old, .{});
     for ([_][]const m.Intent{ &.{.{ .call_id = "orphan" }}, &.{ .{ .call_id = "legacy" }, .{ .call_id = "legacy" } } }) |bad| {
@@ -737,7 +775,14 @@ test "frozen legacy journal checksum and receipt survive recovery without treati
         var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
         defer s.close();
         try s.journal.writePositionalAll(t.io, line, try s.journal.length(t.io));
-        const meta = try std.json.Stringify.valueAlloc(a, .{ .head = 2, .branch = "main", .branches = .{.{ .name = "main", .head = 2 }}, .epoch = 2, .intents = &[_][]const u8{}, .context_hash = m.BlobHash.of(context) }, .{});
+        const meta = try std.json.Stringify.valueAlloc(a, .{
+            .head = 2,
+            .branch = "main",
+            .branches = .{.{ .name = "main", .head = 2 }},
+            .epoch = 2,
+            .intents = &[_][]const u8{},
+            .context_hash = m.BlobHash.of(context),
+        }, .{});
         try fs.atomic(t.io, s.dir, "meta.json", meta);
     }
     const original = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
@@ -822,7 +867,14 @@ test "closed user and tool edits are accepted, reported against their own parent
         const reflow = "{ \"text\": \"hello\", \"kind\": \"user\" }\n" ++
             "{\"tool_calls\":[{\"args\":{\"timeout_s\":120,\"command\":\"true\"}, \"name\":\"bash\", \"call_id\":\"x\"}],\"text\":\"\",\"kind\":\"assistant\"}\n";
         const changed = user ++ "{\"kind\":\"assistant\",\"tool_calls\":[{\"call_id\":\"x\",\"args\":{\"command\":\"false\"}}]}\n";
-        const Case = struct { draft: []const u8, rows: usize = 3, notes: usize = 0, removed: usize = 0, added: usize = 0, altered: usize = 0 };
+        const Case = struct {
+            draft: []const u8,
+            rows: usize = 3,
+            notes: usize = 0,
+            removed: usize = 0,
+            added: usize = 0,
+            altered: usize = 0,
+        };
         for ([_]Case{
             .{ .draft = user ++ done ++ note, .notes = 1 },
             .{ .draft = note, .rows = 1, .notes = 1, .removed = 1 },
@@ -878,7 +930,12 @@ test "incomplete turns roll back pending users and do not refresh a pre-edit mea
     const partial = [_]m.NodeKind{
         .{ .user_message = .{ .text = "gone" } },
         .{ .user_message = .{ .text = "also gone", .source = .steer } },
-        .{ .model_turn = .{ .status = .incomplete, .usage = .{ .input = 99, .cached = 88, .output = 77, .cost_microusd = 66 } } },
+        .{ .model_turn = .{ .status = .incomplete, .usage = .{
+            .input = 99,
+            .cached = 88,
+            .output = 77,
+            .cost_microusd = 66,
+        } } },
     };
     const complete = [_]m.NodeKind{
         .{ .user_message = .{ .text = "kept" } },
@@ -1093,24 +1150,51 @@ test "identity tokens reject ordinal roles and quoted or fractional versions bef
 }
 
 const task_id = "bg-2-1-1";
+
 fn register(s: *S, a: std.mem.Allocator, before: ?*[]const u8) !m.task.Token {
     var g = try s.begin(a, .human);
     const cmd = "echo staged";
     const call: m.Call = .{ .call_id = "reg", .args = .{ .command = cmd } };
     try s.markIntent(g, .{ .call_id = call.call_id });
     if (before) |out| out.* = try s.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
-    g.background = .{ .new = &.{.{ .slot = 2, .id = task_id, .timeout_s = 120, .command_hash = m.BlobHash.of(cmd) }} };
+    g.background = .{ .new = &.{.{
+        .slot = 2,
+        .id = task_id,
+        .timeout_s = 120,
+        .command_hash = m.BlobHash.of(cmd),
+    }} };
     const result = try s.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{call} } }, .{ .tool_exec = .{ .call_id = call.call_id, .exit_code = 0 } } }, 1);
-    return .{ .slot = 2, .generation = 3, .control = 2, .id = m.BlobHash.of(task_id), .branch = m.BlobHash.of("main"), .origin_head = result.head };
+    return .{
+        .slot = 2,
+        .generation = 3,
+        .control = 2,
+        .id = m.BlobHash.of(task_id),
+        .branch = m.BlobHash.of("main"),
+        .origin_head = result.head,
+    };
 }
+
 fn finish(s: *S, token: m.task.Token) !void {
     try settle(s, token, false);
 }
+
 fn settle(s: *S, token: m.task.Token, trip: bool) !void {
     const hash = token.branch.hex();
-    const settled: S.Settlement = .{ .token = token, .result = .{ .id = task_id, .origin_head = token.origin_head, .branch_ref = &hash, .status = .spawn_failed, .exit_code = null, .observed_bytes = 0, .saved_bytes = 0, .duration_ms = 0, .archive = null, .log_incomplete = false } };
+    const settled: S.Settlement = .{ .token = token, .result = .{
+        .id = task_id,
+        .origin_head = token.origin_head,
+        .branch_ref = &hash,
+        .status = .spawn_failed,
+        .exit_code = null,
+        .observed_bytes = 0,
+        .saved_bytes = 0,
+        .duration_ms = 0,
+        .archive = null,
+        .log_incomplete = false,
+    } };
     _ = try s.commitBackground(&.{settled}, trip);
 }
+
 test "pending_bg without local ownership is EffectsUnknown; only ack clears both sources" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1144,6 +1228,7 @@ test "pending_bg without local ownership is EffectsUnknown; only ack clears both
     try t.expectEqual(epoch + 1, @backingInt(restored.meta.epoch));
     try t.expect(!restored.unknown() and restored.meta.pending_bg.len == 0 and restored.meta.head == head);
 }
+
 test "crash cuts: unpublished registration, unowned pending, unpublished settlement and published terminal" {
     for (0..4) |cut| {
         var tmp = t.tmpDir(.{});
@@ -1187,6 +1272,7 @@ test "crash cuts: unpublished registration, unowned pending, unpublished settlem
         }
     }
 }
+
 test "invalid pending metadata fails before repairing the tail" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1228,6 +1314,7 @@ test "invalid pending metadata fails before repairing the tail" {
         try t.expect(std.mem.endsWith(u8, try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited), "TORN"));
     }
 }
+
 test "authorization is the ordered parent projection; deleting a result survives edits, branches and recovery" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1271,6 +1358,7 @@ test "authorization is the ordered parent projection; deleting a result survives
     try t.expect((try s.commit(g, &turn, 5)).diagnostic != null);
     try t.expectEqual(0, (try s.snapshot(a)).background.len);
 }
+
 test "pending reserves 128 bytes even on edit fallback and keeps capacity for real settlement" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1483,7 +1571,11 @@ test "ingest rejects open tool groups and duplicate background results even beyo
             try finish(&s, token);
             const parent = try s.tree().get(s.meta.head);
             const bad: m.NodeKind = if (open) .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "open", .args = .{ .command = "true" } }} } } else parent.kind;
-            const nodes = [_]m.EventNode{.{ .id = @fromBackingInt(@intCast(s.nodes.items.len)), .parent_id = parent.id, .kind = bad }};
+            const nodes = [_]m.EventNode{.{
+                .id = @fromBackingInt(@intCast(s.nodes.items.len)),
+                .parent_id = parent.id,
+                .kind = bad,
+            }};
             const canon = try std.json.Stringify.valueAlloc(a, nodes, .{});
             const record = try a.print("{{\"hash\":\"{s}\",\"nodes\":{s}}}\n", .{ m.BlobHash.of(canon).hex(), canon });
             try s.journal.writePositionalAll(t.io, record, try s.journal.length(t.io));
@@ -1622,12 +1714,35 @@ test "100 interleaved registrations, cancellations and settlements reuse only fo
             try ids.putNoClobber(id, {});
             const call: m.Call = .{ .call_id = id, .args = .{ .command = "watch" } };
             try s.markIntent(g, .{ .call_id = id });
-            g.background = .{ .new = &.{.{ .id = id, .slot = slot, .timeout_s = 1, .command_hash = m.BlobHash.of("job") }} };
+            g.background = .{ .new = &.{.{
+                .id = id,
+                .slot = slot,
+                .timeout_s = 1,
+                .command_hash = m.BlobHash.of("job"),
+            }} };
             const reg = try s.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{call} } }, .{ .tool_exec = .{ .call_id = id, .exit_code = 0 } } }, 0);
-            const token: m.task.Token = .{ .slot = slot, .id = m.BlobHash.of(id), .origin_head = reg.head, .branch = branch, .control = 1, .generation = i + 1 };
+            const token: m.task.Token = .{
+                .slot = slot,
+                .id = m.BlobHash.of(id),
+                .origin_head = reg.head,
+                .branch = branch,
+                .control = 1,
+                .generation = i + 1,
+            };
             s.claim(token);
             if (i >= 4) try t.expectError(error.InvalidBackground, s.commitBackground(&.{receipts[slot]}, false));
-            receipts[slot] = .{ .token = token, .result = .{ .id = id, .origin_head = reg.head, .branch_ref = &hex, .status = .cancelled, .exit_code = null, .observed_bytes = 0, .saved_bytes = 0, .duration_ms = 1, .archive = null, .log_incomplete = false } };
+            receipts[slot] = .{ .token = token, .result = .{
+                .id = id,
+                .origin_head = reg.head,
+                .branch_ref = &hex,
+                .status = .cancelled,
+                .exit_code = null,
+                .observed_bytes = 0,
+                .saved_bytes = 0,
+                .duration_ms = 1,
+                .archive = null,
+                .log_incomplete = false,
+            } };
             try t.expectEqual(@min(4, i + 1), s.meta.pending_bg.len);
         }
         if (i < 3) continue;

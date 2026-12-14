@@ -4,6 +4,7 @@ const Io = std.Io;
 const c = @import("codec.zig");
 const ws = @import("wire_ws.zig");
 const sse = @import("wire_sse.zig");
+
 test "SSE: multi-line completion and usage, not status code or EOF" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -17,6 +18,7 @@ test "SSE: multi-line completion and usage, not status code or EOF" {
     var bad: c.Stream = .{ .arena = ar.allocator() };
     try t.expectError(error.MissingUsage, bad.feed("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}"));
 }
+
 test "WS requires upgrade proof and a completed event; client masks pong" {
     const head = try std.http.Client.Response.Head.parse("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
     try ws.checkUpgrade(head, "dGhlIHNhbXBsZSBub25jZQ==");
@@ -36,9 +38,11 @@ test "WS requires upgrade proof and a completed event; client masks pong" {
     try t.expectEqual(@as(u64, 1), (try stream.feed((try f.next(t.allocator, &r)).text)).completed.usage.output_tokens);
     try t.expect((try f.next(t.allocator, &r)) == .close);
 }
+
 test "fuzz wire framing: lengths, mask, continuation, control and SSE boundaries" {
     try t.fuzz({}, fuzz, .{});
 }
+
 fn fuzz(_: void, s: *t.Smith) !void {
     var buf: [386]u8 = undefined;
     const n = s.valueRangeAtMost(u16, 0, buf.len);
@@ -86,8 +90,28 @@ test "fragmented WS plus Ping and chunked multiline SSE yield identical EventTre
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const call = .{ .type = "function_call", .id = "f1", .call_id = "x", .name = "bash", .arguments = "{\"command\":\"true\"}" };
-    const packets = [_][]const u8{ "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}", "{\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}", try std.json.Stringify.valueAlloc(a, .{ .type = "response.output_item.done", .output_index = 1, .item = call }, .{}), try std.json.Stringify.valueAlloc(a, .{ .type = "response.completed", .response = .{ .id = "r1", .status = "completed", .output = .{ .{ .type = "reasoning", .id = "rs", .encrypted_content = "sample", .summary = .{.{ .type = "summary_text", .text = "thinking" }} }, call }, .usage = .{ .input_tokens = 3, .output_tokens = 1 } } }, .{}) };
+    const call = .{
+        .type = "function_call",
+        .id = "f1",
+        .call_id = "x",
+        .name = "bash",
+        .arguments = "{\"command\":\"true\"}",
+    };
+    const packets = [_][]const u8{ "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}", "{\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}", try std.json.Stringify.valueAlloc(a, .{
+        .type = "response.output_item.done",
+        .output_index = 1,
+        .item = call,
+    }, .{}), try std.json.Stringify.valueAlloc(a, .{ .type = "response.completed", .response = .{
+        .id = "r1",
+        .status = "completed",
+        .output = .{ .{
+            .type = "reasoning",
+            .id = "rs",
+            .encrypted_content = "sample",
+            .summary = .{.{ .type = "summary_text", .text = "thinking" }},
+        }, call },
+        .usage = .{ .input_tokens = 3, .output_tokens = 1 },
+    } }, .{}) };
     var encoded: [2][]const u8 = undefined;
     var projected: [2][]const u8 = undefined;
     for ([_]c.Wire{ .ws, .sse }, 0..) |wire, k| {
@@ -131,7 +155,32 @@ test "fragmented WS plus Ping and chunked multiline SSE yield identical EventTre
         };
         if (wire == .ws) try t.expect(pings != 0);
         const hash = m.BlobHash.of("fixture");
-        const nodes = [_]m.EventNode{ .{ .id = .root, .parent_id = null, .kind = .{ .session_init = .{ .initial_shell = .{ .cwd = "/" }, .base_env_hash = hash, .model = "m", .prompt_hash = hash } } }, .{ .id = @fromBackingInt(@intCast(1)), .parent_id = .root, .kind = .{ .user_message = .{ .text = "work" } } }, .{ .id = @fromBackingInt(@intCast(2)), .parent_id = @fromBackingInt(@intCast(1)), .kind = .{ .model_turn = final.model } }, .{ .id = @fromBackingInt(@intCast(3)), .parent_id = @fromBackingInt(@intCast(2)), .kind = .{ .tool_exec = .{ .call_id = "x", .exit_code = 0, .head_tail_output = "known result" } } } };
+        const nodes = [_]m.EventNode{ .{
+            .id = .root,
+            .parent_id = null,
+            .kind = .{ .session_init = .{
+                .initial_shell = .{ .cwd = "/" },
+                .base_env_hash = hash,
+                .model = "m",
+                .prompt_hash = hash,
+            } },
+        }, .{
+            .id = @fromBackingInt(@intCast(1)),
+            .parent_id = .root,
+            .kind = .{ .user_message = .{ .text = "work" } },
+        }, .{
+            .id = @fromBackingInt(@intCast(2)),
+            .parent_id = @fromBackingInt(@intCast(1)),
+            .kind = .{ .model_turn = final.model },
+        }, .{
+            .id = @fromBackingInt(@intCast(3)),
+            .parent_id = @fromBackingInt(@intCast(2)),
+            .kind = .{ .tool_exec = .{
+                .call_id = "x",
+                .exit_code = 0,
+                .head_tail_output = "known result",
+            } },
+        } };
         const tree: m.EventTree = .{ .nodes = &nodes };
         const snap = try m.context.materialize(a, tree, nodes[3].id, final.blobs);
         try t.expect(snap.closed);
@@ -145,10 +194,12 @@ test "fragmented WS plus Ping and chunked multiline SSE yield identical EventTre
 
 const tr = @import("transport.zig");
 const Stall = enum { silent, keepalive, partial, cancel };
+
 fn sawDelta(ptr: *anyopaque, _: c.Notice) void {
     const ready: *Io.Event = @ptrCast(@alignCast(ptr));
     ready.set(t.io);
 }
+
 fn stalledExchange(wire: c.Wire, stall: Stall) !void {
     const io = t.io;
     const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
@@ -157,7 +208,12 @@ fn stalledExchange(wire: c.Wire, stall: Stall) !void {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const url = try ar.allocator().print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
-    var s = try tr.Session.init(t.allocator, io, .{ .url = url, .key = "test", .mode = if (wire == .ws) .ws else .sse, .idle_timeout_ms = if (stall == .cancel) 300_000 else 400 });
+    var s = try tr.Session.init(t.allocator, io, .{
+        .url = url,
+        .key = "test",
+        .mode = if (wire == .ws) .ws else .sse,
+        .idle_timeout_ms = if (stall == .cancel) 300_000 else 400,
+    });
     defer s.deinit();
     var budget = try s.budget(true, "test");
     try budget.issue(s.opts.policy);
@@ -221,15 +277,18 @@ fn stalledExchange(wire: c.Wire, stall: Stall) !void {
         try t.expect(budget.failed(.{ .retry_on_midstream_drop = true }, failure.why, true, 0) == .incomplete);
     } else try t.expect(elapsed >= 350 and decision == .retry);
 }
+
 test "active exchange deadline: silence after SSE 200, comments and WS Pongs are not progress" {
     for ([_]c.Wire{ .sse, .ws }) |wire| {
         try stalledExchange(wire, .silent);
         try stalledExchange(wire, .keepalive);
     }
 }
+
 test "active exchange deadline: partial output renews idle time and obeys midstream policy" {
     for ([_]c.Wire{ .sse, .ws }) |wire| try stalledExchange(wire, .partial);
 }
+
 test "cancel interrupts an active SSE or WS read without waiting for the idle deadline" {
     for ([_]c.Wire{ .sse, .ws }) |wire| try stalledExchange(wire, .cancel);
 }

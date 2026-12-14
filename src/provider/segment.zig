@@ -1,8 +1,11 @@
 //! One logical request owns one budget across reconnect, replay and fallback.
+
 const std = @import("std");
 const codec = @import("codec.zig");
 const Wire = codec.Wire;
+
 pub const Mode = enum { auto, ws, sse };
+
 pub const Policy = struct {
     enabled: bool = true,
     max_attempts: u8 = 8,
@@ -12,10 +15,12 @@ pub const Policy = struct {
     jitter: bool = true,
     respect_retry_after: bool = true,
     retry_on_midstream_drop: bool = false,
+
     pub fn validate(p: Policy) !void {
         if (p.max_attempts == 0 or p.max_attempts > 64 or p.max_delay_ms > 300000 or !std.math.isFinite(p.backoff_factor) or p.backoff_factor < 1) return error.InvalidRetry;
     }
 };
+
 pub const Failure = struct {
     kind: enum { http, remote, drop, closed, tls, protocol, incomplete, canceled },
     handshake: bool = false,
@@ -24,6 +29,7 @@ pub const Failure = struct {
     retry_after: ?u32 = null,
     close_code: u16 = 1006,
     partial: bool = false,
+
     pub fn describe(f: Failure, buf: []u8) ![]const u8 {
         const label = if (f.code != .unknown) @tagName(f.code) else @tagName(f.kind);
         if (f.kind == .closed) return std.fmt.bufPrint(buf, "{s} {d}", .{ label, f.close_code });
@@ -31,15 +37,18 @@ pub const Failure = struct {
         return std.fmt.bufPrint(buf, "{s}", .{label});
     }
 };
+
 pub const Decision = union(enum) { stop, incomplete, canceled, retry: u32 };
 pub const default_soft_s = 2700;
 pub const default_idle_s = 480;
 pub const default_idle_timeout_ms = 300_000; // active request, independent of connection rollover
+
 pub const Link = struct {
     opened_ms: ?i64 = null,
     last_ms: i64 = 0,
     soft_s: u32 = default_soft_s,
     idle_s: u32 = default_idle_s,
+
     pub fn roll(l: Link, now: i64, boundary: enum { user, tools, prefix }) bool {
         if (boundary == .prefix) return true;
         const start = l.opened_ms orelse return false;
@@ -51,19 +60,23 @@ pub const Link = struct {
         };
     }
 };
+
 pub const Budget = struct {
     mode: Mode,
     wire: Wire,
     used: u8 = 0,
     handshake_failures: u8 = 0,
+
     pub fn init(mode: Mode) Budget {
         return .{ .mode = mode, .wire = if (mode == .sse) .sse else .ws };
     }
+
     pub fn issue(b: *Budget, p: Policy) !void {
         try p.validate();
         if (b.used >= p.max_attempts) return error.Exhausted;
         b.used += 1;
     }
+
     pub fn failed(b: *Budget, p: Policy, f: Failure, effect: bool, random: u32) Decision {
         if (f.kind == .canceled) return .canceled;
         if (f.kind == .incomplete or (f.partial and (!p.retry_on_midstream_drop or effect or (f.kind != .drop and f.kind != .closed)))) return .incomplete;
@@ -102,11 +115,13 @@ pub const Budget = struct {
         return .{ .retry = ms };
     }
 };
+
 fn num(s: []const u8) ?i64 {
     if (s.len == 0 or s.len > 4) return null;
     for (s) |b| if (!std.ascii.isDigit(b)) return null;
     return std.fmt.parseInt(i64, s, 10) catch null;
 }
+
 fn days(y: i64, month: i64, day: i64) i64 {
     const yr = y - @intFromBool(month <= 2);
     const era = @divFloor(yr, 400);
@@ -114,6 +129,7 @@ fn days(y: i64, month: i64, day: i64) i64 {
     const mm = month + @as(i64, if (month > 2) -3 else 9);
     return era * 146097 + yy * 365 + @divFloor(yy, 4) - @divFloor(yy, 100) + @divFloor(153 * mm + 2, 5) + day - 1 - 719468;
 }
+
 fn date(y: i64, mon: []const u8, day: i64, hms: []const u8) ?i64 {
     if (y < 1601 or y > 9999 or hms.len != 8 or hms[2] != ':' or hms[5] != ':') return null;
     const mo: i64 = for ([_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }, 1..) |s, i| {
@@ -130,6 +146,7 @@ fn date(y: i64, mon: []const u8, day: i64, hms: []const u8) ?i64 {
     } or h > 23 or m > 59 or s > 59) return null;
     return days(y, mo, day) * 86400 + h * 3600 + m * 60 + s;
 }
+
 pub fn retryAfter(raw: []const u8, wall_s: i64, cap: u32) ?u32 {
     const v = std.mem.trim(u8, raw, " \t");
     if (v.len == 0) return null;
@@ -169,7 +186,12 @@ test "HTTP 400 naming an expired WS segment retries WS before generic upgrade fa
     for ([_]codec.FailureCode{ .websocket_connection_limit_reached, .previous_response_not_found }) |c| {
         var b = Budget.init(.auto);
         try b.issue(.{});
-        try t.expect(b.failed(.{}, .{ .kind = .http, .handshake = true, .status = 400, .code = c }, false, 0) == .retry);
+        try t.expect(b.failed(.{}, .{
+            .kind = .http,
+            .handshake = true,
+            .status = 400,
+            .code = c,
+        }, false, 0) == .retry);
         try t.expectEqual(Wire.ws, b.wire);
         try t.expectEqual(@as(u8, 1), b.used);
     }

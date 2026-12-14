@@ -1,7 +1,9 @@
 //! The handoff describes intentions only. No command, shell or output belongs in a result.
+
 const std = @import("std");
 const m = @import("types.zig");
 const A = std.mem.Allocator;
+
 const Text = []const u8;
 const eq = std.mem.eql;
 pub const capacity = 4;
@@ -17,34 +19,45 @@ fn decimal(comptime T: type, s: Text) !T {
     for (s) |c| if (!std.ascii.isDigit(c)) return error.InvalidTask;
     return std.fmt.parseUnsigned(T, s, 10) catch error.InvalidTask;
 }
+
 pub const Id = struct {
     epoch: u64,
     call: u16,
     op: u8,
+
     pub fn parse(s: Text) !Id {
         var it = std.mem.splitScalar(u8, std.mem.cutPrefix(u8, s, "bg-") orelse return error.InvalidTask, '-');
-        const id: Id = .{ .epoch = try decimal(u64, it.next().?), .call = try decimal(u16, it.next() orelse return error.InvalidTask), .op = try decimal(u8, it.next() orelse return error.InvalidTask) };
+        const id: Id = .{
+            .epoch = try decimal(u64, it.next().?),
+            .call = try decimal(u16, it.next() orelse return error.InvalidTask),
+            .op = try decimal(u8, it.next() orelse return error.InvalidTask),
+        };
         if (it.next() != null or id.call > 1024 or id.op > max_call) return error.InvalidTask;
         return id;
     }
+
     pub fn text(id: Id, a: A) !Text {
         return a.print("bg-{d}-{d}-{d}", .{ id.epoch, id.call, id.op });
     }
 };
+
 pub fn validHex(s: Text, n: usize) bool {
     if (s.len != n) return false;
     for (s) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return false;
     return true;
 }
+
 pub fn validBranch(s: Text) bool {
     if (s.len == 0 or s.len > 96) return false;
     for (s) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "-._/", c) == null) return false;
     return true;
 }
+
 pub fn archivePath(buf: *[128]u8, id: Text) !Text {
     const parsed = try Id.parse(id);
     return std.fmt.bufPrint(buf, "artifacts/bg/{d}-{s}.log", .{ parsed.epoch, m.BlobHash.of(id).hex() });
 }
+
 pub const Result = struct {
     id: Text,
     origin_head: m.NodeId,
@@ -56,6 +69,7 @@ pub const Result = struct {
     saved_bytes: u64,
     archive: ?Text,
     log_incomplete: bool,
+
     pub fn validate(r: Result) !void {
         var buf: [128]u8 = undefined;
         const path = try archivePath(&buf, r.id);
@@ -66,13 +80,32 @@ pub const Result = struct {
         } else if (r.saved_bytes != 0) return error.InvalidBackground;
     }
 };
+
 pub const Slot = struct { slot: u8, id: Text, state: enum { running, cancel_requested, ready, staged } };
-pub const State = struct { v: u8, tx: Text, epoch: u64, call: u16, capacity: u8, remaining_ops: u8, slots: []const Slot };
-pub const Op = struct { op: enum { watch, cancel }, id: Text, command: ?Text = null, timeout_s: ?u32 = null };
+
+pub const State = struct {
+    v: u8,
+    tx: Text,
+    epoch: u64,
+    call: u16,
+    capacity: u8,
+    remaining_ops: u8,
+    slots: []const Slot,
+};
+
+pub const Op = struct {
+    op: enum { watch, cancel },
+    id: Text,
+    command: ?Text = null,
+    timeout_s: ?u32 = null,
+};
+
 pub const Staging = struct { v: u8, tx: Text, epoch: u64, call: u16, ops: []const Op };
+
 pub fn empty(s: State) Staging {
     return .{ .v = 1, .tx = s.tx, .epoch = s.epoch, .call = s.call, .ops = &.{} };
 }
+
 /// Typed std.json parsing checks required/duplicate/unknown keys. Also require native
 /// wire tokens: no ordinal enums, quoted integers, null optionals or byte arrays.
 pub fn strict(comptime T: type, v: std.json.Value) !void {
@@ -99,14 +132,17 @@ pub fn strict(comptime T: type, v: std.json.Value) !void {
         else => @compileError(@typeName(T)),
     }
 }
+
 pub fn decode(comptime T: type, a: A, bytes: Text) !T {
     const parsed = try std.json.parseFromSliceLeaky(T, a, bytes, .{});
     try strict(T, try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .parse_numbers = false }));
     return parsed;
 }
+
 fn validSpec(cmd: Text, timeout: u32) !void {
     if (cmd.len == 0 or cmd.len > 4096 or std.mem.findScalar(u8, cmd, 0) != null or !std.unicode.utf8ValidateSlice(cmd) or timeout == 0 or timeout > 86400) return error.InvalidTask;
 }
+
 pub fn request(args: []const Text, a: A, id: Id) !?Op {
     if (args.len == 1 and eq(u8, args[0], "ls")) return null;
     if (args.len == 2 and eq(u8, args[0], "cancel")) {
@@ -119,8 +155,10 @@ pub fn request(args: []const Text, a: A, id: Id) !?Op {
     try validSpec(cmd, timeout);
     return .{ .op = .watch, .id = try id.text(a), .command = cmd, .timeout_s = timeout };
 }
+
 pub const Table = struct {
     slots: [capacity]?Slot = @splat(null),
+
     pub fn list(t: Table, buf: *[capacity]Slot) []const Slot {
         var n: usize = 0;
         for (t.slots) |entry| if (entry) |s| {
@@ -129,12 +167,14 @@ pub const Table = struct {
         };
         return buf[0..n];
     }
+
     pub fn find(t: Table, id: Text) ?usize {
         for (t.slots, 0..) |entry, i| if (entry) |s| {
             if (eq(u8, id, s.id)) return i;
         };
         return null;
     }
+
     pub fn cancel(t: *Table, id: Text) !void {
         const i = t.find(id) orelse return error.TaskNotFound;
         switch (t.slots[i].?.state) {
@@ -143,6 +183,7 @@ pub const Table = struct {
             .running, .cancel_requested => t.slots[i].?.state = .cancel_requested,
         }
     }
+
     fn apply(t: *Table, op: Op, id: Id) !void {
         switch (op.op) {
             .watch => {
@@ -161,6 +202,7 @@ pub const Table = struct {
         }
     }
 };
+
 pub fn fold(s: State, staged: Staging) !Table {
     if (s.v != 1 or staged.v != 1 or s.epoch == 0 or s.call == 0 or s.call > 1024 or s.capacity != capacity or s.remaining_ops > max_batch) return error.InvalidTask;
     if (!validHex(s.tx, 32) or !eq(u8, s.tx, staged.tx) or s.epoch != staged.epoch or s.call != staged.call) return error.InvalidTask;
@@ -200,7 +242,31 @@ test "strict native task tokens and limits; cancellation does not free running c
     for ([_]Text{ "\"timeout_s\":\"10\"}", "\"command\":null}", "\"command\":[120]}", "\"timeout_s\":1.0}", "\"extra\":0}", "\"command\":\"a\",\"command\":\"b\"}", "\"command\":\"a\"}{}" }) |suffix| {
         if (decode(Op, a, try a.print("{s}{s}", .{ prefix, suffix }))) |_| return error.AcceptedInvalidWire else |_| {}
     }
-    const s: State = .{ .v = 1, .tx = "0123456789abcdef0123456789abcdef", .epoch = 2, .call = 1, .capacity = 4, .remaining_ops = 64, .slots = &.{ .{ .slot = 0, .id = "bg-1-1-1", .state = .running }, .{ .slot = 1, .id = "bg-1-1-2", .state = .running }, .{ .slot = 2, .id = "bg-1-1-3", .state = .ready }, .{ .slot = 3, .id = "bg-1-1-4", .state = .cancel_requested } } };
+    const s: State = .{
+        .v = 1,
+        .tx = "0123456789abcdef0123456789abcdef",
+        .epoch = 2,
+        .call = 1,
+        .capacity = 4,
+        .remaining_ops = 64,
+        .slots = &.{ .{
+            .slot = 0,
+            .id = "bg-1-1-1",
+            .state = .running,
+        }, .{
+            .slot = 1,
+            .id = "bg-1-1-2",
+            .state = .running,
+        }, .{
+            .slot = 2,
+            .id = "bg-1-1-3",
+            .state = .ready,
+        }, .{
+            .slot = 3,
+            .id = "bg-1-1-4",
+            .state = .cancel_requested,
+        } },
+    };
     var st = empty(s);
     var ops: [17]Op = @splat(.{ .op = .cancel, .id = "bg-1-1-1" });
     st.ops = &ops;

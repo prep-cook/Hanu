@@ -1,16 +1,27 @@
 //! RFC 6455 client framing; a control frame does not disturb fragmented message state.
+
 const std = @import("std");
 const Io = std.Io;
 const A = std.mem.Allocator;
+
 pub const limit = 1024 * 1024;
-pub const Frame = union(enum) { text: []const u8, ping: []const u8, pong: []const u8, close: []const u8 };
+
+pub const Frame = union(enum) {
+    text: []const u8,
+    ping: []const u8,
+    pong: []const u8,
+    close: []const u8,
+};
+
 pub const Frames = struct {
     data: std.ArrayList(u8) = .empty,
     control: [125]u8 = undefined,
     fragment: bool = false,
+
     pub fn deinit(s: *Frames, a: A) void {
         s.data.deinit(a);
     }
+
     pub fn next(s: *Frames, a: A, r: *Io.Reader) !Frame {
         if (!s.fragment) s.data.clearRetainingCapacity();
         while (true) {
@@ -62,6 +73,7 @@ pub const Frames = struct {
         }
     }
 };
+
 pub fn write(io: Io, w: *Io.Writer, op: u4, p: []const u8) !void {
     if (op >= 8 and p.len > 125) return error.InvalidFrame;
     var key: [4]u8 = undefined;
@@ -85,6 +97,7 @@ pub fn write(io: Io, w: *Io.Writer, op: u4, p: []const u8) !void {
     }
     try w.flush();
 }
+
 pub fn checkUpgrade(head: std.http.Client.Response.Head, key: []const u8) !void {
     if (head.status != .switching_protocols) return error.InvalidUpgrade;
     var sha = std.crypto.hash.Sha1.init(.{});

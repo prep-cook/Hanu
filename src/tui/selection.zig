@@ -1,5 +1,6 @@
 //! Virtual rows, inclusive cell ranges and pointer capture. Borrow display runs
 //! only while answering an event; no screen snapshot, clock or terminal I/O.
+
 const std = @import("std");
 const v = @import("vaxis");
 const proto = @import("term_proto");
@@ -7,9 +8,11 @@ const Doc = @import("render_text.zig");
 const Part = @import("markdown.zig").Part;
 const Mouse = @import("input.zig").Mouse;
 const Selection = @This();
+
 const max_col = std.math.maxInt(u16);
 
 pub const Point = struct { row: usize, col: u16 };
+
 pub const Range = struct {
     anchor: Point,
     focus: Point,
@@ -20,14 +23,17 @@ pub const Range = struct {
         if (a.row < b.row or (a.row == b.row and a.col <= b.col)) return r;
         return .{ .anchor = b, .focus = a };
     }
+
     pub fn includes(r: Range, i: usize, g: Glyph) bool {
         return (i > r.anchor.row or (i == r.anchor.row and g.last >= r.anchor.col)) and
             (i < r.focus.row or (i == r.focus.row and g.first <= r.focus.col));
     }
+
     fn append(a: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
         if (bytes.len > proto.max_clipboard - out.items.len) return error.ClipboardTooLarge;
         try out.appendSlice(a, bytes);
     }
+
     // A table is painted row-major but copied column-major within each record.
     // Walk the actual cell rails (including empty slots), never inferred gaps.
     fn record(r: Range, a: std.mem.Allocator, out: *std.ArrayList(u8), src: anytype, start: usize, row: Row, prior: *bool) !usize {
@@ -72,6 +78,7 @@ pub const Range = struct {
         }
         return end;
     }
+
     pub fn extract(r: Range, a: std.mem.Allocator, src: anytype) !std.ArrayList(u8) {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(a);
@@ -119,6 +126,7 @@ pub const Row = struct {
     fn table(row: Row) bool {
         return row.parts.len != 0 and row.parts[0].kind == .cell;
     }
+
     fn cell(row: Row, left: u16, right: u16) Row {
         var first: usize = 0;
         for (row.parts, 0..) |p, i| {
@@ -128,6 +136,7 @@ pub const Row = struct {
         }
         unreachable;
     }
+
     fn gaps(row: Row) []const Part {
         var i = row.parts.len;
         while (i > 0 and row.parts[i - 1].kind == .gap) i -= 1;
@@ -166,14 +175,18 @@ pub const Row = struct {
         }
         return result;
     }
+
     fn empty(row: Row) bool {
         return row.text.len == 0 and row.parts.len == 0;
     }
+
     pub fn glyphs(row: Row) Glyphs {
         return .{ .x = row.x, .limit = row.limit, .parts = row.parts, .it = v.unicode.graphemeIterator(row.text) };
     }
 };
+
 const Glyph = struct { text: []const u8, first: u16, last: u16 };
+
 const Glyphs = struct {
     x: u16,
     limit: u16,
@@ -202,6 +215,7 @@ const Glyphs = struct {
 };
 
 const Class = enum { word, cjk, space, single };
+
 fn classify(g: Glyph) Class {
     if (Doc.isSpace(g.text)) return .space;
     const n = std.unicode.utf8ByteSequenceLength(g.text[0]) catch unreachable;
@@ -212,6 +226,7 @@ fn classify(g: Glyph) Class {
         else => if (cp >= 0xc0 and cp < 0x2000) .word else .single,
     };
 }
+
 fn expand(src: anytype, p: Point, line: bool) ?Range {
     _ = src.selectionRow(p.row) orelse return null;
     var first = p.row;
@@ -258,9 +273,11 @@ pub const Viewport = struct {
     pub fn overflow(p: Viewport) bool {
         return p.width >= 4 and p.height > 0 and (p.reserved or p.total > p.height);
     }
+
     pub fn cols(p: Viewport) u16 {
         return p.width - @as(u16, @intFromBool(p.overflow()));
     }
+
     pub fn thumb(p: Viewport) ?Thumb {
         if (!p.overflow()) return null;
         // A grid can collapse to shorter plain text after the column is reserved.
@@ -272,18 +289,21 @@ pub const Viewport = struct {
         const offset = (@min(p.top, bottom) * (p.height - len) + bottom / 2) / bottom;
         return .{ .y = p.y + @as(u16, @intCast(offset)), .len = len };
     }
+
     fn target(p: Viewport, y: u16, grab: u16) usize {
         const travel = p.height - p.thumb().?.len;
         if (travel == 0) return p.top;
         const at = @min(travel, y -| p.y -| grab);
         return (@as(usize, at) * (p.total - p.height) + travel / 2) / travel;
     }
+
     fn point(p: Viewport, m: Mouse) Point {
         const row = p.top + @min(m.row -| p.y, p.height - 1);
         if (row >= p.total) return .{ .row = p.total - 1, .col = p.cols() - 1 };
         return .{ .row = row, .col = @min(m.col, p.cols() - 1) };
     }
 };
+
 const Thumb = struct { y: u16, len: u16 };
 
 port: Viewport = .{},
@@ -300,15 +320,18 @@ pub fn touches(s: *const Selection, start: usize, stop: usize) bool {
     }
     return if (s.press) |p| p.row >= start and p.row < stop else false;
 }
+
 pub fn clear(s: *Selection) void {
     s.* = .{ .port = s.port };
 }
+
 pub fn place(s: *Selection, port: Viewport) void {
     if (s.port.cols() != port.cols() or s.port.y != port.y or s.port.height != port.height or s.port.overflow() != port.overflow()) s.clear();
     s.port = port;
 }
 
 pub const Action = enum { none, paint, scroll, copy };
+
 /// Only drag reports can autoscroll. Update the virtual top immediately so a
 /// burst of SGR reports in a single read behaves just like separate frames.
 pub fn mouse(s: *Selection, src: anytype, m: Mouse, ms: i64, selectable: bool) Action {
