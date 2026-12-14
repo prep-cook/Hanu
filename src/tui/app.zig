@@ -24,6 +24,11 @@ config_dir: ?[]const u8 = null,
 skills: []const []const u8,
 wake_fds: [2]posix.fd_t,
 editor: input.Editor = .{},
+// Under view.mutex the TTY can lend its empty, preallocated storage to
+// exactly one recall. Only the TTY publishes the resulting editor length.
+request: u64 = 0,
+loan: ?[]u8 = null,
+received: usize = 0,
 decoder: input.Decoder = .{},
 worker: ?Io.Future(void) = null,
 openers: Io.Group = .init,
@@ -59,12 +64,86 @@ fn resized(ptr: *anyopaque) void {
     s.wake();
 }
 
+fn observer(s: *App) rt.Observer {
+    return .{ .ptr = s, .receive = observe, .notifyIdle = resized, .tasks = observeTasks, .steering = observeSteering, .recall = transfer };
+}
+
+fn observeTasks(ptr: *anyopaque, tasks: rt.TaskViews) void {
+    const s: *App = @ptrCast(@alignCast(ptr));
+    s.view.mutex.lockUncancelable(s.io);
+    defer s.view.mutex.unlock(s.io);
+    if (std.meta.eql(s.view.tasks, tasks)) return;
+    s.view.tasks = tasks;
+    s.wake();
+}
+
+fn observeSteering(ptr: *anyopaque, queued: rt.SteeringView, invalidate: bool) void {
+    const s: *App = @ptrCast(@alignCast(ptr));
+    s.view.mutex.lockUncancelable(s.io);
+    defer s.view.mutex.unlock(s.io);
+    if (invalidate) s.loan = null;
+    if (std.meta.eql(s.view.steering, queued)) return;
+    s.view.steering = queued;
+    s.view.queued = queued.len;
+    s.wake();
+}
+
+fn transfer(ptr: *anyopaque, request: u64, raw: ?[]const u8) bool {
+    const s: *App = @ptrCast(@alignCast(ptr));
+    s.view.mutex.lockUncancelable(s.io);
+    defer s.view.mutex.unlock(s.io);
+    if (s.request != request) return false;
+    const buf = s.loan orelse return false;
+    s.loan = null;
+    const text = raw orelse return false;
+    if (s.overlay != null or s.received != 0 or text.len == 0 or text.len > buf.len) return false;
+    @memcpy(buf[0..text.len], text);
+    s.received = text.len;
+    return true;
+}
+
+fn receiveEdit(s: *App) void {
+    if (s.received == 0) return;
+    std.debug.assert(s.editor.bytes.items.len == 0 and s.editor.draft == null);
+    s.editor.bytes.items.len = s.received;
+    s.editor.cursor = s.received;
+    s.editor.armed = null;
+    s.editor.goal = null;
+    s.received = 0;
+}
+
+fn recall(s: *App) !void {
+    const req: rt.Command = blk: {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        if (s.overlay != null or s.loan != null) return;
+        if (s.editor.bytes.items.len != 0 or s.editor.draft != null) return s.view.note("Empty the editor to recall queued input");
+        const tail = s.engine.queue.inputTail(s.io);
+        if (tail == 0) return s.view.note("No queued input");
+        try s.editor.bytes.ensureTotalCapacity(s.a, input.Editor.limit);
+        s.request = try std.math.add(u64, s.request, 1);
+        s.loan = s.editor.bytes.allocatedSlice();
+        break :blk .{ .recall = .{ .tail = tail, .request = s.request } };
+    };
+    // Idle ctl drains synchronously, so never post while holding view.mutex.
+    const accepted = s.ctl(req);
+    s.view.mutex.lockUncancelable(s.io);
+    defer s.view.mutex.unlock(s.io);
+    s.receiveEdit();
+    _ = accepted catch |err| {
+        s.loan = null;
+        if (err == error.QueueFull) return s.view.note("Input queue full; not recalled");
+        return err;
+    };
+}
+
 fn observe(ptr: *anyopaque, e: rt.Report) !void {
     const s: *App = @ptrCast(@alignCast(ptr));
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     switch (e) {
         .inspect => |kind| {
+            s.loan = null;
             var next = switch (kind) {
                 .tree => try Overlay.tree(s.a, s.engine),
                 .context => try Overlay.context(s.a, s.engine, &s.view),
@@ -141,15 +220,32 @@ fn joinFinished(s: *App) !bool {
     if (s.worker == null or !s.finished.load(.acquire)) return true;
     s.worker.?.await(s.io);
     s.worker = null;
+    // A poisoned store cannot publish a final status. Close the local clock
+    // after the owner has returned, without writing to the store or Report.
+    if (!s.engine.session.usable) {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        if (s.view.status == .working) {
+            try s.view.update(.{ .status = .{ .@"error" = .{ .msg = "ReopenRequired" } } });
+            s.repaint = true;
+        }
+    }
     return s.drain();
 }
 
 fn endTurn(s: *App) !void {
     if (!try s.joinFinished() or s.worker != null) return;
-    if (s.engine.queue.readyMask(s.io) != 0 and !try s.drain()) return;
-    if (s.quitting or !s.engine.session.usable or s.engine.session.unknown()) return;
+    if (s.engine.queue.hasPendingWork(s.io) and !try s.drain()) return;
+    if (!s.engine.session.usable or s.engine.session.unknown()) return s.engine.clearInputs();
+    if (s.quitting or s.engine.held) return;
     if (s.engine.steered != 0) return s.startHuman(null);
     if (s.engine.canAutoWake()) try s.startBackground();
+}
+
+fn shutdown(s: *App) void {
+    s.engine.exiting.store(true, .release);
+    s.stop();
+    s.engine.clearInputs();
 }
 
 fn stop(s: *App) void {
@@ -163,14 +259,24 @@ fn stop(s: *App) void {
 }
 
 fn drain(s: *App) !bool {
-    s.engine.drainCommands() catch |err| switch (err) {
-        error.NotCommittedBoundary, error.EffectsUnknown, error.TaskUnavailable => {
-            try s.note(refusal(err));
-            return false;
-        },
-        else => return err,
-    };
-    return true;
+    while (true) {
+        s.engine.drainCommands() catch |err| switch (err) {
+            error.NotCommittedBoundary, error.TaskUnavailable => {
+                try s.note(refusal(err));
+                // With the worker joined, only the TTY posts commands. A
+                // refusal before the last command is not its admission result.
+                if (s.engine.queue.hasCommands(s.io)) continue;
+                return false;
+            },
+            error.EffectsUnknown, error.ReopenRequired => {
+                try s.note(refusal(err));
+                if (s.engine.queue.hasPendingWork(s.io)) s.wake();
+                return false;
+            },
+            else => return err,
+        };
+        return true;
+    }
 }
 
 fn ctl(s: *App, c: rt.Command) !bool {
@@ -326,6 +432,8 @@ fn submit(s: *App, raw: []const u8) !void {
             "Logs: f issues only · / filter #, command, retained output · b/Esc back from pager · q closes\n" ++
             "PgUp/PgDn, wheel, Home/End · Ctrl+O Bash group · Ctrl+T Thinking · Alt/Shift+Enter newline\n" ++
             "Up/Down lines or history at edges · Ctrl+A/E line start/end · Ctrl+U/K erase to start/end\n" ++
+            "Alt+↑ with empty editor: edit newest queued input · Esc/Ctrl+C while busy pauses unsent inputs\n" ++
+            "Send a message to continue in order (paused inputs first); not saved on exit\n" ++
             "Ctrl/Alt+Left/Right or Alt+B/F move by word · Ctrl+W or Alt+Backspace erase word\n" ++
             "/copy [code|bash] · drag to copy · double click word · triple click line · Ctrl+click link\n" ++
             "Pager, context and help: / find (smart case) · Enter search · n/N next/previous · Esc cancel\n" ++
@@ -374,14 +482,22 @@ fn submit(s: *App, raw: []const u8) !void {
                 (try skillPrompt(temp.allocator(), s.skills, line)) orelse return s.note("Type /skill and press Tab to complete a skill name")
             else
                 raw;
-            if (s.worker != null or s.engine.steered != 0) cmd = .{ .steer = msg } else try s.startHuman(msg);
+            if (msg.len > input.Editor.limit or raw.len > input.Editor.limit) return s.note("Message exceeds 64 KiB; not sent");
+            if (s.worker != null or s.engine.steered != 0 or s.engine.queue.inputTail(s.io) != 0) {
+                cmd = .{ .enqueue = .{ .text = msg, .raw = if (msg.ptr == raw.ptr) null else raw } };
+            } else try s.startHuman(msg);
         }
         if (cmd) |c| {
             const accepted = s.ctl(c) catch |err| switch (err) {
                 error.QueueFull => return s.note("input queue full; not sent"),
+                error.SteeringFull => return s.note("Steering queue full (16); not sent"),
+                error.MessageTooLong => return s.note("Message exceeds 64 KiB; not sent"),
                 else => return err,
             };
-            if (!accepted) return s.editor.clear(s.a);
+            if (!accepted) {
+                if (c == .enqueue) return;
+                return s.editor.clear(s.a);
+            }
         }
     }
     try s.editor.remember(s.a, raw);
@@ -525,6 +641,12 @@ pub fn event(s: *App, e: input.Event) !void {
     if (e == .graphics and s.terminal.caps.kitty_graphics) return;
     s.repaint = true;
     switch (e) {
+        .paste_start => {
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            s.loan = null;
+            s.receiveEdit();
+        },
         .graphics => s.terminal.caps.kitty_graphics = true,
         .query => {
             try s.view.mutex.lock(s.io);
@@ -542,6 +664,9 @@ pub fn event(s: *App, e: input.Event) !void {
             const modal: ?Overlay.Action = blk: {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
+                s.receiveEdit();
+                if (s.loan != null and !k.pasted and k.k.matchExact(v.Key.up, .{ .alt = true })) return;
+                s.loan = null; // claim won, or this key revokes it before touching the editor
                 s.view.clearFeedback();
                 s.view.selection.clear();
                 // Dismiss transient hints with the next input, without an idle timer.
@@ -574,6 +699,7 @@ pub fn event(s: *App, e: input.Event) !void {
             switch (action) {
                 .none => {},
                 .submit => try s.submit(s.editor.bytes.items),
+                .recall => try s.recall(),
                 .exit => s.quitting = true,
                 .hint => try s.note("Ctrl-C again within 1.5s to exit"),
                 .cancel => _ = try s.ctl(.cancel),
@@ -610,6 +736,7 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     }
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
+    s.receiveEdit();
     const w = s.tty.writer();
     if (s.view.graphics) |g| g.drain(s.a);
     // hc 0.1.17 reports its immutable launch directory and separately samples the
@@ -785,15 +912,11 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
         .tty = &tty,
     };
     defer app.view.deinit();
-    var engine = try rt.init(gpa, io, dir, base, cwd, opts, resuming, .{
-        .ptr = &app,
-        .receive = observe,
-        .notifyIdle = resized,
-    });
+    var engine = try rt.init(gpa, io, dir, base, cwd, opts, resuming, app.observer());
     defer engine.deinit();
     app.engine = &engine;
     defer {
-        app.stop();
+        app.shutdown();
         engine.shutdownBackground() catch |err| std.log.err("background shutdown: {t}", .{err});
     }
     try app.view.restore(&engine);
@@ -997,7 +1120,8 @@ test "submit keeps draft bytes and cursor on rejection, clears only after accept
     try t.expectEqual(@as(usize, 0), s.editor.cursor);
     const queued = engine.queue.popCommand(s.io).?;
     defer queued.release(s.a);
-    try t.expectEqualStrings("Use skill sample (/tmp/SKILL.md): test", queued.data.command.steer);
+    try t.expectEqualStrings("Use skill sample (/tmp/SKILL.md): test", queued.data.command.enqueue.text);
+    try t.expectEqualStrings("/skill sample", queued.data.command.enqueue.raw.?);
     while (true) engine.post(.{ .retry = null }) catch |err| switch (err) {
         error.QueueFull => break,
         else => return err,
@@ -1309,6 +1433,13 @@ test "draw schedules a poll timeout only while working" {
     defer env.deinit();
     var tty = try v.Tty.init(t.io, &.{});
     defer tty.deinit();
+    // TestTty normally discards bytes on Darwin. Capture the actual writer
+    // across flushes and put it back before the platform-specific deinit.
+    const output = try t.allocator.alloc(u8, 128 * 1024);
+    defer t.allocator.free(output);
+    const saved = tty.writer().*;
+    tty.writer().* = .fixed(output);
+    defer tty.writer().* = saved;
     var vx = try v.init(t.io, t.allocator, &env, .{});
     defer vx.deinit(t.allocator, tty.writer());
     var frame = std.heap.ArenaAllocator.init(t.allocator);
@@ -1317,10 +1448,41 @@ test "draw schedules a poll timeout only while working" {
     defer app.view.deinit();
     app.tty = &tty;
     app.terminal = &vx;
+    app.wake_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer for (app.wake_fds) |fd| Io.Threaded.closeFd(fd);
+    var poll = [_]posix.pollfd{.{ .fd = app.wake_fds[0], .events = posix.POLL.IN }};
     try t.expect(View.frame_ms >= 200 and View.frame_ms <= 250);
-    for ([_]m.ProgramStatus{ .idle, .{ .working = .{} }, .{ .done = .{} }, .{ .blocked = .{ .kind = .auth } }, .{ .@"error" = .{} }, .idle }) |state| {
-        try app.view.update(.{ .status = state });
-        try t.expectEqual(@as(i32, if (state == .working) View.frame_ms else -1), try app.draw(&frame));
+    for (0..2) |pass| {
+        if (pass != 0) {
+            var tasks: rt.TaskViews = @splat(null);
+            tasks[3] = .{ .id = .{ .epoch = 1, .call = 1, .op = 1 }, .state = .running, .start_ms = 1, .timeout_s = 42 };
+            observeTasks(&app, tasks);
+            try t.expect(app.view.tasks[3].?.state == .running);
+            try t.expectEqual(1, try posix.poll(&poll, 0));
+            try app.drainWake(poll[0].revents);
+            observeTasks(&app, tasks); // unchanged projection must not schedule another frame
+        }
+        for ([_]m.ProgramStatus{ .idle, .{ .working = .{} }, .{ .done = .{} }, .{ .blocked = .{ .kind = .auth } }, .{ .@"error" = .{} }, .idle }) |state| {
+            const before = tty.writer().end;
+            try app.view.update(.{ .status = state });
+            try t.expectEqual(@as(i32, if (state == .working) View.frame_ms else -1), try app.draw(&frame));
+            const osc = "\x1b]7501;";
+            try t.expectEqual(1, std.mem.count(u8, tty.writer().buffered()[before..], osc));
+            if (pass != 0 and state != .working) {
+                const flushed = tty.writer().end;
+                for (0..3) |_| try t.expectEqual(@as(i32, -1), try app.draw(&frame));
+                var changed = app.view.tasks;
+                changed[3].?.timeout_s += 1;
+                observeTasks(&app, changed);
+                try t.expectEqual(1, try posix.poll(&poll, 0));
+                try app.drainWake(poll[0].revents);
+                try t.expectEqual(@as(i32, -1), try app.draw(&frame));
+                const delta = tty.writer().buffered()[flushed..];
+                try t.expect(delta.len != 0 and std.mem.find(u8, delta, osc) == null);
+            }
+        }
+        try t.expect(app.view.pending.items.len == 0);
+        try t.expectEqual(0, try posix.poll(&poll, 0));
     }
 }
 
@@ -2029,4 +2191,388 @@ test "missing credential consumes queued steering once and leaves endTurn idle" 
     engine.opts.link.key = "fixture";
     try t.expectError(error.ReopenRequired, engine.run(.human, null));
     try t.expect(engine.steered == 0 and s.view.queued == 0);
+}
+
+const edit_opts: rt.Options = .{
+    .interactive = true,
+    .identity = .{ .role = .advisor },
+    .link = .{ .url = "http://fixture.invalid", .key = "" },
+    .session_id = "edit",
+    .model = "m",
+};
+const alt_up = "\x1b[1;3A";
+
+test "Alt-Up byte sequences recall only unsent input, never history or a live draft" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    r.observer = s.observer();
+    try s.editor.remember(s.a, "history");
+    try s.decoder.feed(&s, alt_up);
+    try t.expect(s.editor.bytes.items.len == 0 and s.editor.draft == null and s.view.hint.items.len > 0);
+    for ([_][]const u8{ alt_up, "\x1b[1;3:1A", "\x1b[57352;3u" }) |seq| {
+        const raw = "  retry\n界 👩‍🚀  ";
+        try t.expect(try s.ctl(.{ .steer = raw }));
+        try s.decoder.feed(&s, "\x1b[1;3:3A\x1b[57352;3:3u");
+        try t.expect(r.steered == 1 and s.editor.bytes.items.len == 0);
+        s.editor.armed = 1;
+        s.editor.goal = 7;
+        for (seq) |b| try s.decoder.feed(&s, &.{b});
+        try t.expectEqualStrings(raw, s.editor.bytes.items);
+        try t.expect(s.editor.cursor == raw.len and s.editor.armed == null and s.editor.goal == null);
+        try t.expect(s.editor.history.items.len == 1 and r.steered == 0 and s.view.steering.len == 0);
+        s.editor.clear(s.a);
+    }
+    try t.expect(try s.ctl(.{ .steer = "untouched" }));
+    const serial = s.request;
+    for ([_][]const u8{ " ", "abc", "line1\nline2" }) |draft| {
+        try s.editor.set(s.a, draft);
+        s.editor.cursor = 0;
+        s.editor.goal = 9;
+        try s.decoder.feed(&s, alt_up);
+        try t.expectEqualStrings(draft, s.editor.bytes.items);
+        try t.expect(s.editor.cursor == 0 and s.editor.goal == 9 and s.editor.draft == null);
+    }
+    for ([_][]const u8{ "\x1b[A", "\x1b[1;7A" }) |up| {
+        try s.editor.set(s.a, "draft");
+        try s.decoder.feed(&s, up);
+        try t.expectEqualStrings("history", s.editor.bytes.items);
+        try s.decoder.feed(&s, alt_up);
+        try t.expectEqualStrings("draft", s.editor.draft.?.text);
+        s.editor.bytes.clearRetainingCapacity();
+        s.editor.cursor = 0;
+        try s.decoder.feed(&s, alt_up);
+        try t.expect(s.editor.draft != null and s.editor.bytes.items.len == 0);
+        try s.decoder.feed(&s, "\x1b[B");
+        try t.expectEqualStrings("draft", s.editor.bytes.items);
+    }
+    s.editor.clear(s.a);
+    try s.decoder.feed(&s, "\x1b[200~" ++ alt_up ++ "\x1b[201~");
+    try t.expectEqualStrings("[1;3A", s.editor.bytes.items);
+    s.editor.clear(s.a);
+    try s.submit("/help");
+    try s.decoder.feed(&s, alt_up);
+    try t.expect(s.overlay != null and s.editor.bytes.items.len == 0);
+    try s.decoder.feed(&s, "q");
+    try t.expect(s.request == serial and r.steered == 1);
+}
+
+test "same packet Enter Alt-Up targets the submitted skill; a key paste or modal can revoke the loan" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    r.observer = s.observer();
+    s.worker = .{ .any_future = null, .result = {} }; // explicitly step the owner between byte packets
+    try s.decoder.feed(&s, "A\r  /skill sample  \r" ++ alt_up ++ "\x1b[1;3:2A");
+    try t.expect(s.request == 1 and r.steered == 0 and r.queue.len == 3);
+    try r.drainCommands();
+    try t.expect(r.steered == 1 and s.view.steering.len == 1);
+    try s.decoder.feed(&s, "!"); // acknowledgement won: publish the edit before this key
+    try t.expectEqualStrings("  /skill sample  !", s.editor.bytes.items);
+    try t.expect(s.editor.cursor == s.editor.bytes.items.len and s.editor.history.items.len == 2);
+    s.editor.clear(s.a);
+    try s.decoder.feed(&s, alt_up ++ "X");
+    try r.drainCommands();
+    try t.expectEqualStrings("X", s.editor.bytes.items);
+    try t.expect(r.steered == 1 and s.received == 0);
+    s.editor.clear(s.a);
+    try s.decoder.feed(&s, alt_up ++ "\x1b[200~");
+    try r.drainCommands();
+    try s.decoder.feed(&s, "p\x1b[201~");
+    try t.expectEqualStrings("p", s.editor.bytes.items);
+    try t.expect(r.steered == 1 and s.received == 0);
+    s.editor.clear(s.a);
+    try r.post(.{ .inspect = .tree });
+    try s.decoder.feed(&s, alt_up);
+    try r.drainCommands();
+    try t.expect(s.overlay != null and r.steered == 1 and s.received == 0);
+    try s.decoder.feed(&s, "q" ++ alt_up ++ "z" ++ "\x7f" ++ alt_up);
+    try r.drainCommands();
+    try s.decoder.feed(&s, "!");
+    try t.expectEqualStrings("A!", s.editor.bytes.items);
+    try t.expect(r.steered == 0 and s.editor.history.items.len == 2);
+    s.worker = null;
+}
+
+test "steering reservations protect full drafts and oversize skill expansion without moving the tail" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    r.observer = s.observer();
+    s.worker = .{ .any_future = null, .result = {} };
+    for (0..16) |_| try s.decoder.feed(&s, "x\r");
+    const tail = r.queue.inputTail(t.io);
+    try s.decoder.feed(&s, "draft\r");
+    try t.expectEqualStrings("draft", s.editor.bytes.items);
+    try t.expectEqual(16, r.queue.len);
+    try r.post(.cancel);
+    s.worker = null;
+    try r.drainCommands();
+    try s.decoder.feed(&s, "\r");
+    try t.expectEqualStrings("draft", s.editor.bytes.items);
+    try t.expect(r.held and r.steered == 16 and s.editor.cursor == 5);
+    s.editor.clear(s.a);
+    try s.decoder.feed(&s, alt_up);
+    try t.expectEqualStrings("x", s.editor.bytes.items);
+    const last = r.queue.inputTail(t.io);
+    try t.expect(last == tail - 1);
+    const huge = try s.a.alloc(u8, 65537);
+    defer s.a.free(huge);
+    @memset(huge, 'a');
+    @memcpy(huge[0..4], "big ");
+    s.skills = &.{huge};
+    try s.editor.set(s.a, "/skill big");
+    try s.decoder.feed(&s, "\r");
+    try t.expectEqualStrings("/skill big", s.editor.bytes.items);
+    try t.expectError(error.MessageTooLong, r.post(.{ .steer = huge }));
+    try t.expect(r.queue.inputTail(t.io) == last and r.steered == 15 and r.held);
+    try s.editor.set(s.a, huge[0..65536]);
+    try s.decoder.feed(&s, "\r" ++ alt_up);
+    try t.expectEqualStrings(huge[0..65536], s.editor.bytes.items);
+    try t.expect(r.steered == 15 and !r.held);
+}
+
+test "interactive cancellation parks drafts across endTurn resize and background completion until explicit input" {
+    const t = std.testing;
+    for ([_][]const u8{ "\x03", "\x1b" }) |cancel| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const env = std.process.Environ.Map.init(t.allocator);
+        var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+        defer r.deinit();
+        var s = testApp(&r);
+        defer s.view.deinit();
+        defer s.stop();
+        r.observer = s.observer();
+        s.worker = .{ .any_future = null, .result = {} };
+        try s.decoder.feed(&s, "A\rB\rdraft");
+        try s.decoder.feed(&s, cancel);
+        try s.decoder.expire(&s);
+        s.finished.store(true, .release);
+        try s.endTurn();
+        try t.expect(s.worker == null and r.held and s.view.steering.held and s.view.queued == 2);
+        try t.expectEqualStrings("draft", s.editor.bytes.items);
+        try t.expectEqual(5, s.editor.cursor);
+        try rt.testWatches(&r, &.{"true"});
+        r.slots[0].awaitWorker();
+        resized(&s);
+        try s.endTurn();
+        try s.endTurn();
+        try t.expect(r.session.meta.pending_bg.len == 0 and r.session.meta.auto_used == 0 and !r.armed);
+        try t.expectEqualStrings("draft", s.editor.bytes.items);
+        try s.submit(" \t");
+        try s.submit("/retry off");
+        try s.endTurn();
+        try t.expect(s.worker == null and r.held and s.view.steering.held);
+        try s.decoder.feed(&s, "C\r");
+        try t.expect(r.steered == 3 and !r.held and !s.view.steering.held);
+        for (r.steering[0..3], [_][]const u8{ "A", "B", "C" }) |item, want| try t.expectEqualStrings(want, item.text);
+        try t.expect(try s.ctl(.cancel));
+        try s.decoder.feed(&s, alt_up);
+        try t.expectEqualStrings("C", s.editor.bytes.items);
+        s.editor.clear(s.a);
+        try s.decoder.feed(&s, alt_up);
+        try t.expectEqualStrings("B", s.editor.bytes.items);
+        try t.expect(r.held and !r.armed);
+        s.editor.clear(s.a);
+        try s.decoder.feed(&s, alt_up);
+        try t.expectEqualStrings("A", s.editor.bytes.items);
+        try t.expect(!r.held and !r.armed and r.steered == 0 and s.view.steering.len == 0);
+    }
+}
+
+test "hard input fences clear queued projection mail and outstanding recalls before ack or exit" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    r.observer = s.observer();
+    try t.expect(try s.ctl(.{ .steer = "unknown" }));
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const g = try r.session.begin(ar.allocator(), .human);
+    try r.session.markIntent(g, .{ .call_id = "unsettled" });
+    r.session.releaseGuard(g);
+    s.worker = .{ .any_future = null, .result = {} };
+    try s.decoder.feed(&s, alt_up);
+    try t.expectError(error.EffectsUnknown, r.run(.human, null));
+    try t.expect(s.loan == null and s.view.queued == 0 and r.queue.inputTail(t.io) == 0);
+    s.worker = null;
+    try t.expect(try s.ctl(.ack_effects));
+    try t.expect(try s.ctl(.{ .steer = "missing credential" }));
+    try t.expectError(error.MissingCredential, r.run(.human, null));
+    try t.expect(s.view.queued == 0 and s.view.steering.len == 0 and r.steered == 0);
+    try t.expect(try s.ctl(.{ .steer = "unusable" }));
+    r.session.usable = false;
+    try s.endTurn();
+    try t.expect(r.steered == 0 and s.view.steering.len == 0);
+    r.session.usable = true;
+    try t.expect(try s.ctl(.{ .steer = "exit" }));
+    s.worker = .{ .any_future = null, .result = {} };
+    try s.decoder.feed(&s, "late\r" ++ alt_up);
+    s.quitting = true;
+    s.shutdown();
+    try t.expect(r.steered == 0 and s.view.queued == 0 and s.loan == null and r.queue.inputTail(t.io) == 0);
+}
+
+test "ordered controls preserve later Alt-Up loans but not superseded tail IDs" {
+    const t = std.testing;
+    for ([_][]const u8{ "old\r/segment\rC\r", "\x03C\r", "A\r\x03", "old\r/clear\rC\r", "old\r/rewind root\rC\r", "old\r/branch next\rC\r" }, 0..) |packet, i| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const env = std.process.Environ.Map.init(t.allocator);
+        var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+        defer r.deinit();
+        var s = testApp(&r);
+        defer s.view.deinit();
+        defer s.stop();
+        r.observer = s.observer();
+        // Hold the owner until the entire read (including the loan) is posted.
+        s.worker = .{ .any_future = null, .result = {} };
+        var buf: [96]u8 = undefined;
+        try s.decoder.feed(&s, try std.fmt.bufPrint(&buf, "{s}" ++ alt_up, .{packet}));
+        try t.expect(s.loan != null);
+        s.finished.store(true, .release);
+        try t.expect(try s.joinFinished());
+        try t.expect(r.steered == 0 and !r.held and s.received == 1 and s.loan == null);
+        try s.endTurn();
+        try t.expect(s.worker == null and !r.queue.hasPendingWork(t.io));
+        try s.decoder.feed(&s, "!");
+        try t.expectEqualStrings(if (i == 2) "A!" else "C!", s.editor.bytes.items);
+        try t.expectEqual(0, s.received);
+
+        s.editor.clear(s.a);
+        s.worker = .{ .any_future = null, .result = {} };
+        try s.decoder.feed(&s, "old\r/segment\r" ++ alt_up);
+        try r.post(.{ .steer = "new" });
+        try t.expect(try s.joinFinished());
+        try t.expect(s.loan == null and s.received == 0 and r.steered == 1);
+        try t.expectEqualStrings("new", r.steering[0].text);
+    }
+}
+
+test "wake before tty drains rejected controls without ghost drafts or reversed FIFO" {
+    const t = std.testing;
+    const Trace = struct {
+        users: [2]u8 = @splat(0),
+        n: usize = 0,
+        attempts: usize = 0,
+
+        fn record(ptr: *anyopaque, e: rt.Report) !void {
+            const trace: *@This() = @ptrCast(@alignCast(ptr));
+            if (e == .user) {
+                if (trace.n < trace.users.len and e.user.len == 1) trace.users[trace.n] = e.user[0];
+                trace.n += 1;
+            }
+            if (e == .connecting) {
+                trace.attempts += 1;
+                return error.StopBeforeTransport;
+            }
+        }
+    };
+    for ([_][]const u8{ "A\r\x03/rewind 999\r/rewind 998\r", "/rewind 999\rB\r", "/bg\rB\r" }, 0..) |packet, i| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const env = std.process.Environ.Map.init(t.allocator);
+        var opts = edit_opts;
+        opts.identity.role = .agent; // /bg is a recoverable TaskUnavailable
+        var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+        defer r.deinit();
+        var trace: Trace = .{};
+        var s = testApp(&r);
+        defer s.view.deinit();
+        defer s.stop();
+        r.observer = s.observer();
+        s.worker = .{ .any_future = null, .result = {} };
+        try s.decoder.feed(&s, packet);
+        s.finished.store(true, .release);
+        if (i == 1) {
+            // Exercise the direct-send guard independently of App.drain's retry:
+            // the owner returned an error with B still only in the mailbox.
+            s.worker.?.await(t.io);
+            s.worker = null;
+            try t.expectError(error.NotCommittedBoundary, r.drainCommands());
+            try t.expect(r.steered == 0 and r.queue.inputTail(t.io) != 0);
+        } else {
+            // Same order as loop when both descriptors are readable. No intervening endTurn.
+            _ = try s.joinFinished();
+        }
+        try s.decoder.feed(&s, "C\r");
+        try t.expect(s.worker == null and s.editor.bytes.items.len == 0 and s.editor.cursor == 0);
+        try t.expectEqualStrings("C", s.editor.history.items[s.editor.history.items.len - 1]);
+        try t.expect(r.steered == 2 and !r.held and !r.queue.hasPendingWork(t.io));
+        try s.decoder.feed(&s, "\r"); // empty Enter must not duplicate C
+        r.opts.link.key = "fixture";
+        r.observer = .{ .ptr = &trace, .receive = Trace.record };
+        try s.endTurn();
+        s.worker.?.await(t.io);
+        try t.expect(try s.joinFinished());
+        try s.endTurn();
+        try t.expect(s.worker == null and trace.attempts == 1 and trace.n == 2);
+        try t.expectEqualStrings(if (i == 0) "AC" else "BC", &trace.users);
+        try t.expectEqual(0, r.queue.inputTail(t.io));
+    }
+}
+
+test "unusable worker without a terminal report stops the TUI frame clock on join" {
+    const t = std.testing;
+    const Fault = struct {
+        fn receive(ptr: *anyopaque, e: rt.Report) !void {
+            const app: *App = @ptrCast(@alignCast(ptr));
+            if (e == .connecting) {
+                app.engine.session.usable = false;
+                return error.ReopenRequired;
+            }
+            try observe(ptr, e);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var opts = edit_opts;
+    opts.link.key = "fixture";
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, tty.writer());
+    var frame = std.heap.ArenaAllocator.init(t.allocator);
+    defer frame.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    s.tty = &tty;
+    s.terminal = &vx;
+    r.observer = s.observer();
+    r.observer.receive = Fault.receive;
+    try s.startHuman("fail before transport");
+    s.worker.?.await(t.io);
+    try t.expect(!r.session.usable and s.view.status == .working);
+    try s.endTurn();
+    try t.expectEqual(@as(i32, -1), try s.draw(&frame));
+    try t.expect(s.worker == null and s.view.status == .@"error");
 }

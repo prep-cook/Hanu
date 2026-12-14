@@ -16,6 +16,42 @@ pub fn bit(i: usize) u4 {
     return @as(u4, 1) << @intCast(i);
 }
 
+/// A bounded owner snapshot, independent of the slot arena and the current Meta.
+pub const TaskView = struct {
+    id: task.Id,
+    state: enum { staged, running, ready, cancel_requested, unknown },
+    cancel_staged: bool = false,
+    timeout_s: u32,
+    start_ms: ?i64 = null,
+    command: [160]u8 = @splat(0),
+
+    pub fn init(id: Text, timeout_s: u32) TaskView {
+        // Both the handoff and recovered Meta require canonical task IDs.
+        return .{ .id = task.Id.parse(id) catch unreachable, .timeout_s = timeout_s, .state = .unknown };
+    }
+
+    pub fn preview(v: *TaskView, cmd: Text) void {
+        singleLine(&v.command, cmd);
+    }
+};
+
+/// Copy into a zero-filled value buffer without splitting UTF-8 or retaining controls.
+pub fn singleLine(dest: []u8, cmd: Text) void {
+    if (!std.unicode.utf8ValidateSlice(cmd)) return;
+    var it = std.unicode.Utf8View.initUnchecked(cmd).iterator();
+    var n: usize = 0;
+    while (it.nextCodepointSlice()) |bytes| {
+        const cp = std.unicode.utf8Decode(bytes) catch unreachable;
+        const part = if (cp < 32 or (cp >= 127 and cp <= 159) or cp == 0x2028 or cp == 0x2029) " " else bytes;
+        if (n + part.len > dest.len - "…".len) {
+            @memcpy(dest[n..][0.."…".len], "…");
+            break;
+        }
+        @memcpy(dest[n..][0..part.len], part);
+        n += part.len;
+    }
+}
+
 pub const Plan = struct {
     reserved: u4 = 0,
     cancel: u4 = 0,
@@ -25,6 +61,7 @@ pub const Plan = struct {
     pub fn discard(p: *Plan, slots: *[4]Slot) void {
         for (slots, 0..) |*s, i| if (p.reserved & bit(i) != 0) s.free();
         p.reserved = 0;
+        p.cancel = 0;
     }
 
     pub fn revoke(p: *Plan, s: *Slot, i: usize) void {

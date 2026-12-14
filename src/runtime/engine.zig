@@ -162,8 +162,21 @@ pub const Report = union(enum) {
     steering_full,
 };
 
+pub const TaskViews = [4]?bg.TaskView;
+
+pub const SteeringView = struct {
+    len: usize = 0,
+    held: bool = false,
+    items: [16]struct { id: u64 = 0, preview: [160]u8 = @splat(0) } = @splat(.{}),
+};
+
 /// Report slices are borrowed only for the duration of the synchronous receive callback.
 pub const Observer = struct {
+    /// Interactive projection only. Never part of the Report/JSONL stream.
+    tasks: ?*const fn (*anyopaque, TaskViews) void = null,
+    steering: ?*const fn (*anyopaque, SteeringView, bool) void = null,
+    /// Borrowed original text; true acknowledges a completed, infallible copy.
+    recall: ?*const fn (*anyopaque, u64, ?[]const u8) bool = null,
     notifyIdle: ?*const fn (*anyopaque) void = null,
     ptr: ?*anyopaque = null,
     receive: ?*const fn (*anyopaque, Report) anyerror!void = null,
@@ -262,7 +275,10 @@ epoch: m.Epoch = .initial,
 fence: tr.Fence = .{},
 stop: exec.Cancellation = .init(false),
 target: ?Target = null,
-steering: [16][]const u8 = undefined,
+steering: [16]Mail.Input = undefined,
+held: bool = false,
+park_through: u64 = 0,
+exiting: std.atomic.Value(bool) = .init(false),
 steered: usize = 0,
 retry_buf: [160]u8 = undefined,
 provider_error: ?[]const u8 = null,
@@ -303,6 +319,7 @@ pub fn deinit(r: *Runtime) void {
     r.shutdownBackground() catch {};
     // On I/O failure leave the published pending evidence for recovery.
     for (&r.slots) |*slot| slot.free();
+    r.observer.steering = null;
     r.dropSteering();
     if (r.target) |v| r.gpa.free(v.branch);
     r.queue.clear(r.io, r.gpa);
@@ -314,9 +331,62 @@ fn report(r: *Runtime, e: Report) !void {
     if (r.observer.receive) |f| try f(r.observer.ptr.?, e);
 }
 
+pub fn steeringView(r: *const Runtime) SteeringView {
+    var view: SteeringView = .{ .len = r.steered, .held = r.held };
+    for (r.steering[0..r.steered], 0..) |v, i| {
+        view.items[i].id = v.id;
+        bg.singleLine(&view.items[i].preview, v.raw orelse v.text);
+    }
+    return view;
+}
+
+fn publishSteering(r: *Runtime, invalidate: bool) void {
+    if (r.observer.steering) |f| f(r.observer.ptr.?, r.steeringView(), invalidate);
+}
+
+fn tailId(r: *const Runtime) u64 {
+    return if (r.steered == 0) 0 else r.steering[r.steered - 1].id;
+}
+
+fn popSteering(r: *Runtime) void {
+    r.steered -= 1;
+    const v = r.steering[r.steered];
+    r.queue.releaseInput(r.io, v.id, r.tailId());
+    r.gpa.free(v.text);
+    if (v.raw) |raw| r.gpa.free(raw);
+    if (r.steered == 0) r.held = false;
+}
+
 fn dropSteering(r: *Runtime) void {
-    for (r.steering[0..r.steered]) |v| r.gpa.free(v);
-    r.steered = 0;
+    while (r.steered != 0) r.popSteering();
+}
+
+/// Hard stop: invalidate even an in-flight edit or a submission still in Mail.
+pub fn clearInputs(r: *Runtime) void {
+    r.disarm();
+    r.dropSteering();
+    r.queue.discardInputs(r.io, r.gpa);
+    r.publishSteering(true);
+}
+
+fn enqueue(r: *Runtime, v: Mail.Input) !void {
+    const prior = r.steered;
+    defer if (r.steered == prior) r.queue.releaseInput(r.io, v.id, r.tailId());
+    if (r.session.unknown()) return error.EffectsUnknown;
+    if (!r.session.usable and v.id != 0) return error.ReopenRequired;
+    if (r.target != null or m.isBlank(v.text)) return;
+    if (r.steered == r.steering.len) return r.report(.steering_full);
+    const text = try r.gpa.dupe(u8, v.text);
+    const raw = if (v.raw) |original| r.gpa.dupe(u8, original) catch |err| {
+        r.gpa.free(text);
+        return err;
+    } else null;
+    r.steering[r.steered] = .{ .id = v.id, .text = text, .raw = raw };
+    r.steered += 1;
+    // A saturated mailbox can deliver cancel before earlier input mail.
+    r.held = v.id != 0 and v.id <= r.park_through;
+    r.publishSteering(false);
+    try r.report(.{ .steering_count = r.steered });
 }
 
 fn set(r: *Runtime, status: m.ProgramStatus) !void {
@@ -325,7 +395,8 @@ fn set(r: *Runtime, status: m.ProgramStatus) !void {
 }
 
 pub fn post(r: *Runtime, c: Command) !void {
-    try r.queue.post(r.io, r.gpa, .{ .key = .{ .epoch = .initial, .attempt = 0 }, .data = .{ .command = c } });
+    const cmd: Command = if (r.opts.interactive and c == .steer) .{ .enqueue = .{ .text = c.steer } } else c;
+    try r.queue.post(r.io, r.gpa, .{ .key = .{ .epoch = .initial, .attempt = 0 }, .data = .{ .command = cmd } });
 }
 
 fn command(r: *Runtime, c: Command) !void {
@@ -334,15 +405,17 @@ fn command(r: *Runtime, c: Command) !void {
         .bg => |op| try r.backgroundCommand(op),
         .inspect => |kind| try r.report(.{ .inspect = kind }),
         .ack_effects => {
-            if (r.session.unknown() and r.steered != 0) {
-                r.dropSteering();
-                try r.report(.{ .steering_count = 0 });
+            if (r.session.unknown()) {
+                const had_input = r.steered != 0;
+                r.clearInputs();
+                if (had_input) try r.report(.{ .steering_count = 0 });
             }
             if (r.session.active) return r.report(.{ .diagnostic = "Turn active; /ack-effects refused" });
             if (!r.session.unknown()) return r.report(.{ .diagnostic = "No pending effects to acknowledge" });
             for (&r.slots) |*slot| if (slot.phase != .free) return r.report(.{ .diagnostic = "Unsettled background receipts; reopen before /ack-effects" });
             r.disarm();
             const cleared = try r.session.acknowledgeEffects();
+            r.refreshTasks();
             r.link.reset();
             try r.report(.{ .effects_resolved = .{
                 .branch = r.session.meta.branch,
@@ -351,16 +424,20 @@ fn command(r: *Runtime, c: Command) !void {
             } });
             try r.set(.idle);
         },
-        .steer => |v| {
-            if (r.session.unknown()) return error.EffectsUnknown;
-            if (r.target != null or m.isBlank(v)) return;
-            if (r.steered == 16) {
-                try r.report(.steering_full);
+        .steer => |v| try r.enqueue(.{ .text = v }),
+        .enqueue => |v| try r.enqueue(v),
+        .recall => |req| {
+            const transfer = r.observer.recall orelse return;
+            if (req.tail == 0 or r.tailId() != req.tail or r.target != null or !r.session.usable or
+                r.session.unknown() or r.exiting.load(.acquire))
+            {
+                _ = transfer(r.observer.ptr.?, req.request, null);
                 return;
             }
-            r.steering[r.steered] = try r.gpa.dupe(u8, v);
-            r.steered += 1;
-            try r.report(.{ .steering_count = r.steered });
+            const v = r.steering[r.steered - 1];
+            if (!transfer(r.observer.ptr.?, req.request, v.raw orelse v.text)) return;
+            r.popSteering();
+            r.publishSteering(false);
         },
         .retry => |on| {
             if (on) |v| r.link.opts.policy.enabled = v;
@@ -382,6 +459,14 @@ fn command(r: *Runtime, c: Command) !void {
             r.epoch = @fromBackingInt(try std.math.add(u64, @backingInt(r.epoch), 1));
             r.fence.invalidate();
             r.stop.store(true, .release);
+            // A joined call can still fail during cleanup before reconcileTo.
+            // Never let that failure turn cancellation into a fresh request.
+            if (tag == .cancel and r.opts.interactive and !r.exiting.load(.acquire)) {
+                r.disarm();
+                r.park_through = r.queue.cancelThrough(r.io);
+                r.held = r.steered != 0;
+                r.publishSteering(false);
+            }
         },
     }
 }
@@ -399,7 +484,10 @@ fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
     const navigate = target.action == .branch or target.action == .rewind or target.action == .clear;
     var joined: ?Store.Joined = if (live) |b| .{ .guard = b.guard, .results = b.results.items } else null;
     const discarded = if (live) |b| b.plan.reserved != 0 or b.plan.cancel != 0 else false;
-    if (r.planning) |p| p.discard(&r.slots);
+    if (r.planning) |p| {
+        p.discard(&r.slots);
+        r.refreshTasks();
+    }
     if (navigate) {
         if (r.session.meta.pending_bg.len != 0) {
             // First reconcile the foreground on its own head. The requested target
@@ -412,11 +500,14 @@ fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
     }
     const view = try r.session.selectHead(target.branch, target.head, joined);
     r.link.reset();
-    r.dropSteering();
+    if (target.action != .cancel or !r.opts.interactive or r.exiting.load(.acquire)) r.dropSteering();
+    // A loan may already target mail *after* this control. Old IDs miss in
+    // command(.recall); only a hard clear invalidates all pending loans.
+    r.publishSteering(false);
     r.budget = view.configured(r.opts.context_window, r.opts.context_budget);
     try r.report(.{ .cwd = r.session.meta.cwd });
     try r.report(.{ .budget = r.budget });
-    try r.report(.{ .steering_count = 0 });
+    try r.report(.{ .steering_count = r.steered });
     try r.report(.{ .reconciled = .{
         .branch = r.session.meta.branch,
         .head = r.session.meta.head,
@@ -498,6 +589,7 @@ fn wait(r: *Runtime, key: Mail.Key, k: Mail.Kind, f: *Io.Future(void)) anyerror!
         const ev = try r.queue.take(r.io, k, r.target != null);
         defer ev.release(r.gpa);
         switch (ev.data) {
+            .background_ready => r.refreshTasks(),
             .command => |cmd| {
                 r.command(cmd) catch |err| switch (err) {
                     error.NotCommittedBoundary, error.TaskUnavailable => try r.report(.{ .diagnostic = @errorName(err) }),
@@ -708,14 +800,20 @@ pub fn canAutoWake(r: *const Runtime) bool {
 }
 
 fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
+    if (!r.session.usable) return error.ReopenRequired;
     if (r.session.unknown() or r.session.meta.intents.len != 0) return error.EffectsUnknown;
     const first_node = r.session.tree().nodes.len;
     var summary: m.TurnSummary = .{};
     var original = if (m.isBlank(prompt orelse "")) null else prompt;
     var new_outputs: usize = 0;
+    var finishing = false;
     if (r.opts.link.key.len == 0) {
         try r.set(.{ .blocked = .{ .kind = .auth, .msg = "provider credential missing" } });
         return error.MissingCredential;
+    }
+    if (r.held and original != null) {
+        try r.post(.{ .steer = original.? });
+        original = null;
     }
     var current = origin;
     const start = Io.Clock.awake.now(r.io);
@@ -735,6 +833,9 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
             }
             if (!r.queue.hasPendingWork(r.io)) break;
         }
+        if (r.held or r.exiting.load(.acquire)) return;
+        // The last queued input can be recalled between commit and this Guard.
+        if (finishing and r.steered == 0) return r.finish(a, summary);
         if (original != null or r.steered != 0) {
             current = .human;
         } else if (current == .human and new_outputs == 0) return;
@@ -766,6 +867,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
         defer {
             batch.plan.discard(&r.slots);
             r.planning = null;
+            r.refreshTasks();
         }
         var nodes: std.ArrayList(m.NodeKind) = .empty;
         var msgs: std.ArrayList([]const u8) = .empty;
@@ -775,11 +877,12 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
             original = null;
         }
         for (r.steering[0..r.steered]) |v| {
-            const msg = try a.dupe(u8, v);
+            const msg = try a.dupe(u8, v.text);
             try msgs.append(a, msg);
             try nodes.append(a, .{ .user_message = .{ .text = msg, .source = .steer } });
         }
         r.dropSteering();
+        r.publishSteering(false);
         try r.report(.{ .steering_count = 0 });
         for (msgs.items) |msg| try r.report(.{ .user = msg });
         const root = (try r.session.tree().get(.root)).kind.session_init;
@@ -894,15 +997,8 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                     if (!std.mem.eql(u8, batch.shell.cwd, snap.shell.cwd)) try r.report(.{ .cwd = batch.shell.cwd });
                     if (v.model.assistant_text.len != 0) try r.report(.{ .answer = v.model.assistant_text });
                     new_outputs = v.model.tool_calls.len;
-                    if (new_outputs == 0 and r.steered == 0) {
-                        var msg = try m.feedback.failureSummary(a, summary);
-                        if (r.pauseReason()) |why| {
-                            r.disarm();
-                            msg = if (msg) |issues| try a.print("{s} · {s}", .{ why, issues }) else why;
-                        }
-                        try r.set(.{ .done = .{ .msg = msg } });
-                        return;
-                    }
+                    finishing = new_outputs == 0;
+                    if (finishing and r.steered == 0) return r.finish(a, summary);
                     break;
                 },
             }
@@ -910,17 +1006,27 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     }
 }
 
+fn finish(r: *Runtime, a: A, summary: m.TurnSummary) !void {
+    var msg = try m.feedback.failureSummary(a, summary);
+    if (r.pauseReason()) |why| {
+        r.disarm();
+        msg = if (msg) |issues| try a.print("{s} · {s}", .{ why, issues }) else why;
+    }
+    try r.set(.{ .done = .{ .msg = msg } });
+}
+
 pub fn run(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     std.debug.assert(origin == .human or prompt == null);
     r.provider_error = null;
     r.stop.store(false, .release);
-    defer if (r.session.unknown()) r.dropSteering();
+    defer if (r.session.unknown() or !r.session.usable or r.exiting.load(.acquire)) r.clearInputs();
     r.loop(origin, prompt) catch |err| {
         r.disarm();
         if (err == error.MissingCredential or !r.session.usable) {
-            r.dropSteering();
+            r.clearInputs();
             try r.report(.{ .steering_count = 0 });
         }
+        if (err == error.EffectsUnknown) r.clearInputs();
         if (err == error.MissingCredential or err == error.EffectsUnknown) return err;
         if (err == error.Reconciled) {
             _ = try r.drainBackground();
@@ -938,6 +1044,7 @@ pub fn run(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
 
 /// Owner-only between turns; covers input arriving just as a model worker finishes.
 pub fn drainCommands(r: *Runtime) !void {
+    defer if (r.session.unknown() or !r.session.usable) r.clearInputs();
     while (r.queue.popCommand(r.io)) |ev| {
         defer ev.release(r.gpa);
         try r.command(ev.data.command);
@@ -959,17 +1066,48 @@ fn pollControls(r: *Runtime) !void {
 
 fn table(r: *Runtime) m.task.Table {
     var out: m.task.Table = .{};
-    const ready = r.queue.readyMask(r.io);
+    const ready = r.queue.readyTokens(r.io);
     const staged = if (r.planning) |p| p.cancel else 0;
     for (&r.slots, 0..) |*s, i| {
         if (s.phase == .free) continue;
+        const finished = s.phase == .joined or (s.phase == .running and ready[i] != null and std.meta.eql(s.token, ready[i].?));
         out.slots[i] = .{
             .slot = @intCast(i),
             .id = s.id,
-            .state = if (s.phase == .reserved) .staged else if (s.phase == .joined or ready & bg.bit(i) != 0) .ready else if (s.stop.load(.acquire) or staged & bg.bit(i) != 0) .cancel_requested else .running,
+            .state = if (s.phase == .reserved) .staged else if (finished) .ready else if (s.stop.load(.acquire) or staged & bg.bit(i) != 0) .cancel_requested else .running,
         };
     }
     return out;
+}
+
+/// Owner-only, including synchronous restore. Never borrow a worker receipt.
+pub fn taskViews(r: *Runtime) TaskViews {
+    var out: TaskViews = @splat(null);
+    const live = r.table();
+    for (live.slots, &r.slots, 0..) |entry, *slot, i| if (entry) |item| {
+        var v = bg.TaskView.init(item.id, slot.spec.timeout_s);
+        v.state = switch (item.state) {
+            inline else => |tag| @field(@TypeOf(v.state), @tagName(tag)),
+        };
+        if (v.state != .staged) v.start_ms = slot.start_ms;
+        v.cancel_staged = v.state == .cancel_requested and !slot.stop.load(.acquire);
+        v.preview(slot.spec.command);
+        out[i] = v;
+    };
+    // Lost evidence and recovered registrations have no local clock or command.
+    for (r.session.meta.pending_bg) |p| {
+        const slot = &r.slots[p.slot];
+        if (r.session.local[p.slot]) |token| {
+            if ((slot.phase == .running or slot.phase == .joined) and std.meta.eql(token, slot.token) and
+                token.origin_head == p.origin_head and token.id.eql(m.BlobHash.of(p.id)) and token.branch.eql(m.BlobHash.of(p.branch))) continue;
+        }
+        out[p.slot] = bg.TaskView.init(p.id, p.timeout_s);
+    }
+    return out;
+}
+
+fn refreshTasks(r: *Runtime) void {
+    if (r.observer.tasks) |f| f(r.observer.ptr.?, r.taskViews());
 }
 
 fn accept(r: *Runtime, a: A, b: *Batch, h: Store.Handoff, result: m.ToolExec, cwd: []const u8) !?[]const u8 {
@@ -983,6 +1121,7 @@ fn accept(r: *Runtime, a: A, b: *Batch, h: Store.Handoff, result: m.ToolExec, cw
         else
             "task operations discarded: auto budget exhausted";
     }
+    defer r.refreshTasks();
     try b.plan.accept(&r.slots, &r.session, accepted, b.shell, cwd);
     return "task operations staged for batch publication";
 }
@@ -1009,6 +1148,7 @@ fn activate(r: *Runtime, p: *bg.Plan, head: m.NodeId) void {
         .wake = .{ .ptr = r.observer.ptr, .notifyIdle = r.observer.notifyIdle },
     });
     p.reserved = 0;
+    r.refreshTasks();
 }
 
 /// The only publication path for completions. Deliberately never starts a turn.
@@ -1053,9 +1193,10 @@ pub fn drainBackground(r: *Runtime) !bool {
         }
         // Consume every collected token before returning. Real receipts stay
         // joined, even if another slot in this drain has lost its evidence.
+        if (lost != 0 or n != 0) r.refreshTasks();
         if (lost != 0) {
             r.disarm();
-            r.dropSteering();
+            r.clearInputs();
             try r.set(.{ .@"error" = .{ .msg = "EffectsUnknown: verify before /ack-effects" } });
             try r.report(.{ .steering_count = 0 });
             for (r.session.meta.pending_bg) |p| if (lost & bg.bit(p.slot) != 0) {
@@ -1087,6 +1228,7 @@ pub fn drainBackground(r: *Runtime) !bool {
         changed = true;
         r.budget = budget.configured(r.opts.context_window, r.opts.context_budget);
         for (receipts[0..n]) |entry| r.slots[entry.token.slot].free();
+        r.refreshTasks();
         const nodes = r.session.tree().nodes;
         try r.report(.{ .bg_count = r.session.meta.pending_bg.len });
         for (nodes[nodes.len - n ..]) |node| try r.report(.{ .background_result = node.kind.background_result });
@@ -1102,12 +1244,14 @@ pub fn drainBackground(r: *Runtime) !bool {
 pub fn shutdownBackground(r: *Runtime) !void {
     r.disarm();
     for (&r.slots) |*s| if (s.phase == .running) s.stop.store(true, .release);
+    r.refreshTasks();
     for (&r.slots) |*s| if (s.phase == .running) s.awaitWorker();
     // Never assume an open guard has been reconciled during an error shutdown.
     if (r.session.active) {
         for (&r.slots) |*s| if (s.phase == .running) {
             s.phase = .joined;
         };
+        r.refreshTasks();
         if (r.session.meta.pending_bg.len != 0) return error.EffectsUnknown;
         return;
     }
@@ -1137,6 +1281,7 @@ fn backgroundCommand(r: *Runtime, op: Mail.Background) !void {
     const id = if (op == .cancel) try op.cancel.text(a) else null;
     var mask: u4 = 0;
     var found = false;
+    errdefer r.refreshTasks(); // staged revocations survive a later markCancel failure
     if (op == .all) if (r.planning) |p| {
         p.inhibit = true;
     };
@@ -1154,6 +1299,7 @@ fn backgroundCommand(r: *Runtime, op: Mail.Background) !void {
         try r.session.markCancel(mask);
         for (&r.slots, 0..) |*s, i| if (mask & bg.bit(i) != 0) s.stop.store(true, .release);
     }
+    r.refreshTasks();
     try r.report(.{ .bg_list = "bg cancellation requested" });
 }
 
@@ -1476,7 +1622,7 @@ test "owner orders pending navigation and discards only steering superseded by i
     try t.expectEqual(m.NodeId.root, r.session.branchHead("a").?);
     try t.expectEqualStrings("b", r.session.meta.branch);
     try t.expectEqual(@as(usize, 1), r.steered);
-    try t.expectEqualStrings("new", r.steering[0]);
+    try t.expectEqualStrings("new", r.steering[0].text);
 }
 
 test "scheduler refuses the real exec job before an intent can become durable" {
@@ -2607,4 +2753,460 @@ test "blank initial prompts and steering leave a paused cycle unarmed" {
         try t.expect(r.session.meta.auto_used == 6 and r.session.meta.auto_tripped);
         try t.expect(!r.armed and r.steered == 0 and r.pending_wake == null);
     }
+}
+
+const TaskTrace = struct {
+    rows: TaskViews = @splat(null),
+
+    fn observe(ptr: *anyopaque, rows: TaskViews) void {
+        const trace: *TaskTrace = @ptrCast(@alignCast(ptr));
+        trace.rows = rows;
+    }
+
+    fn stage(r: *Runtime, a: A, batch: *Batch, call: u16, cancel: ?m.task.Id, watch: ?[]const u8) !void {
+        var slots: [4]m.task.Slot = undefined;
+        const h = try Store.Handoff.create(a, r.io, r.session.working, batch.guard.epoch, call, batch.plan.remaining, r.table().list(&slots));
+        defer h.close();
+        var env = std.process.Environ.Map.init(a);
+        try env.put("HANU_TASK_STATE", h.state_path);
+        try env.put("HANU_TASK_STAGING", h.staging_path);
+        var out: Io.Writer.Allocating = .init(a);
+        if (cancel) |id| _ = try taskCli(a, r.io, &env, &.{ "cancel", try id.text(a) }, &out.writer);
+        if (watch) |cmd| _ = try taskCli(a, r.io, &env, &.{ "watch", "--", cmd }, &out.writer);
+        _ = try r.accept(a, batch, h, .{ .call_id = "bash", .exit_code = 0 }, "/");
+    }
+};
+
+test "task projection follows equal-count replacement, revocation and discarded cancellation" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var trace: TaskTrace = .{};
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{ .ptr = &trace, .tasks = TaskTrace.observe });
+    defer r.deinit();
+    // A long-running cancellation target; assertions use owner boundaries, not delays.
+    try testWatches(&r, &.{"exec sleep 60"});
+    const running = trace.rows[0].?;
+    try t.expect(running.state == .running and running.start_ms == r.slots[0].start_ms);
+    const g = try r.session.begin(a, .human);
+    defer r.session.releaseGuard(g);
+    var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell };
+    r.planning = &batch.plan;
+    defer r.planning = null;
+    try TaskTrace.stage(&r, a, &batch, 1, null, "echo\n界\x1b" ++ @as([160]u8, @splat('x')));
+    const first = trace.rows[1].?;
+    try t.expect(first.state == .staged and first.start_ms == null and first.timeout_s == 120);
+    try TaskTrace.stage(&r, a, &batch, 2, first.id, "second");
+    const second = trace.rows[1].?;
+    try t.expect(second.id.call == 2 and second.id.op == 2);
+    try t.expectEqualStrings("second", std.mem.sliceTo(&second.command, 0));
+    const saved = std.mem.sliceTo(&first.command, 0);
+    try t.expect(std.unicode.utf8ValidateSlice(saved) and std.mem.endsWith(u8, saved, "…") and std.mem.findAny(u8, saved, "\n\x1b") == null);
+    try TaskTrace.stage(&r, a, &batch, 3, second.id, null);
+    try t.expect(trace.rows[1] == null);
+    try TaskTrace.stage(&r, a, &batch, 4, null, "third");
+    try r.command(.{ .bg = .{ .cancel = trace.rows[1].?.id } });
+    try t.expect(trace.rows[1] == null);
+    try TaskTrace.stage(&r, a, &batch, 5, running.id, null);
+    try t.expect(trace.rows[0].?.state == .cancel_requested and trace.rows[0].?.cancel_staged);
+    try r.command(.cancel);
+    try t.expectError(error.Reconciled, r.reconcileTo(r.takeTarget().?, &batch));
+    try t.expectEqualDeep(running, trace.rows[0].?);
+    try r.post(.segment);
+    try r.drainCommands();
+    try t.expectEqualDeep(running, trace.rows[0].?);
+    try r.post(.clear);
+    try r.drainCommands();
+    try t.expect(trace.rows[0] == null and r.session.meta.pending_bg.len == 0 and r.session.meta.head == .root);
+}
+
+test "task projection preserves staged revocations if cancel all fails to mark running slots" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var trace: TaskTrace = .{};
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{ .ptr = &trace, .tasks = TaskTrace.observe });
+    defer r.deinit();
+    try testWatches(&r, &.{"exec sleep 60"});
+    const g = try r.session.begin(a, .human);
+    defer r.session.releaseGuard(g);
+    var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell };
+    r.planning = &batch.plan;
+    defer r.planning = null;
+    try TaskTrace.stage(&r, a, &batch, 1, null, "staged");
+    try t.expect(trace.rows[1].?.state == .staged);
+    r.session.usable = false;
+    try t.expectError(error.ReopenRequired, r.command(.{ .bg = .all }));
+    r.session.usable = true;
+    try t.expect(trace.rows[0].?.state == .running and trace.rows[1] == null);
+    try r.command(.{ .bg = .{ .cancel = trace.rows[0].?.id } });
+    try t.expect(trace.rows[0].?.state == .cancel_requested and !trace.rows[0].?.cancel_staged);
+    try t.expect(r.session.meta.pending_bg[0].cancel_requested);
+}
+
+test "task readiness is one non-consuming edge per complete token and survives failed settlement" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var trace: TaskTrace = .{};
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{ .ptr = &trace, .tasks = TaskTrace.observe });
+    defer r.deinit();
+    try testWatches(&r, &.{"true"}); // missing PATH -> spawn_failed
+    const slot = &r.slots[0];
+    slot.awaitWorker();
+    var stale = slot.token;
+    stale.generation += 1;
+    try t.expect(!r.queue.complete(t.io, stale));
+    slot.token = stale;
+    try t.expect(r.table().slots[0].?.state == .running);
+    slot.token = r.session.local[0].?;
+    const key: Mail.Key = .{ .epoch = r.epoch, .attempt = 1 };
+    try r.queue.post(t.io, r.gpa, .{ .key = key, .data = .{ .ended = .model } });
+    var done: Io.Future(void) = .{ .any_future = null, .result = {} };
+    trace.rows = @splat(null);
+    _ = try r.wait(key, .model, &done);
+    try t.expect(trace.rows[0].?.state == .ready and slot.phase == .running);
+    try t.expectEqual(1, r.queue.readyMask(t.io));
+    try t.expectEqual(0, r.queue.len);
+    slot.result.?.exit_code = 7;
+    try r.post(.clear);
+    const head = r.session.meta.head;
+    try t.expectError(error.InvalidBackground, r.drainCommands());
+    try t.expect(slot.phase == .joined and trace.rows[0].?.state == .ready and r.session.meta.head == head);
+    try t.expectEqual(0, r.queue.readyMask(t.io));
+    slot.result.?.exit_code = null;
+    try t.expect(try r.drainBackground());
+    try t.expect(trace.rows[0] == null);
+}
+
+const SteeringTrace = struct {
+    runtime: *Runtime = undefined,
+    view: SteeringView = .{},
+    copies: usize = 0,
+    misses: usize = 0,
+    attempts: usize = 0,
+    mode: enum { plain, last, model, exec, timer, fail_cwd } = .plain,
+
+    fn project(ptr: *anyopaque, v: SteeringView, _: bool) void {
+        const s: *@This() = @ptrCast(@alignCast(ptr));
+        s.view = v;
+    }
+
+    fn take(ptr: *anyopaque, _: u64, msg: ?[]const u8) bool {
+        const s: *@This() = @ptrCast(@alignCast(ptr));
+        if (msg == null) {
+            s.misses += 1;
+            return false;
+        }
+        s.copies += 1;
+        return true;
+    }
+
+    fn receive(ptr: *anyopaque, e: Report) !void {
+        const s: *@This() = @ptrCast(@alignCast(ptr));
+        const r = s.runtime;
+        if (e == .connecting) {
+            s.attempts += 1;
+            if (s.attempts > 1) return error.UnexpectedRequest;
+        }
+        if (s.mode == .fail_cwd and e == .cwd) {
+            try std.testing.expect(r.steered == 0 and !r.held and s.view.len == 0);
+            return error.ObserverRejected;
+        }
+        if (s.mode == .last) {
+            if (e == .connecting) try r.post(.{ .steer = "last" });
+            if (e == .budget) {
+                try std.testing.expectEqual(1, r.steered);
+                try r.post(.{ .recall = .{ .tail = r.tailId(), .request = 1 } });
+            }
+        }
+        if ((s.mode == .model and e == .connecting) or (s.mode == .exec and e == .tool_started) or (s.mode == .timer and e == .retrying)) {
+            try r.post(.{ .steer = "A" });
+            try r.post(.{ .steer = "B" });
+            try r.post(.cancel);
+        }
+    }
+
+    fn observer(s: *@This()) Observer {
+        return .{ .ptr = s, .steering = project, .recall = take, .receive = receive };
+    }
+};
+
+test "recall checks the exact tail across consumption, equal text and a new id" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const env = std.process.Environ.Map.init(a);
+    var trace: SteeringTrace = .{};
+    var opts = test_advisor;
+    opts.link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse };
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, trace.observer());
+    defer r.deinit();
+    trace.runtime = &r;
+    try r.post(.{ .steer = "first-A" });
+    const first = r.queue.inputTail(t.io);
+    try r.post(.{ .steer = "last-B" });
+    try r.post(.{ .recall = .{ .tail = r.queue.inputTail(t.io), .request = 1 } });
+    var peer = try t.io.concurrent(TestPeer.receive, .{ &listener, a, "" });
+    defer _ = peer.cancel(t.io) catch {};
+    try r.run(.human, null);
+    const body = try peer.await(t.io);
+    try t.expect(std.mem.count(u8, body, "first-A") == 1 and std.mem.find(u8, body, "last-B") == null);
+    try t.expect(trace.copies == 1 and r.steered == 0 and trace.view.len == 0);
+    try r.post(.{ .steer = "first-A" });
+    const fresh = r.queue.inputTail(t.io);
+    try t.expect(fresh > first);
+    try r.post(.{ .recall = .{ .tail = first, .request = 2 } });
+    try r.drainCommands();
+    try t.expect(trace.copies == 1 and trace.misses == 1 and r.tailId() == fresh and trace.view.items[0].id == fresh);
+}
+
+test "recall of the last item between commit and next Guard finishes the turn" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const env = std.process.Environ.Map.init(a);
+    var trace: SteeringTrace = .{ .mode = .last };
+    var opts = test_advisor;
+    opts.link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse };
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, trace.observer());
+    defer r.deinit();
+    trace.runtime = &r;
+    var peer = try t.io.concurrent(TestPeer.receive, .{ &listener, a, "" });
+    defer _ = peer.cancel(t.io) catch {};
+    try r.run(.human, "once");
+    _ = try peer.await(t.io);
+    try t.expect(trace.copies == 1 and trace.attempts == 1 and r.steered == 0);
+    try t.expect(r.session.meta.status == .done and r.session.meta.auto_used == 0 and !r.session.active);
+}
+
+test "interactive model exec and retry cancellation park A B until C resumes FIFO" {
+    const t = std.testing;
+    for ([_]@FieldType(SteeringTrace, "mode"){ .model, .exec, .timer }) |mode| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var env = std.process.Environ.Map.init(a);
+        try env.put("PATH", t.environ.getPosix("PATH").?);
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try addr.listen(t.io, .{});
+        defer listener.deinit(t.io);
+        var opts = test_advisor;
+        opts.link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse, .policy = .{ .initial_delay_ms = 0, .max_attempts = 2 } };
+        var trace: SteeringTrace = .{ .mode = mode };
+        var r = try init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, trace.observer());
+        defer r.deinit();
+        trace.runtime = &r;
+        r.armed = true;
+        const cmd =
+            \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"true\"}"}
+        ;
+        {
+            var peer = try t.io.concurrent(TestPeer.respond, .{ &listener, a, if (mode == .timer) std.http.Status.service_unavailable else std.http.Status.ok, if (mode == .exec) cmd else "" });
+            defer _ = peer.cancel(t.io) catch {};
+            try t.expectError(error.Canceled, r.run(.human, "cancel me"));
+        }
+        try t.expect(r.held and trace.view.held and r.steered == 2 and trace.view.len == 2);
+        try t.expect(!r.armed and !r.canAutoWake() and r.session.meta.intents.len == 0 and r.session.meta.status == .idle);
+        try r.run(.background, null);
+        try r.run(.human, null);
+        try t.expect(trace.attempts == 1 and r.session.meta.auto_used == 0);
+        // Use a fresh listener: a canceled model connect may remain in the backlog.
+        var next = try addr.listen(t.io, .{});
+        defer next.deinit(t.io);
+        var link = opts.link;
+        link.url = try a.print("http://127.0.0.1:{d}/responses", .{next.socket.address.getPort()});
+        r.link.deinit();
+        r.link = try tr.Session.init(t.allocator, t.io, link);
+        trace.mode = .plain;
+        trace.attempts = 0;
+        var peer = try t.io.concurrent(TestPeer.receive, .{ &next, a, "" });
+        defer _ = peer.cancel(t.io) catch {};
+        try r.post(.{ .steer = "C" });
+        try r.run(.human, null);
+        const body = try peer.await(t.io);
+        try t.expectEqual(3, std.mem.count(u8, body, "\"role\":\"user\""));
+        const items = (try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{})).object.get("input").?.array.items;
+        for (r.session.tree().nodes[1..4], [_][]const u8{ "A", "B", "C" }, 0..) |node, text, i| {
+            try t.expectEqualStrings(text, items[items.len - 3 + i].object.get("content").?.string);
+            try t.expectEqualStrings(text, node.kind.user_message.text);
+            try t.expect(node.kind.user_message.source == .steer);
+        }
+        try t.expect(!r.held and r.steered == 0 and trace.attempts == 1 and r.session.meta.auto_used == 0);
+    }
+}
+
+test "saturated cancellation parks earlier steering mail; hard navigation invalidates before failing reports" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var trace: SteeringTrace = .{};
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, trace.observer());
+    defer r.deinit();
+    trace.runtime = &r;
+    try r.post(.{ .steer = "prior" });
+    try r.drainCommands();
+    try r.post(.{ .steer = "in flight" });
+    for (1..252) |_| try r.post(.{ .retry = null });
+    for (0..2) |_| try r.post(.{ .bg = .all });
+    try r.post(.cancel);
+    try t.expect(r.queue.cancel_pending);
+    try r.drainCommands();
+    try t.expect(r.steered == 2 and r.held and trace.view.held);
+    try r.post(.{ .rewind = @fromBackingInt(999) });
+    try t.expectError(error.NotCommittedBoundary, r.drainCommands());
+    try t.expect(r.steered == 2 and r.held);
+    for ([_]Command{ .{ .rewind = .root }, .{ .branch = .{ .name = "next" } }, .clear, .segment }) |nav| {
+        try r.post(.{ .steer = "unsent" });
+        try r.post(.cancel);
+        try r.drainCommands();
+        try t.expect(r.held);
+        const old = r.tailId();
+        trace.mode = .fail_cwd;
+        try r.post(nav);
+        try r.post(.{ .recall = .{ .tail = old, .request = old } });
+        try t.expectError(error.ObserverRejected, r.drainCommands());
+        trace.mode = .plain;
+        try r.drainCommands();
+        try t.expect(r.queue.inputTail(t.io) == 0 and trace.copies == 0 and !r.held);
+    }
+}
+
+test "cancel fence parks inputs even if joined exec artifact cleanup fails before reconcile" {
+    const t = std.testing;
+    const Fault = struct {
+        fn receive(ptr: *anyopaque, e: Report) !void {
+            const trace: *SteeringTrace = @ptrCast(@alignCast(ptr));
+            const r = trace.runtime;
+            try SteeringTrace.receive(ptr, e);
+            if (e == .tool_started) {
+                // The placeholder is open but the child has not yet launched.
+                // Its missing name will fail deleteFile after the receipt joins.
+                var buf: [128]u8 = undefined;
+                const path = try std.fmt.bufPrint(&buf, "artifacts/{d}-{s}.log", .{ @backingInt(r.session.meta.epoch), m.BlobHash.of(e.tool_started).hex() });
+                try r.session.dir.deleteFile(r.io, path);
+                for ([_][]const u8{ "A", "B", "edit me" }) |text| try r.post(.{ .steer = text });
+                try r.post(.cancel);
+            }
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    var opts = test_advisor;
+    opts.link = .{ .mode = .sse, .key = "fixture", .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}) };
+    var trace: SteeringTrace = .{};
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, trace.observer());
+    defer r.deinit();
+    trace.runtime = &r;
+    r.observer.receive = Fault.receive;
+    r.armed = true;
+    const epoch = r.epoch;
+    const cmd =
+        \\{"type":"function_call","name":"bash","call_id":"cleanup","arguments":"{\"command\":\"true\"}"}
+    ;
+    {
+        var peer = try t.io.concurrent(TestPeer.receive, .{ &listener, a, cmd });
+        defer _ = peer.cancel(t.io) catch {};
+        try t.expectError(error.FileNotFound, r.run(.human, "original"));
+        _ = try peer.await(t.io);
+    }
+    try t.expect(r.epoch != epoch and r.session.usable and !r.session.active and !r.session.unknown());
+    try t.expect(r.held and trace.view.held and trace.view.len == 3 and !r.armed);
+    try r.drainCommands();
+    try r.run(.human, null);
+    try r.run(.background, null);
+    try t.expect(trace.attempts == 1 and r.session.meta.auto_used == 0);
+    try r.post(.{ .recall = .{ .tail = r.tailId(), .request = 1 } });
+    try r.drainCommands();
+    try t.expect(trace.copies == 1 and r.steered == 2 and r.held);
+    trace.attempts = 0;
+    var peer = try t.io.concurrent(TestPeer.receive, .{ &listener, a, "" });
+    defer _ = peer.cancel(t.io) catch {};
+    try r.post(.{ .steer = "C" });
+    try r.run(.human, null);
+    const body = try peer.await(t.io);
+    const items = (try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{})).object.get("input").?.array.items;
+    try t.expectEqual(3, std.mem.count(u8, body, "\"role\":\"user\""));
+    for (items[items.len - 3 ..], [_][]const u8{ "A", "B", "C" }) |item, want| try t.expectEqualStrings(want, item.object.get("content").?.string);
+    try t.expect(!r.held and r.steered == 0 and trace.attempts == 1);
+}
+
+test "joining observes late background readiness once before exec ends without consuming controls or receipts" {
+    const t = std.testing;
+    const Join = struct {
+        signal: Io.Event = .unset,
+        edges: usize = 0,
+
+        fn observe(ptr: *anyopaque, tasks: TaskViews) void {
+            const j: *@This() = @ptrCast(@alignCast(ptr));
+            if (tasks[0] != null and tasks[0].?.state == .ready) {
+                j.edges += 1;
+                j.signal.set(t.io);
+            }
+        }
+
+        fn reap(j: *@This(), pub_: Publish) void {
+            defer pub_.end(.exec);
+            // Bound a regression that would otherwise wait forever for .ended.
+            j.signal.waitTimeout(t.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch return;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var j: Join = .{};
+    var r = try init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), test_advisor, false, .{ .ptr = &j, .tasks = Join.observe });
+    defer r.deinit();
+    try testWatches(&r, &.{"until test -e release; do sleep .01; done"});
+    const key: Mail.Key = .{ .epoch = r.epoch, .attempt = 1 };
+    try r.command(.cancel);
+    try r.post(.{ .retry = false });
+    try t.expect(r.target != null and r.queue.readyMask(t.io) == 0);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "release", .data = "" });
+    var f = try t.io.concurrent(Join.reap, .{ &j, Publish{ .rt = &r, .key = key } });
+    _ = try r.wait(key, .exec, &f);
+    try t.expectEqual(1, j.edges);
+    try t.expect(r.queue.len == 1 and r.queue.items[0].data.command == .retry);
+    try t.expect(r.queue.readyMask(t.io) == 1 and r.slots[0].phase == .running);
+    try t.expect(r.session.meta.pending_bg.len == 1);
+    r.observer.tasks = null;
+    try t.expect(try r.drainBackground());
 }

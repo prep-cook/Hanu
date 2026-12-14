@@ -9,6 +9,12 @@ const Q = @This();
 pub const Inspect = enum { tree, context };
 pub const Background = union(enum) { list, all, cancel: m.task.Id };
 
+pub const Input = struct {
+    id: u64 = 0, // stamped under the mailbox lock, zero for plain headless steering
+    text: []const u8,
+    raw: ?[]const u8 = null,
+};
+
 pub const Command = union(enum) {
     bg: Background,
     invalid_control,
@@ -20,6 +26,8 @@ pub const Command = union(enum) {
     rewind: m.NodeId,
     branch: struct { name: []const u8, head: ?m.NodeId = null },
     steer: []const u8,
+    enqueue: Input,
+    recall: struct { tail: u64, request: u64 },
     retry: ?bool,
 };
 
@@ -36,6 +44,7 @@ pub const Event = struct {
             text: []const u8,
             total: u64,
         },
+        background_ready, // synthesized only by take; never occupies a slot
         ended: Kind,
         wake: ?p.transport.Ticket,
     },
@@ -61,8 +70,14 @@ len: usize = 0,
 mutex: Io.Mutex = .init,
 ready: Io.Condition = .init,
 cancel_pending: bool = false,
+// Reservations span in-flight mail and owner entries, not a second text queue.
+input_seq: u64 = 0,
+input_tail: u64 = 0,
+input_count: usize = 0,
+cancel_through: u64 = 0,
 ready_mask: u4 = 0,
 completion_seq: u64 = 0,
+observed_seq: u64 = 0,
 completed: [4]struct { ms: i64 = 0, seq: u64 = 0 } = @splat(.{}),
 expected: [4]?m.task.Token = @splat(null),
 
@@ -89,6 +104,7 @@ pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
     if (e.data == .command and !urgent(e) and q.len >= 252) return error.QueueFull;
     // Reserve two slots for joined workers. Keep distinct commands in arrival order:
     // e.g. a branch followed by a rewind must create the branch before moving it.
+    if (e.data == .command and e.data.command == .cancel) q.cancel_through = q.input_seq;
     if (urgent(e) and q.len >= 254) {
         if (e.data.command != .cancel) return error.QueueFull;
         q.cancel_pending = true;
@@ -96,11 +112,21 @@ pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
         return;
     }
     if (q.len == 256) return error.QueueFull; // At most two joined workers may own a terminal slot.
-    if (e.data == .preview or (e.data == .command and (e.data.command == .steer or e.data.command == .branch))) {
+    if (e.data == .preview or (e.data == .command and (e.data.command == .steer or e.data.command == .enqueue or e.data.command == .branch))) {
         const g = try e.arena(a);
         errdefer e.release(a);
         switch (e.data) {
             .command => |*cmd| switch (cmd.*) {
+                .enqueue => |*v| {
+                    if (v.text.len > 65536 or (v.raw != null and v.raw.?.len > 65536)) return error.MessageTooLong;
+                    if (q.input_count == 16) return error.SteeringFull;
+                    v.text = try g.dupe(u8, v.text);
+                    if (v.raw) |raw| v.raw = try g.dupe(u8, raw);
+                    q.input_seq = try std.math.add(u64, q.input_seq, 1);
+                    v.id = q.input_seq;
+                    q.input_tail = v.id;
+                    q.input_count += 1;
+                },
                 .steer => |v| {
                     if (v.len > 65536) return error.MessageTooLong;
                     cmd.* = .{ .steer = try g.dupe(u8, v) };
@@ -161,11 +187,57 @@ pub fn output(q: *Q, io: Io, a: std.mem.Allocator, key: Key, id: []const u8, par
     q.ready.signal(io);
 }
 
+pub fn inputTail(q: *Q, io: Io) u64 {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    return q.input_tail;
+}
+
+pub fn cancelThrough(q: *Q, io: Io) u64 {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    return q.cancel_through;
+}
+
+/// Never roll back a newer submission while the owner releases an older one.
+pub fn releaseInput(q: *Q, io: Io, id: u64, previous: u64) void {
+    if (id == 0) return;
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    if (id == q.input_tail) q.input_tail = previous;
+    q.input_count -= 1;
+}
+
+/// Only for hard failure/exit, after releasing the owner's entries. Navigation
+/// instead preserves mail posted after the control in FIFO order.
+pub fn discardInputs(q: *Q, io: Io, a: std.mem.Allocator) void {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    var i = q.len;
+    while (i > 0) {
+        i -= 1;
+        const data = q.items[i].data;
+        if (data == .command and (data.command == .enqueue or data.command == .recall)) q.remove(i).release(a);
+    }
+    q.input_tail = 0;
+    q.input_count = 0;
+}
+
 /// The empty observation is the admission point for the next guard.
 pub fn hasPendingWork(q: *Q, io: Io) bool {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
-    if (q.ready_mask != 0 or q.cancel_pending) return true;
+    return q.ready_mask != 0 or q.hasCommandsLocked();
+}
+
+pub fn hasCommands(q: *Q, io: Io) bool {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    return q.hasCommandsLocked();
+}
+
+fn hasCommandsLocked(q: *Q) bool {
+    if (q.cancel_pending) return true;
     for (q.items[0..q.len]) |e| if (e.data == .command) return true;
     return false;
 }
@@ -185,18 +257,32 @@ fn commandLocked(q: *Q) ?Event {
     return null;
 }
 
+// A notification is not a receipt: leave the level intact for collect.
+fn edgeLocked(q: *Q) ?Event {
+    if (q.ready_mask == 0 or q.observed_seq == q.completion_seq) return null;
+    q.observed_seq = q.completion_seq;
+    return .{ .key = .{ .epoch = .initial, .attempt = 0 }, .data = .background_ready };
+}
+
 pub fn take(q: *Q, io: Io, want: Kind, joining: bool) !Event {
     try q.mutex.lock(io);
     defer q.mutex.unlock(io);
     while (true) {
-        if (!joining) if (q.commandLocked()) |e| return e;
+        if (!joining) {
+            if (q.commandLocked()) |e| return e;
+            if (q.edgeLocked()) |e| return e;
+        }
         for (q.items[0..q.len], 0..) |e, i| switch (e.data) {
+            .background_ready => unreachable,
             .command => {},
             .preview => if (want == .model) return q.remove(i),
             .output => if (want == .exec) return q.remove(i),
             .ended => |k| if (k == want) return q.remove(i),
             .wake => if (want == .timer) return q.remove(i),
         };
+        // During join, prefer an existing terminal event over the edge. No
+        // controls may run, but a long reap must not freeze the task view.
+        if (joining) if (q.edgeLocked()) |e| return e;
         try q.ready.wait(io, &q.mutex);
     }
 }
@@ -229,6 +315,16 @@ pub fn complete(q: *Q, io: Io, t: m.task.Token) bool {
         q.ready.signal(io);
     }
     return true;
+}
+
+pub fn readyTokens(q: *Q, io: Io) [4]?m.task.Token {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    var out: [4]?m.task.Token = @splat(null);
+    for (q.expected, 0..) |token, i| {
+        if (q.ready_mask & (@as(u4, 1) << @intCast(i)) != 0) out[i] = token;
+    }
+    return out;
 }
 
 pub fn readyMask(q: *Q, io: Io) u4 {

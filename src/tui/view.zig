@@ -287,9 +287,11 @@ done_hard: bool = false,
 unknown_effects: usize = 0,
 unknown_bg: usize = 0,
 bg_count: usize = 0,
+tasks: rt.TaskViews = @splat(null),
 retry_reason: Bytes = .empty,
 budget: m.Budget = .{},
 queued: usize = 0,
+steering: rt.SteeringView = .{},
 wire: []const u8 = "offline",
 seq: u64 = 0,
 began: i64 = 0,
@@ -331,6 +333,9 @@ pub fn clearHistory(s: *View) void {
     s.unknown_effects = 0;
     s.unknown_bg = 0;
     s.bg_count = 0;
+    s.tasks = @splat(null);
+    s.steering = .{};
+    s.queued = 0;
     s.done_msg.clearRetainingCapacity();
     s.end();
     s.assistant = null;
@@ -864,6 +869,9 @@ pub fn restore(s: *View, r: *rt) !void {
     const intents = try r.session.pendingIntents(a);
     s.unknown_effects = intents.len;
     if (!r.session.unknown()) if (r.pauseReason()) |why| try s.note(why);
+    s.tasks = r.taskViews();
+    s.steering = r.steeringView();
+    s.queued = s.steering.len;
     s.bg_count = r.session.meta.pending_bg.len;
     for (r.session.meta.pending_bg) |p| if (r.session.local[p.slot] == null) {
         try s.update(.{ .effects_unknown = .{ .intents = intents.len, .bg_id = p.id } });
@@ -1724,13 +1732,92 @@ fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
     return y -| 2;
 }
 
-fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64) !void {
+/// Allocate rows upwards from the status line, leaving the last transcript
+/// row to the reader. Margins are a property of the remaining viewport.
+const Dock = struct {
+    top: u16 = 0,
+    rows: u16 = 0,
+    count: u16 = 0,
+    unknown: u16 = 0,
+    inputs: u16 = 0,
+
+    fn layout(status_y: u16, tasks: rt.TaskViews, queued: usize) Dock {
+        var d: Dock = .{ .top = status_y };
+        for (tasks) |entry| if (entry) |task| {
+            d.count += 1;
+            d.unknown += @intFromBool(task.state == .unknown);
+        };
+        const room = status_y -| 1;
+        // Prefer the editable tail, but keep a task row if both can fit.
+        const reserve: u16 = @intFromBool(room >= 2 and d.count != 0);
+        d.inputs = @intCast(@min(queued, 3, room - reserve));
+        d.rows = @min(d.count, room - d.inputs);
+        d.top -= d.rows + d.inputs;
+        return d;
+    }
+};
+
+fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
+    const pal = s.palette();
+    var row: u16 = 0;
+    for (&s.tasks) |*entry| {
+        if (row == d.rows) break;
+        const task = if (entry.*) |*item| item else continue;
+        const live = task.state == .running or task.state == .cancel_requested;
+        const timed = live and s.status == .working;
+        const elapsed = if (timed) @max(0, tick - task.start_ms.?) else 0;
+        const label: []const u8 = switch (task.state) {
+            .staged => "staged",
+            .running => if (timed) "running" else "waiting",
+            .ready => "ready",
+            .cancel_requested => if (task.cancel_staged) "cancel staged" else "cancel requested",
+            .unknown => "unknown",
+        };
+        const color = switch (task.state) {
+            .unknown => pal.@"error",
+            .cancel_requested => pal.warning,
+            .staged, .ready => pal.subtle,
+            .running => pal.focus,
+        };
+        const icon: []const u8 = if (timed) flower(elapsed) else if (task.state == .unknown) "▲" else "○";
+        const clock = if (timed) try a.print("{s}/{d}s", .{ try duration(a, @intCast(elapsed)), task.timeout_s }) else try a.print("timeout {d}s", .{task.timeout_s});
+        const y = d.top + row;
+        row += 1;
+        const more = if (row == d.rows and row < d.count) try a.print("+{d} ", .{d.count - row}) else "";
+        var x = pal.write(w, y, 0, try a.print("{s}{s} {s} ", .{ more, icon, label }), .{ .fg = color });
+        x = pal.write(w, y, x, try a.print("{s}  {s}  ", .{ clock, try task.id.text(a) }), .{ .fg = pal.subtle });
+        if (x < w.width) _ = pal.write(w, y, x, try Doc.single(a, mem.sliceTo(&task.command, 0)), .{ .fg = pal.text });
+    }
+}
+
+fn inputRows(s: *View, a: A, w: v.Window, dock: Dock) !void {
+    const pal = s.palette();
+    const q = &s.steering;
+    const first = q.len - dock.inputs;
+    for (q.items[first..q.len], 0..) |*item, i| {
+        const y = dock.top + dock.rows + @as(u16, @intCast(i));
+        const tail = first + i + 1 == q.len;
+        const color = if (q.held) pal.warning else if (tail) pal.focus else pal.subtle;
+        const folded = if (i == 0 and first > 0) try a.print("+{d} ", .{first}) else "";
+        const prefix = try a.print("{s} {s}{s}#{d}  ", .{ if (tail) "›" else "│", if (q.held) "paused " else "queued ", folded, item.id });
+        const hint = "Alt+↑ edit";
+        const right = if (tail and w.width >= 48) w.width - theme.width(hint) else w.width;
+        const line = theme.strip(w, 0, if (right == w.width) right else right - 1);
+        const x = pal.write(line, y, 0, prefix, .{ .fg = color, .bold = tail });
+        const text = try Doc.single(a, mem.sliceTo(&item.preview, 0));
+        _ = pal.write(line, y, x, text, .{ .fg = if (tail) pal.text else pal.subtle });
+        if (right != w.width) _ = pal.write(w, y, right, hint, .{ .fg = pal.focus });
+    }
+}
+
+fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock) !void {
     const pal = s.palette();
     const hint = try Doc.single(a, if (s.feedback.items.len != 0) s.feedback.items else s.hint.items);
     var accent = pal.focus;
-    const state: []const u8 = if (s.unknown_bg != 0) blk: {
+    const unknown_bg = @max(s.unknown_bg, dock.unknown);
+    const state: []const u8 = if (unknown_bg != 0) blk: {
         accent = pal.@"error";
-        break :blk if (w.width < 46) "▲ unknown /ack-effects" else try a.print("▲ effects unknown ({d} + bg {d}) · /ack-effects", .{ s.unknown_effects, s.unknown_bg });
+        break :blk if (w.width < 46) "▲ unknown /ack-effects" else try a.print("▲ effects unknown ({d} + bg {d}) · /ack-effects", .{ s.unknown_effects, unknown_bg });
     } else if (s.unknown_effects != 0) blk: {
         accent = pal.@"error";
         break :blk if (w.width < 38) "▲ unknown /ack-effects" else try a.print("▲ effects unknown ({d}) · /ack-effects", .{s.unknown_effects});
@@ -1754,9 +1841,12 @@ fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64) !void {
         },
         else => "● idle",
     };
-    const left = if (s.hidden_rows > 0 and w.width >= 3) theme.strip(w, 0, w.width - 2) else w;
-    const steer = if (s.queued == 0) "" else try a.print("steer {d}", .{s.queued});
-    const show_steer = steer.len > 0 and left.width >= steer.len + 2;
+    const warning = unknown_bg != 0 or s.unknown_effects != 0;
+    const reserve_arrow = s.hidden_rows > 0 and w.width >= 3 and (!warning or w.width >= theme.width(state) + 2);
+    const left = if (reserve_arrow) theme.strip(w, 0, w.width - 2) else w;
+    const steer = if (s.queued == 0) "" else if (s.steering.held and left.width >= 24) try a.print("steer {d} paused", .{s.queued}) else try a.print("steer {d}", .{s.queued});
+    const show_steer = dock.inputs == 0 and steer.len > 0 and left.width >= steer.len + 2 and
+        (!warning or left.width >= theme.width(state) + steer.len + 1);
     const reserved: u16 = if (show_steer) @intCast(steer.len + (if (left.width >= theme.width(state) + steer.len + 3) @as(usize, 3) else 1)) else 0;
     const available = left.width - reserved;
     const label = if (available < 3) mem.sliceTo(state, ' ') else state;
@@ -1765,7 +1855,10 @@ fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64) !void {
         if (reserved > steer.len + 1) used = pal.write(left, y, used, " ·", .{ .fg = pal.muted });
         used = pal.write(left, y, used + 1, steer, .{ .fg = pal.warning });
     }
-    if (s.bg_count != 0 and left.width -| used >= 7) used = pal.write(left, y, used, try a.print(" · bg {d}", .{s.bg_count}), .{ .fg = pal.muted });
+    const known = dock.count - dock.unknown;
+    if (dock.rows == 0 and known != 0 and left.width -| used >= 7) {
+        used = pal.write(left, y, used, try a.print(" · bg {d}", .{known}), .{ .fg = pal.muted });
+    }
     if (hint.len > 0 and left.width -| used > 3) {
         used = pal.write(left, y, used, " · ", .{ .fg = pal.muted });
         used = pal.write(left, y, used, hint, .{ .fg = pal.focus });
@@ -1809,17 +1902,20 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     const cwd = try s.shortCwd(a);
     const model = try Doc.single(a, s.model);
     const status_y = try s.composer(a, win, editor);
-    if (status_y == 0) {
+    const dock = Dock.layout(status_y, s.tasks, s.steering.len);
+    if (dock.top == 0) {
         s.selection = .{};
         s.hidden_rows = 0;
     } else {
         // Keep card backgrounds out of terminal padding that extends row zero.
-        const top_pad: u16 = @intFromBool(status_y >= 3);
-        const height = @max(1, status_y - 1 - top_pad);
+        const top_pad: u16 = @intFromBool(dock.top >= 3);
+        const height = @max(1, dock.top - 1 - top_pad);
         try s.transcript(a, win.child(.{ .y_off = top_pad, .height = height }), tick, cwd, model);
         pal.selection(win, &s.selection, s); // viewport.y is already in screen coordinates
     }
-    if (win.height >= 2) try s.statusLine(a, win, status_y, tick);
+    if (dock.rows != 0) try s.taskRows(a, win, dock, tick);
+    if (dock.inputs != 0) try s.inputRows(a, win, dock);
+    if (win.height >= 2) try s.statusLine(a, win, status_y, tick, dock);
     if (win.height >= 3) try s.identity(a, win, cwd, model);
 }
 
@@ -2714,7 +2810,7 @@ test "one bottom bar keeps input share, not exact telemetry, separate from statu
     for ([_][]const u8{ "%", "━", "─", "cache", "$0" }) |bad| try t.expect(mem.find(u8, unknown, bad) == null);
 }
 
-test "clock boundaries and steering stay on the status row" {
+test "clock boundaries and steering fallback stay on the status row without input rows" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -2731,7 +2827,7 @@ test "clock boundaries and steering stay on the status row" {
     const w = try testWindow(a, 108, 9);
     for ([_]u64{ 999, 59000, 60000, 1408000, 3599999, 3900000 }, [_][]const u8{ "0s", "59s", "1m00s", "23m28s", "59m59s", "1h05m" }) |tick, expected| {
         ui.palette().canvas(w);
-        try ui.statusLine(a, w, 4, @intCast(tick));
+        try ui.statusLine(a, w, 4, @intCast(tick), .{});
         try t.expect(mem.find(u8, try rowText(a, w, 4), try a.print("working {s} · steer 2", .{expected})) != null);
     }
 }
@@ -2913,7 +3009,7 @@ test "working and retry breathe one cell per frame and static states do not anim
         for (expected, 0..) |glyph, i| {
             const elapsed: i64 = @intCast(i * frame_ms);
             ui.palette().canvas(w);
-            try ui.statusLine(a, w, 6, ui.began + elapsed);
+            try ui.statusLine(a, w, 6, ui.began + elapsed, .{});
             const icon = w.readCell(0, 6).?;
             try t.expectEqualStrings(glyph, icon.char.grapheme);
             try t.expectEqual(1, icon.char.width);
@@ -2927,7 +3023,7 @@ test "working and retry breathe one cell per frame and static states do not anim
         try ui.update(.{ .status = state });
         for ([_]i64{ 0, frame_ms, 1900 }) |tick| {
             ui.palette().canvas(w);
-            try ui.statusLine(a, w, 6, ui.began + tick);
+            try ui.statusLine(a, w, 6, ui.began + tick, .{});
             try t.expect(mem.startsWith(u8, try rowText(a, w, 6), label));
         }
     }
@@ -3453,7 +3549,7 @@ test "durable status survives feedback, narrow states, raw TAB cursor and core d
     } });
     try ui.note("auto-retry on");
     ui.queued = 4;
-    try ui.statusLine(a, theme.strip(w, 0, 24), 6, ui.began);
+    try ui.statusLine(a, theme.strip(w, 0, 24), 6, ui.began, .{});
     const row = try rowText(a, w, 6);
     try t.expect(mem.find(u8, row, "retry") != null and mem.endsWith(u8, row, "steer 4"));
     try ui.showFeedback("copied 2 chars");
@@ -3640,6 +3736,11 @@ test "transparent margins bound the transcript, track and edge drag" {
 test "lost live background receipt replaces working OSC and survives transient feedback until ack" {
     const t = std.testing;
     const Observer = struct {
+        fn tasks(ptr: *anyopaque, rows: rt.TaskViews) void {
+            const ui: *View = @ptrCast(@alignCast(ptr));
+            ui.tasks = rows;
+        }
+
         fn receive(ptr: *anyopaque, e: rt.Report) !void {
             const ui: *View = @ptrCast(@alignCast(ptr));
             try ui.update(e);
@@ -3667,11 +3768,12 @@ test "lost live background receipt replaces working OSC and survives transient f
         .link = .{ .url = "http://fixture.invalid", .key = "" },
         .session_id = "test",
         .model = "m",
-    }, false, .{ .ptr = &ui, .receive = Observer.receive });
+    }, false, .{ .ptr = &ui, .receive = Observer.receive, .tasks = Observer.tasks });
     defer r.deinit();
     try rt.testWatches(&r, &.{"true"});
     try ui.restore(&r);
     try t.expectEqual(1, ui.bg_count);
+    try t.expect(ui.tasks[0].?.start_ms != null);
     try ui.update(.{ .status = .{ .working = .{} } });
     r.slots[0].awaitWorker();
     r.slots[0].result = null;
@@ -3680,12 +3782,322 @@ test "lost live background receipt replaces working OSC and survives transient f
     try t.expect(mem.find(u8, ui.state_record.items, "state=error") != null and mem.endsWith(u8, ui.pending.items, ui.state_record.items));
     const receipt = ui.blocks.items[ui.blocks.items.len - 1];
     try t.expect(receipt.kind == .effects and mem.find(u8, receipt.doc.text.items, r.session.meta.pending_bg[0].id) != null);
+    const unknown = ui.tasks[0].?;
+    try t.expect(unknown.state == .unknown and unknown.start_ms == null and unknown.timeout_s == 60 and unknown.command[0] == 0);
+    ui.tasks = @splat(null);
+    try ui.restore(&r);
+    try t.expectEqualDeep(unknown, ui.tasks[0].?);
     try ui.note("theme: moon");
     const w = try testWindow(a, 90, 8);
-    try ui.statusLine(a, w, 3, ui.began);
+    try ui.statusLine(a, w, 3, ui.began, .{});
     try t.expect(mem.find(u8, try rowText(a, w, 3), "effects unknown (0 + bg 1) · /ack-effects") != null);
     try r.post(.ack_effects);
     try r.drainCommands();
+    try t.expect(ui.tasks[0] == null);
     try ui.restore(&r);
+    try t.expect(ui.tasks[0] == null);
     try t.expect(ui.unknown_bg == 0 and ui.status == .idle);
+}
+
+fn fourTasks() rt.TaskViews {
+    var tasks: rt.TaskViews = @splat(null);
+    for (&tasks, 0..) |*item, i| {
+        item.* = .{
+            .id = .{ .epoch = 12, .call = 3, .op = @intCast(i + 1) },
+            .state = .running,
+            .timeout_s = 300,
+            .start_ms = 1000 + 1000 * @as(i64, @intCast(i)),
+        };
+        item.*.?.preview("echo 界");
+    }
+    return tasks;
+}
+
+test "task dock clocks use slot origins only while working; static states never tick" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const w = try testWindow(a, 108, 8);
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
+    ui.tasks[1].?.state = .cancel_requested;
+    ui.tasks[2].?.state = .staged;
+    ui.tasks[2].?.start_ms = null;
+    ui.tasks[3].?.state = .ready;
+    const dock = Dock.layout(4, ui.tasks, 0);
+    const full = Dock.layout(5, ui.tasks, 0);
+    try t.expect(dock.rows == 3 and full.rows == 4);
+    try ui.update(.{ .status = .{ .working = .{} } });
+    ui.began = 9000;
+    ui.palette().canvas(w);
+    try ui.taskRows(a, w, full, 10000);
+    const first = try rowText(a, w, 1);
+    try t.expect(mem.find(u8, first, "running 9s/300s  bg-12-3-1  echo 界") != null);
+    try t.expect(mem.find(u8, try rowText(a, w, 2), "cancel requested 8s/300s") != null);
+    const staged = try rowText(a, w, 3);
+    const ready = try rowText(a, w, 4);
+    try t.expect(mem.find(u8, staged, "staged timeout 300s") != null and mem.find(u8, ready, "ready timeout 300s") != null);
+    try ui.taskRows(a, w, full, 10000 + frame_ms);
+    try t.expect(!mem.eql(u8, first, try rowText(a, w, 1)));
+    for ([_]m.ProgramStatus{ .{ .done = .{} }, .idle, .{ .blocked = .{ .kind = .auth } }, .{ .@"error" = .{} } }) |status| {
+        try ui.update(.{ .status = status });
+        ui.palette().canvas(w);
+        try ui.taskRows(a, w, full, 11000);
+        const waiting = try rowText(a, w, 1);
+        const cancelling = try rowText(a, w, 2);
+        try t.expect(mem.find(u8, waiting, "waiting timeout 300s") != null);
+        try t.expect(mem.find(u8, cancelling, "cancel requested timeout 300s") != null);
+        ui.palette().canvas(w);
+        try ui.taskRows(a, w, full, 97123);
+        for ([_][]const u8{ waiting, cancelling, staged, ready }, 1..) |text, y| try t.expectEqualStrings(text, try rowText(a, w, @intCast(y)));
+    }
+    try ui.update(.{ .status = .{ .working = .{} } });
+    ui.tasks[1].?.cancel_staged = true;
+    ui.tasks[2].? = .{ .id = ui.tasks[2].?.id, .state = .unknown, .timeout_s = 300 };
+    ui.palette().canvas(w);
+    try ui.taskRows(a, w, full, 71000);
+    try t.expect(mem.find(u8, try rowText(a, w, 1), "running 1m10s/300s") != null);
+    try t.expect(mem.find(u8, try rowText(a, w, 2), "cancel staged 1m09s/300s") != null);
+    try t.expectEqualStrings("▲ unknown timeout 300s  bg-12-3-3", try rowText(a, w, 3));
+    try t.expectEqualStrings(ready, try rowText(a, w, 4));
+    try t.expect(ui.pending.items.len == 0);
+}
+
+test "task dock deduplicates visible counts and restores the status fallback without hiding steering or unknown effects" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks(), .bg_count = 4, .queued = 2 };
+    const w = try testWindow(a, 108, 26);
+    ui.steering = queuedInputs();
+    ui.steering.len = 2;
+    try ui.render(a, w, &.{});
+    const status = try rowText(a, w, 21);
+    try t.expect(mem.find(u8, status, " · bg 4") == null);
+    try t.expect(mem.find(u8, status, "steer 2") == null);
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 20), "› queued #2"));
+    for (0..4) |i| try t.expect(mem.find(u8, try rowText(a, w, @intCast(15 + i)), try ui.tasks[i].?.id.text(a)) != null);
+    const short = w.child(.{ .height = 6 });
+    try ui.render(a, short, &.{});
+    try t.expect(mem.find(u8, try rowText(a, short, 1), "steer 2 · bg 4") != null);
+    ui.tasks[0].?.state = .unknown;
+    try ui.render(a, short, &.{});
+    try t.expect(mem.startsWith(u8, try rowText(a, short, 1), "▲ effects unknown (0 + bg 1) · /ack-effects"));
+    try ui.render(a, w, &.{});
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 21), "▲ effects unknown (0 + bg 1) · /ack-effects"));
+    const narrow = theme.strip(short, 0, 24);
+    try ui.render(a, narrow, &.{});
+    try t.expect(mem.startsWith(u8, try rowText(a, narrow, 1), "▲ unknown /ack-effects"));
+    try t.expect(ui.blocks.items.len == 0 and !ui.unread);
+}
+
+test "task dock collapses above the composer without covering a single transcript row on tiny screens" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
+    var editor: Editor = .{};
+    try editor.set(a, "X");
+    try ui.update(.{ .text = "Z" });
+    const screen = try testWindow(a, 32, 9);
+    for (1..33) |width| {
+        const cols: u16 = @intCast(width);
+        const strip = theme.strip(screen, 0, cols);
+        for (1..10) |height| {
+            const rows: u16 = @intCast(height);
+            const w = strip.child(.{ .height = rows });
+            try ui.render(a, w, &editor);
+            const x: u16 = if (cols > 2) 2 else 0;
+            const y = if (rows < 4) @min(1, rows - 1) else rows - 3;
+            try t.expectEqualStrings("X", w.readCell(x, y).?.char.grapheme);
+            try t.expect(w.screen.cursor_vis and w.screen.cursor.row == y and w.screen.cursor.col == @min(x + 1, cols - 1));
+            if (rows >= 2) try t.expectEqualStrings("●", w.readCell(0, rows -| 5).?.char.grapheme);
+            if (rows >= 3) try t.expectEqualStrings("◆", w.readCell(0, rows - 1).?.char.grapheme);
+            if (rows >= 4) try expectRule(w, rows - 2);
+            if (rows >= 5) try expectRule(w, y - 1);
+            if (rows >= 6) {
+                try t.expectEqualStrings("Z", w.readCell(0, 0).?.char.grapheme);
+                try t.expect(ui.selection.port.y == 0 and ui.selection.port.height == 1);
+            }
+            if (rows >= 7 and cols >= 4) try t.expect(mem.startsWith(u8, try rowText(a, w, rows - 6), try a.print("+{d} ", .{10 - rows})));
+        }
+    }
+    try editor.set(a, "1\n2\n3\n4");
+    try ui.render(a, screen, &editor);
+    try t.expect(screen.screen.cursor.row == 6 and ui.selection.port.height == 1);
+    try t.expect(mem.startsWith(u8, try rowText(a, screen, 1), "+3 "));
+}
+
+test "task dock 0 to 4 to 0 preserves a byte anchor across scrollbar changes and stays outside selection" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const w = try testWindow(a, 108, 26);
+    try ui.update(.{ .text = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no\np\nq\nr" });
+    ui.home();
+    try ui.render(a, w.child(.{ .height = 12 }), &.{});
+    ui.scroll(1);
+    try ui.render(a, w.child(.{ .height = 12 }), &.{});
+    const anchor = ui.anchor.?;
+    try t.expect(anchor.byte != null);
+    try ui.render(a, w, &.{});
+    try t.expect(ui.selection.port.height == 19 and ui.selection.port.cols() == 108);
+    const first = try rowText(a, w, 1);
+    const point: Selection.Point = .{ .row = 2, .col = 0 };
+    ui.selection.range = .{ .anchor = point, .focus = point };
+    ui.tasks = fourTasks();
+    try ui.render(a, w, &.{});
+    try t.expect(ui.selection.range == null and ui.selection.port.height == 15 and ui.selection.port.cols() == 107);
+    try t.expectEqualStrings("Selection cancelled: layout changed", ui.feedback.items);
+    try t.expectEqualDeep(anchor, ui.anchor.?);
+    try t.expectEqualStrings(first, try rowText(a, w, 1));
+    try expectBlank(w, 0);
+    try expectBlank(w, 16);
+    try t.expect(ui.page_size == 14 and !ui.unread);
+    for (17..21) |y| {
+        _ = try ui.mouse(.{ .row = @intCast(y), .col = 0, .kind = .press, .button = .left });
+        try t.expect(ui.selection.press == null and ui.selection.grab == null);
+        _ = try ui.mouse(.{ .row = @intCast(y), .col = 5, .kind = .release, .button = .left });
+    }
+    try ui.update(.{ .status = .{ .working = .{} } });
+    ui.selection.range = .{ .anchor = point, .focus = point };
+    for (&ui.tasks) |*item| item.*.?.start_ms = ui.now();
+    try ui.render(a, w, &.{});
+    for (&ui.tasks) |*item| item.*.?.start_ms.? -= 65000;
+    try ui.render(a, w, &.{});
+    try t.expectEqualStrings("b", (try ui.selection.range.?.extract(a, &ui)).items);
+    ui.tasks = @splat(null);
+    try ui.render(a, w, &.{});
+    try t.expect(ui.selection.range == null and ui.selection.port.height == 19 and ui.selection.port.cols() == 108);
+    try t.expectEqualDeep(anchor, ui.anchor.?);
+    try t.expectEqualStrings(first, try rowText(a, w, 1));
+    try expectBlank(w, 20);
+    try t.expect(!ui.unread and ui.blocks.items.len == 1 and ui.pending.items.len == 0);
+    ui.tasks = fourTasks();
+    ui.steering = queuedInputs();
+    ui.queued = ui.steering.len;
+    ui.selection.range = .{ .anchor = point, .focus = point };
+    try ui.render(a, w, &.{});
+    try t.expect(ui.selection.range == null and ui.selection.port.height == 12);
+    try t.expectEqualDeep(anchor, ui.anchor.?);
+    try t.expectEqualStrings(first, try rowText(a, w, 1));
+    ui.selection.range = .{ .anchor = point, .focus = point };
+    ui.steering.held = true;
+    try ui.render(a, w, &.{});
+    try t.expectEqualStrings("b", (try ui.selection.range.?.extract(a, &ui)).items);
+    try t.expect(!ui.unread and ui.blocks.items.len == 1 and ui.pending.items.len == 0);
+}
+
+fn queuedInputs() rt.SteeringView {
+    var q: rt.SteeringView = .{ .len = 16 };
+    for (&q.items, 1..) |*item, id| {
+        item.id = id;
+        const sample = "https://example.invalid/queued";
+        @memcpy(item.preview[0..sample.len], sample);
+    }
+    return q;
+}
+
+test "joint dock shows the editable tail only once and folds its two sections independently" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks(), .steering = queuedInputs(), .queued = 16 };
+    const w = try testWindow(a, 108, 26);
+    try ui.render(a, w, &.{});
+    try t.expect(ui.selection.port.y == 1 and ui.selection.port.height == 12);
+    for (0..4) |i| try t.expect(mem.find(u8, try rowText(a, w, @intCast(14 + i)), try ui.tasks[i].?.id.text(a)) != null);
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 18), "│ queued +13 #14"));
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 19), "│ queued #15"));
+    const tail = try rowText(a, w, 20);
+    try t.expect(mem.startsWith(u8, tail, "› queued #16  https://") and mem.endsWith(u8, tail, "Alt+↑ edit"));
+    const status = try rowText(a, w, 21);
+    try t.expect(mem.find(u8, status, "steer 16") == null and mem.find(u8, status, " · bg 4") == null);
+    for (18..21) |y| {
+        for (0..108) |x| try t.expect(w.readCell(@intCast(x), @intCast(y)).?.link.uri.len == 0);
+        _ = try ui.mouse(.{ .row = @intCast(y), .col = 24, .kind = .press, .button = .left });
+        _ = try ui.mouse(.{ .row = @intCast(y), .col = 30, .kind = .release, .button = .left });
+        try t.expect(ui.selection.press == null and ui.selection.range == null);
+    }
+    ui.steering.held = true;
+    try ui.render(a, w.child(.{ .height = 7 }), &.{});
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 1), "› paused +15 #16"));
+    const only_tail = try rowText(a, w, 2);
+    try t.expect(mem.find(u8, only_tail, "steer 16") == null and mem.find(u8, only_tail, " · bg 4") != null);
+    const short = w.child(.{ .height = 6 });
+    try ui.render(a, short, &.{});
+    try t.expect(mem.find(u8, try rowText(a, w, 1), "steer 16 paused · bg 4") != null);
+    for (&ui.tasks) |*entry| entry.*.?.state = .unknown;
+    try ui.render(a, short, &.{});
+    const warn = try rowText(a, w, 1);
+    try t.expect(mem.find(u8, warn, "effects unknown (0 + bg 4) · /ack-effects") != null and mem.count(u8, warn, "bg 4") == 1);
+    ui.tasks[1].?.state = .running;
+    try ui.render(a, short, &.{});
+    const mixed = try rowText(a, w, 1);
+    try t.expect(mem.find(u8, mixed, "+ bg 3)") != null and mem.find(u8, mixed, " · bg 1") != null);
+    try t.expect(ui.blocks.items.len == 0 and !ui.unread and ui.pending.items.len == 0);
+}
+
+test "joint dock 1 to 9 rows by 1 to 32 columns preserves cursor and last transcript row with multiline editors" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var frame = std.heap.ArenaAllocator.init(t.allocator);
+    defer frame.deinit();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks(), .steering = queuedInputs(), .queued = 16 };
+    const screen = try testWindow(a, 108, 26);
+    try ui.update(.{ .text = "Z" });
+    var editor: Editor = .{};
+    for ([_][]const u8{ "X", "a\nX", "a\nb\nX", "a\nb\nc\nX" }, 1..) |text, n| {
+        try editor.set(a, text);
+        try ui.render(a, screen, &editor);
+        try t.expectEqual(13 - n, ui.selection.port.height);
+        try t.expect(mem.startsWith(u8, try rowText(a, screen, @intCast(21 - n)), "› queued #16"));
+        for (1..33) |width| for (1..10) |height| {
+            _ = frame.reset(.retain_capacity);
+            const cols: u16 = @intCast(width);
+            const rows: u16 = @intCast(height);
+            const w = theme.strip(screen, 0, cols).child(.{ .height = rows });
+            try ui.render(frame.allocator(), w, &editor);
+            const x: u16 = if (cols > 2) 2 else 0;
+            const y = if (rows < 4) @min(1, rows - 1) else rows - 3;
+            try t.expect(w.screen.cursor_vis and w.screen.cursor.row == y and w.screen.cursor.col == @min(x + 1, cols - 1));
+            try t.expectEqualStrings("X", w.readCell(x, y).?.char.grapheme);
+            const status_y: u16 = rows -| 4 -| @as(u16, @intCast(@min(n, @max(1, rows / 3))));
+            if (rows >= 2) try t.expectEqualStrings("●", w.readCell(0, status_y).?.char.grapheme);
+            if (rows >= 3) try t.expectEqualStrings("◆", w.readCell(0, rows - 1).?.char.grapheme);
+            if (rows >= 4) try expectRule(w, rows - 2);
+            if (status_y != 0) {
+                try t.expect(ui.selection.port.y == 0 and ui.selection.port.height == 1);
+                try t.expectEqualStrings("Z", w.readCell(0, 0).?.char.grapheme);
+            }
+            if (status_y > 1 and cols > 1) try t.expectEqualStrings("›", w.readCell(0, status_y - 1).?.char.grapheme);
+        };
+    }
+}
+
+test "short unknown warning takes priority over scroll arrows at 22 and 23 columns" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const screen = try testWindow(a, 24, 1);
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .hidden_rows = 8 };
+    for ([_]bool{ false, true }) |bg| {
+        ui.unknown_effects = @intFromBool(!bg);
+        for ([_]u16{ 22, 23, 24 }) |cols| {
+            const w = theme.strip(screen, 0, cols);
+            ui.palette().canvas(w);
+            try ui.statusLine(a, w, 0, 0, .{ .count = @intFromBool(bg), .unknown = @intFromBool(bg) });
+            const text = try rowText(a, w, 0);
+            try t.expect(mem.startsWith(u8, text, "▲ unknown /ack-effects"));
+            if (cols == 24) try t.expect(mem.endsWith(u8, text, "↑"));
+        }
+    }
 }

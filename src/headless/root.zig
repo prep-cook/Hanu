@@ -566,3 +566,98 @@ test "plain soft share and JSON budget use the same measurement, never journal u
     try t.expectEqualDeep(b, row.value.budget);
     try t.expectEqual(1, std.mem.count(u8, out.written()[offset..], "\"soft_budget\""));
 }
+
+test "JSON events retain the exact restore and ack sequence without a task projection" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    const opts: rt.Options = .{
+        .interactive = true,
+        .identity = .{ .role = .advisor },
+        .model = "local",
+        .session_id = "s",
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+    };
+    {
+        var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+        defer r.deinit();
+        try rt.testWatches(&r, &.{"never expose this command"});
+        r.slots[0].awaitWorker();
+        r.slots[0].result = null;
+        try t.expectError(error.EffectsUnknown, r.drainBackground());
+    }
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    try run(t.allocator, t.io, tmp.dir, &env, "/", opts, true, "/ack-effects", true, &out.writer);
+    const bytes = out.written();
+    try t.expect(std.mem.findScalar(u8, bytes, 27) == null and std.mem.find(u8, bytes, "never expose") == null);
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    const header = try std.json.parseFromSlice(std.json.Value, t.allocator, lines.next().?, .{});
+    defer header.deinit();
+    try t.expectEqual(12, header.value.object.count());
+    try t.expectEqual(1, header.value.object.get("unknown_bg").?.array.items.len);
+    for ([_][]const u8{ "cwd", "status", "effects_resolved", "status" }) |key| {
+        const row = try std.json.parseFromSlice(std.json.Value, t.allocator, lines.next().?, .{});
+        defer row.deinit();
+        try t.expect(row.value.object.count() == 1 and row.value.object.contains(key));
+    }
+    try t.expect(lines.next() == null);
+}
+
+test "headless JSON normal turn and steer cancel keep event order and never emit the unsent sentinel" {
+    const t = std.testing;
+    const Peer = struct {
+        fn reply(listener: *Io.net.Server) !void {
+            const stream = try listener.accept(t.io);
+            defer stream.close(t.io);
+            var in: [8192]u8 = undefined;
+            var buffer: [1024]u8 = undefined;
+            var reader = stream.reader(t.io, &in);
+            var writer = stream.writer(t.io, &buffer);
+            var server = std.http.Server.init(&reader.interface, &writer.interface);
+            var request = try server.receiveHead();
+            const body = try request.readerExpectNone(&.{}).allocRemaining(t.allocator, .limited(64 * 1024));
+            defer t.allocator.free(body);
+            try request.respond("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n", .{
+                .keep_alive = false,
+                .extra_headers = &.{.{ .name = "Content-Type", .value = "text/event-stream" }},
+            });
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var view: View = .{ .a = t.allocator, .out = &out.writer, .tty = null, .host = "local", .json = true };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const url = try t.allocator.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
+    defer t.allocator.free(url);
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .model = "m",
+        .session_id = "s",
+        .link = .{ .url = url, .key = "fixture", .mode = .sse },
+    }, false, .{ .ptr = &view, .receive = View.emit });
+    defer r.deinit();
+    var peer = try t.io.concurrent(Peer.reply, .{&listener});
+    defer peer.cancel(t.io) catch {};
+    try r.run(.human, "sent");
+    try peer.await(t.io);
+    try r.post(try parse("UNSENT-SENTINEL"));
+    try r.post(try parse("/cancel"));
+    try r.drainCommands();
+    try t.expect(r.steered == 0 and !r.held);
+    const bytes = out.written();
+    try t.expect(std.mem.find(u8, bytes, "UNSENT-SENTINEL") == null and std.mem.findScalar(u8, bytes, 27) == null);
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    for ([_][]const u8{ "status", "steering_count", "user", "connecting", "link_state", "budget", "status", "steering_count", "cwd", "budget", "steering_count", "reconciled", "status" }, 0..) |key, i| {
+        const row = try std.json.parseFromSlice(std.json.Value, t.allocator, lines.next().?, .{});
+        defer row.deinit();
+        try t.expect(row.value.object.count() == 1 and row.value.object.contains(key));
+        if (std.mem.eql(u8, key, "steering_count")) try t.expectEqual(@as(i64, @intFromBool(i == 7)), row.value.object.get(key).?.integer);
+    }
+    try t.expect(lines.next() == null);
+}

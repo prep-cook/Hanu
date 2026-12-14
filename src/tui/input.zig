@@ -52,6 +52,7 @@ pub const Event = union(enum) {
     key: struct { k: v.Key, pasted: bool },
     mouse: Mouse,
     keyboard,
+    paste_start,
     graphics,
     query,
 };
@@ -76,6 +77,7 @@ pub const Decoder = struct {
     /// coordinates and unrecognized terminal replies never enter the text editor.
     fn seq(s: *Decoder, h: anytype, b: []const u8) !void {
         if (mem.eql(u8, b, "\x1b[200~")) {
+            try h.event(.paste_start);
             s.pasting = true;
             s.cr = false;
             return;
@@ -271,6 +273,7 @@ pub const Decoder = struct {
 pub const Action = enum {
     none,
     submit,
+    recall,
     cancel,
     exit,
     hint,
@@ -285,7 +288,7 @@ pub const Action = enum {
 };
 
 pub const Editor = struct {
-    const limit = 64 * 1024;
+    pub const limit = 64 * 1024;
 
     bytes: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
@@ -442,6 +445,7 @@ pub const Editor = struct {
     }
 
     pub fn press(e: *Editor, a: A, k: v.Key, pasted: bool, busy: bool, now: i64) !Action {
+        if (!pasted and k.matchExact(v.Key.up, .{ .alt = true })) return .recall;
         if (!pasted and (k.codepoint == v.Key.up or k.codepoint == v.Key.down)) {
             e.armed = null;
             try e.vertical(a, k.codepoint == v.Key.up);
@@ -456,7 +460,6 @@ pub const Editor = struct {
         }
         if (!pasted and k.matches('c', .{ .ctrl = true })) {
             if (busy) {
-                e.detach(a);
                 e.armed = null;
                 return .cancel;
             }
@@ -550,7 +553,7 @@ const Capture = struct {
                 if (mouse.kind == .wheel_up or mouse.kind == .wheel_down) s.pages += 1;
             },
             .query => s.queries += 1,
-            .keyboard => {},
+            .keyboard, .paste_start => {},
             .graphics => s.graphics += 1,
         }
     }
@@ -816,4 +819,22 @@ test "terminal line edits and fragmented word keys never split graphemes" {
     try h.e.remember(h.a, "ignored");
     for ("\x1bq\x1b界\x1b(B\x1b[999~\x1b[999A\x1b[?25h\x1b]2;ignored\x07\x1c") |b| try dec.feed(&h, &.{b});
     try t.expectEqualStrings(left, h.e.bytes.items);
+}
+
+test "busy Ctrl-C and Esc preserve the stashed history draft and cursor" {
+    const t = std.testing;
+    for ([_]v.Key{ .{ .codepoint = 'c', .mods = .{ .ctrl = true } }, .{ .codepoint = v.Key.escape } }) |key| {
+        var e: Editor = .{};
+        defer e.deinit(t.allocator);
+        try e.remember(t.allocator, "history");
+        try e.set(t.allocator, "界draft");
+        e.cursor = "界".len;
+        _ = try e.press(t.allocator, .{ .codepoint = v.Key.up }, false, true, 0);
+        try t.expectEqualStrings("history", e.bytes.items);
+        try t.expectEqual(Action.cancel, try e.press(t.allocator, key, false, true, 1));
+        _ = try e.press(t.allocator, .{ .codepoint = v.Key.down }, false, false, 2);
+        try t.expectEqualStrings("界draft", e.bytes.items);
+        try t.expectEqual("界".len, e.cursor);
+        try t.expect(e.draft == null);
+    }
 }
