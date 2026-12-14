@@ -604,6 +604,52 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     // Keyboard, resize and phase changes wake poll without waiting for this timeout.
     return if (s.view.status == .working) View.frame_ms else -1;
 }
+const Ready = struct { count: usize, tty: bool, wake_events: i16 };
+fn waitReady(io: Io, tty_fd: posix.fd_t, wake_fd: posix.fd_t, timeout_ms: i32) !Ready {
+    if (!builtin.os.tag.isDarwin()) {
+        var fds = [_]posix.pollfd{ .{ .fd = tty_fd, .events = posix.POLL.IN }, .{ .fd = wake_fd, .events = posix.POLL.IN } };
+        const n = try posix.poll(&fds, timeout_ms);
+        return .{ .count = n, .tty = fds[0].revents != 0, .wake_events = fds[1].revents };
+    }
+    // On macOS/XNU, poll(2) on /dev/tty always returns POLLNVAL; select(2) supports /dev/tty.
+    const DarwinSelect = struct {
+        const FdSet = extern struct { bits: [32]u32 = @splat(0) };
+        extern "c" fn select(nfds: c_int, readfds: ?*FdSet, writefds: ?*FdSet, errorfds: ?*FdSet, timeout: ?*std.c.timeval) c_int;
+        fn set(s: *FdSet, fd: posix.fd_t) !void {
+            if (fd < 0 or fd >= 1024) return error.SystemResources;
+            const u: usize = @intCast(fd);
+            s.bits[u >> 5] |= @as(u32, 1) << @as(u5, @intCast(u & 31));
+        }
+        fn isSet(s: *const FdSet, fd: posix.fd_t) bool {
+            if (fd < 0 or fd >= 1024) return false;
+            const u: usize = @intCast(fd);
+            return (s.bits[u >> 5] & (@as(u32, 1) << @as(u5, @intCast(u & 31)))) != 0;
+        }
+    };
+    const deadline: ?i64 = if (timeout_ms > 0) Io.Clock.awake.now(io).toMilliseconds() + timeout_ms else null;
+    const nfds: c_int = @max(tty_fd, wake_fd) + 1;
+    while (true) {
+        var rfds: DarwinSelect.FdSet = .{};
+        try DarwinSelect.set(&rfds, tty_fd);
+        try DarwinSelect.set(&rfds, wake_fd);
+        var tv: std.c.timeval = undefined;
+        const tv_ptr: ?*std.c.timeval = if (timeout_ms < 0) null else blk: {
+            const rem: i64 = if (deadline) |dl| @max(@as(i64, 0), dl - Io.Clock.awake.now(io).toMilliseconds()) else 0;
+            tv = .{ .sec = @intCast(@divTrunc(rem, 1000)), .usec = @intCast(@rem(rem, 1000) * 1000) };
+            break :blk &tv;
+        };
+        const rc = DarwinSelect.select(nfds, &rfds, null, null, tv_ptr);
+        switch (posix.errno(rc)) {
+            .SUCCESS => return .{
+                .count = @intCast(rc),
+                .tty = DarwinSelect.isSet(&rfds, tty_fd),
+                .wake_events = if (DarwinSelect.isSet(&rfds, wake_fd)) posix.POLL.IN else 0,
+            },
+            .INTR => continue,
+            else => |err| return posix.unexpectedErrno(err),
+        }
+    }
+}
 fn loop(s: *App, initial: ?[]const u8) !void {
     var frame = std.heap.ArenaAllocator.init(s.a);
     defer frame.deinit();
@@ -627,24 +673,23 @@ fn loop(s: *App, initial: ?[]const u8) !void {
             const left: i32 = @intCast(std.math.clamp(s.esc_at - Io.Clock.awake.now(s.io).toMilliseconds(), 0, 1000));
             timeout = if (timeout < 0) left else @min(left, timeout);
         }
-        var fds = [_]posix.pollfd{ .{ .fd = s.tty.fd.handle, .events = posix.POLL.IN }, .{ .fd = s.wake_fds[0], .events = posix.POLL.IN } };
-        var n = try posix.poll(&fds, timeout);
-        if (n == 0) s.repaint = true;
-        if (n == 0 and s.decoder.len != 0 and !s.decoder.pasting and Io.Clock.awake.now(s.io).toMilliseconds() >= s.esc_at) try s.decoder.expire(s);
-        while (n > 0 and !s.quitting) {
-            if (fds[1].revents != 0) {
-                try s.drainWake(fds[1].revents);
+        var ready = try waitReady(s.io, s.tty.fd.handle, s.wake_fds[0], timeout);
+        if (ready.count == 0) s.repaint = true;
+        if (ready.count == 0 and s.decoder.len != 0 and !s.decoder.pasting and Io.Clock.awake.now(s.io).toMilliseconds() >= s.esc_at) try s.decoder.expire(s);
+        while (ready.count > 0 and !s.quitting) {
+            if (ready.wake_events != 0) {
+                try s.drainWake(ready.wake_events);
                 _ = try s.joinFinished();
                 s.repaint = true;
             }
-            if (fds[0].revents != 0) {
+            if (ready.tty) {
                 var buf: [8192]u8 = undefined;
                 const got = try s.tty.read(&buf);
                 if (got == 0) return;
                 try s.decoder.feed(s, buf[0..got]);
                 s.esc_at = Io.Clock.awake.now(s.io).toMilliseconds() + @as(i64, if (s.decoder.len == 1 and s.decoder.buf[0] == 27) 25 else 500);
             }
-            n = try posix.poll(&fds, 0);
+            ready = try waitReady(s.io, s.tty.fd.handle, s.wake_fds[0], 0);
         }
     }
 }

@@ -55,12 +55,12 @@ fn captureFile(io: Io, dir: Io.Dir) !Io.File {
     try dir.deleteFile(io, &name);
     return f;
 }
-fn signalGroup(pid: posix.pid_t, sig: posix.SIG, post_exit: bool) !void {
+fn signalGroup(pid: posix.pid_t, sig: posix.SIG, leader_exited: bool) !void {
     std.debug.assert(pid > 1);
     posix.kill(-pid, sig) catch |err| switch (err) {
         error.ProcessNotFound => {},
-        // Darwin may report EPERM when only the unreaped anchor remains.
-        error.PermissionDenied => if (!post_exit or builtin.os.tag != .macos) return err,
+        // Darwin may report EPERM when only the unreaped anchor remains (foreground or background).
+        error.PermissionDenied => if (builtin.os.tag != .macos or !(leader_exited or (exited(pid) catch false))) return err,
         else => return err,
     };
 }
@@ -124,7 +124,7 @@ fn supervise(io: Io, child: *const std.process.Child, deadline: i64, sink: *Sink
                 state.cancelled = cancel;
                 state.timed_out = !cancel;
             }
-            try signalGroup(pid, .TERM, post_exit);
+            try signalGroup(pid, .TERM, exit_at != null);
             term_at = ms;
         }
         // Hold the unreaped anchor through escalation; keep the full grace
@@ -132,7 +132,7 @@ fn supervise(io: Io, child: *const std.process.Child, deadline: i64, sink: *Sink
         if (term_at) |at| {
             const grace_ms: i64 = if (state.cancelled or state.timed_out) 2000 else 50;
             if (kill_at == null and ms - at >= grace_ms) {
-                try signalGroup(pid, .KILL, post_exit);
+                try signalGroup(pid, .KILL, exit_at != null);
                 kill_at = ms;
             }
         }
