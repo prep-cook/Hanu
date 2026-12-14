@@ -20,17 +20,17 @@ test "load merges retry field-by-field; CLI > env > project > user" {
     try t.expect(mem.startsWith(u8, d.session_root.?, try g.print("{s}/.local/share/hanu/sessions/", .{home})));
     try tmp.dir.createDirPath(t.io, ".config/hanu");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data =
-        \\{"base_url":"http://user/v1","retry":{"max_attempts":2,"backoff_factor":3,"jitter":false}}
+        \\{"base_url":"https://user/proxy/v1/","retry":{"max_attempts":2,"backoff_factor":3,"jitter":false}}
     });
     const u = try config.resolve(g, t.io, tmp.dir, &env, &.{}, .run);
     try t.expectEqual(@as(u8, 2), u.settings.retry.max_attempts);
     try tmp.dir.createDirPath(t.io, ".hanu");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
-        \\{"base_url":"https://project/proxy/v1/","retry":{"max_attempts":3,"enabled":false}}
+        \\{"retry":{"max_attempts":3,"enabled":false}}
     });
     const p = try config.resolve(g, t.io, tmp.dir, &env, &.{}, .run);
     try t.expectEqual(@as(u8, 3), p.settings.retry.max_attempts);
-    try t.expectEqualStrings("wss://project/proxy/v1/responses", p.urls.ws);
+    try t.expectEqualStrings("wss://user/proxy/v1/responses", p.urls.ws);
     try env.put("HANU_RETRY_MAX", "4");
     try env.put("HANU_BASE_URL", "http://env/p");
     try env.put("HANU_AUTO_RETRY", "true");
@@ -221,7 +221,9 @@ test "provider options are layered, extra headers validated, skill paths usable 
     try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
     try tmp.dir.createDirPath(t.io, ".hanu/skills/ex");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/skills/ex/SKILL.md", .data = "---\nname: ex\ndescription: example\n---\n" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"reasoning_effort\":\"low\",\"store\":true,\"ws_soft_ttl_s\":30,\"ws_idle_ttl_s\":5,\"extra_headers\":{\"X-Test\":\"file\",\"X-Used\":\"y\"}}" });
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"extra_headers\":{\"X-Test\":\"file\",\"X-Used\":\"y\"}}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"reasoning_effort\":\"low\",\"store\":true,\"ws_soft_ttl_s\":30,\"ws_idle_ttl_s\":5}" });
     try env.put("HANU_WS_IDLE_TTL_S", "10");
     try env.put("HANU_EXTRA_HEADERS", "{\"x-test\":\"env\"}");
     const s = (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--no-store", "--reasoning-effort", "high", "--ws-soft-ttl-s", "45" }, .run)).settings;
@@ -243,6 +245,50 @@ test "provider options are layered, extra headers validated, skill paths usable 
     const lines = try idx.forPrompt(a);
     try t.expectEqual(@as(usize, 1), lines.len);
     try t.expect(mem.find(u8, lines[0], try tmp.dir.realPathFileAlloc(t.io, ".hanu/skills/ex/SKILL.md", a)) != null);
+}
+
+test "only user config routes credentials; project values fail even when overridden, project null is absent" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    const user = ".config/hanu/config.json";
+    const project = ".hanu/config.json";
+    inline for ([_]struct { key: []const u8, json: []const u8, want: []const u8, env: []const u8, flag: []const []const u8 }{
+        .{ .key = "base_url", .json = "\"https://gw/v1\"", .want = "https://gw/v1", .env = "HANU_BASE_URL", .flag = &.{ "--base-url", "https://cli/v1" } },
+        .{ .key = "api_key_env", .json = "\"GW_KEY\"", .want = "GW_KEY", .env = "HANU_API_KEY_ENV", .flag = &.{ "--api-key-env", "CLI_KEY" } },
+        .{ .key = "extra_headers", .json = "{\"X-Route\":\"1\"}", .want = "1", .env = "HANU_EXTRA_HEADERS", .flag = &.{ "--extra-headers", "{\"X-Route\":\"0\"}" } },
+        .{ .key = "aa_api_key_env", .json = "\"GW_AA\"", .want = "GW_AA", .env = "HANU_AA_API_KEY_ENV", .flag = &.{} },
+    }) |c| {
+        const set = try a.print("{{\"{s}\":{s}}}", .{ c.key, c.json });
+        // Skills never reads these keys and probe never reads aa_api_key_env, so those scopes ignore the value rather than apply it.
+        inline for (.{ .{ .run, true }, .{ .models, true }, .{ .probe, !mem.eql(u8, c.key, "aa_api_key_env") } }) |p| if (p[1]) {
+            try tmp.dir.writeFile(t.io, .{ .sub_path = user, .data = "{}" });
+            try tmp.dir.writeFile(t.io, .{ .sub_path = project, .data = set });
+            try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, p[0]));
+            try env.put(c.env, if (c.flag.len != 0) c.flag[1] else "CLI_AA");
+            try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, c.flag, p[0]));
+            _ = env.swapRemove(c.env);
+            try tmp.dir.writeFile(t.io, .{ .sub_path = project, .data = "{}" });
+            try tmp.dir.writeFile(t.io, .{ .sub_path = user, .data = set });
+            try expectRoute((try config.resolve(a, t.io, tmp.dir, &env, &.{}, p[0])).settings, c.key, c.want);
+            try tmp.dir.writeFile(t.io, .{ .sub_path = project, .data = try a.print("{{\"{s}\":null}}", .{c.key}) });
+            try expectRoute((try config.resolve(a, t.io, tmp.dir, &env, &.{}, p[0])).settings, c.key, c.want);
+        };
+    }
+}
+
+fn expectRoute(s: anytype, comptime key: []const u8, want: []const u8) !void {
+    const got = @field(s, key);
+    if (@TypeOf(got) == []const u8) return t.expectEqualStrings(want, got);
+    try t.expectEqual(1, got.len);
+    try t.expectEqualStrings("X-Route", got[0].name);
+    try t.expectEqualStrings(want, got[0].value);
 }
 
 test "context budget resolves against the final window after all four layers merge" {
