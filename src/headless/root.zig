@@ -1117,6 +1117,36 @@ test "idle, startup error and local command restore the prior SIGINT action and 
     }
 }
 
+test "Git probe is not scheduled until start has flushed" {
+    const t = std.testing;
+    const Trap = struct {
+        var scheduled = false;
+
+        fn concurrent(_: ?*anyopaque, _: usize, _: std.mem.Alignment, _: []const u8, _: std.mem.Alignment, _: *const fn (*const anyopaque, *anyopaque) void) Io.ConcurrentError!*Io.AnyFuture {
+            scheduled = true;
+            return error.ConcurrencyUnavailable;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var io = t.io;
+    var vtable = io.vtable.*;
+    vtable.concurrent = Trap.concurrent;
+    io.vtable = &vtable;
+    var buf: [8192]u8 = undefined;
+    var out = Io.Writer.failing;
+    out.buffer = &buf;
+    try t.expectError(error.WriteFailed, run(t.allocator, io, tmp.dir, &env, "/", test_effects_opts, .{
+        .version = "test",
+        .json = true,
+        .out = &out,
+        .err = &out,
+    }));
+    try t.expect(std.mem.startsWith(u8, out.buffered(), "{\"start\":") and std.mem.endsWith(u8, out.buffered(), "\n"));
+    try t.expect(!Trap.scheduled);
+}
+
 test "headless slash grammar leaves unknown text literal and refuses TUI controls" {
     try std.testing.expect((try rt.control("/retry off")).?.retry.? == false);
     try std.testing.expect((try rt.control("/cancel")).? == .cancel);
@@ -2019,6 +2049,8 @@ fn expectResult(replies: []const TestPeer.Reply, failure: ?anyerror, status: []c
     var out: Io.Writer.Allocating = .init(a);
     var peer = try t.io.concurrent(TestPeer.reply, .{ &listener, replies });
     defer peer.cancel(t.io) catch {};
+    const handoff = try tmp.dir.createDirPathOpen(t.io, "handoff", .{ .open_options = .{ .iterate = true } });
+    defer handoff.close(t.io);
     const outcome = try testRun(tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), .{
         .model = "fixture",
         .session_id = "turn-session",
@@ -2026,6 +2058,10 @@ fn expectResult(replies: []const TestPeer.Reply, failure: ?anyerror, status: []c
     }, false, "go", &out.writer);
     try t.expectEqual(@as(u8, if (failure != null) 1 else 0), outcome);
     try expectResultRows(a, out.written(), replies.len, "turn-session", status, input_tokens, output_tokens);
+    if (failure == null) {
+        var files = handoff.iterate();
+        try t.expect(try files.next(t.io) == null);
+    }
     try peer.await(t.io);
 }
 
@@ -2053,6 +2089,7 @@ fn expectResultRows(a: std.mem.Allocator, bytes: []const u8, request_count: usiz
             const fields = row.object.get("result").?.object;
             try t.expectEqual(1, fields.get("turn").?.integer);
             try t.expectEqualStrings(if (std.mem.eql(u8, status, "done")) "done" else "error", fields.get("stop_reason").?.string);
+            if (std.mem.eql(u8, status, "done")) try t.expect((fields.get("handoff") orelse .null) == .null);
             try t.expectEqual(fields.get("error").? == .string and std.mem.eql(u8, fields.get("error").?.string, "EffectsUnknown"), fields.get("effects_unknown").?.bool);
             try t.expectEqual(0, fields.get("limits_crossed").?.array.items.len);
             try t.expectEqualStrings(status, result.result.status);
