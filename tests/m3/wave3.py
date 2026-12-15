@@ -217,7 +217,7 @@ def rapid():
             for n in (1, 2):
                 replay(lab.wires[2*n][1], ['quick'], n)
             assert not meta(sd)['pending_bg']
-            results = [n['kind']['background_result'] for n in lab.cli('log', sd.name) if 'background_result' in n['kind']]
+            results = [n['kind']['background_result'] for n in lab.cli('session', 'log', sd.name) if 'background_result' in n['kind']]
             assert [r['exit_code'] for r in results] == [0, 1, 0] and max(r['duration_ms'] for r in results) <= 2000
         resume(lab, sd, 4, True)
     print('PASS live rapid exits latch before third wake, persist across resume, reset only on human publication', flush=True)
@@ -236,7 +236,7 @@ def detached_agent():
             wait(release.exists, 'worker release', 20)
             item = answer(result)
         elif i == 1:
-            item = tool('catalog', 'hanu models --offline --json')
+            item = tool('catalog', 'hanu model list --offline -f json')
         elif outputs(body) and outputs(body)[-1]['call_id'] == 'catalog':
             catalog = json.loads(outputs(body)[-1]['output'].splitlines()[0])
             worker, = catalog['models']

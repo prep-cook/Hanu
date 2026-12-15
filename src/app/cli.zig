@@ -1,24 +1,236 @@
 const std = @import("std");
 const config = @import("config");
 const runtime = @import("hanu_runtime");
+const output = @import("output.zig");
 const Role = runtime.Role;
 const version = @import("features").version;
 
 const Text = []const u8;
 const Writer = std.Io.Writer;
 const eq = std.mem.eql;
-const Verb = enum { agent, advisor, models, task, probe, skills, log };
-const Action = enum { run, models, task, probe, skills, log, help, version };
+pub const Format = output.Format;
 
-const Args = struct {
+/// Bare verbs. Everything else that manages state is an object with actions.
+const Verb = enum { agent, advisor, task, probe, help };
+pub const Object = enum { session, model, skill, config };
+pub const Command = enum {
+    session_list,
+    session_show,
+    session_log,
+    session_rm,
+    session_prune,
+    session_export,
+    model_list,
+    model_show,
+    skill_list,
+    skill_show,
+    config_show,
+    config_get,
+    config_set,
+};
+pub const Action = enum { run, task, probe, object, help, version };
+
+/// Removed spellings and the command that replaced each one.
+const removed = [_]struct { Text, Text }{
+    .{ "log", "hanu session log" },
+    .{ "models", "hanu model list" },
+    .{ "skills", "hanu skill list" },
+};
+
+pub const session_columns = [_]Text{ "id", "name", "last_activity", "role", "model", "first_message", "status", "launch_path", "head", "branch", "turns", "complete" };
+const session_show_columns = session_columns ++ [_]Text{"running"};
+pub const model_columns = [_]Text{ "id", "availability", "api", "window", "budget", "price", "efforts", "default", "owner", "family", "aa", "conflict", "ambiguous", "notes" };
+const model_defaults = [_]Text{ "id", "availability", "api", "window", "efforts", "default", "aa" };
+pub const skill_columns = [_]Text{ "name", "description", "path" };
+pub const config_columns = [_]Text{ "key", "value", "source" };
+const table_json = [_]Format{ .table, .json };
+const json_md = [_]Format{ .json, .md };
+
+pub const Spec = struct {
+    object: Object,
+    action: Text,
+    args: []const Text = &.{},
+    /// The first format is the default; empty means no -f.
+    formats: []const Format = &.{},
+    columns: []const Text = &.{},
+    /// Table columns without -c; empty means all columns.
+    defaults: []const Text = &.{},
+    older: bool = false,
+    project: bool = false,
+    /// --offline, --refresh and the gateway options.
+    catalog: bool = false,
+    brief: Text,
+    summary: Text,
+    example: Text,
+};
+
+pub fn spec(c: Command) Spec {
+    return switch (c) {
+        .session_list => .{
+            .object = .session,
+            .action = "list",
+            .formats = &table_json,
+            .columns = &session_columns,
+            .defaults = session_columns[0..6],
+            .brief = "sessions of this directory, newest activity first",
+            .summary = "List the sessions of this directory, newest activity first.",
+            .example = "hanu session list -c id -c first_message",
+        },
+        .session_show => .{
+            .object = .session,
+            .action = "show",
+            .args = &.{"SESSION"},
+            .formats = &table_json,
+            .columns = &session_show_columns,
+            .brief = "one session's details",
+            .summary = "Show one session: name, role, model, launch path, head, turns, and\nwhether a running Hanu holds it.",
+            .example = "hanu session show SESSION -f json",
+        },
+        .session_log => .{
+            .object = .session,
+            .action = "log",
+            .args = &.{"SESSION"},
+            .brief = "published history as JSONL (no credentials)",
+            .summary = "Print a session's published history as JSONL. Reads no model or retry\nsettings and no credentials.",
+            .example = "hanu session log SESSION",
+        },
+        .session_rm => .{
+            .object = .session,
+            .action = "rm",
+            .args = &.{"SESSION"},
+            .brief = "delete a session that is not running",
+            .summary = "Delete a session directory. A running session is never deleted.",
+            .example = "hanu session rm SESSION",
+        },
+        .session_prune => .{
+            .object = .session,
+            .action = "prune",
+            .older = true,
+            .brief = "delete sessions idle for DURATION",
+            .summary = "Delete the sessions of this directory with no activity for DURATION.\nRunning sessions are skipped.",
+            .example = "hanu session prune --older 30d",
+        },
+        .session_export => .{
+            .object = .session,
+            .action = "export",
+            .args = &.{"SESSION"},
+            .formats = &json_md,
+            .brief = "commands, exit codes, usage and last answer",
+            .summary = "Export a session without a model call: status, launch path, head, the\ncommands run with exit codes, usage and the last answer. A journal line\nthat fails verification is marked incomplete, never skipped.",
+            .example = "hanu session export SESSION -f md",
+        },
+        .model_list => .{
+            .object = .model,
+            .action = "list",
+            .formats = &table_json,
+            .columns = &model_columns,
+            .defaults = &model_defaults,
+            .catalog = true,
+            .brief = "gateway models with local metadata",
+            .summary = "List gateway models with local metadata from ~/.config/hanu/models.json\nand .hanu/models.json. AA metrics are estimates, not capability claims.\nJSON keeps the versioned envelope; -c trims each model to those columns.",
+            .example = "hanu model list --refresh -c id -c window",
+        },
+        .model_show => .{
+            .object = .model,
+            .action = "show",
+            .args = &.{"ID"},
+            .formats = &table_json,
+            .columns = &model_columns,
+            .catalog = true,
+            .brief = "one model with its AA benchmark variants",
+            .summary = "Show one model with its field sources and AA benchmark variants.",
+            .example = "hanu model show gpt-5.4 -f json",
+        },
+        .skill_list => .{
+            .object = .skill,
+            .action = "list",
+            .formats = &table_json,
+            .columns = &skill_columns,
+            .defaults = skill_columns[0..2],
+            .brief = "the local skill index",
+            .summary = "List the bounded, sorted local skill index (at most 64 entries) without\na model request.",
+            .example = "hanu skill list -c name",
+        },
+        .skill_show => .{
+            .object = .skill,
+            .action = "show",
+            .args = &.{"NAME"},
+            .formats = &table_json,
+            .columns = &skill_columns,
+            .brief = "one skill and its SKILL.md path",
+            .summary = "Show one indexed skill and the path of its SKILL.md.",
+            .example = "hanu skill show NAME",
+        },
+        .config_show => .{
+            .object = .config,
+            .action = "show",
+            .formats = &table_json,
+            .columns = &config_columns,
+            .brief = "every value and the layer that set it",
+            .summary = "Show the value a chat run would use for every key and the layer that\nset it: default, models.json, user, project or env. Header values stay\nhidden.",
+            .example = "hanu config show -c key -c source",
+        },
+        .config_get => .{
+            .object = .config,
+            .action = "get",
+            .args = &.{"KEY"},
+            .brief = "print one value",
+            .summary = "Print the value a chat run would use for KEY.",
+            .example = "hanu config get model",
+        },
+        .config_set => .{
+            .object = .config,
+            .action = "set",
+            .args = &.{ "KEY", "VALUE" },
+            .project = true,
+            .brief = "write a value to the user or project config",
+            .summary = "Write KEY to the user config, or with --project to .hanu/config.json.\nThe project file cannot take user-only keys: base_url, api_key_env,\nextra_headers and aa_api_key_env.",
+            .example = "hanu config set theme dawn",
+        },
+    };
+}
+
+fn about(o: Object) Text {
+    return switch (o) {
+        .session => "Sessions belong to the directory Hanu started in; -C DIR picks another.",
+        .model => "Models come from the gateway, a local cache and local metadata files.",
+        .skill => "Skills come from skills_dirs (default ~/.agents/skills and .hanu/skills).",
+        .config => "Precedence: CLI > HANU_* environment > .hanu/config.json > user config >\ndefaults. The user config is ~/.config/hanu/config.json.",
+    };
+}
+
+fn commandOf(o: Object, word: Text) ?Command {
+    for (std.meta.tags(Command)) |c| {
+        const s = spec(c);
+        if (s.object == o and eq(u8, s.action, word)) return c;
+    }
+    return null;
+}
+
+pub const Topic = union(enum) { top, verb: Verb, object: Object, command: Command };
+
+pub const Args = struct {
     action: Action = .run,
-    /// The verb whose help was asked for; null is the top-level help.
-    topic: ?Verb = null,
+    command: ?Command = null,
+    /// What help was asked for.
+    topic: Topic = .top,
+    /// -C DIR: enter it before reading config, prompts or sessions.
+    cwd: ?Text = null,
     role: ?Role = null,
     session: ?Text = null,
+    /// -c: continue the newest session of the directory.
+    cont: bool = false,
+    name: ?Text = null,
+    new_id: ?Text = null,
     prompt: ?Text = null,
     json: bool = false,
     print_once: bool = false,
+    /// Positional arguments of an object action (SESSION, ID, NAME, KEY, VALUE).
+    targets: [2]Text = .{ "", "" },
+    format: ?Format = null,
+    columns: []const Text = &.{},
+    older_s: u64 = 0,
+    project: bool = false,
     query: config.models.Query = .{},
     flags: []const Text = &.{},
 };
@@ -28,9 +240,17 @@ const Option = enum {
     once,
     resume_id,
     events,
+    /// -c: --continue in a chat run, --column after an object action.
+    c_short,
+    cont,
+    column,
+    format,
+    older,
+    project,
+    name,
+    session_id,
+    cwd,
     model,
-    short_id,
-    json,
     offline,
     refresh,
     base_url,
@@ -46,8 +266,10 @@ const Option = enum {
 // Table order is also the order in which spelling suggestions are tried.
 const option_list = [_]struct { Text, Option }{
     .{ "--", .literal },                 .{ "--help", .help },             .{ "-h", .help },                .{ "--version", .version },     .{ "-V", .version },
-    .{ "-p", .once },                    .{ "--json-events", .events },    .{ "--resume", .resume_id },     .{ "-m", .short_id },           .{ "--model", .model },
-    .{ "--json", .json },                .{ "--offline", .offline },       .{ "--refresh", .refresh },      .{ "--effort", .effort },       .{ "--reasoning-effort", .effort },
+    .{ "-C", .cwd },                     .{ "--cwd", .cwd },               .{ "-p", .once },                .{ "--json-events", .events },  .{ "--resume", .resume_id },
+    .{ "-c", .c_short },                 .{ "--continue", .cont },         .{ "-n", .name },                .{ "--name", .name },           .{ "--session-id", .session_id },
+    .{ "-f", .format },                  .{ "--format", .format },         .{ "--column", .column },        .{ "--older", .older },         .{ "--project", .project },
+    .{ "--model", .model },              .{ "--offline", .offline },       .{ "--refresh", .refresh },      .{ "--effort", .effort },       .{ "--reasoning-effort", .effort },
     .{ "--base-url", .base_url },        .{ "--extra-headers", .headers }, .{ "--api-key-env", .key_env },  .{ "--store", .boolean },       .{ "--no-store", .boolean },
     .{ "--auto-retry", .boolean },       .{ "--no-auto-retry", .boolean }, .{ "--transport", .value },      .{ "--theme", .value },         .{ "--retry-max", .value },
     .{ "--retry-max-delay-ms", .value }, .{ "--context-window", .value },  .{ "--context-budget", .value }, .{ "--ws-soft-ttl-s", .value }, .{ "--ws-idle-ttl-s", .value },
@@ -57,12 +279,22 @@ const options = std.StaticStringMap(Option).initComptime(option_list);
 const Usage = error{
     UnknownOption,
     UnknownCommand,
+    UnknownAction,
+    MissingAction,
+    MissingArgument,
+    UnknownColumn,
+    UnknownKey,
+    UserOnlyKey,
+    InvalidFormat,
+    InvalidDuration,
+    InvalidName,
+    MisplacedOption,
+    ResumeNeedsId,
     MissingOptionValue,
     DuplicateOption,
     ConflictingOptions,
     UnexpectedArgument,
     MissingPrompt,
-    ExpectedSessionId,
     InvalidSession,
     InvalidConfig,
     MissingTaskCommand,
@@ -70,12 +302,16 @@ const Usage = error{
     InvalidTaskRequest,
 };
 
-/// What a usage error is about; parse fills it before it returns one.
+/// Where parsing stood when it failed; parse fills it before it returns an error.
 const Diag = struct {
-    verb: ?Verb = null,
-    action: Action = .run,
+    topic: Topic = .top,
+    ctx: Ctx = .{},
     arg: Text = "",
+    other: Text = "",
 };
+
+/// The grammar an option is checked against.
+const Ctx = struct { action: Action = .run, command: ?Command = null };
 
 pub const Outcome = union(enum) { run: Args, exit: u8 };
 
@@ -99,20 +335,28 @@ pub fn start(a: std.mem.Allocator, argv: []const Text, tty: bool, out: *Writer, 
     return .{ .exit = 0 };
 }
 
-fn allows(action: Action, opt: Option) bool {
+fn allows(x: Ctx, opt: Option) bool {
+    const run = x.action == .run;
+    const s: ?Spec = if (x.command) |c| spec(c) else null;
+    const catalog = if (s) |v| v.catalog else false;
     return switch (opt) {
-        .once, .events, .resume_id, .literal => action == .run,
-        .offline, .json, .refresh, .short_id => action == .models,
-        .value, .boolean => action != .models,
-        .effort => action == .run or action == .probe,
-        .base_url, .key_env, .headers, .model => true,
-        .help, .version => false,
+        .literal, .once, .events, .resume_id, .cont, .name, .session_id => run,
+        .c_short => run or (s != null and s.?.columns.len != 0),
+        .column => s != null and s.?.columns.len != 0,
+        .format => s != null and s.?.formats.len != 0,
+        .older => s != null and s.?.older,
+        .project => s != null and s.?.project,
+        .offline, .refresh => catalog,
+        .base_url, .key_env, .headers => run or x.action == .probe or catalog,
+        .model, .effort, .value, .boolean => run or x.action == .probe,
+        .cwd, .help, .version => false,
     };
 }
 
-fn takesValue(opt: Option) bool {
+fn takesValue(x: Ctx, opt: Option) bool {
     return switch (opt) {
-        .events, .json, .offline, .refresh, .boolean, .help, .version => false,
+        .events, .offline, .refresh, .boolean, .project, .cont, .help, .version => false,
+        .c_short => x.action != .run,
         else => true,
     };
 }
@@ -124,27 +368,16 @@ fn optionWord(word: Text) bool {
     return opt != .help and opt != .version;
 }
 
-fn verbAction(verb: ?Verb) Action {
-    return switch (verb orelse return .run) {
-        .agent, .advisor => .run,
-        .models => .models,
-        .task => .task,
-        .probe => .probe,
-        .skills => .skills,
-        .log => .log,
-    };
-}
-
 /// -h/--help and -V/--version count only where an option may stand: never as the
-/// value of an option the verb takes, nor after `--`. task and log take no option
-/// values except task's --timeout-s.
-fn early(argv: []const Text, from: usize, verb: ?Verb) ?Action {
-    const action = verbAction(verb);
+/// value of an option the command takes, nor after `--`. task takes no option values
+/// except --timeout-s.
+fn early(argv: []const Text, from: usize, x: Ctx) ?Action {
+    const task = x.action == .task;
     var i = from;
     while (i < argv.len) : (i += 1) {
-        if ((action == .task or action == .log) and eq(u8, argv[i], "--")) return null;
+        if (task and eq(u8, argv[i], "--")) return null;
         // --timeout-s takes the next word unless that word is the -- terminator.
-        if (action == .task and eq(u8, argv[i], "--timeout-s")) {
+        if (task and eq(u8, argv[i], "--timeout-s")) {
             i += @intFromBool(i + 1 < argv.len and !eq(u8, argv[i + 1], "--"));
             continue;
         }
@@ -154,7 +387,7 @@ fn early(argv: []const Text, from: usize, verb: ?Verb) ?Action {
             .version => return .version,
             .literal => return null,
             // Mirror parse: -p takes any next word; other values must not be options.
-            else => if (action != .task and action != .log and allows(action, opt) and takesValue(opt) and
+            else => if (!task and allows(x, opt) and takesValue(x, opt) and
                 i + 1 < argv.len and (opt == .once or !optionWord(argv[i + 1])))
             {
                 i += 1;
@@ -185,34 +418,77 @@ fn sessionId(id: Text) !Text {
     return id;
 }
 
+/// Printable UTF-8 up to the stored limit: names land in tables and file contents.
+fn sessionName(name: Text) !Text {
+    if (name.len == 0 or name.len > runtime.inventory.max_name or !std.unicode.utf8ValidateSlice(name)) return error.InvalidName;
+    var it = std.unicode.Utf8View.initUnchecked(name).iterator();
+    while (it.nextCodepoint()) |c| if (c < 0x20 or (c >= 0x7f and c < 0xa0) or output.invisible(c)) return error.InvalidName;
+    return name;
+}
+
+/// A whole number followed by m, h, d or w, in seconds.
+fn duration(text: Text) !u64 {
+    if (text.len < 2 or text[0] == '0') return error.InvalidDuration;
+    const unit: u64 = switch (text[text.len - 1]) {
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86400,
+        'w' => 7 * 86400,
+        else => return error.InvalidDuration,
+    };
+    const digits = text[0 .. text.len - 1];
+    for (digits) |d| if (!std.ascii.isDigit(d)) return error.InvalidDuration;
+    const n = std.fmt.parseUnsigned(u64, digits, 10) catch return error.InvalidDuration;
+    return std.math.mul(u64, n, unit) catch error.InvalidDuration;
+}
+
+fn removedForm(word: Text) ?Text {
+    for (removed) |r| if (eq(u8, r[0], word)) return r[1];
+    return null;
+}
+
 pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (Usage || std.mem.Allocator.Error)!Args {
-    const verb = if (argv.len > 1) std.meta.stringToEnum(Verb, argv[1]) else null;
-    var i: usize = if (verb != null) 2 else 1;
     var args: Args = .{};
-    diag.verb = verb;
-    if (argv.len == 1 and !tty) return .{ .action = .help };
-    if (early(argv, i, verb)) |action| return .{ .action = action, .topic = verb };
-    args.action = verbAction(verb);
-    if (verb) |cmd| switch (cmd) {
-        .agent => args.role = .agent,
-        .advisor => args.role = .advisor,
-        .task => {
-            try checkTask(a, argv[2..], diag);
-            return .{ .action = .task, .flags = argv[2..] };
-        },
-        .models, .probe, .skills => {},
-        .log => {
-            if (argv.len != 3) return error.ExpectedSessionId;
-            diag.arg = argv[2];
-            return .{ .action = .log, .session = try sessionId(argv[2]) };
-        },
-    } else if (!tty and !std.mem.startsWith(u8, argv[1], "-")) {
-        diag.arg = argv[1];
+    var i: usize = 1;
+    // -C applies before everything else, so it must come first.
+    if (i < argv.len and options.get(argv[i]) == .cwd) {
+        diag.arg = argv[i];
+        if (i + 1 >= argv.len) return error.MissingOptionValue;
+        args.cwd = argv[i + 1];
+        i += 2;
+    }
+    if (i == argv.len and !tty) return .{ .action = .help };
+    const word = if (i < argv.len) argv[i] else "";
+    if (std.meta.stringToEnum(Verb, word)) |verb| {
+        diag.topic = .{ .verb = verb };
+        i += 1;
+        switch (verb) {
+            .help => {
+                diag.topic = .top;
+                return helpTopic(argv[i..], diag);
+            },
+            .task => {
+                if (early(argv, i, .{ .action = .task })) |act| return .{ .action = act, .topic = diag.topic };
+                try checkTask(a, argv[i..], diag);
+                return .{ .action = .task, .cwd = args.cwd, .flags = argv[i..] };
+            },
+            .probe => args.action = .probe,
+            .agent => args.role = .agent,
+            .advisor => args.role = .advisor,
+        }
+    } else if (std.meta.stringToEnum(Object, word)) |object| {
+        return parseObject(a, argv, i + 1, object, args, diag);
+    } else if (word.len != 0 and !std.mem.startsWith(u8, word, "-") and (!tty or removedForm(word) != null)) {
+        if (early(argv, i + 1, .{})) |act| return .{ .action = act };
+        diag.arg = word;
         return error.UnknownCommand;
     }
-    diag.action = args.action;
+    const x: Ctx = .{ .action = args.action };
+    diag.ctx = x;
+    if (early(argv, i, x)) |act| return .{ .action = act, .topic = diag.topic };
     var flags: std.ArrayList(Text) = .empty;
     var seen: std.EnumSet(Option) = .empty;
+    var spelled: std.EnumArray(Option, Text) = .initFill("");
     while (i < argv.len) {
         const arg = argv[i];
         i += 1;
@@ -224,28 +500,23 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
             continue;
         }
         const opt = options.get(arg) orelse return error.UnknownOption;
-        if (!allows(args.action, opt)) return error.UnknownOption;
-        const canonical = if (opt == .short_id) Option.model else opt;
+        if (opt == .cwd) return error.MisplacedOption;
+        if (!allows(x, opt)) return error.UnknownOption;
+        const canonical = if (opt == .c_short) Option.cont else opt;
         const single = switch (canonical) {
-            .model, .effort, .once, .resume_id, .json, .offline, .refresh => true,
-            .base_url, .key_env => args.action == .models,
+            .model, .effort, .once, .resume_id, .cont, .name, .session_id => true,
             else => false,
         };
         if (single and seen.contains(canonical)) return error.DuplicateOption;
         seen.insert(canonical);
-        switch (opt) {
-            .json, .offline, .refresh => {
-                const field = switch (opt) {
-                    .json => &args.query.json,
-                    .offline => &args.query.offline,
-                    else => &args.query.refresh,
-                };
-                field.* = true;
-                if (args.query.offline and args.query.refresh) return error.ConflictingOptions;
-                continue;
-            },
+        spelled.set(canonical, arg);
+        switch (canonical) {
             .events => {
                 args.json = true;
+                continue;
+            },
+            .cont => {
+                args.cont = true;
                 continue;
             },
             .boolean => {
@@ -254,10 +525,11 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
             },
             else => {},
         }
+        if (canonical == .resume_id and (i >= argv.len or optionWord(argv[i]))) return error.ResumeNeedsId;
         if (i >= argv.len or (opt != .literal and opt != .once and optionWord(argv[i]))) return error.MissingOptionValue;
         const v = argv[i];
         i += 1;
-        switch (opt) {
+        switch (canonical) {
             .literal, .once => {
                 if (opt == .literal and (!tty or i != argv.len)) {
                     if (tty) diag.arg = argv[i];
@@ -271,52 +543,240 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
                 diag.arg = v;
                 args.session = try sessionId(v);
             },
+            .session_id => {
+                diag.arg = v;
+                args.new_id = try sessionId(v);
+            },
+            .name => {
+                diag.arg = v;
+                args.name = try sessionName(v);
+            },
             else => {
                 if (canonical == .model) {
                     diag.arg = v;
                     if (!config.models.validId(v)) return error.InvalidConfig;
-                    if (args.action == .models) {
-                        args.query.id = v;
-                        continue;
-                    }
                 }
                 try flags.appendSlice(a, &.{ arg, v });
             },
         }
     }
-    if (args.action == .run and args.session == null and args.prompt == null and (!tty or args.json)) return error.MissingPrompt;
+    // A new session's name or id cannot apply to a session that already exists.
+    const conflicts = [_][2]Option{ .{ .cont, .resume_id }, .{ .name, .resume_id }, .{ .session_id, .resume_id }, .{ .name, .cont }, .{ .session_id, .cont } };
+    for (conflicts) |pair| if (seen.contains(pair[0]) and seen.contains(pair[1])) {
+        diag.arg = spelled.get(pair[0]);
+        diag.other = spelled.get(pair[1]);
+        return error.ConflictingOptions;
+    };
+    if (args.action == .run and args.session == null and !args.cont and args.prompt == null and (!tty or args.json)) return error.MissingPrompt;
     args.flags = flags.items;
     return args;
 }
 
+fn parseObject(a: std.mem.Allocator, argv: []const Text, from: usize, object: Object, base: Args, diag: *Diag) (Usage || std.mem.Allocator.Error)!Args {
+    var args = base;
+    var i = from;
+    diag.topic = .{ .object = object };
+    const word = if (i < argv.len) argv[i] else "";
+    const c = commandOf(object, word) orelse {
+        if (early(argv, i, .{ .action = .object })) |act| return .{ .action = act, .topic = diag.topic };
+        if (word.len == 0 or std.mem.startsWith(u8, word, "-")) return error.MissingAction;
+        diag.arg = word;
+        return error.UnknownAction;
+    };
+    i += 1;
+    const s = spec(c);
+    const x: Ctx = .{ .action = .object, .command = c };
+    diag.topic = .{ .command = c };
+    diag.ctx = x;
+    if (early(argv, i, x)) |act| return .{ .action = act, .topic = diag.topic };
+    args.action = .object;
+    args.command = c;
+    var flags: std.ArrayList(Text) = .empty;
+    var columns: std.ArrayList(Text) = .empty;
+    var seen: std.EnumSet(Option) = .empty;
+    var spelled: std.EnumArray(Option, Text) = .initFill("");
+    var n: usize = 0;
+    while (i < argv.len) {
+        const arg = argv[i];
+        i += 1;
+        diag.arg = arg;
+        if (arg.len < 2 or arg[0] != '-') {
+            if (n == s.args.len) return error.UnexpectedArgument;
+            args.targets[n] = arg;
+            n += 1;
+            continue;
+        }
+        const opt = options.get(arg) orelse return error.UnknownOption;
+        if (opt == .cwd) return error.MisplacedOption;
+        if (!allows(x, opt)) return error.UnknownOption;
+        const canonical = if (opt == .c_short) Option.column else opt;
+        const single = switch (canonical) {
+            .format, .older, .project, .offline, .refresh, .base_url, .key_env => true,
+            else => false,
+        };
+        if (single and seen.contains(canonical)) return error.DuplicateOption;
+        seen.insert(canonical);
+        spelled.set(canonical, arg);
+        switch (canonical) {
+            .offline, .refresh => {
+                if (canonical == .offline) args.query.offline = true else args.query.refresh = true;
+                if (args.query.offline and args.query.refresh) {
+                    diag.arg = spelled.get(.offline);
+                    diag.other = spelled.get(.refresh);
+                    return error.ConflictingOptions;
+                }
+                continue;
+            },
+            .project => {
+                args.project = true;
+                continue;
+            },
+            else => {},
+        }
+        if (i >= argv.len or optionWord(argv[i])) return error.MissingOptionValue;
+        const v = argv[i];
+        i += 1;
+        diag.arg = v;
+        switch (canonical) {
+            .format => {
+                const f = std.meta.stringToEnum(Format, v) orelse return error.InvalidFormat;
+                if (std.mem.findScalar(Format, s.formats, f) == null) return error.InvalidFormat;
+                args.format = f;
+            },
+            .column => {
+                for (s.columns) |name| {
+                    if (eq(u8, name, v)) break;
+                } else return error.UnknownColumn;
+                try columns.append(a, v);
+            },
+            .older => args.older_s = try duration(v),
+            else => try flags.appendSlice(a, &.{ arg, v }),
+        }
+    }
+    if (n < s.args.len) {
+        diag.arg = s.args[n];
+        return error.MissingArgument;
+    }
+    if (s.older and !seen.contains(.older)) {
+        diag.arg = "--older DURATION";
+        return error.MissingArgument;
+    }
+    diag.arg = args.targets[0];
+    switch (c) {
+        .session_show, .session_log, .session_rm, .session_export => _ = try sessionId(args.targets[0]),
+        .model_show => {
+            if (!config.models.validId(args.targets[0])) return error.InvalidConfig;
+            args.query.id = args.targets[0];
+        },
+        .config_get, .config_set => {
+            const k = config.findKey(args.targets[0]) orelse return error.UnknownKey;
+            if (args.project and k.user_only) return error.UserOnlyKey;
+        },
+        else => {},
+    }
+    args.columns = columns.items;
+    args.flags = flags.items;
+    return args;
+}
+
+/// `hanu help [OBJECT [ACTION]]` names the same page as `--help`.
+fn helpTopic(rest: []const Text, diag: *Diag) Usage!Args {
+    if (rest.len == 0) return .{ .action = .help };
+    diag.arg = rest[0];
+    if (std.meta.stringToEnum(Verb, rest[0])) |v| {
+        if (rest.len > 1) {
+            diag.arg = rest[1];
+            return error.UnexpectedArgument;
+        }
+        return .{ .action = .help, .topic = if (v == .help) .top else .{ .verb = v } };
+    }
+    const object = std.meta.stringToEnum(Object, rest[0]) orelse return error.UnknownCommand;
+    if (rest.len == 1) return .{ .action = .help, .topic = .{ .object = object } };
+    diag.topic = .{ .object = object };
+    diag.arg = rest[1];
+    const c = commandOf(object, rest[1]) orelse return error.UnknownAction;
+    if (rest.len > 2) {
+        diag.topic = .{ .command = c };
+        diag.arg = rest[2];
+        return error.UnexpectedArgument;
+    }
+    return .{ .action = .help, .topic = .{ .command = c } };
+}
+
 fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
-    const name = if (d.verb) |v| @tagName(v) else "";
-    const space = if (d.verb == null) "" else " ";
     var near: ?Text = null;
+    var columns: []const Text = &.{};
     switch (e) {
         error.UnknownOption => if (options.has(d.arg)) {
-            try w.print("error: option '{f}' does not apply to 'hanu{s}{s}'\n", .{ quoted(d.arg), space, name });
+            try w.print("error: option '{f}' does not apply to '", .{quoted(d.arg)});
+            try commandName(w, d.topic);
+            try w.writeAll("'\n");
         } else {
             try w.print("error: unknown option '{f}'\n", .{quoted(d.arg)});
             for (option_list) |entry| {
                 const opt = entry[1];
-                if (opt == .literal or !(opt == .help or opt == .version or allows(d.action, opt))) continue;
+                if (opt == .literal or !(opt == .help or opt == .version or allows(d.ctx, opt))) continue;
                 near = closer(d.arg, entry[0], near);
             }
         },
         error.UnknownCommand => {
             try w.print("error: unknown command '{f}'\n", .{quoted(d.arg)});
-            for (std.meta.tags(Verb)) |v| near = closer(d.arg, @tagName(v), near);
+            near = removedForm(d.arg);
+            if (near == null) {
+                for (std.meta.tags(Verb)) |v| near = closer(d.arg, @tagName(v), near);
+                for (std.meta.tags(Object)) |o| near = closer(d.arg, @tagName(o), near);
+            }
         },
+        error.UnknownAction => {
+            const o = d.topic.object;
+            try w.print("error: unknown action '{f}' for 'hanu {t}'\n", .{ quoted(d.arg), o });
+            for (std.meta.tags(Command)) |c| if (spec(c).object == o) {
+                near = closer(d.arg, spec(c).action, near);
+            };
+        },
+        error.MissingAction => {
+            const o = d.topic.object;
+            try w.print("error: missing action for 'hanu {t}':", .{o});
+            for (std.meta.tags(Command)) |c| if (spec(c).object == o) try w.print(" {s}", .{spec(c).action});
+            try w.writeByte('\n');
+        },
+        error.MissingArgument => {
+            try w.writeAll("error: '");
+            try commandName(w, d.topic);
+            try w.print("' needs {s}\n", .{d.arg});
+        },
+        error.UnknownColumn => {
+            try w.print("error: unknown column '{f}' for '", .{quoted(d.arg)});
+            try commandName(w, d.topic);
+            try w.writeAll("'\n");
+            columns = spec(d.ctx.command.?).columns;
+            for (columns) |c| near = closer(d.arg, c, near);
+        },
+        error.UnknownKey => {
+            try w.print("error: unknown config key '{f}'\n", .{quoted(d.arg)});
+            for (config.keys) |k| near = closer(d.arg, k.name, near);
+        },
+        error.UserOnlyKey => try w.print("error: '{s}' is a user-only key; .hanu/config.json cannot set it\n", .{d.arg}),
+        error.InvalidFormat => {
+            try w.print("error: invalid format '{f}' for '", .{quoted(d.arg)});
+            try commandName(w, d.topic);
+            try w.writeAll("': use");
+            const formats = spec(d.ctx.command.?).formats;
+            for (formats, 0..) |f, i| try w.print("{s}{t}", .{ if (i == 0) " " else " or ", f });
+            try w.writeByte('\n');
+        },
+        error.InvalidDuration => try w.print("error: invalid duration '{f}': use a whole number followed by m, h, d or w, like 30d\n", .{quoted(d.arg)}),
+        error.InvalidName => try w.print("error: invalid session name '{f}': use 1 to 64 bytes of printable text\n", .{quoted(d.arg)}),
+        error.MisplacedOption => try w.print("error: '{s}' must come first, as in 'hanu -C DIR session list'\n", .{d.arg}),
+        error.ResumeNeedsId => try w.writeAll("error: '--resume' needs a session id; 'hanu session list' shows the sessions here\n"),
         error.MissingOptionValue => try w.print("error: option '{f}' needs a value\n", .{quoted(d.arg)}),
         error.DuplicateOption => if (eq(u8, d.arg, "-p") or eq(u8, d.arg, "--") or !std.mem.startsWith(u8, d.arg, "-"))
             try w.writeAll("error: only one prompt is allowed\n")
         else
             try w.print("error: option '{f}' is given more than once\n", .{quoted(d.arg)}),
-        error.ConflictingOptions => try w.writeAll("error: '--offline' and '--refresh' cannot be combined\n"),
+        error.ConflictingOptions => try w.print("error: '{s}' and '{s}' cannot be combined\n", .{ d.arg, d.other }),
         error.UnexpectedArgument => try w.print("error: unexpected argument '{f}'\n", .{quoted(d.arg)}),
         error.MissingPrompt => try w.writeAll("error: no prompt: use -p PROMPT or --resume SESSION\n"),
-        error.ExpectedSessionId => try w.writeAll("error: 'hanu log' needs exactly one SESSION\n"),
         error.InvalidSession => try w.print("error: invalid session id '{f}'\n", .{quoted(d.arg)}),
         error.InvalidConfig => try w.print("error: invalid model id '{f}'\n", .{quoted(d.arg)}),
         error.MissingTaskCommand => try w.writeAll("error: missing task command: watch, ls or cancel\n"),
@@ -327,53 +787,32 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
         error.InvalidTaskRequest => try w.print("error: invalid arguments for 'hanu task {s}'\n", .{d.arg}),
     }
     if (near) |n| try w.print("Did you mean '{s}'?\n", .{n});
-    if (d.verb) |_|
-        try w.print("Run 'hanu {s} --help' for usage.\n", .{name})
-    else
-        try w.writeAll("Run 'hanu --help' (or 'hanu <verb> --help') for usage.\n");
+    if (columns.len != 0) {
+        try w.writeAll("Columns:");
+        for (columns) |c| try w.print(" {s}", .{c});
+        try w.writeByte('\n');
+    }
+    if (d.topic == .top) return w.writeAll("Run 'hanu --help' (or 'hanu <command> --help') for usage.\n");
+    try w.writeAll("Run '");
+    try commandName(w, d.topic);
+    try w.writeAll(" --help' for usage.\n");
+}
+
+/// `hanu`, `hanu probe`, `hanu session` or `hanu session list`.
+fn commandName(w: *Writer, topic: Topic) Writer.Error!void {
+    try w.writeAll("hanu");
+    switch (topic) {
+        .top => {},
+        .verb => |v| try w.print(" {t}", .{v}),
+        .object => |o| try w.print(" {t}", .{o}),
+        .command => |c| try w.print(" {t} {s}", .{ spec(c).object, spec(c).action }),
+    }
 }
 
 /// Quote an argument for a diagnostic: control bytes, invalid UTF-8, format
 /// characters and the backslash are escaped so an argument cannot forge terminal output.
-fn quoted(text: Text) Quoted {
-    return .{ .text = text };
-}
-
-const Quoted = struct {
-    text: Text,
-
-    pub fn format(self: Quoted, w: *Writer) Writer.Error!void {
-        var i: usize = 0;
-        while (i < self.text.len) {
-            const n = std.unicode.utf8ByteSequenceLength(self.text[i]) catch 1;
-            if (n > 1 and i + n <= self.text.len) {
-                const c = std.unicode.utf8Decode(self.text[i..][0..n]) catch 0;
-                if (c >= 0xa0) {
-                    if (invisible(c)) try w.print("\\u{{{x}}}", .{c}) else try w.writeAll(self.text[i..][0..n]);
-                    i += n;
-                    continue;
-                }
-            }
-            const b = self.text[i];
-            if (b == '\\') try w.writeAll("\\\\") else if (b >= 0x20 and b < 0x7f) try w.writeByte(b) else try w.print("\\x{x:0>2}", .{b});
-            i += 1;
-        }
-    }
-};
-
-/// Format characters (Unicode category Cf) and line or paragraph separators that
-/// can reorder, hide or break a diagnostic line.
-fn invisible(c: u21) bool {
-    const ranges = [_][2]u21{
-        .{ 0xad, 0xad },       .{ 0x600, 0x605 },     .{ 0x61c, 0x61c },     .{ 0x6dd, 0x6dd },
-        .{ 0x70f, 0x70f },     .{ 0x890, 0x891 },     .{ 0x8e2, 0x8e2 },     .{ 0x180e, 0x180e },
-        .{ 0x200b, 0x200f },   .{ 0x2028, 0x202e },   .{ 0x2060, 0x2064 },   .{ 0x2066, 0x206f },
-        .{ 0xfeff, 0xfeff },   .{ 0xfff9, 0xfffb },   .{ 0x110bd, 0x110bd }, .{ 0x110cd, 0x110cd },
-        .{ 0x13430, 0x1343f }, .{ 0x1bca0, 0x1bca3 }, .{ 0x1d173, 0x1d17a }, .{ 0xe0001, 0xe0001 },
-        .{ 0xe0020, 0xe007f },
-    };
-    for (ranges) |r| if (c >= r[0] and c <= r[1]) return true;
-    return false;
+fn quoted(text: Text) output.Safe {
+    return output.safe(text);
 }
 
 /// Keep `best` unless `candidate` is a closer typo of `typed`. A typo is at most two
@@ -403,46 +842,130 @@ fn distance(x: Text, y: Text) usize {
     return d[x.len][y.len];
 }
 
-fn help(topic: ?Verb) Text {
-    const t = topic orelse return top_help;
-    return switch (t) {
-        .agent => agent_help,
-        .advisor => advisor_help,
-        .models => models_help,
-        .probe => probe_help,
-        .skills => skills_help,
-        .log => log_help,
-        .task => task_help,
+pub fn help(topic: Topic) Text {
+    return switch (topic) {
+        .top => top_help,
+        .verb => |v| switch (v) {
+            .agent => agent_help,
+            .advisor => advisor_help,
+            .probe => probe_help,
+            .task => task_help,
+            .help => top_help,
+        },
+        .object => |o| switch (o) {
+            inline else => |known| comptime objectHelp(known),
+        },
+        .command => |c| switch (c) {
+            inline else => |known| comptime actionHelp(known),
+        },
     };
+}
+
+fn join(comptime items: anytype, comptime sep: Text) Text {
+    var text: Text = "";
+    for (items, 0..) |item, i| text = text ++ (if (i == 0) "" else sep) ++ (if (@TypeOf(item) == Format) @tagName(item) else item);
+    return text;
+}
+
+/// `head a, b, c` wrapped before column 79, continuation lines indented.
+fn wrapList(comptime head: Text, comptime items: []const Text) Text {
+    var text: Text = head;
+    var used = head.len;
+    for (items, 0..) |item, i| {
+        const piece = item ++ (if (i + 1 < items.len) "," else "");
+        if (used + 1 + piece.len > 78) {
+            text = text ++ "\n ";
+            used = 1;
+        }
+        text = text ++ " " ++ piece;
+        used += 1 + piece.len;
+    }
+    return text ++ "\n";
+}
+
+fn pad(comptime left: Text, comptime width: usize) Text {
+    return left ++ @as([if (left.len < width) width - left.len else 1]u8, @splat(' '));
+}
+
+fn usageLine(comptime c: Command) Text {
+    const s = spec(c);
+    var u: Text = "hanu " ++ @tagName(s.object) ++ " " ++ s.action;
+    for (s.args) |arg| u = u ++ " " ++ arg;
+    if (s.older) u = u ++ " --older DURATION";
+    if (s.formats.len != 0) u = u ++ " [-f " ++ join(s.formats, "|") ++ "]";
+    if (s.columns.len != 0) u = u ++ " [-c COLUMN]...";
+    if (s.project) u = u ++ " [--project]";
+    if (s.catalog) u = u ++ " [options]";
+    return u;
+}
+
+fn actionHelp(comptime c: Command) Text {
+    @setEvalBranchQuota(100_000);
+    const s = spec(c);
+    var text: Text = "Usage: " ++ usageLine(c) ++ "\n\n" ++ s.summary ++ "\n";
+    if (s.columns.len != 0) {
+        text = text ++ "\n" ++ wrapList("Columns:", s.columns);
+        if (s.defaults.len != 0) text = text ++ wrapList("Table default:", s.defaults);
+    }
+    var opts: Text = "";
+    if (s.formats.len != 0) opts = opts ++ pad("  -f, --format " ++ join(s.formats, "|"), 26) ++ "output format (default " ++ @tagName(s.formats[0]) ++ ")\n";
+    if (s.columns.len != 0) opts = opts ++ pad("  -c, --column COLUMN", 26) ++ "show this column; repeat to pick more\n";
+    if (s.older) opts = opts ++ pad("  --older DURATION", 26) ++ "a whole number and m, h, d or w, like 30d\n";
+    if (s.project) opts = opts ++ pad("  --project", 26) ++ "write .hanu/config.json, not the user config\n";
+    if (s.catalog) opts = opts ++ pad("  --offline", 26) ++ "read the cache only; send no request\n" ++
+        pad("  --refresh", 26) ++ "query the gateway now and update the cache\n" ++
+        "  --base-url URL  --api-key-env NAME  --extra-headers JSON\n";
+    if (opts.len != 0) text = text ++ "\nOptions\n" ++ opts;
+    return text ++ "\nExample\n  " ++ s.example ++ "\n";
+}
+
+fn objectHelp(comptime o: Object) Text {
+    @setEvalBranchQuota(100_000);
+    var text: Text = "Usage: hanu " ++ @tagName(o) ++ " <action> [options]\n\n" ++ about(o) ++ "\n\nActions\n";
+    for (std.meta.tags(Command)) |c| {
+        const s = spec(c);
+        if (s.object != o) continue;
+        var left: Text = "  " ++ s.action;
+        for (s.args) |arg| left = left ++ " " ++ arg;
+        if (s.older) left = left ++ " --older DUR";
+        text = text ++ pad(left, 26) ++ s.brief ++ "\n";
+    }
+    return text ++ "\nRun 'hanu " ++ @tagName(o) ++ " <action> --help' for its options and columns.\n";
 }
 
 const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one tool is bash\n" ++
     \\
-    \\Usage: hanu [agent|advisor] [options] [FIRST_MESSAGE]
-    \\       hanu <command> [options]        'hanu <command> --help' shows details
+    \\Usage: hanu [-C DIR] [agent|advisor] [options] [FIRST_MESSAGE]
+    \\       hanu [-C DIR] <command> [<action>] [options]
+    \\'hanu help <command>' or 'hanu <command> --help' shows the details.
     \\
     \\Start
     \\  hanu                                 interactive TUI (agent role)
     \\  hanu 'fix the failing test'          TUI with a first message
-    \\  hanu -- models                       first message that looks like a command or option
+    \\  hanu -- session                      first message that looks like a command or option
     \\  hanu advisor                         TUI as the Advisor (+ ~/.config/hanu/advisor.md)
+    \\  hanu -n NAME | --session-id ID       name a new session or choose its id
     \\
     \\One-shot
     \\  hanu -p 'explain how tests run'      print the session id and answer, then exit
     \\  hanu -p 'list tests' --json-events   JSONL events without OSC sequences
     \\
-    \\Sessions
-    \\  hanu --resume SID                    resume a session from its launch directory
+    \\Sessions (kept per launch directory; -C DIR picks another)
+    \\  hanu -c                              continue the newest session here
+    \\  hanu --resume SID                    resume a session
     \\  hanu --resume SID -p '/rewind ID'    rewind without the TUI (also /branch, /clear)
-    \\  hanu log SID                         print published history as JSONL (no credentials)
+    \\  hanu session list | show SID | log SID | export SID
+    \\  hanu session rm SID | prune --older 30d
     \\
-    \\Models
-    \\  hanu models [-m ID] [--json]         list gateway models with local metadata
+    \\Models, skills and config
+    \\  hanu model list | model show ID      gateway models with local metadata
     \\  hanu --model ID --effort high        choose the model and reasoning effort
+    \\  hanu skill list | skill show NAME    the local skill index
+    \\  hanu config show | get KEY | set KEY VALUE [--project]
+    \\  list and show print a table; -f json for scripts, -c COLUMN to pick columns
     \\
     \\Setup and checks
     \\  hanu probe [--transport ws|sse]      test the gateway; exit 77 without a key
-    \\  hanu skills                          list the local skill index
     \\
     \\Background tasks (inside the Advisor's bash tool)
     \\  hanu task watch --timeout-s 60 -- 'make test'
@@ -453,7 +976,7 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\  --transport auto|ws|sse  --context-window N  --context-budget VALUE
     \\  --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
     \\  --store | --no-store  --ws-soft-ttl-s S  --ws-idle-ttl-s S
-    \\  --extra-headers JSON  --theme NAME  -h, --help  -V, --version
+    \\  --extra-headers JSON  --theme NAME  -C, --cwd DIR  -h, --help  -V, --version
     \\  Inside the TUI, /help lists keys and slash commands.
     \\
     \\Environment: HANU_API_KEY, HANU_BASE_URL, HANU_MODEL, HANU_REASONING_EFFORT,
@@ -471,7 +994,10 @@ const chat_options =
     \\Options
     \\  -p PROMPT              run one turn, print the session id and answer, then exit
     \\  --json-events          print JSONL events without OSC sequences
-    \\  --resume SESSION       resume a session from its launch directory
+    \\  --resume SESSION       resume a session ('hanu session list' shows them)
+    \\  -c, --continue         resume the newest session of this directory
+    \\  -n, --name NAME        name a new session (shown by 'hanu session list')
+    \\  --session-id ID        choose a new session's id (letters, digits, - and _)
     \\  --model ID  --effort LEVEL (alias --reasoning-effort)
     \\  --base-url URL  --api-key-env NAME  --extra-headers JSON
     \\  --transport auto|ws|sse  --ws-soft-ttl-s S  --ws-idle-ttl-s S
@@ -486,9 +1012,9 @@ const chat_options =
 ;
 
 const agent_help =
-    \\Usage: hanu [agent] [options] [FIRST_MESSAGE]
+    \\Usage: hanu [-C DIR] [agent] [options] [FIRST_MESSAGE]
     \\       hanu [agent] -p PROMPT [--json-events] [options]
-    \\       hanu [agent] --resume SESSION [-p PROMPT] [--json-events] [options]
+    \\       hanu [agent] --resume SESSION|-c [-p PROMPT] [--json-events] [options]
     \\
     \\Chat in the default agent role: the TUI on a terminal, or one turn with -p.
     \\Use -- FIRST_MESSAGE when the message looks like a command or an option.
@@ -497,44 +1023,26 @@ const agent_help =
     \\
     \\Examples
     \\  hanu agent 'fix the failing test'
-    \\  hanu -p 'explain how tests run' --json-events
-    \\  hanu --resume SESSION -p '/rewind 3'
+    \\  hanu -n flaky-test -p 'explain how tests run' --json-events
+    \\  hanu -c -p '/rewind 3'
     \\
 ;
 
 const advisor_help =
-    \\Usage: hanu advisor [options] [FIRST_MESSAGE]
+    \\Usage: hanu [-C DIR] advisor [options] [FIRST_MESSAGE]
     \\       hanu advisor -p PROMPT [--json-events] [options]
-    \\       hanu advisor --resume SESSION [-p PROMPT] [--json-events] [options]
+    \\       hanu advisor --resume SESSION|-c [-p PROMPT] [--json-events] [options]
     \\
     \\Chat in the Advisor role: the Advisor prompt plus ~/.config/hanu/advisor.md.
     \\The interactive Advisor stages background tasks ('hanu task --help');
-    \\inspect or stop them with /bg [ls|cancel ID|cancel all].
+    \\inspect or stop them with /bg [ls|cancel ID|cancel all]. With -c, the newest
+    \\Advisor session continues.
     \\
 ++ chat_options ++
     \\
     \\Examples
     \\  hanu advisor
     \\  hanu advisor -p 'review the plan in PLAN.md'
-    \\
-;
-
-const models_help =
-    \\Usage: hanu models [-m|--model ID] [--json] [--offline|--refresh] [options]
-    \\
-    \\List gateway models with local metadata from ~/.config/hanu/models.json and
-    \\.hanu/models.json. AA metrics are estimates, not capability claims.
-    \\
-    \\Options
-    \\  -m, --model ID         show one model
-    \\  --json                 print JSON
-    \\  --offline              read the cache only; send no request
-    \\  --refresh              query the gateway now and update the cache
-    \\  --base-url URL  --api-key-env NAME  --extra-headers JSON
-    \\
-    \\Examples
-    \\  hanu models --refresh
-    \\  hanu models -m gpt-5.4 --json
     \\
 ;
 
@@ -554,28 +1062,6 @@ const probe_help =
     \\
 ;
 
-const skills_help =
-    \\Usage: hanu skills
-    \\
-    \\Print the bounded, sorted local skill index (at most 64 entries) without a
-    \\model request.
-    \\
-    \\Example
-    \\  hanu skills
-    \\
-;
-
-const log_help =
-    \\Usage: hanu log SESSION
-    \\
-    \\Print a session's published history as JSONL. Run it from the session's launch
-    \\directory. Reads no model or retry settings and no credentials.
-    \\
-    \\Example
-    \\  hanu log 3f2a9c0d1e4b5a6978c0d1e2f3a4b5c6
-    \\
-;
-
 const task_help =
     \\Usage: hanu task watch [--timeout-s N] -- 'ONE SHELL COMMAND'
     \\       hanu task ls
@@ -590,38 +1076,6 @@ const task_help =
     \\  hanu task cancel ID
     \\
 ;
-
-test "explicit agent starts at the next argument; verbs only at argv[1]" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const agent = try testParse(a, &.{ "hanu", "agent" }, true);
-    try t.expect(agent.role == .agent and agent.prompt == null);
-    for ([_]bool{ true, false }) |tty| {
-        const run = try testParse(a, &.{ "hanu", "agent", "-p", "models", "--effort", "low", "--json-events" }, tty);
-        try t.expectEqualStrings("models", run.prompt.?);
-        try t.expect(run.print_once and run.json and run.flags.len == 2);
-        try t.expect((try testParse(a, &.{ "hanu", "advisor", "--help" }, tty)).action == .help);
-        try t.expect((try testParse(a, &.{ "hanu", "log", "id-1" }, tty)).action == .log);
-        const q = (try testParse(a, &.{ "hanu", "models", "-m", "v/id", "--json", "--offline" }, tty)).query;
-        try t.expect(q.json and q.offline and eq(u8, q.id.?, "v/id"));
-        try t.expect((try testParse(a, &.{ "hanu", "models", "--refresh" }, tty)).query.refresh);
-    }
-    try t.expectEqualStrings("agent", (try testParse(a, &.{ "hanu", "--", "agent" }, true)).prompt.?);
-    try t.expect((try testParse(a, &.{ "hanu", "advisor", "x", "--resume", "sid" }, true)).role == .advisor);
-    try t.expect((try testParse(a, &.{ "hanu", "--resume", "sid" }, false)).role == null);
-    try t.expectError(error.MissingPrompt, testParse(a, &.{ "hanu", "agent" }, false));
-    try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "agent", "--model", "-p", "x" }, true));
-    try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "agent", "x", "-p", "y" }, true));
-    try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "probe", "--effort", "low", "--reasoning-effort", "low" }, false));
-    try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "models", "-m", "a", "--model", "b" }, false));
-    try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "models", "--refresh", "--offline" }, true));
-    for ([_]Text{ "-p", "--resume", "--effort", "--theme", "--json-events" }) |flag| try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "models", flag }, false));
-    for ([_]Text{ "--base-url", "--api-key-env", "--model" }) |flag| try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "models", flag, "a", flag, "b" }, false));
-    try t.expectEqual(4, (try testParse(a, &.{ "hanu", "models", "--extra-headers", "{}", "--extra-headers", "{}" }, false)).flags.len);
-    try t.expectEqual(2, (try testParse(a, &.{ "hanu", "--store", "--no-store", "-p", "x" }, false)).flags.len);
-}
 
 fn testParse(a: std.mem.Allocator, argv: []const Text, tty: bool) !Args {
     var diag: Diag = .{};
@@ -642,35 +1096,304 @@ fn testStart(a: std.mem.Allocator, argv: []const Text, tty: bool) !Ran {
     };
 }
 
-test "-h and --help print the help of their verb in any option position" {
+fn show(a: std.mem.Allocator, argv: []const Text) Text {
+    return std.mem.join(a, " ", argv) catch "?";
+}
+
+test "every object action parses to its command, targets and output options" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const top = "Usage: hanu [agent|advisor]";
+    const Want = struct {
+        argv: []const Text,
+        command: Command,
+        targets: [2]Text = .{ "", "" },
+        format: ?Format = null,
+        columns: []const Text = &.{},
+        older_s: u64 = 0,
+        project: bool = false,
+        cwd: ?Text = null,
+        offline: bool = false,
+        flags: usize = 0,
+    };
+    const cases = [_]Want{
+        .{ .argv = &.{ "hanu", "session", "list" }, .command = .session_list },
+        .{ .argv = &.{ "hanu", "session", "list", "-f", "json", "-c", "id", "--column", "name" }, .command = .session_list, .format = .json, .columns = &.{ "id", "name" } },
+        .{ .argv = &.{ "hanu", "session", "show", "sid-1", "-c", "running" }, .command = .session_show, .targets = .{ "sid-1", "" }, .columns = &.{"running"} },
+        .{ .argv = &.{ "hanu", "session", "log", "sid" }, .command = .session_log, .targets = .{ "sid", "" } },
+        .{ .argv = &.{ "hanu", "session", "rm", "sid" }, .command = .session_rm, .targets = .{ "sid", "" } },
+        .{ .argv = &.{ "hanu", "session", "prune", "--older", "30d" }, .command = .session_prune, .older_s = 30 * 86400 },
+        .{ .argv = &.{ "hanu", "session", "prune", "--older", "12h" }, .command = .session_prune, .older_s = 12 * 3600 },
+        .{ .argv = &.{ "hanu", "session", "export", "sid" }, .command = .session_export, .targets = .{ "sid", "" } },
+        .{ .argv = &.{ "hanu", "session", "export", "sid", "-f", "md" }, .command = .session_export, .targets = .{ "sid", "" }, .format = .md },
+        .{ .argv = &.{ "hanu", "model", "list", "--offline", "-c", "id", "-c", "window" }, .command = .model_list, .columns = &.{ "id", "window" }, .offline = true },
+        .{ .argv = &.{ "hanu", "model", "show", "v/gpt-5.4", "-f", "json", "--base-url", "http://x/v1" }, .command = .model_show, .targets = .{ "v/gpt-5.4", "" }, .format = .json, .flags = 2 },
+        .{ .argv = &.{ "hanu", "skill", "list" }, .command = .skill_list },
+        .{ .argv = &.{ "hanu", "skill", "show", "review", "-f", "json" }, .command = .skill_show, .targets = .{ "review", "" }, .format = .json },
+        .{ .argv = &.{ "hanu", "config", "show", "-c", "key", "-c", "source" }, .command = .config_show, .columns = &.{ "key", "source" } },
+        .{ .argv = &.{ "hanu", "config", "get", "retry.max_attempts" }, .command = .config_get, .targets = .{ "retry.max_attempts", "" } },
+        .{ .argv = &.{ "hanu", "config", "set", "theme", "dawn" }, .command = .config_set, .targets = .{ "theme", "dawn" } },
+        .{ .argv = &.{ "hanu", "config", "set", "--project", "model", "m" }, .command = .config_set, .targets = .{ "model", "m" }, .project = true },
+        .{ .argv = &.{ "hanu", "-C", "/tmp/p", "session", "list" }, .command = .session_list, .cwd = "/tmp/p" },
+        .{ .argv = &.{ "hanu", "--cwd", "rel", "config", "show" }, .command = .config_show, .cwd = "rel" },
+    };
+    for ([_]bool{ true, false }) |tty| for (cases) |w| {
+        const got = testParse(a, w.argv, tty) catch |e| {
+            std.debug.print("{s}: {t}\n", .{ show(a, w.argv), e });
+            return e;
+        };
+        try t.expect(got.action == .object);
+        try t.expectEqual(w.command, got.command.?);
+        for (w.targets, got.targets) |x, y| try t.expectEqualStrings(x, y);
+        try t.expectEqual(w.format, got.format);
+        try t.expectEqual(w.columns.len, got.columns.len);
+        for (w.columns, got.columns) |x, y| try t.expectEqualStrings(x, y);
+        try t.expectEqual(w.older_s, got.older_s);
+        try t.expectEqual(w.project, got.project);
+        try t.expectEqual(w.offline, got.query.offline);
+        try t.expectEqual(w.flags, got.flags.len);
+        if (w.cwd) |c| try t.expectEqualStrings(c, got.cwd.?) else try t.expect(got.cwd == null);
+    };
+    try t.expectEqualStrings("v/gpt-5.4", (try testParse(a, &.{ "hanu", "model", "show", "v/gpt-5.4" }, false)).query.id.?);
+    // Bare verbs keep their grammar.
+    try t.expect((try testParse(a, &.{ "hanu", "probe" }, false)).action == .probe);
+    const task = try testParse(a, &.{ "hanu", "-C", "d", "task", "ls" }, false);
+    try t.expect(task.action == .task and task.flags.len == 1 and eq(u8, task.cwd.?, "d"));
+}
+
+test "removed commands are unknown everywhere and point to the new form" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const hint = "Run 'hanu --help' (or 'hanu <command> --help') for usage.\n";
+    const cases = [_]struct { argv: []const Text, err: Text }{
+        .{ .argv = &.{ "hanu", "log", "sid" }, .err = "error: unknown command 'log'\nDid you mean 'hanu session log'?\n" ++ hint },
+        .{ .argv = &.{ "hanu", "models", "--json" }, .err = "error: unknown command 'models'\nDid you mean 'hanu model list'?\n" ++ hint },
+        .{ .argv = &.{ "hanu", "models", "-m", "x" }, .err = "error: unknown command 'models'\nDid you mean 'hanu model list'?\n" ++ hint },
+        .{ .argv = &.{ "hanu", "skills" }, .err = "error: unknown command 'skills'\nDid you mean 'hanu skill list'?\n" ++ hint },
+        .{ .argv = &.{ "hanu", "help", "models" }, .err = "error: unknown command 'models'\nDid you mean 'hanu model list'?\n" ++ hint },
+    };
+    for ([_]bool{ true, false }) |tty| for (cases) |c| {
+        const r = try testStart(a, c.argv, tty);
+        t.expectEqualStrings(c.err, r.err) catch |e| {
+            std.debug.print("argv: {s}\n", .{show(a, c.argv)});
+            return e;
+        };
+        try t.expect(r.code == 2 and r.out.len == 0);
+    };
+    // A first message that happens to be an old command word still works after --.
+    try t.expectEqualStrings("models", (try testParse(a, &.{ "hanu", "--", "models" }, true)).prompt.?);
+}
+
+test "-c continues at the top level and picks a column after an object action" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const bare = try testParse(a, &.{ "hanu", "-c" }, true);
+    try t.expect(bare.action == .run and bare.cont and bare.columns.len == 0 and bare.prompt == null);
+    // At the top level -c takes no value: the next word is the first message.
+    const msg = try testParse(a, &.{ "hanu", "-c", "id" }, true);
+    try t.expect(msg.cont and eq(u8, msg.prompt.?, "id"));
+    const once = try testParse(a, &.{ "hanu", "advisor", "--continue", "-p", "go" }, false);
+    try t.expect(once.cont and once.role == .advisor and once.print_once);
+    try t.expect((try testParse(a, &.{ "hanu", "-c" }, false)).cont);
+    const cols = try testParse(a, &.{ "hanu", "session", "list", "-c", "id" }, false);
+    try t.expect(!cols.cont and cols.columns.len == 1);
+    try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "session", "list", "-c" }, false));
+    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "session", "log", "sid", "-c", "id" }, false));
+    try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "-c", "--continue" }, true));
+}
+
+test "new sessions take a name and a caller-chosen id; -C comes first" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const named = try testParse(a, &.{ "hanu", "-C", "/w", "-n", "flaky test", "--session-id", "run-7", "-p", "x" }, false);
+    try t.expectEqualStrings("flaky test", named.name.?);
+    try t.expectEqualStrings("run-7", named.new_id.?);
+    try t.expectEqualStrings("/w", named.cwd.?);
+    try t.expectError(error.InvalidSession, testParse(a, &.{ "hanu", "--session-id", "a/b", "-p", "x" }, false));
+    try t.expectError(error.InvalidName, testParse(a, &.{ "hanu", "-n", "bad\nname", "-p", "x" }, false));
+    try t.expectError(error.InvalidName, testParse(a, &.{ "hanu", "-n", "\u{202e}x", "-p", "x" }, false));
+    try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "--resume", "s", "-n", "x" }, false));
+    try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "-c", "--session-id", "x" }, true));
+    try t.expectError(error.MisplacedOption, testParse(a, &.{ "hanu", "session", "list", "-C", "/w" }, false));
+    try t.expectError(error.MisplacedOption, testParse(a, &.{ "hanu", "-p", "x", "--cwd", "/w" }, false));
+    try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "-C" }, false));
+    // -C alone behaves like a bare hanu: help without a terminal, the TUI with one.
+    try t.expect((try testParse(a, &.{ "hanu", "-C", "/w" }, false)).action == .help);
+    try t.expectEqualStrings("/w", (try testParse(a, &.{ "hanu", "-C", "/w" }, true)).cwd.?);
+}
+
+test "object usage errors name the problem and the command" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const top = "Run 'hanu --help' (or 'hanu <command> --help') for usage.\n";
+    const cases = [_]struct { argv: []const Text, tty: bool = false, err: Text }{
+        .{ .argv = &.{ "hanu", "modle" }, .err = "error: unknown command 'modle'\nDid you mean 'model'?\n" ++ top },
+        .{ .argv = &.{ "hanu", "sesion", "list" }, .err = "error: unknown command 'sesion'\nDid you mean 'session'?\n" ++ top },
+        .{ .argv = &.{ "hanu", "session", "lst" }, .err = "error: unknown action 'lst' for 'hanu session'\nDid you mean 'list'?\nRun 'hanu session --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "session" }, .err = "error: missing action for 'hanu session': list show log rm prune export\nRun 'hanu session --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "config", "-f", "json" }, .err = "error: missing action for 'hanu config': show get set\nRun 'hanu config --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "session", "show" }, .err = "error: 'hanu session show' needs SESSION\nRun 'hanu session show --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "config", "set", "theme" }, .err = "error: 'hanu config set' needs VALUE\nRun 'hanu config set --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "session", "prune" }, .err = "error: 'hanu session prune' needs --older DURATION\nRun 'hanu session prune --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "session", "prune", "--older", "30x" }, .err = "error: invalid duration '30x': use a whole number followed by m, h, d or w, like 30d\nRun 'hanu session prune --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "session", "list", "-c", "nme" }, .err = "error: unknown column 'nme' for 'hanu session list'\nDid you mean 'name'?\nColumns: id name last_activity role model first_message status launch_path head branch turns complete\nRun 'hanu session list --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "session", "list", "-f", "yaml" }, .err = "error: invalid format 'yaml' for 'hanu session list': use table or json\nRun 'hanu session list --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "session", "export", "sid", "-f", "table" }, .err = "error: invalid format 'table' for 'hanu session export': use json or md\nRun 'hanu session export --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "session", "rm", "../x" }, .err = "error: invalid session id '../x'\nRun 'hanu session rm --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "session", "rm", "a", "b" }, .err = "error: unexpected argument 'b'\nRun 'hanu session rm --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "config", "set", "base_url", "http://x", "--project" }, .err = "error: 'base_url' is a user-only key; .hanu/config.json cannot set it\nRun 'hanu config set --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "config", "set", "--project", "extra_headers", "{}" }, .err = "error: 'extra_headers' is a user-only key; .hanu/config.json cannot set it\nRun 'hanu config set --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "config", "get", "them" }, .err = "error: unknown config key 'them'\nDid you mean 'theme'?\nRun 'hanu config get --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "model", "list", "-p", "x" }, .err = "error: option '-p' does not apply to 'hanu model list'\nRun 'hanu model list --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "model", "list", "--ofline" }, .err = "error: unknown option '--ofline'\nDid you mean '--offline'?\nRun 'hanu model list --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "model", "list", "--offline", "--refresh" }, .err = "error: '--offline' and '--refresh' cannot be combined\nRun 'hanu model list --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "model", "list", "--base-url", "a", "--base-url", "b" }, .err = "error: option '--base-url' is given more than once\nRun 'hanu model list --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "session", "list", "-C", "x" }, .err = "error: '-C' must come first, as in 'hanu -C DIR session list'\nRun 'hanu session list --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "--resume" }, .err = "error: '--resume' needs a session id; 'hanu session list' shows the sessions here\n" ++ top },
+        .{ .argv = &.{ "hanu", "--resume", "-p", "x" }, .err = "error: '--resume' needs a session id; 'hanu session list' shows the sessions here\n" ++ top },
+        .{ .argv = &.{ "hanu", "-c", "--resume", "s" }, .tty = true, .err = "error: '-c' and '--resume' cannot be combined\n" ++ top },
+        .{ .argv = &.{ "hanu", "help", "session", "lst" }, .err = "error: unknown action 'lst' for 'hanu session'\nDid you mean 'list'?\nRun 'hanu session --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "help", "session", "list", "x" }, .err = "error: unexpected argument 'x'\nRun 'hanu session list --help' for usage.\n" },
+    };
+    for (cases) |c| {
+        const r = try testStart(a, c.argv, c.tty);
+        t.expectEqualStrings(c.err, r.err) catch |e| {
+            std.debug.print("argv: {s}\n", .{show(a, c.argv)});
+            return e;
+        };
+        try t.expect(r.code == 2 and r.out.len == 0);
+    }
+}
+
+test "help OBJECT [ACTION] prints the same page as --help" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pairs = [_][2][]const Text{
+        .{ &.{ "hanu", "help" }, &.{ "hanu", "--help" } },
+        .{ &.{ "hanu", "help", "session" }, &.{ "hanu", "session", "--help" } },
+        .{ &.{ "hanu", "help", "session", "list" }, &.{ "hanu", "session", "list", "--help" } },
+        .{ &.{ "hanu", "help", "session", "list" }, &.{ "hanu", "session", "list", "-c", "id", "-h" } },
+        .{ &.{ "hanu", "help", "model", "show" }, &.{ "hanu", "model", "show", "x", "-h" } },
+        .{ &.{ "hanu", "help", "config", "set" }, &.{ "hanu", "config", "set", "--project", "--help" } },
+        .{ &.{ "hanu", "help", "config" }, &.{ "hanu", "config", "nope", "-h" } },
+        .{ &.{ "hanu", "help", "task" }, &.{ "hanu", "task", "--help" } },
+        .{ &.{ "hanu", "help", "advisor" }, &.{ "hanu", "advisor", "-h" } },
+    };
+    for (pairs) |p| {
+        const x = try testStart(a, p[0], false);
+        const y = try testStart(a, p[1], false);
+        t.expect(x.code == 0 and y.code == 0 and x.err.len == 0 and eq(u8, x.out, y.out)) catch |e| {
+            std.debug.print("{s} vs {s}:\n{s}\n---\n{s}{s}\n", .{ show(a, p[0]), show(a, p[1]), x.out, y.out, y.err });
+            return e;
+        };
+    }
+    for (std.meta.tags(Command)) |c| {
+        const page = help(.{ .command = c });
+        try t.expect(std.mem.startsWith(u8, page, "Usage: hanu "));
+        try t.expect(std.mem.indexOf(u8, page, spec(c).example) != null);
+        try t.expect(std.mem.indexOf(u8, help(.{ .object = spec(c).object }), spec(c).brief) != null);
+        // Pages fit an 80-column terminal.
+        var lines = std.mem.splitScalar(u8, page, '\n');
+        while (lines.next()) |line| try t.expect(output.width(line) <= 80);
+    }
+    const list = help(.{ .command = .session_list });
+    try t.expect(std.mem.indexOf(u8, list, "Usage: hanu session list [-f table|json] [-c COLUMN]...\n") != null);
+    try t.expect(std.mem.indexOf(u8, list, "Table default: id, name, last_activity, role, model, first_message\n") != null);
+}
+
+test "chat lines parse as before" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const Want = struct {
+        argv: []const Text,
+        tty: bool = false,
+        action: Action,
+        role: ?Role = null,
+        session: ?Text = null,
+        prompt: ?Text = null,
+        json: bool = false,
+        once: bool = false,
+        flags: []const Text = &.{},
+    };
+    const cases = [_]Want{
+        .{ .argv = &.{"hanu"}, .tty = true, .action = .run },
+        .{ .argv = &.{ "hanu", "fix it" }, .tty = true, .action = .run, .prompt = "fix it" },
+        .{ .argv = &.{ "hanu", "--", "session" }, .tty = true, .action = .run, .prompt = "session" },
+        .{ .argv = &.{ "hanu", "advisor" }, .tty = true, .action = .run, .role = .advisor },
+        .{ .argv = &.{ "hanu", "-p", "explain" }, .action = .run, .prompt = "explain", .once = true },
+        .{ .argv = &.{ "hanu", "-p", "list", "--json-events" }, .action = .run, .prompt = "list", .once = true, .json = true },
+        .{ .argv = &.{ "hanu", "--resume", "sid" }, .action = .run, .session = "sid" },
+        .{ .argv = &.{ "hanu", "--resume", "sid", "-p", "/rewind 3" }, .action = .run, .session = "sid", .prompt = "/rewind 3", .once = true },
+        .{ .argv = &.{ "hanu", "--model", "m", "--effort", "high", "-p", "x" }, .action = .run, .prompt = "x", .once = true, .flags = &.{ "--model", "m", "--effort", "high" } },
+        .{ .argv = &.{ "hanu", "--no-auto-retry", "--retry-max", "3", "-p", "x" }, .action = .run, .prompt = "x", .once = true, .flags = &.{ "--no-auto-retry", "--retry-max", "3" } },
+        .{ .argv = &.{ "hanu", "--theme", "dawn" }, .tty = true, .action = .run, .flags = &.{ "--theme", "dawn" } },
+        .{ .argv = &.{ "hanu", "probe", "--transport", "ws" }, .action = .probe, .flags = &.{ "--transport", "ws" } },
+        .{ .argv = &.{ "hanu", "task", "watch", "--timeout-s", "60", "--", "make test" }, .action = .task, .flags = &.{ "watch", "--timeout-s", "60", "--", "make test" } },
+    };
+    for (cases) |w| {
+        const got = try testParse(a, w.argv, w.tty);
+        try t.expectEqual(w.action, got.action);
+        try t.expectEqual(w.role, got.role);
+        try t.expectEqual(w.json, got.json);
+        try t.expectEqual(w.once, got.print_once);
+        if (w.session) |s| try t.expectEqualStrings(s, got.session.?) else try t.expect(got.session == null);
+        if (w.prompt) |s| try t.expectEqualStrings(s, got.prompt.?) else try t.expect(got.prompt == null);
+        try t.expectEqual(w.flags.len, got.flags.len);
+        for (w.flags, got.flags) |x, y| try t.expectEqualStrings(x, y);
+    }
+    try t.expectEqualStrings("agent", (try testParse(a, &.{ "hanu", "--", "agent" }, true)).prompt.?);
+    try t.expect((try testParse(a, &.{ "hanu", "advisor", "x", "--resume", "sid" }, true)).role == .advisor);
+    try t.expectError(error.MissingPrompt, testParse(a, &.{ "hanu", "agent" }, false));
+    try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "agent", "--model", "-p", "x" }, true));
+    try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "agent", "x", "-p", "y" }, true));
+    try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "probe", "--effort", "low", "--reasoning-effort", "low" }, false));
+    try t.expectEqual(2, (try testParse(a, &.{ "hanu", "--store", "--no-store", "-p", "x" }, false)).flags.len);
+    try t.expectEqual(4, (try testParse(a, &.{ "hanu", "model", "list", "--extra-headers", "{}", "--extra-headers", "{}" }, false)).flags.len);
+    for ([_]Text{ "-p", "--resume", "--effort", "--theme", "--json-events", "--model" }) |flag| try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "model", "list", flag }, false));
+}
+
+test "-h and --help print the help of their command in any option position" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const top = "Usage: hanu [-C DIR] [agent|advisor]";
     const cases = [_]struct { argv: []const Text, head: Text }{
         .{ .argv = &.{ "hanu", "-h" }, .head = top },
         .{ .argv = &.{ "hanu", "--help" }, .head = top },
+        .{ .argv = &.{ "hanu", "-C", "/x", "--help" }, .head = top },
         .{ .argv = &.{ "hanu", "-p", "x", "--help" }, .head = top },
         .{ .argv = &.{ "hanu", "--modle", "x", "-h" }, .head = top },
-        .{ .argv = &.{ "hanu", "agent", "x", "--help" }, .head = "Usage: hanu [agent]" },
-        .{ .argv = &.{ "hanu", "advisor", "-h" }, .head = "Usage: hanu advisor" },
-        .{ .argv = &.{ "hanu", "models", "--json", "-h" }, .head = "Usage: hanu models" },
+        .{ .argv = &.{ "hanu", "agent", "x", "--help" }, .head = "Usage: hanu [-C DIR] [agent]" },
+        .{ .argv = &.{ "hanu", "advisor", "-h" }, .head = "Usage: hanu [-C DIR] advisor" },
+        .{ .argv = &.{ "hanu", "model", "list", "--offline", "-h" }, .head = "Usage: hanu model list" },
         .{ .argv = &.{ "hanu", "probe", "--help" }, .head = "Usage: hanu probe" },
-        .{ .argv = &.{ "hanu", "skills", "-h" }, .head = "Usage: hanu skills" },
-        .{ .argv = &.{ "hanu", "log", "--help" }, .head = "Usage: hanu log" },
-        .{ .argv = &.{ "hanu", "log", "sid", "-h" }, .head = "Usage: hanu log" },
+        .{ .argv = &.{ "hanu", "skill", "-h" }, .head = "Usage: hanu skill <action>" },
+        .{ .argv = &.{ "hanu", "session", "log", "--help" }, .head = "Usage: hanu session log SESSION" },
+        .{ .argv = &.{ "hanu", "session", "log", "sid", "-h" }, .head = "Usage: hanu session log SESSION" },
         .{ .argv = &.{ "hanu", "task", "--help" }, .head = "Usage: hanu task" },
         .{ .argv = &.{ "hanu", "task", "watch", "-h", "--", "make" }, .head = "Usage: hanu task" },
     };
     for ([_]bool{ true, false }) |tty| for (cases) |c| {
         const r = try testStart(a, c.argv, tty);
         t.expect(r.code == 0 and r.err.len == 0) catch |e| {
-            std.debug.print("{s}: code={?d} err={s}\n", .{ try std.mem.join(a, " ", c.argv), r.code, r.err });
+            std.debug.print("{s}: code={?d} err={s}\n", .{ show(a, c.argv), r.code, r.err });
             return e;
         };
         try t.expect(std.mem.indexOf(u8, r.out, c.head) != null);
-        // Verb help is short and differs from the top-level text.
         if (c.head.ptr != top.ptr) try t.expect(std.mem.indexOf(u8, r.out, top) == null);
     };
     // Literal text is never an option: the -p value, after --, and a task command.
@@ -689,7 +1412,7 @@ test "-V and --version print the build version and exit 0" {
     for ([_][]const Text{
         &.{ "hanu", "-V" },
         &.{ "hanu", "--version" },
-        &.{ "hanu", "models", "--version" },
+        &.{ "hanu", "model", "list", "--version" },
         &.{ "hanu", "-p", "x", "-V" },
     }) |argv| {
         const r = try testStart(a, argv, false);
@@ -698,107 +1421,55 @@ test "-V and --version print the build version and exit 0" {
     }
 }
 
-test "usage errors name the argument, suggest a near match and exit 2 on stderr" {
+test "chat usage errors name the argument, suggest a near match and exit 2 on stderr" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const hint = "Run 'hanu --help' (or 'hanu <verb> --help') for usage.\n";
+    const hint = "Run 'hanu --help' (or 'hanu <command> --help') for usage.\n";
     const cases = [_]struct { argv: []const Text, tty: bool = false, err: Text }{
         .{ .argv = &.{ "hanu", "--modle", "x" }, .err = "error: unknown option '--modle'\nDid you mean '--model'?\n" ++ hint },
         .{ .argv = &.{ "hanu", "-p", "x", "--model" }, .err = "error: option '--model' needs a value\n" ++ hint },
-        .{ .argv = &.{ "hanu", "modle" }, .err = "error: unknown command 'modle'\nDid you mean 'models'?\n" ++ hint },
         .{ .argv = &.{ "hanu", "foo" }, .err = "error: unknown command 'foo'\n" ++ hint },
         .{ .argv = &.{ "hanu", "--xyzzy" }, .err = "error: unknown option '--xyzzy'\n" ++ hint },
         .{ .argv = &.{ "hanu", "-v" }, .err = "error: unknown option '-v'\nDid you mean '-V'?\n" ++ hint },
         .{ .argv = &.{ "hanu", "--theme" }, .tty = true, .err = "error: option '--theme' needs a value\n" ++ hint },
-        .{ .argv = &.{ "hanu", "models", "--jsno" }, .err = "error: unknown option '--jsno'\nDid you mean '--json'?\nRun 'hanu models --help' for usage.\n" },
-        .{ .argv = &.{ "hanu", "models", "-p", "x" }, .err = "error: option '-p' does not apply to 'hanu models'\nRun 'hanu models --help' for usage.\n" },
-        .{ .argv = &.{ "hanu", "models", "--base-url", "a", "--base-url", "b" }, .err = "error: option '--base-url' is given more than once\nRun 'hanu models --help' for usage.\n" },
-        .{ .argv = &.{ "hanu", "models", "--offline", "--refresh" }, .err = "error: '--offline' and '--refresh' cannot be combined\nRun 'hanu models --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "agent" }, .err = "error: no prompt: use -p PROMPT or --resume SESSION\nRun 'hanu agent --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "-p", "x", "extra" }, .err = "error: unexpected argument 'extra'\n" ++ hint },
         .{ .argv = &.{ "hanu", "--resume", "a/b" }, .err = "error: invalid session id 'a/b'\n" ++ hint },
-        .{ .argv = &.{ "hanu", "log" }, .err = "error: 'hanu log' needs exactly one SESSION\nRun 'hanu log --help' for usage.\n" },
     };
     for (cases) |c| {
         const r = try testStart(a, c.argv, c.tty);
         t.expectEqualStrings(c.err, r.err) catch |e| {
-            std.debug.print("argv: {s}\n", .{try std.mem.join(a, " ", c.argv)});
+            std.debug.print("argv: {s}\n", .{show(a, c.argv)});
             return e;
         };
         try t.expect(r.code == 2 and r.out.len == 0);
     }
 }
 
-test "valid command lines parse as before" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const Want = struct {
-        argv: []const Text,
-        tty: bool = false,
-        action: @TypeOf(@as(Args, .{}).action),
-        role: ?Role = null,
-        session: ?Text = null,
-        prompt: ?Text = null,
-        json: bool = false,
-        once: bool = false,
-        flags: []const Text = &.{},
-    };
-    const cases = [_]Want{
-        .{ .argv = &.{"hanu"}, .tty = true, .action = .run },
-        .{ .argv = &.{ "hanu", "fix it" }, .tty = true, .action = .run, .prompt = "fix it" },
-        .{ .argv = &.{ "hanu", "--", "models" }, .tty = true, .action = .run, .prompt = "models" },
-        .{ .argv = &.{ "hanu", "advisor" }, .tty = true, .action = .run, .role = .advisor },
-        .{ .argv = &.{ "hanu", "-p", "explain" }, .action = .run, .prompt = "explain", .once = true },
-        .{ .argv = &.{ "hanu", "-p", "list", "--json-events" }, .action = .run, .prompt = "list", .once = true, .json = true },
-        .{ .argv = &.{ "hanu", "--resume", "sid" }, .action = .run, .session = "sid" },
-        .{ .argv = &.{ "hanu", "--resume", "sid", "-p", "/rewind 3" }, .action = .run, .session = "sid", .prompt = "/rewind 3", .once = true },
-        .{ .argv = &.{ "hanu", "--model", "m", "--effort", "high", "-p", "x" }, .action = .run, .prompt = "x", .once = true, .flags = &.{ "--model", "m", "--effort", "high" } },
-        .{ .argv = &.{ "hanu", "--no-auto-retry", "--retry-max", "3", "-p", "x" }, .action = .run, .prompt = "x", .once = true, .flags = &.{ "--no-auto-retry", "--retry-max", "3" } },
-        .{ .argv = &.{ "hanu", "--theme", "dawn" }, .tty = true, .action = .run, .flags = &.{ "--theme", "dawn" } },
-        .{ .argv = &.{ "hanu", "probe", "--transport", "ws" }, .action = .probe, .flags = &.{ "--transport", "ws" } },
-        .{ .argv = &.{ "hanu", "skills" }, .action = .skills },
-        .{ .argv = &.{ "hanu", "log", "sid" }, .action = .log, .session = "sid" },
-        .{ .argv = &.{ "hanu", "task", "watch", "--timeout-s", "60", "--", "make test" }, .action = .task, .flags = &.{ "watch", "--timeout-s", "60", "--", "make test" } },
-    };
-    for (cases) |w| {
-        const got = try testParse(a, w.argv, w.tty);
-        try t.expectEqual(w.action, got.action);
-        try t.expectEqual(w.role, got.role);
-        try t.expectEqual(w.json, got.json);
-        try t.expectEqual(w.once, got.print_once);
-        if (w.session) |s| try t.expectEqualStrings(s, got.session.?) else try t.expect(got.session == null);
-        if (w.prompt) |s| try t.expectEqualStrings(s, got.prompt.?) else try t.expect(got.prompt == null);
-        try t.expectEqual(w.flags.len, got.flags.len);
-        for (w.flags, got.flags) |x, y| try t.expectEqualStrings(x, y);
-    }
-}
-
-test "option values keep -h and -V as text; help follows the verb's grammar" {
+test "option values keep -h and -V as text; help follows the command's grammar" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     for ([_][]const Text{
         &.{ "hanu", "--model", "-h" },
-        &.{ "hanu", "models", "--offline", "-m", "-V" },
+        &.{ "hanu", "session", "list", "-c", "-V" },
         &.{ "hanu", "-p", "x", "--effort", "-V" },
         &.{ "hanu", "task", "watch", "--timeout-s", "-h", "--", "true" },
     }) |argv| {
         const r = try testStart(a, argv, false);
         t.expect(r.out.len == 0) catch |e| {
-            std.debug.print("{s}: printed {s}\n", .{ try std.mem.join(a, " ", argv), r.out });
+            std.debug.print("{s}: printed {s}\n", .{ show(a, argv), r.out });
             return e;
         };
     }
     try t.expectEqualStrings("-h", (try testStart(a, &.{ "hanu", "--resume", "-h" }, false)).args.?.session.?);
     try t.expectEqualStrings("--help", (try testStart(a, &.{ "hanu", "agent", "-p", "--help" }, false)).args.?.prompt.?);
-    // models takes no prompt, so -p does not swallow the help request.
-    const models = try testStart(a, &.{ "hanu", "models", "-p", "--help" }, false);
-    try t.expect(models.code == 0 and std.mem.startsWith(u8, models.out, "Usage: hanu models"));
+    // model list takes no prompt, so -p does not swallow the help request.
+    const models = try testStart(a, &.{ "hanu", "model", "list", "-p", "--help" }, false);
+    try t.expect(models.code == 0 and std.mem.startsWith(u8, models.out, "Usage: hanu model list"));
 }
 
 test "malformed task requests are usage errors" {
@@ -830,7 +1501,7 @@ test "diagnostics escape control bytes in quoted arguments" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const hint = "Run 'hanu --help' (or 'hanu <verb> --help') for usage.\n";
+    const hint = "Run 'hanu --help' (or 'hanu <command> --help') for usage.\n";
     try t.expectEqualStrings("error: unknown option '--bad\\x0aforged'\n" ++ hint, (try testStart(a, &.{ "hanu", "--bad\nforged" }, false)).err);
     try t.expectEqualStrings("error: unknown command '\\x1b[2J\\x7f\\\\'\n" ++ hint, (try testStart(a, &.{ "hanu", "\x1b[2J\x7f\\" }, false)).err);
     try t.expectEqualStrings("error: unknown command '\\xc2\\x9b修复'\n" ++ hint, (try testStart(a, &.{ "hanu", "\u{9b}修复" }, false)).err);
@@ -841,7 +1512,9 @@ test "diagnostics escape control bytes in quoted arguments" {
 test "help lists every HANU_* setting and the user-only keys" {
     const t = std.testing;
     for ([_]Text{ "HANU_STORE", "HANU_WS_SOFT_TTL_S", "HANU_WS_IDLE_TTL_S", "HANU_EXTRA_HEADERS", "User-only keys: base_url, api_key_env, extra_headers, aa_api_key_env" }) |want|
-        try t.expect(std.mem.indexOf(u8, help(null), want) != null);
-    try t.expect(std.mem.indexOf(u8, help(.probe), "--reasoning-effort") != null);
-    try t.expect(std.mem.indexOf(u8, help(.agent), "themes/<name>.json") == null);
+        try t.expect(std.mem.indexOf(u8, help(.top), want) != null);
+    try t.expect(std.mem.indexOf(u8, help(.{ .verb = .probe }), "--reasoning-effort") != null);
+    try t.expect(std.mem.indexOf(u8, help(.{ .verb = .agent }), "themes/<name>.json") == null);
+    // Every user-only key in config is listed in the help line and refused by set --project.
+    for (config.keys) |k| if (k.user_only) try t.expect(std.mem.indexOf(u8, help(.top), k.name) != null);
 }

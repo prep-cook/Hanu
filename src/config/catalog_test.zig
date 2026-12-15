@@ -229,7 +229,9 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
     try env.put(config.default_aa_env, aa_secret);
     const cfg = try config.resolve(a, io, tmp.dir, &env, &.{}, .models);
     var out: Io.Writer.Allocating = .init(a);
-    try t.expectEqual(0, try config.models.run(a, io, cfg, &env, .{ .offline = true, .json = true }, &out.writer));
+    const r = try config.models.report(a, io, cfg, &env, .{ .offline = true });
+    try t.expectEqual(0, r.code());
+    try r.writeJson(&out.writer);
     for ([_]Text{ gateway_secret, aa_secret, "astra-mini" }) |marker| try t.expect(std.mem.find(u8, out.written(), marker) == null);
     for ([_]Text{ "\"level\":\"max\"", "\"level\":\"none\"", "\"supported\":null", "\"context_window\":null" }) |value| try t.expect(std.mem.find(u8, out.written(), value) != null);
     try g.quiet();
@@ -378,7 +380,9 @@ const Output = struct {
 
 fn query(a: std.mem.Allocator, cfg: config.Config, env: *const std.process.Environ.Map, q: config.models.Query, code: u8) !Output {
     var out: Io.Writer.Allocating = .init(a);
-    try t.expectEqual(code, try config.models.run(a, io, cfg, env, q, &out.writer));
+    const r = try config.models.report(a, io, cfg, env, q);
+    try t.expectEqual(code, r.code());
+    try r.writeJson(&out.writer);
     const reply = try std.json.parseFromSliceLeaky(Output, a, out.written(), .{ .ignore_unknown_fields = true });
     try t.expectEqual(1, reply.version);
     try t.expectEqualDeep(q.id, reply.query);
@@ -418,7 +422,6 @@ test "detail 404 is local: A then list then B; a 5xx is not a negative observati
         var server = try io.concurrent(Peer.serve, .{ &g, 1, case.status });
         defer _ = server.cancel(io) catch {};
         const reply = try query(a, cfg, &env, .{
-            .json = true,
             .id = case.id,
             .refresh = case.refresh,
         }, @intFromBool(case.result == null));
@@ -461,12 +464,12 @@ test "one observation drives rollback, exact hits, unlisted static rows and deta
     try env.put("HANU_API_KEY", gateway_secret);
     var cfg = try config.resolve(a, io, tmp.dir, &env, &.{}, .models);
     try cfg.directory.put(a, "static", .{});
-    const hit = try query(a, cfg, &env, .{ .id = id, .json = true }, 0);
+    const hit = try query(a, cfg, &env, .{ .id = id }, 0);
     try t.expectEqualStrings("unit", hit.models[0].owned_by.?);
     try t.expectEqualStrings("listed", hit.models[0].availability);
     try t.expectEqual(now - 50, hit.sources.gateway.fetched_at.?);
     for ([_]?Text{ null, "static" }) |target| {
-        const result = try query(a, cfg, &env, .{ .offline = true, .json = true, .id = target }, 0);
+        const result = try query(a, cfg, &env, .{ .offline = true, .id = target }, 0);
         try t.expect(result.sources.gateway.state == .fresh);
         for (result.models) |item| {
             if (eq(u8, item.id, "static")) {

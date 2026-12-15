@@ -899,7 +899,7 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     var tty = try v.tty.PosixTty.init(io, &ttybuf);
     defer {
         tty.deinit();
-        out.print("Hanu session {s} · hanu --resume {s} · hanu log {s}\n", .{ opts.session_id, opts.session_id, opts.session_id }) catch {};
+        out.print("Hanu session {s} · hanu --resume {s} · hanu session log {s}\n", .{ opts.session_id, opts.session_id, opts.session_id }) catch {};
         out.flush() catch {};
     }
     var vx = try v.init(io, gpa, base, .{ .kitty_keyboard_flags = .{ .report_all_as_ctl_seqs = false, .report_text = false } });

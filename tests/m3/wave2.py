@@ -162,7 +162,7 @@ hanu task watch -- 'until test -e right; do sleep .01; done; echo "$PWD:$TEST_EX
             body = lab.wires[-1][1]
             assert users(body) == ['run'] and sum(x.get('role') == 'developer' for x in body['input']) == index
         assert not meta(sd)['pending_bg'] and meta(sd)['auto_used'] == 2
-        results = [n['kind']['background_result'] for n in lab.cli('log', sd.name) if 'background_result' in n['kind']]
+        results = [n['kind']['background_result'] for n in lab.cli('session', 'log', sd.name) if 'background_result' in n['kind']]
         assert len(results) == 2 and len(lab.wires) == 4 and not (project / 'BAD').exists()
         assert {r['id']: (sd / r['archive']).read_text() for r in results} == {
             'bg-2-2-1': f'{project}:first\n', 'bg-2-3-1': f'{project}/sub:second\n'}

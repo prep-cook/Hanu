@@ -19,7 +19,7 @@ const advisor =
     \\Do small tasks directly. Delegate only when it improves the result.
     \\Split independent work by ownership; never assign overlapping writes.
     \\Give each agent a bounded brief, inputs, deliverable, and stop condition.
-    \\Use hanu models and hanu models -m ID to compare feasible choices.
+    \\Use hanu model list and hanu model show ID to compare feasible choices.
     \\Choose model and effort for the work, balancing evidence, cost, and latency.
     \\Treat benchmark variants as estimates, not proof of gateway support.
     \\In an interactive terminal (e.g. via hc), use hanu agent --model ID --effort LEVEL.

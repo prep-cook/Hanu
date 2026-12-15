@@ -73,7 +73,7 @@ def positive():
         receipt, = fx.outputs(continuation)
         text = receipt['output']
         assert text.startswith('darwin-ok\n[meter ') and ' soft=100000(150%) ' in text, text
-        history = lab.cli('log', sid)
+        history = lab.cli('session', 'log', sid)
         kinds = [row['kind'] for row in history]
         assert kinds[0]['session_init']['initial_shell']['cwd'] == str(fx.project)
         assert [k['user_message']['text'] for k in kinds if 'user_message' in k] == ['SMOKE']
@@ -82,7 +82,7 @@ def positive():
         assert tool['exit_code'] == 0 and not tool.get('timed_out') and not tool.get('cancelled'), tool
         assert text.endswith('result=exit:0]'), text
         assert kinds[-1]['model_turn']['assistant_text'] == 'committed'
-        print(f'WS: two frames, {text!r}; hanu log {sid}: committed through #{history[-1]["id"]}')
+        print(f'WS: two frames, {text!r}; hanu session log {sid}: committed through #{history[-1]["id"]}')
 
 
 def group_gone(pgid):
