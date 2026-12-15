@@ -385,6 +385,8 @@ With `--json-events`, stdin accepts one object with exactly one key per line: `{
 
 The first output line is `{"start":{...}}`, reporting schema, version, session ID, launch path, model, effort, role and recovered state. If startup fails, the only record is `{"start_error":{"schema":2,"code":"MissingCredential","message":"missing credential; no request sent"}}` (example). With `-p PROMPT` a turn starts immediately; without it Hanu waits for stdin. Turns share one session and can reuse one WS segment. A written `result` ends the turn, before navigation or idle status. EOF lets the active turn finish and drains queued lines in order; controls emit no `result`.
 
+While idle, accepting a user line reserves the next turn before the controller starts it. A following cancel can cancel that turn, and a following user line is steering for it.
+
 ```jsonl
 {"result":{"schema":2,"turn":1,"status":"done","stop_reason":"done","effects_unknown":false,"error":null,"limits_crossed":[],"input_tokens":3,"output_tokens":2,"cached_tokens":0,"cost_microusd":12,"duration_ms":15,"session_id":"turn-session","head":4,"limits":null,"handoff":null,"handoff_error":null}}
 ```

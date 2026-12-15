@@ -268,6 +268,7 @@ fn inputLines(r: *rt, in: Io.File) error{TuiOnly}!void {
 const Pending = struct {
     command: rt.Command,
     text: ?[]const u8 = null,
+    for_start: bool = false,
 
     fn copy(a: std.mem.Allocator, cmd: rt.Command) !Pending {
         return switch (cmd) {
@@ -297,6 +298,7 @@ const Controller = struct {
     first: usize = 0,
     len: usize = 0,
     active: bool = false,
+    starting: bool = false,
     cancel_posted: bool = false,
     eof: bool = false,
     interrupted: bool = false,
@@ -319,19 +321,36 @@ const Controller = struct {
         defer c.turn_lock.unlock(io);
         if (cmd == .cancel) {
             if (!c.active) return View.emit(c.v, .{ .diagnostic = "NoActiveTurn" });
-            if (c.cancel_posted) return;
-            try c.r.post(.cancel);
-            c.cancel_posted = true;
-            return;
-        }
-        // New input must not overtake rows already waiting for their own turn.
-        if (c.active and !c.cancel_posted and c.len == 0) {
-            if (c.r.post(cmd)) |_| return else |err| if (err != error.QueueFull) return err;
+            return c.requestCancel();
         }
         while (c.len == c.pending.len) try c.changed.wait(io, &c.turn_lock);
-        c.pending[(c.first + c.len) % c.pending.len] = try .copy(c.r.gpa, cmd);
+        // New input must not overtake rows already waiting for their own turn.
+        if (c.active and !c.starting and !c.cancel_posted and c.len == 0) {
+            if (c.r.post(cmd)) |_| return else |err| if (err != error.QueueFull) return err;
+        }
+        var p = try Pending.copy(c.r.gpa, cmd);
+        if (cmd == .steer and !c.active and !c.hasPendingUser() and !c.r.queue.hasSteering(io)) {
+            c.active = true;
+            c.starting = true;
+        }
+        p.for_start = c.starting and !c.cancel_posted;
+        c.pending[(c.first + c.len) % c.pending.len] = p;
         c.len += 1;
         c.changed.broadcast(io);
+    }
+
+    fn hasPendingUser(c: *const Controller) bool {
+        for (0..c.len) |i| {
+            if (c.pending[(c.first + i) % c.pending.len].command == .steer) return true;
+        }
+        return false;
+    }
+
+    fn requestCancel(c: *Controller) !void {
+        if (c.cancel_posted) return;
+        // Earlier idle controls still own the mailbox until the start is claimed.
+        if (!c.starting) try c.r.post(.cancel);
+        c.cancel_posted = true;
     }
 
     fn finishInput(c: *Controller) void {
@@ -348,10 +367,7 @@ const Controller = struct {
         defer c.turn_lock.unlock(io);
         c.interrupted = true;
         c.changed.broadcast(io);
-        if (c.active and !c.cancel_posted) {
-            try c.r.post(.cancel);
-            c.cancel_posted = true;
-        }
+        if (c.active) try c.requestCancel();
     }
 
     fn turn(c: *Controller, initial: ?[]const u8) !u8 {
@@ -387,15 +403,26 @@ const Controller = struct {
         try c.turn_lock.lock(r.io);
         defer c.turn_lock.unlock(r.io);
         if (c.interrupted) return null;
-        _ = try r.takeSteering();
-        if (r.steered != 0) {
+        if (!c.starting and try r.takeSteering()) {
             c.active = true;
             return .steering;
         }
         while (c.len == 0 and !c.eof and !c.interrupted) try c.changed.wait(r.io, &c.turn_lock);
         if (c.interrupted or c.len == 0) return null;
         const p = c.pop();
-        c.active = p.command == .steer;
+        errdefer p.free(r.gpa);
+        if (p.command == .steer) {
+            c.active = true;
+            if (p.for_start) {
+                while (c.len != 0 and c.pending[c.first].for_start) {
+                    const follow = c.pop();
+                    defer follow.free(r.gpa);
+                    try r.post(follow.command);
+                }
+                c.starting = false;
+                if (c.cancel_posted) try r.post(.cancel);
+            }
+        }
         c.changed.broadcast(r.io);
         return .{ .line = p };
     }
@@ -1305,6 +1332,49 @@ test "duplicate cancel is silent and EOF drains the full FIFO in order" {
     try t.expectEqual(18, turns);
     try t.expectEqual(17, messages);
     try t.expect(std.mem.indexOf(u8, out.written(), "NoActiveTurn") == null);
+}
+
+test "pipelined user reserves a turn before the owner pops it" {
+    try expectPipelinedUser(false);
+}
+
+test "pipelined user reserves a turn for cancellation" {
+    try expectPipelinedUser(true);
+}
+
+fn expectPipelinedUser(cancel: bool) !void {
+    const t = std.testing;
+    {
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var out: Io.Writer.Allocating = .init(a);
+        var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+        var rig = try ControllerFixture.init(a, tmp.dir, &view);
+        defer rig.deinit();
+        var ctl: Controller = .{ .r = &rig.r, .v = &view };
+        defer ctl.deinit();
+        try rig.r.post(.{ .retry = true });
+        try ctl.submit(.{ .retry = false });
+        try ctl.submit(.{ .steer = "first" });
+        try ctl.submit(if (cancel) .cancel else .{ .steer = "second" });
+        ctl.finishInput();
+        const replies: [2]TestPeer.Reply = @splat(TestPeer.complete(""));
+        var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
+        defer peer.cancel(t.io) catch {};
+        try t.expectEqual(@as(u8, if (cancel) 130 else 0), try ctl.driveJson(null));
+        const text = out.written();
+        try t.expectEqual(1, std.mem.count(u8, text, "\"result\":"));
+        try t.expect(std.mem.indexOf(u8, text, "NoActiveTurn") == null);
+        const first_control = std.mem.indexOf(u8, text, "\"retry_enabled\":true").?;
+        const second_control = std.mem.indexOf(u8, text, "\"retry_enabled\":false").?;
+        const result_at = std.mem.indexOf(u8, text, "\"result\":").?;
+        try t.expect(first_control < second_control and second_control < result_at);
+        try t.expect(std.mem.indexOf(u8, text, "\"user\":\"second\"") != null or cancel);
+        if (cancel) try t.expect(std.mem.indexOf(u8, text, "\"stop_reason\":\"cancelled\"") != null);
+    }
 }
 
 test "headless exit table prioritizes unknown effects and cancellation" {

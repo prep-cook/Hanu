@@ -240,6 +240,15 @@ pub fn hasCommands(q: *Q, io: Io) bool {
     return q.cancel_pending or q.commandIndex(.all) != null;
 }
 
+pub fn hasSteering(q: *Q, io: Io) bool {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    for (q.items[0..q.len]) |e| {
+        if (e.data == .command and (e.data.command == .steer or e.data.command == .enqueue)) return true;
+    }
+    return false;
+}
+
 pub fn popCommand(q: *Q, io: Io) ?Event {
     return q.popCommandMatching(io, .all);
 }

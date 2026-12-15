@@ -385,6 +385,8 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 
 首行 `{"start":{...}}` 报告协议版本、程序版本、会话 ID、启动目录、模型、推理强度、角色和恢复状态。启动失败只输出 `start_error`，例如 `{"start_error":{"schema":2,"code":"MissingCredential","message":"missing credential; no request sent"}}`。有 `-p PROMPT` 时立即启动首轮，否则等待 stdin。各轮共用一个会话，可沿用同一 WS 段。写入 `result` 即结束本轮，导航和空闲状态在此之后。读到 EOF 后，Hanu 完成本轮，再按顺序处理队列；控制命令不产生 `result`。
 
+空闲时，接收用户消息即预定下一轮，无需等控制器启动。紧随其后的取消请求会取消该轮，用户消息则作为该轮的 Steering。
+
 ```jsonl
 {"result":{"schema":2,"turn":1,"status":"done","stop_reason":"done","effects_unknown":false,"error":null,"limits_crossed":[],"input_tokens":3,"output_tokens":2,"cached_tokens":0,"cost_microusd":12,"duration_ms":15,"session_id":"turn-session","head":4,"limits":null,"handoff":null,"handoff_error":null}}
 ```
