@@ -1267,7 +1267,11 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     defer app.view.deinit();
     defer app.region.deinit();
     defer app.finishScreen();
-    var engine = try rt.init(gpa, io, dir, base, cwd, opts, resuming, app.observer());
+    var engine = rt.init(gpa, io, dir, base, cwd, opts, resuming, app.observer()) catch |err| {
+        // Another Hanu took the session, as after a /resume that raced it.
+        if (resuming and (rt.inventory.running(io, dir) catch false)) return error.SessionRunning;
+        return err;
+    };
     defer engine.deinit();
     app.engine = &engine;
     defer {
