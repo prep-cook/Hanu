@@ -253,6 +253,63 @@ fn parseBool(v: []const u8) !bool {
     return error.InvalidBoolean;
 }
 
+pub const Limits = @import("hanu_model").Limits;
+
+pub fn maxTurns(text: []const u8) !u32 {
+    if (!SoftBudget.digits(text)) return error.InvalidConfig;
+    const n = std.fmt.parseUnsigned(u32, text, 10) catch return error.InvalidConfig;
+    if (n == 0 or n > 10000) return error.InvalidConfig;
+    return n;
+}
+
+pub fn maxCost(text: []const u8) !u64 {
+    const whole, const fraction = mem.cutScalar(u8, text, '.') orelse .{ text, "" };
+    if (!SoftBudget.digits(whole) or fraction.len > 6 or (whole.len != text.len and !SoftBudget.digits(fraction))) return error.InvalidConfig;
+    const dollars = std.fmt.parseUnsigned(u64, whole, 10) catch return error.InvalidConfig;
+    const units = std.math.mul(u64, dollars, 1000000) catch return error.InvalidConfig;
+    const part = if (fraction.len == 0) 0 else std.fmt.parseUnsigned(u64, fraction, 10) catch unreachable;
+    const n = std.math.add(u64, units, part * std.math.pow(u64, 10, 6 - fraction.len)) catch return error.InvalidConfig;
+    if (n == 0) return error.InvalidConfig;
+    return n;
+}
+
+pub fn duration(text: []const u8) !u64 {
+    if (text.len < 2 or text[0] == '0') return error.InvalidDuration;
+    const unit: u64 = switch (text[text.len - 1]) {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86400,
+        'w' => 7 * 86400,
+        else => return error.InvalidDuration,
+    };
+    const digits = text[0 .. text.len - 1];
+    if (!SoftBudget.digits(digits)) return error.InvalidDuration;
+    const n = std.fmt.parseUnsigned(u64, digits, 10) catch return error.InvalidDuration;
+    return std.math.mul(u64, n, unit) catch error.InvalidDuration;
+}
+
+pub fn timeoutMs(text: []const u8) !u64 {
+    return std.math.mul(u64, try duration(text), 1000) catch error.InvalidDuration;
+}
+
+pub fn runLimits(env: *const Env, cli: Limits) !Limits {
+    var l = cli;
+    if (l.max_turns == null) if (env.get("HANU_MAX_TURNS")) |v| {
+        l.max_turns = try maxTurns(v);
+    };
+    if (l.max_cost_microusd == null) if (env.get("HANU_MAX_COST")) |v| {
+        l.max_cost_microusd = try maxCost(v);
+    };
+    if (l.timeout_ms == null) if (env.get("HANU_TIMEOUT")) |v| {
+        l.timeout_ms = try timeoutMs(v);
+    };
+    if (!l.hard) if (env.get("HANU_HARD_LIMITS")) |v| {
+        l.hard = parseBool(v) catch return error.InvalidConfig;
+    };
+    return l;
+}
+
 fn parseTransport(v: []const u8) !Transport {
     return std.meta.stringToEnum(Transport, v) orelse error.InvalidTransport;
 }

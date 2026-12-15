@@ -11,6 +11,7 @@ const objects = @import("objects.zig");
 const output = @import("output.zig");
 
 pub fn main(init: std.process.Init) !u8 {
+    const started_ms = std.Io.Clock.awake.now(init.io).toMilliseconds();
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     var buf: [4096]u8 = undefined;
@@ -63,7 +64,7 @@ pub fn main(init: std.process.Init) !u8 {
         return code;
     }
     return switch (command) {
-        .run => runAgent(init, parsed, tty, out, &stderr.interface) catch |err| {
+        .run => runAgent(init, parsed, tty, out, &stderr.interface, started_ms) catch |err| {
             if (err == error.WriteFailed) return err;
             return startFailure(parsed.json, out, err);
         },
@@ -72,7 +73,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
 }
 
-fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer) !u8 {
+fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer, started_ms: i64) !u8 {
     const arena = init.arena.allocator();
     const session = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role)) orelse {
         std.log.err("no session to continue in this directory; 'hanu session list' shows them", .{});
@@ -82,6 +83,7 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
     const prompt = parsed.prompt;
     const json = parsed.json;
     const cfg = try config.resolve(arena, init.io, .cwd(), init.environ_map, parsed.flags, .run);
+    const limits: config.Limits = if (parsed.print_once or json) config.runLimits(init.environ_map, parsed.limits) catch return error.InvalidRunLimit else .{};
     const interactive = tty and !parsed.print_once and !json;
     const has_tui = @import("features").tui;
     const resumed = if (session) |sid| try std.Io.Dir.openDirAbsolute(init.io, try std.Io.Dir.path.join(arena, &.{ cfg.session_root orelse return error.MissingDataHome, sid }), .{ .follow_symlinks = false }) else null;
@@ -97,7 +99,7 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
     var base = try init.environ_map.clone(arena);
     _ = base.swapRemove(cfg.settings.api_key_env);
     const legacy = if (identity.env_hash_version == 1) try runtime.fingerprint(init.gpa, &base) else null;
-    const private = [_][]const u8{ cfg.settings.api_key_env, config.default_aa_env, cfg.settings.aa_api_key_env };
+    const private = [_][]const u8{ cfg.settings.api_key_env, config.default_aa_env, cfg.settings.aa_api_key_env, "HANU_MAX_TURNS", "HANU_MAX_COST", "HANU_TIMEOUT", "HANU_HARD_LIMITS" };
     for (private) |name| _ = base.swapRemove(name);
     _ = base.swapRemove("HANU_CONTEXT_FILE");
     _ = base.swapRemove("HANU_TODO_FILE");
@@ -106,6 +108,7 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
         _ = base.swapRemove(entry.key_ptr.*);
     };
     const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
+    if (limits.hard and limits.max_cost_microusd != null and entry.price == null) return error.CostUnenforceable;
     if (entry.api == null or entry.api == .unknown) std.log.warn("API unconfirmed; assuming Responses", .{});
     const root = if (session == null) try std.Io.Dir.cwd().createDirPathOpen(init.io, cfg.session_root orelse return error.MissingDataHome, .{ .permissions = .fromMode(0o700) }) else null;
     defer if (root) |d| d.close(init.io);
@@ -142,6 +145,8 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
         },
         .model = cfg.settings.model,
         .price = entry.price,
+        .limits = limits,
+        .started_ms = started_ms,
         .context_window = cfg.settings.context_window,
         .context_budget = cfg.settings.context_budget,
         .session_id = id,
@@ -184,7 +189,7 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
 
 fn startFailure(json: bool, out: *std.Io.Writer, err: anyerror) !u8 {
     std.log.err("{t}", .{err});
-    if (!json) return 1;
+    if (!json) return if (err == error.CostUnenforceable or err == error.InvalidRunLimit) 2 else 1;
     try headless.writeStartError(out, err);
     return headless.startCode(err);
 }
