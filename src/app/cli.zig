@@ -184,7 +184,7 @@ pub fn spec(c: Command) Spec {
             .args = &.{ "KEY", "VALUE" },
             .project = true,
             .brief = "write a value to the user or project config",
-            .summary = "Write KEY to the user config, or with --project to .hanu/config.json.\nThe project file cannot take user-only keys: base_url, api_key_env,\nextra_headers and aa_api_key_env.",
+            .summary = "Write KEY to the user config, or with --project to .hanu/config.json.\nThe project file cannot take user-only keys: base_url, api_key_env,\nextra_headers, aa_api_key_env and worker_api_key_env.",
             .example = "hanu config set theme dawn",
         },
     };
@@ -327,6 +327,7 @@ const Usage = error{
     MissingTaskCommand,
     UnknownTaskCommand,
     InvalidTaskRequest,
+    MissingTimeout,
 };
 
 /// Where parsing stood when it failed; parse fills it before it returns an error.
@@ -467,6 +468,7 @@ fn checkTask(a: std.mem.Allocator, args: []const Text, diag: *Diag) (Usage || st
     } else return error.UnknownTaskCommand;
     _ = runtime.taskRequest(args, a, .{ .epoch = 1, .call = 1, .op = 1 }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.MissingTimeout => return error.MissingTimeout,
         else => return error.InvalidTaskRequest,
     };
 }
@@ -883,6 +885,7 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
             try w.print("error: unknown task command '{f}'\n", .{quoted(d.arg)});
             for (task_commands) |c| near = closer(d.arg, c, near);
         },
+        error.MissingTimeout => try w.writeAll("error: watch needs --timeout-s N (estimate the run time; 1..86400)\n"),
         error.InvalidTaskRequest => try w.print("error: invalid arguments for 'hanu task {s}'\n", .{d.arg}),
     }
     if (near) |n| try w.print("Did you mean '{s}'?\n", .{n});
@@ -1080,11 +1083,11 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\
     \\Environment: HANU_API_KEY, HANU_BASE_URL, HANU_MODEL, HANU_REASONING_EFFORT,
     \\  HANU_CONTEXT_WINDOW, HANU_CONTEXT_BUDGET, HANU_TRANSPORT, HANU_API_KEY_ENV,
-    \\  HANU_AA_API_KEY_ENV, HANU_EXTRA_HEADERS, HANU_THEME, HANU_AUTO_RETRY,
+    \\  HANU_AA_API_KEY_ENV, HANU_WORKER_API_KEY_ENV, HANU_EXTRA_HEADERS, HANU_THEME, HANU_AUTO_RETRY,
     \\  HANU_RETRY_MAX, HANU_RETRY_MAX_DELAY_MS, HANU_STORE, HANU_WS_SOFT_TTL_S,
     \\  HANU_WS_IDLE_TTL_S
     \\Precedence: CLI > HANU_* environment > .hanu/config.json > ~/.config/hanu/config.json
-    \\User-only keys: base_url, api_key_env, extra_headers, aa_api_key_env (not in .hanu/config.json)
+    \\User-only keys: base_url, api_key_env, extra_headers, aa_api_key_env, worker_api_key_env (not in .hanu/config.json)
     \\Exit codes: 0 ok, 1 failure, 2 usage error, 4 unknown effects, 77 no API key, 130 cancelled
     \\
 ;
@@ -1172,13 +1175,13 @@ const probe_help =
 ;
 
 const task_help =
-    \\Usage: hanu task watch [--timeout-s N] -- 'ONE SHELL COMMAND'
+    \\Usage: hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'
     \\       hanu task ls
     \\       hanu task cancel ID
     \\
     \\Stage a background task for the interactive Advisor. Works only inside the
     \\Advisor's bash tool; up to 4 slots. watch prints the task id, ls prints the
-    \\table as JSON, cancel stages a cancellation. The default timeout is 120 s.
+    \\table as JSON, cancel stages a cancellation. Set a timeout of 1..86400 s.
     \\
     \\Examples
     \\  hanu task watch --timeout-s 60 -- 'make test'
@@ -1610,8 +1613,8 @@ test "-h and --help print the help of their command in any option position" {
     const literal = (try testStart(a, &.{ "hanu", "-p", "--help" }, false)).args.?;
     try t.expectEqualStrings("--help", literal.prompt.?);
     try t.expectEqualStrings("-h", (try testStart(a, &.{ "hanu", "--", "-h" }, true)).args.?.prompt.?);
-    const task = (try testStart(a, &.{ "hanu", "task", "watch", "--", "-h" }, false)).args.?;
-    try t.expect(task.action == .task and task.flags.len == 3);
+    const task = (try testStart(a, &.{ "hanu", "task", "watch", "--timeout-s", "5", "--", "-h" }, false)).args.?;
+    try t.expect(task.action == .task and task.flags.len == 5);
 }
 
 test "-V and --version print the build version and exit 0" {
@@ -1693,6 +1696,7 @@ test "malformed task requests are usage errors" {
         .{ .argv = &.{ "hanu", "task", "lss" }, .err = "error: unknown task command 'lss'\nDid you mean 'ls'?\n" ++ hint },
         .{ .argv = &.{ "hanu", "task" }, .err = "error: missing task command: watch, ls or cancel\n" ++ hint },
         .{ .argv = &.{ "hanu", "task", "watch", "true" }, .err = "error: invalid arguments for 'hanu task watch'\n" ++ hint },
+        .{ .argv = &.{ "hanu", "task", "watch", "--", "true" }, .err = "error: watch needs --timeout-s N (estimate the run time; 1..86400)\n" ++ hint },
         .{ .argv = &.{ "hanu", "task", "watch", "--timeout-s", "0", "--", "true" }, .err = "error: invalid arguments for 'hanu task watch'\n" ++ hint },
         .{ .argv = &.{ "hanu", "task", "cancel", "7" }, .err = "error: invalid arguments for 'hanu task cancel'\n" ++ hint },
         // -- ends option scanning even where --timeout-s expects its value.
@@ -1703,7 +1707,7 @@ test "malformed task requests are usage errors" {
         try t.expectEqualStrings(c.err, r.err);
         try t.expect(r.code == 2 and r.out.len == 0);
     }
-    for ([_][]const Text{ &.{ "hanu", "task", "ls" }, &.{ "hanu", "task", "cancel", "bg-1-2-1" }, &.{ "hanu", "task", "watch", "--", "make test" } }) |argv|
+    for ([_][]const Text{ &.{ "hanu", "task", "ls" }, &.{ "hanu", "task", "cancel", "bg-1-2-1" }, &.{ "hanu", "task", "watch", "--timeout-s", "60", "--", "make test" } }) |argv|
         try t.expect((try testStart(a, argv, false)).args.?.action == .task);
 }
 
@@ -1722,7 +1726,7 @@ test "diagnostics escape control bytes in quoted arguments" {
 
 test "help lists every HANU_* setting and the user-only keys" {
     const t = std.testing;
-    for ([_]Text{ "HANU_STORE", "HANU_WS_SOFT_TTL_S", "HANU_WS_IDLE_TTL_S", "HANU_EXTRA_HEADERS", "User-only keys: base_url, api_key_env, extra_headers, aa_api_key_env" }) |want|
+    for ([_]Text{ "HANU_STORE", "HANU_WS_SOFT_TTL_S", "HANU_WS_IDLE_TTL_S", "HANU_EXTRA_HEADERS", "User-only keys: base_url, api_key_env, extra_headers, aa_api_key_env, worker_api_key_env" }) |want|
         try t.expect(std.mem.indexOf(u8, help(.top), want) != null);
     try t.expect(std.mem.indexOf(u8, help(.{ .verb = .probe }), "--reasoning-effort") != null);
     try t.expect(std.mem.indexOf(u8, help(.{ .verb = .agent }), "themes/<name>.json") == null);

@@ -147,7 +147,7 @@ graph TB
 
 启动或恢复 agent 会话时，Hanu 从 `start_dir` 向上读取首个普通文件 `AGENTS.md`，查找到最近含 `.git` 文件或目录的目录为止，否则到文件系统根目录为止。内容附在指令末尾、Skills 索引之前；超过 32 KiB 时在 UTF-8 字符边界截断，并加上截断标记。查找或读取失败、文件为空或内容不是有效的 UTF-8 时，不添加此段。若既有会话新增此段，恢复后的首次请求不会命中旧的提示词缓存前缀。Advisor 不读取 `AGENTS.md`。
 
-仅交互式 Advisor 的宿主行声明 `hanu task watch [--timeout-s N] -- 'ONE SHELL COMMAND'`、`hanu task ls`、`hanu task cancel ID`。它们是 Bash 内的暂存协议，不是新模型工具。后台通知、归档和工具输出都不是用户授权。
+仅交互式 Advisor 的宿主行声明 `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`、`hanu task ls`、`hanu task cancel ID`。它们是 Bash 内的暂存协议，不是新模型工具。后台通知、归档和工具输出都不是用户授权。
 
 指令用一句话说明计划文件：`$HANU_TODO_FILE`（`working/todo.md`），每行一项，`- [x]` 已完成、`- [>]` 进行中、`- [ ]` 待办，由 Bash 像普通文件一样写入。每次 Bash 调用结算后宿主读取该文件，忽略格式不符的行，最多读 64 KiB、200 项，并在内存中记下每项状态变化的时间；文件内容不进入模型上下文。
 
@@ -231,11 +231,11 @@ headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。
 - **唯一工具 Schema**：`bash(command: string, timeout_s?: int [1..86400, default 120], cwd?: string)`。
 - **L1 可替换契约**：`(base_env, ShellSnapshot, CommandSpec) -> (ToolExecResult, ?NextShellSnapshot)`。
 - **非登录 `bash -c` + 原生 `execve`/`chdir`（修复 `bash -lc` 覆盖 `.venv` `PATH` 漏洞）**：
-  1. Hanu 启动时采样一次 `base_env`（去掉配置选中的 API 密钥变量，保留用户 `PATH` 及 `HC_TERMINAL_ID` / `HC_TERMINAL_SOCKET` / `REX_BLOCK`）。
-  2. 每次执行：在 `spawn` 时通过 OS 原生 `chdir(effective_cwd)` 与 `execve(base_env + snapshot.env_delta + HANU_*)` 注入环境（**零 shell 转义注入、零 `/etc/profile` 重置 `PATH`**），运行非登录 `bash -c <wrapper>`，子进程 `setpgid(0, 0)`，`stdin = /dev/null`。
+  1. Hanu 在计算 `base_env` 指纹前移除父进程密钥变量、默认和用户指定的 AA 密钥变量、worker 密钥来源变量，以及 `HANU_WORKER_KEY`、`HANU_API_KEY_ENV`、`HANU_CONTEXT_FILE`、`HANU_TODO_FILE`、`HANU_NOTE_FILE`、`HANU_TASK_*`、`HANU_AGENT_*`、`HANU_MAX_*`、`HANU_TIMEOUT` 和 `HANU_HARD_LIMITS`。
+  2. 每次调用都合并 `base_env` 和 `snapshot.env_delta`，排除上述变量。只有前台调用会收到宿主提供的上下文、任务、待办和交接笔记路径。若配置了 worker 密钥，宿主最后向前后台调用注入 `HANU_API_KEY_ENV=HANU_WORKER_KEY`，并将密钥写入 `HANU_WORKER_KEY`。`spawn` 通过原生 `chdir(effective_cwd)` 和 `execve` 运行非登录 `bash -c`，子进程设置 `setpgid(0, 0)` 和 `stdin = /dev/null`。
   3. 退出捕获：wrapper 先静默探测已解析的绝对路径 `env -0`，不支持则明示依赖失败（退出 126），不执行用户命令。探测通过后安装本 shell 的唯一 `EXIT` trap；正常尾声 `builtin exit "$?"`、提前 `exit` 与 `set -e` 均由它将 `pwd -P` 与 `env -0` 写入宿主私有临时状态文件，保留命令输出与退出码。
-  4. 事务提交：过滤瞬态变量（如 `PWD`、`SHLVL`、`HANU_*`、`HC_*`、`REX_*`）算出紧凑 `env_delta`（上限 `64 KiB` / `512` 条）；仅在进程正常退出、状态捕获有效且未取消/超时时接受候选快照（退出码不必为 0），超时或 `Esc` 强杀（`SIGTERM(-pgid) -> 2s -> SIGKILL(-pgid) -> waitpid`）时保留原快照；显式 `cwd` 覆盖仅对该调用有效。
-- **后台隔离**：冻结进入注册 Bash 前的有效环境与本次 effective cwd；各自独立 PGID、超时、取消位和快照，移除 `HANU_CONTEXT_FILE`、`HANU_TODO_FILE`、`HANU_TASK_*` 和私有凭据，不捕获导出、不回写主 shell 或 OSC。从首字节独占归档（目录 0700、文件 0600），失败或截短标 `log_incomplete`，继续排空。不是文件系统沙箱。
+  4. 事务提交：过滤密钥变量和瞬态变量（如 `PWD`、`SHLVL`、`HANU_*`、`HC_*`、`REX_*`）算出紧凑 `env_delta`（上限 `64 KiB` / `512` 条）；仅在进程正常退出、状态捕获有效且未取消/超时时接受候选快照（退出码不必为 0），超时或 `Esc` 强杀（`SIGTERM(-pgid) -> 2s -> SIGKILL(-pgid) -> waitpid`）时保留原快照；显式 `cwd` 覆盖仅对该调用有效。
+- **后台隔离**：冻结进入注册 Bash 前的有效环境与本次 effective cwd；各自独立 PGID、超时、取消位和快照，不接收前台宿主路径或父进程凭据，不捕获导出、不回写主 shell 或 OSC。从首字节独占归档（目录 0700、文件 0600），失败或截短标 `log_incomplete`，继续排空。不是文件系统沙箱。
 - **前台输出的两个契约**：stdout/stderr 按观测排空顺序进入同一收集器。超过 `16 KiB` 或 `200` 行时，先补写此前字节，再将后续原始字节流写到 `artifacts/<epoch>-<sha256(call_id)>.log`，不把模型提供的 ID 当作路径。归档是 best-effort：写入失败仍继续排空，`log_incomplete` 表示可能不完整；成功归档逐字节保真。仅在头尾之间实际省略字节时，展示文本插入标明省略字节数的分隔行。模型头尾文本和送往 UI 的预览才作 UTF-8 替换（包括截在字符中间的边界），所以线上 `function_call_output.output` 是字符串。
 
 ---
@@ -269,12 +269,13 @@ headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。
 
 **命令行。** 单独的动词负责启动或检查：`hanu [agent|advisor]`、`probe`、`task`、`help`。状态通过对象及其动作管理：`session list|show|log|rm|prune|export`、`model list|show`、`skill list|show`、`config show|get|set`；`hanu help OBJECT [ACTION]` 与 `--help` 输出同一页。所有 `list` 和 `show` 默认输出表格（管道中也一样），并接受 `-f table|json` 和可重复的 `-c COLUMN`；列名既是表头，也是 JSON 键。在终端中，若某行会折行，则按显示宽度截断最后一个自由文本列（如 `first_message`）并加省略号；ID 不截断，输出到管道时保留完整值。`model` 的 JSON 保留带版本的外层结构（`version`、`query`、`sources`、`models`、`warnings`、`error`），`-c` 只裁剪每个模型的字段。`-C DIR` 必须放在最前面。在顶层，`-c`/`--continue` 恢复本目录中最新、且没有被运行中的 Hanu 占用的会话（在 `agent` 或 `advisor` 之后只选该角色）；在对象动作之后，`-c` 选列。`config show` 列出每个键的生效值和设定它的层（`default`、`models.json`、`user`、`project` 或 `env`），并隐藏请求头的值。`config set KEY VALUE` 按目标层校验整个文件后写入；`--project` 写入 `.hanu/config.json`，并拒绝下述仅限用户配置的键。已移除的 `hanu log`、`hanu models`、`hanu skills` 报未知命令，错误信息给出替代命令。
 
-**信任边界（V0）**：项目可以无弹窗覆盖 Skills 目录，但不能设置 `base_url`、`api_key_env`、`extra_headers` 或 `aa_api_key_env`：读取某项的命令遇到启动目录 `.hanu/config.json` 中的非 null 值即报 `InvalidConfig`，不读取该项的命令会忽略它。只有用户配置、`HANU_*` 环境变量和 CLI 参数能覆盖这些项的内建默认值；`aa_api_key_env` 有 `HANU_AA_API_KEY_ENV`，没有 CLI 参数。所选环境变量的值会作为 Bearer 凭据发给最终端点。先审查不熟悉项目的配置，再提供凭据或运行模型；Bash 使用当前用户权限，无命令审批或内置沙箱。下列为默认配置：
+**信任边界（V0）**：项目可以无弹窗覆盖 Skills 目录，但不能设置 `base_url`、`api_key_env`、`worker_api_key_env`、`extra_headers` 或 `aa_api_key_env`：读取某项的命令遇到启动目录 `.hanu/config.json` 中的非 null 值即报 `InvalidConfig`，不读取该项的命令会忽略它。只有用户配置、`HANU_*` 环境变量和 CLI 参数能覆盖这些项的内建默认值；`aa_api_key_env` 和 `worker_api_key_env` 分别可用 `HANU_AA_API_KEY_ENV` 和 `HANU_WORKER_API_KEY_ENV` 覆盖，均无 CLI 参数。worker 密钥来源不能是保留变量，值不能为空，也不能与父进程密钥相同。使用 `HANU_WORKER_KEY` 的子进程忽略 worker 配置，不再传递密钥。缺少凭据时，`hanu -p` 输出 `SKIP`，退出码为 `77`。先审查不熟悉项目的配置，再提供凭据或运行模型；Bash 使用当前用户权限，无命令审批或内置沙箱。下列为默认配置：
 
 ```json
 {
   "base_url": "http://127.0.0.1:8317/v1",
   "api_key_env": "HANU_API_KEY",
+  "worker_api_key_env": null,
   "model": "gpt-5.4",
   "context_window": 0,
   "context_budget": 0,
@@ -452,7 +453,7 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | **L3 心跳** | 静默间隔 / 单行长度 | `1 秒`–`1 小时` / `256 B` | 轮次已变、锁忙、缓冲区非空或零超时 `POLLOUT` 检查未通过时跳过。只写一次，不重试，不改变文件描述符的阻塞模式。 |
 | **headless 交接记录** | 命令 / 路径 / 单次 Git 探测 / 交接说明 | 最近 200 条 / 200 条 / 64 KiB、2 秒 / 32 KiB | `commands_omitted` 表示省略的命令数，`truncated` 表示路径列表是否截断。交接说明在 UTF-8 字符边界截断，末尾加 `[truncated]`。 |
 | **L2 自动续算** | 每人类周期 ≤6 次逻辑请求，不受运行上限影响 | 最多 1 个合并提示、3 条快退时间记录 | 第六次可闭合已授权的工具，但 6/6 或熔断时拒绝新的自动 watch；未能跟进时清 WS 前缀，下一人类请求重放工具结果 |
-| **L2 后台槽** | 预留 + 活动 + 未结算 ≤4，无等待池 | 每命令 UTF-8 ≤4096 B，超时 1..86400 s（默认 120）；每调用 ≤16 操作、每批 ≤64，state/staging ≤8/64 KiB | 每项预留 128 B 投影空间；每份归档 ≤64 MiB，最多同时 256 MiB；四个采集器 payload 共 192 KiB，含前台 240 KiB，不含快照、栈、历史归档等 |
+| **L2 后台槽** | 预留 + 活动 + 未结算 ≤4，无等待池 | 每命令 UTF-8 ≤4096 B，必须指定 `--timeout-s`（1..86400 秒）；每调用 ≤16 操作、每批 ≤64，state/staging ≤8/64 KiB | 每项预留 128 B 投影空间；每份归档 ≤64 MiB，最多同时 256 MiB；四个采集器 payload 共 192 KiB，含前台 240 KiB，不含快照、栈、历史归档等 |
 | **L1 `exec/sink`** | 采集器 payload（非进程 RSS） | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | 超 `16 KiB` 或 `200` 行尽力归档原始字节；邮箱的 UTF-8 预览副本另计 |
 | **L1 `exec/bash`** | 超时 / 候选 `env_delta` | 默认 `120s`、最多 `86400s` / `64 KiB`、`512` 条 | 超时/取消按 PGID 发 TERM，再升级 KILL 并回收；delta 超限**整份候选快照作废**，保留上一份，不截断提交 |
 | **L1 `provider`** | WS 软/硬/空闲/心跳；重试 | 默认 `45m/53m/8m/25s`；`max_attempts <= 64`（默认 8），`max_delay_ms <= 300000`（默认 30000） | 只在请求边界切段；握手降级、退避和快速失败的条件见 §3.2 |
@@ -473,6 +474,7 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | 7 | 非导出局部 shell 变量/函数不跨轮保留 | 仅持久化 `cwd` 与导出环境变量（`export`/`PATH`/`.venv`），防止 completion 函数膨胀快照。 |
 | 8 | 借重启、换头、本地控制或伪造可编辑历史补额度 | 计数与闩锁不随谱系移动。不从历史、轮数或空闲状态重建授权；启动及 `--resume` 均未武装。`/cancel`、`/segment`、导航、退出、提供方终局错误清除提示并解除武装；查看 `/bg`、`/theme`、`/retry`、`/ack-effects` 等均不补额。 |
 | 9 | 运行硬限制 | 不额外调用模型。收到用量前，最后一次请求可能已超支。本地限制只能尽力执行，不能防篡改。需要严格限额时，请在网关设置预算。 |
+| 10 | worker 凭据 | 用户单独指定 worker 密钥。所有 Bash 命令都能读取它。过滤环境变量不能替代沙箱。Bash 子进程仍可通过 Linux 的 `/proc/<pid>/environ` 或 macOS 的 `ps` 读取父进程的环境变量。如果模型把 worker 密钥复制到另一个导出的变量中，会话就会把该值记录在 `env_delta` 中。 |
 
 ---
 

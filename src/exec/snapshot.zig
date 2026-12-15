@@ -95,31 +95,42 @@ fn set(map: *Map, e: m.EnvEntry) !void {
     } else _ = map.swapRemove(e.key);
 }
 
-pub fn environment(a: A, base: *const Map, shell: m.ShellSnapshot, host: []const m.EnvEntry) !Map {
-    var env = try base.clone(a);
+pub fn baseEnvironment(a: A, base: *const Map, private: []const []const u8) !Map {
+    var env = Map.init(a);
     errdefer env.deinit();
     var it = base.iterator();
     while (it.next()) |e| {
-        if (hook(e.key_ptr.*) or mem.eql(u8, e.key_ptr.*, "HANU_CONTEXT_FILE") or mem.eql(u8, e.key_ptr.*, "HANU_TODO_FILE") or mem.eql(u8, e.key_ptr.*, "HANU_NOTE_FILE") or mem.startsWith(u8, e.key_ptr.*, "HANU_TASK_")) _ = env.swapRemove(e.key_ptr.*);
-    }
-    if (shell.env_delta.len > 512) return error.DeltaTooLarge;
-    var size: usize = 0;
-    for (shell.env_delta) |e| {
-        if (!stable(e.key)) return error.ReservedEnvironmentKey;
-        size += e.key.len + (if (e.value) |v| v.len else 0) + 2;
-        if (size > 65536) return error.DeltaTooLarge;
-        try set(&env, e);
-    }
-    for (host) |e| {
-        if (!mem.startsWith(u8, e.key, "HANU_")) return error.InvalidHostKey;
-        try set(&env, e);
+        if (!m.reservedEnv(e.key_ptr.*, private)) try env.put(e.key_ptr.*, e.value_ptr.*);
     }
     return env;
 }
 
+pub fn environment(a: A, base: *const Map, shell: m.ShellSnapshot, private: []const []const u8, host: []const m.EnvEntry, worker: []const m.EnvEntry) !Map {
+    var env = try baseEnvironment(a, base, private);
+    errdefer env.deinit();
+    var it = base.iterator();
+    while (it.next()) |e| {
+        if (hook(e.key_ptr.*)) _ = env.swapRemove(e.key_ptr.*);
+    }
+    if (shell.env_delta.len > 512) return error.DeltaTooLarge;
+    var size: usize = 0;
+    for (shell.env_delta) |e| {
+        size += e.key.len + (if (e.value) |v| v.len else 0) + 2;
+        if (size > 65536) return error.DeltaTooLarge;
+        // A prior shell may have exported a now-private name.
+        if (m.reservedEnv(e.key, private)) continue;
+        if (!stable(e.key)) return error.ReservedEnvironmentKey;
+        try set(&env, e);
+    }
+    for ([_][]const m.EnvEntry{ host, worker }) |entries| for (entries) |e| {
+        if (!mem.startsWith(u8, e.key, "HANU_")) return error.InvalidHostKey;
+        try set(&env, e);
+    };
+    return env;
+}
+
 fn retained(key: []const u8, private_env: []const []const u8) bool {
-    for (private_env) |name| if (mem.eql(u8, name, key)) return false;
-    return stable(key);
+    return stable(key) and !m.reservedEnv(key, private_env);
 }
 
 /// Capture format: physical pwd including its one output LF, NUL, env -0, a distinct trailer.

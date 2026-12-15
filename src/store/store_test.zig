@@ -1413,7 +1413,7 @@ test "handoff state inode lock, strict typed files, sealed and replaced paths" {
     var buf: [256]u8 = undefined;
     var out = std.Io.Writer.fixed(&buf);
     const ls = &.{"ls"};
-    const watch = &.{ "watch", "--", "echo hi" };
+    const watch = &.{ "watch", "--timeout-s", "60", "--", "echo hi" };
     try t.expectError(error.TaskUnavailable, S.Handoff.cli(a, t.io, &env, ls, &out));
     for (0..8) |case| {
         const h = try S.Handoff.create(a, t.io, s.working, .initial, 1, if (case == 0) 1 else 64, &.{});
@@ -1464,7 +1464,7 @@ test "failed stdout rolls back watch and cancel under the state lock" {
     var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
     defer s.close();
     var env = std.process.Environ.Map.init(a);
-    const watch = &.{ "watch", "--", "true" };
+    const watch = &.{ "watch", "--timeout-s", "60", "--", "true" };
     for ([_]bool{ false, true }) |cancel| {
         const h = try S.Handoff.create(a, t.io, s.working, .initial, 1, 64, &.{});
         defer h.close();

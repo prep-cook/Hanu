@@ -78,6 +78,7 @@ pub const taskRequest = m.task.request;
 pub const Identity = Store.Identity;
 pub const inspectIdentity = Store.inspectIdentity;
 pub const fingerprint = exec.snapshot.fingerprint;
+pub const baseEnvironment = exec.snapshot.baseEnvironment;
 
 pub const Options = struct {
     interactive: bool = false,
@@ -85,6 +86,7 @@ pub const Options = struct {
     identity: Identity = .{},
     legacy_hash: ?m.BlobHash = null,
     private_env: []const []const u8 = &.{},
+    worker_env: []const m.EnvEntry = &.{},
     advisor_text: []const u8 = "",
     replace_advisor: bool = false,
     link: tr.Options,
@@ -770,6 +772,7 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
                 .scratch = r.session.dir,
                 .host_env = env[0..count],
                 .private_env = r.opts.private_env,
+                .worker_env = r.opts.worker_env,
                 .spill = &w.interface,
                 .spill_path = dest,
                 .call_id = call.call_id,
@@ -1369,6 +1372,7 @@ fn activate(r: *Runtime, p: *bg.Plan, head: m.NodeId) void {
         .queue = &r.queue,
         .base = r.base,
         .private_env = r.opts.private_env,
+        .worker_env = r.opts.worker_env,
         .wake = .{ .ptr = r.observer.ptr, .notifyIdle = r.observer.notifyIdle },
     });
     p.reserved = 0;
@@ -2445,6 +2449,7 @@ test "four workers join through a saturated mailbox and invalidate the prefix be
         .identity = .{ .role = .advisor },
         .interactive = true,
         .private_env = &.{"PRIVATE"},
+        .worker_env = &.{ .{ .key = "HANU_API_KEY_ENV", .value = "HANU_WORKER_KEY" }, .{ .key = "HANU_WORKER_KEY", .value = "distinct" } },
     }, false, .{
         .ptr = &trace,
         .receive = Trace.fail,
@@ -2455,7 +2460,7 @@ test "four workers join through a saturated mailbox and invalidate the prefix be
     for (0..254) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .cancel } });
     for (0..2) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .ended = .model } });
     try testWatches(&r, &.{
-        "printf '%s' \"$HANU_TASK_STATE$HANU_CONTEXT_FILE$HANU_TODO_FILE$HANU_TASK_STAGING$PRIVATE$KEPT\"; cd /tmp; export KEPT=changed",
+        "[[ $HANU_API_KEY_ENV == HANU_WORKER_KEY && $HANU_WORKER_KEY == distinct && -z ${PRIVATE+x} ]] || exit 1; printf '%s' \"$HANU_TASK_STATE$HANU_CONTEXT_FILE$HANU_TODO_FILE$HANU_TASK_STAGING$KEPT\"; cd /tmp; export KEPT=changed",
         "dd if=/dev/zero bs=1048576 count=65 2>/dev/null",
         "exit 7",
         "kill -TERM $$",
@@ -3320,7 +3325,7 @@ const TaskTrace = struct {
         try env.put("HANU_TASK_STAGING", h.staging_path);
         var out: Io.Writer.Allocating = .init(a);
         if (cancel) |id| _ = try taskCli(a, r.io, &env, &.{ "cancel", try id.text(a) }, &out.writer);
-        if (watch) |cmd| _ = try taskCli(a, r.io, &env, &.{ "watch", "--", cmd }, &out.writer);
+        if (watch) |cmd| _ = try taskCli(a, r.io, &env, &.{ "watch", "--timeout-s", "60", "--", cmd }, &out.writer);
         _ = try r.accept(a, batch, h, .{ .call_id = "bash", .exit_code = 0 }, "/");
     }
 };
@@ -3348,7 +3353,7 @@ test "task projection follows equal-count replacement, revocation and discarded 
     defer r.planning = null;
     try TaskTrace.stage(&r, a, &batch, 1, null, "echo\n界\x1b" ++ @as([160]u8, @splat('x')));
     const first = trace.rows[1].?;
-    try t.expect(first.state == .staged and first.start_ms == null and first.timeout_s == 120);
+    try t.expect(first.state == .staged and first.start_ms == null and first.timeout_s == 60);
     try TaskTrace.stage(&r, a, &batch, 2, first.id, "second");
     const second = trace.rows[1].?;
     try t.expect(second.id.call == 2 and second.id.op == 2);

@@ -200,6 +200,103 @@ fn envFuzz(_: void, s: *t.Smith) !void {
     try t.expectEqualStrings(buf[0..n], got.env_delta[0].value.?);
 }
 
+test "stripping launch credentials leaves the ordinary fingerprint and terminal exclusions intact" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = try baseEnv(a);
+    const before = try bash.snapshot.fingerprint(a, &env);
+    try env.put("TERM", "xterm");
+    try env.put("TMUX", "changed");
+    const private = &[_][]const u8{ "PARENT", "AA", "DEFAULT_AA", "SOURCE" };
+    const clean = try bash.snapshot.baseEnvironment(a, &env, private);
+    try t.expectEqual(before, try bash.snapshot.fingerprint(a, &clean));
+    const reserved = [_][]const u8{ "HANU_WORKER_KEY", "HANU_API_KEY_ENV", "HANU_CONTEXT_FILE", "HANU_NOTE_FILE", "HANU_TASK_OTHER", "HANU_AGENT_OTHER", "HANU_MAX_OTHER", "HANU_TIMEOUT", "HANU_HARD_LIMITS" };
+    for (private.* ++ reserved) |name| try env.put(name, "fixture");
+    const stripped = try bash.snapshot.baseEnvironment(a, &env, private);
+    for (private.* ++ reserved) |name| try t.expect(!stripped.contains(name));
+    try t.expectEqual(before, try bash.snapshot.fingerprint(a, &stripped));
+}
+
+test "foreground and background Bash get only the authorized worker credential" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = try baseEnv(a);
+    for ([_][]const u8{ "PARENT", "SOURCE", "HANU_WORKER_KEY", "HANU_API_KEY_ENV" }) |name| try env.put(name, "old");
+    var sink = Io.Writer.fixed(&.{});
+    var stop = bash.Cancellation.init(false);
+    var opts = options(tmp.dir, &sink, &stop);
+    opts.private_env = &.{ "PARENT", "SOURCE" };
+    opts.worker_env = &.{ .{ .key = "HANU_API_KEY_ENV", .value = "HANU_WORKER_KEY" }, .{ .key = "HANU_WORKER_KEY", .value = "distinct" } };
+    var bg: bash.Background = .{};
+    for ([_]?*bash.Background{ null, &bg }) |mode| {
+        opts.background = mode;
+        const result = try bash.run(a, t.io, &env, .{ .cwd = "/" }, .{ .command = "[[ -z ${PARENT+x}${SOURCE+x} && $HANU_API_KEY_ENV == HANU_WORKER_KEY && $HANU_WORKER_KEY == distinct ]]", .timeout_s = 5 }, opts);
+        try t.expectEqual(@as(?u8, 0), result.exit_code);
+    }
+}
+
+test "only Bash drops startup hooks from the launch environment" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    const hooks = [_][]const u8{ "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "BASH_FUNC_example%%" };
+    for (hooks) |name| try env.put(name, "fixture");
+    const base = try bash.snapshot.baseEnvironment(a, &env, &.{});
+    const child = try bash.snapshot.environment(a, &base, .{ .cwd = "/" }, &.{}, &.{}, &.{});
+    for (hooks) |name| {
+        try t.expectEqualStrings("fixture", base.get(name).?);
+        try t.expect(!child.contains(name));
+    }
+}
+
+test "replay and capture discard reserved credentials without accepting arbitrary HANU_ deltas" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const base = std.process.Environ.Map.init(a);
+    const private = &[_][]const u8{"PARENT"};
+    const shell: m.ShellSnapshot = .{ .cwd = "/", .env_delta = &.{
+        .{ .key = "HANU_WORKER_KEY", .value = "old" },
+        .{ .key = "PARENT", .value = "old" },
+        .{ .key = "KEPT", .value = "yes" },
+    } };
+    const replay = try bash.snapshot.environment(a, &base, shell, private, &.{}, &.{});
+    try t.expect(!replay.contains("HANU_WORKER_KEY") and !replay.contains("PARENT"));
+    try t.expectEqualStrings("yes", replay.get("KEPT").?);
+    const parsed = try bash.snapshot.parse(a, &base, private, "/\n\x00HANU_WORKER_KEY=old\x00PARENT=old\x00KEPT=yes\x00" ++ bash.snapshot.marker);
+    try t.expectEqualDeep(shell.env_delta[2..], parsed.env_delta);
+    const invalid: m.ShellSnapshot = .{ .cwd = "/", .env_delta = &.{.{ .key = "HANU_OTHER", .value = "old" }} };
+    try t.expectError(error.ReservedEnvironmentKey, bash.snapshot.environment(a, &base, invalid, private, &.{}, &.{}));
+}
+
+test "history cannot restore a worker key, its source or the parent; trusted host values survive" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = try baseEnv(a);
+    try env.put("HANU_AGENT_STALE", "stale");
+    var sink = Io.Writer.fixed(&.{});
+    var stop = bash.Cancellation.init(false);
+    var opts = options(tmp.dir, &sink, &stop);
+    opts.private_env = &.{ "SOURCE", "PARENT" };
+    opts.host_env = &.{ .{ .key = "HANU_CONTEXT_FILE", .value = "draft" }, .{ .key = "HANU_TASK_STATE", .value = "state" }, .{ .key = "HANU_NOTE_FILE", .value = "note" } };
+    const result = try bash.run(a, t.io, &env, .{ .cwd = "/", .env_delta = &.{
+        .{ .key = "HANU_WORKER_KEY", .value = "old" },
+        .{ .key = "SOURCE", .value = "old" },
+        .{ .key = "PARENT", .value = "old" },
+        .{ .key = "HANU_TASK_STATE", .value = "old" },
+    } }, .{ .command = "[[ -z ${HANU_WORKER_KEY+x}${SOURCE+x}${PARENT+x}${HANU_AGENT_STALE+x} && $HANU_CONTEXT_FILE:$HANU_TASK_STATE:$HANU_NOTE_FILE == draft:state:note ]] || exit 1; export SOURCE=x PARENT=x", .timeout_s = 5 }, opts);
+    try t.expectEqual(@as(?u8, 0), result.exit_code);
+    for (result.next_shell.?.env_delta) |entry| try t.expect(!std.mem.eql(u8, entry.key, "SOURCE") and !std.mem.eql(u8, entry.key, "PARENT"));
+}
+
 test "two real shells: cwd, venv, env-0, unset, no startup hook, nonzero normal exit" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

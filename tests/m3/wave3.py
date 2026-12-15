@@ -81,12 +81,12 @@ def resume(lab, sd, used, tripped):
 
 
 def restart(name):
-    return tool('restart', f"hanu task watch -- 'until test -f {name}-again; do sleep .01; done'")
+    return tool('restart', f"hanu task watch --timeout-s 120 -- 'until test -f {name}-again; do sleep .01; done'")
 
 
 def hard_cap():
     def watch(n):
-        return (f"hanu task watch -- 'sleep 2.1; touch started-{n}; "
+        return (f"hanu task watch --timeout-s 120 -- 'sleep 2.1; touch started-{n}; "
                 f"until test -e go-{n}; do sleep .01; done; echo job-{n}'")
 
     def release(n):
@@ -157,11 +157,11 @@ def hard_cap():
 def tool_chain():
     def reply(body, i, conn):
         if i == 1:
-            item = tool('one', "hanu task watch -- 'until test -e tools; do sleep .01; done'")
+            item = tool('one', "hanu task watch --timeout-s 120 -- 'until test -e tools; do sleep .01; done'")
         elif 3 <= i <= 9 and 'resume tools' not in users(body):
             cmd = f'echo receipt-{i-2}'
             if i == 8:
-                cmd += "; hanu task watch -- 'touch forbidden'"
+                cmd += "; hanu task watch --timeout-s 120 -- 'touch forbidden'"
             item = tool(f'call-{i-2}', cmd)
         else:
             item = answer('done')
@@ -196,7 +196,7 @@ def rapid():
     def reply(body, i, conn):
         if i in (1, 3, 5):
             cmd = 'exit 1' if i == 3 else 'true'
-            item = tool(f'fast-{i}', f"hanu task watch -- 'until test -e rapid-{i}; do sleep .01; done; {cmd}'")
+            item = tool(f'fast-{i}', f"hanu task watch --timeout-s 120 -- 'until test -e rapid-{i}; do sleep .01; done; {cmd}'")
         elif i in (2, 4, 6):
             assert outputs(body)[-1]['call_id'] == f'fast-{i-1}'
             (project / f'rapid-{i-1}').touch()
@@ -244,7 +244,7 @@ def detached_agent():
             argv = ['hanu', 'agent', '--model', worker['id'], '--effort', worker['efforts'][0], '-p', 'inspect worker']
             # The disposable worker supplies its own loopback fixture credential.
             cmd = 'test -z "${HANU_API_KEY+x}" && HANU_API_KEY=fixture-only ' + shlex.join(argv)
-            item = tool('delegate', 'hanu task watch -- ' + shlex.quote(cmd))
+            item = tool('delegate', 'hanu task watch --timeout-s 120 -- ' + shlex.quote(cmd))
         elif events(body):
             receipt, = replay(body, ['delegate', 'still here?'], 1)
             assert receipt['exit_code'] == 0 and receipt['archive'].startswith('artifacts/bg/')

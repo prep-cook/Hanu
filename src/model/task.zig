@@ -150,7 +150,9 @@ pub fn request(args: []const Text, a: A, id: Id) !?Op {
         return .{ .op = .cancel, .id = args[1] };
     }
     if ((args.len != 3 and args.len != 5) or !eq(u8, args[0], "watch") or !eq(u8, args[args.len - 2], "--")) return error.InvalidTask;
-    const timeout = if (args.len == 3) 120 else if (eq(u8, args[1], "--timeout-s")) try decimal(u32, args[2]) else return error.InvalidTask;
+    if (args.len == 3) return error.MissingTimeout;
+    if (!eq(u8, args[1], "--timeout-s")) return error.InvalidTask;
+    const timeout = try decimal(u32, args[2]);
     const cmd = args[args.len - 1];
     try validSpec(cmd, timeout);
     return .{ .op = .watch, .id = try id.text(a), .command = cmd, .timeout_s = timeout };
@@ -235,8 +237,10 @@ test "strict native task tokens and limits; cancellation does not free running c
     const a = ar.allocator();
     const id: Id = .{ .epoch = 2, .call = 1, .op = 1 };
     for ([_]Text{ "bg-0-2-1", "bg-3-1-00", "bg-2-1025-1", "bg-3-2-17", "bg-03-1-2", "bg-2-3-1-", "bg-+1-1-1", "bg-2-1-1_0" }) |bad| try t.expectError(error.InvalidTask, Id.parse(bad));
+    try t.expectError(error.MissingTimeout, request(&.{ "watch", "--", "true" }, a, id));
+    for ([_]Text{ "1", "86400" }) |n| try t.expectEqual(try decimal(u32, n), (try request(&.{ "watch", "--timeout-s", n, "--", "true" }, a, id)).?.timeout_s.?);
     var long: [4097]u8 = @splat('x');
-    for ([_]Text{ "", "\xff", "a\x00b", &long }) |cmd| try t.expectError(error.InvalidTask, request(&.{ "watch", "--", cmd }, a, id));
+    for ([_]Text{ "", "\xff", "a\x00b", &long }) |cmd| try t.expectError(error.InvalidTask, request(&.{ "watch", "--timeout-s", "1", "--", cmd }, a, id));
     for ([_]Text{ "0", "86401", "3.5" }) |n| try t.expectError(error.InvalidTask, request(&.{ "watch", "--timeout-s", n, "--", "true" }, a, id));
     const prefix = "{\"op\":\"watch\",\"id\":\"bg-2-1-1\",";
     for ([_]Text{ "\"timeout_s\":\"10\"}", "\"command\":null}", "\"command\":[120]}", "\"timeout_s\":1.0}", "\"extra\":0}", "\"command\":\"a\",\"command\":\"b\"}", "\"command\":\"a\"}{}" }) |suffix| {

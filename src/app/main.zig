@@ -108,18 +108,25 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
     if (try checkCredential(key, interactive, json, prompt, control, if (json) out else err_writer)) |code| return code;
     const idx = if (identity.role == .advisor) try config.skills.advisor(arena, init.io, cfg.home) else try config.skills.scan(arena, init.io, .cwd(), cfg.settings.skills_dirs, cfg.home);
     const lines = try idx.forPrompt(arena);
-    var base = try init.environ_map.clone(arena);
-    _ = base.swapRemove(cfg.settings.api_key_env);
-    const legacy = if (identity.env_hash_version == 1) try runtime.fingerprint(init.gpa, &base) else null;
-    const private = [_][]const u8{ cfg.settings.api_key_env, config.default_aa_env, cfg.settings.aa_api_key_env, "HANU_MAX_TURNS", "HANU_MAX_COST", "HANU_TIMEOUT", "HANU_HARD_LIMITS" };
-    for (private) |name| _ = base.swapRemove(name);
-    _ = base.swapRemove("HANU_CONTEXT_FILE");
-    _ = base.swapRemove("HANU_TODO_FILE");
-    _ = base.swapRemove("HANU_NOTE_FILE");
-    var it = init.environ_map.iterator();
-    while (it.next()) |item| if (std.mem.startsWith(u8, item.key_ptr.*, "HANU_TASK_")) {
-        _ = base.swapRemove(item.key_ptr.*);
+    const source = cfg.settings.worker_api_key_env;
+    const worker = workerKey(init.environ_map, cfg.settings.api_key_env, source) catch |err| {
+        const msg = switch (err) {
+            error.SameWorkerKey => "worker key equals the parent key",
+            error.InvalidConfig => "worker key is unset or empty",
+        };
+        std.log.err("InvalidConfig: {s}", .{msg});
+        if (json) try headless.writeStartMessage(out, error.InvalidConfig, msg);
+        return 1;
     };
+    const parent = cfg.settings.api_key_env;
+    const gateway: []const []const u8 = if (source) |name| &.{ parent, name } else &.{parent};
+    const credentials = cfg.settings.credentialNames();
+    const private: []const []const u8 = if (source) |name| &(credentials ++ [_][]const u8{name}) else &credentials;
+    // Version 1 counted AA variables in the digest, never in Bash.
+    var base = try runtime.baseEnvironment(arena, init.environ_map, gateway);
+    const legacy = if (identity.env_hash_version == 1) try runtime.fingerprint(init.gpa, &base) else null;
+    _ = base.swapRemove(config.default_aa_env);
+    _ = base.swapRemove(cfg.settings.aa_api_key_env);
     if (entry.api == null or entry.api == .unknown) std.log.warn("API unconfirmed; assuming Responses", .{});
     const root = if (session == null) try std.Io.Dir.cwd().createDirPathOpen(init.io, cfg.session_root orelse return error.MissingDataHome, .{ .permissions = .fromMode(0o700) }) else null;
     defer if (root) |d| d.close(init.io);
@@ -165,7 +172,11 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
         .skills = lines,
         .identity = identity,
         .legacy_hash = legacy,
-        .private_env = &private,
+        .private_env = private,
+        .worker_env = if (worker) |value| &.{
+            .{ .key = "HANU_API_KEY_ENV", .value = "HANU_WORKER_KEY" },
+            .{ .key = "HANU_WORKER_KEY", .value = value },
+        } else &.{},
         .advisor_text = advisor.text,
         .replace_advisor = advisor.replace,
     };
@@ -227,6 +238,15 @@ fn startFailure(json: bool, out: *std.Io.Writer, err: anyerror) !u8 {
     if (!json) return if (err == error.CostUnenforceable) 2 else 1;
     try headless.writeStartError(out, err);
     return headless.startCode(err);
+}
+
+fn workerKey(env: *const std.process.Environ.Map, parent: []const u8, source: ?[]const u8) !?[]const u8 {
+    const name = source orelse return null;
+    if (std.mem.eql(u8, parent, "HANU_WORKER_KEY")) return null;
+    const value = env.get(name) orelse return error.InvalidConfig;
+    if (value.len == 0) return error.InvalidConfig;
+    if (std.mem.eql(u8, value, env.get(parent) orelse "")) return error.SameWorkerKey;
+    return value;
 }
 
 fn checkCredential(key: []const u8, interactive: bool, json: bool, prompt: ?[]const u8, control: ?runtime.Command, w: *std.Io.Writer) !?u8 {
@@ -301,6 +321,31 @@ fn newest(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map,
         if (!try runtime.inventory.running(io, dir)) return s.id;
     }
     return null;
+}
+
+test "worker key must be present, nonempty and different from the parent" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PARENT", "fixture");
+    try t.expectError(error.InvalidConfig, workerKey(&env, "PARENT", "SOURCE"));
+    try env.put("SOURCE", "");
+    try t.expectError(error.InvalidConfig, workerKey(&env, "PARENT", "SOURCE"));
+    try env.put("SOURCE", "fixture");
+    try t.expectError(error.SameWorkerKey, workerKey(&env, "PARENT", "SOURCE"));
+    try env.put("SOURCE", "distinct");
+    try t.expectEqualStrings("distinct", (try workerKey(&env, "PARENT", "SOURCE")).?);
+}
+
+test "an inherited worker key never authorizes another generation" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("HANU_WORKER_KEY", "fixture");
+    try t.expect(try workerKey(&env, "PARENT", null) == null);
+    try t.expect(try workerKey(&env, "HANU_WORKER_KEY", "SOURCE") == null);
+    try env.put("SOURCE", "other");
+    try t.expect(try workerKey(&env, "HANU_WORKER_KEY", "SOURCE") == null);
 }
 
 test "missing credential is one schema-2 start error for prompt and idle JSON" {

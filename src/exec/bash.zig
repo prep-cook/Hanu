@@ -25,6 +25,7 @@ pub const Options = struct {
     preview: ?Preview = null,
     scratch: Io.Dir,
     host_env: []const m.EnvEntry = &.{},
+    worker_env: []const m.EnvEntry = &.{},
     spill: *Io.Writer,
     spill_path: []const u8,
     call_id: []const u8,
@@ -280,10 +281,8 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     const bash = try program(tmp, io, base, "bash");
     const background = opts.background != null;
     const cwd = try effectiveCwd(tmp, shell, spec);
-    var env = try snapshot.environment(tmp, base, shell, if (background) &.{} else opts.host_env);
+    var env = try snapshot.environment(tmp, base, shell, opts.private_env, if (background) &.{} else opts.host_env, opts.worker_env);
     defer env.deinit();
-    // Even an older session may have exported a now-reserved variable.
-    for (opts.private_env) |name| _ = env.swapRemove(name);
     const state = if (background) null else try captureFile(io, opts.scratch);
     defer if (state) |f| f.close(io);
     if (state != null and state.?.handle <= 2) return error.InvalidCaptureDescriptor;
