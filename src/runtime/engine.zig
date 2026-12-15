@@ -90,6 +90,8 @@ pub const Options = struct {
     link: tr.Options,
     model: []const u8,
     price: ?m.Price = null,
+    limits: m.Limits = .{},
+    started_ms: ?i64 = null,
     context_window: u64 = 0,
     context_budget: u64 = 0,
     session_id: []const u8,
@@ -165,6 +167,16 @@ pub const Report = union(enum) {
     budget: m.Budget,
     /// The new head after a foreground or background batch is durably committed; never sent on reconcile.
     published: m.NodeId,
+    limit: struct {
+        kind: m.LimitKind,
+        hard: bool,
+        idle: bool,
+        known: bool,
+        cost_own: ?u64,
+        cost_children: ?u64,
+        cost_total: ?u64,
+        max_microusd: ?u64,
+    },
     retrying: struct { epoch: m.Epoch, attempt: u8, max_attempts: u8, wait_ms: u32, reason: []const u8 },
     retry_enabled: bool,
     rollback,
@@ -289,6 +301,12 @@ epoch: m.Epoch = .initial,
 fence: tr.Fence = .{},
 stop: exec.Cancellation = .init(false),
 spend: m.Spend = .{},
+started_ms: i64,
+limit_hit: ?m.LimitKind = null,
+noticed: m.LimitSet = .empty,
+crossed: m.LimitSet = .empty,
+reported: m.LimitSet = .empty,
+unknown_reported: bool = false,
 target: ?Target = null,
 steering: [steering_bound]Mail.Input = undefined,
 cancel_idle: bool = false,
@@ -338,6 +356,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
         .observer = observer,
         .queue = .{ .defer_navigation = opts.defer_navigation },
         .budget = view.configured(opts.context_window, opts.context_budget),
+        .started_ms = opts.started_ms orelse Io.Clock.awake.now(io).toMilliseconds(),
     };
 }
 
@@ -872,6 +891,66 @@ pub fn canAutoWake(r: *const Runtime) bool {
     return false;
 }
 
+pub fn elapsedMs(r: *const Runtime) u64 {
+    return @intCast(Io.Clock.awake.now(r.io).toMilliseconds() - r.started_ms);
+}
+
+pub fn totalCost(r: *const Runtime) ?u64 {
+    return r.spend.cost_microusd;
+}
+
+pub fn strongest(set_: m.LimitSet) ?m.LimitKind {
+    if (set_.contains(.time)) return .time;
+    if (set_.contains(.cost)) return .cost;
+    if (set_.contains(.turns)) return .turns;
+    return null;
+}
+
+fn limitView(r: *const Runtime) m.LimitView {
+    const limits = r.opts.limits;
+    var v: m.LimitView = .{ .limits = limits, .own = r.spend, .total_cost_microusd = r.totalCost(), .elapsed_ms = if (limits.timeout_ms != null) r.elapsedMs() else 0 };
+    if (limits.max_turns) |n| if (r.spend.turns >= n) {
+        v.announce.insert(.turns);
+    };
+    if (limits.max_cost_microusd) |n| if (if (v.total_cost_microusd) |cost| cost >= n else limits.hard) {
+        v.announce.insert(.cost);
+    };
+    if (limits.timeout_ms) |ms| if (v.elapsed_ms >= ms) {
+        v.announce.insert(.time);
+    };
+    return v;
+}
+
+pub fn observeLimits(r: *Runtime, idle: bool) !void {
+    const v = r.limitView();
+    const unknown = v.limits.max_cost_microusd != null and v.total_cost_microusd == null;
+    for ([_]m.LimitKind{ .turns, .cost, .time }) |kind| {
+        if (v.announce.contains(kind) and !r.reported.contains(kind)) {
+            r.crossed.insert(kind);
+        } else if (!(kind == .cost and unknown and !r.unknown_reported)) continue;
+        if (kind == .cost and unknown) r.unknown_reported = true;
+        r.reported.insert(kind);
+        try r.report(.{ .limit = .{
+            .kind = kind,
+            .hard = v.limits.hard,
+            .idle = idle,
+            .known = v.total_cost_microusd != null,
+            .cost_own = r.spend.cost_microusd,
+            .cost_children = if (r.spend.cost_microusd != null) 0 else null,
+            .cost_total = v.total_cost_microusd,
+            .max_microusd = v.limits.max_cost_microusd,
+        } });
+    }
+}
+
+fn beforeSend(r: *Runtime) !void {
+    if (!r.opts.limits.hard) return;
+    const hit = strongest(r.limitView().announce) orelse return;
+    r.limit_hit = hit;
+    try r.observeLimits(false);
+    return error.LimitReached;
+}
+
 fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     var ended = false;
     defer if (!ended) r.endTurn(); // returns before a batch exists
@@ -925,6 +1004,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
             }
             if (new_outputs == 0 and !r.canAutoWake()) return;
         }
+        try r.beforeSend();
         var g = try r.session.begin(a, current);
         r.pending_wake = null; // This snapshot includes all settled results, regardless of origin.
         defer r.session.releaseGuard(g);
@@ -970,6 +1050,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
 
         while (true) {
             try ticket.check();
+            try r.beforeSend();
             try budget.issue(r.link.opts.policy);
             try r.report(.{ .connecting = @tagName(budget.wire) });
             if (budget.used > 1) try r.set(.{ .working = .{} });
@@ -1000,6 +1081,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                 defer r.charge(&job);
                 _ = try r.wait(key, .model, &f);
             }
+            try r.observeLimits(false);
             // Observe the joined stream, not a (possibly dropped) preview. Both
             // complete and sealed-only plans live until this attempt is released.
             batch.planned = if (job.out) |*out| switch (out.*) {
@@ -1034,6 +1116,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                         },
                         .retry => |ms| {
                             batch.planned = &.{};
+                            try r.beforeSend();
                             if (failure.why.partial) try r.report(.rollback);
                             ticket = r.fence.issue();
                             try r.retryStatus(budget.used + 1, r.link.opts.policy.max_attempts, ms, failure.why);
@@ -1063,10 +1146,14 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                     var registrations: [4]Store.Registration = undefined;
                     g.background = batch.plan.delta(&r.slots, &registrations);
                     g.reset_auto = current == .human and msgs.items.len != 0;
+                    g.limits = r.limitView();
+                    if (g.limits.limits.hard) g.limits.announce = .empty else g.limits.announce = g.limits.announce.differenceWith(r.noticed);
                     const committed = r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds()) catch |err| {
                         if (r.session.usable and r.session.active) _ = try r.session.selectHead(r.session.meta.branch, g.pre_head, .{ .guard = g, .results = batch.results.items });
                         return err;
                     };
+                    if (committed.notice_sealed) r.noticed = r.noticed.unionWith(g.limits.announce);
+                    try r.observeLimits(false);
                     if (committed.reset_auto) {
                         r.rapid.reset(r.queue.watermark(r.io));
                         r.armed = r.opts.canTask();
@@ -1104,6 +1191,18 @@ pub fn run(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     defer if (r.session.unknown() or !r.session.usable or r.exiting.load(.acquire)) r.clearInputs();
     r.loop(origin, prompt) catch |err| {
         r.disarm();
+        if (err == error.LimitReached) {
+            r.clearInputs();
+            _ = try r.drainBackground();
+            var buf: [24]u8 = undefined;
+            const msg = switch (r.limit_hit.?) {
+                .turns => try std.fmt.bufPrint(&r.retry_buf, "turn_limit: {d} reached", .{r.opts.limits.max_turns.?}),
+                .cost => if (r.totalCost() == null) "cost unknown" else try std.fmt.bufPrint(&r.retry_buf, "cost_limit: {s} reached", .{m.feedback.dollars(&buf, r.opts.limits.max_cost_microusd)}),
+                .time => "timeout",
+            };
+            try r.set(.{ .blocked = .{ .kind = .limit, .msg = msg } });
+            return err;
+        }
         if (err == error.MissingCredential or !r.session.usable) {
             r.clearInputs();
             try r.report(.{ .steering_count = 0 });
@@ -1461,6 +1560,27 @@ test "reported usage on failed and incomplete attempts overrides status and char
         try std.testing.expectEqual(12, usage.cost_microusd.?);
         try std.testing.expect(!usage.cost_estimated);
     }
+}
+
+test "hard limits block before consuming input, with time then cost then turns precedence" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{ .model = "fixture", .session_id = "cap", .link = .{ .url = "http://fixture.invalid", .key = "fixture" }, .limits = .{ .hard = true, .max_turns = 1, .max_cost_microusd = 5, .timeout_ms = 1 } }, false, .{});
+    defer r.deinit();
+    r.spend = .{ .turns = 1, .cost_microusd = 5 };
+    r.started_ms -= 10;
+    try t.expectError(error.LimitReached, r.run(.human, "no"));
+    try t.expectEqual(m.LimitKind.time, r.limit_hit.?);
+    try t.expectEqual(3, r.crossed.count());
+    r.opts.limits.timeout_ms = null;
+    try t.expectError(error.LimitReached, r.run(.human, "no"));
+    try t.expectEqual(m.LimitKind.cost, r.limit_hit.?);
+    r.opts.limits.max_cost_microusd = null;
+    try t.expectError(error.LimitReached, r.run(.human, "no"));
+    try t.expectEqual(m.LimitKind.turns, r.limit_hit.?);
+    try t.expect(r.session.meta.status == .blocked and r.session.meta.head == .root and !r.session.active);
 }
 
 const TestPeer = struct {

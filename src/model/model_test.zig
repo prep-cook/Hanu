@@ -72,11 +72,11 @@ test "receipt cwd is a single bounded JSON string or unknown, never a prefix" {
         invalid.next_shell = .{ .cwd = "/bad" };
         try t.expectError(error.InvalidShellCommit, c.afterTool(.{ .cwd = "/" }, invalid));
     }
-    const text = try m.feedback.formatForModel(ar.allocator(), .{}, tool, "/a \"\n\r\t\x1b\x7f\u{2028}");
+    const text = try m.feedback.formatForModel(ar.allocator(), .{}, tool, "/a \"\n\r\t\x1b\x7f\u{2028}", .{});
     try t.expectEqual(1, std.mem.countScalar(u8, text, '\n'));
     try t.expect(std.mem.endsWith(u8, text, " cwd=\"/a \\\"\\n\\r\\t\\u001b\\u007f\\u2028\"]"));
     for ([_][]const u8{ "/\xff", &@as([130]u8, @splat('\n')), &@as([256]u8, @splat('a')) }) |path| {
-        try t.expect(std.mem.endsWith(u8, try m.feedback.formatForModel(ar.allocator(), .{}, tool, path), " cwd=?]"));
+        try t.expect(std.mem.endsWith(u8, try m.feedback.formatForModel(ar.allocator(), .{}, tool, path, .{}), " cwd=?]"));
     }
 }
 
@@ -144,12 +144,12 @@ test "domain prompt and meter have bounded, shared facts" {
     const first = initial.measured(.{ .input = 6, .cached = 2, .output = 3, .cost_microusd = 41000 });
     var mixed = first.measured(.{ .input = 8, .output = 1, .elapsed_s = 3 });
     const tool: m.ToolExec = .{ .call_id = "x", .head_tail_output = "ok", .exit_code = 0 };
-    try t.expectEqualStrings("ok\n[meter last_in=8/123(cfg) last_cached=0* file=47/8388608 total=14/2/4 cost=? turn=2 elapsed=3s result=exit:0]", try m.feedback.formatForModel(a, mixed, tool, null));
+    try t.expectEqualStrings("ok\n[meter last_in=8/123(cfg) last_cached=0* file=47/8388608 total=14/2/4 cost=? turn=2 elapsed=3s result=exit:0]", try m.feedback.formatForModel(a, mixed, tool, null, .{}));
     try t.expectEqual(@as(?u8, 6), mixed.inputPercent());
     try t.expectEqual(@as(?u8, 14), mixed.cachePercent());
     mixed.last_stale = true;
     try t.expect(mixed.inputPercent() == null);
-    try t.expectEqualStrings("ok\n[meter last_in=(pre-edit)/123(cfg) last_cached=? file=47/8388608 total=14/2/4 cost=? turn=2 elapsed=3s result=exit:0]", try m.feedback.formatForModel(a, mixed, tool, null));
+    try t.expectEqualStrings("ok\n[meter last_in=(pre-edit)/123(cfg) last_cached=? file=47/8388608 total=14/2/4 cost=? turn=2 elapsed=3s result=exit:0]", try m.feedback.formatForModel(a, mixed, tool, null, .{}));
     try t.expectEqualStrings("last_in=8(pre-edit)/123(cfg) last_cached=? last_out=1 · total_in=14 cached=2 (14%) total_out=4 cost=? turn=2 elapsed=3s · file=47/8388608 bytes rows=0 notes=0 users=0 lineage_users=0", try m.feedback.budgetSummary(a, mixed));
 }
 
@@ -193,11 +193,24 @@ test "soft meter and budget summary distinguish fresh, pre-edit and unknown inpu
         "last_in=(pre-edit)/922000(cfg) soft=461000(?) last_cached=?",
         "last_in=?/922000(cfg) soft=461000(?) last_cached=?",
     }, [_][]const u8{ "130%", "pre-edit (stale)", "?" }) |view, meter, share| {
-        try t.expectStringStartsWith(try m.feedback.formatForModel(a, view, tool, null), try a.print("\n[meter {s} ", .{meter}));
+        try t.expectStringStartsWith(try m.feedback.formatForModel(a, view, tool, null, .{}), try a.print("\n[meter {s} ", .{meter}));
         const fact = try a.print(" · soft 461000 ({s}) · ", .{share});
         try t.expect(std.mem.find(u8, try m.feedback.budgetSummary(a, view), fact) != null);
     }
     try t.expect(stale.softPercent() == null and !stale.softExceeded());
+}
+
+test "run limits replace only selected lineage fields and preserve unknown and estimated cost" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const tool: m.ToolExec = .{ .call_id = "x", .exit_code = 0 };
+    var v: m.LimitView = .{ .limits = .{ .max_turns = 10, .max_cost_microusd = 500000, .timeout_ms = 1800000 }, .own = .{ .turns = 8, .estimated = true }, .total_cost_microusd = 420000, .elapsed_ms = 1440000 };
+    const text = try m.feedback.formatForModel(ar.allocator(), .{}, tool, null, v);
+    try t.expect(std.mem.find(u8, text, "cost=~$0.42/$0.50 turns=8/10 time=24m/30m result=exit:0]") != null);
+    v.total_cost_microusd = null;
+    v.limits.max_turns = null;
+    v.limits.timeout_ms = null;
+    try t.expect(std.mem.find(u8, try m.feedback.formatForModel(ar.allocator(), .{}, tool, null, v), "cost=?/$0.50 turn=0 elapsed=0s") != null);
 }
 
 test "same output distinguishes all Bash terminal states in the new meter" {
@@ -209,7 +222,7 @@ test "same output distinguishes all Bash terminal states in the new meter" {
             .exit_code = code,
             .timed_out = timeout,
             .cancelled = cancel,
-        }, null);
+        }, null, .{});
         defer t.allocator.free(output);
         var buf: [160]u8 = undefined;
         try t.expectEqualStrings(try std.fmt.bufPrint(&buf, "same\n[meter last_in=?/? last_cached=? file=0/8388608 total=0/0/0 cost=? turn=0 elapsed=0s result={s}]", .{status}), output);

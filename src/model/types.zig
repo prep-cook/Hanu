@@ -61,6 +61,23 @@ pub const ProgramStatus = union(enum) {
     @"error": struct { msg: ?[]const u8 = null },
 };
 
+pub const LimitKind = enum { turns, cost, time };
+pub const LimitSet = std.EnumSet(LimitKind);
+pub const Limits = struct {
+    max_turns: ?u32 = null,
+    max_cost_microusd: ?u64 = null,
+    timeout_ms: ?u64 = null,
+    hard: bool = false,
+};
+
+pub const LimitView = struct {
+    limits: Limits = .{},
+    own: Spend = .{},
+    total_cost_microusd: ?u64 = 0,
+    elapsed_ms: u64 = 0,
+    announce: LimitSet = .empty,
+};
+
 pub const Spend = struct {
     turns: u64 = 0,
     input: u64 = 0,
@@ -77,7 +94,8 @@ pub const Spend = struct {
         s.estimated = s.estimated or u.cost_estimated;
         s.cost_microusd = if (s.cost_microusd != null and u.cost_microusd != null)
             std.math.add(u64, s.cost_microusd.?, u.cost_microusd.?) catch null
-        else null;
+        else
+            null;
     }
 };
 
