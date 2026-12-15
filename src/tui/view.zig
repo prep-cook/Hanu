@@ -15,6 +15,7 @@ const media = @import("media.zig");
 const Editor = @import("input.zig").Editor;
 const cells = @import("cells.zig");
 const Popup = @import("slash.zig").Popup;
+const Todo = @import("todo.zig");
 const Block = cells.Block;
 const Kind = cells.Kind;
 const Issue = cells.Issue;
@@ -31,6 +32,15 @@ fn put(a: A, b: *Bytes, s: []const u8) !void {
 }
 
 const Anchor = struct { block: usize, byte: ?usize, subrow: usize = 0, on_command: bool = false };
+
+/// The last output line of a running background task, read from its archive
+/// at most once a second.
+const Tail = struct { id: ?m.task.Id = null, line: [160]u8 = @splat(0), at: i64 = 0 };
+/// The end of the archive the Progress follow view shows.
+const Followed = struct { id: ?m.task.Id = null, raw: std.ArrayList(u8) = .empty, at: i64 = 0 };
+
+/// A background task's command, kept after its slot settles.
+pub const Title = struct { id: m.task.Id, command: [160]u8 };
 
 a: A,
 io: Io,
@@ -105,6 +115,13 @@ began: i64 = 0,
 retry_at: i64 = 0,
 retry_n: u8 = 0,
 retry_max: u8 = 0,
+/// The model's plan, `working/todo.md`, read after each Bash call settles.
+todo: Todo = .{},
+/// The session directory, for background archive tails; null in tests.
+session_dir: ?Io.Dir = null,
+tails: [4]Tail = @splat(.{}),
+followed: Followed = .{},
+titles: std.ArrayList(Title) = .empty,
 
 pub fn links(s: *View) Doc.Links {
     return .{ .a = s.a, .pool = &s.link_pool, .host = s.host, .cwd = s.cwd.items };
@@ -114,8 +131,108 @@ pub fn palette(s: *const View) *const theme.Palette {
     return &s.active.colors;
 }
 
-fn now(s: *const View) i64 {
+pub fn now(s: *const View) i64 {
     return Io.Clock.awake.now(s.io).toMilliseconds();
+}
+
+/// Replace the plan with a fresh read of the todo file.
+pub fn setTodo(s: *View, raw: []const u8, at: i64) !void {
+    try s.todo.update(s.a, raw, at);
+}
+
+/// Take the runtime's task slots, remembering each command for Progress.
+pub fn setTasks(s: *View, tasks: rt.TaskViews) !void {
+    s.tasks = tasks;
+    for (tasks) |entry| if (entry) |task| {
+        if (mem.sliceTo(&task.command, 0).len == 0 or s.taskTitle(task.id) != null) continue;
+        if (s.titles.items.len == 64) _ = s.titles.orderedRemove(0);
+        try s.titles.append(s.a, .{ .id = task.id, .command = task.command });
+    };
+}
+
+/// The remembered command of a background task.
+pub fn taskTitle(s: *const View, id: m.task.Id) ?[]const u8 {
+    for (s.titles.items) |*t| if (std.meta.eql(t.id, id)) return mem.sliceTo(&t.command, 0);
+    return null;
+}
+
+/// The last output line of a running task, or "".
+pub fn taskTail(s: *const View, id: m.task.Id) []const u8 {
+    for (&s.tails) |*t| if (t.id != null and std.meta.eql(t.id.?, id)) return mem.sliceTo(&t.line, 0);
+    return "";
+}
+
+/// Read the last line of each running task's archive, at most once a second.
+pub fn refreshTails(s: *View, a: A, tick: i64) void {
+    if (s.session_dir == null) return;
+    for (s.tasks, &s.tails) |entry, *t| {
+        const task = entry orelse {
+            t.* = .{};
+            continue;
+        };
+        if (t.id != null and std.meta.eql(t.id.?, task.id) and tick - t.at < 1000) continue;
+        t.* = .{ .id = task.id, .at = tick };
+        if (task.state != .running and task.state != .cancel_requested) continue;
+        var buf: [4096]u8 = undefined;
+        lastLine(a, &t.line, s.readArchive(a, task.id, &buf)) catch continue;
+    }
+}
+
+/// The end of a task's archive for the Progress follow view, read again at
+/// most once a second like the dock's last lines.
+pub fn followTask(s: *View, a: A, id: m.task.Id, tick: i64) ![]const u8 {
+    const f = &s.followed;
+    if (f.id != null and std.meta.eql(f.id.?, id) and tick - f.at < 1000) return f.raw.items;
+    f.* = .{ .id = id, .raw = f.raw, .at = tick };
+    try f.raw.ensureTotalCapacity(s.a, 16 * 1024);
+    f.raw.items.len = s.readArchive(a, id, f.raw.allocatedSlice()[0 .. 16 * 1024]).len;
+    return f.raw.items;
+}
+
+/// The last `buf.len` bytes of a task's archive; empty when it is missing,
+/// a symlink, not a regular file or unreadable. Drawing holds the view's
+/// mutex, so a FIFO must never block the open.
+fn readArchive(s: *const View, a: A, id: m.task.Id, buf: []u8) []const u8 {
+    const dir = s.session_dir orelse return "";
+    var path: [128]u8 = undefined;
+    const name = m.task.archivePath(&path, id.text(a) catch return "") catch return "";
+    const fd = std.posix.openat(dir.handle, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch return "";
+    const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    defer file.close(s.io);
+    const stat = file.stat(s.io) catch return "";
+    if (stat.kind != .file) return "";
+    return buf[0 .. file.readPositionalAll(s.io, buf, stat.size -| buf.len) catch return ""];
+}
+
+/// The last lines of raw output, oldest first, at most `out.len`, after
+/// trailing blank lines. A carriage return redraws its line: each keeps what
+/// follows its last one.
+pub fn lastRows(out: [][]const u8, raw: []const u8) [][]const u8 {
+    var rest = mem.trimEnd(u8, raw, " \t\r\n");
+    var n: usize = 0;
+    while (n < out.len and rest.len != 0) : (n += 1) {
+        const start = if (mem.findScalarLast(u8, rest, '\n')) |i| i + 1 else 0;
+        const line = rest[start..];
+        out[out.len - 1 - n] = if (mem.findScalarLast(u8, line, '\r')) |i| line[i + 1 ..] else line;
+        rest = rest[0..start -| 1];
+    }
+    return out[out.len - n ..];
+}
+
+/// The last non-blank line of raw output, without SGR or controls, cut on a
+/// UTF-8 boundary to fit `dest`.
+pub fn lastLine(a: A, dest: []u8, raw: []const u8) !void {
+    @memset(dest, 0);
+    var one: [1][]const u8 = undefined;
+    const rows = lastRows(&one, raw);
+    if (rows.len == 0) return;
+    const piece = rows[0];
+    var d: Doc = .{};
+    try d.replace(a, piece);
+    const text = mem.trim(u8, mem.sliceTo(d.text.items, '\n'), " \t");
+    var stop = @min(text.len, dest.len);
+    while (stop > 0 and stop < text.len and text[stop] & 0xc0 == 0x80) stop -= 1;
+    @memcpy(dest[0..stop], text[0..stop]);
 }
 
 pub fn deinit(s: *View) void {
@@ -125,6 +242,9 @@ pub fn deinit(s: *View) void {
     s.feedback.deinit(s.a);
     s.blocks.deinit(s.a);
     s.calls.deinit(s.a);
+    s.todo.deinit(s.a);
+    s.titles.deinit(s.a);
+    s.followed.raw.deinit(s.a);
     inline for (.{ "state_record", "branch", "cwd", "pending", "hint", "problem", "done_msg", "retry_reason" }) |f| @field(s, f).deinit(s.a);
 }
 
@@ -478,6 +598,9 @@ pub fn update(s: *View, e: rt.Report) !void {
             const b = &s.blocks.items[i];
             b.id = try s.a.dupe(u8, result.id);
             if (result.archive) |path| b.archive = try s.a.dupe(u8, path);
+            b.code = result.exit_code;
+            b.ms = result.duration_ms;
+            b.state = if (result.status == .exited and result.exit_code == 0) .ok else .failed;
         },
         .turn_incomplete => |turn| {
             try s.finishIncomplete(turn.text, turn.reasoning, turn.calls);
@@ -1441,9 +1564,13 @@ const Dock = struct {
 
 fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
     const pal = s.palette();
-    var row: u16 = 0;
+    const Row = struct { mark: []const u8, id: []const u8, cmd: []const u8, state: []const u8, out: []const u8, color: v.Color };
+    var rows: [4]Row = undefined;
+    var n: u16 = 0;
+    // Columns: mark, id, command, state with its clock, last output line.
+    var widths: [4]u16 = @splat(0);
     for (&s.tasks) |*entry| {
-        if (row == d.rows) break;
+        if (n == d.rows) break;
         const task = if (entry.*) |*item| item else continue;
         const live = task.state == .running or task.state == .cancel_requested;
         const timed = live and s.status == .working;
@@ -1455,29 +1582,41 @@ fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
             .cancel_requested => if (task.cancel_staged) "cancel staged" else "cancel requested",
             .unknown => "unknown",
         };
-        const color = switch (task.state) {
-            .unknown => pal.@"error",
-            .cancel_requested => pal.warning,
-            .staged, .ready => pal.subtle,
-            .running => pal.focus,
-        };
         const clock = if (task.state == .unknown) "" else if (timed) try a.print(" {s}/{d}s", .{ try duration(a, @intCast(elapsed)), task.timeout_s }) else try a.print(" · timeout {d}s", .{task.timeout_s});
-        const y = d.top + row;
-        row += 1;
-        const more = if (row == d.rows and row < d.count) try a.print("+{d} ", .{d.count - row}) else "";
-        const right = if (row == 1 and w.width >= 60) kit.hintsRight(pal, w, y, &.{"/bg to manage"}, 0, .default) orelse w.width else w.width;
-        const line = theme.strip(w, 0, if (right == w.width) right else right - 2);
-        const mark = if (task.state == .unknown) kit.glyph.warn else kit.glyph.task;
-        var x = pal.write(line, y, 0, try a.print("{s}{s} ", .{ more, mark }), .{ .fg = color });
-        x = pal.write(line, y, x, try task.id.text(a), .{ .fg = pal.subtle });
-        const tail = try a.print("{s}{s}", .{ label, clock });
-        const cmd = try Doc.single(a, mem.sliceTo(&task.command, 0));
-        if (cmd.len != 0) {
-            x = kit.separator(pal, line, y, x, .default);
-            x = pal.write(theme.strip(line, 0, line.width -| theme.width(tail) -| theme.width(kit.glyph.sep)), y, x, cmd, .{ .fg = pal.text });
-        }
-        x = kit.separator(pal, line, y, x, .default);
-        _ = pal.write(line, y, x, tail, .{ .fg = color });
+        const last = n + 1 == d.rows and n + 1 < d.count;
+        const more = if (last) try a.print("+{d} ", .{d.count - n - 1}) else "";
+        const row: Row = .{
+            .mark = try a.print("{s}{s}", .{ more, if (task.state == .unknown) kit.glyph.warn else kit.glyph.task }),
+            .id = try task.id.text(a),
+            .cmd = try Doc.single(a, mem.sliceTo(&task.command, 0)),
+            .state = try a.print("{s}{s}", .{ label, clock }),
+            .out = if (live) try Doc.single(a, s.taskTail(task.id)) else "",
+            .color = switch (task.state) {
+                .unknown => pal.@"error",
+                .cancel_requested => pal.warning,
+                .staged, .ready => pal.subtle,
+                .running => pal.focus,
+            },
+        };
+        for ([_][]const u8{ row.mark, row.id, row.cmd, row.state }, &widths) |text, *width| width.* = @max(width.*, theme.width(text));
+        rows[n] = row;
+        n += 1;
+    }
+    // One layout for every row: all of them stop short of the first row's hint.
+    const right = if (n != 0 and w.width >= 60) kit.hintsRight(pal, w, d.top, &.{"/bg to manage"}, 0, .default) orelse w.width else w.width;
+    const line = theme.strip(w, 0, if (right == w.width) right else right - 2);
+    const id_x = widths[0] + 1;
+    const cmd_x = id_x + widths[1] + 2;
+    // The command gives way first, down to 8 columns, to keep the state whole.
+    const cmd_w = @max(@min(widths[2], 40, line.width -| (cmd_x + 2 + widths[3])), @min(widths[2], 8));
+    const state_x = if (widths[2] == 0) cmd_x else cmd_x + cmd_w + 2;
+    for (rows[0..n], 0..) |row, i| {
+        const y = d.top + @as(u16, @intCast(i));
+        _ = pal.write(line, y, 0, row.mark, .{ .fg = row.color });
+        _ = pal.write(line, y, id_x, row.id, .{ .fg = pal.subtle });
+        _ = pal.write(theme.strip(line, 0, cmd_x + cmd_w), y, cmd_x, row.cmd, .{ .fg = pal.text });
+        const edge = pal.write(line, y, state_x, row.state, .{ .fg = row.color });
+        if (row.out.len != 0 and line.width > edge + 4) _ = kit.dim(pal, line, y, @max(edge, state_x + widths[3]) + 2, row.out);
     }
 }
 
@@ -1569,6 +1708,22 @@ fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock) !void 
         if (used != 0) used = kit.separator(pal, left, y, used, .default);
         used = pal.write(left, y, used, hint, .{ .fg = pal.focus });
     }
+    // The plan while busy, after everything above: errors, retries and
+    // pending effects replace the busy state and with it this segment.
+    const busy = s.status == .working and s.retry_at == 0 and !warning;
+    if (busy and s.todo.items.items.len != 0 and left.width -| used >= 16) {
+        used = kit.separator(pal, left, y, used, .default);
+        _ = try s.todoSegment(a, left, y, used);
+    }
+}
+
+/// `todo 3/6 ▸ <current item>`, cut to the window.
+fn todoSegment(s: *const View, a: A, w: v.Window, y: u16, x: u16) !u16 {
+    const pal = s.palette();
+    var stop = kit.dim(pal, w, y, x, try a.print("todo {d}/{d}", .{ s.todo.done(), s.todo.items.items.len }));
+    const item = s.todo.current() orelse return stop;
+    stop = pal.write(w, y, stop + 1, kit.glyph.task, .{ .fg = pal.focus });
+    return pal.write(w, y, stop + 1, try Doc.single(a, item.text), .{ .fg = pal.text });
 }
 
 /// The Ctrl+O viewer: the whole session with every cell expanded, between a
@@ -1604,6 +1759,14 @@ pub fn viewer(s: *View, a: A, win: v.Window) !void {
         _ = pal.write(keys, y, 0, try Doc.single(a, s.feedback.items), .{ .fg = pal.subtle })
     else
         _ = kit.hints(pal, keys, y, 1, &.{ "ctrl+t thinking", "y copy", "Esc/q closes" }, .default);
+}
+
+/// Progress follow for main: the end of the transcript, folded as in the main
+/// view, repainted live. The caller restores the view as for the viewer.
+pub fn followTail(s: *View, a: A, win: v.Window) !void {
+    s.fold = .committed;
+    s.end();
+    try s.transcript(a, win, s.now());
 }
 
 /// Paint the live frame bottom-anchored in `win`, the full terminal height:
@@ -1642,7 +1805,10 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     // Leave the first row to the committed transcript.
     const used = if (limit > 1) try s.liveCells(a, win.child(.{ .y_off = 1, .height = limit - 1 }), tick) else 0;
     s.slash.paint(pal, win, edge, popup, draft);
-    if (dock.rows != 0) try s.taskRows(a, win, dock, tick);
+    if (dock.rows != 0) {
+        s.refreshTails(a, tick);
+        try s.taskRows(a, win, dock, tick);
+    }
     if (dock.inputs != 0) try s.inputRows(a, win, dock);
     if (search.top != 0) try s.searchPanel(a, win, editor, search);
     if (status_y) |y| if (win.height >= 2) try s.statusLine(a, win, y, tick, dock);
@@ -2441,6 +2607,51 @@ test "status row: busy shows the running command or working, idle with no feedba
     try t.expect(mem.find(u8, try rowText(a, w, 4), "copied 3 chars") != null);
 }
 
+test "status row: a plan adds todo n/m and the current item while busy; errors, retries and effects win" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.todo.deinit(a);
+    const w = try testWindow(a, 100, 9);
+    var editor: Editor = .{};
+    try ui.setTodo("- [x] read the old exporter\n- [>] write exporter tests\n- [ ] implement\n", 0);
+    // Idle: no status row, no plan.
+    try ui.render(a, w, &editor);
+    try expectRule(w, 5);
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try ui.update(.{ .tool_call = .{ .call_id = "x", .args = .{ .command = "zig build test" } } });
+    try ui.update(.{ .tool_started = "x" });
+    try ui.render(a, w, &editor);
+    const row = try rowText(a, w, 4);
+    try t.expect(mem.endsWith(u8, row, " · esc to interrupt · todo 1/3 ▸ write exporter tests"));
+    const at: u16 = @intCast(theme.width(row) - theme.width("write exporter tests"));
+    try t.expectEqual(ui.palette().text, w.readCell(at, 4).?.style.fg);
+    try t.expectEqual(ui.palette().focus, w.readCell(at - 2, 4).?.style.fg);
+    // Cut to the width, never onto a second row.
+    const narrow = theme.strip(w, 0, 58);
+    try ui.render(a, narrow, &editor);
+    const cut = try rowText(a, narrow, 4);
+    try t.expect(mem.find(u8, cut, "todo 1/3 ▸ w") != null and mem.endsWith(u8, cut, "…") and theme.width(cut) == 58);
+    // No current item: the count alone.
+    try ui.setTodo("- [x] a\n- [x] b\n", 0);
+    try ui.render(a, w, &editor);
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 4), " · todo 2/2"));
+    // Retries, errors and pending effects replace it.
+    ui.retry_at = 1;
+    try ui.render(a, w, &editor);
+    try t.expect(mem.find(u8, try rowText(a, w, 4), "todo") == null);
+    ui.retry_at = 0;
+    ui.unknown_effects = 1;
+    try ui.render(a, w, &editor);
+    try t.expect(mem.find(u8, try rowText(a, w, 4), "todo") == null);
+    ui.unknown_effects = 0;
+    try ui.update(.{ .status = .{ .@"error" = .{ .msg = "boom" } } });
+    try ui.render(a, w, &editor);
+    try t.expect(mem.find(u8, try rowText(a, w, 4), "todo") == null);
+}
+
 test "edit divider wraps facts and uses the warning color for each kind of changed history" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -2843,12 +3054,12 @@ test "task dock clocks use slot origins only while working; static states never 
     ui.palette().canvas(w);
     try ui.taskRows(a, w, full, 10000);
     const first = try rowText(a, w, 1);
-    try t.expect(mem.startsWith(u8, first, "▸ bg-12-3-1 · echo 界 · running 9s/300s") and mem.endsWith(u8, first, "   /bg to manage"));
+    try t.expect(mem.startsWith(u8, first, "▸ bg-12-3-1  echo 界  running 9s/300s") and mem.endsWith(u8, first, "   /bg to manage"));
     try t.expect(mem.find(u8, try rowText(a, w, 2), "/bg") == null);
     try t.expect(mem.find(u8, try rowText(a, w, 2), "cancel requested 8s/300s") != null);
     const staged = try rowText(a, w, 3);
     const ready = try rowText(a, w, 4);
-    try t.expect(mem.endsWith(u8, staged, " · staged · timeout 300s") and mem.endsWith(u8, ready, " · ready · timeout 300s"));
+    try t.expect(mem.endsWith(u8, staged, "界  staged · timeout 300s") and mem.endsWith(u8, ready, "界  ready · timeout 300s"));
     ui.palette().canvas(w);
     try ui.taskRows(a, w, full, 10000 + frame_ms);
     try t.expectEqualStrings(first, try rowText(a, w, 1)); // the glyph is static; the clock moves by the second
@@ -2862,8 +3073,8 @@ test "task dock clocks use slot origins only while working; static states never 
         try ui.taskRows(a, w, full, 11000);
         const waiting = try rowText(a, w, 1);
         const cancelling = try rowText(a, w, 2);
-        try t.expect(mem.find(u8, waiting, " · waiting · timeout 300s") != null);
-        try t.expect(mem.find(u8, cancelling, " · cancel requested · timeout 300s") != null);
+        try t.expect(mem.find(u8, waiting, "界  waiting · timeout 300s") != null);
+        try t.expect(mem.find(u8, cancelling, "界  cancel requested · timeout 300s") != null);
         ui.palette().canvas(w);
         try ui.taskRows(a, w, full, 97123);
         for ([_][]const u8{ waiting, cancelling, staged, ready }, 1..) |text, y| try t.expectEqualStrings(text, try rowText(a, w, @intCast(y)));
@@ -2875,10 +3086,91 @@ test "task dock clocks use slot origins only while working; static states never 
     try ui.taskRows(a, w, full, 71000);
     try t.expect(mem.find(u8, try rowText(a, w, 1), "running 1m10s/300s") != null);
     try t.expect(mem.find(u8, try rowText(a, w, 2), "cancel staged 1m09s/300s") != null);
-    try t.expectEqualStrings("▲ bg-12-3-3 · unknown", try rowText(a, w, 3));
+    try t.expectEqualStrings("▲ bg-12-3-3           unknown", try rowText(a, w, 3));
 
     try t.expectEqualStrings(ready, try rowText(a, w, 4));
     try t.expect(ui.pending.items.len == 0);
+}
+
+test "task rows align id, command, state and the last output line in columns" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const w = try testWindow(a, 120, 6);
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
+    ui.tasks[0].?.preview("zig build -Doptimize=ReleaseSafe");
+    ui.tasks[1].?.id.call = 123;
+    ui.tasks[1].?.command = @splat(0);
+    ui.tasks[1].?.preview("make");
+    ui.tasks[2] = null;
+    ui.tasks[3] = null;
+    try lastLine(a, &ui.tails[0].line, "\x1b[1mCompiling\x1b[0m a\r\x1b[1mCompiling\x1b[0m app (412/980)\n\n");
+    ui.tails[0].id = ui.tasks[0].?.id;
+    try ui.update(.{ .status = .{ .working = .{} } });
+    const d = Dock.layout(4, ui.tasks, 0, 1);
+    ui.palette().canvas(w);
+    try ui.taskRows(a, w, d, 10000);
+    const one = try rowText(a, w, d.top);
+    const two = try rowText(a, w, d.top + 1);
+    try t.expect(mem.startsWith(u8, one, "▸ bg-12-3-1    zig build -Doptimize=ReleaseSafe  running 9s/300s  Compiling app (412/980)"));
+    try t.expect(mem.endsWith(u8, one, "/bg to manage"));
+    try t.expectEqualStrings("▸ bg-12-123-2  make                              running 8s/300s", two);
+    // The output line is secondary text.
+    const col: u16 = @intCast(mem.find(u8, one, "Compiling").? - 2); // "▸" is three bytes, one column
+    try t.expectEqual(ui.palette().muted, w.readCell(col, d.top).?.style.fg);
+    // A narrow row cuts the command before the state.
+    const narrow = theme.strip(w, 0, 44);
+    ui.palette().canvas(w);
+    try ui.taskRows(a, narrow, d, 10000);
+    try t.expect(mem.find(u8, try rowText(a, narrow, d.top), "running 9s/300s") != null);
+}
+
+test "task rows share one column layout at 80 columns with long commands and output" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const w = try testWindow(a, 80, 6);
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
+    ui.tasks[0].?.command = @splat(0);
+    ui.tasks[0].?.preview("for i in $(seq 1 980); do echo \"Compiling app ($i/980)\"; sleep 0.25; done");
+    ui.tasks[1].?.command = @splat(0);
+    ui.tasks[1].?.preview("sleep 2; echo \"error: test billing.tax_rounding failed\"; exit 1");
+    ui.tasks[2] = null;
+    ui.tasks[3] = null;
+    for (ui.tasks[0..2], ui.tails[0..2]) |task, *tail| {
+        try lastLine(a, &tail.line, "Compiling app (25/980) with a long trailing description\n");
+        tail.id = task.?.id;
+    }
+    try ui.update(.{ .status = .{ .working = .{} } });
+    const d = Dock.layout(4, ui.tasks, 0, 1);
+    ui.palette().canvas(w);
+    try ui.taskRows(a, w, d, 10000);
+    const one = try rowText(a, w, d.top);
+    const two = try rowText(a, w, d.top + 1);
+    try t.expect(mem.endsWith(u8, one, "/bg to manage"));
+    try t.expectEqual(mem.find(u8, one, "running").?, mem.find(u8, two, "running").?);
+    try t.expectEqual(mem.find(u8, one, "Compiling app"), mem.find(u8, two, "Compiling app"));
+}
+
+test "a task archive replaced by a FIFO without a writer never blocks the tail read" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
+    ui.session_dir = tmp.dir;
+    var path: [128]u8 = undefined;
+    const name = try m.task.archivePath(&path, try ui.tasks[0].?.id.text(a));
+    try tmp.dir.createDirPath(t.io, std.fs.path.dirname(name).?);
+    var fifo = try std.process.spawn(t.io, .{ .argv = &.{ "mkfifo", name }, .cwd = .{ .dir = tmp.dir } });
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try fifo.wait(t.io));
+    ui.refreshTails(a, 5000);
+    try t.expectEqualStrings("", ui.taskTail(ui.tasks[0].?.id));
+    try t.expectEqualStrings("", try ui.followTask(a, ui.tasks[0].?.id, 5000));
 }
 
 test "task dock deduplicates visible counts and restores the status fallback without hiding steering or unknown effects" {

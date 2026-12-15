@@ -135,6 +135,7 @@ test "domain prompt and meter have bounded, shared facts" {
     const p = try m.prompt.build(a, "/tmp", "Linux", "bash", &.{"review: check changes"}, .{});
     try t.expect(std.mem.startsWith(u8, p, "start_dir: \"/tmp\"\nos: Linux\nshell: bash\n"));
     try t.expect(std.mem.find(u8, p, "$HANU_CONTEXT_FILE") != null);
+    try t.expect(std.mem.find(u8, p, "Keep your plan in $HANU_TODO_FILE, one item per line: \"- [x] done\", \"- [>] current\", \"- [ ] pending\".") != null);
     try t.expect(std.mem.endsWith(u8, p, "- review: check changes\n"));
     for ([_][]const u8{ "kind", "note", "tool_calls", "tool_output", "opaque_refs", "last_in", "last_cached", "0*", "file", "total=", "?", "pre-edit" }) |fact| try t.expect(std.mem.find(u8, p, fact) != null);
     try t.expect(std.mem.find(u8, p, "soft=optional user budget") != null);

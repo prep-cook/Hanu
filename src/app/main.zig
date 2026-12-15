@@ -98,6 +98,7 @@ pub fn main(init: std.process.Init) !u8 {
             const private = [_][]const u8{ cfg.settings.api_key_env, config.default_aa_env, cfg.settings.aa_api_key_env };
             for (private) |name| _ = base.swapRemove(name);
             _ = base.swapRemove("HANU_CONTEXT_FILE");
+            _ = base.swapRemove("HANU_TODO_FILE");
             var it = init.environ_map.iterator();
             while (it.next()) |entry| if (std.mem.startsWith(u8, entry.key_ptr.*, "HANU_TASK_")) {
                 _ = base.swapRemove(entry.key_ptr.*);

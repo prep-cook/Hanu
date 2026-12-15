@@ -149,6 +149,8 @@ graph TB
 
 仅交互式 Advisor 的宿主行声明 `hanu task watch [--timeout-s N] -- 'ONE SHELL COMMAND'`、`hanu task ls`、`hanu task cancel ID`。它们是 Bash 内的暂存协议，不是新模型工具。后台通知、归档和工具输出都不是用户授权。
 
+指令用一句话说明计划文件：`$HANU_TODO_FILE`（`working/todo.md`），每行一项，`- [x]` 已完成、`- [>]` 进行中、`- [ ]` 待办，由 Bash 像普通文件一样写入。每次 Bash 调用结算后宿主读取该文件，忽略格式不符的行，最多读 64 KiB、200 项，并在内存中记下每项状态变化的时间；文件内容不进入模型上下文。
+
 每个新工具结果附加一行，例如：
 
 ```text
@@ -178,6 +180,7 @@ graph TB
 ├── meta.json                      # 原子发布 head、分支表、epoch、context_hash、intents、pending_bg 和遥测
 ├── working/context.jsonl          # 闭合投影；执行期间可编辑本代 edit-<epoch>.jsonl
 ├── working/context.jsonl.rejected # 最近一次成功留证的拒稿内容
+├── working/todo.md                # 模型的计划（$HANU_TODO_FILE），只有 TUI 读取
 ├── working/task-<epoch>-<call>-<nonce>/{state,staging}.json   # 临时交接，恢复时忽略
 ├── artifacts/bg/<epoch>-<sha256(id)>.log
 ├── blobs/<sha256>                 # 编辑基线和 opaque reasoning 共用
@@ -223,7 +226,7 @@ graph TB
   2. 每次执行：在 `spawn` 时通过 OS 原生 `chdir(effective_cwd)` 与 `execve(base_env + snapshot.env_delta + HANU_*)` 注入环境（**零 shell 转义注入、零 `/etc/profile` 重置 `PATH`**），运行非登录 `bash -c <wrapper>`，子进程 `setpgid(0, 0)`，`stdin = /dev/null`。
   3. 退出捕获：wrapper 先静默探测已解析的绝对路径 `env -0`，不支持则明示依赖失败（退出 126），不执行用户命令。探测通过后安装本 shell 的唯一 `EXIT` trap；正常尾声 `builtin exit "$?"`、提前 `exit` 与 `set -e` 均由它将 `pwd -P` 与 `env -0` 写入宿主私有临时状态文件，保留命令输出与退出码。
   4. 事务提交：过滤瞬态变量（如 `PWD`、`SHLVL`、`HANU_*`、`HC_*`、`REX_*`）算出紧凑 `env_delta`（上限 `64 KiB` / `512` 条）；仅在进程正常退出、状态捕获有效且未取消/超时时接受候选快照（退出码不必为 0），超时或 `Esc` 强杀（`SIGTERM(-pgid) -> 2s -> SIGKILL(-pgid) -> waitpid`）时保留原快照；显式 `cwd` 覆盖仅对该调用有效。
-- **后台隔离**：冻结进入注册 Bash 前的有效环境与本次 effective cwd；各自独立 PGID、超时、取消位和快照，移除 `HANU_CONTEXT_FILE`、`HANU_TASK_*` 和私有凭据，不捕获导出、不回写主 shell 或 OSC。从首字节独占归档（目录 0700、文件 0600），失败或截短标 `log_incomplete`，继续排空。不是文件系统沙箱。
+- **后台隔离**：冻结进入注册 Bash 前的有效环境与本次 effective cwd；各自独立 PGID、超时、取消位和快照，移除 `HANU_CONTEXT_FILE`、`HANU_TODO_FILE`、`HANU_TASK_*` 和私有凭据，不捕获导出、不回写主 shell 或 OSC。从首字节独占归档（目录 0700、文件 0600），失败或截短标 `log_incomplete`，继续排空。不是文件系统沙箱。
 - **前台输出的两个契约**：stdout/stderr 按观测排空顺序进入同一收集器。超过 `16 KiB` 或 `200` 行时，先补写此前字节，再将后续原始字节流写到 `artifacts/<epoch>-<sha256(call_id)>.log`，不把模型提供的 ID 当作路径。归档是 best-effort：写入失败仍继续排空，`log_incomplete` 表示可能不完整；成功归档逐字节保真。仅在头尾之间实际省略字节时，展示文本插入标明省略字节数的分隔行。模型头尾文本和送往 UI 的预览才作 UTF-8 替换（包括截在字符中间的边界），所以线上 `function_call_output.output` 是字符串。
 
 ---
@@ -298,7 +301,7 @@ graph TB
 
 唯一交互前端直接用 `vaxis.Window` / `Style` / `Key` 在主屏内联绘制，主视图不使用 Alt-Screen。已完成的单元（cell）只向终端打印一次，随滚动进入终端自身的回滚缓冲区；仍在变化的内容放在贴底的活动区。`cells.zig` 只有一套单元布局，同时绘制三处：已提交行、活动区和 `Ctrl+O` 查看器。`region.zig` 管理区域，`slash.zig` 实现 `/` 命令弹窗。单元、状态行、后台任务栏、历史搜索面板、弹窗、全窗口视图和查看器都经同一个组件模块 `ui.zig` 绘制字形、分隔线、按键提示、对齐的列、选中行和面板标题；一个扫描源码的测试禁止其他文件直接写字形或自行拼分隔线。卡片布局和折行按终端宽度计算；`render_text.zig` 保留可显示的 SGR 样式，去掉能改标题等状态的控制串。只有 `diff` / `patch` 代码块和统一差异片段按增删着色，普通 Markdown 列表不着色。键盘、resize 与阶段变化可立即唤醒绘制；被动文本/推理/工具预览在 1000 ms 窗口内合并。空闲时阻塞等事件，退出后在主屏打印会话 ID 以及 `hanu --resume` 和 `hanu session log` 命令。
 
-**活动区从上到下**依次是：未完成的单元、`Ctrl+R` 历史面板、状态行、后台任务、排队输入、上分隔线、1–4 行输入框、下分隔线和一行底栏。终端首行留给已提交的对话；进行中的单元超出高度时只显示最新几行，上方标 `… N lines above`。极矮的终端优先保住输入框和光标，再保留状态行与底栏。主视图关闭鼠标上报：滚轮、拖选/双击/三击选择和 `Cmd`/`Ctrl`+点击链接都由终端自己处理。`Ctrl+O` 查看器、Pager、`/logs`、`/context`、`/help` 和 `/rewind` 选择器是 Alt-Screen 上的全窗口视图，开启鼠标上报；关闭后恢复区域。
+**活动区从上到下**依次是：未完成的单元、`Ctrl+R` 历史面板、状态行、后台任务、排队输入、上分隔线、1–4 行输入框、下分隔线和一行底栏。终端首行留给已提交的对话；进行中的单元超出高度时只显示最新几行，上方标 `… N lines above`。极矮的终端优先保住输入框和光标，再保留状态行与底栏。主视图关闭鼠标上报：滚轮、拖选/双击/三击选择和 `Cmd`/`Ctrl`+点击链接都由终端自己处理。`Ctrl+O` 查看器、`Ctrl+T` Progress、Pager、`/logs`、`/context`、`/help` 和 `/rewind` 选择器是 Alt-Screen 上的全窗口视图，开启鼠标上报；关闭后恢复区域。
 
 **提交规则**：谱系单元要等运行时报告其所在批次已发布（`Report.published`，每次前台或后台提交后发出）才提交。回答和未完成的轮次视为已发布；本地提示排到最前时提交。取消或 `/segment`（head 不变）丢弃未发布的单元；`/rewind`、`/branch`、`/clear`（换 head）先把可见行滚走，再打印分隔线和恢复后的谱系。
 
@@ -306,10 +309,10 @@ graph TB
 
 **单元**：会话头含像素小鸡、`Hanu` 与构建版本（首个发布前为提交短哈希）、模型 · effort、cwd（分支）；用户消息带 `❯` 条；回答以 `◆` 开头；折叠的推理显示为 `◇ Thought · size (ctrl+o)`；每次 Bash 调用一个单元；轮次末尾一行摘要（调用数 · 耗时 · token · 异常）。
 
-- 正文下方按槽显示最多四个后台任务、ID 与单行命令预览。`staged` 尚未发布，`cancel staged` 是未发布的取消，`cancel requested` 正等待停机，`ready` 等待结算，`unknown` 不猜测命令或耗时。只有前台工作时才按各自启动时间刷新运行中任务的耗时/超时，其余时间静态显示等待状态和超时上限。矮屏先折叠为 `+N`，再让位于最后一行正文，改在状态行提示 `bg N`；空时不占行。
+- 正文下方按槽显示最多四个后台任务，按列对齐：ID、单行命令预览、状态与计时、运行中任务输出的最后一行（每秒至多从归档读一次）。`staged` 尚未发布，`cancel staged` 是未发布的取消，`cancel requested` 正等待停机，`ready` 等待结算，`unknown` 不猜测命令或耗时。只有前台工作时才按各自启动时间刷新运行中任务的耗时/超时，其余时间静态显示等待状态和超时上限。矮屏先折叠为 `+N`，再让位于最后一行正文，改在状态行提示 `bg N`；空时不占行。
 - 交互 Advisor 在后台任务运行期间可继续聊天。自动轮不动编辑区、光标和输入历史，回车仍可 steering。六次用尽显示 `Auto paused 6/6 · send a message`，快退显示 `rapid exits · /bg · send a message`；自然结束用 `done`，有未发工具结果时用 `blocked(question)`，不盖过未知副作用、认证或错误。已有任务继续收尾，可用 `/bg` 查询或取消。
 - 待执行输入紧贴输入框上方，位于后台任务下方。按顺序显示最近三条单行预览，`+N` 表示折叠的更早项，`›` 指向可取回的尾项；两区都空时不占行。
-- 状态行忙时显示 `◇ <命令> · 41s · esc to interrupt`（首次调用前为 `◇ working`），其他时候显示重试等待、错误、待确认副作用或临时操作反馈；待执行输入区放不下时才显示 `steer N`，后台任务区放不下时才显示 `bg N`。耗时按秒、分秒、小时分钟递进。临时反馈不覆盖错误、异常完成、待确认副作用或重试。空闲且无事可报时不占行。
+- 状态行忙时显示 `◇ <命令> · 41s · esc to interrupt`（首次调用前为 `◇ working`），其他时候显示重试等待、错误、待确认副作用或临时操作反馈；待执行输入区放不下时才显示 `steer N`，后台任务区放不下时才显示 `bg N`。忙时若有计划，行尾加 `todo 3/6 ▸ <当前项>`，按宽度截断；错误、重试或待确认副作用取代忙碌状态时一并去掉。耗时按秒、分秒、小时分钟递进。临时反馈不覆盖错误、异常完成、待确认副作用或重试。空闲且无事可报时不占行。
 - 底栏为 `◆ Hanu  model · effort · cwd (branch) · ctx ~14% · 150k/922k`（Advisor 会话为 `◆ Hanu Advisor`）。不足 100 列时不显示本次输入/容量，再窄依次去掉 cwd、effort 和模型。容量未知时显示 `ctx 1.2k/?`。有效实测输入达到或超过软预算时，上下文数字染为 `warning`，百分比仍以容量为分母。已编辑的陈旧读数或工作文件达到 6 MiB 时改报 `edited · file …` 或 `file …`。链路段、精确缓存数（含 `0*`）、累计输入输出、费用和轮次在 `/context` 查看。
 - 整段 `<hc from="ID">…</hc>` 用户消息显示为 `❯ hc:ID  …`，可缩短独立的深层路径；历史输入、链接目标与模型消息仍用原文。查看器中拖选以屏幕预览的实际字素和列为准，不会复制未显示的命令前缀；`/copy` 系列和日志核查不读预览。
 
@@ -347,7 +350,8 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 | `Ctrl+R` | 从新到旧搜索输入历史（子串匹配，ASCII 不区分大小写）。输入框所在行显示 `search: QUERY` 和 `N/M` 或 `no match`，任何屏幕尺寸下都能看到搜索状态；行数足够时，状态行上方的面板列出最多四条匹配。继续输入会缩小范围；`Ctrl+R`/`↑` 跳到更早的匹配，`↓` 跳到更新的匹配。`Enter` 像历史回溯一样把匹配项载入编辑器但不发送，之后按 `↓` 回到草稿；`Esc`/`Ctrl+G` 结束搜索并保留草稿；`Ctrl+C` 结束搜索，忙时同时取消本轮；其他编辑键先载入匹配项再执行原功能。`Ctrl+P` 和未绑定的键不结束搜索。查询最长 256 B；无匹配时保留草稿。从历史或队列载入的文本中，Plane 16 私用区字符会替换为 U+FFFD |
 | 大段 Bracketed Paste | 一次粘贴达到 20 行或 2 KiB 时显示为一个 `[pasted N lines]` 标记（单个长行显示 `[pasted N KiB]`）。光标移动、`Backspace`/`Delete`、kill 和撤销都把标记当作一个整体；kill ring 保存粘贴的原文。发送时展开全部标记，会话、对话记录、排队输入和输入历史都保存完整文本，64 KiB 上限也按完整文本计算。草稿发送或清空前最多 256 个标记、1 MiB；超出后粘贴保持原文 |
 | `/` | 在输入框上方打开分组的命令弹窗。`Tab` 补全，`Enter` 执行；弹窗打开时 `Esc` 只关闭弹窗，不取消本轮。`/exit` 与双按 `Ctrl+C` 一样退出 |
-| `Ctrl+O`；查看器内 `Ctrl+T` | 在 Alt-Screen 打开全窗口对话查看器，所有单元展开。查看器内 `Ctrl+T` 显示或隐藏推理，`y` 复制选区，`PgUp/PgDn`、`Home/End` 和滚轮滚动，拖动选择，`Esc`/`q`/`Ctrl+O` 关闭。主视图中 `Ctrl+T` 无作用 |
+| `Ctrl+O`；查看器内 `Ctrl+T` | 在 Alt-Screen 打开全窗口对话查看器，所有单元展开。查看器内 `Ctrl+T` 显示或隐藏推理，`y` 复制选区，`PgUp/PgDn`、`Home/End` 和滚轮滚动，拖动选择，`Esc`/`q`/`Ctrl+O` 关闭 |
+| `Ctrl+T` | 打开 Progress：每条工作线（`main` 与各后台任务）占一行，显示状态圆点、ID、标题、计划进度条或状态词和耗时；运行中的排在前面，其次是等待和失败，已完成的折叠为 `N done`，会话总费用靠右。`1`–`9` 跳到对应行，`↑↓` 选择，`Enter` 展开一行的计划项（已完成项灰显并附用时，当前项显示计时和 `now`，待办项灰显）；`PgUp/PgDn` 和滚轮滚动列表；`o` 以只读方式实时跟随所选行（main 显示最近的单元，任务显示命令和输出末尾；任务结束后仍停留在该任务，显示最后的输出），`[` `]` 切换行，`Esc` 先返回再关闭 |
 | `Ctrl+P` 或 `/pager` | `Ctrl+P` 多次调用时打开日志列表，单次直接进入 Pager；`/logs` 默认无筛选，`/pager` 直接查看当前调用输出。列表 `Enter` 打开所选日志，列表或 Pager 按 `c` 查看 `Bash command` 原命令页；从列表进入的两种页面按 `b` 或 `Esc` 返回并保留筛选、选中调用与滚动位置。大归档一次只读 `512 KiB`，显示字节区间；初始及 `Home` 显示文件头，`End` 切到文件尾并显示真实末行 |
 | 日志列表 `f` 与 `/` | `f` 切换全部/仅非零退出和硬异常（含日志不完整）；`/` 实时筛选原 `#N`、完整命令和保留的净化输出（`retained`），不读取归档中段。最多 256 字节，有 ASCII 大写则区分大小写。`Enter` 确认，空查询清除，`Esc` 取消编辑；筛选不改变原序号。完整归档请进入 Pager 搜索 |
 | `PgUp/PgDn`、`Home/End`、滚轮 | 主视图：有草稿时 `Home/End` 移至编辑器当前行首/行尾；草稿为空时 `PgUp` 打开查看器并上翻一页，`Home` 打开查看器并停在顶部，`PgDn`/`End` 无作用。滚轮滚动终端自身的回滚缓冲区。在查看器和其他全窗口视图中只滚动该视图，滚轮、拖选和滑块即时共享同一滚动位置；改变宽度时以正文首字节或搜索命中重定位，仍在滚动头部时按头部字节定位。非编辑态 `q` 关闭浮层；`Esc` 优先返回来源列表，无来源则关闭，均不中断后台轮次 |
@@ -444,7 +448,7 @@ src/
 ├── config/{config,skills,models,advisor,cache,files}.zig                    # L3：配置、模型目录与 Skills
 ├── term_proto/root.zig                                                      # L3：OSC 编码
 ├── headless/root.zig                                                        # L3：纯文本 / JSONL
-└── tui/{app,region,cells,view,slash,ui,command,input,render_text,overlays,selection,find,pager,markdown,media,theme}.zig # L3：交互前端
+└── tui/{app,region,cells,view,slash,ui,command,input,render_text,overlays,progress,todo,selection,find,pager,markdown,media,theme}.zig # L3：交互前端
 ```
 
 ### 7.2 已验收里程碑（M0 → M3）

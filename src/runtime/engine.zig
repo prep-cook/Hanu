@@ -349,6 +349,24 @@ pub fn deinit(r: *Runtime) void {
     r.session.close();
 }
 
+/// The model's plan in the working directory, `$HANU_TODO_FILE`.
+pub const todo_file = "todo.md";
+
+/// Read the plan file into `buf`; empty when it is missing, a symlink, not a
+/// regular file or unreadable. A FIFO never blocks the read.
+pub fn readTodo(r: *Runtime, buf: []u8) []const u8 {
+    return readPlan(r.io, r.session.working, buf);
+}
+
+fn readPlan(io: Io, dir: Io.Dir, buf: []u8) []const u8 {
+    const fd = std.posix.openat(dir.handle, todo_file, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch return "";
+    const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    defer file.close(io);
+    const stat = file.stat(io) catch return "";
+    if (stat.kind != .file) return "";
+    return buf[0 .. file.readPositionalAll(io, buf, 0) catch return ""];
+}
+
 fn report(r: *Runtime, e: Report) !void {
     if (r.observer.receive) |f| try f(r.observer.ptr.?, e);
 }
@@ -681,14 +699,15 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
         var scratch = std.heap.ArenaAllocator.init(r.gpa);
         defer scratch.deinit();
         const tmp = scratch.allocator();
-        var env: [3]m.EnvEntry = undefined;
+        var env: [4]m.EnvEntry = undefined;
         env[0] = .{ .key = "HANU_CONTEXT_FILE", .value = draft };
+        env[1] = .{ .key = "HANU_TODO_FILE", .value = try std.fs.path.join(a, &.{ std.fs.path.dirname(draft).?, todo_file }) };
         var slots: [4]m.task.Slot = undefined;
         const handoff = if (r.opts.canTask() and !b.plan.inhibit) try Store.Handoff.create(tmp, r.io, r.session.working, b.guard.epoch, @intCast(index), b.plan.remaining, r.table().list(&slots)) else null;
         defer if (handoff) |h| h.close();
         if (handoff) |h| {
-            env[1] = .{ .key = "HANU_TASK_STATE", .value = h.state_path };
-            env[2] = .{ .key = "HANU_TASK_STAGING", .value = h.staging_path };
+            env[2] = .{ .key = "HANU_TASK_STATE", .value = h.state_path };
+            env[3] = .{ .key = "HANU_TASK_STAGING", .value = h.staging_path };
         }
         var job: ExecJob = .{
             .pub_ = .{ .rt = r, .key = key },
@@ -697,7 +716,7 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
             .call = call,
             .opts = .{
                 .scratch = r.session.dir,
-                .host_env = env[0..if (handoff != null) @as(usize, 3) else 1],
+                .host_env = env[0..if (handoff != null) @as(usize, 4) else 2],
                 .private_env = r.opts.private_env,
                 .spill = &w.interface,
                 .spill_path = dest,
@@ -2106,6 +2125,7 @@ test "four workers join through a saturated mailbox and invalidate the prefix be
     try env.put("PATH", t.environ.getPosix("PATH") orelse return error.NoPath);
     try env.put("HANU_TASK_STATE", "inherited");
     try env.put("HANU_CONTEXT_FILE", "inherited");
+    try env.put("HANU_TODO_FILE", "inherited");
     try env.put("HANU_TASK_STAGING", "inherited");
     try env.put("PRIVATE", "secret");
     const Trace = struct {
@@ -2138,7 +2158,7 @@ test "four workers join through a saturated mailbox and invalidate the prefix be
     for (0..254) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .cancel } });
     for (0..2) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .ended = .model } });
     try testWatches(&r, &.{
-        "printf '%s' \"$HANU_TASK_STATE$HANU_CONTEXT_FILE$HANU_TASK_STAGING$PRIVATE$KEPT\"; cd /tmp; export KEPT=changed",
+        "printf '%s' \"$HANU_TASK_STATE$HANU_CONTEXT_FILE$HANU_TODO_FILE$HANU_TASK_STAGING$PRIVATE$KEPT\"; cd /tmp; export KEPT=changed",
         "dd if=/dev/zero bs=1048576 count=65 2>/dev/null",
         "exit 7",
         "kill -TERM $$",
@@ -3437,4 +3457,17 @@ test "joining observes late background readiness once before exec ends without c
     try t.expect(r.session.meta.pending_bg.len == 1);
     r.observer.tasks = null;
     try t.expect(try r.drainBackground());
+}
+
+test "the plan file is read only from a regular file, never through a symlink" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [64]u8 = undefined;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "elsewhere.md", .data = "- [>] leak\n" });
+    try tmp.dir.symLink(t.io, "elsewhere.md", todo_file, .{});
+    try t.expectEqualStrings("", readPlan(t.io, tmp.dir, &buf));
+    try tmp.dir.deleteFile(t.io, todo_file);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = todo_file, .data = "- [>] plan\n" });
+    try t.expectEqualStrings("- [>] plan\n", readPlan(t.io, tmp.dir, &buf));
 }
