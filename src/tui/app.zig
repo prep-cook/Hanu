@@ -1045,6 +1045,7 @@ test "real layout renders card, footer and restored scroll anchors without a nat
 
 test {
     _ = Overlay;
+    _ = @import("cells.zig");
     _ = @import("render_text.zig");
     _ = media;
     _ = input;

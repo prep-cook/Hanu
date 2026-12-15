@@ -64,7 +64,7 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             keys('ctrl+p');assert 'artifacts/' in find('PAGER-BEGIN');keys('end');find('PAGER-END');keys('home');find('PAGER-BEGIN')
             keys(*(['pagedown']*12));mid=screen();assert 'PAGER-BEGIN' not in mid and 'PAGER-END' not in mid and 'row-' in mid;keys('pageup');keys('q');txt=find('^P logs')
             assert 'Bash log pager' not in txt and '^O bash · ^P logs · /context' in txt
-            assert '│ Bash · cd known' in txt and '╭─ Bash' not in txt and 'PAGER-END' not in txt
+            assert '● Bash(cd known' in txt and 'lines' in txt and '(ctrl+o to expand)' in txt and '╭─ Bash' not in txt and 'PAGER-END' not in txt
             rows=txt.splitlines();state_y=next(i for i,line in enumerate(rows) if '^O bash' in line)
             assert not rows[state_y-1].strip(), 'missing transcript breathing row'
             assert set(rows[state_y+1])==set(rows[state_y+3])=={'─'} and rows[state_y+2].startswith('❯')
