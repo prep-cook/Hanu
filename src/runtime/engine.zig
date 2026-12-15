@@ -21,6 +21,7 @@ const host_os = switch (builtin.os.tag) {
 };
 
 pub const Command = Mail.Command;
+pub const steering_bound = Mail.steering_bound;
 
 pub fn retryCommand(line: []const u8) !Command {
     if (std.mem.eql(u8, line, "/retry") or std.mem.eql(u8, line, "/retry status")) return .{ .retry = null };
@@ -80,6 +81,7 @@ pub const fingerprint = exec.snapshot.fingerprint;
 
 pub const Options = struct {
     interactive: bool = false,
+    defer_navigation: bool = false,
     identity: Identity = .{},
     legacy_hash: ?m.BlobHash = null,
     private_env: []const []const u8 = &.{},
@@ -287,7 +289,8 @@ epoch: m.Epoch = .initial,
 fence: tr.Fence = .{},
 stop: exec.Cancellation = .init(false),
 target: ?Target = null,
-steering: [16]Mail.Input = undefined,
+steering: [steering_bound]Mail.Input = undefined,
+cancel_idle: bool = false,
 held: bool = false,
 park_through: u64 = 0,
 exiting: std.atomic.Value(bool) = .init(false),
@@ -332,6 +335,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
         .prompt = prompt,
         .base = base,
         .observer = observer,
+        .queue = .{ .defer_navigation = opts.defer_navigation },
         .budget = view.configured(opts.context_window, opts.context_budget),
     };
 }
@@ -559,7 +563,9 @@ fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
         try r.report(.{ .interrupted = .{ .action = target.action, .calls = try b.facts(ar.allocator(), r.session.tree()) } });
         if (discarded) try r.report(.{ .bg_list = "Unpublished task operations discarded on interruption" });
     }
-    try r.set(.idle);
+    if (r.opts.defer_navigation and target.action == .cancel) {
+        r.cancel_idle = true;
+    } else try r.set(.idle);
     if (live != null) return error.Reconciled;
 }
 
@@ -1069,7 +1075,6 @@ fn finish(r: *Runtime, a: A, summary: m.TurnSummary) !void {
 
 pub fn run(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     std.debug.assert(origin == .human or prompt == null);
-    if (r.observer.turn_meter) |meter| meter.* = .{};
     r.provider_error = null;
     r.stop.store(false, .release);
     defer if (r.session.unknown() or !r.session.usable or r.exiting.load(.acquire)) r.clearInputs();
@@ -1095,10 +1100,25 @@ pub fn run(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     _ = try r.drainBackground();
 }
 
-/// Owner-only between turns; covers input arriving just as a model worker finishes.
+/// Take leading steering without consuming a later control. Return whether it
+/// can extend this turn without overtaking a queued control.
+pub fn takeSteering(r: *Runtime) !bool {
+    while (r.queue.popCommandMatching(r.io, .steering)) |ev| {
+        defer ev.release(r.gpa);
+        try r.command(ev.data.command);
+    }
+    return r.steered != 0 and !r.queue.hasCommands(r.io);
+}
+
+/// Owner-only between turns. Deferred navigation never drains past a user.
 pub fn drainCommands(r: *Runtime) !void {
     defer if (r.session.unknown() or !r.session.usable) r.clearInputs();
-    while (r.queue.popCommand(r.io)) |ev| {
+    while (true) {
+        if (r.cancel_idle) {
+            r.cancel_idle = false;
+            try r.set(.idle);
+        }
+        const ev = r.queue.popCommandMatching(r.io, if (r.opts.defer_navigation) .controls else .all) orelse break;
         defer ev.release(r.gpa);
         try r.command(ev.data.command);
         if (r.takeTarget()) |v| try r.reconcileTo(v, null);
@@ -1108,7 +1128,7 @@ pub fn drainCommands(r: *Runtime) !void {
 
 fn pollControls(r: *Runtime) !void {
     while (r.target == null) {
-        const ev = r.queue.popCommand(r.io) orelse break;
+        const ev = r.queue.popCommandMatching(r.io, .live) orelse break;
         defer ev.release(r.gpa);
         r.command(ev.data.command) catch |err| switch (err) {
             error.NotCommittedBoundary, error.TaskUnavailable => try r.report(.{ .diagnostic = @errorName(err) }),
