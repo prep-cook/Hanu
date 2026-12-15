@@ -36,7 +36,7 @@ export PATH="$PWD/zig-out/bin:$PATH"
 
 Need script mode only? Run `zig build -Dtui=false` (skips fetching `libvaxis`); the matching test command is `zig build test -Dtui=false`.
 
-**Verify the project trust boundary first.** Hanu automatically loads `.hanu/config.json` from the launch directory without a trust prompt. Project configuration can override the gateway URL, credential environment variable name, extra headers, and Skills directories; `bash` runs with the current user's privileges, with no per-command approval prompt or built-in sandbox. Inspect unfamiliar project configs before supplying credentials.
+**Verify the project trust boundary first.** Hanu automatically loads `.hanu/config.json` from the launch directory without a trust prompt. Project configuration can never set `base_url`, `api_key_env`, `extra_headers`, or `aa_api_key_env`: every command that reads one of these keys rejects a non-null project value with `InvalidConfig`, and commands that do not read it ignore it. Only user config, `HANU_*` environment variables, and CLI flags override their built-in defaults (`aa_api_key_env` has `HANU_AA_API_KEY_ENV` but no CLI flag). Project configuration can still change the Skills directories, and `bash` runs with the current user's privileges, with no per-command approval prompt or built-in sandbox. Inspect unfamiliar project configs before supplying credentials.
 
 By default Hanu connects to the OpenAI Responses API at `http://127.0.0.1:8317/v1` with model `gpt-5.4`. Export your gateway credential in `HANU_API_KEY`; override the gateway, model, reasoning effort, context window, or soft budget via `HANU_BASE_URL`, `HANU_MODEL`, `HANU_REASONING_EFFORT`, `HANU_CONTEXT_WINDOW`, `HANU_CONTEXT_BUDGET`, or CLI flags.
 

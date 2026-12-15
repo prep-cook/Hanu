@@ -167,11 +167,11 @@ const Settings = struct {
             error.InvalidEnumTag => return error.InvalidConfig,
             else => return err,
         };
+        // Repo-controlled config must not choose the request destination, key, or headers.
+        if (!user) inline for (.{ "base_url", "api_key_env", "extra_headers", "aa_api_key_env" }) |k|
+            if (@field(patch, k) != null) return error.InvalidConfig;
         if (patch.theme.value) |name| s.theme = name;
-        if (patch.aa_api_key_env) |v| {
-            if (!user) return error.InvalidConfig;
-            s.aa_api_key_env = v;
-        }
+        if (patch.aa_api_key_env) |v| s.aa_api_key_env = v;
         layer.* = .{
             .id = patch.model orelse s.model,
             .budget = patch.context_budget.value,

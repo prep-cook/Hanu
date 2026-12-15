@@ -245,7 +245,7 @@ Background task capability is jointly determined by the recovered role and inter
 
 Precedence from highest to lowest: **CLI flags > `HANU_*` environment variables > launch-dir `.hanu/config.json` > user config > built-in defaults**. User config is absolute `$XDG_CONFIG_HOME/hanu/config.json`, else absolute `$HOME/.config/hanu/config.json`. `/retry [on|off|status]` is runtime-only and never modifies config files.
 
-**Trust Boundary (V0)**: Projects can silently override `base_url`, `api_key_env`, `extra_headers`, and `skills_dirs`. The value of the selected env var is sent as a Bearer token to the resolved endpoint. Review unfamiliar project configs before supplying credentials or running models; Bash runs as the current user without approval prompts or sandboxing. Default configuration:
+**Trust Boundary (V0)**: Projects can silently override `skills_dirs`, but never `base_url`, `api_key_env`, `extra_headers`, or `aa_api_key_env`: every command that reads one of these keys rejects a non-null value in the launch-dir `.hanu/config.json` with `InvalidConfig`; commands that do not read it ignore it. Only user config, `HANU_*` env vars, and CLI flags override their built-in defaults; `aa_api_key_env` has `HANU_AA_API_KEY_ENV` but no CLI flag. The value of the selected env var is sent as a Bearer token to the resolved endpoint. Review unfamiliar project configs before supplying credentials or running models; Bash runs as the current user without approval prompts or sandboxing. Default configuration:
 
 ```json
 {

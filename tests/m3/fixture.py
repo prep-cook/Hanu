@@ -125,7 +125,9 @@ class Lab:
         self.srv=http.server.ThreadingHTTPServer(('127.0.0.1',0),Gateway); self.srv.env=self
         self.srv.daemon_threads=False  # server_close joins handlers before their wire log closes
         self.thread=threading.Thread(target=self.srv.serve_forever,daemon=True);self.thread.start()
-        (project/'.hanu/config.json').write_text(json.dumps({'model':'fixture','base_url':f'http://127.0.0.1:{self.srv.server_port}/v1','transport':mode,'retry':{'initial_delay_ms':0,'jitter':False,'max_attempts':4,**(retry or {})}}))
+        user=P(os.environ['XDG_CONFIG_HOME'])/'hanu';user.mkdir(parents=True,exist_ok=True)
+        (user/'config.json').write_text(json.dumps({'base_url':f'http://127.0.0.1:{self.srv.server_port}/v1'}))
+        (project/'.hanu/config.json').write_text(json.dumps({'model':'fixture','transport':mode,'retry':{'initial_delay_ms':0,'jitter':False,'max_attempts':4,**(retry or {})}}))
     def record(self, obj):
         with self.lock: self.log.write(json.dumps(obj,ensure_ascii=False)+'\n')
     def __enter__(self):return self
