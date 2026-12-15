@@ -317,8 +317,9 @@ const Controller = struct {
         const io = c.r.io;
         try c.turn_lock.lock(io);
         defer c.turn_lock.unlock(io);
-        if (cmd == .cancel and !c.cancel_posted) {
+        if (cmd == .cancel) {
             if (!c.active) return View.emit(c.v, .{ .diagnostic = "NoActiveTurn" });
+            if (c.cancel_posted) return;
             try c.r.post(.cancel);
             c.cancel_posted = true;
             return;
@@ -427,7 +428,6 @@ const Controller = struct {
                 defer p.free(c.r.gpa);
                 switch (p.command) {
                     .steer => |text| code = try c.turn(text),
-                    .cancel => try View.emit(c.v, .{ .diagnostic = "NoActiveTurn" }),
                     else => try c.r.post(p.command),
                 }
                 try c.drain();
@@ -1259,7 +1259,7 @@ test "a full pending FIFO still admits the next cancel" {
     try t.expectEqual(rt.steering_bound, std.mem.count(u8, out.written(), "\"retry_enabled\":false"));
 }
 
-test "post-cancel FIFO backpressures, then EOF drains every user in order" {
+test "duplicate cancel is silent and EOF drains the full FIFO in order" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -1273,8 +1273,9 @@ test "post-cancel FIFO backpressures, then EOF drains every user in order" {
     var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true };
     defer ctl.deinit();
     try ctl.submit(.cancel);
-    for (0..16) |i| try ctl.submit(.{ .steer = try a.print("message-{d}", .{i}) });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "input", .data = "{\"user\":\"message-16\"}\n" });
+    for (0..15) |i| try ctl.submit(.{ .steer = try a.print("message-{d}", .{i}) });
+    try ctl.submit(.cancel);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "input", .data = "{\"user\":\"message-15\"}\n{\"user\":\"message-16\"}\n" });
     const stdin = try tmp.dir.openFile(t.io, "input", .{});
     defer stdin.close(t.io);
     var reader = try t.io.concurrent(inputJson, .{ &ctl, stdin });
@@ -1303,6 +1304,7 @@ test "post-cancel FIFO backpressures, then EOF drains every user in order" {
     }
     try t.expectEqual(18, turns);
     try t.expectEqual(17, messages);
+    try t.expect(std.mem.indexOf(u8, out.written(), "NoActiveTurn") == null);
 }
 
 test "headless exit table prioritizes unknown effects and cancellation" {
