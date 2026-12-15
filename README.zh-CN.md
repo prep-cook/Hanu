@@ -57,7 +57,9 @@ hanu config show                        # 列出每项设置及设定它的层
 
 JSON 输入来自管道或文件时，Hanu 读取到 EOF。stdin 为终端时不读取，`-p PROMPT --json-events` 在首轮结束后退出。纯文本 `-p` 不读取 stdin。
 
-`stop_reason` 的值为 `done`、`cancelled` 或 `error`。协议还预留了 `turn_limit`、`cost_limit` 和 `timeout`。
+使用 `-p` 或 `--json-events` 时，可为整个进程设置上限，例如 `--max-turns 10 --max-cost 0.50 --timeout 30m`。轮数只计已完成的模型响应，失败请求报告的用量也计费，耗时包括空闲时间。默认在下一批工具回执中提醒模型，由模型决定是否继续。加上 `--hard-limits` 后，达到轮数或费用上限会阻止下一次请求（退出码 `3`），超时则取消当前任务（`124`）。费用硬限制要求模型目录中有单价。已发出的请求仍可能超支，要严格限制费用，请在网关设置预算。
+
+`stop_reason` 的值为 `done`、`cancelled`、`error`、`turn_limit`、`cost_limit` 或 `timeout`。后三种也可能表示模型收到软限制提醒后正常完成了本轮。
 
 `probe` 每种选定传输只尝试一次；有凭据但探测失败时退出 1，不会报 SKIP。`hanu --help` 列出全部参数（`--effort` 为 `--reasoning-effort` 别名），`hanu help OBJECT` 说明 `session`、`model`、`skill`、`config`。所有 `list` 和 `show` 输出表格；脚本可加 `-f json`，`-c COLUMN`（可重复）选择列。`hanu config set KEY VALUE` 写入用户配置；`--project` 写入 `.hanu/config.json`，并拒绝仅限用户配置的键。配置优先级为 **CLI > `HANU_*` > `.hanu/config.json` > 用户配置 > 默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取 `$HOME/.config/hanu/config.json`（需要绝对 `HOME`）；本地模型能力目录可放在 `~/.config/hanu/models.json` 与 `.hanu/models.json`。
 
