@@ -12,17 +12,15 @@ fn hook(k: []const u8) bool {
 
 fn stable(k: []const u8) bool {
     if (hook(k)) return false;
-    // A resumed shell must inherit its current terminal and connection, not replay the old ones.
-    for ([_][]const u8{ "HANU_", "HC_", "REX_", "__h_", "MOSH_" }) |pre| if (mem.startsWith(u8, k, pre)) return false;
+    for ([_][]const u8{ "HANU_", "HC_", "REX_", "__h_" }) |pre| if (mem.startsWith(u8, k, pre)) return false;
+    for ([_][]const u8{ "_", "SHLVL", "PWD", "OLDPWD", "PPID", "BASHPID", "EUID", "UID" }) |name| if (mem.eql(u8, k, name)) return false;
+    return true;
+}
+
+// A different terminal or connection must not block resume, but shell overrides still persist.
+fn fingerprinted(k: []const u8) bool {
+    if (!stable(k) or mem.startsWith(u8, k, "MOSH_")) return false;
     for ([_][]const u8{
-        "_",
-        "SHLVL",
-        "PWD",
-        "OLDPWD",
-        "PPID",
-        "BASHPID",
-        "EUID",
-        "UID",
         "TMUX",
         "TMUX_PANE",
         "STY",
@@ -76,7 +74,7 @@ pub fn fingerprint(a: A, base: *const Map) !m.BlobHash {
     defer rows.deinit(a);
     var it = base.iterator();
     while (it.next()) |e| {
-        if (stable(e.key_ptr.*)) try rows.append(a, .{ .key = e.key_ptr.*, .value = e.value_ptr.* });
+        if (fingerprinted(e.key_ptr.*)) try rows.append(a, .{ .key = e.key_ptr.*, .value = e.value_ptr.* });
     }
     mem.sort(m.EnvEntry, rows.items, {}, byKey);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});

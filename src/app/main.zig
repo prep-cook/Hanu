@@ -195,7 +195,7 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
 }
 
 fn environmentMismatch(arena: std.mem.Allocator, id: []const u8, json: bool, out: *std.Io.Writer) !u8 {
-    const msg = try arena.print("session {s} started in a different environment (check PATH and HOME); restore that environment or start a new session", .{id});
+    const msg = try arena.print("session {s}: a compared environment variable changed (e.g. PATH, HOME or an API key); restore it or start a new session", .{id});
     std.log.err("{s}", .{msg});
     if (json) try headless.writeStartMessage(out, error.BaseEnvironmentMismatch, msg);
     return 1;

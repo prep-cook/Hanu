@@ -167,7 +167,7 @@ def resume_environment():
         resumed = invoke(env, *args, '--json-events')
         assert json.loads(resumed.stdout.splitlines()[0])['start']['session_id'] == sid
     env['PATH'] += ':/changed'
-    message = f'session {sid} started in a different environment'
+    message = f'session {sid}: a compared environment variable changed'
     for args in (('--resume', sid, '--json-events'), ('-c',)):
         failed = invoke(env, *args, code=1, error='error: ' + message)
         assert 'start a new session' in failed.stderr and 'panic' not in failed.stderr
@@ -187,7 +187,13 @@ def resume_environment():
     finally:
         os.close(tty)
         os.close(master)
-    print('PASS resume across terminals and reject a changed PATH', flush=True)
+    journal = locate(sid) / 'session.jsonl'
+    for data in (b'', b'{"torn'):
+        journal.write_bytes(data)
+        failed = invoke(env, '--resume', sid, '--json-events', code=1)
+        assert json.loads(failed.stdout)['start_error']['code'] == 'MissingSessionInit'
+        assert journal.read_bytes() == data
+    print('PASS resume across terminals, reject a changed PATH and distinguish a missing session_init', flush=True)
 
 
 def roles(mode):

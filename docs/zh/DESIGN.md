@@ -192,7 +192,7 @@ graph TB
 
 清理已退役的 `edit-<epoch>.jsonl` 和写入 `working/context.jsonl.rejected` 留证均为 best-effort：不递归删除目录，失败不阻断发布或恢复，也不使已发布状态失效。`session.jsonl`、`meta.json`、`working/context.jsonl` 的写入和同步错误仍须上抛。
 
-启动环境指纹包含 `PATH` 和 `HOME`。指纹和 shell 环境增量都排除 `TERM`、`TMUX_PANE`、`WINDOWID`、`DISPLAY`、`SSH_TTY`、`SSH_CONNECTION`、`SSH_AUTH_SOCK`、`MOSH_*` 等与终端、窗格、窗口和连接有关的变量。恢复会话后，命令继承这些变量的当前值。
+启动环境指纹包含 `PATH` 和 `HOME`，不包含 `TERM`、`TMUX_PANE`、`WINDOWID`、`DISPLAY`、`SSH_TTY`、`SSH_CONNECTION`、`SSH_AUTH_SOCK`、`MOSH_*` 等与终端、窗格、窗口和连接有关的变量。恢复会话后，命令继承这些变量的当前值，除非 shell 环境增量中记录了对它们的修改。
 
 `meta.json` 的遥测字段是 `status`（状态标签）、`turn_count`、`usage`（含 `cost_microusd`）、`context_edits`、`cwd`；初始模型名在 `session_init`。恢复时先验证日志、已发布边界和环境指纹，再修复半行并按所选谱系重建投影和遥测。
 

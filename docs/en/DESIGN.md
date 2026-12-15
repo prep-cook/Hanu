@@ -192,7 +192,7 @@ The project key is the SHA-256 (64 lowercase hex chars) of the **canonical absol
 
 Cleaning up retired `edit-<epoch>.jsonl` files and saving `working/context.jsonl.rejected` are both best-effort: never recursively delete directories, and failures neither block publication/recovery nor invalidate published state. Write and sync failures on `session.jsonl`, `meta.json`, and `working/context.jsonl` always propagate.
 
-The launch fingerprint includes `PATH` and `HOME`. Both the fingerprint and shell deltas exclude terminal, pane, window and connection variables such as `TERM`, `TMUX_PANE`, `WINDOWID`, `DISPLAY`, `SSH_TTY`, `SSH_CONNECTION`, `SSH_AUTH_SOCK` and `MOSH_*`. Resumed commands inherit their current values.
+The launch fingerprint includes `PATH` and `HOME` but excludes terminal, pane, window and connection variables such as `TERM`, `TMUX_PANE`, `WINDOWID`, `DISPLAY`, `SSH_TTY`, `SSH_CONNECTION`, `SSH_AUTH_SOCK` and `MOSH_*`. Resumed commands inherit their current values unless the shell delta overrides them.
 
 `meta.json` telemetry fields are `status`, `turn_count`, `usage` (including `cost_microusd`), `context_edits`, and `cwd`; initial model name lives in `session_init`. Recovery validates the log, published boundary, and environment fingerprint first, then truncates any partial trailing line and rebuilds projection and telemetry for the selected lineage.
 

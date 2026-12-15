@@ -130,7 +130,7 @@ test "capture grammar and bounded base-relative delta" {
     const a = ar.allocator();
     var b = std.process.Environ.Map.init(a);
     try b.put("DROP", "old");
-    const s = try bash.snapshot.parse(a, &b, &.{}, "/dir\n\n\x00X=one\n=two\x00EMPTY=\x00SHLVL=8\x00HC_X=new\x00TERM=old\x00" ++ bash.snapshot.marker);
+    const s = try bash.snapshot.parse(a, &b, &.{}, "/dir\n\n\x00X=one\n=two\x00EMPTY=\x00SHLVL=8\x00HC_X=new\x00" ++ bash.snapshot.marker);
     try t.expectEqualStrings("/dir\n", s.cwd);
     try t.expectEqual(@as(usize, 3), s.env_delta.len);
     try t.expect(s.env_delta[0].value == null);
