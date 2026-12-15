@@ -8,38 +8,6 @@ const headless = @import("headless");
 const runtime = @import("hanu_runtime");
 const cli = @import("cli.zig");
 
-const usage =
-    \\Usage: hanu [agent|advisor] [FIRST_MESSAGE] [--resume SESSION]  Start the interactive terminal UI.
-    \\       hanu [agent|advisor] -p PROMPT [--json-events] [--resume SESSION] [options]
-    \\       hanu --resume SESSION [--json-events]    Restore the session (interactive on a TTY unless --json-events).
-    \\       hanu task watch [--timeout-s N] -- 'ONE SHELL COMMAND' | task ls | task cancel ID
-    \\       hanu log SESSION                       Read published history as JSONL (no credentials).
-    \\       hanu <probe|skills> [options]
-    \\       hanu models [-m|--model ID] [--json] [--offline|--refresh] [gateway options]
-    \\  models   List gateway models and local metadata. AA metrics are estimates, not capability claims.
-    \\  advisor  Use the Advisor prompt (+ ~/.config/hanu/advisor.md); interactive /bg [ls|cancel ID|cancel all].
-    \\  agent    Default role. Use -- FIRST_MESSAGE for a literal verb or option in the TUI.
-    \\  probe    Send one authenticated store:false Responses request per selected transport.
-    \\           auto checks both. No retries. No key: SKIP (exit 77); any failed check: exit 1.
-    \\  skills   Print the bounded, sorted local skill index.
-    \\Options: --base-url URL  --transport auto|ws|sse  --model MODEL  --api-key-env NAME
-    \\         --context-window N  --context-budget VALUE (soft: 0 to disable, tokens, or a fraction like 0.5)
-    \\         Fractions require a known window; token budgets cannot exceed a known window.
-    \\         --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
-    \\         --effort LEVEL (alias --reasoning-effort)  --store | --no-store  --ws-soft-ttl-s S  --ws-idle-ttl-s S
-    \\         --extra-headers JSON. While busy, input lines steer; /retry on|off|status; Esc/Ctrl-C cancels.
-    \\         TUI: --theme NAME (default main). Builtins: main|moon|dawn|mist.
-    \\              User themes: ~/.config/hanu/themes/<name>.json.
-    \\              /theme [name] selects, reloads or cycles; Tab completes names.
-    \\         Local controls: /rewind ID, /branch NAME [ID], /segment, /clear (also with -p).
-    \\         Navigation does not revert workspace files or Git.
-    \\         /ack-effects unlocks a resumed session after you check pending effects; no automatic rerun.
-    \\Environment: HANU_BASE_URL, HANU_MODEL, HANU_CONTEXT_WINDOW, HANU_CONTEXT_BUDGET, HANU_TRANSPORT,
-    \\             HANU_API_KEY_ENV, HANU_AA_API_KEY_ENV, HANU_REASONING_EFFORT, HANU_THEME, HANU_AUTO_RETRY, HANU_RETRY_MAX, HANU_RETRY_MAX_DELAY_MS.
-    \\Precedence: CLI > HANU_* environment > .hanu/config.json > ~/.config/hanu/config.json.
-    \\
-;
-
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
@@ -48,13 +16,13 @@ pub fn main(init: std.process.Init) !u8 {
     const out = &stdout.interface;
     const has_tui = @import("features").tui;
     const tty = has_tui and try std.Io.File.stdin().isTty(init.io) and try std.Io.File.stdout().isTty(init.io);
-    const parsed = try cli.parse(arena, args, tty);
+    var ebuf: [1024]u8 = undefined;
+    var stderr = std.Io.File.stderr().writerStreaming(init.io, &ebuf);
+    const parsed = switch (try cli.start(arena, args, tty, out, &stderr.interface)) {
+        .exit => |code| return code,
+        .run => |p| p,
+    };
     const command = parsed.action;
-    if (command == .help or command == .usage) {
-        try out.writeAll(usage);
-        try out.flush();
-        return if (command == .help) 0 else 2;
-    }
     if (command == .task) {
         const watch = runtime.taskCli(arena, init.io, init.environ_map, parsed.flags, out) catch |err| {
             std.log.err("{t}", .{err});
@@ -84,7 +52,7 @@ pub fn main(init: std.process.Init) !u8 {
         else => unreachable,
     });
     switch (command) {
-        .log, .usage, .help, .task => unreachable,
+        .log, .help, .version, .task => unreachable,
         .models => {
             const code = try config.models.run(arena, init.io, cfg, init.environ_map, parsed.query, out);
             try out.flush();

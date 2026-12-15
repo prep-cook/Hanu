@@ -49,7 +49,8 @@ def diagnostics():
     invoke(env, 'skills')
     assert 'SKIP' in invoke(env, 'probe', code=77).stdout
     for option in ('--api-key-env', '--base-url'):
-        r = invoke({}, 'models', '--offline', option, 'A', option, 'B', code=1, error='DuplicateOption')
+        r = invoke({}, 'models', '--offline', option, 'A', option, 'B', code=2,
+                   error=f"error: option '{option}' is given more than once")
         assert not r.stdout
     catalog = project / '.hanu/models.json'
     catalog.write_text(json.dumps({'version': 1, 'models': {'test': {'efforts': ['low', 'max']}}}))

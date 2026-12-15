@@ -35,6 +35,7 @@ pub fn build(b: *Build) void {
     const tui_enabled = b.option(bool, "tui", "Build the interactive libvaxis frontend") orelse true;
     const features = b.addOptions();
     features.addOption(bool, "tui", tui_enabled);
+    features.addOption([]const u8, "version", @import("build.zig.zon").version);
     app.addOptions("features", features);
     if (tui_enabled) {
         if (b.lazyDependency("vaxis", .{ .target = target, .optimize = optimize })) |dep| {

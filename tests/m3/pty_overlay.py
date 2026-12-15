@@ -108,7 +108,8 @@ def main():
             for resume in ([],['--resume',sd.name]):
                 for args in ([],['absent'],['moon']):
                     proc=subprocess.run([exe,*resume,'--theme',*args],cwd=project,stdin=slave,stdout=slave,stderr=subprocess.PIPE,timeout=5)
-                    assert proc.returncode!=0 and b'error: InvalidTheme' in proc.stderr,proc.stderr[-800:]
+                    want=b"error: option '--theme' needs a value" if not args else b'error: InvalidTheme'
+                    assert proc.returncode==(2 if not args else 1) and want in proc.stderr,proc.stderr[-800:]
                     assert sd.is_dir() and set(sd.parent.iterdir())==prior
         finally:
             os.close(slave);os.close(master)
