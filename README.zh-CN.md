@@ -64,7 +64,7 @@ TUI 内置四套主题：`main`（默认）、`moon`、`dawn`（Rosé Pine）与
 
 | 想做什么 | 在 TUI 中操作 |
 |---|---|
-| 发消息或补充指令 | `Enter` 提交；忙时排入下一轮（Steering）。`Alt+Enter` / `Shift+Enter` 换行，`Tab` 补全；支持多行移动、按词编辑和历史回溯；`Ctrl+Y` / `Alt+Y` 粘回 `Ctrl+U/K/W` 删除的文本，`Ctrl+_` 撤销；粘贴多行后按一次 `Enter` |
+| 发消息或补充指令 | `Enter` 提交；忙时排入下一轮（Steering）。`Alt+Enter` / `Shift+Enter` 换行，`Tab` 补全；支持多行移动、按词编辑和历史回溯；`Ctrl+Y` / `Alt+Y` 粘回 `Ctrl+U/K/W` 删除的文本，`Ctrl+_` 撤销；`Ctrl+R` 搜索输入历史；粘贴多行后按一次 `Enter`，达到 20 行或 2 KiB 的粘贴显示为一个 `[pasted N lines]` 或 `[pasted N KiB]` 标记，发送时展开为原文 |
 | 重编排队消息 | 编辑框为空时按 `Alt+↑` 取回最近一条未消费输入；普通 `↑` 仍查历史。取消本轮后队列暂停，下次发消息时先按原顺序发送停放项。退出不保存排队输入。 |
 | 查看工具与上下文 | `Ctrl+O` 折展 Bash 组，`Ctrl+T` 折展 Thinking；`/context` 查看已提交上下文与软预算状态。`PgUp/PgDn`、`Home/End`、滚轮或右侧可拖拽滑块滚动，`q` / `Esc` 关闭浮层 |
 | 查看与搜索 Bash 日志 | `Ctrl+P` 单次调用直接进 Pager，多次打开 `/logs` 列表；`/logs` 支持 `f` 仅看异常、`/` 实时过滤、`↑`/`↓` 选择、`Enter` 打开、`c` 看原命令、`b`/`Esc` 返回。Pager 支持 `/` 搜索与大归档窗口滑动（`Home`/`End` 跳首尾 512 KiB） |

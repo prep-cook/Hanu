@@ -64,7 +64,7 @@ Run `hanu --resume <sid>` from the **original launch directory** to resume a ses
 
 | Goal | In the TUI |
 |---|---|
-| Send a message or steer | `Enter` submits (queues as steering while busy). `Alt+Enter` / `Shift+Enter` inserts a newline, `Tab` completes; supports multiline navigation, word editing, and input history; `Ctrl+Y` / `Alt+Y` yank text erased by `Ctrl+U/K/W`, `Ctrl+_` undoes; multi-line paste submits once on `Enter` |
+| Send a message or steer | `Enter` submits (queues as steering while busy). `Alt+Enter` / `Shift+Enter` inserts a newline, `Tab` completes; supports multiline navigation, word editing, and input history; `Ctrl+Y` / `Alt+Y` yank text erased by `Ctrl+U/K/W`, `Ctrl+_` undoes; `Ctrl+R` searches input history; multi-line paste submits once on `Enter`, and a paste of 20+ lines or 2 KiB shows as one `[pasted N lines]` or `[pasted N KiB]` token that is sent in full |
 | Edit a queued message | With an empty editor, `Alt+↑` takes back the newest unsent message. `↑` still navigates history. Canceling pauses the queue; your next message sends paused inputs first, in order. Queued messages are not saved on exit. |
 | Inspect tools & context | `Ctrl+O` toggles Bash groups, `Ctrl+T` toggles Thinking; `/context` inspects committed context and soft-budget status. Scroll with `PgUp/PgDn`, `Home/End`, mouse wheel, or the draggable scrollbar; close overlays with `q` / `Esc` |
 | Browse & search Bash logs | `Ctrl+P` opens the Pager directly for a single call or `/logs` for multiple calls. In `/logs`, `f` filters failures/anomalies, `/` filters live, `↑`/`↓` selects, `Enter` opens, `c` views the full command, and `b`/`Esc` returns. In Pager, `/` searches and `Home`/`End` jumps to the first/last 512 KiB of large archives |
