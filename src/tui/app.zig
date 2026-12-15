@@ -909,20 +909,7 @@ fn paint(s: *App, a: A, w: *Io.Writer, rows: u16, cols: u16, caret: ?[2]u16) !vo
         s.page_break = false;
         try r.pageBreak(vx, w);
     }
-    // Commit finished cells a screen of rows at a time, each painted before
-    // it can scroll away.
-    while (s.view.committing()) {
-        const rows_ = try sheet(a, @max(1, r.cols - 1), r.rows);
-        const n = try s.view.commitInto(a, rows_);
-        if (n == 0) break;
-        for (0..n) |y| {
-            const row = try Region.capture(r.a, rows_, @intCast(y));
-            errdefer row.deinit(r.a);
-            try r.tail.append(r.a, row);
-        }
-        // Keep at most a screen of rows: scroll the oldest away once painted.
-        if (r.tail.items.len > r.height()) try r.settle(vx, w, 0, 0);
-    }
+    try s.commit(a, w);
     // The live area is laid out against the whole screen, then placed on the
     // region's last rows, over the pad; only the popup covers tail rows.
     const live = try sheet(a, r.cols, r.rows);
@@ -946,6 +933,25 @@ fn paint(s: *App, a: A, w: *Io.Writer, rows: u16, cols: u16, caret: ?[2]u16) !vo
     try vx.render(w);
 }
 
+/// Commit finished cells a screen of rows at a time, each painted before it
+/// can scroll away.
+fn commit(s: *App, a: A, w: *Io.Writer) !void {
+    const vx = s.terminal;
+    const r = &s.region;
+    while (s.view.committing()) {
+        const rows_ = try sheet(a, @max(1, r.cols - 1), r.rows);
+        const n = try s.view.commitInto(a, rows_);
+        if (n == 0) break;
+        for (0..n) |y| {
+            const row = try Region.capture(r.a, rows_, @intCast(y));
+            errdefer row.deinit(r.a);
+            try r.tail.append(r.a, row);
+        }
+        // Keep at most a screen of rows: scroll the oldest away once painted.
+        if (r.tail.items.len > r.height()) try r.settle(vx, w, 0, 0);
+    }
+}
+
 /// Back to the primary screen: mouse reporting off, the default pointer,
 /// the cursor where vaxis left it, then a full repaint of the region.
 fn leaveOverlay(s: *App, w: *Io.Writer, rows: u16, cols: u16) !void {
@@ -966,9 +972,17 @@ fn leaveOverlay(s: *App, w: *Io.Writer, rows: u16, cols: u16) !void {
 /// Leave only the committed rows on screen at exit.
 fn finishScreen(s: *App) void {
     const w = s.tty.writer();
-    if (s.terminal.state.alt_screen) s.leaveOverlay(w, s.region.rows, s.region.cols) catch {};
-    s.region.finish(s.terminal, w) catch {};
+    s.finishTo(w) catch {};
     w.flush() catch {};
+}
+
+fn finishTo(s: *App, w: *Io.Writer) !void {
+    if (s.terminal.state.alt_screen) s.leaveOverlay(w, s.region.rows, s.region.cols) catch {};
+    // Cells published while an overlay was open have not committed yet.
+    var frame = std.heap.ArenaAllocator.init(s.a);
+    defer frame.deinit();
+    try s.commit(frame.allocator(), w);
+    try s.region.finish(s.terminal, w);
 }
 
 const Ready = struct { count: usize, tty: bool, wake_events: i16 };
@@ -2941,6 +2955,39 @@ test "real layout commits published cells once and paints the live chrome on the
         try app.paint(a, &out.writer, @min(12, cols), cols, null);
         try t.expect(vx.state.cursor.row < app.region.height());
     }
+}
+
+test "exit commits the cells published while the viewer was open, once" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var out = Io.Writer.Allocating.init(a);
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, &out.writer);
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    defer app.region.deinit();
+    defer app.closeOverlay();
+    app.terminal = &vx;
+    try app.region.start(&vx, &out.writer, 14, 60, 0);
+    try app.view.update(.{ .status = .{ .working = .{} } });
+    try app.view.update(.{ .user = "request" });
+    try app.paint(a, &out.writer, 14, 60, null);
+    app.overlay = Overlay.transcript(&app.view);
+    try app.paint(a, &out.writer, 14, 60, null);
+    // The turn ends behind the viewer; it closes and Hanu quits before another frame.
+    try app.view.update(.{ .published = @fromBackingInt(1) });
+    try app.view.update(.{ .answer = "done." });
+    try app.view.update(.{ .status = .{ .done = .{} } });
+    try app.paint(a, &out.writer, 14, 60, null);
+    app.closeOverlay();
+    try app.finishTo(&out.writer);
+    const committed = try tailText(a, &app.region);
+    try t.expectEqual(1, std.mem.count(u8, committed, "❯ request"));
+    try t.expectEqual(1, std.mem.count(u8, committed, "◆ done."));
+    try t.expect(!app.view.committing());
 }
 
 test "slash popup: arrows select without history, Tab completes, Enter runs or accepts, Esc and /exit" {
