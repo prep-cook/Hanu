@@ -110,7 +110,7 @@ graph TB
 
 | `NodeKind` | Persisted Contents |
 |---|---|
-| `session_init` | Initial `ShellSnapshot`, launch environment fingerprint, model name, and system prompt hash |
+| `session_init` | Initial `ShellSnapshot`, stable launch environment fingerprint, model name, and system prompt hash |
 | `user_message` | Text plus source `prompt` or `steer` |
 | `model_turn` | Assistant text, reasoning summary, tool calls, opaque blob hashes, usage, `completed` / `incomplete` |
 | `tool_exec` | `call_id`, command, effective cwd, exit/timeout/cancel status, head/tail text, byte count, archive path/completeness, duration, optional next shell snapshot |
@@ -191,6 +191,8 @@ The project key is the SHA-256 (64 lowercase hex chars) of the **canonical absol
 ```
 
 Cleaning up retired `edit-<epoch>.jsonl` files and saving `working/context.jsonl.rejected` are both best-effort: never recursively delete directories, and failures neither block publication/recovery nor invalidate published state. Write and sync failures on `session.jsonl`, `meta.json`, and `working/context.jsonl` always propagate.
+
+The launch fingerprint includes `PATH` and `HOME`. Both the fingerprint and shell deltas exclude terminal, pane, window and connection variables such as `TERM`, `TMUX_PANE`, `WINDOWID`, `DISPLAY`, `SSH_TTY`, `SSH_CONNECTION`, `SSH_AUTH_SOCK` and `MOSH_*`. Resumed commands inherit their current values.
 
 `meta.json` telemetry fields are `status`, `turn_count`, `usage` (including `cost_microusd`), `context_edits`, and `cwd`; initial model name lives in `session_init`. Recovery validates the log, published boundary, and environment fingerprint first, then truncates any partial trailing line and rebuilds projection and telemetry for the selected lineage.
 

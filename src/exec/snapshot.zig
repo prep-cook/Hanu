@@ -12,8 +12,57 @@ fn hook(k: []const u8) bool {
 
 fn stable(k: []const u8) bool {
     if (hook(k)) return false;
-    for ([_][]const u8{ "HANU_", "HC_", "REX_", "__h_" }) |pre| if (mem.startsWith(u8, k, pre)) return false;
-    for ([_][]const u8{ "_", "SHLVL", "PWD", "OLDPWD", "PPID", "BASHPID", "EUID", "UID" }) |name| if (mem.eql(u8, k, name)) return false;
+    // A resumed shell must inherit its current terminal and connection, not replay the old ones.
+    for ([_][]const u8{ "HANU_", "HC_", "REX_", "__h_", "MOSH_" }) |pre| if (mem.startsWith(u8, k, pre)) return false;
+    for ([_][]const u8{
+        "_",
+        "SHLVL",
+        "PWD",
+        "OLDPWD",
+        "PPID",
+        "BASHPID",
+        "EUID",
+        "UID",
+        "TMUX",
+        "TMUX_PANE",
+        "STY",
+        "WINDOW",
+        "ZELLIJ",
+        "ZELLIJ_SESSION_NAME",
+        "ZELLIJ_PANE_ID",
+        "WEZTERM_PANE",
+        "WEZTERM_EXECUTABLE",
+        "KITTY_WINDOW_ID",
+        "KITTY_PID",
+        "KITTY_LISTEN_ON",
+        "ALACRITTY_WINDOW_ID",
+        "ALACRITTY_SOCKET",
+        "WINDOWID",
+        "TERM",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "TERM_SESSION_ID",
+        "ITERM_SESSION_ID",
+        "LC_TERMINAL",
+        "LC_TERMINAL_VERSION",
+        "COLORTERM",
+        "VTE_VERSION",
+        "GNOME_TERMINAL_SCREEN",
+        "GNOME_TERMINAL_SERVICE",
+        "KONSOLE_DBUS_SESSION",
+        "KONSOLE_DBUS_WINDOW",
+        "COLUMNS",
+        "LINES",
+        "SSH_CLIENT",
+        "SSH_CONNECTION",
+        "SSH_TTY",
+        "SSH_AUTH_SOCK",
+        "GPG_TTY",
+        "XDG_SESSION_ID",
+        "XDG_VTNR",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+    }) |name| if (mem.eql(u8, k, name)) return false;
     return true;
 }
 

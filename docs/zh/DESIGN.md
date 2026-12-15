@@ -110,7 +110,7 @@ graph TB
 
 | `NodeKind` | 持久内容 |
 |---|---|
-| `session_init` | 初始 `ShellSnapshot`、启动环境指纹、模型名和系统提示哈希 |
+| `session_init` | 初始 `ShellSnapshot`、启动环境中稳定变量的指纹、模型名和系统提示哈希 |
 | `user_message` | 文本以及来源 `prompt` 或 `steer` |
 | `model_turn` | 回答、推理摘要、工具调用、opaque blob 哈希、usage、`completed` / `incomplete` |
 | `tool_exec` | `call_id`、命令、实际 cwd、退出/超时/取消状态、头尾文本、字节数、归档路径/完整性、耗时、可选下一份 shell 快照 |
@@ -191,6 +191,8 @@ graph TB
 ```
 
 清理已退役的 `edit-<epoch>.jsonl` 和写入 `working/context.jsonl.rejected` 留证均为 best-effort：不递归删除目录，失败不阻断发布或恢复，也不使已发布状态失效。`session.jsonl`、`meta.json`、`working/context.jsonl` 的写入和同步错误仍须上抛。
+
+启动环境指纹包含 `PATH` 和 `HOME`。指纹和 shell 环境增量都排除 `TERM`、`TMUX_PANE`、`WINDOWID`、`DISPLAY`、`SSH_TTY`、`SSH_CONNECTION`、`SSH_AUTH_SOCK`、`MOSH_*` 等与终端、窗格、窗口和连接有关的变量。恢复会话后，命令继承这些变量的当前值。
 
 `meta.json` 的遥测字段是 `status`（状态标签）、`turn_count`、`usage`（含 `cost_microusd`）、`context_edits`、`cwd`；初始模型名在 `session_init`。恢复时先验证日志、已发布边界和环境指纹，再修复半行并按所选谱系重建投影和遥测。
 

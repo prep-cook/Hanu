@@ -69,7 +69,7 @@ TUI 内置四套主题：`main`（默认）、`moon`、`dawn`（Rosé Pine）与
 
 ## 会话与交互
 
-在**原启动目录**运行 `hanu --resume <sid>` 可继续会话，`hanu -c` 继续该目录最新的会话；放在最前面的 `-C DIR` 视同在 `DIR` 中启动。稳定启动环境的指纹与角色须匹配。`-n NAME` 为新会话命名，`--session-id ID` 指定其 ID。若崩溃后留有未决前台或后台副作用（`EffectsUnknown`），核实工作区和外部进程后用 `/ack-effects` 解锁（不会自动重跑）。`hanu session list` 按最近活动列出本目录的会话，`session show <sid>` 显示单个会话。`hanu session log <sid>` 只读扫描已发布 head 的谱系，输出 JSONL，不加载模型或重试配置，也不用密钥。`session export <sid> [-f json|md]` 不调用模型，输出执行过的命令及退出码、用量和最后一条回答，校验失败的日志行标为不完整。`session rm <sid>` 和 `session prune --older 30d` 不会删除运行中或仍在启动的会话。会话保存在 `${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`；忽略相对 `XDG_DATA_HOME`，若也没有绝对 `HOME` 就不能持久化。
+在**原启动目录**运行 `hanu --resume <sid>` 可继续会话，`hanu -c` 继续该目录最新的会话；放在最前面的 `-C DIR` 视同在 `DIR` 中启动。会话角色和启动环境指纹必须匹配。指纹包含 `PATH` 和 `HOME`，不包含 `TERM`、`TMUX_PANE`、`WINDOWID`、`SSH_CONNECTION` 等与终端、窗格、窗口和连接有关的变量。`-n NAME` 为新会话命名，`--session-id ID` 指定其 ID。若崩溃后留有未决前台或后台副作用（`EffectsUnknown`），核实工作区和外部进程后用 `/ack-effects` 解锁（不会自动重跑）。`hanu session list` 按最近活动列出本目录的会话，`session show <sid>` 显示单个会话。`hanu session log <sid>` 只读扫描已发布 head 的谱系，输出 JSONL，不加载模型或重试配置，也不用密钥。`session export <sid> [-f json|md]` 不调用模型，输出执行过的命令及退出码、用量和最后一条回答，校验失败的日志行标为不完整。`session rm <sid>` 和 `session prune --older 30d` 不会删除运行中或仍在启动的会话。会话保存在 `${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`；忽略相对 `XDG_DATA_HOME`，若也没有绝对 `HOME` 就不能持久化。
 
 | 想做什么 | 在 TUI 中操作 |
 |---|---|

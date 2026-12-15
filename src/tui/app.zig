@@ -1109,10 +1109,13 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     defer std.process.setCurrentDir(io, launch_dir) catch {};
     var ttybuf: [16384]u8 = undefined;
     var tty = try v.tty.PosixTty.init(io, &ttybuf);
+    var started = false;
     defer {
         tty.deinit();
-        out.print("Hanu session {s} · hanu --resume {s} · hanu session log {s}\n", .{ opts.session_id, opts.session_id, opts.session_id }) catch {};
-        out.flush() catch {};
+        if (started) {
+            out.print("Hanu session {s} · hanu --resume {s} · hanu session log {s}\n", .{ opts.session_id, opts.session_id, opts.session_id }) catch {};
+            out.flush() catch {};
+        }
     }
     var vx = try v.init(io, gpa, base, .{ .kitty_keyboard_flags = .{ .report_all_as_ctl_seqs = false, .report_text = false } });
     vx.sgr = .legacy; // Semicolon truecolor works on terminals that ignore vaxis's colon form.
@@ -1177,6 +1180,7 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     if (size.cols == 0) size.cols = 80;
     if (size.rows == 0) size.rows = 24;
     try app.region.start(&vx, tty.writer(), size.rows, size.cols, if (caret) |c| c[0] else null);
+    started = true;
     try app.loop(initial);
 }
 
