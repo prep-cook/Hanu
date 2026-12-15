@@ -77,12 +77,11 @@ const Limits = struct {
     max_cost_microusd: ?u64,
     timeout_ms: ?u64,
     hard: bool,
-    cost_enforced: bool,
+    cost_enforced: ?bool,
 
-    fn of(r: *const rt) ?Limits {
-        const l = r.opts.limits;
+    fn of(l: m.Limits, priced: bool) ?Limits {
         if (l.max_turns == null and l.max_cost_microusd == null and l.timeout_ms == null and !l.hard) return null;
-        return .{ .max_turns = l.max_turns, .max_cost_microusd = l.max_cost_microusd, .timeout_ms = l.timeout_ms, .hard = l.hard, .cost_enforced = l.max_cost_microusd != null and r.opts.price != null and r.totalCost() != null };
+        return .{ .max_turns = l.max_turns, .max_cost_microusd = l.max_cost_microusd, .timeout_ms = l.timeout_ms, .hard = l.hard, .cost_enforced = if (l.max_cost_microusd != null) priced else null };
     }
 };
 
@@ -96,6 +95,7 @@ const View = struct {
     json: bool,
     stream_lock: Io.Mutex = .init,
     terminal_status: ?Status = null,
+    limits: ?Limits = null,
     turn_usage: m.Spend = .{},
     calls_in_batch: usize = 0,
     answer: std.ArrayList(u8) = .empty,
@@ -250,7 +250,7 @@ const View = struct {
             .duration_ms = duration_ms,
             .session_id = r.opts.session_id,
             .head = @backingInt(r.session.meta.head),
-            .limits = Limits.of(r),
+            .limits = v.limits,
             .handoff = null,
             .handoff_error = null,
         } }, .{})});
@@ -800,7 +800,6 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
 
 fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, cwd: []const u8, opts: rt.Options, launch: Launch, started: *bool) !u8 {
     if (opts.limits.max_cost_microusd != null and opts.price == null) {
-        if (opts.limits.hard) return error.CostUnenforceable;
         try launch.err.writeAll("warning: model price unknown; cost limit cannot be enforced\n");
         try launch.err.flush();
     }
@@ -838,6 +837,7 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
         .tty = if (tty != null) &tw.interface else null,
         .host = host,
         .json = launch.json,
+        .limits = Limits.of(opts.limits, opts.price != null),
     };
     defer view.call.deinit(gpa);
     defer view.answer.deinit(gpa);
@@ -887,7 +887,7 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
                 .unknown_bg = meta.pending_bg,
                 .recent_bg = recent,
                 .auto_rerun = false,
-                .limits = Limits.of(&engine),
+                .limits = view.limits,
                 .handoff_dir = null,
             } }, .{})});
             try launch.out.flush();
@@ -1562,18 +1562,32 @@ const TestPeer = struct {
     }
 };
 
-test "hard unknown price refuses startup before opening a session" {
+test "cost enforcement describes startup pricing, not later spend" {
     const t = std.testing;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const env = std.process.Environ.Map.init(t.allocator);
-    var out: Io.Writer.Allocating = .init(t.allocator);
-    defer out.deinit();
-    var opts = test_effects_opts;
-    opts.limits = .{ .hard = true, .max_cost_microusd = 1 };
-    try t.expectEqual(2, try testRun(tmp.dir, &env, "/", opts, false, null, &out.writer));
-    try t.expect(std.mem.find(u8, out.written(), "\"code\":\"CostUnenforceable\"") != null);
-    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "meta.json", .{}));
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const replies = [_]TestPeer.Reply{ .{ .body = "" }, TestPeer.complete("") };
+    var peer = try t.io.concurrent(TestPeer.reply, .{ &listener, &replies });
+    defer peer.cancel(t.io) catch {};
+    for ([_]?u64{ 1, null }) |cap| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var out: Io.Writer.Allocating = .init(a);
+        _ = try testRun(tmp.dir, &env, "/", .{
+            .model = "fixture",
+            .session_id = "cost",
+            .price = .{ .input = 1, .output = 1 },
+            .limits = .{ .max_cost_microusd = cap, .max_turns = 2, .hard = true },
+            .link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse, .idle_timeout_ms = 2000, .policy = .{ .max_attempts = 1 } },
+        }, false, "go", &out.writer);
+        try t.expectEqual(2, std.mem.count(u8, out.written(), if (cap != null) "\"cost_enforced\":true" else "\"cost_enforced\":null"));
+    }
+    try peer.await(t.io);
 }
 
 test "a published notice cannot override error or cancellation" {

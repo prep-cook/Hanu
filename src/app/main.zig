@@ -84,6 +84,8 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
     const json = parsed.json;
     const cfg = try config.resolve(arena, init.io, .cwd(), init.environ_map, parsed.flags, .run);
     const limits: config.Limits = if (parsed.print_once or json) config.runLimits(init.environ_map, parsed.limits) catch return error.InvalidRunLimit else .{};
+    const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
+    if (limits.hard and limits.max_cost_microusd != null and entry.price == null) return error.CostUnenforceable;
     const interactive = tty and !parsed.print_once and !json;
     const has_tui = @import("features").tui;
     const resumed = if (session) |sid| try std.Io.Dir.openDirAbsolute(init.io, try std.Io.Dir.path.join(arena, &.{ cfg.session_root orelse return error.MissingDataHome, sid }), .{ .follow_symlinks = false }) else null;
@@ -104,11 +106,9 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
     _ = base.swapRemove("HANU_CONTEXT_FILE");
     _ = base.swapRemove("HANU_TODO_FILE");
     var it = init.environ_map.iterator();
-    while (it.next()) |entry| if (std.mem.startsWith(u8, entry.key_ptr.*, "HANU_TASK_")) {
-        _ = base.swapRemove(entry.key_ptr.*);
+    while (it.next()) |item| if (std.mem.startsWith(u8, item.key_ptr.*, "HANU_TASK_")) {
+        _ = base.swapRemove(item.key_ptr.*);
     };
-    const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
-    if (limits.hard and limits.max_cost_microusd != null and entry.price == null) return error.CostUnenforceable;
     if (entry.api == null or entry.api == .unknown) std.log.warn("API unconfirmed; assuming Responses", .{});
     const root = if (session == null) try std.Io.Dir.cwd().createDirPathOpen(init.io, cfg.session_root orelse return error.MissingDataHome, .{ .permissions = .fromMode(0o700) }) else null;
     defer if (root) |d| d.close(init.io);
