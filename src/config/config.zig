@@ -296,16 +296,16 @@ pub fn timeoutMs(text: []const u8) !u64 {
 pub fn runLimits(env: *const Env, cli: Limits) !Limits {
     var l = cli;
     if (l.max_turns == null) if (env.get("HANU_MAX_TURNS")) |v| {
-        l.max_turns = try maxTurns(v);
+        l.max_turns = maxTurns(v) catch return error.HANU_MAX_TURNS;
     };
     if (l.max_cost_microusd == null) if (env.get("HANU_MAX_COST")) |v| {
-        l.max_cost_microusd = try maxCost(v);
+        l.max_cost_microusd = maxCost(v) catch return error.HANU_MAX_COST;
     };
     if (l.timeout_ms == null) if (env.get("HANU_TIMEOUT")) |v| {
-        l.timeout_ms = try timeoutMs(v);
+        l.timeout_ms = timeoutMs(v) catch return error.HANU_TIMEOUT;
     };
     if (!l.hard) if (env.get("HANU_HARD_LIMITS")) |v| {
-        l.hard = parseBool(v) catch return error.InvalidConfig;
+        l.hard = parseBool(v) catch return error.HANU_HARD_LIMITS;
     };
     return l;
 }

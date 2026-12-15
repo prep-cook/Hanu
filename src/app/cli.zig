@@ -270,7 +270,6 @@ const Option = enum {
 
 // Table order is also the order in which spelling suggestions are tried.
 const option_list = [_]struct { Text, Option }{
-    .{ "--max-turns", .max_turns },     .{ "--max-cost", .max_cost },    .{ "--timeout", .timeout },       .{ "--hard-limits", .hard_limits },
     .{ "--", .literal },                .{ "--help", .help },            .{ "-h", .help },                 .{ "--version", .version },
     .{ "-V", .version },                .{ "-C", .cwd },                 .{ "--cwd", .cwd },               .{ "-p", .once },
     .{ "--json-events", .events },      .{ "--resume", .resume_id },     .{ "-c", .c_short },              .{ "--continue", .cont },
@@ -281,6 +280,7 @@ const option_list = [_]struct { Text, Option }{
     .{ "--store", .boolean },           .{ "--no-store", .boolean },     .{ "--auto-retry", .boolean },    .{ "--no-auto-retry", .boolean },
     .{ "--transport", .value },         .{ "--theme", .value },          .{ "--retry-max", .value },       .{ "--retry-max-delay-ms", .value },
     .{ "--context-window", .value },    .{ "--context-budget", .value }, .{ "--ws-soft-ttl-s", .value },   .{ "--ws-idle-ttl-s", .value },
+    .{ "--max-turns", .max_turns },     .{ "--max-cost", .max_cost },    .{ "--timeout", .timeout },       .{ "--hard-limits", .hard_limits },
 };
 const options = std.StaticStringMap(Option).initComptime(option_list);
 

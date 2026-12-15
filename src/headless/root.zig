@@ -25,19 +25,20 @@ pub const Launch = struct {
 pub fn startCode(err: anyerror) u8 {
     return switch (err) {
         error.MissingCredential => 77,
-        error.InvalidCommand, error.TuiOnly, error.CostUnenforceable, error.InvalidRunLimit => 2,
+        error.InvalidCommand, error.TuiOnly, error.CostUnenforceable => 2,
         else => 1,
     };
 }
 
 pub fn writeStartError(out: *Io.Writer, err: anyerror) !void {
+    try writeStartMessage(out, err, if (err == error.MissingCredential) "missing credential; no request sent" else @errorName(err));
+}
+
+pub fn writeStartMessage(out: *Io.Writer, err: anyerror, message: []const u8) !void {
     try out.print("{f}\n", .{std.json.fmt(.{ .start_error = .{
         .schema = schema,
         .code = @errorName(err),
-        .message = switch (err) {
-            error.MissingCredential => "missing credential; no request sent",
-            else => @errorName(err),
-        },
+        .message = message,
     } }, .{})});
     try out.flush();
 }

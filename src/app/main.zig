@@ -82,7 +82,12 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
     const prompt = parsed.prompt;
     const json = parsed.json;
     const cfg = try config.resolve(arena, init.io, .cwd(), init.environ_map, parsed.flags, .run);
-    const limits: config.Limits = if (parsed.print_once or json) config.runLimits(init.environ_map, parsed.limits) catch return error.InvalidRunLimit else .{};
+    const limits: config.Limits = if (parsed.print_once or json) config.runLimits(init.environ_map, parsed.limits) catch |err| {
+        const msg = try arena.print("invalid value for {s}", .{@errorName(err)});
+        std.log.err("{s}", .{msg});
+        if (json) try headless.writeStartMessage(out, error.InvalidRunLimit, msg);
+        return 2;
+    } else .{};
     const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
     if (limits.hard and limits.max_cost_microusd != null and entry.price == null) return error.CostUnenforceable;
     const interactive = tty and !parsed.print_once and !json;
@@ -187,7 +192,7 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
 
 fn startFailure(json: bool, out: *std.Io.Writer, err: anyerror) !u8 {
     std.log.err("{t}", .{err});
-    if (!json) return if (err == error.CostUnenforceable or err == error.InvalidRunLimit) 2 else 1;
+    if (!json) return if (err == error.CostUnenforceable) 2 else 1;
     try headless.writeStartError(out, err);
     return headless.startCode(err);
 }

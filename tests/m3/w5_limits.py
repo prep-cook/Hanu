@@ -15,6 +15,11 @@ catalog = project / '.hanu/models.json'
 with Lab('unpriced', lambda *_: ([complete('end', answer('ok'))], False)) as lab:
     error, = lab.cli(*args, '--max-cost', '1', '--hard-limits', code=2)
     assert error['start_error']['code'] == 'CostUnenforceable' and not lab.wires
+    for name in ('HANU_MAX_TURNS', 'HANU_MAX_COST', 'HANU_TIMEOUT', 'HANU_HARD_LIMITS'):
+        bad = subprocess.run([exe, *args], cwd=project, env={**os.environ, name: 'bad'},
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+        assert bad.returncode == 2 and name in bad.stderr
+        assert name in json.loads(bad.stdout)['start_error']['message']
     rows = lab.cli(*args, '--max-cost', '1')
     assert not rows[0]['start']['limits']['cost_enforced']
     notice, = [r['limit'] for r in rows if 'limit' in r]
