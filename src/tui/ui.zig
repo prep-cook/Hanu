@@ -20,6 +20,10 @@ pub const glyph = struct {
     /// Unfinished: a folded thought; the spinner breathes from it to `assistant`.
     pub const thought = "◇";
     pub const ok = "✓";
+    /// A pending todo item.
+    pub const pending = "·";
+    /// One cell of a progress bar.
+    pub const bar = "━";
     /// The thought rail and the queued inputs above the newest one.
     pub const gutter = "│";
     /// The newest queued input, the one Alt+Up edits.
@@ -129,6 +133,16 @@ pub fn header(pal: *const Palette, w: v.Window, y: u16, title: []const u8, hint:
     _ = hintsRight(pal, w, y, hint, end + 2, pal.overlay_bg);
 }
 
+/// A header whose title is followed by a name in text and facts in subtle.
+pub fn headerFacts(pal: *const Palette, w: v.Window, y: u16, title: []const u8, name: []const u8, facts: []const u8, hint: []const []const u8) void {
+    pal.bar(w, y, pal.overlay_bg);
+    var end = pal.write(w, y, 1, title, .{ .fg = pal.accent, .bg = pal.overlay_bg, .bold = true });
+    const right = hintsRight(pal, w, y, hint, end + 2, pal.overlay_bg) orelse w.width;
+    const room = w.child(.{ .width = right -| 2 });
+    if (name.len != 0) end = pal.write(room, y, end + 2, name, .{ .fg = pal.text, .bg = pal.overlay_bg });
+    if (facts.len != 0) _ = pal.write(room, y, end + 2, facts, .{ .fg = pal.subtle, .bg = pal.overlay_bg });
+}
+
 /// Where list items start, right of the selection marker in column 0.
 pub const item_x = 2;
 
@@ -143,6 +157,33 @@ pub fn listRow(pal: *const Palette, w: v.Window, y: u16, selected: bool, base: v
     if (!selected) return base;
     highlight(pal, w, y);
     return pal.selection_bg;
+}
+
+/// The state of one Progress line: its dot colour.
+pub const Line = enum { running, waiting, failed, idle };
+
+pub fn dot(pal: *const Palette, s: Line) Mark {
+    return .{ .glyph = glyph.call, .color = switch (s) {
+        .running => pal.focus,
+        .waiting => pal.warning,
+        .failed => pal.@"error",
+        .idle => pal.muted,
+    } };
+}
+
+/// A todo item's mark: done dim, current in focus, pending dim.
+pub fn todoMark(pal: *const Palette, done: bool, current: bool) Mark {
+    if (current) return .{ .glyph = glyph.task, .color = pal.focus };
+    return .{ .glyph = if (done) glyph.ok else glyph.pending, .color = pal.muted };
+}
+
+/// A `cols`-wide bar, `done` of `total` filled in focus, the rest muted.
+/// Returns the end column.
+pub fn progress(pal: *const Palette, w: v.Window, y: u16, x: u16, done: usize, total: usize, cols: u16, bg: v.Color) u16 {
+    const filled: u16 = if (total == 0) 0 else @intCast(@min(cols, (done * cols + total / 2) / total));
+    pal.fill(w, y, x, x +| filled, glyph.bar, .{ .fg = pal.focus, .bg = bg });
+    pal.fill(w, y, x +| filled, x +| cols, glyph.bar, .{ .fg = pal.muted, .bg = bg });
+    return @min(w.width, x +| cols);
 }
 
 pub const Col = struct { x: u16, text: []const u8, style: v.Style = .{} };
@@ -213,6 +254,7 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         glyph.prompt, glyph.assistant, glyph.call,    glyph.queued,    glyph.elbow,
         glyph.task,   glyph.warn,      glyph.thought, glyph.ok,        glyph.gutter,
         glyph.newest, glyph.more,      glyph.rule,    glyph.scrollbar, glyph.select,
+        glyph.bar,
     } ++ glyph.spinner;
     const pieces = [_][]const u8{ "\"" ++ glyph.ellipsis ++ "\"", "\"·\"", "\"" ++ glyph.sep ++ "\"", "\" ·\"", "\"· \"", ".rule(", ".fill(" };
     const files = .{
@@ -221,6 +263,7 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         .{ "overlays.zig", @embedFile("overlays.zig") },
         .{ "slash.zig", @embedFile("slash.zig") },
         .{ "app.zig", @embedFile("app.zig") },
+        .{ "progress.zig", @embedFile("progress.zig") },
     };
     // Unavoidable exceptions, by file and line content: none.
     const allowed = [_]struct { []const u8, []const u8 }{};

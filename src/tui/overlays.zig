@@ -15,9 +15,10 @@ const Io = std.Io;
 const O = @This();
 
 const Entry = struct { id: m.NodeId, label: []const u8 };
-const Kind = enum { tree, context, logs, pager, command, help, transcript };
+const Kind = enum { tree, context, logs, pager, command, help, transcript, progress };
 const Archive = @import("pager.zig");
 const Find = @import("find.zig");
+const Progress = @import("progress.zig");
 const Bookmark = struct { only: bool = false, query: Find.Query = .{}, top: usize = 0 };
 
 kind: Kind,
@@ -42,6 +43,7 @@ remap: ?usize = null,
 top: usize = 0,
 selected: usize = 0,
 page: usize = 1,
+progress: Progress = .{},
 
 pub fn deinit(o: *O) void {
     if (o.archive) |arc| arc.close(o.a);
@@ -144,6 +146,27 @@ pub fn transcript(ui: *View) O {
     ui.selection = .{};
     ui.end();
     return .{ .kind = .transcript, .a = ui.a, .view = ui };
+}
+
+/// Ctrl+T Progress: the lines of work, read live from the view.
+pub fn progressView(ui: *View) O {
+    ui.selection = .{};
+    return .{ .kind = .progress, .a = ui.a, .view = ui };
+}
+
+/// The visible line count and IDs, for keys that select or open one.
+fn progressKey(o: *O, k: v.Key, pasted: bool) !Action {
+    if (pasted) return .none;
+    const ui = o.view.?;
+    var ar = std.heap.ArenaAllocator.init(o.a);
+    defer ar.deinit();
+    const all = try Progress.lines(ar.allocator(), ui, ui.now());
+    const ids = try ar.allocator().alloc([]const u8, all.list.len);
+    for (all.list, ids) |line, *id| id.* = line.id;
+    return switch (o.progress.key(k, all.list.len, ids)) {
+        .none => .none,
+        .close => .close,
+    };
 }
 
 pub fn pager(a: A, runtime: *rt, archive: ?[]const u8, inline_doc: *const Doc) !O {
@@ -309,6 +332,7 @@ fn syncTop(o: *O) void {
 
 pub fn scroll(o: *O, by: i64) !void {
     if (o.kind == .transcript) return o.view.?.scroll(by);
+    if (o.kind == .progress) return;
     try o.refresh();
     o.find.moved();
     const pos = if (o.picker()) &o.selected else &o.top;
@@ -353,6 +377,7 @@ pub fn selectionRow(o: *const O, index: usize) ?Selection.Row {
 pub fn mouse(o: *O, m_event: @import("input.zig").Mouse) !bool {
     const ui = o.view orelse return false;
     if (o.kind == .transcript) return ui.mouse(m_event);
+    if (o.kind == .progress) return false;
     if (o.remap != null) {
         try o.refresh();
         o.syncTop();
@@ -376,6 +401,7 @@ pub const Action = union(enum) { none, close, logs, pager, rewind: m.NodeId };
 
 pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
     if (o.kind == .transcript) return o.viewerKey(k, pasted);
+    if (o.kind == .progress) return o.progressKey(k, pasted);
     if (!o.picker() and !pasted and o.find.input == null and k.matches('y', .{})) {
         if (o.view) |ui| {
             if (o.selection.range) |span| try ui.copySelection(o, span) else try ui.copyDoc(&o.body, o.body.text.items);
@@ -480,6 +506,7 @@ fn viewerKey(o: *O, k: v.Key, pasted: bool) !Action {
 
 pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     if (o.kind == .transcript) return o.view.?.viewer(frame, win);
+    if (o.kind == .progress) return o.progress.render(frame, win, o.view.?);
     const links = if (o.view) |ui| ui.links() else null;
     defer theme.wrapLinks(win);
     pal.canvas(win);
@@ -497,12 +524,12 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         .pager => if (o.background) "Background log pager" else "Bash log pager",
         .command => "Bash command",
         .help => "Help · Hanu",
-        .transcript => unreachable,
+        .transcript, .progress => unreachable,
     };
     const badge = switch (o.kind) {
         .tree, .logs => try frame.print("{d}/{d}", .{ @min(o.selected + 1, o.entryCount()), o.entryCount() }),
         .context => "snapshot",
-        .help, .command, .transcript => "",
+        .help, .command, .transcript, .progress => "",
         .pager => if (o.archive == null) "inline" else "archive",
     };
     if (win.height > 1) {
@@ -1115,7 +1142,7 @@ test "all overlays reserve exactly one column on overflow, pickers drag without 
     const pal = theme.palette(.main);
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     for (std.enums.values(Kind)) |kind| {
-        if (kind == .transcript) continue; // the view's own viewport, tested below
+        if (kind == .transcript or kind == .progress) continue; // their own layouts, tested with them
         var o: O = .{ .a = a, .kind = kind, .view = &ui };
         if (o.picker()) {
             for (0..8) |i| {

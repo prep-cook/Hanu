@@ -13,6 +13,7 @@ const Overlay = @import("overlays.zig");
 const input = @import("input.zig");
 const Region = @import("region.zig");
 const slash = @import("slash.zig");
+const Todo = @import("todo.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const posix = std.posix;
@@ -87,7 +88,7 @@ fn observeTasks(ptr: *anyopaque, tasks: rt.TaskViews) void {
     s.view.mutex.lockUncancelable(s.io);
     defer s.view.mutex.unlock(s.io);
     if (std.meta.eql(s.view.tasks, tasks)) return;
-    s.view.tasks = tasks;
+    s.view.setTasks(tasks) catch {};
     s.wake();
 }
 
@@ -184,6 +185,7 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
         else => {
             const serial = if (s.overlay) |*o| o.focusedCall() else null;
             try s.view.update(e);
+            if (e == .tool_summary) try s.readTodo();
             if (s.overlay) |*o| switch (e) {
                 .tool_call, .tool_started, .tool_preview, .tool_summary, .turn_incomplete, .rollback, .status => o.followCall(serial),
                 else => {},
@@ -202,6 +204,14 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
         else => {},
     }
     s.wake();
+}
+
+/// Read the plan file once a Bash call settles, on the runtime's thread.
+fn readTodo(s: *App) !void {
+    if (s.view.session_dir == null) return; // set once a real session is open
+    const buf = try s.a.alloc(u8, Todo.max_bytes + 1);
+    defer s.a.free(buf);
+    try s.view.setTodo(s.engine.readTodo(buf), s.view.now());
 }
 
 fn refusal(err: anyerror) []const u8 {
@@ -313,7 +323,7 @@ fn note(s: *App, msg: []const u8) !void {
 
 fn closeOverlay(s: *App) void {
     if (s.overlay) |*o| {
-        if (o.kind == .transcript) {
+        if (o.kind == .transcript or o.kind == .progress) {
             s.view.selection = .{};
             s.view.fold = .committed;
             s.view.end();
@@ -484,6 +494,7 @@ fn submit(s: *App, raw: []const u8) !void {
             "/logs pick a Bash call · /pager current · Ctrl+P log or picker · c command · b calls\n" ++
             "Logs: f issues only · / filter #, command, retained output · b/Esc back from pager · q closes\n" ++
             "Ctrl+O transcript (PgUp/Home on an empty draft) · Ctrl+T thinking in it · Alt/Shift+Enter newline\n" ++
+            "Ctrl+T progress: 1-9 jump · Enter open · o follow · [ ] prev/next · Esc back\n" ++
             "Up/Down lines or history at edges · Ctrl+A/E line start/end · Ctrl+U/K erase to start/end\n" ++
             "Ctrl+R search history: type to narrow · Ctrl+R/↑ older · Enter edit · Esc/Ctrl+G keep draft\n" ++
             "A paste of 20+ lines or 2 KiB shows as [pasted N lines] or [pasted N KiB]; sent in full\n" ++
@@ -791,7 +802,7 @@ pub fn event(s: *App, e: input.Event) !void {
                             s.view.viewer_from = if (action == .home) .home else .page_up;
                         },
                         .page_down, .end => {},
-                        .thinking => {}, // Ctrl+T toggles thinking inside the viewer
+                        .thinking => s.overlay = Overlay.progressView(&s.view),
                         .card => s.overlay = Overlay.transcript(&s.view),
                         else => unreachable,
                     }
@@ -838,7 +849,9 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     s.repaint = false;
     // A purely decorative repaint must leave a quiet interval for hc's input-settle gate.
     // Keyboard, resize and phase changes wake poll without waiting for this timeout.
-    return if (s.view.status == .working) View.frame_ms else -1;
+    if (s.view.status == .working) return View.frame_ms;
+    // Progress keeps its clocks and the followed output live while idle too.
+    return if (s.overlay != null and s.overlay.?.kind == .progress) 1000 else -1;
 }
 
 fn winsize(rows: u16, cols: u16) v.Winsize {
@@ -1143,6 +1156,8 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
         engine.shutdownBackground() catch |err| std.log.err("background shutdown: {t}", .{err});
     }
     try app.view.restore(&engine);
+    app.view.session_dir = engine.session.dir;
+    try app.readTodo();
     // Seed once from the selected lineage, never on a later branch switch or rewind.
     for (app.view.blocks.items) |*b| if (b.kind == .user) try app.editor.remember(gpa, b.original_user orelse b.doc.text.items);
     try app.view.update(.{ .cwd = engine.session.meta.cwd });
@@ -1171,6 +1186,8 @@ test {
     _ = @import("slash.zig");
     _ = @import("ui.zig");
     _ = @import("render_text.zig");
+    _ = @import("todo.zig");
+    _ = @import("progress.zig");
     _ = media;
     _ = input;
 }
@@ -1692,6 +1709,11 @@ test "draw schedules a poll timeout only while working" {
         try t.expect(app.view.pending.items.len == 0);
         try t.expectEqual(0, try posix.poll(&poll, 0));
     }
+    // Ctrl+T Progress keeps a slow clock while idle, for its elapsed times and follow view.
+    app.overlay = Overlay.progressView(&app.view);
+    try t.expectEqual(@as(i32, 1000), try app.draw(&frame));
+    app.closeOverlay();
+    try t.expectEqual(@as(i32, -1), try app.draw(&frame));
 }
 
 test "Ctrl-click reads stable painted links across view, overlay, frame reset and diff; motion is quiet" {
