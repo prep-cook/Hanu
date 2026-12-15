@@ -1528,21 +1528,7 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     var next: Next = .{};
     defer next.free(gpa);
     try serve(gpa, io, dir, base, cwd, opts, resuming, initial, prefs, out, &next);
-    if (next.id) |id| {
-        discardEmpty(gpa, io, dir, opts.session_id);
-        return relaunch.exec(gpa, io, cwd, args, id, next.dir, next.project);
-    }
-}
-
-/// A switch away from a session that has no message, no name and no
-/// background task removes it once it is closed, as `hanu session rm` does,
-/// so `hanu --resume` leaves nothing behind. Anything else stays.
-fn discardEmpty(gpa: A, io: Io, dir: Io.Dir, id: []const u8) void {
-    const parent = dir.openDir(io, "..", .{}) catch return;
-    defer parent.close(io);
-    var ar = std.heap.ArenaAllocator.init(gpa);
-    defer ar.deinit();
-    _ = rt.inventory.removeEmpty(ar.allocator(), io, parent, id) catch {};
+    if (next.id) |id| return relaunch.exec(gpa, io, cwd, args, id, next.dir, next.project);
 }
 
 fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, next: *Next) !void {

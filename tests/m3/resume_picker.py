@@ -75,7 +75,7 @@ def main():
             end = len(term.raw)
         assert bytes(term.raw[end:]).find(('hanu --resume ' + first).encode()) >= 0
         # `hanu --resume` without an id: the same panel right under the header,
-        # without the new session, which a switch away removes.
+        # without the new session, which stays empty, as after a start and quit.
         before = sessions()
         with Terminal('resume-picker-start', ('--resume',)) as term:
             wait(lambda: term.pump(.02) or any('Resume session' in line for line in term.screen.lines()), 'Resume session', 8)
@@ -92,7 +92,7 @@ def main():
             assert 'Hanu' in lines[0] and 'Resume session' not in '\n'.join(lines), lines[:4]
             assert any(line.startswith('◆ Hanu') for line in lines[-3:]), lines[-3:]
             assert len(sessions()) == len(before) + 1
-            # /resume again and switch: the empty session is gone, the others stay.
+            # /resume again and switch: the empty session stays, as the others do.
             at = len(term.raw)
             os.write(term.fd, b'/resume\r')
             wait(lambda: term.pump(.02) or any('Resume session' in line for line in term.screen.lines()), 'Resume session', 8)
@@ -102,7 +102,8 @@ def main():
             term.until(at, [b'hanu session log '])
             term.until(term.raw.find(b'hanu session log ', at), [term.osc('idle')])
             term.pump(.3)
-            assert sessions() == before, (sessions(), before)
+            after = sessions()
+            assert len(after) == len(before) + 1 and set(before) <= set(after), (after, before)
     print('PASS /resume: picker lists both sessions, preview, filter, Enter ends this one and continues', first, flush=True)
 
 

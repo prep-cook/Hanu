@@ -425,21 +425,6 @@ pub fn removeIdle(a: A, io: Io, sessions: Io.Dir, id: []const u8, cutoff_ms: i64
     return true;
 }
 
-/// Delete a session that has no user message, no name and no background task,
-/// judged under its journal lock as `remove` takes it: the session a switch
-/// leaves right after it started. Anything else stays.
-pub fn removeEmpty(a: A, io: Io, sessions: Io.Dir, id: []const u8) !bool {
-    if (!validId(id)) return false;
-    const held = Held.take(io, sessions, id) catch |err| return if (err == error.NoJournal) false else err;
-    defer held.release(io);
-    if (try readName(a, io, held.dir) != null) return false;
-    const sv = try glance(a, io, held.dir);
-    if ((try summarize(a, id, &sv, null)).first_message != null) return false;
-    if (sv.meta == null or sv.meta.?.pending_bg.len != 0) return false;
-    try sessions.deleteTree(io, id);
-    return true;
-}
-
 /// One entry per command in the lineage, or one marker per unverified batch on it.
 pub const Command = struct {
     line: u64,
@@ -876,33 +861,6 @@ test "prune takes only idle sessions with a valid id and a journal, judged under
         try t.expectEqual(mem.eql(u8, id, "idle"), try removeIdle(a, t.io, tmp.dir, id, 20));
     try t.expectError(error.FileNotFound, tmp.dir.openDir(t.io, "idle", .{}));
     for ([_][]const u8{ "starting", "backup.old", "resumed" }) |id| (try tmp.dir.openDir(t.io, id, .{})).close(t.io);
-}
-
-test "a switch removes only an idle session with a journal and no message or name" {
-    var tmp = t.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    try tmp.dir.createDir(t.io, "starting", .fromMode(0o700));
-    for ([_][]const u8{ "empty", "named", "used" }) |id| {
-        const dir = try tmp.dir.createDirPathOpen(t.io, id, .{});
-        defer dir.close(t.io);
-        var s = try S.create(t.allocator, t.io, dir, testInit("/"), .agent);
-        defer s.close();
-        if (mem.eql(u8, id, "named")) try writeName(t.io, dir, "kept");
-        if (mem.eql(u8, id, "used")) try testTurn(&s, a, "x", "true", 0, "ok", 10);
-    }
-    // A running session is never taken.
-    const held_dir = try tmp.dir.createDirPathOpen(t.io, "held", .{});
-    defer held_dir.close(t.io);
-    var held = try S.create(t.allocator, t.io, held_dir, testInit("/"), .agent);
-    try t.expectError(error.SessionRunning, removeEmpty(a, t.io, tmp.dir, "held"));
-    held.close();
-    for ([_][]const u8{ "starting", "named", "used", "../used", "empty" }) |id|
-        try t.expectEqual(mem.eql(u8, id, "empty"), try removeEmpty(a, t.io, tmp.dir, id));
-    try t.expectError(error.FileNotFound, tmp.dir.openDir(t.io, "empty", .{}));
-    for ([_][]const u8{ "starting", "named", "used", "held" }) |id| (try tmp.dir.openDir(t.io, id, .{})).close(t.io);
 }
 
 test "a session is complete exactly when recovery accepts it" {
