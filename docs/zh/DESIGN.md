@@ -204,7 +204,7 @@ graph TB
 
 `hanu session list`、`show`、`export` 同样不加锁、不读配置、不用凭据，并按每行自己的记录哈希校验日志。校验失败的行连同行号标为不完整，不会被跳过，后续各行照常读取。`list` 按最新已发布节点的 `ts_ms` 排序；`meta.json` 不含时间戳，因此还没有轮次的会话改用日志文件的修改时间。`export` 不调用模型，输出状态、启动路径、head、已发布谱系上执行过的命令及退出码、用量和最后一条回答：JSON 输出是确定的，`-f md` 以 Markdown 输出同样的字段。`complete` 仅在恢复流程会接受该会话时为真，恢复时丢弃的残缺尾行仍列入 `incomplete`，但 `complete` 仍为真。`meta.json` 无法读取时以 `meta_error` 报告。`hanu session rm` 和 `prune --older DURATION` 从检查到删除全程持有日志的排他锁，即运行中的 Hanu 持有的那把锁，因此运行中的会话不会被删除；没有日志的目录（仍在启动的会话）也不会被删除。`prune` 只处理名称是合法会话 ID 的目录，并在持锁后重新读取最近活动。`-n NAME` 把至多 64 字节、首尾不是空格的可打印文本写入可选的 `name` 文件，`/rename` 用同一规则；`--session-id ID` 为新会话指定 ID，规则与 `--resume` 的 ID 相同。两者都不改动 `session.jsonl` 或 `meta.json`。
 
-headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。每个文件以 `0600` 权限原子写入。记录还包括恢复命令、起始 head、停止原因、已达到的上限、进程用量、耗时和可选的交接说明。宿主根据启动时的 Git 状态标记已有改动，导出时列出未提交的路径。如果 HEAD 变动，还会列出两次提交之间有差异的路径。探测失败或不在 Git 工作区时，`changed_files` 为 `null`，原因见 `changed_files_error`。探测或导出失败都不改变本轮结果和退出码。
+headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。每个文件以 `0600` 权限原子写入。记录还包括恢复命令、起始 head、停止原因、已达到的上限、进程用量、耗时和可选的交接说明。宿主发出 `start` 后在后台查询 Git 状态，标记已有改动。导出时列出未提交的路径。如果 HEAD 变动，还会列出两次提交之间有差异的路径。路径超过 200 条或 Git 输出超过 64 KiB 时，宿主最多保留前 200 条完整路径，并将 `changed_files.truncated` 设为 `true`。探测失败或不在 Git 工作区时，`changed_files` 为 `null`，原因见 `changed_files_error`。探测或导出失败都不改变本轮结果和退出码。
 
 ### 3.2 `hanu_provider`：OpenAI Responses、本机 `cook-router`、WS 自然分段与统一自动重试
 
@@ -300,7 +300,7 @@ headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。
 }
 ```
 
-`handoff_note` 默认为 `false`。可用 `HANU_HANDOFF_NOTE=on|off` 或 `--handoff-note`、`--no-handoff-note` 覆盖。命令行同时指定 `--hard-limits` 和 `--handoff-note` 会报错。`start.handoff_note` 表示交接说明是否生效，与自动导出无关。
+`handoff_note` 默认为 `false`。可用 `HANU_HANDOFF_NOTE`（`true`、`false`、`1` 或 `0`）或 `--handoff-note`、`--no-handoff-note` 覆盖。命令行同时指定 `--hard-limits` 和 `--handoff-note` 会报错。即使指定 `--no-handoff`，`start.handoff_note` 仍表示是否启用交接说明，启用时 `start.note_file` 给出路径。只有智能体在本轮写入了可读的说明，`result.note_file` 才返回该路径，否则为 `null`。
 
 `context_window`（`HANU_CONTEXT_WINDOW`、`--context-window N`）是配置容量，`0` 表示未知。`context_budget`（`HANU_CONTEXT_BUDGET`、`--context-budget VALUE`）是可选软预算。两项分别按上述优先级合并，最后才换算与检查范围。例如用户配置 `{"context_budget":0.5}` 配合 `--context-window 200000` 得到 100000 token。
 
@@ -406,13 +406,13 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 
 空闲时，接收用户消息即预定下一轮，无需等控制器启动。紧随其后的取消请求会取消该轮，用户消息则作为该轮的 Steering。
 
-使用 `--heartbeat 30s` 时，只有当前轮次连续 30 秒没有输出，Hanu 才发送心跳。阶段为 `model`、`tool`、`retry_wait` 或 `settling`。纯文本模式向 stderr 写入 `[heartbeat] tool 1m35s · quiet 30s · turn 3`。JSON 示例：
+使用 `--heartbeat 30s` 时，只有当前轮次连续 30 秒没有输出，Hanu 才发送心跳。阶段为 `model`、`tool`、`retry_wait` 或 `settling`。`elapsed_ms` 从本轮开始计时，`call_id` 最多保留 64 字节。纯文本模式向 stderr 写入 `[heartbeat] tool 1m35s · quiet 30s · turn 3`。JSON 示例：
 
 ```jsonl
 {"heartbeat":{"turn":3,"phase":"tool","call_id":"c1","phase_ms":95000,"quiet_ms":30000,"elapsed_ms":1440000}}
 ```
 
-`run` 返回后、写入 `result` 前，宿主为 `stop_reason` 不等于 `done` 的每一轮导出交接记录，包括 `EffectsUnknown`，不调用模型。`start.handoff_dir` 默认为会话的 `handoff/` 目录。用 `--handoff DIR` 指定目录，或用 `--no-handoff` 关闭导出。`result.handoff` 包含 `json` 和 `md` 两个路径，未导出时为 `null`。写入失败时，宿主设置 `handoff_error` 并向 stderr 输出警告。
+`run` 返回后、写入 `result` 前，宿主为 `stop_reason` 不等于 `done` 的每一轮导出交接记录，包括 `EffectsUnknown`，不调用模型。`start.handoff_dir` 默认为会话的 `handoff/` 目录。用 `--handoff DIR` 指定目录，或用 `--no-handoff` 关闭导出。`result.handoff` 包含 `json` 和 `md` 两个路径，未导出时为 `null`。初始化失败时，`start.handoff_dir` 为 `null`。需要导出的轮次会在 `result.handoff_error` 和 stderr 警告中说明初始化或写入失败的原因。
 
 ```jsonl
 {"result":{"schema":2,"turn":1,"status":"done","stop_reason":"done","effects_unknown":false,"error":null,"limits_crossed":[],"input_tokens":3,"output_tokens":2,"cached_tokens":0,"cost_microusd":12,"cost_own":12,"cost_children":0,"cost_total":12,"duration_ms":15,"session_id":"turn-session","head":4,"limits":null,"handoff":null,"handoff_error":null}}

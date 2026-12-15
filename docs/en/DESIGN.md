@@ -204,7 +204,7 @@ A registration batch atomically publishes up to four `pending_bg` records (slot,
 
 `hanu session list`, `show` and `export` read the same files without a lock, config or credentials, and check every journal line against its own record hash. A line that fails is reported as incomplete with its line number, never skipped, and later lines are still read. `list` orders sessions by their newest published node `ts_ms`; `meta.json` has no timestamp, so a session without a turn falls back to the journal's modification time. `export` reports status, launch path, head, the commands on the published lineage with exit codes, usage and the last answer, without a model call: JSON is deterministic and `-f md` renders the same fields. `complete` is true exactly when recovery would accept the session: a torn tail, which recovery drops, is still listed in `incomplete` but leaves `complete` true. An unreadable `meta.json` appears as `meta_error`. `hanu session rm` and `prune --older DURATION` hold the journal's exclusive lock, the one a running Hanu holds, from the check to the deletion, so a running session is never deleted, and a directory without a journal (a session still starting) is never deleted either. `prune` considers only directories named by a valid session ID and re-reads their activity under the lock. `-n NAME` writes up to 64 bytes of printable text, with no space at either end, to the optional `name` file; `/rename` applies the same rule; `--session-id ID` picks a new session's ID under the `--resume` ID rule. Neither changes `session.jsonl` or `meta.json`.
 
-Headless handoffs use the same verified lineage and JSON/Markdown export rules. Each file is published atomically with mode `0600`. The report adds the resume command, starting head, stop reason, crossed limits, process spend, elapsed time and optional note. Git status at launch marks preexisting paths. The final snapshot includes dirty paths and, if HEAD moved, paths in the diff between commits. A failed probe or a non-Git directory gives `changed_files:null` with `changed_files_error`. Neither probe nor export failure changes the turn outcome or exit code.
+Headless handoffs use the same verified lineage and JSON/Markdown export rules. Each file is published atomically with mode `0600`. The report adds the resume command, starting head, stop reason, crossed limits, process spend, elapsed time and optional note. After `start`, Hanu checks Git status in the background to mark preexisting paths. The final snapshot includes dirty paths and, if HEAD moved, paths in the diff between commits. Hanu keeps up to 200 complete paths and sets `changed_files.truncated` if the list exceeds 200 paths or Git output exceeds 64 KiB. A failed probe or a non-Git directory gives `changed_files:null` with `changed_files_error`. Neither probe nor export failure changes the turn outcome or exit code.
 
 ### 3.2 `hanu_provider`: OpenAI Responses, Local `cook-router`, Natural WS Segmentation & Unified Auto-Retry
 
@@ -300,7 +300,7 @@ Precedence from highest to lowest: **CLI flags > `HANU_*` environment variables 
 }
 ```
 
-`handoff_note` defaults to `false`. Override it with `HANU_HANDOFF_NOTE=on|off` or `--handoff-note` / `--no-handoff-note`. Explicit `--hard-limits --handoff-note` is a usage error. `start.handoff_note` reports whether the note is active, independently of automatic export.
+`handoff_note` defaults to `false`. Override it with `HANU_HANDOFF_NOTE` (`true`, `false`, `1` or `0`) or `--handoff-note` / `--no-handoff-note`. Explicit `--hard-limits --handoff-note` is a usage error. Even with `--no-handoff`, `start.handoff_note` reports whether the note is active and `start.note_file` gives its path when active. `result.note_file` is `null` unless the agent wrote a readable note this turn.
 
 `context_window` (`HANU_CONTEXT_WINDOW`, `--context-window N`) configures model capacity (`0` = unknown). `context_budget` (`HANU_CONTEXT_BUDGET`, `--context-budget VALUE`) configures an optional soft budget. Both merge independently across layers before final conversion and range checks — e.g., user config `{"context_budget":0.5}` combined with `--context-window 200000` resolves to `100000` tokens.
 
@@ -406,13 +406,13 @@ The first output line is `{"start":{...}}`, reporting schema, version, session I
 
 While idle, accepting a user line reserves the next turn before the controller starts it. A following cancel can cancel that turn, and a following user line is steering for it.
 
-`--heartbeat 30s` emits a line only after an active turn has been quiet for the interval. Phases are `model`, `tool`, `retry_wait` and `settling`. Plain mode writes `[heartbeat] tool 1m35s · quiet 30s · turn 3` to stderr. JSON example:
+`--heartbeat 30s` emits a line only after an active turn has been quiet for the interval. Phases are `model`, `tool`, `retry_wait` and `settling`. `elapsed_ms` counts from the start of this turn. `call_id` contains at most 64 bytes. Plain mode writes `[heartbeat] tool 1m35s · quiet 30s · turn 3` to stderr. JSON example:
 
 ```jsonl
 {"heartbeat":{"turn":3,"phase":"tool","call_id":"c1","phase_ms":95000,"quiet_ms":30000,"elapsed_ms":1440000}}
 ```
 
-After `run` returns, before `result`, Hanu exports every turn with `stop_reason != done`, including `EffectsUnknown`, without calling the model. `start.handoff_dir` defaults to the session's `handoff/` directory. `--handoff DIR` selects a directory and `--no-handoff` disables export. `result.handoff` holds `json` and `md` paths or `null` if no export was written. A write failure sets `handoff_error` and warns on stderr.
+After `run` returns, before `result`, Hanu exports every turn with `stop_reason != done`, including `EffectsUnknown`, without calling the model. `start.handoff_dir` defaults to the session's `handoff/` directory. `--handoff DIR` selects a directory and `--no-handoff` disables export. `result.handoff` holds `json` and `md` paths or `null` if no export was written. If initialization fails, `start.handoff_dir` is `null`. On a turn that needs an export, `result.handoff_error` and a warning on stderr explain any initialization or write failure.
 
 ```jsonl
 {"result":{"schema":2,"turn":1,"status":"done","stop_reason":"done","effects_unknown":false,"error":null,"limits_crossed":[],"input_tokens":3,"output_tokens":2,"cached_tokens":0,"cost_microusd":12,"cost_own":12,"cost_children":0,"cost_total":12,"duration_ms":15,"session_id":"turn-session","head":4,"limits":null,"handoff":null,"handoff_error":null}}
