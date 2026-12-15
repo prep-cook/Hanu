@@ -265,6 +265,7 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         .{ "slash.zig", @embedFile("slash.zig") },
         .{ "app.zig", @embedFile("app.zig") },
         .{ "progress.zig", @embedFile("progress.zig") },
+        .{ "context.zig", @embedFile("context.zig") },
     };
     // Unavoidable exceptions, by file and line content: none.
     const allowed = [_]struct { []const u8, []const u8 }{};

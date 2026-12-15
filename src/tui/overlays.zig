@@ -19,6 +19,8 @@ const Kind = enum { tree, context, logs, pager, command, help, transcript, progr
 const Archive = @import("pager.zig");
 const Find = @import("find.zig");
 const Progress = @import("progress.zig");
+const Ledger = @import("context.zig");
+const cells = @import("cells.zig");
 const Bookmark = struct { only: bool = false, query: Find.Query = .{}, top: usize = 0 };
 
 kind: Kind,
@@ -44,8 +46,11 @@ top: usize = 0,
 selected: usize = 0,
 page: usize = 1,
 progress: Progress = .{},
+/// /context: the ranked rows, the ledger and the row or ledger in view.
+ledger: ?Ledger = null,
 
 pub fn deinit(o: *O) void {
+    if (o.ledger) |*c| c.deinit();
     if (o.archive) |arc| arc.close(o.a);
     if (o.matches) |*list| list.deinit(o.a);
     for (o.entries.items) |e| o.a.free(e.label);
@@ -87,8 +92,7 @@ pub fn tree(a: A, r: *rt) !O {
 fn contextInfo(a: A, head: m.NodeId, b: m.Budget, blobs: usize, shell: m.ShellSnapshot) ![]const u8 {
     const f = b.file;
     const u = b.usage;
-    const pct = f.bytes * 100 / f.limit;
-    const fill = if (pct == 0) "<1%" else try a.print("{d}%", .{pct});
+    const fill = try Ledger.percent(a, f.bytes, f.limit);
     const hit = if (b.cachePercent()) |rate| try a.print("{d}%", .{rate}) else "?";
     const provenance = if (f.users != b.lineage_users)
         "\n" ++ kit.glyph.warn ++ " User counts differ · immutable execution facts remain in session.jsonl"
@@ -120,24 +124,73 @@ fn contextInfo(a: A, head: m.NodeId, b: m.Budget, blobs: usize, shell: m.ShellSn
 }
 
 pub fn context(a: A, r: *rt, ui: *const View) !O {
-    var o: O = .{ .kind = .context, .a = a };
-    errdefer o.deinit();
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
     const tmp = ar.allocator();
     const snap = try r.session.snapshot(tmp); // committed head, NOT the live Bash edit draft
-    var refs = std.AutoHashMap([32]u8, void).init(tmp);
-    var lines = std.mem.tokenizeScalar(u8, snap.bytes, '\n');
-    while (lines.next()) |line| {
-        const row = try std.json.parseFromSliceLeaky(m.context.Row, tmp, line, .{});
-        for (row.refs()) |ref| try refs.put((try m.BlobHash.parse(ref)).digest, {});
-    }
-    o.info.mode = .prose;
-    try o.info.replace(a, try contextInfo(tmp, r.session.meta.head, snap.budget.configured(r.budget.capacity, r.budget.soft_budget), refs.count(), snap.shell));
     const wire = if (ui.seq == 0) ui.wire else try tmp.print("{s}#{d}", .{ ui.wire, ui.seq });
-    try o.info.append(a, try tmp.print(" · {s}", .{wire}));
-    try o.body.replace(a, snap.bytes);
+    return contextView(a, snap.bytes, .{
+        .budget = snap.budget.configured(r.budget.capacity, r.budget.soft_budget),
+        .head = r.session.meta.head,
+        .shell = snap.shell,
+        .wire = wire,
+    });
+}
+
+/// The /context view of a committed file and its ledger: the rows ranked
+/// by size, parsed once; `Enter` puts one row in the text view, and `i` the
+/// raw file under the full ledger, as /context showed it before the list.
+fn contextView(a: A, bytes: []const u8, facts: Ledger.Facts) !O {
+    var o: O = .{ .kind = .context, .a = a };
+    errdefer o.deinit();
+    o.ledger = try Ledger.init(a, bytes, facts);
+    const c = &o.ledger.?;
+    const arena = c.arena.allocator();
+    c.ledger = try arena.print("{s} · {s}", .{ try contextInfo(arena, facts.head, facts.budget, c.blobs, facts.shell), facts.wire });
     return o;
+}
+
+/// The ranked list is in view, not a row or the ledger.
+fn contextList(o: *const O) bool {
+    const c = o.ledger orelse return false;
+    return o.kind == .context and c.open == .list;
+}
+
+/// Put the selected row or the raw file in the text view, or go back to the list.
+fn contextOpen(o: *O, open: Ledger.Open) !void {
+    const c = &o.ledger.?;
+    o.selection = .{};
+    o.find = .{};
+    o.top = 0;
+    o.body.mode = .raw;
+    o.info.reset();
+    switch (open) {
+        .list => o.body.reset(),
+        .row => {
+            const r = c.chosen() orelse return;
+            if (r.kind != .bash) o.body.mode = .prose;
+            try o.body.replace(o.a, r.full);
+        },
+        .raw => {
+            o.info.mode = .prose;
+            try o.info.replace(o.a, c.ledger);
+            try o.body.replace(o.a, c.file);
+        },
+    }
+    c.open = open;
+}
+
+fn contextKey(o: *O, k: v.Key, pasted: bool) !Action {
+    if (pasted) return .none;
+    const c = &o.ledger.?;
+    switch (c.key(k)) {
+        .none => {},
+        .close => return .close,
+        .open => try o.contextOpen(.row),
+        .raw => try o.contextOpen(.raw),
+        .copy => if (o.view) |ui| try ui.copy(c.file),
+    }
+    return .none;
 }
 
 /// The Ctrl+O viewer. It scrolls and selects through the view's own
@@ -333,6 +386,7 @@ fn syncTop(o: *O) void {
 pub fn scroll(o: *O, by: i64) !void {
     if (o.kind == .transcript) return o.view.?.scroll(by);
     if (o.kind == .progress) return o.progress.scroll(by);
+    if (o.contextList()) return o.ledger.?.scroll(by);
     try o.refresh();
     o.find.moved();
     const pos = if (o.picker()) &o.selected else &o.top;
@@ -377,7 +431,7 @@ pub fn selectionRow(o: *const O, index: usize) ?Selection.Row {
 pub fn mouse(o: *O, m_event: @import("input.zig").Mouse) !bool {
     const ui = o.view orelse return false;
     if (o.kind == .transcript) return ui.mouse(m_event);
-    if (o.kind == .progress) return false;
+    if (o.kind == .progress or o.contextList()) return false;
     if (o.remap != null) {
         try o.refresh();
         o.syncTop();
@@ -402,6 +456,7 @@ pub const Action = union(enum) { none, close, logs, pager, rewind: m.NodeId };
 pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
     if (o.kind == .transcript) return o.viewerKey(k, pasted);
     if (o.kind == .progress) return o.progressKey(k, pasted);
+    if (o.contextList()) return o.contextKey(k, pasted);
     if (!o.picker() and !pasted and o.find.input == null and k.matches('y', .{})) {
         if (o.view) |ui| {
             if (o.selection.range) |span| try ui.copySelection(o, span) else try ui.copyDoc(&o.body, o.body.text.items);
@@ -450,6 +505,10 @@ pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
         }
     }
     if (k.codepoint == v.Key.escape and o.back != null) return .logs;
+    if (k.codepoint == v.Key.escape and o.ledger != null) {
+        try o.contextOpen(.list);
+        return .none;
+    }
     if (k.matches('q', .{}) or k.codepoint == v.Key.escape) return .close;
     if (o.backToLogs() and (k.matches('b', .{}) or k.matches(v.Key.backspace, .{}))) return .logs;
     switch (k.codepoint) {
@@ -507,6 +566,7 @@ fn viewerKey(o: *O, k: v.Key, pasted: bool) !Action {
 pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     if (o.kind == .transcript) return o.view.?.viewer(frame, win);
     if (o.kind == .progress) return o.progress.render(frame, win, o.view.?);
+    if (o.contextList()) return o.ledger.?.render(frame, win, pal, if (o.view) |ui| ui.feedback.items else "");
     const links = if (o.view) |ui| ui.links() else null;
     defer theme.wrapLinks(win);
     pal.canvas(win);
@@ -519,7 +579,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     if (o.picker()) o.selected = @min(o.selected, o.last());
     const title: []const u8 = switch (o.kind) {
         .tree => "Rewind · committed boundary tree",
-        .context => "Context · working/context.jsonl (read only)",
+        .context => if (o.ledger != null and o.ledger.?.open == .row) "Context" else "Context · working/context.jsonl (read only)",
         .logs => "Bash calls · logs",
         .pager => if (o.background) "Background log pager" else "Bash log pager",
         .command => "Bash command",
@@ -528,7 +588,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     };
     const badge = switch (o.kind) {
         .tree, .logs => try frame.print("{d}/{d}", .{ @min(o.selected + 1, o.entryCount()), o.entryCount() }),
-        .context => "snapshot",
+        .context => if (o.ledger != null and o.ledger.?.open == .row) try o.ledger.?.rowFacts(frame) else "snapshot",
         .help, .command, .transcript, .progress => "",
         .pager => if (o.archive == null) "inline" else "archive",
     };
@@ -617,7 +677,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         if (o.backToLogs()) try list.append(frame, "b calls");
         if (o.kind == .pager and !o.background) try list.append(frame, "c command");
         try list.appendSlice(frame, &.{ "y copy", "/ find", "n/N next/prev" });
-        try list.appendSlice(frame, if (o.back != null) @as([]const []const u8, &.{ "Esc back", "q closes" }) else &.{ "PgUp/PgDn", "Home/End", "wheel", "Esc/q closes" });
+        try list.appendSlice(frame, if (o.back != null or o.ledger != null) @as([]const []const u8, &.{ "Esc back", "q closes" }) else &.{ "PgUp/PgDn", "Home/End", "wheel", "Esc/q closes" });
         break :blk list.items;
     };
     _ = kit.hints(pal, win, footer, 1, keys, .default);
@@ -1019,8 +1079,8 @@ test "context ledger separates last and cumulative usage, unknowns and lineage d
     const a = ar.allocator();
     const shell: m.ShellSnapshot = .{ .cwd = "/repo", .env_delta = &.{.{ .key = "A", .value = "B" }} };
     const empty = try contextInfo(a, .root, .{}, 0, shell);
-    for ([_][]const u8{ "head #0", "last in ?/? · ? · cached ? · out ?", "Σ in 0 · cached 0 (?) · out 0 · cost ? · turn 0" }) |field| try t.expect(std.mem.find(u8, empty, field) != null);
-    for ([_][]const u8{ "0%", "$0", "(cfg)", "counts differ" }) |bad| try t.expect(std.mem.find(u8, empty, bad) == null);
+    for ([_][]const u8{ "head #0", "file 0 bytes / 8 MiB (0%)", "last in ?/? · ? · cached ? · out ?", "Σ in 0 · cached 0 (?) · out 0 · cost ? · turn 0" }) |field| try t.expect(std.mem.find(u8, empty, field) != null);
+    for ([_][]const u8{ "<1%", "cached 0 (0%)", "$0", "(cfg)", "counts differ" }) |bad| try t.expect(std.mem.find(u8, empty, bad) == null);
     var b: m.Budget = .{
         .usage = .{ .input = 30, .cached = 15, .output = 9, .turn = 3 },
         .last_in = 12,
@@ -1402,4 +1462,313 @@ test "viewer drag copies the rendered graphemes and y copies the selection again
     try t.expectEqual(ui.palette().selection_bg, win.readCell(4, 2).?.style.bg);
     try t.expectEqual(Action.none, try o.key(.{ .codepoint = 'y' }, false));
     try t.expectEqualStrings(want, ui.pending.items);
+}
+
+/// A realistic committed file: an edited note on top, two turns, one long
+/// Bash output with an escape sequence and tabs, and a second note of the
+/// first one's size.
+fn contextFixture(a: A) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "{\"kind\":\"note\",\"text\":\"Tax rules live in tax.zig\"}\n");
+    try out.appendSlice(a, "{\"kind\":\"user\",\"text\":\"survey the billing module\"}\n");
+    try out.appendSlice(a, "{\"kind\":\"assistant\",\"tool_calls\":[{\"call_id\":\"c1\",\"name\":\"bash\",\"args\":{\"command\":\"ls src/billing\",\"timeout_s\":120}}]}\n");
+    try out.appendSlice(a, "{\"kind\":\"tool_output\",\"call_id\":\"c1\",\"output\":\"\\u001b[31msrc/billing/invoice_1.zig\\tok\\u0007");
+    for (2..200) |i| try out.print(a, "\\nsrc/billing/invoice_{d}.zig\\tok", .{i});
+    try out.appendSlice(a, "\"}\n");
+    try out.appendSlice(a, "{\"kind\":\"assistant\",\"text\":\"The module has 199 invoice files.\"}\n");
+    try out.appendSlice(a, "{\"kind\":\"user\",\"text\":\"run the tests\\n\\n   please\"}\n");
+    try out.appendSlice(a, "{\"kind\":\"assistant\",\"tool_calls\":[{\"call_id\":\"c2\",\"name\":\"bash\",\"args\":{\"command\":\"zig build test\",\"timeout_s\":120}}]}\n");
+    try out.appendSlice(a, "{\"kind\":\"tool_output\",\"call_id\":\"c2\",\"output\":\"All 5 passed\"}\n");
+    try out.appendSlice(a, "{\"kind\":\"assistant\",\"text\":\"All pass.\"}\n");
+    try out.appendSlice(a, "{\"kind\":\"note\",\"text\":\"Pay rules live in pay.zig\"}\n");
+    return out.items;
+}
+
+fn contextFacts(bytes: []const u8) Ledger.Facts {
+    return .{
+        .budget = .{
+            .usage = .{ .input = 300_000, .cached = 150_000, .output = 9_000, .turn = 2, .cost_microusd = 1_420_000 },
+            .last_in = 150_000,
+            .last_cached = 70_000,
+            .last_out = 4_000,
+            .capacity = 922_000,
+            .soft_budget = 100_000,
+            .file = .{ .bytes = bytes.len, .users = 2, .rows = 10, .notes = 2 },
+            .lineage_users = 2,
+            .context_edits = 1,
+        },
+        .head = @fromBackingInt(8),
+        .shell = .{ .cwd = "/repo", .env_delta = &.{.{ .key = "A", .value = "B" }} },
+        .wire = "ws#3",
+    };
+}
+
+/// The file order of the fixture's rows, largest first, ties in file order.
+fn contextRanking(a: A, bytes: []const u8) ![]const usize {
+    var sizes: std.ArrayList(usize) = .empty;
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, bytes, "\n"), '\n');
+    while (it.next()) |line| try sizes.append(a, line.len + 1);
+    const order = try a.alloc(usize, sizes.items.len);
+    for (order, 0..) |*o, i| o.* = i;
+    std.sort.insertion(usize, order, sizes.items, struct {
+        fn f(s: []const usize, l: usize, r: usize) bool {
+            return s[l] > s[r];
+        }
+    }.f);
+    return order;
+}
+
+test "context ranks rows largest first: rank, kind, turn, preview, bar, size and share in aligned columns" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
+    const bytes = try contextFixture(a);
+    var o = try contextView(a, bytes, contextFacts(bytes));
+    defer o.deinit();
+    o.view = &ui;
+    const w = try testScreen(a, 100, 16);
+    const pal = ui.palette();
+    try o.render(a, w, pal);
+    const rows: [16][]const u8 = blk: {
+        var r: [16][]const u8 = undefined;
+        for (&r, 0..) |*row, y| row.* = try screenRow(a, w, @intCast(y));
+        break :blk r;
+    };
+    // Header: the title, and the facts flush right.
+    try t.expect(std.mem.startsWith(u8, rows[0], " Context "));
+    try t.expect(std.mem.find(u8, rows[0], "ctx ~16% · 150k/922k · file ") != null);
+    try t.expect(std.mem.endsWith(u8, rows[0], " · soft 150%"));
+    try t.expectEqual(100, theme.width(rows[0]));
+    try t.expectEqualStrings(kit.glyph.rule, w.readCell(0, 1).?.char.grapheme);
+    // The rows by size, the largest first and selected; the equal notes keep file order.
+    const order = try contextRanking(a, bytes);
+    try t.expectEqual(3, order[0]);
+    const kinds = [_][]const u8{ "note", "user", "call", "bash", "answer", "user", "call", "bash", "answer", "note" };
+    for (order, 0..) |index, rank| {
+        const row = rows[2 + rank];
+        const want = try a.print("{d:>2}  {s}", .{ rank + 1, kinds[index] });
+        try t.expect(std.mem.startsWith(u8, row[if (rank == 0) kit.glyph.select.len + 1 else 2..], want));
+    }
+    // Ties keep file order: the two calls of 119 bytes, the note, user and note of 51.
+    try t.expectEqualSlices(usize, &.{ 3, 2, 6, 4, 7, 5, 0, 1, 9, 8 }, order);
+    try t.expect(std.mem.find(u8, rows[2], "t1  src/billing/invoice_1.zig ok src/billing/invoice_2.zig") != null);
+    try t.expect(std.mem.endsWith(u8, rows[2], "%"));
+    // Columns: kind, turn and preview start, sizes end and shares end in the same columns.
+    const kind = column(rows[3], kinds[order[1]]);
+    for (3..12) |y| try t.expectEqual(kind, column(rows[y], kinds[order[y - 2]]));
+    try t.expectEqual(column(rows[2], "t1"), column(rows[4], "t2"));
+    try t.expectEqual(column(rows[2], "src/"), column(rows[4], "$ zig build test"));
+    for (2..12) |y| try t.expectEqual(100, theme.width(rows[y]));
+    try t.expectEqualStrings(kit.glyph.bar, w.readCell(78, 2).?.char.grapheme);
+    try t.expectEqual(pal.focus, w.readCell(78, 2).?.style.fg);
+    try t.expectEqual(pal.selection_bg, w.readCell(99, 2).?.style.bg);
+    // The long output stands out; a small row does not.
+    try t.expectEqual(pal.warning, w.readCell(@intCast(kind), 2).?.style.fg);
+    try t.expectEqual(pal.text, w.readCell(@intCast(kind), 3).?.style.fg);
+    // Every other number on one dim line; key hints below, esc flush right.
+    try t.expect(std.mem.startsWith(u8, rows[14], " turn 2 · $1.42 · Σ in 300k cached 150k out 9k · last cached 70k out 4k · edited 1x · 0 blobs"));
+    try t.expectEqual(pal.muted, w.readCell(2, 14).?.style.fg);
+    try t.expect(std.mem.startsWith(u8, rows[15], " enter open · r file order · i raw · y copy") and std.mem.endsWith(u8, rows[15], " esc"));
+    // Wider, the line ends with the cwd and the environment delta; the rest is behind `i`.
+    const wide = try testScreen(a, 140, 16);
+    try o.render(a, wide, pal);
+    try t.expect(std.mem.endsWith(u8, try screenRow(a, wide, 14), " · cwd /repo · env 1"));
+}
+
+fn column(row: []const u8, needle: []const u8) usize {
+    return theme.width(row[0..std.mem.find(u8, row, needle).?]);
+}
+
+test "context previews drop control bytes and fold blank runs, cut to the width with an ellipsis" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
+    const bytes = try contextFixture(a);
+    var o = try contextView(a, bytes, contextFacts(bytes));
+    defer o.deinit();
+    o.view = &ui;
+    const w = try testScreen(a, 72, 14);
+    try o.render(a, w, ui.palette());
+    var saw_user = false;
+    for (0..14) |y| {
+        const row = try screenRow(a, w, @intCast(y));
+        try t.expect(std.mem.findAny(u8, row, "\x1b\x07\t\r") == null);
+        try t.expect(theme.width(row) <= 72);
+        if (std.mem.find(u8, row, "run the tests please") != null) saw_user = true;
+    }
+    try t.expect(saw_user);
+    const top = try screenRow(a, w, 2);
+    try t.expect(std.mem.find(u8, top, "src/billing/invoice_1.zig ok src/" ++ kit.glyph.ellipsis) != null or
+        std.mem.find(u8, top, kit.glyph.ellipsis) != null);
+}
+
+test "context keys: arrows select, r keeps the row in file order, enter opens it in full, esc goes back then closes, y and i" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
+    const bytes = try contextFixture(a);
+    var o = try contextView(a, bytes, contextFacts(bytes));
+    defer o.deinit();
+    o.view = &ui;
+    const w = try testScreen(a, 100, 16);
+    const pal = ui.palette();
+    const order = try contextRanking(a, bytes);
+    try o.render(a, w, pal);
+    try t.expectEqual(Action.none, try o.key(.{ .codepoint = v.Key.down }, false));
+    try t.expectEqual(Action.none, try o.key(.{ .codepoint = v.Key.down }, false));
+    try o.render(a, w, pal);
+    try t.expectEqualStrings(kit.glyph.select, w.readCell(0, 4).?.char.grapheme);
+    // `r`: file order, the same row still selected, now at its file position.
+    const index = order[2];
+    try t.expectEqual(Action.none, try o.key(.{ .codepoint = 'r' }, false));
+    try o.render(a, w, pal);
+    try t.expectEqualStrings(kit.glyph.select, w.readCell(0, @intCast(2 + index)).?.char.grapheme);
+    try t.expect(std.mem.find(u8, try screenRow(a, w, 2), "note") != null);
+    try t.expect(std.mem.find(u8, try screenRow(a, w, 5), "bash") != null);
+    try t.expect(std.mem.find(u8, try screenRow(a, w, 15), "r by size") != null);
+    try t.expectEqual(Action.none, try o.key(.{ .codepoint = 'r' }, false));
+    // Enter: the largest row in full, through the text view.
+    _ = try o.key(.{ .codepoint = v.Key.home }, false);
+    try t.expectEqual(Action.none, try o.key(.{ .codepoint = v.Key.enter }, false));
+    try o.render(a, w, pal);
+    const head = try screenRow(a, w, 0);
+    try t.expect(std.mem.startsWith(u8, head, " Context"));
+    try t.expect(std.mem.find(u8, head, "bash · t1 · #4 · ") != null);
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 2), "src/billing/invoice_1.zig    ok"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 3), "src/billing/invoice_2.zig    ok"));
+    try t.expect(std.mem.find(u8, try screenRow(a, w, 15), "Esc back") != null);
+    // Esc goes back to the list, the selection kept; Esc again closes.
+    try t.expectEqual(Action.none, try o.key(.{ .codepoint = v.Key.escape }, false));
+    try o.render(a, w, pal);
+    try t.expectEqualStrings(kit.glyph.select, w.readCell(0, 2).?.char.grapheme);
+    try t.expect(std.mem.find(u8, try screenRow(a, w, 2), "bash") != null);
+    // `y` copies the whole committed file, as before.
+    try t.expectEqual(Action.none, try o.key(.{ .codepoint = 'y' }, false));
+    try t.expect(ui.pending.items.len != 0);
+    try t.expect(std.mem.find(u8, ui.feedback.items, "copied") != null);
+    ui.clearFeedback();
+    // `i`: the view /context opened before the list, the full ledger over
+    // the raw file, with find, scroll and copy; Esc back.
+    try t.expectEqual(Action.none, try o.key(.{ .codepoint = 'i' }, false));
+    try o.render(a, w, pal);
+    const raw = try screenText(a, w);
+    try t.expect(std.mem.startsWith(u8, raw, " Context · working/context.jsonl (read only)"));
+    try t.expect(std.mem.find(u8, raw, " snapshot\n") != null);
+    try t.expect(std.mem.find(u8, raw, "head #8 · 10 rows · 2 notes · 0 opaque blobs · 1 context edits") != null);
+    try t.expect(std.mem.find(u8, raw, "{\"kind\":\"note\",\"text\":\"Tax rules live in tax.zig\"}") != null);
+    try t.expectEqualStrings(bytes, o.body.text.items);
+    _ = try o.key(.{ .codepoint = '/' }, false);
+    _ = try o.key(.{ .codepoint = 'x', .text = "invoice_150.zig" }, true);
+    _ = try o.key(.{ .codepoint = v.Key.enter }, false);
+    try o.render(a, w, pal);
+    try t.expectEqual(std.mem.find(u8, bytes, "invoice_150.zig").?, o.find.hit.?);
+    try t.expect(std.mem.find(u8, try screenText(a, w), "invoice_150.zig") != null);
+    try t.expect(o.top > 0);
+    _ = try o.key(.{ .codepoint = 'y' }, false);
+    try t.expect(std.mem.endsWith(u8, ui.pending.items, try @import("term_proto").clipboard(a, bytes)));
+    ui.clearFeedback();
+    try t.expectEqual(Action.none, try o.key(.{ .codepoint = v.Key.escape }, false));
+    try t.expect(o.contextList());
+    try t.expectEqual(Action.close, try o.key(.{ .codepoint = v.Key.escape }, false));
+}
+
+test "context header and ledger read the file fill alike, an empty file included; blobs counted once" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const blob = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const small = "{\"kind\":\"user\",\"text\":\"hi\"}\n{\"kind\":\"assistant\",\"opaque_refs\":[\"" ++ blob ++ "\",\"" ++ blob ++ "\"]}\n";
+    for ([_]struct { []const u8, []const u8 }{ .{ "", "0%" }, .{ small, "<1%" } }) |case| {
+        const bytes, const fill = case;
+        var facts = contextFacts(bytes);
+        facts.budget.file.rows = 0;
+        var o = try contextView(a, bytes, facts);
+        defer o.deinit();
+        const c = &o.ledger.?;
+        try t.expectEqualStrings(try a.print("file {s} ({s})", .{ try cells.bytes(a, bytes.len), fill }), c.facts[1]);
+        try t.expect(std.mem.find(u8, c.ledger, try a.print("file {d} bytes / 8 MiB ({s})", .{ bytes.len, fill })) != null);
+        const blobs = try a.print("{d} opaque blobs", .{@intFromBool(bytes.len != 0)});
+        try t.expect(std.mem.find(u8, c.ledger, blobs) != null);
+    }
+}
+
+test "context fits tiny terminals: 1-6 rows, 1-40 columns, the selected row in view" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
+    const bytes = try contextFixture(a);
+    var o = try contextView(a, bytes, contextFacts(bytes));
+    defer o.deinit();
+    o.view = &ui;
+    for ([_]u16{ 1, 2, 3, 4, 5, 6 }) |rows| for ([_]u16{ 1, 8, 20, 24, 30, 36, 40 }) |cols| {
+        const w = try testScreen(a, cols, rows);
+        for ([_]u21{ v.Key.end, v.Key.up, v.Key.home }) |k| {
+            _ = try o.key(.{ .codepoint = k }, false);
+            try o.render(a, w, ui.palette());
+            if (rows < 3 or cols < 20) continue;
+            // The header on top, the footer at the bottom, the selection between.
+            try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 0), " Context"));
+            const marked = for (0..rows) |y| {
+                if (std.mem.eql(u8, w.readCell(0, @intCast(y)).?.char.grapheme, kit.glyph.select)) break y;
+            } else return error.TestUnexpectedResult;
+            try t.expect(marked >= 1 and marked < rows - 1);
+            const row = try screenRow(a, w, @intCast(marked));
+            try t.expect(std.mem.find(u8, row, " B") != null or std.mem.find(u8, row, "KiB") != null);
+        }
+    };
+    // Columns never overlap: every word on a row is a whole column of that
+    // row, in column order, and the size outlasts the kind.
+    _ = try o.key(.{ .codepoint = v.Key.home }, false);
+    for (8..21) |cols| {
+        const w = try testScreen(a, @intCast(cols), 16);
+        try o.render(a, w, ui.palette());
+        const c = &o.ledger.?;
+        for (2..14) |y| {
+            const pos = c.top + y - 2;
+            if (pos >= c.rows.len) break;
+            const r = c.rows[c.ranked_order[pos]];
+            var want: std.ArrayList([]const u8) = .empty;
+            try want.append(a, try a.print("{d}", .{pos + 1}));
+            try want.append(a, @tagName(r.kind));
+            if (r.turn != 0) try want.append(a, try a.print("t{d}", .{r.turn}));
+            var size = std.mem.splitScalar(u8, try cells.bytes(a, r.bytes), ' ');
+            while (size.next()) |part| try want.append(a, part);
+            const size_at = want.items.len - 2;
+            try want.append(a, try a.print("{d}%", .{r.bytes * 100 / c.file.len}));
+            var next: usize = 0;
+            var kind = false;
+            var sized = false;
+            var words = std.mem.tokenizeScalar(u8, try screenRow(a, w, @intCast(y)), ' ');
+            while (words.next()) |word| {
+                if (std.mem.eql(u8, word, kit.glyph.select)) continue;
+                if (std.mem.count(u8, word, kit.glyph.bar) * kit.glyph.bar.len == word.len) continue;
+                const at = for (want.items[next..], next..) |item, i| {
+                    if (std.mem.eql(u8, item, word) or (std.mem.eql(u8, word, "<1%") and i == want.items.len - 1)) break i;
+                } else {
+                    std.debug.print("{d} columns, row {d}: {s} out of place in \"{s}\"\n", .{ cols, y, word, try screenRow(a, w, @intCast(y)) });
+                    return error.TestUnexpectedResult;
+                };
+                if (at == 1) kind = true;
+                if (at == size_at) sized = true;
+                next = at + 1;
+            }
+            try t.expect(sized or !kind);
+        }
+    }
+    // Enter and Esc in a 3-row window.
+    const w = try testScreen(a, 24, 3);
+    _ = try o.key(.{ .codepoint = v.Key.enter }, false);
+    try o.render(a, w, ui.palette());
+    try t.expectEqual(Action.none, try o.key(.{ .codepoint = v.Key.escape }, false));
+    try o.render(a, w, ui.palette());
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 0), " Context"));
 }
