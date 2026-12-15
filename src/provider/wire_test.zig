@@ -259,7 +259,12 @@ fn stalledExchange(wire: c.Wire, stall: Stall) !void {
             try w.flush();
         }
     }
-    try t.expectError(error.EndOfStream, reader.interface.takeByte());
+    // EOF, or a reset when the peer's stack answers a keepalive written after
+    // its close (macOS does): both mean the client tore the connection down.
+    if (reader.interface.takeByte()) |_| return error.TestUnexpectedByte else |err| switch (err) {
+        error.EndOfStream => {},
+        error.ReadFailed => try t.expectEqual(error.ConnectionResetByPeer, reader.err.?),
+    }
     const elapsed = start.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
     const failure = (try job.await(io)).failed;
     const decision = s.afterFailure(&budget, failure.why, false);
