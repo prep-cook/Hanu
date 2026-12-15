@@ -64,6 +64,57 @@ fn program(a: A, io: Io, base: *const Map, name: []const u8) ![]const u8 {
     return error.NoExecutable;
 }
 
+fn git(a: A, io: Io, base: *const Map, argv: []const []const u8) ![]const u8 {
+    const result = try std.process.run(a, io, .{
+        .argv = argv,
+        .environ_map = base,
+        .stdout_limit = .limited(65536),
+        .stderr_limit = .limited(65536),
+        .timeout = .{ .deadline = .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(2) }) },
+    });
+    a.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) return error.GitProbeFailed;
+    if (result.stdout.len > 65536 or !std.unicode.utf8ValidateSlice(result.stdout)) return error.InvalidGitOutput;
+    return result.stdout;
+}
+
+pub const GitState = struct {
+    head: ?[]const u8,
+    dirty: std.StringArrayHashMapUnmanaged(m.ChangedFiles.Path) = .empty,
+};
+
+pub fn gitState(a: A, io: Io, base: *const Map, cwd: []const u8, start: ?GitState) !GitState {
+    const exe = try program(a, io, base, "git");
+    const prefix = [_][]const u8{ exe, "--no-optional-locks", "-C", cwd, "-c", "core.fsmonitor=false" };
+    const status = try git(a, io, base, &(prefix ++ .{ "status", "--porcelain=v1", "-z", "--untracked-files=all" }));
+    const rev = git(a, io, base, &(prefix ++ .{ "rev-parse", "--verify", "-q", "HEAD" })) catch |err| switch (err) {
+        error.GitProbeFailed => "", // unborn branch
+        else => return err,
+    };
+    var state: GitState = .{ .head = if (rev.len == 0) null else std.mem.trimEnd(u8, rev, "\n") };
+    var rows = std.mem.tokenizeScalar(u8, status, 0);
+    while (rows.next()) |row| {
+        if (row.len < 4 or row[2] != ' ') return error.InvalidGitOutput;
+        const path = row[3..];
+        const code = std.mem.trim(u8, row[0..2], " ");
+        try state.dirty.put(a, path, .{ .path = path, .status = code, .preexisting = if (start) |s| s.dirty.contains(path) else false });
+        if (std.mem.findAny(u8, code, "RC") != null) _ = rows.next();
+    }
+    if (start) |s| if (state.head) |end| {
+        if (s.head == null or !std.mem.eql(u8, s.head.?, end)) {
+            const paths = if (s.head) |old|
+                try git(a, io, base, &(prefix ++ .{ "diff", "--name-only", "-z", try a.print("{s}..{s}", .{ old, end }), "--" }))
+            else
+                try git(a, io, base, &(prefix ++ .{ "ls-tree", "-r", "--name-only", "-z", end }));
+            var names = std.mem.tokenizeScalar(u8, paths, 0);
+            while (names.next()) |path| {
+                if (!state.dirty.contains(path)) try state.dirty.put(a, path, .{ .path = path, .status = "committed", .preexisting = s.dirty.contains(path) });
+            }
+        }
+    };
+    return state;
+}
+
 fn captureFile(io: Io, dir: Io.Dir) !Io.File {
     var nonce: [16]u8 = undefined;
     try io.randomSecure(&nonce);

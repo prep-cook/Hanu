@@ -502,6 +502,138 @@ pub fn exportOf(a: A, id: []const u8, sv: *const Salvage) !Export {
     };
 }
 
+const Usage = struct { own: m.Spend, children_cost_microusd: ?u64, elapsed_ms: u64 };
+
+pub const RunFacts = struct {
+    launch_path: []const u8,
+    start_head: u64,
+    stop_reason: m.StopReason,
+    status: []const u8,
+    effects_unknown: bool,
+    limits_crossed: []const m.LimitKind,
+    usage: Usage,
+    changed_files: ?m.ChangedFiles = null,
+    changed_files_error: ?[]const u8 = null,
+    note: ?[]const u8 = null,
+};
+
+pub const Handoff = struct {
+    schema: u8 = 1,
+    session_id: []const u8,
+    launch_path: []const u8,
+    @"resume": []const u8,
+    head: ?u64,
+    start_head: u64,
+    branch: ?[]const u8,
+    status: []const u8,
+    stop_reason: m.StopReason,
+    effects_unknown: bool,
+    limits_crossed: []const m.LimitKind,
+    usage: Usage,
+    commands: []const Command,
+    commands_omitted: usize,
+    changed_files: ?m.ChangedFiles,
+    changed_files_error: ?[]const u8,
+    last_answer: ?[]const u8,
+    note: ?[]const u8,
+    complete: bool,
+    incomplete: []const Bad,
+    meta_error: ?[]const u8,
+};
+
+pub fn handoffOf(a: A, id: []const u8, sv: *const Salvage, run: RunFacts) !Handoff {
+    const e = try exportOf(a, id, sv);
+    const omitted = e.commands.len -| 200;
+    const cwd = try mem.replaceOwned(u8, a, run.launch_path, "'", "'\\''");
+    return .{
+        .session_id = id,
+        .launch_path = run.launch_path,
+        .@"resume" = try a.print("hanu -C '{s}' --resume {s}", .{ cwd, id }),
+        .head = e.head,
+        .start_head = run.start_head,
+        .branch = e.branch,
+        .status = run.status,
+        .stop_reason = run.stop_reason,
+        .effects_unknown = run.effects_unknown,
+        .limits_crossed = run.limits_crossed,
+        .usage = run.usage,
+        .commands = e.commands[omitted..],
+        .commands_omitted = omitted,
+        .changed_files = run.changed_files,
+        .changed_files_error = run.changed_files_error,
+        .last_answer = e.last_answer,
+        .note = run.note,
+        .complete = e.complete,
+        .incomplete = e.incomplete,
+        .meta_error = e.meta_error,
+    };
+}
+
+pub fn render(w: *Io.Writer, e: anytype, markdown: bool) !void {
+    if (!markdown) {
+        try std.json.Stringify.value(e, .{ .whitespace = .indent_2 }, w);
+        return w.writeByte('\n');
+    }
+    const handoff = @TypeOf(e) == Handoff;
+    try w.print("# Session {s}\n\n", .{e.session_id});
+    try w.print("- Status: {s}\n- Complete: {s}\n", .{ if (handoff) e.status else e.status orelse "unknown", if (e.complete) "yes" else "no" });
+    if (e.meta_error) |err| try w.print("- Meta: unreadable ({s})\n", .{err});
+    if (handoff) {
+        try w.print("- Stop reason: {t}\n- Effects unknown: {}\n- Launch path: {s}\n- Resume: `{s}`\n- Start head: {d}\n", .{ e.stop_reason, e.effects_unknown, e.launch_path, e.@"resume", e.start_head });
+        for (e.limits_crossed) |kind| try w.print("- Limit crossed: {t}\n", .{kind});
+    } else try w.print("- Launch path: {s}\n- Role: {s}\n- Model: {s}\n", .{ e.launch_path orelse "unknown", if (e.role) |r| @tagName(r) else "unknown", e.model orelse "unknown" });
+    if (e.branch) |b| try w.print("- Branch: {s}, head {?d}\n", .{ b, e.head });
+    if (handoff) {
+        const u = e.usage.own;
+        var buf: [24]u8 = undefined;
+        try w.print("- Usage: {d} turns; tokens in {d}, cached {d}, out {d}; cost {s}{s}; elapsed {d} ms\n", .{ u.turns, u.input, u.cached, u.output, if (u.estimated) "~" else "", m.feedback.dollars(&buf, u.cost_microusd), e.usage.elapsed_ms });
+        try w.print("- Children: {s}\n", .{m.feedback.dollars(&buf, e.usage.children_cost_microusd)});
+        if (e.note) |note| try w.print("\n## Agent note\n\n{s}\n", .{note});
+        try w.writeAll("\n## Changed files\n\n");
+        if (e.changed_files) |files| {
+            try w.print("HEAD: {s} to {s}\n", .{ files.git_head_start orelse "unborn", files.git_head_end orelse "unborn" });
+            for (files.paths) |p| try w.print("- {s} `{s}`{s}\n", .{ p.status, p.path, if (p.preexisting) " (preexisting)" else "" });
+            if (files.truncated) try w.writeAll("List truncated.\n");
+        } else try w.print("Unavailable: {s}\n", .{e.changed_files_error orelse "unknown"});
+    } else if (e.usage) |u| try w.print("- Usage: {d} turns; tokens in {d}, cached {d}, out {d}\n", .{ u.turn, u.input, u.cached, u.output });
+    try w.writeAll("\n## Commands\n\n");
+    if (handoff and e.commands_omitted > 0) try w.print("{d} earlier commands omitted.\n\n", .{e.commands_omitted});
+    if (e.commands.len == 0) try w.writeAll("None.\n") else {
+        try w.writeAll("| Line | Node | Result | Command |\n|---|---|---|---|\n");
+        for (e.commands) |cmd| {
+            if (cmd.incomplete) {
+                try w.print("| {d} | - | incomplete | (this batch failed verification) |\n", .{cmd.line});
+                continue;
+            }
+            try w.print("| {d} | {?d} | ", .{ cmd.line, cmd.node });
+            if (cmd.cancelled) try w.writeAll("cancelled") else if (cmd.timed_out) try w.writeAll("timeout") else if (cmd.exit_code) |code| try w.print("exit {d}", .{code}) else try w.writeAll("no exit code");
+            try w.writeAll(" | `");
+            for (cmd.command orelse "") |b| switch (b) {
+                '|' => try w.writeAll("\\|"),
+                '`' => try w.writeByte('\''),
+                '\n', '\r' => try w.writeByte(' '),
+                else => try w.writeByte(b),
+            };
+            try w.writeAll("` |\n");
+        }
+    }
+    try w.print("\n## Last answer\n\n{s}\n", .{e.last_answer orelse "None."});
+    if (e.incomplete.len != 0) {
+        try w.writeAll("\n## Incomplete lines\n\n");
+        for (e.incomplete) |bad| try w.print("- line {d}: {s}\n", .{ bad.line, bad.reason });
+    }
+}
+
+pub fn writeHandoff(a: A, io: Io, dir: Io.Dir, stem: []const u8, h: Handoff) !void {
+    var buffer: Io.Writer.Allocating = .init(a);
+    defer buffer.deinit();
+    inline for (.{ ".json", ".md" }, 0..) |ext, i| {
+        buffer.writer.end = 0;
+        try render(&buffer.writer, h, i == 1);
+        try fs.atomic(io, dir, try a.print("{s}" ++ ext, .{stem}), buffer.written());
+    }
+}
+
 const t = std.testing;
 
 fn testInit(cwd: []const u8) m.SessionInit {
@@ -667,6 +799,8 @@ test "a corrupt batch is marked incomplete, not skipped, and later batches still
     try t.expect(e.commands[1].incomplete and e.commands[1].line == 3 and e.commands[1].command == null);
     try t.expectEqualStrings("echo three", e.commands[2].command.?);
     try t.expectEqualStrings("third", e.last_answer.?);
+    const h = try handoffOf(a, "sid", &sv, .{ .launch_path = "/work", .start_head = 0, .stop_reason = .cancelled, .status = "cancelled", .effects_unknown = false, .limits_crossed = &.{}, .usage = .{ .own = .{}, .children_cost_microusd = null, .elapsed_ms = 1 } });
+    try t.expect(!h.complete and h.commands[1].incomplete and h.incomplete.len == 2);
     const row = try summarize(a, "sid", &sv, null);
     try t.expect(!row.complete and row.last_activity_ms.? == 30);
 }

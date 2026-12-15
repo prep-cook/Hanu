@@ -154,49 +154,11 @@ fn session(cx: Context, args: cli.Args, c: cli.Command) !u8 {
         .session_export => {
             const sv = try inv.read(a, cx.io, dir);
             const e = try inv.exportOf(a, id, &sv);
-            if ((args.format orelse .json) == .md) try markdown(cx.out, e) else {
-                try std.json.Stringify.value(e, .{ .whitespace = .indent_2 }, cx.out);
-                try cx.out.writeByte('\n');
-            }
+            try inv.render(cx.out, e, (args.format orelse .json) == .md);
         },
         else => unreachable,
     }
     return 0;
-}
-
-/// The export as Markdown: the same fields as the JSON, for people.
-fn markdown(w: *Writer, e: inv.Export) !void {
-    try w.print("# Session {s}\n\n", .{e.session_id});
-    try w.print("- Status: {s}\n- Complete: {s}\n", .{ e.status orelse "unknown", if (e.complete) "yes" else "no" });
-    if (e.meta_error) |err| try w.print("- Meta: unreadable ({s})\n", .{err});
-    try w.print("- Launch path: {s}\n- Role: {s}\n- Model: {s}\n", .{ e.launch_path orelse "unknown", if (e.role) |r| @tagName(r) else "unknown", e.model orelse "unknown" });
-    if (e.branch) |b| try w.print("- Branch: {s}, head {?d}\n", .{ b, e.head });
-    if (e.usage) |u| try w.print("- Usage: {d} turns; tokens in {d}, cached {d}, out {d}\n", .{ u.turn, u.input, u.cached, u.output });
-    try w.writeAll("\n## Commands\n\n");
-    if (e.commands.len == 0) try w.writeAll("None.\n") else {
-        try w.writeAll("| Line | Node | Result | Command |\n|---|---|---|---|\n");
-        for (e.commands) |cmd| {
-            if (cmd.incomplete) {
-                try w.print("| {d} | - | incomplete | (this batch failed verification) |\n", .{cmd.line});
-                continue;
-            }
-            try w.print("| {d} | {?d} | ", .{ cmd.line, cmd.node });
-            if (cmd.cancelled) try w.writeAll("cancelled") else if (cmd.timed_out) try w.writeAll("timeout") else if (cmd.exit_code) |code| try w.print("exit {d}", .{code}) else try w.writeAll("no exit code");
-            try w.writeAll(" | `");
-            for (cmd.command orelse "") |b| switch (b) {
-                '|' => try w.writeAll("\\|"),
-                '`' => try w.writeByte('\''),
-                '\n', '\r' => try w.writeByte(' '),
-                else => try w.writeByte(b),
-            };
-            try w.writeAll("` |\n");
-        }
-    }
-    try w.print("\n## Last answer\n\n{s}\n", .{e.last_answer orelse "None."});
-    if (e.incomplete.len != 0) {
-        try w.writeAll("\n## Incomplete lines\n\n");
-        for (e.incomplete) |bad| try w.print("- line {d}: {s}\n", .{ bad.line, bad.reason });
-    }
 }
 
 fn modelCells(a: A, row: config.models.Row) ![]const Cell {

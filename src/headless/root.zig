@@ -15,6 +15,8 @@ const Status = std.meta.Tag(m.ProgramStatus);
 pub const Launch = struct {
     version: []const u8,
     heartbeat_ms: ?u64 = null,
+    handoff: bool = true,
+    handoff_dir: ?[]const u8 = null,
     resumed: bool = false,
     prompt: ?[]const u8 = null,
     json: bool = false,
@@ -49,6 +51,12 @@ const Outcome = struct {
     status: []const u8,
     reason: m.StopReason,
     failure: ?anyerror = null,
+    handoff: ?rt.HandoffPaths = null,
+    handoff_error: ?[]const u8 = null,
+
+    fn unknown(o: Outcome) bool {
+        return if (o.failure) |err| err == error.EffectsUnknown else false;
+    }
 
     fn limited(result: anyerror!void, terminal: ?Status, hit: ?m.LimitKind, hard: bool, deadline: bool) Outcome {
         var out = of(result, terminal);
@@ -258,25 +266,18 @@ const View = struct {
         }
     }
 
-    fn writeResult(v: *View, outcome: Outcome, duration_ms: u64, turn: u64, r: *const rt) !void {
+    fn writeResult(v: *View, outcome: Outcome, duration_ms: u64, turn: u64, r: *const rt, crossed: []const m.LimitKind) !void {
         v.stream_lock.lockUncancelable(v.io);
         defer v.stream_lock.unlock(v.io);
-        var kinds: [3]m.LimitKind = undefined;
-        var n: usize = 0;
-        for (std.enums.values(m.LimitKind)) |kind| {
-            if (!r.limit_state.get(kind).crossed) continue;
-            kinds[n] = kind;
-            n += 1;
-        }
         const cost = r.costs();
         try v.out.print("{f}\n", .{std.json.fmt(.{ .result = .{
             .schema = schema,
             .turn = turn,
             .status = outcome.status,
             .stop_reason = outcome.reason,
-            .effects_unknown = if (outcome.failure) |err| err == error.EffectsUnknown else false,
+            .effects_unknown = outcome.unknown(),
             .@"error" = if (outcome.failure) |err| @errorName(err) else null,
-            .limits_crossed = kinds[0..n],
+            .limits_crossed = crossed,
             .cost_own = cost.own,
             .cost_children = cost.children,
             .cost_total = cost.total,
@@ -288,8 +289,8 @@ const View = struct {
             .session_id = r.opts.session_id,
             .head = @backingInt(r.session.meta.head),
             .limits = v.limits,
-            .handoff = null,
-            .handoff_error = null,
+            .handoff = outcome.handoff,
+            .handoff_error = outcome.handoff_error,
         } }, .{})});
         try v.out.flush();
     }
@@ -335,6 +336,8 @@ const Controller = struct {
     turn_id: u64 = 0,
     expired: bool = false,
     deadline_hit: ?u64 = null,
+    handoff: ?*const rt.HandoffRun = null,
+    handoff_error: ?[]const u8 = null,
 
     fn beat(c: *Controller, fd: posix.fd_t, id: u64, ms: u64, now: i64, started: i64) bool {
         const v = c.v;
@@ -498,10 +501,28 @@ const Controller = struct {
                 try r.observeLimits(false);
                 c.turn_id += 1;
                 const blocked = r.opts.limits.hard and r.limit_hit != null;
-                const outcome = Outcome.limited(if (c.cancel_posted and (succeeded or blocked)) error.Canceled else ran, v.terminal_status, r.limit_hit, r.opts.limits.hard, c.deadline_hit == c.turn_id);
+                var outcome = Outcome.limited(if (c.cancel_posted and (succeeded or blocked)) error.Canceled else ran, v.terminal_status, r.limit_hit, r.opts.limits.hard, c.deadline_hit == c.turn_id);
                 const elapsed = start.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds();
+                var kinds: [3]m.LimitKind = undefined;
+                var n: usize = 0;
+                for (std.enums.values(m.LimitKind)) |kind| {
+                    if (!r.limit_state.get(kind).crossed) continue;
+                    kinds[n] = kind;
+                    n += 1;
+                }
+                var ar = std.heap.ArenaAllocator.init(r.gpa);
+                defer ar.deinit();
+                if (outcome.reason != .done) {
+                    outcome.handoff_error = c.handoff_error;
+                    if (c.handoff) |run_info| {
+                        if (r.writeHandoff(ar.allocator(), run_info, c.turn_id, outcome.status, outcome.reason, outcome.unknown(), kinds[0..n])) |paths| {
+                            outcome.handoff = paths;
+                        } else |err| outcome.handoff_error = @errorName(err);
+                    }
+                    if (outcome.handoff_error) |err| std.log.warn("handoff: {s}", .{err});
+                }
                 if (v.json) {
-                    try v.writeResult(outcome, @intCast(elapsed), c.turn_id, r);
+                    try v.writeResult(outcome, @intCast(elapsed), c.turn_id, r, kinds[0..n]);
                 } else {
                     try v.finishAnswer(if (outcome.code == 0) v.out else v.err);
                     if (outcome.failure) |err| {
@@ -939,6 +960,17 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
         .turn_meter = if (launch.json) &view.turn_usage else null,
     });
     defer engine.deinit();
+    var run_arena = std.heap.ArenaAllocator.init(gpa);
+    defer run_arena.deinit();
+    var c: Controller = .{ .r = &engine, .v = &view, .active = launch.prompt != null and control == null };
+    defer c.deinit();
+    var export_run: rt.HandoffRun = undefined;
+    if (launch.handoff) {
+        if (rt.HandoffRun.init(run_arena.allocator(), &engine, cwd, launch.handoff_dir)) |info| {
+            export_run = info;
+            c.handoff = &export_run;
+        } else |err| c.handoff_error = @errorName(err);
+    }
     {
         var ar = std.heap.ArenaAllocator.init(gpa);
         defer ar.deinit();
@@ -977,7 +1009,7 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
                 .recent_bg = recent,
                 .auto_rerun = false,
                 .limits = view.limits,
-                .handoff_dir = null,
+                .handoff_dir = if (c.handoff) |info| info.dir else null,
             } }, .{})});
             try launch.out.flush();
         } else {
@@ -996,8 +1028,6 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
     try View.emit(&view, .{ .cwd = engine.session.meta.cwd });
     try View.emit(&view, .{ .status = .idle });
     if (!launch.json and launch.prompt == null) return 0;
-    var c: Controller = .{ .r = &engine, .v = &view, .active = launch.prompt != null and control == null };
-    defer c.deinit();
     const ends = Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return error.NoWakeDescriptor;
     defer Io.Threaded.closeFd(ends[0]);
     var worker = blk: {
@@ -1260,7 +1290,48 @@ test "headless result uses error for unknown effects and preserves a reported au
         var out: Io.Writer.Allocating = .init(a);
         try t.expectEqual(@as(u8, if (unknown) 4 else 1), try testRun(tmp.dir, &env, "/", test_effects_opts, unknown, "go", &out.writer));
         try expectResultRows(a, out.written(), 0, test_effects_opts.session_id, if (unknown) "error" else "blocked", 0, 0);
+        try expectHandoff(a, out.written(), "error", 1);
     }
+}
+
+fn expectHandoff(a: std.mem.Allocator, bytes: []const u8, reason: []const u8, turn: usize) !void {
+    const t = std.testing;
+    var rows = std.mem.tokenizeScalar(u8, bytes, '\n');
+    while (rows.next()) |row| {
+        if (!std.mem.startsWith(u8, row, "{\"result\":")) continue;
+        const result = (try std.json.parseFromSliceLeaky(std.json.Value, a, row, .{})).object.get("result").?.object;
+        if (result.get("turn").?.integer != turn) continue;
+        const paths = result.get("handoff").?;
+        if (std.mem.eql(u8, reason, "done")) return t.expect(paths == .null);
+        try t.expect(paths == .object);
+        inline for (.{ "json", "md" }) |ext| {
+            const path = paths.object.get(ext).?.string;
+            try t.expect(std.mem.endsWith(u8, path, try a.print("-t{d}." ++ ext, .{turn})));
+            const text = try Io.Dir.cwd().readFileAlloc(t.io, path, a, .limited(65536));
+            try t.expect(std.mem.find(u8, text, reason) != null);
+            if (comptime std.mem.eql(u8, ext, "json")) {
+                const data = (try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{})).object;
+                try t.expectEqualStrings(reason, data.get("stop_reason").?.string);
+                try t.expect(data.get("changed_files").? == .null and data.get("changed_files_error").? == .string);
+            }
+        }
+        return;
+    }
+    return error.NoResult;
+}
+
+test "failed handoff cannot replace an unknown-effects result" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    const env = std.process.Environ.Map.init(t.allocator);
+    try leaveUnknownEffects(tmp.dir, &env);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "handoff", .data = "occupied" });
+    try t.expectEqual(4, try testRun(tmp.dir, &env, "/", test_effects_opts, true, "go", &out.writer));
+    try t.expect(std.mem.find(u8, out.written(), "\"status\":\"error\",\"stop_reason\":\"error\",\"effects_unknown\":true") != null);
+    try t.expect(std.mem.find(u8, out.written(), "\"handoff\":null,\"handoff_error\":\"") != null);
 }
 
 test "JSONL empty EOF exits cleanly, emits one start and no result" {
@@ -1598,6 +1669,8 @@ test "cancel after final response does not cancel the next turn" {
     defer rig.deinit();
     var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
     defer ctl.deinit();
+    var export_run = try rt.HandoffRun.init(a, &rig.r, "/", null);
+    ctl.handoff = &export_run;
     var hook: Hook = .{ .ctl = &ctl };
     rig.r.observer.ptr = &hook;
     rig.r.observer.receive = Hook.report;
@@ -1609,6 +1682,8 @@ test "cancel after final response does not cancel the next turn" {
     try t.expect(std.mem.indexOf(u8, out.written(), "\"turn\":2,\"status\":\"done\"") != null);
     try t.expectEqual(2, std.mem.count(u8, out.written(), "\"result\":"));
     try t.expect(std.mem.indexOf(u8, out.written(), "\"user\":\"next\"") != null);
+    try expectHandoff(a, out.written(), "cancelled", 1);
+    try expectHandoff(a, out.written(), "done", 2);
 }
 
 test "headless exit table prioritizes unknown effects and cancellation" {
@@ -1826,6 +1901,7 @@ test "hard deadline cancels a live sleep process group and exits 124" {
     try peer.await(t.io);
     try t.expectEqual(124, code);
     try t.expect(std.mem.find(u8, out.written(), "\"status\":\"cancelled\",\"stop_reason\":\"timeout\"") != null);
+    try expectHandoff(a, out.written(), "timeout", 1);
     const group = try tmp.dir.readFileAlloc(t.io, "group", a, .limited(32));
     const pid = try std.fmt.parseInt(posix.pid_t, std.mem.trim(u8, group, "\n"), 10);
     try t.expectError(error.ProcessNotFound, posix.kill(-pid, @fromBackingInt(0)));
@@ -1860,10 +1936,12 @@ test "retry charges, hard send boundaries, soft publication and final crossings"
         defer rig.deinit();
         const r = &rig.r;
         r.opts.limits = case.limits;
+        var export_run = try rt.HandoffRun.init(a, r, "/", null);
         if (!case.unknown_price) r.opts.price = .{ .input = m.Price.scale, .output = m.Price.scale };
         r.link.opts.policy = .{ .max_attempts = 2, .initial_delay_ms = 0 };
         r.link.opts.idle_timeout_ms = 1000;
         var ctl: Controller = .{ .r = r, .v = &view, .active = true, .eof = true };
+        ctl.handoff = &export_run;
         var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, case.replies });
         defer peer.cancel(t.io) catch {};
         try t.expectEqual(case.code, try ctl.driveJson("go"));
@@ -1872,6 +1950,7 @@ test "retry charges, hard send boundaries, soft publication and final crossings"
         try t.expectEqual(case.cost, r.spend.cost_microusd);
         try t.expectEqualDeep(r.spend, view.turn_usage);
         try t.expect(std.mem.find(u8, out.written(), try a.print("\"stop_reason\":\"{s}\"", .{case.reason})) != null);
+        try expectHandoff(a, out.written(), case.reason, 1);
         if (case.code == 3) try t.expect(r.session.meta.status == .blocked and std.mem.find(u8, out.written(), "\"kind\":\"limit\"") != null);
         if (case.cost == null) try t.expectEqual(1, std.mem.count(u8, out.written(), "\"known\":false"));
         if (case.cost == 5) try t.expect(std.mem.find(u8, out.written(), "\"limits_crossed\":[\"cost\"]") != null);

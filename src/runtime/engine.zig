@@ -1535,6 +1535,60 @@ pub fn recent(r: *Runtime, a: A) ![]const m.BackgroundResult {
 pub const log = Store.writeLog;
 pub const inventory = Store.inventory;
 
+pub const HandoffRun = struct {
+    dir: []const u8,
+    nonce: [32]u8,
+    cwd: []const u8,
+    head: u64,
+    git_start: anyerror!exec.GitState,
+
+    pub fn init(a: A, r: *const Runtime, cwd: []const u8, dest: ?[]const u8) !HandoffRun {
+        const dir = if (dest) |d|
+            if (Io.Dir.path.isAbsolute(d)) d else try Io.Dir.path.join(a, &.{ cwd, d })
+        else
+            try Io.Dir.path.join(a, &.{ try r.session.dir.realPathFileAlloc(r.io, ".", a), "handoff" });
+        var nonce: [16]u8 = undefined;
+        r.io.random(&nonce);
+        return .{
+            .dir = dir,
+            .nonce = std.fmt.bytesToHex(nonce, .lower),
+            .cwd = cwd,
+            .head = @backingInt(r.session.meta.head),
+            .git_start = exec.gitState(a, r.io, r.base, cwd, null),
+        };
+    }
+
+    fn changed(info: *const HandoffRun, a: A, r: *const Runtime) !m.ChangedFiles {
+        const start = try info.git_start;
+        const end = try exec.gitState(a, r.io, r.base, info.cwd, start);
+        const paths = end.dirty.values();
+        return .{ .git_head_start = start.head, .git_head_end = end.head, .paths = paths[0..@min(200, paths.len)], .truncated = paths.len > 200 };
+    }
+};
+
+pub const HandoffPaths = struct { json: []const u8, md: []const u8 };
+
+pub fn writeHandoff(r: *const Runtime, a: A, info: *const HandoffRun, turn: u64, status: []const u8, reason: m.StopReason, unknown: bool, crossed: []const m.LimitKind) !HandoffPaths {
+    const dir = try Io.Dir.cwd().createDirPathOpen(r.io, info.dir, .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true, .follow_symlinks = false } });
+    defer dir.close(r.io);
+    var facts: inventory.RunFacts = .{
+        .launch_path = info.cwd,
+        .start_head = info.head,
+        .status = status,
+        .stop_reason = reason,
+        .effects_unknown = unknown,
+        .limits_crossed = crossed,
+        .usage = .{ .own = r.spend, .children_cost_microusd = r.costs().children, .elapsed_ms = r.elapsedMs() },
+    };
+    if (info.changed(a, r)) |files| facts.changed_files = files else |err| facts.changed_files_error = @errorName(err);
+    const sv = try inventory.read(a, r.io, r.session.dir);
+    const h = try inventory.handoffOf(a, r.opts.session_id, &sv, facts);
+    const stem = try a.print("{s}-t{d}", .{ info.nonce, turn });
+    try inventory.writeHandoff(a, r.io, dir, stem, h);
+    const base = try Io.Dir.path.join(a, &.{ info.dir, stem });
+    return .{ .json = try a.print("{s}.json", .{base}), .md = try a.print("{s}.md", .{base}) };
+}
+
 const TestTrace = struct {
     working: usize = 0,
     other: usize = 0,
