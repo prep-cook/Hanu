@@ -21,17 +21,17 @@ fn listed(list: []const []const u8, word: []const u8) bool {
 }
 
 /// `exe ... --resume ID` from this launch's `args`. `-C` is made absolute,
-/// since the process already runs in `cwd`. The role is dropped: `--resume`
-/// restores it, and naming another one would fail with a role mismatch.
-/// The initial prompt belonged to the session being left.
-pub fn argv(a: A, exe: []const u8, cwd: []const u8, args: []const []const u8, id: []const u8) ![]const []const u8 {
+/// since the process already runs in `cwd`; a session of another project,
+/// launched in `elsewhere`, gets `-C` to that directory instead. The role is
+/// dropped: `--resume` restores it, and naming another one would fail with
+/// a role mismatch. The initial prompt belonged to the session being left.
+pub fn argv(a: A, exe: []const u8, cwd: []const u8, args: []const []const u8, id: []const u8, elsewhere: ?[]const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     try out.append(a, exe);
     var i: usize = 1;
-    if (i + 1 < args.len and (eql(u8, args[i], "-C") or eql(u8, args[i], "--cwd"))) {
-        try out.appendSlice(a, &.{ "-C", cwd });
-        i += 2;
-    }
+    const moved = i + 1 < args.len and (eql(u8, args[i], "-C") or eql(u8, args[i], "--cwd"));
+    if (moved) i += 2;
+    if (moved or elsewhere != null) try out.appendSlice(a, &.{ "-C", elsewhere orelse cwd });
     if (i < args.len and (eql(u8, args[i], "agent") or eql(u8, args[i], "advisor"))) i += 1;
     while (i < args.len) {
         const word = args[i];
@@ -50,14 +50,14 @@ pub fn argv(a: A, exe: []const u8, cwd: []const u8, args: []const []const u8, id
 /// Replace this process with `hanu ... --resume ID`, once the session has
 /// ended as /exit ends it: the runtime shut down, the terminal restored and
 /// the exit line printed. The environment, the API key included, carries over.
-pub fn exec(gpa: A, io: Io, cwd: []const u8, args: []const [:0]const u8, id: []const u8) !void {
+pub fn exec(gpa: A, io: Io, cwd: []const u8, args: []const [:0]const u8, id: []const u8, elsewhere: ?[]const u8) !void {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
     const a = ar.allocator();
     const exe = try std.process.executablePathAlloc(io, a);
     const words = try a.alloc([]const u8, args.len);
     for (words, args) |*w, arg| w.* = arg;
-    return std.process.replace(io, .{ .argv = try argv(a, exe, cwd, words, id) });
+    return std.process.replace(io, .{ .argv = try argv(a, exe, cwd, words, id, elsewhere) });
 }
 
 const testing = std.testing;
@@ -80,5 +80,8 @@ test "relaunch keeps every flag and replaces only what chose or started the sess
         .{ &.{ "hanu", "agent", "--session-id", "fixed", "hello", "--max-turns", "5" }, &.{ "/opt/hanu", "--max-turns", "5", "--resume", "next" } },
         .{ &.{"hanu"}, &.{ "/opt/hanu", "--resume", "next" } },
     };
-    for (cases) |c| try testing.expectEqualDeep(c[1], try argv(a, "/opt/hanu", "/work/proj", c[0], "next"));
+    for (cases) |c| try testing.expectEqualDeep(c[1], try argv(a, "/opt/hanu", "/work/proj", c[0], "next", null));
+    // A session of another project resumes in its own launch directory.
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "/opt/hanu", "-C", "/other/repo", "--theme", "light", "--resume", "next" }), try argv(a, "/opt/hanu", "/work/proj", &.{ "hanu", "--theme", "light" }, "next", "/other/repo"));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "/opt/hanu", "-C", "/other/repo", "--resume", "next" }), try argv(a, "/opt/hanu", "/work/proj", &.{ "hanu", "-C", "proj", "advisor" }, "next", "/other/repo"));
 }

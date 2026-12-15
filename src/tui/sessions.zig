@@ -1,9 +1,11 @@
-//! /resume: the sessions of this directory, newest activity first, to switch
-//! to one. A snapshot taken when the picker opens: the current session, any
-//! session a running Hanu holds, and any whose launch environment differs
-//! from this process's (`--resume` would refuse it) are listed but cannot be
-//! chosen. Journals are scanned, not verified; Enter verifies the one it
-//! picks (`recheck`). Typing filters by name, ID or first message.
+//! /resume: the sessions of this directory, or of every project, newest
+//! activity first, to switch to one. A snapshot taken when the picker opens:
+//! the current session, any session a running Hanu holds, and any whose
+//! launch environment differs from this process's (`--resume` would refuse
+//! it) are listed but cannot be chosen. Journals are scanned, not verified;
+//! Enter verifies the one it picks (`recheck`). Typing filters by name, ID or
+//! first message; Space previews the last turns, Ctrl+R renames, Ctrl+A
+//! switches between this directory and all projects.
 //! Everything draws through ui.zig.
 
 const std = @import("std");
@@ -12,6 +14,7 @@ const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
 const theme = @import("theme.zig");
 const kit = @import("ui.zig");
+const command = @import("command.zig");
 const Context = @import("context.zig");
 const Doc = @import("render_text.zig");
 const A = std.mem.Allocator;
@@ -19,7 +22,10 @@ const Io = std.Io;
 const mem = std.mem;
 const Sessions = @This();
 
-pub const State = enum { free, current, busy, foreign, incomplete, gone };
+pub const State = enum { free, current, busy, foreign, incomplete, gone, moved };
+
+/// One user message and the last answer to it.
+pub const Turn = struct { user: []const u8, answer: []const u8 = "" };
 
 /// One session as the inventory reports it.
 pub const Session = struct {
@@ -33,9 +39,19 @@ pub const Session = struct {
     busy: bool = false,
     /// Launched in another stable environment, so `--resume` from here fails.
     foreign: bool = false,
+    /// Background tasks are registered and not yet settled.
+    bg: bool = false,
+    /// The journal's size in bytes.
+    size: ?u64 = null,
+    /// The project directory's name under the sessions root.
+    project: []const u8 = "",
+    /// Where it was launched: the first shell directory of its root node.
+    launch: ?[]const u8 = null,
+    /// The last few turns, oldest first.
+    turns: []const Turn = &.{},
 };
 
-/// One list row, every text on one clean line.
+/// One list entry, every text on one clean line.
 pub const Entry = struct {
     id: []const u8,
     name: ?[]const u8,
@@ -45,51 +61,99 @@ pub const Entry = struct {
     /// Last activity, relative to when the picker opened.
     when: []const u8,
     state: State,
+    bg: bool = false,
+    size: []const u8 = "",
+    project: []const u8 = "",
+    /// Another project's launch directory; null for this directory's sessions.
+    elsewhere: ?[]const u8 = null,
+    /// The launch directory with the home directory as `~`.
+    place: []const u8 = "",
+    turns: []const Turn = &.{},
 
     fn title(e: Entry) []const u8 {
         return e.name orelse e.first orelse "";
     }
 };
 
+/// What the list shows and whose session is this one.
+pub const Scope = struct {
+    current: []const u8,
+    now_ms: i64,
+    /// This directory's project name under the sessions root.
+    here: []const u8 = "",
+    home: []const u8 = "",
+    /// Every project, not only this directory.
+    all: bool = false,
+};
+
+pub const Mode = enum { list, preview, rename };
+
 arena: std.heap.ArenaAllocator,
 entries: []Entry,
+all: bool = false,
+mode: Mode = .list,
 /// Entry indexes the filter keeps, in list order.
 visible: std.ArrayList(usize) = .empty,
 query_buf: [max_query]u8 = undefined,
 query_len: usize = 0,
-/// The selected position in `visible`; null when no row can be chosen.
+name_buf: [rt.inventory.max_name]u8 = undefined,
+name_len: usize = 0,
+/// The selected position in `visible`; null when no entry can be chosen.
 sel: ?usize = null,
-widths: Widths = .{},
-/// The first list row painted, and the rows the last paint had room for.
+/// The first entry painted, and the entries the last paint had room for.
 top: usize = 0,
 page: usize = 1,
 reveal: bool = true,
+/// Preview lines scrolled back from the newest.
+back: usize = 0,
+/// Why the last key did nothing, for the footer.
+note: []const u8 = "",
 
 const max_query = 128;
+/// Turns kept for the preview.
+const preview_turns = 3;
 
 pub fn deinit(s: *Sessions) void {
     s.arena.deinit();
 }
 
-/// The sessions under `sessions`, each journal read once; `current` is this
-/// process's own and `env` the fingerprint of its launch environment.
-pub fn load(gpa: A, io: Io, sessions: Io.Dir, current: []const u8, env: m.BlobHash, now_ms: i64) !Sessions {
+/// The sessions under `root`, the sessions root that holds one directory per
+/// project: only `scope.here`, or all of them. Each journal is read once;
+/// `env` is the fingerprint of this process's launch environment.
+pub fn load(gpa: A, io: Io, root: Io.Dir, env: m.BlobHash, scope: Scope) !Sessions {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
     const tmp = ar.allocator();
     var list: std.ArrayList(Session) = .empty;
-    var it = sessions.iterate();
+    if (scope.all) {
+        var it = root.iterate();
+        while (try it.next(io)) |p| {
+            if (p.kind != .directory) continue;
+            const dir = root.openDir(io, p.name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+            defer dir.close(io);
+            try collect(gpa, tmp, io, dir, try tmp.dupe(u8, p.name), env, scope, &list);
+        }
+    } else {
+        const dir = try root.openDir(io, scope.here, .{ .iterate = true });
+        defer dir.close(io);
+        try collect(gpa, tmp, io, dir, scope.here, env, scope, &list);
+    }
+    return init(gpa, list.items, scope);
+}
+
+fn collect(gpa: A, tmp: A, io: Io, project: Io.Dir, project_name: []const u8, env: m.BlobHash, scope: Scope, list: *std.ArrayList(Session)) !void {
+    var it = project.iterate();
     while (try it.next(io)) |entry| {
         // Only an id `--resume` accepts can be switched to.
         if (entry.kind != .directory or !rt.inventory.validId(entry.name)) continue;
-        const dir = sessions.openDir(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+        const dir = project.openDir(io, entry.name, .{ .follow_symlinks = false }) catch continue;
         defer dir.close(io);
         var one = std.heap.ArenaAllocator.init(gpa);
         defer one.deinit();
         // Only the session Enter picks is verified (`recheck`).
         const sv = try rt.inventory.peek(one.allocator(), io, dir);
         const f = try rt.inventory.summarize(tmp, entry.name, &sv, try rt.inventory.readName(one.allocator(), io, dir));
-        const own = mem.eql(u8, f.id, current);
+        const own = mem.eql(u8, project_name, scope.here) and mem.eql(u8, f.id, scope.current);
         try list.append(tmp, .{
             .id = f.id,
             .name = f.name,
@@ -100,16 +164,50 @@ pub fn load(gpa: A, io: Io, sessions: Io.Dir, current: []const u8, env: m.BlobHa
             // An unreadable lock counts as held.
             .busy = !own and (rt.inventory.running(io, dir) catch true),
             .foreign = !own and !sameEnv(&sv, env),
+            .bg = if (sv.meta) |md| md.pending_bg.len != 0 else false,
+            .size = journalSize(io, dir),
+            .project = project_name,
+            .launch = f.launch_path,
+            .turns = try lastTurns(tmp, &sv),
         });
     }
-    return init(gpa, list.items, current, now_ms);
+}
+
+fn journalSize(io: Io, dir: Io.Dir) ?u64 {
+    const f = dir.openFile(io, "session.jsonl", .{ .follow_symlinks = false }) catch return null;
+    defer f.close(io);
+    return (f.stat(io) catch return null).size;
+}
+
+/// The last turns on the published lineage, each text cut short.
+fn lastTurns(a: A, sv: *const rt.inventory.Salvage) ![]const Turn {
+    var turns: std.ArrayList(Turn) = .empty;
+    for (sv.lineage) |at| {
+        if (!sv.batches[at.batch].verified) continue;
+        switch (at.node.kind) {
+            .user_message => |u| try turns.append(a, .{ .user = try a.dupe(u8, cut(u.text)) }),
+            .model_turn => |t| if (t.assistant_text.len != 0 and turns.items.len != 0) {
+                turns.items[turns.items.len - 1].answer = try a.dupe(u8, cut(t.assistant_text));
+            },
+            else => {},
+        }
+    }
+    return turns.items[turns.items.len -| preview_turns..];
+}
+
+/// The first bytes `clean` keeps, ending on a character boundary.
+fn cut(text: []const u8) []const u8 {
+    var n = @min(text.len, 1024);
+    while (n < text.len and n > 0 and text[n] & 0xc0 == 0x80) n -= 1;
+    return text[0..n];
 }
 
 /// Why `id` cannot be resumed now, or null when it can. The list is a
 /// snapshot that never verifies a journal, so Enter asks again for the one
-/// session it would switch to, just before this one ends.
-pub fn recheck(gpa: A, io: Io, sessions: Io.Dir, id: []const u8) !?State {
-    const dir = sessions.openDir(io, id, .{ .follow_symlinks = false }) catch |err| switch (err) {
+/// session it would switch to, just before this one ends. `project` is the
+/// session's project directory.
+pub fn recheck(gpa: A, io: Io, project: Io.Dir, id: []const u8) !?State {
+    const dir = project.openDir(io, id, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return .gone,
         else => return err,
     };
@@ -120,16 +218,39 @@ pub fn recheck(gpa: A, io: Io, sessions: Io.Dir, id: []const u8) !?State {
     return if ((try rt.inventory.read(ar.allocator(), io, dir)).complete) null else .incomplete;
 }
 
+/// Whether `--resume` run in `launch` finds the session under `project`:
+/// the directory still exists and its canonical path still names that project.
+pub fn placed(gpa: A, io: Io, launch: []const u8, project: []const u8) bool {
+    var dir = Io.Dir.openDirAbsolute(io, launch, .{}) catch return false;
+    defer dir.close(io);
+    const canon = dir.realPathFileAlloc(io, ".", gpa) catch return false;
+    defer gpa.free(canon);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(canon, &digest, .{});
+    return mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), project);
+}
+
 /// Mark `id` as `state`, as a recheck found it, and keep `q` as the filter.
 pub fn refresh(s: *Sessions, q: []const u8, id: []const u8, state: State) !void {
     for (s.entries) |*e| if (mem.eql(u8, e.id, id)) {
         e.state = state;
     };
-    s.widths = .of(s.entries);
+    try s.search(q);
+}
+
+/// Filter by `q`, as a fresh list takes over an old one's filter.
+pub fn search(s: *Sessions, q: []const u8) !void {
     const n = @min(q.len, max_query);
-    @memcpy(s.query_buf[0..n], q[0..n]);
+    mem.copyForwards(u8, s.query_buf[0..n], q[0..n]);
     s.query_len = n;
     try s.refilter();
+}
+
+/// `id` of `project` is now named `name`.
+pub fn renamed(s: *Sessions, id: []const u8, project: []const u8, name: []const u8) !void {
+    for (s.entries) |*e| if (mem.eql(u8, e.id, id) and mem.eql(u8, e.project, project)) {
+        e.name = try clean(s.arena.allocator(), name);
+    };
 }
 
 /// Whether `--resume` from this process passes the session's environment
@@ -144,8 +265,8 @@ fn sameEnv(sv: *const rt.inventory.Salvage, env: m.BlobHash) bool {
     return true;
 }
 
-pub fn init(gpa: A, list: []const Session, current: []const u8, now_ms: i64) !Sessions {
-    var s: Sessions = .{ .arena = .init(gpa), .entries = undefined };
+pub fn init(gpa: A, list: []const Session, scope: Scope) !Sessions {
+    var s: Sessions = .{ .arena = .init(gpa), .entries = undefined, .all = scope.all };
     errdefer s.deinit();
     const a = s.arena.allocator();
     const order = try a.alloc(usize, list.len);
@@ -154,18 +275,39 @@ pub fn init(gpa: A, list: []const Session, current: []const u8, now_ms: i64) !Se
     const entries = try a.alloc(Entry, list.len);
     for (order, entries) |i, *e| {
         const src = list[i];
+        const here = src.project.len == 0 or mem.eql(u8, src.project, scope.here);
+        const elsewhere = if (here) null else src.launch;
+        const turns = try a.alloc(Turn, src.turns.len);
+        for (turns, src.turns) |*t, from| t.* = .{
+            .user = (try clean(a, from.user)) orelse "",
+            .answer = (try clean(a, from.answer)) orelse "",
+        };
         e.* = .{
             .id = try a.dupe(u8, src.id),
             .name = if (src.name) |text| try clean(a, text) else null,
             .first = if (src.first) |text| try clean(a, text) else null,
             .role = if (src.role) |r| @tagName(r) else "",
             .model = if (src.model) |text| (try clean(a, text)) orelse "" else "",
-            .when = try ago(a, src.last_ms, now_ms),
-            .state = if (mem.eql(u8, src.id, current)) .current else if (src.busy) .busy else if (src.foreign) .foreign else .free,
+            .when = try ago(a, src.last_ms, scope.now_ms),
+            .state = if (here and mem.eql(u8, src.id, scope.current))
+                .current
+            else if (src.busy)
+                .busy
+            else if (src.foreign)
+                .foreign
+            else if (!here and src.launch == null)
+                .incomplete
+            else
+                .free,
+            .bg = src.bg,
+            .size = try bytes(a, src.size),
+            .project = try a.dupe(u8, src.project),
+            .elsewhere = if (elsewhere) |p| try a.dupe(u8, p) else null,
+            .place = if (src.launch) |p| try tilde(a, (try clean(a, p)) orelse "", scope.home) else "",
+            .turns = turns,
         };
     }
     s.entries = entries;
-    s.widths = .of(entries);
     try s.refilter();
     return s;
 }
@@ -180,6 +322,24 @@ fn newer(list: []const Session, l: usize, r: usize) bool {
 fn clean(a: A, text: []const u8) !?[]const u8 {
     const line = try Context.preview(a, text);
     return if (line.len == 0) null else line;
+}
+
+/// `path` with the home directory as `~`.
+fn tilde(a: A, path: []const u8, home: []const u8) ![]const u8 {
+    if (command.under(path, home)) |rest| return a.print("~{s}", .{rest});
+    return path;
+}
+
+/// `512B`, `667.2KB`, `21.4MB`, `1.2GB`; empty when unknown.
+pub fn bytes(a: A, size: ?u64) ![]const u8 {
+    const n = size orelse return "";
+    if (n < 1024) return a.print("{d}B", .{n});
+    const units = [_][]const u8{ "KB", "MB", "GB", "TB" };
+    var x: f64 = @floatFromInt(n);
+    var u: usize = 0;
+    x /= 1024;
+    while (x >= 1024 and u + 1 < units.len) : (u += 1) x /= 1024;
+    return a.print("{d:.1}{s}", .{ x, units[u] });
 }
 
 /// `now`, `3m ago`, `2h ago`, then the UTC date: `Dec 14`, or
@@ -208,6 +368,11 @@ pub fn query(s: *const Sessions) []const u8 {
     return s.query_buf[0..s.query_len];
 }
 
+/// The name being typed while renaming.
+pub fn draft(s: *const Sessions) []const u8 {
+    return s.name_buf[0..s.name_len];
+}
+
 fn matches(e: Entry, q: []const u8) bool {
     if (q.len == 0) return true;
     for ([_]?[]const u8{ e.name, e.id, e.first }) |field| {
@@ -216,16 +381,17 @@ fn matches(e: Entry, q: []const u8) bool {
     return false;
 }
 
-/// Rebuild the visible rows; the selection stays on its session while it is shown.
+/// Rebuild the visible entries; the selection stays on its session while it is shown.
 fn refilter(s: *Sessions) !void {
-    const kept = if (s.chosen()) |e| e.id else null;
+    const kept = s.chosen();
     s.visible.clearRetainingCapacity();
     for (s.entries, 0..) |e, i| if (matches(e, s.query())) try s.visible.append(s.arena.allocator(), i);
     s.sel = null;
-    if (kept) |id| for (s.visible.items, 0..) |i, p| if (mem.eql(u8, s.entries[i].id, id) and s.free(p)) {
+    if (kept) |old| for (s.visible.items, 0..) |i, p| if (&s.entries[i] == old and s.free(p)) {
         s.sel = p;
     };
     if (s.sel == null) s.sel = s.seek(0, true);
+    if (s.sel == null) s.mode = .list;
     s.top = 0;
     s.reveal = true;
 }
@@ -257,7 +423,7 @@ pub fn chosen(s: *const Sessions) ?*const Entry {
     return &s.entries[s.visible.items[p]];
 }
 
-/// Move by `by` rows, landing on the nearest selectable row.
+/// Move by `by` entries, landing on the nearest selectable one.
 fn step(s: *Sessions, by: i64) void {
     const p = s.sel orelse return;
     const n = s.visible.items.len;
@@ -265,7 +431,7 @@ fn step(s: *Sessions, by: i64) void {
     const dist: usize = @intCast(@abs(by));
     const to = if (down) @min(n - 1, p +| dist) else p -| dist;
     if (to == p) return;
-    // One row: the next selectable one past the current; a page: the
+    // One entry: the next selectable one past the current; a page: the
     // nearest to its target, ahead first.
     s.sel = if (dist == 1)
         (if (down) s.seek(p + 1, true) else if (p == 0) null else s.seek(p - 1, false)) orelse p
@@ -274,20 +440,67 @@ fn step(s: *Sessions, by: i64) void {
     s.reveal = true;
 }
 
-/// Move the list by `by` rows: the wheel.
+/// Move the list, or the preview, by one entry or line per wheel step.
 pub fn scroll(s: *Sessions, by: i64) void {
+    if (s.mode == .preview) {
+        s.back = if (by < 0) s.back +| 1 else s.back -| 1;
+        return;
+    }
     s.reveal = false;
-    const n: usize = @intCast(@abs(by));
-    s.top = if (by < 0) s.top -| n else s.top +| n;
+    s.top = if (by < 0) s.top -| 1 else s.top +| 1;
 }
 
-pub const Action = union(enum) { none, close, open: []const u8 };
+/// The session Enter would switch to: its project, and its launch directory
+/// when that is not this one.
+pub const Pick = struct {
+    id: []const u8,
+    project: []const u8 = "",
+    elsewhere: ?[]const u8 = null,
+
+    fn copy(p: Pick, a: A) !Pick {
+        return .{ .id = try a.dupe(u8, p.id), .project = try a.dupe(u8, p.project), .elsewhere = if (p.elsewhere) |d| try a.dupe(u8, d) else null };
+    }
+};
+
+pub const Action = union(enum) {
+    none,
+    close,
+    open: Pick,
+    /// Name the session; the text lives as long as the list.
+    rename: struct { pick: Pick, name: []const u8 },
+    /// List the other scope: all projects, or this directory again.
+    scope,
+
+    /// A copy in `a`, to outlive the list.
+    pub fn copy(act: Action, a: A) !Action {
+        return switch (act) {
+            .open => |p| .{ .open = try p.copy(a) },
+            .rename => |r| .{ .rename = .{ .pick = try r.pick.copy(a), .name = try a.dupe(u8, r.name) } },
+            .none, .close, .scope => act,
+        };
+    }
+};
+
+fn pick(s: *const Sessions) ?Pick {
+    const e = s.chosen() orelse return null;
+    return .{ .id = e.id, .project = e.project, .elsewhere = e.elsewhere };
+}
+
+fn open(s: *const Sessions) Action {
+    return if (s.pick()) |p| .{ .open = p } else .none;
+}
 
 pub fn key(s: *Sessions, k: v.Key, pasted: bool) !Action {
+    s.note = "";
+    switch (s.mode) {
+        .list => {},
+        .preview => return s.previewKey(k, pasted),
+        .rename => return s.renameKey(k, pasted),
+    }
     if (!pasted) {
         switch (k.codepoint) {
             v.Key.escape => return .close,
-            v.Key.enter => return if (s.chosen()) |e| .{ .open = e.id } else .none,
+            v.Key.enter => return s.open(),
             v.Key.up => s.step(-1),
             v.Key.down => s.step(1),
             v.Key.page_up => s.step(-@as(i64, @intCast(s.page))),
@@ -295,11 +508,15 @@ pub fn key(s: *Sessions, k: v.Key, pasted: bool) !Action {
             v.Key.home => s.step(std.math.minInt(i32)),
             v.Key.end => s.step(std.math.maxInt(i32)),
             v.Key.backspace => {
-                var it = v.unicode.graphemeIterator(s.query());
-                var start: usize = 0;
-                while (it.next()) |g| start = g.start;
-                s.query_len = start;
+                s.query_len = lastGrapheme(s.query());
                 try s.refilter();
+            },
+            v.Key.space => if (!k.mods.ctrl and !k.mods.alt and !k.mods.super) {
+                if (s.chosen() != null) {
+                    s.mode = .preview;
+                    s.back = 0;
+                }
+                return .none;
             },
             else => {},
         }
@@ -307,46 +524,86 @@ pub fn key(s: *Sessions, k: v.Key, pasted: bool) !Action {
             s.query_len = 0;
             try s.refilter();
         }
+        if (k.matches('a', .{ .ctrl = true })) return .scope;
+        if (k.matches('r', .{ .ctrl = true })) if (s.chosen()) |e| {
+            const name = e.name orelse "";
+            const n = @min(name.len, s.name_buf.len);
+            @memcpy(s.name_buf[0..n], name[0..n]);
+            s.name_len = n;
+            s.mode = .rename;
+        };
         if (k.mods.ctrl or k.mods.alt or k.mods.super) return .none;
     }
-    var buf: [4]u8 = undefined;
-    const printable = (k.codepoint >= 0x20 and k.codepoint < 0x7f) or (k.codepoint >= 0xa0 and (k.codepoint < 57344 or k.codepoint > 63743));
-    const text = k.text orelse if (printable)
-        buf[0..(std.unicode.utf8Encode(k.codepoint, &buf) catch return .none)]
-    else
-        return .none;
-    if (text.len == 0 or s.query_len + text.len > max_query) return .none;
-    // Only printable text joins the query; a pasted line break ends it.
-    for (text) |b| if (b < 0x20 or b == 0x7f) return .none;
-    @memcpy(s.query_buf[s.query_len..][0..text.len], text);
-    s.query_len += text.len;
-    try s.refilter();
+    if (typed(k, &s.query_buf, &s.query_len)) try s.refilter();
     return .none;
 }
 
-/// The widths the rows fix, measured once.
-const Widths = struct {
-    id: u16 = 0,
-    role: u16 = 0,
-    model: u16 = 0,
-    when: u16 = 0,
-    state: u16 = 0,
-
-    const id_max = 8;
-    const model_max = 20;
-
-    fn of(entries: []const Entry) Widths {
-        var w: Widths = .{};
-        for (entries) |e| {
-            w.id = @max(w.id, @min(id_max, theme.width(e.id)));
-            w.role = @max(w.role, theme.width(e.role));
-            w.model = @max(w.model, @min(model_max, theme.width(e.model)));
-            w.when = @max(w.when, theme.width(e.when));
-            w.state = @max(w.state, theme.width(stateText(e.state)));
-        }
-        return w;
+fn previewKey(s: *Sessions, k: v.Key, pasted: bool) Action {
+    if (pasted) return .none;
+    switch (k.codepoint) {
+        v.Key.escape, v.Key.space => s.mode = .list,
+        v.Key.enter => return s.open(),
+        v.Key.up => s.back +|= 1,
+        v.Key.down => s.back -|= 1,
+        v.Key.page_up => s.back +|= s.page * 3,
+        v.Key.page_down => s.back -|= s.page * 3,
+        else => {},
     }
-};
+    return .none;
+}
+
+fn renameKey(s: *Sessions, k: v.Key, pasted: bool) Action {
+    if (!pasted) {
+        switch (k.codepoint) {
+            v.Key.escape => {
+                s.mode = .list;
+                return .none;
+            },
+            v.Key.enter => {
+                if (!rt.inventory.validName(s.draft())) {
+                    s.note = "Invalid name: use " ++ rt.inventory.name_rule;
+                    return .none;
+                }
+                s.mode = .list;
+                const p = s.pick() orelse return .none;
+                return .{ .rename = .{ .pick = p, .name = s.draft() } };
+            },
+            v.Key.backspace => {
+                s.name_len = lastGrapheme(s.draft());
+                return .none;
+            },
+            else => {},
+        }
+        if (k.matches('u', .{ .ctrl = true })) s.name_len = 0;
+        if (k.mods.ctrl or k.mods.alt or k.mods.super) return .none;
+    }
+    _ = typed(k, &s.name_buf, &s.name_len);
+    return .none;
+}
+
+/// Where the last grapheme of `text` starts.
+fn lastGrapheme(text: []const u8) usize {
+    var it = v.unicode.graphemeIterator(text);
+    var start: usize = 0;
+    while (it.next()) |g| start = g.start;
+    return start;
+}
+
+/// Append the key's printable text to `buf`; false when nothing joins it.
+/// Text with a line break, as a paste can carry, is not typed at all.
+fn typed(k: v.Key, buf: []u8, len: *usize) bool {
+    var one: [4]u8 = undefined;
+    const printable = (k.codepoint >= 0x20 and k.codepoint < 0x7f) or (k.codepoint >= 0xa0 and (k.codepoint < 57344 or k.codepoint > 63743));
+    const text = k.text orelse if (printable)
+        one[0..(std.unicode.utf8Encode(k.codepoint, &one) catch return false)]
+    else
+        return false;
+    if (text.len == 0 or len.* + text.len > buf.len) return false;
+    for (text) |b| if (b < 0x20 or b == 0x7f) return false;
+    @memcpy(buf[len.*..][0..text.len], text);
+    len.* += text.len;
+    return true;
+}
 
 fn stateText(st: State) []const u8 {
     return switch (st) {
@@ -356,71 +613,8 @@ fn stateText(st: State) []const u8 {
         .foreign => "other env",
         .incomplete => "incomplete",
         .gone => "removed",
+        .moved => "moved",
     };
-}
-
-/// Column positions shared by every row: the title from the left; ID, role,
-/// model, last activity and state flush right, ending where the footer's
-/// `esc` does. As the window narrows, whole columns drop in a fixed order,
-/// so no two ever overlap: the role, the model, the ID, the state, then the time.
-pub const Cols = struct {
-    title: u16 = kit.item_x,
-    title_w: u16 = 0,
-    id: ?u16 = null,
-    role: ?u16 = null,
-    model: ?u16 = null,
-    when: ?u16 = null,
-    state: ?u16 = null,
-
-    pub const gap = 2;
-    pub const title_min = 12;
-
-    const Drop = enum { role, model, id, state, when };
-
-    pub fn of(width: u16, w: Widths) Cols {
-        var show: std.EnumSet(Drop) = .full;
-        inline for (.{ .role, .model, .id, .state, .when }) |d| if (size(w, d) == 0) show.remove(d);
-        var drops = std.enums.values(Drop);
-        while (need(show, w) > width and drops.len != 0) : (drops = drops[1..]) show.remove(drops[0]);
-        var c: Cols = .{};
-        var right = width;
-        // Right to left: state, time, model, role, ID.
-        inline for (.{ .state, .when, .model, .role, .id }) |d| if (show.contains(d)) {
-            const x = right -| size(w, d);
-            @field(c, @tagName(d)) = x;
-            right = x -| gap;
-        };
-        c.title_w = right -| c.title;
-        return c;
-    }
-
-    fn size(w: Widths, d: Drop) u16 {
-        return switch (d) {
-            inline else => |tag| @field(w, @tagName(tag)),
-        };
-    }
-
-    /// The columns `show` takes, gaps included.
-    fn need(show: std.EnumSet(Drop), w: Widths) usize {
-        var n: usize = kit.item_x + title_min;
-        var it = show.iterator();
-        while (it.next()) |d| n += gap + size(w, d);
-        return n;
-    }
-};
-
-/// One row: title, ID, role, model, last activity, state.
-fn paintRow(pal: *const theme.Palette, w: v.Window, y: u16, cols: Cols, wd: Widths, e: Entry, bg: v.Color, active: bool) void {
-    const unavailable = e.state != .free;
-    const quiet: v.Color = if (unavailable) pal.muted else pal.subtle;
-    const title_fg = if (unavailable) pal.muted else if (active or e.name != null) pal.text else pal.subtle;
-    const text = e.title();
-    _ = pal.write(theme.strip(w, 0, cols.title + cols.title_w), y, cols.title, if (text.len == 0) "(empty)" else text, .{ .fg = if (text.len == 0) pal.muted else title_fg, .bg = bg, .bold = active });
-    if (cols.id) |x| _ = pal.write(theme.strip(w, 0, x + wd.id), y, x, e.id[0..@min(e.id.len, Widths.id_max)], .{ .fg = pal.muted, .bg = bg });
-    if (cols.role) |x| _ = pal.write(w, y, x, e.role, .{ .fg = quiet, .bg = bg });
-    if (cols.model) |x| _ = pal.write(theme.strip(w, 0, x + wd.model), y, x, e.model, .{ .fg = quiet, .bg = bg });
-    if (cols.when) |x| _ = pal.write(w, y, x + wd.when -| theme.width(e.when), e.when, .{ .fg = quiet, .bg = bg });
-    if (cols.state) |x| _ = pal.write(w, y, x, stateText(e.state), .{ .fg = if (e.state == .current) pal.accent else pal.muted, .bg = bg });
 }
 
 /// `N sessions`, or `M/N sessions` while a filter hides some.
@@ -431,49 +625,208 @@ fn count(s: *const Sessions, a: A) ![]const u8 {
     return a.print("{d}/{d} {s}", .{ s.visible.items.len, n, unit });
 }
 
-/// Paint the list. `feedback`, when set, takes the footer.
+/// The footer's key hints, in Claude Code's words.
+fn hintItems(s: *const Sessions) []const []const u8 {
+    return switch (s.mode) {
+        .list => if (s.all)
+            &.{ "space to preview", "enter to resume", "ctrl+a to show this directory", "ctrl+r to rename", "esc to close" }
+        else
+            &.{ "space to preview", "enter to resume", "ctrl+a to show all projects", "ctrl+r to rename", "esc to close" },
+        .preview => &.{ "space or esc to go back", "enter to resume", "↑↓ to scroll" },
+        .rename => &.{ "enter to save", "esc to cancel" },
+    };
+}
+
+/// Where each part of the picker goes in a window `height` rows tall with
+/// `foot` footer rows: blank rows around the search line when there is room.
+const Layout = struct {
+    search: u16,
+    /// The first and one past the last row of the list.
+    top: u16,
+    end: u16,
+    footer: u16,
+
+    fn of(height: u16, foot: u16) Layout {
+        const footer = height -| foot;
+        if (height >= 12) return .{ .search = 3, .top = 5, .end = footer -| 1, .footer = footer };
+        return .{ .search = @min(2, footer), .top = @min(3, footer), .end = footer, .footer = footer };
+    }
+};
+
+/// Two rows per entry and a blank row between entries.
+const entry_rows = 3;
+
+/// Paint the picker. `feedback`, when set, takes the footer.
 pub fn render(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, feedback: []const u8) !void {
     pal.canvas(win);
     win.hideCursor();
     if (win.width == 0 or win.height == 0) return;
-    if (win.height > 1) kit.header(pal, win, 0, "Resume", &.{ try s.count(a), "this directory" });
-    if (win.height >= 4) kit.rule(pal, win, 1, pal.border, &.{});
-    const footer = if (win.height >= 3) win.height - 1 else win.height;
-    const top: u16 = @min(@as(u16, if (win.height >= 4) 2 else 1), footer);
-    s.page = @max(1, footer -| top);
+    kit.rule(pal, win, 0, pal.border, &.{});
+    if (win.height < 2) return;
+    const room = theme.strip(win, 0, win.width -| 1);
+    var end = pal.write(room, 1, kit.item_x, "Resume session", .{ .fg = pal.accent, .bold = true });
+    if (s.all) end = pal.write(room, 1, end, kit.glyph.sep ++ "all projects", .{ .fg = pal.subtle });
+    _ = kit.flushRight(pal, room, 1, try s.count(a), .{ .fg = pal.muted }, end + 2);
+    const note = if (feedback.len != 0) feedback else s.note;
+    const items = s.hintItems();
+    const foot: u16 = if (win.height < 4) 0 else if (note.len != 0) 1 else @min(kit.hintRows(items, kit.item_x, win.width), win.height / 4 + 1);
+    const lay: Layout = .of(win.height, foot);
+    if (foot != 0) {
+        if (note.len != 0)
+            _ = pal.write(room, lay.footer, kit.item_x, try Doc.single(a, note), .{ .fg = pal.subtle })
+        else
+            _ = kit.wrapHints(pal, theme.strip(win, 0, win.width).child(.{ .y_off = lay.footer, .height = foot }), 0, kit.item_x, items);
+    }
+    if (s.mode == .preview) if (s.chosen()) |e| return s.paintPreview(a, win, pal, lay, e.*);
+    if (lay.search < lay.footer) {
+        const x = pal.write(room, lay.search, kit.item_x, kit.glyph.search, .{ .fg = pal.muted }) + 1;
+        if (s.query_len == 0) {
+            _ = pal.write(room, lay.search, x, "type to search", .{ .fg = pal.muted });
+            if (s.mode == .list) win.showCursor(x, lay.search);
+        } else {
+            const q = pal.write(room, lay.search, x, s.query(), .{ .fg = pal.text });
+            if (s.mode == .list and q < room.width) win.showCursor(q, lay.search);
+        }
+    }
+    const rows = lay.end -| lay.top;
+    s.page = @max(1, (rows + 1) / entry_rows);
     const n = s.visible.items.len;
     if (s.reveal) if (s.sel) |p| {
         if (p >= s.top + s.page) s.top = p + 1 - s.page;
         s.top = @min(s.top, p);
     };
     s.top = @min(s.top, n -| s.page);
-    const cols: Cols = .of(win.width, s.widths);
-    if (n == 0 and top < footer) _ = kit.dim(pal, win, top, kit.item_x, if (s.entries.len == 0) "no sessions" else "no match");
+    if (n == 0 and lay.top < lay.end) _ = kit.dim(pal, room, lay.top, kit.item_x + 2, if (s.entries.len == 0) "no sessions" else "no match");
     for (s.top..n) |p| {
         if (p - s.top >= s.page) break;
-        const y = top + @as(u16, @intCast(p - s.top));
-        if (y >= footer) break;
+        const y = lay.top + @as(u16, @intCast((p - s.top) * entry_rows));
+        if (y >= lay.end) break;
         const active = s.sel == p;
-        const bg = kit.listRow(pal, win, y, active, .default);
-        paintRow(pal, win, y, cols, s.widths, s.entries[s.visible.items[p]], bg, active);
+        s.paintEntry(room, pal, y, lay.end, s.entries[s.visible.items[p]], active, if (active and s.mode == .rename) s.draft() else null);
     }
-    if (footer == win.height) return;
-    if (feedback.len != 0) {
-        _ = pal.write(win, footer, 1, try Doc.single(a, feedback), .{ .fg = pal.subtle });
+}
+
+/// One entry: the name or first message, then its facts dim below.
+fn paintEntry(s: *const Sessions, w: v.Window, pal: *const theme.Palette, y: u16, end: u16, e: Entry, active: bool, editing: ?[]const u8) void {
+    const x = kit.item_x + 2;
+    const unavailable = e.state != .free;
+    if (active) _ = pal.write(w, y, kit.item_x, kit.glyph.select, .{ .fg = pal.focus, .bold = true });
+    if (editing) |name| {
+        const at = pal.write(w, y, x, name, .{ .fg = pal.text, .bold = true });
+        if (at < w.width) w.showCursor(at, y);
+    } else {
+        const text = e.title();
+        const fg = if (text.len == 0 or unavailable) pal.muted else if (active) pal.focus else pal.text;
+        _ = pal.write(w, y, x, if (text.len == 0) "(empty)" else text, .{ .fg = fg, .bold = active });
+    }
+    if (y + 1 >= end) return;
+    const dim: v.Style = .{ .fg = pal.muted };
+    var at: u16 = x;
+    var first = true;
+    const role = if (mem.eql(u8, e.role, "agent")) "" else e.role;
+    const parts = [_]struct { []const u8, v.Style }{
+        .{ e.when, dim },
+        .{ role, dim },
+        .{ e.model, dim },
+        .{ e.size, dim },
+        .{ if (e.bg) "bg" else "", .{ .fg = pal.subtle } },
+        .{ stateText(e.state), .{ .fg = if (e.state == .current) pal.accent else pal.muted } },
+    };
+    for (parts) |part| {
+        if (part[0].len == 0) continue;
+        if (!first) at = pal.write(w, y + 1, at, kit.glyph.sep, dim);
+        at = pal.write(w, y + 1, at, part[0], part[1]);
+        first = false;
+    }
+    if (!s.all or e.place.len == 0) return;
+    const sep: u16 = if (first) 0 else theme.width(kit.glyph.sep);
+    const left = w.width -| at -| sep;
+    if (left < 2) return;
+    if (!first) at = pal.write(w, y + 1, at, kit.glyph.sep, dim);
+    var buf: [512]u8 = undefined;
+    _ = pal.write(w, y + 1, at, tail(&buf, e.place, left), dim);
+}
+
+/// The end of `text` that fits `cols` columns, an ellipsis first when cut.
+fn tail(buf: []u8, text: []const u8, cols: u16) []const u8 {
+    var total = theme.width(text);
+    if (total <= cols) return text;
+    const lead = kit.glyph.ellipsis;
+    var it = v.unicode.graphemeIterator(text);
+    var from: usize = text.len;
+    while (it.next()) |g| {
+        if (total + 1 <= cols) {
+            from = g.start;
+            break;
+        }
+        total -|= v.gwidth.gwidth(g.bytes(text), .unicode);
+    }
+    const rest = text[from..];
+    if (lead.len + rest.len > buf.len) return rest;
+    @memcpy(buf[0..lead.len], lead);
+    @memcpy(buf[lead.len..][0..rest.len], rest);
+    return buf[0 .. lead.len + rest.len];
+}
+
+/// The selected entry, then its last turns, newest at the bottom.
+fn paintPreview(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, lay: Layout, e: Entry) !void {
+    const room = theme.strip(win, 0, win.width -| 1);
+    s.paintEntry(room, pal, lay.search, lay.end, e, true, null);
+    const top = lay.search + entry_rows;
+    if (top >= lay.end) return;
+    const x = kit.item_x + 2;
+    const cols = room.width -| x -| 2;
+    if (cols == 0) return;
+    const Line = struct { mark: []const u8 = "", text: []const u8, user: bool };
+    var lines: std.ArrayList(Line) = .empty;
+    for (e.turns, 0..) |t, i| {
+        if (i != 0) try lines.append(a, .{ .text = "", .user = false });
+        for (try wrap(a, t.user, cols), 0..) |line, j| try lines.append(a, .{ .mark = if (j == 0) kit.glyph.prompt else "", .text = line, .user = true });
+        for (try wrap(a, t.answer, cols), 0..) |line, j| try lines.append(a, .{ .mark = if (j == 0) kit.glyph.assistant else "", .text = line, .user = false });
+    }
+    if (lines.items.len == 0) {
+        _ = kit.dim(pal, room, top, x, "no messages yet");
         return;
     }
-    // `esc` first: a long filter is cut before it, never over it.
-    const esc = kit.hintsRight(pal, win, footer, &.{"esc"}, 0, .default) orelse win.width;
-    const left = theme.strip(win, 0, esc -| 2);
-    if (s.query_len == 0) {
-        _ = kit.hints(pal, left, footer, 1, &.{ "type to filter", "enter resume" }, .default);
-    } else {
-        var end = kit.hints(pal, left, footer, 1, &.{"filter"}, .default);
-        end = pal.write(left, footer, end + 1, s.query(), .{ .fg = pal.text });
-        if (end < left.width) win.showCursor(end, footer);
-        end = kit.separator(pal, left, footer, end, .default);
-        _ = kit.hints(pal, left, footer, end, &.{"enter resume"}, .default);
+    const rows: usize = lay.end - top;
+    s.back = @min(s.back, lines.items.len -| rows);
+    const last = lines.items.len - s.back;
+    const first = last -| rows;
+    for (lines.items[first..last], 0..) |line, i| {
+        const y = top + @as(u16, @intCast(i));
+        const fg = if (line.user) pal.text else pal.subtle;
+        if (line.mark.len != 0) _ = pal.write(room, y, x, line.mark, .{ .fg = if (line.user) pal.focus else pal.accent });
+        _ = pal.write(room, y, x + 2, line.text, .{ .fg = fg });
     }
+}
+
+/// `text` in lines of at most `cols` columns, broken after a space when one
+/// is on the line, otherwise between graphemes.
+fn wrap(a: A, text: []const u8, cols: u16) ![]const []const u8 {
+    var lines: std.ArrayList([]const u8) = .empty;
+    var start: usize = 0;
+    while (start < text.len) {
+        const rest = text[start..];
+        var it = v.unicode.graphemeIterator(rest);
+        var w: u16 = 0;
+        var end: usize = 0;
+        var space: ?usize = null;
+        while (it.next()) |g| {
+            const glyph = g.bytes(rest);
+            const n = v.gwidth.gwidth(glyph, .unicode);
+            if (w + n > cols and end != 0) break;
+            w += n;
+            end = g.start + glyph.len;
+            if (mem.eql(u8, glyph, " ")) space = end;
+        }
+        if (start + end < text.len) if (space) |sp| {
+            end = sp;
+        };
+        try lines.append(a, mem.trimEnd(u8, rest[0..end], " "));
+        start += end;
+        while (start < text.len and text[start] == ' ') start += 1;
+    }
+    return lines.items;
 }
 
 const testing = std.testing;
@@ -495,6 +848,16 @@ fn rowText(a: A, w: v.Window, y: u16) ![]const u8 {
     return mem.trimEnd(u8, text.items, " ");
 }
 
+/// The row painted at `y` as one text, every row of the window joined by newlines.
+fn screenText(a: A, w: v.Window) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (0..w.height) |y| {
+        try out.appendSlice(a, try rowText(a, w, @intCast(y)));
+        try out.append(a, '\n');
+    }
+    return out.items;
+}
+
 const hour = std.time.ms_per_hour;
 /// 2026-12-16 12:00 UTC.
 const noon: i64 = 1_797_422_400_000;
@@ -505,14 +868,19 @@ const noon: i64 = 1_797_422_400_000;
 fn sample() [7]Session {
     return .{
         .{ .id = "away0001", .first = "started in another shell", .role = .agent, .model = "gpt-6.2-sol", .last_ms = noon - 4 * hour, .foreign = true },
-        .{ .id = "0000old0", .first = "port the exporter", .role = .agent, .model = "gpt-6.2-sol", .last_ms = noon - 3 * std.time.ms_per_day },
+        .{ .id = "0000old0", .first = "port the exporter", .role = .agent, .model = "gpt-6.2-sol", .last_ms = noon - 3 * std.time.ms_per_day, .size = 21_400_000 },
         .{ .id = "busy1234aaaa", .first = "review PR 12", .role = .advisor, .model = "gpt-6.2-astra", .last_ms = noon - 2 * hour, .busy = true },
-        .{ .id = "named567", .name = "billing split", .first = "split the billing module", .role = .agent, .model = "gpt-6.2-sol", .last_ms = noon - 5 * hour },
+        .{ .id = "named567", .name = "billing split", .first = "split the billing module", .role = .agent, .model = "gpt-6.2-sol", .last_ms = noon - 5 * hour, .bg = true, .size = 683_213, .turns = &.{
+            .{ .user = "split the billing module", .answer = "Done: invoices and payments are apart." },
+            .{ .user = "now run the\nbilling suite", .answer = "All 48 tests pass." },
+        } },
         .{ .id = "fresh999", .role = .agent, .model = "gpt-6.2-sol", .last_ms = noon - 30 * std.time.ms_per_min },
-        .{ .id = "me000000", .first = "fix the \x1b[31mflaky\x1b[0m test\nsecond line", .role = .agent, .model = "gpt-6.2-sol", .last_ms = noon },
-        .{ .id = "plain222", .first = "write the README", .role = .agent, .model = "gpt-6.2-sol", .last_ms = noon - 10 * std.time.ms_per_min },
+        .{ .id = "me000000", .first = "fix the \x1b[31mflaky\x1b[0m test\nsecond line", .role = .agent, .model = "gpt-6.2-sol", .last_ms = noon, .size = 512 },
+        .{ .id = "plain222", .first = "write the README", .role = .advisor, .model = "gpt-6.2-sol", .last_ms = noon - 10 * std.time.ms_per_min, .size = 2048 },
     };
 }
+
+const local: Scope = .{ .current = "me000000", .now_ms = noon };
 
 fn ids(s: *const Sessions, a: A) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -523,12 +891,24 @@ fn ids(s: *const Sessions, a: A) ![]const u8 {
     return out.items;
 }
 
+fn press(s: *Sessions, cp: u21) !Action {
+    return s.key(.{ .codepoint = cp }, false);
+}
+
+fn ctrl(s: *Sessions, c: u21) !Action {
+    return s.key(.{ .codepoint = c, .mods = .{ .ctrl = true } }, false);
+}
+
+fn typeText(s: *Sessions, text: []const u8) !void {
+    for (text) |c| _ = try s.key(.{ .codepoint = c, .text = &.{c} }, false);
+}
+
 test "resume picker: newest first, the current session marked and skipped, clean titles" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     const list = sample();
-    var s = try init(testing.allocator, &list, "me000000", noon);
+    var s = try init(testing.allocator, &list, local);
     defer s.deinit();
     try testing.expectEqualStrings("me000000 plain222 fresh999 busy1234aaaa away0001 named567 0000old0", try ids(&s, a));
     try testing.expectEqual(State.current, s.entries[0].state);
@@ -537,42 +917,46 @@ test "resume picker: newest first, the current session marked and skipped, clean
     try testing.expectEqualStrings("plain222", s.chosen().?.id);
     // Equal times order by id.
     const tied = [_]Session{ .{ .id = "b", .last_ms = 5 }, .{ .id = "a", .last_ms = 5 }, .{ .id = "c" } };
-    var t2 = try init(testing.allocator, &tied, "x", noon);
+    var t2 = try init(testing.allocator, &tied, .{ .current = "x", .now_ms = noon });
     defer t2.deinit();
     try testing.expectEqualStrings("a b c", try ids(&t2, a));
 }
 
 test "resume picker: sessions in use are never selected; Enter opens the selection, Esc closes" {
     const list = sample();
-    var s = try init(testing.allocator, &list, "me000000", noon);
+    var s = try init(testing.allocator, &list, local);
     defer s.deinit();
     try testing.expectEqual(State.busy, s.entries[3].state);
     try testing.expectEqual(State.foreign, s.entries[4].state);
-    _ = try s.key(.{ .codepoint = v.Key.down }, false);
+    _ = try press(&s, v.Key.down);
     try testing.expectEqualStrings("fresh999", s.chosen().?.id);
     // Down skips the session in use and the one from another environment.
-    _ = try s.key(.{ .codepoint = v.Key.down }, false);
+    _ = try press(&s, v.Key.down);
     try testing.expectEqualStrings("named567", s.chosen().?.id);
-    _ = try s.key(.{ .codepoint = v.Key.up }, false);
+    _ = try press(&s, v.Key.up);
     try testing.expectEqualStrings("fresh999", s.chosen().?.id);
     // Up stops below the current session; End and Home reach the ends.
-    _ = try s.key(.{ .codepoint = v.Key.up }, false);
-    _ = try s.key(.{ .codepoint = v.Key.up }, false);
+    _ = try press(&s, v.Key.up);
+    _ = try press(&s, v.Key.up);
     try testing.expectEqualStrings("plain222", s.chosen().?.id);
-    _ = try s.key(.{ .codepoint = v.Key.end }, false);
+    _ = try press(&s, v.Key.end);
     try testing.expectEqualStrings("0000old0", s.chosen().?.id);
-    _ = try s.key(.{ .codepoint = v.Key.home }, false);
+    _ = try press(&s, v.Key.home);
     try testing.expectEqualStrings("plain222", s.chosen().?.id);
-    const act = try s.key(.{ .codepoint = v.Key.enter }, false);
-    try testing.expectEqualStrings("plain222", act.open);
-    try testing.expectEqual(Action.close, try s.key(.{ .codepoint = v.Key.escape }, false));
-    // Only sessions that cannot be chosen: Enter does nothing.
+    const act = try press(&s, v.Key.enter);
+    try testing.expectEqualStrings("plain222", act.open.id);
+    try testing.expectEqual(null, act.open.elsewhere);
+    try testing.expectEqual(Action.close, try press(&s, v.Key.escape));
+    // Only sessions that cannot be chosen: Enter, Space and Ctrl+R do nothing.
     const stuck = [_]Session{ .{ .id = "me", .last_ms = 9 }, .{ .id = "held", .last_ms = 5, .busy = true } };
-    var t2 = try init(testing.allocator, &stuck, "me", noon);
+    var t2 = try init(testing.allocator, &stuck, .{ .current = "me", .now_ms = noon });
     defer t2.deinit();
     try testing.expectEqual(null, t2.chosen());
-    _ = try t2.key(.{ .codepoint = v.Key.down }, false);
-    try testing.expectEqual(Action.none, try t2.key(.{ .codepoint = v.Key.enter }, false));
+    _ = try press(&t2, v.Key.down);
+    try testing.expectEqual(Action.none, try press(&t2, v.Key.enter));
+    _ = try press(&t2, v.Key.space);
+    _ = try ctrl(&t2, 'r');
+    try testing.expectEqual(Mode.list, t2.mode);
 }
 
 test "resume picker: typing filters by name, id or first message; Backspace and Ctrl+U widen it" {
@@ -580,35 +964,35 @@ test "resume picker: typing filters by name, id or first message; Backspace and 
     defer ar.deinit();
     const a = ar.allocator();
     const list = sample();
-    var s = try init(testing.allocator, &list, "me000000", noon);
+    var s = try init(testing.allocator, &list, local);
     defer s.deinit();
-    for ("BILL") |c| _ = try s.key(.{ .codepoint = c, .text = &.{c} }, false);
+    try typeText(&s, "BILL");
     try testing.expectEqualStrings("named567", try ids(&s, a));
     try testing.expectEqualStrings("named567", s.chosen().?.id);
-    _ = try s.key(.{ .codepoint = v.Key.backspace }, false);
-    _ = try s.key(.{ .codepoint = 'u', .mods = .{ .ctrl = true } }, false);
+    _ = try press(&s, v.Key.backspace);
+    _ = try ctrl(&s, 'u');
     try testing.expectEqualStrings("", s.query());
     try testing.expectEqual(7, s.visible.items.len);
     // By id, and by the first message of a named session.
-    for ("fresh") |c| _ = try s.key(.{ .codepoint = c }, false);
+    for ("fresh") |c| _ = try press(&s, c);
     try testing.expectEqualStrings("fresh999", try ids(&s, a));
-    _ = try s.key(.{ .codepoint = 'u', .mods = .{ .ctrl = true } }, false);
+    _ = try ctrl(&s, 'u');
     _ = try s.key(.{ .codepoint = 'x', .text = "split the" }, true);
     try testing.expectEqualStrings("named567", try ids(&s, a));
     // No match: nothing to open; a pasted line break is not typed.
-    _ = try s.key(.{ .codepoint = 'z' }, false);
+    _ = try press(&s, 'z');
     try testing.expectEqual(0, s.visible.items.len);
-    try testing.expectEqual(Action.none, try s.key(.{ .codepoint = v.Key.enter }, false));
+    try testing.expectEqual(Action.none, try press(&s, v.Key.enter));
     _ = try s.key(.{ .codepoint = 'x', .text = "a\nb" }, true);
     try testing.expectEqualStrings("split thez", s.query());
     // The selection stays on its session while the filter keeps it.
-    _ = try s.key(.{ .codepoint = 'u', .mods = .{ .ctrl = true } }, false);
-    _ = try s.key(.{ .codepoint = v.Key.end }, false);
-    _ = try s.key(.{ .codepoint = 'o' }, false);
+    _ = try ctrl(&s, 'u');
+    _ = try press(&s, v.Key.end);
+    _ = try press(&s, 'o');
     try testing.expectEqualStrings("0000old0", s.chosen().?.id);
 }
 
-test "resume picker: relative times, then the date" {
+test "resume picker: relative times, then the date; sizes" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -622,115 +1006,269 @@ test "resume picker: relative times, then the date" {
     try testing.expectEqualStrings("Jan 1", try ago(a, 1_767_225_600_000, noon));
     try testing.expectEqualStrings("2025-12-14", try ago(a, noon - 367 * std.time.ms_per_day, noon));
     try testing.expectEqualStrings("", try ago(a, null, noon));
+    try testing.expectEqualStrings("512B", try bytes(a, 512));
+    try testing.expectEqualStrings("667.2KB", try bytes(a, 683_213));
+    try testing.expectEqualStrings("21.4MB", try bytes(a, 22_439_526));
+    try testing.expectEqualStrings("", try bytes(a, null));
 }
 
-test "resume picker: columns at 120, 80 and 40 columns never overlap and end on the last column" {
+test "resume picker: two-line entries, the title, the search line and Claude Code's key hints" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     const pal = theme.palette(.main);
     const list = sample();
-    var s = try init(testing.allocator, &list, "me000000", noon);
+    var s = try init(testing.allocator, &list, local);
     defer s.deinit();
-    for ([_]u16{ 120, 80, 40 }) |width| {
-        const c: Cols = .of(width, s.widths);
-        // Every shown column starts past the previous one's end plus the gap.
-        var end: u16 = c.title + @max(c.title_w, Cols.title_min);
-        var last: u16 = end;
-        inline for (.{ "id", "role", "model", "when", "state" }) |name| if (@field(c, name)) |x| {
-            try testing.expect(x >= end + Cols.gap);
-            end = x + @field(s.widths, name);
-            last = end;
-        };
-        try testing.expectEqual(width, last);
-        const w = try testWindow(a, width, 12);
-        try s.render(a, w, pal, "");
-        const head = try rowText(a, w, 0);
-        try testing.expect(mem.startsWith(u8, head, " Resume") and mem.endsWith(u8, head, "7 sessions · this directory"));
-        const current = try rowText(a, w, 2);
-        try testing.expect(mem.startsWith(u8, current, "  fix the flaky") and mem.endsWith(u8, current, "current"));
-        try testing.expect(mem.startsWith(u8, try rowText(a, w, 3), kit.glyph.select ++ " write the README"));
-        const busy = try rowText(a, w, 5);
-        try testing.expect(mem.endsWith(u8, busy, "in use"));
-        try testing.expectEqual(pal.muted, w.readCell(kit.item_x, 5).?.style.fg);
-        try testing.expect(mem.endsWith(u8, try rowText(a, w, 6), "other env"));
-        try testing.expectEqual(pal.muted, w.readCell(kit.item_x, 6).?.style.fg);
-        try testing.expect(mem.endsWith(u8, try rowText(a, w, 11), "esc"));
-        if (width >= 80) {
-            try testing.expect(mem.find(u8, current, "me000000") != null and mem.find(u8, current, "gpt-6.2-sol") != null);
-            try testing.expect(mem.find(u8, try rowText(a, w, 4), "30m ago") != null);
-            try testing.expect(mem.find(u8, busy, "busy1234 ") != null); // the short id
-        }
-        if (width == 120) try testing.expect(mem.find(u8, busy, "advisor") != null);
-    }
-    // The named session's name in text, an unnamed one's first message in subtle.
-    const w = try testWindow(a, 120, 12);
+    const w = try testWindow(a, 120, 30);
     try s.render(a, w, pal, "");
-    try testing.expectEqual(pal.text, w.readCell(kit.item_x, 7).?.style.fg);
-    try testing.expectEqual(pal.subtle, w.readCell(kit.item_x, 8).?.style.fg);
-    // A filter shows in the footer with the count in the header.
+    try testing.expectEqualStrings(kit.glyph.rule, w.readCell(0, 0).?.char.grapheme);
+    const title = try rowText(a, w, 1);
+    try testing.expect(mem.startsWith(u8, title, "  Resume session") and mem.endsWith(u8, title, "7 sessions"));
+    try testing.expectEqualStrings("  " ++ kit.glyph.search ++ " type to search", try rowText(a, w, 3));
+    // Entry rows: the title, then the facts, then a blank row.
+    try testing.expectEqualStrings("    fix the flaky test second line", try rowText(a, w, 5));
+    try testing.expectEqualStrings("    now · gpt-6.2-sol · 512B · current", try rowText(a, w, 6));
+    try testing.expectEqualStrings("", try rowText(a, w, 7));
+    try testing.expectEqualStrings("  " ++ kit.glyph.select ++ " write the README", try rowText(a, w, 8));
+    try testing.expectEqualStrings("    10m ago · advisor · gpt-6.2-sol · 2.0KB", try rowText(a, w, 9));
+    try testing.expectEqual(pal.focus, w.readCell(4, 8).?.style.fg);
+    try testing.expectEqual(pal.muted, w.readCell(4, 9).?.style.fg);
+    try testing.expectEqualStrings("    30m ago · gpt-6.2-sol", try rowText(a, w, 12));
+    try testing.expectEqualStrings("    review PR 12", try rowText(a, w, 14));
+    try testing.expectEqualStrings("    2h ago · advisor · gpt-6.2-astra · in use", try rowText(a, w, 15));
+    try testing.expectEqual(pal.muted, w.readCell(4, 14).?.style.fg);
+    try testing.expectEqualStrings("    4h ago · gpt-6.2-sol · other env", try rowText(a, w, 18));
+    try testing.expectEqualStrings("    billing split", try rowText(a, w, 20));
+    try testing.expectEqualStrings("    5h ago · gpt-6.2-sol · 667.2KB · bg", try rowText(a, w, 21));
+    try testing.expectEqualStrings("    Dec 13 · gpt-6.2-sol · 20.4MB", try rowText(a, w, 24));
+    try testing.expectEqualStrings("  space to preview · enter to resume · ctrl+a to show all projects · ctrl+r to rename · esc to close", try rowText(a, w, 29));
+    // At 80 columns the hints wrap at whole pairs.
+    const narrow = try testWindow(a, 80, 30);
+    try s.render(a, narrow, pal, "");
+    try testing.expectEqualStrings("  space to preview · enter to resume · ctrl+a to show all projects", try rowText(a, narrow, 28));
+    try testing.expectEqualStrings("  ctrl+r to rename · esc to close", try rowText(a, narrow, 29));
+    // A filter shows on the search line, with the count beside the title.
     _ = try s.key(.{ .codepoint = 'r', .text = "readme" }, true);
     try s.render(a, w, pal, "");
-    try testing.expect(mem.endsWith(u8, try rowText(a, w, 0), "1/7 sessions · this directory"));
-    try testing.expect(mem.startsWith(u8, try rowText(a, w, 11), " filter readme · enter resume"));
+    try testing.expect(mem.endsWith(u8, try rowText(a, w, 1), "1/7 sessions"));
+    try testing.expectEqualStrings("  " ++ kit.glyph.search ++ " readme", try rowText(a, w, 3));
+    try testing.expectEqualStrings("  " ++ kit.glyph.select ++ " write the README", try rowText(a, w, 5));
 }
 
-test "resume picker: an empty list, and a filter that matches nothing" {
+test "resume picker: a CJK title is cut on a whole character at 40, 80 and 120 columns" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     const pal = theme.palette(.main);
-    var s = try init(testing.allocator, &.{}, "me", noon);
+    const long = "訓練鬥地主模型，AI翻譯軟件固定API版，再把整個專案的測試全部跑一遍並且整理成報告給大家看看";
+    const list = [_]Session{ .{ .id = "me", .last_ms = noon }, .{ .id = "cjk", .name = long, .model = "gpt-6.2-sol", .last_ms = noon - hour, .size = 1 << 20 } };
+    var s = try init(testing.allocator, &list, .{ .current = "me", .now_ms = noon });
     defer s.deinit();
-    for ([_]u21{ v.Key.down, v.Key.up, v.Key.page_down, v.Key.end, v.Key.backspace }) |c| _ = try s.key(.{ .codepoint = c }, false);
-    try testing.expectEqual(Action.none, try s.key(.{ .codepoint = v.Key.enter }, false));
-    const w = try testWindow(a, 40, 6);
-    try s.render(a, w, pal, "");
-    try testing.expect(mem.endsWith(u8, try rowText(a, w, 0), "0 sessions · this directory"));
-    try testing.expectEqualStrings("  no sessions", try rowText(a, w, 2));
-    const list = sample();
-    var t2 = try init(testing.allocator, &list, "me000000", noon);
-    defer t2.deinit();
-    _ = try t2.key(.{ .codepoint = 'q', .text = "qqq" }, true);
-    try t2.render(a, w, pal, "");
-    try testing.expectEqualStrings("  no match", try rowText(a, w, 2));
+    for ([_]u16{ 40, 80, 120 }) |width| {
+        const w = try testWindow(a, width, 16);
+        try s.render(a, w, pal, "");
+        const row = try rowText(a, w, 8);
+        try testing.expect(mem.startsWith(u8, row, "  " ++ kit.glyph.select ++ " 訓練鬥地主模型"));
+        // The title ends before the last column, on an ellipsis when cut, and no wide glyph is split.
+        try testing.expect(theme.width(row) <= width - 1);
+        try testing.expectEqual(width < 120, mem.endsWith(u8, row, kit.glyph.ellipsis));
+        var x: u16 = 0;
+        while (x < width) : (x += 1) {
+            const cell = w.readCell(x, 8).?;
+            if (cell.char.width == 2) try testing.expect(x + 1 < width - 1);
+        }
+        try testing.expectEqualStrings("    1h ago · gpt-6.2-sol · 1.0MB", try rowText(a, w, 9));
+    }
 }
 
-test "resume picker: a long list scrolls with the selection" {
+test "resume picker: a long list scrolls with the selection and keeps it in view" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     const pal = theme.palette(.main);
     var list: [30]Session = undefined;
-    for (&list, 0..) |*e, i| e.* = .{ .id = try a.print("s{d:0>2}", .{i}), .last_ms = noon - @as(i64, @intCast(i)) * hour };
-    var s = try init(testing.allocator, &list, "s00", noon);
+    for (&list, 0..) |*e, i| e.* = .{ .id = try a.print("s{d:0>2}", .{i}), .first = try a.print("task {d:0>2}", .{i}), .last_ms = noon - @as(i64, @intCast(i)) * hour };
+    var s = try init(testing.allocator, &list, .{ .current = "s00", .now_ms = noon });
     defer s.deinit();
-    const w = try testWindow(a, 60, 8);
+    const w = try testWindow(a, 80, 24);
     try s.render(a, w, pal, "");
+    // Rows 5 to 20 hold five entries of three rows, the last without its blank.
     try testing.expectEqual(5, s.page);
-    _ = try s.key(.{ .codepoint = v.Key.page_down }, false);
-    try s.render(a, w, pal, "");
-    try testing.expectEqualStrings("s06", s.chosen().?.id);
-    try testing.expect(mem.startsWith(u8, try rowText(a, w, 6), kit.glyph.select ++ " (empty)"));
-    _ = try s.key(.{ .codepoint = v.Key.end }, false);
+    const selected = struct {
+        fn row(al: A, win: v.Window, id: []const u8) !?u16 {
+            for (0..win.height) |y| {
+                const text = try rowText(al, win, @intCast(y));
+                if (mem.startsWith(u8, text, "  " ++ kit.glyph.select ++ " task ") and mem.endsWith(u8, text, id[1..])) return @intCast(y);
+            }
+            return null;
+        }
+    };
+    for ([_]u21{ v.Key.page_down, v.Key.page_down, v.Key.down, v.Key.end, v.Key.page_up, v.Key.home }) |c| {
+        _ = try press(&s, c);
+        try s.render(a, w, pal, "");
+        const y = (try selected.row(a, w, s.chosen().?.id)) orelse return error.SelectionOffScreen;
+        try testing.expect(y >= 5 and y < 21);
+    }
+    _ = try press(&s, v.Key.end);
     try s.render(a, w, pal, "");
     try testing.expectEqualStrings("s29", s.chosen().?.id);
     try testing.expectEqual(25, s.top);
 }
 
-test "resume picker: the current row is dim, and esc stays in view past a long filter at 40 columns" {
+test "resume picker: Space previews the last turns read-only; Space or Esc goes back, Enter resumes" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     const pal = theme.palette(.main);
     const list = sample();
-    var s = try init(testing.allocator, &list, "me000000", noon);
+    var s = try init(testing.allocator, &list, local);
     defer s.deinit();
-    const w = try testWindow(a, 40, 12);
+    try typeText(&s, "bill");
+    _ = try press(&s, v.Key.space);
+    try testing.expectEqual(Mode.preview, s.mode);
+    try testing.expectEqualStrings("bill", s.query());
+    const w = try testWindow(a, 80, 20);
     try s.render(a, w, pal, "");
-    try testing.expectEqual(pal.muted, w.readCell(kit.item_x, 2).?.style.fg);
-    _ = try s.key(.{ .codepoint = 'x', .text = "a filter far longer than this footer" }, true);
+    const text = try screenText(a, w);
+    try testing.expect(mem.find(u8, text, "  " ++ kit.glyph.select ++ " billing split\n    5h ago · gpt-6.2-sol · 667.2KB · bg\n") != null);
+    try testing.expect(mem.find(u8, text, "    " ++ kit.glyph.prompt ++ " split the billing module\n    " ++ kit.glyph.assistant ++ " Done: invoices and payments are apart.\n\n    " ++ kit.glyph.prompt ++ " now run the billing suite\n    " ++ kit.glyph.assistant ++ " All 48 tests pass.\n") != null);
+    try testing.expect(mem.endsWith(u8, text, "  space or esc to go back · enter to resume · ↑↓ to scroll\n"));
+    // Typing does not reach the filter; Space and Esc return to the list.
+    _ = try press(&s, 'x');
+    try testing.expectEqualStrings("bill", s.query());
+    _ = try press(&s, v.Key.space);
+    try testing.expectEqual(Mode.list, s.mode);
+    _ = try press(&s, v.Key.space);
+    try testing.expectEqual(Action.none, try press(&s, v.Key.escape));
+    try testing.expectEqual(Mode.list, s.mode);
+    _ = try press(&s, v.Key.space);
+    try testing.expectEqualStrings("named567", (try press(&s, v.Key.enter)).open.id);
+    // A long answer wraps, and a narrow preview shows the newest lines.
+    var answer: std.ArrayList(u8) = .empty;
+    for (0..60) |_| try answer.appendSlice(a, "word ");
+    try answer.appendSlice(a, "end");
+    const turns = [_]Turn{.{ .user = "q", .answer = answer.items }};
+    const two = [_]Session{ .{ .id = "me", .last_ms = noon }, .{ .id = "long", .last_ms = 1, .turns = &turns } };
+    var t2 = try init(testing.allocator, &two, .{ .current = "me", .now_ms = noon });
+    defer t2.deinit();
+    _ = try press(&t2, v.Key.space);
+    const small = try testWindow(a, 40, 12);
+    try t2.render(a, small, pal, "");
+    try testing.expect(mem.endsWith(u8, try rowText(a, small, 8), "end"));
+    _ = try press(&t2, v.Key.up);
+    try t2.render(a, small, pal, "");
+    try testing.expect(!mem.endsWith(u8, try rowText(a, small, 8), "end"));
+}
+
+test "resume picker: Ctrl+R renames the selection in place; Enter saves a valid name, Esc cancels" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    const list = sample();
+    var s = try init(testing.allocator, &list, local);
+    defer s.deinit();
+    // An unnamed session starts empty; Esc leaves it as it was.
+    _ = try ctrl(&s, 'r');
+    try testing.expectEqual(Mode.rename, s.mode);
+    try testing.expectEqualStrings("", s.draft());
+    try typeText(&s, "docs");
+    try testing.expectEqualStrings("", s.query());
+    try testing.expectEqual(Action.none, try press(&s, v.Key.escape));
+    try testing.expectEqual(Mode.list, s.mode);
+    try testing.expectEqualStrings("write the README", s.chosen().?.title());
+    // A named one starts from its name; the editor takes line 1.
+    try typeText(&s, "bill");
+    _ = try ctrl(&s, 'r');
+    try testing.expectEqualStrings("billing split", s.draft());
+    for (0..6) |_| _ = try press(&s, v.Key.backspace);
+    try typeText(&s, "v2");
+    const w = try testWindow(a, 80, 20);
     try s.render(a, w, pal, "");
-    const footer = try rowText(a, w, 11);
-    try testing.expect(mem.startsWith(u8, footer, " filter a filter") and mem.endsWith(u8, footer, "  esc"));
+    try testing.expectEqualStrings("  " ++ kit.glyph.select ++ " billingv2", try rowText(a, w, 5));
+    try testing.expectEqualStrings("  enter to save · esc to cancel", try rowText(a, w, 19));
+    const act = try press(&s, v.Key.enter);
+    try testing.expectEqualStrings("named567", act.rename.pick.id);
+    try testing.expectEqualStrings("billingv2", act.rename.name);
+    try testing.expectEqual(Mode.list, s.mode);
+    try s.renamed("named567", "", "billingv2");
+    try testing.expectEqualStrings("billingv2", s.chosen().?.title());
+    // A name the rule refuses stays in the editor with the rule in the footer.
+    _ = try ctrl(&s, 'r');
+    _ = try ctrl(&s, 'u');
+    try typeText(&s, " padded");
+    try testing.expectEqual(Action.none, try press(&s, v.Key.enter));
+    try testing.expectEqual(Mode.rename, s.mode);
+    try s.render(a, w, pal, "");
+    try testing.expect(mem.startsWith(u8, try rowText(a, w, 19), "  Invalid name: use 1 to 64 bytes"));
+    // A session another Hanu took meanwhile: the app refuses and marks it.
+    _ = try press(&s, v.Key.escape);
+    try s.refresh(s.query(), "named567", .busy);
+    try testing.expectEqual(null, s.chosen());
+}
+
+test "resume picker: Ctrl+A asks for every project; entries elsewhere show their directory, cut from the left" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    try testing.expectEqual(Action.scope, blk: {
+        const one = sample();
+        var s = try init(testing.allocator, &one, local);
+        defer s.deinit();
+        break :blk try ctrl(&s, 'a');
+    });
+    const list = [_]Session{
+        .{ .id = "me", .project = "aaaa", .launch = "/home/zakk/code/Hanu", .last_ms = noon },
+        .{ .id = "near", .first = "here too", .project = "aaaa", .launch = "/home/zakk/code/Hanu", .last_ms = noon - hour },
+        .{ .id = "far", .first = "train the model", .project = "bbbb", .launch = "/home/zakk/work/a-very-long-project-directory-name/sub", .last_ms = noon - 2 * hour },
+        .{ .id = "lost", .first = "no root", .project = "cccc", .last_ms = noon - 3 * hour },
+    };
+    var s = try init(testing.allocator, &list, .{ .current = "me", .now_ms = noon, .here = "aaaa", .home = "/home/zakk", .all = true });
+    defer s.deinit();
+    try testing.expectEqual(State.current, s.entries[0].state);
+    try testing.expectEqual(null, s.entries[1].elsewhere);
+    try testing.expectEqualStrings("/home/zakk/work/a-very-long-project-directory-name/sub", s.entries[2].elsewhere.?);
+    // Without a launch directory a session elsewhere cannot be resumed.
+    try testing.expectEqual(State.incomplete, s.entries[3].state);
+    const w = try testWindow(a, 120, 20);
+    try s.render(a, w, pal, "");
+    try testing.expect(mem.startsWith(u8, try rowText(a, w, 1), "  Resume session · all projects"));
+    try testing.expectEqualStrings("    1h ago · ~/code/Hanu", try rowText(a, w, 9));
+    try testing.expectEqualStrings("    2h ago · ~/work/a-very-long-project-directory-name/sub", try rowText(a, w, 12));
+    try testing.expect(mem.find(u8, try rowText(a, w, 19), "ctrl+a to show this directory") != null);
+    const narrow = try testWindow(a, 40, 20);
+    try s.render(a, narrow, pal, "");
+    const cut_row = try rowText(a, narrow, 12);
+    try testing.expectEqualStrings("    2h ago · " ++ kit.glyph.ellipsis ++ "roject-directory-name/sub", cut_row);
+    try testing.expectEqual(39, theme.width(cut_row));
+    _ = try press(&s, v.Key.down);
+    const act = try press(&s, v.Key.enter);
+    try testing.expectEqualStrings("far", act.open.id);
+    try testing.expectEqualStrings("bbbb", act.open.project);
+    try testing.expectEqualStrings("/home/zakk/work/a-very-long-project-directory-name/sub", act.open.elsewhere.?);
+}
+
+test "resume picker: an empty list, a filter that matches nothing, and a tiny window" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    var s = try init(testing.allocator, &.{}, .{ .current = "me", .now_ms = noon });
+    defer s.deinit();
+    for ([_]u21{ v.Key.down, v.Key.up, v.Key.page_down, v.Key.end, v.Key.backspace, v.Key.space }) |c| _ = try press(&s, c);
+    _ = try ctrl(&s, 'r');
+    try testing.expectEqual(Action.none, try press(&s, v.Key.enter));
+    const w = try testWindow(a, 40, 14);
+    try s.render(a, w, pal, "");
+    try testing.expect(mem.endsWith(u8, try rowText(a, w, 1), "0 sessions"));
+    try testing.expectEqualStrings("    no sessions", try rowText(a, w, 5));
+    const list = sample();
+    var t2 = try init(testing.allocator, &list, local);
+    defer t2.deinit();
+    _ = try t2.key(.{ .codepoint = 'q', .text = "qqq" }, true);
+    try t2.render(a, w, pal, "");
+    try testing.expectEqualStrings("    no match", try rowText(a, w, 5));
+    for ([_]u16{ 1, 2, 3, 5, 8 }) |rows| try t2.render(a, try testWindow(a, 20, rows), pal, "");
 }

@@ -467,8 +467,8 @@ pub fn mouse(o: *O, m_event: @import("input.zig").Mouse) !bool {
     return true;
 }
 
-/// `session` names the session to switch to; it lives as long as the overlay.
-pub const Action = union(enum) { none, close, logs, pager, rewind: m.NodeId, session: []const u8 };
+/// `session` is what /resume asks of the app; its text lives as long as the overlay.
+pub const Action = union(enum) { none, close, logs, pager, rewind: m.NodeId, session: Sessions.Action };
 
 pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
     if (o.kind == .transcript) return o.viewerKey(k, pasted);
@@ -477,7 +477,7 @@ pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
     if (o.sessionList()) |c| return switch (try c.key(k, pasted)) {
         .none => .none,
         .close => .close,
-        .open => |id| .{ .session = id },
+        else => |act| .{ .session = act },
     };
     if (!o.picker() and !pasted and o.find.input == null and k.matches('y', .{})) {
         if (o.view) |ui| {
