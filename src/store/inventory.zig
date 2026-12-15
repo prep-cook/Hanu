@@ -569,35 +569,63 @@ pub fn handoffOf(a: A, id: []const u8, sv: *const Salvage, run: RunFacts) !Hando
     };
 }
 
-pub fn render(w: *Io.Writer, e: anytype, markdown: bool) !void {
-    if (!markdown) {
-        try std.json.Stringify.value(e, .{ .whitespace = .indent_2 }, w);
-        return w.writeByte('\n');
-    }
-    const handoff = @TypeOf(e) == Handoff;
-    try w.print("# Session {s}\n\n", .{e.session_id});
-    try w.print("- Status: {s}\n- Complete: {s}\n", .{ if (handoff) e.status else e.status orelse "unknown", if (e.complete) "yes" else "no" });
+fn renderJson(w: *Io.Writer, e: anytype) !void {
+    try std.json.Stringify.value(e, .{ .whitespace = .indent_2 }, w);
+    try w.writeByte('\n');
+}
+
+fn heading(w: *Io.Writer, e: anytype, status: []const u8) !void {
+    try w.print("# Session {s}\n\n- Status: {s}\n- Complete: {s}\n", .{ e.session_id, status, if (e.complete) "yes" else "no" });
     if (e.meta_error) |err| try w.print("- Meta: unreadable ({s})\n", .{err});
-    if (handoff) {
-        try w.print("- Stop reason: {t}\n- Effects unknown: {}\n- Launch path: {s}\n- Resume: `{s}`\n- Start head: {d}\n", .{ e.stop_reason, e.effects_unknown, e.launch_path, e.@"resume", e.start_head });
-        for (e.limits_crossed) |kind| try w.print("- Limit crossed: {t}\n", .{kind});
-    } else try w.print("- Launch path: {s}\n- Role: {s}\n- Model: {s}\n", .{ e.launch_path orelse "unknown", if (e.role) |r| @tagName(r) else "unknown", e.model orelse "unknown" });
     if (e.branch) |b| try w.print("- Branch: {s}, head {?d}\n", .{ b, e.head });
-    if (handoff) {
-        const u = e.usage.own;
-        var buf: [24]u8 = undefined;
-        try w.print("- Usage: {d} turns; tokens in {d}, cached {d}, out {d}; cost {s}{s}; elapsed {d} ms\n", .{ u.turns, u.input, u.cached, u.output, if (u.estimated) "~" else "", m.feedback.dollars(&buf, u.cost_microusd), e.usage.elapsed_ms });
-        try w.print("- Children: {s}\n", .{m.feedback.dollars(&buf, e.usage.children_cost_microusd)});
-        if (e.note) |note| try w.print("\n## Agent note\n\n{s}\n", .{note});
-        try w.writeAll("\n## Changed files\n\n");
-        if (e.changed_files) |files| {
-            try w.print("HEAD: {s} to {s}\n", .{ files.git_head_start orelse "unborn", files.git_head_end orelse "unborn" });
-            for (files.paths) |p| try w.print("- {s} `{s}`{s}\n", .{ p.status, p.path, if (p.preexisting) " (preexisting)" else "" });
-            if (files.truncated) try w.writeAll("List truncated.\n");
-        } else try w.print("Unavailable: {s}\n", .{e.changed_files_error orelse "unknown"});
-    } else if (e.usage) |u| try w.print("- Usage: {d} turns; tokens in {d}, cached {d}, out {d}\n", .{ u.turn, u.input, u.cached, u.output });
+}
+
+pub fn render(w: *Io.Writer, e: Export, markdown: bool) !void {
+    if (!markdown) return renderJson(w, e);
+    try heading(w, e, e.status orelse "unknown");
+    try w.print("- Launch path: {s}\n- Role: {s}\n- Model: {s}\n", .{ e.launch_path orelse "unknown", if (e.role) |r| @tagName(r) else "unknown", e.model orelse "unknown" });
+    if (e.usage) |u| try w.print("- Usage: {d} turns; tokens in {d}, cached {d}, out {d}\n", .{ u.turn, u.input, u.cached, u.output });
+    try tail(w, e, 0);
+}
+
+fn handoffMarkdown(w: *Io.Writer, e: Handoff) !void {
+    try heading(w, e, e.status);
+    try w.print("- Stop reason: {t}\n- Effects unknown: {}\n- Launch path: ", .{ e.stop_reason, e.effects_unknown });
+    try escaped(w, e.launch_path);
+    try w.writeAll("\n- Resume: `");
+    try escaped(w, e.@"resume");
+    try w.print("`\n- Start head: {d}\n", .{e.start_head});
+    for (e.limits_crossed) |kind| try w.print("- Limit crossed: {t}\n", .{kind});
+    const u = e.usage.own;
+    var buf: [24]u8 = undefined;
+    try w.print("- Usage: {d} turns; tokens in {d}, cached {d}, out {d}; cost {s}{s}; elapsed {d} ms\n", .{ u.turns, u.input, u.cached, u.output, if (u.estimated) "~" else "", m.feedback.dollars(&buf, u.cost_microusd), e.usage.elapsed_ms });
+    try w.print("- Children: {s}\n", .{m.feedback.dollars(&buf, e.usage.children_cost_microusd)});
+    if (e.note) |note| try w.print("\n## Agent note\n\n{s}\n", .{note});
+    try w.writeAll("\n## Changed files\n\n");
+    if (e.changed_files) |files| {
+        try w.print("HEAD: {s} to {s}\n", .{ files.git_head_start orelse "unborn", files.git_head_end orelse "unborn" });
+        for (files.paths) |p| {
+            try w.print("- {s} `", .{p.status});
+            try escaped(w, p.path);
+            try w.writeAll(if (p.preexisting) "` (preexisting)\n" else "`\n");
+        }
+        if (files.truncated) try w.writeAll("List truncated.\n");
+    } else try w.print("Unavailable: {s}\n", .{e.changed_files_error orelse "unknown"});
+    try tail(w, e, e.commands_omitted);
+}
+
+fn escaped(w: *Io.Writer, text: []const u8) !void {
+    for (text) |b| switch (b) {
+        '|' => try w.writeAll("\\|"),
+        '`' => try w.writeByte('\''),
+        '\n', '\r' => try w.writeByte(' '),
+        else => try w.writeByte(b),
+    };
+}
+
+fn tail(w: *Io.Writer, e: anytype, omitted: usize) !void {
     try w.writeAll("\n## Commands\n\n");
-    if (handoff and e.commands_omitted > 0) try w.print("{d} earlier commands omitted.\n\n", .{e.commands_omitted});
+    if (omitted > 0) try w.print("{d} earlier commands omitted.\n\n", .{omitted});
     if (e.commands.len == 0) try w.writeAll("None.\n") else {
         try w.writeAll("| Line | Node | Result | Command |\n|---|---|---|---|\n");
         for (e.commands) |cmd| {
@@ -608,12 +636,7 @@ pub fn render(w: *Io.Writer, e: anytype, markdown: bool) !void {
             try w.print("| {d} | {?d} | ", .{ cmd.line, cmd.node });
             if (cmd.cancelled) try w.writeAll("cancelled") else if (cmd.timed_out) try w.writeAll("timeout") else if (cmd.exit_code) |code| try w.print("exit {d}", .{code}) else try w.writeAll("no exit code");
             try w.writeAll(" | `");
-            for (cmd.command orelse "") |b| switch (b) {
-                '|' => try w.writeAll("\\|"),
-                '`' => try w.writeByte('\''),
-                '\n', '\r' => try w.writeByte(' '),
-                else => try w.writeByte(b),
-            };
+            try escaped(w, cmd.command orelse "");
             try w.writeAll("` |\n");
         }
     }
@@ -627,11 +650,13 @@ pub fn render(w: *Io.Writer, e: anytype, markdown: bool) !void {
 pub fn writeHandoff(a: A, io: Io, dir: Io.Dir, stem: []const u8, h: Handoff) !void {
     var buffer: Io.Writer.Allocating = .init(a);
     defer buffer.deinit();
-    inline for (.{ ".json", ".md" }, 0..) |ext, i| {
-        buffer.writer.end = 0;
-        try render(&buffer.writer, h, i == 1);
-        try fs.atomic(io, dir, try a.print("{s}" ++ ext, .{stem}), buffer.written());
-    }
+    const md = try a.print("{s}.md", .{stem});
+    try handoffMarkdown(&buffer.writer, h);
+    errdefer dir.deleteFile(io, md) catch {};
+    try fs.atomic(io, dir, md, buffer.written());
+    buffer.writer.end = 0;
+    try renderJson(&buffer.writer, h);
+    try fs.atomic(io, dir, try a.print("{s}.json", .{stem}), buffer.written());
 }
 
 const t = std.testing;
@@ -770,7 +795,7 @@ test "export lists commands, exit codes, usage and the last answer from the veri
 }
 
 test "a corrupt batch is marked incomplete, not skipped, and later batches still count" {
-    var tmp = t.tmpDir(.{});
+    var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -801,6 +826,9 @@ test "a corrupt batch is marked incomplete, not skipped, and later batches still
     try t.expectEqualStrings("third", e.last_answer.?);
     const h = try handoffOf(a, "sid", &sv, .{ .launch_path = "/work", .start_head = 0, .stop_reason = .cancelled, .status = "cancelled", .effects_unknown = false, .limits_crossed = &.{}, .usage = .{ .own = .{}, .children_cost_microusd = null, .elapsed_ms = 1 } });
     try t.expect(!h.complete and h.commands[1].incomplete and h.incomplete.len == 2);
+    try tmp.dir.createDir(t.io, "fail.json", .fromMode(0o700));
+    if (writeHandoff(a, t.io, tmp.dir, "fail", h)) |_| return error.ExpectedWriteFailure else |_| {}
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "fail.md", .{}));
     const row = try summarize(a, "sid", &sv, null);
     try t.expect(!row.complete and row.last_activity_ms.? == 30);
 }
