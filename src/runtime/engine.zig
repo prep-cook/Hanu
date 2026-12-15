@@ -352,15 +352,19 @@ pub fn deinit(r: *Runtime) void {
 /// The model's plan in the working directory, `$HANU_TODO_FILE`.
 pub const todo_file = "todo.md";
 
-/// Read the plan file into `buf`; empty when it is missing, not a regular
-/// file or unreadable. A FIFO never blocks the read.
+/// Read the plan file into `buf`; empty when it is missing, a symlink, not a
+/// regular file or unreadable. A FIFO never blocks the read.
 pub fn readTodo(r: *Runtime, buf: []u8) []const u8 {
-    const fd = std.posix.openat(r.session.working.handle, todo_file, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch return "";
+    return readPlan(r.io, r.session.working, buf);
+}
+
+fn readPlan(io: Io, dir: Io.Dir, buf: []u8) []const u8 {
+    const fd = std.posix.openat(dir.handle, todo_file, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch return "";
     const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
-    defer file.close(r.io);
-    const stat = file.stat(r.io) catch return "";
+    defer file.close(io);
+    const stat = file.stat(io) catch return "";
     if (stat.kind != .file) return "";
-    return buf[0 .. file.readPositionalAll(r.io, buf, 0) catch return ""];
+    return buf[0 .. file.readPositionalAll(io, buf, 0) catch return ""];
 }
 
 fn report(r: *Runtime, e: Report) !void {
@@ -3453,4 +3457,17 @@ test "joining observes late background readiness once before exec ends without c
     try t.expect(r.session.meta.pending_bg.len == 1);
     r.observer.tasks = null;
     try t.expect(try r.drainBackground());
+}
+
+test "the plan file is read only from a regular file, never through a symlink" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [64]u8 = undefined;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "elsewhere.md", .data = "- [>] leak\n" });
+    try tmp.dir.symLink(t.io, "elsewhere.md", todo_file, .{});
+    try t.expectEqualStrings("", readPlan(t.io, tmp.dir, &buf));
+    try tmp.dir.deleteFile(t.io, todo_file);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = todo_file, .data = "- [>] plan\n" });
+    try t.expectEqualStrings("- [>] plan\n", readPlan(t.io, tmp.dir, &buf));
 }
