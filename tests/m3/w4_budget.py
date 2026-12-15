@@ -434,6 +434,18 @@ def main():
     with Lab('soft', soft) as lab:
         soft_budget(lab, pty=pty)
 
+    def measure(body, i, conn):
+        return [complete(str(i), tool('measure', 'true') if i % 2 else answer('ok'))], False
+
+    with Lab('limited', measure) as lab:
+        (project / '.hanu/models.json').write_text(json.dumps({'version': 1, 'models': {'fixture': {'price': {'input': 1, 'output': 1}}}}))
+        for flags in ([], ['--max-turns', '10', '--max-cost', '0.50', '--timeout', '30m']):
+            lab.cli('-p', 'measure', '--json-events', *flags)
+            receipt = outputs(lab.wires[-1][1])[0]['output'].splitlines()[-1]
+            print(receipt, flush=True)
+            fields = r'cost=\$0.000013/\$0.50 turns=1/10 time=\d+s/30m' if flags else r'cost=\$0.000013 turn=1 elapsed=\d+s'
+            assert re.search(' ' + fields + ' result=exit:0', receipt), receipt
+
 
 if __name__ == '__main__':
     main()
