@@ -109,14 +109,14 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
     const idx = if (identity.role == .advisor) try config.skills.advisor(arena, init.io, cfg.home) else try config.skills.scan(arena, init.io, .cwd(), cfg.settings.skills_dirs, cfg.home);
     const lines = try idx.forPrompt(arena);
     const source = cfg.settings.worker_api_key_env;
-    const worker = workerKey(init.environ_map, cfg.settings.api_key_env, source) catch |err| switch (err) {
-        error.SameWorkerKey => {
-            const msg = "worker key equals the parent key";
-            std.log.err("InvalidConfig: " ++ msg, .{});
-            if (json) try headless.writeStartMessage(out, error.InvalidConfig, msg);
-            return 1;
-        },
-        else => return err,
+    const worker = workerKey(init.environ_map, cfg.settings.api_key_env, source) catch |err| {
+        const msg = switch (err) {
+            error.SameWorkerKey => "worker key equals the parent key",
+            error.InvalidConfig => "worker key is unset or empty",
+        };
+        std.log.err("InvalidConfig: {s}", .{msg});
+        if (json) try headless.writeStartMessage(out, error.InvalidConfig, msg);
+        return 1;
     };
     const parent = cfg.settings.api_key_env;
     const gateway: []const []const u8 = if (source) |name| &.{ parent, name } else &.{parent};

@@ -42,11 +42,15 @@ def reply(body, i, conn):
 setup()
 with Lab('worker', reply, mode='sse', retry={'enabled': False}) as lab:
     lab.srv.RequestHandlerClass = WorkerGateway
-    os.environ.update(HANU_WORKER_API_KEY_ENV='SOURCE', SOURCE='fixture-only')
+    os.environ['HANU_WORKER_API_KEY_ENV'] = 'SOURCE'
     args = ['--json-events', '-p', 'parent']
-    bad, = lab.cli(*args, code=1)
-    assert bad['start_error']['code'] == 'InvalidConfig' and not lab.wires
-    assert bad['start_error']['message'] == 'worker key equals the parent key'
+    for value in (None, '', 'fixture-only'):
+        if value is not None:
+            os.environ['SOURCE'] = value
+        bad, = lab.cli(*args, code=1)
+        message = 'worker key equals the parent key' if value else 'worker key is unset or empty'
+        assert bad == {'start_error': {'schema': 2, 'code': 'InvalidConfig', 'message': message}}
+        assert not lab.wires
     os.environ['SOURCE'] = 'worker-fixture'
     rows = lab.cli(*args)
     assert len(lab.wires) == 4 and rows[-1]['result']['stop_reason'] == 'done'
