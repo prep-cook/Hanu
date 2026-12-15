@@ -4,7 +4,6 @@
 //! started the session is replaced by `--resume ID`.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const eql = std.mem.eql;
@@ -51,39 +50,14 @@ pub fn argv(a: A, exe: []const u8, cwd: []const u8, args: []const []const u8, id
 /// Replace this process with `hanu ... --resume ID`, once the session has
 /// ended as /exit ends it: the runtime shut down, the terminal restored and
 /// the exit line printed. The environment, the API key included, carries over.
-pub fn exec(gpa: A, io: Io, cwd: []const u8, id: []const u8) !void {
+pub fn exec(gpa: A, io: Io, cwd: []const u8, args: []const [:0]const u8, id: []const u8) !void {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
     const a = ar.allocator();
     const exe = try std.process.executablePathAlloc(io, a);
-    return std.process.replace(io, .{ .argv = try argv(a, exe, cwd, try own(a, io), id) });
-}
-
-/// This process's command line, read back from the system: main does not
-/// hand its arguments to the TUI.
-pub fn own(a: A, io: Io) ![]const []const u8 {
-    switch (builtin.os.tag) {
-        .linux => {
-            const raw = try Io.Dir.cwd().readFileAlloc(io, "/proc/self/cmdline", a, .unlimited);
-            // Every word ends in a NUL, the last one included.
-            const words = if (std.mem.endsWith(u8, raw, "\x00")) raw[0 .. raw.len - 1] else raw;
-            var out: std.ArrayList([]const u8) = .empty;
-            var it = std.mem.splitScalar(u8, words, 0);
-            while (it.next()) |w| try out.append(a, w);
-            return out.items;
-        },
-        .macos => {
-            const Darwin = struct {
-                extern "c" fn _NSGetArgc() *c_int;
-                extern "c" fn _NSGetArgv() *[*][*:0]u8;
-            };
-            const words = Darwin._NSGetArgv().*[0..@intCast(Darwin._NSGetArgc().*)];
-            const out = try a.alloc([]const u8, words.len);
-            for (out, words) |*o, w| o.* = std.mem.span(w);
-            return out;
-        },
-        else => @compileError("unsupported Hanu host"),
-    }
+    const words = try a.alloc([]const u8, args.len);
+    for (words, args) |*w, arg| w.* = arg;
+    return std.process.replace(io, .{ .argv = try argv(a, exe, cwd, words, id) });
 }
 
 const testing = std.testing;

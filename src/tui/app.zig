@@ -1206,11 +1206,11 @@ fn loop(s: *App, initial: ?[]const u8) !void {
 
 pub const Preferences = struct { theme: []const u8, config_dir: ?[]const u8, home: []const u8 };
 
-pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer) !void {
+pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, args: []const [:0]const u8) !void {
     var next: ?[]u8 = null;
     defer if (next) |id| gpa.free(id);
     try serve(gpa, io, dir, base, cwd, opts, resuming, initial, prefs, out, &next);
-    if (next) |id| return relaunch.exec(gpa, io, cwd, id);
+    if (next) |id| return relaunch.exec(gpa, io, cwd, args, id);
 }
 
 fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, next: *?[]u8) !void {

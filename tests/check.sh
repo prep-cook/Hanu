@@ -150,6 +150,7 @@ else
     m3 "$tui" wave2.py
     m3 "$tui" wave3.py
     m3 "$tui" w4_budget.py cost
+    m3 "$tui" resume_picker.py
     m3 "$tui" progress.py
 fi
 
