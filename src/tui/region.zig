@@ -4,8 +4,9 @@
 //! size, so `screen_last` describes the rows really on screen.
 //!
 //! Rows leave the screen only by scrolling, and only after they were painted.
-//! Hanu never moves up past the region's top, never erases above it and never
-//! clears scrollback.
+//! Hanu never moves up past the region's top and never erases above it. A
+//! width change or a shorter screen is the exception: `reprint` clears the
+//! screen and the scrollback, and the caller prints every cell again.
 
 const std = @import("std");
 const v = @import("vaxis");
@@ -30,9 +31,6 @@ origin: u16 = 0,
 rows: u16 = 0,
 cols: u16 = 0,
 tail: std.ArrayList(Row) = .empty,
-/// Tail rows the last paint left visible. The rest were committed under the
-/// live area and have not been on screen yet.
-shown: usize = 0,
 
 pub fn deinit(r: *R) void {
     for (r.tail.items) |row| row.deinit(r.a);
@@ -72,9 +70,8 @@ pub fn capture(a: A, win: v.Window, y: u16) !Row {
 }
 
 /// Paint the first `n` tail rows from the window's top.
-pub fn paintTail(r: *R, win: v.Window, n: usize) void {
-    r.shown = @min(n, r.tail.items.len, win.height);
-    for (r.tail.items[0..r.shown], 0..) |row, y| {
+pub fn paintTail(r: *const R, win: v.Window, n: usize) void {
+    for (r.tail.items[0..@min(n, r.tail.items.len, win.height)], 0..) |row, y| {
         for (row.cells[0..@min(row.cells.len, win.width)], 0..) |cell, x| win.writeCell(@intCast(x), @intCast(y), cell);
     }
 }
@@ -99,79 +96,43 @@ fn place(r: *R, w: *Io.Writer, caret: ?u16) !void {
     }
 }
 
-/// The terminal changed size. A grow (or no change) in width with the caret
-/// where it was predicted keeps the region: its rows are hard-broken and
-/// narrower than the screen, so the terminal did not reflow them. Anything
-/// else starts a fresh region at the caret line and leaves the rows above
-/// it to the terminal.
-pub fn resize(r: *R, vx: *v.Vaxis, w: *Io.Writer, rows: u16, cols: u16, caret: ?u16) !void {
-    const known = if (caret) |row|
-        cols >= r.cols and row == r.origin + vx.state.cursor.row and row < rows
-    else
-        false;
+/// What a new terminal size needs. Only a taller screen keeps the region:
+/// after a width change the terminal has reflowed the rows Hanu printed, and
+/// a shorter screen pushed rows into scrollback that cannot come back.
+pub const Change = enum { none, taller, reprint };
+
+pub fn change(r: *const R, rows: u16, cols: u16) Change {
+    if (rows == r.rows and cols == r.cols) return .none;
+    return if (cols == r.cols and rows > r.rows) .taller else .reprint;
+}
+
+/// A taller screen. The caret is still on row `vx.state.cursor.row` of the
+/// region, wherever the terminal moved the rows, so the region now starts
+/// that many rows above the caret and reaches the new bottom row. False
+/// without a usable caret.
+pub fn taller(r: *R, vx: *v.Vaxis, w: *Io.Writer, rows: u16, caret: ?u16) !bool {
+    const row = caret orelse return false;
+    if (row < vx.state.cursor.row or row >= rows) return false;
+    r.rows = rows;
+    r.origin = row - vx.state.cursor.row;
+    try r.regrid(vx, w);
+    return true;
+}
+
+/// Erase the screen and the scrollback, home the cursor and start an empty
+/// region that fills the new screen. The caller commits every cell again
+/// and paints the live area in the same write. ED 2 comes first: tmux keeps
+/// a cleared screen in its history, which ED 3 then drops.
+pub fn reprint(r: *R, vx: *v.Vaxis, w: *Io.Writer, rows: u16, cols: u16) !void {
     r.rows = @max(1, rows);
     r.cols = @max(1, cols);
-    if (!known) {
-        try w.writeAll(v.ctlseqs.sgr_reset);
-        try r.place(w, caret);
-        try w.writeAll("\x1b[J");
-        // Rows still on screen stay with the terminal. Rows the live area
-        // covered were never shown: they start the new region.
-        r.drop(r.shown);
-        r.shown = 0;
-        try r.rewrap();
-        vx.state.cursor = .{ .row = 0, .col = 0 };
-    }
-    try r.regrid(vx, w);
-}
-
-/// Break the tail rows for the current width, one column narrower like
-/// every committed row, never inside a wide character.
-fn rewrap(r: *R) !void {
-    if (r.tail.items.len == 0) return;
-    const limit = @max(1, r.cols - 1);
-    var screen = try v.Screen.init(r.a, size(1, limit));
-    defer screen.deinit(r.a);
-    const win: v.Window = .{ .screen = &screen, .width = limit, .height = 1, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
-    var out: std.ArrayList(Row) = .empty;
-    errdefer {
-        for (out.items) |row| row.deinit(r.a);
-        out.deinit(r.a);
-    }
-    for (r.tail.items) |row| {
-        var end = row.cells.len;
-        while (end > 0 and blank(row.cells[end - 1])) end -= 1;
-        var from: usize = 0;
-        var x: usize = 0;
-        while (true) {
-            const done = x >= end;
-            const w = if (done) 0 else width(row.cells[x]);
-            if (done or (x > from and x + w - from > limit)) {
-                // The last piece keeps its trailing fill, such as a bar's background.
-                const to = if (done) @min(row.cells.len, from + limit) else x;
-                win.clear();
-                for (row.cells[from..to], 0..) |cell, i| win.writeCell(@intCast(i), 0, cell);
-                const piece = try capture(r.a, win, 0);
-                errdefer piece.deinit(r.a);
-                try out.append(r.a, piece);
-                if (done) break;
-                from = x;
-            }
-            x += w;
-        }
-    }
-    for (r.tail.items) |row| row.deinit(r.a);
-    r.tail.deinit(r.a);
-    r.tail = out;
-}
-
-fn blank(cell: v.Cell) bool {
-    return cell.char.grapheme.len == 0 or mem.eql(u8, cell.char.grapheme, " ");
-}
-
-fn width(cell: v.Cell) usize {
-    if (cell.char.width != 0) return cell.char.width;
-    return @max(1, v.gwidth.gwidth(cell.char.grapheme, .unicode));
+    r.origin = 0;
+    r.drop(r.tail.items.len);
+    try w.writeAll(v.ctlseqs.hide_cursor ++ v.ctlseqs.sgr_reset ++ "\x1b[2J\x1b[3J" ++ v.ctlseqs.home);
+    vx.state.cursor = .{ .row = 0, .col = 0 };
+    var sink = Io.Writer.Discarding.init(&.{});
+    try vx.resize(r.a, &sink.writer, size(r.height(), r.cols));
+    vx.queueRefresh();
 }
 
 /// Size the vaxis grids to the region and move to its top row. vaxis's own
@@ -279,8 +240,10 @@ pub fn finish(r: *R, vx: *v.Vaxis, w: *Io.Writer) !void {
     vx.state.cursor = .{ .row = 0, .col = 0 };
 }
 
-/// Test-only VT screen: enough of xterm to replay what the region writes,
-/// with scrollback and counters for the sequences the region must not use.
+/// Test-only VT screen: enough of xterm and tmux to replay what the region
+/// writes, with scrollback and counters for the sequences the region must
+/// not use. ED 2 keeps the cleared rows in history as tmux does; ED 3 drops
+/// the history.
 const Vt = struct {
     a: A,
     rows: u16,
@@ -291,7 +254,7 @@ const Vt = struct {
     x: u16 = 0,
     wrap: bool = false,
     cuu: usize = 0,
-    erase_up: usize = 0, // ED 1, 2, 3, or ED 0 from the home position
+    erase_up: usize = 0, // ED 1, or ED 0 from the home position
     ri_top: usize = 0, // a reverse index on the top row scrolls the screen down
 
     fn init(a: A, rows: u16, cols: u16) !Vt {
@@ -327,6 +290,30 @@ const Vt = struct {
         @memset(top, ' ');
     }
 
+    /// The terminal's own resize, without reflow: rows above a cursor that
+    /// would fall off the bottom go to history, and rows are cut or padded.
+    fn resize(vt: *Vt, rows: u16, cols: u16) !void {
+        while (vt.y >= rows) : (vt.y -= 1) {
+            try vt.history.append(vt.a, try vt.line(vt.a, 0));
+            mem.copyForwards([]u21, vt.grid[0 .. vt.rows - 1], vt.grid[1..vt.rows]);
+            vt.rows -= 1;
+        }
+        const grid = try vt.a.alloc([]u21, rows);
+        for (grid, 0..) |*row, y| {
+            row.* = try vt.a.alloc(u21, cols);
+            @memset(row.*, ' ');
+            if (y < vt.rows) {
+                const n = @min(cols, vt.cols);
+                @memcpy(row.*[0..n], vt.grid[y][0..n]);
+            }
+        }
+        vt.grid = grid;
+        vt.rows = rows;
+        vt.cols = cols;
+        vt.x = @min(vt.x, cols - 1);
+        vt.wrap = false;
+    }
+
     fn feed(vt: *Vt, bytes: []const u8) !void {
         var i: usize = 0;
         while (i < bytes.len) {
@@ -345,10 +332,19 @@ const Vt = struct {
                             'A' => vt.cuu += 1,
                             'B' => vt.y = @min(vt.rows - 1, vt.y + n),
                             'C' => vt.x = @min(vt.cols - 1, vt.x + n),
+                            'H' => {
+                                vt.y = 0;
+                                vt.x = 0;
+                            },
                             // tmux keeps a screen erased from its home in its history.
                             'J' => if (p0 == 0 and (vt.y != 0 or vt.x != 0)) {
                                 @memset(vt.grid[vt.y][vt.x..], ' ');
                                 vt.erase(vt.y + 1, vt.rows);
+                            } else if (p0 == 2) {
+                                for (0..vt.rows) |y| try vt.history.append(vt.a, try vt.line(vt.a, y));
+                                vt.erase(0, vt.rows);
+                            } else if (p0 == 3) {
+                                vt.history.clearRetainingCapacity();
                             } else {
                                 vt.erase_up += 1;
                             },
@@ -520,109 +516,88 @@ test "each committed row reaches scrollback exactly once, painted first, and the
     for (rig.vt.history.items) |text| try std.testing.expect(!mem.startsWith(u8, text, "live-"));
 }
 
-test "a width grow with the predicted caret keeps the region; anything else starts below the caret" {
+test "only a real size change counts; only a taller screen keeps the region" {
     const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    var env = std.process.Environ.Map.init(a);
-    var rig = try Rig.init(a, &env, 12, 40, &.{});
-    try rig.r.start(&rig.vx, &rig.out.writer, 12, 40, 0);
-    try rig.flush();
-    try rig.frame(5, 4);
-    const caret = rig.r.origin + rig.vx.state.cursor.row;
-    // Grow: same rows on screen, repainted in place.
-    try rig.r.resize(&rig.vx, &rig.out.writer, 12, 50, caret);
-    try t.expectEqual(5, rig.r.tail.items.len);
-    try t.expect(mem.find(u8, rig.out.written(), "\x1b[J") == null); // repainted, never erased
-    try rig.flush();
-    rig.vt.cols = 50;
-    for (rig.vt.grid) |*row| {
-        const wide = try a.alloc(u21, 50);
-        @memset(wide, ' ');
-        @memcpy(wide[0..40], row.*);
-        row.* = wide;
-    }
-    try rig.frame(0, 4);
-    try rig.expectCommitted(&.{});
-    // A shrink, a caret elsewhere or no reply: a fresh region at the caret.
-    for ([_]struct { u16, ?u16 }{ .{ 40, caret }, .{ 50, caret - 1 }, .{ 50, null } }) |case| {
-        rig.out.clearRetainingCapacity();
-        try rig.r.resize(&rig.vx, &rig.out.writer, 12, case[0], case[1]);
-        try t.expectEqual(0, rig.r.tail.items.len);
-        try t.expectEqual(case[1] orelse 11, rig.r.origin);
-        const bytes = rig.out.written();
-        try t.expect(mem.find(u8, bytes, "\x1b[A") == null and mem.find(u8, bytes, "\x1b[1J") == null and mem.find(u8, bytes, "\x1b[2J") == null and mem.find(u8, bytes, "\x1b[3J") == null);
-        try t.expectEqual(case[1] == null, mem.find(u8, bytes, "\x1b[999B") != null);
-        try t.expectEqual(0, mem.count(u8, bytes, v.ctlseqs.ri));
-    }
+    const r: R = .{ .a = t.allocator, .rows = 12, .cols = 40 };
+    try t.expectEqual(Change.none, r.change(12, 40));
+    try t.expectEqual(Change.taller, r.change(13, 40));
+    try t.expectEqual(Change.reprint, r.change(11, 40));
+    try t.expectEqual(Change.reprint, r.change(12, 41));
+    try t.expectEqual(Change.reprint, r.change(12, 39));
+    try t.expectEqual(Change.reprint, r.change(20, 80));
 }
 
-test "a fresh region keeps the committed rows the popup covered" {
+test "a taller screen keeps the region and moves only the live area down" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
-    var rig = try Rig.init(a, &env, 12, 40, &.{});
-    try rig.r.start(&rig.vx, &rig.out.writer, 12, 40, 0);
+    var rig = try Rig.init(a, &env, 12, 40, &.{"$ hanu"});
+    try rig.r.start(&rig.vx, &rig.out.writer, 12, 40, 1);
     try rig.flush();
-    try rig.frame(5, 4);
-    rig.cover = 5;
-    try rig.frame(0, 9); // the popup grows over c-004 and c-005
-    rig.cover = 0;
-    try t.expectEqual(3, rig.r.shown);
-    try rig.r.resize(&rig.vx, &rig.out.writer, 12, 40, rig.r.origin + rig.vx.state.cursor.row - 1);
-    try t.expectEqual(2, rig.r.tail.items.len);
-    try rig.flush();
-    try rig.frame(0, 4);
-    var seen: [5]usize = @splat(0);
-    for (rig.vt.history.items) |text| if (mem.startsWith(u8, text, "c-")) {
-        seen[try std.fmt.parseInt(usize, text[2..], 10) - 1] += 1;
-    };
-    for (0..rig.r.rows) |y| {
-        const text = try rig.vt.line(a, y);
-        if (mem.startsWith(u8, text, "c-")) seen[try std.fmt.parseInt(usize, text[2..], 10) - 1] += 1;
-    }
-    try t.expectEqualSlices(usize, &.{ 1, 1, 1, 1, 1 }, &seen);
-}
-
-test "a narrowing resize lays the covered rows out again at the new width" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    var env = std.process.Environ.Map.init(a);
-    var rig = try Rig.init(a, &env, 12, 40, &.{});
-    try rig.r.start(&rig.vx, &rig.out.writer, 12, 40, 0);
-    try rig.flush();
-    try rig.frame(3, 4);
-    // Two long rows commit under the popup: a wide character starts in the
-    // new last column, and text runs past the new width.
-    const long = [_][]const u8{ "xxxxxxxxxxxxxxxxxxx界yz", "the quick brown fox jumps over it" };
-    for (long) |text| try rig.r.tail.append(a, try rig.row(text));
-    rig.cover = 5;
-    try rig.frame(0, 9);
-    try t.expectEqual(3, rig.r.shown);
-    try rig.r.resize(&rig.vx, &rig.out.writer, 12, 20, 0);
-    const win = rig.vx.window();
-    win.clear();
-    rig.r.paintTail(win, rig.r.tail.items.len);
-    var text: std.ArrayList(u8) = .empty;
-    for (0..rig.r.tail.items.len) |y| {
-        var line: std.ArrayList(u8) = .empty;
-        var x: u16 = 0;
-        while (x < win.width) {
-            const cell = win.readCell(x, @intCast(y)).?;
-            const w = @max(1, cell.char.width);
-            // Committed rows stay one column narrower than the screen.
-            if (cell.char.grapheme.len != 0 and !mem.eql(u8, cell.char.grapheme, " ")) try t.expect(x + w <= win.width - 1);
-            try line.appendSlice(a, if (cell.char.grapheme.len == 0) " " else cell.char.grapheme);
-            x += w;
+    try rig.frame(20, 4);
+    try t.expect(rig.vt.history.items.len != 0);
+    // Rows added below the screen, then rows the terminal pulls back from
+    // its history: either way the caret tells where the region now starts.
+    for ([_]u16{ 0, 2 }) |pulled| {
+        const caret = rig.r.origin + rig.vx.state.cursor.row + pulled;
+        const rows = rig.r.rows + 3;
+        try rig.vt.resize(rows, 40);
+        for (0..pulled) |_| {
+            const top = rig.vt.grid[rig.vt.rows - 1];
+            mem.copyBackwards([]u21, rig.vt.grid[1..], rig.vt.grid[0 .. rig.vt.rows - 1]);
+            rig.vt.grid[0] = top;
+            const text = rig.vt.history.pop().?;
+            @memset(top, ' ');
+            for (text, 0..) |c, x| top[x] = c;
+            rig.vt.y += 1;
         }
-        try text.appendSlice(a, mem.trimEnd(u8, line.items, " "));
+        rig.out.clearRetainingCapacity();
+        const origin = caret - rig.vx.state.cursor.row;
+        try t.expect(try rig.r.taller(&rig.vx, &rig.out.writer, rows, caret));
+        try t.expectEqual(origin, rig.r.origin);
+        try t.expect(mem.find(u8, rig.out.written(), "J") == null); // nothing erased
+        try rig.flush();
+        try rig.frame(1, 4);
+        try rig.expectCommitted(&.{"$ hanu"});
     }
-    try t.expectEqualStrings(long[0] ++ long[1], text.items);
+    // Without a caret, or with one above the live area, the region is lost.
+    try t.expect(!try rig.r.taller(&rig.vx, &rig.out.writer, rig.r.rows + 1, null));
+    try t.expect(!try rig.r.taller(&rig.vx, &rig.out.writer, rig.r.rows + 1, rig.vx.state.cursor.row -| 1));
+}
+
+test "a width change or a shorter screen clears screen and scrollback, then every row prints once" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var rig = try Rig.init(a, &env, 12, 40, &.{ "$ ls", "$ hanu" });
+    try rig.r.start(&rig.vx, &rig.out.writer, 12, 40, 2);
+    try rig.flush();
+    try rig.frame(30, 4);
+    rig.cover = 3;
+    try rig.frame(0, 7); // the popup covers committed rows not on screen yet
+    rig.cover = 0;
+    for ([_][2]u16{ .{ 12, 20 }, .{ 8, 20 }, .{ 12, 40 }, .{ 5, 12 } }) |to| {
+        try t.expectEqual(Change.reprint, rig.r.change(to[0], to[1]));
+        try rig.vt.resize(to[0], to[1]);
+        rig.out.clearRetainingCapacity();
+        try rig.r.reprint(&rig.vx, &rig.out.writer, to[0], to[1]);
+        const bytes = rig.out.written();
+        const clear = mem.find(u8, bytes, "\x1b[2J").?;
+        try t.expect(clear < mem.find(u8, bytes, "\x1b[3J").? and mem.find(u8, bytes, "\x1b[3J").? < mem.find(u8, bytes, v.ctlseqs.home).?);
+        try t.expectEqual(0, rig.r.tail.items.len);
+        try t.expectEqual(0, rig.r.origin);
+        // The caller commits every cell again, as the first frame did.
+        const n = rig.serial;
+        rig.serial = 0;
+        try rig.frame(n, @min(4, to[0]));
+        // Output from before Hanu started is gone with the scrollback.
+        try rig.expectCommitted(&.{});
+        for (rig.vt.history.items) |text| try t.expect(!mem.startsWith(u8, text, "live-"));
+    }
 }
 
 test "the popup near the bottom grows the region over shell rows and keeps the composer" {

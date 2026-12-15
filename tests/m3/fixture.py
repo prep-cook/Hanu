@@ -459,9 +459,10 @@ class Terminal:
         """Resize, then return (raw text since the resize, screen lines) once accept(lines) holds.
 
         On the alternate screen vaxis answers a resize with an erase and a full repaint. On the
-        primary screen Hanu first asks for the caret (CSI 6n), then repaints every cell without
-        erasing. Read the screen only at a frame boundary after either, so a diff queued before
-        SIGWINCH cannot pass as the repaint.
+        primary screen a width change or a shorter screen erases the screen and the scrollback
+        and prints the transcript again; a taller screen first asks for the caret (CSI 6n), then
+        repaints every cell without erasing. Read the screen only at a frame boundary after
+        either, so a diff queued before SIGWINCH cannot pass as the repaint.
         """
         at, erases = len(self.raw), self.screen.ops['ED']
         self.resize(rows, cols)

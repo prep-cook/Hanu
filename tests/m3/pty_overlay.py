@@ -7,7 +7,7 @@ from fixture import Lab, Terminal, answer, complete, exe, locate, outputs, proje
 
 def main():
     setup()
-    cases={'bounded':check_bounded,'links':check_links,'selection':check_selection,'hierarchy':check_hierarchy}
+    cases={'bounded':check_bounded,'links':check_links,'selection':check_selection,'hierarchy':check_hierarchy,'reflow':check_reflow}
     for name in sys.argv[1:] or cases:
         cases[name]()
 
@@ -414,8 +414,8 @@ def check_hierarchy():
             raise AssertionError(('no full frame', height, width))
 
         def inline():
-            # The main view after the repaint a width grow forces: the region stays in
-            # place, so no stale cells pass. Returns the screen rows.
+            # The main view after the reprint a width change forces: screen and scrollback
+            # are cleared first, so no stale cells pass. Returns the screen rows.
             rows, cols = termios.tcgetwinsize(t.fd)
             def ready(lines):
                 c = [i for i, row in enumerate(lines) if row.startswith('❯ ')]
@@ -595,6 +595,61 @@ def check_hierarchy():
         assert after[c-5] == '◆ QUEUE DONE' and re.fullmatch(r'  102 tool calls · [\d.]+s · ↑ 10 ↓ 3 · 1 no exit', after[c-3]), after
         assert len(lab.wires) == 6
         print('102 ready: hard and running compact rows, two queued rows and a count; f lists only #41 and #71', flush=True)
+
+
+def check_reflow():
+    """A width change or a shorter screen clears the screen and the scrollback and prints the
+    transcript again at the new size, while a turn streams: every committed row once, one live
+    area, rules across the whole width. A taller screen only moves the live area down."""
+    words = lambda tag: ' '.join(f'{tag}{n:02d}' for n in range(48))
+    release = threading.Event()
+    def reply(b,i,c):
+        if i == 1: return [complete('1', tool('out', "printf 'OUT-%s\\n' 1 2 3"))],False
+        if i == 2: return [complete('2', answer('FIRST ' + words('a')))],False
+        def stream():
+            yield {'type':'response.output_text.delta','delta':'STREAMING ' + words('s')}
+            release.wait(20)
+            yield complete('3', answer('SECOND ' + words('b')))
+        return stream(),False
+    with Lab('reflow',reply), Terminal('reflow') as t:
+        def check(rows, cols, working, first=True):
+            def ready(lines):
+                c = [i for i, row in enumerate(lines) if row.startswith('❯ ')]
+                return c and lines[-1].startswith('◆ Hanu') and lines[c[-1]+1] == '─'*cols
+            _, lines = t.repaint(rows, cols, ready)
+            h = [row for row in t.screen.history() if row.strip()]
+            text = '\n'.join(h)
+            # Every committed row once, scrollback plus screen.
+            rows_ = [row for row in h if row.strip(' ─')]
+            assert len(rows_) == len(set(rows_)), ('repeated rows', rows, cols, text)
+            tokens = [f'a{n:02d}' for n in range(48)] + ['OUT-1', 'OUT-2', 'OUT-3', '❯ first', 'FIRST']
+            for token in tokens if first else ():
+                assert len(re.findall(rf'(?<![\w-]){token}(?!\w)', text)) == 1, (token, rows, cols, text)
+            # One live area: one composer, one footer, one status row, rules across the width.
+            composer = [i for i, row in enumerate(lines) if row.startswith('❯ Queue another') or row.startswith('❯ Message Hanu')]
+            assert len(composer) == 1 and sum(' · ctx ' in row for row in h) == 1, (rows, cols, text)
+            c = composer[0]
+            assert lines[c-1] == lines[c+1] == '─'*cols, (rows, cols, lines)
+            assert sum('esc to interrupt' in row for row in h) == (1 if working else 0), (rows, cols, text)
+            assert all(len(row) <= cols for row in lines)
+            return text
+        check(36, 120, False, False)
+        at = t.submit('first')
+        t.until(at, [b'a47'])
+        at = t.submit('second', 'working')
+        t.until(at, [b's47'])
+        try:
+            for rows, cols in ((36, 40), (36, 120), (20, 120), (36, 120), (60, 40), (36, 120)):
+                check(rows, cols, True)
+                print(f'reflow {rows}x{cols}: rows once, one live area, full-width rules', flush=True)
+        finally:
+            release.set()
+        t.until(at, [t.osc('done')])
+        text = check(36, 40, False)
+        assert all(len(re.findall(rf'(?<!\w)b{n:02d}(?!\w)', text)) == 1 for n in range(48)), text
+        text = check(36, 120, False)
+        assert all(len(re.findall(rf'(?<!\w)b{n:02d}(?!\w)', text)) == 1 for n in range(48)), text
+    print('PTY reflow: width changes and a shorter screen reprint the transcript once while a turn streams; a taller screen keeps it', flush=True)
 
 
 if __name__=='__main__':main()
