@@ -1,5 +1,5 @@
 """Byte oracle: Tab completion, wheel input, bounded archive and resumed OSC cwd."""
-import base64, json, os, pathlib, re, socket, subprocess, sys, termios, threading, time
+import base64, json, os, pathlib, re, select, socket, subprocess, sys, termios, threading, time
 from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, exe, locate, outputs, project, setup, tool, users, wait, write_png
@@ -634,8 +634,41 @@ def check_reflow():
             assert all(len(row) <= cols for row in lines)
             return text
         check(36, 120, False, False)
+        # A taller screen asks for the caret. The terminal narrows before the reply
+        # arrives: that second resize must still reach the screen.
+        at = len(t.raw)
+        termios.tcsetwinsize(t.fd, (40, 120))
+        held, end = [], time.monotonic() + 5
+        while b'\x1b[6n' not in t.raw[at:]:
+            assert time.monotonic() < end, 'no caret query'
+            if not select.select([t.fd], [], [], .05)[0]: continue
+            block = os.read(t.fd, 65536)
+            t.raw.extend(block)
+            if (t.screen.rows, t.screen.cols) != (40, 120): t.screen.resize(40, 120)
+            t.screen.feed(block)
+            held += t.screen.replies
+            t.screen.replies.clear()
+        termios.tcsetwinsize(t.fd, (40, 60))
+        time.sleep(.05)
+        erases = t.screen.ops['ED']
+        for reply in held: os.write(t.fd, reply)
+        end = time.monotonic() + 3
+        # The narrower width reprints: an erase, then a full-width rule (the model cuts old rows).
+        while not (t.screen.ops['ED'] > erases and not t.screen.syncing and any(row == '─'*60 for row in t.screen.lines())):
+            assert time.monotonic() < end, ('a resize during the caret wait was lost', t.screen.lines())
+            t.pump(.05)
+        print('reflow: a resize during the caret wait still repaints', flush=True)
         at = t.submit('first')
         t.until(at, [b'a47'])
+        # A window drag: twenty widths 2 ms apart, read as a terminal would.
+        at = len(t.raw)
+        for k in range(20):
+            termios.tcsetwinsize(t.fd, (36, 60 + 3*k))
+            end = time.monotonic() + .002
+            while time.monotonic() < end: t.pump(0)
+        check(36, 120, False)
+        reprints = t.raw.count(b'\x1b[3J', at)
+        print(f'reflow: a drag over 20 widths reprinted {reprints} times', flush=True)
         at = t.submit('second', 'working')
         t.until(at, [b's47'])
         try:
