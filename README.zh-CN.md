@@ -38,7 +38,7 @@ hanu config show                        # 列出每项设置及设定它的层
 
 ## 命令与按键
 
-`hanu agent --help` 和 `hanu advisor --help` 列出全部参数（`--effort` 是 `--reasoning-effort` 的别名）；`hanu help OBJECT` 覆盖 `session`、`model`、`skill`、`config` 和 `task`。所有 `list` 和 `show` 默认输出表格；脚本可加 `-f json`，用可重复的 `-c COLUMN` 选择列。`hanu config set KEY VALUE` 写入用户配置；`--project` 写入 `.hanu/config.json`，并拒绝配置一节列出的仅限用户配置的键。
+`hanu agent --help` 和 `hanu advisor --help` 列出全部参数（`--effort` 是 `--reasoning-effort` 的别名）；`hanu help OBJECT` 覆盖 `session`、`model`、`skill` 和 `config`；`hanu help task` 说明后台任务。所有 `list` 和 `show` 默认输出表格；脚本可加 `-f json`，用可重复的 `-c COLUMN` 选择列。`hanu config set KEY VALUE` 写入用户配置；`--project` 写入 `.hanu/config.json`，并拒绝配置一节列出的仅限用户配置的键。
 
 | 目标 | TUI 操作 |
 |---|---|
@@ -82,7 +82,7 @@ TUI 中 `/resume` 按最近活动列出本目录的会话，每个会话两行�
 
 优先级为 **CLI > `HANU_*` 环境变量 > `.hanu/config.json` > 用户配置 > 内建默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取 `$HOME/.config/hanu/config.json`（需要绝对 `HOME`）。可选的静态模型元数据放在 `~/.config/hanu/models.json` 和 `.hanu/models.json`。
 
-其他网关、模型、推理强度、上下文容量或软预算用 `HANU_BASE_URL`、`HANU_MODEL`、`HANU_REASONING_EFFORT`、`HANU_CONTEXT_WINDOW`、`HANU_CONTEXT_BUDGET` 或 CLI 参数覆盖。
+网关、模型、推理强度、上下文容量和软预算可用 `HANU_BASE_URL`、`HANU_MODEL`、`HANU_REASONING_EFFORT`、`HANU_CONTEXT_WINDOW`、`HANU_CONTEXT_BUDGET` 或 CLI 参数覆盖。
 
 信任边界：Hanu 自动读取启动目录的 `.hanu/config.json`，不弹信任提示。项目配置不能设置 `base_url`、`api_key_env`、`extra_headers` 或 `aa_api_key_env`：读取这些键的命令遇到项目中的非 null 值即报 `InvalidConfig`，不读取该键的命令忽略它。只有用户配置、`HANU_*` 环境变量和 CLI 参数能覆盖这些项的内建默认值（`aa_api_key_env` 有 `HANU_AA_API_KEY_ENV`，没有 CLI 参数）。项目配置仍可改变 Skills 目录；`bash` 以当前用户权限运行，无命令审批或内置沙箱。提供凭据前请先检查陌生项目的配置。
 

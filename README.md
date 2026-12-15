@@ -38,7 +38,7 @@ hanu config show                        # Show each setting and the layer that s
 
 ## Commands and keys
 
-`hanu agent --help` and `hanu advisor --help` list all flags (`--effort` is an alias for `--reasoning-effort`); `hanu help OBJECT` covers `session`, `model`, `skill`, `config` and `task`. Every `list` and `show` prints a table; add `-f json` for scripts and `-c COLUMN` (repeatable) to choose columns. `hanu config set KEY VALUE` writes the user config; `--project` writes `.hanu/config.json` and refuses the user-only keys listed under Configuration.
+`hanu agent --help` and `hanu advisor --help` list all flags (`--effort` is an alias for `--reasoning-effort`); `hanu help OBJECT` covers `session`, `model`, `skill` and `config`; `hanu help task` covers background tasks. Every `list` and `show` prints a table; add `-f json` for scripts and `-c COLUMN` (repeatable) to choose columns. `hanu config set KEY VALUE` writes the user config; `--project` writes `.hanu/config.json` and refuses the user-only keys listed under Configuration.
 
 | Goal | In the TUI |
 |---|---|
