@@ -169,11 +169,12 @@ Each new tool result appends one meter line, for example:
 
 ### 3.1 `hanu_store`: Content-Addressed Storage & Crash-Consistent Durability
 
-The project key is the SHA-256 (64 lowercase hex chars) of the **canonical absolute path of the launch directory**, never the Git branch or current Bash cwd. Session path: `${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`. Only an absolute `XDG_DATA_HOME` is accepted; if absent or relative, `.local/share` under an absolute `HOME` is used; if neither is available, persistence is disabled. Always run `--resume` and `log` from the original launch directory.
+The project key is the SHA-256 (64 lowercase hex chars) of the **canonical absolute path of the launch directory**, never the Git branch or current Bash cwd. Session path: `${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`. Only an absolute `XDG_DATA_HOME` is accepted; if absent or relative, `.local/share` under an absolute `HOME` is used; if neither is available, persistence is disabled. Run `--resume` and `hanu session …` from the original launch directory, or pass `-C DIR` first: Hanu enters `DIR` before it reads config, the prompt or sessions.
 
 ```text
 <sid>/
 ├── session.jsonl                  # Single writer; each line is a checksummed batch of nodes
+├── name                           # Optional display name from -n, written once at creation
 ├── meta.json                      # Atomic publication of head, branches, epoch, context_hash, intents, pending_bg & telemetry
 ├── working/context.jsonl          # Closed projection; during execution points to epoch draft edit-<epoch>.jsonl
 ├── working/context.jsonl.rejected # Most recently preserved rejected draft
@@ -189,7 +190,9 @@ Cleaning up retired `edit-<epoch>.jsonl` files and saving `working/context.jsonl
 
 A registration batch atomically publishes up to four `pending_bg` records (slot, ID, origin epoch/head/branch, timeout, command summary, cancel marker) alongside `head` before spawning them. When no Guard or foreground intent is active and `head` is closed, pure background results commit in slot order in the same publication point that clears their `pending_bg` entries. Ordinary commits do not clear background tasks. Hash encodings for the original five node kinds remain unchanged; newer builds read older sessions, while older builds are not guaranteed to read new record kinds.
 
-`hanu log <sid>` locates the session by project path alone without loading model/retry config or credentials. It reads `meta.json`, sequentially scans and verifies the log through the published `head`, and emits the root-to-head chain as JSONL; it is **not O(1)** and never repairs log tails, modifies drafts, or acquires a write lock.
+`hanu session log <sid>` locates the session by project path alone without loading model/retry config or credentials. It reads `meta.json`, sequentially scans and verifies the log through the published `head`, and emits the root-to-head chain as JSONL; it is **not O(1)** and never repairs log tails, modifies drafts, or acquires a write lock.
+
+`hanu session list`, `show` and `export` read the same files without a lock, config or credentials, and check every journal line against its own record hash. A line that fails is reported as incomplete with its line number, never skipped, and later lines are still read. `list` orders sessions by their newest published node `ts_ms`; `meta.json` has no timestamp, so a session without a turn falls back to the journal's modification time. `export` reports status, launch path, head, the commands on the published lineage with exit codes, usage and the last answer, without a model call: JSON is deterministic and `-f md` renders the same fields. `hanu session rm` and `prune --older DURATION` take the journal's exclusive lock before deleting a session directory, so a running session is never deleted. `-n NAME` writes up to 64 bytes of printable text to the optional `name` file; `--session-id ID` picks a new session's ID under the `--resume` ID rule. Neither changes `session.jsonl` or `meta.json`.
 
 ### 3.2 `hanu_provider`: OpenAI Responses, Local `cook-router`, Natural WS Segmentation & Unified Auto-Retry
 
@@ -247,6 +250,8 @@ Background task capability is jointly determined by the recovered role and inter
 
 Precedence from highest to lowest: **CLI flags > `HANU_*` environment variables > launch-dir `.hanu/config.json` > user config > built-in defaults**. User config is absolute `$XDG_CONFIG_HOME/hanu/config.json`, else absolute `$HOME/.config/hanu/config.json`. `/retry [on|off|status]` is runtime-only and never modifies config files.
 
+**Command line.** Bare verbs start or check things: `hanu [agent|advisor]`, `probe`, `task` and `help`. State is managed through objects with actions: `session list|show|log|rm|prune|export`, `model list|show`, `skill list|show` and `config show|get|set`; `hanu help OBJECT [ACTION]` prints the same page as `--help`. Every `list` and `show` prints a table by default, also when piped, and takes `-f table|json` and a repeatable `-c COLUMN`; column names are both table headers and JSON keys. On a terminal, a row that would wrap cuts its last free-text column (such as `first_message`) with an ellipsis at a display-width boundary; IDs are never cut, and a pipe gets whole values. `model` JSON keeps its versioned envelope (`version`, `query`, `sources`, `models`, `warnings`, `error`), and `-c` trims each model to the picked columns. `-C DIR` must come first. At the top level `-c`/`--continue` resumes the newest session of the directory that no running Hanu holds (of the given role after `agent` or `advisor`); after an object action `-c` picks a column. `config show` lists each key's effective value and the layer that set it (`default`, `models.json`, `user`, `project` or `env`) and hides header values. `config set KEY VALUE` validates the file as the layer it writes; `--project` writes `.hanu/config.json` and refuses the user-only keys below. The removed `hanu log`, `hanu models` and `hanu skills` are unknown commands whose error names the replacement.
+
 **Trust Boundary (V0)**: Projects can silently override `skills_dirs`, but never `base_url`, `api_key_env`, `extra_headers`, or `aa_api_key_env`: every command that reads one of these keys rejects a non-null value in the launch-dir `.hanu/config.json` with `InvalidConfig`; commands that do not read it ignore it. Only user config, `HANU_*` env vars, and CLI flags override their built-in defaults; `aa_api_key_env` has `HANU_AA_API_KEY_ENV` but no CLI flag. The value of the selected env var is sent as a Bearer token to the resolved endpoint. Review unfamiliar project configs before supplying credentials or running models; Bash runs as the current user without approval prompts or sandboxing. Default configuration:
 
 ```json
@@ -287,11 +292,11 @@ In JSON, `context_budget` must be a number (not a string or `null`). All sources
 
 Invalid budgets in valid JSON, env vars, or CLI flags fail with `InvalidConfig`. File-level JSON syntax errors (such as bare `010`) keep standard parse diagnostics; missing CLI option values report `MissingOptionValue`. These lexical rules apply to `context_budget` only and do not alter `context_window`.
 
-Each model entry in `models.json` may set `"price":{"input":1.25,"cached_input":0.125,"output":10}` in USD per million tokens. `input` and `output` are required; `cached_input` defaults to `input`. Rates are nonnegative JSON decimals without exponent notation and with up to nine fractional digits (trailing zeros do not count). A project price replaces the whole user price for the same model. `hanu models` shows the configured rates and the detail view identifies the source. AA benchmark prices are informational and never used to calculate cost.
+Each model entry in `models.json` may set `"price":{"input":1.25,"cached_input":0.125,"output":10}` in USD per million tokens. `input` and `output` are required; `cached_input` defaults to `input`. Rates are nonnegative JSON decimals without exponent notation and with up to nine fractional digits (trailing zeros do not count). A project price replaces the whole user price for the same model. `hanu model show ID` shows the configured rates and their source; `hanu model list -c price` adds them to the table. AA benchmark prices are informational and never used to calculate cost.
 
 ### 5.2 Single Authoritative `libvaxis` TUI (No Pseudo-Dual-Mode, No Wrapper Shells)
 
-The sole interactive frontend runs in Alt-Screen, drawing directly with `vaxis.Window` / `Style` / `Key` for messages, collapsible Thinking/Bash groups, status line, composer editor, and single-line footer. Card layout and wrapping compute against terminal width; `render_text.zig` preserves visible SGR styling while stripping state-mutating escapes. Only `diff` / `patch` fenced blocks and unified diff hunks receive add/remove coloring; ordinary Markdown lists do not. Keys, resizes, and phase transitions wake drawing immediately; passive text/reasoning/tool previews coalesce within a `1000 ms` window. Idle loops block waiting for events; exit prints session ID plus resume/log commands on the primary screen.
+The sole interactive frontend runs in Alt-Screen, drawing directly with `vaxis.Window` / `Style` / `Key` for messages, collapsible Thinking/Bash groups, status line, composer editor, and single-line footer. Card layout and wrapping compute against terminal width; `render_text.zig` preserves visible SGR styling while stripping state-mutating escapes. Only `diff` / `patch` fenced blocks and unified diff hunks receive add/remove coloring; ordinary Markdown lists do not. Keys, resizes, and phase transitions wake drawing immediately; passive text/reasoning/tool previews coalesce within a `1000 ms` window. Idle loops block waiting for events; exit prints the session ID plus `hanu --resume` and `hanu session log` commands on the primary screen.
 
 **Top to bottom**: scrollable transcript with one transparent margin line above and below, background tasks, queued inputs, status line, top rule, 1–4 line composer, bottom rule, and a single-line identity/meter footer. The top margin line prevents terminals from bleeding the first message's background into the window edge. At `108×26` with a 1-line composer and both sections empty (no background tasks or queued inputs), transcript and scrollbar occupy `y=1..19` with `y=0` and `y=20` blank; when only 2 rows remain for the transcript and margins, only the bottom margin is kept; with 1 row, all goes to transcript. Overlays still draw from row `0`. The top rule uses `warning` while working and `border` when idle. Very short viewports prioritize composer and cursor first, then status, identity, and dividers.
 
@@ -374,7 +379,7 @@ Body rendering expands TAB to 4 spaces; `/copy` commands and whole-body overlay 
 | OSC 7 / OSC 2 | Reports escaped directory URI and title on startup, committed `cwd` change, and head restore. `herdr-core 0.1.17` top-level `cwd` is the launch directory; the TUI mirrors committed `cwd` so `hc get --json`'s **`foreground.cwd`** reflects it |
 | OSC 8 / OSC 52 (TUI only) | Detects `http://`, `https://`, and `file://`; explicit Markdown links may also target local paths resolved and escaped against committed `cwd`. Targets capped at `2048 B`, intern pool at `1024` entries / `512 KiB`. Bare URLs trim common ASCII/CJK sentence-ending punctuation; explicit targets do not; invalid links keep surrounding style. Wrapped lines share one link ID; hover/click read vaxis cells directly and re-calibrate on redraw, emitting OSC 22 only on cursor shape change |
 | First message & multiline input | First `idle` emits only after the first rendered, input-ready frame so `hc` can deliver an initial prompt. `hc send` paste blocks enter the editor intact and the final Enter submits once |
-| `hc read --lines N` | Alt-Screen allows `hc` to page-stitch and restore the viewport; this is screen reading, not a session log API. For published lineage, use read-only `hanu log <sid>` (§3.1) |
+| `hc read --lines N` | Alt-Screen allows `hc` to page-stitch and restore the viewport; this is screen reading, not a session log API. For published lineage, use read-only `hanu session log <sid>` (§3.1) |
 | Interrupt & exit | While busy, `Esc` / single `Ctrl+C` cancels the turn without exiting; when idle, `Esc` does not exit and double `Ctrl+C` within `1.5 s` on an empty prompt exits. With draft text, first `Ctrl+C` clears the draft |
 | Host environment | Bash inherits launch-time `HC_*` / `REX_*` variables without persisting them in cross-turn `env_delta` |
 
@@ -396,7 +401,7 @@ Body rendering expands TAB to 4 spaces; `/copy` commands and whole-body overlay 
 | **L1 `exec/bash`** | Timeout / candidate `env_delta` | Default `120 s`, max `86400 s` / `64 KiB`, `512` entries | Timeout/cancel sends `SIGTERM(-pgid)`, escalates to `SIGKILL` and reaps; delta overflow **discards the entire candidate snapshot**, keeping the previous one without truncation |
 | **L1 `provider`** | WS soft/hard/idle/ping; retries | Defaults `45m/53m/8m/25s`; `max_attempts <= 64` (default `8`), `max_delay_ms <= 300000` (default `30000`) | Rolls segments at request boundaries only; handshake fallback, backoff, and fail-fast rules in §3.2 |
 | **L1 `store`** | Draft & final closed projection | `8 MiB` | Rejected drafts saved to `.rejected` (oversize drafts keep bounded read prefix); if original baseline + turn cannot fit, head does not advance (§2.2) |
-| **L3 `config`** | Skills index (not scan time limit) | `64` entries / `160` codepoints each | Sorted, deduplicated; `hanu skills` warns on truncation |
+| **L3 `config`** | Skills index (not scan time limit) | `64` entries / `160` codepoints each | Sorted, deduplicated; `hanu skill list` warns on truncation |
 
 ### 6.2 Explicit Negative-Space Checklist
 
@@ -423,11 +428,11 @@ build.zig                    # Module DAG assembly, optional TUI, unit tests & n
 build.zig.zon                # Pinned lazy libvaxis dependency
 src/
 ├── model/{types,context,prompt,feedback,task}.zig                           # L0: values, lineage, projection, feedback, tasks
-├── store/{files,session,handoff}.zig                                        # L1: persistence & handoff
+├── store/{files,session,handoff,inventory}.zig                              # L1: persistence, handoff & read-only session inventory
 ├── provider/{probe,codec,segment,transport,wire_ws,wire_sse,catalog}.zig    # L1: Responses & catalog observation
 ├── exec/{bash,sink,snapshot}.zig                                            # L1: execution & snapshots
 ├── runtime/{engine,queue,background}.zig                                    # L2: control plane, mailbox & background slots
-├── app/{main,cli}.zig                                                       # L3: CLI & wiring
+├── app/{main,cli,objects,output}.zig                                        # L3: CLI grammar, object commands, table/JSON output & wiring
 ├── config/{config,skills,models,advisor,cache,files}.zig                    # L3: config, model catalog & Skills
 ├── term_proto/root.zig                                                      # L3: OSC encoding
 ├── headless/root.zig                                                        # L3: plain text / JSONL frontend
