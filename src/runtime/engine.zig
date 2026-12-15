@@ -1100,14 +1100,14 @@ pub fn run(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     _ = try r.drainBackground();
 }
 
-/// Take leading steering without consuming a later control. Return whether it
-/// can extend this turn without overtaking a queued control.
+/// Take leading steering without consuming a later control. Navigation must
+/// not discard steering that arrived before it at the end of a turn.
 pub fn takeSteering(r: *Runtime) !bool {
     while (r.queue.popCommandMatching(r.io, .steering)) |ev| {
         defer ev.release(r.gpa);
         try r.command(ev.data.command);
     }
-    return r.steered != 0 and !r.queue.hasCommands(r.io);
+    return r.steered != 0;
 }
 
 /// Owner-only between turns. Deferred navigation never drains past a user.

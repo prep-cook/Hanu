@@ -1186,7 +1186,7 @@ fn runFixture(dir: Io.Dir, launch: Launch, replies: []const TestPeer.Reply, code
     try peer.await(t.io);
 }
 
-test "steering at quiescence stays in one turn, before FIFO navigation" {
+test "steering queued before a rewind extends the same turn" {
     const t = std.testing;
     const Hook = struct {
         ctl: *Controller,
@@ -1195,15 +1195,12 @@ test "steering at quiescence stays in one turn, before FIFO navigation" {
         fn report(ctx: *anyopaque, e: rt.Report) !void {
             const h: *@This() = @ptrCast(@alignCast(ctx));
             try View.emit(h.ctl.v, e);
-            if (e == .connecting) {
-                h.requests += 1;
-                if (h.requests == 2) {
-                    try h.ctl.submit(.{ .branch = .{ .name = "chosen" } });
-                    try h.ctl.submit(.{ .rewind = .root });
-                }
+            if (e == .connecting) h.requests += 1;
+            if (e == .status and e.status == .done and h.requests == 1) {
+                try jsonInputLine(h.ctl, "{\"user\":\"A\"}", 1, false);
+                try jsonInputLine(h.ctl, "{\"control\":\"/rewind root\"}", 2, false);
+                try h.ctl.submit(.{ .branch = .{ .name = "chosen" } });
             }
-            if (e == .status and e.status == .done and h.requests == 1)
-                try h.ctl.submit(.{ .steer = "late steering" });
         }
     };
     const replies = [_]TestPeer.Reply{ TestPeer.complete(""), TestPeer.complete("") };
@@ -1226,12 +1223,12 @@ test "steering at quiescence stays in one turn, before FIFO navigation" {
     try peer.await(t.io);
     const text = out.written();
     try t.expectEqual(1, std.mem.count(u8, text, "\"result\":"));
-    try t.expect(std.mem.find(u8, text, "\"user\":\"late steering\"") != null);
+    try t.expect(std.mem.find(u8, text, "\"user\":\"A\"") != null);
     try t.expect(std.mem.find(u8, text, "\"input_tokens\":6,\"output_tokens\":4") != null);
     const result_at = std.mem.find(u8, text, "\"result\":").?;
     const branch_at = std.mem.find(u8, text, "\"action\":\"branch\"").?;
     const rewind_at = std.mem.find(u8, text, "\"action\":\"rewind\"").?;
-    try t.expect(result_at < branch_at and branch_at < rewind_at);
+    try t.expect(result_at < rewind_at and rewind_at < branch_at);
     try t.expectEqualStrings("chosen", rig.r.session.meta.branch);
     try t.expectEqual(m.NodeId.root, rig.r.session.meta.head);
 }
