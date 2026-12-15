@@ -1059,7 +1059,7 @@ fn moveTo(s: *View, offset: usize, bottom: usize) void {
 }
 
 pub const frame_ms = kit.frame_ms;
-const flower = kit.spin;
+const spinner = kit.spin;
 const bytes = cells.bytes;
 const tokens = cells.tokens;
 const duration = cells.duration;
@@ -1530,19 +1530,19 @@ fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock) !void 
         break :blk if (w.width < 38) kit.glyph.warn ++ " unknown /ack-effects" else try a.print(kit.glyph.warn ++ " effects unknown ({d}) · /ack-effects", .{s.unknown_effects});
     } else if (s.retry_at != 0) blk: {
         accent = pal.warning;
-        break :blk try a.print("{s} retry {d}/{d} in {d}ms ({s})", .{ flower(tick - s.began), s.retry_n, s.retry_max, @max(0, s.retry_at - tick), try Doc.single(a, s.retry_reason.items) });
+        break :blk try a.print("{s} retry {d}/{d} in {d}ms ({s})", .{ spinner(tick - s.began), s.retry_n, s.retry_max, @max(0, s.retry_at - tick), try Doc.single(a, s.retry_reason.items) });
     } else if (s.status == .@"error" or s.status == .blocked) blk: {
         accent = pal.@"error";
         break :blk try a.print(kit.glyph.warn ++ " {s} {s}", .{ @tagName(s.status), try Doc.single(a, s.problem.items) });
     } else if (s.status == .working) blk: {
-        accent = pal.warning;
+        accent = pal.accent;
         if (s.running) |i| {
             const b = &s.blocks.items[i];
             detail = try a.print(" · {s} · esc to interrupt", .{try duration(a, b.elapsed(tick))});
-            break :blk try a.print("{s} {s}", .{ flower(tick - s.began), try s.runningLabel(a, b) });
+            break :blk try a.print("{s} {s}", .{ spinner(tick - s.began), try s.runningLabel(a, b) });
         }
         detail = try a.print(" {s} · esc to interrupt", .{try duration(a, @intCast(@max(0, tick - s.began)))});
-        break :blk try a.print("{s} working", .{flower(tick - s.began)});
+        break :blk try a.print("{s} working", .{spinner(tick - s.began)});
     } else "";
     const warning = unknown_bg != 0 or s.unknown_effects != 0;
     const left = w;
@@ -1554,7 +1554,7 @@ fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock) !void 
     const label = if (available < 3) mem.sliceTo(state, ' ') else state;
     const room = theme.strip(left, 0, available);
     var used = pal.write(room, y, 0, label, .{ .fg = if (s.status == .working and s.retry_at == 0 and !warning) pal.text else accent });
-    if (s.status == .working and label.len != 0 and !warning and s.retry_at == 0) _ = pal.write(w, y, 0, flower(tick - s.began), .{ .fg = accent });
+    if (s.status == .working and label.len != 0 and !warning and s.retry_at == 0) _ = pal.write(w, y, 0, spinner(tick - s.began), .{ .fg = accent });
     if (detail.len != 0) used = kit.dim(pal, room, y, used, detail);
     if (show_steer) {
         if (used != 0 and reserved > steer.len + 1) used = kit.separator(pal, left, y, used, .default) else used += @intFromBool(used != 0);
@@ -2377,7 +2377,7 @@ test "header cell: the chick and three lines, one line when narrow" {
     try t.expect(mem.startsWith(u8, try rowText(a, theme.strip(w, 11, 97), 0), "Hanu Advisor 1d1fc56"));
 }
 
-test "cells: ❯ user bar, ◆ answer without a caption, ✻ folded thought and a dim turn summary" {
+test "cells: ❯ user bar, ◆ answer without a caption, ◇ folded thought and a dim turn summary" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -2394,7 +2394,7 @@ test "cells: ❯ user bar, ◆ answer without a caption, ✻ folded thought and 
     try ui.transcript(a, w, 0);
     try t.expectEqualStrings("❯ list the files", try rowText(a, w, 0));
     try t.expectEqual(pal.user_bg, w.readCell(59, 0).?.style.bg);
-    try t.expectEqualStrings("✻ Thought · 3 B (ctrl+o)", try rowText(a, w, 2));
+    try t.expectEqualStrings("◇ Thought · 3 B (ctrl+o)", try rowText(a, w, 2));
     try t.expectEqual(pal.muted, w.readCell(0, 2).?.style.fg);
     try t.expectEqualStrings("◆ done.", try rowText(a, w, 4));
     try t.expectEqual(pal.accent, w.readCell(0, 4).?.style.fg);
@@ -2407,7 +2407,7 @@ test "cells: ❯ user bar, ◆ answer without a caption, ✻ folded thought and 
     pal.canvas(w);
     try ui.transcript(a, w, 0);
 
-    try t.expectEqualStrings("✻ Thought", try rowText(a, w, 2));
+    try t.expectEqualStrings("◇ Thought", try rowText(a, w, 2));
     try t.expectEqualStrings("  │ why", try rowText(a, w, 3));
 }
 
@@ -2484,7 +2484,7 @@ test "working and retry breathe one cell per frame and static states do not anim
     const a = ar.allocator();
     const w = try testWindow(a, 110, 8);
     var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
-    const expected = [_][]const u8{ "·", "✢", "✳", "∗", "✻", "✽", "✻", "∗", "✳", "✢", "·" };
+    const expected = [_][]const u8{ "◇", "◈", "◆", "◈", "◇" };
     try ui.update(.{ .status = .{ .working = .{} } });
     for ([_]bool{ false, true }) |retry| {
         if (retry) try ui.update(.{ .retrying = .{
@@ -2502,7 +2502,7 @@ test "working and retry breathe one cell per frame and static states do not anim
             try t.expectEqualStrings(glyph, icon.char.grapheme);
             try t.expectEqual(1, icon.char.width);
             try t.expectEqual(1, theme.width(glyph));
-            try t.expectEqual(ui.palette().warning, icon.style.fg);
+            try t.expectEqual(if (retry) ui.palette().warning else ui.palette().accent, icon.style.fg);
             const label = if (retry) " retry 2/3 in " else try a.print(" working {d}s", .{@divFloor(elapsed, 1000)});
             try t.expect(mem.startsWith(u8, try rowText(a, w, 6), try a.print("{s}{s}", .{ glyph, label })));
         }

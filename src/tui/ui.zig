@@ -17,8 +17,8 @@ pub const glyph = struct {
     pub const elbow = "⎿";
     pub const task = "▸";
     pub const warn = "▲";
-    pub const background = "◇";
-    pub const thought = "✻";
+    /// Unfinished: a folded thought; the spinner breathes from it to `assistant`.
+    pub const thought = "◇";
     pub const ok = "✓";
     /// The thought rail and the queued inputs above the newest one.
     pub const gutter = "│";
@@ -32,7 +32,7 @@ pub const glyph = struct {
     pub const scrollbar = "▕";
     /// The selected row of every list: pickers, the `/` popup, Ctrl+R matches.
     pub const select = prompt;
-    pub const spinner = [_][]const u8{ "·", "✢", "✳", "∗", "✻", "✽", "✻", "∗", "✳", "✢" };
+    pub const spinner = [_][]const u8{ thought, "◈", assistant, "◈" };
 };
 
 pub const frame_ms = 250;
@@ -210,11 +210,10 @@ fn spelled(line: []const u8, needle: []const u8) bool {
 // alone, a piece being drawn, is flagged.
 test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
     const marks = [_][]const u8{
-        glyph.prompt, glyph.assistant, glyph.call,       glyph.queued,  glyph.elbow,
-        glyph.task,   glyph.warn,      glyph.background, glyph.thought, glyph.ok,
-        glyph.gutter, glyph.newest,    glyph.more,       glyph.rule,    glyph.scrollbar,
-        glyph.select,
-    } ++ glyph.spinner[1..6].*; // "·" is the separator's dot, matched as a piece
+        glyph.prompt, glyph.assistant, glyph.call,    glyph.queued,    glyph.elbow,
+        glyph.task,   glyph.warn,      glyph.thought, glyph.ok,        glyph.gutter,
+        glyph.newest, glyph.more,      glyph.rule,    glyph.scrollbar, glyph.select,
+    } ++ glyph.spinner;
     const pieces = [_][]const u8{ "\"" ++ glyph.ellipsis ++ "\"", "\"·\"", "\"" ++ glyph.sep ++ "\"", "\" ·\"", "\"· \"", ".rule(", ".fill(" };
     const files = .{
         .{ "cells.zig", @embedFile("cells.zig") },
