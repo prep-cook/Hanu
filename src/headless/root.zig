@@ -313,13 +313,6 @@ const Controller = struct {
         return line;
     }
 
-    fn waitRoom(c: *Controller) !void {
-        const io = c.r.io;
-        try c.turn_lock.lock(io);
-        defer c.turn_lock.unlock(io);
-        while (c.len == c.pending.len) try c.changed.wait(io, &c.turn_lock);
-    }
-
     fn submit(c: *Controller, cmd: rt.Command) !void {
         const io = c.r.io;
         try c.turn_lock.lock(io);
@@ -505,7 +498,8 @@ fn inputJson(c: *Controller, in: Io.File) !void {
     var number: usize = 1;
     var overflow = false;
     while (true) {
-        try c.waitRoom();
+        // Read through the next line even if the FIFO is full. A non-cancel
+        // line waits in submit; a cancel must reach the active turn first.
         const n = in.readStreaming(c.r.io, &.{&bytes}) catch |err| switch (err) {
             error.EndOfStream => break,
             else => return err,
@@ -1231,6 +1225,38 @@ test "steering queued before a rewind extends the same turn" {
     try t.expect(result_at < rewind_at and rewind_at < branch_at);
     try t.expectEqualStrings("chosen", rig.r.session.meta.branch);
     try t.expectEqual(m.NodeId.root, rig.r.session.meta.head);
+}
+
+test "a full pending FIFO still admits the next cancel" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var out: Io.Writer.Allocating = .init(a);
+    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var rig = try ControllerFixture.init(a, tmp.dir, &view);
+    defer rig.deinit();
+    var ctl: Controller = .{ .r = &rig.r, .v = &view };
+    defer ctl.deinit();
+    for (0..rt.steering_bound) |_| try ctl.submit(.{ .retry = false });
+    ctl.active = true;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "input", .data = "{\"cancel\":true}\n" });
+    const stdin = try tmp.dir.openFile(t.io, "input", .{});
+    defer stdin.close(t.io);
+    const Event = union(enum) { read: anyerror!void, timeout: Io.Cancelable!void };
+    var storage: [2]Event = undefined;
+    var race = Io.Select(Event).init(t.io, &storage);
+    defer race.cancelDiscard();
+    try race.concurrent(.read, inputJson, .{ &ctl, stdin });
+    try race.concurrent(.timeout, Io.sleep, .{ t.io, .fromSeconds(2), .awake });
+    switch (try race.await()) {
+        .read => |read| try read,
+        .timeout => return error.CancelStarved,
+    }
+    try t.expectEqual(130, try ctl.driveJson("never sent"));
+    try t.expectEqual(rt.steering_bound, std.mem.count(u8, out.written(), "\"retry_enabled\":false"));
 }
 
 test "post-cancel FIFO backpressures, then EOF drains every user in order" {
