@@ -230,8 +230,34 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash, expected: I
     const tmp = ar.allocator();
     const meta = try readMeta(s.meta_mem.allocator(), io, s.dir);
     if (!std.meta.eql(expected, try meta.identity())) return error.RoleMismatch;
+    // Validate every complete record and the selected reference BEFORE repairing the torn tail.
+    const checked = try s.validate(a, tmp, meta, base_env_hash);
+    if (checked.scan.end != checked.scan.good) {
+        try s.journal.setLength(io, checked.scan.good);
+        try s.journal.sync(io);
+    }
+    var next = meta;
+    next.unpublished = checked.excluded;
+    next.record_tip = s.ends.items[s.ends.items.len - 1];
+    next.epoch = try advance(meta.epoch);
+    next.status = .idle;
+    next.project(checked.snap);
+    try s.writeMeta(next);
+    try fs.atomic(io, s.working, "context.jsonl", checked.snap.bytes);
+    s.removeDraft(meta.epoch);
+    return s;
+}
+
+/// Recovery's checks of a stored session, without repairing anything. A null base hash
+/// skips the one check that depends on the caller's environment.
+fn validate(s: *Session, a: A, tmp: A, meta: Meta, base_env_hash: ?m.BlobHash) !struct {
+    scan: Scan,
+    excluded: []const m.NodeId,
+    snap: c.WorkingSnapshot,
+} {
     const scan = try s.scanJournal(a, null);
-    if (s.nodes.items.len == 0 or !s.nodes.items[0].kind.session_init.base_env_hash.eql(base_env_hash)) return error.BaseEnvironmentMismatch;
+    if (s.nodes.items.len == 0) return error.BaseEnvironmentMismatch;
+    if (base_env_hash) |h| if (!s.nodes.items[0].kind.session_init.base_env_hash.eql(h)) return error.BaseEnvironmentMismatch;
     s.meta = meta;
     if (meta.record_tip) |tip| if (!s.recordEnd(tip)) return error.InvalidMeta;
     var excluded: std.ArrayList(m.NodeId) = .empty;
@@ -261,24 +287,22 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash, expected: I
     const snap = try s.snapshot(tmp);
     if (snap.bytes.len + 128 * meta.pending_bg.len > c.max_bytes) return error.InvalidMeta;
     if (!snap.closed or !m.BlobHash.of(snap.bytes).eql(meta.context_hash)) return error.InvalidHead;
-    // Validate every complete record and the selected reference BEFORE repairing the torn tail.
-    if (scan.end != scan.good) {
-        try s.journal.setLength(io, scan.good);
-        try s.journal.sync(io);
-    }
-    var next = meta;
-    next.unpublished = excluded.items;
-    next.record_tip = s.ends.items[s.ends.items.len - 1];
-    next.epoch = try advance(meta.epoch);
-    next.status = .idle;
-    next.project(snap);
-    try s.writeMeta(next);
-    try fs.atomic(io, s.working, "context.jsonl", snap.bytes);
-    s.removeDraft(meta.epoch);
-    return s;
+    return .{ .scan = scan, .excluded = excluded.items, .snap = snap };
 }
 
-fn scanJournal(s: *Session, a: A, until: ?m.NodeId) !struct { end: u64, good: u64 } {
+/// Succeeds exactly when recovery would accept the session, identity and environment
+/// aside. Read-only and lock-free, like writeLog.
+pub fn verify(a: A, io: Io, dir: Io.Dir) !void {
+    var s = try handles(a, io, dir, .inspect);
+    defer s.close();
+    var ar = std.heap.ArenaAllocator.init(a);
+    defer ar.deinit();
+    _ = try s.validate(a, ar.allocator(), try readMeta(s.meta_mem.allocator(), io, s.dir), null);
+}
+
+const Scan = struct { end: u64, good: u64 };
+
+fn scanJournal(s: *Session, a: A, until: ?m.NodeId) !Scan {
     var offset: u64 = 0;
     var good: u64 = 0;
     var buf: [16384]u8 = undefined;

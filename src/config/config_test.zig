@@ -576,7 +576,7 @@ test "config set writes the user or project file and refuses user-only keys in t
     try config.set(g, t.io, tmp.dir, &env, "skills_dirs", "[\"skills\"]", .project);
     for ([_][]const u8{ "base_url", "api_key_env", "aa_api_key_env", "extra_headers" }) |name|
         try t.expectError(error.UserOnlyKey, config.set(g, t.io, tmp.dir, &env, name, "x", .project));
-    for ([_][2][]const u8{ .{ "theme", "Bad" }, .{ "retry.max_attempts", "0" }, .{ "store", "maybe" }, .{ "context_budget", "1.5" }, .{ "reasoning_effort", "huge" }, .{ "skills_dirs", "{}" } }) |bad|
+    for ([_][2][]const u8{ .{ "theme", "Bad" }, .{ "retry.max_attempts", "0" }, .{ "store", "maybe" }, .{ "context_budget", "1.5" }, .{ "reasoning_effort", "huge" }, .{ "skills_dirs", "{}" }, .{ "base_url", "not-a-url" }, .{ "api_key_env", "A=B" }, .{ "aa_api_key_env", "1X" } }) |bad|
         try t.expectError(error.InvalidConfig, config.set(g, t.io, tmp.dir, &env, bad[0], bad[1], .user));
     try t.expectError(error.UnknownKey, config.set(g, t.io, tmp.dir, &env, "nope", "1", .user));
     const user = try tmp.dir.readFileAlloc(t.io, ".config/hanu/config.json", g, .unlimited);

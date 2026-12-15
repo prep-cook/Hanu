@@ -193,12 +193,13 @@ fn columnsOf(c: u21) usize {
     return if (joining(c)) 0 else @as(usize, 1) + @intFromBool(wide(c));
 }
 
-/// Combining marks, variation selectors and the zero-width joiner extend the
-/// previous character; a cut never separates them from it.
+/// Combining marks, variation selectors, emoji skin tones and the zero-width joiner
+/// extend the previous character; a cut never separates them from it.
 fn joining(c: u21) bool {
     const ranges = [_][2]u21{
-        .{ 0x300, 0x36f },   .{ 0x1ab0, 0x1aff }, .{ 0x1dc0, 0x1dff }, .{ 0x200d, 0x200d },
-        .{ 0x20d0, 0x20ff }, .{ 0xfe00, 0xfe0f }, .{ 0xfe20, 0xfe2f }, .{ 0xe0100, 0xe01ef },
+        .{ 0x300, 0x36f },     .{ 0x1ab0, 0x1aff }, .{ 0x1dc0, 0x1dff }, .{ 0x200d, 0x200d },
+        .{ 0x20d0, 0x20ff },   .{ 0xfe00, 0xfe0f }, .{ 0xfe20, 0xfe2f }, .{ 0x1f3fb, 0x1f3ff },
+        .{ 0xe0100, 0xe01ef },
     };
     for (ranges) |r| if (c >= r[0] and c <= r[1]) return true;
     return false;
@@ -209,7 +210,8 @@ fn wide(c: u21) bool {
         .{ 0x1100, 0x115f },   .{ 0x2e80, 0x303e },   .{ 0x3041, 0x33ff },   .{ 0x3400, 0x4dbf },
         .{ 0x4e00, 0x9fff },   .{ 0xa000, 0xa4cf },   .{ 0xac00, 0xd7a3 },   .{ 0xf900, 0xfaff },
         .{ 0xfe30, 0xfe4f },   .{ 0xff00, 0xff60 },   .{ 0xffe0, 0xffe6 },   .{ 0x1f300, 0x1f64f },
-        .{ 0x1f900, 0x1f9ff }, .{ 0x20000, 0x2fffd }, .{ 0x30000, 0x3fffd },
+        .{ 0x1f680, 0x1f6ff }, .{ 0x1f7e0, 0x1f7eb }, .{ 0x1f900, 0x1f9ff }, .{ 0x1fa70, 0x1faff },
+        .{ 0x20000, 0x2fffd }, .{ 0x30000, 0x3fffd },
     };
     for (ranges) |r| if (c >= r[0] and c <= r[1]) return true;
     return false;
@@ -336,4 +338,12 @@ test "JSON keeps column names as keys and typed values" {
         \\{"id":"m\n","window":200000,"efforts":["low","high"],"notes":null,"last_activity":"2025-12-15T08:30:12Z","budget":0.25}
         \\
     , out.written());
+}
+
+test "emoji count two columns and a skin tone stays with its base" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    for ([_]Text{ "\u{1f680}", "\u{1fa77}", "\u{1f7e0}", "\u{1f44d}\u{1f3fd}" }) |e| try t.expectEqual(2, width(e));
+    try t.expectEqualStrings("\u{1f44d}\u{1f3fd}…", try clip(ar.allocator(), "\u{1f44d}\u{1f3fd}\u{1f44d}\u{1f3fd}", 3));
 }

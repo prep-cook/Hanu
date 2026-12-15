@@ -31,7 +31,8 @@ pub const Salvage = struct {
     batches: []const Batch,
     /// Root to head through every parsed batch; unverified batches only link it.
     lineage: []const Step,
-    reaches_root: bool,
+    /// Recovery would accept the session as it stands.
+    complete: bool,
     bad: []const Bad,
     journal_mtime_ms: ?i64,
 
@@ -40,12 +41,6 @@ pub const Salvage = struct {
     /// Published nodes of verified batches in journal order.
     fn each(sv: *const Salvage, f: anytype) void {
         for (sv.batches) |b| if (b.verified and b.published) for (b.nodes) |*n| f.visit(n);
-    }
-
-    pub fn complete(sv: *const Salvage) bool {
-        if (sv.meta == null or !sv.reaches_root or sv.bad.len != 0) return false;
-        for (sv.lineage) |step| if (!sv.batches[step.batch].verified) return false;
-        return true;
     }
 };
 
@@ -74,7 +69,7 @@ pub fn read(a: A, io: Io, dir: Io.Dir) !Salvage {
         .meta_error = meta_error,
         .batches = batches.items,
         .lineage = &.{},
-        .reaches_root = false,
+        .complete = if (S.verify(a, io, dir)) true else |err| if (err == error.OutOfMemory) return err else false,
         .bad = bad.items,
         .journal_mtime_ms = mtime,
     };
@@ -142,19 +137,14 @@ fn walk(a: A, sv: *Salvage, head: u64) !void {
         }
     };
     var steps: std.ArrayList(Salvage.Step) = .empty;
-    var at: ?u64 = head;
-    while (at) |id| {
-        const step = index.get(id) orelse break;
+    var at = head;
+    while (index.get(at)) |step| {
         try steps.append(a, step);
-        const parent = step.node.parent_id orelse {
-            at = null;
-            break;
-        };
+        const parent = step.node.parent_id orelse break;
         // Parents strictly precede children; anything else is not a lineage.
-        if (@backingInt(parent) >= id) break;
+        if (@backingInt(parent) >= at) break;
         at = @backingInt(parent);
     }
-    sv.reaches_root = at == null;
     mem.reverse(Salvage.Step, steps.items);
     sv.lineage = steps.items;
 }
@@ -195,12 +185,23 @@ fn root(sv: *const Salvage) ?*const m.EventNode {
     return null;
 }
 
-pub fn summarize(a: A, id: []const u8, sv: *const Salvage, name: ?[]const u8) !Summary {
+/// The newest node time, or the journal time for a session with no turn yet.
+fn activity(sv: *const Salvage) ?i64 {
     const Scan = struct {
         last: i64 = 0,
-        first: ?[]const u8 = null,
         fn visit(s: *@This(), n: *const m.EventNode) void {
             s.last = @max(s.last, n.ts_ms);
+        }
+    };
+    var found: Scan = .{};
+    sv.each(&found);
+    return if (found.last > 0) found.last else sv.journal_mtime_ms;
+}
+
+pub fn summarize(a: A, id: []const u8, sv: *const Salvage, name: ?[]const u8) !Summary {
+    const Scan = struct {
+        first: ?[]const u8 = null,
+        fn visit(s: *@This(), n: *const m.EventNode) void {
             if (s.first == null and n.kind == .user_message) s.first = n.kind.user_message.text;
         }
     };
@@ -211,8 +212,7 @@ pub fn summarize(a: A, id: []const u8, sv: *const Salvage, name: ?[]const u8) !S
     return .{
         .id = try a.dupe(u8, id),
         .name = if (name) |v| try a.dupe(u8, v) else null,
-        // A session with no turn yet has no node time; its journal time stands in.
-        .last_activity_ms = if (found.last > 0) found.last else sv.journal_mtime_ms,
+        .last_activity_ms = activity(sv),
         .role = if (md) |v| v.role orelse .agent else null,
         .model = if (init) |v| try a.dupe(u8, v.model) else null,
         .first_message = if (found.first) |text| try a.dupe(u8, firstLine(text)) else null,
@@ -221,7 +221,7 @@ pub fn summarize(a: A, id: []const u8, sv: *const Salvage, name: ?[]const u8) !S
         .head = if (md) |v| @backingInt(v.head) else null,
         .branch = if (md) |v| try a.dupe(u8, v.branch) else null,
         .turns = if (md) |v| v.turn_count else null,
-        .complete = sv.complete(),
+        .complete = sv.complete,
     };
 }
 
@@ -254,6 +254,13 @@ fn newer(_: void, x: Summary, y: Summary) bool {
     return if (p != q) p > q else mem.lessThan(u8, x.id, y.id);
 }
 
+/// Session directory names: the ids `--session-id` accepts.
+pub fn validId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 64) return false;
+    for (id) |b| if (!std.ascii.isAlphanumeric(b) and b != '-' and b != '_') return false;
+    return true;
+}
+
 /// True while a writer holds the journal lock (a live or starting session).
 pub fn running(io: Io, dir: Io.Dir) !bool {
     const f = dir.openFile(io, "session.jsonl", .{ .lock = .exclusive, .lock_nonblocking = true, .follow_symlinks = false }) catch |err| switch (err) {
@@ -265,17 +272,46 @@ pub fn running(io: Io, dir: Io.Dir) !bool {
     return false;
 }
 
-/// Delete one session directory while holding its journal lock; a locked session stays.
+/// A session directory opened under its journal lock, the lock a running Hanu holds.
+const Held = struct {
+    dir: Io.Dir,
+    journal: Io.File,
+
+    /// No journal means the session is still starting (or never started): nothing to lock.
+    fn take(io: Io, sessions: Io.Dir, id: []const u8) !Held {
+        const dir = try sessions.openDir(io, id, .{ .follow_symlinks = false });
+        errdefer dir.close(io);
+        const journal = dir.openFile(io, "session.jsonl", .{ .lock = .exclusive, .lock_nonblocking = true, .follow_symlinks = false }) catch |err| return switch (err) {
+            error.WouldBlock => error.SessionRunning,
+            error.FileNotFound => error.NoJournal,
+            else => err,
+        };
+        return .{ .dir = dir, .journal = journal };
+    }
+
+    fn release(h: Held, io: Io) void {
+        h.journal.close(io);
+        h.dir.close(io);
+    }
+};
+
+/// Delete one session directory while holding its journal lock.
 pub fn remove(io: Io, sessions: Io.Dir, id: []const u8) !void {
-    const dir = try sessions.openDir(io, id, .{ .follow_symlinks = false });
-    defer dir.close(io);
-    const journal: ?Io.File = dir.openFile(io, "session.jsonl", .{ .lock = .exclusive, .lock_nonblocking = true, .follow_symlinks = false }) catch |err| switch (err) {
-        error.WouldBlock => return error.SessionRunning,
-        error.FileNotFound => null,
-        else => return err,
-    };
-    defer if (journal) |f| f.close(io);
+    const held = try Held.take(io, sessions, id);
+    defer held.release(io);
     try sessions.deleteTree(io, id);
+}
+
+/// Delete a session last active before `cutoff_ms`, judged under its journal lock so a
+/// session resumed meanwhile stays. Only a valid id with a journal is ever a candidate.
+pub fn removeIdle(a: A, io: Io, sessions: Io.Dir, id: []const u8, cutoff_ms: i64) !bool {
+    if (!validId(id)) return false;
+    const held = Held.take(io, sessions, id) catch |err| return if (err == error.NoJournal) false else err;
+    defer held.release(io);
+    const sv = try read(a, io, held.dir);
+    if ((activity(&sv) orelse return false) >= cutoff_ms) return false;
+    try sessions.deleteTree(io, id);
+    return true;
 }
 
 /// One entry per command in the lineage, or one marker per unverified batch on it.
@@ -295,6 +331,7 @@ pub const Command = struct {
 pub const Export = struct {
     session_id: []const u8,
     status: ?[]const u8,
+    meta_error: ?[]const u8,
     complete: bool,
     launch_path: ?[]const u8,
     role: ?m.Role,
@@ -340,7 +377,8 @@ pub fn exportOf(a: A, id: []const u8, sv: *const Salvage) !Export {
     return .{
         .session_id = id,
         .status = if (md) |v| @tagName(v.status) else null,
-        .complete = sv.complete(),
+        .meta_error = sv.meta_error,
+        .complete = sv.complete,
         .launch_path = if (init) |v| v.initial_shell.cwd else null,
         .role = if (md) |v| v.role orelse .agent else null,
         .model = if (init) |v| v.model else null,
@@ -493,4 +531,87 @@ test "a corrupt batch is marked incomplete, not skipped, and later batches still
     try t.expectEqualStrings("third", e.last_answer.?);
     const row = try summarize(a, "sid", &sv, null);
     try t.expect(!row.complete and row.last_activity_ms.? == 30);
+}
+
+test "a session directory without a journal is never removed" {
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "starting", .fromMode(0o700));
+    try t.expectError(error.NoJournal, remove(t.io, tmp.dir, "starting"));
+    (try tmp.dir.openDir(t.io, "starting", .{})).close(t.io);
+}
+
+test "prune takes only idle sessions with a valid id and a journal, judged under the lock" {
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try tmp.dir.createDir(t.io, "starting", .fromMode(0o700));
+    for ([_][]const u8{ "backup.old", "idle", "resumed" }) |id| {
+        const dir = try tmp.dir.createDirPathOpen(t.io, id, .{});
+        defer dir.close(t.io);
+        var s = try S.create(t.allocator, t.io, dir, testInit("/"), .agent);
+        defer s.close();
+        try testTurn(&s, a, "x", "true", 0, "ok", 10);
+        // Resumed after a listing that saw it idle.
+        if (mem.eql(u8, id, "resumed")) try testTurn(&s, a, "y", "true", 0, "ok", 30);
+    }
+    for ([_][]const u8{ "starting", "backup.old", "idle", "resumed" }) |id|
+        try t.expectEqual(mem.eql(u8, id, "idle"), try removeIdle(a, t.io, tmp.dir, id, 20));
+    try t.expectError(error.FileNotFound, tmp.dir.openDir(t.io, "idle", .{}));
+    for ([_][]const u8{ "starting", "backup.old", "resumed" }) |id| (try tmp.dir.openDir(t.io, id, .{})).close(t.io);
+}
+
+test "a session is complete exactly when recovery accepts it" {
+    const Case = enum { intact, torn, duplicate, tip };
+    for (std.enums.values(Case)) |case| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        {
+            var s = try S.create(t.allocator, t.io, tmp.dir, testInit("/work"), .agent);
+            defer s.close();
+            try testTurn(&s, a, "one", "echo one", 0, "first", 10);
+            try testTurn(&s, a, "two", "echo two", 0, "second", 20);
+        }
+        const journal = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+        const first = journal[0 .. mem.findScalar(u8, journal, '\n').? + 1];
+        const meta = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
+        switch (case) {
+            .intact => {},
+            .torn => try tmp.dir.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = try a.print("{s}{{\"torn", .{journal}) }),
+            .duplicate => try tmp.dir.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = try a.print("{s}{s}", .{ first, journal }) }),
+            .tip => {
+                const moved = try mem.replaceOwned(u8, a, meta, "\"record_tip\":8", "\"record_tip\":9");
+                try t.expect(!mem.eql(u8, moved, meta));
+                try tmp.dir.writeFile(t.io, .{ .sub_path = "meta.json", .data = moved });
+            },
+        }
+        const sv = try read(a, t.io, tmp.dir);
+        const accepted = if (S.recover(t.allocator, t.io, tmp.dir, m.BlobHash.of("base"), try S.inspectIdentity(a, t.io, tmp.dir))) |r| blk: {
+            var s = r;
+            s.close();
+            break :blk true;
+        } else |_| false;
+        try t.expectEqual(case == .intact or case == .torn, accepted);
+        try t.expectEqual(accepted, (try exportOf(a, "sid", &sv)).complete);
+    }
+}
+
+test "export reports an unreadable meta file" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, testInit("/work"), .agent);
+        defer s.close();
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "meta.json", .data = "{" });
+    const json = try std.json.Stringify.valueAlloc(a, try exportOf(a, "sid", &try read(a, t.io, tmp.dir)), .{});
+    try t.expect(mem.find(u8, json, "\"meta_error\":\"InvalidMeta\"") != null);
 }

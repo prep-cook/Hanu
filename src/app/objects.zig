@@ -111,15 +111,15 @@ fn session(cx: Context, args: cli.Args, c: cli.Command) !u8 {
         const now = Io.Clock.real.now(cx.io).toMilliseconds();
         const cutoff = now - @as(i64, @intCast(@min(args.older_s, std.math.maxInt(i64) / 1000))) * 1000;
         for (all) |s| {
-            if ((s.last_activity_ms orelse 0) >= cutoff) continue;
-            inv.remove(cx.io, root.?, s.id) catch |err| switch (err) {
+            if ((s.last_activity_ms orelse continue) >= cutoff) continue;
+            const removed = inv.removeIdle(a, cx.io, root.?, s.id, cutoff) catch |err| switch (err) {
                 error.SessionRunning => {
                     try cx.err.print("skipped {s}: running\n", .{s.id});
                     continue;
                 },
                 else => return err,
             };
-            try cx.out.print("removed {s}\n", .{s.id});
+            if (removed) try cx.out.print("removed {s}\n", .{s.id});
         }
         return 0;
     }
@@ -128,6 +128,10 @@ fn session(cx: Context, args: cli.Args, c: cli.Command) !u8 {
         inv.remove(cx.io, parent, id) catch |err| switch (err) {
             error.SessionRunning => {
                 try cx.err.print("error: session '{s}' is running; not removed\n", .{id});
+                return 1;
+            },
+            error.NoJournal => {
+                try cx.err.print("error: session '{s}' has no journal yet (starting, or never started); not removed\n", .{id});
                 return 1;
             },
             error.FileNotFound => return missing(cx, id),
@@ -164,6 +168,7 @@ fn session(cx: Context, args: cli.Args, c: cli.Command) !u8 {
 fn markdown(w: *Writer, e: inv.Export) !void {
     try w.print("# Session {s}\n\n", .{e.session_id});
     try w.print("- Status: {s}\n- Complete: {s}\n", .{ e.status orelse "unknown", if (e.complete) "yes" else "no" });
+    if (e.meta_error) |err| try w.print("- Meta: unreadable ({s})\n", .{err});
     try w.print("- Launch path: {s}\n- Role: {s}\n- Model: {s}\n", .{ e.launch_path orelse "unknown", if (e.role) |r| @tagName(r) else "unknown", e.model orelse "unknown" });
     if (e.branch) |b| try w.print("- Branch: {s}, head {?d}\n", .{ b, e.head });
     if (e.usage) |u| try w.print("- Usage: {d} turns; tokens in {d}, cached {d}, out {d}\n", .{ u.turn, u.input, u.cached, u.output });

@@ -131,7 +131,7 @@ def objects():
     intact = journal.read_bytes()
     journal.write_bytes(intact + b'{"torn')
     export = json.loads(at('/', *here, 'session', 'export', 'frozen').stdout)
-    assert (export['launch_path'], export['head'], export['last_answer'], export['complete']) == (str(project), 6, 'done', False)
+    assert (export['launch_path'], export['head'], export['last_answer'], export['complete']) == (str(project), 6, 'done', True)
     assert [c['exit_code'] for c in export['commands']] == [0] and export['incomplete'] == [{'line': 5, 'reason': 'Truncated'}]
     assert '## Commands' in at(str(project), 'session', 'export', 'frozen', '-f', 'md').stdout
     journal.write_bytes(intact)

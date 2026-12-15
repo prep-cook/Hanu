@@ -413,9 +413,7 @@ fn checkTask(a: std.mem.Allocator, args: []const Text, diag: *Diag) (Usage || st
 }
 
 fn sessionId(id: Text) !Text {
-    if (id.len == 0 or id.len > 64) return error.InvalidSession;
-    for (id) |b| if (!std.ascii.isAlphanumeric(b) and b != '-' and b != '_') return error.InvalidSession;
-    return id;
+    return if (runtime.inventory.validId(id)) id else error.InvalidSession;
 }
 
 /// Printable UTF-8 up to the stored limit: names land in tables and file contents.
@@ -453,7 +451,7 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
     // -C applies before everything else, so it must come first.
     if (i < argv.len and options.get(argv[i]) == .cwd) {
         diag.arg = argv[i];
-        if (i + 1 >= argv.len) return error.MissingOptionValue;
+        if (i + 1 >= argv.len or std.mem.startsWith(u8, argv[i + 1], "-")) return error.MissingOptionValue;
         args.cwd = argv[i + 1];
         i += 2;
     }
@@ -1224,6 +1222,7 @@ test "new sessions take a name and a caller-chosen id; -C comes first" {
     try t.expectError(error.MisplacedOption, testParse(a, &.{ "hanu", "session", "list", "-C", "/w" }, false));
     try t.expectError(error.MisplacedOption, testParse(a, &.{ "hanu", "-p", "x", "--cwd", "/w" }, false));
     try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "-C" }, false));
+    try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "-C", "--help" }, false));
     // -C alone behaves like a bare hanu: help without a terminal, the TUI with one.
     try t.expect((try testParse(a, &.{ "hanu", "-C", "/w" }, false)).action == .help);
     try t.expectEqualStrings("/w", (try testParse(a, &.{ "hanu", "-C", "/w" }, true)).cwd.?);

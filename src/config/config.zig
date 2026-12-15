@@ -368,16 +368,8 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         s.context_budget = try budget.resolve(s.context_window);
         s.reasoning_effort = try entry.select(effort);
     }
-    try s.retry.validate();
-    if (s.ws_soft_ttl_s == 0 or s.ws_idle_ttl_s == 0) return error.InvalidConfig;
-    if (!models.validId(s.model) or s.api_key_env.len == 0 or mem.findAny(u8, s.api_key_env, "=\x00") != null) return error.InvalidConfig;
-    if (mem.eql(u8, s.api_key_env, s.aa_api_key_env) or mem.eql(u8, s.api_key_env, default_aa_env)) return error.InvalidConfig;
-    if (purpose != .probe) {
-        if (s.aa_api_key_env.len == 0 or s.aa_api_key_env.len > 128 or std.ascii.isDigit(s.aa_api_key_env[0])) return error.InvalidConfig;
-        for (s.aa_api_key_env) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidConfig;
-    }
+    const urls = try validate(arena, s, purpose);
     const cache_dir = location(env, "XDG_CACHE_HOME", home, ".cache/hanu");
-    const urls = try endpoints(arena, s.base_url);
     return .{
         .settings = s,
         .directory = dir,
@@ -387,6 +379,19 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         .config_dir = config_dir,
         .session_root = if (purpose == .run) try sessionRoot(arena, io, project, env) else null,
     };
+}
+
+/// The checks every resolved configuration passes, ending with the endpoints.
+fn validate(arena: Allocator, s: Settings, purpose: Purpose) !Endpoints {
+    try s.retry.validate();
+    if (s.ws_soft_ttl_s == 0 or s.ws_idle_ttl_s == 0) return error.InvalidConfig;
+    if (!models.validId(s.model) or s.api_key_env.len == 0 or mem.findAny(u8, s.api_key_env, "=\x00") != null) return error.InvalidConfig;
+    if (mem.eql(u8, s.api_key_env, s.aa_api_key_env) or mem.eql(u8, s.api_key_env, default_aa_env)) return error.InvalidConfig;
+    if (purpose != .probe) {
+        if (s.aa_api_key_env.len == 0 or s.aa_api_key_env.len > 128 or std.ascii.isDigit(s.aa_api_key_env[0])) return error.InvalidConfig;
+        for (s.aa_api_key_env) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidConfig;
+    }
+    return endpoints(arena, s.base_url);
 }
 
 pub fn sessionRoot(arena: Allocator, io: Io, project: Io.Dir, env: *const Env) !?[]const u8 {
@@ -540,8 +545,7 @@ pub fn set(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, name: []c
     var s: Settings = .{};
     var layer: Layer = .{};
     s.apply(arena, bytes, &layer, target == .user, .run) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
-    s.retry.validate() catch return error.InvalidConfig;
-    if (s.ws_soft_ttl_s == 0 or s.ws_idle_ttl_s == 0 or !models.validId(s.model)) return error.InvalidConfig;
+    _ = validate(arena, s, .run) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
     if (layer.effort) |v| if (std.meta.stringToEnum(models.Effort, v) == null) return error.InvalidConfig;
     var file = try dir.createFileAtomic(io, "config.json", .{ .replace = true, .permissions = files.private });
     defer file.deinit(io);
