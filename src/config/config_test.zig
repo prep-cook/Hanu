@@ -291,6 +291,41 @@ fn expectRoute(s: anytype, comptime key: []const u8, want: []const u8) !void {
     try t.expectEqualStrings(want, got[0].value);
 }
 
+test "worker source is user-only even with an environment override" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"worker_api_key_env\":\"LOCAL\"}" });
+    try env.put("HANU_WORKER_API_KEY_ENV", "OVERRIDE");
+    try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
+    try tmp.dir.deleteFile(t.io, ".hanu/config.json");
+    try config.set(a, t.io, tmp.dir, &env, "worker_api_key_env", "SOURCE", .user);
+    for ([_][]const u8{ "\"OVERRIDE\"", "\"SOURCE\"" }) |want| {
+        const items = try config.explain(a, t.io, tmp.dir, &env);
+        try t.expectEqualStrings(want, item(items, "worker_api_key_env").value);
+        _ = env.swapRemove("HANU_WORKER_API_KEY_ENV");
+    }
+}
+
+test "worker source cannot alias credentials or reserved launch names" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HANU_AA_API_KEY_ENV", "AA");
+    for ([_][]const u8{ "", "A=B", "PARENT", "AA", config.default_aa_env, "HANU_WORKER_KEY", "HANU_API_KEY_ENV", "HANU_CONTEXT_FILE", "HANU_TASK_X", "HANU_NOTE_FILE", "HANU_AGENT_X", "HANU_MAX_X", "HANU_TIMEOUT", "HANU_HARD_LIMITS" }) |name| {
+        try env.put("HANU_WORKER_API_KEY_ENV", name);
+        try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{ "--api-key-env", "PARENT" }, .run));
+    }
+}
+
 test "context budget resolves against the final window after all four layers merge" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -574,7 +609,7 @@ test "config set writes the user or project file and refuses user-only keys in t
     try config.set(g, t.io, tmp.dir, &env, "base_url", "https://gw/v1", .user);
     try config.set(g, t.io, tmp.dir, &env, "context_budget", "1000", .project);
     try config.set(g, t.io, tmp.dir, &env, "skills_dirs", "[\"skills\"]", .project);
-    for ([_][]const u8{ "base_url", "api_key_env", "aa_api_key_env", "extra_headers" }) |name|
+    for ([_][]const u8{ "base_url", "api_key_env", "aa_api_key_env", "worker_api_key_env", "extra_headers" }) |name|
         try t.expectError(error.UserOnlyKey, config.set(g, t.io, tmp.dir, &env, name, "x", .project));
     for ([_][2][]const u8{ .{ "theme", "Bad" }, .{ "retry.max_attempts", "0" }, .{ "store", "maybe" }, .{ "context_budget", "1.5" }, .{ "reasoning_effort", "huge" }, .{ "skills_dirs", "{}" }, .{ "base_url", "not-a-url" }, .{ "api_key_env", "A=B" }, .{ "aa_api_key_env", "1X" } }) |bad|
         try t.expectError(error.InvalidConfig, config.set(g, t.io, tmp.dir, &env, bad[0], bad[1], .user));

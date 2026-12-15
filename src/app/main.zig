@@ -229,6 +229,15 @@ fn startFailure(json: bool, out: *std.Io.Writer, err: anyerror) !u8 {
     return headless.startCode(err);
 }
 
+fn workerKey(env: *const std.process.Environ.Map, parent: []const u8, source: ?[]const u8) !?[]const u8 {
+    const name = source orelse return null;
+    if (std.mem.eql(u8, parent, "HANU_WORKER_KEY")) return null;
+    const value = env.get(name) orelse return error.InvalidConfig;
+    if (value.len == 0) return error.InvalidConfig;
+    if (std.mem.eql(u8, value, env.get(parent) orelse "")) return error.SameWorkerKey;
+    return value;
+}
+
 fn checkCredential(key: []const u8, interactive: bool, json: bool, prompt: ?[]const u8, control: ?runtime.Command, w: *std.Io.Writer) !?u8 {
     if (key.len != 0 or interactive or control != null or (prompt == null and !json)) return null;
     if (json) {
@@ -301,6 +310,31 @@ fn newest(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map,
         if (!try runtime.inventory.running(io, dir)) return s.id;
     }
     return null;
+}
+
+test "worker key must be present, nonempty and different from the parent" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PARENT", "fixture");
+    try t.expectError(error.InvalidConfig, workerKey(&env, "PARENT", "SOURCE"));
+    try env.put("SOURCE", "");
+    try t.expectError(error.InvalidConfig, workerKey(&env, "PARENT", "SOURCE"));
+    try env.put("SOURCE", "fixture");
+    try t.expectError(error.SameWorkerKey, workerKey(&env, "PARENT", "SOURCE"));
+    try env.put("SOURCE", "distinct");
+    try t.expectEqualStrings("distinct", (try workerKey(&env, "PARENT", "SOURCE")).?);
+}
+
+test "an inherited worker key never authorizes another generation" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("HANU_WORKER_KEY", "fixture");
+    try t.expect(try workerKey(&env, "PARENT", null) == null);
+    try t.expect(try workerKey(&env, "HANU_WORKER_KEY", "SOURCE") == null);
+    try env.put("SOURCE", "other");
+    try t.expect(try workerKey(&env, "HANU_WORKER_KEY", "SOURCE") == null);
 }
 
 test "missing credential is one schema-2 start error for prompt and idle JSON" {

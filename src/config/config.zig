@@ -102,6 +102,7 @@ const Patch = struct {
     } = .{},
     base_url: ?[]const u8 = null,
     api_key_env: ?[]const u8 = null,
+    worker_api_key_env: ?[]const u8 = null,
     model: ?[]const u8 = null,
     context_window: ?u64 = null,
     context_budget: struct {
@@ -129,6 +130,7 @@ const Settings = struct {
     theme: []const u8 = "main",
     base_url: []const u8 = "http://127.0.0.1:8317/v1",
     api_key_env: []const u8 = "HANU_API_KEY",
+    worker_api_key_env: ?[]const u8 = null,
     aa_api_key_env: []const u8 = default_aa_env,
     model: []const u8 = "gpt-5.4",
     context_window: u64 = 0,
@@ -161,6 +163,10 @@ const Settings = struct {
         try s.apply(arena, bytes, layer, user, purpose);
     }
 
+    pub fn credentialNames(s: *const Settings) [3][]const u8 {
+        return .{ default_aa_env, s.aa_api_key_env, s.api_key_env };
+    }
+
     fn apply(s: *Settings, arena: Allocator, bytes: []const u8, layer: *Layer, user: bool, purpose: Purpose) !void {
         // Diagnostics parse only what they consume; a broken run budget or AA
         // configuration must not disable the local index or transport probe.
@@ -174,7 +180,7 @@ const Settings = struct {
             else => return err,
         };
         // Repo-controlled config must not choose the request destination, key, or headers.
-        if (!user) inline for (.{ "base_url", "api_key_env", "extra_headers", "aa_api_key_env" }) |k|
+        if (!user) inline for (.{ "base_url", "api_key_env", "extra_headers", "aa_api_key_env", "worker_api_key_env" }) |k|
             if (@field(patch, k) != null) return error.InvalidConfig;
         if (patch.theme.value) |name| s.theme = name;
         if (patch.aa_api_key_env) |v| s.aa_api_key_env = v;
@@ -184,7 +190,7 @@ const Settings = struct {
             .window = patch.context_window,
             .effort = patch.reasoning_effort,
         };
-        inline for (.{ "base_url", "api_key_env", "model", "transport", "skills_dirs", "store", "handoff_note", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
+        inline for (.{ "base_url", "api_key_env", "worker_api_key_env", "model", "transport", "skills_dirs", "store", "handoff_note", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
             if (@field(patch, k)) |v| {
                 @field(s, k) = v;
             };
@@ -357,6 +363,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         if (env.get("HANU_TRANSPORT")) |v| s.transport = try parseTransport(v);
     }
     if (purpose == .run) {
+        s.worker_api_key_env = env.get("HANU_WORKER_API_KEY_ENV") orelse s.worker_api_key_env;
         if (env.get("HANU_CONTEXT_WINDOW")) |v| layers[2].window = try std.fmt.parseUnsigned(u64, v, 10);
         if (env.get("HANU_CONTEXT_BUDGET")) |v| layers[2].budget = try SoftBudget.parse(v);
         if (env.get("HANU_THEME")) |v| s.theme = try themeName(v);
@@ -447,6 +454,9 @@ fn validate(arena: Allocator, s: Settings, purpose: Purpose) !Endpoints {
     if (s.ws_soft_ttl_s == 0 or s.ws_idle_ttl_s == 0) return error.InvalidConfig;
     if (!models.validId(s.model) or s.api_key_env.len == 0 or mem.findAny(u8, s.api_key_env, "=\x00") != null) return error.InvalidConfig;
     if (mem.eql(u8, s.api_key_env, s.aa_api_key_env) or mem.eql(u8, s.api_key_env, default_aa_env)) return error.InvalidConfig;
+    if (s.worker_api_key_env) |name| {
+        if (name.len == 0 or mem.findAny(u8, name, "=\x00") != null or @import("hanu_model").reservedEnv(name, &s.credentialNames())) return error.InvalidConfig;
+    }
     if (purpose != .probe) {
         if (s.aa_api_key_env.len == 0 or s.aa_api_key_env.len > 128 or std.ascii.isDigit(s.aa_api_key_env[0])) return error.InvalidConfig;
         for (s.aa_api_key_env) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidConfig;
@@ -478,6 +488,7 @@ pub const Key = struct {
 pub const keys = [_]Key{
     .{ .name = "base_url", .env = "HANU_BASE_URL", .kind = .string, .user_only = true },
     .{ .name = "api_key_env", .env = "HANU_API_KEY_ENV", .kind = .string, .user_only = true },
+    .{ .name = "worker_api_key_env", .env = "HANU_WORKER_API_KEY_ENV", .kind = .string, .user_only = true },
     .{ .name = "aa_api_key_env", .env = "HANU_AA_API_KEY_ENV", .kind = .string, .user_only = true },
     .{ .name = "extra_headers", .env = "HANU_EXTRA_HEADERS", .kind = .headers, .user_only = true },
     .{ .name = "model", .env = "HANU_MODEL", .kind = .string },
@@ -570,7 +581,7 @@ fn valueText(a: Allocator, s: Settings, name: []const u8) ![]const u8 {
         for (s.extra_headers) |h| try hidden.put(a, h.name, .{ .string = "<hidden>" });
         return std.json.Stringify.valueAlloc(a, std.json.Value{ .object = hidden }, .{});
     }
-    inline for (.{ "base_url", "api_key_env", "aa_api_key_env", "model", "reasoning_effort", "context_window", "context_budget", "theme", "transport", "store", "handoff_note", "ws_soft_ttl_s", "ws_idle_ttl_s", "skills_dirs" }) |f|
+    inline for (.{ "base_url", "api_key_env", "aa_api_key_env", "worker_api_key_env", "model", "reasoning_effort", "context_window", "context_budget", "theme", "transport", "store", "handoff_note", "ws_soft_ttl_s", "ws_idle_ttl_s", "skills_dirs" }) |f|
         if (mem.eql(u8, f, name)) return std.json.Stringify.valueAlloc(a, @field(s, f), .{});
     unreachable;
 }
