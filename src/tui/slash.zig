@@ -39,6 +39,7 @@ pub const registry = [_]Command{
     .{ .name = "/rewind", .group = .session, .args = .optional, .about = "[ID] · return to an earlier turn" },
     .{ .name = "/branch", .group = .session, .args = .required, .about = "NAME [ID] · fork a branch" },
     .{ .name = "/resume", .group = .session, .about = "switch to another session here" },
+    .{ .name = "/rename", .group = .session, .args = .optional, .about = "[NAME] · name this session" },
     .{ .name = "/segment", .group = .session, .about = "start a fresh provider segment" },
     .{ .name = "/cancel", .group = .session, .about = "stop the current turn" },
     .{ .name = "/ack-effects", .group = .session, .about = "unlock after checking effects" },
@@ -209,9 +210,10 @@ test "the popup filters by prefix, wraps its selection and never selects a heade
     for ([_][]const u8{ "", "x", "/theme ", "/a\nb", "/nothing" }) |draft| try t.expect(!p.active(draft, false));
     // The session commands: /re still completes to /rewind first.
     try t.expectEqual(Group.session, find("/resume").?.group);
+    try t.expectEqual(Args.optional, find("/rename").?.args);
     try t.expect(p.active("/re", false));
     try t.expectEqualStrings("/rewind", p.selection("/re").?.name);
-    try t.expectEqual(3, Popup.count("/re"));
+    try t.expectEqual(4, Popup.count("/re"));
     try t.expect(!p.active("/", true)); // Ctrl+R search owns the keys
     // Esc keeps it closed until the draft changes.
     try t.expect(p.active("/he", false));
@@ -246,7 +248,7 @@ test "a short popup scrolls with the selection and shows its group header" {
     try t.expectEqual(pal.selection_bg, w.readCell(30, 1).?.style.bg);
     try t.expectEqualStrings("r", w.readCell(about_x, 1).?.char.grapheme); // "rewind to an empty history"
     // Moving into the next group scrolls its header into view above the selection.
-    for (0..7) |_| p.move("/", true);
+    for (0..8) |_| p.move("/", true);
     screen.clear();
     p.paint(pal, w, 0, 4, "/");
     try t.expectEqualStrings("M", w.readCell(0, 2).?.char.grapheme); // "Model & settings"

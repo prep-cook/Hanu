@@ -157,6 +157,28 @@ fn day(ms: i64) struct { year: u16, month: u8, day: u8 } {
     return .{ .year = yd.year, .month = md.month.numeric(), .day = @as(u8, md.day_index) + 1 };
 }
 
+/// The rule `hanu -n` applies (`sessionName` in src/app/cli.zig): 1 to 64
+/// bytes of UTF-8 without control or invisible format characters.
+pub fn validName(name: []const u8) bool {
+    if (name.len == 0 or name.len > rt.inventory.max_name or !std.unicode.utf8ValidateSlice(name)) return false;
+    var it = std.unicode.Utf8View.initUnchecked(name).iterator();
+    while (it.nextCodepoint()) |c| if (c < 0x20 or (c >= 0x7f and c < 0xa0) or invisible(c)) return false;
+    return true;
+}
+
+fn invisible(c: u21) bool {
+    const ranges = [_][2]u21{
+        .{ 0xad, 0xad },       .{ 0x600, 0x605 },     .{ 0x61c, 0x61c },     .{ 0x6dd, 0x6dd },
+        .{ 0x70f, 0x70f },     .{ 0x890, 0x891 },     .{ 0x8e2, 0x8e2 },     .{ 0x180e, 0x180e },
+        .{ 0x200b, 0x200f },   .{ 0x2028, 0x202e },   .{ 0x2060, 0x2064 },   .{ 0x2066, 0x206f },
+        .{ 0xfeff, 0xfeff },   .{ 0xfff9, 0xfffb },   .{ 0x110bd, 0x110bd }, .{ 0x110cd, 0x110cd },
+        .{ 0x13430, 0x1343f }, .{ 0x1bca0, 0x1bca3 }, .{ 0x1d173, 0x1d17a }, .{ 0xe0001, 0xe0001 },
+        .{ 0xe0020, 0xe007f },
+    };
+    for (ranges) |r| if (c >= r[0] and c <= r[1]) return true;
+    return false;
+}
+
 pub fn query(s: *const Sessions) []const u8 {
     return s.query_buf[0..s.query_len];
 }
@@ -660,4 +682,18 @@ test "resume picker: a long list scrolls with the selection" {
     try s.render(a, w, pal, "");
     try testing.expectEqualStrings("s29", s.chosen().?.id);
     try testing.expectEqual(25, s.top);
+}
+
+test "/rename names follow the rule hanu -n applies" {
+    try testing.expect(validName("billing split"));
+    try testing.expect(validName("界界界界界界界界界界界界界界界界界界界界界"));
+    try testing.expect(validName(&@as([64]u8, @splat('x'))));
+    try testing.expect(!validName(""));
+    try testing.expect(!validName(&@as([65]u8, @splat('x'))));
+    try testing.expect(!validName("tab\there"));
+    try testing.expect(!validName("bell\x07"));
+    try testing.expect(!validName("\xc2\x85next")); // C1 control
+    try testing.expect(!validName("zero\u{200b}width"));
+    try testing.expect(!validName("bidi\u{202e}"));
+    try testing.expect(!validName("\xff\xfe"));
 }

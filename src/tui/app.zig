@@ -486,6 +486,8 @@ fn submit(s: *App, raw: []const u8) !void {
         s.quitting = true; // as a second Ctrl+C on an empty draft
     } else if (std.mem.eql(u8, line, "/resume")) {
         try s.openSessions();
+    } else if (localArg(line, "/rename")) |arg| {
+        try s.rename(arg);
     } else if (std.mem.eql(u8, line, "/help")) {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
@@ -493,7 +495,7 @@ fn submit(s: *App, raw: []const u8) !void {
         errdefer help.deinit();
         try help.body.replace(s.a, "/retry [on|off|status] · /clear · /skill NAME (Tab) · " ++ theme_usage ++ " · /help\n" ++
             "/rewind [ID] · /branch NAME [ID] · /context · /segment · /image PATH\n" ++
-            "/resume switch to another session here: type to filter · Enter switch · Esc back\n" ++
+            "/resume switch to another session here: type to filter · Enter switch · Esc back · /rename [NAME]\n" ++
             "/rewind, /branch and /clear: " ++ m.feedback.workspace ++ "\n" ++
             "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
             "Advisor: /bg [ls|cancel ID|cancel all] · /pager bg-ID opens a background archive\n" ++
@@ -594,6 +596,21 @@ fn openSessions(s: *App) !void {
     defer s.view.mutex.unlock(s.io);
     s.closeOverlay();
     s.overlay = Overlay.sessionsView(s.a, list, &s.view);
+}
+
+/// /rename NAME names this session as `hanu -n` does; alone it shows the name.
+fn rename(s: *App, arg: []const u8) !void {
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const dir = s.engine.session.dir;
+    if (arg.len == 0) {
+        const name = rt.inventory.readName(a, s.io, dir) catch return s.note("Cannot read the session name");
+        return s.note(if (name) |n| try a.print("name: {s}", .{n}) else "No name · /rename NAME sets one");
+    }
+    if (!Sessions.validName(arg)) return s.note("Invalid name: use 1 to 64 bytes of printable text");
+    rt.inventory.writeName(s.io, dir, arg) catch |err| return s.note(try a.print("Cannot rename: {t}", .{err}));
+    try s.note(try a.print("renamed: {s}", .{arg}));
 }
 
 const desktop = switch (builtin.os.tag) {
@@ -3119,6 +3136,31 @@ test "/resume lists this directory's sessions; Enter on another ends this one an
     try t.expectEqualDeep(&[_][]const u8{ "/opt/hanu", "--resume", "other", "--model", "m", "--effort", "medium" }, &argv);
 }
 
+test "/rename names this session under the rule hanu -n applies; alone it shows the name" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    r.observer = s.observer();
+    try s.submit("/rename");
+    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "No name"));
+    try s.submit("/rename  billing split ");
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("billing split", try tmp.dir.readFile(t.io, rt.inventory.name_file, &buf));
+    try s.submit("/rename");
+    try t.expectEqualStrings("name: billing split", s.view.hint.items);
+    try s.submit("/rename tab\there");
+    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Invalid name"));
+    try s.submit("/rename " ++ @as([65]u8, @splat('x')));
+    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Invalid name"));
+    try t.expectEqualStrings("billing split", try tmp.dir.readFile(t.io, rt.inventory.name_file, &buf));
+}
+
 test "slash popup: arrows select without history, Tab completes, Enter runs or accepts, Esc and /exit" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -3209,8 +3251,8 @@ test "the slash popup opens upward on the composer rule, capped at rows - 6; the
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 3), "❯ /clear"));
     try t.expectEqual(s.view.palette().selection_bg, win.readCell(71, 3).?.style.bg);
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 6), "  /resume"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "Model & settings"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /theme"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /ack-effects"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "Model & settings"));
     try t.expectEqual(2, s.view.live_top);
     // A narrower filter shrinks it to its rows.
     try s.editor.set(s.a, "/co");
