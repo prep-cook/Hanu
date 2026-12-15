@@ -3325,7 +3325,7 @@ const TaskTrace = struct {
         try env.put("HANU_TASK_STAGING", h.staging_path);
         var out: Io.Writer.Allocating = .init(a);
         if (cancel) |id| _ = try taskCli(a, r.io, &env, &.{ "cancel", try id.text(a) }, &out.writer);
-        if (watch) |cmd| _ = try taskCli(a, r.io, &env, &.{ "watch", "--", cmd }, &out.writer);
+        if (watch) |cmd| _ = try taskCli(a, r.io, &env, &.{ "watch", "--timeout-s", "60", "--", cmd }, &out.writer);
         _ = try r.accept(a, batch, h, .{ .call_id = "bash", .exit_code = 0 }, "/");
     }
 };
@@ -3353,7 +3353,7 @@ test "task projection follows equal-count replacement, revocation and discarded 
     defer r.planning = null;
     try TaskTrace.stage(&r, a, &batch, 1, null, "echo\n界\x1b" ++ @as([160]u8, @splat('x')));
     const first = trace.rows[1].?;
-    try t.expect(first.state == .staged and first.start_ms == null and first.timeout_s == 120);
+    try t.expect(first.state == .staged and first.start_ms == null and first.timeout_s == 60);
     try TaskTrace.stage(&r, a, &batch, 2, first.id, "second");
     const second = trace.rows[1].?;
     try t.expect(second.id.call == 2 and second.id.op == 2);

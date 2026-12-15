@@ -54,18 +54,18 @@ while [[ ! -f finish ]]; do sleep .03; done
 printf OUTPUT_SENTINEL-$1
 ''')
     register = tool('register', '''export TEST_EXPORT=inside
-for i in 1 2 3 4; do hanu task watch -- "bash work $i" & done
+for i in 1 2 3 4; do hanu task watch --timeout-s 120 -- "bash work $i" & done
 wait
-hanu task watch -- 'touch BAD'
+hanu task watch --timeout-s 120 -- 'touch BAD'
 hanu task ls''')
     register['arguments'] = json.dumps(dict(command=json.loads(register['arguments'])['command'], cwd='sub'))
-    calls = [tool('first', '''id=$(hanu task watch -- 'touch BAD'); hanu task cancel "$id"; hanu task ls
+    calls = [tool('first', '''id=$(hanu task watch --timeout-s 120 -- 'touch BAD'); hanu task cancel "$id"; hanu task ls
 export TEST_EXPORT=before
-hanu task watch -- 'touch BAD' > staged-id'''),
-             tool('rollback', 'hanu task cancel "$(cat staged-id)"; hanu task watch -- "touch BAD"; false'),
+hanu task watch --timeout-s 120 -- 'touch BAD' > staged-id'''),
+             tool('rollback', 'hanu task cancel "$(cat staged-id)"; hanu task watch --timeout-s 120 -- "touch BAD"; false'),
              tool('withdraw', 'hanu task ls; hanu task cancel "$(cat staged-id)"'),
-             tool('invalid', '''hanu task watch -- 'touch BAD'; echo '{}' > "$HANU_TASK_STAGING"'''),
-             tool('timed', 'hanu task watch -- "touch BAD"; sleep 60', timeout=1),
+             tool('invalid', '''hanu task watch --timeout-s 120 -- 'touch BAD'; echo '{}' > "$HANU_TASK_STAGING"'''),
+             tool('timed', 'hanu task watch --timeout-s 120 -- "touch BAD"; sleep 60', timeout=1),
              register, tool('confirm', 'hanu task ls; echo "$TEST_EXPORT:$PWD"; echo broken > "$HANU_CONTEXT_FILE"')]
 
     def reply(body, i, conn):
@@ -139,10 +139,10 @@ def entry_snapshots():
     # Both watches survive the same publication. Change the shell inside each
     # call so neither the CLI's live env nor the last snapshot can pass.
     left = tool('left', """export TEST_EXPORT=second
-hanu task watch -- 'touch BAD' >/dev/full && exit 19
-hanu task watch -- 'until test -e left; do sleep .01; done; echo "$PWD:$TEST_EXPORT"' 2>/dev/full""")
+hanu task watch --timeout-s 120 -- 'touch BAD' >/dev/full && exit 19
+hanu task watch --timeout-s 120 -- 'until test -e left; do sleep .01; done; echo "$PWD:$TEST_EXPORT"' 2>/dev/full""")
     right = tool('right', """export TEST_EXPORT=last
-hanu task watch -- 'until test -e right; do sleep .01; done; echo "$PWD:$TEST_EXPORT"'""")
+hanu task watch --timeout-s 120 -- 'until test -e right; do sleep .01; done; echo "$PWD:$TEST_EXPORT"'""")
     right['arguments'] = json.dumps(dict(json.loads(right['arguments']), cwd='sub'))
     calls = [tool('seed', 'export TEST_EXPORT=first'), left, right]
 
@@ -172,7 +172,7 @@ def controls():
     def reply(body, i, conn):
         if i % 2 == 0:
             return [complete(str(i), answer('waiting'))], False
-        cmd = "hanu task watch -- 'sleep 60'"
+        cmd = "hanu task watch --timeout-s 120 -- 'sleep 60'"
         if users(body)[-1] == 'busy':
             cmd += '; touch busy; sleep 2'
         return [complete(str(i), tool('call-' + str(i), cmd))], False
@@ -237,7 +237,7 @@ def unavailable():
 
 def recovery():
     def reply(body, i, conn):
-        command = "hanu task watch -- 'echo started >> starts; sleep 1'"
+        command = "hanu task watch --timeout-s 120 -- 'echo started >> starts; sleep 1'"
         if users(body)[-1] == 'staging':
             command += '; touch staged; sleep 1'
         return [complete(str(i), tool('pending', command) if not outputs(body) else answer('pending'))], False
