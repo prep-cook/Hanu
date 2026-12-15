@@ -11,7 +11,6 @@ const objects = @import("objects.zig");
 const output = @import("output.zig");
 
 pub fn main(init: std.process.Init) !u8 {
-    const started_ms = std.Io.Clock.awake.now(init.io).toMilliseconds();
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     var buf: [4096]u8 = undefined;
@@ -64,7 +63,7 @@ pub fn main(init: std.process.Init) !u8 {
         return code;
     }
     return switch (command) {
-        .run => runAgent(init, parsed, tty, out, &stderr.interface, started_ms) catch |err| {
+        .run => runAgent(init, parsed, tty, out, &stderr.interface) catch |err| {
             if (err == error.WriteFailed) return err;
             return startFailure(parsed.json, out, err);
         },
@@ -73,7 +72,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
 }
 
-fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer, started_ms: i64) !u8 {
+fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer) !u8 {
     const arena = init.arena.allocator();
     const session = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role)) orelse {
         std.log.err("no session to continue in this directory; 'hanu session list' shows them", .{});
@@ -146,7 +145,6 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
         .model = cfg.settings.model,
         .price = entry.price,
         .limits = limits,
-        .started_ms = started_ms,
         .context_window = cfg.settings.context_window,
         .context_budget = cfg.settings.context_budget,
         .session_id = id,

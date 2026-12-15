@@ -91,7 +91,6 @@ pub const Options = struct {
     model: []const u8,
     price: ?m.Price = null,
     limits: m.Limits = .{},
-    started_ms: ?i64 = null,
     context_window: u64 = 0,
     context_budget: u64 = 0,
     session_id: []const u8,
@@ -356,7 +355,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
         .observer = observer,
         .queue = .{ .defer_navigation = opts.defer_navigation },
         .budget = view.configured(opts.context_window, opts.context_budget),
-        .started_ms = opts.started_ms orelse Io.Clock.awake.now(io).toMilliseconds(),
+        .started_ms = Io.Clock.awake.now(io).toMilliseconds(),
     };
 }
 
