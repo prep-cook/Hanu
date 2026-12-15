@@ -31,8 +31,9 @@ pub const Session = struct {
     name: ?[]const u8 = null,
     first: ?[]const u8 = null,
     role: ?m.Role = null,
-    model: ?[]const u8 = null,
     last_ms: ?i64 = null,
+    /// The journal's head node when listed: the preview reads up to it.
+    head: ?u64 = null,
     /// A running Hanu holds its journal.
     busy: bool = false,
     /// Launched in another stable environment, so `--resume` from here fails.
@@ -57,7 +58,7 @@ pub const Entry = struct {
     name: ?[]const u8,
     first: ?[]const u8,
     role: []const u8,
-    model: []const u8,
+    head: ?u64 = null,
     /// Last activity, relative to when the picker opened.
     when: []const u8,
     state: State,
@@ -173,7 +174,7 @@ fn collect(gpa: A, tmp: A, io: Io, project: Io.Dir, project_name: []const u8, en
             .name = f.name,
             .first = f.first_message,
             .role = f.role,
-            .model = f.model,
+            .head = f.head,
             // The head holds only the oldest nodes; the last write is the newest.
             .last_ms = if (sv.journal_mtime_ms) |t| @max(t, f.last_activity_ms orelse t) else f.last_activity_ms,
             // An unreadable lock counts as held.
@@ -254,7 +255,7 @@ pub fn showTranscript(s: *Sessions, project: []const u8, id: []const u8, tv: *Vi
 }
 
 /// The facts below a preview: last activity, message count and branch.
-pub fn previewFacts(a: A, e: *const Entry, nodes: []const m.EventNode) ![]const u8 {
+pub fn previewFacts(a: A, e: *const Entry, nodes: []const *const m.EventNode) ![]const u8 {
     var n: usize = 0;
     for (nodes) |node| switch (node.kind) {
         .user_message => n += 1,
@@ -307,7 +308,7 @@ pub fn init(gpa: A, list: []const Session, scope: Scope) !Sessions {
             .name = if (src.name) |text| try clean(a, text) else null,
             .first = if (src.first) |text| try clean(a, text) else null,
             .role = if (src.role) |r| @tagName(r) else "",
-            .model = if (src.model) |text| (try clean(a, text)) orelse "" else "",
+            .head = src.head,
             .when = try ago(a, src.last_ms, scope.now_ms),
             .state = if (here and mem.eql(u8, src.id, scope.current))
                 .current
@@ -329,7 +330,7 @@ pub fn init(gpa: A, list: []const Session, scope: Scope) !Sessions {
             .branch = if (src.branch) |b| (try clean(a, b)) orelse "" else "",
         };
         if (here and mem.eql(u8, src.id, scope.current)) if (src.launch) |p| {
-            s.here_name = try a.dupe(u8, Io.Dir.path.basename(p));
+            s.here_name = (try clean(a, Io.Dir.path.basename(p))) orelse "";
         };
     }
     s.entries = entries;
@@ -467,23 +468,33 @@ fn step(s: *Sessions, by: i64) void {
 
 /// Move the list, or the preview, by one entry or line per wheel step.
 pub fn scroll(s: *Sessions, by: i64) void {
-    if (s.mode == .preview) {
-        if (s.shown) |tv| tv.scroll(by);
-        return;
+    switch (s.mode) {
+        .preview => if (s.shown) |tv| tv.scroll(by),
+        // The draft belongs to the row being renamed: it stays put.
+        .rename => {},
+        .list => {
+            s.reveal = false;
+            s.top = if (by < 0) s.top -| 1 else s.top +| 1;
+        },
     }
-    s.reveal = false;
-    s.top = if (by < 0) s.top -| 1 else s.top +| 1;
 }
 
+/// Whether the last paint showed the selection.
+fn inView(s: *const Sessions) bool {
+    const p = s.sel orelse return false;
+    return p >= s.top and p < s.top + s.page;
+}
 /// The session Enter would switch to: its project, and its launch directory
 /// when that is not this one.
 pub const Pick = struct {
     id: []const u8,
     project: []const u8 = "",
     elsewhere: ?[]const u8 = null,
+    /// The journal's head node when listed.
+    head: ?u64 = null,
 
-    fn copy(p: Pick, a: A) !Pick {
-        return .{ .id = try a.dupe(u8, p.id), .project = try a.dupe(u8, p.project), .elsewhere = if (p.elsewhere) |d| try a.dupe(u8, d) else null };
+    pub fn copy(p: Pick, a: A) !Pick {
+        return .{ .id = try a.dupe(u8, p.id), .project = try a.dupe(u8, p.project), .elsewhere = if (p.elsewhere) |d| try a.dupe(u8, d) else null, .head = p.head };
     }
 };
 
@@ -511,7 +522,7 @@ pub const Action = union(enum) {
 
 fn pick(s: *const Sessions) ?Pick {
     const e = s.chosen() orelse return null;
-    return .{ .id = e.id, .project = e.project, .elsewhere = e.elsewhere };
+    return .{ .id = e.id, .project = e.project, .elsewhere = e.elsewhere, .head = e.head };
 }
 
 fn open(s: *const Sessions) Action {
@@ -525,7 +536,9 @@ pub fn key(s: *Sessions, k: v.Key, pasted: bool) !Action {
         .preview => return s.previewKey(k, pasted),
         .rename => return s.renameKey(k, pasted),
     }
-    // A key acts on the selection: bring it back into view.
+    // A key acts on the selection: bring it back into view. One the wheel
+    // scrolled away is not acted on until it shows again.
+    const hidden = !s.reveal and !s.inView();
     s.reveal = true;
     if (!pasted) {
         switch (k.codepoint) {
@@ -536,7 +549,7 @@ pub fn key(s: *Sessions, k: v.Key, pasted: bool) !Action {
                 try s.refilter();
                 return .none;
             },
-            v.Key.enter => return s.open(),
+            v.Key.enter => return if (hidden) .none else s.open(),
             v.Key.up => s.step(-1),
             v.Key.down => s.step(1),
             v.Key.page_up => s.step(-@as(i64, @intCast(s.page))),
@@ -548,6 +561,7 @@ pub fn key(s: *Sessions, k: v.Key, pasted: bool) !Action {
                 try s.refilter();
             },
             v.Key.space => if (!k.mods.ctrl and !k.mods.alt and !k.mods.super) {
+                if (hidden) return .none;
                 const p = s.pick() orelse return .none;
                 s.mode = .preview;
                 return .{ .preview = p };
@@ -824,7 +838,8 @@ fn paintPreview(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, e:
     _ = kit.hints(pal, room, rows - 1, kit.item_x, s.hintItems(), .default);
     const body = win.child(.{ .height = rows - 3 });
     if (s.shown) |tv| return tv.previewInto(a, body);
-    _ = kit.dim(pal, room, 1, kit.item_x, "no messages");
+    // The transcript is still being read.
+    _ = kit.dim(pal, room, 1, kit.item_x, "loading");
 }
 const testing = std.testing;
 
@@ -864,13 +879,13 @@ const noon: i64 = 1_797_422_400_000;
 /// ones, given oldest first.
 fn sample() [7]Session {
     return .{
-        .{ .id = "away0001", .first = "started in another shell", .role = .agent, .model = "gpt-6.2-sol", .last_ms = noon - 4 * hour, .foreign = true },
-        .{ .id = "0000old0", .first = "port the exporter", .role = .agent, .model = "gpt-6.2-sol", .last_ms = noon - 3 * std.time.ms_per_day, .size = 21_400_000 },
-        .{ .id = "busy1234aaaa", .first = "review PR 12", .role = .advisor, .model = "gpt-6.2-astra", .last_ms = noon - 2 * hour, .busy = true },
-        .{ .id = "named567", .name = "billing split", .first = "split the billing module", .role = .agent, .model = "gpt-6.2-sol", .last_ms = noon - 5 * hour, .bg = true, .size = 683_213 },
-        .{ .id = "fresh999", .role = .agent, .model = "gpt-6.2-sol", .last_ms = noon - 30 * std.time.ms_per_min },
-        .{ .id = "me000000", .first = "fix the \x1b[31mflaky\x1b[0m test\nsecond line", .role = .agent, .model = "gpt-6.2-sol", .last_ms = noon, .size = 512, .launch = "/home/zakk/code/billing" },
-        .{ .id = "plain222", .first = "write the README", .role = .advisor, .model = "gpt-6.2-sol", .last_ms = noon - 10 * std.time.ms_per_min, .size = 2048 },
+        .{ .id = "away0001", .first = "started in another shell", .role = .agent, .last_ms = noon - 4 * hour, .foreign = true },
+        .{ .id = "0000old0", .first = "port the exporter", .role = .agent, .last_ms = noon - 3 * std.time.ms_per_day, .size = 21_400_000 },
+        .{ .id = "busy1234aaaa", .first = "review PR 12", .role = .advisor, .last_ms = noon - 2 * hour, .busy = true },
+        .{ .id = "named567", .name = "billing split", .first = "split the billing module", .role = .agent, .last_ms = noon - 5 * hour, .bg = true, .size = 683_213 },
+        .{ .id = "fresh999", .role = .agent, .last_ms = noon - 30 * std.time.ms_per_min },
+        .{ .id = "me000000", .first = "fix the \x1b[31mflaky\x1b[0m test\nsecond line", .role = .agent, .last_ms = noon, .size = 512, .launch = "/home/zakk/code/billing" },
+        .{ .id = "plain222", .first = "write the README", .role = .advisor, .last_ms = noon - 10 * std.time.ms_per_min, .size = 2048 },
     };
 }
 
@@ -1060,7 +1075,7 @@ test "resume picker: a CJK title is cut on a whole character at 40, 80 and 120 c
     const a = ar.allocator();
     const pal = theme.palette(.main);
     const long = "訓練鬥地主模型，AI翻譯軟件固定API版，再把整個專案的測試全部跑一遍並且整理成報告給大家看看";
-    const list = [_]Session{ .{ .id = "me", .last_ms = noon }, .{ .id = "cjk", .name = long, .model = "gpt-6.2-sol", .last_ms = noon - hour, .size = 1 << 20 } };
+    const list = [_]Session{ .{ .id = "me", .last_ms = noon }, .{ .id = "cjk", .name = long, .last_ms = noon - hour, .size = 1 << 20 } };
     var s = try init(testing.allocator, &list, .{ .current = "me", .now_ms = noon });
     defer s.deinit();
     for ([_]u16{ 40, 80, 120 }) |width| {
@@ -1135,8 +1150,9 @@ test "resume picker: Space previews the whole transcript in the main view's cell
     };
     const tv = try testing.allocator.create(View);
     tv.* = .{ .a = testing.allocator, .io = testing.io, .host = "local", .model = "", .effort = "" };
-    try tv.replay(&nodes);
-    try s.showTranscript("", "named567", tv, try previewFacts(a, s.chosen().?, &nodes));
+    const refs = [_]*const m.EventNode{ &nodes[0], &nodes[1], &nodes[2], &nodes[3] };
+    try tv.replay(&refs);
+    try s.showTranscript("", "named567", tv, try previewFacts(a, s.chosen().?, &refs));
     const w = try testWindow(a, 80, 20);
     try s.render(a, w, pal, "");
     const text = try screenText(a, w);
@@ -1325,7 +1341,7 @@ test "resume picker: long launch directories cut in a narrow window each keep th
     try testing.expect(mem.endsWith(u8, two, "long-name/api"));
 }
 
-test "resume picker: the wheel keeps the selection in view, the model is not shown, a missing journal cannot be chosen" {
+test "resume picker: the wheel keeps the selection in view, the facts line, a missing journal cannot be chosen" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -1343,10 +1359,10 @@ test "resume picker: the wheel keeps the selection in view, the model is not sho
     var editing = false;
     for (5..21) |y| editing = editing or mem.eql(u8, try rowText(a, w, @intCast(y)), "  " ++ kit.glyph.select ++ "");
     try testing.expect(editing);
-    // The model is not among the facts, however long its label.
+    // The facts: time, state and directory.
     const long = [_]Session{
         .{ .id = "me", .project = "aaaa", .launch = "/w/a", .last_ms = noon },
-        .{ .id = "x", .first = "x", .project = "aaaa", .launch = "/w/a", .model = "a-very-long-model-label-from-a-custom-gateway-v2-preview", .busy = true, .last_ms = noon - hour },
+        .{ .id = "x", .first = "x", .project = "aaaa", .launch = "/w/a", .busy = true, .last_ms = noon - hour },
     };
     var t2 = try init(testing.allocator, &long, .{ .current = "me", .now_ms = noon, .here = "aaaa", .all = true });
     defer t2.deinit();
@@ -1360,4 +1376,58 @@ test "resume picker: the wheel keeps the selection in view, the model is not sho
     defer t3.deinit();
     try testing.expectEqual(State.incomplete, t3.entries[1].state);
     try testing.expectEqual(null, t3.chosen());
+}
+
+test "resume picker: the wheel never moves a rename to another session" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    var list: [30]Session = undefined;
+    for (&list, 0..) |*e, i| e.* = .{ .id = try a.print("s{d:0>2}", .{i}), .first = try a.print("task {d:0>2}", .{i}), .last_ms = noon - @as(i64, @intCast(i)) * hour };
+    var s = try init(testing.allocator, &list, .{ .current = "s00", .now_ms = noon });
+    defer s.deinit();
+    const w = try testWindow(a, 80, 24);
+    try s.render(a, w, pal, "");
+    _ = try ctrl(&s, 'r');
+    try typeText(&s, "kept");
+    for (0..12) |_| s.scroll(1);
+    try s.render(a, w, pal, "");
+    const act = try press(&s, v.Key.enter);
+    try testing.expectEqualStrings("s01", act.rename.pick.id);
+    try testing.expectEqualStrings("kept", act.rename.name);
+}
+
+test "resume picker: Enter does nothing while the wheel has scrolled the selection out of view" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    // Two free sessions on top, then only sessions another Hanu holds.
+    var list: [30]Session = undefined;
+    for (&list, 0..) |*e, i| e.* = .{ .id = try a.print("s{d:0>2}", .{i}), .first = try a.print("task {d:0>2}", .{i}), .last_ms = noon - @as(i64, @intCast(i)) * hour, .busy = i > 2 };
+    var s = try init(testing.allocator, &list, .{ .current = "s00", .now_ms = noon });
+    defer s.deinit();
+    const w = try testWindow(a, 80, 24);
+    try s.render(a, w, pal, "");
+    for (0..12) |_| s.scroll(1);
+    try s.render(a, w, pal, "");
+    try testing.expectEqual(Action.none, try press(&s, v.Key.enter));
+    // The key brought the selection back; now Enter opens it.
+    try s.render(a, w, pal, "");
+    try testing.expectEqualStrings("s01", (try press(&s, v.Key.enter)).open.id);
+}
+
+test "resume picker: the scope line shows a clean directory name" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    const list = [_]Session{ .{ .id = "me", .last_ms = noon, .launch = "/home/zakk/bad\x1b[2Jname" }, .{ .id = "x", .first = "x", .last_ms = noon - hour } };
+    var s = try init(testing.allocator, &list, .{ .current = "me", .now_ms = noon });
+    defer s.deinit();
+    const w = try testWindow(a, 80, 16);
+    try s.render(a, w, pal, "");
+    try testing.expectEqual(null, mem.findScalar(u8, s.here_name, 0x1b));
+    try testing.expectEqualStrings("    badname", try rowText(a, w, 4));
 }

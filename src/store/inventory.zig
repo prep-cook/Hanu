@@ -56,14 +56,26 @@ pub fn read(a: A, io: Io, dir: Io.Dir) !Salvage {
 /// the journal a second time and rebuilds its context: `complete` is false.
 /// For a listing that checks only the session it opens.
 pub fn peek(a: A, io: Io, dir: Io.Dir) !Salvage {
-    var sv = try salvage(a, io, dir, null);
+    var sv = try salvage(a, io, dir, .end);
     if (sv.meta) |md| try walk(a, &sv, @backingInt(md.head));
     return sv;
 }
 
-/// Meta and the journal's batches, all of them or, with `head`, those up to
-/// the first user message within `head` bytes.
-fn salvage(a: A, io: Io, dir: Io.Dir, head: ?u64) !Salvage {
+/// `peek` that reads the journal only up to node `head`, as a listing saw
+/// it: a session that went on since is shown as it was then.
+pub fn peekUpTo(a: A, io: Io, dir: Io.Dir, head: u64) !Salvage {
+    var sv = try salvage(a, io, dir, .{ .node = head });
+    try walk(a, &sv, head);
+    return sv;
+}
+
+/// Where a scan stops: at the end of the journal, at the first user message
+/// among the records that end within that many bytes, or at the batch that
+/// reaches a node.
+const Stop = union(enum) { end, first_message: u64, node: u64 };
+
+/// Meta and the journal's batches, up to `stop`.
+fn salvage(a: A, io: Io, dir: Io.Dir, stop: Stop) !Salvage {
     var meta_error: ?[]const u8 = null;
     const meta: ?S.Meta = S.readMeta(a, io, dir) catch |err| blk: {
         if (err == error.OutOfMemory) return err;
@@ -76,7 +88,7 @@ fn salvage(a: A, io: Io, dir: Io.Dir, head: ?u64) !Salvage {
     if (fs.regular(io, dir, "session.jsonl")) |journal| {
         defer journal.close(io);
         mtime = (try journal.stat(io)).mtime.toMilliseconds();
-        try scan(a, io, journal, meta, &batches, &bad, head);
+        try scan(a, io, journal, meta, &batches, &bad, stop);
     } else |err| switch (err) {
         error.FileNotFound => {},
         else => try bad.append(a, .{ .line = 0, .reason = @errorName(err) }),
@@ -92,20 +104,16 @@ fn salvage(a: A, io: Io, dir: Io.Dir, head: ?u64) !Salvage {
     };
 }
 
-/// Set by /resume for the process it starts: the project directory it
-/// checked, which that process's launch directory must still map to.
-pub const resume_project_env = "HANU_RESUME_PROJECT";
-
 /// `peek` for a listing: meta and the journal only up to its first user
-/// message (at most `head_bytes`), so a long session costs no more than a
+/// message in its first `head_bytes`, so a long session costs no more than a
 /// short one. No lineage; activity past the head is the journal's mtime.
 pub fn glance(a: A, io: Io, dir: Io.Dir) !Salvage {
-    return salvage(a, io, dir, head_bytes);
+    return salvage(a, io, dir, .{ .first_message = head_bytes });
 }
 
 const head_bytes = 1024 * 1024;
 
-fn scan(a: A, io: Io, journal: Io.File, meta: ?S.Meta, batches: *std.ArrayList(Batch), bad: *std.ArrayList(Bad), head: ?u64) !void {
+fn scan(a: A, io: Io, journal: Io.File, meta: ?S.Meta, batches: *std.ArrayList(Batch), bad: *std.ArrayList(Bad), stop: Stop) !void {
     var offset: u64 = 0;
     var buf: [16384]u8 = undefined;
     var line: std.ArrayList(u8) = .empty;
@@ -119,11 +127,17 @@ fn scan(a: A, io: Io, journal: Io.File, meta: ?S.Meta, batches: *std.ArrayList(B
         while (rest.len > 0) {
             const lf = mem.findScalar(u8, rest, '\n');
             const len = lf orelse rest.len;
+            // A record that ends past the limit is not read at all.
+            if (stop == .first_message and offset - rest.len + len > stop.first_message) return;
             if (line.items.len + len > max_record) oversize = true else try line.appendSlice(a, rest[0..len]);
             if (lf == null) break;
             number += 1;
             if (oversize) try bad.append(a, .{ .line = number, .reason = "RecordTooLarge" }) else try batches.append(a, try batch(a, number, line.items, meta, bad));
-            if (head) |cap| if (offset >= cap or opens(batches.items)) return;
+            switch (stop) {
+                .end => {},
+                .first_message => if (opens(batches.items)) return,
+                .node => |id| if (reaches(batches.items, id)) return,
+            }
             line.clearRetainingCapacity();
             oversize = false;
             rest = rest[len + 1 ..];
@@ -145,6 +159,13 @@ fn batch(a: A, number: u64, line: []const u8, meta: ?S.Meta, bad: *std.ArrayList
     if (!out.verified) try bad.append(a, .{ .line = number, .reason = if (r.nodes.len == 0) "EmptyBatch" else "RecordHashMismatch" });
     if (r.nodes.len != 0) out.published = published(meta, r.nodes[r.nodes.len - 1].id);
     return out;
+}
+
+/// Whether the last batch holds node `id` or a later one.
+fn reaches(batches: []const Batch, id: u64) bool {
+    if (batches.len == 0) return false;
+    for (batches[batches.len - 1].nodes) |n| if (@backingInt(n.id) >= id) return true;
+    return false;
 }
 
 /// Whether the last batch holds a verified user message.
@@ -754,4 +775,44 @@ test "export reports an unreadable meta file" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "meta.json", .data = "{" });
     const json = try std.json.Stringify.valueAlloc(a, try exportOf(a, "sid", &try read(a, t.io, tmp.dir)), .{});
     try t.expect(mem.find(u8, json, "\"meta_error\":\"InvalidMeta\"") != null);
+}
+
+test "glance never parses a record that ends past the listing limit" {
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const dir = try tmp.dir.createDirPathOpen(t.io, "sid", .{});
+    defer dir.close(t.io);
+    {
+        var s = try S.create(t.allocator, t.io, dir, testInit("/work"), .agent);
+        defer s.close();
+        const big = try a.alloc(u8, 2 * head_bytes);
+        @memset(big, 'x');
+        try testTurn(&s, a, big, "make", 0, "ok", 10);
+    }
+    // Only the root fits the limit; the 2 MiB turn is left unread.
+    const g = try glance(a, t.io, dir);
+    try t.expectEqual(1, g.batches.len);
+}
+
+test "peekUpTo reads the journal only up to the head a listing saw" {
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const dir = try tmp.dir.createDirPathOpen(t.io, "sid", .{});
+    defer dir.close(t.io);
+    var s = try S.create(t.allocator, t.io, dir, testInit("/work"), .agent);
+    defer s.close();
+    try testTurn(&s, a, "first", "make", 0, "answer 1", 10);
+    const head = @backingInt((try glance(a, t.io, dir)).meta.?.head);
+    // The session goes on after the listing.
+    try testTurn(&s, a, "second", "make", 0, "answer 2", 20);
+    const sv = try peekUpTo(a, t.io, dir, head);
+    try t.expectEqual(2, sv.batches.len);
+    try t.expectEqual(head, @backingInt(sv.lineage[sv.lineage.len - 1].node.id));
+    try t.expectEqual(sv.lineage.len + 4, (try peek(a, t.io, dir)).lineage.len);
 }

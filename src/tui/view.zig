@@ -46,6 +46,11 @@ a: A,
 io: Io,
 host: []const u8,
 link_pool: Doc.LinkPool = .{},
+/// Another view's pool to intern links in, one that outlives this view's
+/// painted cells: the /resume preview's links stay readable after it closes.
+borrowed_links: ?*Doc.LinkPool = null,
+/// Whether Markdown images are read from disk; the /resume preview only names them.
+read_images: bool = true,
 feedback: Bytes = .empty,
 feedback_id: usize = 0,
 active: theme.Active = .{},
@@ -124,7 +129,7 @@ followed: Followed = .{},
 titles: std.ArrayList(Title) = .empty,
 
 pub fn links(s: *View) Doc.Links {
-    return .{ .a = s.a, .pool = &s.link_pool, .host = s.host, .cwd = s.cwd.items };
+    return .{ .a = s.a, .pool = s.borrowed_links orelse &s.link_pool, .host = s.host, .cwd = s.cwd.items };
 }
 
 pub fn palette(s: *const View) *const theme.Palette {
@@ -281,7 +286,7 @@ fn block(s: *View, k: Kind, text: []const u8, staged: bool) !usize {
     if (k == .assistant or k == .image) {
         b.doc.mode = .markdown;
         b.doc.preview = k == .image;
-        b.doc.media_cache = .{ .io = s.io, .graphics = s.graphics };
+        b.doc.media_cache = .{ .io = if (s.read_images) s.io else null, .graphics = s.graphics };
     }
     if (k == .user) {
         var scratch = std.heap.ArenaAllocator.init(s.a);
@@ -964,7 +969,7 @@ fn withoutMeter(a: A, output: []const u8) ![]const u8 {
 
 /// Cells for `nodes`, a lineage read from another session's journal, as
 /// `restore` builds them; a context edit is skipped, having no summary here.
-pub fn replay(s: *View, nodes: []const m.EventNode) !void {
+pub fn replay(s: *View, nodes: []const *const m.EventNode) !void {
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
     for (nodes) |node| if (node.kind != .context_edit) try s.restoreNode(ar.allocator(), node.kind);
@@ -1147,6 +1152,8 @@ fn rowAnchor(b: *const Block, i: usize, row: usize) Anchor {
 
 fn top(s: *View, total: usize, h: u16) usize {
     const bottom = total -| h;
+    // A taller viewport shows the end rather than rows past it.
+    const grew = s.selection.port.height != 0 and h > s.selection.port.height;
     var pos = bottom;
     if (s.anchor) |p| {
         pos = 0;
@@ -1160,6 +1167,10 @@ fn top(s: *View, total: usize, h: u16) usize {
                 }
                 if (pos >= total) {
                     pos = total - 1;
+                    s.moveTo(pos, bottom);
+                }
+                if (grew and pos > bottom) {
+                    pos = bottom;
                     s.moveTo(pos, bottom);
                 }
                 if (s.shift == 0) return pos;
@@ -1347,13 +1358,12 @@ fn cancelLayout(s: *View) !void {
 
 fn transcript(s: *View, a: A, win: v.Window, tick: i64) !void {
     s.page_size = @max(win.height -| 1, 1);
-    var p: Selection.Viewport = .{
-        .width = win.width,
-        .y = @intCast(win.y_off),
-        .height = win.height,
-        .total = try s.measure(a, win.width, tick),
-    };
-    p.reserved = p.overflow(); // freeze the full-width decision across table fallback
+    var p: Selection.Viewport = .{ .width = win.width, .y = @intCast(win.y_off), .height = win.height };
+    // Measure at the width an overflowing transcript is painted at, so a long
+    // one is laid out once: fitting there, it fits the full width too.
+    p.total = try s.measure(a, win.width - @intFromBool(win.width >= 4), tick);
+    if (!p.overflow()) p.total = try s.measure(a, win.width, tick);
+    p.reserved = p.overflow(); // freeze the decision across table fallback
     const w = theme.strip(win, 0, p.cols());
     const blocks = s.blocks.items;
     const c = s.cellCtx(a, tick);
@@ -1768,6 +1778,15 @@ pub fn viewer(s: *View, a: A, win: v.Window) !void {
         _ = pal.write(keys, y, 0, try Doc.single(a, s.feedback.items), .{ .fg = pal.subtle })
     else
         _ = kit.hints(pal, keys, y, 1, &.{ "ctrl+t thinking", "y copy", "Esc/q closes" }, .default);
+}
+
+/// Lay out the /resume preview for a window `width` wide before it is shown,
+/// so its first paint finds the rows ready.
+pub fn prepare(s: *View, width: u16) !void {
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
+    s.fold = .expanded;
+    _ = try s.measure(ar.allocator(), width - @intFromBool(width >= 4), s.now());
 }
 
 /// The /resume preview: the whole transcript expanded, read only, in `win`.

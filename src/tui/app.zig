@@ -38,6 +38,8 @@ received: usize = 0,
 decoder: input.Decoder = .{},
 worker: ?Io.Future(void) = null,
 openers: Io.Group = .init,
+/// /resume previews being read and laid out.
+previews: Io.Group = .init,
 opening: u8 = 0, // protected by view.mutex, like the corresponding feedback
 pointer: ?input.Mouse = null,
 finished: std.atomic.Value(bool) = .init(false),
@@ -290,6 +292,7 @@ fn shutdown(s: *App) void {
 
 fn stop(s: *App) void {
     s.openers.cancel(s.io);
+    s.previews.cancel(s.io);
     if (s.worker) |*f| {
         s.engine.post(.cancel) catch unreachable; // coalesces even at capacity
         f.await(s.io);
@@ -648,38 +651,70 @@ fn sessionAction(s: *App, act: Sessions.Action) !void {
         .open => |p| try s.choose(p),
         .rename => |r| try s.renameSession(r.pick, r.name),
         .scope => try s.rescope(),
-        .preview => |p| try s.previewSession(p),
+        .preview => |p| try s.startPreview(p),
     }
 }
 
-/// Space in /resume: the selected session's transcript, read from its
-/// journal only now, in cells of its own; none when it cannot be read.
-fn previewSession(s: *App, p: Sessions.Pick) !void {
+/// Space in /resume: read and lay out the selected session's transcript off
+/// this thread, which a long journal would stall; the list shows it once it
+/// is ready.
+fn startPreview(s: *App, p: Sessions.Pick) !void {
+    const tv = try s.previewView();
+    const ar = s.a.create(std.heap.ArenaAllocator) catch |err| {
+        tv.deinit();
+        s.a.destroy(tv);
+        return err;
+    };
+    ar.* = .init(s.a);
+    const pick = p.copy(ar.allocator()) catch |err| {
+        tv.deinit();
+        s.a.destroy(tv);
+        ar.deinit();
+        s.a.destroy(ar);
+        return err;
+    };
+    const width = s.terminal.screen.width;
+    s.previews.concurrent(s.io, loadPreview, .{ s, tv, ar, pick, width }) catch loadPreview(s, tv, ar, pick, width);
+}
+
+fn loadPreview(s: *App, tv: *View, ar: *std.heap.ArenaAllocator, p: Sessions.Pick, width: u16) void {
+    defer {
+        ar.deinit();
+        s.a.destroy(ar);
+    }
+    s.previewSession(tv, p, width) catch {};
+    s.wake();
+}
+
+/// Fill `tv`, which this takes, with the transcript of `p` up to the head the
+/// list saw, read from its journal only now and laid out `width` wide, and
+/// show it; no messages when it cannot be read.
+fn previewSession(s: *App, tv: *View, p: Sessions.Pick, width: u16) !void {
+    var owned = true;
+    defer if (owned) {
+        tv.deinit();
+        s.a.destroy(tv);
+    };
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
     const a = ar.allocator();
-    var nodes: std.ArrayList(m.EventNode) = .empty;
+    var nodes: std.ArrayList(*const m.EventNode) = .empty;
     read: {
+        const head = p.head orelse break :read;
         const root = s.sessionsRoot() catch break :read;
         defer root.close(s.io);
         const project = root.openDir(s.io, p.project, .{}) catch break :read;
         defer project.close(s.io);
         const dir = project.openDir(s.io, p.id, .{ .follow_symlinks = false }) catch break :read;
         defer dir.close(s.io);
-        const sv = rt.inventory.peek(a, s.io, dir) catch |err| switch (err) {
+        const sv = rt.inventory.peekUpTo(a, s.io, dir, head) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => break :read,
         };
-        for (sv.lineage) |step| if (sv.batches[step.batch].verified) try nodes.append(a, step.node.*);
+        for (sv.lineage) |step| if (sv.batches[step.batch].verified) try nodes.append(a, step.node);
     }
-    const tv = try s.a.create(View);
-    tv.* = .{ .a = s.a, .io = s.io, .host = s.view.host, .model = "", .effort = "", .active = s.view.active, .home_dir = s.view.home_dir };
-    var owned = true;
-    defer if (owned) {
-        tv.deinit();
-        s.a.destroy(tv);
-    };
     try tv.replay(nodes.items);
+    try tv.prepare(width);
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     const list = s.sessionList() orelse return;
@@ -687,6 +722,15 @@ fn previewSession(s: *App, p: Sessions.Pick) !void {
     const facts = try Sessions.previewFacts(a, e, nodes.items);
     owned = false;
     try list.showTranscript(p.project, p.id, tv, facts);
+}
+
+/// A view for the /resume preview. Its links live in the main view's pool,
+/// which outlives the cells a closed preview leaves on screen until the next
+/// frame; its images are named, never read.
+fn previewView(s: *App) !*View {
+    const tv = try s.a.create(View);
+    tv.* = .{ .a = s.a, .io = s.io, .host = s.view.host, .model = "", .effort = "", .active = s.view.active, .home_dir = s.view.home_dir, .borrowed_links = &s.view.link_pool, .read_images = false };
+    return tv;
 }
 
 /// Ctrl+A in /resume: list the other scope, keeping the filter.
@@ -3748,4 +3792,125 @@ test "the slash popup opens upward on the composer rule, capped at rows - 6; the
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "❯ /context"));
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /copy"));
     try t.expectEqual(9, s.view.live_top);
+}
+
+test "/resume: a Ctrl-click that arrives after the preview closed copies a live link" {
+    const t = std.testing;
+    const a = t.allocator;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("SSH_CONNECTION", "remote");
+    var engine: rt = undefined;
+    engine.base = &env;
+    var app = testApp(&engine);
+    defer app.view.deinit();
+    defer app.stop();
+    defer app.closeOverlay();
+    var out = Io.Writer.Allocating.init(a);
+    defer out.deinit();
+    var vx = try v.init(t.io, a, &env, .{});
+    defer vx.deinit(a, &out.writer);
+    app.terminal = &vx;
+    try vx.enterAltScreen(&out.writer);
+    try vx.resize(a, &out.writer, .{ .rows = 12, .cols = 40, .x_pixel = 0, .y_pixel = 0 });
+    const w = vx.window();
+    var frame = std.heap.ArenaAllocator.init(a);
+    defer frame.deinit();
+    const list = [_]Sessions.Session{ .{ .id = "me", .last_ms = 2 }, .{ .id = "other", .first = "links", .last_ms = 1 } };
+    app.overlay = Overlay.sessionsView(a, try Sessions.init(a, &list, .{ .current = "me", .now_ms = 2 }), &app.view);
+    const picker = &app.overlay.?.sessions.?;
+    _ = try picker.key(.{ .codepoint = v.Key.space }, false);
+    const url = "https://example.test/docs";
+    const tv = try app.previewView();
+    const nodes = [_]m.EventNode{.{ .id = @fromBackingInt(@intCast(1)), .parent_id = @fromBackingInt(@intCast(0)), .kind = .{ .model_turn = .{ .assistant_text = "see [docs](" ++ url ++ ")" } } }};
+    try tv.replay(&.{&nodes[0]});
+    try picker.showTranscript("", "other", tv, "");
+    try app.overlay.?.render(frame.allocator(), w, app.view.palette());
+    try vx.render(&out.writer);
+    const at = for (0..w.height) |y| {
+        const row: u16 = @intCast(y);
+        const hit = for (0..w.width) |x| {
+            if (std.mem.eql(u8, w.readCell(@intCast(x), row).?.link.uri, url)) break x;
+        } else null;
+        if (hit) |x| break .{ x, row };
+    } else return error.LinkNotPainted;
+    // Esc drops the preview; the click lands before the next frame.
+    _ = try app.overlay.?.key(.{ .codepoint = v.Key.escape }, false);
+    var buf: [32]u8 = undefined;
+    try app.decoder.feed(&app, try std.fmt.bufPrint(&buf, "\x1b[<16;{d};{d}M", .{ at[0] + 1, at[1] + 1 }));
+    const record = try proto.clipboard(a, url);
+    defer a.free(record);
+    try t.expectEqualStrings(record, app.view.pending.items);
+}
+
+test "/resume: the preview names an image without reading it" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    const path = try Io.Dir.path.join(a, &.{ dir, "pair.png" });
+    defer a.free(path);
+    var png = try v.zigimg.Image.create(a, 2, 2, .rgba32);
+    defer png.deinit(a);
+    var pixels: [8192]u8 = undefined;
+    try png.writeToFilePath(a, t.io, path, &pixels, .{ .png = .{} });
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    const tv = try app.previewView();
+    defer {
+        tv.deinit();
+        a.destroy(tv);
+    }
+    var ar = std.heap.ArenaAllocator.init(a);
+    defer ar.deinit();
+    const text = try ar.allocator().print("![shot]({s})", .{path});
+    const nodes = [_]m.EventNode{.{ .id = @fromBackingInt(@intCast(1)), .parent_id = @fromBackingInt(@intCast(0)), .kind = .{ .model_turn = .{ .assistant_text = text } } }};
+    try tv.replay(&.{&nodes[0]});
+    const screen = try ar.allocator().create(v.Screen);
+    screen.* = try v.Screen.init(ar.allocator(), .{ .rows = 12, .cols = 60, .x_pixel = 0, .y_pixel = 0 });
+    const win: v.Window = .{ .screen = screen, .width = 60, .height = 12, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    try tv.previewInto(ar.allocator(), win);
+    var shown: std.ArrayList(u8) = .empty;
+    for (screen.buf) |cell| try shown.appendSlice(ar.allocator(), cell.char.grapheme);
+    try t.expect(std.mem.find(u8, shown.items, "shot") != null);
+    try t.expect(std.mem.find(u8, shown.items, "2×2") == null);
+}
+
+test "/resume: a taller preview never leaves the scroll anchor past the new bottom" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    const tv = try app.previewView();
+    defer {
+        tv.deinit();
+        t.allocator.destroy(tv);
+    }
+    var text: std.ArrayList(u8) = .empty;
+    for (0..40) |i| try text.print(a, "line {d}\n\n", .{i});
+    const nodes = [_]m.EventNode{.{ .id = @fromBackingInt(@intCast(1)), .parent_id = @fromBackingInt(@intCast(0)), .kind = .{ .model_turn = .{ .assistant_text = text.items } } }};
+    try tv.replay(&.{&nodes[0]});
+    var screens: [2]v.Window = undefined;
+    for (&screens, [_]u16{ 10, 30 }) |*w, rows| {
+        const screen = try a.create(v.Screen);
+        screen.* = try v.Screen.init(a, .{ .rows = rows, .cols = 40, .x_pixel = 0, .y_pixel = 0 });
+        w.* = .{ .screen = screen, .width = 40, .height = rows, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    }
+    try tv.previewInto(a, screens[0]);
+    tv.scroll(-3);
+    try tv.previewInto(a, screens[0]);
+    const tall = screens[1];
+    try tv.previewInto(a, tall);
+    // The last line sits at the bottom, not above a run of blank rows.
+    var last: ?usize = null;
+    for (0..tall.height) |y| {
+        var row: std.ArrayList(u8) = .empty;
+        for (0..tall.width) |x| try row.appendSlice(a, tall.readCell(@intCast(x), @intCast(y)).?.char.grapheme);
+        if (std.mem.find(u8, row.items, "line 39") != null) last = y;
+    }
+    try t.expect(last.? + 3 >= tall.height);
 }
