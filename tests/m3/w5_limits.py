@@ -42,6 +42,12 @@ for mode in ('ws', 'sse'):
         assert len(lab.wires) == 3 and result['stop_reason'] == 'turn_limit', result
         assert result['status'] == 'blocked' and result['cost_microusd'] == 29
         assert (result['cost_own'], result['cost_children'], result['cost_total']) == (29, 0, 29)
+        start = rows[0]['start']
+        assert not start['handoff_note'] and start['handoff_dir'].endswith('/' + start['session_id'] + '/handoff')
+        assert pathlib.Path(result['handoff']['json']).parent == pathlib.Path(start['handoff_dir'])
+        handoff = json.loads(pathlib.Path(result['handoff']['json']).read_text())
+        assert handoff['usage']['own']['cost_microusd'] == 29 and handoff['note'] is None
+        assert handoff['changed_files'] is None and handoff['changed_files_error']
     with Lab('cost-' + mode, retry, mode=mode) as lab:
         rows = lab.cli(*args, '--max-cost', '0.000003', '--hard-limits', code=3)
         assert len(lab.wires) == 1 and rows[-1]['result']['stop_reason'] == 'cost_limit'
@@ -88,4 +94,57 @@ with Lab('idle', lambda *_: ([], True)) as lab:
         finally:
             if proc.poll() is None:
                 proc.kill()
-print('PASS: attempt charging, soft notice, hard limits and deadline')
+
+subprocess.run(['git', 'init', '-q'], cwd=project, check=True, timeout=5)
+(project / 'old').write_text('before')
+
+
+def handover(body, i, conn):
+    if i == 1:
+        return [complete('one', tool('c1', 'sleep 2; echo new > "new file"; exit 7'))], False
+    if i == 2:
+        return [complete('two', tool('c2', 'echo "Tests left: run make" > "$HANU_NOTE_FILE"'))], False
+    return [complete('three', answer('stopping'))], False
+
+
+with Lab('handoff', handover) as lab:
+    rows = lab.cli(*args, '--max-turns', '1', '--handoff-note', '--handoff', 'out', '--heartbeat', '1s')
+    start, result = rows[0]['start'], rows[-1]['result']
+    assert start['handoff_note'] and start['handoff_dir'] == str(project / 'out')
+    beat = next(r['heartbeat'] for r in rows if 'heartbeat' in r and r['heartbeat']['phase'] == 'tool')
+    assert beat['turn'] == 1 and beat['call_id'] == 'c1' and beat['quiet_ms'] >= 1000
+    assert len(lab.wires) == 3 and result['stop_reason'] == 'turn_limit'
+    receipt, = outputs(lab.wires[1][1])
+    assert receipt['output'].endswith('Before you stop, write a handoff to $HANU_NOTE_FILE: progress, remaining work, next step, pitfalls.]')
+    js, md = (pathlib.Path(result['handoff'][ext]) for ext in ('json', 'md'))
+    assert js.with_suffix('.md') == md and js.name.endswith('-t1.json')
+    assert all(p.stat().st_mode & 0o777 == 0o600 for p in (js, md))
+    data = json.loads(js.read_text())
+    assert data['complete'] and data['note'] == 'Tests left: run make\n' and data['last_answer'] == 'stopping'
+    assert data['commands'][0]['exit_code'] == 7 and data['limits_crossed'] == ['turns']
+    paths = {p['path']: p['preexisting'] for p in data['changed_files']['paths']}
+    assert paths['old'] and not paths['new file']
+    assert all(s in md.read_text() for s in ('turn_limit', 'exit 7', 'new file', 'Tests left: run make', 'stopping'))
+    print(json.dumps(beat), result['handoff'], receipt['output'].splitlines()[-1], md.read_text(), sep='\n')
+
+with Lab('hard-no-note', lambda *_: ([complete('one', tool('hard', 'test -z "${HANU_NOTE_FILE+x}"'))], False)) as lab:
+    config = project / '.hanu/config.json'
+    config.write_text(json.dumps({**json.loads(config.read_text()), 'handoff_note': True}))
+    rows = lab.cli(*args, '--hard-limits', '--max-turns', '1', code=3)
+    assert not rows[0]['start']['handoff_note'] and len(lab.wires) == 1
+    assert json.loads(pathlib.Path(rows[-1]['result']['handoff']['json']).read_text())['commands'][0]['exit_code'] == 0
+
+with Lab('note-only', handover) as lab:
+    os.environ['HANU_HANDOFF_NOTE'] = 'on'
+    rows = lab.cli(*args, '--max-turns', '1', '--no-handoff', '--handoff', 'notes')
+    del os.environ['HANU_HANDOFF_NOTE']
+    assert rows[0]['start']['handoff_note'] and rows[-1]['result']['handoff'] is None
+    note, = (project / 'notes').iterdir()
+    assert note.name.endswith('-note.md') and note.read_text() == 'Tests left: run make\n'
+
+with Lab('plain-beat', handover) as lab:
+    plain = subprocess.run([exe, '-p', 'go', '--heartbeat', '1s', '--max-turns', '1', '--hard-limits', '--no-handoff'],
+                           cwd=project, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8)
+    assert plain.returncode == 3 and not plain.stdout and '[heartbeat] tool ' in plain.stderr
+    print(next(line for line in plain.stderr.splitlines() if line.startswith('[heartbeat]')))
+print('PASS: attempt charging, limits, deadline, heartbeat, handoff and optional note')
