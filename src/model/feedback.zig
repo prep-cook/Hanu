@@ -136,7 +136,9 @@ pub fn dollars(buf: *[24]u8, micro: ?u64) []const u8 {
 
 fn duration(buf: *[24]u8, ms: u64) []const u8 {
     const s = ms / 1000;
-    return (if (s >= 60 and s % 60 == 0) std.fmt.bufPrint(buf, "{d}m", .{s / 60}) else std.fmt.bufPrint(buf, "{d}s", .{s})) catch unreachable;
+    if (s < 60) return std.fmt.bufPrint(buf, "{d}s", .{s}) catch unreachable;
+    if (s % 60 == 0) return std.fmt.bufPrint(buf, "{d}m", .{s / 60}) catch unreachable;
+    return std.fmt.bufPrint(buf, "{d}m{d:0>2}s", .{ s / 60, s % 60 }) catch unreachable;
 }
 
 pub fn notice(a: A, v: m.LimitView) ![]const u8 {

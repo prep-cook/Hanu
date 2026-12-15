@@ -204,9 +204,9 @@ test "run limits replace only selected lineage fields and preserve unknown and e
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const tool: m.ToolExec = .{ .call_id = "x", .exit_code = 0 };
-    var v: m.LimitView = .{ .limits = .{ .max_turns = 10, .max_cost_microusd = 500000, .timeout_ms = 1800000 }, .own = .{ .turns = 8, .estimated = true }, .total_cost_microusd = 420000, .elapsed_ms = 1440000 };
+    var v: m.LimitView = .{ .limits = .{ .max_turns = 10, .max_cost_microusd = 500000, .timeout_ms = 1800000 }, .own = .{ .turns = 8, .estimated = true }, .total_cost_microusd = 420000, .elapsed_ms = 1473000 };
     const text = try m.feedback.formatForModel(ar.allocator(), .{}, tool, null, v);
-    try t.expect(std.mem.find(u8, text, "cost=~$0.42/$0.50 turns=8/10 time=24m/30m result=exit:0]") != null);
+    try t.expect(std.mem.find(u8, text, "cost=~$0.42/$0.50 turns=8/10 time=24m33s/30m result=exit:0]") != null);
     v.total_cost_microusd = null;
     v.limits.max_turns = null;
     v.limits.timeout_ms = null;

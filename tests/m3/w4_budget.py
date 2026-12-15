@@ -443,7 +443,7 @@ def main():
             lab.cli('-p', 'measure', '--json-events', *flags)
             receipt = outputs(lab.wires[-1][1])[0]['output'].splitlines()[-1]
             print(receipt, flush=True)
-            fields = r'cost=\$0.000013/\$0.50 turns=1/10 time=\d+s/30m' if flags else r'cost=\$0.000013 turn=1 elapsed=\d+s'
+            fields = r'cost=\$0.000013/\$0.50 turns=1/10 time=(?:\d+s|\d+m(?:[0-5]\ds)?)/30m' if flags else r'cost=\$0.000013 turn=1 elapsed=\d+s'
             assert re.search(' ' + fields + ' result=exit:0', receipt), receipt
 
 
