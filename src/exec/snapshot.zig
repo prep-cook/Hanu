@@ -100,7 +100,7 @@ pub fn environment(a: A, base: *const Map, shell: m.ShellSnapshot, host: []const
     errdefer env.deinit();
     var it = base.iterator();
     while (it.next()) |e| {
-        if (hook(e.key_ptr.*) or mem.eql(u8, e.key_ptr.*, "HANU_CONTEXT_FILE") or mem.eql(u8, e.key_ptr.*, "HANU_TODO_FILE") or mem.startsWith(u8, e.key_ptr.*, "HANU_TASK_")) _ = env.swapRemove(e.key_ptr.*);
+        if (hook(e.key_ptr.*) or mem.eql(u8, e.key_ptr.*, "HANU_CONTEXT_FILE") or mem.eql(u8, e.key_ptr.*, "HANU_TODO_FILE") or mem.eql(u8, e.key_ptr.*, "HANU_NOTE_FILE") or mem.startsWith(u8, e.key_ptr.*, "HANU_TASK_")) _ = env.swapRemove(e.key_ptr.*);
     }
     if (shell.env_delta.len > 512) return error.DeltaTooLarge;
     var size: usize = 0;

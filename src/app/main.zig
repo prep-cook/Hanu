@@ -115,6 +115,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
     for (private) |name| _ = base.swapRemove(name);
     _ = base.swapRemove("HANU_CONTEXT_FILE");
     _ = base.swapRemove("HANU_TODO_FILE");
+    _ = base.swapRemove("HANU_NOTE_FILE");
     var it = init.environ_map.iterator();
     while (it.next()) |item| if (std.mem.startsWith(u8, item.key_ptr.*, "HANU_TASK_")) {
         _ = base.swapRemove(item.key_ptr.*);

@@ -9,6 +9,8 @@ const m = @import("hanu_model");
 const S = @import("session.zig");
 const fs = @import("files.zig");
 
+pub const readNote = fs.readNote;
+
 /// A session's optional display name, written once at creation beside the journal.
 pub const name_file = "name";
 pub const max_name = 64;

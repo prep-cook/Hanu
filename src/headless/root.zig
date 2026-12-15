@@ -17,6 +17,7 @@ pub const Launch = struct {
     heartbeat_ms: ?u64 = null,
     handoff: bool = true,
     handoff_dir: ?[]const u8 = null,
+    handoff_note: bool = false,
     resumed: bool = false,
     prompt: ?[]const u8 = null,
     json: bool = false,
@@ -965,10 +966,16 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
     var c: Controller = .{ .r = &engine, .v = &view, .active = launch.prompt != null and control == null };
     defer c.deinit();
     var export_run: rt.HandoffRun = undefined;
-    if (launch.handoff) {
-        if (rt.HandoffRun.init(run_arena.allocator(), &engine, cwd, launch.handoff_dir)) |info| {
+    const note = launch.handoff_note and !opts.limits.hard;
+    if (launch.handoff or note) {
+        const a = run_arena.allocator();
+        if (rt.HandoffRun.init(a, &engine, cwd, launch.handoff_dir, launch.handoff)) |info| {
             export_run = info;
-            c.handoff = &export_run;
+            if (launch.handoff) c.handoff = &export_run;
+            if (note) engine.note_file = info.prepareNote(a, io) catch |err| blk: {
+                std.log.warn("handoff note: {t}", .{err});
+                break :blk null;
+            };
         } else |err| c.handoff_error = @errorName(err);
     }
     {
@@ -1010,6 +1017,7 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
                 .auto_rerun = false,
                 .limits = view.limits,
                 .handoff_dir = if (c.handoff) |info| info.dir else null,
+                .handoff_note = engine.note_file != null,
             } }, .{})});
             try launch.out.flush();
         } else {
@@ -1312,7 +1320,10 @@ fn expectHandoff(a: std.mem.Allocator, bytes: []const u8, reason: []const u8, tu
             if (comptime std.mem.eql(u8, ext, "json")) {
                 const data = (try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{})).object;
                 try t.expectEqualStrings(reason, data.get("stop_reason").?.string);
-                try t.expect(data.get("changed_files").? == .null and data.get("changed_files_error").? == .string);
+                if (std.mem.eql(u8, reason, "error")) { // the effects fixture has no PATH
+                    try t.expect(data.get("changed_files").? == .null);
+                    try t.expectEqualStrings("NoExecutable", data.get("changed_files_error").?.string);
+                }
             }
         }
         return;
@@ -1669,7 +1680,7 @@ test "cancel after final response does not cancel the next turn" {
     defer rig.deinit();
     var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
     defer ctl.deinit();
-    var export_run = try rt.HandoffRun.init(a, &rig.r, "/", null);
+    var export_run = try rt.HandoffRun.init(a, &rig.r, "/", null, true);
     ctl.handoff = &export_run;
     var hook: Hook = .{ .ctl = &ctl };
     rig.r.observer.ptr = &hook;
@@ -1936,7 +1947,7 @@ test "retry charges, hard send boundaries, soft publication and final crossings"
         defer rig.deinit();
         const r = &rig.r;
         r.opts.limits = case.limits;
-        var export_run = try rt.HandoffRun.init(a, r, "/", null);
+        var export_run = try rt.HandoffRun.init(a, r, "/", null, true);
         if (!case.unknown_price) r.opts.price = .{ .input = m.Price.scale, .output = m.Price.scale };
         r.link.opts.policy = .{ .max_attempts = 2, .initial_delay_ms = 0 };
         r.link.opts.idle_timeout_ms = 1000;

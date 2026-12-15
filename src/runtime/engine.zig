@@ -301,6 +301,7 @@ fence: tr.Fence = .{},
 stop: exec.Cancellation = .init(false),
 spend: m.Spend = .{},
 started_ms: i64,
+note_file: ?[]const u8 = null,
 limit_hit: ?m.LimitKind = null,
 limit_state: std.EnumArray(m.LimitKind, LimitState) = .initFill(.{}),
 target: ?Target = null,
@@ -745,7 +746,7 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
         var scratch = std.heap.ArenaAllocator.init(r.gpa);
         defer scratch.deinit();
         const tmp = scratch.allocator();
-        var env: [4]m.EnvEntry = undefined;
+        var env: [5]m.EnvEntry = undefined;
         env[0] = .{ .key = "HANU_CONTEXT_FILE", .value = draft };
         env[1] = .{ .key = "HANU_TODO_FILE", .value = try std.fs.path.join(a, &.{ std.fs.path.dirname(draft).?, todo_file }) };
         var slots: [4]m.task.Slot = undefined;
@@ -755,6 +756,11 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
             env[2] = .{ .key = "HANU_TASK_STATE", .value = h.state_path };
             env[3] = .{ .key = "HANU_TASK_STAGING", .value = h.staging_path };
         }
+        var count: usize = if (handoff != null) 4 else 2;
+        if (r.note_file) |path| {
+            env[count] = .{ .key = "HANU_NOTE_FILE", .value = path };
+            count += 1;
+        }
         var job: ExecJob = .{
             .pub_ = .{ .rt = r, .key = key },
             .a = a,
@@ -762,7 +768,7 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
             .call = call,
             .opts = .{
                 .scratch = r.session.dir,
-                .host_env = env[0..if (handoff != null) @as(usize, 4) else 2],
+                .host_env = env[0..count],
                 .private_env = r.opts.private_env,
                 .spill = &w.interface,
                 .spill_path = dest,
@@ -917,6 +923,7 @@ fn strongest(set_: m.LimitSet) ?m.LimitKind {
 fn limitView(r: *const Runtime) m.LimitView {
     const limits = r.opts.limits;
     var v: m.LimitView = .{ .limits = limits, .own = r.spend, .total_cost_microusd = r.costs().total, .elapsed_ms = if (limits.timeout_ms != null) r.elapsedMs() else 0 };
+    v.note_file = r.note_file != null;
     if (limits.max_turns) |n| if (r.spend.turns >= n) {
         v.announce.insert(.turns);
     };
@@ -1541,8 +1548,9 @@ pub const HandoffRun = struct {
     cwd: []const u8,
     head: u64,
     git_start: anyerror!exec.GitState,
+    start_ns: i96,
 
-    pub fn init(a: A, r: *const Runtime, cwd: []const u8, dest: ?[]const u8) !HandoffRun {
+    pub fn init(a: A, r: *const Runtime, cwd: []const u8, dest: ?[]const u8, exporting: bool) !HandoffRun {
         const dir = if (dest) |d|
             if (Io.Dir.path.isAbsolute(d)) d else try Io.Dir.path.join(a, &.{ cwd, d })
         else
@@ -1554,8 +1562,14 @@ pub const HandoffRun = struct {
             .nonce = std.fmt.bytesToHex(nonce, .lower),
             .cwd = cwd,
             .head = @backingInt(r.session.meta.head),
-            .git_start = exec.gitState(a, r.io, r.base, cwd, null),
+            .start_ns = Io.Clock.real.now(r.io).toNanoseconds(),
+            .git_start = if (exporting) exec.gitState(a, r.io, r.base, cwd, null) else error.Disabled,
         };
+    }
+
+    pub fn prepareNote(info: *const HandoffRun, a: A, io: Io) ![]const u8 {
+        _ = try Io.Dir.cwd().createDirPathStatus(io, info.dir, .fromMode(0o700));
+        return Io.Dir.path.join(a, &.{ info.dir, try a.print("{s}-note.md", .{info.nonce}) });
     }
 
     fn changed(info: *const HandoffRun, a: A, r: *const Runtime) !m.ChangedFiles {
@@ -1581,6 +1595,7 @@ pub fn writeHandoff(r: *const Runtime, a: A, info: *const HandoffRun, turn: u64,
         .usage = .{ .own = r.spend, .children_cost_microusd = r.costs().children, .elapsed_ms = r.elapsedMs() },
     };
     if (info.changed(a, r)) |files| facts.changed_files = files else |err| facts.changed_files_error = @errorName(err);
+    if (r.note_file) |path| facts.note = try inventory.readNote(a, r.io, dir, Io.Dir.path.basename(path), info.start_ns);
     const sv = try inventory.read(a, r.io, r.session.dir);
     const h = try inventory.handoffOf(a, r.opts.session_id, &sv, facts);
     const stem = try a.print("{s}-t{d}", .{ info.nonce, turn });

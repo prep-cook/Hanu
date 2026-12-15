@@ -85,6 +85,7 @@ pub const LimitView = struct {
     total_cost_microusd: ?u64 = 0,
     elapsed_ms: u64 = 0,
     announce: LimitSet = .empty,
+    note_file: bool = false,
 };
 
 pub const Spend = struct {
