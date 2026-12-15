@@ -300,7 +300,13 @@ fn note(s: *App, msg: []const u8) !void {
 }
 
 fn closeOverlay(s: *App) void {
-    if (s.overlay) |*o| o.deinit();
+    if (s.overlay) |*o| {
+        if (o.kind == .transcript) {
+            s.view.selection = .{};
+            s.view.end();
+        }
+        o.deinit();
+    }
     s.overlay = null;
 }
 
@@ -686,7 +692,8 @@ pub fn event(s: *App, e: input.Event) !void {
                 if (s.loan != null and !k.pasted and k.k.matchExact(v.Key.up, .{ .alt = true })) return;
                 s.loan = null; // claim won, or this key revokes it before touching the editor
                 s.view.clearFeedback();
-                s.view.selection.clear();
+                // The viewer's selection lives in the view and `y` copies it.
+                if (s.overlay == null or s.overlay.?.kind != .transcript) s.view.selection.clear();
                 // Dismiss transient hints with the next input, without an idle timer.
                 s.view.hint.clearRetainingCapacity();
                 const o = if (s.overlay) |*o| o else {
@@ -736,8 +743,8 @@ pub fn event(s: *App, e: input.Event) !void {
                         .page_down => s.view.scroll(@intCast(s.view.page_size)),
                         .home => s.view.home(),
                         .end => s.view.end(),
-                        .thinking => s.view.toggle(.thought),
-                        .card => s.view.toggle(.bash),
+                        .thinking => {}, // Ctrl+T toggles thinking inside the viewer
+                        .card => s.overlay = Overlay.transcript(&s.view),
                         else => unreachable,
                     }
                 },

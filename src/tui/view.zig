@@ -59,6 +59,9 @@ unread: bool = false,
 shift: i64 = 0,
 page_size: usize = 1,
 selection: Selection = .{},
+// The Ctrl+O viewer paints the same cells expanded, with thinking unless Ctrl+T hides it.
+fold: cells.Fold = .committed,
+thinking: bool = true,
 laid_blocks: usize = 0, // immutable prefix of the published layout
 turn_start: usize = 0,
 batch_start: usize = 0,
@@ -708,7 +711,7 @@ fn cellRows(s: *const View, b: *const Block) usize {
 
 fn cellCtx(s: *const View, a: A, tick: i64) cells.Ctx {
     const cwd = @constCast(s).shortCwd(a) catch "";
-    return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .head = .{
+    return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .fold = s.fold, .thinking = s.thinking, .head = .{
         .role = s.role,
         .version = s.version,
         .model = Doc.single(a, s.model) catch "",
@@ -1416,6 +1419,32 @@ fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock) !void 
             break;
         }
     }
+}
+
+/// The Ctrl+O viewer: the whole session with every cell expanded, between a
+/// title bar and a key line like the other full-window views.
+pub fn viewer(s: *View, a: A, win: v.Window) !void {
+    const pal = s.palette();
+    pal.canvas(win);
+    defer theme.wrapLinks(win);
+    win.hideCursor();
+    if (win.height < 4 or win.width == 0) {
+        s.selection = .{};
+        return;
+    }
+    pal.bar(win, 0, pal.overlay_bg);
+    _ = pal.write(win, 0, 1, "Transcript", .{ .fg = pal.accent, .bg = pal.overlay_bg, .bold = true });
+    pal.rule(win, 1, pal.border);
+    s.fold = .expanded;
+    defer s.fold = .committed;
+    try s.transcript(a, win.child(.{ .y_off = 2, .height = win.height - 3 }), s.now());
+    pal.selection(win, &s.selection, s);
+    const y = win.height - 1;
+    const where = if (s.hidden_rows == 0) "" else try a.print("↑ {d}L · End ↓", .{s.hidden_rows});
+    const right = win.width -| theme.width(where);
+    if (where.len != 0 and right >= 2) _ = pal.write(win, y, right, where, .{ .fg = pal.focus });
+    const keys = if (s.feedback.items.len != 0) try Doc.single(a, s.feedback.items) else " ctrl+t thinking · y copy · Esc/q closes";
+    _ = pal.write(theme.strip(win, 0, if (where.len != 0 and right >= 2) right -| 2 else win.width), y, 0, keys, .{ .fg = pal.subtle });
 }
 
 pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {

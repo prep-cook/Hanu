@@ -14,7 +14,7 @@ const Io = std.Io;
 const O = @This();
 
 const Entry = struct { id: m.NodeId, label: []const u8 };
-const Kind = enum { tree, context, logs, pager, command, help };
+const Kind = enum { tree, context, logs, pager, command, help, transcript };
 const Archive = @import("pager.zig");
 const Find = @import("find.zig");
 const Bookmark = struct { only: bool = false, query: Find.Query = .{}, top: usize = 0 };
@@ -135,6 +135,14 @@ pub fn context(a: A, r: *rt, ui: *const View) !O {
     try o.info.append(a, try tmp.print(" · {s}", .{wire}));
     try o.body.replace(a, snap.bytes);
     return o;
+}
+
+/// The Ctrl+O viewer. It scrolls and selects through the view's own
+/// transcript, opened at the end of the latest cell.
+pub fn transcript(ui: *View) O {
+    ui.selection = .{};
+    ui.end();
+    return .{ .kind = .transcript, .a = ui.a, .view = ui };
 }
 
 pub fn pager(a: A, runtime: *rt, archive: ?[]const u8, inline_doc: *const Doc) !O {
@@ -299,6 +307,7 @@ fn syncTop(o: *O) void {
 }
 
 pub fn scroll(o: *O, by: i64) !void {
+    if (o.kind == .transcript) return o.view.?.scroll(by);
     try o.refresh();
     o.find.moved();
     const pos = if (o.picker()) &o.selected else &o.top;
@@ -342,6 +351,7 @@ pub fn selectionRow(o: *const O, index: usize) ?Selection.Row {
 
 pub fn mouse(o: *O, m_event: @import("input.zig").Mouse) !bool {
     const ui = o.view orelse return false;
+    if (o.kind == .transcript) return ui.mouse(m_event);
     if (o.remap != null) {
         try o.refresh();
         o.syncTop();
@@ -364,6 +374,7 @@ pub fn mouse(o: *O, m_event: @import("input.zig").Mouse) !bool {
 pub const Action = union(enum) { none, close, logs, pager, rewind: m.NodeId };
 
 pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
+    if (o.kind == .transcript) return o.viewerKey(k, pasted);
     if (!o.picker() and !pasted and o.find.input == null and k.matches('y', .{})) {
         if (o.view) |ui| {
             if (o.selection.range) |span| try ui.copySelection(o, span) else try ui.copyDoc(&o.body, o.body.text.items);
@@ -443,7 +454,31 @@ pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
     return .none;
 }
 
+fn viewerKey(o: *O, k: v.Key, pasted: bool) !Action {
+    const ui = o.view.?;
+    if (pasted) return .none;
+    if (k.matches('y', .{})) {
+        if (ui.selection.range) |span| try ui.copySelection(ui, span);
+        return .none;
+    }
+    ui.selection.clear();
+    if (k.matches('q', .{}) or k.codepoint == v.Key.escape or k.matches('o', .{ .ctrl = true })) return .close;
+    if (k.matches('t', .{ .ctrl = true })) ui.thinking = !ui.thinking;
+    const page: i64 = @intCast(ui.page_size);
+    switch (k.codepoint) {
+        v.Key.up => ui.scroll(-1),
+        v.Key.down => ui.scroll(1),
+        v.Key.page_up => ui.scroll(-page),
+        v.Key.page_down => ui.scroll(page),
+        v.Key.home => ui.home(),
+        v.Key.end => ui.end(),
+        else => {},
+    }
+    return .none;
+}
+
 pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
+    if (o.kind == .transcript) return o.view.?.viewer(frame, win);
     const links = if (o.view) |ui| ui.links() else null;
     defer theme.wrapLinks(win);
     pal.canvas(win);
@@ -461,11 +496,12 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         .pager => if (o.background) "Background log pager" else "Bash log pager",
         .command => "Bash command",
         .help => "Help · Hanu",
+        .transcript => unreachable,
     };
     const badge = switch (o.kind) {
         .tree, .logs => try frame.print(" {d}/{d} ", .{ @min(o.selected + 1, o.entryCount()), o.entryCount() }),
         .context => " snapshot ",
-        .help, .command => "",
+        .help, .command, .transcript => "",
         .pager => if (o.archive == null) " inline " else " archive ",
     };
     if (win.height > 1) {
@@ -1077,6 +1113,7 @@ test "all overlays reserve exactly one column on overflow, pickers drag without 
     const pal = theme.palette(.main);
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     for (std.enums.values(Kind)) |kind| {
+        if (kind == .transcript) continue; // the view's own viewport, tested below
         var o: O = .{ .a = a, .kind = kind, .view = &ui };
         if (o.picker()) {
             for (0..8) |i| {
@@ -1246,4 +1283,94 @@ test "tiny modal windows keep one usable row, not just the title and metadata" {
             try t.expectEqualStrings(if (kind == .logs) "▸" else "X", win.readCell(0, o.selection.port.y).?.char.grapheme);
         };
     }
+}
+
+fn screenRow(a: A, w: v.Window, y: u16) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    var x: u16 = 0;
+    while (x < w.width) {
+        const cell = w.readCell(x, y).?;
+        try text.appendSlice(a, cell.char.grapheme);
+        x += @max(1, cell.char.width);
+    }
+    return std.mem.trimEnd(u8, text.items, " ");
+}
+
+fn screenText(a: A, w: v.Window) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (0..w.height) |y| try text.print(a, "{s}\n", .{try screenRow(a, w, @intCast(y))});
+    return text.items;
+}
+
+fn testScreen(a: A, cols: u16, rows: u16) !v.Window {
+    const screen = try a.create(v.Screen);
+    screen.* = try v.Screen.init(a, .{ .cols = cols, .rows = rows, .x_pixel = 0, .y_pixel = 0 });
+    return .{ .screen = screen, .width = cols, .height = rows, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+}
+
+test "Ctrl+O viewer opens at the end with every cell expanded; Home shows the rows below; Ctrl+T hides thinking" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    const output = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\nTWELVE\n";
+    try ui.update(.{ .user = "run it" });
+    try ui.update(.{ .tool_call = .{ .call_id = "x", .args = .{ .command = "seq 12" } } });
+    try ui.update(.{ .tool_summary = .{ .id = "x", .output = output, .code = 0, .failed = false, .bytes = output.len, .ms = 3 } });
+    try ui.update(.{ .reasoning_done = "why" });
+    try ui.update(.{ .answer = "LAST-LINE" });
+    const pal = ui.palette();
+    var o = transcript(&ui);
+    const win = try testScreen(a, 40, 12);
+    try o.render(a, win, pal);
+    try t.expectEqualStrings(" Transcript", try screenRow(a, win, 0));
+    try t.expectEqual(pal.overlay_bg, win.readCell(39, 0).?.style.bg);
+    try t.expectEqualStrings(" ctrl+t thinking · y copy · Esc/q closes", try screenRow(a, win, 11));
+    // At the end: the answer is the last body row, nothing below it.
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "◆ LAST-LINE"));
+    try t.expect(std.mem.find(u8, try screenRow(a, win, 11), "End ↓") == null);
+    _ = try o.key(.{ .codepoint = v.Key.home }, false);
+    try o.render(a, win, pal);
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 2), "❯ run it"));
+    const bottom = try screenRow(a, win, 11);
+    try t.expect(std.mem.endsWith(u8, bottom, "L · End ↓"));
+    // Every line of the call shows; nothing folds.
+    const tall = try testScreen(a, 40, 30);
+    try o.render(a, tall, pal);
+    const all = try screenText(a, tall);
+    for ([_][]const u8{ "● Bash(seq 12)", "TWELVE", "✻ Thought", "│ why" }) |part| try t.expect(std.mem.find(u8, all, part) != null);
+    try t.expect(std.mem.find(u8, all, "ctrl+o to expand") == null);
+    try t.expectEqual(Action.none, try o.key(.{ .codepoint = 't', .mods = .{ .ctrl = true } }, false));
+    try o.render(a, tall, pal);
+    const hidden = try screenText(a, tall);
+    try t.expect(std.mem.find(u8, hidden, "✻ Thought · 3 B (ctrl+t)") != null and std.mem.find(u8, hidden, "│ why") == null);
+    for ([_]v.Key{ .{ .codepoint = 'q' }, .{ .codepoint = v.Key.escape }, .{ .codepoint = 'o', .mods = .{ .ctrl = true } } }) |k| {
+        try t.expectEqual(Action.close, try o.key(k, false));
+    }
+    try t.expectEqual(Action.none, try o.key(.{ .codepoint = 'x' }, false));
+}
+
+test "viewer drag copies the rendered graphemes and y copies the selection again" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const proto = @import("term_proto");
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    try ui.update(.{ .answer = "alpha 界 beta\nsecond" });
+    var o = transcript(&ui);
+    const win = try testScreen(a, 30, 8);
+    try o.render(a, win, ui.palette());
+    try t.expectEqualStrings("◆ alpha 界 beta", try screenRow(a, win, 2));
+    _ = try o.mouse(.{ .col = 2, .row = 2, .kind = .press, .button = .left });
+    _ = try o.mouse(.{ .col = 9, .row = 2, .kind = .drag, .button = .left });
+    _ = try o.mouse(.{ .col = 9, .row = 2, .kind = .release, .button = .left });
+    const want = try proto.clipboard(a, "alpha 界");
+    try t.expectEqualStrings(want, ui.pending.items);
+    ui.pending.clearRetainingCapacity();
+    try o.render(a, win, ui.palette());
+    try t.expectEqual(ui.palette().selection_bg, win.readCell(4, 2).?.style.bg);
+    try t.expectEqual(Action.none, try o.key(.{ .codepoint = 'y' }, false));
+    try t.expectEqualStrings(want, ui.pending.items);
 }

@@ -155,6 +155,7 @@ pub const Ctx = struct {
     links: ?Doc.Links = null,
     tick: i64 = 0,
     fold: Fold = .committed,
+    thinking: bool = true, // the viewer's Ctrl+T
     home: []const u8 = "",
     head: Head = .{},
 };
@@ -367,7 +368,7 @@ pub fn layout(b: *Block, c: Ctx, width: u16, cwd: []const u8) !void {
 }
 
 fn thoughtOpen(b: *const Block, c: Ctx) bool {
-    return b.expanded or c.fold == .expanded;
+    return b.expanded or (c.fold == .expanded and c.thinking);
 }
 
 /// Rows above the document: the Bash header and the thought caption.
@@ -469,7 +470,8 @@ pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
 
 fn caption(c: Ctx, w: v.Window, y: u16, b: *const Block) !void {
     const pal = c.pal;
-    const label = if (thoughtOpen(b, c)) "✻ Thought" else try c.a.print("✻ Thought · {s} (ctrl+o)", .{try bytes(c.a, b.doc.text.items.len)});
+    const key: []const u8 = if (c.fold == .expanded) "ctrl+t" else "ctrl+o";
+    const label = if (thoughtOpen(b, c)) "✻ Thought" else try c.a.print("✻ Thought · {s} ({s})", .{ try bytes(c.a, b.doc.text.items.len), key });
     const x = pal.write(w, y, 0, label, .{ .fg = pal.muted });
     if (b.incomplete) _ = pal.write(w, y, x, " · " ++ m.feedback.incomplete, .{ .fg = pal.muted });
 }
