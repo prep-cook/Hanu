@@ -337,59 +337,75 @@ const Widths = struct {
 
 /// Column positions shared by every row: number, kind, turn and preview from
 /// the left; the bar, size and share flush right, the shares ending where
-/// the footer's `esc` does. Narrow windows drop the bar, then the preview,
-/// the share and the turn.
+/// the footer's `esc` does. As the window narrows, whole columns drop in a
+/// fixed order, so no two ever overlap: the preview, the bar, the turn, the
+/// share, the kind, then the size.
 const Cols = struct {
     num: u16 = kit.item_x,
     num_w: u16,
-    kind: u16,
-    turn: ?u16,
+    kind: ?u16 = null,
+    turn: ?u16 = null,
     turn_w: u16,
-    preview: ?u16,
-    preview_w: u16,
-    bar: ?u16,
-    size: u16,
+    preview: ?u16 = null,
+    preview_w: u16 = 0,
+    bar: ?u16 = null,
+    size: ?u16 = null,
     size_w: u16,
     /// The right edge of the shares, when shown.
-    share: ?u16,
-    end: u16,
+    share: ?u16 = null,
 
+    const gap = 2;
     const bar_w = 8;
     const share_w = 4; // "100%"
     const kind_w = 6; // "answer"
+    const preview_min = 16;
+
+    const Drop = enum { preview, bar, turn, share, kind, size };
 
     fn of(width: u16, w: Widths) Cols {
-        const size_w = w.size;
-        const num_w = w.num;
-        const kind = kit.item_x + num_w + 2;
-        const turn = kind + kind_w + 2;
-        const turn_w = w.turn;
-        const text = turn + turn_w + 2;
-        var c: Cols = .{ .num_w = num_w, .kind = kind, .turn = turn, .turn_w = turn_w, .preview = text, .preview_w = 0, .bar = null, .size = 0, .size_w = size_w, .share = width, .end = width };
-        // Richest first: bar, size, share; then size and share; then size.
-        const right_full = bar_w + 2 + size_w + 2 + share_w;
-        const right_mid = size_w + 2 + share_w;
-        if (width >= text + 16 + 2 + right_full) {
-            c.bar = width - right_full;
-            c.size = width - share_w - 2 - size_w;
-            c.preview_w = c.bar.? - 2 - text;
-        } else if (width >= text + 4 + 2 + right_mid) {
-            c.size = width - share_w - 2 - size_w;
-            c.preview_w = c.size - 2 - text;
-        } else if (width >= turn + turn_w + 2 + right_mid) {
-            c.preview = null;
-            c.size = width - share_w - 2 - size_w;
-        } else if (width >= turn + turn_w + 2 + size_w) {
-            c.preview = null;
-            c.share = null;
-            c.size = width - size_w;
-        } else {
-            c.preview = null;
-            c.share = null;
-            c.turn = null;
-            c.size = width -| size_w;
+        var show: std.EnumSet(Drop) = .full;
+        var drops = std.enums.values(Drop);
+        while (need(show, w) > width and drops.len != 0) : (drops = drops[1..]) show.remove(drops[0]);
+        var c: Cols = .{ .num_w = w.num, .turn_w = w.turn, .size_w = w.size };
+        var left = c.num + c.num_w;
+        if (show.contains(.kind)) {
+            c.kind = left + gap;
+            left = c.kind.? + kind_w;
+        }
+        if (show.contains(.turn)) {
+            c.turn = left + gap;
+            left = c.turn.? + c.turn_w;
+        }
+        var right = width;
+        if (show.contains(.share)) {
+            c.share = right;
+            right -= share_w + gap;
+        }
+        if (show.contains(.size)) {
+            c.size = right - c.size_w;
+            right = c.size.? - gap;
+        }
+        if (show.contains(.bar)) {
+            c.bar = right - bar_w;
+            right = c.bar.? - gap;
+        }
+        if (show.contains(.preview)) {
+            c.preview = left + gap;
+            c.preview_w = right - c.preview.?;
         }
         return c;
+    }
+
+    /// The columns `show` takes, gaps included.
+    fn need(show: std.EnumSet(Drop), w: Widths) usize {
+        var n: usize = kit.item_x + w.num;
+        if (show.contains(.kind)) n += gap + kind_w;
+        if (show.contains(.turn)) n += gap + w.turn;
+        if (show.contains(.preview)) n += gap + preview_min;
+        if (show.contains(.bar)) n += gap + bar_w;
+        if (show.contains(.size)) n += gap + w.size;
+        if (show.contains(.share)) n += gap + share_w;
+        return n;
     }
 };
 
@@ -399,16 +415,18 @@ fn paintRow(c: *const Context, pal: *const theme.Palette, a: A, w: v.Window, y: 
     const big = heavy(r, total);
     const num = try a.print("{d}", .{number + 1});
     _ = pal.write(w, y, cols.num + cols.num_w -| theme.width(num), num, .{ .fg = pal.muted, .bg = bg });
-    _ = pal.write(w, y, cols.kind, @tagName(r.kind), .{ .fg = if (big) pal.warning else pal.text, .bg = bg, .bold = big });
+    if (cols.kind) |x| _ = pal.write(w, y, x, @tagName(r.kind), .{ .fg = if (big) pal.warning else pal.text, .bg = bg, .bold = big });
     if (cols.turn) |x| if (r.turn != 0) {
         _ = pal.write(w, y, x, try a.print("t{d}", .{r.turn}), .{ .fg = pal.muted, .bg = bg });
     };
-    if (cols.preview) |x| if (cols.preview_w != 0) {
+    if (cols.preview) |x| {
         _ = pal.write(theme.strip(w, 0, x + cols.preview_w), y, x, r.preview, .{ .fg = if (active) pal.text else pal.subtle, .bg = bg });
-    };
+    }
     if (cols.bar) |x| _ = kit.progress(pal, w, y, x, r.bytes, total, Cols.bar_w, bg);
-    const size = try cells.bytes(a, r.bytes);
-    _ = pal.write(w, y, cols.size + cols.size_w -| theme.width(size), size, .{ .fg = if (big) pal.warning else pal.text, .bg = bg, .bold = big });
+    if (cols.size) |x| {
+        const size = try cells.bytes(a, r.bytes);
+        _ = pal.write(w, y, x + cols.size_w -| theme.width(size), size, .{ .fg = if (big) pal.warning else pal.text, .bg = bg, .bold = big });
+    }
     if (cols.share) |end| {
         const share = try percent(a, r.bytes, total);
         _ = pal.write(w, y, end -| theme.width(share), share, .{ .fg = pal.muted, .bg = bg });

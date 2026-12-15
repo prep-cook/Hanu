@@ -1725,6 +1725,45 @@ test "context fits tiny terminals: 1-6 rows, 1-40 columns, the selected row in v
             try t.expect(std.mem.find(u8, row, " B") != null or std.mem.find(u8, row, "KiB") != null);
         }
     };
+    // Columns never overlap: every word on a row is a whole column of that
+    // row, in column order, and the size outlasts the kind.
+    _ = try o.key(.{ .codepoint = v.Key.home }, false);
+    for (8..21) |cols| {
+        const w = try testScreen(a, @intCast(cols), 16);
+        try o.render(a, w, ui.palette());
+        const c = &o.ledger.?;
+        for (2..14) |y| {
+            const pos = c.top + y - 2;
+            if (pos >= c.rows.len) break;
+            const r = c.rows[c.ranked_order[pos]];
+            var want: std.ArrayList([]const u8) = .empty;
+            try want.append(a, try a.print("{d}", .{pos + 1}));
+            try want.append(a, @tagName(r.kind));
+            if (r.turn != 0) try want.append(a, try a.print("t{d}", .{r.turn}));
+            var size = std.mem.splitScalar(u8, try cells.bytes(a, r.bytes), ' ');
+            while (size.next()) |part| try want.append(a, part);
+            const size_at = want.items.len - 2;
+            try want.append(a, try a.print("{d}%", .{r.bytes * 100 / c.file.len}));
+            var next: usize = 0;
+            var kind = false;
+            var sized = false;
+            var words = std.mem.tokenizeScalar(u8, try screenRow(a, w, @intCast(y)), ' ');
+            while (words.next()) |word| {
+                if (std.mem.eql(u8, word, kit.glyph.select)) continue;
+                if (std.mem.count(u8, word, kit.glyph.bar) * kit.glyph.bar.len == word.len) continue;
+                const at = for (want.items[next..], next..) |item, i| {
+                    if (std.mem.eql(u8, item, word) or (std.mem.eql(u8, word, "<1%") and i == want.items.len - 1)) break i;
+                } else {
+                    std.debug.print("{d} columns, row {d}: {s} out of place in \"{s}\"\n", .{ cols, y, word, try screenRow(a, w, @intCast(y)) });
+                    return error.TestUnexpectedResult;
+                };
+                if (at == 1) kind = true;
+                if (at == size_at) sized = true;
+                next = at + 1;
+            }
+            try t.expect(sized or !kind);
+        }
+    }
     // Enter and Esc in a 3-row window.
     const w = try testScreen(a, 24, 3);
     _ = try o.key(.{ .codepoint = v.Key.enter }, false);
