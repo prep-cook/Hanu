@@ -58,13 +58,17 @@ rows: []const Row = &.{},
 ranked_order: []const usize = &.{},
 /// The committed file, for `y`.
 file: []const u8 = "",
+/// Distinct opaque blobs the rows refer to.
+blobs: usize = 0,
+/// Column widths the rows fix, measured once.
+widths: Widths = .{},
 /// Header facts, flush right: input share, file fill, soft share.
 facts: []const []const u8 = &.{},
 /// The full input share for wide windows.
 facts_wide: []const []const u8 = &.{},
 /// Every other number, on one dim line above the footer.
 line: []const u8 = "",
-/// The whole ledger, for `i`.
+/// The whole ledger, for `i`; the overlay sets it.
 ledger: []const u8 = "",
 /// A projection whose user counts differ from the lineage's.
 differs: bool = false,
@@ -85,11 +89,8 @@ pub fn deinit(c: *Context) void {
 pub const Facts = struct {
     budget: m.Budget = .{},
     head: m.NodeId = .root,
-    blobs: usize = 0,
     shell: m.ShellSnapshot = .{ .cwd = "/" },
     wire: []const u8 = "",
-    /// The whole ledger text, for `i`.
-    ledger: []const u8 = "",
 };
 
 pub fn init(gpa: A, bytes: []const u8, facts: Facts) !Context {
@@ -97,25 +98,35 @@ pub fn init(gpa: A, bytes: []const u8, facts: Facts) !Context {
     errdefer c.deinit();
     const a = c.arena.allocator();
     c.file = try a.dupe(u8, bytes);
-    c.rows = try parse(a, c.file);
-    const order = try a.alloc(usize, c.rows.len);
-    for (order, 0..) |*o, i| o.* = i;
-    std.sort.insertion(usize, order, c.rows, larger);
-    c.ranked_order = order;
-    c.ledger = try a.dupe(u8, facts.ledger);
+    const parsed = try parse(a, c.file);
+    c.rows = parsed.rows;
+    c.blobs = parsed.blobs;
+    c.ranked_order = try rank(a, c.rows);
+    c.widths = try .of(c.rows);
     try c.describe(a, facts);
-    if (c.rows.len != 0) c.current = order[0];
+    if (c.rows.len != 0) c.current = c.ranked_order[0];
     return c;
 }
 
-/// Largest first; equal sizes keep file order.
-fn larger(rows: []const Row, l: usize, r: usize) bool {
-    return rows[l].bytes > rows[r].bytes;
+/// The file order of `rows`, largest first; equal sizes keep file order.
+pub fn rank(a: A, rows: []const Row) ![]const usize {
+    const order = try a.alloc(usize, rows.len);
+    for (order, 0..) |*o, i| o.* = i;
+    std.mem.sort(usize, order, rows, larger);
+    return order;
 }
 
-/// The rows of a context file in file order.
-pub fn parse(a: A, bytes: []const u8) ![]const Row {
+fn larger(rows: []const Row, l: usize, r: usize) bool {
+    return rows[l].bytes > rows[r].bytes or (rows[l].bytes == rows[r].bytes and l < r);
+}
+
+pub const Parsed = struct { rows: []const Row, blobs: usize };
+
+/// The rows of a context file in file order, and the distinct opaque blobs
+/// they refer to.
+pub fn parse(a: A, bytes: []const u8) !Parsed {
     var list: std.ArrayList(Row) = .empty;
+    var blobs: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
     var turn: usize = 0;
     var rest = bytes;
     while (rest.len != 0) {
@@ -125,6 +136,7 @@ pub fn parse(a: A, bytes: []const u8) ![]const Row {
         rest = rest[size..];
         if (line.len == 0) continue;
         const raw = try std.json.parseFromSliceLeaky(m.context.Row, a, line, .{});
+        for (raw.refs()) |ref| try blobs.put(a, (try m.BlobHash.parse(ref)).digest, {});
         if (raw.kind == .user) turn += 1;
         const full = try content(a, raw);
         try list.append(a, .{
@@ -136,7 +148,7 @@ pub fn parse(a: A, bytes: []const u8) ![]const Row {
             .full = full,
         });
     }
-    return list.items;
+    return .{ .rows = list.items, .blobs = blobs.count() };
 }
 
 fn content(a: A, row: m.context.Row) ![]const u8 {
@@ -226,7 +238,7 @@ fn describe(c: *Context, a: A, f: Facts) !void {
     const out = if (b.last_out) |n| try cells.tokens(a, n) else "?";
     try parts.append(a, try a.print("last cached {s} out {s}", .{ cached, out }));
     if (b.context_edits != 0) try parts.append(a, try a.print("edited {d}x", .{b.context_edits}));
-    try parts.append(a, try a.print("{d} blob{s}", .{ f.blobs, if (f.blobs == 1) "" else "s" }));
+    try parts.append(a, try a.print("{d} blob{s}", .{ c.blobs, if (c.blobs == 1) "" else "s" }));
     try parts.append(a, try a.print("cwd {s}", .{try Doc.single(a, f.shell.cwd)}));
     try parts.append(a, try a.print("env {d}", .{f.shell.env_delta.len}));
     c.line = try mem.join(a, kit.glyph.sep, parts.items);
@@ -291,6 +303,34 @@ fn heavy(r: Row, total: usize) bool {
     return r.bytes >= 4096 and r.bytes * 10 >= total;
 }
 
+/// The widths the rows fix: rank digits, the widest turn and size.
+const Widths = struct {
+    num: u16 = 1,
+    turn: u16 = 2,
+    size: u16 = 3,
+
+    fn of(rows: []const Row) !Widths {
+        var w: Widths = .{ .num = digits(rows.len) };
+        var turns: usize = 0;
+        for (rows) |r| {
+            turns = @max(turns, r.turn);
+            // A larger size can print narrower ("1.0 MiB" after "1000.0 KiB").
+            var buf: [32]u8 = undefined;
+            var fixed: std.heap.FixedBufferAllocator = .init(&buf);
+            w.size = @max(w.size, theme.width(try cells.bytes(fixed.allocator(), r.bytes)));
+        }
+        w.turn = 1 + digits(turns);
+        return w;
+    }
+
+    fn digits(n: usize) u16 {
+        var d: u16 = 1;
+        var x = n;
+        while (x >= 10) : (x /= 10) d += 1;
+        return d;
+    }
+};
+
 /// Column positions shared by every row: number, kind, turn and preview from
 /// the left; the bar, size and share flush right, the shares ending where
 /// the footer's `esc` does. Narrow windows drop the bar, then the preview,
@@ -314,17 +354,12 @@ const Cols = struct {
     const share_w = 4; // "100%"
     const kind_w = 6; // "answer"
 
-    fn of(a: A, width: u16, rows: []const Row) !Cols {
-        var size_w: u16 = 3;
-        var turns: usize = 0;
-        for (rows) |r| {
-            size_w = @max(size_w, theme.width(try cells.bytes(a, r.bytes)));
-            turns = @max(turns, r.turn);
-        }
-        const num_w = digits(rows.len);
+    fn of(width: u16, w: Widths) Cols {
+        const size_w = w.size;
+        const num_w = w.num;
         const kind = kit.item_x + num_w + 2;
         const turn = kind + kind_w + 2;
-        const turn_w = 1 + digits(turns);
+        const turn_w = w.turn;
         const text = turn + turn_w + 2;
         var c: Cols = .{ .num_w = num_w, .kind = kind, .turn = turn, .turn_w = turn_w, .preview = text, .preview_w = 0, .bar = null, .size = 0, .size_w = size_w, .share = width, .end = width };
         // Richest first: bar, size, share; then size and share; then size.
@@ -351,13 +386,6 @@ const Cols = struct {
             c.size = width -| size_w;
         }
         return c;
-    }
-
-    fn digits(n: usize) u16 {
-        var d: u16 = 1;
-        var x = n;
-        while (x >= 10) : (x /= 10) d += 1;
-        return d;
     }
 };
 
@@ -408,7 +436,7 @@ pub fn render(c: *Context, a: A, win: v.Window, pal: *const theme.Palette, feedb
         c.top = @min(c.top, pos);
     }
     c.top = @min(c.top, c.rows.len -| c.page);
-    const cols = try Cols.of(a, win.width, c.rows);
+    const cols: Cols = .of(win.width, c.widths);
     if (c.rows.len == 0 and top < bottom) _ = kit.dim(pal, win, top, kit.item_x, "empty");
     for (c.top..c.rows.len) |p| {
         const y = c.place(p, top) orelse break;
@@ -457,7 +485,7 @@ test "context rows: kind words, tool calls as call with the command first, turns
         \\{"kind":"tool_output","call_id":"c2","output":""}
         \\{"kind":"assistant","text":"Done."}
     ;
-    const rows = try parse(a, file);
+    const rows = (try parse(a, file)).rows;
     try t.expectEqual(9, rows.len);
     const kinds = [_]Kind{ .note, .user, .call, .bash, .bg, .user, .call, .bash, .answer };
     const turns = [_]usize{ 0, 1, 1, 1, 1, 2, 2, 2, 2 };
@@ -521,4 +549,34 @@ test "context keys: ranked by default, r keeps the selected row, selection clamp
     try t.expectEqual(Action.none, empty.key(.{ .codepoint = v.Key.enter }));
     _ = empty.key(.{ .codepoint = v.Key.down });
     try t.expectEqual(null, empty.chosen());
+}
+
+test "context ranking: largest first, equal sizes in file order, on many rows" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const rows = try a.alloc(Row, 30_000);
+    var prng: std.Random.DefaultPrng = .init(7);
+    for (rows, 0..) |*r, i| r.* = .{ .index = i, .turn = 0, .kind = .note, .bytes = prng.random().uintLessThan(usize, 64), .preview = "", .full = "" };
+    const order = try rank(a, rows);
+    try t.expectEqual(rows.len, order.len);
+    for (order[0 .. order.len - 1], order[1..]) |l, r| {
+        try t.expect(rows[l].bytes > rows[r].bytes or (rows[l].bytes == rows[r].bytes and l < r));
+    }
+}
+
+test "context counts distinct opaque blobs while it parses the rows" {
+    const t = std.testing;
+    const one = "1111111111111111111111111111111111111111111111111111111111111111";
+    const two = "2222222222222222222222222222222222222222222222222222222222222222";
+    const file = "{\"kind\":\"user\",\"text\":\"look\"}\n" ++
+        "{\"kind\":\"assistant\",\"opaque_ref\":\"" ++ one ++ "\"}\n" ++
+        "{\"kind\":\"assistant\",\"opaque_refs\":[\"" ++ one ++ "\",\"" ++ two ++ "\"]}\n";
+    var c = try Context.init(t.allocator, file, .{});
+    defer c.deinit();
+    try t.expectEqual(3, c.rows.len);
+    try t.expectEqual(2, c.blobs);
+    try t.expect(mem.find(u8, c.line, "2 blobs") != null);
+    try t.expectEqualStrings("[1 opaque blob]", c.rows[1].full);
 }

@@ -128,33 +128,25 @@ pub fn context(a: A, r: *rt, ui: *const View) !O {
     defer ar.deinit();
     const tmp = ar.allocator();
     const snap = try r.session.snapshot(tmp); // committed head, NOT the live Bash edit draft
-    var refs = std.AutoHashMap([32]u8, void).init(tmp);
-    var lines = std.mem.tokenizeScalar(u8, snap.bytes, '\n');
-    while (lines.next()) |line| {
-        const row = try std.json.parseFromSliceLeaky(m.context.Row, tmp, line, .{});
-        for (row.refs()) |ref| try refs.put((try m.BlobHash.parse(ref)).digest, {});
-    }
     const wire = if (ui.seq == 0) ui.wire else try tmp.print("{s}#{d}", .{ ui.wire, ui.seq });
     return contextView(a, snap.bytes, .{
         .budget = snap.budget.configured(r.budget.capacity, r.budget.soft_budget),
         .head = r.session.meta.head,
-        .blobs = refs.count(),
         .shell = snap.shell,
         .wire = wire,
     });
 }
 
 /// The /context view of a committed file and its ledger: the rows ranked
-/// by size; `Enter` and `i` put one row or the whole ledger in the text view.
+/// by size, parsed once; `Enter` and `i` put one row or the whole ledger in
+/// the text view.
 fn contextView(a: A, bytes: []const u8, facts: Ledger.Facts) !O {
     var o: O = .{ .kind = .context, .a = a };
     errdefer o.deinit();
-    var ar = std.heap.ArenaAllocator.init(a);
-    defer ar.deinit();
-    const tmp = ar.allocator();
-    var all = facts;
-    all.ledger = try tmp.print("{s} · {s}", .{ try contextInfo(tmp, facts.head, facts.budget, facts.blobs, facts.shell), facts.wire });
-    o.ledger = try Ledger.init(a, bytes, all);
+    o.ledger = try Ledger.init(a, bytes, facts);
+    const c = &o.ledger.?;
+    const arena = c.arena.allocator();
+    c.ledger = try arena.print("{s} · {s}", .{ try contextInfo(arena, facts.head, facts.budget, c.blobs, facts.shell), facts.wire });
     return o;
 }
 
@@ -1504,7 +1496,6 @@ fn contextFacts() Ledger.Facts {
             .context_edits = 1,
         },
         .head = @fromBackingInt(8),
-        .blobs = 2,
         .shell = .{ .cwd = "/repo", .env_delta = &.{.{ .key = "A", .value = "B" }} },
         .wire = "ws#3",
     };
@@ -1575,7 +1566,7 @@ test "context ranks rows largest first: rank, kind, turn, preview, bar, size and
     try t.expectEqual(pal.warning, w.readCell(@intCast(kind), 2).?.style.fg);
     try t.expectEqual(pal.text, w.readCell(@intCast(kind), 3).?.style.fg);
     // Every other number on one dim line; key hints below, esc flush right.
-    try t.expect(std.mem.startsWith(u8, rows[14], " turn 2 · $1.42 · Σ in 300k cached 150k out 9k · last cached 70k out 4k · edited 1x · 2 blobs"));
+    try t.expect(std.mem.startsWith(u8, rows[14], " turn 2 · $1.42 · Σ in 300k cached 150k out 9k · last cached 70k out 4k · edited 1x · 0 blobs"));
     try t.expectEqual(pal.muted, w.readCell(2, 14).?.style.fg);
     try t.expect(std.mem.startsWith(u8, rows[15], " enter open · r file order · i ledger · y copy") and std.mem.endsWith(u8, rows[15], " esc"));
     // Wider, the line ends with the cwd and the environment delta; the rest is behind `i`.
@@ -1662,7 +1653,7 @@ test "context keys: arrows select, r keeps the row in file order, enter opens it
     // `i`: the whole ledger; Esc back.
     try t.expectEqual(Action.none, try o.key(.{ .codepoint = 'i' }, false));
     try o.render(a, w, pal);
-    try t.expect(std.mem.find(u8, try screenText(a, w), "head #8 · 10 rows · 2 notes · 2 opaque blobs · 1 context edits") != null);
+    try t.expect(std.mem.find(u8, try screenText(a, w), "head #8 · 10 rows · 2 notes · 0 opaque blobs · 1 context edits") != null);
     try t.expectEqual(Action.none, try o.key(.{ .codepoint = v.Key.escape }, false));
     try t.expectEqual(Action.close, try o.key(.{ .codepoint = v.Key.escape }, false));
 }
