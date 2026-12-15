@@ -333,13 +333,14 @@ const Controller = struct {
     len: usize = 0,
     active: bool = false,
     starting: bool = false,
+    finishing: bool = false,
     cancel_posted: bool = false,
     eof: bool = false,
     interrupted: bool = false,
     turn_id: u64 = 0,
     expired: bool = false,
     deadline_hit: ?u64 = null,
-    handoff: ?*const rt.HandoffRun = null,
+    handoff: ?*rt.HandoffRun = null,
     handoff_error: ?[]const u8 = null,
 
     fn beat(c: *Controller, fd: posix.fd_t, id: u64, ms: u64, now: i64, started: i64) bool {
@@ -392,7 +393,7 @@ const Controller = struct {
         c.turn_lock.lock(io) catch return;
         defer c.turn_lock.unlock(io);
         c.expired = true;
-        if (c.active and c.r.opts.limits.hard and !c.cancel_posted) {
+        if (c.active and !c.finishing and c.r.opts.limits.hard and !c.cancel_posted) {
             c.deadline_hit = c.turn_id + 1;
             c.requestCancel() catch unreachable; // Cancel always has a reserved mailbox slot.
         }
@@ -415,12 +416,12 @@ const Controller = struct {
         try c.turn_lock.lock(io);
         defer c.turn_lock.unlock(io);
         if (cmd == .cancel) {
-            if (!c.active) return View.emit(c.v, .{ .diagnostic = "NoActiveTurn" });
+            if (!c.active or c.finishing) return View.emit(c.v, .{ .diagnostic = "NoActiveTurn" });
             return c.requestCancel();
         }
         while (c.len == c.pending.len) try c.changed.wait(io, &c.turn_lock);
         // New input must not overtake rows already waiting for their own turn.
-        if (c.active and !c.starting and !c.cancel_posted and c.len == 0) {
+        if (c.active and !c.starting and !c.finishing and !c.cancel_posted and c.len == 0) {
             if (c.post(cmd)) |_| return else |err| switch (err) {
                 error.QueueFull, error.SteeringFull => {},
                 else => return err,
@@ -470,7 +471,7 @@ const Controller = struct {
         defer c.turn_lock.unlock(io);
         c.interrupted = true;
         c.changed.broadcast(io);
-        if (c.active) try c.requestCancel();
+        if (c.active and !c.finishing) try c.requestCancel();
     }
 
     fn turn(c: *Controller, initial: ?[]const u8) !u8 {
@@ -506,6 +507,9 @@ const Controller = struct {
                 c.turn_id += 1;
                 const blocked = r.opts.limits.hard and r.limit_hit != null;
                 var outcome = Outcome.limited(if (c.cancel_posted and (succeeded or blocked)) error.Canceled else ran, v.terminal_status, r.limit_hit, r.opts.limits.hard, c.deadline_hit == c.turn_id);
+                // Freeze the outcome. Input during export belongs to the next turn.
+                c.finishing = true;
+                c.turn_lock.unlock(r.io);
                 const elapsed = start.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds();
                 var kinds: [3]m.LimitKind = undefined;
                 var n: usize = 0;
@@ -527,6 +531,8 @@ const Controller = struct {
                     }
                     if (outcome.handoff_error) |err| std.log.warn("handoff: {s}", .{err});
                 }
+                c.turn_lock.lockUncancelable(r.io);
+                c.finishing = false;
                 if (v.json) {
                     try v.writeResult(outcome, @intCast(elapsed), c.turn_id, r, kinds[0..n]);
                 } else {
@@ -974,7 +980,7 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
     const note = launch.handoff_note and !opts.limits.hard;
     if (launch.handoff or note) {
         const a = run_arena.allocator();
-        if (rt.HandoffRun.init(a, &engine, cwd, launch.handoff_dir, launch.handoff)) |info| {
+        if (rt.HandoffRun.init(a, &engine, cwd, launch.handoff_dir)) |info| {
             export_run = info;
             if (launch.handoff) c.handoff = &export_run;
             if (note) engine.note_file = info.prepareNote(a, io) catch |err| blk: {
@@ -1042,6 +1048,8 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
     try View.emit(&view, .{ .cwd = engine.session.meta.cwd });
     try View.emit(&view, .{ .status = .idle });
     if (!launch.json and launch.prompt == null) return 0;
+    if (c.handoff) |info| info.probe(run_arena.allocator(), &engine);
+    defer if (c.handoff) |info| info.cancel(io);
     const ends = Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return error.NoWakeDescriptor;
     defer Io.Threaded.closeFd(ends[0]);
     var worker = blk: {
@@ -1686,7 +1694,7 @@ test "cancel after final response does not cancel the next turn" {
     defer rig.deinit();
     var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
     defer ctl.deinit();
-    var export_run = try rt.HandoffRun.init(a, &rig.r, "/", null, true);
+    var export_run = try rt.HandoffRun.init(a, &rig.r, "/", null);
     ctl.handoff = &export_run;
     var hook: Hook = .{ .ctl = &ctl };
     rig.r.observer.ptr = &hook;
@@ -1953,7 +1961,7 @@ test "retry charges, hard send boundaries, soft publication and final crossings"
         defer rig.deinit();
         const r = &rig.r;
         r.opts.limits = case.limits;
-        var export_run = try rt.HandoffRun.init(a, r, "/", null, true);
+        var export_run = try rt.HandoffRun.init(a, r, "/", null);
         if (!case.unknown_price) r.opts.price = .{ .input = m.Price.scale, .output = m.Price.scale };
         r.link.opts.policy = .{ .max_attempts = 2, .initial_delay_ms = 0 };
         r.link.opts.idle_timeout_ms = 1000;

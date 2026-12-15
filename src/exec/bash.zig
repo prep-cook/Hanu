@@ -83,7 +83,7 @@ pub const GitState = struct {
     dirty: std.StringArrayHashMapUnmanaged(m.ChangedFiles.Path) = .empty,
 };
 
-pub fn gitState(a: A, io: Io, base: *const Map, cwd: []const u8, start: ?GitState) !GitState {
+pub fn gitState(a: A, io: Io, base: *const Map, cwd: []const u8, start: ?GitState) anyerror!GitState {
     const exe = try program(a, io, base, "git");
     const prefix = [_][]const u8{ exe, "--no-optional-locks", "-C", cwd, "-c", "core.fsmonitor=false" };
     const status = try git(a, io, base, &(prefix ++ .{ "status", "--porcelain=v1", "-z", "--untracked-files=all" }));

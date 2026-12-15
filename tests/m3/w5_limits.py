@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, answer, complete, exe, outputs, project, setup, tool
+from fixture import Lab, answer, complete, exe, outputs, project, setup, tool, wait
 
 
 setup()
@@ -146,4 +146,34 @@ with Lab('plain-beat', handover) as lab:
                            cwd=project, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8)
     assert plain.returncode == 3 and not plain.stdout and '[heartbeat] tool ' in plain.stderr
     print(next(line for line in plain.stderr.splitlines() if line.startswith('[heartbeat]')))
+
+# A slow Git probe makes the ordering of startup, stdin and export observable.
+git = pathlib.Path(exe).with_name('git')
+git.write_text('''#!/bin/bash
+grep -q '^{"start":' events || touch early
+if [[ $* == *status* ]] && ! mkdir first-probe 2>/dev/null; then
+    touch probing
+    sleep 1
+fi
+''')
+git.chmod(0o755)
+with Lab('slow-export', lambda *_: ([complete('one', tool('stop', 'true'))], False)) as lab:
+    events = project / 'events'
+    with events.open('w') as out, subprocess.Popen([exe, *args, '--max-turns', '1', '--hard-limits'],
+            cwd=project, stdin=subprocess.PIPE, stdout=out, text=True) as child:
+        try:
+            wait((project / 'probing').exists, 'export probe', timeout=5)
+            child.communicate('{"control":"/retry off"}\n{}\n', timeout=6)
+            assert child.returncode == 3
+        finally:
+            if child.poll() is None:
+                child.kill()
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    diagnostic = next(i for i, row in enumerate(rows) if 'diagnostic' in row)
+    result = next(i for i, row in enumerate(rows) if 'result' in row)
+    control = next(i for i, row in enumerate(rows) if 'retry_enabled' in row)
+    assert diagnostic < result < control, (diagnostic, result, control)
+    assert not (project / 'early').exists(), 'Git ran before start'
+git.unlink()
+
 print('PASS: attempt charging, limits, deadline, heartbeat, handoff and optional note')

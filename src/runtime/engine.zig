@@ -1547,9 +1547,9 @@ pub const HandoffRun = struct {
     nonce: [32]u8,
     cwd: []const u8,
     head: u64,
-    git_start: anyerror!exec.GitState,
+    git_start: ?Io.Future(anyerror!exec.GitState) = null,
 
-    pub fn init(a: A, r: *const Runtime, cwd: []const u8, dest: ?[]const u8, exporting: bool) !HandoffRun {
+    pub fn init(a: A, r: *const Runtime, cwd: []const u8, dest: ?[]const u8) !HandoffRun {
         const dir = if (dest) |d|
             if (Io.Dir.path.isAbsolute(d)) d else try Io.Dir.path.join(a, &.{ cwd, d })
         else
@@ -1561,7 +1561,6 @@ pub const HandoffRun = struct {
             .nonce = std.fmt.bytesToHex(nonce, .lower),
             .cwd = cwd,
             .head = @backingInt(r.session.meta.head),
-            .git_start = if (exporting) exec.gitState(a, r.io, r.base, cwd, null) else error.Disabled,
         };
     }
 
@@ -1570,8 +1569,16 @@ pub const HandoffRun = struct {
         return Io.Dir.path.join(a, &.{ info.dir, try a.print("{s}-note.md", .{info.nonce}) });
     }
 
-    fn changed(info: *const HandoffRun, a: A, r: *const Runtime) !m.ChangedFiles {
-        const start = try info.git_start;
+    pub fn probe(info: *HandoffRun, a: A, r: *const Runtime) void {
+        info.git_start = r.io.concurrent(exec.gitState, .{ a, r.io, r.base, info.cwd, null }) catch null;
+    }
+
+    pub fn cancel(info: *HandoffRun, io: Io) void {
+        if (info.git_start) |*f| _ = f.cancel(io) catch {};
+    }
+
+    fn changed(info: *HandoffRun, a: A, r: *const Runtime) !m.ChangedFiles {
+        const start = if (info.git_start) |*f| try f.await(r.io) else return error.ConcurrencyUnavailable;
         const end = try exec.gitState(a, r.io, r.base, info.cwd, start);
         const paths = end.dirty.values();
         return .{ .git_head_start = start.head, .git_head_end = end.head, .paths = paths[0..@min(200, paths.len)], .truncated = paths.len > 200 };
@@ -1585,7 +1592,7 @@ pub fn turnNote(r: *const Runtime, a: A, since_ns: i96) ?[]const u8 {
     return Store.fs.readNote(a, r.io, .cwd(), path, since_ns) catch null;
 }
 
-pub fn writeHandoff(r: *const Runtime, a: A, info: *const HandoffRun, turn: u64, status: []const u8, reason: m.StopReason, unknown: bool, crossed: []const m.LimitKind, note: ?[]const u8) !HandoffPaths {
+pub fn writeHandoff(r: *const Runtime, a: A, info: *HandoffRun, turn: u64, status: []const u8, reason: m.StopReason, unknown: bool, crossed: []const m.LimitKind, note: ?[]const u8) !HandoffPaths {
     const dir = try Io.Dir.cwd().createDirPathOpen(r.io, info.dir, .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true, .follow_symlinks = false } });
     defer dir.close(r.io);
     var facts: inventory.RunFacts = .{
