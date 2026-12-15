@@ -229,16 +229,21 @@ fn paintOnly(r: *R, vx: *v.Vaxis, w: *Io.Writer) !void {
 /// Fit `tail` and `live` rows. Grow over shell rows first, then scroll
 /// the oldest tail rows away (painting them first) until every tail row
 /// shows above the live area. Only the `cover` rows of the `/` popup may
-/// hide the newest tail rows, which come back verbatim when it closes.
+/// hide the newest tail rows, which come back verbatim when it closes; the
+/// region never gets shorter than the live area.
 pub fn settle(r: *R, vx: *v.Vaxis, w: *Io.Writer, live: u16, cover: u16) !void {
-    const keep = live -| cover;
-    const need = r.tail.items.len + keep;
+    const need = r.span(live, cover);
     if (need > r.height() and r.origin > 0) try r.scroll(vx, w, @intCast(@min(r.origin, need - r.height())));
-    while (r.tail.items.len != 0 and r.tail.items.len + keep > r.height()) {
-        const lost = @min(r.tail.items.len + keep - r.height(), r.height(), r.tail.items.len);
+    while (r.tail.items.len != 0 and r.span(live, cover) > r.height()) {
+        const lost = @min(r.span(live, cover) - r.height(), r.height(), r.tail.items.len);
         try r.paintOnly(vx, w);
         try r.scroll(vx, w, @intCast(lost));
     }
+}
+
+/// Rows for the tail and `live`, less the tail rows the popup may cover.
+fn span(r: *const R, live: u16, cover: u16) usize {
+    return r.tail.items.len + live - @min(cover, live, r.tail.items.len);
 }
 
 /// A new head: scroll every row on screen above the pad away, so the old
@@ -616,6 +621,27 @@ test "a narrowing resize lays the covered rows out again at the new width" {
         try text.appendSlice(a, mem.trimEnd(u8, line.items, " "));
     }
     try t.expectEqualStrings(long[0] ++ long[1], text.items);
+}
+
+test "the popup near the bottom grows the region over shell rows and keeps the composer" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    const shell = [_][]const u8{ "$ a", "$ b", "$ c", "$ d", "$ e", "$ f", "$ g", "$ h", "$ hanu" };
+    var rig = try Rig.init(a, &env, 12, 40, &shell);
+    try rig.r.start(&rig.vx, &rig.out.writer, 12, 40, 9);
+    try rig.flush();
+    try rig.frame(1, 2);
+    // The popup needs five rows, but only one committed row is there to cover.
+    rig.cover = 5;
+    try rig.frame(0, 7);
+    try t.expect(rig.r.height() >= 7);
+    try t.expectEqualStrings("live-6", try rig.vt.line(a, rig.r.rows - 1));
+    rig.cover = 0;
+    try rig.frame(0, 2);
+    try rig.expectCommitted(&shell);
 }
 
 test "a page break scrolls the old rows away, then the new page commits; exit keeps committed rows" {
