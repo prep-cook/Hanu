@@ -443,7 +443,7 @@ pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
             b.doc.paint(pal, out, y, row, .{ .fg = pal.@"error" }, c.links);
         },
         .background => {
-            if (k == 0) _ = pal.write(w, y, 0, kit.glyph.background, .{ .fg = pal.muted });
+            if (k == 0) _ = pal.write(w, y, 0, kit.glyph.task, .{ .fg = pal.muted });
             b.doc.paint(pal, out, y, row, .{ .fg = pal.subtle }, c.links);
         },
         .interruption => {

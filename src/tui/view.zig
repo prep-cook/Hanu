@@ -1535,7 +1535,7 @@ fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock) !void 
         accent = pal.@"error";
         break :blk try a.print(kit.glyph.warn ++ " {s} {s}", .{ @tagName(s.status), try Doc.single(a, s.problem.items) });
     } else if (s.status == .working) blk: {
-        accent = pal.warning;
+        accent = pal.accent;
         if (s.running) |i| {
             const b = &s.blocks.items[i];
             detail = try a.print(" · {s} · esc to interrupt", .{try duration(a, b.elapsed(tick))});
@@ -2377,7 +2377,7 @@ test "header cell: the chick and three lines, one line when narrow" {
     try t.expect(mem.startsWith(u8, try rowText(a, theme.strip(w, 11, 97), 0), "Hanu Advisor 1d1fc56"));
 }
 
-test "cells: ❯ user bar, ◆ answer without a caption, ✻ folded thought and a dim turn summary" {
+test "cells: ❯ user bar, ◆ answer without a caption, ◇ folded thought and a dim turn summary" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -2394,7 +2394,7 @@ test "cells: ❯ user bar, ◆ answer without a caption, ✻ folded thought and 
     try ui.transcript(a, w, 0);
     try t.expectEqualStrings("❯ list the files", try rowText(a, w, 0));
     try t.expectEqual(pal.user_bg, w.readCell(59, 0).?.style.bg);
-    try t.expectEqualStrings("✻ Thought · 3 B (ctrl+o)", try rowText(a, w, 2));
+    try t.expectEqualStrings("◇ Thought · 3 B (ctrl+o)", try rowText(a, w, 2));
     try t.expectEqual(pal.muted, w.readCell(0, 2).?.style.fg);
     try t.expectEqualStrings("◆ done.", try rowText(a, w, 4));
     try t.expectEqual(pal.accent, w.readCell(0, 4).?.style.fg);
@@ -2407,7 +2407,7 @@ test "cells: ❯ user bar, ◆ answer without a caption, ✻ folded thought and 
     pal.canvas(w);
     try ui.transcript(a, w, 0);
 
-    try t.expectEqualStrings("✻ Thought", try rowText(a, w, 2));
+    try t.expectEqualStrings("◇ Thought", try rowText(a, w, 2));
     try t.expectEqualStrings("  │ why", try rowText(a, w, 3));
 }
 
@@ -2484,7 +2484,7 @@ test "working and retry breathe one cell per frame and static states do not anim
     const a = ar.allocator();
     const w = try testWindow(a, 110, 8);
     var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
-    const expected = [_][]const u8{ "·", "✢", "✳", "∗", "✻", "✽", "✻", "∗", "✳", "✢", "·" };
+    const expected = [_][]const u8{ "◇", "◈", "◆", "◈", "◇" };
     try ui.update(.{ .status = .{ .working = .{} } });
     for ([_]bool{ false, true }) |retry| {
         if (retry) try ui.update(.{ .retrying = .{
@@ -2502,7 +2502,7 @@ test "working and retry breathe one cell per frame and static states do not anim
             try t.expectEqualStrings(glyph, icon.char.grapheme);
             try t.expectEqual(1, icon.char.width);
             try t.expectEqual(1, theme.width(glyph));
-            try t.expectEqual(ui.palette().warning, icon.style.fg);
+            try t.expectEqual(if (retry) ui.palette().warning else ui.palette().accent, icon.style.fg);
             const label = if (retry) " retry 2/3 in " else try a.print(" working {d}s", .{@divFloor(elapsed, 1000)});
             try t.expect(mem.startsWith(u8, try rowText(a, w, 6), try a.print("{s}{s}", .{ glyph, label })));
         }

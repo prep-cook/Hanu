@@ -1341,12 +1341,12 @@ test "Ctrl+O viewer opens at the end with every cell expanded; Home shows the ro
     const tall = try testScreen(a, 40, 30);
     try o.render(a, tall, pal);
     const all = try screenText(a, tall);
-    for ([_][]const u8{ "● Bash(seq 12)", "TWELVE", "✻ Thought", "│ why" }) |part| try t.expect(std.mem.find(u8, all, part) != null);
+    for ([_][]const u8{ "● Bash(seq 12)", "TWELVE", "◇ Thought", "│ why" }) |part| try t.expect(std.mem.find(u8, all, part) != null);
     try t.expect(std.mem.find(u8, all, "ctrl+o to expand") == null);
     try t.expectEqual(Action.none, try o.key(.{ .codepoint = 't', .mods = .{ .ctrl = true } }, false));
     try o.render(a, tall, pal);
     const hidden = try screenText(a, tall);
-    try t.expect(std.mem.find(u8, hidden, "✻ Thought · 3 B (ctrl+t)") != null and std.mem.find(u8, hidden, "│ why") == null);
+    try t.expect(std.mem.find(u8, hidden, "◇ Thought · 3 B (ctrl+t)") != null and std.mem.find(u8, hidden, "│ why") == null);
     for ([_]v.Key{ .{ .codepoint = 'q' }, .{ .codepoint = v.Key.escape }, .{ .codepoint = 'o', .mods = .{ .ctrl = true } } }) |k| {
         try t.expectEqual(Action.close, try o.key(k, false));
     }
