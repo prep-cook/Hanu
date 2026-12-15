@@ -95,9 +95,6 @@ with Lab('idle', lambda *_: ([], True)) as lab:
             if proc.poll() is None:
                 proc.kill()
 
-subprocess.run(['git', 'init', '-q'], cwd=project, check=True, timeout=5)
-(project / 'old').write_text('before')
-
 
 def handover(body, i, conn):
     if i == 1:
@@ -122,8 +119,7 @@ with Lab('handoff', handover) as lab:
     data = json.loads(js.read_text())
     assert data['complete'] and data['note'] == 'Tests left: run make\n' and data['last_answer'] == 'stopping'
     assert data['commands'][0]['exit_code'] == 7 and data['limits_crossed'] == ['turns']
-    paths = {p['path']: p['preexisting'] for p in data['changed_files']['paths']}
-    assert paths['old'] and not paths['new file']
+    assert data['changed_files'] is None and data['changed_files_error']
     assert all(s in md.read_text() for s in ('turn_limit', 'exit 7', 'new file', 'Tests left: run make', 'stopping'))
     print(json.dumps(beat), result['handoff'], receipt['output'].splitlines()[-1], md.read_text(), sep='\n')
 

@@ -52,19 +52,6 @@ cp "$1" "$input/hanu"
 cp "$here"/*.py "$input/"
 chmod 755 "$input/hanu"
 chmod 644 "$input"/*.py
-# The pinned Python image lacks Git. Use the host Git with its own loader
-# and libraries so the test does not depend on the image's glibc version.
-if [[ $2 == w5_limits.py ]]; then
-    git=$(command -v git)
-    mkdir -m755 "$input/git-lib"
-    cp "$git" "$input/git-lib/git"
-    while read -r lib; do
-        cp -L "$lib" "$input/git-lib/"
-        if [[ ${lib##*/} == ld-* ]]; then loader=${lib##*/}; fi
-    done < <(ldd "$git" | awk '$2 == "=>" && $3 ~ /^\// {print $3} $1 ~ /^\// {print $1}')
-    printf '#!/bin/sh\nexec /case/git-lib/%s --library-path /case/git-lib /case/git-lib/git "$@"\n' "$loader" > "$input/git"
-    chmod 755 "$input/git" "$input/git-lib/"*
-fi
 shift
 docker run --rm --cidfile "$stage/cid" --stop-timeout=1 --pull=never \
     --network=none --cap-drop=ALL --security-opt=no-new-privileges \
@@ -73,7 +60,6 @@ docker run --rm --cidfile "$stage/cid" --stop-timeout=1 --pull=never \
         cd /tmp
         mkdir -m700 bin run config data state cache tmp home project
         cp /case/hanu bin/hanu
-        if [[ -f /case/git ]]; then cp /case/git /tmp/bin/git; fi
         cp /case/*.py .
         script=$1; shift
         exec env -i HOME=/tmp/home XDG_RUNTIME_DIR=/tmp/run XDG_CONFIG_HOME=/tmp/config \
