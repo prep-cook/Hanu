@@ -394,6 +394,9 @@ const Controller = struct {
                 defer c.turn_lock.unlock(r.io);
                 const succeeded = if (ran) |_| true else |_| false;
                 if (succeeded and !c.cancel_posted and try r.takeSteering()) continue;
+                // A late cancel can sit behind steering in the mailbox. Remove
+                // that turn's input so drain cannot stop before the cancel.
+                if (c.cancel_posted) r.clearInputs();
                 const outcome = Outcome.of(if (succeeded and c.cancel_posted) error.Canceled else ran, v.terminal_status);
                 const elapsed = start.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds();
                 try v.writeResult(outcome, @intCast(elapsed), c.turn_id, r);
@@ -1409,6 +1412,47 @@ test "active steering beyond sixteen is never dropped" {
         const expected = try a.print("\"user\":\"burst-{d}\"", .{i});
         user_at = (std.mem.indexOfPos(u8, out.written(), user_at, expected) orelse return error.MissingSteering) + expected.len;
     }
+}
+
+test "cancel after final response does not cancel the next turn" {
+    const t = std.testing;
+    const Hook = struct {
+        ctl: *Controller,
+        sent: bool = false,
+
+        fn report(ctx: *anyopaque, e: rt.Report) !void {
+            const h: *@This() = @ptrCast(@alignCast(ctx));
+            try View.emit(h.ctl.v, e);
+            if (!h.sent and e == .status and e.status == .done) {
+                h.sent = true;
+                try h.ctl.submit(.{ .steer = "late first-turn steering" });
+                try h.ctl.submit(.cancel);
+                try h.ctl.submit(.{ .steer = "next" });
+            }
+        }
+    };
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var out: Io.Writer.Allocating = .init(a);
+    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var rig = try ControllerFixture.init(a, tmp.dir, &view);
+    defer rig.deinit();
+    var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
+    defer ctl.deinit();
+    var hook: Hook = .{ .ctl = &ctl };
+    rig.r.observer.ptr = &hook;
+    rig.r.observer.receive = Hook.report;
+    const replies: [2]TestPeer.Reply = @splat(TestPeer.complete(""));
+    var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
+    defer peer.cancel(t.io) catch {};
+    try t.expectEqual(0, try ctl.driveJson("first"));
+    try t.expect(std.mem.indexOf(u8, out.written(), "\"turn\":1,\"status\":\"cancelled\"") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "\"turn\":2,\"status\":\"done\"") != null);
+    try t.expectEqual(2, std.mem.count(u8, out.written(), "\"result\":"));
+    try t.expect(std.mem.indexOf(u8, out.written(), "\"user\":\"next\"") != null);
 }
 
 test "headless exit table prioritizes unknown effects and cancellation" {
