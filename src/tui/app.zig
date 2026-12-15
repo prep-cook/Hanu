@@ -113,7 +113,7 @@ fn receiveEdit(s: *App) void {
     std.debug.assert(s.editor.bytes.items.len == 0 and s.editor.draft == null);
     s.editor.forget(s.a);
     s.editor.bytes.items.len = s.received;
-    s.editor.cursor = s.received;
+    s.editor.cursor = s.editor.own(0, s.received);
     s.editor.armed = null;
     s.editor.goal = null;
     s.received = 0;
@@ -441,6 +441,8 @@ fn submit(s: *App, raw: []const u8) !void {
             "Logs: f issues only · / filter #, command, retained output · b/Esc back from pager · q closes\n" ++
             "PgUp/PgDn, wheel, Home/End · Ctrl+O Bash group · Ctrl+T Thinking · Alt/Shift+Enter newline\n" ++
             "Up/Down lines or history at edges · Ctrl+A/E line start/end · Ctrl+U/K erase to start/end\n" ++
+            "Ctrl+R search history: type to narrow · Ctrl+R/↑ older · Enter edit · Esc/Ctrl+G keep draft\n" ++
+            "A paste of 20+ lines or 2 KiB shows as [pasted N lines] or [pasted N KiB]; sent in full\n" ++
             "Alt+↑ with empty editor: edit newest queued input · Esc/Ctrl+C while busy pauses unsent inputs\n" ++
             "Send a message to continue in order (paused inputs first); not saved on exit\n" ++
             "Ctrl/Alt+Left/Right or Alt+B/F move by word · Ctrl+W or Alt+Backspace erase word\n" ++
@@ -657,8 +659,9 @@ pub fn event(s: *App, e: input.Event) !void {
             defer s.view.mutex.unlock(s.io);
             s.loan = null;
             s.receiveEdit();
-            s.editor.interrupt();
+            s.editor.startPaste();
         },
+        .paste_end => try s.editor.endPaste(s.a),
         .graphics => s.terminal.caps.kitty_graphics = true,
         .query => {
             try s.view.mutex.lock(s.io);
@@ -714,7 +717,11 @@ pub fn event(s: *App, e: input.Event) !void {
             const action = try s.editor.press(s.a, k.k, k.pasted, s.worker != null and !s.turn_ended.load(.acquire), now);
             switch (action) {
                 .none => {},
-                .submit => try s.submit(s.editor.bytes.items),
+                .submit => {
+                    const full = try s.editor.expand(s.a);
+                    defer if (full) |text| s.a.free(text);
+                    try s.submit(full orelse s.editor.bytes.items);
+                },
                 .recall => try s.recall(),
                 .exit => s.quitting = true,
                 .hint => try s.note("Ctrl-C again within 1.5s to exit"),
@@ -1158,6 +1165,46 @@ test "submit keeps draft bytes and cursor on rejection, clears only after accept
     try t.expectEqual(.help, s.overlay.?.kind);
     try s.decoder.feed(&s, "q\x1b[A");
     try t.expectEqualStrings("/help", s.editor.bytes.items);
+}
+
+fn rep(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
+    const out = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        var buf: [s.len * n]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        break :blk buf;
+    };
+    return &out;
+}
+
+test "pasted placeholders are sent, queued and remembered as the full text" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
+    defer engine.deinit();
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    const log = comptime rep("日志 line\n", 20);
+    const wide = @as([2048]u8, @splat('x'));
+    s.worker = .{ .any_future = null, .result = {} };
+    try s.decoder.feed(&s, "see \x1b[200~" ++ log ++ "\x1b[201~ and \x1b[200~" ++ wide ++ "\x1b[201~");
+    try t.expectEqualStrings("see \u{100000} and \u{100001}", s.editor.bytes.items);
+    try s.decoder.feed(&s, "\r");
+    try t.expectEqual(0, s.editor.bytes.items.len);
+    const full = "see " ++ log ++ " and " ++ wide;
+    const queued = engine.queue.popCommand(s.io).?;
+    defer queued.release(s.a);
+    try t.expectEqualStrings(full, queued.data.command.enqueue.text);
+    try t.expect(queued.data.command.enqueue.raw == null);
+    try t.expectEqualStrings(full, s.editor.history.items[0]);
 }
 
 test "keys the editor never sees end a yank chain; each paste is its own undo step" {
@@ -2282,6 +2329,25 @@ const edit_opts: rt.Options = .{
     .model = "m",
 };
 const alt_up = "\x1b[1;3A";
+
+test "queued input recalled by Alt-Up never aliases a live placeholder" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    r.observer = s.observer();
+    try s.decoder.feed(&s, "\x1b[200~" ++ comptime rep("row\n", 20) ++ "\x1b[201~\x7f");
+    try t.expect(s.editor.bytes.items.len == 0 and s.editor.pastes.items.len == 1);
+    try t.expect(try s.ctl(.{ .steer = "q\u{100000}" }));
+    try s.decoder.feed(&s, alt_up);
+    try t.expectEqualStrings("q\u{fffd}", s.editor.bytes.items);
+    try t.expectEqual("q\u{fffd}".len, s.editor.cursor);
+}
 
 test "Alt-Up byte sequences recall only unsent input, never history or a live draft" {
     const t = std.testing;

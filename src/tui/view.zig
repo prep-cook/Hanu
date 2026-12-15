@@ -1690,17 +1690,32 @@ fn transcript(s: *View, a: A, win: v.Window, tick: i64, cwd: []const u8, model: 
     }
 }
 
+/// Draft text for display: each paste placeholder becomes its label.
+fn draftText(pal: *const theme.Palette, a: A, ed: *Doc, editor: *const Editor, text: []const u8) !void {
+    var it = editor.parts(text);
+    while (it.next()) |part| {
+        const slot = part.slot orelse {
+            try ed.append(a, part.text);
+            continue;
+        };
+        var buf: [32]u8 = undefined;
+        ed.decoder.style = .{ .fg = pal.subtle, .bg = pal.overlay_bg };
+        try ed.append(a, editor.label(&buf, slot));
+        ed.decoder.style = .{};
+    }
+}
+
 fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
     const pal = s.palette();
     var ed: Doc = .{};
-    try ed.append(a, editor.bytes.items[0..editor.cursor]);
+    try draftText(pal, a, &ed, editor, editor.bytes.items[0..editor.cursor]);
     const display_cursor = ed.text.items.len;
-    try ed.append(a, editor.bytes.items[editor.cursor..]);
+    try draftText(pal, a, &ed, editor, editor.bytes.items[editor.cursor..]);
     try ed.finish(a);
     const prompt: u16 = if (w.width > 2) 2 else 0;
     const ew = w.width - prompt;
     try ed.layout(a, ew);
-    const rows: u16 = @intCast(@min(ed.rows.items.len, 4, @max(1, w.height / 3)));
+    const rows: u16 = if (editor.search != null) 1 else @intCast(@min(ed.rows.items.len, 4, @max(1, w.height / 3)));
     // At 1..4 rows, keep the caret first, then status, identity and rules.
     const bottom = if (w.height >= 4) w.height - 2 else @min(2, w.height);
     const y = bottom - rows;
@@ -1708,6 +1723,12 @@ fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
     const accent = if (busy) pal.warning else pal.focus;
     if (y >= 2) pal.rule(w, y - 1, if (busy) pal.warning else pal.border);
     if (w.height >= 4) pal.rule(w, bottom, pal.border);
+    if (editor.search != null) {
+        if (pal.composer_bg != .default) pal.bar(w, y, pal.composer_bg);
+        if (prompt > 0) _ = pal.write(w, y, 0, "❯", .{ .fg = accent, .bg = pal.composer_bg, .bold = true });
+        try s.searchLine(a, theme.strip(w, prompt, ew), y, editor);
+        return y -| 2;
+    }
     var caret: usize = 0;
     for (ed.rows.items, 0..) |row, i| {
         if (row.start <= display_cursor) caret = i else break;
@@ -1730,6 +1751,100 @@ fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
     const col = if (cursor >= line.start and std.unicode.utf8ValidateSlice(ed.text.items[line.start..cursor])) theme.width(ed.text.items[line.start..cursor]) else 0;
     w.showCursor(@min(w.width - 1, prompt +| col), @min(w.height - 1, y + @as(u16, @intCast(caret - from))));
     return y -| 2;
+}
+
+/// Ctrl+R panel above the status line: a title with the keys, then up to
+/// four matches, newest first. The query and count live in the composer row,
+/// so the search stays visible when the panel has no room.
+const Search = struct {
+    top: u16 = 0,
+    matches: u16 = 0,
+
+    fn layout(editor: *const Editor, status_y: u16) Search {
+        const q = editor.search orelse return .{};
+        // Keep one transcript row.
+        const room = status_y -| 1;
+        if (room == 0) return .{};
+        var found: u16 = 0;
+        var at = q.at;
+        while (at) |i| : (at = editor.seek(i, true)) {
+            if (found == 4) break;
+            found += 1;
+        }
+        const matches = @min(found, room - 1);
+        return .{ .top = status_y - 1 - matches, .matches = matches };
+    }
+};
+
+fn searchPanel(s: *View, a: A, w: v.Window, editor: *const Editor, p: Search) !void {
+    const pal = s.palette();
+    const q = &editor.search.?;
+    const bg = pal.overlay_bg;
+    for (p.top..p.top + 1 + p.matches) |y| pal.bar(w, @intCast(y), bg);
+    const x = pal.write(w, p.top, 1, "History search", .{ .fg = pal.accent, .bg = bg, .bold = true });
+    _ = pal.write(w, p.top, x, "  Ctrl+R/↑ older · ↓ newer · Enter edit · Esc cancel", .{ .fg = pal.muted, .bg = bg });
+    var at = q.at;
+    for (0..p.matches) |n| {
+        const i = at.?;
+        try s.searchMatch(a, w, p.top + 1 + @as(u16, @intCast(n)), editor.history.items[i], q.query(), n == 0);
+        at = editor.seek(i, true);
+    }
+}
+
+/// The composer row while searching: `search: QUERY` and, right-aligned, the
+/// count or `no match`. The count wins the space; the query shows its tail.
+fn searchLine(s: *View, a: A, w: v.Window, y: u16, editor: *const Editor) !void {
+    const pal = s.palette();
+    const bg = pal.composer_bg;
+    const n = editor.tally();
+    const count = if (editor.history.items.len == 0) "no history" else if (n.total == 0) "no match" else try a.print("{d}/{d}", .{ n.rank, n.total });
+    const size = theme.width(count);
+    const right = if (w.width > size + 1) w.width - size else if (n.total == 0) 0 else w.width;
+    if (right < w.width) _ = pal.write(w, y, right, count, .{ .fg = if (n.total == 0) pal.warning else pal.subtle, .bg = bg });
+    const left = theme.strip(w, 0, right -| 1);
+    const label = "search: ";
+    var x: u16 = 0;
+    if (left.width >= label.len + 8) x = pal.write(left, y, 0, label, .{ .fg = pal.subtle, .bg = bg });
+    const query = try Doc.single(a, editor.search.?.query());
+    var wide: usize = theme.width(query);
+    var cut: usize = 0;
+    var it = v.unicode.graphemeIterator(query);
+    while (wide + 1 > left.width -| x) {
+        const g = it.next() orelse break;
+        wide -= v.gwidth.gwidth(g.bytes(query), .unicode);
+        cut = g.start + g.len;
+    }
+    x = pal.write(left, y, x, query[cut..], .{ .fg = pal.text, .bg = bg });
+    w.showCursor(@min(w.width - 1, x), y);
+}
+
+/// One line of a history entry: the line holding the match, scrolled so the
+/// match stays visible, with the matched text highlighted.
+fn searchMatch(s: *View, a: A, w: v.Window, y: u16, entry: []const u8, query: []const u8, current: bool) !void {
+    const pal = s.palette();
+    const bg = if (current) pal.selection_bg else pal.overlay_bg;
+    if (current) pal.bar(w, y, bg);
+    const at = std.ascii.findIgnoreCase(entry, query) orelse 0;
+    const start = if (mem.findScalarLast(u8, entry[0..at], '\n')) |i| i + 1 else 0;
+    const line = try Doc.single(a, entry[start .. mem.findScalarPos(u8, entry, at, '\n') orelse entry.len]);
+    var x = pal.write(w, y, 1, if (current) "› " else "  ", .{ .fg = pal.focus, .bg = bg, .bold = true });
+    const hit = std.ascii.findIgnoreCase(line, query) orelse line.len;
+    const stop = @min(line.len, hit + query.len);
+    const room = w.width -| x;
+    var cut: usize = 0;
+    var wide: usize = theme.width(line[0..hit]);
+    if (wide > room / 2) {
+        var it = v.unicode.graphemeIterator(line[0..hit]);
+        while (wide > room / 3) {
+            const g = it.next() orelse break;
+            wide -= v.gwidth.gwidth(g.bytes(line[0..hit]), .unicode);
+            cut = g.start + g.len;
+        }
+        x = pal.write(w, y, x, "…", .{ .fg = pal.muted, .bg = bg });
+    }
+    x = pal.write(w, y, x, line[cut..hit], .{ .fg = pal.text, .bg = bg });
+    x = pal.write(w, y, x, line[hit..stop], .{ .fg = pal.warning, .bg = bg, .bold = true });
+    _ = pal.write(w, y, x, line[stop..], .{ .fg = pal.text, .bg = bg });
 }
 
 /// Allocate rows upwards from the status line, leaving the last transcript
@@ -1902,7 +2017,8 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     const cwd = try s.shortCwd(a);
     const model = try Doc.single(a, s.model);
     const status_y = try s.composer(a, win, editor);
-    const dock = Dock.layout(status_y, s.tasks, s.steering.len);
+    const search = Search.layout(editor, status_y);
+    const dock = Dock.layout(if (search.top != 0) search.top else status_y, s.tasks, s.steering.len);
     if (dock.top == 0) {
         s.selection = .{};
         s.hidden_rows = 0;
@@ -1915,6 +2031,7 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     }
     if (dock.rows != 0) try s.taskRows(a, win, dock, tick);
     if (dock.inputs != 0) try s.inputRows(a, win, dock);
+    if (search.top != 0) try s.searchPanel(a, win, editor, search);
     if (win.height >= 2) try s.statusLine(a, win, status_y, tick, dock);
     if (win.height >= 3) try s.identity(a, win, cwd, model);
 }
@@ -2064,6 +2181,107 @@ test "composer shows continuation only with rows above the visible four" {
     _ = try editor.press(a, .{ .codepoint = v.Key.up }, false, false, 0);
     try ui.render(a, w, &editor);
     try t.expectEqualStrings("❯ one", try rowText(a, w, 6));
+}
+
+test "composer draws a paste placeholder as its label" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const w = try testWindow(a, 40, 12);
+    var editor: Editor = .{};
+    try editor.set(a, "why? ");
+    editor.startPaste();
+    for (0..120) |_| {
+        _ = try editor.press(a, .{ .codepoint = 'x', .text = "log 界" }, true, false, 0);
+        _ = try editor.press(a, .{ .codepoint = v.Key.enter }, true, false, 0);
+    }
+    try editor.endPaste(a);
+    _ = try editor.press(a, .{ .codepoint = '!' }, false, false, 0);
+    try ui.render(a, w, &editor);
+    try t.expectEqualStrings("❯ why? [pasted 120 lines]!", try rowText(a, w, 9));
+    try t.expectEqual(ui.palette().overlay_bg, w.readCell(7, 9).?.style.bg);
+    try t.expectEqual(v.Color.default, w.readCell(25, 9).?.style.bg);
+    try t.expect(w.screen.cursor.row == 9 and w.screen.cursor.col == 26);
+    _ = try editor.press(a, .{ .codepoint = v.Key.left }, false, false, 0);
+    _ = try editor.press(a, .{ .codepoint = v.Key.left }, false, false, 0);
+    try ui.render(a, w, &editor);
+    try t.expectEqual(7, w.screen.cursor.col);
+}
+
+test "Ctrl+R panel shows the query, the count and the newest matches above the status line" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    var editor: Editor = .{};
+    for ([_][]const u8{ "zig build test --summary all", "fix the failing test\nin headless/root.zig", "deploy", "add a regression TEST for the queue edge case" }) |text| try editor.remember(a, text);
+    try editor.set(a, "draft");
+    const ctrl_r: v.Key = .{ .codepoint = 'r', .mods = .{ .ctrl = true } };
+    _ = try editor.press(a, ctrl_r, false, false, 0);
+    for ("test") |c| _ = try editor.press(a, .{ .codepoint = c, .text = &.{c} }, false, false, 0);
+    _ = try editor.press(a, ctrl_r, false, false, 0);
+    const w = try testWindow(a, 56, 16);
+    try ui.render(a, w, &editor);
+    const rows = [_][]const u8{
+        "History search  Ctrl+R/↑ older · ↓ newer · Enter edit …",
+        "› fix the failing test",
+        "zig build test --summary all",
+    };
+    for (rows, 8..) |want, y| try t.expectEqualStrings(want, mem.trimStart(u8, try rowText(a, w, @intCast(y)), " "));
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 11), "● idle"));
+    const line = try rowText(a, w, 13);
+    try t.expect(mem.startsWith(u8, line, "❯ search: test ") and mem.endsWith(u8, line, " 2/3") and theme.width(line) == 56);
+    try t.expect(w.screen.cursor.row == 13 and w.screen.cursor.col == 14);
+    try t.expectEqual(ui.palette().selection_bg, w.readCell(55, 9).?.style.bg);
+    try t.expectEqual(ui.palette().warning, w.readCell(19, 9).?.style.fg);
+    // A long entry scrolls so the match stays in view; no match keeps the draft.
+    try editor.remember(a, @as([120]u8, @splat('x')) ++ " test");
+    editor.clear(a);
+    _ = try editor.press(a, ctrl_r, false, false, 0);
+    for ("test") |c| _ = try editor.press(a, .{ .codepoint = c, .text = &.{c} }, false, false, 0);
+    try ui.render(a, w, &editor);
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 7), "x test"));
+    _ = try editor.press(a, .{ .codepoint = 'q', .text = "q" }, false, false, 0);
+    try ui.render(a, w, &editor);
+    const none = try rowText(a, w, 13);
+    try t.expect(mem.startsWith(u8, none, "❯ search: testq ") and mem.endsWith(u8, none, " no match"));
+    try t.expect(mem.startsWith(u8, mem.trimStart(u8, try rowText(a, w, 10), " "), "History search"));
+    for (1..9) |height| {
+        const short = w.child(.{ .height = @intCast(height) });
+        try ui.render(a, short, &editor);
+        try t.expect(short.screen.cursor_vis);
+    }
+}
+
+test "Ctrl+R query, count and no-match state stay visible on short and narrow screens" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    var editor: Editor = .{};
+    try editor.remember(a, "deploy");
+    try editor.set(a, "draft");
+    _ = try editor.press(a, .{ .codepoint = 'r', .mods = .{ .ctrl = true } }, false, false, 0);
+    _ = try editor.press(a, .{ .codepoint = 'd', .text = "d" }, false, false, 0);
+    const screen = try testWindow(a, 80, 5);
+    for ([_]u16{ 80, 12 }) |cols| for (1..6) |rows| {
+        const w = theme.strip(screen, 0, cols).child(.{ .height = @intCast(rows) });
+        try ui.render(a, w, &editor);
+        const row = try rowText(a, w, w.screen.cursor.row);
+        try t.expect(mem.find(u8, row, "d") != null and mem.find(u8, row, "1/1") != null);
+        try t.expect(mem.find(u8, row, "draft") == null);
+    };
+    _ = try editor.press(a, .{ .codepoint = 'q', .text = "q" }, false, false, 0);
+    for ([_]u16{ 80, 12, 10 }) |cols| for (1..6) |rows| {
+        const w = theme.strip(screen, 0, cols).child(.{ .height = @intCast(rows) });
+        try ui.render(a, w, &editor);
+        const row = try rowText(a, w, w.screen.cursor.row);
+        try t.expect(mem.find(u8, row, "no match") != null and (cols < 20 or mem.find(u8, row, "dq") != null));
+    };
 }
 
 test "scroll hint counts visual rows and clears unread output on fit, End and restore" {
