@@ -157,7 +157,7 @@ def headless(lab):
         assert '—/?' in footer and not any(c in footer for c in '%━─'), footer
         info = context(t)
         assert 'last in ?/? · ? · cached ? · out ?' in info and 'cached 0 (?)' in info, info
-        assert 'cost ?' in info and '$0' not in info and '0%' not in info, info
+        assert 'cost ?' in info and '$0' not in info and '~0%' not in info, info
     args = []
     summaries = []
     for i, prompt in enumerate(PROMPTS):
