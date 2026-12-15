@@ -1,8 +1,9 @@
 //! /context: the committed context rows ranked by size, largest first, so a
 //! person (and the model, which reads the same file) sees at a glance what
 //! fills the context and what to trim. A read-only snapshot of the committed
-//! head; `Enter` opens one row in full through the overlay's text view.
-//! Everything draws through ui.zig.
+//! head; `Enter` opens one row in full and `i` the raw file under the full
+//! ledger, both through the overlay's text view. Everything draws through
+//! ui.zig.
 
 const std = @import("std");
 const v = @import("vaxis");
@@ -50,13 +51,13 @@ pub const Row = struct {
     full: []const u8,
 };
 
-pub const Open = enum { list, row, ledger };
+pub const Open = enum { list, row, raw };
 
 arena: std.heap.ArenaAllocator,
 /// The rows in file order, and the file order of the rows ranked by size.
 rows: []const Row = &.{},
 ranked_order: []const usize = &.{},
-/// The committed file, for `y`.
+/// The committed file, for `y` and the raw view.
 file: []const u8 = "",
 /// Distinct opaque blobs the rows refer to.
 blobs: usize = 0,
@@ -68,7 +69,7 @@ facts: []const []const u8 = &.{},
 facts_wide: []const []const u8 = &.{},
 /// Every other number, on one dim line above the footer.
 line: []const u8 = "",
-/// The whole ledger, for `i`; the overlay sets it.
+/// The full ledger, shown above the raw file behind `i`; the overlay sets it.
 ledger: []const u8 = "",
 /// A projection whose user counts differ from the lineage's.
 differs: bool = false,
@@ -196,10 +197,13 @@ pub fn preview(a: A, text: []const u8) ![]const u8 {
     return mem.trimEnd(u8, out.items, " ");
 }
 
-fn percent(a: A, part: usize, whole: usize) ![]const u8 {
-    if (whole == 0) return "0%";
+/// `part` as a share of `whole`: the file's fill in the header and the
+/// ledger, and each row's share of the file.
+pub fn percent(a: A, part: usize, whole: usize) ![]const u8 {
+    if (part == 0) return "0%";
+    if (whole == 0) return "?";
     const pct = part * 100 / whole;
-    return if (pct == 0 and part != 0) "<1%" else a.print("{d}%", .{pct});
+    return if (pct == 0) "<1%" else a.print("{d}%", .{pct});
 }
 
 fn describe(c: *Context, a: A, f: Facts) !void {
@@ -213,7 +217,7 @@ fn describe(c: *Context, a: A, f: Facts) !void {
         const text = try a.print("ctx {s}/{s}", .{ in, cap });
         break :blk .{ text, text };
     };
-    const file = try a.print("file {s} ({s})", .{ try cells.bytes(a, c.file.len), try percent(a, c.file.len, b.file.limit) });
+    const file = try a.print("file {s} ({s})", .{ try cells.bytes(a, b.file.bytes), try percent(a, b.file.bytes, b.file.limit) });
     const soft: ?[]const u8 = if (b.soft_budget == 0) null else if (b.softPercent()) |pct|
         try a.print("soft {d}%", .{pct})
     else if (b.last_stale) "soft pre-edit" else "soft ?";
@@ -273,12 +277,12 @@ pub fn scroll(c: *Context, by: i64) void {
     c.top = if (by < 0) c.top -| n else c.top +| n;
 }
 
-pub const Action = enum { none, close, open, ledger, copy };
+pub const Action = enum { none, close, open, raw, copy };
 
 pub fn key(c: *Context, k: v.Key) Action {
     if (k.codepoint == v.Key.escape or k.matches('q', .{})) return .close;
     if (k.matches('y', .{})) return .copy;
-    if (k.matches('i', .{})) return .ledger;
+    if (k.matches('i', .{})) return .raw;
     if (k.matches('r', .{})) {
         c.ranked = !c.ranked;
         c.reveal = true;
@@ -458,7 +462,7 @@ pub fn render(c: *Context, a: A, win: v.Window, pal: *const theme.Palette, feedb
         _ = pal.write(win, footer, 1, try Doc.single(a, feedback), .{ .fg = pal.subtle });
         return;
     }
-    const end = kit.hints(pal, win, footer, 1, &.{ "enter open", if (c.ranked) "r file order" else "r by size", "i ledger", "y copy" }, .default);
+    const end = kit.hints(pal, win, footer, 1, &.{ "enter open", if (c.ranked) "r file order" else "r by size", "i raw", "y copy" }, .default);
     _ = kit.hintsRight(pal, win, footer, &.{"esc"}, end + 2, .default);
 }
 
@@ -540,7 +544,7 @@ test "context keys: ranked by default, r keeps the selected row, selection clamp
     _ = c.key(.{ .codepoint = 'r' });
     try t.expectEqual(2, c.selected());
     try t.expectEqual(Action.open, c.key(.{ .codepoint = v.Key.enter }));
-    try t.expectEqual(Action.ledger, c.key(.{ .codepoint = 'i' }));
+    try t.expectEqual(Action.raw, c.key(.{ .codepoint = 'i' }));
     try t.expectEqual(Action.copy, c.key(.{ .codepoint = 'y' }));
     try t.expectEqual(Action.close, c.key(.{ .codepoint = 'q' }));
     // An empty file opens nothing.
@@ -579,4 +583,16 @@ test "context counts distinct opaque blobs while it parses the rows" {
     try t.expectEqual(2, c.blobs);
     try t.expect(mem.find(u8, c.line, "2 blobs") != null);
     try t.expectEqualStrings("[1 opaque blob]", c.rows[1].full);
+}
+
+test "context shares: one formatter for the file's fill and each row's share" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try t.expectEqualStrings("0%", try percent(a, 0, 100));
+    try t.expectEqualStrings("0%", try percent(a, 0, 0));
+    try t.expectEqualStrings("<1%", try percent(a, 1, 1000));
+    try t.expectEqualStrings("50%", try percent(a, 1, 2));
+    try t.expectEqualStrings("?", try percent(a, 1, 0));
 }

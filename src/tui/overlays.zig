@@ -20,6 +20,7 @@ const Archive = @import("pager.zig");
 const Find = @import("find.zig");
 const Progress = @import("progress.zig");
 const Ledger = @import("context.zig");
+const cells = @import("cells.zig");
 const Bookmark = struct { only: bool = false, query: Find.Query = .{}, top: usize = 0 };
 
 kind: Kind,
@@ -91,8 +92,7 @@ pub fn tree(a: A, r: *rt) !O {
 fn contextInfo(a: A, head: m.NodeId, b: m.Budget, blobs: usize, shell: m.ShellSnapshot) ![]const u8 {
     const f = b.file;
     const u = b.usage;
-    const pct = f.bytes * 100 / f.limit;
-    const fill = if (pct == 0) "<1%" else try a.print("{d}%", .{pct});
+    const fill = try Ledger.percent(a, f.bytes, f.limit);
     const hit = if (b.cachePercent()) |rate| try a.print("{d}%", .{rate}) else "?";
     const provenance = if (f.users != b.lineage_users)
         "\n" ++ kit.glyph.warn ++ " User counts differ · immutable execution facts remain in session.jsonl"
@@ -138,8 +138,8 @@ pub fn context(a: A, r: *rt, ui: *const View) !O {
 }
 
 /// The /context view of a committed file and its ledger: the rows ranked
-/// by size, parsed once; `Enter` and `i` put one row or the whole ledger in
-/// the text view.
+/// by size, parsed once; `Enter` puts one row in the text view, and `i` the
+/// raw file under the full ledger, as /context showed it before the list.
 fn contextView(a: A, bytes: []const u8, facts: Ledger.Facts) !O {
     var o: O = .{ .kind = .context, .a = a };
     errdefer o.deinit();
@@ -156,13 +156,14 @@ fn contextList(o: *const O) bool {
     return o.kind == .context and c.open == .list;
 }
 
-/// Put the selected row or the ledger in the text view, or go back to the list.
+/// Put the selected row or the raw file in the text view, or go back to the list.
 fn contextOpen(o: *O, open: Ledger.Open) !void {
     const c = &o.ledger.?;
     o.selection = .{};
     o.find = .{};
     o.top = 0;
     o.body.mode = .raw;
+    o.info.reset();
     switch (open) {
         .list => o.body.reset(),
         .row => {
@@ -170,9 +171,10 @@ fn contextOpen(o: *O, open: Ledger.Open) !void {
             if (r.kind != .bash) o.body.mode = .prose;
             try o.body.replace(o.a, r.full);
         },
-        .ledger => {
-            o.body.mode = .prose;
-            try o.body.replace(o.a, c.ledger);
+        .raw => {
+            o.info.mode = .prose;
+            try o.info.replace(o.a, c.ledger);
+            try o.body.replace(o.a, c.file);
         },
     }
     c.open = open;
@@ -185,7 +187,7 @@ fn contextKey(o: *O, k: v.Key, pasted: bool) !Action {
         .none => {},
         .close => return .close,
         .open => try o.contextOpen(.row),
-        .ledger => try o.contextOpen(.ledger),
+        .raw => try o.contextOpen(.raw),
         .copy => if (o.view) |ui| try ui.copy(c.file),
     }
     return .none;
@@ -577,7 +579,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     if (o.picker()) o.selected = @min(o.selected, o.last());
     const title: []const u8 = switch (o.kind) {
         .tree => "Rewind · committed boundary tree",
-        .context => "Context",
+        .context => if (o.ledger != null and o.ledger.?.open == .row) "Context" else "Context · working/context.jsonl (read only)",
         .logs => "Bash calls · logs",
         .pager => if (o.background) "Background log pager" else "Bash log pager",
         .command => "Bash command",
@@ -586,7 +588,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     };
     const badge = switch (o.kind) {
         .tree, .logs => try frame.print("{d}/{d}", .{ @min(o.selected + 1, o.entryCount()), o.entryCount() }),
-        .context => if (o.ledger) |*c| (if (c.open == .row) try c.rowFacts(frame) else "ledger") else "snapshot",
+        .context => if (o.ledger != null and o.ledger.?.open == .row) try o.ledger.?.rowFacts(frame) else "snapshot",
         .help, .command, .transcript, .progress => "",
         .pager => if (o.archive == null) "inline" else "archive",
     };
@@ -1077,8 +1079,8 @@ test "context ledger separates last and cumulative usage, unknowns and lineage d
     const a = ar.allocator();
     const shell: m.ShellSnapshot = .{ .cwd = "/repo", .env_delta = &.{.{ .key = "A", .value = "B" }} };
     const empty = try contextInfo(a, .root, .{}, 0, shell);
-    for ([_][]const u8{ "head #0", "last in ?/? · ? · cached ? · out ?", "Σ in 0 · cached 0 (?) · out 0 · cost ? · turn 0" }) |field| try t.expect(std.mem.find(u8, empty, field) != null);
-    for ([_][]const u8{ "0%", "$0", "(cfg)", "counts differ" }) |bad| try t.expect(std.mem.find(u8, empty, bad) == null);
+    for ([_][]const u8{ "head #0", "file 0 bytes / 8 MiB (0%)", "last in ?/? · ? · cached ? · out ?", "Σ in 0 · cached 0 (?) · out 0 · cost ? · turn 0" }) |field| try t.expect(std.mem.find(u8, empty, field) != null);
+    for ([_][]const u8{ "<1%", "cached 0 (0%)", "$0", "(cfg)", "counts differ" }) |bad| try t.expect(std.mem.find(u8, empty, bad) == null);
     var b: m.Budget = .{
         .usage = .{ .input = 30, .cached = 15, .output = 9, .turn = 3 },
         .last_in = 12,
@@ -1482,7 +1484,7 @@ fn contextFixture(a: A) ![]const u8 {
     return out.items;
 }
 
-fn contextFacts() Ledger.Facts {
+fn contextFacts(bytes: []const u8) Ledger.Facts {
     return .{
         .budget = .{
             .usage = .{ .input = 300_000, .cached = 150_000, .output = 9_000, .turn = 2, .cost_microusd = 1_420_000 },
@@ -1491,7 +1493,7 @@ fn contextFacts() Ledger.Facts {
             .last_out = 4_000,
             .capacity = 922_000,
             .soft_budget = 100_000,
-            .file = .{ .users = 2, .rows = 10, .notes = 2 },
+            .file = .{ .bytes = bytes.len, .users = 2, .rows = 10, .notes = 2 },
             .lineage_users = 2,
             .context_edits = 1,
         },
@@ -1523,7 +1525,7 @@ test "context ranks rows largest first: rank, kind, turn, preview, bar, size and
     const a = ar.allocator();
     var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
     const bytes = try contextFixture(a);
-    var o = try contextView(a, bytes, contextFacts());
+    var o = try contextView(a, bytes, contextFacts(bytes));
     defer o.deinit();
     o.view = &ui;
     const w = try testScreen(a, 100, 16);
@@ -1568,7 +1570,7 @@ test "context ranks rows largest first: rank, kind, turn, preview, bar, size and
     // Every other number on one dim line; key hints below, esc flush right.
     try t.expect(std.mem.startsWith(u8, rows[14], " turn 2 · $1.42 · Σ in 300k cached 150k out 9k · last cached 70k out 4k · edited 1x · 0 blobs"));
     try t.expectEqual(pal.muted, w.readCell(2, 14).?.style.fg);
-    try t.expect(std.mem.startsWith(u8, rows[15], " enter open · r file order · i ledger · y copy") and std.mem.endsWith(u8, rows[15], " esc"));
+    try t.expect(std.mem.startsWith(u8, rows[15], " enter open · r file order · i raw · y copy") and std.mem.endsWith(u8, rows[15], " esc"));
     // Wider, the line ends with the cwd and the environment delta; the rest is behind `i`.
     const wide = try testScreen(a, 140, 16);
     try o.render(a, wide, pal);
@@ -1585,7 +1587,8 @@ test "context previews drop control bytes and fold blank runs, cut to the width 
     defer ar.deinit();
     const a = ar.allocator();
     var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
-    var o = try contextView(a, try contextFixture(a), contextFacts());
+    const bytes = try contextFixture(a);
+    var o = try contextView(a, bytes, contextFacts(bytes));
     defer o.deinit();
     o.view = &ui;
     const w = try testScreen(a, 72, 14);
@@ -1610,7 +1613,7 @@ test "context keys: arrows select, r keeps the row in file order, enter opens it
     const a = ar.allocator();
     var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
     const bytes = try contextFixture(a);
-    var o = try contextView(a, bytes, contextFacts());
+    var o = try contextView(a, bytes, contextFacts(bytes));
     defer o.deinit();
     o.view = &ui;
     const w = try testScreen(a, 100, 16);
@@ -1650,12 +1653,50 @@ test "context keys: arrows select, r keeps the row in file order, enter opens it
     try t.expect(ui.pending.items.len != 0);
     try t.expect(std.mem.find(u8, ui.feedback.items, "copied") != null);
     ui.clearFeedback();
-    // `i`: the whole ledger; Esc back.
+    // `i`: the view /context opened before the list, the full ledger over
+    // the raw file, with find, scroll and copy; Esc back.
     try t.expectEqual(Action.none, try o.key(.{ .codepoint = 'i' }, false));
     try o.render(a, w, pal);
-    try t.expect(std.mem.find(u8, try screenText(a, w), "head #8 · 10 rows · 2 notes · 0 opaque blobs · 1 context edits") != null);
+    const raw = try screenText(a, w);
+    try t.expect(std.mem.startsWith(u8, raw, " Context · working/context.jsonl (read only)"));
+    try t.expect(std.mem.find(u8, raw, " snapshot\n") != null);
+    try t.expect(std.mem.find(u8, raw, "head #8 · 10 rows · 2 notes · 0 opaque blobs · 1 context edits") != null);
+    try t.expect(std.mem.find(u8, raw, "{\"kind\":\"note\",\"text\":\"Tax rules live in tax.zig\"}") != null);
+    try t.expectEqualStrings(bytes, o.body.text.items);
+    _ = try o.key(.{ .codepoint = '/' }, false);
+    _ = try o.key(.{ .codepoint = 'x', .text = "invoice_150.zig" }, true);
+    _ = try o.key(.{ .codepoint = v.Key.enter }, false);
+    try o.render(a, w, pal);
+    try t.expectEqual(std.mem.find(u8, bytes, "invoice_150.zig").?, o.find.hit.?);
+    try t.expect(std.mem.find(u8, try screenText(a, w), "invoice_150.zig") != null);
+    try t.expect(o.top > 0);
+    _ = try o.key(.{ .codepoint = 'y' }, false);
+    try t.expect(std.mem.endsWith(u8, ui.pending.items, try @import("term_proto").clipboard(a, bytes)));
+    ui.clearFeedback();
     try t.expectEqual(Action.none, try o.key(.{ .codepoint = v.Key.escape }, false));
+    try t.expect(o.contextList());
     try t.expectEqual(Action.close, try o.key(.{ .codepoint = v.Key.escape }, false));
+}
+
+test "context header and ledger read the file fill alike, an empty file included; blobs counted once" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const blob = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const small = "{\"kind\":\"user\",\"text\":\"hi\"}\n{\"kind\":\"assistant\",\"opaque_refs\":[\"" ++ blob ++ "\",\"" ++ blob ++ "\"]}\n";
+    for ([_]struct { []const u8, []const u8 }{ .{ "", "0%" }, .{ small, "<1%" } }) |case| {
+        const bytes, const fill = case;
+        var facts = contextFacts(bytes);
+        facts.budget.file.rows = 0;
+        var o = try contextView(a, bytes, facts);
+        defer o.deinit();
+        const c = &o.ledger.?;
+        try t.expectEqualStrings(try a.print("file {s} ({s})", .{ try cells.bytes(a, bytes.len), fill }), c.facts[1]);
+        try t.expect(std.mem.find(u8, c.ledger, try a.print("file {d} bytes / 8 MiB ({s})", .{ bytes.len, fill })) != null);
+        const blobs = try a.print("{d} opaque blobs", .{@intFromBool(bytes.len != 0)});
+        try t.expect(std.mem.find(u8, c.ledger, blobs) != null);
+    }
 }
 
 test "context fits tiny terminals: 1-6 rows, 1-40 columns, the selected row in view" {
@@ -1664,7 +1705,8 @@ test "context fits tiny terminals: 1-6 rows, 1-40 columns, the selected row in v
     defer ar.deinit();
     const a = ar.allocator();
     var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
-    var o = try contextView(a, try contextFixture(a), contextFacts());
+    const bytes = try contextFixture(a);
+    var o = try contextView(a, bytes, contextFacts(bytes));
     defer o.deinit();
     o.view = &ui;
     for ([_]u16{ 1, 2, 3, 4, 5, 6 }) |rows| for ([_]u16{ 1, 8, 20, 24, 30, 36, 40 }) |cols| {
