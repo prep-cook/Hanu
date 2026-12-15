@@ -972,7 +972,10 @@ fn withoutMeter(a: A, output: []const u8) ![]const u8 {
 pub fn replay(s: *View, nodes: []const *const m.EventNode) !void {
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
-    for (nodes) |node| if (node.kind != .context_edit) try s.restoreNode(ar.allocator(), node.kind);
+    for (nodes) |node| if (node.kind != .context_edit) {
+        try s.io.checkCancel();
+        try s.restoreNode(ar.allocator(), node.kind);
+    };
 }
 
 fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
@@ -1345,6 +1348,8 @@ fn measure(s: *View, a: A, width: u16, tick: i64) !usize {
     const c = s.cellCtx(a, tick);
     cells.foldQueued(s.blocks.items);
     for (s.blocks.items) |*b| {
+        // A /resume preview laid out off the TTY thread stops here when replaced.
+        try s.io.checkCancel();
         try cells.layout(b, c, width, s.cwd.items);
         total += try cells.rows(b, c);
     }
@@ -1360,9 +1365,11 @@ fn transcript(s: *View, a: A, win: v.Window, tick: i64) !void {
     s.page_size = @max(win.height -| 1, 1);
     var p: Selection.Viewport = .{ .width = win.width, .y = @intCast(win.y_off), .height = win.height };
     // Measure at the width an overflowing transcript is painted at, so a long
-    // one is laid out once: fitting there, it fits the full width too.
+    // one is laid out once. One within two screens is measured at the full
+    // width too, which decides whether it fits; one column less at most
+    // doubles the rows of wrapped text, so a longer one overflows either way.
     p.total = try s.measure(a, win.width - @intFromBool(win.width >= 4), tick);
-    if (!p.overflow()) p.total = try s.measure(a, win.width, tick);
+    if (p.total <= 2 * @as(usize, win.height)) p.total = try s.measure(a, win.width, tick);
     p.reserved = p.overflow(); // freeze the decision across table fallback
     const w = theme.strip(win, 0, p.cols());
     const blocks = s.blocks.items;

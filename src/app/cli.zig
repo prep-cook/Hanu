@@ -610,6 +610,11 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
         diag.other = spelled.get(pair[1]);
         return error.ConflictingOptions;
     };
+    // Only the relaunch passes it, always with --resume: anywhere else it is unknown.
+    if (args.resume_project != null and args.session == null) {
+        diag.arg = resume_project;
+        return error.UnknownOption;
+    }
     if (args.action == .run and args.session == null and !args.cont and args.prompt == null and !tty and !args.json) return error.MissingPrompt;
     args.flags = flags.items;
     return args;
@@ -1291,6 +1296,12 @@ test "only the /resume relaunch names the project it checked" {
     try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "--resume", "sid", "--resume-project" }, true));
     try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "--resume-project", "a", "--resume-project", "b" }, true));
     try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "session", "list", "--resume-project", "a" }, false));
+}
+
+test "--resume-project without --resume is a usage error" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    try std.testing.expectError(error.UnknownOption, testParse(ar.allocator(), &.{ "hanu", "--resume-project", "aaaa" }, true));
 }
 
 test "the /resume relaunch knows which run options take no value" {

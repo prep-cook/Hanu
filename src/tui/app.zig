@@ -655,26 +655,32 @@ fn sessionAction(s: *App, act: Sessions.Action) !void {
     }
 }
 
-/// Space in /resume: read and lay out the selected session's transcript off
-/// this thread, which a long journal would stall; the list shows it once it
-/// is ready.
+/// Space in /resume: read and lay out the selected session's transcript on
+/// one worker, never on this thread, which a long journal would stall. A
+/// newer request cancels and joins the one before it, so only the latest
+/// result reaches the list.
 fn startPreview(s: *App, p: Sessions.Pick) !void {
+    s.previews.cancel(s.io);
+    const width = s.terminal.screen.width;
     const tv = try s.previewView();
-    const ar = s.a.create(std.heap.ArenaAllocator) catch |err| {
+    errdefer {
         tv.deinit();
         s.a.destroy(tv);
-        return err;
-    };
+    }
+    const ar = try s.a.create(std.heap.ArenaAllocator);
     ar.* = .init(s.a);
-    const pick = p.copy(ar.allocator()) catch |err| {
-        tv.deinit();
-        s.a.destroy(tv);
+    errdefer {
         ar.deinit();
         s.a.destroy(ar);
-        return err;
+    }
+    const pick = try p.copy(ar.allocator());
+    s.previews.concurrent(s.io, loadPreview, .{ s, tv, ar, pick, width }) catch |err| {
+        // The preview says why it is empty.
+        var buf: [64]u8 = undefined;
+        try s.showPreview(p, tv, width, &.{}, try std.fmt.bufPrint(&buf, "Cannot read the transcript: {t}", .{err}));
+        ar.deinit();
+        s.a.destroy(ar);
     };
-    const width = s.terminal.screen.width;
-    s.previews.concurrent(s.io, loadPreview, .{ s, tv, ar, pick, width }) catch loadPreview(s, tv, ar, pick, width);
 }
 
 fn loadPreview(s: *App, tv: *View, ar: *std.heap.ArenaAllocator, p: Sessions.Pick, width: u16) void {
@@ -688,40 +694,69 @@ fn loadPreview(s: *App, tv: *View, ar: *std.heap.ArenaAllocator, p: Sessions.Pic
 
 /// Fill `tv`, which this takes, with the transcript of `p` up to the head the
 /// list saw, read from its journal only now and laid out `width` wide, and
-/// show it; no messages when it cannot be read.
+/// show it; empty when it cannot be read. A newer preview cancels it between
+/// records and between cells.
 fn previewSession(s: *App, tv: *View, p: Sessions.Pick, width: u16) !void {
-    var owned = true;
-    defer if (owned) {
+    errdefer {
         tv.deinit();
         s.a.destroy(tv);
-    };
+    }
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
     const a = ar.allocator();
     var nodes: std.ArrayList(*const m.EventNode) = .empty;
-    read: {
-        const head = p.head orelse break :read;
-        const root = s.sessionsRoot() catch break :read;
-        defer root.close(s.io);
-        const project = root.openDir(s.io, p.project, .{}) catch break :read;
-        defer project.close(s.io);
-        const dir = project.openDir(s.io, p.id, .{ .follow_symlinks = false }) catch break :read;
-        defer dir.close(s.io);
-        const sv = rt.inventory.peekUpTo(a, s.io, dir, head) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => break :read,
-        };
+    if (p.head) |head| if (s.readPreview(a, p, head)) |sv| {
         for (sv.lineage) |step| if (sv.batches[step.batch].verified) try nodes.append(a, step.node);
-    }
+    } else |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        else => {},
+    };
     try tv.replay(nodes.items);
     try tv.prepare(width);
+    try s.showPreview(p, tv, width, nodes.items, null);
+}
+
+fn readPreview(s: *App, a: A, p: Sessions.Pick, head: u64) !rt.inventory.Salvage {
+    const root = try s.sessionsRoot();
+    defer root.close(s.io);
+    const project = try root.openDir(s.io, p.project, .{});
+    defer project.close(s.io);
+    const dir = try project.openDir(s.io, p.id, .{ .follow_symlinks = false });
+    defer dir.close(s.io);
+    return rt.inventory.peekUpTo(a, s.io, dir, head);
+}
+
+/// Hand `tv`, read from `nodes`, to the list, which drops it unless `p` is
+/// still being previewed; `why` replaces its facts when it could not be read.
+fn showPreview(s: *App, p: Sessions.Pick, tv: *View, width: u16, nodes: []const *const m.EventNode, why: ?[]const u8) !void {
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
-    const list = s.sessionList() orelse return;
-    const e = list.chosen() orelse return;
-    const facts = try Sessions.previewFacts(a, e, nodes.items);
-    owned = false;
-    try list.showTranscript(p.project, p.id, tv, facts);
+    const list = s.sessionList() orelse {
+        tv.deinit();
+        s.a.destroy(tv);
+        return;
+    };
+    const e = list.chosen() orelse {
+        tv.deinit();
+        s.a.destroy(tv);
+        return;
+    };
+    try list.showTranscript(p.project, p.id, tv, width, why orelse try Sessions.previewFacts(ar.allocator(), e, nodes));
+}
+
+/// A preview laid out for another width is read again at this one, on the worker.
+fn refreshPreview(s: *App) !void {
+    var kept = std.heap.ArenaAllocator.init(s.a);
+    defer kept.deinit();
+    const p = blk: {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        const list = s.sessionList() orelse return;
+        break :blk try (list.restale() orelse return).copy(kept.allocator());
+    };
+    try s.startPreview(p);
 }
 
 /// A view for the /resume preview. Its links live in the main view's pool,
@@ -1398,6 +1433,7 @@ fn loop(s: *App, initial: ?[]const u8) !void {
     while (!s.quitting) {
         try s.endTurn();
         if (s.repaint) interval = try s.draw(&frame);
+        try s.refreshPreview();
         // Keys read while the frame waited for the caret may have quit.
         if (s.quitting) break;
         var timeout = interval;
@@ -3824,7 +3860,7 @@ test "/resume: a Ctrl-click that arrives after the preview closed copies a live 
     const tv = try app.previewView();
     const nodes = [_]m.EventNode{.{ .id = @fromBackingInt(@intCast(1)), .parent_id = @fromBackingInt(@intCast(0)), .kind = .{ .model_turn = .{ .assistant_text = "see [docs](" ++ url ++ ")" } } }};
     try tv.replay(&.{&nodes[0]});
-    try picker.showTranscript("", "other", tv, "");
+    try picker.showTranscript("", "other", tv, 40, "");
     try app.overlay.?.render(frame.allocator(), w, app.view.palette());
     try vx.render(&out.writer);
     const at = for (0..w.height) |y| {
@@ -3913,4 +3949,29 @@ test "/resume: a taller preview never leaves the scroll anchor past the new bott
         if (std.mem.find(u8, row.items, "line 39") != null) last = y;
     }
     try t.expect(last.? + 3 >= tall.height);
+}
+
+test "/resume: a transcript that fits the full width gets no scrollbar gutter" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    const tv = try app.previewView();
+    defer {
+        tv.deinit();
+        t.allocator.destroy(tv);
+    }
+    // Each word fills a 20-column row and wraps one column narrower.
+    const word = "aaaaaaaaaaaaaaaaaa";
+    const nodes = [_]m.EventNode{.{ .id = @fromBackingInt(@intCast(1)), .parent_id = @fromBackingInt(@intCast(0)), .kind = .{ .model_turn = .{ .assistant_text = word ++ "\n\n" ++ word } } }};
+    try tv.replay(&.{&nodes[0]});
+    const screen = try a.create(v.Screen);
+    screen.* = try v.Screen.init(a, .{ .rows = 3, .cols = 20, .x_pixel = 0, .y_pixel = 0 });
+    const win: v.Window = .{ .screen = screen, .width = 20, .height = 3, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    try tv.previewInto(a, win);
+    var row: std.ArrayList(u8) = .empty;
+    for (0..win.width) |x| try row.appendSlice(a, win.readCell(@intCast(x), 0).?.char.grapheme);
+    try t.expect(std.mem.find(u8, row.items, word) != null);
 }

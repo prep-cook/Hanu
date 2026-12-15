@@ -105,9 +105,12 @@ sel: ?usize = null,
 top: usize = 0,
 page: usize = 1,
 reveal: bool = true,
-/// The transcript Space opened, and its facts line.
+/// The transcript Space opened, the width it is laid out for, and its facts line.
 shown: ?*View = null,
+shown_width: u16 = 0,
 shown_facts: []const u8 = "",
+/// The window's width changed since the transcript was laid out: read it again.
+stale: bool = false,
 /// This directory's name: the last part of the current session's launch directory.
 here_name: []const u8 = "",
 /// Why the last key did nothing, for the footer.
@@ -240,18 +243,22 @@ pub fn search(s: *Sessions, q: []const u8) !void {
 }
 
 /// `id` of `project` is now named `name`.
-/// Show `tv`, the transcript read for `id` of `project`, which this takes,
-/// with `facts` below it, if that session is still the one being previewed.
-pub fn showTranscript(s: *Sessions, project: []const u8, id: []const u8, tv: *View, facts: []const u8) !void {
+/// Show `tv`, the transcript read for `id` of `project` and laid out `width`
+/// wide, which this takes, with `facts` below it, if that session is still
+/// the one being previewed.
+pub fn showTranscript(s: *Sessions, project: []const u8, id: []const u8, tv: *View, width: u16, facts: []const u8) !void {
     const e = s.chosen();
     if (s.mode != .preview or e == null or !mem.eql(u8, e.?.id, id) or !mem.eql(u8, e.?.project, project)) {
         tv.deinit();
         s.arena.child_allocator.destroy(tv);
         return;
     }
+    // On failure the caller still owns `tv`.
+    const kept = try s.arena.allocator().dupe(u8, facts);
     s.hide();
     s.shown = tv;
-    s.shown_facts = try s.arena.allocator().dupe(u8, facts);
+    s.shown_width = width;
+    s.shown_facts = kept;
 }
 
 /// The facts below a preview: last activity, message count and branch.
@@ -519,6 +526,13 @@ pub const Action = union(enum) {
         };
     }
 };
+
+/// The previewed session once a width change made its layout stale; once.
+pub fn restale(s: *Sessions) ?Pick {
+    if (!s.stale or s.mode != .preview) return null;
+    s.stale = false;
+    return s.pick();
+}
 
 fn pick(s: *const Sessions) ?Pick {
     const e = s.chosen() orelse return null;
@@ -837,7 +851,12 @@ fn paintPreview(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, e:
     _ = kit.dim(pal, room, rows - 2, kit.item_x, if (s.shown_facts.len != 0) s.shown_facts else e.when);
     _ = kit.hints(pal, room, rows - 1, kit.item_x, s.hintItems(), .default);
     const body = win.child(.{ .height = rows - 3 });
-    if (s.shown) |tv| return tv.previewInto(a, body);
+    if (s.shown) |tv| {
+        if (body.width == s.shown_width) return tv.previewInto(a, body);
+        // Laid out for another width: read again off the TTY thread.
+        s.hide();
+        s.stale = true;
+    }
     // The transcript is still being read.
     _ = kit.dim(pal, room, 1, kit.item_x, "loading");
 }
@@ -1152,7 +1171,7 @@ test "resume picker: Space previews the whole transcript in the main view's cell
     tv.* = .{ .a = testing.allocator, .io = testing.io, .host = "local", .model = "", .effort = "" };
     const refs = [_]*const m.EventNode{ &nodes[0], &nodes[1], &nodes[2], &nodes[3] };
     try tv.replay(&refs);
-    try s.showTranscript("", "named567", tv, try previewFacts(a, s.chosen().?, &refs));
+    try s.showTranscript("", "named567", tv, 80, try previewFacts(a, s.chosen().?, &refs));
     const w = try testWindow(a, 80, 20);
     try s.render(a, w, pal, "");
     const text = try screenText(a, w);
@@ -1171,7 +1190,7 @@ test "resume picker: Space previews the whole transcript in the main view's cell
     // A transcript read for a session no longer previewed is dropped.
     const late = try testing.allocator.create(View);
     late.* = .{ .a = testing.allocator, .io = testing.io, .host = "local", .model = "", .effort = "" };
-    try s.showTranscript("", "named567", late, "");
+    try s.showTranscript("", "named567", late, 80, "");
     try testing.expectEqual(null, s.shown);
     _ = try press(&s, v.Key.space);
     try testing.expectEqualStrings("named567", (try press(&s, v.Key.enter)).open.id);
@@ -1430,4 +1449,28 @@ test "resume picker: the scope line shows a clean directory name" {
     try s.render(a, w, pal, "");
     try testing.expectEqual(null, mem.findScalar(u8, s.here_name, 0x1b));
     try testing.expectEqualStrings("    badname", try rowText(a, w, 4));
+}
+
+test "resume picker: the preview ignores Ctrl+A and reads a transcript again for a new width" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    const list = sample();
+    var s = try init(testing.allocator, &list, local);
+    defer s.deinit();
+    _ = try press(&s, v.Key.space);
+    try testing.expectEqual(Action.none, try ctrl(&s, 'a'));
+    try testing.expectEqual(Mode.preview, s.mode);
+    const tv = try testing.allocator.create(View);
+    tv.* = .{ .a = testing.allocator, .io = testing.io, .host = "local", .model = "", .effort = "" };
+    try s.showTranscript("", "plain222", tv, 80, "");
+    try testing.expectEqual(null, s.restale());
+    // Painted at another width: dropped, shown as loading and asked for once.
+    const w = try testWindow(a, 100, 20);
+    try s.render(a, w, pal, "");
+    try testing.expectEqual(null, s.shown);
+    try testing.expectEqualStrings("  loading", try rowText(a, w, 1));
+    try testing.expectEqualStrings("plain222", s.restale().?.id);
+    try testing.expectEqual(null, s.restale());
 }
