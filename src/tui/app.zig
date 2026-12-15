@@ -854,6 +854,8 @@ fn sheet(a: A, cols: u16, rows: u16) !v.Window {
 /// Send `CSI 6n` and read input until the reply or the deadline. Keys that
 /// arrive meanwhile are handled as usual.
 fn awaitCaret(s: *App, ms: i64) !?[2]u16 {
+    // vaxis's test tty has no descriptor outside Linux; there is no terminal to ask.
+    if (comptime !@hasField(v.Tty, "fd")) return null;
     s.caret = null;
     s.decoder.cpr_pending +|= 1;
     try s.tty.writer().writeAll(v.ctlseqs.cursor_position_request);
