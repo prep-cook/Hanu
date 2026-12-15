@@ -1390,8 +1390,6 @@ pub const Preferences = struct {
     theme: []const u8,
     config_dir: ?[]const u8,
     home: []const u8,
-    /// The full environment, for the process /resume starts.
-    env: ?*const std.process.Environ.Map = null,
 };
 
 /// What /resume continues with once this session has ended.
@@ -1409,7 +1407,7 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     var next: Next = .{};
     defer next.free(gpa);
     try serve(gpa, io, dir, base, cwd, opts, resuming, initial, prefs, out, &next);
-    if (next.id) |id| return relaunch.exec(gpa, io, cwd, args, id, next.dir, if (prefs.env) |env| .{ .env = env, .project = next.project orelse "" } else null);
+    if (next.id) |id| return relaunch.exec(gpa, io, cwd, args, id, next.dir, next.project);
 }
 
 fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, next: *Next) !void {

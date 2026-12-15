@@ -1,20 +1,20 @@
 //! /resume: the command line that continues another session in this process.
 //! The new process gets this launch's own words, so the gateway, key
 //! variable and every other flag survive the switch; only what chose or
-//! started the session is replaced by `--resume ID`.
+//! started the session is replaced by `--resume ID`, with the project /resume
+//! checked in `--resume-project`, an option only this command line carries.
 
 const std = @import("std");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const eql = std.mem.eql;
-const rt = @import("hanu_runtime");
 
 /// Options of an interactive run that take no value; every other option
 /// takes one. A test in src/app/cli.zig keeps this in step with the parser.
 pub const switches = [_][]const u8{ "-c", "--continue", "--json-events", "--hard-limits", "--store", "--no-store", "--auto-retry", "--no-auto-retry" };
 
 /// What chose or started the session being left.
-const chosen = [_][]const u8{ "-c", "--continue", "--resume", "-n", "--name", "--session-id", "-p" };
+const chosen = [_][]const u8{ "-c", "--continue", "--resume", "--resume-project", "-n", "--name", "--session-id", "-p" };
 
 fn listed(list: []const []const u8, word: []const u8) bool {
     for (list) |w| if (eql(u8, w, word)) return true;
@@ -26,7 +26,9 @@ fn listed(list: []const []const u8, word: []const u8) bool {
 /// launched in `elsewhere`, gets `-C` to that directory instead. The role is
 /// dropped: `--resume` restores it, and naming another one would fail with
 /// a role mismatch. The initial prompt belonged to the session being left.
-pub fn argv(a: A, exe: []const u8, cwd: []const u8, args: []const []const u8, id: []const u8, elsewhere: ?[]const u8) ![]const []const u8 {
+/// `project`, the project directory /resume checked, is one the new process
+/// refuses to resume outside of.
+pub fn argv(a: A, exe: []const u8, cwd: []const u8, args: []const []const u8, id: []const u8, elsewhere: ?[]const u8, project: ?[]const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     try out.append(a, exe);
     var i: usize = 1;
@@ -45,32 +47,21 @@ pub fn argv(a: A, exe: []const u8, cwd: []const u8, args: []const []const u8, id
         i = end;
     }
     try out.appendSlice(a, &.{ "--resume", id });
+    if (project) |p| try out.appendSlice(a, &.{ "--resume-project", p });
     return out.items;
-}
-
-/// The environment the new process gets, and the project directory /resume
-/// checked, which that process refuses to resume outside of.
-pub const Carry = struct { env: *const std.process.Environ.Map, project: []const u8 };
-
-/// The process's environment with the checked project added.
-pub fn environ(a: A, carry: Carry) !std.process.Environ.Map {
-    var env = try carry.env.clone(a);
-    try env.put(rt.inventory.resume_project_env, carry.project);
-    return env;
 }
 
 /// Replace this process with `hanu ... --resume ID`, once the session has
 /// ended as /exit ends it: the runtime shut down, the terminal restored and
 /// the exit line printed. The environment, the API key included, carries over.
-pub fn exec(gpa: A, io: Io, cwd: []const u8, args: []const [:0]const u8, id: []const u8, elsewhere: ?[]const u8, carry: ?Carry) !void {
+pub fn exec(gpa: A, io: Io, cwd: []const u8, args: []const [:0]const u8, id: []const u8, elsewhere: ?[]const u8, project: ?[]const u8) !void {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
     const a = ar.allocator();
     const exe = try std.process.executablePathAlloc(io, a);
     const words = try a.alloc([]const u8, args.len);
     for (words, args) |*w, arg| w.* = arg;
-    const env = if (carry) |c| try environ(a, c) else null;
-    return std.process.replace(io, .{ .argv = try argv(a, exe, cwd, words, id, elsewhere), .environ_map = if (env) |*e| e else null });
+    return std.process.replace(io, .{ .argv = try argv(a, exe, cwd, words, id, elsewhere, project) });
 }
 
 const testing = std.testing;
@@ -93,19 +84,16 @@ test "relaunch keeps every flag and replaces only what chose or started the sess
         .{ &.{ "hanu", "agent", "--session-id", "fixed", "hello", "--max-turns", "5" }, &.{ "/opt/hanu", "--max-turns", "5", "--resume", "next" } },
         .{ &.{"hanu"}, &.{ "/opt/hanu", "--resume", "next" } },
     };
-    for (cases) |c| try testing.expectEqualDeep(c[1], try argv(a, "/opt/hanu", "/work/proj", c[0], "next", null));
+    for (cases) |c| try testing.expectEqualDeep(c[1], try argv(a, "/opt/hanu", "/work/proj", c[0], "next", null, null));
     // A session of another project resumes in its own launch directory.
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "/opt/hanu", "-C", "/other/repo", "--theme", "light", "--resume", "next" }), try argv(a, "/opt/hanu", "/work/proj", &.{ "hanu", "--theme", "light" }, "next", "/other/repo"));
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "/opt/hanu", "-C", "/other/repo", "--resume", "next" }), try argv(a, "/opt/hanu", "/work/proj", &.{ "hanu", "-C", "proj", "advisor" }, "next", "/other/repo"));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "/opt/hanu", "-C", "/other/repo", "--theme", "light", "--resume", "next" }), try argv(a, "/opt/hanu", "/work/proj", &.{ "hanu", "--theme", "light" }, "next", "/other/repo", null));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "/opt/hanu", "-C", "/other/repo", "--resume", "next" }), try argv(a, "/opt/hanu", "/work/proj", &.{ "hanu", "-C", "proj", "advisor" }, "next", "/other/repo", null));
 }
 
-test "relaunch passes the checked project in the environment" {
+test "relaunch names the checked project on the command line, never twice" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
-    var base = std.process.Environ.Map.init(ar.allocator());
-    try base.put("HANU_API_KEY", "k");
-    const env = try environ(ar.allocator(), .{ .env = &base, .project = "aaaa" });
-    try testing.expectEqualStrings("aaaa", env.get(rt.inventory.resume_project_env).?);
-    try testing.expectEqualStrings("k", env.get("HANU_API_KEY").?);
-    try testing.expectEqual(null, base.get(rt.inventory.resume_project_env));
+    // A process a relaunch started relaunches again: the old project goes.
+    const words = try argv(ar.allocator(), "/opt/hanu", "/work", &.{ "hanu", "--resume", "prev", "--resume-project", "aaaa", "--theme", "light" }, "next", null, "bbbb");
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "/opt/hanu", "--theme", "light", "--resume", "next", "--resume-project", "bbbb" }), words);
 }

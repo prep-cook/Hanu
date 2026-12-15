@@ -82,8 +82,10 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
     const prompt = parsed.prompt;
     const json = parsed.json;
     const cfg = try config.resolve(arena, init.io, .cwd(), init.environ_map, parsed.flags, .run);
-    if (!sameProject(init.environ_map, cfg.session_root)) {
-        std.log.err("this directory no longer leads to the project /resume checked; run hanu --resume from the session's own directory", .{});
+    if (!sameProject(parsed.resume_project, cfg.session_root)) {
+        const msg = "this directory no longer leads to the project /resume checked; run hanu --resume from the session's own directory";
+        std.log.err(msg, .{});
+        if (json) try headless.writeStartMessage(out, error.ProjectMoved, msg);
         return 1;
     }
     const limits: config.Limits = if (parsed.print_once or json) config.runLimits(init.environ_map, parsed.limits) catch |err| {
@@ -172,7 +174,6 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
             .theme = cfg.settings.theme,
             .config_dir = cfg.config_dir,
             .home = cfg.home,
-            .env = init.environ_map,
         }, out, args) catch |err| {
             if (err == error.BaseEnvironmentMismatch) return environmentMismatch(arena, id, json, out);
             // Theme loading precedes session initialization. Only rmdir
@@ -199,16 +200,13 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
     };
 }
 
-/// Whether this launch resolves to the project /resume checked before it
-/// started this process, which a directory replaced since would not. The
-/// variable is consumed, so neither the environment fingerprint nor a child
-/// process sees it.
-fn sameProject(env: *std.process.Environ.Map, session_root: ?[]const u8) bool {
-    const name = runtime.inventory.resume_project_env;
-    const want = env.get(name) orelse return true;
-    defer _ = env.swapRemove(name);
+/// Whether this launch resolves to `want`, the project /resume checked
+/// before it started this process, which a directory replaced since would
+/// not. Any other start has nothing to check.
+fn sameProject(want: ?[]const u8, session_root: ?[]const u8) bool {
+    const project = want orelse return true;
     const root = session_root orelse return false;
-    return std.mem.eql(u8, want, std.Io.Dir.path.basename(root));
+    return std.mem.eql(u8, project, std.Io.Dir.path.basename(root));
 }
 
 fn environmentMismatch(arena: std.mem.Allocator, id: []const u8, json: bool, out: *std.Io.Writer) !u8 {
@@ -319,18 +317,15 @@ test "missing credential is one schema-2 start error for prompt and idle JSON" {
 
 test "a /resume relaunch refuses a launch directory that now maps to another project" {
     const t = std.testing;
-    var env = std.process.Environ.Map.init(t.allocator);
-    defer env.deinit();
-    const key = runtime.inventory.resume_project_env;
-    try t.expect(sameProject(&env, "/data/hanu/sessions/aaaa"));
-    try env.put(key, "aaaa");
-    try t.expect(sameProject(&env, "/data/hanu/sessions/aaaa"));
-    try t.expectEqual(null, env.get(key));
-    try env.put(key, "aaaa");
-    try t.expect(!sameProject(&env, "/data/hanu/sessions/bbbb"));
-    try t.expectEqual(null, env.get(key));
-    try env.put(key, "aaaa");
-    try t.expect(!sameProject(&env, null));
+    try t.expect(sameProject("aaaa", "/data/hanu/sessions/aaaa"));
+    try t.expect(!sameProject("aaaa", "/data/hanu/sessions/bbbb"));
+    try t.expect(!sameProject("aaaa", null));
+}
+
+test "a start without the relaunch's project is never refused" {
+    const t = std.testing;
+    try t.expect(sameProject(null, "/data/hanu/sessions/aaaa"));
+    try t.expect(sameProject(null, null));
 }
 
 test "app assembles the headless frontend and runtime" {
