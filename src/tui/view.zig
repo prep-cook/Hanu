@@ -1059,7 +1059,7 @@ fn moveTo(s: *View, offset: usize, bottom: usize) void {
 }
 
 pub const frame_ms = kit.frame_ms;
-const flower = kit.spin;
+const spinner = kit.spin;
 const bytes = cells.bytes;
 const tokens = cells.tokens;
 const duration = cells.duration;
@@ -1530,7 +1530,7 @@ fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock) !void 
         break :blk if (w.width < 38) kit.glyph.warn ++ " unknown /ack-effects" else try a.print(kit.glyph.warn ++ " effects unknown ({d}) · /ack-effects", .{s.unknown_effects});
     } else if (s.retry_at != 0) blk: {
         accent = pal.warning;
-        break :blk try a.print("{s} retry {d}/{d} in {d}ms ({s})", .{ flower(tick - s.began), s.retry_n, s.retry_max, @max(0, s.retry_at - tick), try Doc.single(a, s.retry_reason.items) });
+        break :blk try a.print("{s} retry {d}/{d} in {d}ms ({s})", .{ spinner(tick - s.began), s.retry_n, s.retry_max, @max(0, s.retry_at - tick), try Doc.single(a, s.retry_reason.items) });
     } else if (s.status == .@"error" or s.status == .blocked) blk: {
         accent = pal.@"error";
         break :blk try a.print(kit.glyph.warn ++ " {s} {s}", .{ @tagName(s.status), try Doc.single(a, s.problem.items) });
@@ -1539,10 +1539,10 @@ fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock) !void 
         if (s.running) |i| {
             const b = &s.blocks.items[i];
             detail = try a.print(" · {s} · esc to interrupt", .{try duration(a, b.elapsed(tick))});
-            break :blk try a.print("{s} {s}", .{ flower(tick - s.began), try s.runningLabel(a, b) });
+            break :blk try a.print("{s} {s}", .{ spinner(tick - s.began), try s.runningLabel(a, b) });
         }
         detail = try a.print(" {s} · esc to interrupt", .{try duration(a, @intCast(@max(0, tick - s.began)))});
-        break :blk try a.print("{s} working", .{flower(tick - s.began)});
+        break :blk try a.print("{s} working", .{spinner(tick - s.began)});
     } else "";
     const warning = unknown_bg != 0 or s.unknown_effects != 0;
     const left = w;
@@ -1554,7 +1554,7 @@ fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock) !void 
     const label = if (available < 3) mem.sliceTo(state, ' ') else state;
     const room = theme.strip(left, 0, available);
     var used = pal.write(room, y, 0, label, .{ .fg = if (s.status == .working and s.retry_at == 0 and !warning) pal.text else accent });
-    if (s.status == .working and label.len != 0 and !warning and s.retry_at == 0) _ = pal.write(w, y, 0, flower(tick - s.began), .{ .fg = accent });
+    if (s.status == .working and label.len != 0 and !warning and s.retry_at == 0) _ = pal.write(w, y, 0, spinner(tick - s.began), .{ .fg = accent });
     if (detail.len != 0) used = kit.dim(pal, room, y, used, detail);
     if (show_steer) {
         if (used != 0 and reserved > steer.len + 1) used = kit.separator(pal, left, y, used, .default) else used += @intFromBool(used != 0);
