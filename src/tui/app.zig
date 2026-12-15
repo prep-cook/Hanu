@@ -926,11 +926,21 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     var size = try s.tty.getWinsize();
     if (size.cols == 0) size.cols = 80;
     if (size.rows == 0) size.rows = 24;
-    // A changed primary screen holds the frame up to 200 ms for the caret.
+    // A taller primary screen holds the frame up to 200 ms for the caret.
     const moved = size.rows != s.region.rows or size.cols != s.region.cols;
     // Ask for the caret on the primary screen, not the alternate one.
     if (moved and s.overlay == null and s.terminal.state.alt_screen) try s.leaveOverlay(s.tty.writer(), size.rows, size.cols);
-    const caret = if (s.overlay == null and moved) try s.awaitCaret(200) else null;
+    var caret: ?[2]u16 = null;
+    if (s.overlay == null and s.region.change(size.rows, size.cols) == .taller) {
+        caret = try s.awaitCaret(200);
+        // The wait may have taken the wake of another resize. A caret from
+        // before it says nothing about the new size, which then reprints.
+        const now = try s.tty.getWinsize();
+        if (now.rows != 0 and now.cols != 0 and (now.rows != size.rows or now.cols != size.cols)) {
+            size = now;
+            caret = null;
+        }
+    }
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     s.receiveEdit();
@@ -993,12 +1003,7 @@ fn awaitCaret(s: *App, ms: i64) !?[2]u16 {
             try s.drainWake(ready.wake_events);
             _ = try s.joinFinished();
         }
-        if (ready.tty) {
-            var buf: [4096]u8 = undefined;
-            const got = try s.tty.read(&buf);
-            if (got == 0) break;
-            try s.decoder.feed(s, buf[0..got]);
-        }
+        if (ready.tty and !try s.readInput()) break;
     }
     if (s.caret == null) s.decoder.cpr_pending = 0;
     s.repaint = true;
@@ -1027,19 +1032,33 @@ fn paint(s: *App, a: A, w: *Io.Writer, rows: u16, cols: u16, caret: ?[2]u16) !vo
         return vx.render(w);
     }
     const r = &s.region;
-    if (rows != r.rows or cols != r.cols) try r.resize(vx, w, rows, cols, if (caret) |c| c[0] else null);
-    try w.writeAll(v.ctlseqs.sync_set);
+    const reprint = switch (r.change(rows, cols)) {
+        .none => false,
+        .taller => !try r.taller(vx, w, rows, if (caret) |c| c[0] else null),
+        .reprint => true,
+    };
+    // A reprint goes out in one write: until then the old screen stays.
+    var whole: Io.Writer.Allocating = .init(s.a);
+    defer whole.deinit();
+    const out = if (reprint) &whole.writer else w;
+    try out.writeAll(v.ctlseqs.sync_set);
+    if (reprint) {
+        // Clear the screen and the scrollback, then commit every cell again
+        // at the new size.
+        try r.reprint(vx, out, rows, cols);
+        s.view.commit = .{};
+    }
     if (s.page_break) {
         s.page_break = false;
-        try r.pageBreak(vx, w);
+        try r.pageBreak(vx, out);
     }
-    try s.commit(a, w);
+    try s.commit(a, out);
     // The live area is laid out against the whole screen, then placed on the
     // region's last rows, over the pad; only the popup covers tail rows.
     const live = try sheet(a, r.cols, r.rows);
     try s.view.render(a, live, &s.editor);
     const live_h = r.rows - s.view.live_top;
-    try r.settle(vx, w, live_h, s.view.popup_rows);
+    try r.settle(vx, out, live_h, s.view.popup_rows);
     const win = vx.window();
     win.clear();
     const h = r.height();
@@ -1054,7 +1073,11 @@ fn paint(s: *App, a: A, w: *Io.Writer, rows: u16, cols: u16, caret: ?[2]u16) !vo
     if (live.screen.cursor_vis and cursor.row >= s.view.live_top and at + cursor.row - s.view.live_top < h) {
         win.showCursor(cursor.col, at + cursor.row - s.view.live_top);
     } else win.hideCursor();
-    try vx.render(w);
+    try vx.render(out);
+    if (reprint) {
+        try w.writeAll(whole.written());
+        try w.flush();
+    }
 }
 
 /// Commit finished cells a screen of rows at a time, each painted before it
@@ -1062,8 +1085,11 @@ fn paint(s: *App, a: A, w: *Io.Writer, rows: u16, cols: u16, caret: ?[2]u16) !vo
 fn commit(s: *App, a: A, w: *Io.Writer) !void {
     const vx = s.terminal;
     const r = &s.region;
+    if (!s.view.committing()) return;
+    // One sheet for every chunk: a reprint commits the whole transcript.
+    const rows_ = try sheet(a, @max(1, r.cols - 1), r.rows);
     while (s.view.committing()) {
-        const rows_ = try sheet(a, @max(1, r.cols - 1), r.rows);
+        rows_.clear();
         const n = try s.view.commitInto(a, rows_);
         if (n == 0) break;
         for (0..n) |y| {
@@ -1088,20 +1114,29 @@ fn leaveOverlay(s: *App, w: *Io.Writer, rows: u16, cols: u16) !void {
     s.pointer = null;
     try vx.exitAltScreen(w);
     vx.state.cursor = s.saved;
-    // Resized meanwhile: Region.resize places the region from the caret. Moving
-    // up by the saved row could pass the region's top and erase rows above it.
+    // Resized meanwhile: paint reprints, or finds a taller region from the
+    // caret. Moving up by the saved row could pass the region's top.
     if (rows == s.region.rows and cols == s.region.cols) try s.region.regrid(vx, w);
 }
 
 /// Leave only the committed rows on screen at exit.
 fn finishScreen(s: *App) void {
     const w = s.tty.writer();
-    s.finishTo(w) catch {};
+    const size = s.tty.getWinsize() catch winsize(s.region.rows, s.region.cols);
+    s.finishTo(w, size.rows, size.cols) catch {};
     w.flush() catch {};
 }
 
-fn finishTo(s: *App, w: *Io.Writer) !void {
-    if (s.terminal.state.alt_screen) s.leaveOverlay(w, s.region.rows, s.region.cols) catch {};
+/// The terminal may have changed size behind an overlay: leave it at the
+/// current size and reprint, as a frame would.
+fn finishTo(s: *App, w: *Io.Writer, rows: u16, cols: u16) !void {
+    // A start that failed before the region began left nothing on screen.
+    if (s.region.rows == 0) return;
+    if (s.terminal.state.alt_screen) s.leaveOverlay(w, rows, cols) catch {};
+    if (rows != 0 and cols != 0 and s.region.change(rows, cols) != .none) {
+        try s.region.reprint(s.terminal, w, rows, cols);
+        s.view.commit = .{};
+    }
     // Cells published while an overlay was open have not committed yet.
     var frame = std.heap.ArenaAllocator.init(s.a);
     defer frame.deinit();
@@ -1160,6 +1195,17 @@ fn waitReady(io: Io, tty_fd: posix.fd_t, wake_fd: posix.fd_t, timeout_ms: i32) !
     }
 }
 
+/// Read and decode the keys waiting on the terminal, and restart the wait
+/// for the rest of an escape sequence. False at end of input.
+fn readInput(s: *App) !bool {
+    var buf: [8192]u8 = undefined;
+    const got = try s.tty.read(&buf);
+    if (got == 0) return false;
+    try s.decoder.feed(s, buf[0..got]);
+    s.esc_at = Io.Clock.awake.now(s.io).toMilliseconds() + @as(i64, if (s.decoder.len == 1 and s.decoder.buf[0] == 27) 25 else 500);
+    return true;
+}
+
 fn loop(s: *App, initial: ?[]const u8) !void {
     var frame = std.heap.ArenaAllocator.init(s.a);
     defer frame.deinit();
@@ -1168,6 +1214,8 @@ fn loop(s: *App, initial: ?[]const u8) !void {
     while (!s.quitting) {
         try s.endTurn();
         if (s.repaint) interval = try s.draw(&frame);
+        // Keys read while the frame waited for the caret may have quit.
+        if (s.quitting) break;
         var timeout = interval;
         if (first) |msg| {
             first = null;
@@ -1192,13 +1240,7 @@ fn loop(s: *App, initial: ?[]const u8) !void {
                 _ = try s.joinFinished();
                 s.repaint = true;
             }
-            if (ready.tty) {
-                var buf: [8192]u8 = undefined;
-                const got = try s.tty.read(&buf);
-                if (got == 0) return;
-                try s.decoder.feed(s, buf[0..got]);
-                s.esc_at = Io.Clock.awake.now(s.io).toMilliseconds() + @as(i64, if (s.decoder.len == 1 and s.decoder.buf[0] == 27) 25 else 500);
-            }
+            if (ready.tty and !try s.readInput()) return;
             ready = try waitReady(s.io, s.tty.fd.handle, s.wake_fds[0], 0);
         }
     }
@@ -3109,6 +3151,116 @@ test "real layout commits published cells once and paints the live chrome on the
     }
 }
 
+test "a width change or a shorter screen reprints the transcript in one frame; a taller one does not" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var out = Io.Writer.Allocating.init(a);
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, &out.writer);
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    defer app.region.deinit();
+    app.terminal = &vx;
+    try app.region.start(&vx, &out.writer, 14, 60, 0);
+    try app.view.update(.{ .status = .{ .working = .{} } });
+    try app.view.update(.{ .user = "request" });
+    try app.view.update(.{ .published = @fromBackingInt(1) });
+    try app.view.update(.{ .answer = "done and dusted, then laid out again at every width the terminal takes" });
+    try app.view.update(.{ .status = .{ .done = .{} } });
+    try app.paint(a, &out.writer, 14, 60, null);
+    const wide = try tailText(a, &app.region);
+    try t.expect(std.mem.find(u8, wide, "❯ request") != null);
+    // The same size, or a taller screen with a caret: no erase.
+    out.clearRetainingCapacity();
+    try app.paint(a, &out.writer, 14, 60, null);
+    const caret = app.region.origin + vx.state.cursor.row;
+    try app.paint(a, &out.writer, 16, 60, .{ caret, 0 });
+    try t.expect(std.mem.find(u8, out.written(), "\x1b[2J") == null and std.mem.find(u8, out.written(), "\x1b[3J") == null);
+    for ([_][2]u16{ .{ 16, 40 }, .{ 10, 40 }, .{ 11, 40 } }) |size| {
+        out.clearRetainingCapacity();
+        // A taller screen without a caret cannot find the region either.
+        try app.paint(a, &out.writer, size[0], size[1], null);
+        const bytes = out.written();
+        // Erase screen, erase scrollback, home, the rows, the live area.
+        var at: usize = 0;
+        for ([_][]const u8{ v.ctlseqs.sync_set, "\x1b[2J", "\x1b[3J", v.ctlseqs.home, "request", "dusted", "Message", v.ctlseqs.sync_reset }) |part| {
+            at += std.mem.find(u8, bytes[at..], part) orelse return error.TestUnexpectedResult;
+        }
+        try t.expect(std.mem.startsWith(u8, bytes, v.ctlseqs.sync_set));
+        try t.expectEqual(1, std.mem.count(u8, bytes, "\x1b[2J"));
+        try t.expectEqual(1, std.mem.count(u8, bytes, "request"));
+        try t.expectEqual(0, app.region.origin);
+        try t.expect(!app.view.committing());
+    }
+}
+
+test "exit after a resize behind an overlay reprints at the terminal's size" {
+    const t = std.testing;
+    if (comptime @hasField(v.Tty, "tty_writer")) {
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var env = std.process.Environ.Map.init(a);
+        var tty = try v.Tty.init(t.io, &.{});
+        defer tty.deinit();
+        var vx = try v.init(t.io, t.allocator, &env, .{});
+        defer vx.deinit(t.allocator, tty.writer());
+        var app = testApp(undefined);
+        defer app.view.deinit();
+        defer app.region.deinit();
+        defer app.closeOverlay();
+        app.terminal = &vx;
+        app.tty = &tty;
+        const w = tty.writer();
+        try app.region.start(&vx, w, 14, 60, 0);
+        try app.view.update(.{ .status = .{ .working = .{} } });
+        try app.view.update(.{ .user = "request" });
+        try app.view.update(.{ .published = @fromBackingInt(1) });
+        try app.view.update(.{ .answer = "done." });
+        try app.view.update(.{ .status = .{ .done = .{} } });
+        try app.paint(a, w, 14, 60, null);
+        app.overlay = Overlay.transcript(&app.view);
+        try app.paint(a, w, 14, 60, null);
+        // The terminal takes the test tty's 40x80 while the viewer is open, which
+        // closes; Hanu quits before another frame.
+        try app.paint(a, w, 40, 80, null);
+        app.closeOverlay();
+        tty.tty_writer.clearRetainingCapacity();
+        app.finishScreen();
+        try t.expectEqual(80, app.region.cols);
+        try t.expect(std.mem.find(u8, tty.tty_writer.written(), "\x1b[3J") != null);
+        try t.expectEqual(1, std.mem.count(u8, try tailText(a, &app.region), "request"));
+    } else return error.SkipZigTest;
+}
+
+test "keys read while waiting for the caret keep their Escape deadline" {
+    const t = std.testing;
+    if (comptime @hasField(v.Tty, "pipe_write")) {
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        var env = std.process.Environ.Map.init(ar.allocator());
+        var tty = try v.Tty.init(t.io, &.{});
+        defer tty.deinit();
+        var vx = try v.init(t.io, t.allocator, &env, .{});
+        defer vx.deinit(t.allocator, tty.writer());
+        var app = testApp(undefined);
+        defer app.view.deinit();
+        defer app.region.deinit();
+        app.terminal = &vx;
+        app.tty = &tty;
+        // The caret report, then the first byte of an arrow key.
+        const bytes = "\x1b[5;1R\x1b";
+        _ = std.os.linux.write(tty.pipe_write, bytes, bytes.len);
+        const before = Io.Clock.awake.now(t.io).toMilliseconds();
+        try t.expect(try app.awaitCaret(200) != null);
+        try t.expectEqual(1, app.decoder.len);
+        try t.expect(app.esc_at > before);
+    } else return error.SkipZigTest;
+}
+
 test "exit commits the cells published while the viewer was open, once" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -3135,7 +3287,7 @@ test "exit commits the cells published while the viewer was open, once" {
     try app.view.update(.{ .status = .{ .done = .{} } });
     try app.paint(a, &out.writer, 14, 60, null);
     app.closeOverlay();
-    try app.finishTo(&out.writer);
+    try app.finishTo(&out.writer, 14, 60);
     const committed = try tailText(a, &app.region);
     try t.expectEqual(1, std.mem.count(u8, committed, "❯ request"));
     try t.expectEqual(1, std.mem.count(u8, committed, "◆ done."));
