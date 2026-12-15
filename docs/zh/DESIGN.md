@@ -160,7 +160,7 @@ graph TB
 - 可选软预算只报告事实。配置后，`last_in` 紧跟 `soft=461000(130%)`；百分比取最近实测输入 × 100 / 软预算，整数截断、不封顶、不扣缓存、不用累计量。陈旧或未实测报 `soft=461000(?)`。`/context` 和 headless `[budget]` 显示 `soft 461000 (130%)`，陈旧时括号内为 `pre-edit (stale)`，未实测为 `?`。关闭时这些文本都省略软预算。`--json-events` 的 `budget.soft_budget` 始终是最终 token 数，关闭为 `0`。
 - 软预算随当前配置投影，恢复与换头不沿用历史配置。只有新工具回执封入当时的软预算，旧回执原样重放；不改 `MeterSnapshot` 或日志的 `usage`。系统提示词只含静态图例。达到预算不会触发压缩、清理或阻断请求。
 - `file` 是**追加本批 user、assistant 和工具行之前**的闭合基线字节数 / 上限。接受编辑用新基线，回退从 raw 按旧基线重封。发布后人端 Budget 才含本批完整投影。
-- `total` 是当前谱系累计 in/cached/out，费用未知为 `cost=?`。`turn` 按已完成模型轮次计，`elapsed` 从本次运行开始到该模型完成；同批多工具不重复累加。每条 `result` 分别取 `cancelled`、`timeout`、`exit:<code>` 或 `no_exit_code`。
+- `total` 是当前谱系累计的 `in/cached/out`。Hanu 按当前目录单价计算每个已完成响应的费用，各项相加后四舍五入到微美元。任一响应费用未知时，累计费用显示 `?`；已知为零时显示 `$0`。若任一响应未报告缓存用量，则该响应按未缓存计算，累计费用带 `~` 前缀。`turn` 按已完成模型轮次计，`elapsed` 从本次运行开始到该模型完成；同批多工具不重复累加。每条 `result` 分别取 `cancelled`、`timeout`、`exit:<code>` 或 `no_exit_code`。
 - 从批前 `ShellSnapshot` 依次应用有效 `next_shell`。只有批末默认目录发生变化或本批接受编辑时，才在最后一条工具回执附 `cwd`。它不是命令的单次覆盖目录；非零正常退出可能提交，超时/取消不提交。回执路径为单行 JSON 字符串，不可表示时用 `cwd=?`，可用 `pwd -P` 核实。无工具不补发；旧回执作为数据原样重放，TUI 与 OSC 7/2 只取权威快照。
 
 ---
@@ -286,6 +286,8 @@ graph TB
 `context_budget` 在 JSON 中必须是数字，不能是字符串或 `null`。所有来源的预算都只接受 ASCII 十进制写法：`0`、无前导零的正整数或 `0.` 后接至少一位且不全为零的数字。禁止符号和科学计数法，环境变量和 CLI 值也不能有首尾空白。比例按十进制精确换算，只在最后四舍五入一次。
 
 合法 JSON 中的预算值或已提供的环境变量、CLI 预算参数无效时报 `InvalidConfig`。文件级 JSON 语法错误（如裸数字 `010`）保留原解析诊断，CLI 缺值报 `MissingOptionValue`。这些词法规则仅针对软预算，不改变 `context_window` 的既有解析。
+
+`models.json` 的模型条目可配置 `"price":{"input":1.25,"cached_input":0.125,"output":10}`，单位为美元/百万 token。`input` 和 `output` 必填，`cached_input` 默认为 `input`。单价须为非负 JSON 十进制数，不接受科学计数法，小数部分最多九位（不计末尾的零）。项目目录中的价格会整体覆盖用户目录中同一模型的价格。`hanu models` 显示已配置的单价，详情显示来源。AA 基准价格仅供参考，不用于计费。
 
 ### 5.2 单一权威 `libvaxis` TUI（删伪双模、删假转发壳）
 

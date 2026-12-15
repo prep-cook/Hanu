@@ -403,15 +403,20 @@ test "scoped model settings never borrow another window, budget, or effort" {
     try t.expectEqual(0, changed.context_budget);
     try t.expectEqualStrings("medium", changed.reasoning_effort);
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/models.json", .data =
-        \\{"version":1,"models":{"B":{"context_window":200000,"context_budget":0.25,"efforts":["high","low"],"default_effort":"high","aa_slug":"alt"},"C":{"efforts":["high"]},"D":{"api":"messages"}}}
+        \\{"version":1,"models":{"B":{"context_window":200000,"context_budget":0.25,"price":{"input":2,"cached_input":0.2,"output":8},"efforts":["high","low"],"default_effort":"high","aa_slug":"alt"},"C":{"efforts":["high"],"price":{"input":0,"output":0}},"D":{"api":"messages"}}}
     });
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
-        \\{"version":1,"models":{"B":{"default_effort":"low","aa_slug":null}}}
+        \\{"version":1,"models":{"B":{"default_effort":"low","aa_slug":null,"price":{"input":1.25,"output":10}}}}
     });
     const b = try config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "B" }, .run);
     try t.expectEqual(50000, b.settings.context_budget);
     try t.expectEqualStrings("low", b.settings.reasoning_effort);
     try t.expect(b.directory.get("B").?.aa_slug == null);
+    const priced = b.directory.get("B").?;
+    try t.expectEqual(.project, priced.field_sources.price.?);
+    try t.expect(priced.price.?.cached_input == null);
+    try t.expectEqual(.user, b.directory.get("C").?.field_sources.price.?);
+    try t.expect(b.directory.get("D").?.price == null);
     try t.expectError(error.UnsupportedEffort, config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "B", "--effort", "max" }, .run));
     try t.expectError(error.EffortRequired, config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "C" }, .run));
     try t.expectError(error.UnsupportedApi, config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "D" }, .run));
@@ -492,6 +497,10 @@ test "strict catalog keys, unicode model IDs and diagnostic scopes" {
         "{\"version\":1,\"models\":{\"m\":{},\"m\":{}}}",
         "{\"version\":1,\"models\":{\"m\":{\"api\":\"unknown\",\"\\u0061pi\":\"responses\"}}}",
         "{\"version\":1,\"models\":{\"a\\u3000b\":{}}}",
+        "{\"version\":1,\"models\":{\"m\":{\"price\":{\"input\":1}}}}",
+        "{\"version\":1,\"models\":{\"m\":{\"price\":{\"input\":-1,\"output\":2}}}}",
+        "{\"version\":1,\"models\":{\"m\":{\"price\":{\"input\":1,\"cache\":0,\"output\":2}}}}",
+        "{\"version\":1,\"models\":{\"m\":{\"price\":{\"input\":0.0000000001,\"output\":2}}}}",
     }) |bad| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data = bad });
         try t.expectError(error.InvalidModelsCatalog, config.resolve(a, t.io, tmp.dir, &env, &.{}, .models));

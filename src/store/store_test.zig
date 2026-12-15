@@ -761,9 +761,9 @@ test "frozen legacy journal checksum and receipt survive recovery without treati
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    // Fixed hash of the pre-W4 canonical nodes, not computed by the code under test.
+    // The fixed hash covers the canonical nodes, including the verbatim old receipt.
     const line =
-        \\{"hash":"281d5fa0ee497884c8737d2f0ed852829ea8650db77df53ee82618f56881f817","nodes":[{"id":1,"parent_id":"root","kind":{"model_turn":{"assistant_text":"","reasoning_summary":"","tool_calls":[{"call_id":"x","name":"bash","args":{"command":"true","timeout_s":120,"cwd":null}}],"opaque_blobs":[],"usage":{"context":17,"capacity":4096,"input":12,"cached":5,"output":5,"cost_microusd":0,"turn":0,"elapsed_s":1},"status":"completed"}},"ts_ms":1},{"id":2,"parent_id":1,"kind":{"tool_exec":{"call_id":"x","command":"true","effective_cwd":"/","exit_code":0,"timed_out":false,"cancelled":false,"head_tail_output":"ok\n[meter ctx=0/0 in=0 cached=0 out=0 cost=$0.000000 turn=0 elapsed=0s]","total_bytes":2,"spill_path":null,"log_incomplete":false,"duration_ms":1,"next_shell":null}},"ts_ms":1}]}
+        \\{"hash":"3028608869df66bec7ed73f960e23e38e57c596027b3397766471f115b6aaa3e","nodes":[{"id":1,"parent_id":"root","kind":{"model_turn":{"assistant_text":"","reasoning_summary":"","tool_calls":[{"call_id":"x","name":"bash","args":{"command":"true","timeout_s":120,"cwd":null}}],"opaque_blobs":[],"usage":{"context":17,"capacity":4096,"input":12,"cached":5,"output":5,"cost_microusd":null,"cost_estimated":false,"turn":0,"elapsed_s":1},"status":"completed"}},"ts_ms":1},{"id":2,"parent_id":1,"kind":{"tool_exec":{"call_id":"x","command":"true","effective_cwd":"/","exit_code":0,"timed_out":false,"cancelled":false,"head_tail_output":"ok\n[meter ctx=0/0 in=0 cached=0 out=0 cost=$0.000000 turn=0 elapsed=0s]","total_bytes":2,"spill_path":null,"log_incomplete":false,"duration_ms":1,"next_shell":null}},"ts_ms":1}]}
         \\
     ;
     const context =

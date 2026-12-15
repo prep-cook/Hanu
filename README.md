@@ -56,6 +56,8 @@ hanu skills                             # List local Skills without making a mod
 
 `probe` makes a single attempt per selected transport; if credentials are present and any probe fails, it exits `1` (never `SKIP`). Run `hanu --help` for the full flag list (`--effort` is an alias for `--reasoning-effort`). Precedence is **CLI > `HANU_*` environment > `.hanu/config.json` > user config > built-in defaults**. User config is read from `$XDG_CONFIG_HOME/hanu/config.json` (when absolute), otherwise `$HOME/.config/hanu/config.json` (requires an absolute `HOME`). Optional static model metadata lives in `~/.config/hanu/models.json` and `.hanu/models.json`.
 
+Set a model's `price` in the catalog, for example `{"version":1,"models":{"my-model":{"price":{"input":1.25,"cached_input":0.125,"output":10}}}}`. Prices are USD per million tokens. If `cached_input` is omitted, cached tokens use the `input` rate. `hanu models` shows configured prices. The meter and `/context` show `?` for unknown cost, `$0` for known zero, and a `~` prefix if the provider omitted cache usage.
+
 The TUI ships with four built-in themes: `main` (default), `moon`, `dawn` (Rosé Pine), and light `mist`. Select one via `hanu --theme dawn`, `HANU_THEME`, or `"theme": "dawn"`. Custom JSON palettes can be placed at `~/.config/hanu/themes/<name>.json` and reloaded live with `/theme <name>`.
 
 ## Sessions & Interaction

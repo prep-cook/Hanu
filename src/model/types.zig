@@ -59,13 +59,50 @@ pub const ProgramStatus = union(enum) {
     @"error": struct { msg: ?[]const u8 = null },
 };
 
+pub const Price = struct {
+    /// Rates in billionths of a USD per million tokens.
+    pub const scale = 1_000_000_000;
+
+    input: u64,
+    cached_input: ?u64 = null,
+    output: u64,
+
+    pub fn charge(p: Price, usage: *MeterSnapshot, cached_reported: bool) void {
+        // The provider validates cached <= input and input + output <= maxInt(u64).
+        const total = @as(u128, usage.input - usage.cached) * p.input +
+            @as(u128, usage.cached) * (p.cached_input orelse p.input) +
+            @as(u128, usage.output) * p.output;
+        usage.cost_microusd = std.math.cast(u64, (total + scale / 2) / scale);
+        usage.cost_estimated = !cached_reported;
+    }
+
+    pub fn jsonStringify(p: Price, j: *std.json.Stringify) !void {
+        try j.beginObject();
+        inline for (.{ "input", "cached_input", "output" }) |field| {
+            const optional: ?u64 = @field(p, field);
+            if (optional) |n| {
+                try j.objectField(field);
+                if (n % scale == 0) {
+                    try j.write(n / scale);
+                } else {
+                    var buf: [9]u8 = undefined;
+                    const fraction = std.fmt.bufPrint(&buf, "{d:0>9}", .{n % scale}) catch unreachable;
+                    try j.print("{d}.{s}", .{ n / scale, std.mem.trimEnd(u8, fraction, "0") });
+                }
+            }
+        }
+        try j.endObject();
+    }
+};
+
 pub const MeterSnapshot = struct {
     context: u64 = 0,
     capacity: u64 = 0,
     input: u64 = 0,
     cached: u64 = 0,
     output: u64 = 0,
-    cost_microusd: u64 = 0,
+    cost_microusd: ?u64 = null,
+    cost_estimated: bool = false,
     turn: u64 = 0,
     elapsed_s: u64 = 0,
 
@@ -73,13 +110,83 @@ pub const MeterSnapshot = struct {
         m.input +|= turn_usage.input;
         m.cached +|= turn_usage.cached;
         m.output +|= turn_usage.output;
+        m.cost_microusd = if (m.turn == 0) turn_usage.cost_microusd else if (m.cost_microusd != null and turn_usage.cost_microusd != null)
+            std.math.add(u64, m.cost_microusd.?, turn_usage.cost_microusd.?) catch null
+        else
+            null;
+        m.cost_estimated = m.cost_estimated or turn_usage.cost_estimated;
         m.turn += 1;
         m.context = turn_usage.context;
         m.capacity = turn_usage.capacity;
-        m.cost_microusd +|= turn_usage.cost_microusd;
         m.elapsed_s = turn_usage.elapsed_s;
     }
 };
+
+test "response charges round half up once before accumulation" {
+    const price: Price = .{ .input = 150_000_000, .output = 50_000_000 };
+    var usage: MeterSnapshot = .{ .input = 3, .output = 1 };
+    var below = usage;
+    (Price{ .input = price.input, .output = price.output - 1 }).charge(&below, true);
+    try std.testing.expectEqual(@as(?u64, 0), below.cost_microusd);
+
+    price.charge(&usage, true);
+    try std.testing.expectEqual(@as(?u64, 1), usage.cost_microusd);
+    var total: MeterSnapshot = .{};
+    total.include(usage);
+    total.include(usage);
+    try std.testing.expectEqual(@as(?u64, 2), total.cost_microusd);
+}
+
+test "cached tokens use the cache rate or fall back to the input rate" {
+    var usage: MeterSnapshot = .{ .input = 5, .cached = 2, .output = 4 };
+    const price: Price = .{ .input = 2 * Price.scale, .output = 3 * Price.scale };
+    var discounted = price;
+    discounted.cached_input = Price.scale;
+    discounted.charge(&usage, true);
+    try std.testing.expectEqual(@as(?u64, 20), usage.cost_microusd);
+
+    price.charge(&usage, true);
+    try std.testing.expectEqual(@as(?u64, 22), usage.cost_microusd);
+}
+
+test "an explicit zero price is known and displays as $0" {
+    var usage: MeterSnapshot = .{ .input = 5, .cached = 2, .output = 4 };
+    (Price{ .input = 0, .output = 0 }).charge(&usage, true);
+    var total: MeterSnapshot = .{};
+    total.include(usage);
+    try std.testing.expectEqual(@as(?u64, 0), total.cost_microusd);
+    var buf: [24]u8 = undefined;
+    try std.testing.expectEqualStrings("$0", feedback.cost(&buf, total));
+}
+
+test "missing cache reporting marks the charge and later totals as estimates" {
+    const price: Price = .{ .input = 2 * Price.scale, .cached_input = Price.scale, .output = 0 };
+    var exact: MeterSnapshot = .{ .input = 3 };
+    var estimated = exact;
+    price.charge(&exact, true);
+    price.charge(&estimated, false);
+    try std.testing.expect(!exact.cost_estimated);
+    try std.testing.expect(estimated.cost_estimated);
+    try std.testing.expectEqual(@as(?u64, 6), estimated.cost_microusd);
+
+    var total: MeterSnapshot = .{};
+    total.include(exact);
+    total.include(estimated);
+    total.include(exact);
+    var buf: [24]u8 = undefined;
+    try std.testing.expectEqualStrings("~$0.000018", feedback.cost(&buf, total));
+}
+
+test "an unknown charge makes the cumulative cost stay unknown" {
+    const estimated: MeterSnapshot = .{ .cost_microusd = 7, .cost_estimated = true };
+    var buf: [24]u8 = undefined;
+    for ([_][2]MeterSnapshot{ .{ .{}, estimated }, .{ estimated, .{} } }) |turns| {
+        var total: MeterSnapshot = .{};
+        for (turns) |turn_usage| total.include(turn_usage);
+        try std.testing.expectEqual(@as(?u64, null), total.cost_microusd);
+        try std.testing.expectEqualStrings("?", feedback.cost(&buf, total));
+    }
+}
 
 /// A projection, never part of a journal node. Preserve usage verbatim for
 /// meta; neither its historical context nor its capacity drives this view.

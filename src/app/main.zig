@@ -112,6 +112,7 @@ pub fn main(init: std.process.Init) !u8 {
                     .idle_s = cfg.settings.ws_idle_ttl_s,
                 },
                 .model = cfg.settings.model,
+                .price = entry.price,
                 .context_window = cfg.settings.context_window,
                 .context_budget = cfg.settings.context_budget,
                 .session_id = id,

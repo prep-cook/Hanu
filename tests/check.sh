@@ -144,6 +144,7 @@ else
     m3 "$tui" wave1.py
     m3 "$tui" wave2.py
     m3 "$tui" wave3.py
+    m3 "$tui" w4_budget.py cost
 fi
 
 if [[ $profile == nightly ]]; then

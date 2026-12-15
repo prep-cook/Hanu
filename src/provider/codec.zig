@@ -11,8 +11,12 @@ pub const Usage = struct {
     input_tokens: u64,
     output_tokens: u64,
     total_tokens: ?u64 = null,
-    input_tokens_details: ?struct { cached_tokens: u64 = 0 } = null,
+    input_tokens_details: ?struct { cached_tokens: ?u64 = null } = null,
     output_tokens_details: ?struct { reasoning_tokens: u64 = 0 } = null,
+
+    pub fn cachedTokens(u: Usage) ?u64 {
+        return if (u.input_tokens_details) |d| d.cached_tokens else null;
+    }
 };
 
 pub const Input = struct {
@@ -288,7 +292,7 @@ pub const Stream = struct {
         if (!eq(u8, r.status orelse "", "completed") or (!s.store and r.store == true)) return error.UnexpectedResponse;
         const u = r.usage orelse return error.MissingUsage;
         const total = try std.math.add(u64, u.input_tokens, u.output_tokens);
-        const cached = if (u.input_tokens_details) |d| d.cached_tokens else 0;
+        const cached = u.cachedTokens() orelse 0;
         if (cached > u.input_tokens or (u.output_tokens_details != null and u.output_tokens_details.?.reasoning_tokens > u.output_tokens) or (u.total_tokens != null and u.total_tokens.? != total)) return error.InvalidUsage;
         var calls: std.ArrayList(m.Call) = .empty;
         var blobs: std.ArrayList(m.context.ResolvedBlob) = .empty;

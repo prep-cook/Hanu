@@ -3,13 +3,14 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import termios
 import threading
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, Terminal, answer, complete, locate, outputs, project, setup, tool, users
+from fixture import Lab, Terminal, answer, complete, exe, locate, outputs, project, setup, tool, users
 from w3_recovery import event, plain
 
 
@@ -177,7 +178,7 @@ def headless(lab):
         staged, fresh = [row['budget'] for row in events if 'budget' in row]
         assert staged['last_stale'] == (i != 0) and not fresh['last_stale']
         assert first['budget']['soft_budget'] == staged['soft_budget'] == fresh['soft_budget'] == 0
-        assert fresh['capacity'] == 0 and fresh['usage']['cost_microusd'] == 0
+        assert fresh['capacity'] == 0 and fresh['usage']['cost_microusd'] is None
         assert fresh['last_in'] == fresh['usage']['context'] and fresh['last_out'] > 0
         assert type(fresh['last_cached']) is int and fresh['last_cached'] == fresh['last_in']//2
         assert type(staged['last_cached']) is int and staged['last_cached'] == staged['last_in']//2
@@ -362,10 +363,64 @@ def full_suite():
         assert len(lab.wires) == 3
 
 
+def costs():
+    catalog = project / '.hanu/models.json'
+    price = {'input': 1.25, 'cached_input': 0.125, 'output': 10}
+    cases = (
+        ('unknown', None, 10, 3, {'cached_tokens': 4}, None, '?'),
+        ('known', price, 10, 3, {'cached_tokens': 4}, 38, '$0.000038'),
+        ('fallback', {'input': 1.25, 'output': 10}, 10, 3, {'cached_tokens': 4}, 43, '$0.000043'),
+        ('half-up', {'input': 0.15, 'output': 0.05}, 3, 1, {'cached_tokens': 0}, 1, '$0.000001'),
+        ('below-half', {'input': 0.15, 'output': 0.049999999}, 3, 1, {'cached_tokens': 0}, 0, '$0'),
+        ('free', {'input': 0, 'cached_input': 0, 'output': 0}, 10, 3, {'cached_tokens': 4}, 0, '$0'),
+        ('omitted', price, 10, 3, None, 43, '~$0.000043'),
+        ('empty-detail', price, 10, 3, {}, 43, '~$0.000043'),
+    )
+    for name, rates, n, out, details, micro, cost in cases:
+        def reply(body, i, conn):
+            packet = complete(str(i), tool('measure', 'true') if i == 1 else answer('ok'))
+            usage = dict(input_tokens=n, output_tokens=out)
+            if details is not None or i == 2:
+                usage['input_tokens_details'] = details if i == 1 else {'cached_tokens': 0}
+            packet['response']['usage'] = usage
+            return [packet], False
+
+        with Lab('cost-' + name, reply, mode='sse') as lab:
+            catalog.write_text(json.dumps({'version': 1, 'models': {'fixture': {} if rates is None else {'price': rates}}}))
+            row, *_ = lab.cli('-p', 'Measure', '--json-events')
+            sid = row['session']
+            receipt = outputs(lab.wires[1][1])[0]['output'].splitlines()[-1]
+            detail = subprocess.run([exe, 'models', '--offline', '-m', 'fixture'], cwd=project,
+                                    check=True, capture_output=True, text=True, timeout=10).stdout
+            if name in ('unknown', 'known'):
+                print(f'{name}: hanu models --offline -m fixture\n{detail}{receipt}', flush=True)
+            assert f' cost={cost} ' in receipt, (name, receipt)
+            rows = lab.cli('models', '--offline', '-m', 'fixture', '--json')
+            model, = rows[0]['models']
+            if rates is None:
+                assert 'price' not in detail and 'price' not in model, (detail, model)
+            else:
+                assert f'price={json.dumps(rates, separators=(",", ":"))} USD/M tokens' in detail, detail
+                assert model['price'] == rates and model['field_sources']['price'] == 'project', model
+            turns = [r['kind']['model_turn']['usage'] for r in lab.cli('log', sid) if 'model_turn' in r['kind']]
+            assert turns[0]['cost_microusd'] == micro, turns
+            assert turns[0]['cost_estimated'] == cost.startswith('~'), turns
+            total = None if micro is None else sum(t['cost_microusd'] for t in turns)
+            if name == 'half-up':
+                assert total == 2, turns
+            amount = cost if total is None else f'{"~" if cost.startswith("~") else ""}$0' + (f'.{total:06d}' if total else '')
+            with Terminal('cost-' + name, ['--resume', sid]) as terminal:
+                info = context(terminal)
+                assert f'cost {amount} · turn 2' in info, info
+
+
 def main():
-    if sys.argv[1:] not in ([], ['soft-headless']):
-        raise SystemExit('usage: w4_budget.py [soft-headless]')
+    if sys.argv[1:] not in ([], ['soft-headless'], ['cost']):
+        raise SystemExit('usage: w4_budget.py [soft-headless|cost]')
     setup()
+    if sys.argv[1:] == ['cost']:
+        costs()
+        return
     pty = len(sys.argv) == 1
     if pty:
         full_suite()

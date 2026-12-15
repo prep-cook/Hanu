@@ -111,7 +111,7 @@ fn contextInfo(a: A, head: m.NodeId, b: m.Budget, blobs: usize, shell: m.ShellSn
         m.feedback.lastCached(&cached, b),
         m.feedback.amount(&output, b.last_out),
     });
-    try w.print("Σ in {d} · cached {d} ({s}) · out {d} · cost {s} · turn {d}\n", .{ u.input, u.cached, hit, u.output, m.feedback.cost(&price, u.cost_microusd), u.turn });
+    try w.print("Σ in {d} · cached {d} ({s}) · out {d} · cost {s} · turn {d}\n", .{ u.input, u.cached, hit, u.output, m.feedback.cost(&price, u), u.turn });
     try w.print("cwd {s} · env_delta {d}", .{ try Doc.single(a, shell.cwd), shell.env_delta.len });
     return info.written();
 }
