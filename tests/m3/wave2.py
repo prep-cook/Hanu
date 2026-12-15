@@ -1,5 +1,5 @@
 """Wave 2: real task subprocesses, Bash groups, idle PTY and Responses replay."""
-import hashlib, json, os, pathlib, subprocess, sys, termios, time
+import hashlib, json, os, pathlib, subprocess, sys, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, exe, locate, outputs, project, setup, tool, users, wait
 
@@ -27,10 +27,8 @@ def wait_ready(term, ids):
     needles = [(task + ' ready').encode() for task in ids]
 
     def ready():
+        # Each listing is a notice, committed (printed whole) once.
         term.submit('/bg ls', end=None)
-        # Repaint the whole table, not just the cells changed since the last ls.
-        rows, cols = termios.tcgetwinsize(term.fd)
-        termios.tcsetwinsize(term.fd, (rows, 111 if cols == 110 else 110))
         deadline = time.monotonic() + .1
         while time.monotonic() < deadline:
             term.pump(.02)

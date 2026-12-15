@@ -458,15 +458,21 @@ class Terminal:
     def repaint(self, rows, cols, accept, seconds=10):
         """Resize, then return (raw text since the resize, screen lines) once accept(lines) holds.
 
-        vaxis answers a resize with an erase and a full repaint. Read the screen only at a frame
-        boundary after that erase, so a diff queued before SIGWINCH cannot pass as the repaint.
+        On the alternate screen vaxis answers a resize with an erase and a full repaint. On the
+        primary screen Hanu first asks for the caret (CSI 6n), then repaints every cell without
+        erasing. Read the screen only at a frame boundary after either, so a diff queued before
+        SIGWINCH cannot pass as the repaint.
         """
         at, erases = len(self.raw), self.screen.ops['ED']
         self.resize(rows, cols)
         end = time.monotonic() + seconds
+        def settled(s):
+            if s.ops['ED'] > erases and s.syncs > s.erased: return True
+            asked = self.raw.find(b'\x1b[6n', at)
+            return asked >= 0 and self.raw.find(b'\x1b[?2026l', asked) >= 0
         while True:
             s = self.screen
-            if s.ops['ED'] > erases and s.syncs > s.erased and not s.syncing and accept(lines := s.lines()):
+            if settled(s) and not s.syncing and accept(lines := s.lines()):
                 stop = self.raw.rindex(b'\x1b[?2026l', max(0, at - 7)) + 8
                 return bytes(self.raw[at:stop]).decode(errors='replace'), lines
             if self.closed or time.monotonic() >= end:

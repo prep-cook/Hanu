@@ -36,17 +36,22 @@ tmp.replace(p)
 '''
 
 
-def frame(t, title='Hanu', width=110):
+def frame(t, title='Hanu', width=None):
     # Never match a prior diff: resizing forces vaxis to redraw every cell, and
     # the screen is read only after that repaint. raw holds the bytes since the resize.
-    width += termios.tcgetwinsize(t.fd)[1] == width
+    # By default grow by one column (at least to 110): a wider screen keeps the inline
+    # region and repaints it in place; a narrower one leaves the old rows above it.
+    cols = termios.tcgetwinsize(t.fd)[1]
+    width = width or max(110, cols + 1)
     rule = '─' * width
     def full(text):
         if title == 'Hanu':
-            return text[47].startswith('◆ Hanu') and text[44] == text[46] == rule
+            c = max((i for i, row in enumerate(text) if row.startswith('❯')), default=0)
+            last = max((i for i, row in enumerate(text) if row), default=0)
+            return 0 < c and c + 2 == last and text[last].startswith('◆') and text[c - 1] == text[c + 1] == rule
         return title in text[0] and text[1] == rule
     raw, text = t.repaint(48, width, full)
-    return raw, '\n'.join(text), text[47]
+    return raw, '\n'.join(text), next(row for row in reversed(text) if row)
 
 
 def context(t):
@@ -117,8 +122,8 @@ def interactive(lab, waiting, release):
             release.set()
         t.until(at, [t.osc('done')])
         raw, text, footer = frame(t)
-        assert '━─────── ~16%  150.2k/922k' in footer, footer
-        assert 'edited' not in footer and '^P logs' in text.splitlines()[43] and '^P' not in footer
+        assert 'ctx ~16% · 150.2k/922k' in footer, footer
+        assert 'edited' not in footer and not any(s in text for s in ('^P', '^O', '● done', '● idle')), text
         wide = frame(t, width=132)[2]
         assert '150.2k/922k' in wide and not any(s in wide for s in ('hit ', '210000', 'turn ', 'Σ ', 'ws#', 'cost')), wide
         info = context(t)
@@ -126,8 +131,9 @@ def interactive(lab, waiting, release):
         assert 'Σ in 420000 · cached 210000 (50%) · out 18400 · cost ? · turn 6' in info, info
         assert '1 notes' in info and '2 context edits' in info and 'session.jsonl' in info and 'ws#' in info
         _, narrow, footer = frame(t, width=32)
-        assert '● done' in narrow.splitlines()[43] and '150.2k/922k' in footer and '❯' in narrow and 'Σ' not in footer and 'hit' not in footer, narrow
+        assert '~16%' in footer and '150.2k/922k' not in footer and '❯' in narrow and 'Σ' not in footer and 'hit' not in footer, narrow
         final, _ = ledger(lab, sd, 'interactive')
+        frame(t)  # cells are committed once at the current width: widen before /rewind
         t.submit('/rewind ' + str(stale_meta['head']), 'idle')
         raw, text, footer = frame(t)
         warning(raw, text)
@@ -214,7 +220,8 @@ def headless(lab):
 
 
 def color(raw, fact):
-    row = raw.rsplit('\x1b[48;1H', 1)[-1]
+    # A full repaint paints the footer, the bottom row, last.
+    row = raw[raw.rindex('◆'):]
     return re.findall(r'\x1b\[38;2;(\d+;\d+;\d+)m', row[:row.index(fact)])[-1]
 
 
@@ -224,7 +231,7 @@ def soft_footer(resume):
                                ('600001', '600001 (99%)', False)]:
         with Terminal('soft-' + value, [*resume, *CAP, '--context-budget', value]) as t:
             raw, _, footer = frame(t)
-            assert '━━━━━─── ~65%  600k/922k' in footer and 'soft' not in footer, footer
+            assert 'ctx ~65% · 600k/922k' in footer and 'soft' not in footer, footer
             assert baseline is None or footer == baseline
             baseline = footer
             for fact in ('~65%', '600k/922k'):

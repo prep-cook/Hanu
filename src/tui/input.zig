@@ -58,6 +58,8 @@ pub const Event = union(enum) {
     unbound,
     graphics,
     query,
+    /// The reply to `CSI 6n`, zero-based.
+    cursor_position: struct { row: u16, col: u16 },
 };
 
 pub const Decoder = struct {
@@ -69,6 +71,9 @@ pub const Decoder = struct {
     skip: enum { none, csi, string } = .none,
     discard_mouse: bool = false,
     was_esc: bool = false,
+    /// Outstanding `CSI 6n` requests. A reply looks like Shift+F3 in legacy
+    /// encodings, so `CSI row;col R` is a position only while one is pending.
+    cpr_pending: u8 = 0,
 
     const end = "\x1b[201~";
 
@@ -101,6 +106,14 @@ pub const Decoder = struct {
         }
         if (b.len < 3) return;
         const last = b[b.len - 1];
+        if (last == 'R' and b[1] == '[' and s.cpr_pending != 0) {
+            var it = mem.splitScalar(u8, b[2 .. b.len - 1], ';');
+            const row = std.fmt.parseInt(u16, it.next() orelse "", 10) catch return;
+            const col = std.fmt.parseInt(u16, it.next() orelse "", 10) catch return;
+            if (it.next() != null or row == 0 or col == 0) return;
+            s.cpr_pending -= 1;
+            return h.event(.{ .cursor_position = .{ .row = row - 1, .col = col - 1 } });
+        }
         // SS3 only carries keys; legacy Shift+Tab is the one unbound CSI key.
         if (b[1] == 'O' and b.len == 3 and mem.findScalar(u8, "ABCDHF", last) == null) return h.event(.unbound);
         if (mem.eql(u8, b, "\x1b[Z")) return h.event(.unbound);
@@ -952,6 +965,7 @@ const Capture = struct {
     mouse: ?Mouse = null,
     queries: usize = 0,
     graphics: usize = 0,
+    cursor: ?[2]u16 = null,
     last: []const u8 = "",
 
     pub fn event(s: *Capture, vv: Event) !void {
@@ -971,9 +985,28 @@ const Capture = struct {
             .paste_end => try s.e.endPaste(s.a),
             .unbound => s.e.interrupt(),
             .graphics => s.graphics += 1,
+            .cursor_position => |p| s.cursor = .{ p.row, p.col },
         }
     }
 };
+
+test "a cursor position reply is a position only while a request is pending" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var d: Decoder = .{};
+    try d.feed(&h, "\x1b[12;1R");
+    try t.expect(h.cursor == null);
+    d.cpr_pending = 1;
+    for ("\x1b[24;80R") |b| try d.feed(&h, &.{b});
+    try t.expectEqual([2]u16{ 23, 79 }, h.cursor.?);
+    try t.expectEqual(0, d.cpr_pending);
+    h.cursor = null;
+    d.cpr_pending = 1;
+    try d.feed(&h, "\x1b[0;1R\x1b[1;2;3R");
+    try t.expect(h.cursor == null and d.cpr_pending == 1);
+    try t.expectEqual(0, h.e.bytes.items.len);
+}
 
 test "SGR 1006 fragmented coordinates, modifiers, motion and wheel" {
     const t = std.testing;

@@ -64,6 +64,7 @@ pub const Block = struct {
     // first hidden one (`more`); the rest take no rows.
     hidden: bool = false,
     more: usize = 0,
+    dropped: bool = false, // an unpublished block a reconcile discarded
     width: u16 = 0, // of the last layout
     // Measured identity of the last published row range, not a second layout.
     published: struct { header: usize = 0, first_body: usize = 0, height: usize = 0 } = .{},
@@ -137,7 +138,7 @@ pub const Block = struct {
         return if (b.archive != null and available >= 5) "[log]" else "";
     }
 
-    fn finished(b: *const Block) bool {
+    pub fn finished(b: *const Block) bool {
         return switch (b.state) {
             .queued, .not_started, .running => false,
             else => true,
@@ -221,7 +222,7 @@ pub fn foldQueued(blocks: []Block) void {
     for (blocks, 0..) |*b, i| {
         b.hidden = false;
         b.more = 0;
-        if (b.kind != .bash or b.state != .queued) {
+        if (b.kind != .bash or b.state != .queued or b.dropped) {
             run = 0;
             continue;
         }
@@ -392,7 +393,7 @@ fn bodyCount(b: *const Block, c: Ctx) !usize {
 /// Rows of the cell at the width of its last `layout`, including the blank
 /// row that separates it from the next cell.
 pub fn rows(b: *const Block, c: Ctx) !usize {
-    if (b.hidden) return 0;
+    if (b.hidden or b.dropped) return 0;
     if (b.kind == .bash and (try compact(b, c) != null or b.state == .queued)) return 1;
     return top(b) + try bodyCount(b, c) + 1;
 }
