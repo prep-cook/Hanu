@@ -663,7 +663,7 @@ fn rename(s: *App, arg: []const u8) !void {
         const name = rt.inventory.readName(a, s.io, dir) catch return s.note("Cannot read the session name");
         return s.note(if (name) |n| try a.print("name: {s}", .{n}) else "No name · /rename NAME sets one");
     }
-    if (!Sessions.validName(arg)) return s.note("Invalid name: use 1 to 64 bytes of printable text");
+    if (!rt.inventory.validName(arg)) return s.note("Invalid name: use " ++ rt.inventory.name_rule);
     rt.inventory.writeName(s.io, dir, arg) catch |err| return s.note(try a.print("Cannot rename: {t}", .{err}));
     try s.note(try a.print("renamed: {s}", .{arg}));
 }
@@ -3273,6 +3273,9 @@ test "/rename names this session under the rule hanu -n applies; alone it shows 
     try t.expectEqualStrings("billing split", try tmp.dir.readFile(t.io, rt.inventory.name_file, &buf));
     try s.submit("/rename");
     try t.expectEqualStrings("name: billing split", s.view.hint.items);
+    // A name never starts or ends with a space, as `hanu -n` requires.
+    try s.submit("/rename \u{a0}padded");
+    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Invalid name"));
     try s.submit("/rename tab\there");
     try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Invalid name"));
     try s.submit("/rename " ++ @as([65]u8, @splat('x')));
