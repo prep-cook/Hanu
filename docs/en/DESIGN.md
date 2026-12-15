@@ -474,7 +474,7 @@ Token counts and `cost_microusd` cover this turn's attempts. Both `limit` and `r
 | 7 | Non-exported local shell variables/functions do not persist across turns | Persists only `cwd` and exported env vars (`export`/`PATH`/`.venv`), preventing completion functions from bloating snapshots. |
 | 8 | Attempting to replenish auto-budget via restart, rewind, local controls, or edited history | Counters and latches never move with lineage. Authorization is never reconstructed from history, turn count, or idle state; startup and `--resume` start disarmed. `/cancel`, `/segment`, navigation, exit, and terminal provider errors clear hints and disarm; read-only controls (`/bg`, `/theme`, `/retry`, `/ack-effects`) never replenish budget. |
 | 9 | Hard run limits | No extra model turn. The last attempt may exceed the cap before usage arrives. Limits are best-effort, not tamper-proof. Enforce strict budgets at the gateway. |
-| 10 | Worker credentials | The user chooses a separate secret. Every Bash command can read it. Environment filtering is not a sandbox. |
+| 10 | Worker credentials | The user chooses a separate secret. Every Bash command can read it. Environment filtering is not a sandbox. A Bash child can still read the parent’s environment through `/proc/<pid>/environ` on Linux or `ps` on macOS. If the model copies the worker key into another exported variable, the session records that value in `env_delta`. |
 
 ---
 
