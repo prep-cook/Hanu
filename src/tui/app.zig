@@ -495,6 +495,7 @@ fn submit(s: *App, raw: []const u8) !void {
             "Logs: f issues only · / filter #, command, retained output · b/Esc back from pager · q closes\n" ++
             "Ctrl+O transcript (PgUp/Home on an empty draft) · Ctrl+T thinking in it · Alt/Shift+Enter newline\n" ++
             "Ctrl+T progress: 1-9 jump · Enter open · o follow · [ ] prev/next · Esc back\n" ++
+            "/context: largest rows first · r file order · Enter open row · i ledger · y copy file · Esc back\n" ++
             "Up/Down lines or history at edges · Ctrl+A/E line start/end · Ctrl+U/K erase to start/end\n" ++
             "Ctrl+R search history: type to narrow · Ctrl+R/↑ older · Enter edit · Esc/Ctrl+G keep draft\n" ++
             "A paste of 20+ lines or 2 KiB shows as [pasted N lines] or [pasted N KiB]; sent in full\n" ++
@@ -1188,6 +1189,7 @@ test {
     _ = @import("render_text.zig");
     _ = @import("todo.zig");
     _ = @import("progress.zig");
+    _ = @import("context.zig");
     _ = media;
     _ = input;
 }

@@ -1,0 +1,515 @@
+//! /context: the committed context rows ranked by size, largest first, so a
+//! person (and the model, which reads the same file) sees at a glance what
+//! fills the context and what to trim. A read-only snapshot of the committed
+//! head; `Enter` opens one row in full through the overlay's text view.
+//! Everything draws through ui.zig.
+
+const std = @import("std");
+const v = @import("vaxis");
+const m = @import("hanu_model");
+const theme = @import("theme.zig");
+const kit = @import("ui.zig");
+const Doc = @import("render_text.zig");
+const cells = @import("cells.zig");
+const A = std.mem.Allocator;
+const mem = std.mem;
+const Context = @This();
+
+pub const Kind = enum {
+    user,
+    answer,
+    bash,
+    note,
+    bg,
+
+    fn of(k: @FieldType(m.context.Row, "kind")) Kind {
+        return switch (k) {
+            .user => .user,
+            .assistant => .answer,
+            .tool_output => .bash,
+            .note => .note,
+            .background_result => .bg,
+        };
+    }
+};
+
+pub const Row = struct {
+    /// Position in the file, from 0.
+    index: usize,
+    /// The user turn the row belongs to, from 1; 0 before the first user row.
+    turn: usize,
+    kind: Kind,
+    /// The row's bytes in the file, its newline included.
+    bytes: usize,
+    /// One line with every control byte and escape sequence removed.
+    preview: []const u8,
+    /// The row's whole content, for the row view.
+    full: []const u8,
+};
+
+pub const Open = enum { list, row, ledger };
+
+arena: std.heap.ArenaAllocator,
+/// The rows in file order, and the file order of the rows ranked by size.
+rows: []const Row = &.{},
+ranked_order: []const usize = &.{},
+/// The committed file, for `y`.
+file: []const u8 = "",
+/// Header facts, flush right: input share, file fill, soft share.
+facts: []const []const u8 = &.{},
+/// The full input share for wide windows.
+facts_wide: []const []const u8 = &.{},
+/// Every other number, on one dim line above the footer.
+line: []const u8 = "",
+/// The whole ledger, for `i`.
+ledger: []const u8 = "",
+/// A projection whose user counts differ from the lineage's.
+differs: bool = false,
+ranked: bool = true,
+/// The selected row, by file index, so `r` keeps it.
+current: usize = 0,
+/// The first list row painted, and the rows the last paint had room for.
+top: usize = 0,
+page: usize = 1,
+reveal: bool = true,
+open: Open = .list,
+
+pub fn deinit(c: *Context) void {
+    c.arena.deinit();
+}
+
+/// Everything the ledger says beyond the rows.
+pub const Facts = struct {
+    budget: m.Budget = .{},
+    head: m.NodeId = .root,
+    blobs: usize = 0,
+    shell: m.ShellSnapshot = .{ .cwd = "/" },
+    wire: []const u8 = "",
+    /// The whole ledger text, for `i`.
+    ledger: []const u8 = "",
+};
+
+pub fn init(gpa: A, bytes: []const u8, facts: Facts) !Context {
+    var c: Context = .{ .arena = .init(gpa) };
+    errdefer c.deinit();
+    const a = c.arena.allocator();
+    c.file = try a.dupe(u8, bytes);
+    c.rows = try parse(a, c.file);
+    const order = try a.alloc(usize, c.rows.len);
+    for (order, 0..) |*o, i| o.* = i;
+    std.sort.insertion(usize, order, c.rows, larger);
+    c.ranked_order = order;
+    c.ledger = try a.dupe(u8, facts.ledger);
+    try c.describe(a, facts);
+    if (c.rows.len != 0) c.current = order[0];
+    return c;
+}
+
+/// Largest first; equal sizes keep file order.
+fn larger(rows: []const Row, l: usize, r: usize) bool {
+    return rows[l].bytes > rows[r].bytes;
+}
+
+/// The rows of a context file in file order.
+pub fn parse(a: A, bytes: []const u8) ![]const Row {
+    var list: std.ArrayList(Row) = .empty;
+    var turn: usize = 0;
+    var rest = bytes;
+    while (rest.len != 0) {
+        const end = mem.findScalar(u8, rest, '\n');
+        const line = rest[0 .. end orelse rest.len];
+        const size = if (end) |e| e + 1 else rest.len;
+        rest = rest[size..];
+        if (line.len == 0) continue;
+        const raw = try std.json.parseFromSliceLeaky(m.context.Row, a, line, .{});
+        if (raw.kind == .user) turn += 1;
+        const full = try content(a, raw);
+        try list.append(a, .{
+            .index = list.items.len,
+            .turn = turn,
+            .kind = .of(raw.kind),
+            .bytes = size,
+            .preview = try preview(a, full),
+            .full = full,
+        });
+    }
+    return list.items;
+}
+
+fn content(a: A, row: m.context.Row) ![]const u8 {
+    return switch (row.kind) {
+        .user, .note => row.text orelse "",
+        .tool_output => row.output orelse "",
+        .background_result => a.print("background result {s}", .{row.id orelse ""}),
+        .assistant => {
+            var out: std.ArrayList(u8) = .empty;
+            if (row.text) |text| try out.appendSlice(a, text);
+            for (row.tool_calls orelse &.{}) |call| {
+                if (out.items.len != 0) try out.append(a, '\n');
+                try out.print(a, "$ {s}", .{call.args.command});
+            }
+            const blobs = row.refs().len;
+            if (blobs != 0) try out.print(a, "{s}[{d} opaque blob{s}]", .{ if (out.items.len != 0) "\n" else "", blobs, if (blobs == 1) "" else "s" });
+            return out.items;
+        },
+    };
+}
+
+/// The start of `text` on one line: escape sequences and control bytes
+/// removed, line breaks and runs of blanks folded into one space.
+pub fn preview(a: A, text: []const u8) ![]const u8 {
+    var cut = @min(text.len, 512);
+    while (cut < text.len and cut > 0 and text[cut] & 0xc0 == 0x80) cut -= 1;
+    var d: Doc = .{};
+    try d.replace(a, text[0..cut]);
+    var out: std.ArrayList(u8) = .empty;
+    var blank = true;
+    for (d.text.items) |b| {
+        const space = b == ' ' or b == '\n' or b == '\t' or b == '\r' or b < 0x20 or b == 0x7f;
+        if (space) {
+            if (!blank) try out.append(a, ' ');
+            blank = true;
+        } else {
+            try out.append(a, b);
+            blank = false;
+        }
+    }
+    return mem.trimEnd(u8, out.items, " ");
+}
+
+fn percent(a: A, part: usize, whole: usize) ![]const u8 {
+    if (whole == 0) return "0%";
+    const pct = part * 100 / whole;
+    return if (pct == 0 and part != 0) "<1%" else a.print("{d}%", .{pct});
+}
+
+fn describe(c: *Context, a: A, f: Facts) !void {
+    const b = f.budget;
+    const in = if (b.last_in) |n| try cells.tokens(a, n) else "?";
+    const cap = if (b.capacity != 0) try cells.tokens(a, b.capacity) else "?";
+    const share: []const u8, const wide: []const u8 = if (b.last_stale) .{ "ctx pre-edit", "ctx pre-edit" } else if (b.inputPercent()) |pct| .{
+        try a.print("ctx ~{d}%", .{pct}),
+        try a.print("ctx ~{d}% · {s}/{s}", .{ pct, in, cap }),
+    } else blk: {
+        const text = try a.print("ctx {s}/{s}", .{ in, cap });
+        break :blk .{ text, text };
+    };
+    const file = try a.print("file {s} ({s})", .{ try cells.bytes(a, c.file.len), try percent(a, c.file.len, b.file.limit) });
+    const soft: ?[]const u8 = if (b.soft_budget == 0) null else if (b.softPercent()) |pct|
+        try a.print("soft {d}%", .{pct})
+    else if (b.last_stale) "soft pre-edit" else "soft ?";
+    const narrow: []const []const u8 = if (soft) |s| &.{ share, file, s } else &.{ share, file };
+    c.facts = try a.dupe([]const u8, narrow);
+    const full: []const []const u8 = if (soft) |s| &.{ wide, file, s } else &.{ wide, file };
+    c.facts_wide = try a.dupe([]const u8, full);
+    c.differs = b.file.users != b.lineage_users;
+
+    // The line leads with what changes each turn; the head, the wire and
+    // the exact figures are in the full ledger behind `i`.
+    const u = b.usage;
+    var parts: std.ArrayList([]const u8) = .empty;
+    if (c.differs) try parts.append(a, try a.print("users {d}/{d} differ", .{ b.file.users, b.lineage_users }));
+    try parts.append(a, try a.print("turn {d}", .{u.turn}));
+    try parts.append(a, if (u.cost_microusd) |micro|
+        try a.print("{s}${d}.{d:0>2}", .{ if (u.cost_estimated) "~" else "", micro / 1_000_000, micro % 1_000_000 / 10_000 })
+    else
+        "cost ?");
+    try parts.append(a, try a.print("Σ in {s} cached {s} out {s}", .{ try cells.tokens(a, u.input), try cells.tokens(a, u.cached), try cells.tokens(a, u.output) }));
+    const cached = if (b.last_stale) "?" else if (b.last_cached) |n| (if (n == 0) "0*" else try cells.tokens(a, n)) else "?";
+    const out = if (b.last_out) |n| try cells.tokens(a, n) else "?";
+    try parts.append(a, try a.print("last cached {s} out {s}", .{ cached, out }));
+    if (b.context_edits != 0) try parts.append(a, try a.print("edited {d}x", .{b.context_edits}));
+    try parts.append(a, try a.print("{d} blob{s}", .{ f.blobs, if (f.blobs == 1) "" else "s" }));
+    try parts.append(a, try a.print("cwd {s}", .{try Doc.single(a, f.shell.cwd)}));
+    try parts.append(a, try a.print("env {d}", .{f.shell.env_delta.len}));
+    c.line = try mem.join(a, kit.glyph.sep, parts.items);
+}
+
+/// The file index of list position `pos`.
+fn at(c: *const Context, pos: usize) usize {
+    return if (c.ranked) c.ranked_order[pos] else pos;
+}
+
+/// The list position of the selected row.
+pub fn selected(c: *const Context) usize {
+    if (!c.ranked) return c.current;
+    return mem.findScalar(usize, c.ranked_order, c.current) orelse 0;
+}
+
+/// The selected row, if there is one.
+pub fn chosen(c: *const Context) ?*const Row {
+    return if (c.current < c.rows.len) &c.rows[c.current] else null;
+}
+
+fn pick(c: *Context, pos: usize) void {
+    if (c.rows.len == 0) return;
+    c.current = c.at(@min(pos, c.rows.len - 1));
+    c.reveal = true;
+}
+
+/// Move the list by `by` rows: PgUp/PgDn and the wheel.
+pub fn scroll(c: *Context, by: i64) void {
+    c.reveal = false;
+    const n: usize = @intCast(@abs(by));
+    c.top = if (by < 0) c.top -| n else c.top +| n;
+}
+
+pub const Action = enum { none, close, open, ledger, copy };
+
+pub fn key(c: *Context, k: v.Key) Action {
+    if (k.codepoint == v.Key.escape or k.matches('q', .{})) return .close;
+    if (k.matches('y', .{})) return .copy;
+    if (k.matches('i', .{})) return .ledger;
+    if (k.matches('r', .{})) {
+        c.ranked = !c.ranked;
+        c.reveal = true;
+        return .none;
+    }
+    const pos = c.selected();
+    switch (k.codepoint) {
+        v.Key.up => c.pick(pos -| 1),
+        v.Key.down => c.pick(pos + 1),
+        v.Key.page_up => c.pick(pos -| c.page),
+        v.Key.page_down => c.pick(pos +| c.page),
+        v.Key.home => c.pick(0),
+        v.Key.end => c.pick(c.rows.len -| 1),
+        v.Key.enter => if (c.rows.len != 0) return .open,
+        else => {},
+    }
+    return .none;
+}
+
+/// A row is heavy when it alone holds a tenth of a file of some size.
+fn heavy(r: Row, total: usize) bool {
+    return r.bytes >= 4096 and r.bytes * 10 >= total;
+}
+
+/// Column positions shared by every row: number, kind, turn and preview from
+/// the left; the bar, size and share flush right, the shares ending where
+/// the footer's `esc` does. Narrow windows drop the bar, then the preview,
+/// the share and the turn.
+const Cols = struct {
+    num: u16 = kit.item_x,
+    num_w: u16,
+    kind: u16,
+    turn: ?u16,
+    turn_w: u16,
+    preview: ?u16,
+    preview_w: u16,
+    bar: ?u16,
+    size: u16,
+    size_w: u16,
+    /// The right edge of the shares, when shown.
+    share: ?u16,
+    end: u16,
+
+    const bar_w = 8;
+    const share_w = 4; // "100%"
+    const kind_w = 6; // "answer"
+
+    fn of(a: A, width: u16, rows: []const Row) !Cols {
+        var size_w: u16 = 3;
+        var turns: usize = 0;
+        for (rows) |r| {
+            size_w = @max(size_w, theme.width(try cells.bytes(a, r.bytes)));
+            turns = @max(turns, r.turn);
+        }
+        const num_w = digits(rows.len);
+        const kind = kit.item_x + num_w + 2;
+        const turn = kind + kind_w + 2;
+        const turn_w = 1 + digits(turns);
+        const text = turn + turn_w + 2;
+        var c: Cols = .{ .num_w = num_w, .kind = kind, .turn = turn, .turn_w = turn_w, .preview = text, .preview_w = 0, .bar = null, .size = 0, .size_w = size_w, .share = width, .end = width };
+        // Richest first: bar, size, share; then size and share; then size.
+        const right_full = bar_w + 2 + size_w + 2 + share_w;
+        const right_mid = size_w + 2 + share_w;
+        if (width >= text + 16 + 2 + right_full) {
+            c.bar = width - right_full;
+            c.size = width - share_w - 2 - size_w;
+            c.preview_w = c.bar.? - 2 - text;
+        } else if (width >= text + 4 + 2 + right_mid) {
+            c.size = width - share_w - 2 - size_w;
+            c.preview_w = c.size - 2 - text;
+        } else if (width >= turn + turn_w + 2 + right_mid) {
+            c.preview = null;
+            c.size = width - share_w - 2 - size_w;
+        } else if (width >= turn + turn_w + 2 + size_w) {
+            c.preview = null;
+            c.share = null;
+            c.size = width - size_w;
+        } else {
+            c.preview = null;
+            c.share = null;
+            c.turn = null;
+            c.size = width -| size_w;
+        }
+        return c;
+    }
+
+    fn digits(n: usize) u16 {
+        var d: u16 = 1;
+        var x = n;
+        while (x >= 10) : (x /= 10) d += 1;
+        return d;
+    }
+};
+
+/// One row: number, kind, turn, preview, bar, size, share.
+fn paintRow(c: *const Context, pal: *const theme.Palette, a: A, w: v.Window, y: u16, cols: Cols, r: Row, number: usize, bg: v.Color, active: bool) !void {
+    const total = c.file.len;
+    const big = heavy(r, total);
+    const num = try a.print("{d}", .{number + 1});
+    _ = pal.write(w, y, cols.num + cols.num_w -| theme.width(num), num, .{ .fg = pal.muted, .bg = bg });
+    _ = pal.write(w, y, cols.kind, @tagName(r.kind), .{ .fg = if (big) pal.warning else pal.text, .bg = bg, .bold = big });
+    if (cols.turn) |x| if (r.turn != 0) {
+        _ = pal.write(w, y, x, try a.print("t{d}", .{r.turn}), .{ .fg = pal.muted, .bg = bg });
+    };
+    if (cols.preview) |x| if (cols.preview_w != 0) {
+        _ = pal.write(theme.strip(w, 0, x + cols.preview_w), y, x, r.preview, .{ .fg = if (active) pal.text else pal.subtle, .bg = bg });
+    };
+    if (cols.bar) |x| _ = kit.progress(pal, w, y, x, r.bytes, total, Cols.bar_w, bg);
+    const size = try cells.bytes(a, r.bytes);
+    _ = pal.write(w, y, cols.size + cols.size_w -| theme.width(size), size, .{ .fg = if (big) pal.warning else pal.text, .bg = bg, .bold = big });
+    if (cols.share) |end| {
+        const share = try percent(a, r.bytes, total);
+        _ = pal.write(w, y, end -| theme.width(share), share, .{ .fg = pal.muted, .bg = bg });
+    }
+}
+
+/// The window row of list position `pos`, when it is in view.
+fn place(c: *const Context, pos: usize, top: u16) ?u16 {
+    if (pos < c.top or pos - c.top >= c.page) return null;
+    return top + @as(u16, @intCast(pos - c.top));
+}
+
+/// Paint the list. `feedback`, when set, takes the footer.
+pub fn render(c: *Context, a: A, win: v.Window, pal: *const theme.Palette, feedback: []const u8) !void {
+    pal.canvas(win);
+    win.hideCursor();
+    if (win.width == 0 or win.height == 0) return;
+    if (win.height > 1) kit.header(pal, win, 0, "Context", if (win.width >= 100) c.facts_wide else c.facts);
+    if (win.height >= 4) kit.rule(pal, win, 1, pal.border, &.{});
+    const footer = if (win.height >= 3) win.height - 1 else win.height;
+    const top: u16 = @min(@as(u16, if (win.height >= 4) 2 else 1), footer);
+    // The ledger line needs a list row left above it.
+    const ledger = win.height >= 6;
+    const bottom = if (ledger) footer - 1 else footer;
+    c.page = @max(1, bottom -| top);
+    const pos = c.selected();
+    if (c.reveal) {
+        if (pos >= c.top + c.page) c.top = pos + 1 - c.page;
+        c.top = @min(c.top, pos);
+    }
+    c.top = @min(c.top, c.rows.len -| c.page);
+    const cols = try Cols.of(a, win.width, c.rows);
+    if (c.rows.len == 0 and top < bottom) _ = kit.dim(pal, win, top, kit.item_x, "empty");
+    for (c.top..c.rows.len) |p| {
+        const y = c.place(p, top) orelse break;
+        if (y >= bottom) break;
+        const active = p == pos;
+        const bg = kit.listRow(pal, win, y, active, .default);
+        try c.paintRow(pal, a, win, y, cols, c.rows[c.at(p)], p, bg, active);
+    }
+    if (ledger) {
+        var x: u16 = 1;
+        if (c.differs) {
+            const mk = kit.mark(pal, .unknown);
+            x = pal.write(win, footer - 1, x, mk.glyph, .{ .fg = mk.color }) + 1;
+        }
+        _ = kit.dim(pal, win, footer - 1, x, c.line);
+    }
+    if (footer == win.height) return;
+    if (feedback.len != 0) {
+        _ = pal.write(win, footer, 1, try Doc.single(a, feedback), .{ .fg = pal.subtle });
+        return;
+    }
+    const end = kit.hints(pal, win, footer, 1, &.{ "enter open", if (c.ranked) "r file order" else "r by size", "i ledger", "y copy" }, .default);
+    _ = kit.hintsRight(pal, win, footer, &.{"esc"}, end + 2, .default);
+}
+
+/// The row view's header facts: kind, turn, row and size.
+pub fn rowFacts(c: *const Context, a: A) ![]const u8 {
+    const r = c.chosen() orelse return "";
+    const turn = if (r.turn != 0) try a.print("t{d} · ", .{r.turn}) else "";
+    return a.print("{s} · {s}#{d} · {s} ({s})", .{ @tagName(r.kind), turn, r.index + 1, try cells.bytes(a, r.bytes), try percent(a, r.bytes, c.file.len) });
+}
+
+test "context rows: kind words, turns, sizes with the newline, and previews on one clean line" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const file =
+        \\{"kind":"note","text":"keep\ttabs   out"}
+        \\{"kind":"user","text":"\u001b]2;title\u0007fix\r\n\n the bug"}
+        \\{"kind":"assistant","text":"Looking.","tool_calls":[{"call_id":"c1","name":"bash","args":{"command":"zig build","timeout_s":60}}]}
+        \\{"kind":"tool_output","call_id":"c1","output":"\u001b[31mred\u001b[0m line\nnext"}
+        \\{"kind":"background_result","id":"bg-1-1-1"}
+        \\{"kind":"user","text":"again"}
+        \\{"kind":"assistant","tool_calls":[{"call_id":"c2","name":"bash","args":{"command":"ls","timeout_s":60}}]}
+        \\{"kind":"tool_output","call_id":"c2","output":""}
+    ;
+    const rows = try parse(a, file);
+    try t.expectEqual(8, rows.len);
+    const kinds = [_]Kind{ .note, .user, .answer, .bash, .bg, .user, .answer, .bash };
+    const turns = [_]usize{ 0, 1, 1, 1, 1, 2, 2, 2 };
+    var it = mem.splitScalar(u8, file, '\n');
+    for (rows, kinds, turns, 0..) |r, kind, turn, i| {
+        try t.expectEqual(kind, r.kind);
+        try t.expectEqual(turn, r.turn);
+        try t.expectEqual(i, r.index);
+        const line = it.next().?;
+        try t.expectEqual(line.len + @intFromBool(i != 7), r.bytes);
+        try t.expect(mem.findAny(u8, r.preview, "\x1b\x07\t\r\n") == null);
+    }
+    try t.expectEqualStrings("keep tabs out", rows[0].preview);
+    try t.expectEqualStrings("fix the bug", rows[1].preview);
+    try t.expectEqualStrings("Looking. $ zig build", rows[2].preview);
+    try t.expectEqualStrings("Looking.\n$ zig build", rows[2].full);
+    try t.expectEqualStrings("red line next", rows[3].preview);
+    try t.expectEqualStrings("background result bg-1-1-1", rows[4].preview);
+    try t.expectEqualStrings("$ ls", rows[6].preview);
+    try t.expectEqualStrings("", rows[7].preview);
+    // A long preview stops at a character boundary.
+    const long = try a.alloc(u8, 3 * 300);
+    for (0..300) |i| @memcpy(long[i * 3 ..][0..3], "界");
+    const cut = try preview(a, long);
+    try t.expect(std.unicode.utf8ValidateSlice(cut) and cut.len <= 512 and cut.len % 3 == 0);
+}
+
+test "context keys: ranked by default, r keeps the selected row, selection clamps at both ends" {
+    const t = std.testing;
+    const file =
+        \\{"kind":"user","text":"a"}
+        \\{"kind":"assistant","text":"a much longer answer than the rest"}
+        \\{"kind":"note","text":"b"}
+    ;
+    var c = try Context.init(t.allocator, file, .{});
+    defer c.deinit();
+    try t.expectEqualSlices(usize, &.{ 1, 0, 2 }, c.ranked_order);
+    try t.expectEqual(1, c.current);
+    try t.expectEqual(Action.none, c.key(.{ .codepoint = v.Key.down }));
+    try t.expectEqual(0, c.current);
+    try t.expectEqual(1, c.selected());
+    try t.expectEqual(Action.none, c.key(.{ .codepoint = 'r' }));
+    try t.expect(!c.ranked);
+    try t.expectEqual(0, c.current);
+    try t.expectEqual(0, c.selected());
+    _ = c.key(.{ .codepoint = v.Key.up });
+    try t.expectEqual(0, c.current);
+    _ = c.key(.{ .codepoint = v.Key.end });
+    _ = c.key(.{ .codepoint = v.Key.down });
+    try t.expectEqual(2, c.current);
+    _ = c.key(.{ .codepoint = 'r' });
+    try t.expectEqual(2, c.selected());
+    try t.expectEqual(Action.open, c.key(.{ .codepoint = v.Key.enter }));
+    try t.expectEqual(Action.ledger, c.key(.{ .codepoint = 'i' }));
+    try t.expectEqual(Action.copy, c.key(.{ .codepoint = 'y' }));
+    try t.expectEqual(Action.close, c.key(.{ .codepoint = 'q' }));
+    // An empty file opens nothing.
+    var empty = try Context.init(t.allocator, "", .{});
+    defer empty.deinit();
+    try t.expectEqual(Action.none, empty.key(.{ .codepoint = v.Key.enter }));
+    _ = empty.key(.{ .codepoint = v.Key.down });
+    try t.expectEqual(null, empty.chosen());
+}
