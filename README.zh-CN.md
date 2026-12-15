@@ -50,6 +50,8 @@ hanu -p '列出这些测试' --json-events      # JSONL 事件流，不发 OSC
 hanu skills                             # 列出本地 Skills，无需模型调用
 ```
 
+`--json-events` 每轮输出一条 `result` 记录，控制命令不输出此记录。字段包括 `schema`（整数 `1`）、`status`（本轮最终状态）、`input_tokens` 和 `output_tokens`（本轮计量的 token 总数）、`duration_ms`（耗时，毫秒）和 `session_id`（会话 ID）。新增字段沿用版本 `1`，不兼容的变更提高版本号。其他事件不带版本号。
+
 `probe` 每种选定传输只尝试一次；有凭据但探测失败时退出 1，不会报 SKIP。`hanu --help` 列出全部参数（`--effort` 为 `--reasoning-effort` 别名）。配置优先级为 **CLI > `HANU_*` > `.hanu/config.json` > 用户配置 > 默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取 `$HOME/.config/hanu/config.json`（需要绝对 `HOME`）；本地模型能力目录可放在 `~/.config/hanu/models.json` 与 `.hanu/models.json`。
 
 TUI 内置四套主题：`main`（默认）、`moon`、`dawn`（Rosé Pine）与浅色的 `mist`。可用 `hanu --theme dawn`、环境变量 `HANU_THEME` 或配置项 `"theme": "dawn"` 选择，也支持将自定义 JSON 色板放在 `~/.config/hanu/themes/<name>.json` 并用 `/theme <name>` 热重载。

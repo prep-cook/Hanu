@@ -50,6 +50,8 @@ hanu -p 'List those tests' --json-events # JSONL event stream without OSC sequen
 hanu skills                             # List local Skills without making a model request
 ```
 
+`--json-events` emits one `result` record per turn; control commands emit none. Its fields are `schema` (integer `1`), `status` (final turn status), `input_tokens` and `output_tokens` (metered totals across the turn), `duration_ms` (elapsed milliseconds), and `session_id`. Additive changes keep schema `1`; breaking changes increment it. Other events remain unversioned.
+
 `probe` makes a single attempt per selected transport; if credentials are present and any probe fails, it exits `1` (never `SKIP`). Run `hanu --help` for the full flag list (`--effort` is an alias for `--reasoning-effort`). Precedence is **CLI > `HANU_*` environment > `.hanu/config.json` > user config > built-in defaults**. User config is read from `$XDG_CONFIG_HOME/hanu/config.json` (when absolute), otherwise `$HOME/.config/hanu/config.json` (requires an absolute `HOME`). Optional static model metadata lives in `~/.config/hanu/models.json` and `.hanu/models.json`.
 
 The TUI ships with four built-in themes: `main` (default), `moon`, `dawn` (Rosé Pine), and light `mist`. Select one via `hanu --theme dawn`, `HANU_THEME`, or `"theme": "dawn"`. Custom JSON palettes can be placed at `~/.config/hanu/themes/<name>.json` and reloaded live with `/theme <name>`.

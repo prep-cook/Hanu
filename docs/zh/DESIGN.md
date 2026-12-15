@@ -355,6 +355,12 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 
 `src/term_proto/root.zig` 是不打开终端的纯编码器。TUI 输出 OSC 并能响应 `OSC 7501 ; ?`；headless 纯文本仅在 stdout 为 TTY 且可打开 `/dev/tty` 时向终端送 OSC。**`-p --json-events` 只输出 JSONL，不发送 OSC**；其 stdin 是 Steering/控制输入，不是状态查询应答器。
 
+`--json-events` 每轮输出一条 `result` 记录，随后才处理本轮结束后排队的控制命令。控制命令不输出 `result`。本轮中断时，`status` 为 `cancelled`，否则取最后报告的终态。未报告终态时，失败为 `error`，成功为 `idle`。`input_tokens` 和 `output_tokens` 只汇总本轮已完成响应的计量值。`duration_ms` 是单调时钟测得的耗时（毫秒），`session_id` 与首行的会话 ID 一致。新增字段沿用 `schema: 1`，不兼容的变更提高版本号。其他事件不带版本号。
+
+```jsonl
+{"result":{"schema":1,"status":"done","input_tokens":3,"output_tokens":2,"duration_ms":15,"session_id":"turn-session"}}
+```
+
 | 特性 | 可观察行为 |
 |---|---|
 | OSC 7501 | 发送五种 `ProgramStatus` 的状态、可选 kind/msg；退出时另发 `term_proto.clear`。`hc get`、`hc wait`、`hc send --wait` / `--if` 可据此同步 |
