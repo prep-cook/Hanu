@@ -15,6 +15,8 @@ const Region = @import("region.zig");
 const slash = @import("slash.zig");
 const Todo = @import("todo.zig");
 const Sessions = @import("sessions.zig");
+const kit = @import("ui.zig");
+const cells = @import("cells.zig");
 /// The command line /resume continues with; src/app/cli.zig tests it against the parser.
 pub const relaunch = @import("relaunch.zig");
 const Io = std.Io;
@@ -1148,9 +1150,9 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     // A taller primary screen holds the frame up to 200 ms for the caret.
     const moved = size.rows != s.region.rows or size.cols != s.region.cols;
     // Ask for the caret on the primary screen, not the alternate one.
-    if (moved and s.overlay == null and s.terminal.state.alt_screen) try s.leaveOverlay(s.tty.writer(), size.rows, size.cols);
+    if (moved and !s.fullWindow() and s.terminal.state.alt_screen) try s.leaveOverlay(s.tty.writer(), size.rows, size.cols);
     var caret: ?[2]u16 = null;
-    if (s.overlay == null and s.region.change(size.rows, size.cols) == .taller) {
+    if (!s.fullWindow() and s.region.change(size.rows, size.cols) == .taller) {
         caret = try s.awaitCaret(200);
         // The wait may have taken the wake of another resize. A caret from
         // before it says nothing about the new size, which then reprints.
@@ -1229,17 +1231,41 @@ fn awaitCaret(s: *App, ms: i64) !?[2]u16 {
     return s.caret;
 }
 
-/// One frame. Overlays use the alternate screen; the main view is the
-/// inline region on the primary screen. Caller holds view.mutex.
+/// The /resume list, drawn as a bottom panel on the primary screen; its
+/// preview takes the alternate screen like the other overlays.
+fn panel(s: *App) ?*Overlay {
+    const list = s.sessionList() orelse return null;
+    return if (list.mode == .preview) null else &s.overlay.?;
+}
+
+/// An overlay that holds the alternate screen.
+fn fullWindow(s: *App) bool {
+    return s.overlay != null and s.panel() == null;
+}
+
+/// Rows the panel leaves to the transcript above it: the session header and
+/// its gap as committed at `cols`, or none when the rest would be too short
+/// for the picker's full layout.
+fn panelKeep(rows: u16, cols: u16) u16 {
+    const keep = cells.headerRows(cols -| 1) + 1;
+    return if (rows >= keep + panel_min) keep else 0;
+}
+
+const panel_min = 12;
+
+/// One frame. Overlays use the alternate screen; the main view and the
+/// /resume panel are the inline region on the primary screen. Caller holds
+/// view.mutex.
 fn paint(s: *App, a: A, w: *Io.Writer, rows: u16, cols: u16, caret: ?[2]u16) !void {
     const vx = s.terminal;
-    if (s.overlay != null and !vx.state.alt_screen) {
+    if (s.fullWindow() and !vx.state.alt_screen) {
         s.saved = vx.state.cursor;
         try vx.enterAltScreen(w);
         try vx.setMouseMode(w, true);
         try vx.resize(s.a, w, winsize(rows, cols));
-    } else if (s.overlay == null and vx.state.alt_screen) try s.leaveOverlay(w, rows, cols);
-    if (s.overlay) |*o| {
+    } else if (!s.fullWindow() and vx.state.alt_screen) try s.leaveOverlay(w, rows, cols);
+    if (s.fullWindow()) {
+        const o = &s.overlay.?;
         if (vx.screen.width != cols or vx.screen.height != rows) {
             // Resize replaces both screens, not the terminal's actual OSC 22 shape.
             const sent = vx.screen_last.mouse_shape;
@@ -1273,24 +1299,37 @@ fn paint(s: *App, a: A, w: *Io.Writer, rows: u16, cols: u16, caret: ?[2]u16) !vo
     }
     try s.commit(a, out);
     // The live area is laid out against the whole screen, then placed on the
-    // region's last rows, over the pad; only the popup covers tail rows.
+    // region's last rows, over the pad; only the popup and the /resume panel
+    // cover tail rows. The panel leaves the oldest rows on screen above it,
+    // the session header in a short session.
     const live = try sheet(a, r.cols, r.rows);
-    try s.view.render(a, live, &s.editor);
-    const live_h = r.rows - s.view.live_top;
-    try r.settle(vx, out, live_h, s.view.popup_rows);
+    var top: u16 = undefined;
+    var cover: usize = undefined;
+    if (s.panel()) |o| {
+        const keep = panelKeep(r.rows, r.cols);
+        top = keep;
+        cover = r.tail.items.len -| keep;
+        try o.render(a, live.child(.{ .y_off = top }), s.view.palette());
+    } else {
+        try s.view.render(a, live, &s.editor);
+        top = s.view.live_top;
+        cover = s.view.popup_rows;
+    }
+    const live_h = r.rows - top;
+    try r.settle(vx, out, live_h, @intCast(@min(cover, live_h)));
     const win = vx.window();
     win.clear();
     const h = r.height();
     const at = h -| live_h;
     r.paintTail(win, at);
-    for (s.view.live_top..r.rows) |y| {
-        const to = at + (y - s.view.live_top);
+    for (top..r.rows) |y| {
+        const to = at + (y - top);
         if (to >= h) break;
         for (0..r.cols) |x| win.writeCell(@intCast(x), @intCast(to), live.readCell(@intCast(x), @intCast(y)).?);
     }
     const cursor = live.screen.cursor;
-    if (live.screen.cursor_vis and cursor.row >= s.view.live_top and at + cursor.row - s.view.live_top < h) {
-        win.showCursor(cursor.col, at + cursor.row - s.view.live_top);
+    if (live.screen.cursor_vis and cursor.row >= top and at + cursor.row - top < h) {
+        win.showCursor(cursor.col, at + cursor.row - top);
     } else win.hideCursor();
     try vx.render(out);
     if (reprint) {
@@ -1470,6 +1509,8 @@ pub const Preferences = struct {
     theme: []const u8,
     config_dir: ?[]const u8,
     home: []const u8,
+    /// `hanu --resume` without an id: open /resume under the header.
+    pick: bool = false,
 };
 
 /// What /resume continues with once this session has ended.
@@ -1578,6 +1619,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     try app.region.start(&vx, tty.writer(), size.rows, size.cols, if (caret) |c| c[0] else null);
     started = true;
     defer next.* = .{ .id = app.next, .dir = app.next_dir, .project = app.next_project };
+    if (prefs.pick) try app.openSessions();
     try app.loop(initial);
 }
 
@@ -3974,4 +4016,95 @@ test "/resume: a transcript that fits the full width gets no scrollbar gutter" {
     var row: std.ArrayList(u8) = .empty;
     for (0..win.width) |x| try row.appendSlice(a, win.readCell(@intCast(x), 0).?.char.grapheme);
     try t.expect(std.mem.find(u8, row.items, word) != null);
+}
+
+/// Paint a frame of the main view under a session header, then one with
+/// /resume open over two sessions.
+fn panelFrame(a: A, vx: *v.Vaxis, out: *Io.Writer.Allocating, app: *App, rows: u16, cols: u16) !void {
+    try app.region.start(vx, &out.writer, rows, cols, 0);
+    try app.view.update(.{ .cwd = "/repo" });
+    _ = try app.view.block(.header, "", false);
+    try app.paint(a, &out.writer, rows, cols, null);
+    const list = [_]Sessions.Session{ .{ .id = "me", .first = "this one", .last_ms = 2 }, .{ .id = "other", .first = "older work", .last_ms = 1 } };
+    app.overlay = Overlay.sessionsView(app.a, try Sessions.init(app.a, &list, .{ .current = "me", .now_ms = 2 }), &app.view);
+    try app.paint(a, &out.writer, rows, cols, null);
+}
+
+test "/resume is a bottom panel on the primary screen: the header stays above its ▔ rule, closing gives the rows back" {
+    const t = std.testing;
+    for ([_]u16{ 120, 80, 40 }) |cols| for ([_]u16{ 24, 40 }) |rows| {
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var env = std.process.Environ.Map.init(a);
+        var out = Io.Writer.Allocating.init(a);
+        var vx = try v.init(t.io, t.allocator, &env, .{});
+        defer vx.deinit(t.allocator, &out.writer);
+        var engine: rt = undefined;
+        var app = testApp(&engine);
+        defer app.view.deinit();
+        defer app.region.deinit();
+        defer app.closeOverlay();
+        app.terminal = &vx;
+        try panelFrame(a, &vx, &out, &app, rows, cols);
+        const w = vx.window();
+        try t.expect(!vx.state.alt_screen and !vx.state.mouse);
+        try t.expectEqual(rows, w.height);
+        // The header and its gap, then the panel to the bottom row. The
+        // committed header is one line at 40 columns: rows are cols - 1 wide.
+        const wide = cols > 40;
+        const top: u16 = if (wide) 4 else 2;
+        if (wide) {
+            try t.expect(std.mem.endsWith(u8, try screenRow(a, w, 0), "   Hanu"));
+            try t.expect(std.mem.endsWith(u8, try screenRow(a, w, 2), "/repo"));
+        } else try t.expectEqualStrings(kit.glyph.assistant ++ " Hanu  m · low · /repo", try screenRow(a, w, 0));
+        try t.expectEqualStrings("", try screenRow(a, w, top - 1));
+        for (0..cols) |x| try t.expectEqualStrings(kit.glyph.edge, w.readCell(@intCast(x), top).?.char.grapheme);
+        try t.expectEqualStrings("  Resume session", try screenRow(a, w, top + 1));
+        try t.expectEqualStrings("  ⌕ type to search", try screenRow(a, w, top + 3));
+        try t.expect(std.mem.endsWith(u8, try screenRow(a, w, rows - 1), "esc to close"));
+        // As many entries as fit: both here.
+        var found: usize = 0;
+        for (0..rows) |y| {
+            const row = try screenRow(a, w, @intCast(y));
+            if (std.mem.endsWith(u8, row, "this one") or std.mem.endsWith(u8, row, "older work")) found += 1;
+        }
+        try t.expectEqual(2, found);
+        try t.expect(w.screen.cursor_vis and w.screen.cursor.row == top + 3);
+        // Esc: the composer and footer come back under the same header.
+        const first = try screenRow(a, w, 0);
+        app.closeOverlay();
+        try app.paint(a, &out.writer, rows, cols, null);
+        try t.expectEqualStrings(first, try screenRow(a, w, 0));
+        try t.expect(std.mem.startsWith(u8, try screenRow(a, w, rows - 1), kit.glyph.assistant ++ " Hanu"));
+    };
+}
+
+test "/resume on a short screen takes the whole screen; the preview still takes the alternate screen" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var out = Io.Writer.Allocating.init(a);
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, &out.writer);
+    var engine: rt = undefined;
+    var app = testApp(&engine);
+    defer app.view.deinit();
+    defer app.region.deinit();
+    defer app.stop();
+    defer app.closeOverlay();
+    app.terminal = &vx;
+    try panelFrame(a, &vx, &out, &app, 14, 80);
+    const w = vx.window();
+    try t.expect(!vx.state.alt_screen);
+    try t.expectEqualStrings(kit.glyph.edge, w.readCell(0, 0).?.char.grapheme);
+    try t.expectEqualStrings("  Resume session", try screenRow(a, w, 1));
+    _ = try app.overlay.?.sessions.?.key(.{ .codepoint = v.Key.space }, false);
+    try app.paint(a, &out.writer, 14, 80, null);
+    try t.expect(vx.state.alt_screen and vx.state.mouse);
+    _ = try app.overlay.?.sessions.?.key(.{ .codepoint = v.Key.escape }, false);
+    try app.paint(a, &out.writer, 14, 80, null);
+    try t.expect(!vx.state.alt_screen and !vx.state.mouse);
 }

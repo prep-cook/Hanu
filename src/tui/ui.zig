@@ -33,6 +33,8 @@ pub const glyph = struct {
     pub const ellipsis = "…";
     pub const sep = " · ";
     pub const rule = "─";
+    /// The top edge of a bottom panel on the primary screen, as /resume.
+    pub const edge = "▔";
     pub const scrollbar = "▕";
     /// The search line of a picker.
     pub const search = "⌕";
@@ -78,6 +80,11 @@ pub fn separator(pal: *const Palette, w: v.Window, y: u16, x: u16, bg: v.Color) 
 pub fn rule(pal: *const Palette, w: v.Window, y: u16, color: v.Color, hint: []const []const u8) void {
     pal.fill(w, y, 0, w.width, glyph.rule, .{ .fg = color });
     if (hintsRight(pal, w, y, hint, 4, .default)) |x| _ = pal.write(w, y, x - 1, " ", .{});
+}
+
+/// The top edge of a bottom panel on the primary screen: `▔` across the width.
+pub fn panelEdge(pal: *const Palette, w: v.Window, y: u16, color: v.Color) void {
+    pal.fill(w, y, 0, w.width, glyph.edge, .{ .fg = color });
 }
 
 /// A rule with `label` centred on it.
@@ -296,7 +303,7 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         glyph.prompt, glyph.assistant, glyph.call,    glyph.queued,    glyph.elbow,
         glyph.task,   glyph.warn,      glyph.thought, glyph.ok,        glyph.gutter,
         glyph.newest, glyph.more,      glyph.rule,    glyph.scrollbar, glyph.select,
-        glyph.bar,
+        glyph.bar,    glyph.edge,
     } ++ glyph.spinner;
     const pieces = [_][]const u8{ "\"" ++ glyph.ellipsis ++ "\"", "\"·\"", "\"" ++ glyph.sep ++ "\"", "\" ·\"", "\"· \"", ".rule(", ".fill(" };
     const files = .{

@@ -395,7 +395,12 @@ pub fn rows(b: *const Block, c: Ctx) !usize {
 
 /// Rows of a header cell, without its gap: the chick, or one line when narrow.
 pub fn rowsOf(b: *const Block) usize {
-    return if (b.width >= chick_min) theme.chick_rows else 1;
+    return headerRows(b.width);
+}
+
+/// Rows of a header cell laid out `width` columns wide, without its gap.
+pub fn headerRows(width: u16) u16 {
+    return if (width >= chick_min) theme.chick_rows else 1;
 }
 
 const chick_min = 40;

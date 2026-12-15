@@ -175,6 +175,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
             .theme = cfg.settings.theme,
             .config_dir = cfg.config_dir,
             .home = cfg.home,
+            .pick = parsed.pick,
         }, out, args) catch |err| {
             if (err == error.BaseEnvironmentMismatch) return environmentMismatch(arena, id, json, out);
             // Theme loading precedes session initialization. Only rmdir

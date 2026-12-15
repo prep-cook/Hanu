@@ -727,7 +727,7 @@ pub fn render(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, feed
     win.hideCursor();
     if (win.width == 0 or win.height == 0) return;
     if (s.mode == .preview) if (s.chosen()) |e| return s.paintPreview(a, win, pal, e);
-    kit.rule(pal, win, 0, pal.border, &.{});
+    kit.panelEdge(pal, win, 0, pal.border);
     if (win.height < 2) return;
     const room = theme.strip(win, 0, win.width -| 1);
     _ = pal.write(room, 1, kit.item_x, "Resume session", .{ .fg = pal.accent, .bold = true });
@@ -1053,7 +1053,7 @@ test "resume picker: two-line entries, the title, the search and scope lines and
     defer s.deinit();
     const w = try testWindow(a, 120, 30);
     try s.render(a, w, pal, "");
-    try testing.expectEqualStrings(kit.glyph.rule, w.readCell(0, 0).?.char.grapheme);
+    try testing.expectEqualStrings(kit.glyph.edge, w.readCell(0, 0).?.char.grapheme);
     try testing.expectEqualStrings("  Resume session", try rowText(a, w, 1));
     try testing.expectEqualStrings("  " ++ kit.glyph.search ++ " type to search", try rowText(a, w, 3));
     // The scope: this directory's name, from the current session's launch directory.

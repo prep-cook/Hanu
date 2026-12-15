@@ -241,6 +241,8 @@ pub const Args = struct {
     /// The project /resume checked before it started this process; only its
     /// relaunch passes `--resume-project`.
     resume_project: ?Text = null,
+    /// `--resume` without a session id: open the /resume picker at start.
+    pick: bool = false,
 };
 
 /// Added by the /resume relaunch alone, so neither listed nor suggested.
@@ -578,7 +580,12 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
             },
             else => {},
         }
-        if (canonical == .resume_id and (i >= argv.len or optionWord(argv[i]))) return error.ResumeNeedsId;
+        if (canonical == .resume_id and (i >= argv.len or optionWord(argv[i]))) {
+            // In a terminal, as `claude --resume`: pick the session at start.
+            if (!tty) return error.ResumeNeedsId;
+            args.pick = true;
+            continue;
+        }
         if (i >= argv.len or (opt != .literal and opt != .once and optionWord(argv[i]))) return error.MissingOptionValue;
         const v = argv[i];
         i += 1;
@@ -641,6 +648,7 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
         diag.other = spelled.get(pair[1]);
         return error.ConflictingOptions;
     };
+    if (args.pick and (args.prompt != null or args.json)) return error.ResumeNeedsId;
     // Only the relaunch passes it, always with --resume: anywhere else it is unknown.
     if (args.resume_project != null and args.session == null) {
         diag.arg = resume_project;
@@ -1084,7 +1092,7 @@ const chat_options =
     \\  --handoff DIR          export stopped turns here (default: session's handoff/)
     \\  --no-handoff           disable automatic headless exports
     \\  --handoff-note | --no-handoff-note  request a note at a soft limit (default off)
-    \\  --resume SESSION       resume a session ('hanu session list' shows them)
+    \\  --resume [SESSION]     resume a session; without one, pick it from a list
     \\  -c, --continue         resume the newest session of this directory
     \\  -n, --name NAME        name a new session (shown by 'hanu session list')
     \\  --session-id ID        choose a new session's id (letters, digits, - and _)
@@ -1342,6 +1350,22 @@ test "only the /resume relaunch names the project it checked" {
     try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "--resume", "sid", "--resume-project" }, true));
     try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "--resume-project", "a", "--resume-project", "b" }, true));
     try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "session", "list", "--resume-project", "a" }, false));
+}
+
+test "--resume without an id opens the picker in a terminal; elsewhere it still needs one" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const picked = try testParse(a, &.{ "hanu", "--resume" }, true);
+    try t.expect(picked.pick and picked.session == null and picked.action == .run);
+    try t.expect((try testParse(a, &.{ "hanu", "--resume", "--model", "m" }, true)).pick);
+    try t.expect((try testParse(a, &.{ "hanu", "advisor", "--resume" }, true)).pick);
+    try t.expect(!(try testParse(a, &.{ "hanu", "--resume", "sid" }, true)).pick);
+    try t.expectError(error.ResumeNeedsId, testParse(a, &.{ "hanu", "--resume" }, false));
+    try t.expectError(error.ResumeNeedsId, testParse(a, &.{ "hanu", "--resume", "-p", "x" }, true));
+    try t.expectError(error.ResumeNeedsId, testParse(a, &.{ "hanu", "--resume", "--json-events" }, true));
+    try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "--resume", "-c" }, true));
 }
 
 test "--resume-project without --resume is a usage error" {
