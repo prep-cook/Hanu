@@ -108,7 +108,7 @@ def controls():
         if users(b)[-1]=='CRASH':return [complete('live',tool('unjoined','echo $$ > crash-pgid; exec sleep 60'))],False
         return ok(b,i,c)
     with Lab('controls',reply) as lab:
-        sid=lab.cli('-p','BASE','--json-events')[0]['session'];sd=locate(sid);before=json.loads((sd/'meta.json').read_text());hist=lab.cli('log',sid)
+        sid=lab.cli('-p','BASE','--json-events')[0]['session'];sd=locate(sid);before=json.loads((sd/'meta.json').read_text());hist=lab.cli('session', 'log',sid)
         def cli(*args):return subprocess.run([exe,*args],cwd=project,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=8)
         for json_mode in (False,True):
             res=cli('--resume',sid,'-p','/rewind 999',*(['--json-events'] if json_mode else []));assert res.returncode!=0 and 'NotCommittedBoundary' in res.stderr
@@ -128,7 +128,7 @@ def controls():
             # Close the help overlay before Terminal.exit sends the editor's double Ctrl+C.
             at=len(t.raw);os.write(t.fd,b'q');t.until(at,[b'Hanu'])
         def fingerprint():return {str(p.relative_to(sd)):hashlib.sha256(p.read_bytes()).hexdigest() for p in sd.rglob('*') if p.is_file()}
-        old=fingerprint();(project/'.hanu/config.json').write_text('{broken');os.environ['HANU_RETRY_MAX']='not-a-number';os.environ['HANU_MODEL']='';os.environ.pop('HANU_API_KEY');assert lab.cli('log',sid)==hist and fingerprint()==old and len(lab.wires)==2
+        old=fingerprint();(project/'.hanu/config.json').write_text('{broken');os.environ['HANU_RETRY_MAX']='not-a-number';os.environ['HANU_MODEL']='';os.environ.pop('HANU_API_KEY');assert lab.cli('session', 'log',sid)==hist and fingerprint()==old and len(lab.wires)==2
         print('headless rejects in plain/JSON; live TUI survives non-boundary and unknown intent; log under malformed config and no key leaves session byte-identical')
 
 
@@ -150,7 +150,7 @@ def projection():
     with Lab('projection',reply) as lab:
         log=lab.cli('-p','FIT','--json-events',timeout=45);sd=locate(log[0]['session']);meta=json.loads((sd/'meta.json').read_text());rejected=(sd/'working/context.jsonl.rejected').read_bytes()
         assert len(json.loads(rejected)['text'])==8*1024*1024-80 and meta['intents']==[] and meta['context_edits']==0 and len(lab.wires)==2
-        assert any(e.get('diagnostic')=='ContextTooLarge' for e in log) and 'context edit rejected: ContextTooLarge' in outputs(lab.wires[1][1])[0]['output'];assert len(lab.cli('log',sd.name))==5
+        assert any(e.get('diagnostic')=='ContextTooLarge' for e in log) and 'context edit rejected: ContextTooLarge' in outputs(lab.wires[1][1])[0]['output'];assert len(lab.cli('session', 'log',sd.name))==5
         print(f'real Bash joined once; {len(rejected)}-byte valid edit rejected; baseline + closed result committed, next wire carried diagnostic')
 
 

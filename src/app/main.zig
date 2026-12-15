@@ -7,6 +7,8 @@ const provider = @import("hanu_provider");
 const headless = @import("headless");
 const runtime = @import("hanu_runtime");
 const cli = @import("cli.zig");
+const objects = @import("objects.zig");
+const output = @import("output.zig");
 
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
@@ -22,6 +24,15 @@ pub fn main(init: std.process.Init) !u8 {
         .exit => |code| return code,
         .run => |p| p,
     };
+    if (parsed.cwd) |path| {
+        // Everything below (config, prompt, sessions, bash) starts from this directory.
+        const dir = std.Io.Dir.cwd().openDir(init.io, path, .{}) catch |err| {
+            std.log.err("cannot enter directory '{f}': {t}", .{ output.safe(path), err });
+            return 1;
+        };
+        defer dir.close(init.io);
+        try std.process.setCurrentDir(init.io, dir);
+    }
     const command = parsed.action;
     if (command == .task) {
         const watch = runtime.taskCli(arena, init.io, init.environ_map, parsed.flags, out) catch |err| {
@@ -31,33 +42,38 @@ pub fn main(init: std.process.Init) !u8 {
         if (watch) std.Io.File.stderr().writeStreamingAll(init.io, "staged, not started\n") catch {};
         return 0;
     }
-    const session = parsed.session;
+    if (command == .object) {
+        const code = objects.run(.{
+            .gpa = init.gpa,
+            .arena = arena,
+            .io = init.io,
+            .env = init.environ_map,
+            .out = out,
+            .err = &stderr.interface,
+            .width = if (try std.Io.File.stdout().isTty(init.io)) columns(init.io, std.Io.File.stdout()) else null,
+        }, parsed) catch |err| {
+            out.flush() catch {};
+            stderr.interface.flush() catch {};
+            std.log.err("{t}", .{err});
+            return 1;
+        };
+        try out.flush();
+        try stderr.interface.flush();
+        return code;
+    }
+    const session = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role)) orelse {
+        std.log.err("no session to continue in this directory; 'hanu session list' shows them", .{});
+        return 1;
+    } else parsed.session;
     const prompt = parsed.prompt;
     const json = parsed.json;
-    if (session) |id| {
-        if (command == .log) {
-            const root = try config.sessionRoot(arena, init.io, .cwd(), init.environ_map) orelse return error.MissingDataHome;
-            const dir = try std.Io.Dir.openDirAbsolute(init.io, try std.Io.Dir.path.join(arena, &.{ root, id }), .{ .follow_symlinks = false });
-            defer dir.close(init.io);
-            try runtime.log(init.gpa, init.io, dir, out);
-            try out.flush();
-            return 0;
-        }
-    }
     const cfg = try config.resolve(arena, init.io, .cwd(), init.environ_map, parsed.flags, switch (command) {
         .run => .run,
-        .models => .models,
-        .skills => .skills,
         .probe => .probe,
         else => unreachable,
     });
     switch (command) {
-        .log, .help, .version, .task => unreachable,
-        .models => {
-            const code = try config.models.run(arena, init.io, cfg, init.environ_map, parsed.query, out);
-            try out.flush();
-            return code;
-        },
+        .help, .version, .task, .object => unreachable,
         .run => {
             const interactive = tty and !parsed.print_once and !json;
             const resumed = if (session) |sid| try std.Io.Dir.openDirAbsolute(init.io, try std.Io.Dir.path.join(arena, &.{ cfg.session_root orelse return error.MissingDataHome, sid }), .{ .follow_symlinks = false }) else null;
@@ -93,6 +109,14 @@ pub fn main(init: std.process.Init) !u8 {
             var random: [16]u8 = undefined;
             var hex: [32]u8 = undefined;
             const id = session orelse new: {
+                if (parsed.new_id) |chosen| {
+                    root.?.createDir(init.io, chosen, .fromMode(0o700)) catch |err| {
+                        if (err != error.PathAlreadyExists) return err;
+                        std.log.err("session '{s}' already exists; resume it with --resume {s}", .{ chosen, chosen });
+                        return 1;
+                    };
+                    break :new chosen;
+                }
                 try init.io.randomSecure(&random);
                 hex = std.fmt.bytesToHex(random, .lower);
                 try root.?.createDir(init.io, &hex, .fromMode(0o700));
@@ -100,6 +124,7 @@ pub fn main(init: std.process.Init) !u8 {
             };
             const dir = resumed orelse try root.?.openDir(init.io, id, .{ .follow_symlinks = false });
             defer if (resumed == null) dir.close(init.io);
+            if (parsed.name) |name| try runtime.inventory.writeName(init.io, dir, name);
             const opts: runtime.Options = .{
                 .interactive = interactive,
                 .link = .{
@@ -134,7 +159,10 @@ pub fn main(init: std.process.Init) !u8 {
                 }, out) catch |err| {
                     // Theme loading precedes session initialization. Only rmdir
                     // our own still-empty directory, never a --resume target.
-                    if (err == error.InvalidTheme and session == null) root.?.deleteDir(init.io, id) catch {};
+                    if (err == error.InvalidTheme and session == null) {
+                        dir.deleteFile(init.io, runtime.inventory.name_file) catch {};
+                        root.?.deleteDir(init.io, id) catch {};
+                    }
                     return err;
                 };
             } else headless.run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, json, out) catch |err| switch (err) {
@@ -144,11 +172,6 @@ pub fn main(init: std.process.Init) !u8 {
                     return 1;
                 },
             };
-        },
-        .skills => {
-            const idx = try config.skills.scan(arena, init.io, .cwd(), cfg.settings.skills_dirs, cfg.home);
-            for (idx.entries[0..idx.len]) |*s| try out.print("{s}\n", .{s.text()});
-            if (idx.truncated) std.log.warn("skill index truncated at 64 entries or 160 characters", .{});
         },
         .probe => {
             const key = init.environ_map.get(cfg.settings.api_key_env) orelse "";
@@ -188,8 +211,38 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
+/// The terminal's width, or 80 when it does not say.
+fn columns(io: std.Io, file: std.Io.File) usize {
+    var size: std.posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
+    const rc = (io.operate(.{ .device_io_control = .{
+        .file = file,
+        .code = std.posix.T.IOCGWINSZ,
+        .arg = &size,
+    } }) catch return 80).device_io_control;
+    return if (rc >= 0 and size.col != 0) size.col else 80;
+}
+
+/// The newest session here that no running Hanu holds, of `role` when one is given.
+fn newest(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, role: ?runtime.Role) !?[]const u8 {
+    const path = try config.sessionRoot(a, io, .cwd(), env) orelse return error.MissingDataHome;
+    const root = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer root.close(io);
+    for (try runtime.inventory.list(a, io, root)) |s| {
+        if (role != null and s.role != role) continue;
+        const dir = root.openDir(io, s.id, .{ .follow_symlinks = false }) catch continue;
+        defer dir.close(io);
+        if (!try runtime.inventory.running(io, dir)) return s.id;
+    }
+    return null;
+}
+
 test "app assembles the headless frontend and runtime" {
     _ = cli;
+    _ = objects;
+    _ = output;
     _ = @import("headless");
     _ = @import("hanu_runtime");
 }

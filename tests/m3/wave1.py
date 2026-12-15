@@ -46,10 +46,10 @@ def skip():
 
 def diagnostics():
     env = dict(HANU_AA_API_KEY_ENV='1BAD', HANU_CONTEXT_BUDGET='bad')
-    invoke(env, 'skills')
+    invoke(env, 'skill', 'list')
     assert 'SKIP' in invoke(env, 'probe', code=77).stdout
     for option in ('--api-key-env', '--base-url'):
-        r = invoke({}, 'models', '--offline', option, 'A', option, 'B', code=2,
+        r = invoke({}, 'model', 'list', '--offline', option, 'A', option, 'B', code=2,
                    error=f"error: option '{option}' is given more than once")
         assert not r.stdout
     catalog = project / '.hanu/models.json'
@@ -78,7 +78,7 @@ def frozen():
                 for p in sd.rglob('*')}
 
     before = image()
-    log = [json.loads(line) for line in invoke(env, 'log', sid).stdout.splitlines()]
+    log = [json.loads(line) for line in invoke(env, 'session', 'log', sid).stdout.splitlines()]
     assert image() == before
     assert [next(iter(n['kind'])) for n in log] == ['session_init', 'user_message', 'model_turn',
                                                     'tool_exec', 'context_edit', 'user_message', 'model_turn']
@@ -103,8 +103,49 @@ def frozen():
     assert meta['branches'] == json.loads(FROZEN['meta.json'])['branches']
     for name in FROZEN.keys() - {'session.jsonl', 'meta.json'}:
         assert (sd / name).read_bytes() == FROZEN[name]
-    assert [json.loads(line) for line in invoke(env, 'log', sid).stdout.splitlines()] == log
+    assert [json.loads(line) for line in invoke(env, 'session', 'log', sid).stdout.splitlines()] == log
     print('PASS frozen v1 CLI: log, mismatch, digest, edit, branch, unpublished and torn tail', flush=True)
+
+
+def objects():
+    """Object commands on the recovered frozen session; -C resolves before config and sessions."""
+    env = dict(HOME='/tmp/home', XDG_DATA_HOME='/tmp/data')
+
+    def at(cwd, *args, code=0, error=''):
+        r = subprocess.run([exe, *args], env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=12)
+        assert r.returncode == code and error in r.stderr, (args, r.returncode, r.stderr[-800:])
+        return r
+
+    here = ('-C', str(project))
+    rows = json.loads(at('/', *here, 'session', 'list', '-f', 'json').stdout)
+    row, = [r for r in rows if r['id'] == 'frozen']
+    assert (row['role'], row['model'], row['first_message']) == ('agent', 'legacy', 'old question'), row
+    assert (row['launch_path'], row['head'], row['branch'], row['complete']) == (str(project), 6, 'fork', True), row
+    assert json.loads(at('/', 'session', 'list', '-f', 'json').stdout) == []
+    table = at('/', *here, 'session', 'list', '-c', 'id', '-c', 'model').stdout.splitlines()
+    assert table[0].split() == ['ID', 'MODEL'] and ['frozen', 'legacy'] in [line.split() for line in table[1:]], table
+    shown = json.loads(at(str(project), 'session', 'show', 'frozen', '-f', 'json').stdout)
+    assert shown['running'] is False and shown['turns'] == 2, shown
+    journal = locate('frozen') / 'session.jsonl'
+    intact = journal.read_bytes()
+    journal.write_bytes(intact + b'{"torn')
+    export = json.loads(at('/', *here, 'session', 'export', 'frozen').stdout)
+    assert (export['launch_path'], export['head'], export['last_answer'], export['complete']) == (str(project), 6, 'done', True)
+    assert [c['exit_code'] for c in export['commands']] == [0] and export['incomplete'] == [{'line': 5, 'reason': 'Truncated'}]
+    assert '## Commands' in at(str(project), 'session', 'export', 'frozen', '-f', 'md').stdout
+    journal.write_bytes(intact)
+    at('/', *here, 'config', 'set', '--project', 'theme', 'moon')
+    items = {i['key']: i for i in json.loads(at('/', *here, 'config', 'show', '-f', 'json').stdout)}
+    assert items['theme'] == {'key': 'theme', 'value': 'moon', 'source': 'project'}, items['theme']
+    assert at('/', *here, 'config', 'get', 'theme').stdout == 'moon\n'
+    assert at('/', 'config', 'get', 'theme').stdout != 'moon\n'
+    at(str(project), 'config', 'set', '--project', 'base_url', 'http://x', code=2, error='user-only key')
+    (project / '.hanu/config.json').unlink()
+    at(str(project), 'session', 'rm', 'frozen')
+    at(str(project), 'session', 'show', 'frozen', code=1, error="no session 'frozen'")
+    at(str(project), 'log', 'frozen', code=2, error="Did you mean 'hanu session log'?")
+    print('PASS -C first; session list/show/export/rm and config show/get/set on the recovered session', flush=True)
 
 
 def roles(mode):
@@ -121,7 +162,7 @@ def roles(mode):
             conn, body = lab.wires[-1]
             assert (conn > 0) == (mode == 'ws') and users(body) == [msg], body
             instructions = body['instructions']
-            root = lab.cli('log', sid)[0]['kind']['session_init']
+            root = lab.cli('session', 'log', sid)[0]['kind']['session_init']
             assert bytes(root['prompt_hash']['digest']) == hashlib.sha256(instructions.encode()).digest()
             return instructions
 
@@ -148,7 +189,7 @@ def roles(mode):
         assert 'You are Hanu Advisor.' not in replacement and 'CUSTOM\nHost: background tasks disabled.' in replacement
         assert run('advisor', '--resume', sid, '-p', 'updated') == sid
         assert lab.wires[-1][1]['instructions'] == replacement and len(lab.wires) == 5
-        assert bytes(lab.cli('log', sid)[0]['kind']['session_init']['prompt_hash']['digest']) == hashlib.sha256(instructions.encode()).digest()
+        assert bytes(lab.cli('session', 'log', sid)[0]['kind']['session_init']['prompt_hash']['digest']) == hashlib.sha256(instructions.encode()).digest()
         assert json.loads((locate(sid) / 'meta.json').read_bytes())['env_hash_version'] == 2
     print('PASS', mode, 'PTY, role, instructions, prompt hashes and v2 resume', flush=True)
 
@@ -157,5 +198,6 @@ setup()
 skip()
 diagnostics()
 frozen()
+objects()
 for transport in ('sse', 'ws'):
     roles(transport)

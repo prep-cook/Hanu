@@ -197,7 +197,7 @@ def drop(lab):
         os.write(t.fd, b'q')
     tui_session, = set(root.glob('*/*')) - prior
     for sd in [locate(rows[0]['session']), locate(plain_text.split(']')[0].split()[1]), tui_session]:
-        history = lab.cli('log', sd.name)
+        history = lab.cli('session', 'log', sd.name)
         turn = history[-1]['kind']['model_turn']
         assert turn['status'] == 'incomplete' and turn['tool_calls'] == partial['calls'] and len(history) == 3
         assert (sd / 'working/context.jsonl').read_bytes() == b''

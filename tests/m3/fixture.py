@@ -141,7 +141,7 @@ class Lab:
         res=subprocess.run([exe,*args],cwd=project,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=timeout)
         self.record({'argv':args,'rc':res.returncode,'stdout':res.stdout,'stderr':res.stderr}); assert res.returncode==code,(res.returncode,res.stderr[-1500:]);return [json.loads(l) for l in res.stdout.splitlines()]
     def snapshot(self,sd,name):
-        meta=json.loads((sd/'meta.json').read_text());ctx=(sd/'working/context.jsonl').read_text();hist=self.cli('log',sd.name)
+        meta=json.loads((sd/'meta.json').read_text());ctx=(sd/'working/context.jsonl').read_text();hist=self.cli('session', 'log',sd.name)
         dump(self.name+'-'+name+'.json',{'meta':meta,'context':ctx,'lineage':hist});return meta,ctx,hist
 
 
@@ -227,7 +227,7 @@ class Terminal:
         try:
             at = len(self.raw)
             os.write(self.fd, b'\x03\x03')
-            self.until(at, [b'hanu log '])
+            self.until(at, [b'hanu session log '])
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 pid, status = os.waitpid(self.pid, os.WNOHANG)

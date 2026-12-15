@@ -14,7 +14,6 @@ const Price = @import("hanu_model").Price;
 
 pub const Query = struct {
     id: ?Text = null,
-    json: bool = false,
     offline: bool = false,
     refresh: bool = false,
 };
@@ -259,7 +258,7 @@ fn match(a: A, index: Index, key: Text, entry: Entry) !Match {
 
 const Observation = struct { row: ?catalog.Model = null, at: ?i64 = null, detail: bool = false };
 
-const Row = struct {
+pub const Row = struct {
     id: Text,
     availability: enum { listed, detail, stale, configured_only, not_listed },
     owned_by: ?Text,
@@ -347,22 +346,10 @@ fn metric(w: *Io.Writer, n: ?f64) !void {
     if (n) |v| try w.print(" {d}", .{v}) else try w.writeAll(" ?");
 }
 
-fn display(w: *Io.Writer, row: Row, detail: bool) !void {
-    try w.print("{s}  {t}  api={s} window=", .{ row.id, row.availability, label(row.api) });
-    if (row.context_window) |v| try w.print("{d}", .{v}) else try w.writeByte('?');
-    try w.writeAll(" efforts=");
-    if (row.efforts) |set| {
-        for (set, 0..) |v, i| try w.print("{s}{t}", .{ if (i == 0) "" else ",", v });
-    } else try w.writeByte('?');
-    try w.print(" default={s} AA={d}{s}{s}", .{ label(row.default_effort), row.variants.len, if (row.conflict) " conflict" else "", if (row.ambiguous) " ambiguous" else "" });
-    if (row.price) |p| try w.print(" price={f} USD/M tokens", .{std.json.fmt(p, .{})});
-    try w.writeByte('\n');
-    if (!detail) return;
-    try w.print("  owner={s} family={s} ({t}) budget=", .{ row.owned_by orelse "?", row.aa_slug orelse "?", row.match_source });
-    if (row.context_budget) |b| try std.json.Stringify.value(b, .{}, w) else try w.writeByte('?');
-    try w.print("\n  sources={f}\n", .{std.json.fmt(row.field_sources, .{ .emit_null_optional_fields = false })});
-    if (row.notes) |notes| try w.print("  {s}\n", .{notes});
-    if (row.variants.len != 0) try w.writeAll("  AA benchmark (not billing): level supported IQ Eng Coding Agentic USD/task in out hit write (USD/M) tok/s TTFT-s first-answer-s slug\n");
+/// The AA benchmark rows behind one model, as `hanu model show` prints them.
+pub fn writeBenchmarks(w: *Io.Writer, row: Row) !void {
+    if (row.variants.len == 0) return;
+    try w.writeAll("AA benchmark (not billing): level supported IQ Eng Coding Agentic USD/task in out hit write (USD/M) tok/s TTFT-s first-answer-s slug\n");
     for (row.variants) |v| {
         const r = v.metrics;
         try w.print("  {s} {s}", .{ label(v.level), if (v.supported) |b| if (b) "yes" else "no" else "?" });
@@ -517,7 +504,45 @@ pub fn collect(a: A, io: Io, in: Input) !Result {
     };
 }
 
-pub fn run(a: A, io: Io, cfg: config.Config, env: *const std.process.Environ.Map, q: Query, w: *Io.Writer) !u8 {
+pub const Freshness = struct { gateway: cache.Status, aa: cache.Status };
+
+pub const Report = struct {
+    query: ?Text,
+    rows: []const Row,
+    sources: Freshness,
+    warnings: []const cache.Warning,
+    problem: ?Text,
+
+    /// 77 when only a credential is missing, 1 for any other problem.
+    pub fn code(r: Report) u8 {
+        const err = r.problem orelse return 0;
+        return if (eq(u8, err, "MissingCredential")) 77 else 1;
+    }
+
+    /// The versioned envelope scripts read; `models` holds whole rows.
+    pub fn writeJson(r: Report, w: *Io.Writer) !void {
+        try std.json.Stringify.value(.{
+            .version = 1,
+            .query = r.query,
+            .sources = r.sources,
+            .models = r.rows,
+            .warnings = r.warnings,
+            .@"error" = r.problem,
+        }, .{}, w);
+        try w.writeByte('\n');
+    }
+
+    /// Freshness of both sources and any cache warnings, one per line.
+    pub fn writeSources(r: Report, w: *Io.Writer) !void {
+        inline for (.{ "gateway", "aa" }) |name| {
+            const st = @field(r.sources, name);
+            try w.print("{s}={t} age_s={?d} fetched_at={?d} refresh_failed={} reason={s}\n", .{ name, st.state, st.age_s, st.fetched_at, st.refresh_failed, label(st.reason) });
+        }
+        for (r.warnings) |warn| try w.print("warning: {t}\n", .{warn});
+    }
+};
+
+pub fn report(a: A, io: Io, cfg: config.Config, env: *const std.process.Environ.Map, q: Query) !Report {
     const res = try collect(a, io, .{
         .path = cfg.cache_dir,
         .base = std.mem.cutSuffix(u8, cfg.urls.http, "/responses").?,
@@ -528,7 +553,7 @@ pub fn run(a: A, io: Io, cfg: config.Config, env: *const std.process.Environ.Map
         .directory = cfg.directory,
     });
     const rows = try listRows(a, cfg.directory, res);
-    const sources = .{ .gateway = res.gateway_status, .aa = res.aa_status };
+    const sources: Freshness = .{ .gateway = res.gateway_status, .aa = res.aa_status };
     const problem: ?Text = if (rows.len != 0 or (q.id == null and res.gateway.list != null))
         null
     else if (q.offline)
@@ -539,26 +564,7 @@ pub fn run(a: A, io: Io, cfg: config.Config, env: *const std.process.Environ.Map
         "ModelNotFound"
     else
         "MissingCredential";
-    if (q.json) {
-        try std.json.Stringify.value(.{
-            .version = 1,
-            .query = q.id,
-            .sources = sources,
-            .models = rows,
-            .warnings = res.warnings,
-            .@"error" = problem,
-        }, .{}, w);
-        try w.writeByte('\n');
-    } else {
-        inline for (.{ "gateway", "aa" }) |name| {
-            const st = @field(sources, name);
-            try w.print("{s}={t} age_s={?d} fetched_at={?d} refresh_failed={} reason={s}\n", .{ name, st.state, st.age_s, st.fetched_at, st.refresh_failed, label(st.reason) });
-        }
-        for (res.warnings) |warn| try w.print("warning: {t}\n", .{warn});
-        for (rows) |row| try display(w, row, q.id != null);
-        if (problem) |err| try w.print("{s}\n", .{err});
-    }
-    return if (problem) |err| if (eq(u8, err, "MissingCredential")) 77 else 1 else 0;
+    return .{ .query = q.id, .rows = rows, .sources = sources, .warnings = res.warnings, .problem = problem };
 }
 
 test "AA exact families, non-reasoning alias, conflicts, duplicates and support" {

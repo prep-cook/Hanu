@@ -169,11 +169,12 @@ graph TB
 
 ### 3.1 `hanu_store`：单内容寻址存储与崩溃一致落盘
 
-从**启动项目目录的规范绝对路径**计算 SHA-256（64 个十六进制字符），不是 Git 分支或当前 Bash cwd。会话目录：`${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`。只接受绝对 `XDG_DATA_HOME`；缺失或相对时用绝对 `HOME` 的 `.local/share`，两者都不可用则不能持久化。请在原启动项目目录 `--resume` / `log`。
+从**启动项目目录的规范绝对路径**计算 SHA-256（64 个十六进制字符），不是 Git 分支或当前 Bash cwd。会话目录：`${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`。只接受绝对 `XDG_DATA_HOME`；缺失或相对时用绝对 `HOME` 的 `.local/share`，两者都不可用则不能持久化。请在原启动项目目录运行 `--resume` 和 `hanu session …`，或在最前面加 `-C DIR`：Hanu 先进入 `DIR`，再读取配置、提示词和会话。
 
 ```text
 <sid>/
 ├── session.jsonl                  # 单写者；每行是带校验和的一批节点
+├── name                           # 可选显示名称，由 -n 在创建时写入一次
 ├── meta.json                      # 原子发布 head、分支表、epoch、context_hash、intents、pending_bg 和遥测
 ├── working/context.jsonl          # 闭合投影；执行期间可编辑本代 edit-<epoch>.jsonl
 ├── working/context.jsonl.rejected # 最近一次成功留证的拒稿内容
@@ -189,7 +190,9 @@ graph TB
 
 注册批将最多四项 `pending_bg`（槽号、ID、来源 epoch/head/分支、超时、命令摘要、取消标记）和 head 一次发布，之后才启动。无活动 Guard 和前台 intent、head 已闭合时按槽批量提交纯结果，与移除对应 pending 同一发布点。普通提交不清后台。旧五种节点的哈希编码不变；支持新读旧，不保证旧版能读新增记录。
 
-`hanu log <sid>` 只按项目路径定位会话，不加载模型/重试配置，不用凭据。它读取 meta，顺扫并校验日志至已发布 head，再按父链从根输出 JSONL；**不是 O(1) 查询**，不会修日志尾部、改草稿或占用写锁。
+`hanu session log <sid>` 只按项目路径定位会话，不加载模型/重试配置，不用凭据。它读取 meta，顺扫并校验日志至已发布 head，再按父链从根输出 JSONL；**不是 O(1) 查询**，不会修日志尾部、改草稿或占用写锁。
+
+`hanu session list`、`show`、`export` 同样不加锁、不读配置、不用凭据，并按每行自己的记录哈希校验日志。校验失败的行连同行号标为不完整，不会被跳过，后续各行照常读取。`list` 按最新已发布节点的 `ts_ms` 排序；`meta.json` 不含时间戳，因此还没有轮次的会话改用日志文件的修改时间。`export` 不调用模型，输出状态、启动路径、head、已发布谱系上执行过的命令及退出码、用量和最后一条回答：JSON 输出是确定的，`-f md` 以 Markdown 输出同样的字段。`complete` 仅在恢复流程会接受该会话时为真，恢复时丢弃的残缺尾行仍列入 `incomplete`，但 `complete` 仍为真。`meta.json` 无法读取时以 `meta_error` 报告。`hanu session rm` 和 `prune --older DURATION` 从检查到删除全程持有日志的排他锁，即运行中的 Hanu 持有的那把锁，因此运行中的会话不会被删除；没有日志的目录（仍在启动的会话）也不会被删除。`prune` 只处理名称是合法会话 ID 的目录，并在持锁后重新读取最近活动。`-n NAME` 把至多 64 字节的可打印文本写入可选的 `name` 文件；`--session-id ID` 为新会话指定 ID，规则与 `--resume` 的 ID 相同。两者都不改动 `session.jsonl` 或 `meta.json`。
 
 ### 3.2 `hanu_provider`：OpenAI Responses、本机 `cook-router`、WS 自然分段与统一自动重试
 
@@ -247,6 +250,8 @@ graph TB
 
 优先级从高到低：**CLI flags > `HANU_*` 环境变量 > 启动目录 `.hanu/config.json` > 用户配置 > 内建默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取绝对 `$HOME/.config/hanu/config.json`。`/retry [on|off|status]` 是当前运行时的控制，不改配置文件。
 
+**命令行。** 单独的动词负责启动或检查：`hanu [agent|advisor]`、`probe`、`task`、`help`。状态通过对象及其动作管理：`session list|show|log|rm|prune|export`、`model list|show`、`skill list|show`、`config show|get|set`；`hanu help OBJECT [ACTION]` 与 `--help` 输出同一页。所有 `list` 和 `show` 默认输出表格（管道中也一样），并接受 `-f table|json` 和可重复的 `-c COLUMN`；列名既是表头，也是 JSON 键。在终端中，若某行会折行，则按显示宽度截断最后一个自由文本列（如 `first_message`）并加省略号；ID 不截断，输出到管道时保留完整值。`model` 的 JSON 保留带版本的外层结构（`version`、`query`、`sources`、`models`、`warnings`、`error`），`-c` 只裁剪每个模型的字段。`-C DIR` 必须放在最前面。在顶层，`-c`/`--continue` 恢复本目录中最新、且没有被运行中的 Hanu 占用的会话（在 `agent` 或 `advisor` 之后只选该角色）；在对象动作之后，`-c` 选列。`config show` 列出每个键的生效值和设定它的层（`default`、`models.json`、`user`、`project` 或 `env`），并隐藏请求头的值。`config set KEY VALUE` 按目标层校验整个文件后写入；`--project` 写入 `.hanu/config.json`，并拒绝下述仅限用户配置的键。已移除的 `hanu log`、`hanu models`、`hanu skills` 报未知命令，错误信息给出替代命令。
+
 **信任边界（V0）**：项目可以无弹窗覆盖 Skills 目录，但不能设置 `base_url`、`api_key_env`、`extra_headers` 或 `aa_api_key_env`：读取某项的命令遇到启动目录 `.hanu/config.json` 中的非 null 值即报 `InvalidConfig`，不读取该项的命令会忽略它。只有用户配置、`HANU_*` 环境变量和 CLI 参数能覆盖这些项的内建默认值；`aa_api_key_env` 有 `HANU_AA_API_KEY_ENV`，没有 CLI 参数。所选环境变量的值会作为 Bearer 凭据发给最终端点。先审查不熟悉项目的配置，再提供凭据或运行模型；Bash 使用当前用户权限，无命令审批或内置沙箱。下列为默认配置：
 
 ```json
@@ -287,11 +292,11 @@ graph TB
 
 合法 JSON 中的预算值或已提供的环境变量、CLI 预算参数无效时报 `InvalidConfig`。文件级 JSON 语法错误（如裸数字 `010`）保留原解析诊断，CLI 缺值报 `MissingOptionValue`。这些词法规则仅针对软预算，不改变 `context_window` 的既有解析。
 
-`models.json` 的模型条目可配置 `"price":{"input":1.25,"cached_input":0.125,"output":10}`，单位为美元/百万 token。`input` 和 `output` 必填，`cached_input` 默认为 `input`。单价须为非负 JSON 十进制数，不接受科学计数法，小数部分最多九位（不计末尾的零）。项目目录中的价格会整体覆盖用户目录中同一模型的价格。`hanu models` 显示已配置的单价，详情显示来源。AA 基准价格仅供参考，不用于计费。
+`models.json` 的模型条目可配置 `"price":{"input":1.25,"cached_input":0.125,"output":10}`，单位为美元/百万 token。`input` 和 `output` 必填，`cached_input` 默认为 `input`。单价须为非负 JSON 十进制数，不接受科学计数法，小数部分最多九位（不计末尾的零）。项目目录中的价格会整体覆盖用户目录中同一模型的价格。`hanu model show ID` 显示已配置的单价及其来源；`hanu model list -c price` 把单价加入表格。AA 基准价格仅供参考，不用于计费。
 
 ### 5.2 单一权威 `libvaxis` TUI（删伪双模、删假转发壳）
 
-唯一交互前端是 Alt-Screen：直接用 `vaxis.Window` / `Style` / `Key` 绘制消息、可折叠 Thinking/Bash 组、状态行、编辑器和单行底栏。卡片布局和折行按终端宽度计算；`render_text.zig` 保留可显示的 SGR 样式，去掉能改标题等状态的控制串。只有 `diff` / `patch` 代码块和统一差异片段按增删着色，普通 Markdown 列表不着色。键盘、resize 与阶段变化可立即唤醒绘制；被动文本/推理/工具预览在 1000 ms 窗口内合并。空闲时阻塞等事件，退出后在主屏打印会话 ID 与恢复/日志命令。
+唯一交互前端是 Alt-Screen：直接用 `vaxis.Window` / `Style` / `Key` 绘制消息、可折叠 Thinking/Bash 组、状态行、编辑器和单行底栏。卡片布局和折行按终端宽度计算；`render_text.zig` 保留可显示的 SGR 样式，去掉能改标题等状态的控制串。只有 `diff` / `patch` 代码块和统一差异片段按增删着色，普通 Markdown 列表不着色。键盘、resize 与阶段变化可立即唤醒绘制；被动文本/推理/工具预览在 1000 ms 窗口内合并。空闲时阻塞等事件，退出后在主屏打印会话 ID 以及 `hanu --resume` 和 `hanu session log` 命令。
 
 **从上到下**，先是上下各留一行透明空白的可滚动对话，再依次是后台任务、排队输入、状态行、上分隔线、1–4 行输入框、下分隔线和一行底栏。顶行留空避免终端将首条消息的底色延伸到窗口边距。两区均空（无后台任务与排队输入）时，`108×26` 单行输入下，正文和滑块只占 `y=1..19`，`y=0、20` 留空；正文与留白合计只有两行时仅留底部空白，只有一行时全给正文。浮层仍从顶行起画。工作时上分隔线为 `warning`，空闲为 `border`。极短窗口优先保住输入和光标，再保留状态、身份与分隔线。
 
@@ -374,7 +379,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 | OSC 7 / OSC 2 | 启动或提交 cwd 后报告转义的目录 URI 和标题；换头恢复亦然。`herdr-core 0.1.17` 顶层 `cwd` 是启动目录；TUI 同步自身的前台 cwd，`hc get --json` 的 **`foreground.cwd`** 才反映已提交目录 |
 | OSC 8 / OSC 52（仅 TUI） | 正文识别 `http://`、`https://`、`file://`；仅 Markdown 显式链接还可指向本地路径，按已提交 cwd 解析并转义。链接目标限 2048 字节，驻留池限 1024 条 / 512 KiB。裸链接剥离常见中英文句末标点，显式目标不裁剪标点，无效链接沿用外层样式。折行共用链接 ID；点击与悬停直接读 vaxis 单元格，重绘后按最近坐标校准指针，仅形状变化时发 OSC 22。复制是否生效取决于终端权限 |
 | 首题与多行输入 | 首个 `idle` 在输入就绪的首帧绘制之后发出；可接收 `hc` 的首题投递。`hc send` 粘贴块先完整进入编辑器，最终 Enter 只提交一次 |
-| `hc read --lines N` | Alt-Screen 允许 hc 翻页拼接并恢复视口；这是读屏，不是会话日志 API。要取已发布谱系，使用 §3.1 的只读 `hanu log <sid>` |
+| `hc read --lines N` | Alt-Screen 允许 hc 翻页拼接并恢复视口；这是读屏，不是会话日志 API。要取已发布谱系，使用 §3.1 的只读 `hanu session log <sid>` |
 | 中断与退出 | 编辑器中忙时 Esc / 单次 Ctrl+C 取消本轮，不退出进程；空闲时 Esc 不退出，空输入上 1.5 秒内双 Ctrl+C 才退出。已有输入时第一次 Ctrl+C 清输入 |
 | 宿主环境 | Bash 继承启动环境中的 `HC_*` / `REX_*`；不将这些宿主变量作为跨轮 `env_delta` 固化 |
 
@@ -396,7 +401,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 | **L1 `exec/bash`** | 超时 / 候选 `env_delta` | 默认 `120s`、最多 `86400s` / `64 KiB`、`512` 条 | 超时/取消按 PGID 发 TERM，再升级 KILL 并回收；delta 超限**整份候选快照作废**，保留上一份，不截断提交 |
 | **L1 `provider`** | WS 软/硬/空闲/心跳；重试 | 默认 `45m/53m/8m/25s`；`max_attempts <= 64`（默认 8），`max_delay_ms <= 300000`（默认 30000） | 只在请求边界切段；握手降级、退避和快速失败的条件见 §3.2 |
 | **L1 `store`** | 草稿与最终闭合投影 | `8 MiB` | 草稿拒绝后保留 `.rejected`（超长草稿只保存已读的有界前缀）；原基线加本轮也放不下时不推进 head，见 §2.2 |
-| **L3 `config`** | Skills 索引（不是扫描时间上限） | `64` 条 / `160` 字符每条 | 有序、去重；`hanu skills` 对截断给出提示 |
+| **L3 `config`** | Skills 索引（不是扫描时间上限） | `64` 条 / `160` 字符每条 | 有序、去重；`hanu skill list` 对截断给出提示 |
 
 ### 6.2 显式负空间清单
 
@@ -423,11 +428,11 @@ build.zig                    # 组装 DAG、可选 TUI、单测与负编译守�
 build.zig.zon                # 固定的 libvaxis 懒依赖
 src/
 ├── model/{types,context,prompt,feedback,task}.zig                           # L0：值、谱系、投影、反馈、任务
-├── store/{files,session,handoff}.zig                                        # L1：持久化与交接
+├── store/{files,session,handoff,inventory}.zig                              # L1：持久化、交接与只读会话清单
 ├── provider/{probe,codec,segment,transport,wire_ws,wire_sse,catalog}.zig    # L1：Responses 与目录观测
 ├── exec/{bash,sink,snapshot}.zig                                            # L1：执行与快照
 ├── runtime/{engine,queue,background}.zig                                    # L2：控制、邮箱与后台槽
-├── app/{main,cli}.zig                                                       # L3：CLI 与装配
+├── app/{main,cli,objects,output}.zig                                        # L3：CLI 语法、对象命令、表格/JSON 输出与装配
 ├── config/{config,skills,models,advisor,cache,files}.zig                    # L3：配置、模型目录与 Skills
 ├── term_proto/root.zig                                                      # L3：OSC 编码
 ├── headless/root.zig                                                        # L3：纯文本 / JSONL

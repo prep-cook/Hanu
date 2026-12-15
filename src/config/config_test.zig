@@ -514,3 +514,85 @@ test "strict catalog keys, unicode model IDs and diagnostic scopes" {
     try t.expectEqualStrings("test", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .skills)).settings.skills_dirs[0]);
     try t.expectEqualStrings("m", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .probe)).settings.model);
 }
+
+fn item(items: []const config.Item, name: []const u8) config.Item {
+    for (items) |i| if (mem.eql(u8, i.key, name)) return i;
+    unreachable;
+}
+
+test "config show reports each value with the layer that set it" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var a = std.heap.ArenaAllocator.init(t.allocator);
+    defer a.deinit();
+    const g = a.allocator();
+    var env = std.process.Environ.Map.init(g);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", g));
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data =
+        \\{"theme":"dawn","retry":{"max_attempts":2},"context_window":100,"extra_headers":{"x-token":"secret"}}
+    });
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
+        \\{"theme":"moon","model":"other"}
+    });
+    try env.put("HANU_TRANSPORT", "sse");
+    const items = try config.explain(g, t.io, tmp.dir, &env);
+    try t.expectEqual(config.keys.len, items.len);
+    const want = [_][3][]const u8{
+        .{ "base_url", "\"http://127.0.0.1:8317/v1\"", "default" },
+        .{ "theme", "\"moon\"", "project" },
+        .{ "model", "\"other\"", "project" },
+        .{ "transport", "\"sse\"", "env" },
+        .{ "retry.max_attempts", "2", "user" },
+        .{ "retry.jitter", "true", "default" },
+        // The user's window belongs to the user's model, not the project's.
+        .{ "context_window", "0", "default" },
+        .{ "extra_headers", "{\"x-token\":\"<hidden>\"}", "user" },
+    };
+    for (want) |w| {
+        const got = item(items, w[0]);
+        t.expectEqualStrings(w[1], got.value) catch |e| {
+            std.debug.print("{s}\n", .{w[0]});
+            return e;
+        };
+        try t.expectEqualStrings(w[2], got.source);
+    }
+    try t.expect(mem.find(u8, try std.json.Stringify.valueAlloc(g, items, .{}), "secret") == null);
+}
+
+test "config set writes the user or project file and refuses user-only keys in the project" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var a = std.heap.ArenaAllocator.init(t.allocator);
+    defer a.deinit();
+    const g = a.allocator();
+    var env = std.process.Environ.Map.init(g);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", g));
+    try config.set(g, t.io, tmp.dir, &env, "theme", "dawn", .user);
+    try config.set(g, t.io, tmp.dir, &env, "retry.max_attempts", "3", .user);
+    try config.set(g, t.io, tmp.dir, &env, "base_url", "https://gw/v1", .user);
+    try config.set(g, t.io, tmp.dir, &env, "context_budget", "1000", .project);
+    try config.set(g, t.io, tmp.dir, &env, "skills_dirs", "[\"skills\"]", .project);
+    for ([_][]const u8{ "base_url", "api_key_env", "aa_api_key_env", "extra_headers" }) |name|
+        try t.expectError(error.UserOnlyKey, config.set(g, t.io, tmp.dir, &env, name, "x", .project));
+    for ([_][2][]const u8{ .{ "theme", "Bad" }, .{ "retry.max_attempts", "0" }, .{ "store", "maybe" }, .{ "context_budget", "1.5" }, .{ "reasoning_effort", "huge" }, .{ "skills_dirs", "{}" }, .{ "base_url", "not-a-url" }, .{ "api_key_env", "A=B" }, .{ "aa_api_key_env", "1X" } }) |bad|
+        try t.expectError(error.InvalidConfig, config.set(g, t.io, tmp.dir, &env, bad[0], bad[1], .user));
+    try t.expectError(error.UnknownKey, config.set(g, t.io, tmp.dir, &env, "nope", "1", .user));
+    const user = try tmp.dir.readFileAlloc(t.io, ".config/hanu/config.json", g, .unlimited);
+    try t.expectEqualStrings(
+        \\{
+        \\  "theme": "dawn",
+        \\  "retry": {
+        \\    "max_attempts": 3
+        \\  },
+        \\  "base_url": "https://gw/v1"
+        \\}
+        \\
+    , user);
+    try t.expectEqual(0o600, (try tmp.dir.statFile(t.io, ".config/hanu/config.json", .{})).permissions.toMode() & 0o777);
+    const items = try config.explain(g, t.io, tmp.dir, &env);
+    try t.expectEqualStrings("project", item(items, "skills_dirs").source);
+    try t.expectEqualStrings("[\"skills\"]", item(items, "skills_dirs").value);
+    try t.expectEqualStrings("user", item(items, "theme").source);
+}

@@ -44,25 +44,26 @@ export PATH="$PWD/zig-out/bin:$PATH"
 
 ```sh
 hanu probe                              # auto 分别探测 WS 和 SSE；无密钥：SKIP，退出 77，不发请求
-hanu models --refresh                   # 查询并缓存网关模型列表与本地能力元数据
+hanu model list --refresh               # 查询并缓存网关模型列表与本地能力元数据
 hanu                                    # 以默认 agent 角色启动 TUI，也可传一个首题参数
 hanu advisor                            # 以 Advisor 角色启动 TUI（读取 ~/.config/hanu/advisor.md，开放 /bg 与后台任务）
 hanu -p '说明这个项目如何运行测试'         # 输出会话 ID 与回答
 hanu -p '列出这些测试' --json-events      # JSONL 事件流，不发 OSC
-hanu skills                             # 列出本地 Skills，无需模型调用
+hanu skill list                         # 列出本地 Skills，无需模型调用
+hanu config show                        # 列出每项设置及设定它的层
 ```
 
 `--json-events` 每轮输出一条 `result` 记录，控制命令不输出此记录。字段包括 `schema`（整数 `1`）、`status`（本轮最终状态）、`input_tokens` 和 `output_tokens`（本轮计量的 token 总数）、`duration_ms`（耗时，毫秒）和 `session_id`（会话 ID）。新增字段沿用版本 `1`，不兼容的变更提高版本号。其他事件不带版本号。
 
-`probe` 每种选定传输只尝试一次；有凭据但探测失败时退出 1，不会报 SKIP。`hanu --help` 列出全部参数（`--effort` 为 `--reasoning-effort` 别名）。配置优先级为 **CLI > `HANU_*` > `.hanu/config.json` > 用户配置 > 默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取 `$HOME/.config/hanu/config.json`（需要绝对 `HOME`）；本地模型能力目录可放在 `~/.config/hanu/models.json` 与 `.hanu/models.json`。
+`probe` 每种选定传输只尝试一次；有凭据但探测失败时退出 1，不会报 SKIP。`hanu --help` 列出全部参数（`--effort` 为 `--reasoning-effort` 别名），`hanu help OBJECT` 说明 `session`、`model`、`skill`、`config`。所有 `list` 和 `show` 输出表格；脚本可加 `-f json`，`-c COLUMN`（可重复）选择列。`hanu config set KEY VALUE` 写入用户配置；`--project` 写入 `.hanu/config.json`，并拒绝仅限用户配置的键。配置优先级为 **CLI > `HANU_*` > `.hanu/config.json` > 用户配置 > 默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取 `$HOME/.config/hanu/config.json`（需要绝对 `HOME`）；本地模型能力目录可放在 `~/.config/hanu/models.json` 与 `.hanu/models.json`。
 
-在目录中为模型配置 `price`，例如 `{"version":1,"models":{"my-model":{"price":{"input":1.25,"cached_input":0.125,"output":10}}}}`。单价以每百万 token 的美元数计。省略 `cached_input` 时，缓存 token 按 `input` 单价计费。`hanu models` 显示已配置的单价。计量行和 `/context` 用 `?` 表示费用未知，用 `$0` 表示已知费用为零；供应商未报告缓存用量时，费用带 `~` 前缀。
+在目录中为模型配置 `price`，例如 `{"version":1,"models":{"my-model":{"price":{"input":1.25,"cached_input":0.125,"output":10}}}}`。单价以每百万 token 的美元数计。省略 `cached_input` 时，缓存 token 按 `input` 单价计费。`hanu model show ID` 和 `hanu model list -c id -c price` 显示已配置的单价。计量行和 `/context` 用 `?` 表示费用未知，用 `$0` 表示已知费用为零；供应商未报告缓存用量时，费用带 `~` 前缀。
 
 TUI 内置四套主题：`main`（默认）、`moon`、`dawn`（Rosé Pine）与浅色的 `mist`。可用 `hanu --theme dawn`、环境变量 `HANU_THEME` 或配置项 `"theme": "dawn"` 选择，也支持将自定义 JSON 色板放在 `~/.config/hanu/themes/<name>.json` 并用 `/theme <name>` 热重载。
 
 ## 会话与交互
 
-在**原启动目录**运行 `hanu --resume <sid>` 可继续会话；稳定启动环境的指纹与角色须匹配。若崩溃后留有未决前台或后台副作用（`EffectsUnknown`），核实工作区和外部进程后用 `/ack-effects` 解锁（不会自动重跑）。`hanu log <sid>` 只读扫描已发布 head 的谱系，输出 JSONL，不加载模型或重试配置，也不用密钥。会话保存在 `${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`；忽略相对 `XDG_DATA_HOME`，若也没有绝对 `HOME` 就不能持久化。
+在**原启动目录**运行 `hanu --resume <sid>` 可继续会话，`hanu -c` 继续该目录最新的会话；放在最前面的 `-C DIR` 视同在 `DIR` 中启动。稳定启动环境的指纹与角色须匹配。`-n NAME` 为新会话命名，`--session-id ID` 指定其 ID。若崩溃后留有未决前台或后台副作用（`EffectsUnknown`），核实工作区和外部进程后用 `/ack-effects` 解锁（不会自动重跑）。`hanu session list` 按最近活动列出本目录的会话，`session show <sid>` 显示单个会话。`hanu session log <sid>` 只读扫描已发布 head 的谱系，输出 JSONL，不加载模型或重试配置，也不用密钥。`session export <sid> [-f json|md]` 不调用模型，输出执行过的命令及退出码、用量和最后一条回答，校验失败的日志行标为不完整。`session rm <sid>` 和 `session prune --older 30d` 不会删除运行中或仍在启动的会话。会话保存在 `${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`；忽略相对 `XDG_DATA_HOME`，若也没有绝对 `HOME` 就不能持久化。
 
 | 想做什么 | 在 TUI 中操作 |
 |---|---|

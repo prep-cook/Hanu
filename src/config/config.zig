@@ -152,10 +152,14 @@ const Settings = struct {
     }
 
     fn read(s: *Settings, arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, layer: *Layer, user: bool, purpose: Purpose) !void {
-        const bytes = dir.readFileAlloc(io, path, arena, .limited(64 * 1024)) catch |err| switch (err) {
+        const bytes = dir.readFileAlloc(io, path, arena, .limited(max_file)) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
         };
+        try s.apply(arena, bytes, layer, user, purpose);
+    }
+
+    fn apply(s: *Settings, arena: Allocator, bytes: []const u8, layer: *Layer, user: bool, purpose: Purpose) !void {
         // Diagnostics parse only what they consume; a broken run budget or AA
         // configuration must not disable the local index or transport probe.
         const patch = switch (purpose) {
@@ -259,6 +263,7 @@ fn absolute(env: *const Env, key: []const u8) ?[]const u8 {
 }
 
 const Purpose = enum { run, probe, skills, models };
+const max_file = 64 * 1024;
 
 fn location(env: *const Env, key: []const u8, home: []const u8, fallback: []const u8) ?files.Path {
     if (absolute(env, key)) |root| return .{ .root = root, .relative = "hanu" };
@@ -363,16 +368,8 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         s.context_budget = try budget.resolve(s.context_window);
         s.reasoning_effort = try entry.select(effort);
     }
-    try s.retry.validate();
-    if (s.ws_soft_ttl_s == 0 or s.ws_idle_ttl_s == 0) return error.InvalidConfig;
-    if (!models.validId(s.model) or s.api_key_env.len == 0 or mem.findAny(u8, s.api_key_env, "=\x00") != null) return error.InvalidConfig;
-    if (mem.eql(u8, s.api_key_env, s.aa_api_key_env) or mem.eql(u8, s.api_key_env, default_aa_env)) return error.InvalidConfig;
-    if (purpose != .probe) {
-        if (s.aa_api_key_env.len == 0 or s.aa_api_key_env.len > 128 or std.ascii.isDigit(s.aa_api_key_env[0])) return error.InvalidConfig;
-        for (s.aa_api_key_env) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidConfig;
-    }
+    const urls = try validate(arena, s, purpose);
     const cache_dir = location(env, "XDG_CACHE_HOME", home, ".cache/hanu");
-    const urls = try endpoints(arena, s.base_url);
     return .{
         .settings = s,
         .directory = dir,
@@ -384,12 +381,200 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     };
 }
 
+/// The checks every resolved configuration passes, ending with the endpoints.
+fn validate(arena: Allocator, s: Settings, purpose: Purpose) !Endpoints {
+    try s.retry.validate();
+    if (s.ws_soft_ttl_s == 0 or s.ws_idle_ttl_s == 0) return error.InvalidConfig;
+    if (!models.validId(s.model) or s.api_key_env.len == 0 or mem.findAny(u8, s.api_key_env, "=\x00") != null) return error.InvalidConfig;
+    if (mem.eql(u8, s.api_key_env, s.aa_api_key_env) or mem.eql(u8, s.api_key_env, default_aa_env)) return error.InvalidConfig;
+    if (purpose != .probe) {
+        if (s.aa_api_key_env.len == 0 or s.aa_api_key_env.len > 128 or std.ascii.isDigit(s.aa_api_key_env[0])) return error.InvalidConfig;
+        for (s.aa_api_key_env) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidConfig;
+    }
+    return endpoints(arena, s.base_url);
+}
+
 pub fn sessionRoot(arena: Allocator, io: Io, project: Io.Dir, env: *const Env) !?[]const u8 {
     const dir = absolute(env, "XDG_DATA_HOME") orelse try Io.Dir.path.join(arena, &.{ absolute(env, "HOME") orelse return null, ".local/share" });
     const canon = try project.realPathFileAlloc(io, ".", arena);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(canon, &digest, .{});
     return try Io.Dir.path.join(arena, &.{ dir, "hanu/sessions", &std.fmt.bytesToHex(digest, .lower) });
+}
+
+pub const Kind = enum { string, integer, budget, float, boolean, list, headers };
+
+/// Every settable key, with its environment variable. Nested keys use a dot.
+pub const Key = struct {
+    name: []const u8,
+    env: ?[]const u8 = null,
+    kind: Kind,
+    /// Only user config, the environment and flags may set it (the trust boundary).
+    user_only: bool = false,
+    /// Applies only when its layer's model is the final model.
+    per_model: bool = false,
+};
+
+pub const keys = [_]Key{
+    .{ .name = "base_url", .env = "HANU_BASE_URL", .kind = .string, .user_only = true },
+    .{ .name = "api_key_env", .env = "HANU_API_KEY_ENV", .kind = .string, .user_only = true },
+    .{ .name = "aa_api_key_env", .env = "HANU_AA_API_KEY_ENV", .kind = .string, .user_only = true },
+    .{ .name = "extra_headers", .env = "HANU_EXTRA_HEADERS", .kind = .headers, .user_only = true },
+    .{ .name = "model", .env = "HANU_MODEL", .kind = .string },
+    .{ .name = "reasoning_effort", .env = "HANU_REASONING_EFFORT", .kind = .string, .per_model = true },
+    .{ .name = "context_window", .env = "HANU_CONTEXT_WINDOW", .kind = .integer, .per_model = true },
+    .{ .name = "context_budget", .env = "HANU_CONTEXT_BUDGET", .kind = .budget, .per_model = true },
+    .{ .name = "theme", .env = "HANU_THEME", .kind = .string },
+    .{ .name = "transport", .env = "HANU_TRANSPORT", .kind = .string },
+    .{ .name = "store", .env = "HANU_STORE", .kind = .boolean },
+    .{ .name = "ws_soft_ttl_s", .env = "HANU_WS_SOFT_TTL_S", .kind = .integer },
+    .{ .name = "ws_idle_ttl_s", .env = "HANU_WS_IDLE_TTL_S", .kind = .integer },
+    .{ .name = "skills_dirs", .kind = .list },
+    .{ .name = "retry.enabled", .env = "HANU_AUTO_RETRY", .kind = .boolean },
+    .{ .name = "retry.max_attempts", .env = "HANU_RETRY_MAX", .kind = .integer },
+    .{ .name = "retry.initial_delay_ms", .kind = .integer },
+    .{ .name = "retry.max_delay_ms", .env = "HANU_RETRY_MAX_DELAY_MS", .kind = .integer },
+    .{ .name = "retry.backoff_factor", .kind = .float },
+    .{ .name = "retry.jitter", .kind = .boolean },
+    .{ .name = "retry.respect_retry_after", .kind = .boolean },
+    .{ .name = "retry.retry_on_midstream_drop", .kind = .boolean },
+};
+
+pub fn findKey(name: []const u8) ?Key {
+    for (keys) |k| if (mem.eql(u8, k.name, name)) return k;
+    return null;
+}
+
+/// One effective value (encoded JSON) and the layer it came from.
+pub const Item = struct { key: []const u8, value: []const u8, source: []const u8 };
+
+fn rawLayer(arena: Allocator, io: Io, project: Io.Dir, path: []const u8) !?std.json.ObjectMap {
+    const bytes = project.readFileAlloc(io, path, arena, .limited(max_file)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
+    return if (v == .object) v.object else error.InvalidConfig;
+}
+
+fn field(obj: ?std.json.ObjectMap, name: []const u8) ?std.json.Value {
+    const o = obj orelse return null;
+    const v = if (mem.cutPrefix(u8, name, "retry.")) |sub| blk: {
+        const r = o.get("retry") orelse return null;
+        if (r != .object) return null;
+        break :blk r.object.get(sub) orelse return null;
+    } else o.get(name) orelse return null;
+    return if (v == .null) null else v;
+}
+
+fn modelOf(obj: ?std.json.ObjectMap, inherited: []const u8) []const u8 {
+    const v = field(obj, "model") orelse return inherited;
+    return if (v == .string) v.string else inherited;
+}
+
+/// The value a chat run would use for every key, and which layer set it:
+/// default, models.json, user, project or env. Header values stay hidden.
+pub fn explain(arena: Allocator, io: Io, project: Io.Dir, env: *const Env) ![]const Item {
+    const cfg = try resolve(arena, io, project, env, &.{}, .run);
+    const user = if (cfg.config_dir) |dir| try rawLayer(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" })) else null;
+    const local = try rawLayer(arena, io, project, ".hanu/config.json");
+    const final = cfg.settings.model;
+    const user_model = modelOf(user, (Settings{}).model);
+    const local_model = modelOf(local, user_model);
+    const env_model = env.get("HANU_MODEL") orelse local_model;
+    const entry = cfg.directory.get(final) orelse models.Entry{};
+    var items: std.ArrayList(Item) = .empty;
+    for (keys) |k| {
+        var source: []const u8 = "default";
+        if ((mem.eql(u8, k.name, "context_window") and entry.context_window != null) or
+            (mem.eql(u8, k.name, "context_budget") and entry.context_budget != null) or
+            (mem.eql(u8, k.name, "reasoning_effort") and entry.default_effort != null)) source = "models.json";
+        if (field(user, k.name) != null and (!k.per_model or mem.eql(u8, user_model, final))) source = "user";
+        if (field(local, k.name) != null and (!k.per_model or mem.eql(u8, local_model, final))) source = "project";
+        if (k.env) |name| if (env.get(name) != null and (!k.per_model or mem.eql(u8, env_model, final))) {
+            source = "env";
+        };
+        try items.append(arena, .{ .key = k.name, .value = try valueText(arena, cfg.settings, k.name), .source = source });
+    }
+    return items.items;
+}
+
+fn valueText(a: Allocator, s: Settings, name: []const u8) ![]const u8 {
+    if (mem.cutPrefix(u8, name, "retry.")) |sub| {
+        inline for (@typeInfo(RetryPatch).@"struct".field_names) |f| if (mem.eql(u8, f, sub)) return std.json.Stringify.valueAlloc(a, @field(s.retry, f), .{});
+        unreachable;
+    }
+    if (mem.eql(u8, name, "extra_headers")) {
+        var hidden: std.json.ObjectMap = .empty;
+        for (s.extra_headers) |h| try hidden.put(a, h.name, .{ .string = "<hidden>" });
+        return std.json.Stringify.valueAlloc(a, std.json.Value{ .object = hidden }, .{});
+    }
+    inline for (.{ "base_url", "api_key_env", "aa_api_key_env", "model", "reasoning_effort", "context_window", "context_budget", "theme", "transport", "store", "ws_soft_ttl_s", "ws_idle_ttl_s", "skills_dirs" }) |f|
+        if (mem.eql(u8, f, name)) return std.json.Stringify.valueAlloc(a, @field(s, f), .{});
+    unreachable;
+}
+
+pub const Target = enum { user, project };
+
+/// Write one key into the user or project config file after checking the file
+/// as that layer would load it. The project file never takes a user-only key.
+pub fn set(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, name: []const u8, text: []const u8, target: Target) !void {
+    const k = findKey(name) orelse return error.UnknownKey;
+    if (k.user_only and target == .project) return error.UserOnlyKey;
+    const home = absolute(env, "HOME") orelse "";
+    const path: files.Path = switch (target) {
+        .user => location(env, "XDG_CONFIG_HOME", home, ".config/hanu") orelse return error.MissingConfigHome,
+        .project => .{ .relative = ".hanu" },
+    };
+    const dir = try files.directory(io, project, path, true);
+    defer dir.close(io);
+    const old = dir.readFileAlloc(io, "config.json", arena, .limited(max_file)) catch |err| switch (err) {
+        error.FileNotFound => "{}",
+        else => return err,
+    };
+    var root = try std.json.parseFromSliceLeaky(std.json.Value, arena, old, .{});
+    if (root != .object) return error.InvalidConfig;
+    const value = try parseValue(arena, k, text);
+    if (mem.cutPrefix(u8, name, "retry.")) |sub| {
+        const slot = try root.object.getOrPut(arena, "retry");
+        if (!slot.found_existing or slot.value_ptr.* != .object) slot.value_ptr.* = .{ .object = .empty };
+        try slot.value_ptr.object.put(arena, sub, value);
+    } else try root.object.put(arena, name, value);
+    const bytes = try std.json.Stringify.valueAlloc(arena, root, .{ .whitespace = .indent_2 });
+    if (bytes.len >= max_file) return error.InvalidConfig;
+    var s: Settings = .{};
+    var layer: Layer = .{};
+    s.apply(arena, bytes, &layer, target == .user, .run) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
+    _ = validate(arena, s, .run) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
+    if (layer.effort) |v| if (std.meta.stringToEnum(models.Effort, v) == null) return error.InvalidConfig;
+    var file = try dir.createFileAtomic(io, "config.json", .{ .replace = true, .permissions = files.private });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, bytes);
+    try file.file.writeStreamingAll(io, "\n");
+    try file.file.sync(io);
+    try file.replace(io);
+}
+
+fn parseValue(a: Allocator, k: Key, text: []const u8) !std.json.Value {
+    return switch (k.kind) {
+        .string => .{ .string = text },
+        .integer => .{ .integer = std.math.cast(i64, std.fmt.parseUnsigned(u64, text, 10) catch return error.InvalidConfig) orelse return error.InvalidConfig },
+        .budget => blk: {
+            _ = try SoftBudget.parse(text);
+            break :blk .{ .number_string = text };
+        },
+        .float => blk: {
+            _ = std.fmt.parseFloat(f64, text) catch return error.InvalidConfig;
+            break :blk .{ .number_string = text };
+        },
+        .boolean => .{ .bool = parseBool(text) catch return error.InvalidConfig },
+        .list, .headers => blk: {
+            const v = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch return error.InvalidConfig;
+            const want: std.meta.Tag(std.json.Value) = if (k.kind == .list) .array else .object;
+            if (std.meta.activeTag(v) != want) return error.InvalidConfig;
+            break :blk v;
+        },
+    };
 }
 
 test {

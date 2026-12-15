@@ -87,7 +87,7 @@ def warning(raw, text):
 def ledger(lab, sd, name):
     meta, ctx, history = lab.snapshot(sd, name)
     journal = [n for line in (sd/'session.jsonl').read_text().splitlines() for n in json.loads(line)['nodes']]
-    assert history == journal  # linear selected branch; `hanu log` must not read the edited projection
+    assert history == journal  # linear selected branch; `hanu session log` must not read the edited projection
     kinds = [n['kind'] for n in history]
     assert [k['user_message']['text'] for k in kinds if 'user_message' in k] == PROMPTS
     receipts = {k['tool_exec']['call_id']: k['tool_exec']['head_tail_output'] for k in kinds if 'tool_exec' in k}
@@ -344,7 +344,7 @@ def full_suite():
         assert [b['last_cached'] for b in budgets] == [0, 0, 4]  # distinct final answer
         assert all(type(b['last_cached']) is int for b in budgets)
         args = ['--resume', row['session']]
-        tools = [n for n in lab.cli('log', row['session']) if 'tool_exec' in n['kind']]
+        tools = [n for n in lab.cli('session', 'log', row['session']) if 'tool_exec' in n['kind']]
         assert len(tools) == 2 and len(lab.wires) == 3
         for i, name in enumerate(zero_cases):
             receipt = outputs(lab.wires[i+1][1])[-1]
@@ -390,19 +390,19 @@ def costs():
             row, *_ = lab.cli('-p', 'Measure', '--json-events')
             sid = row['session']
             receipt = outputs(lab.wires[1][1])[0]['output'].splitlines()[-1]
-            detail = subprocess.run([exe, 'models', '--offline', '-m', 'fixture'], cwd=project,
+            detail = subprocess.run([exe, 'model', 'show', 'fixture', '--offline'], cwd=project,
                                     check=True, capture_output=True, text=True, timeout=10).stdout
             if name in ('unknown', 'known'):
-                print(f'{name}: hanu models --offline -m fixture\n{detail}{receipt}', flush=True)
+                print(f'{name}: hanu model show fixture --offline\n{detail}{receipt}', flush=True)
             assert f' cost={cost} ' in receipt, (name, receipt)
-            rows = lab.cli('models', '--offline', '-m', 'fixture', '--json')
+            rows = lab.cli('model', 'show', 'fixture', '--offline', '-f', 'json')
             model, = rows[0]['models']
             if rates is None:
-                assert 'price' not in detail and 'price' not in model, (detail, model)
+                assert re.search(r'^price +-$', detail, re.M) and 'price' not in model, (detail, model)
             else:
-                assert f'price={json.dumps(rates, separators=(",", ":"))} USD/M tokens' in detail, detail
+                assert re.search(r'^price +' + re.escape(json.dumps(rates, separators=(',', ':'))) + '$', detail, re.M), detail
                 assert model['price'] == rates and model['field_sources']['price'] == 'project', model
-            turns = [r['kind']['model_turn']['usage'] for r in lab.cli('log', sid) if 'model_turn' in r['kind']]
+            turns = [r['kind']['model_turn']['usage'] for r in lab.cli('session', 'log', sid) if 'model_turn' in r['kind']]
             assert turns[0]['cost_microusd'] == micro, turns
             assert turns[0]['cost_estimated'] == cost.startswith('~'), turns
             total = None if micro is None else sum(t['cost_microusd'] for t in turns)

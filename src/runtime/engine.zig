@@ -1350,6 +1350,7 @@ pub fn recent(r: *Runtime, a: A) ![]const m.BackgroundResult {
 }
 
 pub const log = Store.writeLog;
+pub const inventory = Store.inventory;
 
 const TestTrace = struct {
     working: usize = 0,

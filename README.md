@@ -44,25 +44,26 @@ By default Hanu connects to the OpenAI Responses API at `http://127.0.0.1:8317/v
 
 ```sh
 hanu probe                              # auto probes both WS and SSE; missing key: SKIP (exit 77), no request sent
-hanu models --refresh                   # Query and cache gateway models alongside local capability metadata
+hanu model list --refresh               # Query and cache gateway models alongside local capability metadata
 hanu                                    # Start TUI in default agent role; accepts an optional first message
 hanu advisor                            # Start TUI in Advisor role (~/.config/hanu/advisor.md, /bg & background tasks)
 hanu -p 'Explain how to run the tests'  # Print session ID and answer
 hanu -p 'List those tests' --json-events # JSONL event stream without OSC sequences
-hanu skills                             # List local Skills without making a model request
+hanu skill list                         # List local Skills without making a model request
+hanu config show                        # Show each setting and the layer that set it
 ```
 
 `--json-events` emits one `result` record per turn; control commands emit none. Its fields are `schema` (integer `1`), `status` (final turn status), `input_tokens` and `output_tokens` (metered totals across the turn), `duration_ms` (elapsed milliseconds), and `session_id`. Additive changes keep schema `1`; breaking changes increment it. Other events remain unversioned.
 
-`probe` makes a single attempt per selected transport; if credentials are present and any probe fails, it exits `1` (never `SKIP`). Run `hanu --help` for the full flag list (`--effort` is an alias for `--reasoning-effort`). Precedence is **CLI > `HANU_*` environment > `.hanu/config.json` > user config > built-in defaults**. User config is read from `$XDG_CONFIG_HOME/hanu/config.json` (when absolute), otherwise `$HOME/.config/hanu/config.json` (requires an absolute `HOME`). Optional static model metadata lives in `~/.config/hanu/models.json` and `.hanu/models.json`.
+`probe` makes a single attempt per selected transport; if credentials are present and any probe fails, it exits `1` (never `SKIP`). Run `hanu --help` for the full flag list (`--effort` is an alias for `--reasoning-effort`) and `hanu help OBJECT` for `session`, `model`, `skill` and `config`. Every `list` and `show` prints a table; add `-f json` for scripts and `-c COLUMN` (repeatable) to pick columns. `hanu config set KEY VALUE` writes the user config; `--project` writes `.hanu/config.json` and refuses the user-only keys above. Precedence is **CLI > `HANU_*` environment > `.hanu/config.json` > user config > built-in defaults**. User config is read from `$XDG_CONFIG_HOME/hanu/config.json` (when absolute), otherwise `$HOME/.config/hanu/config.json` (requires an absolute `HOME`). Optional static model metadata lives in `~/.config/hanu/models.json` and `.hanu/models.json`.
 
-Set a model's `price` in the catalog, for example `{"version":1,"models":{"my-model":{"price":{"input":1.25,"cached_input":0.125,"output":10}}}}`. Prices are USD per million tokens. If `cached_input` is omitted, cached tokens use the `input` rate. `hanu models` shows configured prices. The meter and `/context` show `?` for unknown cost, `$0` for known zero, and a `~` prefix if the provider omitted cache usage.
+Set a model's `price` in the catalog, for example `{"version":1,"models":{"my-model":{"price":{"input":1.25,"cached_input":0.125,"output":10}}}}`. Prices are USD per million tokens. If `cached_input` is omitted, cached tokens use the `input` rate. `hanu model show ID` and `hanu model list -c id -c price` show configured prices. The meter and `/context` show `?` for unknown cost, `$0` for known zero, and a `~` prefix if the provider omitted cache usage.
 
 The TUI ships with four built-in themes: `main` (default), `moon`, `dawn` (Rosé Pine), and light `mist`. Select one via `hanu --theme dawn`, `HANU_THEME`, or `"theme": "dawn"`. Custom JSON palettes can be placed at `~/.config/hanu/themes/<name>.json` and reloaded live with `/theme <name>`.
 
 ## Sessions & Interaction
 
-Run `hanu --resume <sid>` from the **original launch directory** to resume a session; the stable launch environment fingerprint and session role must match. If a crash leaves pending foreground or background effects (`EffectsUnknown`), inspect the workspace and external processes and run `/ack-effects` to unlock (no automatic rerun). `hanu log <sid>` scans and verifies the published lineage up to `head` read-only and outputs JSONL without loading model/retry config or credentials. Sessions are stored at `${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`; relative `XDG_DATA_HOME` is ignored, and without an absolute `HOME` persistence is unavailable.
+Run `hanu --resume <sid>` from the **original launch directory** to resume a session, or `hanu -c` to continue the newest one there; `-C DIR` (placed first) acts as if Hanu started in `DIR`. The stable launch environment fingerprint and session role must match. `-n NAME` names a new session and `--session-id ID` picks its ID. If a crash leaves pending foreground or background effects (`EffectsUnknown`), inspect the workspace and external processes and run `/ack-effects` to unlock (no automatic rerun). `hanu session list` shows the directory's sessions, newest activity first; `session show <sid>` shows one. `hanu session log <sid>` scans and verifies the published lineage up to `head` read-only and outputs JSONL without loading model/retry config or credentials. `session export <sid> [-f json|md]` reports the commands with exit codes, usage and the last answer without a model call, marking any journal line that fails verification as incomplete. `session rm <sid>` and `session prune --older 30d` never delete a running or starting session. Sessions are stored at `${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`; relative `XDG_DATA_HOME` is ignored, and without an absolute `HOME` persistence is unavailable.
 
 | Goal | In the TUI |
 |---|---|
