@@ -73,6 +73,7 @@ fn nodeId(s: []const u8) !m.NodeId {
 
 pub const Role = m.Role;
 pub const taskCli = Store.Handoff.cli;
+pub const taskRequest = m.task.request;
 pub const Identity = Store.Identity;
 pub const inspectIdentity = Store.inspectIdentity;
 pub const fingerprint = exec.snapshot.fingerprint;

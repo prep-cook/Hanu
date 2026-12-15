@@ -248,7 +248,7 @@ def soft_footer(resume):
 
 
 def soft_budget(lab, *, pty):
-    plain(lab, '-p', 'unused', '--context-budget', code=1, error='MissingOptionValue')
+    plain(lab, '-p', 'unused', '--context-budget', code=2, error="error: option '--context-budget' needs a value")
     ratio = ['--context-budget', '0.5', *CAP]
     first, *events = lab.cli(*ratio, '-p', 'SEED', '--json-events')
     sd = locate(first['session'])
