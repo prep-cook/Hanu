@@ -1548,7 +1548,6 @@ pub const HandoffRun = struct {
     cwd: []const u8,
     head: u64,
     git_start: anyerror!exec.GitState,
-    start_ns: i96,
 
     pub fn init(a: A, r: *const Runtime, cwd: []const u8, dest: ?[]const u8, exporting: bool) !HandoffRun {
         const dir = if (dest) |d|
@@ -1562,7 +1561,6 @@ pub const HandoffRun = struct {
             .nonce = std.fmt.bytesToHex(nonce, .lower),
             .cwd = cwd,
             .head = @backingInt(r.session.meta.head),
-            .start_ns = Io.Clock.real.now(r.io).toNanoseconds(),
             .git_start = if (exporting) exec.gitState(a, r.io, r.base, cwd, null) else error.Disabled,
         };
     }
@@ -1582,7 +1580,12 @@ pub const HandoffRun = struct {
 
 pub const HandoffPaths = struct { json: []const u8, md: []const u8 };
 
-pub fn writeHandoff(r: *const Runtime, a: A, info: *const HandoffRun, turn: u64, status: []const u8, reason: m.StopReason, unknown: bool, crossed: []const m.LimitKind) !HandoffPaths {
+pub fn turnNote(r: *const Runtime, a: A, since_ns: i96) ?[]const u8 {
+    const path = r.note_file orelse return null;
+    return Store.fs.readNote(a, r.io, .cwd(), path, since_ns) catch null;
+}
+
+pub fn writeHandoff(r: *const Runtime, a: A, info: *const HandoffRun, turn: u64, status: []const u8, reason: m.StopReason, unknown: bool, crossed: []const m.LimitKind, note: ?[]const u8) !HandoffPaths {
     const dir = try Io.Dir.cwd().createDirPathOpen(r.io, info.dir, .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true, .follow_symlinks = false } });
     defer dir.close(r.io);
     var facts: inventory.RunFacts = .{
@@ -1592,10 +1595,10 @@ pub fn writeHandoff(r: *const Runtime, a: A, info: *const HandoffRun, turn: u64,
         .stop_reason = reason,
         .effects_unknown = unknown,
         .limits_crossed = crossed,
+        .note = note,
         .usage = .{ .own = r.spend, .children_cost_microusd = r.costs().children, .elapsed_ms = r.elapsedMs() },
     };
     if (info.changed(a, r)) |files| facts.changed_files = files else |err| facts.changed_files_error = @errorName(err);
-    if (r.note_file) |path| facts.note = try inventory.readNote(a, r.io, dir, Io.Dir.path.basename(path), info.start_ns);
     const sv = try inventory.read(a, r.io, r.session.dir);
     const h = try inventory.handoffOf(a, r.opts.session_id, &sv, facts);
     const stem = try a.print("{s}-t{d}", .{ info.nonce, turn });

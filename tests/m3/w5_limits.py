@@ -108,6 +108,7 @@ with Lab('handoff', handover) as lab:
     rows = lab.cli(*args, '--max-turns', '1', '--handoff-note', '--handoff', 'out', '--heartbeat', '1s')
     start, result = rows[0]['start'], rows[-1]['result']
     assert start['handoff_note'] and start['handoff_dir'] == str(project / 'out')
+    assert start['note_file'] == result['note_file']
     beat = next(r['heartbeat'] for r in rows if 'heartbeat' in r and r['heartbeat']['phase'] == 'tool')
     assert beat['turn'] == 1 and beat['call_id'] == 'c1' and beat['quiet_ms'] >= 1000
     assert len(lab.wires) == 3 and result['stop_reason'] == 'turn_limit'
@@ -128,6 +129,7 @@ with Lab('hard-no-note', lambda *_: ([complete('one', tool('hard', 'test -z "${H
     config.write_text(json.dumps({**json.loads(config.read_text()), 'handoff_note': True}))
     rows = lab.cli(*args, '--hard-limits', '--max-turns', '1', code=3)
     assert not rows[0]['start']['handoff_note'] and len(lab.wires) == 1
+    assert rows[0]['start']['note_file'] is None and rows[-1]['result']['note_file'] is None
     assert json.loads(pathlib.Path(rows[-1]['result']['handoff']['json']).read_text())['commands'][0]['exit_code'] == 0
 
 with Lab('note-only', handover) as lab:
@@ -137,6 +139,7 @@ with Lab('note-only', handover) as lab:
     assert rows[0]['start']['handoff_note'] and rows[-1]['result']['handoff'] is None
     note, = (project / 'notes').iterdir()
     assert note.name.endswith('-note.md') and note.read_text() == 'Tests left: run make\n'
+    assert rows[0]['start']['note_file'] == rows[-1]['result']['note_file'] == str(note)
 
 with Lab('plain-beat', handover) as lab:
     plain = subprocess.run([exe, '-p', 'go', '--heartbeat', '1s', '--max-turns', '1', '--hard-limits', '--no-handoff'],

@@ -53,6 +53,7 @@ const Outcome = struct {
     reason: m.StopReason,
     failure: ?anyerror = null,
     handoff: ?rt.HandoffPaths = null,
+    note_file: ?[]const u8 = null,
     handoff_error: ?[]const u8 = null,
 
     fn unknown(o: Outcome) bool {
@@ -292,6 +293,7 @@ const View = struct {
             .limits = v.limits,
             .handoff = outcome.handoff,
             .handoff_error = outcome.handoff_error,
+            .note_file = outcome.note_file,
         } }, .{})});
         try v.out.flush();
     }
@@ -475,6 +477,7 @@ const Controller = struct {
         const r = c.r;
         const v = c.v;
         const start = Io.Clock.awake.now(r.io);
+        const note_since = if (r.note_file != null) Io.Clock.real.now(r.io).toNanoseconds() else 0;
         var ticker = if (v.heartbeat_ms) |ms| blk: {
             v.stream_lock.lockUncancelable(r.io);
             v.phase = .model;
@@ -513,10 +516,12 @@ const Controller = struct {
                 }
                 var ar = std.heap.ArenaAllocator.init(r.gpa);
                 defer ar.deinit();
+                const note = r.turnNote(ar.allocator(), note_since);
+                if (note != null) outcome.note_file = r.note_file;
                 if (outcome.reason != .done) {
                     outcome.handoff_error = c.handoff_error;
                     if (c.handoff) |run_info| {
-                        if (r.writeHandoff(ar.allocator(), run_info, c.turn_id, outcome.status, outcome.reason, outcome.unknown(), kinds[0..n])) |paths| {
+                        if (r.writeHandoff(ar.allocator(), run_info, c.turn_id, outcome.status, outcome.reason, outcome.unknown(), kinds[0..n], note)) |paths| {
                             outcome.handoff = paths;
                         } else |err| outcome.handoff_error = @errorName(err);
                     }
@@ -1018,6 +1023,7 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
                 .limits = view.limits,
                 .handoff_dir = if (c.handoff) |info| info.dir else null,
                 .handoff_note = engine.note_file != null,
+                .note_file = engine.note_file,
             } }, .{})});
             try launch.out.flush();
         } else {
