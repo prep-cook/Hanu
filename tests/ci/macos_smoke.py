@@ -54,9 +54,10 @@ def positive():
         return [packet], False
 
     with fx.Lab('positive', reply) as lab:
-        first, *events = lab.cli('-p', 'SMOKE', '--json-events', '--context-budget', '0.5',
-                                 '--context-window', '200000')
-        sid = first['session']
+        header, *events = lab.cli('-p', 'SMOKE', '--json-events', '--context-budget', '0.5',
+                                  '--context-window', '200000')
+        first = header['start']
+        sid = first['session_id']
         assert first['budget']['soft_budget'] == 100000 and first['budget']['capacity'] == 200000
         assert any(e.get('budget', {}).get('last_in') == 150000 for e in events)
         assert (lab.gets, lab.posts) == (1, 0)
@@ -110,13 +111,14 @@ wait "$child"'''
             out, err = p.communicate(timeout=10)
             assert p.returncode == 130, (p.returncode, out, err)
             events = [json.loads(line) for line in out.splitlines()]
-            result = events.pop()['result']
-            assert result['status'] == 'cancelled' and result['session_id'] == events[0]['session'], result
-            calls = events[-2]['interrupted']['calls']
+            result, = [e['result'] for e in events if 'result' in e]
+            sid = events[0]['start']['session_id']
+            assert result['stop_reason'] == 'cancelled' and result['session_id'] == sid, result
+            calls, = [e['interrupted']['calls'] for e in events if 'interrupted' in e]
             assert [(c['call_id'], c['state']) for c in calls] == [('live', 'cancelled')], calls
-            assert events[-1] == {'status': {'idle': {}}} and len(lab.wires) == 1, events[-3:]
+            assert events[-2:] == [{'result': result}, {'status': {'idle': {}}}] and len(lab.wires) == 1, events[-3:]
             sessions = Path(os.environ['XDG_DATA_HOME']) / 'hanu/sessions'
-            meta_file, = sessions.glob('*/' + events[0]['session'] + '/meta.json')
+            meta_file, = sessions.glob('*/' + sid + '/meta.json')
             meta = json.loads(meta_file.read_text())
             assert meta['status'] == 'idle' and not meta['intents'], meta
             fx.wait(lambda: group_gone(pgid), f'PGID {pgid} still present', timeout=3)

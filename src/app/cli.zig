@@ -323,6 +323,7 @@ pub fn start(a: std.mem.Allocator, argv: []const Text, tty: bool, out: *Writer, 
         else => |usage| {
             try report(err, usage, diag);
             try err.flush();
+            if (diag.ctx.action == .run and wantsJson(argv)) try @import("headless").writeStartError(out, usage);
             return .{ .exit = 2 };
         },
     };
@@ -333,6 +334,32 @@ pub fn start(a: std.mem.Allocator, argv: []const Text, tty: bool, out: *Writer, 
     }
     try out.flush();
     return .{ .exit = 0 };
+}
+
+// The parser may fail before it reaches --json-events. Skip option operands
+// so a literal prompt or value named --json-events cannot select the protocol.
+fn wantsJson(argv: []const Text) bool {
+    var i: usize = 1;
+    if (i + 1 < argv.len and options.get(argv[i]) == .cwd and !optionWord(argv[i + 1])) i += 2;
+    if (i < argv.len) {
+        if (std.meta.stringToEnum(Object, argv[i]) != null) return false;
+        if (std.meta.stringToEnum(Verb, argv[i])) |verb| switch (verb) {
+            .agent, .advisor => i += 1,
+            else => return false,
+        };
+    }
+    while (i < argv.len) : (i += 1) {
+        const opt = options.get(argv[i]) orelse continue;
+        switch (opt) {
+            .events => return true,
+            .literal => return false,
+            .once => i += 1,
+            else => if (takesValue(.{}, opt) and i + 1 < argv.len and !optionWord(argv[i + 1])) {
+                i += 1;
+            },
+        }
+    }
+    return false;
 }
 
 fn allows(x: Ctx, opt: Option) bool {
@@ -565,7 +592,7 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
         diag.other = spelled.get(pair[1]);
         return error.ConflictingOptions;
     };
-    if (args.action == .run and args.session == null and !args.cont and args.prompt == null and (!tty or args.json)) return error.MissingPrompt;
+    if (args.action == .run and args.session == null and !args.cont and args.prompt == null and !tty and !args.json) return error.MissingPrompt;
     args.flags = flags.items;
     return args;
 }
@@ -774,7 +801,7 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
             try w.print("error: option '{f}' is given more than once\n", .{quoted(d.arg)}),
         error.ConflictingOptions => try w.print("error: '{s}' and '{s}' cannot be combined\n", .{ d.arg, d.other }),
         error.UnexpectedArgument => try w.print("error: unexpected argument '{f}'\n", .{quoted(d.arg)}),
-        error.MissingPrompt => try w.writeAll("error: no prompt: use -p PROMPT or --resume SESSION\n"),
+        error.MissingPrompt => try w.writeAll("error: no prompt: use -p PROMPT, --json-events or --resume SESSION\n"),
         error.InvalidSession => try w.print("error: invalid session id '{f}'\n", .{quoted(d.arg)}),
         error.InvalidConfig => try w.print("error: invalid model id '{f}'\n", .{quoted(d.arg)}),
         error.MissingTaskCommand => try w.writeAll("error: missing task command: watch, ls or cancel\n"),
@@ -944,9 +971,9 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\  hanu advisor                         TUI as the Advisor (+ ~/.config/hanu/advisor.md)
     \\  hanu -n NAME | --session-id ID       name a new session or choose its id
     \\
-    \\One-shot
-    \\  hanu -p 'explain how tests run'      print the session id and answer, then exit
-    \\  hanu -p 'list tests' --json-events   JSONL events without OSC sequences
+    \\Headless
+    \\  hanu -p 'explain how tests run'      print only the final answer to stdout
+    \\  hanu --json-events                   read JSONL from stdin and write JSONL events
     \\
     \\Sessions (kept per launch directory; -C DIR picks another)
     \\  hanu -c                              continue the newest session here
@@ -984,14 +1011,14 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\  HANU_WS_IDLE_TTL_S
     \\Precedence: CLI > HANU_* environment > .hanu/config.json > ~/.config/hanu/config.json
     \\User-only keys: base_url, api_key_env, extra_headers, aa_api_key_env (not in .hanu/config.json)
-    \\Exit codes: 0 ok, 1 failure, 2 usage error, 77 skipped (no API key), 130 cancelled
+    \\Exit codes: 0 ok, 1 failure, 2 usage error, 4 unknown effects, 77 no API key, 130 cancelled
     \\
 ;
 
 const chat_options =
     \\Options
-    \\  -p PROMPT              run one turn, print the session id and answer, then exit
-    \\  --json-events          print JSONL events without OSC sequences
+    \\  -p PROMPT              run one plain turn or start the first JSONL turn
+    \\  --json-events          read JSONL from non-terminal stdin; emit JSONL without OSC
     \\  --resume SESSION       resume a session ('hanu session list' shows them)
     \\  -c, --continue         resume the newest session of this directory
     \\  -n, --name NAME        name a new session (shown by 'hanu session list')
@@ -1011,7 +1038,8 @@ const chat_options =
 
 const agent_help =
     \\Usage: hanu [-C DIR] [agent] [options] [FIRST_MESSAGE]
-    \\       hanu [agent] -p PROMPT [--json-events] [options]
+    \\       hanu [agent] -p PROMPT [options]
+    \\       hanu [agent] --json-events [-p PROMPT] [options]
     \\       hanu [agent] --resume SESSION|-c [-p PROMPT] [--json-events] [options]
     \\
     \\Chat in the default agent role: the TUI on a terminal, or one turn with -p.
@@ -1028,7 +1056,8 @@ const agent_help =
 
 const advisor_help =
     \\Usage: hanu [-C DIR] advisor [options] [FIRST_MESSAGE]
-    \\       hanu advisor -p PROMPT [--json-events] [options]
+    \\       hanu advisor -p PROMPT [options]
+    \\       hanu advisor --json-events [-p PROMPT] [options]
     \\       hanu advisor --resume SESSION|-c [-p PROMPT] [--json-events] [options]
     \\
     \\Chat in the Advisor role: the Advisor prompt plus ~/.config/hanu/advisor.md.
@@ -1334,6 +1363,7 @@ test "chat lines parse as before" {
         .{ .argv = &.{ "hanu", "advisor" }, .tty = true, .action = .run, .role = .advisor },
         .{ .argv = &.{ "hanu", "-p", "explain" }, .action = .run, .prompt = "explain", .once = true },
         .{ .argv = &.{ "hanu", "-p", "list", "--json-events" }, .action = .run, .prompt = "list", .once = true, .json = true },
+        .{ .argv = &.{ "hanu", "--json-events" }, .action = .run, .json = true },
         .{ .argv = &.{ "hanu", "--resume", "sid" }, .action = .run, .session = "sid" },
         .{ .argv = &.{ "hanu", "--resume", "sid", "-p", "/rewind 3" }, .action = .run, .session = "sid", .prompt = "/rewind 3", .once = true },
         .{ .argv = &.{ "hanu", "--model", "m", "--effort", "high", "-p", "x" }, .action = .run, .prompt = "x", .once = true, .flags = &.{ "--model", "m", "--effort", "high" } },
@@ -1433,7 +1463,7 @@ test "chat usage errors name the argument, suggest a near match and exit 2 on st
         .{ .argv = &.{ "hanu", "--xyzzy" }, .err = "error: unknown option '--xyzzy'\n" ++ hint },
         .{ .argv = &.{ "hanu", "-v" }, .err = "error: unknown option '-v'\nDid you mean '-V'?\n" ++ hint },
         .{ .argv = &.{ "hanu", "--theme" }, .tty = true, .err = "error: option '--theme' needs a value\n" ++ hint },
-        .{ .argv = &.{ "hanu", "agent" }, .err = "error: no prompt: use -p PROMPT or --resume SESSION\nRun 'hanu agent --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "agent" }, .err = "error: no prompt: use -p PROMPT, --json-events or --resume SESSION\nRun 'hanu agent --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "-p", "x", "extra" }, .err = "error: unexpected argument 'extra'\n" ++ hint },
         .{ .argv = &.{ "hanu", "--resume", "a/b" }, .err = "error: invalid session id 'a/b'\n" ++ hint },
     };

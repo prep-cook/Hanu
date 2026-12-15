@@ -6,18 +6,20 @@ const p = @import("hanu_provider");
 const Io = std.Io;
 const Q = @This();
 
+pub const steering_bound = 16;
+pub const CommandMode = enum { all, live, steering, controls };
+
 pub const Inspect = enum { tree, context };
 pub const Background = union(enum) { list, all, cancel: m.task.Id };
 
 pub const Input = struct {
-    id: u64 = 0, // stamped under the mailbox lock, zero for plain headless steering
+    id: u64 = 0, // stamped under the mailbox lock for queued submissions
     text: []const u8,
     raw: ?[]const u8 = null,
 };
 
 pub const Command = union(enum) {
     bg: Background,
-    invalid_control,
     cancel,
     clear,
     segment,
@@ -80,6 +82,7 @@ completion_seq: u64 = 0,
 observed_seq: u64 = 0,
 completed: [4]struct { ms: i64 = 0, seq: u64 = 0 } = @splat(.{}),
 expected: [4]?m.task.Token = @splat(null),
+defer_navigation: bool = false,
 
 fn urgent(e: Event) bool {
     return e.data == .command and switch (e.data.command) {
@@ -119,7 +122,7 @@ pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
             .command => |*cmd| switch (cmd.*) {
                 .enqueue => |*v| {
                     if (v.text.len > 65536 or (v.raw != null and v.raw.?.len > 65536)) return error.MessageTooLong;
-                    if (q.input_count == 16) return error.SteeringFull;
+                    if (q.input_count == steering_bound) return error.SteeringFull;
                     v.text = try g.dupe(u8, v.text);
                     if (v.raw) |raw| v.raw = try g.dupe(u8, raw);
                     q.input_seq = try std.math.add(u64, q.input_seq, 1);
@@ -217,7 +220,7 @@ pub fn discardInputs(q: *Q, io: Io, a: std.mem.Allocator) void {
     while (i > 0) {
         i -= 1;
         const data = q.items[i].data;
-        if (data == .command and (data.command == .enqueue or data.command == .recall)) q.remove(i).release(a);
+        if (data == .command and (data.command == .steer or data.command == .enqueue or data.command == .recall)) q.remove(i).release(a);
     }
     q.input_tail = 0;
     q.input_count = 0;
@@ -227,34 +230,64 @@ pub fn discardInputs(q: *Q, io: Io, a: std.mem.Allocator) void {
 pub fn hasPendingWork(q: *Q, io: Io) bool {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
-    return q.ready_mask != 0 or q.hasCommandsLocked();
+    return q.ready_mask != 0 or q.cancel_pending or q.commandIndex(.live) != null;
 }
 
 pub fn hasCommands(q: *Q, io: Io) bool {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
-    return q.hasCommandsLocked();
+    return q.cancel_pending or q.commandIndex(.all) != null;
 }
 
-fn hasCommandsLocked(q: *Q) bool {
-    if (q.cancel_pending) return true;
-    for (q.items[0..q.len]) |e| if (e.data == .command) return true;
+pub fn hasSteering(q: *Q, io: Io) bool {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    for (q.items[0..q.len]) |e| {
+        if (e.data == .command and (e.data.command == .steer or e.data.command == .enqueue)) return true;
+    }
     return false;
 }
 
 pub fn popCommand(q: *Q, io: Io) ?Event {
-    q.mutex.lockUncancelable(io);
-    defer q.mutex.unlock(io);
-    return q.commandLocked();
+    return q.popCommandMatching(io, .all);
 }
 
-fn commandLocked(q: *Q) ?Event {
+pub fn popCommandMatching(q: *Q, io: Io, mode: CommandMode) ?Event {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    return q.commandLocked(mode);
+}
+
+fn commandIndex(q: *Q, mode: CommandMode) ?usize {
+    var deferred = false;
+    for (q.items[0..q.len], 0..) |e, i| {
+        if (e.data != .command) continue;
+        const cmd = e.data.command;
+        switch (mode) {
+            .all => return i,
+            .steering => return if (cmd == .steer or cmd == .enqueue) i else null,
+            .controls => return if (cmd == .steer or cmd == .enqueue) null else i,
+            .live => {
+                if (q.defer_navigation and switch (cmd) {
+                    .rewind, .branch, .clear, .segment => true,
+                    else => false,
+                }) deferred = true;
+                // Navigation and its successors wait for the result. Cancel can
+                // still stop the current worker without moving the selected head.
+                if (!deferred or cmd == .cancel) return i;
+            },
+        }
+    }
+    return null;
+}
+
+fn commandLocked(q: *Q, mode: CommandMode) ?Event {
     if (q.cancel_pending) {
+        if (mode == .steering) return null;
         q.cancel_pending = false;
         return .{ .key = .{ .epoch = .initial, .attempt = 0 }, .data = .{ .command = .cancel } };
     }
-    for (q.items[0..q.len], 0..) |e, i| if (e.data == .command) return q.remove(i);
-    return null;
+    return if (q.commandIndex(mode)) |i| q.remove(i) else null;
 }
 
 // A notification is not a receipt: leave the level intact for collect.
@@ -269,7 +302,7 @@ pub fn take(q: *Q, io: Io, want: Kind, joining: bool) !Event {
     defer q.mutex.unlock(io);
     while (true) {
         if (!joining) {
-            if (q.commandLocked()) |e| return e;
+            if (q.commandLocked(.live)) |e| return e;
             if (q.edgeLocked()) |e| return e;
         }
         for (q.items[0..q.len], 0..) |e, i| switch (e.data) {

@@ -203,6 +203,7 @@ test "complete OSC records: standard base64, clear outside L0 and escaped file U
     defer ar.deinit();
     const a = ar.allocator();
     try t.expectEqualStrings("\x1b]7501;state=blocked:app=hanu:kind=auth:msg=T0s=" ++ st, try status(a, .{ .blocked = .{ .kind = .auth, .msg = "O\x1b\r\nK" } }));
+    try t.expectEqualStrings("\x1b]7501;state=blocked:app=hanu:kind=limit" ++ st, try status(a, .{ .blocked = .{ .kind = .limit } }));
     try t.expectEqualStrings("\x1b]7501;state=working:app=hanu:progress=100" ++ st, try status(a, .{ .working = .{ .progress = 255 } }));
     try t.expectEqualStrings("\x1b]7;file://local/a%20b%23%25%E7%95%8C" ++ st, try cwd(a, "local", "/a b#%界"));
     try t.expectEqualStrings("\x1b]2;ab" ++ st, try title(a, "a\x07\x1bb"));

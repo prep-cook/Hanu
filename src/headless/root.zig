@@ -9,27 +9,93 @@ const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
 const proto = @import("term_proto");
 
+const schema = 2;
+const Status = std.meta.Tag(m.ProgramStatus);
+
+pub const Launch = struct {
+    version: []const u8,
+    resumed: bool = false,
+    prompt: ?[]const u8 = null,
+    json: bool = false,
+    in: Io.File = Io.File.stdin(),
+    out: *Io.Writer,
+    err: *Io.Writer,
+};
+
+pub fn startCode(err: anyerror) u8 {
+    return switch (err) {
+        error.MissingCredential => 77,
+        error.InvalidCommand, error.TuiOnly => 2,
+        else => 1,
+    };
+}
+
+pub fn writeStartError(out: *Io.Writer, err: anyerror) !void {
+    try out.print("{f}\n", .{std.json.fmt(.{ .start_error = .{
+        .schema = schema,
+        .code = @errorName(err),
+        .message = switch (err) {
+            error.MissingCredential => "missing credential; no request sent",
+            else => @errorName(err),
+        },
+    } }, .{})});
+    try out.flush();
+}
+
+const Outcome = struct {
+    code: u8,
+    status: []const u8,
+    reason: m.StopReason,
+    failure: ?anyerror = null,
+
+    fn of(result: anyerror!void, terminal: ?Status) Outcome {
+        if (result) |_| return .{ .code = 0, .status = if (terminal) |tag| @tagName(tag) else "done", .reason = .done } else |err| return switch (err) {
+            error.Canceled => .{ .code = 130, .status = "cancelled", .reason = .cancelled },
+            error.EffectsUnknown => .{ .code = 4, .status = "error", .reason = .@"error", .failure = err },
+            else => .{ .code = 1, .status = if (terminal == .blocked) "blocked" else "error", .reason = .@"error", .failure = err },
+        };
+    }
+};
+
 const View = struct {
     a: std.mem.Allocator,
+    io: Io,
     out: *Io.Writer,
+    err: *Io.Writer,
     tty: ?*Io.Writer,
     host: []const u8,
     json: bool,
-    terminal_status: ?std.meta.Tag(m.ProgramStatus) = null,
+    stream_lock: Io.Mutex = .init,
+    terminal_status: ?Status = null,
     turn_usage: m.MeterSnapshot = .{},
+    calls_in_batch: usize = 0,
+    answer: std.ArrayList(u8) = .empty,
     // Execution is serial. Only retain the most recent call, never borrowed
     // preview bytes: runtime repeats tool_call immediately before tool_started.
     call: std.ArrayList(u8) = .empty,
     id_len: usize = 0,
 
     fn line(v: *View, a: std.mem.Allocator, text: []const u8) !void {
-        try v.out.writeAll(try proto.printable(a, text));
-        try v.out.writeByte('\n');
+        try v.err.writeAll(try proto.printable(a, text));
+        try v.err.writeByte('\n');
+    }
+
+    fn finishAnswer(v: *View, w: *Io.Writer) !void {
+        if (v.answer.items.len == 0) return;
+        try w.writeAll(v.answer.items);
+        try w.writeByte('\n');
+        try w.flush();
+        v.answer.clearRetainingCapacity();
     }
 
     fn plain(v: *View, a: std.mem.Allocator, e: rt.Report) !void {
         const text = switch (e) {
+            .connecting => {
+                v.calls_in_batch = 0;
+                return v.finishAnswer(v.err);
+            },
             .tool_call => |c| {
+                v.calls_in_batch += 1;
                 v.call.clearRetainingCapacity();
                 try v.call.appendSlice(v.a, c.call_id); // provider caps IDs at 256 bytes
                 v.id_len = c.call_id.len;
@@ -56,7 +122,10 @@ const View = struct {
                     .log_incomplete = r.log_incomplete,
                 });
             },
-            .answer => |answer| answer,
+            .answer => |text| blk: {
+                if (v.calls_in_batch != 0) break :blk text;
+                return v.answer.appendSlice(v.a, try proto.printable(a, text));
+            },
             .background_result => |result| try m.feedback.background(a, result),
             .effects_unknown => |lost| try m.feedback.unknownBackground(a, lost.bg_id),
             .turn_incomplete => |turn| {
@@ -96,7 +165,9 @@ const View = struct {
     fn emit(ptr: *anyopaque, e: rt.Report) !void {
         if (e == .published) return; // frontend bookkeeping, not part of the headless output
         const v: *View = @ptrCast(@alignCast(ptr));
-        if (v.json and e == .status) switch (e.status) {
+        v.stream_lock.lockUncancelable(v.io);
+        defer v.stream_lock.unlock(v.io);
+        if (e == .status) switch (e.status) {
             .done, .blocked, .@"error" => v.terminal_status = std.meta.activeTag(e.status),
             .working => v.terminal_status = null, // a settlement pause can precede work
             .idle => {},
@@ -104,8 +175,13 @@ const View = struct {
         var ar = std.heap.ArenaAllocator.init(v.a);
         defer ar.deinit();
         const a = ar.allocator();
-        if (v.json) try v.out.print("{f}\n", .{std.json.fmt(e, .{})}) else try v.plain(a, e);
-        try v.out.flush();
+        if (v.json) {
+            try v.out.print("{f}\n", .{std.json.fmt(e, .{})});
+            try v.out.flush();
+        } else {
+            try v.plain(a, e);
+            try v.err.flush();
+        }
         if (v.tty) |w| {
             switch (e) {
                 .status => |s| try w.writeAll(try proto.status(a, s)),
@@ -119,62 +195,325 @@ const View = struct {
         }
     }
 
-    fn writeResult(v: *View, outcome: anyerror!void, duration_ms: u64, session_id: []const u8) !void {
-        const status = if (outcome == error.Canceled) "cancelled" else if (v.terminal_status) |tag| @tagName(tag) else if (outcome) |_| "idle" else |_| "error";
+    fn writeResult(v: *View, outcome: Outcome, duration_ms: u64, turn: u64, r: *const rt) !void {
+        v.stream_lock.lockUncancelable(v.io);
+        defer v.stream_lock.unlock(v.io);
         try v.out.print("{f}\n", .{std.json.fmt(.{ .result = .{
-            .schema = 1,
-            .status = status,
+            .schema = schema,
+            .turn = turn,
+            .status = outcome.status,
+            .stop_reason = outcome.reason,
+            .effects_unknown = if (outcome.failure) |err| err == error.EffectsUnknown else false,
+            .@"error" = if (outcome.failure) |err| @errorName(err) else null,
+            .limits_crossed = [0][]const u8{},
             .input_tokens = v.turn_usage.input,
             .output_tokens = v.turn_usage.output,
+            .cached_tokens = v.turn_usage.cached,
+            .cost_microusd = v.turn_usage.cost_microusd,
             .duration_ms = duration_ms,
-            .session_id = session_id,
+            .session_id = r.opts.session_id,
+            .head = @backingInt(r.session.meta.head),
+            .limits = null,
+            .handoff = null,
+            .handoff_error = null,
         } }, .{})});
         try v.out.flush();
     }
 };
 
-fn parse(line: []const u8) !rt.Command {
-    return try rt.control(line) orelse .{ .steer = line };
-}
+const Pending = struct {
+    command: rt.Command,
+    text: ?[]const u8 = null,
+    for_start: bool = false,
 
-fn input(r: *rt) error{TuiOnly}!void {
-    var buf: [4096]u8 = undefined;
-    var line: std.ArrayList(u8) = .empty;
-    defer line.deinit(r.gpa);
-    var overflow = false;
-    var refused = false;
-    while (true) {
-        const n = Io.File.stdin().readStreaming(r.io, &.{&buf}) catch break;
-        if (n == 0) break;
-        for (buf[0..n]) |b| switch (b) {
-            0x1b, 3, '\n' => {
-                defer {
-                    line.clearRetainingCapacity();
-                    overflow = false;
-                }
-                if (b != '\n') {
-                    r.post(.cancel) catch return;
-                    continue;
-                }
-                const text = std.mem.trimEnd(u8, line.items, "\r");
-                if (overflow or text.len == 0) continue;
-                const command = parse(text) catch |err| switch (err) {
-                    error.TuiOnly => {
-                        // Reject the line, not the rest of stdin (notably a later /cancel).
-                        refused = true;
-                        continue;
-                    },
-                    else => .invalid_control,
-                };
-                r.post(command) catch |err| if (err != error.QueueFull) return;
+    fn copy(a: std.mem.Allocator, cmd: rt.Command) !Pending {
+        return switch (cmd) {
+            .steer => |text| blk: {
+                const owned = try a.dupe(u8, text);
+                break :blk .{ .command = .{ .steer = owned }, .text = owned };
             },
-            else => {
-                if (line.items.len >= 65536) overflow = true;
-                if (!overflow) line.append(r.gpa, b) catch return;
+            .branch => |branch| blk: {
+                const owned = try a.dupe(u8, branch.name);
+                break :blk .{ .command = .{ .branch = .{ .name = owned, .head = branch.head } }, .text = owned };
             },
+            else => .{ .command = cmd },
         };
     }
-    if (refused) return error.TuiOnly;
+
+    fn free(p: Pending, a: std.mem.Allocator) void {
+        if (p.text) |text| a.free(text);
+    }
+};
+
+const Controller = struct {
+    r: *rt,
+    v: *View,
+    turn_lock: Io.Mutex = .init,
+    changed: Io.Condition = .init,
+    pending: [rt.steering_bound]Pending = undefined,
+    first: usize = 0,
+    len: usize = 0,
+    active: bool = false,
+    starting: bool = false,
+    cancel_posted: bool = false,
+    eof: bool = false,
+    interrupted: bool = false,
+    turn_id: u64 = 0,
+
+    fn deinit(c: *Controller) void {
+        while (c.len != 0) c.pop().free(c.r.gpa);
+    }
+
+    fn pop(c: *Controller) Pending {
+        const line = c.pending[c.first];
+        c.first = (c.first + 1) % c.pending.len;
+        c.len -= 1;
+        return line;
+    }
+
+    fn submit(c: *Controller, cmd: rt.Command) !void {
+        const io = c.r.io;
+        try c.turn_lock.lock(io);
+        defer c.turn_lock.unlock(io);
+        if (cmd == .cancel) {
+            if (!c.active) return View.emit(c.v, .{ .diagnostic = "NoActiveTurn" });
+            return c.requestCancel();
+        }
+        while (c.len == c.pending.len) try c.changed.wait(io, &c.turn_lock);
+        // New input must not overtake rows already waiting for their own turn.
+        if (c.active and !c.starting and !c.cancel_posted and c.len == 0) {
+            if (c.post(cmd)) |_| return else |err| switch (err) {
+                error.QueueFull, error.SteeringFull => {},
+                else => return err,
+            }
+        }
+        var p = try Pending.copy(c.r.gpa, cmd);
+        if (cmd == .steer and !c.active and !c.hasPendingUser() and !c.r.queue.hasSteering(io)) {
+            c.active = true;
+            c.starting = true;
+        }
+        p.for_start = c.starting and !c.cancel_posted;
+        c.pending[(c.first + c.len) % c.pending.len] = p;
+        c.len += 1;
+        c.changed.broadcast(io);
+    }
+
+    fn post(c: *Controller, cmd: rt.Command) !void {
+        // Reserve the same capacity in flight and in runtime steering.
+        try c.r.post(if (cmd == .steer) .{ .enqueue = .{ .text = cmd.steer } } else cmd);
+    }
+
+    fn hasPendingUser(c: *const Controller) bool {
+        for (0..c.len) |i| {
+            if (c.pending[(c.first + i) % c.pending.len].command == .steer) return true;
+        }
+        return false;
+    }
+
+    fn requestCancel(c: *Controller) !void {
+        if (c.cancel_posted) return;
+        // Earlier idle controls still own the mailbox until the start is claimed.
+        if (!c.starting) try c.r.post(.cancel);
+        c.cancel_posted = true;
+    }
+
+    fn finishInput(c: *Controller) void {
+        const io = c.r.io;
+        c.turn_lock.lockUncancelable(io);
+        defer c.turn_lock.unlock(io);
+        c.eof = true;
+        c.changed.broadcast(io);
+    }
+
+    fn interrupt(c: *Controller) !void {
+        const io = c.r.io;
+        c.turn_lock.lockUncancelable(io);
+        defer c.turn_lock.unlock(io);
+        c.interrupted = true;
+        c.changed.broadcast(io);
+        if (c.active) try c.requestCancel();
+    }
+
+    fn turn(c: *Controller, initial: ?[]const u8) !u8 {
+        const r = c.r;
+        const v = c.v;
+        const start = Io.Clock.awake.now(r.io);
+        c.turn_id += 1;
+        v.turn_usage = .{};
+        v.terminal_status = null;
+        var prompt = initial;
+        while (true) {
+            const ran = r.run(.human, prompt);
+            prompt = null;
+            {
+                c.turn_lock.lockUncancelable(r.io);
+                defer c.turn_lock.unlock(r.io);
+                const succeeded = if (ran) |_| true else |_| false;
+                if (succeeded and !c.cancel_posted and try r.takeSteering()) continue;
+                // A late cancel can sit behind steering in the mailbox. Remove
+                // that turn's input so drain cannot stop before the cancel.
+                if (c.cancel_posted) r.clearInputs();
+                const outcome = Outcome.of(if (succeeded and c.cancel_posted) error.Canceled else ran, v.terminal_status);
+                const elapsed = start.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds();
+                try v.writeResult(outcome, @intCast(elapsed), c.turn_id, r);
+                c.active = false;
+                c.cancel_posted = false;
+                return outcome.code;
+            }
+        }
+    }
+
+    const Work = union(enum) { steering, line: Pending };
+
+    fn next(c: *Controller) !?Work {
+        const r = c.r;
+        try c.turn_lock.lock(r.io);
+        defer c.turn_lock.unlock(r.io);
+        if (c.interrupted) return null;
+        if (!c.starting and try r.takeSteering()) {
+            c.active = true;
+            return .steering;
+        }
+        while (c.len == 0 and !c.eof and !c.interrupted) try c.changed.wait(r.io, &c.turn_lock);
+        if (c.interrupted or c.len == 0) return null;
+        const p = c.pop();
+        errdefer p.free(r.gpa);
+        if (p.command == .steer) {
+            c.active = true;
+            if (p.for_start) {
+                while (c.len != 0 and c.pending[c.first].for_start) {
+                    const follow = c.pop();
+                    defer follow.free(r.gpa);
+                    try c.post(follow.command);
+                }
+                c.starting = false;
+                if (c.cancel_posted) try r.post(.cancel);
+            }
+        }
+        c.changed.broadcast(r.io);
+        return .{ .line = p };
+    }
+
+    fn drain(c: *Controller) !void {
+        while (true) {
+            c.r.drainCommands() catch |err| switch (err) {
+                error.NotCommittedBoundary, error.TaskUnavailable, error.EffectsUnknown => {
+                    try View.emit(c.v, .{ .diagnostic = @errorName(err) });
+                    continue;
+                },
+                else => return err,
+            };
+            return;
+        }
+    }
+
+    fn driveJson(c: *Controller, initial: ?[]const u8) !u8 {
+        var code: u8 = 0;
+        if (initial) |prompt| {
+            code = try c.turn(prompt);
+            try c.drain();
+        }
+        while (try c.next()) |work| switch (work) {
+            .steering => {
+                code = try c.turn(null);
+                try c.drain();
+            },
+            .line => |p| {
+                defer p.free(c.r.gpa);
+                switch (p.command) {
+                    .steer => |text| code = try c.turn(text),
+                    else => try c.r.post(p.command),
+                }
+                try c.drain();
+            },
+        };
+        return code;
+    }
+};
+
+const json_line_max = 256 * 1024;
+const user_max = 64 * 1024;
+
+fn jsonString(token: std.json.Token) ?[]const u8 {
+    return switch (token) {
+        .string => |s| s,
+        .allocated_string => |s| s,
+        else => null,
+    };
+}
+
+fn jsonCommand(a: std.mem.Allocator, line: []const u8) !rt.Command {
+    var scan = std.json.Scanner.initCompleteInput(a, line);
+    defer scan.deinit();
+    if (try scan.next() != .object_begin) return error.ExpectedOneKey;
+    const key = jsonString(try scan.nextAlloc(a, .alloc_if_needed)) orelse return error.ExpectedOneKey;
+    const value = try scan.nextAlloc(a, .alloc_if_needed);
+    const cmd: rt.Command = if (std.mem.eql(u8, key, "user")) blk: {
+        const text = jsonString(value) orelse return error.ExpectedString;
+        if (text.len > user_max) return error.UserTooLong;
+        if (m.isBlank(text)) return error.EmptyUser;
+        break :blk .{ .steer = text };
+    } else if (std.mem.eql(u8, key, "cancel")) blk: {
+        if (value != .true) return error.ExpectedTrue;
+        break :blk .cancel;
+    } else if (std.mem.eql(u8, key, "control")) blk: {
+        const text = jsonString(value) orelse return error.ExpectedString;
+        break :blk (rt.control(text) catch return error.InvalidControl) orelse return error.InvalidControl;
+    } else return error.UnknownKey;
+    if (try scan.next() != .object_end or try scan.next() != .end_of_document) return error.ExpectedOneKey;
+    return cmd;
+}
+
+fn jsonInputLine(c: *Controller, bytes: []const u8, number: usize, overflow: bool) !void {
+    var arena = std.heap.ArenaAllocator.init(c.r.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const reason = if (overflow) "line too long" else blk: {
+        const cmd = jsonCommand(a, bytes) catch |err| break :blk switch (err) {
+            error.OutOfMemory => return err,
+            error.UnknownKey => "unknown key",
+            error.ExpectedOneKey => "expected exactly one key",
+            error.ExpectedString => "expected string",
+            error.ExpectedTrue => "expected true",
+            error.UserTooLong => "user text too long",
+            error.EmptyUser => "empty user text",
+            error.InvalidControl => "invalid control",
+            else => "invalid JSON",
+        };
+        return c.submit(cmd);
+    };
+    try View.emit(c.v, .{ .diagnostic = try a.print("InvalidInput at line {d}: {s}", .{ number, reason }) });
+}
+
+fn inputJson(c: *Controller, in: Io.File) !void {
+    defer c.finishInput();
+    const a = c.r.gpa;
+    var bytes: [4096]u8 = undefined;
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(a);
+    var number: usize = 1;
+    var overflow = false;
+    while (true) {
+        // Read through the next line even if the FIFO is full. A non-cancel
+        // line waits in submit; a cancel must reach the active turn first.
+        const n = in.readStreaming(c.r.io, &.{&bytes}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        var chunk = bytes[0..n];
+        while (chunk.len != 0) {
+            const end = std.mem.findScalar(u8, chunk, '\n') orelse chunk.len;
+            if (end > json_line_max - line.items.len) overflow = true;
+            if (!overflow) try line.appendSlice(a, chunk[0..end]);
+            if (end == chunk.len) break;
+            try jsonInputLine(c, line.items, number, overflow);
+            line.clearRetainingCapacity();
+            overflow = false;
+            number += 1;
+            chunk = chunk[end + 1 ..];
+        }
+    }
+    if (line.items.len != 0 or overflow) try jsonInputLine(c, line.items, number, overflow);
 }
 
 // The source is owned by this run. Neither handler borrows a descriptor or a Runtime.
@@ -332,28 +671,69 @@ fn restoreMask(old: *const posix.sigset_t) void {
     _ = Interrupt.changeMask(posix.SIG.SETMASK, old) catch |err| std.log.err("restoring signal mask: {t}", .{err});
 }
 
-fn drive(r: *rt, v: *View, msg: []const u8, mask: *const posix.sigset_t, done: posix.fd_t) anyerror!void {
+fn drive(c: *Controller, launch: Launch, control: ?rt.Command, mask: *const posix.sigset_t, done: posix.fd_t) !u8 {
     defer Io.Threaded.closeFd(done); // pollable completion, including errors
     const old = try Interrupt.changeMask(posix.SIG.UNBLOCK, mask);
     defer restoreMask(&old);
-    const control = try rt.control(msg);
-    var reader = try r.io.concurrent(input, .{r});
-    const result = if (control) |cmd| r.post(cmd) else blk: {
-        const start = if (v.json) Io.Clock.awake.now(r.io) else null;
-        const outcome = r.run(.human, msg);
-        if (start) |at| {
-            const ms = at.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds();
-            v.writeResult(outcome, @intCast(ms), r.opts.session_id) catch |err| std.log.warn("writing result: {t}", .{err});
-        }
+    const r = c.r;
+    var initial_code: u8 = 0;
+    if (control) |cmd| {
+        try r.post(cmd);
+        r.drainCommands() catch |err| {
+            try View.emit(c.v, .{ .diagnostic = @errorName(err) });
+            std.log.warn("{t}", .{err});
+            initial_code = Outcome.of(err, null).code;
+        };
+    }
+    if (launch.json) {
+        const prompt = if (control == null) launch.prompt else null;
+        const code = if (try launch.in.isTty(r.io)) blk: {
+            c.finishInput();
+            break :blk try c.driveJson(prompt);
+        } else blk: {
+            var reader = try r.io.concurrent(inputJson, .{ c, launch.in });
+            errdefer reader.cancel(r.io) catch {};
+            const code = try c.driveJson(prompt);
+            reader.cancel(r.io) catch |err| if (err != error.Canceled) return err;
+            break :blk code;
+        };
+        return if (c.turn_id == 0) initial_code else code;
+    }
+    if (control != null) return initial_code;
+    const prompt = launch.prompt orelse return 0;
+    const ran = r.run(.human, prompt);
+    const outcome = blk: {
+        c.turn_lock.lockUncancelable(r.io);
+        defer c.turn_lock.unlock(r.io);
+        const result: anyerror!void = if (ran) |_| if (c.cancel_posted) error.Canceled else {} else |err| err;
+        const outcome = Outcome.of(result, c.v.terminal_status);
+        try c.v.finishAnswer(if (outcome.reason == .done) launch.out else launch.err);
+        c.active = false;
         break :blk outcome;
     };
-    const read = reader.cancel(r.io);
-    try r.drainCommands();
-    try result;
-    return read;
+    if (outcome.failure) |err| {
+        try launch.err.print("error: {t}\n", .{err});
+        try launch.err.flush();
+    }
+    r.drainCommands() catch |err| if (outcome.code == 0) return err;
+    return outcome.code;
 }
 
-pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, prompt: ?[]const u8, json: bool, out: *Io.Writer) !void {
+pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, cwd: []const u8, opts: rt.Options, launch: Launch) !u8 {
+    var started = false;
+    return runSession(gpa, io, dir, env, cwd, opts, launch, &started) catch |err| {
+        if (err == error.WriteFailed) return err;
+        std.log.warn("{t}", .{err});
+        if (!started and launch.json) {
+            try writeStartError(launch.out, err);
+            return startCode(err);
+        }
+        return Outcome.of(err, null).code;
+    };
+}
+
+fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, cwd: []const u8, opts: rt.Options, launch: Launch, started: *bool) !u8 {
+    const control = if (launch.prompt) |prompt| try rt.control(prompt) else null;
     var mask = posix.sigemptyset();
     posix.sigaddset(&mask, .INT);
     const old = try Interrupt.changeMask(posix.SIG.BLOCK, &mask);
@@ -368,7 +748,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
     defer posix.sigaction(.INT, &previous, null);
     var source = try Interrupt.open(&mask);
     defer source.close(&mask);
-    const tty: ?Io.File = if (!json and try Io.File.stdout().isTty(io)) Io.Dir.openFileAbsolute(io, "/dev/tty", .{ .mode = .write_only }) catch null else null;
+    const tty: ?Io.File = if (!launch.json and try Io.File.stdout().isTty(io)) Io.Dir.openFileAbsolute(io, "/dev/tty", .{ .mode = .write_only }) catch null else null;
     var tty_buf: [4096]u8 = undefined;
     var tw: Io.File.Writer = undefined;
     if (tty) |f| tw = f.writerStreaming(io, &tty_buf);
@@ -381,18 +761,22 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
     const host = proto.host(std.mem.sliceTo(&uts.nodename, 0));
     var view: View = .{
         .a = gpa,
-        .out = out,
+        .io = io,
+        .out = launch.out,
+        .err = launch.err,
         .tty = if (tty != null) &tw.interface else null,
         .host = host,
-        .json = json,
+        .json = launch.json,
     };
     defer view.call.deinit(gpa);
+    defer view.answer.deinit(gpa);
     var noninteractive = opts;
     noninteractive.interactive = false;
-    var engine = try rt.init(gpa, io, dir, env, cwd, noninteractive, resuming, .{
+    noninteractive.defer_navigation = launch.json;
+    var engine = try rt.init(gpa, io, dir, env, cwd, noninteractive, launch.resumed, .{
         .ptr = &view,
         .receive = View.emit,
-        .turn_meter = if (json) &view.turn_usage else null,
+        .turn_meter = if (launch.json) &view.turn_usage else null,
     });
     defer engine.deinit();
     {
@@ -410,10 +794,18 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
                 if (node.kind == .context_edit) try restored.append(a, .{ .node = node.id, .summary = try engine.session.editSummary(node.id) });
             }
         }
-        if (json) {
-            try out.print("{f}\n", .{std.json.fmt(.{
-                .session = opts.session_id,
+        started.* = true;
+        if (launch.json) {
+            try launch.out.print("{f}\n", .{std.json.fmt(.{ .start = .{
+                .schema = schema,
+                .version = launch.version,
+                .model = opts.model,
+                .effort = opts.reasoning_effort,
+                .session_id = opts.session_id,
+                .cwd = cwd,
                 .role = opts.identity.role,
+                .resumed = launch.resumed,
+                .forked_from = null,
                 .head = @backingInt(meta.head),
                 .branch = meta.branch,
                 .branches = meta.branches,
@@ -424,33 +816,44 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
                 .unknown_bg = meta.pending_bg,
                 .recent_bg = recent,
                 .auto_rerun = false,
-            }, .{})});
+                .limits = null,
+                .handoff_dir = null,
+            } }, .{})});
+            try launch.out.flush();
         } else {
             try view.line(a, try a.print("[session {s}] branch={s} head=#{d}", .{ opts.session_id, meta.branch, @backingInt(meta.head) }));
             if (unknown.len != 0) try view.line(a, try m.feedback.pendingEffects(a, unknown));
             for (meta.pending_bg) |p| try view.line(a, try m.feedback.unknownBackground(a, p.id));
             for (recent) |result| try view.plain(a, .{ .background_result = result });
             for (restored.items) |edit| {
-                try out.print("[restored #{d}] ", .{@backingInt(edit.node)});
+                try launch.err.print("[restored #{d}] ", .{@backingInt(edit.node)});
                 try view.plain(a, .{ .context_edited = edit.summary });
             }
             try view.plain(a, .{ .budget = engine.budget });
+            try launch.err.flush();
         }
     }
-    try out.flush();
     try View.emit(&view, .{ .cwd = engine.session.meta.cwd });
-    const msg = prompt orelse return View.emit(&view, .{ .status = .idle });
     try View.emit(&view, .{ .status = .idle });
+    if (!launch.json and launch.prompt == null) return 0;
+    var c: Controller = .{ .r = &engine, .v = &view, .active = launch.prompt != null and control == null };
+    defer c.deinit();
     const ends = Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return error.NoWakeDescriptor;
     defer Io.Threaded.closeFd(ends[0]);
     var worker = blk: {
         errdefer Io.Threaded.closeFd(ends[1]);
         try source.watch(ends[0], &mask);
-        break :blk try io.concurrent(drive, .{ &engine, &view, msg, &mask, ends[1] });
+        break :blk try io.concurrent(drive, .{ &c, launch, control, &mask, ends[1] });
     };
     defer _ = worker.cancel(io) catch {};
-    while (try source.interrupted()) try engine.post(.cancel);
-    try worker.await(io);
+    var interrupted = false;
+    while (try source.interrupted()) {
+        interrupted = true;
+        try c.interrupt();
+    }
+    const code = worker.await(io);
+    if (interrupted) return 130;
+    return code;
 }
 
 test "idle, startup error and local command restore the prior SIGINT action and thread mask" {
@@ -489,8 +892,8 @@ test "idle, startup error and local command restore the prior SIGINT action and 
             posix.sigaddset(&mask, .INT);
             _ = try Interrupt.changeMask(posix.SIG.SETMASK, &mask);
         }
-        const result = run(t.allocator, t.io, tmp.dir, &env, "/", opts, false, if (case == .control) "/retry off" else null, true, if (case == .fail) &failing else &out.writer);
-        if (case == .fail) try t.expectError(error.WriteFailed, result) else try result;
+        const result = testRun(tmp.dir, &env, "/", opts, false, if (case == .control) "/retry off" else null, if (case == .fail) &failing else &out.writer);
+        if (case == .fail) try t.expectError(error.WriteFailed, result) else try t.expectEqual(0, try result);
         if (case == .control) try t.expect(std.mem.find(u8, out.written(), "\"retry_enabled\":false") != null);
         var after: posix.Sigaction = undefined;
         posix.sigaction(.INT, null, &after);
@@ -501,20 +904,20 @@ test "idle, startup error and local command restore the prior SIGINT action and 
     }
 }
 
-test "busy headless commands share one control input" {
-    try std.testing.expect((try parse("/retry off")).retry.? == false);
-    try std.testing.expect((try parse("/cancel")) == .cancel);
-    try std.testing.expectEqualStrings("next", (try parse("next")).steer);
+test "headless slash grammar leaves unknown text literal and refuses TUI controls" {
+    try std.testing.expect((try rt.control("/retry off")).?.retry.? == false);
+    try std.testing.expect((try rt.control("/cancel")).? == .cancel);
+    try std.testing.expect((try rt.control("next")) == null);
     for ([_][]const u8{ "/context", "/theme moon", "/copy bash", "/pager id", "/logs", "/help", "/image file", "/rewind" }) |s|
-        try std.testing.expectError(error.TuiOnly, parse(s));
-    try std.testing.expectEqualStrings("/contextual", (try parse("/contextual")).steer);
+        try std.testing.expectError(error.TuiOnly, rt.control(s));
+    try std.testing.expect((try rt.control("/contextual")) == null);
 }
 
 test "compact plain output owns one bounded command and quotes every terminal fact" {
     const t = std.testing;
     var out: Io.Writer.Allocating = .init(t.allocator);
     defer out.deinit();
-    var v: View = .{ .a = t.allocator, .out = &out.writer, .tty = null, .host = "local", .json = false };
+    var v: View = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = false };
     defer v.call.deinit(t.allocator);
     const long: [1400][3]u8 = @splat("界".*);
     try View.emit(&v, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = std.mem.asBytes(&long) } } });
@@ -559,7 +962,7 @@ test "plain budget and edit reports are complete, one line each and never silent
     const t = std.testing;
     var out: Io.Writer.Allocating = .init(t.allocator);
     defer out.deinit();
-    var v: View = .{ .a = t.allocator, .out = &out.writer, .tty = null, .host = "local", .json = false };
+    var v: View = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = false };
     try View.emit(&v, .{ .budget = .{} });
     const initial = out.written();
     try t.expect(std.mem.startsWith(u8, initial, "[budget] last_in=?/? last_cached=? last_out=?"));
@@ -587,7 +990,7 @@ test "plain soft share and JSON budget use the same measurement, never journal u
     const t = std.testing;
     var out: Io.Writer.Allocating = .init(t.allocator);
     defer out.deinit();
-    var v: View = .{ .a = t.allocator, .out = &out.writer, .tty = null, .host = "local", .json = false };
+    var v: View = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = false };
     const b: m.Budget = .{ .soft_budget = 40, .last_in = 52 };
     try View.emit(&v, .{ .budget = b });
     try t.expect(std.mem.find(u8, out.written(), " · soft 40 (130%) · ") != null);
@@ -598,6 +1001,13 @@ test "plain soft share and JSON budget use the same measurement, never journal u
     defer row.deinit();
     try t.expectEqualDeep(b, row.value.budget);
     try t.expectEqual(1, std.mem.count(u8, out.written()[offset..], "\"soft_budget\""));
+}
+
+fn testRun(dir: Io.Dir, env: *const std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resumed: bool, prompt: ?[]const u8, out: *Io.Writer) !u8 {
+    const t = std.testing;
+    const stdin = try Io.Dir.openFileAbsolute(t.io, "/dev/null", .{});
+    defer stdin.close(t.io);
+    return run(t.allocator, t.io, dir, env, cwd, opts, .{ .version = "test", .in = stdin, .out = out, .err = out, .resumed = resumed, .prompt = prompt, .json = true });
 }
 
 const test_effects_opts: rt.Options = .{
@@ -626,14 +1036,13 @@ test "JSON events retain the exact restore and ack sequence without a task proje
     try leaveUnknownEffects(tmp.dir, &env);
     var out: Io.Writer.Allocating = .init(t.allocator);
     defer out.deinit();
-    try run(t.allocator, t.io, tmp.dir, &env, "/", test_effects_opts, true, "/ack-effects", true, &out.writer);
+    try t.expectEqual(0, try testRun(tmp.dir, &env, "/", test_effects_opts, true, "/ack-effects", &out.writer));
     const bytes = out.written();
     try t.expect(std.mem.findScalar(u8, bytes, 27) == null and std.mem.find(u8, bytes, "never expose") == null);
     var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
     const header = try std.json.parseFromSlice(std.json.Value, t.allocator, lines.next().?, .{});
     defer header.deinit();
-    try t.expectEqual(12, header.value.object.count());
-    try t.expectEqual(1, header.value.object.get("unknown_bg").?.array.items.len);
+    try t.expectEqual(1, header.value.object.get("start").?.object.get("unknown_bg").?.array.items.len);
     for ([_][]const u8{ "cwd", "status", "effects_resolved", "status" }) |key| {
         const row = try std.json.parseFromSlice(std.json.Value, t.allocator, lines.next().?, .{});
         defer row.deinit();
@@ -642,7 +1051,7 @@ test "JSON events retain the exact restore and ack sequence without a task proje
     try t.expect(lines.next() == null);
 
     const at = bytes.len;
-    try run(t.allocator, t.io, tmp.dir, &env, "/", test_effects_opts, true, "/rewind root", true, &out.writer);
+    try t.expectEqual(0, try testRun(tmp.dir, &env, "/", test_effects_opts, true, "/rewind root", &out.writer));
     const rewind = out.written()[at..];
     try t.expect(std.mem.find(u8, rewind, "\"reconciled\":") != null);
     try t.expect(std.mem.find(u8, rewind, "\"result\":") == null);
@@ -659,10 +1068,397 @@ test "headless result uses error for unknown effects and preserves a reported au
         const env = std.process.Environ.Map.init(a);
         if (unknown) try leaveUnknownEffects(tmp.dir, &env);
         var out: Io.Writer.Allocating = .init(a);
-        try t.expectError(if (unknown) error.EffectsUnknown else error.MissingCredential, run(t.allocator, t.io, tmp.dir, &env, "/", test_effects_opts, unknown, "go", true, &out.writer));
+        try t.expectEqual(@as(u8, if (unknown) 4 else 1), try testRun(tmp.dir, &env, "/", test_effects_opts, unknown, "go", &out.writer));
         try expectResultRows(a, out.written(), 0, test_effects_opts.session_id, if (unknown) "error" else "blocked", 0, 0);
     }
 }
+
+test "JSONL empty EOF exits cleanly, emits one start and no result" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    const env = std.process.Environ.Map.init(t.allocator);
+    try t.expectEqual(0, try testRun(tmp.dir, &env, "/", test_effects_opts, false, null, &out.writer));
+    try t.expect(std.mem.startsWith(u8, out.written(), "{\"start\":{\"schema\":2,"));
+    try t.expectEqual(1, std.mem.count(u8, out.written(), "\"start\":"));
+    try t.expectEqual(0, std.mem.count(u8, out.written(), "\"result\":"));
+}
+
+test "JSONL stdin stays literal and reports only input codes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = "input";
+    const line_prefix = "{\"cancel\":true}\n{\"control\":\"/rewind root\"}\n{\"SECRET\":\"SECRET\"}\n{\"user\":\"one\",\"user\":\"two\"}\n\x03\x1b\n";
+    const line_suffix = "\n{\"user\":\"\"}\n{\"user\":\" \\t\\u3000\"}\n{\"user\":\"/rewind 1\"}";
+    const data = try t.allocator.alloc(u8, line_prefix.len + json_line_max + 1 + line_suffix.len);
+    defer t.allocator.free(data);
+    @memcpy(data[0..line_prefix.len], line_prefix);
+    @memset(data[line_prefix.len .. data.len - line_suffix.len], 'x');
+    @memcpy(data[data.len - line_suffix.len ..], line_suffix);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = data });
+    const stdin = try tmp.dir.openFile(t.io, path, .{});
+    defer stdin.close(t.io);
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    try runFixture(tmp.dir, .{ .in = stdin, .out = &out.writer, .err = &out.writer, .version = "test", .json = true }, &.{TestPeer.complete("")}, 0);
+    const text = out.written();
+    try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"NoActiveTurn\"") != null);
+    try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 3: unknown key\"") != null);
+    try t.expectEqual(6, std.mem.count(u8, text, "\"diagnostic\":\"InvalidInput at line "));
+    try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 6: line too long\"") != null);
+    try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 7: empty user text\"") != null);
+    try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 8: empty user text\"") != null);
+    try t.expect(std.mem.find(u8, text, "SECRET") == null);
+    try t.expect(std.mem.find(u8, text, "\"user\":\"/rewind 1\"") != null);
+    try t.expectEqual(1, std.mem.count(u8, text, "\"reconciled\":"));
+    try t.expectEqual(1, std.mem.count(u8, text, "\"result\":"));
+}
+
+test "JSON user bound counts decoded bytes, not escape sequences" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = "{\"user\":\"";
+    const suffix = "\"}";
+    const bytes = try a.alloc(u8, prefix.len + user_max + suffix.len + 2);
+    @memcpy(bytes[0..prefix.len], prefix);
+    @memset(bytes[prefix.len .. prefix.len + user_max - 1], 'x');
+    @memcpy(bytes[prefix.len + user_max - 1 ..][0..2], "\\n");
+    @memcpy(bytes[bytes.len - suffix.len - 1 ..][0..suffix.len], suffix);
+    const command = try jsonCommand(a, bytes[0 .. bytes.len - 1]);
+    try t.expectEqual(user_max, command.steer.len);
+    try t.expectEqual('\n', command.steer[user_max - 1]);
+    bytes[bytes.len - suffix.len - 1] = 'x';
+    @memcpy(bytes[bytes.len - suffix.len ..], suffix);
+    try t.expectError(error.UserTooLong, jsonCommand(a, bytes));
+}
+
+test "plain stdout is only the final answer and remains empty on failure" {
+    const t = std.testing;
+    const note = "{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"intermediate\"}]}";
+    const final = "{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"final\"}]}";
+    const call = "{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"command\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}";
+    const stdin = try Io.Dir.openFileAbsolute(t.io, "/dev/null", .{});
+    defer stdin.close(t.io);
+    for ([_]bool{ false, true }) |fail| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var out: Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        var err: Io.Writer.Allocating = .init(t.allocator);
+        defer err.deinit();
+        try runFixture(tmp.dir, .{ .in = stdin, .out = &out.writer, .err = &err.writer, .version = "test", .prompt = "go" }, &.{
+            TestPeer.complete(note ++ "," ++ call),
+            if (fail) .{ .body = "bad request", .status = .bad_request } else TestPeer.complete(final),
+        }, if (fail) 1 else 0);
+        try t.expectEqualStrings(if (fail) "" else "final\n", out.written());
+        for ([_][]const u8{ "[session turn-session]", "[budget]", "intermediate\n", "Bash" }) |fact|
+            try t.expect(std.mem.find(u8, err.written(), fact) != null);
+    }
+}
+
+fn runFixture(dir: Io.Dir, launch: Launch, replies: []const TestPeer.Reply, code: u8) !void {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    var peer = try t.io.concurrent(TestPeer.reply, .{ &listener, replies });
+    defer peer.cancel(t.io) catch {};
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    try t.expectEqual(code, try run(t.allocator, t.io, dir, &env, try dir.realPathFileAlloc(t.io, ".", a), .{
+        .model = "fixture",
+        .session_id = "turn-session",
+        .link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse, .policy = .{ .max_attempts = 1 } },
+    }, launch));
+    try peer.await(t.io);
+}
+
+test "steering queued before a rewind extends the same turn" {
+    const t = std.testing;
+    const Hook = struct {
+        ctl: *Controller,
+        requests: usize = 0,
+
+        fn report(ctx: *anyopaque, e: rt.Report) !void {
+            const h: *@This() = @ptrCast(@alignCast(ctx));
+            try View.emit(h.ctl.v, e);
+            if (e == .connecting) h.requests += 1;
+            if (e == .status and e.status == .done and h.requests == 1) {
+                try jsonInputLine(h.ctl, "{\"user\":\"A\"}", 1, false);
+                try jsonInputLine(h.ctl, "{\"control\":\"/rewind root\"}", 2, false);
+                try h.ctl.submit(.{ .branch = .{ .name = "chosen" } });
+            }
+        }
+    };
+    const replies = [_]TestPeer.Reply{ TestPeer.complete(""), TestPeer.complete("") };
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var out: Io.Writer.Allocating = .init(a);
+    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var rig = try ControllerFixture.init(a, tmp.dir, &view);
+    defer rig.deinit();
+    var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
+    var hook: Hook = .{ .ctl = &ctl };
+    rig.r.observer.ptr = &hook;
+    rig.r.observer.receive = Hook.report;
+    var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
+    defer peer.cancel(t.io) catch {};
+    try t.expectEqual(0, try ctl.driveJson("first"));
+    // A extends the turn with a second request; check it before awaiting the
+    // peer, which would otherwise wait forever for that request.
+    try t.expectEqual(2, hook.requests);
+    try peer.await(t.io);
+    const text = out.written();
+    try t.expectEqual(1, std.mem.count(u8, text, "\"result\":"));
+    try t.expect(std.mem.find(u8, text, "\"user\":\"A\"") != null);
+    try t.expect(std.mem.find(u8, text, "\"input_tokens\":6,\"output_tokens\":4") != null);
+    const result_at = std.mem.find(u8, text, "\"result\":").?;
+    const branch_at = std.mem.find(u8, text, "\"action\":\"branch\"").?;
+    const rewind_at = std.mem.find(u8, text, "\"action\":\"rewind\"").?;
+    try t.expect(result_at < rewind_at and rewind_at < branch_at);
+    try t.expectEqualStrings("chosen", rig.r.session.meta.branch);
+    try t.expectEqual(m.NodeId.root, rig.r.session.meta.head);
+}
+
+test "a full pending FIFO still admits the next cancel" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var out: Io.Writer.Allocating = .init(a);
+    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var rig = try ControllerFixture.init(a, tmp.dir, &view);
+    defer rig.deinit();
+    var ctl: Controller = .{ .r = &rig.r, .v = &view };
+    defer ctl.deinit();
+    for (0..rt.steering_bound) |_| try ctl.submit(.{ .retry = false });
+    ctl.active = true;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "input", .data = "{\"cancel\":true}\n" });
+    const stdin = try tmp.dir.openFile(t.io, "input", .{});
+    defer stdin.close(t.io);
+    const Event = union(enum) { read: anyerror!void, timeout: Io.Cancelable!void };
+    var storage: [2]Event = undefined;
+    var race = Io.Select(Event).init(t.io, &storage);
+    defer race.cancelDiscard();
+    try race.concurrent(.read, inputJson, .{ &ctl, stdin });
+    try race.concurrent(.timeout, Io.sleep, .{ t.io, .fromSeconds(2), .awake });
+    switch (try race.await()) {
+        .read => |read| try read,
+        .timeout => return error.CancelStarved,
+    }
+    try t.expectEqual(130, try ctl.driveJson("never sent"));
+    try t.expectEqual(rt.steering_bound, std.mem.count(u8, out.written(), "\"retry_enabled\":false"));
+}
+
+test "duplicate cancel is silent and EOF drains the full FIFO in order" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var out: Io.Writer.Allocating = .init(a);
+    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var rig = try ControllerFixture.init(a, tmp.dir, &view);
+    defer rig.deinit();
+    var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true };
+    defer ctl.deinit();
+    try ctl.submit(.cancel);
+    for (0..15) |i| try ctl.submit(.{ .steer = try a.print("message-{d}", .{i}) });
+    try ctl.submit(.cancel);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "input", .data = "{\"user\":\"message-15\"}\n{\"user\":\"message-16\"}\n" });
+    const stdin = try tmp.dir.openFile(t.io, "input", .{});
+    defer stdin.close(t.io);
+    var reader = try t.io.concurrent(inputJson, .{ &ctl, stdin });
+    defer reader.cancel(t.io) catch {};
+    const replies: [17]TestPeer.Reply = @splat(TestPeer.complete(""));
+    var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
+    defer peer.cancel(t.io) catch {};
+    try t.expectEqual(0, try ctl.driveJson("never sent"));
+    try reader.await(t.io);
+    try peer.await(t.io);
+    var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+    var turns: usize = 0;
+    var messages: usize = 0;
+    while (lines.next()) |line| {
+        const row = (try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{})).object;
+        if (row.get("user")) |user| {
+            try t.expectEqual(turns, messages + 1);
+            try t.expectEqualStrings(try a.print("message-{d}", .{messages}), user.string);
+            messages += 1;
+        }
+        if (row.get("result")) |result| {
+            turns += 1;
+            try t.expectEqual(@as(i64, @intCast(turns)), result.object.get("turn").?.integer);
+            try t.expectEqualStrings(if (turns == 1) "cancelled" else "done", result.object.get("stop_reason").?.string);
+        }
+    }
+    try t.expectEqual(18, turns);
+    try t.expectEqual(17, messages);
+    try t.expect(std.mem.indexOf(u8, out.written(), "NoActiveTurn") == null);
+}
+
+test "pipelined user reserves a turn before the owner pops it" {
+    try expectPipelinedUser(false);
+}
+
+test "pipelined user reserves a turn for cancellation" {
+    try expectPipelinedUser(true);
+}
+
+fn expectPipelinedUser(cancel: bool) !void {
+    const t = std.testing;
+    {
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var out: Io.Writer.Allocating = .init(a);
+        var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+        var rig = try ControllerFixture.init(a, tmp.dir, &view);
+        defer rig.deinit();
+        var ctl: Controller = .{ .r = &rig.r, .v = &view };
+        defer ctl.deinit();
+        try rig.r.post(.{ .retry = true });
+        try ctl.submit(.{ .retry = false });
+        try ctl.submit(.{ .steer = "first" });
+        try ctl.submit(if (cancel) .cancel else .{ .steer = "second" });
+        ctl.finishInput();
+        const replies: [2]TestPeer.Reply = @splat(TestPeer.complete(""));
+        var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
+        defer peer.cancel(t.io) catch {};
+        try t.expectEqual(@as(u8, if (cancel) 130 else 0), try ctl.driveJson(null));
+        const text = out.written();
+        try t.expectEqual(1, std.mem.count(u8, text, "\"result\":"));
+        try t.expect(std.mem.indexOf(u8, text, "NoActiveTurn") == null);
+        const first_control = std.mem.indexOf(u8, text, "\"retry_enabled\":true").?;
+        const second_control = std.mem.indexOf(u8, text, "\"retry_enabled\":false").?;
+        const result_at = std.mem.indexOf(u8, text, "\"result\":").?;
+        try t.expect(first_control < second_control and second_control < result_at);
+        try t.expect(std.mem.indexOf(u8, text, "\"user\":\"second\"") != null or cancel);
+        if (cancel) try t.expect(std.mem.indexOf(u8, text, "\"stop_reason\":\"cancelled\"") != null);
+    }
+}
+
+test "active steering beyond sixteen is never dropped" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var out: Io.Writer.Allocating = .init(a);
+    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var rig = try ControllerFixture.init(a, tmp.dir, &view);
+    defer rig.deinit();
+    var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true };
+    defer ctl.deinit();
+    for (0..17) |i| try ctl.submit(.{ .steer = try a.print("burst-{d}", .{i}) });
+    ctl.finishInput();
+    const replies: [18]TestPeer.Reply = @splat(TestPeer.complete(""));
+    var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
+    defer peer.cancel(t.io) catch {};
+    try t.expectEqual(0, try ctl.driveJson("first"));
+    var user_at: usize = 0;
+    for (0..17) |i| {
+        const expected = try a.print("\"user\":\"burst-{d}\"", .{i});
+        user_at = (std.mem.indexOfPos(u8, out.written(), user_at, expected) orelse return error.MissingSteering) + expected.len;
+    }
+}
+
+test "cancel after final response does not cancel the next turn" {
+    const t = std.testing;
+    const Hook = struct {
+        ctl: *Controller,
+        sent: bool = false,
+
+        fn report(ctx: *anyopaque, e: rt.Report) !void {
+            const h: *@This() = @ptrCast(@alignCast(ctx));
+            try View.emit(h.ctl.v, e);
+            if (!h.sent and e == .status and e.status == .done) {
+                h.sent = true;
+                try h.ctl.submit(.{ .steer = "late first-turn steering" });
+                try h.ctl.submit(.cancel);
+                try h.ctl.submit(.{ .steer = "next" });
+            }
+        }
+    };
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var out: Io.Writer.Allocating = .init(a);
+    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var rig = try ControllerFixture.init(a, tmp.dir, &view);
+    defer rig.deinit();
+    var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
+    defer ctl.deinit();
+    var hook: Hook = .{ .ctl = &ctl };
+    rig.r.observer.ptr = &hook;
+    rig.r.observer.receive = Hook.report;
+    const replies: [2]TestPeer.Reply = @splat(TestPeer.complete(""));
+    var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
+    defer peer.cancel(t.io) catch {};
+    try t.expectEqual(0, try ctl.driveJson("first"));
+    try t.expect(std.mem.indexOf(u8, out.written(), "\"turn\":1,\"status\":\"cancelled\"") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "\"turn\":2,\"status\":\"done\"") != null);
+    try t.expectEqual(2, std.mem.count(u8, out.written(), "\"result\":"));
+    try t.expect(std.mem.indexOf(u8, out.written(), "\"user\":\"next\"") != null);
+}
+
+test "headless exit table prioritizes unknown effects and cancellation" {
+    const t = std.testing;
+    try t.expectEqual(0, Outcome.of({}, .done).code);
+    try t.expectEqual(130, Outcome.of(error.Canceled, .done).code);
+    try t.expectEqual(1, Outcome.of(error.ProviderFailed, .@"error").code);
+    try t.expectEqual(1, Outcome.of(error.MissingCredential, .blocked).code);
+    try t.expectEqual(4, Outcome.of(error.EffectsUnknown, .blocked).code);
+    try t.expectEqualStrings("error", Outcome.of(error.EffectsUnknown, .blocked).status);
+    try t.expectEqual(77, startCode(error.MissingCredential));
+    try t.expectEqual(2, startCode(error.InvalidCommand));
+    try t.expectEqual(1, startCode(error.RoleMismatch));
+}
+
+const ControllerFixture = struct {
+    r: rt,
+    listener: Io.net.Server,
+
+    fn init(a: std.mem.Allocator, dir: Io.Dir, v: *View) !ControllerFixture {
+        const t = std.testing;
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try addr.listen(t.io, .{});
+        errdefer listener.deinit(t.io);
+        const env = try a.create(std.process.Environ.Map);
+        env.* = .init(a);
+        const r = try rt.init(t.allocator, t.io, dir, env, "/", .{
+            .model = "fixture",
+            .session_id = "turn-session",
+            .defer_navigation = true,
+            .link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse, .policy = .{ .max_attempts = 1 } },
+        }, false, .{ .ptr = v, .receive = View.emit, .turn_meter = &v.turn_usage });
+        return .{ .r = r, .listener = listener };
+    }
+
+    fn deinit(f: *ControllerFixture) void {
+        f.r.deinit();
+        f.listener.deinit(std.testing.io);
+    }
+};
 
 const TestPeer = struct {
     const Reply = struct { body: []const u8, status: std.http.Status = .ok };
@@ -723,12 +1519,12 @@ fn expectResult(replies: []const TestPeer.Reply, failure: ?anyerror, status: []c
     var out: Io.Writer.Allocating = .init(a);
     var peer = try t.io.concurrent(TestPeer.reply, .{ &listener, replies });
     defer peer.cancel(t.io) catch {};
-    const outcome = run(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), .{
+    const outcome = try testRun(tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), .{
         .model = "fixture",
         .session_id = "turn-session",
         .link = .{ .url = url, .key = "fixture", .mode = .sse, .policy = .{ .max_attempts = 1 } },
-    }, false, "go", true, &out.writer);
-    if (failure) |err| try t.expectError(err, outcome) else try outcome;
+    }, false, "go", &out.writer);
+    try t.expectEqual(@as(u8, if (failure != null) 1 else 0), outcome);
     try expectResultRows(a, out.written(), replies.len, "turn-session", status, input_tokens, output_tokens);
     try peer.await(t.io);
 }
@@ -736,6 +1532,12 @@ fn expectResult(replies: []const TestPeer.Reply, failure: ?anyerror, status: []c
 fn expectResultRows(a: std.mem.Allocator, bytes: []const u8, request_count: usize, session_id: []const u8, status: []const u8, input_tokens: u64, output_tokens: u64) !void {
     const t = std.testing;
     var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    const first = try std.json.parseFromSliceLeaky(std.json.Value, a, lines.next().?, .{});
+    try t.expect(first.object.count() == 1 and first.object.contains("start"));
+    const start = first.object.get("start").?.object;
+    try t.expectEqual(2, start.get("schema").?.integer);
+    try t.expectEqualStrings(session_id, start.get("session_id").?.string);
+    try t.expectEqualStrings("test", start.get("version").?.string);
     var requests: usize = 0;
     var results: usize = 0;
     while (lines.next()) |line| {
@@ -746,8 +1548,13 @@ fn expectResultRows(a: std.mem.Allocator, bytes: []const u8, request_count: usiz
             try t.expect(lines.peek() == null);
             const result = try std.json.parseFromSliceLeaky(struct {
                 result: struct { schema: u32, status: []const u8, input_tokens: u64, output_tokens: u64, duration_ms: u64, session_id: []const u8 },
-            }, a, line, .{});
-            try t.expectEqual(1, result.result.schema);
+            }, a, line, .{ .ignore_unknown_fields = true });
+            try t.expectEqual(2, result.result.schema);
+            const fields = row.object.get("result").?.object;
+            try t.expectEqual(1, fields.get("turn").?.integer);
+            try t.expectEqualStrings(if (std.mem.eql(u8, status, "done")) "done" else "error", fields.get("stop_reason").?.string);
+            try t.expectEqual(fields.get("error").? == .string and std.mem.eql(u8, fields.get("error").?.string, "EffectsUnknown"), fields.get("effects_unknown").?.bool);
+            try t.expectEqual(0, fields.get("limits_crossed").?.array.items.len);
             try t.expectEqualStrings(status, result.result.status);
             try t.expectEqual(input_tokens, result.result.input_tokens);
             try t.expectEqual(output_tokens, result.result.output_tokens);
@@ -764,7 +1571,7 @@ test "headless JSON normal turn and steer cancel keep event order and never emit
     defer tmp.cleanup();
     var out: Io.Writer.Allocating = .init(t.allocator);
     defer out.deinit();
-    var view: View = .{ .a = t.allocator, .out = &out.writer, .tty = null, .host = "local", .json = true };
+    var view: View = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
     const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(t.io, .{});
     defer listener.deinit(t.io);
@@ -781,8 +1588,8 @@ test "headless JSON normal turn and steer cancel keep event order and never emit
     defer peer.cancel(t.io) catch {};
     try r.run(.human, "sent");
     try peer.await(t.io);
-    try r.post(try parse("UNSENT-SENTINEL"));
-    try r.post(try parse("/cancel"));
+    try r.post(.{ .steer = "UNSENT-SENTINEL" });
+    try r.post(.cancel);
     try r.drainCommands();
     try t.expect(r.steered == 0 and !r.held);
     const bytes = out.written();

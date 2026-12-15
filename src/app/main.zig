@@ -28,10 +28,11 @@ pub fn main(init: std.process.Init) !u8 {
         // Everything below (config, prompt, sessions, bash) starts from this directory.
         const dir = std.Io.Dir.cwd().openDir(init.io, path, .{}) catch |err| {
             std.log.err("cannot enter directory '{f}': {t}", .{ output.safe(path), err });
+            if (parsed.json) try headless.writeStartError(out, err);
             return 1;
         };
         defer dir.close(init.io);
-        try std.process.setCurrentDir(init.io, dir);
+        std.process.setCurrentDir(init.io, dir) catch |err| return startFailure(parsed.json, out, err);
     }
     const command = parsed.action;
     if (command == .task) {
@@ -61,155 +62,177 @@ pub fn main(init: std.process.Init) !u8 {
         try stderr.interface.flush();
         return code;
     }
+    return switch (command) {
+        .run => runAgent(init, parsed, tty, out, &stderr.interface) catch |err| {
+            if (err == error.WriteFailed) return err;
+            return startFailure(parsed.json, out, err);
+        },
+        .probe => probe(init, parsed.flags, out),
+        else => unreachable,
+    };
+}
+
+fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer) !u8 {
+    const arena = init.arena.allocator();
     const session = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role)) orelse {
         std.log.err("no session to continue in this directory; 'hanu session list' shows them", .{});
+        if (parsed.json) try headless.writeStartError(out, error.SessionNotFound);
         return 1;
     } else parsed.session;
     const prompt = parsed.prompt;
     const json = parsed.json;
-    const cfg = try config.resolve(arena, init.io, .cwd(), init.environ_map, parsed.flags, switch (command) {
-        .run => .run,
-        .probe => .probe,
-        else => unreachable,
-    });
-    switch (command) {
-        .help, .version, .task, .object => unreachable,
-        .run => {
-            const interactive = tty and !parsed.print_once and !json;
-            const resumed = if (session) |sid| try std.Io.Dir.openDirAbsolute(init.io, try std.Io.Dir.path.join(arena, &.{ cfg.session_root orelse return error.MissingDataHome, sid }), .{ .follow_symlinks = false }) else null;
-            defer if (resumed) |d| d.close(init.io);
-            const identity: runtime.Identity = if (resumed) |d| try runtime.inspectIdentity(init.gpa, init.io, d) else .{ .role = parsed.role orelse .agent };
-            if (parsed.role) |role| if (role != identity.role) return error.RoleMismatch;
-            const advisor: config.advisor.Override = if (identity.role == .advisor) try config.advisor.load(arena, init.io, cfg.home) else .{};
-            const key = if (interactive or prompt != null) init.environ_map.get(cfg.settings.api_key_env) orelse "" else "";
-            if (!interactive and prompt != null and (runtime.control(prompt.?) catch |err| {
-                std.log.err("{t}", .{err});
+    const cfg = try config.resolve(arena, init.io, .cwd(), init.environ_map, parsed.flags, .run);
+    const interactive = tty and !parsed.print_once and !json;
+    const has_tui = @import("features").tui;
+    const resumed = if (session) |sid| try std.Io.Dir.openDirAbsolute(init.io, try std.Io.Dir.path.join(arena, &.{ cfg.session_root orelse return error.MissingDataHome, sid }), .{ .follow_symlinks = false }) else null;
+    defer if (resumed) |d| d.close(init.io);
+    const identity: runtime.Identity = if (resumed) |d| try runtime.inspectIdentity(init.gpa, init.io, d) else .{ .role = parsed.role orelse .agent };
+    if (parsed.role) |role| if (role != identity.role) return error.RoleMismatch;
+    const advisor: config.advisor.Override = if (identity.role == .advisor) try config.advisor.load(arena, init.io, cfg.home) else .{};
+    const key = if (interactive or prompt != null or json) init.environ_map.get(cfg.settings.api_key_env) orelse "" else "";
+    const control = if (!interactive and prompt != null) try runtime.control(prompt.?) else null;
+    if (try checkCredential(key, interactive, json, prompt, control, if (json) out else err_writer)) |code| return code;
+    const idx = if (identity.role == .advisor) try config.skills.advisor(arena, init.io, cfg.home) else try config.skills.scan(arena, init.io, .cwd(), cfg.settings.skills_dirs, cfg.home);
+    const lines = try idx.forPrompt(arena);
+    var base = try init.environ_map.clone(arena);
+    _ = base.swapRemove(cfg.settings.api_key_env);
+    const legacy = if (identity.env_hash_version == 1) try runtime.fingerprint(init.gpa, &base) else null;
+    const private = [_][]const u8{ cfg.settings.api_key_env, config.default_aa_env, cfg.settings.aa_api_key_env };
+    for (private) |name| _ = base.swapRemove(name);
+    _ = base.swapRemove("HANU_CONTEXT_FILE");
+    _ = base.swapRemove("HANU_TODO_FILE");
+    var it = init.environ_map.iterator();
+    while (it.next()) |entry| if (std.mem.startsWith(u8, entry.key_ptr.*, "HANU_TASK_")) {
+        _ = base.swapRemove(entry.key_ptr.*);
+    };
+    const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
+    if (entry.api == null or entry.api == .unknown) std.log.warn("API unconfirmed; assuming Responses", .{});
+    const root = if (session == null) try std.Io.Dir.cwd().createDirPathOpen(init.io, cfg.session_root orelse return error.MissingDataHome, .{ .permissions = .fromMode(0o700) }) else null;
+    defer if (root) |d| d.close(init.io);
+    var random: [16]u8 = undefined;
+    var hex: [32]u8 = undefined;
+    const id = session orelse new: {
+        if (parsed.new_id) |chosen| {
+            root.?.createDir(init.io, chosen, .fromMode(0o700)) catch |err| {
+                if (err != error.PathAlreadyExists) return err;
+                std.log.err("session '{s}' already exists; resume it with --resume {s}", .{ chosen, chosen });
+                if (json) try headless.writeStartError(out, err);
                 return 1;
-            }) == null and key.len == 0) {
-                try out.writeAll(if (json) "{\"skip\":\"missing credential; no request sent\"}\n" else "SKIP: missing credential; no request sent\n");
-                try out.flush();
-                return 77;
-            }
-            const idx = if (identity.role == .advisor) try config.skills.advisor(arena, init.io, cfg.home) else try config.skills.scan(arena, init.io, .cwd(), cfg.settings.skills_dirs, cfg.home);
-            const lines = try idx.forPrompt(arena);
-            var base = try init.environ_map.clone(arena);
-            _ = base.swapRemove(cfg.settings.api_key_env);
-            const legacy = if (identity.env_hash_version == 1) try runtime.fingerprint(init.gpa, &base) else null;
-            const private = [_][]const u8{ cfg.settings.api_key_env, config.default_aa_env, cfg.settings.aa_api_key_env };
-            for (private) |name| _ = base.swapRemove(name);
-            _ = base.swapRemove("HANU_CONTEXT_FILE");
-            _ = base.swapRemove("HANU_TODO_FILE");
-            var it = init.environ_map.iterator();
-            while (it.next()) |entry| if (std.mem.startsWith(u8, entry.key_ptr.*, "HANU_TASK_")) {
-                _ = base.swapRemove(entry.key_ptr.*);
             };
-            const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
-            if (entry.api == null or entry.api == .unknown) std.log.warn("API unconfirmed; assuming Responses", .{});
-            const root = if (session == null) try std.Io.Dir.cwd().createDirPathOpen(init.io, cfg.session_root orelse return error.MissingDataHome, .{ .permissions = .fromMode(0o700) }) else null;
-            defer if (root) |d| d.close(init.io);
-            var random: [16]u8 = undefined;
-            var hex: [32]u8 = undefined;
-            const id = session orelse new: {
-                if (parsed.new_id) |chosen| {
-                    root.?.createDir(init.io, chosen, .fromMode(0o700)) catch |err| {
-                        if (err != error.PathAlreadyExists) return err;
-                        std.log.err("session '{s}' already exists; resume it with --resume {s}", .{ chosen, chosen });
-                        return 1;
-                    };
-                    break :new chosen;
-                }
-                try init.io.randomSecure(&random);
-                hex = std.fmt.bytesToHex(random, .lower);
-                try root.?.createDir(init.io, &hex, .fromMode(0o700));
-                break :new &hex;
-            };
-            const dir = resumed orelse try root.?.openDir(init.io, id, .{ .follow_symlinks = false });
-            defer if (resumed == null) dir.close(init.io);
-            if (parsed.name) |name| try runtime.inventory.writeName(init.io, dir, name);
-            const opts: runtime.Options = .{
-                .interactive = interactive,
-                .link = .{
-                    .url = cfg.urls.http,
-                    .key = key,
-                    .headers = cfg.settings.extra_headers,
-                    .mode = cfg.settings.transport,
-                    .policy = cfg.settings.retry,
-                    .soft_s = cfg.settings.ws_soft_ttl_s,
-                    .idle_s = cfg.settings.ws_idle_ttl_s,
-                },
-                .model = cfg.settings.model,
-                .price = entry.price,
-                .context_window = cfg.settings.context_window,
-                .context_budget = cfg.settings.context_budget,
-                .session_id = id,
-                .reasoning_effort = cfg.settings.reasoning_effort,
-                .store = cfg.settings.store,
-                .skills = lines,
-                .identity = identity,
-                .legacy_hash = legacy,
-                .private_env = &private,
-                .advisor_text = advisor.text,
-                .replace_advisor = advisor.replace,
-            };
-            const cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
-            if (has_tui and interactive) {
-                @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{
-                    .theme = cfg.settings.theme,
-                    .config_dir = cfg.config_dir,
-                    .home = cfg.home,
-                }, out) catch |err| {
-                    // Theme loading precedes session initialization. Only rmdir
-                    // our own still-empty directory, never a --resume target.
-                    if (err == error.InvalidTheme and session == null) {
-                        dir.deleteFile(init.io, runtime.inventory.name_file) catch {};
-                        root.?.deleteDir(init.io, id) catch {};
-                    }
-                    return err;
-                };
-            } else headless.run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, json, out) catch |err| switch (err) {
-                error.Canceled => return 130,
-                else => {
-                    std.log.err("{t}", .{err});
-                    return 1;
-                },
-            };
+            break :new chosen;
+        }
+        try init.io.randomSecure(&random);
+        hex = std.fmt.bytesToHex(random, .lower);
+        try root.?.createDir(init.io, &hex, .fromMode(0o700));
+        break :new &hex;
+    };
+    const dir = resumed orelse try root.?.openDir(init.io, id, .{ .follow_symlinks = false });
+    defer if (resumed == null) dir.close(init.io);
+    if (parsed.name) |name| try runtime.inventory.writeName(init.io, dir, name);
+    const opts: runtime.Options = .{
+        .interactive = interactive,
+        .link = .{
+            .url = cfg.urls.http,
+            .key = key,
+            .headers = cfg.settings.extra_headers,
+            .mode = cfg.settings.transport,
+            .policy = cfg.settings.retry,
+            .soft_s = cfg.settings.ws_soft_ttl_s,
+            .idle_s = cfg.settings.ws_idle_ttl_s,
         },
-        .probe => {
-            const key = init.environ_map.get(cfg.settings.api_key_env) orelse "";
-            if (key.len == 0) {
-                try out.print("SKIP: {s} is unset or empty; no gateway request sent\n", .{cfg.settings.api_key_env});
-                try out.flush();
-                return 77;
+        .model = cfg.settings.model,
+        .price = entry.price,
+        .context_window = cfg.settings.context_window,
+        .context_budget = cfg.settings.context_budget,
+        .session_id = id,
+        .reasoning_effort = cfg.settings.reasoning_effort,
+        .store = cfg.settings.store,
+        .skills = lines,
+        .identity = identity,
+        .legacy_hash = legacy,
+        .private_env = &private,
+        .advisor_text = advisor.text,
+        .replace_advisor = advisor.replace,
+    };
+    const cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
+    if (has_tui and interactive) {
+        @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{
+            .theme = cfg.settings.theme,
+            .config_dir = cfg.config_dir,
+            .home = cfg.home,
+        }, out) catch |err| {
+            // Theme loading precedes session initialization. Only rmdir
+            // our own still-empty directory, never a --resume target.
+            if (err == error.InvalidTheme and session == null) {
+                dir.deleteFile(init.io, runtime.inventory.name_file) catch {};
+                root.?.deleteDir(init.io, id) catch {};
             }
-            var failed = false;
-            for ([_]provider.Wire{ .ws, .sse }) |wire| {
-                if ((cfg.settings.transport == .ws and wire == .sse) or (cfg.settings.transport == .sse and wire == .ws)) continue;
-                const result = provider.run(init.gpa, init.io, .{
-                    .http_url = cfg.urls.http,
-                    .headers = cfg.settings.extra_headers,
-                    .effort = cfg.settings.reasoning_effort,
-                    .key = key,
-                    .model = cfg.settings.model,
-                    .wire = wire,
-                }) catch |err| {
-                    try out.print("{t} FAIL: {t}\n", .{ wire, err });
-                    failed = true;
-                    continue;
-                };
-                switch (result) {
-                    .http_status => |s| {
-                        try out.print("{t} FAIL: HTTP {d}\n", .{ wire, @backingInt(s) });
-                        failed = true;
-                    },
-                    .completed => |u| try out.print("{t} PASS: response.completed; store=false requested; input={d} output={d}\n", .{ wire, u.input_tokens, u.output_tokens }),
-                }
-            }
-            try out.flush();
-            return @intFromBool(failed);
-        },
+            return err;
+        };
+        try out.flush();
+        return 0;
+    }
+    return headless.run(init.gpa, init.io, dir, &base, cwd, opts, .{
+        .version = @import("features").version,
+        .resumed = session != null,
+        .prompt = prompt,
+        .json = json,
+        .out = out,
+        .err = err_writer,
+    });
+}
+
+fn startFailure(json: bool, out: *std.Io.Writer, err: anyerror) !u8 {
+    std.log.err("{t}", .{err});
+    if (!json) return 1;
+    try headless.writeStartError(out, err);
+    return headless.startCode(err);
+}
+
+fn checkCredential(key: []const u8, interactive: bool, json: bool, prompt: ?[]const u8, control: ?runtime.Command, w: *std.Io.Writer) !?u8 {
+    if (key.len != 0 or interactive or control != null or (prompt == null and !json)) return null;
+    if (json) {
+        try headless.writeStartError(w, error.MissingCredential);
+    } else {
+        try w.writeAll("SKIP: missing credential; no request sent\n");
+        try w.flush();
+    }
+    return 77;
+}
+
+fn probe(init: std.process.Init, flags: []const []const u8, out: *std.Io.Writer) !u8 {
+    const cfg = try config.resolve(init.arena.allocator(), init.io, .cwd(), init.environ_map, flags, .probe);
+    const key = init.environ_map.get(cfg.settings.api_key_env) orelse "";
+    if (key.len == 0) {
+        try out.print("SKIP: {s} is unset or empty; no gateway request sent\n", .{cfg.settings.api_key_env});
+        try out.flush();
+        return 77;
+    }
+    var failed = false;
+    for ([_]provider.Wire{ .ws, .sse }) |wire| {
+        if ((cfg.settings.transport == .ws and wire == .sse) or (cfg.settings.transport == .sse and wire == .ws)) continue;
+        const result = provider.run(init.gpa, init.io, .{
+            .http_url = cfg.urls.http,
+            .headers = cfg.settings.extra_headers,
+            .effort = cfg.settings.reasoning_effort,
+            .key = key,
+            .model = cfg.settings.model,
+            .wire = wire,
+        }) catch |err| {
+            try out.print("{t} FAIL: {t}\n", .{ wire, err });
+            failed = true;
+            continue;
+        };
+        switch (result) {
+            .http_status => |s| {
+                try out.print("{t} FAIL: HTTP {d}\n", .{ wire, @backingInt(s) });
+                failed = true;
+            },
+            .completed => |u| try out.print("{t} PASS: response.completed; store=false requested; input={d} output={d}\n", .{ wire, u.input_tokens, u.output_tokens }),
+        }
     }
     try out.flush();
-    return 0;
+    return @intFromBool(failed);
 }
 
 /// The terminal's width, or 80 when it does not say.
@@ -238,6 +261,24 @@ fn newest(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map,
         if (!try runtime.inventory.running(io, dir)) return s.id;
     }
     return null;
+}
+
+test "missing credential is one schema-2 start error for prompt and idle JSON" {
+    const t = std.testing;
+    var out: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    for ([_]?[]const u8{ null, "hi" }) |prompt| {
+        out.clearRetainingCapacity();
+        const code = (try checkCredential("", false, true, prompt, null, &out.writer)).?;
+        try t.expectEqual(77, code);
+        const text = out.written();
+        try t.expectEqual(1, std.mem.count(u8, text, "\n"));
+        const row = try std.json.parseFromSlice(std.json.Value, t.allocator, text, .{});
+        defer row.deinit();
+        const failure = row.value.object.get("start_error").?.object;
+        try t.expectEqual(2, failure.get("schema").?.integer);
+        try t.expectEqualStrings("MissingCredential", failure.get("code").?.string);
+    }
 }
 
 test "app assembles the headless frontend and runtime" {

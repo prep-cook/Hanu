@@ -254,12 +254,12 @@ def recovery():
                 term._close()  # abrupt process loss: no owner shutdown
             count = len(lab.wires)
             args = ['--resume', sd.name, '--json-events']
-            first = lab.cli(*args)[0]
+            first = lab.cli(*args)[0]['start']
             assert first['auto_rerun'] is False and first['head'] == (0 if head == 'root' else head)
             assert bool(first['unknown_effects']) == (phase == 'staging')
             assert bool(first['unknown_bg']) == (phase == 'published')
-            lab.cli(*args, '-p', 'refuse', code=1)
-            lab.cli(*args, '-p', '/branch forbidden', code=1)
+            lab.cli(*args, '-p', 'refuse', code=4)
+            lab.cli(*args, '-p', '/branch forbidden', code=4)
             ack = lab.cli(*args, '-p', '/ack-effects')
             assert any(x.get('effects_resolved', {}).get('cleared') == 1 for x in ack)
             assert meta(sd)['head'] == head and not meta(sd)['pending_bg'] and not meta(sd)['intents']

@@ -47,13 +47,17 @@ hanu probe                              # auto probes both WS and SSE; missing k
 hanu model list --refresh               # Query and cache gateway models alongside local capability metadata
 hanu                                    # Start TUI in default agent role; accepts an optional first message
 hanu advisor                            # Start TUI in Advisor role (~/.config/hanu/advisor.md, /bg & background tasks)
-hanu -p 'Explain how to run the tests'  # Print session ID and answer
-hanu -p 'List those tests' --json-events # JSONL event stream without OSC sequences
+hanu -p 'Explain how to run the tests'  # Final answer on stdout; diagnostics on stderr
+printf '%s\n' '{"user":"List the tests"}' | hanu --json-events
 hanu skill list                         # List local Skills without making a model request
 hanu config show                        # Show each setting and the layer that set it
 ```
 
-`--json-events` emits one `result` record per turn; control commands emit none. Its fields are `schema` (integer `1`), `status` (final turn status), `input_tokens` and `output_tokens` (metered totals across the turn), `duration_ms` (elapsed milliseconds), and `session_id`. Additive changes keep schema `1`; breaking changes increment it. Other events remain unversioned.
+`--json-events` reads one JSON object per stdin line: `{"user":"text"}`, `{"cancel":true}`, or `{"control":"/retry off"}`. An optional `-p PROMPT` starts the first turn. The stream opens with one schema-2 `start` record (or `start_error` if startup fails) and emits one `result` with `stop_reason` per turn. Controls emit no `result`. EOF finishes the active turn and drains queued input before exit.
+
+JSON input from a pipe or file is read until EOF. Terminal stdin is ignored, so `-p PROMPT --json-events` exits after the first turn. Plain `-p` never reads stdin.
+
+`stop_reason` is `done`, `cancelled`, or `error`. The protocol also reserves `turn_limit`, `cost_limit`, and `timeout`.
 
 `probe` makes a single attempt per selected transport; if credentials are present and any probe fails, it exits `1` (never `SKIP`). Run `hanu --help` for the full flag list (`--effort` is an alias for `--reasoning-effort`) and `hanu help OBJECT` for `session`, `model`, `skill` and `config`. Every `list` and `show` prints a table; add `-f json` for scripts and `-c COLUMN` (repeatable) to pick columns. `hanu config set KEY VALUE` writes the user config; `--project` writes `.hanu/config.json` and refuses the user-only keys above. Precedence is **CLI > `HANU_*` environment > `.hanu/config.json` > user config > built-in defaults**. User config is read from `$XDG_CONFIG_HOME/hanu/config.json` (when absolute), otherwise `$HOME/.config/hanu/config.json` (requires an absolute `HOME`). Optional static model metadata lives in `~/.config/hanu/models.json` and `.hanu/models.json`.
 

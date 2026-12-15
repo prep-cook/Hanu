@@ -51,11 +51,13 @@ pub const BlobHash = struct {
 pub const EnvEntry = struct { key: []const u8, value: ?[]const u8 }; // null means unset, not empty
 pub const ShellSnapshot = struct { cwd: []const u8, env_delta: []const EnvEntry = &.{} };
 
+pub const StopReason = enum { done, turn_limit, cost_limit, timeout, cancelled, @"error" };
+
 pub const ProgramStatus = union(enum) {
     idle,
     working: struct { msg: ?[]const u8 = null, progress: ?u8 = null },
     done: struct { msg: ?[]const u8 = null },
-    blocked: struct { kind: enum { permission, question, auth }, msg: ?[]const u8 = null },
+    blocked: struct { kind: enum { permission, question, auth, limit }, msg: ?[]const u8 = null },
     @"error": struct { msg: ?[]const u8 = null },
 };
 

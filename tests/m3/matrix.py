@@ -84,7 +84,7 @@ def stable_start_dir_across_cd():
 
         with Lab(mode+'-cwd', reply, mode=mode) as lab:
             events_json = lab.cli('-p','move','--json-events')
-            sd = locate(events_json[0]['session'])
+            sd = locate(events_json[0]['start']['session_id'])
             resumed = lab.cli('--resume',sd.name,'-p','verify','--json-events')
             meta, ctx, hist = lab.snapshot(sd, 'restored')
             root = hist[0]['kind']['session_init']
@@ -112,7 +112,7 @@ def stable_start_dir_across_cd():
             for result in tail:
                 assert 'last_in=80/? last_cached=5 ' in result['output'] and ' total=180/95/6 ' in result['output'], result
             budgets = [e['budget'] for e in events_json[1:] if 'budget' in e]
-            assert [b['last_cached'] for b in budgets[:2]] == [90,5] and resumed[0]['budget'] == budgets[-1]
+            assert [b['last_cached'] for b in budgets[:2]] == [90,5] and resumed[0]['start']['budget'] == budgets[-1]
             fact(f'{mode}: {len(bodies)} frames, root hash {digest.hex()}, cd/exit/timeout/override/round trip/edit/resume passed')
     assert not changed, ('stable_start_dir_across_cd: instructions drift', changed)
 
@@ -125,7 +125,7 @@ def diagnosis_survives_commit():
         return one('end',answer('ok'))
     with Lab('diagnostic',reply) as lab:
         log = lab.cli('-p','edit','--json-events')
-        sd = locate(log[0]['session'])
+        sd = locate(log[0]['start']['session_id'])
         assert (sd/'working/context.jsonl.rejected').read_text() == draft
         reported = [v['diagnostic'] for v in log if 'diagnostic' in v]
         first,last = outputs(lab.wires[1][1])
@@ -153,7 +153,7 @@ def no_effect_replay():
         assert mark.read_text() == 'x', ('no_effect_replay: preflight',mark.read_text())
         assert len(lab.wires)==2 and 'CallAlreadyExecuted' in str(log)
         with subprocess.Popen([exe,'-p','crash','--json-events'],cwd=project,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE) as child:
-            sd = locate(json.loads(child.stdout.readline())['session'])
+            sd = locate(json.loads(child.stdout.readline())['start']['session_id'])
             pid = int(wait(lambda: (project/'pid').exists() and (project/'pid').read_text(), 'running child'))
             assert pid>1 and os.getpgid(pid)==pid and json.loads((sd/'meta.json').read_text())['intents']==['unknown']
             child.kill()
@@ -161,7 +161,7 @@ def no_effect_replay():
             os.killpg(pid,signal.SIGKILL)
             os.waitpid(pid,0)
         for _ in range(2):
-            view = lab.cli('--resume',sd.name,'--json-events')[0]
+            view = lab.cli('--resume',sd.name,'--json-events')[0]['start']
             assert not view['auto_rerun'] and view['unknown_effects'][0]['call_id']=='unknown'
         assert len(lab.wires)==3 and mark.read_text()=='xu'
         fact('preflight: first=1, conflicting batch=0; SIGKILL after durable intent, two resumes: unknown=1, reruns=0')
@@ -177,7 +177,7 @@ def segmentation():
                 assert prev(b)=='call1' and len(b['input'])==1;return [{'type':'error','status':400,'error':{'code':code}}],False
             return one('end',answer('ok'))
         with Lab(code,reply,mode='auto') as lab:
-            log=lab.cli('-p','question','--json-events');sd=locate(log[0]['session']);meta,ctx,hist=lab.snapshot(sd,'end');c,b=lab.wires[-1]
+            log=lab.cli('-p','question','--json-events');sd=locate(log[0]['start']['session_id']);meta,ctx,hist=lab.snapshot(sd,'end');c,b=lab.wires[-1]
             assert lab.gets==2 and lab.posts==0 and len(lab.wires)==3 and prev(b) is None and users(b)==['question'] and outputs(b)[0]['call_id']=='once'
             assert any(x.get('encrypted_content')=='fixture-ciphertext' for x in b['input']) and len(events(hist,'tool_exec'))==1 and mark.read_text()=='x' and b['prompt_cache_key']==sd.name
             fact(f'{code}: WS {lab.wires[0][0]} -> WS {c}; full replay included user, opaque reasoning, call + output; Bash starts=1')
@@ -200,7 +200,7 @@ def hard():
     with Lab('hard',reply) as lab:
         fact('Real monotonic wait: soft=1s -> tool guard min(1+480,3300)=481s. No mock clock.')
         log=lab.cli('-p','wait once','--ws-soft-ttl-s','1','--ws-idle-ttl-s','1000','--json-events',timeout=515)
-        elapsed=time.monotonic()-started;meta,ctx,hist=lab.snapshot(locate(log[0]['session']),'complete');c,b=lab.wires[-1];assert elapsed>=481 and len(lab.wires)==2 and c==2 and prev(b) is None and users(b)==['wait once'] and 'hard-complete' in outputs(b)[0]['output'] and mark.read_text()=='x' and len(events(hist,'tool_exec'))==1
+        elapsed=time.monotonic()-started;meta,ctx,hist=lab.snapshot(locate(log[0]['start']['session_id']),'complete');c,b=lab.wires[-1];assert elapsed>=481 and len(lab.wires)==2 and c==2 and prev(b) is None and users(b)==['wait once'] and 'hard-complete' in outputs(b)[0]['output'] and mark.read_text()=='x' and len(events(hist,'tool_exec'))==1
         fact(f'Tool boundary after {elapsed:.3f}s: closed WS #1; WS #2 full user + call + output; no duplicate Bash')
 
 
@@ -213,14 +213,101 @@ def drops():
                 if i==2:before.append(mark.exists());return one('r2',call)
                 return one('ok',answer('complete'))
             with Lab(name,reply,mode=mode,retry=({'retry_on_midstream_drop':True} if opt else {})) as lab:
-                log=lab.cli('-p','run','--json-events',code=int(not opt));m,ctx,h=lab.snapshot(locate(log[0]['session']),'end');turns=events(h,'model_turn');ts=events(h,'tool_exec');assert any('tool_ready' in x for x in log)
+                log=lab.cli('-p','run','--json-events',code=int(not opt));m,ctx,h=lab.snapshot(locate(log[0]['start']['session_id']),'end');turns=events(h,'model_turn');ts=events(h,'tool_exec');assert any('tool_ready' in x for x in log)
                 if opt: assert before==[False] and mark.read_text()=='x' and len(ts)==1 and len(lab.wires)==3 and all(x['status']=='completed' for x in turns)
                 else: assert not mark.exists() and len(ts)==0 and len(lab.wires)==1 and turns[-1]['status']=='incomplete' and ctx==''
                 fact(f'{name}: requests={len(lab.wires)} premature=0, executions={len(ts)}, model_status={[x["status"] for x in turns]}')
 
 
+def jsonl_multi_turn():
+    import threading
+
+    with Lab('jsonl-multi-turn', lambda b, i, c: one(f'r{i}', answer(f'answer {i}'))) as lab:
+        with subprocess.Popen([exe, '--json-events'], cwd=project, text=True, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            rows = []
+
+            def collect():
+                for line in child.stdout:
+                    row = json.loads(line)
+                    rows.append(row)
+                    if row.get('result', {}).get('turn') == 1:
+                        child.stdin.write('{"cancel":true}\n{"user":"TWO"}\n')
+                        child.stdin.close()
+
+            reader = threading.Thread(target=collect)
+            child.stdin.write('{"user":"ONE"}\n')
+            child.stdin.flush()
+            reader.start()
+            try:
+                assert child.wait(timeout=12) == 0, child.stderr.read()
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=3)
+                reader.join(timeout=3)
+            assert not reader.is_alive()
+        assert 'start' in rows[0] and sum('start' in row for row in rows) == 1
+        results = [row['result'] for row in rows if 'result' in row]
+        assert [(r['turn'], r['stop_reason'], r['input_tokens'], r['cached_tokens']) for r in results] == [(1, 'done', 10, 4), (2, 'done', 10, 4)]
+        assert [row['diagnostic'] for row in rows if 'diagnostic' in row] == ['NoActiveTurn']
+        (conn1, first), (conn2, second) = lab.wires
+        assert lab.gets == 1 and lab.posts == 0 and conn1 == conn2
+        assert prev(first) is None and prev(second) == 'r1' and users(first) == ['ONE'] and users(second) == ['TWO']
+        fact('JSONL: two turns, one WS connection; second request continues r1')
+        with subprocess.Popen([exe, '--json-events'], cwd=project, text=True, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as idle:
+            try:
+                first = json.loads(idle.stdout.readline())
+                assert first['start']['schema'] == 2
+                idle.send_signal(signal.SIGINT)
+                idle.wait(timeout=5)
+                assert idle.returncode == 130 and all('result' not in json.loads(line) for line in idle.stdout)
+            finally:
+                if idle.poll() is None:
+                    idle.kill()
+                    idle.wait(timeout=3)
+        assert lab.gets == 1 and lab.posts == 0
+
+
+def jsonl_stdin_modes():
+    import pty
+
+    with Lab('jsonl-stdin-modes', lambda b, i, c: one(f'r{i}', answer('ok'))) as lab:
+        master, tty = pty.openpty()
+        try:
+            terminal = subprocess.run([exe, '-p', 'terminal', '--json-events'], cwd=project, stdin=tty,
+                                      capture_output=True, text=True, timeout=8, check=True)
+        finally:
+            os.close(tty)
+            os.close(master)
+        rows = list(map(json.loads, terminal.stdout.splitlines()))
+        assert [row['result']['stop_reason'] for row in rows if 'result' in row] == ['done']
+
+        pipe = subprocess.run([exe, '-p', 'piped', '--json-events'], cwd=project,
+                              input='{"control":"/retry off"}\n', capture_output=True, text=True, timeout=8, check=True)
+        rows = list(map(json.loads, pipe.stdout.splitlines()))
+        assert [row['retry_enabled'] for row in rows if 'retry_enabled' in row] == [False]
+        assert sum('result' in row for row in rows) == 1
+
+        read_fd, write_fd = os.pipe()
+        try:
+            try:
+                os.write(write_fd, b'/cancel\n')
+                plain = subprocess.run([exe, '-p', 'plain'], cwd=project, stdin=read_fd,
+                                       capture_output=True, text=True, timeout=8, check=True)
+            finally:
+                os.close(write_fd)
+            assert plain.stdout == 'ok\n' and os.read(read_fd, 64) == b'/cancel\n'
+        finally:
+            os.close(read_fd)
+        assert [users(body)[-1] for _, body in lab.wires] == ['terminal', 'piped', 'plain']
+        fact('stdin modes: JSON skips TTY, reads pipe; plain -p leaves pipe unread')
+
+
 if __name__=='__main__':
     setup()
     cases = {'live':live, 'prefix':prefix, 'segment':segmentation, 'hard':hard, 'drops':drops,
-             'cwd':stable_start_dir_across_cd, 'diagnosis':diagnosis_survives_commit, 'effects':no_effect_replay}
+             'cwd':stable_start_dir_across_cd, 'diagnosis':diagnosis_survives_commit, 'effects':no_effect_replay,
+             'jsonl_multi_turn':jsonl_multi_turn, 'jsonl_stdin_modes':jsonl_stdin_modes}
     cases[sys.argv[1]]()
