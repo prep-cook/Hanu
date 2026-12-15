@@ -451,12 +451,9 @@ fn sessionId(id: Text) !Text {
     return if (runtime.inventory.validId(id)) id else error.InvalidSession;
 }
 
-/// Printable UTF-8 up to the stored limit: names land in tables and file contents.
+/// The rule /rename applies too.
 fn sessionName(name: Text) !Text {
-    if (name.len == 0 or name.len > runtime.inventory.max_name or !std.unicode.utf8ValidateSlice(name)) return error.InvalidName;
-    var it = std.unicode.Utf8View.initUnchecked(name).iterator();
-    while (it.nextCodepoint()) |c| if (c < 0x20 or (c >= 0x7f and c < 0xa0) or output.invisible(c)) return error.InvalidName;
-    return name;
+    return if (runtime.inventory.validName(name)) name else error.InvalidName;
 }
 
 fn removedForm(word: Text) ?Text {
@@ -799,7 +796,7 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
             try w.writeByte('\n');
         },
         error.InvalidDuration => try w.print("error: invalid duration '{f}': use a whole number followed by s, m, h, d or w, like 30d\n", .{quoted(d.arg)}),
-        error.InvalidName => try w.print("error: invalid session name '{f}': use 1 to 64 bytes of printable text\n", .{quoted(d.arg)}),
+        error.InvalidName => try w.print("error: invalid session name '{f}': use " ++ runtime.inventory.name_rule ++ "\n", .{quoted(d.arg)}),
         error.MisplacedOption => try w.print("error: '{s}' must come first, as in 'hanu -C DIR session list'\n", .{d.arg}),
         error.ResumeNeedsId => try w.writeAll("error: '--resume' needs a session id; 'hanu session list' shows the sessions here\n"),
         error.MissingOptionValue => try w.print("error: option '{f}' needs a value\n", .{quoted(d.arg)}),
@@ -1271,6 +1268,25 @@ test "-c continues at the top level and picks a column after an object action" {
     try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "-c", "--continue" }, true));
 }
 
+test "the /resume relaunch knows which run options take no value" {
+    if (@import("features").tui) {
+        const switches = @import("tui").relaunch.switches;
+        const run: Ctx = .{};
+        for (option_list) |entry| {
+            const opt = entry[1];
+            // `--` carries the prompt the relaunch drops.
+            if (opt == .literal or !allows(run, opt)) continue;
+            const listed = for (switches) |word| {
+                if (eq(u8, word, entry[0])) break true;
+            } else false;
+            std.testing.expectEqual(!takesValue(run, opt), listed) catch |err| {
+                std.debug.print("{s}\n", .{entry[0]});
+                return err;
+            };
+        }
+    } else return error.SkipZigTest;
+}
+
 test "new sessions take a name and a caller-chosen id; -C comes first" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -1283,6 +1299,9 @@ test "new sessions take a name and a caller-chosen id; -C comes first" {
     try t.expectError(error.InvalidSession, testParse(a, &.{ "hanu", "--session-id", "a/b", "-p", "x" }, false));
     try t.expectError(error.InvalidName, testParse(a, &.{ "hanu", "-n", "bad\nname", "-p", "x" }, false));
     try t.expectError(error.InvalidName, testParse(a, &.{ "hanu", "-n", "\u{202e}x", "-p", "x" }, false));
+    // The rule /rename applies: no space at either end.
+    for ([_][]const u8{ " padded", "padded ", "\u{a0}padded", "padded\u{3000}" }) |name|
+        try t.expectError(error.InvalidName, testParse(a, &.{ "hanu", "-n", name, "-p", "x" }, false));
     try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "--resume", "s", "-n", "x" }, false));
     try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "-c", "--session-id", "x" }, true));
     try t.expectError(error.MisplacedOption, testParse(a, &.{ "hanu", "session", "list", "-C", "/w" }, false));

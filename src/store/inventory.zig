@@ -47,6 +47,15 @@ pub const Salvage = struct {
 const max_record = 64 * 1024 * 1024;
 
 pub fn read(a: A, io: Io, dir: Io.Dir) !Salvage {
+    var sv = try peek(a, io, dir);
+    sv.complete = if (S.verify(a, io, dir)) true else |err| if (err == error.OutOfMemory) return err else false;
+    return sv;
+}
+
+/// `read` without asking whether recovery accepts the session, which reads
+/// the journal a second time and rebuilds its context: `complete` is false.
+/// For a listing that checks only the session it opens.
+pub fn peek(a: A, io: Io, dir: Io.Dir) !Salvage {
     var meta_error: ?[]const u8 = null;
     const meta: ?S.Meta = S.readMeta(a, io, dir) catch |err| blk: {
         if (err == error.OutOfMemory) return err;
@@ -69,7 +78,7 @@ pub fn read(a: A, io: Io, dir: Io.Dir) !Salvage {
         .meta_error = meta_error,
         .batches = batches.items,
         .lineage = &.{},
-        .complete = if (S.verify(a, io, dir)) true else |err| if (err == error.OutOfMemory) return err else false,
+        .complete = false,
         .bad = bad.items,
         .journal_mtime_ms = mtime,
     };
@@ -157,8 +166,51 @@ pub fn readName(a: A, io: Io, dir: Io.Dir) !?[]const u8 {
     return r.bytes;
 }
 
+/// The one rule for a session name, `hanu -n` and `/rename` alike, as their
+/// messages state it.
+pub const name_rule = "1 to 64 bytes of printable text, no space at either end";
+
+/// Printable UTF-8 up to the stored limit: names land in tables and file
+/// contents. No control or invisible format character, and no space
+/// separator first or last, where it would not show.
+pub fn validName(name: []const u8) bool {
+    if (name.len == 0 or name.len > max_name or !std.unicode.utf8ValidateSlice(name)) return false;
+    var it = std.unicode.Utf8View.initUnchecked(name).iterator();
+    var first = true;
+    var last: u21 = 0;
+    while (it.nextCodepoint()) |c| {
+        if (c < 0x20 or (c >= 0x7f and c < 0xa0) or invisible(c) or (first and space(c))) return false;
+        first = false;
+        last = c;
+    }
+    return !space(last);
+}
+
+/// Unicode space separators (Zs).
+fn space(c: u21) bool {
+    return switch (c) {
+        0x20, 0xa0, 0x1680, 0x2000...0x200a, 0x202f, 0x205f, 0x3000 => true,
+        else => false,
+    };
+}
+
+/// Format characters (Cf) and line or paragraph separators that can reorder,
+/// hide or break a line.
+fn invisible(c: u21) bool {
+    const ranges = [_][2]u21{
+        .{ 0xad, 0xad },       .{ 0x600, 0x605 },     .{ 0x61c, 0x61c },     .{ 0x6dd, 0x6dd },
+        .{ 0x70f, 0x70f },     .{ 0x890, 0x891 },     .{ 0x8e2, 0x8e2 },     .{ 0x180e, 0x180e },
+        .{ 0x200b, 0x200f },   .{ 0x2028, 0x202e },   .{ 0x2060, 0x2064 },   .{ 0x2066, 0x206f },
+        .{ 0xfeff, 0xfeff },   .{ 0xfff9, 0xfffb },   .{ 0x110bd, 0x110bd }, .{ 0x110cd, 0x110cd },
+        .{ 0x13430, 0x1343f }, .{ 0x1bca0, 0x1bca3 }, .{ 0x1d173, 0x1d17a }, .{ 0xe0001, 0xe0001 },
+        .{ 0xe0020, 0xe007f },
+    };
+    for (ranges) |r| if (c >= r[0] and c <= r[1]) return true;
+    return false;
+}
+
 pub fn writeName(io: Io, dir: Io.Dir, name: []const u8) !void {
-    if (name.len == 0 or name.len > max_name) return error.InvalidName;
+    if (!validName(name)) return error.InvalidName;
     // A path-only descriptor cannot be synced; reopen it readable.
     const d = try dir.openDir(io, ".", .{ .iterate = true });
     defer d.close(io);
@@ -608,6 +660,15 @@ test "a session is complete exactly when recovery accepts it" {
         try t.expectEqual(case == .intact or case == .torn, accepted);
         try t.expectEqual(accepted, (try exportOf(a, "sid", &sv)).complete);
     }
+}
+
+test "a session name is printable text with no space at either end" {
+    try t.expect(validName("billing split"));
+    try t.expect(validName("界界界界界界界界界界界界界界界界界界界界界"));
+    try t.expect(validName(&@as([64]u8, @splat('x'))));
+    try t.expect(validName("a"));
+    for ([_][]const u8{ "", &@as([65]u8, @splat('x')), "tab\there", "bell\x07", "\xc2\x85next", "zero\u{200b}width", "bidi\u{202e}", "\xff\xfe", " lead", "trail ", " ", "\u{a0}nbsp", "wide\u{3000}" }) |name|
+        try t.expect(!validName(name));
 }
 
 test "remove refuses an id that is not a plain session name" {

@@ -63,7 +63,7 @@ pub fn main(init: std.process.Init) !u8 {
         return code;
     }
     return switch (command) {
-        .run => runAgent(init, parsed, tty, out, &stderr.interface) catch |err| {
+        .run => runAgent(init, args, parsed, tty, out, &stderr.interface) catch |err| {
             if (err == error.WriteFailed) return err;
             return startFailure(parsed.json, out, err);
         },
@@ -72,7 +72,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
 }
 
-fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer) !u8 {
+fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer) !u8 {
     const arena = init.arena.allocator();
     const session = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role)) orelse {
         std.log.err("no session to continue in this directory; 'hanu session list' shows them", .{});
@@ -168,7 +168,7 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
             .theme = cfg.settings.theme,
             .config_dir = cfg.config_dir,
             .home = cfg.home,
-        }, out) catch |err| {
+        }, out, args) catch |err| {
             if (err == error.BaseEnvironmentMismatch) return environmentMismatch(arena, id, json, out);
             // Theme loading precedes session initialization. Only rmdir
             // our own still-empty directory, never a --resume target.

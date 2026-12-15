@@ -14,6 +14,9 @@ const input = @import("input.zig");
 const Region = @import("region.zig");
 const slash = @import("slash.zig");
 const Todo = @import("todo.zig");
+const Sessions = @import("sessions.zig");
+/// The command line /resume continues with; src/app/cli.zig tests it against the parser.
+pub const relaunch = @import("relaunch.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const posix = std.posix;
@@ -52,6 +55,8 @@ region: Region,
 saved: @FieldType(@FieldType(v.Vaxis, "state"), "cursor") = .{},
 caret: ?[2]u16 = null,
 page_break: bool = false,
+/// The session /resume switches to once this one has ended.
+next: ?[]u8 = null,
 
 fn wake(s: *App) void {
     while (true) switch (posix.errno(posix.system.write(s.wake_fds[1], "\x01", 1))) {
@@ -481,6 +486,10 @@ fn submit(s: *App, raw: []const u8) !void {
         try s.view.note(try std.fmt.bufPrint(&buf, "theme: {s}", .{name}));
     } else if (std.mem.eql(u8, line, "/exit")) {
         s.quitting = true; // as a second Ctrl+C on an empty draft
+    } else if (std.mem.eql(u8, line, "/resume")) {
+        try s.openSessions();
+    } else if (localArg(line, "/rename")) |arg| {
+        try s.rename(arg);
     } else if (std.mem.eql(u8, line, "/help")) {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
@@ -488,6 +497,7 @@ fn submit(s: *App, raw: []const u8) !void {
         errdefer help.deinit();
         try help.body.replace(s.a, "/retry [on|off|status] · /clear · /skill NAME (Tab) · " ++ theme_usage ++ " · /help\n" ++
             "/rewind [ID] · /branch NAME [ID] · /context · /segment · /image PATH\n" ++
+            "/resume switch to another session here: type to filter · Enter switch · Esc back · /rename [NAME]\n" ++
             "/rewind, /branch and /clear: " ++ m.feedback.workspace ++ "\n" ++
             "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
             "Advisor: /bg [ls|cancel ID|cancel all] · /pager bg-ID opens a background archive\n" ++
@@ -571,6 +581,93 @@ fn submit(s: *App, raw: []const u8) !void {
     }
     try s.editor.remember(s.a, raw);
     s.editor.clear(s.a);
+}
+
+/// /resume: this directory's sessions, read outside the view lock.
+fn openSessions(s: *App) !void {
+    var list = (try s.readSessions()) orelse return;
+    errdefer list.deinit();
+    try s.view.mutex.lock(s.io);
+    defer s.view.mutex.unlock(s.io);
+    s.closeOverlay();
+    s.overlay = Overlay.sessionsView(s.a, list, &s.view);
+}
+
+/// This directory's sessions, or null once a note says they cannot be read.
+fn readSessions(s: *App) !?Sessions {
+    const unreadable = "Cannot read this directory's sessions";
+    const root = s.engine.session.dir.openDir(s.io, "..", .{ .iterate = true }) catch {
+        try s.note(unreadable);
+        return null;
+    };
+    defer root.close(s.io);
+    const now = Io.Clock.real.now(s.io).toMilliseconds();
+    // `--resume` refuses a session launched in another stable environment.
+    const env = try rt.fingerprint(s.a, s.engine.base);
+    return Sessions.load(s.a, s.io, root, s.engine.opts.session_id, env, now) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            try s.note(unreadable);
+            return null;
+        },
+    };
+}
+
+/// Enter in /resume on `id`, which this takes. The list is a snapshot, so
+/// first ask again whether `id` can be resumed: if so, end this session as
+/// /exit does and let `run` start the other; if not, stay here and show the
+/// list as it is now, with why.
+fn choose(s: *App, id: []u8) !void {
+    var target: ?[]u8 = id;
+    defer if (target) |b| s.a.free(b);
+    const why = check: {
+        const root = s.engine.session.dir.openDir(s.io, "..", .{}) catch break :check Sessions.State.gone;
+        defer root.close(s.io);
+        break :check Sessions.recheck(s.a, s.io, root, id) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => break :check .incomplete,
+        };
+    } orelse {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        s.closeOverlay();
+        s.next = target;
+        target = null;
+        s.quitting = true;
+        return;
+    };
+    var fresh = (try s.readSessions()) orelse return;
+    var owned = true;
+    defer if (owned) fresh.deinit();
+    try s.view.mutex.lock(s.io);
+    defer s.view.mutex.unlock(s.io);
+    const list = if (s.overlay) |*o| if (o.sessions) |*c| c else null else null;
+    const old = list orelse return;
+    try fresh.refresh(old.query(), id, why);
+    old.deinit();
+    old.* = fresh;
+    owned = false;
+    var buf: [96]u8 = undefined;
+    try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s} {s}", .{ id[0..@min(id.len, 8)], switch (why) {
+        .busy => "is now in use by another Hanu",
+        .incomplete => "cannot be resumed: its journal is incomplete or unreadable",
+        else => "no longer exists",
+    } }));
+}
+
+/// /rename NAME names this session as `hanu -n` does; alone it shows the name.
+fn rename(s: *App, arg: []const u8) !void {
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const dir = s.engine.session.dir;
+    if (arg.len == 0) {
+        const name = rt.inventory.readName(a, s.io, dir) catch return s.note("Cannot read the session name");
+        return s.note(if (name) |n| try a.print("name: {s}", .{n}) else "No name · /rename NAME sets one");
+    }
+    if (!rt.inventory.validName(arg)) return s.note("Invalid name: use " ++ rt.inventory.name_rule);
+    rt.inventory.writeName(s.io, dir, arg) catch |err| return s.note(try a.print("Cannot rename: {t}", .{err}));
+    try s.note(try a.print("renamed: {s}", .{arg}));
 }
 
 const desktop = switch (builtin.os.tag) {
@@ -706,6 +803,9 @@ fn mouseEvent(s: *App, mouse: input.Mouse) !void {
 }
 
 pub fn event(s: *App, e: input.Event) !void {
+    // Input read together with the Enter that switched sessions belongs to
+    // neither: this session has ended, and the next one has not started.
+    if (s.next != null) return;
     if (e == .mouse) return s.mouseEvent(e.mouse);
     if (e == .unbound) return s.editor.interrupt();
     // Placement ACKs are APCs too. Repainting in response to each one would
@@ -739,6 +839,8 @@ pub fn event(s: *App, e: input.Event) !void {
             // A key that never reaches the editor still ends its edit chains.
             var pressed = false;
             defer if (!pressed) s.editor.interrupt();
+            var picked: ?[]u8 = null;
+            errdefer if (picked) |id| s.a.free(id);
             const modal: ?Overlay.Action = blk: {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
@@ -763,6 +865,8 @@ pub fn event(s: *App, e: input.Event) !void {
                 };
                 switch (act) {
                     .none => {},
+                    // The overlay owns the id; keep a copy past the lock.
+                    .session => |id| picked = try s.a.dupe(u8, id),
                     .close, .rewind => s.closeOverlay(),
                     .logs => _ = try s.openLog(.logs),
                     .pager => _ = try s.openLog(.pager),
@@ -771,6 +875,10 @@ pub fn event(s: *App, e: input.Event) !void {
             };
             if (modal) |action| {
                 if (action == .rewind) _ = try s.ctl(.{ .rewind = action.rewind });
+                if (picked) |id| {
+                    picked = null;
+                    try s.choose(id);
+                }
                 return; // never forward modal keys (including Esc) to the editor/runtime
             }
             if (!k.pasted and try s.slashKey(k.k)) return;
@@ -1098,7 +1206,14 @@ fn loop(s: *App, initial: ?[]const u8) !void {
 
 pub const Preferences = struct { theme: []const u8, config_dir: ?[]const u8, home: []const u8 };
 
-pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer) !void {
+pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, args: []const [:0]const u8) !void {
+    var next: ?[]u8 = null;
+    defer if (next) |id| gpa.free(id);
+    try serve(gpa, io, dir, base, cwd, opts, resuming, initial, prefs, out, &next);
+    if (next) |id| return relaunch.exec(gpa, io, cwd, args, id);
+}
+
+fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, next: *?[]u8) !void {
     const active = try theme.load(gpa, io, prefs.config_dir, prefs.theme);
     const fds = Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch return error.NoWakeDescriptor;
     defer for (fds) |fd| Io.Threaded.closeFd(fd);
@@ -1152,7 +1267,11 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     defer app.view.deinit();
     defer app.region.deinit();
     defer app.finishScreen();
-    var engine = try rt.init(gpa, io, dir, base, cwd, opts, resuming, app.observer());
+    var engine = rt.init(gpa, io, dir, base, cwd, opts, resuming, app.observer()) catch |err| {
+        // Another Hanu took the session, as after a /resume that raced it.
+        if (resuming and (rt.inventory.running(io, dir) catch false)) return error.SessionRunning;
+        return err;
+    };
     defer engine.deinit();
     app.engine = &engine;
     defer {
@@ -1181,6 +1300,7 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     if (size.rows == 0) size.rows = 24;
     try app.region.start(&vx, tty.writer(), size.rows, size.cols, if (caret) |c| c[0] else null);
     started = true;
+    defer next.* = app.next;
     try app.loop(initial);
 }
 
@@ -1194,6 +1314,8 @@ test {
     _ = @import("todo.zig");
     _ = @import("progress.zig");
     _ = @import("context.zig");
+    _ = Sessions;
+    _ = relaunch;
     _ = media;
     _ = input;
 }
@@ -3020,6 +3142,137 @@ test "exit commits the cells published while the viewer was open, once" {
     try t.expect(!app.view.committing());
 }
 
+test "/resume lists this directory's sessions; Enter on another ends this one and names it for run" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    const cur = try tmp.dir.createDirPathOpen(t.io, "sessions/cur", .{});
+    defer cur.close(t.io);
+    const other = try tmp.dir.createDirPathOpen(t.io, "sessions/other", .{});
+    defer other.close(t.io);
+    const held = try tmp.dir.createDirPathOpen(t.io, "sessions/held", .{});
+    defer held.close(t.io);
+    const away = try tmp.dir.createDirPathOpen(t.io, "sessions/away", .{});
+    defer away.close(t.io);
+    var pane = std.process.Environ.Map.init(t.allocator);
+    defer pane.deinit();
+    try pane.put("PICKER_FIXTURE_FLAG", "other");
+    var opts = edit_opts;
+    opts.session_id = "other";
+    var done = try rt.init(t.allocator, t.io, other, &env, "/", opts, false, .{});
+    done.deinit();
+    opts.session_id = "away";
+    var elsewhere = try rt.init(t.allocator, t.io, away, &pane, "/", opts, false, .{});
+    elsewhere.deinit();
+    opts.session_id = "held";
+    var busy = try rt.init(t.allocator, t.io, held, &env, "/", opts, false, .{});
+    defer busy.deinit();
+    opts.session_id = "cur";
+    var r = try rt.init(t.allocator, t.io, cur, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    defer s.closeOverlay();
+    defer if (s.next) |id| s.a.free(id);
+    r.observer = s.observer();
+    try s.decoder.feed(&s, "/resume\r");
+    const list = &s.overlay.?.sessions.?;
+    try t.expectEqual(4, list.entries.len);
+    for (list.entries) |e| {
+        const want: Sessions.State = if (std.mem.eql(u8, e.id, "cur")) .current else if (std.mem.eql(u8, e.id, "held")) .busy else if (std.mem.eql(u8, e.id, "away")) .foreign else .free;
+        try t.expectEqual(want, e.state);
+    }
+    try t.expectEqualStrings("other", list.chosen().?.id);
+    // Keys read together with Enter belong to no session: this one has ended.
+    try s.decoder.feed(&s, "\r/rename departing\r");
+    try t.expect(s.overlay == null and s.quitting);
+    try t.expectEqualStrings("other", s.next.?);
+    try t.expectError(error.FileNotFound, cur.access(t.io, rt.inventory.name_file, .{}));
+}
+
+test "/resume checks the target again on Enter: one taken or broken since the list opened stays put" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    const cur = try tmp.dir.createDirPathOpen(t.io, "sessions/cur", .{});
+    defer cur.close(t.io);
+    const other = try tmp.dir.createDirPathOpen(t.io, "sessions/other", .{});
+    defer other.close(t.io);
+    const broken = try tmp.dir.createDirPathOpen(t.io, "sessions/broken", .{});
+    defer broken.close(t.io);
+    var opts = edit_opts;
+    for ([_]struct { []const u8, Io.Dir }{ .{ "other", other }, .{ "broken", broken } }) |one| {
+        opts.session_id = one[0];
+        var done = try rt.init(t.allocator, t.io, one[1], &env, "/", opts, false, .{});
+        done.deinit();
+    }
+    // A repeated first line: recovery refuses the journal.
+    const journal = try broken.readFileAlloc(t.io, "session.jsonl", t.allocator, .unlimited);
+    defer t.allocator.free(journal);
+    const first = journal[0 .. std.mem.findScalar(u8, journal, '\n').? + 1];
+    const twice = try std.mem.concat(t.allocator, u8, &.{ first, journal });
+    defer t.allocator.free(twice);
+    try broken.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = twice });
+    opts.session_id = "cur";
+    var r = try rt.init(t.allocator, t.io, cur, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    defer s.closeOverlay();
+    defer if (s.next) |id| s.a.free(id);
+    r.observer = s.observer();
+    try s.decoder.feed(&s, "/resume\r");
+    try t.expectEqual(3, s.overlay.?.sessions.?.entries.len);
+    // Another Hanu takes `other` after the list was read.
+    const taken = try other.openFile(t.io, "session.jsonl", .{ .lock = .exclusive });
+    defer taken.close(t.io);
+    for ([_]struct { []const u8, Sessions.State, []const u8 }{ .{ "other", .busy, "in use" }, .{ "broken", .incomplete, "incomplete" } }) |c| {
+        try s.decoder.feed(&s, "\x15");
+        try s.decoder.feed(&s, c[0]);
+        try t.expectEqualStrings(c[0], s.overlay.?.sessions.?.chosen().?.id);
+        try s.decoder.feed(&s, "\r");
+        // This session goes on, the list is read again and says why.
+        try t.expect(!s.quitting and s.next == null);
+        const list = &s.overlay.?.sessions.?;
+        try t.expectEqualStrings(c[0], list.query());
+        try t.expectEqual(null, list.chosen());
+        for (list.entries) |e| if (std.mem.eql(u8, e.id, c[0])) try t.expectEqual(c[1], e.state);
+        try t.expect(std.mem.find(u8, s.view.feedback.items, c[2]) != null);
+    }
+}
+
+test "/rename names this session under the rule hanu -n applies; alone it shows the name" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    r.observer = s.observer();
+    try s.submit("/rename");
+    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "No name"));
+    try s.submit("/rename  billing split ");
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("billing split", try tmp.dir.readFile(t.io, rt.inventory.name_file, &buf));
+    try s.submit("/rename");
+    try t.expectEqualStrings("name: billing split", s.view.hint.items);
+    // A name never starts or ends with a space, as `hanu -n` requires.
+    try s.submit("/rename \u{a0}padded");
+    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Invalid name"));
+    try s.submit("/rename tab\there");
+    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Invalid name"));
+    try s.submit("/rename " ++ @as([65]u8, @splat('x')));
+    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Invalid name"));
+    try t.expectEqualStrings("billing split", try tmp.dir.readFile(t.io, rt.inventory.name_file, &buf));
+}
+
 test "slash popup: arrows select without history, Tab completes, Enter runs or accepts, Esc and /exit" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -3109,8 +3362,9 @@ test "the slash popup opens upward on the composer rule, capped at rows - 6; the
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 2), "Session ") and std.mem.endsWith(u8, try screenRow(a, win, 2), "Esc close"));
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 3), "❯ /clear"));
     try t.expectEqual(s.view.palette().selection_bg, win.readCell(71, 3).?.style.bg);
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /theme"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /retry"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 6), "  /resume"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /ack-effects"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "Model & settings"));
     try t.expectEqual(2, s.view.live_top);
     // A narrower filter shrinks it to its rows.
     try s.editor.set(s.a, "/co");
