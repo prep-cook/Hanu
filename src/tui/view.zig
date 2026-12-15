@@ -1564,15 +1564,16 @@ fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
         rows[n] = row;
         n += 1;
     }
+    // One layout for every row: all of them stop short of the first row's hint.
+    const right = if (n != 0 and w.width >= 60) kit.hintsRight(pal, w, d.top, &.{"/bg to manage"}, 0, .default) orelse w.width else w.width;
+    const line = theme.strip(w, 0, if (right == w.width) right else right - 2);
+    const id_x = widths[0] + 1;
+    const cmd_x = id_x + widths[1] + 2;
+    // The command gives way first, down to 8 columns, to keep the state whole.
+    const cmd_w = @max(@min(widths[2], 40, line.width -| (cmd_x + 2 + widths[3])), @min(widths[2], 8));
+    const state_x = if (widths[2] == 0) cmd_x else cmd_x + cmd_w + 2;
     for (rows[0..n], 0..) |row, i| {
         const y = d.top + @as(u16, @intCast(i));
-        const right = if (i == 0 and w.width >= 60) kit.hintsRight(pal, w, y, &.{"/bg to manage"}, 0, .default) orelse w.width else w.width;
-        const line = theme.strip(w, 0, if (right == w.width) right else right - 2);
-        const id_x = widths[0] + 1;
-        const cmd_x = id_x + widths[1] + 2;
-        // The command gives way first, down to 8 columns, to keep the state whole.
-        const cmd_w = @max(@min(widths[2], 40, line.width -| (cmd_x + 2 + widths[3])), @min(widths[2], 8));
-        const state_x = if (widths[2] == 0) cmd_x else cmd_x + cmd_w + 2;
         _ = pal.write(line, y, 0, row.mark, .{ .fg = row.color });
         _ = pal.write(line, y, id_x, row.id, .{ .fg = pal.subtle });
         _ = pal.write(theme.strip(line, 0, cmd_x + cmd_w), y, cmd_x, row.cmd, .{ .fg = pal.text });
@@ -3085,6 +3086,34 @@ test "task rows align id, command, state and the last output line in columns" {
     ui.palette().canvas(w);
     try ui.taskRows(a, narrow, d, 10000);
     try t.expect(mem.find(u8, try rowText(a, narrow, d.top), "running 9s/300s") != null);
+}
+
+test "task rows share one column layout at 80 columns with long commands and output" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const w = try testWindow(a, 80, 6);
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
+    ui.tasks[0].?.command = @splat(0);
+    ui.tasks[0].?.preview("for i in $(seq 1 980); do echo \"Compiling app ($i/980)\"; sleep 0.25; done");
+    ui.tasks[1].?.command = @splat(0);
+    ui.tasks[1].?.preview("sleep 2; echo \"error: test billing.tax_rounding failed\"; exit 1");
+    ui.tasks[2] = null;
+    ui.tasks[3] = null;
+    for (ui.tasks[0..2], ui.tails[0..2]) |task, *tail| {
+        try lastLine(a, &tail.line, "Compiling app (25/980) with a long trailing description\n");
+        tail.id = task.?.id;
+    }
+    try ui.update(.{ .status = .{ .working = .{} } });
+    const d = Dock.layout(4, ui.tasks, 0, 1);
+    ui.palette().canvas(w);
+    try ui.taskRows(a, w, d, 10000);
+    const one = try rowText(a, w, d.top);
+    const two = try rowText(a, w, d.top + 1);
+    try t.expect(mem.endsWith(u8, one, "/bg to manage"));
+    try t.expectEqual(mem.find(u8, one, "running").?, mem.find(u8, two, "running").?);
+    try t.expectEqual(mem.find(u8, one, "Compiling app"), mem.find(u8, two, "Compiling app"));
 }
 
 test "task dock deduplicates visible counts and restores the status fallback without hiding steering or unknown effects" {
