@@ -16,6 +16,12 @@ pub const switches = [_][]const u8{ "-c", "--continue", "--json-events", "--hard
 /// What chose or started the session being left.
 const chosen = [_][]const u8{ "-c", "--continue", "--resume", "--resume-project", "-n", "--name", "--session-id", "-p" };
 
+/// Whether `word` after a bare `--resume` is its session id: never a word
+/// that starts with a dash. src/app/cli.zig applies the same rule.
+pub fn resumeId(word: []const u8) bool {
+    return !std.mem.startsWith(u8, word, "-");
+}
+
 fn listed(list: []const []const u8, word: []const u8) bool {
     for (list) |w| if (eql(u8, w, word)) return true;
     return false;
@@ -42,7 +48,9 @@ pub fn argv(a: A, exe: []const u8, cwd: []const u8, args: []const []const u8, id
         // `--` and any word that is not an option carry the initial prompt.
         if (eql(u8, word, "--")) break;
         if (!std.mem.startsWith(u8, word, "-")) continue;
-        const end = if (listed(&switches, word)) i else @min(i + 1, args.len);
+        // A bare --resume opened the picker: it took no id.
+        const bare = eql(u8, word, "--resume") and (i >= args.len or !resumeId(args[i]));
+        const end = if (bare or listed(&switches, word)) i else @min(i + 1, args.len);
         if (!listed(&chosen, word)) try out.appendSlice(a, args[i - 1 .. end]);
         i = end;
     }
@@ -83,6 +91,9 @@ test "relaunch keeps every flag and replaces only what chose or started the sess
         .{ &.{ "hanu", "--resume", "prev", "--theme", "light", "--", "-starts with a dash" }, &.{ "/opt/hanu", "--theme", "light", "--resume", "next" } },
         .{ &.{ "hanu", "agent", "--session-id", "fixed", "hello", "--max-turns", "5" }, &.{ "/opt/hanu", "--max-turns", "5", "--resume", "next" } },
         .{ &.{"hanu"}, &.{ "/opt/hanu", "--resume", "next" } },
+        // A bare --resume, which opened the picker, takes no word that starts with a dash.
+        .{ &.{ "hanu", "--resume", "--base-url", "http://gw/v1" }, &.{ "/opt/hanu", "--base-url", "http://gw/v1", "--resume", "next" } },
+        .{ &.{ "hanu", "--theme", "light", "--resume" }, &.{ "/opt/hanu", "--theme", "light", "--resume", "next" } },
     };
     for (cases) |c| try testing.expectEqualDeep(c[1], try argv(a, "/opt/hanu", "/work/proj", c[0], "next", null, null));
     // A session of another project resumes in its own launch directory.
