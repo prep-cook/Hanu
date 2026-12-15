@@ -110,7 +110,7 @@ const View = struct {
     last_write_ms: std.atomic.Value(i64) = .init(0),
     phase: enum { model, tool, retry_wait, settling } = .model,
     phase_ms: i64 = 0,
-    tool_id: [256]u8 = undefined,
+    tool_id: [64]u8 = undefined,
     tool_len: usize = 0,
     terminal_status: ?Status = null,
     limits: ?Limits = null,
@@ -228,8 +228,9 @@ const View = struct {
             const phase: @TypeOf(v.phase) = switch (e) {
                 .connecting => .model,
                 .tool_started => |id| blk: {
-                    @memcpy(v.tool_id[0..id.len], id);
-                    v.tool_len = id.len;
+                    v.tool_len = @min(id.len, v.tool_id.len);
+                    while (v.tool_len < id.len and id[v.tool_len] & 0xc0 == 0x80) v.tool_len -= 1;
+                    @memcpy(v.tool_id[0..v.tool_len], id[0..v.tool_len]);
                     break :blk .tool;
                 },
                 .retrying => .retry_wait,
@@ -372,7 +373,7 @@ const Controller = struct {
         return true;
     }
 
-    fn heartbeat(c: *Controller, id: u64, ms: u64) void {
+    fn heartbeat(c: *Controller, id: u64, ms: u64, started: i64) void {
         const v = c.v;
         const fd = if (v.json) Io.File.stdout().handle else Io.File.stderr().handle;
         var last = v.last_write_ms.load(.monotonic);
@@ -380,7 +381,7 @@ const Controller = struct {
             const until: Io.Clock.Timestamp = .{ .clock = .awake, .raw = .fromNanoseconds((@as(i96, last) + ms) * std.time.ns_per_ms) };
             until.wait(v.io) catch return;
             const now = Io.Clock.awake.now(v.io).toMilliseconds();
-            _ = c.beat(fd, id, ms, now, c.r.started_ms);
+            _ = c.beat(fd, id, ms, now, started);
             last = v.last_write_ms.load(.monotonic);
             if (now - last >= ms) last = now;
         }
@@ -485,7 +486,7 @@ const Controller = struct {
             v.phase_ms = start.toMilliseconds();
             v.wrote();
             v.stream_lock.unlock(r.io);
-            break :blk r.io.concurrent(heartbeat, .{ c, c.turn_id + 1, ms }) catch null;
+            break :blk r.io.concurrent(heartbeat, .{ c, c.turn_id + 1, ms, start.toMilliseconds() }) catch null;
         } else null;
         defer if (ticker) |*f| f.cancel(r.io);
         r.beginLimits();

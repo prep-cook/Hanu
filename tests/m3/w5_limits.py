@@ -176,4 +176,30 @@ with Lab('slow-export', lambda *_: ([complete('one', tool('stop', 'true'))], Fal
     assert not (project / 'early').exists(), 'Git ran before start'
 git.unlink()
 
+
+def two_turns(body, i, conn):
+    if i in (1, 3):
+        cmd = 'echo first > "$HANU_NOTE_FILE"; sleep 2' if i == 1 else 'sleep 2'
+        return [complete(str(i), tool(str(i) * 192, cmd))], False
+    return [complete(str(i), answer('ok'))], False
+
+
+with Lab('turn-clock', two_turns) as lab:
+    events = project / 'turns'
+    with events.open('w') as out, subprocess.Popen([exe, *args, '--heartbeat', '1s', '--handoff-note', '--no-handoff'],
+            cwd=project, stdin=subprocess.PIPE, stdout=out, text=True) as child:
+        try:
+            wait(lambda: '{"result":' in events.read_text(), 'turn one', timeout=6)
+            child.communicate('{"user":"next"}\n', timeout=6)
+            assert child.returncode == 0
+        finally:
+            if child.poll() is None:
+                child.kill()
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    first, second = [r['result'] for r in rows if 'result' in r]
+    beat = next(r['heartbeat'] for r in rows if r.get('heartbeat', {}).get('turn') == 2)
+    assert beat['elapsed_ms'] <= second['duration_ms'], (beat, second['duration_ms'])
+    assert beat['call_id'] == '3' * 64
+    assert first['note_file'] == rows[0]['start']['note_file'] and second['note_file'] is None
+
 print('PASS: attempt charging, limits, deadline, heartbeat, handoff and optional note')
