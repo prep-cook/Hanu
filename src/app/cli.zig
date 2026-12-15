@@ -241,6 +241,8 @@ pub const Args = struct {
     /// The project /resume checked before it started this process; only its
     /// relaunch passes `--resume-project`.
     resume_project: ?Text = null,
+    /// `--resume` without a session id: open the /resume picker at start.
+    pick: bool = false,
 };
 
 /// Added by the /resume relaunch alone, so neither listed nor suggested.
@@ -440,10 +442,13 @@ fn early(argv: []const Text, from: usize, x: Ctx) ?Action {
             .help => return .help,
             .version => return .version,
             .literal => return null,
-            // Mirror parse: -p takes any next word; other values must not be options.
-            else => if (!task and allows(x, opt) and takesValue(x, opt) and
-                i + 1 < argv.len and (opt == .once or !optionWord(argv[i + 1])))
-            {
+            // Mirror parse: -p takes any next word, --resume no word that
+            // starts with a dash; other values must not be options.
+            else => if (!task and allows(x, opt) and takesValue(x, opt) and i + 1 < argv.len and switch (opt) {
+                .once => true,
+                .resume_id => resumeId(argv[i + 1]),
+                else => !optionWord(argv[i + 1]),
+            }) {
                 i += 1;
             },
         }
@@ -464,6 +469,12 @@ fn checkTask(a: std.mem.Allocator, args: []const Text, diag: *Diag) (Usage || st
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidTaskRequest,
     };
+}
+
+/// Whether `word` after a bare `--resume` is its session id: never a word
+/// that starts with a dash. The /resume relaunch applies the same rule.
+fn resumeId(word: Text) bool {
+    return !std.mem.startsWith(u8, word, "-");
 }
 
 fn sessionId(id: Text) !Text {
@@ -578,7 +589,12 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
             },
             else => {},
         }
-        if (canonical == .resume_id and (i >= argv.len or optionWord(argv[i]))) return error.ResumeNeedsId;
+        if (canonical == .resume_id and (i >= argv.len or !resumeId(argv[i]))) {
+            // In a terminal, as `claude --resume`: pick the session at start.
+            if (!tty) return error.ResumeNeedsId;
+            args.pick = true;
+            continue;
+        }
         if (i >= argv.len or (opt != .literal and opt != .once and optionWord(argv[i]))) return error.MissingOptionValue;
         const v = argv[i];
         i += 1;
@@ -641,6 +657,7 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
         diag.other = spelled.get(pair[1]);
         return error.ConflictingOptions;
     };
+    if (args.pick and (args.prompt != null or args.json)) return error.ResumeNeedsId;
     // Only the relaunch passes it, always with --resume: anywhere else it is unknown.
     if (args.resume_project != null and args.session == null) {
         diag.arg = resume_project;
@@ -1084,7 +1101,7 @@ const chat_options =
     \\  --handoff DIR          export stopped turns here (default: session's handoff/)
     \\  --no-handoff           disable automatic headless exports
     \\  --handoff-note | --no-handoff-note  request a note at a soft limit (default off)
-    \\  --resume SESSION       resume a session ('hanu session list' shows them)
+    \\  --resume [SESSION]     resume a session; without one, pick it from a list
     \\  -c, --continue         resume the newest session of this directory
     \\  -n, --name NAME        name a new session (shown by 'hanu session list')
     \\  --session-id ID        choose a new session's id (letters, digits, - and _)
@@ -1342,6 +1359,32 @@ test "only the /resume relaunch names the project it checked" {
     try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "--resume", "sid", "--resume-project" }, true));
     try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "--resume-project", "a", "--resume-project", "b" }, true));
     try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "session", "list", "--resume-project", "a" }, false));
+}
+
+test "--resume without an id opens the picker in a terminal; elsewhere it still needs one" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const picked = try testParse(a, &.{ "hanu", "--resume" }, true);
+    try t.expect(picked.pick and picked.session == null and picked.action == .run);
+    try t.expect((try testParse(a, &.{ "hanu", "--resume", "--model", "m" }, true)).pick);
+    try t.expect((try testParse(a, &.{ "hanu", "advisor", "--resume" }, true)).pick);
+    try t.expect(!(try testParse(a, &.{ "hanu", "--resume", "sid" }, true)).pick);
+    try t.expectError(error.ResumeNeedsId, testParse(a, &.{ "hanu", "--resume" }, false));
+    try t.expectError(error.ResumeNeedsId, testParse(a, &.{ "hanu", "--resume", "-p", "x" }, true));
+    try t.expectError(error.ResumeNeedsId, testParse(a, &.{ "hanu", "--resume", "--json-events" }, true));
+    try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "--resume", "-c" }, true));
+    // A bare --resume takes no word that starts with a dash as its id, the
+    // rule the relaunch applies too.
+    const gw = try testParse(a, &.{ "hanu", "--resume", "--base-url", "http://gw/v1" }, true);
+    try t.expect(gw.pick and gw.session == null);
+    try t.expectEqualDeep(@as([]const Text, &.{ "--base-url", "http://gw/v1" }), gw.flags);
+    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "--resume", "-zz" }, true));
+    try t.expectError(error.ResumeNeedsId, testParse(a, &.{ "hanu", "--resume", "-zz" }, false));
+    if (@import("features").tui) for ([_]Text{ "abc", "--base-url", "-zz", "-h", "" }) |word| {
+        try t.expectEqual(resumeId(word), @import("tui").relaunch.resumeId(word));
+    };
 }
 
 test "--resume-project without --resume is a usage error" {
@@ -1632,7 +1675,8 @@ test "option values keep -h and -V as text; help follows the command's grammar" 
             return e;
         };
     }
-    try t.expectEqualStrings("-h", (try testStart(a, &.{ "hanu", "--resume", "-h" }, false)).args.?.session.?);
+    // A bare --resume takes no word that starts with a dash: -h asks for help.
+    try t.expectEqualStrings(top_help, (try testStart(a, &.{ "hanu", "--resume", "-h" }, false)).out);
     try t.expectEqualStrings("--help", (try testStart(a, &.{ "hanu", "agent", "-p", "--help" }, false)).args.?.prompt.?);
     // model list takes no prompt, so -p does not swallow the help request.
     const models = try testStart(a, &.{ "hanu", "model", "list", "-p", "--help" }, false);

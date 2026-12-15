@@ -302,11 +302,20 @@ pub fn init(gpa: A, list: []const Session, scope: Scope) !Sessions {
     var s: Sessions = .{ .arena = .init(gpa), .entries = undefined, .all = scope.all };
     errdefer s.deinit();
     const a = s.arena.allocator();
-    const order = try a.alloc(usize, list.len);
-    for (order, 0..) |*o, i| o.* = i;
-    mem.sort(usize, order, list, newer);
-    const entries = try a.alloc(Entry, list.len);
-    for (order, entries) |i, *e| {
+    // The current session before its first message or name is not one to
+    // resume, as in Claude Code: a switch away from it removes it.
+    var order: std.ArrayList(usize) = .empty;
+    for (list, 0..) |src, i| {
+        const own = (src.project.len == 0 or mem.eql(u8, src.project, scope.here)) and mem.eql(u8, src.id, scope.current);
+        if (own) if (src.launch) |p| {
+            s.here_name = (try clean(a, Io.Dir.path.basename(p))) orelse "";
+        };
+        if (own and src.first == null and src.name == null) continue;
+        try order.append(a, i);
+    }
+    mem.sort(usize, order.items, list, newer);
+    const entries = try a.alloc(Entry, order.items.len);
+    for (order.items, entries) |i, *e| {
         const src = list[i];
         const here = src.project.len == 0 or mem.eql(u8, src.project, scope.here);
         const elsewhere = if (here) null else src.launch;
@@ -335,9 +344,6 @@ pub fn init(gpa: A, list: []const Session, scope: Scope) !Sessions {
             .elsewhere = if (elsewhere) |p| try a.dupe(u8, p) else null,
             .place = if (src.launch) |p| try tilde(a, (try clean(a, p)) orelse "", scope.home) else "",
             .branch = if (src.branch) |b| (try clean(a, b)) orelse "" else "",
-        };
-        if (here and mem.eql(u8, src.id, scope.current)) if (src.launch) |p| {
-            s.here_name = (try clean(a, Io.Dir.path.basename(p))) orelse "";
         };
     }
     s.entries = entries;
@@ -713,10 +719,14 @@ const Layout = struct {
 
     fn of(height: u16, foot: u16) Layout {
         const footer = height -| foot;
-        if (height >= 12) return .{ .search = 3, .scope = 4, .top = 6, .end = footer -| 1, .footer = footer };
+        if (height >= full_rows) return .{ .search = 3, .scope = 4, .top = 6, .end = footer -| 1, .footer = footer };
         return .{ .search = @min(2, footer), .scope = null, .top = @min(3, footer), .end = footer, .footer = footer };
     }
 };
+
+/// The fewest rows that hold the picker's full layout: the title, the
+/// search and scope lines, an entry and the key hints.
+pub const full_rows = 12;
 
 /// Two rows per entry and a blank row between entries.
 const entry_rows = 3;
@@ -727,7 +737,7 @@ pub fn render(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, feed
     win.hideCursor();
     if (win.width == 0 or win.height == 0) return;
     if (s.mode == .preview) if (s.chosen()) |e| return s.paintPreview(a, win, pal, e);
-    kit.rule(pal, win, 0, pal.border, &.{});
+    kit.panelEdge(pal, win, 0, pal.border);
     if (win.height < 2) return;
     const room = theme.strip(win, 0, win.width -| 1);
     _ = pal.write(room, 1, kit.item_x, "Resume session", .{ .fg = pal.accent, .bold = true });
@@ -976,7 +986,7 @@ test "resume picker: sessions in use are never selected; Enter opens the selecti
     try testing.expectEqual(null, act.open.elsewhere);
     try testing.expectEqual(Action.close, try press(&s, v.Key.escape));
     // Only sessions that cannot be chosen: Enter, Space and Ctrl+R do nothing.
-    const stuck = [_]Session{ .{ .id = "me", .last_ms = 9 }, .{ .id = "held", .last_ms = 5, .busy = true } };
+    const stuck = [_]Session{ .{ .id = "me", .first = "this one", .last_ms = 9 }, .{ .id = "held", .last_ms = 5, .busy = true } };
     var t2 = try init(testing.allocator, &stuck, .{ .current = "me", .now_ms = noon });
     defer t2.deinit();
     try testing.expectEqual(null, t2.chosen());
@@ -1053,7 +1063,7 @@ test "resume picker: two-line entries, the title, the search and scope lines and
     defer s.deinit();
     const w = try testWindow(a, 120, 30);
     try s.render(a, w, pal, "");
-    try testing.expectEqualStrings(kit.glyph.rule, w.readCell(0, 0).?.char.grapheme);
+    try testing.expectEqualStrings(kit.glyph.edge, w.readCell(0, 0).?.char.grapheme);
     try testing.expectEqualStrings("  Resume session", try rowText(a, w, 1));
     try testing.expectEqualStrings("  " ++ kit.glyph.search ++ " type to search", try rowText(a, w, 3));
     // The scope: this directory's name, from the current session's launch directory.
@@ -1094,7 +1104,7 @@ test "resume picker: a CJK title is cut on a whole character at 40, 80 and 120 c
     const a = ar.allocator();
     const pal = theme.palette(.main);
     const long = "訓練鬥地主模型，AI翻譯軟件固定API版，再把整個專案的測試全部跑一遍並且整理成報告給大家看看";
-    const list = [_]Session{ .{ .id = "me", .last_ms = noon }, .{ .id = "cjk", .name = long, .last_ms = noon - hour, .size = 1 << 20 } };
+    const list = [_]Session{ .{ .id = "me", .first = "this one", .last_ms = noon }, .{ .id = "cjk", .name = long, .last_ms = noon - hour, .size = 1 << 20 } };
     var s = try init(testing.allocator, &list, .{ .current = "me", .now_ms = noon });
     defer s.deinit();
     for ([_]u16{ 40, 80, 120 }) |width| {
@@ -1255,7 +1265,7 @@ test "resume picker: Ctrl+A asks for every project; entries elsewhere show their
         break :blk try ctrl(&s, 'a');
     });
     const list = [_]Session{
-        .{ .id = "me", .project = "aaaa", .launch = "/home/zakk/code/Hanu", .last_ms = noon },
+        .{ .id = "me", .first = "this one", .project = "aaaa", .launch = "/home/zakk/code/Hanu", .last_ms = noon },
         .{ .id = "near", .first = "here too", .project = "aaaa", .launch = "/home/zakk/code/Hanu", .last_ms = noon - hour },
         .{ .id = "far", .first = "train the model", .project = "bbbb", .launch = "/home/zakk/work/a-very-long-project-directory-name/sub", .last_ms = noon - 2 * hour },
         .{ .id = "lost", .first = "no root", .project = "cccc", .last_ms = noon - 3 * hour },
@@ -1314,7 +1324,7 @@ test "resume picker: an empty list, a search that matches nothing, and a tiny wi
 
 test "resume picker: a recheck marks only its own project's session when two share an id" {
     const list = [_]Session{
-        .{ .id = "me", .project = "aaaa", .launch = "/w/a", .last_ms = noon },
+        .{ .id = "me", .first = "this one", .project = "aaaa", .launch = "/w/a", .last_ms = noon },
         .{ .id = "dup", .first = "here", .project = "aaaa", .launch = "/w/a", .last_ms = noon - hour },
         .{ .id = "dup", .first = "there", .project = "bbbb", .launch = "/w/b", .last_ms = noon - 2 * hour },
     };
@@ -1347,7 +1357,7 @@ test "resume picker: long launch directories cut in a narrow window each keep th
     const a = ar.allocator();
     const pal = theme.palette(.main);
     const list = [_]Session{
-        .{ .id = "me", .project = "aaaa", .launch = "/home/zakk/alpha-project-with-a-long-name/src", .last_ms = noon },
+        .{ .id = "me", .first = "this one", .project = "aaaa", .launch = "/home/zakk/alpha-project-with-a-long-name/src", .last_ms = noon },
         .{ .id = "far", .first = "train", .project = "bbbb", .launch = "/srv/beta-service-with-another-long-name/api", .last_ms = noon - hour },
     };
     var s = try init(testing.allocator, &list, .{ .current = "me", .now_ms = noon, .here = "aaaa", .all = true });
@@ -1380,7 +1390,7 @@ test "resume picker: the wheel keeps the selection in view, the facts line, a mi
     try testing.expect(editing);
     // The facts: time, state and directory.
     const long = [_]Session{
-        .{ .id = "me", .project = "aaaa", .launch = "/w/a", .last_ms = noon },
+        .{ .id = "me", .first = "this one", .project = "aaaa", .launch = "/w/a", .last_ms = noon },
         .{ .id = "x", .first = "x", .project = "aaaa", .launch = "/w/a", .busy = true, .last_ms = noon - hour },
     };
     var t2 = try init(testing.allocator, &long, .{ .current = "me", .now_ms = noon, .here = "aaaa", .all = true });
@@ -1390,7 +1400,7 @@ test "resume picker: the wheel keeps the selection in view, the facts line, a mi
     const facts = try rowText(a, narrow, 10);
     try testing.expectEqualStrings("    1h ago · in use · /w/a", facts);
     // No journal: listed, never selected.
-    const gone = [_]Session{ .{ .id = "me", .last_ms = noon }, .{ .id = "nojournal", .first = "lost", .last_ms = 1, .missing = true } };
+    const gone = [_]Session{ .{ .id = "me", .first = "this one", .last_ms = noon }, .{ .id = "nojournal", .first = "lost", .last_ms = 1, .missing = true } };
     var t3 = try init(testing.allocator, &gone, .{ .current = "me", .now_ms = noon });
     defer t3.deinit();
     try testing.expectEqual(State.incomplete, t3.entries[1].state);
@@ -1442,7 +1452,7 @@ test "resume picker: the scope line shows a clean directory name" {
     defer ar.deinit();
     const a = ar.allocator();
     const pal = theme.palette(.main);
-    const list = [_]Session{ .{ .id = "me", .last_ms = noon, .launch = "/home/zakk/bad\x1b[2Jname" }, .{ .id = "x", .first = "x", .last_ms = noon - hour } };
+    const list = [_]Session{ .{ .id = "me", .first = "this one", .last_ms = noon, .launch = "/home/zakk/bad\x1b[2Jname" }, .{ .id = "x", .first = "x", .last_ms = noon - hour } };
     var s = try init(testing.allocator, &list, .{ .current = "me", .now_ms = noon });
     defer s.deinit();
     const w = try testWindow(a, 80, 16);
@@ -1473,4 +1483,25 @@ test "resume picker: the preview ignores Ctrl+A and reads a transcript again for
     try testing.expectEqualStrings("  loading", try rowText(a, w, 1));
     try testing.expectEqualStrings("plain222", s.restale().?.id);
     try testing.expectEqual(null, s.restale());
+}
+
+test "the current session is not listed while it has no message and no name" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const list = [_]Session{
+        .{ .id = "me", .last_ms = noon, .launch = "/home/zakk/code/billing" },
+        .{ .id = "other", .first = "older work", .last_ms = noon - 1 },
+        .{ .id = "blank", .last_ms = noon - 2 },
+    };
+    var s = try init(testing.allocator, &list, .{ .current = "me", .now_ms = noon });
+    defer s.deinit();
+    // Another session without a message stays: only the empty current one goes.
+    try testing.expectEqualStrings("other blank", try ids(&s, a));
+    try testing.expectEqualStrings("billing", s.here_name);
+    var named = list;
+    named[0].name = "kept";
+    var t2 = try init(testing.allocator, &named, .{ .current = "me", .now_ms = noon });
+    defer t2.deinit();
+    try testing.expectEqualStrings("me other blank", try ids(&t2, a));
 }

@@ -279,7 +279,7 @@ pub fn clearHistory(s: *View) void {
     s.last_output_ms = null;
 }
 
-fn block(s: *View, k: Kind, text: []const u8, staged: bool) !usize {
+pub fn block(s: *View, k: Kind, text: []const u8, staged: bool) !usize {
     var b: Block = .{ .kind = k, .staged = staged };
     errdefer b.free(s.a);
     if (k == .user or k == .thought or k == .divider or k == .effects or k == .interruption or k == .background or k == .summary) b.doc.mode = .prose;

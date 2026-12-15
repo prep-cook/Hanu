@@ -1,7 +1,24 @@
-"""/resume: pick another session of this directory and continue it in the same process."""
-import os, pathlib, sys
+"""/resume: pick another session of this directory and continue it in the same process.
+
+The picker is a bottom panel on the primary screen under a ▔ edge, with the
+session header still above it; `hanu --resume` without an id opens it at start."""
+import json, os, pathlib, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import fixture
 from fixture import Lab, Terminal, answer, complete, setup, users, wait
+
+
+def sessions():
+    """The ids `hanu session list` shows for this directory."""
+    out = subprocess.run([fixture.exe, 'session', 'list', '-f', 'json'], cwd=fixture.project, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    assert out.returncode == 0, out.stderr
+    return sorted(row['id'] for row in json.loads(out.stdout))
+
+
+def panel(lines):
+    """The header's three rows and its gap, then the panel's ▔ edge and title."""
+    assert 'Hanu' in lines[0] and lines[3] == '', lines[:4]
+    assert lines[4] == '▔' * len(lines[4]) and len(lines[4]) == 110 and lines[5] == '  Resume session', lines[4:6]
 
 
 def main():
@@ -24,8 +41,8 @@ def main():
                 return at, term.screen.lines()
 
             _, lines = key(b'/resume\r', 'Resume session')
-            assert lines[0].startswith('─') and lines[1] == '  Resume session', lines[:2]
-            assert lines[3] == '  ⌕ type to search' and lines[4].startswith('    ') and lines[4].strip(), lines[3:5]
+            panel(lines)
+            assert lines[7] == '  ⌕ type to search' and lines[8].startswith('    ') and lines[8].strip(), lines[7:9]
             # Two-line entries: the title, then the facts dim below.
             at = next(i for i, line in enumerate(lines) if 'SECOND' in line)
             assert lines[at] == '    SECOND' and lines[at + 1].startswith('    now · ') and lines[at + 1].endswith('current'), lines[at:at + 2]
@@ -37,6 +54,7 @@ def main():
             _, lines = key(b' ', 'answer to FIRST')
             assert any('FIRST' in line and 'answer' not in line for line in lines) and lines[-1] == '  ↑/↓ to scroll · enter to resume · esc to go back', lines
             _, lines = key(b'\x1b', 'type to search')
+            panel(lines)
             # A search with no match says so; Esc clears it first.
             _, lines = key(b'zzz', 'No sessions match')
             assert '  No sessions match "zzz".' in lines and lines[-1] == '  esc to clear', lines
@@ -56,6 +74,36 @@ def main():
             assert users(lab.wires[-1][1]) == ['FIRST', 'THIRD'], users(lab.wires[-1][1])
             end = len(term.raw)
         assert bytes(term.raw[end:]).find(('hanu --resume ' + first).encode()) >= 0
+        # `hanu --resume` without an id: the same panel right under the header,
+        # without the new session, which stays empty, as after a start and quit.
+        before = sessions()
+        with Terminal('resume-picker-start', ('--resume',)) as term:
+            wait(lambda: term.pump(.02) or any('Resume session' in line for line in term.screen.lines()), 'Resume session', 8)
+            term.pump(.1)
+            lines = term.screen.lines()
+            panel(lines)
+            assert any(line.endswith(' alpha') for line in lines) and not any('(empty)' in line or line.endswith('current') for line in lines), lines
+            print('--resume:\n' + '\n'.join(lines[:10]), flush=True)
+            # Esc closes it: the composer and footer return under the header.
+            os.write(term.fd, b'\x1b')
+            wait(lambda: term.pump(.02) or not any('Resume session' in line for line in term.screen.lines()), 'closed', 8)
+            term.pump(.1)
+            lines = term.screen.lines()
+            assert 'Hanu' in lines[0] and 'Resume session' not in '\n'.join(lines), lines[:4]
+            assert any(line.startswith('◆ Hanu') for line in lines[-3:]), lines[-3:]
+            assert len(sessions()) == len(before) + 1
+            # /resume again and switch: the empty session stays, as the others do.
+            at = len(term.raw)
+            os.write(term.fd, b'/resume\r')
+            wait(lambda: term.pump(.02) or any('Resume session' in line for line in term.screen.lines()), 'Resume session', 8)
+            os.write(term.fd, b'alp')
+            wait(lambda: term.pump(.02) or any('⌕ alp' in line for line in term.screen.lines()), 'filter', 8)
+            os.write(term.fd, b'\r')
+            term.until(at, [b'hanu session log '])
+            term.until(term.raw.find(b'hanu session log ', at), [term.osc('idle')])
+            term.pump(.3)
+            after = sessions()
+            assert len(after) == len(before) + 1 and set(before) <= set(after), (after, before)
     print('PASS /resume: picker lists both sessions, preview, filter, Enter ends this one and continues', first, flush=True)
 
 
