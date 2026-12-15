@@ -53,6 +53,15 @@ pub const ShellSnapshot = struct { cwd: []const u8, env_delta: []const EnvEntry 
 
 pub const StopReason = enum { done, turn_limit, cost_limit, timeout, cancelled, @"error" };
 
+pub const ChangedFiles = struct {
+    git_head_start: ?[]const u8,
+    git_head_end: ?[]const u8,
+    paths: []const Path,
+    truncated: bool,
+
+    pub const Path = struct { path: []const u8, status: []const u8, preexisting: bool };
+};
+
 pub const ProgramStatus = union(enum) {
     idle,
     working: struct { msg: ?[]const u8 = null, progress: ?u8 = null },
@@ -76,6 +85,7 @@ pub const LimitView = struct {
     total_cost_microusd: ?u64 = 0,
     elapsed_ms: u64 = 0,
     announce: LimitSet = .empty,
+    note_file: bool = false,
 };
 
 pub const Spend = struct {

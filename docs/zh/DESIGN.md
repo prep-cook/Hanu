@@ -27,7 +27,7 @@ Hanu 保留 FreeHand 的灵魂，并补齐三个维度：
 1. **实证热路径性能豁免（唯一例外） > 同构合一（默认最高） > 函数式核心 / 指令式外壳**。
 2. **零 Wire 倒灌 & 零反向依赖**：OpenAI Responses 字段（`previous_response_id`、`prompt_cache_key`、`encrypted_content`）、HTTP/WS 细节、`libvaxis` 类型与终端转义符严禁渗入 L0/L2 控制核心；编译期由 `build.zig` 模块 DAG 强制锁死。
 3. **零假抽象 & 零伪双模**：不写 1-impl 转发壳（如包装 `libvaxis` 的自定义 `Canvas`）、不造偶发模式开关（如 `inline|alt` 双布局引擎）、不暴露内部队列/缓冲大小为配置项、不往生产代码塞 `*_with` 测试钩子、零全局可变状态。
-4. **旁路不否决主干**：WS 保活由链路任务负责；Bash 的实时预览允许丢弃，不为慢渲染器停读管道。
+4. **旁路不阻塞主流程**：链路任务负责 WS 保活。读取方跟不上时，Hanu 可以丢弃 Bash 实时预览和 headless 心跳。
 5. **V0 Non-Goals（首版自由）**：无命令审批弹窗、无沙箱拦截笼、无 20 个特化工具、无黑盒自动压缩、无嵌入式脚本 VM。
 
 ---
@@ -185,6 +185,8 @@ graph TB
 ├── working/context.jsonl.rejected # 最近一次成功留证的拒稿内容
 ├── working/todo.md                # 模型的计划（$HANU_TODO_FILE），只有 TUI 读取
 ├── working/task-<epoch>-<call>-<nonce>/{state,staging}.json   # 临时交接，恢复时忽略
+├── handoff/<nonce>-t<turn>.{json,md}  # 宿主按轮次导出的交接记录
+├── handoff/<nonce>-note.md            # 模型为本次运行写的交接说明，可选
 ├── artifacts/bg/<epoch>-<sha256(id)>.log
 ├── blobs/<sha256>                 # 编辑基线和 opaque reasoning 共用
 └── artifacts/<epoch>-<sha256(call_id)>.log
@@ -201,6 +203,8 @@ graph TB
 `hanu session log <sid>` 只按项目路径定位会话，不加载模型/重试配置，不用凭据。它读取 meta，顺扫并校验日志至已发布 head，再按父链从根输出 JSONL；**不是 O(1) 查询**，不会修日志尾部、改草稿或占用写锁。
 
 `hanu session list`、`show`、`export` 同样不加锁、不读配置、不用凭据，并按每行自己的记录哈希校验日志。校验失败的行连同行号标为不完整，不会被跳过，后续各行照常读取。`list` 按最新已发布节点的 `ts_ms` 排序；`meta.json` 不含时间戳，因此还没有轮次的会话改用日志文件的修改时间。`export` 不调用模型，输出状态、启动路径、head、已发布谱系上执行过的命令及退出码、用量和最后一条回答：JSON 输出是确定的，`-f md` 以 Markdown 输出同样的字段。`complete` 仅在恢复流程会接受该会话时为真，恢复时丢弃的残缺尾行仍列入 `incomplete`，但 `complete` 仍为真。`meta.json` 无法读取时以 `meta_error` 报告。`hanu session rm` 和 `prune --older DURATION` 从检查到删除全程持有日志的排他锁，即运行中的 Hanu 持有的那把锁，因此运行中的会话不会被删除；没有日志的目录（仍在启动的会话）也不会被删除。`prune` 只处理名称是合法会话 ID 的目录，并在持锁后重新读取最近活动。`-n NAME` 把至多 64 字节、首尾不是空格的可打印文本写入可选的 `name` 文件，`/rename` 用同一规则；`--session-id ID` 为新会话指定 ID，规则与 `--resume` 的 ID 相同。两者都不改动 `session.jsonl` 或 `meta.json`。
+
+headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。每个文件以 `0600` 权限原子写入。记录还包括恢复命令、起始 head、停止原因、已达到的上限、进程用量、耗时和可选的交接说明。宿主发出 `start` 后在后台查询 Git 状态，标记已有改动。导出时列出未提交的路径。如果 HEAD 变动，还会列出两次提交之间有差异的路径。路径超过 200 条或 Git 输出超过 64 KiB 时，宿主最多保留前 200 条完整路径，并将 `changed_files.truncated` 设为 `true`。探测失败或不在 Git 工作区时，`changed_files` 为 `null`，原因见 `changed_files_error`。探测或导出失败都不改变本轮结果和退出码。
 
 ### 3.2 `hanu_provider`：OpenAI Responses、本机 `cook-router`、WS 自然分段与统一自动重试
 
@@ -251,6 +255,8 @@ graph TB
 - **Headless JSON 输入**：空闲时，首条用户消息预定下一轮。正在进行的轮次使用运行时的 16 个 Steering 槽位；超出容量的输入和取消后收到的输入进入 16 条容量的 FIFO，留待后续轮次。FIFO 满时读取下一行：取消请求立即处理，其他输入等到有空位再入队。本轮结束前忽略重复取消。没有进行中或已预定的轮次时，取消请求会报告 `NoActiveTurn`。
 - **运行上限**：`-p` 和 `--json-events` 支持 `--max-turns`（1–10000 个已完成的响应）、`--max-cost`（正数美元，最多六位小数）、`--timeout`（正整数加 `s`、`m`、`h`、`d` 或 `w`，含空闲时间）和 `--hard-limits`。命令行参数优先于 `HANU_MAX_TURNS`、`HANU_MAX_COST`、`HANU_TIMEOUT` 和 `HANU_HARD_LIMITS`（`1` 或 `0`），配置文件不支持这些选项。默认在本批最后一条工具回执中合并提醒，每项只提醒一次。发布成功才算送达；若提醒会使投影超过 8 MiB，则留到下一批再发。费用未知时只警告（`known:false`），缺少单价时 `start.limits.cost_enforced` 为 `false`。硬限制下，设置费用上限但缺少单价会导致启动失败（`CostUnenforceable`）；达到上限或费用变为未知时，阻止新请求和重试，超时则取消当前任务。空闲超时只发带 `idle:true` 的 `limit` 事件，不发 `result`。
 
+- **交接说明**：开启后，软限制提醒会请模型在停止前把进度、剩余工作、下一步和注意事项写入 `$HANU_NOTE_FILE`。只有前台 Bash 能收到这个路径。宿主不会为此增加轮次，硬限制下也不会请求交接说明。宿主只读取本次启动后修改的 UTF-8 普通文件，不跟随符号链接。
+
 ---
 
 ## 5. L3：同构前端、偏 `omp` 的 `libvaxis` TUI 与 `herdr` 全特性
@@ -276,6 +282,7 @@ graph TB
   "reasoning_effort": "medium",
   "transport": "auto",
   "store": false,
+  "handoff_note": false,
   "ws_soft_ttl_s": 2700,
   "ws_idle_ttl_s": 480,
   "retry": {
@@ -292,6 +299,8 @@ graph TB
   "extra_headers": {}
 }
 ```
+
+`handoff_note` 默认为 `false`。可用 `HANU_HANDOFF_NOTE`（`true`、`false`、`1` 或 `0`）或 `--handoff-note`、`--no-handoff-note` 覆盖。命令行同时指定 `--hard-limits` 和 `--handoff-note` 会报错。即使指定 `--no-handoff`，`start.handoff_note` 仍表示是否启用交接说明，启用时 `start.note_file` 给出路径。只有智能体在本轮写入了可读的说明，`result.note_file` 才返回该路径，否则为 `null`。
 
 `context_window`（`HANU_CONTEXT_WINDOW`、`--context-window N`）是配置容量，`0` 表示未知。`context_budget`（`HANU_CONTEXT_BUDGET`、`--context-budget VALUE`）是可选软预算。两项分别按上述优先级合并，最后才换算与检查范围。例如用户配置 `{"context_budget":0.5}` 配合 `--context-window 200000` 得到 100000 token。
 
@@ -397,6 +406,14 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 
 空闲时，接收用户消息即预定下一轮，无需等控制器启动。紧随其后的取消请求会取消该轮，用户消息则作为该轮的 Steering。
 
+使用 `--heartbeat 30s` 时，只有当前轮次连续 30 秒没有输出，Hanu 才发送心跳。阶段为 `model`、`tool`、`retry_wait` 或 `settling`。`elapsed_ms` 从本轮开始计时，`call_id` 最多保留 64 字节。纯文本模式向 stderr 写入 `[heartbeat] tool 1m35s · quiet 30s · turn 3`。JSON 示例：
+
+```jsonl
+{"heartbeat":{"turn":3,"phase":"tool","call_id":"c1","phase_ms":95000,"quiet_ms":30000,"elapsed_ms":1440000}}
+```
+
+`run` 返回后、写入 `result` 前，宿主为 `stop_reason` 不等于 `done` 的每一轮导出交接记录，包括 `EffectsUnknown`，不调用模型。`start.handoff_dir` 默认为会话的 `handoff/` 目录。用 `--handoff DIR` 指定目录，或用 `--no-handoff` 关闭导出。`result.handoff` 包含 `json` 和 `md` 两个路径，未导出时为 `null`。初始化失败时，`start.handoff_dir` 为 `null`。需要导出的轮次会在 `result.handoff_error` 和 stderr 警告中说明初始化或写入失败的原因。
+
 ```jsonl
 {"result":{"schema":2,"turn":1,"status":"done","stop_reason":"done","effects_unknown":false,"error":null,"limits_crossed":[],"input_tokens":3,"output_tokens":2,"cached_tokens":0,"cost_microusd":12,"cost_own":12,"cost_children":0,"cost_total":12,"duration_ms":15,"session_id":"turn-session","head":4,"limits":null,"handoff":null,"handoff_error":null}}
 ```
@@ -431,6 +448,8 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | **L0 `feedback`** | 批末 `cwd` 字段（含前导空格）/ 拒稿诊断正文 | 各 `256 B` | 路径转义后放不下用 `cwd=?`，诊断回退短错码 |
 | **L2 `engine`** | 邮箱 / Steering | `256` 个事件 / `16` 条消息 | 可舍弃预览，为控制和 worker 结束事件留位；Steering 满则拒入并提示 |
 | **L3 headless JSON** | stdin 行 / 待处理 FIFO | 每行 `256 KiB`，解码后用户文本 `64 KiB` / `16` 行，另预读 1 行 | 拒绝过长输入并报告诊断；FIFO 满时保留下一个非取消输入，等待空位 |
+| **L3 心跳** | 静默间隔 / 单行长度 | `1 秒`–`1 小时` / `256 B` | 轮次已变、锁忙、缓冲区非空或零超时 `POLLOUT` 检查未通过时跳过。只写一次，不重试，不改变文件描述符的阻塞模式。 |
+| **headless 交接记录** | 命令 / 路径 / 单次 Git 探测 / 交接说明 | 最近 200 条 / 200 条 / 64 KiB、2 秒 / 32 KiB | `commands_omitted` 表示省略的命令数，`truncated` 表示路径列表是否截断。交接说明在 UTF-8 字符边界截断，末尾加 `[truncated]`。 |
 | **L2 自动续算** | 每人类周期 ≤6 次逻辑请求，不受运行上限影响 | 最多 1 个合并提示、3 条快退时间记录 | 第六次可闭合已授权的工具，但 6/6 或熔断时拒绝新的自动 watch；未能跟进时清 WS 前缀，下一人类请求重放工具结果 |
 | **L2 后台槽** | 预留 + 活动 + 未结算 ≤4，无等待池 | 每命令 UTF-8 ≤4096 B，超时 1..86400 s（默认 120）；每调用 ≤16 操作、每批 ≤64，state/staging ≤8/64 KiB | 每项预留 128 B 投影空间；每份归档 ≤64 MiB，最多同时 256 MiB；四个采集器 payload 共 192 KiB，含前台 240 KiB，不含快照、栈、历史归档等 |
 | **L1 `exec/sink`** | 采集器 payload（非进程 RSS） | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | 超 `16 KiB` 或 `200` 行尽力归档原始字节；邮箱的 UTF-8 预览副本另计 |

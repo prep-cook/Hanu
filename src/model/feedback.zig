@@ -134,7 +134,7 @@ pub fn dollars(buf: *[24]u8, micro: ?u64) []const u8 {
     return full[0..@max(full.len - 4, std.mem.trimEnd(u8, full, "0").len)];
 }
 
-fn duration(buf: *[24]u8, ms: u64) []const u8 {
+pub fn duration(buf: *[24]u8, ms: u64) []const u8 {
     const s = ms / 1000;
     if (s < 60) return std.fmt.bufPrint(buf, "{d}s", .{s}) catch unreachable;
     if (s % 60 == 0) return std.fmt.bufPrint(buf, "{d}m", .{s / 60}) catch unreachable;
@@ -148,7 +148,8 @@ pub fn notice(a: A, v: m.LimitView) ![]const u8 {
     if (v.announce.contains(.turns)) try w.print("turn limit {d}", .{v.limits.max_turns.?});
     if (v.announce.contains(.cost)) try w.print("{s}cost limit {s}", .{ if (w.end == 0) "" else ", ", dollars(&value, v.limits.max_cost_microusd) });
     if (v.announce.contains(.time)) try w.print("{s}time limit {s}", .{ if (w.end == 0) "" else ", ", duration(&value, v.limits.timeout_ms.?) });
-    return a.print("[host: {s} reached. Finishing may be cheaper than restarting; decide whether to wrap up or continue.]", .{w.buffered()});
+    const note = if (v.note_file) " Before you stop, write a handoff to $HANU_NOTE_FILE: progress, remaining work, next step, pitfalls." else "";
+    return a.print("[host: {s} reached. Finishing may be cheaper than restarting; decide whether to wrap up or continue.{s}]", .{ w.buffered(), note });
 }
 
 /// Seal only new receipts. Historical output (including its meter) is data.

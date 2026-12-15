@@ -8,7 +8,7 @@ bash tests/check.sh nightly
 bash tests/check.sh hc-ui       # Linux only, never part of the hosted score
 ```
 
-The host needs Zig **0.17.1**, Bash, Python 3.9+ and `env` with `-0` support.
+The host needs Zig **0.17.1**, Git, Bash, Python 3.9+ and `env` with `-0` support.
 The full Linux PTY suites require Python 3.11+ in the container or namespace.
 Keep the packages from `build.zig.zon` in `zig-pkg/` or `$HANU_ZIG_PKG_DIR`.
 The checks do not fetch anything. On a connected staging machine, provision
@@ -41,9 +41,9 @@ CI runs `nightly --hard-only` as a separate timed step.
 By default `HANU_M3_RUNNER=container` requires a Docker-compatible engine
 and the preloaded image above (`HANU_M3_IMAGE` may override it with a
 nonempty reference without whitespace or a leading dash). No pull,
-network, capabilities, checkout or host HOME mount. Only a staged binary
-and the Python inputs are mounted read-only; records disappear with the
-container. For example, with a previously built TUI binary:
+network, capabilities, checkout or host HOME mount. The read-only mount
+contains the staged Hanu binary and Python inputs. The Zig tests run Git in a temporary repository on the host.
+Records disappear with the container. For example, with a previously built TUI binary:
 
 ```sh
 tests/m3/container.sh zig-out/bin/hanu matrix.py live
@@ -77,7 +77,7 @@ rejects `ui.py`. There is no automatic fallback or skip.
 | `matrix.py drops`, `matrix.py effects` (fast, headless) | partial WS/SSE, retry and durable effects without replay |
 | `fixup.py wire` (fast, headless) | transport failure and retry boundaries |
 | `w4_budget.py soft-headless` (fast, headless) | CLI, JSONL, wire and plain budgets, stale edits, immutable receipts and static instructions |
-| `w5_limits.py` (fast, headless) | WS/SSE attempt charges, send counts, soft notices, idle timeout and process group cancellation |
+| `w5_limits.py` (fast, headless) | WS/SSE charges, send counts, soft notices, timeouts, process group cancellation, heartbeats, handoff exports and agent notes |
 | `matrix.py prefix` (fast, TUI) | real post-rewind WS prefix |
 | `matrix.py cwd`, `diagnosis`, `live`, `segment` | stable start directory, rejected drafts, live PGID/epoch, segmentation, budgets and TTL |
 | `matrix.py hard` | 482 real seconds in Bash to cross `min(soft+480,3300)` before continuation |

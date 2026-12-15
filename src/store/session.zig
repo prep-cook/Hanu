@@ -5,7 +5,7 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const m = @import("hanu_model");
 const c = m.context;
-const fs = @import("files.zig");
+pub const fs = @import("files.zig");
 
 pub const Handoff = @import("handoff.zig");
 pub const inventory = @import("inventory.zig");

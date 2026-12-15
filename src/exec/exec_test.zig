@@ -17,6 +17,28 @@ pub fn options(dir: Io.Dir, w: *Io.Writer, stop: *const bash.Cancellation) bash.
     return .{ .scratch = dir, .call_id = "test", .spill = w, .spill_path = "artifact", .cancel = stop };
 }
 
+test "gitState distinguishes preexisting and new files in a real repository" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env = try baseEnv(a);
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const init = try std.process.run(a, t.io, .{
+        .argv = &.{ "git", "-C", cwd, "init", "-q" },
+        .environ_map = &env,
+        .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } },
+    });
+    try t.expect(init.term.success());
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "old", .data = "before" });
+    const start = try bash.gitState(a, t.io, &env, cwd, null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "new file", .data = "after" });
+    const end = try bash.gitState(a, t.io, &env, cwd, start);
+    try t.expect(end.dirty.get("old").?.preexisting);
+    try t.expect(!end.dirty.get("new file").?.preexisting);
+}
+
 fn feed(s: *Sink, w: *Io.Writer, input: []const u8) void {
     var rest = input;
     while (rest.len > 0) {

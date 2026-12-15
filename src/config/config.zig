@@ -117,6 +117,7 @@ const Patch = struct {
     transport: ?Transport = null,
     reasoning_effort: ?[]const u8 = null,
     store: ?bool = null,
+    handoff_note: ?bool = null,
     ws_soft_ttl_s: ?u32 = null,
     ws_idle_ttl_s: ?u32 = null,
     extra_headers: ?std.json.Value = null,
@@ -135,6 +136,7 @@ const Settings = struct {
     transport: Transport = .auto,
     reasoning_effort: []const u8 = "medium",
     store: bool = false,
+    handoff_note: bool = false,
     ws_soft_ttl_s: u32 = provider.segment.default_soft_s,
     ws_idle_ttl_s: u32 = provider.segment.default_idle_s,
     extra_headers: []const std.http.Header = &.{},
@@ -182,7 +184,7 @@ const Settings = struct {
             .window = patch.context_window,
             .effort = patch.reasoning_effort,
         };
-        inline for (.{ "base_url", "api_key_env", "model", "transport", "skills_dirs", "store", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
+        inline for (.{ "base_url", "api_key_env", "model", "transport", "skills_dirs", "store", "handoff_note", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
             if (@field(patch, k)) |v| {
                 @field(s, k) = v;
             };
@@ -362,6 +364,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         if (env.get("HANU_RETRY_MAX")) |v| s.retry.max_attempts = try std.fmt.parseUnsigned(u8, v, 10);
         if (env.get("HANU_RETRY_MAX_DELAY_MS")) |v| s.retry.max_delay_ms = try std.fmt.parseUnsigned(u32, v, 10);
         if (env.get("HANU_STORE")) |v| s.store = try parseBool(v);
+        if (env.get("HANU_HANDOFF_NOTE")) |v| s.handoff_note = try parseBool(v);
         if (env.get("HANU_WS_SOFT_TTL_S")) |v| s.ws_soft_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
         if (env.get("HANU_WS_IDLE_TTL_S")) |v| s.ws_idle_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
     }
@@ -484,6 +487,7 @@ pub const keys = [_]Key{
     .{ .name = "theme", .env = "HANU_THEME", .kind = .string },
     .{ .name = "transport", .env = "HANU_TRANSPORT", .kind = .string },
     .{ .name = "store", .env = "HANU_STORE", .kind = .boolean },
+    .{ .name = "handoff_note", .env = "HANU_HANDOFF_NOTE", .kind = .boolean },
     .{ .name = "ws_soft_ttl_s", .env = "HANU_WS_SOFT_TTL_S", .kind = .integer },
     .{ .name = "ws_idle_ttl_s", .env = "HANU_WS_IDLE_TTL_S", .kind = .integer },
     .{ .name = "skills_dirs", .kind = .list },
@@ -566,7 +570,7 @@ fn valueText(a: Allocator, s: Settings, name: []const u8) ![]const u8 {
         for (s.extra_headers) |h| try hidden.put(a, h.name, .{ .string = "<hidden>" });
         return std.json.Stringify.valueAlloc(a, std.json.Value{ .object = hidden }, .{});
     }
-    inline for (.{ "base_url", "api_key_env", "aa_api_key_env", "model", "reasoning_effort", "context_window", "context_budget", "theme", "transport", "store", "ws_soft_ttl_s", "ws_idle_ttl_s", "skills_dirs" }) |f|
+    inline for (.{ "base_url", "api_key_env", "aa_api_key_env", "model", "reasoning_effort", "context_window", "context_budget", "theme", "transport", "store", "handoff_note", "ws_soft_ttl_s", "ws_idle_ttl_s", "skills_dirs" }) |f|
         if (mem.eql(u8, f, name)) return std.json.Stringify.valueAlloc(a, @field(s, f), .{});
     unreachable;
 }

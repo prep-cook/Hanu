@@ -61,6 +61,12 @@ With `-p` or `--json-events`, set process-wide limits such as `--max-turns 10 --
 
 `stop_reason` is `done`, `cancelled`, `error`, `turn_limit`, `cost_limit`, or `timeout`. A limit reason can also mean the turn completed after a soft notice.
 
+`--heartbeat 30s` reports an active turn after 30 seconds without output. Choose an interval from `1s` to `1h`. Heartbeats go to the JSON stream or, with plain `-p`, to stderr. Hanu skips them when the stream is busy.
+
+When `stop_reason` is not `done`, Hanu exports JSON and Markdown to the session's `handoff/` directory without calling the model. `result.handoff` gives both paths. Use `--handoff DIR` to change the directory or `--no-handoff` to disable exports.
+
+Separately, `--handoff-note` asks the model at a soft limit to write progress and next steps to `$HANU_NOTE_FILE`. This is off by default. Hard limits never request a note or grant another turn.
+
 `probe` makes a single attempt per selected transport; if credentials are present and any probe fails, it exits `1` (never `SKIP`). Run `hanu --help` for the full flag list (`--effort` is an alias for `--reasoning-effort`) and `hanu help OBJECT` for `session`, `model`, `skill` and `config`. Every `list` and `show` prints a table; add `-f json` for scripts and `-c COLUMN` (repeatable) to pick columns. `hanu config set KEY VALUE` writes the user config; `--project` writes `.hanu/config.json` and refuses the user-only keys above. Precedence is **CLI > `HANU_*` environment > `.hanu/config.json` > user config > built-in defaults**. User config is read from `$XDG_CONFIG_HOME/hanu/config.json` (when absolute), otherwise `$HOME/.config/hanu/config.json` (requires an absolute `HOME`). Optional static model metadata lives in `~/.config/hanu/models.json` and `.hanu/models.json`.
 
 Set a model's `price` in the catalog, for example `{"version":1,"models":{"my-model":{"price":{"input":1.25,"cached_input":0.125,"output":10}}}}`. Prices are USD per million tokens. If `cached_input` is omitted, cached tokens use the `input` rate. `hanu model show ID` and `hanu model list -c id -c price` show configured prices. The meter and `/context` show `?` for unknown cost, `$0` for known zero, and a `~` prefix if the provider omitted cache usage.

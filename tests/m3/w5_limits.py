@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, answer, complete, exe, outputs, project, setup, tool
+from fixture import Lab, answer, complete, exe, outputs, project, setup, tool, wait
 
 
 setup()
@@ -42,6 +42,12 @@ for mode in ('ws', 'sse'):
         assert len(lab.wires) == 3 and result['stop_reason'] == 'turn_limit', result
         assert result['status'] == 'blocked' and result['cost_microusd'] == 29
         assert (result['cost_own'], result['cost_children'], result['cost_total']) == (29, 0, 29)
+        start = rows[0]['start']
+        assert not start['handoff_note'] and start['handoff_dir'].endswith('/' + start['session_id'] + '/handoff')
+        assert pathlib.Path(result['handoff']['json']).parent == pathlib.Path(start['handoff_dir'])
+        handoff = json.loads(pathlib.Path(result['handoff']['json']).read_text())
+        assert handoff['usage']['own']['cost_microusd'] == 29 and handoff['note'] is None
+        assert handoff['changed_files'] is None and handoff['changed_files_error']
     with Lab('cost-' + mode, retry, mode=mode) as lab:
         rows = lab.cli(*args, '--max-cost', '0.000003', '--hard-limits', code=3)
         assert len(lab.wires) == 1 and rows[-1]['result']['stop_reason'] == 'cost_limit'
@@ -88,4 +94,119 @@ with Lab('idle', lambda *_: ([], True)) as lab:
         finally:
             if proc.poll() is None:
                 proc.kill()
-print('PASS: attempt charging, soft notice, hard limits and deadline')
+
+
+def handover(body, i, conn):
+    if i == 1:
+        return [complete('one', tool('c1', 'sleep 2; echo new > "new file"; exit 7'))], False
+    if i == 2:
+        return [complete('two', tool('c2', 'echo "Tests left: run make" > "$HANU_NOTE_FILE"'))], False
+    return [complete('three', answer('stopping'))], False
+
+
+with Lab('handoff', handover) as lab:
+    rows = lab.cli(*args, '--max-turns', '1', '--handoff-note', '--handoff', 'out', '--heartbeat', '1s')
+    start, result = rows[0]['start'], rows[-1]['result']
+    assert start['handoff_note'] and start['handoff_dir'] == str(project / 'out')
+    assert start['note_file'] == result['note_file']
+    beat = next(r['heartbeat'] for r in rows if 'heartbeat' in r and r['heartbeat']['phase'] == 'tool')
+    assert beat['turn'] == 1 and beat['call_id'] == 'c1' and beat['quiet_ms'] >= 1000
+    assert len(lab.wires) == 3 and result['stop_reason'] == 'turn_limit'
+    receipt, = outputs(lab.wires[1][1])
+    assert receipt['output'].endswith('Before you stop, write a handoff to $HANU_NOTE_FILE: progress, remaining work, next step, pitfalls.]')
+    js, md = (pathlib.Path(result['handoff'][ext]) for ext in ('json', 'md'))
+    assert js.with_suffix('.md') == md and js.name.endswith('-t1.json')
+    assert all(p.stat().st_mode & 0o777 == 0o600 for p in (js, md))
+    data = json.loads(js.read_text())
+    assert data['complete'] and data['note'] == 'Tests left: run make\n' and data['last_answer'] == 'stopping'
+    assert data['commands'][0]['exit_code'] == 7 and data['limits_crossed'] == ['turns']
+    assert data['changed_files'] is None and data['changed_files_error']
+    assert all(s in md.read_text() for s in ('turn_limit', 'exit 7', 'new file', 'Tests left: run make', 'stopping'))
+    print(json.dumps(beat), result['handoff'], receipt['output'].splitlines()[-1], md.read_text(), sep='\n')
+
+with Lab('hard-no-note', lambda *_: ([complete('one', tool('hard', 'test -z "${HANU_NOTE_FILE+x}"'))], False)) as lab:
+    config = project / '.hanu/config.json'
+    config.write_text(json.dumps({**json.loads(config.read_text()), 'handoff_note': True}))
+    rows = lab.cli(*args, '--hard-limits', '--max-turns', '1', code=3)
+    assert not rows[0]['start']['handoff_note'] and len(lab.wires) == 1
+    assert rows[0]['start']['note_file'] is None and rows[-1]['result']['note_file'] is None
+    assert json.loads(pathlib.Path(rows[-1]['result']['handoff']['json']).read_text())['commands'][0]['exit_code'] == 0
+
+with Lab('note-only', handover) as lab:
+    os.environ['HANU_HANDOFF_NOTE'] = 'true'
+    rows = lab.cli(*args, '--max-turns', '1', '--no-handoff', '--handoff', 'notes')
+    del os.environ['HANU_HANDOFF_NOTE']
+    assert rows[0]['start']['handoff_note'] and rows[-1]['result']['handoff'] is None
+    note, = (project / 'notes').iterdir()
+    assert note.name.endswith('-note.md') and note.read_text() == 'Tests left: run make\n'
+    assert rows[0]['start']['note_file'] == rows[-1]['result']['note_file'] == str(note)
+
+with Lab('plain-beat', handover) as lab:
+    plain = subprocess.run([exe, '-p', 'go', '--heartbeat', '1s', '--max-turns', '1', '--hard-limits', '--no-handoff'],
+                           cwd=project, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8)
+    assert plain.returncode == 3 and not plain.stdout and '[heartbeat] tool ' in plain.stderr
+    print(next(line for line in plain.stderr.splitlines() if line.startswith('[heartbeat]')))
+
+# A slow Git probe makes the ordering of startup, stdin and export observable.
+git = pathlib.Path(exe).with_name('git')
+git.write_text(r'''#!/bin/bash
+grep -q '^{"start":' events || touch early
+if [[ $* == *status* ]] && ! mkdir first-probe 2>/dev/null; then
+    touch probing
+    sleep 1
+    printf '?? a|`b\nc\0'
+    printf '?? file%050d\0' {1..1500}
+fi
+''')
+git.chmod(0o755)
+with Lab('slow-export', lambda *_: ([complete('one', tool('stop', 'true'))], False)) as lab:
+    events = project / 'events'
+    with events.open('w') as out, subprocess.Popen([exe, *args, '--max-turns', '1', '--hard-limits'],
+            cwd=project, stdin=subprocess.PIPE, stdout=out, text=True) as child:
+        try:
+            wait((project / 'probing').exists, 'export probe', timeout=5)
+            child.communicate('{"control":"/retry off"}\n{}\n', timeout=6)
+            assert child.returncode == 3
+        finally:
+            if child.poll() is None:
+                child.kill()
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    diagnostic = next(i for i, row in enumerate(rows) if 'diagnostic' in row)
+    result = next(i for i, row in enumerate(rows) if 'result' in row)
+    control = next(i for i, row in enumerate(rows) if 'retry_enabled' in row)
+    assert diagnostic < result < control, (diagnostic, result, control)
+    assert not (project / 'early').exists(), 'Git ran before start'
+    paths = rows[result]['result']['handoff']
+    changed = json.loads(pathlib.Path(paths['json']).read_text())['changed_files']
+    assert changed['truncated'] and len(changed['paths']) == 200
+    assert changed['paths'][-1]['path'] == f'file{199:050d}'
+    assert r"a\|'b c" in pathlib.Path(paths['md']).read_text()
+git.unlink()
+
+
+def two_turns(body, i, conn):
+    if i in (1, 3):
+        cmd = 'echo first > "$HANU_NOTE_FILE"; sleep 2' if i == 1 else 'sleep 2'
+        return [complete(str(i), tool(str(i) * 192, cmd))], False
+    return [complete(str(i), answer('ok'))], False
+
+
+with Lab('turn-clock', two_turns) as lab:
+    events = project / 'turns'
+    with events.open('w') as out, subprocess.Popen([exe, *args, '--heartbeat', '1s', '--handoff-note', '--no-handoff'],
+            cwd=project, stdin=subprocess.PIPE, stdout=out, text=True) as child:
+        try:
+            wait(lambda: '{"result":' in events.read_text(), 'turn one', timeout=6)
+            child.communicate('{"user":"next"}\n', timeout=6)
+            assert child.returncode == 0
+        finally:
+            if child.poll() is None:
+                child.kill()
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    first, second = [r['result'] for r in rows if 'result' in r]
+    beat = next(r['heartbeat'] for r in rows if r.get('heartbeat', {}).get('turn') == 2)
+    assert beat['elapsed_ms'] <= second['duration_ms'], (beat, second['duration_ms'])
+    assert beat['call_id'] == '3' * 64
+    assert first['note_file'] == rows[0]['start']['note_file'] and second['note_file'] is None
+
+print('PASS: attempt charging, limits, deadline, heartbeat, handoff and optional note')

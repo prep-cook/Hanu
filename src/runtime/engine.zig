@@ -301,6 +301,7 @@ fence: tr.Fence = .{},
 stop: exec.Cancellation = .init(false),
 spend: m.Spend = .{},
 started_ms: i64,
+note_file: ?[]const u8 = null,
 limit_hit: ?m.LimitKind = null,
 limit_state: std.EnumArray(m.LimitKind, LimitState) = .initFill(.{}),
 target: ?Target = null,
@@ -745,7 +746,7 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
         var scratch = std.heap.ArenaAllocator.init(r.gpa);
         defer scratch.deinit();
         const tmp = scratch.allocator();
-        var env: [4]m.EnvEntry = undefined;
+        var env: [5]m.EnvEntry = undefined;
         env[0] = .{ .key = "HANU_CONTEXT_FILE", .value = draft };
         env[1] = .{ .key = "HANU_TODO_FILE", .value = try std.fs.path.join(a, &.{ std.fs.path.dirname(draft).?, todo_file }) };
         var slots: [4]m.task.Slot = undefined;
@@ -755,6 +756,11 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
             env[2] = .{ .key = "HANU_TASK_STATE", .value = h.state_path };
             env[3] = .{ .key = "HANU_TASK_STAGING", .value = h.staging_path };
         }
+        var count: usize = if (handoff != null) 4 else 2;
+        if (r.note_file) |path| {
+            env[count] = .{ .key = "HANU_NOTE_FILE", .value = path };
+            count += 1;
+        }
         var job: ExecJob = .{
             .pub_ = .{ .rt = r, .key = key },
             .a = a,
@@ -762,7 +768,7 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
             .call = call,
             .opts = .{
                 .scratch = r.session.dir,
-                .host_env = env[0..if (handoff != null) @as(usize, 4) else 2],
+                .host_env = env[0..count],
                 .private_env = r.opts.private_env,
                 .spill = &w.interface,
                 .spill_path = dest,
@@ -917,6 +923,7 @@ fn strongest(set_: m.LimitSet) ?m.LimitKind {
 fn limitView(r: *const Runtime) m.LimitView {
     const limits = r.opts.limits;
     var v: m.LimitView = .{ .limits = limits, .own = r.spend, .total_cost_microusd = r.costs().total, .elapsed_ms = if (limits.timeout_ms != null) r.elapsedMs() else 0 };
+    v.note_file = r.note_file != null;
     if (limits.max_turns) |n| if (r.spend.turns >= n) {
         v.announce.insert(.turns);
     };
@@ -1534,6 +1541,78 @@ pub fn recent(r: *Runtime, a: A) ![]const m.BackgroundResult {
 
 pub const log = Store.writeLog;
 pub const inventory = Store.inventory;
+
+pub const HandoffRun = struct {
+    dir: []const u8,
+    nonce: [32]u8,
+    cwd: []const u8,
+    head: u64,
+    git_start: ?Io.Future(anyerror!exec.GitState) = null,
+
+    pub fn init(a: A, r: *const Runtime, cwd: []const u8, dest: ?[]const u8) !HandoffRun {
+        const dir = if (dest) |d|
+            if (Io.Dir.path.isAbsolute(d)) d else try Io.Dir.path.join(a, &.{ cwd, d })
+        else
+            try Io.Dir.path.join(a, &.{ try r.session.dir.realPathFileAlloc(r.io, ".", a), "handoff" });
+        var nonce: [16]u8 = undefined;
+        r.io.random(&nonce);
+        return .{
+            .dir = dir,
+            .nonce = std.fmt.bytesToHex(nonce, .lower),
+            .cwd = cwd,
+            .head = @backingInt(r.session.meta.head),
+        };
+    }
+
+    pub fn prepareNote(info: *const HandoffRun, a: A, io: Io) ![]const u8 {
+        _ = try Io.Dir.cwd().createDirPathStatus(io, info.dir, .fromMode(0o700));
+        return Io.Dir.path.join(a, &.{ info.dir, try a.print("{s}-note.md", .{info.nonce}) });
+    }
+
+    pub fn probe(info: *HandoffRun, a: A, r: *const Runtime) void {
+        info.git_start = r.io.concurrent(exec.gitState, .{ a, r.io, r.base, info.cwd, null }) catch null;
+    }
+
+    pub fn cancel(info: *HandoffRun, io: Io) void {
+        if (info.git_start) |*f| _ = f.cancel(io) catch {};
+    }
+
+    fn changed(info: *HandoffRun, a: A, r: *const Runtime) !m.ChangedFiles {
+        const start = if (info.git_start) |*f| try f.await(r.io) else return error.ConcurrencyUnavailable;
+        const end = try exec.gitState(a, r.io, r.base, info.cwd, start);
+        const paths = end.dirty.values();
+        return .{ .git_head_start = start.head, .git_head_end = end.head, .paths = paths[0..@min(200, paths.len)], .truncated = start.truncated or end.truncated or paths.len > 200 };
+    }
+};
+
+pub const HandoffPaths = struct { json: []const u8, md: []const u8 };
+
+pub fn turnNote(r: *const Runtime, a: A, since_ns: i96) ?[]const u8 {
+    const path = r.note_file orelse return null;
+    return Store.fs.readNote(a, r.io, .cwd(), path, since_ns) catch null;
+}
+
+pub fn writeHandoff(r: *const Runtime, a: A, info: *HandoffRun, turn: u64, status: []const u8, reason: m.StopReason, unknown: bool, crossed: []const m.LimitKind, note: ?[]const u8) !HandoffPaths {
+    const dir = try Io.Dir.cwd().createDirPathOpen(r.io, info.dir, .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true, .follow_symlinks = false } });
+    defer dir.close(r.io);
+    var facts: inventory.RunFacts = .{
+        .launch_path = info.cwd,
+        .start_head = info.head,
+        .status = status,
+        .stop_reason = reason,
+        .effects_unknown = unknown,
+        .limits_crossed = crossed,
+        .note = note,
+        .usage = .{ .own = r.spend, .children_cost_microusd = r.costs().children, .elapsed_ms = r.elapsedMs() },
+    };
+    if (info.changed(a, r)) |files| facts.changed_files = files else |err| facts.changed_files_error = @errorName(err);
+    const sv = try inventory.read(a, r.io, r.session.dir);
+    const h = try inventory.handoffOf(a, r.opts.session_id, &sv, facts);
+    const stem = try a.print("{s}-t{d}", .{ info.nonce, turn });
+    try inventory.writeHandoff(a, r.io, dir, stem, h);
+    const base = try Io.Dir.path.join(a, &.{ info.dir, stem });
+    return .{ .json = try a.print("{s}.json", .{base}), .md = try a.print("{s}.md", .{base}) };
+}
 
 const TestTrace = struct {
     working: usize = 0,
