@@ -47,8 +47,10 @@ pub const Session = struct {
     project: []const u8 = "",
     /// Where it was launched: the first shell directory of its root node.
     launch: ?[]const u8 = null,
-    /// The last few turns, oldest first.
+    /// The last few turns, oldest first, when already read.
     turns: []const Turn = &.{},
+    /// No journal: the session never started or its files are gone.
+    missing: bool = false,
 };
 
 /// One list entry, every text on one clean line.
@@ -69,6 +71,8 @@ pub const Entry = struct {
     /// The launch directory with the home directory as `~`.
     place: []const u8 = "",
     turns: []const Turn = &.{},
+    /// `turns` has been read.
+    loaded: bool = false,
 
     fn title(e: Entry) []const u8 {
         return e.name orelse e.first orelse "";
@@ -150,25 +154,28 @@ fn collect(gpa: A, tmp: A, io: Io, project: Io.Dir, project_name: []const u8, en
         defer dir.close(io);
         var one = std.heap.ArenaAllocator.init(gpa);
         defer one.deinit();
-        // Only the session Enter picks is verified (`recheck`).
-        const sv = try rt.inventory.peek(one.allocator(), io, dir);
+        // Only the head of each journal is read, and only the session Enter
+        // picks is verified (`recheck`).
+        const sv = try rt.inventory.glance(one.allocator(), io, dir);
         const f = try rt.inventory.summarize(tmp, entry.name, &sv, try rt.inventory.readName(one.allocator(), io, dir));
         const own = mem.eql(u8, project_name, scope.here) and mem.eql(u8, f.id, scope.current);
+        const size = journalSize(io, dir);
         try list.append(tmp, .{
             .id = f.id,
             .name = f.name,
             .first = f.first_message,
             .role = f.role,
             .model = f.model,
-            .last_ms = f.last_activity_ms,
+            // The head holds only the oldest nodes; the last write is the newest.
+            .last_ms = if (sv.journal_mtime_ms) |t| @max(t, f.last_activity_ms orelse t) else f.last_activity_ms,
             // An unreadable lock counts as held.
             .busy = !own and (rt.inventory.running(io, dir) catch true),
             .foreign = !own and !sameEnv(&sv, env),
             .bg = if (sv.meta) |md| md.pending_bg.len != 0 else false,
-            .size = journalSize(io, dir),
+            .size = size,
+            .missing = size == null,
             .project = project_name,
             .launch = f.launch_path,
-            .turns = try lastTurns(tmp, &sv),
         });
     }
 }
@@ -179,12 +186,14 @@ fn journalSize(io: Io, dir: Io.Dir) ?u64 {
     return (f.stat(io) catch return null).size;
 }
 
-/// The last turns on the published lineage, each text cut short.
-fn lastTurns(a: A, sv: *const rt.inventory.Salvage) ![]const Turn {
+/// The journal tail a preview reads.
+pub const preview_bytes = 256 * 1024;
+
+/// The last turns among `nodes`, in journal order, each text cut short.
+pub fn turnsOf(a: A, nodes: []const m.EventNode) ![]const Turn {
     var turns: std.ArrayList(Turn) = .empty;
-    for (sv.lineage) |at| {
-        if (!sv.batches[at.batch].verified) continue;
-        switch (at.node.kind) {
+    for (nodes) |node| {
+        switch (node.kind) {
             .user_message => |u| try turns.append(a, .{ .user = try a.dupe(u8, cut(u.text)) }),
             .model_turn => |t| if (t.assistant_text.len != 0 and turns.items.len != 0) {
                 turns.items[turns.items.len - 1].answer = try a.dupe(u8, cut(t.assistant_text));
@@ -230,9 +239,9 @@ pub fn placed(gpa: A, io: Io, launch: []const u8, project: []const u8) bool {
     return mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), project);
 }
 
-/// Mark `id` as `state`, as a recheck found it, and keep `q` as the filter.
-pub fn refresh(s: *Sessions, q: []const u8, id: []const u8, state: State) !void {
-    for (s.entries) |*e| if (mem.eql(u8, e.id, id)) {
+/// Mark `id` of `project` as `state`, as a recheck found it, and keep `q` as the filter.
+pub fn refresh(s: *Sessions, q: []const u8, project: []const u8, id: []const u8, state: State) !void {
+    for (s.entries) |*e| if (mem.eql(u8, e.id, id) and mem.eql(u8, e.project, project)) {
         e.state = state;
     };
     try s.search(q);
@@ -247,10 +256,30 @@ pub fn search(s: *Sessions, q: []const u8) !void {
 }
 
 /// `id` of `project` is now named `name`.
+/// The turns read for the preview of `id` of `project`.
+pub fn showTurns(s: *Sessions, project: []const u8, id: []const u8, turns: []const Turn) !void {
+    const a = s.arena.allocator();
+    for (s.entries) |*e| if (mem.eql(u8, e.id, id) and mem.eql(u8, e.project, project)) {
+        e.turns = try cleanTurns(a, turns);
+        e.loaded = true;
+    };
+}
+
+fn cleanTurns(a: A, turns: []const Turn) ![]const Turn {
+    const out = try a.alloc(Turn, turns.len);
+    for (out, turns) |*t, from| t.* = .{
+        .user = (try clean(a, from.user)) orelse "",
+        .answer = (try clean(a, from.answer)) orelse "",
+    };
+    return out;
+}
+
 pub fn renamed(s: *Sessions, id: []const u8, project: []const u8, name: []const u8) !void {
     for (s.entries) |*e| if (mem.eql(u8, e.id, id) and mem.eql(u8, e.project, project)) {
         e.name = try clean(s.arena.allocator(), name);
     };
+    // The new name may no longer match the filter.
+    try s.refilter();
 }
 
 /// Whether `--resume` from this process passes the session's environment
@@ -277,11 +306,7 @@ pub fn init(gpa: A, list: []const Session, scope: Scope) !Sessions {
         const src = list[i];
         const here = src.project.len == 0 or mem.eql(u8, src.project, scope.here);
         const elsewhere = if (here) null else src.launch;
-        const turns = try a.alloc(Turn, src.turns.len);
-        for (turns, src.turns) |*t, from| t.* = .{
-            .user = (try clean(a, from.user)) orelse "",
-            .answer = (try clean(a, from.answer)) orelse "",
-        };
+        const turns = try cleanTurns(a, src.turns);
         e.* = .{
             .id = try a.dupe(u8, src.id),
             .name = if (src.name) |text| try clean(a, text) else null,
@@ -291,6 +316,8 @@ pub fn init(gpa: A, list: []const Session, scope: Scope) !Sessions {
             .when = try ago(a, src.last_ms, scope.now_ms),
             .state = if (here and mem.eql(u8, src.id, scope.current))
                 .current
+            else if (src.missing)
+                .incomplete
             else if (src.busy)
                 .busy
             else if (src.foreign)
@@ -305,6 +332,7 @@ pub fn init(gpa: A, list: []const Session, scope: Scope) !Sessions {
             .elsewhere = if (elsewhere) |p| try a.dupe(u8, p) else null,
             .place = if (src.launch) |p| try tilde(a, (try clean(a, p)) orelse "", scope.home) else "",
             .turns = turns,
+            .loaded = src.turns.len != 0,
         };
     }
     s.entries = entries;
@@ -470,12 +498,15 @@ pub const Action = union(enum) {
     rename: struct { pick: Pick, name: []const u8 },
     /// List the other scope: all projects, or this directory again.
     scope,
+    /// Read the turns of the session the preview shows.
+    preview: Pick,
 
     /// A copy in `a`, to outlive the list.
     pub fn copy(act: Action, a: A) !Action {
         return switch (act) {
             .open => |p| .{ .open = try p.copy(a) },
             .rename => |r| .{ .rename = .{ .pick = try r.pick.copy(a), .name = try a.dupe(u8, r.name) } },
+            .preview => |p| .{ .preview = try p.copy(a) },
             .none, .close, .scope => act,
         };
     }
@@ -497,6 +528,8 @@ pub fn key(s: *Sessions, k: v.Key, pasted: bool) !Action {
         .preview => return s.previewKey(k, pasted),
         .rename => return s.renameKey(k, pasted),
     }
+    // A key acts on the selection: bring it back into view.
+    s.reveal = true;
     if (!pasted) {
         switch (k.codepoint) {
             v.Key.escape => return .close,
@@ -512,11 +545,10 @@ pub fn key(s: *Sessions, k: v.Key, pasted: bool) !Action {
                 try s.refilter();
             },
             v.Key.space => if (!k.mods.ctrl and !k.mods.alt and !k.mods.super) {
-                if (s.chosen() != null) {
-                    s.mode = .preview;
-                    s.back = 0;
-                }
-                return .none;
+                const e = s.chosen() orelse return .none;
+                s.mode = .preview;
+                s.back = 0;
+                return if (e.loaded) .none else .{ .preview = s.pick().? };
             },
             else => {},
         }
@@ -696,18 +728,26 @@ pub fn render(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, feed
         s.top = @min(s.top, p);
     };
     s.top = @min(s.top, n -| s.page);
+    // The wheel moved the list past the selection: the selection follows into view.
+    if (!s.reveal) if (s.sel) |p| if (p < s.top or p >= s.top + s.page) {
+        const down = p < s.top;
+        if (s.seek(if (down) s.top else s.top + s.page - 1, down)) |q| if (q >= s.top and q < s.top + s.page) {
+            s.sel = q;
+        };
+    };
     if (n == 0 and lay.top < lay.end) _ = kit.dim(pal, room, lay.top, kit.item_x + 2, if (s.entries.len == 0) "no sessions" else "no match");
     for (s.top..n) |p| {
         if (p - s.top >= s.page) break;
         const y = lay.top + @as(u16, @intCast((p - s.top) * entry_rows));
         if (y >= lay.end) break;
         const active = s.sel == p;
-        s.paintEntry(room, pal, y, lay.end, s.entries[s.visible.items[p]], active, if (active and s.mode == .rename) s.draft() else null);
+        try s.paintEntry(a, room, pal, y, lay.end, s.entries[s.visible.items[p]], active, if (active and s.mode == .rename) s.draft() else null);
     }
 }
 
-/// One entry: the name or first message, then its facts dim below.
-fn paintEntry(s: *const Sessions, w: v.Window, pal: *const theme.Palette, y: u16, end: u16, e: Entry, active: bool, editing: ?[]const u8) void {
+/// One entry: the name or first message, then its facts dim below. Cut
+/// text is built in `a`, the frame's arena: the screen keeps the slices.
+fn paintEntry(s: *const Sessions, a: A, w: v.Window, pal: *const theme.Palette, y: u16, end: u16, e: Entry, active: bool, editing: ?[]const u8) !void {
     const x = kit.item_x + 2;
     const unavailable = e.state != .free;
     if (active) _ = pal.write(w, y, kit.item_x, kit.glyph.select, .{ .fg = pal.focus, .bold = true });
@@ -727,7 +767,7 @@ fn paintEntry(s: *const Sessions, w: v.Window, pal: *const theme.Palette, y: u16
     const parts = [_]struct { []const u8, v.Style }{
         .{ e.when, dim },
         .{ role, dim },
-        .{ e.model, dim },
+        .{ try head(a, e.model, model_max), dim },
         .{ e.size, dim },
         .{ if (e.bg) "bg" else "", .{ .fg = pal.subtle } },
         .{ stateText(e.state), .{ .fg = if (e.state == .current) pal.accent else pal.muted } },
@@ -743,15 +783,31 @@ fn paintEntry(s: *const Sessions, w: v.Window, pal: *const theme.Palette, y: u16
     const left = w.width -| at -| sep;
     if (left < 2) return;
     if (!first) at = pal.write(w, y + 1, at, kit.glyph.sep, dim);
-    var buf: [512]u8 = undefined;
-    _ = pal.write(w, y + 1, at, tail(&buf, e.place, left), dim);
+    _ = pal.write(w, y + 1, at, try tail(a, e.place, left), dim);
+}
+
+/// A model label longer than this is cut, so the state and directory after it still show.
+const model_max = 24;
+
+/// The start of `text` that fits `cols` columns, an ellipsis last when cut.
+fn head(a: A, text: []const u8, cols: u16) ![]const u8 {
+    if (theme.width(text) <= cols) return text;
+    var it = v.unicode.graphemeIterator(text);
+    var w: u16 = 0;
+    var end: usize = 0;
+    while (it.next()) |g| {
+        const n = v.gwidth.gwidth(g.bytes(text), .unicode);
+        if (w + n + 1 > cols) break;
+        w += n;
+        end = g.start + g.bytes(text).len;
+    }
+    return a.print("{s}{s}", .{ text[0..end], kit.glyph.ellipsis });
 }
 
 /// The end of `text` that fits `cols` columns, an ellipsis first when cut.
-fn tail(buf: []u8, text: []const u8, cols: u16) []const u8 {
+fn tail(a: A, text: []const u8, cols: u16) ![]const u8 {
     var total = theme.width(text);
     if (total <= cols) return text;
-    const lead = kit.glyph.ellipsis;
     var it = v.unicode.graphemeIterator(text);
     var from: usize = text.len;
     while (it.next()) |g| {
@@ -761,17 +817,13 @@ fn tail(buf: []u8, text: []const u8, cols: u16) []const u8 {
         }
         total -|= v.gwidth.gwidth(g.bytes(text), .unicode);
     }
-    const rest = text[from..];
-    if (lead.len + rest.len > buf.len) return rest;
-    @memcpy(buf[0..lead.len], lead);
-    @memcpy(buf[lead.len..][0..rest.len], rest);
-    return buf[0 .. lead.len + rest.len];
+    return a.print("{s}{s}", .{ kit.glyph.ellipsis, text[from..] });
 }
 
 /// The selected entry, then its last turns, newest at the bottom.
 fn paintPreview(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, lay: Layout, e: Entry) !void {
     const room = theme.strip(win, 0, win.width -| 1);
-    s.paintEntry(room, pal, lay.search, lay.end, e, true, null);
+    try s.paintEntry(a, room, pal, lay.search, lay.end, e, true, null);
     const top = lay.search + entry_rows;
     if (top >= lay.end) return;
     const x = kit.item_x + 2;
@@ -1204,7 +1256,7 @@ test "resume picker: Ctrl+R renames the selection in place; Enter saves a valid 
     try testing.expect(mem.startsWith(u8, try rowText(a, w, 19), "  Invalid name: use 1 to 64 bytes"));
     // A session another Hanu took meanwhile: the app refuses and marks it.
     _ = try press(&s, v.Key.escape);
-    try s.refresh(s.query(), "named567", .busy);
+    try s.refresh(s.query(), "", "named567", .busy);
     try testing.expectEqual(null, s.chosen());
 }
 
@@ -1271,4 +1323,110 @@ test "resume picker: an empty list, a filter that matches nothing, and a tiny wi
     try t2.render(a, w, pal, "");
     try testing.expectEqualStrings("    no match", try rowText(a, w, 5));
     for ([_]u16{ 1, 2, 3, 5, 8 }) |rows| try t2.render(a, try testWindow(a, 20, rows), pal, "");
+}
+
+test "resume picker: a recheck marks only its own project's session when two share an id" {
+    const list = [_]Session{
+        .{ .id = "me", .project = "aaaa", .launch = "/w/a", .last_ms = noon },
+        .{ .id = "dup", .first = "here", .project = "aaaa", .launch = "/w/a", .last_ms = noon - hour },
+        .{ .id = "dup", .first = "there", .project = "bbbb", .launch = "/w/b", .last_ms = noon - 2 * hour },
+    };
+    var s = try init(testing.allocator, &list, .{ .current = "me", .now_ms = noon, .here = "aaaa", .all = true });
+    defer s.deinit();
+    try s.refresh("", "bbbb", "dup", .busy);
+    try testing.expectEqual(State.free, s.entries[1].state);
+    try testing.expectEqual(State.busy, s.entries[2].state);
+    try testing.expectEqualStrings("here", s.chosen().?.title());
+}
+
+test "resume picker: a renamed session the filter no longer matches leaves the list" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const list = sample();
+    var s = try init(testing.allocator, &list, local);
+    defer s.deinit();
+    // Pasted: a typed space would open the preview.
+    _ = try s.key(.{ .codepoint = 'x', .text = "billing s" }, true);
+    try testing.expectEqualStrings("named567", try ids(&s, a));
+    try s.renamed("named567", "", "ledger");
+    try testing.expectEqualStrings("", try ids(&s, a));
+    try testing.expectEqual(null, s.chosen());
+}
+
+test "resume picker: Space asks for the turns of a session not read yet, then shows them" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    const list = [_]Session{ .{ .id = "me", .project = "aaaa", .last_ms = noon }, .{ .id = "other", .first = "port it", .project = "aaaa", .last_ms = 1 } };
+    var s = try init(testing.allocator, &list, .{ .current = "me", .now_ms = noon, .here = "aaaa" });
+    defer s.deinit();
+    const act = try press(&s, v.Key.space);
+    try testing.expectEqual(Mode.preview, s.mode);
+    try testing.expectEqualStrings("other", act.preview.id);
+    try testing.expectEqualStrings("aaaa", act.preview.project);
+    try s.showTurns("aaaa", "other", &.{.{ .user = "port it", .answer = "Ported." }});
+    const w = try testWindow(a, 60, 16);
+    try s.render(a, w, pal, "");
+    try testing.expect(mem.find(u8, try screenText(a, w), kit.glyph.assistant ++ " Ported.") != null);
+    // Read once: Space again only toggles.
+    _ = try press(&s, v.Key.space);
+    try testing.expectEqual(Action.none, try press(&s, v.Key.space));
+}
+
+test "resume picker: long launch directories cut in a narrow window each keep their own text" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    const list = [_]Session{
+        .{ .id = "me", .project = "aaaa", .launch = "/home/zakk/alpha-project-with-a-long-name/src", .last_ms = noon },
+        .{ .id = "far", .first = "train", .project = "bbbb", .launch = "/srv/beta-service-with-another-long-name/api", .last_ms = noon - hour },
+    };
+    var s = try init(testing.allocator, &list, .{ .current = "me", .now_ms = noon, .here = "aaaa", .all = true });
+    defer s.deinit();
+    const w = try testWindow(a, 40, 16);
+    try s.render(a, w, pal, "");
+    const one = try rowText(a, w, 6);
+    const two = try rowText(a, w, 9);
+    try testing.expect(mem.endsWith(u8, one, "long-name/src"));
+    try testing.expect(mem.endsWith(u8, two, "long-name/api"));
+}
+
+test "resume picker: the wheel keeps the selection in view, a long model leaves room, a missing journal cannot be chosen" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    var list: [30]Session = undefined;
+    for (&list, 0..) |*e, i| e.* = .{ .id = try a.print("s{d:0>2}", .{i}), .first = try a.print("task {d:0>2}", .{i}), .last_ms = noon - @as(i64, @intCast(i)) * hour };
+    var s = try init(testing.allocator, &list, .{ .current = "s00", .now_ms = noon });
+    defer s.deinit();
+    const w = try testWindow(a, 80, 24);
+    try s.render(a, w, pal, "");
+    for (0..12) |_| s.scroll(1);
+    try s.render(a, w, pal, "");
+    _ = try ctrl(&s, 'r');
+    try s.render(a, w, pal, "");
+    var editing = false;
+    for (5..21) |y| editing = editing or mem.eql(u8, try rowText(a, w, @intCast(y)), "  " ++ kit.glyph.select ++ "");
+    try testing.expect(editing);
+    // A model label far longer than the row: the state and the directory still show.
+    const long = [_]Session{
+        .{ .id = "me", .project = "aaaa", .launch = "/w/a", .last_ms = noon },
+        .{ .id = "x", .first = "x", .project = "aaaa", .launch = "/w/a", .model = "a-very-long-model-label-from-a-custom-gateway-v2-preview", .busy = true, .last_ms = noon - hour },
+    };
+    var t2 = try init(testing.allocator, &long, .{ .current = "me", .now_ms = noon, .here = "aaaa", .all = true });
+    defer t2.deinit();
+    const narrow = try testWindow(a, 80, 16);
+    try t2.render(a, narrow, pal, "");
+    const facts = try rowText(a, narrow, 9);
+    try testing.expect(mem.find(u8, facts, "in use") != null and mem.endsWith(u8, facts, "/w/a"));
+    // No journal: listed, never selected.
+    const gone = [_]Session{ .{ .id = "me", .last_ms = noon }, .{ .id = "nojournal", .first = "lost", .last_ms = 1, .missing = true } };
+    var t3 = try init(testing.allocator, &gone, .{ .current = "me", .now_ms = noon });
+    defer t3.deinit();
+    try testing.expectEqual(State.incomplete, t3.entries[1].state);
+    try testing.expectEqual(null, t3.chosen());
 }

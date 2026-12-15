@@ -59,6 +59,8 @@ page_break: bool = false,
 next: ?[]u8 = null,
 /// Its launch directory, when it belongs to another project.
 next_dir: ?[]u8 = null,
+/// Its project directory, which the new process checks it still reaches.
+next_project: ?[]u8 = null,
 
 fn wake(s: *App) void {
     while (true) switch (posix.errno(posix.system.write(s.wake_fds[1], "\x01", 1))) {
@@ -646,7 +648,32 @@ fn sessionAction(s: *App, act: Sessions.Action) !void {
         .open => |p| try s.choose(p),
         .rename => |r| try s.renameSession(r.pick, r.name),
         .scope => try s.rescope(),
+        .preview => |p| try s.previewSession(p),
     }
+}
+
+/// Space in /resume: the selected session's last turns, from a bounded read
+/// of its journal's tail; none when it cannot be read.
+fn previewSession(s: *App, p: Sessions.Pick) !void {
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
+    const nodes: []const m.EventNode = read: {
+        const root = s.sessionsRoot() catch break :read &.{};
+        defer root.close(s.io);
+        const project = root.openDir(s.io, p.project, .{}) catch break :read &.{};
+        defer project.close(s.io);
+        const dir = project.openDir(s.io, p.id, .{ .follow_symlinks = false }) catch break :read &.{};
+        defer dir.close(s.io);
+        break :read rt.inventory.recent(ar.allocator(), s.io, dir, Sessions.preview_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => &.{},
+        };
+    };
+    const turns = try Sessions.turnsOf(ar.allocator(), nodes);
+    try s.view.mutex.lock(s.io);
+    defer s.view.mutex.unlock(s.io);
+    const list = s.sessionList() orelse return;
+    try list.showTurns(p.project, p.id, turns);
 }
 
 /// Ctrl+A in /resume: list the other scope, keeping the filter.
@@ -689,11 +716,14 @@ fn choose(s: *App, p: Sessions.Pick) !void {
         errdefer s.a.free(id);
         const dir = if (p.elsewhere) |d| try s.a.dupe(u8, d) else null;
         errdefer if (dir) |d| s.a.free(d);
+        const project = try s.a.dupe(u8, p.project);
+        errdefer s.a.free(project);
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
         s.closeOverlay();
         s.next = id;
         s.next_dir = dir;
+        s.next_project = project;
         s.quitting = true;
         return;
     };
@@ -708,7 +738,7 @@ fn choose(s: *App, p: Sessions.Pick) !void {
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     const old = s.sessionList() orelse return;
-    try fresh.refresh(old.query(), p.id, why);
+    try fresh.refresh(old.query(), p.project, p.id, why);
     old.deinit();
     old.* = fresh;
     owned = false;
@@ -730,14 +760,10 @@ fn renameSession(s: *App, p: Sessions.Pick, name: []const u8) !void {
         defer root.close(s.io);
         const project = root.openDir(s.io, p.project, .{}) catch |err| break :blk .{ .failed = err };
         defer project.close(s.io);
-        const dir = project.openDir(s.io, p.id, .{ .follow_symlinks = false }) catch |err| break :blk .{ .failed = err };
-        defer dir.close(s.io);
-        const journal = dir.openFile(s.io, "session.jsonl", .{ .lock = .exclusive, .lock_nonblocking = true, .follow_symlinks = false }) catch |err| switch (err) {
-            error.WouldBlock => break :blk .held,
-            else => break :blk .{ .failed = err },
+        rt.inventory.renameIdle(s.io, project, p.id, name) catch |err| break :blk switch (err) {
+            error.SessionRunning => .held,
+            else => .{ .failed = err },
         };
-        defer journal.close(s.io);
-        rt.inventory.writeName(s.io, dir, name) catch |err| break :blk .{ .failed = err };
         break :blk .done;
     };
     try s.view.mutex.lock(s.io);
@@ -751,7 +777,7 @@ fn renameSession(s: *App, p: Sessions.Pick, name: []const u8) !void {
             try s.view.showFeedback(try std.fmt.bufPrint(&buf, "renamed {s}: {s}", .{ short, name }));
         },
         .held => {
-            try list.refresh(list.query(), p.id, .busy);
+            try list.refresh(list.query(), p.project, p.id, .busy);
             try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s} is in use by another Hanu: not renamed", .{short}));
         },
         .failed => |err| try s.view.showFeedback(try std.fmt.bufPrint(&buf, "Cannot rename {s}: {t}", .{ short, err })),
@@ -1347,18 +1373,33 @@ fn loop(s: *App, initial: ?[]const u8) !void {
     }
 }
 
-pub const Preferences = struct { theme: []const u8, config_dir: ?[]const u8, home: []const u8 };
+pub const Preferences = struct {
+    theme: []const u8,
+    config_dir: ?[]const u8,
+    home: []const u8,
+    /// The full environment, for the process /resume starts.
+    env: ?*const std.process.Environ.Map = null,
+};
+
+/// What /resume continues with once this session has ended.
+const Next = struct {
+    id: ?[]u8 = null,
+    dir: ?[]u8 = null,
+    project: ?[]u8 = null,
+
+    fn free(n: Next, gpa: A) void {
+        for ([_]?[]u8{ n.id, n.dir, n.project }) |b| if (b) |bytes| gpa.free(bytes);
+    }
+};
 
 pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, args: []const [:0]const u8) !void {
-    var next: ?[]u8 = null;
-    defer if (next) |id| gpa.free(id);
-    var next_dir: ?[]u8 = null;
-    defer if (next_dir) |d| gpa.free(d);
-    try serve(gpa, io, dir, base, cwd, opts, resuming, initial, prefs, out, &next, &next_dir);
-    if (next) |id| return relaunch.exec(gpa, io, cwd, args, id, next_dir);
+    var next: Next = .{};
+    defer next.free(gpa);
+    try serve(gpa, io, dir, base, cwd, opts, resuming, initial, prefs, out, &next);
+    if (next.id) |id| return relaunch.exec(gpa, io, cwd, args, id, next.dir, if (prefs.env) |env| .{ .env = env, .project = next.project orelse "" } else null);
 }
 
-fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, next: *?[]u8, next_dir: *?[]u8) !void {
+fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, next: *Next) !void {
     const active = try theme.load(gpa, io, prefs.config_dir, prefs.theme);
     const fds = Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch return error.NoWakeDescriptor;
     defer for (fds) |fd| Io.Threaded.closeFd(fd);
@@ -1445,8 +1486,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     if (size.rows == 0) size.rows = 24;
     try app.region.start(&vx, tty.writer(), size.rows, size.cols, if (caret) |c| c[0] else null);
     started = true;
-    defer next.* = app.next;
-    defer next_dir.* = app.next_dir;
+    defer next.* = .{ .id = app.next, .dir = app.next_dir, .project = app.next_project };
     try app.loop(initial);
 }
 
@@ -3432,6 +3472,7 @@ test "/resume lists this directory's sessions; Enter on another ends this one an
     defer s.stop();
     defer s.closeOverlay();
     defer if (s.next) |id| s.a.free(id);
+    defer if (s.next_project) |b| s.a.free(b);
     r.observer = s.observer();
     try s.decoder.feed(&s, "/resume\r");
     const list = &s.overlay.?.sessions.?;
@@ -3480,6 +3521,7 @@ test "/resume checks the target again on Enter: one taken or broken since the li
     defer s.stop();
     defer s.closeOverlay();
     defer if (s.next) |id| s.a.free(id);
+    defer if (s.next_project) |b| s.a.free(b);
     r.observer = s.observer();
     try s.decoder.feed(&s, "/resume\r");
     try t.expectEqual(3, s.overlay.?.sessions.?.entries.len);
@@ -3535,6 +3577,7 @@ test "/resume: Ctrl+R renames under the journal lock; Ctrl+A lists every project
     defer s.stop();
     defer s.closeOverlay();
     defer if (s.next) |id| s.a.free(id);
+    defer if (s.next_project) |b| s.a.free(b);
     defer if (s.next_dir) |d| s.a.free(d);
     r.observer = s.observer();
     try s.decoder.feed(&s, "/resume\r");
