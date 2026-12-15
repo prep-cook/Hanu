@@ -47,6 +47,15 @@ pub const Salvage = struct {
 const max_record = 64 * 1024 * 1024;
 
 pub fn read(a: A, io: Io, dir: Io.Dir) !Salvage {
+    var sv = try peek(a, io, dir);
+    sv.complete = if (S.verify(a, io, dir)) true else |err| if (err == error.OutOfMemory) return err else false;
+    return sv;
+}
+
+/// `read` without asking whether recovery accepts the session, which reads
+/// the journal a second time and rebuilds its context: `complete` is false.
+/// For a listing that checks only the session it opens.
+pub fn peek(a: A, io: Io, dir: Io.Dir) !Salvage {
     var meta_error: ?[]const u8 = null;
     const meta: ?S.Meta = S.readMeta(a, io, dir) catch |err| blk: {
         if (err == error.OutOfMemory) return err;
@@ -69,7 +78,7 @@ pub fn read(a: A, io: Io, dir: Io.Dir) !Salvage {
         .meta_error = meta_error,
         .batches = batches.items,
         .lineage = &.{},
-        .complete = if (S.verify(a, io, dir)) true else |err| if (err == error.OutOfMemory) return err else false,
+        .complete = false,
         .bad = bad.items,
         .journal_mtime_ms = mtime,
     };

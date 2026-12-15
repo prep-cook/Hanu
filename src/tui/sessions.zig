@@ -2,8 +2,9 @@
 //! to one. A snapshot taken when the picker opens: the current session, any
 //! session a running Hanu holds, and any whose launch environment differs
 //! from this process's (`--resume` would refuse it) are listed but cannot be
-//! chosen. Typing filters by name, ID or first message. Everything draws
-//! through ui.zig.
+//! chosen. Journals are scanned, not verified; Enter verifies the one it
+//! picks (`recheck`). Typing filters by name, ID or first message.
+//! Everything draws through ui.zig.
 
 const std = @import("std");
 const v = @import("vaxis");
@@ -18,7 +19,7 @@ const Io = std.Io;
 const mem = std.mem;
 const Sessions = @This();
 
-pub const State = enum { free, current, busy, foreign };
+pub const State = enum { free, current, busy, foreign, incomplete, gone };
 
 /// One session as the inventory reports it.
 pub const Session = struct {
@@ -51,7 +52,7 @@ pub const Entry = struct {
 };
 
 arena: std.heap.ArenaAllocator,
-entries: []const Entry = &.{},
+entries: []Entry,
 /// Entry indexes the filter keeps, in list order.
 visible: std.ArrayList(usize) = .empty,
 query_buf: [max_query]u8 = undefined,
@@ -85,7 +86,8 @@ pub fn load(gpa: A, io: Io, sessions: Io.Dir, current: []const u8, env: m.BlobHa
         defer dir.close(io);
         var one = std.heap.ArenaAllocator.init(gpa);
         defer one.deinit();
-        const sv = try rt.inventory.read(one.allocator(), io, dir);
+        // Only the session Enter picks is verified (`recheck`).
+        const sv = try rt.inventory.peek(one.allocator(), io, dir);
         const f = try rt.inventory.summarize(tmp, entry.name, &sv, try rt.inventory.readName(one.allocator(), io, dir));
         const own = mem.eql(u8, f.id, current);
         try list.append(tmp, .{
@@ -103,6 +105,33 @@ pub fn load(gpa: A, io: Io, sessions: Io.Dir, current: []const u8, env: m.BlobHa
     return init(gpa, list.items, current, now_ms);
 }
 
+/// Why `id` cannot be resumed now, or null when it can. The list is a
+/// snapshot that never verifies a journal, so Enter asks again for the one
+/// session it would switch to, just before this one ends.
+pub fn recheck(gpa: A, io: Io, sessions: Io.Dir, id: []const u8) !?State {
+    const dir = sessions.openDir(io, id, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return .gone,
+        else => return err,
+    };
+    defer dir.close(io);
+    if (rt.inventory.running(io, dir) catch true) return .busy;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    return if ((try rt.inventory.read(ar.allocator(), io, dir)).complete) null else .incomplete;
+}
+
+/// Mark `id` as `state`, as a recheck found it, and keep `q` as the filter.
+pub fn refresh(s: *Sessions, q: []const u8, id: []const u8, state: State) !void {
+    for (s.entries) |*e| if (mem.eql(u8, e.id, id)) {
+        e.state = state;
+    };
+    s.widths = .of(s.entries);
+    const n = @min(q.len, max_query);
+    @memcpy(s.query_buf[0..n], q[0..n]);
+    s.query_len = n;
+    try s.refilter();
+}
+
 /// Whether `--resume` from this process passes the session's environment
 /// check. A session hashed the old way, or without a readable root, is left
 /// to `--resume` to judge.
@@ -116,7 +145,7 @@ fn sameEnv(sv: *const rt.inventory.Salvage, env: m.BlobHash) bool {
 }
 
 pub fn init(gpa: A, list: []const Session, current: []const u8, now_ms: i64) !Sessions {
-    var s: Sessions = .{ .arena = .init(gpa) };
+    var s: Sessions = .{ .arena = .init(gpa), .entries = undefined };
     errdefer s.deinit();
     const a = s.arena.allocator();
     const order = try a.alloc(usize, list.len);
@@ -215,7 +244,7 @@ fn refilter(s: *Sessions) !void {
     s.visible.clearRetainingCapacity();
     for (s.entries, 0..) |e, i| if (matches(e, s.query())) try s.visible.append(s.arena.allocator(), i);
     s.sel = null;
-    if (kept) |id| for (s.visible.items, 0..) |i, p| if (mem.eql(u8, s.entries[i].id, id)) {
+    if (kept) |id| for (s.visible.items, 0..) |i, p| if (mem.eql(u8, s.entries[i].id, id) and s.free(p)) {
         s.sel = p;
     };
     if (s.sel == null) s.sel = s.seek(0, true);
@@ -347,6 +376,8 @@ fn stateText(st: State) []const u8 {
         .current => "current",
         .busy => "in use",
         .foreign => "other env",
+        .incomplete => "incomplete",
+        .gone => "removed",
     };
 }
 
