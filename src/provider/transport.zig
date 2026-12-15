@@ -52,7 +52,7 @@ pub const Observer = struct {
     }
 };
 
-pub const Outcome = union(enum) { complete: codec.Complete, failed: struct { why: seg.Failure, partial: m.ModelTurn, usage: ?codec.Usage = null } };
+pub const Outcome = union(enum) { complete: codec.Complete, failed: struct { why: seg.Failure, partial: m.ModelTurn, usage: codec.FailedUsage = null } };
 
 const Exchange = struct {
     stream: codec.Stream,
@@ -117,6 +117,37 @@ const Exchange = struct {
         }
     }
 };
+
+test "invalid failed usage keeps the remote retry decision" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var x: Exchange = .{ .stream = .{ .arena = ar.allocator() }, .obs = .{}, .idle_timeout_ms = 1000 };
+    x.feed(t.io,
+        \\{"type":"response.failed","status":429,"response":{"error":{"code":"rate_limit_exceeded"},"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":5}}}
+    ) catch x.fail(.{ .kind = .protocol });
+    const f = x.result.?.failed;
+    try t.expectEqual(.remote, f.why.kind);
+    try t.expectEqual(.rate_limit_exceeded, f.why.code);
+    try t.expectEqual(429, f.why.status);
+    var budget = seg.Budget.init(.sse);
+    try budget.issue(.{});
+    try t.expect(budget.failed(.{}, f.why, false, 0) == .retry);
+    try t.expectError(error.InvalidUsage, f.usage);
+}
+
+test "terminal completion survives a retryable teardown error" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var x: Exchange = .{ .stream = .{ .arena = ar.allocator() }, .obs = .{}, .idle_timeout_ms = 1000 };
+    try x.feed(t.io,
+        \\{"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1}}}
+    );
+    x.fail(.{ .kind = .drop });
+    try t.expect(x.result.? == .complete);
+    try t.expectEqual(2, x.result.?.complete.usage.input_tokens);
+}
 
 pub const Options = struct {
     session_id: ?[]const u8 = null,

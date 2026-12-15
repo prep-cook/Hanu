@@ -226,7 +226,10 @@ pub fn httpError(a: A, body: []const u8) FailureCode {
 
 pub const Complete = struct { model: m.ModelTurn, blobs: []const m.context.ResolvedBlob, usage: Usage };
 pub const Notice = union(enum) { text: []const u8, reasoning: []const u8, ready: m.Call };
-pub const Update = union(enum) { ignored, none, notice: Notice, completed: Complete, failed: struct { code: FailureCode, status: u16, incomplete: bool, usage: ?Usage } };
+// Invalid usage affects accounting, not the provider's failure or retry decision.
+pub const FailedUsage = error{InvalidUsage}!?Usage;
+
+pub const Update = union(enum) { ignored, none, notice: Notice, completed: Complete, failed: struct { code: FailureCode, status: u16, incomplete: bool, usage: FailedUsage } };
 
 const Slot = struct {
     index: usize,
@@ -371,8 +374,11 @@ pub const Stream = struct {
         const incomplete = eq(u8, p.type, "response.incomplete");
         if (incomplete or eq(u8, p.type, "response.failed") or eq(u8, p.type, "error")) {
             s.finished = true;
-            const usage = if (p.response) |r| r.usage else null;
-            if (usage) |u| try u.validate();
+            const usage: FailedUsage = blk: {
+                const u = (p.response orelse break :blk null).usage orelse break :blk null;
+                u.validate() catch break :blk error.InvalidUsage;
+                break :blk u;
+            };
             return .{ .failed = .{ .code = code(if (p.@"error" != null) p.@"error" else if (p.response) |r| r.@"error" else null, p.code), .status = p.status orelse 0, .incomplete = incomplete, .usage = usage } };
         }
         const reasoning = eq(u8, p.type, "response.reasoning_summary_text.delta");
