@@ -185,7 +185,13 @@ pub fn invisible(c: u21) bool {
 pub fn width(text: Text) usize {
     var n: usize = 0;
     var it = (std.unicode.Utf8View.init(text) catch return text.len).iterator();
-    while (it.nextCodepoint()) |c| n += columnsOf(c);
+    var prev: u21 = 0xfe0f;
+    while (it.nextCodepoint()) |c| {
+        n += columnsOf(c);
+        // Emoji presentation widens a narrow base to two columns.
+        if (c == 0xfe0f and columnsOf(prev) == 1) n += 1;
+        prev = c;
+    }
     return n;
 }
 
@@ -225,7 +231,10 @@ fn clip(a: A, text: Text, max: usize) !Text {
     var end: usize = 0;
     var it = (std.unicode.Utf8View.init(text) catch return text[0..@min(text.len, max)]).iterator();
     while (it.nextCodepointSlice()) |cp| {
-        const cols = columnsOf(std.unicode.utf8Decode(cp) catch 0);
+        const c = std.unicode.utf8Decode(cp) catch 0;
+        var cols = columnsOf(c);
+        // A base followed by U+FE0F is one two-column cell: measure it with its selector.
+        if (cols == 1 and std.mem.startsWith(u8, text[end + cp.len ..], "\u{fe0f}")) cols = 2;
         if (cols != 0 and used + cols > max -| 1) break;
         used += cols;
         end += cp.len;
@@ -346,4 +355,8 @@ test "emoji count two columns and a skin tone stays with its base" {
     defer ar.deinit();
     for ([_]Text{ "\u{1f680}", "\u{1fa77}", "\u{1f7e0}", "\u{1f44d}\u{1f3fd}" }) |e| try t.expectEqual(2, width(e));
     try t.expectEqualStrings("\u{1f44d}\u{1f3fd}…", try clip(ar.allocator(), "\u{1f44d}\u{1f3fd}\u{1f44d}\u{1f3fd}", 3));
+    // U+2764 U+FE0F is two columns and a cut keeps the selector with its base.
+    try t.expectEqual(2, width("\u{2764}\u{fe0f}"));
+    try t.expectEqual(3, width("a\u{2764}\u{fe0f}"));
+    try t.expectEqualStrings("\u{2764}\u{fe0f}…", try clip(ar.allocator(), "\u{2764}\u{fe0f}\u{2764}\u{fe0f}", 3));
 }

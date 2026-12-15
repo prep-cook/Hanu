@@ -239,7 +239,7 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash, expected: I
     var next = meta;
     next.unpublished = checked.excluded;
     next.record_tip = s.ends.items[s.ends.items.len - 1];
-    next.epoch = try advance(meta.epoch);
+    next.epoch = checked.epoch;
     next.status = .idle;
     next.project(checked.snap);
     try s.writeMeta(next);
@@ -254,6 +254,7 @@ fn validate(s: *Session, a: A, tmp: A, meta: Meta, base_env_hash: ?m.BlobHash) !
     scan: Scan,
     excluded: []const m.NodeId,
     snap: c.WorkingSnapshot,
+    epoch: m.Epoch,
 } {
     const scan = try s.scanJournal(a, null);
     if (s.nodes.items.len == 0) return error.BaseEnvironmentMismatch;
@@ -282,12 +283,13 @@ fn validate(s: *Session, a: A, tmp: A, meta: Meta, base_env_hash: ?m.BlobHash) !
     }
     if (!selected) return error.InvalidHead;
     if (@backingInt(meta.epoch) == 0) return error.InvalidMeta;
+    const epoch = try advance(meta.epoch);
     _ = try s.pendingIntents(tmp);
     try s.validatePending();
     const snap = try s.snapshot(tmp);
     if (snap.bytes.len + 128 * meta.pending_bg.len > c.max_bytes) return error.InvalidMeta;
     if (!snap.closed or !m.BlobHash.of(snap.bytes).eql(meta.context_hash)) return error.InvalidHead;
-    return .{ .scan = scan, .excluded = excluded.items, .snap = snap };
+    return .{ .scan = scan, .excluded = excluded.items, .snap = snap, .epoch = epoch };
 }
 
 /// Succeeds exactly when recovery would accept the session, identity and environment

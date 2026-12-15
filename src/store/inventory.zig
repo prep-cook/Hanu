@@ -297,6 +297,7 @@ const Held = struct {
 
 /// Delete one session directory while holding its journal lock.
 pub fn remove(io: Io, sessions: Io.Dir, id: []const u8) !void {
+    if (!validId(id)) return error.InvalidSession;
     const held = try Held.take(io, sessions, id);
     defer held.release(io);
     try sessions.deleteTree(io, id);
@@ -564,7 +565,7 @@ test "prune takes only idle sessions with a valid id and a journal, judged under
 }
 
 test "a session is complete exactly when recovery accepts it" {
-    const Case = enum { intact, torn, duplicate, tip };
+    const Case = enum { intact, torn, duplicate, tip, epoch };
     for (std.enums.values(Case)) |case| {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
@@ -589,6 +590,14 @@ test "a session is complete exactly when recovery accepts it" {
                 try t.expect(!mem.eql(u8, moved, meta));
                 try tmp.dir.writeFile(t.io, .{ .sub_path = "meta.json", .data = moved });
             },
+            .epoch => {
+                const key = "\"epoch\":";
+                const at = mem.find(u8, meta, key).? + key.len;
+                var end = at;
+                while (std.ascii.isDigit(meta[end])) end += 1;
+                const moved = try a.print("{s}18446744073709551615{s}", .{ meta[0..at], meta[end..] });
+                try tmp.dir.writeFile(t.io, .{ .sub_path = "meta.json", .data = moved });
+            },
         }
         const sv = try read(a, t.io, tmp.dir);
         const accepted = if (S.recover(t.allocator, t.io, tmp.dir, m.BlobHash.of("base"), try S.inspectIdentity(a, t.io, tmp.dir))) |r| blk: {
@@ -599,6 +608,12 @@ test "a session is complete exactly when recovery accepts it" {
         try t.expectEqual(case == .intact or case == .torn, accepted);
         try t.expectEqual(accepted, (try exportOf(a, "sid", &sv)).complete);
     }
+}
+
+test "remove refuses an id that is not a plain session name" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "", "..", "a/b", "../x", ".hidden" }) |id| try t.expectError(error.InvalidSession, remove(t.io, tmp.dir, id));
 }
 
 test "export reports an unreadable meta file" {
