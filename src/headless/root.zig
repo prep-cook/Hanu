@@ -221,50 +221,6 @@ const View = struct {
     }
 };
 
-fn parse(line: []const u8) !rt.Command {
-    return try rt.control(line) orelse .{ .steer = line };
-}
-
-fn inputLines(r: *rt, in: Io.File) error{TuiOnly}!void {
-    var buf: [4096]u8 = undefined;
-    var line: std.ArrayList(u8) = .empty;
-    defer line.deinit(r.gpa);
-    var overflow = false;
-    var refused = false;
-    while (true) {
-        const n = in.readStreaming(r.io, &.{&buf}) catch break;
-        if (n == 0) break;
-        for (buf[0..n]) |b| switch (b) {
-            0x1b, 3, '\n' => {
-                defer {
-                    line.clearRetainingCapacity();
-                    overflow = false;
-                }
-                if (b != '\n') {
-                    r.post(.cancel) catch return;
-                    continue;
-                }
-                const text = std.mem.trimEnd(u8, line.items, "\r");
-                if (overflow or text.len == 0) continue;
-                const command = parse(text) catch |err| switch (err) {
-                    error.TuiOnly => {
-                        // Reject the line, not the rest of stdin (notably a later /cancel).
-                        refused = true;
-                        continue;
-                    },
-                    else => .invalid_control,
-                };
-                r.post(command) catch |err| if (err != error.QueueFull) return;
-            },
-            else => {
-                if (line.items.len >= 65536) overflow = true;
-                if (!overflow) line.append(r.gpa, b) catch return;
-            },
-        };
-    }
-    if (refused) return error.TuiOnly;
-}
-
 const Pending = struct {
     command: rt.Command,
     text: ?[]const u8 = null,
@@ -728,17 +684,22 @@ fn drive(c: *Controller, launch: Launch, control: ?rt.Command, mask: *const posi
         };
     }
     if (launch.json) {
-        var reader = try r.io.concurrent(inputJson, .{ c, launch.in });
-        errdefer reader.cancel(r.io) catch {};
-        const code = try c.driveJson(if (control == null) launch.prompt else null);
-        reader.cancel(r.io) catch |err| if (err != error.Canceled) return err;
+        const prompt = if (control == null) launch.prompt else null;
+        const code = if (try launch.in.isTty(r.io)) blk: {
+            c.finishInput();
+            break :blk try c.driveJson(prompt);
+        } else blk: {
+            var reader = try r.io.concurrent(inputJson, .{ c, launch.in });
+            errdefer reader.cancel(r.io) catch {};
+            const code = try c.driveJson(prompt);
+            reader.cancel(r.io) catch |err| if (err != error.Canceled) return err;
+            break :blk code;
+        };
         return if (c.turn_id == 0) initial_code else code;
     }
     if (control != null) return initial_code;
     const prompt = launch.prompt orelse return 0;
-    var reader = try r.io.concurrent(inputLines, .{ r, launch.in });
     const ran = r.run(.human, prompt);
-    const read = reader.cancel(r.io);
     const outcome = blk: {
         c.turn_lock.lockUncancelable(r.io);
         defer c.turn_lock.unlock(r.io);
@@ -753,9 +714,7 @@ fn drive(c: *Controller, launch: Launch, control: ?rt.Command, mask: *const posi
         try launch.err.flush();
     }
     r.drainCommands() catch |err| if (outcome.code == 0) return err;
-    if (outcome.code != 0) return outcome.code;
-    try read;
-    return 0;
+    return outcome.code;
 }
 
 pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, cwd: []const u8, opts: rt.Options, launch: Launch) !u8 {
@@ -943,13 +902,13 @@ test "idle, startup error and local command restore the prior SIGINT action and 
     }
 }
 
-test "busy headless commands share one control input" {
-    try std.testing.expect((try parse("/retry off")).retry.? == false);
-    try std.testing.expect((try parse("/cancel")) == .cancel);
-    try std.testing.expectEqualStrings("next", (try parse("next")).steer);
+test "headless slash grammar leaves unknown text literal and refuses TUI controls" {
+    try std.testing.expect((try rt.control("/retry off")).?.retry.? == false);
+    try std.testing.expect((try rt.control("/cancel")).? == .cancel);
+    try std.testing.expect((try rt.control("next")) == null);
     for ([_][]const u8{ "/context", "/theme moon", "/copy bash", "/pager id", "/logs", "/help", "/image file", "/rewind" }) |s|
-        try std.testing.expectError(error.TuiOnly, parse(s));
-    try std.testing.expectEqualStrings("/contextual", (try parse("/contextual")).steer);
+        try std.testing.expectError(error.TuiOnly, rt.control(s));
+    try std.testing.expect((try rt.control("/contextual")) == null);
 }
 
 test "compact plain output owns one bounded command and quotes every terminal fact" {
@@ -1622,8 +1581,8 @@ test "headless JSON normal turn and steer cancel keep event order and never emit
     defer peer.cancel(t.io) catch {};
     try r.run(.human, "sent");
     try peer.await(t.io);
-    try r.post(try parse("UNSENT-SENTINEL"));
-    try r.post(try parse("/cancel"));
+    try r.post(.{ .steer = "UNSENT-SENTINEL" });
+    try r.post(.cancel);
     try r.drainCommands();
     try t.expect(r.steered == 0 and !r.held);
     const bytes = out.written();

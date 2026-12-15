@@ -13,14 +13,13 @@ pub const Inspect = enum { tree, context };
 pub const Background = union(enum) { list, all, cancel: m.task.Id };
 
 pub const Input = struct {
-    id: u64 = 0, // stamped under the mailbox lock, zero for plain headless steering
+    id: u64 = 0, // stamped under the mailbox lock for queued submissions
     text: []const u8,
     raw: ?[]const u8 = null,
 };
 
 pub const Command = union(enum) {
     bg: Background,
-    invalid_control,
     cancel,
     clear,
     segment,

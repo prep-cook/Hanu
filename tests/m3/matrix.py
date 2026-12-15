@@ -270,9 +270,44 @@ def jsonl_multi_turn():
         assert lab.gets == 1 and lab.posts == 0
 
 
+def jsonl_stdin_modes():
+    import pty
+
+    with Lab('jsonl-stdin-modes', lambda b, i, c: one(f'r{i}', answer('ok'))) as lab:
+        master, tty = pty.openpty()
+        try:
+            terminal = subprocess.run([exe, '-p', 'terminal', '--json-events'], cwd=project, stdin=tty,
+                                      capture_output=True, text=True, timeout=8, check=True)
+        finally:
+            os.close(tty)
+            os.close(master)
+        rows = list(map(json.loads, terminal.stdout.splitlines()))
+        assert [row['result']['stop_reason'] for row in rows if 'result' in row] == ['done']
+
+        pipe = subprocess.run([exe, '-p', 'piped', '--json-events'], cwd=project,
+                              input='{"control":"/retry off"}\n', capture_output=True, text=True, timeout=8, check=True)
+        rows = list(map(json.loads, pipe.stdout.splitlines()))
+        assert [row['retry_enabled'] for row in rows if 'retry_enabled' in row] == [False]
+        assert sum('result' in row for row in rows) == 1
+
+        read_fd, write_fd = os.pipe()
+        try:
+            try:
+                os.write(write_fd, b'/cancel\n')
+                plain = subprocess.run([exe, '-p', 'plain'], cwd=project, stdin=read_fd,
+                                       capture_output=True, text=True, timeout=8, check=True)
+            finally:
+                os.close(write_fd)
+            assert plain.stdout == 'ok\n' and os.read(read_fd, 64) == b'/cancel\n'
+        finally:
+            os.close(read_fd)
+        assert [users(body)[-1] for _, body in lab.wires] == ['terminal', 'piped', 'plain']
+        fact('stdin modes: JSON skips TTY, reads pipe; plain -p leaves pipe unread')
+
+
 if __name__=='__main__':
     setup()
     cases = {'live':live, 'prefix':prefix, 'segment':segmentation, 'hard':hard, 'drops':drops,
              'cwd':stable_start_dir_across_cd, 'diagnosis':diagnosis_survives_commit, 'effects':no_effect_replay,
-             'jsonl_multi_turn':jsonl_multi_turn}
+             'jsonl_multi_turn':jsonl_multi_turn, 'jsonl_stdin_modes':jsonl_stdin_modes}
     cases[sys.argv[1]]()

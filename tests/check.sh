@@ -141,6 +141,7 @@ else
     m3 "$headless" matrix.py drops
     m3 "$headless" matrix.py effects
     m3 "$headless" matrix.py jsonl_multi_turn
+    m3 "$headless" matrix.py jsonl_stdin_modes
     m3 "$headless" fixup.py wire
     m3 "$headless" w4_budget.py soft-headless
     m3 "$tui" matrix.py prefix

@@ -445,7 +445,6 @@ pub fn post(r: *Runtime, c: Command) !void {
 
 fn command(r: *Runtime, c: Command) !void {
     switch (c) {
-        .invalid_control => try r.report(.{ .diagnostic = "Invalid control" }),
         .bg => |op| try r.backgroundCommand(op),
         .inspect => |kind| try r.report(.{ .inspect = kind }),
         .ack_effects => {

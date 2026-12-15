@@ -375,13 +375,15 @@ In viewers, selection anchors on wrapped virtual rows following body layout, hig
 
 Body rendering expands TAB to 4 spaces; `/copy` commands and whole-body overlay `y` preserve sanitized raw TABs with normalized LF newlines. Rendering and `/copy code` share fence rules: at most 3 leading spaces, and backtick fence info strings cannot contain backticks. Clipboard copy emits OSC 52 with a `1 MiB` raw ceiling (never sent if exceeded); the status row reports dispatch status, while actual clipboard writes depend on terminal permissions.
 
-Plain `-p` writes only the final answer to stdout. It writes the session header, tool lines, budget, diagnostics and intermediate answers to stderr. A failed or cancelled turn leaves stdout empty. Plain stdin still accepts text lines for steering, slash controls, and `Esc` or `Ctrl+C` bytes for cancellation. The interactive `/rewind` picker and other overlays remain TUI-only.
+Plain `-p` never reads stdin and writes only the final answer to stdout. It writes the session header, tool lines, budget, diagnostics and intermediate answers to stderr. A failed or cancelled turn leaves stdout empty. SIGINT cancels the turn. The interactive `/rewind` picker and other overlays remain TUI-only.
 
 ### 5.3 Full Native `herdr-core` (`hc`) Contract (Isomorphic with `rex` & Ghostty)
 
 `src/term_proto/root.zig` is a pure encoder that never opens a terminal. The TUI emits OSC sequences and answers `OSC 7501 ; ?`; headless plain text emits OSC only when `stdout` is a TTY and `/dev/tty` can be opened. `--json-events` never emits OSC.
 
 With `--json-events`, stdin accepts one object with exactly one key per line: `{"user":"text"}`, `{"cancel":true}`, or `{"control":"/rewind 3"}`. User text is always literal. The control value uses the headless slash grammar, including `/branch`, `/segment`, `/clear`, `/retry`, and `/ack-effects`. Invalid input reports a line number and reason, never the input itself. Raw `Esc` and `Ctrl+C` bytes do not cancel JSON turns; a process SIGINT still does.
+
+`--json-events` reads pipes and files until EOF. It does not read terminal stdin; with `-p`, it exits after the initial turn.
 
 The first output line is `{"start":{...}}`, reporting schema, version, session ID, launch path, model, effort, role and recovered state. If startup fails, the only record is `{"start_error":{"schema":2,"code":"MissingCredential","message":"missing credential; no request sent"}}` (example). With `-p PROMPT` a turn starts immediately; without it Hanu waits for stdin. Turns share one session and can reuse one WS segment. A written `result` ends the turn, before navigation or idle status. EOF lets the active turn finish and drains queued lines in order; controls emit no `result`.
 

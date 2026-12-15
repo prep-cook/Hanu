@@ -375,13 +375,15 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 
 正文显示将 TAB 展开成四个空格。`/copy` 系列与浮层整段 `y` 保留净化后的原始 TAB，换行统一为 LF。渲染与 `/copy code` 共用围栏规则：最多缩进三个空格，反引号围栏的说明中不能再含反引号。复制经 OSC 52 请求终端写入剪贴板，原文上限 `1 MiB`，超限不发送。状态行反馈发送结果，实际写入取决于终端授权。
 
-纯文本 `-p` 只将最终回答写入 stdout。会话头、工具记录、预算、诊断和中间回答写入 stderr。本轮失败或取消时，stdout 为空。纯文本 stdin 仍按行接收 Steering 和斜杠控制，并用 `Esc` 或 `Ctrl+C` 字节取消。无 ID 的 `/rewind` 选择器和其他浮层仍仅限 TUI。
+纯文本 `-p` 不读取 stdin，只将最终回答写入 stdout。会话头、工具记录、预算、诊断和中间回答写入 stderr。本轮失败或取消时，stdout 为空。可用 SIGINT 取消本轮。无 ID 的 `/rewind` 选择器和其他浮层仍仅限 TUI。
 
 ### 5.3 `herdr-core` (`hc`) 全特性原生契约（同构兼容 `rex` 与 Ghostty）
 
 `src/term_proto/root.zig` 是不打开终端的纯编码器。TUI 输出 OSC 并能响应 `OSC 7501 ; ?`；headless 纯文本仅在 stdout 为 TTY 且可打开 `/dev/tty` 时发送 OSC。`--json-events` 不发送 OSC。
 
 `--json-events` 从 stdin 每行读取一个只含一键的对象：`{"user":"文本"}`、`{"cancel":true}` 或 `{"control":"/rewind 3"}`。用户文本按原样处理，不解析为控制命令。`control` 使用 headless 斜杠语法，包括 `/branch`、`/segment`、`/clear`、`/retry` 和 `/ack-effects`。无效输入只报告行号和原因，不回显内容。原始 `Esc` 和 `Ctrl+C` 字节不会取消 JSON 轮次；进程收到 SIGINT 仍会取消。
+
+`--json-events` 从管道或文件读取到 EOF，不读取终端 stdin。stdin 为终端且指定 `-p` 时，首轮结束后退出。
 
 首行 `{"start":{...}}` 报告协议版本、程序版本、会话 ID、启动目录、模型、推理强度、角色和恢复状态。启动失败只输出 `start_error`，例如 `{"start_error":{"schema":2,"code":"MissingCredential","message":"missing credential; no request sent"}}`。有 `-p PROMPT` 时立即启动首轮，否则等待 stdin。各轮共用一个会话，可沿用同一 WS 段。写入 `result` 即结束本轮，导航和空闲状态在此之后。读到 EOF 后，Hanu 完成本轮，再按顺序处理队列；控制命令不产生 `result`。
 

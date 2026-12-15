@@ -55,6 +55,8 @@ hanu config show                        # 列出每项设置及设定它的层
 
 `--json-events` 从 stdin 每行读取一个 JSON 对象：`{"user":"文本"}`、`{"cancel":true}` 或 `{"control":"/retry off"}`。可用 `-p PROMPT` 启动首轮。首行是 schema 2 的 `start` 记录；启动失败时只输出 `start_error`。每轮输出一条带 `stop_reason` 的 `result`，控制命令不产生 `result`。读到 EOF 后，Hanu 完成本轮并处理完队列再退出。
 
+JSON 输入来自管道或文件时，Hanu 读取到 EOF。stdin 为终端时不读取，`-p PROMPT --json-events` 在首轮结束后退出。纯文本 `-p` 不读取 stdin。
+
 `probe` 每种选定传输只尝试一次；有凭据但探测失败时退出 1，不会报 SKIP。`hanu --help` 列出全部参数（`--effort` 为 `--reasoning-effort` 别名），`hanu help OBJECT` 说明 `session`、`model`、`skill`、`config`。所有 `list` 和 `show` 输出表格；脚本可加 `-f json`，`-c COLUMN`（可重复）选择列。`hanu config set KEY VALUE` 写入用户配置；`--project` 写入 `.hanu/config.json`，并拒绝仅限用户配置的键。配置优先级为 **CLI > `HANU_*` > `.hanu/config.json` > 用户配置 > 默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取 `$HOME/.config/hanu/config.json`（需要绝对 `HOME`）；本地模型能力目录可放在 `~/.config/hanu/models.json` 与 `.hanu/models.json`。
 
 在目录中为模型配置 `price`，例如 `{"version":1,"models":{"my-model":{"price":{"input":1.25,"cached_input":0.125,"output":10}}}}`。单价以每百万 token 的美元数计。省略 `cached_input` 时，缓存 token 按 `input` 单价计费。`hanu model show ID` 和 `hanu model list -c id -c price` 显示已配置的单价。计量行和 `/context` 用 `?` 表示费用未知，用 `$0` 表示已知费用为零；供应商未报告缓存用量时，费用带 `~` 前缀。
