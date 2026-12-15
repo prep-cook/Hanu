@@ -1268,6 +1268,25 @@ test "-c continues at the top level and picks a column after an object action" {
     try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "-c", "--continue" }, true));
 }
 
+test "the /resume relaunch knows which run options take no value" {
+    if (@import("features").tui) {
+        const switches = @import("tui").relaunch.switches;
+        const run: Ctx = .{};
+        for (option_list) |entry| {
+            const opt = entry[1];
+            // `--` carries the prompt the relaunch drops.
+            if (opt == .literal or !allows(run, opt)) continue;
+            const listed = for (switches) |word| {
+                if (eq(u8, word, entry[0])) break true;
+            } else false;
+            std.testing.expectEqual(!takesValue(run, opt), listed) catch |err| {
+                std.debug.print("{s}\n", .{entry[0]});
+                return err;
+            };
+        }
+    } else return error.SkipZigTest;
+}
+
 test "new sessions take a name and a caller-chosen id; -C comes first" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);

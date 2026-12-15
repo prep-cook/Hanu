@@ -15,6 +15,8 @@ const Region = @import("region.zig");
 const slash = @import("slash.zig");
 const Todo = @import("todo.zig");
 const Sessions = @import("sessions.zig");
+/// The command line /resume continues with; src/app/cli.zig tests it against the parser.
+pub const relaunch = @import("relaunch.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const posix = std.posix;
@@ -1208,24 +1210,7 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     var next: ?[]u8 = null;
     defer if (next) |id| gpa.free(id);
     try serve(gpa, io, dir, base, cwd, opts, resuming, initial, prefs, out, &next);
-    if (next) |id| return relaunch(gpa, io, opts, id);
-}
-
-/// Replace this process with `hanu --resume ID`, once the session has ended
-/// as /exit ends it: the runtime shut down, the terminal restored and the
-/// exit line printed. The process already runs in the project directory and
-/// keeps its environment, the API key included, and `--resume` restores the
-/// role, branch and shell from the session. Only the model and effort come
-/// from flags or config, so those two are passed on.
-fn relaunch(gpa: A, io: Io, opts: rt.Options, id: []const u8) !void {
-    const exe = try std.process.executablePathAlloc(io, gpa);
-    defer gpa.free(exe);
-    const argv = resumeArgv(exe, id, opts);
-    return std.process.replace(io, .{ .argv = &argv });
-}
-
-fn resumeArgv(exe: []const u8, id: []const u8, opts: rt.Options) [7][]const u8 {
-    return .{ exe, "--resume", id, "--model", opts.model, "--effort", opts.reasoning_effort };
+    if (next) |id| return relaunch.exec(gpa, io, cwd, id);
 }
 
 fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, next: *?[]u8) !void {
@@ -1326,6 +1311,7 @@ test {
     _ = @import("progress.zig");
     _ = @import("context.zig");
     _ = Sessions;
+    _ = relaunch;
     _ = media;
     _ = input;
 }
