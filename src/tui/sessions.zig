@@ -1,7 +1,9 @@
 //! /resume: the sessions of this directory, newest activity first, to switch
-//! to one. A snapshot taken when the picker opens: the current session and
-//! any session a running Hanu holds are listed but cannot be chosen. Typing
-//! filters by name, ID or first message. Everything draws through ui.zig.
+//! to one. A snapshot taken when the picker opens: the current session, any
+//! session a running Hanu holds, and any whose launch environment differs
+//! from this process's (`--resume` would refuse it) are listed but cannot be
+//! chosen. Typing filters by name, ID or first message. Everything draws
+//! through ui.zig.
 
 const std = @import("std");
 const v = @import("vaxis");
@@ -16,7 +18,7 @@ const Io = std.Io;
 const mem = std.mem;
 const Sessions = @This();
 
-pub const State = enum { free, current, busy };
+pub const State = enum { free, current, busy, foreign };
 
 /// One session as the inventory reports it.
 pub const Session = struct {
@@ -28,6 +30,8 @@ pub const Session = struct {
     last_ms: ?i64 = null,
     /// A running Hanu holds its journal.
     busy: bool = false,
+    /// Launched in another stable environment, so `--resume` from here fails.
+    foreign: bool = false,
 };
 
 /// One list row, every text on one clean line.
@@ -66,16 +70,23 @@ pub fn deinit(s: *Sessions) void {
     s.arena.deinit();
 }
 
-/// The sessions under `sessions`, read once; `current` is this process's own.
-pub fn load(gpa: A, io: Io, sessions: Io.Dir, current: []const u8, now_ms: i64) !Sessions {
+/// The sessions under `sessions`, each journal read once; `current` is this
+/// process's own and `env` the fingerprint of its launch environment.
+pub fn load(gpa: A, io: Io, sessions: Io.Dir, current: []const u8, env: m.BlobHash, now_ms: i64) !Sessions {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
     const tmp = ar.allocator();
-    const found = try rt.inventory.list(tmp, io, sessions);
     var list: std.ArrayList(Session) = .empty;
-    for (found) |f| {
+    var it = sessions.iterate();
+    while (try it.next(io)) |entry| {
         // Only an id `--resume` accepts can be switched to.
-        if (!rt.inventory.validId(f.id)) continue;
+        if (entry.kind != .directory or !rt.inventory.validId(entry.name)) continue;
+        const dir = sessions.openDir(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+        defer dir.close(io);
+        var one = std.heap.ArenaAllocator.init(gpa);
+        defer one.deinit();
+        const sv = try rt.inventory.read(one.allocator(), io, dir);
+        const f = try rt.inventory.summarize(tmp, entry.name, &sv, try rt.inventory.readName(one.allocator(), io, dir));
         const own = mem.eql(u8, f.id, current);
         try list.append(tmp, .{
             .id = f.id,
@@ -84,17 +95,24 @@ pub fn load(gpa: A, io: Io, sessions: Io.Dir, current: []const u8, now_ms: i64) 
             .role = f.role,
             .model = f.model,
             .last_ms = f.last_activity_ms,
-            .busy = !own and held(io, sessions, f.id),
+            // An unreadable lock counts as held.
+            .busy = !own and (rt.inventory.running(io, dir) catch true),
+            .foreign = !own and !sameEnv(&sv, env),
         });
     }
     return init(gpa, list.items, current, now_ms);
 }
 
-/// Whether a running Hanu holds the session's journal; an unreadable one counts as held.
-fn held(io: Io, sessions: Io.Dir, id: []const u8) bool {
-    const dir = sessions.openDir(io, id, .{ .follow_symlinks = false }) catch return true;
-    defer dir.close(io);
-    return rt.inventory.running(io, dir) catch true;
+/// Whether `--resume` from this process passes the session's environment
+/// check. A session hashed the old way, or without a readable root, is left
+/// to `--resume` to judge.
+fn sameEnv(sv: *const rt.inventory.Salvage, env: m.BlobHash) bool {
+    const md = sv.meta orelse return true;
+    if (md.env_hash_version != 2) return true;
+    for (sv.batches) |b| if (b.verified) for (b.nodes) |n| {
+        if (n.id == .root and n.kind == .session_init) return n.kind.session_init.base_env_hash.eql(env);
+    };
+    return true;
 }
 
 pub fn init(gpa: A, list: []const Session, current: []const u8, now_ms: i64) !Sessions {
@@ -114,7 +132,7 @@ pub fn init(gpa: A, list: []const Session, current: []const u8, now_ms: i64) !Se
             .role = if (src.role) |r| @tagName(r) else "",
             .model = if (src.model) |text| (try clean(a, text)) orelse "" else "",
             .when = try ago(a, src.last_ms, now_ms),
-            .state = if (mem.eql(u8, src.id, current)) .current else if (src.busy) .busy else .free,
+            .state = if (mem.eql(u8, src.id, current)) .current else if (src.busy) .busy else if (src.foreign) .foreign else .free,
         };
     }
     s.entries = entries;
@@ -328,6 +346,7 @@ fn stateText(st: State) []const u8 {
         .free => "",
         .current => "current",
         .busy => "in use",
+        .foreign => "other env",
     };
 }
 
@@ -383,9 +402,9 @@ pub const Cols = struct {
 
 /// One row: title, ID, role, model, last activity, state.
 fn paintRow(pal: *const theme.Palette, w: v.Window, y: u16, cols: Cols, wd: Widths, e: Entry, bg: v.Color, active: bool) void {
-    const busy = e.state == .busy;
-    const quiet: v.Color = if (busy) pal.muted else pal.subtle;
-    const title_fg = if (busy) pal.muted else if (active or e.name != null) pal.text else pal.subtle;
+    const unavailable = e.state == .busy or e.state == .foreign;
+    const quiet: v.Color = if (unavailable) pal.muted else pal.subtle;
+    const title_fg = if (unavailable) pal.muted else if (active or e.name != null) pal.text else pal.subtle;
     const text = e.title();
     _ = pal.write(theme.strip(w, 0, cols.title + cols.title_w), y, cols.title, if (text.len == 0) "(empty)" else text, .{ .fg = if (text.len == 0) pal.muted else title_fg, .bg = bg, .bold = active });
     if (cols.id) |x| _ = pal.write(theme.strip(w, 0, x + wd.id), y, x, e.id[0..@min(e.id.len, Widths.id_max)], .{ .fg = pal.muted, .bg = bg });
@@ -470,10 +489,12 @@ const hour = std.time.ms_per_hour;
 /// 2026-12-16 12:00 UTC.
 const noon: i64 = 1_797_422_400_000;
 
-/// Six sessions: the current one, one held by another Hanu, one named, one
-/// without a turn, and two plain ones, given oldest first.
-fn sample() [6]Session {
+/// Seven sessions: the current one, one held by another Hanu, one from
+/// another launch environment, one named, one without a turn, and two plain
+/// ones, given oldest first.
+fn sample() [7]Session {
     return .{
+        .{ .id = "away0001", .first = "started in another shell", .role = .agent, .model = "gpt-6.2-sol", .last_ms = noon - 4 * hour, .foreign = true },
         .{ .id = "0000old0", .first = "port the exporter", .role = .agent, .model = "gpt-6.2-sol", .last_ms = noon - 3 * std.time.ms_per_day },
         .{ .id = "busy1234aaaa", .first = "review PR 12", .role = .advisor, .model = "gpt-6.2-astra", .last_ms = noon - 2 * hour, .busy = true },
         .{ .id = "named567", .name = "billing split", .first = "split the billing module", .role = .agent, .model = "gpt-6.2-sol", .last_ms = noon - 5 * hour },
@@ -499,7 +520,7 @@ test "resume picker: newest first, the current session marked and skipped, clean
     const list = sample();
     var s = try init(testing.allocator, &list, "me000000", noon);
     defer s.deinit();
-    try testing.expectEqualStrings("me000000 plain222 fresh999 busy1234aaaa named567 0000old0", try ids(&s, a));
+    try testing.expectEqualStrings("me000000 plain222 fresh999 busy1234aaaa away0001 named567 0000old0", try ids(&s, a));
     try testing.expectEqual(State.current, s.entries[0].state);
     try testing.expectEqualStrings("fix the flaky test second line", s.entries[0].title());
     // The selection starts on the newest session that is not this one.
@@ -516,9 +537,10 @@ test "resume picker: sessions in use are never selected; Enter opens the selecti
     var s = try init(testing.allocator, &list, "me000000", noon);
     defer s.deinit();
     try testing.expectEqual(State.busy, s.entries[3].state);
+    try testing.expectEqual(State.foreign, s.entries[4].state);
     _ = try s.key(.{ .codepoint = v.Key.down }, false);
     try testing.expectEqualStrings("fresh999", s.chosen().?.id);
-    // Down skips the session in use.
+    // Down skips the session in use and the one from another environment.
     _ = try s.key(.{ .codepoint = v.Key.down }, false);
     try testing.expectEqualStrings("named567", s.chosen().?.id);
     _ = try s.key(.{ .codepoint = v.Key.up }, false);
@@ -556,7 +578,7 @@ test "resume picker: typing filters by name, id or first message; Backspace and 
     _ = try s.key(.{ .codepoint = v.Key.backspace }, false);
     _ = try s.key(.{ .codepoint = 'u', .mods = .{ .ctrl = true } }, false);
     try testing.expectEqualStrings("", s.query());
-    try testing.expectEqual(6, s.visible.items.len);
+    try testing.expectEqual(7, s.visible.items.len);
     // By id, and by the first message of a named session.
     for ("fresh") |c| _ = try s.key(.{ .codepoint = c }, false);
     try testing.expectEqualStrings("fresh999", try ids(&s, a));
@@ -614,13 +636,15 @@ test "resume picker: columns at 120, 80 and 40 columns never overlap and end on 
         const w = try testWindow(a, width, 12);
         try s.render(a, w, pal, "");
         const head = try rowText(a, w, 0);
-        try testing.expect(mem.startsWith(u8, head, " Resume") and mem.endsWith(u8, head, "6 sessions · this directory"));
+        try testing.expect(mem.startsWith(u8, head, " Resume") and mem.endsWith(u8, head, "7 sessions · this directory"));
         const current = try rowText(a, w, 2);
         try testing.expect(mem.startsWith(u8, current, "  fix the flaky") and mem.endsWith(u8, current, "current"));
         try testing.expect(mem.startsWith(u8, try rowText(a, w, 3), kit.glyph.select ++ " write the README"));
         const busy = try rowText(a, w, 5);
         try testing.expect(mem.endsWith(u8, busy, "in use"));
         try testing.expectEqual(pal.muted, w.readCell(kit.item_x, 5).?.style.fg);
+        try testing.expect(mem.endsWith(u8, try rowText(a, w, 6), "other env"));
+        try testing.expectEqual(pal.muted, w.readCell(kit.item_x, 6).?.style.fg);
         try testing.expect(mem.endsWith(u8, try rowText(a, w, 11), "esc"));
         if (width >= 80) {
             try testing.expect(mem.find(u8, current, "me000000") != null and mem.find(u8, current, "gpt-6.2-sol") != null);
@@ -632,12 +656,12 @@ test "resume picker: columns at 120, 80 and 40 columns never overlap and end on 
     // The named session's name in text, an unnamed one's first message in subtle.
     const w = try testWindow(a, 120, 12);
     try s.render(a, w, pal, "");
-    try testing.expectEqual(pal.text, w.readCell(kit.item_x, 6).?.style.fg);
-    try testing.expectEqual(pal.subtle, w.readCell(kit.item_x, 7).?.style.fg);
+    try testing.expectEqual(pal.text, w.readCell(kit.item_x, 7).?.style.fg);
+    try testing.expectEqual(pal.subtle, w.readCell(kit.item_x, 8).?.style.fg);
     // A filter shows in the footer with the count in the header.
     _ = try s.key(.{ .codepoint = 'r', .text = "readme" }, true);
     try s.render(a, w, pal, "");
-    try testing.expect(mem.endsWith(u8, try rowText(a, w, 0), "1/6 sessions · this directory"));
+    try testing.expect(mem.endsWith(u8, try rowText(a, w, 0), "1/7 sessions · this directory"));
     try testing.expect(mem.startsWith(u8, try rowText(a, w, 11), " filter readme · enter resume"));
 }
 

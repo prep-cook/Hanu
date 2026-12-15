@@ -587,7 +587,9 @@ fn openSessions(s: *App) !void {
     const root = s.engine.session.dir.openDir(s.io, "..", .{ .iterate = true }) catch return s.note(unreadable);
     defer root.close(s.io);
     const now = Io.Clock.real.now(s.io).toMilliseconds();
-    var list = Sessions.load(s.a, s.io, root, s.engine.opts.session_id, now) catch |err| switch (err) {
+    // `--resume` refuses a session launched in another stable environment.
+    const env = try rt.fingerprint(s.a, s.engine.base);
+    var list = Sessions.load(s.a, s.io, root, s.engine.opts.session_id, env, now) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return s.note(unreadable),
     };
@@ -3104,10 +3106,18 @@ test "/resume lists this directory's sessions; Enter on another ends this one an
     defer other.close(t.io);
     const held = try tmp.dir.createDirPathOpen(t.io, "sessions/held", .{});
     defer held.close(t.io);
+    const away = try tmp.dir.createDirPathOpen(t.io, "sessions/away", .{});
+    defer away.close(t.io);
+    var pane = std.process.Environ.Map.init(t.allocator);
+    defer pane.deinit();
+    try pane.put("PICKER_FIXTURE_FLAG", "other");
     var opts = edit_opts;
     opts.session_id = "other";
     var done = try rt.init(t.allocator, t.io, other, &env, "/", opts, false, .{});
     done.deinit();
+    opts.session_id = "away";
+    var elsewhere = try rt.init(t.allocator, t.io, away, &pane, "/", opts, false, .{});
+    elsewhere.deinit();
     opts.session_id = "held";
     var busy = try rt.init(t.allocator, t.io, held, &env, "/", opts, false, .{});
     defer busy.deinit();
@@ -3122,9 +3132,9 @@ test "/resume lists this directory's sessions; Enter on another ends this one an
     r.observer = s.observer();
     try s.decoder.feed(&s, "/resume\r");
     const list = &s.overlay.?.sessions.?;
-    try t.expectEqual(3, list.entries.len);
+    try t.expectEqual(4, list.entries.len);
     for (list.entries) |e| {
-        const want: Sessions.State = if (std.mem.eql(u8, e.id, "cur")) .current else if (std.mem.eql(u8, e.id, "held")) .busy else .free;
+        const want: Sessions.State = if (std.mem.eql(u8, e.id, "cur")) .current else if (std.mem.eql(u8, e.id, "held")) .busy else if (std.mem.eql(u8, e.id, "away")) .foreign else .free;
         try t.expectEqual(want, e.state);
     }
     try t.expectEqualStrings("other", list.chosen().?.id);
