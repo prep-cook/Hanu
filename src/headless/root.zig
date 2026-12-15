@@ -326,7 +326,10 @@ const Controller = struct {
         while (c.len == c.pending.len) try c.changed.wait(io, &c.turn_lock);
         // New input must not overtake rows already waiting for their own turn.
         if (c.active and !c.starting and !c.cancel_posted and c.len == 0) {
-            if (c.r.post(cmd)) |_| return else |err| if (err != error.QueueFull) return err;
+            if (c.post(cmd)) |_| return else |err| switch (err) {
+                error.QueueFull, error.SteeringFull => {},
+                else => return err,
+            }
         }
         var p = try Pending.copy(c.r.gpa, cmd);
         if (cmd == .steer and !c.active and !c.hasPendingUser() and !c.r.queue.hasSteering(io)) {
@@ -337,6 +340,11 @@ const Controller = struct {
         c.pending[(c.first + c.len) % c.pending.len] = p;
         c.len += 1;
         c.changed.broadcast(io);
+    }
+
+    fn post(c: *Controller, cmd: rt.Command) !void {
+        // Reserve the same capacity in flight and in runtime steering.
+        try c.r.post(if (cmd == .steer) .{ .enqueue = .{ .text = cmd.steer } } else cmd);
     }
 
     fn hasPendingUser(c: *const Controller) bool {
@@ -417,7 +425,7 @@ const Controller = struct {
                 while (c.len != 0 and c.pending[c.first].for_start) {
                     const follow = c.pop();
                     defer follow.free(r.gpa);
-                    try r.post(follow.command);
+                    try c.post(follow.command);
                 }
                 c.starting = false;
                 if (c.cancel_posted) try r.post(.cancel);
@@ -1374,6 +1382,32 @@ fn expectPipelinedUser(cancel: bool) !void {
         try t.expect(first_control < second_control and second_control < result_at);
         try t.expect(std.mem.indexOf(u8, text, "\"user\":\"second\"") != null or cancel);
         if (cancel) try t.expect(std.mem.indexOf(u8, text, "\"stop_reason\":\"cancelled\"") != null);
+    }
+}
+
+test "active steering beyond sixteen is never dropped" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var out: Io.Writer.Allocating = .init(a);
+    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var rig = try ControllerFixture.init(a, tmp.dir, &view);
+    defer rig.deinit();
+    var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true };
+    defer ctl.deinit();
+    for (0..17) |i| try ctl.submit(.{ .steer = try a.print("burst-{d}", .{i}) });
+    ctl.finishInput();
+    const replies: [18]TestPeer.Reply = @splat(TestPeer.complete(""));
+    var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
+    defer peer.cancel(t.io) catch {};
+    try t.expectEqual(0, try ctl.driveJson("first"));
+    var user_at: usize = 0;
+    for (0..17) |i| {
+        const expected = try a.print("\"user\":\"burst-{d}\"", .{i});
+        user_at = (std.mem.indexOfPos(u8, out.written(), user_at, expected) orelse return error.MissingSteering) + expected.len;
     }
 }
 

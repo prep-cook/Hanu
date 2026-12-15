@@ -266,8 +266,8 @@ fn commandIndex(q: *Q, mode: CommandMode) ?usize {
         const cmd = e.data.command;
         switch (mode) {
             .all => return i,
-            .steering => return if (cmd == .steer) i else null,
-            .controls => return if (cmd == .steer) null else i,
+            .steering => return if (cmd == .steer or cmd == .enqueue) i else null,
+            .controls => return if (cmd == .steer or cmd == .enqueue) null else i,
             .live => {
                 if (q.defer_navigation and switch (cmd) {
                     .rewind, .branch, .clear, .segment => true,
