@@ -64,34 +64,46 @@ fn program(a: A, io: Io, base: *const Map, name: []const u8) ![]const u8 {
     return error.NoExecutable;
 }
 
-fn git(a: A, io: Io, base: *const Map, argv: []const []const u8) ![]const u8 {
-    const result = try std.process.run(a, io, .{
-        .argv = argv,
-        .environ_map = base,
-        .stdout_limit = .limited(65536),
-        .stderr_limit = .limited(65536),
-        .timeout = .{ .deadline = .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(2) }) },
-    });
-    a.free(result.stderr);
-    if (result.term != .exited or result.term.exited != 0) return error.GitProbeFailed;
-    if (result.stdout.len > 65536 or !std.unicode.utf8ValidateSlice(result.stdout)) return error.InvalidGitOutput;
-    return result.stdout;
+fn git(a: A, io: Io, base: *const Map, argv: []const []const u8, truncated: ?*bool) ![]const u8 {
+    var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = base, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore });
+    defer child.kill(io);
+    var storage: Io.File.MultiReader.Buffer(1) = undefined;
+    var reader: Io.File.MultiReader = undefined;
+    reader.init(a, io, storage.toStreams(), &.{child.stdout.?});
+    defer reader.deinit();
+    const timeout: Io.Timeout = .{ .deadline = .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(2) }) };
+    while (reader.fill(4096, timeout)) |_| {
+        const bytes = reader.reader(0).buffered();
+        if (bytes.len <= 65536) continue;
+        const flag = truncated orelse return error.InvalidGitOutput;
+        const end = std.mem.findScalarLast(u8, bytes[0..65536], 0) orelse return error.InvalidGitOutput;
+        flag.* = true;
+        if (!std.unicode.utf8ValidateSlice(bytes[0..end])) return error.InvalidGitOutput;
+        return a.dupe(u8, bytes[0..end]);
+    } else |err| if (err != error.EndOfStream) return err;
+    try reader.checkAnyError();
+    if (!(try child.wait(io)).success()) return error.GitProbeFailed;
+    const bytes = try reader.toOwnedSlice(0);
+    if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidGitOutput;
+    return bytes;
 }
 
 pub const GitState = struct {
-    head: ?[]const u8,
+    head: ?[]const u8 = null,
+    truncated: bool = false,
     dirty: std.StringArrayHashMapUnmanaged(m.ChangedFiles.Path) = .empty,
 };
 
 pub fn gitState(a: A, io: Io, base: *const Map, cwd: []const u8, start: ?GitState) anyerror!GitState {
     const exe = try program(a, io, base, "git");
     const prefix = [_][]const u8{ exe, "--no-optional-locks", "-C", cwd, "-c", "core.fsmonitor=false" };
-    const status = try git(a, io, base, &(prefix ++ .{ "status", "--porcelain=v1", "-z", "--untracked-files=all" }));
-    const rev = git(a, io, base, &(prefix ++ .{ "rev-parse", "--verify", "-q", "HEAD" })) catch |err| switch (err) {
+    var state: GitState = .{};
+    const status = try git(a, io, base, &(prefix ++ .{ "status", "--porcelain=v1", "-z", "--untracked-files=all" }), &state.truncated);
+    const rev = git(a, io, base, &(prefix ++ .{ "rev-parse", "--verify", "-q", "HEAD" }), null) catch |err| switch (err) {
         error.GitProbeFailed => "", // unborn branch
         else => return err,
     };
-    var state: GitState = .{ .head = if (rev.len == 0) null else std.mem.trimEnd(u8, rev, "\n") };
+    if (rev.len != 0) state.head = std.mem.trimEnd(u8, rev, "\n");
     var rows = std.mem.tokenizeScalar(u8, status, 0);
     while (rows.next()) |row| {
         if (row.len < 4 or row[2] != ' ') return error.InvalidGitOutput;
@@ -103,9 +115,9 @@ pub fn gitState(a: A, io: Io, base: *const Map, cwd: []const u8, start: ?GitStat
     if (start) |s| if (state.head) |end| {
         if (s.head == null or !std.mem.eql(u8, s.head.?, end)) {
             const paths = if (s.head) |old|
-                try git(a, io, base, &(prefix ++ .{ "diff", "--name-only", "-z", try a.print("{s}..{s}", .{ old, end }), "--" }))
+                try git(a, io, base, &(prefix ++ .{ "diff", "--name-only", "-z", try a.print("{s}..{s}", .{ old, end }), "--" }), &state.truncated)
             else
-                try git(a, io, base, &(prefix ++ .{ "ls-tree", "-r", "--name-only", "-z", end }));
+                try git(a, io, base, &(prefix ++ .{ "ls-tree", "-r", "--name-only", "-z", end }), &state.truncated);
             var names = std.mem.tokenizeScalar(u8, paths, 0);
             while (names.next()) |path| {
                 if (!state.dirty.contains(path)) try state.dirty.put(a, path, .{ .path = path, .status = "committed", .preexisting = s.dirty.contains(path) });

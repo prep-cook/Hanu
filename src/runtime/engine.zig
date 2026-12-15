@@ -1581,7 +1581,7 @@ pub const HandoffRun = struct {
         const start = if (info.git_start) |*f| try f.await(r.io) else return error.ConcurrencyUnavailable;
         const end = try exec.gitState(a, r.io, r.base, info.cwd, start);
         const paths = end.dirty.values();
-        return .{ .git_head_start = start.head, .git_head_end = end.head, .paths = paths[0..@min(200, paths.len)], .truncated = paths.len > 200 };
+        return .{ .git_head_start = start.head, .git_head_end = end.head, .paths = paths[0..@min(200, paths.len)], .truncated = start.truncated or end.truncated or paths.len > 200 };
     }
 };
 
