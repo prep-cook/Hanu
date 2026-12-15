@@ -78,6 +78,7 @@ pub const taskRequest = m.task.request;
 pub const Identity = Store.Identity;
 pub const inspectIdentity = Store.inspectIdentity;
 pub const fingerprint = exec.snapshot.fingerprint;
+pub const baseEnvironment = exec.snapshot.baseEnvironment;
 
 pub const Options = struct {
     interactive: bool = false,
@@ -85,6 +86,7 @@ pub const Options = struct {
     identity: Identity = .{},
     legacy_hash: ?m.BlobHash = null,
     private_env: []const []const u8 = &.{},
+    worker_env: []const m.EnvEntry = &.{},
     advisor_text: []const u8 = "",
     replace_advisor: bool = false,
     link: tr.Options,
@@ -770,6 +772,7 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
                 .scratch = r.session.dir,
                 .host_env = env[0..count],
                 .private_env = r.opts.private_env,
+                .worker_env = r.opts.worker_env,
                 .spill = &w.interface,
                 .spill_path = dest,
                 .call_id = call.call_id,
@@ -1369,6 +1372,7 @@ fn activate(r: *Runtime, p: *bg.Plan, head: m.NodeId) void {
         .queue = &r.queue,
         .base = r.base,
         .private_env = r.opts.private_env,
+        .worker_env = r.opts.worker_env,
         .wake = .{ .ptr = r.observer.ptr, .notifyIdle = r.observer.notifyIdle },
     });
     p.reserved = 0;
@@ -2445,6 +2449,7 @@ test "four workers join through a saturated mailbox and invalidate the prefix be
         .identity = .{ .role = .advisor },
         .interactive = true,
         .private_env = &.{"PRIVATE"},
+        .worker_env = &.{ .{ .key = "HANU_API_KEY_ENV", .value = "HANU_WORKER_KEY" }, .{ .key = "HANU_WORKER_KEY", .value = "distinct" } },
     }, false, .{
         .ptr = &trace,
         .receive = Trace.fail,
@@ -2455,7 +2460,7 @@ test "four workers join through a saturated mailbox and invalidate the prefix be
     for (0..254) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .cancel } });
     for (0..2) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .ended = .model } });
     try testWatches(&r, &.{
-        "printf '%s' \"$HANU_TASK_STATE$HANU_CONTEXT_FILE$HANU_TODO_FILE$HANU_TASK_STAGING$PRIVATE$KEPT\"; cd /tmp; export KEPT=changed",
+        "[[ $HANU_API_KEY_ENV == HANU_WORKER_KEY && $HANU_WORKER_KEY == distinct && -z ${PRIVATE+x} ]] || exit 1; printf '%s' \"$HANU_TASK_STATE$HANU_CONTEXT_FILE$HANU_TODO_FILE$HANU_TASK_STAGING$KEPT\"; cd /tmp; export KEPT=changed",
         "dd if=/dev/zero bs=1048576 count=65 2>/dev/null",
         "exit 7",
         "kill -TERM $$",

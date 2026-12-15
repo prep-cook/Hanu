@@ -108,18 +108,22 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
     if (try checkCredential(key, interactive, json, prompt, control, if (json) out else err_writer)) |code| return code;
     const idx = if (identity.role == .advisor) try config.skills.advisor(arena, init.io, cfg.home) else try config.skills.scan(arena, init.io, .cwd(), cfg.settings.skills_dirs, cfg.home);
     const lines = try idx.forPrompt(arena);
-    var base = try init.environ_map.clone(arena);
-    _ = base.swapRemove(cfg.settings.api_key_env);
-    const legacy = if (identity.env_hash_version == 1) try runtime.fingerprint(init.gpa, &base) else null;
-    const private = [_][]const u8{ cfg.settings.api_key_env, config.default_aa_env, cfg.settings.aa_api_key_env, "HANU_MAX_TURNS", "HANU_MAX_COST", "HANU_TIMEOUT", "HANU_HARD_LIMITS" };
-    for (private) |name| _ = base.swapRemove(name);
-    _ = base.swapRemove("HANU_CONTEXT_FILE");
-    _ = base.swapRemove("HANU_TODO_FILE");
-    _ = base.swapRemove("HANU_NOTE_FILE");
-    var it = init.environ_map.iterator();
-    while (it.next()) |item| if (std.mem.startsWith(u8, item.key_ptr.*, "HANU_TASK_")) {
-        _ = base.swapRemove(item.key_ptr.*);
+    const source = cfg.settings.worker_api_key_env;
+    const worker = workerKey(init.environ_map, cfg.settings.api_key_env, source) catch |err| switch (err) {
+        error.SameWorkerKey => {
+            const msg = "worker key equals the parent key";
+            std.log.err("InvalidConfig: " ++ msg, .{});
+            if (json) try headless.writeStartMessage(out, error.InvalidConfig, msg);
+            return 1;
+        },
+        else => return err,
     };
+    const names = cfg.settings.credentialNames() ++ [_][]const u8{source orelse ""};
+    const private: []const []const u8 = if (source == null) names[0..3] else &names;
+    // Version 1 counted AA variables in the digest, never in Bash.
+    var base = try runtime.baseEnvironment(arena, init.environ_map, private[2..]);
+    const legacy = if (identity.env_hash_version == 1) try runtime.fingerprint(init.gpa, &base) else null;
+    for (private[0..2]) |name| _ = base.swapRemove(name);
     if (entry.api == null or entry.api == .unknown) std.log.warn("API unconfirmed; assuming Responses", .{});
     const root = if (session == null) try std.Io.Dir.cwd().createDirPathOpen(init.io, cfg.session_root orelse return error.MissingDataHome, .{ .permissions = .fromMode(0o700) }) else null;
     defer if (root) |d| d.close(init.io);
@@ -165,7 +169,11 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
         .skills = lines,
         .identity = identity,
         .legacy_hash = legacy,
-        .private_env = &private,
+        .private_env = private,
+        .worker_env = if (worker) |value| &.{
+            .{ .key = "HANU_API_KEY_ENV", .value = "HANU_WORKER_KEY" },
+            .{ .key = "HANU_WORKER_KEY", .value = value },
+        } else &.{},
         .advisor_text = advisor.text,
         .replace_advisor = advisor.replace,
     };

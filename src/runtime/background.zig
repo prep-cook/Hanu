@@ -109,6 +109,7 @@ pub const Worker = struct {
     queue: *Mail,
     base: *const std.process.Environ.Map,
     private_env: []const Text,
+    worker_env: []const m.EnvEntry,
     wake: Wake,
 };
 
@@ -207,6 +208,7 @@ pub const Slot = struct {
         const tool = exec.run(s.mem.allocator(), s.io, w.base, s.shell, s.spec, .{
             .scratch = s.scratch,
             .private_env = w.private_env,
+            .worker_env = w.worker_env,
             .background = &bg,
             .spill = if (file == null) &discard else &writer.interface,
             .spill_path = s.path,
