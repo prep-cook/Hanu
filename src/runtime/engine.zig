@@ -1116,7 +1116,6 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                         },
                         .retry => |ms| {
                             batch.planned = &.{};
-                            try r.beforeSend();
                             if (failure.why.partial) try r.report(.rollback);
                             ticket = r.fence.issue();
                             try r.retryStatus(budget.used + 1, r.link.opts.policy.max_attempts, ms, failure.why);
