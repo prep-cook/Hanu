@@ -259,7 +259,7 @@ pub fn render(p: *Progress, a: A, win: v.Window, ui: *View) !void {
 pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64) !void {
     const pal = ui.palette();
     p.selected = @min(p.selected, all.list.len -| 1);
-    if (p.follow) return p.renderFollow(a, win, ui, all.list[p.selected], now);
+    if (p.follow) return renderFollow(a, win, ui, all.list[p.selected], now);
     if (win.height > 1) kit.header(pal, win, 0, "Progress", &.{try cost(a, ui)});
     if (win.height >= 4) kit.rule(pal, win, 1, pal.border, &.{});
     const footer = if (win.height >= 3) win.height - 1 else win.height;
@@ -306,8 +306,7 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
 
 /// Read only and live: main's recent cells, or a task's command and the end
 /// of its output.
-fn renderFollow(p: *Progress, a: A, win: v.Window, ui: *View, line: Line, now: i64) !void {
-    _ = p;
+fn renderFollow(a: A, win: v.Window, ui: *View, line: Line, now: i64) !void {
     const pal = ui.palette();
     var facts: std.ArrayList(u8) = .empty;
     if (line.todo) |todo| try facts.print(a, "{d}/{d}", .{ todo.done(), todo.items.items.len });
@@ -317,16 +316,13 @@ fn renderFollow(p: *Progress, a: A, win: v.Window, ui: *View, line: Line, now: i
     const footer = if (win.height >= 3) win.height - 1 else win.height;
     const top: u16 = @min(2, footer);
     const body = win.child(.{ .y_off = top, .height = footer - top });
-    if (line.task) |id| {
-        ui.refreshTails(a, now);
-        try taskTail(pal, a, body, ui, line, id);
-    } else try ui.followTail(a, body);
+    if (line.task) |id| try taskTail(pal, a, body, ui, line, id, now) else try ui.followTail(a, body);
     if (footer != win.height) _ = kit.dim(pal, win, footer, 1, "read-only" ++ kit.glyph.sep ++ "live");
 }
 
 /// A background task as one Bash cell: its command, then its last output
 /// lines, or its state word while it has none.
-fn taskTail(pal: *const theme.Palette, a: A, w: v.Window, ui: *View, line: Line, id: m.task.Id) !void {
+fn taskTail(pal: *const theme.Palette, a: A, w: v.Window, ui: *View, line: Line, id: m.task.Id, now: i64) !void {
     if (w.height == 0) return;
     const mk = kit.mark(pal, switch (line.state) {
         .running => .running,
@@ -337,33 +333,16 @@ fn taskTail(pal: *const theme.Palette, a: A, w: v.Window, ui: *View, line: Line,
     const end = pal.write(w, 0, 2, "Bash(", .{ .fg = pal.text, .bold = true });
     const close = pal.write(theme.strip(w, 0, w.width -| 1), 0, end, line.title, .{ .fg = pal.tool_cmd });
     _ = pal.write(w, 0, close, ")", .{ .fg = pal.text, .bold = true });
-    var tail: std.ArrayList([]const u8) = .empty;
-    if (ui.session_dir) |dir| {
-        var path: [128]u8 = undefined;
-        const name = try m.task.archivePath(&path, try id.text(a));
-        if (dir.openFile(ui.io, name, .{})) |file| {
-            defer file.close(ui.io);
-            const buf = try a.alloc(u8, 16 * 1024);
-            const size = file.length(ui.io) catch 0;
-            const n = file.readPositionalAll(ui.io, buf, size -| buf.len) catch 0;
-            // A carriage return redraws its line: keep what follows the last one.
-            var it = mem.splitScalar(u8, mem.trimEnd(u8, buf[0..n], "\r\n"), '\n');
-            while (it.next()) |raw| {
-                const cut = if (mem.findScalarLast(u8, raw, '\r')) |i| raw[i + 1 ..] else raw;
-                try tail.append(a, try Doc.single(a, cut));
-            }
-        } else |_| {}
-    }
-    const room: usize = w.height -| 1;
-    const shown = tail.items[tail.items.len -| room..];
-    if (shown.len == 0 and room != 0) {
+    // Decode only the rows that fit.
+    const shown = View.lastRows(try a.alloc([]const u8, w.height - 1), try ui.followTask(a, id, now));
+    if (shown.len == 0 and w.height > 1) {
         _ = kit.dim(pal, w, 1, 2, kit.glyph.elbow);
         _ = pal.write(w, 1, 5, line.word, .{ .fg = if (line.state == .running) pal.focus else pal.subtle });
         return;
     }
-    for (shown, 1..) |text, y| {
+    for (shown, 1..) |raw, y| {
         if (y == 1) _ = kit.dim(pal, w, 1, 2, kit.glyph.elbow);
-        _ = pal.write(w, @intCast(y), 5, text, .{ .fg = pal.text });
+        _ = pal.write(w, @intCast(y), 5, try Doc.single(a, raw), .{ .fg = pal.text });
     }
 }
 
@@ -551,6 +530,34 @@ test "progress tree: child lines sit collapsed under their parent, indented, unn
     try t.expect(mem.startsWith(u8, rows[6], "  3  " ++ kit.glyph.call ++ "  bg-3"));
     // Titles of parents and children share one column.
     try t.expectEqual(column(rows[3], "port"), column(rows[4], "fixture"));
+}
+
+test "progress follow paints a task archive's last rows, a carriage return redrawing its line" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ui = try testView(a);
+    ui.session_dir = tmp.dir;
+    var path: [128]u8 = undefined;
+    const name = try m.task.archivePath(&path, "bg-4-1-2");
+    try tmp.dir.createDirPath(t.io, std.fs.path.dirname(name).?);
+    var log: std.ArrayList(u8) = .empty;
+    for (1..40) |i| try log.print(a, "line {d}\n", .{i});
+    try log.appendSlice(a, "Compiling 1/9\rCompiling 9/9\n\n");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = log.items });
+    const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
+    var p: Progress = .{};
+    _ = p.key(.{ .codepoint = '2' }, 5, &ids);
+    _ = p.key(.{ .codepoint = 'o' }, 5, &ids);
+    const w = try testWindow(a, 60, 8);
+    try p.paint(a, w, &ui, try lines(a, &ui, 110_000), 110_000);
+    const rows = try screenRows(a, w);
+    try t.expect(mem.find(u8, rows[2], "Bash(zig build)") != null);
+    try t.expectEqualStrings(kit.glyph.elbow ++ "  line 37", mem.trim(u8, rows[3], " "));
+    for ([_][]const u8{ "line 38", "line 39", "Compiling 9/9" }, rows[4..7]) |want, got| try t.expectEqualStrings(want, mem.trim(u8, got, " "));
 }
 
 test "progress follow: o follows the selected line, [ ] move between lines, esc goes back" {

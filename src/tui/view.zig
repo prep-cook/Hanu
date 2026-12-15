@@ -36,6 +36,8 @@ const Anchor = struct { block: usize, byte: ?usize, subrow: usize = 0, on_comman
 /// The last output line of a running background task, read from its archive
 /// at most once a second.
 const Tail = struct { id: ?m.task.Id = null, line: [160]u8 = @splat(0), at: i64 = 0 };
+/// The end of the archive the Progress follow view shows.
+const Followed = struct { id: ?m.task.Id = null, raw: std.ArrayList(u8) = .empty, at: i64 = 0 };
 
 /// A background task's command, kept after its slot settles.
 pub const Title = struct { id: m.task.Id, command: [160]u8 };
@@ -118,6 +120,7 @@ todo: Todo = .{},
 /// The session directory, for background archive tails; null in tests.
 session_dir: ?Io.Dir = null,
 tails: [4]Tail = @splat(.{}),
+followed: Followed = .{},
 titles: std.ArrayList(Title) = .empty,
 
 pub fn links(s: *View) Doc.Links {
@@ -161,7 +164,7 @@ pub fn taskTail(s: *const View, id: m.task.Id) []const u8 {
 
 /// Read the last line of each running task's archive, at most once a second.
 pub fn refreshTails(s: *View, a: A, tick: i64) void {
-    const dir = s.session_dir orelse return;
+    if (s.session_dir == null) return;
     for (s.tasks, &s.tails) |entry, *t| {
         const task = entry orelse {
             t.* = .{};
@@ -170,26 +173,60 @@ pub fn refreshTails(s: *View, a: A, tick: i64) void {
         if (t.id != null and std.meta.eql(t.id.?, task.id) and tick - t.at < 1000) continue;
         t.* = .{ .id = task.id, .at = tick };
         if (task.state != .running and task.state != .cancel_requested) continue;
-        var path: [128]u8 = undefined;
-        const name = m.task.archivePath(&path, task.id.text(a) catch continue) catch continue;
-        const file = dir.openFile(s.io, name, .{}) catch continue;
-        defer file.close(s.io);
         var buf: [4096]u8 = undefined;
-        const size = file.length(s.io) catch continue;
-        const from = size -| buf.len;
-        const n = file.readPositionalAll(s.io, &buf, from) catch continue;
-        lastLine(a, &t.line, buf[0..n]) catch continue;
+        lastLine(a, &t.line, s.readArchive(a, task.id, &buf)) catch continue;
     }
+}
+
+/// The end of a task's archive for the Progress follow view, read again at
+/// most once a second like the dock's last lines.
+pub fn followTask(s: *View, a: A, id: m.task.Id, tick: i64) ![]const u8 {
+    const f = &s.followed;
+    if (f.id != null and std.meta.eql(f.id.?, id) and tick - f.at < 1000) return f.raw.items;
+    f.* = .{ .id = id, .raw = f.raw, .at = tick };
+    try f.raw.ensureTotalCapacity(s.a, 16 * 1024);
+    f.raw.items.len = s.readArchive(a, id, f.raw.allocatedSlice()[0 .. 16 * 1024]).len;
+    return f.raw.items;
+}
+
+/// The last `buf.len` bytes of a task's archive; empty when it is missing,
+/// a symlink, not a regular file or unreadable. Drawing holds the view's
+/// mutex, so a FIFO must never block the open.
+fn readArchive(s: *const View, a: A, id: m.task.Id, buf: []u8) []const u8 {
+    const dir = s.session_dir orelse return "";
+    var path: [128]u8 = undefined;
+    const name = m.task.archivePath(&path, id.text(a) catch return "") catch return "";
+    const fd = std.posix.openat(dir.handle, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch return "";
+    const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    defer file.close(s.io);
+    const stat = file.stat(s.io) catch return "";
+    if (stat.kind != .file) return "";
+    return buf[0 .. file.readPositionalAll(s.io, buf, stat.size -| buf.len) catch return ""];
+}
+
+/// The last lines of raw output, oldest first, at most `out.len`, after
+/// trailing blank lines. A carriage return redraws its line: each keeps what
+/// follows its last one.
+pub fn lastRows(out: [][]const u8, raw: []const u8) [][]const u8 {
+    var rest = mem.trimEnd(u8, raw, " \t\r\n");
+    var n: usize = 0;
+    while (n < out.len and rest.len != 0) : (n += 1) {
+        const start = if (mem.findScalarLast(u8, rest, '\n')) |i| i + 1 else 0;
+        const line = rest[start..];
+        out[out.len - 1 - n] = if (mem.findScalarLast(u8, line, '\r')) |i| line[i + 1 ..] else line;
+        rest = rest[0..start -| 1];
+    }
+    return out[out.len - n ..];
 }
 
 /// The last non-blank line of raw output, without SGR or controls, cut on a
 /// UTF-8 boundary to fit `dest`.
 pub fn lastLine(a: A, dest: []u8, raw: []const u8) !void {
     @memset(dest, 0);
-    // A carriage return redraws its line: keep what follows the last one.
-    var piece = mem.trimEnd(u8, raw, " \t\r\n");
-    if (mem.findScalarLast(u8, piece, '\n')) |i| piece = piece[i + 1 ..];
-    if (mem.findScalarLast(u8, piece, '\r')) |i| piece = piece[i + 1 ..];
+    var one: [1][]const u8 = undefined;
+    const rows = lastRows(&one, raw);
+    if (rows.len == 0) return;
+    const piece = rows[0];
     var d: Doc = .{};
     try d.replace(a, piece);
     const text = mem.trim(u8, mem.sliceTo(d.text.items, '\n'), " \t");
@@ -207,6 +244,7 @@ pub fn deinit(s: *View) void {
     s.calls.deinit(s.a);
     s.todo.deinit(s.a);
     s.titles.deinit(s.a);
+    s.followed.raw.deinit(s.a);
     inline for (.{ "state_record", "branch", "cwd", "pending", "hint", "problem", "done_msg", "retry_reason" }) |f| @field(s, f).deinit(s.a);
 }
 
@@ -3114,6 +3152,25 @@ test "task rows share one column layout at 80 columns with long commands and out
     try t.expect(mem.endsWith(u8, one, "/bg to manage"));
     try t.expectEqual(mem.find(u8, one, "running").?, mem.find(u8, two, "running").?);
     try t.expectEqual(mem.find(u8, one, "Compiling app"), mem.find(u8, two, "Compiling app"));
+}
+
+test "a task archive replaced by a FIFO without a writer never blocks the tail read" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
+    ui.session_dir = tmp.dir;
+    var path: [128]u8 = undefined;
+    const name = try m.task.archivePath(&path, try ui.tasks[0].?.id.text(a));
+    try tmp.dir.createDirPath(t.io, std.fs.path.dirname(name).?);
+    var fifo = try std.process.spawn(t.io, .{ .argv = &.{ "mkfifo", name }, .cwd = .{ .dir = tmp.dir } });
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try fifo.wait(t.io));
+    ui.refreshTails(a, 5000);
+    try t.expectEqualStrings("", ui.taskTail(ui.tasks[0].?.id));
+    try t.expectEqualStrings("", try ui.followTask(a, ui.tasks[0].?.id, 5000));
 }
 
 test "task dock deduplicates visible counts and restores the status fallback without hiding steering or unknown effects" {
