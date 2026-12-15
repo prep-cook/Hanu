@@ -7,7 +7,6 @@ import subprocess
 import sys
 import termios
 import threading
-import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, exe, locate, outputs, project, setup, tool, users
@@ -38,30 +37,16 @@ tmp.replace(p)
 
 
 def frame(t, title='Hanu', width=110):
-    # Never match a prior diff: resizing forces vaxis to redraw every cell.
-    at = len(t.raw)
+    # Never match a prior diff: resizing forces vaxis to redraw every cell, and
+    # the screen is read only after that repaint. raw holds the bytes since the resize.
     width += termios.tcgetwinsize(t.fd)[1] == width
-    termios.tcsetwinsize(t.fd, (48, width))
-    start, end = b'\x1b[?2026h', b'\x1b[?2026l'
-    # Pending tool/animation diffs may precede SIGWINCH. Bound the whole wait,
-    # not the number of frames, and accept only a complete paint at the new width.
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        t.until(at, [start], deadline - time.monotonic())
-        pos = t.raw.index(start, at) + len(start)
-        t.until(pos, [end], deadline - time.monotonic())
-        at = t.raw.index(end, pos)
-        raw = bytes(t.raw[pos:at]).decode()
-        rows = re.split(r'\x1b\[\d+;1H', raw)
-        if len(rows) < 49:
-            continue
-        text = [re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', row).rstrip() for row in rows]
+    rule = '─' * width
+    def full(text):
         if title == 'Hanu':
-            if text[48].startswith('◆ Hanu') and text[45] == text[47] == '─' * width:
-                return raw, '\n'.join(text[1:]), text[48]
-        elif title in text[1] and text[2] == '─' * width:
-            return raw, '\n'.join(text[1:]), text[48]
-    raise AssertionError(('missing full repaint', title, width))
+            return text[47].startswith('◆ Hanu') and text[44] == text[46] == rule
+        return title in text[0] and text[1] == rule
+    raw, text = t.repaint(48, width, full)
+    return raw, '\n'.join(text), text[47]
 
 
 def context(t):

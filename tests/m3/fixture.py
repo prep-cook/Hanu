@@ -1,6 +1,6 @@
 """Black-box helpers. Refuse to start without a disposable Linux sandbox."""
-import base64, errno, fcntl, hashlib, http.server, json, os, pathlib, pty, select, signal
-import socket, struct, subprocess, termios, threading, time, traceback, zlib
+import base64, collections, errno, fcntl, hashlib, http.server, json, os, pathlib, pty, select, signal
+import socket, struct, subprocess, termios, threading, time, traceback, unicodedata, zlib
 
 P = pathlib.Path
 project, records = P('/tmp/project'), P('/tmp/records')
@@ -149,9 +149,261 @@ def locate(sid=None):
     matches=list(P('/tmp/data/hanu/sessions').glob('*/'+(sid or '*')+'/meta.json'));assert len(matches)==1,matches;return matches[0].parent
 
 
+def _width(ch):
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ('Mn', 'Me', 'Cf'):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+
+
+class Screen:
+    """A small VT model (no reflow, no scroll regions) fed with raw PTY bytes.
+
+    history() is the commit-once oracle: count committed rows there, never repeated bytes in the raw stream.
+    """
+    def __init__(self, rows, cols):
+        self.rows, self.cols = rows, cols
+        self.grid = self._blank(rows)
+        self.y = self.x = 0
+        self.wrap = False  # DECAWM: the last column was written; the next glyph wraps first
+        self.saved = (0, 0)
+        self.primary = None  # (grid, y, x, wrap, saved) while the alternate grid is active
+        self.scrollback, self.replies = [], []
+        self.ops = collections.Counter()
+        self.syncs, self.syncing = 0, False
+        self.erased = 0  # syncs completed before the latest ED (ops['ED'] counts every ED)
+        self.tail = b''
+
+    def _blank(self, n):
+        return [[' '] * self.cols for _ in range(n)]
+
+    def lines(self):
+        return [''.join(row).rstrip() for row in self.grid]
+
+    def history(self):
+        return self.scrollback + self.lines()
+
+    def feed(self, data):
+        buf, i = self.tail + data, 0
+        while i < len(buf):
+            c = buf[i]
+            if c == 0x1b:
+                j = self._escape(buf, i)
+                if j is None:
+                    break
+                i = j
+            elif c < 0x20 or c == 0x7f:
+                self._control(c)
+                i += 1
+            else:
+                size = 1 if c < 0xc0 else 2 if c < 0xe0 else 3 if c < 0xf0 else 4
+                if i + size > len(buf):
+                    break
+                for ch in buf[i:i + size].decode('utf-8', 'replace'):
+                    self._put(ch)
+                i += size
+        self.tail = buf[i:]
+
+    def _escape(self, buf, i):
+        if i + 1 >= len(buf):
+            return None
+        k = buf[i + 1]
+        if k == 0x5b:  # CSI
+            j = i + 2
+            while j < len(buf) and not 0x40 <= buf[j] <= 0x7e:
+                j += 1
+            if j >= len(buf):
+                return None
+            self._csi(buf[i + 2:j].decode('latin-1'), chr(buf[j]))
+            return j + 1
+        if k in b']_P^X':  # OSC, APC, DCS, PM, SOS: skip to BEL or ST
+            for j in range(i + 2, len(buf)):
+                if buf[j] == 7:
+                    return j + 1
+                if buf[j] == 0x1b:
+                    if j + 1 >= len(buf):
+                        return None
+                    return j + 2 if buf[j + 1] == 0x5c else j
+            return None
+        if k in b'()*+#%':
+            return i + 3 if i + 2 < len(buf) else None
+        if k == 0x37:
+            self.saved = (self.y, self.x)
+        elif k == 0x38:
+            self.y, self.x = self.saved
+            self.wrap = False
+        elif k == 0x4d:
+            self._reverse_index()
+        elif k == 0x44:
+            self._index()
+        elif k == 0x45:
+            self.x = 0
+            self._index()
+        else:
+            self.ops['ESC ' + chr(k)] += 1
+        return i + 2
+
+    def _control(self, c):
+        if c == 0x0d:
+            self.x, self.wrap = 0, False
+        elif c in (0x0a, 0x0b, 0x0c):
+            self._index()
+        elif c == 0x08:
+            self.x, self.wrap = max(0, self.x - 1), False
+        elif c == 0x09:
+            self.x, self.wrap = min(self.cols - 1, (self.x // 8 + 1) * 8), False
+
+    def _index(self):
+        self.wrap = False
+        if self.y < self.rows - 1:
+            self.y += 1
+            return
+        top = self.grid.pop(0)
+        if self.primary is None:
+            self.scrollback.append(''.join(top).rstrip())
+        self.grid.append([' '] * self.cols)
+
+    def _reverse_index(self):
+        self.ops['RI'] += 1
+        self.wrap = False
+        if self.y > 0:
+            self.y -= 1
+        else:
+            self.grid.pop()
+            self.grid.insert(0, [' '] * self.cols)
+
+    def _clear(self, y, a, b):
+        row = self.grid[y]
+        if 0 < a < self.cols and row[a] == '':
+            row[a - 1] = ' '
+        if b < self.cols and row[b] == '':
+            row[b] = ' '
+        row[a:b] = [' '] * (b - a)
+
+    def _put(self, ch):
+        w = _width(ch)
+        row = self.grid[self.y]
+        if w == 0:
+            x = self.x if self.wrap else self.x - 1
+            if x > 0 and row[x] == '':
+                x -= 1
+            if x >= 0:
+                row[x] += ch
+            return
+        if self.wrap or (w == 2 and self.x == self.cols - 1):
+            self.x = 0
+            self._index()
+            row = self.grid[self.y]
+        self._clear(self.y, self.x, min(self.cols, self.x + w))
+        row[self.x] = ch
+        if w == 2:
+            row[self.x + 1] = ''
+        self.x += w
+        if self.x >= self.cols:
+            self.x, self.wrap = self.cols - 1, True
+
+    def _csi(self, body, final):
+        prefix = body[:1] if body[:1] in ('<', '=', '>', '?') else ''
+        params = body[len(prefix):]
+        if params.rstrip(' !"#$%&\'()*+,-./') != params:
+            return  # intermediates: DECRQM, DECSCUSR and friends
+        args = [int(p) if p.isdigit() else 0 for p in params.split(';')] if params else []
+        def arg(n, default=1):
+            return args[n] if len(args) > n and args[n] else default
+        if prefix == '?' and final in 'hl':
+            for mode in args:
+                self._mode(mode, final == 'h')
+            return
+        if prefix:
+            return  # kitty keyboard, XTVERSION, DECXCPR and other queries
+        if final not in 'mn':
+            self.wrap = False  # SGR and reports keep a pending wrap
+        if final == 'A':
+            self.ops['CUU'] += 1
+            self.y = max(0, self.y - arg(0))
+        elif final == 'B':
+            self.y = min(self.rows - 1, self.y + arg(0))
+        elif final == 'C':
+            self.x = min(self.cols - 1, self.x + arg(0))
+        elif final == 'D':
+            self.x = max(0, self.x - arg(0))
+        elif final in 'Hf':
+            self.y, self.x = min(self.rows, arg(0)) - 1, min(self.cols, arg(1)) - 1
+        elif final == 'G':
+            self.x = min(self.cols, arg(0)) - 1
+        elif final == 'd':
+            self.y = min(self.rows, arg(0)) - 1
+        elif final == 'J':
+            n = arg(0, 0)
+            self.ops[f'ED{n}'] += 1
+            self.ops['ED'] += 1
+            self.erased = self.syncs
+            if n == 3:
+                self.scrollback = []
+                return
+            first, last = (self.y + 1, self.rows) if n == 0 else (0, self.y) if n == 1 else (0, self.rows)
+            for y in range(first, last):
+                self._clear(y, 0, self.cols)
+            if n == 0:
+                self._clear(self.y, self.x, self.cols)
+            elif n == 1:
+                self._clear(self.y, 0, self.x + 1)
+        elif final == 'K':
+            n = arg(0, 0)
+            self._clear(self.y, *((self.x, self.cols), (0, self.x + 1), (0, self.cols))[min(n, 2)])
+        elif final == 'X':
+            self._clear(self.y, self.x, min(self.cols, self.x + arg(0)))
+        elif final == 'n':
+            if arg(0, 0) == 6:
+                self.replies.append(f'\x1b[{self.y + 1};{self.x + 1}R'.encode())
+        elif final == 's':
+            self.saved = (self.y, self.x)
+        elif final == 'u':
+            self.y, self.x = self.saved
+        elif final != 'm':
+            self.ops['CSI ' + final] += 1  # unmodelled, e.g. DECSTBM 'r'
+
+    def _mode(self, mode, on):
+        if mode == 2026:
+            self.syncs += self.syncing and not on
+            self.syncing = on
+        elif mode == 1049 and on and self.primary is None:
+            self.primary = (self.grid, self.y, self.x, self.wrap, self.saved)
+            self.grid = self._blank(self.rows)
+        elif mode == 1049 and not on and self.primary is not None:
+            self.grid, self.y, self.x, self.wrap, self.saved = self.primary
+            self.primary = None
+
+    def resize(self, rows, cols):
+        def fit(grid, y, keep):
+            if y >= rows:
+                if keep:
+                    self.scrollback += [''.join(row).rstrip() for row in grid[:y - rows + 1]]
+                del grid[:y - rows + 1]
+                y = rows - 1
+            del grid[rows:]
+            grid += [[' '] * cols for _ in range(rows - len(grid))]
+            for row in grid:
+                if len(row) > cols:
+                    cut = row[cols] == ''
+                    del row[cols:]
+                    if cut:
+                        row[-1] = ' '
+                row += [' '] * (cols - len(row))
+            return y
+        clamp = lambda yx: (min(yx[0], rows - 1), min(yx[1], cols - 1))
+        self.y = fit(self.grid, self.y, self.primary is None)
+        if self.primary is not None:
+            grid, y, x, wrap, saved = self.primary
+            self.primary = (grid, *clamp((fit(grid, y, True), x)), False, clamp(saved))
+        self.rows, self.cols = rows, cols
+        self.y, self.x = clamp((self.y, self.x))
+        self.saved, self.wrap = clamp(self.saved), False
+
+
 class Terminal:
     def __init__(self, name, args=()):
         self.raw = bytearray()
+        self.screen = Screen(32, 110)
         self.exited = self.closed = False
         self.log = (records / (name + '.pty')).open('wb')
         try:
@@ -191,6 +443,35 @@ class Terminal:
         self.raw.extend(block)
         self.log.write(block)
         self.log.flush()
+        # Follow resizes made by any caller, including direct TIOCSWINSZ.
+        rows, cols = struct.unpack('HHHH', fcntl.ioctl(self.fd, termios.TIOCGWINSZ, b'\0' * 8))[:2]
+        if (rows, cols) != (self.screen.rows, self.screen.cols):
+            self.screen.resize(rows, cols)
+        self.screen.feed(block)
+        while self.screen.replies:
+            os.write(self.fd, self.screen.replies.pop(0))
+
+    def resize(self, rows, cols):
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
+        self.screen.resize(rows, cols)
+
+    def repaint(self, rows, cols, accept, seconds=10):
+        """Resize, then return (raw text since the resize, screen lines) once accept(lines) holds.
+
+        vaxis answers a resize with an erase and a full repaint. Read the screen only at a frame
+        boundary after that erase, so a diff queued before SIGWINCH cannot pass as the repaint.
+        """
+        at, erases = len(self.raw), self.screen.ops['ED']
+        self.resize(rows, cols)
+        end = time.monotonic() + seconds
+        while True:
+            s = self.screen
+            if s.ops['ED'] > erases and s.syncs > s.erased and not s.syncing and accept(lines := s.lines()):
+                stop = self.raw.rindex(b'\x1b[?2026l', max(0, at - 7)) + 8
+                return bytes(self.raw[at:stop]).decode(errors='replace'), lines
+            if self.closed or time.monotonic() >= end:
+                raise AssertionError(('missing repaint', rows, cols, s.lines()))
+            self.pump(.05)
 
     def until(self, start, needles, seconds=12):
         end = time.monotonic() + seconds
@@ -246,3 +527,113 @@ class Terminal:
             self.exit()
         else:
             self._close()
+
+
+def selftest():
+    """Scripted bytes against exact grids; pure Python, no PTY or sandbox."""
+    def check(got, want, what):
+        assert got == want, (what, got, want)
+
+    s = Screen(3, 5)
+    s.feed(b'hell\x1b[1mo\x1b[0m')
+    check((s.lines(), s.y, s.x), (['hello', '', ''], 0, 4), 'last column holds a pending wrap across SGR')
+    s.feed(b'!\tx\x08y')
+    check(s.lines(), ['hello', '!  yx', ''], 'wrap, tab clamps to the margin, backspace')
+    s = Screen(2, 5)
+    s.feed('abcd中'.encode())
+    check((s.lines(), s.y, s.x), (['abcd', '中'], 1, 2), 'a wide glyph with one column left wraps first')
+    s = Screen(1, 6)
+    s.feed('e\u0301中x'.encode())
+    check(s.lines(), ['e\u0301中x'], 'combining mark joins the previous cell')
+    s.feed('\x1b[1;3Hz'.encode())
+    check(s.lines(), ['e\u0301 zx'], 'overwriting half of a wide glyph blanks the other half')
+    s = Screen(2, 8)
+    for byte in 'ab中\x1b[2;3Hz'.encode():
+        s.feed(bytes([byte]))
+    check(s.lines(), ['ab中', '  z'], 'UTF-8 and CSI split into single bytes')
+
+    s = Screen(2, 4)
+    s.feed(b'one\r\ntwo\r\nsix')
+    check((s.lines(), s.scrollback, s.history()), (['two', 'six'], ['one'], ['one', 'two', 'six']), 'LF scrolls into scrollback')
+    s.feed(b'\x1b[H\x1bM')
+    check((s.lines(), s.scrollback, s.ops['RI']), (['', 'two'], ['one'], 1), 'RI at the top inserts a blank row')
+    s.feed(b'\x1b[2;1H\x1bMup')
+    check((s.lines(), s.ops['RI']), (['up', 'two'], 2), 'RI below the top moves up')
+
+    s = Screen(3, 6)
+    s.feed(b'aaaaaa\r\nbbbbbb\r\ncccccc\x1b[2;3H\x1b[K')
+    check(s.lines(), ['aaaaaa', 'bb', 'cccccc'], 'EL 0')
+    s.feed(b'\x1b[1;5H\x1b[1K')
+    check(s.lines(), ['     a', 'bb', 'cccccc'], 'EL 1 includes the cursor')
+    s.feed(b'\x1b[3;2H\x1b[2X\x1b[2;4Hx\x1b[J')
+    check(s.lines(), ['     a', 'bb x', ''], 'ECH, then ED 0')
+    s.feed(b'\x1b[2;4H\x1b[1J')
+    check(s.lines(), ['', '', ''], 'ED 1 includes the cursor')
+    s.feed(b'z\x1b[2K')
+    check(s.lines(), ['', '', ''], 'EL 2')
+    s = Screen(1, 3)
+    s.feed(b'a\nb\nc\x1b[2J')
+    check((s.lines(), s.scrollback), ([''], ['a', ' b']), 'ED 2 keeps scrollback')
+    s.feed(b'\x1b[3J')
+    check((s.scrollback, s.ops['ED2'], s.ops['ED3']), ([], 1, 1), 'ED 3 clears scrollback')
+
+    s = Screen(4, 6)
+    moves = [(b'\x1b[3;3H\x1b[2A', (0, 2)), (b'\x1b[9B', (3, 2)), (b'\x1b[C', (3, 3)), (b'\x1b[5D', (3, 0)),
+             (b'\x1b[4G', (3, 3)), (b'\x1b[2d', (1, 3)), (b'\x1b7\x1b[H\x1b8', (1, 3)), (b'\x1b[9;9f', (3, 5)),
+             (b'\x1b[?u\x1b[>1u\x1b[<u\x1b[?2026$p\x1b[2 q', (3, 5))]
+    for data, want in moves:
+        s.feed(data)
+        check((s.y, s.x), want, data)
+    check((s.ops['CUU'], s.lines()), (1, ['', '', '', '']), 'cursor moves count CUU and draw nothing')
+
+    s = Screen(1, 10)
+    s.feed(b'\x1b]7501;state=idle\x07a\x1b[1;38;2;1;2;3mb\x1b_Gi=31,q=2;AAAA\x1b')
+    s.feed(b'\\c\x1bP+q544e\x1b\\\x1b]0;t\x1b')
+    s.feed(b'\\d')
+    check(s.lines(), ['abcd'], 'SGR ignored; OSC, APC and DCS skipped, BEL or ST, split')
+
+    s = Screen(2, 4)
+    s.feed(b'pri\x1b[?1049h')
+    check((s.lines(), s.y, s.x), (['', ''], 0, 3), '1049h switches to a clear alternate grid')
+    s.feed(b'\x1b[Halt\r\nx\r\ny')
+    check((s.lines(), s.scrollback), (['x', 'y'], []), 'alternate scroll discards the top row')
+    s.feed(b'\x1b[?1049l')
+    check((s.lines(), s.y, s.x), (['pri', ''], 0, 3), '1049l restores the primary grid and cursor')
+    s.feed(b'\x1b[?2026h')
+    check((s.syncing, s.syncs), (True, 0), '2026h opens a frame')
+    s.feed(b'\x1b[?2026l\x1b[?25l\x1b[?2004h')
+    check((s.syncing, s.syncs), (False, 1), '2026l completes a frame')
+
+    s = Screen(5, 9)
+    s.feed(b'\x1b[3;7H\x1b[6n\x1b[?6n')
+    check(s.replies, [b'\x1b[3;7R'], 'CPR reply, 1-based')
+
+    s = Screen(4, 5)
+    s.feed(b'r1\r\nr2\r\nr3\r\nr4')
+    s.resize(2, 3)
+    check((s.lines(), s.scrollback, s.y, s.x), (['r3', 'r4'], ['r1', 'r2'], 1, 2), 'shrink keeps the cursor row')
+    s.resize(3, 6)
+    check((s.lines(), s.history(), s.y, s.x), (['r3', 'r4', ''], ['r1', 'r2', 'r3', 'r4', ''], 1, 2), 'grow pads')
+    s = Screen(3, 4)
+    s.feed(b'a\r\nb\r\nc\x1b[H')
+    s.resize(2, 4)
+    check((s.lines(), s.scrollback), (['a', 'b'], []), 'shrink drops bottom rows when the cursor fits')
+    s = Screen(1, 4)
+    s.feed('ab中'.encode())
+    s.resize(1, 3)
+    s.feed(b'\x1b[1;3Hz')
+    check(s.lines(), ['abz'], 'truncation cuts a wide glyph cleanly')
+    s = Screen(3, 3)
+    s.feed(b'p\x1b[?1049h\x1b[3;1Halt')
+    s.resize(2, 3)
+    check((s.lines(), s.scrollback), (['', 'alt'], []), 'alternate shrink never fills scrollback')
+    s.feed(b'\x1b[?1049l')
+    check((s.lines(), s.y, s.x), (['p', ''], 0, 1), 'primary grid resized while hidden')
+    print('PASS: Screen selftest', flush=True)
+
+
+if __name__ == '__main__':
+    import sys
+    if sys.argv[1:] != ['selftest']:
+        raise SystemExit('usage: fixture.py selftest')
+    selftest()

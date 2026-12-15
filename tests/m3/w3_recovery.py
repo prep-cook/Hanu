@@ -2,13 +2,11 @@
 import json
 import os
 import pathlib
-import re
 import signal
 import shutil
 import subprocess
 import sys
 import termios
-import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, exe, locate, project, setup, tool, wait
@@ -20,27 +18,15 @@ SUMMARY = 'Bash: 1 call · 1 failed · 0 timed out · 0 cancelled'
 
 
 def frame(t, marker='Hanu'):
-    # vaxis normally sends cell diffs. Read ONLY the repaint after a resize, so
-    # vanished warnings and sealed drafts cannot pass via stale PTY bytes.
+    # vaxis normally sends cell diffs. Read the screen ONLY after the repaint a
+    # resize forces, so vanished warnings and sealed drafts cannot pass via stale cells.
     rows, cols = termios.tcgetwinsize(t.fd)
-    at = len(t.raw)
     width = 111 if cols == 110 else 110
-    termios.tcsetwinsize(t.fd, (rows, width))
-    # The preceding status OSC can arrive before its cell diff. Even a diff
-    # containing "Hanu" is not a full repaint (it may skip unchanged letters).
-    start, end = b'\x1b[?2026h', b'\x1b[?2026l'
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        t.until(at, [start], deadline-time.monotonic())
-        pos = t.raw.index(start, at) + len(start)
-        t.until(pos, [end], deadline-time.monotonic())
-        at = t.raw.index(end, pos)
-        raw = bytes(t.raw[pos:at]).decode()
-        if marker not in raw or '─'*width not in raw or len(re.findall(r'\x1b\[\d+;1H', raw)) < rows:
-            continue
-        text = re.sub(r'\x1b\[[0-9;?]*[a-zA-Z]', '', raw)
-        return ' '.join(text.replace('┃', ' ').split())
-    raise AssertionError(('missing full repaint', marker, rows, width))
+    def full(lines):
+        text = '\n'.join(lines)
+        return marker in text and '─' * width in text
+    _, lines = t.repaint(rows, width, full)
+    return ' '.join('\n'.join(lines).replace('┃', ' ').split())
 
 
 def plain(lab, *args, code=0, error=None):
