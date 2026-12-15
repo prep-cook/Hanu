@@ -79,7 +79,7 @@ TUI 内置四套主题：`main`（默认）、`moon`、`dawn`（Rosé Pine）与
 | 查看与搜索 Bash 日志 | `Ctrl+P` 单次调用直接进 Pager，多次打开 `/logs` 列表；`/logs` 支持 `f` 仅看异常、`/` 实时过滤、`↑`/`↓` 选择、`Enter` 打开、`c` 看原命令、`b`/`Esc` 返回。Pager 支持 `/` 搜索与大归档窗口滑动（`Home`/`End` 跳首尾 512 KiB） |
 | 选区复制与超链接 | 主视图中鼠标选择和 `Cmd`/`Ctrl`+点击链接由终端处理。查看器和其他全窗口视图中，左键拖选/双击/三击松手即经 OSC 52 复制，按 `y` 复制选区或当前正文；`/copy`、`/copy code`、`/copy bash` 分别复制最近回答、代码块与完整 Bash 输出；在这些视图中 `Ctrl+左键` 打开链接（macOS 调 `open`、Linux 调 `xdg-open`，无图形/SSH 回退复制） |
 | 回到某轮或另开分支 | `/rewind` 选边界（`Enter` 确认），`/rewind ID` 直接回退，`/branch NAME [ID]` 新建或切换分支；`/clear` 回到根；`/ack-effects` 确认并解锁崩溃遗留副作用 |
-| 切换或命名会话 | `/resume` 按最近活动列出本目录的会话；输入文字即过滤，`Enter` 结束当前会话并在同一终端继续所选会话，`Esc` 关闭。当前会话、被其他 Hanu 占用（`in use`）的会话和在其他启动环境中创建（`other env`）的会话不可选；列表打开后才被占用或损坏的会话会在按 `Enter` 时被发现，当前会话继续。新进程保留本次启动的参数。`/rename NAME` 为当前会话命名，`/rename` 显示当前名称 |
+| 切换或命名会话 | `/resume` 按最近活动列出本目录的会话，每个会话两行：名称或首条消息，下面是最近活动时间、角色、日志大小、`bg`（有未结算的后台任务）和状态。输入文字即搜索，`Esc` 清空搜索；`Space` 预览完整对话记录；`Enter` 结束当前会话并在同一终端继续所选会话；`Ctrl+R` 重命名所选会话；`Ctrl+A` 在本目录与所有项目之间切换；搜索为空时按 `Esc` 关闭。当前会话、被其他 Hanu 占用（`in use`）的会话和在其他启动环境中创建（`other env`）的会话不可选；列表打开后才被占用或损坏的会话会在按 `Enter` 时被发现，当前会话继续。新进程保留本次启动的参数，其他项目的会话在其启动目录中继续。`/rename NAME` 为当前会话命名，`/rename` 显示当前名称 |
 | Advisor 后台任务 | 仅交互式 `hanu advisor` 可用：模型在 Bash 内通过 `hanu task watch [--timeout-s N] -- '<cmd>'` / `task ls` / `task cancel ID` 管理最多 4 个隔离后台槽并在结算后自动唤醒（每人类周期上限 6 次请求 + 快退熔断）；用户可用 `/bg [ls\|cancel ID\|cancel all]` 查看或中止，`/pager bg-…` 看归档 |
 | 控制请求与工具 | `/retry` 查重试状态，`/retry on`、`/retry off` 切换；`/segment` 重置连接段。忙时 `Esc` / `Ctrl+C` 或 `/cancel` 中断（`/` 弹窗打开时 `Esc` 先关闭弹窗）；空闲时 `Ctrl+C` 清草稿，空输入 1.5 秒内双 `Ctrl+C` 或 `/exit` 退出 |
 | 切换主题 | `/theme` 按内置与用户主题循环，或用 `/theme NAME` 直接切换/热重载。只影响当前界面，忙时也可切换 |

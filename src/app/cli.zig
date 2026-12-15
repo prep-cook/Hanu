@@ -234,7 +234,13 @@ pub const Args = struct {
     project: bool = false,
     query: config.models.Query = .{},
     flags: []const Text = &.{},
+    /// The project /resume checked before it started this process; only its
+    /// relaunch passes `--resume-project`.
+    resume_project: ?Text = null,
 };
+
+/// Added by the /resume relaunch alone, so neither listed nor suggested.
+const resume_project = "--resume-project";
 
 const Option = enum {
     literal,
@@ -513,6 +519,13 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
             args.prompt = arg;
             continue;
         }
+        if (args.action == .run and eq(u8, arg, resume_project)) {
+            if (args.resume_project != null) return error.DuplicateOption;
+            if (i >= argv.len or optionWord(argv[i])) return error.MissingOptionValue;
+            args.resume_project = argv[i];
+            i += 1;
+            continue;
+        }
         const opt = options.get(arg) orelse return error.UnknownOption;
         if (opt == .cwd) return error.MisplacedOption;
         if (!allows(x, opt)) return error.UnknownOption;
@@ -597,6 +610,11 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
         diag.other = spelled.get(pair[1]);
         return error.ConflictingOptions;
     };
+    // Only the relaunch passes it, always with --resume: anywhere else it is unknown.
+    if (args.resume_project != null and args.session == null) {
+        diag.arg = resume_project;
+        return error.UnknownOption;
+    }
     if (args.action == .run and args.session == null and !args.cont and args.prompt == null and !tty and !args.json) return error.MissingPrompt;
     args.flags = flags.items;
     return args;
@@ -1266,6 +1284,24 @@ test "-c continues at the top level and picks a column after an object action" {
     try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "session", "list", "-c" }, false));
     try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "session", "log", "sid", "-c", "id" }, false));
     try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "-c", "--continue" }, true));
+}
+
+test "only the /resume relaunch names the project it checked" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try t.expectEqualStrings("aaaa", (try testParse(a, &.{ "hanu", "--resume", "sid", "--resume-project", "aaaa" }, true)).resume_project.?);
+    try t.expectEqual(null, (try testParse(a, &.{ "hanu", "--resume", "sid" }, true)).resume_project);
+    try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "--resume", "sid", "--resume-project" }, true));
+    try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "--resume-project", "a", "--resume-project", "b" }, true));
+    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "session", "list", "--resume-project", "a" }, false));
+}
+
+test "--resume-project without --resume is a usage error" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    try std.testing.expectError(error.UnknownOption, testParse(ar.allocator(), &.{ "hanu", "--resume-project", "aaaa" }, true));
 }
 
 test "the /resume relaunch knows which run options take no value" {

@@ -38,6 +38,8 @@ received: usize = 0,
 decoder: input.Decoder = .{},
 worker: ?Io.Future(void) = null,
 openers: Io.Group = .init,
+/// /resume previews being read and laid out.
+previews: Io.Group = .init,
 opening: u8 = 0, // protected by view.mutex, like the corresponding feedback
 pointer: ?input.Mouse = null,
 finished: std.atomic.Value(bool) = .init(false),
@@ -57,6 +59,10 @@ caret: ?[2]u16 = null,
 page_break: bool = false,
 /// The session /resume switches to once this one has ended.
 next: ?[]u8 = null,
+/// Its launch directory, when it belongs to another project.
+next_dir: ?[]u8 = null,
+/// Its project directory, which the new process checks it still reaches.
+next_project: ?[]u8 = null,
 
 fn wake(s: *App) void {
     while (true) switch (posix.errno(posix.system.write(s.wake_fds[1], "\x01", 1))) {
@@ -286,6 +292,7 @@ fn shutdown(s: *App) void {
 
 fn stop(s: *App) void {
     s.openers.cancel(s.io);
+    s.previews.cancel(s.io);
     if (s.worker) |*f| {
         s.engine.post(.cancel) catch unreachable; // coalesces even at capacity
         f.await(s.io);
@@ -497,7 +504,7 @@ fn submit(s: *App, raw: []const u8) !void {
         errdefer help.deinit();
         try help.body.replace(s.a, "/retry [on|off|status] · /clear · /skill NAME (Tab) · " ++ theme_usage ++ " · /help\n" ++
             "/rewind [ID] · /branch NAME [ID] · /context · /segment · /image PATH\n" ++
-            "/resume switch to another session here: type to filter · Enter switch · Esc back · /rename [NAME]\n" ++
+            "/resume switch session: type to search · Enter resume · Space preview · Ctrl+R rename · Ctrl+A all projects · Esc clear/close · /rename [NAME]\n" ++
             "/rewind, /branch and /clear: " ++ m.feedback.workspace ++ "\n" ++
             "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
             "Advisor: /bg [ls|cancel ID|cancel all] · /pager bg-ID opens a background archive\n" ++
@@ -585,7 +592,7 @@ fn submit(s: *App, raw: []const u8) !void {
 
 /// /resume: this directory's sessions, read outside the view lock.
 fn openSessions(s: *App) !void {
-    var list = (try s.readSessions()) orelse return;
+    var list = (try s.readSessions(false)) orelse return;
     errdefer list.deinit();
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
@@ -593,10 +600,28 @@ fn openSessions(s: *App) !void {
     s.overlay = Overlay.sessionsView(s.a, list, &s.view);
 }
 
-/// This directory's sessions, or null once a note says they cannot be read.
-fn readSessions(s: *App) !?Sessions {
-    const unreadable = "Cannot read this directory's sessions";
-    const root = s.engine.session.dir.openDir(s.io, "..", .{ .iterate = true }) catch {
+/// The open /resume list; under view.mutex.
+fn sessionList(s: *App) ?*Sessions {
+    const o = if (s.overlay) |*o| o else return null;
+    return if (o.sessions) |*c| c else null;
+}
+
+/// The sessions root, which holds one directory per project.
+fn sessionsRoot(s: *App) !Io.Dir {
+    return s.engine.session.dir.openDir(s.io, "../..", .{ .iterate = true });
+}
+
+/// This directory's sessions, or every project's, or null once a note says
+/// they cannot be read.
+fn readSessions(s: *App, all: bool) !?Sessions {
+    const unreadable = "Cannot read the sessions";
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
+    const project = s.engine.session.dir.realPathFileAlloc(s.io, "..", ar.allocator()) catch {
+        try s.note(unreadable);
+        return null;
+    };
+    const root = s.sessionsRoot() catch {
         try s.note(unreadable);
         return null;
     };
@@ -604,7 +629,13 @@ fn readSessions(s: *App) !?Sessions {
     const now = Io.Clock.real.now(s.io).toMilliseconds();
     // `--resume` refuses a session launched in another stable environment.
     const env = try rt.fingerprint(s.a, s.engine.base);
-    return Sessions.load(s.a, s.io, root, s.engine.opts.session_id, env, now) catch |err| switch (err) {
+    return Sessions.load(s.a, s.io, root, env, .{
+        .current = s.engine.opts.session_id,
+        .now_ms = now,
+        .here = Io.Dir.path.basename(project),
+        .home = s.view.home_dir,
+        .all = all,
+    }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             try s.note(unreadable);
@@ -613,46 +644,236 @@ fn readSessions(s: *App) !?Sessions {
     };
 }
 
-/// Enter in /resume on `id`, which this takes. The list is a snapshot, so
-/// first ask again whether `id` can be resumed: if so, end this session as
-/// /exit does and let `run` start the other; if not, stay here and show the
-/// list as it is now, with why.
-fn choose(s: *App, id: []u8) !void {
-    var target: ?[]u8 = id;
-    defer if (target) |b| s.a.free(b);
-    const why = check: {
-        const root = s.engine.session.dir.openDir(s.io, "..", .{}) catch break :check Sessions.State.gone;
-        defer root.close(s.io);
-        break :check Sessions.recheck(s.a, s.io, root, id) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => break :check .incomplete,
-        };
-    } orelse {
-        try s.view.mutex.lock(s.io);
-        defer s.view.mutex.unlock(s.io);
-        s.closeOverlay();
-        s.next = target;
-        target = null;
-        s.quitting = true;
+/// What /resume asked for, outside the view lock.
+fn sessionAction(s: *App, act: Sessions.Action) !void {
+    switch (act) {
+        .none, .close => {},
+        .open => |p| try s.choose(p),
+        .rename => |r| try s.renameSession(r.pick, r.name),
+        .scope => try s.rescope(),
+        .preview => |p| try s.startPreview(p),
+    }
+}
+
+/// Space in /resume: read and lay out the selected session's transcript on
+/// one worker, never on this thread, which a long journal would stall. A
+/// newer request cancels and joins the one before it, so only the latest
+/// result reaches the list.
+fn startPreview(s: *App, p: Sessions.Pick) !void {
+    s.previews.cancel(s.io);
+    const width = s.terminal.screen.width;
+    const tv = try s.previewView();
+    errdefer {
+        tv.deinit();
+        s.a.destroy(tv);
+    }
+    const ar = try s.a.create(std.heap.ArenaAllocator);
+    ar.* = .init(s.a);
+    errdefer {
+        ar.deinit();
+        s.a.destroy(ar);
+    }
+    const pick = try p.copy(ar.allocator());
+    s.previews.concurrent(s.io, loadPreview, .{ s, tv, ar, pick, width }) catch |err| {
+        // The preview says why it is empty.
+        var buf: [64]u8 = undefined;
+        try s.showPreview(p, tv, width, &.{}, try std.fmt.bufPrint(&buf, "Cannot read the transcript: {t}", .{err}));
+        ar.deinit();
+        s.a.destroy(ar);
+    };
+}
+
+fn loadPreview(s: *App, tv: *View, ar: *std.heap.ArenaAllocator, p: Sessions.Pick, width: u16) void {
+    defer {
+        ar.deinit();
+        s.a.destroy(ar);
+    }
+    s.previewSession(tv, p, width) catch {};
+    s.wake();
+}
+
+/// Fill `tv`, which this takes, with the transcript of `p` up to the head the
+/// list saw, read from its journal only now and laid out `width` wide, and
+/// show it; empty when it cannot be read. A newer preview cancels it between
+/// records and between cells.
+fn previewSession(s: *App, tv: *View, p: Sessions.Pick, width: u16) !void {
+    errdefer {
+        tv.deinit();
+        s.a.destroy(tv);
+    }
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var nodes: std.ArrayList(*const m.EventNode) = .empty;
+    if (p.head) |head| if (s.readPreview(a, p, head)) |sv| {
+        for (sv.lineage) |step| if (sv.batches[step.batch].verified) try nodes.append(a, step.node);
+    } else |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        else => {},
+    };
+    try tv.replay(nodes.items);
+    try tv.prepare(width);
+    try s.showPreview(p, tv, width, nodes.items, null);
+}
+
+fn readPreview(s: *App, a: A, p: Sessions.Pick, head: u64) !rt.inventory.Salvage {
+    const root = try s.sessionsRoot();
+    defer root.close(s.io);
+    const project = try root.openDir(s.io, p.project, .{});
+    defer project.close(s.io);
+    const dir = try project.openDir(s.io, p.id, .{ .follow_symlinks = false });
+    defer dir.close(s.io);
+    return rt.inventory.peekUpTo(a, s.io, dir, head);
+}
+
+/// Hand `tv`, read from `nodes`, to the list, which drops it unless `p` is
+/// still being previewed; `why` replaces its facts when it could not be read.
+fn showPreview(s: *App, p: Sessions.Pick, tv: *View, width: u16, nodes: []const *const m.EventNode, why: ?[]const u8) !void {
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
+    try s.view.mutex.lock(s.io);
+    defer s.view.mutex.unlock(s.io);
+    const list = s.sessionList() orelse {
+        tv.deinit();
+        s.a.destroy(tv);
         return;
     };
-    var fresh = (try s.readSessions()) orelse return;
+    const e = list.chosen() orelse {
+        tv.deinit();
+        s.a.destroy(tv);
+        return;
+    };
+    try list.showTranscript(p.project, p.id, tv, width, why orelse try Sessions.previewFacts(ar.allocator(), e, nodes));
+}
+
+/// A preview laid out for another width is read again at this one, on the worker.
+fn refreshPreview(s: *App) !void {
+    var kept = std.heap.ArenaAllocator.init(s.a);
+    defer kept.deinit();
+    const p = blk: {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        const list = s.sessionList() orelse return;
+        break :blk try (list.restale() orelse return).copy(kept.allocator());
+    };
+    try s.startPreview(p);
+}
+
+/// A view for the /resume preview. Its links live in the main view's pool,
+/// which outlives the cells a closed preview leaves on screen until the next
+/// frame; its images are named, never read.
+fn previewView(s: *App) !*View {
+    const tv = try s.a.create(View);
+    tv.* = .{ .a = s.a, .io = s.io, .host = s.view.host, .model = "", .effort = "", .active = s.view.active, .home_dir = s.view.home_dir, .borrowed_links = &s.view.link_pool, .read_images = false };
+    return tv;
+}
+
+/// Ctrl+A in /resume: list the other scope, keeping the filter.
+fn rescope(s: *App) !void {
+    const all = blk: {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        break :blk !(s.sessionList() orelse return).all;
+    };
+    var fresh = (try s.readSessions(all)) orelse return;
     var owned = true;
     defer if (owned) fresh.deinit();
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
-    const list = if (s.overlay) |*o| if (o.sessions) |*c| c else null else null;
-    const old = list orelse return;
-    try fresh.refresh(old.query(), id, why);
+    const old = s.sessionList() orelse return;
+    try fresh.search(old.query());
+    old.deinit();
+    old.* = fresh;
+    owned = false;
+}
+
+/// Enter in /resume on `p`. The list is a snapshot, so first ask again
+/// whether it can be resumed, and for another project's session whether its
+/// launch directory still leads to it: if so, end this session as /exit does
+/// and let `run` start the other; if not, stay here and show the list as it
+/// is now, with why.
+fn choose(s: *App, p: Sessions.Pick) !void {
+    const why = check: {
+        const root = s.sessionsRoot() catch break :check Sessions.State.gone;
+        defer root.close(s.io);
+        const project = root.openDir(s.io, p.project, .{}) catch break :check .gone;
+        defer project.close(s.io);
+        if (p.elsewhere) |dir| if (!Sessions.placed(s.a, s.io, dir, p.project)) break :check .moved;
+        break :check Sessions.recheck(s.a, s.io, project, p.id) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => break :check .incomplete,
+        };
+    } orelse {
+        const id = try s.a.dupe(u8, p.id);
+        errdefer s.a.free(id);
+        const dir = if (p.elsewhere) |d| try s.a.dupe(u8, d) else null;
+        errdefer if (dir) |d| s.a.free(d);
+        const project = try s.a.dupe(u8, p.project);
+        errdefer s.a.free(project);
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        s.closeOverlay();
+        s.next = id;
+        s.next_dir = dir;
+        s.next_project = project;
+        s.quitting = true;
+        return;
+    };
+    const all = blk: {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        break :blk (s.sessionList() orelse return).all;
+    };
+    var fresh = (try s.readSessions(all)) orelse return;
+    var owned = true;
+    defer if (owned) fresh.deinit();
+    try s.view.mutex.lock(s.io);
+    defer s.view.mutex.unlock(s.io);
+    const old = s.sessionList() orelse return;
+    try fresh.refresh(old.query(), p.project, p.id, why);
     old.deinit();
     old.* = fresh;
     owned = false;
     var buf: [96]u8 = undefined;
-    try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s} {s}", .{ id[0..@min(id.len, 8)], switch (why) {
+    try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s} {s}", .{ p.id[0..@min(p.id.len, 8)], switch (why) {
         .busy => "is now in use by another Hanu",
         .incomplete => "cannot be resumed: its journal is incomplete or unreadable",
+        .moved => "cannot be resumed: its launch directory is gone or moved",
         else => "no longer exists",
     } }));
+}
+
+/// Ctrl+R in /resume: name `p` under its journal lock, so a session another
+/// Hanu holds is refused and marked in use.
+fn renameSession(s: *App, p: Sessions.Pick, name: []const u8) !void {
+    const Outcome = union(enum) { done, held, failed: anyerror };
+    const outcome: Outcome = blk: {
+        const root = s.sessionsRoot() catch |err| break :blk .{ .failed = err };
+        defer root.close(s.io);
+        const project = root.openDir(s.io, p.project, .{}) catch |err| break :blk .{ .failed = err };
+        defer project.close(s.io);
+        rt.inventory.renameIdle(s.io, project, p.id, name) catch |err| break :blk switch (err) {
+            error.SessionRunning => .held,
+            else => .{ .failed = err },
+        };
+        break :blk .done;
+    };
+    try s.view.mutex.lock(s.io);
+    defer s.view.mutex.unlock(s.io);
+    const list = s.sessionList() orelse return;
+    var buf: [160]u8 = undefined;
+    const short = p.id[0..@min(p.id.len, 8)];
+    switch (outcome) {
+        .done => {
+            try list.renamed(p.id, p.project, name);
+            try s.view.showFeedback(try std.fmt.bufPrint(&buf, "renamed {s}: {s}", .{ short, name }));
+        },
+        .held => {
+            try list.refresh(list.query(), p.project, p.id, .busy);
+            try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s} is in use by another Hanu: not renamed", .{short}));
+        },
+        .failed => |err| try s.view.showFeedback(try std.fmt.bufPrint(&buf, "Cannot rename {s}: {t}", .{ short, err })),
+    }
 }
 
 /// /rename NAME names this session as `hanu -n` does; alone it shows the name.
@@ -839,8 +1060,9 @@ pub fn event(s: *App, e: input.Event) !void {
             // A key that never reaches the editor still ends its edit chains.
             var pressed = false;
             defer if (!pressed) s.editor.interrupt();
-            var picked: ?[]u8 = null;
-            errdefer if (picked) |id| s.a.free(id);
+            var picked: ?Sessions.Action = null;
+            var kept = std.heap.ArenaAllocator.init(s.a);
+            defer kept.deinit();
             const modal: ?Overlay.Action = blk: {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
@@ -865,8 +1087,8 @@ pub fn event(s: *App, e: input.Event) !void {
                 };
                 switch (act) {
                     .none => {},
-                    // The overlay owns the id; keep a copy past the lock.
-                    .session => |id| picked = try s.a.dupe(u8, id),
+                    // The overlay owns the text; keep a copy past the lock.
+                    .session => |asked| picked = try asked.copy(kept.allocator()),
                     .close, .rewind => s.closeOverlay(),
                     .logs => _ = try s.openLog(.logs),
                     .pager => _ = try s.openLog(.pager),
@@ -875,10 +1097,7 @@ pub fn event(s: *App, e: input.Event) !void {
             };
             if (modal) |action| {
                 if (action == .rewind) _ = try s.ctl(.{ .rewind = action.rewind });
-                if (picked) |id| {
-                    picked = null;
-                    try s.choose(id);
-                }
+                if (picked) |act| try s.sessionAction(act);
                 return; // never forward modal keys (including Esc) to the editor/runtime
             }
             if (!k.pasted and try s.slashKey(k.k)) return;
@@ -1214,6 +1433,7 @@ fn loop(s: *App, initial: ?[]const u8) !void {
     while (!s.quitting) {
         try s.endTurn();
         if (s.repaint) interval = try s.draw(&frame);
+        try s.refreshPreview();
         // Keys read while the frame waited for the caret may have quit.
         if (s.quitting) break;
         var timeout = interval;
@@ -1246,16 +1466,31 @@ fn loop(s: *App, initial: ?[]const u8) !void {
     }
 }
 
-pub const Preferences = struct { theme: []const u8, config_dir: ?[]const u8, home: []const u8 };
+pub const Preferences = struct {
+    theme: []const u8,
+    config_dir: ?[]const u8,
+    home: []const u8,
+};
+
+/// What /resume continues with once this session has ended.
+const Next = struct {
+    id: ?[]u8 = null,
+    dir: ?[]u8 = null,
+    project: ?[]u8 = null,
+
+    fn free(n: Next, gpa: A) void {
+        for ([_]?[]u8{ n.id, n.dir, n.project }) |b| if (b) |bytes| gpa.free(bytes);
+    }
+};
 
 pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, args: []const [:0]const u8) !void {
-    var next: ?[]u8 = null;
-    defer if (next) |id| gpa.free(id);
+    var next: Next = .{};
+    defer next.free(gpa);
     try serve(gpa, io, dir, base, cwd, opts, resuming, initial, prefs, out, &next);
-    if (next) |id| return relaunch.exec(gpa, io, cwd, args, id);
+    if (next.id) |id| return relaunch.exec(gpa, io, cwd, args, id, next.dir, next.project);
 }
 
-fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, next: *?[]u8) !void {
+fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, next: *Next) !void {
     const active = try theme.load(gpa, io, prefs.config_dir, prefs.theme);
     const fds = Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch return error.NoWakeDescriptor;
     defer for (fds) |fd| Io.Threaded.closeFd(fd);
@@ -1342,7 +1577,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     if (size.rows == 0) size.rows = 24;
     try app.region.start(&vx, tty.writer(), size.rows, size.cols, if (caret) |c| c[0] else null);
     started = true;
-    defer next.* = app.next;
+    defer next.* = .{ .id = app.next, .dir = app.next_dir, .project = app.next_project };
     try app.loop(initial);
 }
 
@@ -3328,6 +3563,7 @@ test "/resume lists this directory's sessions; Enter on another ends this one an
     defer s.stop();
     defer s.closeOverlay();
     defer if (s.next) |id| s.a.free(id);
+    defer if (s.next_project) |b| s.a.free(b);
     r.observer = s.observer();
     try s.decoder.feed(&s, "/resume\r");
     const list = &s.overlay.?.sessions.?;
@@ -3376,6 +3612,7 @@ test "/resume checks the target again on Enter: one taken or broken since the li
     defer s.stop();
     defer s.closeOverlay();
     defer if (s.next) |id| s.a.free(id);
+    defer if (s.next_project) |b| s.a.free(b);
     r.observer = s.observer();
     try s.decoder.feed(&s, "/resume\r");
     try t.expectEqual(3, s.overlay.?.sessions.?.entries.len);
@@ -3395,6 +3632,72 @@ test "/resume checks the target again on Enter: one taken or broken since the li
         for (list.entries) |e| if (std.mem.eql(u8, e.id, c[0])) try t.expectEqual(c[1], e.state);
         try t.expect(std.mem.find(u8, s.view.feedback.items, c[2]) != null);
     }
+}
+
+test "/resume: Ctrl+R renames under the journal lock; Ctrl+A lists every project and resumes one in its launch directory" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(t.allocator);
+    (try tmp.dir.createDirPathOpen(t.io, "work", .{})).close(t.io);
+    const work = try tmp.dir.realPathFileAlloc(t.io, "work", a);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(work, &digest, .{});
+    const key = std.fmt.bytesToHex(digest, .lower);
+    const cur = try tmp.dir.createDirPathOpen(t.io, "sessions/cur", .{});
+    defer cur.close(t.io);
+    const near = try tmp.dir.createDirPathOpen(t.io, "sessions/near", .{});
+    defer near.close(t.io);
+    const far = try tmp.dir.createDirPathOpen(t.io, try a.print("{s}/far", .{&key}), .{});
+    defer far.close(t.io);
+    var opts = edit_opts;
+    opts.session_id = "far";
+    var other = try rt.init(t.allocator, t.io, far, &env, work, opts, false, .{});
+    other.deinit();
+    opts.session_id = "near";
+    var done = try rt.init(t.allocator, t.io, near, &env, "/", opts, false, .{});
+    done.deinit();
+    opts.session_id = "cur";
+    var r = try rt.init(t.allocator, t.io, cur, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    defer s.closeOverlay();
+    defer if (s.next) |id| s.a.free(id);
+    defer if (s.next_project) |b| s.a.free(b);
+    defer if (s.next_dir) |d| s.a.free(d);
+    r.observer = s.observer();
+    try s.decoder.feed(&s, "/resume\r");
+    try t.expectEqual(2, s.overlay.?.sessions.?.entries.len);
+    // Ctrl+R on `near`: written beside its journal, and shown in the list.
+    try s.decoder.feed(&s, "\x12docs pass\r");
+    try t.expectEqualStrings("docs pass", (try rt.inventory.readName(a, t.io, near)).?);
+    try t.expectEqualStrings("docs pass", s.overlay.?.sessions.?.chosen().?.name.?);
+    // Held by another Hanu since the list was read: refused and marked in use.
+    {
+        const taken = try near.openFile(t.io, "session.jsonl", .{ .lock = .exclusive });
+        defer taken.close(t.io);
+        try s.decoder.feed(&s, "\x12\x15x\r");
+        try t.expect(std.mem.find(u8, s.view.feedback.items, "in use by another Hanu: not renamed") != null);
+        try t.expectEqualStrings("docs pass", (try rt.inventory.readName(a, t.io, near)).?);
+        try t.expectEqual(null, s.overlay.?.sessions.?.chosen());
+    }
+    // Ctrl+A: every project. The other project's session resumes in its own directory.
+    try s.decoder.feed(&s, "\x01");
+    const list = &s.overlay.?.sessions.?;
+    try t.expect(list.all);
+    try t.expectEqual(3, list.entries.len);
+    try s.decoder.feed(&s, "far");
+    try t.expectEqualStrings("far", list.chosen().?.id);
+    try t.expectEqualStrings(work, list.chosen().?.elsewhere.?);
+    try s.decoder.feed(&s, "\r");
+    try t.expect(s.quitting);
+    try t.expectEqualStrings("far", s.next.?);
+    try t.expectEqualStrings(work, s.next_dir.?);
 }
 
 test "/rename names this session under the rule hanu -n applies; alone it shows the name" {
@@ -3525,4 +3828,150 @@ test "the slash popup opens upward on the composer rule, capped at rows - 6; the
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "❯ /context"));
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /copy"));
     try t.expectEqual(9, s.view.live_top);
+}
+
+test "/resume: a Ctrl-click that arrives after the preview closed copies a live link" {
+    const t = std.testing;
+    const a = t.allocator;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("SSH_CONNECTION", "remote");
+    var engine: rt = undefined;
+    engine.base = &env;
+    var app = testApp(&engine);
+    defer app.view.deinit();
+    defer app.stop();
+    defer app.closeOverlay();
+    var out = Io.Writer.Allocating.init(a);
+    defer out.deinit();
+    var vx = try v.init(t.io, a, &env, .{});
+    defer vx.deinit(a, &out.writer);
+    app.terminal = &vx;
+    try vx.enterAltScreen(&out.writer);
+    try vx.resize(a, &out.writer, .{ .rows = 12, .cols = 40, .x_pixel = 0, .y_pixel = 0 });
+    const w = vx.window();
+    var frame = std.heap.ArenaAllocator.init(a);
+    defer frame.deinit();
+    const list = [_]Sessions.Session{ .{ .id = "me", .last_ms = 2 }, .{ .id = "other", .first = "links", .last_ms = 1 } };
+    app.overlay = Overlay.sessionsView(a, try Sessions.init(a, &list, .{ .current = "me", .now_ms = 2 }), &app.view);
+    const picker = &app.overlay.?.sessions.?;
+    _ = try picker.key(.{ .codepoint = v.Key.space }, false);
+    const url = "https://example.test/docs";
+    const tv = try app.previewView();
+    const nodes = [_]m.EventNode{.{ .id = @fromBackingInt(@intCast(1)), .parent_id = @fromBackingInt(@intCast(0)), .kind = .{ .model_turn = .{ .assistant_text = "see [docs](" ++ url ++ ")" } } }};
+    try tv.replay(&.{&nodes[0]});
+    try picker.showTranscript("", "other", tv, 40, "");
+    try app.overlay.?.render(frame.allocator(), w, app.view.palette());
+    try vx.render(&out.writer);
+    const at = for (0..w.height) |y| {
+        const row: u16 = @intCast(y);
+        const hit = for (0..w.width) |x| {
+            if (std.mem.eql(u8, w.readCell(@intCast(x), row).?.link.uri, url)) break x;
+        } else null;
+        if (hit) |x| break .{ x, row };
+    } else return error.LinkNotPainted;
+    // Esc drops the preview; the click lands before the next frame.
+    _ = try app.overlay.?.key(.{ .codepoint = v.Key.escape }, false);
+    var buf: [32]u8 = undefined;
+    try app.decoder.feed(&app, try std.fmt.bufPrint(&buf, "\x1b[<16;{d};{d}M", .{ at[0] + 1, at[1] + 1 }));
+    const record = try proto.clipboard(a, url);
+    defer a.free(record);
+    try t.expectEqualStrings(record, app.view.pending.items);
+}
+
+test "/resume: the preview names an image without reading it" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    const path = try Io.Dir.path.join(a, &.{ dir, "pair.png" });
+    defer a.free(path);
+    var png = try v.zigimg.Image.create(a, 2, 2, .rgba32);
+    defer png.deinit(a);
+    var pixels: [8192]u8 = undefined;
+    try png.writeToFilePath(a, t.io, path, &pixels, .{ .png = .{} });
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    const tv = try app.previewView();
+    defer {
+        tv.deinit();
+        a.destroy(tv);
+    }
+    var ar = std.heap.ArenaAllocator.init(a);
+    defer ar.deinit();
+    const text = try ar.allocator().print("![shot]({s})", .{path});
+    const nodes = [_]m.EventNode{.{ .id = @fromBackingInt(@intCast(1)), .parent_id = @fromBackingInt(@intCast(0)), .kind = .{ .model_turn = .{ .assistant_text = text } } }};
+    try tv.replay(&.{&nodes[0]});
+    const screen = try ar.allocator().create(v.Screen);
+    screen.* = try v.Screen.init(ar.allocator(), .{ .rows = 12, .cols = 60, .x_pixel = 0, .y_pixel = 0 });
+    const win: v.Window = .{ .screen = screen, .width = 60, .height = 12, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    try tv.previewInto(ar.allocator(), win);
+    var shown: std.ArrayList(u8) = .empty;
+    for (screen.buf) |cell| try shown.appendSlice(ar.allocator(), cell.char.grapheme);
+    try t.expect(std.mem.find(u8, shown.items, "shot") != null);
+    try t.expect(std.mem.find(u8, shown.items, "2×2") == null);
+}
+
+test "/resume: a taller preview never leaves the scroll anchor past the new bottom" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    const tv = try app.previewView();
+    defer {
+        tv.deinit();
+        t.allocator.destroy(tv);
+    }
+    var text: std.ArrayList(u8) = .empty;
+    for (0..40) |i| try text.print(a, "line {d}\n\n", .{i});
+    const nodes = [_]m.EventNode{.{ .id = @fromBackingInt(@intCast(1)), .parent_id = @fromBackingInt(@intCast(0)), .kind = .{ .model_turn = .{ .assistant_text = text.items } } }};
+    try tv.replay(&.{&nodes[0]});
+    var screens: [2]v.Window = undefined;
+    for (&screens, [_]u16{ 10, 30 }) |*w, rows| {
+        const screen = try a.create(v.Screen);
+        screen.* = try v.Screen.init(a, .{ .rows = rows, .cols = 40, .x_pixel = 0, .y_pixel = 0 });
+        w.* = .{ .screen = screen, .width = 40, .height = rows, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    }
+    try tv.previewInto(a, screens[0]);
+    tv.scroll(-3);
+    try tv.previewInto(a, screens[0]);
+    const tall = screens[1];
+    try tv.previewInto(a, tall);
+    // The last line sits at the bottom, not above a run of blank rows.
+    var last: ?usize = null;
+    for (0..tall.height) |y| {
+        var row: std.ArrayList(u8) = .empty;
+        for (0..tall.width) |x| try row.appendSlice(a, tall.readCell(@intCast(x), @intCast(y)).?.char.grapheme);
+        if (std.mem.find(u8, row.items, "line 39") != null) last = y;
+    }
+    try t.expect(last.? + 3 >= tall.height);
+}
+
+test "/resume: a transcript that fits the full width gets no scrollbar gutter" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    const tv = try app.previewView();
+    defer {
+        tv.deinit();
+        t.allocator.destroy(tv);
+    }
+    // Each word fills a 20-column row and wraps one column narrower.
+    const word = "aaaaaaaaaaaaaaaaaa";
+    const nodes = [_]m.EventNode{.{ .id = @fromBackingInt(@intCast(1)), .parent_id = @fromBackingInt(@intCast(0)), .kind = .{ .model_turn = .{ .assistant_text = word ++ "\n\n" ++ word } } }};
+    try tv.replay(&.{&nodes[0]});
+    const screen = try a.create(v.Screen);
+    screen.* = try v.Screen.init(a, .{ .rows = 3, .cols = 20, .x_pixel = 0, .y_pixel = 0 });
+    const win: v.Window = .{ .screen = screen, .width = 20, .height = 3, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    try tv.previewInto(a, win);
+    var row: std.ArrayList(u8) = .empty;
+    for (0..win.width) |x| try row.appendSlice(a, win.readCell(@intCast(x), 0).?.char.grapheme);
+    try t.expect(std.mem.find(u8, row.items, word) != null);
 }

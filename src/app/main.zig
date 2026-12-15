@@ -82,6 +82,12 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
     const prompt = parsed.prompt;
     const json = parsed.json;
     const cfg = try config.resolve(arena, init.io, .cwd(), init.environ_map, parsed.flags, .run);
+    if (!sameProject(parsed.resume_project, cfg.session_root)) {
+        const msg = "this directory no longer leads to the project /resume checked; run hanu --resume from the session's own directory";
+        std.log.err(msg, .{});
+        if (json) try headless.writeStartMessage(out, error.ProjectMoved, msg);
+        return 1;
+    }
     const limits: config.Limits = if (parsed.print_once or json) config.runLimits(init.environ_map, parsed.limits) catch |err| {
         const msg = try arena.print("invalid value for {s}", .{@errorName(err)});
         std.log.err("{s}", .{msg});
@@ -194,6 +200,15 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
     };
 }
 
+/// Whether this launch resolves to `want`, the project /resume checked
+/// before it started this process, which a directory replaced since would
+/// not. Any other start has nothing to check.
+fn sameProject(want: ?[]const u8, session_root: ?[]const u8) bool {
+    const project = want orelse return true;
+    const root = session_root orelse return false;
+    return std.mem.eql(u8, project, std.Io.Dir.path.basename(root));
+}
+
 fn environmentMismatch(arena: std.mem.Allocator, id: []const u8, json: bool, out: *std.Io.Writer) !u8 {
     const msg = try arena.print("session {s}: a compared environment variable changed (e.g. PATH, HOME or an API key); restore it or start a new session", .{id});
     std.log.err("{s}", .{msg});
@@ -298,6 +313,19 @@ test "missing credential is one schema-2 start error for prompt and idle JSON" {
         try t.expectEqual(2, failure.get("schema").?.integer);
         try t.expectEqualStrings("MissingCredential", failure.get("code").?.string);
     }
+}
+
+test "a /resume relaunch refuses a launch directory that now maps to another project" {
+    const t = std.testing;
+    try t.expect(sameProject("aaaa", "/data/hanu/sessions/aaaa"));
+    try t.expect(!sameProject("aaaa", "/data/hanu/sessions/bbbb"));
+    try t.expect(!sameProject("aaaa", null));
+}
+
+test "a start without the relaunch's project is never refused" {
+    const t = std.testing;
+    try t.expect(sameProject(null, "/data/hanu/sessions/aaaa"));
+    try t.expect(sameProject(null, null));
 }
 
 test "app assembles the headless frontend and runtime" {

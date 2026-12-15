@@ -34,6 +34,8 @@ pub const glyph = struct {
     pub const sep = " · ";
     pub const rule = "─";
     pub const scrollbar = "▕";
+    /// The search line of a picker.
+    pub const search = "⌕";
     /// The selected row of every list: pickers, the `/` popup, Ctrl+R matches.
     pub const select = prompt;
     pub const spinner = [_][]const u8{ thought, "◈", assistant, "◈" };
@@ -123,6 +125,37 @@ pub fn hintsRight(pal: *const Palette, w: v.Window, y: u16, items: []const []con
         return w.width - size;
     }
     return null;
+}
+
+/// The rows `items` take as wrapped hints from column `x` in `width` columns.
+pub fn hintRows(items: []const []const u8, x: u16, width: u16) u16 {
+    return wrapped(null, undefined, 0, x, items, width);
+}
+
+/// Key hints wrapped at whole pairs from row `y` down, each row starting at
+/// column `x`. Returns the rows used.
+pub fn wrapHints(pal: *const Palette, w: v.Window, y: u16, x: u16, items: []const []const u8) u16 {
+    return wrapped(pal, w, y, x, items, w.width);
+}
+
+fn wrapped(pal: ?*const Palette, w: v.Window, y: u16, x: u16, items: []const []const u8, width: u16) u16 {
+    if (items.len == 0) return 0;
+    const sep = theme.width(glyph.sep);
+    var rows: u16 = 1;
+    var end = x;
+    for (items, 0..) |item, i| {
+        const n = theme.width(item);
+        if (i != 0 and end +| sep +| n > width) {
+            rows += 1;
+            end = x;
+        } else if (i != 0) {
+            if (pal) |p| _ = p.write(w, y + rows - 1, end, glyph.sep, .{ .fg = p.subtle });
+            end +|= sep;
+        }
+        if (pal) |p| _ = p.write(w, y + rows - 1, end, item, .{ .fg = p.subtle });
+        end +|= n;
+    }
+    return rows;
 }
 
 /// The one panel header: an overlay_bg bar, the title in accent bold, and an
@@ -232,6 +265,14 @@ test "components: hints drop pairs to fit flush right, columns align, rules carr
     try t.expectEqualStrings(glyph.rule, w.readCell(19, 3).?.char.grapheme);
     try t.expectEqualStrings(" ", w.readCell(20, 3).?.char.grapheme);
     try t.expect(std.mem.endsWith(u8, try rowText(a, w, 3), "─ Esc close"));
+    // Wrapped hints break between pairs, never inside one.
+    const tall = try testWindow(a, 34, 3);
+    const items = [_][]const u8{ "space to preview", "enter to resume", "esc to close" };
+    try t.expectEqual(2, hintRows(&items, item_x, 34));
+    try t.expectEqual(2, wrapHints(pal, tall, 0, item_x, &items));
+    try t.expectEqualStrings("  space to preview", try rowText(a, tall, 0));
+    try t.expectEqualStrings("  enter to resume · esc to close", try rowText(a, tall, 1));
+    try t.expectEqual(1, hintRows(&items, item_x, 80));
     try t.expectEqualStrings(glyph.warn, mark(pal, .unknown).glyph);
     try t.expectEqual(pal.@"error", mark(pal, .unknown).color);
 }

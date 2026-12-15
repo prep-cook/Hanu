@@ -23,16 +23,26 @@ def main():
                 term.pump(.1)
                 return at, term.screen.lines()
 
-            _, lines = key(b'/resume\r', '2 sessions')
-            assert lines[0].startswith(' Resume') and lines[0].endswith('2 sessions · this directory'), lines[0]
-            mine = next(line for line in lines if 'SECOND' in line)
-            assert mine.startswith('  SECOND') and mine.endswith('current'), mine
-            picked = next(line for line in lines if 'alpha' in line)
-            assert picked.startswith('❯ alpha') and first[:8] in picked and 'now' in picked, picked
-            assert lines[-1].startswith(' type to filter · enter resume') and lines[-1].endswith('esc'), lines[-1]
-            print('picker:\n' + '\n'.join(lines[:5]), flush=True)
-            _, lines = key(b'alp', 'filter alp')
-            assert lines[0].endswith('1/2 sessions · this directory') and not any('SECOND' in line for line in lines), lines
+            _, lines = key(b'/resume\r', 'Resume session')
+            assert lines[0].startswith('─') and lines[1] == '  Resume session', lines[:2]
+            assert lines[3] == '  ⌕ type to search' and lines[4].startswith('    ') and lines[4].strip(), lines[3:5]
+            # Two-line entries: the title, then the facts dim below.
+            at = next(i for i, line in enumerate(lines) if 'SECOND' in line)
+            assert lines[at] == '    SECOND' and lines[at + 1].startswith('    now · ') and lines[at + 1].endswith('current'), lines[at:at + 2]
+            at = next(i for i, line in enumerate(lines) if 'alpha' in line)
+            assert lines[at] == '  ❯ alpha' and lines[at + 1].startswith('    now · '), lines[at:at + 2]
+            assert lines[-1] == '  space to preview · enter to resume · ctrl+a to show all projects · ctrl+r to rename · esc to close', lines[-1]
+            print('picker:\n' + '\n'.join(lines[:10]), flush=True)
+            # Space previews the transcript in the main view's cells; Esc goes back.
+            _, lines = key(b' ', 'answer to FIRST')
+            assert any('FIRST' in line and 'answer' not in line for line in lines) and lines[-1] == '  ↑/↓ to scroll · enter to resume · esc to go back', lines
+            _, lines = key(b'\x1b', 'type to search')
+            # A search with no match says so; Esc clears it first.
+            _, lines = key(b'zzz', 'No sessions match')
+            assert '  No sessions match "zzz".' in lines and lines[-1] == '  esc to clear', lines
+            _, lines = key(b'\x1b', 'type to search')
+            _, lines = key(b'alp', '⌕ alp')
+            assert not any('SECOND' in line for line in lines) and any(line == '  ❯ alpha' for line in lines), lines
             # Enter ends this session as /exit does, then the same process resumes the other.
             at = len(term.raw)
             os.write(term.fd, b'\r')
@@ -46,7 +56,7 @@ def main():
             assert users(lab.wires[-1][1]) == ['FIRST', 'THIRD'], users(lab.wires[-1][1])
             end = len(term.raw)
         assert bytes(term.raw[end:]).find(('hanu --resume ' + first).encode()) >= 0
-    print('PASS /resume: picker lists both sessions, filter, Enter ends this one and continues', first, flush=True)
+    print('PASS /resume: picker lists both sessions, preview, filter, Enter ends this one and continues', first, flush=True)
 
 
 if __name__ == '__main__':
