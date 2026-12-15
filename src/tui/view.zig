@@ -10,6 +10,7 @@ const Doc = @import("render_text.zig");
 const command = @import("command.zig");
 const Selection = @import("selection.zig");
 const theme = @import("theme.zig");
+const kit = @import("ui.zig");
 const media = @import("media.zig");
 const Editor = @import("input.zig").Editor;
 const cells = @import("cells.zig");
@@ -519,7 +520,7 @@ pub fn update(s: *View, e: rt.Report) !void {
                     const n = issues.get(issue);
                     if (n == 0) continue;
                     const label = issue.label();
-                    if (s.done_msg.items.len != 0) try s.done_msg.appendSlice(s.a, " · ");
+                    if (s.done_msg.items.len != 0) try s.done_msg.appendSlice(s.a, kit.glyph.sep);
                     try s.done_msg.print(s.a, "{d} {s}", .{ n, label });
                 }
                 try s.turnSummary();
@@ -611,7 +612,7 @@ pub fn update(s: *View, e: rt.Report) !void {
             const summary = try m.feedback.editSummary(s.a, edit);
             defer s.a.free(summary);
             if (m.feedback.editWarning(edit)) |warning| {
-                const message = try s.a.print("▲ {s} · {s}", .{ warning, summary });
+                const message = try s.a.print(kit.glyph.warn ++ " {s} · {s}", .{ warning, summary });
                 defer s.a.free(message);
                 const i = try s.block(.divider, message, false);
                 s.blocks.items[i].edit_warning = true;
@@ -813,7 +814,7 @@ fn liveCells(s: *View, a: A, win: v.Window, tick: i64) !u16 {
     const above = if (total > shown) total - shown + 1 else 0;
     var y: u16 = win.height - shown;
     if (above != 0) {
-        _ = s.palette().write(w, y, 2, try a.print("… {d} lines above", .{above}), .{ .fg = s.palette().muted });
+        _ = kit.dim(s.palette(), w, y, 2, try a.print(kit.glyph.ellipsis ++ " {d} lines above", .{above}));
         y += 1;
     }
     var r: usize = 0;
@@ -1057,8 +1058,8 @@ fn moveTo(s: *View, offset: usize, bottom: usize) void {
     }
 }
 
-pub const frame_ms = cells.frame_ms;
-const flower = cells.flower;
+pub const frame_ms = kit.frame_ms;
+const flower = kit.spin;
 const bytes = cells.bytes;
 const tokens = cells.tokens;
 const duration = cells.duration;
@@ -1074,13 +1075,8 @@ pub fn logRow(s: *View, a: A, w: v.Window, y: u16, i: usize, style: v.Style) !vo
     x = pal.write(w, y, x, badge, .{ .fg = b.accent(pal), .bg = style.bg, .bold = true });
     x = pal.write(w, y, x, " $", style);
     const stat = try b.stats(a, s.now(), " [log]", w.width -| x -| 8);
-    const size = theme.width(stat);
     var right = w.width;
-    if (size > 0) {
-        right -= size;
-        _ = pal.write(w, y, right, stat, .{ .fg = if (b.log_incomplete) pal.@"error" else pal.subtle, .bg = style.bg });
-        right -= 2;
-    }
+    if (kit.flushRight(pal, w, y, stat, .{ .fg = if (b.log_incomplete) pal.@"error" else pal.subtle, .bg = style.bg }, 0)) |at| right = at - 2;
     try Doc.label(a, pal, theme.strip(w, x, right -| x), y, try command.literal(a, b.cmd), style, s.links());
 }
 
@@ -1132,7 +1128,7 @@ fn identity(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8) !vo
         if (size - 2 <= w.width) break;
         if (drop == 3) parts[3] = ctx.short else keep[drop] = false;
     }
-    var x = pal.write(w, y, 0, "◆", .{ .fg = pal.accent });
+    var x = pal.write(w, y, 0, kit.glyph.assistant, .{ .fg = pal.accent });
     if (w.width >= brand + theme.width(parts[3]) + 2) {
         x = pal.write(w, y, x + 1, name, .{ .fg = pal.accent, .bold = true });
         x += 1;
@@ -1140,7 +1136,7 @@ fn identity(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8) !vo
     var first = true;
     for (parts, keep, 0..) |part, kept, i| {
         if (!kept) continue;
-        x = pal.write(w, y, x, if (first) " " else " · ", .{ .fg = pal.muted });
+        x = if (first) pal.write(w, y, x, " ", .{ .fg = pal.muted }) else kit.separator(pal, w, y, x, .default);
         first = false;
         const warm = i == 3 and (b.file.bytes >= b.file.limit * 3 / 4 or b.softExceeded());
         x = pal.write(w, y, x, part, .{ .fg = if (warm) pal.warning else pal.subtle });
@@ -1294,11 +1290,11 @@ fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
     const y = bottom - rows;
     const busy = s.status == .working;
     const accent = if (busy) pal.warning else pal.focus;
-    if (y >= 2) pal.rule(w, y - 1, if (busy) pal.warning else pal.border);
-    if (w.height >= 4) pal.rule(w, bottom, pal.border);
+    if (y >= 2) kit.rule(pal, w, y - 1, if (busy) pal.warning else pal.border, &.{});
+    if (w.height >= 4) kit.rule(pal, w, bottom, pal.border, &.{});
     if (editor.search != null) {
         if (pal.composer_bg != .default) pal.bar(w, y, pal.composer_bg);
-        if (prompt > 0) _ = pal.write(w, y, 0, "❯", .{ .fg = accent, .bg = pal.composer_bg, .bold = true });
+        if (prompt > 0) _ = pal.write(w, y, 0, kit.glyph.prompt, .{ .fg = accent, .bg = pal.composer_bg, .bold = true });
         try s.searchLine(a, theme.strip(w, prompt, ew), y, editor);
         return y -| 2;
     }
@@ -1313,12 +1309,12 @@ fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
         if (pal.composer_bg != .default) pal.bar(w, line_y, pal.composer_bg);
         ed.paint(pal, input, line_y, r, .{ .fg = pal.text, .bg = pal.composer_bg }, null);
     }
-    if (prompt > 0) _ = pal.write(w, y, 0, if (from > 0) "⋮" else "❯", .{
+    if (prompt > 0) _ = pal.write(w, y, 0, if (from > 0) kit.glyph.more else kit.glyph.prompt, .{
         .fg = accent,
         .bg = pal.composer_bg,
         .bold = true,
     });
-    if (editor.bytes.items.len == 0) _ = pal.write(input, y, 0, if (busy) "Queue another message…" else "Message Hanu…", .{ .fg = pal.muted, .bg = pal.composer_bg });
+    if (editor.bytes.items.len == 0) _ = pal.write(input, y, 0, if (busy) "Queue another message" ++ kit.glyph.ellipsis else "Message Hanu" ++ kit.glyph.ellipsis, .{ .fg = pal.muted, .bg = pal.composer_bg });
     const line = ed.rows.items[caret];
     const cursor = @min(display_cursor, line.end);
     const col = if (cursor >= line.start and std.unicode.utf8ValidateSlice(ed.text.items[line.start..cursor])) theme.width(ed.text.items[line.start..cursor]) else 0;
@@ -1352,10 +1348,8 @@ const Search = struct {
 fn searchPanel(s: *View, a: A, w: v.Window, editor: *const Editor, p: Search) !void {
     const pal = s.palette();
     const q = &editor.search.?;
-    const bg = pal.overlay_bg;
-    for (p.top..p.top + 1 + p.matches) |y| pal.bar(w, @intCast(y), bg);
-    const x = pal.write(w, p.top, 1, "History search", .{ .fg = pal.accent, .bg = bg, .bold = true });
-    _ = pal.write(w, p.top, x, "  Ctrl+R/↑ older · ↓ newer · Enter edit · Esc cancel", .{ .fg = pal.muted, .bg = bg });
+    for (p.top + 1..p.top + 1 + p.matches) |y| pal.bar(w, @intCast(y), pal.overlay_bg);
+    kit.header(pal, w, p.top, "History search", &.{ "Ctrl+R/↑ older", "↓ newer", "Enter edit", "Esc cancel" });
     var at = q.at;
     for (0..p.matches) |n| {
         const i = at.?;
@@ -1395,12 +1389,11 @@ fn searchLine(s: *View, a: A, w: v.Window, y: u16, editor: *const Editor) !void 
 /// match stays visible, with the matched text highlighted.
 fn searchMatch(s: *View, a: A, w: v.Window, y: u16, entry: []const u8, query: []const u8, current: bool) !void {
     const pal = s.palette();
-    const bg = if (current) pal.selection_bg else pal.overlay_bg;
-    if (current) pal.bar(w, y, bg);
+    const bg = kit.listRow(pal, w, y, current, pal.overlay_bg);
     const at = std.ascii.findIgnoreCase(entry, query) orelse 0;
     const start = if (mem.findScalarLast(u8, entry[0..at], '\n')) |i| i + 1 else 0;
     const line = try Doc.single(a, entry[start .. mem.findScalarPos(u8, entry, at, '\n') orelse entry.len]);
-    var x = pal.write(w, y, 1, if (current) "› " else "  ", .{ .fg = pal.focus, .bg = bg, .bold = true });
+    var x: u16 = kit.item_x;
     const hit = std.ascii.findIgnoreCase(line, query) orelse line.len;
     const stop = @min(line.len, hit + query.len);
     const room = w.width -| x;
@@ -1413,7 +1406,7 @@ fn searchMatch(s: *View, a: A, w: v.Window, y: u16, entry: []const u8, query: []
             wide -= v.gwidth.gwidth(g.bytes(line[0..hit]), .unicode);
             cut = g.start + g.len;
         }
-        x = pal.write(w, y, x, "…", .{ .fg = pal.muted, .bg = bg });
+        x = pal.write(w, y, x, kit.glyph.ellipsis, .{ .fg = pal.muted, .bg = bg });
     }
     x = pal.write(w, y, x, line[cut..hit], .{ .fg = pal.text, .bg = bg });
     x = pal.write(w, y, x, line[hit..stop], .{ .fg = pal.warning, .bg = bg, .bold = true });
@@ -1472,20 +1465,19 @@ fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
         const y = d.top + row;
         row += 1;
         const more = if (row == d.rows and row < d.count) try a.print("+{d} ", .{d.count - row}) else "";
-        const hint = "/bg to manage";
-        const right = if (row == 1 and w.width >= 60) w.width - theme.width(hint) else w.width;
-        if (right != w.width) _ = pal.write(w, y, right, hint, .{ .fg = pal.muted });
+        const right = if (row == 1 and w.width >= 60) kit.hintsRight(pal, w, y, &.{"/bg to manage"}, 0, .default) orelse w.width else w.width;
         const line = theme.strip(w, 0, if (right == w.width) right else right - 2);
-        var x = pal.write(line, y, 0, try a.print("{s}{s} ", .{ more, if (task.state == .unknown) "▲" else "▸" }), .{ .fg = color });
+        const mark = if (task.state == .unknown) kit.glyph.warn else kit.glyph.task;
+        var x = pal.write(line, y, 0, try a.print("{s}{s} ", .{ more, mark }), .{ .fg = color });
         x = pal.write(line, y, x, try task.id.text(a), .{ .fg = pal.subtle });
-        const tail = try a.print(" · {s}{s}", .{ label, clock });
+        const tail = try a.print("{s}{s}", .{ label, clock });
         const cmd = try Doc.single(a, mem.sliceTo(&task.command, 0));
         if (cmd.len != 0) {
-            x = pal.write(line, y, x, " · ", .{ .fg = pal.muted });
-            x = pal.write(theme.strip(line, 0, line.width -| theme.width(tail)), y, x, cmd, .{ .fg = pal.text });
+            x = kit.separator(pal, line, y, x, .default);
+            x = pal.write(theme.strip(line, 0, line.width -| theme.width(tail) -| theme.width(kit.glyph.sep)), y, x, cmd, .{ .fg = pal.text });
         }
-        x = pal.write(line, y, x, " · ", .{ .fg = pal.muted });
-        _ = pal.write(line, y, x, tail[" · ".len..], .{ .fg = color });
+        x = kit.separator(pal, line, y, x, .default);
+        _ = pal.write(line, y, x, tail, .{ .fg = color });
     }
 }
 
@@ -1498,14 +1490,12 @@ fn inputRows(s: *View, a: A, w: v.Window, dock: Dock) !void {
         const tail = first + i + 1 == q.len;
         const color = if (q.held) pal.warning else if (tail) pal.focus else pal.subtle;
         const folded = if (i == 0 and first > 0) try a.print("+{d} ", .{first}) else "";
-        const prefix = try a.print("{s} {s}{s}#{d}  ", .{ if (tail) "›" else "│", if (q.held) "paused " else "queued ", folded, item.id });
-        const hint = "Alt+↑ edit";
-        const right = if (tail and w.width >= 48) w.width - theme.width(hint) else w.width;
+        const prefix = try a.print("{s} {s}{s}#{d}  ", .{ if (tail) kit.glyph.newest else kit.glyph.gutter, if (q.held) "paused " else "queued ", folded, item.id });
+        const right = if (tail and w.width >= 48) kit.hintsRight(pal, w, y, &.{"Alt+↑ edit"}, 0, .default) orelse w.width else w.width;
         const line = theme.strip(w, 0, if (right == w.width) right else right - 1);
         const x = pal.write(line, y, 0, prefix, .{ .fg = color, .bold = tail });
         const text = try Doc.single(a, mem.sliceTo(&item.preview, 0));
         _ = pal.write(line, y, x, text, .{ .fg = if (tail) pal.text else pal.subtle });
-        if (right != w.width) _ = pal.write(w, y, right, hint, .{ .fg = pal.focus });
     }
 }
 
@@ -1534,16 +1524,16 @@ fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock) !void 
     const unknown_bg = @max(s.unknown_bg, dock.unknown);
     const state: []const u8 = if (unknown_bg != 0) blk: {
         accent = pal.@"error";
-        break :blk if (w.width < 46) "▲ unknown /ack-effects" else try a.print("▲ effects unknown ({d} + bg {d}) · /ack-effects", .{ s.unknown_effects, unknown_bg });
+        break :blk if (w.width < 46) kit.glyph.warn ++ " unknown /ack-effects" else try a.print(kit.glyph.warn ++ " effects unknown ({d} + bg {d}) · /ack-effects", .{ s.unknown_effects, unknown_bg });
     } else if (s.unknown_effects != 0) blk: {
         accent = pal.@"error";
-        break :blk if (w.width < 38) "▲ unknown /ack-effects" else try a.print("▲ effects unknown ({d}) · /ack-effects", .{s.unknown_effects});
+        break :blk if (w.width < 38) kit.glyph.warn ++ " unknown /ack-effects" else try a.print(kit.glyph.warn ++ " effects unknown ({d}) · /ack-effects", .{s.unknown_effects});
     } else if (s.retry_at != 0) blk: {
         accent = pal.warning;
         break :blk try a.print("{s} retry {d}/{d} in {d}ms ({s})", .{ flower(tick - s.began), s.retry_n, s.retry_max, @max(0, s.retry_at - tick), try Doc.single(a, s.retry_reason.items) });
     } else if (s.status == .@"error" or s.status == .blocked) blk: {
         accent = pal.@"error";
-        break :blk try a.print("▲ {s} {s}", .{ @tagName(s.status), try Doc.single(a, s.problem.items) });
+        break :blk try a.print(kit.glyph.warn ++ " {s} {s}", .{ @tagName(s.status), try Doc.single(a, s.problem.items) });
     } else if (s.status == .working) blk: {
         accent = pal.warning;
         if (s.running) |i| {
@@ -1565,17 +1555,18 @@ fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock) !void 
     const room = theme.strip(left, 0, available);
     var used = pal.write(room, y, 0, label, .{ .fg = if (s.status == .working and s.retry_at == 0 and !warning) pal.text else accent });
     if (s.status == .working and label.len != 0 and !warning and s.retry_at == 0) _ = pal.write(w, y, 0, flower(tick - s.began), .{ .fg = accent });
-    if (detail.len != 0) used = pal.write(room, y, used, detail, .{ .fg = pal.muted });
+    if (detail.len != 0) used = kit.dim(pal, room, y, used, detail);
     if (show_steer) {
-        if (used != 0 and reserved > steer.len + 1) used = pal.write(left, y, used, " ·", .{ .fg = pal.muted });
-        used = pal.write(left, y, used + @intFromBool(used != 0), steer, .{ .fg = pal.warning });
+        if (used != 0 and reserved > steer.len + 1) used = kit.separator(pal, left, y, used, .default) else used += @intFromBool(used != 0);
+        used = pal.write(left, y, used, steer, .{ .fg = pal.warning });
     }
     const known = dock.count - dock.unknown;
     if (dock.rows == 0 and known != 0 and left.width -| used >= 7) {
-        used = pal.write(left, y, used, try a.print("{s}bg {d}", .{ if (used == 0) "" else " · ", known }), .{ .fg = pal.muted });
+        if (used != 0) used = kit.separator(pal, left, y, used, .default);
+        used = kit.dim(pal, left, y, used, try a.print("bg {d}", .{known}));
     }
     if (hint.len > 0 and left.width -| used > 3) {
-        if (used != 0) used = pal.write(left, y, used, " · ", .{ .fg = pal.muted });
+        if (used != 0) used = kit.separator(pal, left, y, used, .default);
         used = pal.write(left, y, used, hint, .{ .fg = pal.focus });
     }
 }
@@ -1591,9 +1582,8 @@ pub fn viewer(s: *View, a: A, win: v.Window) !void {
         s.selection = .{};
         return;
     }
-    pal.bar(win, 0, pal.overlay_bg);
-    _ = pal.write(win, 0, 1, "Transcript", .{ .fg = pal.accent, .bg = pal.overlay_bg, .bold = true });
-    pal.rule(win, 1, pal.border);
+    kit.header(pal, win, 0, "Transcript", &.{});
+    kit.rule(pal, win, 1, pal.border, &.{});
     // Expanded until the viewer closes: selection and scrolling between frames
     // must see the rows painted here.
     s.fold = .expanded;
@@ -1608,11 +1598,12 @@ pub fn viewer(s: *View, a: A, win: v.Window) !void {
     s.viewer_from = .end;
     pal.selection(win, &s.selection, s);
     const y = win.height - 1;
-    const where = if (s.hidden_rows == 0) "" else try a.print("↑ {d}L · End ↓", .{s.hidden_rows});
-    const right = win.width -| theme.width(where);
-    if (where.len != 0 and right >= 2) _ = pal.write(win, y, right, where, .{ .fg = pal.focus });
-    const keys = if (s.feedback.items.len != 0) try Doc.single(a, s.feedback.items) else " ctrl+t thinking · y copy · Esc/q closes";
-    _ = pal.write(theme.strip(win, 0, if (where.len != 0 and right >= 2) right -| 2 else win.width), y, 0, keys, .{ .fg = pal.subtle });
+    const where = if (s.hidden_rows == 0) null else kit.hintsRight(pal, win, y, &.{ try a.print("↑ {d}L", .{s.hidden_rows}), "End ↓" }, 2, .default);
+    const keys = theme.strip(win, 0, if (where) |right| right - 2 else win.width);
+    if (s.feedback.items.len != 0)
+        _ = pal.write(keys, y, 0, try Doc.single(a, s.feedback.items), .{ .fg = pal.subtle })
+    else
+        _ = kit.hints(pal, keys, y, 1, &.{ "ctrl+t thinking", "y copy", "Esc/q closes" }, .default);
 }
 
 /// Paint the live frame bottom-anchored in `win`, the full terminal height:
@@ -1734,7 +1725,7 @@ fn expectBlank(w: v.Window, y: u16) !void {
 }
 
 fn expectRule(w: v.Window, y: u16) !void {
-    for (0..w.width) |x| try std.testing.expectEqualStrings("─", w.readCell(@intCast(x), y).?.char.grapheme);
+    for (0..w.width) |x| try std.testing.expectEqualStrings(kit.glyph.rule, w.readCell(@intCast(x), y).?.char.grapheme);
 }
 
 test "user and Bash have independent rails, text and fills; composer can opt into a solid background" {
@@ -1846,8 +1837,8 @@ test "Ctrl+R panel shows the query, the count and the newest matches above the s
     const w = try testWindow(a, 56, 16);
     try ui.render(a, w, &editor);
     const rows = [_][]const u8{
-        "History search  Ctrl+R/↑ older · ↓ newer · Enter edit …",
-        "› fix the failing test",
+        "History search    Ctrl+R/↑ older · ↓ newer · Enter edit",
+        kit.glyph.select ++ " fix the failing test",
         "zig build test --summary all",
     };
     // Idle with no feedback has no status row: the panel sits on the rule.

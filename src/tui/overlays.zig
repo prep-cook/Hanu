@@ -6,6 +6,7 @@ const v = @import("vaxis");
 const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
 const theme = @import("theme.zig");
+const kit = @import("ui.zig");
 const Doc = @import("render_text.zig");
 const Selection = @import("selection.zig");
 const View = @import("view.zig");
@@ -88,7 +89,7 @@ fn contextInfo(a: A, head: m.NodeId, b: m.Budget, blobs: usize, shell: m.ShellSn
     const fill = if (pct == 0) "<1%" else try a.print("{d}%", .{pct});
     const hit = if (b.cachePercent()) |rate| try a.print("{d}%", .{rate}) else "?";
     const provenance = if (f.users != b.lineage_users)
-        "\n▲ User counts differ · immutable execution facts remain in session.jsonl"
+        "\n" ++ kit.glyph.warn ++ " User counts differ · immutable execution facts remain in session.jsonl"
     else if (b.context_edits != 0)
         "\nEdited projection · immutable execution facts remain in session.jsonl"
     else
@@ -499,16 +500,14 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         .transcript => unreachable,
     };
     const badge = switch (o.kind) {
-        .tree, .logs => try frame.print(" {d}/{d} ", .{ @min(o.selected + 1, o.entryCount()), o.entryCount() }),
-        .context => " snapshot ",
+        .tree, .logs => try frame.print("{d}/{d}", .{ @min(o.selected + 1, o.entryCount()), o.entryCount() }),
+        .context => "snapshot",
         .help, .command, .transcript => "",
-        .pager => if (o.archive == null) " inline " else " archive ",
+        .pager => if (o.archive == null) "inline" else "archive",
     };
     if (win.height > 1) {
-        pal.bar(win, 0, pal.overlay_bg);
-        const end = pal.write(win, 0, 1, title, .{ .fg = pal.accent, .bg = pal.overlay_bg, .bold = true });
-        if (win.width -| end > badge.len + 1) _ = pal.write(win, 0, win.width - 1 - @as(u16, @intCast(badge.len)), badge, .{ .fg = pal.focus, .bg = pal.tool_bg });
-        if (win.height >= 4) pal.rule(win, 1, pal.border);
+        kit.header(pal, win, 0, title, &.{badge});
+        if (win.height >= 4) kit.rule(pal, win, 1, pal.border, &.{});
     }
     const old = o.selection.port;
     const resized = old.width != 0 and (o.height != win.height or old.width != win.width);
@@ -552,12 +551,9 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         for (o.top..o.entryCount()) |i| {
             if (y >= footer) break;
             const active = i == o.selected;
-            if (active) {
-                pal.bar(body, y, pal.selection_bg);
-                _ = pal.write(body, y, 0, "▸", .{ .fg = pal.focus, .bg = pal.selection_bg });
-            }
-            const row = theme.strip(body, 2, body.width);
-            const style: v.Style = .{ .fg = if (active) pal.text else pal.subtle, .bg = if (active) pal.selection_bg else .default };
+            const bg = kit.listRow(pal, body, y, active, .default);
+            const row = theme.strip(body, kit.item_x, body.width);
+            const style: v.Style = .{ .fg = if (active) pal.text else pal.subtle, .bg = bg };
             if (o.kind == .logs) {
                 try o.view.?.logRow(frame, row, y, o.rawIndex(i), style);
             } else try Doc.label(frame, pal, row, y, o.entries.items[i].label, style, links);
@@ -575,23 +571,29 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     o.selection.place(port);
     pal.selection(win, &o.selection, o);
     if (footer == win.height) return;
-    const hint = if (o.view != null and o.view.?.feedback.items.len != 0)
-        o.view.?.feedback.items
-    else if (o.kind == .logs and o.find.input != null)
-        try frame.print(" /{s} · # / command / retained output · Enter apply · Esc cancel", .{o.query().text()})
+    // Feedback and find messages are whole lines; everything else is key hints.
+    const feedback = if (o.view) |ui| ui.feedback.items else "";
+    const message = if (feedback.len != 0) feedback else if (o.picker()) null else try o.find.hint(frame);
+    if (message) |text| {
+        _ = pal.write(win, footer, 0, try Doc.single(frame, text), .{ .fg = pal.subtle });
+        return;
+    }
+    const q = try Doc.single(frame, o.query().text());
+    const keys: []const []const u8 = if (o.kind == .logs and o.find.input != null)
+        try frame.dupe([]const u8, &.{ try frame.print("/{s}", .{q}), "# / command / retained output", "Enter apply", "Esc cancel" })
     else if (o.kind == .logs)
-        try frame.print(" f {s} · /{s} (retained) · ↑/↓ · Enter log · c command · Esc/q closes", .{ if (o.only) @as([]const u8, "issues") else "all", o.query().text() })
+        try frame.dupe([]const u8, &.{ if (o.only) "f issues" else "f all", try frame.print("/{s} (retained)", .{q}), "↑/↓", "Enter log", "c command", "Esc/q closes" })
     else if (o.picker())
-        " ↑/↓ · PgUp/PgDn · Enter selects · Esc/q closes"
-    else if (try o.find.hint(frame)) |msg|
-        msg
-    else
-        try frame.print("{s}{s} y copy · / find · n/N next/prev · {s}", .{
-            if (o.backToLogs()) @as([]const u8, " b calls ·") else "",
-            if (o.kind == .pager and !o.background) @as([]const u8, " c command ·") else "",
-            if (o.back != null) @as([]const u8, "Esc back · q closes") else "PgUp/PgDn · Home/End · wheel · Esc/q closes",
-        });
-    _ = pal.write(win, footer, 0, try Doc.single(frame, hint), .{ .fg = pal.subtle });
+        &.{ "↑/↓", "PgUp/PgDn", "Enter selects", "Esc/q closes" }
+    else blk: {
+        var list: std.ArrayList([]const u8) = .empty;
+        if (o.backToLogs()) try list.append(frame, "b calls");
+        if (o.kind == .pager and !o.background) try list.append(frame, "c command");
+        try list.appendSlice(frame, &.{ "y copy", "/ find", "n/N next/prev" });
+        try list.appendSlice(frame, if (o.back != null) @as([]const []const u8, &.{ "Esc back", "q closes" }) else &.{ "PgUp/PgDn", "Home/End", "wheel", "Esc/q closes" });
+        break :blk list.items;
+    };
+    _ = kit.hints(pal, win, footer, 1, keys, .default);
 }
 
 test "fuzz overlay navigation, resize and bounded chunked pager" {
@@ -695,7 +697,7 @@ test "rewind picker moves the focus indicator and selection background on real v
             try t.expectEqual(if (active) pal.selection_bg else v.Color.default, cell.style.bg);
             try t.expectEqual(if (active) pal.text else pal.subtle, cell.style.fg);
             const indicator = vx.window().readCell(0, row).?;
-            try t.expectEqual(active, std.mem.eql(u8, indicator.char.grapheme, "▸"));
+            try t.expectEqual(active, std.mem.eql(u8, indicator.char.grapheme, kit.glyph.select));
             if (active) try t.expectEqual(pal.focus, indicator.style.fg);
             found += 1;
         }
@@ -747,7 +749,7 @@ test "logs reuse the rewind selector, show live call states and navigate by page
         if (i == 0) try t.expect(std.mem.endsWith(u8, text.items, "9ms · 2.0 KiB · 2L [log]"));
         try t.expectEqual(i == 6, v.Color.eql(w.readCell(2, y).?.style.bg, pal.selection_bg));
     }
-    try t.expectEqualStrings("▸", w.readCell(0, 8).?.char.grapheme);
+    try t.expectEqualStrings(kit.glyph.select, w.readCell(0, 8).?.char.grapheme);
     o.page = 3;
     for ([_]u21{ v.Key.up, v.Key.page_up, v.Key.home, v.Key.down, v.Key.page_down, v.Key.end }, [_]usize{ 5, 2, 0, 1, 4, 6 }) |k, i| {
         try t.expect(try o.key(.{ .codepoint = k }, false) == .none);
@@ -1173,7 +1175,7 @@ test "picker resize clamps top to the last full page and keeps the entire thumb 
             try t.expectEqual(top, p.top);
             try t.expect(p.top <= p.total -| p.height);
             if (p.thumb()) |bar| try t.expect(bar.y >= p.y and bar.y + bar.len <= p.y + p.height);
-            try t.expectEqualStrings("▸", tall.readCell(0, @intCast(p.y + o.selected - top)).?.char.grapheme);
+            try t.expectEqualStrings(kit.glyph.select, tall.readCell(0, @intCast(p.y + o.selected - top)).?.char.grapheme);
         }
     }
 }
@@ -1280,7 +1282,7 @@ test "tiny modal windows keep one usable row, not just the title and metadata" {
         for (1..5) |rows| for (1..33) |cols| {
             const win = w.child(.{ .height = @intCast(rows), .width = @intCast(cols) });
             try o.render(a, win, ui.palette());
-            try t.expectEqualStrings(if (kind == .logs) "▸" else "X", win.readCell(0, o.selection.port.y).?.char.grapheme);
+            try t.expectEqualStrings(if (kind == .logs) kit.glyph.select else "X", win.readCell(0, o.selection.port.y).?.char.grapheme);
         };
     }
 }

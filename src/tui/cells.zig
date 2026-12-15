@@ -8,6 +8,7 @@ const Doc = @import("render_text.zig");
 const command = @import("command.zig");
 const Selection = @import("selection.zig");
 const theme = @import("theme.zig");
+const kit = @import("ui.zig");
 const A = std.mem.Allocator;
 const mem = std.mem;
 
@@ -171,13 +172,6 @@ pub const Head = struct {
     branch: []const u8 = "",
 };
 
-pub const frame_ms = 250;
-
-pub fn flower(ms: i64) []const u8 {
-    const frames = [_][]const u8{ "·", "✢", "✳", "∗", "✻", "✽", "✻", "∗", "✳", "✢" };
-    return frames[@intCast(@mod(@divFloor(ms, frame_ms), frames.len))];
-}
-
 pub fn bytes(a: A, n: u64) ![]const u8 {
     if (n < 1024) return a.print("{d} B", .{n});
     const mib = n >= 1024 * 1024;
@@ -254,7 +248,7 @@ const Body = struct {
 };
 
 fn expand(a: A, n: usize, earlier: bool, size: []const u8) ![]const u8 {
-    return a.print("… +{d} {s}{s}{s} (ctrl+o to expand)", .{ n, if (earlier) "earlier " else "", if (n == 1) "line" else "lines", size });
+    return a.print(kit.glyph.ellipsis ++ " +{d} {s}{s}{s} (ctrl+o to expand)", .{ n, if (earlier) "earlier " else "", if (n == 1) "line" else "lines", size });
 }
 
 fn bashBody(b: *const Block, c: Ctx) !Body {
@@ -312,7 +306,7 @@ fn bashBody(b: *const Block, c: Ctx) !Body {
     if (fold == .expanded or (n <= ok_lines and b.archive == null)) return .{ .head = n, .text = quiet };
     const head = @min(n, ok_lines);
     const size = if (b.archive != null) try c.a.print(" · {s}", .{try bytes(c.a, b.total)}) else "";
-    const more = if (n > head) try expand(c.a, n - head, false, size) else try c.a.print("… {s} (ctrl+o to expand)", .{size[" · ".len..]});
+    const more = if (n > head) try expand(c.a, n - head, false, size) else try c.a.print(kit.glyph.ellipsis ++ " {s} (ctrl+o to expand)", .{size[kit.glyph.sep.len..]});
     return .{ .head = head, .fold = .{ .text = more, .style = .{ .fg = pal.muted } }, .text = quiet };
 }
 
@@ -329,13 +323,14 @@ fn compact(b: *const Block, c: Ctx) !?[]const u8 {
     return try c.a.print(" · {s} · {s}", .{ what, try secs(c.a, b.ms) });
 }
 
-fn dot(b: *const Block, pal: *const theme.Palette) struct { []const u8, v.Color } {
+fn status(b: *const Block) kit.Status {
     return switch (b.state) {
-        .queued, .not_started => .{ "○", pal.muted },
-        .running => .{ "●", pal.warning },
-        .ok => .{ "●", if (b.log_incomplete) pal.@"error" else pal.success },
-        .cancelled => .{ "●", pal.muted },
-        else => .{ "●", pal.@"error" },
+        .queued, .not_started => .pending,
+        .running => .running,
+        .ok => if (b.log_incomplete) .failed else .done,
+        .cancelled => .cancelled,
+        .unknown => .unknown,
+        .failed, .timed_out => .failed,
     };
 }
 
@@ -419,7 +414,7 @@ pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
     if (k >= try bodyCount(b, c)) return; // breathing room
     if (k >= b.lines()) {
         // The assistant's incomplete marker.
-        _ = pal.write(w, y, 2, m.feedback.incomplete, .{ .fg = pal.muted });
+        _ = kit.dim(pal, w, y, 2, m.feedback.incomplete);
         return;
     }
     const row = b.doc.rows.items[k];
@@ -428,41 +423,36 @@ pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
         .divider => {
             // A warning is transcript content: reflow it instead of ellipsizing away the changes.
             const text = b.doc.text.items[row.start..row.end];
-            const x = (w.width -| theme.width(text)) / 2;
-            const color = if (b.edit_warning) pal.warning else pal.muted;
-            const rule: v.Style = .{ .fg = if (b.edit_warning) pal.warning else pal.border };
-            pal.fill(w, y, 0, x -| 1, "─", rule);
-            const edge = pal.write(w, y, x, text, .{ .fg = color });
-            pal.fill(w, y, edge +| 1, w.width, "─", rule);
+            kit.divider(pal, w, y, text, if (b.edit_warning) pal.warning else pal.border, if (b.edit_warning) pal.warning else pal.muted);
         },
         .user => {
             const bg = pal.user_bg;
             if (bg != .default) pal.bar(w, y, bg);
-            if (k == 0) _ = pal.write(w, y, 0, "❯", .{ .fg = pal.user_border, .bg = bg, .bold = true });
+            if (k == 0) _ = pal.write(w, y, 0, kit.glyph.prompt, .{ .fg = pal.user_border, .bg = bg, .bold = true });
             b.doc.paint(pal, out, y, row, .{ .fg = pal.user_fg, .bg = bg }, c.links);
             if (b.original_user != null and k == 0) {
                 _ = pal.write(out, y, 0, mem.sliceTo(b.doc.text.items[0..row.end], ' '), .{ .fg = pal.user_border, .bg = bg, .bold = true });
             }
         },
         .assistant => {
-            if (k == 0) _ = pal.write(w, y, 0, "◆", .{ .fg = pal.accent });
+            if (k == 0) _ = pal.write(w, y, 0, kit.glyph.assistant, .{ .fg = pal.accent });
             b.doc.paint(pal, out, y, row, .{ .fg = pal.text }, c.links);
         },
         .effects => {
-            if (k == 0) _ = pal.write(w, y, 0, "▲", .{ .fg = pal.@"error" });
+            if (k == 0) _ = pal.write(w, y, 0, kit.glyph.warn, .{ .fg = pal.@"error" });
             b.doc.paint(pal, out, y, row, .{ .fg = pal.@"error" }, c.links);
         },
         .background => {
-            if (k == 0) _ = pal.write(w, y, 0, "◇", .{ .fg = pal.muted });
+            if (k == 0) _ = pal.write(w, y, 0, kit.glyph.background, .{ .fg = pal.muted });
             b.doc.paint(pal, out, y, row, .{ .fg = pal.subtle }, c.links);
         },
         .interruption => {
-            if (k == 0) _ = pal.write(w, y, elbow_x, "⎿", .{ .fg = pal.muted });
+            if (k == 0) _ = kit.dim(pal, w, y, elbow_x, kit.glyph.elbow);
             b.doc.paint(pal, out, y, row, .{ .fg = pal.muted }, c.links);
         },
         .summary => b.doc.paint(pal, out, y, row, .{ .fg = pal.muted }, c.links),
         .thought => {
-            _ = pal.write(w, y, 2, "│", .{ .fg = pal.border });
+            _ = pal.write(w, y, 2, kit.glyph.gutter, .{ .fg = pal.border });
             b.doc.paint(pal, out, y, row, .{ .fg = pal.subtle, .italic = true }, c.links);
         },
         else => b.doc.paint(pal, out, y, row, .{ .fg = pal.subtle }, c.links),
@@ -472,9 +462,9 @@ pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
 fn caption(c: Ctx, w: v.Window, y: u16, b: *const Block) !void {
     const pal = c.pal;
     const key: []const u8 = if (c.fold == .expanded) "ctrl+t" else "ctrl+o";
-    const label = if (thoughtOpen(b, c)) "✻ Thought" else try c.a.print("✻ Thought · {s} ({s})", .{ try bytes(c.a, b.doc.text.items.len), key });
-    const x = pal.write(w, y, 0, label, .{ .fg = pal.muted });
-    if (b.incomplete) _ = pal.write(w, y, x, " · " ++ m.feedback.incomplete, .{ .fg = pal.muted });
+    const label = if (thoughtOpen(b, c)) kit.glyph.thought ++ " Thought" else try c.a.print(kit.glyph.thought ++ " Thought · {s} ({s})", .{ try bytes(c.a, b.doc.text.items.len), key });
+    const x = kit.dim(pal, w, y, 0, label);
+    if (b.incomplete) _ = kit.dim(pal, w, y, kit.separator(pal, w, y, x, .default), m.feedback.incomplete);
 }
 
 /// The session header: the chick and three lines at 40 columns or more, one line below.
@@ -485,7 +475,7 @@ fn paintHeader(c: Ctx, w: v.Window, y: u16, j: usize) !void {
     const place = if (h.branch.len == 0) h.cwd else try c.a.print("{s} ({s})", .{ h.cwd, h.branch });
     if (w.width < chick_min) {
         if (j != 0) return;
-        var x = pal.write(w, y, 0, "◆ ", .{ .fg = pal.accent });
+        var x = pal.write(w, y, 0, kit.glyph.assistant ++ " ", .{ .fg = pal.accent });
         x = pal.write(w, y, x, name, .{ .fg = pal.text, .bold = true });
         _ = pal.write(w, y, x, try c.a.print("  {s} · {s} · {s}", .{ h.model, h.effort, place }), .{ .fg = pal.subtle });
         return;
@@ -506,12 +496,13 @@ fn paintHeader(c: Ctx, w: v.Window, y: u16, j: usize) !void {
 fn paintBash(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
     const pal = c.pal;
     if (b.more != 0) {
-        _ = pal.write(w, y, 2, try c.a.print("+{d} queued", .{b.more}), .{ .fg = pal.muted });
+        _ = kit.dim(pal, w, y, 2, try c.a.print("+{d} queued", .{b.more}));
         return;
     }
     if (j == 0) {
-        const glyph, const color = dot(b, pal);
-        _ = pal.write(w, y, 0, glyph, .{ .fg = color });
+        const dot = kit.mark(pal, status(b));
+        const color = dot.color;
+        _ = pal.write(w, y, 0, dot.glyph, .{ .fg = color });
         const live = b.state == .queued or b.state == .not_started;
         var x = pal.write(w, y, 2, "Bash", .{ .fg = if (live) pal.muted else pal.text, .bold = !live });
         x = pal.write(w, y, x, "(", .{ .fg = pal.muted });
@@ -523,7 +514,7 @@ fn paintBash(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
     const p = try bashBody(b, c);
     var k = j - 1;
     if (k >= p.count()) return;
-    if (k == 0 and p.elbow) _ = pal.write(w, y, elbow_x, "⎿", .{ .fg = pal.muted });
+    if (k == 0 and p.elbow) _ = kit.dim(pal, w, y, elbow_x, kit.glyph.elbow);
     const out = theme.strip(w, body_x, w.width);
     if (p.label) |label| {
         if (k == 0) {

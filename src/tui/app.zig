@@ -1153,6 +1153,7 @@ test {
     _ = @import("cells.zig");
     _ = @import("region.zig");
     _ = @import("slash.zig");
+    _ = @import("ui.zig");
     _ = @import("render_text.zig");
     _ = media;
     _ = input;
@@ -3027,7 +3028,8 @@ test "the slash popup opens upward on the composer rule, capped at rows - 6; the
     try t.expectEqualStrings(footer, try screenRow(a, win, 15));
     try t.expectEqualStrings("❯ /", try screenRow(a, win, 13));
     // Ten rows: the list fills rows 2..11 above the rule on row 12, starting at its first group.
-    try t.expectEqualStrings("Session", try screenRow(a, win, 2));
+    // The first row carries the keys flush right.
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 2), "Session ") and std.mem.endsWith(u8, try screenRow(a, win, 2), "Esc close"));
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 3), "❯ /clear"));
     try t.expectEqual(s.view.palette().selection_bg, win.readCell(71, 3).?.style.bg);
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /theme"));
@@ -3036,7 +3038,7 @@ test "the slash popup opens upward on the composer rule, capped at rows - 6; the
     // A narrower filter shrinks it to its rows.
     try s.editor.set(s.a, "/co");
     try s.view.render(a, win, &s.editor);
-    try t.expectEqualStrings("View", try screenRow(a, win, 9));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 9), "View "));
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "❯ /context"));
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /copy"));
     try t.expectEqual(9, s.view.live_top);

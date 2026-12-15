@@ -502,13 +502,13 @@ def check_hierarchy():
         assert '1/1' in full()[0][0]
         send(b'\rc')
         copied(b'y', commands[41])
-        send(b'\x1b', '▸'.encode())  # wait for the picker, not a pending diff or the Esc deadline
+        send(b'\x1b', '❯'.encode())  # wait for the picker, not a pending diff or the Esc deadline
         restored = full()[0]
         assert '1/1' in restored[0] and '#41 exit=1' in restored[2] and 'f issues' in restored[-1] and '/missing41' in restored[-1]
         send(b'f/\x1b[200~cbfqynN/\x1b[201~')
         empty = full()[0]
         assert '0/0' in empty[0] and 'cbfqynN/' in empty[-1] and not any(' $' in row for row in empty)
-        send(b'\x1b', '▸'.encode())
+        send(b'\x1b', '❯'.encode())
         assert '/missing41' in full()[0][-1]
         send(b'/ARCHIVE-MIDDLE-62')
         assert '0/0' in full()[0][0], 'the list must not walk unretained spill data'
@@ -526,7 +526,7 @@ def check_hierarchy():
         header = '\n'.join(full()[0])
         assert 'FIRST-62' in header and 'bytes 0..524288' in header
         send(b'\x1b[F', b'LAST-62')
-        send(b'\x1b', '▸'.encode())  # wait for the picker, not a pending diff or the Esc deadline
+        send(b'\x1b', '❯'.encode())  # wait for the picker, not a pending diff or the Esc deadline
         restored = full()[0]
         assert '1/1' in restored[0] and '#62 OK' in restored[2] and '/#62' in restored[-1]
         close()

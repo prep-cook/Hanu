@@ -3,6 +3,7 @@
 const std = @import("std");
 const v = @import("vaxis");
 const theme = @import("theme.zig");
+const kit = @import("ui.zig");
 const mem = std.mem;
 
 pub const Group = enum {
@@ -69,6 +70,9 @@ pub fn completion(c: *const Command, draft: []const u8, buf: []u8) []const u8 {
 
 /// Description column.
 const about_x = 18;
+
+/// Keys shown flush right on the popup's first row, trailing ones dropped to fit.
+const keys = [_][]const u8{ "↑/↓ select", "Tab complete", "Enter run", "Esc close" };
 
 pub const Popup = struct {
     /// Index of the selected match.
@@ -156,27 +160,31 @@ pub const Popup = struct {
         at = 0;
         i = 0;
         last = null;
+        // The first row's end and background, for the key hint.
+        var first: struct { end: u16 = 0, bg: v.Color = .default } = .{};
         for (&registry) |*c| if (matches(draft, c)) {
             if (last != c.group) {
-                if (at >= p.top and at < p.top + height)
-                    _ = pal.write(w, y + @as(u16, @intCast(at - p.top)), 0, c.group.title(), .{ .fg = pal.muted });
+                if (at >= p.top and at < p.top + height) {
+                    const end = kit.dim(pal, w, y + @as(u16, @intCast(at - p.top)), 0, c.group.title());
+                    if (at == p.top) first = .{ .end = end };
+                }
                 at += 1;
             }
             last = c.group;
             if (at >= p.top and at < p.top + height) {
                 const row = y + @as(u16, @intCast(at - p.top));
                 const chosen = i == p.selected;
-                const bg: v.Color = if (chosen) pal.selection_bg else .default;
-                if (chosen) {
-                    pal.bar(w, row, bg);
-                    _ = pal.write(w, row, 0, "❯", .{ .fg = pal.focus, .bg = bg, .bold = true });
-                }
-                const end = pal.write(w, row, 2, c.name, .{ .fg = pal.text, .bg = bg, .bold = chosen });
-                _ = pal.write(w, row, @max(about_x, end + 2), c.about, .{ .fg = pal.subtle, .bg = bg });
+                const bg = kit.listRow(pal, w, row, chosen, .default);
+                const end = kit.columns(pal, w, row, &.{
+                    .{ .x = kit.item_x, .text = c.name, .style = .{ .fg = pal.text, .bg = bg, .bold = chosen } },
+                    .{ .x = about_x, .text = c.about, .style = .{ .fg = pal.subtle, .bg = bg } },
+                });
+                if (at == p.top) first = .{ .end = end, .bg = bg };
             }
             at += 1;
             i += 1;
         };
+        _ = kit.hintsRight(pal, w, y, &keys, first.end + 2, first.bg);
     }
 };
 
@@ -228,7 +236,7 @@ test "a short popup scrolls with the selection and shows its group header" {
     _ = p.active("/", false);
     p.paint(pal, w, 0, 4, "/");
     try t.expectEqualStrings("S", w.readCell(0, 0).?.char.grapheme); // "Session"
-    try t.expectEqualStrings("❯", w.readCell(0, 1).?.char.grapheme);
+    try t.expectEqualStrings(kit.glyph.select, w.readCell(0, 1).?.char.grapheme);
     try t.expectEqual(pal.selection_bg, w.readCell(30, 1).?.style.bg);
     try t.expectEqualStrings("r", w.readCell(about_x, 1).?.char.grapheme); // "rewind to an empty history"
     // Moving into the next group scrolls its header into view above the selection.
@@ -238,5 +246,5 @@ test "a short popup scrolls with the selection and shows its group header" {
     try t.expectEqualStrings("M", w.readCell(0, 2).?.char.grapheme); // "Model & settings"
     try t.expectEqualStrings("/", w.readCell(2, 3).?.char.grapheme); // "/theme"
     try t.expectEqualStrings("t", w.readCell(3, 3).?.char.grapheme);
-    try t.expectEqualStrings("❯", w.readCell(0, 3).?.char.grapheme);
+    try t.expectEqualStrings(kit.glyph.select, w.readCell(0, 3).?.char.grapheme);
 }
