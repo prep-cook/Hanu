@@ -440,6 +440,14 @@ fn skillPrompt(a: A, skills: []const []const u8, line: []const u8) !?[]const u8 
     return null;
 }
 
+/// `/compact [FOCUS]` is an ordinary user turn at the end of the history. The
+/// model edits its own context; the host never summarizes or rewrites it.
+fn compactPrompt(a: A, line: []const u8) !?[]const u8 {
+    const focus = localArg(line, "/compact") orelse return null;
+    const ask = "Compact your context now: rewrite $HANU_CONTEXT_FILE as a shorter history that keeps what you still need.";
+    return if (focus.len == 0) ask else try a.print("{s} Keep what matters for: {s}", .{ ask, focus });
+}
+
 const theme_usage = "/theme [main|moon|dawn|mist] or /theme NAME (Tab)";
 
 fn localArg(line: []const u8, name: []const u8) ?[]const u8 {
@@ -505,7 +513,7 @@ fn submit(s: *App, raw: []const u8) !void {
         var help: Overlay = .{ .a = s.a, .kind = .help, .view = &s.view };
         errdefer help.deinit();
         try help.body.replace(s.a, "/retry [on|off|status] · /clear · /skill NAME (Tab) · " ++ theme_usage ++ " · /help\n" ++
-            "/rewind [ID] · /branch NAME [ID] · /context · /segment · /image PATH\n" ++
+            "/rewind [ID] · /branch NAME [ID] · /context · /compact [FOCUS] · /segment · /image PATH\n" ++
             "/resume switch session: type to search · Enter resume · Space preview · Ctrl+R rename · Ctrl+A all projects · Esc clear/close · /rename [NAME]\n" ++
             "/rewind, /branch and /clear: " ++ m.feedback.workspace ++ "\n" ++
             "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
@@ -569,7 +577,7 @@ fn submit(s: *App, raw: []const u8) !void {
             const msg = if (std.mem.eql(u8, line, "/skill") or std.mem.startsWith(u8, line, "/skill "))
                 (try skillPrompt(temp.allocator(), s.skills, line)) orelse return s.note("Type /skill and press Tab to complete a skill name")
             else
-                raw;
+                (try compactPrompt(temp.allocator(), line)) orelse raw;
             if (msg.len > input.Editor.limit or raw.len > input.Editor.limit) return s.note("Message exceeds 64 KiB; not sent");
             if (s.worker != null or s.engine.steered != 0 or s.engine.queue.inputTail(s.io) != 0) {
                 cmd = .{ .enqueue = .{ .text = msg, .raw = if (msg.ptr == raw.ptr) null else raw } };
@@ -1693,6 +1701,61 @@ test "wake hints coalesce on a full pipe, drain to WouldBlock, and distinguish c
     try t.expectEqual(1, try posix.poll(&poll, 0));
     try t.expectError(error.WakeClosed, s.drainWake(poll[0].revents));
     try t.expectError(error.WakeClosed, s.drainWake(posix.POLL.IN)); // read EOF
+}
+
+test "/compact [focus] sends one user turn asking for a context edit, or queues it like a typed message while busy" {
+    const t = std.testing;
+    const ask = "Compact your context now: rewrite $HANU_CONTEXT_FILE as a shorter history that keeps what you still need.";
+    const Trace = struct {
+        users: usize = 0,
+        text: std.ArrayList(u8) = .empty,
+
+        fn receive(ptr: *anyopaque, e: rt.Report) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (e == .user) {
+                self.users += 1;
+                self.text.clearRetainingCapacity();
+                try self.text.appendSlice(t.allocator, e.user);
+            }
+            if (e == .connecting) return error.StopBeforeTransport;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var trace: Trace = .{};
+    defer trace.text.deinit(t.allocator);
+    const env = std.process.Environ.Map.init(t.allocator);
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .interactive = true,
+        .link = .{ .url = "http://fixture.invalid", .key = "fixture" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{ .ptr = &trace, .receive = Trace.receive });
+    defer engine.deinit();
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    defer s.stop();
+    const cases = [_][2][]const u8{
+        .{ "/compact", ask },
+        .{ "  /compact keep the test plan \n", ask ++ " Keep what matters for: keep the test plan" },
+        .{ "/compacted", "/compacted" }, // not the command
+    };
+    for (cases, 1..) |c, n| {
+        try s.submit(c[0]);
+        s.worker.?.await(t.io);
+        try t.expect(try s.joinFinished());
+        try t.expectEqual(n, trace.users);
+        try t.expectEqualStrings(c[1], trace.text.items);
+    }
+    s.worker = .{ .any_future = null, .result = {} };
+    defer s.worker = null;
+    try s.submit("/compact keep the test plan");
+    try t.expectEqual(3, trace.users);
+    const queued = engine.queue.popCommand(s.io).?;
+    defer queued.release(s.a);
+    try t.expectEqualStrings(ask ++ " Keep what matters for: keep the test plan", queued.data.command.enqueue.text);
+    try t.expectEqualStrings("/compact keep the test plan", queued.data.command.enqueue.raw.?);
+    try t.expect(engine.queue.popCommand(s.io) == null);
 }
 
 test "submit keeps draft bytes and cursor on rejection, clears only after acceptance" {
@@ -3866,16 +3929,18 @@ test "the slash popup opens upward on the composer rule, capped at rows - 6; the
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 3), "❯ /clear"));
     try t.expectEqual(s.view.palette().selection_bg, win.readCell(71, 3).?.style.bg);
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 6), "  /resume"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /ack-effects"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "Model & settings"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 9), "  /compact"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /ack-effects"));
     try t.expectEqual(2, s.view.live_top);
     // A narrower filter shrinks it to its rows.
     try s.editor.set(s.a, "/co");
     try s.view.render(a, win, &s.editor);
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 9), "View "));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "❯ /context"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 7), "Session "));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 8), "❯ /compact"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 9), "View"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /context"));
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /copy"));
-    try t.expectEqual(9, s.view.live_top);
+    try t.expectEqual(7, s.view.live_top);
 }
 
 test "/resume: a Ctrl-click that arrives after the preview closed copies a live link" {

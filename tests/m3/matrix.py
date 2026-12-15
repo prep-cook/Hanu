@@ -23,6 +23,18 @@ def prefix():
         assert len(lab.wires)==3 and c!=lab.wires[1][0] and roles==[('user','ONE'),('assistant','answer-1'),('user','THREE')]
 
 
+def compact():
+    ask='Compact your context now: rewrite $HANU_CONTEXT_FILE as a shorter history that keeps what you still need.'
+    def reply(b,i,conn):return one('resp_'+str(i),answer('answer-'+str(i)))
+    with Lab('compact',reply,mode='sse') as lab, Terminal('compact') as term:
+        term.submit('ONE');term.submit('/compact keep the test plan')
+        (_,b1),(_,b2)=lab.wires;n=len(b1['input']);tail=b2['input'][n:]
+        fact(f'compact: request 2 adds {[(v.get("role"),v.get("content")) for v in tail]!r} after {n} unchanged items')
+        assert len(lab.wires)==2 and {k:v for k,v in b2.items() if k!='input'}=={k:v for k,v in b1.items() if k!='input'}
+        assert b2['input'][:n]==b1['input'] and [v.get('role') for v in tail]==['assistant','user']
+        assert users(b2)==['ONE',ask+' Keep what matters for: keep the test plan']
+
+
 def live():
     baseline=project/'baseline';baseline.mkdir();dirty=project/'dirty';dirty.mkdir();pids=dirty/'pids';probe=P('/tmp/project/turn3.result')
     def reply(b,i,c):
@@ -307,7 +319,7 @@ def jsonl_stdin_modes():
 
 if __name__=='__main__':
     setup()
-    cases = {'live':live, 'prefix':prefix, 'segment':segmentation, 'hard':hard, 'drops':drops,
+    cases = {'live':live, 'prefix':prefix, 'compact':compact, 'segment':segmentation, 'hard':hard, 'drops':drops,
              'cwd':stable_start_dir_across_cd, 'diagnosis':diagnosis_survives_commit, 'effects':no_effect_replay,
              'jsonl_multi_turn':jsonl_multi_turn, 'jsonl_stdin_modes':jsonl_stdin_modes}
     cases[sys.argv[1]]()
