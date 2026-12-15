@@ -411,7 +411,7 @@ pub const Cols = struct {
 
 /// One row: title, ID, role, model, last activity, state.
 fn paintRow(pal: *const theme.Palette, w: v.Window, y: u16, cols: Cols, wd: Widths, e: Entry, bg: v.Color, active: bool) void {
-    const unavailable = e.state == .busy or e.state == .foreign;
+    const unavailable = e.state != .free;
     const quiet: v.Color = if (unavailable) pal.muted else pal.subtle;
     const title_fg = if (unavailable) pal.muted else if (active or e.name != null) pal.text else pal.subtle;
     const text = e.title();
@@ -462,17 +462,18 @@ pub fn render(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, feed
         _ = pal.write(win, footer, 1, try Doc.single(a, feedback), .{ .fg = pal.subtle });
         return;
     }
-    var end: u16 = 1;
+    // `esc` first: a long filter is cut before it, never over it.
+    const esc = kit.hintsRight(pal, win, footer, &.{"esc"}, 0, .default) orelse win.width;
+    const left = theme.strip(win, 0, esc -| 2);
     if (s.query_len == 0) {
-        end = kit.hints(pal, win, footer, 1, &.{ "type to filter", "enter resume" }, .default);
+        _ = kit.hints(pal, left, footer, 1, &.{ "type to filter", "enter resume" }, .default);
     } else {
-        end = kit.hints(pal, win, footer, 1, &.{"filter"}, .default);
-        end = pal.write(win, footer, end + 1, s.query(), .{ .fg = pal.text });
-        if (end < win.width) win.showCursor(end, footer);
-        end = kit.separator(pal, win, footer, end, .default);
-        end = kit.hints(pal, win, footer, end, &.{"enter resume"}, .default);
+        var end = kit.hints(pal, left, footer, 1, &.{"filter"}, .default);
+        end = pal.write(left, footer, end + 1, s.query(), .{ .fg = pal.text });
+        if (end < left.width) win.showCursor(end, footer);
+        end = kit.separator(pal, left, footer, end, .default);
+        _ = kit.hints(pal, left, footer, end, &.{"enter resume"}, .default);
     }
-    _ = kit.hintsRight(pal, win, footer, &.{"esc"}, end + 2, .default);
 }
 
 const testing = std.testing;
@@ -715,4 +716,21 @@ test "resume picker: a long list scrolls with the selection" {
     try s.render(a, w, pal, "");
     try testing.expectEqualStrings("s29", s.chosen().?.id);
     try testing.expectEqual(25, s.top);
+}
+
+test "resume picker: the current row is dim, and esc stays in view past a long filter at 40 columns" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    const list = sample();
+    var s = try init(testing.allocator, &list, "me000000", noon);
+    defer s.deinit();
+    const w = try testWindow(a, 40, 12);
+    try s.render(a, w, pal, "");
+    try testing.expectEqual(pal.muted, w.readCell(kit.item_x, 2).?.style.fg);
+    _ = try s.key(.{ .codepoint = 'x', .text = "a filter far longer than this footer" }, true);
+    try s.render(a, w, pal, "");
+    const footer = try rowText(a, w, 11);
+    try testing.expect(mem.startsWith(u8, footer, " filter a filter") and mem.endsWith(u8, footer, "  esc"));
 }
