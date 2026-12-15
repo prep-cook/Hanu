@@ -41,12 +41,13 @@ pub const registry = [_]Command{
     .{ .name = "/resume", .group = .session, .about = "switch to another session here" },
     .{ .name = "/rename", .group = .session, .args = .optional, .about = "[NAME] · name this session" },
     .{ .name = "/segment", .group = .session, .about = "start a fresh provider segment" },
-    .{ .name = "/compact", .group = .session, .args = .optional, .about = "[FOCUS] · ask the model to compact its context" },
     .{ .name = "/cancel", .group = .session, .about = "stop the current turn" },
     .{ .name = "/ack-effects", .group = .session, .about = "unlock after checking effects" },
     .{ .name = "/theme", .group = .settings, .args = .optional, .about = "[NAME] · switch the colour theme" },
     .{ .name = "/retry", .group = .settings, .args = .optional, .about = "[on|off|status] · automatic retry", .subs = &.{ "status", "on", "off" } },
     .{ .name = "/context", .group = .view, .about = "what the model sees" },
+    // After /context: `/co` Enter must open the free view, not send a model turn.
+    .{ .name = "/compact", .group = .view, .args = .optional, .about = "[FOCUS] · ask the model to compact its context" },
     .{ .name = "/logs", .group = .view, .about = "pick a Bash call" },
     .{ .name = "/copy", .group = .view, .args = .optional, .about = "[code|bash] · copy the last answer", .subs = &.{ "code", "bash" } },
     .{ .name = "/pager", .group = .view, .args = .optional, .about = "[bg-ID] · open output in the pager" },
@@ -205,11 +206,9 @@ test "the popup filters by prefix, wraps its selection and never selects a heade
     // A new filter starts again at its first match.
     p.move("/", true);
     try t.expect(p.active("/co", false));
-    try t.expectEqualStrings("/compact", p.selection("/co").?.name);
+    try t.expectEqualStrings("/context", p.selection("/co").?.name);
     try t.expectEqual(3, Popup.count("/co"));
-    try t.expectEqual(5, Popup.rows("/co"));
-    try t.expectEqual(Group.session, find("/compact").?.group);
-    try t.expectEqual(Args.optional, find("/compact").?.args);
+    try t.expectEqual(4, Popup.rows("/co"));
     for ([_][]const u8{ "", "x", "/theme ", "/a\nb", "/nothing" }) |draft| try t.expect(!p.active(draft, false));
     // The session commands: /re still completes to /rewind first.
     try t.expectEqual(Group.session, find("/resume").?.group);
@@ -224,6 +223,17 @@ test "the popup filters by prefix, wraps its selection and never selects a heade
     try t.expect(!p.active("/he", false));
     try t.expect(p.active("/h", false));
     try t.expect(p.active("/he", false));
+}
+
+test "/co selects the free /context view first; /com selects /compact" {
+    const t = std.testing;
+    var p: Popup = .{};
+    try t.expect(p.active("/co", false));
+    try t.expectEqualStrings("/context", p.selection("/co").?.name);
+    try t.expect(p.active("/com", false));
+    try t.expectEqualStrings("/compact", p.selection("/com").?.name);
+    try t.expectEqual(1, Popup.count("/com"));
+    try t.expectEqual(Args.optional, find("/compact").?.args);
 }
 
 test "Tab adds a space when an argument must or may follow a complete name" {
@@ -251,7 +261,7 @@ test "a short popup scrolls with the selection and shows its group header" {
     try t.expectEqual(pal.selection_bg, w.readCell(30, 1).?.style.bg);
     try t.expectEqualStrings("r", w.readCell(about_x, 1).?.char.grapheme); // "rewind to an empty history"
     // Moving into the next group scrolls its header into view above the selection.
-    for (0..9) |_| p.move("/", true);
+    for (0..8) |_| p.move("/", true);
     screen.clear();
     p.paint(pal, w, 0, 4, "/");
     try t.expectEqualStrings("M", w.readCell(0, 2).?.char.grapheme); // "Model & settings"

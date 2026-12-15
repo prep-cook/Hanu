@@ -3929,18 +3929,17 @@ test "the slash popup opens upward on the composer rule, capped at rows - 6; the
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 3), "❯ /clear"));
     try t.expectEqual(s.view.palette().selection_bg, win.readCell(71, 3).?.style.bg);
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 6), "  /resume"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 9), "  /compact"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /ack-effects"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /ack-effects"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "Model & settings"));
     try t.expectEqual(2, s.view.live_top);
     // A narrower filter shrinks it to its rows.
     try s.editor.set(s.a, "/co");
     try s.view.render(a, win, &s.editor);
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 7), "Session "));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 8), "❯ /compact"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 9), "View"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /context"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 8), "View "));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 9), "❯ /context"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /compact"));
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /copy"));
-    try t.expectEqual(7, s.view.live_top);
+    try t.expectEqual(8, s.view.live_top);
 }
 
 test "/resume: a Ctrl-click that arrives after the preview closed copies a live link" {
