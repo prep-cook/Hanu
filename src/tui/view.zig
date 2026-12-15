@@ -13,6 +13,7 @@ const theme = @import("theme.zig");
 const media = @import("media.zig");
 const Editor = @import("input.zig").Editor;
 const cells = @import("cells.zig");
+const Popup = @import("slash.zig").Popup;
 const Block = cells.Block;
 const Kind = cells.Kind;
 const Issue = cells.Issue;
@@ -74,6 +75,9 @@ commit: struct { block: usize = 0, row: usize = 0 } = .{},
 published_upto: usize = 0,
 head: ?m.NodeId = null,
 live_top: u16 = 0, // first row of the last live frame
+/// The `/` popup above the composer.
+slash: Popup = .{},
+popup_rows: u16 = 0, // rows of the popup in the last live frame
 laid_blocks: usize = 0, // immutable prefix of the published layout
 turn_start: usize = 0,
 batch_start: usize = 0,
@@ -1616,6 +1620,7 @@ pub fn viewer(s: *View, a: A, win: v.Window) !void {
 /// composer between its rules and the footer. `live_top` is its first row.
 pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     s.live_top = win.height;
+    s.popup_rows = 0;
     if (win.height == 0 or win.width == 0) return;
     const pal = s.palette();
     pal.canvas(win);
@@ -1623,7 +1628,12 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     const tick = s.now();
     const cwd = try s.shortCwd(a);
     const model = try Doc.single(a, s.model);
-    const edge = try s.composer(a, win, editor) + 1;
+    const rule = try s.composer(a, win, editor) + 1;
+    // The popup sits on the composer's top rule, capped at rows - 6.
+    const draft = editor.bytes.items;
+    const popup: u16 = if (s.slash.active(draft, editor.search != null)) @min(Popup.rows(draft), win.height -| 6, rule -| 1) else 0;
+    const edge = rule - popup;
+    s.popup_rows = popup;
     const bare = Dock.layout(edge, s.tasks, s.steering.len, 1);
     const with_status = Dock.layout(edge, s.tasks, s.steering.len, 2);
     const status = edge >= 2 and (s.hasStatus(bare) or s.hasStatus(with_status));
@@ -1634,6 +1644,7 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     const limit = if (search.top != 0) search.top else above;
     // Leave the first row to the committed transcript.
     const used = if (limit > 1) try s.liveCells(a, win.child(.{ .y_off = 1, .height = limit - 1 }), tick) else 0;
+    s.slash.paint(pal, win, edge, popup, draft);
     if (dock.rows != 0) try s.taskRows(a, win, dock, tick);
     if (dock.inputs != 0) try s.inputRows(a, win, dock);
     if (search.top != 0) try s.searchPanel(a, win, editor, search);

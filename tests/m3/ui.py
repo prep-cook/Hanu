@@ -59,6 +59,8 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             send('/help');helptext=find('Alt+Backspace');assert '/rewind [ID]' in helptext and '/pager' in helptext and '/segment' in helptext and '/logs' in helptext
             assert all(key in helptext for key in ['Up/Down','history','Ctrl+A/E','Ctrl+U/K','Ctrl+W','Alt+B/F'])
             keys('q');find('Message Hanu…')
+            keys('/');txt=find('Session');assert '❯ /clear' in txt and txt.index('Session')<txt.rindex('❯ /')
+            keys('up');assert 'Help' in find('❯ /exit');keys('esc');keys('ctrl+u');find('Message Hanu…')
             send('BASECARD');status('done');m1,c1,h1=lab.snapshot(sd,'base');assert m1['cwd']==str(project/'known') and m1['context_edits']==1 and m1['usage']['turn']==2
             log=next((sd/'artifacts').glob('*.log'));assert log.stat().st_size>49152
             keys('ctrl+p');assert 'artifacts/' in find('PAGER-BEGIN');keys('end');find('PAGER-END');keys('home');find('PAGER-BEGIN')

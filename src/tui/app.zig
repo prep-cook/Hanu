@@ -12,6 +12,7 @@ const View = @import("view.zig");
 const Overlay = @import("overlays.zig");
 const input = @import("input.zig");
 const Region = @import("region.zig");
+const slash = @import("slash.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const posix = std.posix;
@@ -350,18 +351,41 @@ fn openLog(s: *App, mode: enum { smart, logs, pager }) !bool {
     return true;
 }
 
+/// Keys the open `/` popup takes before the editor. Enter falls through to
+/// submit once the draft names a command that needs no argument.
+fn slashKey(s: *App, k: v.Key) !bool {
+    const p = &s.view.slash;
+    const draft = s.editor.bytes.items;
+    if (!p.active(draft, s.editor.search != null)) return false;
+    if (k.matches(v.Key.up, .{}) or k.matches(v.Key.down, .{})) {
+        p.move(draft, k.matches(v.Key.down, .{}));
+        return true;
+    }
+    if (k.matches(v.Key.escape, .{}) or k.matches('c', .{ .ctrl = true })) {
+        p.dismiss(draft);
+        return true;
+    }
+    const tab = k.matches(v.Key.tab, .{});
+    if (!tab and !k.matches(v.Key.enter, .{})) return false;
+    const c = p.selection(draft) orelse return false;
+    if (!tab and slash.find(draft) != null) return false;
+    var buf: [64]u8 = undefined;
+    try s.editor.set(s.a, slash.completion(c, draft, &buf));
+    return tab or c.args == .required;
+}
+
 fn complete(s: *App) !void {
     const prefix = s.editor.bytes.items;
     if (!std.mem.startsWith(u8, prefix, "/")) return;
-    const commands = [_][]const u8{
-        "/retry status", "/retry on",  "/retry off", "/clear",       "/help",       "/skill ",
-        "/rewind",       "/branch ",   "/context",   "/segment",     "/pager",      "/image ",
-        "/theme",        "/theme ",    "/logs",      "/ack-effects", "/copy",       "/copy ",
-        "/copy code",    "/copy bash", "/bg",        "/bg ls",       "/bg cancel ", "/bg cancel all",
-    };
-    for (commands) |name| if (std.mem.startsWith(u8, name, prefix) and name.len > prefix.len) {
-        try s.editor.set(s.a, name);
-        return;
+    var out: [64]u8 = undefined;
+    if (std.mem.findScalar(u8, prefix, ' ')) |space| {
+        const rest = prefix[space + 1 ..];
+        if (slash.find(prefix[0..space])) |c| for (c.subs) |sub| if (std.mem.startsWith(u8, sub, rest) and sub.len > rest.len) {
+            return s.editor.set(s.a, try std.fmt.bufPrint(&out, "{s} {s}", .{ c.name, sub }));
+        };
+    } else for (&slash.registry) |*c| if (std.mem.startsWith(u8, c.name, prefix)) {
+        const text = slash.completion(c, prefix, &out);
+        if (text.len > prefix.len) return s.editor.set(s.a, text);
     };
     if (std.mem.cutPrefix(u8, prefix, "/theme ")) |partial| {
         const names = theme.listNames(s.io, s.config_dir) catch return s.note("Cannot list themes");
@@ -445,6 +469,8 @@ fn submit(s: *App, raw: []const u8) !void {
         s.view.active = active;
         var buf: [64]u8 = undefined;
         try s.view.note(try std.fmt.bufPrint(&buf, "theme: {s}", .{name}));
+    } else if (std.mem.eql(u8, line, "/exit")) {
+        s.quitting = true; // as a second Ctrl+C on an empty draft
     } else if (std.mem.eql(u8, line, "/help")) {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
@@ -457,7 +483,7 @@ fn submit(s: *App, raw: []const u8) !void {
             "Advisor: /bg [ls|cancel ID|cancel all] · /pager bg-ID opens a background archive\n" ++
             "/logs pick a Bash call · /pager current · Ctrl+P log or picker · c command · b calls\n" ++
             "Logs: f issues only · / filter #, command, retained output · b/Esc back from pager · q closes\n" ++
-            "PgUp/PgDn, wheel, Home/End · Ctrl+O Bash group · Ctrl+T Thinking · Alt/Shift+Enter newline\n" ++
+            "Ctrl+O transcript (PgUp/Home on an empty draft) · Ctrl+T thinking in it · Alt/Shift+Enter newline\n" ++
             "Up/Down lines or history at edges · Ctrl+A/E line start/end · Ctrl+U/K erase to start/end\n" ++
             "Ctrl+R search history: type to narrow · Ctrl+R/↑ older · Enter edit · Esc/Ctrl+G keep draft\n" ++
             "A paste of 20+ lines or 2 KiB shows as [pasted N lines] or [pasted N KiB]; sent in full\n" ++
@@ -465,7 +491,8 @@ fn submit(s: *App, raw: []const u8) !void {
             "Send a message to continue in order (paused inputs first); not saved on exit\n" ++
             "Ctrl/Alt+Left/Right or Alt+B/F move by word · Ctrl+W or Alt+Backspace erase word\n" ++
             "Ctrl+Y yank text erased by Ctrl+U/K/W · Alt+Y older yank · Ctrl+_ or Ctrl+/ undo\n" ++
-            "/copy [code|bash] · drag to copy · double click word · triple click line · Ctrl+click link\n" ++
+            "/copy [code|bash] · in Ctrl+O: drag to copy · double click word · triple click line · Ctrl+click link\n" ++
+            "/ lists commands: ↑/↓ select · Tab complete · Enter run · Esc close · /exit quits\n" ++
             "Pager, context and help: / find (smart case) · Enter search · n/N next/previous · Esc cancel\n" ++
             "y copy selection or loaded text · Esc/q close");
         s.closeOverlay();
@@ -734,9 +761,13 @@ pub fn event(s: *App, e: input.Event) !void {
                 if (action == .rewind) _ = try s.ctl(.{ .rewind = action.rewind });
                 return; // never forward modal keys (including Esc) to the editor/runtime
             }
+            if (!k.pasted and try s.slashKey(k.k)) return;
             const now = Io.Clock.awake.now(s.io).toMilliseconds();
             pressed = true;
+            const browsing = s.editor.search != null or k.k.matches(v.Key.up, .{}) or k.k.matches(v.Key.down, .{});
             const action = try s.editor.press(s.a, k.k, k.pasted, s.worker != null and !s.turn_ended.load(.acquire), now);
+            // A draft recalled from history or search does not open the popup.
+            if (browsing or action == .recall) s.view.slash.dismiss(s.editor.bytes.items);
             switch (action) {
                 .none => {},
                 .submit => {
@@ -893,11 +924,11 @@ fn paint(s: *App, a: A, w: *Io.Writer, rows: u16, cols: u16, caret: ?[2]u16) !vo
         if (r.tail.items.len > r.height()) try r.settle(vx, w, 0, 0);
     }
     // The live area is laid out against the whole screen, then placed on the
-    // region's last rows, over the pad.
+    // region's last rows, over the pad; only the popup covers tail rows.
     const live = try sheet(a, r.cols, r.rows);
     try s.view.render(a, live, &s.editor);
     const live_h = r.rows - s.view.live_top;
-    try r.settle(vx, w, live_h, 0);
+    try r.settle(vx, w, live_h, s.view.popup_rows);
     const win = vx.window();
     win.clear();
     const h = r.height();
@@ -1121,6 +1152,7 @@ test {
     _ = Overlay;
     _ = @import("cells.zig");
     _ = @import("region.zig");
+    _ = @import("slash.zig");
     _ = @import("render_text.zig");
     _ = media;
     _ = input;
@@ -2908,4 +2940,104 @@ test "real layout commits published cells once and paints the live chrome on the
         try app.paint(a, &out.writer, @min(12, cols), cols, null);
         try t.expect(vx.state.cursor.row < app.region.height());
     }
+}
+
+test "slash popup: arrows select without history, Tab completes, Enter runs or accepts, Esc and /exit" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    defer s.closeOverlay();
+    r.observer = s.observer();
+    try s.editor.remember(s.a, "older");
+    // ↑ wraps to the last command instead of recalling history; ↓ wraps back.
+    try s.decoder.feed(&s, "/\x1b[A");
+    try t.expectEqualStrings("/", s.editor.bytes.items);
+    try t.expectEqualStrings("/exit", s.view.slash.selection("/").?.name);
+    try s.decoder.feed(&s, "\x1b[B\x1b[B");
+    try t.expectEqualStrings("/rewind", s.view.slash.selection("/").?.name);
+    // Tab inserts the selection, and a space where an argument must follow.
+    try s.decoder.feed(&s, "\t");
+    try t.expectEqualStrings("/rewind", s.editor.bytes.items);
+    s.editor.clear(s.a);
+    try s.decoder.feed(&s, "/sk\t");
+    try t.expectEqualStrings("/skill ", s.editor.bytes.items);
+    try t.expect(!s.view.slash.active(s.editor.bytes.items, false));
+    s.editor.clear(s.a);
+    // Enter accepts a command that needs an argument and waits for it.
+    try s.decoder.feed(&s, "/br\r");
+    try t.expectEqualStrings("/branch ", s.editor.bytes.items);
+    s.editor.clear(s.a);
+    // Enter on a prefix runs the selected command; on an exact name it runs that.
+    try s.decoder.feed(&s, "/he\r");
+    try t.expect(s.overlay.?.kind == .help and s.editor.bytes.items.len == 0);
+    s.closeOverlay();
+    try s.decoder.feed(&s, "/help\r");
+    try t.expect(s.overlay.?.kind == .help);
+    s.closeOverlay();
+    // While busy, Esc closes the popup and keeps the turn; the next Esc on the
+    // unchanged draft reaches the editor and cancels.
+    s.worker = .{ .any_future = null, .result = {} };
+    try s.decoder.feed(&s, "/he\x1b");
+    try s.decoder.expire(&s);
+    try t.expect(r.queue.popCommand(t.io) == null);
+    try t.expectEqualStrings("/he", s.editor.bytes.items);
+    try t.expect(!s.view.slash.active("/he", false));
+    try s.decoder.feed(&s, "\x1b");
+    try s.decoder.expire(&s);
+    const ev = r.queue.popCommand(t.io) orelse return error.TestUnexpectedResult;
+    defer ev.release(t.allocator);
+    try t.expect(ev.data.command == .cancel);
+    // Editing the draft opens it again; a command recalled from history does not.
+    try s.decoder.feed(&s, "l");
+    try t.expect(s.view.slash.active("/hel", false));
+    s.worker = null;
+    s.editor.clear(s.a);
+    try s.editor.remember(s.a, "/pager");
+    try s.decoder.feed(&s, "\x1b[A");
+    try t.expectEqualStrings("/pager", s.editor.bytes.items);
+    try t.expect(!s.view.slash.active("/pager", false));
+    try s.decoder.feed(&s, "\x1b[A");
+    try t.expect(!std.mem.eql(u8, "/pager", s.editor.bytes.items)); // ↑ kept browsing history
+    s.editor.clear(s.a);
+    try s.decoder.feed(&s, "/exit\r");
+    try t.expect(s.quitting);
+}
+
+test "the slash popup opens upward on the composer rule, capped at rows - 6; the composer and footer stay put" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    var screen = try v.Screen.init(a, .{ .cols = 72, .rows = 16, .x_pixel = 0, .y_pixel = 0 });
+    const win: v.Window = .{ .screen = &screen, .width = 72, .height = 16, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    try s.editor.set(s.a, "x");
+    try s.view.render(a, win, &s.editor);
+    const footer = try screenRow(a, win, 15);
+    try s.editor.set(s.a, "/");
+    try s.view.render(a, win, &s.editor);
+    try t.expectEqualStrings(footer, try screenRow(a, win, 15));
+    try t.expectEqualStrings("❯ /", try screenRow(a, win, 13));
+    // Ten rows: the list fills rows 2..11 above the rule on row 12, starting at its first group.
+    try t.expectEqualStrings("Session", try screenRow(a, win, 2));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 3), "❯ /clear"));
+    try t.expectEqual(s.view.palette().selection_bg, win.readCell(71, 3).?.style.bg);
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /theme"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /retry"));
+    try t.expectEqual(2, s.view.live_top);
+    // A narrower filter shrinks it to its rows.
+    try s.editor.set(s.a, "/co");
+    try s.view.render(a, win, &s.editor);
+    try t.expectEqualStrings("View", try screenRow(a, win, 9));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "❯ /context"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /copy"));
+    try t.expectEqual(9, s.view.live_top);
 }
