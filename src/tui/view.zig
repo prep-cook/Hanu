@@ -428,7 +428,7 @@ pub fn emitStatus(s: *View) !void {
 
 pub fn update(s: *View, e: rt.Report) !void {
     switch (e) {
-        .inspect, .reconciled, .effects_resolved => {}, // owner-synchronous actions handled by App
+        .inspect, .reconciled, .effects_resolved, .published => {}, // owner-synchronous actions handled by App
         .effects_unknown => |lost| {
             s.unknown_effects = lost.intents;
             s.unknown_bg += 1;

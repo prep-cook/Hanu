@@ -94,6 +94,7 @@ const View = struct {
     }
 
     fn emit(ptr: *anyopaque, e: rt.Report) !void {
+        if (e == .published) return; // frontend bookkeeping, not part of the headless output
         const v: *View = @ptrCast(@alignCast(ptr));
         if (v.json and e == .status) switch (e.status) {
             .done, .blocked, .@"error" => v.terminal_status = std.meta.activeTag(e.status),
