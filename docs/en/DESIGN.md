@@ -381,7 +381,7 @@ Plain `-p` never reads stdin and writes only the final answer to stdout. It writ
 
 `src/term_proto/root.zig` is a pure encoder that never opens a terminal. The TUI emits OSC sequences and answers `OSC 7501 ; ?`; headless plain text emits OSC only when `stdout` is a TTY and `/dev/tty` can be opened. `--json-events` never emits OSC.
 
-With `--json-events`, stdin accepts one object with exactly one key per line: `{"user":"text"}`, `{"cancel":true}`, or `{"control":"/rewind 3"}`. User text is always literal. The control value uses the headless slash grammar, including `/branch`, `/segment`, `/clear`, `/retry`, and `/ack-effects`. Invalid input reports a line number and reason, never the input itself. Raw `Esc` and `Ctrl+C` bytes do not cancel JSON turns; a process SIGINT still does.
+With `--json-events`, stdin accepts one object with exactly one key per line: `{"user":"text"}`, `{"cancel":true}`, or `{"control":"/rewind 3"}`. User text is always literal; empty or whitespace-only text is rejected without a turn. The control value uses the headless slash grammar, including `/branch`, `/segment`, `/clear`, `/retry`, and `/ack-effects`. Invalid input reports a line number and reason, never the input itself. Raw `Esc` and `Ctrl+C` bytes do not cancel JSON turns; a process SIGINT still does.
 
 `--json-events` reads pipes and files until EOF. It does not read terminal stdin; with `-p`, it exits after the initial turn.
 

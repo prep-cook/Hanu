@@ -451,6 +451,7 @@ fn jsonCommand(a: std.mem.Allocator, line: []const u8) !rt.Command {
     const cmd: rt.Command = if (std.mem.eql(u8, key, "user")) blk: {
         const text = jsonString(value) orelse return error.ExpectedString;
         if (text.len > user_max) return error.UserTooLong;
+        if (m.isBlank(text)) return error.EmptyUser;
         break :blk .{ .steer = text };
     } else if (std.mem.eql(u8, key, "cancel")) blk: {
         if (value != .true) return error.ExpectedTrue;
@@ -475,6 +476,7 @@ fn jsonInputLine(c: *Controller, bytes: []const u8, number: usize, overflow: boo
             error.ExpectedString => "expected string",
             error.ExpectedTrue => "expected true",
             error.UserTooLong => "user text too long",
+            error.EmptyUser => "empty user text",
             error.InvalidControl => "invalid control",
             else => "invalid JSON",
         };
@@ -1090,7 +1092,7 @@ test "JSONL stdin stays literal and reports only input codes" {
     defer tmp.cleanup();
     const path = "input";
     const line_prefix = "{\"cancel\":true}\n{\"control\":\"/rewind root\"}\n{\"SECRET\":\"SECRET\"}\n{\"user\":\"one\",\"user\":\"two\"}\n\x03\x1b\n";
-    const line_suffix = "\n{\"user\":\"/rewind 1\"}";
+    const line_suffix = "\n{\"user\":\"\"}\n{\"user\":\" \\t\\u3000\"}\n{\"user\":\"/rewind 1\"}";
     const data = try t.allocator.alloc(u8, line_prefix.len + json_line_max + 1 + line_suffix.len);
     defer t.allocator.free(data);
     @memcpy(data[0..line_prefix.len], line_prefix);
@@ -1105,8 +1107,10 @@ test "JSONL stdin stays literal and reports only input codes" {
     const text = out.written();
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"NoActiveTurn\"") != null);
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 3: unknown key\"") != null);
-    try t.expectEqual(4, std.mem.count(u8, text, "\"diagnostic\":\"InvalidInput at line "));
+    try t.expectEqual(6, std.mem.count(u8, text, "\"diagnostic\":\"InvalidInput at line "));
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 6: line too long\"") != null);
+    try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 7: empty user text\"") != null);
+    try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 8: empty user text\"") != null);
     try t.expect(std.mem.find(u8, text, "SECRET") == null);
     try t.expect(std.mem.find(u8, text, "\"user\":\"/rewind 1\"") != null);
     try t.expectEqual(1, std.mem.count(u8, text, "\"reconciled\":"));

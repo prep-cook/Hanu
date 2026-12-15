@@ -381,7 +381,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 
 `src/term_proto/root.zig` 是不打开终端的纯编码器。TUI 输出 OSC 并能响应 `OSC 7501 ; ?`；headless 纯文本仅在 stdout 为 TTY 且可打开 `/dev/tty` 时发送 OSC。`--json-events` 不发送 OSC。
 
-`--json-events` 从 stdin 每行读取一个只含一键的对象：`{"user":"文本"}`、`{"cancel":true}` 或 `{"control":"/rewind 3"}`。用户文本按原样处理，不解析为控制命令。`control` 使用 headless 斜杠语法，包括 `/branch`、`/segment`、`/clear`、`/retry` 和 `/ack-effects`。无效输入只报告行号和原因，不回显内容。原始 `Esc` 和 `Ctrl+C` 字节不会取消 JSON 轮次；进程收到 SIGINT 仍会取消。
+`--json-events` 从 stdin 每行读取一个只含一键的对象：`{"user":"文本"}`、`{"cancel":true}` 或 `{"control":"/rewind 3"}`。用户文本按原样处理，不解析为控制命令；空字符串和纯空白文本会被拒绝，不启动轮次。`control` 使用 headless 斜杠语法，包括 `/branch`、`/segment`、`/clear`、`/retry` 和 `/ack-effects`。无效输入只报告行号和原因，不回显内容。原始 `Esc` 和 `Ctrl+C` 字节不会取消 JSON 轮次；进程收到 SIGINT 仍会取消。
 
 `--json-events` 从管道或文件读取到 EOF，不读取终端 stdin。stdin 为终端且指定 `-p` 时，首轮结束后退出。
 
