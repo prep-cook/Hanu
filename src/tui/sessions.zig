@@ -719,10 +719,14 @@ const Layout = struct {
 
     fn of(height: u16, foot: u16) Layout {
         const footer = height -| foot;
-        if (height >= 12) return .{ .search = 3, .scope = 4, .top = 6, .end = footer -| 1, .footer = footer };
+        if (height >= full_rows) return .{ .search = 3, .scope = 4, .top = 6, .end = footer -| 1, .footer = footer };
         return .{ .search = @min(2, footer), .scope = null, .top = @min(3, footer), .end = footer, .footer = footer };
     }
 };
+
+/// The fewest rows that hold the picker's full layout: the title, the
+/// search and scope lines, an entry and the key hints.
+pub const full_rows = 12;
 
 /// Two rows per entry and a blank row between entries.
 const entry_rows = 3;

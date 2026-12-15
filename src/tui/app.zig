@@ -1248,10 +1248,8 @@ fn fullWindow(s: *App) bool {
 /// for the picker's full layout.
 fn panelKeep(rows: u16, cols: u16) u16 {
     const keep = cells.headerRows(cols -| 1) + 1;
-    return if (rows >= keep + panel_min) keep else 0;
+    return if (rows >= keep + Sessions.full_rows) keep else 0;
 }
-
-const panel_min = 12;
 
 /// One frame. Overlays use the alternate screen; the main view and the
 /// /resume panel are the inline region on the primary screen. Caller holds
