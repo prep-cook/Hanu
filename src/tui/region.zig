@@ -119,9 +119,59 @@ pub fn resize(r: *R, vx: *v.Vaxis, w: *Io.Writer, rows: u16, cols: u16, caret: ?
         // covered were never shown: they start the new region.
         r.drop(r.shown);
         r.shown = 0;
+        try r.rewrap();
         vx.state.cursor = .{ .row = 0, .col = 0 };
     }
     try r.regrid(vx, w);
+}
+
+/// Break the tail rows for the current width, one column narrower like
+/// every committed row, never inside a wide character.
+fn rewrap(r: *R) !void {
+    if (r.tail.items.len == 0) return;
+    const limit = @max(1, r.cols - 1);
+    var screen = try v.Screen.init(r.a, size(1, limit));
+    defer screen.deinit(r.a);
+    const win: v.Window = .{ .screen = &screen, .width = limit, .height = 1, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    var out: std.ArrayList(Row) = .empty;
+    errdefer {
+        for (out.items) |row| row.deinit(r.a);
+        out.deinit(r.a);
+    }
+    for (r.tail.items) |row| {
+        var end = row.cells.len;
+        while (end > 0 and blank(row.cells[end - 1])) end -= 1;
+        var from: usize = 0;
+        var x: usize = 0;
+        while (true) {
+            const done = x >= end;
+            const w = if (done) 0 else width(row.cells[x]);
+            if (done or (x > from and x + w - from > limit)) {
+                // The last piece keeps its trailing fill, such as a bar's background.
+                const to = if (done) @min(row.cells.len, from + limit) else x;
+                win.clear();
+                for (row.cells[from..to], 0..) |cell, i| win.writeCell(@intCast(i), 0, cell);
+                const piece = try capture(r.a, win, 0);
+                errdefer piece.deinit(r.a);
+                try out.append(r.a, piece);
+                if (done) break;
+                from = x;
+            }
+            x += w;
+        }
+    }
+    for (r.tail.items) |row| row.deinit(r.a);
+    r.tail.deinit(r.a);
+    r.tail = out;
+}
+
+fn blank(cell: v.Cell) bool {
+    return cell.char.grapheme.len == 0 or mem.eql(u8, cell.char.grapheme, " ");
+}
+
+fn width(cell: v.Cell) usize {
+    if (cell.char.width != 0) return cell.char.width;
+    return @max(1, v.gwidth.gwidth(cell.char.grapheme, .unicode));
 }
 
 /// Size the vaxis grids to the region and move to its top row. vaxis's own
@@ -528,6 +578,44 @@ test "a fresh region keeps the committed rows the popup covered" {
         if (mem.startsWith(u8, text, "c-")) seen[try std.fmt.parseInt(usize, text[2..], 10) - 1] += 1;
     }
     try t.expectEqualSlices(usize, &.{ 1, 1, 1, 1, 1 }, &seen);
+}
+
+test "a narrowing resize lays the covered rows out again at the new width" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var rig = try Rig.init(a, &env, 12, 40, &.{});
+    try rig.r.start(&rig.vx, &rig.out.writer, 12, 40, 0);
+    try rig.flush();
+    try rig.frame(3, 4);
+    // Two long rows commit under the popup: a wide character starts in the
+    // new last column, and text runs past the new width.
+    const long = [_][]const u8{ "xxxxxxxxxxxxxxxxxxx界yz", "the quick brown fox jumps over it" };
+    for (long) |text| try rig.r.tail.append(a, try rig.row(text));
+    rig.cover = 5;
+    try rig.frame(0, 9);
+    try t.expectEqual(3, rig.r.shown);
+    try rig.r.resize(&rig.vx, &rig.out.writer, 12, 20, 0);
+    const win = rig.vx.window();
+    win.clear();
+    rig.r.paintTail(win, rig.r.tail.items.len);
+    var text: std.ArrayList(u8) = .empty;
+    for (0..rig.r.tail.items.len) |y| {
+        var line: std.ArrayList(u8) = .empty;
+        var x: u16 = 0;
+        while (x < win.width) {
+            const cell = win.readCell(x, @intCast(y)).?;
+            const w = @max(1, cell.char.width);
+            // Committed rows stay one column narrower than the screen.
+            if (cell.char.grapheme.len != 0 and !mem.eql(u8, cell.char.grapheme, " ")) try t.expect(x + w <= win.width - 1);
+            try line.appendSlice(a, if (cell.char.grapheme.len == 0) " " else cell.char.grapheme);
+            x += w;
+        }
+        try text.appendSlice(a, mem.trimEnd(u8, line.items, " "));
+    }
+    try t.expectEqualStrings(long[0] ++ long[1], text.items);
 }
 
 test "a page break scrolls the old rows away, then the new page commits; exit keeps committed rows" {
