@@ -15,11 +15,12 @@ const Io = std.Io;
 const O = @This();
 
 const Entry = struct { id: m.NodeId, label: []const u8 };
-const Kind = enum { tree, context, logs, pager, command, help, transcript, progress };
+const Kind = enum { tree, context, logs, pager, command, help, transcript, progress, sessions };
 const Archive = @import("pager.zig");
 const Find = @import("find.zig");
 const Progress = @import("progress.zig");
 const Ledger = @import("context.zig");
+const Sessions = @import("sessions.zig");
 const cells = @import("cells.zig");
 const Bookmark = struct { only: bool = false, query: Find.Query = .{}, top: usize = 0 };
 
@@ -48,8 +49,11 @@ page: usize = 1,
 progress: Progress = .{},
 /// /context: the ranked rows, the ledger and the row or ledger in view.
 ledger: ?Ledger = null,
+/// /resume: the sessions of this directory.
+sessions: ?Sessions = null,
 
 pub fn deinit(o: *O) void {
+    if (o.sessions) |*c| c.deinit();
     if (o.ledger) |*c| c.deinit();
     if (o.archive) |arc| arc.close(o.a);
     if (o.matches) |*list| list.deinit(o.a);
@@ -191,6 +195,17 @@ fn contextKey(o: *O, k: v.Key, pasted: bool) !Action {
         .copy => if (o.view) |ui| try ui.copy(c.file),
     }
     return .none;
+}
+
+/// /resume: a picker over a snapshot of this directory's sessions.
+pub fn sessionsView(a: A, list: Sessions, ui: *View) O {
+    return .{ .kind = .sessions, .a = a, .view = ui, .sessions = list };
+}
+
+/// The /resume list, when it is in view.
+fn sessionList(o: *O) ?*Sessions {
+    if (o.kind != .sessions) return null;
+    return if (o.sessions) |*c| c else null;
 }
 
 /// The Ctrl+O viewer. It scrolls and selects through the view's own
@@ -387,6 +402,7 @@ pub fn scroll(o: *O, by: i64) !void {
     if (o.kind == .transcript) return o.view.?.scroll(by);
     if (o.kind == .progress) return o.progress.scroll(by);
     if (o.contextList()) return o.ledger.?.scroll(by);
+    if (o.sessionList()) |c| return c.scroll(by);
     try o.refresh();
     o.find.moved();
     const pos = if (o.picker()) &o.selected else &o.top;
@@ -431,7 +447,7 @@ pub fn selectionRow(o: *const O, index: usize) ?Selection.Row {
 pub fn mouse(o: *O, m_event: @import("input.zig").Mouse) !bool {
     const ui = o.view orelse return false;
     if (o.kind == .transcript) return ui.mouse(m_event);
-    if (o.kind == .progress or o.contextList()) return false;
+    if (o.kind == .progress or o.sessionList() != null or o.contextList()) return false;
     if (o.remap != null) {
         try o.refresh();
         o.syncTop();
@@ -451,12 +467,18 @@ pub fn mouse(o: *O, m_event: @import("input.zig").Mouse) !bool {
     return true;
 }
 
-pub const Action = union(enum) { none, close, logs, pager, rewind: m.NodeId };
+/// `session` names the session to switch to; it lives as long as the overlay.
+pub const Action = union(enum) { none, close, logs, pager, rewind: m.NodeId, session: []const u8 };
 
 pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
     if (o.kind == .transcript) return o.viewerKey(k, pasted);
     if (o.kind == .progress) return o.progressKey(k, pasted);
     if (o.contextList()) return o.contextKey(k, pasted);
+    if (o.sessionList()) |c| return switch (try c.key(k, pasted)) {
+        .none => .none,
+        .close => .close,
+        .open => |id| .{ .session = id },
+    };
     if (!o.picker() and !pasted and o.find.input == null and k.matches('y', .{})) {
         if (o.view) |ui| {
             if (o.selection.range) |span| try ui.copySelection(o, span) else try ui.copyDoc(&o.body, o.body.text.items);
@@ -567,6 +589,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     if (o.kind == .transcript) return o.view.?.viewer(frame, win);
     if (o.kind == .progress) return o.progress.render(frame, win, o.view.?);
     if (o.contextList()) return o.ledger.?.render(frame, win, pal, if (o.view) |ui| ui.feedback.items else "");
+    if (o.sessionList()) |c| return c.render(frame, win, pal, if (o.view) |ui| ui.feedback.items else "");
     const links = if (o.view) |ui| ui.links() else null;
     defer theme.wrapLinks(win);
     pal.canvas(win);
@@ -584,12 +607,13 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         .pager => if (o.background) "Background log pager" else "Bash log pager",
         .command => "Bash command",
         .help => "Help · Hanu",
+        .sessions => "Resume",
         .transcript, .progress => unreachable,
     };
     const badge = switch (o.kind) {
         .tree, .logs => try frame.print("{d}/{d}", .{ @min(o.selected + 1, o.entryCount()), o.entryCount() }),
         .context => if (o.ledger != null and o.ledger.?.open == .row) try o.ledger.?.rowFacts(frame) else "snapshot",
-        .help, .command, .transcript, .progress => "",
+        .help, .command, .transcript, .progress, .sessions => "",
         .pager => if (o.archive == null) "inline" else "archive",
     };
     if (win.height > 1) {
