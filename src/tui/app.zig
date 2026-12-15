@@ -501,7 +501,7 @@ fn submit(s: *App, raw: []const u8) !void {
         errdefer help.deinit();
         try help.body.replace(s.a, "/retry [on|off|status] · /clear · /skill NAME (Tab) · " ++ theme_usage ++ " · /help\n" ++
             "/rewind [ID] · /branch NAME [ID] · /context · /segment · /image PATH\n" ++
-            "/resume switch session: type to search · Enter resume · Space preview · Ctrl+R rename · Ctrl+A all projects · Esc close · /rename [NAME]\n" ++
+            "/resume switch session: type to search · Enter resume · Space preview · Ctrl+R rename · Ctrl+A all projects · Esc clear/close · /rename [NAME]\n" ++
             "/rewind, /branch and /clear: " ++ m.feedback.workspace ++ "\n" ++
             "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
             "Advisor: /bg [ls|cancel ID|cancel all] · /pager bg-ID opens a background archive\n" ++
@@ -652,28 +652,41 @@ fn sessionAction(s: *App, act: Sessions.Action) !void {
     }
 }
 
-/// Space in /resume: the selected session's last turns, from a bounded read
-/// of its journal's tail; none when it cannot be read.
+/// Space in /resume: the selected session's transcript, read from its
+/// journal only now, in cells of its own; none when it cannot be read.
 fn previewSession(s: *App, p: Sessions.Pick) !void {
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
-    const nodes: []const m.EventNode = read: {
-        const root = s.sessionsRoot() catch break :read &.{};
+    const a = ar.allocator();
+    var nodes: std.ArrayList(m.EventNode) = .empty;
+    read: {
+        const root = s.sessionsRoot() catch break :read;
         defer root.close(s.io);
-        const project = root.openDir(s.io, p.project, .{}) catch break :read &.{};
+        const project = root.openDir(s.io, p.project, .{}) catch break :read;
         defer project.close(s.io);
-        const dir = project.openDir(s.io, p.id, .{ .follow_symlinks = false }) catch break :read &.{};
+        const dir = project.openDir(s.io, p.id, .{ .follow_symlinks = false }) catch break :read;
         defer dir.close(s.io);
-        break :read rt.inventory.recent(ar.allocator(), s.io, dir, Sessions.preview_bytes) catch |err| switch (err) {
+        const sv = rt.inventory.peek(a, s.io, dir) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            else => &.{},
+            else => break :read,
         };
+        for (sv.lineage) |step| if (sv.batches[step.batch].verified) try nodes.append(a, step.node.*);
+    }
+    const tv = try s.a.create(View);
+    tv.* = .{ .a = s.a, .io = s.io, .host = s.view.host, .model = "", .effort = "", .active = s.view.active, .home_dir = s.view.home_dir };
+    var owned = true;
+    defer if (owned) {
+        tv.deinit();
+        s.a.destroy(tv);
     };
-    const turns = try Sessions.turnsOf(ar.allocator(), nodes);
+    try tv.replay(nodes.items);
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     const list = s.sessionList() orelse return;
-    try list.showTurns(p.project, p.id, turns);
+    const e = list.chosen() orelse return;
+    const facts = try Sessions.previewFacts(a, e, nodes.items);
+    owned = false;
+    try list.showTranscript(p.project, p.id, tv, facts);
 }
 
 /// Ctrl+A in /resume: list the other scope, keeping the filter.

@@ -962,6 +962,14 @@ fn withoutMeter(a: A, output: []const u8) ![]const u8 {
     return mem.concat(a, u8, &.{ before, rest[line.len..] });
 }
 
+/// Cells for `nodes`, a lineage read from another session's journal, as
+/// `restore` builds them; a context edit is skipped, having no summary here.
+pub fn replay(s: *View, nodes: []const m.EventNode) !void {
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
+    for (nodes) |node| if (node.kind != .context_edit) try s.restoreNode(ar.allocator(), node.kind);
+}
+
 fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
     switch (kind) {
         .session_init => {},
@@ -1760,6 +1768,12 @@ pub fn viewer(s: *View, a: A, win: v.Window) !void {
         _ = pal.write(keys, y, 0, try Doc.single(a, s.feedback.items), .{ .fg = pal.subtle })
     else
         _ = kit.hints(pal, keys, y, 1, &.{ "ctrl+t thinking", "y copy", "Esc/q closes" }, .default);
+}
+
+/// The /resume preview: the whole transcript expanded, read only, in `win`.
+pub fn previewInto(s: *View, a: A, win: v.Window) !void {
+    s.fold = .expanded;
+    try s.transcript(a, win, s.now());
 }
 
 /// Progress follow for main: the end of the transcript, folded as in the main

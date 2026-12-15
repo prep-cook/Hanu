@@ -105,33 +105,6 @@ pub fn glance(a: A, io: Io, dir: Io.Dir) !Salvage {
 
 const head_bytes = 1024 * 1024;
 
-/// The newest nodes of verified, published batches in the last `limit`
-/// bytes of the journal, in journal order: a bounded read for a preview.
-pub fn recent(a: A, io: Io, dir: Io.Dir, limit: u64) ![]const m.EventNode {
-    const meta: ?S.Meta = S.readMeta(a, io, dir) catch |err| if (err == error.OutOfMemory) return err else null;
-    const journal = fs.regular(io, dir, "session.jsonl") catch |err| return if (err == error.FileNotFound) &.{} else err;
-    defer journal.close(io);
-    const size = (try journal.stat(io)).size;
-    const start = size -| limit;
-    const buf = try a.alloc(u8, @intCast(size - start));
-    var got: usize = 0;
-    while (got < buf.len) {
-        const n = try journal.readPositional(io, &.{buf[got..]}, start + got);
-        if (n == 0) break;
-        got += n;
-    }
-    // A tail that starts mid-line skips to the next whole line.
-    var rest = buf[0..got];
-    if (start != 0) rest = rest[(mem.findScalar(u8, rest, '\n') orelse return &.{}) + 1 ..];
-    var nodes: std.ArrayList(m.EventNode) = .empty;
-    var bad: std.ArrayList(Bad) = .empty;
-    while (mem.findScalar(u8, rest, '\n')) |lf| : (rest = rest[lf + 1 ..]) {
-        const b = try batch(a, 0, rest[0..lf], meta, &bad);
-        if (b.verified and b.published) try nodes.appendSlice(a, b.nodes);
-    }
-    return nodes.items;
-}
-
 fn scan(a: A, io: Io, journal: Io.File, meta: ?S.Meta, batches: *std.ArrayList(Batch), bad: *std.ArrayList(Bad), head: ?u64) !void {
     var offset: u64 = 0;
     var buf: [16384]u8 = undefined;
@@ -562,7 +535,7 @@ test "sessions list newest node activity first with name, role, model and first 
     try t.expect(rows[0].complete and rows[0].turns.? == 2);
 }
 
-test "glance stops at the first message, recent reads only the tail, renameIdle refuses a held session" {
+test "glance stops at the first message; renameIdle refuses a held session" {
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -581,15 +554,6 @@ test "glance stops at the first message, recent reads only the tail, renameIdle 
     try t.expectEqualStrings("first", f.first_message.?);
     try t.expectEqualStrings("/work", f.launch_path.?);
     try t.expect(g.batches.len <= 3);
-    const nodes = try recent(a, t.io, dir, 4096);
-    var newest = false;
-    var oldest = false;
-    for (nodes) |n| switch (n.kind) {
-        .model_turn => |turn| newest = newest or mem.eql(u8, turn.assistant_text, "answer 40"),
-        .user_message => |u| oldest = oldest or mem.eql(u8, u.text, "first"),
-        else => {},
-    };
-    try t.expect(newest and !oldest);
     try renameIdle(t.io, tmp.dir, "sid", "idle name");
     try t.expectEqualStrings("idle name", (try readName(a, t.io, dir)).?);
     const taken = try dir.openFile(t.io, "session.jsonl", .{ .lock = .exclusive });
