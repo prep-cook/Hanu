@@ -155,12 +155,15 @@ graph TB
 
 ```text
 [meter last_in=80/200(cfg) last_cached=5 file=420/8388608 total=180/95/6 cost=? turn=2 elapsed=3s result=exit:0]
+[meter last_in=80/200(cfg) last_cached=5 file=420/8388608 total=180/95/6 cost=$0.42/$0.50 turns=8/10 time=24m33s/30m result=exit:0]
 [meter last_in=(pre-edit)/200(cfg) last_cached=? file=42/8388608 total=220/105/9 cost=? turn=3 elapsed=4s result=exit:7 cwd="/work"]
 ```
 
 - `last_in` 是该次实测输入 / 配置容量；`last_cached` 只取同轮缓存数。`0*` 表示记录为零（上游可能未报）；`?` 表示未知。编辑获准时输入测自编辑前，标 `(pre-edit)`，不报旧命中。底栏不展示缓存明细；`/context` 和 headless 文本同口径，JSON 事件保留原数值或 null。
 - 可选软预算只报告事实。配置后，`last_in` 紧跟 `soft=461000(130%)`；百分比取最近实测输入 × 100 / 软预算，整数截断、不封顶、不扣缓存、不用累计量。陈旧或未实测报 `soft=461000(?)`。`/context` 和 headless `[budget]` 显示 `soft 461000 (130%)`，陈旧时括号内为 `pre-edit (stale)`，未实测为 `?`。关闭时这些文本都省略软预算。`--json-events` 的 `budget.soft_budget` 始终是最终 token 数，关闭为 `0`。
 - 软预算随当前配置投影，恢复与换头不沿用历史配置。只有新工具回执封入当时的软预算，旧回执原样重放；不改 `MeterSnapshot` 或日志的 `usage`。系统提示词只含静态图例。达到预算不会触发压缩、清理或阻断请求。
+- 设置运行上限只替换对应的 `turn`、`cost`、`elapsed` 字段。分子统计整个进程，包括此前的 stdin 轮次。`total` 仍按当前谱系统计。每次请求只要报告了用量就计费一次，即使响应不完整、请求失败、重试、取消、回退或提交失败。未报告用量时，若服务端返回拒绝状态、握手失败或请求未写完，则不计费；否则请求写完后没有用量，费用记为未知（`?`）。`~` 表示估算费用。
+- 超时从 `Runtime.init` 完成配置和会话初始化后开始计时，包括等待下一轮 stdin 输入的时间。
 - `file` 是**追加本批 user、assistant 和工具行之前**的闭合基线字节数 / 上限。接受编辑用新基线，回退从 raw 按旧基线重封。发布后人端 Budget 才含本批完整投影。
 - `total` 是当前谱系累计的 `in/cached/out`。Hanu 按当前目录单价计算每个已完成响应的费用，各项相加后四舍五入到微美元。任一响应费用未知时，累计费用显示 `?`；已知为零时显示 `$0`。若任一响应未报告缓存用量，则该响应按未缓存计算，累计费用带 `~` 前缀。`turn` 按已完成模型轮次计，`elapsed` 从本次运行开始到该模型完成；同批多工具不重复累加。每条 `result` 分别取 `cancelled`、`timeout`、`exit:<code>` 或 `no_exit_code`。
 - 从批前 `ShellSnapshot` 依次应用有效 `next_shell`。只有批末默认目录发生变化或本批接受编辑时，才在最后一条工具回执附 `cwd`。它不是命令的单次覆盖目录；非零正常退出可能提交，超时/取消不提交。回执路径为单行 JSON 字符串，不可表示时用 `cwd=?`，可用 `pwd -P` 核实。无工具不补发；旧回执作为数据原样重放，TUI 与 OSC 7/2 只取权威快照。
@@ -244,6 +247,7 @@ graph TB
 - **Steering**：忙时的普通输入进入同一 FIFO，含在途邮件最多 16 条。交互投递在邮箱锁内获得不复用的序号；owner 在下一轮请求快照中按序合入 `user_message(source = .steer)`，此后即使请求重试或取消也不再可取回。取回只匹配预期尾项的序号，编辑器确认接收原文后才移除。新按键、粘贴或浮层先占用编辑器则保留原项。未消费文本不写入会话或 headless 事件。
 - **停放**：交互 `Esc`、`Ctrl+C` 或 `/cancel` 取消本轮后，未消费项标为 `paused`，包括被满载取消越过的旧邮件。后台可结算但不续发；取空即解除，或在成功接纳下一条非空消息后先发旧项再发新项。空白、查看类命令和入队失败不续发。成功的 `/rewind ID`、`/branch`、`/clear`、`/segment` 清除旧队列；未知副作用、凭据缺失、会话不可用或退出也清除，确认或恢复时不会重放。
 - **Headless JSON 输入**：空闲时，首条用户消息预定下一轮。正在进行的轮次使用运行时的 16 个 Steering 槽位；超出容量的输入和取消后收到的输入进入 16 条容量的 FIFO，留待后续轮次。FIFO 满时读取下一行：取消请求立即处理，其他输入等到有空位再入队。本轮结束前忽略重复取消。没有进行中或已预定的轮次时，取消请求会报告 `NoActiveTurn`。
+- **运行上限**：`-p` 和 `--json-events` 支持 `--max-turns`（1–10000 个已完成的响应）、`--max-cost`（正数美元，最多六位小数）、`--timeout`（正整数加 `s`、`m`、`h`、`d` 或 `w`，含空闲时间）和 `--hard-limits`。命令行参数优先于 `HANU_MAX_TURNS`、`HANU_MAX_COST`、`HANU_TIMEOUT` 和 `HANU_HARD_LIMITS`（`1` 或 `0`），配置文件不支持这些选项。默认在本批最后一条工具回执中合并提醒，每项只提醒一次。发布成功才算送达；若提醒会使投影超过 8 MiB，则留到下一批再发。费用未知时只警告（`known:false`），缺少单价时 `start.limits.cost_enforced` 为 `false`。硬限制下，设置费用上限但缺少单价会导致启动失败（`CostUnenforceable`）；达到上限或费用变为未知时，阻止新请求和重试，超时则取消当前任务。空闲超时只发带 `idle:true` 的 `limit` 事件，不发 `result`。
 
 ---
 
@@ -391,15 +395,15 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 空闲时，接收用户消息即预定下一轮，无需等控制器启动。紧随其后的取消请求会取消该轮，用户消息则作为该轮的 Steering。
 
 ```jsonl
-{"result":{"schema":2,"turn":1,"status":"done","stop_reason":"done","effects_unknown":false,"error":null,"limits_crossed":[],"input_tokens":3,"output_tokens":2,"cached_tokens":0,"cost_microusd":12,"duration_ms":15,"session_id":"turn-session","head":4,"limits":null,"handoff":null,"handoff_error":null}}
+{"result":{"schema":2,"turn":1,"status":"done","stop_reason":"done","effects_unknown":false,"error":null,"limits_crossed":[],"input_tokens":3,"output_tokens":2,"cached_tokens":0,"cost_microusd":12,"cost_own":12,"cost_children":0,"cost_total":12,"duration_ms":15,"session_id":"turn-session","head":4,"limits":null,"handoff":null,"handoff_error":null}}
 ```
 
 - `turn`：当前进程内的轮次编号，从 1 开始。控制命令不增加编号。
 - `status`：结束状态。完成为 `done`，请求被阻止为 `blocked`，取消为 `cancelled`，失败为 `error`。
 - `effects_unknown`：若本轮因未查明的副作用而受阻，值为 `true`。Hanu 不会自动重跑相关操作。
-- `stop_reason`：正常完成为 `done`，用户取消或 SIGINT 为 `cancelled`，未知副作用、凭据受阻等失败为 `error`。协议预留 `turn_limit` 和 `cost_limit`，表示达到轮次或费用硬限制，或发布对应软限制提示后完成；`timeout` 表示截止时间触发取消，或发布时间软限制提示后完成。当前实现不执行或报告这些限制。
+- `stop_reason`：错误和用户取消优先于上限。因硬限制停止，或发布软限制提醒后正常完成时，按优先级依次取 `timeout`、`cost_limit`、`turn_limit`。最后一次响应未调用工具时，即使达到上限也可正常结束（`done`）。`limits_crossed` 列出本轮新达到的所有上限。
 
-用量只汇总本轮已完成的响应；`duration_ms` 是单调时钟测得的耗时。其他事件不带版本号。退出码取最后一轮的结果：成功为 `0`，出错为 `1`，未知副作用为 `4`，取消为 `130`。SIGINT 结束进程时覆盖最后一轮的退出码；未启动任何轮次且正常读到 EOF 时退出 `0`。启动失败时，缺少凭据为 `77`，用法错误为 `2`，其他错误为 `1`。
+Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都按微美元报告进程费用：`cost_own`、`cost_children`（已知时为零）、`cost_total`，未知值为 `null`。`duration_ms` 是单调时钟测得的本轮耗时。退出码取最后一轮的结果：成功（含软限制提醒）为 `0`，出错为 `1`，轮数或费用硬限制阻止请求为 `3`，未知副作用为 `4`，取消为 `130`。硬超时（`124`）或 SIGINT（`130`）结束进程时覆盖最后一轮的退出码；未启动任何轮次且正常读到 EOF 时退出 `0`。启动失败时，缺少凭据为 `77`，用法错误为 `2`，其他错误为 `1`。
 
 | 特性 | 可观察行为 |
 |---|---|
@@ -424,7 +428,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 | **L0 `feedback`** | 批末 `cwd` 字段（含前导空格）/ 拒稿诊断正文 | 各 `256 B` | 路径转义后放不下用 `cwd=?`，诊断回退短错码 |
 | **L2 `engine`** | 邮箱 / Steering | `256` 个事件 / `16` 条消息 | 可舍弃预览，为控制和 worker 结束事件留位；Steering 满则拒入并提示 |
 | **L3 headless JSON** | stdin 行 / 待处理 FIFO | 每行 `256 KiB`，解码后用户文本 `64 KiB` / `16` 行，另预读 1 行 | 拒绝过长输入并报告诊断；FIFO 满时保留下一个非取消输入，等待空位 |
-| **L2 自动续算** | 每人类周期 ≤6 次逻辑请求 | 最多 1 个合并提示、3 条快退时间记录 | 第六次可闭合已授权的工具，但 6/6 或熔断时拒绝新的自动 watch；未能跟进时清 WS 前缀，下一人类请求重放工具结果 |
+| **L2 自动续算** | 每人类周期 ≤6 次逻辑请求，不受运行上限影响 | 最多 1 个合并提示、3 条快退时间记录 | 第六次可闭合已授权的工具，但 6/6 或熔断时拒绝新的自动 watch；未能跟进时清 WS 前缀，下一人类请求重放工具结果 |
 | **L2 后台槽** | 预留 + 活动 + 未结算 ≤4，无等待池 | 每命令 UTF-8 ≤4096 B，超时 1..86400 s（默认 120）；每调用 ≤16 操作、每批 ≤64，state/staging ≤8/64 KiB | 每项预留 128 B 投影空间；每份归档 ≤64 MiB，最多同时 256 MiB；四个采集器 payload 共 192 KiB，含前台 240 KiB，不含快照、栈、历史归档等 |
 | **L1 `exec/sink`** | 采集器 payload（非进程 RSS） | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | 超 `16 KiB` 或 `200` 行尽力归档原始字节；邮箱的 UTF-8 预览副本另计 |
 | **L1 `exec/bash`** | 超时 / 候选 `env_delta` | 默认 `120s`、最多 `86400s` / `64 KiB`、`512` 条 | 超时/取消按 PGID 发 TERM，再升级 KILL 并回收；delta 超限**整份候选快照作废**，保留上一份，不截断提交 |
@@ -445,6 +449,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 | 6 | 命令覆盖或清除 `EXIT` trap，或 `exec` 绕过状态捕获 | 正常尾声不另采集；未得到完整捕获时保持上一有效 `ShellSnapshot`，绝不污染 `$?` 与输出。 |
 | 7 | 非导出局部 shell 变量/函数不跨轮保留 | 仅持久化 `cwd` 与导出环境变量（`export`/`PATH`/`.venv`），防止 completion 函数膨胀快照。 |
 | 8 | 借重启、换头、本地控制或伪造可编辑历史补额度 | 计数与闩锁不随谱系移动。不从历史、轮数或空闲状态重建授权；启动及 `--resume` 均未武装。`/cancel`、`/segment`、导航、退出、提供方终局错误清除提示并解除武装；查看 `/bg`、`/theme`、`/retry`、`/ack-effects` 等均不补额。 |
+| 9 | 运行硬限制 | 不额外调用模型。收到用量前，最后一次请求可能已超支。本地限制只能尽力执行，不能防篡改。需要严格限额时，请在网关设置预算。 |
 
 ---
 

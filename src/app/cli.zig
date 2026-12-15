@@ -225,6 +225,7 @@ pub const Args = struct {
     prompt: ?Text = null,
     json: bool = false,
     print_once: bool = false,
+    limits: config.Limits = .{},
     /// Positional arguments of an object action (SESSION, ID, NAME, KEY, VALUE).
     targets: [2]Text = .{ "", "" },
     format: ?Format = null,
@@ -240,6 +241,10 @@ const Option = enum {
     once,
     resume_id,
     events,
+    max_turns,
+    max_cost,
+    timeout,
+    hard_limits,
     /// -c: --continue in a chat run, --column after an object action.
     c_short,
     cont,
@@ -265,14 +270,17 @@ const Option = enum {
 
 // Table order is also the order in which spelling suggestions are tried.
 const option_list = [_]struct { Text, Option }{
-    .{ "--", .literal },                 .{ "--help", .help },             .{ "-h", .help },                .{ "--version", .version },     .{ "-V", .version },
-    .{ "-C", .cwd },                     .{ "--cwd", .cwd },               .{ "-p", .once },                .{ "--json-events", .events },  .{ "--resume", .resume_id },
-    .{ "-c", .c_short },                 .{ "--continue", .cont },         .{ "-n", .name },                .{ "--name", .name },           .{ "--session-id", .session_id },
-    .{ "-f", .format },                  .{ "--format", .format },         .{ "--column", .column },        .{ "--older", .older },         .{ "--project", .project },
-    .{ "--model", .model },              .{ "--offline", .offline },       .{ "--refresh", .refresh },      .{ "--effort", .effort },       .{ "--reasoning-effort", .effort },
-    .{ "--base-url", .base_url },        .{ "--extra-headers", .headers }, .{ "--api-key-env", .key_env },  .{ "--store", .boolean },       .{ "--no-store", .boolean },
-    .{ "--auto-retry", .boolean },       .{ "--no-auto-retry", .boolean }, .{ "--transport", .value },      .{ "--theme", .value },         .{ "--retry-max", .value },
-    .{ "--retry-max-delay-ms", .value }, .{ "--context-window", .value },  .{ "--context-budget", .value }, .{ "--ws-soft-ttl-s", .value }, .{ "--ws-idle-ttl-s", .value },
+    .{ "--", .literal },                .{ "--help", .help },            .{ "-h", .help },                 .{ "--version", .version },
+    .{ "-V", .version },                .{ "-C", .cwd },                 .{ "--cwd", .cwd },               .{ "-p", .once },
+    .{ "--json-events", .events },      .{ "--resume", .resume_id },     .{ "-c", .c_short },              .{ "--continue", .cont },
+    .{ "-n", .name },                   .{ "--name", .name },            .{ "--session-id", .session_id }, .{ "-f", .format },
+    .{ "--format", .format },           .{ "--column", .column },        .{ "--older", .older },           .{ "--project", .project },
+    .{ "--model", .model },             .{ "--offline", .offline },      .{ "--refresh", .refresh },       .{ "--effort", .effort },
+    .{ "--reasoning-effort", .effort }, .{ "--base-url", .base_url },    .{ "--extra-headers", .headers }, .{ "--api-key-env", .key_env },
+    .{ "--store", .boolean },           .{ "--no-store", .boolean },     .{ "--auto-retry", .boolean },    .{ "--no-auto-retry", .boolean },
+    .{ "--transport", .value },         .{ "--theme", .value },          .{ "--retry-max", .value },       .{ "--retry-max-delay-ms", .value },
+    .{ "--context-window", .value },    .{ "--context-budget", .value }, .{ "--ws-soft-ttl-s", .value },   .{ "--ws-idle-ttl-s", .value },
+    .{ "--max-turns", .max_turns },     .{ "--max-cost", .max_cost },    .{ "--timeout", .timeout },       .{ "--hard-limits", .hard_limits },
 };
 const options = std.StaticStringMap(Option).initComptime(option_list);
 
@@ -367,7 +375,7 @@ fn allows(x: Ctx, opt: Option) bool {
     const s: ?Spec = if (x.command) |c| spec(c) else null;
     const catalog = if (s) |v| v.catalog else false;
     return switch (opt) {
-        .literal, .once, .events, .resume_id, .cont, .name, .session_id => run,
+        .literal, .once, .events, .resume_id, .cont, .name, .session_id, .max_turns, .max_cost, .timeout, .hard_limits => run,
         .c_short => run or (s != null and s.?.columns.len != 0),
         .column => s != null and s.?.columns.len != 0,
         .format => s != null and s.?.formats.len != 0,
@@ -382,7 +390,7 @@ fn allows(x: Ctx, opt: Option) bool {
 
 fn takesValue(x: Ctx, opt: Option) bool {
     return switch (opt) {
-        .events, .offline, .refresh, .boolean, .project, .cont, .help, .version => false,
+        .events, .hard_limits, .offline, .refresh, .boolean, .project, .cont, .help, .version => false,
         .c_short => x.action != .run,
         else => true,
     };
@@ -451,22 +459,6 @@ fn sessionName(name: Text) !Text {
     return name;
 }
 
-/// A whole number followed by m, h, d or w, in seconds.
-fn duration(text: Text) !u64 {
-    if (text.len < 2 or text[0] == '0') return error.InvalidDuration;
-    const unit: u64 = switch (text[text.len - 1]) {
-        'm' => 60,
-        'h' => 3600,
-        'd' => 86400,
-        'w' => 7 * 86400,
-        else => return error.InvalidDuration,
-    };
-    const digits = text[0 .. text.len - 1];
-    for (digits) |d| if (!std.ascii.isDigit(d)) return error.InvalidDuration;
-    const n = std.fmt.parseUnsigned(u64, digits, 10) catch return error.InvalidDuration;
-    return std.math.mul(u64, n, unit) catch error.InvalidDuration;
-}
-
 fn removedForm(word: Text) ?Text {
     for (removed) |r| if (eq(u8, r[0], word)) return r[1];
     return null;
@@ -529,13 +521,17 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
         if (!allows(x, opt)) return error.UnknownOption;
         const canonical = if (opt == .c_short) Option.cont else opt;
         const single = switch (canonical) {
-            .model, .effort, .once, .resume_id, .cont, .name, .session_id => true,
+            .model, .effort, .once, .resume_id, .cont, .name, .session_id, .max_turns, .max_cost, .timeout, .hard_limits => true,
             else => false,
         };
         if (single and seen.contains(canonical)) return error.DuplicateOption;
         seen.insert(canonical);
         spelled.set(canonical, arg);
         switch (canonical) {
+            .hard_limits => {
+                args.limits.hard = true;
+                continue;
+            },
             .events => {
                 args.json = true;
                 continue;
@@ -555,6 +551,12 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
         const v = argv[i];
         i += 1;
         switch (canonical) {
+            .max_turns => args.limits.max_turns = try config.maxTurns(v),
+            .max_cost => args.limits.max_cost_microusd = try config.maxCost(v),
+            .timeout => {
+                diag.arg = v;
+                args.limits.timeout_ms = try config.timeoutMs(v);
+            },
             .literal, .once => {
                 if (opt == .literal and (!tty or i != argv.len)) {
                     if (tty) diag.arg = argv[i];
@@ -584,6 +586,12 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
                 try flags.appendSlice(a, &.{ arg, v });
             },
         }
+    }
+    if (!args.print_once and !args.json) {
+        for ([_]Option{ .max_turns, .max_cost, .timeout, .hard_limits }) |opt| if (seen.contains(opt)) {
+            diag.arg = spelled.get(opt);
+            return error.UnexpectedArgument;
+        };
     }
     // A new session's name or id cannot apply to a session that already exists.
     const conflicts = [_][2]Option{ .{ .cont, .resume_id }, .{ .name, .resume_id }, .{ .session_id, .resume_id }, .{ .name, .cont }, .{ .session_id, .cont } };
@@ -674,7 +682,7 @@ fn parseObject(a: std.mem.Allocator, argv: []const Text, from: usize, object: Ob
                 } else return error.UnknownColumn;
                 try columns.append(a, v);
             },
-            .older => args.older_s = try duration(v),
+            .older => args.older_s = try config.duration(v),
             else => try flags.appendSlice(a, &.{ arg, v }),
         }
     }
@@ -790,7 +798,7 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
             for (formats, 0..) |f, i| try w.print("{s}{t}", .{ if (i == 0) " " else " or ", f });
             try w.writeByte('\n');
         },
-        error.InvalidDuration => try w.print("error: invalid duration '{f}': use a whole number followed by m, h, d or w, like 30d\n", .{quoted(d.arg)}),
+        error.InvalidDuration => try w.print("error: invalid duration '{f}': use a whole number followed by s, m, h, d or w, like 30d\n", .{quoted(d.arg)}),
         error.InvalidName => try w.print("error: invalid session name '{f}': use 1 to 64 bytes of printable text\n", .{quoted(d.arg)}),
         error.MisplacedOption => try w.print("error: '{s}' must come first, as in 'hanu -C DIR session list'\n", .{d.arg}),
         error.ResumeNeedsId => try w.writeAll("error: '--resume' needs a session id; 'hanu session list' shows the sessions here\n"),
@@ -803,7 +811,10 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
         error.UnexpectedArgument => try w.print("error: unexpected argument '{f}'\n", .{quoted(d.arg)}),
         error.MissingPrompt => try w.writeAll("error: no prompt: use -p PROMPT, --json-events or --resume SESSION\n"),
         error.InvalidSession => try w.print("error: invalid session id '{f}'\n", .{quoted(d.arg)}),
-        error.InvalidConfig => try w.print("error: invalid model id '{f}'\n", .{quoted(d.arg)}),
+        error.InvalidConfig => if (eq(u8, d.arg, "--max-turns") or eq(u8, d.arg, "--max-cost"))
+            try w.print("error: invalid value for '{s}'\n", .{d.arg})
+        else
+            try w.print("error: invalid model id '{f}'\n", .{quoted(d.arg)}),
         error.MissingTaskCommand => try w.writeAll("error: missing task command: watch, ls or cancel\n"),
         error.UnknownTaskCommand => {
             try w.print("error: unknown task command '{f}'\n", .{quoted(d.arg)});
@@ -935,7 +946,7 @@ fn actionHelp(comptime c: Command) Text {
     var opts: Text = "";
     if (s.formats.len != 0) opts = opts ++ pad("  -f, --format " ++ join(s.formats, "|"), 26) ++ "output format (default " ++ @tagName(s.formats[0]) ++ ")\n";
     if (s.columns.len != 0) opts = opts ++ pad("  -c, --column COLUMN", 26) ++ "show this column; repeat to pick more\n";
-    if (s.older) opts = opts ++ pad("  --older DURATION", 26) ++ "a whole number and m, h, d or w, like 30d\n";
+    if (s.older) opts = opts ++ pad("  --older DURATION", 26) ++ "a whole number and s, m, h, d or w, like 30d\n";
     if (s.project) opts = opts ++ pad("  --project", 26) ++ "write .hanu/config.json, not the user config\n";
     if (s.catalog) opts = opts ++ pad("  --offline", 26) ++ "read the cache only; send no request\n" ++
         pad("  --refresh", 26) ++ "query the gateway now and update the cache\n" ++
@@ -1019,6 +1030,10 @@ const chat_options =
     \\Options
     \\  -p PROMPT              run one plain turn or start the first JSONL turn
     \\  --json-events          read JSONL from non-terminal stdin; emit JSONL without OSC
+    \\  --max-turns N          completed responses, 1..10000 (-p or --json-events)
+    \\  --max-cost USD         positive decimal, up to six fractional digits (headless)
+    \\  --timeout DURATION     process time including idle, e.g. 30s or 5m (headless)
+    \\  --hard-limits          stop before the next send; cancel on timeout (headless)
     \\  --resume SESSION       resume a session ('hanu session list' shows them)
     \\  -c, --continue         resume the newest session of this directory
     \\  -n, --name NAME        name a new session (shown by 'hanu session list')
@@ -1103,6 +1118,28 @@ const task_help =
     \\  hanu task cancel ID
     \\
 ;
+
+test "run limits are headless only and override environment values exactly" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HANU_MAX_TURNS", "10000");
+    try env.put("HANU_MAX_COST", "18446744073709.551615");
+    try env.put("HANU_TIMEOUT", "3m");
+    try env.put("HANU_HARD_LIMITS", "1");
+    const inherited = try config.runLimits(&env, .{});
+    try t.expect(inherited.hard and inherited.max_turns == 10000 and inherited.max_cost_microusd == std.math.maxInt(u64) and inherited.timeout_ms == 180000);
+    const cli = try testParse(a, &.{ "hanu", "--max-turns", "1", "--max-cost", "0.000001", "--timeout", "2s", "--json-events", "--hard-limits" }, true);
+    const l = try config.runLimits(&env, cli.limits);
+    try t.expect(l.hard and l.max_turns == 1 and l.max_cost_microusd == 1 and l.timeout_ms == 2000);
+    try t.expectError(error.UnexpectedArgument, testParse(a, &.{ "hanu", "--hard-limits" }, true));
+    try t.expectError(error.UnexpectedArgument, testParse(a, &.{ "hanu", "--timeout", "1s", "prompt" }, true));
+    for ([_]Text{ "0", "10001", "-1", "1_0" }) |n| try t.expectError(error.InvalidConfig, testParse(a, &.{ "hanu", "-p", "x", "--max-turns", n }, false));
+    for ([_]Text{ "0", "0.000000", "0.0000001", "1e3", "-1", "1.", ".1", "18446744073709.551616" }) |n| try t.expectError(error.InvalidConfig, testParse(a, &.{ "hanu", "-p", "x", "--max-cost", n }, false));
+    for ([_]Text{ "0s", "1", "18446744073709552s" }) |n| try t.expectError(error.InvalidDuration, testParse(a, &.{ "hanu", "-p", "x", "--timeout", n }, false));
+}
 
 fn testParse(a: std.mem.Allocator, argv: []const Text, tty: bool) !Args {
     var diag: Diag = .{};
@@ -1272,7 +1309,7 @@ test "object usage errors name the problem and the command" {
         .{ .argv = &.{ "hanu", "session", "show" }, .err = "error: 'hanu session show' needs SESSION\nRun 'hanu session show --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "config", "set", "theme" }, .err = "error: 'hanu config set' needs VALUE\nRun 'hanu config set --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "session", "prune" }, .err = "error: 'hanu session prune' needs --older DURATION\nRun 'hanu session prune --help' for usage.\n" },
-        .{ .argv = &.{ "hanu", "session", "prune", "--older", "30x" }, .err = "error: invalid duration '30x': use a whole number followed by m, h, d or w, like 30d\nRun 'hanu session prune --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "session", "prune", "--older", "30x" }, .err = "error: invalid duration '30x': use a whole number followed by s, m, h, d or w, like 30d\nRun 'hanu session prune --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "session", "list", "-c", "nme" }, .err = "error: unknown column 'nme' for 'hanu session list'\nDid you mean 'name'?\nColumns: id name last_activity role model first_message status launch_path head branch turns complete\nRun 'hanu session list --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "session", "list", "-f", "yaml" }, .err = "error: invalid format 'yaml' for 'hanu session list': use table or json\nRun 'hanu session list --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "session", "export", "sid", "-f", "table" }, .err = "error: invalid format 'table' for 'hanu session export': use json or md\nRun 'hanu session export --help' for usage.\n" },

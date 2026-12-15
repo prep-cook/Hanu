@@ -95,6 +95,7 @@ pub const Guard = struct {
     snapshot: c.WorkingSnapshot,
     // Per-batch input to commit, never part of the snapshot or journal usage.
     soft_budget: u64 = 0,
+    limits: m.LimitView = .{},
     background: Delta = .{},
 };
 
@@ -745,7 +746,7 @@ fn seal(a: A, g: *const Guard, edited: ?c.FileStats, turn: []const m.NodeKind, n
             .tool_exec => |tool| {
                 shell = try c.afterTool(shell, tool);
                 const report = i == last_tool and (edited != null or !mem.eql(u8, shell.cwd, base.shell.cwd));
-                node.kind.tool_exec.head_tail_output = try m.feedback.formatForModel(a, view, tool, if (report) shell.cwd else null);
+                node.kind.tool_exec.head_tail_output = try m.feedback.formatForModel(a, view, tool, if (report) shell.cwd else null, g.limits);
             },
             else => {},
         }
@@ -753,6 +754,7 @@ fn seal(a: A, g: *const Guard, edited: ?c.FileStats, turn: []const m.NodeKind, n
 }
 
 pub const Commit = struct {
+    notice_sealed: bool,
     head: m.NodeId,
     reset_auto: bool,
     diagnostic: ?c.Rejection,
@@ -804,9 +806,14 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
         }
     }
     const summary = if (edited != null) try c.editSummary(s.gpa, g.snapshot.bytes, edit.bytes) else null;
+    var notice_sealed = last_tool != null and g.limits.announce.count() != 0;
     const budget = while (true) {
         const nodes = if (edited != null) storage else storage[1..];
         try seal(a, &g, edited, turn, storage[1..], last_tool);
+        if (notice_sealed) {
+            const tool = &storage[1 + last_tool.?].kind.tool_exec;
+            tool.head_tail_output = try a.print("{s}\n{s}", .{ tool.head_tail_output, try m.feedback.notice(a, g.limits) });
+        }
         if (diagnosis) |why| {
             fs.atomic(s.io, s.working, "context.jsonl.rejected", edit.bytes) catch {};
             try fs.atomic(s.io, s.working, "context.jsonl", g.snapshot.bytes);
@@ -835,6 +842,10 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
         }
         break s.publish(a, nodes, next) catch |err| {
             if (err != error.ContextTooLarge or !s.usable) return err;
+            if (notice_sealed) {
+                notice_sealed = false;
+                continue;
+            }
             if (edited != null) {
                 edited = null;
                 diagnosis = .{ .err = err, .at = .projection };
@@ -857,6 +868,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     return .{
         .head = s.meta.head,
         .reset_auto = reset_auto,
+        .notice_sealed = notice_sealed,
         .diagnostic = diagnosis,
         .budget = budget,
         .edit = if (edited != null) summary else null,

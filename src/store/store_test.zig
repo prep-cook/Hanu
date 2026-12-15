@@ -597,9 +597,13 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
         _ = try s.commit(try s.begin(a, .human), &.{.{ .model_turn = .{ .assistant_text = payload[0 .. m.context.max_bytes - 340 - soft.len] } }}, 2);
         var tight = try s.begin(a, .human);
         tight.soft_budget = 4;
+        tight.limits.limits.max_turns = 1;
+        tight.limits.own.turns = 1;
+        tight.limits.announce.insert(.turns);
         try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, tight), .data = note ++ "{}" });
         try s.markIntent(tight, .{ .call_id = call.call_id });
         const plain = try s.commit(tight, &tool_turn, 2);
+        try t.expect(!plain.notice_sealed);
         var buf: [256]u8 = undefined;
         const why = m.feedback.rejection(&buf, plain.diagnostic.?);
         try t.expectEqualStrings("InvalidJsonl at line 2: missing field", why);

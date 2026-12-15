@@ -578,6 +578,7 @@ pub fn emitStatus(s: *View) !void {
 pub fn update(s: *View, e: rt.Report) !void {
     switch (e) {
         .inspect, .reconciled, .effects_resolved => {}, // owner-synchronous actions handled by App
+        .limit => {},
         .published => |head| s.publish(head),
         .effects_unknown => |lost| {
             s.unknown_effects = lost.intents;
@@ -2162,7 +2163,7 @@ test "restored Bash strips one meter line, retaining output and context rejectio
         .call_id = "x",
         .head_tail_output = output,
         .exit_code = 0,
-    }, "/a\"\n]");
+    }, "/a\"\n]", .{});
     try s.restoreNode(a, .{ .tool_exec = .{
         .call_id = "x",
         .exit_code = 0,

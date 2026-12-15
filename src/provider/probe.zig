@@ -56,6 +56,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Result {
 }
 
 test {
+    _ = transport;
     _ = @import("semantics_test.zig");
     _ = @import("wire_test.zig");
 }

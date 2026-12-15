@@ -128,8 +128,31 @@ pub fn softShare(buf: *[64]u8, b: m.Budget, audience: enum { model, human }) []c
     } catch unreachable;
 }
 
+pub fn dollars(buf: *[24]u8, micro: ?u64) []const u8 {
+    const n = micro orelse return "?";
+    const full = std.fmt.bufPrint(buf, "${d}.{d:0>6}", .{ n / 1000000, n % 1000000 }) catch unreachable;
+    return full[0..@max(full.len - 4, std.mem.trimEnd(u8, full, "0").len)];
+}
+
+fn duration(buf: *[24]u8, ms: u64) []const u8 {
+    const s = ms / 1000;
+    if (s < 60) return std.fmt.bufPrint(buf, "{d}s", .{s}) catch unreachable;
+    if (s % 60 == 0) return std.fmt.bufPrint(buf, "{d}m", .{s / 60}) catch unreachable;
+    return std.fmt.bufPrint(buf, "{d}m{d:0>2}s", .{ s / 60, s % 60 }) catch unreachable;
+}
+
+pub fn notice(a: A, v: m.LimitView) ![]const u8 {
+    var buf: [192]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    var value: [24]u8 = undefined;
+    if (v.announce.contains(.turns)) try w.print("turn limit {d}", .{v.limits.max_turns.?});
+    if (v.announce.contains(.cost)) try w.print("{s}cost limit {s}", .{ if (w.end == 0) "" else ", ", dollars(&value, v.limits.max_cost_microusd) });
+    if (v.announce.contains(.time)) try w.print("{s}time limit {s}", .{ if (w.end == 0) "" else ", ", duration(&value, v.limits.timeout_ms.?) });
+    return a.print("[host: {s} reached. Finishing may be cheaper than restarting; decide whether to wrap up or continue.]", .{w.buffered()});
+}
+
 /// Seal only new receipts. Historical output (including its meter) is data.
-pub fn formatForModel(a: A, b: m.Budget, tool: m.ToolExec, cwd: ?[]const u8) ![]const u8 {
+pub fn formatForModel(a: A, b: m.Budget, tool: m.ToolExec, cwd: ?[]const u8, v: m.LimitView) ![]const u8 {
     var path: [256]u8 = undefined;
     var cached: [20]u8 = undefined;
     var input: [20]u8 = undefined;
@@ -144,10 +167,18 @@ pub fn formatForModel(a: A, b: m.Budget, tool: m.ToolExec, cwd: ?[]const u8) ![]
         .queued, .running, .not_started, .unknown => unreachable,
     };
     const u = b.usage;
-    return a.print("{s}\n[meter last_in={s}/{s}{s} last_cached={s} file={d}/{d} total={d}/{d}/{d} cost={s} turn={d} elapsed={d}s result={s}{s}]", .{
-        tool.head_tail_output, if (b.last_stale) "(pre-edit)" else amount(&input, b.last_in), capacity(&cap, b.capacity), softShare(&soft, b, .model), lastCached(&cached, b),
-        b.file.bytes,          b.file.limit,                                                  u.input,                    u.cached,                    u.output,
-        cost(&price, u),       u.turn,                                                        u.elapsed_s,                result,                      if (cwd) |dir| cwdTag(&path, dir) else "",
+    var fields: [160]u8 = undefined;
+    var w = std.Io.Writer.fixed(&fields);
+    var max: [24]u8 = undefined;
+    if (v.limits.max_cost_microusd) |limit| {
+        try w.print("{s}{s}/{s}", .{ if (v.own.estimated and v.total_cost_microusd != null) "~" else "", dollars(&price, v.total_cost_microusd), dollars(&max, limit) });
+    } else try w.writeAll(cost(&price, u));
+    if (v.limits.max_turns) |n| try w.print(" turns={d}/{d}", .{ v.own.turns, n }) else try w.print(" turn={d}", .{u.turn});
+    if (v.limits.timeout_ms) |ms| try w.print(" time={s}/{s}", .{ duration(&price, v.elapsed_ms), duration(&max, ms) }) else try w.print(" elapsed={d}s", .{u.elapsed_s});
+    return a.print("{s}\n[meter last_in={s}/{s}{s} last_cached={s} file={d}/{d} total={d}/{d}/{d} cost={s} result={s}{s}]", .{
+        tool.head_tail_output, if (b.last_stale) "(pre-edit)" else amount(&input, b.last_in), capacity(&cap, b.capacity),                softShare(&soft, b, .model), lastCached(&cached, b),
+        b.file.bytes,          b.file.limit,                                                  u.input,                                   u.cached,                    u.output,
+        w.buffered(),          result,                                                        if (cwd) |dir| cwdTag(&path, dir) else "",
     });
 }
 

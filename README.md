@@ -57,7 +57,9 @@ hanu config show                        # Show each setting and the layer that s
 
 JSON input from a pipe or file is read until EOF. Terminal stdin is ignored, so `-p PROMPT --json-events` exits after the first turn. Plain `-p` never reads stdin.
 
-`stop_reason` is `done`, `cancelled`, or `error`. The protocol also reserves `turn_limit`, `cost_limit`, and `timeout`.
+With `-p` or `--json-events`, set process-wide limits such as `--max-turns 10 --max-cost 0.50 --timeout 30m`. Hanu counts completed model responses, charges reported usage even on failed attempts, and includes idle time. By default the model receives a notice on the next tool receipt and can continue. Add `--hard-limits` to block the next request (exit `3`) or cancel on timeout (`124`). A hard cost limit requires a catalog price. A sent request can exceed the limit; use a gateway budget for a strict cap.
+
+`stop_reason` is `done`, `cancelled`, `error`, `turn_limit`, `cost_limit`, or `timeout`. A limit reason can also mean the turn completed after a soft notice.
 
 `probe` makes a single attempt per selected transport; if credentials are present and any probe fails, it exits `1` (never `SKIP`). Run `hanu --help` for the full flag list (`--effort` is an alias for `--reasoning-effort`) and `hanu help OBJECT` for `session`, `model`, `skill` and `config`. Every `list` and `show` prints a table; add `-f json` for scripts and `-c COLUMN` (repeatable) to pick columns. `hanu config set KEY VALUE` writes the user config; `--project` writes `.hanu/config.json` and refuses the user-only keys above. Precedence is **CLI > `HANU_*` environment > `.hanu/config.json` > user config > built-in defaults**. User config is read from `$XDG_CONFIG_HOME/hanu/config.json` (when absolute), otherwise `$HOME/.config/hanu/config.json` (requires an absolute `HOME`). Optional static model metadata lives in `~/.config/hanu/models.json` and `.hanu/models.json`.
 

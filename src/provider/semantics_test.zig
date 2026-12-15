@@ -4,6 +4,22 @@ const m = @import("hanu_model");
 const c = @import("codec.zig");
 const seg = @import("segment.zig");
 
+test "failed and incomplete responses retain validated usage" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    inline for (.{ "failed", "incomplete" }) |kind| {
+        var s: c.Stream = .{ .arena = ar.allocator() };
+        const update = try s.feed("{\"type\":\"response." ++ kind ++ "\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":4}}}}");
+        const u = (try update.failed.usage).?;
+        try t.expectEqual(5, u.input_tokens);
+        try t.expectEqual(4, u.cachedTokens().?);
+        try t.expectEqual(2, u.output_tokens);
+        var bad: c.Stream = .{ .arena = ar.allocator() };
+        const invalid = try bad.feed("{\"type\":\"response." ++ kind ++ "\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":4}}}}");
+        try t.expectError(error.InvalidUsage, invalid.failed.usage);
+    }
+}
+
 test "one codec: hydrate authorized reasoning, full vs incremental input and exact usage" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();

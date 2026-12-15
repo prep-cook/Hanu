@@ -77,6 +77,7 @@ rejects `ui.py`. There is no automatic fallback or skip.
 | `matrix.py drops`, `matrix.py effects` (fast, headless) | partial WS/SSE, retry and durable effects without replay |
 | `fixup.py wire` (fast, headless) | transport failure and retry boundaries |
 | `w4_budget.py soft-headless` (fast, headless) | CLI, JSONL, wire and plain budgets, stale edits, immutable receipts and static instructions |
+| `w5_limits.py` (fast, headless) | WS/SSE attempt charges, send counts, soft notices, idle timeout and process group cancellation |
 | `matrix.py prefix` (fast, TUI) | real post-rewind WS prefix |
 | `matrix.py cwd`, `diagnosis`, `live`, `segment` | stable start directory, rejected drafts, live PGID/epoch, segmentation, budgets and TTL |
 | `matrix.py hard` | 482 real seconds in Bash to cross `min(soft+480,3300)` before continuation |
