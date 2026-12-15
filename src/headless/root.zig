@@ -48,13 +48,13 @@ const Outcome = struct {
     reason: m.StopReason,
     failure: ?anyerror = null,
 
-    fn limited(result: anyerror!void, terminal: ?Status, hard: ?m.LimitKind, soft: ?m.LimitKind, deadline: bool) Outcome {
+    fn limited(result: anyerror!void, terminal: ?Status, hit: ?m.LimitKind, hard: bool, deadline: bool) Outcome {
         var out = of(result, terminal);
         if (out.failure) |err| if (err != error.LimitReached) return out;
-        if (deadline or hard == .time) return .{ .code = 124, .status = "cancelled", .reason = .timeout };
+        if (deadline or (hard and hit == .time)) return .{ .code = 124, .status = "cancelled", .reason = .timeout };
         if (out.reason == .cancelled) return out;
-        const kind = hard orelse soft orelse return out;
-        if (hard != null) out = .{ .code = 3, .status = "blocked", .reason = .done };
+        const kind = hit orelse return out;
+        if (hard) out = .{ .code = 3, .status = "blocked", .reason = .done };
         out.reason = switch (kind) {
             .time => .timeout,
             .cost => .cost_limit,
@@ -229,9 +229,13 @@ const View = struct {
         v.stream_lock.lockUncancelable(v.io);
         defer v.stream_lock.unlock(v.io);
         var kinds: [3]m.LimitKind = undefined;
-        var it = r.crossed.iterator();
         var n: usize = 0;
-        while (it.next()) |kind| : (n += 1) kinds[n] = kind;
+        for (std.enums.values(m.LimitKind)) |kind| {
+            if (!r.limit_state.get(kind).crossed) continue;
+            kinds[n] = kind;
+            n += 1;
+        }
+        const cost = r.costs();
         try v.out.print("{f}\n", .{std.json.fmt(.{ .result = .{
             .schema = schema,
             .turn = turn,
@@ -240,9 +244,9 @@ const View = struct {
             .effects_unknown = if (outcome.failure) |err| err == error.EffectsUnknown else false,
             .@"error" = if (outcome.failure) |err| @errorName(err) else null,
             .limits_crossed = kinds[0..n],
-            .cost_own = r.spend.cost_microusd,
-            .cost_children = if (r.spend.cost_microusd != null) @as(?u64, 0) else null,
-            .cost_total = r.totalCost(),
+            .cost_own = cost.own,
+            .cost_children = cost.children,
+            .cost_total = cost.total,
             .input_tokens = v.turn_usage.input,
             .output_tokens = v.turn_usage.output,
             .cached_tokens = v.turn_usage.cached,
@@ -301,8 +305,8 @@ const Controller = struct {
 
     fn deadline(c: *Controller, ms: u64) void {
         const io = c.r.io;
-        const left = ms -| c.r.elapsedMs();
-        io.sleep(.fromNanoseconds(@as(i96, left) * std.time.ns_per_ms), .awake) catch return;
+        const until: Io.Clock.Timestamp = .{ .clock = .awake, .raw = .fromNanoseconds((@as(i96, c.r.started_ms) + ms) * std.time.ns_per_ms) };
+        until.wait(io) catch return;
         c.turn_lock.lock(io) catch return;
         defer c.turn_lock.unlock(io);
         c.expired = true;
@@ -391,9 +395,7 @@ const Controller = struct {
         const r = c.r;
         const v = c.v;
         const start = Io.Clock.awake.now(r.io);
-        const prior = r.noticed;
-        r.crossed = .empty;
-        r.limit_hit = null;
+        r.beginLimits();
         v.turn_usage = .{};
         v.terminal_status = null;
         var prompt = initial;
@@ -410,7 +412,8 @@ const Controller = struct {
                 if (c.cancel_posted) r.clearInputs();
                 try r.observeLimits(false);
                 c.turn_id += 1;
-                const outcome = Outcome.limited(if (c.cancel_posted and (succeeded or r.limit_hit != null)) error.Canceled else ran, v.terminal_status, r.limit_hit, rt.strongest(r.noticed.differenceWith(prior)), c.deadline_hit == c.turn_id);
+                const blocked = r.opts.limits.hard and r.limit_hit != null;
+                const outcome = Outcome.limited(if (c.cancel_posted and (succeeded or blocked)) error.Canceled else ran, v.terminal_status, r.limit_hit, r.opts.limits.hard, c.deadline_hit == c.turn_id);
                 const elapsed = start.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds();
                 if (v.json) {
                     try v.writeResult(outcome, @intCast(elapsed), c.turn_id, r);
@@ -1592,7 +1595,7 @@ test "cost enforcement describes startup pricing, not later spend" {
 
 test "a published notice cannot override error or cancellation" {
     for ([_]anyerror{ error.ProviderFailed, error.Canceled }) |err| {
-        const result = Outcome.limited(err, null, null, .cost, false);
+        const result = Outcome.limited(err, null, .cost, false, false);
         try std.testing.expectEqual(if (err == error.Canceled) m.StopReason.cancelled else m.StopReason.@"error", result.reason);
     }
 }
@@ -1647,10 +1650,11 @@ test "failed commit still charges and leaves the notice for the next tool batch"
     const huge = try a.alloc(u8, m.context.max_bytes);
     @memset(huge, 'a');
     try t.expectError(error.ContextTooLarge, r.run(.human, huge));
-    try t.expect(r.noticed.count() == 0 and r.spend.cost_microusd == 5);
+    for (r.limit_state.values) |state| try t.expect(!state.noticed);
+    try t.expect(r.spend.cost_microusd == 5);
     try r.run(.human, "again");
     try peer.await(t.io);
-    try t.expect(r.noticed.contains(.turns) and r.spend.cost_microusd == 15);
+    try t.expect(r.limit_state.get(.turns).noticed and r.spend.cost_microusd == 15);
     try t.expectEqual(1, std.mem.count(u8, (try r.session.snapshot(a)).bytes, "[host: turn limit 1 reached."));
 }
 

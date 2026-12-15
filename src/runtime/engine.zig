@@ -302,10 +302,7 @@ stop: exec.Cancellation = .init(false),
 spend: m.Spend = .{},
 started_ms: i64,
 limit_hit: ?m.LimitKind = null,
-noticed: m.LimitSet = .empty,
-crossed: m.LimitSet = .empty,
-reported: m.LimitSet = .empty,
-unknown_reported: bool = false,
+limit_state: std.EnumArray(m.LimitKind, LimitState) = .initFill(.{}),
 target: ?Target = null,
 steering: [steering_bound]Mail.Input = undefined,
 cancel_idle: bool = false,
@@ -890,15 +887,27 @@ pub fn canAutoWake(r: *const Runtime) bool {
     return false;
 }
 
-pub fn elapsedMs(r: *const Runtime) u64 {
+const LimitState = struct {
+    report: enum { pending, reached, unknown } = .pending,
+    crossed: bool = false,
+    noticed: bool = false,
+};
+
+pub fn beginLimits(r: *Runtime) void {
+    r.limit_hit = null;
+    for (&r.limit_state.values) |*state| state.crossed = false;
+}
+
+fn elapsedMs(r: *const Runtime) u64 {
     return @intCast(Io.Clock.awake.now(r.io).toMilliseconds() - r.started_ms);
 }
 
-pub fn totalCost(r: *const Runtime) ?u64 {
-    return r.spend.cost_microusd;
+pub fn costs(r: *const Runtime) struct { own: ?u64, children: ?u64, total: ?u64 } {
+    const own = r.spend.cost_microusd;
+    return .{ .own = own, .children = if (own != null) 0 else null, .total = own };
 }
 
-pub fn strongest(set_: m.LimitSet) ?m.LimitKind {
+fn strongest(set_: m.LimitSet) ?m.LimitKind {
     if (set_.contains(.time)) return .time;
     if (set_.contains(.cost)) return .cost;
     if (set_.contains(.turns)) return .turns;
@@ -907,7 +916,7 @@ pub fn strongest(set_: m.LimitSet) ?m.LimitKind {
 
 fn limitView(r: *const Runtime) m.LimitView {
     const limits = r.opts.limits;
-    var v: m.LimitView = .{ .limits = limits, .own = r.spend, .total_cost_microusd = r.totalCost(), .elapsed_ms = if (limits.timeout_ms != null) r.elapsedMs() else 0 };
+    var v: m.LimitView = .{ .limits = limits, .own = r.spend, .total_cost_microusd = r.costs().total, .elapsed_ms = if (limits.timeout_ms != null) r.elapsedMs() else 0 };
     if (limits.max_turns) |n| if (r.spend.turns >= n) {
         v.announce.insert(.turns);
     };
@@ -922,21 +931,24 @@ fn limitView(r: *const Runtime) m.LimitView {
 
 pub fn observeLimits(r: *Runtime, idle: bool) !void {
     const v = r.limitView();
-    const unknown = v.limits.max_cost_microusd != null and v.total_cost_microusd == null;
-    for ([_]m.LimitKind{ .turns, .cost, .time }) |kind| {
-        if (v.announce.contains(kind) and !r.reported.contains(kind)) {
-            r.crossed.insert(kind);
-        } else if (!(kind == .cost and unknown and !r.unknown_reported)) continue;
-        if (kind == .cost and unknown) r.unknown_reported = true;
-        r.reported.insert(kind);
+    const cost = r.costs();
+    for (std.enums.values(m.LimitKind)) |kind| {
+        const state = r.limit_state.getPtr(kind);
+        const unknown = kind == .cost and v.limits.max_cost_microusd != null and cost.total == null;
+        const reached = v.announce.contains(kind);
+        if (!unknown and !reached) continue;
+        const next: @TypeOf(state.report) = if (unknown) .unknown else .reached;
+        if (state.report == next) continue;
+        if (state.report == .pending) state.crossed = reached;
+        state.report = next;
         try r.report(.{ .limit = .{
             .kind = kind,
             .hard = v.limits.hard,
             .idle = idle,
-            .known = v.total_cost_microusd != null,
-            .cost_own = r.spend.cost_microusd,
-            .cost_children = if (r.spend.cost_microusd != null) 0 else null,
-            .cost_total = v.total_cost_microusd,
+            .known = cost.total != null,
+            .cost_own = cost.own,
+            .cost_children = cost.children,
+            .cost_total = cost.total,
             .max_microusd = v.limits.max_cost_microusd,
         } });
     }
@@ -1145,12 +1157,19 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                     g.background = batch.plan.delta(&r.slots, &registrations);
                     g.reset_auto = current == .human and msgs.items.len != 0;
                     g.limits = r.limitView();
-                    if (g.limits.limits.hard) g.limits.announce = .empty else g.limits.announce = g.limits.announce.differenceWith(r.noticed);
+                    for (std.enums.values(m.LimitKind)) |kind| {
+                        if (r.opts.limits.hard or r.limit_state.get(kind).noticed) g.limits.announce.remove(kind);
+                    }
                     const committed = r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds()) catch |err| {
                         if (r.session.usable and r.session.active) _ = try r.session.selectHead(r.session.meta.branch, g.pre_head, .{ .guard = g, .results = batch.results.items });
                         return err;
                     };
-                    if (committed.notice_sealed) r.noticed = r.noticed.unionWith(g.limits.announce);
+                    if (committed.notice_sealed) {
+                        var notices = g.limits.announce.iterator();
+                        while (notices.next()) |kind| r.limit_state.getPtr(kind).noticed = true;
+                        if (r.limit_hit) |prior| g.limits.announce.insert(prior);
+                        r.limit_hit = strongest(g.limits.announce);
+                    }
                     try r.observeLimits(false);
                     if (committed.reset_auto) {
                         r.rapid.reset(r.queue.watermark(r.io));
@@ -1195,7 +1214,7 @@ pub fn run(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
             var buf: [24]u8 = undefined;
             const msg = switch (r.limit_hit.?) {
                 .turns => try std.fmt.bufPrint(&r.retry_buf, "turn_limit: {d} reached", .{r.opts.limits.max_turns.?}),
-                .cost => if (r.totalCost() == null) "cost unknown" else try std.fmt.bufPrint(&r.retry_buf, "cost_limit: {s} reached", .{m.feedback.dollars(&buf, r.opts.limits.max_cost_microusd)}),
+                .cost => if (r.costs().total == null) "cost unknown" else try std.fmt.bufPrint(&r.retry_buf, "cost_limit: {s} reached", .{m.feedback.dollars(&buf, r.opts.limits.max_cost_microusd)}),
                 .time => "timeout",
             };
             try r.set(.{ .blocked = .{ .kind = .limit, .msg = msg } });
@@ -1571,7 +1590,7 @@ test "hard limits block before consuming input, with time then cost then turns p
     r.started_ms -= 10;
     try t.expectError(error.LimitReached, r.run(.human, "no"));
     try t.expectEqual(m.LimitKind.time, r.limit_hit.?);
-    try t.expectEqual(3, r.crossed.count());
+    for (r.limit_state.values) |state| try t.expect(state.crossed);
     r.opts.limits.timeout_ms = null;
     try t.expectError(error.LimitReached, r.run(.human, "no"));
     try t.expectEqual(m.LimitKind.cost, r.limit_hit.?);
