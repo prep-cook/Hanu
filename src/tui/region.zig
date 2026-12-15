@@ -259,6 +259,8 @@ pub fn pageBreak(r: *R, vx: *v.Vaxis, w: *Io.Writer) !void {
 /// Paint a last frame with an empty live area and leave the cursor on the
 /// first row after the committed rows, so vaxis's reset erases only below.
 pub fn finish(r: *R, vx: *v.Vaxis, w: *Io.Writer) !void {
+    // A start that failed before the region began left nothing on screen.
+    if (r.rows == 0) return;
     if (r.tail.items.len >= r.height()) {
         try r.paintOnly(vx, w);
         try r.scroll(vx, w, @intCast(r.tail.items.len + 1 - r.height()));
@@ -666,4 +668,15 @@ test "a page break scrolls the old rows away, then the new page commits; exit ke
     const all = try rig.transcript();
     try t.expectEqualStrings("c-006", all[all.len - 1]);
     for (rig.r.origin + rig.r.tail.items.len..10) |y| try t.expectEqualStrings("", try rig.vt.line(a, y));
+}
+
+test "exit before the region started writes nothing" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var rig = try Rig.init(a, &env, 10, 30, &.{"$ hanu"});
+    try rig.r.finish(&rig.vx, &rig.out.writer);
+    try t.expectEqual(0, rig.out.written().len);
 }
