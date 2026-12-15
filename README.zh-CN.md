@@ -2,7 +2,7 @@
 
 # Hanu
 
-Hanu 是面向 Linux 与 macOS 的终端编程助手：模型只用一个工具 `bash` 读写文件、运行程序。它沿用 FreeHand 的单工具思路和 `omp` 式终端交互；Zig `0.17.x` 将领域模型、存储/传输/执行、运行时和前端组成四层单向依赖图（DAG）。全屏界面使用 `libvaxis`，脚本模式与它共享会话和执行逻辑，并支持交互式 `advisor` 角色与 4 槽隔离后台任务。
+Hanu 是面向 Linux 与 macOS 的终端编程助手：模型只用一个工具 `bash` 读写文件、运行程序。它沿用 FreeHand 的单工具思路和 `omp` 式终端交互；Zig `0.17.x` 将领域模型、存储/传输/执行、运行时和前端组成四层单向依赖图（DAG）。内联终端界面使用 `libvaxis`，脚本模式与它共享会话和执行逻辑，并支持交互式 `advisor` 角色与 4 槽隔离后台任务。
 
 ## 设计哲学
 
@@ -69,15 +69,15 @@ TUI 内置四套主题：`main`（默认）、`moon`、`dawn`（Rosé Pine）与
 |---|---|
 | 发消息或补充指令 | `Enter` 提交；忙时排入下一轮（Steering）。`Alt+Enter` / `Shift+Enter` 换行，`Tab` 补全；支持多行移动、按词编辑和历史回溯；`Ctrl+Y` / `Alt+Y` 粘回 `Ctrl+U/K/W` 删除的文本，`Ctrl+_` 撤销；`Ctrl+R` 搜索输入历史；粘贴多行后按一次 `Enter`，达到 20 行或 2 KiB 的粘贴显示为一个 `[pasted N lines]` 或 `[pasted N KiB]` 标记，发送时展开为原文 |
 | 重编排队消息 | 编辑框为空时按 `Alt+↑` 取回最近一条未消费输入；普通 `↑` 仍查历史。取消本轮后队列暂停，下次发消息时先按原顺序发送停放项。退出不保存排队输入。 |
-| 查看工具与上下文 | `Ctrl+O` 折展 Bash 组，`Ctrl+T` 折展 Thinking；`/context` 查看已提交上下文与软预算状态。`PgUp/PgDn`、`Home/End`、滚轮或右侧可拖拽滑块滚动，`q` / `Esc` 关闭浮层 |
+| 查看工具与上下文 | 已完成的输出留在终端自身的回滚缓冲区。`Ctrl+O` 打开全窗口对话查看器并展开所有单元，草稿为空时按 `PgUp` / `Home` 也会打开；查看器内 `Ctrl+T` 显示或隐藏 Thinking，`PgUp/PgDn`、`Home/End`、滚轮或右侧可拖拽滑块滚动。`/context` 查看已提交上下文与软预算状态。`q` / `Esc` 关闭全窗口视图 |
 | 查看与搜索 Bash 日志 | `Ctrl+P` 单次调用直接进 Pager，多次打开 `/logs` 列表；`/logs` 支持 `f` 仅看异常、`/` 实时过滤、`↑`/`↓` 选择、`Enter` 打开、`c` 看原命令、`b`/`Esc` 返回。Pager 支持 `/` 搜索与大归档窗口滑动（`Home`/`End` 跳首尾 512 KiB） |
-| 选区复制与超链接 | 鼠标左键拖选/双击/三击松手即经 OSC 52 复制；浮层按 `y` 复制选区或当前正文；`/copy`、`/copy code`、`/copy bash` 分别复制最近回答、代码块与完整 Bash 输出；`Ctrl+左键` 打开链接（macOS 调 `open`、Linux 调 `xdg-open`，无图形/SSH 回退复制） |
+| 选区复制与超链接 | 主视图中鼠标选择和 `Cmd`/`Ctrl`+点击链接由终端处理。查看器和其他全窗口视图中，左键拖选/双击/三击松手即经 OSC 52 复制，按 `y` 复制选区或当前正文；`/copy`、`/copy code`、`/copy bash` 分别复制最近回答、代码块与完整 Bash 输出；在这些视图中 `Ctrl+左键` 打开链接（macOS 调 `open`、Linux 调 `xdg-open`，无图形/SSH 回退复制） |
 | 回到某轮或另开分支 | `/rewind` 选边界（`Enter` 确认），`/rewind ID` 直接回退，`/branch NAME [ID]` 新建或切换分支；`/clear` 回到根；`/ack-effects` 确认并解锁崩溃遗留副作用 |
 | Advisor 后台任务 | 仅交互式 `hanu advisor` 可用：模型在 Bash 内通过 `hanu task watch [--timeout-s N] -- '<cmd>'` / `task ls` / `task cancel ID` 管理最多 4 个隔离后台槽并在结算后自动唤醒（每人类周期上限 6 次请求 + 快退熔断）；用户可用 `/bg [ls\|cancel ID\|cancel all]` 查看或中止，`/pager bg-…` 看归档 |
-| 控制请求与工具 | `/retry` 查重试状态，`/retry on`、`/retry off` 切换；`/segment` 重置连接段。忙时 `Esc` / `Ctrl+C` 或 `/cancel` 中断；空闲时 `Esc` 清选区，`Ctrl+C` 清草稿，空输入 1.5 秒内双 `Ctrl+C` 退出 |
+| 控制请求与工具 | `/retry` 查重试状态，`/retry on`、`/retry off` 切换；`/segment` 重置连接段。忙时 `Esc` / `Ctrl+C` 或 `/cancel` 中断（`/` 弹窗打开时 `Esc` 先关闭弹窗）；空闲时 `Ctrl+C` 清草稿，空输入 1.5 秒内双 `Ctrl+C` 或 `/exit` 退出 |
 | 切换主题 | `/theme` 按内置与用户主题循环，或用 `/theme NAME` 直接切换/热重载。只影响当前界面，忙时也可切换 |
 | 预览本地图片 | `/image PATH` 在当前视口预览本地图片（不写入模型上下文）；助手回复中的本地 Markdown 图片也会自动渲染 |
-| 使用技能或查看帮助 | `/skill NAME` 请求使用已索引的 Skill；`/help` 查看快捷键 |
+| 使用命令、技能或帮助 | `/` 在输入框上方打开分组的命令弹窗（`Tab` 补全，`Enter` 执行，`Esc` 关闭）；`/skill NAME` 请求使用已索引的 Skill；`/help` 查看快捷键 |
 
 **`/rewind` 不是 `git reset`**：它移动会话 head，恢复上下文和已提交的 Bash 目录/导出环境，重置 WS 前缀。已改写的工作区文件、Git 引用和其他外部副作用都不会回滚。
 
