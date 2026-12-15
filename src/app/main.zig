@@ -169,6 +169,7 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
             .config_dir = cfg.config_dir,
             .home = cfg.home,
         }, out) catch |err| {
+            if (err == error.BaseEnvironmentMismatch) return environmentMismatch(arena, id, json, out);
             // Theme loading precedes session initialization. Only rmdir
             // our own still-empty directory, never a --resume target.
             if (err == error.InvalidTheme and session == null) {
@@ -187,7 +188,17 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
         .json = json,
         .out = out,
         .err = err_writer,
-    });
+    }) catch |err| {
+        if (err == error.BaseEnvironmentMismatch) return environmentMismatch(arena, id, json, out);
+        return err;
+    };
+}
+
+fn environmentMismatch(arena: std.mem.Allocator, id: []const u8, json: bool, out: *std.Io.Writer) !u8 {
+    const msg = try arena.print("session {s}: a compared environment variable changed (e.g. PATH, HOME or an API key); restore it or start a new session", .{id});
+    std.log.err("{s}", .{msg});
+    if (json) try headless.writeStartMessage(out, error.BaseEnvironmentMismatch, msg);
+    return 1;
 }
 
 fn startFailure(json: bool, out: *std.Io.Writer, err: anyerror) !u8 {

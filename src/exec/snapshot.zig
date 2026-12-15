@@ -17,6 +17,53 @@ fn stable(k: []const u8) bool {
     return true;
 }
 
+// A different terminal or connection must not block resume, but shell overrides still persist.
+fn fingerprinted(k: []const u8) bool {
+    if (!stable(k) or mem.startsWith(u8, k, "MOSH_")) return false;
+    for ([_][]const u8{
+        "TMUX",
+        "TMUX_PANE",
+        "STY",
+        "WINDOW",
+        "ZELLIJ",
+        "ZELLIJ_SESSION_NAME",
+        "ZELLIJ_PANE_ID",
+        "WEZTERM_PANE",
+        "WEZTERM_EXECUTABLE",
+        "KITTY_WINDOW_ID",
+        "KITTY_PID",
+        "KITTY_LISTEN_ON",
+        "ALACRITTY_WINDOW_ID",
+        "ALACRITTY_SOCKET",
+        "WINDOWID",
+        "TERM",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "TERM_SESSION_ID",
+        "ITERM_SESSION_ID",
+        "LC_TERMINAL",
+        "LC_TERMINAL_VERSION",
+        "COLORTERM",
+        "VTE_VERSION",
+        "GNOME_TERMINAL_SCREEN",
+        "GNOME_TERMINAL_SERVICE",
+        "KONSOLE_DBUS_SESSION",
+        "KONSOLE_DBUS_WINDOW",
+        "COLUMNS",
+        "LINES",
+        "SSH_CLIENT",
+        "SSH_CONNECTION",
+        "SSH_TTY",
+        "SSH_AUTH_SOCK",
+        "GPG_TTY",
+        "XDG_SESSION_ID",
+        "XDG_VTNR",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+    }) |name| if (mem.eql(u8, k, name)) return false;
+    return true;
+}
+
 fn byKey(_: void, l: m.EnvEntry, r: m.EnvEntry) bool {
     return mem.lessThan(u8, l.key, r.key);
 }
@@ -27,7 +74,7 @@ pub fn fingerprint(a: A, base: *const Map) !m.BlobHash {
     defer rows.deinit(a);
     var it = base.iterator();
     while (it.next()) |e| {
-        if (stable(e.key_ptr.*)) try rows.append(a, .{ .key = e.key_ptr.*, .value = e.value_ptr.* });
+        if (fingerprinted(e.key_ptr.*)) try rows.append(a, .{ .key = e.key_ptr.*, .value = e.value_ptr.* });
     }
     mem.sort(m.EnvEntry, rows.items, {}, byKey);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});

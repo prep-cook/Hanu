@@ -107,6 +107,23 @@ fn sinkFuzz(_: void, smith: *t.Smith) !void {
     try t.expectEqualSlices(u8, if (sink.spilled) bytes else "", w.buffered());
 }
 
+test "launch fingerprint ignores terminal and connection changes but compares PATH and HOME" {
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    const terminal = [_][]const u8{ "TMUX_PANE", "SSH_TTY", "TERM", "WINDOWID", "MOSH_IP" };
+    for (terminal) |key| try env.put(key, "old");
+    try env.put("PATH", "/bin");
+    try env.put("HOME", "/home/one");
+    const hash = try bash.snapshot.fingerprint(t.allocator, &env);
+    for (terminal) |key| try env.put(key, "new");
+    try t.expect(hash.eql(try bash.snapshot.fingerprint(t.allocator, &env)));
+    try env.put("PATH", "/usr/bin");
+    try t.expect(!hash.eql(try bash.snapshot.fingerprint(t.allocator, &env)));
+    try env.put("PATH", "/bin");
+    try env.put("HOME", "/home/two");
+    try t.expect(!hash.eql(try bash.snapshot.fingerprint(t.allocator, &env)));
+}
+
 test "capture grammar and bounded base-relative delta" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();

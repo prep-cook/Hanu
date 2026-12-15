@@ -6,13 +6,16 @@ from fixture import Lab, P, answer, complete, dump, exe, locate, project, setup,
 
 def main():
     setup();(project/'state').mkdir();check=project/'checked';active=project/'started';pending=threading.Event();release=threading.Event();state=['normal']
+    verify = f'printf "%s:%s:%s:%s:%s" "$PWD" "$KEPT" "$TERM" "$DISPLAY" "$SSH_AUTH_SOCK" > {check}'
+    expected_env = str(project/'state') + ':baseline:dumb::99:/tmp/agent.sock'
     def reply(b,i,c):
-        if b['input'][-1].get('role')!='user':out=[answer('closed')]
+        if i==2:out=[tool('next',verify)]
+        elif b['input'][-1].get('role')!='user':out=[answer('closed')]
         else:
             q=users(b)[-1]
-            if q=='BASE':out=[tool('persist','cd state && export KEPT=baseline')]
+            if q=='BASE':out=[tool('persist','cd state && export KEPT=baseline TERM=dumb DISPLAY=:99 SSH_AUTH_SOCK=/tmp/agent.sock')]
             elif q=='ALT':out=[answer('alternate answer')]
-            elif q=='CHECK':out=[tool('verify',f'printf "%s:%s" "$PWD" "$KEPT" > {check}')]
+            elif q=='CHECK':out=[tool('verify',verify)]
             elif state[0]=='bash':out=[tool('unjoined',f'echo "$$" > {active}; sleep 40')]
             elif state[0]=='stream':
                 def stream():
@@ -23,9 +26,12 @@ def main():
     hand=lambda n:(503,'server_error') if state[0]=='retry' else (101,None)
     with Lab('headless',reply,handshake=hand,retry={'initial_delay_ms':15000}) as lab:
         sid=lab.cli('-p','BASE','--json-events')[0]['start']['session_id'];sd=locate(sid);meta1,ctx1,_=lab.snapshot(sd,'base');rn=lambda *args:lab.cli('--resume',sid,'--json-events',*args)
+        assert check.read_text() == expected_env, check.read_text()
+        check.unlink()
+        os.environ.update(TERM='screen', DISPLAY=':1', SSH_AUTH_SOCK='/tmp/other.sock')
         rn('-p','/branch feature');rn('-p','ALT');meta2,_,_=lab.snapshot(sd,'alt');rn('-p','/branch parked');rn('-p',f'/rewind {meta1["head"]}')
         restored=rn()[0]['start'];expected={'main':meta1['head'],'feature':meta2['head'],'parked':meta1['head']};assert restored['branch']=='parked' and {x['name']:x['head'] for x in restored['branches']}==expected and restored['meter']==meta1['usage']
-        rn('-p','/branch feature');assert rn()[0]['start']['head']==meta2['head'];rn('-p','CHECK');assert check.read_text()==str(project/'state')+':baseline';assert 'previous_response_id' not in lab.wires[-2][1] and users(lab.wires[-2][1])==['BASE','ALT','CHECK'];print('headless restart: three retained pointers, meter, cwd/env and tool continuation',flush=True)
+        rn('-p','/branch feature');assert rn()[0]['start']['head']==meta2['head'];rn('-p','CHECK');assert check.read_text()==expected_env,check.read_text();assert 'previous_response_id' not in lab.wires[-2][1] and users(lab.wires[-2][1])==['BASE','ALT','CHECK'];print('headless restart: three retained pointers, meter, cwd/env and tool continuation',flush=True)
         for work in ('stream','bash','retry'):
             for cmd in (f'/rewind {meta1["head"]}','/branch saved root','/segment','/clear'):
                 state[0]='normal';rn('-p',f'/branch main {meta1["head"]}');state[0]=work;release.clear();pending.clear();active.unlink(missing_ok=True)

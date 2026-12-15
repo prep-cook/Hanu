@@ -258,7 +258,7 @@ fn validate(s: *Session, a: A, tmp: A, meta: Meta, base_env_hash: ?m.BlobHash) !
     epoch: m.Epoch,
 } {
     const scan = try s.scanJournal(a, null);
-    if (s.nodes.items.len == 0) return error.BaseEnvironmentMismatch;
+    if (s.nodes.items.len == 0) return error.MissingSessionInit;
     if (base_env_hash) |h| if (!s.nodes.items[0].kind.session_init.base_env_hash.eql(h)) return error.BaseEnvironmentMismatch;
     s.meta = meta;
     if (meta.record_tip) |tip| if (!s.recordEnd(tip)) return error.InvalidMeta;
