@@ -14,6 +14,7 @@ const Status = std.meta.Tag(m.ProgramStatus);
 
 pub const Launch = struct {
     version: []const u8,
+    heartbeat_ms: ?u64 = null,
     resumed: bool = false,
     prompt: ?[]const u8 = null,
     json: bool = false,
@@ -95,6 +96,12 @@ const View = struct {
     host: []const u8,
     json: bool,
     stream_lock: Io.Mutex = .init,
+    heartbeat_ms: ?u64 = null,
+    last_write_ms: std.atomic.Value(i64) = .init(0),
+    phase: enum { model, tool, retry_wait, settling } = .model,
+    phase_ms: i64 = 0,
+    tool_id: [256]u8 = undefined,
+    tool_len: usize = 0,
     terminal_status: ?Status = null,
     limits: ?Limits = null,
     turn_usage: m.Spend = .{},
@@ -105,9 +112,14 @@ const View = struct {
     call: std.ArrayList(u8) = .empty,
     id_len: usize = 0,
 
+    fn wrote(v: *View) void {
+        if (v.heartbeat_ms != null) v.last_write_ms.store(Io.Clock.awake.now(v.io).toMilliseconds(), .monotonic);
+    }
+
     fn line(v: *View, a: std.mem.Allocator, text: []const u8) !void {
         try v.err.writeAll(try proto.printable(a, text));
         try v.err.writeByte('\n');
+        v.wrote();
     }
 
     fn finishAnswer(v: *View, w: *Io.Writer) !void {
@@ -116,6 +128,7 @@ const View = struct {
         try w.writeByte('\n');
         try w.flush();
         v.answer.clearRetainingCapacity();
+        v.wrote();
     }
 
     fn plain(v: *View, a: std.mem.Allocator, e: rt.Report) !void {
@@ -187,7 +200,10 @@ const View = struct {
                 try m.feedback.editSummary(a, edit),
             .budget => |b| try a.print("[budget] {s} · input share {s}", .{ try m.feedback.budgetSummary(a, b), try m.feedback.inputShare(a, b) }),
             .limit => |l| if (l.kind == .cost and !l.known) "[limit] cost unknown" else try a.print("[limit] {t} reached", .{l.kind}),
-            .diagnostic => |msg| return std.log.warn("{s}", .{try proto.printable(a, msg)}),
+            .diagnostic => |msg| {
+                std.log.warn("{s}", .{try proto.printable(a, msg)});
+                return v.wrote();
+            },
             else => return,
         };
         try v.line(a, text);
@@ -198,6 +214,21 @@ const View = struct {
         const v: *View = @ptrCast(@alignCast(ptr));
         v.stream_lock.lockUncancelable(v.io);
         defer v.stream_lock.unlock(v.io);
+        if (v.heartbeat_ms != null) {
+            const phase: @TypeOf(v.phase) = switch (e) {
+                .connecting => .model,
+                .tool_started => |id| blk: {
+                    @memcpy(v.tool_id[0..id.len], id);
+                    v.tool_len = id.len;
+                    break :blk .tool;
+                },
+                .retrying => .retry_wait,
+                .tool_finished, .answer, .interrupted, .turn_incomplete => .settling,
+                else => v.phase,
+            };
+            if (phase != v.phase or e == .tool_started) v.phase_ms = Io.Clock.awake.now(v.io).toMilliseconds();
+            v.phase = phase;
+        }
         if (e == .status) switch (e.status) {
             .done, .blocked, .@"error" => v.terminal_status = std.meta.activeTag(e.status),
             .working => v.terminal_status = null, // a settlement pause can precede work
@@ -209,6 +240,7 @@ const View = struct {
         if (v.json) {
             try v.out.print("{f}\n", .{std.json.fmt(e, .{})});
             try v.out.flush();
+            v.wrote();
         } else {
             try v.plain(a, e);
             try v.err.flush();
@@ -304,6 +336,49 @@ const Controller = struct {
     expired: bool = false,
     deadline_hit: ?u64 = null,
 
+    fn beat(c: *Controller, fd: posix.fd_t, id: u64, ms: u64, now: i64, started: i64) bool {
+        const v = c.v;
+        if (!c.turn_lock.tryLock()) return false;
+        defer c.turn_lock.unlock(v.io);
+        if (!c.active or c.turn_id + 1 != id or !v.stream_lock.tryLock()) return false;
+        defer v.stream_lock.unlock(v.io);
+        const quiet = now - v.last_write_ms.load(.monotonic);
+        if (quiet < ms or (if (v.json) v.out else v.err).end != 0) return false;
+        var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT }};
+        if ((posix.poll(&fds, 0) catch return false) == 0 or fds[0].revents != posix.POLL.OUT) return false;
+        // Stay below PIPE_BUF without changing the shared descriptor's flags.
+        var buf: [256]u8 = undefined;
+        var phase: [24]u8 = undefined;
+        var silence: [24]u8 = undefined;
+        const age = now - v.phase_ms;
+        if (age < 0) return false; // a report arrived between wake and tryLock
+        const line = if (v.json) std.fmt.bufPrint(&buf, "{f}\n", .{std.json.fmt(.{ .heartbeat = .{
+            .turn = id,
+            .phase = v.phase,
+            .call_id = if (v.phase == .tool) v.tool_id[0..v.tool_len] else null,
+            .phase_ms = age,
+            .quiet_ms = quiet,
+            .elapsed_ms = now - started,
+        } }, .{})}) catch return false else std.fmt.bufPrint(&buf, "[heartbeat] {t} {s} · quiet {s} · turn {d}\n", .{ v.phase, m.feedback.duration(&phase, @intCast(age)), m.feedback.duration(&silence, @intCast(quiet)), id }) catch return false;
+        if (posix.system.write(fd, line.ptr, line.len) != line.len) return false;
+        v.last_write_ms.store(now, .monotonic);
+        return true;
+    }
+
+    fn heartbeat(c: *Controller, id: u64, ms: u64) void {
+        const v = c.v;
+        const fd = if (v.json) Io.File.stdout().handle else Io.File.stderr().handle;
+        var last = v.last_write_ms.load(.monotonic);
+        while (true) {
+            const until: Io.Clock.Timestamp = .{ .clock = .awake, .raw = .fromNanoseconds((@as(i96, last) + ms) * std.time.ns_per_ms) };
+            until.wait(v.io) catch return;
+            const now = Io.Clock.awake.now(v.io).toMilliseconds();
+            _ = c.beat(fd, id, ms, now, c.r.started_ms);
+            last = v.last_write_ms.load(.monotonic);
+            if (now - last >= ms) last = now;
+        }
+    }
+
     fn deadline(c: *Controller, ms: u64) void {
         const io = c.r.io;
         const until: Io.Clock.Timestamp = .{ .clock = .awake, .raw = .fromNanoseconds((@as(i96, c.r.started_ms) + ms) * std.time.ns_per_ms) };
@@ -396,6 +471,15 @@ const Controller = struct {
         const r = c.r;
         const v = c.v;
         const start = Io.Clock.awake.now(r.io);
+        var ticker = if (v.heartbeat_ms) |ms| blk: {
+            v.stream_lock.lockUncancelable(r.io);
+            v.phase = .model;
+            v.phase_ms = start.toMilliseconds();
+            v.wrote();
+            v.stream_lock.unlock(r.io);
+            break :blk r.io.concurrent(heartbeat, .{ c, c.turn_id + 1, ms }) catch null;
+        } else null;
+        defer if (ticker) |*f| f.cancel(r.io);
         r.beginLimits();
         v.turn_usage = .{};
         v.terminal_status = null;
@@ -842,6 +926,7 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
         .host = host,
         .json = launch.json,
         .limits = Limits.of(opts.limits, opts.price != null),
+        .heartbeat_ms = launch.heartbeat_ms,
     };
     defer view.call.deinit(gpa);
     defer view.answer.deinit(gpa);
@@ -986,6 +1071,36 @@ test "headless slash grammar leaves unknown text literal and refuses TUI control
     for ([_][]const u8{ "/context", "/theme moon", "/copy bash", "/pager id", "/logs", "/help", "/image file", "/rewind" }) |s|
         try std.testing.expectError(error.TuiOnly, rt.control(s));
     try std.testing.expect((try rt.control("/contextual")) == null);
+}
+
+test "heartbeat requires quiet, the same turn, an empty unlocked stream and a writable pipe" {
+    const t = std.testing;
+    const pipe = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer Io.Threaded.closeFd(pipe[0]);
+    defer Io.Threaded.closeFd(pipe[1]);
+    var buf: [4096]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    var v: View = .{ .a = t.allocator, .io = t.io, .out = &w, .err = &w, .tty = null, .host = "", .json = true };
+    var c: Controller = .{ .v = &v, .r = undefined, .active = true, .turn_id = 2 };
+    v.last_write_ms.store(1000, .monotonic);
+    try t.expect(!c.beat(pipe[1], 3, 1000, 1999, 0));
+    try t.expect(!c.beat(pipe[1], 2, 1000, 2000, 0));
+    v.stream_lock.lockUncancelable(t.io);
+    const locked = c.beat(pipe[1], 3, 1000, 2000, 0);
+    v.stream_lock.unlock(t.io);
+    try t.expect(!locked);
+    try w.writeByte('x');
+    try t.expect(!c.beat(pipe[1], 3, 1000, 2000, 0));
+    w.end = 0;
+    try t.expect(c.beat(pipe[1], 3, 1000, 2000, 0));
+    const n = try posix.read(pipe[0], &buf);
+    try t.expectEqualStrings("{\"heartbeat\":{\"turn\":3,\"phase\":\"model\",\"call_id\":null,\"phase_ms\":2000,\"quiet_ms\":1000,\"elapsed_ms\":2000}}\n", buf[0..n]);
+    for (0..4096) |_| {
+        const rc = posix.system.write(pipe[1], &buf, buf.len);
+        if (posix.errno(rc) == .AGAIN) break;
+        try t.expect(posix.errno(rc) == .SUCCESS);
+    } else return error.PipeNotFull;
+    try t.expect(!c.beat(pipe[1], 3, 1000, 3000, 0));
 }
 
 test "compact plain output owns one bounded command and quotes every terminal fact" {

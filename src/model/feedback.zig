@@ -134,7 +134,7 @@ pub fn dollars(buf: *[24]u8, micro: ?u64) []const u8 {
     return full[0..@max(full.len - 4, std.mem.trimEnd(u8, full, "0").len)];
 }
 
-fn duration(buf: *[24]u8, ms: u64) []const u8 {
+pub fn duration(buf: *[24]u8, ms: u64) []const u8 {
     const s = ms / 1000;
     if (s < 60) return std.fmt.bufPrint(buf, "{d}s", .{s}) catch unreachable;
     if (s % 60 == 0) return std.fmt.bufPrint(buf, "{d}m", .{s / 60}) catch unreachable;
