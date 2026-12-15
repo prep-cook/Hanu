@@ -193,6 +193,10 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
         .resumed = session != null,
         .prompt = prompt,
         .json = json,
+        .heartbeat_ms = parsed.heartbeat_ms,
+        .handoff = parsed.handoff,
+        .handoff_dir = parsed.handoff_dir,
+        .handoff_note = cfg.settings.handoff_note,
         .out = out,
         .err = err_writer,
     }) catch |err| {

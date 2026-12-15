@@ -226,6 +226,9 @@ pub const Args = struct {
     json: bool = false,
     print_once: bool = false,
     limits: config.Limits = .{},
+    heartbeat_ms: ?u64 = null,
+    handoff: bool = true,
+    handoff_dir: ?Text = null,
     /// Positional arguments of an object action (SESSION, ID, NAME, KEY, VALUE).
     targets: [2]Text = .{ "", "" },
     format: ?Format = null,
@@ -251,6 +254,11 @@ const Option = enum {
     max_cost,
     timeout,
     hard_limits,
+    heartbeat,
+    handoff,
+    no_handoff,
+    handoff_note,
+    no_handoff_note,
     /// -c: --continue in a chat run, --column after an object action.
     c_short,
     cont,
@@ -276,17 +284,19 @@ const Option = enum {
 
 // Table order is also the order in which spelling suggestions are tried.
 const option_list = [_]struct { Text, Option }{
-    .{ "--", .literal },                .{ "--help", .help },            .{ "-h", .help },                 .{ "--version", .version },
-    .{ "-V", .version },                .{ "-C", .cwd },                 .{ "--cwd", .cwd },               .{ "-p", .once },
-    .{ "--json-events", .events },      .{ "--resume", .resume_id },     .{ "-c", .c_short },              .{ "--continue", .cont },
-    .{ "-n", .name },                   .{ "--name", .name },            .{ "--session-id", .session_id }, .{ "-f", .format },
-    .{ "--format", .format },           .{ "--column", .column },        .{ "--older", .older },           .{ "--project", .project },
-    .{ "--model", .model },             .{ "--offline", .offline },      .{ "--refresh", .refresh },       .{ "--effort", .effort },
-    .{ "--reasoning-effort", .effort }, .{ "--base-url", .base_url },    .{ "--extra-headers", .headers }, .{ "--api-key-env", .key_env },
-    .{ "--store", .boolean },           .{ "--no-store", .boolean },     .{ "--auto-retry", .boolean },    .{ "--no-auto-retry", .boolean },
-    .{ "--transport", .value },         .{ "--theme", .value },          .{ "--retry-max", .value },       .{ "--retry-max-delay-ms", .value },
-    .{ "--context-window", .value },    .{ "--context-budget", .value }, .{ "--ws-soft-ttl-s", .value },   .{ "--ws-idle-ttl-s", .value },
-    .{ "--max-turns", .max_turns },     .{ "--max-cost", .max_cost },    .{ "--timeout", .timeout },       .{ "--hard-limits", .hard_limits },
+    .{ "--", .literal },                        .{ "--help", .help },            .{ "-h", .help },                 .{ "--version", .version },
+    .{ "-V", .version },                        .{ "-C", .cwd },                 .{ "--cwd", .cwd },               .{ "-p", .once },
+    .{ "--json-events", .events },              .{ "--resume", .resume_id },     .{ "-c", .c_short },              .{ "--continue", .cont },
+    .{ "-n", .name },                           .{ "--name", .name },            .{ "--session-id", .session_id }, .{ "-f", .format },
+    .{ "--format", .format },                   .{ "--column", .column },        .{ "--older", .older },           .{ "--project", .project },
+    .{ "--model", .model },                     .{ "--offline", .offline },      .{ "--refresh", .refresh },       .{ "--effort", .effort },
+    .{ "--reasoning-effort", .effort },         .{ "--base-url", .base_url },    .{ "--extra-headers", .headers }, .{ "--api-key-env", .key_env },
+    .{ "--store", .boolean },                   .{ "--no-store", .boolean },     .{ "--auto-retry", .boolean },    .{ "--no-auto-retry", .boolean },
+    .{ "--transport", .value },                 .{ "--theme", .value },          .{ "--retry-max", .value },       .{ "--retry-max-delay-ms", .value },
+    .{ "--context-window", .value },            .{ "--context-budget", .value }, .{ "--ws-soft-ttl-s", .value },   .{ "--ws-idle-ttl-s", .value },
+    .{ "--max-turns", .max_turns },             .{ "--max-cost", .max_cost },    .{ "--timeout", .timeout },       .{ "--hard-limits", .hard_limits },
+    .{ "--heartbeat", .heartbeat },             .{ "--handoff", .handoff },      .{ "--no-handoff", .no_handoff }, .{ "--handoff-note", .handoff_note },
+    .{ "--no-handoff-note", .no_handoff_note },
 };
 const options = std.StaticStringMap(Option).initComptime(option_list);
 
@@ -382,6 +392,7 @@ fn allows(x: Ctx, opt: Option) bool {
     const catalog = if (s) |v| v.catalog else false;
     return switch (opt) {
         .literal, .once, .events, .resume_id, .cont, .name, .session_id, .max_turns, .max_cost, .timeout, .hard_limits => run,
+        .heartbeat, .handoff, .no_handoff, .handoff_note, .no_handoff_note => run,
         .c_short => run or (s != null and s.?.columns.len != 0),
         .column => s != null and s.?.columns.len != 0,
         .format => s != null and s.?.formats.len != 0,
@@ -397,6 +408,7 @@ fn allows(x: Ctx, opt: Option) bool {
 fn takesValue(x: Ctx, opt: Option) bool {
     return switch (opt) {
         .events, .hard_limits, .offline, .refresh, .boolean, .project, .cont, .help, .version => false,
+        .no_handoff, .handoff_note, .no_handoff_note => false,
         .c_short => x.action != .run,
         else => true,
     };
@@ -532,6 +544,7 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
         const canonical = if (opt == .c_short) Option.cont else opt;
         const single = switch (canonical) {
             .model, .effort, .once, .resume_id, .cont, .name, .session_id, .max_turns, .max_cost, .timeout, .hard_limits => true,
+            .heartbeat, .handoff => true,
             else => false,
         };
         if (single and seen.contains(canonical)) return error.DuplicateOption;
@@ -550,7 +563,11 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
                 args.cont = true;
                 continue;
             },
-            .boolean => {
+            .no_handoff => {
+                args.handoff = false;
+                continue;
+            },
+            .boolean, .handoff_note, .no_handoff_note => {
                 try flags.append(a, arg);
                 continue;
             },
@@ -566,6 +583,16 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
             .timeout => {
                 diag.arg = v;
                 args.limits.timeout_ms = try config.timeoutMs(v);
+            },
+            .heartbeat => {
+                diag.arg = v;
+                const ms = try config.timeoutMs(v);
+                if (ms > 3600000) return error.InvalidDuration;
+                args.heartbeat_ms = ms;
+            },
+            .handoff => {
+                if (v.len == 0) return error.MissingOptionValue;
+                args.handoff_dir = v;
             },
             .literal, .once => {
                 if (opt == .literal and (!tty or i != argv.len)) {
@@ -598,13 +625,12 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
         }
     }
     if (!args.print_once and !args.json) {
-        for ([_]Option{ .max_turns, .max_cost, .timeout, .hard_limits }) |opt| if (seen.contains(opt)) {
+        for ([_]Option{ .max_turns, .max_cost, .timeout, .hard_limits, .heartbeat, .handoff, .no_handoff, .handoff_note, .no_handoff_note }) |opt| if (seen.contains(opt)) {
             diag.arg = spelled.get(opt);
             return error.UnexpectedArgument;
         };
     }
-    // A new session's name or id cannot apply to a session that already exists.
-    const conflicts = [_][2]Option{ .{ .cont, .resume_id }, .{ .name, .resume_id }, .{ .session_id, .resume_id }, .{ .name, .cont }, .{ .session_id, .cont } };
+    const conflicts = [_][2]Option{ .{ .cont, .resume_id }, .{ .name, .resume_id }, .{ .session_id, .resume_id }, .{ .name, .cont }, .{ .session_id, .cont }, .{ .hard_limits, .handoff_note } };
     for (conflicts) |pair| if (seen.contains(pair[0]) and seen.contains(pair[1])) {
         diag.arg = spelled.get(pair[0]);
         diag.other = spelled.get(pair[1]);
@@ -1049,6 +1075,10 @@ const chat_options =
     \\  --max-cost USD         positive decimal, up to six fractional digits (headless)
     \\  --timeout DURATION     process time including idle, e.g. 30s or 5m (headless)
     \\  --hard-limits          stop before the next send; cancel on timeout (headless)
+    \\  --heartbeat DURATION   report quiet active turns (1s to 1h, headless)
+    \\  --handoff DIR          export stopped turns here (default: session's handoff/)
+    \\  --no-handoff           disable automatic headless exports
+    \\  --handoff-note | --no-handoff-note  request a note at a soft limit (default off)
     \\  --resume SESSION       resume a session ('hanu session list' shows them)
     \\  -c, --continue         resume the newest session of this directory
     \\  -n, --name NAME        name a new session (shown by 'hanu session list')
@@ -1133,6 +1163,17 @@ const task_help =
     \\  hanu task cancel ID
     \\
 ;
+
+test "note requests conflict with hard limits; heartbeat is bounded and headless only" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "--json-events", "--hard-limits", "--handoff-note" }, true));
+    try t.expectError(error.UnexpectedArgument, testParse(a, &.{ "hanu", "--heartbeat", "2s" }, true));
+    for ([_]Text{ "0s", "3601s" }) |s| try t.expectError(error.InvalidDuration, testParse(a, &.{ "hanu", "--json-events", "--heartbeat", s }, true));
+    for ([_]Text{ "1s", "1h" }) |s| _ = try testParse(a, &.{ "hanu", "--json-events", "--heartbeat", s, "--no-handoff", "--handoff-note" }, true);
+}
 
 test "run limits are headless only and override environment values exactly" {
     const t = std.testing;
