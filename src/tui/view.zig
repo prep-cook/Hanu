@@ -1630,6 +1630,12 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     const status = edge >= 2 and (s.hasStatus(bare) or s.hasStatus(with_status));
     const dock = if (status) with_status else bare;
     const status_y: ?u16 = if (status) dock.top - 1 else null;
+    // Under six rows the status row outranks the rules, then the footer: it
+    // takes the top rule's row, else the bottom rule's, else the footer's.
+    const squeezed: ?u16 = if (!status and win.height >= 3 and win.height <= 5 and s.hasStatus(bare))
+        (if (win.height == 5) 1 else 2)
+    else
+        null;
     const above = status_y orelse dock.top;
     const search = Search.layout(editor, above);
     const limit = if (search.top != 0) search.top else above;
@@ -1640,7 +1646,11 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     if (dock.inputs != 0) try s.inputRows(a, win, dock);
     if (search.top != 0) try s.searchPanel(a, win, editor, search);
     if (status_y) |y| if (win.height >= 2) try s.statusLine(a, win, y, tick, dock);
-    if (win.height >= 3) try s.identity(a, win, cwd, model);
+    if (win.height >= 3 and squeezed != win.height - 1) try s.identity(a, win, cwd, model);
+    if (squeezed) |y| {
+        pal.canvas(win.child(.{ .y_off = y, .height = 1 }));
+        try s.statusLine(a, win, y, tick, dock);
+    }
     s.live_top = if (win.height < 3) 0 else limit - used;
 }
 
@@ -1928,6 +1938,29 @@ test "tiny chrome keeps the input and cursor clear of the footer and the live ce
             if (rows >= 4) try expectRule(w, rows - 2);
             if (rows >= 5) try expectRule(w, y - 1);
         }
+    }
+}
+
+test "under six rows the status row takes a rule's place, then the footer's" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    var editor: Editor = .{};
+    try editor.set(a, "X");
+    try ui.update(.{ .status = .{ .working = .{} } });
+    const screen = try testWindow(a, 40, 5);
+    for ([_]u16{ 3, 4, 5 }) |rows| {
+        const w = screen.child(.{ .height = rows });
+        try ui.render(a, w, &editor);
+        const y: u16 = if (rows < 4) 1 else rows - 3;
+        try t.expectEqual(y, w.screen.cursor.row);
+        try t.expectEqualStrings("X", w.readCell(2, y).?.char.grapheme);
+        const status: u16 = if (rows == 5) 1 else 2;
+        try t.expect(mem.find(u8, try rowText(a, w, status), "working") != null);
+        if (rows >= 4) try t.expectEqualStrings("◆", w.readCell(0, rows - 1).?.char.grapheme);
+        if (rows == 5) try expectRule(w, rows - 2);
     }
 }
 
@@ -2899,9 +2932,9 @@ test "task dock collapses above the composer without covering a single transcrip
 
             try t.expectEqualStrings("X", w.readCell(x, y).?.char.grapheme);
             try t.expect(w.screen.cursor_vis and w.screen.cursor.row == y and w.screen.cursor.col == @min(x + 1, cols - 1));
-            if (rows >= 3) try t.expectEqualStrings("◆", w.readCell(0, rows - 1).?.char.grapheme);
-            if (rows >= 4) try expectRule(w, rows - 2);
-            if (rows >= 5) try expectRule(w, y - 1);
+            if (rows >= 4) try t.expectEqualStrings("◆", w.readCell(0, rows - 1).?.char.grapheme);
+            if (rows >= 5) try expectRule(w, rows - 2);
+            if (rows >= 6) try expectRule(w, y - 1);
             // Idle with no status row: the dock sits on the rule and folds the rest into its last row.
             if (rows >= 7 and rows <= 8 and cols >= 4) try t.expect(mem.startsWith(u8, try rowText(a, w, rows - 5), try a.print("+{d} ", .{9 - rows})));
         }
@@ -2986,8 +3019,8 @@ test "joint dock 1 to 9 rows by 1 to 32 columns preserves cursor and last transc
             const y = if (rows < 4) @min(1, rows - 1) else rows - 3;
             try t.expect(w.screen.cursor_vis and w.screen.cursor.row == y and w.screen.cursor.col == @min(x + 1, cols - 1));
             try t.expectEqualStrings("X", w.readCell(x, y).?.char.grapheme);
-            if (rows >= 3) try t.expectEqualStrings("◆", w.readCell(0, rows - 1).?.char.grapheme);
-            if (rows >= 4) try expectRule(w, rows - 2);
+            if (rows >= 4) try t.expectEqualStrings("◆", w.readCell(0, rows - 1).?.char.grapheme);
+            if (rows >= 5) try expectRule(w, rows - 2);
         };
     }
 }
