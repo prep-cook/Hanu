@@ -8,6 +8,7 @@ const provider = @import("hanu_provider");
 const exec = @import("hanu_exec");
 const bg = @import("background.zig");
 const Mail = @import("queue.zig");
+const project_instructions = @import("project_instructions.zig");
 const tr = provider.transport;
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -96,8 +97,10 @@ pub const Options = struct {
         return o.interactive and o.identity.role == .advisor;
     }
 
-    fn instructions(o: Options, a: A, cwd: []const u8) ![]const u8 {
+    fn instructions(o: Options, a: A, io: Io, cwd: []const u8) ![]const u8 {
+        var buf: [project_instructions.limit]u8 = undefined;
         return m.prompt.build(a, cwd, host_os, "bash", o.skills, .{
+            .project = if (o.identity.role == .advisor) null else project_instructions.load(io, cwd, &buf) catch null,
             .role = o.identity.role,
             .can_task = o.canTask(),
             .extra = o.advisor_text,
@@ -264,6 +267,7 @@ io: Io,
 gpa: A,
 base: *const std.process.Environ.Map,
 opts: Options,
+prompt: []const u8,
 session: Store,
 link: tr.Session,
 observer: Observer,
@@ -290,17 +294,25 @@ budget: m.Budget,
 
 pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd: []const u8, opts: Options, resuming: bool, observer: Observer) !Runtime {
     const hash = if (opts.identity.env_hash_version == 1) opts.legacy_hash orelse return error.BaseEnvironmentMismatch else try fingerprint(a, base);
-    var session = if (resuming) try Store.recover(a, io, dir, hash, opts.identity) else create: {
-        const prompt = try opts.instructions(a, cwd);
-        defer a.free(prompt);
-        break :create try Store.create(a, io, dir, .{
+    var session: Store = undefined;
+    const prompt = if (resuming) recovered: {
+        session = try Store.recover(a, io, dir, hash, opts.identity);
+        errdefer session.close();
+        const root = (try session.tree().get(.root)).kind.session_init;
+        break :recovered try opts.instructions(a, io, root.initial_shell.cwd);
+    } else created: {
+        const prompt = try opts.instructions(a, io, cwd);
+        errdefer a.free(prompt);
+        session = try Store.create(a, io, dir, .{
             .initial_shell = .{ .cwd = cwd },
             .base_env_hash = hash,
             .model = opts.model,
             .prompt_hash = m.BlobHash.of(prompt),
         }, opts.identity.role);
+        break :created prompt;
     };
     errdefer session.close();
+    errdefer a.free(prompt);
     var conn = opts.link;
     conn.session_id = opts.session_id;
     var ar = std.heap.ArenaAllocator.init(a);
@@ -313,6 +325,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
         .session = session,
         .link = link,
         .opts = opts,
+        .prompt = prompt,
         .base = base,
         .observer = observer,
         .budget = view.configured(opts.context_window, opts.context_budget),
@@ -328,6 +341,7 @@ pub fn deinit(r: *Runtime) void {
     if (r.target) |v| r.gpa.free(v.branch);
     r.queue.clear(r.io, r.gpa);
     r.link.deinit();
+    r.gpa.free(r.prompt);
     r.session.close();
 }
 
@@ -896,8 +910,6 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
         r.publishSteering(false);
         try r.report(.{ .steering_count = 0 });
         for (msgs.items) |msg| try r.report(.{ .user = msg });
-        const root = (try r.session.tree().get(.root)).kind.session_init;
-        const instructions = try r.opts.instructions(a, root.initial_shell.cwd);
         var budget = try r.link.budget(msgs.items.len != 0, r.opts.model);
         var ticket = r.fence.issue();
 
@@ -918,7 +930,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                 .budget = budget,
                 .t = ticket,
                 .input = .{
-                    .instructions = instructions,
+                    .instructions = r.prompt,
                     .history = rows,
                     .background = if (full) snap.background else &.{},
                     .blobs = if (full) try r.blobs(tmp, rows) else &.{},
@@ -1381,6 +1393,7 @@ test "session prompt hash and actual request instructions agree on the host OS" 
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, ".git", .default_dir);
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -1417,6 +1430,129 @@ test "session prompt hash and actual request instructions agree on the host OS" 
         const wire = try std.json.parseFromSliceLeaky(struct { instructions: []const u8 }, a, body, .{ .ignore_unknown_fields = true });
         try t.expectEqualStrings(expected, wire.instructions);
     }
+}
+
+fn requestInstructions(r: *Runtime, listener: *Io.net.Server, a: A) ![]const u8 {
+    const t = std.testing;
+    var peer = try t.io.concurrent(TestPeer.receive, .{ listener, a, "" });
+    defer _ = peer.cancel(t.io) catch {};
+    try r.run(.human, "go");
+    const wire = try std.json.parseFromSliceLeaky(struct { instructions: []const u8 }, a, try peer.await(t.io), .{ .ignore_unknown_fields = true });
+    return wire.instructions;
+}
+
+const ProjectPromptCase = enum { start, advisor, resume_session, empty, invalid_utf8, invalid_cut, denied, missing_start, removed_start };
+
+fn expectProjectPrompt(comptime scenario: ProjectPromptCase) !void {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try tmp.dir.createDirPath(t.io, "repo/sub/deep");
+    try tmp.dir.createDir(t.io, "session", .default_dir);
+    try tmp.dir.createDir(t.io, "repo/.git", .default_dir);
+    const start_file = "repo/sub/deep/AGENTS.md";
+    const text = "Run the narrow check.\n";
+    const invalid_cut: [40_000]u8 = @splat(0x80);
+    const resuming = scenario == .resume_session or scenario == .removed_start;
+    switch (scenario) {
+        .start, .advisor => {
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "repo/AGENTS.md", .data = "Shadowed instructions.\n" });
+            try tmp.dir.writeFile(t.io, .{ .sub_path = start_file, .data = text });
+        },
+        .empty, .invalid_utf8, .invalid_cut, .denied => {
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "repo/AGENTS.md", .data = "Shadowed instructions.\n" });
+            try tmp.dir.writeFile(t.io, .{ .sub_path = start_file, .data = switch (scenario) {
+                .invalid_utf8 => "\xff\xfe",
+                .invalid_cut => &invalid_cut,
+                .denied => text,
+                else => "",
+            } });
+            if (scenario == .denied) {
+                const file = try tmp.dir.openFile(t.io, start_file, .{});
+                defer file.close(t.io);
+                try file.setPermissions(t.io, .fromMode(0));
+                if (tmp.dir.openFile(t.io, start_file, .{})) |readable| {
+                    readable.close(t.io);
+                    return error.SkipZigTest;
+                } else |err| try t.expectEqual(error.AccessDenied, err);
+            }
+        },
+        .resume_session, .missing_start, .removed_start => {},
+    }
+    const session_dir = try tmp.dir.openDir(t.io, "session", .{});
+    defer session_dir.close(t.io);
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, "repo/sub/deep", a);
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const opts: Options = .{
+        .identity = .{ .role = if (scenario == .advisor) .advisor else .agent },
+        .model = "fixture",
+        .session_id = "s",
+        .skills = &.{"demo"},
+        .link = .{
+            .mode = .sse,
+            .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}),
+            .key = "fixture",
+            .policy = .{ .max_attempts = 1 },
+        },
+    };
+    const base = std.process.Environ.Map.init(a);
+    const fixed = try m.prompt.build(a, cwd, host_os, "bash", &.{}, .{ .role = opts.identity.role });
+    const original = try std.mem.concat(a, u8, &.{ fixed, "- demo\n" });
+    if (resuming) {
+        var initial = try init(t.allocator, t.io, session_dir, &base, cwd, opts, false, .{});
+        initial.deinit();
+    }
+    if (scenario == .resume_session) try tmp.dir.writeFile(t.io, .{ .sub_path = start_file, .data = text });
+    if (scenario == .missing_start or scenario == .removed_start) try tmp.dir.deleteDir(t.io, "repo/sub/deep");
+    var r = try init(t.allocator, t.io, session_dir, &base, if (resuming) "/" else cwd, opts, resuming, .{});
+    defer r.deinit();
+    const instructions = try requestInstructions(&r, &listener, a);
+    const hash = (try r.session.tree().get(.root)).kind.session_init.prompt_hash;
+    try t.expect(hash.eql(m.BlobHash.of(if (resuming) original else instructions)));
+    if (scenario != .start and scenario != .resume_session) return t.expectEqualStrings(original, instructions);
+    const expected = try std.mem.concat(a, u8, &.{ fixed, "\nProject instructions (AGENTS.md at AGENTS.md):\n", text, "- demo\n" });
+    try t.expectEqualStrings(expected, instructions);
+}
+
+test "project prompt uses the launch file before skills" {
+    try expectProjectPrompt(.start);
+}
+
+test "project prompt leaves Advisor instructions unchanged" {
+    try expectProjectPrompt(.advisor);
+}
+
+test "project prompt omits the section for an empty file" {
+    try expectProjectPrompt(.empty);
+}
+
+test "project prompt skips invalid UTF-8" {
+    try expectProjectPrompt(.invalid_utf8);
+}
+
+test "project prompt skips invalid bytes at the truncation cut" {
+    try expectProjectPrompt(.invalid_cut);
+}
+
+test "project prompt skips an unreadable file" {
+    try expectProjectPrompt(.denied);
+}
+
+test "project prompt allows starting with a missing directory" {
+    try expectProjectPrompt(.missing_start);
+}
+
+test "project prompt allows resuming after the start directory was removed" {
+    try expectProjectPrompt(.removed_start);
+}
+
+test "project prompt reloads on resume without changing the persisted prompt hash" {
+    try expectProjectPrompt(.resume_session);
 }
 
 test "retry wake delivered after Esc cannot emit another response.create" {
@@ -1895,6 +2031,7 @@ test "live edit and budget reports need no blob after publication" {
 }
 
 test {
+    _ = project_instructions;
     _ = @import("recovery_test.zig");
 }
 
