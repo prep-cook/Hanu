@@ -372,6 +372,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 | 主视图 `Esc`、`Ctrl+C` | 依次由打开的查看器或浮层、`/` 弹窗、编辑器处理。编辑器中忙时均取消本轮；空闲时 `Esc` 无作用，`Ctrl+C` 清草稿，空草稿时 1.5 秒内双按退出，不用于复制。残缺或超长鼠标帧不会吞掉非粘贴态的中断键 |
 | `Ctrl+左键`（Ctrl+Click） | 主视图中 `Cmd`/`Ctrl`+点击由终端处理。查看器或浮层中的链接由 Hanu 打开：桌面直接调用 `open`（macOS）或 `xdg-open`（Linux），不经过 Shell。最多 4 个在途任务，满时提示忙，不排队。SSH、Linux 无图形环境或无法启动程序时改用 OSC 52 复制链接；启动后按退出结果更新状态行，非零或异常退出不复制，不覆盖较新的操作反馈 |
 | `/rewind` 或 `/rewind ID`；`/branch NAME [ID]` | 打开已提交边界选择器（Enter 选择），或直接换头；创建/切换会话分支。ID 可为 `root`，不操作 Git |
+| `/resume`；`/rename [NAME]` | `/resume` 打开全窗口选择器，按最近活动倒序列出本目录的会话：名称或首条消息、短 ID、角色、模型和最近活动时间（`3m ago`、`2h ago`，更早显示 UTC 日期）。当前会话标为 `current`；被其他运行中的 Hanu 占用的会话变暗并标为 `in use`；在另一稳定启动环境中创建、`--resume` 会拒绝的会话变暗并标为 `other env`；三者都不可选。输入文字按名称、ID 或首条消息过滤；`Enter` 按 `/exit` 的方式结束当前会话，再在同一目录以 `hanu --resume ID --model M --effort E` 替换当前进程；`Esc` 关闭。`/rename NAME` 按 `hanu -n` 的规则（1 到 64 字节可打印文本）为当前会话命名，不带参数时显示当前名称 |
 | `/bg`、`/bg ls`、`/bg cancel ID`、`/bg cancel all` | 交互 Advisor 列槽和最近 16 个结果，或立即请求停止；all 同时禁止本批继续注册。状态栏空位显示 `bg` 数量，`/pager bg-…` 查看对应归档 |
 | `/segment`、`/clear`、`/cancel` | 保持 head 并重置段；回到根；取消当前轮。都不撤销工作区文件 |
 | `/theme [name]` | 指定或重载主题。省略参数按 `main` → `moon` → `dawn` → `mist` → 按名称排序的用户主题循环。Tab 补全使用同一列表（去重，最多 64 项）；只在本地重绘，不入队、不写会话或配置 |
