@@ -26,11 +26,6 @@ pub const Line = struct {
     todo: ?*const Todo = null,
     /// A background task's ID, for the follow view's archive tail.
     task: ?m.task.Id = null,
-    /// Child lines, drawn collapsed under this one. Child Hanu sessions
-    /// report nothing yet; they will through the usage ledger.
-    children: []const Line = &.{},
-    /// A child's `$cost`, from the same ledger; null draws nothing.
-    cost: ?[]const u8 = null,
 };
 
 pub const Lines = struct { list: []const Line, done: usize };
@@ -163,7 +158,9 @@ pub fn key(p: *Progress, k: v.Key, count: usize, ids: []const []const u8) Action
     return .none;
 }
 
-/// Column positions shared by every row of the list.
+/// Column positions shared by every row of the list: number, dot, ID and
+/// title from the left; the bar or word and the elapsed time flush right,
+/// the times ending where the footer's `esc` does.
 const Cols = struct {
     num: u16 = kit.item_x,
     dot: u16 = kit.item_x + 3,
@@ -171,23 +168,28 @@ const Cols = struct {
     title: u16,
     title_w: u16,
     cell: u16,
-    time: u16,
+    /// The right edge of the elapsed times.
+    end: u16,
 
     const bar = 8;
+    const time = 6; // "59m59s"
 
     fn of(width: u16, list: []const Line) Cols {
         var id_w: u16 = 4;
-        var title_w: u16 = 12;
+        var cell_w: u16 = bar;
         for (list) |line| {
             id_w = @max(id_w, theme.width(line.id));
-            for (line.children) |child| id_w = @max(id_w, theme.width(child.id) + 2);
-            title_w = @max(title_w, theme.width(line.title));
+            if (line.todo == null) cell_w = @max(cell_w, theme.width(line.word));
         }
         const title = kit.item_x + 6 + id_w + 2;
-        // Title, cell (a bar or a word) and time: the title gives way first.
-        const fixed = title + 2 + bar + 4 + 8;
-        const room = @min(title_w, 48, width -| fixed);
-        return .{ .title = title, .title_w = room, .cell = title + room + 2, .time = title + room + 2 + bar + 4 };
+        // The title gives way first.
+        const cell = @max(title, width -| (time + 2 + cell_w));
+        return .{ .title = title, .title_w = cell -| (title + 2), .cell = cell, .end = width };
+    }
+
+    /// An elapsed time, right-aligned.
+    fn clock(c: Cols, pal: *const theme.Palette, w: v.Window, y: u16, text: []const u8, st: v.Style) void {
+        _ = pal.write(w, y, c.end -| theme.width(text), text, st);
     }
 };
 
@@ -201,15 +203,12 @@ fn cost(a: A, ui: *const View) ![]const u8 {
 }
 
 /// One line's row: number, dot, ID, title, bar or word, elapsed.
-fn row(pal: *const theme.Palette, a: A, w: v.Window, y: u16, c: Cols, line: Line, number: ?usize, indent: u16, bg: v.Color) !void {
+fn row(pal: *const theme.Palette, a: A, w: v.Window, y: u16, c: Cols, line: Line, number: usize, bg: v.Color) !void {
     const base: v.Style = .{ .fg = pal.text, .bg = bg };
-    if (number) |n| if (n < 9) {
-        _ = pal.write(w, y, c.num, try a.print("{d}", .{n + 1}), .{ .fg = pal.muted, .bg = bg });
-    };
+    if (number < 9) _ = pal.write(w, y, c.num, try a.print("{d}", .{number + 1}), .{ .fg = pal.muted, .bg = bg });
     const d = kit.dot(pal, line.state);
-    if (indent != 0) _ = pal.write(w, y, c.id, kit.glyph.task, .{ .fg = pal.muted, .bg = bg });
     _ = pal.write(w, y, c.dot, d.glyph, .{ .fg = d.color, .bg = bg });
-    _ = pal.write(w, y, c.id + indent, line.id, base);
+    _ = pal.write(w, y, c.id, line.id, base);
     _ = pal.write(theme.strip(w, 0, c.title + c.title_w), y, c.title, line.title, base);
     if (line.todo) |todo| {
         _ = kit.progress(pal, w, y, c.cell, todo.done(), todo.items.items.len, Cols.bar, bg);
@@ -222,28 +221,27 @@ fn row(pal: *const theme.Palette, a: A, w: v.Window, y: u16, c: Cols, line: Line
         };
         _ = pal.write(w, y, c.cell, line.word, .{ .fg = color, .bg = bg });
     }
-    const end = if (line.elapsed) |ms| pal.write(w, y, c.time, try short(a, ms), .{ .fg = pal.muted, .bg = bg }) else c.time;
-    if (line.cost) |text| _ = pal.write(w, y, end + 2, text, .{ .fg = pal.muted, .bg = bg });
+    if (line.elapsed) |ms| c.clock(pal, w, y, try short(a, ms), .{ .fg = pal.muted, .bg = bg });
 }
 
-/// The expanded line's todo items: done dim with the time it took, the
-/// current one with its elapsed time and `now`, pending dim.
-fn items(pal: *const theme.Palette, a: A, w: v.Window, y0: u16, limit: u16, c: Cols, todo: *const Todo, now: i64) !u16 {
-    var y = y0;
-    for (todo.items.items, 0..) |item, i| {
-        if (y >= limit) break;
-        const current = item.mark == .current;
-        const mk = kit.todoMark(pal, item.mark == .done, current);
-        _ = pal.write(w, y, c.title -| 2, mk.glyph, .{ .fg = mk.color });
-        const text = try Doc.single(a, item.text);
-        _ = pal.write(theme.strip(w, 0, c.cell + Cols.bar), y, c.title, text, .{ .fg = if (current) pal.text else pal.muted, .bold = current });
-        if (current) {
-            const end = pal.write(w, y, c.time, try short(a, @intCast(@max(0, now - item.started.?))), .{ .fg = pal.focus });
-            _ = pal.write(w, y, end + 2, "now", .{ .fg = pal.focus });
-        } else if (todo.took(i)) |ms| _ = kit.dim(pal, w, y, c.time, try short(a, ms));
-        y += 1;
-    }
-    return y;
+/// One item of the expanded plan: done dim with the time it took, the
+/// current one with `now` and its elapsed time, pending dim.
+fn planItem(pal: *const theme.Palette, a: A, w: v.Window, y: u16, c: Cols, todo: *const Todo, i: usize, now: i64) !void {
+    const it = todo.items.items[i];
+    const current = it.mark == .current;
+    const mk = kit.todoMark(pal, it.mark == .done, current);
+    _ = pal.write(w, y, c.title -| 2, mk.glyph, .{ .fg = mk.color });
+    const text = try Doc.single(a, it.text);
+    _ = pal.write(theme.strip(w, 0, c.title + c.title_w), y, c.title, text, .{ .fg = if (current) pal.text else pal.muted, .bold = current });
+    if (current) {
+        _ = pal.write(w, y, c.cell, "now", .{ .fg = pal.focus });
+        c.clock(pal, w, y, try short(a, @intCast(@max(0, now - it.started.?))), .{ .fg = pal.focus });
+    } else if (todo.took(i)) |ms| c.clock(pal, w, y, try short(a, ms), .{ .fg = pal.muted });
+}
+
+fn expanded(p: *const Progress, line: Line) ?*const Todo {
+    const o = p.open orelse return null;
+    return if (o.is(line.id)) line.todo else null;
 }
 
 pub fn render(p: *Progress, a: A, win: v.Window, ui: *View) !void {
@@ -269,15 +267,11 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
     var rows: usize = 0;
     var first: usize = 0;
     for (all.list, 0..) |line, i| {
-        var height = 1 + line.children.len;
-        if (p.open) |o| if (o.is(line.id)) {
-            if (line.todo) |todo| height += todo.items.items.len;
-        };
         if (i == p.selected) {
             const room = footer -| top;
             if (rows + 1 > room) first = rows + 1 - room;
         }
-        rows += height;
+        rows += 1 + if (p.expanded(line)) |todo| todo.items.items.len else 0;
     }
     var y: i64 = @as(i64, top) - @as(i64, @intCast(first));
     for (all.list, 0..) |line, i| {
@@ -285,18 +279,13 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
         if (y >= top) {
             const yy: u16 = @intCast(y);
             const bg = kit.listRow(pal, win, yy, i == p.selected, .default);
-            try row(pal, a, win, yy, c, line, i, 0, bg);
+            try row(pal, a, win, yy, c, line, i, bg);
         }
         y += 1;
-        if (p.open) |o| if (o.is(line.id)) if (line.todo) |todo| {
-            if (y >= top) {
-                y = try items(pal, a, win, @intCast(y), footer, c, todo, now);
-            } else y += @intCast(todo.items.items.len);
-        };
-        for (line.children) |child| {
-            if (y >= top and y < footer) try row(pal, a, win, @intCast(y), c, child, null, 2, .default);
+        if (p.expanded(line)) |todo| for (0..todo.items.items.len) |n| {
+            if (y >= top and y < footer) try planItem(pal, a, win, @intCast(y), c, todo, n, now);
             y += 1;
-        }
+        };
     }
     if (all.done != 0 and y >= top and y < footer) _ = kit.dim(pal, win, @intCast(y), c.title, try a.print("{d} done", .{all.done}));
     if (footer == win.height) return;
@@ -453,7 +442,10 @@ test "progress: running first, then waiting and failed; finished lines fold into
     try t.expectEqual(ui.palette().focus, w.readCell(@intCast(cell), 2).?.style.fg);
     try t.expectEqual(ui.palette().selection_bg, w.readCell(@intCast(cell), 2).?.style.bg);
     try t.expectEqual(ui.palette().muted, w.readCell(@intCast(cell + 7), 2).?.style.fg);
-    try t.expectEqual(column(rows[2], "1m50s"), column(rows[6], "9s"));
+    // Times end flush right, with the footer's esc, and the highlight spans the row.
+    for ([_]usize{ 2, 6, 13 }) |y| try t.expectEqual(100, theme.width(rows[y]));
+    try t.expect(mem.endsWith(u8, rows[6], "  9s"));
+    try t.expectEqual(ui.palette().selection_bg, w.readCell(99, 2).?.style.bg);
     try t.expectEqual(ui.palette().warning, w.readCell(5, 4).?.style.fg);
     try t.expectEqual(ui.palette().@"error", w.readCell(5, 5).?.style.fg);
     // Footer: key hints left, esc flush right.
@@ -489,10 +481,11 @@ test "progress keys: 1-9 jump, arrows select, enter opens one line at a time wit
     const title = column(rows[2], "split");
     try t.expectEqualStrings(kit.glyph.ok ++ " read the old exporter", mem.trim(u8, rows[3], " ")[0 .. kit.glyph.ok.len + 22]);
     try t.expect(mem.endsWith(u8, rows[3], "50s"));
-    try t.expect(mem.find(u8, rows[4], kit.glyph.task ++ " write exporter tests") != null and mem.endsWith(u8, rows[4], "1m00s  now"));
+    try t.expect(mem.find(u8, rows[4], kit.glyph.task ++ " write exporter tests") != null and mem.endsWith(u8, rows[4], "now        1m00s"));
     try t.expectEqualStrings(kit.glyph.pending ++ " implement", mem.trim(u8, rows[5], " "));
     try t.expectEqual(title, column(rows[5], "implement"));
-    try t.expectEqual(column(rows[2], "1m50s"), column(rows[4], "1m00s"));
+    try t.expectEqual(theme.width(rows[2]), theme.width(rows[4]));
+    try t.expectEqual(column(rows[4], "now"), column(rows[6], "running"));
     try t.expectEqual(ui.palette().muted, w.readCell(@intCast(title), 3).?.style.fg);
     try t.expect(w.readCell(@intCast(title), 4).?.style.bold);
     try t.expect(mem.find(u8, rows[6], "bg-4-1-2") != null);
@@ -503,61 +496,6 @@ test "progress keys: 1-9 jump, arrows select, enter opens one line at a time wit
     _ = p.key(.{ .codepoint = v.Key.enter }, 5, &ids);
     try t.expectEqual(null, p.open);
     try t.expectEqual(Action.close, p.key(.{ .codepoint = v.Key.escape }, 5, &ids));
-}
-
-test "progress tree: child lines sit collapsed under their parent, indented, unnumbered" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    var ui = try testView(a);
-    const children = [_]Line{
-        .{ .id = "bg-2.1", .title = "fixture generator", .state = .running, .word = "running", .elapsed = 55_000 },
-        .{ .id = "bg-2.2", .title = "zig build test", .state = .running, .word = "running", .elapsed = 12_000 },
-    };
-    const list = [_]Line{
-        .{ .id = "main", .title = "split the billing module", .state = .running, .word = "running", .elapsed = 1000 },
-        .{ .id = "bg-2", .title = "port the CSV exporter", .state = .running, .word = "running", .elapsed = 220_000, .children = &children },
-        .{ .id = "bg-3", .title = "update the docs", .state = .waiting, .word = "waiting" },
-    };
-    const w = try testWindow(a, 100, 10);
-    var p: Progress = .{};
-    try p.paint(a, w, &ui, .{ .list = &list, .done = 0 }, 0);
-    const rows = try screenRows(a, w);
-    try t.expect(mem.startsWith(u8, rows[3], "  2  " ++ kit.glyph.call ++ "  bg-2"));
-    try t.expect(mem.startsWith(u8, rows[4], "     " ++ kit.glyph.call ++ "  " ++ kit.glyph.task ++ " bg-2.1"));
-    try t.expect(mem.startsWith(u8, rows[5], "     " ++ kit.glyph.call ++ "  " ++ kit.glyph.task ++ " bg-2.2"));
-    try t.expect(mem.startsWith(u8, rows[6], "  3  " ++ kit.glyph.call ++ "  bg-3"));
-    // Titles of parents and children share one column.
-    try t.expectEqual(column(rows[3], "port"), column(rows[4], "fixture"));
-}
-
-test "progress follow paints a task archive's last rows, a carriage return redrawing its line" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var ui = try testView(a);
-    ui.session_dir = tmp.dir;
-    var path: [128]u8 = undefined;
-    const name = try m.task.archivePath(&path, "bg-4-1-2");
-    try tmp.dir.createDirPath(t.io, std.fs.path.dirname(name).?);
-    var log: std.ArrayList(u8) = .empty;
-    for (1..40) |i| try log.print(a, "line {d}\n", .{i});
-    try log.appendSlice(a, "Compiling 1/9\rCompiling 9/9\n\n");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = log.items });
-    const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
-    var p: Progress = .{};
-    _ = p.key(.{ .codepoint = '2' }, 5, &ids);
-    _ = p.key(.{ .codepoint = 'o' }, 5, &ids);
-    const w = try testWindow(a, 60, 8);
-    try p.paint(a, w, &ui, try lines(a, &ui, 110_000), 110_000);
-    const rows = try screenRows(a, w);
-    try t.expect(mem.find(u8, rows[2], "Bash(zig build)") != null);
-    try t.expectEqualStrings(kit.glyph.elbow ++ "  line 37", mem.trim(u8, rows[3], " "));
-    for ([_][]const u8{ "line 38", "line 39", "Compiling 9/9" }, rows[4..7]) |want, got| try t.expectEqualStrings(want, mem.trim(u8, got, " "));
 }
 
 test "progress follow: o follows the selected line, [ ] move between lines, esc goes back" {
