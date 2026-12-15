@@ -8,6 +8,7 @@ const c = m.context;
 const fs = @import("files.zig");
 
 pub const Handoff = @import("handoff.zig");
+pub const inventory = @import("inventory.zig");
 
 const mem = std.mem;
 const Session = @This();
@@ -82,7 +83,7 @@ pub const Meta = struct {
     }
 };
 
-const Record = struct { hash: []const u8, nodes: []const m.EventNode };
+pub const Record = struct { hash: []const u8, nodes: []const m.EventNode };
 pub const Origin = enum { human, background };
 
 pub const Guard = struct {
@@ -184,7 +185,7 @@ pub fn create(a: A, io: Io, dir: Io.Dir, init: m.SessionInit, role: m.Role) !Ses
 
 // The default enum/int decoders also accept ordinals and quoted numbers.
 // Require native tokens for identity, pending tasks and automatic admission.
-fn readMeta(a: A, io: Io, dir: Io.Dir) !Meta {
+pub fn readMeta(a: A, io: Io, dir: Io.Dir) !Meta {
     const file = try fs.bounded(a, io, dir, "meta.json", c.max_bytes);
     if (file.oversize) return error.InvalidMeta;
     const Wire = struct {
@@ -1017,5 +1018,6 @@ pub fn commitBackground(s: *Session, results: []const Settlement, trip: bool) !m
 }
 
 test {
+    _ = inventory;
     _ = @import("store_test.zig");
 }

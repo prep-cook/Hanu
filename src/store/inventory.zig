@@ -1,0 +1,496 @@
+//! Read-only views of the sessions under one project root for `hanu session`: summaries,
+//! export and lock-checked removal. Never repairs a journal or touches a draft.
+
+const std = @import("std");
+const Io = std.Io;
+const A = std.mem.Allocator;
+const mem = std.mem;
+const m = @import("hanu_model");
+const S = @import("session.zig");
+const fs = @import("files.zig");
+
+/// A session's optional display name, written once at creation beside the journal.
+pub const name_file = "name";
+pub const max_name = 64;
+
+/// A journal line that could not be verified, with its 1-based line number.
+pub const Bad = struct { line: u64, reason: []const u8 };
+
+const Batch = struct {
+    line: u64,
+    nodes: []const m.EventNode,
+    verified: bool,
+    published: bool,
+};
+
+/// The verifiable part of a session. Every batch checks its own record hash; a bad
+/// line is reported, never dropped silently, and later lines are still read.
+pub const Salvage = struct {
+    meta: ?S.Meta,
+    meta_error: ?[]const u8,
+    batches: []const Batch,
+    /// Root to head through every parsed batch; unverified batches only link it.
+    lineage: []const Step,
+    reaches_root: bool,
+    bad: []const Bad,
+    journal_mtime_ms: ?i64,
+
+    pub const Step = struct { batch: usize, node: *const m.EventNode };
+
+    /// Published nodes of verified batches in journal order.
+    fn each(sv: *const Salvage, f: anytype) void {
+        for (sv.batches) |b| if (b.verified and b.published) for (b.nodes) |*n| f.visit(n);
+    }
+
+    pub fn complete(sv: *const Salvage) bool {
+        if (sv.meta == null or !sv.reaches_root or sv.bad.len != 0) return false;
+        for (sv.lineage) |step| if (!sv.batches[step.batch].verified) return false;
+        return true;
+    }
+};
+
+const max_record = 64 * 1024 * 1024;
+
+pub fn read(a: A, io: Io, dir: Io.Dir) !Salvage {
+    var meta_error: ?[]const u8 = null;
+    const meta: ?S.Meta = S.readMeta(a, io, dir) catch |err| blk: {
+        if (err == error.OutOfMemory) return err;
+        meta_error = @errorName(err);
+        break :blk null;
+    };
+    var batches: std.ArrayList(Batch) = .empty;
+    var bad: std.ArrayList(Bad) = .empty;
+    var mtime: ?i64 = null;
+    if (fs.regular(io, dir, "session.jsonl")) |journal| {
+        defer journal.close(io);
+        mtime = (try journal.stat(io)).mtime.toMilliseconds();
+        try scan(a, io, journal, meta, &batches, &bad);
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => try bad.append(a, .{ .line = 0, .reason = @errorName(err) }),
+    }
+    var sv: Salvage = .{
+        .meta = meta,
+        .meta_error = meta_error,
+        .batches = batches.items,
+        .lineage = &.{},
+        .reaches_root = false,
+        .bad = bad.items,
+        .journal_mtime_ms = mtime,
+    };
+    if (meta) |md| try walk(a, &sv, @backingInt(md.head));
+    return sv;
+}
+
+fn scan(a: A, io: Io, journal: Io.File, meta: ?S.Meta, batches: *std.ArrayList(Batch), bad: *std.ArrayList(Bad)) !void {
+    var offset: u64 = 0;
+    var buf: [16384]u8 = undefined;
+    var line: std.ArrayList(u8) = .empty;
+    var number: u64 = 0;
+    var oversize = false;
+    while (true) {
+        const n = try journal.readPositional(io, &.{&buf}, offset);
+        if (n == 0) break;
+        offset += n;
+        var rest = buf[0..n];
+        while (rest.len > 0) {
+            const lf = mem.findScalar(u8, rest, '\n');
+            const len = lf orelse rest.len;
+            if (line.items.len + len > max_record) oversize = true else try line.appendSlice(a, rest[0..len]);
+            if (lf == null) break;
+            number += 1;
+            if (oversize) try bad.append(a, .{ .line = number, .reason = "RecordTooLarge" }) else try batches.append(a, try batch(a, number, line.items, meta, bad));
+            line.clearRetainingCapacity();
+            oversize = false;
+            rest = rest[len + 1 ..];
+        }
+    }
+    if (line.items.len != 0 or oversize) try bad.append(a, .{ .line = number + 1, .reason = "Truncated" });
+}
+
+fn batch(a: A, number: u64, line: []const u8, meta: ?S.Meta, bad: *std.ArrayList(Bad)) !Batch {
+    var out: Batch = .{ .line = number, .nodes = &.{}, .verified = false, .published = false };
+    const r = std.json.parseFromSliceLeaky(S.Record, a, line, .{ .allocate = .alloc_always }) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        try bad.append(a, .{ .line = number, .reason = "InvalidRecord" });
+        return out;
+    };
+    out.nodes = r.nodes;
+    const canon = try std.json.Stringify.valueAlloc(a, r.nodes, .{});
+    out.verified = r.nodes.len != 0 and mem.eql(u8, r.hash, &m.BlobHash.of(canon).hex());
+    if (!out.verified) try bad.append(a, .{ .line = number, .reason = if (r.nodes.len == 0) "EmptyBatch" else "RecordHashMismatch" });
+    if (r.nodes.len != 0) out.published = published(meta, r.nodes[r.nodes.len - 1].id);
+    return out;
+}
+
+/// Synced batches past the watermark, or listed as never published, are not history.
+fn published(meta: ?S.Meta, end: m.NodeId) bool {
+    const md = meta orelse return true;
+    if (md.record_tip) |tip| if (@backingInt(end) > @backingInt(tip)) return false;
+    for (md.unpublished) |id| if (id == end) return false;
+    return true;
+}
+
+fn walk(a: A, sv: *Salvage, head: u64) !void {
+    var index: std.AutoHashMapUnmanaged(u64, Salvage.Step) = .empty;
+    // Verified nodes win an ID; an unverified batch can only fill a gap.
+    for ([_]bool{ true, false }) |verified| for (sv.batches, 0..) |b, i| {
+        if (b.verified != verified or !b.published) continue;
+        for (b.nodes) |*n| {
+            const slot = try index.getOrPut(a, @backingInt(n.id));
+            if (!slot.found_existing) slot.value_ptr.* = .{ .batch = i, .node = n };
+        }
+    };
+    var steps: std.ArrayList(Salvage.Step) = .empty;
+    var at: ?u64 = head;
+    while (at) |id| {
+        const step = index.get(id) orelse break;
+        try steps.append(a, step);
+        const parent = step.node.parent_id orelse {
+            at = null;
+            break;
+        };
+        // Parents strictly precede children; anything else is not a lineage.
+        if (@backingInt(parent) >= id) break;
+        at = @backingInt(parent);
+    }
+    sv.reaches_root = at == null;
+    mem.reverse(Salvage.Step, steps.items);
+    sv.lineage = steps.items;
+}
+
+pub fn readName(a: A, io: Io, dir: Io.Dir) !?[]const u8 {
+    const r = fs.bounded(a, io, dir, name_file, max_name) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    return r.bytes;
+}
+
+pub fn writeName(io: Io, dir: Io.Dir, name: []const u8) !void {
+    if (name.len == 0 or name.len > max_name) return error.InvalidName;
+    // A path-only descriptor cannot be synced; reopen it readable.
+    const d = try dir.openDir(io, ".", .{ .iterate = true });
+    defer d.close(io);
+    try fs.atomic(io, d, name_file, name);
+}
+
+pub const Summary = struct {
+    id: []const u8,
+    name: ?[]const u8,
+    last_activity_ms: ?i64,
+    role: ?m.Role,
+    model: ?[]const u8,
+    first_message: ?[]const u8,
+    status: ?[]const u8,
+    launch_path: ?[]const u8,
+    head: ?u64,
+    branch: ?[]const u8,
+    turns: ?u64,
+    complete: bool,
+};
+
+fn root(sv: *const Salvage) ?*const m.EventNode {
+    for (sv.batches) |b| if (b.verified) for (b.nodes) |*n| if (n.id == .root and n.kind == .session_init) return n;
+    return null;
+}
+
+pub fn summarize(a: A, id: []const u8, sv: *const Salvage, name: ?[]const u8) !Summary {
+    const Scan = struct {
+        last: i64 = 0,
+        first: ?[]const u8 = null,
+        fn visit(s: *@This(), n: *const m.EventNode) void {
+            s.last = @max(s.last, n.ts_ms);
+            if (s.first == null and n.kind == .user_message) s.first = n.kind.user_message.text;
+        }
+    };
+    var found: Scan = .{};
+    sv.each(&found);
+    const init = if (root(sv)) |n| n.kind.session_init else null;
+    const md = sv.meta;
+    return .{
+        .id = try a.dupe(u8, id),
+        .name = if (name) |v| try a.dupe(u8, v) else null,
+        // A session with no turn yet has no node time; its journal time stands in.
+        .last_activity_ms = if (found.last > 0) found.last else sv.journal_mtime_ms,
+        .role = if (md) |v| v.role orelse .agent else null,
+        .model = if (init) |v| try a.dupe(u8, v.model) else null,
+        .first_message = if (found.first) |text| try a.dupe(u8, firstLine(text)) else null,
+        .status = if (md) |v| @tagName(v.status) else null,
+        .launch_path = if (init) |v| try a.dupe(u8, v.initial_shell.cwd) else null,
+        .head = if (md) |v| @backingInt(v.head) else null,
+        .branch = if (md) |v| try a.dupe(u8, v.branch) else null,
+        .turns = if (md) |v| v.turn_count else null,
+        .complete = sv.complete(),
+    };
+}
+
+fn firstLine(text: []const u8) []const u8 {
+    const trimmed = mem.trimStart(u8, text, " \t\r\n");
+    return mem.trimEnd(u8, trimmed[0 .. mem.findScalar(u8, trimmed, '\n') orelse trimmed.len], " \t\r");
+}
+
+/// Every session directory under `sessions`, newest activity first.
+pub fn list(a: A, io: Io, sessions: Io.Dir) ![]Summary {
+    var out: std.ArrayList(Summary) = .empty;
+    var it = sessions.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .directory) continue;
+        var ar = std.heap.ArenaAllocator.init(a);
+        defer ar.deinit();
+        const tmp = ar.allocator();
+        const dir = sessions.openDir(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+        defer dir.close(io);
+        const sv = try read(tmp, io, dir);
+        try out.append(a, try summarize(a, entry.name, &sv, try readName(tmp, io, dir)));
+    }
+    std.mem.sort(Summary, out.items, {}, newer);
+    return out.items;
+}
+
+fn newer(_: void, x: Summary, y: Summary) bool {
+    const p = x.last_activity_ms orelse std.math.minInt(i64);
+    const q = y.last_activity_ms orelse std.math.minInt(i64);
+    return if (p != q) p > q else mem.lessThan(u8, x.id, y.id);
+}
+
+/// True while a writer holds the journal lock (a live or starting session).
+pub fn running(io: Io, dir: Io.Dir) !bool {
+    const f = dir.openFile(io, "session.jsonl", .{ .lock = .exclusive, .lock_nonblocking = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.WouldBlock => return true,
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    f.close(io);
+    return false;
+}
+
+/// Delete one session directory while holding its journal lock; a locked session stays.
+pub fn remove(io: Io, sessions: Io.Dir, id: []const u8) !void {
+    const dir = try sessions.openDir(io, id, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    const journal: ?Io.File = dir.openFile(io, "session.jsonl", .{ .lock = .exclusive, .lock_nonblocking = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.WouldBlock => return error.SessionRunning,
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (journal) |f| f.close(io);
+    try sessions.deleteTree(io, id);
+}
+
+/// One entry per command in the lineage, or one marker per unverified batch on it.
+pub const Command = struct {
+    line: u64,
+    node: ?u64 = null,
+    command: ?[]const u8 = null,
+    exit_code: ?u8 = null,
+    timed_out: bool = false,
+    cancelled: bool = false,
+    duration_ms: u64 = 0,
+    log_incomplete: bool = false,
+    incomplete: bool = false,
+};
+
+/// A deterministic record of what a session did, built without a model call.
+pub const Export = struct {
+    session_id: []const u8,
+    status: ?[]const u8,
+    complete: bool,
+    launch_path: ?[]const u8,
+    role: ?m.Role,
+    model: ?[]const u8,
+    branch: ?[]const u8,
+    head: ?u64,
+    usage: ?m.MeterSnapshot,
+    commands: []const Command,
+    last_answer: ?[]const u8,
+    incomplete: []const Bad,
+};
+
+pub fn exportOf(a: A, id: []const u8, sv: *const Salvage) !Export {
+    var commands: std.ArrayList(Command) = .empty;
+    var answer: ?[]const u8 = null;
+    var marked: ?usize = null;
+    for (sv.lineage) |step| {
+        const b = sv.batches[step.batch];
+        if (!b.verified) {
+            if (marked != step.batch) try commands.append(a, .{ .line = b.line, .incomplete = true });
+            marked = step.batch;
+            continue;
+        }
+        switch (step.node.kind) {
+            .tool_exec => |tool| try commands.append(a, .{
+                .line = b.line,
+                .node = @backingInt(step.node.id),
+                .command = tool.command,
+                .exit_code = tool.exit_code,
+                .timed_out = tool.timed_out,
+                .cancelled = tool.cancelled,
+                .duration_ms = tool.duration_ms,
+                .log_incomplete = tool.log_incomplete,
+            }),
+            .model_turn => |turn| if (turn.assistant_text.len != 0) {
+                answer = turn.assistant_text;
+            },
+            else => {},
+        }
+    }
+    const init = if (root(sv)) |n| n.kind.session_init else null;
+    const md = sv.meta;
+    return .{
+        .session_id = id,
+        .status = if (md) |v| @tagName(v.status) else null,
+        .complete = sv.complete(),
+        .launch_path = if (init) |v| v.initial_shell.cwd else null,
+        .role = if (md) |v| v.role orelse .agent else null,
+        .model = if (init) |v| v.model else null,
+        .branch = if (md) |v| v.branch else null,
+        .head = if (md) |v| @backingInt(v.head) else null,
+        .usage = if (md) |v| v.usage else null,
+        .commands = commands.items,
+        .last_answer = answer,
+        .incomplete = sv.bad,
+    };
+}
+
+const t = std.testing;
+
+fn testInit(cwd: []const u8) m.SessionInit {
+    return .{
+        .initial_shell = .{ .cwd = cwd },
+        .model = "local",
+        .prompt_hash = m.BlobHash.of("prompt"),
+        .base_env_hash = m.BlobHash.of("base"),
+    };
+}
+
+/// One user turn that runs `command` and answers `answer`.
+fn testTurn(s: *S, a: A, text: []const u8, command: []const u8, code: u8, answer: []const u8, ts: i64) !void {
+    const call = try a.print("c{d}", .{ts});
+    const g = try s.begin(a, .human);
+    try s.markIntent(g, .{ .call_id = call, .command = command });
+    _ = try s.commit(g, &.{
+        .{ .user_message = .{ .text = text } },
+        .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = call, .args = .{ .command = command } }} } },
+        .{ .tool_exec = .{ .call_id = call, .command = command, .exit_code = code, .duration_ms = 5 } },
+        .{ .model_turn = .{ .assistant_text = answer } },
+    }, ts);
+}
+
+test "sessions list newest node activity first with name, role, model and first message" {
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]struct { id: []const u8, ts: i64, role: m.Role }{
+        .{ .id = "old", .ts = 1_000, .role = .agent },
+        .{ .id = "new", .ts = 9_000, .role = .advisor },
+        .{ .id = "mid", .ts = 5_000, .role = .agent },
+    }) |c| {
+        const dir = try tmp.dir.createDirPathOpen(t.io, c.id, .{});
+        defer dir.close(t.io);
+        var s = try S.create(t.allocator, t.io, dir, testInit("/work"), c.role);
+        defer s.close();
+        try testTurn(&s, a, try a.print("  fix {s}\nsecond line", .{c.id}), "make", 0, "ok", c.ts);
+        if (c.role == .advisor) try writeName(t.io, dir, "named");
+    }
+    const rows = try list(a, t.io, tmp.dir);
+    try t.expectEqual(3, rows.len);
+    for (rows, [_][]const u8{ "new", "mid", "old" }) |row, id| try t.expectEqualStrings(id, row.id);
+    try t.expectEqualStrings("named", rows[0].name.?);
+    try t.expect(rows[0].role == .advisor and rows[1].name == null);
+    try t.expectEqual(9_000, rows[0].last_activity_ms.?);
+    try t.expectEqualStrings("local", rows[0].model.?);
+    try t.expectEqualStrings("fix new", rows[0].first_message.?);
+    try t.expectEqualStrings("/work", rows[0].launch_path.?);
+    try t.expect(rows[0].complete and rows[0].turns.? == 2);
+}
+
+test "rm and prune never delete a locked session" {
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const live = try tmp.dir.createDirPathOpen(t.io, "live", .{});
+    defer live.close(t.io);
+    var s = try S.create(t.allocator, t.io, live, testInit("/"), .agent);
+    try t.expect(try running(t.io, live));
+    try t.expectError(error.SessionRunning, remove(t.io, tmp.dir, "live"));
+    try t.expect(try running(t.io, live));
+    s.close();
+    try t.expect(!try running(t.io, live));
+    {
+        const idle = try tmp.dir.createDirPathOpen(t.io, "idle", .{});
+        defer idle.close(t.io);
+        var other = try S.create(t.allocator, t.io, idle, testInit("/"), .agent);
+        other.close();
+    }
+    try remove(t.io, tmp.dir, "idle");
+    try t.expectError(error.FileNotFound, tmp.dir.openDir(t.io, "idle", .{}));
+    try remove(t.io, tmp.dir, "live");
+    try t.expectEqual(0, (try list(a, t.io, tmp.dir)).len);
+}
+
+test "export lists commands, exit codes, usage and the last answer from the verified log" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, testInit("/work"), .agent);
+        defer s.close();
+        try testTurn(&s, a, "build", "make", 2, "build failed", 10);
+        try testTurn(&s, a, "test", "make test", 0, "all green", 20);
+    }
+    const sv = try read(a, t.io, tmp.dir);
+    const e = try exportOf(a, "sid", &sv);
+    try t.expect(e.complete and e.incomplete.len == 0);
+    try t.expectEqualStrings("idle", e.status.?);
+    try t.expectEqualStrings("/work", e.launch_path.?);
+    try t.expectEqual(8, e.head.?);
+    try t.expectEqualStrings("all green", e.last_answer.?);
+    try t.expectEqual(2, e.commands.len);
+    try t.expectEqualStrings("make", e.commands[0].command.?);
+    try t.expectEqual(2, e.commands[0].exit_code.?);
+    try t.expectEqual(0, e.commands[1].exit_code.?);
+    try t.expectEqual(4, e.usage.?.turn);
+    const json = try std.json.Stringify.valueAlloc(a, e, .{});
+    try t.expectEqualStrings(json, try std.json.Stringify.valueAlloc(a, try exportOf(a, "sid", &try read(a, t.io, tmp.dir)), .{}));
+}
+
+test "a corrupt batch is marked incomplete, not skipped, and later batches still count" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, testInit("/work"), .agent);
+        defer s.close();
+        try testTurn(&s, a, "one", "echo one", 0, "first", 10);
+        try testTurn(&s, a, "two", "echo two", 0, "second", 20);
+        try testTurn(&s, a, "three", "echo three", 0, "third", 30);
+    }
+    const journal = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+    const corrupt = try a.dupe(u8, journal);
+    const at = mem.find(u8, corrupt, "echo two").?;
+    corrupt[at] = 'E';
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = try a.print("{s}{{\"torn", .{corrupt}) });
+    const sv = try read(a, t.io, tmp.dir);
+    const e = try exportOf(a, "sid", &sv);
+    try t.expect(!e.complete);
+    try t.expectEqual(2, e.incomplete.len);
+    try t.expectEqual(3, e.incomplete[0].line);
+    try t.expectEqualStrings("RecordHashMismatch", e.incomplete[0].reason);
+    try t.expectEqualStrings("Truncated", e.incomplete[1].reason);
+    try t.expectEqual(3, e.commands.len);
+    try t.expectEqualStrings("echo one", e.commands[0].command.?);
+    try t.expect(e.commands[1].incomplete and e.commands[1].line == 3 and e.commands[1].command == null);
+    try t.expectEqualStrings("echo three", e.commands[2].command.?);
+    try t.expectEqualStrings("third", e.last_answer.?);
+    const row = try summarize(a, "sid", &sv, null);
+    try t.expect(!row.complete and row.last_activity_ms.? == 30);
+}
