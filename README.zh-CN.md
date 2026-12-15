@@ -56,6 +56,8 @@ hanu skills                             # 列出本地 Skills，无需模型调�
 
 `probe` 每种选定传输只尝试一次；有凭据但探测失败时退出 1，不会报 SKIP。`hanu --help` 列出全部参数（`--effort` 为 `--reasoning-effort` 别名）。配置优先级为 **CLI > `HANU_*` > `.hanu/config.json` > 用户配置 > 默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取 `$HOME/.config/hanu/config.json`（需要绝对 `HOME`）；本地模型能力目录可放在 `~/.config/hanu/models.json` 与 `.hanu/models.json`。
 
+在目录中为模型配置 `price`，例如 `{"version":1,"models":{"my-model":{"price":{"input":1.25,"cached_input":0.125,"output":10}}}}`。单价以每百万 token 的美元数计。省略 `cached_input` 时，缓存 token 按 `input` 单价计费。`hanu models` 显示已配置的单价。计量行和 `/context` 用 `?` 表示费用未知，用 `$0` 表示已知费用为零；供应商未报告缓存用量时，费用带 `~` 前缀。
+
 TUI 内置四套主题：`main`（默认）、`moon`、`dawn`（Rosé Pine）与浅色的 `mist`。可用 `hanu --theme dawn`、环境变量 `HANU_THEME` 或配置项 `"theme": "dawn"` 选择，也支持将自定义 JSON 色板放在 `~/.config/hanu/themes/<name>.json` 并用 `/theme <name>` 热重载。
 
 ## 会话与交互

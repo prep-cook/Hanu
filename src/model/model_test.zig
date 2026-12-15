@@ -141,15 +141,15 @@ test "domain prompt and meter have bounded, shared facts" {
     for ([_][]const u8{ "461000", "922000", "600000" }) |value| try t.expect(std.mem.find(u8, p, value) == null);
     const initial: m.Budget = .{ .capacity = 123, .file = .{ .bytes = 47 } };
     const first = initial.measured(.{ .input = 6, .cached = 2, .output = 3, .cost_microusd = 41000 });
-    var known = first.measured(.{ .input = 8, .output = 1, .elapsed_s = 3 });
+    var mixed = first.measured(.{ .input = 8, .output = 1, .elapsed_s = 3 });
     const tool: m.ToolExec = .{ .call_id = "x", .head_tail_output = "ok", .exit_code = 0 };
-    try t.expectEqualStrings("ok\n[meter last_in=8/123(cfg) last_cached=0* file=47/8388608 total=14/2/4 cost=$0.041000 turn=2 elapsed=3s result=exit:0]", try m.feedback.formatForModel(a, known, tool, null));
-    try t.expectEqual(@as(?u8, 6), known.inputPercent());
-    try t.expectEqual(@as(?u8, 14), known.cachePercent());
-    known.last_stale = true;
-    try t.expect(known.inputPercent() == null);
-    try t.expectEqualStrings("ok\n[meter last_in=(pre-edit)/123(cfg) last_cached=? file=47/8388608 total=14/2/4 cost=$0.041000 turn=2 elapsed=3s result=exit:0]", try m.feedback.formatForModel(a, known, tool, null));
-    try t.expectEqualStrings("last_in=8(pre-edit)/123(cfg) last_cached=? last_out=1 · total_in=14 cached=2 (14%) total_out=4 cost=$0.041000 turn=2 elapsed=3s · file=47/8388608 bytes rows=0 notes=0 users=0 lineage_users=0", try m.feedback.budgetSummary(a, known));
+    try t.expectEqualStrings("ok\n[meter last_in=8/123(cfg) last_cached=0* file=47/8388608 total=14/2/4 cost=? turn=2 elapsed=3s result=exit:0]", try m.feedback.formatForModel(a, mixed, tool, null));
+    try t.expectEqual(@as(?u8, 6), mixed.inputPercent());
+    try t.expectEqual(@as(?u8, 14), mixed.cachePercent());
+    mixed.last_stale = true;
+    try t.expect(mixed.inputPercent() == null);
+    try t.expectEqualStrings("ok\n[meter last_in=(pre-edit)/123(cfg) last_cached=? file=47/8388608 total=14/2/4 cost=? turn=2 elapsed=3s result=exit:0]", try m.feedback.formatForModel(a, mixed, tool, null));
+    try t.expectEqualStrings("last_in=8(pre-edit)/123(cfg) last_cached=? last_out=1 · total_in=14 cached=2 (14%) total_out=4 cost=? turn=2 elapsed=3s · file=47/8388608 bytes rows=0 notes=0 users=0 lineage_users=0", try m.feedback.budgetSummary(a, mixed));
 }
 
 test "soft budget truncates only the latest input, without a 100 percent ceiling" {

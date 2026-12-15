@@ -70,9 +70,11 @@ pub fn amount(buf: *[20]u8, n: ?u64) []const u8 {
     return std.fmt.bufPrint(buf, "{d}", .{n orelse return "?"}) catch unreachable;
 }
 
-pub fn cost(buf: *[24]u8, micro: u64) []const u8 {
-    if (micro == 0) return "?";
-    return std.fmt.bufPrint(buf, "${d}.{d:0>6}", .{ micro / 1_000_000, micro % 1_000_000 }) catch unreachable;
+pub fn cost(buf: *[24]u8, usage: m.MeterSnapshot) []const u8 {
+    const micro = usage.cost_microusd orelse return "?";
+    const estimate = usage.cost_estimated;
+    if (micro == 0) return if (estimate) "~$0" else "$0";
+    return std.fmt.bufPrint(buf, "{s}${d}.{d:0>6}", .{ if (estimate) "~" else "", micro / 1_000_000, micro % 1_000_000 }) catch unreachable;
 }
 
 pub fn capacity(buf: *[25]u8, n: u64) []const u8 {
@@ -143,9 +145,9 @@ pub fn formatForModel(a: A, b: m.Budget, tool: m.ToolExec, cwd: ?[]const u8) ![]
     };
     const u = b.usage;
     return a.print("{s}\n[meter last_in={s}/{s}{s} last_cached={s} file={d}/{d} total={d}/{d}/{d} cost={s} turn={d} elapsed={d}s result={s}{s}]", .{
-        tool.head_tail_output,         if (b.last_stale) "(pre-edit)" else amount(&input, b.last_in), capacity(&cap, b.capacity), softShare(&soft, b, .model), lastCached(&cached, b),
-        b.file.bytes,                  b.file.limit,                                                  u.input,                    u.cached,                    u.output,
-        cost(&price, u.cost_microusd), u.turn,                                                        u.elapsed_s,                result,                      if (cwd) |dir| cwdTag(&path, dir) else "",
+        tool.head_tail_output, if (b.last_stale) "(pre-edit)" else amount(&input, b.last_in), capacity(&cap, b.capacity), softShare(&soft, b, .model), lastCached(&cached, b),
+        b.file.bytes,          b.file.limit,                                                  u.input,                    u.cached,                    u.output,
+        cost(&price, u),       u.turn,                                                        u.elapsed_s,                result,                      if (cwd) |dir| cwdTag(&path, dir) else "",
     });
 }
 
@@ -165,9 +167,9 @@ pub fn budgetSummary(a: A, b: m.Budget) ![]const u8 {
     const hit = if (b.cachePercent()) |pct| try std.fmt.bufPrint(&rate, "{d}%", .{pct}) else "?";
     const u = b.usage;
     return a.print("last_in={s}{s}/{s} last_cached={s} last_out={s}{s} · total_in={d} cached={d} ({s}) total_out={d} cost={s} turn={d} elapsed={d}s · file={d}/{d} bytes rows={d} notes={d} users={d} lineage_users={d}", .{
-        amount(&input, b.last_in), if (b.last_stale) "(pre-edit)" else "", capacity(&cap, b.capacity), lastCached(&cached, b), amount(&output, b.last_out),   softShare(&soft, b, .human),
-        u.input,                   u.cached,                               hit,                        u.output,               cost(&price, u.cost_microusd), u.turn,
-        u.elapsed_s,               b.file.bytes,                           b.file.limit,               b.file.rows,            b.file.notes,                  b.file.users,
+        amount(&input, b.last_in), if (b.last_stale) "(pre-edit)" else "", capacity(&cap, b.capacity), lastCached(&cached, b), amount(&output, b.last_out), softShare(&soft, b, .human),
+        u.input,                   u.cached,                               hit,                        u.output,               cost(&price, u),             u.turn,
+        u.elapsed_s,               b.file.bytes,                           b.file.limit,               b.file.rows,            b.file.notes,                b.file.users,
         b.lineage_users,
     });
 }

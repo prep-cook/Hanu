@@ -10,6 +10,7 @@ const Text = []const u8;
 const eq = std.mem.eql;
 const Value = std.json.Value;
 const Budget = config.SoftBudget;
+const Price = @import("hanu_model").Price;
 
 pub const Query = struct {
     id: ?Text = null,
@@ -26,6 +27,7 @@ const Sources = struct {
     aa_slug: ?Source = null,
     context_window: ?Source = null,
     context_budget: ?Source = null,
+    price: ?Source = null,
     efforts: ?Source = null,
     default_effort: ?Source = null,
     api: ?Source = null,
@@ -36,6 +38,7 @@ pub const Entry = struct {
     aa_slug: ?Text = null,
     context_window: ?u64 = null,
     context_budget: ?Budget = null,
+    price: ?Price = null,
     efforts: ?[]const Effort = null,
     default_effort: ?Effort = null,
     api: ?Api = null,
@@ -73,6 +76,28 @@ fn effort(v: Value) !Effort {
     return std.meta.stringToEnum(Effort, v.string) orelse error.InvalidEffort;
 }
 
+fn rate(v: Value) !u64 {
+    if (v != .number_string) return error.InvalidPrice;
+    const whole, const decimal = std.mem.cutScalar(u8, v.number_string, '.') orelse .{ v.number_string, "" };
+    const fraction = std.mem.trimEnd(u8, decimal, "0");
+    if (whole[0] == '-' or fraction.len > 9) return error.InvalidPrice;
+    const units = try std.math.mul(u64, try std.fmt.parseUnsigned(u64, whole, 10), Price.scale);
+    if (fraction.len == 0) return units;
+    const subunits = try std.fmt.parseUnsigned(u64, fraction, 10) * std.math.pow(u64, 10, 9 - fraction.len);
+    return std.math.add(u64, units, subunits);
+}
+
+fn prices(v: Value) !Price {
+    if (v != .object) return error.InvalidPrice;
+    var p: Price = .{
+        .input = try rate(v.object.get("input") orelse return error.InvalidPrice),
+        .output = try rate(v.object.get("output") orelse return error.InvalidPrice),
+    };
+    if (v.object.get("cached_input")) |cached| p.cached_input = try rate(cached);
+    if (v.object.count() != @as(usize, 2) + @intFromBool(p.cached_input != null)) return error.InvalidPrice;
+    return p;
+}
+
 fn overlay(a: A, e: *Entry, obj: Value, source: Source) !void {
     if (obj != .object) return error.InvalidModel;
     var fields = obj.object.iterator();
@@ -83,6 +108,7 @@ fn overlay(a: A, e: *Entry, obj: Value, source: Source) !void {
             .aa_slug => e.aa_slug = if (v == .null) null else if (v == .string and validSlug(v.string)) v.string else return error.InvalidSlug,
             .context_window => e.context_window = if (v == .number_string) try std.fmt.parseUnsigned(u64, v.number_string, 10) else return error.InvalidWindow,
             .context_budget => e.context_budget = if (v == .number_string) try Budget.parse(v.number_string) else return error.InvalidBudget,
+            .price => e.price = try prices(v),
             .efforts => {
                 if (v != .array or v.array.items.len == 0 or v.array.items.len > 7) return error.InvalidEffort;
                 const set = try a.alloc(Effort, v.array.items.len);
@@ -241,6 +267,7 @@ const Row = struct {
     api: ?Api,
     context_window: ?u64,
     context_budget: ?Value,
+    price: ?Price,
     efforts: ?[]const Effort,
     default_effort: ?Effort,
     notes: ?Text,
@@ -250,6 +277,18 @@ const Row = struct {
     variants: []const Matched,
     conflict: bool,
     ambiguous: bool,
+
+    pub fn jsonStringify(row: Row, j: *std.json.Stringify) !void {
+        try j.beginObject();
+        inline for (@typeInfo(Row).@"struct".field_names) |field| {
+            const is_price = comptime eq(u8, field, "price");
+            if (!is_price or row.price != null) {
+                try j.objectField(field);
+                try j.write(@field(row, field));
+            }
+        }
+        try j.endObject();
+    }
 };
 
 fn budgetNumber(a: A, b: Budget) !Value {
@@ -278,6 +317,7 @@ fn listRows(a: A, dir: Directory, res: Result) ![]const Row {
             .api = e.api,
             .context_window = e.context_window,
             .context_budget = if (e.context_budget) |b| try budgetNumber(a, b) else null,
+            .price = e.price,
             .efforts = e.efforts,
             .default_effort = e.default_effort,
             .notes = e.notes,
@@ -314,7 +354,9 @@ fn display(w: *Io.Writer, row: Row, detail: bool) !void {
     if (row.efforts) |set| {
         for (set, 0..) |v, i| try w.print("{s}{t}", .{ if (i == 0) "" else ",", v });
     } else try w.writeByte('?');
-    try w.print(" default={s} AA={d}{s}{s}\n", .{ label(row.default_effort), row.variants.len, if (row.conflict) " conflict" else "", if (row.ambiguous) " ambiguous" else "" });
+    try w.print(" default={s} AA={d}{s}{s}", .{ label(row.default_effort), row.variants.len, if (row.conflict) " conflict" else "", if (row.ambiguous) " ambiguous" else "" });
+    if (row.price) |p| try w.print(" price={f} USD/M tokens", .{std.json.fmt(p, .{})});
+    try w.writeByte('\n');
     if (!detail) return;
     try w.print("  owner={s} family={s} ({t}) budget=", .{ row.owned_by orelse "?", row.aa_slug orelse "?", row.match_source });
     if (row.context_budget) |b| try std.json.Stringify.value(b, .{}, w) else try w.writeByte('?');

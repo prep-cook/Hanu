@@ -87,6 +87,7 @@ pub const Options = struct {
     replace_advisor: bool = false,
     link: tr.Options,
     model: []const u8,
+    price: ?m.Price = null,
     context_window: u64 = 0,
     context_budget: u64 = 0,
     session_id: []const u8,
@@ -945,8 +946,9 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
             _ = try r.wait(key, .model, &f);
             // Observe the joined stream, not a (possibly dropped) preview. Both
             // complete and sealed-only plans live until this attempt is released.
-            batch.planned = if (job.out) |out| switch (out) {
-                .complete => |v| blk: {
+            batch.planned = if (job.out) |*out| switch (out.*) {
+                .complete => |*v| blk: {
+                    if (r.opts.price) |p| p.charge(&v.model.usage, v.usage.cachedTokens() != null);
                     if (r.observer.turn_meter) |meter| meter.include(v.model.usage);
                     break :blk v.model.tool_calls;
                 },
