@@ -239,6 +239,21 @@ test "foreground and background Bash get only the authorized worker credential" 
     }
 }
 
+test "only Bash drops startup hooks from the launch environment" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    const hooks = [_][]const u8{ "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "BASH_FUNC_example%%" };
+    for (hooks) |name| try env.put(name, "fixture");
+    const base = try bash.snapshot.baseEnvironment(a, &env, &.{});
+    const child = try bash.snapshot.environment(a, &base, .{ .cwd = "/" }, &.{}, &.{}, &.{});
+    for (hooks) |name| {
+        try t.expectEqualStrings("fixture", base.get(name).?);
+        try t.expect(!child.contains(name));
+    }
+}
+
 test "history cannot restore a worker key, its source or the parent; trusted host values survive" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

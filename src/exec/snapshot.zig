@@ -100,7 +100,7 @@ pub fn baseEnvironment(a: A, base: *const Map, private: []const []const u8) !Map
     errdefer env.deinit();
     var it = base.iterator();
     while (it.next()) |e| {
-        if (!hook(e.key_ptr.*) and !m.reservedEnv(e.key_ptr.*, private)) try env.put(e.key_ptr.*, e.value_ptr.*);
+        if (!m.reservedEnv(e.key_ptr.*, private)) try env.put(e.key_ptr.*, e.value_ptr.*);
     }
     return env;
 }
@@ -108,6 +108,10 @@ pub fn baseEnvironment(a: A, base: *const Map, private: []const []const u8) !Map
 pub fn environment(a: A, base: *const Map, shell: m.ShellSnapshot, private: []const []const u8, host: []const m.EnvEntry, worker: []const m.EnvEntry) !Map {
     var env = try baseEnvironment(a, base, private);
     errdefer env.deinit();
+    var it = base.iterator();
+    while (it.next()) |e| {
+        if (hook(e.key_ptr.*)) _ = env.swapRemove(e.key_ptr.*);
+    }
     if (shell.env_delta.len > 512) return error.DeltaTooLarge;
     var size: usize = 0;
     for (shell.env_delta) |e| {
