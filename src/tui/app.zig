@@ -1528,7 +1528,21 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     var next: Next = .{};
     defer next.free(gpa);
     try serve(gpa, io, dir, base, cwd, opts, resuming, initial, prefs, out, &next);
-    if (next.id) |id| return relaunch.exec(gpa, io, cwd, args, id, next.dir, next.project);
+    if (next.id) |id| {
+        discardEmpty(gpa, io, dir, opts.session_id);
+        return relaunch.exec(gpa, io, cwd, args, id, next.dir, next.project);
+    }
+}
+
+/// A switch away from a session that has no message, no name and no
+/// background task removes it once it is closed, as `hanu session rm` does,
+/// so `hanu --resume` leaves nothing behind. Anything else stays.
+fn discardEmpty(gpa: A, io: Io, dir: Io.Dir, id: []const u8) void {
+    const parent = dir.openDir(io, "..", .{}) catch return;
+    defer parent.close(io);
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    _ = rt.inventory.removeEmpty(ar.allocator(), io, parent, id) catch {};
 }
 
 fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, next: *Next) !void {
@@ -3600,6 +3614,8 @@ test "/resume lists this directory's sessions; Enter on another ends this one an
     opts.session_id = "cur";
     var r = try rt.init(t.allocator, t.io, cur, &env, "/", opts, false, .{});
     defer r.deinit();
+    // Named, so the picker lists it before its first message.
+    try rt.inventory.writeName(t.io, cur, "here");
     var s = testApp(&r);
     defer s.view.deinit();
     defer s.stop();
@@ -3619,7 +3635,9 @@ test "/resume lists this directory's sessions; Enter on another ends this one an
     try s.decoder.feed(&s, "\r/rename departing\r");
     try t.expect(s.overlay == null and s.quitting);
     try t.expectEqualStrings("other", s.next.?);
-    try t.expectError(error.FileNotFound, cur.access(t.io, rt.inventory.name_file, .{}));
+    const kept = (try rt.inventory.readName(t.allocator, t.io, cur)).?;
+    defer t.allocator.free(kept);
+    try t.expectEqualStrings("here", kept);
 }
 
 test "/resume checks the target again on Enter: one taken or broken since the list opened stays put" {
@@ -3649,6 +3667,8 @@ test "/resume checks the target again on Enter: one taken or broken since the li
     opts.session_id = "cur";
     var r = try rt.init(t.allocator, t.io, cur, &env, "/", opts, false, .{});
     defer r.deinit();
+    // Named, so the picker lists it before its first message.
+    try rt.inventory.writeName(t.io, cur, "here");
     var s = testApp(&r);
     defer s.view.deinit();
     defer s.stop();
@@ -3705,6 +3725,8 @@ test "/resume: Ctrl+R renames under the journal lock; Ctrl+A lists every project
     opts.session_id = "cur";
     var r = try rt.init(t.allocator, t.io, cur, &env, "/", opts, false, .{});
     defer r.deinit();
+    // Named, so the picker lists it before its first message.
+    try rt.inventory.writeName(t.io, cur, "here");
     var s = testApp(&r);
     defer s.view.deinit();
     defer s.stop();
