@@ -254,6 +254,26 @@ test "only Bash drops startup hooks from the launch environment" {
     }
 }
 
+test "replay and capture discard reserved credentials without accepting arbitrary HANU_ deltas" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const base = std.process.Environ.Map.init(a);
+    const private = &[_][]const u8{"PARENT"};
+    const shell: m.ShellSnapshot = .{ .cwd = "/", .env_delta = &.{
+        .{ .key = "HANU_WORKER_KEY", .value = "old" },
+        .{ .key = "PARENT", .value = "old" },
+        .{ .key = "KEPT", .value = "yes" },
+    } };
+    const replay = try bash.snapshot.environment(a, &base, shell, private, &.{}, &.{});
+    try t.expect(!replay.contains("HANU_WORKER_KEY") and !replay.contains("PARENT"));
+    try t.expectEqualStrings("yes", replay.get("KEPT").?);
+    const parsed = try bash.snapshot.parse(a, &base, private, "/\n\x00HANU_WORKER_KEY=old\x00PARENT=old\x00KEPT=yes\x00" ++ bash.snapshot.marker);
+    try t.expectEqualDeep(shell.env_delta[2..], parsed.env_delta);
+    const invalid: m.ShellSnapshot = .{ .cwd = "/", .env_delta = &.{.{ .key = "HANU_OTHER", .value = "old" }} };
+    try t.expectError(error.ReservedEnvironmentKey, bash.snapshot.environment(a, &base, invalid, private, &.{}, &.{}));
+}
+
 test "history cannot restore a worker key, its source or the parent; trusted host values survive" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
