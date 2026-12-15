@@ -158,8 +158,9 @@ def headless(lab):
     args = []
     summaries = []
     for i, prompt in enumerate(PROMPTS):
-        first, *events = lab.cli(*args, '-p', prompt, '--json-events')
-        sd = locate(first['session'])
+        header, *events = lab.cli(*args, '-p', prompt, '--json-events')
+        first = header['start']
+        sd = locate(first['session_id'])
         args = ['--resume', sd.name]
         assert first['meter'] == first['budget']['usage'] and first['budget']['capacity'] == 0
         assert [v['summary'] for v in first['restored_edits']] == summaries
@@ -183,7 +184,7 @@ def headless(lab):
             assert f'file={change["after_bytes"]}/8388608' in outputs(lab.wires[-1][1])[-1]['output']
     meta, size = ledger(lab, sd, 'json')
     assert fresh['file']['bytes'] == size and fresh['file']['users'] == 2 and fresh['lineage_users'] == 3
-    restored = lab.cli(*args, '--json-events')[0]
+    restored = lab.cli(*args, '--json-events')[0]['start']
     assert restored['meter'] == meta['usage'] and restored['budget'] == fresh
     assert [v['summary'] for v in restored['restored_edits']] == summaries
     with Terminal('unknown', args) as t:
@@ -197,7 +198,8 @@ def headless(lab):
     args = []
     for i, prompt in enumerate(PROMPTS):
         text = plain(lab, *args, '-p', prompt)
-        args = ['--resume', text.split(']')[0].split()[1]]
+        session_line, = [line for line in text.splitlines() if line.startswith('[session ')]
+        args = ['--resume', session_line.split(']')[0].split()[1]]
         initial, staged, fresh = [line for line in text.splitlines() if line.startswith('[budget]')]
         assert ' · soft ' not in text
         assert '$0' not in text and 'cost=?' in fresh and '/?' in fresh
@@ -213,7 +215,7 @@ def headless(lab):
     restored = plain(lab, *args)
     assert fresh in restored and '[restored #' in restored and '[warning]' in restored and 'session.jsonl' in restored
     plain(lab, *args, '-p', '/clear')
-    cleared = lab.cli(*args, '--json-events')[0]
+    cleared = lab.cli(*args, '--json-events')[0]['start']
     assert not cleared['restored_edits'] and cleared['budget']['last_in'] is None
     assert '[warning]' not in plain(lab, *args)
     print('Plain: per-commit budget and warnings, stale and fresh lines, restored warnings and cleared lineage')
@@ -243,8 +245,9 @@ def soft_footer(resume):
 def soft_budget(lab, *, pty):
     plain(lab, '-p', 'unused', '--context-budget', code=2, error="error: option '--context-budget' needs a value")
     ratio = ['--context-budget', '0.5', *CAP]
-    first, *events = lab.cli(*ratio, '-p', 'SEED', '--json-events')
-    sd = locate(first['session'])
+    header, *events = lab.cli(*ratio, '-p', 'SEED', '--json-events')
+    first = header['start']
+    sd = locate(first['session_id'])
     resume = ['--resume', sd.name]
     staged, fresh = [e['budget'] for e in events if 'budget' in e]
     assert first['budget']['last_in'] is None
@@ -335,8 +338,9 @@ def full_suite():
         budgets = [e['budget'] for e in events if 'budget' in e]
         assert [b['last_cached'] for b in budgets] == [0, 0, 4]  # distinct final answer
         assert all(type(b['last_cached']) is int for b in budgets)
-        args = ['--resume', row['session']]
-        tools = [n for n in lab.cli('session', 'log', row['session']) if 'tool_exec' in n['kind']]
+        sid = row['start']['session_id']
+        args = ['--resume', sid]
+        tools = [n for n in lab.cli('session', 'log', sid) if 'tool_exec' in n['kind']]
         assert len(tools) == 2 and len(lab.wires) == 3
         for i, name in enumerate(zero_cases):
             receipt = outputs(lab.wires[i+1][1])[-1]
@@ -380,7 +384,7 @@ def costs():
         with Lab('cost-' + name, reply, mode='sse') as lab:
             catalog.write_text(json.dumps({'version': 1, 'models': {'fixture': {} if rates is None else {'price': rates}}}))
             row, *_ = lab.cli('-p', 'Measure', '--json-events')
-            sid = row['session']
+            sid = row['start']['session_id']
             receipt = outputs(lab.wires[1][1])[0]['output'].splitlines()[-1]
             detail = subprocess.run([exe, 'model', 'show', 'fixture', '--offline'], cwd=project,
                                     check=True, capture_output=True, text=True, timeout=10).stdout

@@ -38,10 +38,16 @@ def invoke(env, *args, code=0, error=''):
 def skip():
     for env in ({}, {'XDG_DATA_HOME': '/sys'}, {'XDG_DATA_HOME': '/tmp/data'}):
         for role in ('agent', 'advisor'):
-            r = invoke(env, role, '-p', 'x', '--json-events', code=77)
-            assert 'skip' in json.loads(r.stdout)
+            for prompt in [(), ('-p', 'x')]:
+                r = invoke(env, role, *prompt, '--json-events', code=77)
+                row, = r.stdout.splitlines()
+                assert json.loads(row) == {'start_error': dict(schema=2, code='MissingCredential', message='missing credential; no request sent')}
             assert not (P('/tmp/data') / 'hanu').exists()
-    print('PASS SKIP/77 before data root', flush=True)
+    print('PASS start_error/77 before data root', flush=True)
+    usage = invoke({}, '--json-events', '--resume', 'a/b', code=2, error='invalid session id')
+    assert json.loads(usage.stdout)['start_error']['code'] == 'InvalidSession'
+    missing = invoke({'XDG_DATA_HOME': '/tmp/data'}, '--resume', 'missing', '--json-events', code=1)
+    assert json.loads(missing.stdout)['start_error']['code'] == 'FileNotFound'
 
 
 def diagnostics():
@@ -56,7 +62,8 @@ def diagnostics():
     catalog.write_text(json.dumps({'version': 1, 'models': {'test': {'efforts': ['low', 'max']}}}))
     try:
         r = invoke({}, 'agent', '--model', 'test', '-p', 'x', '--json-events', code=1, error='EffortRequired')
-        assert not r.stdout and 'low' in r.stderr and 'max' in r.stderr
+        assert json.loads(r.stdout)['start_error']['code'] == 'EffortRequired'
+        assert 'low' in r.stderr and 'max' in r.stderr
     finally:
         catalog.unlink()
     print('PASS diagnostic scopes, duplicates and effort choices on stderr', flush=True)
@@ -82,7 +89,8 @@ def frozen():
     assert image() == before
     assert [next(iter(n['kind'])) for n in log] == ['session_init', 'user_message', 'model_turn',
                                                     'tool_exec', 'context_edit', 'user_message', 'model_turn']
-    invoke(env, 'advisor', *resume, code=1, error='RoleMismatch')
+    mismatch = invoke(env, 'advisor', *resume, code=1, error='RoleMismatch')
+    assert json.loads(mismatch.stdout)['start_error']['code'] == 'RoleMismatch'
     assert image() == before
     invoke(dict(env, ARTIFICIAL_ANALYSIS_API_KEY='changed'), *resume, code=1, error='BaseEnvironmentMismatch')
     assert image() == before
@@ -94,7 +102,7 @@ def frozen():
     assert image() == damaged
     journal.write_bytes(original)
     restored = invoke(env, *resume, error='API unconfirmed')
-    report = [json.loads(line) for line in restored.stdout.splitlines()][0]
+    report = json.loads(restored.stdout.splitlines()[0])['start']
     assert report['role'] == 'agent' and report['branch'] == 'fork' and report['head'] == 6
     assert report['restored_edits'][0]['node'] == 4 and not report['auto_rerun']
     assert journal.read_bytes() == original.removesuffix(b'{"torn')
@@ -154,9 +162,9 @@ def roles(mode):
     prompt.write_text('EXTRA')
     with Lab('roles-' + mode, lambda b, i, c: ([complete('r' + str(i), answer('ok'))], False), mode=mode) as lab:
         def run(role, *args):
-            first = lab.cli(*args, '--json-events')[0]
+            first = lab.cli(*args, '--json-events')[0]['start']
             assert first['role'] == role and first['unknown_effects'] == [] and first['auto_rerun'] is False
-            return first['session']
+            return first['session_id']
 
         def wire(sid, msg):
             conn, body = lab.wires[-1]

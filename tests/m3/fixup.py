@@ -70,7 +70,7 @@ def binary():
     def reply(b,i,c):return ([complete('call',tool('binary','cat bin.out; sleep .25'))],False) if i==1 else ok(b,i,c)
     for mode in ('ws','sse'):
         with Lab('binary-'+mode,reply,mode=mode) as lab:
-            log=lab.cli('-p','binary','--json-events');sd=locate(log[0]['session']);previews=[e['tool_preview']['text'] for e in log if e.get('tool_preview',{}).get('total')==len(raw)]
+            log=lab.cli('-p','binary','--json-events');sd=locate(log[0]['start']['session_id']);previews=[e['tool_preview']['text'] for e in log if e.get('tool_preview',{}).get('total')==len(raw)]
             assert previews and all(isinstance(s,str) and '\ufffd' in s and len(s.encode())<=4096 for s in previews)
             text=outputs(lab.wires[1][1])[0]['output'];expected=raw[:4096].decode(errors='replace')+'\n[... 47616 bytes omitted ...]\n'+raw[-12288:].decode(errors='replace');assert isinstance(text,str) and text.startswith(expected+'\n[meter ')
             archived=list((sd/'artifacts').glob('*.log'));assert len(archived)==1 and hashlib.sha256(archived[0].read_bytes()).digest()==hashlib.sha256(raw).digest()
@@ -110,7 +110,7 @@ def controls():
         if users(b)[-1]=='CRASH':return [complete('live',tool('unjoined','echo $$ > crash-pgid; exec sleep 60'))],False
         return ok(b,i,c)
     with Lab('controls',reply) as lab:
-        sid=lab.cli('-p','BASE','--json-events')[0]['session'];sd=locate(sid);before=json.loads((sd/'meta.json').read_text());hist=lab.cli('session', 'log',sid)
+        sid=lab.cli('-p','BASE','--json-events')[0]['start']['session_id'];sd=locate(sid);before=json.loads((sd/'meta.json').read_text());hist=lab.cli('session', 'log',sid)
         def cli(*args):return subprocess.run([exe,*args],cwd=project,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=8)
         for json_mode in (False,True):
             res=cli('--resume',sid,'-p','/rewind 999',*(['--json-events'] if json_mode else []));assert res.returncode!=0 and 'NotCommittedBoundary' in res.stderr
@@ -150,7 +150,7 @@ def projection():
     script='import os,pathlib; pathlib.Path(os.environ["HANU_CONTEXT_FILE"]).write_bytes(b\'{"kind":"note","text":"\'+b"X"*(8*1024*1024-80)+b\'"}\\n\'); print("joined")'
     def reply(b,i,c):return ([complete('call',tool('edit','python3 -c '+shlex.quote(script)))],False) if i==1 else ok(b,i,c)
     with Lab('projection',reply) as lab:
-        log=lab.cli('-p','FIT','--json-events',timeout=45);sd=locate(log[0]['session']);meta=json.loads((sd/'meta.json').read_text());rejected=(sd/'working/context.jsonl.rejected').read_bytes()
+        log=lab.cli('-p','FIT','--json-events',timeout=45);sd=locate(log[0]['start']['session_id']);meta=json.loads((sd/'meta.json').read_text());rejected=(sd/'working/context.jsonl.rejected').read_bytes()
         assert len(json.loads(rejected)['text'])==8*1024*1024-80 and meta['intents']==[] and meta['context_edits']==0 and len(lab.wires)==2
         assert any(e.get('diagnostic')=='ContextTooLarge' for e in log) and 'context edit rejected: ContextTooLarge' in outputs(lab.wires[1][1])[0]['output'];assert len(lab.cli('session', 'log',sd.name))==5
         print(f'real Bash joined once; {len(rejected)}-byte valid edit rejected; baseline + closed result committed, next wire carried diagnostic')

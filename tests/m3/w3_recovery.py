@@ -31,14 +31,21 @@ def frame(t, marker='Hanu'):
     return ' '.join('\n'.join(lines).split())
 
 
-def plain(lab, *args, code=0, error=None):
+def plain(lab, *args, code=0, error=None, answer=None):
     p = subprocess.run([exe, *args], cwd=project, stdin=subprocess.DEVNULL,
                        text=True, capture_output=True, timeout=10)
     lab.record({'argv': args, 'rc': p.returncode, 'stdout': p.stdout, 'stderr': p.stderr})
     assert p.returncode == code and '\x1b' not in p.stdout, (args, p.stderr, p.stdout)
     if error:
         assert error in p.stderr, p.stderr
-    return p.stdout
+    if answer is not None:
+        assert p.stdout == answer + '\n', p.stdout
+    return p.stderr
+
+
+def plain_session(stderr):
+    line, = [line for line in stderr.splitlines() if line.startswith('[session ')]
+    return line.split(']')[0].split()[1]
 
 
 def event(events, key):
@@ -53,10 +60,10 @@ def crash(lab):
     p = subprocess.Popen([exe, '-p', 'CRASH', '--json-events'], cwd=project, stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        sd = locate(json.loads(p.stdout.readline())['session'])
+        sd = locate(json.loads(p.stdout.readline())['start']['session_id'])
         pid = int(wait(lambda: pid_file.exists() and pid_file.read_text(), 'Bash is running'))
         assert pid > 1 and os.getpgid(pid) == pid
-        p.stdin.write('/ack-effects\n')
+        p.stdin.write('{"control":"/ack-effects"}\n')
         p.stdin.flush()
         for line in p.stdout:
             if 'diagnostic' in json.loads(line):
@@ -80,16 +87,21 @@ def crash(lab):
     for sid in ('plain-ack', 'json-ack'):
         shutil.copytree(sd, sd.with_name(sid), symlinks=True)
     rows = lab.cli(*args, '--json-events')
-    assert rows[0]['unknown_effects'] == [dict(call_id='uncertain', command=cmd, cwd=str(project))], rows[0]
-    assert rows[0]['auto_rerun'] is False and rows[-1] == {'status': {'idle': {}}}
+    assert rows[0]['start']['unknown_effects'] == [dict(call_id='uncertain', command=cmd, cwd=str(project))], rows[0]
+    assert rows[0]['start']['auto_rerun'] is False and rows[-1] == {'status': {'idle': {}}}
     facts = ['EffectsUnknown', 'call_id="uncertain"', f'command="{cmd}"', f'cwd="{project}"',
              'not automatically rerun', '/ack-effects']
     text = plain(lab, *args)
-    assert text.startswith(f'[session {sd.name}] branch=main head=#0\n') and all(x in text for x in facts), text
+    assert f'[session {sd.name}] branch=main head=#0\n' in text and all(x in text for x in facts), text
     for msg in ['DENIED', '/branch denied']:
-        plain(lab, *args, '-p', msg, code=1, error='EffectsUnknown')
-        denied = lab.cli(*args, '-p', msg, '--json-events', code=1)
+        plain(lab, *args, '-p', msg, code=4, error='EffectsUnknown')
+        denied = lab.cli(*args, '-p', msg, '--json-events', code=4)
         assert denied[0] == rows[0] and [x['status'] for x in denied if 'status' in x] == [{'idle': {}}]
+        if msg == 'DENIED':
+            result = event(denied, 'result')
+            assert result['effects_unknown'] is True and result['stop_reason'] == 'error'
+        else:
+            assert not any('result' in x for x in denied)
     with Terminal('crash', args) as t:
         warning = '▲ effects unknown (1) · /ack-effects'
         initial = t.raw[:t.raw.index(t.osc('idle'))]
@@ -112,13 +124,13 @@ def crash(lab):
         assert (sd / 'session.jsonl').read_bytes() == journal and len(lab.wires) == before + 1
         t.submit('CONTINUE')
         assert 'continued' in frame(t)
-    assert lab.cli(*args, '--json-events')[0]['unknown_effects'] == []
+    assert lab.cli(*args, '--json-events')[0]['start']['unknown_effects'] == []
     ack = plain(lab, '--resume', 'plain-ack', '-p', '/ack-effects')
     assert '[effects acknowledged: 1] branch=main head=#0' in ack and WORKSPACE in ack, ack
     ack = lab.cli('--resume', 'json-ack', '-p', '/ack-effects', '--json-events')
     assert event(ack, 'effects_resolved') == dict(branch='main', head='root', cleared=1)
     assert len(lab.wires) == before + 2
-    assert 'continued' in plain(lab, '--resume', 'plain-ack', '-p', 'CONTINUE')
+    plain(lab, '--resume', 'plain-ack', '-p', 'CONTINUE', answer='continued')
     assert event(lab.cli('--resume', 'json-ack', '-p', 'CONTINUE', '--json-events'), 'answer') == 'continued'
     assert counter.read_text() == 'x' and len(lab.wires) == before + 4
     print('SIGKILL: live ack denied; 3 resume warnings, prompt/branch locked; all 3 ack cleared, continued, ran once')
@@ -146,13 +158,15 @@ def cancel(lab):
         assert p.returncode == 130 and marker.read_text() == '12', (out, err)
         if json_mode:
             events = [json.loads(line) for line in out.splitlines()]
-            result = events.pop()['result']
-            assert result['status'] == 'cancelled' and result['session_id'] == events[0]['session'], result
-            assert events[-3]['reconciled']['workspace_reverted'] is False and events[-1] == {'status': {'idle': {}}}, events[-3:]
-            calls = events[-2]['interrupted']['calls']
+            result = event(events, 'result')
+            assert result['stop_reason'] == 'cancelled' and result['session_id'] == events[0]['start']['session_id'], result
+            assert event(events, 'reconciled')['workspace_reverted'] is False
+            assert events[-2:] == [{'result': result}, {'status': {'idle': {}}}], events[-3:]
+            calls = event(events, 'interrupted')['calls']
             assert [(c['call_id'], c['state']) for c in calls] == [('first', 'ok'), ('live', 'cancelled'), ('last', 'not_started')]
         else:
-            text = out
+            assert not out
+            text = err
     marker.unlink()
     with Terminal('batch') as t:
         at = t.submit('BATCH', 'working')
@@ -185,7 +199,7 @@ def drop(lab):
         assert '#1 NOT STARTED $touch never' in frame(t, 'Bash calls')
         os.write(t.fd, b'q')
     tui_session, = set(root.glob('*/*')) - prior
-    for sd in [locate(rows[0]['session']), locate(plain_text.split(']')[0].split()[1]), tui_session]:
+    for sd in [locate(rows[0]['start']['session_id']), locate(plain_session(plain_text)), tui_session]:
         history = lab.cli('session', 'log', sd.name)
         turn = history[-1]['kind']['model_turn']
         assert turn['status'] == 'incomplete' and turn['tool_calls'] == partial['calls'] and len(history) == 3
@@ -208,12 +222,12 @@ def failure(lab):
     assert result['failed'] and result['code'] == 7 and not result['log_incomplete']
     assert rows.pop()['result']['status'] == 'done'
     assert rows[-1]['status']['done']['msg'] == SUMMARY and marker.read_text() == 'x'
-    rewind = lab.cli('--resume', rows[0]['session'], '-p', '/rewind root', '--json-events')
+    rewind = lab.cli('--resume', rows[0]['start']['session_id'], '-p', '/rewind root', '--json-events')
     assert event(rewind, 'reconciled') == dict(action='rewind', branch='main', head='root', workspace_reverted=False)
     assert not any('interrupted' in row for row in rewind) and marker.read_text() == 'x'
     text = plain(lab, '-p', 'FAIL')
     assert '"bad" · failed exit=7' in text and 'printf x >> kept; exit 7' in text and SUMMARY in text, text
-    sid = text.split(']')[0].split()[1]
+    sid = plain_session(text)
     assert WORKSPACE in plain(lab, '--resume', sid, '-p', '/rewind root') and marker.read_text() == 'xx'
     with Terminal('failed') as t:
         at = t.submit('FAIL')
