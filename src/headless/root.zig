@@ -25,7 +25,7 @@ pub const Launch = struct {
 pub fn startCode(err: anyerror) u8 {
     return switch (err) {
         error.MissingCredential => 77,
-        error.InvalidCommand, error.TuiOnly => 2,
+        error.InvalidCommand, error.TuiOnly, error.CostUnenforceable, error.InvalidRunLimit => 2,
         else => 1,
     };
 }
@@ -48,12 +48,41 @@ const Outcome = struct {
     reason: m.StopReason,
     failure: ?anyerror = null,
 
+    fn limited(result: anyerror!void, terminal: ?Status, hard: ?m.LimitKind, soft: ?m.LimitKind, deadline: bool) Outcome {
+        var out = of(result, terminal);
+        if (out.failure) |err| if (err != error.LimitReached) return out;
+        if (deadline or hard == .time) return .{ .code = 124, .status = "cancelled", .reason = .timeout };
+        if (out.reason == .cancelled) return out;
+        const kind = hard orelse soft orelse return out;
+        if (hard != null) out = .{ .code = 3, .status = "blocked", .reason = .done };
+        out.reason = switch (kind) {
+            .time => .timeout,
+            .cost => .cost_limit,
+            .turns => .turn_limit,
+        };
+        return out;
+    }
+
     fn of(result: anyerror!void, terminal: ?Status) Outcome {
         if (result) |_| return .{ .code = 0, .status = if (terminal) |tag| @tagName(tag) else "done", .reason = .done } else |err| return switch (err) {
             error.Canceled => .{ .code = 130, .status = "cancelled", .reason = .cancelled },
             error.EffectsUnknown => .{ .code = 4, .status = "error", .reason = .@"error", .failure = err },
             else => .{ .code = 1, .status = if (terminal == .blocked) "blocked" else "error", .reason = .@"error", .failure = err },
         };
+    }
+};
+
+const Limits = struct {
+    max_turns: ?u32,
+    max_cost_microusd: ?u64,
+    timeout_ms: ?u64,
+    hard: bool,
+    cost_enforced: bool,
+
+    fn of(r: *const rt) ?Limits {
+        const l = r.opts.limits;
+        if (l.max_turns == null and l.max_cost_microusd == null and l.timeout_ms == null and !l.hard) return null;
+        return .{ .max_turns = l.max_turns, .max_cost_microusd = l.max_cost_microusd, .timeout_ms = l.timeout_ms, .hard = l.hard, .cost_enforced = l.max_cost_microusd != null and r.opts.price != null and r.totalCost() != null };
     }
 };
 
@@ -156,6 +185,7 @@ const View = struct {
             else
                 try m.feedback.editSummary(a, edit),
             .budget => |b| try a.print("[budget] {s} · input share {s}", .{ try m.feedback.budgetSummary(a, b), try m.feedback.inputShare(a, b) }),
+            .limit => |l| if (l.kind == .cost and !l.known) "[limit] cost unknown" else try a.print("[limit] {t} reached", .{l.kind}),
             .diagnostic => |msg| return std.log.warn("{s}", .{try proto.printable(a, msg)}),
             else => return,
         };
@@ -198,6 +228,10 @@ const View = struct {
     fn writeResult(v: *View, outcome: Outcome, duration_ms: u64, turn: u64, r: *const rt) !void {
         v.stream_lock.lockUncancelable(v.io);
         defer v.stream_lock.unlock(v.io);
+        var kinds: [3]m.LimitKind = undefined;
+        var it = r.crossed.iterator();
+        var n: usize = 0;
+        while (it.next()) |kind| : (n += 1) kinds[n] = kind;
         try v.out.print("{f}\n", .{std.json.fmt(.{ .result = .{
             .schema = schema,
             .turn = turn,
@@ -205,7 +239,10 @@ const View = struct {
             .stop_reason = outcome.reason,
             .effects_unknown = if (outcome.failure) |err| err == error.EffectsUnknown else false,
             .@"error" = if (outcome.failure) |err| @errorName(err) else null,
-            .limits_crossed = [0][]const u8{},
+            .limits_crossed = kinds[0..n],
+            .cost_own = r.spend.cost_microusd,
+            .cost_children = if (r.spend.cost_microusd != null) @as(?u64, 0) else null,
+            .cost_total = r.totalCost(),
             .input_tokens = v.turn_usage.input,
             .output_tokens = v.turn_usage.output,
             .cached_tokens = v.turn_usage.cached,
@@ -213,7 +250,7 @@ const View = struct {
             .duration_ms = duration_ms,
             .session_id = r.opts.session_id,
             .head = @backingInt(r.session.meta.head),
-            .limits = null,
+            .limits = Limits.of(r),
             .handoff = null,
             .handoff_error = null,
         } }, .{})});
@@ -259,6 +296,22 @@ const Controller = struct {
     eof: bool = false,
     interrupted: bool = false,
     turn_id: u64 = 0,
+    expired: bool = false,
+    deadline_hit: ?u64 = null,
+
+    fn deadline(c: *Controller, ms: u64) void {
+        const io = c.r.io;
+        const left = ms -| c.r.elapsedMs();
+        io.sleep(.fromNanoseconds(@as(i96, left) * std.time.ns_per_ms), .awake) catch return;
+        c.turn_lock.lock(io) catch return;
+        defer c.turn_lock.unlock(io);
+        c.expired = true;
+        if (c.active and c.r.opts.limits.hard and !c.cancel_posted) {
+            c.deadline_hit = c.turn_id + 1;
+            c.requestCancel() catch unreachable; // Cancel always has a reserved mailbox slot.
+        }
+        c.changed.broadcast(io);
+    }
 
     fn deinit(c: *Controller) void {
         while (c.len != 0) c.pop().free(c.r.gpa);
@@ -338,7 +391,9 @@ const Controller = struct {
         const r = c.r;
         const v = c.v;
         const start = Io.Clock.awake.now(r.io);
-        c.turn_id += 1;
+        const prior = r.noticed;
+        r.crossed = .empty;
+        r.limit_hit = null;
         v.turn_usage = .{};
         v.terminal_status = null;
         var prompt = initial;
@@ -353,9 +408,19 @@ const Controller = struct {
                 // A late cancel can sit behind steering in the mailbox. Remove
                 // that turn's input so drain cannot stop before the cancel.
                 if (c.cancel_posted) r.clearInputs();
-                const outcome = Outcome.of(if (succeeded and c.cancel_posted) error.Canceled else ran, v.terminal_status);
+                try r.observeLimits(false);
+                c.turn_id += 1;
+                const outcome = Outcome.limited(if (c.cancel_posted and (succeeded or r.limit_hit != null)) error.Canceled else ran, v.terminal_status, r.limit_hit, rt.strongest(r.noticed.differenceWith(prior)), c.deadline_hit == c.turn_id);
                 const elapsed = start.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds();
-                try v.writeResult(outcome, @intCast(elapsed), c.turn_id, r);
+                if (v.json) {
+                    try v.writeResult(outcome, @intCast(elapsed), c.turn_id, r);
+                } else {
+                    try v.finishAnswer(if (outcome.code == 0) v.out else v.err);
+                    if (outcome.failure) |err| {
+                        try v.err.print("error: {t}\n", .{err});
+                        try v.err.flush();
+                    }
+                }
                 c.active = false;
                 c.cancel_posted = false;
                 return outcome.code;
@@ -369,12 +434,21 @@ const Controller = struct {
         const r = c.r;
         try c.turn_lock.lock(r.io);
         defer c.turn_lock.unlock(r.io);
-        if (c.interrupted) return null;
+        if (c.interrupted or (c.expired and r.opts.limits.hard)) {
+            if (c.expired) try r.observeLimits(true);
+            return null;
+        }
         if (!c.starting and try r.takeSteering()) {
             c.active = true;
             return .steering;
         }
-        while (c.len == 0 and !c.eof and !c.interrupted) try c.changed.wait(r.io, &c.turn_lock);
+        while (c.len == 0 and !c.eof and !c.interrupted) {
+            if (c.expired) {
+                try r.observeLimits(true);
+                if (r.opts.limits.hard) return null;
+            }
+            try c.changed.wait(r.io, &c.turn_lock);
+        }
         if (c.interrupted or c.len == 0) return null;
         const p = c.pop();
         errdefer p.free(r.gpa);
@@ -676,6 +750,8 @@ fn drive(c: *Controller, launch: Launch, control: ?rt.Command, mask: *const posi
     const old = try Interrupt.changeMask(posix.SIG.UNBLOCK, mask);
     defer restoreMask(&old);
     const r = c.r;
+    var timer = if (r.opts.limits.timeout_ms) |ms| try r.io.concurrent(Controller.deadline, .{ c, ms }) else null;
+    defer if (timer) |*f| f.cancel(r.io);
     var initial_code: u8 = 0;
     if (control) |cmd| {
         try r.post(cmd);
@@ -697,26 +773,16 @@ fn drive(c: *Controller, launch: Launch, control: ?rt.Command, mask: *const posi
             reader.cancel(r.io) catch |err| if (err != error.Canceled) return err;
             break :blk code;
         };
+        c.turn_lock.lockUncancelable(r.io);
+        defer c.turn_lock.unlock(r.io);
+        if (c.expired and r.opts.limits.hard) return 124;
         return if (c.turn_id == 0) initial_code else code;
     }
     if (control != null) return initial_code;
     const prompt = launch.prompt orelse return 0;
-    const ran = r.run(.human, prompt);
-    const outcome = blk: {
-        c.turn_lock.lockUncancelable(r.io);
-        defer c.turn_lock.unlock(r.io);
-        const result: anyerror!void = if (ran) |_| if (c.cancel_posted) error.Canceled else {} else |err| err;
-        const outcome = Outcome.of(result, c.v.terminal_status);
-        try c.v.finishAnswer(if (outcome.reason == .done) launch.out else launch.err);
-        c.active = false;
-        break :blk outcome;
-    };
-    if (outcome.failure) |err| {
-        try launch.err.print("error: {t}\n", .{err});
-        try launch.err.flush();
-    }
-    r.drainCommands() catch |err| if (outcome.code == 0) return err;
-    return outcome.code;
+    const code = try c.turn(prompt);
+    r.drainCommands() catch |err| if (code == 0) return err;
+    return code;
 }
 
 pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, cwd: []const u8, opts: rt.Options, launch: Launch) !u8 {
@@ -733,6 +799,11 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
 }
 
 fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, cwd: []const u8, opts: rt.Options, launch: Launch, started: *bool) !u8 {
+    if (opts.limits.max_cost_microusd != null and opts.price == null) {
+        if (opts.limits.hard) return error.CostUnenforceable;
+        try launch.err.writeAll("warning: model price unknown; cost limit cannot be enforced\n");
+        try launch.err.flush();
+    }
     const control = if (launch.prompt) |prompt| try rt.control(prompt) else null;
     var mask = posix.sigemptyset();
     posix.sigaddset(&mask, .INT);
@@ -816,7 +887,7 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
                 .unknown_bg = meta.pending_bg,
                 .recent_bg = recent,
                 .auto_rerun = false,
-                .limits = null,
+                .limits = Limits.of(&engine),
                 .handoff_dir = null,
             } }, .{})});
             try launch.out.flush();
@@ -1445,6 +1516,7 @@ const ControllerFixture = struct {
         errdefer listener.deinit(t.io);
         const env = try a.create(std.process.Environ.Map);
         env.* = .init(a);
+        try env.put("PATH", t.environ.getPosix("PATH").?);
         const r = try rt.init(t.allocator, t.io, dir, env, "/", .{
             .model = "fixture",
             .session_id = "turn-session",
@@ -1470,6 +1542,8 @@ const TestPeer = struct {
     fn reply(listener: *Io.net.Server, replies: []const Reply) !void {
         const t = std.testing;
         for (replies) |response| {
+            var fds = [_]posix.pollfd{.{ .fd = listener.socket.handle, .events = posix.POLL.IN }};
+            if (try posix.poll(&fds, 5000) == 0) return error.Timeout;
             const stream = try listener.accept(t.io);
             defer stream.close(t.io);
             var in: [8192]u8 = undefined;
@@ -1487,6 +1561,193 @@ const TestPeer = struct {
         }
     }
 };
+
+test "hard unknown price refuses startup before opening a session" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var opts = test_effects_opts;
+    opts.limits = .{ .hard = true, .max_cost_microusd = 1 };
+    try t.expectEqual(2, try testRun(tmp.dir, &env, "/", opts, false, null, &out.writer));
+    try t.expect(std.mem.find(u8, out.written(), "\"code\":\"CostUnenforceable\"") != null);
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "meta.json", .{}));
+}
+
+test "a published notice cannot override error or cancellation" {
+    for ([_]anyerror{ error.ProviderFailed, error.Canceled }) |err| {
+        const result = Outcome.limited(err, null, null, .cost, false);
+        try std.testing.expectEqual(if (err == error.Canceled) m.StopReason.cancelled else m.StopReason.@"error", result.reason);
+    }
+}
+
+test "process deadline wakes idle JSON without creating a turn" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    const env = std.process.Environ.Map.init(t.allocator);
+    const pipe = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer Io.Threaded.closeFd(pipe[0]);
+    var opts = test_effects_opts;
+    opts.limits = .{ .hard = true, .timeout_ms = 50 };
+    const launch: Launch = .{ .version = "test", .json = true, .in = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } }, .out = &out.writer, .err = &out.writer };
+    const Race = union(enum) { done: anyerror!u8, timeout: Io.Cancelable!void };
+    var storage: [2]Race = undefined;
+    var race = Io.Select(Race).init(t.io, &storage);
+    defer while (race.cancel()) |_| {};
+    defer Io.Threaded.closeFd(pipe[1]);
+    try race.concurrent(.done, run, .{ t.allocator, t.io, tmp.dir, &env, "/", opts, launch });
+    try race.concurrent(.timeout, Io.sleep, .{ t.io, .fromSeconds(5), .awake });
+    const result = try race.await();
+    if (result == .timeout) return error.Timeout;
+    try t.expectEqual(124, try result.done);
+    try t.expect(std.mem.find(u8, out.written(), "\"kind\":\"time\",\"hard\":true,\"idle\":true") != null);
+    try t.expect(std.mem.find(u8, out.written(), "\"result\":") == null);
+}
+
+test "failed commit still charges and leaves the notice for the next tool batch" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var out: Io.Writer.Allocating = .init(a);
+    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var rig = try ControllerFixture.init(a, tmp.dir, &view);
+    defer rig.deinit();
+    const r = &rig.r;
+    r.opts.limits = .{ .max_turns = 1 };
+    r.opts.price = .{ .input = m.Price.scale, .output = m.Price.scale };
+    r.link.opts.idle_timeout_ms = 2000;
+    const call = TestPeer.complete(
+        \\{"type":"function_call","name":"bash","call_id":"a","arguments":"{\"command\":\"true\"}"}
+    );
+    const replies = [_]TestPeer.Reply{ call, call, TestPeer.complete("") };
+    var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
+    defer peer.cancel(t.io) catch {};
+    const huge = try a.alloc(u8, m.context.max_bytes);
+    @memset(huge, 'a');
+    try t.expectError(error.ContextTooLarge, r.run(.human, huge));
+    try t.expect(r.noticed.count() == 0 and r.spend.cost_microusd == 5);
+    try r.run(.human, "again");
+    try peer.await(t.io);
+    try t.expect(r.noticed.contains(.turns) and r.spend.cost_microusd == 15);
+    try t.expectEqual(1, std.mem.count(u8, (try r.session.snapshot(a)).bytes, "[host: turn limit 1 reached."));
+}
+
+test "wait failure after a sent preview cannot refund the attempt" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var out: Io.Writer.Allocating = .init(a);
+    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var rig = try ControllerFixture.init(a, tmp.dir, &view);
+    defer rig.deinit();
+    rig.r.observer.receive = struct {
+        fn fail(_: *anyopaque, report: rt.Report) !void {
+            if (report == .text) return error.PreviewFailed;
+        }
+    }.fail;
+    rig.r.link.opts.idle_timeout_ms = 1000;
+    const replies = [_]TestPeer.Reply{.{ .body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n" }};
+    var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
+    defer peer.cancel(t.io) catch {};
+    try t.expectError(error.PreviewFailed, rig.r.run(.human, "go"));
+    try peer.await(t.io);
+    try t.expect(rig.r.spend.cost_microusd == null and view.turn_usage.cost_microusd == null);
+}
+
+test "hard deadline cancels a live sleep process group and exits 124" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var out: Io.Writer.Allocating = .init(a);
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const replies = [_]TestPeer.Reply{TestPeer.complete(
+        \\{"type":"function_call","name":"bash","call_id":"sleep","arguments":"{\"command\":\"echo $$ > group; exec sleep 60\",\"timeout_s\":5}"}
+    )};
+    var peer = try t.io.concurrent(TestPeer.reply, .{ &listener, &replies });
+    defer peer.cancel(t.io) catch {};
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    const code = try testRun(tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), .{
+        .model = "fixture",
+        .session_id = "timeout",
+        .limits = .{ .timeout_ms = 1000, .hard = true },
+        .link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse, .idle_timeout_ms = 2000, .policy = .{ .max_attempts = 1 } },
+    }, false, "go", &out.writer);
+    try peer.await(t.io);
+    try t.expectEqual(124, code);
+    try t.expect(std.mem.find(u8, out.written(), "\"status\":\"cancelled\",\"stop_reason\":\"timeout\"") != null);
+    const group = try tmp.dir.readFileAlloc(t.io, "group", a, .limited(32));
+    const pid = try std.fmt.parseInt(posix.pid_t, std.mem.trim(u8, group, "\n"), 10);
+    try t.expectError(error.ProcessNotFound, posix.kill(-pid, @fromBackingInt(0)));
+}
+
+test "retry charges, hard send boundaries, soft publication and final crossings" {
+    const t = std.testing;
+    const failed: TestPeer.Reply = .{ .body = "data: {\"type\":\"response.failed\",\"status\":500,\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" };
+    const dropped: TestPeer.Reply = .{ .body = "" };
+    const call = TestPeer.complete(
+        \\{"type":"function_call","name":"bash","call_id":"a","arguments":"{\"command\":\"true\"}"},{"type":"function_call","name":"bash","call_id":"b","arguments":"{\"command\":\"true\"}"}
+    );
+    const end = TestPeer.complete("");
+    const Case = struct { replies: []const TestPeer.Reply, limits: m.Limits, code: u8, cost: ?u64, reason: []const u8, unknown_price: bool = false };
+    for ([_]Case{
+        .{ .replies = &.{ failed, call }, .limits = .{ .hard = true, .max_turns = 1 }, .code = 3, .cost = 7, .reason = "turn_limit" },
+        .{ .replies = &.{failed}, .limits = .{ .hard = true, .max_cost_microusd = 2 }, .code = 3, .cost = 2, .reason = "cost_limit" },
+        .{ .replies = &.{dropped}, .limits = .{ .hard = true, .max_cost_microusd = 10 }, .code = 3, .cost = null, .reason = "cost_limit" },
+        .{ .replies = &.{ dropped, end }, .limits = .{ .max_cost_microusd = 10 }, .code = 0, .cost = null, .reason = "done" },
+        .{ .replies = &.{ call, end }, .limits = .{ .max_cost_microusd = 1 }, .code = 0, .cost = null, .reason = "done", .unknown_price = true },
+        .{ .replies = &.{end}, .limits = .{ .hard = true, .max_cost_microusd = 1 }, .code = 0, .cost = 5, .reason = "done" },
+        .{ .replies = &.{ call, end }, .limits = .{ .max_cost_microusd = 5, .max_turns = 1 }, .code = 0, .cost = 10, .reason = "cost_limit" },
+    }) |case| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var out: Io.Writer.Allocating = .init(a);
+        var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+        var rig = try ControllerFixture.init(a, tmp.dir, &view);
+        defer rig.deinit();
+        const r = &rig.r;
+        r.opts.limits = case.limits;
+        if (!case.unknown_price) r.opts.price = .{ .input = m.Price.scale, .output = m.Price.scale };
+        r.link.opts.policy = .{ .max_attempts = 2, .initial_delay_ms = 0 };
+        r.link.opts.idle_timeout_ms = 1000;
+        var ctl: Controller = .{ .r = r, .v = &view, .active = true, .eof = true };
+        var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, case.replies });
+        defer peer.cancel(t.io) catch {};
+        try t.expectEqual(case.code, try ctl.driveJson("go"));
+        try peer.await(t.io);
+        try t.expectEqual(case.replies.len, std.mem.count(u8, out.written(), "\"connecting\":"));
+        try t.expectEqual(case.cost, r.spend.cost_microusd);
+        try t.expectEqualDeep(r.spend, view.turn_usage);
+        try t.expect(std.mem.find(u8, out.written(), try a.print("\"stop_reason\":\"{s}\"", .{case.reason})) != null);
+        if (case.code == 3) try t.expect(r.session.meta.status == .blocked and std.mem.find(u8, out.written(), "\"kind\":\"limit\"") != null);
+        if (case.cost == null) try t.expectEqual(1, std.mem.count(u8, out.written(), "\"known\":false"));
+        if (case.cost == 5) try t.expect(std.mem.find(u8, out.written(), "\"limits_crossed\":[\"cost\"]") != null);
+        if (case.cost == 10) {
+            const bytes = (try r.session.snapshot(a)).bytes;
+            try t.expectEqual(1, std.mem.count(u8, bytes, "[host: turn limit 1, cost limit $0.000005 reached."));
+            try t.expect(std.mem.find(u8, bytes, "[host:").? > std.mem.findLast(u8, bytes, "\"call_id\":\"b\"").?);
+        }
+    }
+}
 
 test "headless result ends a successful turn" {
     try expectResult(&.{TestPeer.complete("")}, null, "done", 3, 2);
