@@ -9,6 +9,8 @@ const instruction =
     \\
     \\$HANU_CONTEXT_FILE is closed history, excluding this batch. JSONL: one object per line, keyed by kind. user/note require text; assistant takes text and/or tool_calls:[{call_id,name:"bash",args:{command,...}}]. Follow calls immediately with one tool_output {call_id,output} each in order; use unique call IDs. A note closes an open user, never a call. Preserve only authorized assistant opaque_ref or opaque_refs (not both). Replace atomically; edits force full replay, invalid drafts roll back.
     \\
+    \\Keep your plan in $HANU_TODO_FILE, one item per line: "- [x] done", "- [>] current", "- [ ] pending".
+    \\
     \\[meter] last_in=measured input/configured capacity, soft=optional user budget (last_in as uncapped % of budget), last_cached=same input's cached tokens (0* recorded zero, possibly unreported), file=closed base bytes/limit before this batch, total=cumulative in/cached/out, cost=USD, turn=completed count, elapsed=run time to model completion, result=this call. ? unknown; pre-edit stale. Use available skills when they fit; inspect their instructions before acting.
 ;
 
