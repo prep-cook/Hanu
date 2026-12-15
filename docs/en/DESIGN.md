@@ -27,7 +27,7 @@ Hanu keeps the soul of FreeHand while strengthening three dimensions:
 1. **Proven hot-path performance exemption (sole exception) > Isomorphic unification (highest default) > Functional core / imperative shell**.
 2. **Zero wire bleed & zero reverse dependencies**: OpenAI Responses wire fields (`previous_response_id`, `prompt_cache_key`, `encrypted_content`), HTTP/WS details, `libvaxis` types, and terminal escape sequences must never leak into the L0/L2 core; enforced at compile time by the `build.zig` module DAG.
 3. **Zero fake abstractions & zero pseudo-dual-mode**: No 1-impl forwarding wrappers (e.g., a custom `Canvas` wrapping `libvaxis`), no speculative mode switches (e.g., dual `inline|alt` layout engines), no exposing internal queue/buffer sizes as config options, no `*_with` test hooks in production code, and zero global mutable state.
-4. **Side channels never veto the main path**: WS keepalive is owned by the link task; real-time Bash previews may be dropped rather than stalling pipe draining for a slow renderer.
+4. **Side channels never veto the main path**: The link task owns WS keepalive. Hanu can drop Bash previews and headless heartbeats rather than wait for a slow reader.
 5. **V0 Non-Goals**: No command approval modals, no sandbox cage, no 20 specialized tools, no black-box automatic compaction, and no embedded scripting VM.
 
 ---
@@ -185,6 +185,8 @@ The project key is the SHA-256 (64 lowercase hex chars) of the **canonical absol
 ├── working/context.jsonl.rejected # Most recently preserved rejected draft
 ├── working/todo.md                # The model's plan ($HANU_TODO_FILE), read by the TUI only
 ├── working/task-<epoch>-<call>-<nonce>/{state,staging}.json   # Ephemeral handoff, ignored on recovery
+├── handoff/<nonce>-t<turn>.{json,md}  # Host export per stopped turn
+├── handoff/<nonce>-note.md            # Optional model note per run
 ├── artifacts/bg/<epoch>-<sha256(id)>.log
 ├── blobs/<sha256>                 # Shared by edit baselines and opaque reasoning
 └── artifacts/<epoch>-<sha256(call_id)>.log
@@ -201,6 +203,8 @@ A registration batch atomically publishes up to four `pending_bg` records (slot,
 `hanu session log <sid>` locates the session by project path alone without loading model/retry config or credentials. It reads `meta.json`, sequentially scans and verifies the log through the published `head`, and emits the root-to-head chain as JSONL; it is **not O(1)** and never repairs log tails, modifies drafts, or acquires a write lock.
 
 `hanu session list`, `show` and `export` read the same files without a lock, config or credentials, and check every journal line against its own record hash. A line that fails is reported as incomplete with its line number, never skipped, and later lines are still read. `list` orders sessions by their newest published node `ts_ms`; `meta.json` has no timestamp, so a session without a turn falls back to the journal's modification time. `export` reports status, launch path, head, the commands on the published lineage with exit codes, usage and the last answer, without a model call: JSON is deterministic and `-f md` renders the same fields. `complete` is true exactly when recovery would accept the session: a torn tail, which recovery drops, is still listed in `incomplete` but leaves `complete` true. An unreadable `meta.json` appears as `meta_error`. `hanu session rm` and `prune --older DURATION` hold the journal's exclusive lock, the one a running Hanu holds, from the check to the deletion, so a running session is never deleted, and a directory without a journal (a session still starting) is never deleted either. `prune` considers only directories named by a valid session ID and re-reads their activity under the lock. `-n NAME` writes up to 64 bytes of printable text, with no space at either end, to the optional `name` file; `/rename` applies the same rule; `--session-id ID` picks a new session's ID under the `--resume` ID rule. Neither changes `session.jsonl` or `meta.json`.
+
+Headless handoffs use the same verified lineage and JSON/Markdown export rules. Each file is published atomically with mode `0600`. The report adds the resume command, starting head, stop reason, crossed limits, process spend, elapsed time and optional note. Git status at launch marks preexisting paths. The final snapshot includes dirty paths and, if HEAD moved, paths in the diff between commits. A failed probe or a non-Git directory gives `changed_files:null` with `changed_files_error`. Neither probe nor export failure changes the turn outcome or exit code.
 
 ### 3.2 `hanu_provider`: OpenAI Responses, Local `cook-router`, Natural WS Segmentation & Unified Auto-Retry
 
@@ -251,6 +255,8 @@ Every publication of background results immediately resets the transport link be
 - **Headless JSON input**: The first idle user reserves a turn. Active steering uses the runtime's 16 slots; overflow and lines following a cancel wait in a 16-entry FIFO for later turns. The reader parses one line ahead when the FIFO is full: it handles a cancel immediately or holds a non-cancel line until space is available. A duplicate cancel is ignored until the turn ends. A cancel with no active or reserved turn reports `NoActiveTurn`.
 - **Run limits**: `-p` and `--json-events` accept `--max-turns` (1–10000 completed responses), `--max-cost` (positive USD, up to six decimal places), `--timeout` (positive integer followed by `s`, `m`, `h`, `d` or `w`, including idle time) and `--hard-limits`. Flags override `HANU_MAX_TURNS`, `HANU_MAX_COST`, `HANU_TIMEOUT` and `HANU_HARD_LIMITS` (`1` or `0`); these are not file keys. By default the last tool receipt carries one combined notice per newly reached set. Only publication counts: if the notice would exceed 8 MiB, omit it and try again on the next receipt. Unknown cost only warns (`known:false`); a missing price sets `start.limits.cost_enforced:false`. Hard mode refuses an unpriced cost cap at startup (`CostUnenforceable`), blocks before a new turn or retry when a cap is reached or cost becomes unknown, and cancels active work on timeout. An idle deadline emits `limit` with `idle:true` and no `result`.
 
+- **Agent note**: When enabled, the soft notice asks the model to write progress, remaining work, next step and pitfalls to `$HANU_NOTE_FILE` before stopping. Only foreground Bash receives the path. The request grants no extra turn. Hard limits suppress it even if configured. The host accepts only a regular UTF-8 file modified since launch, never a symlink.
+
 ---
 
 ## 5. L3: Isomorphic Frontends, `omp`-Inspired `libvaxis` TUI & Full `herdr` Support
@@ -276,6 +282,7 @@ Precedence from highest to lowest: **CLI flags > `HANU_*` environment variables 
   "reasoning_effort": "medium",
   "transport": "auto",
   "store": false,
+  "handoff_note": false,
   "ws_soft_ttl_s": 2700,
   "ws_idle_ttl_s": 480,
   "retry": {
@@ -292,6 +299,8 @@ Precedence from highest to lowest: **CLI flags > `HANU_*` environment variables 
   "extra_headers": {}
 }
 ```
+
+`handoff_note` defaults to `false`. Override it with `HANU_HANDOFF_NOTE=on|off` or `--handoff-note` / `--no-handoff-note`. Explicit `--hard-limits --handoff-note` is a usage error. `start.handoff_note` reports whether the note is active, independently of automatic export.
 
 `context_window` (`HANU_CONTEXT_WINDOW`, `--context-window N`) configures model capacity (`0` = unknown). `context_budget` (`HANU_CONTEXT_BUDGET`, `--context-budget VALUE`) configures an optional soft budget. Both merge independently across layers before final conversion and range checks — e.g., user config `{"context_budget":0.5}` combined with `--context-window 200000` resolves to `100000` tokens.
 
@@ -397,6 +406,14 @@ The first output line is `{"start":{...}}`, reporting schema, version, session I
 
 While idle, accepting a user line reserves the next turn before the controller starts it. A following cancel can cancel that turn, and a following user line is steering for it.
 
+`--heartbeat 30s` emits a line only after an active turn has been quiet for the interval. Phases are `model`, `tool`, `retry_wait` and `settling`. Plain mode writes `[heartbeat] tool 1m35s · quiet 30s · turn 3` to stderr. JSON example:
+
+```jsonl
+{"heartbeat":{"turn":3,"phase":"tool","call_id":"c1","phase_ms":95000,"quiet_ms":30000,"elapsed_ms":1440000}}
+```
+
+After `run` returns, before `result`, Hanu exports every turn with `stop_reason != done`, including `EffectsUnknown`, without calling the model. `start.handoff_dir` defaults to the session's `handoff/` directory. `--handoff DIR` selects a directory and `--no-handoff` disables export. `result.handoff` holds `json` and `md` paths or `null` if no export was written. A write failure sets `handoff_error` and warns on stderr.
+
 ```jsonl
 {"result":{"schema":2,"turn":1,"status":"done","stop_reason":"done","effects_unknown":false,"error":null,"limits_crossed":[],"input_tokens":3,"output_tokens":2,"cached_tokens":0,"cost_microusd":12,"cost_own":12,"cost_children":0,"cost_total":12,"duration_ms":15,"session_id":"turn-session","head":4,"limits":null,"handoff":null,"handoff_error":null}}
 ```
@@ -431,6 +448,8 @@ Token counts and `cost_microusd` cover this turn's attempts. Both `limit` and `r
 | **L0 `feedback`** | Batch-end `cwd` field (incl. leading space) / rejection diagnostic body | `256 B` each | Falls back to `cwd=?` if escaped path overflows; diagnostic falls back to short error code |
 | **L2 `engine`** | Mailbox / Steering | `256` events / `16` messages | Drops previews to reserve room for control and worker-exit events; full Steering rejects with notice |
 | **L3 headless JSON** | Stdin lines / pending FIFO | `256 KiB` per line, `64 KiB` decoded user text / `16` lines plus one lookahead | Rejects oversized input with a diagnostic; a full FIFO holds the next non-cancel line without dropping it |
+| **L3 heartbeat** | Quiet interval / line | `1 s`–`1 h` / `256 B` | Skip stale turns, busy locks, buffered output or a failed zero-time `POLLOUT` check. One raw write, no retry or descriptor mode change. |
+| **Headless handoff** | Commands / paths / Git probe / note | Latest 200 / 200 / 64 KiB and 2 s each / 32 KiB | Report `commands_omitted` and `truncated`. Cut notes at a UTF-8 boundary and append `[truncated]`. |
 | **L2 auto-wake** | Logical requests per human cycle, independent of run limits | At most 1 coalesced hint, 3 rapid-exit timestamps | 6th request may close authorized tools, but 6/6 or tripped breaker rejects new auto `watch`; unfollowed batches clear WS prefix and replay on next human turn |
 | **L2 background slots** | Reserved + active + unsettled `<= 4`, no wait queue | Command UTF-8 `<= 4096 B`, timeout `1..86400 s` (default `120`); `<= 16` ops/call, `<= 64`/batch, state/staging `<= 8/64 KiB` | Reserves `128 B` projection space per item; `<= 64 MiB` per archive (`256 MiB` concurrent max); 4 collector payloads = `192 KiB` (`240 KiB` incl. foreground), excluding snapshots, stacks, and historical archives |
 | **L1 `exec/sink`** | Collector payload (not process RSS) | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | Beyond `16 KiB` or `200` lines best-effort archives raw bytes; mailbox UTF-8 preview copies counted separately |
