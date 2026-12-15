@@ -66,7 +66,7 @@ def check_bounded():
             key(b'/help\r', b'/rewind [ID]')
             help_at=len(term.raw);termios.tcsetwinsize(term.fd,(33,112));term.until(help_at,[b'n/N next/previous'])
             assert b'/theme [main|moon|dawn|mist]' in term.raw[help_at:]
-            key(b'q',b'Hanu');key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'(read only)');key(b'q',b'Hanu');assert len(lab.wires)==2
+            key(b'q',b'Hanu');key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'i ledger');key(b'q',b'Hanu');assert len(lab.wires)==2
         # A project may select a theme but cannot supply (or poison) the palette.
         shadow=project/'.hanu/themes';shadow.mkdir();(shadow/'moon.json').write_text('{')
         with Terminal('raw-resumed',['--resume',sd.name,'--theme','moon']) as term:
@@ -281,7 +281,7 @@ def check_selection():
         copied(b'\x1b[<0;1;4M\x1b[<32;5;4M\x1b[<0;5;4m','BEGIN');copied(b'y','BEGIN')
         assert not clips(send(b'/y',b'/y'))
         send(b'\x1b');send(b'q',closed)
-        send(b'/context\r',b'(read only)');copied(b'y',(sd/'working/context.jsonl').read_text());send(b'q',closed)
+        send(b'/context\r',b'i ledger');copied(b'y',(sd/'working/context.jsonl').read_text());send(b'q',closed)
         send(b'/help\r',b'Help');copied(b'\x1b[<0;1;3M\x1b[<32;6;3M\x1b[<0;6;3m','/retry');copied(b'y','/retry')
         assert thumb in resize(9)
         count=len(clips(term.raw))

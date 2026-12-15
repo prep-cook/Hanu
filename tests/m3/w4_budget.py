@@ -56,7 +56,10 @@ def frame(t, title='Hanu', width=None):
 
 def context(t):
     at = t.submit('/context', None)
-    t.until(at, [b'(read only)'])
+    t.until(at, [b'i ledger'])
+    at = len(t.raw)
+    os.write(t.fd, b'i')
+    t.until(at, [b'head #'])
     _, text, _ = frame(t, 'Context')
     at = len(t.raw)
     os.write(t.fd, b'q')
