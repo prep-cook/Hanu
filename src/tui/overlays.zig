@@ -1552,13 +1552,13 @@ test "context ranks rows largest first: rank, kind, turn, preview, bar, size and
     // The rows by size, the largest first and selected; the equal notes keep file order.
     const order = try contextRanking(a, bytes);
     try t.expectEqual(3, order[0]);
-    const kinds = [_][]const u8{ "note", "user", "answer", "bash", "answer", "user", "answer", "bash", "answer", "note" };
+    const kinds = [_][]const u8{ "note", "user", "call", "bash", "answer", "user", "call", "bash", "answer", "note" };
     for (order, 0..) |index, rank| {
         const row = rows[2 + rank];
         const want = try a.print("{d:>2}  {s}", .{ rank + 1, kinds[index] });
         try t.expect(std.mem.startsWith(u8, row[if (rank == 0) kit.glyph.select.len + 1 else 2..], want));
     }
-    // Ties keep file order: the two answers of 119 bytes, the note, user and note of 51.
+    // Ties keep file order: the two calls of 119 bytes, the note, user and note of 51.
     try t.expectEqualSlices(usize, &.{ 3, 2, 6, 4, 7, 5, 0, 1, 9, 8 }, order);
     try t.expect(std.mem.find(u8, rows[2], "t1  src/billing/invoice_1.zig ok src/billing/invoice_2.zig") != null);
     try t.expect(std.mem.endsWith(u8, rows[2], "%"));

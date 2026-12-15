@@ -17,15 +17,18 @@ const Context = @This();
 
 pub const Kind = enum {
     user,
+    /// Assistant text without tool calls.
     answer,
+    /// An assistant row with tool calls, with or without text.
+    call,
     bash,
     note,
     bg,
 
-    fn of(k: @FieldType(m.context.Row, "kind")) Kind {
-        return switch (k) {
+    fn of(row: m.context.Row) Kind {
+        return switch (row.kind) {
             .user => .user,
-            .assistant => .answer,
+            .assistant => if (row.tool_calls != null and row.tool_calls.?.len != 0) .call else .answer,
             .tool_output => .bash,
             .note => .note,
             .background_result => .bg,
@@ -127,7 +130,7 @@ pub fn parse(a: A, bytes: []const u8) ![]const Row {
         try list.append(a, .{
             .index = list.items.len,
             .turn = turn,
-            .kind = .of(raw.kind),
+            .kind = .of(raw),
             .bytes = size,
             .preview = try preview(a, full),
             .full = full,
@@ -142,11 +145,15 @@ fn content(a: A, row: m.context.Row) ![]const u8 {
         .tool_output => row.output orelse "",
         .background_result => a.print("background result {s}", .{row.id orelse ""}),
         .assistant => {
+            // The commands first: a `call` row is known by what it runs.
             var out: std.ArrayList(u8) = .empty;
-            if (row.text) |text| try out.appendSlice(a, text);
             for (row.tool_calls orelse &.{}) |call| {
                 if (out.items.len != 0) try out.append(a, '\n');
                 try out.print(a, "$ {s}", .{call.args.command});
+            }
+            if (row.text) |text| {
+                if (out.items.len != 0) try out.append(a, '\n');
+                try out.appendSlice(a, text);
             }
             const blobs = row.refs().len;
             if (blobs != 0) try out.print(a, "{s}[{d} opaque blob{s}]", .{ if (out.items.len != 0) "\n" else "", blobs, if (blobs == 1) "" else "s" });
@@ -434,7 +441,7 @@ pub fn rowFacts(c: *const Context, a: A) ![]const u8 {
     return a.print("{s} · {s}#{d} · {s} ({s})", .{ @tagName(r.kind), turn, r.index + 1, try cells.bytes(a, r.bytes), try percent(a, r.bytes, c.file.len) });
 }
 
-test "context rows: kind words, turns, sizes with the newline, and previews on one clean line" {
+test "context rows: kind words, tool calls as call with the command first, turns, sizes with the newline, previews on one clean line" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -448,28 +455,30 @@ test "context rows: kind words, turns, sizes with the newline, and previews on o
         \\{"kind":"user","text":"again"}
         \\{"kind":"assistant","tool_calls":[{"call_id":"c2","name":"bash","args":{"command":"ls","timeout_s":60}}]}
         \\{"kind":"tool_output","call_id":"c2","output":""}
+        \\{"kind":"assistant","text":"Done."}
     ;
     const rows = try parse(a, file);
-    try t.expectEqual(8, rows.len);
-    const kinds = [_]Kind{ .note, .user, .answer, .bash, .bg, .user, .answer, .bash };
-    const turns = [_]usize{ 0, 1, 1, 1, 1, 2, 2, 2 };
+    try t.expectEqual(9, rows.len);
+    const kinds = [_]Kind{ .note, .user, .call, .bash, .bg, .user, .call, .bash, .answer };
+    const turns = [_]usize{ 0, 1, 1, 1, 1, 2, 2, 2, 2 };
     var it = mem.splitScalar(u8, file, '\n');
     for (rows, kinds, turns, 0..) |r, kind, turn, i| {
         try t.expectEqual(kind, r.kind);
         try t.expectEqual(turn, r.turn);
         try t.expectEqual(i, r.index);
         const line = it.next().?;
-        try t.expectEqual(line.len + @intFromBool(i != 7), r.bytes);
+        try t.expectEqual(line.len + @intFromBool(i != 8), r.bytes);
         try t.expect(mem.findAny(u8, r.preview, "\x1b\x07\t\r\n") == null);
     }
     try t.expectEqualStrings("keep tabs out", rows[0].preview);
     try t.expectEqualStrings("fix the bug", rows[1].preview);
-    try t.expectEqualStrings("Looking. $ zig build", rows[2].preview);
-    try t.expectEqualStrings("Looking.\n$ zig build", rows[2].full);
+    try t.expectEqualStrings("$ zig build Looking.", rows[2].preview);
+    try t.expectEqualStrings("$ zig build\nLooking.", rows[2].full);
     try t.expectEqualStrings("red line next", rows[3].preview);
     try t.expectEqualStrings("background result bg-1-1-1", rows[4].preview);
     try t.expectEqualStrings("$ ls", rows[6].preview);
     try t.expectEqualStrings("", rows[7].preview);
+    try t.expectEqualStrings("Done.", rows[8].preview);
     // A long preview stops at a character boundary.
     const long = try a.alloc(u8, 3 * 300);
     for (0..300) |i| @memcpy(long[i * 3 ..][0..3], "界");
