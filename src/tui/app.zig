@@ -111,6 +111,7 @@ fn transfer(ptr: *anyopaque, request: u64, raw: ?[]const u8) bool {
 fn receiveEdit(s: *App) void {
     if (s.received == 0) return;
     std.debug.assert(s.editor.bytes.items.len == 0 and s.editor.draft == null);
+    s.editor.forget(s.a);
     s.editor.bytes.items.len = s.received;
     s.editor.cursor = s.received;
     s.editor.armed = null;
@@ -443,6 +444,7 @@ fn submit(s: *App, raw: []const u8) !void {
             "Alt+↑ with empty editor: edit newest queued input · Esc/Ctrl+C while busy pauses unsent inputs\n" ++
             "Send a message to continue in order (paused inputs first); not saved on exit\n" ++
             "Ctrl/Alt+Left/Right or Alt+B/F move by word · Ctrl+W or Alt+Backspace erase word\n" ++
+            "Ctrl+Y yank text erased by Ctrl+U/K/W · Alt+Y older yank · Ctrl+_ or Ctrl+/ undo\n" ++
             "/copy [code|bash] · drag to copy · double click word · triple click line · Ctrl+click link\n" ++
             "Pager, context and help: / find (smart case) · Enter search · n/N next/previous · Esc cancel\n" ++
             "y copy selection or loaded text · Esc/q close");
@@ -644,6 +646,7 @@ fn mouseEvent(s: *App, mouse: input.Mouse) !void {
 
 pub fn event(s: *App, e: input.Event) !void {
     if (e == .mouse) return s.mouseEvent(e.mouse);
+    if (e == .unbound) return s.editor.interrupt();
     // Placement ACKs are APCs too. Repainting in response to each one would
     // continuously resend placements and defeat the idle poll.
     if (e == .graphics and s.terminal.caps.kitty_graphics) return;
@@ -654,6 +657,7 @@ pub fn event(s: *App, e: input.Event) !void {
             defer s.view.mutex.unlock(s.io);
             s.loan = null;
             s.receiveEdit();
+            s.editor.interrupt();
         },
         .graphics => s.terminal.caps.kitty_graphics = true,
         .query => {
@@ -667,8 +671,11 @@ pub fn event(s: *App, e: input.Event) !void {
                 try s.terminal.enableDetectedFeatures(s.tty.writer());
             }
         },
-        .mouse => unreachable,
+        .mouse, .unbound => unreachable,
         .key => |k| {
+            // A key that never reaches the editor still ends its edit chains.
+            var pressed = false;
+            defer if (!pressed) s.editor.interrupt();
             const modal: ?Overlay.Action = blk: {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
@@ -703,6 +710,7 @@ pub fn event(s: *App, e: input.Event) !void {
                 return; // never forward modal keys (including Esc) to the editor/runtime
             }
             const now = Io.Clock.awake.now(s.io).toMilliseconds();
+            pressed = true;
             const action = try s.editor.press(s.a, k.k, k.pasted, s.worker != null and !s.turn_ended.load(.acquire), now);
             switch (action) {
                 .none => {},
@@ -1150,6 +1158,20 @@ test "submit keeps draft bytes and cursor on rejection, clears only after accept
     try t.expectEqual(.help, s.overlay.?.kind);
     try s.decoder.feed(&s, "q\x1b[A");
     try t.expectEqualStrings("/help", s.editor.bytes.items);
+}
+
+test "keys the editor never sees end a yank chain; each paste is its own undo step" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    try s.decoder.feed(&s, "one two\x17\x17\x19\x10\x1by");
+    try t.expectEqualStrings("one ", s.editor.bytes.items);
+    try s.decoder.feed(&s, "\x19\x1by");
+    try t.expectEqualStrings("one two", s.editor.bytes.items);
+    try s.editor.set(s.a, "");
+    try s.decoder.feed(&s, "\x1b[200~a\x1b[201~\x1b[200~b\x1b[201~\x1f");
+    try t.expectEqualStrings("a", s.editor.bytes.items);
 }
 
 test "Tab completion of recalled input discards the stashed draft" {
