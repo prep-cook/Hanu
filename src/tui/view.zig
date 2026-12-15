@@ -1799,7 +1799,7 @@ fn searchLine(s: *View, a: A, w: v.Window, y: u16, editor: *const Editor) !void 
     const n = editor.tally();
     const count = if (editor.history.items.len == 0) "no history" else if (n.total == 0) "no match" else try a.print("{d}/{d}", .{ n.rank, n.total });
     const size = theme.width(count);
-    const right = if (w.width > size + 1) w.width - size else w.width;
+    const right = if (w.width > size + 1) w.width - size else if (n.total == 0) 0 else w.width;
     if (right < w.width) _ = pal.write(w, y, right, count, .{ .fg = if (n.total == 0) pal.warning else pal.subtle, .bg = bg });
     const left = theme.strip(w, 0, right -| 1);
     const label = "search: ";
@@ -2276,7 +2276,7 @@ test "Ctrl+R query, count and no-match state stay visible on short and narrow sc
         try t.expect(mem.find(u8, row, "draft") == null);
     };
     _ = try editor.press(a, .{ .codepoint = 'q', .text = "q" }, false, false, 0);
-    for ([_]u16{ 80, 12 }) |cols| for (1..6) |rows| {
+    for ([_]u16{ 80, 12, 10 }) |cols| for (1..6) |rows| {
         const w = theme.strip(screen, 0, cols).child(.{ .height = @intCast(rows) });
         try ui.render(a, w, &editor);
         const row = try rowText(a, w, w.screen.cursor.row);

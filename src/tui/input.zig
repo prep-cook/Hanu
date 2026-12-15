@@ -509,6 +509,8 @@ pub const Editor = struct {
                 return .none;
             }
         }
+        // A key with no editor binding would do nothing after loading the match.
+        if (pasted or command(k) == null) return .none;
         if (q.at) |i| try e.jump(a, i);
         e.search = null;
         return null;
@@ -805,13 +807,51 @@ pub const Editor = struct {
         _ = try e.insert(a, s);
     }
 
+    /// An editor command bound to a key; text input is not a command.
+    const Command = enum { recall, vertical, enter, interrupt, undo, yank, yank_pop, search, thinking, card, kill_start, kill_end, kill_word, word_back, word_forward, home, end, escape, page_up, page_down, tab, left, backspace, right, delete };
+
+    /// The command `press` runs for an unpasted key, or null when the key types text or does nothing.
+    fn command(k: v.Key) ?Command {
+        const ctrl: v.Key.Modifiers = .{ .ctrl = true };
+        const alt: v.Key.Modifiers = .{ .alt = true };
+        if (k.matchExact(v.Key.up, alt)) return .recall;
+        if (k.codepoint == v.Key.up or k.codepoint == v.Key.down) return .vertical;
+        if (k.codepoint == v.Key.enter) return .enter;
+        if (k.matches('c', ctrl)) return .interrupt;
+        if (k.matches('_', ctrl) or k.matches('/', ctrl) or k.matches('7', ctrl)) return .undo;
+        if (k.matches('y', ctrl)) return .yank;
+        if (k.matches('y', alt)) return .yank_pop;
+        if (k.matches('r', ctrl)) return .search;
+        if (k.matches('t', ctrl)) return .thinking;
+        if (k.matches('o', ctrl)) return .card;
+        if (k.matches('u', ctrl)) return .kill_start;
+        if (k.matches('k', ctrl)) return .kill_end;
+        if (k.matches('w', ctrl) or k.matches(v.Key.backspace, alt)) return .kill_word;
+        if (k.matches('b', alt) or k.matches(v.Key.left, alt) or k.matches(v.Key.left, ctrl)) return .word_back;
+        if (k.matches('f', alt) or k.matches(v.Key.right, alt) or k.matches(v.Key.right, ctrl)) return .word_forward;
+        if (k.codepoint == v.Key.home or k.matches('a', ctrl)) return .home;
+        if (k.codepoint == v.Key.end or k.matches('e', ctrl)) return .end;
+        return switch (k.codepoint) {
+            v.Key.escape => .escape,
+            v.Key.page_up => .page_up,
+            v.Key.page_down => .page_down,
+            v.Key.tab => .tab,
+            v.Key.left => .left,
+            v.Key.backspace => .backspace,
+            v.Key.right => .right,
+            v.Key.delete => .delete,
+            else => null,
+        };
+    }
+
     pub fn press(e: *Editor, a: A, k: v.Key, pasted: bool, busy: bool, now: i64) !Action {
         const prev = e.chain;
         e.chain = .none;
         if (!pasted) e.paste = null;
         if (e.search != null) if (try e.searchKey(a, k, pasted, busy)) |action| return action;
-        if (!pasted and k.matchExact(v.Key.up, .{ .alt = true })) return .recall;
-        if (!pasted and (k.codepoint == v.Key.up or k.codepoint == v.Key.down)) {
+        const cmd = if (pasted) null else command(k);
+        if (cmd == .recall) return .recall;
+        if (cmd == .vertical) {
             e.armed = null;
             try e.vertical(a, k.codepoint == v.Key.up);
             return .none;
@@ -823,7 +863,7 @@ pub const Editor = struct {
             if (e.bytes.items.len + e.extra > limit) return .too_long;
             return if (m.isBlank(e.bytes.items)) .none else .submit;
         }
-        if (!pasted and k.matches('c', .{ .ctrl = true })) {
+        if (cmd == .interrupt) {
             if (busy) {
                 e.armed = null;
                 return .cancel;
@@ -837,65 +877,59 @@ pub const Editor = struct {
             return .hint;
         }
         e.armed = null;
-        if (!pasted) {
-            const ctrl: v.Key.Modifiers = .{ .ctrl = true };
-            const alt: v.Key.Modifiers = .{ .alt = true };
-            const text = e.bytes.items;
-            if (k.matches('_', ctrl) or k.matches('/', ctrl) or k.matches('7', ctrl)) return e.revert(a);
-            if (k.matches('y', ctrl)) {
+        const text = e.bytes.items;
+        if (cmd) |c| switch (c) {
+            .recall, .vertical, .enter, .interrupt => unreachable,
+            .undo => return e.revert(a),
+            .yank => {
                 const s = e.kills.getLastOrNull() orelse return .none;
                 const start = e.cursor;
                 const action = try e.typed(a, s, prev, .yank);
                 if (action == .none) e.yank = .{ .start = start, .len = s.len, .index = 0 };
                 return action;
-            }
-            if (k.matches('y', alt)) return if (prev == .yank) e.cycle(a) else .none;
-            if (k.matches('r', ctrl)) {
+            },
+            .yank_pop => return if (prev == .yank) e.cycle(a) else .none,
+            .search => {
                 e.search = .{};
                 e.search.?.at = e.seek(e.history.items.len, true);
                 return .none;
-            }
-            if (k.matches('t', ctrl)) return .thinking;
-            if (k.matches('o', ctrl)) return .card;
-            if (k.matches('u', ctrl)) return e.kill(a, lineStart(text[0..e.cursor]), e.cursor, prev);
-            if (k.matches('k', ctrl)) return e.kill(a, e.cursor, lineEnd(text, e.cursor), prev);
-            if (k.matches('w', ctrl) or k.matches(v.Key.backspace, alt)) return e.kill(a, e.word(false), e.cursor, prev);
-            const back = k.matches('b', alt) or k.matches(v.Key.left, alt) or k.matches(v.Key.left, ctrl);
-            if (back or k.matches('f', alt) or k.matches(v.Key.right, alt) or k.matches(v.Key.right, ctrl)) {
-                e.cursor = e.word(!back);
+            },
+            .thinking => return .thinking,
+            .card => return .card,
+            .kill_start => return e.kill(a, lineStart(text[0..e.cursor]), e.cursor, prev),
+            .kill_end => return e.kill(a, e.cursor, lineEnd(text, e.cursor), prev),
+            .kill_word => return e.kill(a, e.word(false), e.cursor, prev),
+            .word_back, .word_forward => {
+                e.cursor = e.word(c == .word_forward);
                 return .none;
-            }
-            if (text.len == 0 and k.codepoint == v.Key.home) return .home;
-            if (text.len == 0 and k.codepoint == v.Key.end) return .end;
-            const home = k.codepoint == v.Key.home or k.matches('a', ctrl);
-            if (home or k.codepoint == v.Key.end or k.matches('e', ctrl)) {
-                e.cursor = if (home) lineStart(text[0..e.cursor]) else lineEnd(text, e.cursor);
+            },
+            .home, .end => {
+                if (text.len == 0 and k.codepoint == v.Key.home) return .home;
+                if (text.len == 0 and k.codepoint == v.Key.end) return .end;
+                e.cursor = if (c == .home) lineStart(text[0..e.cursor]) else lineEnd(text, e.cursor);
                 return .none;
-            }
-            switch (k.codepoint) {
-                v.Key.escape => return if (busy) .cancel else .none,
-                v.Key.page_up => return .page_up,
-                v.Key.page_down => return .page_down,
-                v.Key.tab => {
-                    e.detach(a);
-                    return .complete;
-                },
-                v.Key.left, v.Key.backspace => {
-                    const start = if (e.cursor == 0) 0 else e.before().start;
-                    if (k.codepoint == v.Key.backspace) return e.erase(a, start, e.cursor, prev);
-                    e.cursor = start;
-                    return .none;
-                },
-                v.Key.right, v.Key.delete => {
-                    var it = v.unicode.graphemeIterator(text[e.cursor..]);
-                    const end = if (it.next()) |g| e.cursor + g.len else e.cursor;
-                    if (k.codepoint == v.Key.delete) return e.erase(a, e.cursor, end, prev);
-                    e.cursor = end;
-                    return .none;
-                },
-                else => {},
-            }
-        }
+            },
+            .escape => return if (busy) .cancel else .none,
+            .page_up => return .page_up,
+            .page_down => return .page_down,
+            .tab => {
+                e.detach(a);
+                return .complete;
+            },
+            .left, .backspace => {
+                const start = if (e.cursor == 0) 0 else e.before().start;
+                if (c == .backspace) return e.erase(a, start, e.cursor, prev);
+                e.cursor = start;
+                return .none;
+            },
+            .right, .delete => {
+                var it = v.unicode.graphemeIterator(text[e.cursor..]);
+                const end = if (it.next()) |g| e.cursor + g.len else e.cursor;
+                if (c == .delete) return e.erase(a, e.cursor, end, prev);
+                e.cursor = end;
+                return .none;
+            },
+        };
         if (k.mods.ctrl or k.mods.alt or k.mods.super) return .none;
         if (k.text) |txt| {
             if (!std.unicode.utf8ValidateSlice(txt) or mem.findAny(u8, txt, "\r\n\x1b\x00") != null) return .none;
@@ -1482,6 +1516,33 @@ test "Esc and Ctrl+G restore the draft and cursor; no match keeps the draft" {
     try t.expectEqual(Action.cancel, try h.e.press(h.a, .{ .codepoint = 'c', .mods = .{ .ctrl = true } }, false, true, 0));
     try t.expect(h.e.search == null);
     try t.expectEqualStrings("界 draft", h.e.bytes.items);
+}
+
+test "keys with no editor binding keep the search open; bound keys load the match, then act" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var dec: Decoder = .{};
+    try h.e.remember(h.a, "deploy");
+    try h.e.set(h.a, "draft");
+    try dec.feed(&h, "\x12d");
+    // Ctrl+X, Alt+X (CSI u), Insert, F5.
+    for ([_][]const u8{ "\x18", "\x1b[120;3u", "\x1b[2~", "\x1b[15~" }) |key| {
+        try dec.feed(&h, key);
+        try t.expect(h.e.search != null);
+        try t.expectEqualStrings("d", h.e.search.?.query());
+        try t.expectEqualStrings("draft", h.e.bytes.items);
+    }
+    try dec.feed(&h, "e");
+    try t.expectEqual(Editor.Tally{ .rank = 1, .total = 1 }, h.e.tally());
+    for ([_]struct { []const u8, usize }{ .{ "\x01", 0 }, .{ "\x1b[D", "deplo".len } }) |case| {
+        try h.e.set(h.a, "draft");
+        try dec.feed(&h, "\x12de");
+        try dec.feed(&h, case[0]);
+        try t.expect(h.e.search == null);
+        try t.expectEqualStrings("deploy", h.e.bytes.items);
+        try t.expectEqual(case[1], h.e.cursor);
+    }
 }
 
 fn rep(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
