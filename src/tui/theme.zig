@@ -121,6 +121,41 @@ pub fn wrapLinks(win: v.Window) void {
     }
 }
 
+/// The Hanu chick: 8 x 6 pixels drawn as three rows of half blocks in the
+/// palette's own roles. `b` body (accent), `k` beak and feet (warning), `w`
+/// wing (focus); `e` the eye and `.` stay the terminal background.
+const chick_map = [_]*const [8]u8{
+    ".bbbb...",
+    "bbbbbb..",
+    "bbebbbkk",
+    "bwwwbb..",
+    ".bbbbb..",
+    "..k.k...",
+};
+pub const chick_rows = chick_map.len / 2;
+
+fn chickColor(pal: *const Palette, pixel: u8) v.Color {
+    return switch (pixel) {
+        'b' => pal.accent,
+        'k' => pal.warning,
+        'w' => pal.focus,
+        else => .default,
+    };
+}
+
+pub fn chick(pal: *const Palette, w: v.Window, y: u16, row: usize) void {
+    for (0..8) |x| {
+        const upper = chickColor(pal, chick_map[2 * row][x]);
+        const lower = chickColor(pal, chick_map[2 * row + 1][x]);
+        if (upper == .default and lower == .default) continue;
+        const cell: v.Cell = if (upper == .default)
+            .{ .char = .{ .grapheme = "▄", .width = 1 }, .style = .{ .fg = lower } }
+        else
+            .{ .char = .{ .grapheme = "▀", .width = 1 }, .style = .{ .fg = upper, .bg = lower } };
+        w.writeCell(@intCast(x), y, cell);
+    }
+}
+
 fn rgb(hex: u24) v.Color {
     return .{ .rgb = .{ @truncate(hex >> 16), @truncate(hex >> 8), @truncate(hex) } };
 }

@@ -925,6 +925,7 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
             .home_dir = prefs.home,
             .graphics = &graphics,
             .role = opts.identity.role,
+            .version = @import("build_info").version,
             .model = opts.model,
             .effort = opts.reasoning_effort,
         },
@@ -993,13 +994,13 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     }
     try t.expect(std.mem.find(u8, grid.items, "live tail") != null);
     try t.expect(std.mem.find(u8, grid.items, "~/repo") != null);
-    try t.expect(std.mem.find(u8, grid.items, "▸ Thought · 12 B") != null);
+    try t.expect(std.mem.find(u8, grid.items, "✻ Thought · 12 B (ctrl+o)") != null);
     const pal = ui.palette();
     try t.expectEqual(v.Color.default, vx.window().readCell(0, 13).?.style.bg);
     try t.expectEqual(pal.accent, vx.window().readCell(0, 13).?.style.fg);
     try t.expectEqual(pal.border, vx.window().readCell(0, 12).?.style.fg);
     const rail = vx.window().readCell(0, 1).?;
-    try t.expectEqualStrings("┃", rail.char.grapheme);
+    try t.expectEqualStrings("❯", rail.char.grapheme);
     try t.expectEqual(pal.user_border, rail.style.fg);
     try t.expectEqual(pal.user_bg, rail.style.bg);
     try t.expectEqual(v.Color.default, vx.window().readCell(0, 2).?.style.bg);
@@ -1010,8 +1011,8 @@ test "real layout renders card, footer and restored scroll anchors without a nat
     const footer = vx.window().readCell(0, vx.window().height - 5).?.style;
     try t.expect(!footer.reverse);
     try t.expectEqual(v.Color.default, footer.bg);
-    try t.expect(std.mem.find(u8, grid.items, "^P log") != null);
-    try t.expect(std.mem.find(u8, grid.items, "Ctrl+P pager") == null);
+    for ([_][]const u8{ "^P", "^O", "Ctrl+P pager" }) |hint| try t.expect(std.mem.find(u8, grid.items, hint) == null);
+
     var long: std.ArrayList(u8) = .empty;
     for (0..100) |i| try long.print(a, "history-{d:0>3}\n", .{i});
     try ui.update(.{ .answer = long.items });
@@ -1040,7 +1041,7 @@ test "real layout renders card, footer and restored scroll anchors without a nat
         try ui.render(a, vx.window(), &.{});
     }
     try t.expectEqual(pal.warning, vx.window().readCell(0, 8).?.style.fg);
-    try t.expectEqualStrings("↳", vx.window().readCell(0, 9).?.char.grapheme);
+    try t.expectEqualStrings("❯", vx.window().readCell(0, 9).?.char.grapheme);
 }
 
 test {
@@ -1598,23 +1599,24 @@ test "Ctrl-click reads stable painted links across view, overlay, frame reset an
         try app.view.render(frame.allocator(), w, &.{});
         try vx.render(&out.writer);
         _ = frame.reset(.free_all);
-        try t.expectEqualStrings(file, w.readCell(1, 2).?.link.uri);
-        try t.expectEqualStrings("", w.readCell(3, 2).?.link.uri);
+        try t.expectEqualStrings(file, w.readCell(3, 1).?.link.uri);
+        try t.expectEqualStrings("", w.readCell(5, 1).?.link.uri);
         try t.expectEqualStrings("", w.readCell(19, 11).?.link.uri);
     }
     try t.expect(std.mem.find(u8, out.written(), "\x1b]8;id=hanu-1;" ++ file ++ "\x1b\\") != null);
     app.repaint = false;
-    try app.decoder.feed(&app, "\x1b[<35;9;3M\x1b[<0;2;3M\x1b[<16;2;3m\x1b[<18;2;3M\x1b[<16;91;91M");
+    try app.decoder.feed(&app, "\x1b[<35;11;2M\x1b[<0;4;2M\x1b[<16;4;2m\x1b[<18;4;2M\x1b[<16;91;91M");
     try t.expect(!app.repaint and app.view.pending.items.len == 0);
-    try app.decoder.feed(&app, "\x1b[<35;2;3M");
+    try app.decoder.feed(&app, "\x1b[<35;4;2M");
     try t.expect(app.repaint and vx.screen.mouse_shape == .pointer);
     app.repaint = false;
-    try app.decoder.feed(&app, "\x1b[<35;1;3M");
+    try app.decoder.feed(&app, "\x1b[<35;3;2M");
     try t.expect(!app.repaint);
-    try app.decoder.feed(&app, "\x1b[<35;4;3M");
+    try app.decoder.feed(&app, "\x1b[<35;6;2M");
     try t.expect(app.repaint and vx.screen.mouse_shape == .default);
     app.view.clearHistory(); // no document left when a late click arrives
-    try app.decoder.feed(&app, "\x1b[<16;2;3M");
+    try app.decoder.feed(&app, "\x1b[<16;4;2M");
+
     const record = try proto.clipboard(a, file);
     defer a.free(record);
     try t.expectEqualStrings(record, app.view.pending.items);

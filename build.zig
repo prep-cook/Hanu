@@ -45,6 +45,9 @@ pub fn build(b: *Build) void {
             tui.addImport("hanu_model", model);
             tui.addImport("hanu_runtime", runtime);
             tui.addImport("term_proto", proto);
+            const info = b.addOptions();
+            info.addOption([]const u8, "version", revision(b));
+            tui.addOptions("build_info", info);
             app.addImport("tui", tui);
             moduleTest(b, tests, compile_tests, tui);
             fuzz(b, "fuzz-overlay", tui, "fuzz overlay navigation");
@@ -73,6 +76,17 @@ pub fn build(b: *Build) void {
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     b.step("run", "Run hanu").dependOn(&run.step);
+}
+
+/// The header shows the release version, or the commit before the first
+/// release, or `unknown` outside a Git checkout.
+fn revision(b: *Build) []const u8 {
+    const release: []const u8 = @import("build.zig.zon").version;
+    if (!std.mem.eql(u8, release, "0.0.0")) return release;
+    var code: u8 = 0;
+    const out = b.runAllowFail(&.{ "git", "-C", b.root.toString(b.allocator) catch return "unknown", "rev-parse", "--short", "HEAD" }, &code, .ignore) catch return "unknown";
+    const hash = std.mem.trim(u8, out, " \n");
+    return if (hash.len == 0) "unknown" else hash;
 }
 
 fn layer(b: *Build, comptime root: []const u8, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *Module {

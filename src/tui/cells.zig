@@ -13,7 +13,7 @@ const mem = std.mem;
 
 const Bytes = std.ArrayList(u8);
 
-pub const Kind = enum { user, assistant, thought, bash, divider, image, effects, interruption, background };
+pub const Kind = enum { header, user, assistant, thought, bash, divider, image, effects, interruption, background, summary };
 
 pub const Issue = enum {
     nonzero,
@@ -64,6 +64,7 @@ pub const Block = struct {
     // first hidden one (`more`); the rest take no rows.
     hidden: bool = false,
     more: usize = 0,
+    width: u16 = 0, // of the last layout
     // Measured identity of the last published row range, not a second layout.
     published: struct { header: usize = 0, first_body: usize = 0, height: usize = 0 } = .{},
 
@@ -155,6 +156,17 @@ pub const Ctx = struct {
     tick: i64 = 0,
     fold: Fold = .committed,
     home: []const u8 = "",
+    head: Head = .{},
+};
+
+/// What the session header shows.
+pub const Head = struct {
+    role: m.Role = .agent,
+    version: []const u8 = "",
+    model: []const u8 = "",
+    effort: []const u8 = "",
+    cwd: []const u8 = "",
+    branch: []const u8 = "",
 };
 
 pub const frame_ms = 250;
@@ -325,20 +337,24 @@ fn dot(b: *const Block, pal: *const theme.Palette) struct { []const u8, v.Color 
     };
 }
 
-fn contentWidth(b: *const Block, width: u16) u16 {
+/// Column where a cell's document starts. Glyphs sit at column 0 (or the
+/// elbow at 2), so text lines up across cells.
+fn indent(b: *const Block) u16 {
     return switch (b.kind) {
-        .user, .effects, .interruption, .background, .divider => width -| 2,
-        .bash => width -| body_x,
-        .thought => width -| 4,
-        else => width,
+        .user, .assistant, .effects, .background, .summary, .divider => 2,
+        .interruption, .bash => body_x,
+        .thought => 4,
+        .image, .header => 0,
     };
 }
 
 /// Lay out the document and the Bash command preview for `width`.
 pub fn layout(b: *Block, c: Ctx, width: u16, cwd: []const u8) !void {
-    if (b.kind != .thought or b.expanded or c.fold == .expanded) {
+    b.width = width;
+    if (b.kind == .header) return;
+    if (b.kind != .thought or thoughtOpen(b, c)) {
         b.doc.media_cache.cwd = cwd;
-        try b.doc.layout(c.gpa, contentWidth(b, width));
+        try b.doc.layout(c.gpa, width -| indent(b));
     }
     if (b.kind != .bash) return;
     const suffix = try compact(b, c) orelse "";
@@ -350,9 +366,14 @@ pub fn layout(b: *Block, c: Ctx, width: u16, cwd: []const u8) !void {
     b.preview_cols = cols;
 }
 
-fn header(b: *const Block) usize {
+fn thoughtOpen(b: *const Block, c: Ctx) bool {
+    return b.expanded or c.fold == .expanded;
+}
+
+/// Rows above the document: the Bash header and the thought caption.
+fn top(b: *const Block) usize {
     return switch (b.kind) {
-        .bash, .assistant, .thought => 1,
+        .bash, .thought => 1,
         else => 0,
     };
 }
@@ -360,7 +381,9 @@ fn header(b: *const Block) usize {
 fn bodyCount(b: *const Block, c: Ctx) !usize {
     return switch (b.kind) {
         .bash => (try bashBody(b, c)).count(),
-        .thought => if (b.expanded or c.fold == .expanded) b.lines() else 0,
+        .thought => if (thoughtOpen(b, c)) b.lines() else 0,
+        .header => rowsOf(b),
+        .assistant => b.lines() + @intFromBool(b.incomplete),
         else => b.lines(),
     };
 }
@@ -370,17 +393,35 @@ fn bodyCount(b: *const Block, c: Ctx) !usize {
 pub fn rows(b: *const Block, c: Ctx) !usize {
     if (b.hidden) return 0;
     if (b.kind == .bash and (try compact(b, c) != null or b.state == .queued)) return 1;
-    return header(b) + try bodyCount(b, c) + 1;
+    return top(b) + try bodyCount(b, c) + 1;
 }
+
+/// Rows of a header cell, without its gap: the chick, or one line when narrow.
+pub fn rowsOf(b: *const Block) usize {
+    return if (b.width >= chick_min) theme.chick_rows else 1;
+}
+
+const chick_min = 40;
+const head_text_x = 11;
 
 /// Paint row `j` of the cell at `y`. The window is the cell's full width.
 pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
     const pal = c.pal;
-    if (b.kind == .bash) return paintBash(b, c, w, y, j);
-    const top = header(b);
-    if (j < top) return caption(c, w, y, b);
-    if (j >= top + try bodyCount(b, c)) return; // breathing room
-    const row = b.doc.rows.items[j - top];
+    switch (b.kind) {
+        .bash => return paintBash(b, c, w, y, j),
+        .header => return paintHeader(c, w, y, j),
+        .thought => if (j == 0) return caption(c, w, y, b),
+        else => {},
+    }
+    const k = j - top(b);
+    if (k >= try bodyCount(b, c)) return; // breathing room
+    if (k >= b.lines()) {
+        // The assistant's incomplete marker.
+        _ = pal.write(w, y, 2, m.feedback.incomplete, .{ .fg = pal.muted });
+        return;
+    }
+    const row = b.doc.rows.items[k];
+    const out = theme.strip(w, indent(b), w.width);
     switch (b.kind) {
         .divider => {
             // A warning is transcript content: reflow it instead of ellipsizing away the changes.
@@ -392,42 +433,70 @@ pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
             const edge = pal.write(w, y, x, text, .{ .fg = color });
             pal.fill(w, y, edge +| 1, w.width, "─", rule);
         },
-        .user, .effects, .interruption, .background => {
-            const bg = if (b.kind == .user) pal.user_bg else pal.tool_bg;
-            const fg = if (b.kind == .user) pal.user_fg else pal.text;
-            const rail = if (b.kind == .user) pal.user_border else if (b.kind == .effects) pal.@"error" else if (b.kind == .background) pal.muted else pal.warning;
+        .user => {
+            const bg = pal.user_bg;
             if (bg != .default) pal.bar(w, y, bg);
-            _ = pal.write(w, y, 0, "┃", .{ .fg = rail, .bg = bg });
-            b.doc.paint(pal, theme.strip(w, 2, w.width), y, row, .{ .fg = fg, .bg = bg }, c.links);
-            if (b.original_user != null and j == 0) {
-                _ = pal.write(w, y, 2, mem.sliceTo(b.doc.text.items[0..row.end], ' '), .{
-                    .fg = pal.user_border,
-                    .bg = bg,
-                    .bold = true,
-                });
+            if (k == 0) _ = pal.write(w, y, 0, "❯", .{ .fg = pal.user_border, .bg = bg, .bold = true });
+            b.doc.paint(pal, out, y, row, .{ .fg = pal.user_fg, .bg = bg }, c.links);
+            if (b.original_user != null and k == 0) {
+                _ = pal.write(out, y, 0, mem.sliceTo(b.doc.text.items[0..row.end], ' '), .{ .fg = pal.user_border, .bg = bg, .bold = true });
             }
         },
+        .assistant => {
+            if (k == 0) _ = pal.write(w, y, 0, "◆", .{ .fg = pal.accent });
+            b.doc.paint(pal, out, y, row, .{ .fg = pal.text }, c.links);
+        },
+        .effects => {
+            if (k == 0) _ = pal.write(w, y, 0, "▲", .{ .fg = pal.@"error" });
+            b.doc.paint(pal, out, y, row, .{ .fg = pal.@"error" }, c.links);
+        },
+        .background => {
+            if (k == 0) _ = pal.write(w, y, 0, "◇", .{ .fg = pal.muted });
+            b.doc.paint(pal, out, y, row, .{ .fg = pal.subtle }, c.links);
+        },
+        .interruption => {
+            if (k == 0) _ = pal.write(w, y, elbow_x, "⎿", .{ .fg = pal.muted });
+            b.doc.paint(pal, out, y, row, .{ .fg = pal.muted }, c.links);
+        },
+        .summary => b.doc.paint(pal, out, y, row, .{ .fg = pal.muted }, c.links),
         .thought => {
             _ = pal.write(w, y, 2, "│", .{ .fg = pal.border });
-            b.doc.paint(pal, theme.strip(w, 4, w.width), y, row, .{ .fg = pal.subtle, .italic = true }, c.links);
+            b.doc.paint(pal, out, y, row, .{ .fg = pal.subtle, .italic = true }, c.links);
         },
-        else => b.doc.paint(pal, w, y, row, .{ .fg = pal.subtle }, c.links),
+        else => b.doc.paint(pal, out, y, row, .{ .fg = pal.subtle }, c.links),
     }
 }
 
 fn caption(c: Ctx, w: v.Window, y: u16, b: *const Block) !void {
     const pal = c.pal;
-    switch (b.kind) {
-        .assistant => {
-            _ = pal.write(w, y, 0, if (w.width < 3) "◆" else "◆ Hanu", .{ .fg = pal.accent, .bold = true });
-            if (b.incomplete) _ = pal.write(w, y, 8, m.feedback.incomplete, .{ .fg = pal.warning, .bg = pal.overlay_bg });
+    const label = if (thoughtOpen(b, c)) "✻ Thought" else try c.a.print("✻ Thought · {s} (ctrl+o)", .{try bytes(c.a, b.doc.text.items.len)});
+    const x = pal.write(w, y, 0, label, .{ .fg = pal.muted });
+    if (b.incomplete) _ = pal.write(w, y, x, " · " ++ m.feedback.incomplete, .{ .fg = pal.muted });
+}
+
+/// The session header: the chick and three lines at 40 columns or more, one line below.
+fn paintHeader(c: Ctx, w: v.Window, y: u16, j: usize) !void {
+    const pal = c.pal;
+    const h = c.head;
+    const name: []const u8 = if (h.role == .advisor) "Hanu Advisor" else "Hanu";
+    const place = if (h.branch.len == 0) h.cwd else try c.a.print("{s} ({s})", .{ h.cwd, h.branch });
+    if (w.width < chick_min) {
+        if (j != 0) return;
+        var x = pal.write(w, y, 0, "◆ ", .{ .fg = pal.accent });
+        x = pal.write(w, y, x, name, .{ .fg = pal.text, .bold = true });
+        _ = pal.write(w, y, x, try c.a.print("  {s} · {s} · {s}", .{ h.model, h.effort, place }), .{ .fg = pal.subtle });
+        return;
+    }
+    if (j >= theme.chick_rows) return;
+    theme.chick(pal, w, y, j);
+    const text = theme.strip(w, head_text_x, w.width -| head_text_x);
+    switch (j) {
+        0 => {
+            const x = pal.write(text, y, 0, name, .{ .fg = pal.text, .bold = true });
+            _ = pal.write(text, y, x, try c.a.print(" {s}", .{h.version}), .{ .fg = pal.muted });
         },
-        .thought => {
-            const label = try c.a.print("{s} Thought · {s}", .{ if (b.expanded) @as([]const u8, "▾") else "▸", try bytes(c.a, b.doc.text.items.len) });
-            const x = pal.write(w, y, 0, label, .{ .fg = pal.muted, .bg = pal.tool_bg });
-            if (b.incomplete) _ = pal.write(w, y, x +| 2, m.feedback.incomplete, .{ .fg = pal.warning, .bg = pal.overlay_bg });
-        },
-        else => unreachable,
+        1 => _ = pal.write(text, y, 0, try c.a.print("{s} · {s} effort", .{ h.model, h.effort }), .{ .fg = pal.subtle }),
+        else => _ = pal.write(text, y, 0, place, .{ .fg = pal.subtle }),
     }
 }
 
@@ -508,16 +577,11 @@ pub fn selectable(b: *const Block, c: Ctx, width: u16, j: usize) !?Selection.Row
         content.limit = width;
         return if (content.x < content.limit) content else null;
     }
-    const top = header(b);
-    if (j < top or j >= top + try bodyCount(b, c)) return null;
-    const row = j - top;
+    if (b.kind == .header or j < top(b)) return null;
+    const row = j - top(b);
+    if (row >= b.lines()) return null;
     var content = Selection.Row.fromDoc(&b.doc, row) orelse return null;
-    content.x = switch (b.kind) {
-        .user, .effects, .interruption, .background => 2,
-        .thought => 4,
-        .divider => (width -| theme.width(content.text)) / 2,
-        else => 0,
-    };
+    content.x = if (b.kind == .divider) (width -| theme.width(content.text)) / 2 else indent(b);
     content.limit = width;
     if (content.x >= content.limit) return null;
     return content;
