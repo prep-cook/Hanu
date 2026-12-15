@@ -14,6 +14,11 @@ pub const Usage = struct {
     input_tokens_details: ?struct { cached_tokens: ?u64 = null } = null,
     output_tokens_details: ?struct { reasoning_tokens: u64 = 0 } = null,
 
+    fn validate(u: Usage) !void {
+        const total = try std.math.add(u64, u.input_tokens, u.output_tokens);
+        if ((u.cachedTokens() orelse 0) > u.input_tokens or (u.output_tokens_details != null and u.output_tokens_details.?.reasoning_tokens > u.output_tokens) or (u.total_tokens != null and u.total_tokens.? != total)) return error.InvalidUsage;
+    }
+
     pub fn cachedTokens(u: Usage) ?u64 {
         return if (u.input_tokens_details) |d| d.cached_tokens else null;
     }
@@ -221,7 +226,7 @@ pub fn httpError(a: A, body: []const u8) FailureCode {
 
 pub const Complete = struct { model: m.ModelTurn, blobs: []const m.context.ResolvedBlob, usage: Usage };
 pub const Notice = union(enum) { text: []const u8, reasoning: []const u8, ready: m.Call };
-pub const Update = union(enum) { ignored, none, notice: Notice, completed: Complete, incomplete, failed: struct { code: FailureCode, status: u16 } };
+pub const Update = union(enum) { ignored, none, notice: Notice, completed: Complete, failed: struct { code: FailureCode, status: u16, incomplete: bool, usage: ?Usage } };
 
 const Slot = struct {
     index: usize,
@@ -291,9 +296,8 @@ pub const Stream = struct {
     fn finish(s: *Stream, r: Response) !Complete {
         if (!eq(u8, r.status orelse "", "completed") or (!s.store and r.store == true)) return error.UnexpectedResponse;
         const u = r.usage orelse return error.MissingUsage;
-        const total = try std.math.add(u64, u.input_tokens, u.output_tokens);
+        try u.validate();
         const cached = u.cachedTokens() orelse 0;
-        if (cached > u.input_tokens or (u.output_tokens_details != null and u.output_tokens_details.?.reasoning_tokens > u.output_tokens) or (u.total_tokens != null and u.total_tokens.? != total)) return error.InvalidUsage;
         var calls: std.ArrayList(m.Call) = .empty;
         var blobs: std.ArrayList(m.context.ResolvedBlob) = .empty;
         var txt: std.ArrayList(u8) = .empty;
@@ -364,13 +368,12 @@ pub const Stream = struct {
             s.finished = true;
             return .{ .completed = try s.finish(p.response orelse return error.MissingResponse) };
         }
-        if (eq(u8, p.type, "response.incomplete")) {
+        const incomplete = eq(u8, p.type, "response.incomplete");
+        if (incomplete or eq(u8, p.type, "response.failed") or eq(u8, p.type, "error")) {
             s.finished = true;
-            return .incomplete;
-        }
-        if (eq(u8, p.type, "response.failed") or eq(u8, p.type, "error")) {
-            s.finished = true;
-            return .{ .failed = .{ .code = code(if (p.@"error" != null) p.@"error" else if (p.response) |r| r.@"error" else null, p.code), .status = p.status orelse 0 } };
+            const usage = if (p.response) |r| r.usage else null;
+            if (usage) |u| try u.validate();
+            return .{ .failed = .{ .code = code(if (p.@"error" != null) p.@"error" else if (p.response) |r| r.@"error" else null, p.code), .status = p.status orelse 0, .incomplete = incomplete, .usage = usage } };
         }
         const reasoning = eq(u8, p.type, "response.reasoning_summary_text.delta");
         if (reasoning or eq(u8, p.type, "response.output_text.delta")) {

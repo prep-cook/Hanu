@@ -186,8 +186,8 @@ pub const Observer = struct {
     steering: ?*const fn (*anyopaque, SteeringView, bool) void = null,
     /// The turn starts no further request or tool; called before its final task refresh.
     ended: ?*const fn (*anyopaque) void = null,
-    /// Optional meter for completed provider responses in this run, independent of head changes.
-    turn_meter: ?*m.MeterSnapshot = null,
+    /// Per-frontend-turn charges, independent of head changes.
+    turn_meter: ?*m.Spend = null,
     /// Borrowed original text; true acknowledges a completed, infallible copy.
     recall: ?*const fn (*anyopaque, u64, ?[]const u8) bool = null,
     notifyIdle: ?*const fn (*anyopaque) void = null,
@@ -288,6 +288,7 @@ slot_generation: u64 = 0,
 epoch: m.Epoch = .initial,
 fence: tr.Fence = .{},
 stop: exec.Cancellation = .init(false),
+spend: m.Spend = .{},
 target: ?Target = null,
 steering: [steering_bound]Mail.Input = undefined,
 cancel_idle: bool = false,
@@ -589,12 +590,37 @@ const ModelJob = struct {
     input: provider.codec.Input,
     t: tr.Ticket,
     out: anyerror!tr.Outcome = error.NotStarted,
+    sent: std.atomic.Value(bool) = .init(false),
 
     fn run(j: *ModelJob) void {
         defer j.pub_.end(.model);
+        j.t.sent = &j.sent;
         j.out = j.pub_.rt.link.attempt(j.a, j.budget, j.input, j.t, .{ .ptr = &j.pub_, .notify = Publish.notify });
     }
 };
+
+fn attemptUsage(result: anyerror!tr.Outcome, sent: bool, price: ?m.Price) ?m.MeterSnapshot {
+    const usage = if (result) |out| switch (out) {
+        .complete => |v| v.usage,
+        .failed => |f| f.usage orelse {
+            if (!sent or f.why.handshake or f.why.kind == .http or f.why.status != 0) return null;
+            return .{};
+        },
+    } else |_| return if (sent) .{} else null;
+    var u: m.MeterSnapshot = .{ .input = usage.input_tokens, .cached = usage.cachedTokens() orelse 0, .output = usage.output_tokens, .context = usage.input_tokens };
+    if (price) |p| p.charge(&u, usage.cachedTokens() != null);
+    return u;
+}
+
+fn charge(r: *Runtime, job: *ModelJob) void {
+    const u = attemptUsage(job.out, job.sent.load(.acquire), r.opts.price) orelse return;
+    const complete = if (job.out) |*out| blk: {
+        if (out.* == .complete) out.complete.model.usage = u;
+        break :blk out.* == .complete;
+    } else |_| false;
+    r.spend.include(u, complete);
+    if (r.observer.turn_meter) |meter| meter.include(u, complete);
+}
 
 const ExecJob = struct {
     pub_: Publish,
@@ -969,16 +995,15 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                     .store = r.opts.store,
                 },
             };
-            var f = try r.io.concurrent(ModelJob.run, .{&job});
-            _ = try r.wait(key, .model, &f);
+            {
+                var f = try r.io.concurrent(ModelJob.run, .{&job});
+                defer r.charge(&job);
+                _ = try r.wait(key, .model, &f);
+            }
             // Observe the joined stream, not a (possibly dropped) preview. Both
             // complete and sealed-only plans live until this attempt is released.
             batch.planned = if (job.out) |*out| switch (out.*) {
-                .complete => |*v| blk: {
-                    if (r.opts.price) |p| p.charge(&v.model.usage, v.usage.cachedTokens() != null);
-                    if (r.observer.turn_meter) |meter| meter.include(v.model.usage);
-                    break :blk v.model.tool_calls;
-                },
+                .complete => |*v| v.model.tool_calls,
                 .failed => |failure| failure.partial.tool_calls,
             } else |_| &.{};
             if (r.takeTarget()) |nav| return r.reconcileTo(nav, &batch);
@@ -1405,6 +1430,38 @@ const TestTrace = struct {
         }
     }
 };
+
+test "HTTP 500, remote status and failed handshake cost nothing" {
+    for ([_]provider.segment.Failure{ .{ .kind = .http, .status = 500 }, .{ .kind = .remote, .status = 429 }, .{ .kind = .drop, .handshake = true } }) |why| {
+        try std.testing.expect(attemptUsage(.{ .failed = .{ .why = why, .partial = .{} } }, true, null) == null);
+    }
+}
+
+test "an unwritten request is not charged" {
+    try std.testing.expect(attemptUsage(error.WriteFailed, false, null) == null);
+}
+
+test "a drop or cancellation after send makes spend unknown even after a priced retry" {
+    for ([_]provider.segment.Failure{ .{ .kind = .drop }, .{ .kind = .canceled }, .{ .kind = .incomplete } }) |why| {
+        var spend: m.Spend = .{};
+        spend.include(attemptUsage(.{ .failed = .{ .why = why, .partial = .{} } }, true, null).?, false);
+        spend.include(.{ .cost_microusd = 3 }, true);
+        try std.testing.expect(spend.cost_microusd == null);
+        try std.testing.expectEqual(1, spend.turns);
+    }
+}
+
+test "a Zig error after send without an Outcome costs unknown" {
+    try std.testing.expect(attemptUsage(error.MissingTerminal, true, null).?.cost_microusd == null);
+}
+
+test "reported usage on failed and incomplete attempts overrides status and charges cached tokens" {
+    for ([_]provider.segment.Failure{ .{ .kind = .remote, .status = 500 }, .{ .kind = .incomplete } }) |why| {
+        const usage = attemptUsage(.{ .failed = .{ .why = why, .partial = .{}, .usage = .{ .input_tokens = 5, .input_tokens_details = .{ .cached_tokens = 4 }, .output_tokens = 2 } } }, true, .{ .input = 2 * m.Price.scale, .cached_input = m.Price.scale, .output = 3 * m.Price.scale }).?;
+        try std.testing.expectEqual(12, usage.cost_microusd.?);
+        try std.testing.expect(!usage.cost_estimated);
+    }
+}
 
 const TestPeer = struct {
     const t = std.testing;
@@ -2250,6 +2307,7 @@ test "clear posted during tool commit reaches the owner before a second SSE requ
         },
     }, false, .{ .ptr = &trace, .receive = Trace.observe });
     defer r.deinit();
+    r.opts.price = .{ .input = m.Price.scale, .output = m.Price.scale };
     trace.runtime = &r;
     const item =
         \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"true\"}"}
@@ -2259,6 +2317,8 @@ test "clear posted during tool commit reaches the owner before a second SSE requ
     try t.expectError(error.Canceled, r.run(.human, "go"));
     _ = try peer.await(t.io);
     try t.expect(trace.cleared and r.session.meta.head == .root and !r.session.active);
+    try t.expectEqual(2, r.spend.cost_microusd.?);
+    try t.expectEqual(1, r.spend.turns);
     try t.expectEqual(1, trace.sends);
     // TestPeer always closes the response: another request needs a second connection.
     var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN }};

@@ -26,6 +26,7 @@ pub const Fence = struct {
 pub const Ticket = struct {
     source: *Fence,
     generation: u64,
+    sent: ?*std.atomic.Value(bool) = null,
 
     pub fn check(t: Ticket) !void {
         if (t.source.serial.load(.acquire) != t.generation) return error.Canceled;
@@ -51,7 +52,7 @@ pub const Observer = struct {
     }
 };
 
-pub const Outcome = union(enum) { complete: codec.Complete, failed: struct { why: seg.Failure, partial: m.ModelTurn } };
+pub const Outcome = union(enum) { complete: codec.Complete, failed: struct { why: seg.Failure, partial: m.ModelTurn, usage: ?codec.Usage = null } };
 
 const Exchange = struct {
     stream: codec.Stream,
@@ -62,6 +63,8 @@ const Exchange = struct {
     result: ?Outcome = null,
 
     fn fail(x: *Exchange, f: seg.Failure) void {
+        // Preserve a decoded terminal response, not the receiver's teardown error.
+        if (x.stream.finished and x.result != null) return;
         var why = f;
         why.partial = x.stream.seen;
         x.result = .{ .failed = .{ .why = why, .partial = x.stream.partial() } };
@@ -90,8 +93,10 @@ const Exchange = struct {
             .none => {},
             .notice => |n| x.obs.emit(n),
             .completed => |v| x.result = .{ .complete = v },
-            .incomplete => x.fail(.{ .kind = .incomplete }),
-            .failed => |c| x.fail(.{ .kind = .remote, .code = c.code, .status = c.status }),
+            .failed => |c| {
+                x.fail(.{ .kind = if (c.incomplete) .incomplete else .remote, .code = c.code, .status = c.status });
+                x.result.?.failed.usage = c.usage;
+            },
         }
         x.advance(io);
     }
@@ -261,6 +266,7 @@ pub const Session = struct {
         if (is_ws) try o.req.sendBodiless() else {
             try t.check();
             try o.req.sendBodyComplete(@constCast(body));
+            if (t.sent) |sent| sent.store(true, .release);
         }
         var resp = try o.req.receiveHead(&.{});
         o.head = resp.head;
@@ -485,6 +491,7 @@ const Link = struct {
                 if (pending) |req| {
                     try req.t.create(l.io, conn.writer(), req.body);
                     try conn.flush();
+                    if (req.t.sent) |sent| sent.store(true, .release);
                 }
                 const now = Io.Clock.awake.now(l.io).toMilliseconds();
                 if (now >= d.ping_at) {

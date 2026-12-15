@@ -61,6 +61,26 @@ pub const ProgramStatus = union(enum) {
     @"error": struct { msg: ?[]const u8 = null },
 };
 
+pub const Spend = struct {
+    turns: u64 = 0,
+    input: u64 = 0,
+    cached: u64 = 0,
+    output: u64 = 0,
+    cost_microusd: ?u64 = 0,
+    estimated: bool = false,
+
+    pub fn include(s: *Spend, u: MeterSnapshot, completed: bool) void {
+        s.turns += @intFromBool(completed);
+        s.input +|= u.input;
+        s.cached +|= u.cached;
+        s.output +|= u.output;
+        s.estimated = s.estimated or u.cost_estimated;
+        s.cost_microusd = if (s.cost_microusd != null and u.cost_microusd != null)
+            std.math.add(u64, s.cost_microusd.?, u.cost_microusd.?) catch null
+        else null;
+    }
+};
+
 pub const Price = struct {
     /// Rates in billionths of a USD per million tokens.
     pub const scale = 1_000_000_000;

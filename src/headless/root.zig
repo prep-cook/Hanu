@@ -67,7 +67,7 @@ const View = struct {
     json: bool,
     stream_lock: Io.Mutex = .init,
     terminal_status: ?Status = null,
-    turn_usage: m.MeterSnapshot = .{},
+    turn_usage: m.Spend = .{},
     calls_in_batch: usize = 0,
     answer: std.ArrayList(u8) = .empty,
     // Execution is serial. Only retain the most recent call, never borrowed
