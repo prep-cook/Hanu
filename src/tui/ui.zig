@@ -160,7 +160,7 @@ pub fn listRow(pal: *const Palette, w: v.Window, y: u16, selected: bool, base: v
 }
 
 /// The state of one Progress line: its dot colour.
-pub const Line = enum { running, waiting, failed, idle };
+pub const Line = enum { running, waiting, failed, idle, done };
 
 pub fn dot(pal: *const Palette, s: Line) Mark {
     return .{ .glyph = glyph.call, .color = switch (s) {
@@ -168,6 +168,7 @@ pub fn dot(pal: *const Palette, s: Line) Mark {
         .waiting => pal.warning,
         .failed => pal.@"error",
         .idle => pal.muted,
+        .done => pal.success,
     } };
 }
 

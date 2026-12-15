@@ -45,18 +45,27 @@ const Key = struct {
     }
 };
 
-/// The selected line, by position among the top-level lines.
+/// The selected line, by ID: a line that finishes or moves never hands the
+/// selection or the follow view to another one.
+current: ?Key = null,
+/// The selected line's position in the last list.
 selected: usize = 0,
 /// The one expanded line, by ID.
 open: ?Key = null,
 /// Following the selected line's output.
 follow: bool = false,
+/// The first list row painted, and the rows the last paint had room for.
+top: usize = 0,
+page: usize = 1,
+/// Keep the selected line, and as much of its plan as fits, in view; a
+/// scroll lets the list move on its own until the selection moves again.
+reveal: bool = true,
 
 fn rank(s: kit.Line) u8 {
     return switch (s) {
         .running => 0,
         .waiting, .failed => 1,
-        .idle => 2,
+        .idle, .done => 2,
     };
 }
 
@@ -128,28 +137,72 @@ pub fn lines(a: A, ui: *const View, now: i64) !Lines {
     return .{ .list = list.items, .done = done };
 }
 
+/// A followed line gone from the list: its task finished and folded into
+/// `done`. The follow view keeps it, settled, with its last output.
+fn finished(a: A, ui: *const View, id: []const u8) !Line {
+    const task = m.task.Id.parse(id) catch null;
+    const title = if (task) |t| ui.taskTitle(t) orelse "" else "";
+    return .{ .id = try a.dupe(u8, id), .title = try Doc.single(a, title), .state = .done, .word = "done", .task = task };
+}
+
+/// Find the selected line by ID. Outside the follow view a line that is gone
+/// hands its place to the line now there; the follow view keeps it and
+/// returns false.
+fn locate(p: *Progress, ids: []const []const u8) bool {
+    if (p.current) |c| {
+        for (ids, 0..) |id, i| if (c.is(id)) {
+            p.selected = i;
+            return true;
+        };
+    }
+    p.selected = @min(p.selected, ids.len -| 1);
+    if (p.follow and p.current != null) return false;
+    p.current = if (ids.len != 0) Key.of(ids[p.selected]) else null;
+    return true;
+}
+
+fn pick(p: *Progress, ids: []const []const u8, i: usize) void {
+    p.selected = i;
+    p.current = if (i < ids.len) Key.of(ids[i]) else null;
+    p.reveal = true;
+}
+
+/// Move the list by `by` rows: PgUp/PgDn and the wheel.
+pub fn scroll(p: *Progress, by: i64) void {
+    p.reveal = false;
+    const n: usize = @intCast(@abs(by));
+    p.top = if (by < 0) p.top -| n else p.top +| n;
+}
+
 pub const Action = enum { none, close };
 
-pub fn key(p: *Progress, k: v.Key, count: usize, ids: []const []const u8) Action {
+/// `ids` are the lines now, in list order.
+pub fn key(p: *Progress, k: v.Key, ids: []const []const u8) Action {
+    const count = ids.len;
+    const here = p.locate(ids);
     if (p.follow) {
         if (k.codepoint == v.Key.escape) p.follow = false;
         if (k.matches('q', .{})) return .close;
-        if (k.matches('[', .{})) p.selected = if (p.selected == 0) count -| 1 else p.selected - 1;
-        if (k.matches(']', .{})) p.selected = if (p.selected + 1 >= count) 0 else p.selected + 1;
+        // A finished line's place already holds the next one.
+        if (k.matches('[', .{})) p.pick(ids, if (p.selected == 0) count -| 1 else p.selected - 1);
+        if (k.matches(']', .{})) p.pick(ids, if (!here) p.selected else if (p.selected + 1 >= count) 0 else p.selected + 1);
         return .none;
     }
     if (k.codepoint == v.Key.escape or k.matches('q', .{}) or k.matches('t', .{ .ctrl = true })) return .close;
     if (k.codepoint >= '1' and k.codepoint <= '9' and k.mods.ctrl == false and k.mods.alt == false) {
         const n: usize = @intCast(k.codepoint - '1');
-        if (n < count) p.selected = n;
+        if (n < count) p.pick(ids, n);
         return .none;
     }
     switch (k.codepoint) {
-        v.Key.up => p.selected -|= 1,
-        v.Key.down => p.selected = @min(p.selected + 1, count -| 1),
-        v.Key.enter => if (p.selected < ids.len) {
+        v.Key.up => p.pick(ids, p.selected -| 1),
+        v.Key.down => p.pick(ids, @min(p.selected + 1, count -| 1)),
+        v.Key.page_up => p.scroll(-@as(i64, @intCast(p.page))),
+        v.Key.page_down => p.scroll(@intCast(p.page)),
+        v.Key.enter => if (p.selected < count) {
             const id = ids[p.selected];
             p.open = if (p.open) |o| (if (o.is(id)) null else Key.of(id)) else Key.of(id);
+            p.reveal = true;
         },
         else => if (k.matches('o', .{}) and count != 0) {
             p.follow = true;
@@ -217,7 +270,7 @@ fn row(pal: *const theme.Palette, a: A, w: v.Window, y: u16, c: Cols, line: Line
             .running => pal.subtle,
             .waiting => pal.warning,
             .failed => pal.@"error",
-            .idle => pal.muted,
+            .idle, .done => pal.muted,
         };
         _ = pal.write(w, y, c.cell, line.word, .{ .fg = color, .bg = bg });
     }
@@ -244,6 +297,12 @@ fn expanded(p: *const Progress, line: Line) ?*const Todo {
     return if (o.is(line.id)) line.todo else null;
 }
 
+/// The window row of list row `r`, when it is in view.
+fn at(p: *const Progress, r: usize, top: u16) ?u16 {
+    if (r < p.top or r - p.top >= p.page) return null;
+    return top + @as(u16, @intCast(r - p.top));
+}
+
 pub fn render(p: *Progress, a: A, win: v.Window, ui: *View) !void {
     const pal = ui.palette();
     pal.canvas(win);
@@ -256,38 +315,49 @@ pub fn render(p: *Progress, a: A, win: v.Window, ui: *View) !void {
 /// Paint `all` as the list, or the selected line's follow view.
 pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64) !void {
     const pal = ui.palette();
-    p.selected = @min(p.selected, all.list.len -| 1);
-    if (p.follow) return renderFollow(a, win, ui, all.list[p.selected], now);
+    const ids = try a.alloc([]const u8, all.list.len);
+    for (all.list, ids) |line, *id| id.* = line.id;
+    const here = p.locate(ids);
+    if (p.follow) {
+        const line = if (here) all.list[p.selected] else try finished(a, ui, p.current.?.buf[0..p.current.?.len]);
+        return renderFollow(a, win, ui, line, now);
+    }
     if (win.height > 1) kit.header(pal, win, 0, "Progress", &.{try cost(a, ui)});
     if (win.height >= 4) kit.rule(pal, win, 1, pal.border, &.{});
     const footer = if (win.height >= 3) win.height - 1 else win.height;
     const top: u16 = @min(2, footer);
+    p.page = @max(1, footer - top);
     const c = Cols.of(win.width, all.list);
-    // Rows before the selected one scroll away when the list is taller than the window.
-    var rows: usize = 0;
+    // List rows: each line, its plan when expanded, then the done row.
+    var total: usize = 0;
     var first: usize = 0;
+    var last: usize = 0;
     for (all.list, 0..) |line, i| {
-        if (i == p.selected) {
-            const room = footer -| top;
-            if (rows + 1 > room) first = rows + 1 - room;
-        }
-        rows += 1 + if (p.expanded(line)) |todo| todo.items.items.len else 0;
+        if (i == p.selected) first = total;
+        total += 1 + if (p.expanded(line)) |todo| todo.items.items.len else 0;
+        if (i == p.selected) last = total;
     }
-    var y: i64 = @as(i64, top) - @as(i64, @intCast(first));
+    total += @intFromBool(all.done != 0);
+    if (p.reveal) {
+        if (last > p.top + p.page) p.top = last - p.page;
+        p.top = @min(p.top, first);
+    }
+    p.top = @min(p.top, total -| p.page);
+    var r: usize = 0;
     for (all.list, 0..) |line, i| {
-        if (y >= footer) break;
-        if (y >= top) {
-            const yy: u16 = @intCast(y);
-            const bg = kit.listRow(pal, win, yy, i == p.selected, .default);
-            try row(pal, a, win, yy, c, line, i, bg);
+        if (p.at(r, top)) |y| {
+            const bg = kit.listRow(pal, win, y, i == p.selected, .default);
+            try row(pal, a, win, y, c, line, i, bg);
         }
-        y += 1;
+        r += 1;
         if (p.expanded(line)) |todo| for (0..todo.items.items.len) |n| {
-            if (y >= top and y < footer) try planItem(pal, a, win, @intCast(y), c, todo, n, now);
-            y += 1;
+            if (p.at(r, top)) |y| try planItem(pal, a, win, y, c, todo, n, now);
+            r += 1;
         };
     }
-    if (all.done != 0 and y >= top and y < footer) _ = kit.dim(pal, win, @intCast(y), c.title, try a.print("{d} done", .{all.done}));
+    if (all.done != 0) if (p.at(r, top)) |y| {
+        _ = kit.dim(pal, win, y, c.title, try a.print("{d} done", .{all.done}));
+    };
     if (footer == win.height) return;
     const end = kit.hints(pal, win, footer, 1, &.{ "1-9 jump", "enter open", "o follow" }, .default);
     _ = kit.hintsRight(pal, win, footer, &.{"esc"}, end + 2, .default);
@@ -316,6 +386,7 @@ fn taskTail(pal: *const theme.Palette, a: A, w: v.Window, ui: *View, line: Line,
     const mk = kit.mark(pal, switch (line.state) {
         .running => .running,
         .failed => .failed,
+        .done => .done,
         .waiting, .idle => .pending,
     });
     _ = pal.write(w, 0, 0, mk.glyph, .{ .fg = mk.color });
@@ -382,7 +453,8 @@ fn testTasks() rt.TaskViews {
 }
 
 fn testView(a: A) !View {
-    var ui: View = .{ .a = a, .io = std.testing.io, .host = "h", .model = "m", .effort = "low", .tasks = testTasks() };
+    var ui: View = .{ .a = a, .io = std.testing.io, .host = "h", .model = "m", .effort = "low" };
+    try ui.setTasks(testTasks());
     try ui.update(.{ .user = "split the billing module" });
     try ui.update(.{ .status = .{ .working = .{} } });
     ui.began = 0;
@@ -462,18 +534,18 @@ test "progress keys: 1-9 jump, arrows select, enter opens one line at a time wit
     const all = try lines(a, &ui, 110_000);
     const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
     var p: Progress = .{};
-    try t.expectEqual(Action.none, p.key(.{ .codepoint = '3' }, 5, &ids));
+    try t.expectEqual(Action.none, p.key(.{ .codepoint = '3' }, &ids));
     try t.expectEqual(2, p.selected);
-    _ = p.key(.{ .codepoint = '9' }, 5, &ids);
+    _ = p.key(.{ .codepoint = '9' }, &ids);
     try t.expectEqual(2, p.selected);
-    _ = p.key(.{ .codepoint = v.Key.down }, 5, &ids);
-    _ = p.key(.{ .codepoint = v.Key.down }, 5, &ids);
-    _ = p.key(.{ .codepoint = v.Key.down }, 5, &ids);
+    _ = p.key(.{ .codepoint = v.Key.down }, &ids);
+    _ = p.key(.{ .codepoint = v.Key.down }, &ids);
+    _ = p.key(.{ .codepoint = v.Key.down }, &ids);
     try t.expectEqual(4, p.selected);
-    _ = p.key(.{ .codepoint = '1' }, 5, &ids);
-    _ = p.key(.{ .codepoint = v.Key.up }, 5, &ids);
+    _ = p.key(.{ .codepoint = '1' }, &ids);
+    _ = p.key(.{ .codepoint = v.Key.up }, &ids);
     try t.expectEqual(0, p.selected);
-    _ = p.key(.{ .codepoint = v.Key.enter }, 5, &ids);
+    _ = p.key(.{ .codepoint = v.Key.enter }, &ids);
     try t.expect(p.open.?.is("main"));
     const w = try testWindow(a, 100, 14);
     try p.paint(a, w, &ui, all, 110_000);
@@ -490,12 +562,80 @@ test "progress keys: 1-9 jump, arrows select, enter opens one line at a time wit
     try t.expect(w.readCell(@intCast(title), 4).?.style.bold);
     try t.expect(mem.find(u8, rows[6], "bg-4-1-2") != null);
     // Opening another line closes the first.
-    _ = p.key(.{ .codepoint = '2' }, 5, &ids);
-    _ = p.key(.{ .codepoint = v.Key.enter }, 5, &ids);
+    _ = p.key(.{ .codepoint = '2' }, &ids);
+    _ = p.key(.{ .codepoint = v.Key.enter }, &ids);
     try t.expect(p.open.?.is("bg-4-1-2"));
-    _ = p.key(.{ .codepoint = v.Key.enter }, 5, &ids);
+    _ = p.key(.{ .codepoint = v.Key.enter }, &ids);
     try t.expectEqual(null, p.open);
-    try t.expectEqual(Action.close, p.key(.{ .codepoint = v.Key.escape }, 5, &ids));
+    try t.expectEqual(Action.close, p.key(.{ .codepoint = v.Key.escape }, &ids));
+}
+
+test "progress follow keeps its line by ID when the task finishes and the list shifts" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui = try testView(a);
+    const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
+    var p: Progress = .{};
+    _ = p.key(.{ .codepoint = '2' }, &ids);
+    _ = p.key(.{ .codepoint = 'o' }, &ids);
+    const w = try testWindow(a, 100, 12);
+    try p.paint(a, w, &ui, try lines(a, &ui, 110_000), 110_000);
+    try t.expect(mem.startsWith(u8, (try screenRows(a, w))[0], " bg-4-1-2  zig build"));
+    // The followed task settles and folds into `done`; another line takes its place in the list.
+    ui.tasks[1].?.state = .ready;
+    try p.paint(a, w, &ui, try lines(a, &ui, 111_000), 111_000);
+    try t.expect(mem.startsWith(u8, (try screenRows(a, w))[0], " bg-4-1-2  zig build"));
+}
+
+test "progress follow paints a task archive's last rows, a carriage return redrawing its line" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ui = try testView(a);
+    ui.session_dir = tmp.dir;
+    var path: [128]u8 = undefined;
+    const name = try m.task.archivePath(&path, "bg-4-1-2");
+    try tmp.dir.createDirPath(t.io, std.fs.path.dirname(name).?);
+    var log: std.ArrayList(u8) = .empty;
+    for (1..40) |i| try log.print(a, "line {d}\n", .{i});
+    try log.appendSlice(a, "Compiling 1/9\rCompiling 9/9\n\n");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = log.items });
+    const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
+    var p: Progress = .{};
+    _ = p.key(.{ .codepoint = '2' }, &ids);
+    _ = p.key(.{ .codepoint = 'o' }, &ids);
+    const w = try testWindow(a, 60, 8);
+    try p.paint(a, w, &ui, try lines(a, &ui, 110_000), 110_000);
+    const rows = try screenRows(a, w);
+    try t.expect(mem.find(u8, rows[2], "Bash(zig build)") != null);
+    try t.expectEqualStrings(kit.glyph.elbow ++ "  line 37", mem.trim(u8, rows[3], " "));
+    for ([_][]const u8{ "line 38", "line 39", "Compiling 9/9" }, rows[4..7]) |want, got| try t.expectEqualStrings(want, mem.trim(u8, got, " "));
+}
+
+test "progress scrolls an expanded plan longer than the window to its last item" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui = try testView(a);
+    var plan: std.ArrayList(u8) = .empty;
+    for (0..20) |i| try plan.print(a, "- [{s}] step {d}\n", .{ if (i == 0) ">" else " ", i + 1 });
+    try ui.setTodo(plan.items, 60_000);
+    const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
+    var p: Progress = .{};
+    _ = p.key(.{ .codepoint = v.Key.enter }, &ids);
+    const w = try testWindow(a, 80, 10);
+    try p.paint(a, w, &ui, try lines(a, &ui, 110_000), 110_000);
+    for (0..3) |_| _ = p.key(.{ .codepoint = v.Key.page_down }, &ids);
+    try p.paint(a, w, &ui, try lines(a, &ui, 110_000), 110_000);
+    var found = false;
+    for (try screenRows(a, w)) |r| found = found or mem.find(u8, r, "step 20") != null;
+    try t.expect(found);
 }
 
 test "progress follow: o follows the selected line, [ ] move between lines, esc goes back" {
@@ -509,7 +649,7 @@ test "progress follow: o follows the selected line, [ ] move between lines, esc 
     const all = try lines(a, &ui, 110_000);
     const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
     var p: Progress = .{};
-    _ = p.key(.{ .codepoint = 'o' }, 5, &ids);
+    _ = p.key(.{ .codepoint = 'o' }, &ids);
     try t.expect(p.follow);
     const w = try testWindow(a, 100, 12);
     try p.paint(a, w, &ui, all, 110_000);
@@ -520,17 +660,17 @@ test "progress follow: o follows the selected line, [ ] move between lines, esc 
     for (rows[2..11]) |r| found = found or mem.find(u8, r, "Bash(zig build test --test-filter export)") != null;
     try t.expect(found);
     try t.expectEqualStrings(" read-only · live", rows[11]);
-    _ = p.key(.{ .codepoint = ']' }, 5, &ids);
+    _ = p.key(.{ .codepoint = ']' }, &ids);
     try t.expectEqual(1, p.selected);
     try p.paint(a, w, &ui, all, 110_000);
     rows = try screenRows(a, w);
     try t.expect(mem.startsWith(u8, rows[0], " bg-4-1-2  zig build"));
     try t.expect(mem.find(u8, rows[2], "Bash(zig build)") != null);
     try t.expectEqualStrings(kit.glyph.elbow ++ "  running", mem.trim(u8, rows[3], " "));
-    _ = p.key(.{ .codepoint = '[' }, 5, &ids);
-    _ = p.key(.{ .codepoint = '[' }, 5, &ids);
+    _ = p.key(.{ .codepoint = '[' }, &ids);
+    _ = p.key(.{ .codepoint = '[' }, &ids);
     try t.expectEqual(4, p.selected);
-    try t.expectEqual(Action.none, p.key(.{ .codepoint = v.Key.escape }, 5, &ids));
+    try t.expectEqual(Action.none, p.key(.{ .codepoint = v.Key.escape }, &ids));
     try t.expect(!p.follow);
-    try t.expectEqual(Action.close, p.key(.{ .codepoint = v.Key.escape }, 5, &ids));
+    try t.expectEqual(Action.close, p.key(.{ .codepoint = v.Key.escape }, &ids));
 }

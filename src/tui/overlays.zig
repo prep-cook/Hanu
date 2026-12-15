@@ -154,7 +154,7 @@ pub fn progressView(ui: *View) O {
     return .{ .kind = .progress, .a = ui.a, .view = ui };
 }
 
-/// The visible line count and IDs, for keys that select or open one.
+/// The visible lines' IDs, for keys that select, open or follow one.
 fn progressKey(o: *O, k: v.Key, pasted: bool) !Action {
     if (pasted) return .none;
     const ui = o.view.?;
@@ -163,7 +163,7 @@ fn progressKey(o: *O, k: v.Key, pasted: bool) !Action {
     const all = try Progress.lines(ar.allocator(), ui, ui.now());
     const ids = try ar.allocator().alloc([]const u8, all.list.len);
     for (all.list, ids) |line, *id| id.* = line.id;
-    return switch (o.progress.key(k, all.list.len, ids)) {
+    return switch (o.progress.key(k, ids)) {
         .none => .none,
         .close => .close,
     };
@@ -332,7 +332,7 @@ fn syncTop(o: *O) void {
 
 pub fn scroll(o: *O, by: i64) !void {
     if (o.kind == .transcript) return o.view.?.scroll(by);
-    if (o.kind == .progress) return;
+    if (o.kind == .progress) return o.progress.scroll(by);
     try o.refresh();
     o.find.moved();
     const pos = if (o.picker()) &o.selected else &o.top;
