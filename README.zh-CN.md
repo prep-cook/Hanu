@@ -49,7 +49,7 @@ hanu config show                        # 列出每项设置及设定它的层
 | Bash 日志 | `Ctrl+P` 单次调用打开 Pager，多次调用打开 `/logs`。`/logs` 中 `f` 筛选失败/异常，`/` 实时过滤，`↑`/`↓` 选择，`Enter` 打开，`c` 查看完整命令，`b`/`Esc` 返回。Pager 中 `/` 搜索，`Home`/`End` 跳到首尾 512 KiB。 |
 | 复制与链接 | 主视图的鼠标选择和 `Cmd`/`Ctrl`+点击链接由终端处理。全窗口视图中，左键拖选、双击或三击松手时经 OSC 52 复制，`y` 复制选区或已载入文本；`/copy`、`/copy code`、`/copy bash` 分别复制最近回答、代码块和完整 Bash 输出。`Ctrl`+点击打开链接（macOS 用 `open`，Linux 用 `xdg-open`，SSH 或无图形环境回退为 OSC 52 复制）。 |
 | 分支与恢复 | `/rewind` 打开边界选择器（`Enter` 确认），`/rewind ID` 直接跳转，`/branch NAME [ID]` 新建或切换分支，`/clear` 回到根，`/ack-effects` 解锁崩溃遗留副作用。 |
-| Advisor 后台任务 | 仅交互式 `hanu advisor`：模型在 Bash 内通过 `hanu task watch [--timeout-s N] -- '<cmd>'`、`task ls`、`task cancel ID` 管理最多 4 个隔离槽，并按额度自动唤醒（每个用户周期 6 次请求 + 快退熔断）。用户用 `/bg [ls\|cancel ID\|cancel all]` 查看或中止，用 `/pager bg-…` 查看归档。 |
+| Advisor 后台任务 | 仅交互式 `hanu advisor`：模型在 Bash 内通过 `hanu task watch --timeout-s N -- '<cmd>'`（N 必填，1–86400）、`task ls`、`task cancel ID` 管理最多 4 个隔离槽，并按额度自动唤醒（每个用户周期 6 次请求 + 快退熔断）。用户用 `/bg [ls\|cancel ID\|cancel all]` 查看或中止，用 `/pager bg-…` 查看归档。这样启动的 worker Hanu 使用自己的密钥：在用户配置中设置 `worker_api_key_env`（或 `HANU_WORKER_API_KEY_ENV`），值为保存该密钥的环境变量名。Bash 可以读取该密钥，父层密钥不会进入 Bash，worker 也不会再向下传递。 |
 | 控制、主题与帮助 | `/retry` 查询状态，`/retry on` / `/retry off` 切换自动重试，`/segment` 重置连接段。忙时 `Esc` / `Ctrl+C` 或 `/cancel` 取消（`/` 弹窗打开时 `Esc` 先关闭弹窗）；空闲时 `Ctrl+C` 清草稿，空输入 1.5 秒内双 `Ctrl+C` 或 `/exit` 退出。`/theme` 按内置与用户主题循环，`/theme NAME` 直接选择或热重载（只影响本地重绘，忙时可用）。`/image PATH` 预览本地图片，不写入模型上下文；助手回复中的本地 Markdown 图片自动渲染。`/` 打开分组命令弹窗（`Tab` 补全，`Enter` 执行，`Esc` 关闭）；`/skill NAME` 请求已索引 Skill；`/help` 查看快捷键。 |
 
 ## 会话与恢复
