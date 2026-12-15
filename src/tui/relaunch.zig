@@ -11,7 +11,7 @@ const eql = std.mem.eql;
 
 /// Options of an interactive run that take no value; every other option
 /// takes one. A test in src/app/cli.zig keeps this in step with the parser.
-pub const switches = [_][]const u8{ "-c", "--continue", "--json-events", "--hard-limits", "--store", "--no-store", "--auto-retry", "--no-auto-retry" };
+pub const switches = [_][]const u8{ "-c", "--continue", "--json-events", "--hard-limits", "--no-handoff", "--handoff-note", "--no-handoff-note", "--store", "--no-store", "--auto-retry", "--no-auto-retry" };
 
 /// What chose or started the session being left.
 const chosen = [_][]const u8{ "-c", "--continue", "--resume", "--resume-project", "-n", "--name", "--session-id", "-p" };

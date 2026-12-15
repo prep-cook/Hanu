@@ -364,7 +364,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         if (env.get("HANU_RETRY_MAX")) |v| s.retry.max_attempts = try std.fmt.parseUnsigned(u8, v, 10);
         if (env.get("HANU_RETRY_MAX_DELAY_MS")) |v| s.retry.max_delay_ms = try std.fmt.parseUnsigned(u32, v, 10);
         if (env.get("HANU_STORE")) |v| s.store = try parseBool(v);
-        if (env.get("HANU_HANDOFF_NOTE")) |v| s.handoff_note = if (mem.eql(u8, v, "on")) true else if (mem.eql(u8, v, "off")) false else return error.InvalidBoolean;
+        if (env.get("HANU_HANDOFF_NOTE")) |v| s.handoff_note = try parseBool(v);
         if (env.get("HANU_WS_SOFT_TTL_S")) |v| s.ws_soft_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
         if (env.get("HANU_WS_IDLE_TTL_S")) |v| s.ws_idle_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
     }
@@ -374,10 +374,6 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         const arg = flags[i];
         if (mem.eql(u8, arg, "--auto-retry") or mem.eql(u8, arg, "--no-auto-retry")) {
             s.retry.enabled = mem.eql(u8, arg, "--auto-retry");
-            continue;
-        }
-        if (mem.eql(u8, arg, "--handoff-note") or mem.eql(u8, arg, "--no-handoff-note")) {
-            s.handoff_note = mem.eql(u8, arg, "--handoff-note");
             continue;
         }
         if (mem.eql(u8, arg, "--store") or mem.eql(u8, arg, "--no-store")) {

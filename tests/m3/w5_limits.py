@@ -133,7 +133,7 @@ with Lab('hard-no-note', lambda *_: ([complete('one', tool('hard', 'test -z "${H
     assert json.loads(pathlib.Path(rows[-1]['result']['handoff']['json']).read_text())['commands'][0]['exit_code'] == 0
 
 with Lab('note-only', handover) as lab:
-    os.environ['HANU_HANDOFF_NOTE'] = 'on'
+    os.environ['HANU_HANDOFF_NOTE'] = 'true'
     rows = lab.cli(*args, '--max-turns', '1', '--no-handoff', '--handoff', 'notes')
     del os.environ['HANU_HANDOFF_NOTE']
     assert rows[0]['start']['handoff_note'] and rows[-1]['result']['handoff'] is None

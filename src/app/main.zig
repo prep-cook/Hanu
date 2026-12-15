@@ -196,7 +196,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
         .heartbeat_ms = parsed.heartbeat_ms,
         .handoff = parsed.handoff,
         .handoff_dir = parsed.handoff_dir,
-        .handoff_note = cfg.settings.handoff_note,
+        .handoff_note = parsed.handoff_note orelse cfg.settings.handoff_note,
         .out = out,
         .err = err_writer,
     }) catch |err| {
