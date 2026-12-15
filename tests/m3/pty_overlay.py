@@ -6,17 +6,25 @@ from fixture import Lab, Terminal, answer, complete, exe, locate, outputs, proje
 
 
 def main():
-    setup();(project/'bounded').mkdir()
+    setup()
+    cases={'bounded':check_bounded,'links':check_links,'selection':check_selection,'hierarchy':check_hierarchy}
+    for name in sys.argv[1:] or cases:
+        cases[name]()
+
+
+def check_bounded():
+    (project/'bounded').mkdir()
     cmd="""cd bounded && python3 -c 'import sys; w=sys.stdout.buffer.write; w(b"\\x1b]2;UNTRUSTED-CAPTION\\x07"); [w(("line-%05d " % i + ("\\x1b[1mFail\\x1b[0med" if i in (10200,18500) else "b"*48) + "\\n").encode()) for i in range(20000)]; w(b"UNIQUE-REAL-EOF\\n")'"""
     def reply(b,i,c):return [complete(str(i),tool('big',cmd) if i==1 else answer('finished'))],False
     with Lab('bound',reply) as lab:
         with Terminal('bounded') as term:
             idle=term.raw.index(term.osc('idle'))
-            assert b'\x1b_Gi=31,' in term.raw[:idle] and b'Ask a question' in term.raw[:idle] and b'\x1b[?2026l' in term.raw[:idle]
+            assert b'\x1b_Gi=31,' in term.raw[:idle] and b'Message Hanu' in term.raw[:idle] and b'\x1b[?2026l' in term.raw[:idle]
+            assert b'\x1b[?1049h' not in term.raw[:idle]  # inline on the primary screen
             term.submit('BIG');sd=locate();log=next((sd/'artifacts').glob('*.log'));size=log.stat().st_size;cap=512*1024;assert size>2*cap
             def key(data,marker):
                 at=len(term.raw);os.write(term.fd,data);term.until(at,[marker]);return bytes(term.raw[at:])
-            page=len(term.raw);key(b'/pag\t\r',b'512 KiB');assert b'bytes 0..524288' in term.raw[page:];assert b'UNTRUSTED-CAPTION' not in term.raw[page:] and b'\x1b]2;UNTRUSTED-CAPTION' not in term.raw
+            page=len(term.raw);key(b'/pag\t\r',b'512 KiB');assert b'bytes 0..524288' in term.raw[page:] and b'\x1b[?1049h' in term.raw[page:];assert b'UNTRUSTED-CAPTION' not in term.raw[page:] and b'\x1b]2;UNTRUSTED-CAPTION' not in term.raw
             tick=b'\x1b[?2026l'
             term.until(term.raw.index(b'512 KiB',page),[tick])
             def first_line(tail=False,offset=0):
@@ -50,9 +58,11 @@ def main():
             matched(10200);key(b'n',tick);matched(18500);key(b'N',tick);matched(10200)
             print('middle window via PgDn + wheel; pasted /failed, n, N: 10200 18500 10200',flush=True)
             key(b'\x1b[F',tick);assert first_line(tail=True)>19900
-            key(b'\x1b[H',tick);assert first_line()==0;key(b'q',b'Hanu')
+            key(b'\x1b[H',tick);assert first_line()==0;assert b'\x1b[?1049l' in key(b'q',b'Hanu')
             assert b'\x1b]52;' not in key(b'/copy bash\r', b'OSC 52 limit is 1 MiB')
-            key(b'\x0f',b'UNIQUE-REAL-EOF');key(b'\x1b[H','L · End ↓'.encode())
+            # Ctrl+O: the transcript viewer, every cell expanded, on the alternate screen.
+            viewer=key(b'\x0f',b'UNIQUE-REAL-EOF');assert b'\x1b[?1049h' in viewer and b'1006h' in viewer and b'mTranscript' in viewer
+            key(b'\x1b[H','L · End ↓'.encode());closed=key(b'q',b'\x1b[?1049l');term.until(len(term.raw)-len(closed),[b'Message Hanu'])
             key(b'/help\r', b'/rewind [ID]')
             help_at=len(term.raw);termios.tcsetwinsize(term.fd,(33,112));term.until(help_at,[b'n/N next/previous'])
             assert b'/theme [main|moon|dawn|mist]' in term.raw[help_at:]
@@ -70,9 +80,6 @@ def main():
             def truecolor(frame,name):
                 tool_bg,text=colors[name]
                 assert b'\x1b[48;2;'+tool_bg+b'm' not in frame and b'\x1b[38;2;'+text+b'm' in frame
-                if name==b'mist':
-                    user=frame[:frame.index(b'BIG')]
-                    assert b'\x1b[48;2;212;228;244m' in user and b'\x1b[38;2;30;75;107m' in user
                 assert b'\x1b[48:2:' not in frame and b'\x1b[38:2:' not in frame
             truecolor(term.raw,b'moon')
             def switch(keys,name):
@@ -84,6 +91,13 @@ def main():
                 at=len(term.raw);os.write(term.fd,b'\r');hint=b'theme: '+name
                 term.until(at,[hint]);term.until(term.raw.index(hint,at),[tick])
                 truecolor(term.raw[at:],name)
+                if name==b'mist':
+                    # Committed rows keep their colors; the viewer repaints the user cell.
+                    at=len(term.raw);os.write(term.fd,b'\x0f');term.until(at,[b'mTranscript']);term.until(term.raw.index(b'mTranscript',at),[tick])
+                    at=len(term.raw);os.write(term.fd,b'\x1b[H');term.until(at,[b'BIG']);term.until(term.raw.index(b'BIG',at),[tick])
+                    user=term.raw[at:term.raw.index(b'BIG',at)]
+                    assert b'\x1b[48;2;212;228;244m' in user and b'\x1b[38;2;30;75;107m' in user
+                    at=len(term.raw);os.write(term.fd,b'q');term.until(at,[b'\x1b[?1049l']);term.until(term.raw.index(b'\x1b[?1049l',at),[tick])
             for name in (b'dawn',b'mist',b'main',b'moon'):switch(b'/theme',name)
             switch(b'/theme da\t',b'dawn');switch(b'/theme mi\t',b'mist')
             themes=pathlib.Path(os.environ['XDG_CONFIG_HOME'])/'hanu/themes';themes.mkdir(parents=True)
@@ -93,13 +107,12 @@ def main():
             assert len(lab.wires)==2
             write_png(project/'bounded'/'pair.png')
             at=term.submit('/image pair.png',None);term.until(at,['▀'.encode()]);term.until(at,[tick])
-            upload=b'\x1b_Gf=24,s=2,v=2,i=1;';placement=b'\x1b_Ga=p,i=1'
-            assert upload not in term.raw
-            at=len(term.raw);os.write(term.fd,b'\x1b_Gi=31;OK\x1b\\');term.until(at,[placement]);term.until(at,[tick])
-            assert term.raw.count(upload)==1 and term.raw.count(placement)==1
-            os.write(term.fd,b'\x1b_Gi=1;OK\x1b\\');term.pump(.2)
-            assert term.raw.count(placement)==1  # no placement ACK -> repaint loop
-            at=term.submit('/clear','idle');term.until(at,[b'\x1b_Ga=d,d=I,i=1;']);assert len(lab.wires)==2
+            # The main view prints a half-block raster: even after the terminal answers the
+            # Kitty query, nothing is uploaded or placed there.
+            os.write(term.fd,b'\x1b_Gi=31;OK\x1b\\');term.pump(.3)
+            at=term.submit('/clear','idle');term.until(at,[tick])
+            assert b'\x1b_Gf=' not in term.raw and b'\x1b_Ga=p' not in term.raw and b'\x1b_Ga=T' not in term.raw
+            assert len(lab.wires)==2
         # Invalid selections must fail before entering the alternate screen.
         (themes/'moon.json').write_text('{')
         master,slave=os.openpty()
@@ -113,10 +126,7 @@ def main():
                     assert sd.is_dir() and set(sd.parent.iterdir())==prior
         finally:
             os.close(slave);os.close(master)
-        print('real PTY: Tab opened three modals; bounded 512 KiB, both wheel directions, Home/End, Esc/q resumed OSC 7/2, first frame before idle, semicolon RGB on moon/dawn/mist/main/moon, distinct mist user colors, dawn/mist/user JSON Tab, invalid startup rejected, Kitty opt-in and cleanup; no extra creates',flush=True)
-    check_links()
-    check_selection()
-    check_hierarchy()
+        print('real PTY: Tab opened three modals; bounded 512 KiB, both wheel directions, Home/End, Esc/q resumed OSC 7/2, first frame before idle, semicolon RGB on moon/dawn/mist/main/moon, distinct mist user colors, dawn/mist/user JSON Tab, invalid startup rejected, half-block /image without Kitty upload; no extra creates',flush=True)
 
 def check_links():
     # All PATH entries, environment changes, processes and files are private to namespace.sh.
@@ -155,14 +165,21 @@ sys.exit(int(pathlib.Path('{release}').read_text() or 0))
                 assert links[2][1].startswith(b'file://') and links[2][1].endswith(b'/tmp/project/a%20b#L7'),links
                 def send(data,marker):
                     start=len(term.raw);os.write(term.fd,data);term.until(start,[marker]);return start
-                send(b'\x1b[<35;1;5M',b'\x1b]22;pointer\x1b\\')
+                # Mouse reporting is off in the main view: hover and Ctrl-click in the viewer.
+                at=send(b'\x0f',b'mTranscript');term.until(term.raw.index(b'mTranscript',at),[tick])
+                y,row=next((y,r) for y,r in enumerate(term.screen.lines(),1) if '◆ open' in r)
+                x=row.index('open')+1;click=f'\x1b[<16;{x};{y}M'.encode();viewer=[True]
+                def close():
+                    if viewer.pop() if viewer else False:send(b'q',b'\x1b[?1049l')
+                send(f'\x1b[<35;{x};{y}M'.encode(),b'\x1b]22;pointer\x1b\\')
                 if case=='local':
                     # Both vaxis screens are replaced, but OSC 22 is terminal state.
                     for rows,shape in ((5,b'default'),(32,b'pointer')):
                         at=len(term.raw);termios.tcsetwinsize(term.fd,(rows,111))
                         term.until(at,[b'\x1b]22;'+shape+b'\x1b\\'])
                 if case in ('local','failed','superseded','limit','shutdown'):
-                    at=send(click,b'opening '+url)
+                    # A cell diff may skip the space between "opening" and the URL.
+                    at=send(click,b'opening');term.until(at,[url])
                     wait(lambda:receipt.exists() and receipt.stat().st_size,'opener argv')
                     pid,argv=json.loads(receipt.read_text());proc=pathlib.Path('/proc')/str(pid)
                     assert argv==[url.decode()] and proc.exists() and b'opened ' not in term.raw[at:]
@@ -171,9 +188,9 @@ sys.exit(int(pathlib.Path('{release}').read_text() or 0))
                     if case=='limit':
                         send(click*4,b'Link opener busy')
                         wait(lambda:receipt.read_text().count('\n')==4,'four openers')
-                    if case=='superseded': send(b'/copy\r',b'copied ')
+                    if case=='superseded': close();send(b'/copy\r',b'copied ')
                     at=len(term.raw)
-                    if case=='shutdown': term.exit()
+                    if case=='shutdown': close();term.exit()
                     else:
                         ready=release.with_suffix('.tmp')
                         ready.write_text('1' if case in ('failed','superseded') else '0');ready.rename(release)
@@ -182,7 +199,7 @@ sys.exit(int(pathlib.Path('{release}').read_text() or 0))
                         children=[pathlib.Path('/proc')/str(json.loads(line)[0]) for line in receipt.read_text().splitlines()]
                         assert len(children)==4
                         wait(lambda:not any(p.exists() for p in children),'all four reaped')
-                        release.unlink();send(click,b'opening ')
+                        release.unlink();send(click,b'opening')
                         wait(lambda:receipt.read_text().count('\n')==5,'slot reused')
                         release.touch()
                     if case in ('local','failed','superseded'):
@@ -204,6 +221,7 @@ sys.exit(int(pathlib.Path('{release}').read_text() or 0))
                         for _ in range(4): send(click,clip)
                         assert term.raw.count(clip)==5
                     assert not any(p.read_text().strip() for p in pathlib.Path(f'/proc/{term.pid}/task').glob('*/children'))
+                if not term.exited: close()
             for frame in term.raw.split(tick):
                 last=frame.rfind(b'\x1b]8;')
                 assert last<0 or frame[last:].startswith(b'\x1b]8;;\x1b\\'),frame[last:last+120]
@@ -236,26 +254,34 @@ def check_selection():
             assert clips(frame)==[expected],clips(frame)
         def resize(rows,cols=110):
             at=len(term.raw);termios.tcsetwinsize(term.fd,(rows,cols));term.until(at,[tick]);return bytes(term.raw[at:])
+        closed=b'\x1b[?1049l'
+        def viewer():
+            # Mouse reporting is off in the main view: select and copy in the viewer.
+            at=len(term.raw);os.write(term.fd,b'\x0f');term.until(at,[b'mTranscript']);term.until(term.raw.index(b'mTranscript',at),[tick])
+            return term.screen.lines()
+        def row(lines,needle):return next(y for y,line in enumerate(lines,1) if needle in line)
         at=term.submit(prompt);term.until(at,[b'TAIL-ANSWER']);term.until(term.raw.index(b'TAIL-ANSWER',at),[tick])
-        assert thumb not in term.raw[at:]
+        assert thumb not in term.raw[at:] and b'\x1b[?1006h' not in term.raw
         journal,=sessions()-prior
         sd=journal.parent;before=journal.read_bytes()
-        # User rail to Bash group gap: one command, two hard output lines,
-        # no group title, badges, box drawing, padding or soft-wrap newline.
-        assert not clips(send(b'\x1b[<0;1;2M\x1b[<32;110;8M'))
+        lines=viewer();user,last=row(lines,'❯ '+prompt),row(lines,'LAST    TAB')
+        # User prompt to the last output row: the prompt, one command, two hard output
+        # lines; no glyphs, badges, padding or soft-wrap newline.
+        assert not clips(send(f'\x1b[<0;1;{user}M\x1b[<32;110;{last}M'.encode()))
         expected=prompt+'\n'+command+'\n'+output.replace('\t','    ').rstrip('\n')
-        frame=send(b'\x1b[<0;110;8m',f'copied {len(expected)} chars'.encode())
+        frame=send(f'\x1b[<0;110;{last}m'.encode(),f'copied {len(expected)} chars'.encode())
         assert clips(frame)==[expected],clips(frame)
-        click=b'\x1b[<0;5;2M\x1b[<0;5;2m'
+        click=f'\x1b[<0;5;{user}M\x1b[<0;5;{user}m'.encode()
         assert not clips(send(click))
         copied(click,'select_word');copied(click,prompt)
-        assert not clips(send(b'\x1b[<0;9;2M\x1b[<0;9;2m'))
+        assert not clips(send(f'\x1b[<0;9;{user}M\x1b[<0;9;{user}m'.encode()))
+        send(b'q',closed)
         copied(b'/cop\t\r',text);copied(b'/copy c\t\r',code);copied(b'/copy b\t\r',output)
         send(b'/pager\r',b'Bash log pager');copied(b'y',output)
         copied(b'\x1b[<0;1;4M\x1b[<32;5;4M\x1b[<0;5;4m','BEGIN');copied(b'y','BEGIN')
         assert not clips(send(b'/y',b'/y'))
-        send(b'\x1b');send(b'q',b'TAIL-ANSWER')
-        send(b'/context\r',b'(read only)');copied(b'y',(sd/'working/context.jsonl').read_text());send(b'q',b'TAIL-ANSWER')
+        send(b'\x1b');send(b'q',closed)
+        send(b'/context\r',b'(read only)');copied(b'y',(sd/'working/context.jsonl').read_text());send(b'q',closed)
         send(b'/help\r',b'Help');copied(b'\x1b[<0;1;3M\x1b[<32;6;3M\x1b[<0;6;3m','/retry');copied(b'y','/retry')
         assert thumb in resize(9)
         count=len(clips(term.raw))
@@ -264,26 +290,33 @@ def check_selection():
         assert b'y copy selection or loaded text' in resize(9,111)
         send(b'\x1b[<0;111;8M\x1b[<32;111;3M\x1b[<0;111;3m')
         assert b'/retry [on|off|status]' in resize(9)
-        send(b'q',b'TAIL-ANSWER')
-        assert thumb in resize(13)
-        # Six transcript rows. The live thumb starts at the bottom. Drag up,
-        # jump down via the bare track. Neither gesture is a copy event.
-        send(b'\x1b[<0;110;7M\x1b[<32;110;2M\x1b[<0;110;2m')
+        send(b'q',closed)
+        resize(13)
+        # The viewer's live thumb starts at the bottom. Drag it up, jump down via the
+        # bare track. Neither gesture is a copy event.
+        lines=viewer();track=[y for y,line in enumerate(lines,1) if line.endswith(thumb.decode())]
+        assert track and track[-1]==12,lines
+        send(f'\x1b[<0;110;{track[0]}M\x1b[<32;110;3M\x1b[<0;110;3m'.encode())
         assert prompt.encode() in resize(13,111)
-        send(b'\x1b[<0;111;7M\x1b[<0;111;7m')
+        send(b'\x1b[<0;111;12M\x1b[<0;111;12m')
         assert b'TAIL-ANSWER' in resize(13)
         assert thumb not in resize(32) and len(clips(term.raw))==count
+        # Closing after a resize keeps every committed row: on screen or in scrollback.
+        send(b'q',closed);term.until(len(term.raw),[b'Message Hanu'],2) if b'Message Hanu' not in term.raw[-4000:] else None
+        history='\n'.join(term.screen.history())
+        assert history.count('TAIL-ANSWER')==1 and history.count('❯ '+prompt)==1,history
         assert len(lab.wires)==2 and journal.read_bytes()==before
-        send(b'draft',b'draft');send(b'\x1b[<0;3;\x03',b'Ask a question')
+        send(b'draft',b'draft');send(b'\x1b[<0;3;\x03',b'Message Hanu')
         try:
             for i,cancel in enumerate((b'\x1b',b'\x1b[<32;'+b'1'*600+b'\x03')):
                 at=term.submit('HOLD','working');term.until(at,[b'WAITING'])
-                copied(b'\x1b[<0;3;2M\x1b[<32;8;2M\x1b[<0;8;2m','select')
-                send(cancel,term.osc('idle'));release[i].set()
+                lines=viewer();y=row(lines,'❯ '+prompt)
+                copied(f'\x1b[<0;3;{y}M\x1b[<32;8;{y}M\x1b[<0;8;{y}m'.encode(),'select')
+                send(b'q',closed);send(cancel,term.osc('idle'));release[i].set()
         finally:
             for event in release:event.set()
         assert b'UNWANTED' not in term.raw and len(lab.wires)==4
-        print('PTY selection: exact decoded OSC 52 on release, double/triple, clear, /copy completion, literal TAB vs spaces, pager/context/help y, track and thumb, unchanged journal, partial SGR + Ctrl-C idle/busy and busy Esc passed',flush=True)
+        print('PTY selection: viewer OSC 52 on release, double/triple, clear, /copy completion, literal TAB vs spaces, pager/context/help y, viewer track and thumb, rows kept across a resized viewer, unchanged journal, partial SGR + Ctrl-C idle/busy and busy Esc passed',flush=True)
 
 
 def check_hierarchy():
@@ -295,6 +328,9 @@ def check_hierarchy():
     half = ('archive payload ' * 6 + '\n') * 2850
     archive = 'FIRST-62\n' + half + 'ARCHIVE-MIDDLE-62\n' + half + 'LAST-62\n'
     last = 'BEGIN-70\n' + 'TAB\tand    literal spaces\n' * 2400 + 'LAST-70\n'
+    themes = pathlib.Path(os.environ['XDG_CONFIG_HOME'])/'hanu/themes'  # also written by check_bounded
+    themes.mkdir(parents=True, exist_ok=True)
+    (themes/'sky.json').write_text('{"base":"mist","colors":{"tool_bg":"#123456","text":"#456789"}}')
     source = project / 'src'
     source.mkdir()
     (source / 'archive62.zig').write_text(archive)
@@ -356,10 +392,11 @@ def check_hierarchy():
             t.until(at, [marker])
             return bytes(t.raw[at:])
 
-        def full(height=26, width=108):
-            # Perturb height only: the returned frame is exactly 108 columns.
-            if termios.tcgetwinsize(t.fd) == (height, width):
-                full(height+1, width)
+        def full():
+            # An alternate-screen view after the repaint a resize forces. Grow one row and
+            # keep the width: the main view's region survives such a resize unchanged.
+            height, width = termios.tcgetwinsize(t.fd)
+            height += 1
             at = len(t.raw)
             termios.tcsetwinsize(t.fd, (height, width))
             deadline = time.monotonic() + 5
@@ -373,7 +410,20 @@ def check_hierarchy():
                 if len(rows) != height:
                     continue
                 return [re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', row).rstrip() for row in rows], rows
+
             raise AssertionError(('no full frame', height, width))
+
+        def inline():
+            # The main view after the repaint a width grow forces: the region stays in
+            # place, so no stale cells pass. Returns the screen rows.
+            rows, cols = termios.tcgetwinsize(t.fd)
+            def ready(lines):
+                c = [i for i, row in enumerate(lines) if row.startswith('❯ ')]
+                return c and lines[c[-1]-1] == lines[c[-1]+1] == '─'*(cols+1) and lines[-1].startswith('◆ Hanu')
+            return t.repaint(rows, cols+1, ready)
+
+        def history():
+            return t.screen.history()
 
         def copied(keys, expected):
             marker, st = b'\x1b]52;c;', b'\x1b\\'
@@ -385,63 +435,62 @@ def check_hierarchy():
             t.until(t.raw.index(st, pos), [end])  # do not mistake copy feedback for the next Esc repaint
             assert clip == expected, ('OSC 52 mismatch', clip[:100], expected[:100], len(clip), len(expected))
 
-        full()
+        def composer(lines):
+            return max(i for i, row in enumerate(lines) if row.startswith('❯ '))
+
+        def once(text, rows):
+            return sum(text in row for row in rows) == 1
+
+        def viewer():
+            at = len(t.raw)
+            os.write(t.fd, b'\x0f')
+            t.until(at, [b'mTranscript'])
+            t.until(t.raw.index(b'mTranscript', at), [end])
+            assert b'\x1b[?1049h' in t.raw[at:]
+            return t.screen.lines()
+
+        def close():
+            send(b'q', b'\x1b[?1049l')
+
+        def settle(needle, seconds=5):
+            # Keep reading the PTY: a full terminal buffer would stall Hanu's writes.
+            def pumped():
+                t.pump(.05)
+                return needle()
+            wait(pumped, 'PTY condition', seconds)
+
         began = time.monotonic()
         at = t.submit(prompt, 'working')
         t.until(at, [b'LIVE-64'], 5)
-        live, raw = full()
+        _, live = inline()
         elapsed = time.monotonic()-began
-        print(f'108x26 live after {elapsed:.3f}s\n'+'\n'.join(live), flush=True)
+        print(f'live after {elapsed:.3f}s\n'+'\n'.join(live), flush=True)
         assert elapsed < 5
-        screen = '\n'.join(live)
-        assert all(label in screen for label in ['┃ hc:t86  Verify the workspace gate and report.', prose,
-            '│ ▾ Bash · 64 calls · 1 exit≠0 · 1 running', '^O all · ^P logs',
-            '… 60 earlier calls (59 ok · 1 exit≠0)', 'exit=1', '#41 · log', 'LIVE-64', 's/120s']), screen
-        assert all('… cat src/'+name in screen for name in ['probe61.zig', 'archive62.zig', 'probe63.zig', 'probe64.zig']), 'prefix hides target filenames'
-        assert not any(x in screen for x in ('╭─ Bash', '╰─', 'failed', '✗', '✓', 'g(){', '<hc ', 'omitted', 'ms ·'))
-        assert 'working ' in live[21] and live[21].endswith('^O all · ^P logs · /context'), 'status above composer'
-        assert live[22] == live[24] == '─'*108 and live[23].startswith('↳ ')
-        assert live[25].startswith('◆ Hanu  /tmp/project (main)') and '━━────── ~22%  209k/922k' in live[25] and 'fixture · ' in live[25]
-        assert live[0] == live[20] == '' and live[1].startswith('┃ hc:t86')
-        assert '48;2;' not in raw[0] and '48;2;212;228;244m' in raw[1]
-        assert [int(m[1]) for row in live if (m := re.match(r'│ #(\d+) ', row))] == [61, 62, 63]
-        title = next(row for row in live if '64 calls' in row)
-        assert title.endswith('──') and '^O' not in title and '^P' not in title
-        assert screen.count('^O all') == screen.count('^P logs') == 1
-        running = next(i for i,row in enumerate(live) if 'probe64.zig' in row)
-        assert re.search(r'out \d+s ago · \d+s/120s', live[running]), live[running]
-        bg = '48;2;229;239;246m'
-        assert [i for i,row in enumerate(raw) if bg in row] == [running]
-        amber = next(row for row in raw if 'exit=1' in row)
-        assert '38;2;154;96;22m' in amber and '38;2;166;61;87m' not in amber
-        y, row = next((y,row) for y,row in enumerate(live, 1) if 'probe63.zig' in row)
-        selected = '… cat src/probe63.zig'
-        x = row.index(selected)+1
-        right = x+len(selected)-1
-        copied(f'\x1b[<0;{x};{y}M\x1b[<32;{right};{y}M\x1b[<0;{right};{y}m'.encode(), selected)
-        print('exact visible drag:',selected,flush=True)
+        c = composer(live)
+        assert live[c].startswith('❯ Queue another message…') and live[c-1] == live[c+1] == '─'*len(live[c-1])
+        assert re.fullmatch(r'\S g\(\)\{ git · \d+s · esc to interrupt', live[c-2]), live[c-2]
+        assert live[-1] == '◆ Hanu  fixture · medium · /tmp/project (main) · ctx ~22% · 209k/922k', live[-1]
+        # Finished calls of the unpublished batch wait compact in the live area; the
+        # running call shows its tail. No groups, rails or hint rows.
+        assert any(re.fullmatch(r'● Bash\(g\(\)\{ git .*\) · exit 0 · \d+\.\ds', row) for row in live), live
+        assert live[c-4].strip() == 'LIVE-64' and not live[c-3] and not any(x in row for row in live for x in ('│ ▾', '┃', '^O', '^P', '╭─ Bash', '● idle'))
+        print('live: compact unpublished calls, running tail, status, footer', flush=True)
 
-        send(b'\x0f')
-        expanded, _ = full(82)
-        numbers = [int(m[1]) for row in expanded if (m:=re.match(r'│ #(\d+) ', row))]
-        assert numbers == list(range(1,65)), numbers
-        assert all('ms · ' in row and 'L' in row for row in expanded if row.startswith('│ #') and not row.startswith('│ #64 '))
-        assert '^O fold' in '\n'.join(expanded)
-        print('expanded:', next(row for row in expanded if '#62 ' in row), flush=True)
-        full()
-        send(b'\x1b[5~')  # PgUp within the expanded group in the original 108x26 pane
-        original = full()[0]
-        assert original[0] == original[20] == '' and any('▕' in r for r in original[1:20])
-        assert re.match(r'│ #\d+ ', original[1]) and '↑ ' in original[21]
+        # The viewer expands every cell, including the running call, and keeps its
+        # place while output arrives.
+        lines = viewer()
+        assert all(any(row.removesuffix('▕').strip() == x for row in lines) for x in ('⎿  omitted', '2', '3', '4', '5', 'LIVE-64')), lines
+        send(b'\x1b[H')
+        top = t.screen.lines()
+        assert top[-1].endswith('L · End ↓') and once('❯ hc:t86  Verify the workspace gate and report.', top), top
         at = len(t.raw)
         (project / 'pulse').touch()
-        t.until(at, [b'new output'], 4)
-        pulsed = full()[0]
-        assert pulsed[1] == original[1] and '↓ new output' in pulsed[21], (original[1], pulsed)
-        print('108x26 stable history during live delta:',pulsed[1],pulsed[21],flush=True)
+        settle(lambda: b'EXTRA-64' in (project / 'pulse').read_bytes() or t.screen.lines()[-1] != top[-1])
+        assert t.screen.lines()[2:-1] == top[2:-1], ('viewer drifted', top, t.screen.lines())
         send(b'\x1b[F', b'EXTRA-64')
-        send(b'\x0f')
-        assert 'earlier calls' in '\n'.join(full()[0])
+        send(b'q', b'\x1b[?1049l')
+        print('viewer: expanded running call, stable top during live output', flush=True)
+
         send(b'\x10', b'Bash calls')
         send(b'\x1b[A\x1b[A')
         logs, _ = full()
@@ -453,13 +502,13 @@ def check_hierarchy():
         assert '1/1' in full()[0][0]
         send(b'\rc')
         copied(b'y', commands[41])
-        send(b'\x1b', '▸'.encode())  # wait for the picker, not a pending diff or the Esc deadline
+        send(b'\x1b', '❯'.encode())  # wait for the picker, not a pending diff or the Esc deadline
         restored = full()[0]
         assert '1/1' in restored[0] and '#41 exit=1' in restored[2] and 'f issues' in restored[-1] and '/missing41' in restored[-1]
         send(b'f/\x1b[200~cbfqynN/\x1b[201~')
         empty = full()[0]
         assert '0/0' in empty[0] and 'cbfqynN/' in empty[-1] and not any(' $' in row for row in empty)
-        send(b'\x1b', '▸'.encode())
+        send(b'\x1b', '❯'.encode())
         assert '/missing41' in full()[0][-1]
         send(b'/ARCHIVE-MIDDLE-62')
         assert '0/0' in full()[0][0], 'the list must not walk unretained spill data'
@@ -477,38 +526,36 @@ def check_hierarchy():
         header = '\n'.join(full()[0])
         assert 'FIRST-62' in header and 'bytes 0..524288' in header
         send(b'\x1b[F', b'LAST-62')
-        send(b'\x1b', '▸'.encode())  # wait for the picker, not a pending diff or the Esc deadline
+        send(b'\x1b', '❯'.encode())  # wait for the picker, not a pending diff or the Esc deadline
         restored = full()[0]
         assert '1/1' in restored[0] and '#62 OK' in restored[2] and '/#62' in restored[-1]
-        send(b'q')
+        close()
         print('live f and /: issues #41, retained output and ordinal #62, empty paste, c/b and pager/Esc restored', flush=True)
         print('picker #62: exact multiline command via c/y; archive first 512 KiB + real EOF',flush=True)
 
-        # Six transcript lines, so scrolling three rows targets the oldest
-        # live-tail success. It is not an anomaly, nor explicitly expanded.
-        full(13)
-        send(b'\x1b[<64;2;2M')
-        pin = full(13)[0][1]
-        assert pin.startswith('│ #61 · … cat src/probe61.zig'), pin
         (project / 'release64').touch()
-        wait(lambda: (project / 'reached70').exists(), 'seventieth command')
-        anchored = full(13)[0]
-        assert anchored[1] == pin, ('call anchor drift', pin, anchored)
-        assert '↓ new output' in anchored[8], anchored
-        print('pin #61 across 64→70:',pin,anchored[8],flush=True)
-        send(b'\x1b[F')
-        current = '\n'.join(full()[0])
-        assert 'probe61.zig' not in current and 'probe70.zig' in current and 'new output' not in current
+        settle(lambda: (project / 'reached70').exists(), 10)
+        _, live = inline()
+        # The second batch (#2..#64) is published and committed; #65..#69 wait compact.
+        assert sum(bool(re.fullmatch(r'● Bash\(.*\) · exit 0 · \d+\.\ds', row)) for row in live) == 5, live
+        assert 'LIVE-70' in '\n'.join(live)
         at = len(t.raw)
         (project / 'release70').touch()
         t.until(at, [t.osc('done')])
-        finished, quiet_raw = full()
-        assert all(bg not in row for row in quiet_raw) and finished[0] == finished[20] == ''
-        assert finished[21].endswith('^O expand · ^P logs · /context')
-        print('108x26 done:\n'+'\n'.join(row for row in finished if row),flush=True)
-        assert sum(row.startswith('│') for row in finished)==2 and answer_text in finished
-        assert '▸ Bash · 70 calls · 1 exit≠0' in '\n'.join(finished) and '^O expand · ^P logs' in '\n'.join(finished)
-        assert '● done · 1 exit≠0' in finished[21] and 'failed' not in '\n'.join(finished)
+        _, finished = inline()
+        print('done:\n'+'\n'.join(finished), flush=True)
+        c = composer(finished)
+        # Idle: no status row, only the breathing row above the rule.
+        assert finished[c].startswith('❯ Message Hanu…') and finished[c-5] == '◆ ' + answer_text and finished[c-2] == ''
+        assert re.fullmatch(r'  70 tool calls · [\d.]+s · ↑ 209k ↓ 3 · 1 exit≠0', finished[c-3]), finished[c-3]
+        # Commit once: every call is in scrollback + screen exactly once.
+        h = history()
+        heads = [i for i, row in enumerate(h) if row.startswith('● Bash(')]
+        assert len(heads) == 70 and not any(' · exit 0 · ' in row for row in h), (len(heads), '\n'.join(h))
+        assert all(h.count(f'  ⎿  content {n}') == 1 for n in range(1, 71) if n not in (41, 62, 64, 70))
+        assert all(once(x, h) for x in ('❯ hc:t86  Verify the workspace gate and report.', '◆ ' + prose,
+                                        '◆ ' + answer_text, 'FIRST-62', '⎿  exit 1')), h
+        assert not any('<hc ' in row for row in h)
         context = journal.parent / 'working/context.jsonl'
         snapshots = {p:p.read_bytes() for p in [journal, context, *(journal.parent/'artifacts').glob('*.log')]}
         rows = [json.loads(line) for line in context.read_text().splitlines()]
@@ -517,40 +564,37 @@ def check_hierarchy():
         final_output = 'omitted\n2\n3\n4\n5\nLIVE-70\n'+last
         copied(b'/copy bash\r', final_output)
         copied(b'/copy\r', answer_text)
-        send(b'\x0f'); assert '#70 ' in '\n'.join(full()[0])
-        send(b'\x0f'); assert '#70 ' not in '\n'.join(full()[0])
+        assert any('LAST-70' in row for row in viewer())
+        send(b'q', b'\x1b[?1049l')
         assert len(lab.wires)==4 and all(p.read_bytes()==data for p,data in snapshots.items())
-        print(f'70 calls /copy bash {len(final_output)} bytes including spill middle, /copy answer, unchanged journal/context/logs',flush=True)
+        print(f'70 calls committed once; /copy bash {len(final_output)} bytes including spill middle, /copy answer, unchanged journal/context/logs',flush=True)
 
         at = t.submit('READY BURST', 'working')
         try:
             t.until(at, [b'LIVE-QUEUE'], 5)
-            # The command itself mentions the marker, so wait for a preview too.
-            t.until(at, [b' ago'], 5)
-            queue, queue_raw = full()
-            print('108x26 102 real ready notices:\n'+'\n'.join(queue),flush=True)
-            summary = next(r for r in queue if '102 calls' in r)
-            assert all(part in summary for part in ('1 no exit','1 running','100 queued')), summary
-            assert sum('QUEUED' in r for r in queue) == 2 and queue[0] == queue[20] == ''
-            hard = next(i for i,r in enumerate(queue) if 'NO_EXIT' in r)
-            live_index = next(i for i,r in enumerate(queue) if 'echo LIVE-QUEUE' in r)
-            assert queue[19].endswith('▕') and 'READY BURST' in '\n'.join(queue[1:20])
-            assert queue[live_index+1].removesuffix('▕').rstrip() == '│ │ LIVE-QUEUE' and ' ago' in queue[live_index]
-            assert [i for i,r in enumerate(queue_raw) if bg in r] == [hard,live_index]
+            settle(lambda: '  +98 queued' in t.screen.lines())  # a cell diff may reuse the digits
+            _, queue = inline()
+            print('102 real ready notices:\n'+'\n'.join(queue),flush=True)
+            assert any(re.fullmatch(r'● Bash\(pwd\) · no exit code · [\d.]+s', row) for row in queue), queue
+            running = queue.index('● Bash(echo LIVE-QUEUE; while [[ ! -e finish-queue ]]; do sleep .05; done)')
+            assert queue[running+1].strip() == 'LIVE-QUEUE'
+            assert [row for row in queue if row.startswith('○ Bash(')] == ['○ Bash(true queue-0)', '○ Bash(true queue-1)']
+            assert '  +98 queued' in queue
             send(b'/theme sky\r')
-            custom, custom_raw = full()
-            assert 'theme: sky' in custom[21]
-            assert [i for i,r in enumerate(custom_raw) if '48;2;18;52;86m' in r] == [hard,live_index]
+            _, custom = inline()
+            assert 'theme: sky' in custom[composer(custom)-2], custom
             send(b'\x10f')
             errors = full()[0]
             assert '/2' in errors[0] and '#41 exit=1' in errors[2] and '#71 NO_EXIT' in errors[3]
-            send(b'q')
+            close()
         finally:
             (project/'finish-queue').touch()
         t.until(at,[t.osc('done')])
-        after = full()[0]
-        assert 'QUEUE DONE' in after and 'done · 1 no exit' in after[21]
+        _, after = inline()
+        c = composer(after)
+        assert after[c-5] == '◆ QUEUE DONE' and re.fullmatch(r'  102 tool calls · [\d.]+s · ↑ 10 ↓ 3 · 1 no exit', after[c-3]), after
         assert len(lab.wires) == 6
-        print('102 ready: red hard and running heads only (mist and sky); two queued rows; f excludes all queued', flush=True)
+        print('102 ready: hard and running compact rows, two queued rows and a count; f lists only #41 and #71', flush=True)
+
 
 if __name__=='__main__':main()

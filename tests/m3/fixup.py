@@ -98,9 +98,11 @@ def signals():
 
 def visible(t,cmd,token):
     at=t.submit(cmd,end=None);t.until(at,[b'\x1b[?2026l'])
-    # vaxis may reuse individual letters from the old footer; assert on a full resized frame.
-    dims=struct.unpack('HHHH',fcntl.ioctl(t.fd,termios.TIOCGWINSZ,b'\0'*8));at=len(t.raw)
-    fcntl.ioctl(t.fd,termios.TIOCSWINSZ,struct.pack('HHHH',dims[0]+1,dims[1]+1,0,0));t.until(at,[token])
+    # vaxis may reuse individual letters from the old footer; read the screen after the
+    # repaint a resize forces. A grow keeps the inline region in place; rows committed
+    # and scrolled away since are still in the scrollback.
+    rows,cols=struct.unpack('HHHH',fcntl.ioctl(t.fd,termios.TIOCGWINSZ,b'\0'*8))[:2]
+    t.repaint(rows+1,cols+1,lambda lines:token.decode() in '\n'.join(t.screen.history()))
 
 
 def controls():

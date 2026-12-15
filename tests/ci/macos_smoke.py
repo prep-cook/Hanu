@@ -1,16 +1,12 @@
 """Native Darwin black boxes, not an emulation of the Linux M3 sandbox."""
-import fcntl
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import signal
-import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import threading
 
 if sys.platform != 'darwin':
@@ -39,19 +35,15 @@ def controlling_pty(tui):
     with fx.Terminal('darwin') as t:
         initial = t.raw[:t.raw.index(t.osc('idle'))]
         end = b'\x1b[?2026l'
-        assert end in initial and b'Ask a question' in initial[:initial.rindex(end)], initial[-800:]
-        at = len(t.raw)
+        assert end in initial and b'Message Hanu' in initial[:initial.rindex(end)], initial[-800:]
+        assert b'\x1b[?1049h' not in initial, 'the main view is inline on the primary screen'
         rows, cols = 36, 112
-        fcntl.ioctl(t.fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
-        divider = ('─' * cols).encode()
-        t.until(at, [divider])
-        start = t.raw.rindex(b'\x1b[?2026h', at, t.raw.index(divider, at))
-        t.until(start, [end])
-        paint = t.raw[start:t.raw.index(end, start)]
-        assert len(re.findall(rb'\x1b\[\d+;1H', paint)) >= rows and b'Ask a question' in paint
-        assert b'Hanu' in paint and divider in paint
+        divider = '─' * cols
+        _, lines = t.repaint(rows, cols, lambda lines: divider in lines)
+        paint = '\n'.join(lines)
+        assert len(lines) == rows and 'Message Hanu' in paint and lines[-1].startswith('◆ Hanu'), paint
     # Terminal.__exit__ sends two Ctrl+C bytes, checks the log hint and wait status 0.
-    print('controlling PTY: first paint before OSC 7501 idle, 36x112 redraw, double Ctrl+C → 0')
+    print('controlling PTY: inline first paint before OSC 7501 idle, 36x112 redraw, double Ctrl+C → 0')
 
 
 def positive():

@@ -161,6 +161,8 @@ pub const Report = union(enum) {
     tool_started: []const u8,
     tool_finished: []const u8,
     budget: m.Budget,
+    /// The new head after a foreground or background batch is durably committed; never sent on reconcile.
+    published: m.NodeId,
     retrying: struct { epoch: m.Epoch, attempt: u8, max_attempts: u8, wait_ms: u32, reason: []const u8 },
     retry_enabled: bool,
     rollback,
@@ -793,6 +795,7 @@ fn reportCommit(r: *Runtime, result: Store.Commit) !void {
     var buf: [256]u8 = undefined;
     if (result.diagnostic) |why| try r.report(.{ .diagnostic = m.feedback.rejection(&buf, why) });
     try r.report(.{ .budget = r.budget });
+    try r.report(.{ .published = result.head });
 }
 
 fn disarm(r: *Runtime) void {
@@ -1268,6 +1271,7 @@ pub fn drainBackground(r: *Runtime) !bool {
         try r.report(.{ .bg_count = r.session.meta.pending_bg.len });
         for (nodes[nodes.len - n ..]) |node| try r.report(.{ .background_result = node.kind.background_result });
         try r.report(.{ .budget = r.budget });
+        try r.report(.{ .published = r.session.meta.head });
         if (pause) |why| {
             if (notify and (r.session.meta.status == .idle or r.session.meta.status == .done)) {
                 try r.set(.{ .blocked = .{ .kind = .question, .msg = why } });
@@ -1993,12 +1997,14 @@ test "live edit and budget reports need no blob after publication" {
     const Capture = struct {
         edit: ?m.EditSummary = null,
         budget: ?m.Budget = null,
+        head: ?m.NodeId = null,
 
         fn receive(ptr: *anyopaque, e: Report) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             switch (e) {
                 .context_edited => |summary| self.edit = summary,
                 .budget => |b| self.budget = b,
+                .published => |head| self.head = head,
                 else => return error.UnexpectedReport,
             }
         }
@@ -2032,6 +2038,7 @@ test "live edit and budget reports need no blob after publication" {
     try t.expectEqualDeep(expected, capture.edit.?);
     try t.expectEqualDeep(result.budget, capture.budget.?);
     try t.expectEqualDeep(result.budget, r.budget);
+    try t.expectEqual(result.head, capture.head.?);
 }
 
 test {

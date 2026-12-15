@@ -13,6 +13,7 @@ const Trace = struct {
     stop_at: ?std.meta.Tag(R.Report) = null,
     events: std.ArrayList(R.Report) = .empty,
     dispatches: std.ArrayList(m.Budget) = .empty,
+    published: ?m.NodeId = null,
 
     fn observe(ptr: *anyopaque, e: R.Report) !void {
         const self: *Trace = @ptrCast(@alignCast(ptr));
@@ -20,6 +21,9 @@ const Trace = struct {
         const bytes = try std.json.Stringify.valueAlloc(self.a, e, .{});
         try self.events.append(self.a, try std.json.parseFromSliceLeaky(R.Report, self.a, bytes, .{}));
         if (e == .tool_started) try self.dispatches.append(self.a, self.runtime.budget);
+        if (e == .published) self.published = e.published;
+        // A frontend may commit the blocks these reports finalize: their batch is already published.
+        if (e == .answer or e == .turn_incomplete) try t.expect(self.published == self.runtime.session.meta.head);
         if (e == .turn_incomplete) {
             const session = &self.runtime.session;
             try t.expect(!session.active);
@@ -110,6 +114,13 @@ const sealed =
     \\
 ;
 
+/// Call two prints until cancelled, so its first preview arrives while it runs.
+const running = complete(
+    \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"touch kept; cd sub\"}"},
+    \\data: {"type":"function_call","name":"bash","call_id":"two","arguments":"{\"command\":\"while :; do echo busy; sleep 0.1; done\",\"cwd\":\"nested\",\"timeout_s\":5}"},
+    \\data: {"type":"function_call","name":"bash","call_id":"three","arguments":"{\"command\":\"touch never\"}"}
+);
+
 test "cancel a running Bash batch: finished, cancelled, not_started" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -117,12 +128,7 @@ test "cancel a running Bash batch: finished, cancelled, not_started" {
     defer ar.deinit();
     var trace: Trace = .{ .a = ar.allocator(), .stop_at = .tool_preview };
     try tmp.dir.createDirPath(t.io, "sub/nested");
-    const batch = complete(
-        \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"touch kept; cd sub\"}"},
-        \\data: {"type":"function_call","name":"bash","call_id":"two","arguments":"{\"command\":\"while :; do echo busy; sleep 0.1; done\",\"cwd\":\"nested\",\"timeout_s\":5}"},
-        \\data: {"type":"function_call","name":"bash","call_id":"three","arguments":"{\"command\":\"touch never\"}"}
-    );
-    try exercise(&trace, tmp.dir, &.{batch}, error.Canceled);
+    try exercise(&trace, tmp.dir, &.{running}, error.Canceled);
     const calls = try trace.interruption();
     try t.expectEqual(3, calls.len);
     for (calls, [_][]const u8{ "one", "two", "three" }, [_]m.CallState{ .ok, .cancelled, .not_started }) |call, id, state| {
@@ -134,6 +140,126 @@ test "cancel a running Bash batch: finished, cancelled, not_started" {
     for (trace.events.items) |event| {
         if (event == .diagnostic and std.mem.find(u8, event.diagnostic, "refused") != null) break;
     } else return error.MissingLiveRefusal;
+}
+
+test "a batch is published after the summary of every call in it" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var trace: Trace = .{ .a = ar.allocator() };
+    const batch = complete(
+        \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"true\"}"},
+        \\data: {"type":"function_call","name":"bash","call_id":"two","arguments":"{\"command\":\"true\"}"}
+    );
+    try exercise(&trace, tmp.dir, &.{ batch, complete("") }, null);
+    var summaries: std.ArrayList([]const u8) = .empty;
+    var heads: std.ArrayList(m.NodeId) = .empty;
+    for (trace.events.items) |event| switch (event) {
+        .tool_summary => |summary| {
+            try t.expectEqual(0, heads.items.len);
+            try summaries.append(trace.a, summary.id);
+        },
+        .published => |head| {
+            try t.expect(summaries.items.len == 2 and (heads.items.len == 0 or @backingInt(head) > @backingInt(heads.getLast())));
+            try heads.append(trace.a, head);
+        },
+        .user => try t.expectEqual(0, heads.items.len),
+        else => {},
+    };
+    try t.expectEqualStrings("one", summaries.items[0]);
+    try t.expectEqualStrings("two", summaries.items[1]);
+    try t.expectEqual(2, heads.items.len);
+}
+
+test "a cancel during call two reconciles the old head without publishing" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var trace: Trace = .{ .a = ar.allocator(), .stop_at = .tool_preview };
+    try tmp.dir.createDirPath(t.io, "sub/nested");
+    try exercise(&trace, tmp.dir, &.{running}, error.Canceled);
+    var summary = false;
+    var budget = false;
+    var reconciled = false;
+    for (trace.events.items) |event| switch (event) {
+        .published => return error.UnexpectedPublication,
+        .tool_summary => summary = true,
+        .budget => budget = budget or (summary and !reconciled),
+        .reconciled => |nav| {
+            try t.expectEqual(m.NodeId.root, nav.head);
+            reconciled = true;
+        },
+        else => {},
+    };
+    try t.expect(summary and budget and reconciled);
+}
+
+test "answer and incomplete reports follow the publication of their batch" {
+    for ([_]bool{ false, true }) |incomplete| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        var trace: Trace = .{ .a = ar.allocator() };
+        const answer = complete(
+            \\{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}
+        );
+        try exercise(&trace, tmp.dir, &.{if (incomplete) sealed else answer}, if (incomplete) error.ProviderFailed else null);
+        var published = false;
+        var finalized = false;
+        for (trace.events.items) |event| switch (event) {
+            .published => published = true,
+            .answer, .turn_incomplete => {
+                try t.expect(published);
+                finalized = true;
+            },
+            else => {},
+        };
+        try t.expect(finalized);
+    }
+}
+
+test "a background receipt is reported before its publication" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    const opts: R.Options = .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .model = "fixture",
+        .session_id = "local",
+        .identity = .{ .role = .advisor },
+        .interactive = true,
+    };
+    var trace: Trace = .{ .a = a };
+    var r = try R.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{ .ptr = &trace, .receive = Trace.observe });
+    defer r.deinit();
+    trace.runtime = &r;
+    try R.testWatches(&r, &.{"true"});
+    r.slots[0].awaitWorker();
+    trace.events.clearRetainingCapacity();
+    try t.expect(try r.drainBackground());
+    var received = false;
+    var published: usize = 0;
+    for (trace.events.items) |event| switch (event) {
+        .background_result => |result| {
+            try t.expectEqual(0, published);
+            try t.expectEqual(.exited, result.status);
+            received = true;
+        },
+        .published => |head| {
+            try t.expect(received);
+            try t.expectEqual(r.session.meta.head, head);
+            published += 1;
+        },
+        else => {},
+    };
+    try t.expectEqual(1, published);
 }
 
 test "cancel at ready includes sealed plan; rollback drops it before retry sleep" {
@@ -170,8 +296,8 @@ test "incomplete report follows durable sealed turn but context stays empty" {
     var trace: Trace = .{ .a = a };
     try exercise(&trace, tmp.dir, &.{sealed}, error.ProviderFailed);
     const all = trace.events.items;
-    try t.expect(all[all.len - 2] == .turn_incomplete and all[all.len - 1].status == .@"error");
-    const b = all[all.len - 3].budget;
+    try t.expect(all[all.len - 3] == .published and all[all.len - 2] == .turn_incomplete and all[all.len - 1].status == .@"error");
+    const b = all[all.len - 4].budget;
     try t.expect(b.usage.turn == 0 and b.last_in == null and b.lineage_users == 0 and b.file.users == 0);
     const event = all[all.len - 2].turn_incomplete;
     try t.expectEqualStrings("draft", event.text);

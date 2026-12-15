@@ -54,6 +54,8 @@ for path in sorted(pathlib.Path('tests').rglob('*')):
     elif path.suffix == '.sh':
         subprocess.run(['bash', '-n', path], check=True)
 PY
+# The PTY tests read frames through this VT model; check it without a PTY.
+"$python" -IB tests/m3/fixture.py selftest
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/hanu-check.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT

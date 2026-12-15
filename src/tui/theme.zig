@@ -3,6 +3,7 @@
 const std = @import("std");
 const v = @import("vaxis");
 const Selection = @import("selection.zig");
+const kit = @import("ui.zig");
 const Io = std.Io;
 const mem = std.mem;
 const A = mem.Allocator;
@@ -50,7 +51,7 @@ pub const Palette = struct {
         const p = s.port;
         if (p.thumb()) |bar_pos| {
             for (bar_pos.y..bar_pos.y + bar_pos.len) |y|
-                _ = pal.write(w, @intCast(y), p.cols(), "▕", .{ .fg = if (s.grab != null) pal.subtle else pal.muted });
+                _ = pal.write(w, @intCast(y), p.cols(), kit.glyph.scrollbar, .{ .fg = if (s.grab != null) pal.subtle else pal.muted });
         }
         const span = (s.range orelse return).ordered();
         const start = @max(p.top, span.anchor.row);
@@ -71,10 +72,6 @@ pub const Palette = struct {
         }
     }
 
-    pub fn rule(pal: *const Palette, w: v.Window, y: u16, color: v.Color) void {
-        pal.fill(w, y, 0, w.width, "─", .{ .fg = color });
-    }
-
     /// Trusted or already sanitized single-line text only. Truncate at grapheme boundaries.
     pub fn write(pal: *const Palette, w: v.Window, y: u16, start: u16, s: []const u8, st: v.Style) u16 {
         return pal.writeLinked(w, y, start, s, st, .{});
@@ -90,7 +87,7 @@ pub const Palette = struct {
             if (x >= w.width) break;
             const left = w.width - x;
             if (left < n or (left == n and g.start + glyph.len < s.len)) {
-                pal.fill(w, y, x, x + 1, "…", st);
+                pal.fill(w, y, x, x + 1, kit.glyph.ellipsis, st);
                 return x + 1;
             }
             glyphCell(w, x, y, glyph, n, st, link);
@@ -118,6 +115,41 @@ pub fn wrapLinks(win: v.Window) void {
         var next = win.readCell(0, y).?;
         next.wrapped = true;
         win.writeCell(0, y, next);
+    }
+}
+
+/// The Hanu chick: 8 x 6 pixels drawn as three rows of half blocks in the
+/// palette's own roles. `b` body (accent), `k` beak and feet (warning), `w`
+/// wing (focus); `e` the eye and `.` stay the terminal background.
+const chick_map = [_]*const [8]u8{
+    ".bbbb...",
+    "bbbbbb..",
+    "bbebbbkk",
+    "bwwwbb..",
+    ".bbbbb..",
+    "..k.k...",
+};
+pub const chick_rows = chick_map.len / 2;
+
+fn chickColor(pal: *const Palette, pixel: u8) v.Color {
+    return switch (pixel) {
+        'b' => pal.accent,
+        'k' => pal.warning,
+        'w' => pal.focus,
+        else => .default,
+    };
+}
+
+pub fn chick(pal: *const Palette, w: v.Window, y: u16, row: usize) void {
+    for (0..8) |x| {
+        const upper = chickColor(pal, chick_map[2 * row][x]);
+        const lower = chickColor(pal, chick_map[2 * row + 1][x]);
+        if (upper == .default and lower == .default) continue;
+        const cell: v.Cell = if (upper == .default)
+            .{ .char = .{ .grapheme = "▄", .width = 1 }, .style = .{ .fg = lower } }
+        else
+            .{ .char = .{ .grapheme = "▀", .width = 1 }, .style = .{ .fg = upper, .bg = lower } };
+        w.writeCell(@intCast(x), y, cell);
     }
 }
 

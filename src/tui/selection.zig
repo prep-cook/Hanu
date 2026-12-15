@@ -132,7 +132,7 @@ pub const Row = struct {
         for (row.parts, 0..) |p, i| {
             if (p.kind != .cell) continue;
             if (p.x == left) first = i + 1;
-            if (p.x == right) return .{ .parts = row.parts[first..i] };
+            if (p.x == right) return .{ .x = row.x, .limit = row.limit, .parts = row.parts[first..i] };
         }
         unreachable;
     }
@@ -181,7 +181,7 @@ pub const Row = struct {
     }
 
     pub fn glyphs(row: Row) Glyphs {
-        return .{ .x = row.x, .limit = row.limit, .parts = row.parts, .it = v.unicode.graphemeIterator(row.text) };
+        return .{ .x = row.x, .origin = row.x, .limit = row.limit, .parts = row.parts, .it = v.unicode.graphemeIterator(row.text) };
     }
 };
 
@@ -189,6 +189,7 @@ const Glyph = struct { text: []const u8, first: u16, last: u16 };
 
 const Glyphs = struct {
     x: u16,
+    origin: u16, // where the row starts on screen; Markdown parts are row-relative
     limit: u16,
     parts: []const Part,
     it: v.unicode.GraphemeIterator,
@@ -208,7 +209,7 @@ const Glyphs = struct {
             const part = g.parts[0];
             g.parts = g.parts[1..];
             if (part.kind != .content) continue;
-            g.x = part.x;
+            g.x = g.origin +| part.x;
             g.it = v.unicode.graphemeIterator(part.text);
         }
     }

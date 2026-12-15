@@ -2,13 +2,11 @@
 import json
 import os
 import pathlib
-import re
 import signal
 import shutil
 import subprocess
 import sys
 import termios
-import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, exe, locate, project, setup, tool, wait
@@ -20,27 +18,17 @@ SUMMARY = 'Bash: 1 call · 1 failed · 0 timed out · 0 cancelled'
 
 
 def frame(t, marker='Hanu'):
-    # vaxis normally sends cell diffs. Read ONLY the repaint after a resize, so
-    # vanished warnings and sealed drafts cannot pass via stale PTY bytes.
+    # vaxis normally sends cell diffs. Read the screen ONLY after the repaint a
+    # resize forces, so vanished warnings and sealed drafts cannot pass via stale cells.
+    # Grow by one column: the inline region survives a wider screen and is erased and
+    # repainted in place. A narrower one starts a fresh region below the old rows.
     rows, cols = termios.tcgetwinsize(t.fd)
-    at = len(t.raw)
-    width = 111 if cols == 110 else 110
-    termios.tcsetwinsize(t.fd, (rows, width))
-    # The preceding status OSC can arrive before its cell diff. Even a diff
-    # containing "Hanu" is not a full repaint (it may skip unchanged letters).
-    start, end = b'\x1b[?2026h', b'\x1b[?2026l'
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        t.until(at, [start], deadline-time.monotonic())
-        pos = t.raw.index(start, at) + len(start)
-        t.until(pos, [end], deadline-time.monotonic())
-        at = t.raw.index(end, pos)
-        raw = bytes(t.raw[pos:at]).decode()
-        if marker not in raw or '─'*width not in raw or len(re.findall(r'\x1b\[\d+;1H', raw)) < rows:
-            continue
-        text = re.sub(r'\x1b\[[0-9;?]*[a-zA-Z]', '', raw)
-        return ' '.join(text.replace('┃', ' ').split())
-    raise AssertionError(('missing full repaint', marker, rows, width))
+    width = cols + 1
+    def full(lines):
+        text = '\n'.join(lines)
+        return marker in text and '─' * width in text
+    _, lines = t.repaint(rows, width, full)
+    return ' '.join('\n'.join(lines).split())
 
 
 def plain(lab, *args, code=0, error=None):
@@ -119,7 +107,8 @@ def crash(lab):
         t.until(at, [t.osc('idle')])
         cleared = frame(t)
         assert 'Unlocked main #0' in cleared and WORKSPACE in cleared, cleared
-        assert 'EffectsUnknown' not in cleared and 'effects unknown' not in cleared, cleared
+        # The startup notice stays committed; the status warning and the refusal feedback go.
+        assert cleared.count('EffectsUnknown') == 1 and 'effects unknown' not in cleared and 'verify before' not in cleared, cleared
         assert (sd / 'session.jsonl').read_bytes() == journal and len(lab.wires) == before + 1
         t.submit('CONTINUE')
         assert 'continued' in frame(t)
@@ -205,8 +194,9 @@ def drop(lab):
     with Terminal('drop-resume', ['--resume', tui_session.name]) as t:
         resumed = frame(t)
     for screen in [live, resumed]:
-        assert screen.count(PARTIAL) == 2 and 'partial answer' in screen, screen
-        assert 'NOT STARTED touch never' in screen, screen
+        # One partial turn: the streamed cells are sealed in place, never repeated.
+        assert screen.count(PARTIAL) == 2 and screen.count('partial answer') == 1, screen
+        assert '○ Bash(touch never) ⎿ not started' in screen, screen
         assert 'QUEUED' not in screen and '0ms' not in screen, screen
     print('Drop: matching live/restored TUI captions + NOT STARTED, plain and JSONL, 3 closed empty projections')
 
@@ -229,12 +219,12 @@ def failure(lab):
         at = t.submit('FAIL')
         assert t.osc('done') + b':msg=' in t.raw[at:]
         screen = frame(t)
-        assert 'exit=7' in screen and '● done · 1 exit≠0' in screen, screen
+        assert '● Bash(printf x >> kept; exit 7) ⎿ exit 7' in screen and ' · 1 exit≠0' in screen, screen
         t.submit('/rewind root', 'idle')
         screen = frame(t)
-        assert WORKSPACE in screen and 'Ask a question.' in screen and not any(x in screen for x in (SUMMARY, '● done · 1 exit≠0', 'exit=7')), screen
+        assert WORKSPACE in screen and 'Message Hanu…' in screen and not any(x in screen for x in (SUMMARY, '1 exit≠0', '⎿ exit 7')), screen
         t.submit('/clear', 'idle')
-        assert 'Ask a question.' in frame(t)
+        assert 'Message Hanu…' in frame(t)
     assert marker.read_text() == 'xxx'
     print('Exit 7: three failure summaries, OSC done with msg; rewind keeps files and idle clear restores welcome')
 

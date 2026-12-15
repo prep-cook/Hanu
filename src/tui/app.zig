@@ -11,6 +11,8 @@ const theme = @import("theme.zig");
 const View = @import("view.zig");
 const Overlay = @import("overlays.zig");
 const input = @import("input.zig");
+const Region = @import("region.zig");
+const slash = @import("slash.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const posix = std.posix;
@@ -43,6 +45,12 @@ esc_at: i64 = 0,
 next_stream_frame: i64 = 0,
 terminal: *v.Vaxis,
 tty: *v.Tty,
+// The inline region on the primary screen, and where vaxis left the cursor
+// before an overlay took the alternate screen.
+region: Region,
+saved: @FieldType(@FieldType(v.Vaxis, "state"), "cursor") = .{},
+caret: ?[2]u16 = null,
+page_break: bool = false,
 
 fn wake(s: *App) void {
     while (true) switch (posix.errno(posix.system.write(s.wake_fds[1], "\x01", 1))) {
@@ -161,7 +169,11 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
         },
         .reconciled, .effects_resolved => {
             s.closeOverlay();
-            try s.view.restore(s.engine);
+            // The same head keeps the committed rows; another head starts a page.
+            if (s.view.sameLineage(s.engine)) try s.view.restoreState(s.engine) else {
+                try s.view.restore(s.engine);
+                s.page_break = true;
+            }
             if (e == .effects_resolved) {
                 const ack = e.effects_resolved;
                 const receipt = try s.a.print("Unlocked {s} #{d} · acknowledged {d} · " ++ m.feedback.workspace, .{ ack.branch, @backingInt(ack.head), ack.cleared });
@@ -300,7 +312,14 @@ fn note(s: *App, msg: []const u8) !void {
 }
 
 fn closeOverlay(s: *App) void {
-    if (s.overlay) |*o| o.deinit();
+    if (s.overlay) |*o| {
+        if (o.kind == .transcript) {
+            s.view.selection = .{};
+            s.view.fold = .committed;
+            s.view.end();
+        }
+        o.deinit();
+    }
     s.overlay = null;
 }
 
@@ -332,18 +351,41 @@ fn openLog(s: *App, mode: enum { smart, logs, pager }) !bool {
     return true;
 }
 
+/// Keys the open `/` popup takes before the editor. Enter falls through to
+/// submit once the draft names a command that needs no argument.
+fn slashKey(s: *App, k: v.Key) !bool {
+    const p = &s.view.slash;
+    const draft = s.editor.bytes.items;
+    if (!p.active(draft, s.editor.search != null)) return false;
+    if (k.matches(v.Key.up, .{}) or k.matches(v.Key.down, .{})) {
+        p.move(draft, k.matches(v.Key.down, .{}));
+        return true;
+    }
+    if (k.matches(v.Key.escape, .{}) or k.matches('c', .{ .ctrl = true })) {
+        p.dismiss(draft);
+        return true;
+    }
+    const tab = k.matches(v.Key.tab, .{});
+    if (!tab and !k.matches(v.Key.enter, .{})) return false;
+    const c = p.selection(draft) orelse return false;
+    if (!tab and slash.find(draft) != null) return false;
+    var buf: [64]u8 = undefined;
+    try s.editor.set(s.a, slash.completion(c, draft, &buf));
+    return tab or c.args == .required;
+}
+
 fn complete(s: *App) !void {
     const prefix = s.editor.bytes.items;
     if (!std.mem.startsWith(u8, prefix, "/")) return;
-    const commands = [_][]const u8{
-        "/retry status", "/retry on",  "/retry off", "/clear",       "/help",       "/skill ",
-        "/rewind",       "/branch ",   "/context",   "/segment",     "/pager",      "/image ",
-        "/theme",        "/theme ",    "/logs",      "/ack-effects", "/copy",       "/copy ",
-        "/copy code",    "/copy bash", "/bg",        "/bg ls",       "/bg cancel ", "/bg cancel all",
-    };
-    for (commands) |name| if (std.mem.startsWith(u8, name, prefix) and name.len > prefix.len) {
-        try s.editor.set(s.a, name);
-        return;
+    var out: [64]u8 = undefined;
+    if (std.mem.findScalar(u8, prefix, ' ')) |space| {
+        const rest = prefix[space + 1 ..];
+        if (slash.find(prefix[0..space])) |c| for (c.subs) |sub| if (std.mem.startsWith(u8, sub, rest) and sub.len > rest.len) {
+            return s.editor.set(s.a, try std.fmt.bufPrint(&out, "{s} {s}", .{ c.name, sub }));
+        };
+    } else for (&slash.registry) |*c| if (std.mem.startsWith(u8, c.name, prefix)) {
+        const text = slash.completion(c, prefix, &out);
+        if (text.len > prefix.len) return s.editor.set(s.a, text);
     };
     if (std.mem.cutPrefix(u8, prefix, "/theme ")) |partial| {
         const names = theme.listNames(s.io, s.config_dir) catch return s.note("Cannot list themes");
@@ -427,6 +469,8 @@ fn submit(s: *App, raw: []const u8) !void {
         s.view.active = active;
         var buf: [64]u8 = undefined;
         try s.view.note(try std.fmt.bufPrint(&buf, "theme: {s}", .{name}));
+    } else if (std.mem.eql(u8, line, "/exit")) {
+        s.quitting = true; // as a second Ctrl+C on an empty draft
     } else if (std.mem.eql(u8, line, "/help")) {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
@@ -439,7 +483,7 @@ fn submit(s: *App, raw: []const u8) !void {
             "Advisor: /bg [ls|cancel ID|cancel all] · /pager bg-ID opens a background archive\n" ++
             "/logs pick a Bash call · /pager current · Ctrl+P log or picker · c command · b calls\n" ++
             "Logs: f issues only · / filter #, command, retained output · b/Esc back from pager · q closes\n" ++
-            "PgUp/PgDn, wheel, Home/End · Ctrl+O Bash group · Ctrl+T Thinking · Alt/Shift+Enter newline\n" ++
+            "Ctrl+O transcript (PgUp/Home on an empty draft) · Ctrl+T thinking in it · Alt/Shift+Enter newline\n" ++
             "Up/Down lines or history at edges · Ctrl+A/E line start/end · Ctrl+U/K erase to start/end\n" ++
             "Ctrl+R search history: type to narrow · Ctrl+R/↑ older · Enter edit · Esc/Ctrl+G keep draft\n" ++
             "A paste of 20+ lines or 2 KiB shows as [pasted N lines] or [pasted N KiB]; sent in full\n" ++
@@ -447,7 +491,8 @@ fn submit(s: *App, raw: []const u8) !void {
             "Send a message to continue in order (paused inputs first); not saved on exit\n" ++
             "Ctrl/Alt+Left/Right or Alt+B/F move by word · Ctrl+W or Alt+Backspace erase word\n" ++
             "Ctrl+Y yank text erased by Ctrl+U/K/W · Alt+Y older yank · Ctrl+_ or Ctrl+/ undo\n" ++
-            "/copy [code|bash] · drag to copy · double click word · triple click line · Ctrl+click link\n" ++
+            "/copy [code|bash] · in Ctrl+O: drag to copy · double click word · triple click line · Ctrl+click link\n" ++
+            "/ lists commands: ↑/↓ select · Tab complete · Enter run · Esc close · /exit quits\n" ++
             "Pager, context and help: / find (smart case) · Enter search · n/N next/previous · Esc cancel\n" ++
             "y copy selection or loaded text · Esc/q close");
         s.closeOverlay();
@@ -608,6 +653,8 @@ fn syncPointer(s: *App) bool {
 }
 
 fn mouseEvent(s: *App, mouse: input.Mouse) !void {
+    // Mouse reporting is on only while an overlay holds the alternate screen.
+    if (s.overlay == null) return;
     s.pointer = mouse;
     switch (mouse.kind) {
         .release, .drag, .press => {
@@ -618,7 +665,7 @@ fn mouseEvent(s: *App, mouse: input.Mouse) !void {
                 s.view.clearFeedback();
                 s.repaint = true;
             }
-            const changed = if (s.overlay) |*o| try o.mouse(mouse) else try s.view.mouse(mouse);
+            const changed = if (s.overlay) |*o| try o.mouse(mouse) else false;
             if (changed) s.repaint = true;
             if (!mouse.ctrl or mouse.kind != .press) return;
             const uri = if (s.terminal.window().readCell(mouse.col, mouse.row)) |cell| cell.link.uri else return;
@@ -639,7 +686,7 @@ fn mouseEvent(s: *App, mouse: input.Mouse) !void {
                     s.closeOverlay();
                     try s.view.note(@errorName(err));
                 };
-            } else s.view.scroll(by);
+            }
         },
         .move => if (!s.syncPointer()) return,
     }
@@ -663,6 +710,7 @@ pub fn event(s: *App, e: input.Event) !void {
         },
         .paste_end => try s.editor.endPaste(s.a),
         .graphics => s.terminal.caps.kitty_graphics = true,
+        .cursor_position => |p| s.caret = .{ p.row, p.col },
         .query => {
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
@@ -686,7 +734,8 @@ pub fn event(s: *App, e: input.Event) !void {
                 if (s.loan != null and !k.pasted and k.k.matchExact(v.Key.up, .{ .alt = true })) return;
                 s.loan = null; // claim won, or this key revokes it before touching the editor
                 s.view.clearFeedback();
-                s.view.selection.clear();
+                // The viewer's selection lives in the view and `y` copies it.
+                if (s.overlay == null or s.overlay.?.kind != .transcript) s.view.selection.clear();
                 // Dismiss transient hints with the next input, without an idle timer.
                 s.view.hint.clearRetainingCapacity();
                 const o = if (s.overlay) |*o| o else {
@@ -712,9 +761,13 @@ pub fn event(s: *App, e: input.Event) !void {
                 if (action == .rewind) _ = try s.ctl(.{ .rewind = action.rewind });
                 return; // never forward modal keys (including Esc) to the editor/runtime
             }
+            if (!k.pasted and try s.slashKey(k.k)) return;
             const now = Io.Clock.awake.now(s.io).toMilliseconds();
             pressed = true;
+            const browsing = s.editor.search != null or k.k.matches(v.Key.up, .{}) or k.k.matches(v.Key.down, .{});
             const action = try s.editor.press(s.a, k.k, k.pasted, s.worker != null and !s.turn_ended.load(.acquire), now);
+            // A draft recalled from history or search does not open the popup.
+            if (browsing or action == .recall) s.view.slash.dismiss(s.editor.bytes.items);
             switch (action) {
                 .none => {},
                 .submit => {
@@ -732,12 +785,14 @@ pub fn event(s: *App, e: input.Event) !void {
                     try s.view.mutex.lock(s.io);
                     defer s.view.mutex.unlock(s.io);
                     switch (action) {
-                        .page_up => s.view.scroll(-@as(i64, @intCast(s.view.page_size))),
-                        .page_down => s.view.scroll(@intCast(s.view.page_size)),
-                        .home => s.view.home(),
-                        .end => s.view.end(),
-                        .thinking => s.view.toggle(.thought),
-                        .card => s.view.toggle(.bash),
+                        // Scrollback is the terminal's. PgUp and Home open the viewer.
+                        .page_up, .home => {
+                            s.overlay = Overlay.transcript(&s.view);
+                            s.view.viewer_from = if (action == .home) .home else .page_up;
+                        },
+                        .page_down, .end => {},
+                        .thinking => {}, // Ctrl+T toggles thinking inside the viewer
+                        .card => s.overlay = Overlay.transcript(&s.view),
                         else => unreachable,
                     }
                 },
@@ -751,12 +806,11 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     var size = try s.tty.getWinsize();
     if (size.cols == 0) size.cols = 80;
     if (size.rows == 0) size.rows = 24;
-    if (size.cols != s.terminal.screen.width or size.rows != s.terminal.screen.height) {
-        // Resize replaces both screens, not the terminal's actual OSC 22 shape.
-        const sent = s.terminal.screen_last.mouse_shape;
-        try s.terminal.resize(s.a, s.tty.writer(), size);
-        s.terminal.screen_last.mouse_shape = sent;
-    }
+    // A changed primary screen holds the frame up to 200 ms for the caret.
+    const moved = size.rows != s.region.rows or size.cols != s.region.cols;
+    // Ask for the caret on the primary screen, not the alternate one.
+    if (moved and s.overlay == null and s.terminal.state.alt_screen) try s.leaveOverlay(s.tty.writer(), size.rows, size.cols);
+    const caret = if (s.overlay == null and moved) try s.awaitCaret(200) else null;
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     s.receiveEdit();
@@ -773,9 +827,7 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
         try w.flush();
         s.view.pending.clearRetainingCapacity();
     }
-    if (s.overlay) |*o| try o.render(frame.allocator(), s.terminal.window(), s.view.palette()) else try s.view.render(frame.allocator(), s.terminal.window(), &s.editor);
-    _ = s.syncPointer();
-    try s.terminal.render(w);
+    try s.paint(frame.allocator(), w, size.rows, size.cols, caret);
     if (!s.view.ready) {
         s.view.ready = true;
         try s.view.emitStatus();
@@ -787,6 +839,152 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     // A purely decorative repaint must leave a quiet interval for hc's input-settle gate.
     // Keyboard, resize and phase changes wake poll without waiting for this timeout.
     return if (s.view.status == .working) View.frame_ms else -1;
+}
+
+fn winsize(rows: u16, cols: u16) v.Winsize {
+    return .{ .rows = rows, .cols = cols, .x_pixel = 0, .y_pixel = 0 };
+}
+
+fn sheet(a: A, cols: u16, rows: u16) !v.Window {
+    const screen = try a.create(v.Screen);
+    screen.* = try v.Screen.init(a, winsize(rows, cols));
+    return .{ .screen = screen, .width = cols, .height = rows, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+}
+
+/// Send `CSI 6n` and read input until the reply or the deadline. Keys that
+/// arrive meanwhile are handled as usual.
+fn awaitCaret(s: *App, ms: i64) !?[2]u16 {
+    // vaxis's test tty has no descriptor outside Linux; there is no terminal to ask.
+    if (comptime !@hasField(v.Tty, "fd")) return null;
+    s.caret = null;
+    s.decoder.cpr_pending +|= 1;
+    try s.tty.writer().writeAll(v.ctlseqs.cursor_position_request);
+    try s.tty.writer().flush();
+    const deadline = Io.Clock.awake.now(s.io).toMilliseconds() + ms;
+    while (s.caret == null and !s.quitting) {
+        const left = deadline - Io.Clock.awake.now(s.io).toMilliseconds();
+        if (left <= 0) break;
+        const fd = if (@TypeOf(s.tty.fd) == posix.fd_t) s.tty.fd else s.tty.fd.handle; // vaxis tests use a bare fd
+        const ready = try waitReady(s.io, fd, s.wake_fds[0], @intCast(left));
+        if (ready.count == 0) break;
+        if (ready.wake_events != 0) {
+            try s.drainWake(ready.wake_events);
+            _ = try s.joinFinished();
+        }
+        if (ready.tty) {
+            var buf: [4096]u8 = undefined;
+            const got = try s.tty.read(&buf);
+            if (got == 0) break;
+            try s.decoder.feed(s, buf[0..got]);
+        }
+    }
+    if (s.caret == null) s.decoder.cpr_pending = 0;
+    s.repaint = true;
+    return s.caret;
+}
+
+/// One frame. Overlays use the alternate screen; the main view is the
+/// inline region on the primary screen. Caller holds view.mutex.
+fn paint(s: *App, a: A, w: *Io.Writer, rows: u16, cols: u16, caret: ?[2]u16) !void {
+    const vx = s.terminal;
+    if (s.overlay != null and !vx.state.alt_screen) {
+        s.saved = vx.state.cursor;
+        try vx.enterAltScreen(w);
+        try vx.setMouseMode(w, true);
+        try vx.resize(s.a, w, winsize(rows, cols));
+    } else if (s.overlay == null and vx.state.alt_screen) try s.leaveOverlay(w, rows, cols);
+    if (s.overlay) |*o| {
+        if (vx.screen.width != cols or vx.screen.height != rows) {
+            // Resize replaces both screens, not the terminal's actual OSC 22 shape.
+            const sent = vx.screen_last.mouse_shape;
+            try vx.resize(s.a, w, winsize(rows, cols));
+            vx.screen_last.mouse_shape = sent;
+        }
+        try o.render(a, vx.window(), s.view.palette());
+        _ = s.syncPointer();
+        return vx.render(w);
+    }
+    const r = &s.region;
+    if (rows != r.rows or cols != r.cols) try r.resize(vx, w, rows, cols, if (caret) |c| c[0] else null);
+    try w.writeAll(v.ctlseqs.sync_set);
+    if (s.page_break) {
+        s.page_break = false;
+        try r.pageBreak(vx, w);
+    }
+    try s.commit(a, w);
+    // The live area is laid out against the whole screen, then placed on the
+    // region's last rows, over the pad; only the popup covers tail rows.
+    const live = try sheet(a, r.cols, r.rows);
+    try s.view.render(a, live, &s.editor);
+    const live_h = r.rows - s.view.live_top;
+    try r.settle(vx, w, live_h, s.view.popup_rows);
+    const win = vx.window();
+    win.clear();
+    const h = r.height();
+    const at = h -| live_h;
+    r.paintTail(win, at);
+    for (s.view.live_top..r.rows) |y| {
+        const to = at + (y - s.view.live_top);
+        if (to >= h) break;
+        for (0..r.cols) |x| win.writeCell(@intCast(x), @intCast(to), live.readCell(@intCast(x), @intCast(y)).?);
+    }
+    const cursor = live.screen.cursor;
+    if (live.screen.cursor_vis and cursor.row >= s.view.live_top and at + cursor.row - s.view.live_top < h) {
+        win.showCursor(cursor.col, at + cursor.row - s.view.live_top);
+    } else win.hideCursor();
+    try vx.render(w);
+}
+
+/// Commit finished cells a screen of rows at a time, each painted before it
+/// can scroll away.
+fn commit(s: *App, a: A, w: *Io.Writer) !void {
+    const vx = s.terminal;
+    const r = &s.region;
+    while (s.view.committing()) {
+        const rows_ = try sheet(a, @max(1, r.cols - 1), r.rows);
+        const n = try s.view.commitInto(a, rows_);
+        if (n == 0) break;
+        for (0..n) |y| {
+            const row = try Region.capture(r.a, rows_, @intCast(y));
+            errdefer row.deinit(r.a);
+            try r.tail.append(r.a, row);
+        }
+        // Keep at most a screen of rows: scroll the oldest away once painted.
+        if (r.tail.items.len > r.height()) try r.settle(vx, w, 0, 0);
+    }
+}
+
+/// Back to the primary screen: mouse reporting off, the default pointer,
+/// the cursor where vaxis left it, then a full repaint of the region.
+fn leaveOverlay(s: *App, w: *Io.Writer, rows: u16, cols: u16) !void {
+    const vx = s.terminal;
+    try vx.setMouseMode(w, false);
+    vx.state.mouse = false; // vaxis leaves the flag set when it turns reporting off
+    if (vx.screen_last.mouse_shape != .default) try w.print(v.ctlseqs.osc22_mouse_shape, .{"default"});
+    vx.screen.mouse_shape = .default;
+    vx.screen_last.mouse_shape = .default;
+    s.pointer = null;
+    try vx.exitAltScreen(w);
+    vx.state.cursor = s.saved;
+    // Resized meanwhile: Region.resize places the region from the caret. Moving
+    // up by the saved row could pass the region's top and erase rows above it.
+    if (rows == s.region.rows and cols == s.region.cols) try s.region.regrid(vx, w);
+}
+
+/// Leave only the committed rows on screen at exit.
+fn finishScreen(s: *App) void {
+    const w = s.tty.writer();
+    s.finishTo(w) catch {};
+    w.flush() catch {};
+}
+
+fn finishTo(s: *App, w: *Io.Writer) !void {
+    if (s.terminal.state.alt_screen) s.leaveOverlay(w, s.region.rows, s.region.cols) catch {};
+    // Cells published while an overlay was open have not committed yet.
+    var frame = std.heap.ArenaAllocator.init(s.a);
+    defer frame.deinit();
+    try s.commit(frame.allocator(), w);
+    try s.region.finish(s.terminal, w);
 }
 
 const Ready = struct { count: usize, tty: bool, wake_events: i16 };
@@ -912,7 +1110,6 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
         tty.writer().writeAll(proto.clear) catch {};
         tty.writer().flush() catch {};
     }
-    var graphics: media.Graphics = .{ .allocator = gpa, .vx = &vx, .writer = tty.writer() };
     var app: App = .{
         .a = gpa,
         .io = io,
@@ -923,8 +1120,8 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
             .host = host,
             .active = active,
             .home_dir = prefs.home,
-            .graphics = &graphics,
             .role = opts.identity.role,
+            .version = @import("build_info").version,
             .model = opts.model,
             .effort = opts.reasoning_effort,
         },
@@ -933,8 +1130,11 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
         .wake_fds = fds,
         .terminal = &vx,
         .tty = &tty,
+        .region = .{ .a = gpa },
     };
     defer app.view.deinit();
+    defer app.region.deinit();
+    defer app.finishScreen();
     var engine = try rt.init(gpa, io, dir, base, cwd, opts, resuming, app.observer());
     defer engine.deinit();
     app.engine = &engine;
@@ -950,101 +1150,26 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     const resize = v.tty.PosixTty.SignalHandler{ .context = &app, .callback = resized };
     try v.tty.PosixTty.notifyWinsize(resize);
     defer v.tty.PosixTty.removeWinsize(resize);
-    try vx.enterAltScreen(tty.writer());
     // Layout supplies measured grapheme widths. Do not force an unqueried global terminal mode.
     try vx.enableDetectedFeatures(tty.writer());
     try vx.setBracketedPaste(tty.writer(), true);
-    try vx.setMouseMode(tty.writer(), true);
     try tty.writer().writeAll("\x1b[?u\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
     try tty.writer().flush();
+    // Start the region at the shell's cursor, bottom-anchored.
+    const caret = try app.awaitCaret(500);
+    var size = try tty.getWinsize();
+    if (size.cols == 0) size.cols = 80;
+    if (size.rows == 0) size.rows = 24;
+    try app.region.start(&vx, tty.writer(), size.rows, size.cols, if (caret) |c| c[0] else null);
     try app.loop(initial);
-}
-
-test "real layout renders card, footer and restored scroll anchors without a native tty" {
-    const t = std.testing;
-    var env = std.process.Environ.Map.init(t.allocator);
-    defer env.deinit();
-    var tty = Io.Writer.Allocating.init(t.allocator);
-    defer tty.deinit();
-    var vx = try v.init(t.io, t.allocator, &env, .{});
-    defer vx.deinit(t.allocator, &tty.writer);
-    try vx.resize(t.allocator, &tty.writer, .{ .rows = 14, .cols = 90, .x_pixel = 0, .y_pixel = 0 });
-    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
-    defer ui.deinit();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    ui.home_dir = "/home/user";
-    try ui.update(.{ .cwd = "/home/user/repo" });
-    try ui.update(.{ .user = "request" });
-    try ui.update(.{ .reasoning = "hidden words" });
-    try ui.update(.{ .tool_call = .{ .call_id = "x", .args = .{ .command = "echo hello" } } });
-    try ui.update(.{ .tool_started = "x" });
-    try ui.update(.{ .tool_preview = .{ .id = "x", .text = "live tail", .total = 9 } });
-    try ui.render(a, vx.window(), &.{});
-    try vx.render(&tty.writer);
-    var grid: std.ArrayList(u8) = .empty;
-    for (0..vx.window().height) |y| {
-        for (0..vx.window().width) |x| {
-            const cell = vx.window().readCell(@intCast(x), @intCast(y)).?;
-            try grid.appendSlice(a, cell.char.grapheme);
-        }
-        try grid.append(a, '\n');
-    }
-    try t.expect(std.mem.find(u8, grid.items, "live tail") != null);
-    try t.expect(std.mem.find(u8, grid.items, "~/repo") != null);
-    try t.expect(std.mem.find(u8, grid.items, "▸ Thought · 12 B") != null);
-    const pal = ui.palette();
-    try t.expectEqual(v.Color.default, vx.window().readCell(0, 13).?.style.bg);
-    try t.expectEqual(pal.accent, vx.window().readCell(0, 13).?.style.fg);
-    try t.expectEqual(pal.border, vx.window().readCell(0, 12).?.style.fg);
-    const rail = vx.window().readCell(0, 1).?;
-    try t.expectEqualStrings("┃", rail.char.grapheme);
-    try t.expectEqual(pal.user_border, rail.style.fg);
-    try t.expectEqual(pal.user_bg, rail.style.bg);
-    try t.expectEqual(v.Color.default, vx.window().readCell(0, 2).?.style.bg);
-    try t.expectEqual(pal.border, vx.window().readCell(0, 10).?.style.fg);
-    try t.expectEqualStrings("❯", vx.window().readCell(0, 11).?.char.grapheme);
-    try t.expectEqual(v.Color.default, vx.window().readCell(0, 11).?.style.bg);
-    try t.expect(tty.written().len > 0);
-    const footer = vx.window().readCell(0, vx.window().height - 5).?.style;
-    try t.expect(!footer.reverse);
-    try t.expectEqual(v.Color.default, footer.bg);
-    try t.expect(std.mem.find(u8, grid.items, "^P log") != null);
-    try t.expect(std.mem.find(u8, grid.items, "Ctrl+P pager") == null);
-    var long: std.ArrayList(u8) = .empty;
-    for (0..100) |i| try long.print(a, "history-{d:0>3}\n", .{i});
-    try ui.update(.{ .answer = long.items });
-    ui.home();
-    try ui.render(a, vx.window(), &.{});
-    try t.expect(ui.anchor != null);
-    ui.scroll(8);
-    try ui.render(a, vx.window(), &.{});
-    const anchor = ui.anchor.?;
-    try ui.update(.{ .text = "append" });
-    try ui.render(a, vx.window(), &.{});
-    try t.expectEqual(anchor, ui.anchor.?);
-    ui.toggle(.thought);
-    ui.end();
-    try ui.render(a, vx.window(), &.{});
-    try t.expect(ui.anchor == null);
-    try ui.update(.{ .status = .{ .working = .{} } });
-    try ui.update(.{ .answer = "| Name | Count |\n|---|---:|\n| **界** | 5 |\n![alt](missing)" });
-    for ([_]u16{ 1, 2, 3, 5, 9, 16, 31, 32, 80, 160 }) |cols| {
-        try vx.resize(t.allocator, &tty.writer, .{
-            .rows = @min(12, cols),
-            .cols = cols,
-            .x_pixel = 0,
-            .y_pixel = 0,
-        });
-        try ui.render(a, vx.window(), &.{});
-    }
-    try t.expectEqual(pal.warning, vx.window().readCell(0, 8).?.style.fg);
-    try t.expectEqualStrings("↳", vx.window().readCell(0, 9).?.char.grapheme);
 }
 
 test {
     _ = Overlay;
+    _ = @import("cells.zig");
+    _ = @import("region.zig");
+    _ = @import("slash.zig");
+    _ = @import("ui.zig");
     _ = @import("render_text.zig");
     _ = media;
     _ = input;
@@ -1076,6 +1201,7 @@ fn testApp(engine: *rt) App {
         .wake_fds = .{ -1, -1 },
         .terminal = undefined,
         .tty = undefined,
+        .region = .{ .a = t.allocator },
     };
 }
 
@@ -1231,23 +1357,27 @@ test "Tab completion of recalled input discards the stashed draft" {
     try std.testing.expect(s.editor.draft == null);
 }
 
-test "Home and End target the composer line or the transcript when empty" {
+test "Home and PgUp with an empty draft open the viewer; with a draft Home and End move in the line" {
     const t = std.testing;
     var s = testApp(undefined);
     defer s.view.deinit();
     defer s.editor.deinit(s.a);
-    try s.decoder.feed(&s, "\x01");
-    try t.expect(s.view.anchor == null);
-    try s.decoder.feed(&s, "\x1b[H\x05");
-    try t.expect(s.view.anchor != null);
+    defer s.closeOverlay();
+    try s.decoder.feed(&s, "\x01\x1b[F\x1b[6~");
+    try t.expect(s.overlay == null);
+    try s.decoder.feed(&s, "\x1b[H");
+    try t.expect(s.overlay.?.kind == .transcript and s.view.viewer_from == .home);
+    try s.decoder.feed(&s, "q");
+    try t.expect(s.overlay == null);
+    try s.decoder.feed(&s, "\x1b[5~");
+    try t.expect(s.overlay.?.kind == .transcript and s.view.viewer_from == .page_up);
+    s.closeOverlay();
     try s.editor.set(s.a, "one\n界abc\nthree");
     s.editor.cursor = "one\n界".len;
     try s.decoder.feed(&s, "\x1b[F");
-    try t.expect(s.view.anchor != null and s.editor.cursor == "one\n界abc".len);
+    try t.expect(s.overlay == null and s.editor.cursor == "one\n界abc".len);
     try s.decoder.feed(&s, "\x1b[H");
     try t.expectEqual(@as(usize, "one\n".len), s.editor.cursor);
-    try s.decoder.feed(&s, "\x03\x1b[F");
-    try t.expect(s.view.anchor == null and s.editor.bytes.items.len == 0);
 }
 
 test "theme completion, selection and cycling stay local even with a busy worker" {
@@ -1523,6 +1653,7 @@ test "draw schedules a poll timeout only while working" {
     defer frame.deinit();
     var app = testApp(undefined);
     defer app.view.deinit();
+    defer app.region.deinit();
     app.tty = &tty;
     app.terminal = &vx;
     app.wake_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
@@ -1593,32 +1724,36 @@ test "Ctrl-click reads stable painted links across view, overlay, frame reset an
     app.view.pending.clearRetainingCapacity();
     try app.view.update(.{ .answer = "[界](foo bar#L5) [no](javascript:alert(1))" });
     const file = "file://local/tmp/foo%20bar#L5";
+    // The main view leaves links to the terminal; the viewer opens them itself.
+    app.overlay = Overlay.transcript(&app.view);
     for (0..3) |_| {
-        try app.view.render(frame.allocator(), w, &.{});
+        try app.overlay.?.render(frame.allocator(), w, app.view.palette());
         try vx.render(&out.writer);
         _ = frame.reset(.free_all);
-        try t.expectEqualStrings(file, w.readCell(1, 2).?.link.uri);
-        try t.expectEqualStrings("", w.readCell(3, 2).?.link.uri);
+        try t.expectEqualStrings(file, w.readCell(3, 2).?.link.uri);
+        try t.expectEqualStrings("", w.readCell(5, 2).?.link.uri);
         try t.expectEqualStrings("", w.readCell(19, 11).?.link.uri);
     }
     try t.expect(std.mem.find(u8, out.written(), "\x1b]8;id=hanu-1;" ++ file ++ "\x1b\\") != null);
     app.repaint = false;
-    try app.decoder.feed(&app, "\x1b[<35;9;3M\x1b[<0;2;3M\x1b[<16;2;3m\x1b[<18;2;3M\x1b[<16;91;91M");
+    try app.decoder.feed(&app, "\x1b[<35;11;3M\x1b[<0;4;3M\x1b[<16;4;3m\x1b[<18;4;3M\x1b[<16;91;91M");
     try t.expect(!app.repaint and app.view.pending.items.len == 0);
-    try app.decoder.feed(&app, "\x1b[<35;2;3M");
+    try app.decoder.feed(&app, "\x1b[<35;4;3M");
     try t.expect(app.repaint and vx.screen.mouse_shape == .pointer);
     app.repaint = false;
-    try app.decoder.feed(&app, "\x1b[<35;1;3M");
+    try app.decoder.feed(&app, "\x1b[<35;3;3M");
     try t.expect(!app.repaint);
-    try app.decoder.feed(&app, "\x1b[<35;4;3M");
+    try app.decoder.feed(&app, "\x1b[<35;6;3M");
     try t.expect(app.repaint and vx.screen.mouse_shape == .default);
     app.view.clearHistory(); // no document left when a late click arrives
-    try app.decoder.feed(&app, "\x1b[<16;2;3M");
+    try app.decoder.feed(&app, "\x1b[<16;4;3M");
+
     const record = try proto.clipboard(a, file);
     defer a.free(record);
     try t.expectEqualStrings(record, app.view.pending.items);
     try t.expectEqualStrings("copied link (remote/no display)", app.view.feedback.items);
     app.view.pending.clearRetainingCapacity();
+    app.closeOverlay();
     app.overlay = .{ .kind = .pager, .a = a, .view = &app.view };
     const url = "https://example.test";
     try app.overlay.?.body.replace(a, "http://a.test/\x1b[31mlong/wrapped\x1b[0m.\n\n\n\n\n\n\n" ++ url);
@@ -1644,89 +1779,6 @@ test "Ctrl-click reads stable painted links across view, overlay, frame reset an
     try app.view.render(frame.allocator(), w, &.{});
     try vx.render(&out.writer);
     try t.expectEqualStrings("", w.readCell(19, 10).?.link.uri);
-}
-
-test "SGR drag sends one OSC 52 only on release; plain click clears, Ctrl-C and Esc retain editor policy" {
-    const t = std.testing;
-    var s = testApp(undefined);
-    defer s.view.deinit();
-    defer s.stop();
-    var ar = std.heap.ArenaAllocator.init(s.a);
-    defer ar.deinit();
-    const a = ar.allocator();
-    var screen = try v.Screen.init(a, .{ .cols = 12, .rows = 10, .x_pixel = 0, .y_pixel = 0 });
-    const win: v.Window = .{
-        .screen = &screen,
-        .width = 12,
-        .height = 10,
-        .x_off = 0,
-        .y_off = 0,
-        .parent_x_off = 0,
-        .parent_y_off = 0,
-    };
-    try s.view.update(.{ .user = "abc界xyz" });
-    try s.view.render(a, win, &s.editor);
-    const drag = "\x1b[<0;6;2M\x1b[<32;4;2M";
-    const release = "\x1b[<0;4;2m";
-    try s.decoder.feed(&s, drag);
-    try t.expect(s.view.pending.items.len == 0 and s.view.selection.range != null);
-    try s.view.render(a, win, &s.editor);
-    try t.expectEqual(s.view.palette().selection_bg, win.readCell(3, 1).?.style.bg);
-    try t.expectEqual(v.Color.default, win.readCell(3, 2).?.style.bg);
-    try s.decoder.feed(&s, release ++ release);
-    try t.expectEqualStrings(try proto.clipboard(a, "bc界"), s.view.pending.items);
-    try t.expectEqualStrings("copied 3 chars", s.view.feedback.items);
-    s.view.pending.clearRetainingCapacity();
-    try s.decoder.feed(&s, "\x1b[<0;3;2M\x1b[<0;3;2m");
-    try t.expect(s.view.pending.items.len == 0 and s.view.selection.range == null);
-    try s.decoder.feed(&s, "draft" ++ drag ++ "\x03" ++ release);
-    try t.expect(s.view.pending.items.len == 0 and s.editor.bytes.items.len == 0 and !s.quitting);
-    try s.decoder.feed(&s, drag ++ "\x1b");
-    try s.decoder.expire(&s);
-    try t.expect(!s.quitting and s.view.selection.range == null);
-    try s.decoder.feed(&s, drag ++ "\x03");
-    try t.expect(!s.quitting and s.view.pending.items.len == 0);
-    try s.decoder.feed(&s, "\x03");
-    try t.expect(s.quitting);
-}
-
-test "SGR skips the margin and maps clicks and wheel to the first transcript row" {
-    const t = std.testing;
-    var s = testApp(undefined);
-    defer s.view.deinit();
-    defer s.stop();
-    var ar = std.heap.ArenaAllocator.init(s.a);
-    defer ar.deinit();
-    const a = ar.allocator();
-    var screen = try v.Screen.init(a, .{ .cols = 16, .rows = 10, .x_pixel = 0, .y_pixel = 0 });
-    const win: v.Window = .{
-        .screen = &screen,
-        .width = 16,
-        .height = 10,
-        .x_off = 0,
-        .y_off = 0,
-        .parent_x_off = 0,
-        .parent_y_off = 0,
-    };
-    try s.view.update(.{ .user = "first word\nb\nc\nd\ne\nf" });
-    try s.view.render(a, win, &s.editor);
-    try s.decoder.feed(&s, "\x1b[<64;4;2M");
-    try s.view.render(a, win, &s.editor);
-    try t.expectEqual(0, s.view.selection.port.top);
-    try t.expectEqualStrings("f", win.readCell(2, 1).?.char.grapheme);
-    try s.decoder.feed(&s, "\x1b[<0;4;1M\x1b[<32;8;2M\x1b[<0;8;2m");
-    const click = "\x1b[<0;4;2M\x1b[<0;4;2m";
-    try s.decoder.feed(&s, click);
-    try t.expect(s.view.pending.items.len == 0 and s.view.selection.range == null);
-    for ([_][]const u8{ "first", "first word" }) |text| {
-        try s.decoder.feed(&s, click);
-        try t.expectEqualStrings(try proto.clipboard(a, text), s.view.pending.items);
-        s.view.pending.clearRetainingCapacity();
-    }
-    try s.decoder.feed(&s, "\x1b[<65;4;2M");
-    try s.view.render(a, win, &s.editor);
-    try t.expectEqual(3, s.view.selection.port.top);
-    try t.expectEqualStrings("d", win.readCell(2, 1).?.char.grapheme);
 }
 
 test "local copy completes, chooses last complete fence or raw Bash, rejects oversize and misses" {
@@ -2722,4 +2774,321 @@ test "unusable worker without a terminal report stops the TUI frame clock on joi
     try s.endTurn();
     try t.expectEqual(@as(i32, -1), try s.draw(&frame));
     try t.expect(s.worker == null and s.view.status == .@"error");
+}
+
+test "overlays take the alternate screen in draw: a replaced overlay stays there; closing restores mouse, pointer and region" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var out = Io.Writer.Allocating.init(a);
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, &out.writer);
+    var engine: rt = undefined;
+    var app = testApp(&engine);
+    defer app.view.deinit();
+    defer app.region.deinit();
+    defer app.closeOverlay();
+    app.terminal = &vx;
+    try app.region.start(&vx, &out.writer, 12, 40, 2);
+    try app.view.update(.{ .user = "hi" });
+    try app.paint(a, &out.writer, 12, 40, null);
+    try t.expect(!vx.state.alt_screen and !vx.state.mouse);
+    const h = app.region.height();
+    out.clearRetainingCapacity();
+    app.overlay = Overlay.transcript(&app.view);
+    try app.paint(a, &out.writer, 12, 40, null);
+    try t.expect(vx.state.alt_screen and vx.state.mouse);
+    try t.expect(std.mem.find(u8, out.written(), v.ctlseqs.smcup) != null);
+    // Replacing the overlay inside one event (logs → pager) keeps the alternate screen.
+    app.closeOverlay();
+    app.overlay = Overlay.transcript(&app.view);
+    vx.setMouseShape(.pointer);
+    out.clearRetainingCapacity();
+    try app.paint(a, &out.writer, 12, 40, null);
+    try t.expect(std.mem.find(u8, out.written(), v.ctlseqs.rmcup) == null);
+    app.closeOverlay();
+    out.clearRetainingCapacity();
+    try app.paint(a, &out.writer, 12, 40, null);
+    const bytes = out.written();
+    const reset = std.mem.find(u8, bytes, v.ctlseqs.mouse_reset).?;
+    const pointer = std.mem.find(u8, bytes, "\x1b]22;default\x1b\\").?;
+    const leave = std.mem.find(u8, bytes, v.ctlseqs.rmcup).?;
+    try t.expect(reset < leave and pointer < leave);
+    try t.expect(!vx.state.alt_screen and !vx.state.mouse and vx.screen_last.mouse_shape == .default);
+    try t.expectEqual(h, vx.screen.height);
+    try t.expect(vx.state.cursor.row < h);
+}
+
+test "viewer mouse: the wheel scrolls, double and triple clicks copy a word and a line, a drag copies on release" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.stop();
+    defer s.closeOverlay();
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var screen = try v.Screen.init(a, .{ .cols = 16, .rows = 7, .x_pixel = 0, .y_pixel = 0 });
+    const win: v.Window = .{ .screen = &screen, .width = 16, .height = 7, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    try s.view.update(.{ .user = "first word\nb\nc\nd\ne\nf" });
+    // The main view has no mouse: reporting is off and events are ignored.
+    try s.decoder.feed(&s, "\x1b[<0;4;3M\x1b[<0;4;3m");
+    try t.expect(s.view.pending.items.len == 0);
+    s.overlay = Overlay.transcript(&s.view);
+    try s.overlay.?.render(a, win, s.view.palette());
+    try t.expectEqualStrings("f", win.readCell(2, 5).?.char.grapheme);
+    try s.decoder.feed(&s, "\x1b[<64;4;3M");
+    try s.overlay.?.render(a, win, s.view.palette());
+    try t.expectEqualStrings("f", win.readCell(2, 2).?.char.grapheme); // "❯ first word"
+    const click = "\x1b[<0;4;3M\x1b[<0;4;3m";
+    try s.decoder.feed(&s, click);
+    try t.expect(s.view.pending.items.len == 0);
+    for ([_][]const u8{ "first", "first word" }) |text| {
+        try s.decoder.feed(&s, click);
+        try t.expectEqualStrings(try proto.clipboard(a, text), s.view.pending.items);
+        s.view.pending.clearRetainingCapacity();
+    }
+    try s.decoder.feed(&s, "\x1b[<0;3;3M\x1b[<32;9;3M");
+    try t.expect(s.view.pending.items.len == 0);
+    try s.decoder.feed(&s, "\x1b[<0;9;3m");
+    try t.expectEqualStrings(try proto.clipboard(a, "first w"), s.view.pending.items);
+    try t.expectEqualStrings("copied 7 chars", s.view.feedback.items);
+}
+
+test "viewer drag copies every output row of a call the main view folds" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.stop();
+    defer s.closeOverlay();
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var screen = try v.Screen.init(a, .{ .cols = 30, .rows = 16, .x_pixel = 0, .y_pixel = 0 });
+    const win: v.Window = .{ .screen = &screen, .width = 30, .height = 16, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const out = "o1\no2\no3\no4\no5\no6\no7\n";
+    try s.view.update(.{ .user = "go" });
+    try s.view.update(.{ .tool_call = .{ .call_id = "x", .args = .{ .command = "seq" } } });
+    try s.view.update(.{ .tool_started = "x" });
+    try s.view.update(.{ .tool_summary = .{ .id = "x", .output = out, .code = 0, .failed = false, .bytes = out.len, .ms = 1 } });
+    // The main view first shows the call compact in the live area, then commits it folded.
+    try s.view.render(a, try sheet(a, 30, 16), &s.editor);
+    try s.view.update(.{ .published = @fromBackingInt(1) });
+    _ = try s.view.commitInto(a, try sheet(a, 29, 16));
+    try s.view.render(a, try sheet(a, 30, 16), &s.editor);
+    s.overlay = Overlay.transcript(&s.view);
+    try s.overlay.?.render(a, win, s.view.palette());
+    var first: u16 = 0;
+    var last: u16 = 0;
+    for (0..16) |y| {
+        const row = try screenRow(a, win, @intCast(y));
+        if (std.mem.find(u8, row, "❯ go") != null) first = @intCast(y + 1);
+        if (std.mem.find(u8, row, "o7") != null) last = @intCast(y + 1);
+    }
+    try t.expect(first != 0 and last != 0);
+    try s.decoder.feed(&s, try std.fmt.allocPrint(a, "\x1b[<0;1;{d}M\x1b[<32;30;{d}M\x1b[<0;30;{d}m", .{ first, last, last }));
+    try t.expectEqualStrings(try proto.clipboard(a, "go\nseq\no1\no2\no3\no4\no5\no6\no7"), s.view.pending.items);
+}
+
+fn screenRow(a: A, w: v.Window, y: u16) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var x: u16 = 0;
+    while (x < w.width) {
+        const cell = w.readCell(x, y).?;
+        try out.appendSlice(a, if (cell.char.grapheme.len == 0) " " else cell.char.grapheme);
+        x += @max(1, cell.char.width);
+    }
+    return std.mem.trimEnd(u8, out.items, " ");
+}
+
+fn tailText(a: A, r: *const Region) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (r.tail.items) |row| {
+        var line: std.ArrayList(u8) = .empty;
+        for (row.cells) |cell| try line.appendSlice(a, if (cell.char.grapheme.len == 0) " " else cell.char.grapheme);
+        try out.print(a, "{s}\n", .{std.mem.trimEnd(u8, line.items, " ")});
+    }
+    return out.items;
+}
+
+test "real layout commits published cells once and paints the live chrome on the last rows" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var out = Io.Writer.Allocating.init(a);
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, &out.writer);
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    defer app.region.deinit();
+    app.terminal = &vx;
+    try app.region.start(&vx, &out.writer, 14, 60, 0);
+    try app.view.update(.{ .status = .{ .working = .{} } });
+    try app.view.update(.{ .user = "request" });
+    try app.view.update(.{ .tool_call = .{ .call_id = "x", .args = .{ .command = "echo hello" } } });
+    try app.view.update(.{ .tool_started = "x" });
+    try app.view.update(.{ .tool_preview = .{ .id = "x", .text = "live tail", .total = 9 } });
+    try app.paint(a, &out.writer, 14, 60, null);
+    try t.expectEqual(0, app.region.tail.items.len);
+    const win = vx.window();
+    try t.expectEqual(14, win.height);
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 13), "◆ Hanu  m · low"));
+    try t.expectEqualStrings("❯ Queue another message…", try screenRow(a, win, 11));
+    const status = try screenRow(a, win, 9);
+    try t.expect(std.mem.find(u8, status, " echo hello · ") != null and std.mem.endsWith(u8, status, " · esc to interrupt"));
+    try t.expectEqualStrings("● Bash(echo hello)", try screenRow(a, win, 6));
+    try t.expectEqualStrings("❯ request", try screenRow(a, win, 4));
+    try app.view.update(.{ .tool_summary = .{ .id = "x", .output = "hello\n", .code = 0, .failed = false, .bytes = 6, .ms = 3 } });
+    try app.view.update(.{ .published = @fromBackingInt(1) });
+    try app.view.update(.{ .answer = "done." });
+    try app.view.update(.{ .status = .{ .done = .{} } });
+    try app.paint(a, &out.writer, 14, 60, null);
+    const committed = try tailText(a, &app.region);
+    try t.expect(std.mem.startsWith(u8, committed, "❯ request\n\n● Bash(echo hello)\n  ⎿  hello\n\n◆ done.\n\n"));
+    try t.expectEqual(1, std.mem.count(u8, committed, "◆ done."));
+    try app.paint(a, &out.writer, 14, 60, null);
+    try t.expectEqualStrings(committed, try tailText(a, &app.region));
+    // Narrow and short terminals keep the composer and never fail.
+    for ([_]u16{ 1, 2, 3, 5, 9, 16, 31, 32, 80, 160 }) |cols| {
+        try app.paint(a, &out.writer, @min(12, cols), cols, null);
+        try t.expect(vx.state.cursor.row < app.region.height());
+    }
+}
+
+test "exit commits the cells published while the viewer was open, once" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var out = Io.Writer.Allocating.init(a);
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, &out.writer);
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    defer app.region.deinit();
+    defer app.closeOverlay();
+    app.terminal = &vx;
+    try app.region.start(&vx, &out.writer, 14, 60, 0);
+    try app.view.update(.{ .status = .{ .working = .{} } });
+    try app.view.update(.{ .user = "request" });
+    try app.paint(a, &out.writer, 14, 60, null);
+    app.overlay = Overlay.transcript(&app.view);
+    try app.paint(a, &out.writer, 14, 60, null);
+    // The turn ends behind the viewer; it closes and Hanu quits before another frame.
+    try app.view.update(.{ .published = @fromBackingInt(1) });
+    try app.view.update(.{ .answer = "done." });
+    try app.view.update(.{ .status = .{ .done = .{} } });
+    try app.paint(a, &out.writer, 14, 60, null);
+    app.closeOverlay();
+    try app.finishTo(&out.writer);
+    const committed = try tailText(a, &app.region);
+    try t.expectEqual(1, std.mem.count(u8, committed, "❯ request"));
+    try t.expectEqual(1, std.mem.count(u8, committed, "◆ done."));
+    try t.expect(!app.view.committing());
+}
+
+test "slash popup: arrows select without history, Tab completes, Enter runs or accepts, Esc and /exit" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    defer s.closeOverlay();
+    r.observer = s.observer();
+    try s.editor.remember(s.a, "older");
+    // ↑ wraps to the last command instead of recalling history; ↓ wraps back.
+    try s.decoder.feed(&s, "/\x1b[A");
+    try t.expectEqualStrings("/", s.editor.bytes.items);
+    try t.expectEqualStrings("/exit", s.view.slash.selection("/").?.name);
+    try s.decoder.feed(&s, "\x1b[B\x1b[B");
+    try t.expectEqualStrings("/rewind", s.view.slash.selection("/").?.name);
+    // Tab inserts the selection, and a space where an argument must follow.
+    try s.decoder.feed(&s, "\t");
+    try t.expectEqualStrings("/rewind", s.editor.bytes.items);
+    s.editor.clear(s.a);
+    try s.decoder.feed(&s, "/sk\t");
+    try t.expectEqualStrings("/skill ", s.editor.bytes.items);
+    try t.expect(!s.view.slash.active(s.editor.bytes.items, false));
+    s.editor.clear(s.a);
+    // Enter accepts a command that needs an argument and waits for it.
+    try s.decoder.feed(&s, "/br\r");
+    try t.expectEqualStrings("/branch ", s.editor.bytes.items);
+    s.editor.clear(s.a);
+    // Enter on a prefix runs the selected command; on an exact name it runs that.
+    try s.decoder.feed(&s, "/he\r");
+    try t.expect(s.overlay.?.kind == .help and s.editor.bytes.items.len == 0);
+    s.closeOverlay();
+    try s.decoder.feed(&s, "/help\r");
+    try t.expect(s.overlay.?.kind == .help);
+    s.closeOverlay();
+    // While busy, Esc closes the popup and keeps the turn; the next Esc on the
+    // unchanged draft reaches the editor and cancels.
+    s.worker = .{ .any_future = null, .result = {} };
+    try s.decoder.feed(&s, "/he\x1b");
+    try s.decoder.expire(&s);
+    try t.expect(r.queue.popCommand(t.io) == null);
+    try t.expectEqualStrings("/he", s.editor.bytes.items);
+    try t.expect(!s.view.slash.active("/he", false));
+    try s.decoder.feed(&s, "\x1b");
+    try s.decoder.expire(&s);
+    const ev = r.queue.popCommand(t.io) orelse return error.TestUnexpectedResult;
+    defer ev.release(t.allocator);
+    try t.expect(ev.data.command == .cancel);
+    // Editing the draft opens it again; a command recalled from history does not.
+    try s.decoder.feed(&s, "l");
+    try t.expect(s.view.slash.active("/hel", false));
+    s.worker = null;
+    s.editor.clear(s.a);
+    try s.editor.remember(s.a, "/pager");
+    try s.decoder.feed(&s, "\x1b[A");
+    try t.expectEqualStrings("/pager", s.editor.bytes.items);
+    try t.expect(!s.view.slash.active("/pager", false));
+    try s.decoder.feed(&s, "\x1b[A");
+    try t.expect(!std.mem.eql(u8, "/pager", s.editor.bytes.items)); // ↑ kept browsing history
+    s.editor.clear(s.a);
+    try s.decoder.feed(&s, "/exit\r");
+    try t.expect(s.quitting);
+}
+
+test "the slash popup opens upward on the composer rule, capped at rows - 6; the composer and footer stay put" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    var screen = try v.Screen.init(a, .{ .cols = 72, .rows = 16, .x_pixel = 0, .y_pixel = 0 });
+    const win: v.Window = .{ .screen = &screen, .width = 72, .height = 16, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    try s.editor.set(s.a, "x");
+    try s.view.render(a, win, &s.editor);
+    const footer = try screenRow(a, win, 15);
+    try s.editor.set(s.a, "/");
+    try s.view.render(a, win, &s.editor);
+    try t.expectEqualStrings(footer, try screenRow(a, win, 15));
+    try t.expectEqualStrings("❯ /", try screenRow(a, win, 13));
+    // Ten rows: the list fills rows 2..11 above the rule on row 12, starting at its first group.
+    // The first row carries the keys flush right.
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 2), "Session ") and std.mem.endsWith(u8, try screenRow(a, win, 2), "Esc close"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 3), "❯ /clear"));
+    try t.expectEqual(s.view.palette().selection_bg, win.readCell(71, 3).?.style.bg);
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /theme"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /retry"));
+    try t.expectEqual(2, s.view.live_top);
+    // A narrower filter shrinks it to its rows.
+    try s.editor.set(s.a, "/co");
+    try s.view.render(a, win, &s.editor);
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 9), "View "));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "❯ /context"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /copy"));
+    try t.expectEqual(9, s.view.live_top);
 }
