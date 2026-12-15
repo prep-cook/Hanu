@@ -243,7 +243,7 @@ graph TB
 - **换头**：先停模型/退避任务、回收已启动的 Bash 进程组。只接受已发布的批边界；要结清 intent 必须有本代已返回的全部结果。`selectHead` 原子发布新引用，恢复闭合上下文、cwd 和导出环境。`reconcileTo` 在任何可失败的前端通知前重置链路、清理 Steering（交互取消改为停放）、同步 meter，再报告 cwd/分支/`.idle`。`--resume` 则从磁盘恢复同一条谱系，并以新链路启动。
 - **Steering**：忙时的普通输入进入同一 FIFO，含在途邮件最多 16 条。交互投递在邮箱锁内获得不复用的序号；owner 在下一轮请求快照中按序合入 `user_message(source = .steer)`，此后即使请求重试或取消也不再可取回。取回只匹配预期尾项的序号，编辑器确认接收原文后才移除。新按键、粘贴或浮层先占用编辑器则保留原项。未消费文本不写入会话或 headless 事件。
 - **停放**：交互 `Esc`、`Ctrl+C` 或 `/cancel` 取消本轮后，未消费项标为 `paused`，包括被满载取消越过的旧邮件。后台可结算但不续发；取空即解除，或在成功接纳下一条非空消息后先发旧项再发新项。空白、查看类命令和入队失败不续发。成功的 `/rewind ID`、`/branch`、`/clear`、`/segment` 清除旧队列；未知副作用、凭据缺失、会话不可用或退出也清除，确认或恢复时不会重放。
-- **Headless JSON 输入**：空闲时和取消本轮后的输入进入 16 条容量的 FIFO。每条排队的用户消息各开一轮，空闲时的控制命令不启动轮次。空闲时取消会报告 `NoActiveTurn`，不影响下一条用户消息。队列满时暂停读取 stdin。
+- **Headless JSON 输入**：空闲时，首条用户消息预定下一轮。正在进行的轮次使用运行时的 16 个 Steering 槽位；超出容量的输入和取消后收到的输入进入 16 条容量的 FIFO，留待后续轮次。FIFO 满时读取下一行：取消请求立即处理，其他输入等到有空位再入队。本轮结束前忽略重复取消。没有进行中或已预定的轮次时，取消请求会报告 `NoActiveTurn`。
 
 ---
 
@@ -385,13 +385,18 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 
 `--json-events` 从管道或文件读取到 EOF，不读取终端 stdin。stdin 为终端且指定 `-p` 时，首轮结束后退出。
 
-首行 `{"start":{...}}` 报告协议版本、程序版本、会话 ID、启动目录、模型、推理强度、角色和恢复状态。启动失败只输出 `start_error`，例如 `{"start_error":{"schema":2,"code":"MissingCredential","message":"missing credential; no request sent"}}`。有 `-p PROMPT` 时立即启动首轮，否则等待 stdin。各轮共用一个会话，可沿用同一 WS 段。写入 `result` 即结束本轮，导航和空闲状态在此之后。读到 EOF 后，Hanu 完成本轮，再按顺序处理队列；控制命令不产生 `result`。
+首行 `{"start":{...}}` 报告协议版本、程序版本、会话 ID、模型、推理强度、角色和恢复状态。启动失败只输出 `start_error`，例如 `{"start_error":{"schema":2,"code":"MissingCredential","message":"missing credential; no request sent"}}`。`-p PROMPT` 立即启动首轮。各轮共用一个会话，可沿用同一 WS 段。写入 `result` 即结束本轮，导航和空闲状态在此之后。读到 EOF 后，Hanu 完成本轮，再按顺序处理队列；控制命令不产生 `result`。
 
 空闲时，接收用户消息即预定下一轮，无需等控制器启动。紧随其后的取消请求会取消该轮，用户消息则作为该轮的 Steering。
 
 ```jsonl
 {"result":{"schema":2,"turn":1,"status":"done","stop_reason":"done","effects_unknown":false,"error":null,"limits_crossed":[],"input_tokens":3,"output_tokens":2,"cached_tokens":0,"cost_microusd":12,"duration_ms":15,"session_id":"turn-session","head":4,"limits":null,"handoff":null,"handoff_error":null}}
 ```
+
+- `turn`：当前进程内的轮次编号，从 1 开始。控制命令不增加编号。
+- `status`：结束状态。完成为 `done`，请求被阻止为 `blocked`，取消为 `cancelled`，失败为 `error`。
+- `effects_unknown`：若本轮因未查明的副作用而受阻，值为 `true`。Hanu 不会自动重跑相关操作。
+- `stop_reason`：正常完成为 `done`，用户取消或 SIGINT 为 `cancelled`，未知副作用、凭据受阻等失败为 `error`。协议预留 `turn_limit` 和 `cost_limit`，表示达到轮次或费用硬限制，或发布对应软限制提示后完成；`timeout` 表示截止时间触发取消，或发布时间软限制提示后完成。当前实现不执行或报告这些限制。
 
 用量只汇总本轮已完成的响应；`duration_ms` 是单调时钟测得的耗时。其他事件不带版本号。退出码取最后一轮的结果：成功为 `0`，出错为 `1`，未知副作用为 `4`，取消为 `130`。SIGINT 结束进程时覆盖最后一轮的退出码；未启动任何轮次且正常读到 EOF 时退出 `0`。启动失败时，缺少凭据为 `77`，用法错误为 `2`，其他错误为 `1`。
 
@@ -417,7 +422,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 |---|---|---|---|
 | **L0 `feedback`** | 批末 `cwd` 字段（含前导空格）/ 拒稿诊断正文 | 各 `256 B` | 路径转义后放不下用 `cwd=?`，诊断回退短错码 |
 | **L2 `engine`** | 邮箱 / Steering | `256` 个事件 / `16` 条消息 | 可舍弃预览，为控制和 worker 结束事件留位；Steering 满则拒入并提示 |
-| **L3 headless JSON** | stdin 行 / 空闲 FIFO | 每行 `256 KiB`，解码后用户文本 `64 KiB` / `16` 行 | 拒绝过长输入并报告诊断；FIFO 满时暂停读取，不丢弃输入 |
+| **L3 headless JSON** | stdin 行 / 待处理 FIFO | 每行 `256 KiB`，解码后用户文本 `64 KiB` / `16` 行，另预读 1 行 | 拒绝过长输入并报告诊断；FIFO 满时保留下一个非取消输入，等待空位 |
 | **L2 自动续算** | 每人类周期 ≤6 次逻辑请求 | 最多 1 个合并提示、3 条快退时间记录 | 第六次可闭合已授权的工具，但 6/6 或熔断时拒绝新的自动 watch；未能跟进时清 WS 前缀，下一人类请求重放工具结果 |
 | **L2 后台槽** | 预留 + 活动 + 未结算 ≤4，无等待池 | 每命令 UTF-8 ≤4096 B，超时 1..86400 s（默认 120）；每调用 ≤16 操作、每批 ≤64，state/staging ≤8/64 KiB | 每项预留 128 B 投影空间；每份归档 ≤64 MiB，最多同时 256 MiB；四个采集器 payload 共 192 KiB，含前台 240 KiB，不含快照、栈、历史归档等 |
 | **L1 `exec/sink`** | 采集器 payload（非进程 RSS） | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | 超 `16 KiB` 或 `200` 行尽力归档原始字节；邮箱的 UTF-8 预览副本另计 |

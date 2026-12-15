@@ -57,6 +57,8 @@ hanu config show                        # Show each setting and the layer that s
 
 JSON input from a pipe or file is read until EOF. Terminal stdin is ignored, so `-p PROMPT --json-events` exits after the first turn. Plain `-p` never reads stdin.
 
+`stop_reason` is `done`, `cancelled`, or `error`. The protocol also reserves `turn_limit`, `cost_limit`, and `timeout`.
+
 `probe` makes a single attempt per selected transport; if credentials are present and any probe fails, it exits `1` (never `SKIP`). Run `hanu --help` for the full flag list (`--effort` is an alias for `--reasoning-effort`) and `hanu help OBJECT` for `session`, `model`, `skill` and `config`. Every `list` and `show` prints a table; add `-f json` for scripts and `-c COLUMN` (repeatable) to pick columns. `hanu config set KEY VALUE` writes the user config; `--project` writes `.hanu/config.json` and refuses the user-only keys above. Precedence is **CLI > `HANU_*` environment > `.hanu/config.json` > user config > built-in defaults**. User config is read from `$XDG_CONFIG_HOME/hanu/config.json` (when absolute), otherwise `$HOME/.config/hanu/config.json` (requires an absolute `HOME`). Optional static model metadata lives in `~/.config/hanu/models.json` and `.hanu/models.json`.
 
 Set a model's `price` in the catalog, for example `{"version":1,"models":{"my-model":{"price":{"input":1.25,"cached_input":0.125,"output":10}}}}`. Prices are USD per million tokens. If `cached_input` is omitted, cached tokens use the `input` rate. `hanu model show ID` and `hanu model list -c id -c price` show configured prices. The meter and `/context` show `?` for unknown cost, `$0` for known zero, and a `~` prefix if the provider omitted cache usage.

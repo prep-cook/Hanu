@@ -243,7 +243,7 @@ Every publication of background results immediately resets the transport link be
 - **Head reconciliation**: Stops model/backoff tasks and reaps started Bash process groups first. Accepts only published batch boundaries; clearing intents requires all returned results for that epoch. `selectHead` atomically publishes the new ref and restores closed context, `cwd`, and exported environment. `reconcileTo` resets the link, clears Steering (parks it on interactive cancellation), and syncs the meter before any fallible frontend notification, then reports cwd/branch/`.idle`. `--resume` recovers the same lineage from disk with a fresh transport link.
 - **Steering**: Ordinary inputs submitted while busy share one FIFO (16 including in-flight submissions). Interactive submissions receive non-reused IDs under the mailbox lock. The owner consumes them in order as `user_message(source = .steer)` when taking the next request snapshot; retries or interruptions cannot make them recallable again. Recall removes only the expected tail ID after the empty editor accepts the original text. If typing, paste or an overlay wins the race, the item stays queued. Unconsumed text never enters the session or headless events.
 - **Paused inputs**: Interactive cancellation (`Esc`, `Ctrl+C` or `/cancel`) parks all unconsumed items, even mail overtaken by a saturated cancel. Background tasks can settle without sending. Recall all items to empty the queue, or send a new message to resume in FIFO order, paused items first. Blank input, local inspection and rejected submissions do not resume it. Successful `/rewind ID`, `/branch`, `/clear` and `/segment` discard the old queue. Unknown effects, missing credentials, unusable sessions and exit also clear it; neither acknowledgment nor restore replays it.
-- **Headless JSON input**: Idle lines and lines received after an active cancel wait in a 16-entry FIFO. Each queued user starts a new turn; an idle control runs without a turn. An idle cancel reports `NoActiveTurn` and does not affect the next user. The reader stops reading when the FIFO is full.
+- **Headless JSON input**: The first idle user reserves a turn. Active steering uses the runtime's 16 slots; overflow and lines following a cancel wait in a 16-entry FIFO for later turns. The reader parses one line ahead when the FIFO is full: it handles a cancel immediately or holds a non-cancel line until space is available. A duplicate cancel is ignored until the turn ends. A cancel with no active or reserved turn reports `NoActiveTurn`.
 
 ---
 
@@ -385,13 +385,18 @@ With `--json-events`, stdin accepts one object with exactly one key per line: `{
 
 `--json-events` reads pipes and files until EOF. It does not read terminal stdin; with `-p`, it exits after the initial turn.
 
-The first output line is `{"start":{...}}`, reporting schema, version, session ID, launch path, model, effort, role and recovered state. If startup fails, the only record is `{"start_error":{"schema":2,"code":"MissingCredential","message":"missing credential; no request sent"}}` (example). With `-p PROMPT` a turn starts immediately; without it Hanu waits for stdin. Turns share one session and can reuse one WS segment. A written `result` ends the turn, before navigation or idle status. EOF lets the active turn finish and drains queued lines in order; controls emit no `result`.
+The first output line is `{"start":{...}}`, reporting schema, version, session ID, model, effort, role and recovered state. If startup fails, the only record is `{"start_error":{"schema":2,"code":"MissingCredential","message":"missing credential; no request sent"}}` (example). `-p PROMPT` starts a turn immediately. Turns share one session and can reuse one WS segment. A written `result` ends the turn, before navigation or idle status. EOF lets the active turn finish and drains queued lines in order; controls emit no `result`.
 
 While idle, accepting a user line reserves the next turn before the controller starts it. A following cancel can cancel that turn, and a following user line is steering for it.
 
 ```jsonl
 {"result":{"schema":2,"turn":1,"status":"done","stop_reason":"done","effects_unknown":false,"error":null,"limits_crossed":[],"input_tokens":3,"output_tokens":2,"cached_tokens":0,"cost_microusd":12,"duration_ms":15,"session_id":"turn-session","head":4,"limits":null,"handoff":null,"handoff_error":null}}
 ```
+
+- `turn`: One-based turn number within this process. Controls do not increment it.
+- `status`: Terminal state: `done` for completion, `blocked` when a send is refused, `cancelled` for cancellation, or `error` for failure.
+- `effects_unknown`: `true` when unresolved effects block the turn. Hanu does not rerun them automatically.
+- `stop_reason`: `done` for normal completion, `cancelled` for a user cancellation or SIGINT, and `error` for failure, including unknown effects or a credential block. The protocol reserves `turn_limit` and `cost_limit` for enforced turn and cost limits or a completed turn with the corresponding soft notice, and `timeout` for a deadline cancellation or completion after a soft time notice. This implementation does not enforce or report those limits.
 
 Usage totals cover completed responses in the turn; `duration_ms` is monotonic elapsed time. Other events are unversioned. The process exits with the last turn's code: `0` for success, `1` for errors, `4` for unknown effects, or `130` for cancellation. A process-ending SIGINT overrides the last turn's code; clean EOF with no turns exits `0`. Startup errors exit `77` for missing credentials, `2` for usage errors, or `1` otherwise.
 
@@ -417,7 +422,7 @@ Usage totals cover completed responses in the turn; `duration_ms` is monotonic e
 |---|---|---|---|
 | **L0 `feedback`** | Batch-end `cwd` field (incl. leading space) / rejection diagnostic body | `256 B` each | Falls back to `cwd=?` if escaped path overflows; diagnostic falls back to short error code |
 | **L2 `engine`** | Mailbox / Steering | `256` events / `16` messages | Drops previews to reserve room for control and worker-exit events; full Steering rejects with notice |
-| **L3 headless JSON** | Stdin lines / idle FIFO | `256 KiB` per line, `64 KiB` decoded user text / `16` lines | Rejects oversized input with a diagnostic; backpressures a full FIFO without dropping lines |
+| **L3 headless JSON** | Stdin lines / pending FIFO | `256 KiB` per line, `64 KiB` decoded user text / `16` lines plus one lookahead | Rejects oversized input with a diagnostic; a full FIFO holds the next non-cancel line without dropping it |
 | **L2 auto-wake** | Logical requests per human cycle | At most 1 coalesced hint, 3 rapid-exit timestamps | 6th request may close authorized tools, but 6/6 or tripped breaker rejects new auto `watch`; unfollowed batches clear WS prefix and replay on next human turn |
 | **L2 background slots** | Reserved + active + unsettled `<= 4`, no wait queue | Command UTF-8 `<= 4096 B`, timeout `1..86400 s` (default `120`); `<= 16` ops/call, `<= 64`/batch, state/staging `<= 8/64 KiB` | Reserves `128 B` projection space per item; `<= 64 MiB` per archive (`256 MiB` concurrent max); 4 collector payloads = `192 KiB` (`240 KiB` incl. foreground), excluding snapshots, stacks, and historical archives |
 | **L1 `exec/sink`** | Collector payload (not process RSS) | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | Beyond `16 KiB` or `200` lines best-effort archives raw bytes; mailbox UTF-8 preview copies counted separately |
