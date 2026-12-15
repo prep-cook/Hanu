@@ -234,6 +234,7 @@ graph TB
 ## 4. L2：单一核心控制面与代际围栏（`hanu_runtime`）
 
 - **所有权**：worker 向 `runtime/queue.zig` 的单一有界邮箱投递事件；`engine.zig` 的控制者负责派发和提交。UI 观察者接收报告，不直接改写已发布的 head。前台或后台每提交一批，运行时报告 `published` 并带上新 head；`reconcileTo` 对账从不报告，所以前端只提交已发布的历史。
+- **Headless JSON 轮次**：控制器独占 `Runtime.run` 和 `drainCommands`，重置本轮用量并编号。一批结束时，控制器取出队首的 Steering，让迟到的输入仍可并入本轮。控制器持输入锁写入 `result` 并清除活动标记。待执行的导航在此之后按序处理，`reconciled` 晚于 `result`。
 - **后台**：同一邮箱锁保护四位就绪掩码与四个期望 token，旧代际在置位前拒绝。worker 不操作 Store 或 UI，只敲非阻塞 wake 管道。前台 owner 或其退出后接管的 UI 在闭合安全点锁外 join、发布并释放槽，不占前台终态队列。真正换头与退出先停前台，丢弃未发布计划，再在旧分支取消并结算后台，失败不换头。`/segment` 和前台取消不杀后台。
 - **自动唤醒**：仅交互式 Advisor 在成功发布真实、非空白的人类输入（含首题、`/skill` 展开或 steering）后武装。新结算批至少含一个非取消结果才可产生唤醒提示；单个提示绑定控制代际、已发布 head 和末项 ID，同代合并，不排队。退出、取消、导航、未知副作用优先于人类输入，其次是原有工具跟进，最后才是新唤醒。任何请求若已包含该批就消费提示。空闲时和开 Guard 前复核控制、head、凭据和额度；只有一个 owner 能发送。
 - **会话额度**：Meta 的 `auto_used`（原生整数 0..6）和 `auto_tripped`（布尔）缺省为 0、false，修尾前严格校验。只在成功发布人类轮的同一次 Meta 写入中重置两者，清空进程内快退窗。显式后台起因在 `begin` 中按逻辑请求预扣一次，之后才签发 Ticket；传输重试共用 Guard，失败或取消不退款。自动轮的工具跟进也扣额，直到真实人类接管；人类轮本身的工具跟进不扣额，也不重置。
@@ -242,6 +243,7 @@ graph TB
 - **换头**：先停模型/退避任务、回收已启动的 Bash 进程组。只接受已发布的批边界；要结清 intent 必须有本代已返回的全部结果。`selectHead` 原子发布新引用，恢复闭合上下文、cwd 和导出环境。`reconcileTo` 在任何可失败的前端通知前重置链路、清理 Steering（交互取消改为停放）、同步 meter，再报告 cwd/分支/`.idle`。`--resume` 则从磁盘恢复同一条谱系，并以新链路启动。
 - **Steering**：忙时的普通输入进入同一 FIFO，含在途邮件最多 16 条。交互投递在邮箱锁内获得不复用的序号；owner 在下一轮请求快照中按序合入 `user_message(source = .steer)`，此后即使请求重试或取消也不再可取回。取回只匹配预期尾项的序号，编辑器确认接收原文后才移除。新按键、粘贴或浮层先占用编辑器则保留原项。未消费文本不写入会话或 headless 事件。
 - **停放**：交互 `Esc`、`Ctrl+C` 或 `/cancel` 取消本轮后，未消费项标为 `paused`，包括被满载取消越过的旧邮件。后台可结算但不续发；取空即解除，或在成功接纳下一条非空消息后先发旧项再发新项。空白、查看类命令和入队失败不续发。成功的 `/rewind ID`、`/branch`、`/clear`、`/segment` 清除旧队列；未知副作用、凭据缺失、会话不可用或退出也清除，确认或恢复时不会重放。
+- **Headless JSON 输入**：空闲时和取消本轮后的输入进入 16 条容量的 FIFO。每条排队的用户消息各开一轮，空闲时的控制命令不启动轮次。空闲时取消会报告 `NoActiveTurn`，不影响下一条用户消息。队列满时暂停读取 stdin。
 
 ---
 
@@ -373,17 +375,21 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 
 正文显示将 TAB 展开成四个空格。`/copy` 系列与浮层整段 `y` 保留净化后的原始 TAB，换行统一为 LF。渲染与 `/copy code` 共用围栏规则：最多缩进三个空格，反引号围栏的说明中不能再含反引号。复制经 OSC 52 请求终端写入剪贴板，原文上限 `1 MiB`，超限不发送。状态行反馈发送结果，实际写入取决于终端授权。
 
-`/rewind ID`、`/branch NAME [ID]`、`/segment`、`/clear`、`/cancel`、`/retry` 也可作为 headless `-p` 的本地控制。没有 ID 的 `/rewind` 选择器和其他浮层属于 TUI。
+纯文本 `-p` 只将最终回答写入 stdout。会话头、工具记录、预算、诊断和中间回答写入 stderr。本轮失败或取消时，stdout 为空。纯文本 stdin 仍按行接收 Steering 和斜杠控制，并用 `Esc` 或 `Ctrl+C` 字节取消。无 ID 的 `/rewind` 选择器和其他浮层仍仅限 TUI。
 
 ### 5.3 `herdr-core` (`hc`) 全特性原生契约（同构兼容 `rex` 与 Ghostty）
 
-`src/term_proto/root.zig` 是不打开终端的纯编码器。TUI 输出 OSC 并能响应 `OSC 7501 ; ?`；headless 纯文本仅在 stdout 为 TTY 且可打开 `/dev/tty` 时向终端送 OSC。**`-p --json-events` 只输出 JSONL，不发送 OSC**；其 stdin 是 Steering/控制输入，不是状态查询应答器。
+`src/term_proto/root.zig` 是不打开终端的纯编码器。TUI 输出 OSC 并能响应 `OSC 7501 ; ?`；headless 纯文本仅在 stdout 为 TTY 且可打开 `/dev/tty` 时发送 OSC。`--json-events` 不发送 OSC。
 
-`--json-events` 每轮输出一条 `result` 记录，随后才处理本轮结束后排队的控制命令。控制命令不输出 `result`。本轮中断时，`status` 为 `cancelled`，否则取最后报告的终态。未报告终态时，失败为 `error`，成功为 `idle`。`input_tokens` 和 `output_tokens` 只汇总本轮已完成响应的计量值。`duration_ms` 是单调时钟测得的耗时（毫秒），`session_id` 与首行的会话 ID 一致。新增字段沿用 `schema: 1`，不兼容的变更提高版本号。其他事件不带版本号。
+`--json-events` 从 stdin 每行读取一个只含一键的对象：`{"user":"文本"}`、`{"cancel":true}` 或 `{"control":"/rewind 3"}`。用户文本按原样处理，不解析为控制命令。`control` 使用 headless 斜杠语法，包括 `/branch`、`/segment`、`/clear`、`/retry` 和 `/ack-effects`。无效输入只报告行号和原因，不回显内容。原始 `Esc` 和 `Ctrl+C` 字节不会取消 JSON 轮次；进程收到 SIGINT 仍会取消。
+
+首行 `{"start":{...}}` 报告协议版本、程序版本、会话 ID、启动目录、模型、推理强度、角色和恢复状态。启动失败只输出 `start_error`，例如 `{"start_error":{"schema":2,"code":"MissingCredential","message":"missing credential; no request sent"}}`。有 `-p PROMPT` 时立即启动首轮，否则等待 stdin。各轮共用一个会话，可沿用同一 WS 段。写入 `result` 即结束本轮，导航和空闲状态在此之后。读到 EOF 后，Hanu 完成本轮，再按顺序处理队列；控制命令不产生 `result`。
 
 ```jsonl
-{"result":{"schema":1,"status":"done","input_tokens":3,"output_tokens":2,"duration_ms":15,"session_id":"turn-session"}}
+{"result":{"schema":2,"turn":1,"status":"done","stop_reason":"done","effects_unknown":false,"error":null,"limits_crossed":[],"input_tokens":3,"output_tokens":2,"cached_tokens":0,"cost_microusd":12,"duration_ms":15,"session_id":"turn-session","head":4,"limits":null,"handoff":null,"handoff_error":null}}
 ```
+
+用量只汇总本轮已完成的响应；`duration_ms` 是单调时钟测得的耗时。其他事件不带版本号。退出码取最后一轮的结果：成功为 `0`，出错为 `1`，未知副作用为 `4`，取消为 `130`。SIGINT 结束进程时覆盖最后一轮的退出码；未启动任何轮次且正常读到 EOF 时退出 `0`。启动失败时，缺少凭据为 `77`，用法错误为 `2`，其他错误为 `1`。
 
 | 特性 | 可观察行为 |
 |---|---|
@@ -407,6 +413,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 |---|---|---|---|
 | **L0 `feedback`** | 批末 `cwd` 字段（含前导空格）/ 拒稿诊断正文 | 各 `256 B` | 路径转义后放不下用 `cwd=?`，诊断回退短错码 |
 | **L2 `engine`** | 邮箱 / Steering | `256` 个事件 / `16` 条消息 | 可舍弃预览，为控制和 worker 结束事件留位；Steering 满则拒入并提示 |
+| **L3 headless JSON** | stdin 行 / 空闲 FIFO | 每行 `256 KiB`，解码后用户文本 `64 KiB` / `16` 行 | 拒绝过长输入并报告诊断；FIFO 满时暂停读取，不丢弃输入 |
 | **L2 自动续算** | 每人类周期 ≤6 次逻辑请求 | 最多 1 个合并提示、3 条快退时间记录 | 第六次可闭合已授权的工具，但 6/6 或熔断时拒绝新的自动 watch；未能跟进时清 WS 前缀，下一人类请求重放工具结果 |
 | **L2 后台槽** | 预留 + 活动 + 未结算 ≤4，无等待池 | 每命令 UTF-8 ≤4096 B，超时 1..86400 s（默认 120）；每调用 ≤16 操作、每批 ≤64，state/staging ≤8/64 KiB | 每项预留 128 B 投影空间；每份归档 ≤64 MiB，最多同时 256 MiB；四个采集器 payload 共 192 KiB，含前台 240 KiB，不含快照、栈、历史归档等 |
 | **L1 `exec/sink`** | 采集器 payload（非进程 RSS） | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | 超 `16 KiB` 或 `200` 行尽力归档原始字节；邮箱的 UTF-8 预览副本另计 |
@@ -419,7 +426,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 
 | # | 绕过 / 边界场景 | 闭合策略 |
 |---|---|---|
-| 0 | 崩溃后前台未决 intent 或无本地所有权的 `pending_bg` | `EffectsUnknown` 禁发送、换头和重跑；不从 staging、未发布行、PID 或日志猜测终态。首行 `unknown_effects` / `unknown_bg`、`auto_rerun:false`。核实外部进程与工作区后 `/ack-effects` 同时清两类未知、推进 epoch，不改 head、不撤销。已发布结果不重复结算。 |
+| 0 | 崩溃后前台未决 intent 或无本地所有权的 `pending_bg` | `EffectsUnknown` 禁止发送、换头和重跑；不从 staging、未发布行、PID 或日志猜测终态。`start` 报告 `unknown_effects` / `unknown_bg` 和 `auto_rerun:false`。受阻轮次报告 `effects_unknown:true`；若为最后一轮，退出 `4`。核实外部进程与工作区后，`/ack-effects` 清除两类未知、推进 epoch，不改 head、不撤销。已发布结果不重复结算。 |
 | 1 | 子进程用 `setsid` 等方式显式脱离 PGID | 首版自由允许自主后台；PGID 回收覆盖所有未显式脱离的子孙树，不误杀宿主机其他进程。 |
 | 2 | `/rewind` 不回滚工作区 Git/文件 | 仅回退 `EventTree`、`working/context.jsonl`、`ShellSnapshot` 与 WS 链，弹窗明示不改工作区文件。 |
 | 3 | WS/SSE 半流断连（已有部分输出/参数） | 默认 `retry_on_midstream_drop = false`：落盘 `model_turn(status = .incomplete)`，不静默重复副作用；即使开启也仅允许在尚未发出工具调用副作用时丢弃半轮后重试。 |

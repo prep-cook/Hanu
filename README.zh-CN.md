@@ -47,13 +47,13 @@ hanu probe                              # auto 分别探测 WS 和 SSE；无密�
 hanu model list --refresh               # 查询并缓存网关模型列表与本地能力元数据
 hanu                                    # 以默认 agent 角色启动 TUI，也可传一个首题参数
 hanu advisor                            # 以 Advisor 角色启动 TUI（读取 ~/.config/hanu/advisor.md，开放 /bg 与后台任务）
-hanu -p '说明这个项目如何运行测试'         # 输出会话 ID 与回答
-hanu -p '列出这些测试' --json-events      # JSONL 事件流，不发 OSC
+hanu -p '说明这个项目如何运行测试'         # 最终回答写入 stdout，诊断写入 stderr
+printf '%s\n' '{"user":"列出这些测试"}' | hanu --json-events
 hanu skill list                         # 列出本地 Skills，无需模型调用
 hanu config show                        # 列出每项设置及设定它的层
 ```
 
-`--json-events` 每轮输出一条 `result` 记录，控制命令不输出此记录。字段包括 `schema`（整数 `1`）、`status`（本轮最终状态）、`input_tokens` 和 `output_tokens`（本轮计量的 token 总数）、`duration_ms`（耗时，毫秒）和 `session_id`（会话 ID）。新增字段沿用版本 `1`，不兼容的变更提高版本号。其他事件不带版本号。
+`--json-events` 从 stdin 每行读取一个 JSON 对象：`{"user":"文本"}`、`{"cancel":true}` 或 `{"control":"/retry off"}`。可用 `-p PROMPT` 启动首轮。首行是 schema 2 的 `start` 记录；启动失败时只输出 `start_error`。每轮输出一条带 `stop_reason` 的 `result`，控制命令不产生 `result`。读到 EOF 后，Hanu 完成本轮并处理完队列再退出。
 
 `probe` 每种选定传输只尝试一次；有凭据但探测失败时退出 1，不会报 SKIP。`hanu --help` 列出全部参数（`--effort` 为 `--reasoning-effort` 别名），`hanu help OBJECT` 说明 `session`、`model`、`skill`、`config`。所有 `list` 和 `show` 输出表格；脚本可加 `-f json`，`-c COLUMN`（可重复）选择列。`hanu config set KEY VALUE` 写入用户配置；`--project` 写入 `.hanu/config.json`，并拒绝仅限用户配置的键。配置优先级为 **CLI > `HANU_*` > `.hanu/config.json` > 用户配置 > 默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取 `$HOME/.config/hanu/config.json`（需要绝对 `HOME`）；本地模型能力目录可放在 `~/.config/hanu/models.json` 与 `.hanu/models.json`。
 
