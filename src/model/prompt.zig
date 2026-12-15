@@ -30,11 +30,18 @@ const advisor =
     \\Report results, checks, limitations, and any decision needed from the user.
 ;
 
+pub const ProjectInstructions = struct {
+    parent_levels: usize,
+    text: []const u8,
+    truncated: bool,
+};
+
 pub const Options = struct {
     role: @import("types.zig").Role = .agent,
     extra: []const u8 = "",
     replace: bool = false,
     can_task: bool = false,
+    project: ?ProjectInstructions = null,
 };
 
 pub fn build(a: std.mem.Allocator, start_dir: []const u8, os: []const u8, shell: []const u8, skills: []const []const u8, opts: Options) ![]const u8 {
@@ -53,6 +60,16 @@ pub fn build(a: std.mem.Allocator, start_dir: []const u8, os: []const u8, shell:
         else
             "Host: background tasks disabled.\n");
     }
+    if (opts.project) |project| {
+        if (project.text.len != 0) {
+            try out.appendSlice(a, "\nProject instructions (AGENTS.md at ");
+            for (0..project.parent_levels) |_| try out.appendSlice(a, "../");
+            try out.appendSlice(a, "AGENTS.md):\n");
+            try out.appendSlice(a, project.text);
+            if (project.text[project.text.len - 1] != '\n') try out.append(a, '\n');
+            if (project.truncated) try out.appendSlice(a, "[AGENTS.md truncated at 32 KiB]\n");
+        }
+    }
     for (skills[0..@min(skills.len, 64)]) |line| {
         var it = (try std.unicode.Utf8View.init(line)).iterator();
         try out.appendSlice(a, "- ");
@@ -64,4 +81,16 @@ pub fn build(a: std.mem.Allocator, start_dir: []const u8, os: []const u8, shell:
         try out.append(a, '\n');
     }
     return out.toOwnedSlice(a);
+}
+
+test "project prompt renders the relative path and truncation marker before skills" {
+    const t = std.testing;
+    const base = try build(t.allocator, "/repo/sub/deep", "Linux", "bash", &.{}, .{});
+    defer t.allocator.free(base);
+    const prompt = try build(t.allocator, "/repo/sub/deep", "Linux", "bash", &.{"demo"}, .{
+        .project = .{ .parent_levels = 2, .text = "Run tests.", .truncated = true },
+    });
+    defer t.allocator.free(prompt);
+    try t.expectStringStartsWith(prompt, base);
+    try t.expectEqualStrings("\nProject instructions (AGENTS.md at ../../AGENTS.md):\nRun tests.\n[AGENTS.md truncated at 32 KiB]\n- demo\n", prompt[base.len..]);
 }

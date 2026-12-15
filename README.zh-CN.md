@@ -38,6 +38,8 @@ export PATH="$PWD/zig-out/bin:$PATH"
 
 **先确认项目信任边界。** Hanu 自动读取启动目录的 `.hanu/config.json`，不弹信任提示。项目配置不能设置 `base_url`、`api_key_env`、`extra_headers` 或 `aa_api_key_env`：读取某项的命令遇到项目中的非 null 值即报 `InvalidConfig`，不读取该项的命令会忽略它。只有用户配置、`HANU_*` 环境变量和 CLI 参数能覆盖这些项的内建默认值（`aa_api_key_env` 有 `HANU_AA_API_KEY_ENV`，没有 CLI 参数）。项目仍可改变 Skills 目录；`bash` 以当前用户权限运行，无命令审批或内置沙箱。请先检查陌生项目的配置，再提供凭据。
 
+启动或恢复 agent 会话时，Hanu 从启动目录向上查找最近的 `AGENTS.md`，最多读取 32 KiB 加入模型提示词。查找到 Git 工作树根目录为止；不在 Git 工作树内时，到文件系统根目录为止。Advisor 不查找该文件。
+
 默认连接 `http://127.0.0.1:8317/v1` 的 Responses 接口，模型为 `gpt-5.4`。将网关凭据放入环境变量 `HANU_API_KEY`；其他网关、模型、推理强度、上下文容量或软预算可用 `HANU_BASE_URL`、`HANU_MODEL`、`HANU_REASONING_EFFORT`、`HANU_CONTEXT_WINDOW`、`HANU_CONTEXT_BUDGET` 或 CLI 选项覆盖。
 
 ```sh

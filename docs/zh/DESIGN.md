@@ -145,6 +145,8 @@ graph TB
 
 `model/prompt.zig` 在创建会话及每次请求时按 `start_dir`、`os`、`shell`、指令、Skills 索引的固定顺序构造首部。`start_dir` 是根 `session_init.initial_shell.cwd`，不是当前目录。`--resume` 沿用原根，不改旧 `prompt_hash`。版本或 Skills 变化仍可改变首部；首部稳定不保证上游缓存命中。唯一工具是 `bash(command, timeout_s?, cwd?)`。
 
+启动或恢复 agent 会话时，Hanu 从 `start_dir` 向上读取首个普通文件 `AGENTS.md`，查找到最近含 `.git` 文件或目录的目录为止，否则到文件系统根目录为止。内容附在指令末尾、Skills 索引之前；超过 32 KiB 时在 UTF-8 字符边界截断，并加上截断标记。查找或读取失败、文件为空或内容不是有效的 UTF-8 时，不添加此段。若既有会话新增此段，恢复后的首次请求不会命中旧的提示词缓存前缀。Advisor 不读取 `AGENTS.md`。
+
 仅交互式 Advisor 的宿主行声明 `hanu task watch [--timeout-s N] -- 'ONE SHELL COMMAND'`、`hanu task ls`、`hanu task cancel ID`。它们是 Bash 内的暂存协议，不是新模型工具。后台通知、归档和工具输出都不是用户授权。
 
 每个新工具结果附加一行，例如：

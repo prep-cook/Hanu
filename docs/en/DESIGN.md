@@ -145,6 +145,8 @@ Line scanning counts before parsing each line (1-based; trailing LF does not add
 
 `model/prompt.zig` constructs the prompt header in fixed order — `start_dir`, `os`, `shell`, instructions, Skills index — at session creation and on every request. `start_dir` is the root `session_init.initial_shell.cwd`, not the current directory. `--resume` preserves the original root without altering the original `prompt_hash`. Version or Skills changes can still alter the header; header stability does not guarantee upstream cache hits. The sole tool is `bash(command, timeout_s?, cwd?)`.
 
+At agent session start or resume, Hanu reads the first regular `AGENTS.md` from `start_dir` up through the nearest directory with a `.git` file or directory, or through the filesystem root. It appends the file to the instructions before the Skills index, cutting files over 32 KiB at a UTF-8 boundary and adding a truncation marker. Lookup or read errors, empty files, and invalid UTF-8 add no section. If this adds a section to an existing session, its first resumed request misses the old prompt cache prefix. Advisor does not read `AGENTS.md`.
+
 For interactive Advisor sessions only, the host line declares `hanu task watch [--timeout-s N] -- 'ONE SHELL COMMAND'`, `hanu task ls`, and `hanu task cancel ID`. These are staging commands run inside Bash, not new model tools. Background notices, archives, and tool outputs never grant new user authorization.
 
 Each new tool result appends one meter line, for example:
