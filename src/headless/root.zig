@@ -1215,6 +1215,9 @@ test "steering queued before a rewind extends the same turn" {
     var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
     defer peer.cancel(t.io) catch {};
     try t.expectEqual(0, try ctl.driveJson("first"));
+    // A extends the turn with a second request; check it before awaiting the
+    // peer, which would otherwise wait forever for that request.
+    try t.expectEqual(2, hook.requests);
     try peer.await(t.io);
     const text = out.written();
     try t.expectEqual(1, std.mem.count(u8, text, "\"result\":"));
