@@ -118,12 +118,15 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
         },
         else => return err,
     };
-    const names = cfg.settings.credentialNames() ++ [_][]const u8{source orelse ""};
-    const private: []const []const u8 = if (source == null) names[0..3] else &names;
+    const parent = cfg.settings.api_key_env;
+    const gateway: []const []const u8 = if (source) |name| &.{ parent, name } else &.{parent};
+    const credentials = cfg.settings.credentialNames();
+    const private: []const []const u8 = if (source) |name| &(credentials ++ [_][]const u8{name}) else &credentials;
     // Version 1 counted AA variables in the digest, never in Bash.
-    var base = try runtime.baseEnvironment(arena, init.environ_map, private[2..]);
+    var base = try runtime.baseEnvironment(arena, init.environ_map, gateway);
     const legacy = if (identity.env_hash_version == 1) try runtime.fingerprint(init.gpa, &base) else null;
-    for (private[0..2]) |name| _ = base.swapRemove(name);
+    _ = base.swapRemove(config.default_aa_env);
+    _ = base.swapRemove(cfg.settings.aa_api_key_env);
     if (entry.api == null or entry.api == .unknown) std.log.warn("API unconfirmed; assuming Responses", .{});
     const root = if (session == null) try std.Io.Dir.cwd().createDirPathOpen(init.io, cfg.session_root orelse return error.MissingDataHome, .{ .permissions = .fromMode(0o700) }) else null;
     defer if (root) |d| d.close(init.io);
