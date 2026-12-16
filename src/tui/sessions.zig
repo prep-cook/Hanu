@@ -111,11 +111,15 @@ entries: []Entry,
 filter: Filter = .{},
 /// The list holds every project's sessions, not only this directory's.
 every: bool = false,
-/// The current session's Git branch and common directory, raw, from its
-/// latest launch: both empty outside a repository, the branch on a detached HEAD.
+/// The current session's Git branch and common directory, raw, as last
+/// known: from its latest launch until a probe of the launch directory
+/// reports. Both are empty outside a repository, the branch on a detached HEAD.
+known_branch: []const u8 = "",
+known_common_dir: []const u8 = "",
+/// The values Ctrl+B and Ctrl+W took when pressed, which the list filters by.
 branch: []const u8 = "",
 common_dir: []const u8 = "",
-/// The current branch, clean for the scope line.
+/// `branch`, clean for the scope line.
 branch_name: []const u8 = "",
 mode: Mode = .list,
 /// Entry indexes the filter keeps, in list order.
@@ -283,13 +287,21 @@ pub fn refresh(s: *Sessions, q: []const u8, project: []const u8, id: []const u8,
 
 /// The current session's Git branch and common directory as a probe found
 /// them now, in place of its latest launch's.
+/// Nothing on screen changes: the next Ctrl+B or Ctrl+W takes them.
 pub fn live(s: *Sessions, branch: []const u8, common_dir: []const u8) !void {
     const a = s.arena.allocator();
-    s.branch = try a.dupe(u8, branch);
-    s.common_dir = try a.dupe(u8, common_dir);
-    s.branch_name = (try clean(a, branch)) orelse "";
-    if (branch.len == 0) s.filter.branch = false;
-    try s.refilter();
+    s.known_branch = try a.dupe(u8, branch);
+    s.known_common_dir = try a.dupe(u8, common_dir);
+}
+
+/// Take over the Git values of `old`, the list this one replaces.
+pub fn keep(s: *Sessions, old: *const Sessions) !void {
+    const a = s.arena.allocator();
+    s.known_branch = try a.dupe(u8, old.known_branch);
+    s.known_common_dir = try a.dupe(u8, old.known_common_dir);
+    s.branch = try a.dupe(u8, old.branch);
+    s.common_dir = try a.dupe(u8, old.common_dir);
+    s.branch_name = try a.dupe(u8, old.branch_name);
 }
 
 /// Filter by `q`, as a fresh list takes over an old one's filter.
@@ -362,9 +374,8 @@ pub fn init(gpa: A, list: []const Session, scope: Scope) !Sessions {
         const own = (src.project.len == 0 or mem.eql(u8, src.project, scope.here)) and mem.eql(u8, src.id, scope.current);
         if (own) {
             if (src.launch) |p| s.here_name = (try clean(a, Io.Dir.path.basename(p))) orelse "";
-            s.branch = try a.dupe(u8, src.git_branch);
-            s.common_dir = try a.dupe(u8, src.git_common_dir);
-            s.branch_name = (try clean(a, src.git_branch)) orelse "";
+            s.known_branch = try a.dupe(u8, src.git_branch);
+            s.known_common_dir = try a.dupe(u8, src.git_common_dir);
         }
         if (own and src.first == null and src.name == null) continue;
         try order.append(a, i);
@@ -675,19 +686,26 @@ pub fn key(s: *Sessions, k: v.Key, pasted: bool) !Action {
             return s.refine(f);
         }
         if (k.matches('b', .{ .ctrl = true })) {
-            if (s.branch.len == 0) {
-                s.note = if (s.common_dir.len == 0) "No current branch: not a Git repository" else "No current branch: HEAD is detached";
-                return .none;
-            }
             f.branch = !f.branch;
+            if (f.branch) {
+                if (s.known_branch.len == 0) {
+                    s.note = if (s.known_common_dir.len == 0) "No current branch: not a Git repository" else "No current branch: HEAD is detached";
+                    return .none;
+                }
+                s.branch = s.known_branch;
+                s.branch_name = (try clean(s.arena.allocator(), s.branch)) orelse "";
+            }
             return s.refine(f);
         }
         if (k.matches('w', .{ .ctrl = true })) {
-            if (s.common_dir.len == 0) {
-                s.note = "No other worktrees: not a Git repository";
-                return .none;
-            }
             f.range = if (f.range == .worktrees) .directory else .worktrees;
+            if (f.range == .worktrees) {
+                if (s.known_common_dir.len == 0) {
+                    s.note = "No other worktrees: not a Git repository";
+                    return .none;
+                }
+                s.common_dir = s.known_common_dir;
+            }
             return s.refine(f);
         }
         if (k.matches('r', .{ .ctrl = true })) if (s.chosen()) |e| {
@@ -1725,6 +1743,10 @@ fn expectHints(a: A, w: v.Window, ctrl_a: []const u8, ctrl_w: []const u8) !void 
 fn reread(list: []const Session, f: Filter, q: []const u8) !Sessions {
     var s = try init(testing.allocator, list, .{ .current = "me", .now_ms = noon, .here = "aaaa", .all = f.range != .directory });
     errdefer s.deinit();
+    // The values the key took on the list before, as `keep` hands them over.
+    s.branch = s.known_branch;
+    s.branch_name = s.known_branch;
+    s.common_dir = s.known_common_dir;
     s.filter = f;
     try s.search(q);
     return s;
@@ -1877,7 +1899,7 @@ test "resume picker: line 2 shows a clean branch, and none without one; the foot
     for (0..w.height) |y| try testing.expect(theme.width(try rowText(a, w, @intCast(y))) <= 40);
 }
 
-test "resume picker: the branch a probe finds now replaces the recorded one; a detached HEAD turns Ctrl+B off" {
+test "resume picker: a probe result changes nothing on screen; the next Ctrl+B uses it" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -1887,16 +1909,33 @@ test "resume picker: the branch a probe finds now replaces the recorded one; a d
     defer s.deinit();
     try testing.expectEqual(Action.none, try ctrl(&s, 'b'));
     try testing.expectEqualStrings("me mainA", try ids(&s, a));
-    // Switched to `topic` since the launch: the filter follows at once.
+    // Renaming `mainA` when the probe finds `topic`: the rename stays on `mainA`.
+    _ = try ctrl(&s, 'r');
+    try typeText(&s, "kept");
     try s.live("topic", "/r/app/.git");
-    try testing.expectEqualStrings("topic1", try ids(&s, a));
+    try testing.expectEqualStrings("me mainA", try ids(&s, a));
+    try testing.expectEqual(Mode.rename, s.mode);
+    try testing.expectEqualStrings("mainA", (try press(&s, v.Key.enter)).rename.pick.id);
+    // Previewing `mainA` when the probe finds a detached HEAD: Enter resumes `mainA`.
+    try testing.expectEqualStrings("mainA", (try press(&s, v.Key.space)).preview.id);
+    try s.live("", "/r/app/.git");
+    try testing.expectEqual(Mode.preview, s.mode);
+    try testing.expectEqualStrings("mainA", (try press(&s, v.Key.enter)).open.id);
+    _ = try press(&s, v.Key.escape);
+    try testing.expect(s.filter.branch);
     const w = try testWindow(a, 160, 20);
     try s.render(a, w, pal, "");
+    try testing.expectEqualStrings("    app · main", try rowText(a, w, 4));
+    // Ctrl+B off, then on: the probe's values now apply.
+    try s.live("topic", "/r/app/.git");
+    _ = try ctrl(&s, 'b');
+    _ = try ctrl(&s, 'b');
+    try testing.expectEqualStrings("topic1", try ids(&s, a));
+    try s.render(a, w, pal, "");
     try testing.expectEqualStrings("    app · topic", try rowText(a, w, 4));
-    // Detached since: no branch to keep, so the filter goes and Ctrl+B says why.
     try s.live("", "/r/app/.git");
-    try testing.expect(!s.filter.branch);
-    try testing.expectEqualStrings("me mainA topic1 plain", try ids(&s, a));
+    try testing.expectEqualStrings("topic1", try ids(&s, a));
+    _ = try ctrl(&s, 'b');
     try testing.expectEqual(Action.none, try ctrl(&s, 'b'));
     try testing.expectEqualStrings("No current branch: HEAD is detached", s.note);
 }
@@ -1926,8 +1965,7 @@ test "resume picker: at 40 and 60 columns a long branch gives way first, then th
         if (cols == 40) try testing.expect(mem.endsWith(u8, row, "in use"));
     }
     // The scope line: a long directory name gives way to the branch.
-    s.filter.branch = true;
-    try s.search("");
+    _ = try ctrl(&s, 'b');
     for ([_]u16{ 40, 60 }) |cols| {
         const w = try testWindow(a, cols, 24);
         try s.render(a, w, pal, "");

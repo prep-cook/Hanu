@@ -51,6 +51,8 @@ openers: Io.Group = .init,
 previews: Io.Group = .init,
 /// The Git probe of the launch directory /resume made.
 git_probe: Io.Group = .init,
+/// Counts overlay changes: a Git probe applies only to the picker it was started for.
+opened: std.atomic.Value(u64) = .init(0),
 /// The directory this process was launched in.
 launch_dir: []const u8 = "",
 /// The /usage Stats tab being read.
@@ -372,6 +374,7 @@ fn note(s: *App, msg: []const u8) !void {
 }
 
 fn closeOverlay(s: *App) void {
+    _ = s.opened.fetchAdd(1, .monotonic);
     if (s.overlay) |*o| {
         if (o.kind == .transcript or o.kind == .progress) {
             s.view.selection = .{};
@@ -644,30 +647,31 @@ fn submit(s: *App, raw: []const u8) !void {
 /// directory's now: one worker probes it, never this thread, and until it
 /// finds a repository the list goes by this session's latest launch.
 fn openSessions(s: *App) !void {
-    s.git_probe.cancel(s.io);
     var list = (try s.readSessions(false)) orelse return;
     errdefer list.deinit();
-    {
+    const opening = blk: {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
         s.closeOverlay();
         s.overlay = Overlay.sessionsView(s.a, list, &s.view);
-    }
-    if (s.launch_dir.len != 0) s.git_probe.concurrent(s.io, probeGit, .{s}) catch {};
+        break :blk s.opened.fetchAdd(1, .monotonic) + 1;
+    };
+    // An earlier probe is not waited for: the 2 s bound ends it, and closing
+    // its picker makes it drop what it finds.
+    if (s.launch_dir.len != 0) s.git_probe.concurrent(s.io, probeGit, .{ s, opening }) catch {};
 }
 
-fn probeGit(s: *App) void {
+/// The launch directory's branch and repository now, for the picker opened as `opening`.
+fn probeGit(s: *App, opening: u64) void {
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
     const git = rt.gitLaunch(ar.allocator(), s.io, s.engine.base, s.launch_dir) catch return;
     if (git.git_common_dir.len == 0) return;
-    {
-        s.view.mutex.lockUncancelable(s.io);
-        defer s.view.mutex.unlock(s.io);
-        const list = s.sessionList() orelse return;
-        list.live(git.git_branch, git.git_common_dir) catch return;
-    }
-    s.wake();
+    s.view.mutex.lockUncancelable(s.io);
+    defer s.view.mutex.unlock(s.io);
+    if (s.opened.load(.monotonic) != opening) return;
+    const list = s.sessionList() orelse return;
+    list.live(git.git_branch, git.git_common_dir) catch {};
 }
 
 /// /usage and /cost: the panel opens on the Session tab at once; Stats reads
@@ -952,7 +956,7 @@ fn rescope(s: *App, f: Sessions.Filter) !void {
     defer s.view.mutex.unlock(s.io);
     const old = s.sessionList() orelse return;
     fresh.filter = f;
-    try fresh.live(old.branch, old.common_dir);
+    try fresh.keep(old);
     try fresh.search(old.query());
     old.deinit();
     old.* = fresh;
@@ -991,19 +995,19 @@ fn choose(s: *App, p: Sessions.Pick) !void {
         s.quitting = true;
         return;
     };
-    const f = blk: {
+    const every = blk: {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        break :blk (s.sessionList() orelse return).filter;
+        break :blk (s.sessionList() orelse return).every;
     };
-    var fresh = (try s.readSessions(f.range != .directory)) orelse return;
+    var fresh = (try s.readSessions(every)) orelse return;
     var owned = true;
     defer if (owned) fresh.deinit();
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     const old = s.sessionList() orelse return;
     fresh.filter = old.filter;
-    try fresh.live(old.branch, old.common_dir);
+    try fresh.keep(old);
     try fresh.refresh(old.query(), p.project, p.id, why);
     old.deinit();
     old.* = fresh;
@@ -1324,10 +1328,16 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     if (size.rows == 0) size.rows = 24;
     // A taller primary screen holds the frame up to 200 ms for the caret.
     const moved = size.rows != s.region.rows or size.cols != s.region.cols;
+    // The picker's state is read only under the lock.
+    const full = blk: {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        break :blk s.fullWindow();
+    };
     // Ask for the caret on the primary screen, not the alternate one.
-    if (moved and !s.fullWindow() and s.terminal.state.alt_screen) try s.leaveOverlay(s.tty.writer(), size.rows, size.cols);
+    if (moved and !full and s.terminal.state.alt_screen) try s.leaveOverlay(s.tty.writer(), size.rows, size.cols);
     var caret: ?[2]u16 = null;
-    if (!s.fullWindow() and s.region.change(size.rows, size.cols) == .taller) {
+    if (!full and s.region.change(size.rows, size.cols) == .taller) {
         caret = try s.awaitCaret(200);
         // The wait may have taken the wake of another resize. A caret from
         // before it says nothing about the new size, which then reprints.
@@ -3933,6 +3943,9 @@ test "/resume checks the target again on Enter: one taken or broken since the li
     r.observer = s.observer();
     try s.decoder.feed(&s, "/resume\r");
     try t.expectEqual(3, s.overlay.?.sessions.?.entries.len);
+    // Every project, then this directory again: the broad list stays for the picker's life.
+    try s.decoder.feed(&s, "\x01\x01");
+    try t.expect(s.overlay.?.sessions.?.every);
     // Another Hanu takes `other` after the list was read.
     const taken = try other.openFile(t.io, "session.jsonl", .{ .lock = .exclusive });
     defer taken.close(t.io);
@@ -3948,6 +3961,7 @@ test "/resume checks the target again on Enter: one taken or broken since the li
         try t.expectEqual(null, list.chosen());
         for (list.entries) |e| if (std.mem.eql(u8, e.id, c[0])) try t.expectEqual(c[1], e.state);
         try t.expect(std.mem.find(u8, s.view.feedback.items, c[2]) != null);
+        try t.expect(list.every);
     }
 }
 
@@ -4198,6 +4212,42 @@ test "/resume: Ctrl+B takes the branch the launch directory is on now, not the o
     // The recorded launch still says main.
     try t.expectEqualStrings("main", list.entries[0].git_branch);
     try t.expectEqual(0, list.visible.items.len);
+}
+
+test "/resume: closing the picker never waits for its Git probe, even one that ignores SIGTERM" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    (try tmp.dir.createDirPathOpen(t.io, "bin", .{})).close(t.io);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "bin/git", .data = "#!/bin/sh\ntrap '' TERM\n/bin/sleep 4\n", .flags = .{ .permissions = .fromMode(0o755) } });
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", try tmp.dir.realPathFileAlloc(t.io, "bin", a));
+    const work = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const cur = try tmp.dir.createDirPathOpen(t.io, "sessions/cur", .{});
+    defer cur.close(t.io);
+    var opts = edit_opts;
+    opts.session_id = "cur";
+    var r = try rt.init(t.allocator, t.io, cur, &env, work, opts, false, .{});
+    defer r.deinit();
+    try rt.inventory.writeName(t.io, cur, "here");
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    defer s.closeOverlay();
+    s.launch_dir = work;
+    r.observer = s.observer();
+    const start = Io.Clock.awake.now(t.io).toMilliseconds();
+    try s.decoder.feed(&s, "/resume\r");
+    try s.decoder.feed(&s, "\x1b");
+    try s.decoder.expire(&s);
+    try t.expect(s.overlay == null);
+    try s.decoder.feed(&s, "/resume\r");
+    try t.expect(s.overlay.?.sessions != null);
+    try t.expect(Io.Clock.awake.now(t.io).toMilliseconds() - start < 1000);
 }
 
 test "/resume: a Ctrl-click that arrives after the preview closed copies a live link" {
