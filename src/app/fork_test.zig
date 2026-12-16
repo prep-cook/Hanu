@@ -74,6 +74,7 @@ const CatalogCase = struct {
     user: ?Text = null,
     mode: std.posix.mode_t = 0o600,
     symlink: bool = false,
+    escaped_reason: ?Text = null,
 };
 
 fn expectCatalogFailure(case: CatalogCase, path: Text, reason: Text) !void {
@@ -98,9 +99,8 @@ fn expectCatalogFailure(case: CatalogCase, path: Text, reason: Text) !void {
     const Failure = struct { start_error: struct { code: Text, message: Text } };
     const e = (try std.json.parseFromSliceLeaky(Failure, p.a, r.stdout, .{ .ignore_unknown_fields = true })).start_error;
     try t.expectEqualStrings("InvalidModelsCatalog", e.code);
-    const msg = try p.a.print("invalid models catalog {s}: {s}", .{ path, reason });
-    try t.expectEqualStrings(try p.a.print("hanu: {s}\n", .{msg}), r.stderr);
-    try t.expectEqualStrings(msg, e.message);
+    try t.expectEqualStrings(try p.a.print("hanu: invalid models catalog {s}: {s}\n", .{ path, case.escaped_reason orelse reason }), r.stderr);
+    try t.expectEqualStrings(try p.a.print("invalid models catalog {s}: {s}", .{ path, reason }), e.message);
 }
 
 test "catalog errors explain syntax, schema, and entry constraints" {
@@ -120,6 +120,29 @@ test "catalog errors explain syntax, schema, and entry constraints" {
     for (cases) |case| try expectCatalogFailure(.{ .project = case.json }, ".hanu/models.json", case.reason);
 }
 
+test "catalog error escapes a quoted key once in JSON mode" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{"m":{"quo\"ted":0}}}
+    });
+    const r = try p.run(&.{"--json-events"}, 1);
+    const expected_json =
+        \\{"start_error":{"schema":2,"code":"InvalidModelsCatalog","message":"invalid models catalog .hanu/models.json: model \"m\": unknown field \"quo\"ted\""}}
+    ;
+    try t.expectEqualStrings(expected_json ++ "\n", r.stdout);
+    const plain = try p.run(&.{ "-p", "hi" }, 1);
+    const expected_stderr =
+        \\hanu: invalid models catalog .hanu/models.json: model "m": unknown field "quo\"ted"
+    ;
+    try t.expectEqualStrings(expected_stderr ++ "\n", plain.stderr);
+    try t.expectEqualStrings(plain.stderr, r.stderr);
+}
+
 test "catalog error gives the maximum number of entries" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -133,12 +156,16 @@ test "catalog error gives the maximum number of entries" {
 
 test "catalog error truncates a 300-byte key without splitting UTF-8" {
     // After decoding the escapes, 界 straddles the 64-byte boundary.
-    const prefix = "\\n\\\\" ++ @as([60]u8, @splat('x'));
+    const padding = @as([60]u8, @splat('x'));
+    const prefix = "\\n\\\\" ++ padding;
     const key = prefix ++ "界" ++ @as([235]u8, @splat('x'));
     try expectCatalogFailure(
-        .{ .project = "{\"version\":1,\"models\":{\"m\":{\"" ++ key ++ "\":0}}}" },
+        .{
+            .project = "{\"version\":1,\"models\":{\"m\":{\"" ++ key ++ "\":0}}}",
+            .escaped_reason = "model \"m\": unknown field \"" ++ prefix ++ "…\"",
+        },
         ".hanu/models.json",
-        "model \"m\": unknown field \"" ++ prefix ++ "…\"",
+        "model \"m\": unknown field \"\n\\" ++ padding ++ "…\"",
     );
 }
 

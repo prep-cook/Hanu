@@ -9,6 +9,7 @@ const files = @import("files.zig");
 
 pub const advisor = @import("advisor.zig");
 pub const models = @import("models.zig");
+pub const CatalogDiagnostic = models.CatalogDiagnostic;
 
 pub const default_aa_env = "ARTIFICIAL_ANALYSIS_API_KEY";
 pub const mcp = @import("mcp.zig");
@@ -318,8 +319,8 @@ const Purpose = enum { run, probe, skills, models, mcp };
 
 pub const ResolveOptions = struct {
     purpose: Purpose,
-    /// On InvalidModelsCatalog, receives a message owned by the resolve arena.
-    diagnostic: ?*?[]const u8 = null,
+    /// On InvalidModelsCatalog, receives raw and escaped text owned by the resolve arena.
+    diagnostic: ?*?CatalogDiagnostic = null,
 
     pub const run: ResolveOptions = .{ .purpose = .run };
     pub const probe: ResolveOptions = .{ .purpose = .probe };
@@ -552,7 +553,7 @@ fn modelOf(obj: ?std.json.ObjectMap, inherited: []const u8) []const u8 {
 
 /// The value a chat run would use for every key, and which layer set it:
 /// default, models.json, user, project or env. Header values stay hidden.
-pub fn explain(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, diagnostic: ?*?[]const u8) ![]const Item {
+pub fn explain(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, diagnostic: ?*?CatalogDiagnostic) ![]const Item {
     const cfg = try resolve(arena, io, project, env, &.{}, .{ .purpose = .run, .diagnostic = diagnostic });
     const user = if (cfg.config_dir) |dir| try rawLayer(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" })) else null;
     const local = try rawLayer(arena, io, project, ".hanu/config.json");

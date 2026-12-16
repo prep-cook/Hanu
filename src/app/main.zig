@@ -155,7 +155,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (watch) std.Io.File.stderr().writeStreamingAll(init.io, "staged, not started\n") catch {};
         return 0;
     }
-    var config_diagnostic: ?[]const u8 = null;
+    var config_diagnostic: ?config.CatalogDiagnostic = null;
     var launch: Launch = .{};
     const json = command == .run and parsed.json;
     const code = switch (command) {
@@ -177,7 +177,7 @@ pub fn main(init: std.process.Init) !u8 {
             out.flush() catch {};
             err_writer.flush() catch {};
         }
-        if (config_diagnostic) |msg| return reportCatalogFailure(json, out, err_writer, err, msg);
+        if (config_diagnostic) |diagnostic| return reportCatalogFailure(json, out, err_writer, err, diagnostic);
         if (command == .object) {
             std.log.err("{t}", .{err});
             return 1;
@@ -211,7 +211,7 @@ const Launch = struct {
     started: bool = false,
 };
 
-fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer, launch: *Launch, config_diagnostic: *?[]const u8) !u8 {
+fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer, launch: *Launch, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
     const arena = init.arena.allocator();
     const session = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role, parsed.fork)) orelse {
         return reportFailure(parsed.json, out, error.SessionNotFound, "no session to continue in this directory; 'hanu session list' shows them");
@@ -409,14 +409,14 @@ fn reportFailure(json: bool, out: *std.Io.Writer, err: anyerror, msg: []const u8
     return headless.startCode(err);
 }
 
-fn reportCatalogFailure(json: bool, out: *std.Io.Writer, stderr: *std.Io.Writer, err: anyerror, msg: []const u8) !u8 {
+fn reportCatalogFailure(json: bool, out: *std.Io.Writer, stderr: *std.Io.Writer, err: anyerror, diagnostic: config.CatalogDiagnostic) !u8 {
     // Keep JSON backslash escapes intact while escaping terminal control characters.
-    var parts = std.mem.splitScalar(u8, msg, '\\');
+    var parts = std.mem.splitScalar(u8, diagnostic.escaped, '\\');
     try stderr.print("hanu: {f}", .{output.safe(parts.first())});
     while (parts.next()) |part| try stderr.print("\\{f}", .{output.safe(part)});
     try stderr.writeByte('\n');
     try stderr.flush();
-    if (json) try headless.writeStartMessage(out, err, msg);
+    if (json) try headless.writeStartMessage(out, err, diagnostic.raw);
     return headless.startCode(err);
 }
 
@@ -458,7 +458,7 @@ fn checkCredential(key: []const u8, interactive: bool, json: bool, prompt: ?[]co
     return 77;
 }
 
-fn probe(init: std.process.Init, flags: []const []const u8, out: *std.Io.Writer, config_diagnostic: *?[]const u8) !u8 {
+fn probe(init: std.process.Init, flags: []const []const u8, out: *std.Io.Writer, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
     const cfg = try config.resolve(init.arena.allocator(), init.io, .cwd(), init.environ_map, flags, .{ .purpose = .probe, .diagnostic = config_diagnostic });
     const key = init.environ_map.get(cfg.settings.api_key_env) orelse "";
     if (key.len == 0) {

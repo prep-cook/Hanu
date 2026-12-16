@@ -20,7 +20,7 @@ pub const Context = struct {
     env: *const std.process.Environ.Map,
     out: *Writer,
     err: *Writer,
-    config_diagnostic: ?*?Text = null,
+    config_diagnostic: ?*?config.CatalogDiagnostic = null,
     /// Terminal columns when stdout is a terminal; tables then never wrap.
     width: ?usize,
 };

@@ -101,17 +101,37 @@ fn rate(v: Value) !u64 {
 
 const Fragment = struct {
     text: Text,
+    escaped: bool = true,
 
     const limit = 64;
 
     pub fn format(f: Fragment, w: *Io.Writer) Io.Writer.Error!void {
-        var end: usize = limit;
-        if (f.text.len <= end) return std.json.fmt(f.text, .{}).format(w);
-        while (f.text[end] & 0xc0 == 0x80) end -= 1;
+        var text = f.text;
         var buf: [limit + "…".len]u8 = undefined;
-        @memcpy(buf[0..end], f.text[0..end]);
-        @memcpy(buf[end..][0.."…".len], "…");
-        try std.json.fmt(buf[0 .. end + "…".len], .{}).format(w);
+        if (text.len > limit) {
+            var end: usize = limit;
+            while (text[end] & 0xc0 == 0x80) end -= 1;
+            @memcpy(buf[0..end], text[0..end]);
+            @memcpy(buf[end..][0.."…".len], "…");
+            text = buf[0 .. end + "…".len];
+        }
+        if (f.escaped) return std.json.fmt(text, .{}).format(w);
+        try w.print("\"{s}\"", .{text});
+    }
+};
+
+pub const CatalogDiagnostic = struct {
+    raw: Text,
+    escaped: Text,
+
+    fn init(a: A, comptime fmt: Text, args: anytype) !CatalogDiagnostic {
+        var raw_args = args;
+        inline for (0..args.len) |i| {
+            if (@TypeOf(args[i]) == Fragment) raw_args[i].escaped = false;
+        }
+        const raw = try a.print(fmt, raw_args);
+        errdefer a.free(raw);
+        return .{ .raw = raw, .escaped = try a.print(fmt, args) };
     }
 };
 
@@ -285,7 +305,7 @@ const Diagnostic = struct {
     a: A,
     user: ?files.Path,
     home: Text,
-    out: ?*?Text,
+    out: ?*?CatalogDiagnostic,
     source: Source = .project,
     related: ?Source = null,
     model: ?Text = null,
@@ -309,9 +329,9 @@ const Diagnostic = struct {
             const paths = .{ path, if (both) " and " ++ project_file else "" };
             const prefix = "invalid models catalog {s}{s}: ";
             out.* = if (d.model) |id|
-                d.a.print(prefix ++ "model {f}: " ++ fmt, paths ++ .{Fragment{ .text = id }} ++ args) catch null
+                CatalogDiagnostic.init(d.a, prefix ++ "model {f}: " ++ fmt, paths ++ .{Fragment{ .text = id }} ++ args) catch null
             else
-                d.a.print(prefix ++ fmt, paths ++ args) catch null;
+                CatalogDiagnostic.init(d.a, prefix ++ fmt, paths ++ args) catch null;
         }
         return error.InvalidModelsCatalog;
     }
@@ -332,7 +352,7 @@ const Diagnostic = struct {
     }
 };
 
-pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Text, diagnostic: ?*?Text) !Directory {
+pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Text, diagnostic: ?*?CatalogDiagnostic) !Directory {
     var d: Diagnostic = .{ .a = a, .user = user, .home = home, .out = diagnostic };
     var dir: Directory = .empty;
     for ([_]Source{ .user, .project }) |source| {
