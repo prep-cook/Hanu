@@ -1891,7 +1891,9 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     try serve(gpa, io, dir, base, cwd, opts, resuming, initial, prefs, out, &next);
     if (next.id) |id| {
         prefs.flush_log();
-        return relaunch.exec(gpa, io, cwd, args, id, next.dir, next.project);
+        var buffer: [256]u8 = undefined;
+        var stderr = Io.File.stderr().writerStreaming(io, &buffer);
+        return relaunch.exec(gpa, io, cwd, args, id, next.dir, next.project, &stderr.interface);
     }
 }
 
