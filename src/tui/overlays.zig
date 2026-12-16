@@ -206,7 +206,7 @@ pub fn sessionsView(a: A, list: Sessions, ui: *View) O {
     return .{ .kind = .sessions, .a = a, .view = ui, .sessions = list };
 }
 
-/// /usage and /cost: the Session tab at once, Stats once a worker delivers it.
+/// /usage and /cost: the Session tab at once, Agents and Stats once workers deliver them.
 pub fn usageView(a: A, ui: *View) O {
     return .{ .kind = .usage, .a = a, .view = ui, .usage = .{} };
 }
@@ -483,7 +483,8 @@ pub fn mouse(o: *O, m_event: @import("input.zig").Mouse) !bool {
 }
 
 /// `session` is what /resume asks of the app; its text lives as long as the overlay.
-pub const Action = union(enum) { none, close, logs, pager, rewind: m.NodeId, session: Sessions.Action };
+/// `agents`: /usage asks for this session's agent ledger.
+pub const Action = union(enum) { none, close, logs, pager, agents, rewind: m.NodeId, session: Sessions.Action };
 
 pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
     if (o.kind == .transcript) return o.viewerKey(k, pasted);
@@ -492,6 +493,7 @@ pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
     if (o.usagePanel()) |u| return switch (u.key(k, pasted)) {
         .none => .none,
         .close => .close,
+        .agents => .agents,
     };
     if (o.sessionList()) |c| return switch (try c.key(k, pasted)) {
         .none => .none,

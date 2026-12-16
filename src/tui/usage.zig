@@ -1,7 +1,8 @@
-//! /usage, and /cost with it: a bottom panel like /resume with two tabs.
+//! /usage, and /cost with it: a bottom panel like /resume with three tabs.
 //! Session shows this session's meter, the numbers the footer and /context
-//! read; Stats reads every session on this machine, as Ctrl+A in /resume
-//! lists them, on a worker.
+//! read; Agents reads this session's agent ledger, as `hanu usage --agents`
+//! does; Stats reads every session on this machine, as Ctrl+A in /resume
+//! lists them. Agents and Stats read on workers.
 
 const std = @import("std");
 const v = @import("vaxis");
@@ -16,7 +17,7 @@ const Io = std.Io;
 const mem = std.mem;
 const Usage = @This();
 
-pub const Tab = enum { session, stats };
+pub const Tab = enum { session, agents, stats };
 
 /// Which responses the Stats table and totals count. The heatmap always
 /// shows the last 52 weeks.
@@ -42,7 +43,8 @@ pub const Range = enum {
     }
 };
 
-pub const Action = enum { none, close };
+/// `agents`: read the agent ledger, on opening the Agents tab and on `r` there.
+pub const Action = enum { none, close, agents };
 
 tab: Tab = .session,
 range: Range = .all,
@@ -53,46 +55,205 @@ page: usize = 1,
 stats: ?*Stats = null,
 /// The worker could not read the sessions root.
 failed: bool = false,
+/// Null until the worker reads this session's agent ledger.
+agents: ?*Agents = null,
+/// The worker could not read the agent ledger.
+agents_failed: bool = false,
 
 pub fn deinit(u: *Usage) void {
     if (u.stats) |st| st.destroy();
     u.stats = null;
+    if (u.agents) |ag| ag.destroy();
+    u.agents = null;
 }
 
 /// The worker's result, which this takes: null when the sessions cannot be read.
 pub fn loaded(u: *Usage, st: ?*Stats) void {
-    u.deinit();
+    if (u.stats) |old| old.destroy();
     u.stats = st;
     u.failed = st == null;
+}
+
+/// The ledger worker's result, which this takes: null when the ledger cannot be read.
+pub fn agentsLoaded(u: *Usage, ag: ?*Agents) void {
+    if (u.agents) |old| old.destroy();
+    u.agents = ag;
+    u.agents_failed = ag == null;
 }
 
 pub fn key(u: *Usage, k: v.Key, pasted: bool) Action {
     if (pasted) return .none;
     switch (k.codepoint) {
         v.Key.escape, 'q' => return .close,
-        v.Key.left, v.Key.right, v.Key.tab => return u.switchTab(),
+        v.Key.left => return u.switchTab(std.enums.values(Tab).len - 1),
+        v.Key.right, v.Key.tab => return u.switchTab(1),
         v.Key.up => u.top -|= 1,
         v.Key.down => u.top +|= 1,
         v.Key.page_up => u.top -|= u.page,
         v.Key.page_down => u.top +|= u.page,
         v.Key.home => u.top = 0,
         v.Key.end => u.top = std.math.maxInt(u32),
-        'r' => if (u.tab == .stats) {
-            u.range = switch (u.range) {
+        'r' => switch (u.tab) {
+            .session => {},
+            .agents => return .agents,
+            .stats => u.range = switch (u.range) {
                 .all => .week,
                 .week => .month,
                 .month => .all,
-            };
+            },
         },
         else => {},
     }
     return .none;
 }
 
-fn switchTab(u: *Usage) Action {
-    u.tab = if (u.tab == .session) .stats else .session;
+/// `step` tabs forward, wrapping; opening Agents reads the ledger again.
+fn switchTab(u: *Usage, step: usize) Action {
+    u.tab = @fromBackingInt(@intCast((@backingInt(u.tab) + step) % std.enums.values(Tab).len));
     u.top = 0;
-    return .none;
+    return if (u.tab == .agents) .agents else .none;
+}
+
+// ---- Agents ------------------------------------------------------------
+
+/// This session's agent ledger: every run directory under `agents/`.
+pub const Agents = struct {
+    arena: std.heap.ArenaAllocator,
+    sum: rt.ledger.Summary = .{},
+
+    /// Read `session`'s ledger as `hanu usage --agents SID` does; no
+    /// `agents` directory is a session without workers. Oldest first.
+    pub fn load(gpa: A, io: Io, session: Io.Dir) !*Agents {
+        try io.checkCancel();
+        const ag = try gpa.create(Agents);
+        ag.* = .{ .arena = .init(gpa) };
+        errdefer ag.destroy();
+        const dir = session.openDir(io, "agents", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return ag,
+            else => return err,
+        };
+        defer dir.close(io);
+        ag.sum = try rt.ledger.scanSession(ag.arena.allocator(), io, dir);
+        try io.checkCancel();
+        mem.sort(rt.ledger.Entry, ag.sum.entries.items, {}, older);
+        return ag;
+    }
+
+    fn older(_: void, x: rt.ledger.Entry, y: rt.ledger.Entry) bool {
+        if (x.started_ms != y.started_ms) return x.started_ms < y.started_ms;
+        return mem.lessThan(u8, x.child_run, y.child_run);
+    }
+
+    pub fn destroy(ag: *Agents) void {
+        const gpa = ag.arena.child_allocator;
+        ag.arena.deinit();
+        gpa.destroy(ag);
+    }
+};
+
+const AgentCol = enum { run, state, model, turns, cost, children };
+const gap = 2;
+
+/// `$0.0812`, `~` when estimated, `—` when unknown.
+fn money(a: A, micro: ?u64, estimated: bool) ![]const u8 {
+    return if (micro) |n| try dollars(a, n, estimated) else "—";
+}
+
+/// The Agents tab: one row per worker this session's runs started, from the
+/// ledger `hanu usage --agents SID` reads, and the total.
+fn agentsLines(a: A, width: u16, u: *const Usage) ![]const Line {
+    var l: Lines = .{ .a = a };
+    try l.put("this session", .muted);
+    const ag = u.agents orelse {
+        try l.end();
+        try l.blank();
+        try l.say(if (u.agents_failed) "Cannot read the agent ledger" else "loading…", .subtle);
+        return l.list.items;
+    };
+    const sum = ag.sum;
+    const entries = sum.entries.items;
+    if (entries.len != 0) {
+        try l.sep();
+        try l.put(try a.print("{d} worker{s}", .{ entries.len, if (entries.len == 1) "" else "s" }), .muted);
+    }
+    try l.end();
+    try l.blank();
+    if (entries.len == 0 and !sum.invalid and !sum.truncated) {
+        try l.say("no worker runs in this session", .subtle);
+        return l.list.items;
+    }
+    const Cells = std.enums.EnumArray(AgentCol, []const u8);
+    const rows = try a.alloc(Cells, entries.len + 2);
+    rows[0] = .init(.{ .run = "run", .state = "state", .model = "model", .turns = "turns", .cost = "cost", .children = "children" });
+    var estimated = false;
+    var turns: u64 = 0;
+    for (entries, rows[1..][0..entries.len]) |e, *r| {
+        estimated = estimated or e.estimated;
+        turns +|= e.turns;
+        r.* = .init(.{
+            .run = try a.print("{s}{s}", .{ e.child_run[0..6], kit.glyph.ellipsis }),
+            .state = @tagName(e.state),
+            .model = try Doc.single(a, e.model),
+            .turns = try a.print("{d}", .{e.turns}),
+            .cost = try money(a, e.cost_microusd, e.estimated),
+            .children = try money(a, e.children_cost_microusd, false),
+        });
+    }
+    // An unreadable entry leaves the total unknown, never a partial sum.
+    const unknown: []const u8 = "—*";
+    rows[rows.len - 1] = .init(.{
+        .run = "total",
+        .state = "",
+        .model = "",
+        .turns = try a.print("{d}", .{turns}),
+        .cost = if (sum.invalid) unknown else try money(a, sum.own, estimated),
+        .children = if (sum.invalid) unknown else try money(a, sum.descendants, false),
+    });
+    // Every column is as wide as its widest cell, so money is never cut.
+    var widths: std.enums.EnumArray(AgentCol, u16) = .initFill(0);
+    for (rows) |r| for (std.enums.values(AgentCol)) |c| {
+        widths.set(c, @max(widths.get(c), theme.width(r.get(c))));
+    };
+    // Children, then model, turns, state and run go first on narrow panels;
+    // `cut` is cut to the room left when it keeps `least` columns. Cost
+    // always keeps its width.
+    const Set = struct { cols: []const AgentCol, cut: ?AgentCol = null, least: u16 = 0 };
+    const sets = [_]Set{
+        .{ .cols = &.{ .run, .state, .model, .turns, .cost, .children }, .cut = .model, .least = 10 },
+        .{ .cols = &.{ .run, .state, .model, .turns, .cost }, .cut = .model, .least = 10 },
+        .{ .cols = &.{ .run, .state, .turns, .cost } },
+        .{ .cols = &.{ .run, .state, .cost } },
+        .{ .cols = &.{ .run, .cost }, .cut = .run, .least = 4 },
+        .{ .cols = &.{.cost} },
+    };
+    const avail = width -| kit.item_x;
+    const cols = for (sets) |set| {
+        var need: u16 = 0;
+        for (set.cols) |c| if (c != set.cut) {
+            need +|= widths.get(c);
+        };
+        need +|= @as(u16, @intCast(set.cols.len - 1)) * gap;
+        const cut = set.cut orelse if (need <= avail) break set.cols else continue;
+        const room = avail -| need;
+        if (room >= @min(widths.get(cut), set.least)) {
+            widths.set(cut, @min(widths.get(cut), room));
+            break set.cols;
+        }
+    } else sets[sets.len - 1].cols;
+    for (rows, 0..) |r, i| {
+        var x: u16 = kit.item_x;
+        for (cols, 0..) |c, n| {
+            const text = r.get(c);
+            const tone: Tone = if (i == 0) .muted else if (mem.eql(u8, text, unknown)) .warning else .text;
+            try l.at(x, text, tone, if (n + 1 == cols.len) null else x + widths.get(c));
+            x += widths.get(c) + gap;
+        }
+        try l.end();
+    }
+    if (sum.invalid or sum.truncated) try l.blank();
+    if (sum.invalid) try l.say("* unreadable entries skipped; total unknown", .muted);
+    if (sum.truncated) try l.say("* ledger truncated at 256 entries per run", .muted);
+    return l.list.items;
 }
 
 // ---- Stats -------------------------------------------------------------
@@ -620,7 +781,11 @@ pub fn render(u: *Usage, a: A, win: v.Window, pal: *const theme.Palette, meter: 
     for (std.enums.values(Tab), 0..) |tab, i| {
         if (i != 0) x = kit.separator(pal, win, 1, x, .default);
         const on = tab == u.tab;
-        x = pal.write(win, 1, x, if (tab == .session) "Session" else "Stats", .{ .fg = if (on) pal.accent else pal.muted, .bold = on });
+        x = pal.write(win, 1, x, switch (tab) {
+            .session => "Session",
+            .agents => "Agents",
+            .stats => "Stats",
+        }, .{ .fg = if (on) pal.accent else pal.muted, .bold = on });
     }
     _ = kit.hintsRight(pal, win, 1, &.{ "←/→ tab", "esc" }, x + 2, .default);
     const top = 2;
@@ -629,6 +794,7 @@ pub fn render(u: *Usage, a: A, win: v.Window, pal: *const theme.Palette, meter: 
     const body = theme.strip(win, 0, win.width -| 1);
     const lines = switch (u.tab) {
         .session => try sessionLines(a, body.width, meter, session),
+        .agents => try agentsLines(a, body.width, u),
         .stats => try statsLines(a, body.width, u),
     };
     u.page = @max(1, rows);
@@ -706,7 +872,7 @@ test "Session: the totals are the meter's, one row for the model; cache hit is c
     const w = try testWindow(a, 120, 14);
     try u.render(a, w, theme.palette(.main), b.usage, &.{row});
     const text = try screenText(a, w);
-    try testing.expect(mem.startsWith(u8, try rowText(a, w, 1), "  Session · Stats"));
+    try testing.expect(mem.startsWith(u8, try rowText(a, w, 1), "  Session · Agents · Stats"));
     try testing.expect(has(text, "this session"));
     try testing.expect(has(text, "cost $0.42 · cache hit 74% · 2 requests"));
     try testing.expect(has(text, "gpt-6.2-sol"));
@@ -854,7 +1020,7 @@ test "Stats: the heatmap, the totals, a share per model; r cycles the range" {
     try testing.expect(has(week, "█")); // the heatmap still shows 52 weeks
     // ←/→ switch tabs; Esc closes.
     _ = u.key(.{ .codepoint = v.Key.left }, false);
-    try testing.expectEqual(Tab.session, u.tab);
+    try testing.expectEqual(Tab.agents, u.tab);
     try testing.expectEqual(Action.close, u.key(.{ .codepoint = v.Key.escape }, false));
 }
 
@@ -1024,4 +1190,219 @@ test "money prints as the limits do, exact; an all-unpriced total is —" {
     row.add(b.usage);
     try u.render(a, w, theme.palette(.main), b.usage, &.{row});
     try testing.expect(has(try screenText(a, w), "cost $0.425 "));
+}
+
+const parent_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const parent_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const run_a = "77c0a100000000000000000000000000";
+const run_b = "9be4f200000000000000000000000000";
+
+fn worker(parent: []const u8, run: []const u8, state: rt.ledger.State, model: []const u8, turns: u64, cost: ?u64, children: ?u64, started: i64) rt.ledger.Entry {
+    return .{ .schema = 1, .parent_run = parent, .child_run = run, .session_id = "child", .launch_path = "/tmp/demo/billing-api", .model = model, .effort = "high", .started_ms = started, .updated_ms = started + 1, .state = state, .turns = turns, .input = 10, .cached = 0, .output = 1, .cost_microusd = cost, .estimated = false, .children_cost_microusd = children };
+}
+
+/// Two workers, each under its own run directory, as two Hanu runs of this
+/// session leave them.
+fn ledger(a: A, session: Io.Dir) !void {
+    for ([_]rt.ledger.Entry{
+        worker(parent_b, run_b, .running, "gpt-6.3-astra", 2, 210_000, 45_000, 20),
+        worker(parent_a, run_a, .exited, "gpt-6.2-sol", 4, 81_200, 0, 10),
+    }) |e| {
+        const sub = try a.print("agents/{s}", .{e.parent_run});
+        (try session.createDirPathOpen(testing.io, sub, .{})).close(testing.io);
+        try rt.ledger.write(testing.io, try session.realPathFileAlloc(testing.io, sub, a), e);
+    }
+}
+
+fn agentsWindow(a: A, u: *Usage, session: Io.Dir, cols: u16) !v.Window {
+    u.agentsLoaded(try Agents.load(testing.allocator, testing.io, session));
+    u.tab = .agents;
+    const w = try testWindow(a, cols, 14);
+    try u.render(a, w, theme.palette(.main), .{}, &.{});
+    return w;
+}
+
+/// The row that starts with `start` after the indent, or "".
+fn rowStarting(a: A, w: v.Window, start: []const u8) ![]const u8 {
+    for (0..w.height) |y| {
+        const row = try rowText(a, w, @intCast(y));
+        if (mem.startsWith(u8, mem.trimStart(u8, row, " "), start)) return row;
+    }
+    return "";
+}
+
+test "Agents: one row per worker from every run directory, then the total" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try ledger(a, tmp.dir);
+    var u: Usage = .{};
+    defer u.deinit();
+    const w = try agentsWindow(a, &u, tmp.dir, 120);
+    const text = try screenText(a, w);
+    try testing.expect(mem.startsWith(u8, try rowText(a, w, 1), "  Session · Agents · Stats"));
+    try testing.expect(has(text, "this session · 2 workers"));
+    const head = try rowStarting(a, w, "run ");
+    for ([_][]const u8{ "state", "model", "turns", "cost", "children" }) |col| try testing.expect(has(head, col));
+    // Oldest first, short ids, exact dollars.
+    const first = try rowStarting(a, w, "77c0a1" ++ kit.glyph.ellipsis);
+    const second = try rowStarting(a, w, "9be4f2" ++ kit.glyph.ellipsis);
+    try testing.expect(mem.find(u8, text, first).? < mem.find(u8, text, second).?);
+    for ([_][]const u8{ "exited", "gpt-6.2-sol", " 4 ", "$0.0812", "$0.00" }) |cell| try testing.expect(has(first, cell));
+    for ([_][]const u8{ "running", "gpt-6.3-astra", " 2 ", "$0.21", "$0.045" }) |cell| try testing.expect(has(second, cell));
+    const total = try rowStarting(a, w, "total ");
+    try testing.expect(has(total, "$0.2912") and has(total, "$0.045"));
+    try testing.expect(!has(text, "unreadable"));
+}
+
+test "Agents: an unreadable entry makes the total unknown, with a footnote" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try ledger(a, tmp.dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "agents/" ++ parent_a ++ "/" ++ "cccccccccccccccccccccccccccccccc" ++ ".json", .data = "{not json" });
+    var u: Usage = .{};
+    defer u.deinit();
+    const w = try agentsWindow(a, &u, tmp.dir, 120);
+    const text = try screenText(a, w);
+    // The readable rows stay; the total does not guess.
+    try testing.expect(has(text, "this session · 2 workers"));
+    try testing.expect(has(try rowStarting(a, w, "77c0a1"), "$0.0812"));
+    const total = try rowStarting(a, w, "total ");
+    try testing.expect(has(total, "—*"));
+    try testing.expect(!has(total, "$0.2912"));
+    try testing.expect(has(text, "* unreadable entries skipped; total unknown"));
+}
+
+test "Agents: a session without workers says so; loading… until the worker delivers" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var u: Usage = .{ .tab = .agents };
+    defer u.deinit();
+    const w = try testWindow(a, 80, 10);
+    try u.render(a, w, theme.palette(.main), .{}, &.{});
+    try testing.expect(has(try screenText(a, w), "loading…"));
+    // No `agents` directory: no worker ever ran.
+    _ = try agentsWindow(a, &u, tmp.dir, 80);
+    try u.render(a, w, theme.palette(.main), .{}, &.{});
+    const text = try screenText(a, w);
+    try testing.expect(has(text, "no worker runs in this session"));
+    try testing.expect(!has(text, "total"));
+    u.agentsLoaded(null);
+    try u.render(a, w, theme.palette(.main), .{}, &.{});
+    try testing.expect(has(try screenText(a, w), "Cannot read the agent ledger"));
+}
+
+test "←/→ and Tab cycle Session, Agents, Stats; entering Agents or r there reads the ledger" {
+    var u: Usage = .{};
+    try testing.expectEqual(Action.agents, u.key(.{ .codepoint = v.Key.right }, false));
+    try testing.expectEqual(Tab.agents, u.tab);
+    try testing.expectEqual(Action.agents, u.key(.{ .codepoint = 'r' }, false));
+    try testing.expectEqual(Action.none, u.key(.{ .codepoint = v.Key.tab }, false));
+    try testing.expectEqual(Tab.stats, u.tab);
+    _ = u.key(.{ .codepoint = v.Key.tab }, false);
+    try testing.expectEqual(Tab.session, u.tab);
+    try testing.expectEqual(Action.none, u.key(.{ .codepoint = 'r' }, false));
+    _ = u.key(.{ .codepoint = v.Key.left }, false);
+    try testing.expectEqual(Tab.stats, u.tab);
+    try testing.expectEqual(Action.agents, u.key(.{ .codepoint = v.Key.left }, false));
+    try testing.expectEqual(Tab.agents, u.tab);
+    // r on Stats still cycles the range.
+    _ = u.key(.{ .codepoint = v.Key.right }, false);
+    try testing.expectEqual(Action.none, u.key(.{ .codepoint = 'r' }, false));
+    try testing.expectEqual(Range.week, u.range);
+}
+
+test "Agents on narrow panels drops children, then model, then turns; rows fit the width" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try ledger(a, tmp.dir);
+    var u: Usage = .{};
+    defer u.deinit();
+    const full = try rowStarting(a, try agentsWindow(a, &u, tmp.dir, 60), "run ");
+    try testing.expect(has(full, "children") and has(full, "model"));
+    const mid = try agentsWindow(a, &u, tmp.dir, 50);
+    const head = try rowStarting(a, mid, "run ");
+    try testing.expect(!has(head, "children") and has(head, "model") and has(head, "cost"));
+    try testing.expect(has(try rowStarting(a, mid, "9be4f2"), "gpt-6.3-astra"));
+    const small = try rowStarting(a, try agentsWindow(a, &u, tmp.dir, 40), "run ");
+    try testing.expect(!has(small, "model") and has(small, "turns") and has(small, "cost"));
+    const narrow = try agentsWindow(a, &u, tmp.dir, 34);
+    const least = try rowStarting(a, narrow, "run ");
+    try testing.expect(!has(least, "turns") and has(least, "state") and has(least, "cost"));
+    try testing.expect(has(try rowStarting(a, narrow, "77c0a1"), "$0.0812"));
+    for ([_]v.Window{ mid, narrow }) |w| for (0..w.height) |y| try testing.expect(theme.width(try rowText(a, w, @intCast(y))) <= w.width);
+}
+
+test "Agents never cuts money; the total row sums turns" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try ledger(a, tmp.dir);
+    const sub = "agents/" ++ parent_a;
+    try rt.ledger.write(testing.io, try tmp.dir.realPathFileAlloc(testing.io, sub, a), worker(parent_a, "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", .exited, "gpt-6.2-sol", 9, 123_456_789, 987_654_321, 30));
+    var u: Usage = .{};
+    defer u.deinit();
+    for ([_]u16{ 120, 80 }) |cols| {
+        const w = try agentsWindow(a, &u, tmp.dir, cols);
+        const row = try rowStarting(a, w, "d4d4d4");
+        try testing.expect(has(row, "$123.456789") and has(row, "$987.654321"));
+        try testing.expect(!has(row, "$123.4567" ++ kit.glyph.ellipsis));
+        const total = try rowStarting(a, w, "total ");
+        try testing.expect(has(total, " 15 "));
+        try testing.expect(has(total, "$123.747989") and has(total, "$987.699321"));
+    }
+}
+
+test "Agents cuts a long CJK model name to the room left, keeping the column" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try ledger(a, tmp.dir);
+    const sub = "agents/" ++ parent_a;
+    try rt.ledger.write(testing.io, try tmp.dir.realPathFileAlloc(testing.io, sub, a), worker(parent_a, "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5", .running, "通义千问超长模型名称测试版本二〇二六年十二月发布", 1, 1_000, 0, 40));
+    var u: Usage = .{};
+    defer u.deinit();
+    const w = try agentsWindow(a, &u, tmp.dir, 80);
+    try testing.expect(has(try rowStarting(a, w, "run "), "model"));
+    const row = try rowStarting(a, w, "e5e5e5");
+    try testing.expect(has(row, "通义千问") and has(row, kit.glyph.ellipsis ++ " ") and has(row, "$0.001"));
+    try testing.expect(has(try rowStarting(a, w, "9be4f2"), "gpt-6.3-astra"));
+    for (0..w.height) |y| try testing.expect(theme.width(try rowText(a, w, @intCast(y))) <= w.width);
+}
+
+test "Agents keeps money whole on the narrowest panels, dropping or cutting run and state" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try ledger(a, tmp.dir);
+    const sub = "agents/" ++ parent_a;
+    try rt.ledger.write(testing.io, try tmp.dir.realPathFileAlloc(testing.io, sub, a), worker(parent_a, "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", .running, "gpt-6.2-sol", 9, 123_456_789, 0, 30));
+    var u: Usage = .{};
+    defer u.deinit();
+    const wide = try agentsWindow(a, &u, tmp.dir, 28);
+    const head = try rowStarting(a, wide, "run ");
+    try testing.expect(!has(head, "state") and has(head, "cost"));
+    try testing.expect(has(try rowStarting(a, wide, "d4d4d4"), "$123.456789"));
+    try testing.expect(has(try rowStarting(a, wide, "total "), "$123.747989"));
+    const narrow = try agentsWindow(a, &u, tmp.dir, 20);
+    try testing.expect(has(try screenText(a, narrow), "  d4d" ++ kit.glyph.ellipsis ++ "  $123.456789"));
+    try testing.expect(has(try screenText(a, narrow), "$123.747989"));
+    for ([_]v.Window{ wide, narrow }) |w| for (0..w.height) |y| try testing.expect(theme.width(try rowText(a, w, @intCast(y))) <= w.width);
 }
