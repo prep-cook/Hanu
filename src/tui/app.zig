@@ -430,6 +430,14 @@ fn owns(s: *App) bool {
     return !s.hung_up and s.foreground();
 }
 
+/// Stop the engine, whose `deinit` joins the last file snapshot, then ask
+/// `owns` again: a hangup during that join still keeps the exit line and a
+/// /resume relaunch off the terminal. False once the terminal is not Hanu's.
+fn stopEngine(s: *App, engine: anytype, owned: bool) bool {
+    engine.deinit();
+    return owned and s.owns();
+}
+
 /// Cells the joins published, such as a cancellation's receipt, as plain
 /// lines below the rows `release` left. The caller has checked `owns`.
 fn printLate(s: *App) void {
@@ -2122,21 +2130,24 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         if (resuming and (rt.inventory.running(io, dir) catch false)) return error.SessionRunning;
         return err;
     };
-    defer engine.deinit();
+    defer {
+        owned = app.stopEngine(&engine, owned);
+        // No /resume relaunch starts a TUI without the terminal.
+        if (!owned) {
+            disown(io);
+            next.free(gpa);
+            next.* = .{};
+        }
+    }
     app.engine = &engine;
     app.launch_dir = cwd;
     defer {
         app.shutdown();
         engine.shutdownBackground() catch |err| std.log.err("background shutdown: {t}", .{err});
         // The receipts of stopped background slots too, unless the terminal
-        // is not Hanu's any more: then nothing is written, and no /resume
-        // relaunch starts a TUI without it.
+        // is not Hanu's any more: then nothing is written.
         owned = app.owns();
-        if (owned) app.printLate() else {
-            disown(io);
-            next.free(gpa);
-            next.* = .{};
-        }
+        if (owned) app.printLate() else disown(io);
     }
     // Startup lines sit under the header.
     app.view.notices = try prefs.take_log(logs.allocator());
@@ -4682,6 +4693,32 @@ test "a panic on another thread waits for release; on release's own thread it go
     defer Handback.unlock();
     recover();
     try t.expect(v.tty.global_tty == null);
+}
+
+test "SIGHUP during the engine's last join keeps the exit line and the relaunch off" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.region.deinit();
+    const Engine = struct {
+        hangup: bool,
+        fn deinit(e: *@This()) void {
+            // What SIGHUP's handler leaves while the file snapshot is joined.
+            if (!e.hangup) return;
+            Signals.hangup.store(true, .release);
+            Signals.exit.store(true, .release);
+        }
+    };
+    var quiet: Engine = .{ .hangup = false };
+    try t.expect(s.stopEngine(&quiet, true));
+    try t.expect(!s.stopEngine(&quiet, false));
+    var hup: Engine = .{ .hangup = true };
+    defer {
+        Signals.exit.store(false, .release);
+        Signals.hangup.store(false, .release);
+    }
+    try t.expect(!s.stopEngine(&hup, true));
+    try t.expect(s.hung_up and !Signals.exit.load(.acquire) and !Signals.hangup.load(.acquire));
 }
 
 test "a failed relaunch, an allocation included, is reported once with the session to resume" {
