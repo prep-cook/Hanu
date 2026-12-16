@@ -39,7 +39,7 @@ pub const strings: Strings = .{
         "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
         "Advisor: /bg [ls|cancel ID|cancel all] · /pager bg-ID opens a background archive\n" ++
         "/logs pick a Bash call · /pager current · Ctrl+P log or picker · c command · b calls\n" ++
-        "Logs: f issues only · / filter #, command, retained output · b/Esc back from pager · q closes\n" ++
+        "Logs: f issues only · / filter #, command, retained output · b/Esc back from pager · q close\n" ++
         "Ctrl+O transcript (PgUp/Home on an empty draft) · Ctrl+T thinking in it · Alt/Shift+Enter newline\n" ++
         "Ctrl+T progress: 1-9 jump · Enter open · o follow · [ ] prev/next · Esc back\n" ++
         "/context: largest rows first · r file order · Enter open row · i raw file · y copy file · Esc back\n" ++

@@ -2020,7 +2020,7 @@ pub fn viewer(s: *View, a: A, win: v.Window) !void {
     if (s.feedback.items.len != 0)
         _ = pal.write(keys, y, 0, try Doc.single(a, s.feedback.items), .{ .fg = pal.subtle })
     else
-        _ = kit.hints(pal, keys, y, 1, &.{ "ctrl+t thinking", "y copy", "Esc/q closes" }, .default);
+        _ = kit.hints(pal, keys, y, 1, &.{ "ctrl+t thinking", "y copy", "Esc/q close" }, .default);
 }
 
 /// Lay out the /resume preview for a window `width` wide before it is shown,

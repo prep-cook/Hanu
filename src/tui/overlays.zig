@@ -726,9 +726,9 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     const keys: []const []const u8 = if (o.kind == .logs and o.find.input != null)
         try frame.dupe([]const u8, &.{ try frame.print("/{s}", .{q}), "# / command / retained output", "Enter apply", "Esc cancel" })
     else if (o.kind == .logs)
-        try frame.dupe([]const u8, &.{ if (o.only) "f issues" else "f all", try frame.print("/{s} (retained)", .{q}), "↑/↓", "Enter log", "c command", "Esc/q closes" })
+        try frame.dupe([]const u8, &.{ if (o.only) "f issues" else "f all", try frame.print("/{s} (retained)", .{q}), "↑/↓", "Enter log", "c command", "Esc/q close" })
     else if (o.picker())
-        &.{ "↑/↓", "PgUp/PgDn", "Enter selects", "Esc/q closes" }
+        &.{ "↑/↓", "PgUp/PgDn", "Enter selects", "Esc/q close" }
     else blk: {
         var list: std.ArrayList([]const u8) = .empty;
         if (o.backToLogs()) try list.append(frame, "b calls");
@@ -1483,7 +1483,7 @@ test "/help shows its footer and find line in its language; the pager keeps Engl
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const english = [_][]const u8{ "copy", "find", "next/prev", "wheel", "closes", "cancel", "not found" };
+    const english = [_][]const u8{ "copy", "find", "next/prev", "wheel", "close", "cancel", "not found" };
     inline for (comptime std.enums.values(i18n.Language)) |lang| for ([_]Kind{ .help, .pager }) |kind| {
         var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low", .lang = lang };
         var o: O = .{ .a = a, .kind = kind, .view = &ui };
@@ -1529,7 +1529,7 @@ test "Ctrl+O viewer opens at the end with every cell expanded; Home shows the ro
     try o.render(a, win, pal);
     try t.expectEqualStrings(" Transcript", try screenRow(a, win, 0));
     try t.expectEqual(pal.overlay_bg, win.readCell(39, 0).?.style.bg);
-    try t.expectEqualStrings(" ctrl+t thinking · y copy · Esc/q closes", try screenRow(a, win, 11));
+    try t.expectEqualStrings(" ctrl+t thinking · y copy · Esc/q close", try screenRow(a, win, 11));
     // At the end: the answer is the last body row, nothing below it.
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "◆ LAST-LINE"));
     try t.expect(std.mem.find(u8, try screenRow(a, win, 11), "End ↓") == null);
