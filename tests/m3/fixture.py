@@ -154,7 +154,8 @@ class Lab:
         user=P(os.environ['XDG_CONFIG_HOME'])/'hanu';user.mkdir(parents=True,exist_ok=True)
         self.base_url = f'http://127.0.0.1:{self.srv.server_port}/v1'
         (user/'config.json').write_text(json.dumps({'base_url':self.base_url}))
-        (project/'.hanu/config.json').write_text(json.dumps({'model':'fixture','transport':mode,'retry':{'initial_delay_ms':0,'jitter':False,'max_attempts':4,**(retry or {})}}))
+        policy = {'max_attempts': 4, 'initial_delay_ms': 0, 'max_delay_ms': 2000, 'jitter': False, **(retry or {})}
+        (project/'.hanu/config.json').write_text(json.dumps({'model':'fixture','transport':mode,'retry':policy}))
     def record(self, obj):
         with self.lock: self.log.write(json.dumps(obj,ensure_ascii=False)+'\n')
     def __enter__(self):return self
