@@ -17,6 +17,28 @@ pub fn options(dir: Io.Dir, w: *Io.Writer, stop: *const bash.Cancellation) bash.
     return .{ .scratch = dir, .call_id = "test", .spill = w, .spill_path = "artifact", .cancel = stop };
 }
 
+test "gitLaunch keeps the worktree paths but no branch on detached HEAD" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env = try baseEnv(a);
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_][]const []const u8{
+        &.{ "git", "init", "-q", "-b", "main" },
+        &.{ "git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-q", "--allow-empty", "-m", "initial" },
+        &.{ "git", "switch", "-q", "--detach" },
+    }) |argv| {
+        const result = try std.process.run(a, t.io, .{ .argv = argv, .cwd = .{ .dir = tmp.dir }, .environ_map = &env });
+        try t.expect(result.term.success());
+    }
+    const launch = try bash.gitLaunch(a, t.io, &env, cwd);
+    try t.expectEqualStrings("", launch.git_branch);
+    try t.expectEqualStrings(cwd, launch.git_worktree);
+    try t.expectEqualStrings(try a.print("{s}/.git", .{cwd}), launch.git_common_dir);
+}
+
 test "gitState distinguishes preexisting and new files in a real repository" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

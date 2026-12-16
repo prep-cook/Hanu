@@ -197,7 +197,9 @@ graph TB
 
 启动环境指纹包含 `PATH` 和 `HOME`，不包含 `TERM`、`TMUX_PANE`、`WINDOWID`、`DISPLAY`、`SSH_TTY`、`SSH_CONNECTION`、`SSH_AUTH_SOCK`、`MOSH_*` 等与终端、窗格、窗口和连接有关的变量。恢复会话后，命令继承这些变量的当前值，除非 shell 环境增量中记录了对它们的修改。
 
-每次新建或恢复会话时，Hanu 都在启动目录运行一次 `git rev-parse`。TUI 和 headless 模式都遵循这一规则，包括 `-c`、`--resume` 和 `/resume` 重新启动。`meta.json` 只保留最近一次启动的 `git_branch`（Git 分支短名）、`git_worktree`（工作树根目录的绝对路径）和 `git_common_dir`（同一仓库各工作树共用的 Git 目录的绝对路径）。如果 HEAD 处于分离状态、启动目录不在仓库内或探测失败，三个字段都写入空字符串，会话照常启动。这次探测和生成交接记录时的 Git 探测都限时 2 秒，最多读取 64 KiB。开始新一轮或切换目录都不会更新这三个字段。
+每次新建或恢复会话时，Hanu 都在启动目录探测一次 Git。TUI 和 headless 模式都遵循这一规则，包括 `-c`、`--resume` 和 `/resume` 重新启动。`meta.json` 只保留最近一次启动的 `git_branch`（Git 分支短名）、`git_worktree`（工作树根目录的绝对路径）和 `git_common_dir`（同一仓库各工作树共用的 Git 目录的绝对路径）。
+
+`git symbolic-ref` 在首次提交前也能读到分支名。HEAD 分离时，分支名为空，`git rev-parse` 仍能独立读取两个路径。这些命令共用 2 秒时限，每条命令最多读取 64 KiB 输出。查询失败时，Hanu 将对应字段留空，会话照常启动。开始新一轮或切换目录都不会更新这三个字段。
 
 `hanu session list -c git_branch` 显示记录的 Git 分支。`hanu session show SID` 和 `hanu session export SID -f json` 输出全部三个字段。`branch` 列和 TUI 会话头、底栏中工作目录旁的分支名都指 `/branch` 选择的会话分支。
 

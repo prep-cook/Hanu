@@ -54,10 +54,29 @@ class SessionGit(unittest.TestCase):
         self.assertEqual(resumed['branch'], 'main')
         self.check_git(resumed, 'two', self.repo)
 
+    def test_unborn(self):
+        self.repo = self.root / 'fresh'
+        self.git('init', '-q', '-b', 'topic/new', self.repo)
+        self.check_git(self.launch(self.repo, 'fresh'), 'topic/new', self.repo)
+
+    def test_tag_clash(self):
+        self.git('-C', self.repo, 'switch', '-q', '-c', 'main')
+        self.git('-C', self.repo, 'tag', 'main')
+        self.check_git(self.launch(self.repo, 'one'), 'main', self.repo)
+
+    def test_heads_prefix(self):
+        self.git('-C', self.repo, 'switch', '-q', '-c', 'heads/topic')
+        self.check_git(self.launch(self.repo, 'one'), 'heads/topic', self.repo)
+
     def test_detached(self):
         self.launch(self.repo, 'one')
         self.git('-C', self.repo, 'switch', '-q', '--detach')
-        self.check_git(self.launch(self.repo, 'one', '-c'))
+        self.check_git(self.launch(self.repo, 'one', '-c'), '', self.repo)
+
+    def test_no_worktree(self):
+        bare = self.root / 'bare'
+        self.git('init', '-q', '--bare', '-b', 'topic/bare', bare)
+        self.check_git(self.launch(bare, 'bare'), 'topic/bare')
 
     def test_non_repo(self):
         self.check_git(self.launch(self.root, 'outside'))
