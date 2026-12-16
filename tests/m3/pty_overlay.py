@@ -7,7 +7,7 @@ from fixture import Lab, Terminal, answer, complete, exe, locate, outputs, proje
 
 def main():
     setup()
-    cases={'bounded':check_bounded,'links':check_links,'selection':check_selection,'hierarchy':check_hierarchy,'reflow':check_reflow}
+    cases={'bounded':check_bounded,'links':check_links,'selection':check_selection,'hierarchy':check_hierarchy,'reflow':check_reflow,'diff':check_diff}
     for name in sys.argv[1:] or cases:
         cases[name]()
 
@@ -263,6 +263,8 @@ def check_selection():
         at=term.submit(prompt);term.until(at,[b'TAIL-ANSWER']);term.until(term.raw.index(b'TAIL-ANSWER',at),[tick])
         assert thumb not in term.raw[at:] and b'\x1b[?1006h' not in term.raw
         journal,=sessions()-prior
+        # The turn's files record follows the turn; nothing may write after it.
+        wait(lambda:b'"turn_files"' in journal.read_bytes().splitlines()[-1],'turn files record')
         sd=journal.parent;before=journal.read_bytes()
         lines=viewer();user,last=row(lines,'❯ '+prompt),row(lines,'LAST    TAB')
         # User prompt to the last output row: the prompt, one command, two hard output
@@ -683,6 +685,97 @@ def check_reflow():
         text = check(36, 120, False)
         assert all(len(re.findall(rf'(?<!\w)b{n:02d}(?!\w)', text)) == 1 for n in range(48)), text
     print('PTY reflow: width changes and a shorter screen reprint the transcript once while a turn streams; a taller screen keeps it', flush=True)
+
+
+
+def check_diff():
+    """A turn's files follow its last cell and never hold it back. The image has no Git, so a
+    stand-in answers each turn's baseline as an unborn, clean repository and hangs its end scan
+    until Hanu kills it at the 2 s deadline. The summary is on screen while that scan is still
+    running; a turn that drops mid-answer shows its files after the incomplete answer. Both
+    rows come back from the journal on resume."""
+    git, tmp = pathlib.Path(exe).with_name('git'), pathlib.Path('/tmp')
+    git.write_text(r'''#!/bin/bash
+while [[ $1 == -* ]]; do case $1 in -C) cd "$2"; shift 2;; -c) shift 2;; *) shift;; esac; done
+case "$*" in
+*--git-path*)
+    n=$(( $(cat /tmp/git-scans 2>/dev/null || echo 0) + 1 )); echo $n > /tmp/git-scans
+    if (( n % 2 == 0 )); then echo $$ >> /tmp/git-ends; exec sleep 60; fi
+    printf '%s\n' /tmp/project /tmp/project/.git/objects /tmp/project/.git/index /tmp/project/.git/info/exclude sha1;;
+"symbolic-ref -q HEAD") echo >> /tmp/git-heads; echo refs/heads/main;;
+"init "*) mkdir -p repo/objects/info;;
+"status "*|"read-tree "*) ;;
+write-tree) echo 4b825dc642cb6eb9a060e54bf8d69288fbee4904;;
+*) exit 1;;
+esac
+''')
+    git.chmod(0o755)
+    def lines(name): return (tmp / name).read_text().splitlines() if (tmp / name).exists() else []
+    def alive(pid):
+        try: os.kill(int(pid), 0)
+        except ProcessLookupError: return False
+        return True
+    def baseline(turn):
+        # Each baseline asks symbolic-ref twice: at discovery and at its recheck. The scan
+        # is ready right after; the first call or the turn's close must not race it.
+        wait(lambda: len(lines('git-heads')) >= 2 * turn, f'baseline {turn}', timeout=20)
+        time.sleep(.3)
+    def reply(b, i, c):
+        if i == 1:
+            baseline(1)
+            return [complete('1', tool('one', 'echo ONE'), tool('two', 'echo TWO'))], False
+        if i == 2: return [complete('2', answer('DIFF-DONE'))], False
+        baseline(2)
+        return [{'type': 'response.output_text.delta', 'delta': 'HALF-ANSWER'}], True
+    def sessions(): return set(pathlib.Path('/tmp/data/hanu/sessions').glob('*/*/meta.json'))
+    prior, row = sessions(), 'Diff unavailable (timeout)'
+    tick = b'\x1b[?2026l'
+    (project / '.git').mkdir()
+    try:
+        with Lab('diff', reply, retry={'retry_on_midstream_drop': False}):
+            with Terminal('diff') as term:
+                at = term.submit('edit', timeout=30)
+                # The end scan is running: the summary is already on screen, its files are not.
+                wait(lambda: lines('git-ends'), 'end scan')
+                end, = lines('git-ends')
+                term.pump(.2)
+                h = term.screen.history()
+                assert alive(end) and any('2 tool calls · ' in r for r in h) and row.encode() not in term.raw, h
+                term.until(at, [row.encode()])
+                term.until(term.raw.index(row.encode(), at), [tick])
+                assert not alive(end)
+                h = term.screen.history()
+                summary = [i for i, r in enumerate(h) if '2 tool calls · ' in r]
+                diff = [i for i, r in enumerate(h) if r.strip() == row]
+                assert len(summary) == 1 and len(diff) == 1 and summary[0] < diff[0], h
+                assert h[diff[0]].startswith('  Diff') and not h[diff[0] - 1].strip(), h
+                # A turn that drops mid-answer has no summary: its files follow the incomplete answer.
+                at = term.submit('again', ['error', 'idle'], timeout=30)
+                term.until(at, [row.encode()])
+                term.until(term.raw.index(row.encode(), at), [tick])
+                h = term.screen.history()
+                half = [i for i, r in enumerate(h) if 'HALF-ANSWER' in r]
+                marker = [i for i, r in enumerate(h) if 'incomplete' in r and 'not in model context' in r]
+                diff = [i for i, r in enumerate(h) if r.strip() == row]
+                assert len(half) == 1 and len(marker) == 1 and len(diff) == 2, h
+                assert half[0] < marker[0] < diff[1] and sum('tool call' in r for r in h) == 1, h
+            meta, = sessions() - prior
+            journal = [json.loads(l) for l in (meta.parent / 'session.jsonl').read_bytes().splitlines()]
+            records = [r['turn_files'] for r in journal if 'turn_files' in r]
+            assert [(r['state'], r['reason']) for r in records] == [('unavailable', 'timeout')] * 2, records
+            with Terminal('diff-resume', ['--resume', meta.parent.name]) as term:
+                term.until(0, [b'HALF-ANSWER'])
+                term.until(term.raw.rindex(row.encode()), [tick])
+                h = term.screen.history()
+                done = [i for i, r in enumerate(h) if 'DIFF-DONE' in r]
+                half = [i for i, r in enumerate(h) if 'HALF-ANSWER' in r]
+                diff = [i for i, r in enumerate(h) if r.strip() == row]
+                assert len(diff) == 2 and done[0] < diff[0] < half[0] < diff[1], h
+    finally:
+        (project / '.git').rmdir()
+        git.unlink()
+        for name in ('git-scans', 'git-ends', 'git-heads'): (tmp / name).unlink(missing_ok=True)
+    print('PTY diff: the summary shows while the end scan runs; files follow the summary or the incomplete answer, live and on resume', flush=True)
 
 
 if __name__=='__main__':main()

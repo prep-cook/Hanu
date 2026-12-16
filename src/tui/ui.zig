@@ -31,6 +31,8 @@ pub const glyph = struct {
     /// The composer scrolled past its first row.
     pub const more = "⋮";
     pub const ellipsis = "…";
+    /// Deleted lines in a file's `+3 −1` counts.
+    pub const minus = "−";
     pub const sep = " · ";
     pub const rule = "─";
     /// The top edge of a bottom panel on the primary screen, as /resume.
@@ -303,7 +305,7 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         glyph.prompt, glyph.assistant, glyph.call,    glyph.queued,    glyph.elbow,
         glyph.task,   glyph.warn,      glyph.thought, glyph.ok,        glyph.gutter,
         glyph.newest, glyph.more,      glyph.rule,    glyph.scrollbar, glyph.select,
-        glyph.bar,    glyph.edge,
+        glyph.bar,    glyph.edge,      glyph.minus,
     } ++ glyph.spinner;
     const pieces = [_][]const u8{ "\"" ++ glyph.ellipsis ++ "\"", "\"·\"", "\"" ++ glyph.sep ++ "\"", "\" ·\"", "\"· \"", ".rule(", ".fill(" };
     const files = .{

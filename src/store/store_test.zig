@@ -2440,3 +2440,38 @@ test "turn files index agrees with recovery after a late sync error" {
         try t.expectEqual(indexed, copy.turn_files.contains(head));
     }
 }
+
+test "turn files reread rejects a mixed record of the same length and annotation hash" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var head: m.NodeId = undefined;
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+        defer s.close();
+        head = (try s.commit(try s.begin(a, .human), &turn, 1)).head;
+        try s.appendTurnFiles(.{ .head = head, .state = .unavailable, .reason = "timeout" });
+    }
+    const journal = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+    const cut = std.mem.findScalarLast(u8, journal[0 .. journal.len - 1], '\n').? + 1;
+    const line = journal[cut .. journal.len - 1];
+    const batch = if (std.mem.findScalarLast(u8, journal[0 .. cut - 1], '\n')) |i| i + 1 else 0;
+    const node = try std.json.Stringify.valueAlloc(a, (try S.Record.parse(a, journal[batch .. cut - 1])).nodes[0], .{});
+    const at = std.mem.find(u8, line, "\"nodes\":[]").? + "\"nodes\":[".len;
+    // JSON whitespace pads the annotation: the same record, indexed on recovery.
+    const padding = try a.alloc(u8, node.len);
+    @memset(padding, ' ');
+    const padded = try std.mem.concat(a, u8, &.{ journal[0..cut], line[0..at], padding, line[at..], "\n" });
+    const mixed = try std.mem.concat(a, u8, &.{ journal[0..cut], line[0..at], node, line[at..], "\n" });
+    try t.expectEqual(padded.len, mixed.len);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = padded });
+    var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
+    defer s.close();
+    try t.expect(try s.turnFiles(a, head) != null);
+    // A node replaces the padding; the annotation and its hash are unchanged.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = mixed });
+    try t.expectEqual(head, (try S.Record.parse(a, mixed[cut..])).turn_files.?.head);
+    try t.expectError(error.JournalChanged, s.turnFiles(a, head));
+}

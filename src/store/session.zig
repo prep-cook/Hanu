@@ -265,7 +265,9 @@ resident: std.ArrayList(std.heap.ArenaAllocator.State) = .empty,
 meta_mem: std.heap.ArenaAllocator,
 nodes: std.ArrayList(m.EventNode) = .empty,
 ends: std.ArrayList(m.NodeId) = .empty,
-turn_files: std.AutoHashMapUnmanaged(m.NodeId, void) = .empty,
+/// Where each verified `turn_files` record lies in the journal, by head.
+/// Payloads stay on disk; `turnFiles` reads one line back.
+turn_files: std.AutoHashMapUnmanaged(m.NodeId, Line) = .empty,
 meta: Meta = .{
     .head = .root,
     .branch = "main",
@@ -597,7 +599,7 @@ fn scanJournal(s: *Session, a: A, until: ?m.NodeId, copy: ?Io.File) !Scan {
                 return err;
             };
             if (trailing and r.nodes.len != 0) return .{ .end = offset, .good = good };
-            try s.ingest(&record, r, line.items.len);
+            try s.ingest(&record, r, line.items, good);
             if (copy) |file| {
                 try file.writePositionalAll(s.io, line.items, good);
                 try file.writePositionalAll(s.io, "\n", good + line.items.len);
@@ -803,9 +805,23 @@ fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
     if (pending.len != 0) return error.UnclosedCalls;
 }
 
-fn ingest(s: *Session, record: *std.heap.ArenaAllocator, r: Record, bytes: usize) !void {
-    try r.verify(s.gpa, bytes, s);
-    if (r.turn_files) |f| return s.turn_files.put(s.gpa, f.head, {});
+/// A verified line: where it lies and the digest of all its bytes.
+pub const Line = struct { at: u64, len: u32, digest: m.BlobHash };
+
+/// The verified record annotating `head`, read back from its journal line
+/// without a pass over the rest. Null when the turn has none.
+pub fn turnFiles(s: *const Session, a: A, head: m.NodeId) !?TurnFiles {
+    const line = s.turn_files.get(head) orelse return null;
+    const bytes = try a.alloc(u8, line.len);
+    if (try s.journal.readPositionalAll(s.io, bytes, line.at) != bytes.len) return error.JournalChanged;
+    // Only the exact line ingestion verified: any other bytes may hold another record.
+    if (!m.BlobHash.of(bytes).eql(line.digest)) return error.JournalChanged;
+    return (try Record.parse(a, bytes)).turn_files.?;
+}
+
+fn ingest(s: *Session, record: *std.heap.ArenaAllocator, r: Record, line: []const u8, at: u64) !void {
+    try r.verify(s.gpa, line.len, s);
+    if (r.turn_files) |f| return s.turn_files.put(s.gpa, f.head, .{ .at = at, .len = @intCast(line.len), .digest = .of(line) });
     // Only node batches lend strings to the session tree.
     try s.resident.append(s.gpa, record.state);
     record.state = .init;
@@ -831,7 +847,7 @@ pub fn appendTurnFiles(s: *Session, value: m.TurnFiles) !void {
     const lock = try s.lockAnnotations(.exclusive);
     defer lock.unlock(s.io);
     const offset = try s.journal.length(s.io);
-    try s.ingest(&ar, try Record.parse(ar.allocator(), line), line.len);
+    try s.ingest(&ar, try Record.parse(ar.allocator(), line), line, offset);
     s.writeLine(line, offset) catch |err| {
         s.repairTail(offset) catch {
             s.usable = false;
@@ -897,8 +913,9 @@ fn publish(s: *Session, a: A, nodes: []const m.EventNode, proposed: Meta) !m.Bud
     errdefer s.usable = false;
     var record = std.heap.ArenaAllocator.init(s.gpa);
     defer record.deinit();
-    try s.ingest(&record, try Record.parse(record.allocator(), line), line.len);
-    try s.writeLine(line, try s.journal.length(s.io));
+    const offset = try s.journal.length(s.io);
+    try s.ingest(&record, try Record.parse(record.allocator(), line), line, offset);
+    try s.writeLine(line, offset);
     try s.point(prepared, snap);
     return snap.budget;
 }
