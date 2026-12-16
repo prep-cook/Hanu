@@ -2305,6 +2305,7 @@ test "turn files payloads do not stay resident after append or recovery" {
 const LateFailure = struct {
     const Io = std.Io;
     threaded: Io.Threaded,
+    start: Io.Event = .unset,
     synced: Io.Event = .unset,
     release: Io.Event = .unset,
 
@@ -2317,7 +2318,6 @@ const LateFailure = struct {
         var io = self.threaded.io();
         ops.* = io.vtable.*;
         ops.fileSync = sync;
-        ops.fileLock = lock;
         io.vtable = ops;
         return io;
     }
@@ -2337,8 +2337,20 @@ const LateFailure = struct {
         try file.lock(t.io, mode);
     }
 
+    fn startAndWaitForSync(self: *LateFailure) void {
+        self.start.set(t.io);
+        self.synced.waitUncancelable(t.io);
+    }
+
+    fn unlock(ctx: ?*anyopaque, file: Io.File) void {
+        file.unlock(t.io);
+        // The fork has pinned EOF but cannot read until the new line is on disk.
+        from(ctx).startAndWaitForSync();
+    }
+
     fn append(self: *LateFailure, s: *S, head: m.NodeId) !void {
         defer self.synced.set(t.io);
+        try self.start.wait(t.io);
         try s.appendTurnFiles(.{ .head = head });
     }
 
@@ -2348,15 +2360,25 @@ const LateFailure = struct {
 };
 
 test "turn files fork never inherits a live append that rolls back" {
+    try expectForkRollback(.before_pin);
+}
+
+test "turn files fork excludes a live append after pinning EOF" {
+    try expectForkRollback(.after_pin);
+}
+
+fn expectForkRollback(append: enum { before_pin, after_pin }) !void {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const dst = try tmp.dir.createDirPathOpen(t.io, "fork", .{});
     defer dst.close(t.io);
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
+    const a = ar.allocator();
     var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
     defer s.close();
-    const head = (try s.commit(try s.begin(ar.allocator(), .human), &turn, 1)).head;
+    const head = (try s.commit(try s.begin(a, .human), &turn, 1)).head;
+    const prefix = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
     var fault: LateFailure = .{ .threaded = .init(t.allocator, .{}) };
     defer fault.threaded.deinit();
     var ops: std.Io.VTable = undefined;
@@ -2364,16 +2386,29 @@ test "turn files fork never inherits a live append that rolls back" {
     defer s.io = t.io;
     var writer = try t.io.concurrent(LateFailure.append, .{ &fault, &s, head });
     defer {
+        fault.start.set(t.io);
         fault.release.set(t.io);
         _ = writer.await(t.io) catch {};
     }
-    try fault.synced.wait(t.io);
+    var fork_io = fault.threaded.io();
+    var fork_ops = fork_io.vtable.*;
+    fork_io.vtable = &fork_ops;
+    switch (append) {
+        .before_pin => {
+            fork_ops.fileLock = LateFailure.lock;
+            fault.startAndWaitForSync();
+        },
+        .after_pin => fork_ops.fileUnlock = LateFailure.unlock,
+    }
     var failure: S.ForkFailure = .{};
-    try S.fork(t.allocator, s.io, tmp.dir, "source", dst, &failure);
+    try S.fork(t.allocator, fork_io, tmp.dir, "source", dst, &failure);
+    if (append == .after_pin) try t.expect(try s.journal.length(t.io) > prefix.len);
     fault.release.set(t.io);
     try t.expectError(error.InputOutput, writer.await(t.io));
-    const sv = try S.inventory.peek(ar.allocator(), t.io, dst);
-    const e = try S.inventory.exportOf(ar.allocator(), "fork", &sv);
+    try t.expectEqualStrings(prefix, try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
+    try t.expectEqualStrings(prefix, try dst.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
+    const sv = try S.inventory.peek(a, t.io, dst);
+    const e = try S.inventory.exportOf(a, "fork", &sv);
     try t.expectEqual(0, e.changed_files.len);
 }
 
