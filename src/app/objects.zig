@@ -92,11 +92,14 @@ fn sessionCells(a: A, s: inv.Summary, running: ?bool) ![]const Cell {
         text(s.launch_path),
         if (s.head) |h| .{ .int = h } else .none,
         text(s.branch),
+        text(s.git_branch),
         if (s.turns) |n| .{ .int = n } else .none,
         .{ .flag = s.complete },
+        text(s.git_worktree),
+        text(s.git_common_dir),
         if (running) |r| .{ .flag = r } else .none,
     };
-    return a.dupe(Cell, if (running == null) cells[0 .. cells.len - 1] else &cells);
+    return a.dupe(Cell, if (running == null) cells[0..cli.session_columns.len] else &cells);
 }
 
 fn missing(cx: Context, id: Text) !u8 {

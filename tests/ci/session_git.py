@@ -62,6 +62,22 @@ class SessionGit(unittest.TestCase):
     def test_non_repo(self):
         self.check_git(self.launch(self.root, 'outside'))
 
+    def test_columns(self):
+        self.launch(self.repo, 'one')
+        self.git('-C', self.repo, 'switch', '-q', '-c', 'two')
+        self.assertEqual(self.cli(self.repo, 'session', 'list', '-c', 'git_branch').splitlines(),
+                         ['GIT BRANCH', 'topic/one'])
+        self.check_git(json.loads(self.cli(self.repo, 'session', 'show', 'one', '-f', 'json')),
+                       'topic/one', self.repo)
+        self.launch(self.repo, 'one', '--resume', 'one')
+        self.assertEqual(json.loads(self.cli(self.repo, 'session', 'list', '-c', 'git_branch', '-f', 'json')),
+                         [{'git_branch': 'two'}])
+
+    def test_export(self):
+        self.launch(self.repo, 'one')
+        self.check_git(json.loads(self.cli(self.repo, 'session', 'export', 'one', '-f', 'json')),
+                       'topic/one', self.repo)
+
 
 if __name__ == '__main__':
     unittest.main()
