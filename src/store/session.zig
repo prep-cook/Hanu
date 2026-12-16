@@ -382,7 +382,7 @@ fn copyPrefix(dest: *Session, src: Io.Dir, meta: Meta, failure: *ForkFailure) !v
 fn linkBlob(s: *const Session, dst: *Session, h: m.BlobHash) !void {
     const name = h.hex();
     // Blobs are immutable. verify() checks linked node references on disk.
-    s.blobs.hardLink(&name, dst.blobs, &name, s.io, .{}) catch |err| switch (err) {
+    s.blobs.hardLink(&name, dst.blobs, &name, s.io, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.PathAlreadyExists => return,
         error.FileNotFound => return err,
         else => {

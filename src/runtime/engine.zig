@@ -4196,7 +4196,7 @@ test "the plan file is read only from a regular file, never through a symlink" {
     try t.expectEqualStrings("- [>] plan\n", readPlan(t.io, tmp.dir, &buf));
 }
 
-test "a fork recovers under a fresh session id and provider cache key" {
+test "a fork retains lineage usage but starts with a fresh cache key and run limits" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -4208,7 +4208,10 @@ test "a fork recovers under a fresh session id and provider cache key" {
     const env = std.process.Environ.Map.init(t.allocator);
     var source = try init(t.allocator, t.io, src, &env, "/", ledgerOpts, false, .{});
     defer source.deinit();
+    const g = try source.session.begin(ar.allocator(), .human);
+    _ = try source.session.commit(g, &.{.{ .model_turn = .{ .usage = .{ .input = 12, .cost_microusd = 50 } } }}, 1);
     var opts = ledgerOpts;
+    opts.limits = .{ .hard = true, .max_turns = 1, .max_cost_microusd = 1 };
     opts.session_id = try inventory.newId(ar.allocator(), t.io);
     const copy = try tmp.dir.createDirPathOpen(t.io, opts.session_id, .{});
     defer copy.close(t.io);
@@ -4218,4 +4221,10 @@ test "a fork recovers under a fresh session id and provider cache key" {
     try t.expect(!std.mem.eql(u8, child.opts.session_id, source.opts.session_id));
     try t.expectEqualStrings(opts.session_id, child.link.opts.session_id.?);
     try t.expectEqualStrings(source.opts.session_id, child.session.meta.fork.?.session);
+    try t.expectEqual(1, child.session.meta.usage.turn);
+    try t.expectEqual(50, child.session.meta.usage.cost_microusd.?);
+    const limits = child.limitView(child.costs());
+    try t.expectEqual(0, limits.own.turns);
+    try t.expectEqual(0, limits.total_cost_microusd.?);
+    try t.expect(limits.announce.count() == 0);
 }

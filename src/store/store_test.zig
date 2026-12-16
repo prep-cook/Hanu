@@ -1818,6 +1818,7 @@ test "fork takes only the published prefix and its assets across branches withou
     try fs.atomic(t.io, s.dir, "meta.json", try std.json.Stringify.valueAlloc(a, meta, .{}));
     try src.createDirPath(t.io, "agents/run");
     try src.writeFile(t.io, .{ .sub_path = "agents/run/child.json", .data = "{}" });
+    try src.writeFile(t.io, .{ .sub_path = "working/todo.md", .data = "- [>] original" });
     const paths = [_][]const u8{ "meta.json", "session.jsonl", "working/context.jsonl", "agents/run/child.json", path, bg, try a.print("blobs/{s}", .{secret.hex()}), try a.print("blobs/{s}", .{m.BlobHash.of(note).hex()}) };
     var before: [paths.len]fs.Read = undefined;
     for (paths, &before) |p, *r| r.* = try fs.bounded(a, t.io, src, p, 65536);
@@ -1834,6 +1835,7 @@ test "fork takes only the published prefix and its assets across branches withou
     try t.expect(copy.git_branch.len == 0 and copy.git_worktree.len == 0 and copy.git_common_dir.len == 0);
     try t.expectEqualStrings(prefix, try dst.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
     try t.expectError(error.FileNotFound, dst.statFile(t.io, "agents", .{}));
+    try t.expectError(error.FileNotFound, dst.statFile(t.io, "working/todo.md", .{}));
     for (paths[4..], 4..) |p, i| {
         try t.expectEqualStrings(before[i].bytes, try dst.readFileAlloc(t.io, p, a, .unlimited));
         try t.expectEqual(i >= 6, (try src.statFile(t.io, p, .{})).inode == (try dst.statFile(t.io, p, .{})).inode);
@@ -1924,4 +1926,23 @@ test "fork without a watermark keeps all complete records but still verifies the
     const bad = try tmp.dir.createDirPathOpen(t.io, "bad", .{});
     defer bad.close(t.io);
     try t.expectError(error.RecordHashMismatch, S.fork(t.allocator, t.io, tmp.dir, "source", bad, &failure));
+}
+
+test "fork does not follow a blob symlink even if its target has the expected hash" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const src = try tmp.dir.createDirPathOpen(t.io, "source", .{});
+    defer src.close(t.io);
+    const dst = try tmp.dir.createDirPathOpen(t.io, "copy", .{});
+    defer dst.close(t.io);
+    var s = try S.create(t.allocator, t.io, src, .{}, init(), .agent);
+    defer s.close();
+    // The baseline reaches hardLink without a prior node reference opening it.
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const bytes = (try s.snapshot(ar.allocator())).bytes;
+    try s.blobs.writeFile(t.io, .{ .sub_path = "target", .data = bytes });
+    try s.blobs.symLink(t.io, "target", &s.meta.context_hash.hex(), .{});
+    var failure: S.ForkFailure = .{};
+    try t.expectError(error.NotRegular, S.fork(t.allocator, t.io, src, "source", dst, &failure));
 }
