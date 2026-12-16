@@ -1770,7 +1770,8 @@ fn release(s: *App) void {
     if (unicode) w.writeAll(v.ctlseqs.unicode_reset) catch {};
     w.writeAll(proto.clear) catch {};
     w.flush() catch {};
-    if (comptime @hasField(v.Tty, "termios")) posix.tcsetattr(s.tty.fd.handle, .FLUSH, s.tty.termios) catch {};
+    // After a hangup, do not wait for output nobody may read.
+    if (comptime @hasField(v.Tty, "termios")) posix.tcsetattr(s.tty.fd.handle, if (s.hung_up) .NOW else .FLUSH, s.tty.termios) catch {};
     // A panic from here on finds nothing to undo; its reset would only move the cursor.
     v.tty.global_tty = null;
 }
