@@ -9,7 +9,6 @@ const Value = std.json.Value;
 const Object = std.json.ObjectMap;
 const eq = std.mem.eql;
 const stringify = std.json.Stringify.valueAlloc;
-const Hash = std.crypto.hash.sha2.Sha256;
 
 pub const Request = struct { body: Text, stream: Stream };
 
@@ -17,14 +16,6 @@ const Replay = struct {
     projection: Text,
     content: []const Value,
 };
-
-// Bind the ordered content to the public history through this assistant. Include
-// earlier refs so replacing an earlier signed block also breaks the chain.
-fn projection(a: A, prefix: Hash, text: Text, calls: []const m.Call) !Text {
-    var hash = prefix;
-    hash.update(try stringify(a, .{ text, calls }, .{}));
-    return a.dupe(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower));
-}
 
 const Role = enum { user, assistant };
 const Message = struct {
@@ -55,7 +46,6 @@ const Block = union(enum) {
 const History = struct {
     arena: A,
     producer: common.Producer,
-    prefix: Hash = .init(.{}),
     messages: std.ArrayList(Message) = .empty,
     pending: []const m.Call = &.{},
 
@@ -77,7 +67,7 @@ const History = struct {
                 error.OutOfMemory => return err,
                 else => return error.PrivateHistoryMismatch,
             };
-            if (refs.len != 1 or !eq(u8, replay.projection, try projection(a, h.prefix, text, calls))) return error.PrivateHistoryMismatch;
+            if (refs.len != 1 or !eq(u8, replay.projection, try common.assistantDigest(a, text, calls))) return error.PrivateHistoryMismatch;
             for (replay.content) |block| {
                 if (block != .object) return error.PrivateHistoryMismatch;
                 checkDepth(block, 0) catch return error.PrivateHistoryMismatch;
@@ -110,14 +100,12 @@ const History = struct {
                 try h.append(.user, .{ .result = .{ .id = id, .output = try common.wireText(a, row.output orelse return error.InvalidRow) } });
             },
         }
-        h.prefix.update(try stringify(a, .{ row.kind, row.text, row.tool_calls, row.refs(), row.call_id, row.output }, .{}));
     }
 };
 
 pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
     const producer = try common.Producer.init(a, "messages", endpoint, in.model);
     var history: History = .{ .arena = a, .producer = producer };
-    history.prefix.update(try stringify(a, in.instructions, .{}));
     for (in.history) |row| try history.add(row, in.blobs);
     if (history.pending.len != 0) return error.UnclosedCalls;
     for (in.messages) |text| try history.add(.{ .kind = .user, .text = text }, &.{});
@@ -136,7 +124,7 @@ pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
         .messages = history.messages.items,
         .cache_control = cache,
     }, .{ .emit_null_optional_fields = false });
-    return .{ .body = body, .stream = .{ .arena = a, .scratch = .init(a), .producer = producer, .prefix = history.prefix } };
+    return .{ .body = body, .stream = .{ .arena = a, .scratch = .init(a), .producer = producer } };
 }
 
 fn object(obj: Object, key: Text) !Object {
@@ -239,7 +227,6 @@ pub const Stream = struct {
     arena: A,
     scratch: std.heap.ArenaAllocator,
     producer: common.Producer,
-    prefix: Hash,
     bytes: usize = 0,
     seen: bool = false,
     finished: bool = false,
@@ -376,7 +363,7 @@ pub const Stream = struct {
         const a = s.arena;
         const blobs = try a.alloc(m.context.ResolvedBlob, 1);
         blobs[0] = try s.producer.bind(a, Replay{
-            .projection = try projection(a, s.prefix, s.text.items, s.calls.items),
+            .projection = try common.assistantDigest(a, s.text.items, s.calls.items),
             .content = s.content.items,
         });
         const hashes = try a.alloc(m.BlobHash, 1);

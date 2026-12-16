@@ -147,6 +147,11 @@ pub fn callFromValue(a: A, call_id: ?[]const u8, name: ?[]const u8, value: std.j
     return .{ .call_id = id, .args = command };
 }
 
+pub fn assistantDigest(a: A, text: []const u8, calls: []const m.Call) ![]const u8 {
+    const bytes = try std.json.Stringify.valueAlloc(a, .{ text, calls }, .{});
+    return a.dupe(u8, &m.BlobHash.of(bytes).hex());
+}
+
 // The journal hash covers both producer and payload.
 pub const Producer = struct {
     api: []const u8,

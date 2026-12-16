@@ -100,7 +100,7 @@ Chat 接受 `prompt_tokens_details.cached_tokens`、根 `cached_tokens` 和 `pro
 
 编解码器合并相邻的同角色消息。下一条用户消息先按调用顺序列出所有 `tool_result` 块，再追加引导消息。每个结果块带对应的调用 ID 和回执，不含 `is_error`。纯文本和笔记不需要 blob，工具调用必须有引用。若引用来自其他来源，只重放公开文本和调用。遇到后台结果则在本地报错。
 
-每条已完成的 assistant 消息对应一个 blob，保留[原始内容块及其顺序](https://platform.claude.com/docs/en/build-with-claude/thinking-tool-workflows)，包括空思考文本、签名、脱敏数据和未补默认值的工具参数。重放同一来源的数据时，编解码器核对摘要，范围包括系统提示、此前各行及其引用、本条 assistant 消息投影中的文本和调用。摘要不符则在本地报 `PrivateHistoryMismatch`。若服务端[拒绝历史前缀](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)，不得删除带签名的块再重试。
+每条已完成的 assistant 消息对应一个 blob，保留[原始内容块及其顺序](https://platform.claude.com/docs/en/build-with-claude/thinking-tool-workflows)，包括空思考文本、签名、脱敏数据和未补默认值的工具参数。重放同一来源的数据时，编解码器只核对本条 assistant 消息投影中文本和调用的摘要。修改系统提示或删除此前的行不影响该摘要。摘要不符则在本地报 `PrivateHistoryMismatch`。若服务端[拒绝历史前缀](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)，不得删除带签名的块再重试。
 
 SSE 事件名若存在，须与 JSON 类型一致。`message_start` 和首个 `message_delta` 之间的块须按连续索引依次开始和结束。只预览文本和参数已确认的 Bash 调用，思考和工具数据也算作已收到部分内容。心跳和未知通知不计入进度。收到至少一个增量事件和 `message_stop` 后，无调用时仅 `end_turn` 和 `stop_sequence` 表示成功，有调用时仅 `tool_use` 表示成功。截断和 `pause_turn` 视为未完成。`refusal` 单独标明拒答，丢弃已收到的文本和调用，按未完成处理。结束原因缺失、未知或矛盾均为协议错误。流内限流、API 错误、超时和过载分别按 429、500、504 和 529 判断是否重试。
 

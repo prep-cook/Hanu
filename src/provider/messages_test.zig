@@ -199,6 +199,11 @@ test "Messages M3: signed resume preserves ordered blocks, original inputs, resu
     input.blobs = &.{};
     try t.expectError(error.PrivateHistoryMismatch, msg.encode(a, endpoint, input));
     input.blobs = v.blobs;
+    const edited = try a.dupe(m.Call, v.model.tool_calls);
+    edited[0].args.command = "date";
+    rows[1].tool_calls = edited;
+    try t.expectError(error.PrivateHistoryMismatch, msg.encode(a, endpoint, input));
+    rows[1].tool_calls = v.model.tool_calls;
     rows[1].text = "edited";
     try t.expectError(error.PrivateHistoryMismatch, msg.encode(a, endpoint, input));
     rows[1].text = null;
@@ -429,9 +434,10 @@ test "Messages M3: API and endpoint switches keep calls but never transmit forei
         try t.expect(std.mem.find(u8, body, "redacted_thinking") == null);
         try t.expect(std.mem.find(u8, body, v.model.tool_calls[0].call_id) != null);
     }
-    rows[0].text = "new prompt";
-    try t.expectError(error.PrivateHistoryMismatch, msg.encode(a, endpoint, input));
-    rows[0].text = "go";
+    input.instructions = "updated system prompt";
+    const resumed = try msg.encode(a, endpoint, input);
+    try t.expect(std.mem.find(u8, resumed.body, "signature") != null);
+    input.instructions = "sys";
     rows[2].call_id = rows[3].call_id;
     try t.expectError(error.UnmatchedOutput, msg.encode(a, endpoint, input));
     rows[2].call_id = v.model.tool_calls[0].call_id;
@@ -495,7 +501,13 @@ test "Messages M3: replay joined thinking bytes with the recorded signature" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var s = try request(a);
+    // A context edit drops this earlier note before replay.
+    var s = (try msg.encode(a, endpoint, .{
+        .model = model,
+        .instructions = "sys",
+        .history = &.{.{ .kind = .note, .text = "old note" }},
+        .messages = &.{"go"},
+    })).stream;
     var f = try Fixture.init(a, "thinking");
     const turn = while (true) {
         switch (try f.next(&s)) {
