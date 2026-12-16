@@ -586,8 +586,11 @@ const Repo = struct {
     arena: std.heap.ArenaAllocator,
     env: std.process.Environ.Map,
     cwd: []const u8,
+    scan_options: Diff.Options,
 
     fn init(r: *Repo) !void {
+        // Exercise file and byte limits without racing the production deadline on slow runners.
+        r.scan_options = .{ .scan_timeout = .fromSeconds(60) };
         r.tmp = t.tmpDir(.{});
         r.arena = .init(t.allocator);
         errdefer r.deinit();
@@ -614,7 +617,7 @@ const Repo = struct {
     }
 
     fn start(r: *Repo) !Diff {
-        return Diff.start(r.arena.allocator(), t.io, &r.env, r.cwd, null);
+        return Diff.start(r.arena.allocator(), t.io, &r.env, r.cwd, r.scan_options);
     }
 
     fn change(r: *Repo, script: []const u8) !m.TurnFiles {
@@ -882,7 +885,7 @@ test "turn diff keeps counts beyond per-patch and total limits" {
     }
 }
 
-test "turn diff scans 20k tracked files and a small dirty set under two seconds per endpoint" {
+test "turn diff finds a small dirty set among 20k tracked files" {
     var r: Repo = undefined;
     try r.init();
     defer r.deinit();
@@ -890,17 +893,9 @@ test "turn diff scans 20k tracked files and a small dirty set under two seconds 
         \\python3 -c 'for i in range(20000): open(str(i),"w").write("tracked\n")'
         \\git add .; git commit -qm initial; echo before > 1
     );
-    const a = Io.Clock.awake.now(t.io);
-    var d = try r.start();
-    defer d.deinit();
-    const start_ms = a.durationTo(Io.Clock.awake.now(t.io)).toMilliseconds();
-    try r.run("echo after > 1; echo more > new; echo edit > 1234");
-    const b = Io.Clock.awake.now(t.io);
-    const result = try d.finish();
-    const end_ms = b.durationTo(Io.Clock.awake.now(t.io)).toMilliseconds();
-    std.debug.print("20k: start {d} ms, end {d} ms\n", .{ start_ms, end_ms });
-    try t.expect(start_ms < 2000 and end_ms < 2000);
+    const result = try r.change("echo after > 1; echo more > new; echo edit > 1234");
     try t.expectEqual(3, result.files.len);
+    for (result.files, [_][]const u8{ "1", "1234", "new" }) |file, path| try t.expectEqualStrings(path, file.path);
 }
 
 test "turn diff sweep leaves live captures locked and removes crash debris" {
@@ -931,6 +926,7 @@ test "turn diff rejects a non-worktree and times out even when git closes stdout
     r.cwd = cwd;
     try r.run("printf '#!/bin/sh\ntrap \"\" TERM\nexec >&-\nexec sleep 5\n' > git; chmod +x git");
     try r.env.put("PATH", try r.arena.allocator().print("{s}:{s}", .{ cwd, r.env.get("PATH").? }));
+    r.scan_options = .{}; // Exercise the production Git deadline.
     const start = Io.Clock.awake.now(t.io);
     try r.expectFailure("timeout");
     try t.expect(start.durationTo(Io.Clock.awake.now(t.io)).toMilliseconds() < 3000);

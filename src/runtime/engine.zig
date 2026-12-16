@@ -990,7 +990,7 @@ const TurnCapture = struct {
 
     fn endpoints(r: *Runtime, a: A) !m.TurnFiles {
         if (try worktreeRoot(r.io, r.launch_path) == null) return error.NotWorktree;
-        var d = try exec.TurnDiff.start(a, r.io, r.base, r.launch_path, &r.capture.stop);
+        var d = try exec.TurnDiff.start(a, r.io, r.base, r.launch_path, .{ .stop = &r.capture.stop });
         defer d.deinit();
         r.capture.ready.set(r.io);
         try r.capture.close.wait(r.io);

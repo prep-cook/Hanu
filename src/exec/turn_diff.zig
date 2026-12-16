@@ -27,10 +27,16 @@ const max_dirty = 1024;
 const max_data = 16 * max_file;
 const max_patch_total = 256 * 1024;
 
+pub const Options = struct {
+    stop: ?*const Io.Event = null,
+    /// Each endpoint gets a fresh deadline. Null uses the standard Git timeout.
+    scan_timeout: ?Io.Duration = null,
+};
+
 io: Io,
 a: A,
 base: *const Map,
-stop: ?*const Io.Event,
+options: Options,
 cwd: Str,
 root: Str,
 objects: Str,
@@ -44,8 +50,8 @@ samples: std.StringArrayHashMapUnmanaged(Sample) = .empty,
 autocrlf: bool = false,
 
 /// All bytes belong to the caller's arena. Call deinit even if finish is skipped.
-pub fn start(a: A, io: Io, base: *const Map, cwd: Str, stop: ?*const Io.Event) !Diff {
-    var s = try Scan.init(a, io, base, cwd, stop);
+pub fn start(a: A, io: Io, base: *const Map, cwd: Str, options: Options) !Diff {
+    var s = try Scan.init(a, io, base, cwd, options);
     var d = try s.prepare(base);
     errdefer d.deinit();
     d.tree = try s.snapshot(&d, "start");
@@ -55,7 +61,7 @@ pub fn start(a: A, io: Io, base: *const Map, cwd: Str, stop: ?*const Io.Event) !
 
 /// Compare against the current worktree, not the current index or the old HEAD.
 pub fn finish(d: *Diff) !Files {
-    var s = Scan.init(d.a, d.io, d.base, d.cwd, d.stop) catch |err| return if (err == error.NotWorktree) error.RepositoryChanged else err;
+    var s = Scan.init(d.a, d.io, d.base, d.cwd, d.options) catch |err| return if (err == error.NotWorktree) error.RepositoryChanged else err;
     if (!eq(u8, d.root, s.root) or !eq(u8, d.objects, s.objects) or !eq(u8, d.format, s.format)) return error.RepositoryChanged;
     const tree = try s.snapshot(d, "end");
     const files = try s.compare(d, tree);
@@ -148,7 +154,7 @@ const Scan = struct {
     env: Map,
     source: Map = undefined,
     deadline: Io.Clock.Timestamp,
-    stop: ?*const Io.Event,
+    options: Options,
     root: Str = "",
     objects: Str = "",
     index: Str = "",
@@ -160,7 +166,7 @@ const Scan = struct {
 
     fn check(s: *Scan) !void {
         try s.io.checkCancel();
-        if (s.stop) |stop| if (stop.isSet()) return error.Canceled;
+        if (s.options.stop) |stop| if (stop.isSet()) return error.Canceled;
         if (s.deadline.durationFromNow(s.io).raw.toNanoseconds() <= 0) return error.Timeout;
     }
 
@@ -174,7 +180,7 @@ const Scan = struct {
         @memcpy(argv[prefix.len..][0..args.len], args);
         var opts = options;
         opts.deadline = s.deadline;
-        opts.stop = s.stop;
+        opts.stop = s.options.stop;
         return bash.git(s.a, s.io, &s.env, argv[0 .. prefix.len + args.len], opts);
     }
 
@@ -193,8 +199,12 @@ const Scan = struct {
         return if (eq(u8, s.format, "sha1")) 40 else 64;
     }
 
-    fn init(a: A, io: Io, base: *const Map, cwd: Str, stop: ?*const Io.Event) !Scan {
-        var s: Scan = .{ .a = a, .io = io, .cwd = cwd, .deadline = bash.gitDeadline(io), .stop = stop, .env = try environment(a, base) };
+    fn init(a: A, io: Io, base: *const Map, cwd: Str, options: Options) !Scan {
+        const deadline: Io.Clock.Timestamp = if (options.scan_timeout) |timeout|
+            .fromNow(io, .{ .clock = .awake, .raw = timeout })
+        else
+            bash.gitDeadline(io);
+        var s: Scan = .{ .a = a, .io = io, .cwd = cwd, .deadline = deadline, .options = options, .env = try environment(a, base) };
         const paths = s.run(cwd, &.{ "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "objects", "--git-path", "index", "--git-path", "info/exclude", "--show-object-format" }, .{}) catch |err| switch (err) {
             error.GitProbeFailed => return error.NotWorktree,
             else => return err,
@@ -261,7 +271,7 @@ const Scan = struct {
         }
         _ = try s.run(path, &.{ "init", "-q", "--bare", "--template=", try s.a.print("--object-format={s}", .{s.format}), "repo" }, .{});
         try dir.writeFile(io, .{ .sub_path = "repo/objects/info/alternates", .data = try s.a.print("{s}\n", .{s.objects}) });
-        return .{ .a = s.a, .io = io, .cwd = s.cwd, .base = base, .stop = s.stop, .root = s.root, .objects = s.objects, .format = s.format, .path = path, .parent = parent, .dir = dir };
+        return .{ .a = s.a, .io = io, .cwd = s.cwd, .base = base, .options = s.options, .root = s.root, .objects = s.objects, .format = s.format, .path = path, .parent = parent, .dir = dir };
     }
 
     fn status(s: *Scan, d: *Diff) !Str {
