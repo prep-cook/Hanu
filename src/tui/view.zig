@@ -17,6 +17,8 @@ const cells = @import("cells.zig");
 const Popup = @import("slash.zig").Popup;
 const Todo = @import("todo.zig");
 const Block = cells.Block;
+/// A held log line, worded as std.log words it.
+pub const Notice = struct { level: std.log.Level, text: []const u8 };
 const Kind = cells.Kind;
 const Issue = cells.Issue;
 const A = std.mem.Allocator;
@@ -93,6 +95,8 @@ viewer_from: enum { end, page_up, home } = .end,
 commit: struct { block: usize = 0, row: usize = 0 } = .{},
 published_upto: usize = 0,
 head: ?m.NodeId = null,
+/// Log lines held before the TUI started, shown under the header.
+notices: []const Notice = &.{},
 live_top: u16 = 0, // first row of the last live frame
 /// The `/` popup above the composer.
 slash: Popup = .{},
@@ -487,6 +491,12 @@ pub fn note(s: *View, text: []const u8) !void {
     try put(s.a, &s.hint, text);
 }
 
+/// A log line as a transcript cell.
+pub fn logLine(s: *View, n: Notice) !void {
+    const i = try s.block(.effects, n.text, false);
+    s.blocks.items[i].level = n.level;
+}
+
 pub fn showFeedback(s: *View, text: []const u8) !void {
     s.clearFeedback();
     try s.feedback.appendSlice(s.a, text);
@@ -846,6 +856,8 @@ pub fn restore(s: *View, r: *rt) !void {
     s.clearHistory();
     if (first) {
         _ = try s.block(.header, "", false);
+        for (s.notices) |n| try s.logLine(n);
+        s.notices = &.{};
     } else {
         const line = try std.fmt.allocPrint(s.a, "branch {s} · #{d}", .{ r.session.meta.branch, @backingInt(r.session.meta.head) });
         defer s.a.free(line);
@@ -2562,13 +2574,18 @@ test "header cell: the chick and three lines, one line when narrow" {
     const w = try testWindow(a, 108, 8);
     try ui.transcript(a, w, 0);
     for ([_][]const u8{ "Hanu 1d1fc56", "fixture · high effort", "/repo (topic)" }, 0..) |want, y| {
-        try t.expectEqualStrings(want, try rowText(a, theme.strip(w, 11, 97), @intCast(y)));
+        try t.expectEqualStrings(want, try rowText(a, theme.strip(w, 13, 95), @intCast(y)));
     }
-    try t.expect(w.readCell(11, 0).?.style.bold);
-    try t.expectEqual(pal.muted, w.readCell(16, 0).?.style.fg);
+    try t.expect(w.readCell(13, 0).?.style.bold);
+    try t.expectEqual(pal.muted, w.readCell(18, 0).?.style.fg);
+    // The chick keeps a two-column margin from the left edge.
+    for (0..3) |y| for (0..2) |x| {
+        const g = w.readCell(@intCast(x), @intCast(y)).?.char.grapheme;
+        try t.expect(g.len == 0 or mem.eql(u8, g, " "));
+    };
     // Every chick pixel uses a palette role; nothing paints a background of its own.
     var painted: usize = 0;
-    for (0..3) |y| for (0..8) |x| {
+    for (0..3) |y| for (2..10) |x| {
         const cell = w.readCell(@intCast(x), @intCast(y)).?;
         if (mem.eql(u8, cell.char.grapheme, " ") or cell.char.grapheme.len == 0) continue;
         painted += 1;
@@ -2584,7 +2601,7 @@ test "header cell: the chick and three lines, one line when narrow" {
     try t.expectEqualStrings("", try rowText(a, narrow, 1));
     ui.role = .advisor;
     try ui.transcript(a, w, 0);
-    try t.expect(mem.startsWith(u8, try rowText(a, theme.strip(w, 11, 97), 0), "Hanu Advisor 1d1fc56"));
+    try t.expect(mem.startsWith(u8, try rowText(a, theme.strip(w, 13, 95), 0), "Hanu Advisor 1d1fc56"));
 }
 
 test "cells: ❯ user bar, ◆ answer without a caption, ◇ folded thought and a dim turn summary" {
@@ -2997,6 +3014,72 @@ test "one visible row excludes a call below it and narrow labels keep their fact
     ui.blocks.items[1].log_incomplete = true;
     try ui.logRow(a, w, 5, 0, .{});
     try t.expect(mem.find(u8, try rowText(a, w, 5), "!OK") != null);
+}
+
+test "a log line is painted by its level: warning, error, or muted" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const pal = ui.palette();
+    const Case = struct { level: std.log.Level, text: []const u8, fg: v.Color };
+    for ([_]Case{
+        .{ .level = .warn, .text = "warning: API unconfirmed; assuming Responses", .fg = pal.warning },
+        .{ .level = .err, .text = "error: background shutdown: Canceled", .fg = pal.@"error" },
+        .{ .level = .info, .text = "info: fixture", .fg = pal.muted },
+    }) |case| {
+        ui.clearHistory();
+        try ui.logLine(.{ .level = case.level, .text = case.text });
+        const w = try testWindow(a, 80, 4);
+        try ui.transcript(a, w, 0);
+        try t.expectEqualStrings("▲", w.readCell(0, 0).?.char.grapheme);
+        try t.expectEqual(case.fg, w.readCell(0, 0).?.style.fg);
+        try t.expectEqual(case.fg, w.readCell(2, 0).?.style.fg);
+        try t.expectEqualStrings(case.text, mem.trimEnd(u8, try rowText(a, theme.strip(w, 2, 78), 0), " "));
+    }
+}
+
+test "startup notices sit under the header, indented like other cells, once" {
+    const t = std.testing;
+    const Observer = struct {
+        fn tasks(_: *anyopaque, _: rt.TaskViews) void {}
+        fn receive(ptr: *anyopaque, e: rt.Report) !void {
+            const ui: *View = @ptrCast(@alignCast(ptr));
+            try ui.update(e);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    const warning = "warning: API unconfirmed; assuming Responses";
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low", .ready = true, .notices = &.{.{ .level = .warn, .text = warning }} };
+    defer ui.deinit();
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .interactive = true,
+        .identity = .{ .role = .agent },
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{ .ptr = &ui, .receive = Observer.receive, .tasks = Observer.tasks });
+    defer r.deinit();
+    try ui.restore(&r);
+    try t.expectEqual(.header, ui.blocks.items[0].kind);
+    try t.expectEqual(.effects, ui.blocks.items[1].kind);
+    try t.expectEqualStrings(warning, ui.blocks.items[1].doc.text.items);
+    const w = try testWindow(a, 120, 20);
+    try ui.transcript(a, w, 0);
+    // The header and its gap, then the notice: the warning glyph, text at column 2.
+    const y = cells.headerRows(120) + 1;
+    try t.expectEqualStrings("▲", w.readCell(0, y).?.char.grapheme);
+    try t.expectEqualStrings(warning, mem.trimEnd(u8, try rowText(a, theme.strip(w, 2, 118), y), " "));
+    // A later restore rebuilds under a divider; the notice stays in scrollback only.
+    try ui.restore(&r);
+    for (ui.blocks.items) |b| try t.expect(b.kind != .effects);
 }
 
 test "lost live background receipt replaces working OSC and survives transient feedback until ack" {

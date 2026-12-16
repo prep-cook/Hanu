@@ -20,6 +20,12 @@ const kit = @import("ui.zig");
 const cells = @import("cells.zig");
 /// The command line /resume continues with; src/app/cli.zig tests it against the parser.
 pub const relaunch = @import("relaunch.zig");
+pub const Notice = View.Notice;
+
+/// Hand the terminal back after a panic.
+pub fn recover() void {
+    v.recover();
+}
 const Io = std.Io;
 const A = std.mem.Allocator;
 const posix = std.posix;
@@ -51,6 +57,8 @@ finished: std.atomic.Value(bool) = .init(false),
 turn_ended: std.atomic.Value(bool) = .init(false), // the worker is only cleaning up before join
 quitting: bool = false,
 repaint: bool = true,
+/// A frame reached the terminal, so the notices in it were seen.
+drawn: bool = false,
 overlay: ?Overlay = null,
 esc_at: i64 = 0,
 next_stream_frame: i64 = 0,
@@ -1524,7 +1532,10 @@ fn loop(s: *App, initial: ?[]const u8) !void {
     var interval: i32 = -1;
     while (!s.quitting) {
         try s.endTurn();
-        if (s.repaint) interval = try s.draw(&frame);
+        if (s.repaint) {
+            interval = try s.draw(&frame);
+            s.drawn = true;
+        }
         try s.refreshPreview();
         // Keys read while the frame waited for the caret may have quit.
         if (s.quitting) break;
@@ -1564,7 +1575,17 @@ pub const Preferences = struct {
     home: []const u8,
     /// `hanu --resume` without an id: open /resume under the header.
     pick: bool = false,
+    /// The log lines held so far, which leave the store; holding goes on.
+    take_log: *const fn (A) error{OutOfMemory}![]const Notice = nothing,
+    /// Writes log lines held during the run to stderr before a /resume relaunch replaces this process.
+    flush_log: *const fn () void = noop,
 };
+
+fn nothing(_: A) error{OutOfMemory}![]const Notice {
+    return &.{};
+}
+
+fn noop() void {}
 
 /// What /resume continues with once this session has ended.
 const Next = struct {
@@ -1581,10 +1602,25 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     var next: Next = .{};
     defer next.free(gpa);
     try serve(gpa, io, dir, base, cwd, opts, resuming, initial, prefs, out, &next);
-    if (next.id) |id| return relaunch.exec(gpa, io, cwd, args, id, next.dir, next.project);
+    if (next.id) |id| {
+        prefs.flush_log();
+        return relaunch.exec(gpa, io, cwd, args, id, next.dir, next.project);
+    }
 }
 
 fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, next: *Next) !void {
+    var started = false;
+    // Log lines taken for the screen that no frame showed still reach stderr.
+    var logs = std.heap.ArenaAllocator.init(gpa);
+    defer logs.deinit();
+    var taken: std.ArrayList(Notice) = .empty;
+    var shown = false;
+    defer if (!shown) {
+        var buffer: [64]u8 = undefined;
+        const stderr = std.debug.lockStderr(&buffer);
+        defer std.debug.unlockStderr();
+        for (taken.items) |n| stderr.file_writer.interface.print("{s}\n", .{n.text}) catch {};
+    };
     const active = try theme.load(gpa, io, prefs.config_dir, prefs.theme);
     const fds = Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch return error.NoWakeDescriptor;
     defer for (fds) |fd| Io.Threaded.closeFd(fd);
@@ -1595,9 +1631,9 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     defer std.process.setCurrentDir(io, launch_dir) catch {};
     var ttybuf: [16384]u8 = undefined;
     var tty = try v.tty.PosixTty.init(io, &ttybuf);
-    var started = false;
     defer {
         tty.deinit();
+        v.tty.global_tty = null; // a later panic has no terminal to recover
         if (started) {
             out.print("Hanu session {s} · hanu --resume {s} · hanu session log {s}\n", .{ opts.session_id, opts.session_id, opts.session_id }) catch {};
             out.flush() catch {};
@@ -1636,6 +1672,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         .region = .{ .a = gpa },
     };
     defer app.view.deinit();
+    defer shown = app.drawn;
     defer app.region.deinit();
     defer app.finishScreen();
     var engine = rt.init(gpa, io, dir, base, cwd, opts, resuming, app.observer()) catch |err| {
@@ -1649,6 +1686,9 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         app.shutdown();
         engine.shutdownBackground() catch |err| std.log.err("background shutdown: {t}", .{err});
     }
+    // Startup lines sit under the header.
+    app.view.notices = try prefs.take_log(logs.allocator());
+    try taken.appendSlice(logs.allocator(), app.view.notices);
     try app.view.restore(&engine);
     app.view.session_dir = engine.session.dir;
     try app.readTodo();
@@ -1671,6 +1711,10 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     if (size.rows == 0) size.rows = 24;
     try app.region.start(&vx, tty.writer(), size.rows, size.cols, if (caret) |c| c[0] else null);
     started = true;
+    // Lines logged since, as during the caret wait, follow the restored history.
+    const late = try prefs.take_log(logs.allocator());
+    try taken.appendSlice(logs.allocator(), late);
+    for (late) |n| try app.view.logLine(n);
     defer next.* = .{ .id = app.next, .dir = app.next_dir, .project = app.next_project };
     if (prefs.pick) try app.openSessions();
     try app.loop(initial);

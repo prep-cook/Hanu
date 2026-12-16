@@ -61,6 +61,8 @@ pub const Block = struct {
     staged: bool = false,
     incomplete: bool = false,
     edit_warning: bool = false,
+    /// An effects cell that shows a log line, painted by its level.
+    level: ?std.log.Level = null,
     // Queued calls past the first two fold into one `+N queued` row on the
     // first hidden one (`more`); the rest take no rows.
     hidden: bool = false,
@@ -404,7 +406,9 @@ pub fn headerRows(width: u16) u16 {
 }
 
 const chick_min = 40;
-const head_text_x = 11;
+/// The chick starts at the same indent as panel bodies, so it never touches the edge.
+const head_chick_x = 2;
+const head_text_x = head_chick_x + 8 + 3;
 
 /// Paint row `j` of the cell at `y`. The window is the cell's full width.
 pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
@@ -444,8 +448,13 @@ pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
             b.doc.paint(pal, out, y, row, .{ .fg = pal.text }, c.links);
         },
         .effects => {
-            if (k == 0) _ = pal.write(w, y, 0, kit.glyph.warn, .{ .fg = pal.@"error" });
-            b.doc.paint(pal, out, y, row, .{ .fg = pal.@"error" }, c.links);
+            const fg = if (b.level) |level| switch (level) {
+                .err => pal.@"error",
+                .warn => pal.warning,
+                .info, .debug => pal.muted,
+            } else pal.@"error";
+            if (k == 0) _ = pal.write(w, y, 0, kit.glyph.warn, .{ .fg = fg });
+            b.doc.paint(pal, out, y, row, .{ .fg = fg }, c.links);
         },
         .background => {
             if (k == 0) _ = pal.write(w, y, 0, kit.glyph.task, .{ .fg = pal.muted });
@@ -486,7 +495,7 @@ fn paintHeader(c: Ctx, w: v.Window, y: u16, j: usize) !void {
         return;
     }
     if (j >= theme.chick_rows) return;
-    theme.chick(pal, w, y, j);
+    theme.chick(pal, theme.strip(w, head_chick_x, 8), y, j);
     const text = theme.strip(w, head_text_x, w.width -| head_text_x);
     switch (j) {
         0 => {
