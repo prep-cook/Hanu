@@ -54,6 +54,22 @@ class SessionGit(unittest.TestCase):
         self.assertEqual(resumed['branch'], 'main')
         self.check_git(resumed, 'two', self.repo)
 
+    def test_resume_wrong_project(self):
+        self.launch(self.repo, 'one')
+        hint = (f'no session one in this project ({self.root}); sessions are stored per project, '
+                'so resume from the directory the session ran in')
+        for flags in [[], ['--json-events']]:
+            with self.subTest(flags=flags):
+                result = subprocess.run([exe, '--resume', 'one', *flags], env=self.env, cwd=self.root,
+                                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 1)
+                if flags:
+                    error = json.loads(result.stdout)['start_error']
+                    self.assertEqual(error['code'], 'SessionNotFound')
+                    self.assertEqual(error['message'], hint)
+                else:
+                    self.assertEqual(result.stderr, f'hanu: {hint}\n')
+
     def test_unborn(self):
         self.repo = self.root / 'fresh'
         self.git('init', '-q', '-b', 'topic/new', self.repo)

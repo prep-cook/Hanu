@@ -47,7 +47,7 @@ def skip():
     usage = invoke({}, '--json-events', '--resume', 'a/b', code=2, error='invalid session id')
     assert json.loads(usage.stdout)['start_error']['code'] == 'InvalidSession'
     missing = invoke({'XDG_DATA_HOME': '/tmp/data'}, '--resume', 'missing', '--json-events', code=1)
-    assert json.loads(missing.stdout)['start_error']['code'] == 'FileNotFound'
+    assert json.loads(missing.stdout)['start_error']['code'] == 'SessionNotFound'
 
 
 def diagnostics():
