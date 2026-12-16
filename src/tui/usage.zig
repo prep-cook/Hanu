@@ -10,6 +10,7 @@ const rt = @import("hanu_runtime");
 const theme = @import("theme.zig");
 const kit = @import("ui.zig");
 const Sessions = @import("sessions.zig");
+const Doc = @import("render_text.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const mem = std.mem;
@@ -112,7 +113,19 @@ pub const Row = struct {
     priced: u64 = 0,
     estimated: bool = false,
 
-    fn add(r: *Row, u: m.MeterSnapshot) void {
+    pub fn get(rows: *std.ArrayList(Row), a: A, model: []const u8) !*Row {
+        for (rows.items) |*r| if (mem.eql(u8, r.model, model)) return r;
+        try rows.ensureUnusedCapacity(a, 1);
+        rows.appendAssumeCapacity(.{ .model = try a.dupe(u8, model) });
+        return &rows.items[rows.items.len - 1];
+    }
+
+    pub fn clear(rows: *std.ArrayList(Row), a: A) void {
+        for (rows.items) |r| a.free(r.model);
+        rows.clearRetainingCapacity();
+    }
+
+    pub fn add(r: *Row, u: m.MeterSnapshot) void {
         r.input +|= u.input;
         r.cached +|= u.cached;
         r.output +|= u.output;
@@ -153,12 +166,6 @@ pub const Totals = struct {
     cost: u64 = 0,
     estimated: bool = false,
     unpriced: bool = false,
-
-    fn row(t: *Totals, a: A, model: []const u8) !*Row {
-        for (t.rows.items) |*r| if (mem.eql(u8, r.model, model)) return r;
-        try t.rows.append(a, .{ .model = model });
-        return &t.rows.items[t.rows.items.len - 1];
-    }
 
     fn finish(t: *Totals) void {
         mem.sort(Row, t.rows.items, {}, larger);
@@ -241,18 +248,13 @@ pub const Stats = struct {
     }
 };
 
-/// One session's completed responses on every branch, summed as its
-/// journal is read and added to the totals only once all of it reads clean,
-/// under the model its root records. A journal with a bad line is skipped and
-/// counted.
+/// Keep one session's sums separate until every batch has verified.
 const One = struct {
     st: *Stats,
     io: ?Io = null,
-    model: std.ArrayList(u8) = .empty,
     rooted: bool = false,
     records: usize = 0,
-    rows: std.enums.EnumArray(Range, Row) = .initFill(.{ .model = "" }),
-    days: std.enums.EnumArray(Range, std.AutoHashMapUnmanaged(i64, void)) = .initFill(.empty),
+    ranges: std.enums.EnumArray(Range, Totals) = .initFill(.{}),
     heat: [days_shown]u64 = @splat(0),
 
     fn gpa(o: *const One) A {
@@ -260,8 +262,12 @@ const One = struct {
     }
 
     fn deinit(o: *One) void {
-        o.model.deinit(o.gpa());
-        for (std.enums.values(Range)) |r| o.days.getPtr(r).deinit(o.gpa());
+        for (std.enums.values(Range)) |r| {
+            const part = o.ranges.getPtr(r);
+            Row.clear(&part.rows, o.gpa());
+            part.rows.deinit(o.gpa());
+            part.days.deinit(o.gpa());
+        }
     }
 
     /// One batch's nodes, valid only during the call.
@@ -270,18 +276,15 @@ const One = struct {
         o.records += 1;
         const st = o.st;
         for (nodes) |n| switch (n.kind) {
-            .session_init => |init| if (n.id == .root) {
-                o.model.clearRetainingCapacity();
-                try o.model.appendSlice(o.gpa(), init.model);
-                o.rooted = true;
-            },
+            .session_init => o.rooted = o.rooted or n.id == .root,
             .model_turn => |turn| if (turn.status == .completed) {
                 const day = @divFloor(n.ts_ms, ms_per_day);
                 const i = day - st.first_day;
                 if (i >= 0 and i < days_shown) o.heat[@intCast(i)] +|= turn.usage.input +| turn.usage.output;
                 for (std.enums.values(Range)) |r| if (n.ts_ms >= r.since(st.now_ms)) {
-                    o.rows.getPtr(r).add(turn.usage);
-                    try o.days.getPtr(r).put(o.gpa(), day, {});
+                    const part = o.ranges.getPtr(r);
+                    (try Row.get(&part.rows, o.gpa(), turn.model)).add(turn.usage);
+                    try part.days.put(o.gpa(), day, {});
                 };
             },
             else => {},
@@ -298,13 +301,12 @@ const One = struct {
             return;
         }
         const a = st.arena.allocator();
-        const name = try a.dupe(u8, o.model.items);
         for (std.enums.values(Range)) |r| {
-            const part = o.rows.get(r);
-            if (part.requests == 0) continue;
+            const part = o.ranges.getPtr(r);
+            if (part.rows.items.len == 0) continue;
             const t = st.ranges.getPtr(r);
-            (try t.row(a, name)).merge(part);
-            var it = o.days.getPtr(r).keyIterator();
+            for (part.rows.items) |row| (try Row.get(&t.rows, a, row.model)).merge(row);
+            var it = part.days.keyIterator();
             while (it.next()) |day| try t.days.put(a, day.*, {});
             t.sessions += 1;
         }
@@ -443,7 +445,7 @@ const Table = struct {
 
     fn row(t: Table, l: *Lines, r: Row, total: u64) !void {
         const a = l.a;
-        try l.at(kit.item_x, r.model, .text, kit.item_x + t.model_w);
+        try l.at(kit.item_x, try Doc.single(a, r.model), .text, kit.item_x + t.model_w);
         var x = kit.item_x + t.model_w;
         for (t.cols) |c| {
             x += colWidth(c);
@@ -465,17 +467,14 @@ fn priceNote(l: *Lines, rows: []const Row) !void {
     var names: std.ArrayList(u8) = .empty;
     for (rows) |r| if (r.unpriced()) {
         if (names.items.len != 0) try names.appendSlice(l.a, ", ");
-        try names.appendSlice(l.a, r.model);
+        try names.appendSlice(l.a, try Doc.single(l.a, r.model));
     };
     if (names.items.len == 0) return;
     try l.say(try l.a.print("* no price for {s}; set it in the model catalog", .{names.items}), .muted);
 }
 
 /// The Session tab: `meter` is the view's budget usage, the footer's numbers.
-fn sessionLines(a: A, width: u16, meter: m.MeterSnapshot, recorded: []const u8, current: []const u8) ![]const Line {
-    // Until responses record their model, the session's usage is credited to
-    // the one it started with, as Stats does.
-    const model = recorded;
+fn sessionLines(a: A, width: u16, meter: m.MeterSnapshot, rows: []const Row) ![]const Line {
     var l: Lines = .{ .a = a };
     try l.say("this session", .muted);
     if (meter.turn == 0) {
@@ -483,16 +482,6 @@ fn sessionLines(a: A, width: u16, meter: m.MeterSnapshot, recorded: []const u8, 
         try l.say("no responses yet", .subtle);
         return l.list.items;
     }
-    const r: Row = .{
-        .model = model,
-        .input = meter.input,
-        .cached = meter.cached,
-        .output = meter.output,
-        .cost = meter.cost_microusd orelse 0,
-        .requests = meter.turn,
-        .priced = if (meter.cost_microusd != null) meter.turn else 0,
-        .estimated = meter.cost_estimated,
-    };
     try l.put("cost ", .subtle);
     try l.put(if (meter.cost_microusd) |c| try dollars(a, c, meter.cost_estimated) else "—", .text);
     try l.sep();
@@ -502,14 +491,13 @@ fn sessionLines(a: A, width: u16, meter: m.MeterSnapshot, recorded: []const u8, 
     try l.put(try a.print("{d} request{s}", .{ meter.turn, if (meter.turn == 1) "" else "s" }), .text);
     try l.end();
     try l.blank();
-    const rows = [_]Row{r};
-    const t: Table = .of(&rows, width, false);
+    const t: Table = .of(rows, width, false);
     try t.head(&l);
-    try t.row(&l, r, 0);
-    const moved = !mem.eql(u8, recorded, current);
-    if (r.unpriced() or moved) try l.blank();
-    if (r.unpriced()) try priceNote(&l, &rows);
-    if (moved) try l.say(try a.print("model changed on resume; usage is shown under {s}", .{recorded}), .muted);
+    for (rows) |r| try t.row(&l, r, 0);
+    if (meter.cost_microusd == null) {
+        try l.blank();
+        try priceNote(&l, rows);
+    }
     return l.list.items;
 }
 
@@ -621,9 +609,8 @@ fn paintLine(pal: *const theme.Palette, w: v.Window, y: u16, line: Line, st: ?*c
     }
 }
 
-/// Paint the panel under its `▔` edge. `meter` is the view's; `recorded` the
-/// model the session started with, `current` the one it runs now.
-pub fn render(u: *Usage, a: A, win: v.Window, pal: *const theme.Palette, meter: m.MeterSnapshot, recorded: []const u8, current: []const u8) !void {
+/// Paint the panel under its `▔` edge.
+pub fn render(u: *Usage, a: A, win: v.Window, pal: *const theme.Palette, meter: m.MeterSnapshot, session: []const Row) !void {
     pal.canvas(win);
     win.hideCursor();
     if (win.width == 0 or win.height == 0) return;
@@ -641,7 +628,7 @@ pub fn render(u: *Usage, a: A, win: v.Window, pal: *const theme.Palette, meter: 
     // Off the last column, as /resume.
     const body = theme.strip(win, 0, win.width -| 1);
     const lines = switch (u.tab) {
-        .session => try sessionLines(a, body.width, meter, recorded, current),
+        .session => try sessionLines(a, body.width, meter, session),
         .stats => try statsLines(a, body.width, u),
     };
     u.page = @max(1, rows);
@@ -694,6 +681,7 @@ fn salvage(a: A, model: []const u8, turns: []const m.EventNode) !rt.inventory.Sa
     const nodes = try a.alloc(m.EventNode, turns.len + 1);
     nodes[0] = .{ .id = .root, .parent_id = null, .kind = .{ .session_init = .{ .initial_shell = .{ .cwd = "/" }, .base_env_hash = m.BlobHash.of(""), .model = model, .prompt_hash = m.BlobHash.of("") } } };
     @memcpy(nodes[1..], turns);
+    for (nodes[1..]) |*node| node.kind.model_turn.model = model;
     const batches = try a.alloc(@typeInfo(@FieldType(rt.inventory.Salvage, "batches")).pointer.child, 1);
     batches[0] = .{ .line = 1, .nodes = nodes, .verified = true, .published = true };
     return .{ .meta = null, .meta_error = null, .batches = batches, .lineage = &.{}, .complete = true, .bad = &.{}, .journal_mtime_ms = null };
@@ -705,12 +693,18 @@ test "Session: the totals are the meter's, one row for the model; cache hit is c
     const a = ar.allocator();
     // The view's budget accumulates responses exactly as the footer reads them.
     var b: m.Budget = .{};
-    b = b.measured(.{ .input = 30_000, .cached = 20_000, .output = 2_000, .cost_microusd = 300_000 });
-    b = b.measured(.{ .input = 11_200, .cached = 10_500, .output = 1_100, .cost_microusd = 120_000 });
+    var row: Row = .{ .model = "gpt-6.2-sol" };
+    for ([_]m.MeterSnapshot{
+        .{ .input = 30_000, .cached = 20_000, .output = 2_000, .cost_microusd = 300_000 },
+        .{ .input = 11_200, .cached = 10_500, .output = 1_100, .cost_microusd = 120_000 },
+    }) |turn| {
+        b = b.measured(turn);
+        row.add(turn);
+    }
     var u: Usage = .{};
     defer u.deinit();
     const w = try testWindow(a, 120, 14);
-    try u.render(a, w, theme.palette(.main), b.usage, "gpt-6.2-sol", "gpt-6.2-sol");
+    try u.render(a, w, theme.palette(.main), b.usage, &.{row});
     const text = try screenText(a, w);
     try testing.expect(mem.startsWith(u8, try rowText(a, w, 1), "  Session · Stats"));
     try testing.expect(has(text, "this session"));
@@ -732,7 +726,7 @@ test "Session: an unpriced model shows — and the catalog footnote, never a gue
     b = b.measured(.{ .input = 2_000, .output = 400 });
     var u: Usage = .{};
     const w = try testWindow(a, 80, 14);
-    try u.render(a, w, theme.palette(.main), b.usage, "other-model", "other-model");
+    try u.render(a, w, theme.palette(.main), b.usage, &.{.{ .model = "other-model", .input = 2_000, .output = 400, .requests = 1 }});
     const text = try screenText(a, w);
     try testing.expect(has(text, "cost — · cache hit 0% · 1 request"));
     try testing.expect(has(text, "—*"));
@@ -740,7 +734,7 @@ test "Session: an unpriced model shows — and the catalog footnote, never a gue
     // No response yet: no table.
     var empty: Usage = .{};
     const e = try testWindow(a, 80, 8);
-    try empty.render(a, e, theme.palette(.main), .{}, "m", "m");
+    try empty.render(a, e, theme.palette(.main), .{}, &.{});
     try testing.expect(has(try screenText(a, e), "no responses yet"));
 }
 
@@ -828,7 +822,7 @@ fn statsWindow(a: A, cols: u16, u: *Usage) !v.Window {
     u.loaded(st);
     u.tab = .stats;
     const w = try testWindow(a, cols, 30);
-    try u.render(a, w, theme.palette(.main), .{}, "m", "m");
+    try u.render(a, w, theme.palette(.main), .{}, &.{});
     return w;
 }
 
@@ -853,7 +847,7 @@ test "Stats: the heatmap, the totals, a share per model; r cycles the range" {
         if (mem.startsWith(u8, row, "  other ")) try testing.expect(mem.endsWith(u8, row, "—*      —"));
     }
     _ = u.key(.{ .codepoint = 'r' }, false);
-    try u.render(a, w, theme.palette(.main), .{}, "m", "m");
+    try u.render(a, w, theme.palette(.main), .{}, &.{});
     const week = try screenText(a, w);
     try testing.expect(has(week, "this machine · 7d"));
     try testing.expect(has(week, "sessions 2 · active days 2"));
@@ -889,10 +883,10 @@ test "Stats says loading… until the worker delivers, and when the sessions can
     const a = ar.allocator();
     var u: Usage = .{ .tab = .stats };
     const w = try testWindow(a, 80, 10);
-    try u.render(a, w, theme.palette(.main), .{}, "m", "m");
+    try u.render(a, w, theme.palette(.main), .{}, &.{});
     try testing.expect(has(try screenText(a, w), "loading…"));
     u.loaded(null);
-    try u.render(a, w, theme.palette(.main), .{}, "m", "m");
+    try u.render(a, w, theme.palette(.main), .{}, &.{});
     try testing.expect(has(try screenText(a, w), "Cannot read the sessions"));
 }
 
@@ -947,6 +941,7 @@ fn journal(a: A, dir: Io.Dir, n: usize, text_len: usize, tail: []const u8) !void
     const text = try a.alloc(u8, text_len);
     @memset(text, 'x');
     for (1..n + 1) |i| try record(a, &out, &.{.{ .id = @fromBackingInt(@intCast(i)), .parent_id = @fromBackingInt(@intCast(i - 1)), .ts_ms = now - 1000, .kind = .{ .model_turn = .{
+        .model = "sol",
         .assistant_text = text,
         .usage = .{ .input = 10, .output = 1, .cost_microusd = 1 },
     } } }});
@@ -971,6 +966,23 @@ test "Stats reads a long journal record by record and keeps only the sums" {
     try testing.expectEqual(400, st.ranges.get(.all).rows.items[0].requests);
     // The journal is over 3 MiB; the read never holds more than a record or two.
     try testing.expect(peak.peak < 512 * 1024);
+}
+
+test "Stats counts a journal with a pre-model response as unreadable" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const old =
+        \\{"hash":"f1abd027deb1cd9ac98c313f1bc1f4656f1f1df3cd75ee41c1eea801ae8a4156","nodes":[{"id":1,"parent_id":"root","kind":{"model_turn":{"assistant_text":"done","reasoning_summary":"","tool_calls":[],"opaque_blobs":[],"usage":{"context":0,"capacity":0,"input":0,"cached":0,"output":0,"cost_microusd":null,"cost_estimated":false,"turn":0,"elapsed_s":0},"status":"completed"}},"ts_ms":1}]}
+        \\
+    ;
+    try journal(ar.allocator(), tmp.dir, 0, 0, old);
+    const st = try Stats.create(testing.allocator, now);
+    defer st.destroy();
+    try st.visit(testing.io, "p", "old", tmp.dir);
+    try testing.expectEqual(1, st.unreadable);
+    try testing.expectEqual(0, st.ranges.get(.all).sessions);
 }
 
 test "Stats skips a final line a live Hanu is still writing; the session stays readable" {
@@ -1001,30 +1013,15 @@ test "money prints as the limits do, exact; an all-unpriced total is —" {
     u.loaded(st);
     u.tab = .stats;
     const w = try testWindow(a, 100, 24);
-    try u.render(a, w, theme.palette(.main), .{}, "m", "m");
+    try u.render(a, w, theme.palette(.main), .{}, &.{});
     const text = try screenText(a, w);
     try testing.expect(has(text, "total —"));
     try testing.expect(!has(text, "$0.00"));
     var b: m.Budget = .{};
     b = b.measured(.{ .input = 100, .output = 10, .cost_microusd = 425_000 });
     u.tab = .session;
-    try u.render(a, w, theme.palette(.main), b.usage, "m", "m");
+    var row: Row = .{ .model = "m" };
+    row.add(b.usage);
+    try u.render(a, w, theme.palette(.main), b.usage, &.{row});
     try testing.expect(has(try screenText(a, w), "cost $0.425 "));
-}
-
-test "Session credits the model the session started with; a resume on another model says so" {
-    var ar = std.heap.ArenaAllocator.init(testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    var b: m.Budget = .{};
-    b = b.measured(.{ .input = 100, .output = 10, .cost_microusd = 1 });
-    var u: Usage = .{};
-    const w = try testWindow(a, 100, 14);
-    try u.render(a, w, theme.palette(.main), b.usage, "gpt-start", "gpt-now");
-    const moved = try screenText(a, w);
-    try testing.expect(has(moved, "  gpt-start "));
-    try testing.expect(!has(moved, "  gpt-now "));
-    try testing.expect(has(moved, "model changed on resume; usage is shown under gpt-start"));
-    try u.render(a, w, theme.palette(.main), b.usage, "gpt-start", "gpt-start");
-    try testing.expect(!has(try screenText(a, w), "model changed"));
 }

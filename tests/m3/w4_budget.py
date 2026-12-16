@@ -362,6 +362,40 @@ def full_suite():
         assert len(lab.wires) == 3
 
 
+def resumed_costs():
+    def reply(body, i, conn):
+        return [complete(str(i), answer('ok'))], False
+
+    with Lab('resumed-costs', reply, mode='sse') as lab:
+        models = {name: {'price': {'input': rate, 'output': rate}}
+                  for name, rate in [('first-model', 1), ('next-model', 2)]}
+        (project / '.hanu/models.json').write_text(json.dumps({'version': 1, 'models': models}))
+        start, *_ = lab.cli('--model', 'first-model', '-p', 'first', '--json-events')
+        sid = start['start']['session_id']
+        with Terminal('resumed-costs', ['--resume', sid, '--model', 'next-model']) as t:
+            t.submit('second')
+            t.submit('/usage', None)
+            _, session = t.repaint(40, 112, lambda lines: any('2 requests' in line for line in lines))
+            os.write(t.fd, b'\t')
+            _, stats = t.repaint(40, 114, lambda lines: any('active days' in line for line in lines))
+            os.write(t.fd, b'q')
+        turns = [n['kind']['model_turn'] for n in lab.cli('session', 'log', sid) if 'model_turn' in n['kind']]
+        recorded = [(turn.get('model'), turn['usage']['cost_microusd']) for turn in turns]
+        export = json.loads(subprocess.check_output([exe, 'session', 'export', sid, '-f', 'json'],
+                                                    cwd=project, timeout=10))
+        exported = {k: v['cost_microusd'] for k, v in export.get('usage_by_model', {}).items()}
+        expected = [('first-model', 13), ('next-model', 26)]
+        panels = [[line.split() for line in lines if line.strip().startswith(tuple(models))]
+                  for lines in (session, stats)]
+        print('recorded:', recorded, 'export:', exported, 'Session, Stats:', panels, flush=True)
+        assert [body['model'] for _, body in lab.wires] == list(models)
+        assert recorded == expected and exported == dict(expected)
+        assert any('sessions 1 ' in line for line in stats), stats
+        for rows in panels:
+            assert sorted(row[:5] for row in rows) == [[name, '10', '4', '3', f'${cost / 1e6:.6f}']
+                                                       for name, cost in expected], rows
+
+
 def costs():
     catalog = project / '.hanu/models.json'
     price = {'input': 1.25, 'cached_input': 0.125, 'output': 10}
@@ -418,6 +452,7 @@ def main():
         raise SystemExit('usage: w4_budget.py [soft-headless|cost]')
     setup()
     if sys.argv[1:] == ['cost']:
+        resumed_costs()
         costs()
         return
     pty = len(sys.argv) == 1

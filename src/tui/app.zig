@@ -208,6 +208,13 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
         },
         else => {
             const serial = if (s.overlay) |*o| o.focusedCall() else null;
+            if (e == .published) {
+                var walk = s.engine.session.tree().ancestors(e.published);
+                while (try walk.next()) |node| {
+                    if (node.id == s.view.head) break;
+                    try s.view.includeUsage(node);
+                }
+            }
             try s.view.update(e);
             if (e == .tool_summary) try s.readTodo();
             if (s.overlay) |*o| switch (e) {
@@ -4296,7 +4303,7 @@ test "/cost opens /usage as a bottom panel; Stats reads every project's sessions
         defer r.deinit();
         _ = try r.session.commit(try r.session.begin(a, .human), &.{
             .{ .user_message = .{ .text = "go" } },
-            .{ .model_turn = .{ .assistant_text = "done", .usage = .{ .input = 1000, .cached = 400, .output = 100, .cost_microusd = f.cost } } },
+            .{ .model_turn = .{ .model = f.model, .assistant_text = "done", .usage = .{ .input = 1000, .cached = 400, .output = 100, .cost_microusd = f.cost } } },
         }, now - 1000);
     }
     const broken = try tmp.dir.createDirPathOpen(t.io, "sessions/beta/broken", .{});
