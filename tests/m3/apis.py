@@ -4,8 +4,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Reject, Terminal, answer, complete, exe, locate, project, setup, tool
 
 
-DEEP, GLM = 'deepseek-flash', 'glm-5.4'
-PROFILES = {DEEP: 'deepseek', 'deepseek-v4-pro': 'deepseek', GLM: 'glm', 'glm-5.3': 'glm'}
+DEEP, GLM, KIMI, PRO = 'deepseek-flash', 'glm-5.4', 'kimi-k3', 'kimi-k3.1-pro'
+PROFILES = {DEEP: 'deepseek', 'deepseek-v4-pro': 'deepseek', GLM: 'glm', 'glm-5.3': 'glm',
+            KIMI: 'kimi', PRO: 'kimi'}
 PRIVATE = 'private-thinking-'
 ARGS = ['-p', 'go', '--json-events']
 
@@ -22,8 +23,17 @@ def chunk(delta, finish=None, profile=None):
     return packet
 
 
+def finish(delta, reason, profile):
+    packet = chunk(delta, reason, profile)
+    if profile != 'kimi':
+        return [packet]
+    usage = packet.pop('usage')
+    usage['prompt_tokens_details']['cache_write_tokens'] = 2
+    return [packet, dict(id='id', choices=[], usage=usage)]
+
+
 def final(profile, text='ok'):
-    return [chunk(dict(content=text, reasoning_content=PRIVATE + text), 'stop', profile), '[DONE]'], False
+    return finish(dict(content=text, reasoning_content=PRIVATE + text), 'stop', profile) + ['[DONE]'], False
 
 
 def calls(profile, arguments):
@@ -32,20 +42,26 @@ def calls(profile, arguments):
               for i, a in enumerate(arguments)]
     ends = [dict(index=i, function=dict(arguments=a[5:])) for i, a in enumerate(arguments)]
     return [chunk(dict(reasoning_content=PRIVATE + 'calls', content=None, tool_calls=starts)),
-            chunk(dict(tool_calls=ends[::-1]), 'tool_calls', profile)]
+            *finish(dict(tool_calls=ends[::-1]), 'tool_calls', profile)]
 
 
-def check(body, model, effort='high'):
+def check(body, model, effort='high', *, expect_system=True):
     assert body['model'] == model and body['reasoning_effort'] == effort
     fields = {'model', 'messages', 'tools', 'stream', 'thinking', 'reasoning_effort'}
-    if PROFILES[model] == 'deepseek':
+    if PROFILES[model] == 'kimi':
+        assert set(body) == (fields - {'thinking'}) | {'max_tokens', 'stream_options'}
+        assert body['max_tokens'] == 16384 and body['stream_options'] == {'include_usage': True}
+    elif PROFILES[model] == 'deepseek':
         assert set(body) == fields | {'stream_options'} and body['stream_options'] == {'include_usage': True}
         assert body['thinking'] == {'type': 'enabled'}
     else:
         assert set(body) == fields | {'tool_stream'} and body['tool_stream'] is True
         assert body['thinking'] == {'type': 'enabled', 'clear_thinking': False}
     messages = body['messages']
-    assert 'hanu task watch' not in messages[0]['content']
+    if expect_system:
+        system = messages[0]
+        assert system['role'] == 'system' and system['content']
+        assert 'hanu task watch' not in system['content']
     return messages
 
 
@@ -70,23 +86,30 @@ def check_private(lab, sd):
 
 
 def probe():
+    models = ['deepseek-v4-pro', PRO, 'glm-5.3']
+
     def reply(body, i, conn):
-        model = ['deepseek-v4-pro', 'glm-5.3'][i - 1]
-        assert check(body, model, 'max')[-1] == dict(role='user', content='Reply OK.')
-        return final(PROFILES[model]) if i == 1 else Reject(429, {'error': {'message': PRIVATE}})
+        model = models[i - 1]
+        assert check(body, model, 'max', expect_system=False) == [dict(role='user', content='Reply OK.')]
+        return final(PROFILES[model]) if model != 'glm-5.3' else Reject(429, {'error': {'message': PRIVATE}})
 
     with Lab('probe', reply, mode='auto') as lab:
         listing = run('model', 'list', '--offline')
         assert 'PROFILE' in listing and 'chat_completions' in listing
         model, = lab.cli('model', 'show', GLM, '--offline', '-f', 'json')[0]['models']
         assert model['profile'] == 'glm' and model['field_sources']['profile'] == 'project'
-        for i, model in enumerate(['deepseek-v4-pro', 'glm-5.3']):
+        assert KIMI in listing and 'kimi' in listing
+        shown, = lab.cli('model', 'show', KIMI, '--offline', '-f', 'json')[0]['models']
+        assert shown['profile'] == 'kimi' and shown['price'] == dict(input=4, cached_input=1, cache_write=5, output=8)
+        for model in models:
             args = ['probe', '--model', model, '--effort', 'max']
-            out = run(*args, code=i)
+            out = run(*args, code=int(model == 'glm-5.3'))
             assert 'api=chat_completions' in out and PRIVATE not in out
-            assert ('sse PASS' in out and 'input=10 cached=3 output=7' in out) if not i else 'HTTP 429' in out
+            assert ('sse PASS' in out and 'input=10 cached=3 output=7' in out) if model != 'glm-5.3' else 'HTTP 429' in out
+            if model == PRO:
+                assert 'writes=2' in out
             assert run(*args, '--transport', 'ws', code=1).strip() == 'error: InvalidConfig'
-        assert lab.gets == 0 and lab.posts == 2
+        assert lab.gets == 0 and lab.posts == len(models)
     with Lab('fallback-probe', lambda *_: ([complete('ok', answer('ok'))], False), mode='auto') as lab:
         out = run('probe', '--model', 'deepseek-not-configured')
         assert 'API unconfirmed' in out and out.count('api=responses') == 2
@@ -136,10 +159,13 @@ def resume(model):
         sd = locate(rows[0]['start']['session_id'])
         meta, ctx, hist = lab.snapshot(sd, 'first')
         assert [e['call_id'] for e in events(hist, 'tool_exec')] == ['call0', 'call1']
-        assert marker.read_text() == '01' and meta['usage']['cost_microusd'] == 174
+        cost = 89 if profile == 'kimi' else 87
+        assert marker.read_text() == '01' and meta['usage']['cost_microusd'] == 2 * cost
+        assert rows[-1]['result']['cost_microusd'] == 2 * cost
+        assert 'writes' not in meta['usage'] and 'cache_write' not in (sd / 'session.jsonl').read_text()
         for turn in events(hist, 'model_turn'):
             usage = turn['usage']
-            assert [usage[k] for k in ('input', 'cached', 'output', 'cost_microusd')] == [10, 3, 7, 87]
+            assert [usage[k] for k in ('input', 'cached', 'output', 'cost_microusd')] == [10, 3, 7, cost]
             assert 'writes' not in usage and turn['reasoning_summary'] == ''
         blobs = list((sd / 'blobs').iterdir())
         assert len(blobs) == 2
@@ -158,6 +184,48 @@ def resume(model):
         assert lab.gets == 0 and lab.posts == 6 and marker.read_text() == '01'
         check_private(lab, sd)
     print('PASS', model, 'interleaved calls, bounded descriptions, cache charges, private resume and model/API switches', flush=True)
+
+
+def kimi_limits():
+    def reply(body, i, conn):
+        check(body, PRO)
+        packets, drop = final('kimi')
+        packets[1]['usage']['prompt_tokens_details']['cache_write_tokens'] = 0
+        return packets, drop
+
+    with Lab('kimi-unpriced', reply, mode='auto') as lab:
+        args = ['--model', PRO, *ARGS, '--max-cost', '1']
+        rows = lab.cli(*args)
+        assert not rows[0]['start']['limits']['cost_enforced'] and rows[-1]['result']['cost_total'] is None
+        assert 'cost limit cannot be enforced' in pathlib.Path(lab.log.name).read_text()
+        error, = lab.cli(*args, '--hard-limits', code=2)
+        assert error['start_error']['code'] == 'CostUnenforceable' and lab.posts == 1 and not lab.gets
+        assert 'price.cache_write' in error['start_error']['message']
+
+    for writes, cost in [(0, 87), (2, 89), (None, 87)]:
+        def capped(body, i, conn):
+            check(body, KIMI)
+            if i > 1:
+                return final('kimi')
+            batch = calls('kimi', [json.dumps(dict(command='true'))])
+            details = batch[-1]['usage']['prompt_tokens_details']
+            if writes is None:
+                del details['cache_write_tokens']
+            else:
+                details['cache_write_tokens'] = writes
+            return batch + ['[DONE]'], False
+
+        with Lab(f'kimi-cap-{writes}', capped, mode='auto') as lab:
+            rows = lab.cli('--model', KIMI, *ARGS, '--max-cost', '0.000088', '--hard-limits', code=0 if cost < 88 else 3)
+            assert rows[0]['start']['limits']['cost_enforced']
+            result = rows[-1]['result']
+            hist = lab.cli('session', 'log', rows[0]['start']['session_id'])
+            assert events(hist, 'model_turn')[0]['usage']['cost_microusd'] == cost
+            if cost < 88:
+                assert lab.posts == 2 and result['cost_microusd'] == cost + 89
+            else:
+                assert lab.posts == 1 and result['stop_reason'] == 'cost_limit' and result['cost_microusd'] == cost
+    print('PASS Kimi missing price, soft warning, hard cap and exact charges for omitted, zero and nonzero writes', flush=True)
 
 
 def redirects():
@@ -203,30 +271,44 @@ def responses_fallback():
     print('PASS Responses replays full history on SSE fallback and WS resume', flush=True)
 
 
-def failures():
-    for case in ('429', '401', '402', 'remote', 'filter', 'early', 'late', 'rollback'):
-        marker = project / case
-        batch = calls('glm', [json.dumps(dict(command=f'printf x >> {case}'))])
+def failures(model):
+    profile = PROFILES[model]
+    cost = 89 if model == KIMI else 87
+    cases = ['429', '401', 'remote', 'filter', 'early', 'late', 'rollback']
+    cases += ['400', 'quota', 'invalid'] if model == KIMI else ['402']
+    for case in cases:
+        name = profile + '-' + case
+        marker = project / name
+        batch = calls(profile, [json.dumps(dict(command=f'printf x >> {name}'))])
 
         def reply(body, i, conn):
-            check(body, GLM)
+            check(body, model)
             if i == 1:
+                if case == '400':
+                    return Reject(400, {'error': {'type': 'content_filter', 'message': PRIVATE}})
+                if case == 'quota':
+                    return Reject(429, {'error': {'type': 'quota', 'message': PRIVATE}})
+                if case == 'invalid':
+                    batch[-1]['usage']['prompt_tokens_details']['cache_write_tokens'] = 8
+                    return batch + ['[DONE]'], False
                 if case in ('429', '401', '402'):
                     # A retryable body code must not override a permanent HTTP status.
-                    return Reject(int(case), {'error': {'code': '1302', 'message': PRIVATE}}, 1)
+                    code = dict(type='rate_limit_reached_error') if model == KIMI else dict(code='1302')
+                    return Reject(int(case), {'error': dict(message=PRIVATE, **code)}, 1)
                 if case == 'remote':
-                    return [{'error': {'code': '1305', 'message': PRIVATE}}], False
+                    code = dict(type='engine_overloaded_error') if model == KIMI else dict(code='1305')
+                    return [{'error': dict(message=PRIVATE, **code)}], False
                 if case == 'filter':
-                    return batch + [chunk({}, 'sensitive'), '[DONE]'], False
+                    return batch + [chunk({}, 'content_filter' if model == KIMI else 'sensitive'), '[DONE]'], False
                 return ([] if case == 'early' else batch), True
             if i == 2 and case == 'rollback':
                 assert not marker.exists()
                 return batch + ['[DONE]'], False
-            return final('glm')
+            return final(profile)
 
-        failed = case in ('401', '402', 'filter', 'late')
-        with Lab('chat-' + case, reply, mode='auto', retry={'retry_on_midstream_drop': case == 'rollback'}) as lab:
-            rows = lab.cli('--model', GLM, *ARGS, code=int(failed))
+        failed = case in ('400', '401', '402', 'filter', 'late', 'invalid')
+        with Lab('chat-' + name, reply, mode='auto', retry={'retry_on_midstream_drop': case == 'rollback'}) as lab:
+            rows = lab.cli('--model', model, *ARGS, code=int(failed))
             sd = locate(rows[0]['start']['session_id'])
             meta, ctx, hist = lab.snapshot(sd, case)
             turns = events(hist, 'model_turn')
@@ -238,21 +320,21 @@ def failures():
                 assert retries[0]['wait_ms'] == 1000 and '429' in retries[0]['reason']
             if failed:
                 assert not ctx and lab.posts == 1 and not list((sd / 'blobs').iterdir())
-                if case in ('401', '402'):
+                if case in ('400', '401', '402'):
                     assert not turns and not events(hist, 'user_message')
                 else:
                     assert len(turns) == 1 and turns[0]['status'] == 'incomplete'
-                    assert rows[-1]['result']['cost_microusd'] == 87
+                    assert rows[-1]['result']['cost_microusd'] == (None if case == 'invalid' else cost)
                     assert any('tool_ready' in row for row in rows)
             elif case == 'rollback':
                 assert marker.read_text() == 'x' and len(events(hist, 'tool_exec')) == 1
-                assert lab.posts == 3 and rows[-1]['result']['cost_microusd'] == 261
-                assert meta['usage']['cost_microusd'] == 174 and len(turns) == 2
+                assert lab.posts == 3 and rows[-1]['result']['cost_microusd'] == 3 * cost
+                assert meta['usage']['cost_microusd'] == 2 * cost and len(turns) == 2
             else:
                 assert lab.posts == 2 and len(turns) == 1 and turns[0]['status'] == 'completed'
             if case != 'rollback':
                 assert not marker.exists() and not events(hist, 'tool_exec')
-    print('PASS Chat Retry-After, authentication, remote overload, late refusal, drops and rollback', flush=True)
+    print('PASS', model, 'Retry-After, authentication, remote overload, late refusal, drops and rollback', flush=True)
 
 
 def advisor():
@@ -309,11 +391,14 @@ if __name__ == '__main__':
     setup()
     catalog = {k: dict(api='chat_completions', profile=v, default_effort='high',
                        price=dict(input=4, cached_input=1, output=8)) for k, v in PROFILES.items()}
+    catalog[KIMI]['price']['cache_write'] = 5
     (project / '.hanu/models.json').write_text(json.dumps(dict(version=1, models=catalog)))
+    kimi_limits()
     responses_fallback()
     redirects()
     probe()
-    for name in (DEEP, GLM):
+    for name in (DEEP, GLM, KIMI):
         resume(name)
-    failures()
+    failures(GLM)
+    failures(KIMI)
     advisor()

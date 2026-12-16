@@ -81,7 +81,9 @@ TUI 中 `/resume` 按最近活动列出本目录的会话，每个会话两行�
 
 `--json-events` 从 stdin 每行读取一个 JSON 对象：`{"user":"文本"}`、`{"cancel":true}` 或 `{"control":"/retry off"}`。可用 `-p PROMPT` 启动首轮。事件流以一条 schema 2 的 `start` 记录开头（启动失败时为 `start_error`），每轮输出一条带 `stop_reason` 的 `result`；控制命令不产生 `result`。读到 EOF 后，Hanu 完成当前轮并处理完队列再退出。来自管道或文件的 JSON 输入读取到 EOF；终端 stdin 被忽略，因此 `-p PROMPT --json-events` 在首轮结束后退出。
 
-使用 `-p` 或 `--json-events` 时，可设置进程级上限，例如 `--max-turns 10 --max-cost 0.50 --timeout 30m`。轮数只计已完成的模型响应，失败请求报告的用量也计费，耗时包含空闲时间。默认在下一批工具回执中提醒模型，由模型决定是否继续；加上 `--hard-limits` 后，达到轮数或费用上限会阻止下一次请求（退出码 `3`），超时则取消（退出码 `124`）。费用硬限制要求模型目录中有单价；已发出的请求仍可能超支，严格限额请在网关设置预算。`stop_reason` 取值为 `done`、`cancelled`、`error`、`stream_dropped_after_tool`、`turn_limit`、`cost_limit` 或 `timeout`。上限原因也可能表示模型收到软限制提醒后完成了本轮。
+使用 `-p` 或 `--json-events` 时，可设置进程级上限，例如 `--max-turns 10 --max-cost 0.50 --timeout 30m`。轮数只计已完成的模型响应，失败请求报告的用量也计费，耗时包含空闲时间。默认在下一批工具回执中提醒模型，由模型决定是否继续；加上 `--hard-limits` 后，达到轮数或费用上限会阻止下一次请求（退出码 `3`），超时则取消（退出码 `124`）。已发出的请求仍可能超支，严格限额请在网关设置预算。`stop_reason` 取值为 `done`、`cancelled`、`error`、`stream_dropped_after_tool`、`turn_limit`、`cost_limit` 或 `timeout`。上限原因也可能表示模型收到软限制提醒后完成了本轮。
+
+设置 `--max-cost` 时，请在模型目录中配置 `price.input` 和 `price.output`。Kimi 还需要 `price.cache_write`。缺少必需的单价时，软限制会发出警告，费用显示为未知；加上 `--hard-limits` 后，Hanu 会在发送请求前报 `CostUnenforceable` 并退出（退出码 `2`）。运行中费用变为未知时，硬限制会阻止下一次请求或重试。
 
 流式响应中途断连时，Hanu 默认重试，不会重复执行此前的工具调用。将 `retry.retry_on_midstream_drop` 设为 `false` 可关闭中途断连重试。如果本轮此前已执行过工具，后续响应因中途断连最终未能完成，`result` 和交接记录中的 `stop_reason` 均为 `stream_dropped_after_tool`。
 
@@ -117,9 +119,9 @@ hanu mcp call notes echo '{"text":"hello"}' -f json -c tool -c content
 
 `call` 在管道中也默认输出文本。用 `-f json` 获取带类型的内容，用 `-c` 选择字段。工具名为 `-echo` 时，运行 `hanu mcp show notes -- -echo`。部分服务不可用或工具报错时仍输出结果，退出码为 `1`。若回复丢失，请先确认操作是否生效，再决定是否重试。
 
-### 模型目录：DeepSeek 和 GLM
+### 模型目录：DeepSeek、GLM 和 Kimi
 
-在 `models.json` 中指定 `api` 和 `profile`。Hanu 不会根据模型 ID 或网关的 `/models` 列表推断这两个字段。若省略 `api` 或设为 `"unknown"`，Hanu 会警告并使用 Responses。Chat Completions 要求 `profile` 为 `deepseek` 或 `glm`，其他 API 不接受 `profile`。
+在 `models.json` 中指定 `api` 和 `profile`。Hanu 不会根据模型 ID 或网关的 `/models` 列表推断这两个字段。若省略 `api` 或设为 `"unknown"`，Hanu 会警告并使用 Responses。Chat Completions 要求 `profile` 为 `deepseek`、`glm` 或 `kimi`，其他 API 不接受 `profile`。
 
 ```json
 {
@@ -128,7 +130,9 @@ hanu mcp call notes echo '{"text":"hello"}' -f json -c tool -c content
     "deepseek-flash": {"api": "chat_completions", "profile": "deepseek", "default_effort": "high"},
     "deepseek-v4-pro": {"api": "chat_completions", "profile": "deepseek", "default_effort": "high"},
     "glm-5.3": {"api": "chat_completions", "profile": "glm", "default_effort": "high"},
-    "glm-5.4": {"api": "chat_completions", "profile": "glm", "default_effort": "high"}
+    "glm-5.4": {"api": "chat_completions", "profile": "glm", "default_effort": "high"},
+    "kimi-k3": {"api": "chat_completions", "profile": "kimi", "default_effort": "high"},
+    "kimi-k3.1-pro": {"api": "chat_completions", "profile": "kimi", "default_effort": "high"}
   }
 }
 ```
@@ -139,15 +143,26 @@ hanu mcp call notes echo '{"text":"hello"}' -f json -c tool -c content
 hanu model list --offline -c id -c api -c profile
 hanu probe --model deepseek-flash --base-url https://api.deepseek.com --api-key-env DEEPSEEK_API_KEY
 hanu probe --model glm-5.4 --base-url https://api.z.ai/api/paas/v4 --api-key-env GLM_API_KEY
+hanu probe --model kimi-k3 --base-url https://api.moonshot.ai/v1 --api-key-env MOONSHOT_API_KEY
 ```
 
-使用 Chat 时，`transport` 设为 `"auto"` 或 `"sse"` 都使用 SSE。设为 `"ws"` 或启用 `store: true` 会报 `InvalidConfig`。两种配置都启用思考模式。用 `--effort low|high|max` 指定推理强度，默认为 `high`。用 `hanu model show ID` 查看 `profile` 及其来源。
+使用 Chat 时，`transport` 设为 `"auto"` 或 `"sse"` 都使用 SSE。设为 `"ws"` 或启用 `store: true` 会报 `InvalidConfig`。DeepSeek 和 GLM 显式启用思考模式。Kimi 始终启用思考，Hanu 不发送 `thinking`，每次请求的输出上限为 16,384 个 token。探测结果中的 `writes` 表示缓存写入量。用 `--effort low|high|max` 指定推理强度，默认为 `high`。用 `hanu model show ID` 查看 `profile` 及其来源。
 
 **Chat 的推理文本以明文保存在会话的 `blobs/` 目录中。** 切换 API、端点或模型时，Hanu 会略去其他来源的私有推理。笔记和编辑过的行即使没有推理文本也能重放。Chat 不支持 Advisor 后台任务，`/bg` 返回 `TaskUnavailable`。所选历史中若有后台结果，请使用 Responses 恢复会话，或回退到这些结果之前。
 
 ### 价格和用量
 
-在目录中为模型配置 `price`，例如 `{"version":1,"models":{"my-model":{"price":{"input":1.25,"cached_input":0.125,"output":10}}}}`。单价以每百万 token 的美元数计；省略 `cached_input` 时，缓存 token 按 `input` 单价计费。`hanu model show ID` 和 `hanu model list -c id -c price` 显示已配置的单价。计量行和 `/context` 用 `?` 表示费用未知，用 `$0` 表示已知费用为零；供应商未报告缓存用量时，费用带 `~` 前缀。
+在 `models.json` 的模型条目中添加 `price`。以下单价仅用于演示，单位为美元/百万 token，请按实际账单填写。单价须为非负十进制数，不能用科学计数法，小数部分最多九位（不计末尾的零）。项目中的 `price` 会整体覆盖用户为同一模型配置的 `price`。用 `hanu model show ID` 或 `hanu model list -c id -c price` 核对生效的单价。
+
+```json
+{"price": {"input": 4, "cached_input": 1, "cache_write": 5, "output": 8}}
+```
+
+输入量包含缓存读取量和写入量，`cached` 只计读取量。省略 `cached_input` 时，读取按 `input` 计费。按上例，10 个输入 token 中有 3 个读自缓存、2 个写入缓存，另有 7 个输出 token，费用为 `5×4 + 3×1 + 2×5 + 7×8 = 89` 微美元。每次请求尝试只对总和四舍五入一次。
+
+计量行和 `/context` 用 `?` 表示费用未知，用 `$0` 表示已知费用为零。若供应商未报告读取量，Hanu 按读取量为零估算，费用带 `~` 前缀。
+
+如果 Kimi 的响应中缺少 `prompt_tokens_details.cache_write_tokens`，Hanu 按写入量为零计费。Moonshot 只对收取缓存写入费用的模型报告写入量；若实际有写入而响应漏报，显示的费用会偏低。设置费用硬上限时，启动前仍须配置 `price.cache_write`。
 
 TUI 中 `/usage`（或 `/cost`）打开有三页的面板。Session 页显示计量行记录的本会话费用、缓存命中率和 token 用量。Agents 页读取与 `hanu usage --agents` 相同的用量文件，列出本会话的 worker 及合计；`r` 重新读取。Stats 页汇总本机全部会话：52 周活动热力图，以及会话数、活跃天数和按模型的 token、费用与占比；`r` 在全部时间、7 天和 30 天之间切换。没有单价的模型显示 `—`，并提示配置单价。
 

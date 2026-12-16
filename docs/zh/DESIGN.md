@@ -139,7 +139,7 @@ graph TB
 1. 派发 Bash 前，Responses 必须通过 `response.completed` 校验，Chat 必须先收到有效的 `tool_calls` 结束原因，再收到 `[DONE]`。在此之前，参数已确认的调用只作预览。调用按序执行，启动前持久化 intent。
 2. 通过原子替换写草稿。全部结果返回后，L0 校验草稿：行类型合法、调用 ID 唯一且不与本批冲突、输出逐项按序匹配、轮次闭合。assistant 行的 `opaque_ref`（单个）和 `opaque_refs`（多个）互斥；每个引用必须是祖先节点已授权的私有重放 blob 的**完整 SHA-256（64 个十六进制字符）**。
 3. 在改动内存节点或追加日志**之前**，检查含本轮消息、模型和工具结果的最终投影。合法编辑作为同一批的首个 `context_edit`；发布后断开旧前缀。草稿不合法或追加后超 `8 MiB`，尽力将已读草稿存入 `working/context.jsonl.rejected`，恢复原基线，尝试在其上提交本轮；能放得下时把诊断附于最后一个工具结果。若原基线也放不下，保留旧 head，只结清能逐项核对的已返回结果；真实崩溃留下的未决 intent 仍是 `EffectsUnknown`。
-4. Hanu 将提供方私有的重放数据存入 `blobs/<sha256>`。日志和投影都用 blob 内容的 SHA-256 引用它。哈希涵盖来源指纹，指纹由 API、规范化后的端点和请求指定的模型生成。Responses 保存密文。Chat 将推理文本**以明文存储在磁盘上**。Chat 的 blob 还保留 `null` 与空字符串的区别及原始参数字符串。重放时，若消息缺少正文，Chat 仅在消息含工具调用时发送 `null`，否则发送 `""`。恢复这些字段前，Chat 会核对 `profile`、投影中的文本和工具调用，以及上一条 assistant 消息的哈希。
+4. Hanu 将提供方私有的重放数据存入 `blobs/<sha256>`。日志和投影都用 blob 内容的 SHA-256 引用它。哈希涵盖来源指纹，指纹由 API、规范化后的端点和请求指定的模型生成。Responses 保存密文。Chat 将推理文本**以明文存储在磁盘上**。Chat 的 blob 还保留 `null` 与空字符串的区别及原始参数字符串。Kimi 重放完整的 assistant 消息，即使没有工具调用也保留 `null` 正文。其他 Chat 配置仅在消息含工具调用时将缺失的正文发为 `null`，否则发送 `""`。恢复这些字段前，Chat 会核对 `profile`、投影中的文本和工具调用，以及上一条 assistant 消息的哈希。
 5. 全量重放时，Hanu 保留每一行，但略去 API、端点或模型与当前请求不符的私有推理。切回原配置后，下次全量重放会重新发送原来的私有推理。未绑定来源的旧 blob 视为来自 Responses，只随 Responses 请求发送。可续传的 WS 请求跳过先前的 blob。
 6. 若所选历史中的引用格式有误，或 blob 缺失、损坏，Hanu 在本地报错 `PrivateHistoryMismatch`，不发请求、不重试、不提交。请恢复原配置、回退到私有历史之前，或新建会话。
 
@@ -165,13 +165,13 @@ graph TB
 [meter last_in=(pre-edit)/200(cfg) last_cached=? file=42/8388608 total=220/105/9 cost=? turn=3 elapsed=4s result=exit:7 cwd="/work"]
 ```
 
-- `last_in` 是该次实测输入 / 配置容量；`last_cached` 只取同轮缓存数。`0*` 表示记录为零（上游可能未报）；`?` 表示未知。编辑获准时输入测自编辑前，标 `(pre-edit)`，不报旧命中。底栏不展示缓存明细；`/context` 和 headless 文本同口径，JSON 事件保留原数值或 null。
+- `last_in` 是该次实测输入 / 配置容量。输入包含缓存读取和写入的 token，`last_cached` 只计同轮的读取量。`0*` 表示记录为零（上游可能未报）；`?` 表示未知。编辑获准时输入测自编辑前，标 `(pre-edit)`，不报旧命中。底栏不展示缓存明细；`/context` 和 headless 文本同口径，JSON 事件保留原数值或 null。
 - 可选软预算只报告事实。配置后，`last_in` 紧跟 `soft=461000(130%)`；百分比取最近实测输入 × 100 / 软预算，整数截断、不封顶、不扣缓存、不用累计量。陈旧或未实测报 `soft=461000(?)`。`/context` 和 headless `[budget]` 显示 `soft 461000 (130%)`，陈旧时括号内为 `pre-edit (stale)`，未实测为 `?`。关闭时这些文本都省略软预算。`--json-events` 的 `budget.soft_budget` 始终是最终 token 数，关闭为 `0`。
 - 软预算随当前配置投影，恢复与换头不沿用历史配置。只有新工具回执封入当时的软预算，旧回执原样重放；不改 `MeterSnapshot` 或日志的 `usage`。系统提示词只含静态图例。达到预算不会触发压缩、清理或阻断请求。
 - 设置运行上限只替换对应的 `turn`、`cost`、`elapsed` 字段。分子统计整个进程，包括此前的 stdin 轮次。设置费用上限后，费用分子还计入 worker 上报的费用，不逐个列出 worker。`total` 仍按当前谱系统计。每次请求按最后一次上报的有效用量计费一次，即使响应不完整、请求失败、重试、取消、回退或提交失败。未报告用量时，若服务端返回拒绝状态、握手失败或请求未写完，则不计费；否则请求写完后没有用量，费用记为未知（`?`）。`~` 表示估算费用。
 - 超时从 `Runtime.init` 完成配置和会话初始化后开始计时，包括等待下一轮 stdin 输入的时间。
 - `file` 是**追加本批 user、assistant 和工具行之前**的闭合基线字节数 / 上限。接受编辑用新基线，回退从 raw 按旧基线重封。发布后人端 Budget 才含本批完整投影。
-- `total` 是当前谱系累计的 `in/cached/out`。Hanu 按当前目录单价计算每个已完成响应的费用，各项相加后四舍五入到微美元。任一响应费用未知时，累计费用显示 `?`；已知为零时显示 `$0`。若任一响应未报告缓存用量，则该响应按未缓存计算，累计费用带 `~` 前缀。`turn` 按已完成模型轮次计，`elapsed` 从本次运行开始到该模型完成；同批多工具不重复累加。每条 `result` 分别取 `cancelled`、`timeout`、`exit:<code>` 或 `no_exit_code`。
+- `total` 是当前谱系累计的 `in/cached/out`。Hanu 按当前目录单价计算每个已完成响应的费用，各项相加后四舍五入到微美元。任一响应费用未知时，累计费用显示 `?`；已知为零时显示 `$0`。若任一响应未报告缓存读取量，则该响应按读取量为零计算，累计费用带 `~` 前缀。`turn` 按已完成模型轮次计，`elapsed` 从本次运行开始到该模型完成；同批多工具不重复累加。每条 `result` 分别取 `cancelled`、`timeout`、`exit:<code>` 或 `no_exit_code`。
 - 从批前 `ShellSnapshot` 依次应用有效 `next_shell`。只有批末默认目录发生变化或本批接受编辑时，才在最后一条工具回执附 `cwd`。它不是命令的单次覆盖目录；非零正常退出可能提交，超时/取消不提交。回执路径为单行 JSON 字符串，不可表示时用 `cwd=?`，可用 `pwd -P` 核实。无工具不补发；旧回执作为数据原样重放，TUI 与 OSC 7/2 只取权威快照。
 
 ---
@@ -249,7 +249,9 @@ headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。
 
 `wire_sse.Frames.next` 返回 `{event?, data}`。它跳过流开头的 UTF-8 BOM，识别 LF、CRLF 和 CR 三种行尾。空行表示一帧结束。帧内至少有一个 `data` 字段时，返回最后一个事件名和用 LF 连接的 `data` 字段值。注释和保活空行不产生帧。
 
-读帧时原样返回 `[DONE]`。Chat 必须在 `[DONE]` 之前收到成功的结束原因和用量报告。无效的用量报告不影响完成。Hanu 按最后一份有效报告计费；若所有报告均无效，费用记为未知。一次结束事件可同时确认多个调用。传输层在读取下一帧前逐个发出预览，收到 `[DONE]` 后才允许执行。Responses 编解码器忽略 SSE 事件名，从 JSON 读取事件类型。若在终止事件之前收到 `[DONE]`，则按断链处理，不算成功完成。
+读帧时原样返回 `[DONE]`。Chat 必须在 `[DONE]` 之前收到成功的结束原因和用量报告。用量报告无效时，DeepSeek 和 GLM 仍可完成。Kimi 的用量报告若无效（如缓存读写量之和超过输入量），即使结束原因表示成功，Hanu 也会在执行 Bash 前拒绝该响应。Hanu 按最后一份有效报告计费；若所有报告均无效，费用记为未知。一次结束事件可同时确认多个调用。传输层在读取下一帧前逐个发出预览，收到 `[DONE]` 后才允许执行。Responses 编解码器忽略 SSE 事件名，从 JSON 读取事件类型。若在终止事件之前收到 `[DONE]`，则按断链处理，不算成功完成。
+
+Kimi 可在结束原因之后、`[DONE]` 之前发送带 `choices:[]` 的用量报告。L1 优先读取根对象的 `usage`，其次读取第 0 个选项的 `usage`。`prompt_tokens` 已含缓存读写量，`completion_tokens` 已含推理用量。读取量取 `prompt_tokens_details.cached_tokens`，缺失时取 `cached_tokens`。按 [Moonshot 缓存文档](https://platform.moonshot.ai/docs/guide/context-caching.md)，写入量取 `prompt_tokens_details.cache_write_tokens`。缺失时按写入量为零计费，因为 Moonshot 只对收取缓存写入费用的模型报告写入量；若实际有写入而响应漏报，费用会偏低。其他已支持的配置按写入量为零计算。
 
 L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块按 API 选择编解码器、端点路径和传输方式。它保留代理路径，去掉末尾的 `/responses` 或 `/chat/completions`，再追加一次所选路径。两种 API 都采用 Bearer 认证，不跟随重定向。Chat 在分配重试预算前将 `auto` 和 `sse` 解析为 SSE，遇到 `ws` 或 `store:true` 则报 `InvalidConfig`。
 
@@ -309,7 +311,7 @@ L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块
 - **Steering**：忙时的普通输入进入同一 FIFO，含在途邮件最多 16 条。交互投递在邮箱锁内获得不复用的序号；owner 在下一轮请求快照中按序合入 `user_message(source = .steer)`，此后即使请求重试或取消也不再可取回。取回只匹配预期尾项的序号，编辑器确认接收原文后才移除。新按键、粘贴或浮层先占用编辑器则保留原项。未消费文本不写入会话或 headless 事件。
 - **停放**：交互 `Esc`、`Ctrl+C` 或 `/cancel` 取消本轮后，未消费项标为 `paused`，包括被满载取消越过的旧邮件。后台可结算但不续发；取空即解除，或在成功接纳下一条非空消息后先发旧项再发新项。空白、查看类命令和入队失败不续发。成功的 `/rewind ID`、`/branch`、`/clear`、`/segment` 清除旧队列；未知副作用、凭据缺失、会话不可用或退出也清除，确认或恢复时不会重放。
 - **Headless JSON 输入**：空闲时，首条用户消息预定下一轮。正在进行的轮次使用运行时的 16 个 Steering 槽位；超出容量的输入和取消后收到的输入进入 16 条容量的 FIFO，留待后续轮次。FIFO 满时读取下一行：取消请求立即处理，其他输入等到有空位再入队。本轮结束前忽略重复取消。没有进行中或已预定的轮次时，取消请求会报告 `NoActiveTurn`。
-- **运行上限**：`-p` 和 `--json-events` 支持 `--max-turns`（1–10000 个已完成的响应）、`--max-cost`（正数美元，最多六位小数）、`--timeout`（正整数加 `s`、`m`、`h`、`d` 或 `w`，含空闲时间）和 `--hard-limits`。命令行参数优先于 `HANU_MAX_TURNS`、`HANU_MAX_COST`、`HANU_TIMEOUT` 和 `HANU_HARD_LIMITS`（`1` 或 `0`），配置文件不支持这些选项。默认在本批最后一条工具回执中合并提醒，每项只提醒一次。发布成功才算送达；若提醒会使投影超过 8 MiB，则留到下一批再发。费用未知时只警告（`known:false`），缺少单价时 `start.limits.cost_enforced` 为 `false`。硬限制下，设置费用上限但缺少单价会导致启动失败（`CostUnenforceable`）；达到上限或费用变为未知时，阻止新请求和重试，超时则取消当前任务。空闲超时只发带 `idle:true` 的 `limit` 事件，不发 `result`。
+- **运行上限**：`-p` 和 `--json-events` 支持 `--max-turns`（1–10000 个已完成的响应）、`--max-cost`（正数美元，最多六位小数）、`--timeout`（正整数加 `s`、`m`、`h`、`d` 或 `w`，含空闲时间）和 `--hard-limits`。命令行参数优先于 `HANU_MAX_TURNS`、`HANU_MAX_COST`、`HANU_TIMEOUT` 和 `HANU_HARD_LIMITS`（`1` 或 `0`），配置文件不支持这些选项。默认在本批最后一条工具回执中合并提醒，每项只提醒一次。发布成功才算送达；若提醒会使投影超过 8 MiB，则留到下一批再发。若缺少必需的单价，L3 不传价格。即使某次请求没有写入缓存，Kimi 也要求配置 `cache_write`。软限制下，费用未知时只警告（`known:false`），缺少单价时 `start.limits.cost_enforced` 为 `false`。硬限制下，设置费用上限但缺少单价会导致启动失败。`CostUnenforceable` 错误消息会指出 `models.json` 中缺少的字段：`price` 或 `price.cache_write`。运行期间，达到上限或费用变为未知时，硬限制会阻止新请求和重试，超时则取消当前任务。空闲超时只发带 `idle:true` 的 `limit` 事件，不发 `result`。
 
 - **子进程上限**：每次启动 Bash（含后台任务）时，宿主传入剩余轮数 `HANU_MAX_TURNS`（只扣本进程的响应）、剩余费用 `HANU_MAX_COST`（扣本进程和 worker 上报的费用）、剩余时间 `HANU_TIMEOUT`（整秒加 `s`）。硬限制还传入 `HANU_HARD_LIMITS=1`。费用未知时，软限制不传费用上限，硬限制按余额为零处理。继承值为 `0` 或 `0s` 时，硬限制下子进程拒绝启动（`BudgetExhausted`，退出码 `3`）；软限制下启动时发出 `limit` 事件，首条工具回执附带提醒。子进程可以用命令行参数提高上限。
 - **费用统计**：Bash 收到 `HANU_AGENT_LEDGER`（会话的 `agents/<parent_run>/` 目录，权限 `0700`）和 `HANU_AGENT_RUN`（父进程的运行 ID）。每次计费后和退出时，无界面子进程原子替换自己的用量文件（权限 `0600`），即使恢复会话也使用新的随机运行 ID。软提醒和硬限制只计入本次运行的直接子进程及其上报的后代费用。父进程要等子进程下次写入用量文件才能计入孙进程的费用，因此后台子进程的后代费用可能延迟计入。自身费用加上已上报费用达到硬上限后，父进程不再发送请求。每个子进程执行自己的上限，但并发子进程各自拿到全部余额。首次上报前退出、文件丢失或被删除、非 Hanu 程序、缺少环境变量或软限制下读取数量超限都可能导致少计。同一用户的 Bash 可以改写文件。严格的费用上限应由网关执行。
@@ -330,7 +332,7 @@ L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块
 
 **模型目录**：用户配置和项目配置所在目录都可放置版本为 1 的 `models.json`。模型 ID 完全相同时，项目配置逐字段覆盖用户配置。合并后校验 API、配置组合及推理强度。`hanu model list` 和 `show` 显示 `api`、`profile`，`show` 还显示字段来源。Hanu 不根据模型名或 `/models` 响应选择 API。若没有指定 `api` 或其值为 `"unknown"`，Hanu 会警告并使用 Responses。
 
-`"api":"chat_completions"` 要求 `"profile":"deepseek"` 或 `"profile":"glm"`，其他 API 不接受 `profile`。这两种配置都启用 `thinking.type:"enabled"`，`reasoning_effort` 可选 `low`、`high`（默认）或 `max`。DeepSeek 发送 `stream_options.include_usage:true`。GLM 设置 `thinking.clear_thinking:false` 和 `tool_stream:true`，省略 `stream_options`。两者均发送 `stream:true`，不发送 Responses 专用字段。
+`"api":"chat_completions"` 要求 `profile` 为 `deepseek`、`glm` 或 `kimi`，其他 API 不接受 `profile`。三者均发送 `stream:true`，不发送 Responses 专用字段。`reasoning_effort` 可选 `low`、`high`（默认）或 `max`。仅当指令非空时，Chat 才在消息列表开头发送 `system` 消息。DeepSeek 和 GLM 启用 `thinking.type:"enabled"`。Kimi 始终启用思考，省略 `thinking`，设置 `max_tokens:16384`。DeepSeek 和 Kimi 均发送 `stream_options.include_usage:true`。GLM 设置 `thinking.clear_thinking:false` 和 `tool_stream:true`，省略 `stream_options`。
 
 **MCP 命令。** 每次执行都启动新的 stdio 服务进程。三个动作均支持 `-f`/`--format table|json` 和可重复的 `-c`/`--column COLUMN`，按指定顺序输出列。工具名以短横线开头时，在所有选项之后、工具名之前加 `--`。管道不改变默认输出。
 
@@ -391,7 +393,9 @@ L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块
 
 合法 JSON 中的预算值或已提供的环境变量、CLI 预算参数无效时报 `InvalidConfig`。文件级 JSON 语法错误（如裸数字 `010`）保留原解析诊断，CLI 缺值报 `MissingOptionValue`。这些词法规则仅针对软预算，不改变 `context_window` 的既有解析。
 
-`models.json` 的模型条目可配置 `"price":{"input":1.25,"cached_input":0.125,"output":10}`，单位为美元/百万 token。`input` 和 `output` 必填，`cached_input` 默认为 `input`。单价须为非负 JSON 十进制数，不接受科学计数法，小数部分最多九位（不计末尾的零）。项目目录中的价格会整体覆盖用户目录中同一模型的价格。`hanu model show ID` 显示已配置的单价及其来源；`hanu model list -c price` 把单价加入表格。AA 基准价格仅供参考，不用于计费。
+`models.json` 的模型条目可配置 `"price":{"input":4,"cached_input":1,"cache_write":5,"output":8}`，单位为美元/百万 token。`input` 和 `output` 必填，`cached_input` 默认为 `input`。单价须为非负 JSON 十进制数，不接受科学计数法，小数部分最多九位（不计末尾的零）。项目目录中的价格会整体覆盖用户目录中同一模型的价格。`hanu model show ID` 显示已配置的单价及其来源；`hanu model list -c price` 把单价加入表格。AA 基准价格仅供参考，不用于计费。
+
+L0 的 `Price.cache_write` 可选。`Price.charge` 接收输入量 I、缓存读取量 C、输出量 O 和临时传入的缓存写入量 W。按 `(I−C−W)×input + C×(cached_input ?? input) + W×cache_write + O×output` 计算，W 为零时跳过写入项。每次请求尝试只对总和四舍五入一次，单位为微美元。费率按十亿分之一存入 `u64`，超出范围时拒绝目录。用 `u128` 求和，费用超出 `u64` 时记为未知。按上述单价，I/C/W/O 为 10/3/0/7 和 10/3/2/7 时分别收取 87 和 89 微美元。计量行和日志均保留 10/3/7，不添加写入量字段。
 
 ### 5.2 单一权威 `libvaxis` TUI（删伪双模、删假转发壳）
 
@@ -549,7 +553,7 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | **L1 `mcp`** | 参数 / 单行 / 命令累计 stdout / 嵌套 / 列表 | `64 KiB` / `1 MiB` / `4 MiB` / `128` 层 / `32` 页且最多 `256` 个工具 | 拒绝超限、非法 UTF-8 和无效 base64，不截断 JSON。 |
 | **L1 `mcp`** | 命令期限（单调时钟） | 列表 `30 秒`，调用 `60 秒`，含启动和协商 | 进度消息不延长期限。超时取消并回收，见 §3.4。 |
 | **L1 `provider`** | Bash `description` | `160 B` | 将连续的控制字符和空白字符合并为一个空格，去掉首尾空格，按 UTF-8 字符边界截断。结果为空则省略该字段。 |
-| **L1 `provider`** | 使用 SSE 或 WS 的 Responses、使用 SSE 的 Chat | SSE 每行、每个事件的数据各限 `1 MiB`，每条流的事件数据合计限 `16 MiB`，输出项最多 `1,024` 个 | 超限按协议错误处理。SSE 的数据大小包括连接 `data` 字段的 LF。 |
+| **L1 `provider`** | 使用 SSE 或 WS 的 Responses、使用 SSE 的 Chat | Kimi 每次请求最多输出 `16,384` 个 token。SSE 每行、每个事件的数据各限 `1 MiB`，每条流的事件数据合计限 `16 MiB`，输出项最多 `1,024` 个 | 超限按协议错误处理。SSE 的数据大小包括连接 `data` 字段的 LF。 |
 | **L1 `provider`** | WS 软/硬/空闲/心跳；重试 | 默认 `45m/53m/8m/25s`；`max_attempts <= 64`（默认 11），`max_delay_ms <= 300000`（默认 60000） | 只在请求边界切段；握手降级、退避和快速失败的条件见 §3.2 |
 | **L1 `store`** | 草稿与最终闭合投影 | `8 MiB` | 草稿拒绝后保留 `.rejected`（超长草稿只保存已读的有界前缀）；原基线加本轮也放不下时不推进 head，见 §2.2 |
 | **L3 `config`** | Skills 索引（不是扫描时间上限） | `64` 条 / `160` 字符每条 | 有序、去重；`hanu skill list` 对截断给出提示 |
@@ -615,6 +619,6 @@ V0–V1 **严禁提前写任何空壳接口或未用配置项**；以下扩展�
 
 ## 9. 已定部署默认值（M0–M3）
 
-1. **网关**：默认 `http://127.0.0.1:8317/v1`，请求 `/v1/responses`，从 `HANU_API_KEY` 取 Bearer token；普通会话默认 `transport=auto`、`store=false`。`hanu probe --model ID` 读取同一模型目录。`auto` 模式下，Responses 分别探测 WS 和 SSE，Chat 仅探测 SSE。每种传输只尝试一次，时限 20 秒，不执行 Bash。探测结果包含 API、传输方式和用量。任一探测失败时退出码为 `1`，缺少凭据时不连网，退出码为 `77`。
+1. **网关**：默认 `http://127.0.0.1:8317/v1`，请求 `/v1/responses`，从 `HANU_API_KEY` 取 Bearer token；普通会话默认 `transport=auto`、`store=false`。`hanu probe --model ID` 读取同一模型目录。`auto` 模式下，Responses 分别探测 WS 和 SSE，Chat 仅探测 SSE。每种传输只尝试一次，时限 20 秒，不执行 Bash。探测结果包含 API、传输方式和用量，Kimi 还显示 `writes`。任一探测失败时退出码为 `1`，缺少凭据时不连网，退出码为 `77`。
 2. **会话位置**：选择 XDG 用户数据目录而非项目内目录，按启动目录的规范绝对路径哈希隔离（§3.1）。`.hanu/config.json` 是项目配置，不是会话库。
 3. **分段窗口**：软 TTL `2700s`、空闲 `480s`、工具硬护栏 `min(soft+480, 3300)s`。这是客户端边界策略，不保证上游连接一定存活；连接先失效时按 §3.2 处理。

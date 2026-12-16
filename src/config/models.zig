@@ -105,8 +105,14 @@ fn prices(v: Value) !Price {
         .input = try rate(v.object.get("input") orelse return error.InvalidPrice),
         .output = try rate(v.object.get("output") orelse return error.InvalidPrice),
     };
-    if (v.object.get("cached_input")) |cached| p.cached_input = try rate(cached);
-    if (v.object.count() != @as(usize, 2) + @intFromBool(p.cached_input != null)) return error.InvalidPrice;
+    var fields: usize = 2;
+    inline for (.{ "cached_input", "cache_write" }) |key| {
+        if (v.object.get(key)) |value| {
+            @field(p, key) = try rate(value);
+            fields += 1;
+        }
+    }
+    if (v.object.count() != fields) return error.InvalidPrice;
     return p;
 }
 

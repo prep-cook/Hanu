@@ -9,7 +9,7 @@ const Object = std.json.ObjectMap;
 const eq = std.mem.eql;
 const stringify = std.json.Stringify.valueAlloc;
 
-pub const Profile = enum { deepseek, glm };
+pub const Profile = enum { deepseek, glm, kimi };
 pub const Request = struct { body: []const u8, stream: Stream };
 
 const ToolCall = struct {
@@ -64,10 +64,11 @@ fn assistant(s: *Stream, row: m.context.Row, blobs: []const m.context.ResolvedBl
     }
     s.previous = if (row.refs().len == 1) row.refs()[0] else projection;
     var msg = try Message.text(a, "assistant", row.text orelse "");
-    if (replay) |r| msg.reasoning_content = r.reasoning_content;
+    if (replay) |r| {
+        msg.reasoning_content = r.reasoning_content;
+        if (r.null_content and (calls.len > 0 or s.profile == .kimi)) msg.content = .null;
+    } else if (calls.len > 0 and row.text == null) msg.content = .null;
     if (calls.len > 0) {
-        const is_null = if (replay) |r| r.null_content else row.text == null;
-        if (is_null) msg.content = .null;
         const out = try a.alloc(ToolCall, calls.len);
         for (out, calls, 0..) |*dst, call, i| {
             const args = if (replay) |r| r.arguments[i] else try stringify(a, call.args, .{ .emit_null_optional_fields = false });
@@ -88,7 +89,7 @@ pub fn encode(a: A, profile: Profile, endpoint: []const u8, in: common.Input) !R
         .profile = profile,
     };
     var messages: std.ArrayList(Message) = .empty;
-    try messages.append(a, try Message.text(a, "system", in.instructions));
+    if (in.instructions.len != 0) try messages.append(a, try Message.text(a, "system", in.instructions));
     for (in.history) |row| try messages.append(a, switch (row.kind) {
         .background_result => return error.BackgroundReplayUnsupported,
         .user => try Message.text(a, "user", row.text orelse return error.InvalidRow),
@@ -108,9 +109,10 @@ pub fn encode(a: A, profile: Profile, endpoint: []const u8, in: common.Input) !R
         .messages = messages.items,
         .tools = .{tool},
         .reasoning_effort = in.effort orelse "high",
-        .thinking = .{ .type = "enabled", .clear_thinking = if (profile == .glm) @as(?bool, false) else null },
+        .max_tokens = if (profile == .kimi) @as(?u32, 16_384) else null,
+        .thinking = if (profile == .kimi) null else .{ .type = "enabled", .clear_thinking = if (profile == .glm) @as(?bool, false) else null },
         .tool_stream = if (profile == .glm) @as(?bool, true) else null,
-        .stream_options = if (profile == .deepseek) .{ .include_usage = true } else null,
+        .stream_options = if (profile == .glm) null else .{ .include_usage = true },
     }, .{ .emit_null_optional_fields = false });
     return .{ .body = body, .stream = stream };
 }
@@ -140,20 +142,29 @@ fn string(obj: Object, key: []const u8) !?[]const u8 {
 }
 
 fn count(obj: Object, key: []const u8) !?u64 {
-    return switch (obj.get(key) orelse return null) {
-        .null => null,
+    const value = obj.get(key) orelse return null;
+    return if (value == .null) null else try tokenCount(value);
+}
+
+fn tokenCount(value: Value) !u64 {
+    return switch (value) {
         .integer => |n| std.math.cast(u64, n) orelse error.InvalidUsage,
         .number_string => |n| std.fmt.parseInt(u64, n, 10) catch error.InvalidUsage,
         else => error.InvalidUsage,
     };
 }
 
-fn usage(value: Value) !common.Usage {
+fn usage(profile: Profile, value: Value) !common.Usage {
     if (value != .object) return error.InvalidUsage;
     const obj = value.object;
     const input = try count(obj, "prompt_tokens") orelse return error.InvalidUsage;
     const output = try count(obj, "completion_tokens") orelse return error.InvalidUsage;
-    var cached = try count(try object(obj, "prompt_tokens_details"), "cached_tokens");
+    const details: Object = if (obj.get("prompt_tokens_details")) |v| switch (v) {
+        .object => |d| d,
+        .null => if (profile == .kimi) return error.InvalidUsage else .empty,
+        else => return error.InvalidUsage,
+    } else .empty;
+    var cached = try count(details, "cached_tokens");
     for ([_][]const u8{ "cached_tokens", "prompt_cache_hit_tokens" }) |key| {
         const n = try count(obj, key) orelse continue;
         if (cached != null and cached.? != n) return error.InvalidUsage;
@@ -166,7 +177,9 @@ fn usage(value: Value) !common.Usage {
         .input_tokens = input,
         .output_tokens = output,
         .total_tokens = try count(obj, "total_tokens"),
-        .input_tokens_details = if (cached) |n| .{ .cached_tokens = n } else null,
+        .reads = cached,
+        // Moonshot reports writes only for models that bill them.
+        .writes = if (profile == .kimi) try tokenCount(details.get("cache_write_tokens") orelse .{ .integer = 0 }) else 0,
     };
 }
 
@@ -353,6 +366,7 @@ pub const Stream = struct {
             .insufficient_system_resource => return .{ .failed = .{ .incomplete = false, .code = .overloaded, .status = 0 } },
             else => return .{ .failed = .{ .incomplete = true, .code = .unknown, .status = 0 } },
         }
+        if (s.profile == .kimi and s.invalid_usage) return error.InvalidUsage;
         const u = s.latest_usage catch null;
         if (u == null and !s.invalid_usage) return error.MissingUsage;
         if (s.visible != s.text.items.len or !std.unicode.utf8ValidateSlice(s.reasoning.items)) return error.InvalidUtf8;
@@ -403,7 +417,7 @@ pub const Stream = struct {
         var report = p.get("usage") orelse .null;
         if (report == .null and choice != null) report = choice.?.get("usage") orelse .null;
         if (report != .null) {
-            if (usage(report)) |u| s.recordUsage(u) else |_| s.rejectUsage();
+            if (usage(s.profile, report)) |u| s.recordUsage(u) else |_| s.rejectUsage();
         }
         if (problem != .null) {
             const fault = try std.json.parseFromValueLeaky(Fault, tmp, problem, .{ .ignore_unknown_fields = true });

@@ -220,7 +220,11 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
         return reportFailure(json, out, error.InvalidRunLimit, try sourceMessage(arena, parsed, session, msg));
     } else .{};
     const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
-    if (limits.hard and limits.max_cost_microusd != null and entry.price == null) return error.CostUnenforceable;
+    const price = startupPrice(cfg.api, entry.price, limits) catch |err| {
+        const field = if (entry.price == null) "price" else "price.cache_write";
+        const msg = try arena.print("{t}: set {s} for this model in models.json", .{ err, field });
+        return reportFailure(json, out, err, msg);
+    };
     const interactive = runsTui(parsed, tty);
     const has_tui = @import("features").tui;
     const resumed = if (session) |sid| try std.Io.Dir.openDirAbsolute(init.io, try std.Io.Dir.path.join(arena, &.{ cfg.session_root orelse return error.MissingDataHome, sid }), .{ .follow_symlinks = false }) else null;
@@ -304,7 +308,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
             .idle_s = cfg.settings.ws_idle_ttl_s,
         },
         .model = cfg.settings.model,
-        .price = entry.price,
+        .price = price,
         .limits = limits,
         .parent_ledger = if (interactive) null else init.environ_map.get("HANU_AGENT_LEDGER"),
         .parent_run = if (interactive) null else init.environ_map.get("HANU_AGENT_RUN"),
@@ -397,9 +401,19 @@ fn reportFailure(json: bool, out: *std.Io.Writer, err: anyerror, msg: []const u8
 
 fn startFailure(json: bool, out: *std.Io.Writer, err: anyerror) !u8 {
     std.log.err("{t}", .{err});
-    if (!json and err != error.CostUnenforceable and err != error.BudgetExhausted) return 1;
+    if (!json and err != error.BudgetExhausted) return 1;
     if (json) try headless.writeStartError(out, err);
     return headless.startCode(err);
+}
+
+const RunPrice = @FieldType(runtime.Options, "price");
+
+fn startupPrice(api: provider.transport.Api, price: RunPrice, limits: config.Limits) error{CostUnenforceable}!RunPrice {
+    if (price) |p| {
+        if (!api.billsWrites() or p.cache_write != null) return p;
+    }
+    if (limits.hard and limits.max_cost_microusd != null) return error.CostUnenforceable;
+    return null;
 }
 
 fn workerKey(env: *const std.process.Environ.Map, parent: []const u8, source: ?[]const u8) !?[]const u8 {
@@ -454,7 +468,11 @@ fn probe(init: std.process.Init, flags: []const []const u8, out: *std.Io.Writer)
                 try out.print("{t} FAIL: api={s}; HTTP {d}\n", .{ wire, @tagName(cfg.api), @backingInt(s) });
                 failed = true;
             },
-            .completed => |u| try out.print("{t} PASS: api={s}; input={d} cached={?d} output={d}\n", .{ wire, @tagName(cfg.api), u.input_tokens, u.cachedTokens(), u.output_tokens }),
+            .completed => |u| {
+                try out.print("{t} PASS: api={s}; input={d} cached={?d} output={d}", .{ wire, @tagName(cfg.api), u.input_tokens, u.reads, u.output_tokens });
+                if (cfg.api.billsWrites()) try out.print(" writes={?d}", .{u.writes});
+                try out.writeByte('\n');
+            },
         }
     }
     try out.flush();
@@ -492,6 +510,20 @@ fn newest(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map,
         if (!try runtime.inventory.running(io, dir)) return s.id;
     }
     return null;
+}
+
+test "startup rejects incomplete pricing only for a hard cost cap" {
+    const t = std.testing;
+    const kimi: provider.transport.Api = .{ .chat_completions = .kimi };
+    const cap: config.Limits = .{ .hard = true, .max_cost_microusd = 1 };
+    const base: RunPrice = .{ .input = 4, .output = 8 };
+    try t.expectError(error.CostUnenforceable, startupPrice(kimi, base, cap));
+    try t.expectError(error.CostUnenforceable, startupPrice(.responses, null, cap));
+    try t.expectEqual(null, try startupPrice(kimi, base, .{ .max_cost_microusd = 1 }));
+    try t.expectEqual(null, try startupPrice(kimi, base, .{ .hard = true }));
+    try t.expectEqualDeep(base, try startupPrice(.responses, base, cap));
+    const free_writes: RunPrice = .{ .input = 4, .output = 8, .cache_write = 0 };
+    try t.expectEqualDeep(free_writes, try startupPrice(kimi, free_writes, cap));
 }
 
 test "worker key must be present, nonempty and different from the parent" {

@@ -39,7 +39,7 @@ test "failed and incomplete responses retain validated usage" {
         try t.expect(update == .failed);
         const u = (try s.latest_usage).?;
         try t.expectEqual(5, u.input_tokens);
-        try t.expectEqual(4, u.cachedTokens().?);
+        try t.expectEqual(4, u.reads.?);
         try t.expectEqual(2, u.output_tokens);
         var bad: c.Stream = .{ .arena = ar.allocator() };
         const invalid = try bad.feed("{\"type\":\"response." ++ kind ++ "\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":4}}}}");
@@ -350,4 +350,14 @@ test "developer background replay is typed and cannot promote command or stdout 
 
 test {
     _ = @import("chat_test.zig");
+}
+
+test "write pricing ignores a stray writes field on Responses" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s: c.Stream = .{ .arena = ar.allocator() };
+    _ = try s.feed(
+        \\{"type":"response.failed","response":{"usage":{"input_tokens":5,"output_tokens":2,"writes":4}}}
+    );
+    try t.expectEqual(@as(?u64, 0), (try s.latest_usage).?.writes);
 }

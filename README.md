@@ -79,7 +79,9 @@ In the TUI, `/resume` lists this directory's sessions, newest first, two lines e
 
 `--json-events` reads one JSON object per stdin line: `{"user":"text"}`, `{"cancel":true}`, or `{"control":"/retry off"}`. An optional `-p PROMPT` starts the first turn. The stream opens with one schema-2 `start` record (or `start_error` if startup fails) and emits one `result` with `stop_reason` per turn; controls emit no `result`. EOF finishes the active turn and drains queued input before exit. JSON input from a pipe or file is read until EOF; terminal stdin is ignored, so `-p PROMPT --json-events` exits after the first turn.
 
-With `-p` or `--json-events`, set process-wide limits such as `--max-turns 10 --max-cost 0.50 --timeout 30m`. Hanu counts completed model responses, charges reported usage even on failed attempts, and includes idle time. By default the model receives a notice on the next tool receipt and can continue; `--hard-limits` blocks the next request (exit `3`) or cancels on timeout (`124`). A hard cost limit requires a catalog price; a sent request can exceed the limit, so use a gateway budget for a strict cap. `stop_reason` is `done`, `cancelled`, `error`, `stream_dropped_after_tool`, `turn_limit`, `cost_limit` or `timeout`. A limit reason can also mean the turn completed after a soft notice.
+With `-p` or `--json-events`, set process-wide limits such as `--max-turns 10 --max-cost 0.50 --timeout 30m`. Hanu counts completed model responses, charges reported usage even on failed attempts, and includes idle time. By default the model receives a notice on the next tool receipt and can continue; `--hard-limits` blocks the next request (exit `3`) or cancels on timeout (`124`). A sent request can exceed the limit, so use a gateway budget for a strict cap. `stop_reason` is `done`, `cancelled`, `error`, `stream_dropped_after_tool`, `turn_limit`, `cost_limit` or `timeout`. A limit reason can also mean the turn completed after a soft notice.
+
+For `--max-cost`, set `price.input` and `price.output` in the model catalog. Kimi also requires `price.cache_write`. If a required rate is missing, a soft limit warns and cost stays unknown. With `--hard-limits`, Hanu exits before sending a request (`CostUnenforceable`, exit `2`). If cost becomes unknown during a run, a hard cost limit blocks the next request or retry.
 
 If the connection drops mid-response, Hanu retries by default without repeating earlier tool calls. Set `retry.retry_on_midstream_drop` to `false` to disable mid-stream retries. If a disconnect leaves a partial response incomplete after tools ran earlier in the same turn, `result` and the handoff report `stream_dropped_after_tool`.
 
@@ -115,9 +117,9 @@ Use an absolute executable path. Hanu passes arguments literally in `/` and forw
 
 `call` prints text even on a pipe. Use `-f json` for typed content or `-c` to select fields. For a tool named `-echo`, use `hanu mcp show notes -- -echo`. Partial lists and tool errors still print results but exit `1`. If a reply is lost, check what happened before calling again.
 
-### Model catalog: DeepSeek and GLM
+### Model catalog: DeepSeek, GLM and Kimi
 
-Set `api` and `profile` in `models.json`. Hanu never infers either from a model ID or the gateway's `/models` list. If `api` is absent or `"unknown"`, Hanu warns and uses Responses. Chat Completions requires a `deepseek` or `glm` profile. Other APIs do not accept `profile`.
+Set `api` and `profile` in `models.json`. Hanu never infers either from a model ID or the gateway's `/models` list. If `api` is absent or `"unknown"`, Hanu warns and uses Responses. Chat Completions requires a `deepseek`, `glm` or `kimi` profile. Other APIs do not accept `profile`.
 
 ```json
 {
@@ -126,7 +128,9 @@ Set `api` and `profile` in `models.json`. Hanu never infers either from a model 
     "deepseek-flash": {"api": "chat_completions", "profile": "deepseek", "default_effort": "high"},
     "deepseek-v4-pro": {"api": "chat_completions", "profile": "deepseek", "default_effort": "high"},
     "glm-5.3": {"api": "chat_completions", "profile": "glm", "default_effort": "high"},
-    "glm-5.4": {"api": "chat_completions", "profile": "glm", "default_effort": "high"}
+    "glm-5.4": {"api": "chat_completions", "profile": "glm", "default_effort": "high"},
+    "kimi-k3": {"api": "chat_completions", "profile": "kimi", "default_effort": "high"},
+    "kimi-k3.1-pro": {"api": "chat_completions", "profile": "kimi", "default_effort": "high"}
   }
 }
 ```
@@ -137,15 +141,26 @@ Choose one trusted base URL per run. Export the corresponding Bearer token in `H
 hanu model list --offline -c id -c api -c profile
 hanu probe --model deepseek-flash --base-url https://api.deepseek.com --api-key-env DEEPSEEK_API_KEY
 hanu probe --model glm-5.4 --base-url https://api.z.ai/api/paas/v4 --api-key-env GLM_API_KEY
+hanu probe --model kimi-k3 --base-url https://api.moonshot.ai/v1 --api-key-env MOONSHOT_API_KEY
 ```
 
-Chat uses SSE for `transport: "auto"` or `"sse"`. `"ws"` and `store: true` cause `InvalidConfig`. Both profiles enable thinking. Use `--effort low|high|max` (default `high`). `hanu model show ID` shows the profile and its source.
+Chat uses SSE for `transport: "auto"` or `"sse"`. `"ws"` and `store: true` cause `InvalidConfig`. DeepSeek and GLM explicitly enable thinking. Kimi’s thinking mode is always on. Hanu omits `thinking` and requests up to 16,384 output tokens. The Kimi probe reports cache writes as `writes`. Use `--effort low|high|max` (default `high`). `hanu model show ID` shows the profile and its source.
 
 **Chat reasoning is stored in plaintext** under the session's `blobs/` directory. Hanu omits private reasoning when switching APIs, endpoints or models. Notes and edited rows can replay without reasoning. Chat does not support Advisor background tasks: `/bg` returns `TaskUnavailable`. If the selected history contains background results, resume on Responses or rewind before those results.
 
 ### Pricing and usage
 
-Set a model's `price` in the catalog, for example `{"version":1,"models":{"my-model":{"price":{"input":1.25,"cached_input":0.125,"output":10}}}}`. Prices are USD per million tokens; if `cached_input` is omitted, cached tokens use the `input` rate. `hanu model show ID` and `hanu model list -c id -c price` show configured prices. The meter and `/context` show `?` for unknown cost, `$0` for known zero, and a `~` prefix if the provider omitted cache usage.
+Add `price` to the model entry in `models.json`. Replace these example rates with your own in USD per million tokens. Use nonnegative decimals without exponents and at most nine fractional digits, excluding trailing zeros. A project `price` replaces the entire user price for that model. Check the rates with `hanu model show ID` or `hanu model list -c id -c price`.
+
+```json
+{"price": {"input": 4, "cached_input": 1, "cache_write": 5, "output": 8}}
+```
+
+Input includes cache reads and writes. `cached` counts reads only. Without `cached_input`, reads cost the same as ordinary input. For 10 input tokens including 3 reads and 2 writes, plus 7 output tokens, the example rates give `5×4 + 3×1 + 2×5 + 7×8 = 89` µUSD. Hanu rounds the sum once per attempt.
+
+The meter and `/context` show `?` for unknown cost and `$0` for known zero. If the provider omits reads, Hanu estimates the cost with zero reads and adds a `~` prefix.
+
+If a Kimi response omits `prompt_tokens_details.cache_write_tokens`, Hanu counts zero writes. Moonshot reports writes only for models that bill them, so if it ever drops the field after a real write, the shown cost is a lower bound. A hard cost cap still requires `price.cache_write` at startup.
 
 In the TUI, `/usage` (or `/cost`) opens a panel with three tabs. Session shows this session's cost, cache hit rate and tokens from the meter. Agents lists this session's workers from the same ledger as `hanu usage --agents`, with a total; `r` reads it again. Stats covers every session on this machine: a 52-week activity heatmap, then sessions, active days and per-model tokens, cost and share; `r` switches between all time, 7 days and 30 days. A model without a price shows `—` and a note to set one.
 

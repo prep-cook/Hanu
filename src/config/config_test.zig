@@ -796,3 +796,37 @@ test "MCP definitions reject ambiguous and unsafe fields offline" {
         if (i == 16) try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, key, encoded, .user));
     }
 }
+
+test "write pricing parses and displays exact decimals and replaces the whole price" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "user");
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "user/models.json", .data =
+        \\{"version":1,"models":{"a":{"price":{"input":4,"cached_input":1,"cache_write":5,"output":8}},"b":{"price":{"input":0,"cache_write":18446744073.7095516150,"output":0}}}}
+    });
+    const path = ".hanu/models.json";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data =
+        \\{"version":1,"models":{"a":{"price":{"input":1,"output":2}},"c":{"price":{"input":4,"cache_write":0.00000000100,"output":8}}}}
+    });
+    const dir = try config.models.loadDirectory(a, t.io, tmp.dir, .{ .relative = "user" });
+    for ([_][]const u8{
+        \\{"input":1,"output":2}
+        ,
+        \\{"input":0,"cache_write":18446744073.709551615,"output":0}
+        ,
+        \\{"input":4,"cache_write":0.000000001,"output":8}
+        ,
+    }, [_][]const u8{ "a", "b", "c" }) |want, id| {
+        const price = dir.get(id).?.price.?;
+        try t.expectEqualStrings(want, try std.json.Stringify.valueAlloc(a, price, .{}));
+    }
+    for ([_][]const u8{ "-1", "1e2", "1.2E-3", "0.0000000001", "18446744073.709551616", "18446744074", "null", "\"5\"" }) |bad| {
+        const raw = try mem.concat(a, u8, &.{ "{\"version\":1,\"models\":{\"a\":{\"price\":{\"input\":4,\"output\":8,\"cache_write\":", bad, "}}}}" });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = raw });
+        try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, null));
+    }
+}

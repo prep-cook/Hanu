@@ -127,11 +127,30 @@ pub const FailureCode = common.FailureCode;
 
 const Fault = struct { code: ?[]const u8 = null, type: ?[]const u8 = null };
 
+// Responses has no billed writes. Never decode the internal write count from the wire.
+const ResponseUsage = struct {
+    input_tokens: u64,
+    output_tokens: u64,
+    total_tokens: ?u64 = null,
+    input_tokens_details: ?struct { cached_tokens: ?u64 = null } = null,
+    output_tokens_details: ?struct { reasoning_tokens: u64 = 0 } = null,
+
+    fn normalized(u: ResponseUsage) Usage {
+        return .{
+            .input_tokens = u.input_tokens,
+            .output_tokens = u.output_tokens,
+            .total_tokens = u.total_tokens,
+            .reads = if (u.input_tokens_details) |d| d.cached_tokens else null,
+            .reasoning_tokens = if (u.output_tokens_details) |d| d.reasoning_tokens else 0,
+        };
+    }
+};
+
 const Response = struct {
     id: ?[]const u8 = null,
     status: ?[]const u8 = null,
     output: ?[]const Item = null,
-    usage: ?Usage = null,
+    usage: ?ResponseUsage = null,
     store: ?bool = null,
     @"error": ?Fault = null,
 };
@@ -239,7 +258,7 @@ pub const Stream = struct {
 
     fn finish(s: *Stream, r: Response) !Complete {
         if (!eq(u8, r.status orelse "", "completed") or (!s.store and r.store == true)) return error.UnexpectedResponse;
-        const u = r.usage orelse return error.MissingUsage;
+        const u = (r.usage orelse return error.MissingUsage).normalized();
         try u.validate();
         var calls: std.ArrayList(m.Call) = .empty;
         var blobs: std.ArrayList(m.context.ResolvedBlob) = .empty;
@@ -311,7 +330,7 @@ pub const Stream = struct {
         const incomplete = eq(u8, p.type, "response.incomplete");
         if (incomplete or eq(u8, p.type, "response.failed") or eq(u8, p.type, "error")) {
             s.finished = true;
-            if (p.response) |r| if (r.usage) |u| s.recordUsage(u);
+            if (p.response) |r| if (r.usage) |u| s.recordUsage(u.normalized());
             return .{ .failed = .{ .code = code(if (p.@"error" != null) p.@"error" else if (p.response) |r| r.@"error" else null, p.code), .status = p.status orelse 0, .incomplete = incomplete } };
         }
         const reasoning = eq(u8, p.type, "response.reasoning_summary_text.delta");
