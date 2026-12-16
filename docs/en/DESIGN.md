@@ -484,7 +484,7 @@ Token counts and `cost_microusd` cover this turn's attempts. Both `limit` and `r
 | OSC 8 / OSC 52 (TUI only) | Detects `http://`, `https://`, and `file://`; explicit Markdown links may also target local paths resolved and escaped against committed `cwd`. Targets capped at `2048 B`, intern pool at `1024` entries / `512 KiB`. Bare URLs trim common ASCII/CJK sentence-ending punctuation; explicit targets do not; invalid links keep surrounding style. Wrapped lines share one link ID; hover/click read vaxis cells directly and re-calibrate on redraw, emitting OSC 22 only on cursor shape change |
 | First message & multiline input | First `idle` emits only after the first rendered, input-ready frame so `hc` can deliver an initial prompt. `hc send` paste blocks enter the editor intact and the final Enter submits once |
 | `hc read --lines N` | Reads native scrollback directly, since committed cells live there; no page stitching. This is screen reading, not a session log API. For published lineage, use read-only `hanu session log <sid>` (§3.1) |
-| Interrupt & exit | While busy, `Esc` / single `Ctrl+C` cancels the turn without exiting; when idle, `Esc` does not exit and double `Ctrl+C` within `1.5 s` on an empty prompt exits. With draft text, first `Ctrl+C` clears the draft |
+| Interrupt & exit | While busy, `Esc` / single `Ctrl+C` cancels the turn without exiting; when idle, `Esc` does not exit and double `Ctrl+C` within `1.5 s` on an empty prompt exits. The runtime marks the turn over before emitting `done`, so double `Ctrl+C` can exit while the worker cleans up. With draft text, first `Ctrl+C` clears the draft |
 | Host environment | Bash inherits launch-time `HC_*` / `REX_*` variables without persisting them in cross-turn `env_delta` |
 
 ---
