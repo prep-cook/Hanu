@@ -90,7 +90,15 @@ elif case == 'flood':
 elif case == 'missing':
     send(dict(jsonrpc='2.0', id=idx))
 elif case == 'name':
-    send(reply(idx, {'tools': [dict(tool, name='bad name')]}))
+    send(reply(idx, {'tools': [dict(tool, name='bad name'), tool], 'nextCursor': 'next'}))
+    request('tools/list', idx + 1, cursor='next')
+    send(reply(idx + 1, {'tools': [dict(tool, name='中文'), dict(tool, name='xyz')]}))
+elif case == 'name-type':
+    send(reply(idx, {'tools': [dict(tool, name=1)]}))
+elif case == 'skipped-limit':
+    send(reply(idx, {'tools': [dict(tool, name='bad name')], 'nextCursor': 'next'}))
+    request('tools/list', idx + 1, cursor='next')
+    send(reply(idx + 1, {'tools': [dict(tool, name=str(i)) for i in range(256)]}))
 elif case == 'both':
     send(dict(failure(idx, 7), result={'tools': []}))
 elif case == 'ping':

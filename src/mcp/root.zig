@@ -17,7 +17,7 @@ pub const Options = struct {
 
 pub const Revision = enum { @"2025-03-26", @"2025-06-18", @"2025-11-25", @"2026-07-28" };
 pub const Tool = struct { name: Text, description: ?Text, input_schema: Value };
-pub const List = struct { revision: Revision, tools: []const Tool };
+pub const List = struct { revision: Revision, tools: []const Tool, skipped: usize };
 pub const CallResult = struct {
     revision: Revision,
     is_error: bool,
@@ -46,7 +46,8 @@ pub const Command = struct {
         return .{ .io = io, .started_ms = std.Io.Clock.awake.now(io).toMilliseconds() };
     }
 
-    /// List every tool or fail without a partial result. All returned data lives in arena.
+    /// Read all pages or fail. List callable tools and count unsupported names in skipped.
+    /// All returned data lives in arena.
     pub fn list(cmd: *Command, arena: std.mem.Allocator, opts: Options) !List {
         var client = try rpc.Client.connect(cmd, arena, opts, 30_000);
         defer client.conn.close();

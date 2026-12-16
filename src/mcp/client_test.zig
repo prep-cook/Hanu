@@ -65,6 +65,7 @@ test "list: four revisions, opaque cursors, stale and unknown ids, ping and batc
         const opts = try f.options("tests/mcp/tools.py", "list", rev);
         const result = try f.cmd.list(f.arena.allocator(), opts);
         try t.expectEqual(rev, result.revision);
+        try t.expectEqual(0, result.skipped);
         try t.expectEqual(2, result.tools.len);
         try t.expectEqualStrings("a.B-_0", result.tools[0].name);
         try t.expectEqualStrings("A.B-_0", result.tools[1].name);
@@ -72,6 +73,20 @@ test "list: four revisions, opaque cursors, stale and unknown ids, ping and batc
         try t.expect(result.tools[0].input_schema.object.contains("properties"));
         try f.reaped("");
     }
+}
+
+test "list: skip unsupported names across pages but reject them on call" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const opts = try f.fault("name");
+    const a = f.arena.allocator();
+    const result = try f.cmd.list(a, opts);
+    try t.expectEqual(2, result.tools.len);
+    try t.expectEqual(2, result.skipped);
+    try t.expectEqualStrings("abc", result.tools[0].name);
+    try t.expectEqualStrings("xyz", result.tools[1].name);
+    try t.expectError(error.InvalidToolName, f.cmd.call(a, opts, "bad name", "{}"));
+    try f.reaped("");
 }
 
 test "probe: discover at five seconds still wins; initialize can win first too" {
@@ -174,7 +189,7 @@ test "probe: modern errors never fall back" {
 }
 
 test "invalid frames and incomplete lists fail closed" {
-    for ([_]Text{ "probe-version", "probe-cap", "probe-invalid-init", "missing", "both", "name", "ping", "batch", "duplicate", "schema", "invalid-utf8" }) |case| {
+    for ([_]Text{ "probe-version", "probe-cap", "probe-invalid-init", "missing", "both", "name-type", "ping", "batch", "duplicate", "schema", "invalid-utf8" }) |case| {
         var f = Fixture.init();
         defer f.deinit();
         const opts = try f.fault(case);
@@ -184,7 +199,7 @@ test "invalid frames and incomplete lists fail closed" {
 }
 
 test "overflow: bound lines, cumulative traffic, pages and tools" {
-    for ([_]Text{ "oversize", "flood", "pages", "tools" }) |case| {
+    for ([_]Text{ "oversize", "flood", "pages", "tools", "skipped-limit" }) |case| {
         var f = Fixture.init();
         defer f.deinit();
         const opts = try f.fault(case);

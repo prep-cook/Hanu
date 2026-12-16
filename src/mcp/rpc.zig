@@ -280,14 +280,18 @@ pub const Client = struct {
 
     pub fn list(self: *Client) !mcp.List {
         var tools: std.ArrayList(mcp.Tool) = .empty;
+        var skipped: usize = 0;
         var cursor: ?Text = null;
         for (0..32) |_| {
             const page = try self.request("tools/list", .{ ._meta = self.meta(), .cursor = cursor });
             const entries = try array(try field(page, "tools"));
-            if (entries.len > 256 - tools.items.len) return error.OutputLimit;
+            if (entries.len > 256 - tools.items.len - skipped) return error.OutputLimit;
             for (entries) |entry| {
                 const name = try text(entry, "name");
-                if (!validName(name)) return error.ProtocolError;
+                if (!validName(name)) {
+                    skipped += 1;
+                    continue;
+                }
                 for (tools.items) |tool| if (eq(tool.name, name)) return error.ProtocolError;
                 const schema = try field(entry, "inputSchema");
                 if (!eq(try text(schema, "type"), "object")) return error.ProtocolError;
@@ -302,7 +306,7 @@ pub const Client = struct {
                 });
             }
             const next = page.object.get("nextCursor") orelse Value.null;
-            if (next == .null) return .{ .tools = tools.items, .revision = self.revision.? };
+            if (next == .null) return .{ .tools = tools.items, .skipped = skipped, .revision = self.revision.? };
             cursor = try string(next);
         }
         return error.OutputLimit;
