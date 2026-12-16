@@ -1,4 +1,5 @@
 import json
+import os
 import select
 import signal
 import sys
@@ -69,7 +70,13 @@ if case in ('dropped', 'rpc', 'cancel'):
     sys.exit()
 request('tools/list', idx)
 tool = dict(name='abc', inputSchema={'type': 'object'})
-if case in ('eof', 'ignore-eof'):
+if case in ('eof', 'eof-grandchild', 'ignore-eof'):
+    if case == 'eof-grandchild':
+        pid = os.fork()
+        if pid == 0:
+            time.sleep(10)
+            os._exit(0)
+        mark(pid)
     if case == 'ignore-eof':
         signal.signal(signal.SIGTERM, lambda *_: mark('term'))
     send(reply(idx, {'tools': []}))

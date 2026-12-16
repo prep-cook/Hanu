@@ -272,6 +272,28 @@ test "shutdown: list returns promptly when the server exits on EOF" {
     try f.reaped("eof\n");
 }
 
+test "shutdown: list kills a sleeping grandchild when the server exits on EOF" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const opts = try f.fault("eof-grandchild");
+    const a = f.arena.allocator();
+    _ = try f.cmd.list(a, opts);
+    var lines = std.mem.splitScalar(u8, try f.trace(), '\n');
+    _ = lines.first();
+    const pid = try std.fmt.parseInt(posix.pid_t, lines.next() orelse return error.MissingPid, 10);
+    try t.expect(pid > 1);
+    try f.reaped(try a.print("{d}\neof\n", .{pid}));
+    // The orphan's new parent may need a moment to reap it.
+    for (0..100) |_| {
+        posix.kill(pid, @fromBackingInt(0)) catch |err| switch (err) {
+            error.ProcessNotFound => return,
+            else => return err,
+        };
+        try t.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return error.GrandchildStillAlive;
+}
+
 test "shutdown: list kills and reaps a server that ignores EOF and TERM" {
     var f = Fixture.init();
     defer f.deinit();

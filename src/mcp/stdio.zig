@@ -158,24 +158,46 @@ pub const Connection = struct {
         self.child.stdin.?.close(io);
         self.child.stdin = null;
         const pid = self.child.id.?;
-        if (self.reapWithin(250)) return;
-        posix.kill(-pid, .TERM) catch {};
-        if (self.reapWithin(500)) return;
+        var exited = self.exitedWithin(250) catch return;
+        if (!exited) {
+            posix.kill(-pid, .TERM) catch {};
+            exited = self.exitedWithin(500) catch return;
+        }
+        // The unreaped leader pins the PGID even if only descendants are running.
         posix.kill(-pid, .KILL) catch {};
-        // Child.kill sends only TERM before a blocking wait in Zig 0.17.1.
-        posix.kill(pid, .KILL) catch {};
-        self.child.kill(io);
+        // Shutdown can race setpgid before exec on Linux.
+        if (!exited) posix.kill(pid, .KILL) catch {};
+        _ = self.child.wait(io) catch {};
     }
 
-    // Once waitpid reaps the leader, its PGID is no longer safe to signal.
-    fn reapWithin(self: *Connection, grace_ms: i64) bool {
+    fn exitedWithin(self: *Connection, grace_ms: i64) error{NotChild}!bool {
+        // Darwin sys/wait.h: Zig 0.17.1 exposes only the waitpid flags.
+        const Darwin = struct {
+            const P_PID = 1;
+            const WEXITED = 0x04;
+            const WNOWAIT = 0x20;
+            extern "c" fn waitid(c_int, u32, *c.siginfo_t, c_int) c_int;
+        };
+        const pid = self.child.id.?;
         const end = self.now() + grace_ms;
         while (true) {
-            var status: i32 = undefined;
-            const rc = posix.system.waitpid(self.child.id.?, &status, posix.W.NOHANG);
-            switch (posix.errno(rc)) {
-                .SUCCESS => if (rc != 0) break,
-                .CHILD => break,
+            var info = std.mem.zeroes(posix.siginfo_t);
+            const err = if (posix.SIG == linux.SIG)
+                linux.errno(linux.waitid(.PID, pid, &info, linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT, null))
+            else
+                posix.errno(Darwin.waitid(Darwin.P_PID, @intCast(pid), &info, Darwin.WEXITED | posix.W.NOHANG | Darwin.WNOWAIT));
+            switch (err) {
+                .SUCCESS => {
+                    const observed = if (posix.SIG == linux.SIG) info.fields.common.first.piduid.pid else info.pid;
+                    if (observed == pid) return true;
+                },
+                .CHILD => {
+                    // Without a waitable child neither the PID nor the PGID is safe to signal.
+                    self.child.id = null;
+                    self.child.stdout.?.close(self.cmd.io);
+                    self.child.stdout = null;
+                    return error.NotChild;
+                },
                 .INTR => continue,
                 else => return false,
             }
@@ -183,10 +205,6 @@ pub const Connection = struct {
             if (left <= 0) return false;
             self.cmd.io.sleep(.fromMilliseconds(@min(left, 10)), .awake) catch unreachable;
         }
-        self.child.id = null;
-        self.child.stdout.?.close(self.cmd.io);
-        self.child.stdout = null;
-        return true;
     }
 
     fn check(cmd: *mcp.Command, deadline: i64) !i64 {
