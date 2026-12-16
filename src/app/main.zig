@@ -128,11 +128,21 @@ pub fn main(init: std.process.Init) !u8 {
     if (parsed.cwd) |path| {
         // Everything below (config, prompt, sessions, bash) starts from this directory.
         const dir = std.Io.Dir.cwd().openDir(init.io, path, .{}) catch |err| {
-            std.log.err("cannot enter directory '{f}': {t}", .{ output.safe(path), err });
-            if (parsed.json) try headless.writeStartError(out, err);
-            return 1;
+            const msg = try arena.print("cannot enter directory '{f}': {t}", .{ output.safe(path), err });
+            return reportFailure(parsed.json, out, err, try sourceMessage(arena, parsed, parsed.session, msg));
         };
         defer dir.close(init.io);
+        if (parsed.fork) {
+            const from = std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena) catch |err| return startFailure(parsed.json, out, err);
+            const to = dir.realPathFileAlloc(init.io, ".", arena) catch |err| return startFailure(parsed.json, out, err);
+            if (foreignWorktree(init.io, from, to) catch |err| return startFailure(parsed.json, out, err)) |worktree| {
+                // Resolve -c here, before changing directory, only for the handoff hint.
+                const sid = parsed.session orelse (newest(arena, init.io, init.environ_map, parsed.role, true) catch null);
+                const hint = if (sid) |id| try arena.print("Export a handoff (hanu session export {s} -f md) and start a new session there.", .{id}) else "Start a new session there.";
+                const msg = try arena.print("--fork stays in DIR's project; you are in worktree {f}. {s}", .{ output.safe(worktree), hint });
+                return reportFailure(parsed.json, out, error.CrossWorktree, msg);
+            }
+        }
         std.process.setCurrentDir(init.io, dir) catch |err| return startFailure(parsed.json, out, err);
     }
     const command = parsed.action;
@@ -163,8 +173,13 @@ pub fn main(init: std.process.Init) !u8 {
         try stderr.interface.flush();
         return code;
     }
+    var launch: Launch = .{};
     return switch (command) {
-        .run => runAgent(init, args, parsed, tty, out, &stderr.interface) catch |err| {
+        .run => runAgent(init, args, parsed, tty, out, &stderr.interface, &launch) catch |err| {
+            if (launch.sid) |sid| {
+                if (!launch.started and (parsed.fork or err == error.BaseEnvironmentMismatch or err == error.RecordHashMismatch))
+                    return sessionFailure(arena, sid, parsed.json, out, err);
+            }
             if (err == error.WriteFailed) return err;
             return startFailure(parsed.json, out, err);
         },
@@ -173,28 +188,36 @@ pub fn main(init: std.process.Init) !u8 {
     };
 }
 
-fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer) !u8 {
+fn foreignWorktree(io: std.Io, from: []const u8, to: []const u8) !?[]const u8 {
+    const original = try runtime.worktreeRoot(io, from) orelse return null;
+    const target = try runtime.worktreeRoot(io, to) orelse return original;
+    return if (std.mem.eql(u8, original, target)) null else original;
+}
+
+// Only the frontend knows when startup ends. After that, even a failed
+// turn or a broken output stream must leave the session recoverable.
+const Launch = struct {
+    sid: ?[]const u8 = null,
+    started: bool = false,
+};
+
+fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer, launch: *Launch) !u8 {
     const arena = init.arena.allocator();
-    const session = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role)) orelse {
-        std.log.err("no session to continue in this directory; 'hanu session list' shows them", .{});
-        if (parsed.json) try headless.writeStartError(out, error.SessionNotFound);
-        return 1;
+    const session = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role, parsed.fork)) orelse {
+        return reportFailure(parsed.json, out, error.SessionNotFound, "no session to continue in this directory; 'hanu session list' shows them");
     } else parsed.session;
+    launch.sid = session;
     const prompt = parsed.prompt;
     const json = parsed.json;
     const cfg = try config.resolve(arena, init.io, .cwd(), init.environ_map, parsed.flags, .run);
     if (!sameProject(parsed.resume_project, cfg.session_root)) {
         const msg = "this directory no longer leads to the project /resume checked; run hanu --resume from the session's own directory";
-        std.log.err(msg, .{});
-        if (json) try headless.writeStartMessage(out, error.ProjectMoved, msg);
-        return 1;
+        return reportFailure(json, out, error.ProjectMoved, try sourceMessage(arena, parsed, session, msg));
     }
     const limits: config.Limits = if (parsed.print_once or json) config.runLimits(init.environ_map, parsed.limits) catch |err| {
         if (err == error.BudgetExhausted) return err;
         const msg = try arena.print("invalid value for {s}", .{@errorName(err)});
-        std.log.err("{s}", .{msg});
-        if (json) try headless.writeStartMessage(out, error.InvalidRunLimit, msg);
-        return 2;
+        return reportFailure(json, out, error.InvalidRunLimit, try sourceMessage(arena, parsed, session, msg));
     } else .{};
     const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
     if (limits.hard and limits.max_cost_microusd != null and entry.price == null) return error.CostUnenforceable;
@@ -207,7 +230,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
     const advisor: config.advisor.Override = if (identity.role == .advisor) try config.advisor.load(arena, init.io, cfg.home) else .{};
     const key = if (interactive or prompt != null or json) init.environ_map.get(cfg.settings.api_key_env) orelse "" else "";
     const control = if (!interactive and prompt != null) try runtime.control(prompt.?) else null;
-    if (try checkCredential(key, interactive, json, prompt, control, if (json) out else err_writer)) |code| return code;
+    if (try checkCredential(key, interactive, json, prompt, control, parsed.fork, if (json) out else err_writer)) |code| return code;
     const idx = if (identity.role == .advisor) try config.skills.advisor(arena, init.io, cfg.home) else try config.skills.scan(arena, init.io, .cwd(), cfg.settings.skills_dirs, cfg.home);
     const lines = try idx.forPrompt(arena);
     const source = cfg.settings.worker_api_key_env;
@@ -216,6 +239,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
             error.SameWorkerKey => "worker key equals the parent key",
             error.InvalidConfig => "worker key is unset or empty",
         };
+        if (parsed.fork) return reportFailure(json, out, error.InvalidConfig, try sourceMessage(arena, parsed, session, msg));
         std.log.err("InvalidConfig: {s}", .{msg});
         if (json) try headless.writeStartMessage(out, error.InvalidConfig, msg);
         return 1;
@@ -230,28 +254,42 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
     _ = base.swapRemove(config.default_aa_env);
     _ = base.swapRemove(cfg.settings.aa_api_key_env);
     if (entry.api == null or entry.api == .unknown) std.log.warn("API unconfirmed; assuming Responses", .{});
-    const root = if (session == null) try std.Io.Dir.cwd().createDirPathOpen(init.io, cfg.session_root orelse return error.MissingDataHome, .{ .permissions = .fromMode(0o700) }) else null;
+    if (parsed.fork) try runtime.checkEnvironment(init.gpa, init.io, resumed.?, try runtime.baseHash(init.gpa, &base, identity, legacy));
+    const creating = session == null or parsed.fork;
+    const id = if (creating) parsed.new_id orelse try runtime.inventory.newId(arena, init.io) else session.?;
+    launch.sid = id;
+    const root = if (creating) try std.Io.Dir.cwd().createDirPathOpen(init.io, cfg.session_root orelse return error.MissingDataHome, .{ .permissions = .fromMode(0o700) }) else null;
     defer if (root) |d| d.close(init.io);
-    var random: [16]u8 = undefined;
-    var hex: [32]u8 = undefined;
-    const id = session orelse new: {
-        if (parsed.new_id) |chosen| {
-            root.?.createDir(init.io, chosen, .fromMode(0o700)) catch |err| {
-                if (err != error.PathAlreadyExists) return err;
-                std.log.err("session '{s}' already exists; resume it with --resume {s}", .{ chosen, chosen });
-                if (json) try headless.writeStartError(out, err);
-                return 1;
-            };
-            break :new chosen;
-        }
-        try init.io.randomSecure(&random);
-        hex = std.fmt.bytesToHex(random, .lower);
-        try root.?.createDir(init.io, &hex, .fromMode(0o700));
-        break :new &hex;
+    if (root) |d| d.createDir(init.io, id, .fromMode(0o700)) catch |err| {
+        if (err != error.PathAlreadyExists) return err;
+        const msg = try arena.print("session '{s}' already exists; resume it with --resume {s}", .{ id, id });
+        return reportFailure(json, out, err, msg);
     };
-    const dir = resumed orelse try root.?.openDir(init.io, id, .{ .follow_symlinks = false });
-    defer if (resumed == null) dir.close(init.io);
-    if (parsed.name) |name| try runtime.inventory.writeName(init.io, dir, name);
+    // Arm cleanup only after exclusive creation. Never remove a collision,
+    // a resume target or a session whose frontend has started.
+    defer if (creating and !launch.started) {
+        if (parsed.fork) {
+            root.?.deleteTree(init.io, id) catch |err| std.log.err("cannot remove fork {s}: {t}", .{ id, err });
+        } else {
+            root.?.deleteDir(init.io, id) catch {};
+        }
+    };
+    const dir = if (root) |d| try d.openDir(init.io, id, .{ .follow_symlinks = false }) else resumed.?;
+    defer if (root != null) dir.close(init.io);
+    defer if (creating and !parsed.fork and !launch.started) dir.deleteFile(init.io, runtime.inventory.name_file) catch {};
+    if (creating) if (parsed.name) |name| try runtime.inventory.writeName(init.io, dir, name);
+    if (parsed.fork) {
+        var failure: runtime.ForkFailure = .{};
+        runtime.fork(init.gpa, init.io, resumed.?, session.?, dir, &failure) catch |err| {
+            const cause = switch (err) {
+                error.UnsettledEffects => "source has unsettled effects; settle or /ack-effects in the source first",
+                error.ArchiveSizeMismatch => try arena.print("ArchiveSizeMismatch: {f}", .{output.safe(failure.path[0..failure.len])}),
+                else => @errorName(err),
+            };
+            const msg = try arena.print("cannot fork session {s} into {s}: {s}", .{ session.?, id, cause });
+            return reportFailure(json, out, err, msg);
+        };
+    }
     const opts: runtime.Options = .{
         .interactive = interactive,
         .link = .{
@@ -286,28 +324,23 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
     };
     const cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
     if (has_tui and interactive) {
-        @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{
+        try @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{
             .theme = cfg.settings.theme,
+            .started = &launch.started,
             .config_dir = cfg.config_dir,
             .home = cfg.home,
             .pick = parsed.pick,
             .take_log = takeLog,
             .flush_log = flushLog,
-        }, out, args) catch |err| {
-            // Theme loading precedes session initialization. Only rmdir
-            // our own still-empty directory, never a --resume target.
-            if (err == error.InvalidTheme and session == null) {
-                dir.deleteFile(init.io, runtime.inventory.name_file) catch {};
-                root.?.deleteDir(init.io, id) catch {};
-            }
-            return sessionFailure(arena, id, json, out, err);
-        };
+        }, out, args);
         try out.flush();
         return 0;
     }
     return headless.run(init.gpa, init.io, dir, &base, cwd, opts, .{
         .version = @import("features").version,
         .resumed = session != null,
+        .forked_from = if (parsed.fork) session else null,
+        .started = &launch.started,
         .prompt = prompt,
         .json = json,
         .heartbeat_ms = parsed.heartbeat_ms,
@@ -316,7 +349,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
         .handoff_note = parsed.handoff_note orelse cfg.settings.handoff_note,
         .out = out,
         .err = err_writer,
-    }) catch |err| sessionFailure(arena, id, json, out, err);
+    });
 }
 
 /// Whether this run starts the TUI; `tty` already folds in a build without it.
@@ -339,15 +372,25 @@ fn sameProject(want: ?[]const u8, session_root: ?[]const u8) bool {
     return std.mem.eql(u8, project, std.Io.Dir.path.basename(root));
 }
 
+fn sourceMessage(arena: std.mem.Allocator, parsed: cli.Args, sid: ?[]const u8, msg: []const u8) ![]const u8 {
+    if (parsed.fork and sid != null) return arena.print("session {s}: {s}", .{ sid.?, msg });
+    return msg;
+}
+
 fn sessionFailure(arena: std.mem.Allocator, id: []const u8, json: bool, out: *std.Io.Writer, err: anyerror) !u8 {
     const msg = switch (err) {
         error.BaseEnvironmentMismatch => try arena.print("session {s}: a compared environment variable changed (e.g. PATH, HOME or an API key); restore it or start a new session", .{id}),
         error.RecordHashMismatch => try arena.print("session {s} cannot be resumed (RecordHashMismatch): the journal is damaged or was written by an older Hanu; start a new session", .{id}),
-        else => return err,
+        error.MissingCredential => try arena.print("session {s}: missing credential; no request sent", .{id}),
+        else => try arena.print("session {s}: {t}", .{ id, err }),
     };
+    return reportFailure(json, out, err, msg);
+}
+
+fn reportFailure(json: bool, out: *std.Io.Writer, err: anyerror, msg: []const u8) !u8 {
     std.log.err("{s}", .{msg});
     if (json) try headless.writeStartMessage(out, err, msg);
-    return 1;
+    return headless.startCode(err);
 }
 
 fn startFailure(json: bool, out: *std.Io.Writer, err: anyerror) !u8 {
@@ -366,8 +409,9 @@ fn workerKey(env: *const std.process.Environ.Map, parent: []const u8, source: ?[
     return value;
 }
 
-fn checkCredential(key: []const u8, interactive: bool, json: bool, prompt: ?[]const u8, control: ?runtime.Command, w: *std.Io.Writer) !?u8 {
+fn checkCredential(key: []const u8, interactive: bool, json: bool, prompt: ?[]const u8, control: ?runtime.Command, fork: bool, w: *std.Io.Writer) !?u8 {
     if (key.len != 0 or interactive or control != null or (prompt == null and !json)) return null;
+    if (fork) return error.MissingCredential;
     if (json) {
         try headless.writeStartError(w, error.MissingCredential);
     } else {
@@ -423,8 +467,8 @@ fn columns(io: std.Io, file: std.Io.File) usize {
     return if (rc >= 0 and size.col != 0) size.col else 80;
 }
 
-/// The newest session here that no running Hanu holds, of `role` when one is given.
-fn newest(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, role: ?runtime.Role) !?[]const u8 {
+/// A fork may read a live session. Never even probe its journal lock.
+fn newest(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, role: ?runtime.Role, fork: bool) !?[]const u8 {
     const path = try config.sessionRoot(a, io, .cwd(), env) orelse return error.MissingDataHome;
     const root = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -433,6 +477,11 @@ fn newest(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map,
     defer root.close(io);
     for (try runtime.inventory.list(a, io, root)) |s| {
         if (role != null and s.role != role) continue;
+        if (fork) {
+            // A copy has a journal well before it has a verified publication.
+            if (s.complete and runtime.inventory.validId(s.id)) return s.id;
+            continue;
+        }
         const dir = root.openDir(io, s.id, .{ .follow_symlinks = false }) catch continue;
         defer dir.close(io);
         if (!try runtime.inventory.running(io, dir)) return s.id;
@@ -471,7 +520,7 @@ test "missing credential is one schema-2 start error for prompt and idle JSON" {
     defer out.deinit();
     for ([_]?[]const u8{ null, "hi" }) |prompt| {
         out.clearRetainingCapacity();
-        const code = (try checkCredential("", false, true, prompt, null, &out.writer)).?;
+        const code = (try checkCredential("", false, true, prompt, null, false, &out.writer)).?;
         try t.expectEqual(77, code);
         const text = out.written();
         try t.expectEqual(1, std.mem.count(u8, text, "\n"));
@@ -561,4 +610,23 @@ test "app assembles the headless frontend and runtime" {
     _ = output;
     _ = @import("headless");
     _ = @import("hanu_runtime");
+}
+
+test "-C with --fork refuses another worktree even when .git is a file" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try tmp.dir.createDirPath(t.io, "repo/.git");
+    try tmp.dir.createDirPath(t.io, "repo/sub");
+    try tmp.dir.createDirPath(t.io, "repo/other/deep");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "repo/other/.git", .data = "gitdir: ../.git/worktrees/other" });
+    const repo = try tmp.dir.realPathFileAlloc(t.io, "repo", a);
+    const sub = try tmp.dir.realPathFileAlloc(t.io, "repo/sub", a);
+    const other = try tmp.dir.realPathFileAlloc(t.io, "repo/other/deep", a);
+    try t.expectEqual(null, try foreignWorktree(t.io, sub, repo));
+    try t.expectEqualStrings(repo, (try foreignWorktree(t.io, sub, other)).?);
+    try t.expectEqualStrings(try tmp.dir.realPathFileAlloc(t.io, "repo/other", a), (try foreignWorktree(t.io, other, repo)).?);
 }

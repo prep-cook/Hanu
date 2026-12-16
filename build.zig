@@ -68,6 +68,12 @@ pub fn build(b: *Build) void {
 
     const exe = b.addExecutable(.{ .name = "hanu", .root_module = app });
     b.installArtifact(exe);
+    const fork_test = layer(b, "app/fork_test", target, optimize);
+    const bin = b.addOptions();
+    bin.addOptionPath("hanu", exe.getEmittedBin());
+    fork_test.addOptions("bin", bin);
+    fork_test.addImport("config", config);
+    moduleTest(b, tests, compile_tests, fork_test);
     if (tui_enabled) {
         const step = b.step("tui-probe", "Compile the real interactive executable (never open a TTY)");
         step.dependOn(&exe.step);

@@ -12,9 +12,25 @@ pub fn load(io: Io, start_dir: []const u8, buf: *[limit]u8) !?ProjectInstruction
         defer dir.close(io);
         if (try read(io, dir, buf, parent_levels)) |project| return project;
         path = Io.Dir.path.dirname(path) orelse return null;
-        if (dir.statFile(io, ".git", .{ .follow_symlinks = false })) |git| {
-            if (git.kind == .directory or git.kind == .file) return null;
-        } else |err| if (err != error.FileNotFound) return err;
+        if (try isWorktree(io, dir)) return null;
+    }
+}
+
+fn isWorktree(io: Io, dir: Io.Dir) !bool {
+    const git = dir.statFile(io, ".git", .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return git.kind == .directory or git.kind == .file;
+}
+
+pub fn worktreeRoot(io: Io, start: []const u8) !?[]const u8 {
+    var path = start;
+    while (true) {
+        const dir = try Io.Dir.openDirAbsolute(io, path, .{});
+        defer dir.close(io);
+        if (try isWorktree(io, dir)) return path;
+        path = Io.Dir.path.dirname(path) orelse return null;
     }
 }
 

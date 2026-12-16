@@ -83,6 +83,7 @@ rejects `ui.py`. There is no automatic fallback or skip.
 | `matrix.py hard` | 482 real seconds in Bash to cross `min(soft+480,3300)` before continuation |
 | `fixup.py binary`, `projection`, `signals`, `controls`, `opaque` | byte boundaries, edit size, signal escalation, rejected controls and opaque replay |
 | `fixup.py rewind`, `batch` | observer rejection; substitute the executable from `tests/fixup/observer.zig` |
+| `fork.py` (fast, TUI) | headless fork of a live TUI, separate cache keys, WS continuity and fork refusals |
 | `resume.py` | headless restarts and 12 commands across Bash, partial streams and retry timers |
 | `w3_recovery.py` | real process loss, interrupted batches, partial and failed turns |
 | `w4_budget.py` | full edits, cache accounting, soft budgets, warning colors and PTY restores |

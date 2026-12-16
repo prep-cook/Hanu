@@ -97,6 +97,7 @@ fn sessionCells(a: A, s: inv.Summary, running: ?bool) ![]const Cell {
         .{ .flag = s.complete },
         text(s.git_worktree),
         text(s.git_common_dir),
+        text(s.forked_from),
         if (running) |r| .{ .flag = r } else .none,
     };
     return a.dupe(Cell, if (running == null) cells[0..cli.session_columns.len] else &cells);

@@ -39,7 +39,7 @@ const removed = [_]struct { Text, Text }{
 };
 
 pub const session_columns = [_]Text{ "id", "name", "last_activity", "role", "model", "first_message", "status", "launch_path", "head", "branch", "git_branch", "turns", "complete" };
-const session_show_columns = session_columns ++ [_]Text{ "git_worktree", "git_common_dir", "running" };
+const session_show_columns = session_columns ++ [_]Text{ "git_worktree", "git_common_dir", "forked_from", "running" };
 pub const model_columns = [_]Text{ "id", "availability", "api", "window", "budget", "price", "efforts", "default", "owner", "family", "aa", "conflict", "ambiguous", "notes" };
 const model_defaults = [_]Text{ "id", "availability", "api", "window", "efforts", "default", "aa" };
 pub const skill_columns = [_]Text{ "name", "description", "path" };
@@ -94,7 +94,7 @@ pub fn spec(c: Command) Spec {
             .formats = &table_json,
             .columns = &session_show_columns,
             .brief = "one session's details",
-            .summary = "Show one session: name, role, model, launch path, Git branch and\nworktree, head, turns, and whether a running Hanu holds it.",
+            .summary = "Show one session: name, role, model, launch path, Git branch and\nworktree, fork source, head, turns, and whether a running Hanu holds it.",
             .example = "hanu session show SESSION -f json",
         },
         .session_log => .{
@@ -232,6 +232,7 @@ pub const Args = struct {
     session: ?Text = null,
     /// -c: continue the newest session of the directory.
     cont: bool = false,
+    fork: bool = false,
     name: ?Text = null,
     new_id: ?Text = null,
     prompt: ?Text = null,
@@ -264,6 +265,7 @@ const Option = enum {
     literal,
     once,
     resume_id,
+    fork,
     events,
     max_turns,
     max_cost,
@@ -311,7 +313,7 @@ const option_list = [_]struct { Text, Option }{
     .{ "--context-window", .value },            .{ "--context-budget", .value }, .{ "--ws-soft-ttl-s", .value },   .{ "--ws-idle-ttl-s", .value },
     .{ "--max-turns", .max_turns },             .{ "--max-cost", .max_cost },    .{ "--timeout", .timeout },       .{ "--hard-limits", .hard_limits },
     .{ "--heartbeat", .heartbeat },             .{ "--handoff", .handoff },      .{ "--no-handoff", .no_handoff }, .{ "--handoff-note", .handoff_note },
-    .{ "--no-handoff-note", .no_handoff_note },
+    .{ "--no-handoff-note", .no_handoff_note }, .{ "--fork", .fork },
 };
 const options = std.StaticStringMap(Option).initComptime(option_list);
 
@@ -329,6 +331,7 @@ const Usage = error{
     InvalidName,
     MisplacedOption,
     ResumeNeedsId,
+    ForkNeedsSource,
     MissingOptionValue,
     DuplicateOption,
     ConflictingOptions,
@@ -407,7 +410,7 @@ fn allows(x: Ctx, opt: Option) bool {
     const s: ?Spec = if (x.command) |c| spec(c) else null;
     const catalog = if (s) |v| v.catalog else false;
     return switch (opt) {
-        .literal, .once, .events, .resume_id, .cont, .name, .session_id, .max_turns, .max_cost, .timeout, .hard_limits => run,
+        .literal, .once, .events, .resume_id, .cont, .fork, .name, .session_id, .max_turns, .max_cost, .timeout, .hard_limits => run,
         .heartbeat, .handoff, .no_handoff, .handoff_note, .no_handoff_note => run,
         .c_short => run or (s != null and s.?.columns.len != 0),
         .column => s != null and s.?.columns.len != 0,
@@ -423,7 +426,7 @@ fn allows(x: Ctx, opt: Option) bool {
 
 fn takesValue(x: Ctx, opt: Option) bool {
     return switch (opt) {
-        .events, .hard_limits, .offline, .refresh, .boolean, .project, .cont, .help, .version => false,
+        .events, .hard_limits, .offline, .refresh, .boolean, .project, .cont, .fork, .help, .version => false,
         .no_handoff, .handoff_note, .no_handoff_note => false,
         .c_short => x.action != .run,
         else => true,
@@ -569,7 +572,7 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
         if (!allows(x, opt)) return error.UnknownOption;
         const canonical = if (opt == .c_short) Option.cont else opt;
         const single = switch (canonical) {
-            .model, .effort, .once, .resume_id, .cont, .name, .session_id, .max_turns, .max_cost, .timeout, .hard_limits => true,
+            .model, .effort, .once, .resume_id, .cont, .fork, .name, .session_id, .max_turns, .max_cost, .timeout, .hard_limits => true,
             .heartbeat, .handoff => true,
             else => false,
         };
@@ -583,6 +586,10 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
             },
             .events => {
                 args.json = true;
+                continue;
+            },
+            .fork => {
+                args.fork = true;
                 continue;
             },
             .cont => {
@@ -665,8 +672,10 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
             return error.UnexpectedArgument;
         };
     }
+    if (args.fork and !args.cont and args.session == null) return error.ForkNeedsSource;
     const conflicts = [_][2]Option{ .{ .cont, .resume_id }, .{ .name, .resume_id }, .{ .session_id, .resume_id }, .{ .name, .cont }, .{ .session_id, .cont }, .{ .hard_limits, .handoff_note } };
     for (conflicts) |pair| if (seen.contains(pair[0]) and seen.contains(pair[1])) {
+        if (args.fork and (pair[0] == .name or pair[0] == .session_id)) continue;
         diag.arg = spelled.get(pair[0]);
         diag.other = spelled.get(pair[1]);
         return error.ConflictingOptions;
@@ -885,6 +894,7 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
         error.InvalidDuration => try w.print("error: invalid duration '{f}': use a whole number followed by s, m, h, d or w, like 30d\n", .{quoted(d.arg)}),
         error.InvalidName => try w.print("error: invalid session name '{f}': use " ++ runtime.inventory.name_rule ++ "\n", .{quoted(d.arg)}),
         error.MisplacedOption => try w.print("error: '{s}' must come first, as in 'hanu -C DIR session list'\n", .{d.arg}),
+        error.ForkNeedsSource => try w.writeAll("error: '--fork' requires --resume SID or -c\n"),
         error.ResumeNeedsId => try w.writeAll("error: '--resume' needs a session id; 'hanu session list' shows the sessions here\n"),
         error.MissingOptionValue => try w.print("error: option '{f}' needs a value\n", .{quoted(d.arg)}),
         error.DuplicateOption => if (eq(u8, d.arg, "-p") or eq(u8, d.arg, "--") or !std.mem.startsWith(u8, d.arg, "-"))
@@ -1074,6 +1084,7 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\Sessions (kept per launch directory; -C DIR picks another)
     \\  hanu -c                              continue the newest session here
     \\  hanu --resume SID                    resume a session
+    \\  hanu --resume SID --fork             copy history into a new session; files stay shared
     \\  hanu --resume SID -p '/rewind ID'    rewind without the TUI (also /branch, /clear)
     \\  hanu session list | show SID | log SID | export SID
     \\  hanu session rm SID | prune --older 30d
@@ -1126,6 +1137,8 @@ const chat_options =
     \\  --handoff-note | --no-handoff-note  request a note at a soft limit (default off)
     \\  --resume [SESSION]     resume a session; without one, pick it from a list
     \\  -c, --continue         resume the newest session of this directory
+    \\  --fork                 with --resume SID or -c, copy history into a new session
+    \\                         Both sessions edit the same files.
     \\  -n, --name NAME        name a new session (shown by 'hanu session list')
     \\  --session-id ID        choose a new session's id (letters, digits, - and _)
     \\  --model ID  --effort LEVEL (alias --reasoning-effort)
@@ -1791,4 +1804,21 @@ test "help lists every HANU_* setting and the user-only keys" {
     try t.expect(std.mem.indexOf(u8, help(.{ .verb = .agent }), "themes/<name>.json") == null);
     // Every user-only key in config is listed in the help line and refused by set --project.
     for (config.keys) |k| if (k.user_only) try t.expect(std.mem.indexOf(u8, help(.top), k.name) != null);
+}
+
+test "--fork requires a source and gives the new session its own name and id" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const p = try testParse(a, &.{ "hanu", "--resume", "old", "--fork", "-n", "trial", "--session-id", "new" }, true);
+    try t.expectEqualStrings("old", p.session.?);
+    try t.expectEqualStrings("new", p.new_id.?);
+    try t.expectEqualStrings("trial", p.name.?);
+    const recent = try testParse(a, &.{ "hanu", "--fork", "-c", "--session-id", "fork", "-n", "saved" }, false);
+    try t.expect(recent.cont and recent.fork and p.fork);
+    try t.expectError(error.ForkNeedsSource, testParse(a, &.{ "hanu", "--fork" }, true));
+    try t.expectError(error.ForkNeedsSource, testParse(a, &.{ "hanu", "--resume", "--fork" }, true));
+    try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "--resume", "old", "--fork", "-c" }, false));
+    try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "-c", "--fork", "--fork" }, false));
 }
