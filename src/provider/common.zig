@@ -1,9 +1,117 @@
-//! Provider-private history. The journal hash covers both producer and payload.
+//! Shared request projection, Bash contract and per-attempt results for API codecs.
 const std = @import("std");
 const m = @import("hanu_model");
 const A = std.mem.Allocator;
 const Blob = m.context.ResolvedBlob;
+const eq = std.mem.eql;
 
+pub const Usage = struct {
+    input_tokens: u64,
+    output_tokens: u64,
+    total_tokens: ?u64 = null,
+    input_tokens_details: ?struct { cached_tokens: ?u64 = null } = null,
+    output_tokens_details: ?struct { reasoning_tokens: u64 = 0 } = null,
+
+    pub fn validate(u: Usage) !void {
+        const total = try std.math.add(u64, u.input_tokens, u.output_tokens);
+        if ((u.cachedTokens() orelse 0) > u.input_tokens or (u.output_tokens_details != null and u.output_tokens_details.?.reasoning_tokens > u.output_tokens) or (u.total_tokens != null and u.total_tokens.? != total)) return error.InvalidUsage;
+    }
+
+    pub fn snapshot(u: Usage) m.MeterSnapshot {
+        return .{ .input = u.input_tokens, .cached = u.cachedTokens() orelse 0, .output = u.output_tokens, .context = u.input_tokens };
+    }
+
+    pub fn cachedTokens(u: Usage) ?u64 {
+        return if (u.input_tokens_details) |d| d.cached_tokens else null;
+    }
+};
+
+pub const Input = struct {
+    producer: ?Producer = null,
+    background: []const m.BackgroundResult = &.{},
+    history: []const m.context.Row = &.{},
+    blobs: []const m.context.ResolvedBlob = &.{},
+    messages: []const []const u8 = &.{},
+    instructions: []const u8 = "",
+    model: []const u8,
+    cache_key: ?[]const u8 = null,
+    effort: []const u8 = "medium",
+    store: bool = false,
+};
+
+pub const FailureCode = enum {
+    unknown,
+    rate_limit_exceeded,
+    server_error,
+    overloaded,
+    auth_unavailable,
+    websocket_connection_limit_reached,
+    previous_response_not_found,
+};
+
+pub const Complete = struct { model: m.ModelTurn, blobs: []const m.context.ResolvedBlob, usage: Usage };
+pub const Notice = union(enum) { text: []const u8, reasoning: []const u8, ready: m.Call };
+// Invalid usage affects accounting, not the provider's failure or retry decision.
+pub const FailedUsage = error{InvalidUsage}!?Usage;
+
+pub const Update = union(enum) { ignored, none, notice: Notice, completed: Complete, failed: struct { code: FailureCode, status: u16, incomplete: bool } };
+
+pub const item_limit = 1024;
+
+pub fn countPayload(bytes: *usize, len: usize) !void {
+    if (len > 1024 * 1024 or bytes.* + len > 16 * 1024 * 1024) return error.StreamLimit;
+    bytes.* += len;
+}
+
+pub const bash_description = "Run a shell command and return its bounded output.";
+
+pub const ArgSchema = .{
+    .type = "object",
+    .properties = .{
+        .command = .{ .type = "string" },
+        .timeout_s = .{
+            .type = "integer",
+            .minimum = 1,
+            .maximum = 86400,
+        },
+        .cwd = .{ .type = "string" },
+    },
+    .required = .{"command"},
+    .additionalProperties = false,
+};
+
+// Legacy JSON byte arrays can decode to non-UTF-8 slices. Wire text must stay a string.
+pub fn wireText(a: A, bytes: []const u8) ![]const u8 {
+    if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
+    return a.print("{f}", .{std.unicode.fmtUtf8(bytes)});
+}
+
+pub fn rows(a: A, bytes: []const u8, tail: ?usize) ![]const m.context.Row {
+    var out: std.ArrayList(m.context.Row) = .empty;
+    var lines = std.mem.splitBackwardsScalar(u8, std.mem.trimEnd(u8, bytes, "\n"), '\n');
+    while (out.items.len < (tail orelse std.math.maxInt(usize))) {
+        const line = lines.next() orelse break;
+        if (line.len != 0) {
+            const row = try std.json.parseFromSliceLeaky(m.context.Row, a, line, .{});
+            try row.checkSpelling(line);
+            try out.append(a, row);
+        }
+    }
+    if (tail) |n| if (n != out.items.len) return error.InvalidContinuation;
+    std.mem.reverse(m.context.Row, out.items);
+    return out.items;
+}
+
+pub fn asCall(a: A, call_id: ?[]const u8, name: ?[]const u8, args: []const u8) !m.Call {
+    const id = call_id orelse return error.InvalidCall;
+    if (id.len == 0 or id.len > 256 or !eq(u8, name orelse "", "bash")) return error.InvalidCall;
+    const command = try std.json.parseFromSliceLeaky(m.CommandSpec, a, args, .{});
+    if (command.timeout_s == 0 or command.timeout_s > 86400 or std.mem.findScalar(u8, command.command, 0) != null) return error.InvalidArguments;
+    if (command.cwd) |p| if (p.len == 0 or std.mem.findScalar(u8, p, 0) != null) return error.InvalidArguments;
+    return .{ .call_id = id, .args = command };
+}
+
+// The journal hash covers both producer and payload.
 pub const Producer = struct {
     api: []const u8,
     fingerprint: m.BlobHash,
