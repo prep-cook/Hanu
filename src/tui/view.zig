@@ -16,6 +16,7 @@ const Editor = @import("input.zig").Editor;
 const cells = @import("cells.zig");
 const Popup = @import("slash.zig").Popup;
 const Todo = @import("todo.zig");
+const UsageRow = @import("usage.zig").Row;
 const Block = cells.Block;
 /// A held log line, worded as std.log words it.
 pub const Notice = struct { level: std.log.Level, text: []const u8 };
@@ -61,9 +62,7 @@ graphics: ?*media.Graphics = null,
 role: m.Role = .agent,
 version: []const u8 = "",
 model: []const u8,
-/// The model the session started with, as its root records: /usage credits
-/// the session's usage to it until responses record their own model.
-start_model: Bytes = .empty,
+usage_rows: std.ArrayList(UsageRow) = .empty,
 effort: []const u8,
 branch: Bytes = .empty,
 mutex: Io.Mutex = .init,
@@ -257,10 +256,12 @@ pub fn deinit(s: *View) void {
     s.todo.deinit(s.a);
     s.titles.deinit(s.a);
     s.followed.raw.deinit(s.a);
-    inline for (.{ "state_record", "start_model", "branch", "cwd", "pending", "hint", "problem", "done_msg", "retry_reason" }) |f| @field(s, f).deinit(s.a);
+    s.usage_rows.deinit(s.a);
+    inline for (.{ "state_record", "branch", "cwd", "pending", "hint", "problem", "done_msg", "retry_reason" }) |f| @field(s, f).deinit(s.a);
 }
 
 pub fn clearHistory(s: *View) void {
+    UsageRow.clear(&s.usage_rows, s.a);
     s.selection = .{};
     s.laid_blocks = 0;
     for (s.blocks.items) |*b| b.free(s.a);
@@ -849,6 +850,12 @@ fn dropUnpublished(s: *View) void {
     };
 }
 
+pub fn includeUsage(s: *View, node: *const m.EventNode) !void {
+    if (node.kind != .model_turn) return;
+    const turn = node.kind.model_turn;
+    if (turn.status == .completed) (try UsageRow.get(&s.usage_rows, s.a, turn.model)).add(turn.usage);
+}
+
 /// Rebuild the cells from the lineage: under the session header at start,
 /// under a divider after a change of head or branch.
 pub fn restore(s: *View, r: *rt) !void {
@@ -871,6 +878,7 @@ pub fn restore(s: *View, r: *rt) !void {
     defer ar.deinit();
     const a = ar.allocator();
     for (try r.session.tree().lineage(a, r.session.meta.head)) |node| {
+        try s.includeUsage(node);
         if (node.kind == .context_edit) {
             try s.update(.{ .context_edited = try r.session.editSummary(node.id) });
         } else try s.restoreNode(a, node.kind);
@@ -995,7 +1003,7 @@ pub fn replay(s: *View, nodes: []const *const m.EventNode) !void {
 
 fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
     switch (kind) {
-        .session_init => |init| try put(s.a, &s.start_model, init.model),
+        .session_init => {},
         .background_result => |result| try s.update(.{ .background_result = result }),
         .user_message => |u| try s.update(.{ .user = u.text }),
         .context_edit => unreachable,
@@ -3040,6 +3048,21 @@ test "a log line is painted by its level: warning, error, or muted" {
     }
 }
 
+test "usage rows own their names until history is cleared or the view closes" {
+    const t = std.testing;
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    var name = "first".*;
+    const node: m.EventNode = .{ .id = @fromBackingInt(1), .parent_id = .root, .kind = .{ .model_turn = .{ .model = &name } } };
+    try ui.includeUsage(&node);
+    name = "other".*;
+    try t.expectEqualStrings("first", ui.usage_rows.items[0].model);
+    ui.clearHistory();
+    try ui.includeUsage(&node);
+    try t.expectEqual(1, ui.usage_rows.items.len);
+    try t.expectEqualStrings("other", ui.usage_rows.items[0].model);
+}
+
 test "startup notices sit under the header, indented like other cells, once" {
     const t = std.testing;
     const Observer = struct {
@@ -3522,13 +3545,4 @@ test "inline: nothing commits before its batch is published, a same-head reconci
     const partial = try committedText(a, &ui);
     try t.expectEqual(1, mem.count(u8, partial, "◆ part"));
     try t.expectEqual(1, mem.count(u8, partial, "Thought"));
-}
-
-test "the session's recorded start model is kept for /usage" {
-    const t = std.testing;
-    var s: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "now", .effort = "low" };
-    defer s.deinit();
-    const root: m.EventNode = .{ .id = .root, .parent_id = null, .kind = .{ .session_init = .{ .initial_shell = .{ .cwd = "/" }, .base_env_hash = m.BlobHash.of(""), .model = "start", .prompt_hash = m.BlobHash.of("") } } };
-    try s.replay(&.{&root});
-    try t.expectEqualStrings("start", s.start_model.items);
 }

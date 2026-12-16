@@ -208,6 +208,13 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
         },
         else => {
             const serial = if (s.overlay) |*o| o.focusedCall() else null;
+            if (e == .published) {
+                var walk = s.engine.session.tree().ancestors(e.published);
+                while (try walk.next()) |node| {
+                    if (node.id == s.view.head) break;
+                    try s.view.includeUsage(node);
+                }
+            }
             try s.view.update(e);
             if (e == .tool_summary) try s.readTodo();
             if (s.overlay) |*o| switch (e) {
@@ -4272,6 +4279,38 @@ test "/resume on a short screen takes the whole screen; the preview still takes 
     try t.expect(!vx.state.alt_screen and !vx.state.mouse);
 }
 
+test "Session keeps separate usage rows for restored and newly published models" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(a);
+    var opts = edit_opts;
+    opts.model = "first";
+    {
+        var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+        defer r.deinit();
+        _ = try r.session.commit(try r.session.begin(a, .human), &.{.{ .model_turn = .{ .model = opts.model, .usage = .{ .cost_microusd = 13 } } }}, 1);
+    }
+    opts.model = "second";
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, true, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    s.view.model = opts.model;
+    try s.view.restore(&r);
+    const result = try r.session.commit(try r.session.begin(a, .human), &.{.{ .model_turn = .{ .model = opts.model, .usage = .{ .cost_microusd = 26 } } }}, 2);
+    try observe(&s, .{ .published = result.head });
+    const rows = s.view.usage_rows.items;
+    try t.expectEqual(2, rows.len);
+    try t.expectEqualStrings("first", rows[0].model);
+    try t.expectEqual(13, rows[0].cost);
+    try t.expectEqualStrings("second", rows[1].model);
+    try t.expectEqual(26, rows[1].cost);
+}
+
 test "/cost opens /usage as a bottom panel; Stats reads every project's sessions on a worker and counts a corrupt one" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -4296,7 +4335,7 @@ test "/cost opens /usage as a bottom panel; Stats reads every project's sessions
         defer r.deinit();
         _ = try r.session.commit(try r.session.begin(a, .human), &.{
             .{ .user_message = .{ .text = "go" } },
-            .{ .model_turn = .{ .assistant_text = "done", .usage = .{ .input = 1000, .cached = 400, .output = 100, .cost_microusd = f.cost } } },
+            .{ .model_turn = .{ .model = f.model, .assistant_text = "done", .usage = .{ .input = 1000, .cached = 400, .output = 100, .cost_microusd = f.cost } } },
         }, now - 1000);
     }
     const broken = try tmp.dir.createDirPathOpen(t.io, "sessions/beta/broken", .{});

@@ -226,6 +226,7 @@ def drops():
                 return one('ok',answer('complete'))
             with Lab(name,reply,mode=mode,retry=({'retry_on_midstream_drop':True} if opt else {})) as lab:
                 log=lab.cli('-p','run','--json-events',code=int(not opt));m,ctx,h=lab.snapshot(locate(log[0]['start']['session_id']),'end');turns=events(h,'model_turn');ts=events(h,'tool_exec');assert any('tool_ready' in x for x in log)
+                assert all(x['model'] == 'fixture' for x in turns), turns
                 if opt: assert before==[False] and mark.read_text()=='x' and len(ts)==1 and len(lab.wires)==3 and all(x['status']=='completed' for x in turns)
                 else: assert not mark.exists() and len(ts)==0 and len(lab.wires)==1 and turns[-1]['status']=='incomplete' and ctx==''
                 fact(f'{name}: requests={len(lab.wires)} premature=0, executions={len(ts)}, model_status={[x["status"] for x in turns]}')

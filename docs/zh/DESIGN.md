@@ -112,7 +112,7 @@ graph TB
 |---|---|
 | `session_init` | 初始 `ShellSnapshot`、启动环境中稳定变量的指纹、模型名和系统提示哈希 |
 | `user_message` | 文本以及来源 `prompt` 或 `steer` |
-| `model_turn` | 回答、推理摘要、工具调用、opaque blob 哈希、usage、`completed` / `incomplete` |
+| `model_turn` | `model`（请求中指定、用于计费的模型）、回答、推理摘要、工具调用、opaque blob 哈希、usage、`completed` / `incomplete` |
 | `tool_exec` | `call_id`、命令、实际 cwd、退出/超时/取消状态、头尾文本、字节数、归档路径/完整性、耗时、可选下一份 shell 快照 |
 | `context_edit` | `prev_hash` 与新基线的 `snapshot_blob`（也是编辑后的哈希） |
 | `background_result` | 宿主 ID、来源 head、分支 SHA-256、终态/退出码、耗时、观察/保存字节、可空相对归档及完整性；不含命令、输出或 shell |
@@ -199,7 +199,7 @@ graph TB
 
 `meta.json` 的遥测字段是 `status`（状态标签）、`turn_count`、`usage`（含 `cost_microusd`）、`context_edits`、`cwd`；初始模型名在 `session_init`。恢复时先验证日志、已发布边界和环境指纹，再修复半行并按所选谱系重建投影和遥测。
 
-注册批将最多四项 `pending_bg`（槽号、ID、来源 epoch/head/分支、超时、命令摘要、取消标记）和 head 一次发布，之后才启动。无活动 Guard 和前台 intent、head 已闭合时按槽批量提交纯结果，与移除对应 pending 同一发布点。普通提交不清后台。旧五种节点的哈希编码不变；支持新读旧，不保证旧版能读新增记录。
+注册批将最多四项 `pending_bg`（槽号、ID、来源 epoch/head/分支、超时、命令摘要、取消标记）和 head 一次发布，之后才启动。无活动 Guard 和前台 intent、head 已闭合时按槽批量提交纯结果，与移除对应 pending 同一发布点。普通提交不清后台。如果 `model_turn` 记录缺少 `model` 字段，日志就无法通过哈希校验。遇到 `RecordHashMismatch` 时，`--resume` 提示日志可能已损坏或由旧版 Hanu 写入，建议新建会话。
 
 `hanu session log <sid>` 只按项目路径定位会话，不加载模型/重试配置，不用凭据。它读取 meta，顺扫并校验日志至已发布 head，再按父链从根输出 JSONL；**不是 O(1) 查询**，不会修日志尾部、改草稿或占用写锁。
 
@@ -390,7 +390,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 | `/bg`、`/bg ls`、`/bg cancel ID`、`/bg cancel all` | 交互 Advisor 列槽和最近 16 个结果，或立即请求停止；all 同时禁止本批继续注册。状态栏空位显示 `bg` 数量，`/pager bg-…` 查看对应归档 |
 | `/segment`、`/clear`、`/cancel` | 保持 head 并重置段；回到根；取消当前轮。都不撤销工作区文件 |
 | `/compact [focus]` | 在历史末尾发送一条普通用户消息，请模型改写 `$HANU_CONTEXT_FILE` 来压缩上下文；带参数时附加 `Keep what matters for: <focus>`。宿主不做摘要，不改写历史，也不改系统提示。忙时与键入的消息一样排队 |
-| `/usage`、`/cost` | 打开与 `/resume` 选择器相同布局的底部面板（顶部 `▔` 边线，上方保留会话头；剩余不足 12 行时占满整屏），含 `Session` 和 `Stats` 两页：`←`/`→` 或 `Tab` 切换，`↑`/`↓`、`PgUp`/`PgDn`、`Home`、`End` 滚动，`Esc` 或 `q` 关闭。Session 直接读取视图计量值，与进度面板的数字同源，不另行累加：费用（按限额输出的格式显示精确金额；有响应缺少目录单价时显示 `—`，供应商未报告缓存用量时带 `~`）、缓存命中率（缓存 token 除以输入 token）、已完成响应数，以及会话根节点记录的模型的一行；模型没有单价时加注 `* no price for MODEL; set it in the model catalog`，本次运行换用其他模型时加注 `model changed on resume; usage is shown under MODEL`。Hanu 每个会话只记录一个模型，不记录等待供应商的时间和会话开始时间，`--max-cost` 也只用于无界面模式，所以面板只有一行模型，不显示 API 时间、墙钟时间和上限。Stats 按 `/resume` 中 `Ctrl+A` 的方式列出会话根目录下的全部会话，在一个工作线程上逐条读取每个日志，只保留合计（读完前显示 `loading…`，关闭或重新打开面板会取消读取），统计所有分支上已完成的响应，按根节点记录的模型归类。因此 Stats 统计日志记录的响应，包括已回退的分支；运行限额还计入失败尝试报告的用量，这部分不写入日志。含坏行的日志跳过并计数（`2 sessions unreadable`）；未以换行结尾的最后一行是运行中的 Hanu 尚未写完的记录，直接跳过。页面显示最近 52 周的热力图，每个 UTC 日一格，按输入加输出 token 着色（无用量为 `·`，`░▒▓█` 按当日用量占最高一日的四分位），宽度不足 60 列时省略；其下是会话数、活跃天数、总费用（范围内没有任何响应有单价时显示 `—`），以及每个模型的输入、缓存、输出 token、费用和占比。`r` 按响应时间在全部时间、7 天和 30 天之间切换。窄面板按宽度截断模型名，先省略占比列，再省略缓存列。 |
+| `/usage`、`/cost` | 打开与 `/resume` 选择器相同布局的底部面板（顶部 `▔` 边线，上方保留会话头；剩余不足 12 行时占满整屏），含 `Session` 和 `Stats` 两页：`←`/`→` 或 `Tab` 切换，`↑`/`↓`、`PgUp`/`PgDn`、`Home`、`End` 滚动，`Esc` 或 `q` 关闭。Session 直接读取视图计量值，与进度面板的数字同源，不另行累加：费用（按限额输出的格式显示精确金额；有响应缺少目录单价时显示 `—`，供应商未报告缓存用量时带 `~`）、缓存命中率（缓存 token 除以输入 token）、已完成响应数，按模型分行列出当前谱系的用量；模型没有单价时加注 `* no price for MODEL; set it in the model catalog`。会话导出的 JSON 在 `usage_by_model` 中按模型汇总同一批响应。Stats 按 `/resume` 中 `Ctrl+A` 的方式列出会话根目录下的全部会话，在一个工作线程上逐条读取每个日志，只保留合计（读完前显示 `loading…`，关闭或重新打开面板会取消读取），统计所有分支上已完成的响应，按每条响应记录的模型归类。因此 Stats 统计日志记录的响应，包括已回退的分支；运行限额还计入失败尝试报告的用量，这部分不写入日志。含坏行的日志跳过并计数（`2 sessions unreadable`）；未以换行结尾的最后一行是运行中的 Hanu 尚未写完的记录，直接跳过。页面显示最近 52 周的热力图，每个 UTC 日一格，按输入加输出 token 着色（无用量为 `·`，`░▒▓█` 按当日用量占最高一日的四分位），宽度不足 60 列时省略；其下是会话数、活跃天数、总费用（范围内没有任何响应有单价时显示 `—`），以及每个模型的输入、缓存、输出 token、费用和占比。`r` 按响应时间在全部时间、7 天和 30 天之间切换。窄面板按宽度截断模型名，先省略占比列，再省略缓存列。 |
 | `/theme [name]` | 指定或重载主题。省略参数按 `main` → `moon` → `dawn` → `mist` → 按名称排序的用户主题循环。Tab 补全使用同一列表（去重，最多 64 项）；只在本地重绘，不入队、不写会话或配置 |
 | `/context`、`/skill NAME`、`/help` | 查看已提交投影；请求模型使用已索引的 Skill；查看交互帮助 |
 | `/retry [on\|off\|status]` | 切换或查询当前自动重试策略 |

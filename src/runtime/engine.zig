@@ -655,11 +655,17 @@ fn attemptUsage(result: anyerror!tr.Outcome, sent: bool, price: ?m.Price) ?m.Met
 }
 
 fn charge(r: *Runtime, job: *ModelJob) void {
-    const u = attemptUsage(job.out, job.sent.load(.acquire), r.opts.price) orelse return;
+    const usage = attemptUsage(job.out, job.sent.load(.acquire), r.opts.price);
     const complete = if (job.out) |*out| blk: {
-        if (out.* == .complete) out.complete.model.usage = u;
+        const turn = switch (out.*) {
+            .complete => |*v| &v.model,
+            .failed => |*f| &f.partial,
+        };
+        turn.model = r.opts.model;
+        if (out.* == .complete) turn.usage = usage.?;
         break :blk out.* == .complete;
     } else |_| false;
+    const u = usage orelse return;
     r.spend.include(u, complete);
     if (r.observer.turn_meter) |meter| meter.include(u, complete);
     r.publishUsage(.running);
@@ -1765,6 +1771,25 @@ test "reported usage on failed and incomplete attempts overrides status and char
 
 const ledgerOpts: Options = .{ .model = "fixture", .session_id = "sid", .link = .{ .url = "http://fixture.invalid", .key = "fixture" } };
 
+test "failed usage counts toward run limits but not the partial journal entry" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var opts = ledgerOpts;
+    opts.price = .{ .input = m.Price.scale, .output = m.Price.scale };
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var job: ModelJob = undefined;
+    job.sent = .init(true);
+    job.out = .{ .failed = .{ .why = .{ .kind = .incomplete }, .partial = .{ .status = .incomplete }, .usage = .{ .input_tokens = 3, .output_tokens = 1 } } };
+    r.charge(&job);
+    const partial = (try job.out).failed.partial;
+    try t.expectEqual(4, r.spend.cost_microusd.?);
+    try t.expectEqualStrings(opts.model, partial.model);
+    try t.expectEqualDeep(m.MeterSnapshot{}, partial.usage);
+}
+
 test "each charge replaces one private run file; resume preserves the previous exit" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -2029,6 +2054,36 @@ const TestPeer = struct {
         return body;
     }
 };
+
+test "resumed responses record the model sent and its price" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(a);
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    var opts = ledgerOpts;
+    opts.link.mode = .sse;
+    opts.link.url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
+    for ([_][]const u8{ "first", "second" }, 1..) |model, rate| {
+        opts.model = model;
+        opts.price = .{ .input = rate * m.Price.scale, .output = m.Price.scale };
+        var r = try init(t.allocator, t.io, tmp.dir, &env, "/", opts, rate != 1, .{});
+        defer r.deinit();
+        var peer = try t.io.concurrent(TestPeer.receive, .{ &listener, a, "" });
+        defer _ = peer.cancel(t.io) catch {};
+        try r.run(.human, "go");
+        const wire = try std.json.parseFromSliceLeaky(struct { model: []const u8 }, a, try peer.await(t.io), .{ .ignore_unknown_fields = true });
+        const turn = (try r.session.tree().get(r.session.meta.head)).kind.model_turn;
+        try t.expectEqualStrings(model, wire.model);
+        try t.expectEqualStrings(wire.model, turn.model);
+        try t.expectEqual(rate + 1, turn.usage.cost_microusd.?);
+    }
+}
 
 test "session prompt hash and actual request instructions agree on the host OS" {
     const t = std.testing;

@@ -497,12 +497,14 @@ pub const Export = struct {
     branch: ?[]const u8,
     head: ?u64,
     usage: ?m.MeterSnapshot,
+    usage_by_model: std.json.ArrayHashMap(m.Spend),
     commands: []const Command,
     last_answer: ?[]const u8,
     incomplete: []const Bad,
 };
 
 pub fn exportOf(a: A, id: []const u8, sv: *const Salvage) !Export {
+    var usage_by_model: std.json.ArrayHashMap(m.Spend) = .{};
     var commands: std.ArrayList(Command) = .empty;
     var answer: ?[]const u8 = null;
     var marked: ?usize = null;
@@ -524,8 +526,13 @@ pub fn exportOf(a: A, id: []const u8, sv: *const Salvage) !Export {
                 .duration_ms = tool.duration_ms,
                 .log_incomplete = tool.log_incomplete,
             }),
-            .model_turn => |turn| if (turn.assistant_text.len != 0) {
-                answer = turn.assistant_text;
+            .model_turn => |turn| {
+                if (turn.assistant_text.len != 0) answer = turn.assistant_text;
+                if (turn.status == .completed) {
+                    const row = try usage_by_model.map.getOrPut(a, turn.model);
+                    if (!row.found_existing) row.value_ptr.* = .{};
+                    row.value_ptr.include(turn.usage, true);
+                }
             },
             else => {},
         }
@@ -543,6 +550,7 @@ pub fn exportOf(a: A, id: []const u8, sv: *const Salvage) !Export {
         .branch = if (md) |v| v.branch else null,
         .head = if (md) |v| @backingInt(v.head) else null,
         .usage = if (md) |v| v.usage else null,
+        .usage_by_model = usage_by_model,
         .commands = commands.items,
         .last_answer = answer,
         .incomplete = sv.bad,
@@ -635,6 +643,14 @@ pub fn render(w: *Io.Writer, e: Export, markdown: bool) !void {
     try heading(w, e, e.status orelse "unknown");
     try w.print("- Launch path: {s}\n- Role: {s}\n- Model: {s}\n", .{ e.launch_path orelse "unknown", if (e.role) |r| @tagName(r) else "unknown", e.model orelse "unknown" });
     if (e.usage) |u| try w.print("- Usage: {d} turns; tokens in {d}, cached {d}, out {d}\n", .{ u.turn, u.input, u.cached, u.output });
+    var rows = e.usage_by_model.map.iterator();
+    while (rows.next()) |row| {
+        const u = row.value_ptr;
+        var buf: [24]u8 = undefined;
+        try w.writeAll("  - ");
+        try escaped(w, row.key_ptr.*);
+        try w.print(": {d} turns; tokens in {d}, cached {d}, out {d}; cost {s}{s}\n", .{ u.turns, u.input, u.cached, u.output, if (u.estimated) "~" else "", m.feedback.dollars(&buf, u.cost_microusd) });
+    }
     try tail(w, e, 0);
 }
 
@@ -728,9 +744,9 @@ fn testTurn(s: *S, a: A, text: []const u8, command: []const u8, code: u8, answer
     try s.markIntent(g, .{ .call_id = call, .command = command });
     _ = try s.commit(g, &.{
         .{ .user_message = .{ .text = text } },
-        .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = call, .args = .{ .command = command } }} } },
+        .{ .model_turn = .{ .model = "local", .tool_calls = &.{.{ .call_id = call, .args = .{ .command = command } }} } },
         .{ .tool_exec = .{ .call_id = call, .command = command, .exit_code = code, .duration_ms = 5 } },
-        .{ .model_turn = .{ .assistant_text = answer } },
+        .{ .model_turn = .{ .model = "local", .assistant_text = answer } },
     }, ts);
 }
 
@@ -841,6 +857,7 @@ test "export lists commands, exit codes, usage and the last answer from the veri
     try t.expectEqual(2, e.commands[0].exit_code.?);
     try t.expectEqual(0, e.commands[1].exit_code.?);
     try t.expectEqual(4, e.usage.?.turn);
+    try t.expectEqual(4, e.usage_by_model.map.get("local").?.turns);
     const json = try std.json.Stringify.valueAlloc(a, e, .{});
     try t.expectEqualStrings(json, try std.json.Stringify.valueAlloc(a, try exportOf(a, "sid", &try read(a, t.io, tmp.dir)), .{}));
 }

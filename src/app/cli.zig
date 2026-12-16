@@ -127,7 +127,7 @@ pub fn spec(c: Command) Spec {
             .args = &.{"SESSION"},
             .formats = &json_md,
             .brief = "commands, exit codes, usage and last answer",
-            .summary = "Export a session without a model call: status, launch path, head, the\ncommands run with exit codes, usage and the last answer. A journal line\nthat fails verification is marked incomplete, never skipped.",
+            .summary = "Export a session without a model call: status, launch path, head, the\ncommands run with exit codes, usage and the last answer. In JSON,\nusage_by_model groups tokens and costs by model. A journal line that\nfails verification is marked incomplete, never skipped.",
             .example = "hanu session export SESSION -f md",
         },
         .model_list => .{
@@ -1577,6 +1577,7 @@ test "help OBJECT [ACTION] prints the same page as --help" {
         var lines = std.mem.splitScalar(u8, page, '\n');
         while (lines.next()) |line| try t.expect(output.width(line) <= 80);
     }
+    try t.expect(std.mem.indexOf(u8, help(.{ .command = .session_export }), "usage_by_model") != null);
     const list = help(.{ .command = .session_list });
     try t.expect(std.mem.indexOf(u8, list, "Usage: hanu session list [-f table|json] [-c COLUMN]...\n") != null);
     try t.expect(std.mem.indexOf(u8, list, "Table default: id, name, last_activity, role, model, first_message\n") != null);
