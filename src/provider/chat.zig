@@ -162,14 +162,12 @@ fn usage(value: Value) !common.Usage {
     if (try count(obj, "prompt_cache_miss_tokens")) |miss| {
         if (miss > input or input - miss != (cached orelse 0)) return error.InvalidUsage;
     }
-    const u: common.Usage = .{
+    return .{
         .input_tokens = input,
         .output_tokens = output,
         .total_tokens = try count(obj, "total_tokens"),
         .input_tokens_details = if (cached) |n| .{ .cached_tokens = n } else null,
     };
-    try u.validate();
-    return u;
 }
 
 const Fault = struct {
@@ -304,12 +302,19 @@ pub const Stream = struct {
         return .{ .assistant_text = s.text.items[0..s.visible], .tool_calls = s.ready, .status = .incomplete };
     }
 
-    fn recordUsage(s: *Stream, value: Value) void {
-        s.latest_usage = usage(value) catch {
-            s.invalid_usage = true;
-            if ((s.latest_usage catch null) == null) s.latest_usage = error.InvalidUsage;
-            return;
-        };
+    pub fn recordUsage(s: *Stream, report: common.Usage) void {
+        report.validate() catch return s.rejectUsage();
+        s.latest_usage = report;
+    }
+
+    fn rejectUsage(s: *Stream) void {
+        s.invalid_usage = true;
+        if (s.finished and (s.latest_usage catch null) == null) s.latest_usage = error.InvalidUsage;
+    }
+
+    fn markFinished(s: *Stream) void {
+        s.finished = true;
+        if (s.invalid_usage) s.rejectUsage();
     }
 
     fn tool(s: *Stream, item: Value, shielded: bool) !void {
@@ -338,7 +343,7 @@ pub const Stream = struct {
     }
 
     fn done(s: *Stream) !common.Update {
-        s.finished = true;
+        s.markFinished();
         if (s.refused) return .{ .failed = .{ .incomplete = true, .code = .unknown, .status = 0 } };
         switch (s.finish orelse return error.InvalidFinish) {
             .stop, .tool_calls => {},
@@ -373,7 +378,7 @@ pub const Stream = struct {
     /// Only [DONE] authorizes completion. Calls sealed on a prior frame are previews.
     pub fn feed(s: *Stream, frame: Frame) !common.Update {
         if (s.finished) return error.InvalidFinish;
-        errdefer s.finished = true;
+        errdefer s.markFinished();
         try common.countPayload(&s.bytes, frame.data.len);
         if (eq(u8, frame.data, "[DONE]")) return s.done();
         // Temporary JSON trees must not accumulate over thousands of tiny deltas.
@@ -390,11 +395,13 @@ pub const Stream = struct {
         const choice = choiceZero(p) catch |err| if (problem != .null) null else return err;
         var report = p.get("usage") orelse .null;
         if (report == .null and choice != null) report = choice.?.get("usage") orelse .null;
-        if (report != .null) s.recordUsage(report);
+        if (report != .null) {
+            if (usage(report)) |u| s.recordUsage(u) else |_| s.rejectUsage();
+        }
         if (problem != .null) {
             const fault = try std.json.parseFromValueLeaky(Fault, tmp, problem, .{ .ignore_unknown_fields = true });
             const status = try count(p, "status") orelse 0;
-            s.finished = true;
+            s.markFinished();
             return .{ .failed = .{ .incomplete = s.refused, .code = fault.classify(), .status = fault.status orelse std.math.cast(u16, status) orelse 0 } };
         }
         if (choice == null) return if (report != .null) .none else .ignored;

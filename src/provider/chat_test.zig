@@ -356,6 +356,19 @@ test "Chat prefers root usage, falls back to choice zero and tracks absent cache
     }
 }
 
+test "Chat keeps the latest valid usage on drop and failure" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s = try stream(ar.allocator());
+    const valid: c.Usage = .{ .input_tokens = 10, .output_tokens = 7 };
+    s.recordUsage(valid);
+    s.recordUsage(.{ .input_tokens = 10, .output_tokens = 8, .total_tokens = 17 });
+    try t.expectEqualDeep(valid, (try s.latest_usage).?);
+    _ = try feed(&s, stop);
+    try t.expectError(error.InvalidUsage, feed(&s, "[DONE]"));
+    try t.expectEqualDeep(valid, (try s.latest_usage).?);
+}
+
 test "Chat success requires valid usage and rejects conflicting cache counts and overflow" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -379,6 +392,8 @@ test "Chat success requires valid usage and rejects conflicting cache counts and
         var s = try stream(a);
         _ = try feed(&s, stop);
         _ = try feed(&s, try std.mem.concat(a, u8, &.{ "{\"choices\":[],\"usage\":", bad, "}" }));
+        try t.expect(!s.finished);
+        try t.expect(try s.latest_usage == null);
         try t.expectError(error.InvalidUsage, feed(&s, "[DONE]"));
         try t.expectError(error.InvalidUsage, s.latest_usage);
     }
