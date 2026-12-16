@@ -314,7 +314,11 @@ L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块
 
 **命令行。** 单独的动词负责启动或检查：`hanu [agent|advisor]`、`probe`、`task`、`usage --agents`、`help`。`hanu usage --agents [SID] [-f table|json] [-c COLUMN]` 列出该会话中 worker 的各次运行，末行为 `total`。在 Hanu 的 Bash 中省略 SID 时读取 `$HANU_AGENT_LEDGER`。`cost` 和 `children_cost` 分别汇总自身和后代的费用，单位为微美元。状态通过对象及其动作管理：`session list|show|log|rm|prune|export`、`model list|show`、`skill list|show`、`config show|get|set`；`hanu help OBJECT [ACTION]` 与 `--help` 输出同一页。所有 `list` 和 `show` 默认输出表格（管道中也一样），并接受 `-f table|json` 和可重复的 `-c COLUMN`；列名既是表头，也是 JSON 键。在终端中，若某行会折行，则按显示宽度截断最后一个自由文本列（如 `first_message`）并加省略号；ID 不截断，输出到管道时保留完整值。`model` 的 JSON 保留带版本的外层结构（`version`、`query`、`sources`、`models`、`warnings`、`error`），`-c` 只裁剪每个模型的字段。`-C DIR` 必须放在最前面。在顶层，`-c`/`--continue` 恢复本目录中最新、且没有被运行中的 Hanu 占用的会话（在 `agent` 或 `advisor` 之后只选该角色）；在对象动作之后，`-c` 选列。`config show` 列出每个键的生效值和设定它的层（`default`、`models.json`、`user`、`project` 或 `env`），并隐藏请求头的值。`config set KEY VALUE` 按目标层校验整个文件后写入；`--project` 写入 `.hanu/config.json`，并拒绝下述仅限用户配置的键。已移除的 `hanu log`、`hanu models`、`hanu skills` 报未知命令，错误信息给出替代命令。
 
-**信任边界（V0）**：项目可以无弹窗覆盖 Skills 目录，但不能设置 `base_url`、`api_key_env`、`worker_api_key_env`、`extra_headers` 或 `aa_api_key_env`：读取某项的命令遇到启动目录 `.hanu/config.json` 中的非 null 值即报 `InvalidConfig`，不读取该项的命令会忽略它。只有用户配置、`HANU_*` 环境变量和 CLI 参数能覆盖这些项的内建默认值；`aa_api_key_env` 和 `worker_api_key_env` 分别可用 `HANU_AA_API_KEY_ENV` 和 `HANU_WORKER_API_KEY_ENV` 覆盖，均无 CLI 参数。worker 密钥来源不能是保留变量，值不能为空，也不能与父进程密钥相同。使用 `HANU_WORKER_KEY` 的子进程忽略 worker 配置，不再传递密钥。缺少凭据时，`hanu -p` 输出 `SKIP`，退出码为 `77`。先审查不熟悉项目的配置，再提供凭据或运行模型；Bash 使用当前用户权限，无命令审批或内置沙箱。下列为默认配置：
+**模型目录**：用户配置和项目配置所在目录都可放置版本为 1 的 `models.json`。模型 ID 完全相同时，项目配置逐字段覆盖用户配置。合并后校验 API、配置组合及推理强度。`hanu model list` 和 `show` 显示 `api`、`profile`，`show` 还显示字段来源。Hanu 不根据模型名或 `/models` 响应选择 API。若没有指定 `api` 或其值为 `"unknown"`，Hanu 会警告并使用 Responses。
+
+`"api":"chat_completions"` 要求 `"profile":"deepseek"` 或 `"profile":"glm"`，其他 API 不接受 `profile`。这两种配置都启用 `thinking.type:"enabled"`，`reasoning_effort` 可选 `low`、`high`（默认）或 `max`。DeepSeek 发送 `stream_options.include_usage:true`。GLM 设置 `thinking.clear_thinking:false` 和 `tool_stream:true`，省略 `stream_options`。两者均发送 `stream:true`，不发送 Responses 专用字段。
+
+**信任边界（V0）**：项目可以无弹窗覆盖 Skills 目录，但不能设置 `base_url`、`api_key_env`、`worker_api_key_env`、`extra_headers` 或 `aa_api_key_env`：读取某项的命令遇到启动目录 `.hanu/config.json` 中的非 null 值即报 `InvalidConfig`，不读取该项的命令会忽略它。只有用户配置、`HANU_*` 环境变量和 CLI 参数能覆盖这些项的内建默认值；`aa_api_key_env` 和 `worker_api_key_env` 分别可用 `HANU_AA_API_KEY_ENV` 和 `HANU_WORKER_API_KEY_ENV` 覆盖，均无 CLI 参数。两个模型目录均不能设置基础 URL 或凭据。额外请求头中不得出现 `Authorization`、`x-api-key` 或 `anthropic-version`，不区分大小写。worker 密钥来源不能是保留变量，值不能为空，也不能与父进程密钥相同。使用 `HANU_WORKER_KEY` 的子进程忽略 worker 配置，不再传递密钥。缺少凭据时，`hanu -p` 输出 `SKIP`，退出码为 `77`。先审查不熟悉项目的配置，再提供凭据或运行模型；Bash 使用当前用户权限，无命令审批或内置沙箱。下列为默认配置：
 
 ```json
 {
@@ -575,6 +579,6 @@ V0–V1 **严禁提前写任何空壳接口或未用配置项**；以下扩展�
 
 ## 9. 已定部署默认值（M0–M3）
 
-1. **网关**：默认 `http://127.0.0.1:8317/v1`，请求 `/v1/responses`，从 `HANU_API_KEY` 取 Bearer token；普通会话默认 `transport=auto`、`store=false`。具体部署是否支持 WS/SSE、凭据是否有效，要用 `hanu probe` 验证；无凭据时不连网，退出 77。
+1. **网关**：默认 `http://127.0.0.1:8317/v1`，请求 `/v1/responses`，从 `HANU_API_KEY` 取 Bearer token；普通会话默认 `transport=auto`、`store=false`。`hanu probe --model ID` 读取同一模型目录。`auto` 模式下，Responses 分别探测 WS 和 SSE，Chat 仅探测 SSE。每种传输只尝试一次，时限 20 秒，不执行 Bash。探测结果包含 API、传输方式和用量。任一探测失败时退出码为 `1`，缺少凭据时不连网，退出码为 `77`。
 2. **会话位置**：选择 XDG 用户数据目录而非项目内目录，按启动目录的规范绝对路径哈希隔离（§3.1）。`.hanu/config.json` 是项目配置，不是会话库。
 3. **分段窗口**：软 TTL `2700s`、空闲 `480s`、工具硬护栏 `min(soft+480, 3300)s`。这是客户端边界策略，不保证上游连接一定存活；连接先失效时按 §3.2 处理。

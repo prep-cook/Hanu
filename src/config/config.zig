@@ -174,7 +174,7 @@ const Settings = struct {
             .run => std.json.parseFromSliceLeaky(Patch, arena, bytes, .{}),
             .models => subset(.{ "base_url", "api_key_env", "aa_api_key_env", "extra_headers" }, arena, bytes),
             .skills => subset(.{"skills_dirs"}, arena, bytes),
-            .probe => subset(.{ "base_url", "api_key_env", "extra_headers", "model", "transport", "reasoning_effort" }, arena, bytes),
+            .probe => subset(.{ "base_url", "api_key_env", "extra_headers", "model", "transport", "reasoning_effort", "store" }, arena, bytes),
         } catch |err| switch (err) {
             error.InvalidEnumTag => return error.InvalidConfig,
             else => return err,
@@ -225,31 +225,12 @@ const Settings = struct {
     }
 };
 
-pub const Endpoints = struct { http: []const u8, ws: []const u8 };
-
-pub fn endpoints(arena: Allocator, url: []const u8) !Endpoints {
-    if (url.len > 4096) return error.InvalidBaseUrl;
-    for (url) |b| if (b <= 0x20 or b == 0x7f or b == '\\') return error.InvalidBaseUrl;
-    var uri = std.Uri.parse(url) catch return error.InvalidBaseUrl;
-    const tls = std.ascii.eqlIgnoreCase(uri.scheme, "https");
-    if ((!tls and !std.ascii.eqlIgnoreCase(uri.scheme, "http")) or uri.host == null or uri.host.?.isEmpty() or
-        uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return error.InvalidBaseUrl;
-    // Uri.parse preserves the encoded path; don't resolve '/responses' against the host root.
-    var path = mem.trimEnd(u8, uri.path.percent_encoded, "/");
-    while (mem.cutSuffix(u8, path, "/responses")) |prefix| path = mem.trimEnd(u8, prefix, "/");
-    uri.path = .{ .percent_encoded = try arena.print("{s}/responses", .{path}) };
-    uri.scheme = if (tls) "https" else "http";
-    const http = try arena.print("{f}", .{uri});
-    if (http.len > 4096) return error.InvalidBaseUrl;
-    uri.scheme = if (tls) "wss" else "ws";
-    return .{ .http = http, .ws = try arena.print("{f}", .{uri}) };
-}
-
 pub const Config = struct {
     settings: Settings,
     directory: models.Directory,
     cache_dir: ?files.Path,
-    urls: Endpoints,
+    api: provider.transport.Api = .responses,
+    urls: provider.transport.Endpoints,
     config_dir: ?[]const u8,
     session_root: ?[]const u8, // No persistent sessions without an absolute data home.
     home: []const u8,
@@ -349,7 +330,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         .settings = s,
         .directory = .empty,
         .cache_dir = null,
-        .urls = try endpoints(arena, s.base_url),
+        .urls = try provider.transport.endpoints(arena, s.base_url, .responses),
         .home = home,
         .config_dir = config_dir,
         .session_root = null,
@@ -361,6 +342,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         s.model = env.get("HANU_MODEL") orelse s.model;
         layers[2].id = s.model;
         layers[2].effort = env.get("HANU_REASONING_EFFORT");
+        if (env.get("HANU_STORE")) |v| s.store = try parseBool(v);
         if (env.get("HANU_TRANSPORT")) |v| s.transport = try parseTransport(v);
     }
     if (purpose == .run) {
@@ -371,7 +353,6 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         if (env.get("HANU_AUTO_RETRY")) |v| s.retry.enabled = try parseBool(v);
         if (env.get("HANU_RETRY_MAX")) |v| s.retry.max_attempts = try std.fmt.parseUnsigned(u8, v, 10);
         if (env.get("HANU_RETRY_MAX_DELAY_MS")) |v| s.retry.max_delay_ms = try std.fmt.parseUnsigned(u32, v, 10);
-        if (env.get("HANU_STORE")) |v| s.store = try parseBool(v);
         if (env.get("HANU_HANDOFF_NOTE")) |v| s.handoff_note = try parseBool(v);
         if (env.get("HANU_WS_SOFT_TTL_S")) |v| s.ws_soft_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
         if (env.get("HANU_WS_IDLE_TTL_S")) |v| s.ws_idle_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
@@ -421,7 +402,8 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         } else return error.UnknownOption;
     }
     cli.id = s.model;
-    const dir = if (purpose == .probe) models.Directory.empty else try models.loadDirectory(arena, io, project, user);
+    const dir = try models.loadDirectory(arena, io, project, user);
+    var api: provider.transport.Api = .responses;
     if (purpose == .run or purpose == .probe) {
         const entry = dir.get(s.model) orelse models.Entry{};
         var budget = entry.context_budget orelse SoftBudget.off;
@@ -433,15 +415,19 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
             if (layer.budget) |v| budget = v;
             if (layer.effort) |v| effort = v;
         }
-        s.context_budget = try budget.resolve(s.context_window);
-        s.reasoning_effort = try entry.select(effort);
+        if (purpose == .run) s.context_budget = try budget.resolve(s.context_window);
+        const selected = try entry.select(effort);
+        s.reasoning_effort = selected.effort;
+        api = selected.api;
+        s.transport = try api.mode(s.transport, s.store);
     }
-    const urls = try validate(arena, s, purpose);
+    const urls = try validate(arena, s, purpose, api);
     const cache_dir = location(env, "XDG_CACHE_HOME", home, ".cache/hanu");
     return .{
         .settings = s,
         .directory = dir,
         .cache_dir = cache_dir,
+        .api = api,
         .urls = urls,
         .home = home,
         .config_dir = config_dir,
@@ -450,7 +436,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
 }
 
 /// The checks every resolved configuration passes, ending with the endpoints.
-fn validate(arena: Allocator, s: Settings, purpose: Purpose) !Endpoints {
+fn validate(arena: Allocator, s: Settings, purpose: Purpose, api: provider.transport.Api) !provider.transport.Endpoints {
     try s.retry.validate();
     if (s.ws_soft_ttl_s == 0 or s.ws_idle_ttl_s == 0) return error.InvalidConfig;
     if (!models.validId(s.model) or s.api_key_env.len == 0 or mem.findAny(u8, s.api_key_env, "=\x00") != null) return error.InvalidConfig;
@@ -462,7 +448,7 @@ fn validate(arena: Allocator, s: Settings, purpose: Purpose) !Endpoints {
         if (s.aa_api_key_env.len == 0 or s.aa_api_key_env.len > 128 or std.ascii.isDigit(s.aa_api_key_env[0])) return error.InvalidConfig;
         for (s.aa_api_key_env) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidConfig;
     }
-    return endpoints(arena, s.base_url);
+    return provider.transport.endpoints(arena, s.base_url, api);
 }
 
 pub fn sessionRoot(arena: Allocator, io: Io, project: Io.Dir, env: *const Env) !?[]const u8 {
@@ -618,7 +604,7 @@ pub fn set(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, name: []c
     var s: Settings = .{};
     var layer: Layer = .{};
     s.apply(arena, bytes, &layer, target == .user, .run) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
-    _ = validate(arena, s, .run) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
+    _ = validate(arena, s, .run, .responses) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
     if (layer.effort) |v| if (std.meta.stringToEnum(models.Effort, v) == null) return error.InvalidConfig;
     var file = try dir.createFileAtomic(io, "config.json", .{ .replace = true, .permissions = files.private });
     defer file.deinit(io);
