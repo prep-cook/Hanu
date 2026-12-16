@@ -59,6 +59,18 @@ class Gateway(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     def log_message(self, *args): pass
     def guard(self):
+        if self.path == '/v1/messages' or self.path.startswith('/v1/models'):
+            assert 'Authorization' not in self.headers and 'Upgrade' not in self.headers
+            assert self.headers.get_all('x-api-key') == ['fixture-only']
+            assert self.headers.get_all('anthropic-version') == ['2023-06-01']
+            assert self.headers['User-Agent'].startswith('hanu/') and self.headers['X-Test'] == 'fixture-extra'
+            assert self.headers['Content-Type'] == 'application/json'
+            if self.path.startswith('/v1/models'):
+                assert self.command == 'GET' and self.headers['Accept'] == 'application/json'
+            else:
+                assert self.command == 'POST' and self.headers['Accept'] == 'text/event-stream'
+            return
+        assert 'x-api-key' not in self.headers and 'anthropic-version' not in self.headers
         assert self.headers.get_all('Authorization') == ['Bearer fixture-only']
         if self.path == '/v1/chat/completions':
             assert self.command == 'POST' and 'Upgrade' not in self.headers
@@ -67,12 +79,16 @@ class Gateway(http.server.BaseHTTPRequestHandler):
             assert self.path == '/v1/responses', (self.command, self.headers['Host'], self.path)
     def http(self, status, obj, retry_after=None, location=None):
         data = json.dumps(obj).encode()
-        self.send_response(status)
+        # A definitive rejection only includes its excerpt if the complete
+        # body is buffered with the headers. Emit both in one write.
+        headers = [f'HTTP/1.1 {status} {self.responses.get(status, ("Error",))[0]}',
+                   'Content-Type: application/json', f'Content-Length: {len(data)}', 'Connection: close']
         if location is not None:
-            self.send_header('Location', location)
+            headers.append(f'Location: {location}')
         if retry_after is not None:
-            self.send_header('Retry-After', str(retry_after))
-        self.send_header('Content-Length', str(len(data))); self.send_header('Connection','close'); self.end_headers(); self.wfile.write(data); self.close_connection = True
+            headers.append(f'Retry-After: {retry_after}')
+        self.wfile.write(('\r\n'.join(headers) + '\r\n\r\n').encode() + data)
+        self.close_connection = True
     @staticmethod
     def frame(op, data, fin=True):
         n = len(data); ln = bytes([n]) if n < 126 else b'\x7e'+struct.pack('!H',n) if n<65536 else b'\x7f'+struct.pack('!Q',n)
@@ -89,10 +105,13 @@ class Gateway(http.server.BaseHTTPRequestHandler):
     def exchange(self, body, ws, conn):
         env=self.server.env
         chat = self.path == '/v1/chat/completions'
-        tool, = body['tools']
-        if chat:
+        if self.path == '/v1/messages' and 'tools' not in body:
+            assert body['max_tokens'] == 1
+        elif chat:
+            tool, = body['tools']
             assert tool['type'] == 'function' and tool['function']['name'] == 'bash'
         else:
+            tool, = body['tools']
             assert tool['name'] == 'bash'
         assert body.get('type')=='response.create' if ws else body['stream'] is True
         env.wires.append((conn,body)); env.record({'frame' if ws else 'POST':body,'conn':conn,'at':time.monotonic()})
@@ -108,7 +127,8 @@ class Gateway(http.server.BaseHTTPRequestHandler):
             env.record({'event':e,'conn':conn})
             if ws: self.wfile.write(self.frame(1,raw[:10],False)+self.frame(0,raw[10:]))
             else:
-                event = (b'event: message\r\n' if chat else b'') + b'data: ' + raw + b'\r\n\r\n'
+                name = e['type'] if self.path == '/v1/messages' else 'message' if chat else None
+                event = (f'event: {name}\r\n'.encode() if name else b'') + b'data: ' + raw + b'\r\n\r\n'
                 for i in range(0,len(event),73):
                     chunk=event[i:i+73];self.wfile.write(f'{len(chunk):x}\r\n'.encode()+chunk+b'\r\n')
         if drop:
@@ -120,6 +140,10 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         conn=None
         try:
             self.guard();env.gets+=1;conn=env.gets
+            if self.path == '/v1/models': return self.http(200, env.catalog)
+            if self.path.startswith('/v1/models/'):
+                model, = [m for m in env.catalog['data'] if self.path == '/v1/models/' + m['id']]
+                return self.http(200, model)
             status,err=env.handshake(conn)
             env.record({'upgrade':conn,'status':status,'code':err,'at':time.monotonic()})
             if status!=101: return self.http(status,{'error':{'code':err}})

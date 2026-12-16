@@ -7,6 +7,7 @@ mkdir -m700 "$box"
 mkdir -m700 "$box"/{bin,run,config,data,state,cache,tmp,home,project}
 cp "$here/private-hc.sh" "$box/enter.sh"
 cp "$here"/*.py "$box/"
+cp -R "$here/messages" "$box/"
 if [[ $binary != - ]]; then cp "$binary" "$box/bin/hanu"; fi
 hc=${HANU_M3_HC:-/root/.local/bin/herdr-core}
 if [[ -n ${HANU_M3_HC:-} || -f $hc ]]; then

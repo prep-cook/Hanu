@@ -50,8 +50,9 @@ input=$stage/input
 mkdir -m755 "$input"
 cp "$1" "$input/hanu"
 cp "$here"/*.py "$input/"
-chmod 755 "$input/hanu"
-chmod 644 "$input"/*.py
+cp -R "$here/messages" "$input/"
+chmod 755 "$input/hanu" "$input/messages"
+chmod 644 "$input"/*.py "$input/messages"/*
 shift
 docker run --rm --cidfile "$stage/cid" --stop-timeout=1 --pull=never \
     --network=none --cap-drop=ALL --security-opt=no-new-privileges \
@@ -60,7 +61,8 @@ docker run --rm --cidfile "$stage/cid" --stop-timeout=1 --pull=never \
         cd /tmp
         mkdir -m700 bin run config data state cache tmp home project
         cp /case/hanu bin/hanu
-        cp /case/*.py .
+        cp /case/*.py /tmp/
+        cp -R /case/messages /tmp/
         script=$1; shift
         exec env -i HOME=/tmp/home XDG_RUNTIME_DIR=/tmp/run XDG_CONFIG_HOME=/tmp/config \
             XDG_DATA_HOME=/tmp/data XDG_STATE_HOME=/tmp/state XDG_CACHE_HOME=/tmp/cache \
