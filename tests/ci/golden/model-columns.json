@@ -1,0 +1,1 @@
+{"version":1,"query":null,"sources":{"gateway":{"state":"unavailable","fetched_at":null,"age_s":null,"reason":"offline","refresh_failed":false},"aa":{"state":"unavailable","fetched_at":null,"age_s":null,"reason":"offline","refresh_failed":false}},"models":[{"notes":"fixture","id":"other"}],"warnings":[],"error":null}

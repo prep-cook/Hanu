@@ -81,11 +81,19 @@ pub fn fields(w: *Writer, a: A, columns: []const Text, row: []const Cell) !void 
 }
 
 /// A JSON array of objects keyed by column name.
+pub const JsonRows = struct {
+    columns: []const Text,
+    rows: []const []const Cell,
+
+    pub fn jsonStringify(value: JsonRows, s: *std.json.Stringify) !void {
+        try s.beginArray();
+        for (value.rows) |row| try object(s, value.columns, row);
+        try s.endArray();
+    }
+};
+
 pub fn jsonRows(w: *Writer, columns: []const Text, rows: []const []const Cell) !void {
-    var s: std.json.Stringify = .{ .writer = w };
-    try s.beginArray();
-    for (rows) |row| try object(&s, columns, row);
-    try s.endArray();
+    try std.json.Stringify.value(JsonRows{ .columns = columns, .rows = rows }, .{}, w);
     try w.writeByte('\n');
 }
 
@@ -96,7 +104,7 @@ pub fn jsonObject(w: *Writer, columns: []const Text, row: []const Cell) !void {
     try w.writeByte('\n');
 }
 
-pub fn object(s: *std.json.Stringify, columns: []const Text, row: []const Cell) !void {
+fn object(s: *std.json.Stringify, columns: []const Text, row: []const Cell) !void {
     try s.beginObject();
     for (columns, row) |name, cell| {
         try s.objectField(name);
@@ -108,7 +116,7 @@ pub fn object(s: *std.json.Stringify, columns: []const Text, row: []const Cell) 
             .words => |v| try s.write(v),
             .time_ms => |ms| {
                 var buf: [32]u8 = undefined;
-                try s.write(try utc(&buf, ms, .iso));
+                try s.write(utc(&buf, ms, .iso) catch unreachable); // The ISO timestamp fits in 32 bytes.
             },
             .raw => |v| {
                 try s.beginWriteRaw();

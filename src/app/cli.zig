@@ -276,7 +276,6 @@ pub const Args = struct {
     heartbeat_ms: ?u64 = null,
     handoff: bool = true,
     handoff_dir: ?Text = null,
-    handoff_note: ?bool = null,
     /// Positional arguments of an object action.
     targets: [3]Text = @splat(""),
     format: ?Format = null,
@@ -636,11 +635,7 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
                 args.handoff = false;
                 continue;
             },
-            .handoff_note, .no_handoff_note => {
-                args.handoff_note = canonical == .handoff_note;
-                continue;
-            },
-            .boolean => {
+            .handoff_note, .no_handoff_note, .boolean => {
                 try flags.append(a, arg);
                 continue;
             },
