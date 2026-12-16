@@ -9,10 +9,9 @@
 | §2 | [2-model.md](design/2-model.md) | Event tree, context edits, prompt and meter |
 | §3 | [3-dataplanes.md](design/3-dataplanes.md) | Storage, provider, Bash and MCP |
 | §4 | [4-runtime.md](design/4-runtime.md) | Turn ownership, cancellation, steering and limits |
-| §5.1 | [5.1-config.md](design/5.1-config.md) | Frontend configuration, CLI and model catalog |
-| §5.2 | [5.2-tui.md](design/5.2-tui.md) | Terminal layout, keys and slash commands |
+| §5.1 | [5.1-config.md](design/5.1-config.md) | Configuration, commands and model catalog |
+| §5.2 | [5.2-tui.md](design/5.2-tui.md) | Terminal interaction and session switching |
 | §5.3 | [5.3-herdr.md](design/5.3-herdr.md) | Terminal protocol, headless events and exit codes |
 | §6 | [6-invariants.md](design/6-invariants.md) | Resource limits, failures and recovery rules |
 | §7 | [7-source-layout.md](design/7-source-layout.md) | Source layout |
 | §8 | [8-future.md](design/8-future.md) | M4 proposals for plugins, hooks and RPC |
-| §9 | [9-defaults.md](design/9-defaults.md) | Gateway, session location and segment lifetimes |

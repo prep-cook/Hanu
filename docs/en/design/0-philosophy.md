@@ -1,23 +1,18 @@
-## 0. Philosophy, Feature Admission Gate & Anti-Bloat Red Lines
+# 0. Philosophy and feature admission
 
-> **The model owns decisions, the user owns control, and the host owns factual reliability.**
+The model decides how to work with Shell, Memory and Meter. The user needs to see what runs and be able to intervene immediately. The host owns persistence, recovery, retries, cancellation and the record of side effects.
 
-Hanu follows FreeHand's division of responsibility:
+## Admission gate
 
-- Give the model Shell, Memory and Meter. Keep host interference to a minimum.
-- Give people a comfortable, information-dense TUI that shows what runs and lets them intervene immediately.
-- Make the host responsible for reliable persistence, recovery, retries, cancellation and side effects.
+Reject a feature if all three answers are "no".
 
-Before adding a feature, ask all three questions. Reject it if all three answers are "no".
+1. Does it solve a problem the model cannot solve on its own?
+2. Does a person need it to understand or control the agent?
+3. Must the host provide it to guarantee correctness?
 
-1. Is this a problem the model cannot solve on its own?
-2. Is this necessary for a human to understand or control the agent?
-3. Is this a responsibility the host must own to guarantee correctness?
+## Design rules
 
-**Engineering rules**
-
-1. Prefer one implementation for equivalent behavior, then a functional core with an imperative shell. Only a proven hot-path performance need can override that order ([§1.1](1-layers.md#11-five-isomorphic-unifications--sole-proven-performance-exemption)).
-2. Keep dependencies one-way. `build.zig` enforces imports at compile time. Check field use separately. L0 and L2 must never see API fields (`previous_response_id`, `prompt_cache_key`, `encrypted_content`, `reasoning_content`), HTTP/WS details, `libvaxis` types or terminal escapes.
-3. Do not wrap a single implementation just to forward calls (for example, `Canvas` around `libvaxis`). Forbid speculative modes such as dual `inline|alt` layout engines. Never expose internal queue or buffer sizes as settings, put `*_with` test hooks in production or use mutable globals.
-4. Side channels must never block or veto the main path. The link task handles WS keepalive. Hanu can drop Bash previews and headless heartbeats rather than wait for a slow reader.
-5. V0 excludes command approval modals, sandboxing, a set of 20 specialized tools, black-box automatic compaction and an embedded scripting VM.
+- Prefer one implementation for equivalent behavior, then a functional core with an imperative shell. Only a proven hot path justifies an exception ([§1](1-layers.md#performance-exception)).
+- No single-implementation forwarding wrappers, speculative modes, mutable globals or production `*_with` test hooks. Keep internal queue and buffer sizes out of configuration.
+- Side channels must never block or veto the main path. Drop previews or heartbeats rather than wait for a reader.
+- V0 excludes approval dialogs, sandboxing, a suite of specialized model tools, opaque automatic compaction and an embedded scripting VM.
