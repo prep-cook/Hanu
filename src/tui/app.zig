@@ -49,6 +49,12 @@ worker: ?Io.Future(void) = null,
 openers: Io.Group = .init,
 /// /resume previews being read and laid out.
 previews: Io.Group = .init,
+/// The Git probe of the launch directory /resume made.
+git_probe: Io.Group = .init,
+/// Counts overlay changes: a Git probe applies only to the picker it was started for.
+opened: std.atomic.Value(u64) = .init(0),
+/// The directory this process was launched in.
+launch_dir: []const u8 = "",
 /// The /usage Stats tab being read.
 usage_load: Io.Group = .init,
 /// The /usage Agents tab being read.
@@ -325,6 +331,7 @@ fn shutdown(s: *App) void {
 fn stop(s: *App) void {
     s.openers.cancel(s.io);
     s.previews.cancel(s.io);
+    s.git_probe.cancel(s.io);
     s.stopReaders();
     if (s.worker) |*f| {
         s.engine.post(.cancel) catch unreachable; // coalesces even at capacity
@@ -367,6 +374,7 @@ fn note(s: *App, msg: []const u8) !void {
 }
 
 fn closeOverlay(s: *App) void {
+    _ = s.opened.fetchAdd(1, .monotonic);
     if (s.overlay) |*o| {
         if (o.kind == .transcript or o.kind == .progress) {
             s.view.selection = .{};
@@ -547,7 +555,7 @@ fn submit(s: *App, raw: []const u8) !void {
         errdefer help.deinit();
         try help.body.replace(s.a, "/retry [on|off|status] · /clear · /skill NAME (Tab) · " ++ theme_usage ++ " · /help\n" ++
             "/rewind [ID] · /branch NAME [ID] · /context · /compact [FOCUS] · /segment · /image PATH\n" ++
-            "/resume switch session: type to search · Enter resume · Space preview · Ctrl+R rename · Ctrl+A all projects · Esc clear/close · /rename [NAME]\n" ++
+            "/resume switch session: type to search · Enter resume · Space preview · Ctrl+R rename · Ctrl+A all projects · Ctrl+B current branch · Ctrl+W all worktrees · Esc clear/close · /rename [NAME]\n" ++
             "/usage or /cost: Session, Agents (this session's workers) and Stats (this machine) · ←/→ or Tab switch · ↑/↓ scroll · r refresh Agents, all time/7d/30d in Stats · Esc close\n" ++
             "/rewind, /branch and /clear: " ++ m.feedback.workspace ++ "\n" ++
             "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
@@ -634,14 +642,36 @@ fn submit(s: *App, raw: []const u8) !void {
     s.editor.clear(s.a);
 }
 
-/// /resume: this directory's sessions, read outside the view lock.
+/// /resume: this directory's sessions, read outside the view lock. The
+/// branch Ctrl+B keeps and the repository Ctrl+W shows are the launch
+/// directory's now: one worker probes it, never this thread, and until it
+/// finds a repository the list goes by this session's latest launch.
 fn openSessions(s: *App) !void {
     var list = (try s.readSessions(false)) orelse return;
     errdefer list.deinit();
-    try s.view.mutex.lock(s.io);
+    const opening = blk: {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        s.closeOverlay();
+        s.overlay = Overlay.sessionsView(s.a, list, &s.view);
+        break :blk s.opened.fetchAdd(1, .monotonic) + 1;
+    };
+    // An earlier probe is not waited for: the 2 s bound ends it, and closing
+    // its picker makes it drop what it finds.
+    if (s.launch_dir.len != 0) s.git_probe.concurrent(s.io, probeGit, .{ s, opening }) catch {};
+}
+
+/// The launch directory's branch and repository now, for the picker opened as `opening`.
+fn probeGit(s: *App, opening: u64) void {
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
+    const git = rt.gitLaunch(ar.allocator(), s.io, s.engine.base, s.launch_dir) catch return;
+    if (git.git_common_dir.len == 0) return;
+    s.view.mutex.lockUncancelable(s.io);
     defer s.view.mutex.unlock(s.io);
-    s.closeOverlay();
-    s.overlay = Overlay.sessionsView(s.a, list, &s.view);
+    if (s.opened.load(.monotonic) != opening) return;
+    const list = s.sessionList() orelse return;
+    list.live(git.git_branch, git.git_common_dir) catch {};
 }
 
 /// /usage and /cost: the panel opens on the Session tab at once; Stats reads
@@ -799,7 +829,7 @@ fn sessionAction(s: *App, act: Sessions.Action) !void {
         .none, .close => {},
         .open => |p| try s.choose(p),
         .rename => |r| try s.renameSession(r.pick, r.name),
-        .scope => try s.rescope(),
+        .scope => |f| try s.rescope(f),
         .preview => |p| try s.startPreview(p),
     }
 }
@@ -917,19 +947,16 @@ fn previewView(s: *App) !*View {
     return tv;
 }
 
-/// Ctrl+A in /resume: list the other scope, keeping the filter.
-fn rescope(s: *App) !void {
-    const all = blk: {
-        try s.view.mutex.lock(s.io);
-        defer s.view.mutex.unlock(s.io);
-        break :blk !(s.sessionList() orelse return).all;
-    };
-    var fresh = (try s.readSessions(all)) orelse return;
+/// Ctrl+A or Ctrl+W in /resume: read the sessions again for `f`, keeping the search.
+fn rescope(s: *App, f: Sessions.Filter) !void {
+    var fresh = (try s.readSessions(f.range != .directory)) orelse return;
     var owned = true;
     defer if (owned) fresh.deinit();
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     const old = s.sessionList() orelse return;
+    fresh.filter = f;
+    try fresh.keep(old);
     try fresh.search(old.query());
     old.deinit();
     old.* = fresh;
@@ -968,17 +995,19 @@ fn choose(s: *App, p: Sessions.Pick) !void {
         s.quitting = true;
         return;
     };
-    const all = blk: {
+    const every = blk: {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        break :blk (s.sessionList() orelse return).all;
+        break :blk (s.sessionList() orelse return).every;
     };
-    var fresh = (try s.readSessions(all)) orelse return;
+    var fresh = (try s.readSessions(every)) orelse return;
     var owned = true;
     defer if (owned) fresh.deinit();
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     const old = s.sessionList() orelse return;
+    fresh.filter = old.filter;
+    try fresh.keep(old);
     try fresh.refresh(old.query(), p.project, p.id, why);
     old.deinit();
     old.* = fresh;
@@ -1299,10 +1328,16 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     if (size.rows == 0) size.rows = 24;
     // A taller primary screen holds the frame up to 200 ms for the caret.
     const moved = size.rows != s.region.rows or size.cols != s.region.cols;
+    // The picker's state is read only under the lock.
+    const full = blk: {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        break :blk s.fullWindow();
+    };
     // Ask for the caret on the primary screen, not the alternate one.
-    if (moved and !s.fullWindow() and s.terminal.state.alt_screen) try s.leaveOverlay(s.tty.writer(), size.rows, size.cols);
+    if (moved and !full and s.terminal.state.alt_screen) try s.leaveOverlay(s.tty.writer(), size.rows, size.cols);
     var caret: ?[2]u16 = null;
-    if (!s.fullWindow() and s.region.change(size.rows, size.cols) == .taller) {
+    if (!full and s.region.change(size.rows, size.cols) == .taller) {
         caret = try s.awaitCaret(200);
         // The wait may have taken the wake of another resize. A caret from
         // before it says nothing about the new size, which then reprints.
@@ -1771,6 +1806,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     };
     defer engine.deinit();
     app.engine = &engine;
+    app.launch_dir = cwd;
     defer {
         app.shutdown();
         engine.shutdownBackground() catch |err| std.log.err("background shutdown: {t}", .{err});
@@ -3907,6 +3943,9 @@ test "/resume checks the target again on Enter: one taken or broken since the li
     r.observer = s.observer();
     try s.decoder.feed(&s, "/resume\r");
     try t.expectEqual(3, s.overlay.?.sessions.?.entries.len);
+    // Every project, then this directory again: the broad list stays for the picker's life.
+    try s.decoder.feed(&s, "\x01\x01");
+    try t.expect(s.overlay.?.sessions.?.every);
     // Another Hanu takes `other` after the list was read.
     const taken = try other.openFile(t.io, "session.jsonl", .{ .lock = .exclusive });
     defer taken.close(t.io);
@@ -3922,6 +3961,7 @@ test "/resume checks the target again on Enter: one taken or broken since the li
         try t.expectEqual(null, list.chosen());
         for (list.entries) |e| if (std.mem.eql(u8, e.id, c[0])) try t.expectEqual(c[1], e.state);
         try t.expect(std.mem.find(u8, s.view.feedback.items, c[2]) != null);
+        try t.expect(list.every);
     }
 }
 
@@ -3982,7 +4022,7 @@ test "/resume: Ctrl+R renames under the journal lock; Ctrl+A lists every project
     // Ctrl+A: every project. The other project's session resumes in its own directory.
     try s.decoder.feed(&s, "\x01");
     const list = &s.overlay.?.sessions.?;
-    try t.expect(list.all);
+    try t.expectEqual(.projects, list.filter.range);
     try t.expectEqual(3, list.entries.len);
     try s.decoder.feed(&s, "far");
     try t.expectEqualStrings("far", list.chosen().?.id);
@@ -4123,6 +4163,91 @@ test "the slash popup opens upward on the composer rule, capped at rows - 6; the
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /cost"));
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /copy"));
     try t.expectEqual(7, s.view.live_top);
+}
+
+test "/resume: Ctrl+B takes the branch the launch directory is on now, not the one it was launched on" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH") orelse return error.NoPath);
+    (try tmp.dir.createDirPathOpen(t.io, "work", .{})).close(t.io);
+    const work = try tmp.dir.realPathFileAlloc(t.io, "work", a);
+    const git = struct {
+        fn run(al: A, dir: []const u8, e: *std.process.Environ.Map, argv: []const []const u8) !void {
+            var full: std.ArrayList([]const u8) = .empty;
+            try full.appendSlice(al, &.{ "git", "-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.org" });
+            try full.appendSlice(al, argv);
+            const result = try std.process.run(al, t.io, .{ .argv = full.items, .environ_map = e });
+            try t.expect(result.term.success());
+        }
+    };
+    try git.run(a, work, &env, &.{ "init", "-q", "-b", "main" });
+    try git.run(a, work, &env, &.{ "commit", "-q", "--allow-empty", "-m", "initial" });
+    const cur = try tmp.dir.createDirPathOpen(t.io, "sessions/cur", .{});
+    defer cur.close(t.io);
+    var opts = edit_opts;
+    opts.session_id = "cur";
+    var r = try rt.init(t.allocator, t.io, cur, &env, work, opts, false, .{});
+    defer r.deinit();
+    try rt.inventory.writeName(t.io, cur, "here");
+    // Launched on main; on topic now.
+    try git.run(a, work, &env, &.{ "switch", "-q", "-c", "topic" });
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    defer s.closeOverlay();
+    s.launch_dir = work;
+    r.observer = s.observer();
+    try s.decoder.feed(&s, "/resume\r");
+    try s.git_probe.await(t.io);
+    try s.decoder.feed(&s, "\x02");
+    const list = &s.overlay.?.sessions.?;
+    try t.expectEqualStrings("topic", list.branch);
+    try t.expect(list.filter.branch);
+    // The recorded launch still says main.
+    try t.expectEqualStrings("main", list.entries[0].git_branch);
+    try t.expectEqual(0, list.visible.items.len);
+}
+
+test "/resume: closing the picker never waits for its Git probe, even one that ignores SIGTERM" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    (try tmp.dir.createDirPathOpen(t.io, "bin", .{})).close(t.io);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "bin/git", .data = "#!/bin/sh\ntrap '' TERM\n/bin/sleep 4\n", .flags = .{ .permissions = .fromMode(0o755) } });
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", try tmp.dir.realPathFileAlloc(t.io, "bin", a));
+    const work = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const cur = try tmp.dir.createDirPathOpen(t.io, "sessions/cur", .{});
+    defer cur.close(t.io);
+    var opts = edit_opts;
+    opts.session_id = "cur";
+    var r = try rt.init(t.allocator, t.io, cur, &env, work, opts, false, .{});
+    defer r.deinit();
+    try rt.inventory.writeName(t.io, cur, "here");
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    defer s.closeOverlay();
+    s.launch_dir = work;
+    r.observer = s.observer();
+    const start = Io.Clock.awake.now(t.io).toMilliseconds();
+    try s.decoder.feed(&s, "/resume\r");
+    try s.decoder.feed(&s, "\x1b");
+    try s.decoder.expire(&s);
+    try t.expect(s.overlay == null);
+    try s.decoder.feed(&s, "/resume\r");
+    try t.expect(s.overlay.?.sessions != null);
+    try t.expect(Io.Clock.awake.now(t.io).toMilliseconds() - start < 1000);
 }
 
 test "/resume: a Ctrl-click that arrives after the preview closed copies a live link" {

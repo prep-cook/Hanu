@@ -39,6 +39,24 @@ test "gitLaunch keeps the worktree paths but no branch on detached HEAD" {
     try t.expectEqualStrings(try a.print("{s}/.git", .{cwd}), launch.git_common_dir);
 }
 
+test "a git that ignores SIGTERM and holds its output open is killed at the deadline" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "git", .data = "#!/bin/sh\ntrap '' TERM\n/bin/sleep 4\n", .flags = .{ .permissions = .fromMode(0o755) } });
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", cwd);
+    const start = Io.Clock.awake.now(t.io).toMilliseconds();
+    const launch = try bash.gitLaunch(a, t.io, &env, cwd);
+    const took = Io.Clock.awake.now(t.io).toMilliseconds() - start;
+    try t.expectEqualStrings("", launch.git_branch);
+    // The 2 s deadline, then SIGKILL and the reap; never the script's 4 s.
+    try t.expect(took < 3500);
+}
+
 test "gitState distinguishes preexisting and new files in a real repository" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
