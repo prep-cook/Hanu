@@ -182,8 +182,8 @@ test "terminal completion survives a retryable teardown error" {
     );
     x.fail(.{ .kind = .drop });
     try t.expect(x.result.? == .complete);
-    try t.expectEqual(2, x.result.?.complete.usage.input_tokens);
-    try t.expectEqualDeep(x.result.?.complete.usage, (try x.stream.latest_usage).?);
+    try t.expectEqual(2, x.result.?.complete.usage.?.input_tokens);
+    try t.expectEqualDeep(x.result.?.complete.usage, try x.stream.latest_usage);
 }
 
 pub const Options = struct {

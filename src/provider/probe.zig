@@ -51,7 +51,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Result {
         },
     };
     return switch (res) {
-        .complete => |v| .{ .completed = v.usage },
+        .complete => |v| .{ .completed = v.usage orelse return error.MissingUsage },
         .failed => |f| if (f.why.kind == .http) .{ .http_status = @fromBackingInt(@intCast(f.why.status)) } else error.ProbeFailed,
     };
 }

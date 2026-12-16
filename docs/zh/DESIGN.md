@@ -237,7 +237,7 @@ headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。
 
 `wire_sse.Frames.next` 返回 `{event?, data}`。它跳过流开头的 UTF-8 BOM，识别 LF、CRLF 和 CR 三种行尾。空行表示一帧结束。帧内至少有一个 `data` 字段时，返回最后一个事件名和用 LF 连接的 `data` 字段值。注释和保活空行不产生帧。
 
-读帧时原样返回 `[DONE]`。Chat 编解码器在收到成功的结束原因和可能随后到达的用量报告后，还须收到 `[DONE]`。目前传输层仍只使用 Responses。Responses 编解码器忽略 SSE 事件名，从 JSON 读取事件类型。若在终止事件之前收到 `[DONE]`，则按断链处理，不算成功完成。
+读帧时原样返回 `[DONE]`。Chat 必须在 `[DONE]` 之前收到成功的结束原因和用量报告。无效的用量报告不影响完成。Hanu 按最后一份有效报告计费；若所有报告均无效，费用记为未知。目前传输层仍只使用 Responses。Responses 编解码器忽略 SSE 事件名，从 JSON 读取事件类型。若在终止事件之前收到 `[DONE]`，则按断链处理，不算成功完成。
 
 `transport.zig` 持有连接。只有 Responses 使用 `previous_response_id`、WS 段时钟和以会话 ID 为值的 `prompt_cache_key`。`segment.zig` 的 `Link.roll` 和 `Budget.failed` 是纯决策。链路字段不写入 L0。
 

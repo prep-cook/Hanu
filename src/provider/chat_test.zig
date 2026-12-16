@@ -206,7 +206,7 @@ test "Chat joins UTF-8 split across deltas without previewing partial code point
     try t.expectEqual(10, done.model.usage.context);
     try t.expectEqual(3, done.model.usage.cached);
     try t.expectEqual(7, done.model.usage.output);
-    try t.expectEqualDeep(done.usage, (try s.latest_usage).?);
+    try t.expectEqualDeep(done.usage, try s.latest_usage);
 }
 
 test "Chat ignores empty tool IDs and names in argument deltas" {
@@ -351,27 +351,36 @@ test "Chat prefers root usage, falls back to choice zero and tracks absent cache
     }, 0..) |raw, i| {
         var s = try stream(ar.allocator());
         _ = try feed(&s, raw);
-        const u = (try feed(&s, "[DONE]")).completed.usage;
+        const u = (try feed(&s, "[DONE]")).completed.usage.?;
         try t.expectEqual(10, u.input_tokens);
         try t.expectEqual(7, u.output_tokens);
         try t.expectEqual(@as(?u64, if (i == 2) null else 3), u.cachedTokens());
     }
 }
 
-test "Chat keeps the latest valid usage on drop and failure" {
+test "Chat keeps the latest valid usage on drop and completion despite invalid reports" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     var s = try stream(ar.allocator());
-    const valid: c.Usage = .{ .input_tokens = 10, .output_tokens = 7 };
-    s.recordUsage(valid);
-    s.recordUsage(.{ .input_tokens = 10, .output_tokens = 8, .total_tokens = 17 });
-    try t.expectEqualDeep(valid, (try s.latest_usage).?);
+    const invalid =
+        \\{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":8,"total_tokens":17}}
+    ;
     _ = try feed(&s, stop);
-    try t.expectError(error.InvalidUsage, feed(&s, "[DONE]"));
+    _ = try feed(&s, invalid);
+    _ = try feed(&s,
+        \\{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4}}
+    );
+    _ = try feed(&s, trailer);
+    _ = try feed(&s, invalid);
+    const valid = (try s.latest_usage).?;
+    try t.expectEqual(7, valid.output_tokens);
+    const done = (try feed(&s, "[DONE]")).completed;
+    try t.expectEqualDeep(valid, done.usage.?);
+    try t.expectEqualDeep(valid.snapshot(), done.model.usage);
     try t.expectEqualDeep(valid, (try s.latest_usage).?);
 }
 
-test "Chat success requires valid usage and rejects conflicting cache counts and overflow" {
+test "Chat completes with unknown cost when all usage reports are invalid" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -392,11 +401,16 @@ test "Chat success requires valid usage and rejects conflicting cache counts and
         ,
     }) |bad| {
         var s = try stream(a);
-        _ = try feed(&s, stop);
+        _ = try feed(&s,
+            \\{"id":"r","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}
+        );
         _ = try feed(&s, try std.mem.concat(a, u8, &.{ "{\"choices\":[],\"usage\":", bad, "}" }));
         try t.expect(!s.finished);
         try t.expect(try s.latest_usage == null);
-        try t.expectError(error.InvalidUsage, feed(&s, "[DONE]"));
+        const done = (try feed(&s, "[DONE]")).completed;
+        try t.expectEqualStrings("ok", done.model.assistant_text);
+        try t.expect(done.usage == null);
+        try t.expectEqualDeep(m.MeterSnapshot{}, done.model.usage);
         try t.expectError(error.InvalidUsage, s.latest_usage);
     }
     var s = try stream(a);
@@ -565,5 +579,5 @@ test "Chat notices remain readable after text grows and a choice-only usage trai
     _ = try feed(&s,
         \\{"id":"r","choices":[{"index":0,"usage":{"prompt_tokens":10,"completion_tokens":7}}]}
     );
-    try t.expectEqual(10, (try feed(&s, "[DONE]")).completed.usage.input_tokens);
+    try t.expectEqual(10, (try feed(&s, "[DONE]")).completed.usage.?.input_tokens);
 }

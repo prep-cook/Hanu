@@ -49,7 +49,12 @@ pub const FailureCode = enum {
     previous_response_not_found,
 };
 
-pub const Complete = struct { model: m.ModelTurn, blobs: []const m.context.ResolvedBlob, usage: Usage };
+pub const Complete = struct {
+    model: m.ModelTurn,
+    blobs: []const m.context.ResolvedBlob,
+    /// Null means no valid report, not a report of zero tokens.
+    usage: ?Usage,
+};
 pub const Notice = union(enum) { text: []const u8, reasoning: []const u8, ready: m.Call };
 // Invalid usage affects accounting, not the provider's failure or retry decision.
 pub const FailedUsage = error{InvalidUsage}!?Usage;

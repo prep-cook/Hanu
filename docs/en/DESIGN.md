@@ -237,7 +237,7 @@ Headless handoffs use the same verified lineage and JSON/Markdown export rules. 
 
 `wire_sse.Frames.next` returns `{event?, data}`. It skips an initial UTF-8 BOM and accepts LF, CRLF and CR. A blank line ends the frame. If the frame has at least one `data` field, the reader returns the last event name and the `data` values joined with LF. It ignores comments and blank keep-alives.
 
-The reader passes `[DONE]` through as data. The Chat codec requires it after a successful finish and any trailing usage report. The transport still selects only Responses. The Responses codec ignores the SSE event name and reads the event type from JSON. It treats `[DONE]` before a terminal event as a disconnect, not a successful completion.
+The reader passes `[DONE]` through as data. Chat requires a successful finish and a usage report before `[DONE]`. Invalid reports do not block completion. Hanu charges the latest valid report or marks the cost unknown if every report is invalid. The transport still selects only Responses. The Responses codec ignores the SSE event name and reads the event type from JSON. It treats `[DONE]` before a terminal event as a disconnect, not a successful completion.
 
 `transport.zig` owns connections. Only Responses uses `previous_response_id`, WS segment clocks and the session ID as `prompt_cache_key`. `Link.roll` and `Budget.failed` in `segment.zig` are pure decisions. Transport fields never enter L0.
 

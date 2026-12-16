@@ -353,8 +353,8 @@ pub const Stream = struct {
             .insufficient_system_resource => return .{ .failed = .{ .incomplete = false, .code = .overloaded, .status = 0 } },
             else => return .{ .failed = .{ .incomplete = true, .code = .unknown, .status = 0 } },
         }
-        if (s.invalid_usage) return error.InvalidUsage;
-        const u = try s.latest_usage orelse return error.MissingUsage;
+        const u = s.latest_usage catch null;
+        if (u == null and !s.invalid_usage) return error.MissingUsage;
         if (s.visible != s.text.items.len or !std.unicode.utf8ValidateSlice(s.reasoning.items)) return error.InvalidUtf8;
         const a = s.arena;
         const args = try a.alloc([]const u8, s.slots.items.len);
@@ -371,7 +371,12 @@ pub const Stream = struct {
         const hashes = try a.alloc(m.BlobHash, 1);
         hashes[0] = blobs[0].hash;
         return .{ .completed = .{
-            .model = .{ .assistant_text = s.text.items, .tool_calls = s.ready, .opaque_blobs = hashes, .usage = u.snapshot() },
+            .model = .{
+                .assistant_text = s.text.items,
+                .tool_calls = s.ready,
+                .opaque_blobs = hashes,
+                .usage = if (u) |report| report.snapshot() else .{},
+            },
             .blobs = blobs,
             .usage = u,
         } };
