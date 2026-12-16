@@ -104,3 +104,7 @@ TUI 中 `/usage`（或 `/cost`）打开有三页的面板。Session 页显示计
 ## 主题
 
 TUI 内置四套主题：`main`（默认）、`moon`、`dawn`（Rosé Pine）与浅色的 `mist`。可用 `hanu --theme dawn`、`HANU_THEME` 或 `"theme": "dawn"` 选择，自定义 JSON 色板放在 `~/.config/hanu/themes/<name>.json`，用 `/theme <name>` 热重载。
+
+## 语言
+
+TUI 的 `/` 弹窗和 `/help` 提供英文、繁体中文（台湾）和简体中文。用 `"language": "zh-CN"`（`en`、`zh-TW` 或 `zh-CN`）或 `HANU_LANGUAGE` 选择。未设置时跟随 locale，依次读取 `LC_ALL`、`LC_MESSAGES`、`LANG`：`zh_TW`、`zh_HK` 和 `zh_Hant` 选择繁体中文，其他 `zh` 选择简体中文，其余为英文。此时 `hanu config show` 将来源显示为 `locale`。命令、按键和 headless 输出保持英文。

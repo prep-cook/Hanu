@@ -364,7 +364,7 @@ test "popup, picker, Ctrl+O viewer and dock share hints, selection and header" {
     const popup = try testWindow(a, cols, 6);
     var p: Popup = .{};
     _ = p.active("/", false);
-    p.paint(pal, popup, 0, 6, "/");
+    p.paint(pal, .en, popup, 0, 6, "/");
     try t.expect(std.mem.endsWith(u8, try rowText(a, popup, 0), "Esc close"));
     const popup_hint = popup.readCell(cols - 1, 0).?.style;
     const popup_marker = popup.readCell(0, 1).?;

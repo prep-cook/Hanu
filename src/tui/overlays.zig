@@ -7,6 +7,7 @@ const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
 const theme = @import("theme.zig");
 const kit = @import("ui.zig");
+const i18n = @import("i18n.zig");
 const Doc = @import("render_text.zig");
 const Selection = @import("selection.zig");
 const View = @import("view.zig");
@@ -631,7 +632,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         .logs => "Bash calls · logs",
         .pager => if (o.background) "Background log pager" else "Bash log pager",
         .command => "Bash command",
-        .help => "Help · Hanu",
+        .help => i18n.of(if (o.view) |ui| ui.lang else .en).help_title,
         .sessions => "Resume",
         .usage => "Usage",
         .transcript, .progress => unreachable,
@@ -1445,6 +1446,30 @@ fn testScreen(a: A, cols: u16, rows: u16) !v.Window {
     const screen = try a.create(v.Screen);
     screen.* = try v.Screen.init(a, .{ .cols = cols, .rows = rows, .x_pixel = 0, .y_pixel = 0 });
     return .{ .screen = screen, .width = cols, .height = rows, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+}
+
+test "/help wraps inside 60 and 120 columns in every language, under its own title" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    inline for (comptime std.enums.values(i18n.Language)) |lang| for ([_]u16{ 60, 120 }) |cols| {
+        const words = i18n.of(lang);
+        var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low", .lang = lang };
+        var o: O = .{ .a = a, .kind = .help, .view = &ui };
+        try o.body.replace(a, words.help);
+        const w = try testScreen(a, cols, 36);
+        try o.render(a, w, ui.palette());
+        try t.expectEqualStrings(words.help_title, std.mem.trimStart(u8, try screenRow(a, w, 0), " "));
+        try t.expect(o.body.rows.items.len >= std.mem.countScalar(u8, words.help, '\n') + 1);
+        for (o.body.rows.items) |row| {
+            const n = theme.width(o.body.text.items[row.start..row.end]);
+            t.expect(n <= cols) catch |e| {
+                std.debug.print("{t} at {d}: {d} columns: {s}\n", .{ lang, cols, n, o.body.text.items[row.start..row.end] });
+                return e;
+            };
+        }
+    };
 }
 
 test "Ctrl+O viewer opens at the end with every cell expanded; Home shows the rows below; Ctrl+T hides thinking" {

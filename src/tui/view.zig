@@ -105,6 +105,8 @@ notices: []const Notice = &.{},
 live_top: u16 = 0, // first row of the last live frame
 /// The `/` popup above the composer.
 slash: Popup = .{},
+/// The interface language: the popup and /help so far.
+lang: m.Language = .en,
 popup_rows: u16 = 0, // rows of the popup in the last live frame
 laid_blocks: usize = 0, // immutable prefix of the published layout
 turn_start: usize = 0,
@@ -1945,7 +1947,7 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     const limit = if (search.top != 0) search.top else above;
     // Leave the first row to the committed transcript.
     const used = if (limit > 1) try s.liveCells(a, win.child(.{ .y_off = 1, .height = limit - 1 }), tick) else 0;
-    s.slash.paint(pal, win, edge, popup, draft);
+    s.slash.paint(pal, s.lang, win, edge, popup, draft);
     if (dock.rows != 0) {
         s.refreshTails(a, tick);
         try s.taskRows(a, win, dock, tick);

@@ -13,6 +13,7 @@ const Overlay = @import("overlays.zig");
 const input = @import("input.zig");
 const Region = @import("region.zig");
 const slash = @import("slash.zig");
+const i18n = @import("i18n.zig");
 const Todo = @import("todo.zig");
 const Sessions = @import("sessions.zig");
 const Usage = @import("usage.zig");
@@ -626,8 +627,6 @@ fn compactPrompt(a: A, line: []const u8) !?[]const u8 {
     return if (focus.len == 0) ask else try a.print("{s} Keep what matters for: {s}", .{ ask, focus });
 }
 
-const theme_usage = "/theme [main|moon|dawn|mist] or /theme NAME (Tab)";
-
 fn localArg(line: []const u8, name: []const u8) ?[]const u8 {
     const rest = std.mem.cutPrefix(u8, line, name) orelse return null;
     if (rest.len > 0 and !std.ascii.isWhitespace(rest[0])) return null;
@@ -692,29 +691,7 @@ fn submit(s: *App, raw: []const u8) !void {
         defer s.view.mutex.unlock(s.io);
         var help: Overlay = .{ .a = s.a, .kind = .help, .view = &s.view };
         errdefer help.deinit();
-        try help.body.replace(s.a, "/retry [on|off|status] · /clear · /skill NAME (Tab) · " ++ theme_usage ++ " · /help\n" ++
-            "/rewind [ID] · /branch NAME [ID] · /context · /compact [FOCUS] · /segment · /image PATH\n" ++
-            "/resume switch session: type to search · Enter resume · Space preview · Ctrl+R rename · Ctrl+A all projects · Ctrl+B current branch · Ctrl+W all worktrees · Esc clear/close · /rename [NAME]\n" ++
-            "/usage or /cost: Session, Agents (this session's workers) and Stats (this machine) · ←/→ or Tab switch · ↑/↓ scroll · r refresh Agents, all time/7d/30d in Stats · Esc close\n" ++
-            "/rewind, /branch and /clear: " ++ m.feedback.workspace ++ "\n" ++
-            "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
-            "Advisor: /bg [ls|cancel ID|cancel all] · /pager bg-ID opens a background archive\n" ++
-            "/logs pick a Bash call · /pager current · Ctrl+P log or picker · c command · b calls\n" ++
-            "Logs: f issues only · / filter #, command, retained output · b/Esc back from pager · q closes\n" ++
-            "Ctrl+O transcript (PgUp/Home on an empty draft) · Ctrl+T thinking in it · Alt/Shift+Enter newline\n" ++
-            "Ctrl+T progress: 1-9 jump · Enter open · o follow · [ ] prev/next · Esc back\n" ++
-            "/context: largest rows first · r file order · Enter open row · i raw file · y copy file · Esc back\n" ++
-            "Up/Down lines or history at edges · Ctrl+A/E line start/end · Ctrl+U/K erase to start/end\n" ++
-            "Ctrl+R search history: type to narrow · Ctrl+R/↑ older · Enter edit · Esc/Ctrl+G keep draft\n" ++
-            "A paste of 20+ lines or 2 KiB shows as [pasted N lines] or [pasted N KiB]; sent in full\n" ++
-            "Alt+↑ with empty editor: edit newest queued input · Esc/Ctrl+C while busy pauses unsent inputs\n" ++
-            "Send a message to continue in order (paused inputs first); not saved on exit\n" ++
-            "Ctrl/Alt+Left/Right or Alt+B/F move by word · Ctrl+W or Alt+Backspace erase word\n" ++
-            "Ctrl+Y yank text erased by Ctrl+U/K/W · Alt+Y older yank · Ctrl+_ or Ctrl+/ undo\n" ++
-            "/copy [code|bash] · in Ctrl+O: drag to copy · double click word · triple click line · Ctrl+click link\n" ++
-            "/ lists commands: ↑/↓ select · Tab complete · Enter run · Esc close · /exit quits\n" ++
-            "Pager, context and help: / find (smart case) · Enter search · n/N next/previous · Esc cancel\n" ++
-            "y copy selection or loaded text · Esc/q close");
+        try help.body.replace(s.a, i18n.of(s.view.lang).help);
         s.closeOverlay();
         s.overlay = help;
     } else if (std.mem.eql(u8, line, "/image") or std.mem.startsWith(u8, line, "/image ")) {
@@ -1995,6 +1972,7 @@ fn loop(s: *App, initial: ?[]const u8) !void {
 pub const Preferences = struct {
     started: ?*bool = null,
     theme: []const u8,
+    language: m.Language,
     config_dir: ?[]const u8,
     home: []const u8,
     /// `hanu --resume` without an id: open /resume under the header.
@@ -2106,6 +2084,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
             .io = io,
             .host = host,
             .active = active,
+            .lang = prefs.language,
             .home_dir = prefs.home,
             .role = opts.identity.role,
             .version = @import("features").version,
@@ -2201,6 +2180,7 @@ test {
     _ = relaunch;
     _ = media;
     _ = input;
+    _ = i18n;
 }
 
 test "a completed /skill command resolves to its advertised absolute path" {
