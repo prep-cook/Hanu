@@ -1348,12 +1348,9 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
             if (r.link.last_wire) |wire| try r.report(.{ .link_state = .{ .name = @tagName(wire), .seq = r.link.segment_seq } });
             switch (try job.out) {
                 .failed => |failure| {
-                    // Each continuation gets a fresh batch. Only mid-stream drops need
-                    // to account for tools already committed earlier in this turn.
+                    // Earlier batches are committed. Only this response's effects can block replay.
                     const effect = r.session.meta.intents.len != 0 or batch.results.items.len != 0;
-                    const dropped_after_tool = failure.why.partial and (failure.why.kind == .drop or failure.why.kind == .closed) and
-                        (effect or summary.total != 0);
-                    const d = r.link.afterFailure(&budget, failure.why, effect or dropped_after_tool);
+                    const d = r.link.afterFailure(&budget, failure.why, effect);
                     switch (d) {
                         .canceled => return error.Canceled,
                         .stop, .incomplete => {
@@ -1361,6 +1358,8 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                             if (failure.why.partial or d == .incomplete) {
                                 try nodes.append(a, .{ .model_turn = failure.partial });
                                 try r.reportCommit(try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds()));
+                                const dropped_after_tool = summary.total != 0 and failure.why.partial and
+                                    (failure.why.kind == .drop or failure.why.kind == .closed);
                                 try r.report(.{ .turn_incomplete = .{
                                     .text = failure.partial.assistant_text,
                                     .reasoning = failure.partial.reasoning_summary,
@@ -2525,7 +2524,7 @@ test "arguments ready then drop: zero Bash starts on failed attempt; one on comp
         .link = .{
             .url = "http://fixture.invalid/v1/responses",
             .key = "fixture",
-            .policy = .{ .retry_on_midstream_drop = true, .max_attempts = 2 },
+            .policy = .{ .max_attempts = 2 },
         },
         .model = "fixture",
         .session_id = "local",

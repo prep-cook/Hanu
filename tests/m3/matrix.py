@@ -159,8 +159,25 @@ def no_effect_replay():
         def interrupt(b, i, c):
             if i == 1: return one('first', tool('once', f'printf x >> {mark}'))
             if i == 2: return [{'type': 'response.output_text.delta', 'delta': 'cut short'}], True
-            return one('unexpected', answer('retried'))
+            return one('end', answer('full answer'))
         with Lab(f'after-tool-{mode}', interrupt, mode=mode) as lab:
+            rows = lab.cli('-p', 'run', '--json-events')
+            assert len(lab.wires) == 3 and mark.read_text() == 'x'
+            replay = lab.wires[-1][1]
+            assert not prev(replay) and [o['call_id'] for o in outputs(replay)] == ['once']
+            assert outputs(replay) == outputs(lab.wires[1][1])
+            assert [r['retrying']['attempt'] for r in rows if 'retrying' in r] == [2]
+            assert [r['answer'] for r in rows if 'answer' in r] == ['full answer']
+            result = rows[-1]['result']
+            assert result['status'] == result['stop_reason'] == 'done' and result['handoff'] is None
+            _, ctx, hist = lab.snapshot(locate(result['session_id']), 'end')
+            assert 'cut short' not in ctx and 'full answer' in ctx
+            assert [t['status'] for t in events(hist, 'model_turn')] == ['completed', 'completed']
+            assert len(events(hist, 'tool_exec')) == 1
+            fact(f'{mode}: retried the final answer without repeating the tool')
+
+        mark = project / f'ran-off-{mode}'
+        with Lab(f'after-tool-off-{mode}', interrupt, mode=mode, retry={'retry_on_midstream_drop': False}) as lab:
             rows = lab.cli('-p', 'run', '--json-events', code=1)
             assert len(lab.wires) == 2 and mark.read_text() == 'x'
             assert not any('retrying' in row for row in rows)

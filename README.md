@@ -81,7 +81,7 @@ In the TUI, `/resume` lists this directory's sessions, newest first, two lines e
 
 With `-p` or `--json-events`, set process-wide limits such as `--max-turns 10 --max-cost 0.50 --timeout 30m`. Hanu counts completed model responses, charges reported usage even on failed attempts, and includes idle time. By default the model receives a notice on the next tool receipt and can continue; `--hard-limits` blocks the next request (exit `3`) or cancels on timeout (`124`). A hard cost limit requires a catalog price; a sent request can exceed the limit, so use a gateway budget for a strict cap. `stop_reason` is `done`, `cancelled`, `error`, `stream_dropped_after_tool`, `turn_limit`, `cost_limit` or `timeout`. A limit reason can also mean the turn completed after a soft notice.
 
-If the connection drops during a response, Hanu retries by default unless a tool has already started this turn. In that case, `result` and the handoff report `stream_dropped_after_tool`. Set `retry.retry_on_midstream_drop` to `false` to disable mid-stream retries.
+If the connection drops mid-response, Hanu retries by default without repeating earlier tool calls. Set `retry.retry_on_midstream_drop` to `false` to disable mid-stream retries. If a disconnect leaves a partial response incomplete after tools ran earlier in the same turn, `result` and the handoff report `stream_dropped_after_tool`.
 
 `--heartbeat 30s` reports an active turn after 30 seconds without output (choose an interval from `1s` to `1h`). Heartbeats go to the JSON stream, or to stderr with plain `-p`, and are skipped while the stream is busy.
 
