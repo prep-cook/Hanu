@@ -62,7 +62,7 @@ test "SSE: multi-line completion and usage, not status code or EOF" {
     defer frames.deinit(t.allocator);
     var r = Io.Reader.fixed(": one\r\n\r\nevent: response.completed\r\ndata: {\"type\":\"response.completed\",\r\ndata: \"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\r\n\r\n");
     const data = try c.sseData(try frames.next(t.allocator, &r));
-    try t.expectEqual(@as(u64, 2), (try st.feed(data)).completed.usage.input_tokens);
+    try t.expectEqual(@as(u64, 2), (try st.feed(data)).completed.usage.?.input_tokens);
     var eof = Io.Reader.fixed("data: [DONE]\n\n");
     try t.expectError(error.IncompleteResponse, c.sseData(try frames.next(t.allocator, &eof)));
     var bad: c.Stream = .{ .arena = ar.allocator() };
@@ -85,7 +85,7 @@ test "WS requires upgrade proof and a completed event; client masks pong" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     var stream: c.Stream = .{ .arena = ar.allocator() };
-    try t.expectEqual(@as(u64, 1), (try stream.feed((try f.next(t.allocator, &r)).text)).completed.usage.output_tokens);
+    try t.expectEqual(@as(u64, 1), (try stream.feed((try f.next(t.allocator, &r)).text)).completed.usage.?.output_tokens);
     try t.expect((try f.next(t.allocator, &r)) == .close);
 }
 

@@ -651,7 +651,7 @@ const ModelJob = struct {
 
 fn attemptUsage(result: anyerror!tr.Outcome, sent: bool, price: ?m.Price) ?m.MeterSnapshot {
     const usage = if (result) |out| switch (out) {
-        .complete => |v| v.usage,
+        .complete => |v| v.usage orelse return .{},
         .failed => |f| (f.usage catch return .{}) orelse {
             if (!sent or f.why.handshake or f.why.kind == .http or f.why.status != 0) return null;
             return .{};
@@ -1754,6 +1754,11 @@ test "HTTP 500, remote status and failed handshake cost nothing" {
 
 test "invalid reported usage overrides a rejection status with unknown cost" {
     const u = attemptUsage(.{ .failed = .{ .why = .{ .kind = .remote, .status = 429 }, .partial = .{}, .usage = error.InvalidUsage } }, true, .{ .input = 1, .output = 1 });
+    try std.testing.expect(u != null and u.?.cost_microusd == null);
+}
+
+test "a completion with invalid usage costs an unknown amount even with prices" {
+    const u = attemptUsage(.{ .complete = .{ .model = .{}, .blobs = &.{}, .usage = null } }, true, .{ .input = 1, .output = 1 });
     try std.testing.expect(u != null and u.?.cost_microusd == null);
 }
 
