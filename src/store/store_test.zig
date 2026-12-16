@@ -1760,3 +1760,161 @@ test "100 interleaved registrations, cancellations and settlements reuse only fo
     };
     try t.expectEqual(0, ids.count());
 }
+
+test "fork takes only the published prefix and its assets across branches without touching the writer" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const src = try tmp.dir.createDirPathOpen(t.io, "live", .{});
+    defer src.close(t.io);
+    const dst = try tmp.dir.createDirPathOpen(t.io, "copy", .{});
+    defer dst.close(t.io);
+    var s = try S.create(t.allocator, t.io, src, .{ .git_branch = "old", .git_worktree = "/old", .git_common_dir = "/old/.git" }, init(), .advisor);
+    defer s.close();
+    const token = try register(&s, a, null);
+    s.claim(token);
+    var buf: [128]u8 = undefined;
+    const bg = try m.task.archivePath(&buf, task_id);
+    const file = try S.createBackgroundArchive(t.io, src, task_id);
+    defer file.close(t.io);
+    try file.writeStreamingAll(t.io, "log");
+    _ = try s.commitBackground(&.{.{ .token = token, .result = .{
+        .id = task_id,
+        .origin_head = token.origin_head,
+        .branch_ref = &token.branch.hex(),
+        .status = .exited,
+        .exit_code = 0,
+        .duration_ms = 5,
+        .observed_bytes = 10,
+        .saved_bytes = 3,
+        .archive = bg,
+        .log_incomplete = true,
+    } }}, false);
+    const g = try s.begin(a, .human);
+    try fs.atomic(t.io, s.working, "context.jsonl", note);
+    const secret = try s.putBlob("secret");
+    const path = try a.print("artifacts/3-{s}.log", .{m.BlobHash.of("call").hex()});
+    try src.writeFile(t.io, .{ .sub_path = path, .data = "raw" });
+    try s.markIntent(g, .{ .call_id = "call" });
+    const main = try s.commit(g, &.{
+        .{ .model_turn = .{ .opaque_blobs = &.{secret}, .tool_calls = &.{.{ .call_id = "call", .args = .{ .command = "true" } }} } },
+        .{ .tool_exec = .{ .call_id = "call", .exit_code = 0, .spill_path = try src.realPathFileAlloc(t.io, path, a), .total_bytes = 3 } },
+    }, 2);
+    try t.expect(main.diagnostic == null);
+    _ = try s.selectHead("side", .root, null);
+    _ = try s.commit(try s.begin(a, .human), &turn, 3);
+    var meta = try S.readMeta(a, t.io, src);
+    const baseline = (try s.snapshot(a)).bytes;
+    const hidden = try s.commit(try s.begin(a, .human), &turn, 4);
+    meta.record_tip = hidden.head;
+    meta.unpublished = &.{hidden.head};
+    meta.auto_used = 5;
+    meta.auto_tripped = true;
+    const prefix = try src.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+    _ = try s.commit(try s.begin(a, .human), &turn, 5);
+    try fs.atomic(t.io, s.dir, "meta.json", try std.json.Stringify.valueAlloc(a, meta, .{}));
+    try src.createDirPath(t.io, "agents/run");
+    try src.writeFile(t.io, .{ .sub_path = "agents/run/child.json", .data = "{}" });
+    const paths = [_][]const u8{ "meta.json", "session.jsonl", "working/context.jsonl", "agents/run/child.json", path, bg, try a.print("blobs/{s}", .{secret.hex()}), try a.print("blobs/{s}", .{m.BlobHash.of(note).hex()}) };
+    var before: [paths.len]fs.Read = undefined;
+    for (paths, &before) |p, *r| r.* = try fs.bounded(a, t.io, src, p, 65536);
+    const origin = try S.fork(t.allocator, t.io, src, dst);
+    defer t.allocator.free(origin.session);
+    for (paths, before) |p, r| try t.expectEqualDeep(r, try fs.bounded(a, t.io, src, p, 65536));
+    try S.verify(t.allocator, t.io, dst);
+    const copy = try S.readMeta(a, t.io, dst);
+    try t.expectEqualStrings("live", copy.fork.?.session);
+    try t.expectEqual(meta.head, copy.fork.?.head);
+    try t.expectEqual(meta.epoch, copy.epoch);
+    try t.expectEqual(meta.record_tip, copy.record_tip);
+    try t.expectEqualDeep(meta.unpublished, copy.unpublished);
+    try t.expectEqualDeep(meta.branches, copy.branches);
+    try t.expect(copy.git_branch.len == 0 and copy.git_worktree.len == 0 and copy.git_common_dir.len == 0);
+    try t.expectEqualStrings(prefix, try dst.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
+    try t.expectError(error.FileNotFound, dst.statFile(t.io, "agents", .{}));
+    for (paths[4..], 4..) |p, i| {
+        try t.expectEqualStrings(before[i].bytes, try dst.readFileAlloc(t.io, p, a, .unlimited));
+        try t.expectEqual(i >= 6, (try src.statFile(t.io, p, .{})).inode == (try dst.statFile(t.io, p, .{})).inode);
+    }
+    var resumed = try S.recover(t.allocator, t.io, dst, .{ .git_branch = "new" }, init().base_env_hash, .{ .role = .advisor });
+    defer resumed.close();
+    try t.expectEqualStrings("new", resumed.meta.git_branch);
+    try t.expectEqualStrings(baseline, try resumed.getBlob(a, copy.context_hash));
+    try t.expect(resumed.meta.auto_used == 5 and resumed.meta.auto_tripped);
+    try t.expect(!resumed.boundary(hidden.head));
+    _ = try resumed.selectHead("main", main.head, null);
+}
+
+test "fork refuses live and unknown effects, never acknowledging them" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    for ([_]bool{ false, true }) |background| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const dst = try tmp.dir.createDirPathOpen(t.io, "copy", .{});
+        defer dst.close(t.io);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
+        const a = ar.allocator();
+        if (background) s.claim(try register(&s, a, null)) else try s.markIntent(try s.begin(a, .human), .{ .call_id = "active" });
+        const before = try fs.bounded(a, t.io, tmp.dir, "meta.json", 8192);
+        try t.expect(!s.unknown());
+        try t.expectError(error.UnsettledEffects, S.fork(t.allocator, t.io, tmp.dir, dst));
+        s.close();
+        try t.expectError(error.UnsettledEffects, S.fork(t.allocator, t.io, tmp.dir, dst));
+        try t.expectEqualDeep(before, try fs.bounded(a, t.io, tmp.dir, "meta.json", 8192));
+    }
+}
+
+test "fork refuses a short archive or missing blob and removes only its new directory" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const src = try tmp.dir.createDirPathOpen(t.io, "source", .{});
+    defer src.close(t.io);
+    var s = try S.create(t.allocator, t.io, src, .{}, init(), .agent);
+    defer s.close();
+    const path = try a.print("artifacts/2-{s}.log", .{m.BlobHash.of("tool").hex()});
+    try src.createDirPath(t.io, "artifacts");
+    try src.writeFile(t.io, .{ .sub_path = path, .data = "short" });
+    const g = try s.begin(a, .human);
+    const h = try s.putBlob("secret");
+    try s.markIntent(g, .{ .call_id = "tool" });
+    _ = try s.commit(g, &.{
+        .{ .model_turn = .{ .opaque_blobs = &.{h}, .tool_calls = &.{.{ .call_id = "tool", .args = .{ .command = "true" } }} } },
+        .{ .tool_exec = .{ .call_id = "tool", .spill_path = path, .total_bytes = 6 } },
+    }, 0);
+    try t.expectError(error.ArchiveSizeMismatch, S.inventory.createSession(a, t.io, tmp.dir, "copy", null, src));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "copy", .{}));
+    try t.expectError(error.PathAlreadyExists, S.inventory.createSession(a, t.io, tmp.dir, "source", null, src));
+    try s.blobs.deleteFile(t.io, &h.hex());
+    try t.expectError(error.FileNotFound, S.inventory.createSession(a, t.io, tmp.dir, "copy", null, src));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "copy", .{}));
+}
+
+test "fork without a watermark keeps all complete records but still verifies their hashes" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+    defer s.close();
+    _ = try s.commit(try s.begin(a, .human), &turn, 1);
+    _ = try s.selectHead("main", .root, null);
+    var meta = s.meta;
+    meta.record_tip = null;
+    try fs.atomic(t.io, s.dir, "meta.json", try std.json.Stringify.valueAlloc(a, meta, .{}));
+    const bytes = try s.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+    try s.journal.writePositionalAll(t.io, "partial", bytes.len);
+    const copy = try S.inventory.createSession(a, t.io, tmp.dir, "copy", null, tmp.dir);
+    defer copy.dir.close(t.io);
+    try t.expectEqualStrings(bytes, try copy.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
+    try t.expectEqual(null, (try S.readMeta(a, t.io, copy.dir)).record_tip);
+    try s.journal.writePositionalAll(t.io, "HELLO", std.mem.find(u8, bytes, "hello").?);
+    try t.expectError(error.RecordHashMismatch, S.inventory.createSession(a, t.io, tmp.dir, "bad", null, tmp.dir));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "bad", .{}));
+}

@@ -416,6 +416,26 @@ pub fn validId(id: []const u8) bool {
     return true;
 }
 
+/// Reserve the ID before writing anything. A failed fork may remove only
+/// the directory this call created, never a colliding session.
+pub fn createSession(a: A, io: Io, sessions: Io.Dir, chosen: ?[]const u8, name: ?[]const u8, source: ?Io.Dir) !struct { id: []const u8, dir: Io.Dir } {
+    var bytes: [16]u8 = undefined;
+    if (chosen == null) try io.randomSecure(&bytes);
+    const id = try a.dupe(u8, chosen orelse &std.fmt.bytesToHex(bytes, .lower));
+    errdefer a.free(id);
+    if (!validId(id)) return error.InvalidSession;
+    try sessions.createDir(io, id, .fromMode(0o700));
+    errdefer sessions.deleteTree(io, id) catch {};
+    const dir = try sessions.openDir(io, id, .{ .follow_symlinks = false });
+    errdefer dir.close(io);
+    if (name) |text| try writeName(io, dir, text);
+    if (source) |src| {
+        const origin = try S.fork(a, io, src, dir);
+        a.free(origin.session);
+    }
+    return .{ .id = id, .dir = dir };
+}
+
 /// True while a writer holds the journal lock (a live or starting session).
 pub fn running(io: Io, dir: Io.Dir) !bool {
     const f = dir.openFile(io, "session.jsonl", .{ .lock = .exclusive, .lock_nonblocking = true, .follow_symlinks = false }) catch |err| switch (err) {

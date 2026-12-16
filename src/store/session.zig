@@ -36,12 +36,15 @@ pub const Registration = struct { slot: u8, id: []const u8, timeout_s: u32, comm
 pub const Delta = struct { new: []const Registration = &.{}, cancel: u4 = 0 };
 pub const Settlement = struct { token: m.task.Token, result: m.BackgroundResult };
 
+pub const Fork = struct { session: []const u8, head: m.NodeId };
+
 pub const Meta = struct {
     role: ?m.Role = null,
     env_hash_version: u8 = 1,
     git_branch: []const u8 = "",
     git_worktree: []const u8 = "",
     git_common_dir: []const u8 = "",
+    fork: ?Fork = null,
 
     head: m.NodeId,
     branch: []const u8,
@@ -268,7 +271,7 @@ fn validate(s: *Session, a: A, tmp: A, meta: Meta, base_env_hash: ?m.BlobHash) !
     snap: c.WorkingSnapshot,
     epoch: m.Epoch,
 } {
-    const scan = try s.scanJournal(a, null);
+    const scan = try s.scanJournal(a, null, null);
     if (s.nodes.items.len == 0) return error.MissingSessionInit;
     if (base_env_hash) |h| if (!s.nodes.items[0].kind.session_init.base_env_hash.eql(h)) return error.BaseEnvironmentMismatch;
     s.meta = meta;
@@ -314,9 +317,100 @@ pub fn verify(a: A, io: Io, dir: Io.Dir) !void {
     _ = try s.validate(a, ar.allocator(), try readMeta(s.meta_mem.allocator(), io, s.dir), null);
 }
 
+/// Copy one publication without locking the writer. The caller owns the new
+/// directory (including cleanup on failure) and the returned session string.
+pub fn fork(a: A, io: Io, src: Io.Dir, dst: Io.Dir) !Fork {
+    var ar = std.heap.ArenaAllocator.init(a);
+    defer ar.deinit();
+    var meta = try readMeta(ar.allocator(), io, src);
+    if (meta.intents.len != 0 or meta.pending_bg.len != 0) return error.UnsettledEffects;
+
+    var dest = try handles(a, io, dst, .create);
+    defer dest.close();
+    try dest.copyPrefix(src, meta);
+    const path = try src.realPathFileAlloc(io, ".", ar.allocator());
+    const origin: Fork = .{ .session = try a.dupe(u8, Io.Dir.path.basename(path)), .head = meta.head };
+    errdefer a.free(origin.session);
+    meta.fork = origin;
+    meta.setGit(.{});
+    try dest.writeMeta(meta);
+    try verify(a, io, dst);
+    return origin;
+}
+
+// Release the source tree before verify loads the destination tree.
+fn copyPrefix(dest: *Session, src: Io.Dir, meta: Meta) !void {
+    var source = try handles(dest.gpa, dest.io, src, .inspect);
+    defer source.close();
+    source.meta = meta;
+    if (source.unknown()) return error.UnsettledEffects;
+    // Meta follows journal sync. Its record_tip, not the selected head or EOF,
+    // fixes the stable prefix across all branches, including unpublished holes.
+    _ = try source.scanJournal(dest.gpa, meta.record_tip, dest.journal);
+    if (meta.record_tip) |tip| if (!source.recordEnd(tip)) return error.InvalidMeta;
+    try dest.journal.sync(dest.io);
+    for (source.nodes.items) |node| switch (node.kind) {
+        .model_turn => |turn| for (turn.opaque_blobs) |h| try source.linkBlob(dest, h),
+        .context_edit => |edit| try source.linkBlob(dest, edit.snapshot_blob),
+        .tool_exec => |tool| if (tool.spill_path) |path| try source.copyArchive(dest, path, tool.total_bytes),
+        .background_result => |bg| if (bg.archive) |path| try source.copyArchive(dest, path, bg.saved_bytes),
+        else => {},
+    };
+    // context_hash identifies a projection, not necessarily a stored blob.
+    // Never read working/context.jsonl: it may already be a live draft.
+    source.linkBlob(dest, meta.context_hash) catch |err| {
+        if (err != error.FileNotFound) return err;
+        const snap = try source.snapshot(source.meta_mem.allocator());
+        if (!(try dest.putBlob(snap.bytes)).eql(meta.context_hash)) return error.InvalidHead;
+    };
+    try fs.syncDir(dest.blobs);
+}
+
+fn linkBlob(s: *const Session, dst: *Session, h: m.BlobHash) !void {
+    const name = h.hex();
+    // Blobs are immutable. verify() checks linked node references on disk.
+    s.blobs.hardLink(&name, dst.blobs, &name, s.io, .{}) catch |err| switch (err) {
+        error.PathAlreadyExists => return,
+        error.FileNotFound => return err,
+        else => {
+            const bytes = try s.getBlob(s.gpa, h);
+            defer s.gpa.free(bytes);
+            try fs.atomic(s.io, dst.blobs, &name, bytes);
+        },
+    };
+    if (s.meta.context_hash.eql(h)) s.gpa.free(try dst.getBlob(s.gpa, h));
+}
+
+fn copyArchive(s: *const Session, dst: *Session, path: []const u8, size: u64) !void {
+    const io = s.io;
+    const input = try s.openArchive(path);
+    defer input.close(io);
+    // Foreground paths may be absolute. Only use the leaf openArchive validated.
+    const sub = if (mem.startsWith(u8, path, "artifacts/bg/")) "artifacts/bg" else "artifacts";
+    const dir = try dst.dir.createDirPathOpen(io, sub, .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true, .follow_symlinks = false } });
+    defer dir.close(io);
+    const leaf = Io.Dir.path.basename(path);
+    const output = try dir.createFile(io, leaf, .{ .exclusive = true, .permissions = fs.private });
+    defer output.close(io);
+    var buf: [64 * 1024]u8 = undefined;
+    var offset: u64 = 0;
+    while (offset < size) {
+        const n = try input.readPositional(io, &.{buf[0..@min(buf.len, size - offset)]}, offset);
+        if (n == 0) break;
+        try output.writeStreamingAll(io, buf[0..n]);
+        offset += n;
+    }
+    if (offset != size or try input.length(io) != size) {
+        std.log.warn("archive size mismatch: {s}/{s}", .{ sub, leaf });
+        return error.ArchiveSizeMismatch;
+    }
+    try output.sync(io);
+    try fs.syncDir(dir);
+}
+
 const Scan = struct { end: u64, good: u64 };
 
-fn scanJournal(s: *Session, a: A, until: ?m.NodeId) !Scan {
+fn scanJournal(s: *Session, a: A, until: ?m.NodeId, copy: ?Io.File) !Scan {
     var offset: u64 = 0;
     var good: u64 = 0;
     var buf: [16384]u8 = undefined;
@@ -334,6 +428,10 @@ fn scanJournal(s: *Session, a: A, until: ?m.NodeId) !Scan {
             try line.appendSlice(a, rest[0..len]);
             if (lf == null) break;
             try s.ingest(line.items);
+            if (copy) |file| {
+                try file.writePositionalAll(s.io, line.items, good);
+                try file.writePositionalAll(s.io, "\n", good + line.items.len);
+            }
             good += line.items.len + 1;
             if (until) |head| if (s.ends.items[s.ends.items.len - 1] == head) return .{ .end = offset, .good = good };
             line.clearRetainingCapacity();
@@ -353,7 +451,7 @@ pub fn writeLog(a: A, io: Io, dir: Io.Dir, w: *Io.Writer) !void {
     const tmp = ar.allocator();
     const meta = try readMeta(tmp, io, s.dir);
     s.meta = meta;
-    _ = try s.scanJournal(a, meta.head);
+    _ = try s.scanJournal(a, meta.head, null);
     try s.checkPublished(meta.head);
     for (try s.tree().lineage(tmp, meta.head)) |node| {
         try std.json.Stringify.value(node.*, .{}, w);
