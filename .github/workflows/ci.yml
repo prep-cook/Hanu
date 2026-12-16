@@ -25,7 +25,7 @@ defaults:
     shell: bash
 
 env:
-  HANU_M3_IMAGE: docker.io/library/python@sha256:a01e48f10f90ac3ee65ef6937b9d7c831a3570c81b98d39a547ff09fb359de7f
+  HANU_M3_IMAGE: mirror.gcr.io/library/python@sha256:a01e48f10f90ac3ee65ef6937b9d7c831a3570c81b98d39a547ff09fb359de7f
 
 jobs:
   linux-fast:
