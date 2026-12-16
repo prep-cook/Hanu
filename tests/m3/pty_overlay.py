@@ -263,6 +263,8 @@ def check_selection():
         at=term.submit(prompt);term.until(at,[b'TAIL-ANSWER']);term.until(term.raw.index(b'TAIL-ANSWER',at),[tick])
         assert thumb not in term.raw[at:] and b'\x1b[?1006h' not in term.raw
         journal,=sessions()-prior
+        # The turn's files record follows the turn; nothing may write after it.
+        wait(lambda:b'"turn_files"' in journal.read_bytes().splitlines()[-1],'turn files record')
         sd=journal.parent;before=journal.read_bytes()
         lines=viewer();user,last=row(lines,'❯ '+prompt),row(lines,'LAST    TAB')
         # User prompt to the last output row: the prompt, one command, two hard output
