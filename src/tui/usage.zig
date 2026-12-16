@@ -214,26 +214,32 @@ fn agentsLines(a: A, width: u16, u: *const Usage) ![]const Line {
     for (rows) |r| for (std.enums.values(AgentCol)) |c| {
         widths.set(c, @max(widths.get(c), theme.width(r.get(c))));
     };
-    // Children, then model, then turns go first on narrow panels; a model
-    // name too long for the room left is cut to it.
+    // Children, then model, turns, state and run go first on narrow panels;
+    // `cut` is cut to the room left when it keeps `least` columns. Cost
+    // always keeps its width.
+    const Set = struct { cols: []const AgentCol, cut: ?AgentCol = null, least: u16 = 0 };
+    const sets = [_]Set{
+        .{ .cols = &.{ .run, .state, .model, .turns, .cost, .children }, .cut = .model, .least = 10 },
+        .{ .cols = &.{ .run, .state, .model, .turns, .cost }, .cut = .model, .least = 10 },
+        .{ .cols = &.{ .run, .state, .turns, .cost } },
+        .{ .cols = &.{ .run, .state, .cost } },
+        .{ .cols = &.{ .run, .cost }, .cut = .run, .least = 4 },
+        .{ .cols = &.{.cost} },
+    };
     const avail = width -| kit.item_x;
-    const sets: []const []const AgentCol = &.{ &.{ .run, .state, .model, .turns, .cost, .children }, &.{ .run, .state, .model, .turns, .cost }, &.{ .run, .state, .turns, .cost }, &.{ .run, .state, .cost } };
     const cols = for (sets) |set| {
         var need: u16 = 0;
-        for (set) |c| if (c != .model) {
-            need +|= widths.get(c) + gap;
+        for (set.cols) |c| if (c != set.cut) {
+            need +|= widths.get(c);
         };
-        need -|= gap; // none after the last column
-        if (mem.findScalar(AgentCol, set, .model) == null) {
-            if (need <= avail) break set;
-            continue;
+        need +|= @as(u16, @intCast(set.cols.len - 1)) * gap;
+        const cut = set.cut orelse if (need <= avail) break set.cols else continue;
+        const room = avail -| need;
+        if (room >= @min(widths.get(cut), set.least)) {
+            widths.set(cut, @min(widths.get(cut), room));
+            break set.cols;
         }
-        const room = avail -| need -| gap;
-        if (room >= @min(widths.get(.model), 10)) {
-            widths.set(.model, @min(widths.get(.model), room));
-            break set;
-        }
-    } else sets[sets.len - 1];
+    } else sets[sets.len - 1].cols;
     for (rows, 0..) |r, i| {
         var x: u16 = kit.item_x;
         for (cols, 0..) |c, n| {
@@ -1377,4 +1383,26 @@ test "Agents cuts a long CJK model name to the room left, keeping the column" {
     try testing.expect(has(row, "通义千问") and has(row, kit.glyph.ellipsis ++ " ") and has(row, "$0.001"));
     try testing.expect(has(try rowStarting(a, w, "9be4f2"), "gpt-6.3-astra"));
     for (0..w.height) |y| try testing.expect(theme.width(try rowText(a, w, @intCast(y))) <= w.width);
+}
+
+test "Agents keeps money whole on the narrowest panels, dropping or cutting run and state" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try ledger(a, tmp.dir);
+    const sub = "agents/" ++ parent_a;
+    try rt.ledger.write(testing.io, try tmp.dir.realPathFileAlloc(testing.io, sub, a), worker(parent_a, "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", .running, "gpt-6.2-sol", 9, 123_456_789, 0, 30));
+    var u: Usage = .{};
+    defer u.deinit();
+    const wide = try agentsWindow(a, &u, tmp.dir, 28);
+    const head = try rowStarting(a, wide, "run ");
+    try testing.expect(!has(head, "state") and has(head, "cost"));
+    try testing.expect(has(try rowStarting(a, wide, "d4d4d4"), "$123.456789"));
+    try testing.expect(has(try rowStarting(a, wide, "total "), "$123.747989"));
+    const narrow = try agentsWindow(a, &u, tmp.dir, 20);
+    try testing.expect(has(try screenText(a, narrow), "  d4d" ++ kit.glyph.ellipsis ++ "  $123.456789"));
+    try testing.expect(has(try screenText(a, narrow), "$123.747989"));
+    for ([_]v.Window{ wide, narrow }) |w| for (0..w.height) |y| try testing.expect(theme.width(try rowText(a, w, @intCast(y))) <= w.width);
 }
