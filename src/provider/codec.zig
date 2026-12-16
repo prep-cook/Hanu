@@ -115,7 +115,7 @@ pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
         .instructions = in.instructions,
         .input = items.items,
         .tools = .{tool},
-        .reasoning = .{ .effort = in.effort },
+        .reasoning = .{ .effort = in.effort orelse "medium" },
         .include = .{"reasoning.encrypted_content"},
         .store = in.store,
         .previous_response_id = previous,

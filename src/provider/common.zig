@@ -35,7 +35,7 @@ pub const Input = struct {
     instructions: []const u8 = "",
     model: []const u8,
     cache_key: ?[]const u8 = null,
-    effort: []const u8 = "medium",
+    effort: ?[]const u8 = null,
     store: bool = false,
 };
 

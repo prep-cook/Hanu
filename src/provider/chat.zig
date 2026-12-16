@@ -1,0 +1,449 @@
+//! Chat Completions JSON and SSE semantics. All returned slices belong to the attempt arena.
+const std = @import("std");
+const m = @import("hanu_model");
+const common = @import("common.zig");
+const Frame = @import("wire_sse.zig").Frame;
+const A = std.mem.Allocator;
+const Value = std.json.Value;
+const Object = std.json.ObjectMap;
+const eq = std.mem.eql;
+const stringify = std.json.Stringify.valueAlloc;
+
+pub const Profile = enum { deepseek, glm };
+pub const Request = struct { body: []const u8, stream: Stream };
+
+const ToolCall = struct {
+    id: []const u8,
+    type: []const u8 = "function",
+    function: struct { name: []const u8 = "bash", arguments: []const u8 },
+};
+
+const Message = struct {
+    role: []const u8,
+    content: Value,
+    reasoning_content: ?[]const u8 = null,
+    tool_calls: ?[]const ToolCall = null,
+    tool_call_id: ?[]const u8 = null,
+
+    fn text(a: A, role: []const u8, bytes: []const u8) !Message {
+        return .{ .role = role, .content = .{ .string = try common.wireText(a, bytes) } };
+    }
+};
+
+// The projection normalizes null to empty text and parses arguments into CommandSpec.
+// Restore their original spelling only on the assistant that produced this blob.
+const Replay = struct {
+    profile: Profile,
+    projection: []const u8,
+    previous: ?[]const u8 = null,
+    null_content: bool,
+    reasoning_content: ?[]const u8 = null,
+    arguments: []const []const u8,
+};
+
+fn digest(a: A, text: []const u8, calls: []const m.Call) ![]const u8 {
+    const bytes = try stringify(a, .{ text, calls }, .{});
+    return a.dupe(u8, &m.BlobHash.of(bytes).hex());
+}
+
+fn assistant(s: *Stream, row: m.context.Row, blobs: []const m.context.ResolvedBlob) !Message {
+    const a = s.arena;
+    const calls = row.tool_calls orelse &.{};
+    const projection = try digest(a, row.text orelse "", calls);
+    var replay: ?Replay = null;
+    for (row.refs()) |ref| {
+        const item = try s.producer.resolve(a, ref, blobs) orelse continue;
+        const r = std.json.parseFromValueLeaky(Replay, a, item, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.PrivateHistoryMismatch,
+        };
+        // An edit or reordering invalidates private replay, not the public row.
+        if (r.profile != s.profile or !eq(u8, r.projection, projection) or !eq(u8, r.previous orelse "", s.previous orelse "")) continue;
+        if (r.arguments.len != calls.len) return error.PrivateHistoryMismatch;
+        replay = r;
+    }
+    s.previous = if (row.refs().len == 1) row.refs()[0] else projection;
+    var msg = try Message.text(a, "assistant", row.text orelse "");
+    const is_null = if (replay) |r| r.null_content else row.text == null;
+    if (is_null) msg.content = .null;
+    if (replay) |r| msg.reasoning_content = r.reasoning_content;
+    if (calls.len > 0) {
+        const out = try a.alloc(ToolCall, calls.len);
+        for (out, calls, 0..) |*dst, call, i| {
+            const args = if (replay) |r| r.arguments[i] else try stringify(a, call.args, .{ .emit_null_optional_fields = false });
+            dst.* = .{ .id = call.call_id, .function = .{ .arguments = args } };
+        }
+        msg.tool_calls = out;
+    }
+    return msg;
+}
+
+/// Encode a closed projection followed by pending user messages. The stream inherits
+/// the same producer and preceding assistant as the request it will complete.
+pub fn encode(a: A, profile: Profile, endpoint: []const u8, in: common.Input) !Request {
+    var stream: Stream = .{
+        .arena = a,
+        .scratch = .init(a),
+        .producer = try common.Producer.init(a, "chat_completions", endpoint, in.model),
+        .profile = profile,
+    };
+    var messages: std.ArrayList(Message) = .empty;
+    try messages.append(a, try Message.text(a, "system", in.instructions));
+    for (in.history) |row| try messages.append(a, switch (row.kind) {
+        .background_result => return error.BackgroundReplayUnsupported,
+        .user => try Message.text(a, "user", row.text orelse return error.InvalidRow),
+        .note => try Message.text(a, "assistant", try a.print("[context note]\n{s}", .{row.text orelse return error.InvalidRow})),
+        .assistant => try assistant(&stream, row, in.blobs),
+        .tool_output => blk: {
+            var msg = try Message.text(a, "tool", row.output orelse return error.InvalidRow);
+            msg.tool_call_id = row.call_id orelse return error.InvalidRow;
+            break :blk msg;
+        },
+    });
+    for (in.messages) |msg| try messages.append(a, try Message.text(a, "user", msg));
+    const tool = .{ .type = "function", .function = .{ .name = "bash", .description = common.bash_description, .parameters = common.ArgSchema } };
+    const body = try stringify(a, .{
+        .model = in.model,
+        .stream = true,
+        .messages = messages.items,
+        .tools = .{tool},
+        .reasoning_effort = in.effort orelse "high",
+        .thinking = .{ .type = "enabled", .clear_thinking = if (profile == .glm) @as(?bool, false) else null },
+        .tool_stream = if (profile == .glm) @as(?bool, true) else null,
+        .stream_options = if (profile == .deepseek) .{ .include_usage = true } else null,
+    }, .{ .emit_null_optional_fields = false });
+    return .{ .body = body, .stream = stream };
+}
+
+fn object(obj: Object, key: []const u8) !Object {
+    return switch (obj.get(key) orelse return .empty) {
+        .null => .empty,
+        .object => |v| v,
+        else => error.UnexpectedToken,
+    };
+}
+
+fn array(obj: Object, key: []const u8) ![]const Value {
+    return switch (obj.get(key) orelse return &.{}) {
+        .null => &.{},
+        .array => |v| v.items,
+        else => error.UnexpectedToken,
+    };
+}
+
+fn string(obj: Object, key: []const u8) !?[]const u8 {
+    return switch (obj.get(key) orelse return null) {
+        .null => null,
+        .string => |v| v,
+        else => error.UnexpectedToken,
+    };
+}
+
+fn count(obj: Object, key: []const u8) !?u64 {
+    return switch (obj.get(key) orelse return null) {
+        .null => null,
+        .integer => |n| std.math.cast(u64, n) orelse error.InvalidUsage,
+        .number_string => |n| std.fmt.parseInt(u64, n, 10) catch error.InvalidUsage,
+        else => error.InvalidUsage,
+    };
+}
+
+fn usage(value: Value) !common.Usage {
+    if (value != .object) return error.InvalidUsage;
+    const obj = value.object;
+    const input = try count(obj, "prompt_tokens") orelse return error.InvalidUsage;
+    const output = try count(obj, "completion_tokens") orelse return error.InvalidUsage;
+    var cached = try count(try object(obj, "prompt_tokens_details"), "cached_tokens");
+    for ([_][]const u8{ "cached_tokens", "prompt_cache_hit_tokens" }) |key| {
+        const n = try count(obj, key) orelse continue;
+        if (cached != null and cached.? != n) return error.InvalidUsage;
+        cached = n;
+    }
+    if (try count(obj, "prompt_cache_miss_tokens")) |miss| {
+        if (miss > input or input - miss != (cached orelse 0)) return error.InvalidUsage;
+    }
+    const u: common.Usage = .{
+        .input_tokens = input,
+        .output_tokens = output,
+        .total_tokens = try count(obj, "total_tokens"),
+        .input_tokens_details = if (cached) |n| .{ .cached_tokens = n } else null,
+    };
+    try u.validate();
+    return u;
+}
+
+const Fault = struct {
+    type: ?[]const u8 = null,
+    code: ?Value = null,
+    status: ?u16 = null,
+
+    fn classify(f: Fault) common.FailureCode {
+        const code = if (f.code) |v| switch (v) {
+            .string => |name| name,
+            .integer => |n| switch (n) {
+                1302 => return .rate_limit_exceeded,
+                1305 => return .overloaded,
+                else => "",
+            },
+            else => "",
+        } else "";
+        for ([_][]const u8{ code, f.type orelse "" }) |name| {
+            if (eq(u8, name, "rate_limit_exceeded") or eq(u8, name, "rate_limit_reached_error") or eq(u8, name, "1302")) return .rate_limit_exceeded;
+            if (eq(u8, name, "engine_overloaded_error") or eq(u8, name, "1305")) return .overloaded;
+            if (eq(u8, name, "server_error")) return .server_error;
+        }
+        return .unknown;
+    }
+};
+
+pub fn httpError(a: A, body: []const u8) common.FailureCode {
+    const parsed = std.json.parseFromSliceLeaky(struct { @"error": Fault }, a, body, .{ .ignore_unknown_fields = true }) catch return .unknown;
+    return parsed.@"error".classify();
+}
+
+fn choiceZero(packet: Object) !?Object {
+    const choices = try array(packet, "choices");
+    if (choices.len == 0) return null;
+    if (choices.len != 1 or choices[0] != .object) return error.InvalidChoice;
+    const choice = choices[0].object;
+    if (try count(choice, "index") != 0) return error.InvalidChoice;
+    return choice;
+}
+
+fn refused(obj: Object) !bool {
+    const value = try string(obj, "refusal") orelse return false;
+    return value.len > 0;
+}
+
+const Slot = struct {
+    id: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+    args: std.ArrayList(u8) = .empty,
+};
+
+// A peer can split a code point between two JSON string deltas. On those frames
+// only, carry raw high bytes through the UTF-8 validating scanner as private-use
+// characters. Reserve this range against collisions with escaped input.
+fn shield(a: A, raw: []const u8) ![]const u8 {
+    if (std.mem.find(u8, raw, "\\ue0") != null or std.mem.find(u8, raw, "\\uE0") != null) return error.InvalidUtf8;
+    var buf: std.ArrayList(u8) = .empty;
+    for (raw) |b| {
+        if (b < 128) {
+            try buf.append(a, b);
+        } else {
+            var dst: [4]u8 = undefined;
+            const n = try std.unicode.utf8Encode(0xe000 + @as(u21, b), &dst);
+            try buf.appendSlice(a, dst[0..n]);
+        }
+    }
+    return buf.items;
+}
+
+fn append(a: A, buf: *std.ArrayList(u8), bytes: []const u8, shielded: bool) !void {
+    if (!shielded) return buf.appendSlice(a, bytes);
+    var it = (try std.unicode.Utf8View.init(bytes)).iterator();
+    while (it.nextCodepointSlice()) |slice| {
+        const cp = try std.unicode.utf8Decode(slice);
+        if (cp >= 0xe080 and cp <= 0xe0ff) {
+            try buf.append(a, @truncate(cp));
+        } else try buf.appendSlice(a, slice);
+    }
+}
+
+fn stable(a: A, dst: *?[]const u8, field: ?[]const u8, shielded: bool) !void {
+    const v = field orelse return;
+    var bytes: std.ArrayList(u8) = .empty;
+    if (shielded) try append(a, &bytes, v, true);
+    const value = if (shielded) bytes.items else v;
+    if (dst.*) |prior| {
+        if (!eq(u8, prior, value)) return error.ItemMismatch;
+    } else {
+        if (value.len == 0 or !std.unicode.utf8ValidateSlice(value)) return error.InvalidCall;
+        dst.* = try a.dupe(u8, value);
+    }
+}
+
+const Finish = enum { stop, tool_calls, length, model_context_window_exceeded, aborted, network_error, insufficient_system_resource, content_filter, sensitive };
+
+pub const Stream = struct {
+    arena: A,
+    scratch: std.heap.ArenaAllocator,
+    producer: common.Producer,
+    profile: Profile,
+    previous: ?[]const u8 = null,
+    bytes: usize = 0,
+    seen: bool = false,
+    finished: bool = false,
+    id: ?[]const u8 = null,
+    latest_usage: common.FailedUsage = null,
+    invalid_usage: bool = false,
+    finish: ?Finish = null,
+    refused: bool = false,
+    text: std.ArrayList(u8) = .empty,
+    visible: usize = 0,
+    has_text: bool = false,
+    reasoning: std.ArrayList(u8) = .empty,
+    has_reasoning: bool = false,
+    slots: std.ArrayList(Slot) = .empty,
+    ready: []const m.Call = &.{},
+    previewed: usize = 0,
+
+    /// One finish can seal several calls. Drain their previews after feeding the frame.
+    pub fn nextReady(s: *Stream) ?common.Notice {
+        if (s.previewed >= s.ready.len) return null;
+        defer s.previewed += 1;
+        return .{ .ready = s.ready[s.previewed] };
+    }
+
+    pub fn partial(s: *const Stream) m.ModelTurn {
+        return .{ .assistant_text = s.text.items[0..s.visible], .tool_calls = s.ready, .status = .incomplete };
+    }
+
+    fn recordUsage(s: *Stream, value: Value) void {
+        s.latest_usage = usage(value) catch {
+            s.invalid_usage = true;
+            if ((s.latest_usage catch null) == null) s.latest_usage = error.InvalidUsage;
+            return;
+        };
+    }
+
+    fn tool(s: *Stream, item: Value, shielded: bool) !void {
+        if (item != .object) return error.InvalidCall;
+        const d = item.object;
+        const index = try count(d, "index") orelse return error.MissingIndex;
+        if (index >= common.item_limit) return error.StreamLimit;
+        if (try string(d, "type")) |kind| if (!eq(u8, kind, "function")) return error.InvalidCall;
+        while (s.slots.items.len <= index) try s.slots.append(s.arena, .{});
+        const slot = &s.slots.items[@intCast(index)];
+        try stable(s.arena, &slot.id, try string(d, "id"), shielded);
+        const f = try object(d, "function");
+        try stable(s.arena, &slot.name, try string(f, "name"), shielded);
+        if (try string(f, "arguments")) |args| try append(s.arena, &slot.args, args, shielded);
+    }
+
+    fn seal(s: *Stream) !void {
+        if (s.slots.items.len == 0) return error.InvalidFinish;
+        const calls = try s.arena.alloc(m.Call, s.slots.items.len);
+        var ids = std.StringHashMap(void).init(s.arena);
+        for (s.slots.items, calls) |slot, *call| {
+            call.* = try common.asCall(s.arena, slot.id, slot.name, slot.args.items);
+            if ((try ids.getOrPut(call.call_id)).found_existing) return error.DuplicateCall;
+        }
+        s.ready = calls;
+    }
+
+    fn done(s: *Stream) !common.Update {
+        s.finished = true;
+        if (s.refused) return .{ .failed = .{ .incomplete = true, .code = .unknown, .status = 0 } };
+        switch (s.finish orelse return error.InvalidFinish) {
+            .stop, .tool_calls => {},
+            .network_error => return .{ .failed = .{ .incomplete = false, .code = .server_error, .status = 0 } },
+            .insufficient_system_resource => return .{ .failed = .{ .incomplete = false, .code = .overloaded, .status = 0 } },
+            else => return .{ .failed = .{ .incomplete = true, .code = .unknown, .status = 0 } },
+        }
+        if (s.invalid_usage) return error.InvalidUsage;
+        const u = try s.latest_usage orelse return error.MissingUsage;
+        if (s.visible != s.text.items.len or !std.unicode.utf8ValidateSlice(s.reasoning.items)) return error.InvalidUtf8;
+        const a = s.arena;
+        const args = try a.alloc([]const u8, s.slots.items.len);
+        for (args, s.slots.items) |*arg, slot| arg.* = slot.args.items;
+        const blobs = try a.alloc(m.context.ResolvedBlob, 1);
+        blobs[0] = try s.producer.bind(a, Replay{
+            .profile = s.profile,
+            .previous = s.previous,
+            .projection = try digest(a, s.text.items, s.ready),
+            .null_content = !s.has_text,
+            .reasoning_content = if (s.has_reasoning) s.reasoning.items else null,
+            .arguments = args,
+        });
+        const hashes = try a.alloc(m.BlobHash, 1);
+        hashes[0] = blobs[0].hash;
+        return .{ .completed = .{
+            .model = .{ .assistant_text = s.text.items, .tool_calls = s.ready, .opaque_blobs = hashes, .usage = u.snapshot() },
+            .blobs = blobs,
+            .usage = u,
+        } };
+    }
+
+    /// Only [DONE] authorizes completion. Calls sealed on a prior frame are previews.
+    pub fn feed(s: *Stream, frame: Frame) !common.Update {
+        if (s.finished) return error.InvalidFinish;
+        errdefer s.finished = true;
+        try common.countPayload(&s.bytes, frame.data.len);
+        if (eq(u8, frame.data, "[DONE]")) return s.done();
+        // Temporary JSON trees must not accumulate over thousands of tiny deltas.
+        const tmp = s.scratch.allocator();
+        defer _ = s.scratch.reset(.retain_capacity);
+        const shielded = !std.unicode.utf8ValidateSlice(frame.data);
+        const raw = if (shielded) try shield(tmp, frame.data) else frame.data;
+        const packet = try std.json.parseFromSliceLeaky(Value, tmp, raw, .{});
+        if (packet != .object) return error.UnexpectedToken;
+        const p = packet.object;
+        const problem = p.get("error") orelse .null;
+        if (problem == .null) try stable(s.arena, &s.id, try string(p, "id"), shielded);
+        // A malformed choice must not mask a remote failure or its root usage.
+        const choice = choiceZero(p) catch |err| if (problem != .null) null else return err;
+        var report = p.get("usage") orelse .null;
+        if (report == .null and choice != null) report = choice.?.get("usage") orelse .null;
+        if (report != .null) s.recordUsage(report);
+        if (problem != .null) {
+            const fault = try std.json.parseFromValueLeaky(Fault, tmp, problem, .{ .ignore_unknown_fields = true });
+            const status = try count(p, "status") orelse 0;
+            s.finished = true;
+            return .{ .failed = .{ .incomplete = s.refused, .code = fault.classify(), .status = fault.status orelse std.math.cast(u16, status) orelse 0 } };
+        }
+        if (choice == null) return if (report != .null) .none else .ignored;
+        if (s.id == null) return error.InvalidChoice;
+        return s.apply(choice.?, shielded, report != .null);
+    }
+
+    fn apply(s: *Stream, choice: Object, shielded: bool, reported: bool) !common.Update {
+        const d = try object(choice, "delta");
+        const message = try object(choice, "message");
+        const finish = if (try string(choice, "finish_reason")) |reason| std.meta.stringToEnum(Finish, reason) orelse return error.InvalidFinish else null;
+        if (try refused(d) or try refused(message) or finish == .content_filter or finish == .sensitive) {
+            s.refused = true;
+            s.seen = true;
+            s.visible = 0;
+            s.ready = &.{};
+        }
+        if (s.refused) return .none;
+        if (s.finish != null) {
+            if (reported and finish == null and d.count() == 0 and message.count() == 0) return .none;
+            return error.InvalidFinish;
+        }
+        if ((d.get("function_call") orelse .null) != .null or (message.get("function_call") orelse .null) != .null) return error.InvalidCall;
+        const content = try string(d, "content");
+        const reasoning = try string(d, "reasoning_content");
+        const tools = try array(d, "tool_calls");
+        if (content == null and reasoning == null and tools.len == 0 and finish == null and !reported) return .ignored;
+        const start = s.visible;
+        if (content) |text| {
+            s.has_text = true;
+            try append(s.arena, &s.text, text, shielded);
+            while (s.visible < s.text.items.len) {
+                const n = try std.unicode.utf8ByteSequenceLength(s.text.items[s.visible]);
+                if (s.visible + n > s.text.items.len) break;
+                _ = try std.unicode.utf8Decode(s.text.items[s.visible..][0..n]);
+                s.visible += n;
+            }
+        }
+        if (reasoning) |text| {
+            s.has_reasoning = true;
+            try append(s.arena, &s.reasoning, text, shielded);
+        }
+        s.seen = s.seen or s.text.items.len != 0 or s.reasoning.items.len != 0 or tools.len != 0;
+        for (tools) |delta| try s.tool(delta, shielded);
+        if (finish) |reason| {
+            s.finish = reason;
+            switch (reason) {
+                .stop => if (s.slots.items.len != 0) return error.InvalidFinish,
+                .tool_calls => try s.seal(),
+                else => {},
+            }
+        }
+        // A queued preview may outlive the next resize of the text buffer.
+        if (s.visible != start) return .{ .notice = .{ .text = try s.arena.dupe(u8, s.text.items[start..s.visible]) } };
+        return .none;
+    }
+};

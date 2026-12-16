@@ -1,0 +1,494 @@
+const std = @import("std");
+const t = std.testing;
+const A = std.mem.Allocator;
+const m = @import("hanu_model");
+const chat = @import("chat.zig");
+const c = @import("common.zig");
+const sse = @import("wire_sse.zig");
+
+const endpoint = "https://example.org/v1/chat/completions";
+const usage =
+    \\{"prompt_tokens":10,"completion_tokens":7,"total_tokens":17,"prompt_cache_hit_tokens":3,"prompt_cache_miss_tokens":7}
+;
+const stop =
+    \\{"id":"r","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+;
+const tools =
+    \\{"id":"r","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+;
+const call =
+    \\{"id":"r","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","id":"x","function":{"name":"bash","arguments":"{\"command\":\"pwd\"}"}}]}}]}
+;
+const trailer = "{\"choices\":[],\"usage\":" ++ usage ++ "}";
+
+fn stream(a: A) !chat.Stream {
+    return (try chat.encode(a, .deepseek, endpoint, .{ .model = "m", .effort = "high" })).stream;
+}
+
+fn feed(s: *chat.Stream, data: []const u8) !c.Update {
+    return s.feed(.{ .data = data, .event = null });
+}
+
+fn json(a: A, raw: []const u8) !std.json.ObjectMap {
+    return (try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{})).object;
+}
+
+fn expectJson(a: A, expected: []const u8, actual: std.json.Value) !void {
+    try t.expectEqualStrings(expected, try std.json.Stringify.valueAlloc(a, actual, .{}));
+}
+
+test "Chat replays interleaved calls as one assistant, then exact receipts and steering" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try stream(a);
+    var r = std.Io.Reader.fixed(
+        \\data: {"id":"r","choices":[{"index":0,"delta":{"role":"assistant","content":null}}]}
+        \\
+        \\data: {"id":"r","choices":[{"index":0,"delta":{"reasoning_content":"私"}}]}
+        \\
+        \\data: {"id":"r","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"b","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ec"}},{"index":0,"id":"a","type":"function","function":{"name":"bash","arguments":"{ \"command\": "}}]}}]}
+        \\
+        \\data: {"id":"r","choices":[{"index":0,"delta":{"reasoning_content":"密","tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"bash","arguments":"\"pwd\" }"}},{"index":1,"function":{"arguments":"ho ☕\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":7,"prompt_cache_hit_tokens":3,"prompt_cache_miss_tokens":7}}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    );
+    var frames: sse.Frames = .{};
+    defer frames.deinit(t.allocator);
+    for (0..4) |i| {
+        const u = try s.feed(try frames.next(t.allocator, &r));
+        try t.expect(if (i == 0) u == .ignored else u == .none);
+        try t.expectEqual(i != 0, s.seen);
+        try t.expectEqualStrings("", s.partial().reasoning_summary);
+    }
+    try t.expect(!s.finished);
+    const previews = s.partial().tool_calls;
+    try t.expectEqual(2, previews.len);
+    for (previews) |preview| try t.expectEqualDeep(preview, s.nextReady().?.ready);
+    try t.expect(s.nextReady() == null);
+    try t.expectEqualStrings("pwd", previews[0].args.command);
+    try t.expectEqualStrings("echo ☕", previews[1].args.command);
+    try t.expectEqual(3, (try s.latest_usage).?.cachedTokens().?);
+    const done = (try s.feed(try frames.next(t.allocator, &r))).completed;
+    try t.expectEqualDeep(previews, done.model.tool_calls);
+    try t.expectEqualStrings("", done.model.reasoning_summary);
+    try t.expectEqual(1, done.blobs.len);
+    try t.expect(m.BlobHash.of(done.blobs[0].bytes).eql(done.model.opaque_blobs[0]));
+    try t.expect(std.mem.find(u8, done.blobs[0].bytes, "私密") != null);
+    const input: c.Input = .{
+        .model = "m",
+        .instructions = "system prompt",
+        .messages = &.{ "next", "steer" },
+        .effort = "max",
+        .history = &.{
+            .{ .kind = .user, .text = "go" },
+            .{ .kind = .assistant, .text = done.model.assistant_text, .tool_calls = done.model.tool_calls, .opaque_ref = &done.blobs[0].hash.hex() },
+            .{ .kind = .tool_output, .call_id = "a", .output = "result\n[meter ...]" },
+            .{ .kind = .tool_output, .call_id = "b", .output = "☕" },
+        },
+        .blobs = done.blobs,
+    };
+    const req = try chat.encode(a, .deepseek, endpoint, input);
+    const root = try json(a, req.body);
+    try expectJson(a,
+        \\[{"role":"system","content":"system prompt"},{"role":"user","content":"go"},{"role":"assistant","content":null,"reasoning_content":"私密","tool_calls":[{"id":"a","type":"function","function":{"name":"bash","arguments":"{ \"command\": \"pwd\" }"}},{"id":"b","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo ☕\"}"}}]},{"role":"tool","content":"result\n[meter ...]","tool_call_id":"a"},{"role":"tool","content":"☕","tool_call_id":"b"},{"role":"user","content":"next"},{"role":"user","content":"steer"}]
+    , root.get("messages").?);
+    try expectJson(a,
+        \\[{"type":"function","function":{"name":"bash","description":"Run a shell command and return its bounded output.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_s":{"type":"integer","minimum":1,"maximum":86400},"cwd":{"type":"string"}},"required":["command"],"additionalProperties":false}}}]
+    , root.get("tools").?);
+    try t.expectEqualStrings("max", root.get("reasoning_effort").?.string);
+    try t.expect(root.get("stream").?.bool);
+    try expectJson(a, "{\"type\":\"enabled\"}", root.get("thinking").?);
+    try expectJson(a, "{\"include_usage\":true}", root.get("stream_options").?);
+    try t.expectEqual(7, root.count());
+    var wrong = input;
+    wrong.blobs = &.{};
+    try t.expectError(error.PrivateHistoryMismatch, chat.encode(a, .deepseek, endpoint, wrong));
+    wrong = input;
+    wrong.model = "other";
+    for ([_]chat.Request{
+        try chat.encode(a, .deepseek, endpoint, wrong),
+        try chat.encode(a, .deepseek, "https://other", input),
+        try chat.encode(a, .glm, endpoint, input),
+    }) |foreign| {
+        try t.expect(std.mem.find(u8, foreign.body, "私密") == null);
+        try t.expect(std.mem.find(u8, foreign.body, "reasoning_content") == null);
+        try t.expect(std.mem.find(u8, foreign.body, "pwd") != null);
+    }
+}
+
+test "Chat allows notes, edited rows and missing reasoning, omits foreign blobs" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const producer = try c.Producer.init(a, "responses", endpoint, "m");
+    const foreign = try producer.bind(a, .{ .encrypted_content = "secret" });
+    const input: c.Input = .{ .model = "m", .effort = "low", .blobs = &.{foreign}, .history = &.{
+        .{ .kind = .note, .text = "edited" },
+        .{ .kind = .assistant, .text = "", .opaque_ref = &foreign.hash.hex() },
+        .{ .kind = .assistant, .text = "authored" },
+        .{ .kind = .assistant, .tool_calls = &.{.{ .call_id = "x", .args = .{ .command = "pwd" } }} },
+        .{ .kind = .tool_output, .call_id = "x", .output = "\xff" },
+    } };
+    const root = try json(a, (try chat.encode(a, .glm, endpoint, input)).body);
+    try expectJson(a,
+        \\[{"role":"system","content":""},{"role":"assistant","content":"[context note]\nedited"},{"role":"assistant","content":""},{"role":"assistant","content":"authored"},{"role":"assistant","content":null,"tool_calls":[{"id":"x","type":"function","function":{"name":"bash","arguments":"{\"command\":\"pwd\",\"timeout_s\":120}"}}]},{"role":"tool","content":"�","tool_call_id":"x"}]
+    , root.get("messages").?);
+    try expectJson(a, "{\"type\":\"enabled\",\"clear_thinking\":false}", root.get("thinking").?);
+    try t.expect(root.get("tool_stream").?.bool and !root.contains("stream_options"));
+    try t.expectError(error.BackgroundReplayUnsupported, chat.encode(a, .glm, endpoint, .{ .model = "m", .history = &.{.{ .kind = .background_result }} }));
+}
+
+test "Chat keeps explicit empty content and reasoning but not stale private data after edits" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try stream(a);
+    _ = try feed(&s,
+        \\{"id":"r","choices":[{"index":0,"delta":{"content":"","reasoning_content":""}}]}
+    );
+    _ = try feed(&s, call);
+    _ = try feed(&s, tools);
+    _ = try feed(&s, trailer);
+    const done = (try feed(&s, "[DONE]")).completed;
+    var rows = [_]m.context.Row{
+        .{ .kind = .assistant, .text = "", .tool_calls = done.model.tool_calls, .opaque_ref = &done.blobs[0].hash.hex() },
+        .{ .kind = .tool_output, .call_id = "x", .output = "done" },
+    };
+    const in: c.Input = .{ .model = "m", .history = &rows, .blobs = done.blobs };
+    const same = (try chat.encode(a, .deepseek, endpoint, in)).body;
+    try t.expect(std.mem.find(u8, same, "\"content\":\"\",\"reasoning_content\":\"\"") != null);
+    rows[0].text = "edited";
+    const edited = (try chat.encode(a, .deepseek, endpoint, in)).body;
+    try t.expect(std.mem.find(u8, edited, "edited") != null and std.mem.find(u8, edited, "reasoning_content") == null);
+}
+
+test "Chat joins UTF-8 split across deltas without previewing partial code points" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try stream(a);
+    const prefix = "{\"id\":\"r\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"";
+    const suffix = "\"}}]}";
+    const first = try feed(&s, prefix ++ "a\xf0\x9f" ++ suffix);
+    try t.expectEqualStrings("a", first.notice.text);
+    try t.expectEqualStrings("a", s.partial().assistant_text);
+    const second = try feed(&s, prefix ++ "\x98\x80b" ++ suffix);
+    try t.expectEqualStrings("😀b", second.notice.text);
+    _ = try feed(&s, stop);
+    _ = try feed(&s, trailer);
+    const done = (try feed(&s, "[DONE]")).completed;
+    try t.expectEqualStrings("a😀b", done.model.assistant_text);
+    try t.expectEqual(10, done.model.usage.input);
+    try t.expectEqual(10, done.model.usage.context);
+    try t.expectEqual(3, done.model.usage.cached);
+    try t.expectEqual(7, done.model.usage.output);
+    try t.expectEqualDeep(done.usage, (try s.latest_usage).?);
+}
+
+test "Chat rejects identity conflicts, legacy calls and contradictory finishes" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    for ([_][]const u8{
+        \\{"id":"other","choices":[{"index":0,"delta":{}}]}
+        ,
+        \\{"id":"r","choices":[{"index":1,"delta":{}}]}
+        ,
+        \\{"id":"r","choices":[{"index":0,"delta":{}},{"index":1,"delta":{}}]}
+        ,
+        \\{"id":"r","choices":[{"index":0,"delta":{"function_call":{}}}]}
+        ,
+        \\{"id":"r","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"y"}]}}]}
+        ,
+        \\{"id":"r","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"x"}}]}}]}
+        ,
+        \\{"id":"r","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"custom"}]}}]}
+        ,
+        \\{"id":"r","choices":[{"index":0,"delta":{"tool_calls":[{"id":"x"}]}}]}
+        ,
+        \\{"id":"r","choices":[{"index":0,"finish_reason":"surprise"}]}
+        ,
+        stop,
+        "[DONE]",
+    }) |bad| {
+        var s = try stream(ar.allocator());
+        _ = try feed(&s, call);
+        if (feed(&s, bad)) |_| return error.AcceptedInvalidChunk else |_| {}
+    }
+    var empty = try stream(ar.allocator());
+    try t.expectError(error.InvalidFinish, feed(&empty, tools));
+    for ([_][]const u8{ call, stop, tools }) |late| {
+        var s = try stream(ar.allocator());
+        _ = try feed(&s, stop);
+        try t.expectError(error.InvalidFinish, feed(&s, late));
+    }
+}
+
+test "Chat rejects gaps, duplicate IDs, bad Bash arguments and non-string argument fragments" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][]const u8{
+        \\{"index":2,"id":"y","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}
+        ,
+        \\{"index":1,"id":"x","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}
+        ,
+        \\{"index":1,"id":"y","type":"function","function":{"name":"bash","arguments":"{\"command\":"}}
+        ,
+        \\{"index":1,"id":"y","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\",\"timeout_s\":0}"}}
+        ,
+        \\{"index":1,"id":"y","type":"function","function":{"name":"bash","arguments":{}}}
+        ,
+        \\{"index":1024,"id":"y"}
+        ,
+    }) |bad| {
+        var s = try stream(a);
+        _ = try feed(&s, call);
+        const chunk = try std.mem.concat(a, u8, &.{ "{\"id\":\"r\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[", bad, "]},\"finish_reason\":\"tool_calls\"}]}" });
+        if (feed(&s, chunk)) |_| return error.AcceptedInvalidCall else |_| {}
+        try t.expectEqual(0, s.partial().tool_calls.len);
+    }
+}
+
+test "Chat maps non-success finishes and never publishes blobs on failure" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][]const u8{ "length", "model_context_window_exceeded", "aborted", "network_error", "insufficient_system_resource" }, 0..) |reason, i| {
+        var s = try stream(a);
+        const raw = try std.json.Stringify.valueAlloc(a, .{ .id = "r", .choices = .{.{ .index = 0, .finish_reason = reason }} }, .{});
+        _ = try feed(&s, raw);
+        _ = try feed(&s, trailer);
+        const f = (try feed(&s, "[DONE]")).failed;
+        try t.expectEqual(i < 3, f.incomplete);
+        if (!f.incomplete) try t.expect(f.code == .server_error or f.code == .overloaded);
+        try t.expect(!s.seen and s.finished);
+        try t.expectEqual(0, s.partial().opaque_blobs.len);
+        try t.expectEqual(7, (try s.latest_usage).?.output_tokens);
+    }
+}
+
+test "Chat refusal overrides success, clears previews, charges usage and suppresses calls" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    for ([_][]const u8{
+        \\{"id":"r","choices":[{"index":0,"finish_reason":"content_filter"}]}
+        ,
+        \\{"id":"r","choices":[{"index":0,"finish_reason":"sensitive"}]}
+        ,
+        \\{"id":"r","choices":[{"index":0,"delta":{"refusal":"no","content":"hidden"},"finish_reason":"stop"}]}
+        ,
+        \\{"id":"r","choices":[{"index":0,"message":{"refusal":"no"},"finish_reason":"tool_calls"}]}
+        ,
+    }) |raw| {
+        var s = try stream(ar.allocator());
+        _ = try feed(&s,
+            \\{"id":"r","choices":[{"index":0,"delta":{"content":"preview","reasoning_content":"private"}}]}
+        );
+        _ = try feed(&s, call);
+        _ = try feed(&s, raw);
+        _ = try feed(&s, trailer);
+        try t.expect((try feed(&s, "[DONE]")).failed.incomplete);
+        try t.expectEqualDeep(m.ModelTurn{ .status = .incomplete }, s.partial());
+        try t.expectEqual(10, (try s.latest_usage).?.input_tokens);
+    }
+}
+
+test "Chat prefers root usage, falls back to choice zero and tracks absent cache reads" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    for ([_][]const u8{
+        \\{"id":"r","choices":[{"index":0,"finish_reason":"stop","usage":{"prompt_tokens":1,"completion_tokens":1}}],"usage":{"prompt_tokens":10,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":3}}}
+        ,
+        \\{"id":"r","choices":[{"index":0,"finish_reason":"stop","usage":{"prompt_tokens":10,"completion_tokens":7,"cached_tokens":3}}]}
+        ,
+        \\{"id":"r","choices":[{"index":0,"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":7}}
+        ,
+    }, 0..) |raw, i| {
+        var s = try stream(ar.allocator());
+        _ = try feed(&s, raw);
+        const u = (try feed(&s, "[DONE]")).completed.usage;
+        try t.expectEqual(10, u.input_tokens);
+        try t.expectEqual(7, u.output_tokens);
+        try t.expectEqual(@as(?u64, if (i == 2) null else 3), u.cachedTokens());
+    }
+}
+
+test "Chat success requires valid usage and rejects conflicting cache counts and overflow" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][]const u8{
+        \\{"total_tokens":17}
+        ,
+        \\{"prompt_tokens":10,"completion_tokens":7,"total_tokens":16}
+        ,
+        \\{"prompt_tokens":10,"completion_tokens":7,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":7}
+        ,
+        \\{"prompt_tokens":10,"completion_tokens":7,"cached_tokens":1,"prompt_tokens_details":{"cached_tokens":3}}
+        ,
+        \\{"prompt_tokens":10,"completion_tokens":7,"cached_tokens":11}
+        ,
+        \\{"prompt_tokens":18446744073709551615,"completion_tokens":1}
+        ,
+        \\{"prompt_tokens":-1,"completion_tokens":7}
+        ,
+    }) |bad| {
+        var s = try stream(a);
+        _ = try feed(&s, stop);
+        _ = try feed(&s, try std.mem.concat(a, u8, &.{ "{\"choices\":[],\"usage\":", bad, "}" }));
+        try t.expectError(error.InvalidUsage, feed(&s, "[DONE]"));
+        try t.expectError(error.InvalidUsage, s.latest_usage);
+    }
+    var s = try stream(a);
+    _ = try feed(&s, stop);
+    try t.expectError(error.MissingUsage, feed(&s, "[DONE]"));
+}
+
+test "Chat recognizes remote errors before payloads, without WS recovery codes" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try stream(a);
+    const failed = (try feed(&s,
+        \\{"error":{"status":429,"type":"rate_limit_reached_error","message":"redacted"},"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":7}}
+    )).failed;
+    try t.expectEqual(.rate_limit_exceeded, failed.code);
+    try t.expect(!failed.incomplete and !s.seen and s.finished);
+    try t.expectEqual(429, failed.status);
+    try t.expectEqual(10, (try s.latest_usage).?.input_tokens);
+    try t.expectEqual(.unknown, chat.httpError(a, "{\"error\":{\"code\":\"previous_response_not_found\"}}"));
+    var glm = try stream(a);
+    const busy = (try feed(&glm,
+        \\{"error":{"code":"1302"}}
+    )).failed;
+    try t.expectEqual(.rate_limit_exceeded, busy.code);
+    var late = try stream(a);
+    _ = try feed(&late, call);
+    const filtered = (try feed(&late,
+        \\{"error":{"code":"1301"},"choices":[{"index":0,"usage":{"prompt_tokens":10,"completion_tokens":7}}]}
+    )).failed;
+    try t.expectEqual(.unknown, filtered.code);
+    try t.expectEqual(7, (try late.latest_usage).?.output_tokens);
+    try t.expectEqual(.overloaded, chat.httpError(a, "{\"error\":{\"code\":\"1305\"}}"));
+}
+
+test "Chat keeps reasoning bound to the preceding assistant on a full replay" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var rows: [2]m.context.Row = undefined;
+    var blobs: [2]m.context.ResolvedBlob = undefined;
+    for (0..2) |i| {
+        var req = try chat.encode(a, .glm, endpoint, .{ .model = "m", .history = rows[0..i], .blobs = blobs[0..i] });
+        try t.expectEqualStrings("high", (try json(a, req.body)).get("reasoning_effort").?.string);
+        _ = try feed(&req.stream,
+            \\{"id":"r","choices":[{"index":0,"delta":{"content":"same","reasoning_content":"secret"},"finish_reason":"stop"}]}
+        );
+        _ = try feed(&req.stream, trailer);
+        const done = (try feed(&req.stream, "[DONE]")).completed;
+        blobs[i] = done.blobs[0];
+        rows[i] = .{ .kind = .assistant, .text = done.model.assistant_text, .opaque_ref = try a.dupe(u8, &blobs[i].hash.hex()) };
+    }
+    try t.expect(!blobs[0].hash.eql(blobs[1].hash));
+    const in: c.Input = .{ .model = "m", .history = &rows, .blobs = &blobs };
+    const full = try chat.encode(a, .glm, endpoint, in);
+    try t.expectEqual(2, std.mem.count(u8, full.body, "secret"));
+    std.mem.swap(m.context.Row, &rows[0], &rows[1]);
+    const swapped = try chat.encode(a, .glm, endpoint, in);
+    try t.expectEqual(0, std.mem.count(u8, swapped.body, "secret"));
+    try t.expectEqual(2, std.mem.count(u8, swapped.body, "same"));
+}
+
+test "Chat late refusal retracts sealed previews before DONE" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s = try stream(ar.allocator());
+    _ = try feed(&s, call);
+    _ = try feed(&s, tools);
+    _ = try feed(&s, trailer);
+    try t.expect(!s.finished and s.seen);
+    try t.expectEqual(1, s.partial().tool_calls.len);
+    _ = try feed(&s,
+        \\{"id":"r","choices":[{"index":0,"message":{"refusal":"no"}}]}
+    );
+    try t.expectEqual(0, s.partial().tool_calls.len);
+    try t.expect((try feed(&s, "[DONE]")).failed.incomplete);
+    try t.expectEqual(3, (try s.latest_usage).?.cachedTokens().?);
+}
+
+test "Chat refuses byte arrays as argument strings and preserves the error over a malformed choice" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s = try stream(ar.allocator());
+    try t.expectError(error.UnexpectedToken, feed(&s,
+        \\{"id":"r","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"bash","arguments":[123,125]}}]}}]}
+    ));
+    var other = try stream(ar.allocator());
+    const err = (try feed(&other,
+        \\{"error":{"type":"server_error"},"choices":[{}],"usage":{"total_tokens":17}}
+    )).failed;
+    try t.expectEqual(.server_error, err.code);
+    try t.expectError(error.InvalidUsage, other.latest_usage);
+}
+
+test "Chat partial output excludes private text and unsealed calls on an SSE drop" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s = try stream(ar.allocator());
+    var frames: sse.Frames = .{};
+    defer frames.deinit(t.allocator);
+    var reader = std.Io.Reader.fixed(
+        \\data: {"id":"r","choices":[{"index":0,"delta":{"reasoning_content":"why","tool_calls":[{"index":0,"id":"x","function":{"name":"bash","arguments":"{"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":4}}
+        \\
+        \\data: {"id":"r","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":7}}
+        \\
+        \\
+    );
+    for (0..2) |_| _ = try s.feed(try frames.next(t.allocator, &reader));
+    try t.expectError(error.EndOfStream, frames.next(t.allocator, &reader));
+    try t.expect(!s.finished and s.seen);
+    try t.expectEqualDeep(m.ModelTurn{ .status = .incomplete }, s.partial());
+    try t.expectEqual(7, (try s.latest_usage).?.output_tokens);
+}
+
+test "Chat joins split private and tool bytes separately and rejects truncated UTF-8" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try stream(a);
+    for ([_][]const u8{
+        "{\"id\":\"r\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"\xe7\xa7\",\"tool_calls\":[{\"index\":0,\"id\":\"咖\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo \xe2\"}}]}}]}",
+        "{\"id\":\"r\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"\x81\",\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\x98\x95\\\"}\"}}]}}]}",
+        tools,
+        trailer,
+    }) |chunk| try t.expect((try feed(&s, chunk)) == .none);
+    const done = (try feed(&s, "[DONE]")).completed;
+    try t.expectEqualStrings("咖", done.model.tool_calls[0].call_id);
+    try t.expectEqualStrings("echo ☕", done.model.tool_calls[0].args.command);
+    try t.expect(std.mem.find(u8, done.blobs[0].bytes, "私") != null);
+    var truncated = try stream(a);
+    _ = try feed(&truncated, "{\"id\":\"r\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\xe7\"}}]}");
+    _ = try feed(&truncated, stop);
+    _ = try feed(&truncated, trailer);
+    try t.expectError(error.InvalidUtf8, feed(&truncated, "[DONE]"));
+}
+
+test "Chat notices remain readable after text grows and a choice-only usage trailer drains" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s = try stream(ar.allocator());
+    const first = (try feed(&s,
+        \\{"id":"r","choices":[{"index":0,"delta":{"content":"keep"}}]}
+    )).notice.text;
+    _ = try feed(&s,
+        \\{"id":"r","choices":[{"index":0,"delta":{"content":"adding a larger payload to force the previous preview out of its initial allocation, which may be waiting in the mailbox"},"finish_reason":"stop"}]}
+    );
+    try t.expectEqualStrings("keep", first);
+    _ = try feed(&s,
+        \\{"id":"r","choices":[{"index":0,"usage":{"prompt_tokens":10,"completion_tokens":7}}]}
+    );
+    try t.expectEqual(10, (try feed(&s, "[DONE]")).completed.usage.input_tokens);
+}

@@ -284,3 +284,7 @@ test "developer background replay is typed and cannot promote command or stdout 
     try t.expectError(error.InvalidBackground, c.encode(a, .ws, input, null));
     try t.expectError(error.InvalidBackground, c.rows(a, "{\"kind\":\"background_result\",\"id\":\"bg-419-2-1\",\"text\":null}", null));
 }
+
+test {
+    _ = @import("chat_test.zig");
+}
