@@ -94,6 +94,10 @@ viewer_from: enum { end, page_up, home } = .end,
 commit: struct { block: usize = 0, row: usize = 0 } = .{},
 published_upto: usize = 0,
 head: ?m.NodeId = null,
+/// The runtime `restore` read, which delivers each turn's files to this view.
+owner: ?*rt = null,
+/// The head whose files were appended last, so a turn shows them once.
+files_head: ?m.NodeId = null,
 /// Log lines held before the TUI started, shown under the header.
 notices: []const Notice = &.{},
 live_top: u16 = 0, // first row of the last live frame
@@ -285,6 +289,7 @@ pub fn clearHistory(s: *View) void {
     s.sealed_thought = null;
     s.running = null;
     s.last_output_ms = null;
+    s.files_head = null;
 }
 
 pub fn block(s: *View, k: Kind, text: []const u8, staged: bool) !usize {
@@ -806,6 +811,48 @@ fn turnSummary(s: *View) !void {
     _ = try s.block(.summary, text.items, false);
 }
 
+/// The owner delivers a turn's files after its summary, so Git never delays
+/// the summary or rewrites scrollback. Copy them under the view lock and
+/// append them once, while this view shows the session's lineage.
+fn receiveFiles(ptr: *anyopaque, value: m.TurnFiles) void {
+    const s: *View = @ptrCast(@alignCast(ptr));
+    s.mutex.lockUncancelable(s.io);
+    defer s.mutex.unlock(s.io);
+    if (!s.sameLineage(s.owner orelse return)) return;
+    s.appendFiles(value) catch return;
+    if (s.anchor != null) s.unread = true;
+}
+
+/// A summary cell with the turn's files. Clean turns and directories outside
+/// Git add nothing.
+fn appendFiles(s: *View, value: m.TurnFiles) !void {
+    if (s.files_head == value.head) return;
+    var files = try cells.Files.copy(s.a, value) orelse return;
+    errdefer files.deinit(s.a);
+    const i = try s.block(.summary, "", false);
+    s.blocks.items[i].files = files;
+    s.files_head = value.head;
+}
+
+/// The file headers the journal keeps for this session's turns. Hunks are
+/// never journaled. A journal that cannot be read shows no headers.
+fn journalFiles(a: A, r: *rt) !std.AutoHashMapUnmanaged(m.NodeId, m.TurnFiles) {
+    var out: std.AutoHashMapUnmanaged(m.NodeId, m.TurnFiles) = .empty;
+    if (r.session.turn_files.count() == 0) return out;
+    const sv = rt.inventory.peek(a, r.io, r.session.dir) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return out;
+    };
+    for (sv.batches) |b| {
+        const f = b.turn_files orelse continue;
+        if (!b.verified or !r.session.turn_files.contains(f.head)) continue;
+        const files = try a.alloc(m.TurnFiles.File, f.files.len);
+        for (files, f.files) |*to, from| to.* = .{ .path = from.path, .status = from.status, .added = from.added, .deleted = from.deleted, .reason = from.reason };
+        try out.put(a, f.head, .{ .head = f.head, .state = f.state, .reason = f.reason, .truncated = f.truncated, .files = files });
+    }
+    return out;
+}
+
 /// Every block so far belongs to a durable batch. Text streamed before it
 /// is final: a later model turn starts a new cell.
 fn publish(s: *View, head: m.NodeId) void {
@@ -874,14 +921,18 @@ pub fn restore(s: *View, r: *rt) !void {
     try put(s.a, &s.branch, r.session.meta.branch);
     s.wire = "offline";
     s.seq = 0;
+    r.observer.files = .{ .ptr = s, .notify = receiveFiles };
+    s.owner = r;
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
     const a = ar.allocator();
+    const files = try journalFiles(a, r);
     for (try r.session.tree().lineage(a, r.session.meta.head)) |node| {
         try s.includeUsage(node);
         if (node.kind == .context_edit) {
             try s.update(.{ .context_edited = try r.session.editSummary(node.id) });
         } else try s.restoreNode(a, node.kind);
+        if (files.get(node.id)) |value| try s.appendFiles(value);
     }
     s.budget = r.budget;
     s.batch_start = s.calls.items.len;
@@ -3545,4 +3596,249 @@ test "inline: nothing commits before its batch is published, a same-head reconci
     const partial = try committedText(a, &ui);
     try t.expectEqual(1, mem.count(u8, partial, "◆ part"));
     try t.expectEqual(1, mem.count(u8, partial, "Thought"));
+}
+
+/// Commit everything ready into one tall window and return its rows.
+fn committedRows(a: A, ui: *View, cols: u16) ![]const []const u8 {
+    const w = try testWindow(a, cols, 200);
+    const n = try ui.commitInto(a, w);
+    const out = try a.alloc([]const u8, n);
+    for (out, 0..) |*line, y| line.* = try rowText(a, w, @intCast(y));
+    return out;
+}
+
+fn rowOf(rows: []const []const u8, needle: []const u8) ?usize {
+    for (rows, 0..) |row, i| if (mem.find(u8, row, needle) != null) return i;
+    return null;
+}
+
+/// One hunk of `n` added lines after a context line, then a deletion.
+fn testHunk(a: A, n: usize) ![]const u8 {
+    var text: Bytes = .empty;
+    try text.print(a, "@@ -1,2 +1,{d} @@\n keep\n", .{n + 1});
+    for (0..n) |i| try text.print(a, "+line {d}\n", .{i});
+    try text.appendSlice(a, "-gone\n");
+    return text.items;
+}
+
+test "turn files follow the summary once: five files of five rows, then Ctrl+O shows every file and hunk" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try ui.update(.{ .user = "edit six files" });
+    for ([_][]const u8{ "one", "two", "three" }) |id| {
+        try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = "sed -i s/a/b/ src/*.zig" } } });
+        try ui.update(.{ .tool_started = id });
+        try ui.update(.{ .tool_summary = .{ .id = id, .output = "", .code = 0, .failed = false, .bytes = 0, .ms = 3 } });
+    }
+    try ui.update(.{ .published = @fromBackingInt(4) });
+    try ui.update(.{ .answer = "Edited." });
+    try ui.update(.{ .status = .{ .done = .{} } });
+    const hunk = try testHunk(a, 8);
+    var files: [6]m.TurnFiles.File = undefined;
+    for (&files, [_][]const u8{ "src/a.zig", "src/b.zig", "src/c.zig", "src/d.zig", "src/e.zig", "src/f.zig" }) |*f, path| {
+        f.* = .{ .path = path, .status = .M, .added = 8, .deleted = 1, .hunks = hunk };
+    }
+    const value: m.TurnFiles = .{ .head = @fromBackingInt(4), .files = &files };
+    try ui.appendFiles(value);
+    try ui.appendFiles(value);
+    const rows = try committedRows(a, &ui, 80);
+    const summary = rowOf(rows, "3 tool calls").?;
+    const first = rowOf(rows, "src/a.zig").?;
+    try t.expect(summary < first);
+    try t.expectEqualStrings("", rows[first - 1]);
+    try t.expectEqualStrings("  src/a.zig  +8 −1", rows[first]);
+    try t.expectEqualStrings("  ⎿  @@ -1,2 +1,9 @@", rows[first + 1]);
+    try t.expectEqualStrings("      keep", rows[first + 2]);
+    try t.expectEqualStrings("     +line 0", rows[first + 3]);
+    try t.expectEqualStrings("     +line 2", rows[first + 5]);
+    try t.expectEqualStrings("     … +6 lines (ctrl+o to expand)", rows[first + 6]);
+    try t.expectEqualStrings("  src/b.zig  +8 −1", rows[first + 7]);
+    try t.expectEqualStrings("  +1 file", rows[first + 5 * 7]);
+    try t.expectEqualStrings("", rows[first + 5 * 7 + 1]);
+    try t.expectEqual(first + 5 * 7 + 2, rows.len);
+    var count: usize = 0;
+    for (rows) |row| count += @intFromBool(mem.eql(u8, row, "  src/a.zig  +8 −1"));
+    try t.expectEqual(1, count);
+    try t.expect(rowOf(rows, "src/f.zig") == null);
+
+    // Header, @@ and signed rows take their roles.
+    const pal = ui.palette();
+    const w = try testWindow(a, 80, 200);
+    ui.commit = .{};
+    _ = try ui.commitInto(a, w);
+    const y: u16 = @intCast(first);
+    try t.expectEqual(pal.text, w.readCell(2, y).?.style.fg);
+    try t.expectEqual(pal.success, w.readCell(13, y).?.style.fg);
+    try t.expectEqual(pal.@"error", w.readCell(16, y).?.style.fg);
+    try t.expect(w.readCell(5, y + 1).?.style.bold and std.meta.eql(pal.focus, w.readCell(5, y + 1).?.style.fg));
+    try t.expectEqual(pal.subtle, w.readCell(6, y + 2).?.style.fg);
+    try t.expectEqual(pal.diff_add_bg, w.readCell(5, y + 3).?.style.bg);
+    try t.expectEqual(pal.diff_add_bg, w.readCell(79, y + 3).?.style.bg);
+    try t.expectEqual(pal.success, w.readCell(5, y + 3).?.style.fg);
+
+    // Ctrl+O expands every retained file and hunk.
+    const view = try testWindow(a, 80, 140);
+    ui.viewer_from = .home;
+    try ui.viewer(a, view);
+    var all: Bytes = .empty;
+    for (0..140) |row| try all.print(a, "{s}\n", .{try rowText(a, view, @intCast(row))});
+    try t.expect(mem.find(u8, all.items, "  src/f.zig  +8 −1") != null);
+    try t.expectEqual(6, mem.count(u8, all.items, "     -gone\n"));
+    try t.expectEqual(6, mem.count(u8, all.items, "     +line 7\n"));
+    try t.expect(mem.find(u8, all.items, "+1 file") == null);
+    try t.expect(mem.find(u8, all.items, "lines (ctrl+o to expand)") == null);
+}
+
+test "turn files: unavailable scans and files, size limits, truncation, clean turns and directories outside Git" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    const before = ui.blocks.items.len;
+    try ui.appendFiles(.{ .head = @fromBackingInt(1), .state = .not_git, .reason = "not a Git work tree" });
+    try ui.appendFiles(.{ .head = @fromBackingInt(2) });
+    try t.expectEqual(before, ui.blocks.items.len);
+    try ui.appendFiles(.{ .head = @fromBackingInt(3), .state = .unavailable, .reason = "timeout" });
+    const files = [_]m.TurnFiles.File{
+        .{ .path = "big.json", .status = .M, .added = 3, .deleted = 1, .reason = "size limit" },
+        .{ .path = "logo.png", .status = .A, .reason = "binary" },
+        .{ .path = "mode.sh", .status = .M, .added = 0, .deleted = 0 },
+    };
+    try ui.appendFiles(.{ .head = @fromBackingInt(4), .truncated = true, .files = &files });
+    const rows = try committedRows(a, &ui, 60);
+    const want = [_][]const u8{
+        "  Diff unavailable (timeout)",
+        "",
+        "  big.json  +3 −1",
+        "  ⎿  patch unavailable (size limit)",
+        "  logo.png  unavailable (binary)",
+        "  mode.sh  +0 −0",
+        "  File list truncated",
+        "",
+    };
+    try t.expectEqual(want.len, rows.len);
+    for (want, rows) |line, row| try t.expectEqualStrings(line, row);
+    const w = try testWindow(a, 60, 10);
+    ui.commit = .{};
+    _ = try ui.commitInto(a, w);
+    const pal = ui.palette();
+    try t.expectEqual(pal.warning, w.readCell(2, 0).?.style.fg);
+    try t.expectEqual(pal.warning, w.readCell(5, 3).?.style.fg);
+    try t.expectEqual(pal.warning, w.readCell(12, 4).?.style.fg);
+    try t.expectEqual(pal.warning, w.readCell(2, 6).?.style.fg);
+}
+
+test "turn files: escapes in paths and hunks stay literal; narrow CJK headers elide directories, then counts" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    const hostile = [_]m.TurnFiles.File{
+        .{ .path = "a\x1b]0;pwn\x07\nb\xc2\x9b\xff\\c", .status = .M, .added = 2, .deleted = 0, .hunks = "@@ -0,0 +1,2 @@\n+\x1b]2;title\n+\x1b[31mred\x1b[0m \x9b2J\r\n" },
+    };
+    try ui.appendFiles(.{ .head = @fromBackingInt(1), .files = &hostile });
+    const rows = try committedRows(a, &ui, 60);
+    try t.expectEqualStrings("  a\\x1b]0;pwn\\x07\\nb\\xc2\\x9b\\xff\\\\c  +2 −0", rows[0]);
+    try t.expectEqualStrings("     +", rows[2]);
+    try t.expectEqualStrings("     +red", rows[3]);
+    const doc = &ui.blocks.items[ui.blocks.items.len - 1].files.?.list.items[0].doc;
+    try t.expect(mem.findAny(u8, doc.text.items, "\x1b\x07\r") == null);
+    try t.expectEqual(0, doc.runs.items.len);
+
+    // 界 and the Japanese directories are two columns wide; nothing splits a grapheme.
+    const deep = [_]m.TurnFiles.File{.{ .path = "深い/ディレクトリ/src/界👩‍🚀.zig", .status = .M, .added = 3, .deleted = 1, .hunks = "@@ -1 +1 @@\n-旧い行\n+新しい行で、とても長いので折り返される行です\n" }};
+    for ([_]struct { u16, []const u8 }{
+        .{ 60, "  深い/ディレクトリ/src/界👩‍🚀.zig  +3 −1" },
+        .{ 34, "  …/src/界👩‍🚀.zig  +3 −1" },
+        .{ 20, "  …/界👩‍🚀.zig  +3 −1" },
+        .{ 16, "  …/界👩‍🚀.zig" },
+        .{ 8, "  …/界…" },
+    }) |case| {
+        ui.clearHistory();
+        try ui.appendFiles(.{ .head = @fromBackingInt(2), .files = &deep });
+        const narrow = try committedRows(a, &ui, case[0]);
+        try t.expectEqualStrings(case[1], narrow[0]);
+        for (narrow) |row| {
+            try t.expect(std.unicode.utf8ValidateSlice(row));
+            try t.expect(theme.width(row) <= case[0]);
+        }
+    }
+    // A long added line wraps and keeps its background on the continuation.
+    ui.clearHistory();
+    try ui.appendFiles(.{ .head = @fromBackingInt(3), .files = &deep });
+    const wrapped = try committedRows(a, &ui, 24);
+    try t.expectEqualStrings("     +新しい行で、とても", wrapped[3]);
+    const w = try testWindow(a, 24, 10);
+    ui.commit = .{};
+    _ = try ui.commitInto(a, w);
+    try t.expectEqual(ui.palette().diff_add_bg, w.readCell(5, 4).?.style.bg);
+    try t.expectEqual(ui.palette().diff_del_bg, w.readCell(5, 2).?.style.bg);
+}
+
+test "turn files: a resumed session shows the journal's headers without hunks, and delivery needs the lineage on screen" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    const opts: rt.Options = .{
+        .interactive = true,
+        .identity = .{ .role = .agent },
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    };
+    const hunk = try testHunk(a, 2);
+    var files: [6]m.TurnFiles.File = undefined;
+    for (&files, 0..) |*f, i| f.* = .{ .path = try a.print("src/{d}.zig", .{i}), .status = .M, .added = 2, .deleted = 1, .hunks = hunk };
+    var head: m.NodeId = undefined;
+    {
+        var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+        defer r.deinit();
+        const turn = try r.session.commit(try r.session.begin(a, .human), &.{
+            .{ .user_message = .{ .text = "edit" } },
+            .{ .model_turn = .{ .model = "m", .assistant_text = "Edited." } },
+        }, 1);
+        head = turn.head;
+        try r.session.appendTurnFiles(.{ .head = head, .files = &files });
+    }
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, true, .{});
+    defer r.deinit();
+    try ui.restore(&r);
+    const rows = try committedRows(a, &ui, 60);
+    const answer = rowOf(rows, "Edited.").?;
+    try t.expectEqualStrings("  src/0.zig  +2 −1", rows[answer + 2]);
+    try t.expectEqualStrings("  src/1.zig  +2 −1", rows[answer + 3]);
+    try t.expectEqualStrings("  +1 file", rows[answer + 7]);
+    try t.expect(rowOf(rows, "⎿") == null and rowOf(rows, "@@") == null);
+
+    // The owner's delivery reaches this view once, and only on its lineage.
+    const notify = r.observer.files.?;
+    try t.expect(notify.ptr == @as(*anyopaque, &ui));
+    const later: m.TurnFiles = .{ .head = head, .state = .unavailable, .reason = "scan incomplete" };
+    const count = ui.blocks.items.len;
+    notify.notify(notify.ptr, later);
+    try t.expectEqual(count, ui.blocks.items.len);
+    ui.files_head = null;
+    ui.head = @fromBackingInt(@backingInt(head) + 7);
+    notify.notify(notify.ptr, later);
+    try t.expectEqual(count, ui.blocks.items.len);
+    ui.head = head;
+    notify.notify(notify.ptr, later);
+    try t.expectEqual(count + 1, ui.blocks.items.len);
+    try t.expect(rowOf(try committedRows(a, &ui, 60), "Diff unavailable (scan incomplete)") != null);
 }
