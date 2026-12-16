@@ -25,12 +25,12 @@ Each line holds one JSON object:
 
 - Use `kind`, not `role` or `type`. Both `user` and `note` require `text`. A `note` can close an open `user`. Reject a trailing `user` at EOF.
 - Follow `assistant.tool_calls` immediately with one `tool_output` row per call, in order and with matching IDs. Notes cannot replace or separate outputs.
-- Responses and Chat replay `note` as an assistant message prefixed with `[context note]`, never as user input. Chat sends `reasoning_content` only if available. Missing reasoning does not block notes or edited rows.
+- Responses, Chat and Messages replay `note` as an assistant message prefixed with `[context note]`, never as user input. Chat sends `reasoning_content` only if available. Missing reasoning does not block notes or edited rows.
 - At closed boundaries, read-only references such as `{"kind":"background_result","id":"bg-41-2-1"}` may appear. Edits may keep only an ordered subsequence from the immediately preceding projection. Never add or duplicate references, borrow across branches, add fields, insert into an open turn or restore deleted references. Deletion leaves the event and archive intact.
 
 ### From preview to commit
 
-1. Sealed calls remain previews until Responses validates `response.completed` or Chat receives a valid `tool_calls` finish followed by `[DONE]`. Run Bash calls sequentially. Persist each intent before spawn.
+1. Sealed calls remain previews until Responses validates `response.completed` or Chat receives a valid `tool_calls` finish followed by `[DONE]`. Messages requires `tool_use` followed by `message_stop`. Run Bash calls sequentially. Persist each intent before spawn.
 2. Replace drafts atomically. After all results return, L0 checks row kinds, closed turns, ordered outputs and unique call IDs. No ID may collide with this batch. Assistant rows may use `opaque_ref` (one) or `opaque_refs` (many), never both. Each reference must be the full 64-hex-character SHA-256 of a private replay blob authorized by an ancestor.
 3. Before changing in-memory nodes or appending to the log, check the final projection with the current message, model turn and tool results. Put a valid `context_edit` first in the same batch.
 4. If the draft fails validation or the append exceeds the [projection limit](6-invariants.md#61-resource-limits), try to save the draft as read to `working/context.jsonl.rejected`. Restore the original baseline and commit the turn there. Attach the rejection diagnostic to the last tool result if it fits.
@@ -40,7 +40,7 @@ Each line holds one JSON object:
 
 Edit snapshots and provider `opaque_blobs` share the content-addressed store `blobs/<sha256>`. New private blobs include a fingerprint of the API, normalized endpoint and requested model.
 
-- Responses stores ciphertext. Chat stores reasoning **in plaintext on disk**. Chat preserves original argument strings and distinguishes `null` from empty content. Before restoring those fields it checks the profile, projected text and calls, and preceding assistant hash.
+- Responses stores ciphertext. Chat reasoning and Messages thinking text are stored **in plaintext on disk**. Chat preserves original argument strings and distinguishes `null` from empty content. Before restoring those fields it checks the profile, projected text and calls, and preceding assistant hash.
 - Kimi replays the whole assistant message, including `null` content even without calls. Other Chat profiles send `""` for missing content unless the message has tool calls.
 - Full replay sends every row but omits private reasoning from a different API, endpoint or model. Switching back restores the original producer's reasoning on the next full replay. Unbound legacy blobs go only to Responses. A WS continuation skips prior blobs.
 - In selected history, a malformed reference or a missing or corrupt blob stops replay locally before any request, retry or commit: `PrivateHistoryMismatch: restore original settings, rewind before private history or start fresh`.

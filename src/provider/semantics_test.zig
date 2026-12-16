@@ -362,3 +362,11 @@ test "write pricing ignores a stray writes field on Responses" {
     );
     try t.expectEqual(@as(?u64, 0), (try s.latest_usage).?.writes);
 }
+
+test "Messages refusal does not turn a Responses error into a transient code" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    try t.expectEqual(c.FailureCode.unknown, c.httpError(ar.allocator(),
+        \\{"error":{"type":"refusal"}}
+    ));
+}

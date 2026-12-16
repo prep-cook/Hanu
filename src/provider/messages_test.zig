@@ -371,22 +371,21 @@ test "Messages reject malformed transitions, mismatched names, unsupported block
         \\{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"x","name":"bash","input":{}}}
     ;
     for ([_][]const Text{
-        &.{text_start},                                  &.{ start, start },                &.{ start, stop },                 &.{ start, text_delta },       &.{ start, text_start, stop },                                  &.{ start, text_start, text_start },
-        &.{ start, text_start, block_stop, block_stop }, &.{ start, thinking, block_stop }, &.{ start, thinking, text_delta }, &.{ start, tool, block_stop }, &.{ start, "{\"type\":\"message_delta\",\"delta\":{}}", stop }, &.{ start, "{\"type\":\"message_delta\",\"delta\":{}}", text_start },
-        &.{
-            start,
-            \\{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
-        },
-        &.{
-            start,
-            \\{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use"}}
-        },
-        &.{
-            start,      tool,
-            \\{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{bad"}}
-            ,
-            block_stop,
-        },
+        &.{text_start},
+        &.{ start, start },
+        &.{ start, stop },
+        &.{ start, text_delta },
+        &.{ start, text_start, stop },
+        &.{ start, text_start, text_start },
+        &.{ start, text_start, block_stop, block_stop },
+        &.{ start, thinking, block_stop },
+        &.{ start, thinking, text_delta },
+        &.{ start, tool, block_stop },
+        &.{ start, "{\"type\":\"message_delta\",\"delta\":{}}", stop },
+        &.{ start, "{\"type\":\"message_delta\",\"delta\":{}}", text_start },
+        &.{ start, "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}" },
+        &.{ start, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\"}}" },
+        &.{ start, tool, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{bad\"}}", block_stop },
     }) |events| {
         var bad = try request(a);
         for (events) |event| {
@@ -403,4 +402,91 @@ test "Messages reject malformed transitions, mismatched names, unsupported block
     );
     try t.expect(delta == .none and hidden.seen);
     try t.expectEqualStrings("", hidden.partial().reasoning_summary);
+}
+
+test "Messages M3: API and endpoint switches keep calls but never transmit foreign private blocks" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const v = try calls(a);
+    const ref = v.blobs[0].hash.hex();
+    const responses = @import("codec.zig");
+    const chat = @import("chat.zig");
+    const producer = try c.Producer.init(a, "responses", endpoint, model);
+    var rows = [_]m.context.Row{
+        .{ .kind = .user, .text = "go" },
+        .{ .kind = .assistant, .text = "", .tool_calls = v.model.tool_calls, .opaque_ref = &ref },
+        .{ .kind = .tool_output, .call_id = v.model.tool_calls[0].call_id, .output = "first" },
+        .{ .kind = .tool_output, .call_id = v.model.tool_calls[1].call_id, .output = "second" },
+    };
+    var input: c.Input = .{ .producer = producer, .model = model, .instructions = "sys", .history = &rows, .blobs = v.blobs };
+    for ([_]Text{
+        try responses.encode(a, .sse, input, null),
+        (try chat.encode(a, .kimi, endpoint, input)).body,
+        (try msg.encode(a, "https://other/messages", input)).body,
+    }) |body| {
+        try t.expect(std.mem.find(u8, body, "signature") == null);
+        try t.expect(std.mem.find(u8, body, "redacted_thinking") == null);
+        try t.expect(std.mem.find(u8, body, v.model.tool_calls[0].call_id) != null);
+    }
+    rows[0].text = "new prompt";
+    try t.expectError(error.PrivateHistoryMismatch, msg.encode(a, endpoint, input));
+    rows[0].text = "go";
+    rows[2].call_id = rows[3].call_id;
+    try t.expectError(error.UnmatchedOutput, msg.encode(a, endpoint, input));
+    rows[2].call_id = v.model.tool_calls[0].call_id;
+    const other = try c.Producer.init(a, "chat_completions", endpoint, model);
+    for ([_]c.Producer{ producer, other }) |p| {
+        const blob = try p.bind(a, .{ .reasoning_content = "hidden" });
+        const key = blob.hash.hex();
+        rows[1].opaque_ref = &key;
+        input.blobs = &.{blob};
+        const req = try msg.encode(a, endpoint, input);
+        try t.expect(std.mem.find(u8, req.body, "hidden") == null);
+        try t.expectEqual(2, std.mem.count(u8, req.body, "\"tool_use\""));
+    }
+}
+
+test "Messages reject conflicting cache write totals and ignore placeholder zeros" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s = try request(ar.allocator());
+    _ = try feed(&s, start);
+    _ = try feed(&s,
+        \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"cache_creation_input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":0}}}
+    );
+    try t.expectError(error.InvalidUsage, feed(&s, stop));
+    try t.expectEqual(2, (try s.latest_usage).?.writes.?);
+}
+
+test "Messages reject duplicate IDs, too many blocks and usage after an oversized frame" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try request(a);
+    _ = try feed(&s, start);
+    inline for (.{ "0", "1" }, 0..) |i, n| {
+        _ = try feed(&s, "{\"type\":\"content_block_start\",\"index\":" ++ i ++ ",\"content_block\":{\"type\":\"tool_use\",\"id\":\"id\",\"name\":\"bash\",\"input\":{\"command\":\"pwd\"}}}");
+        const close = "{\"type\":\"content_block_stop\",\"index\":" ++ i ++ "}";
+        if (n == 0) try t.expect((try feed(&s, close)).notice == .ready) else try t.expectError(error.DuplicateCall, feed(&s, close));
+    }
+    var blocks = try request(a);
+    _ = try feed(&blocks, start);
+    try blocks.content.resize(a, c.item_limit);
+    try t.expectError(error.StreamLimit, feed(&blocks,
+        \\{"type":"content_block_start","index":1024,"content_block":{"type":"text","text":""}}
+    ));
+    var large = try request(a);
+    try t.expectError(error.StreamLimit, feed(&large, try a.alloc(u8, 1024 * 1024 + 1)));
+    try t.expectError(error.InvalidFinish, feed(&large, start));
+}
+
+test "Messages bound retained block metadata before re-encoding" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s = try request(ar.allocator());
+    _ = try feed(&s, start);
+    const left: [256]u8 = @splat('[');
+    const right: [256]u8 = @splat(']');
+    try t.expectError(error.StreamLimit, feed(&s, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\",\"extra\":" ++ left ++ "0" ++ right ++ "}}"));
 }

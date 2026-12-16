@@ -1,0 +1,445 @@
+//! Anthropic Messages request and SSE semantics. Slices live in the attempt arena.
+const std = @import("std");
+const m = @import("hanu_model");
+const common = @import("common.zig");
+const Frame = @import("wire_sse.zig").Frame;
+const A = std.mem.Allocator;
+const Text = []const u8;
+const Value = std.json.Value;
+const Object = std.json.ObjectMap;
+const eq = std.mem.eql;
+const stringify = std.json.Stringify.valueAlloc;
+const Hash = std.crypto.hash.sha2.Sha256;
+
+pub const Request = struct { body: Text, stream: Stream };
+
+const Replay = struct {
+    projection: Text,
+    content: []const Value,
+};
+
+// Bind the ordered content to the public history through this assistant. Include
+// earlier refs so replacing an earlier signed block also breaks the chain.
+fn projection(a: A, prefix: Hash, text: Text, calls: []const m.Call) !Text {
+    var hash = prefix;
+    hash.update(try stringify(a, .{ text, calls }, .{}));
+    return a.dupe(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower));
+}
+
+const Role = enum { user, assistant };
+const Message = struct {
+    role: Role,
+    content: std.ArrayList(Block) = .empty,
+
+    pub fn jsonStringify(msg: Message, j: *std.json.Stringify) !void {
+        try j.write(.{ .role = @tagName(msg.role), .content = msg.content.items });
+    }
+};
+
+const Block = union(enum) {
+    text: Text,
+    result: struct { id: Text, output: Text },
+    call: m.Call,
+    replay: Value,
+
+    pub fn jsonStringify(block: Block, j: *std.json.Stringify) !void {
+        switch (block) {
+            .text => |text| try j.write(.{ .type = "text", .text = text }),
+            .result => |r| try j.write(.{ .type = "tool_result", .tool_use_id = r.id, .content = r.output }),
+            .call => |call| try j.write(.{ .type = "tool_use", .id = call.call_id, .name = call.name, .input = call.args }),
+            .replay => |value| try j.write(value),
+        }
+    }
+};
+
+const History = struct {
+    arena: A,
+    producer: common.Producer,
+    prefix: Hash = .init(.{}),
+    messages: std.ArrayList(Message) = .empty,
+    pending: []const m.Call = &.{},
+
+    fn append(h: *History, role: Role, block: Block) !void {
+        if (h.messages.items.len == 0 or h.messages.getLast().role != role)
+            try h.messages.append(h.arena, .{ .role = role });
+        try h.messages.items[h.messages.items.len - 1].content.append(h.arena, block);
+    }
+
+    fn assistant(h: *History, row: m.context.Row, blobs: []const m.context.ResolvedBlob) !void {
+        const a = h.arena;
+        const calls = row.tool_calls orelse &.{};
+        const text = row.text orelse "";
+        const refs = row.refs();
+        var restored = false;
+        for (refs) |ref| {
+            const item = try h.producer.resolve(a, ref, blobs) orelse continue;
+            const replay = std.json.parseFromValueLeaky(Replay, a, item, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.PrivateHistoryMismatch,
+            };
+            if (refs.len != 1 or !eq(u8, replay.projection, try projection(a, h.prefix, text, calls))) return error.PrivateHistoryMismatch;
+            for (replay.content) |block| {
+                if (block != .object) return error.PrivateHistoryMismatch;
+                checkDepth(block, 0) catch return error.PrivateHistoryMismatch;
+                try h.append(.assistant, .{ .replay = block });
+            }
+            restored = true;
+        }
+        if (!restored) {
+            // Foreign refs are intentional switches. A removed call ref loses
+            // the original inputs and block order and cannot be reconstructed.
+            if (calls.len != 0 and refs.len == 0) return error.PrivateHistoryMismatch;
+            if (text.len != 0) try h.append(.assistant, .{ .text = try common.wireText(a, text) });
+            for (calls) |call| try h.append(.assistant, .{ .call = call });
+        }
+        h.pending = calls;
+    }
+
+    fn add(h: *History, row: m.context.Row, blobs: []const m.context.ResolvedBlob) !void {
+        const a = h.arena;
+        if (h.pending.len != 0 and row.kind != .tool_output) return error.UnclosedCalls;
+        switch (row.kind) {
+            .background_result => return error.BackgroundReplayUnsupported,
+            .user => try h.append(.user, .{ .text = try common.wireText(a, row.text orelse return error.InvalidRow) }),
+            .note => try h.append(.assistant, .{ .text = try a.print("[context note]\n{s}", .{try common.wireText(a, row.text orelse return error.InvalidRow)}) }),
+            .assistant => try h.assistant(row, blobs),
+            .tool_output => {
+                const id = row.call_id orelse return error.InvalidRow;
+                if (h.pending.len == 0 or !eq(u8, id, h.pending[0].call_id)) return error.UnmatchedOutput;
+                h.pending = h.pending[1..];
+                try h.append(.user, .{ .result = .{ .id = id, .output = try common.wireText(a, row.output orelse return error.InvalidRow) } });
+            },
+        }
+        h.prefix.update(try stringify(a, .{ row.kind, row.text, row.tool_calls, row.refs(), row.call_id, row.output }, .{}));
+    }
+};
+
+pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
+    const producer = try common.Producer.init(a, "messages", endpoint, in.model);
+    var history: History = .{ .arena = a, .producer = producer };
+    history.prefix.update(try stringify(a, in.instructions, .{}));
+    for (in.history) |row| try history.add(row, in.blobs);
+    if (history.pending.len != 0) return error.UnclosedCalls;
+    for (in.messages) |text| try history.add(.{ .kind = .user, .text = text }, &.{});
+    const cache = .{ .type = "ephemeral" };
+    const system = .{ .type = "text", .text = try common.wireText(a, in.instructions), .cache_control = cache };
+    const tool = .{ .name = "bash", .description = common.bash_description, .input_schema = common.ArgSchema };
+    const body = try stringify(a, .{
+        .model = in.model,
+        .stream = true,
+        .max_tokens = 16_384,
+        .thinking = .{ .type = "adaptive" },
+        .output_config = .{ .effort = in.effort orelse "medium" },
+        .tool_choice = .{ .type = "auto" },
+        .tools = .{tool},
+        .system = if (in.instructions.len == 0) null else .{system},
+        .messages = history.messages.items,
+        .cache_control = cache,
+    }, .{ .emit_null_optional_fields = false });
+    return .{ .body = body, .stream = .{ .arena = a, .scratch = .init(a), .producer = producer, .prefix = history.prefix } };
+}
+
+fn object(obj: Object, key: Text) !Object {
+    const v = obj.get(key) orelse return error.UnexpectedToken;
+    return if (v == .object) v.object else error.UnexpectedToken;
+}
+
+fn string(obj: Object, key: Text) !Text {
+    const v = obj.get(key) orelse return error.UnexpectedToken;
+    return if (v == .string) v.string else error.UnexpectedToken;
+}
+
+fn count(obj: Object, key: Text) !?u64 {
+    return switch (obj.get(key) orelse return null) {
+        .null => null,
+        .integer => |n| std.math.cast(u64, n) orelse error.InvalidUsage,
+        .number_string => |n| std.fmt.parseInt(u64, n, 10) catch error.InvalidUsage,
+        else => error.InvalidUsage,
+    };
+}
+
+const Counts = struct {
+    input_tokens: ?u64 = null,
+    output_tokens: ?u64 = null,
+    cache_read_input_tokens: ?u64 = null,
+    cache_creation_input_tokens: ?u64 = null,
+
+    fn merge(counts: *Counts, value: Value) !?common.Usage {
+        if (value != .object) return error.InvalidUsage;
+        const obj = value.object;
+        if ((obj.get("cache_creation") orelse .null) != .null) {
+            const tiers = try object(obj, "cache_creation");
+            const short = try count(tiers, "ephemeral_5m_input_tokens") orelse 0;
+            const long = try count(tiers, "ephemeral_1h_input_tokens") orelse 0;
+            if (try count(obj, "cache_creation_input_tokens")) |writes| {
+                if (writes != try std.math.add(u64, short, long)) return error.InvalidUsage;
+            }
+        }
+        inline for (@typeInfo(Counts).@"struct".field_names) |key| {
+            if (try count(obj, key)) |n| @field(counts, key) = @max(n, @field(counts, key) orelse 0);
+        }
+        const fresh = counts.input_tokens orelse return null;
+        const reads = counts.cache_read_input_tokens;
+        const writes = counts.cache_creation_input_tokens;
+        const input = try std.math.add(u64, fresh, reads orelse 0);
+        const report: common.Usage = .{
+            .input_tokens = try std.math.add(u64, input, writes orelse 0),
+            .reads = reads,
+            .writes = writes,
+            .output_tokens = counts.output_tokens orelse return null,
+            .total_tokens = try count(obj, "total_tokens"),
+        };
+        try report.validate();
+        return report;
+    }
+};
+
+const Fault = struct {
+    code: common.FailureCode = .unknown,
+    status: u16 = 0,
+
+    fn classify(name: Text) Fault {
+        if (eq(u8, name, "rate_limit_error")) return .{ .code = .rate_limit_exceeded, .status = 429 };
+        if (eq(u8, name, "api_error")) return .{ .code = .server_error, .status = 500 };
+        if (eq(u8, name, "timeout_error")) return .{ .code = .server_error, .status = 504 };
+        if (eq(u8, name, "overloaded_error")) return .{ .code = .overloaded, .status = 529 };
+        return .{};
+    }
+};
+
+pub fn httpError(a: A, body: Text) common.FailureCode {
+    const parsed = std.json.parseFromSliceLeaky(struct { @"error": struct { type: Text } }, a, body, .{ .ignore_unknown_fields = true }) catch return .unknown;
+    return Fault.classify(parsed.@"error".type).code;
+}
+
+const Event = enum { message_start, content_block_start, content_block_delta, content_block_stop, message_delta, message_stop, @"error" };
+const Stop = enum { end_turn, stop_sequence, tool_use, max_tokens, model_context_window_exceeded, refusal, pause_turn };
+const Kind = enum { text, thinking, redacted_thinking, tool_use };
+
+// Stringify has a fixed nesting stack. Leave room for the request and blob
+// envelopes around fields we carry through without interpreting them.
+fn checkDepth(value: Value, depth: usize) !void {
+    const children = switch (value) {
+        .object => |obj| obj.values(),
+        .array => |arr| arr.items,
+        else => return,
+    };
+    if (depth >= 128) return error.StreamLimit;
+    for (children) |child| try checkDepth(child, depth + 1);
+}
+
+const Open = struct {
+    kind: Kind,
+    fields: Object,
+    data: std.ArrayList(u8) = .empty,
+    signature: std.ArrayList(u8) = .empty,
+};
+
+pub const Stream = struct {
+    arena: A,
+    scratch: std.heap.ArenaAllocator,
+    producer: common.Producer,
+    prefix: Hash,
+    bytes: usize = 0,
+    seen: bool = false,
+    finished: bool = false,
+    phase: enum { initial, blocks, tail } = .initial,
+    reason: ?Stop = null,
+    open: ?Open = null,
+    content: std.ArrayList(Value) = .empty,
+    text: std.ArrayList(u8) = .empty,
+    calls: std.ArrayList(m.Call) = .empty,
+    ids: std.StringHashMapUnmanaged(void) = .empty,
+    counts: Counts = .{},
+    latest_usage: common.FailedUsage = null,
+    invalid_usage: bool = false,
+
+    pub fn partial(s: *const Stream) m.ModelTurn {
+        if (s.reason == .refusal) return .{ .status = .incomplete };
+        return .{ .status = .incomplete, .assistant_text = s.text.items, .tool_calls = s.calls.items };
+    }
+
+    fn usage(s: *Stream, obj: Object) void {
+        const value = obj.get("usage") orelse return;
+        if (value == .null) return;
+        var next = s.counts;
+        const report = next.merge(value) catch {
+            s.invalid_usage = true;
+            if ((s.latest_usage catch null) == null) s.latest_usage = error.InvalidUsage;
+            return;
+        };
+        s.counts = next;
+        if (report) |valid| s.latest_usage = valid;
+    }
+
+    fn visible(s: *Stream, bytes: Text) !common.Update {
+        if (bytes.len == 0) return .none;
+        s.seen = true;
+        const start = s.text.items.len;
+        try s.text.appendSlice(s.arena, bytes);
+        return .{ .notice = .{ .text = s.text.items[start..] } };
+    }
+
+    fn begin(s: *Stream, raw: Text) !common.Update {
+        if (s.open != null) return error.InvalidBlock;
+        if (s.content.items.len >= common.item_limit) return error.StreamLimit;
+        // Only block headers survive the frame. Retain even fields we do not
+        // interpret, such as caller metadata on a tool_use.
+        const header = try std.json.parseFromSliceLeaky(struct { content_block: Value }, s.arena, raw, .{ .ignore_unknown_fields = true });
+        if (header.content_block != .object) return error.InvalidBlock;
+        try checkDepth(header.content_block, 0);
+        const fields = header.content_block.object;
+        const kind = std.meta.stringToEnum(Kind, try string(fields, "type")) orelse return error.InvalidBlock;
+        s.open = .{ .fields = fields, .kind = kind };
+        const b = &s.open.?;
+        switch (kind) {
+            .text => {
+                const text = try string(fields, "text");
+                try b.data.appendSlice(s.arena, text);
+                return s.visible(text);
+            },
+            .thinking => {
+                try b.data.appendSlice(s.arena, try string(fields, "thinking"));
+                if (fields.contains("signature")) try b.signature.appendSlice(s.arena, try string(fields, "signature"));
+            },
+            .redacted_thinking => if ((try string(fields, "data")).len == 0) return error.InvalidBlock,
+            .tool_use => _ = try object(fields, "input"),
+        }
+        s.seen = true;
+        return .none;
+    }
+
+    fn delta(s: *Stream, d: Object) !common.Update {
+        const b = if (s.open) |*v| v else return error.InvalidBlock;
+        const kind = try string(d, "type");
+        switch (b.kind) {
+            .text => {
+                if (!eq(u8, kind, "text_delta")) return error.InvalidBlock;
+                const text = try string(d, "text");
+                try b.data.appendSlice(s.arena, text);
+                return s.visible(text);
+            },
+            .thinking => {
+                if (eq(u8, kind, "signature_delta")) {
+                    try b.signature.appendSlice(s.arena, try string(d, "signature"));
+                } else if (eq(u8, kind, "thinking_delta") and b.signature.items.len == 0) {
+                    try b.data.appendSlice(s.arena, try string(d, "thinking"));
+                } else return error.InvalidBlock;
+            },
+            .tool_use => {
+                if (!eq(u8, kind, "input_json_delta") or (try object(b.fields, "input")).count() != 0) return error.InvalidBlock;
+                try b.data.appendSlice(s.arena, try string(d, "partial_json"));
+            },
+            .redacted_thinking => return error.InvalidBlock,
+        }
+        return .none;
+    }
+
+    fn seal(s: *Stream) !common.Update {
+        const a = s.arena;
+        var b = s.open orelse return error.InvalidBlock;
+        var update: common.Update = .none;
+        switch (b.kind) {
+            .text => try b.fields.put(a, "text", .{ .string = b.data.items }),
+            .thinking => {
+                if (b.signature.items.len == 0) return error.MissingSignature;
+                try b.fields.put(a, "thinking", .{ .string = b.data.items });
+                try b.fields.put(a, "signature", .{ .string = b.signature.items });
+            },
+            .redacted_thinking => {},
+            .tool_use => {
+                if (b.data.items.len != 0) {
+                    const input = try std.json.parseFromSliceLeaky(Value, a, b.data.items, .{ .parse_numbers = false });
+                    try b.fields.put(a, "input", input);
+                }
+                const call = try common.callFromValue(a, try string(b.fields, "id"), try string(b.fields, "name"), b.fields.get("input").?);
+                if ((try s.ids.getOrPut(a, call.call_id)).found_existing) return error.DuplicateCall;
+                try s.calls.append(a, call);
+                update = .{ .notice = .{ .ready = call } };
+            },
+        }
+        try s.content.append(a, .{ .object = b.fields });
+        s.open = null;
+        return update;
+    }
+
+    fn done(s: *Stream) !common.Update {
+        s.finished = true;
+        switch (s.reason orelse return error.InvalidFinish) {
+            .refusal => return .{ .failed = .{ .incomplete = true, .code = .refusal, .status = 0 } },
+            .end_turn, .stop_sequence => if (s.calls.items.len != 0) return error.InvalidFinish,
+            .tool_use => if (s.calls.items.len == 0) return error.InvalidFinish,
+            else => return .{ .failed = .{ .incomplete = true, .code = .unknown, .status = 0 } },
+        }
+        if (s.invalid_usage) return error.InvalidUsage;
+        const report = (try s.latest_usage) orelse return error.MissingUsage;
+        const a = s.arena;
+        const blobs = try a.alloc(m.context.ResolvedBlob, 1);
+        blobs[0] = try s.producer.bind(a, Replay{
+            .projection = try projection(a, s.prefix, s.text.items, s.calls.items),
+            .content = s.content.items,
+        });
+        const hashes = try a.alloc(m.BlobHash, 1);
+        hashes[0] = blobs[0].hash;
+        return .{ .completed = .{
+            .model = .{ .assistant_text = s.text.items, .tool_calls = s.calls.items, .opaque_blobs = hashes, .usage = report.snapshot() },
+            .blobs = blobs,
+            .usage = report,
+        } };
+    }
+
+    /// Tool previews are provisional until the matching stop reason and message_stop.
+    pub fn feed(s: *Stream, frame: Frame) !common.Update {
+        if (s.finished) return error.InvalidFinish;
+        errdefer s.finished = true;
+        try common.countPayload(&s.bytes, frame.data.len);
+        const tmp = s.scratch.allocator();
+        defer _ = s.scratch.reset(.retain_capacity);
+        const value = try std.json.parseFromSliceLeaky(Value, tmp, frame.data, .{});
+        if (value != .object) return error.UnexpectedToken;
+        const p = value.object;
+        const name = try string(p, "type");
+        if (frame.event) |event| if (!eq(u8, event, name)) return error.EventMismatch;
+        const event = std.meta.stringToEnum(Event, name) orelse return .ignored;
+        switch (event) {
+            .@"error" => {
+                s.usage(p);
+                const fault = Fault.classify(try string(try object(p, "error"), "type"));
+                s.finished = true;
+                return .{ .failed = .{ .code = fault.code, .status = fault.status, .incomplete = false } };
+            },
+            .message_start => {
+                if (s.phase != .initial) return error.InvalidStart;
+                const message = try object(p, "message");
+                s.usage(message);
+                if ((message.get("stop_reason") orelse .null) != .null) return error.InvalidStart;
+                if (message.get("content")) |blocks| if (blocks != .array or blocks.array.items.len != 0) return error.InvalidStart;
+                if (message.contains("type") and !eq(u8, try string(message, "type"), "message")) return error.InvalidStart;
+                if (message.contains("role") and !eq(u8, try string(message, "role"), "assistant")) return error.InvalidStart;
+                s.phase = .blocks;
+            },
+            .content_block_start, .content_block_delta, .content_block_stop => {
+                if (s.phase != .blocks or try count(p, "index") != s.content.items.len) return error.InvalidBlock;
+                switch (event) {
+                    .content_block_start => return s.begin(frame.data),
+                    .content_block_delta => return s.delta(try object(p, "delta")),
+                    .content_block_stop => return s.seal(),
+                    else => unreachable,
+                }
+            },
+            .message_delta => {
+                if (s.phase == .initial or s.open != null) return error.InvalidFinish;
+                s.phase = .tail;
+                s.usage(p);
+                const d = try object(p, "delta");
+                if ((d.get("stop_reason") orelse .null) != .null) {
+                    const reason = std.meta.stringToEnum(Stop, try string(d, "stop_reason")) orelse return error.InvalidFinish;
+                    if (s.reason != null and s.reason != reason) return error.InvalidFinish;
+                    s.reason = reason;
+                }
+            },
+            .message_stop => return s.done(),
+        }
+        return .none;
+    }
+};

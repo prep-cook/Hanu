@@ -42,6 +42,7 @@ pub const Input = struct {
 
 pub const FailureCode = enum {
     unknown,
+    refusal,
     rate_limit_exceeded,
     server_error,
     overloaded,
@@ -129,10 +130,14 @@ fn cleanDescription(a: A, text: []const u8) !?[]const u8 {
 }
 
 pub fn asCall(a: A, call_id: ?[]const u8, name: ?[]const u8, args: []const u8) !m.Call {
-    const id = call_id orelse return error.InvalidCall;
-    if (id.len == 0 or id.len > 256 or !eq(u8, name orelse "", "bash")) return error.InvalidCall;
     // A typed optional byte slice would also accept explicit null and JSON arrays.
     const value = try std.json.parseFromSliceLeaky(std.json.Value, a, args, .{ .parse_numbers = false });
+    return callFromValue(a, call_id, name, value);
+}
+
+pub fn callFromValue(a: A, call_id: ?[]const u8, name: ?[]const u8, value: std.json.Value) !m.Call {
+    const id = call_id orelse return error.InvalidCall;
+    if (id.len == 0 or id.len > 256 or !eq(u8, name orelse "", "bash")) return error.InvalidCall;
     if (value != .object) return error.InvalidArguments;
     if (value.object.get("description")) |d| if (d != .string) return error.InvalidArguments;
     var command = try std.json.parseFromValueLeaky(m.CommandSpec, a, value, .{});

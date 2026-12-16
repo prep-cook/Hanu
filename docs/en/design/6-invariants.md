@@ -22,7 +22,7 @@
 | L1 `mcp` | Arguments / line / command stdout / nesting / list | `64 KiB` / `1 MiB` / `4 MiB` / `128` levels / `32` pages and `256` tools | Reject overflow, invalid UTF-8 and malformed base64. Never truncate JSON. |
 | MCP | Monotonic deadline | `30 s` for `ls` and `show`, `60 s` for `call` | Share one deadline across servers, including spawn and negotiation. Progress never extends it. [Cancel and reap](3-dataplanes.md#34-mcp-over-stdio-hanu_mcp). |
 | L1 `provider` | Bash `description` | `160 B` | Collapse runs of controls and whitespace to one space. Trim and cut at a UTF-8 boundary. Omit empty descriptions. |
-| L1 `provider` | Provider streams | `1 MiB` per SSE line and per event payload; `16 MiB` of payloads per stream; `1,024` output items | Overflow is a protocol error. Count LF separators between SSE `data` fields in payload size. |
+| L1 `provider` | Provider streams | `1 MiB` per SSE line and per event payload; `16 MiB` of payloads per stream; `1,024` output items. Kimi and Messages request at most `16,384` output tokens. Messages allows at most 128 nesting levels per block. | Overflow is a protocol error. Count LF separators between SSE `data` fields in payload size. |
 | L1 `provider` | Retries | `max_attempts <= 64`, `max_delay_ms <= 300000` | See [§3.2](3-dataplanes.md#retries-and-io) for fallback and backoff. |
 | L1 `store` | Draft and final closed projection | `8 MiB` | Preserve only the bounded read prefix of an oversized draft in `.rejected`. See [§2.2](2-model.md#22-closed-history) for rollback. |
 | L3 `config` | Skills index, not scan time | `64` entries / `160` codepoints each | Sort and deduplicate. `hanu skill list` warns on truncation. |
