@@ -115,7 +115,8 @@ const head_bytes = 1024 * 1024;
 
 /// Each published, verified record of the journal in order, without keeping
 /// any: `ctx.record(nodes)` sees one batch's nodes, valid only during the call.
-/// False at the first line that cannot be read or verified, where it stops.
+/// False at the first line that cannot be read or verified, where it stops;
+/// an unterminated last line is a write in progress and is skipped.
 /// For a reader that sums a whole journal; `read` and `peek` keep every batch.
 pub fn stream(gpa: A, io: Io, dir: Io.Dir, ctx: anytype) !bool {
     var meta_ar = std.heap.ArenaAllocator.init(gpa);
@@ -154,7 +155,9 @@ pub fn stream(gpa: A, io: Io, dir: Io.Dir, ctx: anytype) !bool {
             rest = rest[len + 1 ..];
         }
     }
-    return line.items.len == 0;
+    // A final line without its newline is a write still in progress, not
+    // yet published: skipped, as the journal's next reader will see it whole.
+    return true;
 }
 
 fn scan(a: A, io: Io, journal: Io.File, meta: ?S.Meta, batches: *std.ArrayList(Batch), bad: *std.ArrayList(Bad), stop: Stop) !void {

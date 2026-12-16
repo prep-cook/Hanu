@@ -960,3 +960,19 @@ test "Stats reads a long journal record by record and keeps only the sums" {
     // The journal is over 3 MiB; the read never holds more than a record or two.
     try testing.expect(peak.peak < 512 * 1024);
 }
+
+test "Stats skips a final line a live Hanu is still writing; the session stays readable" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.createDirPathOpen(testing.io, "sessions/p/live", .{});
+    defer dir.close(testing.io);
+    try journal(ar.allocator(), dir, 3, 8, "{\"hash\":\"ab");
+    const root = try tmp.dir.openDir(testing.io, "sessions", .{ .iterate = true });
+    defer root.close(testing.io);
+    const st = try Stats.load(testing.allocator, testing.io, root, now);
+    defer st.destroy();
+    try testing.expectEqual(0, st.unreadable);
+    try testing.expectEqual(3, st.ranges.get(.all).rows.items[0].requests);
+}
