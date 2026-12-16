@@ -73,6 +73,14 @@ def fallback_limit():
     output_limit(OPUS, 16384)
 
 
+def unsupported_effort():
+    with Lab('effort', None, mode='auto') as lab:
+        for level in ('none', 'minimal'):
+            err, = lab.cli('--effort', level, *ARGS, code=1)
+            assert err['start_error']['code'] == 'UnsupportedEffort', err
+        assert not lab.gets and not lab.posts
+
+
 def probe():
     def reply(body, i, conn):
         assert body['max_tokens'] == 1 and body['output_config'] == {'effort': 'low'}
@@ -327,7 +335,7 @@ if __name__ == '__main__':
     models['unpriced'] = dict(api='messages', price=dict(input=4, output=8))
     models[GLM] = dict(api='chat_completions', profile='glm')
     (project/'.hanu/models.json').write_text(json.dumps(dict(version=1, models=models)))
-    for case in (catalog, catalog_limit, fallback_limit, probe, recorded, resume, errors, drops, limits):
+    for case in (catalog, catalog_limit, fallback_limit, unsupported_effort, probe, recorded, resume, errors, drops, limits):
         if len(sys.argv) == 1 or case.__name__ in sys.argv[1:]:
             case()
             print('PASS Messages', case.__name__, flush=True)
