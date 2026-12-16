@@ -2299,3 +2299,109 @@ test "turn files payloads do not stay resident after append or recovery" {
     try t.expect(copy.turn_files.contains(head));
     try t.expect(meter.allocated_bytes - meter.freed_bytes < baseline + payload.len);
 }
+
+// Pause a writer after a real sync. Let the fork run until it either finishes
+// or has to wait for the writer, then report a late I/O error to the writer.
+const LateFailure = struct {
+    const Io = std.Io;
+    threaded: Io.Threaded,
+    synced: Io.Event = .unset,
+    release: Io.Event = .unset,
+
+    fn from(ctx: ?*anyopaque) *LateFailure {
+        const threaded: *Io.Threaded = @ptrCast(@alignCast(ctx));
+        return @fieldParentPtr("threaded", threaded);
+    }
+
+    fn install(self: *LateFailure, ops: *Io.VTable) Io {
+        var io = self.threaded.io();
+        ops.* = io.vtable.*;
+        ops.fileSync = sync;
+        ops.fileLock = lock;
+        io.vtable = ops;
+        return io;
+    }
+
+    fn sync(ctx: ?*anyopaque, file: Io.File) Io.File.SyncError!void {
+        try file.sync(t.io);
+        const self = from(ctx);
+        if (self.synced.isSet()) return;
+        self.synced.set(t.io);
+        try self.release.wait(t.io);
+        return error.InputOutput;
+    }
+
+    fn lock(ctx: ?*anyopaque, file: Io.File, mode: Io.File.Lock) Io.File.LockError!void {
+        if (try file.tryLock(t.io, mode)) return;
+        from(ctx).release.set(t.io);
+        try file.lock(t.io, mode);
+    }
+
+    fn append(self: *LateFailure, s: *S, head: m.NodeId) !void {
+        defer self.synced.set(t.io);
+        try s.appendTurnFiles(.{ .head = head });
+    }
+
+    fn failTruncate(_: ?*anyopaque, _: Io.File, _: u64) Io.File.SetLengthError!void {
+        return error.InputOutput;
+    }
+};
+
+test "turn files fork never inherits a live append that rolls back" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dst = try tmp.dir.createDirPathOpen(t.io, "fork", .{});
+    defer dst.close(t.io);
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+    defer s.close();
+    const head = (try s.commit(try s.begin(ar.allocator(), .human), &turn, 1)).head;
+    var fault: LateFailure = .{ .threaded = .init(t.allocator, .{}) };
+    defer fault.threaded.deinit();
+    var ops: std.Io.VTable = undefined;
+    s.io = fault.install(&ops);
+    defer s.io = t.io;
+    var writer = try t.io.concurrent(LateFailure.append, .{ &fault, &s, head });
+    defer {
+        fault.release.set(t.io);
+        _ = writer.await(t.io) catch {};
+    }
+    try fault.synced.wait(t.io);
+    var failure: S.ForkFailure = .{};
+    try S.fork(t.allocator, s.io, tmp.dir, "source", dst, &failure);
+    fault.release.set(t.io);
+    try t.expectError(error.InputOutput, writer.await(t.io));
+    const sv = try S.inventory.peek(ar.allocator(), t.io, dst);
+    const e = try S.inventory.exportOf(ar.allocator(), "fork", &sv);
+    try t.expectEqual(0, e.changed_files.len);
+}
+
+test "turn files index agrees with recovery after a late sync error" {
+    for ([_]bool{ false, true }) |broken| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        var head: m.NodeId = undefined;
+        var indexed: bool = undefined;
+        {
+            var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+            defer s.close();
+            head = (try s.commit(try s.begin(ar.allocator(), .human), &turn, 1)).head;
+            var fault: LateFailure = .{ .threaded = .init(t.allocator, .{}), .release = .is_set };
+            defer fault.threaded.deinit();
+            var ops: std.Io.VTable = undefined;
+            s.io = fault.install(&ops);
+            if (broken) ops.fileSetLength = LateFailure.failTruncate;
+            defer s.io = t.io;
+            try t.expectError(error.InputOutput, s.appendTurnFiles(.{ .head = head }));
+            indexed = s.turn_files.contains(head);
+            if (broken) try t.expectError(error.ReopenRequired, s.begin(ar.allocator(), .human));
+        }
+        var copy = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
+        defer copy.close();
+        try t.expectEqual(broken, copy.turn_files.contains(head));
+        try t.expectEqual(indexed, copy.turn_files.contains(head));
+    }
+}

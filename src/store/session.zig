@@ -476,7 +476,7 @@ pub const ForkFailure = struct {
     len: usize = 0,
 };
 
-/// Copy one publication without locking the writer. The launcher owns the
+/// Copy one publication without taking the journal lock. The launcher owns the
 /// new directory until the frontend starts, including cleanup on failure.
 pub fn fork(a: A, io: Io, src: Io.Dir, sid: []const u8, dst: Io.Dir, failure: *ForkFailure) !void {
     var ar = std.heap.ArenaAllocator.init(a);
@@ -570,8 +570,13 @@ fn scanJournal(s: *Session, a: A, until: ?m.NodeId, copy: ?Io.File) !Scan {
     var buf: [16384]u8 = undefined;
     var line: std.ArrayList(u8) = .empty;
     defer line.deinit(a);
-    // Pin the observed EOF as well as the published tip on a live fork.
-    const end = if (copy != null) try s.journal.length(s.io) else std.math.maxInt(u64);
+    // A complete line can still be rolled back until the writer finishes syncing.
+    // Hold the directory lock only to pin EOF, not while copying history.
+    const end = if (copy != null) blk: {
+        const lock = try s.lockAnnotations(.shared);
+        defer lock.unlock(s.io);
+        break :blk try s.journal.length(s.io);
+    } else std.math.maxInt(u64);
     var trailing = false;
     while (offset < end) {
         const n = try s.journal.readPositional(s.io, &.{buf[0..@min(end - offset, buf.len)]}, offset);
@@ -809,21 +814,33 @@ fn ingest(s: *Session, record: *std.heap.ArenaAllocator, r: Record, bytes: usize
     try s.ends.append(s.gpa, r.nodes[r.nodes.len - 1].id);
 }
 
+// Borrow the session directory descriptor. The journal itself stays exclusively
+// locked by its writer for the whole session, including during a live fork.
+fn lockAnnotations(s: *const Session, mode: Io.File.Lock) !Io.File {
+    const file: Io.File = .{ .handle = s.dir.handle, .flags = .{ .nonblocking = false } };
+    try file.lock(s.io, mode);
+    return file;
+}
+
 /// A failed annotation never rolls back the already published turn.
 pub fn appendTurnFiles(s: *Session, value: m.TurnFiles) !void {
     if (!s.usable) return error.ReopenRequired;
     var ar = std.heap.ArenaAllocator.init(s.gpa);
     defer ar.deinit();
     const line = try TurnFiles.encode(ar.allocator(), value);
+    const lock = try s.lockAnnotations(.exclusive);
+    defer lock.unlock(s.io);
     const offset = try s.journal.length(s.io);
     try s.ingest(&ar, try Record.parse(ar.allocator(), line), line.len);
-    errdefer {
-        _ = s.turn_files.remove(value.head);
+    s.writeLine(line, offset) catch |err| {
         s.repairTail(offset) catch {
             s.usable = false;
+            // A failed truncate can leave the entire line, including its newline.
+            if ((s.journal.length(s.io) catch return err) == offset + line.len + 1) return err;
         };
-    }
-    try s.writeLine(line, offset);
+        _ = s.turn_files.remove(value.head);
+        return err;
+    };
 }
 
 fn repairTail(s: *Session, offset: u64) !void {
