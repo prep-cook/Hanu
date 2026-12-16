@@ -366,9 +366,9 @@ L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块
   "ws_idle_ttl_s": 480,
   "retry": {
     "enabled": true,
-    "max_attempts": 8,
+    "max_attempts": 11,
     "initial_delay_ms": 1000,
-    "max_delay_ms": 30000,
+    "max_delay_ms": 60000,
     "backoff_factor": 2.0,
     "jitter": true,
     "respect_retry_after": true,
@@ -544,7 +544,7 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | **L1 `mcp`** | 参数 / 单行 / 命令累计 stdout / 嵌套 / 列表 | `64 KiB` / `1 MiB` / `4 MiB` / `128` 层 / `32` 页且最多 `256` 个工具 | 拒绝超限、非法 UTF-8 和无效 base64，不截断 JSON。 |
 | **L1 `mcp`** | 命令期限（单调时钟） | 列表 `30 秒`，调用 `60 秒`，含启动和协商 | 进度消息不延长期限。超时取消并回收，见 §3.4。 |
 | **L1 `provider`** | 使用 SSE 或 WS 的 Responses、使用 SSE 的 Chat | SSE 每行、每个事件的数据各限 `1 MiB`，每条流的事件数据合计限 `16 MiB`，输出项最多 `1,024` 个 | 超限按协议错误处理。SSE 的数据大小包括连接 `data` 字段的 LF。 |
-| **L1 `provider`** | WS 软/硬/空闲/心跳；重试 | 默认 `45m/53m/8m/25s`；`max_attempts <= 64`（默认 8），`max_delay_ms <= 300000`（默认 30000） | 只在请求边界切段；握手降级、退避和快速失败的条件见 §3.2 |
+| **L1 `provider`** | WS 软/硬/空闲/心跳；重试 | 默认 `45m/53m/8m/25s`；`max_attempts <= 64`（默认 11），`max_delay_ms <= 300000`（默认 60000） | 只在请求边界切段；握手降级、退避和快速失败的条件见 §3.2 |
 | **L1 `store`** | 草稿与最终闭合投影 | `8 MiB` | 草稿拒绝后保留 `.rejected`（超长草稿只保存已读的有界前缀）；原基线加本轮也放不下时不推进 head，见 §2.2 |
 | **L3 `config`** | Skills 索引（不是扫描时间上限） | `64` 条 / `160` 字符每条 | 有序、去重；`hanu skill list` 对截断给出提示 |
 

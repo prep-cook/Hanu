@@ -2446,7 +2446,7 @@ test "retry wake delivered after Esc cannot emit another response.create" {
         .link = .{
             .url = "http://fixture.invalid/v1/responses",
             .key = "fixture",
-            .policy = .{ .initial_delay_ms = 0 },
+            .policy = .{ .initial_delay_ms = 0, .max_attempts = 2 },
         },
         .model = "fixture",
         .session_id = "local",
@@ -2474,7 +2474,7 @@ test "retry wake delivered after Esc cannot emit another response.create" {
         const failure: provider.segment.Failure = .{ .kind = .remote, .status = nack.status, .code = nack.code };
         const d = r.link.afterFailure(&budget, failure, false);
         try t.expect(d == .retry);
-        try r.retryStatus(2, 8, d.retry, failure);
+        try r.retryStatus(2, r.link.opts.policy.max_attempts, d.retry, failure);
         const ticket = r.fence.issue();
         const key: Mail.Key = .{ .epoch = r.epoch, .attempt = ticket.generation };
         _ = try r.session.begin(a, .human);

@@ -366,9 +366,9 @@ Each entry requires `"transport":"stdio"` and an absolute `command`. Optional `a
   "ws_idle_ttl_s": 480,
   "retry": {
     "enabled": true,
-    "max_attempts": 8,
+    "max_attempts": 11,
     "initial_delay_ms": 1000,
-    "max_delay_ms": 30000,
+    "max_delay_ms": 60000,
     "backoff_factor": 2.0,
     "jitter": true,
     "respect_retry_after": true,
@@ -544,7 +544,7 @@ Token counts and `cost_microusd` cover this turn's attempts. Both `limit` and `r
 | **L1 `mcp`** | Arguments / line / command stdout / nesting / list | `64 KiB` / `1 MiB` / `4 MiB` / `128` levels / `32` pages and `256` tools | Reject overflow, invalid UTF-8 and malformed base64. Never truncate JSON. |
 | **L1 `mcp`** | Monotonic command deadline | List `30 s`, call `60 s`, including spawn and negotiation | Progress never extends the deadline. Cancel and reap (§3.4). |
 | **L1 `provider`** | Responses over SSE and WS, Chat over SSE | `1 MiB` per SSE line and per event payload, `16 MiB` of payloads per stream, `1,024` output items | Reject oversized input as a protocol error. SSE payload size includes the LF separators between `data` fields. |
-| **L1 `provider`** | WS soft/hard/idle/ping; retries | Defaults `45m/53m/8m/25s`; `max_attempts <= 64` (default `8`), `max_delay_ms <= 300000` (default `30000`) | Rolls segments at request boundaries only; handshake fallback, backoff, and fail-fast rules in §3.2 |
+| **L1 `provider`** | WS soft/hard/idle/ping; retries | Defaults `45m/53m/8m/25s`; `max_attempts <= 64` (default `11`), `max_delay_ms <= 300000` (default `60000`) | Rolls segments at request boundaries only; handshake fallback, backoff, and fail-fast rules in §3.2 |
 | **L1 `store`** | Draft & final closed projection | `8 MiB` | Rejected drafts saved to `.rejected` (oversize drafts keep bounded read prefix); if original baseline + turn cannot fit, head does not advance (§2.2) |
 | **L3 `config`** | Skills index (not scan time limit) | `64` entries / `160` codepoints each | Sorted, deduplicated; `hanu skill list` warns on truncation |
 

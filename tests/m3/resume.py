@@ -24,7 +24,7 @@ def main():
             else:raise AssertionError((q,state))
         return [complete('r'+str(i),*out)],False
     hand=lambda n:(503,'server_error') if state[0]=='retry' else (101,None)
-    with Lab('headless',reply,handshake=hand,retry={'initial_delay_ms':15000}) as lab:
+    with Lab('headless',reply,handshake=hand,retry={'initial_delay_ms':15000,'max_delay_ms':15000}) as lab:
         sid=lab.cli('-p','BASE','--json-events')[0]['start']['session_id'];sd=locate(sid);meta1,ctx1,_=lab.snapshot(sd,'base');rn=lambda *args:lab.cli('--resume',sid,'--json-events',*args)
         assert check.read_text() == expected_env, check.read_text()
         check.unlink()

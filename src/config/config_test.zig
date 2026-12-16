@@ -17,7 +17,8 @@ test "load merges retry field-by-field; CLI > env > project > user" {
     const d = try config.resolve(g, t.io, tmp.dir, &env, &.{}, .run);
     try t.expectEqualStrings("http://127.0.0.1:8317/v1/responses", d.urls.http);
     try t.expectEqualStrings("http://127.0.0.1:8317/v1", d.urls.base);
-    try t.expectEqual(@as(u8, 8), d.settings.retry.max_attempts);
+    try t.expectEqual(@as(u8, 11), d.settings.retry.max_attempts);
+    try t.expectEqual(@as(u32, 60000), d.settings.retry.max_delay_ms);
     try t.expect(d.settings.retry.retry_on_midstream_drop);
     try t.expect(mem.startsWith(u8, d.session_root.?, try g.print("{s}/.local/share/hanu/sessions/", .{home})));
     try tmp.dir.createDirPath(t.io, ".config/hanu");

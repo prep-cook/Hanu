@@ -78,21 +78,42 @@ test "Responses server_error cannot override HTTP 402 or 409" {
     try t.expect(b.failed(.{}, .{ .kind = .remote, .code = code }, false, 0) == .retry);
 }
 
+test "default retry budget allows ten capped waits after the first attempt" {
+    const policy: seg.Policy = .{};
+    try t.expectEqual(11, policy.max_attempts);
+    try t.expectEqual(60000, policy.max_delay_ms);
+    try t.expect(policy.jitter and policy.respect_retry_after);
+
+    var budget = seg.Budget.init(.ws);
+    const drop: seg.Failure = .{ .kind = .drop };
+    // The largest jitter sample selects the upper bound without sleeping.
+    for ([_]u32{ 1, 2, 4, 8, 16, 32, 60, 60, 60, 60 }) |seconds| {
+        try budget.issue(policy);
+        const decision = budget.failed(policy, drop, false, std.math.maxInt(u32));
+        try t.expect(decision == .retry);
+        try t.expectEqual(seconds * 1000, decision.retry);
+    }
+    try budget.issue(policy);
+    try t.expect(budget.failed(policy, drop, false, 0) == .stop);
+    try t.expectError(error.Exhausted, budget.issue(policy));
+}
+
 test "virtual clock: 128 schedules cover segmentation, classifications, full jitter and one budget" {
     const l: seg.Link = .{ .opened_ms = 0, .last_ms = 2699999 };
     try t.expect(!l.roll(2699999, .user) and l.roll(2700000, .user));
     try t.expect(!l.roll(3179999, .tools) and l.roll(3180000, .tools));
     try t.expect(l.roll(1, .prefix));
     try t.expect((seg.Link{ .opened_ms = 0, .last_ms = 0 }).roll(480000, .user));
+    const cap = 5000;
+    const policy: seg.Policy = .{ .max_attempts = 4, .initial_delay_ms = 1000, .max_delay_ms = cap, .jitter = true };
     const instant = 784111777;
     for ([_][]const u8{ "Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994" }) |d| {
-        try t.expectEqual(@as(?u32, 3000), seg.retryAfter(d, instant - 3, 30000));
-        try t.expectEqual(@as(?u32, 0), seg.retryAfter(d, instant + 1, 30000));
+        try t.expectEqual(@as(?u32, 3000), seg.retryAfter(d, instant - 3, cap));
+        try t.expectEqual(@as(?u32, 0), seg.retryAfter(d, instant + 1, cap));
     }
-    try t.expectEqual(@as(?u32, 30000), seg.retryAfter("9999999999999999999999999", 0, 30000));
-    try t.expect(seg.retryAfter("broken", 0, 30000) == null);
+    try t.expectEqual(@as(?u32, cap), seg.retryAfter("9999999999999999999999999", 0, cap));
+    try t.expect(seg.retryAfter("broken", 0, cap) == null);
     // No Retry-After floor: sample both ends and the midpoint of the first 1000 ms window.
-    const policy: seg.Policy = .{ .jitter = true, .initial_delay_ms = 1000 };
     for ([_]u32{ 0, 0x8000_0000, std.math.maxInt(u32) }, [_]u32{ 0, 500, 1000 }) |random, expected| {
         var b = seg.Budget.init(.ws);
         try b.issue(policy);
@@ -103,7 +124,8 @@ test "virtual clock: 128 schedules cover segmentation, classifications, full jit
     var clock: i64 = 0;
     for (0..128) |i| {
         var b = seg.Budget.init(.auto);
-        const p: seg.Policy = .{ .max_attempts = 4, .retry_on_midstream_drop = i % 2 == 0 };
+        var p = policy;
+        p.retry_on_midstream_drop = i % 2 == 0;
         for (0..3) |j| {
             try b.issue(p);
             const d = b.failed(p, .{
@@ -113,7 +135,7 @@ test "virtual clock: 128 schedules cover segmentation, classifications, full jit
                 .code = .auth_unavailable,
                 .retry_after = 1500,
             }, false, @intCast(i));
-            try t.expect(d == .retry and d.retry >= 1500 and d.retry <= 30000);
+            try t.expect(d == .retry and d.retry >= 1500 and d.retry <= cap);
             clock += d.retry;
         }
         try t.expectEqual(c.Wire.sse, b.wire);

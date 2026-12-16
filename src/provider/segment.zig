@@ -8,9 +8,9 @@ pub const Mode = enum { auto, ws, sse };
 
 pub const Policy = struct {
     enabled: bool = true,
-    max_attempts: u8 = 8,
+    max_attempts: u8 = 11,
     initial_delay_ms: u32 = 1000,
-    max_delay_ms: u32 = 30000,
+    max_delay_ms: u32 = 60000,
     backoff_factor: f64 = 2,
     jitter: bool = true,
     respect_retry_after: bool = true,
