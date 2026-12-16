@@ -90,7 +90,7 @@ For the agent role, Hanu adds up to 32 KiB of the nearest `AGENTS.md` to the mod
 
 Set a model's `price` in the catalog, for example `{"version":1,"models":{"my-model":{"price":{"input":1.25,"cached_input":0.125,"output":10}}}}`. Prices are USD per million tokens; if `cached_input` is omitted, cached tokens use the `input` rate. `hanu model show ID` and `hanu model list -c id -c price` show configured prices. The meter and `/context` show `?` for unknown cost, `$0` for known zero, and a `~` prefix if the provider omitted cache usage.
 
-In the TUI, `/usage` (or `/cost`) opens a panel with two tabs. Session shows this session's cost, cache hit rate and tokens from the meter. Stats covers every session on this machine: a 52-week activity heatmap, then sessions, active days and per-model tokens, cost and share; `r` switches between all time, 7 days and 30 days. A model without a price shows `—` and a note to set one.
+In the TUI, `/usage` (or `/cost`) opens a panel with three tabs. Session shows this session's cost, cache hit rate and tokens from the meter. Agents lists this session's workers from the same ledger as `hanu usage --agents`, with a total; `r` reads it again. Stats covers every session on this machine: a 52-week activity heatmap, then sessions, active days and per-model tokens, cost and share; `r` switches between all time, 7 days and 30 days. A model without a price shows `—` and a note to set one.
 
 The TUI ships with four built-in themes: `main` (default), `moon`, `dawn` (Rosé Pine) and light `mist`. Select one via `hanu --theme dawn`, `HANU_THEME`, or `"theme": "dawn"`. Custom JSON palettes can be placed at `~/.config/hanu/themes/<name>.json` and reloaded live with `/theme <name>`.
 
