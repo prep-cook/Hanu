@@ -413,12 +413,21 @@ fn plan(s: *View, c: m.Call) !*Block {
         };
         break :blk try s.newCard(c.call_id);
     };
+    const description = c.args.description orelse "";
+    if (!mem.eql(u8, b.description, description)) {
+        const text = try s.a.dupe(u8, description);
+        b.preview_cols = null;
+        s.invalidate(s.calls.items[b.ordinal - 1]);
+        s.a.free(b.description);
+        b.description = text;
+    }
     if (!mem.eql(u8, b.cmd, c.args.command)) {
         const cmd = try s.a.dupe(u8, c.args.command);
         b.preview_cols = null;
         s.invalidate(s.calls.items[b.ordinal - 1]);
         s.a.free(b.cmd);
         b.cmd = cmd;
+        b.cmd_doc.reset();
         // An override or a preceding tool in the same batch can make the
         // execution directory unknowable. Never rebase a historical command.
         if (c.args.cwd == null and b.ordinal == s.batch_start + 1 and b.base.len == 0)

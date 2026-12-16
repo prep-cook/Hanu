@@ -49,6 +49,10 @@ pub const Block = struct {
     doc: Doc = .{},
     id: []const u8 = "",
     cmd: []const u8 = "",
+    /// The call's `description`, its title instead of `Bash(cmd)` when set.
+    description: []const u8 = "",
+    /// The command under a described title, filled when first shown.
+    cmd_doc: Doc = .{},
     state: m.CallState = .queued,
     expanded: bool = false,
     log_incomplete: bool = false,
@@ -76,8 +80,10 @@ pub const Block = struct {
 
     pub fn free(b: *Block, a: A) void {
         b.doc.deinit(a);
+        b.cmd_doc.deinit(a);
         a.free(b.id);
         a.free(b.cmd);
+        a.free(b.description);
         a.free(b.base);
         if (b.original_user) |text| a.free(text);
         b.preview.deinit(a);
@@ -317,6 +323,9 @@ pub fn secs(a: A, ms: u64) ![]const u8 {
 const elbow_x = 2;
 const body_x = 5;
 const head_x = 7; // first column of the command inside `Bash(`
+const cmd_x = body_x + 2; // the command after `$ ` under a described title
+/// Command lines under a described title before `…`.
+const cmd_lines = 3;
 
 const ok_lines = 5;
 /// Changed files listed under a summary before `+N files`.
@@ -683,12 +692,35 @@ pub fn layout(b: *Block, c: Ctx, width: u16, cwd: []const u8) !void {
     };
     if (b.kind != .bash) return;
     const suffix = try compact(b, c) orelse "";
-    const cols = width -| head_x -| 1 -| theme.width(suffix);
-    if (b.preview_cols == cols) return;
-    const text = try command.preview(c.a, b.cmd, 0, b.base, c.home, cols);
-    b.preview.clearRetainingCapacity();
-    try b.preview.appendSlice(c.gpa, text);
-    b.preview_cols = cols;
+    // A described title starts at column 2; `Bash(cmd)` leaves room for `)`.
+    const cols = if (b.description.len != 0) width -| 2 -| theme.width(suffix) else width -| head_x -| 1 -| theme.width(suffix);
+    if (b.preview_cols != cols) {
+        const text = if (b.description.len != 0)
+            try cut(c.a, try Doc.single(c.a, b.description), cols)
+        else
+            try command.preview(c.a, b.cmd, 0, b.base, c.home, cols);
+        b.preview.clearRetainingCapacity();
+        try b.preview.appendSlice(c.gpa, text);
+        b.preview_cols = cols;
+    }
+    if (!commandShown(b, c)) return;
+    if (b.cmd_doc.text.items.len == 0) try b.cmd_doc.replace(c.gpa, b.cmd);
+    // One column stays free for the `…` after the last line shown.
+    try b.cmd_doc.layout(c.gpa, width -| cmd_x -| 1);
+}
+
+/// Whether `⎿ $ cmd` rows follow the title: under a description, and in the
+/// Ctrl+O view whenever the title cuts the command.
+fn commandShown(b: *const Block, c: Ctx) bool {
+    if (b.description.len != 0) return true;
+    return (b.expanded or c.fold == .expanded) and mem.endsWith(u8, b.preview.items, kit.glyph.ellipsis);
+}
+
+/// Rows of the command under the title: the first three, all in the Ctrl+O view.
+fn commandRows(b: *const Block, c: Ctx) usize {
+    if (!commandShown(b, c)) return 0;
+    const n = docLines(&b.cmd_doc);
+    return if (b.expanded or c.fold == .expanded) n else @min(n, cmd_lines);
 }
 
 fn thoughtOpen(b: *const Block, c: Ctx) bool {
@@ -705,7 +737,7 @@ fn top(b: *const Block) usize {
 
 fn bodyCount(b: *const Block, c: Ctx) !usize {
     return switch (b.kind) {
-        .bash => (try bashBody(b, c)).count(),
+        .bash => commandRows(b, c) + (try bashBody(b, c)).count(),
         .thought => if (thoughtOpen(b, c)) b.lines() else 0,
         .header => rowsOf(b),
         .assistant => b.lines() + @intFromBool(b.incomplete != null),
@@ -846,15 +878,38 @@ fn paintBash(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
         const color = dot.color;
         _ = pal.write(w, y, 0, dot.glyph, .{ .fg = color });
         const live = b.state == .queued or b.state == .not_started;
-        var x = pal.write(w, y, 2, "Bash", .{ .fg = if (live) pal.muted else pal.text, .bold = !live });
-        x = pal.write(w, y, x, "(", .{ .fg = pal.muted });
-        x = pal.write(w, y, x, b.preview.items, .{ .fg = if (live) pal.muted else pal.tool_cmd });
-        x = pal.write(w, y, x, ")", .{ .fg = pal.muted });
+        var x: u16 = 2;
+        if (b.description.len != 0) {
+            x = pal.write(w, y, x, b.preview.items, .{ .fg = if (live) pal.muted else pal.text, .bold = !live });
+        } else {
+            x = pal.write(w, y, x, "Bash", .{ .fg = if (live) pal.muted else pal.text, .bold = !live });
+            x = pal.write(w, y, x, "(", .{ .fg = pal.muted });
+            x = pal.write(w, y, x, b.preview.items, .{ .fg = if (live) pal.muted else pal.tool_cmd });
+            x = pal.write(w, y, x, ")", .{ .fg = pal.muted });
+        }
         if (try compact(b, c)) |suffix| _ = pal.write(w, y, x, suffix, .{ .fg = if (b.state == .ok) pal.muted else color });
         return;
     }
-    const p = try bashBody(b, c);
-    if (j - 1 < p.count()) paintBody(c, w, y, &b.doc, p, j - 1);
+    const shown = commandRows(b, c);
+    if (j - 1 < shown) return commandRow(b, c, w, y, j - 1, shown);
+    var p = try bashBody(b, c);
+    if (shown != 0) p.elbow = false;
+    if (j - 1 - shown < p.count()) paintBody(c, w, y, &b.doc, p, j - 1 - shown);
+}
+
+/// Row `i` of the command under a described title: `⎿  $ ` before the
+/// first, and `…` after the last one shown when more follow.
+fn commandRow(b: *const Block, c: Ctx, w: v.Window, y: u16, i: usize, shown: usize) void {
+    const pal = c.pal;
+    if (i == 0) {
+        _ = kit.dim(pal, w, y, elbow_x, kit.glyph.elbow);
+        _ = kit.dim(pal, w, y, body_x, "$");
+    }
+    const out = theme.strip(w, cmd_x, w.width);
+    const row = b.cmd_doc.rows.items[i];
+    b.cmd_doc.paint(pal, out, y, row, .{ .fg = pal.tool_cmd }, null);
+    if (i + 1 == shown and shown < docLines(&b.cmd_doc))
+        _ = kit.dim(pal, out, y, theme.width(b.cmd_doc.text.items[row.start..row.end]), kit.glyph.ellipsis);
 }
 
 /// The text a reader can select on row `j`, or null for chrome and labels.
@@ -862,9 +917,20 @@ pub fn selectable(b: *const Block, c: Ctx, width: u16, j: usize) !?Selection.Row
     if (b.kind == .bash) {
         if (j == 0) {
             if (b.preview.items.len == 0) return null;
-            return .{ .text = b.preview.items, .x = head_x, .limit = width };
+            return .{ .text = b.preview.items, .x = if (b.description.len != 0) 2 else head_x, .limit = width };
         }
-        return selectBody(&b.doc, try bashBody(b, c), j - 1, width);
+        const shown = commandRows(b, c);
+        if (j - 1 < shown) {
+            var content = Selection.Row.fromDoc(&b.cmd_doc, j - 1) orelse return null;
+            if (j == 1) {
+                content.join = null;
+                content.skipped = &.{};
+            }
+            content.x = cmd_x;
+            content.limit = width;
+            return if (content.x < content.limit) content else null;
+        }
+        return selectBody(&b.doc, try bashBody(b, c), j - 1 - shown, width);
     }
     if (b.files) |*f| return switch (spot(f, c, c.fold, j)) {
         .header => |file| if (file.shown.items.len == 0) null else .{ .text = file.shown.items, .x = indent(b), .limit = width },
@@ -1059,4 +1125,50 @@ test "the command is cut to one line and the elbow keeps wide and combining glyp
         try t.expectEqualStrings(glyph, w.readCell(40 - theme.width(glyph), 1).?.char.grapheme);
         try t.expectEqualStrings(glyph, w.readCell(5, 3).?.char.grapheme);
     }
+}
+
+test "a described call shows its description, then `$ cmd` cut at three lines, then the output" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    const c: Ctx = .{ .gpa = a, .a = a, .pal = pal };
+    var b = try testBash(a, "cd src\nls\nwc -l *.zig\nsort -n\nhead", .ok, 2);
+    b.description = try a.dupe(u8, "Count the lines of each source file");
+    const cell = try render(a, &b, c, 60);
+    const want = [_][]const u8{ "● Count the lines of each source file", "  ⎿  $ cd src", "       ls", "       wc -l *.zig…", "     row-1", "     row-2", "" };
+    try t.expectEqual(want.len, cell.len);
+    for (want, cell) |line, got| try t.expectEqualStrings(line, got);
+    try t.expectEqualStrings("Count the lines of each source file", (try selectable(&b, c, 60, 0)).?.text);
+    try t.expectEqualStrings("ls", (try selectable(&b, c, 60, 2)).?.text);
+    // The Ctrl+O view shows the whole command, then the whole output.
+    const all = try render(a, &b, .{ .gpa = a, .a = a, .pal = pal, .fold = .expanded }, 60);
+    try t.expectEqual(1 + 5 + 2 + 1, all.len);
+    try t.expectEqualStrings("       head", all[5]);
+    try t.expectEqualStrings("     row-1", all[6]);
+    // A long line wraps; three rows and `…` show, the rest in Ctrl+O.
+    var long = try testBash(a, "printf '%s\\n' alpha beta gamma delta epsilon zeta eta theta iota kappa", .ok, 0);
+    long.description = try a.dupe(u8, "Print the Greek letters");
+    const wrapped = try render(a, &long, c, 30);
+    try t.expectEqual(1 + 3 + 1 + 1, wrapped.len);
+    try t.expect(mem.endsWith(u8, wrapped[3], kit.glyph.ellipsis) and theme.width(wrapped[3]) <= 30);
+    try t.expectEqualStrings("     (no output) · 1.2s", wrapped[4]);
+    try t.expect((try render(a, &long, .{ .gpa = a, .a = a, .pal = pal, .fold = .expanded }, 30)).len > wrapped.len);
+    // A failure keeps its label and tail under the command.
+    var fail = try testBash(a, "zig build test", .failed, 8);
+    fail.code = 1;
+    fail.description = try a.dupe(u8, "Run the tests");
+    const failed = try render(a, &fail, c, 60);
+    for ([_][]const u8{ "● Run the tests", "  ⎿  $ zig build test", "     exit 1", "     … +2 earlier lines (ctrl+o to expand)", "     row-3" }, failed[0..5]) |line, got| try t.expectEqualStrings(line, got);
+    // The live area keeps a finished call to one row; queued calls too.
+    b.preview_cols = null;
+    try t.expectEqualStrings("● Count the lines of each source file · exit 0 · 1.2s", (try render(a, &b, .{ .gpa = a, .a = a, .pal = pal, .fold = .live }, 60))[0]);
+    var queued = try testBash(a, "make", .queued, 0);
+    queued.description = try a.dupe(u8, "Build");
+    try t.expectEqualStrings("○ Build", (try render(a, &queued, c, 60))[0]);
+    // No description, or an empty one, keeps `Bash(cmd)`.
+    var plain = try testBash(a, "ls", .ok, 1);
+    try t.expectEqualStrings("● Bash(ls)", (try render(a, &plain, c, 60))[0]);
+    try t.expectEqualStrings("  ⎿  row-1", (try render(a, &plain, c, 60))[1]);
 }
