@@ -320,6 +320,8 @@ test "Chat refusal overrides success, clears previews, charges usage and suppres
         ,
         \\{"id":"r","choices":[{"index":0,"delta":{"refusal":"no","content":"hidden"},"finish_reason":"stop"}]}
         ,
+        \\{"id":"r","choices":[{"index":0,"delta":{"refusal":"no"},"finish_reason":"vendor_block"}]}
+        ,
         \\{"id":"r","choices":[{"index":0,"message":{"refusal":"no"},"finish_reason":"tool_calls"}]}
         ,
     }) |raw| {

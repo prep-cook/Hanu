@@ -412,7 +412,8 @@ pub const Stream = struct {
     fn apply(s: *Stream, choice: Object, shielded: bool, reported: bool) !common.Update {
         const d = try object(choice, "delta");
         const message = try object(choice, "message");
-        const finish = if (try string(choice, "finish_reason")) |reason| std.meta.stringToEnum(Finish, reason) orelse return error.InvalidFinish else null;
+        const finish_name = try string(choice, "finish_reason");
+        const finish = if (finish_name) |reason| std.meta.stringToEnum(Finish, reason) else null;
         if (try refused(d) or try refused(message) or finish == .content_filter or finish == .sensitive) {
             s.refused = true;
             s.seen = true;
@@ -420,6 +421,7 @@ pub const Stream = struct {
             s.ready = &.{};
         }
         if (s.refused) return .none;
+        if (finish_name != null and finish == null) return error.InvalidFinish;
         if (s.finish != null) {
             if (reported and finish == null and d.count() == 0 and message.count() == 0) return .none;
             return error.InvalidFinish;
