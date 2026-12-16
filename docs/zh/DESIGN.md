@@ -199,7 +199,7 @@ graph TB
 
 `meta.json` 的遥测字段是 `status`（状态标签）、`turn_count`、`usage`（含 `cost_microusd`）、`context_edits`、`cwd`；初始模型名在 `session_init`。恢复时先验证日志、已发布边界和环境指纹，再修复半行并按所选谱系重建投影和遥测。
 
-注册批将最多四项 `pending_bg`（槽号、ID、来源 epoch/head/分支、超时、命令摘要、取消标记）和 head 一次发布，之后才启动。无活动 Guard 和前台 intent、head 已闭合时按槽批量提交纯结果，与移除对应 pending 同一发布点。普通提交不清后台。如果 `model_turn` 记录缺少 `model` 字段，日志就无法通过哈希校验。
+注册批将最多四项 `pending_bg`（槽号、ID、来源 epoch/head/分支、超时、命令摘要、取消标记）和 head 一次发布，之后才启动。无活动 Guard 和前台 intent、head 已闭合时按槽批量提交纯结果，与移除对应 pending 同一发布点。普通提交不清后台。如果 `model_turn` 记录缺少 `model` 字段，日志就无法通过哈希校验。遇到 `RecordHashMismatch` 时，`--resume` 提示日志可能已损坏或由旧版 Hanu 写入，建议新建会话。
 
 `hanu session log <sid>` 只按项目路径定位会话，不加载模型/重试配置，不用凭据。它读取 meta，顺扫并校验日志至已发布 head，再按父链从根输出 JSONL；**不是 O(1) 查询**，不会修日志尾部、改草稿或占用写锁。
 

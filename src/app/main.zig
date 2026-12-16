@@ -294,14 +294,13 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
             .take_log = takeLog,
             .flush_log = flushLog,
         }, out, args) catch |err| {
-            if (err == error.BaseEnvironmentMismatch) return environmentMismatch(arena, id, json, out);
             // Theme loading precedes session initialization. Only rmdir
             // our own still-empty directory, never a --resume target.
             if (err == error.InvalidTheme and session == null) {
                 dir.deleteFile(init.io, runtime.inventory.name_file) catch {};
                 root.?.deleteDir(init.io, id) catch {};
             }
-            return err;
+            return sessionFailure(arena, id, json, out, err);
         };
         try out.flush();
         return 0;
@@ -317,10 +316,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
         .handoff_note = parsed.handoff_note orelse cfg.settings.handoff_note,
         .out = out,
         .err = err_writer,
-    }) catch |err| {
-        if (err == error.BaseEnvironmentMismatch) return environmentMismatch(arena, id, json, out);
-        return err;
-    };
+    }) catch |err| sessionFailure(arena, id, json, out, err);
 }
 
 /// Whether this run starts the TUI; `tty` already folds in a build without it.
@@ -343,10 +339,14 @@ fn sameProject(want: ?[]const u8, session_root: ?[]const u8) bool {
     return std.mem.eql(u8, project, std.Io.Dir.path.basename(root));
 }
 
-fn environmentMismatch(arena: std.mem.Allocator, id: []const u8, json: bool, out: *std.Io.Writer) !u8 {
-    const msg = try arena.print("session {s}: a compared environment variable changed (e.g. PATH, HOME or an API key); restore it or start a new session", .{id});
+fn sessionFailure(arena: std.mem.Allocator, id: []const u8, json: bool, out: *std.Io.Writer, err: anyerror) !u8 {
+    const msg = switch (err) {
+        error.BaseEnvironmentMismatch => try arena.print("session {s}: a compared environment variable changed (e.g. PATH, HOME or an API key); restore it or start a new session", .{id}),
+        error.RecordHashMismatch => try arena.print("session {s} cannot be resumed (RecordHashMismatch): the journal is damaged or was written by an older Hanu; start a new session", .{id}),
+        else => return err,
+    };
     std.log.err("{s}", .{msg});
-    if (json) try headless.writeStartMessage(out, error.BaseEnvironmentMismatch, msg);
+    if (json) try headless.writeStartMessage(out, err, msg);
     return 1;
 }
 

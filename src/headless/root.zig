@@ -911,7 +911,8 @@ fn drive(c: *Controller, launch: Launch, control: ?rt.Command, mask: *const posi
 pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, cwd: []const u8, opts: rt.Options, launch: Launch) !u8 {
     var started = false;
     return runSession(gpa, io, dir, env, cwd, opts, launch, &started) catch |err| {
-        if (err == error.WriteFailed or err == error.BaseEnvironmentMismatch) return err;
+        if (err == error.WriteFailed or err == error.BaseEnvironmentMismatch or
+            (!started and launch.resumed and err == error.RecordHashMismatch)) return err;
         std.log.warn("{t}", .{err});
         if (!started and launch.json) {
             try writeStartError(launch.out, err);

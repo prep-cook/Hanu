@@ -90,9 +90,19 @@ def frozen():
     mismatch = invoke(env, 'advisor', *resume, code=1, error='RoleMismatch')
     assert json.loads(mismatch.stdout)['start_error']['code'] == 'RoleMismatch'
     assert image() == before
-    rejected = invoke(env, *resume, code=1, error='RecordHashMismatch')
+    for args in (('--resume', sid), resume):
+        rejected = invoke(env, *args, code=1, error=f'session {sid} cannot be resumed')
+        assert 'older Hanu' in rejected.stderr and 'start a new session' in rejected.stderr
+        if '--json-events' in args:
+            failure = json.loads(rejected.stdout)['start_error']
+            assert failure['code'] == 'RecordHashMismatch' and failure['message'] in rejected.stderr
+        assert image() == before
+    journal = sd / 'session.jsonl'
+    journal.write_bytes(FROZEN['session.jsonl'].replace(b'8759a588', b'9759a588', 1))
+    damaged = image()
+    rejected = invoke(env, *resume, code=1, error='damaged')
     assert json.loads(rejected.stdout)['start_error']['code'] == 'RecordHashMismatch'
-    assert image() == before
+    assert image() == damaged
     invoke(env, 'session', 'rm', sid)
     print('PASS pre-model journal rejected without repairing the torn tail', flush=True)
 
