@@ -24,7 +24,9 @@ assert os.getcwd() == '/' and os.getpgrp() == os.getpid()
 assert literal == 'a b; $(false) *'
 assert os.environ['PATH'] == '/bin:/user/bin' and os.environ['HOME'] == '/user'
 assert os.environ['TOKEN'] == 'a b=$' and 'MCP_TOKEN' not in os.environ
-assert set(os.environ) <= {'PATH', 'HOME', 'TOKEN', 'LC_CTYPE', '__CF_USER_TEXT_ENCODING'}
+# macOS /usr/bin/python3 is an xcrun shim that adds its own variables after exec.
+shim = {'CPATH', 'LIBRARY_PATH', 'MANPATH', 'SDKROOT'} if sys.platform == 'darwin' else set()
+assert set(os.environ) <= {'PATH', 'HOME', 'TOKEN', 'LC_CTYPE', '__CF_USER_TEXT_ENCODING'} | shim
 if os.path.isdir('/proc/self/fd'):
     assert not any(int(fd) > 2 and os.path.exists('/proc/self/fd/' + fd)
                    for fd in os.listdir('/proc/self/fd'))
