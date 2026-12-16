@@ -662,7 +662,7 @@ fn charge(r: *Runtime, job: *ModelJob) void {
             .failed => |*f| &f.partial,
         };
         turn.model = r.opts.model;
-        if (usage) |u| turn.usage = u;
+        if (out.* == .complete) turn.usage = usage.?;
         break :blk out.* == .complete;
     } else |_| false;
     const u = usage orelse return;
@@ -1770,6 +1770,25 @@ test "reported usage on failed and incomplete attempts overrides status and char
 }
 
 const ledgerOpts: Options = .{ .model = "fixture", .session_id = "sid", .link = .{ .url = "http://fixture.invalid", .key = "fixture" } };
+
+test "failed usage counts toward run limits but not the partial journal entry" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var opts = ledgerOpts;
+    opts.price = .{ .input = m.Price.scale, .output = m.Price.scale };
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var job: ModelJob = undefined;
+    job.sent = .init(true);
+    job.out = .{ .failed = .{ .why = .{ .kind = .incomplete }, .partial = .{ .status = .incomplete }, .usage = .{ .input_tokens = 3, .output_tokens = 1 } } };
+    r.charge(&job);
+    const partial = (try job.out).failed.partial;
+    try t.expectEqual(4, r.spend.cost_microusd.?);
+    try t.expectEqualStrings(opts.model, partial.model);
+    try t.expectEqualDeep(m.MeterSnapshot{}, partial.usage);
+}
 
 test "each charge replaces one private run file; resume preserves the previous exit" {
     const t = std.testing;
