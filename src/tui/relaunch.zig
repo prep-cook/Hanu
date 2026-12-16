@@ -11,10 +11,10 @@ const eql = std.mem.eql;
 
 /// Options of an interactive run that take no value; every other option
 /// takes one. A test in src/app/cli.zig keeps this in step with the parser.
-pub const switches = [_][]const u8{ "-c", "--continue", "--json-events", "--hard-limits", "--no-handoff", "--handoff-note", "--no-handoff-note", "--store", "--no-store", "--auto-retry", "--no-auto-retry" };
+pub const switches = [_][]const u8{ "-c", "--continue", "--fork", "--json-events", "--hard-limits", "--no-handoff", "--handoff-note", "--no-handoff-note", "--store", "--no-store", "--auto-retry", "--no-auto-retry" };
 
 /// What chose or started the session being left.
-const chosen = [_][]const u8{ "-c", "--continue", "--resume", "--resume-project", "-n", "--name", "--session-id", "-p" };
+const chosen = [_][]const u8{ "-c", "--continue", "--fork", "--resume", "--resume-project", "-n", "--name", "--session-id", "-p" };
 
 /// Whether `word` after a bare `--resume` is its session id: never a word
 /// that starts with a dash. src/app/cli.zig applies the same rule.
@@ -88,6 +88,7 @@ test "relaunch keeps every flag and replaces only what chose or started the sess
             &.{ "/opt/hanu", "-C", "/work/proj", "--base-url", "http://gw/v1", "--api-key-env", "WORK_KEY", "--hard-limits", "--model", "gpt-6.2-sol", "--resume", "next" },
         },
         .{ &.{ "hanu", "-c", "--effort", "high", "--store" }, &.{ "/opt/hanu", "--effort", "high", "--store", "--resume", "next" } },
+        .{ &.{ "hanu", "-c", "--fork", "--theme", "light" }, &.{ "/opt/hanu", "--theme", "light", "--resume", "next" } },
         .{ &.{ "hanu", "--resume", "prev", "--theme", "light", "--", "-starts with a dash" }, &.{ "/opt/hanu", "--theme", "light", "--resume", "next" } },
         .{ &.{ "hanu", "agent", "--session-id", "fixed", "hello", "--max-turns", "5" }, &.{ "/opt/hanu", "--max-turns", "5", "--resume", "next" } },
         .{ &.{"hanu"}, &.{ "/opt/hanu", "--resume", "next" } },

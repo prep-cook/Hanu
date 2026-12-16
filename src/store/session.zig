@@ -1,4 +1,4 @@
-//! Exclusive journal writer; a checksummed line is one closed batch. Only meta publishes it.
+//! Exclusive journal writer; meta publishes node batches before their optional file annotations.
 
 const std = @import("std");
 const Io = std.Io;
@@ -36,12 +36,15 @@ pub const Registration = struct { slot: u8, id: []const u8, timeout_s: u32, comm
 pub const Delta = struct { new: []const Registration = &.{}, cancel: u4 = 0 };
 pub const Settlement = struct { token: m.task.Token, result: m.BackgroundResult };
 
+pub const Fork = struct { session: []const u8 };
+
 pub const Meta = struct {
     role: ?m.Role = null,
     env_hash_version: u8 = 1,
     git_branch: []const u8 = "",
     git_worktree: []const u8 = "",
     git_common_dir: []const u8 = "",
+    fork: ?Fork = null,
 
     head: m.NodeId,
     branch: []const u8,
@@ -64,6 +67,11 @@ pub const Meta = struct {
     usage: m.MeterSnapshot = .{},
     context_edits: u64 = 0,
     cwd: []const u8 = "",
+
+    pub fn published(meta: *const Meta, id: m.NodeId) bool {
+        if (meta.record_tip) |tip| if (@backingInt(id) > @backingInt(tip)) return false;
+        return std.sort.binarySearch(m.NodeId, meta.unpublished, id, orderId) == null;
+    }
 
     fn setGit(meta: *Meta, git: m.GitLaunch) void {
         meta.git_branch = git.git_branch;
@@ -92,7 +100,144 @@ pub const Meta = struct {
     }
 };
 
-pub const Record = struct { hash: []const u8, nodes: []const m.EventNode };
+/// The journal and JSON export share this header. Patch bytes never enter either.
+pub const TurnFiles = struct {
+    head: m.NodeId,
+    state: @FieldType(m.TurnFiles, "state"),
+    reason: ?[]const u8,
+    truncated: bool,
+    files: []const File,
+
+    pub const File = struct {
+        path: []const u8,
+        status: @FieldType(m.TurnFiles.File, "status"),
+        added: ?u64,
+        deleted: ?u64,
+        reason: ?[]const u8,
+
+        fn less(_: void, left: File, right: File) bool {
+            return mem.lessThan(u8, left.path, right.path);
+        }
+    };
+
+    const max_files = 200;
+    const max_bytes = 64 * 1024;
+
+    fn validate(f: TurnFiles) !void {
+        if (f.files.len > max_files) return error.RecordTooLarge;
+        if (f.state != .ok and (f.files.len != 0 or f.truncated)) return error.InvalidTurnFiles;
+        switch (f.state) {
+            .ok => if (f.reason != null) return error.InvalidTurnFiles,
+            .unavailable => if ((f.reason orelse return error.InvalidTurnFiles).len == 0) return error.InvalidTurnFiles,
+            .not_git => if (!mem.eql(u8, f.reason orelse "", "not a Git work tree")) return error.InvalidTurnFiles,
+        }
+        for (f.files, 0..) |file, i| {
+            if (i != 0 and !File.less({}, f.files[i - 1], file)) return error.InvalidTurnFiles;
+            if (mem.findScalar(u8, file.path, 0) != null) return error.InvalidTurnFiles;
+            var parts = mem.splitScalar(u8, file.path, '/');
+            while (parts.next()) |part| if (part.len == 0 or mem.eql(u8, part, ".") or mem.eql(u8, part, "..")) return error.InvalidTurnFiles;
+        }
+    }
+
+    fn hash(f: TurnFiles, a: A) !m.BlobHash {
+        const canon = try std.json.Stringify.valueAlloc(a, .{ .turn_files = f }, .{});
+        defer a.free(canon);
+        return m.BlobHash.of(canon);
+    }
+
+    fn encode(a: A, value: m.TurnFiles) ![]const u8 {
+        const files = try a.alloc(File, value.files.len);
+        for (files, value.files) |*out, in| out.* = .{
+            .path = in.path,
+            .status = in.status,
+            .added = in.added,
+            .deleted = in.deleted,
+            .reason = in.reason,
+        };
+        mem.sort(File, files, {}, File.less);
+        var f: TurnFiles = .{ .head = value.head, .state = value.state, .reason = value.reason, .truncated = value.truncated, .files = &.{} };
+        // Count JSON escaping and the envelope, including the fixed-width hash.
+        var buf: [256]u8 = undefined;
+        var size = Io.Writer.Discarding.init(&buf);
+        try std.json.Stringify.value(Record{ .hash = &zero_hash.hex(), .nodes = &.{}, .turn_files = f }, .{}, &size.writer);
+        for (files, 0..) |file, i| {
+            if (i == max_files) break;
+            if (i != 0) try size.writer.writeByte(',');
+            try std.json.Stringify.value(file, .{}, &size.writer);
+            if (size.fullCount() > max_bytes) break;
+            f.files = files[0 .. i + 1];
+        }
+        if (f.files.len < files.len) f.truncated = true;
+        const h = try f.hash(a);
+        return std.json.Stringify.valueAlloc(a, Record{ .hash = &h.hex(), .nodes = &.{}, .turn_files = f }, .{});
+    }
+};
+
+pub const Record = struct {
+    hash: []const u8,
+    nodes: []const m.EventNode,
+    turn_files: ?TurnFiles = null,
+
+    pub fn parse(a: A, line: []const u8) !Record {
+        return std.json.parseFromSliceLeaky(Record, a, line, .{ .allocate = .alloc_always });
+    }
+
+    pub fn verify(r: Record, a: A, bytes: usize, index: anytype) !void {
+        const digest = if (r.turn_files) |f| blk: {
+            if (r.nodes.len != 0) return error.InvalidTurnFiles;
+            if (bytes > TurnFiles.max_bytes) return error.RecordTooLarge;
+            try f.validate();
+            break :blk try f.hash(a);
+        } else blk: {
+            if (r.nodes.len == 0) return error.EmptyBatch;
+            const canon = try std.json.Stringify.valueAlloc(a, r.nodes, .{});
+            defer a.free(canon);
+            break :blk m.BlobHash.of(canon);
+        };
+        if (!mem.eql(u8, r.hash, &digest.hex())) return error.RecordHashMismatch;
+        if (r.turn_files) |f| {
+            const end = try BatchEnd.published(index, f.head) orelse return error.InvalidTurnHead;
+            if (f.head == .root or !end.foreground) return error.InvalidTurnHead;
+            if (end.annotated) return error.DuplicateTurnFiles;
+        }
+    }
+};
+
+/// Enough of a verified batch to check annotations without retaining its nodes.
+pub const BatchEnd = struct {
+    parent: ?m.NodeId,
+    foreground: bool,
+    annotated: bool = false,
+
+    pub fn init(nodes: []const m.EventNode) BatchEnd {
+        return .{
+            .parent = nodes[0].parent_id,
+            .foreground = switch (nodes[nodes.len - 1].kind) {
+                .model_turn, .tool_exec => true,
+                else => false,
+            },
+        };
+    }
+
+    fn published(index: anytype, id: m.NodeId) !?BatchEnd {
+        const end = index.batchEnd(id) orelse return null;
+        // Inventory can still verify the journal when it cannot read meta.json.
+        const meta: ?Meta = index.meta;
+        const md = meta orelse return end;
+        if (!md.published(id)) return null;
+        if (md.unpublished.len == 0) return end;
+        // Each batch starts at a previous boundary, even on inactive branches.
+        var child = id;
+        var parent = end.parent;
+        while (parent) |p| {
+            if (@backingInt(p) >= @backingInt(child) or !md.published(p)) return error.InvalidMeta;
+            child = p;
+            parent = (index.batchEnd(p) orelse return error.InvalidMeta).parent;
+        }
+        return end;
+    }
+};
+
 pub const Origin = enum { human, background };
 
 pub const Guard = struct {
@@ -116,10 +261,11 @@ dir: Io.Dir,
 blobs: Io.Dir,
 working: Io.Dir,
 journal: Io.File,
-resident: std.heap.ArenaAllocator,
+resident: std.ArrayList(std.heap.ArenaAllocator.State) = .empty,
 meta_mem: std.heap.ArenaAllocator,
 nodes: std.ArrayList(m.EventNode) = .empty,
 ends: std.ArrayList(m.NodeId) = .empty,
+turn_files: std.AutoHashMapUnmanaged(m.NodeId, void) = .empty,
 meta: Meta = .{
     .head = .root,
     .branch = "main",
@@ -161,16 +307,17 @@ fn handles(a: A, io: Io, parent: Io.Dir, mode: enum { create, recover, inspect }
         .journal = journal,
         .blobs = blobs,
         .working = working,
-        .resident = .init(a),
         .meta_mem = .init(a),
     };
 }
 
 pub fn close(s: *Session) void {
+    s.turn_files.deinit(s.gpa);
     s.ends.deinit(s.gpa);
     s.nodes.deinit(s.gpa);
     s.meta_mem.deinit();
-    s.resident.deinit();
+    for (s.resident.items) |state| state.promote(s.gpa).deinit();
+    s.resident.deinit(s.gpa);
     s.working.close(s.io);
     s.blobs.close(s.io);
     s.journal.close(s.io);
@@ -243,10 +390,7 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, git: m.GitLaunch, base_env_hash: m.Blo
     if (!std.meta.eql(expected, try meta.identity())) return error.RoleMismatch;
     // Validate every complete record and the selected reference BEFORE repairing the torn tail.
     const checked = try s.validate(a, tmp, meta, base_env_hash);
-    if (checked.scan.end != checked.scan.good) {
-        try s.journal.setLength(io, checked.scan.good);
-        try s.journal.sync(io);
-    }
+    if (checked.scan.end != checked.scan.good) try s.repairTail(checked.scan.good);
     var next = meta;
     next.setGit(git);
     next.unpublished = checked.excluded;
@@ -260,6 +404,19 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, git: m.GitLaunch, base_env_hash: m.Blo
     return s;
 }
 
+/// Check the immutable first record before reserving a fork, without locking the writer.
+pub fn checkEnvironment(a: A, io: Io, dir: Io.Dir, hash: m.BlobHash) !void {
+    var s = try handles(a, io, dir, .inspect);
+    defer s.close();
+    _ = try s.scanJournal(a, .root, null);
+    try s.checkRoot(hash);
+}
+
+fn checkRoot(s: *const Session, hash: ?m.BlobHash) !void {
+    if (s.nodes.items.len == 0) return error.MissingSessionInit;
+    if (hash) |h| if (!s.nodes.items[0].kind.session_init.base_env_hash.eql(h)) return error.BaseEnvironmentMismatch;
+}
+
 /// Recovery's checks of a stored session, without repairing anything. A null base hash
 /// skips the one check that depends on the caller's environment.
 fn validate(s: *Session, a: A, tmp: A, meta: Meta, base_env_hash: ?m.BlobHash) !struct {
@@ -268,10 +425,9 @@ fn validate(s: *Session, a: A, tmp: A, meta: Meta, base_env_hash: ?m.BlobHash) !
     snap: c.WorkingSnapshot,
     epoch: m.Epoch,
 } {
-    const scan = try s.scanJournal(a, null);
-    if (s.nodes.items.len == 0) return error.MissingSessionInit;
-    if (base_env_hash) |h| if (!s.nodes.items[0].kind.session_init.base_env_hash.eql(h)) return error.BaseEnvironmentMismatch;
     s.meta = meta;
+    const scan = try s.scanJournal(a, null, null);
+    try s.checkRoot(base_env_hash);
     if (meta.record_tip) |tip| if (!s.recordEnd(tip)) return error.InvalidMeta;
     var excluded: std.ArrayList(m.NodeId) = .empty;
     for (meta.unpublished) |id| {
@@ -314,16 +470,116 @@ pub fn verify(a: A, io: Io, dir: Io.Dir) !void {
     _ = try s.validate(a, ar.allocator(), try readMeta(s.meta_mem.allocator(), io, s.dir), null);
 }
 
+/// Retain the validated relative path for the launcher's single diagnostic.
+pub const ForkFailure = struct {
+    path: [Io.Dir.max_path_bytes]u8 = undefined,
+    len: usize = 0,
+};
+
+/// Copy one publication without taking the journal lock. The launcher owns the
+/// new directory until the frontend starts, including cleanup on failure.
+pub fn fork(a: A, io: Io, src: Io.Dir, sid: []const u8, dst: Io.Dir, failure: *ForkFailure) !void {
+    var ar = std.heap.ArenaAllocator.init(a);
+    defer ar.deinit();
+    var meta = try readMeta(ar.allocator(), io, src);
+    if (meta.intents.len != 0 or meta.pending_bg.len != 0) return error.UnsettledEffects;
+
+    var dest = try handles(a, io, dst, .create);
+    defer dest.close();
+    try dest.copyPrefix(src, meta, failure);
+    meta.fork = .{ .session = sid };
+    meta.setGit(.{});
+    try dest.writeMeta(meta);
+    try verify(a, io, dst);
+}
+
+// Release the source tree before verify loads the destination tree.
+fn copyPrefix(dest: *Session, src: Io.Dir, meta: Meta, failure: *ForkFailure) !void {
+    var source = try handles(dest.gpa, dest.io, src, .inspect);
+    defer source.close();
+    source.meta = meta;
+    // Meta follows journal sync. Its record_tip, not the selected head or EOF,
+    // fixes the stable prefix across all branches, including unpublished holes.
+    _ = try source.scanJournal(dest.gpa, meta.record_tip, dest.journal);
+    if (meta.record_tip) |tip| if (!source.recordEnd(tip)) return error.InvalidMeta;
+    try dest.journal.sync(dest.io);
+    for (source.nodes.items) |node| switch (node.kind) {
+        .model_turn => |turn| for (turn.opaque_blobs) |h| try source.linkBlob(dest, h),
+        .context_edit => |edit| try source.linkBlob(dest, edit.snapshot_blob),
+        .tool_exec => |tool| if (tool.spill_path) |path| try source.copyArchive(dest, path, tool.total_bytes, failure),
+        .background_result => |bg| if (bg.archive) |path| try source.copyArchive(dest, path, bg.saved_bytes, failure),
+        else => {},
+    };
+    // context_hash identifies a projection, not necessarily a stored blob.
+    // Never read working/context.jsonl: it may already be a live draft.
+    source.linkBlob(dest, meta.context_hash) catch |err| {
+        if (err != error.FileNotFound) return err;
+        const snap = try source.snapshot(source.meta_mem.allocator());
+        if (!(try dest.putBlob(snap.bytes)).eql(meta.context_hash)) return error.InvalidHead;
+    };
+    try fs.syncDir(dest.blobs);
+}
+
+fn linkBlob(s: *const Session, dst: *Session, h: m.BlobHash) !void {
+    const name = h.hex();
+    // Blobs are immutable. verify() checks linked node references on disk.
+    s.blobs.hardLink(&name, dst.blobs, &name, s.io, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.PathAlreadyExists => return,
+        error.FileNotFound => return err,
+        else => {
+            const bytes = try s.getBlob(s.gpa, h);
+            defer s.gpa.free(bytes);
+            try fs.atomic(s.io, dst.blobs, &name, bytes);
+        },
+    };
+    if (s.meta.context_hash.eql(h)) s.gpa.free(try dst.getBlob(s.gpa, h));
+}
+
+fn copyArchive(s: *const Session, dst: *Session, path: []const u8, size: u64, failure: *ForkFailure) !void {
+    const io = s.io;
+    const input = try s.openArchive(path);
+    defer input.close(io);
+    // Foreground paths may be absolute. Only use the leaf openArchive validated.
+    const sub = if (mem.startsWith(u8, path, "artifacts/bg/")) "artifacts/bg" else "artifacts";
+    const dir = try dst.dir.createDirPathOpen(io, sub, .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true, .follow_symlinks = false } });
+    defer dir.close(io);
+    const leaf = Io.Dir.path.basename(path);
+    const output = try dir.createFile(io, leaf, .{ .exclusive = true, .permissions = fs.private });
+    defer output.close(io);
+    var buf: [64 * 1024]u8 = undefined;
+    var offset: u64 = 0;
+    while (offset < size) {
+        const n = try input.readPositional(io, &.{buf[0..@min(buf.len, size - offset)]}, offset);
+        if (n == 0) break;
+        try output.writeStreamingAll(io, buf[0..n]);
+        offset += n;
+    }
+    if (offset != size or try input.length(io) != size) {
+        failure.len = (try std.fmt.bufPrint(&failure.path, "{s}/{s}", .{ sub, leaf })).len;
+        return error.ArchiveSizeMismatch;
+    }
+    try output.sync(io);
+    try fs.syncDir(dir);
+}
+
 const Scan = struct { end: u64, good: u64 };
 
-fn scanJournal(s: *Session, a: A, until: ?m.NodeId) !Scan {
+fn scanJournal(s: *Session, a: A, until: ?m.NodeId, copy: ?Io.File) !Scan {
     var offset: u64 = 0;
     var good: u64 = 0;
     var buf: [16384]u8 = undefined;
     var line: std.ArrayList(u8) = .empty;
     defer line.deinit(a);
-    while (true) {
-        const n = try s.journal.readPositional(s.io, &.{&buf}, offset);
+    // A complete line can still be rolled back until the writer finishes syncing.
+    // Hold the directory lock only to pin EOF, not while copying history.
+    const end = if (copy != null) blk: {
+        const lock = try s.lockAnnotations(.shared);
+        defer lock.unlock(s.io);
+        break :blk try s.journal.length(s.io);
+    } else std.math.maxInt(u64);
+    var trailing = false;
+    while (offset < end) {
+        const n = try s.journal.readPositional(s.io, &.{buf[0..@min(end - offset, buf.len)]}, offset);
         if (n == 0) break;
         offset += n;
         var rest = buf[0..n];
@@ -333,9 +589,24 @@ fn scanJournal(s: *Session, a: A, until: ?m.NodeId) !Scan {
             if (len > max_record - line.items.len) return error.RecordTooLarge;
             try line.appendSlice(a, rest[0..len]);
             if (lf == null) break;
-            try s.ingest(line.items);
+            var record = std.heap.ArenaAllocator.init(s.gpa);
+            defer record.deinit();
+            const r = Record.parse(record.allocator(), line.items) catch |err| {
+                // Beyond the pinned tip only recognizable annotations belong to the fork.
+                if (trailing and err != error.OutOfMemory) return .{ .end = offset, .good = good };
+                return err;
+            };
+            if (trailing and r.nodes.len != 0) return .{ .end = offset, .good = good };
+            try s.ingest(&record, r, line.items.len);
+            if (copy) |file| {
+                try file.writePositionalAll(s.io, line.items, good);
+                try file.writePositionalAll(s.io, "\n", good + line.items.len);
+            }
             good += line.items.len + 1;
-            if (until) |head| if (s.ends.items[s.ends.items.len - 1] == head) return .{ .end = offset, .good = good };
+            if (until) |head| if (s.ends.items[s.ends.items.len - 1] == head) {
+                if (copy == null) return .{ .end = offset, .good = good };
+                trailing = true;
+            };
             line.clearRetainingCapacity();
             rest = rest[len + 1 ..];
         }
@@ -353,7 +624,7 @@ pub fn writeLog(a: A, io: Io, dir: Io.Dir, w: *Io.Writer) !void {
     const tmp = ar.allocator();
     const meta = try readMeta(tmp, io, s.dir);
     s.meta = meta;
-    _ = try s.scanJournal(a, meta.head);
+    _ = try s.scanJournal(a, meta.head, null);
     try s.checkPublished(meta.head);
     for (try s.tree().lineage(tmp, meta.head)) |node| {
         try std.json.Stringify.value(node.*, .{}, w);
@@ -366,17 +637,19 @@ fn advance(e: m.Epoch) !m.Epoch {
 }
 
 pub fn boundary(s: *const Session, id: m.NodeId) bool {
-    if (s.meta.record_tip) |tip| if (@backingInt(id) > @backingInt(tip)) return false;
-    return s.recordEnd(id) and std.sort.binarySearch(m.NodeId, s.meta.unpublished, id, orderId) == null;
+    return s.recordEnd(id) and s.meta.published(id);
 }
 
 fn checkPublished(s: *const Session, head: m.NodeId) !void {
-    if (!s.boundary(head)) return error.InvalidMeta;
-    // Parents strictly precede their children. Below the watermark the only
-    // possible holes are explicit exclusions, including on inactive branches.
-    if (s.meta.unpublished.len == 0) return;
-    var walk = s.tree().ancestors(head);
-    while (try walk.next()) |n| if (s.recordEnd(n.id) and !s.boundary(n.id)) return error.InvalidMeta;
+    _ = try BatchEnd.published(s, head) orelse return error.InvalidMeta;
+}
+
+fn batchEnd(s: *const Session, id: m.NodeId) ?BatchEnd {
+    const i = std.sort.binarySearch(m.NodeId, s.ends.items, id, orderId) orelse return null;
+    const start = if (i == 0) 0 else @backingInt(s.ends.items[i - 1]) + 1;
+    var end = BatchEnd.init(s.nodes.items[start .. @backingInt(id) + 1]);
+    end.annotated = s.turn_files.contains(id);
+    return end;
 }
 
 fn orderId(a: m.NodeId, b: m.NodeId) std.math.Order {
@@ -506,7 +779,6 @@ fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
         defer ar.deinit();
         switch (n.kind) {
             .model_turn => |turn| {
-                for (turn.opaque_blobs) |h| _ = try s.getBlob(ar.allocator(), h);
                 if (turn.status == .completed) pending = turn.tool_calls;
             },
             .tool_exec => |tool| {
@@ -531,14 +803,55 @@ fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
     if (pending.len != 0) return error.UnclosedCalls;
 }
 
-fn ingest(s: *Session, line: []const u8) !void {
-    const r = try std.json.parseFromSliceLeaky(Record, s.resident.allocator(), line, .{ .allocate = .alloc_always });
-    const canon = try std.json.Stringify.valueAlloc(s.gpa, r.nodes, .{});
-    defer s.gpa.free(canon);
-    if (!mem.eql(u8, r.hash, &m.BlobHash.of(canon).hex())) return error.RecordHashMismatch;
+fn ingest(s: *Session, record: *std.heap.ArenaAllocator, r: Record, bytes: usize) !void {
+    try r.verify(s.gpa, bytes, s);
+    if (r.turn_files) |f| return s.turn_files.put(s.gpa, f.head, {});
+    // Only node batches lend strings to the session tree.
+    try s.resident.append(s.gpa, record.state);
+    record.state = .init;
     try s.nodes.appendSlice(s.gpa, r.nodes);
     try s.checkNodes(r.nodes);
     try s.ends.append(s.gpa, r.nodes[r.nodes.len - 1].id);
+}
+
+// Borrow the session directory descriptor. The journal itself stays exclusively
+// locked by its writer for the whole session, including during a live fork.
+fn lockAnnotations(s: *const Session, mode: Io.File.Lock) !Io.File {
+    const file: Io.File = .{ .handle = s.dir.handle, .flags = .{ .nonblocking = false } };
+    try file.lock(s.io, mode);
+    return file;
+}
+
+/// A failed annotation never rolls back the already published turn.
+pub fn appendTurnFiles(s: *Session, value: m.TurnFiles) !void {
+    if (!s.usable) return error.ReopenRequired;
+    var ar = std.heap.ArenaAllocator.init(s.gpa);
+    defer ar.deinit();
+    const line = try TurnFiles.encode(ar.allocator(), value);
+    const lock = try s.lockAnnotations(.exclusive);
+    defer lock.unlock(s.io);
+    const offset = try s.journal.length(s.io);
+    try s.ingest(&ar, try Record.parse(ar.allocator(), line), line.len);
+    s.writeLine(line, offset) catch |err| {
+        s.repairTail(offset) catch {
+            s.usable = false;
+            // A failed truncate can leave the entire line, including its newline.
+            if ((s.journal.length(s.io) catch return err) == offset + line.len + 1) return err;
+        };
+        _ = s.turn_files.remove(value.head);
+        return err;
+    };
+}
+
+fn repairTail(s: *Session, offset: u64) !void {
+    try s.journal.setLength(s.io, offset);
+    try s.journal.sync(s.io);
+}
+
+fn writeLine(s: *Session, line: []const u8, offset: u64) !void {
+    try s.journal.writePositionalAll(s.io, line, offset);
+    try s.journal.writePositionalAll(s.io, "\n", offset + line.len);
+    try s.journal.sync(s.io);
 }
 
 fn writeMeta(s: *Session, meta: Meta) !void {
@@ -564,13 +877,17 @@ pub fn setStatus(s: *Session, state: std.meta.Tag(m.ProgramStatus)) !void {
 }
 
 fn publish(s: *Session, a: A, nodes: []const m.EventNode, proposed: Meta) !m.Budget {
+    // Check new private refs at publication. Recovery must allow rewinding past a damaged blob.
+    for (nodes) |node| if (node.kind == .model_turn) {
+        for (node.kind.model_turn.opaque_blobs) |h| s.gpa.free(try s.getBlob(s.gpa, h));
+    };
     const head = nodes[nodes.len - 1].id;
     const snap = try s.project(a, .{ .nodes = s.nodes.items, .pending = nodes }, head);
     if (!snap.closed) return error.OpenTurn;
     if (snap.bytes.len + 128 * proposed.pending_bg.len > c.max_bytes) return error.ContextTooLarge;
     const canon = try std.json.Stringify.valueAlloc(a, nodes, .{});
     const h = m.BlobHash.of(canon);
-    const line = try std.json.Stringify.valueAlloc(a, Record{ .hash = &h.hex(), .nodes = nodes }, .{});
+    const line = try std.json.Stringify.valueAlloc(a, .{ .hash = &h.hex(), .nodes = nodes }, .{});
     if (line.len > max_record) return error.RecordTooLarge;
     var next = proposed;
     next.record_tip = head;
@@ -578,11 +895,10 @@ fn publish(s: *Session, a: A, nodes: []const m.EventNode, proposed: Meta) !m.Bud
     const prepared = try s.preparePoint(a, next, snap);
     // Validate and reserve before any journal write. On uncertain I/O, stop instead of retrying effects.
     errdefer s.usable = false;
-    try s.ingest(line);
-    const offset = try s.journal.length(s.io);
-    try s.journal.writePositionalAll(s.io, line, offset);
-    try s.journal.writePositionalAll(s.io, "\n", offset + line.len);
-    try s.journal.sync(s.io);
+    var record = std.heap.ArenaAllocator.init(s.gpa);
+    defer record.deinit();
+    try s.ingest(&record, try Record.parse(record.allocator(), line), line.len);
+    try s.writeLine(line, try s.journal.length(s.io));
     try s.point(prepared, snap);
     return snap.budget;
 }

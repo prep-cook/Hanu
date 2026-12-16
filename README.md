@@ -26,19 +26,22 @@ By default Hanu connects to the OpenAI Responses API at `http://127.0.0.1:8317/v
 
 ```sh
 hanu                                    # Start TUI in default agent role; accepts an optional first message
-hanu advisor                            # Start TUI in Advisor role (~/.config/hanu/advisor.md, /bg & background tasks)
+hanu advisor                            # Start TUI in Advisor role (~/.config/hanu/advisor.md, background tasks on Responses)
 hanu -p 'Explain how to run the tests'  # Final answer on stdout; diagnostics on stderr
-hanu probe                              # auto probes both WS and SSE; missing key: SKIP (exit 77), no request sent
+hanu probe                              # Responses: WS and SSE by default. Chat: SSE only
 hanu model list --refresh               # Query and cache gateway models alongside local capability metadata
 hanu skill list                         # List local Skills without making a model request
+hanu mcp ls                             # List live tools from configured servers
+hanu mcp show SERVER TOOL               # Inspect a tool's input schema
+hanu mcp call SERVER TOOL '{}'          # Call a tool that takes no arguments
 hanu config show                        # Show each setting and the layer that set it
 ```
 
-`probe` makes one attempt per selected transport; with credentials present, any failed probe exits `1` (never `SKIP`).
+`probe` reads the model catalog and makes one attempt per selected transport. Without a key it prints `SKIP` and exits `77` without sending a request. Any failed check exits `1`.
 
 ## Commands and keys
 
-`hanu agent --help` and `hanu advisor --help` list all flags (`--effort` is an alias for `--reasoning-effort`); `hanu help OBJECT` covers `session`, `model`, `skill` and `config`; `hanu help task` covers background tasks. Every `list` and `show` prints a table; add `-f json` for scripts and `-c COLUMN` (repeatable) to choose columns. `hanu config set KEY VALUE` writes the user config; `--project` writes `.hanu/config.json` and refuses the user-only keys listed under Configuration.
+`hanu agent --help` and `hanu advisor --help` list all flags (`--effort` is an alias for `--reasoning-effort`); `hanu help OBJECT` covers `session`, `model`, `skill`, `mcp` and `config`; `hanu help mcp [ACTION]` lists the MCP commands or explains one action; `hanu help task` covers background tasks. Every `list` and `show` prints a table; add `-f json` for scripts and `-c COLUMN` (repeatable) to choose columns. `hanu config set KEY VALUE` writes the user config; `--project` writes `.hanu/config.json` and refuses the user-only keys listed under Configuration.
 
 | Goal | In the TUI |
 |---|---|
@@ -49,18 +52,22 @@ hanu config show                        # Show each setting and the layer that s
 | Bash logs | `Ctrl+P` opens Pager for a single call or `/logs` for multiple calls. In `/logs`, `f` filters failures/anomalies, `/` filters live, `↑`/`↓` selects, `Enter` opens, `c` views the full command and `b`/`Esc` returns. In Pager, `/` searches and `Home`/`End` jumps to the first/last 512 KiB. |
 | Copy and links | In the main view, mouse selection and `Cmd`/`Ctrl`-click on links are the terminal's own. In full-window views, left-drag, double-click or triple-click copies via OSC 52 on release, and `y` copies the selection or loaded text; `/copy`, `/copy code` and `/copy bash` copy the latest answer, code fence or full Bash output. `Ctrl`+click opens links (`open` on macOS, `xdg-open` on Linux, falling back to OSC 52 copy over SSH/headless). |
 | Branch and recover | `/rewind` opens the boundary picker (`Enter` confirms), `/rewind ID` jumps directly, `/branch NAME [ID]` creates or switches branches, `/clear` returns to root and `/ack-effects` unlocks pending crash effects. |
-| Advisor background tasks | Interactive `hanu advisor` only: the model stages `hanu task watch --timeout-s N -- '<cmd>'` (N is required, 1–86400), `task ls` and `task cancel ID` from Bash across up to 4 isolated slots with budgeted auto-wake (6 requests per human cycle + rapid-exit circuit breaker). Inspect or stop with `/bg [ls\|cancel ID\|cancel all]`; view archives with `/pager bg-…`. A worker Hanu started this way uses its own key: set the user-only `worker_api_key_env` (or `HANU_WORKER_API_KEY_ENV`) to the name of the variable that holds it. Bash can read that key, the parent key never reaches Bash, and workers do not pass it on. |
+| Advisor background tasks | Interactive `hanu advisor` on Responses only: the model stages `hanu task watch --timeout-s N -- '<cmd>'` (N is required, 1–86400), `task ls` and `task cancel ID` from Bash across up to 4 isolated slots with budgeted auto-wake (6 requests per human cycle + rapid-exit circuit breaker). Inspect or stop with `/bg [ls\|cancel ID\|cancel all]`; view archives with `/pager bg-…`. A worker Hanu started this way uses its own key: set the user-only `worker_api_key_env` (or `HANU_WORKER_API_KEY_ENV`) to the name of the variable that holds it. Bash can read that key, the parent key never reaches Bash, and workers do not pass it on. |
 | Control, themes and help | `/retry` checks status, `/retry on` / `/retry off` toggles automatic retries and `/segment` resets the connection segment. While busy, `Esc` / `Ctrl+C` or `/cancel` cancels (an open `/` popup takes `Esc` first); when idle, `Ctrl+C` clears the draft, and double `Ctrl+C` within 1.5 s on an empty prompt or `/exit` exits. `/theme` cycles built-in and user themes, or `/theme NAME` selects/reloads directly (local redraw only, works while busy). `/image PATH` previews a local image without writing it to model context; local Markdown images in assistant replies render automatically. `/` opens the grouped command popup (`Tab` completes, `Enter` runs, `Esc` closes); `/skill NAME` requests an indexed Skill; `/help` shows shortcuts. |
 
 ## Sessions and resume
 
 Run `hanu --resume <sid>` from the original launch directory to resume a session, or `hanu -c` to continue the newest one there. `-C DIR` (placed first) acts as if Hanu started in `DIR`. The session role and launch environment fingerprint must match; the fingerprint includes `PATH` and `HOME` but excludes terminal, pane, window and connection variables such as `TERM`, `TMUX_PANE`, `WINDOWID` and `SSH_CONNECTION`. `-n NAME` names a new session and `--session-id ID` picks its ID.
 
+To try another approach without changing the original conversation, run `hanu --resume <sid> --fork` or `hanu -c --fork`. The new session starts from the published history, even if the original is still open. `-n NAME` and `--session-id ID` apply to the new session. **Both sessions edit the same files.** Wait for pending commands and background tasks to finish before forking.
+
 If a crash leaves pending foreground or background effects (`EffectsUnknown`), inspect the workspace and external processes and run `/ack-effects` to unlock (no automatic rerun).
 
 `hanu usage --agents [SID]` lists worker runs and totals in micro-USD. Omit `SID` inside Hanu Bash. `--max-cost` includes reported worker costs.
 
 `hanu session list` shows this directory's sessions, newest activity first; `session show <sid>` shows one. `session log <sid>` scans and verifies the published lineage up to `head` read-only and outputs JSONL without loading model/retry config or credentials. `session export <sid> [-f json|md]` reports executed commands with exit codes, usage and the last answer without a model call, marking any journal line that fails verification as incomplete. `session rm <sid>` and `session prune --older 30d` never delete a running or starting session. Sessions are stored at `${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`; relative `XDG_DATA_HOME` is ignored, and without an absolute `HOME` persistence is unavailable.
+
+`hanu session export <sid> -f json` includes `changed_files` for turns on the selected history. Each entry reports net worktree changes, including concurrent edits, by session `head`. `ok` with an empty `files` list means no changes if `truncated` is false. `unavailable` and `not_git` explain why there is no list. A missing entry means Hanu has no record for that turn. Export reads the journal without running Git. It includes paths and line counts, not patches. Markdown and run-wide handoffs keep their own formats.
 
 In the TUI, `/resume` lists this directory's sessions, newest first, two lines each: the name or first message, then the last activity, role, journal size, `bg` while background tasks are pending, and the state. Typing searches and `Esc` clears the search; `Space` previews the whole transcript; `Enter` ends this session and continues the selected one in the same terminal; `Ctrl+R` renames the selected session; `Ctrl+A` switches between this directory and all projects; `Esc` on an empty search closes. The current session, sessions another Hanu holds (`in use`) and sessions launched in another environment (`other env`) cannot be chosen; one taken or broken after the list opened is caught on `Enter`, and this session goes on. The new process keeps this launch's flags and starts another project's session in its launch directory. `/rename NAME` names the current session; `/rename` shows the name.
 
@@ -80,17 +87,67 @@ When `stop_reason` is not `done`, Hanu exports JSON and Markdown to the session'
 
 ## Configuration
 
-Precedence is **CLI > `HANU_*` environment > `.hanu/config.json` > user config > built-in defaults**. User config is read from absolute `$XDG_CONFIG_HOME/hanu/config.json`, otherwise `$HOME/.config/hanu/config.json` (requires an absolute `HOME`). Optional static model metadata lives in `~/.config/hanu/models.json` and `.hanu/models.json`.
+Precedence is **CLI > `HANU_*` environment > `.hanu/config.json` > user config > built-in defaults**. User config is read from absolute `$XDG_CONFIG_HOME/hanu/config.json`, otherwise `$HOME/.config/hanu/config.json` (requires an absolute `HOME`). The optional user catalog `models.json` goes beside the user config. `.hanu/models.json` overrides individual fields for matching model IDs.
 
 Override the gateway, model, reasoning effort, context window or soft budget via `HANU_BASE_URL`, `HANU_MODEL`, `HANU_REASONING_EFFORT`, `HANU_CONTEXT_WINDOW`, `HANU_CONTEXT_BUDGET`, or CLI flags.
 
-Trust boundary: Hanu loads `.hanu/config.json` from the launch directory without a trust prompt. Project configuration can never set `base_url`, `api_key_env`, `extra_headers` or `aa_api_key_env`: every command that reads one of these keys rejects a non-null project value with `InvalidConfig`, and commands that do not read it ignore it. Only user config, `HANU_*` environment variables and CLI flags override their built-in defaults (`aa_api_key_env` has `HANU_AA_API_KEY_ENV` but no CLI flag). Project configuration can still change the Skills directories, and `bash` runs with the current user's privileges, with no per-command approval prompt or built-in sandbox. Inspect unfamiliar project configs before supplying credentials.
+Trust boundary: Hanu loads `.hanu/config.json` from the launch directory without a trust prompt. Project configuration can never set `base_url`, `api_key_env`, `extra_headers`, `worker_api_key_env`, `mcp_servers` or `aa_api_key_env`: every command that reads one of these keys rejects a non-null project value with `InvalidConfig`, and commands that do not read it ignore it. Only user config can set `mcp_servers`. Other protected keys may have environment or flag overrides (`aa_api_key_env` and `worker_api_key_env` have environment overrides but no CLI flags). Hanu reserves `Authorization`, `x-api-key` and `anthropic-version` regardless of case. Project configuration can still change the Skills directories, and `bash` runs with the current user's privileges, with no per-command approval prompt or built-in sandbox. Inspect unfamiliar project configs before supplying credentials.
 
 For the agent role, Hanu adds up to 32 KiB of the nearest `AGENTS.md` to the model prompt at session start and on `--resume`. The search starts at the launch directory and stops at the Git worktree root (or the filesystem root outside Git); Advisor skips the search.
+
+### Use a local MCP server
+
+**Even `ls` runs local programs as you, without a sandbox.** Configure only servers you trust. Bash can read MCP credentials, and server output can enter the session archive. The model runs these commands through Bash, its only tool. No model API key is required for the MCP CLI.
+
+For example, suppose `/opt/bin/notes` is a stdio server with an `echo` tool. Export `MCP_NOTES_TOKEN` before starting Hanu if the server needs a token. `config set` replaces the entire server map. Omit `env` if no token is needed.
+
+```sh
+hanu config set mcp_servers '{"notes":{"transport":"stdio","command":"/opt/bin/notes","args":["--stdio"],"env":{"TOKEN":"MCP_NOTES_TOKEN"}}}'
+hanu mcp ls
+hanu mcp show notes echo
+hanu mcp call notes echo '{"text":"hello"}'
+hanu mcp call notes echo '{"text":"hello"}' -f json -c tool -c content
+```
+
+Use an absolute executable path. Hanu passes arguments literally in `/` and forwards only `PATH`, `HOME` and explicit bindings. Map each target to an `MCP_` variable name, never a secret value. `config get mcp_servers` shows only server names and transports. A missing or empty binding makes that server unavailable. Every command contacts servers live over stdio. There is no cache or HTTP transport.
+
+`call` prints text even on a pipe. Use `-f json` for typed content or `-c` to select fields. For a tool named `-echo`, use `hanu mcp show notes -- -echo`. Partial lists and tool errors still print results but exit `1`. If a reply is lost, check what happened before calling again.
+
+### Model catalog: DeepSeek and GLM
+
+Set `api` and `profile` in `models.json`. Hanu never infers either from a model ID or the gateway's `/models` list. If `api` is absent or `"unknown"`, Hanu warns and uses Responses. Chat Completions requires a `deepseek` or `glm` profile. Other APIs do not accept `profile`.
+
+```json
+{
+  "version": 1,
+  "models": {
+    "deepseek-flash": {"api": "chat_completions", "profile": "deepseek", "default_effort": "high"},
+    "deepseek-v4-pro": {"api": "chat_completions", "profile": "deepseek", "default_effort": "high"},
+    "glm-5.3": {"api": "chat_completions", "profile": "glm", "default_effort": "high"},
+    "glm-5.4": {"api": "chat_completions", "profile": "glm", "default_effort": "high"}
+  }
+}
+```
+
+Choose one trusted base URL per run. Export the corresponding Bearer token in `HANU_API_KEY` or the variable named by `--api-key-env`. The profile never sets the destination. Use `base_url` in the user config, `HANU_BASE_URL` or `--base-url`. Hanu preserves proxy paths and appends `/chat/completions` once.
+
+```sh
+hanu model list --offline -c id -c api -c profile
+hanu probe --model deepseek-flash --base-url https://api.deepseek.com --api-key-env DEEPSEEK_API_KEY
+hanu probe --model glm-5.4 --base-url https://api.z.ai/api/paas/v4 --api-key-env GLM_API_KEY
+```
+
+Chat uses SSE for `transport: "auto"` or `"sse"`. `"ws"` and `store: true` cause `InvalidConfig`. Both profiles enable thinking. Use `--effort low|high|max` (default `high`). `hanu model show ID` shows the profile and its source.
+
+**Chat reasoning is stored in plaintext** under the session's `blobs/` directory. Hanu omits private reasoning when switching APIs, endpoints or models. Notes and edited rows can replay without reasoning. Chat does not support Advisor background tasks: `/bg` returns `TaskUnavailable`. If the selected history contains background results, resume on Responses or rewind before those results.
+
+### Pricing and usage
 
 Set a model's `price` in the catalog, for example `{"version":1,"models":{"my-model":{"price":{"input":1.25,"cached_input":0.125,"output":10}}}}`. Prices are USD per million tokens; if `cached_input` is omitted, cached tokens use the `input` rate. `hanu model show ID` and `hanu model list -c id -c price` show configured prices. The meter and `/context` show `?` for unknown cost, `$0` for known zero, and a `~` prefix if the provider omitted cache usage.
 
 In the TUI, `/usage` (or `/cost`) opens a panel with three tabs. Session shows this session's cost, cache hit rate and tokens from the meter. Agents lists this session's workers from the same ledger as `hanu usage --agents`, with a total; `r` reads it again. Stats covers every session on this machine: a 52-week activity heatmap, then sessions, active days and per-model tokens, cost and share; `r` switches between all time, 7 days and 30 days. A model without a price shows `—` and a note to set one.
+
+### Themes
 
 The TUI ships with four built-in themes: `main` (default), `moon`, `dawn` (Rosé Pine) and light `mist`. Select one via `hanu --theme dawn`, `HANU_THEME`, or `"theme": "dawn"`. Custom JSON palettes can be placed at `~/.config/hanu/themes/<name>.json` and reloaded live with `/theme <name>`.
 

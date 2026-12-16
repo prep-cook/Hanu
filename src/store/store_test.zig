@@ -309,7 +309,7 @@ test "unpublished complete batch is not the head; pending intent means effects u
     try t.expectError(error.EffectsUnknown, s.begin(a, .human));
 }
 
-test "complete corruption, invalid parents, missing or altered blobs fail closed" {
+test "recovery rejects journal corruption and invalid parents but defers private blob reads" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -333,9 +333,14 @@ test "complete corruption, invalid parents, missing or altered blobs fail closed
     try tmp.dir.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = journal });
     const path = try a.print("blobs/{s}", .{h.hex()});
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "corrupt" });
-    try t.expectError(error.BlobMismatch, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{}));
-    try tmp.dir.deleteFile(t.io, path);
-    try t.expectError(error.FileNotFound, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{}));
+    for ([_]anyerror{ error.BlobMismatch, error.FileNotFound }) |err| {
+        if (err == error.FileNotFound) try tmp.dir.deleteFile(t.io, path);
+        var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
+        defer s.close();
+        try t.expectError(err, s.getBlob(a, h));
+        const g = try s.begin(a, .human);
+        try t.expectError(err, s.commit(g, &.{.{ .model_turn = .{ .opaque_blobs = &.{h} } }}, 1));
+    }
     const bad = [_]m.EventNode{.{ .id = .root, .parent_id = .root, .kind = .{ .session_init = init() } }};
     const bytes = try std.json.Stringify.valueAlloc(a, bad, .{});
     const record = try a.print("{{\"hash\":\"{s}\",\"nodes\":{s}}}\n", .{ m.BlobHash.of(bytes).hex(), bytes });
@@ -1759,4 +1764,679 @@ test "100 interleaved registrations, cancellations and settlements reuse only fo
         try t.expect(ids.remove(node.kind.background_result.id));
     };
     try t.expectEqual(0, ids.count());
+}
+
+test "fork takes only the published prefix and its assets across branches without touching the writer" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var failure: S.ForkFailure = .{};
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const src = try tmp.dir.createDirPathOpen(t.io, "live", .{});
+    defer src.close(t.io);
+    const dst = try tmp.dir.createDirPathOpen(t.io, "copy", .{});
+    defer dst.close(t.io);
+    var s = try S.create(t.allocator, t.io, src, .{ .git_branch = "old", .git_worktree = "/old", .git_common_dir = "/old/.git" }, init(), .advisor);
+    defer s.close();
+    const token = try register(&s, a, null);
+    s.claim(token);
+    var buf: [128]u8 = undefined;
+    const bg = try m.task.archivePath(&buf, task_id);
+    const file = try S.createBackgroundArchive(t.io, src, task_id);
+    defer file.close(t.io);
+    try file.writeStreamingAll(t.io, "log");
+    _ = try s.commitBackground(&.{.{ .token = token, .result = .{
+        .id = task_id,
+        .origin_head = token.origin_head,
+        .branch_ref = &token.branch.hex(),
+        .status = .exited,
+        .exit_code = 0,
+        .duration_ms = 5,
+        .observed_bytes = 10,
+        .saved_bytes = 3,
+        .archive = bg,
+        .log_incomplete = true,
+    } }}, false);
+    const g = try s.begin(a, .human);
+    try fs.atomic(t.io, s.working, "context.jsonl", note);
+    const secret = try s.putBlob("secret");
+    const path = try a.print("artifacts/3-{s}.log", .{m.BlobHash.of("call").hex()});
+    try src.writeFile(t.io, .{ .sub_path = path, .data = "raw" });
+    try s.markIntent(g, .{ .call_id = "call" });
+    const main = try s.commit(g, &.{
+        .{ .model_turn = .{ .opaque_blobs = &.{secret}, .tool_calls = &.{.{ .call_id = "call", .args = .{ .command = "true" } }} } },
+        .{ .tool_exec = .{ .call_id = "call", .exit_code = 0, .spill_path = try src.realPathFileAlloc(t.io, path, a), .total_bytes = 3 } },
+    }, 2);
+    try t.expect(main.diagnostic == null);
+    _ = try s.selectHead("side", .root, null);
+    _ = try s.commit(try s.begin(a, .human), &turn, 3);
+    var meta = try S.readMeta(a, t.io, src);
+    const baseline = (try s.snapshot(a)).bytes;
+    const hidden = try s.commit(try s.begin(a, .human), &turn, 4);
+    meta.record_tip = hidden.head;
+    meta.unpublished = &.{hidden.head};
+    meta.auto_used = 5;
+    meta.auto_tripped = true;
+    const prefix = try src.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+    _ = try s.commit(try s.begin(a, .human), &turn, 5);
+    try fs.atomic(t.io, s.dir, "meta.json", try std.json.Stringify.valueAlloc(a, meta, .{}));
+    try src.createDirPath(t.io, "agents/run");
+    try src.writeFile(t.io, .{ .sub_path = "agents/run/child.json", .data = "{}" });
+    try src.writeFile(t.io, .{ .sub_path = "working/todo.md", .data = "- [>] original" });
+    const paths = [_][]const u8{ "meta.json", "session.jsonl", "working/context.jsonl", "agents/run/child.json", path, bg, try a.print("blobs/{s}", .{secret.hex()}), try a.print("blobs/{s}", .{m.BlobHash.of(note).hex()}) };
+    var before: [paths.len]fs.Read = undefined;
+    for (paths, &before) |p, *r| r.* = try fs.bounded(a, t.io, src, p, 65536);
+    try S.fork(t.allocator, t.io, src, "live", dst, &failure);
+    for (paths, before) |p, r| try t.expectEqualDeep(r, try fs.bounded(a, t.io, src, p, 65536));
+    try S.verify(t.allocator, t.io, dst);
+    const copy = try S.readMeta(a, t.io, dst);
+    try t.expectEqualStrings("live", copy.fork.?.session);
+    try t.expectEqual(meta.head, copy.head);
+    try t.expectEqual(meta.epoch, copy.epoch);
+    try t.expectEqual(meta.record_tip, copy.record_tip);
+    try t.expectEqualDeep(meta.unpublished, copy.unpublished);
+    try t.expectEqualDeep(meta.branches, copy.branches);
+    try t.expect(copy.git_branch.len == 0 and copy.git_worktree.len == 0 and copy.git_common_dir.len == 0);
+    try t.expectEqualStrings(prefix, try dst.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
+    try t.expectError(error.FileNotFound, dst.statFile(t.io, "agents", .{}));
+    try t.expectError(error.FileNotFound, dst.statFile(t.io, "working/todo.md", .{}));
+    for (paths[4..], 4..) |p, i| {
+        try t.expectEqualStrings(before[i].bytes, try dst.readFileAlloc(t.io, p, a, .unlimited));
+        try t.expectEqual(i >= 6, (try src.statFile(t.io, p, .{})).inode == (try dst.statFile(t.io, p, .{})).inode);
+    }
+    var resumed = try S.recover(t.allocator, t.io, dst, .{ .git_branch = "new" }, init().base_env_hash, .{ .role = .advisor });
+    defer resumed.close();
+    try t.expectEqualStrings("new", resumed.meta.git_branch);
+    try t.expectEqualStrings(baseline, try resumed.getBlob(a, copy.context_hash));
+    try t.expect(resumed.meta.auto_used == 5 and resumed.meta.auto_tripped);
+    try t.expect(!resumed.boundary(hidden.head));
+    _ = try resumed.selectHead("main", main.head, null);
+}
+
+test "fork refuses live and unknown effects, never acknowledging them" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    for ([_]bool{ false, true }) |background| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var failure: S.ForkFailure = .{};
+        const dst = try tmp.dir.createDirPathOpen(t.io, "copy", .{});
+        defer dst.close(t.io);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
+        const a = ar.allocator();
+        if (background) s.claim(try register(&s, a, null)) else try s.markIntent(try s.begin(a, .human), .{ .call_id = "active" });
+        const before = try fs.bounded(a, t.io, tmp.dir, "meta.json", 8192);
+        try t.expect(!s.unknown());
+        try t.expectError(error.UnsettledEffects, S.fork(t.allocator, t.io, tmp.dir, "source", dst, &failure));
+        s.close();
+        try t.expectError(error.UnsettledEffects, S.fork(t.allocator, t.io, tmp.dir, "source", dst, &failure));
+        try t.expectEqualDeep(before, try fs.bounded(a, t.io, tmp.dir, "meta.json", 8192));
+    }
+}
+
+test "fork identifies a short archive and refuses a missing blob" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const src = try tmp.dir.createDirPathOpen(t.io, "source", .{});
+    defer src.close(t.io);
+    var s = try S.create(t.allocator, t.io, src, .{}, init(), .agent);
+    defer s.close();
+    const path = try a.print("artifacts/2-{s}.log", .{m.BlobHash.of("tool").hex()});
+    try src.createDirPath(t.io, "artifacts");
+    try src.writeFile(t.io, .{ .sub_path = path, .data = "short" });
+    const g = try s.begin(a, .human);
+    const h = try s.putBlob("secret");
+    try s.markIntent(g, .{ .call_id = "tool" });
+    _ = try s.commit(g, &.{
+        .{ .model_turn = .{ .opaque_blobs = &.{h}, .tool_calls = &.{.{ .call_id = "tool", .args = .{ .command = "true" } }} } },
+        .{ .tool_exec = .{ .call_id = "tool", .spill_path = path, .total_bytes = 6 } },
+    }, 0);
+    const dst = try tmp.dir.createDirPathOpen(t.io, "copy", .{});
+    defer dst.close(t.io);
+    var failure: S.ForkFailure = .{};
+    try t.expectError(error.ArchiveSizeMismatch, S.fork(t.allocator, t.io, src, "source", dst, &failure));
+    try t.expectEqualStrings(path, failure.path[0..failure.len]);
+    try s.blobs.deleteFile(t.io, &h.hex());
+    const other = try tmp.dir.createDirPathOpen(t.io, "other", .{});
+    defer other.close(t.io);
+    try t.expectError(error.FileNotFound, S.fork(t.allocator, t.io, src, "source", other, &failure));
+}
+
+test "fork without a watermark keeps all complete records but still verifies their hashes" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var failure: S.ForkFailure = .{};
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+    defer s.close();
+    _ = try s.commit(try s.begin(a, .human), &turn, 1);
+    _ = try s.selectHead("main", .root, null);
+    var meta = s.meta;
+    meta.record_tip = null;
+    try fs.atomic(t.io, s.dir, "meta.json", try std.json.Stringify.valueAlloc(a, meta, .{}));
+    const bytes = try s.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+    try s.journal.writePositionalAll(t.io, "partial", bytes.len);
+    const copy = try tmp.dir.createDirPathOpen(t.io, "copy", .{});
+    defer copy.close(t.io);
+    try S.fork(t.allocator, t.io, tmp.dir, "source", copy, &failure);
+    try t.expectEqualStrings(bytes, try copy.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
+    try t.expectEqual(null, (try S.readMeta(a, t.io, copy)).record_tip);
+    try s.journal.writePositionalAll(t.io, "HELLO", std.mem.find(u8, bytes, "hello").?);
+    const bad = try tmp.dir.createDirPathOpen(t.io, "bad", .{});
+    defer bad.close(t.io);
+    try t.expectError(error.RecordHashMismatch, S.fork(t.allocator, t.io, tmp.dir, "source", bad, &failure));
+}
+
+test "fork does not follow a blob symlink even if its target has the expected hash" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const src = try tmp.dir.createDirPathOpen(t.io, "source", .{});
+    defer src.close(t.io);
+    const dst = try tmp.dir.createDirPathOpen(t.io, "copy", .{});
+    defer dst.close(t.io);
+    var s = try S.create(t.allocator, t.io, src, .{}, init(), .agent);
+    defer s.close();
+    // The baseline reaches hardLink without a prior node reference opening it.
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const bytes = (try s.snapshot(ar.allocator())).bytes;
+    try s.blobs.writeFile(t.io, .{ .sub_path = "target", .data = bytes });
+    try s.blobs.symLink(t.io, "target", &s.meta.context_hash.hex(), .{});
+    var failure: S.ForkFailure = .{};
+    try t.expectError(error.NotRegular, S.fork(t.allocator, t.io, src, "source", dst, &failure));
+}
+
+// Build the wire payload independently, including the tag in the digest.
+fn filesLine(a: std.mem.Allocator, head: m.NodeId) ![]const u8 {
+    const payload = try std.json.Stringify.valueAlloc(a, .{ .turn_files = m.TurnFiles{ .head = head } }, .{});
+    return a.print("{{\"hash\":\"{s}\",\"nodes\":[],{s}\n", .{ m.BlobHash.of(payload).hex(), payload[1..] });
+}
+
+const CountBatches = struct {
+    count: usize = 0,
+
+    pub fn record(self: *@This(), nodes: []const m.EventNode) !void {
+        try t.expect(nodes.len > 0);
+        self.count += 1;
+    }
+};
+
+test "turn files rehashed against an unpublished batch fail recovery and stream but not later export" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var last: m.NodeId = undefined;
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+        defer s.close();
+        const hidden = (try s.commit(try s.begin(a, .human), &turn, 1)).head;
+        _ = try s.selectHead("main", .root, null);
+        try s.journal.writePositionalAll(t.io, try filesLine(a, hidden), try s.journal.length(t.io));
+        last = (try s.commit(try s.begin(a, .human), &turn, 2)).head;
+        try s.journal.writePositionalAll(t.io, try filesLine(a, last), try s.journal.length(t.io));
+        s.meta.unpublished = &.{hidden};
+        try t.expectError(error.InvalidTurnHead, s.appendTurnFiles(.{ .head = hidden }));
+        try fs.atomic(t.io, s.dir, "meta.json", try std.json.Stringify.valueAlloc(a, s.meta, .{}));
+    }
+    var log = std.Io.Writer.Allocating.init(a);
+    try t.expectError(error.InvalidTurnHead, S.writeLog(t.allocator, t.io, tmp.dir, &log.writer));
+    try t.expectError(error.InvalidTurnHead, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{}));
+    var count: CountBatches = .{};
+    try t.expect(!try S.inventory.stream(t.allocator, t.io, tmp.dir, &count));
+    const sv = try S.inventory.read(a, t.io, tmp.dir);
+    const e = try S.inventory.exportOf(a, "demo", &sv);
+    try t.expect(!e.complete);
+    try t.expectEqual(1, e.incomplete.len);
+    try t.expectEqual(3, e.incomplete[0].line);
+    try t.expectEqualStrings("InvalidTurnHead", e.incomplete[0].reason);
+    try t.expectEqualStrings("world", e.last_answer.?);
+    try t.expectEqual(1, e.changed_files.len);
+    try t.expectEqual(last, e.changed_files[0].head);
+}
+
+test "turn files fork retains both branches behind the tip, not a torn tail or the next batch" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+    defer s.close();
+    const main = (try s.commit(try s.begin(a, .human), &turn, 1)).head;
+    try s.appendTurnFiles(.{ .head = main });
+    _ = try s.selectHead("side", .root, null);
+    const side = (try s.commit(try s.begin(a, .human), &turn, 2)).head;
+    try s.appendTurnFiles(.{ .head = side });
+    _ = try s.selectHead("main", main, null);
+    const pinned = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
+    const prefix = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+    for ([_][]const u8{ "torn", "unparseable", "advanced" }, 0..) |name, i| {
+        try s.journal.setLength(t.io, prefix.len);
+        if (i == 1) try s.journal.writePositionalAll(t.io, "\x00\x00\x00\n", prefix.len);
+        if (i == 2) {
+            const next = (try s.commit(try s.begin(a, .human), &turn, 3)).head;
+            try s.appendTurnFiles(.{ .head = next });
+            try fs.atomic(t.io, s.dir, "meta.json", pinned);
+        }
+        try s.journal.writePositionalAll(t.io, "{\"torn", try s.journal.length(t.io));
+        const dst = try tmp.dir.createDirPathOpen(t.io, name, .{});
+        defer dst.close(t.io);
+        var failure: S.ForkFailure = .{};
+        try S.fork(t.allocator, t.io, tmp.dir, "source", dst, &failure);
+        try t.expectEqualStrings(prefix, try dst.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
+        var count: CountBatches = .{};
+        try t.expect(try S.inventory.stream(t.allocator, t.io, dst, &count));
+        try t.expectEqual(3, count.count);
+        var copy = try S.recover(t.allocator, t.io, dst, .{}, init().base_env_hash, .{});
+        defer copy.close();
+        for ([_]m.NodeId{ main, side }) |head| {
+            _ = try copy.selectHead(if (head == main) "main" else "side", head, null);
+            const sv = try S.inventory.read(a, t.io, dst);
+            const e = try S.inventory.exportOf(a, "demo", &sv);
+            try t.expect(e.complete);
+            try t.expectEqual(1, e.changed_files.len);
+            try t.expectEqual(head, e.changed_files[0].head);
+        }
+    }
+}
+
+test "turn files contribute to offline JSON but not Markdown, node logs or the run handoff" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+    defer s.close();
+    const head = (try s.commit(try s.begin(a, .human), &turn, 1)).head;
+    const facts: S.inventory.RunFacts = .{
+        .launch_path = "/",
+        .start_head = 0,
+        .stop_reason = .done,
+        .status = "done",
+        .effects_unknown = false,
+        .limits_crossed = &.{},
+        .usage = .{ .own = .{}, .children_cost_microusd = null, .elapsed_ms = 1 },
+        .changed_files = .{ .git_head_start = null, .git_head_end = null, .paths = &.{.{ .path = "preexisting", .status = "M", .preexisting = true }}, .truncated = false },
+    };
+    var output: [2][]const u8 = undefined;
+    for (&output, 0..) |*out, i| {
+        if (i != 0) try s.appendTurnFiles(.{ .head = head });
+        const sv = try S.inventory.read(a, t.io, tmp.dir);
+        const e = try S.inventory.exportOf(a, "demo", &sv);
+        const handoff = try S.inventory.handoffOf(a, "demo", &sv, facts);
+        var buf = std.Io.Writer.Allocating.init(a);
+        try S.inventory.render(&buf.writer, e, true);
+        try S.writeLog(t.allocator, t.io, tmp.dir, &buf.writer);
+        try std.json.Stringify.value(handoff, .{}, &buf.writer);
+        out.* = buf.written();
+        const json = try std.json.Stringify.valueAlloc(a, e, .{});
+        try t.expect(std.mem.find(u8, json, if (i == 0) "\"changed_files\":[]" else "\"changed_files\":[{\"head\":2,") != null);
+    }
+    try t.expectEqualStrings(output[0], output[1]);
+}
+
+test "turn files sort headers, omit hunks and export in lineage order without publishing a batch" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+    defer s.close();
+    const first = (try s.commit(try s.begin(a, .human), &turn, 1)).head;
+    const second = (try s.commit(try s.begin(a, .human), &turn, 2)).head;
+    const third = (try s.commit(try s.begin(a, .human), &turn, 3)).head;
+    const meta = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
+    const before = (try s.snapshot(a)).bytes;
+    try t.expectError(error.InvalidTurnHead, s.appendTurnFiles(.{ .head = .root }));
+    try t.expectError(error.InvalidTurnHead, s.appendTurnFiles(.{ .head = @fromBackingInt(1) }));
+    try t.expectError(error.InvalidTurnFiles, s.appendTurnFiles(.{ .head = first, .files = &.{ .{ .path = "a", .status = .A }, .{ .path = "a", .status = .D } } }));
+    try s.appendTurnFiles(.{ .head = third, .state = .not_git, .reason = "not a Git work tree" });
+    try s.appendTurnFiles(.{ .head = second, .state = .unavailable, .reason = "timeout" });
+    try s.appendTurnFiles(.{ .head = first, .files = &.{
+        .{ .path = "src/界.zig", .status = .M, .added = 3, .deleted = 1, .hunks = "@@ private patch" },
+        .{ .path = "a\nfile", .status = .unknown, .reason = "file too large" },
+    } });
+    try t.expectError(error.DuplicateTurnFiles, s.appendTurnFiles(.{ .head = first }));
+    try t.expectEqualStrings(meta, try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited));
+    try t.expectEqualStrings(before, (try s.snapshot(a)).bytes);
+    try t.expectEqual(4, s.ends.items.len);
+    const journal = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+    try t.expect(std.mem.find(u8, journal, "hunks") == null and std.mem.find(u8, journal, "private patch") == null);
+    const e = try S.inventory.exportOf(a, "demo", &try S.inventory.read(a, t.io, tmp.dir));
+    try t.expect(e.complete);
+    try t.expectEqual(3, e.changed_files.len);
+    const f = e.changed_files[0];
+    try t.expectEqual(first, f.head);
+    try t.expectEqualStrings("a\nfile", f.files[0].path);
+    try t.expect(f.files[0].added == null and f.files[0].status == .unknown);
+    try t.expectEqualStrings("src/界.zig", f.files[1].path);
+    try t.expectEqual(3, f.files[1].added.?);
+    try t.expectEqual(.unavailable, e.changed_files[1].state);
+    try t.expectEqual(.not_git, e.changed_files[2].state);
+}
+
+test "turn files cap the whole encoded line and keep only complete entries" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+    defer s.close();
+    for ([_][]const u8{ "", &@as([200]u8, @splat(1)) }) |suffix| {
+        const head = (try s.commit(try s.begin(a, .human), &turn, 1)).head;
+        var files: [201]m.TurnFiles.File = undefined;
+        for (&files, 0..) |*file, i| file.* = .{ .path = try a.print("{d:0>3}{s}", .{ i, suffix }), .status = .A, .added = 1, .deleted = 0 };
+        const offset = try s.journal.length(t.io);
+        try s.appendTurnFiles(.{ .head = head, .files = &files });
+        try t.expect(try s.journal.length(t.io) - offset <= 65536 + 1);
+        const sv = try S.inventory.peek(a, t.io, tmp.dir);
+        const e = try S.inventory.exportOf(a, "demo", &sv);
+        const f = e.changed_files[e.changed_files.len - 1];
+        try t.expectEqual(head, f.head);
+        try t.expect(f.truncated);
+        if (suffix.len == 0) try t.expectEqual(200, f.files.len) else try t.expect(f.files.len > 0 and f.files.len < 200);
+        for (f.files, 0..) |file, i| try t.expectEqualStrings(files[i].path, file.path);
+    }
+    try S.verify(t.allocator, t.io, tmp.dir);
+}
+
+test "turn files roll back a short write and require recovery if truncation fails" {
+    const Io = std.Io;
+    const Fault = struct {
+        fn partial(_: ?*anyopaque, file: Io.File, _: []const u8, data: []const []const u8, _: usize, offset: u64) Io.File.WritePositionalError!usize {
+            if (data[0].len <= 1) return error.NoSpaceLeft;
+            return file.writePositional(t.io, &.{data[0][0 .. data[0].len - 1]}, offset);
+        }
+
+        fn fail(_: ?*anyopaque, _: Io.File, _: u64) Io.File.SetLengthError!void {
+            return error.InputOutput;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var end: u64 = undefined;
+    var head: m.NodeId = undefined;
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+        defer s.close();
+        var ops = t.io.vtable.*;
+        ops.fileWritePositional = Fault.partial;
+        for ([_]bool{ false, true }) |broken| {
+            head = (try s.commit(try s.begin(a, .human), &turn, 1)).head;
+            end = try s.journal.length(t.io);
+            if (broken) ops.fileSetLength = Fault.fail;
+            s.io.vtable = &ops;
+            try t.expectError(error.NoSpaceLeft, s.appendTurnFiles(.{ .head = head }));
+            s.io = t.io;
+            try t.expectEqual(head, s.meta.head);
+            try t.expect(!s.turn_files.contains(head));
+            try t.expectEqual(!broken, end == try s.journal.length(t.io));
+        }
+        try t.expectError(error.ReopenRequired, s.begin(a, .human));
+    }
+    var copy = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
+    defer copy.close();
+    try t.expectEqual(head, copy.meta.head);
+    try t.expectEqual(end, try copy.journal.length(t.io));
+    try t.expectEqual(0, copy.turn_files.count());
+}
+
+test "turn files reject a changed digest, oversized line and duplicate head in every reader" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+    defer s.close();
+    const head = (try s.commit(try s.begin(a, .human), &turn, 1)).head;
+    const offset = try s.journal.length(t.io);
+    const line = try filesLine(a, head);
+    const corrupt = try std.mem.replaceOwned(u8, a, line, "false", "true");
+    const padded = try a.alloc(u8, 65536);
+    @memset(padded, ' ');
+    const cases = [_]struct { bytes: []const u8, err: anyerror }{
+        .{ .bytes = corrupt, .err = error.RecordHashMismatch },
+        .{ .bytes = try std.mem.concat(a, u8, &.{ padded, line }), .err = error.RecordTooLarge },
+        .{ .bytes = try std.mem.concat(a, u8, &.{ line, line }), .err = error.DuplicateTurnFiles },
+    };
+    for (cases) |case| {
+        try s.journal.setLength(t.io, offset);
+        try s.journal.writePositionalAll(t.io, case.bytes, offset);
+        try t.expectError(case.err, S.verify(t.allocator, t.io, tmp.dir));
+        var count: CountBatches = .{};
+        try t.expect(!try S.inventory.stream(t.allocator, t.io, tmp.dir, &count));
+        const sv = try S.inventory.peek(a, t.io, tmp.dir);
+        try t.expectEqual(1, sv.bad.len);
+        try t.expectEqualStrings(@errorName(case.err), sv.bad[0].reason);
+        const e = try S.inventory.exportOf(a, "demo", &sv);
+        try t.expectEqual(@as(usize, @intFromBool(case.err == error.DuplicateTurnFiles)), e.changed_files.len);
+    }
+}
+
+test "turn files reject an unpublished ancestor even off the selected branch" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+        defer s.close();
+        const hidden = (try s.commit(try s.begin(a, .human), &turn, 1)).head;
+        _ = try s.commit(try s.begin(a, .human), &turn, 2);
+        const child = (try s.commit(try s.begin(a, .human), &turn, 3)).head;
+        _ = try s.selectHead("main", .root, null);
+        s.meta.unpublished = &.{hidden};
+        try fs.atomic(t.io, s.dir, "meta.json", try std.json.Stringify.valueAlloc(a, s.meta, .{}));
+        try S.verify(t.allocator, t.io, tmp.dir);
+        try t.expectError(error.InvalidMeta, s.appendTurnFiles(.{ .head = child }));
+        try s.journal.writePositionalAll(t.io, try filesLine(a, child), try s.journal.length(t.io));
+    }
+    try t.expectError(error.InvalidMeta, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{}));
+    const sv = try S.inventory.peek(a, t.io, tmp.dir);
+    try t.expectEqual(1, sv.bad.len);
+    try t.expectEqual(5, sv.bad[0].line);
+    try t.expectEqualStrings("InvalidMeta", sv.bad[0].reason);
+    var count: CountBatches = .{};
+    try t.expect(!try S.inventory.stream(t.allocator, t.io, tmp.dir, &count));
+}
+
+test "turn files still verify when inventory cannot read meta" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+    defer s.close();
+    const head = (try s.commit(try s.begin(a, .human), &turn, 1)).head;
+    try s.appendTurnFiles(.{ .head = head });
+    try fs.atomic(t.io, s.dir, "meta.json", "{");
+    var count: CountBatches = .{};
+    try t.expect(try S.inventory.stream(t.allocator, t.io, tmp.dir, &count));
+    try t.expectEqual(2, count.count);
+    const sv = try S.inventory.peek(a, t.io, tmp.dir);
+    try t.expect(sv.meta_error != null);
+    try t.expectEqual(0, sv.bad.len);
+    try s.journal.writePositionalAll(t.io, try filesLine(a, head), try s.journal.length(t.io));
+    try t.expect(!try S.inventory.stream(t.allocator, t.io, tmp.dir, &count));
+}
+
+test "turn files payloads do not stay resident after append or recovery" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var meter = t.FailingAllocator.init(t.allocator, .{});
+    const payload: [48 * 1024]u8 = @splat('a');
+    var head: m.NodeId = undefined;
+    var baseline: usize = undefined;
+    {
+        var s = try S.create(meter.allocator(), t.io, tmp.dir, .{}, init(), .agent);
+        defer s.close();
+        head = (try s.commit(try s.begin(ar.allocator(), .human), &turn, 1)).head;
+        baseline = meter.allocated_bytes - meter.freed_bytes;
+        try s.appendTurnFiles(.{ .head = head, .state = .unavailable, .reason = &payload });
+        try t.expect(meter.allocated_bytes - meter.freed_bytes < baseline + payload.len);
+    }
+    var copy = try S.recover(meter.allocator(), t.io, tmp.dir, .{}, init().base_env_hash, .{});
+    defer copy.close();
+    try t.expect(copy.turn_files.contains(head));
+    try t.expect(meter.allocated_bytes - meter.freed_bytes < baseline + payload.len);
+}
+
+// Pause a writer after a real sync. Let the fork run until it either finishes
+// or has to wait for the writer, then report a late I/O error to the writer.
+const LateFailure = struct {
+    const Io = std.Io;
+    threaded: Io.Threaded,
+    start: Io.Event = .unset,
+    synced: Io.Event = .unset,
+    release: Io.Event = .unset,
+
+    fn from(ctx: ?*anyopaque) *LateFailure {
+        const threaded: *Io.Threaded = @ptrCast(@alignCast(ctx));
+        return @fieldParentPtr("threaded", threaded);
+    }
+
+    fn install(self: *LateFailure, ops: *Io.VTable) Io {
+        var io = self.threaded.io();
+        ops.* = io.vtable.*;
+        ops.fileSync = sync;
+        io.vtable = ops;
+        return io;
+    }
+
+    fn sync(ctx: ?*anyopaque, file: Io.File) Io.File.SyncError!void {
+        try file.sync(t.io);
+        const self = from(ctx);
+        if (self.synced.isSet()) return;
+        self.synced.set(t.io);
+        try self.release.wait(t.io);
+        return error.InputOutput;
+    }
+
+    fn lock(ctx: ?*anyopaque, file: Io.File, mode: Io.File.Lock) Io.File.LockError!void {
+        if (try file.tryLock(t.io, mode)) return;
+        from(ctx).release.set(t.io);
+        try file.lock(t.io, mode);
+    }
+
+    fn startAndWaitForSync(self: *LateFailure) void {
+        self.start.set(t.io);
+        self.synced.waitUncancelable(t.io);
+    }
+
+    fn unlock(ctx: ?*anyopaque, file: Io.File) void {
+        file.unlock(t.io);
+        // The fork has pinned EOF but cannot read until the new line is on disk.
+        from(ctx).startAndWaitForSync();
+    }
+
+    fn append(self: *LateFailure, s: *S, head: m.NodeId) !void {
+        defer self.synced.set(t.io);
+        try self.start.wait(t.io);
+        try s.appendTurnFiles(.{ .head = head });
+    }
+
+    fn failTruncate(_: ?*anyopaque, _: Io.File, _: u64) Io.File.SetLengthError!void {
+        return error.InputOutput;
+    }
+};
+
+test "turn files fork never inherits a live append that rolls back" {
+    try expectForkRollback(.before_pin);
+}
+
+test "turn files fork excludes a live append after pinning EOF" {
+    try expectForkRollback(.after_pin);
+}
+
+fn expectForkRollback(append: enum { before_pin, after_pin }) !void {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dst = try tmp.dir.createDirPathOpen(t.io, "fork", .{});
+    defer dst.close(t.io);
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+    defer s.close();
+    const head = (try s.commit(try s.begin(a, .human), &turn, 1)).head;
+    const prefix = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+    var fault: LateFailure = .{ .threaded = .init(t.allocator, .{}) };
+    defer fault.threaded.deinit();
+    var ops: std.Io.VTable = undefined;
+    s.io = fault.install(&ops);
+    defer s.io = t.io;
+    var writer = try t.io.concurrent(LateFailure.append, .{ &fault, &s, head });
+    defer {
+        fault.start.set(t.io);
+        fault.release.set(t.io);
+        _ = writer.await(t.io) catch {};
+    }
+    var fork_io = fault.threaded.io();
+    var fork_ops = fork_io.vtable.*;
+    fork_io.vtable = &fork_ops;
+    switch (append) {
+        .before_pin => {
+            fork_ops.fileLock = LateFailure.lock;
+            fault.startAndWaitForSync();
+        },
+        .after_pin => fork_ops.fileUnlock = LateFailure.unlock,
+    }
+    var failure: S.ForkFailure = .{};
+    try S.fork(t.allocator, fork_io, tmp.dir, "source", dst, &failure);
+    if (append == .after_pin) try t.expect(try s.journal.length(t.io) > prefix.len);
+    fault.release.set(t.io);
+    try t.expectError(error.InputOutput, writer.await(t.io));
+    try t.expectEqualStrings(prefix, try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
+    try t.expectEqualStrings(prefix, try dst.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
+    const sv = try S.inventory.peek(a, t.io, dst);
+    const e = try S.inventory.exportOf(a, "fork", &sv);
+    try t.expectEqual(0, e.changed_files.len);
+}
+
+test "turn files index agrees with recovery after a late sync error" {
+    for ([_]bool{ false, true }) |broken| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        var head: m.NodeId = undefined;
+        var indexed: bool = undefined;
+        {
+            var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+            defer s.close();
+            head = (try s.commit(try s.begin(ar.allocator(), .human), &turn, 1)).head;
+            var fault: LateFailure = .{ .threaded = .init(t.allocator, .{}), .release = .is_set };
+            defer fault.threaded.deinit();
+            var ops: std.Io.VTable = undefined;
+            s.io = fault.install(&ops);
+            if (broken) ops.fileSetLength = LateFailure.failTruncate;
+            defer s.io = t.io;
+            try t.expectError(error.InputOutput, s.appendTurnFiles(.{ .head = head }));
+            indexed = s.turn_files.contains(head);
+            if (broken) try t.expectError(error.ReopenRequired, s.begin(ar.allocator(), .human));
+        }
+        var copy = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
+        defer copy.close();
+        try t.expectEqual(broken, copy.turn_files.contains(head));
+        try t.expectEqual(indexed, copy.turn_files.contains(head));
+    }
 }

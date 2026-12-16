@@ -76,12 +76,18 @@ fn nodeId(s: []const u8) !m.NodeId {
 pub const Role = m.Role;
 pub const taskCli = Store.Handoff.cli;
 pub const taskRequest = m.task.request;
+pub const Session = Store;
 pub const Identity = Store.Identity;
 pub const inspectIdentity = Store.inspectIdentity;
+pub const checkEnvironment = Store.checkEnvironment;
+pub const ForkFailure = Store.ForkFailure;
+pub const fork = Store.fork;
+pub const worktreeRoot = project_instructions.worktreeRoot;
 pub const fingerprint = exec.snapshot.fingerprint;
 pub const baseEnvironment = exec.snapshot.baseEnvironment;
 
 pub const Options = struct {
+    record_files: ?*const fn (*Session, m.TurnFiles) anyerror!void = null,
     interactive: bool = false,
     defer_navigation: bool = false,
     identity: Identity = .{},
@@ -104,7 +110,7 @@ pub const Options = struct {
     skills: []const []const u8 = &.{},
 
     fn canTask(o: Options) bool {
-        return o.interactive and o.identity.role == .advisor;
+        return o.interactive and o.identity.role == .advisor and o.link.supportsBackground();
     }
 
     fn instructions(o: Options, a: A, io: Io, cwd: []const u8) ![]const u8 {
@@ -198,10 +204,12 @@ pub const SteeringView = struct {
 
 /// Report slices are borrowed only for the duration of the synchronous receive callback.
 pub const Observer = struct {
+    /// Owner-only callback. File paths and hunks are borrowed until return.
+    files: ?struct { ptr: *anyopaque, notify: *const fn (*anyopaque, m.TurnFiles) void } = null,
     /// Interactive projection only. Never part of the Report/JSONL stream.
     tasks: ?*const fn (*anyopaque, TaskViews) void = null,
     steering: ?*const fn (*anyopaque, SteeringView, bool) void = null,
-    /// The turn starts no further request or tool; called before its final task refresh.
+    /// The turn starts no further request or tool. Called before done and the final task refresh.
     ended: ?*const fn (*anyopaque) void = null,
     /// Per-frontend-turn charges, independent of head changes.
     turn_meter: ?*m.Spend = null,
@@ -295,6 +303,8 @@ session: Store,
 link: tr.Session,
 observer: Observer,
 queue: Mail = .{},
+capture: TurnCapture = .{},
+file_controller: ?FileController = null,
 slots: [4]bg.Slot = @splat(.{}),
 planning: ?*bg.Plan = null,
 control_generation: u64 = 1,
@@ -325,10 +335,16 @@ retry_buf: [160]u8 = undefined,
 provider_error: ?[]const u8 = null,
 budget: m.Budget,
 
+pub fn baseHash(a: A, base: *const std.process.Environ.Map, identity: Identity, legacy: ?m.BlobHash) !m.BlobHash {
+    if (identity.env_hash_version == 1) return legacy orelse error.BaseEnvironmentMismatch;
+    return fingerprint(a, base);
+}
+
 pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd: []const u8, opts: Options, resuming: bool, observer: Observer) !Runtime {
-    const hash = if (opts.identity.env_hash_version == 1) opts.legacy_hash orelse return error.BaseEnvironmentMismatch else try fingerprint(a, base);
+    const hash = try baseHash(a, base, opts.identity, opts.legacy_hash);
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
+    exec.TurnDiff.sweep(io);
     const git = exec.gitLaunch(ar.allocator(), io, base, cwd) catch m.GitLaunch{};
     var session: Store = undefined;
     const prompt = if (resuming) recovered: {
@@ -383,6 +399,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
 }
 
 pub fn deinit(r: *Runtime) void {
+    r.shutdownFiles();
     r.shutdownBackground() catch {};
     r.publishUsage(.exited);
     r.gpa.free(r.ledger_path);
@@ -576,6 +593,7 @@ fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
         r.refreshTasks();
     }
     if (navigate) {
+        r.retireFiles();
         if (r.session.meta.pending_bg.len != 0) {
             // First reconcile the foreground on its own head. The requested target
             // was frozen when the command arrived, before the old branch's results.
@@ -628,9 +646,7 @@ const Publish = struct {
 
 const ModelJob = struct {
     pub_: Publish,
-    a: A,
-    budget: provider.segment.Budget,
-    input: provider.codec.Input,
+    request: tr.Session.Request,
     t: tr.Ticket,
     out: anyerror!tr.Outcome = error.NotStarted,
     sent: std.atomic.Value(bool) = .init(false),
@@ -638,13 +654,13 @@ const ModelJob = struct {
     fn run(j: *ModelJob) void {
         defer j.pub_.end(.model);
         j.t.sent = &j.sent;
-        j.out = j.pub_.rt.link.attempt(j.a, j.budget, j.input, j.t, .{ .ptr = &j.pub_, .notify = Publish.notify });
+        j.out = j.pub_.rt.link.attempt(j.request, j.t, .{ .ptr = &j.pub_, .notify = Publish.notify });
     }
 };
 
 fn attemptUsage(result: anyerror!tr.Outcome, sent: bool, price: ?m.Price) ?m.MeterSnapshot {
     const usage = if (result) |out| switch (out) {
-        .complete => |v| v.usage,
+        .complete => |v| v.usage orelse return .{},
         .failed => |f| (f.usage catch return .{}) orelse {
             if (!sent or f.why.handshake or f.why.kind == .http or f.why.status != 0) return null;
             return .{};
@@ -775,6 +791,7 @@ fn wait(r: *Runtime, key: Mail.Key, k: Mail.Kind, f: *Io.Future(void)) anyerror!
 }
 
 fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, usage: m.MeterSnapshot) anyerror!void {
+    if (b.planned.len != 0) r.checkBaseline();
     // A completed response has measured this input. Never promote the staged
     // measurement over the committed head on cancellation or observer failure.
     const prior = r.budget;
@@ -927,19 +944,25 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
     try r.pollControls();
 }
 
-fn blobs(r: *Runtime, a: A, rows: []const m.context.Row) ![]const m.context.ResolvedBlob {
+fn loadBlobs(r: *Runtime, a: A, rows: []const m.context.Row) ![]const m.context.ResolvedBlob {
     var out: std.ArrayList(m.context.ResolvedBlob) = .empty;
     var seen = std.AutoHashMap([32]u8, void).init(a);
     for (rows) |row| for (row.refs()) |ref| {
-        const h = try m.BlobHash.parse(ref);
-        if (!(try seen.getOrPut(h.digest)).found_existing) try out.append(a, .{ .hash = h, .bytes = try r.session.getBlob(a, h) });
+        // Leave damaged refs unresolved. The codec rejects them when it builds the request.
+        const h = m.BlobHash.parse(ref) catch continue;
+        if ((try seen.getOrPut(h.digest)).found_existing) continue;
+        const bytes = r.session.getBlob(a, h) catch |err| switch (err) {
+            error.FileNotFound, error.BlobMismatch, error.FileChanged, error.NotRegular => continue,
+            else => return err,
+        };
+        try out.append(a, .{ .hash = h, .bytes = bytes });
     };
     return out.items;
 }
 
 fn retryStatus(r: *Runtime, attempt: u8, max: u8, ms: u32, f: provider.segment.Failure) !void {
     var reason_buf: [80]u8 = undefined;
-    const reason = try f.describe(&reason_buf);
+    const reason = try f.describe(&reason_buf, false);
     const msg = try std.fmt.bufPrint(&r.retry_buf, "retry {d}/{d} in {d}ms ({s})", .{ attempt, max, ms, reason });
     try r.set(.{ .working = .{ .msg = msg } });
     try r.report(.{ .retrying = .{
@@ -949,6 +972,116 @@ fn retryStatus(r: *Runtime, attempt: u8, max: u8, ms: u32, f: provider.segment.F
         .wait_ms = ms,
         .reason = reason,
     } });
+}
+
+const FileController = struct { mutex: *Io.Mutex, changed: *Io.Condition };
+
+const TurnCapture = struct {
+    // Only the owner touches these fields. A rejected turn can overlap the
+    // previous worker's cleanup, but never uses its result or events.
+    active: bool = false,
+    rejected: bool = false,
+    head: ?m.NodeId = null,
+    worker: ?Io.Future(void) = null,
+
+    ready: Io.Event = .unset,
+    close: Io.Event = .unset,
+    stop: Io.Event = .unset,
+
+    fn endpoints(r: *Runtime, a: A) !m.TurnFiles {
+        if (try worktreeRoot(r.io, r.launch_path) == null) return error.NotWorktree;
+        var d = try exec.TurnDiff.start(a, r.io, r.base, r.launch_path, .{ .stop = &r.capture.stop });
+        defer d.deinit();
+        r.capture.ready.set(r.io);
+        try r.capture.close.wait(r.io);
+        return d.finish();
+    }
+
+    fn run(r: *Runtime, controller: ?FileController, observer: Observer) void {
+        var arena = std.heap.ArenaAllocator.init(r.gpa);
+        const files = endpoints(r, arena.allocator()) catch |err| exec.TurnDiff.failure(err);
+        // Even an early discovery failure belongs to the eventual published head.
+        r.capture.ready.set(r.io);
+        r.capture.close.waitUncancelable(r.io);
+        if (controller) |c| c.mutex.lockUncancelable(r.io);
+        r.queue.postFiles(r.io, .{ .arena = arena, .value = files });
+        if (controller) |c| {
+            c.changed.broadcast(r.io);
+            c.mutex.unlock(r.io);
+        } else if (observer.notifyIdle) |notify| notify(observer.ptr.?);
+    }
+};
+
+fn startFiles(r: *Runtime) void {
+    if (r.opts.record_files == null and r.observer.files == null) return;
+    const c = &r.capture;
+    if (c.active) return;
+    c.active = true;
+    if (c.worker != null) {
+        c.rejected = true;
+        return;
+    }
+    c.* = .{ .active = true };
+    c.worker = r.io.concurrent(TurnCapture.run, .{ r, r.file_controller, r.observer }) catch {
+        c.rejected = true;
+        return;
+    };
+}
+
+fn checkBaseline(r: *Runtime) void {
+    const c = &r.capture;
+    if (!c.active or c.rejected or c.ready.isSet()) return;
+    c.rejected = true;
+    c.stop.set(r.io);
+}
+
+fn deliverFiles(r: *Runtime, value: m.TurnFiles) void {
+    const head = r.capture.head orelse return;
+    r.capture.head = null;
+    var walk = r.session.tree().ancestors(r.session.meta.head);
+    while (walk.next() catch return) |node| {
+        if (node.id == head) break;
+    } else return;
+    var files = value;
+    files.head = head;
+    if (r.opts.record_files) |record| record(&r.session, files) catch |err| std.log.warn("turn files: {t}", .{err});
+    if (r.observer.files) |observer| observer.notify(observer.ptr, files);
+}
+
+/// The controller may call run more than once for one headless result.
+pub fn closeFiles(r: *Runtime) void {
+    const c = &r.capture;
+    if (!c.active) return;
+    r.checkBaseline();
+    c.active = false;
+    if (c.head == null) c.stop.set(r.io);
+    c.close.set(r.io);
+    if (c.rejected) r.deliverFiles(exec.TurnDiff.failure(error.Canceled));
+}
+
+/// Never join a live probe. A mailbox receipt means all Git work is over.
+pub fn drainFiles(r: *Runtime) void {
+    var result = r.queue.takeFiles(r.io) orelse return;
+    defer result.arena.deinit();
+    r.capture.worker.?.await(r.io);
+    r.capture.worker = null;
+    if (!r.capture.active) r.deliverFiles(result.value);
+}
+
+fn retireFiles(r: *Runtime) void {
+    r.drainFiles();
+    const c = &r.capture;
+    c.active = false;
+    c.stop.set(r.io);
+    c.close.set(r.io);
+    r.deliverFiles(exec.TurnDiff.failure(error.Canceled));
+}
+
+/// Shutdown runs after output, while the observer and session are still alive.
+pub fn shutdownFiles(r: *Runtime) void {
+    r.closeFiles();
+    if (r.capture.worker) |*job| job.await(r.io);
+    r.drainFiles();
 }
 
 fn reportCommit(r: *Runtime, result: Store.Commit) !void {
@@ -961,6 +1094,7 @@ fn reportCommit(r: *Runtime, result: Store.Commit) !void {
     if (result.diagnostic) |why| try r.report(.{ .diagnostic = m.feedback.rejection(&buf, why) });
     try r.report(.{ .budget = r.budget });
     try r.report(.{ .published = result.head });
+    if (r.capture.active) r.capture.head = result.head;
 }
 
 fn disarm(r: *Runtime) void {
@@ -1076,7 +1210,7 @@ fn beforeSend(r: *Runtime) !void {
 
 fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     var ended = false;
-    defer if (!ended) r.endTurn(); // returns before a batch exists
+    defer r.endTurn(&ended); // also covers returns before a batch exists
     if (!r.session.usable) return error.ReopenRequired;
     if (r.session.unknown() or r.session.meta.intents.len != 0) return error.EffectsUnknown;
     const first_node = r.session.tree().nodes.len;
@@ -1108,11 +1242,12 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                 try r.reconcileTo(nav, null);
                 return error.Reconciled;
             }
+            r.drainFiles();
             if (!r.queue.hasPendingWork(r.io)) break;
         }
         if (r.held or r.exiting.load(.acquire)) return;
         // The last queued input can be recalled between commit and this Guard.
-        if (finishing and r.steered == 0) return r.finish(a, summary);
+        if (finishing and r.steered == 0) return r.finish(a, summary, &ended);
         if (original != null or r.steered != 0) {
             current = .human;
         } else if (current == .human and new_outputs == 0) return;
@@ -1129,6 +1264,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
         }
         try r.beforeSend();
         var g = try r.session.begin(a, current);
+        r.startFiles();
         r.pending_wake = null; // This snapshot includes all settled results, regardless of origin.
         defer r.session.releaseGuard(g);
         // Restore an abandoned draft only when no effect needs evidence.
@@ -1148,10 +1284,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
             r.refreshTasks();
         }
         var next = false; // only falling off this body continues the turn
-        defer if (!next) {
-            ended = true;
-            r.endTurn();
-        };
+        defer if (!next) r.endTurn(&ended);
         var nodes: std.ArrayList(m.NodeKind) = .empty;
         var msgs: std.ArrayList([]const u8) = .empty;
         if (original) |v| {
@@ -1174,30 +1307,29 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
         while (true) {
             try ticket.check();
             try r.beforeSend();
-            try budget.issue(r.link.opts.policy);
-            try r.report(.{ .connecting = @tagName(budget.wire) });
-            if (budget.used > 1) try r.set(.{ .working = .{} });
             var attempt_ar = std.heap.ArenaAllocator.init(r.gpa);
             defer attempt_ar.deinit();
             const key: Mail.Key = .{ .epoch = r.epoch, .attempt = ticket.generation };
             const tmp = attempt_ar.allocator();
             const full = r.link.prefix(budget) == null;
             const rows = try provider.codec.rows(tmp, snap.bytes, if (full) null else new_outputs);
+            const request = try r.link.prepare(tmp, budget, .{
+                .instructions = r.prompt,
+                .history = rows,
+                .background = if (full) snap.background else &.{},
+                .blobs = if (full) try r.loadBlobs(tmp, rows) else &.{},
+                .messages = msgs.items,
+                .model = r.opts.model,
+                .effort = r.opts.reasoning_effort,
+                .store = r.opts.store,
+            });
+            try budget.issue(r.link.opts.policy);
+            try r.report(.{ .connecting = @tagName(budget.wire) });
+            if (budget.used > 1) try r.set(.{ .working = .{} });
             var job: ModelJob = .{
                 .pub_ = .{ .rt = r, .key = key },
-                .a = tmp,
-                .budget = budget,
+                .request = request,
                 .t = ticket,
-                .input = .{
-                    .instructions = r.prompt,
-                    .history = rows,
-                    .background = if (full) snap.background else &.{},
-                    .blobs = if (full) try r.blobs(tmp, rows) else &.{},
-                    .messages = msgs.items,
-                    .model = r.opts.model,
-                    .effort = r.opts.reasoning_effort,
-                    .store = r.opts.store,
-                },
             };
             {
                 var f = try r.io.concurrent(ModelJob.run, .{&job});
@@ -1219,12 +1351,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                     switch (d) {
                         .canceled => return error.Canceled,
                         .stop, .incomplete => {
-                            r.provider_error = if (full and snap.background.len != 0 and !failure.why.handshake and
-                                (failure.why.kind == .http or failure.why.kind == .remote) and failure.why.status == 400)
-                            blk: {
-                                var why: [80]u8 = undefined;
-                                break :blk try std.fmt.bufPrint(&r.retry_buf, "{s} · developer replay", .{try failure.why.describe(&why)});
-                            } else try failure.why.describe(&r.retry_buf);
+                            r.provider_error = try failure.why.describe(&r.retry_buf, full and snap.background.len != 0);
                             if (failure.why.partial or d == .incomplete) {
                                 try nodes.append(a, .{ .model_turn = failure.partial });
                                 try r.reportCommit(try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds()));
@@ -1295,7 +1422,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                     if (v.model.assistant_text.len != 0) try r.report(.{ .answer = v.model.assistant_text });
                     new_outputs = v.model.tool_calls.len;
                     finishing = new_outputs == 0;
-                    if (finishing and r.steered == 0) return r.finish(a, summary);
+                    if (finishing and r.steered == 0) return r.finish(a, summary, &ended);
                     break;
                 },
             }
@@ -1304,17 +1431,22 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     }
 }
 
-fn finish(r: *Runtime, a: A, summary: m.TurnSummary) !void {
+fn finish(r: *Runtime, a: A, summary: m.TurnSummary, ended: *bool) !void {
     var msg = try m.feedback.failureSummary(a, summary);
     if (r.pauseReason()) |why| {
         r.disarm();
         msg = if (msg) |issues| try a.print("{s} · {s}", .{ why, issues }) else why;
     }
-    try r.set(.{ .done = .{ .msg = msg } });
+    try r.session.setStatus(.done);
+    // The TUI can act on done before this worker runs its cleanup defers.
+    r.endTurn(ended);
+    try r.report(.{ .status = .{ .done = .{ .msg = msg } } });
 }
 
 pub fn run(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     std.debug.assert(origin == .human or prompt == null);
+    if (!r.capture.active) r.retireFiles();
+    defer if (r.file_controller == null) r.closeFiles();
     r.provider_error = null;
     r.stop.store(false, .release);
     defer if (r.session.unknown() or !r.session.usable or r.exiting.load(.acquire)) r.clearInputs();
@@ -1346,6 +1478,7 @@ pub fn run(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
         r.link.reset();
         if (!r.session.usable) return err;
         if (!r.session.active) _ = try r.drainBackground();
+        if (err == error.PrivateHistoryMismatch) r.provider_error = "PrivateHistoryMismatch: restore original settings, rewind before private history or start fresh";
         try r.set(.{ .@"error" = .{ .msg = r.provider_error orelse @errorName(err) } });
         return err;
     };
@@ -1364,6 +1497,7 @@ pub fn takeSteering(r: *Runtime) !bool {
 
 /// Owner-only between turns. Deferred navigation never drains past a user.
 pub fn drainCommands(r: *Runtime) !void {
+    r.drainFiles();
     defer if (r.session.unknown() or !r.session.usable) r.clearInputs();
     while (true) {
         if (r.cancel_idle) {
@@ -1431,7 +1565,9 @@ pub fn taskViews(r: *Runtime) TaskViews {
     return out;
 }
 
-fn endTurn(r: *Runtime) void {
+fn endTurn(r: *Runtime, ended: *bool) void {
+    if (ended.*) return;
+    ended.* = true;
     if (r.observer.ended) |f| f(r.observer.ptr.?);
 }
 
@@ -1744,6 +1880,11 @@ test "invalid reported usage overrides a rejection status with unknown cost" {
     try std.testing.expect(u != null and u.?.cost_microusd == null);
 }
 
+test "a completion with invalid usage costs an unknown amount even with prices" {
+    const u = attemptUsage(.{ .complete = .{ .model = .{}, .blobs = &.{}, .usage = null } }, true, .{ .input = 1, .output = 1 });
+    try std.testing.expect(u != null and u.?.cost_microusd == null);
+}
+
 test "an unwritten request is not charged" {
     try std.testing.expect(attemptUsage(error.WriteFailed, false, null) == null);
 }
@@ -1772,7 +1913,29 @@ test "reported usage on failed and incomplete attempts overrides status and char
 
 const ledgerOpts: Options = .{ .model = "fixture", .session_id = "sid", .link = .{ .url = "http://fixture.invalid", .key = "fixture" } };
 
-test "failed usage counts toward run limits but not the partial journal entry" {
+test "malformed and missing private refs reach the codec unresolved" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env = std.process.Environ.Map.init(a);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", ledgerOpts, false, .{});
+    defer r.deinit();
+    const budget = try r.link.budget(true, ledgerOpts.model);
+    for ([_][]const u8{ "bad", &m.BlobHash.of("missing").hex() }) |ref| {
+        const rows = [_]m.context.Row{.{ .kind = .assistant, .opaque_ref = ref }};
+        const resolved = try r.loadBlobs(a, &rows);
+        try t.expectError(error.PrivateHistoryMismatch, r.link.prepare(a, budget, .{
+            .model = ledgerOpts.model,
+            .history = &rows,
+            .blobs = resolved,
+        }));
+    }
+}
+
+test "charge a drop and its retry once each but leave partial journal usage empty" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1783,12 +1946,25 @@ test "failed usage counts toward run limits but not the partial journal entry" {
     defer r.deinit();
     var job: ModelJob = undefined;
     job.sent = .init(true);
-    job.out = .{ .failed = .{ .why = .{ .kind = .incomplete }, .partial = .{ .status = .incomplete }, .usage = .{ .input_tokens = 3, .output_tokens = 1 } } };
+    var budget = try r.link.budget(true, opts.model);
+    try budget.issue(r.link.opts.policy);
+    const usage: provider.Usage = .{ .input_tokens = 3, .output_tokens = 1 };
+    var stream: provider.codec.Stream = .{ .arena = t.allocator };
+    stream.recordUsage(usage);
+    stream.recordUsage(usage);
+    job.out = .{ .failed = .{ .why = .{ .kind = .drop }, .partial = stream.partial(), .usage = stream.latest_usage } };
     r.charge(&job);
-    const partial = (try job.out).failed.partial;
+    const failure = (try job.out).failed;
     try t.expectEqual(4, r.spend.cost_microusd.?);
-    try t.expectEqualStrings(opts.model, partial.model);
-    try t.expectEqualDeep(m.MeterSnapshot{}, partial.usage);
+    try t.expectEqualStrings(opts.model, failure.partial.model);
+    try t.expectEqualDeep(m.MeterSnapshot{}, failure.partial.usage);
+
+    try t.expect(r.link.afterFailure(&budget, failure.why, false) == .retry);
+    try budget.issue(r.link.opts.policy);
+    job.out = .{ .complete = .{ .model = .{}, .blobs = &.{}, .usage = usage } };
+    r.charge(&job);
+    try t.expectEqual(8, r.spend.cost_microusd.?);
+    try t.expectEqual(1, r.spend.turns);
 }
 
 test "each charge replaces one private run file; resume preserves the previous exit" {
@@ -2921,7 +3097,7 @@ test "clear posted during tool commit reaches the owner before a second SSE requ
     try t.expectEqual(0, try std.posix.poll(&fds, 0));
 }
 
-test "a tool continuation does not end the turn; done ends it before the final task refresh" {
+test "a tool continuation does not end the turn; the turn ends before done and the final task refresh" {
     const t = std.testing;
     const item =
         \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"true\"}"}
@@ -2978,7 +3154,8 @@ test "a tool continuation does not end the turn; done ends it before the final t
     try t.expectEqual(2, std.mem.count(u8, seen, "c"));
     try t.expectEqual(1, std.mem.count(u8, seen, "e"));
     try t.expect(std.mem.lastIndexOfScalar(u8, seen, 'c').? < std.mem.indexOfScalar(u8, seen, 'd').?);
-    try t.expect(std.mem.endsWith(u8, seen, "det"));
+    // The TUI can receive Ctrl-C as soon as the observer publishes done.
+    try t.expectEqualStrings("edt", seen[seen.len - 3 ..]);
 }
 
 pub fn testWatches(r: *Runtime, commands: []const []const u8) !void {
@@ -4172,4 +4349,162 @@ test "the plan file is read only from a regular file, never through a symlink" {
     try tmp.dir.deleteFile(t.io, todo_file);
     try tmp.dir.writeFile(t.io, .{ .sub_path = todo_file, .data = "- [>] plan\n" });
     try t.expectEqualStrings("- [>] plan\n", readPlan(t.io, tmp.dir, &buf));
+}
+
+test "a fork retains lineage usage but starts with a fresh cache key and run limits" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var failure: ForkFailure = .{};
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const src = try tmp.dir.createDirPathOpen(t.io, ledgerOpts.session_id, .{});
+    defer src.close(t.io);
+    const env = std.process.Environ.Map.init(t.allocator);
+    var source = try init(t.allocator, t.io, src, &env, "/", ledgerOpts, false, .{});
+    defer source.deinit();
+    const g = try source.session.begin(ar.allocator(), .human);
+    _ = try source.session.commit(g, &.{.{ .model_turn = .{ .usage = .{ .input = 12, .cost_microusd = 50 } } }}, 1);
+    var opts = ledgerOpts;
+    opts.limits = .{ .hard = true, .max_turns = 1, .max_cost_microusd = 1 };
+    opts.session_id = try inventory.newId(ar.allocator(), t.io);
+    const copy = try tmp.dir.createDirPathOpen(t.io, opts.session_id, .{});
+    defer copy.close(t.io);
+    try fork(t.allocator, t.io, src, ledgerOpts.session_id, copy, &failure);
+    var child = try init(t.allocator, t.io, copy, &env, "/", opts, true, .{});
+    defer child.deinit();
+    try t.expect(!std.mem.eql(u8, child.opts.session_id, source.opts.session_id));
+    try t.expectEqualStrings(opts.session_id, child.link.opts.session_id.?);
+    try t.expectEqualStrings(source.opts.session_id, child.session.meta.fork.?.session);
+    try t.expectEqual(1, child.session.meta.usage.turn);
+    try t.expectEqual(50, child.session.meta.usage.cost_microusd.?);
+    const limits = child.limitView(child.costs());
+    try t.expectEqual(0, limits.own.turns);
+    try t.expectEqual(0, limits.total_cost_microusd.?);
+    try t.expect(limits.announce.count() == 0);
+}
+
+test "turn files reject a late baseline and retire unfinished work on its original head" {
+    const t = std.testing;
+    const Trace = struct {
+        reports: usize = 0,
+        head: m.NodeId = .root,
+        reason: ?[]const u8 = null,
+        wake: Io.Event = .unset,
+
+        fn waitProbe(dir: Io.Dir) !void {
+            for (0..1000) |_| {
+                dir.access(t.io, "probing", .{}) catch {
+                    try Io.sleep(t.io, .fromMilliseconds(1), .awake);
+                    continue;
+                };
+                return;
+            }
+            return error.ProbeNotStarted;
+        }
+
+        fn notify(ptr: *anyopaque) void {
+            const trace: *@This() = @ptrCast(@alignCast(ptr));
+            trace.wake.set(t.io);
+        }
+
+        fn files(ptr: *anyopaque, result: m.TurnFiles) void {
+            const trace: *@This() = @ptrCast(@alignCast(ptr));
+            trace.reports += 1;
+            trace.head = result.head;
+            trace.reason = result.reason;
+        }
+    };
+    const limit: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } };
+    for ([_]enum { late, rewind, next, idle }{ .late, .rewind, .next, .idle }) |case| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+        const setup = try std.process.run(a, t.io, .{ .cwd = .{ .dir = tmp.dir }, .argv = &.{
+            "bash", "-ec",
+            \\git init -q; echo '*' > .git/info/exclude
+            \\printf '#!/bin/sh\ncase "$*" in *status*) if test -f "%s/slow"; then if test -f "%s/eof"; then exec >&-; fi; touch "%s/probing"; exec sleep 10; fi;; esac\nexec "%s" "$@"\n' "$PWD" "$PWD" "$PWD" "$(command -v git)" > git
+            \\chmod +x git
+        } });
+        try t.expect(setup.term.success());
+        var env = std.process.Environ.Map.init(a);
+        try env.put("PATH", try a.print("{s}:{s}", .{ cwd, t.environ.getPosix("PATH").? }));
+        var trace: Trace = .{};
+        var limited = Io.Threaded.init(t.allocator, .{ .concurrent_limit = .limited(1) });
+        defer limited.deinit();
+        const io = if (case == .idle) limited.io() else t.io;
+        var r = try init(t.allocator, io, tmp.dir, &env, cwd, ledgerOpts, false, .{
+            .ptr = &trace,
+            .notifyIdle = Trace.notify,
+            .files = .{ .ptr = &trace, .notify = Trace.files },
+        });
+        defer r.deinit();
+        const g = try r.session.begin(a, .human);
+        defer r.session.releaseGuard(g);
+        if (case == .next) try tmp.dir.writeFile(t.io, .{ .sub_path = "eof", .data = "" });
+        if (case == .late) try tmp.dir.writeFile(t.io, .{ .sub_path = "slow", .data = "" });
+        r.startFiles();
+        if (case != .late) {
+            try r.capture.ready.waitTimeout(t.io, limit);
+            if (case != .idle) try tmp.dir.writeFile(t.io, .{ .sub_path = "slow", .data = "" });
+        }
+        const committed = if (case == .late) late: {
+            try Trace.waitProbe(tmp.dir);
+            var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell, .planned = &.{.{
+                .call_id = "first",
+                .args = .{ .command = "true" },
+            }} };
+            try r.dispatch(a, &batch, .{ .epoch = r.epoch, .attempt = 1 }, .{});
+            try t.expect(r.capture.rejected);
+            break :late try r.session.commit(g, &.{ .{ .model_turn = .{ .tool_calls = batch.planned } }, .{ .tool_exec = batch.results.items[0] } }, 0);
+        } else try r.session.commit(g, &.{.{ .model_turn = .{} }}, 1);
+        try r.reportCommit(committed);
+        r.closeFiles();
+        if (case != .idle) {
+            if (case != .late) try Trace.waitProbe(tmp.dir);
+            switch (case) {
+                .late => {},
+                .rewind => {
+                    try r.post(.clear);
+                    try r.drainCommands();
+                    try t.expectEqual(m.NodeId.root, r.session.meta.head);
+                },
+                .next => try r.run(.human, null),
+                .idle => unreachable,
+            }
+            try t.expectEqualStrings("scan incomplete", trace.reason.?);
+        }
+        const cancel_limit: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(1) } };
+        try trace.wake.waitTimeout(t.io, if (case == .idle) limit else cancel_limit);
+        if (case == .idle) {
+            try t.expectEqual(0, trace.reports);
+            try t.expect(r.queue.hasPendingWork(t.io));
+        }
+        try r.drainCommands();
+        try t.expectEqual(1, trace.reports);
+        if (case == .idle) try t.expectEqual(null, trace.reason);
+        try t.expectEqual(committed.head, trace.head);
+        try t.expect(r.capture.worker == null);
+    }
+}
+
+test "turn files start no worker without a consumer and support a recorder alone" {
+    const t = std.testing;
+    const Recorder = struct {
+        fn record(_: *Session, _: m.TurnFiles) !void {}
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", ledgerOpts, false, .{});
+    defer r.deinit();
+    r.startFiles();
+    try t.expect(!r.capture.active and r.capture.worker == null);
+    r.opts.record_files = Recorder.record;
+    r.startFiles();
+    try t.expect(r.capture.active and r.capture.worker != null);
 }

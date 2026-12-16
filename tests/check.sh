@@ -140,6 +140,7 @@ if [[ $os == Darwin ]]; then
     "$python" -IBu tests/ci/macos_smoke.py "$headless" "$tui"
 else
     m3 "$headless" matrix.py drops
+    m3 "$headless" matrix.py private
     m3 "$headless" matrix.py effects
     m3 "$headless" matrix.py jsonl_multi_turn
     m3 "$headless" matrix.py jsonl_stdin_modes
@@ -147,6 +148,8 @@ else
     m3 "$headless" w4_budget.py soft-headless
     m3 "$headless" w5_limits.py
     m3 "$headless" w6_workers.py
+    m3 "$headless" mcp.py
+    m3 "$tui" apis.py
     m3 "$tui" matrix.py prefix
     m3 "$tui" matrix.py compact
     m3 "$tui" wave1.py
@@ -154,6 +157,7 @@ else
     m3 "$tui" wave3.py
     m3 "$tui" w4_budget.py cost
     m3 "$tui" resume_picker.py
+    m3 "$tui" fork.py
     m3 "$tui" progress.py
 fi
 

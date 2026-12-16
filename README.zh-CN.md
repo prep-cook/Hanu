@@ -26,19 +26,22 @@ export PATH="$PWD/zig-out/bin:$PATH"
 
 ```sh
 hanu                                    # 以默认 agent 角色启动 TUI，也可传一个首题参数
-hanu advisor                            # 以 Advisor 角色启动 TUI（读取 ~/.config/hanu/advisor.md，开放 /bg 与后台任务）
+hanu advisor                            # 以 Advisor 角色启动 TUI（读取 ~/.config/hanu/advisor.md，仅 Responses 支持后台任务）
 hanu -p '说明这个项目如何运行测试'         # 最终回答写入 stdout，诊断写入 stderr
-hanu probe                              # auto 分别探测 WS 和 SSE；无密钥：SKIP，退出 77，不发请求
+hanu probe                              # Responses 默认探测 WS 和 SSE，Chat 仅探测 SSE
 hanu model list --refresh               # 查询并缓存网关模型列表与本地能力元数据
 hanu skill list                         # 列出本地 Skills，无需模型调用
+hanu mcp ls                             # 列出已配置服务当前提供的工具
+hanu mcp show SERVER TOOL               # 查看工具的输入参数模式
+hanu mcp call SERVER TOOL '{}'          # 调用无需参数的工具
 hanu config show                        # 列出每项设置及设定它的层
 ```
 
-`probe` 每种选定传输只尝试一次；有凭据时任何探测失败都退出 `1`（不会报 `SKIP`）。
+`probe` 读取模型目录，对每种选定的传输方式只尝试一次。无密钥时输出 `SKIP`，退出码为 `77`，不发请求。任一探测失败时退出码为 `1`。
 
 ## 命令与按键
 
-`hanu agent --help` 和 `hanu advisor --help` 列出全部参数（`--effort` 是 `--reasoning-effort` 的别名）；`hanu help OBJECT` 覆盖 `session`、`model`、`skill` 和 `config`；`hanu help task` 说明后台任务。所有 `list` 和 `show` 默认输出表格；脚本可加 `-f json`，用可重复的 `-c COLUMN` 选择列。`hanu config set KEY VALUE` 写入用户配置；`--project` 写入 `.hanu/config.json`，并拒绝配置一节列出的仅限用户配置的键。
+`hanu agent --help` 和 `hanu advisor --help` 列出全部参数（`--effort` 是 `--reasoning-effort` 的别名）；`hanu help OBJECT` 覆盖 `session`、`model`、`skill`、`mcp` 和 `config`；`hanu help mcp [ACTION]` 列出 MCP 命令或说明指定动作；`hanu help task` 说明后台任务。所有 `list` 和 `show` 默认输出表格；脚本可加 `-f json`，用可重复的 `-c COLUMN` 选择列。`hanu config set KEY VALUE` 写入用户配置；`--project` 写入 `.hanu/config.json`，并拒绝配置一节列出的仅限用户配置的键。
 
 | 目标 | TUI 操作 |
 |---|---|
@@ -49,18 +52,22 @@ hanu config show                        # 列出每项设置及设定它的层
 | Bash 日志 | `Ctrl+P` 单次调用打开 Pager，多次调用打开 `/logs`。`/logs` 中 `f` 筛选失败/异常，`/` 实时过滤，`↑`/`↓` 选择，`Enter` 打开，`c` 查看完整命令，`b`/`Esc` 返回。Pager 中 `/` 搜索，`Home`/`End` 跳到首尾 512 KiB。 |
 | 复制与链接 | 主视图的鼠标选择和 `Cmd`/`Ctrl`+点击链接由终端处理。全窗口视图中，左键拖选、双击或三击松手时经 OSC 52 复制，`y` 复制选区或已载入文本；`/copy`、`/copy code`、`/copy bash` 分别复制最近回答、代码块和完整 Bash 输出。`Ctrl`+点击打开链接（macOS 用 `open`，Linux 用 `xdg-open`，SSH 或无图形环境回退为 OSC 52 复制）。 |
 | 分支与恢复 | `/rewind` 打开边界选择器（`Enter` 确认），`/rewind ID` 直接跳转，`/branch NAME [ID]` 新建或切换分支，`/clear` 回到根，`/ack-effects` 解锁崩溃遗留副作用。 |
-| Advisor 后台任务 | 仅交互式 `hanu advisor`：模型在 Bash 内通过 `hanu task watch --timeout-s N -- '<cmd>'`（N 必填，1–86400）、`task ls`、`task cancel ID` 管理最多 4 个隔离槽，并按额度自动唤醒（每个用户周期 6 次请求 + 快退熔断）。用户用 `/bg [ls\|cancel ID\|cancel all]` 查看或中止，用 `/pager bg-…` 查看归档。这样启动的 worker Hanu 使用自己的密钥：在用户配置中设置 `worker_api_key_env`（或 `HANU_WORKER_API_KEY_ENV`），值为保存该密钥的环境变量名。Bash 可以读取该密钥，父层密钥不会进入 Bash，worker 也不会再向下传递。 |
+| Advisor 后台任务 | 仅限使用 Responses 的交互式 `hanu advisor`：模型在 Bash 内通过 `hanu task watch --timeout-s N -- '<cmd>'`（N 必填，1–86400）、`task ls`、`task cancel ID` 管理最多 4 个隔离槽，并按额度自动唤醒（每个用户周期 6 次请求 + 快退熔断）。用户用 `/bg [ls\|cancel ID\|cancel all]` 查看或中止，用 `/pager bg-…` 查看归档。这样启动的 worker Hanu 使用自己的密钥：在用户配置中设置 `worker_api_key_env`（或 `HANU_WORKER_API_KEY_ENV`），值为保存该密钥的环境变量名。Bash 可以读取该密钥，父层密钥不会进入 Bash，worker 也不会再向下传递。 |
 | 控制、主题与帮助 | `/retry` 查询状态，`/retry on` / `/retry off` 切换自动重试，`/segment` 重置连接段。忙时 `Esc` / `Ctrl+C` 或 `/cancel` 取消（`/` 弹窗打开时 `Esc` 先关闭弹窗）；空闲时 `Ctrl+C` 清草稿，空输入 1.5 秒内双 `Ctrl+C` 或 `/exit` 退出。`/theme` 按内置与用户主题循环，`/theme NAME` 直接选择或热重载（只影响本地重绘，忙时可用）。`/image PATH` 预览本地图片，不写入模型上下文；助手回复中的本地 Markdown 图片自动渲染。`/` 打开分组命令弹窗（`Tab` 补全，`Enter` 执行，`Esc` 关闭）；`/skill NAME` 请求已索引 Skill；`/help` 查看快捷键。 |
 
 ## 会话与恢复
 
 在原启动目录运行 `hanu --resume <sid>` 继续会话，或用 `hanu -c` 继续该目录最新的会话。放在最前面的 `-C DIR` 视同在 `DIR` 中启动。会话角色和启动环境指纹必须匹配；指纹包含 `PATH` 和 `HOME`，不包含 `TERM`、`TMUX_PANE`、`WINDOWID`、`SSH_CONNECTION` 等终端、窗格、窗口和连接变量。`-n NAME` 为新会话命名，`--session-id ID` 指定其 ID。
 
+想换个思路又不改动原对话，可以运行 `hanu --resume <sid> --fork` 或 `hanu -c --fork`。新会话从原会话已发布的历史继续，无需退出原会话。`-n NAME` 和 `--session-id ID` 指定新会话的名称和 ID。**两个会话修改的是同一批文件。** 请等前台命令和后台任务结束后再运行 `--fork`。
+
 若崩溃后留有未决前台或后台副作用（`EffectsUnknown`），核实工作区和外部进程后运行 `/ack-effects` 解锁（不会自动重跑）。
 
 `hanu usage --agents [SID]` 列出各次 worker 运行的用量和合计，费用以微美元计。在 Hanu 的 Bash 中可省略 `SID`。`--max-cost` 计入 worker 上报的费用。
 
 `hanu session list` 按最近活动列出本目录的会话，`session show <sid>` 显示单个会话。`session log <sid>` 只读扫描并校验到 `head` 的已发布谱系，输出 JSONL，不加载模型或重试配置，也不用凭据。`session export <sid> [-f json|md]` 不调用模型，输出执行过的命令及退出码、用量和最后一条回答，校验失败的日志行标为不完整。`session rm <sid>` 和 `session prune --older 30d` 不会删除运行中或仍在启动的会话。会话保存在 `${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`；相对 `XDG_DATA_HOME` 会被忽略，没有绝对 `HOME` 时不能持久化。
+
+`hanu session export <sid> -f json` 的 `changed_files` 按当前谱系列出各轮工作树的净变化，包括同期的外部编辑。每条记录对应本轮结束时的会话 `head`。状态为 `ok`、`files` 为空且 `truncated` 为 `false` 才表示没有变化。`unavailable` 和 `not_git` 表示无法取得列表，原因见 `reason`。缺少条目表示该轮没有记录。导出只读日志，不运行 Git，列出路径和增删行数，不含补丁。Markdown 和整次运行的交接记录沿用各自的格式。
 
 TUI 中 `/resume` 按最近活动列出本目录的会话，每个会话两行：名称或首条消息，然后是最近活动时间、角色、日志大小、有未结算后台任务时的 `bg` 和状态。输入文字即搜索，`Esc` 清空搜索。`Space` 预览完整对话。`Enter` 结束当前会话并在同一终端继续所选会话。
 
@@ -82,17 +89,67 @@ TUI 中 `/resume` 按最近活动列出本目录的会话，每个会话两行�
 
 ## 配置
 
-优先级为 **CLI > `HANU_*` 环境变量 > `.hanu/config.json` > 用户配置 > 内建默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取 `$HOME/.config/hanu/config.json`（需要绝对 `HOME`）。可选的静态模型元数据放在 `~/.config/hanu/models.json` 和 `.hanu/models.json`。
+优先级为 **CLI > `HANU_*` 环境变量 > `.hanu/config.json` > 用户配置 > 内建默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取 `$HOME/.config/hanu/config.json`（需要绝对 `HOME`）。用户可在配置文件所在目录添加模型目录文件 `models.json`。模型 ID 相同时，`.hanu/models.json` 逐字段覆盖用户设置。
 
 网关、模型、推理强度、上下文容量和软预算可用 `HANU_BASE_URL`、`HANU_MODEL`、`HANU_REASONING_EFFORT`、`HANU_CONTEXT_WINDOW`、`HANU_CONTEXT_BUDGET` 或 CLI 参数覆盖。
 
-信任边界：Hanu 自动读取启动目录的 `.hanu/config.json`，不弹信任提示。项目配置不能设置 `base_url`、`api_key_env`、`extra_headers` 或 `aa_api_key_env`：读取这些键的命令遇到项目中的非 null 值即报 `InvalidConfig`，不读取该键的命令忽略它。只有用户配置、`HANU_*` 环境变量和 CLI 参数能覆盖这些项的内建默认值（`aa_api_key_env` 有 `HANU_AA_API_KEY_ENV`，没有 CLI 参数）。项目配置仍可改变 Skills 目录；`bash` 以当前用户权限运行，无命令审批或内置沙箱。提供凭据前请先检查陌生项目的配置。
+信任边界：Hanu 自动读取启动目录的 `.hanu/config.json`，不弹信任提示。项目配置不能设置 `base_url`、`api_key_env`、`extra_headers`、`worker_api_key_env`、`mcp_servers` 或 `aa_api_key_env`：读取这些键的命令遇到项目中的非 null 值即报 `InvalidConfig`，不读取该键的命令忽略它。只有用户配置能设置 `mcp_servers`。其他受保护的键可有环境变量或命令行参数覆盖（`aa_api_key_env` 和 `worker_api_key_env` 有对应的环境变量，没有 CLI 参数）。`Authorization`、`x-api-key` 和 `anthropic-version` 是保留请求头，不区分大小写。项目配置仍可改变 Skills 目录；`bash` 以当前用户权限运行，无命令审批或内置沙箱。提供凭据前请先检查陌生项目的配置。
 
 启动或恢复 agent 会话时，Hanu 从启动目录向上查找最近的 `AGENTS.md`，最多读取 32 KiB 加入模型提示词。查找到 Git 工作树根目录为止；不在 Git 工作树内时到文件系统根目录为止。Advisor 不查找该文件。
+
+### 使用本地 MCP 服务
+
+**即使是 `ls` 也会以当前用户身份运行本地程序，没有沙箱。** 只配置可信的服务。Bash 能读取 MCP 凭据，服务输出可能进入会话归档。模型通过唯一的工具 Bash 执行这些命令。MCP 命令本身不需要模型 API 密钥。
+
+假设 `/opt/bin/notes` 是提供 `echo` 工具的 stdio 服务。若服务需要令牌，请在启动 Hanu 前导出 `MCP_NOTES_TOKEN`。`config set` 会替换整个服务映射。不需要令牌时可省略 `env`。
+
+```sh
+hanu config set mcp_servers '{"notes":{"transport":"stdio","command":"/opt/bin/notes","args":["--stdio"],"env":{"TOKEN":"MCP_NOTES_TOKEN"}}}'
+hanu mcp ls
+hanu mcp show notes echo
+hanu mcp call notes echo '{"text":"hello"}'
+hanu mcp call notes echo '{"text":"hello"}' -f json -c tool -c content
+```
+
+请使用可执行文件的绝对路径。Hanu 在 `/` 中原样传入参数，只传递 `PATH`、`HOME` 和显式绑定的变量。每个目标变量都映射到以 `MCP_` 开头的变量名，不要填写密钥值。`config get mcp_servers` 只显示服务名与传输方式。绑定的变量缺失或为空时，对应服务不可用。每次调用都通过 stdio 实时联系服务，不使用缓存，不支持 HTTP。
+
+`call` 在管道中也默认输出文本。用 `-f json` 获取带类型的内容，用 `-c` 选择字段。工具名为 `-echo` 时，运行 `hanu mcp show notes -- -echo`。部分服务不可用或工具报错时仍输出结果，退出码为 `1`。若回复丢失，请先确认操作是否生效，再决定是否重试。
+
+### 模型目录：DeepSeek 和 GLM
+
+在 `models.json` 中指定 `api` 和 `profile`。Hanu 不会根据模型 ID 或网关的 `/models` 列表推断这两个字段。若省略 `api` 或设为 `"unknown"`，Hanu 会警告并使用 Responses。Chat Completions 要求 `profile` 为 `deepseek` 或 `glm`，其他 API 不接受 `profile`。
+
+```json
+{
+  "version": 1,
+  "models": {
+    "deepseek-flash": {"api": "chat_completions", "profile": "deepseek", "default_effort": "high"},
+    "deepseek-v4-pro": {"api": "chat_completions", "profile": "deepseek", "default_effort": "high"},
+    "glm-5.3": {"api": "chat_completions", "profile": "glm", "default_effort": "high"},
+    "glm-5.4": {"api": "chat_completions", "profile": "glm", "default_effort": "high"}
+  }
+}
+```
+
+每次运行只使用一个可信的基础 URL。请将对应的 Bearer 令牌放入 `HANU_API_KEY` 或 `--api-key-env` 指定的环境变量中。`profile` 不决定请求发往哪里。请通过用户配置的 `base_url`、`HANU_BASE_URL` 或 `--base-url` 指定地址。Hanu 保留代理路径，只追加一次 `/chat/completions`。
+
+```sh
+hanu model list --offline -c id -c api -c profile
+hanu probe --model deepseek-flash --base-url https://api.deepseek.com --api-key-env DEEPSEEK_API_KEY
+hanu probe --model glm-5.4 --base-url https://api.z.ai/api/paas/v4 --api-key-env GLM_API_KEY
+```
+
+使用 Chat 时，`transport` 设为 `"auto"` 或 `"sse"` 都使用 SSE。设为 `"ws"` 或启用 `store: true` 会报 `InvalidConfig`。两种配置都启用思考模式。用 `--effort low|high|max` 指定推理强度，默认为 `high`。用 `hanu model show ID` 查看 `profile` 及其来源。
+
+**Chat 的推理文本以明文保存在会话的 `blobs/` 目录中。** 切换 API、端点或模型时，Hanu 会略去其他来源的私有推理。笔记和编辑过的行即使没有推理文本也能重放。Chat 不支持 Advisor 后台任务，`/bg` 返回 `TaskUnavailable`。所选历史中若有后台结果，请使用 Responses 恢复会话，或回退到这些结果之前。
+
+### 价格和用量
 
 在目录中为模型配置 `price`，例如 `{"version":1,"models":{"my-model":{"price":{"input":1.25,"cached_input":0.125,"output":10}}}}`。单价以每百万 token 的美元数计；省略 `cached_input` 时，缓存 token 按 `input` 单价计费。`hanu model show ID` 和 `hanu model list -c id -c price` 显示已配置的单价。计量行和 `/context` 用 `?` 表示费用未知，用 `$0` 表示已知费用为零；供应商未报告缓存用量时，费用带 `~` 前缀。
 
 TUI 中 `/usage`（或 `/cost`）打开有三页的面板。Session 页显示计量行记录的本会话费用、缓存命中率和 token 用量。Agents 页读取与 `hanu usage --agents` 相同的用量文件，列出本会话的 worker 及合计；`r` 重新读取。Stats 页汇总本机全部会话：52 周活动热力图，以及会话数、活跃天数和按模型的 token、费用与占比；`r` 在全部时间、7 天和 30 天之间切换。没有单价的模型显示 `—`，并提示配置单价。
+
+### 主题
 
 TUI 内置四套主题：`main`（默认）、`moon`、`dawn`（Rosé Pine）与浅色的 `mist`。可用 `hanu --theme dawn`、`HANU_THEME` 或 `"theme": "dawn"` 选择，也支持将自定义 JSON 色板放在 `~/.config/hanu/themes/<name>.json` 并用 `/theme <name>` 热重载。
 

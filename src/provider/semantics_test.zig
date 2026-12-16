@@ -10,13 +10,15 @@ test "failed and incomplete responses retain validated usage" {
     inline for (.{ "failed", "incomplete" }) |kind| {
         var s: c.Stream = .{ .arena = ar.allocator() };
         const update = try s.feed("{\"type\":\"response." ++ kind ++ "\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":4}}}}");
-        const u = (try update.failed.usage).?;
+        try t.expect(update == .failed);
+        const u = (try s.latest_usage).?;
         try t.expectEqual(5, u.input_tokens);
         try t.expectEqual(4, u.cachedTokens().?);
         try t.expectEqual(2, u.output_tokens);
         var bad: c.Stream = .{ .arena = ar.allocator() };
         const invalid = try bad.feed("{\"type\":\"response." ++ kind ++ "\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":4}}}}");
-        try t.expectError(error.InvalidUsage, invalid.failed.usage);
+        try t.expect(invalid == .failed);
+        try t.expectError(error.InvalidUsage, bad.latest_usage);
     }
 }
 
@@ -24,7 +26,8 @@ test "one codec: hydrate authorized reasoning, full vs incremental input and exa
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var s: c.Stream = .{ .arena = a };
+    const producer = try @import("common.zig").Producer.init(a, "responses", "http://local/responses", "m");
+    var s: c.Stream = .{ .arena = a, .producer = producer };
     _ = try s.feed("{\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}");
     _ = try s.feed("{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"why\"}");
     const turn = (try s.feed("{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs\",\"encrypted_content\":\"cipher\"},{\"type\":\"function_call\",\"call_id\":\"x\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}],\"usage\":{\"input_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":3},\"output_tokens\":2,\"total_tokens\":7}}}")).completed;
@@ -39,6 +42,7 @@ test "one codec: hydrate authorized reasoning, full vs incremental input and exa
         .model = "m",
         .history = try c.rows(a, history, null),
         .blobs = turn.blobs,
+        .producer = producer,
         .cache_key = "session",
     };
     const full = try c.encode(a, .sse, in, null);
@@ -50,13 +54,28 @@ test "one codec: hydrate authorized reasoning, full vs incremental input and exa
     try t.expect(std.mem.find(u8, delta, "function_call_output") != null and std.mem.find(u8, delta, "previous_response_id") != null);
     var missing = in;
     missing.blobs = &.{};
-    try t.expectError(error.MissingBlob, c.encode(a, .ws, missing, null));
+    try t.expectError(error.PrivateHistoryMismatch, c.encode(a, .ws, missing, null));
     try t.expectError(error.InvalidContinuation, c.encode(a, .ws, in, "r"));
     try t.expectError(error.InvalidContinuation, c.rows(a, history, 3));
     // Pre-fix journals may contain a byte array. Even a replay of one must put a string on the wire.
     incremental.history = try c.rows(a, "{\"kind\":\"tool_output\",\"call_id\":\"x\",\"output\":[255,65]}", 1);
     const legacy = try std.json.parseFromSliceLeaky(std.json.Value, a, try c.encode(a, .ws, incremental, "r"), .{});
     try t.expectEqualStrings("�A", legacy.object.get("input").?.array.items[0].object.get("output").?.string);
+}
+
+test "Responses server_error cannot override HTTP 402 or 409" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const code = c.httpError(ar.allocator(),
+        \\{"error":{"code":"server_error"}}
+    );
+    try t.expectEqual(.server_error, code);
+    var b = seg.Budget.init(.sse);
+    try b.issue(.{});
+    for ([_]u16{ 402, 409 }) |status| {
+        try t.expect(b.failed(.{}, .{ .kind = .http, .status = status, .code = code }, false, 0) == .stop);
+    }
+    try t.expect(b.failed(.{}, .{ .kind = .remote, .code = code }, false, 0) == .retry);
 }
 
 test "virtual clock: 128 schedules cover segmentation, classifications, full jitter and one budget" {
@@ -279,4 +298,8 @@ test "developer background replay is typed and cannot promote command or stdout 
     history[3].opaque_refs = &.{};
     try t.expectError(error.InvalidBackground, c.encode(a, .ws, input, null));
     try t.expectError(error.InvalidBackground, c.rows(a, "{\"kind\":\"background_result\",\"id\":\"bg-419-2-1\",\"text\":null}", null));
+}
+
+test {
+    _ = @import("chat_test.zig");
 }

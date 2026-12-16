@@ -26,7 +26,7 @@ with separate temporary caches. Headless must work with an empty `--system`;
 package lookup read-only and disables fetching; it does not change filesystem
 permissions. The cache stays writable for restore, save and cleanup.
 Both binaries must print usage for `--help` and skip `probe` with exit 77 and no
-key. Linux runs the five fast cases below. On Darwin, `tests/ci/macos_smoke.py`
+key. Linux runs the fast cases below. On Darwin, `tests/ci/macos_smoke.py`
 instead checks native tools, loopback WS, log, budget, SIGINT/PGID and a
 controlling PTY. The hosted arm64 first-run log is non-blocking; Linux's
 cross-builds are not a substitute for it.
@@ -78,11 +78,13 @@ rejects `ui.py`. There is no automatic fallback or skip.
 | `fixup.py wire` (fast, headless) | transport failure and retry boundaries |
 | `w4_budget.py soft-headless` (fast, headless) | CLI, JSONL, wire and plain budgets, stale edits, immutable receipts and static instructions |
 | `w5_limits.py` (fast, headless) | WS/SSE charges, send counts, soft notices, timeouts, process group cancellation, heartbeats, handoff exports and agent notes |
+| `apis.py` (fast, TUI binary) | Responses replay after SSE fallback and WS resume, Responses and Chat redirect refusal, DeepSeek and GLM probes, interleaved tools, private replay, cache charges, errors, drops, edits and Advisor task restrictions |
 | `matrix.py prefix` (fast, TUI) | real post-rewind WS prefix |
 | `matrix.py cwd`, `diagnosis`, `live`, `segment` | stable start directory, rejected drafts, live PGID/epoch, segmentation, budgets and TTL |
 | `matrix.py hard` | 482 real seconds in Bash to cross `min(soft+480,3300)` before continuation |
 | `fixup.py binary`, `projection`, `signals`, `controls`, `opaque` | byte boundaries, edit size, signal escalation, rejected controls and opaque replay |
 | `fixup.py rewind`, `batch` | observer rejection; substitute the executable from `tests/fixup/observer.zig` |
+| `fork.py` (fast, TUI) | headless fork of a live TUI, separate cache keys, WS continuity and fork refusals |
 | `resume.py` | headless restarts and 12 commands across Bash, partial streams and retry timers |
 | `w3_recovery.py` | real process loss, interrupted batches, partial and failed turns |
 | `w4_budget.py` | full edits, cache accounting, soft budgets, warning colors and PTY restores |

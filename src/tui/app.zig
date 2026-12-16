@@ -1658,6 +1658,7 @@ fn loop(s: *App, initial: ?[]const u8) !void {
 }
 
 pub const Preferences = struct {
+    started: ?*bool = null,
     theme: []const u8,
     config_dir: ?[]const u8,
     home: []const u8,
@@ -1799,6 +1800,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     if (size.rows == 0) size.rows = 24;
     try app.region.start(&vx, tty.writer(), size.rows, size.cols, if (caret) |c| c[0] else null);
     started = true;
+    if (prefs.started) |ready| ready.* = true;
     // Lines logged since, as during the caret wait, follow the restored history.
     const late = try prefs.take_log(logs.allocator());
     try taken.appendSlice(logs.allocator(), late);

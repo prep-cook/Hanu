@@ -15,6 +15,7 @@ pub fn build(b: *Build) void {
     const provider = layer(b, "provider/probe", target, optimize);
     fuzz(b, "fuzz-lineage", store, "fuzz multi-branch rewind");
     const exec = layer(b, "exec/bash", target, optimize);
+    const mcp = layer(b, "mcp/root", target, optimize);
     const runtime = layer(b, "runtime/engine", target, optimize);
     const proto = layer(b, "term_proto/root", target, optimize);
     const headless = layer(b, "headless/root", target, optimize);
@@ -27,6 +28,7 @@ pub fn build(b: *Build) void {
     headless.addImport("hanu_runtime", runtime);
     headless.addImport("term_proto", proto);
     app.addImport("hanu_runtime", runtime);
+    app.addImport("hanu_mcp", mcp);
     config.addImport("hanu_provider", provider); // consume the same retry value and header validation
     config.addImport("hanu_model", model);
     app.addImport("config", config);
@@ -54,7 +56,7 @@ pub fn build(b: *Build) void {
         }
     }
 
-    for ([_]*Module{ model, store, provider, exec, runtime, config, proto, headless, app }) |m| moduleTest(b, tests, compile_tests, m);
+    for ([_]*Module{ model, store, provider, exec, mcp, runtime, config, proto, headless, app }) |m| moduleTest(b, tests, compile_tests, m);
     // Test assembly only: exercise both data planes without adding a peer production edge.
     const local = layer(b, "exec/integration/roundtrip_test", target, optimize);
     local.addImport("hanu_store", store);
@@ -64,10 +66,19 @@ pub fn build(b: *Build) void {
     forbidden(b, dag, model, "src/model/deny_runtime.zig", "no module named 'hanu_runtime' available within module 'root'");
     forbidden(b, dag, store, "src/store/deny_exec.zig", "no module named 'hanu_exec' available within module 'root'");
     forbidden(b, dag, store, "src/store/deny_relative.zig", "import of file outside module path");
+    forbidden(b, dag, mcp, "src/mcp/deny_config.zig", "no module named 'config' available within module 'root'");
+    forbidden(b, dag, mcp, "src/mcp/deny_provider.zig", "no module named 'hanu_provider' available within module 'root'");
+    forbidden(b, dag, mcp, "src/mcp/deny_relative.zig", "import of file outside module path");
     forbidden(b, dag, headless, "src/headless/deny_vaxis.zig", "no module named 'vaxis' available within module 'root'");
 
     const exe = b.addExecutable(.{ .name = "hanu", .root_module = app });
     b.installArtifact(exe);
+    const fork_test = layer(b, "app/fork_test", target, optimize);
+    const bin = b.addOptions();
+    bin.addOptionPath("hanu", exe.getEmittedBin());
+    fork_test.addOptions("bin", bin);
+    fork_test.addImport("config", config);
+    moduleTest(b, tests, compile_tests, fork_test);
     if (tui_enabled) {
         const step = b.step("tui-probe", "Compile the real interactive executable (never open a TTY)");
         step.dependOn(&exe.step);

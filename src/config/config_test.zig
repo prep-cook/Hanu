@@ -1,4 +1,5 @@
 const std = @import("std");
+const transport = @import("hanu_provider").transport;
 const config = @import("config.zig");
 const t = std.testing;
 const mem = std.mem;
@@ -15,7 +16,7 @@ test "load merges retry field-by-field; CLI > env > project > user" {
     try env.put("HOME", home);
     const d = try config.resolve(g, t.io, tmp.dir, &env, &.{}, .run);
     try t.expectEqualStrings("http://127.0.0.1:8317/v1/responses", d.urls.http);
-    try t.expectEqualStrings("ws://127.0.0.1:8317/v1/responses", d.urls.ws);
+    try t.expectEqualStrings("http://127.0.0.1:8317/v1", d.urls.base);
     try t.expectEqual(@as(u8, 8), d.settings.retry.max_attempts);
     try t.expect(mem.startsWith(u8, d.session_root.?, try g.print("{s}/.local/share/hanu/sessions/", .{home})));
     try tmp.dir.createDirPath(t.io, ".config/hanu");
@@ -30,7 +31,7 @@ test "load merges retry field-by-field; CLI > env > project > user" {
     });
     const p = try config.resolve(g, t.io, tmp.dir, &env, &.{}, .run);
     try t.expectEqual(@as(u8, 3), p.settings.retry.max_attempts);
-    try t.expectEqualStrings("wss://user/proxy/v1/responses", p.urls.ws);
+    try t.expectEqualStrings("https://user/proxy/v1", p.urls.base);
     try env.put("HANU_RETRY_MAX", "4");
     try env.put("HANU_BASE_URL", "http://env/p");
     try env.put("HANU_AUTO_RETRY", "true");
@@ -44,7 +45,7 @@ test "load merges retry field-by-field; CLI > env > project > user" {
     try t.expectEqual(@as(f64, 3), c.settings.retry.backoff_factor);
     try t.expectEqual(@as(u8, 64), c.settings.retry.max_attempts);
     try t.expectEqual(@as(u32, 300000), c.settings.retry.max_delay_ms);
-    try t.expectEqualStrings("wss://cli/v1/responses", c.urls.ws);
+    try t.expectEqualStrings("https://cli/v1", c.urls.base);
     try t.expectEqualStrings(std.Io.Dir.path.basename(d.session_root.?), std.Io.Dir.path.basename(c.session_root.?));
     try t.expect(mem.startsWith(u8, c.session_root.?, "/xdg/data/hanu/sessions/"));
     try t.expectEqual(@as(usize, 64), std.Io.Dir.path.basename(c.session_root.?).len);
@@ -146,11 +147,16 @@ test "normalized URLs are idempotent and reject credentials or ambiguous suffixe
     var a = std.heap.ArenaAllocator.init(t.allocator);
     defer a.deinit();
     const g = a.allocator();
-    const urls = try config.endpoints(g, "HTTPS://[::1]:443/v1/responses///responses///");
+    const urls = try transport.endpoints(g, "HTTPS://[::1]:443/v1/responses///responses///", .responses);
     try t.expectEqualStrings("https://[::1]:443/v1/responses", urls.http);
-    try t.expectEqualStrings("wss://[::1]:443/v1/responses", urls.ws);
+    try t.expectEqualStrings("https://[::1]:443/v1", urls.base);
+    const deepseek = try transport.endpoints(g, "https://api.deepseek.com", .{ .chat_completions = .deepseek });
+    try t.expectEqualStrings("https://api.deepseek.com/chat/completions", deepseek.http);
+    const glm = try transport.endpoints(g, "https://api.z.ai/api/paas/v4/responses/", .{ .chat_completions = .glm });
+    try t.expectEqualStrings("https://api.z.ai/api/paas/v4/chat/completions", glm.http);
+    try t.expectEqualStrings("https://api.z.ai/api/paas/v4", glm.base);
     for ([_][]const u8{ "", "ws://h", "http:///p", "http://u:k@h", "http://h\r\n", "http://h:65536", "http://h/v?q", "http://h/#fragment" }) |bad|
-        try t.expectError(error.InvalidBaseUrl, config.endpoints(g, bad));
+        try t.expectError(error.InvalidBaseUrl, transport.endpoints(g, bad, .responses));
 }
 
 test "scan accepts only closed frontmatter, sorts and bounds the index, project overrides" {
@@ -194,9 +200,9 @@ fn fuzzInput(_: void, smith: *t.Smith) !void {
     smith.bytes(bytes[0..n]);
     const raw = bytes[0..n];
     const url = try g.print("https://fixture/{s}", .{raw});
-    if (config.endpoints(g, url)) |u| {
+    if (transport.endpoints(g, url, .responses)) |u| {
         try t.expect(mem.endsWith(u8, u.http, "/responses"));
-        try t.expectEqualStrings(u.http, (try config.endpoints(g, u.http)).http);
+        try t.expectEqualStrings(u.http, (try transport.endpoints(g, u.http, .responses)).http);
     } else |err| if (err != error.InvalidBaseUrl) return err;
     if (config.skills.parse(try g.print("---\nname: fuzz\ndescription: {s}\n---\n", .{raw}))) |s| {
         try t.expect(try std.unicode.utf8CountCodepoints(s.text()) <= 160);
@@ -543,6 +549,8 @@ test "strict catalog keys, unicode model IDs and diagnostic scopes" {
     for ([_][]const u8{ "a\u{a0}b", "a\u{1680}b", "a\u{2007}b", "a\u{202f}b", "a\u{205f}b", "a\u{3000}b" }) |id|
         try t.expect(!config.models.validId(id));
     try t.expect(config.models.validId("vendor/模型"));
+    try t.expectError(error.InvalidModelsCatalog, config.resolve(a, t.io, tmp.dir, &env, &.{}, .probe));
+    try tmp.dir.deleteFile(t.io, ".hanu/models.json");
     try env.put("HANU_AA_API_KEY_ENV", "1BAD");
     try env.put("HANU_CONTEXT_BUDGET", "bad");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"context_budget\":\"bad\",\"model\":\"m\",\"skills_dirs\":[\"test\"]}" });
@@ -630,4 +638,159 @@ test "config set writes the user or project file and refuses user-only keys in t
     try t.expectEqualStrings("project", item(items, "skills_dirs").source);
     try t.expectEqualStrings("[\"skills\"]", item(items, "skills_dirs").value);
     try t.expectEqualStrings("user", item(items, "theme").source);
+}
+
+test "Chat catalog overlays select SSE, endpoint and effort for both run and probe" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try env.put("HANU_BASE_URL", "https://example.com/proxy%20path/v1/chat/completions/");
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/models.json", .data =
+        \\{"version":1,"models":{"alias":{"api":"chat_completions","profile":"deepseek"},"glm-5.4":{"api":"unknown"}}}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{"alias":{"profile":"glm"}}}
+    });
+    try env.put("HANU_MODEL", "alias");
+    inline for (.{ .run, .probe }) |purpose| {
+        const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{}, purpose);
+        try t.expectEqualStrings("https://example.com/proxy%20path/v1/chat/completions", cfg.urls.http);
+        try t.expectEqual(.sse, cfg.settings.transport);
+        try t.expectEqual(.glm, cfg.api.chat_completions);
+        const sources = cfg.directory.get("alias").?.field_sources;
+        try t.expectEqual(.user, sources.api.?);
+        try t.expectEqual(.project, sources.profile.?);
+        try t.expectEqualStrings("high", cfg.settings.reasoning_effort);
+        for ([_][]const u8{ "low", "max" }) |level| {
+            const chosen = try config.resolve(a, t.io, tmp.dir, &env, &.{ "--effort", level }, purpose);
+            try t.expectEqualStrings(level, chosen.settings.reasoning_effort);
+        }
+        try t.expectError(error.UnsupportedEffort, config.resolve(a, t.io, tmp.dir, &env, &.{ "--effort", "medium" }, purpose));
+        try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{ "--transport", "ws" }, purpose));
+        for ([_][]const u8{ "glm-5.4", "deepseek-flash" }) |id| {
+            const fallback = try config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", id }, purpose);
+            try t.expectEqualStrings("https://example.com/proxy%20path/v1/responses", fallback.urls.http);
+            try t.expectEqual(.auto, fallback.settings.transport);
+        }
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"store\":true}" });
+    inline for (.{ .run, .probe }) |purpose| try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, purpose));
+}
+
+test "catalog validates Chat profile pairs and effort sets after overlay" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    for ([_][]const u8{
+        "{\"api\":\"chat_completions\"}",
+        "{\"api\":\"chat_completions\",\"profile\":\"other\"}",
+        "{\"api\":\"responses\",\"profile\":\"glm\"}",
+        "{\"profile\":\"deepseek\"}",
+        "{\"api\":\"chat_completions\",\"profile\":\"glm\",\"efforts\":[\"medium\"]}",
+        "{\"api\":\"chat_completions\",\"profile\":\"deepseek\",\"default_effort\":\"xhigh\"}",
+    }) |bad| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data = try a.print("{{\"version\":1,\"models\":{{\"m\":{s}}}}}", .{bad}) });
+        try t.expectError(error.InvalidModelsCatalog, config.resolve(a, t.io, tmp.dir, &env, &.{}, .models));
+    }
+}
+
+test "reserved credential headers cannot be supplied as extra headers" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    for ([_][]const u8{ "Authorization", "X-API-Key", "Anthropic-Version" }) |name| {
+        try env.put("HANU_EXTRA_HEADERS", try a.print("{{\"{s}\":\"wrong\"}}", .{name}));
+        try t.expectError(error.ReservedHeader, config.resolve(a, t.io, tmp.dir, &env, &.{}, .probe));
+    }
+}
+
+test "MCP definitions are user-only, replaced as a unit and explained without bindings" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const key = "mcp_servers";
+    try t.expectError(error.UserOnlyKey, config.set(a, t.io, tmp.dir, &env, key, "{}", .project));
+    const servers =
+        \\{"a-2.z_":{"transport":"stdio","command":"/bin/echo","args":["$HOME",""],"env":{"TOKEN":"MCP_NOTES"}}}
+    ;
+    try config.set(a, t.io, tmp.dir, &env, key, servers, .user);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    const path = ".hanu/config.json";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{\"mcp_servers\":null}" });
+    const selected = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .mcp);
+    try t.expectEqualStrings("$HOME", selected.settings.mcp_servers[0].argv[1]);
+    const shown = item(try config.explain(a, t.io, tmp.dir, &env), key);
+    try t.expectEqualStrings("user", shown.source);
+    try t.expectEqualStrings("{\"a-2.z_\":{\"transport\":\"stdio\"}}", shown.value);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{\"mcp_servers\":{}}" });
+    try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
+    try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .mcp));
+    inline for (.{ .models, .skills, .probe }) |purpose| _ = try config.resolve(a, t.io, tmp.dir, &env, &.{}, purpose);
+    try config.set(a, t.io, tmp.dir, &env, key, "{}", .user);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{}" });
+    try t.expectEqualStrings("{}", item(try config.explain(a, t.io, tmp.dir, &env), key).value);
+}
+
+test "MCP definitions reject ambiguous and unsafe fields offline" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("XDG_CONFIG_HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const key = "mcp_servers";
+    const fields = "\"transport\":\"stdio\",\"command\":\"/bin/x\"";
+    const entry = "{" ++ fields ++ "}";
+    for ([_][]const u8{
+        "[]",
+        "null",
+        "{\"-x\":" ++ entry ++ "}",
+        "{\"" ++ "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++ "\":" ++ entry ++ "}",
+        "{\"x\":" ++ entry ++ ",\"x\":" ++ entry ++ "}",
+        "{\"x\":{}}",
+        "{\"x\":{\"command\":\"/x\"}}",
+        "{\"x\":{\"transport\":\"stdio\",\"command\":\"x\"}}",
+        "{\"x\":{\"transport\":\"http\",\"url\":\"https://example.org\"}}",
+    }) |bad| try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, key, bad, .user));
+    for ([_][]const u8{
+        "\"transport\":\"stdio\"",
+        "\"url\":null",
+        "\"other\":0",
+        "\"args\":null",
+        "\"args\":[[]]",
+        "\"args\":[\"\\n\"]",
+        "\"args\":[\"\xff\"]",
+        "\"env\":{\"T\":\"literal\"}",
+        "\"env\":{\"T\":\"MCP_X\",\"T\":\"MCP_Y\"}",
+        "\"env\":{\"T\":\"MCP_X-Y\"}",
+    }) |extra| try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, key, try a.print("{{\"x\":{{" ++ fields ++ ",{s}}}}}", .{extra}), .user));
+    for ([_][]const u8{ "PATH", "HOME", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "HANU_TEST", "3", "X=Y", "" }) |name| {
+        const bad = try a.print("{{\"x\":{{" ++ fields ++ ",\"env\":{{\"{s}\":\"MCP_KEY\"}}}}}}", .{name});
+        try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, key, bad, .user));
+    }
+    var map: std.json.ObjectMap = .empty;
+    for (0..17) |i| {
+        try map.put(a, try a.print("{d}", .{i}), try std.json.parseFromSliceLeaky(std.json.Value, a, entry, .{}));
+        const encoded = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = map }, .{});
+        if (i == 15) try config.set(a, t.io, tmp.dir, &env, key, encoded, .user);
+        if (i == 16) try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, key, encoded, .user));
+    }
 }

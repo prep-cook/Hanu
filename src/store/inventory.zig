@@ -21,6 +21,7 @@ const Batch = struct {
     nodes: []const m.EventNode,
     verified: bool,
     published: bool,
+    turn_files: ?S.TurnFiles = null,
 };
 
 /// The verifiable part of a session. Every batch checks its own record hash; a bad
@@ -113,8 +114,11 @@ pub fn glance(a: A, io: Io, dir: Io.Dir) !Salvage {
 
 const head_bytes = 1024 * 1024;
 
-/// Each published, verified record of the journal in order, without keeping
-/// any: `ctx.record(nodes)` sees one batch's nodes, valid only during the call.
+/// Each published, verified node batch in order, without retaining payloads.
+/// Annotations can refer to any earlier foreground end, in any order. Exact
+/// duplicate detection in one pass needs one slot per such end, plus other
+/// batch boundaries when checking unpublished ancestors.
+/// `ctx.record(nodes)` sees one batch's nodes, valid only during the call.
 /// False at the first line that cannot be read or verified, where it stops;
 /// an unterminated last line is a write in progress and is skipped.
 /// For a reader that sums a whole journal; `read` and `peek` keep every batch.
@@ -127,6 +131,8 @@ pub fn stream(gpa: A, io: Io, dir: Io.Dir, ctx: anytype) !bool {
         else => return err,
     };
     defer journal.close(io);
+    var index: Index = .{ .a = gpa, .meta = meta };
+    defer index.heads.deinit(gpa);
     var rec = std.heap.ArenaAllocator.init(gpa);
     defer rec.deinit();
     var line: std.ArrayList(u8) = .empty;
@@ -148,7 +154,7 @@ pub fn stream(gpa: A, io: Io, dir: Io.Dir, ctx: anytype) !bool {
             number += 1;
             _ = rec.reset(.retain_capacity);
             var bad: std.ArrayList(Bad) = .empty;
-            const b = try batch(rec.allocator(), number, line.items, meta, &bad);
+            const b = try index.batch(rec.allocator(), number, line.items, &bad);
             if (bad.items.len != 0) return false;
             if (b.published) try ctx.record(b.nodes);
             line.clearRetainingCapacity();
@@ -166,6 +172,7 @@ fn scan(a: A, io: Io, journal: Io.File, meta: ?S.Meta, batches: *std.ArrayList(B
     var line: std.ArrayList(u8) = .empty;
     var number: u64 = 0;
     var oversize = false;
+    var index: Index = .{ .a = a, .meta = meta, .batches = batches };
     while (true) {
         const n = try journal.readPositional(io, &.{&buf}, offset);
         if (n == 0) break;
@@ -179,7 +186,12 @@ fn scan(a: A, io: Io, journal: Io.File, meta: ?S.Meta, batches: *std.ArrayList(B
             if (line.items.len + len > max_record) oversize = true else try line.appendSlice(a, rest[0..len]);
             if (lf == null) break;
             number += 1;
-            if (oversize) try bad.append(a, .{ .line = number, .reason = "RecordTooLarge" }) else try batches.append(a, try batch(a, number, line.items, meta, bad));
+            if (oversize) {
+                try bad.append(a, .{ .line = number, .reason = "RecordTooLarge" });
+            } else {
+                const b = try index.batch(a, number, line.items, bad);
+                if (b.nodes.len != 0) try batches.append(a, b);
+            }
             switch (stop) {
                 .end => {},
                 .first_message => if (opens(batches.items)) return,
@@ -193,20 +205,51 @@ fn scan(a: A, io: Io, journal: Io.File, meta: ?S.Meta, batches: *std.ArrayList(B
     if (line.items.len != 0 or oversize) try bad.append(a, .{ .line = number + 1, .reason = "Truncated" });
 }
 
-fn batch(a: A, number: u64, line: []const u8, meta: ?S.Meta, bad: *std.ArrayList(Bad)) !Batch {
-    var out: Batch = .{ .line = number, .nodes = &.{}, .verified = false, .published = false };
-    const r = std.json.parseFromSliceLeaky(S.Record, a, line, .{ .allocate = .alloc_always }) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        try bad.append(a, .{ .line = number, .reason = "InvalidRecord" });
+const Index = struct {
+    a: A,
+    meta: ?S.Meta,
+    batches: ?*std.ArrayList(Batch) = null,
+    heads: std.AutoHashMapUnmanaged(m.NodeId, Slot) = .empty,
+
+    const Slot = struct { batch: usize, end: S.BatchEnd };
+
+    pub fn batchEnd(index: *const Index, id: m.NodeId) ?S.BatchEnd {
+        return (index.heads.get(id) orelse return null).end;
+    }
+
+    fn batch(index: *Index, a: A, number: u64, line: []const u8, bad: *std.ArrayList(Bad)) !Batch {
+        var out: Batch = .{ .line = number, .nodes = &.{}, .verified = false, .published = false };
+        const r = S.Record.parse(a, line) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try bad.append(a, .{ .line = number, .reason = "InvalidRecord" });
+            return out;
+        };
+        if (r.nodes.len != 0) {
+            out.nodes = r.nodes;
+            out.published = if (index.meta) |md| md.published(r.nodes[r.nodes.len - 1].id) else true;
+        }
+        r.verify(a, line.len, index) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try bad.append(a, .{ .line = number, .reason = @errorName(err) });
+            return out;
+        };
+        if (r.turn_files) |f| {
+            const slot = index.heads.getPtr(f.head).?;
+            if (index.batches) |bs| bs.items[slot.batch].turn_files = f;
+            slot.end.annotated = true;
+        } else {
+            const end = S.BatchEnd.init(r.nodes);
+            if (end.foreground or (index.meta != null and index.meta.?.unpublished.len != 0)) {
+                _ = try index.heads.getOrPutValue(index.a, r.nodes[r.nodes.len - 1].id, .{
+                    .batch = if (index.batches) |bs| bs.items.len else 0,
+                    .end = end,
+                });
+            }
+        }
+        out.verified = true;
         return out;
-    };
-    out.nodes = r.nodes;
-    const canon = try std.json.Stringify.valueAlloc(a, r.nodes, .{});
-    out.verified = r.nodes.len != 0 and mem.eql(u8, r.hash, &m.BlobHash.of(canon).hex());
-    if (!out.verified) try bad.append(a, .{ .line = number, .reason = if (r.nodes.len == 0) "EmptyBatch" else "RecordHashMismatch" });
-    if (r.nodes.len != 0) out.published = published(meta, r.nodes[r.nodes.len - 1].id);
-    return out;
-}
+    }
+};
 
 /// Whether the last batch holds node `id` or a later one.
 fn reaches(batches: []const Batch, id: u64) bool {
@@ -222,14 +265,6 @@ fn opens(batches: []const Batch) bool {
     if (!b.verified) return false;
     for (b.nodes) |n| if (n.kind == .user_message) return true;
     return false;
-}
-
-/// Synced batches past the watermark, or listed as never published, are not history.
-fn published(meta: ?S.Meta, end: m.NodeId) bool {
-    const md = meta orelse return true;
-    if (md.record_tip) |tip| if (@backingInt(end) > @backingInt(tip)) return false;
-    for (md.unpublished) |id| if (id == end) return false;
-    return true;
 }
 
 fn walk(a: A, sv: *Salvage, head: u64) !void {
@@ -326,6 +361,7 @@ pub const Summary = struct {
     git_branch: ?[]const u8,
     git_worktree: ?[]const u8,
     git_common_dir: ?[]const u8,
+    forked_from: ?[]const u8,
     head: ?u64,
     branch: ?[]const u8,
     turns: ?u64,
@@ -348,6 +384,11 @@ fn activity(sv: *const Salvage) ?i64 {
     var found: Scan = .{};
     sv.each(&found);
     return if (found.last > 0) found.last else sv.journal_mtime_ms;
+}
+
+fn forkedFrom(sv: *const Salvage) ?[]const u8 {
+    const meta = sv.meta orelse return null;
+    return (meta.fork orelse return null).session;
 }
 
 pub fn summarize(a: A, id: []const u8, sv: *const Salvage, name: ?[]const u8) !Summary {
@@ -373,6 +414,7 @@ pub fn summarize(a: A, id: []const u8, sv: *const Salvage, name: ?[]const u8) !S
         .git_branch = if (md) |v| try a.dupe(u8, v.git_branch) else null,
         .git_worktree = if (md) |v| try a.dupe(u8, v.git_worktree) else null,
         .git_common_dir = if (md) |v| try a.dupe(u8, v.git_common_dir) else null,
+        .forked_from = if (forkedFrom(sv)) |sid| try a.dupe(u8, sid) else null,
         .head = if (md) |v| @backingInt(v.head) else null,
         .branch = if (md) |v| try a.dupe(u8, v.branch) else null,
         .turns = if (md) |v| v.turn_count else null,
@@ -414,6 +456,12 @@ pub fn validId(id: []const u8) bool {
     if (id.len == 0 or id.len > 64) return false;
     for (id) |b| if (!std.ascii.isAlphanumeric(b) and b != '-' and b != '_') return false;
     return true;
+}
+
+pub fn newId(a: A, io: Io) ![]const u8 {
+    var bytes: [16]u8 = undefined;
+    try io.randomSecure(&bytes);
+    return a.dupe(u8, &std.fmt.bytesToHex(bytes, .lower));
 }
 
 /// True while a writer holds the journal lock (a live or starting session).
@@ -501,6 +549,7 @@ pub const Export = struct {
     git_branch: ?[]const u8,
     git_worktree: ?[]const u8,
     git_common_dir: ?[]const u8,
+    forked_from: ?[]const u8,
     role: ?m.Role,
     model: ?[]const u8,
     branch: ?[]const u8,
@@ -508,6 +557,7 @@ pub const Export = struct {
     usage: ?m.MeterSnapshot,
     usage_by_model: std.json.ArrayHashMap(m.Spend),
     commands: []const Command,
+    changed_files: []const S.TurnFiles,
     last_answer: ?[]const u8,
     incomplete: []const Bad,
 };
@@ -515,6 +565,7 @@ pub const Export = struct {
 pub fn exportOf(a: A, id: []const u8, sv: *const Salvage) !Export {
     var usage_by_model: std.json.ArrayHashMap(m.Spend) = .{};
     var commands: std.ArrayList(Command) = .empty;
+    var changed_files: std.ArrayList(S.TurnFiles) = .empty;
     var answer: ?[]const u8 = null;
     var marked: ?usize = null;
     for (sv.lineage) |step| {
@@ -524,6 +575,7 @@ pub fn exportOf(a: A, id: []const u8, sv: *const Salvage) !Export {
             marked = step.batch;
             continue;
         }
+        if (b.turn_files) |f| if (step.node.id == f.head) try changed_files.append(a, f);
         switch (step.node.kind) {
             .tool_exec => |tool| try commands.append(a, .{
                 .line = b.line,
@@ -557,6 +609,7 @@ pub fn exportOf(a: A, id: []const u8, sv: *const Salvage) !Export {
         .git_branch = if (md) |v| v.git_branch else null,
         .git_worktree = if (md) |v| v.git_worktree else null,
         .git_common_dir = if (md) |v| v.git_common_dir else null,
+        .forked_from = forkedFrom(sv),
         .role = if (md) |v| v.role orelse .agent else null,
         .model = if (init) |v| v.model else null,
         .branch = if (md) |v| v.branch else null,
@@ -564,6 +617,7 @@ pub fn exportOf(a: A, id: []const u8, sv: *const Salvage) !Export {
         .usage = if (md) |v| v.usage else null,
         .usage_by_model = usage_by_model,
         .commands = commands.items,
+        .changed_files = changed_files.items,
         .last_answer = answer,
         .incomplete = sv.bad,
     };

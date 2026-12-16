@@ -1,6 +1,7 @@
 //! Read state, then print one table or JSON.
 
 const std = @import("std");
+const mcp = @import("hanu_mcp");
 const config = @import("config");
 const runtime = @import("hanu_runtime");
 const cli = @import("cli.zig");
@@ -37,6 +38,7 @@ pub fn run(cx: Context, args: cli.Args) !u8 {
         } else session(cx, args, c),
         .session_list, .session_show, .session_log, .session_rm, .session_prune, .session_export => session(cx, args, c),
         .model_list, .model_show => model(cx, args, c),
+        .mcp_ls, .mcp_show, .mcp_call => mcpCommand(cx, args, c),
         .skill_list, .skill_show => skill(cx, args, c),
         .config_show, .config_get, .config_set => settings(cx, args, c),
     };
@@ -97,6 +99,7 @@ fn sessionCells(a: A, s: inv.Summary, running: ?bool) ![]const Cell {
         .{ .flag = s.complete },
         text(s.git_worktree),
         text(s.git_common_dir),
+        text(s.forked_from),
         if (running) |r| .{ .flag = r } else .none,
     };
     return a.dupe(Cell, if (running == null) cells[0..cli.session_columns.len] else &cells);
@@ -310,6 +313,7 @@ fn modelCells(a: A, row: config.models.Row) ![]const Cell {
         .{ .text = row.id },
         .{ .text = @tagName(row.availability) },
         text(if (row.api) |v| @tagName(v) else null),
+        text(if (row.profile) |v| @tagName(v) else null),
         if (row.context_window) |v| .{ .int = v } else .none,
         if (row.context_budget) |b| .{ .raw = try std.json.Stringify.valueAlloc(a, b, .{}) } else .none,
         if (row.price) |p| .{ .raw = try std.json.Stringify.valueAlloc(a, p, .{}) } else .none,
@@ -383,6 +387,146 @@ fn skill(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     }
     try emit(cx, args, c, rows.items);
     return 0;
+}
+
+// Object commands run synchronously on the main thread, before chat startup.
+// A handler must not interrupt cleanup or attempt protocol I/O itself.
+const Interrupt = struct {
+    var canceled: std.atomic.Value(bool) = .init(false);
+
+    fn signal(_: std.posix.SIG) callconv(.c) void {
+        canceled.store(true, .release);
+    }
+};
+
+fn mcpCommand(cx: Context, args: cli.Args, c: cli.Command) !u8 {
+    const posix = std.posix;
+    Interrupt.canceled.store(false, .release);
+    const action: posix.Sigaction = .{
+        .handler = .{ .handler = Interrupt.signal },
+        .mask = posix.sigemptyset(),
+        .flags = posix.SA.RESTART,
+    };
+    var int: posix.Sigaction = undefined;
+    var term: posix.Sigaction = undefined;
+    posix.sigaction(.INT, &action, &int);
+    defer posix.sigaction(.INT, &int, null);
+    posix.sigaction(.TERM, &action, &term);
+    defer posix.sigaction(.TERM, &term, null);
+    var cmd = mcp.Command.start(cx.io);
+    cmd.cancel = &Interrupt.canceled;
+
+    // Escaping and projections can expand even a bounded reply. Publish only
+    // complete output, including the final newline of a JSON document.
+    const buf = try cx.arena.alloc(u8, 4 * 1024 * 1024);
+    var out = Writer.fixed(buf);
+    var local = cx;
+    local.out = &out;
+    const code = mcpRun(local, args, c, &cmd) catch |err| switch (err) {
+        error.Canceled => return 130,
+        error.WriteFailed => return error.OutputLimit,
+        else => return err,
+    };
+    if (Interrupt.canceled.load(.acquire)) return 130;
+    try cx.out.writeAll(out.buffered());
+    return code;
+}
+
+fn options(cx: Context, server: config.mcp.Server) !?mcp.Options {
+    const env = try cx.arena.alloc(mcp.Binding, server.env.len);
+    for (env, server.env) |*binding, ref| {
+        const value = cx.env.get(ref.source) orelse "";
+        if (value.len == 0) {
+            try cx.err.print("error: {s}: MissingEnvironment: {s} is unset or empty\n", .{ server.name, ref.source });
+            return null;
+        }
+        binding.* = .{ .name = ref.target, .value = value };
+    }
+    return .{ .argv = server.argv, .environ = cx.env, .env = env, .version = @import("features").version };
+}
+
+fn failure(w: *Writer, name: Text, diag: mcp.Diagnostic, err: anyerror) !void {
+    try w.print("error: {s}: {s}: {t}", .{ name, diag.method, err });
+    if (diag.code) |code| try w.print(" ({d})", .{code});
+    if (diag.effects_unknown) try w.writeAll("; effects unknown, check before retrying");
+    try w.writeByte('\n');
+}
+
+fn listTools(cx: Context, cmd: *mcp.Command, server: config.mcp.Server) !?mcp.List {
+    const opts = try options(cx, server) orelse return null;
+    const list = cmd.list(cx.arena, opts) catch |err| {
+        if (err == error.Canceled) return err;
+        try failure(cx.err, server.name, cmd.diagnostic, err);
+        return null;
+    };
+    if (list.skipped != 0) try cx.err.print("warning: {s}: skipped {d} unsupported tool names\n", .{ server.name, list.skipped });
+    return list;
+}
+
+fn toolBefore(_: void, lhs: []const Cell, rhs: []const Cell) bool {
+    return std.mem.lessThan(u8, lhs[1].text, rhs[1].text);
+}
+
+fn mcpRun(cx: Context, args: cli.Args, c: cli.Command, cmd: *mcp.Command) !u8 {
+    const a = cx.arena;
+    const cfg = try config.resolve(a, cx.io, .cwd(), cx.env, &.{}, .mcp);
+    const servers = cfg.settings.mcp_servers;
+    if (c == .mcp_ls) {
+        var rows: std.ArrayList([]const Cell) = .empty;
+        var code: u8 = 0;
+        for (servers) |server| {
+            const name = text(server.name);
+            const list = try listTools(cx, cmd, server) orelse {
+                try rows.append(a, try a.dupe(Cell, &.{ name, .none, text("unavailable") }));
+                code = 1;
+                continue;
+            };
+            const start = rows.items.len;
+            for (list.tools) |tool| try rows.append(a, try a.dupe(Cell, &.{ name, text(tool.name), text("live") }));
+            std.mem.sort([]const Cell, rows.items[start..], {}, toolBefore);
+            if (list.tools.len == 0) try rows.append(a, try a.dupe(Cell, &.{ name, .none, text("live") }));
+        }
+        try emit(cx, args, c, rows.items);
+        return code;
+    }
+
+    const name, const tool, const json = args.targets;
+    const server = for (servers) |s| {
+        if (std.mem.eql(u8, s.name, name)) break s;
+    } else {
+        try cx.err.print("error: no MCP server named '{f}'\n", .{output.safe(name)});
+        return 1;
+    };
+    if (c == .mcp_show) {
+        const list = try listTools(cx, cmd, server) orelse return 1;
+        for (list.tools) |entry| {
+            if (!std.mem.eql(u8, tool, entry.name)) continue;
+            try emit(cx, args, c, &.{&.{ text(name), text(tool), text(entry.description), try encoded(a, entry.input_schema) }});
+            return 0;
+        }
+        try cx.err.print("error: {s}: no tool named '{f}'\n", .{ name, output.safe(tool) });
+        return 1;
+    }
+
+    const opts = try options(cx, server) orelse return 1;
+    const result = cmd.call(a, opts, tool, json) catch |err| {
+        if (err == error.InvalidArguments or err == error.InvalidToolName) {
+            try cx.err.print("error: {t}: expected a tool name and one JSON object\n", .{err});
+            return 2;
+        }
+        try failure(cx.err, name, cmd.diagnostic, err);
+        return 1;
+    };
+    if (args.format != .json and args.columns.len == 0) {
+        try output.blocks(cx.out, result.content, result.structured_content != null);
+    } else {
+        try emit(cx, args, c, &.{&.{ text(name), text(tool), .{ .flag = result.is_error }, try encoded(a, result.content), try encoded(a, result.structured_content) }});
+    }
+    return @intFromBool(result.is_error);
+}
+
+fn encoded(a: A, value: anytype) !Cell {
+    return .{ .raw = try std.json.Stringify.valueAlloc(a, value, .{}) };
 }
 
 fn settings(cx: Context, args: cli.Args, c: cli.Command) !u8 {

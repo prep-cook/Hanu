@@ -139,6 +139,21 @@ pub fn plain(a: A, cell: Cell) !Text {
     return out.written();
 }
 
+/// Print validated MCP blocks without decoding media or following links.
+pub fn blocks(w: *Writer, content: []const std.json.Value, structured: bool) !void {
+    if (content.len == 0 and structured) try w.writeAll("[structured only: use -f json]\n");
+    for (content) |block| {
+        const kind = block.object.get("type").?.string;
+        if (!std.mem.eql(u8, kind, "text")) {
+            try w.print("[{s}]\n", .{kind});
+            continue;
+        }
+        const body = block.object.get("text").?.string;
+        try w.print("{f}", .{Safe{ .text = body, .multiline = true }});
+        if (!std.mem.endsWith(u8, body, "\n")) try w.writeByte('\n');
+    }
+}
+
 pub fn safe(text: Text) Safe {
     return .{ .text = text };
 }
@@ -146,6 +161,7 @@ pub fn safe(text: Text) Safe {
 /// Escape what could forge or hide terminal output; keep printable UTF-8.
 pub const Safe = struct {
     text: Text,
+    multiline: bool = false,
 
     pub fn format(self: Safe, w: *Writer) Writer.Error!void {
         var i: usize = 0;
@@ -160,7 +176,11 @@ pub const Safe = struct {
                 }
             }
             const b = self.text[i];
-            if (b == '\\') try w.writeAll("\\\\") else if (b >= 0x20 and b < 0x7f) try w.writeByte(b) else try w.print("\\x{x:0>2}", .{b});
+            if (b == '\\' and !self.multiline) {
+                try w.writeAll("\\\\");
+            } else if ((b >= 0x20 and b < 0x7f) or (self.multiline and b == '\n')) {
+                try w.writeByte(b);
+            } else try w.print("\\x{x:0>2}", .{b});
             i += 1;
         }
     }

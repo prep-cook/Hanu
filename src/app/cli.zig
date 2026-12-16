@@ -12,7 +12,7 @@ pub const Format = output.Format;
 
 /// Bare verbs. Everything else that manages state is an object with actions.
 const Verb = enum { agent, advisor, task, probe, help };
-pub const Object = enum { session, model, skill, config, usage };
+pub const Object = enum { session, model, skill, mcp, config, usage };
 pub const Command = enum {
     session_list,
     session_show,
@@ -24,6 +24,9 @@ pub const Command = enum {
     model_show,
     skill_list,
     skill_show,
+    mcp_ls,
+    mcp_show,
+    mcp_call,
     config_show,
     config_get,
     config_set,
@@ -39,9 +42,9 @@ const removed = [_]struct { Text, Text }{
 };
 
 pub const session_columns = [_]Text{ "id", "name", "last_activity", "role", "model", "first_message", "status", "launch_path", "head", "branch", "git_branch", "turns", "complete" };
-const session_show_columns = session_columns ++ [_]Text{ "git_worktree", "git_common_dir", "running" };
-pub const model_columns = [_]Text{ "id", "availability", "api", "window", "budget", "price", "efforts", "default", "owner", "family", "aa", "conflict", "ambiguous", "notes" };
-const model_defaults = [_]Text{ "id", "availability", "api", "window", "efforts", "default", "aa" };
+const session_show_columns = session_columns ++ [_]Text{ "git_worktree", "git_common_dir", "forked_from", "running" };
+pub const model_columns = [_]Text{ "id", "availability", "api", "profile", "window", "budget", "price", "efforts", "default", "owner", "family", "aa", "conflict", "ambiguous", "notes" };
+const model_defaults = [_]Text{ "id", "availability", "api", "profile", "window", "efforts", "default", "aa" };
 pub const skill_columns = [_]Text{ "name", "description", "path" };
 pub const config_columns = [_]Text{ "key", "value", "source" };
 const table_json = [_]Format{ .table, .json };
@@ -94,7 +97,7 @@ pub fn spec(c: Command) Spec {
             .formats = &table_json,
             .columns = &session_show_columns,
             .brief = "one session's details",
-            .summary = "Show one session: name, role, model, launch path, Git branch and\nworktree, head, turns, and whether a running Hanu holds it.",
+            .summary = "Show one session: name, role, model, launch path, Git branch and\nworktree, fork source, head, turns, and whether a running Hanu holds it.",
             .example = "hanu session show SESSION -f json",
         },
         .session_log => .{
@@ -172,6 +175,35 @@ pub fn spec(c: Command) Spec {
             .summary = "Show one indexed skill and the path of its SKILL.md.",
             .example = "hanu skill show NAME",
         },
+        .mcp_ls => .{
+            .object = .mcp,
+            .action = "ls",
+            .formats = &table_json,
+            .columns = &.{ "server", "tool", "status" },
+            .brief = "list live tools by server",
+            .summary = "Start each configured server and list its tools. Unavailable servers\nget a row with no tool and make the command exit 1.",
+            .example = "hanu mcp ls -f json",
+        },
+        .mcp_show => .{
+            .object = .mcp,
+            .action = "show",
+            .args = &.{ "SERVER", "TOOL" },
+            .formats = &table_json,
+            .columns = &.{ "server", "tool", "description", "input_schema" },
+            .brief = "show a description and input schema",
+            .summary = "Fetch the live tool definition. Put -- before a tool starting with '-'.",
+            .example = "hanu mcp show notes echo -c input_schema",
+        },
+        .mcp_call => .{
+            .object = .mcp,
+            .action = "call",
+            .args = &.{ "SERVER", "TOOL", "JSON" },
+            .formats = &table_json,
+            .columns = &.{ "server", "tool", "is_error", "content", "structured_content" },
+            .brief = "call a tool with one JSON object",
+            .summary = "Send one JSON object ({} for no arguments). Put -- before a tool starting\nwith '-'. Print text by default, even with -f table. Use -c for fields or\n-f json for typed content. A tool error prints the result and exits 1.",
+            .example = "hanu mcp call notes echo '{\"text\":\"hello\"}'",
+        },
         .config_show => .{
             .object = .config,
             .action = "show",
@@ -195,7 +227,7 @@ pub fn spec(c: Command) Spec {
             .args = &.{ "KEY", "VALUE" },
             .project = true,
             .brief = "write a value to the user or project config",
-            .summary = "Write KEY to the user config, or with --project to .hanu/config.json.\nThe project file cannot take user-only keys: base_url, api_key_env,\nextra_headers, aa_api_key_env and worker_api_key_env.",
+            .summary = "Write KEY to the user config, or with --project to .hanu/config.json.\nThe project file cannot take user-only keys: base_url, api_key_env,\nextra_headers, aa_api_key_env, worker_api_key_env and mcp_servers.\nSetting mcp_servers replaces the entire map of stdio servers.",
             .example = "hanu config set theme dawn",
         },
     };
@@ -206,6 +238,7 @@ fn about(o: Object) Text {
         .session => "Sessions belong to the directory Hanu started in; -C DIR picks another.",
         .usage => "Show usage reported by workers.",
         .model => "Models come from the gateway, a local cache and local metadata files.",
+        .mcp => "MCP servers come from mcp_servers in user config. Even ls runs local\nprograms as you, without a sandbox. No model key is needed.",
         .skill => "Skills come from skills_dirs (default ~/.agents/skills and .hanu/skills).",
         .config => "Precedence: CLI > HANU_* environment > .hanu/config.json > user config >\ndefaults. The user config is ~/.config/hanu/config.json.",
     };
@@ -232,6 +265,7 @@ pub const Args = struct {
     session: ?Text = null,
     /// -c: continue the newest session of the directory.
     cont: bool = false,
+    fork: bool = false,
     name: ?Text = null,
     new_id: ?Text = null,
     prompt: ?Text = null,
@@ -242,8 +276,8 @@ pub const Args = struct {
     handoff: bool = true,
     handoff_dir: ?Text = null,
     handoff_note: ?bool = null,
-    /// Positional arguments of an object action (SESSION, ID, NAME, KEY, VALUE).
-    targets: [2]Text = .{ "", "" },
+    /// Positional arguments of an object action.
+    targets: [3]Text = @splat(""),
     format: ?Format = null,
     columns: []const Text = &.{},
     older_s: u64 = 0,
@@ -264,6 +298,7 @@ const Option = enum {
     literal,
     once,
     resume_id,
+    fork,
     events,
     max_turns,
     max_cost,
@@ -311,7 +346,7 @@ const option_list = [_]struct { Text, Option }{
     .{ "--context-window", .value },            .{ "--context-budget", .value }, .{ "--ws-soft-ttl-s", .value },   .{ "--ws-idle-ttl-s", .value },
     .{ "--max-turns", .max_turns },             .{ "--max-cost", .max_cost },    .{ "--timeout", .timeout },       .{ "--hard-limits", .hard_limits },
     .{ "--heartbeat", .heartbeat },             .{ "--handoff", .handoff },      .{ "--no-handoff", .no_handoff }, .{ "--handoff-note", .handoff_note },
-    .{ "--no-handoff-note", .no_handoff_note },
+    .{ "--no-handoff-note", .no_handoff_note }, .{ "--fork", .fork },
 };
 const options = std.StaticStringMap(Option).initComptime(option_list);
 
@@ -329,6 +364,7 @@ const Usage = error{
     InvalidName,
     MisplacedOption,
     ResumeNeedsId,
+    ForkNeedsSource,
     MissingOptionValue,
     DuplicateOption,
     ConflictingOptions,
@@ -336,6 +372,7 @@ const Usage = error{
     MissingPrompt,
     InvalidSession,
     InvalidConfig,
+    InvalidMcpArguments,
     MissingTaskCommand,
     UnknownTaskCommand,
     InvalidTaskRequest,
@@ -407,7 +444,7 @@ fn allows(x: Ctx, opt: Option) bool {
     const s: ?Spec = if (x.command) |c| spec(c) else null;
     const catalog = if (s) |v| v.catalog else false;
     return switch (opt) {
-        .literal, .once, .events, .resume_id, .cont, .name, .session_id, .max_turns, .max_cost, .timeout, .hard_limits => run,
+        .literal, .once, .events, .resume_id, .cont, .fork, .name, .session_id, .max_turns, .max_cost, .timeout, .hard_limits => run,
         .heartbeat, .handoff, .no_handoff, .handoff_note, .no_handoff_note => run,
         .c_short => run or (s != null and s.?.columns.len != 0),
         .column => s != null and s.?.columns.len != 0,
@@ -423,7 +460,7 @@ fn allows(x: Ctx, opt: Option) bool {
 
 fn takesValue(x: Ctx, opt: Option) bool {
     return switch (opt) {
-        .events, .hard_limits, .offline, .refresh, .boolean, .project, .cont, .help, .version => false,
+        .events, .hard_limits, .offline, .refresh, .boolean, .project, .cont, .fork, .help, .version => false,
         .no_handoff, .handoff_note, .no_handoff_note => false,
         .c_short => x.action != .run,
         else => true,
@@ -569,7 +606,7 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
         if (!allows(x, opt)) return error.UnknownOption;
         const canonical = if (opt == .c_short) Option.cont else opt;
         const single = switch (canonical) {
-            .model, .effort, .once, .resume_id, .cont, .name, .session_id, .max_turns, .max_cost, .timeout, .hard_limits => true,
+            .model, .effort, .once, .resume_id, .cont, .fork, .name, .session_id, .max_turns, .max_cost, .timeout, .hard_limits => true,
             .heartbeat, .handoff => true,
             else => false,
         };
@@ -583,6 +620,10 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
             },
             .events => {
                 args.json = true;
+                continue;
+            },
+            .fork => {
+                args.fork = true;
                 continue;
             },
             .cont => {
@@ -665,8 +706,10 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
             return error.UnexpectedArgument;
         };
     }
+    if (args.fork and !args.cont and args.session == null) return error.ForkNeedsSource;
     const conflicts = [_][2]Option{ .{ .cont, .resume_id }, .{ .name, .resume_id }, .{ .session_id, .resume_id }, .{ .name, .cont }, .{ .session_id, .cont }, .{ .hard_limits, .handoff_note } };
     for (conflicts) |pair| if (seen.contains(pair[0]) and seen.contains(pair[1])) {
+        if (args.fork and (pair[0] == .name or pair[0] == .session_id)) continue;
         diag.arg = spelled.get(pair[0]);
         diag.other = spelled.get(pair[1]);
         return error.ConflictingOptions;
@@ -710,11 +753,16 @@ fn parseObject(a: std.mem.Allocator, argv: []const Text, from: usize, object: Ob
     var seen: std.EnumSet(Option) = .empty;
     var spelled: std.EnumArray(Option, Text) = .initFill("");
     var n: usize = 0;
+    var literal = false;
     while (i < argv.len) {
         const arg = argv[i];
         i += 1;
         diag.arg = arg;
-        if (arg.len < 2 or arg[0] != '-') {
+        if (!literal and object == .mcp and eq(u8, arg, "--")) {
+            literal = true;
+            continue;
+        }
+        if (literal or arg.len < 2 or arg[0] != '-') {
             if (n == s.args.len) return error.UnexpectedArgument;
             args.targets[n] = arg;
             n += 1;
@@ -784,6 +832,14 @@ fn parseObject(a: std.mem.Allocator, argv: []const Text, from: usize, object: Ob
         .model_show => {
             if (!config.models.validId(args.targets[0])) return error.InvalidConfig;
             args.query.id = args.targets[0];
+        },
+        .mcp_call => {
+            // Report usage errors before looking up a server or its environment.
+            const json = args.targets[2];
+            if (json.len > 64 * 1024) return error.InvalidMcpArguments;
+            const value = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false }) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidMcpArguments;
+            if (value != .object) return error.InvalidMcpArguments;
         },
         .config_get, .config_set => {
             const k = config.findKey(args.targets[0]) orelse return error.UnknownKey;
@@ -885,6 +941,7 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
         error.InvalidDuration => try w.print("error: invalid duration '{f}': use a whole number followed by s, m, h, d or w, like 30d\n", .{quoted(d.arg)}),
         error.InvalidName => try w.print("error: invalid session name '{f}': use " ++ runtime.inventory.name_rule ++ "\n", .{quoted(d.arg)}),
         error.MisplacedOption => try w.print("error: '{s}' must come first, as in 'hanu -C DIR session list'\n", .{d.arg}),
+        error.ForkNeedsSource => try w.writeAll("error: '--fork' requires --resume SID or -c\n"),
         error.ResumeNeedsId => try w.writeAll("error: '--resume' needs a session id; 'hanu session list' shows the sessions here\n"),
         error.MissingOptionValue => try w.print("error: option '{f}' needs a value\n", .{quoted(d.arg)}),
         error.DuplicateOption => if (eq(u8, d.arg, "-p") or eq(u8, d.arg, "--") or !std.mem.startsWith(u8, d.arg, "-"))
@@ -895,6 +952,7 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
         error.UnexpectedArgument => try w.print("error: unexpected argument '{f}'\n", .{quoted(d.arg)}),
         error.MissingPrompt => try w.writeAll("error: no prompt: use -p PROMPT, --json-events or --resume SESSION\n"),
         error.InvalidSession => try w.print("error: invalid session id '{f}'\n", .{quoted(d.arg)}),
+        error.InvalidMcpArguments => try w.writeAll("error: expected one JSON object of at most 64 KiB\n"),
         error.InvalidConfig => if (eq(u8, d.arg, "--max-turns") or eq(u8, d.arg, "--max-cost"))
             try w.print("error: invalid value for '{s}'\n", .{d.arg})
         else
@@ -1074,15 +1132,19 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\Sessions (kept per launch directory; -C DIR picks another)
     \\  hanu -c                              continue the newest session here
     \\  hanu --resume SID                    resume a session
+    \\  hanu --resume SID --fork             copy history into a new session; files stay shared
     \\  hanu --resume SID -p '/rewind ID'    rewind without the TUI (also /branch, /clear)
     \\  hanu session list | show SID | log SID | export SID
     \\  hanu session rm SID | prune --older 30d
     \\  hanu usage --agents [SID]            worker usage and totals in micro-USD
     \\
-    \\Models, skills and config
+    \\Models, skills, MCP and config
     \\  hanu model list | model show ID      gateway models with local metadata
     \\  hanu --model ID --effort high        choose the model and reasoning effort
     \\  hanu skill list | skill show NAME    the local skill index
+    \\  hanu mcp ls                          run configured servers to list tools
+    \\  hanu mcp show SERVER TOOL            describe a tool and its input schema
+    \\  hanu mcp call SERVER TOOL JSON       call once and print text
     \\  hanu config show | get KEY | set KEY VALUE [--project]
     \\  list and show print a table; -f json for scripts, -c COLUMN to pick columns
     \\
@@ -1107,7 +1169,8 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\  HANU_RETRY_MAX, HANU_RETRY_MAX_DELAY_MS, HANU_STORE, HANU_WS_SOFT_TTL_S,
     \\  HANU_WS_IDLE_TTL_S
     \\Precedence: CLI > HANU_* environment > .hanu/config.json > ~/.config/hanu/config.json
-    \\User-only keys: base_url, api_key_env, extra_headers, aa_api_key_env, worker_api_key_env (not in .hanu/config.json)
+    \\User-only keys: base_url, api_key_env, extra_headers, aa_api_key_env, worker_api_key_env,
+    \\  mcp_servers (not in .hanu/config.json)
     \\Exit codes: 0 ok, 1 failure, 2 usage error, 4 unknown effects, 77 no API key, 130 cancelled
     \\
 ;
@@ -1126,6 +1189,8 @@ const chat_options =
     \\  --handoff-note | --no-handoff-note  request a note at a soft limit (default off)
     \\  --resume [SESSION]     resume a session; without one, pick it from a list
     \\  -c, --continue         resume the newest session of this directory
+    \\  --fork                 with --resume SID or -c, copy history into a new session
+    \\                         Both sessions edit the same files.
     \\  -n, --name NAME        name a new session (shown by 'hanu session list')
     \\  --session-id ID        choose a new session's id (letters, digits, - and _)
     \\  --model ID  --effort LEVEL (alias --reasoning-effort)
@@ -1181,8 +1246,9 @@ const advisor_help =
 const probe_help =
     \\Usage: hanu probe [options]
     \\
-    \\Send one authenticated store:false Responses request per selected transport;
-    \\auto checks both. No retries. No key: SKIP (exit 77); any failed check: exit 1.
+    \\Send one authenticated request per selected transport. With auto, Responses
+    \\checks WS and SSE; Chat Completions checks SSE only. No retries.
+    \\No key: SKIP (exit 77); any failed check: exit 1.
     \\
     \\Options
     \\  --transport auto|ws|sse  --model ID  --effort LEVEL (alias --reasoning-effort)
@@ -1348,7 +1414,7 @@ test "every object action parses to its command, targets and output options" {
         };
         try t.expect(got.action == .object);
         try t.expectEqual(w.command, got.command.?);
-        for (w.targets, got.targets) |x, y| try t.expectEqualStrings(x, y);
+        for (w.targets, got.targets[0..w.targets.len]) |x, y| try t.expectEqualStrings(x, y);
         try t.expectEqual(w.format, got.format);
         try t.expectEqual(w.columns.len, got.columns.len);
         for (w.columns, got.columns) |x, y| try t.expectEqualStrings(x, y);
@@ -1791,4 +1857,46 @@ test "help lists every HANU_* setting and the user-only keys" {
     try t.expect(std.mem.indexOf(u8, help(.{ .verb = .agent }), "themes/<name>.json") == null);
     // Every user-only key in config is listed in the help line and refused by set --project.
     for (config.keys) |k| if (k.user_only) try t.expect(std.mem.indexOf(u8, help(.top), k.name) != null);
+}
+
+test "--fork requires a source and gives the new session its own name and id" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const p = try testParse(a, &.{ "hanu", "--resume", "old", "--fork", "-n", "trial", "--session-id", "new" }, true);
+    try t.expectEqualStrings("old", p.session.?);
+    try t.expectEqualStrings("new", p.new_id.?);
+    try t.expectEqualStrings("trial", p.name.?);
+    const recent = try testParse(a, &.{ "hanu", "--fork", "-c", "--session-id", "fork", "-n", "saved" }, false);
+    try t.expect(recent.cont and recent.fork and p.fork);
+    try t.expectError(error.ForkNeedsSource, testParse(a, &.{ "hanu", "--fork" }, true));
+    try t.expectError(error.ForkNeedsSource, testParse(a, &.{ "hanu", "--resume", "--fork" }, true));
+    try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "--resume", "old", "--fork", "-c" }, false));
+    try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "-c", "--fork", "--fork" }, false));
+}
+
+test "MCP help aliases, literal tool names and three call arguments" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]Text{ "", "ls", "show", "call" }) |action| {
+        const x = try testStart(a, if (action.len == 0) &.{ "hanu", "help", "mcp" } else &.{ "hanu", "help", "mcp", action }, false);
+        const y = try testStart(a, if (action.len == 0) &.{ "hanu", "mcp", "--help" } else &.{ "hanu", "mcp", action, "--help" }, false);
+        try t.expectEqual(0, x.code);
+        try t.expectEqualStrings(x.out, y.out);
+    }
+    for ([_]Text{ "[]", "{} {}", "{", "{\"x\":1,\"x\":2}" }) |bad| {
+        const result = try testStart(a, &.{ "hanu", "mcp", "call", "notes", "echo", bad }, false);
+        try t.expectEqual(2, result.code);
+        try t.expect(std.mem.find(u8, result.err, "JSON object") != null);
+    }
+    const args = try testParse(a, &.{ "hanu", "-C", "/tmp", "mcp", "call", "notes", "--format", "json", "-c", "tool", "--column", "content", "--", "--help", "{}" }, false);
+    try t.expectEqualStrings("/tmp", args.cwd.?);
+    try t.expectEqual(Format.json, args.format.?);
+    try t.expectEqualStrings("tool", args.columns[0]);
+    try t.expectEqualStrings("content", args.columns[1]);
+    try t.expectEqualStrings("--help", args.targets[1]);
+    try t.expectEqualStrings("{}", args.targets[2]);
 }

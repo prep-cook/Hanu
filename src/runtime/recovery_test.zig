@@ -14,9 +14,21 @@ const Trace = struct {
     events: std.ArrayList(R.Report) = .empty,
     dispatches: std.ArrayList(m.Budget) = .empty,
     published: ?m.NodeId = null,
+    watch_files: bool = false,
+    file_reports: std.ArrayList(m.TurnFiles) = .empty,
+
+    fn files(ptr: *anyopaque, value: m.TurnFiles) void {
+        const self: *Trace = @ptrCast(@alignCast(ptr));
+        const bytes = std.json.Stringify.valueAlloc(self.a, value, .{}) catch unreachable;
+        self.file_reports.append(self.a, std.json.parseFromSliceLeaky(m.TurnFiles, self.a, bytes, .{}) catch unreachable) catch unreachable;
+    }
 
     fn observe(ptr: *anyopaque, e: R.Report) !void {
         const self: *Trace = @ptrCast(@alignCast(ptr));
+        if (self.watch_files and e == .connecting) {
+            // Simulate model latency without relying on relative subprocess speed.
+            try self.runtime.capture.ready.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } });
+        }
         // Consume event fields synchronously, like a JSONL observer.
         const bytes = try std.json.Stringify.valueAlloc(self.a, e, .{});
         try self.events.append(self.a, try std.json.parseFromSliceLeaky(R.Report, self.a, bytes, .{}));
@@ -89,6 +101,7 @@ fn exercise(trace: *Trace, dir: Io.Dir, replies: []const []const u8, failure: ?a
     var r = try R.init(t.allocator, t.io, dir, &base, try dir.realPathFileAlloc(t.io, ".", a), opts, false, .{ .ptr = trace, .receive = Trace.observe });
     defer r.deinit();
     trace.runtime = &r;
+    if (trace.watch_files) r.observer.files = .{ .ptr = trace, .notify = Trace.files };
     var peer = try t.io.concurrent(serve, .{ &listener, replies, trace.stop_at == .tool_ready });
     defer peer.cancel(t.io) catch {};
     if (failure) |err| try t.expectError(err, r.run(.human, "go")) else try r.run(.human, "go");
@@ -522,4 +535,32 @@ test "an edit stales only its own measurement across dispatch, commit, resume, r
     try r.post(.clear);
     try r.drainCommands();
     try t.expectEqualDeep(m.Budget{}, r.budget);
+}
+
+test "turn files span all Bash batches and follow the last published head including incomplete turns" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = complete(
+        \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"echo first > turn.txt\"}"}
+    );
+    const second = complete(
+        \\{"type":"function_call","name":"bash","call_id":"two","arguments":"{\"command\":\"echo second >> turn.txt\"}"}
+    );
+    for ([_]bool{ false, true }) |incomplete| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const git = try std.process.run(a, t.io, .{ .argv = &.{ "git", "init", "-q" }, .cwd = .{ .dir = tmp.dir } });
+        try t.expect(git.term.success());
+        try tmp.dir.writeFile(t.io, .{ .sub_path = ".git/info/exclude", .data = "*\n!turn.txt\n" });
+        var trace: Trace = .{ .a = a, .watch_files = true };
+        try exercise(&trace, tmp.dir, &.{ first, second, if (incomplete) sealed else complete("") }, if (incomplete) error.ProviderFailed else null);
+        try t.expectEqual(1, trace.file_reports.items.len);
+        const files = trace.file_reports.items[0];
+        try t.expectEqual(trace.published.?, files.head);
+        try t.expectEqual(.ok, files.state);
+        try t.expectEqual(1, files.files.len);
+        try t.expectEqualStrings("turn.txt", files.files[0].path);
+        try t.expectEqual(2, files.files[0].added.?);
+    }
 }
