@@ -1347,7 +1347,12 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
             if (r.link.last_wire) |wire| try r.report(.{ .link_state = .{ .name = @tagName(wire), .seq = r.link.segment_seq } });
             switch (try job.out) {
                 .failed => |failure| {
-                    const d = r.link.afterFailure(&budget, failure.why, r.session.meta.intents.len != 0 or batch.results.items.len != 0);
+                    // Each continuation gets a fresh batch. Only mid-stream drops need
+                    // to account for tools already committed earlier in this turn.
+                    const effect = r.session.meta.intents.len != 0 or batch.results.items.len != 0;
+                    const dropped_after_tool = failure.why.partial and (failure.why.kind == .drop or failure.why.kind == .closed) and
+                        (effect or summary.total != 0);
+                    const d = r.link.afterFailure(&budget, failure.why, effect or dropped_after_tool);
                     switch (d) {
                         .canceled => return error.Canceled,
                         .stop, .incomplete => {

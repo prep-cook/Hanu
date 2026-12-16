@@ -267,7 +267,7 @@ L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块
 **阶段决定是否重试。** `auto` 的 WS **升级握手**遇普通 `400/404/426/501` 可降级 SSE；连续 3 次临时握手失败（包括响应头前 EOF 或半截响应头）也可降级。降级仍消耗同一个请求预算，显式 `ws` 不暗切 SSE。对于 **HTTP POST**，普通 `400` 和 `401/403/404/422` 快速失败，不因这些状态降级；命名状态丢失的例外见上表。非法头、TLS 初始化或证书校验失败也不按临时断链重试。
 
 - **请求进度超时**：SSE 收到成功响应头、WS 开始一次请求后，连续 `300 s` 未解码出新的 API 进度事件就断开，按下述断链规则处理。只有解码出 API 进度事件才重置计时，SSE 注释、空行和 WS Ping/Pong 均不重置。此期限可立即取消，不是整轮时限，也不是请求间的 `ws_idle_ttl_s`。
-- **可重试**：首个内容前的传输中断、超时、HTTP `408/429/500/502/503/504/529`、`server_error` 等已知的流内临时错误，以及 WS 关闭码 `1001/1006/1011/1012/1013`。这也改变了 Responses 的重试行为：如果 HTTP 状态码不在上述列表中（如 `402` 或 `409`），`server_error` 等临时错误码不再触发重试。上文所列的 WS 状态丢失例外仍然适用。Chat 不识别 WS 恢复码。正文、私有推理和工具数据均算作内容。半流断链默认记录 `incomplete`；只有显式开启 `retry_on_midstream_drop` 且未产生工具副作用才允许回滚半轮再试。
+- **可重试**：首个内容前的传输中断、超时、HTTP `408/429/500/502/503/504/529`、`server_error` 等已知的流内临时错误，以及 WS 关闭码 `1001/1006/1011/1012/1013`。这也改变了 Responses 的重试行为：如果 HTTP 状态码不在上述列表中（如 `402` 或 `409`），`server_error` 等临时错误码不再触发重试。上文所列的 WS 状态丢失例外仍然适用。Chat 不识别 WS 恢复码。正文、私有推理和工具数据均算作内容。2026-12-16，项目负责人决定在流式响应中途断连时默认重试，因为一旦本轮有工具开始执行，Hanu 就不会重试这类请求。这类重试沿用 `retry.max_attempts` 和退避策略。将 `retry.retry_on_midstream_drop` 设为 `false` 可改为保留部分响应并标记为 `incomplete`。
 - **退避**：从首次请求计入 `max_attempts`。指数延时 `ms = min(max_delay_ms, initial_delay_ms × backoff_factor^(attempt−1))`，Full Jitter 在 `[0, ms]` 取整数；启用 `respect_retry_after` 时再取不低于 `Retry-After` 的延时（受 `max_delay_ms` 限制）。等待期间仍为 `.working`，输入框上方状态行显示下次尝试、原因与剩余时间；取消或 `/retry off` 可打断等待。
 - **收发所有权**：一个独立任务独占 WS 的读写，Bash 运行期间也能收帧；每 25 s 发 Ping，对 Ping 回 Pong，对 Close 尽力刷出回帧再报告断链。SSE 发送完整历史，不依赖 WS 前缀。
 
@@ -372,7 +372,7 @@ L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块
     "backoff_factor": 2.0,
     "jitter": true,
     "respect_retry_after": true,
-    "retry_on_midstream_drop": false
+    "retry_on_midstream_drop": true
   },
   "skills_dirs": ["~/.agents/skills", ".hanu/skills"],
   "extra_headers": {}
@@ -555,7 +555,7 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | 0 | 崩溃后前台未决 intent 或无本地所有权的 `pending_bg` | 有未决操作或结果未知时，`--fork` 拒绝复制，即使原会话还在运行。`EffectsUnknown` 禁止发送、换头和重跑；不从 staging、未发布行、PID 或日志猜测终态。`start` 报告 `unknown_effects` / `unknown_bg` 和 `auto_rerun:false`。受阻轮次报告 `effects_unknown:true`；若为最后一轮，退出 `4`。核实外部进程与工作区后，`/ack-effects` 清除两类未知、推进 epoch，不改 head、不撤销。已发布结果不重复结算。 |
 | 1 | 子进程用 `setsid` 等方式显式脱离 PGID | 首版自由允许自主后台；PGID 回收覆盖所有未显式脱离的子孙树，不误杀宿主机其他进程。 |
 | 2 | `/rewind` 不回滚工作区 Git/文件 | 仅回退 `EventTree`、`working/context.jsonl`、`ShellSnapshot` 与 WS 链，弹窗明示不改工作区文件。 |
-| 3 | WS/SSE 半流断连（已有部分输出/参数） | 默认 `retry_on_midstream_drop = false`：落盘 `model_turn(status = .incomplete)`，不静默重复副作用；即使开启也仅允许在尚未发出工具调用副作用时丢弃半轮后重试。 |
+| 3 | WS/SSE 中途断连（已有部分输出或参数） | 默认 `retry_on_midstream_drop = true`。本轮尚未执行任何工具时，丢弃部分响应并在预算内重试。如果工具已开始执行、重试已关闭或次数已用完，则记录 `model_turn(status = .incomplete)`。 |
 | 4 | `cook-router` 重启 / `store: false` 缓存丢失 | L0+L1 持有完整 `WorkingSnapshot` 与 `blobs/`，收到 `previous_response_not_found` 后，在预算允许且所选私有引用通过 §2.2 的校验时开新段全量重放。 |
 | 5 | 模型写坏 `working/context.jsonl` 或孤立 `call_id` | 仅在闭合历史上校验，失败留 `.rejected` 并回滚，诊断回传模型自修正。 |
 | 6 | 命令覆盖或清除 `EXIT` trap，或 `exec` 绕过状态捕获 | 正常尾声不另采集；未得到完整捕获时保持上一有效 `ShellSnapshot`，绝不污染 `$?` 与输出。 |

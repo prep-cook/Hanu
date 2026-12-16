@@ -14,7 +14,7 @@ pub const Policy = struct {
     backoff_factor: f64 = 2,
     jitter: bool = true,
     respect_retry_after: bool = true,
-    retry_on_midstream_drop: bool = false,
+    retry_on_midstream_drop: bool = true,
 
     pub fn validate(p: Policy) !void {
         if (p.max_attempts == 0 or p.max_attempts > 64 or p.max_delay_ms > 300000 or !std.math.isFinite(p.backoff_factor) or p.backoff_factor < 1) return error.InvalidRetry;
