@@ -52,7 +52,7 @@ def users(b): return [x['content'] for x in b['input'] if x.get('role')=='user']
 def outputs(b): return [x for x in b['input'] if x.get('type')=='function_call_output']
 
 
-Reject = collections.namedtuple('Reject', 'status body retry_after', defaults=[None])
+Reject = collections.namedtuple('Reject', 'status body retry_after location', defaults=[None, None])
 
 
 class Gateway(http.server.BaseHTTPRequestHandler):
@@ -64,10 +64,12 @@ class Gateway(http.server.BaseHTTPRequestHandler):
             assert self.command == 'POST' and 'Upgrade' not in self.headers
             assert self.headers['Content-Type'] == 'application/json' and self.headers['Accept'] == 'text/event-stream'
         else:
-            assert self.path == '/v1/responses'
-    def http(self, status, obj, retry_after=None):
+            assert self.path == '/v1/responses', (self.command, self.headers['Host'], self.path)
+    def http(self, status, obj, retry_after=None, location=None):
         data = json.dumps(obj).encode()
         self.send_response(status)
+        if location is not None:
+            self.send_header('Location', location)
         if retry_after is not None:
             self.send_header('Retry-After', str(retry_after))
         self.send_header('Content-Length', str(len(data))); self.send_header('Connection','close'); self.end_headers(); self.wfile.write(data); self.close_connection = True

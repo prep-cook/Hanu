@@ -1,4 +1,4 @@
-"""Chat Completions through the real CLI, including interactive Advisor and cross-API replay."""
+"""Responses and Chat through the real CLI, including interactive Advisor and cross-API replay."""
 import hashlib, json, pathlib, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Reject, Terminal, answer, complete, exe, locate, project, setup, tool
@@ -152,6 +152,23 @@ def resume(model):
     print('PASS', model, 'interleaved calls, cache charges, private resume and model/API switches', flush=True)
 
 
+def redirects():
+    # Both host names reach the same listener. Gateway rejects any GET or POST to /redirected.
+    for host in ('localhost', '127.0.0.1'):
+        for status in (301, 307):
+            def reply(body, i, conn):
+                return Reject(status, {}, location=f'http://{host}:{lab.srv.server_port}/redirected')
+
+            with Lab(f'redirect-{host}-{status}', reply, mode='sse') as lab:
+                for i, model in enumerate(('fixture', GLM), 1):
+                    rows = lab.cli('--model', model, *ARGS, code=1)
+                    assert lab.posts == i and not lab.gets
+                    assert not any('retrying' in row for row in rows)
+                    errors = [r['status']['error']['msg'] for r in rows if 'error' in r.get('status', {})]
+                    assert errors == [f'http {status}'], (host, model, errors)
+    print('PASS Responses and Chat refuse same-host and cross-host 301/307 without retry', flush=True)
+
+
 def failures():
     for case in ('429', '401', '402', 'remote', 'filter', 'early', 'late', 'rollback'):
         marker = project / case
@@ -259,6 +276,7 @@ if __name__ == '__main__':
     catalog = {k: dict(api='chat_completions', profile=v, default_effort='high',
                        price=dict(input=4, cached_input=1, output=8)) for k, v in PROFILES.items()}
     (project / '.hanu/models.json').write_text(json.dumps(dict(version=1, models=catalog)))
+    redirects()
     probe()
     for name in (DEEP, GLM):
         resume(name)
