@@ -125,6 +125,16 @@ pub const Row = struct {
         }
     }
 
+    fn merge(r: *Row, o: Row) void {
+        r.input +|= o.input;
+        r.cached +|= o.cached;
+        r.output +|= o.output;
+        r.cost +|= o.cost;
+        r.requests += o.requests;
+        r.priced += o.priced;
+        r.estimated = r.estimated or o.estimated;
+    }
+
     pub fn unpriced(r: Row) bool {
         return r.priced < r.requests;
     }
@@ -206,52 +216,21 @@ pub const Stats = struct {
         _ = project;
         _ = id;
         try io.checkCancel();
-        var one = std.heap.ArenaAllocator.init(st.arena.child_allocator);
+        var one: One = .{ .st = st, .io = io };
         defer one.deinit();
-        const sv = rt.inventory.peek(one.allocator(), io, dir) catch |err| switch (err) {
+        const ok = rt.inventory.stream(st.arena.child_allocator, io, dir, &one) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
-            else => {
-                st.unreadable += 1;
-                return;
-            },
+            else => false,
         };
-        try st.add(&sv);
+        try one.end(ok);
     }
 
-    /// One session's completed responses on every branch, under the model
-    /// its root records. A journal with a bad line is skipped and counted.
+    /// `visit` over a journal already read: its verified, published batches.
     pub fn add(st: *Stats, sv: *const rt.inventory.Salvage) !void {
-        if (sv.bad.len != 0) {
-            st.unreadable += 1;
-            return;
-        }
-        var model: ?[]const u8 = null;
-        for (sv.batches) |b| if (b.verified) for (b.nodes) |n| if (n.id == .root and n.kind == .session_init) {
-            model = n.kind.session_init.model;
-        };
-        const name = model orelse {
-            // No journal: a session that never started.
-            if (sv.batches.len != 0) st.unreadable += 1;
-            return;
-        };
-        const a = st.arena.allocator();
-        const owned = try a.dupe(u8, name);
-        var seen = std.enums.EnumArray(Range, bool).initFill(false);
-        for (sv.batches) |b| if (b.verified and b.published) for (b.nodes) |n| switch (n.kind) {
-            .model_turn => |turn| if (turn.status == .completed) {
-                const day = @divFloor(n.ts_ms, ms_per_day);
-                const i = day - st.first_day;
-                if (i >= 0 and i < days_shown) st.heat[@intCast(i)] +|= turn.usage.input +| turn.usage.output;
-                for (std.enums.values(Range)) |r| if (n.ts_ms >= r.since(st.now_ms)) {
-                    const t = st.ranges.getPtr(r);
-                    (try t.row(a, owned)).add(turn.usage);
-                    try t.days.put(a, day, {});
-                    seen.set(r, true);
-                };
-            },
-            else => {},
-        };
-        for (std.enums.values(Range)) |r| st.ranges.getPtr(r).sessions += @intFromBool(seen.get(r));
+        var one: One = .{ .st = st };
+        defer one.deinit();
+        for (sv.batches) |b| if (b.verified and b.published) try one.record(b.nodes);
+        try one.end(sv.bad.len == 0);
     }
 
     pub fn finish(st: *Stats) void {
@@ -260,6 +239,77 @@ pub const Stats = struct {
 
     fn today(st: *const Stats) i64 {
         return @divFloor(st.now_ms, ms_per_day);
+    }
+};
+
+/// One session's completed responses on every branch, summed as its
+/// journal is read and added to the totals only once all of it reads clean,
+/// under the model its root records. A journal with a bad line is skipped and
+/// counted.
+const One = struct {
+    st: *Stats,
+    io: ?Io = null,
+    model: std.ArrayList(u8) = .empty,
+    rooted: bool = false,
+    records: usize = 0,
+    rows: std.enums.EnumArray(Range, Row) = .initFill(.{ .model = "" }),
+    days: std.enums.EnumArray(Range, std.AutoHashMapUnmanaged(i64, void)) = .initFill(.empty),
+    heat: [days_shown]u64 = @splat(0),
+
+    fn gpa(o: *const One) A {
+        return o.st.arena.child_allocator;
+    }
+
+    fn deinit(o: *One) void {
+        o.model.deinit(o.gpa());
+        for (std.enums.values(Range)) |r| o.days.getPtr(r).deinit(o.gpa());
+    }
+
+    /// One batch's nodes, valid only during the call.
+    pub fn record(o: *One, nodes: []const m.EventNode) !void {
+        if (o.io) |io| try io.checkCancel();
+        o.records += 1;
+        const st = o.st;
+        for (nodes) |n| switch (n.kind) {
+            .session_init => |init| if (n.id == .root) {
+                o.model.clearRetainingCapacity();
+                try o.model.appendSlice(o.gpa(), init.model);
+                o.rooted = true;
+            },
+            .model_turn => |turn| if (turn.status == .completed) {
+                const day = @divFloor(n.ts_ms, ms_per_day);
+                const i = day - st.first_day;
+                if (i >= 0 and i < days_shown) o.heat[@intCast(i)] +|= turn.usage.input +| turn.usage.output;
+                for (std.enums.values(Range)) |r| if (n.ts_ms >= r.since(st.now_ms)) {
+                    o.rows.getPtr(r).add(turn.usage);
+                    try o.days.getPtr(r).put(o.gpa(), day, {});
+                };
+            },
+            else => {},
+        };
+    }
+
+    /// Add the sums when the whole journal read clean.
+    fn end(o: *One, clean: bool) !void {
+        const st = o.st;
+        // No journal: a session that never started.
+        if (o.records == 0 and clean) return;
+        if (!clean or !o.rooted) {
+            st.unreadable += 1;
+            return;
+        }
+        const a = st.arena.allocator();
+        const name = try a.dupe(u8, o.model.items);
+        for (std.enums.values(Range)) |r| {
+            const part = o.rows.get(r);
+            if (part.requests == 0) continue;
+            const t = st.ranges.getPtr(r);
+            (try t.row(a, name)).merge(part);
+            var it = o.days.getPtr(r).keyIterator();
+            while (it.next()) |day| try t.days.put(a, day.*, {});
+            t.sessions += 1;
+        }
+        for (&st.heat, o.heat) |*cell, n| cell.* +|= n;
     }
 };
 
@@ -832,4 +882,81 @@ test "Stats says loading… until the worker delivers, and when the sessions can
     u.loaded(null);
     try u.render(a, w, theme.palette(.main), .{}, "m");
     try testing.expect(has(try screenText(a, w), "Cannot read the sessions"));
+}
+
+/// Counts the bytes live at once through it.
+const Peak = struct {
+    child: A,
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(p: *Peak) A {
+        return .{ .ptr = p, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn grow(p: *Peak, old: usize, new: usize) void {
+        p.live = p.live - old + new;
+        p.peak = @max(p.peak, p.live);
+    }
+    fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        const r = p.child.rawAlloc(len, al, ra) orelse return null;
+        p.grow(0, len);
+        return r;
+    }
+    fn resize(ctx: *anyopaque, buf: []u8, al: std.mem.Alignment, len: usize, ra: usize) bool {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        if (!p.child.rawResize(buf, al, len, ra)) return false;
+        p.grow(buf.len, len);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, buf: []u8, al: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        const r = p.child.rawRemap(buf, al, len, ra) orelse return null;
+        p.grow(buf.len, len);
+        return r;
+    }
+    fn free(ctx: *anyopaque, buf: []u8, al: std.mem.Alignment, ra: usize) void {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        p.child.rawFree(buf, al, ra);
+        p.live -= buf.len;
+    }
+};
+
+fn record(a: A, out: *std.ArrayList(u8), nodes: []const m.EventNode) !void {
+    const canon = try std.json.Stringify.valueAlloc(a, nodes, .{});
+    try out.print(a, "{{\"hash\":\"{s}\",\"nodes\":{s}}}\n", .{ &m.BlobHash.of(canon).hex(), canon });
+}
+
+/// A journal of `n` priced responses with `text_len`-byte answers, then `tail`.
+fn journal(a: A, dir: Io.Dir, n: usize, text_len: usize, tail: []const u8) !void {
+    var out: std.ArrayList(u8) = .empty;
+    const root = (try salvage(a, "sol", &.{})).batches[0].nodes;
+    try record(a, &out, root);
+    const text = try a.alloc(u8, text_len);
+    @memset(text, 'x');
+    for (1..n + 1) |i| try record(a, &out, &.{.{ .id = @fromBackingInt(@intCast(i)), .parent_id = @fromBackingInt(@intCast(i - 1)), .ts_ms = now - 1000, .kind = .{ .model_turn = .{
+        .assistant_text = text,
+        .usage = .{ .input = 10, .output = 1, .cost_microusd = 1 },
+    } } }});
+    try out.appendSlice(a, tail);
+    try dir.writeFile(testing.io, .{ .sub_path = "session.jsonl", .data = out.items });
+}
+
+test "Stats reads a long journal record by record and keeps only the sums" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.createDirPathOpen(testing.io, "sessions/p/long", .{});
+    defer dir.close(testing.io);
+    try journal(ar.allocator(), dir, 400, 8 * 1024, "");
+    const root = try tmp.dir.openDir(testing.io, "sessions", .{ .iterate = true });
+    defer root.close(testing.io);
+    var peak: Peak = .{ .child = testing.allocator };
+    const st = try Stats.load(peak.allocator(), testing.io, root, now);
+    defer st.destroy();
+    try testing.expectEqual(0, st.unreadable);
+    try testing.expectEqual(400, st.ranges.get(.all).rows.items[0].requests);
+    // The journal is over 3 MiB; the read never holds more than a record or two.
+    try testing.expect(peak.peak < 512 * 1024);
 }
