@@ -169,6 +169,32 @@ def redirects():
     print('PASS Responses and Chat refuse same-host and cross-host 301/307 without retry', flush=True)
 
 
+def responses_fallback():
+    def reply(body, i, conn):
+        if i == 2:
+            assert body['previous_response_id'] == 'r1'
+            return [], True  # Drop the continuation, then refuse only the next upgrade.
+        return [complete(f'r{i}', answer(f'a{i}'))], False
+
+    def handshake(n):
+        return (426, None) if n == 2 else (101, None)
+
+    with Lab('responses-fallback', reply, mode='auto', handshake=handshake) as lab:
+        with Terminal('responses-fallback', ['--session-id', 'fallback']) as term:
+            term.submit('first')
+            term.submit('second')
+            term.submit('third')
+        # Auto sticks to SSE. Only a fresh transport on resume tries WS again.
+        lab.cli('--resume', 'fallback', '-p', 'fourth', '--json-events')
+        connections = [conn for conn, _ in lab.wires]
+        assert connections == [1, 1, -1, -2, 3], connections
+        history = ['first', 'a1', 'second', 'a3', 'third', 'a4', 'fourth']
+        for size, (_, body) in zip((3, 5, 7), lab.wires[2:]):
+            assert 'previous_response_id' not in body
+            assert [item['content'] for item in body['input']] == history[:size]
+    print('PASS Responses replays full history on SSE fallback and WS resume', flush=True)
+
+
 def failures():
     for case in ('429', '401', '402', 'remote', 'filter', 'early', 'late', 'rollback'):
         marker = project / case
@@ -276,6 +302,7 @@ if __name__ == '__main__':
     catalog = {k: dict(api='chat_completions', profile=v, default_effort='high',
                        price=dict(input=4, cached_input=1, output=8)) for k, v in PROFILES.items()}
     (project / '.hanu/models.json').write_text(json.dumps(dict(version=1, models=catalog)))
+    responses_fallback()
     redirects()
     probe()
     for name in (DEEP, GLM):

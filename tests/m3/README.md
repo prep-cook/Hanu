@@ -78,7 +78,7 @@ rejects `ui.py`. There is no automatic fallback or skip.
 | `fixup.py wire` (fast, headless) | transport failure and retry boundaries |
 | `w4_budget.py soft-headless` (fast, headless) | CLI, JSONL, wire and plain budgets, stale edits, immutable receipts and static instructions |
 | `w5_limits.py` (fast, headless) | WS/SSE charges, send counts, soft notices, timeouts, process group cancellation, heartbeats, handoff exports and agent notes |
-| `apis.py` (fast, TUI binary) | Responses and Chat redirect refusal, DeepSeek and GLM probes, interleaved tools, private replay, cache charges, errors, drops, edits and Advisor task restrictions |
+| `apis.py` (fast, TUI binary) | Responses replay after SSE fallback and WS resume, Responses and Chat redirect refusal, DeepSeek and GLM probes, interleaved tools, private replay, cache charges, errors, drops, edits and Advisor task restrictions |
 | `matrix.py prefix` (fast, TUI) | real post-rewind WS prefix |
 | `matrix.py cwd`, `diagnosis`, `live`, `segment` | stable start directory, rejected drafts, live PGID/epoch, segmentation, budgets and TTL |
 | `matrix.py hard` | 482 real seconds in Bash to cross `min(soft+480,3300)` before continuation |
