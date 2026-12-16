@@ -31,8 +31,36 @@ pub fn write(io: Io, path: Text, entry: Entry) !void {
     defer dir.close(io);
     var buf: [max_bytes]u8 = undefined;
     var name: [32 + ".json".len]u8 = undefined;
-    const data = try std.fmt.bufPrint(&buf, "{f}", .{std.json.fmt(entry, .{})});
+    var report = entry;
+    const data = while (true) {
+        break std.fmt.bufPrint(&buf, "{f}", .{std.json.fmt(report, .{})}) catch |err| {
+            // Only shorten the path, and only if the escaped JSON would overflow.
+            const launch = report.launch_path;
+            if (launch.len == 0) return err;
+            var end = @min(launch.len, max_bytes) / 2;
+            while (end > 0 and launch[end] & 0xc0 == 0x80) end -= 1;
+            report.launch_path = launch[0..end];
+            continue;
+        };
+    };
     try Store.fs.atomic(io, dir, try std.fmt.bufPrint(&name, "{s}.json", .{entry.child_run}), data);
+}
+
+test "an escape-heavy 5000-byte launch path leaves a complete priced report" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const path: [1000][5]u8 = @splat("\"界/".*);
+    const launch = std.mem.asBytes(&path);
+    const id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    try write(t.io, try tmp.dir.realPathFileAlloc(t.io, ".", a), .{ .schema = 1, .parent_run = id, .child_run = id, .session_id = "child", .launch_path = launch, .model = "fixture", .effort = "high", .started_ms = 1, .updated_ms = 2, .state = .exited, .turns = 1, .input = 1, .cached = 0, .output = 0, .cost_microusd = 27, .estimated = false, .children_cost_microusd = 5 });
+    const report = try read(a, t.io, tmp.dir, id ++ ".json");
+    try t.expect(report.launch_path.len > 0 and report.launch_path.len < launch.len);
+    try t.expect(std.mem.startsWith(u8, launch, report.launch_path) and std.unicode.utf8ValidateSlice(report.launch_path));
+    try t.expect(report.cost_microusd == 27 and report.children_cost_microusd == 5);
 }
 
 pub fn add(a: ?u64, b: ?u64) ?u64 {
