@@ -29,6 +29,7 @@ pub const Usage = struct {
 
 pub const Input = struct {
     probe: bool = false,
+    max_tokens: ?u32 = null,
     producer: ?Producer = null,
     background: []const m.BackgroundResult = &.{},
     history: []const m.context.Row = &.{},

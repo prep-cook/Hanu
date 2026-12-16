@@ -104,6 +104,7 @@ pub const Options = struct {
     price: ?m.Price = null,
     limits: m.Limits = .{},
     context_window: u64 = 0,
+    max_tokens: ?u32 = null,
     context_budget: u64 = 0,
     session_id: []const u8,
     reasoning_effort: []const u8 = "medium",
@@ -1326,6 +1327,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                 .messages = msgs.items,
                 .model = r.opts.model,
                 .effort = r.opts.reasoning_effort,
+                .max_tokens = r.opts.max_tokens,
                 .store = r.opts.store,
             });
             try budget.issue(r.link.opts.policy);

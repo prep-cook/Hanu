@@ -26,6 +26,7 @@ const Source = enum { user, project };
 const Sources = struct {
     aa_slug: ?Source = null,
     context_window: ?Source = null,
+    max_tokens: ?Source = null,
     context_budget: ?Source = null,
     price: ?Source = null,
     efforts: ?Source = null,
@@ -38,6 +39,7 @@ const Sources = struct {
 pub const Entry = struct {
     aa_slug: ?Text = null,
     context_window: ?u64 = null,
+    max_tokens: ?u32 = null,
     context_budget: ?Budget = null,
     price: ?Price = null,
     efforts: ?[]const Effort = null,
@@ -172,6 +174,13 @@ fn overlay(e: *Entry, obj: Value, d: Diagnostic) !void {
                 const message = "context_window: expected an unsigned 64-bit integer";
                 if (v != .number_string) return d.invalid(message, .{});
                 e.context_window = std.fmt.parseUnsigned(u64, v.number_string, 10) catch return d.invalid(message, .{});
+            },
+            .max_tokens => {
+                const message = "max_tokens: expected a nonzero unsigned 32-bit integer";
+                if (v != .number_string) return d.invalid(message, .{});
+                const limit = std.fmt.parseUnsigned(u32, v.number_string, 10) catch return d.invalid(message, .{});
+                if (limit == 0) return d.invalid(message, .{});
+                e.max_tokens = limit;
             },
             .context_budget => {
                 const message = "context_budget: expected an unsigned 64-bit token count or a decimal ratio between 0 and 1";
@@ -549,7 +558,7 @@ fn listRows(a: A, dir: Directory, res: Result) ![]const Row {
             .owned_by = if (observed.row) |r| r.owned_by else null,
             .created = if (observed.row) |r| r.created else null,
             .max_input_tokens = if (observed.row) |r| r.max_input_tokens else null,
-            .max_tokens = if (observed.row) |r| r.max_tokens else null,
+            .max_tokens = if (e.max_tokens) |limit| limit else if (observed.row) |r| r.max_tokens else null,
             .api = e.api,
             .profile = e.profile,
             .context_window = e.context_window,

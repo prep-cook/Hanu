@@ -119,7 +119,7 @@ pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
     const body = try stringify(a, .{
         .model = in.model,
         .stream = true,
-        .max_tokens = if (in.probe) @as(u32, 1) else 16_384,
+        .max_tokens = if (in.probe) 1 else in.max_tokens orelse 16_384,
         .thinking = .{ .type = "adaptive" },
         .output_config = if (in.effort) |effort| .{ .effort = effort } else null,
         .tool_choice = if (in.probe) null else .{ .type = "auto" },

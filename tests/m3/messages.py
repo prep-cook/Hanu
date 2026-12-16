@@ -44,7 +44,7 @@ def catalog():
         for record in lab.catalog['data']:
             got = models[record['id']]
             assert got['availability'] == 'listed'
-            assert (got['max_input_tokens'], got['max_tokens']) == (record['max_input_tokens'], record['max_tokens'])
+            assert (got['max_input_tokens'], got['max_tokens']) == (record['max_input_tokens'], 64000 if record['id'] == SONNET else record['max_tokens'])
         assert models[OPUS]['api'] == 'messages' and models[OPUS]['profile'] is None
         assert models['claude-opus-5']['api'] is None
         row, = lab.cli('model', 'show', OPUS, '--offline', '-f', 'json')[0]['models']
@@ -52,9 +52,25 @@ def catalog():
         os.environ['HANU_MODEL'] = GLM
         try:
             row, = lab.cli('model', 'show', SONNET, '--refresh', '-f', 'json', '-c', 'max_input_tokens', '-c', 'max_tokens')[0]['models']
-            assert row == dict(max_input_tokens=1000000, max_tokens=128000) and lab.gets == 2
+            assert row == dict(max_input_tokens=1000000, max_tokens=64000) and lab.gets == 2
         finally:
             os.environ['HANU_MODEL'] = OPUS
+
+
+def output_limit(model, expected):
+    with Lab('output-' + model, lambda *_: (stream('answer'), False), mode='auto') as lab:
+        lab.cli('--model', model, *ARGS)
+        (_, body), = lab.wires
+        assert body['max_tokens'] == expected, body['max_tokens']
+        assert not lab.gets
+
+
+def catalog_limit():
+    output_limit(SONNET, 64000)
+
+
+def fallback_limit():
+    output_limit(OPUS, 16384)
 
 
 def probe():
@@ -307,10 +323,11 @@ if __name__ == '__main__':
     os.environ.update(HANU_MODEL=OPUS, HANU_EXTRA_HEADERS='{"X-Test":"fixture-extra"}',
                       HANU_API_KEY_ENV='TEST_KEY', TEST_KEY=os.environ.pop('HANU_API_KEY'))
     models = {model: dict(api='messages', price=PRICE) for model in (OPUS, SONNET)}
+    models[SONNET]['max_tokens'] = 64000
     models['unpriced'] = dict(api='messages', price=dict(input=4, output=8))
     models[GLM] = dict(api='chat_completions', profile='glm')
     (project/'.hanu/models.json').write_text(json.dumps(dict(version=1, models=models)))
-    for case in (catalog, probe, recorded, resume, errors, drops, limits):
+    for case in (catalog, catalog_limit, fallback_limit, probe, recorded, resume, errors, drops, limits):
         if len(sys.argv) == 1 or case.__name__ in sys.argv[1:]:
             case()
             print('PASS Messages', case.__name__, flush=True)
