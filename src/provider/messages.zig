@@ -150,6 +150,19 @@ fn count(obj: Object, key: Text) !?u64 {
     };
 }
 
+fn cacheWrites(obj: Object) !?u64 {
+    const total = try count(obj, "cache_creation_input_tokens");
+    if ((obj.get("cache_creation") orelse .null) == .null) return total;
+    const tiers = try object(obj, "cache_creation");
+    var sum: u64 = 0;
+    for (tiers.keys()) |key| {
+        const tokens = try count(tiers, key) orelse return error.InvalidUsage;
+        sum = try std.math.add(u64, sum, tokens);
+    }
+    if (total != null and total != sum) return error.InvalidUsage;
+    return total orelse sum;
+}
+
 const Counts = struct {
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
@@ -159,16 +172,9 @@ const Counts = struct {
     fn merge(counts: *Counts, value: Value) !?common.Usage {
         if (value != .object) return error.InvalidUsage;
         const obj = value.object;
-        if ((obj.get("cache_creation") orelse .null) != .null) {
-            const tiers = try object(obj, "cache_creation");
-            const short = try count(tiers, "ephemeral_5m_input_tokens") orelse 0;
-            const long = try count(tiers, "ephemeral_1h_input_tokens") orelse 0;
-            if (try count(obj, "cache_creation_input_tokens")) |writes| {
-                if (writes != try std.math.add(u64, short, long)) return error.InvalidUsage;
-            }
-        }
         inline for (@typeInfo(Counts).@"struct".field_names) |key| {
-            if (try count(obj, key)) |n| @field(counts, key) = @max(n, @field(counts, key) orelse 0);
+            const n = if (comptime eq(u8, key, "cache_creation_input_tokens")) try cacheWrites(obj) else try count(obj, key);
+            if (n) |tokens| @field(counts, key) = @max(tokens, @field(counts, key) orelse 0);
         }
         const fresh = counts.input_tokens orelse return null;
         const reads = counts.cache_read_input_tokens;

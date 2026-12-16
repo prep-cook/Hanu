@@ -104,7 +104,7 @@ Chat 接受 `prompt_tokens_details.cached_tokens`、根 `cached_tokens` 和 `pro
 
 SSE 事件名若存在，须与 JSON 类型一致。`message_start` 和首个 `message_delta` 之间的块须按连续索引依次开始和结束。只预览文本和参数已确认的 Bash 调用，思考和工具数据也算作已收到部分内容。心跳和未知通知不计入进度。收到至少一个增量事件和 `message_stop` 后，无调用时仅 `end_turn` 和 `stop_sequence` 表示成功，有调用时仅 `tool_use` 表示成功。截断和 `pause_turn` 视为未完成。`refusal` 单独标明拒答，丢弃已收到的文本和调用，按未完成处理。结束原因缺失、未知或矛盾均为协议错误。流内限流、API 错误、超时和过载分别按 429、500、504 和 529 判断是否重试。
 
-Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累计用量，逐字段取最大值。编解码器忽略错误事件中的用量，也不读取 `total_tokens`。输入量为 `input_tokens`、`cache_read_input_tokens` 和 `cache_creation_input_tokens` 之和。缓存命中量只计读取，写入量另传给 `Price.charge`，按 `price.cache_write` 计费。缺少读取量时费用为估算值，缺少写入量时费用未知。计数无效或缺少输入量、输出量时，不得判定为成功。失败的尝试保留最后一份有效的合并报告。
+Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累计用量，逐字段取最大值。编解码器忽略错误事件中的用量，也不读取 `total_tokens`。输入量为 `input_tokens`、`cache_read_input_tokens` 和 `cache_creation_input_tokens` 之和。若有[缓存写入明细](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#1-hour-cache-duration)，编解码器按缓存时长分项求和。写入总量缺失或为 `null` 时采用分项之和，总量与明细不符时报错。缓存命中量只计读取，写入量另传给 `Price.charge`，按 `price.cache_write` 计费。缺少读取量时费用为估算值，缺少写入量时费用未知。计数无效或缺少输入量、输出量时，不得判定为成功。失败的尝试保留最后一份有效的合并报告。
 
 <a id="replay-and-segment-boundaries"></a>
 ### 重放与分段边界

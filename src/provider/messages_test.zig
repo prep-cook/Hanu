@@ -330,6 +330,8 @@ test "Messages invalid usage blocks completion but not the last good charge" {
         \\{"cache_creation_input_tokens":-1}
         ,
         \\{"cache_read_input_tokens":"1"}
+        ,
+        \\{"cache_creation":{"ephemeral_1h_input_tokens":null}}
     }) |usage| {
         var s = try request(a);
         _ = try feed(&s, start);
@@ -632,4 +634,37 @@ test "Messages ignore non-API total_tokens" {
         \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"total_tokens":23}}
     );
     try t.expect((try feed(&s, stop)) == .completed);
+}
+
+test "Messages count cache writes from the breakdown alone and never add the total twice" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s = try request(ar.allocator());
+    _ = try feed(&s,
+        \\{"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":1},"output_tokens":1}}}
+    );
+    try t.expectEqual(@as(?u64, 3), (try s.latest_usage).?.writes);
+    try t.expectEqual(46, charge((try s.latest_usage).?).cost_microusd.?);
+    _ = try feed(&s,
+        \\{"type":"message_delta","delta":{},"usage":{"cache_creation_input_tokens":null,"cache_creation":{"ephemeral_1h_input_tokens":4}}}
+    );
+    try t.expectEqual(@as(?u64, 4), (try s.latest_usage).?.writes);
+    _ = try feed(&s,
+        \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"cache_creation_input_tokens":4,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":4}}}
+    );
+    const report = (try feed(&s, stop)).completed.usage.?;
+    try t.expectEqual(12, report.input_tokens);
+    try t.expectEqual(51, charge(report).cost_microusd.?);
+}
+
+test "Messages reject overflow in a cache breakdown without a total" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s = try request(ar.allocator());
+    _ = try feed(&s, start);
+    _ = try feed(&s,
+        \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"cache_creation":{"ephemeral_5m_input_tokens":18446744073709551615,"ephemeral_1h_input_tokens":1}}}
+    );
+    try t.expectError(error.InvalidUsage, feed(&s, stop));
+    try t.expectEqual(2, (try s.latest_usage).?.writes.?);
 }
