@@ -211,6 +211,10 @@ pub const Api = union(enum) {
     responses,
     chat_completions: Profile,
 
+    pub fn billsWrites(api: Api) bool {
+        return api == .chat_completions and api.chat_completions == .kimi;
+    }
+
     pub fn mode(api: Api, requested: seg.Mode, store: bool) !seg.Mode {
         return switch (api) {
             .responses => requested,

@@ -220,7 +220,12 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
         return reportFailure(json, out, error.InvalidRunLimit, try sourceMessage(arena, parsed, session, msg));
     } else .{};
     const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
-    if (limits.hard and limits.max_cost_microusd != null and entry.price == null) return error.CostUnenforceable;
+    const missing_write = cfg.api.billsWrites() and entry.price != null and entry.price.?.cache_write == null;
+    const price = if (missing_write) null else entry.price;
+    if (limits.hard and limits.max_cost_microusd != null and price == null) {
+        if (missing_write) return reportFailure(json, out, error.CostUnenforceable, "CostUnenforceable: set price.cache_write for this model in models.json");
+        return error.CostUnenforceable;
+    }
     const interactive = runsTui(parsed, tty);
     const has_tui = @import("features").tui;
     const resumed = if (session) |sid| try std.Io.Dir.openDirAbsolute(init.io, try std.Io.Dir.path.join(arena, &.{ cfg.session_root orelse return error.MissingDataHome, sid }), .{ .follow_symlinks = false }) else null;
@@ -304,7 +309,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
             .idle_s = cfg.settings.ws_idle_ttl_s,
         },
         .model = cfg.settings.model,
-        .price = entry.price,
+        .price = price,
         .limits = limits,
         .parent_ledger = if (interactive) null else init.environ_map.get("HANU_AGENT_LEDGER"),
         .parent_run = if (interactive) null else init.environ_map.get("HANU_AGENT_RUN"),
@@ -454,7 +459,11 @@ fn probe(init: std.process.Init, flags: []const []const u8, out: *std.Io.Writer)
                 try out.print("{t} FAIL: api={s}; HTTP {d}\n", .{ wire, @tagName(cfg.api), @backingInt(s) });
                 failed = true;
             },
-            .completed => |u| try out.print("{t} PASS: api={s}; input={d} cached={?d} output={d}\n", .{ wire, @tagName(cfg.api), u.input_tokens, u.reads, u.output_tokens }),
+            .completed => |u| {
+                try out.print("{t} PASS: api={s}; input={d} cached={?d} output={d}", .{ wire, @tagName(cfg.api), u.input_tokens, u.reads, u.output_tokens });
+                if (cfg.api.billsWrites()) try out.print(" writes={?d}", .{u.writes});
+                try out.writeByte('\n');
+            },
         }
     }
     try out.flush();

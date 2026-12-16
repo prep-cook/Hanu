@@ -141,7 +141,7 @@ test "Chat allows notes, edited rows and missing reasoning, omits foreign blobs"
     try t.expectError(error.BackgroundReplayUnsupported, chat.encode(a, .glm, endpoint, .{ .model = "m", .history = &.{.{ .kind = .background_result }} }));
 }
 
-test "Chat replays reasoning without tool calls as empty assistant content" {
+test "DeepSeek replays reasoning without tool calls as empty assistant content" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -580,4 +580,87 @@ test "Chat notices remain readable after text grows and a choice-only usage trai
         \\{"id":"r","choices":[{"index":0,"usage":{"prompt_tokens":10,"completion_tokens":7}}]}
     );
     try t.expectEqual(10, (try feed(&s, "[DONE]")).completed.usage.?.input_tokens);
+}
+
+test "Kimi omits thinking and reads the write count from a usage trailer" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var req = try chat.encode(a, .kimi, endpoint, .{ .model = "kimi-k3" });
+    const body = try json(a, req.body);
+    try t.expect(!body.contains("thinking") and !body.contains("tool_stream"));
+    try t.expectEqual(16384, body.get("max_tokens").?.integer);
+    try t.expect(body.get("stream_options").?.object.get("include_usage").?.bool);
+    const last =
+        \\{"id":"r","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":3,"cache_write_tokens":2}}}
+    ;
+    _ = try feed(&req.stream, stop);
+    _ = try feed(&req.stream, last);
+    const u = (try feed(&req.stream, "[DONE]")).completed.usage.?;
+    try t.expectEqual(@as(?u64, 2), u.writes);
+    try t.expectEqualDeep(m.MeterSnapshot{ .input = 10, .context = 10, .cached = 3, .output = 7 }, u.snapshot());
+    var other = try stream(a);
+    _ = try feed(&other, last);
+    try t.expectEqual(@as(?u64, 0), (try other.latest_usage).?.writes);
+}
+
+test "Kimi distinguishes absent writes from zero on choice usage and retains writes on failure" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][]const u8{ "{}", "{\"cache_write_tokens\":0}", "{\"cache_write_tokens\":2}" }, [_]?u64{ null, 0, 2 }) |details, writes| {
+        var s = (try chat.encode(a, .kimi, endpoint, .{ .model = "m" })).stream;
+        _ = try feed(&s, try std.mem.concat(a, u8, &.{
+            \\{"id":"r","choices":[{"index":0,"usage":{"prompt_tokens":10,"completion_tokens":7,"cached_tokens":3,"prompt_tokens_details":
+            ,
+            details,
+            "}}]}",
+        }));
+        const f = (try feed(&s,
+            \\{"error":{"status":429,"type":"engine_overloaded_error"}}
+        )).failed;
+        try t.expectEqual(.overloaded, f.code);
+        const u = (try s.latest_usage).?;
+        try t.expectEqual(@as(?u64, 3), u.reads);
+        try t.expectEqual(writes, u.writes);
+    }
+}
+
+test "Kimi rejects invalid write counts before dispatch without wrapping" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][]const u8{ "8", "-1", "18446744073709551615", "18446744073709551616" }) |bad| {
+        var s = (try chat.encode(a, .kimi, endpoint, .{ .model = "m" })).stream;
+        _ = try feed(&s, call);
+        _ = try feed(&s, tools);
+        _ = try feed(&s, try std.mem.concat(a, u8, &.{
+            \\{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":3,"cache_write_tokens":
+            ,
+            bad,
+            "}}}",
+        }));
+        try t.expectError(error.InvalidUsage, feed(&s, "[DONE]"));
+        try t.expectError(error.InvalidUsage, s.latest_usage);
+    }
+}
+
+test "Kimi restores null and empty content on unedited assistants without calls" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    inline for (.{ "null", "\"\"" }) |content| {
+        var s = (try chat.encode(a, .kimi, endpoint, .{ .model = "m" })).stream;
+        _ = try feed(&s, "{\"id\":\"r\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"why\",\"content\":" ++ content ++ "}}]}");
+        _ = try feed(&s, stop);
+        _ = try feed(&s, trailer);
+        const done = (try feed(&s, "[DONE]")).completed;
+        const request = try chat.encode(a, .kimi, endpoint, .{
+            .model = "m",
+            .blobs = done.blobs,
+            .history = &.{.{ .kind = .assistant, .text = done.model.assistant_text, .opaque_ref = &done.blobs[0].hash.hex() }},
+        });
+        const messages = (try json(a, request.body)).get("messages").?.array.items;
+        try expectJson(a, "{\"role\":\"assistant\",\"content\":" ++ content ++ ",\"reasoning_content\":\"why\"}", messages[1]);
+    }
 }
