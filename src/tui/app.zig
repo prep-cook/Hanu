@@ -405,7 +405,38 @@ fn shutdown(s: *App) void {
     s.release();
     s.engine.exiting.store(true, .release);
     s.stop();
+    s.printLate();
     s.engine.clearInputs();
+}
+
+/// Cells the joins published, such as a cancellation's receipt, as plain
+/// lines below the rows `release` left. Not after SIGHUP, where a write could block.
+fn printLate(s: *App) void {
+    _ = s.signaled();
+    if (s.hung_up or s.region.rows == 0) return;
+    var frame = std.heap.ArenaAllocator.init(s.a);
+    defer frame.deinit();
+    const a = frame.allocator();
+    s.view.mutex.lockUncancelable(s.io);
+    defer s.view.mutex.unlock(s.io);
+    const w = s.tty.writer();
+    const rows = sheet(a, @max(1, s.region.cols - 1), @max(1, s.region.rows)) catch return;
+    while (s.view.committing()) {
+        rows.clear();
+        const n = s.view.commitInto(a, rows) catch break;
+        if (n == 0) break;
+        for (0..n) |y| {
+            var line: Io.Writer.Allocating = .init(a);
+            var x: u16 = 0;
+            while (x < rows.width) {
+                const cell = rows.readCell(x, @intCast(y)).?;
+                line.writer.writeAll(if (cell.char.grapheme.len == 0) " " else cell.char.grapheme) catch return;
+                x += @max(1, cell.char.width);
+            }
+            w.print("{s}\n", .{std.mem.trimEnd(u8, line.written(), " ")}) catch return;
+        }
+    }
+    w.flush() catch {};
 }
 
 fn stop(s: *App) void {
@@ -4156,7 +4187,7 @@ test "release hands the terminal back once, from an overlay; acquire turns its m
     try t.expect(std.mem.find(u8, w.buffered()[end..], v.ctlseqs.bp_set) != null);
 }
 
-test "shutdown hands the terminal back before it joins the worker" {
+test "shutdown hands the terminal back before it joins the worker, then prints what the join published" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -4185,12 +4216,22 @@ test "shutdown hands the terminal back before it joins the worker" {
         fn run(app: *App, held: *?bool) void {
             while (!app.engine.exiting.load(.acquire)) app.io.sleep(.fromMilliseconds(1), .awake) catch {};
             held.* = app.held;
+            // The cancellation's receipt, published while shutdown joins.
+            app.view.mutex.lockUncancelable(app.io);
+            defer app.view.mutex.unlock(app.io);
+            app.view.update(.{ .interrupted = .{ .action = .cancel, .calls = &.{} } }) catch {};
         }
     };
     var seen: ?bool = null;
     s.worker = try t.io.concurrent(Worker.run, .{ &s, &seen });
     s.shutdown();
     try t.expectEqual(@as(?bool, false), seen);
+    // It follows the handback as plain lines.
+    const out = tty.writer().buffered();
+    const back = std.mem.find(u8, out, proto.clear) orelse return error.TestExpectedEqual;
+    const late = out[back..];
+    try t.expect(std.mem.find(u8, late, "Interrupted (/cancel)\n") != null);
+    try t.expect(std.mem.find(u8, late, "\x1b[") == null);
 }
 
 test "SIGTERM ends the caret wait and the main loop before any join or terminal read" {
