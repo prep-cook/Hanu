@@ -15,7 +15,7 @@ pub const strings: Strings = .{
         .cancel = "停止目前的回合",
         .@"ack-effects" = "檢查副作用後解鎖",
         .theme = "切換色彩主題",
-        .retry = "自動重試",
+        .retry = "設定或查看自動重試",
         .context = "模型看到的內容",
         .compact = "要求模型壓縮上下文",
         .usage = "費用與 token：此工作階段、此機器",
@@ -23,8 +23,8 @@ pub const strings: Strings = .{
         .logs = "選擇 Bash 呼叫",
         .copy = "複製上一個回答",
         .pager = "在分頁器中開啟輸出",
-        .image = "顯示圖片",
-        .bg = "背景工作",
+        .image = "預覽本機圖片",
+        .bg = "列出或取消背景工作",
         .help = "按鍵與命令",
         .skill = "使用 Skill",
         .exit = "結束 Hanu",
@@ -32,7 +32,7 @@ pub const strings: Strings = .{
     .help_title = "說明 · Hanu",
     .help = "/retry [on|off|status] · /clear · /skill NAME (Tab) · /theme [main|moon|dawn|mist] 或 /theme NAME (Tab) · /help\n" ++
         "/rewind [ID] · /branch NAME [ID] · /context · /compact [FOCUS] · /segment · /image PATH\n" ++
-        "/resume 切換工作階段：輸入即可搜尋 · Enter 恢復 · Space 預覽 · Ctrl+R 重新命名 · Ctrl+A 所有專案 · Ctrl+B 目前分支 · Ctrl+W 所有工作樹 · Esc 清除/關閉 · /rename [NAME]\n" ++
+        "/resume：輸入即可搜尋 · Enter 恢復 · Space 預覽 · Ctrl+R 重新命名 · Ctrl+A 所有專案 · Ctrl+B 目前分支 · Ctrl+W 所有工作樹 · Esc 清除/關閉 · /rename [NAME]\n" ++
         "/usage 或 /cost：Session、Agents（此工作階段的工作者）與 Stats（此機器） · ←/→ 或 Tab 切換 · ↑/↓ 捲動 · r 重新整理 Agents，Stats 中為全部時間/7d/30d · Esc 關閉\n" ++
         "/rewind、/branch 與 /clear：工作區檔案與 Git 不會還原。\n" ++
         "/ack-effects 確認命令造成的影響後，再解鎖工作階段；不會重新執行命令\n" ++
@@ -51,7 +51,7 @@ pub const strings: Strings = .{
         "Ctrl+Y 取回由 Ctrl+U/K/W 刪除的文字 · Alt+Y 換成先前刪除的文字 · Ctrl+_ 或 Ctrl+/ 復原\n" ++
         "/copy [code|bash] · 在 Ctrl+O 中：拖曳複製 · 按兩下選取字詞 · 按三下選取整行 · Ctrl+click 開啟連結\n" ++
         "/ 列出命令：↑/↓ 選擇 · Tab 自動完成 · Enter 執行 · Esc 關閉 · /exit 結束\n" ++
-        "分頁器、上下文與說明：/ 尋找（智慧大小寫） · Enter 搜尋 · n/N 下一個/上一個 · Esc 取消\n" ++
+        "分頁器、上下文與說明：/ 尋找（智慧大小寫） · Enter 尋找 · n/N 下一個/上一個 · Esc 取消\n" ++
         "y 複製選取範圍或已載入的文字 · Esc/q 關閉",
     .viewer = .{
         .copy = "y 複製",
@@ -59,7 +59,7 @@ pub const strings: Strings = .{
         .next = "n/N 下一個/上一個",
         .wheel = "滾輪",
         .close = "Esc/q 關閉",
-        .enter_find = "Enter 搜尋",
+        .enter_find = "Enter 尋找",
         .cancel = "Esc 取消",
         .match = "符合",
         .wrapped = "已繞回",

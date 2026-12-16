@@ -15,7 +15,7 @@ pub const strings: Strings = .{
         .cancel = "停止当前轮次",
         .@"ack-effects" = "检查副作用后解锁",
         .theme = "切换颜色主题",
-        .retry = "自动重试",
+        .retry = "设置或查看自动重试",
         .context = "模型看到的内容",
         .compact = "要求模型压缩上下文",
         .usage = "费用与 token：此会话、此机器",
@@ -23,8 +23,8 @@ pub const strings: Strings = .{
         .logs = "选择 Bash 调用",
         .copy = "复制上一条回答",
         .pager = "在分页器中打开输出",
-        .image = "显示图片",
-        .bg = "后台任务",
+        .image = "预览本地图片",
+        .bg = "列出或取消后台任务",
         .help = "按键与命令",
         .skill = "使用 Skill",
         .exit = "退出 Hanu",
@@ -32,7 +32,7 @@ pub const strings: Strings = .{
     .help_title = "帮助 · Hanu",
     .help = "/retry [on|off|status] · /clear · /skill NAME (Tab) · /theme [main|moon|dawn|mist] 或 /theme NAME (Tab) · /help\n" ++
         "/rewind [ID] · /branch NAME [ID] · /context · /compact [FOCUS] · /segment · /image PATH\n" ++
-        "/resume 切换会话：输入即可搜索 · Enter 恢复 · Space 预览 · Ctrl+R 重命名 · Ctrl+A 所有项目 · Ctrl+B 当前分支 · Ctrl+W 所有工作树 · Esc 清除/关闭 · /rename [NAME]\n" ++
+        "/resume：输入即可搜索 · Enter 恢复 · Space 预览 · Ctrl+R 重命名 · Ctrl+A 所有项目 · Ctrl+B 当前分支 · Ctrl+W 所有工作树 · Esc 清除/关闭 · /rename [NAME]\n" ++
         "/usage 或 /cost：Session、Agents（此会话的工作者）与 Stats（此机器） · ←/→ 或 Tab 切换 · ↑/↓ 滚动 · r 刷新 Agents，Stats 中为全部时间/7d/30d · Esc 关闭\n" ++
         "/rewind、/branch 与 /clear：工作区文件与 Git 不会还原。\n" ++
         "/ack-effects 核实命令造成的影响后再解锁会话；不会重新执行命令\n" ++
@@ -51,7 +51,7 @@ pub const strings: Strings = .{
         "Ctrl+Y 取回由 Ctrl+U/K/W 删除的文本 · Alt+Y 换成之前删除的文本 · Ctrl+_ 或 Ctrl+/ 撤销\n" ++
         "/copy [code|bash] · 在 Ctrl+O 中：拖动复制 · 双击字词 · 三击整行 · Ctrl+click 打开链接\n" ++
         "/ 列出命令：↑/↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭 · /exit 退出\n" ++
-        "分页器、上下文与帮助：/ 查找（智能大小写） · Enter 搜索 · n/N 下一个/上一个 · Esc 取消\n" ++
+        "分页器、上下文与帮助：/ 查找（智能大小写） · Enter 查找 · n/N 下一个/上一个 · Esc 取消\n" ++
         "y 复制选区或已加载的文本 · Esc/q 关闭",
     .viewer = .{
         .copy = "y 复制",
@@ -59,7 +59,7 @@ pub const strings: Strings = .{
         .next = "n/N 下一个/上一个",
         .wheel = "滚轮",
         .close = "Esc/q 关闭",
-        .enter_find = "Enter 搜索",
+        .enter_find = "Enter 查找",
         .cancel = "Esc 取消",
         .match = "匹配",
         .wrapped = "已绕回",

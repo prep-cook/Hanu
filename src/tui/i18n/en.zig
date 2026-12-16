@@ -15,8 +15,8 @@ pub const strings: Strings = .{
         .segment = "start a fresh provider segment",
         .cancel = "stop the current turn",
         .@"ack-effects" = "unlock after checking effects",
-        .theme = "switch the colour theme",
-        .retry = "automatic retry",
+        .theme = "switch the color theme",
+        .retry = "set or show automatic retry",
         .context = "what the model sees",
         .compact = "ask the model to compact its context",
         .usage = "cost and tokens: this session, this machine",
@@ -24,8 +24,8 @@ pub const strings: Strings = .{
         .logs = "pick a Bash call",
         .copy = "copy the last answer",
         .pager = "open output in the pager",
-        .image = "show an image",
-        .bg = "background tasks",
+        .image = "preview a local image",
+        .bg = "list or cancel background tasks",
         .help = "keys and commands",
         .skill = "run a skill",
         .exit = "quit Hanu",
@@ -33,7 +33,7 @@ pub const strings: Strings = .{
     .help_title = "Help · Hanu",
     .help = "/retry [on|off|status] · /clear · /skill NAME (Tab) · /theme [main|moon|dawn|mist] or /theme NAME (Tab) · /help\n" ++
         "/rewind [ID] · /branch NAME [ID] · /context · /compact [FOCUS] · /segment · /image PATH\n" ++
-        "/resume switch session: type to search · Enter resume · Space preview · Ctrl+R rename · Ctrl+A all projects · Ctrl+B current branch · Ctrl+W all worktrees · Esc clear/close · /rename [NAME]\n" ++
+        "/resume: type to search · Enter resume · Space preview · Ctrl+R rename · Ctrl+A all projects · Ctrl+B current branch · Ctrl+W all worktrees · Esc clear/close · /rename [NAME]\n" ++
         "/usage or /cost: Session, Agents (this session's workers) and Stats (this machine) · ←/→ or Tab switch · ↑/↓ scroll · r refresh Agents, all time/7d/30d in Stats · Esc close\n" ++
         "/rewind, /branch and /clear: " ++ workspace ++ "\n" ++
         "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
@@ -52,19 +52,19 @@ pub const strings: Strings = .{
         "Ctrl+Y yank text erased by Ctrl+U/K/W · Alt+Y older yank · Ctrl+_ or Ctrl+/ undo\n" ++
         "/copy [code|bash] · in Ctrl+O: drag to copy · double click word · triple click line · Ctrl+click link\n" ++
         "/ lists commands: ↑/↓ select · Tab complete · Enter run · Esc close · /exit quits\n" ++
-        "Pager, context and help: / find (smart case) · Enter search · n/N next/previous · Esc cancel\n" ++
+        "Pager, context and help: / find (smart case) · Enter find · n/N next/previous · Esc cancel\n" ++
         "y copy selection or loaded text · Esc/q close",
     .viewer = .{
         .copy = "y copy",
         .find = "/ find",
         .next = "n/N next/prev",
         .wheel = "wheel",
-        .close = "Esc/q closes",
+        .close = "Esc/q close",
         .enter_find = "Enter find",
         .cancel = "Esc cancel",
         .match = "match",
         .wrapped = "wrapped",
         .missing = "not found",
-        .quit = "q closes",
+        .quit = "q close",
     },
 };
