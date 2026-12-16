@@ -92,6 +92,26 @@ test "Messages request: grouped roles, notes, auto Bash, adaptive effort and onl
     try t.expectError(error.BackgroundReplayUnsupported, msg.encode(a, endpoint, .{ .model = model, .history = &.{.{ .kind = .background_result }} }));
 }
 
+test "Messages omit output_config for the API default effort" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const req = try msg.encode(a, endpoint, .{ .model = model, .messages = &.{"go"} });
+    try t.expect(!(try json(a, req.body)).contains("output_config"));
+}
+
+test "Messages reject none effort locally" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    try t.expectError(error.MessagesUnsupportedEffortNone, msg.encode(ar.allocator(), endpoint, .{ .model = model, .effort = "none" }));
+}
+
+test "Messages reject minimal effort locally" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    try t.expectError(error.MessagesUnsupportedEffortMinimal, msg.encode(ar.allocator(), endpoint, .{ .model = model, .effort = "minimal" }));
+}
+
 const Fixture = struct {
     reader: std.Io.Reader,
     frames: sse.Frames = .{},

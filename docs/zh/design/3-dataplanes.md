@@ -96,7 +96,7 @@ Chat 接受 `prompt_tokens_details.cached_tokens`、根 `cached_tokens` 和 `pro
 
 对 Kimi，写入量使用 `prompt_tokens_details.cache_write_tokens`，参见 [Moonshot 缓存指南](https://platform.moonshot.ai/docs/guide/context-caching.md)。Moonshot 只对计费写入的模型报告写入量。缺少写入量时按零计；未报告的写入会使费用成为下界。其他 profile 的写入量按零计。
 
-**Anthropic Messages（仅编解码器）。** 配置和传输层尚不支持选择此编解码器。它按 [API 版本 `2026-10-21`](https://platform.claude.com/docs/en/api/versioning) 编码请求，启用自适应思考，用 `output_config.effort` 指定强度（默认 `medium`），由模型自动选择工具。`input_schema` 沿用共用的 Bash 参数定义。请求不含采样参数或手动思考预算。请求顶层和最后一个系统提示块（如有）都用 `cache_control` 指定五分钟的 `ephemeral` 缓存。
+**Anthropic Messages（仅编解码器）。** 配置和传输层尚不支持选择此编解码器。它按 [API 版本 `2026-10-21`](https://platform.claude.com/docs/en/api/versioning) 编码请求，启用自适应思考，由模型自动选择工具。仅在指定强度时发送 `output_config.effort`，否则由 API 决定默认值。编解码器在本地拒绝 `none` 和 `minimal`。`input_schema` 沿用共用的 Bash 参数定义。请求不含采样参数或手动思考预算。请求顶层和最后一个系统提示块（如有）都用 `cache_control` 指定五分钟的 `ephemeral` 缓存。
 
 编解码器合并相邻的同角色消息。下一条用户消息先按调用顺序列出所有 `tool_result` 块，再追加引导消息。每个结果块带对应的调用 ID 和回执，不含 `is_error`。纯文本和笔记不需要 blob，工具调用必须有引用。若引用来自其他来源，只重放公开文本和调用。遇到后台结果则在本地报错。
 

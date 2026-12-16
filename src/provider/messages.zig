@@ -104,6 +104,10 @@ const History = struct {
 };
 
 pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
+    if (in.effort) |effort| {
+        if (eq(u8, effort, "none")) return error.MessagesUnsupportedEffortNone;
+        if (eq(u8, effort, "minimal")) return error.MessagesUnsupportedEffortMinimal;
+    }
     const producer = try common.Producer.init(a, "messages", endpoint, in.model);
     var history: History = .{ .arena = a, .producer = producer };
     for (in.history) |row| try history.add(row, in.blobs);
@@ -117,7 +121,7 @@ pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
         .stream = true,
         .max_tokens = 16_384,
         .thinking = .{ .type = "adaptive" },
-        .output_config = .{ .effort = in.effort orelse "medium" },
+        .output_config = if (in.effort) |effort| .{ .effort = effort } else null,
         .tool_choice = .{ .type = "auto" },
         .tools = .{tool},
         .system = if (in.instructions.len == 0) null else .{system},
