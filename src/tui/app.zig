@@ -51,6 +51,8 @@ openers: Io.Group = .init,
 previews: Io.Group = .init,
 /// The /usage Stats tab being read.
 usage_load: Io.Group = .init,
+/// The /usage Agents tab being read.
+agents_load: Io.Group = .init,
 opening: u8 = 0, // protected by view.mutex, like the corresponding feedback
 pointer: ?input.Mouse = null,
 finished: std.atomic.Value(bool) = .init(false),
@@ -314,6 +316,7 @@ fn stop(s: *App) void {
     s.openers.cancel(s.io);
     s.previews.cancel(s.io);
     s.usage_load.cancel(s.io);
+    s.agents_load.cancel(s.io);
     if (s.worker) |*f| {
         s.engine.post(.cancel) catch unreachable; // coalesces even at capacity
         f.await(s.io);
@@ -536,7 +539,7 @@ fn submit(s: *App, raw: []const u8) !void {
         try help.body.replace(s.a, "/retry [on|off|status] · /clear · /skill NAME (Tab) · " ++ theme_usage ++ " · /help\n" ++
             "/rewind [ID] · /branch NAME [ID] · /context · /compact [FOCUS] · /segment · /image PATH\n" ++
             "/resume switch session: type to search · Enter resume · Space preview · Ctrl+R rename · Ctrl+A all projects · Esc clear/close · /rename [NAME]\n" ++
-            "/usage or /cost: Session and Stats (this machine) · ←/→ or Tab switch · ↑/↓ scroll · r all time/7d/30d · Esc close\n" ++
+            "/usage or /cost: Session, Agents (this session's workers) and Stats (this machine) · ←/→ or Tab switch · ↑/↓ scroll · r refresh Agents, all time/7d/30d in Stats · Esc close\n" ++
             "/rewind, /branch and /clear: " ++ m.feedback.workspace ++ "\n" ++
             "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
             "Advisor: /bg [ls|cancel ID|cancel all] · /pager bg-ID opens a background archive\n" ++
@@ -637,6 +640,7 @@ fn openSessions(s: *App) !void {
 /// cancels and joins the read before.
 fn openUsage(s: *App) !void {
     s.usage_load.cancel(s.io);
+    s.agents_load.cancel(s.io);
     {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
@@ -667,6 +671,32 @@ fn showUsage(s: *App, st: ?*Usage.Stats) void {
     const o = if (s.overlay) |*o| o else null;
     if (o != null and o.?.kind == .usage) return o.?.usage.?.loaded(st);
     if (st) |done| done.destroy();
+}
+
+/// The Agents tab, on opening it and on `r`: this session's agent ledger on
+/// one worker, as `hanu usage --agents` reads it. A read before is cancelled
+/// and joined; outside view.mutex, which the worker takes.
+fn readAgents(s: *App) void {
+    s.agents_load.cancel(s.io);
+    s.agents_load.concurrent(s.io, loadAgents, .{s}) catch s.showAgents(null);
+}
+
+fn loadAgents(s: *App) void {
+    const ag = Usage.Agents.load(s.a, s.io, s.engine.session.dir) catch |err| switch (err) {
+        error.Canceled => return,
+        else => null,
+    };
+    s.showAgents(ag);
+    s.wake();
+}
+
+/// Hand `ag` to the open /usage panel, which takes it; dropped when it closed.
+fn showAgents(s: *App, ag: ?*Usage.Agents) void {
+    s.view.mutex.lockUncancelable(s.io);
+    defer s.view.mutex.unlock(s.io);
+    const o = if (s.overlay) |*o| o else null;
+    if (o != null and o.?.kind == .usage) return o.?.usage.?.agentsLoaded(ag);
+    if (ag) |done| done.destroy();
 }
 
 /// The open /resume list; under view.mutex.
@@ -1155,7 +1185,7 @@ pub fn event(s: *App, e: input.Event) !void {
                     break :close .close;
                 };
                 switch (act) {
-                    .none => {},
+                    .none, .agents => {},
                     // The overlay owns the text; keep a copy past the lock.
                     .session => |asked| picked = try asked.copy(kept.allocator()),
                     .close, .rewind => s.closeOverlay(),
@@ -1165,8 +1195,12 @@ pub fn event(s: *App, e: input.Event) !void {
                 break :blk act;
             };
             if (modal) |action| {
-                // A closed /usage panel leaves no Stats read behind; joined outside the lock it takes.
-                if (action == .close) s.usage_load.cancel(s.io);
+                // A closed /usage panel leaves no read behind; joined outside the lock they take.
+                if (action == .close) {
+                    s.usage_load.cancel(s.io);
+                    s.agents_load.cancel(s.io);
+                }
+                if (action == .agents) s.readAgents();
                 if (action == .rewind) _ = try s.ctl(.{ .rewind = action.rewind });
                 if (picked) |act| try s.sessionAction(act);
                 return; // never forward modal keys (including Esc) to the editor/runtime
@@ -4384,10 +4418,11 @@ test "/cost opens /usage as a bottom panel; Stats reads every project's sessions
     try t.expect(!vx.state.alt_screen and !vx.state.mouse);
     const session = try Screen.text(a, vx.window());
     try t.expect(std.mem.find(u8, session, kit.glyph.edge ++ kit.glyph.edge) != null);
-    try t.expect(std.mem.find(u8, session, "  Session · Stats") != null);
+    try t.expect(std.mem.find(u8, session, "  Session · Agents · Stats") != null);
     // The meter's own numbers.
     try t.expect(std.mem.find(u8, session, "cost $0.42 · cache hit 74% · 1 request") != null);
-    try s.decoder.feed(&s, "\t");
+    try s.decoder.feed(&s, "\t\t");
+    try s.agents_load.await(t.io);
     try s.paint(a, &out.writer, 30, 120, null);
     const stats = try Screen.text(a, vx.window());
     try t.expect(std.mem.find(u8, stats, "sessions 3 · active days 1 · total $3.00*") != null);
@@ -4417,4 +4452,38 @@ test "closing /usage cancels and joins the Stats read" {
     try t.expect(s.overlay == null);
     // Joined: no read outlives the panel.
     try t.expect(s.usage_load.token.load(.acquire) == null);
+}
+
+test "/usage Agents reads this session's ledger on a worker; r reads again; closing cancels the read" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    const cur = try tmp.dir.createDirPathOpen(t.io, "sessions/alpha/cur", .{});
+    defer cur.close(t.io);
+    var opts = edit_opts;
+    opts.session_id = "cur";
+    var r = try rt.init(t.allocator, t.io, cur, &env, "/", opts, false, .{});
+    defer r.deinit();
+    // A worker this run started, as its ledger report records it.
+    try rt.ledger.write(t.io, r.ledger_path, .{ .schema = 1, .parent_run = &r.run_id, .child_run = "77c0a100000000000000000000000000", .session_id = "child", .launch_path = "/", .model = "gpt-6.2-sol", .effort = "high", .started_ms = 1, .updated_ms = 2, .state = .exited, .turns = 4, .input = 1, .cached = 0, .output = 1, .cost_microusd = 81_200, .estimated = false, .children_cost_microusd = 0 });
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    r.observer = s.observer();
+    try s.decoder.feed(&s, "/usage\r");
+    // The Session tab reads no ledger.
+    try t.expect(s.agents_load.token.load(.acquire) == null);
+    try s.decoder.feed(&s, "\t");
+    try s.agents_load.await(t.io);
+    const u = &s.overlay.?.usage.?;
+    try t.expect(u.tab == .agents and u.agents != null);
+    try t.expectEqual(1, u.agents.?.sum.entries.items.len);
+    try t.expectEqual(@as(?u64, 81_200), u.agents.?.sum.own);
+    try s.decoder.feed(&s, "r");
+    try t.expect(s.agents_load.token.load(.acquire) != null);
+    try s.decoder.feed(&s, "q");
+    try t.expect(s.overlay == null);
+    // Joined: no read outlives the panel.
+    try t.expect(s.agents_load.token.load(.acquire) == null);
 }
