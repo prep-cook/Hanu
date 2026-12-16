@@ -166,7 +166,7 @@ fn usage(value: Value) !common.Usage {
         .input_tokens = input,
         .output_tokens = output,
         .total_tokens = try count(obj, "total_tokens"),
-        .input_tokens_details = if (cached) |n| .{ .cached_tokens = n } else null,
+        .reads = cached,
     };
 }
 

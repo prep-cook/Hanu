@@ -669,8 +669,8 @@ fn attemptUsage(result: anyerror!tr.Outcome, sent: bool, price: ?m.Price) ?m.Met
             return .{};
         },
     } else |_| return if (sent) .{} else null;
-    var u: m.MeterSnapshot = .{ .input = usage.input_tokens, .cached = usage.cachedTokens() orelse 0, .output = usage.output_tokens, .context = usage.input_tokens };
-    if (price) |p| p.charge(&u, usage.cachedTokens() != null);
+    var u = usage.snapshot();
+    if (price) |p| p.charge(&u, usage.reads != null, usage.writes);
     return u;
 }
 
@@ -1913,9 +1913,23 @@ test "a Zig error after send without an Outcome costs unknown" {
     try std.testing.expect(attemptUsage(error.MissingTerminal, true, null).?.cost_microusd == null);
 }
 
+test "write pricing on success and drop distinguishes a missing write count from zero" {
+    const price: m.Price = .{ .input = 4 * m.Price.scale, .cached_input = m.Price.scale, .cache_write = 5 * m.Price.scale, .output = 8 * m.Price.scale };
+    for ([_]?u64{ 2, 0, null }, [_]?u64{ 89, 87, null }) |writes, cost| {
+        const usage: provider.Usage = .{ .input_tokens = 10, .reads = 3, .writes = writes, .output_tokens = 7 };
+        for ([_]tr.Outcome{
+            .{ .complete = .{ .model = .{}, .blobs = &.{}, .usage = usage } },
+            .{ .failed = .{ .why = .{ .kind = .drop }, .partial = .{}, .usage = usage } },
+        }) |out| {
+            const u = attemptUsage(out, true, price).?;
+            try std.testing.expectEqualDeep(m.MeterSnapshot{ .input = 10, .context = 10, .cached = 3, .output = 7, .cost_microusd = cost }, u);
+        }
+    }
+}
+
 test "reported usage on failed and incomplete attempts overrides status and charges cached tokens" {
     for ([_]provider.segment.Failure{ .{ .kind = .remote, .status = 500 }, .{ .kind = .incomplete } }) |why| {
-        const usage = attemptUsage(.{ .failed = .{ .why = why, .partial = .{}, .usage = .{ .input_tokens = 5, .input_tokens_details = .{ .cached_tokens = 4 }, .output_tokens = 2 } } }, true, .{ .input = 2 * m.Price.scale, .cached_input = m.Price.scale, .output = 3 * m.Price.scale }).?;
+        const usage = attemptUsage(.{ .failed = .{ .why = why, .partial = .{}, .usage = .{ .input_tokens = 5, .reads = 4, .output_tokens = 2 } } }, true, .{ .input = 2 * m.Price.scale, .cached_input = m.Price.scale, .output = 3 * m.Price.scale }).?;
         try std.testing.expectEqual(12, usage.cost_microusd.?);
         try std.testing.expect(!usage.cost_estimated);
     }

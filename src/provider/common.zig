@@ -9,20 +9,21 @@ pub const Usage = struct {
     input_tokens: u64,
     output_tokens: u64,
     total_tokens: ?u64 = null,
-    input_tokens_details: ?struct { cached_tokens: ?u64 = null } = null,
-    output_tokens_details: ?struct { reasoning_tokens: u64 = 0 } = null,
+    reads: ?u64 = null,
+    /// Included in input. Null means a billed count was not reported.
+    writes: ?u64 = 0,
+    reasoning_tokens: u64 = 0,
 
     pub fn validate(u: Usage) !void {
         const total = try std.math.add(u64, u.input_tokens, u.output_tokens);
-        if ((u.cachedTokens() orelse 0) > u.input_tokens or (u.output_tokens_details != null and u.output_tokens_details.?.reasoning_tokens > u.output_tokens) or (u.total_tokens != null and u.total_tokens.? != total)) return error.InvalidUsage;
+        const reads = u.reads orelse 0;
+        if (reads > u.input_tokens or (u.writes orelse 0) > u.input_tokens - reads) return error.InvalidUsage;
+        if (u.reasoning_tokens > u.output_tokens) return error.InvalidUsage;
+        if (u.total_tokens) |n| if (n != total) return error.InvalidUsage;
     }
 
     pub fn snapshot(u: Usage) m.MeterSnapshot {
-        return .{ .input = u.input_tokens, .cached = u.cachedTokens() orelse 0, .output = u.output_tokens, .context = u.input_tokens };
-    }
-
-    pub fn cachedTokens(u: Usage) ?u64 {
-        return if (u.input_tokens_details) |d| d.cached_tokens else null;
+        return .{ .input = u.input_tokens, .cached = u.reads orelse 0, .output = u.output_tokens, .context = u.input_tokens };
     }
 };
 

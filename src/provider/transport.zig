@@ -136,7 +136,7 @@ const Exchange = struct {
 
 test "drop and cancellation retain only the latest valid stream usage" {
     const t = std.testing;
-    const latest: codec.Usage = .{ .input_tokens = 5, .output_tokens = 2, .input_tokens_details = .{ .cached_tokens = 3 } };
+    const latest: codec.Usage = .{ .input_tokens = 5, .output_tokens = 2, .reads = 3 };
     for ([_]seg.Failure{ .{ .kind = .drop }, .{ .kind = .canceled } }) |why| {
         var x: Exchange = .{ .stream = .{ .responses = .{ .arena = t.allocator } }, .obs = .{}, .idle_timeout_ms = 1000 };
         x.stream.responses.recordUsage(.{ .input_tokens = 5, .output_tokens = 0 });

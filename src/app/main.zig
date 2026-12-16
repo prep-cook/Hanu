@@ -454,7 +454,7 @@ fn probe(init: std.process.Init, flags: []const []const u8, out: *std.Io.Writer)
                 try out.print("{t} FAIL: api={s}; HTTP {d}\n", .{ wire, @tagName(cfg.api), @backingInt(s) });
                 failed = true;
             },
-            .completed => |u| try out.print("{t} PASS: api={s}; input={d} cached={?d} output={d}\n", .{ wire, @tagName(cfg.api), u.input_tokens, u.cachedTokens(), u.output_tokens }),
+            .completed => |u| try out.print("{t} PASS: api={s}; input={d} cached={?d} output={d}\n", .{ wire, @tagName(cfg.api), u.input_tokens, u.reads, u.output_tokens }),
         }
     }
     try out.flush();

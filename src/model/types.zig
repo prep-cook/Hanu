@@ -146,20 +146,28 @@ pub const Price = struct {
 
     input: u64,
     cached_input: ?u64 = null,
+    cache_write: ?u64 = null,
     output: u64,
 
-    pub fn charge(p: Price, usage: *MeterSnapshot, cached_reported: bool) void {
-        // The provider validates cached <= input and input + output <= maxInt(u64).
-        const total = @as(u128, usage.input - usage.cached) * p.input +
+    pub fn charge(p: Price, usage: *MeterSnapshot, cached_reported: bool, writes: ?u64) void {
+        usage.cost_microusd = null;
+        usage.cost_estimated = false;
+        const w = writes orelse return;
+        if (usage.cached > usage.input or w > usage.input - usage.cached) return;
+        if (usage.output > std.math.maxInt(u64) - usage.input) return;
+
+        // At most maxInt(u64) tokens at maxInt(u64) each leaves room for the half unit.
+        const total = @as(u128, usage.input - usage.cached - w) * p.input +
             @as(u128, usage.cached) * (p.cached_input orelse p.input) +
+            (if (w == 0) 0 else @as(u128, w) * (p.cache_write orelse return)) +
             @as(u128, usage.output) * p.output;
-        usage.cost_microusd = std.math.cast(u64, (total + scale / 2) / scale);
+        usage.cost_microusd = std.math.cast(u64, (total + scale / 2) / scale) orelse return;
         usage.cost_estimated = !cached_reported;
     }
 
     pub fn jsonStringify(p: Price, j: *std.json.Stringify) !void {
         try j.beginObject();
-        inline for (.{ "input", "cached_input", "output" }) |field| {
+        inline for (.{ "input", "cached_input", "cache_write", "output" }) |field| {
             const optional: ?u64 = @field(p, field);
             if (optional) |n| {
                 try j.objectField(field);
@@ -207,10 +215,10 @@ test "response charges round half up once before accumulation" {
     const price: Price = .{ .input = 150_000_000, .output = 50_000_000 };
     var usage: MeterSnapshot = .{ .input = 3, .output = 1 };
     var below = usage;
-    (Price{ .input = price.input, .output = price.output - 1 }).charge(&below, true);
+    (Price{ .input = price.input, .output = price.output - 1 }).charge(&below, true, 0);
     try std.testing.expectEqual(@as(?u64, 0), below.cost_microusd);
 
-    price.charge(&usage, true);
+    price.charge(&usage, true, 0);
     try std.testing.expectEqual(@as(?u64, 1), usage.cost_microusd);
     var total: MeterSnapshot = .{};
     total.include(usage);
@@ -223,16 +231,72 @@ test "cached tokens use the cache rate or fall back to the input rate" {
     const price: Price = .{ .input = 2 * Price.scale, .output = 3 * Price.scale };
     var discounted = price;
     discounted.cached_input = Price.scale;
-    discounted.charge(&usage, true);
+    discounted.charge(&usage, true, 0);
     try std.testing.expectEqual(@as(?u64, 20), usage.cost_microusd);
 
-    price.charge(&usage, true);
+    price.charge(&usage, true, 0);
     try std.testing.expectEqual(@as(?u64, 22), usage.cost_microusd);
+}
+
+test "write pricing partitions input and skips the write rate only at zero" {
+    const t = std.testing;
+    var p: Price = .{ .input = 4 * Price.scale, .cached_input = Price.scale, .output = 8 * Price.scale };
+    var u: MeterSnapshot = .{ .input = 10, .cached = 3, .output = 7 };
+    p.charge(&u, true, 0);
+    try t.expectEqual(@as(?u64, 87), u.cost_microusd);
+    p.charge(&u, true, 2);
+    try t.expectEqual(@as(?u64, null), u.cost_microusd);
+    p.cache_write = 5 * Price.scale;
+    p.charge(&u, true, 2);
+    try t.expectEqual(@as(?u64, 89), u.cost_microusd);
+    p.charge(&u, true, null);
+    try t.expectEqual(@as(?u64, null), u.cost_microusd);
+    p.cached_input = null;
+    p.charge(&u, true, 2);
+    try t.expectEqual(@as(?u64, 98), u.cost_microusd);
+    p.cache_write = 0;
+    u.cached = 0;
+    p.charge(&u, false, 2);
+    try t.expectEqual(@as(?u64, 88), u.cost_microusd);
+    try t.expect(u.cost_estimated);
+}
+
+test "write pricing rounds all four terms together half up" {
+    var p: Price = .{ .input = 100_000_000, .cached_input = 100_000_000, .cache_write = 200_000_000, .output = 100_000_000 };
+    var u: MeterSnapshot = .{ .input = 3, .cached = 1, .output = 1 };
+    p.charge(&u, true, 1);
+    try std.testing.expectEqual(@as(?u64, 1), u.cost_microusd);
+    p.cache_write = 199_999_999;
+    p.charge(&u, true, 1);
+    try std.testing.expectEqual(@as(?u64, 0), u.cost_microusd);
+}
+
+test "write pricing rejects overflow rather than wrapping at u64 limits" {
+    const max = std.math.maxInt(u64);
+    var p: Price = .{ .input = max, .cache_write = Price.scale, .output = max };
+    var u: MeterSnapshot = .{ .input = max };
+    p.charge(&u, true, max);
+    try std.testing.expectEqual(@as(?u64, max), u.cost_microusd);
+    p.cache_write = max;
+    p.charge(&u, true, max);
+    try std.testing.expectEqual(@as(?u64, null), u.cost_microusd);
+    u.input = Price.scale;
+    p.charge(&u, true, Price.scale);
+    try std.testing.expectEqual(@as(?u64, max), u.cost_microusd);
+    u.cached = 1;
+    p.charge(&u, true, max);
+    try std.testing.expectEqual(@as(?u64, null), u.cost_microusd);
+}
+
+test "write pricing rejects overflowing token totals even at zero rates" {
+    var u: MeterSnapshot = .{ .input = std.math.maxInt(u64), .output = 1 };
+    (Price{ .input = 0, .output = 0 }).charge(&u, true, 0);
+    try std.testing.expectEqual(@as(?u64, null), u.cost_microusd);
 }
 
 test "an explicit zero price is known and displays as $0" {
     var usage: MeterSnapshot = .{ .input = 5, .cached = 2, .output = 4 };
-    (Price{ .input = 0, .output = 0 }).charge(&usage, true);
+    (Price{ .input = 0, .output = 0 }).charge(&usage, true, 0);
     var total: MeterSnapshot = .{};
     total.include(usage);
     try std.testing.expectEqual(@as(?u64, 0), total.cost_microusd);
@@ -244,8 +308,8 @@ test "missing cache reporting marks the charge and later totals as estimates" {
     const price: Price = .{ .input = 2 * Price.scale, .cached_input = Price.scale, .output = 0 };
     var exact: MeterSnapshot = .{ .input = 3 };
     var estimated = exact;
-    price.charge(&exact, true);
-    price.charge(&estimated, false);
+    price.charge(&exact, true, 0);
+    price.charge(&estimated, false, 0);
     try std.testing.expect(!exact.cost_estimated);
     try std.testing.expect(estimated.cost_estimated);
     try std.testing.expectEqual(@as(?u64, 6), estimated.cost_microusd);

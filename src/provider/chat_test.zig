@@ -70,7 +70,7 @@ test "Chat replays interleaved calls as one assistant, then exact receipts and s
     try t.expect(s.nextReady() == null);
     try t.expectEqualStrings("pwd", previews[0].args.command);
     try t.expectEqualStrings("echo ☕", previews[1].args.command);
-    try t.expectEqual(3, (try s.latest_usage).?.cachedTokens().?);
+    try t.expectEqual(3, (try s.latest_usage).?.reads.?);
     const done = (try s.feed(try frames.next(t.allocator, &r))).completed;
     try t.expectEqualDeep(previews, done.model.tool_calls);
     try t.expectEqualStrings("", done.model.reasoning_summary);
@@ -354,7 +354,7 @@ test "Chat prefers root usage, falls back to choice zero and tracks absent cache
         const u = (try feed(&s, "[DONE]")).completed.usage.?;
         try t.expectEqual(10, u.input_tokens);
         try t.expectEqual(7, u.output_tokens);
-        try t.expectEqual(@as(?u64, if (i == 2) null else 3), u.cachedTokens());
+        try t.expectEqual(@as(?u64, if (i == 2) null else 3), u.reads);
     }
 }
 
@@ -487,7 +487,7 @@ test "Chat late refusal retracts sealed previews before DONE" {
     );
     try t.expectEqual(0, s.partial().tool_calls.len);
     try t.expect((try feed(&s, "[DONE]")).failed.incomplete);
-    try t.expectEqual(3, (try s.latest_usage).?.cachedTokens().?);
+    try t.expectEqual(3, (try s.latest_usage).?.reads.?);
 }
 
 test "Chat refuses byte arrays as argument strings and preserves the error over a malformed choice" {
