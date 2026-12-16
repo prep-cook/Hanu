@@ -376,9 +376,11 @@ const Lines = struct {
     }
 };
 
-/// `$0.42`, `~$0.42` when the provider omitted cache usage.
+/// Exact dollars as the limits print them (`$0.42`, `$0.0481`), with `~`
+/// when the provider omitted cache usage.
 fn dollars(a: A, micro: u64, estimated: bool) ![]const u8 {
-    return a.print("{s}${d}.{d:0>2}", .{ if (estimated) "~" else "", micro / 1_000_000, micro % 1_000_000 / 10_000 });
+    var buf: [24]u8 = undefined;
+    return a.print("{s}{s}", .{ if (estimated) "~" else "", m.feedback.dollars(&buf, micro) });
 }
 
 /// `812`, `41.2k`, `12.3M`.
@@ -545,7 +547,10 @@ fn statsLines(a: A, width: u16, u: *const Usage) ![]const Line {
     try l.put(try a.print("active days {d}", .{t.days.count()}), .text);
     try l.sep();
     try l.put("total ", .text);
-    try l.put(try a.print("{s}{s}", .{ try dollars(a, t.cost, t.estimated), if (t.unpriced) "*" else "" }), .text);
+    var priced = false;
+    for (t.rows.items) |r| priced = priced or r.priced != 0;
+    // No price at all: nothing to add up.
+    try l.put(if (!priced) "—" else try a.print("{s}{s}", .{ try dollars(a, t.cost, t.estimated), if (t.unpriced) "*" else "" }), .text);
     try l.end();
     try l.blank();
     if (t.rows.items.len == 0) {
@@ -835,7 +840,7 @@ test "Stats: the heatmap, the totals, a share per model; r cycles the range" {
     try testing.expect(has(text, "r all time · 7d · 30d"));
     try testing.expect(has(text, "Mon "));
     try testing.expect(has(text, "█"));
-    try testing.expect(has(text, "sessions 2 · active days 3 · total $20.40*"));
+    try testing.expect(has(text, "sessions 2 · active days 3 · total $20.4001*"));
     try testing.expect(has(text, "12.3M"));
     try testing.expect(has(text, "100%"));
     try testing.expect(has(text, "* no price for other; set it in the model catalog"));
@@ -975,4 +980,27 @@ test "Stats skips a final line a live Hanu is still writing; the session stays r
     defer st.destroy();
     try testing.expectEqual(0, st.unreadable);
     try testing.expectEqual(3, st.ranges.get(.all).rows.items[0].requests);
+}
+
+test "money prints as the limits do, exact; an all-unpriced total is —" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const st = try Stats.create(testing.allocator, now);
+    try st.add(&try salvage(a, "free", &.{response(now - 1000, 1_000, 0, 10, null)}));
+    st.finish();
+    var u: Usage = .{ .gpa = testing.allocator };
+    defer u.deinit();
+    u.loaded(st);
+    u.tab = .stats;
+    const w = try testWindow(a, 100, 24);
+    try u.render(a, w, theme.palette(.main), .{}, "m");
+    const text = try screenText(a, w);
+    try testing.expect(has(text, "total —"));
+    try testing.expect(!has(text, "$0.00"));
+    var b: m.Budget = .{};
+    b = b.measured(.{ .input = 100, .output = 10, .cost_microusd = 425_000 });
+    u.tab = .session;
+    try u.render(a, w, theme.palette(.main), b.usage, "m");
+    try testing.expect(has(try screenText(a, w), "cost $0.425 "));
 }
