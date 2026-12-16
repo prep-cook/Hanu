@@ -732,7 +732,7 @@ esac
     tick = b'\x1b[?2026l'
     (project / '.git').mkdir()
     try:
-        with Lab('diff', reply):
+        with Lab('diff', reply, retry={'retry_on_midstream_drop': False}):
             with Terminal('diff') as term:
                 at = term.submit('edit', timeout=30)
                 # The end scan is running: the summary is already on screen, its files are not.
