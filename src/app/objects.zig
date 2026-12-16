@@ -206,6 +206,40 @@ fn usage(cx: Context, args: cli.Args, sum: runtime.ledger.Summary) !u8 {
     return 0;
 }
 
+test "session list -c git_branch prints only the saved Git branch" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("XDG_DATA_HOME", cwd);
+    try env.put("PATH", t.environ.getPosix("PATH") orelse return error.NoPath);
+    const init = try std.process.run(a, t.io, .{
+        .argv = &.{ "git", "init", "-q", "-b", "topic/one", cwd },
+        .environ_map = &env,
+    });
+    try t.expect(init.term.success());
+    const root = (try config.sessionRoot(a, t.io, .cwd(), &env)).?;
+    const dir = try Io.Dir.cwd().createDirPathOpen(t.io, try Io.Dir.path.join(a, &.{ root, "saved" }), .{});
+    defer dir.close(t.io);
+    var session_run = try runtime.init(t.allocator, t.io, dir, &env, cwd, .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .model = "offline",
+        .session_id = "saved",
+    }, false, .{});
+    session_run.deinit();
+
+    var out: Writer.Allocating = .init(a);
+    var err: Writer.Allocating = .init(a);
+    const parsed = try cli.start(a, &.{ "hanu", "session", "list", "-c", "git_branch" }, false, &out.writer, &err.writer);
+    try t.expect(parsed == .run);
+    try t.expectEqual(0, try run(.{ .arena = a, .gpa = t.allocator, .env = &env, .out = &out.writer, .err = &err.writer, .io = t.io, .width = null }, parsed.run));
+    try t.expectEqualStrings("GIT BRANCH\ntopic/one\n", out.written());
+}
+
 test "usage --agents reads the Bash ledger and ends table and JSON with totals" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
