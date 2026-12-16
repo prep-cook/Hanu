@@ -220,12 +220,16 @@ def private_history():
             sd = locate(rows[0]['start']['session_id'])
             blob, = (sd / 'blobs').iterdir()
             assert secret.encode() in blob.read_bytes() and hashlib.sha256(blob.read_bytes()).hexdigest() == blob.name
-            meta, ctx, hist = lab.snapshot(sd, 'seed')
-            assert events(hist, 'model_turn')[0]['reasoning_summary'] == 'public' and blob.name in ctx
+            meta = json.loads((sd / 'meta.json').read_text())
+            ctx = (sd / 'working/context.jsonl').read_text()
+            assert blob.name in ctx
             journal = sd / 'session.jsonl'
-            reports = [str(rows), ctx, journal.read_text(), str(hist)]
-            for args in [('show', sd.name), ('show', sd.name, '-f', 'json'), ('export', sd.name), ('export', sd.name, '-f', 'md')]:
+            reports = [str(rows), ctx, journal.read_text()]
+            for args in [('log', sd.name), ('show', sd.name), ('show', sd.name, '-f', 'json'), ('export', sd.name), ('export', sd.name, '-f', 'md')]:
                 proc = subprocess.run([exe, 'session', *args], cwd=project, capture_output=True, text=True, timeout=5, check=True)
+                if args[0] == 'log':
+                    hist = [json.loads(line) for line in proc.stdout.splitlines()]
+                    assert events(hist, 'model_turn')[0]['reasoning_summary'] == 'public'
                 reports.extend([proc.stdout, proc.stderr])
             for ext in ('json', 'md'):
                 reports.append(P(rows[-1]['result']['handoff'][ext]).read_text())
