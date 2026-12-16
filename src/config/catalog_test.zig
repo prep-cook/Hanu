@@ -222,6 +222,14 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "broken" });
     const repaired = try collect(a, in, &g, &aa, 1, .ok, 4, .ok);
     try t.expect(repaired.warnings[0] == .cache_invalid and repaired.aa.pages == 4);
+    // A route failure in the gateway slot invalidates even a fresh list, but not AA.
+    var obsolete = repaired.gateway;
+    obsolete.reason = .detail_unavailable;
+    obsolete.retry_at = repaired.now + 300;
+    try seed(tmp.dir, a, cache.Disk{ .gateway = obsolete, .aa = repaired.aa });
+    const refetched = try collect(a, in, &g, &aa, 1, .ok, 0, .ok);
+    try t.expectEqualSlices(cache.Warning, &.{.cache_invalid}, refetched.warnings);
+    try t.expect(refetched.gateway_status.state == .fresh and refetched.gateway.reason == null);
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", home);
     try env.put("HANU_MODEL", "never-filter-by-this");

@@ -96,8 +96,8 @@ fn validModel(row: catalog.Model) bool {
 }
 
 fn parseGateway(a: A, v: std.json.Value) !Gateway {
-    var g = try std.json.parseFromValueLeaky(Gateway, a, v, .{});
-    if (g.base_key.len != 64 or g.details.len > 256) return error.InvalidCache;
+    const g = try std.json.parseFromValueLeaky(Gateway, a, v, .{});
+    if (g.base_key.len != 64 or g.details.len > 256 or g.reason == .detail_unavailable) return error.InvalidCache;
     for (g.base_key) |c| if (!std.ascii.isHex(c)) return error.InvalidCache;
     var ids: std.StringHashMapUnmanaged(void) = .empty;
     if (g.list) |l| {
@@ -106,11 +106,6 @@ fn parseGateway(a: A, v: std.json.Value) !Gateway {
     }
     ids.clearRetainingCapacity();
     for (g.details) |d| if (d.fetched_at < 0 or !eq(u8, d.row.id, d.id) or !validModel(d.row) or (try ids.getOrPut(a, d.id)).found_existing) return error.InvalidCache;
-    // Older caches stored one route failure as a source-wide cooldown.
-    if (g.reason == .detail_unavailable) {
-        g.retry_at = 0;
-        g.reason = null;
-    }
     return g;
 }
 
