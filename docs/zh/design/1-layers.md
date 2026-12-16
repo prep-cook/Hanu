@@ -1,0 +1,60 @@
+<a id="1-layers-and-forbidden-imports"></a>
+# 1. 分层与禁止导入
+
+`build.zig` 在编译期约束模块导入，但无法检查调用方读取哪些字段。箭头指向依赖。
+
+```mermaid
+graph TB
+    subgraph L3["L3 · 应用与前端"]
+        MAIN[hanu_app] --> CFG[config]
+        MAIN --> TUI[tui]
+        MAIN --> HEAD[headless]
+        TUI --> TP[term_proto]
+        HEAD --> TP
+    end
+    subgraph L2["L2 · 控制"]
+        ENG[hanu_runtime]
+    end
+    subgraph L1["L1 · 数据面"]
+        STR[hanu_store]
+        PROV[hanu_provider]
+        EXEC[hanu_exec]
+        MCP[hanu_mcp]
+    end
+    subgraph L0["L0 · 模型"]
+        MOD[hanu_model]
+    end
+    MAIN --> ENG
+    MAIN --> PROV
+    MAIN --> MCP
+    CFG --> PROV
+    CFG --> MOD
+    TUI --> ENG
+    TUI --> MOD
+    HEAD --> ENG
+    HEAD --> MOD
+    TP --> MOD
+    ENG --> STR
+    ENG --> PROV
+    ENG --> EXEC
+    ENG --> MOD
+    STR --> MOD
+    PROV --> MOD
+    EXEC --> MOD
+```
+
+| 层 | 职责 | 边界 |
+|---|---|---|
+| L0 | 封闭类型、强类型 ID、`EventTree`、纯投影与校验、shell 与计量快照、提示 | 仅 `std`。无外部 I/O 或 `std.Io` 句柄。`std.Io.Writer.fixed` 在内存中格式化字节。 |
+| L1 | 使用窄 `Opts` 值的独立 I/O 模块 | 不导入同级模块或 `config`。只有 `store` 管理持久化事件树。`hanu_mcp` 仅使用 `std`。 |
+| L2 | 单一有界邮箱（`Mail`）、Epoch Fencing、内联 `reconcileTo()`、Steering 与后台任务 | 只有运行时派生 `ProgramStatus`，并同步通知观察者。 |
+| L3 | 配置、目录与 Skills 查询、装配、终端协议和两个前端 | 不直接发网络请求、启动工具或改写 `EventTree`。只有 `tui` 导入 `libvaxis`。 |
+
+将 API 字段（`response_id`、`segment_id`、`previous_response_id`、`prompt_cache_key`、`encrypted_content`、`reasoning_content`）、HTTP/WS 细节、`libvaxis` 类型和终端转义符排除在 L0 和 L2 之外。`tui` 与 `headless` 共享运行时和 `term_proto`。核心没有 `if (is_tui)` 分支。
+
+<a id="performance-exception"></a>
+## 性能例外
+
+`L1 exec/sink.zig` 是唯一获批的例外（`KEEP(perf-exemption)`）。两条管道直接读入预览环。流式预览和被截断的模型输出共用同一个采集器。[§6.1](6-invariants.md#61-resource-limits) 只限制其 payload，不限制每次调用的全部内存。
+
+`L3 tui` 使用 `frame.reset(.retain_capacity)` 或按宽度缓存折行时不需要例外。
