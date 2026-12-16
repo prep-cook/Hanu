@@ -332,11 +332,11 @@ fn stalledExchange(wire: c.Wire, stall: Stall) !void {
     try t.expect(!failure.why.handshake);
     if (stall == .partial or stall == .partial_done) {
         if (stall == .partial) try t.expect(elapsed >= 580);
-        try t.expect(decision == .incomplete);
+        try t.expect(decision == .retry);
         try t.expectEqualStrings("draft", failure.partial.assistant_text);
         try t.expect(failure.partial.status == .incomplete);
-        try t.expect(budget.failed(.{ .retry_on_midstream_drop = true }, failure.why, false, 0) == .retry);
-        try t.expect(budget.failed(.{ .retry_on_midstream_drop = true }, failure.why, true, 0) == .incomplete);
+        try t.expect(budget.failed(.{ .retry_on_midstream_drop = false }, failure.why, false, 0) == .incomplete);
+        try t.expect(budget.failed(.{}, failure.why, true, 0) == .incomplete);
     } else {
         if (stall != .done) try t.expect(elapsed >= 350);
         try t.expect(decision == .retry);

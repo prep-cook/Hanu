@@ -154,6 +154,26 @@ def diagnosis_survives_commit():
 
 
 def no_effect_replay():
+    for mode in ['ws', 'sse']:
+        mark = project / f'ran-{mode}'
+        def interrupt(b, i, c):
+            if i == 1: return one('first', tool('once', f'printf x >> {mark}'))
+            if i == 2: return [{'type': 'response.output_text.delta', 'delta': 'cut short'}], True
+            return one('unexpected', answer('retried'))
+        with Lab(f'after-tool-{mode}', interrupt, mode=mode) as lab:
+            rows = lab.cli('-p', 'run', '--json-events', code=1)
+            assert len(lab.wires) == 2 and mark.read_text() == 'x'
+            assert not any('retrying' in row for row in rows)
+            result = rows[-1]['result']
+            assert result['status'] == 'error' and not result['effects_unknown']
+            assert result['stop_reason'] == 'stream_dropped_after_tool', result
+            _, ctx, hist = lab.snapshot(locate(result['session_id']), 'end')
+            assert events(hist, 'model_turn')[-1]['status'] == 'incomplete' and 'cut short' not in ctx
+            paths = result['handoff']
+            assert json.loads(P(paths['json']).read_text())['stop_reason'] == result['stop_reason']
+            assert 'Stop reason: stream_dropped_after_tool' in P(paths['md']).read_text()
+            fact(f'{mode}: stream cut off after one execution, no retry, result and handoffs agree')
+
     mark = project/'starts'
     def reply(b,i,c):
         if i==1: return one('first',tool('once','printf x >> starts'))
@@ -320,13 +340,32 @@ def hard():
 
 def drops():
     for mode in ['ws','sse']:
+        def text(b, i, c):
+            if i == 1: return [{'type': 'response.output_text.delta', 'delta': 'draft'}], True
+            return one('end', answer('full answer'))
+        with Lab(f'answer-{mode}', text, mode=mode) as lab:
+            rows = lab.cli('-p', 'answer', '--json-events')
+            assert len(lab.wires) == 2 and users(lab.wires[1][1]) == ['answer']
+            assert [r['retrying']['attempt'] for r in rows if 'retrying' in r] == [2]
+            assert [r['answer'] for r in rows if 'answer' in r] == ['full answer']
+            assert rows[-1]['result']['status'] == rows[-1]['result']['stop_reason'] == 'done'
+            _, ctx, hist = lab.snapshot(locate(rows[0]['start']['session_id']), 'end')
+            assert 'draft' not in ctx and 'full answer' in ctx
+            assert [t['status'] for t in events(hist, 'model_turn')] == ['completed']
+            fact(f'{mode}: retried partial answer once, only full answer committed')
+
+        with Lab(f'answer-off-{mode}', text, mode=mode, retry={'retry_on_midstream_drop': False}) as lab:
+            rows = lab.cli('-p', 'answer', '--json-events', code=1)
+            assert len(lab.wires) == 1 and rows[-1]['result']['stop_reason'] == 'error'
+            assert [r['turn_incomplete']['text'] for r in rows if 'turn_incomplete' in r] == ['draft']
+
         for opt in [False,True]:
             name=f'drop-{mode}-{opt}';mark=project/name;call=tool('maybe','printf x >> '+str(mark));before=[]
             def reply(b,i,c):
                 if i==1:return [{'type':'response.output_item.done','output_index':0,'item':call}],True
                 if i==2:before.append(mark.exists());return one('r2',call)
                 return one('ok',answer('complete'))
-            with Lab(name,reply,mode=mode,retry=({'retry_on_midstream_drop':True} if opt else {})) as lab:
+            with Lab(name,reply,mode=mode,retry=({} if opt else {'retry_on_midstream_drop':False})) as lab:
                 log=lab.cli('-p','run','--json-events',code=int(not opt));m,ctx,h=lab.snapshot(locate(log[0]['start']['session_id']),'end');turns=events(h,'model_turn');ts=events(h,'tool_exec');assert any('tool_ready' in x for x in log)
                 assert all(x['model'] == 'fixture' for x in turns), turns
                 if opt: assert before==[False] and mark.read_text()=='x' and len(ts)==1 and len(lab.wires)==3 and all(x['status']=='completed' for x in turns)
