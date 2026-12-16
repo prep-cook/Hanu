@@ -59,6 +59,9 @@ graphics: ?*media.Graphics = null,
 role: m.Role = .agent,
 version: []const u8 = "",
 model: []const u8,
+/// The model the session started with, as its root records: /usage credits
+/// the session's usage to it until responses record their own model.
+start_model: Bytes = .empty,
 effort: []const u8,
 branch: Bytes = .empty,
 mutex: Io.Mutex = .init,
@@ -250,7 +253,7 @@ pub fn deinit(s: *View) void {
     s.todo.deinit(s.a);
     s.titles.deinit(s.a);
     s.followed.raw.deinit(s.a);
-    inline for (.{ "state_record", "branch", "cwd", "pending", "hint", "problem", "done_msg", "retry_reason" }) |f| @field(s, f).deinit(s.a);
+    inline for (.{ "state_record", "start_model", "branch", "cwd", "pending", "hint", "problem", "done_msg", "retry_reason" }) |f| @field(s, f).deinit(s.a);
 }
 
 pub fn clearHistory(s: *View) void {
@@ -980,7 +983,7 @@ pub fn replay(s: *View, nodes: []const *const m.EventNode) !void {
 
 fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
     switch (kind) {
-        .session_init => {},
+        .session_init => |init| try put(s.a, &s.start_model, init.model),
         .background_result => |result| try s.update(.{ .background_result = result }),
         .user_message => |u| try s.update(.{ .user = u.text }),
         .context_edit => unreachable,
@@ -3436,4 +3439,13 @@ test "inline: nothing commits before its batch is published, a same-head reconci
     const partial = try committedText(a, &ui);
     try t.expectEqual(1, mem.count(u8, partial, "◆ part"));
     try t.expectEqual(1, mem.count(u8, partial, "Thought"));
+}
+
+test "the session's recorded start model is kept for /usage" {
+    const t = std.testing;
+    var s: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "now", .effort = "low" };
+    defer s.deinit();
+    const root: m.EventNode = .{ .id = .root, .parent_id = null, .kind = .{ .session_init = .{ .initial_shell = .{ .cwd = "/" }, .base_env_hash = m.BlobHash.of(""), .model = "start", .prompt_hash = m.BlobHash.of("") } } };
+    try s.replay(&.{&root});
+    try t.expectEqualStrings("start", s.start_model.items);
 }

@@ -15,6 +15,7 @@ const Region = @import("region.zig");
 const slash = @import("slash.zig");
 const Todo = @import("todo.zig");
 const Sessions = @import("sessions.zig");
+const Usage = @import("usage.zig");
 const kit = @import("ui.zig");
 const cells = @import("cells.zig");
 /// The command line /resume continues with; src/app/cli.zig tests it against the parser.
@@ -42,6 +43,8 @@ worker: ?Io.Future(void) = null,
 openers: Io.Group = .init,
 /// /resume previews being read and laid out.
 previews: Io.Group = .init,
+/// The /usage Stats tab being read.
+usage_load: Io.Group = .init,
 opening: u8 = 0, // protected by view.mutex, like the corresponding feedback
 pointer: ?input.Mouse = null,
 finished: std.atomic.Value(bool) = .init(false),
@@ -295,6 +298,7 @@ fn shutdown(s: *App) void {
 fn stop(s: *App) void {
     s.openers.cancel(s.io);
     s.previews.cancel(s.io);
+    s.usage_load.cancel(s.io);
     if (s.worker) |*f| {
         s.engine.post(.cancel) catch unreachable; // coalesces even at capacity
         f.await(s.io);
@@ -505,6 +509,8 @@ fn submit(s: *App, raw: []const u8) !void {
         s.quitting = true; // as a second Ctrl+C on an empty draft
     } else if (std.mem.eql(u8, line, "/resume")) {
         try s.openSessions();
+    } else if (std.mem.eql(u8, line, "/usage") or std.mem.eql(u8, line, "/cost")) {
+        try s.openUsage();
     } else if (localArg(line, "/rename")) |arg| {
         try s.rename(arg);
     } else if (std.mem.eql(u8, line, "/help")) {
@@ -515,6 +521,7 @@ fn submit(s: *App, raw: []const u8) !void {
         try help.body.replace(s.a, "/retry [on|off|status] · /clear · /skill NAME (Tab) · " ++ theme_usage ++ " · /help\n" ++
             "/rewind [ID] · /branch NAME [ID] · /context · /compact [FOCUS] · /segment · /image PATH\n" ++
             "/resume switch session: type to search · Enter resume · Space preview · Ctrl+R rename · Ctrl+A all projects · Esc clear/close · /rename [NAME]\n" ++
+            "/usage or /cost: Session and Stats (this machine) · ←/→ or Tab switch · ↑/↓ scroll · r all time/7d/30d · Esc close\n" ++
             "/rewind, /branch and /clear: " ++ m.feedback.workspace ++ "\n" ++
             "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
             "Advisor: /bg [ls|cancel ID|cancel all] · /pager bg-ID opens a background archive\n" ++
@@ -608,6 +615,43 @@ fn openSessions(s: *App) !void {
     defer s.view.mutex.unlock(s.io);
     s.closeOverlay();
     s.overlay = Overlay.sessionsView(s.a, list, &s.view);
+}
+
+/// /usage and /cost: the panel opens on the Session tab at once; Stats reads
+/// every session on one worker, never on this thread. Opening it again
+/// cancels and joins the read before.
+fn openUsage(s: *App) !void {
+    s.usage_load.cancel(s.io);
+    {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        s.closeOverlay();
+        s.overlay = Overlay.usageView(s.a, &s.view);
+    }
+    const now = Io.Clock.real.now(s.io).toMilliseconds();
+    s.usage_load.concurrent(s.io, loadUsage, .{ s, now }) catch s.showUsage(null);
+}
+
+fn loadUsage(s: *App, now: i64) void {
+    const st = blk: {
+        const root = s.sessionsRoot() catch break :blk null;
+        defer root.close(s.io);
+        break :blk Usage.Stats.load(s.a, s.io, root, now) catch |err| switch (err) {
+            error.Canceled => return,
+            else => null,
+        };
+    };
+    s.showUsage(st);
+    s.wake();
+}
+
+/// Hand `st` to the open /usage panel, which takes it; dropped when it closed.
+fn showUsage(s: *App, st: ?*Usage.Stats) void {
+    s.view.mutex.lockUncancelable(s.io);
+    defer s.view.mutex.unlock(s.io);
+    const o = if (s.overlay) |*o| o else null;
+    if (o != null and o.?.kind == .usage) return o.?.usage.?.loaded(st);
+    if (st) |done| done.destroy();
 }
 
 /// The open /resume list; under view.mutex.
@@ -1106,6 +1150,8 @@ pub fn event(s: *App, e: input.Event) !void {
                 break :blk act;
             };
             if (modal) |action| {
+                // A closed /usage panel leaves no Stats read behind; joined outside the lock it takes.
+                if (action == .close) s.usage_load.cancel(s.io);
                 if (action == .rewind) _ = try s.ctl(.{ .rewind = action.rewind });
                 if (picked) |act| try s.sessionAction(act);
                 return; // never forward modal keys (including Esc) to the editor/runtime
@@ -1239,9 +1285,10 @@ fn awaitCaret(s: *App, ms: i64) !?[2]u16 {
     return s.caret;
 }
 
-/// The /resume list, drawn as a bottom panel on the primary screen; its
-/// preview takes the alternate screen like the other overlays.
+/// The /resume list and /usage, drawn as a bottom panel on the primary
+/// screen; the /resume preview takes the alternate screen like the other overlays.
 fn panel(s: *App) ?*Overlay {
+    if (s.overlay) |*o| if (o.kind == .usage) return o;
     const list = s.sessionList() orelse return null;
     return if (list.mode == .preview) null else &s.overlay.?;
 }
@@ -1640,6 +1687,7 @@ test {
     _ = @import("progress.zig");
     _ = @import("context.zig");
     _ = Sessions;
+    _ = Usage;
     _ = relaunch;
     _ = media;
     _ = input;
@@ -3935,11 +3983,12 @@ test "the slash popup opens upward on the composer rule, capped at rows - 6; the
     // A narrower filter shrinks it to its rows.
     try s.editor.set(s.a, "/co");
     try s.view.render(a, win, &s.editor);
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 8), "View "));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 9), "❯ /context"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /compact"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 7), "View "));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 8), "❯ /context"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 9), "  /compact"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /cost"));
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /copy"));
-    try t.expectEqual(8, s.view.live_top);
+    try t.expectEqual(7, s.view.live_top);
 }
 
 test "/resume: a Ctrl-click that arrives after the preview closed copies a live link" {
@@ -4177,4 +4226,112 @@ test "/resume on a short screen takes the whole screen; the preview still takes 
     _ = try app.overlay.?.sessions.?.key(.{ .codepoint = v.Key.escape }, false);
     try app.paint(a, &out.writer, 14, 80, null);
     try t.expect(!vx.state.alt_screen and !vx.state.mouse);
+}
+
+test "/cost opens /usage as a bottom panel; Stats reads every project's sessions on a worker and counts a corrupt one" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(t.allocator);
+    const now = Io.Clock.real.now(t.io).toMilliseconds();
+    const Fixture = struct { path: []const u8, id: []const u8, model: []const u8, cost: ?u64 };
+    for ([_]Fixture{
+        .{ .path = "sessions/alpha/one", .id = "one", .model = "sol", .cost = 2_000_000 },
+        .{ .path = "sessions/beta/two", .id = "two", .model = "sol", .cost = 1_000_000 },
+        .{ .path = "sessions/beta/three", .id = "three", .model = "free", .cost = null },
+    }) |f| {
+        const dir = try tmp.dir.createDirPathOpen(t.io, f.path, .{});
+        defer dir.close(t.io);
+        var opts = edit_opts;
+        opts.session_id = f.id;
+        opts.model = f.model;
+        var r = try rt.init(t.allocator, t.io, dir, &env, "/", opts, false, .{});
+        defer r.deinit();
+        _ = try r.session.commit(try r.session.begin(a, .human), &.{
+            .{ .user_message = .{ .text = "go" } },
+            .{ .model_turn = .{ .assistant_text = "done", .usage = .{ .input = 1000, .cached = 400, .output = 100, .cost_microusd = f.cost } } },
+        }, now - 1000);
+    }
+    const broken = try tmp.dir.createDirPathOpen(t.io, "sessions/beta/broken", .{});
+    defer broken.close(t.io);
+    try broken.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = "{not a record}\n" });
+    const cur = try tmp.dir.createDirPathOpen(t.io, "sessions/alpha/cur", .{});
+    defer cur.close(t.io);
+    var opts = edit_opts;
+    opts.session_id = "cur";
+    var r = try rt.init(t.allocator, t.io, cur, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.region.deinit();
+    defer s.stop();
+    r.observer = s.observer();
+    try s.view.update(.{ .budget = (m.Budget{}).measured(.{ .input = 41_200, .cached = 30_500, .output = 3_100, .cost_microusd = 420_000 }) });
+    try s.decoder.feed(&s, "/cost\r");
+    try t.expect(s.overlay != null and s.overlay.?.kind == .usage and s.panel() != null);
+    try s.usage_load.await(t.io);
+    const st = s.overlay.?.usage.?.stats.?;
+    const all = st.ranges.get(.all);
+    try t.expectEqual(3, all.sessions);
+    try t.expectEqual(1, st.unreadable);
+    try t.expectEqual(3_000_000, all.cost);
+    try t.expectEqual(2, all.rows.items.len);
+    try t.expectEqual(2000, all.rows.items[0].input);
+
+    var venv = std.process.Environ.Map.init(a);
+    var out = Io.Writer.Allocating.init(a);
+    var vx = try v.init(t.io, t.allocator, &venv, .{});
+    defer vx.deinit(t.allocator, &out.writer);
+    s.terminal = &vx;
+    try s.region.start(&vx, &out.writer, 30, 120, 0);
+    const Screen = struct {
+        fn text(alloc: A, w: v.Window) ![]const u8 {
+            var all_rows: std.ArrayList(u8) = .empty;
+            for (0..w.height) |y| {
+                try all_rows.appendSlice(alloc, try screenRow(alloc, w, @intCast(y)));
+                try all_rows.append(alloc, '\n');
+            }
+            return all_rows.items;
+        }
+    };
+    try s.paint(a, &out.writer, 30, 120, null);
+    try t.expect(!vx.state.alt_screen and !vx.state.mouse);
+    const session = try Screen.text(a, vx.window());
+    try t.expect(std.mem.find(u8, session, kit.glyph.edge ++ kit.glyph.edge) != null);
+    try t.expect(std.mem.find(u8, session, "  Session · Stats") != null);
+    // The meter's own numbers.
+    try t.expect(std.mem.find(u8, session, "cost $0.42 · cache hit 74% · 1 request") != null);
+    try s.decoder.feed(&s, "\t");
+    try s.paint(a, &out.writer, 30, 120, null);
+    const stats = try Screen.text(a, vx.window());
+    try t.expect(std.mem.find(u8, stats, "sessions 3 · active days 1 · total $3.00*") != null);
+    try t.expect(std.mem.find(u8, stats, "* no price for free; set it in the model catalog") != null);
+    try t.expect(std.mem.find(u8, stats, "1 session unreadable") != null);
+    try t.expectEqual(Overlay.Action.close, try s.overlay.?.key(.{ .codepoint = v.Key.escape }, false));
+}
+
+test "closing /usage cancels and joins the Stats read" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    const cur = try tmp.dir.createDirPathOpen(t.io, "sessions/alpha/cur", .{});
+    defer cur.close(t.io);
+    var opts = edit_opts;
+    opts.session_id = "cur";
+    var r = try rt.init(t.allocator, t.io, cur, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    r.observer = s.observer();
+    try s.decoder.feed(&s, "/usage\r");
+    try t.expect(s.overlay != null and s.usage_load.token.load(.acquire) != null);
+    try s.decoder.feed(&s, "q");
+    try t.expect(s.overlay == null);
+    // Joined: no read outlives the panel.
+    try t.expect(s.usage_load.token.load(.acquire) == null);
 }

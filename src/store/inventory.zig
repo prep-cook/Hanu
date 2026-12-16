@@ -113,6 +113,53 @@ pub fn glance(a: A, io: Io, dir: Io.Dir) !Salvage {
 
 const head_bytes = 1024 * 1024;
 
+/// Each published, verified record of the journal in order, without keeping
+/// any: `ctx.record(nodes)` sees one batch's nodes, valid only during the call.
+/// False at the first line that cannot be read or verified, where it stops;
+/// an unterminated last line is a write in progress and is skipped.
+/// For a reader that sums a whole journal; `read` and `peek` keep every batch.
+pub fn stream(gpa: A, io: Io, dir: Io.Dir, ctx: anytype) !bool {
+    var meta_ar = std.heap.ArenaAllocator.init(gpa);
+    defer meta_ar.deinit();
+    const meta: ?S.Meta = S.readMeta(meta_ar.allocator(), io, dir) catch |err| if (err == error.OutOfMemory) return err else null;
+    const journal = fs.regular(io, dir, "session.jsonl") catch |err| switch (err) {
+        error.FileNotFound => return true,
+        else => return err,
+    };
+    defer journal.close(io);
+    var rec = std.heap.ArenaAllocator.init(gpa);
+    defer rec.deinit();
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(gpa);
+    var buf: [16384]u8 = undefined;
+    var offset: u64 = 0;
+    var number: u64 = 0;
+    while (true) {
+        const n = try journal.readPositional(io, &.{&buf}, offset);
+        if (n == 0) break;
+        offset += n;
+        var rest = buf[0..n];
+        while (rest.len > 0) {
+            const lf = mem.findScalar(u8, rest, '\n');
+            const len = lf orelse rest.len;
+            if (line.items.len + len > max_record) return false;
+            try line.appendSlice(gpa, rest[0..len]);
+            if (lf == null) break;
+            number += 1;
+            _ = rec.reset(.retain_capacity);
+            var bad: std.ArrayList(Bad) = .empty;
+            const b = try batch(rec.allocator(), number, line.items, meta, &bad);
+            if (bad.items.len != 0) return false;
+            if (b.published) try ctx.record(b.nodes);
+            line.clearRetainingCapacity();
+            rest = rest[len + 1 ..];
+        }
+    }
+    // A final line without its newline is a write still in progress, not
+    // yet published: skipped, as the journal's next reader will see it whole.
+    return true;
+}
+
 fn scan(a: A, io: Io, journal: Io.File, meta: ?S.Meta, batches: *std.ArrayList(Batch), bad: *std.ArrayList(Bad), stop: Stop) !void {
     var offset: u64 = 0;
     var buf: [16384]u8 = undefined;

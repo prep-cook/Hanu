@@ -139,40 +139,59 @@ fn hide(s: *Sessions) void {
 pub fn load(gpa: A, io: Io, root: Io.Dir, env: m.BlobHash, scope: Scope) !Sessions {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
-    const tmp = ar.allocator();
-    var list: std.ArrayList(Session) = .empty;
+    var c: Collect = .{ .gpa = gpa, .tmp = ar.allocator(), .env = env, .scope = scope };
     if (scope.all) {
-        var it = root.iterate();
-        while (try it.next(io)) |p| {
-            if (p.kind != .directory) continue;
-            const dir = root.openDir(io, p.name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
-            defer dir.close(io);
-            try collect(gpa, tmp, io, dir, try tmp.dupe(u8, p.name), env, scope, &list);
-        }
+        try each(io, root, &c);
     } else {
         const dir = try root.openDir(io, scope.here, .{ .iterate = true });
         defer dir.close(io);
-        try collect(gpa, tmp, io, dir, scope.here, env, scope, &list);
+        try eachIn(io, dir, scope.here, &c);
     }
-    return init(gpa, list.items, scope);
+    return init(gpa, c.list.items, scope);
 }
 
-fn collect(gpa: A, tmp: A, io: Io, project: Io.Dir, project_name: []const u8, env: m.BlobHash, scope: Scope, list: *std.ArrayList(Session)) !void {
+/// Every session directory under `root`, the sessions root with one
+/// directory per project, as Ctrl+A lists them: `ctx.visit(io, project, id, dir)`
+/// for each id `--resume` accepts. Directories that cannot be opened are skipped.
+pub fn each(io: Io, root: Io.Dir, ctx: anytype) !void {
+    var it = root.iterate();
+    while (try it.next(io)) |p| {
+        if (p.kind != .directory) continue;
+        const dir = root.openDir(io, p.name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+        defer dir.close(io);
+        try eachIn(io, dir, p.name, ctx);
+    }
+}
+
+/// `each` within one project directory.
+fn eachIn(io: Io, project: Io.Dir, project_name: []const u8, ctx: anytype) !void {
     var it = project.iterate();
     while (try it.next(io)) |entry| {
         // Only an id `--resume` accepts can be switched to.
         if (entry.kind != .directory or !rt.inventory.validId(entry.name)) continue;
         const dir = project.openDir(io, entry.name, .{ .follow_symlinks = false }) catch continue;
         defer dir.close(io);
-        var one = std.heap.ArenaAllocator.init(gpa);
+        try ctx.visit(io, project_name, entry.name, dir);
+    }
+}
+
+const Collect = struct {
+    gpa: A,
+    tmp: A,
+    env: m.BlobHash,
+    scope: Scope,
+    list: std.ArrayList(Session) = .empty,
+
+    fn visit(c: *Collect, io: Io, project_name: []const u8, id: []const u8, dir: Io.Dir) !void {
+        var one = std.heap.ArenaAllocator.init(c.gpa);
         defer one.deinit();
         // Only the head of each journal is read, and only the session Enter
         // picks is verified (`recheck`).
         const sv = try rt.inventory.glance(one.allocator(), io, dir);
-        const f = try rt.inventory.summarize(tmp, entry.name, &sv, try rt.inventory.readName(one.allocator(), io, dir));
-        const own = mem.eql(u8, project_name, scope.here) and mem.eql(u8, f.id, scope.current);
+        const f = try rt.inventory.summarize(c.tmp, id, &sv, try rt.inventory.readName(one.allocator(), io, dir));
+        const own = mem.eql(u8, project_name, c.scope.here) and mem.eql(u8, f.id, c.scope.current);
         const size = journalSize(io, dir);
-        try list.append(tmp, .{
+        try c.list.append(c.tmp, .{
             .id = f.id,
             .name = f.name,
             .first = f.first_message,
@@ -182,15 +201,15 @@ fn collect(gpa: A, tmp: A, io: Io, project: Io.Dir, project_name: []const u8, en
             .last_ms = if (sv.journal_mtime_ms) |t| @max(t, f.last_activity_ms orelse t) else f.last_activity_ms,
             // An unreadable lock counts as held.
             .busy = !own and (rt.inventory.running(io, dir) catch true),
-            .foreign = !own and !sameEnv(&sv, env),
+            .foreign = !own and !sameEnv(&sv, c.env),
             .bg = if (sv.meta) |md| md.pending_bg.len != 0 else false,
             .size = size,
             .missing = size == null,
-            .project = project_name,
+            .project = try c.tmp.dupe(u8, project_name),
             .launch = f.launch_path,
         });
     }
-}
+};
 
 fn journalSize(io: Io, dir: Io.Dir) ?u64 {
     const f = dir.openFile(io, "session.jsonl", .{ .follow_symlinks = false }) catch return null;

@@ -15,12 +15,13 @@ const Io = std.Io;
 const O = @This();
 
 const Entry = struct { id: m.NodeId, label: []const u8 };
-const Kind = enum { tree, context, logs, pager, command, help, transcript, progress, sessions };
+const Kind = enum { tree, context, logs, pager, command, help, transcript, progress, sessions, usage };
 const Archive = @import("pager.zig");
 const Find = @import("find.zig");
 const Progress = @import("progress.zig");
 const Ledger = @import("context.zig");
 const Sessions = @import("sessions.zig");
+const Usage = @import("usage.zig");
 const cells = @import("cells.zig");
 const Bookmark = struct { only: bool = false, query: Find.Query = .{}, top: usize = 0 };
 
@@ -51,9 +52,12 @@ progress: Progress = .{},
 ledger: ?Ledger = null,
 /// /resume: the sessions of this directory.
 sessions: ?Sessions = null,
+/// /usage and /cost.
+usage: ?Usage = null,
 
 pub fn deinit(o: *O) void {
     if (o.sessions) |*c| c.deinit();
+    if (o.usage) |*c| c.deinit();
     if (o.ledger) |*c| c.deinit();
     if (o.archive) |arc| arc.close(o.a);
     if (o.matches) |*list| list.deinit(o.a);
@@ -200,6 +204,17 @@ fn contextKey(o: *O, k: v.Key, pasted: bool) !Action {
 /// /resume: a picker over a snapshot of this directory's sessions.
 pub fn sessionsView(a: A, list: Sessions, ui: *View) O {
     return .{ .kind = .sessions, .a = a, .view = ui, .sessions = list };
+}
+
+/// /usage and /cost: the Session tab at once, Stats once a worker delivers it.
+pub fn usageView(a: A, ui: *View) O {
+    return .{ .kind = .usage, .a = a, .view = ui, .usage = .{} };
+}
+
+/// The /usage panel, when it is in view.
+fn usagePanel(o: *O) ?*Usage {
+    if (o.kind != .usage or o.view == null) return null;
+    return if (o.usage) |*u| u else null;
 }
 
 /// The /resume list, when it is in view.
@@ -474,6 +489,10 @@ pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
     if (o.kind == .transcript) return o.viewerKey(k, pasted);
     if (o.kind == .progress) return o.progressKey(k, pasted);
     if (o.contextList()) return o.contextKey(k, pasted);
+    if (o.usagePanel()) |u| return switch (u.key(k, pasted)) {
+        .none => .none,
+        .close => .close,
+    };
     if (o.sessionList()) |c| return switch (try c.key(k, pasted)) {
         .none => .none,
         .close => .close,
@@ -590,6 +609,11 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     if (o.kind == .progress) return o.progress.render(frame, win, o.view.?);
     if (o.contextList()) return o.ledger.?.render(frame, win, pal, if (o.view) |ui| ui.feedback.items else "");
     if (o.sessionList()) |c| return c.render(frame, win, pal, if (o.view) |ui| ui.feedback.items else "");
+    if (o.usagePanel()) |u| {
+        const ui = o.view.?;
+        const start = if (ui.start_model.items.len != 0) ui.start_model.items else ui.model;
+        return u.render(frame, win, pal, ui.budget.usage, try Doc.single(frame, start), try Doc.single(frame, ui.model));
+    }
     const links = if (o.view) |ui| ui.links() else null;
     defer theme.wrapLinks(win);
     pal.canvas(win);
@@ -608,12 +632,13 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         .command => "Bash command",
         .help => "Help · Hanu",
         .sessions => "Resume",
+        .usage => "Usage",
         .transcript, .progress => unreachable,
     };
     const badge = switch (o.kind) {
         .tree, .logs => try frame.print("{d}/{d}", .{ @min(o.selected + 1, o.entryCount()), o.entryCount() }),
         .context => if (o.ledger != null and o.ledger.?.open == .row) try o.ledger.?.rowFacts(frame) else "snapshot",
-        .help, .command, .transcript, .progress, .sessions => "",
+        .help, .command, .transcript, .progress, .sessions, .usage => "",
         .pager => if (o.archive == null) "inline" else "archive",
     };
     if (win.height > 1) {
@@ -1226,7 +1251,7 @@ test "all overlays reserve exactly one column on overflow, pickers drag without 
     const pal = theme.palette(.main);
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     for (std.enums.values(Kind)) |kind| {
-        if (kind == .transcript or kind == .progress) continue; // their own layouts, tested with them
+        if (kind == .transcript or kind == .progress or kind == .usage) continue; // their own layouts, tested with them
         var o: O = .{ .a = a, .kind = kind, .view = &ui };
         if (o.picker()) {
             for (0..8) |i| {

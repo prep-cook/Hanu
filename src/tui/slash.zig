@@ -48,6 +48,9 @@ pub const registry = [_]Command{
     .{ .name = "/context", .group = .view, .about = "what the model sees" },
     // After /context: `/co` Enter must open the free view, not send a model turn.
     .{ .name = "/compact", .group = .view, .args = .optional, .about = "[FOCUS] · ask the model to compact its context" },
+    .{ .name = "/usage", .group = .view, .about = "cost and tokens: this session, this machine" },
+    // After /context and /compact: `/co` and `/com` keep their first match.
+    .{ .name = "/cost", .group = .view, .about = "same as /usage" },
     .{ .name = "/logs", .group = .view, .about = "pick a Bash call" },
     .{ .name = "/copy", .group = .view, .args = .optional, .about = "[code|bash] · copy the last answer", .subs = &.{ "code", "bash" } },
     .{ .name = "/pager", .group = .view, .args = .optional, .about = "[bg-ID] · open output in the pager" },
@@ -207,8 +210,8 @@ test "the popup filters by prefix, wraps its selection and never selects a heade
     p.move("/", true);
     try t.expect(p.active("/co", false));
     try t.expectEqualStrings("/context", p.selection("/co").?.name);
-    try t.expectEqual(3, Popup.count("/co"));
-    try t.expectEqual(4, Popup.rows("/co"));
+    try t.expectEqual(4, Popup.count("/co"));
+    try t.expectEqual(5, Popup.rows("/co"));
     for ([_][]const u8{ "", "x", "/theme ", "/a\nb", "/nothing" }) |draft| try t.expect(!p.active(draft, false));
     // The session commands: /re still completes to /rewind first.
     try t.expectEqual(Group.session, find("/resume").?.group);
@@ -234,6 +237,18 @@ test "/co selects the free /context view first; /com selects /compact" {
     try t.expectEqualStrings("/compact", p.selection("/com").?.name);
     try t.expectEqual(1, Popup.count("/com"));
     try t.expectEqual(Args.optional, find("/compact").?.args);
+}
+
+test "/usage and /cost are listed; /cos selects /cost, /u selects /usage" {
+    const t = std.testing;
+    var p: Popup = .{};
+    try t.expect(p.active("/u", false));
+    try t.expectEqualStrings("/usage", p.selection("/u").?.name);
+    try t.expect(p.active("/cos", false));
+    try t.expectEqualStrings("/cost", p.selection("/cos").?.name);
+    try t.expectEqual(1, Popup.count("/cos"));
+    try t.expectEqual(Args.none, find("/cost").?.args);
+    try t.expectEqual(Group.view, find("/usage").?.group);
 }
 
 test "Tab adds a space when an argument must or may follow a complete name" {
