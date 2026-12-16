@@ -19,6 +19,7 @@ pub const Query = struct {
 };
 
 pub const Effort = enum { none, minimal, low, medium, high, xhigh, max };
+const transport = @import("hanu_provider").transport;
 const Api = enum { responses, chat_completions, messages, unknown };
 const Source = enum { user, project };
 
@@ -30,6 +31,7 @@ const Sources = struct {
     efforts: ?Source = null,
     default_effort: ?Source = null,
     api: ?Source = null,
+    profile: ?Source = null,
     notes: ?Source = null,
 };
 
@@ -41,22 +43,33 @@ pub const Entry = struct {
     efforts: ?[]const Effort = null,
     default_effort: ?Effort = null,
     api: ?Api = null,
+    profile: ?transport.Profile = null,
     notes: ?Text = null,
     field_sources: Sources = .{},
 
+    fn validEffort(e: Entry, level: Effort) bool {
+        return e.api != .chat_completions or level == .low or level == .high or level == .max;
+    }
+
     fn supports(e: Entry, level: Effort) ?bool {
+        if (!e.validEffort(level)) return false;
         return std.mem.findScalar(Effort, e.efforts orelse return null, level) != null;
     }
 
-    pub fn select(e: Entry, level: ?Text) !Text {
-        if (e.api) |api| if (api != .unknown and api != .responses) return error.UnsupportedApi;
-        const selected = if (level) |v| std.meta.stringToEnum(Effort, v) orelse return error.InvalidConfig else e.default_effort orelse Effort.medium;
+    pub fn select(e: Entry, level: ?Text) !struct { api: transport.Api, effort: Text } {
+        const api: transport.Api = switch (e.api orelse .unknown) {
+            .unknown, .responses => .responses,
+            .chat_completions => .{ .chat_completions = e.profile.? },
+            .messages => return error.UnsupportedApi,
+        };
+        const fallback: Effort = if (e.api == .chat_completions) .high else .medium;
+        const selected = if (level) |v| std.meta.stringToEnum(Effort, v) orelse return error.InvalidConfig else e.default_effort orelse fallback;
         if (!(e.supports(selected) orelse true)) {
             if (level != null) return error.UnsupportedEffort;
             std.log.warn("EffortRequired: choose --effort from {f}", .{std.json.fmt(e.efforts.?, .{})});
             return error.EffortRequired;
         }
-        return @tagName(selected);
+        return .{ .api = api, .effort = @tagName(selected) };
     }
 };
 
@@ -119,6 +132,7 @@ fn overlay(a: A, e: *Entry, obj: Value, source: Source) !void {
             },
             .default_effort => e.default_effort = try effort(v),
             .api => e.api = if (v == .string) std.meta.stringToEnum(Api, v.string) orelse return error.InvalidApi else return error.InvalidApi,
+            .profile => e.profile = if (v == .string) std.meta.stringToEnum(transport.Profile, v.string) orelse return error.InvalidProfile else return error.InvalidProfile,
             .notes => e.notes = if (v == .string and catalog.clean(v.string, 1024)) v.string else return error.InvalidNotes,
         }
         switch (key) {
@@ -157,7 +171,11 @@ pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path) !Director
         };
     }
     var it = dir.valueIterator();
-    while (it.next()) |e| if (e.default_effort) |level| if (!(e.supports(level) orelse true)) return error.InvalidModelsCatalog;
+    while (it.next()) |e| {
+        if ((e.api == .chat_completions) != (e.profile != null)) return error.InvalidModelsCatalog;
+        for (e.efforts orelse &.{}) |level| if (!e.validEffort(level)) return error.InvalidModelsCatalog;
+        if (e.default_effort) |level| if (!(e.supports(level) orelse true)) return error.InvalidModelsCatalog;
+    }
     return dir;
 }
 
@@ -264,6 +282,7 @@ pub const Row = struct {
     owned_by: ?Text,
     created: ?u64,
     api: ?Api,
+    profile: ?transport.Profile,
     context_window: ?u64,
     context_budget: ?Value,
     price: ?Price,
@@ -314,6 +333,7 @@ fn listRows(a: A, dir: Directory, res: Result) ![]const Row {
             .owned_by = if (observed.row) |r| r.owned_by else null,
             .created = if (observed.row) |r| r.created else null,
             .api = e.api,
+            .profile = e.profile,
             .context_window = e.context_window,
             .context_budget = if (e.context_budget) |b| try budgetNumber(a, b) else null,
             .price = e.price,
@@ -545,7 +565,7 @@ pub const Report = struct {
 pub fn report(a: A, io: Io, cfg: config.Config, env: *const std.process.Environ.Map, q: Query) !Report {
     const res = try collect(a, io, .{
         .path = cfg.cache_dir,
-        .base = std.mem.cutSuffix(u8, cfg.urls.http, "/responses").?,
+        .base = cfg.urls.base,
         .headers = cfg.settings.extra_headers,
         .gateway_key = if (q.offline) "" else env.get(cfg.settings.api_key_env) orelse "",
         .aa_key = if (q.offline) "" else env.get(cfg.settings.aa_api_key_env) orelse "",

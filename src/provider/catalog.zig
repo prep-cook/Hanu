@@ -60,10 +60,7 @@ fn get(a: A, io: Io, req: Request, failure: *Failure) !Text {
     switch (req.credential) {
         .aa => try headers.append(a, .{ .name = "x-api-key", .value = key }),
         .bearer => |v| {
-            for (v.headers) |h| {
-                try transport.validateHeader(h);
-                if (std.ascii.eqlIgnoreCase(h.name, "x-api-key")) return error.ReservedHeader;
-            }
+            for (v.headers) |h| try transport.validateHeader(h);
             try headers.appendSlice(a, v.headers);
             try headers.append(a, .{ .name = "Authorization", .value = try a.print("Bearer {s}", .{key}) });
         },

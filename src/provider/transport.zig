@@ -6,6 +6,7 @@ const Io = std.Io;
 const posix = std.posix;
 const A = std.mem.Allocator;
 const Client = std.http.Client;
+const chat = @import("chat.zig");
 const codec = @import("codec.zig");
 const Producer = @import("common.zig").Producer;
 const seg = @import("segment.zig");
@@ -55,8 +56,10 @@ pub const Observer = struct {
 
 pub const Outcome = union(enum) { complete: codec.Complete, failed: struct { why: seg.Failure, partial: m.ModelTurn, usage: codec.FailedUsage = null } };
 
+const Stream = union(enum) { responses: codec.Stream, chat_completions: chat.Stream };
+
 const Exchange = struct {
-    stream: codec.Stream,
+    stream: Stream,
     obs: Observer,
     done: Io.Event = .unset,
     idle_timeout_ms: u32,
@@ -65,10 +68,14 @@ const Exchange = struct {
 
     fn fail(x: *Exchange, f: seg.Failure) void {
         // Preserve a decoded terminal response, not the receiver's teardown error.
-        if (x.stream.finished and x.result != null) return;
-        var why = f;
-        why.partial = x.stream.seen;
-        x.result = .{ .failed = .{ .why = why, .partial = x.stream.partial(), .usage = x.stream.latest_usage } };
+        switch (x.stream) {
+            inline else => |*stream| {
+                if (stream.finished and x.result != null) return;
+                var why = f;
+                why.partial = stream.seen;
+                x.result = .{ .failed = .{ .why = why, .partial = stream.partial(), .usage = stream.latest_usage } };
+            },
+        }
     }
 
     fn advance(x: *Exchange, io: Io) void {
@@ -88,8 +95,22 @@ const Exchange = struct {
         }
     }
 
-    fn feed(x: *Exchange, io: Io, raw: []const u8) !void {
-        switch (try x.stream.feed(raw)) {
+    fn feedResponses(x: *Exchange, io: Io, raw: []const u8) !void {
+        x.apply(io, try x.stream.responses.feed(raw));
+    }
+
+    fn feedSse(x: *Exchange, io: Io, frame: sse.Frame) !void {
+        switch (x.stream) {
+            .responses => try x.feedResponses(io, codec.sseData(frame) catch return x.fail(.{ .kind = .drop })),
+            .chat_completions => |*stream| {
+                x.apply(io, try stream.feed(frame));
+                while (stream.nextReady()) |notice| x.obs.emit(notice);
+            },
+        }
+    }
+
+    fn apply(x: *Exchange, io: Io, update: codec.Update) void {
+        switch (update) {
             .ignored => return,
             .none => {},
             .notice => |n| x.obs.emit(n),
@@ -108,8 +129,7 @@ const Exchange = struct {
         defer frames.deinit(a);
         while (x.result == null) {
             const frame = frames.next(a, r) catch |err| return x.fail(classify(err, false));
-            const data = codec.sseData(frame) catch return x.fail(.{ .kind = .drop });
-            x.feed(io, data) catch x.fail(.{ .kind = .protocol });
+            x.feedSse(io, frame) catch x.fail(.{ .kind = .protocol });
         }
     }
 };
@@ -118,10 +138,10 @@ test "drop and cancellation retain only the latest valid stream usage" {
     const t = std.testing;
     const latest: codec.Usage = .{ .input_tokens = 5, .output_tokens = 2, .input_tokens_details = .{ .cached_tokens = 3 } };
     for ([_]seg.Failure{ .{ .kind = .drop }, .{ .kind = .canceled } }) |why| {
-        var x: Exchange = .{ .stream = .{ .arena = t.allocator }, .obs = .{}, .idle_timeout_ms = 1000 };
-        x.stream.recordUsage(.{ .input_tokens = 5, .output_tokens = 0 });
-        x.stream.recordUsage(latest);
-        x.stream.recordUsage(.{ .input_tokens = 5, .output_tokens = 3, .total_tokens = 6 });
+        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = t.allocator } }, .obs = .{}, .idle_timeout_ms = 1000 };
+        x.stream.responses.recordUsage(.{ .input_tokens = 5, .output_tokens = 0 });
+        x.stream.responses.recordUsage(latest);
+        x.stream.responses.recordUsage(.{ .input_tokens = 5, .output_tokens = 3, .total_tokens = 6 });
         x.fail(why);
         const f = x.result.?.failed;
         try t.expectEqualDeep(why, f.why);
@@ -132,8 +152,8 @@ test "drop and cancellation retain only the latest valid stream usage" {
 
 test "invalid stream usage alone leaves usage unknown on drop" {
     const t = std.testing;
-    var x: Exchange = .{ .stream = .{ .arena = t.allocator }, .obs = .{}, .idle_timeout_ms = 1000 };
-    x.stream.recordUsage(.{ .input_tokens = std.math.maxInt(u64), .output_tokens = 1 });
+    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = t.allocator } }, .obs = .{}, .idle_timeout_ms = 1000 };
+    x.stream.responses.recordUsage(.{ .input_tokens = std.math.maxInt(u64), .output_tokens = 1 });
     x.fail(.{ .kind = .drop });
     try t.expect(try x.result.?.failed.usage == null);
 }
@@ -142,9 +162,9 @@ test "terminal failure usage replaces partial usage and survives teardown" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
-    var x: Exchange = .{ .stream = .{ .arena = ar.allocator() }, .obs = .{}, .idle_timeout_ms = 1000 };
-    x.stream.recordUsage(.{ .input_tokens = 5, .output_tokens = 1 });
-    try x.feed(t.io,
+    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = ar.allocator() } }, .obs = .{}, .idle_timeout_ms = 1000 };
+    x.stream.responses.recordUsage(.{ .input_tokens = 5, .output_tokens = 1 });
+    try x.feedResponses(t.io,
         \\{"type":"response.failed","response":{"usage":{"input_tokens":5,"output_tokens":4}}}
     );
     x.fail(.{ .kind = .canceled });
@@ -157,8 +177,8 @@ test "invalid failed usage keeps the remote retry decision" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
-    var x: Exchange = .{ .stream = .{ .arena = ar.allocator() }, .obs = .{}, .idle_timeout_ms = 1000 };
-    x.feed(t.io,
+    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = ar.allocator() } }, .obs = .{}, .idle_timeout_ms = 1000 };
+    x.feedResponses(t.io,
         \\{"type":"response.failed","status":429,"response":{"error":{"code":"rate_limit_exceeded"},"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":5}}}
     ) catch x.fail(.{ .kind = .protocol });
     const f = x.result.?.failed;
@@ -175,34 +195,79 @@ test "terminal completion survives a retryable teardown error" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
-    var x: Exchange = .{ .stream = .{ .arena = ar.allocator() }, .obs = .{}, .idle_timeout_ms = 1000 };
-    x.stream.recordUsage(.{ .input_tokens = 1, .output_tokens = 0 });
-    try x.feed(t.io,
+    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = ar.allocator() } }, .obs = .{}, .idle_timeout_ms = 1000 };
+    x.stream.responses.recordUsage(.{ .input_tokens = 1, .output_tokens = 0 });
+    try x.feedResponses(t.io,
         \\{"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1}}}
     );
     x.fail(.{ .kind = .drop });
     try t.expect(x.result.? == .complete);
     try t.expectEqual(2, x.result.?.complete.usage.?.input_tokens);
-    try t.expectEqualDeep(x.result.?.complete.usage, try x.stream.latest_usage);
+    try t.expectEqualDeep(x.result.?.complete.usage, try x.stream.responses.latest_usage);
+}
+
+pub const Profile = chat.Profile;
+pub const Api = union(enum) {
+    responses,
+    chat_completions: Profile,
+
+    pub fn mode(api: Api, requested: seg.Mode, store: bool) !seg.Mode {
+        return switch (api) {
+            .responses => requested,
+            .chat_completions => if (requested == .ws or store) error.InvalidConfig else .sse,
+        };
+    }
+};
+
+pub const Endpoints = struct { base: []const u8, http: []const u8 };
+
+pub fn endpoints(arena: A, url: []const u8, api: Api) !Endpoints {
+    if (url.len > 4096) return error.InvalidBaseUrl;
+    for (url) |b| if (b <= 0x20 or b == 0x7f or b == '\\') return error.InvalidBaseUrl;
+    var uri = std.Uri.parse(url) catch return error.InvalidBaseUrl;
+    const tls = std.ascii.eqlIgnoreCase(uri.scheme, "https");
+    if ((!tls and !std.ascii.eqlIgnoreCase(uri.scheme, "http")) or uri.host == null or uri.host.?.isEmpty() or
+        uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return error.InvalidBaseUrl;
+    // Preserve encoded proxy paths, even when the trusted URL includes an API suffix.
+    const responses = "/responses";
+    const completions = "/chat/completions";
+    var path = std.mem.trimEnd(u8, uri.path.percent_encoded, "/");
+    while (std.mem.cutSuffix(u8, path, responses) orelse std.mem.cutSuffix(u8, path, completions)) |prefix|
+        path = std.mem.trimEnd(u8, prefix, "/");
+    const suffix: []const u8 = switch (api) {
+        .responses => responses,
+        .chat_completions => completions,
+    };
+    uri.path = .{ .percent_encoded = try arena.print("{s}{s}", .{ path, suffix }) };
+    uri.scheme = if (tls) "https" else "http";
+    const http = try arena.print("{f}", .{uri});
+    if (http.len > 4096) return error.InvalidBaseUrl;
+    return .{ .base = http[0 .. http.len - suffix.len], .http = http };
 }
 
 pub const Options = struct {
+    api: Api = .responses,
     session_id: ?[]const u8 = null,
     url: []const u8,
     key: []const u8,
     headers: []const std.http.Header = &.{},
+    /// Resolve with Api.mode before creating the session.
     mode: seg.Mode = .auto,
     policy: seg.Policy = .{},
     soft_s: u32 = seg.default_soft_s,
     idle_s: u32 = seg.default_idle_s,
     idle_timeout_ms: u32 = seg.default_idle_timeout_ms,
+
+    pub fn supportsBackground(o: Options) bool {
+        return o.api == .responses;
+    }
 };
 
 pub fn validateHeader(h: std.http.Header) !void {
     if (h.name.len == 0) return error.InvalidHeader;
     for (h.name) |b| if (!std.ascii.isAlphanumeric(b) and std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", b) == null) return error.InvalidHeader;
     for (h.value) |b| if (b < 32 or b == 127) return error.InvalidHeader;
-    for ([_][]const u8{ "host", "authorization", "content-length", "transfer-encoding", "connection", "upgrade", "accept", "accept-encoding", "content-type" }) |k| if (std.ascii.eqlIgnoreCase(k, h.name)) return error.ReservedHeader;
+    for ([_][]const u8{ "host", "authorization", "x-api-key", "anthropic-version", "content-length", "transfer-encoding", "connection", "upgrade", "accept", "accept-encoding", "content-type" }) |k| if (std.ascii.eqlIgnoreCase(k, h.name)) return error.ReservedHeader;
     if (std.ascii.startsWithIgnoreCase(h.name, "sec-websocket-")) return error.ReservedHeader;
 }
 
@@ -282,7 +347,7 @@ pub const Session = struct {
         if (s.link) |l| {
             if (l.isBroken()) s.reset();
         }
-        if (s.clock.roll(Io.Clock.awake.now(s.client.io).toMilliseconds(), if (user) .user else .tools)) s.reset();
+        if (s.preferred == .ws and s.clock.roll(Io.Clock.awake.now(s.client.io).toMilliseconds(), if (user) .user else .tools)) s.reset();
         var b = seg.Budget.init(s.opts.mode);
         b.wire = s.preferred;
         return b;
@@ -350,7 +415,10 @@ pub const Session = struct {
             if (why.status == 401 or why.status == 403 or why.status == 404 or why.status == 422) return .{ .failed = why };
             var buf: [2048]u8 = undefined;
             const error_body = resp.reader(&buf).allocRemaining(tmp, .limited(65536)) catch "";
-            why.code = codec.httpError(tmp, error_body);
+            why.code = switch (s.opts.api) {
+                .responses => codec.httpError(tmp, error_body),
+                .chat_completions => chat.httpError(tmp, error_body),
+            };
             return .{ .failed = why };
         }
         if (is_ws) try ws.checkUpgrade(o.head, key) else {
@@ -384,18 +452,26 @@ pub const Session = struct {
         }
     }
 
-    pub const Request = struct { wire: codec.Wire, body: []const u8, stream: codec.Stream };
+    pub const Request = struct { wire: codec.Wire, body: []const u8, stream: Stream };
 
     /// Build the entire request before the caller spends an attempt or reports a connection.
     pub fn prepare(s: *const Session, arena: A, b: seg.Budget, supplied: codec.Input) !Request {
-        var in = supplied;
-        in.cache_key = s.opts.session_id;
-        in.producer = try Producer.init(arena, "responses", s.opts.url, in.model);
-        return .{
-            .wire = b.wire,
-            .body = try codec.encode(arena, b.wire, in, s.prefix(b)),
-            .stream = .{ .arena = arena, .store = in.store, .producer = in.producer },
-        };
+        switch (s.opts.api) {
+            .responses => {
+                var in = supplied;
+                in.cache_key = s.opts.session_id;
+                in.producer = try Producer.init(arena, "responses", s.opts.url, in.model);
+                return .{
+                    .wire = b.wire,
+                    .body = try codec.encode(arena, b.wire, in, s.prefix(b)),
+                    .stream = .{ .responses = .{ .arena = arena, .store = in.store, .producer = in.producer } },
+                };
+            },
+            .chat_completions => |profile| {
+                const req = try chat.encode(arena, profile, s.opts.url, supplied);
+                return .{ .wire = .sse, .body = req.body, .stream = .{ .chat_completions = req.stream } };
+            },
+        }
     }
 
     pub fn attempt(s: *Session, request: Request, t: Ticket, obs: Observer) !Outcome {
@@ -442,9 +518,9 @@ pub const Session = struct {
             };
         }
         const result = x.result orelse return error.MissingTerminal;
-        if (result == .complete) {
+        if (result == .complete and wire == .ws) {
             s.clock.last_ms = Io.Clock.awake.now(io).toMilliseconds();
-            const id = if (wire == .ws and x.stream.id != null) try s.client.allocator.dupe(u8, x.stream.id.?) else null;
+            const id = if (x.stream.responses.id) |value| try s.client.allocator.dupe(u8, value) else null;
             if (s.previous) |old| s.client.allocator.free(old);
             s.previous = id;
         }
@@ -635,7 +711,7 @@ const Link = struct {
                         l.failed = .{ .kind = .protocol };
                         return;
                     }
-                    x.feed(l.io, p) catch {
+                    x.feedResponses(l.io, p) catch {
                         x.fail(.{ .kind = .protocol });
                     };
                     if (x.result != null) x.done.set(l.io);
@@ -644,3 +720,44 @@ const Link = struct {
         }
     }
 };
+
+test "Chat drains all sealed calls before DONE over SSE" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const opts: Options = .{
+        .url = "https://example.com/chat/completions",
+        .key = "key",
+        .api = .{ .chat_completions = .glm },
+        .mode = .sse,
+    };
+    try t.expect(!opts.supportsBackground());
+    var session = try Session.init(t.allocator, t.io, opts);
+    defer session.deinit();
+    const b = try session.budget(true, "alias");
+    try t.expectEqual(.sse, b.mode);
+    try t.expectEqual(.sse, b.wire);
+    try t.expect(session.prefix(b) == null);
+    const req = try session.prepare(ar.allocator(), b, .{ .model = "alias" });
+    const Recorder = struct {
+        calls: [2][]const u8 = undefined,
+        count: usize = 0,
+        fn notify(ptr: *anyopaque, n: codec.Notice) void {
+            const r: *@This() = @ptrCast(@alignCast(ptr));
+            r.calls[r.count] = n.ready.call_id;
+            r.count += 1;
+        }
+    };
+    var recorder: Recorder = .{};
+    var x: Exchange = .{ .stream = req.stream, .obs = .{ .ptr = &recorder, .notify = Recorder.notify }, .idle_timeout_ms = 1000 };
+    try x.feedSse(t.io, .{ .event = "message", .data =
+        \\{"id":"c","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"bash","arguments":"{\"command\":\"pwd\"}"}},{"index":0,"id":"a","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}
+    });
+    try t.expectEqual(2, recorder.count);
+    try t.expectEqualStrings("a", recorder.calls[0]);
+    try t.expectEqualStrings("b", recorder.calls[1]);
+    try t.expect(x.result == null);
+    try x.feedSse(t.io, .{ .event = null, .data = "[DONE]" });
+    try t.expectEqual(2, recorder.count);
+    try t.expectEqual(2, x.result.?.complete.model.tool_calls.len);
+}

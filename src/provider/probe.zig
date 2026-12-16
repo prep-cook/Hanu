@@ -12,6 +12,7 @@ pub const Usage = codec.Usage;
 pub const Result = union(enum) { completed: Usage, http_status: std.http.Status };
 
 pub const Options = struct {
+    api: transport.Api,
     headers: []const std.http.Header = &.{},
     effort: []const u8 = "medium",
     http_url: []const u8,
@@ -22,6 +23,7 @@ pub const Options = struct {
 
 pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Result {
     var s = try transport.Session.init(a, io, .{
+        .api = opts.api,
         .url = opts.http_url,
         .key = opts.key,
         .headers = opts.headers,

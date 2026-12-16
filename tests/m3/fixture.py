@@ -52,12 +52,27 @@ def users(b): return [x['content'] for x in b['input'] if x.get('role')=='user']
 def outputs(b): return [x for x in b['input'] if x.get('type')=='function_call_output']
 
 
+Reject = collections.namedtuple('Reject', 'status body retry_after location', defaults=[None, None])
+
+
 class Gateway(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     def log_message(self, *args): pass
-    def guard(self): assert self.path == '/v1/responses' and self.headers['Authorization'] == 'Bearer fixture-only'
-    def http(self, status, obj):
-        data = json.dumps(obj).encode(); self.send_response(status); self.send_header('Content-Length', str(len(data))); self.send_header('Connection','close'); self.end_headers(); self.wfile.write(data); self.close_connection = True
+    def guard(self):
+        assert self.headers.get_all('Authorization') == ['Bearer fixture-only']
+        if self.path == '/v1/chat/completions':
+            assert self.command == 'POST' and 'Upgrade' not in self.headers
+            assert self.headers['Content-Type'] == 'application/json' and self.headers['Accept'] == 'text/event-stream'
+        else:
+            assert self.path == '/v1/responses', (self.command, self.headers['Host'], self.path)
+    def http(self, status, obj, retry_after=None, location=None):
+        data = json.dumps(obj).encode()
+        self.send_response(status)
+        if location is not None:
+            self.send_header('Location', location)
+        if retry_after is not None:
+            self.send_header('Retry-After', str(retry_after))
+        self.send_header('Content-Length', str(len(data))); self.send_header('Connection','close'); self.end_headers(); self.wfile.write(data); self.close_connection = True
     @staticmethod
     def frame(op, data, fin=True):
         n = len(data); ln = bytes([n]) if n < 126 else b'\x7e'+struct.pack('!H',n) if n<65536 else b'\x7f'+struct.pack('!Q',n)
@@ -73,17 +88,28 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         return op&15,bytes(v^mask[i%4] for i,v in enumerate(data))
     def exchange(self, body, ws, conn):
         env=self.server.env
-        assert body['tools'][0]['name']=='bash' and len(body['tools'])==1
+        chat = self.path == '/v1/chat/completions'
+        tool, = body['tools']
+        if chat:
+            assert tool['type'] == 'function' and tool['function']['name'] == 'bash'
+            assert body['messages'][0]['role'] == 'system'
+        else:
+            assert tool['name'] == 'bash'
         assert body.get('type')=='response.create' if ws else body['stream'] is True
         env.wires.append((conn,body)); env.record({'frame' if ws else 'POST':body,'conn':conn,'at':time.monotonic()})
-        events,drop=env.reply(body,len(env.wires),conn)
+        reply = env.reply(body, len(env.wires), conn)
+        if isinstance(reply, Reject):
+            assert not ws
+            return self.http(*reply)
+        events, drop = reply
         if not ws:
             self.send_response(200); self.send_header('Content-Type','text/event-stream'); self.send_header('Transfer-Encoding','chunked'); self.end_headers()
         for e in events:
-            raw=json.dumps(e,separators=(',',':')).encode(); env.record({'event':e,'conn':conn})
+            raw = e.encode() if isinstance(e, str) else json.dumps(e, separators=(',', ':')).encode()
+            env.record({'event':e,'conn':conn})
             if ws: self.wfile.write(self.frame(1,raw[:10],False)+self.frame(0,raw[10:]))
             else:
-                event=b'data: '+raw+b'\r\n\r\n'
+                event = (b'event: message\r\n' if chat else b'') + b'data: ' + raw + b'\r\n\r\n'
                 for i in range(0,len(event),73):
                     chunk=event[i:i+73];self.wfile.write(f'{len(chunk):x}\r\n'.encode()+chunk+b'\r\n')
         if drop:

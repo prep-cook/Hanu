@@ -110,7 +110,7 @@ pub const Options = struct {
     skills: []const []const u8 = &.{},
 
     fn canTask(o: Options) bool {
-        return o.interactive and o.identity.role == .advisor;
+        return o.interactive and o.identity.role == .advisor and o.link.supportsBackground();
     }
 
     fn instructions(o: Options, a: A, io: Io, cwd: []const u8) ![]const u8 {
@@ -962,7 +962,7 @@ fn loadBlobs(r: *Runtime, a: A, rows: []const m.context.Row) ![]const m.context.
 
 fn retryStatus(r: *Runtime, attempt: u8, max: u8, ms: u32, f: provider.segment.Failure) !void {
     var reason_buf: [80]u8 = undefined;
-    const reason = try f.describe(&reason_buf);
+    const reason = try f.describe(&reason_buf, false);
     const msg = try std.fmt.bufPrint(&r.retry_buf, "retry {d}/{d} in {d}ms ({s})", .{ attempt, max, ms, reason });
     try r.set(.{ .working = .{ .msg = msg } });
     try r.report(.{ .retrying = .{
@@ -1354,12 +1354,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                     switch (d) {
                         .canceled => return error.Canceled,
                         .stop, .incomplete => {
-                            r.provider_error = if (full and snap.background.len != 0 and !failure.why.handshake and
-                                (failure.why.kind == .http or failure.why.kind == .remote) and failure.why.status == 400)
-                            blk: {
-                                var why: [80]u8 = undefined;
-                                break :blk try std.fmt.bufPrint(&r.retry_buf, "{s} · developer replay", .{try failure.why.describe(&why)});
-                            } else try failure.why.describe(&r.retry_buf);
+                            r.provider_error = try failure.why.describe(&r.retry_buf, full and snap.background.len != 0);
                             if (failure.why.partial or d == .incomplete) {
                                 try nodes.append(a, .{ .model_turn = failure.partial });
                                 try r.reportCommit(try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds()));
