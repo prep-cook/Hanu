@@ -552,3 +552,37 @@ test "Messages M3: replay joined thinking bytes with the recorded signature" {
     try t.expectEqualStrings("5e5e1b781d495f9e8e99d09c89ac6cef10603e50e5f8cffc55bac7985c037f0f", &m.BlobHash.of(block.get("thinking").?.string).hex());
     try t.expectEqualStrings("dbf11c3eea54a1d58de342e14d5e1c4ea85b3388566d0862e9ce001453922ca5", &m.BlobHash.of(block.get("signature").?.string).hex());
 }
+
+test "Messages reject message_delta inside an open block" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s = try request(ar.allocator());
+    _ = try feed(&s, start);
+    _ = try feed(&s, text_start);
+    try t.expectError(error.InvalidFinish, feed(&s,
+        \\{"type":"message_delta","delta":{"stop_reason":"end_turn"}}
+    ));
+}
+
+test "Messages reject conflicting stop reasons across deltas" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s = try request(ar.allocator());
+    _ = try feed(&s, start);
+    _ = try feed(&s,
+        \\{"type":"message_delta","delta":{"stop_reason":"refusal"}}
+    );
+    try t.expectError(error.InvalidFinish, feed(&s,
+        \\{"type":"message_delta","delta":{"stop_reason":"end_turn"}}
+    ));
+}
+
+test "Messages reject empty redacted thinking data" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s = try request(ar.allocator());
+    _ = try feed(&s, start);
+    try t.expectError(error.InvalidBlock, feed(&s,
+        \\{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":""}}
+    ));
+}
