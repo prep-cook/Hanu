@@ -61,7 +61,7 @@ pub const Block = struct {
     staged: bool = false,
     incomplete: bool = false,
     edit_warning: bool = false,
-    /// The level of a log line shown as an effects cell.
+    /// An effects cell that shows a log line, painted by its level.
     level: ?std.log.Level = null,
     // Queued calls past the first two fold into one `+N queued` row on the
     // first hidden one (`more`); the rest take no rows.
@@ -448,8 +448,13 @@ pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
             b.doc.paint(pal, out, y, row, .{ .fg = pal.text }, c.links);
         },
         .effects => {
-            if (k == 0) _ = pal.write(w, y, 0, kit.glyph.warn, .{ .fg = pal.@"error" });
-            b.doc.paint(pal, out, y, row, .{ .fg = pal.@"error" }, c.links);
+            const fg = if (b.level) |level| switch (level) {
+                .err => pal.@"error",
+                .warn => pal.warning,
+                .info, .debug => pal.muted,
+            } else pal.@"error";
+            if (k == 0) _ = pal.write(w, y, 0, kit.glyph.warn, .{ .fg = fg });
+            b.doc.paint(pal, out, y, row, .{ .fg = fg }, c.links);
         },
         .background => {
             if (k == 0) _ = pal.write(w, y, 0, kit.glyph.task, .{ .fg = pal.muted });

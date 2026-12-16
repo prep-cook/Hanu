@@ -3016,6 +3016,30 @@ test "one visible row excludes a call below it and narrow labels keep their fact
     try t.expect(mem.find(u8, try rowText(a, w, 5), "!OK") != null);
 }
 
+test "a log line is painted by its level: warning, error, or muted" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const pal = ui.palette();
+    const Case = struct { level: std.log.Level, text: []const u8, fg: v.Color };
+    for ([_]Case{
+        .{ .level = .warn, .text = "warning: API unconfirmed; assuming Responses", .fg = pal.warning },
+        .{ .level = .err, .text = "error: background shutdown: Canceled", .fg = pal.@"error" },
+        .{ .level = .info, .text = "info: fixture", .fg = pal.muted },
+    }) |case| {
+        ui.clearHistory();
+        try ui.logLine(.{ .level = case.level, .text = case.text });
+        const w = try testWindow(a, 80, 4);
+        try ui.transcript(a, w, 0);
+        try t.expectEqualStrings("▲", w.readCell(0, 0).?.char.grapheme);
+        try t.expectEqual(case.fg, w.readCell(0, 0).?.style.fg);
+        try t.expectEqual(case.fg, w.readCell(2, 0).?.style.fg);
+        try t.expectEqualStrings(case.text, mem.trimEnd(u8, try rowText(a, theme.strip(w, 2, 78), 0), " "));
+    }
+}
+
 test "startup notices sit under the header, indented like other cells, once" {
     const t = std.testing;
     const Observer = struct {
