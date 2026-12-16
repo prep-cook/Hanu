@@ -1150,6 +1150,8 @@ pub fn event(s: *App, e: input.Event) !void {
                 break :blk act;
             };
             if (modal) |action| {
+                // A closed /usage panel leaves no Stats read behind; joined outside the lock it takes.
+                if (action == .close) s.usage_load.cancel(s.io);
                 if (action == .rewind) _ = try s.ctl(.{ .rewind = action.rewind });
                 if (picked) |act| try s.sessionAction(act);
                 return; // never forward modal keys (including Esc) to the editor/runtime
@@ -4309,4 +4311,27 @@ test "/cost opens /usage as a bottom panel; Stats reads every project's sessions
     try t.expect(std.mem.find(u8, stats, "* no price for free; set it in the model catalog") != null);
     try t.expect(std.mem.find(u8, stats, "1 session unreadable") != null);
     try t.expectEqual(Overlay.Action.close, try s.overlay.?.key(.{ .codepoint = v.Key.escape }, false));
+}
+
+test "closing /usage cancels and joins the Stats read" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    const cur = try tmp.dir.createDirPathOpen(t.io, "sessions/alpha/cur", .{});
+    defer cur.close(t.io);
+    var opts = edit_opts;
+    opts.session_id = "cur";
+    var r = try rt.init(t.allocator, t.io, cur, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    r.observer = s.observer();
+    try s.decoder.feed(&s, "/usage\r");
+    try t.expect(s.overlay != null and s.usage_load.token.load(.acquire) != null);
+    try s.decoder.feed(&s, "q");
+    try t.expect(s.overlay == null);
+    // Joined: no read outlives the panel.
+    try t.expect(s.usage_load.token.load(.acquire) == null);
 }
