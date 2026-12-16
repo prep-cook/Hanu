@@ -1898,6 +1898,29 @@ test "invalid, oversized, symlink and nonregular entries make child spend unknow
     try t.expect(r.costs().total == null);
 }
 
+test "a valid 4096-byte ledger report becomes unknown with one extra JSON space" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(a);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", ledgerOpts, false, .{});
+    defer r.deinit();
+    try childReport(a, &r, 1, &r.run_id, 7, 2);
+    const dir = try Io.Dir.openDirAbsolute(t.io, r.ledger_path, .{});
+    defer dir.close(t.io);
+    const name = "00000000000000000000000000000001.json";
+    // The bounded reader returns only the first 4096 bytes. Keep that prefix valid.
+    var bytes: [4097]u8 = @splat(' ');
+    _ = try dir.readFile(t.io, name, &bytes);
+    try dir.writeFile(t.io, .{ .sub_path = name, .data = bytes[0..4096] });
+    try t.expectEqual(@as(?u64, 9), r.costs().children);
+    try dir.writeFile(t.io, .{ .sub_path = name, .data = &bytes });
+    try t.expectEqual(@as(?u64, null), r.costs().children);
+}
+
 test "ledger truncation keeps a soft subtotal but blocks the next hard send" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -2936,6 +2959,33 @@ pub fn testWatches(r: *Runtime, commands: []const []const u8) !void {
     try r.session.markIntent(g, .{ .call_id = call_id });
     const reg = try r.session.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = call_id, .args = .{ .command = "register" } }} } }, .{ .tool_exec = .{ .call_id = call_id, .exit_code = 0 } } }, 0);
     r.activate(&plan, reg.head);
+}
+
+test "background Bash inherits the timeout remaining at launch" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var clock = t.io.vtable.*;
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
+    defer r.deinit();
+    // Freeze the runtime clock only. The worker keeps the session's real clock.
+    clock.now = struct {
+        fn now(_: ?*anyopaque, _: Io.Clock) Io.Timestamp {
+            return .fromNanoseconds(10 * std.time.ns_per_s);
+        }
+    }.now;
+    r.io.vtable = &clock;
+    r.started_ms = 0;
+    r.opts.limits.timeout_ms = 30000;
+    try testWatches(&r, &.{"printf '%s' \"$HANU_TIMEOUT\""});
+    const slot = &r.slots[0];
+    slot.awaitWorker();
+    try t.expectEqual(0, slot.result.?.exit_code.?);
+    var buf: [32]u8 = undefined;
+    try t.expectEqualStrings("20s", try tmp.dir.readFile(t.io, slot.result.?.archive.?, &buf));
 }
 
 test "lost background evidence frees joined storage but retains unknown until human ack" {
