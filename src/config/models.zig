@@ -388,6 +388,8 @@ pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Tex
             return d.conflict(src.api.?, null, "api chat_completions needs a profile", .{});
         if (e.profile != null and e.api != .chat_completions)
             return d.conflict(src.profile.?, src.api, "profile requires api chat_completions", .{});
+        if (e.max_tokens != null and e.api != .messages)
+            return d.conflict(src.max_tokens.?, src.api, "max_tokens requires api messages", .{});
         for (e.efforts orelse &.{}) |level| {
             if (!e.validEffort(level))
                 return d.conflict(src.efforts.?, src.api, "effort \"{t}\" is not valid for api {t}", .{ level, e.api.? });

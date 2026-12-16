@@ -745,6 +745,34 @@ test "catalog validates API profile pairs and effort sets after overlay" {
     }
 }
 
+fn expectMaxTokensError(entry: []const u8, reason: []const u8) !void {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    const raw = try a.print("{{\"version\":1,\"models\":{{\"m\":{s}}}}}", .{entry});
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data = raw });
+    var diag: ?config.models.CatalogDiagnostic = null;
+    try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, null, "", &diag));
+    try t.expect(mem.endsWith(u8, diag.?.raw, reason));
+}
+
+test "max_tokens is invalid on Responses models" {
+    try expectMaxTokensError("{\"max_tokens\":1,\"api\":\"responses\"}", "max_tokens requires api messages");
+}
+
+test "max_tokens is invalid on Chat models" {
+    try expectMaxTokensError("{\"api\":\"chat_completions\",\"profile\":\"glm\",\"max_tokens\":1}", "max_tokens requires api messages");
+}
+
+test "max_tokens on Messages models must be a nonzero u32" {
+    inline for (.{ "0", "-1", "\"1\"", "4294967296" }) |bad| {
+        try expectMaxTokensError("{\"api\":\"messages\",\"max_tokens\":" ++ bad ++ "}", "max_tokens: expected a nonzero unsigned 32-bit integer");
+    }
+}
+
 test "reserved credential headers cannot be supplied as extra headers" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
