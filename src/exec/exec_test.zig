@@ -717,7 +717,23 @@ test "turn diff omits preexisting oversized files unless their metadata changes"
     try t.expectEqual(0, (try r.change("git add .; git commit -qm unchanged")).files.len);
 }
 
-test "turn diff and handoff run no repository helpers and leave .git byte-identical" {
+test "gitState uses direct status and preserves staged rename detection" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run(
+        \\echo before > old; git add old; git commit -qm initial; git mv old new
+        \\printf '#!/bin/sh\ncase " $* " in *" init "*) exit 1;; esac\nexec "%s" "$@"\n' "$(command -v git)" > git
+        \\chmod +x git
+    );
+    const a = r.arena.allocator();
+    try r.env.put("PATH", try a.print("{s}:{s}", .{ r.cwd, r.env.get("PATH").? }));
+    const state = try bash.gitState(a, t.io, &r.env, r.cwd, null);
+    try t.expectEqualStrings("R", state.dirty.get("new").?.status);
+    try t.expect(!state.dirty.contains("old"));
+}
+
+test "turn diff runs no repository helpers and leaves .git byte-identical" {
     var r: Repo = undefined;
     try r.init();
     defer r.deinit();
@@ -742,10 +758,7 @@ test "turn diff and handoff run no repository helpers and leave .git byte-identi
     const before = try r.shell(checksum);
     try r.env.put("GIT_DIR", "/nonexistent");
     try r.env.put("GIT_INDEX_FILE", "/nonexistent/index");
-    const a = r.arena.allocator();
-    const handoff = try bash.gitState(a, t.io, &r.env, r.cwd, null);
     const files = (try r.change("echo later > f")).files;
-    _ = try bash.gitState(a, t.io, &r.env, r.cwd, handoff);
     try t.expectEqual(1, files.len);
     try t.expect(mem.find(u8, files[0].hunks, "-dirty\n+later") != null);
     try r.run("! compgen -G 'ran-*'");
@@ -916,7 +929,7 @@ test "turn diff rejects a non-worktree and times out even when git closes stdout
     r.cwd = "/tmp";
     try r.expectFailure("not a Git work tree");
     r.cwd = cwd;
-    try r.run("printf '#!/bin/sh\nexec >&-\nexec sleep 5\n' > git; chmod +x git");
+    try r.run("printf '#!/bin/sh\ntrap \"\" TERM\nexec >&-\nexec sleep 5\n' > git; chmod +x git");
     try r.env.put("PATH", try r.arena.allocator().print("{s}:{s}", .{ cwd, r.env.get("PATH").? }));
     const start = Io.Clock.awake.now(t.io);
     try r.expectFailure("timeout");

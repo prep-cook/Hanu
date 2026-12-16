@@ -44,7 +44,7 @@ autocrlf: bool = false,
 
 /// All bytes belong to the caller's arena. Call deinit even if finish is skipped.
 pub fn start(a: A, io: Io, base: *const Map, cwd: Str) !Diff {
-    var s = try Scan.init(a, io, base, cwd, false);
+    var s = try Scan.init(a, io, base, cwd);
     var d = try s.prepare(base);
     errdefer d.deinit();
     d.tree = try s.snapshot(&d, "start");
@@ -54,7 +54,7 @@ pub fn start(a: A, io: Io, base: *const Map, cwd: Str) !Diff {
 
 /// Compare against the current worktree, not the current index or the old HEAD.
 pub fn finish(d: *Diff) !Files {
-    var s = Scan.init(d.a, d.io, d.base, d.cwd, false) catch |err| return if (err == error.NotWorktree) error.RepositoryChanged else err;
+    var s = Scan.init(d.a, d.io, d.base, d.cwd) catch |err| return if (err == error.NotWorktree) error.RepositoryChanged else err;
     if (!eq(u8, d.root, s.root) or !eq(u8, d.objects, s.objects) or !eq(u8, d.format, s.format)) return error.RepositoryChanged;
     const tree = try s.snapshot(d, "end");
     const files = try s.compare(d, tree);
@@ -124,7 +124,7 @@ pub fn deinit(d: *Diff) void {
     d.parent.close(d.io);
 }
 
-pub fn environment(a: A, base: *const Map) !Map {
+fn environment(a: A, base: *const Map) !Map {
     var env = Map.init(a);
     var it = base.iterator();
     while (it.next()) |kv| {
@@ -140,14 +140,13 @@ fn inside(path: Str, root: Str) bool {
     return eq(u8, root, "/") or (std.mem.startsWith(u8, path, root) and (path.len == root.len or path[root.len] == '/'));
 }
 
-/// Shared discovery and private status probe. Handoff keeps its per-command deadline.
-pub const Scan = struct {
+const Scan = struct {
     a: A,
     io: Io,
     cwd: Str,
     env: Map,
     source: Map = undefined,
-    deadline: ?Io.Clock.Timestamp,
+    deadline: Io.Clock.Timestamp,
     root: Str = "",
     objects: Str = "",
     index: Str = "",
@@ -159,12 +158,14 @@ pub const Scan = struct {
 
     fn check(s: *Scan) !void {
         try s.io.checkCancel();
-        if (s.deadline) |limit| if (limit.durationFromNow(s.io).raw.toNanoseconds() <= 0) return error.Timeout;
+        if (s.deadline.durationFromNow(s.io).raw.toNanoseconds() <= 0) return error.Timeout;
     }
 
-    pub fn run(s: *Scan, dir: Str, args: []const Str, options: bash.GitOptions) !Str {
+    fn run(s: *Scan, dir: Str, args: []const Str, options: bash.GitOptions) !Str {
         try s.check();
-        const prefix = try bash.gitPrefix(s.a, s.io, &s.env, dir);
+        const prefix = (try bash.gitPrefix(s.a, s.io, &s.env, dir)) ++ .{
+            "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "--no-pager", "--literal-pathspecs",
+        };
         var argv: [32]Str = undefined;
         @memcpy(argv[0..prefix.len], &prefix);
         @memcpy(argv[prefix.len..][0..args.len], args);
@@ -188,8 +189,8 @@ pub const Scan = struct {
         return if (eq(u8, s.format, "sha1")) 40 else 64;
     }
 
-    pub fn init(a: A, io: Io, base: *const Map, cwd: Str, handoff: bool) !Scan {
-        var s: Scan = .{ .a = a, .io = io, .cwd = cwd, .deadline = if (handoff) null else bash.gitDeadline(io), .env = try environment(a, base) };
+    fn init(a: A, io: Io, base: *const Map, cwd: Str) !Scan {
+        var s: Scan = .{ .a = a, .io = io, .cwd = cwd, .deadline = bash.gitDeadline(io), .env = try environment(a, base) };
         const paths = s.run(cwd, &.{ "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "objects", "--git-path", "index", "--git-path", "info/exclude", "--show-object-format" }, .{}) catch |err| switch (err) {
             error.GitProbeFailed => return error.NotWorktree,
             else => return err,
@@ -207,13 +208,11 @@ pub const Scan = struct {
             else => return err,
         };
         s.excludes_file = std.mem.trimEnd(u8, excludes, "\n");
-        if (!handoff) {
-            const crlf = s.run(cwd, &.{ "config", "--type=bool-or-str", "--get", "core.autocrlf" }, .{}) catch |err| switch (err) {
-                error.GitProbeFailed => "",
-                else => return err,
-            };
-            s.autocrlf = eq(u8, crlf, "true\n") or std.ascii.eqlIgnoreCase(crlf, "input\n");
-        }
+        const crlf = s.run(cwd, &.{ "config", "--type=bool-or-str", "--get", "core.autocrlf" }, .{}) catch |err| switch (err) {
+            error.GitProbeFailed => "",
+            else => return err,
+        };
+        s.autocrlf = eq(u8, crlf, "true\n") or std.ascii.eqlIgnoreCase(crlf, "input\n");
         s.source = try s.env.clone(a);
         try s.env.put("GIT_CONFIG_NOSYSTEM", "1");
         try s.env.put("GIT_CONFIG_GLOBAL", "/dev/null");
@@ -221,7 +220,7 @@ pub const Scan = struct {
         return s;
     }
 
-    pub fn prepare(s: *Scan, base: *const Map) !Diff {
+    fn prepare(s: *Scan, base: *const Map) !Diff {
         const io = s.io;
         var buf: [64]u8 = undefined;
         const top = scratch(&buf);
@@ -261,7 +260,7 @@ pub const Scan = struct {
         return .{ .a = s.a, .io = io, .cwd = s.cwd, .base = base, .root = s.root, .objects = s.objects, .format = s.format, .path = path, .parent = parent, .dir = dir };
     }
 
-    pub fn status(s: *Scan, d: *Diff, truncated: ?*bool) !Str {
+    fn status(s: *Scan, d: *Diff) !Str {
         const p = d.path;
         try s.env.put("GIT_DIR", try s.a.print("{s}/repo", .{p}));
         try s.env.put("GIT_OBJECT_DIRECTORY", try s.a.print("{s}/repo/objects", .{p}));
@@ -278,7 +277,7 @@ pub const Scan = struct {
         try s.env.put("GIT_WORK_TREE", s.root);
         defer _ = s.env.swapRemove("GIT_WORK_TREE");
         const argv = [_]Str{ "-c", try s.a.print("core.excludesFile={s}", .{s.excludes_file}), "-c", "core.bare=false", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all", "--no-renames" };
-        return s.run(s.root, argv[if (s.excludes_file.len == 0) @as(usize, 2) else 0..], .{ .truncated = truncated }) catch |err| switch (err) {
+        return s.run(s.root, argv[if (s.excludes_file.len == 0) @as(usize, 2) else 0..], .{}) catch |err| switch (err) {
             error.GitOutputTooLong => return error.TooManyPaths,
             else => return err,
         };
@@ -396,7 +395,7 @@ pub const Scan = struct {
 
     fn snapshot(s: *Scan, d: *Diff, name: Str) !Str {
         if (eq(u8, name, "start")) d.autocrlf = s.autocrlf;
-        const rows = try s.status(d, null);
+        const rows = try s.status(d);
         if (rows.len != 0 and rows[rows.len - 1] != 0) return error.InvalidGitOutput;
         try s.env.put("GIT_INDEX_FILE", try s.a.print("{s}/{s}", .{ d.path, name }));
         _ = try s.run(d.path, &.{ "read-tree", s.head orelse "--empty" }, .{});
