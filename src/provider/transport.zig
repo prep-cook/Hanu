@@ -115,7 +115,7 @@ const Exchange = struct {
             .none => {},
             .notice => |n| x.obs.emit(n),
             .completed => |v| x.result = .{ .complete = v },
-            .failed => |c| x.fail(.{ .kind = if (c.incomplete) .incomplete else .remote, .code = c.code, .status = c.status }),
+            .failed => |c| x.fail(.{ .kind = if (c.incomplete) .incomplete else .remote, .code = c.code, .status = c.status, .excerpt = c.excerpt }),
         }
         x.advance(io);
     }
@@ -426,12 +426,16 @@ pub const Session = struct {
             while (it.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "Retry-After")) {
                 why.retry_after = seg.retryAfter(h.value, @divFloor(Io.Clock.real.now(io).toMilliseconds(), 1000), s.opts.policy.max_delay_ms);
             };
-            // Authentication, permission and missing routes are definitive at the head.
-            // Never wait for their (possibly unending) body or reinterpret them as a connect timeout.
-            if (why.status == 401 or why.status == 403 or why.status == 404 or why.status == 422) return .{ .failed = why };
+            // Never wait for a body or reinterpret a code on a definitive rejection.
+            const definitive = why.status == 401 or why.status == 403 or why.status == 404 or why.status == 422;
+            if (definitive) {
+                const len = o.head.content_length orelse return .{ .failed = why };
+                if (o.head.transfer_encoding != .none or len > o.req.reader.in.bufferedLen()) return .{ .failed = why };
+            }
             var buf: [2048]u8 = undefined;
             const error_body = resp.reader(&buf).allocRemaining(tmp, .limited(65536)) catch "";
-            why.code = switch (s.opts.api) {
+            why.excerpt = .fromBody(tmp, error_body);
+            if (!definitive) why.code = switch (s.opts.api) {
                 .responses => codec.httpError(tmp, error_body),
                 .chat_completions => chat.httpError(tmp, error_body),
             };

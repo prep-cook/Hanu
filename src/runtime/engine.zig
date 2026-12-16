@@ -334,7 +334,7 @@ held: bool = false,
 park_through: u64 = 0,
 exiting: std.atomic.Value(bool) = .init(false),
 steered: usize = 0,
-retry_buf: [160]u8 = undefined,
+retry_buf: [provider.segment.Failure.description_limit + 40]u8 = undefined,
 provider_error: ?[]const u8 = null,
 budget: m.Budget,
 
@@ -966,7 +966,7 @@ fn loadBlobs(r: *Runtime, a: A, rows: []const m.context.Row) ![]const m.context.
 }
 
 fn retryStatus(r: *Runtime, attempt: u8, max: u8, ms: u32, f: provider.segment.Failure) !void {
-    var reason_buf: [80]u8 = undefined;
+    var reason_buf: [provider.segment.Failure.description_limit]u8 = undefined;
     const reason = try f.describe(&reason_buf, false);
     const msg = try std.fmt.bufPrint(&r.retry_buf, "retry {d}/{d} in {d}ms ({s})", .{ attempt, max, ms, reason });
     try r.set(.{ .working = .{ .msg = msg } });

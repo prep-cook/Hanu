@@ -125,7 +125,7 @@ pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
 
 pub const FailureCode = common.FailureCode;
 
-const Fault = struct { code: ?[]const u8 = null, type: ?[]const u8 = null };
+const Fault = struct { message: std.json.Value = .null, code: ?[]const u8 = null, type: ?[]const u8 = null };
 
 // Responses has no billed writes. Never decode the internal write count from the wire.
 const ResponseUsage = struct {
@@ -333,7 +333,13 @@ pub const Stream = struct {
         if (incomplete or eq(u8, p.type, "response.failed") or eq(u8, p.type, "error")) {
             s.finished = true;
             if (p.response) |r| if (r.usage) |u| s.recordUsage(u.normalized());
-            return .{ .failed = .{ .code = code(if (p.@"error" != null) p.@"error" else if (p.response) |r| r.@"error" else null, p.code), .status = p.status orelse 0, .incomplete = incomplete } };
+            const fault = p.@"error" orelse if (p.response) |r| r.@"error" else null;
+            return .{ .failed = .{
+                .code = code(fault, p.code),
+                .status = p.status orelse 0,
+                .incomplete = incomplete,
+                .excerpt = if (fault) |f| .fromMessage(f.message) else .{},
+            } };
         }
         const reasoning = eq(u8, p.type, "response.reasoning_summary_text.delta");
         if (reasoning or eq(u8, p.type, "response.output_text.delta")) {

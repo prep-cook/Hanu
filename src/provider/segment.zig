@@ -3,6 +3,7 @@
 const std = @import("std");
 const codec = @import("codec.zig");
 const Wire = codec.Wire;
+const Excerpt = @import("common.zig").Excerpt;
 
 pub const Mode = enum { auto, ws, sse };
 
@@ -30,15 +31,20 @@ pub const Failure = struct {
     retry_after: ?u32 = null,
     close_code: u16 = 1006,
     partial: bool = false,
+    excerpt: Excerpt = .{},
+
+    pub const description_limit = 80 + Excerpt.limit;
 
     pub fn describe(f: Failure, buf: []u8, background: bool) ![]const u8 {
         const label = if (f.code != .unknown) @tagName(f.code) else @tagName(f.kind);
         if (f.kind == .closed) return std.fmt.bufPrint(buf, "{s} {d}", .{ label, f.close_code });
+        const message = f.excerpt.bytes[0..f.excerpt.len];
+        const sep = if (message.len == 0) "" else ": ";
         if (f.status != 0) {
             const developer = background and !f.handshake and (f.kind == .http or f.kind == .remote) and f.status == 400;
-            return std.fmt.bufPrint(buf, "http {d}{s}", .{ f.status, if (developer) " · developer replay" else "" });
+            return std.fmt.bufPrint(buf, "http {d}{s}{s}{s}", .{ f.status, sep, message, if (developer) " · developer replay" else "" });
         }
-        return std.fmt.bufPrint(buf, "{s}", .{label});
+        return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ label, sep, message });
     }
 };
 

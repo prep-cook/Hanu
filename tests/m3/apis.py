@@ -285,19 +285,19 @@ def failures(model):
             check(body, model)
             if i == 1:
                 if case == '400':
-                    return Reject(400, {'error': {'type': 'content_filter', 'message': PRIVATE}})
+                    return Reject(400, {'error': {'type': 'content_filter', 'message': 'invalid input', 'data': PRIVATE}})
                 if case == 'quota':
-                    return Reject(429, {'error': {'type': 'quota', 'message': PRIVATE}})
+                    return Reject(429, {'error': {'type': 'quota', 'message': 'quota exceeded', 'data': PRIVATE}})
                 if case == 'invalid':
                     batch[-1]['usage']['prompt_tokens_details']['cache_write_tokens'] = 8
                     return batch + ['[DONE]'], False
                 if case in ('429', '401', '402'):
                     # A retryable body code must not override a permanent HTTP status.
                     code = dict(type='rate_limit_reached_error') if model == KIMI else dict(code='1302')
-                    return Reject(int(case), {'error': dict(message=PRIVATE, **code)}, 1)
+                    return Reject(int(case), {'error': dict(message='try later', data=PRIVATE, **code)}, 1)
                 if case == 'remote':
                     code = dict(type='engine_overloaded_error') if model == KIMI else dict(code='1305')
-                    return [{'error': dict(message=PRIVATE, **code)}], False
+                    return [{'error': dict(message='try later', data=PRIVATE, **code)}], False
                 if case == 'filter':
                     return batch + [chunk({}, 'content_filter' if model == KIMI else 'sensitive'), '[DONE]'], False
                 return ([] if case == 'early' else batch), True
@@ -317,7 +317,11 @@ def failures(model):
             retries = [r['retrying'] for r in rows if 'retrying' in r]
             assert len(retries) == int(not failed)
             if case == '429':
-                assert retries[0]['wait_ms'] == 1000 and '429' in retries[0]['reason']
+                assert retries[0]['wait_ms'] == 1000 and retries[0]['reason'] == 'http 429: try later'
+            if case == 'remote':
+                assert retries[0]['reason'] == 'overloaded: try later'
+            if case == '400':
+                assert rows[-1]['result']['error_detail'] == 'http 400: invalid input'
             if failed:
                 assert not ctx and lab.posts == 1 and not list((sd / 'blobs').iterdir())
                 if case in ('400', '401', '402'):
