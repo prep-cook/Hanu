@@ -1,0 +1,58 @@
+# 1. Layers and forbidden imports
+
+`build.zig` enforces module imports at compile time. It cannot check which fields a caller reads. Arrows point to dependencies.
+
+```mermaid
+graph TB
+    subgraph L3["L3 · Application and frontends"]
+        MAIN[hanu_app] --> CFG[config]
+        MAIN --> TUI[tui]
+        MAIN --> HEAD[headless]
+        TUI --> TP[term_proto]
+        HEAD --> TP
+    end
+    subgraph L2["L2 · Control"]
+        ENG[hanu_runtime]
+    end
+    subgraph L1["L1 · Data planes"]
+        STR[hanu_store]
+        PROV[hanu_provider]
+        EXEC[hanu_exec]
+        MCP[hanu_mcp]
+    end
+    subgraph L0["L0 · Model"]
+        MOD[hanu_model]
+    end
+    MAIN --> ENG
+    MAIN --> PROV
+    MAIN --> MCP
+    CFG --> PROV
+    CFG --> MOD
+    TUI --> ENG
+    TUI --> MOD
+    HEAD --> ENG
+    HEAD --> MOD
+    TP --> MOD
+    ENG --> STR
+    ENG --> PROV
+    ENG --> EXEC
+    ENG --> MOD
+    STR --> MOD
+    PROV --> MOD
+    EXEC --> MOD
+```
+
+| Layer | Responsibility | Boundary |
+|---|---|---|
+| L0 | Closed types, strongly typed IDs, `EventTree`, pure projection and validation, shell and meter snapshots, prompt | `std` only. No external I/O or `std.Io` handle. `std.Io.Writer.fixed` formats bytes in memory. |
+| L1 | Independent I/O modules with narrow `Opts` values | No peer imports or `config`. Only `store` manages the persisted tree. `hanu_mcp` uses only `std`. |
+| L2 | One bounded mailbox (`Mail`), epoch fencing, inline `reconcileTo()`, steering and background tasks | The runtime alone derives `ProgramStatus` and notifies observers synchronously. |
+| L3 | Configuration, catalog and Skills lookup, wiring, terminal protocol and both frontends | Never send network requests, launch tools or mutate `EventTree` directly. Only `tui` imports `libvaxis`. |
+
+Keep API fields (`response_id`, `segment_id`, `previous_response_id`, `prompt_cache_key`, `encrypted_content`, `reasoning_content`), HTTP/WS details, `libvaxis` types and terminal escapes out of L0 and L2. `tui` and `headless` share the runtime and `term_proto`. The core has no `if (is_tui)` branches.
+
+## Performance exception
+
+`L1 exec/sink.zig` is the only approved exception (`KEEP(perf-exemption)`). Both pipes read directly into the preview ring. Streaming previews and truncated model output use the same collector. [§6.1](6-invariants.md#61-resource-limits) bounds only its payload, not all memory per call.
+
+`L3 tui` needs no exception for `frame.reset(.retain_capacity)` or caching line wraps by width.

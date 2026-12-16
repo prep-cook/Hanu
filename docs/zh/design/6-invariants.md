@@ -1,0 +1,54 @@
+<a id="6-limits-and-invariants"></a>
+# 6. 上限与不变量
+
+<a id="61-resource-limits"></a>
+## 6.1 资源上限
+
+| 模块 | 资源 | 上界 | 边界行为 |
+|---|---|---|---|
+| L0 `feedback` | 批末 `cwd`（含前导空格）/ 拒绝诊断正文 | 各 `256 B` | 转义后的路径超限时使用 `cwd=?`。诊断回退为短错误码。 |
+| L2 `engine` | 邮箱 / Steering | `256` 个事件 / `16` 条消息 | 丢弃预览以预留空间给控制和 worker 退出事件。满时拒绝 Steering 并给出通知。 |
+| Worker ledger | 每次父进程扫描的报告数 / 文件大小 | `256` / `4 KiB` | 读取普通文件，不跟随符号链接。无效、超大或不可读报告使合计未知。扫描溢出时发出警告，并在 limit 事件和交接记录中设置 `ledger_truncated:true`。软限制使用小计。硬限制将其视为未知。 |
+| L3 无界面 JSON | stdin 行 / 待处理 FIFO | 每行 `256 KiB`，解码后的用户文本 `64 KiB` / `16` 行加一行前瞻 | 用诊断拒绝超大输入。满时暂存下一条非取消行，不丢弃。 |
+| L3 heartbeat | 静默间隔 / 行 | `1 s`–`1 h` / `256 B` | 跳过陈旧轮次、忙锁、已缓冲输出或失败的零时长 `POLLOUT` 检查。只做一次原始写入，不重试，也不改变描述符模式。 |
+| 无界面交接 | 命令 / 路径 / Git 探测 / 交接说明 | 最近 200 / 200 / 各 64 KiB 和 2 s / 32 KiB | 报告 `commands_omitted` 和 `truncated`。按 UTF-8 边界截断交接说明并追加 `[truncated]`。 |
+| L2 auto-wake | 每人类周期的逻辑请求数，不受运行上限影响 | 6 个请求、1 个合并提示、3 个快退时间戳 | 第 6 次请求可以闭合已授权的工具。达到上限或熔断时，拒绝新的自动 `watch`。对没有跟进的批次，清除 WS 前缀并在下一次人类轮次重放。 |
+| L2 后台槽 | 预留 + 活动 + 未结算 `<= 4`，无等待队列 | 命令 UTF-8 `<= 4096 B`，必需 `--timeout-s`（`1..86400`）；每次调用 `<= 16` 个操作，每批 `<= 64` 个，state/staging `<= 8/64 KiB` | 每项预留 `128 B` 投影空间。每份归档允许 `<= 64 MiB`（并发上限 `256 MiB`）。4 个采集器共占 `192 KiB`（含前台为 `240 KiB`），不含快照、栈和历史归档。 |
+| L2 `engine` | 轮次扫描 / 邮箱回执 | 一个采集 worker 和一份自有结果 | 若首次派发工具或闭合时基线仍在运行，报告 `scan incomplete`。进入下一轮或导航前，在原 head 取消未完成工作。复用前回收，退出时在输出后排空。 |
+| L1 `exec/turn_diff` | 每个端点 / Git stdout / 脏路径 / 脏数据 | awake 时钟 `2 s` / 每条命令 `64 KiB` / `1,024` / `16 MiB` | 拒绝不完整状态。超时、路径或字节超限、Git 错误和竞争使快照不可用。每批最多对 512 个临时文件计算哈希。 |
+| L1 `exec/turn_diff` | 文件大小 / 补丁 / 补丁合计 / 列表 | 每侧 `1 MiB` / `64 KiB` / `256 KiB` / `200` 个文件。原始元数据和编码后的元数据各限 `64 KiB`。 | 对超大脏文件比较大小、修改时间和可执行位。将变化标为 `unknown`。省略大文件或二进制文件的内容。补丁溢出时保留计数，列表溢出时只保留完整条目。 |
+| L1 `exec/sink` | 采集器 payload，非进程 RSS | 固定 `48 KiB` = `4 KiB` head + `12 KiB` tail + `32 KiB` 预览环 | 超过 `16 KiB` 或 `200` 行时尝试归档原始字节。邮箱的 UTF-8 预览副本另计。 |
+| L1 `exec/bash` | 超时 / 候选 `env_delta` | 默认 `120 s`，最大 `86400 s` / `64 KiB`、`512` 项 | 超时或取消时：`SIGTERM(-pgid) -> 2s -> SIGKILL(-pgid) -> waitpid`。溢出 delta 整份丢弃，并保留上一份快照。 |
+| L3 `mcp` | 格式化 stdout | `4 MiB` | 先缓冲再打印。拒绝溢出，不输出残缺 JSON。SIGINT 和 SIGTERM 触发清理。 |
+| L3 config | `mcp_servers` | 每个配置文件 `64 KiB`，`16` 个服务 | 要求名称唯一并匹配 `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`。在联系服务前拒绝无效定义。 |
+| L1 `mcp` | 参数 / 单行 / 命令 stdout / 嵌套 / 列表 | `64 KiB` / `1 MiB` / `4 MiB` / `128` 层 / `32` 页和 `256` 个工具 | 拒绝溢出、无效 UTF-8 和格式错误的 base64。绝不截断 JSON。 |
+| MCP | 单调期限 | `ls` 和 `show` 为 `30 s`，`call` 为 `60 s` | 各服务共享一个期限，包括启动和协商。进展绝不延长它。[取消并回收](3-dataplanes.md#34-mcp-over-stdio-hanu_mcp)。 |
+| L1 `provider` | Bash `description` | `160 B` | 将连续控制字符和空白合并为一个空格。去掉首尾空白并在 UTF-8 边界截断。省略空 description。 |
+| L1 `provider` | 提供方流 | 每行 SSE 和每个事件 payload `1 MiB`；每条流的 payload 共 `16 MiB`；`1,024` 个输出项 | 溢出是协议错误。payload 大小计入 SSE `data` 字段之间的 LF 分隔符。 |
+| L1 `provider` | 重试 | `max_attempts <= 64`，`max_delay_ms <= 300000` | 回退和退避见[§3.2](3-dataplanes.md#retries-and-io)。 |
+| L1 `store` | 草稿和最终闭合投影 | `8 MiB` | 超大草稿在 `.rejected` 中只保留有界读取前缀。回滚见[§2.2](2-model.md#22-closed-history)。 |
+| L3 `config` | Skills 索引（不是扫描时间） | `64` 条 / 每条 `160` 个码点 | 排序去重。`hanu skill list` 对截断发出警告。 |
+
+<a id="62-recovery-and-side-effects"></a>
+## 6.2 恢复与副作用
+
+<a id="unknown-effects"></a>
+### 未知副作用
+
+崩溃后存在未决前台 intent 或无主的 `pending_bg` 表示 `EffectsUnknown`。阻止发送、换 head 和重新运行。绝不从 staging、未发布行、PID 或日志推断已完成。`start` 报告 `unknown_effects` / `unknown_bg` 和 `auto_rerun:false`。
+
+在使用 `/ack-effects` 前核实外部进程和工作区。确认会清除两类不确定性、推进 epoch、保留 `head` 且不撤销任何内容。绝不重复结算已发布结果。
+
+<a id="process-and-persistence-boundaries"></a>
+### 进程与持久化边界
+
+- V0 允许自主后台守护进程。若子进程显式脱离 PGID（例如通过 `setsid`），只回收仍在组内的后代，绝不回收无关的宿主机进程。
+- 只回退 `EventTree`、`working/context.jsonl`、`ShellSnapshot` 和 WS 链。在选择器中警告 Git 和工作区文件保持不变。
+- `cook-router` 重启或 `store: false` 缓存驱逐不能清除本地 `WorkingSnapshot` 或 `blobs/`。[全量重放](3-dataplanes.md#replay-and-segment-boundaries)要求有效的私有引用。
+- 硬运行上限不允许额外的模型轮次。最后一次尝试可能在用量到达前就已超过上限。上限是尽力而为的，无法防篡改。严格预算必须在网关执行。
+- 若用户设置了 worker 密钥，每条 Bash 命令都能读取它。环境变量过滤不是沙箱。Bash 子进程仍可在 Linux 通过 `/proc/<pid>/environ`、在 macOS 通过 `ps` 读取父进程环境。若模型把 worker 密钥复制到另一个导出变量，会话会将其记录在 `env_delta`。
+- 绝不重试丢失的 `tools/call` 回复。在命令诊断中标记 `effects_unknown`。在 stderr 按服务、方法和数字错误码报告 RPC 错误，绝不报告对端的消息或数据。
+
+| # | 故障 | 规则 |
+|---|---|---|
+| 12 | 终端停在原始模式或备用屏幕 | 退出、收到 SIGTERM 或 SIGHUP、按 `Ctrl+Z` 挂起，以及 `/resume` 重启前，都使用同一个[收尾函数](5.2-tui.md#terminal-lifecycle)。先收尾，再等待 worker 和后台槽结束。收尾忽略写入错误，不重复恢复行规程。发生 panic 时，vaxis 尽力重置基本模式。收到 SIGKILL 或终端已断开时，不保证恢复。 |

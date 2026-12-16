@@ -1,0 +1,85 @@
+# 4. Runtime and turn ownership (`hanu_runtime`)
+
+Workers post events to `Mail` (`runtime/queue.zig`). Only `engine.zig` dispatches and commits. After each foreground or background commit, the runtime reports `published` with the new head. `reconcileTo` never does, so frontends commit only published history.
+
+## Headless turns
+
+One JSON controller owns `Runtime.run`, `drainCommands`, meter resets and turn numbering. When `Runtime.run` succeeds and no cancel is pending, the controller calls `takeSteering()` under the turn lock. It takes only leading steering commands and continues the same turn if it finds any. Once the controller fixes the outcome, input during export belongs to the next turn. Under the same lock it writes `result` and clears the active flag. Pending navigation then runs in order. `reconciled` follows `result`.
+
+## Turn file capture
+
+Capture requires `Options.record_files` or `Observer.files`:
+
+- The first admitted Guard starts an asynchronous baseline scan at the launch path. Retries, steering and tool batches share it. The end scan starts when interactive `run` returns or the headless controller fixes the outcome. Neither result nor handoff waits for it.
+- Only the owner delivers files, and only for the last published foreground head on the current lineage, even for incomplete turns. Controls, background settlement and unpublished work have no file result.
+- The app binds `Options.record_files` to `Session.appendTurnFiles` ([§3.1](3-dataplanes.md#turn-file-records)). Capture adds no model input or JSON event. Startup removes abandoned, unlocked scan directories.
+
+### Worktree snapshots
+
+L1 `exec/turn_diff` pins Git HEAD separately at each endpoint and rechecks it before returning. A private repository reads source objects via `alternates`. Git status uses an index copy with the original mtime. A fresh index starts at HEAD and overlays only dirty worktree bytes, including nonignored untracked files and symlink text. Include concurrent edits and commits. Count a rename as deletion plus addition. Exclude submodules and nested repositories.
+
+Use launch `PATH`, ignore inherited `GIT_*` variables and disable hooks, fsmonitor, paging and automatic maintenance. The private repository runs no user filters, external diff or textconv. If Git conversion could change a blob on checkout, mark only that path `unknown` with reason `Git conversion`. Ordinary LF edits retain counts under `text=auto` or `text eol=lf`. Keep directories under `/tmp/hanu-diff-<uid>` owner-only, lock them during use and remove them after capture.
+
+## Background tasks and auto-wake
+
+The mailbox lock protects a 4-bit ready mask and 4 expected tokens. Reject stale generations before setting bits. Workers signal through a nonblocking wake pipe without touching Store or UI. At closed safe points the foreground owner joins workers, publishes results and frees slots outside the lock, leaving the foreground terminal queue alone. The UI takes over after the foreground worker exits.
+
+Before changing the head or exiting, stop foreground work and drop unpublished plans. Cancel and settle background tasks on the old branch. If settlement fails, leave `head` unchanged. `/segment` and foreground cancellation leave background tasks running.
+
+Auto-wake requires `Options.canTask()`. Arm it only after publishing real, non-blank human input, including the first message, a `/skill` expansion or steering. Start disarmed even on `--resume`. Cancel, `/segment`, navigation, exit and terminal provider errors clear hints and disarm. Never infer authorization from history, turn count or idle state.
+
+- Only a newly settled batch with at least one non-cancelled result can create a wake hint. Record the control epoch, published `head` and last item ID. Combine hints in the same epoch without queueing them. Any request covering the batch consumes the hint.
+- Priority: exit, cancel, navigation and `EffectsUnknown` as a group; human input; existing tool follow-up; a new hint. Check controls, `head`, credentials and budget both when idle and before opening a Guard. Only one owner may send.
+
+### Auto-wake budget
+
+`meta.json` persists `auto_used` (native integer `0..6`, default `0`) and `auto_tripped` (bool, default `false`). Validate both strictly before tail repair. Forks inherit both. Reset them only in the `meta.json` write that publishes a human turn. Clear the in-process rapid-exit window then too.
+
+`begin` charges each logical background request once before issuing a Ticket. Transport retries share the Guard. Failure and cancellation give no refund. Tool follow-ups in an auto turn keep charging until a human takes over. Human-turn follow-ups neither charge nor reset the budget.
+
+The rapid-exit breaker uses `.awake` monotonic completion order. Within one human cycle it trips on the 3rd distinct task lasting `<= 2,000 ms` in a sliding `10,000 ms` window.
+
+- Count normal and non-zero exits, signals, timeouts and explicit launch failures (as `0 ms`).
+- Exclude human-requested cancellations, revocations before start, duplicate notices, missing evidence and late reports of completions before reset.
+- Latch the breaker atomically with settlement. Suppress even the current auto-send. Cooldown, head navigation and restart never unlock it.
+
+## Fencing and head changes
+
+Cancel, `/rewind`, `/branch`, `/clear` and `/segment` advance the runtime Epoch and invalidate older send credentials. Retries advance only the Ticket generation within that Epoch. Previews, completions and wakes carry matching keys. Recheck the Ticket before send. The store's transactional epoch fences on-disk drafts separately.
+
+To reconcile the head:
+
+1. Stop model and backoff tasks and reap started Bash process groups. Accept only published batch boundaries. Clear intents only with all returned results for that epoch.
+2. `selectHead` atomically publishes the new ref and restores closed context, `cwd` and exported environment.
+3. Before any frontend notification that can fail, `reconcileTo` resets the link, clears steering (parks it on interactive cancellation) and syncs the meter. It then reports cwd, branch and `.idle`. `--resume` recovers the same lineage from disk with a fresh link.
+
+## Steering and paused input
+
+Ordinary input while busy shares one bounded FIFO including in-flight submissions. Assign interactive submissions non-reused IDs under the mailbox lock. At the next request snapshot the owner consumes them in order as `user_message(source = .steer)`. Retries and interruptions cannot restore recall. Unconsumed text never enters the session or headless events.
+
+Recall removes only the expected tail ID after the empty editor accepts the original text. If typing, paste or an overlay wins the race, leave the item queued.
+
+Interactive cancellation (`Esc`, `Ctrl+C` or `/cancel`) parks all unconsumed items, even mail that cancel overtook in a full mailbox. Background tasks can settle without sending.
+
+- Recall all items to empty the queue, or send a new message to resume in FIFO order, paused items first. Blank input, local inspection and rejected submissions do not resume it.
+- Successful `/rewind ID`, `/branch`, `/clear` and `/segment` discard the queue. Unknown effects, missing credentials, unusable sessions and exit also clear it. Neither acknowledgment nor restore replays it.
+
+In headless JSON, the first idle user line reserves a turn. Active steering uses the runtime queue. Overflow and lines after a cancel wait in a separate FIFO for later turns. At capacity, check one more line for cancellation. Hold any other line until space opens. Ignore duplicate cancels until turn end. Without an active or reserved turn, cancel reports `NoActiveTurn`.
+
+## Run accounting
+
+Each [run limit](5.3-herdr.md#run-limits) replaces only its own meter field: `turn` becomes `turns`, `elapsed` becomes `time`, and `cost` includes reported worker costs. Numerators cover this process, including earlier stdin turns. The timeout starts at `Runtime.init` after config and session setup and includes idle time.
+
+Charge each attempt once at its latest valid usage, even if incomplete, failed, retried, cancelled, rewound or never committed. Rejection without usage, failed handshake and unfinished writes cost nothing. Otherwise missing usage after a full send makes cost unknown.
+
+## Workers
+
+Every Bash launch, including background tasks, receives the remaining `HANU_MAX_TURNS` (own responses), `HANU_MAX_COST` (own plus reported worker costs), `HANU_TIMEOUT` (whole seconds with `s`) and, in hard mode, `HANU_HARD_LIMITS=1`. Unknown cost omits the soft cap and leaves no hard allowance.
+
+At `0` or `0s`, a hard child refuses startup (`BudgetExhausted`). A soft child emits `limit` at startup and adds a notice to its first tool receipt. Explicit child flags can raise inherited limits.
+
+Bash receives `HANU_AGENT_LEDGER` (the session's `agents/<parent_run>/`, mode `0700`) and `HANU_AGENT_RUN` (parent's run ID). A headless child uses a fresh random run ID even on resume. After each charge and at exit it atomically replaces its `0600` report.
+
+For notices and hard checks, count only this run's direct children, including the descendant costs they report. Grandchild spend reaches the parent on the child's next write, so a background child's amounts can lag. A hard parent stops sending when the reported sum reaches the cap. Concurrent children each get the entire remainder and enforce their own caps.
+
+Totals can be low if a child dies before reporting, a report disappears, a worker is not Hanu, ledger variables are missing or a soft-limit scan truncates. Bash runs as the same user and can change reports. See [§6.2](6-invariants.md#process-and-persistence-boundaries).

@@ -1,0 +1,163 @@
+<a id="3-independent-io-data-planes"></a>
+# 3. 独立 I/O 数据面
+
+<a id="31-session-storage-hanu_store"></a>
+## 3.1 会话存储（`hanu_store`）
+
+- 项目键是启动目录规范绝对路径的 SHA-256（64 个小写十六进制字符）。Git 分支和当前 Bash cwd 都不影响该键。
+- 会话位于 `${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`。若 `XDG_DATA_HOME` 缺失或为相对路径，则使用绝对 `HOME` 下的 `.local/share`。两个绝对根都不可用时，创建和恢复会话以 `MissingDataHome` 失败。
+
+```text
+<sid>/
+├── session.jsonl                  # 单一写入者；带校验和的节点批次和可选的 turn_files 记录
+├── name                           # 可选显示名，来自 -n，创建时设置或之后重命名
+├── meta.json                      # 原子发布 head、分支、epoch、context_hash、intents、pending_bg 与遥测
+├── working/context.jsonl          # 闭合投影；执行期间指向本代草稿 edit-<epoch>.jsonl
+├── working/context.jsonl.rejected # 最近一次保存的拒绝草稿
+├── working/todo.md                # 模型计划（$HANU_TODO_FILE），仅由 TUI 读取
+├── working/task-<epoch>-<call>-<nonce>/{state,staging}.json   # 临时交接，恢复时忽略
+├── handoff/<nonce>-t<turn>.{json,md}  # 每个停止轮次的宿主导出
+├── handoff/<nonce>-note.md            # 每次运行的可选模型说明
+├── agents/<parent_run>/<child_run>.json  # 每个 worker 进程的最新用量
+├── artifacts/bg/<epoch>-<sha256(id)>.log
+├── blobs/<sha256>                 # 由编辑基线和私有重放 blob 共用
+└── artifacts/<epoch>-<sha256(call_id)>.log
+```
+
+始终传播 `session.jsonl`、`meta.json` 和 `working/context.jsonl` 的写入与同步错误。移除已退役的 `edit-<epoch>.jsonl` 文件和保存 `working/context.jsonl.rejected` 都是尽力而为。这两种操作都不得递归删除目录。失败不得阻塞发布或恢复，也不得使已发布状态失效。
+
+<a id="turn-file-records"></a>
+### 轮次文件记录
+
+存储同步最后一批前台数据，并在 `meta.json` 中发布其 head。只有收到 `Report.published` 后，owner 才能为本轮追加并同步一条 `turn_files` 记录。其 `head` 是会话节点 ID，不是 Git HEAD。缺少记录不表示本轮没有文件变更。
+
+- 只有这条记录使用 `nodes:[]`。其 `hash` 是紧凑 JSON `{"turn_files":{…}}` 的小写 SHA-256。节点批次只对节点数组计算哈希。
+- 字段包括 `head`、`state`、可空的 `reason`、`truncated` 和 `files`。每个文件包含相对工作树根目录的 `path`、`status`（`A`、`M`、`D`、`T` 或 `unknown`），以及可空的 `added`、`deleted` 和 `reason`。
+- 按路径字节排序。省略差异片段。在[列表上限](6-invariants.md#61-resource-limits)内保留完整条目。用 `truncated` 标记不完整列表。
+- 无文件变更的轮次使用 `state:"ok"`、`truncated:false` 和 `files:[]`。`unavailable` 和 `not_git` 状态给出原因，而不是变更列表。
+- 读取方校验哈希、上限、严格路径顺序和此前发布的前台边界。拒绝同一 head 的第二条记录。摄取日志期间，会话按位置和整行摘要为每条已校验记录建立索引。`Session.turnFiles` 读取某个 head 的记录，只接受这些确切字节。payload 留在磁盘上，前端从不重新扫描日志。
+- 注解从不推进 `record_tip`、增加批次边界，也不影响投影或用量。若追加失败，存储截断到之前的偏移并同步。修复失败需要恢复流程。运行时发出警告，但不重试命令，也不改变轮次结果。
+
+<a id="launch-environment-and-git"></a>
+### 启动环境与 Git
+
+启动指纹包含 `PATH` 和 `HOME`，但不包含终端、窗格、窗口和连接相关变量，例如 `TERM`、`TMUX_PANE`、`WINDOWID`、`DISPLAY`、`SSH_TTY`、`SSH_CONNECTION`、`SSH_AUTH_SOCK` 和 `MOSH_*`。恢复后的命令继承当前值，除非 shell delta 覆盖它们。
+
+两个前端每次启动时都在启动目录探测一次 Git，包括 `-c`、`--resume` 和 `/resume` 重启。`meta.json` 只保留这些最新值。轮次和目录变化从不刷新它们：
+
+- `git_branch`：最近一次启动的短分支名。首次提交前 `git symbolic-ref` 也可用。分离的 HEAD 给出空分支。
+- `git_worktree` 和 `git_common_dir`：工作树根目录的绝对路径，以及仓库各工作树共享的 Git 目录绝对路径。`git rev-parse` 不依赖分支读取这些值，即使 HEAD 处于分离状态。
+- Git 命令共用 2 秒期限。每条命令最多返回 64 KiB。到期时，Hanu 在回收任何剩余命令前发送 `SIGKILL`，因此忽略 `SIGTERM` 不能拖住探测。失败的查找使受影响字段保持为空，启动继续。
+
+<a id="recovery-and-background-registration"></a>
+### 恢复与后台登记
+
+- `meta.json` 记录 `status`、`turn_count`、`usage`（含 `cost_microusd`）、`context_edits` 和 `cwd`。`session_init` 保存初始模型名。恢复流程先校验日志、已发布边界和环境指纹，再截断半行，并为所选谱系重建投影和遥测。
+- 提交时检查新的私有 blob，全量重放时检查选中的 blob（[§2.2](2-model.md#private-replay-data)）。恢复时不读取 blob，因此即使 blob 损坏或缺失，也能回退到引用它之前。
+- `model_turn` 记录缺少 `model` 的日志无法通过校验和验证。出现 `RecordHashMismatch` 时，`--resume` 警告可能损坏或来自旧版 Hanu 日志，并建议新建会话。
+- 登记批次在启动前将 `pending_bg` 记录与 `head` 原子发布。每项记录槽位、ID、来源 epoch/head/branch、超时、`command_sha256` 和取消标记。单行预览留在内存中。普通提交从不清除后台任务。当 `head` 已闭合且没有活动 Guard 或前台 intent 时，按槽位顺序提交仅含后台结果的批次，并在同一次发布中清除对应条目。
+
+<a id="forks"></a>
+### 分叉
+
+`hanu --resume SID --fork` 从已发布历史创建会话。`-c --fork` 选择本目录最新的完整会话，即使它正在运行，但跳过没有已发布元数据的副本。两种形式都不写入源会话，也不获取其日志锁。未决前台 intent、`pending_bg` 或未知副作用会阻止分叉。先在源会话中结算，或在源会话使用 `/ack-effects` 前核实外部影响。
+
+1. 创建目录前，按恢复流程检查启动指纹。读取一次 `meta.json` 作为快照。即使 `head` 更早，也校验直到 `record_tip` 的每一批。
+2. 短暂以共享模式锁定源目录以固定文件末尾。注解写入者在追加和同步或回滚期间持有排他目录锁。在 tip 之后，加入完整注解，直到下一个节点批次、无法解析的行或固定的文件末尾。没有水位时，复制到最后一条完整行。绝不复制残缺尾部或 Git 临时文件。
+3. 保留所有分支 head、选中的分支和 head、epoch、`context_hash`、`record_tip` 和 `unpublished`。不可变 blob 尽可能用硬链接，否则复制。校验其哈希。缺少基线 blob 时，从历史重建基线。
+4. 复制每个分支引用的归档并检查大小。TUI 可以打开这些副本。带校验和的日志保持不变，因此此前展示给模型的前台 `[archive: /abs/...]` 路径仍指向源会话。删除源会话会破坏这些路径，即使副本还在。
+5. 跳过 `working/`，包括 `working/todo.md`。正常恢复前校验副本，恢复流程会从选定历史重建 `working/context.jsonl`。继承谱系用量，但不复制原运行的 `agents/` 账本。
+
+分叉获得新的 SID 和 `prompt_cache_key`。`-n` 和 `--session-id` 作用于新会话。重新探测 Git，并在 `meta.json` 中记录 `fork: {"session":"SID"}`。
+
+若复制、恢复或前端启动失败，只删除为分叉创建的目录。报告原因和会话 ID。启动后，即使轮次失败，分叉仍可恢复。
+
+**两个会话会编辑同一批文件。** 使用 `-C DIR` 时，从原 cwd 和 `DIR` 开始，比较各自最近的包含 `.git` 文件或目录的祖先目录。若原会话位于工作树中且根目录不同，退出码为 `2`，不再搜索其他项目。用 `hanu session export SID -f md` 导出交接记录，然后在那里新建会话。
+
+<a id="32-provider-transport-hanu_provider"></a>
+## 3.2 提供方传输（`hanu_provider`）
+
+L3 将模型目录选择传给 `transport.zig`。只有这个 L1 模块选择编解码器、端点路径和传输方式。它管理连接、保留代理路径、去掉末尾的 `/responses` 或 `/chat/completions` 后缀，并只追加一次选中的路径。两个 API 都使用 Bearer 认证并拒绝重定向。在分配重试前，Chat 将 `auto` 和 `sse` 映射到 SSE，并以 `InvalidConfig` 拒绝 `ws` 或 `store:true`。
+
+Responses 在 WS 和 HTTP SSE 下共用 `provider/codec.zig`。Chat Completions 通过 SSE 使用 `provider/chat.zig`。两者都使用 `provider/common.zig` 处理历史、Bash 校验和结果，使用 `provider/segment.zig` 处理重试。
+
+<a id="sse-frames-and-usage"></a>
+### SSE 帧与用量
+
+`wire_sse.Frames.next` 返回 `{event?, data}`。跳过开头的 UTF-8 BOM、注释和空 keep-alive。接受 LF、CRLF 和 CR。空行结束一帧。若至少有一个 `data` 字段，返回最后一个事件名和用 LF 连接的 data 值。将 `[DONE]` 作为 data 原样传递。
+
+- Responses 从 JSON 读取事件类型，忽略 SSE 名称。在终止事件之前收到 `[DONE]` 表示连接断开，而不是成功。
+- Chat 要求在 `[DONE]` 之前收到成功的结束事件和用量报告。一次结束事件可以封口多个调用。读取下一帧前，排空所有已就绪的预览。
+- DeepSeek 和 GLM 可能以无效报告完成。对 Kimi，任何无效报告（例如读取加写入超过输入）都会在 Bash 执行前拒绝原本成功的结束事件。按最新有效报告计费；若所有报告均无效，则将费用记为未知。
+
+Kimi 可以在结束事件与 `[DONE]` 之间发送带 `choices:[]` 的用量。优先取根 `usage`，其次取 choice 0。`prompt_tokens` 包含读取和写入。`completion_tokens` 包含推理内容。
+
+Chat 接受 `prompt_tokens_details.cached_tokens`、根 `cached_tokens` 和 `prompt_cache_hit_tokens`。所有提供的读取计数必须一致。若存在 `prompt_cache_miss_tokens`，它必须等于输入减去读取数（没有读取时按零计）。
+
+对 Kimi，写入量使用 `prompt_tokens_details.cache_write_tokens`，参见 [Moonshot 缓存指南](https://platform.moonshot.ai/docs/guide/context-caching.md)。Moonshot 只对计费写入的模型报告写入量。缺少写入量时按零计；未报告的写入会使费用成为下界。其他 profile 的写入量按零计。
+
+<a id="replay-and-segment-boundaries"></a>
+### 重放与分段边界
+
+只有 Responses 使用 `previous_response_id`、WS 分段时钟，以及作为 `prompt_cache_key` 的会话 ID。`segment.zig` 的 `Link.roll` 和 `Budget.failed` 只根据输入作出判断，不产生副作用。SSE 总是发送完整历史。分段上限不能保证套接字存活。
+
+发布后台结果会立即重置链路，且发生在通知观察者之前。Chat 在发送或消耗尝试次数之前，以 `BackgroundReplayUnsupported` 在本地拒绝任何选中的 `background_result`。Responses 在下一次请求时执行全量重放：
+
+- 通过谱系授权表解析引用。只将它们作为 `developer` 项发送，并附带固定警告和有界元数据（每项 `<= 1024 B`）。这些项绝不发送命令、原始分支名、cwd 或输出。实际用户消息跟在历史之后。
+- 自动唤醒只发送闭合历史、`messages=[]`，且 WS 不带 `previous_response_id`。SSE 语义相同。绝不伪造用户行或 note 行。若提供方拒绝 `developer` 项，明确报错并解除自动唤醒武装，不换角色重试。
+
+| 切段触发 | 条件 | 下一次请求 |
+|---|---|---|
+| 用户消息边界 | 段龄 ≥ `ws_soft_ttl_s`（默认 `2700 s`）或空闲 ≥ `ws_idle_ttl_s`（默认 `480 s`） | 新 WS，全量重放 |
+| 工具边界 | 段龄 ≥ `min(ws_soft_ttl_s + 480, 3300)`（默认 `3180 s`） | 等当前 Bash 返回，再在发送前切段；绝不打断运行中的工具 |
+| 前缀改变 | 已接受的上下文编辑、换 head，或显式 `/segment` | 清空旧前缀；从选中的 head 重放 |
+| 对端丢失状态 | `websocket_connection_limit_reached` / `previous_response_not_found` | 在共享预算内重连并全量重放；即使 HTTP 400 也按状态丢失处理，而非 WS 不支持 |
+
+<a id="retries-and-io"></a>
+### 重试与 I/O
+
+- 在 `auto` 的 WS 升级握手期间，若收到普通 `400/404/426/501` 或连续 3 次瞬态握手失败，则在同一请求预算内回退到 SSE。这些失败包括响应头之前 EOF 和被截断的响应头。显式 `ws` 从不静默切换。
+- 对 HTTP POST，普通 `400` 和 `401/403/404/422` 立即失败，不回退。状态丢失仍是例外。绝不将无效响应头、TLS 初始化错误或证书失败当作瞬态断连重试。
+- 收到 SSE 成功响应头或发出 WS 请求后，若 `300 s` 内没有解码后的 API 进展，就按断连中止。只有这种进展会重置期限，SSE 注释、空行或 WS Ping/Pong 不算。取消立即生效。此超时独立于轮次时长和请求间的 `ws_idle_ttl_s`。
+- 重试首个内容之前的断连、超时、HTTP `408/429/500/502/503/504/529`、已知瞬态流错误（如 `server_error`）以及 WS 关闭码 `1001/1006/1011/1012/1013`。瞬态错误不能使未列出的 HTTP 状态（如 `402` 或 `409`）变得可重试。Chat 从不解释 WS 恢复码。
+- 文本、私有推理内容和工具数据都算内容。默认重试流中途断连和可重试的 WS 关闭，除非响应已有未结算的副作用。只丢弃部分响应。此前的调用和结果保持已提交。使用相同的 `retry.max_attempts` 和退避。在部分丢弃时，若重试关闭、`retry.retry_on_midstream_drop` 为 `false`、尝试次数耗尽或关闭码不可重试，则提交 `model_turn(status = .incomplete)`。
+- `max_attempts` 包含首次尝试。计算 `ms = min(max_delay_ms, initial_delay_ms × backoff_factor^(attempt−1))`。启用抖动时，在 `[0, ms]` 内使用整数 Full Jitter。启用 `respect_retry_after` 时，将 `Retry-After` 作为下限，并以上限 `max_delay_ms` 封顶。保持 `.working`，在编辑器上方显示尝试次数、原因和倒计时。取消或 `/retry off` 立即结束等待。
+- 即使 Bash 正在运行，也有一个专用任务处理 WS 读写。每 `25 s` 发送 Ping，收到 Ping 时回复 Pong，并在报告断连前尝试刷新 Close 回复。
+
+<a id="33-bash-execution-hanu_exec"></a>
+## 3.3 Bash 执行（`hanu_exec`）
+
+`(base_env, ShellSnapshot, CommandSpec) -> (ToolExecResult, ?NextShellSnapshot)`
+
+要求 `command` 为字符串。可选字段为正整数 `timeout_s`、字符串 `cwd` 和字符串 `description`（主动语态，5–10 个词）。拒绝非字符串 description。绝不执行 description。[§6.1](6-invariants.md#61-resource-limits) 规定超时、快照和输出上限。
+
+<a id="shell-transaction"></a>
+### Shell 事务
+
+1. 从 `base_env` 移除父密钥变量、worker 密钥来源变量、`HANU_WORKER_KEY`、`HANU_API_KEY_ENV`、`HANU_CONTEXT_FILE`、`HANU_TODO_FILE`、`HANU_NOTE_FILE`、`HANU_TASK_*`、`HANU_AGENT_*`、`HANU_MAX_*`、`HANU_TIMEOUT` 和 `HANU_HARD_LIMITS`。在计算版本 2 指纹前，同时移除默认和配置的 AA 密钥变量。恢复版本 1 时，在移除 AA 变量前计算旧哈希。Bash 从不接收这些变量。
+2. 每次调用合并 `base_env` 与 `snapshot.env_delta`，排除上述名称。只在前台调用中添加宿主上下文、任务、待办和交接说明路径。若已配置，前台和后台调用都获得 `HANU_API_KEY_ENV=HANU_WORKER_KEY`，并在 `HANU_WORKER_KEY` 中提供 worker 密钥。
+3. `spawn` 使用原生 `chdir` 和 `execve`。它以 `chdir(effective_cwd)`、`setpgid(0, 0)` 和 `stdin = /dev/null` 运行 `bash -c`。使用非登录 shell 可防止 `bash -lc` 覆盖 `.venv` 的 `PATH`。显式 `cwd` 仅作用于一次调用。
+4. 静默地按绝对路径探测 `env -0`。若不支持，在运行命令前退出 `126`。否则安装一个 `EXIT` trap。正常完成（`builtin exit "$?"`）、提前 `exit` 和 `set -e` 都把 `pwd -P` 与 `env -0` 写入宿主私有的临时 fd，不影响 `stdout`、`stderr` 或 `$?`。
+5. 过滤私有密钥和瞬态变量（`PWD`、`SHLVL`、`HANU_*`、`HC_*`、`REX_*`）以形成 `env_delta`。局部变量和函数不持久化。只在正常退出时提交有效捕获，即使退出码非零。超时、取消或缺少捕获时保留上一份快照。若命令覆盖 trap 或调用 `exec`，绝不尝试第二次捕获。
+
+<a id="output-capture"></a>
+### 输出采集
+
+**后台任务。** 每项任务冻结登记它的 Bash 调用之前的有效环境，以及该调用的有效 `cwd`。每项任务有独立的 PGID、超时、取消标志和快照。任务不接收前台宿主路径或父凭据，不捕获导出变量，也不改变主 shell 或 OSC 状态。从字节 0 开始独占归档（目录 `0700`，文件 `0600`）。截断时设置 `log_incomplete` 并继续排空。
+
+**前台输出。** `exec/sink.zig` 按观察顺序排空 `stdout` 和 `stderr`。达到任一溢出阈值时，刷新之前的字节，并将后续原始字节流式写入 `artifacts/<epoch>-<sha256(call_id)>.log`。绝不把模型 ID 用作路径组成部分。成功归档的字节完全一致。
+
+对两类归档，写入失败时继续排空并设置 `log_incomplete`。
+
+仅在头尾之间缺少字节时插入带省略字节数的分隔符。只在模型头尾字符串和 UI 预览中替换无效 UTF-8（包括拆开的码点），以保持传输的 JSON 字符串合法。
+
+<a id="34-mcp-over-stdio-hanu_mcp"></a>
+## 3.4 通过 stdio 调用 MCP（`hanu_mcp`）
+
+只有 L3 的 `hanu mcp` 命令使用此模块。`Command.list` 和 `Command.call` 每次都各自以用户身份在独立进程组中启动一个服务，没有沙箱。在 `/` 下不经过 shell 直接执行程序。找不到可执行文件时，Linux 和 macOS 都返回 `SpawnFailed`。只传递 `PATH`、`HOME` 和显式绑定。丢弃 stderr，每行交换一条 UTF-8 JSON-RPC 2.0 消息。
+
+- 发送带 `2026-07-28` 元数据的 `server/discover`。收到非新版专用 RPC 错误时，向同一子进程发送一次 `initialize`。若 `3 s` 后仍在等待，先处理已缓冲的行，再发送 `initialize`，并保留发现请求。随时响应 `ping`。以先到的有效结果为准，即使发现结果迟到。新版错误 `-32020` 至 `-32022` 终止协商。
+- 要求服务声明工具能力。协商结果为 `2025-03-26`、`2025-06-18` 或 `2025-11-25` 时，先发送 `notifications/initialized` 再使用工具。
+- 跟随不透明游标（包括 `""`），直到字段缺失或为 null。跳过名称不符合 `[A-Za-z0-9_.-]{1,128}` 的工具。这些工具计入列表上限，但绝不调用。拒绝可调用工具重名和不完整列表。保留输入 schema。
+- 对调用，在启动前校验参数是一个 JSON 对象。保留带类型的内容块，并区分 `isError` 与 RPC 失败。六月版和十一月版增加资源链接和结构化对象。新版结果要求 `resultType: complete`，并允许任意结构化 JSON 值。绝不获取引用，也不执行服务端指令。
+- 超时或取消时，尝试为未完成请求发送 `notifications/cancelled`，但绝不针对 `initialize`。关闭 stdin 后等待最多 `250 ms` 使其退出。若仍在运行，向进程组发送 SIGTERM，再最多等待 `500 ms`。服务退出或宽限期结束时，立即向进程组发送 SIGKILL，再回收服务。这样可在进程组 ID 复用前终止剩余后代进程。
