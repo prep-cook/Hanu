@@ -4403,6 +4403,17 @@ test "turn files reject a late baseline and retire unfinished work on its origin
         reason: ?[]const u8 = null,
         wake: Io.Event = .unset,
 
+        fn waitProbe(dir: Io.Dir) !void {
+            for (0..1000) |_| {
+                dir.access(t.io, "probing", .{}) catch {
+                    try Io.sleep(t.io, .fromMilliseconds(1), .awake);
+                    continue;
+                };
+                return;
+            }
+            return error.ProbeNotStarted;
+        }
+
         fn notify(ptr: *anyopaque) void {
             const trace: *@This() = @ptrCast(@alignCast(ptr));
             trace.wake.set(t.io);
@@ -4447,22 +4458,22 @@ test "turn files reject a late baseline and retire unfinished work on its origin
             try r.capture.ready.waitTimeout(t.io, limit);
             if (case != .idle) try tmp.dir.writeFile(t.io, .{ .sub_path = "slow", .data = "" });
         }
-        const committed = try r.session.commit(g, &.{.{ .model_turn = .{} }}, 1);
+        const committed = if (case == .late) late: {
+            try Trace.waitProbe(tmp.dir);
+            var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell, .planned = &.{.{
+                .call_id = "first",
+                .args = .{ .command = "true" },
+            }} };
+            try r.dispatch(a, &batch, .{ .epoch = r.epoch, .attempt = 1 }, .{});
+            try t.expect(r.capture.rejected);
+            break :late try r.session.commit(g, &.{ .{ .model_turn = .{ .tool_calls = batch.planned } }, .{ .tool_exec = batch.results.items[0] } }, 0);
+        } else try r.session.commit(g, &.{.{ .model_turn = .{} }}, 1);
         try r.reportCommit(committed);
-        if (case != .late) r.closeFiles();
+        r.closeFiles();
         if (case != .idle) {
-            for (0..1000) |_| {
-                tmp.dir.access(t.io, "probing", .{}) catch {
-                    try Io.sleep(t.io, .fromMilliseconds(1), .awake);
-                    continue;
-                };
-                break;
-            } else return error.ProbeNotStarted;
+            if (case != .late) try Trace.waitProbe(tmp.dir);
             switch (case) {
-                .late => {
-                    r.checkBaseline();
-                    r.closeFiles();
-                },
+                .late => {},
                 .rewind => {
                     try r.post(.clear);
                     try r.drainCommands();
@@ -4474,7 +4485,10 @@ test "turn files reject a late baseline and retire unfinished work on its origin
             try t.expectEqualStrings("scan incomplete", trace.reason.?);
         }
         try trace.wake.waitTimeout(t.io, limit);
-        if (case == .idle) try t.expectEqual(0, trace.reports);
+        if (case == .idle) {
+            try t.expectEqual(0, trace.reports);
+            try t.expect(r.queue.hasPendingWork(t.io));
+        }
         try r.drainCommands();
         try t.expectEqual(1, trace.reports);
         try t.expectEqual(committed.head, trace.head);
