@@ -332,7 +332,7 @@ fn modelCells(a: A, row: config.models.Row) ![]const Cell {
 fn model(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     const a = cx.arena;
     const cfg = try config.resolve(a, cx.io, .cwd(), cx.env, args.flags, .{ .purpose = .models, .diagnostic = cx.config_diagnostic });
-    const r = try config.models.report(a, cx.io, cfg, cx.env, args.query);
+    const r = try config.models.report(a, cx.io, cfg, cx.env, args.query, cli.user_agent);
     const rows = try a.alloc([]const Cell, r.rows.len);
     for (r.rows, rows) |row, *cells| cells.* = try modelCells(a, row);
     if ((args.format orelse .table) == .json) {

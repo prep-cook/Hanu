@@ -38,8 +38,9 @@ pub fn build(b: *Build) void {
     const tui_enabled = b.option(bool, "tui", "Build the interactive libvaxis frontend") orelse true;
     const features = b.addOptions();
     features.addOption(bool, "tui", tui_enabled);
-    features.addOption([]const u8, "version", @import("build.zig.zon").version);
-    app.addOptions("features", features);
+    features.addOption([]const u8, "version", revision(b));
+    const features_module = features.createModule();
+    app.addImport("features", features_module);
     if (tui_enabled) {
         if (b.lazyDependency("vaxis", .{ .target = target, .optimize = optimize })) |dep| {
             const tui = layer(b, "tui/app", target, optimize);
@@ -47,9 +48,7 @@ pub fn build(b: *Build) void {
             tui.addImport("hanu_model", model);
             tui.addImport("hanu_runtime", runtime);
             tui.addImport("term_proto", proto);
-            const info = b.addOptions();
-            info.addOption([]const u8, "version", revision(b));
-            tui.addOptions("build_info", info);
+            tui.addImport("features", features_module);
             app.addImport("tui", tui);
             moduleTest(b, tests, compile_tests, tui);
             fuzz(b, "fuzz-overlay", tui, "fuzz overlay navigation");
@@ -89,7 +88,7 @@ pub fn build(b: *Build) void {
     b.step("run", "Run hanu").dependOn(&run.step);
 }
 
-/// The header shows the release version, or the commit before the first
+/// Use the release version, or the commit before the first
 /// release, or `unknown` outside a Git checkout.
 fn revision(b: *Build) []const u8 {
     const release: []const u8 = @import("build.zig.zon").version;

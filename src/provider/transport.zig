@@ -254,6 +254,7 @@ pub const Options = struct {
     session_id: ?[]const u8 = null,
     url: []const u8,
     key: []const u8,
+    user_agent: []const u8 = "hanu/unknown",
     headers: []const std.http.Header = &.{},
     /// Resolve with Api.mode before creating the session.
     mode: seg.Mode = .auto,
@@ -266,6 +267,15 @@ pub const Options = struct {
         return o.api == .responses;
     }
 };
+
+/// Keep User-Agent in the standard header slot, including when the caller overrides it.
+pub fn appendExtraHeaders(a: A, dest: *std.ArrayList(std.http.Header), extra: []const std.http.Header, default_agent: []const u8) ![]const u8 {
+    var agent = default_agent;
+    for (extra) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "User-Agent")) agent = h.value else try dest.append(a, h);
+    }
+    return agent;
+}
 
 pub fn validateHeader(h: std.http.Header) !void {
     if (h.name.len == 0) return error.InvalidHeader;
@@ -376,7 +386,7 @@ pub const Session = struct {
         defer if (!moved) o.arena.deinit();
         const tmp = o.arena.allocator();
         var headers: std.ArrayList(std.http.Header) = .empty;
-        try headers.appendSlice(tmp, s.opts.headers);
+        const agent = try appendExtraHeaders(tmp, &headers, s.opts.headers, s.opts.user_agent);
         var nonce: [16]u8 = undefined;
         var enc: [24]u8 = undefined;
         const is_ws = wire == .ws;
@@ -389,6 +399,7 @@ pub const Session = struct {
             .keep_alive = false,
             .redirect_behavior = .unhandled,
             .headers = .{
+                .user_agent = .{ .override = agent },
                 .authorization = .{ .override = try tmp.print("Bearer {s}", .{s.opts.key}) },
                 .connection = .{ .override = if (is_ws) "Upgrade" else "close" },
                 .content_type = if (is_ws) .omit else .{ .override = "application/json" },
