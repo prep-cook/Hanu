@@ -941,8 +941,8 @@ def check_suspend():
             assert not cooked(term.fd), 'raw mode not taken back'
             assert sum(line.startswith('❯ Message Hanu') for line in term.screen.lines()) == 1, term.screen.lines()
             print('suspend: Ctrl+Z then fg redraws', flush=True)
-            # SIGTERM in the background exits without touching the line discipline, which the
-            # shell owns: a restore from there would stop Hanu with SIGTTOU.
+            # SIGTERM in the background exits without touching the terminal, which the shell owns:
+            # under `stty tostop` a restore, a notice or the exit line would stop Hanu with SIGTTOU.
             at = len(term.raw)
             os.write(term.fd, b'\x1a')
             term.until(at, [b'Stopped'])
@@ -950,16 +950,19 @@ def check_suspend():
             os.write(term.fd, b'bg\r')
             term.until(at, [term.prompt])
             at = len(term.raw)
+            os.write(term.fd, b'stty tostop\r')
+            term.until(at, [term.prompt])
+            at = len(term.raw)
             os.write(term.fd, b'kill -TERM %1; wait %1; echo "status=$?"\r')
             term.until(at, [b'status='])
             term.until(term.raw.index(b'status=', at), [term.prompt])
             after = bytes(term.raw[at:])
-            assert b'status=0' in after and b'hanu session log ' in after, after[-600:]
+            assert b'status=0' in after and b'hanu session log ' not in after, after[-600:]
             assert not any(seq in after for seq in (b'\x1b[?2026h', b'\x1b[6n', CLEAR)), after[-600:]
             os.write(term.fd, b'exit\r')
             assert reaped(term.pid) == 0
             term.exited = True
-            print('suspend: SIGTERM in the background exits, status 0', flush=True)
+            print('suspend: SIGTERM in the background under tostop exits silently, status 0', flush=True)
         finally:
             release.set()
             try: os.killpg(hanu, signal.SIGKILL)

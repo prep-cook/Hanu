@@ -412,21 +412,28 @@ fn endTurn(s: *App) !void {
 }
 
 /// The terminal goes back first: a slow worker or a Bash call being reaped
-/// never holds it in raw mode or on the alternate screen.
+/// never holds it in raw mode or on the alternate screen. `serve` then stops
+/// the background slots and calls `printLate`.
 fn shutdown(s: *App) void {
     _ = s.signaled(); // a SIGHUP since the loop ended
     s.release();
     s.engine.exiting.store(true, .release);
     s.stop();
-    s.printLate();
     s.engine.clearInputs();
 }
 
-/// Cells the joins published, such as a cancellation's receipt, as plain
-/// lines below the rows `release` left. Not after SIGHUP, where a write could block.
-fn printLate(s: *App) void {
+/// Whether Hanu may still write to the terminal after `release`: no SIGHUP,
+/// end of input or read error, and this process group in the foreground.
+/// Asked right before each such write; a job-control change after it is not seen.
+fn owns(s: *App) bool {
     _ = s.signaled();
-    if (s.hung_up or s.region.rows == 0) return;
+    return !s.hung_up and s.foreground();
+}
+
+/// Cells the joins published, such as a cancellation's receipt, as plain
+/// lines below the rows `release` left. The caller has checked `owns`.
+fn printLate(s: *App) void {
+    if (s.region.rows == 0) return;
     var frame = std.heap.ArenaAllocator.init(s.a);
     defer frame.deinit();
     const a = frame.allocator();
@@ -1832,6 +1839,18 @@ fn foreground(s: *App) bool {
     return C.tcgetpgrp(fd) == C.getpgrp();
 }
 
+/// Without the terminal at exit: point standard output and error at
+/// /dev/null when they are terminals, so held log lines and an error `main`
+/// reports neither stop Hanu with SIGTTOU from the background nor block on a
+/// terminal that hung up.
+fn disown(io: Io) void {
+    const sink = Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only }) catch return;
+    defer sink.close(io);
+    for ([_]Io.File{ .stdout(), .stderr() }) |f| {
+        if (f.isTty(io) catch false) _ = posix.system.dup2(sink.handle, f.handle);
+    }
+}
+
 const Ready = struct { count: usize, tty: bool, wake_events: i16 };
 
 /// Wait for input on the terminal or the wake pipe. A negative `tty_fd`
@@ -2050,13 +2069,14 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         break :tty .{ .io = io, .fd = f, .termios = try v.tty.PosixTty.makeRaw(f.handle), .tty_writer = f.writerStreaming(io, &ttybuf) };
     };
     v.tty.global_tty = tty;
-    var hung_up = false;
+    // Whether Hanu still owned the terminal once shutdown had joined everything.
+    var owned = false;
     defer {
         // Still raw only when the start failed before `release` could run.
         if (v.tty.global_tty != null) posix.tcsetattr(tty.fd.handle, .FLUSH, tty.termios) catch {};
         v.tty.global_tty = null; // a later panic has no terminal to recover
         if (builtin.os.tag != .macos) tty.fd.close(io); // closing /dev/tty may block on macOS
-        if (started and !hung_up) {
+        if (started and owned) {
             out.print("Hanu session {s} · hanu --resume {s} · hanu session log {s}\n", .{ opts.session_id, opts.session_id, opts.session_id }) catch {};
             out.flush() catch {};
         }
@@ -2093,7 +2113,6 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     };
     defer app.view.deinit();
     defer shown = app.drawn;
-    defer hung_up = app.hung_up;
     defer app.region.deinit();
     // Every way out, an early error included; shutdown has usually done it.
     defer app.release();
@@ -2108,6 +2127,15 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     defer {
         app.shutdown();
         engine.shutdownBackground() catch |err| std.log.err("background shutdown: {t}", .{err});
+        // The receipts of stopped background slots too, unless the terminal
+        // is not Hanu's any more: then nothing is written, and no /resume
+        // relaunch starts a TUI without it.
+        owned = app.owns();
+        if (owned) app.printLate() else {
+            disown(io);
+            next.free(gpa);
+            next.* = .{};
+        }
     }
     // Startup lines sit under the header.
     app.view.notices = try prefs.take_log(logs.allocator());
@@ -4255,7 +4283,9 @@ test "shutdown hands the terminal back before it joins the worker, then prints w
     s.worker = try t.io.concurrent(Worker.run, .{ &s, &seen });
     s.shutdown();
     try t.expectEqual(@as(?bool, false), seen);
-    // It follows the handback as plain lines.
+    // It follows the handback as plain lines, while Hanu owns the terminal.
+    try t.expect(s.owns());
+    s.printLate();
     const out = tty.writer().buffered();
     const back = std.mem.find(u8, out, proto.clear) orelse return error.TestExpectedEqual;
     const late = out[back..];
