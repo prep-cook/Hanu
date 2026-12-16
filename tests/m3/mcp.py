@@ -4,11 +4,12 @@ import json
 import os
 import pathlib
 import signal
+import socket
 import subprocess
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, answer, complete, exe, outputs, project, records, setup, tool, wait
+from fixture import Lab, answer, complete, exe, outputs, project, records, setup, tool
 
 
 schema = {'type': 'object', 'properties': {'text': {'type': 'string'}}}
@@ -16,6 +17,7 @@ media = [{'type': kind, 'data': 'YWJj', 'mimeType': kind + '/test'} for kind in 
 media += [{'type': 'resource', 'resource': {'uri': 'file:///ignored', 'text': 'not printed'}},
           {'type': 'resource_link', 'name': 'link', 'uri': 'file:///ignored'}]
 log = records / 'server'
+handoff = str(records / 'handoff')
 literal = 'a b; $HOME * $(false)'
 
 
@@ -31,8 +33,6 @@ def serve():
             req = json.loads(line)
             method, params = req['method'], req['params']
             print(method, file=events)
-            if method == 'notifications/cancelled':
-                break
             response = {'jsonrpc': '2.0', 'id': req['id']}
             if method == 'server/discover':
                 result = {'supportedVersions': ['2026-07-28'], 'capabilities': {'tools': {}}}
@@ -42,7 +42,13 @@ def serve():
             elif method == 'tools/call':
                 name = params['name']
                 if name == 'wait':
-                    continue
+                    # Give the test the read end before it signals Hanu. The pipe
+                    # retains the cancellation even if shutdown kills this server.
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as peer:
+                        peer.connect(handoff)
+                        socket.send_fds(peer, [str(req['id']).encode()], [sys.stdin.fileno()])
+                    signal.pause()
+                    return
                 if name == 'drop':
                     break
                 if name == 'rpc':
@@ -123,14 +129,20 @@ assert all(word in err for word in ('fixture42', 'tools/call', '-32001'))
 log.write_text('')
 assert 'effects unknown' in cli(*call, 'drop', '{}', code=1).stderr
 assert log.read_text().splitlines().count('tools/call') == 1
-for sig in (signal.SIGINT, signal.SIGTERM):
-    log.write_text('')
-    with subprocess.Popen([exe, 'mcp', *call, 'wait', '{}'], cwd=project, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-        wait(lambda: 'tools/call' in log.read_text(), 'outstanding call', timeout=60)
-        proc.send_signal(sig)
-        stdout, stderr = proc.communicate(timeout=30)
-        assert proc.returncode == 130 and not stdout and b'effects unknown' in stderr
-    assert 'notifications/cancelled' in log.read_text()
+with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+    receiver.bind(handoff)
+    receiver.settimeout(60)
+    command = [exe, 'mcp', *call, 'wait', '{}']
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with subprocess.Popen(command, cwd=project, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            request_id, (fd,), _, _ = socket.recv_fds(receiver, 64, 1)
+            with os.fdopen(fd) as messages:
+                proc.send_signal(sig)
+                stdout, stderr = proc.communicate(timeout=30)
+                assert proc.returncode == 130 and not stdout and b'effects unknown' in stderr
+                notice = json.load(messages)
+                assert notice['method'] == 'notifications/cancelled'
+                assert notice['params']['requestId'] == int(request_id)
 
 
 def reply(body, i, conn):
