@@ -201,6 +201,7 @@ const Slot = struct {
 
 pub const Stream = struct {
     arena: A,
+    redact_key: []const u8 = "",
     producer: ?Producer = null,
     store: bool = false,
     id: ?[]const u8 = null,
@@ -338,7 +339,7 @@ pub const Stream = struct {
                 .code = code(fault, p.code),
                 .status = p.status orelse 0,
                 .incomplete = incomplete,
-                .excerpt = if (fault) |f| .fromMessage(f.message) else .{},
+                .excerpt = if (fault) |f| .fromMessage(f.message, s.redact_key) else .{},
             } };
         }
         const reasoning = eq(u8, p.type, "response.reasoning_summary_text.delta");

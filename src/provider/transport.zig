@@ -435,7 +435,7 @@ pub const Session = struct {
             }
             var buf: [2048]u8 = undefined;
             const error_body = resp.reader(&buf).allocRemaining(tmp, .limited(65536)) catch "";
-            why.excerpt = .fromBody(tmp, error_body);
+            why.excerpt = .fromBody(tmp, error_body, s.opts.key);
             if (!definitive) why.code = switch (s.opts.api) {
                 .responses => codec.httpError(tmp, error_body),
                 .chat_completions => chat.httpError(tmp, error_body),
@@ -493,11 +493,12 @@ pub const Session = struct {
                 return .{
                     .wire = b.wire,
                     .body = try codec.encode(arena, b.wire, in, s.prefix(b)),
-                    .stream = .{ .responses = .{ .arena = arena, .store = in.store, .producer = in.producer } },
+                    .stream = .{ .responses = .{ .arena = arena, .store = in.store, .producer = in.producer, .redact_key = s.opts.key } },
                 };
             },
             .chat_completions => |profile| {
-                const req = try chat.encode(arena, profile, s.opts.url, supplied);
+                var req = try chat.encode(arena, profile, s.opts.url, supplied);
+                req.stream.redact_key = s.opts.key;
                 return .{ .wire = .sse, .body = req.body, .stream = .{ .chat_completions = req.stream } };
             },
         }
@@ -751,6 +752,28 @@ const Link = struct {
         }
     }
 };
+
+test "stream errors redact the configured key for Responses and Chat" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    for ([_]Api{ .responses, .{ .chat_completions = .glm } }) |api| {
+        var session = try Session.init(t.allocator, t.io, .{
+            .url = if (api == .responses) "https://example.com/responses" else "https://example.com/chat/completions",
+            .key = "test-secret",
+            .api = api,
+            .mode = .sse,
+        });
+        defer session.deinit();
+        const req = try session.prepare(ar.allocator(), try session.budget(true, "alias"), .{ .model = "alias" });
+        var x: Exchange = .{ .stream = req.stream, .obs = .{}, .idle_timeout_ms = 1000 };
+        try x.feedSse(t.io, .{ .event = null, .data =
+            \\{"type":"error","status":400,"error":{"message":"invalid test-secret"}}
+        });
+        var buf: [256]u8 = undefined;
+        try t.expectEqualStrings("http 400: invalid [redacted]", try x.result.?.failed.why.describe(&buf, false));
+    }
+}
 
 test "Chat drains all sealed calls before DONE over SSE" {
     const t = std.testing;

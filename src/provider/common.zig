@@ -57,25 +57,38 @@ pub const Excerpt = struct {
     bytes: [limit]u8 = @splat(0),
     len: u8 = 0,
 
-    pub fn fromBody(a: A, body: []const u8) Excerpt {
+    pub fn fromBody(a: A, body: []const u8, key: []const u8) Excerpt {
         // Keep diagnostics independent of the API-specific retry code parser.
         const root = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .parse_numbers = false, .duplicate_field_behavior = .use_first }) catch {
-            return fromText(body[0 .. std.mem.findAny(u8, body, "\r\n") orelse body.len]);
+            return fromText(body[0 .. std.mem.findAny(u8, body, "\r\n") orelse body.len], key);
         };
         if (root != .object) return .{};
         const fault = root.object.get("error") orelse return .{};
         if (fault != .object) return .{};
-        return fromMessage(fault.object.get("message") orelse .null);
+        return fromMessage(fault.object.get("message") orelse .null, key);
     }
 
-    pub fn fromMessage(message: std.json.Value) Excerpt {
-        return if (message == .string) fromText(message.string) else .{};
+    pub fn fromMessage(message: std.json.Value, key: []const u8) Excerpt {
+        return if (message == .string) fromText(message.string, key) else .{};
     }
 
-    fn fromText(text: []const u8) Excerpt {
+    fn append(result: *Excerpt, part: []const u8) bool {
+        if (result.len + part.len > limit) return false;
+        @memcpy(result.bytes[result.len..][0..part.len], part);
+        result.len += @intCast(part.len);
+        return true;
+    }
+
+    fn fromText(text: []const u8, key: []const u8) Excerpt {
         var result: Excerpt = .{};
         var rest = text;
         while (rest.len != 0) {
+            // Match against the full input even when the key crosses the excerpt limit.
+            if (key.len != 0 and std.mem.startsWith(u8, rest, key)) {
+                if (!result.append("[redacted]")) break;
+                rest = rest[key.len..];
+                continue;
+            }
             const n = std.unicode.utf8ByteSequenceLength(rest[0]) catch break;
             if (n > rest.len) break;
             const cp = std.unicode.utf8Decode(rest[0..n]) catch break;
@@ -88,9 +101,7 @@ pub const Excerpt = struct {
                 0x2028...0x202e, 0x2066...0x2069 => std.fmt.bufPrint(&escape, "\\u{x:0>4}", .{cp}) catch unreachable,
                 else => rest[0..n],
             };
-            if (result.len + part.len > limit) break;
-            @memcpy(result.bytes[result.len..][0..part.len], part);
-            result.len += @intCast(part.len);
+            if (!result.append(part)) break;
             rest = rest[n..];
         }
         return result;

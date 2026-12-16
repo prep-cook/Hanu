@@ -2327,6 +2327,24 @@ test "provider detail keeps the first non-JSON line only" {
     try expectFailureDetail(.{ .body = "unknown model\r\nprivate", .status = .bad_request }, "http 400: unknown model", .result);
 }
 
+test "provider detail redacts the echoed Authorization header on HTTP 400" {
+    const reply: TestPeer.Reply = .{ .status = .bad_request, .body = "Authorization: Bearer fixture\r\nprivate" };
+    const expected = "http 400: Authorization: Bearer [redacted]";
+    try expectFailureDetail(reply, expected, .result);
+    try expectFailureDetail(reply, expected, .plain);
+}
+
+test "provider detail redacts every decoded key in a JSON error" {
+    try expectFailureDetail(.{ .status = .bad_request, .body =
+        \\{"error":{"message":"fixture and fi\u0078ture"}}
+    }, "http 400: [redacted] and [redacted]", .status);
+}
+
+test "provider detail redacts a key across the excerpt boundary" {
+    const prefix: [197]u8 = @splat('a');
+    try expectFailureDetail(.{ .body = prefix ++ "fixture", .status = .bad_request }, "http 400: " ++ prefix, .result);
+}
+
 test "provider detail stops at a UTF-8 boundary within 200 bytes" {
     const prefix: [197]u8 = @splat('a');
     try expectFailureDetail(.{ .body = prefix ++ "界more", .status = .bad_request }, "http 400: " ++ prefix ++ "界", .status);

@@ -23,7 +23,7 @@
 | L3 config | `mcp_servers` | 每个配置文件 `64 KiB`，`16` 个服务 | 要求名称唯一并匹配 `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`。在联系服务前拒绝无效定义。 |
 | L1 `mcp` | 参数 / 单行 / 命令 stdout / 嵌套 / 列表 | `64 KiB` / `1 MiB` / `4 MiB` / `128` 层 / `32` 页和 `256` 个工具 | 拒绝溢出、无效 UTF-8 和格式错误的 base64。绝不截断 JSON。 |
 | MCP | 单调期限 | `ls` 和 `show` 为 `30 s`，`call` 为 `60 s` | 各服务共享一个期限，包括启动和协商。进展绝不延长它。[取消并回收](3-dataplanes.md#34-mcp-over-stdio-hanu_mcp)。 |
-| L1 `provider` | 错误消息 | 转义控制字符后最多 `200 B` | JSON 响应只取 `error.message`，非 JSON 响应只取首行。截断时保留完整的 UTF-8 字符和转义序列。不得附加请求内容或请求头。 |
+| L1 `provider` | 错误消息 | 转义控制字符后最多 `200 B` | JSON 响应只取 `error.message`，非 JSON 响应只取首行。截断前，将消息中出现的每个已配置的 API 密钥替换为 `[redacted]`。截断时保留完整的 UTF-8 字符、转义序列和脱敏标记。不得附加请求内容或请求头。 |
 | L1 `provider` | Bash `description` | `160 B` | 将连续控制字符和空白合并为一个空格。去掉首尾空白并在 UTF-8 边界截断。省略空 description。 |
 | L1 `provider` | 提供方流 | 每行 SSE 和每个事件 payload `1 MiB`；每条流的 payload 共 `16 MiB`；`1,024` 个输出项。Kimi 和 Messages 的请求最多允许输出 `16,384` 个 token。Messages 每个块最多嵌套 128 层。 | 溢出是协议错误。payload 大小计入 SSE `data` 字段之间的 LF 分隔符。 |
 | L1 `provider` | 重试 | `max_attempts <= 64`，`max_delay_ms <= 300000` | 回退和退避见[§3.2](3-dataplanes.md#retries-and-io)。 |
