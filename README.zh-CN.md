@@ -58,6 +58,8 @@ hanu config show                        # 列出每项设置及设定它的层
 
 若崩溃后留有未决前台或后台副作用（`EffectsUnknown`），核实工作区和外部进程后运行 `/ack-effects` 解锁（不会自动重跑）。
 
+`hanu usage --agents [SID]` 列出各次 worker 运行的用量和合计，费用以微美元计。在 Hanu 的 Bash 中可省略 `SID`。`--max-cost` 计入 worker 上报的费用。
+
 `hanu session list` 按最近活动列出本目录的会话，`session show <sid>` 显示单个会话。`session log <sid>` 只读扫描并校验到 `head` 的已发布谱系，输出 JSONL，不加载模型或重试配置，也不用凭据。`session export <sid> [-f json|md]` 不调用模型，输出执行过的命令及退出码、用量和最后一条回答，校验失败的日志行标为不完整。`session rm <sid>` 和 `session prune --older 30d` 不会删除运行中或仍在启动的会话。会话保存在 `${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`；相对 `XDG_DATA_HOME` 会被忽略，没有绝对 `HOME` 时不能持久化。
 
 TUI 中 `/resume` 按最近活动列出本目录的会话，每个会话两行：名称或首条消息，然后是最近活动时间、角色、日志大小、有未结算后台任务时的 `bg` 和状态。输入文字即搜索，`Esc` 清空搜索。`Space` 预览完整对话。`Enter` 结束当前会话并在同一终端继续所选会话。
