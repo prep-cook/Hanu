@@ -152,18 +152,7 @@ pub const Agents = struct {
 };
 
 const AgentCol = enum { run, state, model, turns, cost, children };
-
-fn agentWidth(c: AgentCol, model_w: u16) u16 {
-    return switch (c) {
-        // `77c0a1…`
-        .run => 10,
-        .state => 9,
-        .model => model_w + 2,
-        .turns => 7,
-        // `$12.345678`: exact dollars, a space after.
-        .cost, .children => 11,
-    };
-}
+const gap = 2;
 
 /// `$0.0812`, `~` when estimated, `—` when unknown.
 fn money(a: A, micro: ?u64, estimated: bool) ![]const u8 {
@@ -193,21 +182,14 @@ fn agentsLines(a: A, width: u16, u: *const Usage) ![]const Line {
         try l.say("no worker runs in this session", .subtle);
         return l.list.items;
     }
-    // Children, then model, then turns go first on narrow panels.
-    const sets: []const []const AgentCol = &.{ &.{ .run, .state, .model, .turns, .cost, .children }, &.{ .run, .state, .model, .turns, .cost }, &.{ .run, .state, .turns, .cost }, &.{ .run, .state, .cost } };
-    var model_w: u16 = theme.width("model");
-    for (entries) |e| model_w = @max(model_w, theme.width(try Doc.single(a, e.model)));
-    const cols = for (sets) |set| {
-        var need: u16 = 0;
-        for (set) |c| need +|= agentWidth(c, model_w);
-        if (need <= width -| kit.item_x) break set;
-    } else sets[sets.len - 1];
     const Cells = std.enums.EnumArray(AgentCol, []const u8);
     const rows = try a.alloc(Cells, entries.len + 2);
     rows[0] = .init(.{ .run = "run", .state = "state", .model = "model", .turns = "turns", .cost = "cost", .children = "children" });
     var estimated = false;
+    var turns: u64 = 0;
     for (entries, rows[1..][0..entries.len]) |e, *r| {
         estimated = estimated or e.estimated;
+        turns +|= e.turns;
         r.* = .init(.{
             .run = try a.print("{s}{s}", .{ e.child_run[0..6], kit.glyph.ellipsis }),
             .state = @tagName(e.state),
@@ -223,18 +205,42 @@ fn agentsLines(a: A, width: u16, u: *const Usage) ![]const Line {
         .run = "total",
         .state = "",
         .model = "",
-        .turns = "",
+        .turns = try a.print("{d}", .{turns}),
         .cost = if (sum.invalid) unknown else try money(a, sum.own, estimated),
         .children = if (sum.invalid) unknown else try money(a, sum.descendants, false),
     });
+    // Every column is as wide as its widest cell, so money is never cut.
+    var widths: std.enums.EnumArray(AgentCol, u16) = .initFill(0);
+    for (rows) |r| for (std.enums.values(AgentCol)) |c| {
+        widths.set(c, @max(widths.get(c), theme.width(r.get(c))));
+    };
+    // Children, then model, then turns go first on narrow panels; a model
+    // name too long for the room left is cut to it.
+    const avail = width -| kit.item_x;
+    const sets: []const []const AgentCol = &.{ &.{ .run, .state, .model, .turns, .cost, .children }, &.{ .run, .state, .model, .turns, .cost }, &.{ .run, .state, .turns, .cost }, &.{ .run, .state, .cost } };
+    const cols = for (sets) |set| {
+        var need: u16 = 0;
+        for (set) |c| if (c != .model) {
+            need +|= widths.get(c) + gap;
+        };
+        need -|= gap; // none after the last column
+        if (mem.findScalar(AgentCol, set, .model) == null) {
+            if (need <= avail) break set;
+            continue;
+        }
+        const room = avail -| need -| gap;
+        if (room >= @min(widths.get(.model), 10)) {
+            widths.set(.model, @min(widths.get(.model), room));
+            break set;
+        }
+    } else sets[sets.len - 1];
     for (rows, 0..) |r, i| {
         var x: u16 = kit.item_x;
         for (cols, 0..) |c, n| {
-            const w = agentWidth(c, model_w);
             const text = r.get(c);
             const tone: Tone = if (i == 0) .muted else if (mem.eql(u8, text, unknown)) .warning else .text;
-            try l.at(x, text, tone, if (n + 1 == cols.len) null else x + w - 1);
-            x += w;
+            try l.at(x, text, tone, if (n + 1 == cols.len) null else x + widths.get(c));
+            x += widths.get(c) + gap;
         }
         try l.end();
     }
@@ -1308,7 +1314,7 @@ test "←/→ and Tab cycle Session, Agents, Stats; entering Agents or r there r
     try testing.expectEqual(Range.week, u.range);
 }
 
-test "Agents on narrow panels drops children, then model; rows fit the width" {
+test "Agents on narrow panels drops children, then model, then turns; rows fit the width" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -1317,13 +1323,58 @@ test "Agents on narrow panels drops children, then model; rows fit the width" {
     try ledger(a, tmp.dir);
     var u: Usage = .{};
     defer u.deinit();
-    const mid = try agentsWindow(a, &u, tmp.dir, 60);
+    const full = try rowStarting(a, try agentsWindow(a, &u, tmp.dir, 60), "run ");
+    try testing.expect(has(full, "children") and has(full, "model"));
+    const mid = try agentsWindow(a, &u, tmp.dir, 50);
     const head = try rowStarting(a, mid, "run ");
     try testing.expect(!has(head, "children") and has(head, "model") and has(head, "cost"));
     try testing.expect(has(try rowStarting(a, mid, "9be4f2"), "gpt-6.3-astra"));
+    const small = try rowStarting(a, try agentsWindow(a, &u, tmp.dir, 40), "run ");
+    try testing.expect(!has(small, "model") and has(small, "turns") and has(small, "cost"));
     const narrow = try agentsWindow(a, &u, tmp.dir, 34);
-    const small = try rowStarting(a, narrow, "run ");
-    try testing.expect(!has(small, "model") and has(small, "state") and has(small, "cost"));
+    const least = try rowStarting(a, narrow, "run ");
+    try testing.expect(!has(least, "turns") and has(least, "state") and has(least, "cost"));
     try testing.expect(has(try rowStarting(a, narrow, "77c0a1"), "$0.0812"));
     for ([_]v.Window{ mid, narrow }) |w| for (0..w.height) |y| try testing.expect(theme.width(try rowText(a, w, @intCast(y))) <= w.width);
+}
+
+test "Agents never cuts money; the total row sums turns" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try ledger(a, tmp.dir);
+    const sub = "agents/" ++ parent_a;
+    try rt.ledger.write(testing.io, try tmp.dir.realPathFileAlloc(testing.io, sub, a), worker(parent_a, "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", .exited, "gpt-6.2-sol", 9, 123_456_789, 987_654_321, 30));
+    var u: Usage = .{};
+    defer u.deinit();
+    for ([_]u16{ 120, 80 }) |cols| {
+        const w = try agentsWindow(a, &u, tmp.dir, cols);
+        const row = try rowStarting(a, w, "d4d4d4");
+        try testing.expect(has(row, "$123.456789") and has(row, "$987.654321"));
+        try testing.expect(!has(row, "$123.4567" ++ kit.glyph.ellipsis));
+        const total = try rowStarting(a, w, "total ");
+        try testing.expect(has(total, " 15 "));
+        try testing.expect(has(total, "$123.747989") and has(total, "$987.699321"));
+    }
+}
+
+test "Agents cuts a long CJK model name to the room left, keeping the column" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try ledger(a, tmp.dir);
+    const sub = "agents/" ++ parent_a;
+    try rt.ledger.write(testing.io, try tmp.dir.realPathFileAlloc(testing.io, sub, a), worker(parent_a, "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5", .running, "通义千问超长模型名称测试版本二〇二六年十二月发布", 1, 1_000, 0, 40));
+    var u: Usage = .{};
+    defer u.deinit();
+    const w = try agentsWindow(a, &u, tmp.dir, 80);
+    try testing.expect(has(try rowStarting(a, w, "run "), "model"));
+    const row = try rowStarting(a, w, "e5e5e5");
+    try testing.expect(has(row, "通义千问") and has(row, kit.glyph.ellipsis ++ " ") and has(row, "$0.001"));
+    try testing.expect(has(try rowStarting(a, w, "9be4f2"), "gpt-6.3-astra"));
+    for (0..w.height) |y| try testing.expect(theme.width(try rowText(a, w, @intCast(y))) <= w.width);
 }
