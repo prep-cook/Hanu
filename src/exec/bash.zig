@@ -10,6 +10,7 @@ const A = std.mem.Allocator;
 const Map = std.process.Environ.Map;
 
 pub const snapshot = @import("snapshot.zig");
+pub const TurnDiff = @import("turn_diff.zig");
 pub const Sink = @import("sink.zig");
 
 pub const Cancellation = std.atomic.Value(bool);
@@ -65,40 +66,64 @@ fn program(a: A, io: Io, base: *const Map, name: []const u8) ![]const u8 {
     return error.NoExecutable;
 }
 
-const GitOptions = struct {
+pub const GitOptions = struct {
+    stdin: ?Io.File = null,
+    stop: ?*const Io.Event = null,
     truncated: ?*bool = null,
     deadline: ?Io.Clock.Timestamp = null,
 };
 
-fn gitDeadline(io: Io) Io.Clock.Timestamp {
+pub fn gitDeadline(io: Io) Io.Clock.Timestamp {
     return .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(2) });
 }
 
-fn git(a: A, io: Io, base: *const Map, argv: []const []const u8, opts: GitOptions) ![]const u8 {
-    var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = base, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore });
-    defer child.kill(io);
+pub fn git(a: A, io: Io, base: *const Map, argv: []const []const u8, opts: GitOptions) ![]const u8 {
+    var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = base, .stdin = if (opts.stdin) |file| .{ .file = file } else .ignore, .stdout = .pipe, .stderr = .ignore });
+    defer {
+        if (child.id) |pid| posix.kill(pid, .KILL) catch {};
+        child.kill(io);
+    }
     var storage: Io.File.MultiReader.Buffer(1) = undefined;
     var reader: Io.File.MultiReader = undefined;
     reader.init(a, io, storage.toStreams(), &.{child.stdout.?});
     defer reader.deinit();
-    const timeout: Io.Timeout = .{ .deadline = opts.deadline orelse gitDeadline(io) };
-    while (reader.fill(4096, timeout)) |_| {
+    const deadline = opts.deadline orelse gitDeadline(io);
+    while (true) {
+        // Future.cancel joins. Instead the turn owner signals a stop and this
+        // worker checks it even when Git has not written anything to stdout.
+        var until = deadline;
+        if (opts.stop) |stop| {
+            if (stop.isSet()) return error.Canceled;
+            const poll = Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(20) });
+            if (poll.compare(.lt, deadline)) until = poll;
+        }
+        reader.fill(4096, .{ .deadline = until }) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.Timeout => if (until.compare(.lt, deadline)) continue else return err,
+            else => return err,
+        };
         const bytes = reader.reader(0).buffered();
         if (bytes.len <= 65536) continue;
-        const flag = opts.truncated orelse return error.InvalidGitOutput;
+        const flag = opts.truncated orelse return error.GitOutputTooLong;
         const end = std.mem.findScalarLast(u8, bytes[0..65536], 0) orelse return error.InvalidGitOutput;
         flag.* = true;
         if (!std.unicode.utf8ValidateSlice(bytes[0..end])) return error.InvalidGitOutput;
         return a.dupe(u8, bytes[0..end]);
-    } else |err| if (err != error.EndOfStream) return err;
+    }
     try reader.checkAnyError();
+    // EOF can precede exit. Keep the same deadline until wait cannot block.
+    while (!try exited(child.id.?)) {
+        if (opts.stop) |stop| if (stop.isSet()) return error.Canceled;
+        if (deadline.durationFromNow(io).raw.toNanoseconds() <= 0) return error.Timeout;
+        try Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
     if (!(try child.wait(io)).success()) return error.GitProbeFailed;
     const bytes = try reader.toOwnedSlice(0);
     if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidGitOutput;
     return bytes;
 }
 
-fn gitPrefix(a: A, io: Io, base: *const Map, cwd: []const u8) ![6][]const u8 {
+pub fn gitPrefix(a: A, io: Io, base: *const Map, cwd: []const u8) ![6][]const u8 {
     return .{ try program(a, io, base, "git"), "--no-optional-locks", "-C", cwd, "-c", "core.fsmonitor=false" };
 }
 

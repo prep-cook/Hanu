@@ -66,6 +66,24 @@ pub const GitLaunch = struct {
     git_common_dir: []const u8 = "",
 };
 
+/// Net workspace changes for one foreground turn. Hunks are transient.
+pub const TurnFiles = struct {
+    head: NodeId = .root,
+    state: enum { ok, unavailable, not_git } = .ok,
+    reason: ?[]const u8 = null,
+    truncated: bool = false,
+    files: []const File = &.{},
+
+    pub const File = struct {
+        path: []const u8,
+        status: enum { A, M, D, T, unknown },
+        added: ?u64 = null,
+        deleted: ?u64 = null,
+        reason: ?[]const u8 = null,
+        hunks: []const u8 = "",
+    };
+};
+
 pub const ChangedFiles = struct {
     git_head_start: ?[]const u8,
     git_head_end: ?[]const u8,
