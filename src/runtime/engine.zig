@@ -199,6 +199,15 @@ pub const Report = union(enum) {
 
 pub const TaskViews = [4]?bg.TaskView;
 
+/// What `/bg cancel` and an interruption report as `bg_list`. The TUI turns
+/// them into stop-task cells.
+pub const bg_note = struct {
+    pub const requested = "bg cancellation requested";
+    pub const finished = "AlreadyFinished";
+    pub const not_found = "TaskNotFound: not registered";
+    pub const discarded = "Unpublished task operations discarded on interruption";
+};
+
 pub const SteeringView = struct {
     len: usize = 0,
     held: bool = false,
@@ -626,7 +635,7 @@ fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
         var ar = std.heap.ArenaAllocator.init(r.gpa);
         defer ar.deinit();
         try r.report(.{ .interrupted = .{ .action = target.action, .calls = try b.facts(ar.allocator(), r.session.tree()) } });
-        if (discarded) try r.report(.{ .bg_list = "Unpublished task operations discarded on interruption" });
+        if (discarded) try r.report(.{ .bg_list = bg_note.discarded });
     }
     if (r.opts.defer_navigation and target.action == .cancel) {
         r.cancel_idle = true;
@@ -1770,17 +1779,17 @@ fn backgroundCommand(r: *Runtime, op: Mail.Background) !void {
         found = true;
         switch (v.state) {
             .staged => r.planning.?.revoke(s, i),
-            .ready => if (id != null) return r.report(.{ .bg_list = "AlreadyFinished" }),
+            .ready => if (id != null) return r.report(.{ .bg_list = bg_note.finished }),
             .running, .cancel_requested => mask |= bg.bit(i),
         }
     };
-    if (id != null and !found) return r.report(.{ .bg_list = "TaskNotFound: not registered" });
+    if (id != null and !found) return r.report(.{ .bg_list = bg_note.not_found });
     if (mask != 0) {
         try r.session.markCancel(mask);
         for (&r.slots, 0..) |*s, i| if (mask & bg.bit(i) != 0) s.stop.store(true, .release);
     }
     r.refreshTasks();
-    try r.report(.{ .bg_list = "bg cancellation requested" });
+    try r.report(.{ .bg_list = bg_note.requested });
 }
 
 pub fn recent(r: *Runtime, a: A) ![]const m.BackgroundResult {
