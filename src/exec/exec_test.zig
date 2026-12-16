@@ -377,9 +377,8 @@ test "spawn unblocks SIGINT in Bash and restores a blocked caller on success and
     const opts = options(tmp.dir, &w, &stop);
     var mask = posix.sigemptyset();
     posix.sigaddset(&mask, .INT);
-    var old: posix.sigset_t = undefined;
-    posix.sigprocmask(posix.SIG.BLOCK, &mask, &old);
-    defer posix.sigprocmask(posix.SIG.SETMASK, &old, null);
+    const old = bash.threadMask(posix.SIG.BLOCK, &mask);
+    defer _ = bash.threadMask(posix.SIG.SETMASK, &old);
     // Bash cannot trap INT if it was ignored on entry, even when unblocked.
     var previous: posix.Sigaction = undefined;
     posix.sigaction(.INT, &.{
