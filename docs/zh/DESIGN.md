@@ -209,11 +209,15 @@ graph TB
 
 `hanu --resume SID --fork` 从原会话已发布的历史新建会话。`-c --fork` 选择本目录最新的完整会话，包括正在运行的会话，跳过尚未发布元数据的副本。两种方式都不写入原会话，也不锁定其日志。原会话有未决前台命令、`pending_bg` 或结果未知的操作时，Hanu 拒绝复制。请等操作结束，或在核实外部影响后到原会话执行 `/ack-effects`。
 
-创建新目录前，Hanu 按恢复会话时的规则核对原会话的启动环境指纹。Hanu 以一次读取的 `meta.json` 为准，逐批校验并复制日志，直到包含 `record_tip` 的批次，即使当前 `head` 更早。没有 `record_tip` 时只复制到最后一个完整行。副本保留各分支的头、当前分支及其头、epoch、`context_hash`、`record_tip` 和 `unpublished`。Hanu 复制所有分支引用的归档并核对大小。不可变的 blob 优先用硬链接，不能链接时复制，再校验哈希。若基线没有单独存为 blob，则从历史重建。副本通过校验后才进入常规恢复流程。
+创建新目录前，Hanu 按恢复会话时的规则核对原会话的启动环境指纹。Hanu 以一次读取的 `meta.json` 为准，逐批校验并复制日志，直到包含 `record_tip` 的批次，即使当前 `head` 更早。没有 `record_tip` 时只复制到最后一个完整行。副本保留各分支的头、当前分支及其头、epoch、`context_hash`、`record_tip` 和 `unpublished`。不可变的 blob 优先用硬链接，不能链接时复制，再校验哈希。若基线没有单独存为 blob，则从历史重建。副本通过校验后才进入常规恢复流程。
+
+Hanu 复制各分支引用的归档并核对大小。TUI 能打开这些副本，但 Hanu 不改写带校验和的日志。因此，模型在副本历史中看到的前台命令归档路径（`[archive: /abs/...]`）仍指向原会话的文件。删除原会话后，这些路径就会失效，即使归档副本还在。
+
+Hanu 不复制 `working/` 下的文件，包括待办计划（`working/todo.md`）。恢复时根据所选历史重建 `working/context.jsonl`。副本保留历史用量，但运行限额只计入本次进程及其 worker 的用量。
 
 复制、校验、恢复或前端启动失败时，Hanu 只删除本次新建的目录。错误信息包含原因和会话 ID。使用 `--json-events` 时只输出一条 `start_error`。启动成功后，即使某轮失败，仍可恢复副本。
 
-新会话在 `meta.json` 中用 `fork: {"session":"SID"}` 记录来源。`hanu session show SID` 和 `hanu session export SID -f json` 的 `forked_from` 字段显示原会话 ID，以后恢复副本时仍保留该值。创建时未用 `--fork` 的会话在 JSON 中该值为 `null`。副本有独立的 SID 和 `prompt_cache_key`。`-n` 和 `--session-id` 指定新会话的名称和 ID。Git 字段取自本次启动时的探测结果，不沿用原会话的值。原会话的 worker 属于原来那次运行，因此不复制 `agents/` 用量账本。
+新会话在 `meta.json` 中用 `fork: {"session":"SID"}` 记录来源。`hanu session show SID` 和 `hanu session export SID -f json` 的 `forked_from` 字段显示原会话 ID，以后恢复副本时仍保留该值。如果创建会话时未用 `--fork`，JSON 中的字段值为 `null`。副本有独立的 SID 和 `prompt_cache_key`。`-n` 和 `--session-id` 指定新会话的名称和 ID。Git 字段取自本次启动时的探测结果，不沿用原会话的值。原会话的 worker 属于原来那次运行，因此不复制 `agents/` 用量账本。
 
 **两个会话修改的是同一批文件。** 指定 `-C DIR` 时，Hanu 分别从原工作目录和 `DIR` 向上查找最近的 `.git` 文件或目录。若原目录在 Git 工作树内，而两边的工作树根目录不同，Hanu 以 `2` 退出，不跨项目搜索。可用 `hanu session export SID -f md` 导出交接记录，再到目标目录新建会话。
 
