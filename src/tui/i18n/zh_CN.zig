@@ -35,20 +35,20 @@ pub const strings: Strings = .{
         "/resume 切换会话：输入即可搜索 · Enter 恢复 · Space 预览 · Ctrl+R 重命名 · Ctrl+A 所有项目 · Ctrl+B 当前分支 · Ctrl+W 所有工作树 · Esc 清除/关闭 · /rename [NAME]\n" ++
         "/usage 或 /cost：Session、Agents（此会话的工作者）与 Stats（此机器） · ←/→ 或 Tab 切换 · ↑/↓ 滚动 · r 刷新 Agents，Stats 中为全部时间/7d/30d · Esc 关闭\n" ++
         "/rewind、/branch 与 /clear：工作区文件与 Git 不会还原。\n" ++
-        "/ack-effects 在你检查待处理副作用后解锁会话；不会重新执行命令\n" ++
+        "/ack-effects 核实命令造成的影响后再解锁会话；不会重新执行命令\n" ++
         "Advisor：/bg [ls|cancel ID|cancel all] · /pager bg-ID 打开后台归档\n" ++
         "/logs 选择 Bash 调用 · /pager 当前调用 · Ctrl+P 日志或选择器 · c 命令 · b 调用\n" ++
         "日志：f 仅显示问题 · / 筛选 #、命令、保留的输出 · b/Esc 从分页器返回 · q 关闭\n" ++
         "Ctrl+O 对话记录（在空白草稿中按 PgUp/Home） · Ctrl+T 切换显示思考 · Alt/Shift+Enter 换行\n" ++
         "Ctrl+T 进度：1-9 跳转 · Enter 打开 · o 跟随 · [ ] 上一个/下一个 · Esc 返回\n" ++
-        "/context：最大的行优先 · r 按文件顺序 · Enter 打开行 · i 原始文件 · y 复制文件 · Esc 返回\n" ++
+        "/context：按大小降序排列 · r 按文件顺序 · Enter 打开行 · i 原始文件 · y 复制文件 · Esc 返回\n" ++
         "Up/Down 逐行移动，在首尾行切换输入历史 · Ctrl+A/E 行首/行尾 · Ctrl+U/K 删除至行首/行尾\n" ++
         "Ctrl+R 搜索输入历史：输入可缩小范围 · Ctrl+R/↑ 更早 · Enter 编辑 · Esc/Ctrl+G 保留草稿\n" ++
         "粘贴 20+ 行或 2 KiB 的内容显示为 [pasted N lines] 或 [pasted N KiB]；仍完整发送\n" ++
         "Alt+↑ 在空白编辑器中：编辑最新的队列输入 · Esc/Ctrl+C 在忙碌时暂停未发送的输入\n" ++
         "发送消息以按顺序继续（先处理暂停的输入）；退出时不会保存\n" ++
         "Ctrl/Alt+Left/Right 或 Alt+B/F 按词移动 · Ctrl+W 或 Alt+Backspace 删除词\n" ++
-        "Ctrl+Y 取回由 Ctrl+U/K/W 删除的文本 · Alt+Y 更早的取回内容 · Ctrl+_ 或 Ctrl+/ 撤销\n" ++
+        "Ctrl+Y 取回由 Ctrl+U/K/W 删除的文本 · Alt+Y 换成之前删除的文本 · Ctrl+_ 或 Ctrl+/ 撤销\n" ++
         "/copy [code|bash] · 在 Ctrl+O 中：拖动复制 · 双击字词 · 三击整行 · Ctrl+click 打开链接\n" ++
         "/ 列出命令：↑/↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭 · /exit 退出\n" ++
         "分页器、上下文与帮助：/ 查找（智能大小写） · Enter 搜索 · n/N 下一个/上一个 · Esc 取消\n" ++
