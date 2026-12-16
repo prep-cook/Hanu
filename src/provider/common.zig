@@ -80,6 +80,10 @@ pub const ArgSchema = .{
             .maximum = 86400,
         },
         .cwd = .{ .type = "string" },
+        .description = .{
+            .type = "string",
+            .description = "Clear, concise description of what this command does in active voice, 5–10 words (for example: 'List files in the current directory', 'Run the test suite').",
+        },
     },
     .required = .{"command"},
     .additionalProperties = false,
@@ -107,10 +111,31 @@ pub fn rows(a: A, bytes: []const u8, tail: ?usize) ![]const m.context.Row {
     return out.items;
 }
 
+fn cleanDescription(a: A, text: []const u8) !?[]const u8 {
+    var buf: [160]u8 = undefined;
+    var len: usize = 0;
+    var it = (try std.unicode.Utf8View.init(text)).iterator();
+    while (it.nextCodepointSlice()) |bytes| {
+        const cp = try std.unicode.utf8Decode(bytes);
+        const part = if (cp < 32 or (cp >= 127 and cp <= 159) or m.isBlank(bytes)) " " else bytes;
+        if (part[0] == ' ' and (len == 0 or buf[len - 1] == ' ')) continue;
+        if (len + part.len > buf.len) break;
+        @memcpy(buf[len..][0..part.len], part);
+        len += part.len;
+    }
+    const clean = std.mem.trimEnd(u8, buf[0..len], " ");
+    return if (clean.len == 0) null else try a.dupe(u8, clean);
+}
+
 pub fn asCall(a: A, call_id: ?[]const u8, name: ?[]const u8, args: []const u8) !m.Call {
     const id = call_id orelse return error.InvalidCall;
     if (id.len == 0 or id.len > 256 or !eq(u8, name orelse "", "bash")) return error.InvalidCall;
-    const command = try std.json.parseFromSliceLeaky(m.CommandSpec, a, args, .{});
+    // A typed optional byte slice would also accept explicit null and JSON arrays.
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, a, args, .{ .parse_numbers = false });
+    if (value != .object) return error.InvalidArguments;
+    if (value.object.get("description")) |d| if (d != .string) return error.InvalidArguments;
+    var command = try std.json.parseFromValueLeaky(m.CommandSpec, a, value, .{});
+    if (command.description) |text| command.description = try cleanDescription(a, text);
     if (command.timeout_s == 0 or command.timeout_s > 86400 or std.mem.findScalar(u8, command.command, 0) != null) return error.InvalidArguments;
     if (command.cwd) |p| if (p.len == 0 or std.mem.findScalar(u8, p, 0) != null) return error.InvalidArguments;
     return .{ .call_id = id, .args = command };
@@ -161,6 +186,54 @@ pub const Producer = struct {
         return if (fingerprint.eql(p.fingerprint)) item else null;
     }
 };
+
+test "Bash description collapses controls and treats blank text as absent" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const call = try asCall(a, "id", "bash",
+        \\{"command":"printf '\\n'","description":" \tList\r\n \u0000files\u001b\u007f\u0085in\u2028this\u2029目录  "}
+    );
+    try t.expectEqualStrings("List files in this 目录", call.args.description.?);
+    try t.expectEqualStrings("printf '\\n'", call.args.command);
+    for ([_][]const u8{
+        \\{"command":"pwd"}
+        ,
+        \\{"command":"pwd","description":""}
+        ,
+        \\{"command":"pwd","description":" \t\r\n\u0000 "}
+    }) |args| try t.expect((try asCall(a, "id", "bash", args)).args.description == null);
+}
+
+test "Bash description caps ASCII at 160 bytes" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const text: [160]u8 = @splat('x');
+    const call = try asCall(ar.allocator(), "id", "bash", "{\"command\":\"pwd\",\"description\":\"" ++ text ++ "more\"}");
+    try t.expectEqualStrings(&text, call.args.description.?);
+}
+
+test "Bash description cuts only at UTF-8 boundaries" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const prefix: [157]u8 = @splat('x');
+    const fits = try asCall(ar.allocator(), "id", "bash", "{\"command\":\"pwd\",\"description\":\"" ++ prefix ++ "界!\"}");
+    try t.expectEqualStrings(prefix ++ "界", fits.args.description.?);
+    const cut = try asCall(ar.allocator(), "id", "bash", "{\"command\":\"pwd\",\"description\":\"" ++ prefix ++ "x界\"}");
+    try t.expectEqualStrings(prefix ++ "x", cut.args.description.?);
+}
+
+test "Bash description rejects non-strings including null and byte arrays" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    inline for (.{ "null", "false", "12", "{}", "[65]" }) |value| {
+        try t.expectError(error.InvalidArguments, asCall(ar.allocator(), "id", "bash", "{\"command\":\"pwd\",\"description\":" ++ value ++ "}"));
+    }
+}
 
 test "private replay omits foreign items and treats legacy items as Responses" {
     const t = std.testing;

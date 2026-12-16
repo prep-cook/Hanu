@@ -96,7 +96,7 @@ test "Chat replays interleaved calls as one assistant, then exact receipts and s
         \\[{"role":"system","content":"system prompt"},{"role":"user","content":"go"},{"role":"assistant","content":null,"reasoning_content":"私密","tool_calls":[{"id":"a","type":"function","function":{"name":"bash","arguments":"{ \"command\": \"pwd\" }"}},{"id":"b","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo ☕\"}"}}]},{"role":"tool","content":"result\n[meter ...]","tool_call_id":"a"},{"role":"tool","content":"☕","tool_call_id":"b"},{"role":"user","content":"next"},{"role":"user","content":"steer"}]
     , root.get("messages").?);
     try expectJson(a,
-        \\[{"type":"function","function":{"name":"bash","description":"Run a shell command and return its bounded output.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_s":{"type":"integer","minimum":1,"maximum":86400},"cwd":{"type":"string"}},"required":["command"],"additionalProperties":false}}}]
+        \\[{"type":"function","function":{"name":"bash","description":"Run a shell command and return its bounded output.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_s":{"type":"integer","minimum":1,"maximum":86400},"cwd":{"type":"string"},"description":{"type":"string","description":"Clear, concise description of what this command does in active voice, 5–10 words (for example: 'List files in the current directory', 'Run the test suite')."}},"required":["command"],"additionalProperties":false}}}]
     , root.get("tools").?);
     try t.expectEqualStrings("max", root.get("reasoning_effort").?.string);
     try t.expect(root.get("stream").?.bool);

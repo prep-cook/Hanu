@@ -1202,6 +1202,20 @@ test "heartbeat requires quiet, the same turn, an empty unlocked stream and a wr
     try t.expect(!c.beat(pipe[1], 3, 1000, 3000, 0));
 }
 
+test "JSONL tool_call includes the optional description alongside the command" {
+    const t = std.testing;
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var v: View = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    try View.emit(&v, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "pwd", .description = "Show the current directory" } } });
+    try View.emit(&v, .{ .tool_call = .{ .call_id = "y", .args = .{ .command = "true" } } });
+    try t.expectEqualStrings(
+        \\{"tool_call":{"call_id":"x","name":"bash","args":{"command":"pwd","timeout_s":120,"cwd":null,"description":"Show the current directory"}}}
+        \\{"tool_call":{"call_id":"y","name":"bash","args":{"command":"true","timeout_s":120,"cwd":null}}}
+        \\
+    , out.written());
+}
+
 test "compact plain output owns one bounded command and quotes every terminal fact" {
     const t = std.testing;
     var out: Io.Writer.Allocating = .init(t.allocator);

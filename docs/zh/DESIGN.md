@@ -115,7 +115,7 @@ graph TB
 | `session_init` | 初始 `ShellSnapshot`、启动环境中稳定变量的指纹、模型名和系统提示哈希 |
 | `user_message` | 文本以及来源 `prompt` 或 `steer` |
 | `model_turn` | `model`（请求中指定、用于计费的模型）、回答、公开的推理摘要、工具调用、提供方私有重放 blob 的哈希、usage、`completed` / `incomplete` |
-| `tool_exec` | `call_id`、命令、实际 cwd、退出/超时/取消状态、头尾文本、字节数、归档路径/完整性、耗时、可选下一份 shell 快照 |
+| `tool_exec` | `call_id`、命令、可选的 `description`、实际 cwd、退出/超时/取消状态、头尾文本、字节数、归档路径/完整性、耗时、可选下一份 shell 快照 |
 | `context_edit` | `prev_hash` 与新基线的 `snapshot_blob`（也是编辑后的哈希） |
 | `background_result` | 宿主 ID、来源 head、分支 SHA-256、终态/退出码、耗时、观察/保存字节、可空相对归档及完整性；不含命令、输出或 shell |
 
@@ -147,7 +147,7 @@ graph TB
 
 ### 2.3 FreeHand 极简 Prompt 与双向 Meter
 
-`model/prompt.zig` 在创建会话及每次请求时按 `start_dir`、`os`、`shell`、指令、Skills 索引的固定顺序构造首部。`start_dir` 是根 `session_init.initial_shell.cwd`，不是当前目录。`--resume` 沿用原根，不改旧 `prompt_hash`。版本或 Skills 变化仍可改变首部；首部稳定不保证上游缓存命中。唯一工具是 `bash(command, timeout_s?, cwd?)`。
+`model/prompt.zig` 在创建会话及每次请求时按 `start_dir`、`os`、`shell`、指令、Skills 索引的固定顺序构造首部。`start_dir` 是根 `session_init.initial_shell.cwd`，不是当前目录。`--resume` 沿用原根，不改旧 `prompt_hash`。版本或 Skills 变化仍可改变首部；首部稳定不保证上游缓存命中。唯一工具是 `bash(command, timeout_s?, cwd?, description?)`。
 
 无论是否配置服务，Agent 和 Advisor 都在 Bash 段落后加入固定的一行：`Run hanu mcp ls in Bash to discover available MCP servers and tools.` 本次发布只改变一次前缀。增删服务不会改变提示词或 `bash` 工具模式，配置中的服务名也不会写入前缀。模型通过 Bash 运行 CLI（§5.1）发现工具。
 
@@ -273,7 +273,7 @@ L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块
 
 ### 3.3 `hanu_exec`：真 `bash -c` + 宿主托管 `ShellSnapshot`（方案 C）与有界 Sink
 
-- **唯一工具 Schema**：`bash(command: string, timeout_s?: int [1..86400, default 120], cwd?: string)`。
+- **唯一工具 Schema**：`bash(command: string, timeout_s?: int [1..86400, default 120], cwd?: string, description?: string)`。只有 `command` 必填。模型可用 5–10 个词简述命令的用途，建议使用主动语态。Hanu 拒绝非字符串的 `description`，也不会执行说明中的内容。
 - **L1 可替换契约**：`(base_env, ShellSnapshot, CommandSpec) -> (ToolExecResult, ?NextShellSnapshot)`。
 - **非登录 `bash -c` + 原生 `execve`/`chdir`（修复 `bash -lc` 覆盖 `.venv` `PATH` 漏洞）**：
   1. Hanu 在计算 `base_env` 指纹前移除父进程密钥变量、默认和用户指定的 AA 密钥变量、worker 密钥来源变量，以及 `HANU_WORKER_KEY`、`HANU_API_KEY_ENV`、`HANU_CONTEXT_FILE`、`HANU_TODO_FILE`、`HANU_NOTE_FILE`、`HANU_TASK_*`、`HANU_AGENT_*`、`HANU_MAX_*`、`HANU_TIMEOUT` 和 `HANU_HARD_LIMITS`。
@@ -487,6 +487,8 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 
 首行 `{"start":{...}}` 报告协议版本、程序版本、会话 ID、模型、推理强度、角色和恢复状态。用 `--fork` 启动时，`resumed` 为 `true`，`forked_from` 为原会话 SID。其他启动方式下 `forked_from` 为 `null`，包括以后恢复该副本时。启动失败只输出 `start_error`，例如 `{"start_error":{"schema":2,"code":"MissingCredential","message":"missing credential; no request sent"}}`。`-p PROMPT` 立即启动首轮。各轮共用一个会话，可沿用同一 WS 段。写入 `result` 即结束本轮，导航和空闲状态在此之后。读到 EOF 后，Hanu 完成本轮，再按顺序处理队列；控制命令不产生 `result`。
 
+如果调用带有说明，`tool_call` 事件会在 `args.command` 之外列出 `args.description`。
+
 空闲时，接收用户消息即预定下一轮，无需等控制器启动。紧随其后的取消请求会取消该轮，用户消息则作为该轮的 Steering。
 
 使用 `--heartbeat 30s` 时，只有当前轮次连续 30 秒没有输出，Hanu 才发送心跳。阶段为 `model`、`tool`、`retry_wait` 或 `settling`。`elapsed_ms` 从本轮开始计时，`call_id` 最多保留 64 字节。纯文本模式向 stderr 写入 `[heartbeat] tool 1m35s · quiet 30s · turn 3`。JSON 示例：
@@ -546,6 +548,7 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | **L3 config** | `mcp_servers` | 每个配置文件 `64 KiB`，最多 `16` 个服务 | 名称须唯一并匹配 `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`。联系服务前拒绝无效定义。 |
 | **L1 `mcp`** | 参数 / 单行 / 命令累计 stdout / 嵌套 / 列表 | `64 KiB` / `1 MiB` / `4 MiB` / `128` 层 / `32` 页且最多 `256` 个工具 | 拒绝超限、非法 UTF-8 和无效 base64，不截断 JSON。 |
 | **L1 `mcp`** | 命令期限（单调时钟） | 列表 `30 秒`，调用 `60 秒`，含启动和协商 | 进度消息不延长期限。超时取消并回收，见 §3.4。 |
+| **L1 `provider`** | Bash `description` | `160 B` | 将连续的控制字符和空白字符合并为一个空格，去掉首尾空格，按 UTF-8 字符边界截断。结果为空则省略该字段。 |
 | **L1 `provider`** | 使用 SSE 或 WS 的 Responses、使用 SSE 的 Chat | SSE 每行、每个事件的数据各限 `1 MiB`，每条流的事件数据合计限 `16 MiB`，输出项最多 `1,024` 个 | 超限按协议错误处理。SSE 的数据大小包括连接 `data` 字段的 LF。 |
 | **L1 `provider`** | WS 软/硬/空闲/心跳；重试 | 默认 `45m/53m/8m/25s`；`max_attempts <= 64`（默认 11），`max_delay_ms <= 300000`（默认 60000） | 只在请求边界切段；握手降级、退避和快速失败的条件见 §3.2 |
 | **L1 `store`** | 草稿与最终闭合投影 | `8 MiB` | 草稿拒绝后保留 `.rejected`（超长草稿只保存已读的有界前缀）；原基线加本轮也放不下时不推进 head，见 §2.2 |

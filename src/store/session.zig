@@ -1031,6 +1031,7 @@ pub fn markIntent(s: *Session, g: Guard, intent: m.Intent) !void {
     const detail: m.Intent = .{
         .call_id = intent.call_id,
         .command = try boundedDetail(&command, intent.command),
+        .description = intent.description,
         .cwd = try boundedDetail(&cwd, intent.cwd),
     };
     var next = s.meta;

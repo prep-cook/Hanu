@@ -97,12 +97,16 @@ def probe():
 def resume(model):
     profile = PROFILES[model]
     marker = project / model
-    arguments = [json.dumps({'command': f'printf {n} >> {model}; echo result{n}'}) for n in range(2)]
+    description = 'Record the first result for '.ljust(159, 'x')
+    arguments = [json.dumps(dict(command=f'printf 0 >> {model}; echo result0', description=description + '界')),
+                 json.dumps(dict(command=f'printf 1 >> {model}; echo result1'))]
 
     def reply(body, i, conn):
         if i == 5:
             assert body['model'] == 'fixture' and PRIVATE not in str(body)
-            assert [m['call_id'] for m in body['input'] if m.get('type') == 'function_call'] == ['call0', 'call1']
+            replay = [m for m in body['input'] if m.get('type') == 'function_call']
+            assert [m['call_id'] for m in replay] == ['call0', 'call1']
+            assert json.loads(replay[0]['arguments'])['description'] == description
             item = dict(type='reasoning', id='r', summary=[], encrypted_content='responses-secret')
             return [complete('r5', item, answer('other'))], False
         messages = check(body, 'glm-5.3' if i == 4 else model)
@@ -125,6 +129,10 @@ def resume(model):
 
     with Lab('resume-' + model, reply, mode='auto') as lab:
         rows = lab.cli('--model', model, *ARGS)
+        reported = [r['tool_call'] for r in rows if 'tool_call' in r]
+        assert {c['call_id'] for c in reported} == {'call0', 'call1'}
+        for c in reported:
+            assert c['args'].get('description') == (description if c['call_id'] == 'call0' else None)
         sd = locate(rows[0]['start']['session_id'])
         meta, ctx, hist = lab.snapshot(sd, 'first')
         assert [e['call_id'] for e in events(hist, 'tool_exec')] == ['call0', 'call1']
@@ -149,7 +157,7 @@ def resume(model):
         assert rows[-1]['result']['error'] == 'PrivateHistoryMismatch'
         assert lab.gets == 0 and lab.posts == 6 and marker.read_text() == '01'
         check_private(lab, sd)
-    print('PASS', model, 'interleaved calls, cache charges, private resume and model/API switches', flush=True)
+    print('PASS', model, 'interleaved calls, bounded descriptions, cache charges, private resume and model/API switches', flush=True)
 
 
 def redirects():
