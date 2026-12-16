@@ -67,7 +67,7 @@ const Exchange = struct {
         if (x.stream.finished and x.result != null) return;
         var why = f;
         why.partial = x.stream.seen;
-        x.result = .{ .failed = .{ .why = why, .partial = x.stream.partial() } };
+        x.result = .{ .failed = .{ .why = why, .partial = x.stream.partial(), .usage = x.stream.latest_usage } };
     }
 
     fn advance(x: *Exchange, io: Io) void {
@@ -93,10 +93,7 @@ const Exchange = struct {
             .none => {},
             .notice => |n| x.obs.emit(n),
             .completed => |v| x.result = .{ .complete = v },
-            .failed => |c| {
-                x.fail(.{ .kind = if (c.incomplete) .incomplete else .remote, .code = c.code, .status = c.status });
-                x.result.?.failed.usage = c.usage;
-            },
+            .failed => |c| x.fail(.{ .kind = if (c.incomplete) .incomplete else .remote, .code = c.code, .status = c.status }),
         }
         x.advance(io);
     }
@@ -117,6 +114,45 @@ const Exchange = struct {
         }
     }
 };
+
+test "drop and cancellation retain only the latest valid stream usage" {
+    const t = std.testing;
+    const latest: codec.Usage = .{ .input_tokens = 5, .output_tokens = 2, .input_tokens_details = .{ .cached_tokens = 3 } };
+    for ([_]seg.Failure{ .{ .kind = .drop }, .{ .kind = .canceled } }) |why| {
+        var x: Exchange = .{ .stream = .{ .arena = t.allocator }, .obs = .{}, .idle_timeout_ms = 1000 };
+        x.stream.recordUsage(.{ .input_tokens = 5, .output_tokens = 0 });
+        x.stream.recordUsage(latest);
+        x.stream.recordUsage(.{ .input_tokens = 5, .output_tokens = 3, .total_tokens = 6 });
+        x.fail(why);
+        const f = x.result.?.failed;
+        try t.expectEqualDeep(why, f.why);
+        try t.expectEqualDeep(@as(?codec.Usage, latest), try f.usage);
+        try t.expectEqualDeep(m.MeterSnapshot{}, f.partial.usage);
+    }
+}
+
+test "invalid stream usage alone leaves usage unknown on drop" {
+    const t = std.testing;
+    var x: Exchange = .{ .stream = .{ .arena = t.allocator }, .obs = .{}, .idle_timeout_ms = 1000 };
+    x.stream.recordUsage(.{ .input_tokens = std.math.maxInt(u64), .output_tokens = 1 });
+    x.fail(.{ .kind = .drop });
+    try t.expect(try x.result.?.failed.usage == null);
+}
+
+test "terminal failure usage replaces partial usage and survives teardown" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var x: Exchange = .{ .stream = .{ .arena = ar.allocator() }, .obs = .{}, .idle_timeout_ms = 1000 };
+    x.stream.recordUsage(.{ .input_tokens = 5, .output_tokens = 1 });
+    try x.feed(t.io,
+        \\{"type":"response.failed","response":{"usage":{"input_tokens":5,"output_tokens":4}}}
+    );
+    x.fail(.{ .kind = .canceled });
+    const f = x.result.?.failed;
+    try t.expectEqual(.remote, f.why.kind);
+    try t.expectEqual(4, (try f.usage).?.output_tokens);
+}
 
 test "invalid failed usage keeps the remote retry decision" {
     const t = std.testing;
@@ -141,12 +177,14 @@ test "terminal completion survives a retryable teardown error" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     var x: Exchange = .{ .stream = .{ .arena = ar.allocator() }, .obs = .{}, .idle_timeout_ms = 1000 };
+    x.stream.recordUsage(.{ .input_tokens = 1, .output_tokens = 0 });
     try x.feed(t.io,
         \\{"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1}}}
     );
     x.fail(.{ .kind = .drop });
     try t.expect(x.result.? == .complete);
     try t.expectEqual(2, x.result.?.complete.usage.input_tokens);
+    try t.expectEqualDeep(x.result.?.complete.usage, (try x.stream.latest_usage).?);
 }
 
 pub const Options = struct {

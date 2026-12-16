@@ -1772,7 +1772,7 @@ test "reported usage on failed and incomplete attempts overrides status and char
 
 const ledgerOpts: Options = .{ .model = "fixture", .session_id = "sid", .link = .{ .url = "http://fixture.invalid", .key = "fixture" } };
 
-test "failed usage counts toward run limits but not the partial journal entry" {
+test "charge a drop and its retry once each but leave partial journal usage empty" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1783,12 +1783,25 @@ test "failed usage counts toward run limits but not the partial journal entry" {
     defer r.deinit();
     var job: ModelJob = undefined;
     job.sent = .init(true);
-    job.out = .{ .failed = .{ .why = .{ .kind = .incomplete }, .partial = .{ .status = .incomplete }, .usage = .{ .input_tokens = 3, .output_tokens = 1 } } };
+    job.budget = try r.link.budget(true, opts.model);
+    try job.budget.issue(r.link.opts.policy);
+    const usage: provider.Usage = .{ .input_tokens = 3, .output_tokens = 1 };
+    var stream: provider.codec.Stream = .{ .arena = t.allocator };
+    stream.recordUsage(usage);
+    stream.recordUsage(usage);
+    job.out = .{ .failed = .{ .why = .{ .kind = .drop }, .partial = stream.partial(), .usage = stream.latest_usage } };
     r.charge(&job);
-    const partial = (try job.out).failed.partial;
+    const failure = (try job.out).failed;
     try t.expectEqual(4, r.spend.cost_microusd.?);
-    try t.expectEqualStrings(opts.model, partial.model);
-    try t.expectEqualDeep(m.MeterSnapshot{}, partial.usage);
+    try t.expectEqualStrings(opts.model, failure.partial.model);
+    try t.expectEqualDeep(m.MeterSnapshot{}, failure.partial.usage);
+
+    try t.expect(r.link.afterFailure(&job.budget, failure.why, false) == .retry);
+    try job.budget.issue(r.link.opts.policy);
+    job.out = .{ .complete = .{ .model = .{}, .blobs = &.{}, .usage = usage } };
+    r.charge(&job);
+    try t.expectEqual(8, r.spend.cost_microusd.?);
+    try t.expectEqual(1, r.spend.turns);
 }
 
 test "each charge replaces one private run file; resume preserves the previous exit" {

@@ -10,13 +10,15 @@ test "failed and incomplete responses retain validated usage" {
     inline for (.{ "failed", "incomplete" }) |kind| {
         var s: c.Stream = .{ .arena = ar.allocator() };
         const update = try s.feed("{\"type\":\"response." ++ kind ++ "\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":4}}}}");
-        const u = (try update.failed.usage).?;
+        try t.expect(update == .failed);
+        const u = (try s.latest_usage).?;
         try t.expectEqual(5, u.input_tokens);
         try t.expectEqual(4, u.cachedTokens().?);
         try t.expectEqual(2, u.output_tokens);
         var bad: c.Stream = .{ .arena = ar.allocator() };
         const invalid = try bad.feed("{\"type\":\"response." ++ kind ++ "\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":4}}}}");
-        try t.expectError(error.InvalidUsage, invalid.failed.usage);
+        try t.expect(invalid == .failed);
+        try t.expectError(error.InvalidUsage, bad.latest_usage);
     }
 }
 
