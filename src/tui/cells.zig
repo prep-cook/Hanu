@@ -61,6 +61,8 @@ pub const Block = struct {
     staged: bool = false,
     incomplete: bool = false,
     edit_warning: bool = false,
+    /// The level of a log line shown as an effects cell.
+    level: ?std.log.Level = null,
     // Queued calls past the first two fold into one `+N queued` row on the
     // first hidden one (`more`); the rest take no rows.
     hidden: bool = false,

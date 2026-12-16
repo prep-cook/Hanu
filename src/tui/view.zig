@@ -17,6 +17,8 @@ const cells = @import("cells.zig");
 const Popup = @import("slash.zig").Popup;
 const Todo = @import("todo.zig");
 const Block = cells.Block;
+/// A held log line, worded as std.log words it.
+pub const Notice = struct { level: std.log.Level, text: []const u8 };
 const Kind = cells.Kind;
 const Issue = cells.Issue;
 const A = std.mem.Allocator;
@@ -93,8 +95,8 @@ viewer_from: enum { end, page_up, home } = .end,
 commit: struct { block: usize = 0, row: usize = 0 } = .{},
 published_upto: usize = 0,
 head: ?m.NodeId = null,
-/// Warnings and errors logged before the TUI started, shown under the header.
-notices: []const []const u8 = &.{},
+/// Log lines held before the TUI started, shown under the header.
+notices: []const Notice = &.{},
 live_top: u16 = 0, // first row of the last live frame
 /// The `/` popup above the composer.
 slash: Popup = .{},
@@ -489,6 +491,12 @@ pub fn note(s: *View, text: []const u8) !void {
     try put(s.a, &s.hint, text);
 }
 
+/// A log line as a transcript cell.
+pub fn logLine(s: *View, n: Notice) !void {
+    const i = try s.block(.effects, n.text, false);
+    s.blocks.items[i].level = n.level;
+}
+
 pub fn showFeedback(s: *View, text: []const u8) !void {
     s.clearFeedback();
     try s.feedback.appendSlice(s.a, text);
@@ -848,7 +856,7 @@ pub fn restore(s: *View, r: *rt) !void {
     s.clearHistory();
     if (first) {
         _ = try s.block(.header, "", false);
-        for (s.notices) |text| _ = try s.block(.effects, text, false);
+        for (s.notices) |n| try s.logLine(n);
         s.notices = &.{};
     } else {
         const line = try std.fmt.allocPrint(s.a, "branch {s} · #{d}", .{ r.session.meta.branch, @backingInt(r.session.meta.head) });
@@ -3025,7 +3033,7 @@ test "startup notices sit under the header, indented like other cells, once" {
     var env = std.process.Environ.Map.init(a);
     try env.put("PATH", t.environ.getPosix("PATH").?);
     const warning = "warning: API unconfirmed; assuming Responses";
-    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low", .ready = true, .notices = &.{warning} };
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low", .ready = true, .notices = &.{.{ .level = .warn, .text = warning }} };
     defer ui.deinit();
     var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
         .interactive = true,
