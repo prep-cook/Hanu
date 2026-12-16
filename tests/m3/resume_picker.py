@@ -48,7 +48,8 @@ def main():
             assert lines[at] == '    SECOND' and lines[at + 1].startswith('    now · ') and lines[at + 1].endswith('current'), lines[at:at + 2]
             at = next(i for i, line in enumerate(lines) if 'alpha' in line)
             assert lines[at] == '  ❯ alpha' and lines[at + 1].startswith('    now · '), lines[at:at + 2]
-            assert lines[-1] == '  space to preview · enter to resume · ctrl+a to show all projects · ctrl+r to rename · esc to close', lines[-1]
+            assert lines[-2:] == ['  space to preview · enter to resume · ctrl+a to show all projects · ctrl+b to only show current branch',
+                                  '  ctrl+w to show all worktrees · ctrl+r to rename · esc to close'], lines[-2:]
             print('picker:\n' + '\n'.join(lines[:10]), flush=True)
             # Space previews the transcript in the main view's cells; Esc goes back.
             _, lines = key(b' ', 'answer to FIRST')

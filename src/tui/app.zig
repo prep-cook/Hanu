@@ -547,7 +547,7 @@ fn submit(s: *App, raw: []const u8) !void {
         errdefer help.deinit();
         try help.body.replace(s.a, "/retry [on|off|status] · /clear · /skill NAME (Tab) · " ++ theme_usage ++ " · /help\n" ++
             "/rewind [ID] · /branch NAME [ID] · /context · /compact [FOCUS] · /segment · /image PATH\n" ++
-            "/resume switch session: type to search · Enter resume · Space preview · Ctrl+R rename · Ctrl+A all projects · Esc clear/close · /rename [NAME]\n" ++
+            "/resume switch session: type to search · Enter resume · Space preview · Ctrl+R rename · Ctrl+A all projects · Ctrl+B current branch · Ctrl+W all worktrees · Esc clear/close · /rename [NAME]\n" ++
             "/usage or /cost: Session, Agents (this session's workers) and Stats (this machine) · ←/→ or Tab switch · ↑/↓ scroll · r refresh Agents, all time/7d/30d in Stats · Esc close\n" ++
             "/rewind, /branch and /clear: " ++ m.feedback.workspace ++ "\n" ++
             "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
@@ -799,7 +799,7 @@ fn sessionAction(s: *App, act: Sessions.Action) !void {
         .none, .close => {},
         .open => |p| try s.choose(p),
         .rename => |r| try s.renameSession(r.pick, r.name),
-        .scope => try s.rescope(),
+        .scope => |f| try s.rescope(f),
         .preview => |p| try s.startPreview(p),
     }
 }
@@ -917,19 +917,15 @@ fn previewView(s: *App) !*View {
     return tv;
 }
 
-/// Ctrl+A in /resume: list the other scope, keeping the filter.
-fn rescope(s: *App) !void {
-    const all = blk: {
-        try s.view.mutex.lock(s.io);
-        defer s.view.mutex.unlock(s.io);
-        break :blk !(s.sessionList() orelse return).all;
-    };
-    var fresh = (try s.readSessions(all)) orelse return;
+/// Ctrl+A or Ctrl+W in /resume: read the sessions again for `f`, keeping the search.
+fn rescope(s: *App, f: Sessions.Filter) !void {
+    var fresh = (try s.readSessions(f.all or f.worktrees)) orelse return;
     var owned = true;
     defer if (owned) fresh.deinit();
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     const old = s.sessionList() orelse return;
+    fresh.filter = f;
     try fresh.search(old.query());
     old.deinit();
     old.* = fresh;
@@ -968,17 +964,18 @@ fn choose(s: *App, p: Sessions.Pick) !void {
         s.quitting = true;
         return;
     };
-    const all = blk: {
+    const f = blk: {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        break :blk (s.sessionList() orelse return).all;
+        break :blk (s.sessionList() orelse return).filter;
     };
-    var fresh = (try s.readSessions(all)) orelse return;
+    var fresh = (try s.readSessions(f.all or f.worktrees)) orelse return;
     var owned = true;
     defer if (owned) fresh.deinit();
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     const old = s.sessionList() orelse return;
+    fresh.filter = old.filter;
     try fresh.refresh(old.query(), p.project, p.id, why);
     old.deinit();
     old.* = fresh;
@@ -3982,7 +3979,7 @@ test "/resume: Ctrl+R renames under the journal lock; Ctrl+A lists every project
     // Ctrl+A: every project. The other project's session resumes in its own directory.
     try s.decoder.feed(&s, "\x01");
     const list = &s.overlay.?.sessions.?;
-    try t.expect(list.all);
+    try t.expect(list.filter.all);
     try t.expectEqual(3, list.entries.len);
     try s.decoder.feed(&s, "far");
     try t.expectEqualStrings("far", list.chosen().?.id);
