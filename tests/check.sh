@@ -163,6 +163,7 @@ else
     m3 "$tui" resume_picker.py
     m3 "$tui" fork.py
     m3 "$tui" progress.py
+    m3 "$tui" language.py
 fi
 
 if [[ $profile == nightly ]]; then
