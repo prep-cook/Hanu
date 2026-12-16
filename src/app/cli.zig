@@ -12,7 +12,7 @@ pub const Format = output.Format;
 
 /// Bare verbs. Everything else that manages state is an object with actions.
 const Verb = enum { agent, advisor, task, probe, help };
-pub const Object = enum { session, model, skill, config, usage };
+pub const Object = enum { session, model, skill, mcp, config, usage };
 pub const Command = enum {
     session_list,
     session_show,
@@ -24,6 +24,9 @@ pub const Command = enum {
     model_show,
     skill_list,
     skill_show,
+    mcp_ls,
+    mcp_show,
+    mcp_call,
     config_show,
     config_get,
     config_set,
@@ -172,6 +175,35 @@ pub fn spec(c: Command) Spec {
             .summary = "Show one indexed skill and the path of its SKILL.md.",
             .example = "hanu skill show NAME",
         },
+        .mcp_ls => .{
+            .object = .mcp,
+            .action = "ls",
+            .formats = &table_json,
+            .columns = &.{ "server", "tool", "status" },
+            .brief = "list live tools by server",
+            .summary = "Start each configured server and list its tools. Unavailable servers\nget a row with no tool and make the command exit 1.",
+            .example = "hanu mcp ls -f json",
+        },
+        .mcp_show => .{
+            .object = .mcp,
+            .action = "show",
+            .args = &.{ "SERVER", "TOOL" },
+            .formats = &table_json,
+            .columns = &.{ "server", "tool", "description", "input_schema" },
+            .brief = "show a description and input schema",
+            .summary = "Fetch the live tool definition. Put -- before a tool starting with '-'.",
+            .example = "hanu mcp show notes echo -c input_schema",
+        },
+        .mcp_call => .{
+            .object = .mcp,
+            .action = "call",
+            .args = &.{ "SERVER", "TOOL", "JSON" },
+            .formats = &table_json,
+            .columns = &.{ "server", "tool", "is_error", "content", "structured_content" },
+            .brief = "call a tool with one JSON object",
+            .summary = "Send one JSON object ({} for no arguments). Put -- before a tool starting\nwith '-'. Print text by default, even with -f table. Use -c for fields or\n-f json for typed content. A tool error prints the result and exits 1.",
+            .example = "hanu mcp call notes echo '{\"text\":\"hello\"}'",
+        },
         .config_show => .{
             .object = .config,
             .action = "show",
@@ -195,7 +227,7 @@ pub fn spec(c: Command) Spec {
             .args = &.{ "KEY", "VALUE" },
             .project = true,
             .brief = "write a value to the user or project config",
-            .summary = "Write KEY to the user config, or with --project to .hanu/config.json.\nThe project file cannot take user-only keys: base_url, api_key_env,\nextra_headers, aa_api_key_env and worker_api_key_env.",
+            .summary = "Write KEY to the user config, or with --project to .hanu/config.json.\nThe project file cannot take user-only keys: base_url, api_key_env,\nextra_headers, aa_api_key_env, worker_api_key_env and mcp_servers.\nSetting mcp_servers replaces the entire map of stdio servers.",
             .example = "hanu config set theme dawn",
         },
     };
@@ -206,6 +238,7 @@ fn about(o: Object) Text {
         .session => "Sessions belong to the directory Hanu started in; -C DIR picks another.",
         .usage => "Show usage reported by workers.",
         .model => "Models come from the gateway, a local cache and local metadata files.",
+        .mcp => "MCP servers come from mcp_servers in user config. Even ls runs local\nprograms as you, without a sandbox. No model key is needed.",
         .skill => "Skills come from skills_dirs (default ~/.agents/skills and .hanu/skills).",
         .config => "Precedence: CLI > HANU_* environment > .hanu/config.json > user config >\ndefaults. The user config is ~/.config/hanu/config.json.",
     };
@@ -243,8 +276,8 @@ pub const Args = struct {
     handoff: bool = true,
     handoff_dir: ?Text = null,
     handoff_note: ?bool = null,
-    /// Positional arguments of an object action (SESSION, ID, NAME, KEY, VALUE).
-    targets: [2]Text = .{ "", "" },
+    /// Positional arguments of an object action.
+    targets: [3]Text = @splat(""),
     format: ?Format = null,
     columns: []const Text = &.{},
     older_s: u64 = 0,
@@ -339,6 +372,7 @@ const Usage = error{
     MissingPrompt,
     InvalidSession,
     InvalidConfig,
+    InvalidMcpArguments,
     MissingTaskCommand,
     UnknownTaskCommand,
     InvalidTaskRequest,
@@ -719,11 +753,16 @@ fn parseObject(a: std.mem.Allocator, argv: []const Text, from: usize, object: Ob
     var seen: std.EnumSet(Option) = .empty;
     var spelled: std.EnumArray(Option, Text) = .initFill("");
     var n: usize = 0;
+    var literal = false;
     while (i < argv.len) {
         const arg = argv[i];
         i += 1;
         diag.arg = arg;
-        if (arg.len < 2 or arg[0] != '-') {
+        if (!literal and object == .mcp and eq(u8, arg, "--")) {
+            literal = true;
+            continue;
+        }
+        if (literal or arg.len < 2 or arg[0] != '-') {
             if (n == s.args.len) return error.UnexpectedArgument;
             args.targets[n] = arg;
             n += 1;
@@ -793,6 +832,14 @@ fn parseObject(a: std.mem.Allocator, argv: []const Text, from: usize, object: Ob
         .model_show => {
             if (!config.models.validId(args.targets[0])) return error.InvalidConfig;
             args.query.id = args.targets[0];
+        },
+        .mcp_call => {
+            // Report usage errors before looking up a server or its environment.
+            const json = args.targets[2];
+            if (json.len > 64 * 1024) return error.InvalidMcpArguments;
+            const value = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false }) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidMcpArguments;
+            if (value != .object) return error.InvalidMcpArguments;
         },
         .config_get, .config_set => {
             const k = config.findKey(args.targets[0]) orelse return error.UnknownKey;
@@ -905,6 +952,7 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
         error.UnexpectedArgument => try w.print("error: unexpected argument '{f}'\n", .{quoted(d.arg)}),
         error.MissingPrompt => try w.writeAll("error: no prompt: use -p PROMPT, --json-events or --resume SESSION\n"),
         error.InvalidSession => try w.print("error: invalid session id '{f}'\n", .{quoted(d.arg)}),
+        error.InvalidMcpArguments => try w.writeAll("error: expected one JSON object of at most 64 KiB\n"),
         error.InvalidConfig => if (eq(u8, d.arg, "--max-turns") or eq(u8, d.arg, "--max-cost"))
             try w.print("error: invalid value for '{s}'\n", .{d.arg})
         else
@@ -1090,10 +1138,13 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\  hanu session rm SID | prune --older 30d
     \\  hanu usage --agents [SID]            worker usage and totals in micro-USD
     \\
-    \\Models, skills and config
+    \\Models, skills, MCP and config
     \\  hanu model list | model show ID      gateway models with local metadata
     \\  hanu --model ID --effort high        choose the model and reasoning effort
     \\  hanu skill list | skill show NAME    the local skill index
+    \\  hanu mcp ls                          run configured servers to list tools
+    \\  hanu mcp show SERVER TOOL            describe a tool and its input schema
+    \\  hanu mcp call SERVER TOOL JSON       call once and print text
     \\  hanu config show | get KEY | set KEY VALUE [--project]
     \\  list and show print a table; -f json for scripts, -c COLUMN to pick columns
     \\
@@ -1118,7 +1169,8 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\  HANU_RETRY_MAX, HANU_RETRY_MAX_DELAY_MS, HANU_STORE, HANU_WS_SOFT_TTL_S,
     \\  HANU_WS_IDLE_TTL_S
     \\Precedence: CLI > HANU_* environment > .hanu/config.json > ~/.config/hanu/config.json
-    \\User-only keys: base_url, api_key_env, extra_headers, aa_api_key_env, worker_api_key_env (not in .hanu/config.json)
+    \\User-only keys: base_url, api_key_env, extra_headers, aa_api_key_env, worker_api_key_env,
+    \\  mcp_servers (not in .hanu/config.json)
     \\Exit codes: 0 ok, 1 failure, 2 usage error, 4 unknown effects, 77 no API key, 130 cancelled
     \\
 ;
@@ -1362,7 +1414,7 @@ test "every object action parses to its command, targets and output options" {
         };
         try t.expect(got.action == .object);
         try t.expectEqual(w.command, got.command.?);
-        for (w.targets, got.targets) |x, y| try t.expectEqualStrings(x, y);
+        for (w.targets, got.targets[0..w.targets.len]) |x, y| try t.expectEqualStrings(x, y);
         try t.expectEqual(w.format, got.format);
         try t.expectEqual(w.columns.len, got.columns.len);
         for (w.columns, got.columns) |x, y| try t.expectEqualStrings(x, y);
@@ -1822,4 +1874,29 @@ test "--fork requires a source and gives the new session its own name and id" {
     try t.expectError(error.ForkNeedsSource, testParse(a, &.{ "hanu", "--resume", "--fork" }, true));
     try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "--resume", "old", "--fork", "-c" }, false));
     try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "-c", "--fork", "--fork" }, false));
+}
+
+test "MCP help aliases, literal tool names and three call arguments" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]Text{ "", "ls", "show", "call" }) |action| {
+        const x = try testStart(a, if (action.len == 0) &.{ "hanu", "help", "mcp" } else &.{ "hanu", "help", "mcp", action }, false);
+        const y = try testStart(a, if (action.len == 0) &.{ "hanu", "mcp", "--help" } else &.{ "hanu", "mcp", action, "--help" }, false);
+        try t.expectEqual(0, x.code);
+        try t.expectEqualStrings(x.out, y.out);
+    }
+    for ([_]Text{ "[]", "{} {}", "{", "{\"x\":1,\"x\":2}" }) |bad| {
+        const result = try testStart(a, &.{ "hanu", "mcp", "call", "notes", "echo", bad }, false);
+        try t.expectEqual(2, result.code);
+        try t.expect(std.mem.find(u8, result.err, "JSON object") != null);
+    }
+    const args = try testParse(a, &.{ "hanu", "-C", "/tmp", "mcp", "call", "notes", "--format", "json", "-c", "tool", "--column", "content", "--", "--help", "{}" }, false);
+    try t.expectEqualStrings("/tmp", args.cwd.?);
+    try t.expectEqual(Format.json, args.format.?);
+    try t.expectEqualStrings("tool", args.columns[0]);
+    try t.expectEqualStrings("content", args.columns[1]);
+    try t.expectEqualStrings("--help", args.targets[1]);
+    try t.expectEqualStrings("{}", args.targets[2]);
 }

@@ -31,6 +31,9 @@ hanu -p '说明这个项目如何运行测试'         # 最终回答写入 stdo
 hanu probe                              # Responses 默认探测 WS 和 SSE，Chat 仅探测 SSE
 hanu model list --refresh               # 查询并缓存网关模型列表与本地能力元数据
 hanu skill list                         # 列出本地 Skills，无需模型调用
+hanu mcp ls                             # 列出已配置服务当前提供的工具
+hanu mcp show SERVER TOOL               # 查看工具的输入参数模式
+hanu mcp call SERVER TOOL '{}'          # 调用无需参数的工具
 hanu config show                        # 列出每项设置及设定它的层
 ```
 
@@ -38,7 +41,7 @@ hanu config show                        # 列出每项设置及设定它的层
 
 ## 命令与按键
 
-`hanu agent --help` 和 `hanu advisor --help` 列出全部参数（`--effort` 是 `--reasoning-effort` 的别名）；`hanu help OBJECT` 覆盖 `session`、`model`、`skill` 和 `config`；`hanu help task` 说明后台任务。所有 `list` 和 `show` 默认输出表格；脚本可加 `-f json`，用可重复的 `-c COLUMN` 选择列。`hanu config set KEY VALUE` 写入用户配置；`--project` 写入 `.hanu/config.json`，并拒绝配置一节列出的仅限用户配置的键。
+`hanu agent --help` 和 `hanu advisor --help` 列出全部参数（`--effort` 是 `--reasoning-effort` 的别名）；`hanu help OBJECT` 覆盖 `session`、`model`、`skill`、`mcp` 和 `config`；`hanu help mcp [ACTION]` 列出 MCP 命令或说明指定动作；`hanu help task` 说明后台任务。所有 `list` 和 `show` 默认输出表格；脚本可加 `-f json`，用可重复的 `-c COLUMN` 选择列。`hanu config set KEY VALUE` 写入用户配置；`--project` 写入 `.hanu/config.json`，并拒绝配置一节列出的仅限用户配置的键。
 
 | 目标 | TUI 操作 |
 |---|---|
@@ -88,9 +91,27 @@ TUI 中 `/resume` 按最近活动列出本目录的会话，每个会话两行�
 
 网关、模型、推理强度、上下文容量和软预算可用 `HANU_BASE_URL`、`HANU_MODEL`、`HANU_REASONING_EFFORT`、`HANU_CONTEXT_WINDOW`、`HANU_CONTEXT_BUDGET` 或 CLI 参数覆盖。
 
-信任边界：Hanu 自动读取启动目录的 `.hanu/config.json`，不弹信任提示。项目配置不能设置 `base_url`、`api_key_env`、`extra_headers`、`worker_api_key_env` 或 `aa_api_key_env`：读取这些键的命令遇到项目中的非 null 值即报 `InvalidConfig`，不读取该键的命令忽略它。只有用户配置、`HANU_*` 环境变量和 CLI 参数能覆盖这些项的内建默认值（`aa_api_key_env` 和 `worker_api_key_env` 有对应的环境变量，没有 CLI 参数）。`Authorization`、`x-api-key` 和 `anthropic-version` 是保留请求头，不区分大小写。项目配置仍可改变 Skills 目录；`bash` 以当前用户权限运行，无命令审批或内置沙箱。提供凭据前请先检查陌生项目的配置。
+信任边界：Hanu 自动读取启动目录的 `.hanu/config.json`，不弹信任提示。项目配置不能设置 `base_url`、`api_key_env`、`extra_headers`、`worker_api_key_env`、`mcp_servers` 或 `aa_api_key_env`：读取这些键的命令遇到项目中的非 null 值即报 `InvalidConfig`，不读取该键的命令忽略它。只有用户配置能设置 `mcp_servers`。其他受保护的键可有环境变量或命令行参数覆盖（`aa_api_key_env` 和 `worker_api_key_env` 有对应的环境变量，没有 CLI 参数）。`Authorization`、`x-api-key` 和 `anthropic-version` 是保留请求头，不区分大小写。项目配置仍可改变 Skills 目录；`bash` 以当前用户权限运行，无命令审批或内置沙箱。提供凭据前请先检查陌生项目的配置。
 
 启动或恢复 agent 会话时，Hanu 从启动目录向上查找最近的 `AGENTS.md`，最多读取 32 KiB 加入模型提示词。查找到 Git 工作树根目录为止；不在 Git 工作树内时到文件系统根目录为止。Advisor 不查找该文件。
+
+### 使用本地 MCP 服务
+
+**即使是 `ls` 也会以当前用户身份运行本地程序，没有沙箱。** 只配置可信的服务。Bash 能读取 MCP 凭据，服务输出可能进入会话归档。模型通过唯一的工具 Bash 执行这些命令。MCP 命令本身不需要模型 API 密钥。
+
+假设 `/opt/bin/notes` 是提供 `echo` 工具的 stdio 服务。若服务需要令牌，请在启动 Hanu 前导出 `MCP_NOTES_TOKEN`。`config set` 会替换整个服务映射。不需要令牌时可省略 `env`。
+
+```sh
+hanu config set mcp_servers '{"notes":{"transport":"stdio","command":"/opt/bin/notes","args":["--stdio"],"env":{"TOKEN":"MCP_NOTES_TOKEN"}}}'
+hanu mcp ls
+hanu mcp show notes echo
+hanu mcp call notes echo '{"text":"hello"}'
+hanu mcp call notes echo '{"text":"hello"}' -f json -c tool -c content
+```
+
+请使用可执行文件的绝对路径。Hanu 在 `/` 中原样传入参数，只传递 `PATH`、`HOME` 和显式绑定的变量。每个目标变量都映射到以 `MCP_` 开头的变量名，不要填写密钥值。`config get mcp_servers` 只显示服务名与传输方式。绑定的变量缺失或为空时，对应服务不可用。每次调用都通过 stdio 实时联系服务，不使用缓存，不支持 HTTP。
+
+`call` 在管道中也默认输出文本。用 `-f json` 获取带类型的内容，用 `-c` 选择字段。工具名为 `-echo` 时，运行 `hanu mcp show notes -- -echo`。部分服务不可用或工具报错时仍输出结果，退出码为 `1`。若回复丢失，请先确认操作是否生效，再决定是否重试。
 
 ### 模型目录：DeepSeek 和 GLM
 
