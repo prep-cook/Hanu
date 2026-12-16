@@ -77,8 +77,10 @@ pub fn paintTail(r: *const R, win: v.Window, n: usize) void {
 }
 
 /// Start at the row the terminal reported for the cursor. Without a reply,
-/// erase below the cursor and continue from the bottom row.
+/// erase below the cursor and continue from the bottom row. A start after
+/// Ctrl+Z forgets the old region's rows; they stay where the shell left them.
 pub fn start(r: *R, vx: *v.Vaxis, w: *Io.Writer, rows: u16, cols: u16, caret: ?u16) !void {
+    r.drop(r.tail.items.len);
     r.rows = @max(1, rows);
     r.cols = @max(1, cols);
     try r.place(w, caret);

@@ -2,7 +2,7 @@
 
 The picker is a bottom panel on the primary screen under a ▔ edge, with the
 session header still above it; `hanu --resume` without an id opens it at start."""
-import json, os, pathlib, subprocess, sys
+import json, os, pathlib, subprocess, sys, termios, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import fixture
 from fixture import Lab, Terminal, answer, complete, setup, users, wait
@@ -105,6 +105,19 @@ def main():
             term.pump(.3)
             after = sessions()
             assert len(after) == len(before) + 1 and set(before) <= set(after), (after, before)
+            # The old process restored the terminal before exec: the new one saved cooked
+            # mode, so its own exit leaves cooked mode, not the raw mode a skipped restore leaves.
+            at = len(term.raw)
+            os.write(term.fd, b'\x03\x03')
+            term.until(at, [b'hanu session log '])
+            end = time.monotonic() + 5
+            while not (got := os.waitpid(term.pid, os.WNOHANG))[0]:
+                assert time.monotonic() < end, 'no exit'
+                time.sleep(.02)
+            term.exited = True
+            assert os.waitstatus_to_exitcode(got[1]) == 0, got
+            lflag = termios.tcgetattr(term.fd)[3]
+            assert all(lflag & f for f in (termios.ICANON, termios.ECHO, termios.ISIG)), 'raw mode after the relaunched exit'
     print('PASS /resume: picker lists both sessions, preview, filter, Enter ends this one and continues', first, flush=True)
 
 

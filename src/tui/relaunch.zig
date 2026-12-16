@@ -62,11 +62,15 @@ pub fn argv(a: A, exe: []const u8, cwd: []const u8, args: []const []const u8, id
 /// Replace this process with `hanu ... --resume ID`, once the session has
 /// ended as /exit ends it: the runtime shut down, the terminal restored and
 /// the exit line printed. The environment, the API key included, carries over.
+/// Returns only on failure, which the caller reports.
 pub fn exec(gpa: A, io: Io, cwd: []const u8, args: []const [:0]const u8, id: []const u8, elsewhere: ?[]const u8, project: ?[]const u8) !void {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
-    const a = ar.allocator();
-    const exe = try std.process.executablePathAlloc(io, a);
+    const exe = try std.process.executablePathAlloc(io, ar.allocator());
+    return execAs(ar.allocator(), io, exe, cwd, args, id, elsewhere, project);
+}
+
+fn execAs(a: A, io: Io, exe: []const u8, cwd: []const u8, args: []const [:0]const u8, id: []const u8, elsewhere: ?[]const u8, project: ?[]const u8) !void {
     const words = try a.alloc([]const u8, args.len);
     for (words, args) |*w, arg| w.* = arg;
     return std.process.replace(io, .{ .argv = try argv(a, exe, cwd, words, id, elsewhere, project) });
@@ -100,6 +104,15 @@ test "relaunch keeps every flag and replaces only what chose or started the sess
     // A session of another project resumes in its own launch directory.
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "/opt/hanu", "-C", "/other/repo", "--theme", "light", "--resume", "next" }), try argv(a, "/opt/hanu", "/work/proj", &.{ "hanu", "--theme", "light" }, "next", "/other/repo", null));
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "/opt/hanu", "-C", "/other/repo", "--resume", "next" }), try argv(a, "/opt/hanu", "/work/proj", &.{ "hanu", "-C", "proj", "advisor" }, "next", "/other/repo", null));
+}
+
+test "a relaunch that cannot start or allocate returns the error" {
+    const args = [_][:0]const u8{ "hanu", "--theme", "light" };
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    try testing.expectError(error.FileNotFound, execAs(ar.allocator(), testing.io, "/nonexistent/hanu", "/", &args, "next", null, null));
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, execAs(failing.allocator(), testing.io, "/nonexistent/hanu", "/", &args, "next", null, null));
 }
 
 test "relaunch names the checked project on the command line, never twice" {
