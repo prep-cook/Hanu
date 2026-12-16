@@ -103,7 +103,12 @@ for bad in ['[]', '{}{}', '{', '{"x":1,"x":2}', ' ' * 65536 + '{}']:
 assert not log.exists()
 config.write_text(json.dumps({'mcp_servers': {**servers, 'absent': dict(server, env={'TOKEN': 'MCP_MISSING'})}}))
 partial = cli('ls', '-f', 'json', code=1)
-assert 'absent' in partial.stderr
+missing = 'error: absent: MissingEnvironment: MCP_MISSING is unset or empty\n'
+assert partial.stderr == missing, partial.stderr
+assert cli('show', 'absent', 'echo', code=1).stderr == missing
+os.environ['MCP_MISSING'] = ''
+assert cli('call', 'absent', 'echo', '{}', code=1).stderr == missing
+del os.environ['MCP_MISSING']
 assert json.loads(partial.stdout) == [dict(server='absent', tool=None, status='unavailable'),
                                      dict(server='fixture42', tool='--help', status='live'),
                                      dict(server='fixture42', tool='echo', status='live')]

@@ -423,6 +423,7 @@ fn mcpCommand(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     var local = cx;
     local.out = &out;
     const code = mcpRun(local, args, c, &cmd) catch |err| switch (err) {
+        error.Canceled => return 130,
         error.WriteFailed => return error.OutputLimit,
         else => return err,
     };
@@ -431,11 +432,14 @@ fn mcpCommand(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     return code;
 }
 
-fn options(cx: Context, server: config.mcp.Server) !mcp.Options {
+fn options(cx: Context, server: config.mcp.Server) !?mcp.Options {
     const env = try cx.arena.alloc(mcp.Binding, server.env.len);
     for (env, server.env) |*binding, ref| {
-        const value = cx.env.get(ref.source) orelse return error.MissingEnvironment;
-        if (value.len == 0) return error.MissingEnvironment;
+        const value = cx.env.get(ref.source) orelse "";
+        if (value.len == 0) {
+            try cx.err.print("error: {s}: MissingEnvironment: {s} is unset or empty\n", .{ server.name, ref.source });
+            return null;
+        }
         binding.* = .{ .name = ref.target, .value = value };
     }
     return .{ .argv = server.argv, .environ = cx.env, .env = env, .version = @import("features").version };
@@ -448,9 +452,13 @@ fn failure(w: *Writer, name: Text, diag: mcp.Diagnostic, err: anyerror) !void {
     try w.writeByte('\n');
 }
 
-fn listTools(cx: Context, cmd: *mcp.Command, server: config.mcp.Server) !mcp.List {
-    cmd.diagnostic = .{};
-    const list = try cmd.list(cx.arena, try options(cx, server));
+fn listTools(cx: Context, cmd: *mcp.Command, server: config.mcp.Server) !?mcp.List {
+    const opts = try options(cx, server) orelse return null;
+    const list = cmd.list(cx.arena, opts) catch |err| {
+        if (err == error.Canceled) return err;
+        try failure(cx.err, server.name, cmd.diagnostic, err);
+        return null;
+    };
     if (list.skipped != 0) try cx.err.print("warning: {s}: skipped {d} unsupported tool names\n", .{ server.name, list.skipped });
     return list;
 }
@@ -468,9 +476,7 @@ fn mcpRun(cx: Context, args: cli.Args, c: cli.Command, cmd: *mcp.Command) !u8 {
         var code: u8 = 0;
         for (servers) |server| {
             const name = text(server.name);
-            const list = listTools(cx, cmd, server) catch |err| {
-                if (err == error.Canceled) return 130;
-                try failure(cx.err, server.name, cmd.diagnostic, err);
+            const list = try listTools(cx, cmd, server) orelse {
                 try rows.append(a, try a.dupe(Cell, &.{ name, .none, text("unavailable") }));
                 code = 1;
                 continue;
@@ -492,10 +498,7 @@ fn mcpRun(cx: Context, args: cli.Args, c: cli.Command, cmd: *mcp.Command) !u8 {
         return 1;
     };
     if (c == .mcp_show) {
-        const list = listTools(cx, cmd, server) catch |err| {
-            try failure(cx.err, name, cmd.diagnostic, err);
-            return 1;
-        };
+        const list = try listTools(cx, cmd, server) orelse return 1;
         for (list.tools) |entry| {
             if (!std.mem.eql(u8, tool, entry.name)) continue;
             try emit(cx, args, c, &.{&.{ text(name), text(tool), text(entry.description), try encoded(a, entry.input_schema) }});
@@ -505,10 +508,7 @@ fn mcpRun(cx: Context, args: cli.Args, c: cli.Command, cmd: *mcp.Command) !u8 {
         return 1;
     }
 
-    const opts = options(cx, server) catch |err| {
-        try cx.err.print("error: {s}: {t}\n", .{ name, err });
-        return 1;
-    };
+    const opts = try options(cx, server) orelse return 1;
     const result = cmd.call(a, opts, tool, json) catch |err| {
         if (err == error.InvalidArguments or err == error.InvalidToolName) {
             try cx.err.print("error: {t}: expected a tool name and one JSON object\n", .{err});

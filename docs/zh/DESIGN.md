@@ -330,7 +330,7 @@ L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块
 - `hanu mcp show SERVER TOOL` 读取指定服务的工具列表，精确匹配名称后输出 `server`、`tool`、`description`、`input_schema`。JSON 为单个对象。
 - `hanu mcp call SERVER TOOL JSON` 接受一个 JSON 对象（无参数用 `{}`），直接调用一次，不先列举工具。纯文本保留文本块顺序和换行，转义终端控制字符，其他内容用 `[image]`、`[audio]`、`[resource]`、`[resource_link]` 或 `[structured only: use -f json]` 占位。仅加 `-f table` 仍输出纯文本，`-c` 选列。`-f json` 返回单个对象，未选列时包含 `server`、`tool`、`is_error`、`content`、`structured_content`。重新编码参数模式和结果，保留内容块类型和 base64。
 
-成功退出 `0`，用法错误（包括参数 JSON 无效）退出 `2`，中断退出 `130`，其他失败退出 `1`。环境变量缺失或为空只影响对应服务，不返回 `77`。工具报错（`isError: true`）时仍输出结果，退出 `1`；省略该字段视为 false。RPC 错误只向 stderr 报告服务名、方法和错误码，不输出原始载荷。丢失回复时警告操作结果未知，不重试。
+成功退出 `0`，用法错误（包括参数 JSON 无效）退出 `2`，中断退出 `130`，其他失败退出 `1`。环境变量缺失或为空时，仅对应服务失败，不返回 `77`。在启动该服务前报告 `MissingEnvironment`，注明服务名和变量名。工具报错（`isError: true`）时仍输出结果，退出 `1`；省略该字段视为 false。RPC 错误只向 stderr 报告服务名、方法和错误码，不输出原始载荷。丢失回复时警告操作结果未知，不重试。
 
 即使是 `ls` 也会以当前用户身份运行程序，没有沙箱。服务可以读取文件或脱离进程组。Bash 能读取 MCP 凭据。服务可能滥用输入、误导模型或把密钥回显到 Bash 归档（§3.3）。回复不代表授权，不访问 URI 或参数模式引用。
 
