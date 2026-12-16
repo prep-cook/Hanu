@@ -207,7 +207,7 @@ graph TB
 
 注册批将最多四项 `pending_bg`（槽号、ID、来源 epoch/head/分支、超时、命令摘要、取消标记）和 head 一次发布，之后才启动。无活动 Guard 和前台 intent、head 已闭合时按槽批量提交纯结果，与移除对应 pending 同一发布点。普通提交不清后台。如果 `model_turn` 记录缺少 `model` 字段，日志就无法通过哈希校验。遇到 `RecordHashMismatch` 时，`--resume` 提示日志可能已损坏或由旧版 Hanu 写入，建议新建会话。
 
-`hanu --resume SID --fork` 从原会话已发布的历史新建会话。`-c --fork` 选择本目录最新的会话，即使它还在运行。两种方式都不写入原会话，也不锁定其日志。原会话有未决前台命令、`pending_bg` 或结果未知的操作时，Hanu 拒绝复制。请等操作结束，或在核实外部影响后到原会话执行 `/ack-effects`。
+`hanu --resume SID --fork` 从原会话已发布的历史新建会话。`-c --fork` 选择本目录最新的完整会话，包括正在运行的会话，跳过尚未发布元数据的副本。两种方式都不写入原会话，也不锁定其日志。原会话有未决前台命令、`pending_bg` 或结果未知的操作时，Hanu 拒绝复制。请等操作结束，或在核实外部影响后到原会话执行 `/ack-effects`。
 
 Hanu 以一次读取的 `meta.json` 为准，逐批校验并复制日志，直到包含 `record_tip` 的批次，即使当前 `head` 更早。没有 `record_tip` 时只复制到最后一个完整行。副本保留各分支的头、当前分支及其头、epoch、`context_hash`、`record_tip` 和 `unpublished`。Hanu 复制所有分支引用的归档并核对大小。不可变的 blob 优先用硬链接，不能链接时复制，再校验哈希。若基线没有单独存为 blob，则从历史重建。副本通过校验后才进入常规恢复流程。复制或校验失败时只删除新目录。
 

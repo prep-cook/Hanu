@@ -137,7 +137,10 @@ pub fn main(init: std.process.Init) !u8 {
             const from = std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena) catch |err| return startFailure(parsed.json, out, err);
             const to = dir.realPathFileAlloc(init.io, ".", arena) catch |err| return startFailure(parsed.json, out, err);
             if (foreignWorktree(init.io, from, to) catch |err| return startFailure(parsed.json, out, err)) |worktree| {
-                const msg = try arena.print("--fork stays in DIR's project; you are in worktree {f}. Export a handoff (hanu session export {s} -f md) and start a new session there.", .{ output.safe(worktree), parsed.session orelse "SID" });
+                // Resolve -c here, before changing directory, only for the handoff hint.
+                const sid = parsed.session orelse (newest(arena, init.io, init.environ_map, parsed.role, true) catch null);
+                const hint = if (sid) |id| try arena.print("Export a handoff (hanu session export {s} -f md) and start a new session there.", .{id}) else "Start a new session there.";
+                const msg = try arena.print("--fork stays in DIR's project; you are in worktree {f}. {s}", .{ output.safe(worktree), hint });
                 std.log.err("{s}", .{msg});
                 if (parsed.json) try headless.writeStartMessage(out, error.CrossWorktree, msg);
                 return 2;
@@ -447,7 +450,11 @@ fn newest(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map,
     defer root.close(io);
     for (try runtime.inventory.list(a, io, root)) |s| {
         if (role != null and s.role != role) continue;
-        if (fork) return s.id;
+        if (fork) {
+            // A copy has a journal well before it has a verified publication.
+            if (s.complete and runtime.inventory.validId(s.id)) return s.id;
+            continue;
+        }
         const dir = root.openDir(io, s.id, .{ .follow_symlinks = false }) catch continue;
         defer dir.close(io);
         if (!try runtime.inventory.running(io, dir)) return s.id;
