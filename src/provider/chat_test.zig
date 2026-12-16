@@ -511,6 +511,24 @@ test "Chat partial output excludes private text and unsealed calls on an SSE dro
     try t.expectEqual(7, (try s.latest_usage).?.output_tokens);
 }
 
+test "Chat distinguishes literal backslashes from private-use escapes in split UTF-8" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const prefix =
+        \\{"id":"r","choices":[{"index":0,"delta":{"content":"
+    ;
+    const suffix = "\"}}]}";
+    var s = try stream(ar.allocator());
+    _ = try feed(&s, prefix ++ "\\\\ue0\\\\uE080\xe2" ++ suffix);
+    _ = try feed(&s, prefix ++ "\x98\x95" ++ suffix);
+    try t.expectEqualStrings("\\ue0\\uE080☕", s.partial().assistant_text);
+    for ([_][]const u8{ "\\ue080", "\\\\\\uE080" }) |escape| {
+        var collision = try stream(ar.allocator());
+        const frame = try std.mem.concat(ar.allocator(), u8, &.{ prefix, escape, "\xe2", suffix });
+        try t.expectError(error.InvalidUtf8, feed(&collision, frame));
+    }
+}
+
 test "Chat joins split private and tool bytes separately and rejects truncated UTF-8" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();

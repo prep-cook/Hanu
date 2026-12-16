@@ -228,9 +228,11 @@ const Slot = struct {
 // only, carry raw high bytes through the UTF-8 validating scanner as private-use
 // characters. Reserve this range against collisions with escaped input.
 fn shield(a: A, raw: []const u8) ![]const u8 {
-    if (std.mem.find(u8, raw, "\\ue0") != null or std.mem.find(u8, raw, "\\uE0") != null) return error.InvalidUtf8;
     var buf: std.ArrayList(u8) = .empty;
-    for (raw) |b| {
+    var escaped = false;
+    for (raw, 0..) |b, i| {
+        if (escaped and (std.mem.startsWith(u8, raw[i..], "ue0") or std.mem.startsWith(u8, raw[i..], "uE0"))) return error.InvalidUtf8;
+        escaped = b == '\\' and !escaped;
         if (b < 128) {
             try buf.append(a, b);
         } else {
