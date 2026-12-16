@@ -326,6 +326,7 @@ pub const Summary = struct {
     git_branch: ?[]const u8,
     git_worktree: ?[]const u8,
     git_common_dir: ?[]const u8,
+    forked_from: ?[]const u8,
     head: ?u64,
     branch: ?[]const u8,
     turns: ?u64,
@@ -348,6 +349,11 @@ fn activity(sv: *const Salvage) ?i64 {
     var found: Scan = .{};
     sv.each(&found);
     return if (found.last > 0) found.last else sv.journal_mtime_ms;
+}
+
+fn forkedFrom(sv: *const Salvage) ?[]const u8 {
+    const meta = sv.meta orelse return null;
+    return (meta.fork orelse return null).session;
 }
 
 pub fn summarize(a: A, id: []const u8, sv: *const Salvage, name: ?[]const u8) !Summary {
@@ -373,6 +379,7 @@ pub fn summarize(a: A, id: []const u8, sv: *const Salvage, name: ?[]const u8) !S
         .git_branch = if (md) |v| try a.dupe(u8, v.git_branch) else null,
         .git_worktree = if (md) |v| try a.dupe(u8, v.git_worktree) else null,
         .git_common_dir = if (md) |v| try a.dupe(u8, v.git_common_dir) else null,
+        .forked_from = if (forkedFrom(sv)) |sid| try a.dupe(u8, sid) else null,
         .head = if (md) |v| @backingInt(v.head) else null,
         .branch = if (md) |v| try a.dupe(u8, v.branch) else null,
         .turns = if (md) |v| v.turn_count else null,
@@ -507,6 +514,7 @@ pub const Export = struct {
     git_branch: ?[]const u8,
     git_worktree: ?[]const u8,
     git_common_dir: ?[]const u8,
+    forked_from: ?[]const u8,
     role: ?m.Role,
     model: ?[]const u8,
     branch: ?[]const u8,
@@ -563,6 +571,7 @@ pub fn exportOf(a: A, id: []const u8, sv: *const Salvage) !Export {
         .git_branch = if (md) |v| v.git_branch else null,
         .git_worktree = if (md) |v| v.git_worktree else null,
         .git_common_dir = if (md) |v| v.git_common_dir else null,
+        .forked_from = forkedFrom(sv),
         .role = if (md) |v| v.role orelse .agent else null,
         .model = if (init) |v| v.model else null,
         .branch = if (md) |v| v.branch else null,

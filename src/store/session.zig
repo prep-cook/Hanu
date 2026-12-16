@@ -36,7 +36,7 @@ pub const Registration = struct { slot: u8, id: []const u8, timeout_s: u32, comm
 pub const Delta = struct { new: []const Registration = &.{}, cancel: u4 = 0 };
 pub const Settlement = struct { token: m.task.Token, result: m.BackgroundResult };
 
-pub const Fork = struct { session: []const u8, head: m.NodeId };
+pub const Fork = struct { session: []const u8 };
 
 pub const Meta = struct {
     role: ?m.Role = null,
@@ -346,7 +346,7 @@ pub fn fork(a: A, io: Io, src: Io.Dir, sid: []const u8, dst: Io.Dir, failure: *F
     var dest = try handles(a, io, dst, .create);
     defer dest.close();
     try dest.copyPrefix(src, meta, failure);
-    meta.fork = .{ .session = sid, .head = meta.head };
+    meta.fork = .{ .session = sid };
     meta.setGit(.{});
     try dest.writeMeta(meta);
     try verify(a, io, dst);

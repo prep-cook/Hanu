@@ -1826,7 +1826,7 @@ test "fork takes only the published prefix and its assets across branches withou
     try S.verify(t.allocator, t.io, dst);
     const copy = try S.readMeta(a, t.io, dst);
     try t.expectEqualStrings("live", copy.fork.?.session);
-    try t.expectEqual(meta.head, copy.fork.?.head);
+    try t.expectEqual(meta.head, copy.head);
     try t.expectEqual(meta.epoch, copy.epoch);
     try t.expectEqual(meta.record_tip, copy.record_tip);
     try t.expectEqualDeep(meta.unpublished, copy.unpublished);

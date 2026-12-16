@@ -26,7 +26,7 @@ def main():
         assert start['head'] == original[0]['head']
         copy = locate('copy')
         assert (copy / 'name').read_text().strip() == 'experiment'
-        assert json.loads((copy / 'meta.json').read_text())['fork'] == {'session': 'live', 'head': start['head']}
+        assert json.loads((copy / 'meta.json').read_text())['fork'] == {'session': 'live'}
         fork = lab.wires[-1][1]
         assert users(fork) == ['FIRST', 'SEPARATE'] and fork['prompt_cache_key'] == 'copy'
         assert 'previous_response_id' not in fork

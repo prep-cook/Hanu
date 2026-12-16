@@ -213,7 +213,7 @@ graph TB
 
 复制、校验、恢复或前端启动失败时，Hanu 只删除本次新建的目录。错误信息包含原因和会话 ID。使用 `--json-events` 时只输出一条 `start_error`。启动成功后，即使某轮失败，仍可恢复副本。
 
-新会话在 `meta.json` 中用 `fork: {"session":"SID","head":N}` 记录来源，有独立的 SID 和 `prompt_cache_key`。`-n` 和 `--session-id` 指定新会话的名称和 ID。Git 字段取自本次启动时的探测结果，不沿用原会话的值。原会话的 worker 属于原来那次运行，因此不复制 `agents/` 用量账本。
+新会话在 `meta.json` 中用 `fork: {"session":"SID"}` 记录来源。`hanu session show SID` 和 `hanu session export SID -f json` 的 `forked_from` 字段显示原会话 ID，以后恢复副本时仍保留该值。创建时未用 `--fork` 的会话在 JSON 中该值为 `null`。副本有独立的 SID 和 `prompt_cache_key`。`-n` 和 `--session-id` 指定新会话的名称和 ID。Git 字段取自本次启动时的探测结果，不沿用原会话的值。原会话的 worker 属于原来那次运行，因此不复制 `agents/` 用量账本。
 
 **两个会话修改的是同一批文件。** 指定 `-C DIR` 时，Hanu 分别从原工作目录和 `DIR` 向上查找最近的 `.git` 文件或目录。若原目录在 Git 工作树内，而两边的工作树根目录不同，Hanu 以 `2` 退出，不跨项目搜索。可用 `hanu session export SID -f md` 导出交接记录，再到目标目录新建会话。
 

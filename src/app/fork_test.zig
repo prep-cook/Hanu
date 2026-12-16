@@ -181,3 +181,21 @@ test "fork usage errors report the requested SID" {
     try p.failure(&fork, 2, "InvalidRunLimit", "source");
     try p.absent();
 }
+
+test "session show and JSON export retain the fork source after resume" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    _ = try p.run(&fork, 0);
+    _ = try p.run(&.{ "--resume", "copy", "--json-events" }, 0);
+    const Row = struct { forked_from: ?Text };
+    for ([_]Text{ "show", "export" }) |cmd| {
+        for ([_]Text{ "copy", "source" }) |id| {
+            const r = try p.run(&.{ "session", cmd, id, "-f", "json" }, 0);
+            const row = try std.json.parseFromSliceLeaky(Row, p.a, r.stdout, .{ .ignore_unknown_fields = true });
+            if (std.mem.eql(u8, id, "copy")) try t.expectEqualStrings("source", row.forked_from.?) else try t.expectEqual(null, row.forked_from);
+        }
+    }
+}

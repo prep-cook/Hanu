@@ -213,7 +213,7 @@ Before creating the new directory, Hanu checks the source's launch fingerprint j
 
 If copying, recovery or frontend startup fails, Hanu removes only the directory it created. The error names the cause and the session ID. With `--json-events`, Hanu emits one `start_error`. After startup, even a failed turn leaves the fork available for resume.
 
-The new `meta.json` records the source as `fork: {"session":"SID","head":N}`. The fork gets its own SID and `prompt_cache_key`. `-n` and `--session-id` name the new session. Hanu probes Git for this launch instead of copying the source's Git fields. It leaves the source's `agents/` ledger behind because those workers belong to the original run.
+The new `meta.json` records the source as `fork: {"session":"SID"}`. `hanu session show SID` and `hanu session export SID -f json` report that SID in `forked_from` even after a later resume. For sessions created without `--fork`, the JSON value is `null`. The fork gets its own SID and `prompt_cache_key`. `-n` and `--session-id` name the new session. Hanu probes Git for this launch instead of copying the source's Git fields. It leaves the source's `agents/` ledger behind because those workers belong to the original run.
 
 **Both sessions edit the same files.** With `-C DIR`, Hanu compares the nearest ancestors containing a `.git` file or directory, starting at the original working directory and at `DIR`. If the original has a worktree and the roots differ, Hanu exits `2` without searching other projects. Export a handoff with `hanu session export SID -f md` and start a new session there.
 

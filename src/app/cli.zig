@@ -39,7 +39,7 @@ const removed = [_]struct { Text, Text }{
 };
 
 pub const session_columns = [_]Text{ "id", "name", "last_activity", "role", "model", "first_message", "status", "launch_path", "head", "branch", "git_branch", "turns", "complete" };
-const session_show_columns = session_columns ++ [_]Text{ "git_worktree", "git_common_dir", "running" };
+const session_show_columns = session_columns ++ [_]Text{ "git_worktree", "git_common_dir", "forked_from", "running" };
 pub const model_columns = [_]Text{ "id", "availability", "api", "window", "budget", "price", "efforts", "default", "owner", "family", "aa", "conflict", "ambiguous", "notes" };
 const model_defaults = [_]Text{ "id", "availability", "api", "window", "efforts", "default", "aa" };
 pub const skill_columns = [_]Text{ "name", "description", "path" };
@@ -94,7 +94,7 @@ pub fn spec(c: Command) Spec {
             .formats = &table_json,
             .columns = &session_show_columns,
             .brief = "one session's details",
-            .summary = "Show one session: name, role, model, launch path, Git branch and\nworktree, head, turns, and whether a running Hanu holds it.",
+            .summary = "Show one session: name, role, model, launch path, Git branch and\nworktree, fork source, head, turns, and whether a running Hanu holds it.",
             .example = "hanu session show SESSION -f json",
         },
         .session_log => .{
