@@ -110,7 +110,15 @@ pub const Worker = struct {
     base: *const std.process.Environ.Map,
     private_env: []const Text,
     worker_env: []const m.EnvEntry,
+    host_env: []const m.EnvEntry,
     wake: Wake,
+};
+
+pub const ChildEnv = struct {
+    entries: [6]m.EnvEntry,
+    turns: [10]u8,
+    cost: [24]u8,
+    timeout: [21]u8,
 };
 
 pub const Slot = struct {
@@ -123,6 +131,7 @@ pub const Slot = struct {
     path: Text = undefined,
     spec: m.CommandSpec = undefined,
     shell: m.ShellSnapshot = undefined,
+    child_env: ChildEnv = undefined,
     token: task.Token = undefined,
     start_ms: i64 = 0,
     // Only the owner writes these, retaining the original stamp on publication failure.
@@ -209,6 +218,7 @@ pub const Slot = struct {
             .scratch = s.scratch,
             .private_env = w.private_env,
             .worker_env = w.worker_env,
+            .host_env = w.host_env,
             .background = &bg,
             .spill = if (file == null) &discard else &writer.interface,
             .spill_path = s.path,

@@ -162,7 +162,7 @@ graph TB
 - `last_in` 是该次实测输入 / 配置容量；`last_cached` 只取同轮缓存数。`0*` 表示记录为零（上游可能未报）；`?` 表示未知。编辑获准时输入测自编辑前，标 `(pre-edit)`，不报旧命中。底栏不展示缓存明细；`/context` 和 headless 文本同口径，JSON 事件保留原数值或 null。
 - 可选软预算只报告事实。配置后，`last_in` 紧跟 `soft=461000(130%)`；百分比取最近实测输入 × 100 / 软预算，整数截断、不封顶、不扣缓存、不用累计量。陈旧或未实测报 `soft=461000(?)`。`/context` 和 headless `[budget]` 显示 `soft 461000 (130%)`，陈旧时括号内为 `pre-edit (stale)`，未实测为 `?`。关闭时这些文本都省略软预算。`--json-events` 的 `budget.soft_budget` 始终是最终 token 数，关闭为 `0`。
 - 软预算随当前配置投影，恢复与换头不沿用历史配置。只有新工具回执封入当时的软预算，旧回执原样重放；不改 `MeterSnapshot` 或日志的 `usage`。系统提示词只含静态图例。达到预算不会触发压缩、清理或阻断请求。
-- 设置运行上限只替换对应的 `turn`、`cost`、`elapsed` 字段。分子统计整个进程，包括此前的 stdin 轮次。`total` 仍按当前谱系统计。每次请求只要报告了用量就计费一次，即使响应不完整、请求失败、重试、取消、回退或提交失败。未报告用量时，若服务端返回拒绝状态、握手失败或请求未写完，则不计费；否则请求写完后没有用量，费用记为未知（`?`）。`~` 表示估算费用。
+- 设置运行上限只替换对应的 `turn`、`cost`、`elapsed` 字段。分子统计整个进程，包括此前的 stdin 轮次。设置费用上限后，费用分子还计入 worker 上报的费用，不逐个列出 worker。`total` 仍按当前谱系统计。每次请求只要报告了用量就计费一次，即使响应不完整、请求失败、重试、取消、回退或提交失败。未报告用量时，若服务端返回拒绝状态、握手失败或请求未写完，则不计费；否则请求写完后没有用量，费用记为未知（`?`）。`~` 表示估算费用。
 - 超时从 `Runtime.init` 完成配置和会话初始化后开始计时，包括等待下一轮 stdin 输入的时间。
 - `file` 是**追加本批 user、assistant 和工具行之前**的闭合基线字节数 / 上限。接受编辑用新基线，回退从 raw 按旧基线重封。发布后人端 Budget 才含本批完整投影。
 - `total` 是当前谱系累计的 `in/cached/out`。Hanu 按当前目录单价计算每个已完成响应的费用，各项相加后四舍五入到微美元。任一响应费用未知时，累计费用显示 `?`；已知为零时显示 `$0`。若任一响应未报告缓存用量，则该响应按未缓存计算，累计费用带 `~` 前缀。`turn` 按已完成模型轮次计，`elapsed` 从本次运行开始到该模型完成；同批多工具不重复累加。每条 `result` 分别取 `cancelled`、`timeout`、`exit:<code>` 或 `no_exit_code`。
@@ -187,6 +187,7 @@ graph TB
 ├── working/task-<epoch>-<call>-<nonce>/{state,staging}.json   # 临时交接，恢复时忽略
 ├── handoff/<nonce>-t<turn>.{json,md}  # 宿主按轮次导出的交接记录
 ├── handoff/<nonce>-note.md            # 模型为本次运行写的交接说明，可选
+├── agents/<parent_run>/<child_run>.json  # 每个 worker 进程最近上报的用量
 ├── artifacts/bg/<epoch>-<sha256(id)>.log
 ├── blobs/<sha256>                 # 编辑基线和 opaque reasoning 共用
 └── artifacts/<epoch>-<sha256(call_id)>.log
@@ -255,6 +256,9 @@ headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。
 - **Headless JSON 输入**：空闲时，首条用户消息预定下一轮。正在进行的轮次使用运行时的 16 个 Steering 槽位；超出容量的输入和取消后收到的输入进入 16 条容量的 FIFO，留待后续轮次。FIFO 满时读取下一行：取消请求立即处理，其他输入等到有空位再入队。本轮结束前忽略重复取消。没有进行中或已预定的轮次时，取消请求会报告 `NoActiveTurn`。
 - **运行上限**：`-p` 和 `--json-events` 支持 `--max-turns`（1–10000 个已完成的响应）、`--max-cost`（正数美元，最多六位小数）、`--timeout`（正整数加 `s`、`m`、`h`、`d` 或 `w`，含空闲时间）和 `--hard-limits`。命令行参数优先于 `HANU_MAX_TURNS`、`HANU_MAX_COST`、`HANU_TIMEOUT` 和 `HANU_HARD_LIMITS`（`1` 或 `0`），配置文件不支持这些选项。默认在本批最后一条工具回执中合并提醒，每项只提醒一次。发布成功才算送达；若提醒会使投影超过 8 MiB，则留到下一批再发。费用未知时只警告（`known:false`），缺少单价时 `start.limits.cost_enforced` 为 `false`。硬限制下，设置费用上限但缺少单价会导致启动失败（`CostUnenforceable`）；达到上限或费用变为未知时，阻止新请求和重试，超时则取消当前任务。空闲超时只发带 `idle:true` 的 `limit` 事件，不发 `result`。
 
+- **子进程上限**：每次启动 Bash（含后台任务）时，宿主传入剩余轮数 `HANU_MAX_TURNS`（只扣本进程的响应）、剩余费用 `HANU_MAX_COST`（扣本进程和 worker 上报的费用）、剩余时间 `HANU_TIMEOUT`（整秒加 `s`）。硬限制还传入 `HANU_HARD_LIMITS=1`。费用未知时，软限制不传费用上限，硬限制按余额为零处理。继承值为 `0` 或 `0s` 时，硬限制下子进程拒绝启动（`BudgetExhausted`，退出码 `3`）；软限制下启动时发出 `limit` 事件，首条工具回执附带提醒。子进程可以用命令行参数提高上限。
+- **费用统计**：Bash 收到 `HANU_AGENT_LEDGER`（会话的 `agents/<parent_run>/` 目录，权限 `0700`）和 `HANU_AGENT_RUN`（父进程的运行 ID）。每次计费后和退出时，无界面子进程原子替换自己的用量文件（权限 `0600`），即使恢复会话也使用新的随机运行 ID。软提醒和硬限制只计入本次运行的直接子进程及其上报的后代费用。父进程要等子进程下次写入用量文件才能计入孙进程的费用，因此后台子进程的后代费用可能延迟计入。自身费用加上已上报费用达到硬上限后，父进程不再发送请求。每个子进程执行自己的上限，但并发子进程各自拿到全部余额。首次上报前退出、文件丢失或被删除、非 Hanu 程序、缺少环境变量或软限制下读取数量超限都可能导致少计。同一用户的 Bash 可以改写文件。严格的费用上限应由网关执行。
+
 - **交接说明**：开启后，软限制提醒会请模型在停止前把进度、剩余工作、下一步和注意事项写入 `$HANU_NOTE_FILE`。只有前台 Bash 能收到这个路径。宿主不会为此增加轮次，硬限制下也不会请求交接说明。宿主只读取本次启动后修改的 UTF-8 普通文件，不跟随符号链接。
 
 ---
@@ -267,7 +271,7 @@ headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。
 
 优先级从高到低：**CLI flags > `HANU_*` 环境变量 > 启动目录 `.hanu/config.json` > 用户配置 > 内建默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取绝对 `$HOME/.config/hanu/config.json`。`/retry [on|off|status]` 是当前运行时的控制，不改配置文件。
 
-**命令行。** 单独的动词负责启动或检查：`hanu [agent|advisor]`、`probe`、`task`、`help`。状态通过对象及其动作管理：`session list|show|log|rm|prune|export`、`model list|show`、`skill list|show`、`config show|get|set`；`hanu help OBJECT [ACTION]` 与 `--help` 输出同一页。所有 `list` 和 `show` 默认输出表格（管道中也一样），并接受 `-f table|json` 和可重复的 `-c COLUMN`；列名既是表头，也是 JSON 键。在终端中，若某行会折行，则按显示宽度截断最后一个自由文本列（如 `first_message`）并加省略号；ID 不截断，输出到管道时保留完整值。`model` 的 JSON 保留带版本的外层结构（`version`、`query`、`sources`、`models`、`warnings`、`error`），`-c` 只裁剪每个模型的字段。`-C DIR` 必须放在最前面。在顶层，`-c`/`--continue` 恢复本目录中最新、且没有被运行中的 Hanu 占用的会话（在 `agent` 或 `advisor` 之后只选该角色）；在对象动作之后，`-c` 选列。`config show` 列出每个键的生效值和设定它的层（`default`、`models.json`、`user`、`project` 或 `env`），并隐藏请求头的值。`config set KEY VALUE` 按目标层校验整个文件后写入；`--project` 写入 `.hanu/config.json`，并拒绝下述仅限用户配置的键。已移除的 `hanu log`、`hanu models`、`hanu skills` 报未知命令，错误信息给出替代命令。
+**命令行。** 单独的动词负责启动或检查：`hanu [agent|advisor]`、`probe`、`task`、`usage --agents`、`help`。`hanu usage --agents [SID] [-f table|json] [-c COLUMN]` 列出该会话中 worker 的各次运行，末行为 `total`。在 Hanu 的 Bash 中省略 SID 时读取 `$HANU_AGENT_LEDGER`。`cost` 和 `children_cost` 分别汇总自身和后代的费用，单位为微美元。状态通过对象及其动作管理：`session list|show|log|rm|prune|export`、`model list|show`、`skill list|show`、`config show|get|set`；`hanu help OBJECT [ACTION]` 与 `--help` 输出同一页。所有 `list` 和 `show` 默认输出表格（管道中也一样），并接受 `-f table|json` 和可重复的 `-c COLUMN`；列名既是表头，也是 JSON 键。在终端中，若某行会折行，则按显示宽度截断最后一个自由文本列（如 `first_message`）并加省略号；ID 不截断，输出到管道时保留完整值。`model` 的 JSON 保留带版本的外层结构（`version`、`query`、`sources`、`models`、`warnings`、`error`），`-c` 只裁剪每个模型的字段。`-C DIR` 必须放在最前面。在顶层，`-c`/`--continue` 恢复本目录中最新、且没有被运行中的 Hanu 占用的会话（在 `agent` 或 `advisor` 之后只选该角色）；在对象动作之后，`-c` 选列。`config show` 列出每个键的生效值和设定它的层（`default`、`models.json`、`user`、`project` 或 `env`），并隐藏请求头的值。`config set KEY VALUE` 按目标层校验整个文件后写入；`--project` 写入 `.hanu/config.json`，并拒绝下述仅限用户配置的键。已移除的 `hanu log`、`hanu models`、`hanu skills` 报未知命令，错误信息给出替代命令。
 
 **信任边界（V0）**：项目可以无弹窗覆盖 Skills 目录，但不能设置 `base_url`、`api_key_env`、`worker_api_key_env`、`extra_headers` 或 `aa_api_key_env`：读取某项的命令遇到启动目录 `.hanu/config.json` 中的非 null 值即报 `InvalidConfig`，不读取该项的命令会忽略它。只有用户配置、`HANU_*` 环境变量和 CLI 参数能覆盖这些项的内建默认值；`aa_api_key_env` 和 `worker_api_key_env` 分别可用 `HANU_AA_API_KEY_ENV` 和 `HANU_WORKER_API_KEY_ENV` 覆盖，均无 CLI 参数。worker 密钥来源不能是保留变量，值不能为空，也不能与父进程密钥相同。使用 `HANU_WORKER_KEY` 的子进程忽略 worker 配置，不再传递密钥。缺少凭据时，`hanu -p` 输出 `SKIP`，退出码为 `77`。先审查不熟悉项目的配置，再提供凭据或运行模型；Bash 使用当前用户权限，无命令审批或内置沙箱。下列为默认配置：
 
@@ -426,7 +430,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 - `effects_unknown`：若本轮因未查明的副作用而受阻，值为 `true`。Hanu 不会自动重跑相关操作。
 - `stop_reason`：错误和用户取消优先于上限。因硬限制停止，或发布软限制提醒后正常完成时，按优先级依次取 `timeout`、`cost_limit`、`turn_limit`。最后一次响应未调用工具时，即使达到上限也可正常结束（`done`）。`limits_crossed` 列出本轮新达到的所有上限。
 
-Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都按微美元报告进程费用：`cost_own`、`cost_children`（已知时为零）、`cost_total`，未知值为 `null`。`duration_ms` 是单调时钟测得的本轮耗时。退出码取最后一轮的结果：成功（含软限制提醒）为 `0`，出错为 `1`，轮数或费用硬限制阻止请求为 `3`，未知副作用为 `4`，取消为 `130`。硬超时（`124`）或 SIGINT（`130`）结束进程时覆盖最后一轮的退出码；未启动任何轮次且正常读到 EOF 时退出 `0`。启动失败时，缺少凭据为 `77`，用法错误为 `2`，其他错误为 `1`。
+Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都按微美元报告进程费用：`cost_own`、`cost_children`（worker 上报的自身和后代费用）、`cost_total`，未知值为 `null`。`duration_ms` 是单调时钟测得的本轮耗时。退出码取最后一轮的结果：成功（含软限制提醒）为 `0`，出错为 `1`，轮数或费用硬限制阻止请求为 `3`，未知副作用为 `4`，取消为 `130`。硬超时（`124`）或 SIGINT（`130`）结束进程时覆盖最后一轮的退出码；未启动任何轮次且正常读到 EOF 时退出 `0`。启动失败时，硬限制额度耗尽为 `3`，缺少凭据为 `77`，用法错误为 `2`，其他错误为 `1`。
 
 | 特性 | 可观察行为 |
 |---|---|
@@ -450,6 +454,7 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 |---|---|---|---|
 | **L0 `feedback`** | 批末 `cwd` 字段（含前导空格）/ 拒稿诊断正文 | 各 `256 B` | 路径转义后放不下用 `cwd=?`，诊断回退短错码 |
 | **L2 `engine`** | 邮箱 / Steering | `256` 个事件 / `16` 条消息 | 可舍弃预览，为控制和 worker 结束事件留位；Steering 满则拒入并提示 |
+| **worker 用量** | 每次读取的文件数 / 单个文件大小 | `256` / `4 KiB` | 只读普通文件，不跟随符号链接。文件无效、过大或无法读取时，合计费用未知。同一次父进程运行的用量文件超过 256 个时，宿主发出警告，在 `limit` 事件和交接记录中标记 `ledger_truncated:true`。软限制按已读文件合计，硬限制按费用未知处理。 |
 | **L3 headless JSON** | stdin 行 / 待处理 FIFO | 每行 `256 KiB`，解码后用户文本 `64 KiB` / `16` 行，另预读 1 行 | 拒绝过长输入并报告诊断；FIFO 满时保留下一个非取消输入，等待空位 |
 | **L3 心跳** | 静默间隔 / 单行长度 | `1 秒`–`1 小时` / `256 B` | 轮次已变、锁忙、缓冲区非空或零超时 `POLLOUT` 检查未通过时跳过。只写一次，不重试，不改变文件描述符的阻塞模式。 |
 | **headless 交接记录** | 命令 / 路径 / 单次 Git 探测 / 交接说明 | 最近 200 条 / 200 条 / 64 KiB、2 秒 / 32 KiB | `commands_omitted` 表示省略的命令数，`truncated` 表示路径列表是否截断。交接说明在 UTF-8 字符边界截断，末尾加 `[truncated]`。 |

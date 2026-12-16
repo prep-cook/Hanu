@@ -29,6 +29,7 @@ pub const Launch = struct {
 pub fn startCode(err: anyerror) u8 {
     return switch (err) {
         error.MissingCredential => 77,
+        error.BudgetExhausted => 3,
         error.InvalidCommand, error.TuiOnly, error.CostUnenforceable => 2,
         else => 1,
     };
@@ -1046,6 +1047,7 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
             try launch.err.flush();
         }
     }
+    if (opts.limits.max_turns == 0 or opts.limits.max_cost_microusd == 0 or opts.limits.timeout_ms == 0) try engine.observeLimits(!c.active);
     try View.emit(&view, .{ .cwd = engine.session.meta.cwd });
     try View.emit(&view, .{ .status = .idle });
     if (!launch.json and launch.prompt == null) return 0;
@@ -1811,6 +1813,53 @@ const TestPeer = struct {
         }
     }
 };
+
+test "truncated worker ledger is marked in the limit event and handoff JSON" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var out: Io.Writer.Allocating = .init(a);
+    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var rig = try ControllerFixture.init(a, tmp.dir, &view);
+    defer rig.deinit();
+    const r = &rig.r;
+    r.opts.limits.max_cost_microusd = 1;
+    const dir = try Io.Dir.openDirAbsolute(t.io, r.ledger_path, .{});
+    defer dir.close(t.io);
+    for (0..257) |i| {
+        const id = try a.print("{x:0>32}", .{i});
+        const data = try std.json.Stringify.valueAlloc(a, rt.ledger.Entry{ .schema = 1, .parent_run = &r.run_id, .child_run = id, .session_id = "child", .launch_path = "/", .model = "fixture", .effort = "high", .started_ms = 1, .updated_ms = 2, .state = .exited, .turns = 1, .input = 1, .cached = 0, .output = 0, .cost_microusd = 1, .estimated = false, .children_cost_microusd = 0 }, .{});
+        try dir.writeFile(t.io, .{ .sub_path = try a.print("{s}.json", .{id}), .data = data });
+    }
+    try r.observeLimits(false);
+    const Flag = struct { ledger_truncated: bool };
+    const event = try std.json.parseFromSliceLeaky(struct { limit: Flag }, a, out.written(), .{ .ignore_unknown_fields = true });
+    try t.expect(event.limit.ledger_truncated);
+    var info = try rt.HandoffRun.init(a, r, "/", null);
+    const paths = try r.writeHandoff(a, &info, 1, "done", .cost_limit, false, &.{.cost}, null);
+    const bytes = try Io.Dir.cwd().readFileAlloc(t.io, paths.json, a, .unlimited);
+    const handoff = try std.json.parseFromSliceLeaky(Flag, a, bytes, .{ .ignore_unknown_fields = true });
+    try t.expect(handoff.ledger_truncated);
+}
+
+test "soft zero announces before input" {
+    const t = std.testing;
+    const env = std.process.Environ.Map.init(t.allocator);
+    for ([_]m.Limits{ .{ .max_turns = 0 }, .{ .max_cost_microusd = 0 }, .{ .timeout_ms = 0 } }) |limits| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var out: Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        var opts = test_effects_opts;
+        opts.interactive = false;
+        opts.limits = limits;
+        try t.expectEqual(0, try testRun(tmp.dir, &env, "/", opts, false, null, &out.writer));
+        try t.expectEqual(1, std.mem.count(u8, out.written(), "\"limit\":{"));
+    }
+}
 
 test "cost enforcement describes startup pricing, not later spend" {
     const t = std.testing;

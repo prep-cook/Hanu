@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const m = @import("hanu_model");
 const Store = @import("hanu_store");
+pub const ledger = @import("ledger.zig");
 const provider = @import("hanu_provider");
 const exec = @import("hanu_exec");
 const bg = @import("background.zig");
@@ -87,6 +88,8 @@ pub const Options = struct {
     legacy_hash: ?m.BlobHash = null,
     private_env: []const []const u8 = &.{},
     worker_env: []const m.EnvEntry = &.{},
+    parent_ledger: ?[]const u8 = null,
+    parent_run: ?[]const u8 = null,
     advisor_text: []const u8 = "",
     replace_advisor: bool = false,
     link: tr.Options,
@@ -177,6 +180,7 @@ pub const Report = union(enum) {
         cost_children: ?u64,
         cost_total: ?u64,
         max_microusd: ?u64,
+        ledger_truncated: bool = false,
     },
     retrying: struct { epoch: m.Epoch, attempt: u8, max_attempts: u8, wait_ms: u32, reason: []const u8 },
     retry_enabled: bool,
@@ -302,6 +306,10 @@ epoch: m.Epoch = .initial,
 fence: tr.Fence = .{},
 stop: exec.Cancellation = .init(false),
 spend: m.Spend = .{},
+run_id: [32]u8,
+launch_path: []const u8,
+ledger_path: [:0]const u8,
+wall_start_ms: i64,
 started_ms: i64,
 note_file: ?[]const u8 = null,
 limit_hit: ?m.LimitKind = null,
@@ -343,6 +351,16 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
     const view = if (resuming) (try session.snapshot(ar.allocator())).budget else m.Budget{};
+    const agents = try dir.createDirPathOpen(io, "agents", .{ .permissions = .fromMode(0o700), .open_options = .{ .follow_symlinks = false } });
+    defer agents.close(io);
+    var nonce: [16]u8 = undefined;
+    io.random(&nonce);
+    const run_id = std.fmt.bytesToHex(nonce, .lower);
+    try agents.createDir(io, &run_id, .fromMode(0o700));
+    const run_dir = try agents.openDir(io, &run_id, .{ .follow_symlinks = false });
+    defer run_dir.close(io);
+    const ledger_path = try run_dir.realPathFileAlloc(io, ".", a);
+    errdefer a.free(ledger_path);
     const link = try tr.Session.init(a, io, conn);
     return .{
         .io = io,
@@ -356,11 +374,17 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
         .queue = .{ .defer_navigation = opts.defer_navigation },
         .budget = view.configured(opts.context_window, opts.context_budget),
         .started_ms = Io.Clock.awake.now(io).toMilliseconds(),
+        .run_id = run_id,
+        .launch_path = cwd,
+        .ledger_path = ledger_path,
+        .wall_start_ms = Io.Clock.real.now(io).toMilliseconds(),
     };
 }
 
 pub fn deinit(r: *Runtime) void {
     r.shutdownBackground() catch {};
+    r.publishUsage(.exited);
+    r.gpa.free(r.ledger_path);
     // On I/O failure leave the published pending evidence for recovery.
     for (&r.slots) |*slot| slot.free();
     r.observer.steering = null;
@@ -638,6 +662,31 @@ fn charge(r: *Runtime, job: *ModelJob) void {
     } else |_| false;
     r.spend.include(u, complete);
     if (r.observer.turn_meter) |meter| meter.include(u, complete);
+    r.publishUsage(.running);
+}
+
+fn publishUsage(r: *const Runtime, state: ledger.State) void {
+    const path = r.opts.parent_ledger orelse return;
+    const parent = r.opts.parent_run orelse return;
+    ledger.write(r.io, path, .{
+        .schema = 1,
+        .parent_run = parent,
+        .child_run = &r.run_id,
+        .session_id = r.opts.session_id,
+        .launch_path = r.launch_path,
+        .model = r.opts.model,
+        .effort = r.opts.reasoning_effort,
+        .started_ms = r.wall_start_ms,
+        .updated_ms = Io.Clock.real.now(r.io).toMilliseconds(),
+        .state = state,
+        .turns = r.spend.turns,
+        .input = r.spend.input,
+        .cached = r.spend.cached,
+        .output = r.spend.output,
+        .cost_microusd = r.spend.cost_microusd,
+        .estimated = r.spend.estimated,
+        .children_cost_microusd = r.costs().children,
+    }) catch |err| std.log.warn("agent usage: {t}", .{err});
 }
 
 const ExecJob = struct {
@@ -731,6 +780,37 @@ fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, usage: m.MeterSnapshot)
     };
 }
 
+const ChildEnv = bg.ChildEnv;
+
+fn childEnv(r: *const Runtime, buf: *ChildEnv, elapsed_ms: u64) []const m.EnvEntry {
+    const limits = r.opts.limits;
+    var entries = &buf.entries;
+    entries[0] = .{ .key = "HANU_AGENT_LEDGER", .value = r.ledger_path };
+    entries[1] = .{ .key = "HANU_AGENT_RUN", .value = &r.run_id };
+    var n: usize = 2;
+    if (limits.max_turns) |turns| {
+        entries[n] = .{ .key = "HANU_MAX_TURNS", .value = std.fmt.bufPrint(&buf.turns, "{d}", .{@as(u64, turns) -| r.spend.turns}) catch unreachable };
+        n += 1;
+    }
+    if (limits.max_cost_microusd) |max| {
+        const spent = r.costs().total;
+        if (spent != null or limits.hard) {
+            const left = max -| (spent orelse max);
+            entries[n] = .{ .key = "HANU_MAX_COST", .value = if (left == 0) "0" else m.feedback.dollars(&buf.cost, left)[1..] };
+            n += 1;
+        }
+    }
+    if (limits.timeout_ms) |ms| {
+        entries[n] = .{ .key = "HANU_TIMEOUT", .value = std.fmt.bufPrint(&buf.timeout, "{d}s", .{(ms -| elapsed_ms) / 1000}) catch unreachable };
+        n += 1;
+    }
+    if (limits.hard) {
+        entries[n] = .{ .key = "HANU_HARD_LIMITS", .value = "1" };
+        n += 1;
+    }
+    return entries[0..n];
+}
+
 fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
     try b.results.ensureUnusedCapacity(a, b.planned.len);
     for (b.planned) |call| try r.session.checkIntent(b.guard, call.call_id); // preflight the entire set before the first spawn
@@ -748,7 +828,8 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
         var scratch = std.heap.ArenaAllocator.init(r.gpa);
         defer scratch.deinit();
         const tmp = scratch.allocator();
-        var env: [5]m.EnvEntry = undefined;
+        var child: ChildEnv = undefined;
+        var env: [5 + child.entries.len]m.EnvEntry = undefined;
         env[0] = .{ .key = "HANU_CONTEXT_FILE", .value = draft };
         env[1] = .{ .key = "HANU_TODO_FILE", .value = try std.fs.path.join(a, &.{ std.fs.path.dirname(draft).?, todo_file }) };
         var slots: [4]m.task.Slot = undefined;
@@ -763,6 +844,9 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
             env[count] = .{ .key = "HANU_NOTE_FILE", .value = path };
             count += 1;
         }
+        const budget = r.childEnv(&child, r.elapsedMs());
+        @memcpy(env[count..][0..budget.len], budget);
+        count += budget.len;
         var job: ExecJob = .{
             .pub_ = .{ .rt = r, .key = key },
             .a = a,
@@ -911,9 +995,19 @@ fn elapsedMs(r: *const Runtime) u64 {
     return @intCast(Io.Clock.awake.now(r.io).toMilliseconds() - r.started_ms);
 }
 
-pub fn costs(r: *const Runtime) struct { own: ?u64, children: ?u64, total: ?u64 } {
+const Costs = struct { own: ?u64, children: ?u64, total: ?u64, truncated: bool = false };
+
+pub fn costs(r: *const Runtime) Costs {
     const own = r.spend.cost_microusd;
-    return .{ .own = own, .children = if (own != null) 0 else null, .total = own };
+    const unknown: Costs = .{ .own = own, .children = null, .total = null };
+    const agents = r.session.dir.openDir(r.io, "agents", .{ .follow_symlinks = false }) catch return unknown;
+    defer agents.close(r.io);
+    const dir = agents.openDir(r.io, &r.run_id, .{ .iterate = true, .follow_symlinks = false }) catch return unknown;
+    defer dir.close(r.io);
+    const sum = ledger.scan(r.gpa, r.io, dir, &r.run_id) catch return unknown;
+    const children = if (sum.truncated and r.opts.limits.hard) null else ledger.add(sum.own, sum.descendants);
+    if (sum.truncated) std.log.warn("agent ledger truncated at 256 entries", .{});
+    return .{ .own = own, .children = children, .total = ledger.add(own, children), .truncated = sum.truncated };
 }
 
 fn strongest(set_: m.LimitSet) ?m.LimitKind {
@@ -923,14 +1017,14 @@ fn strongest(set_: m.LimitSet) ?m.LimitKind {
     return null;
 }
 
-fn limitView(r: *const Runtime) m.LimitView {
+fn limitView(r: *const Runtime, cost: Costs) m.LimitView {
     const limits = r.opts.limits;
-    var v: m.LimitView = .{ .limits = limits, .own = r.spend, .total_cost_microusd = r.costs().total, .elapsed_ms = if (limits.timeout_ms != null) r.elapsedMs() else 0 };
+    var v: m.LimitView = .{ .limits = limits, .own = r.spend, .total_cost_microusd = cost.total, .elapsed_ms = if (limits.timeout_ms != null) r.elapsedMs() else 0 };
     v.note_file = r.note_file != null;
     if (limits.max_turns) |n| if (r.spend.turns >= n) {
         v.announce.insert(.turns);
     };
-    if (limits.max_cost_microusd) |n| if (if (v.total_cost_microusd) |cost| cost >= n else limits.hard) {
+    if (limits.max_cost_microusd) |n| if (if (v.total_cost_microusd) |spent| spent >= n else limits.hard) {
         v.announce.insert(.cost);
     };
     if (limits.timeout_ms) |ms| if (v.elapsed_ms >= ms) {
@@ -940,8 +1034,8 @@ fn limitView(r: *const Runtime) m.LimitView {
 }
 
 pub fn observeLimits(r: *Runtime, idle: bool) !void {
-    const v = r.limitView();
     const cost = r.costs();
+    const v = r.limitView(cost);
     for (std.enums.values(m.LimitKind)) |kind| {
         const state = r.limit_state.getPtr(kind);
         const unknown = kind == .cost and v.limits.max_cost_microusd != null and cost.total == null;
@@ -960,13 +1054,14 @@ pub fn observeLimits(r: *Runtime, idle: bool) !void {
             .cost_children = cost.children,
             .cost_total = cost.total,
             .max_microusd = v.limits.max_cost_microusd,
+            .ledger_truncated = cost.truncated,
         } });
     }
 }
 
 fn beforeSend(r: *Runtime) !void {
     if (!r.opts.limits.hard) return;
-    const hit = strongest(r.limitView().announce) orelse return;
+    const hit = strongest(r.limitView(r.costs()).announce) orelse return;
     r.limit_hit = hit;
     try r.observeLimits(false);
     return error.LimitReached;
@@ -1166,7 +1261,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                     var registrations: [4]Store.Registration = undefined;
                     g.background = batch.plan.delta(&r.slots, &registrations);
                     g.reset_auto = current == .human and msgs.items.len != 0;
-                    g.limits = r.limitView();
+                    g.limits = r.limitView(r.costs());
                     for (std.enums.values(m.LimitKind)) |kind| {
                         if (r.opts.limits.hard or r.limit_state.get(kind).noticed) g.limits.announce.remove(kind);
                     }
@@ -1373,6 +1468,7 @@ fn activate(r: *Runtime, p: *bg.Plan, head: m.NodeId) void {
         .base = r.base,
         .private_env = r.opts.private_env,
         .worker_env = r.opts.worker_env,
+        .host_env = r.childEnv(&s.child_env, r.elapsedMs()),
         .wake = .{ .ptr = r.observer.ptr, .notifyIdle = r.observer.notifyIdle },
     });
     p.reserved = 0;
@@ -1558,11 +1654,9 @@ pub const HandoffRun = struct {
             if (Io.Dir.path.isAbsolute(d)) d else try Io.Dir.path.join(a, &.{ cwd, d })
         else
             try Io.Dir.path.join(a, &.{ try r.session.dir.realPathFileAlloc(r.io, ".", a), "handoff" });
-        var nonce: [16]u8 = undefined;
-        r.io.random(&nonce);
         return .{
             .dir = dir,
-            .nonce = std.fmt.bytesToHex(nonce, .lower),
+            .nonce = r.run_id,
             .cwd = cwd,
             .head = @backingInt(r.session.meta.head),
         };
@@ -1599,6 +1693,7 @@ pub fn turnNote(r: *const Runtime, a: A, since_ns: i96) ?[]const u8 {
 pub fn writeHandoff(r: *const Runtime, a: A, info: *HandoffRun, turn: u64, status: []const u8, reason: m.StopReason, unknown: bool, crossed: []const m.LimitKind, note: ?[]const u8) !HandoffPaths {
     const dir = try Io.Dir.cwd().createDirPathOpen(r.io, info.dir, .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true, .follow_symlinks = false } });
     defer dir.close(r.io);
+    const cost = r.costs();
     var facts: inventory.RunFacts = .{
         .launch_path = info.cwd,
         .start_head = info.head,
@@ -1607,7 +1702,8 @@ pub fn writeHandoff(r: *const Runtime, a: A, info: *HandoffRun, turn: u64, statu
         .effects_unknown = unknown,
         .limits_crossed = crossed,
         .note = note,
-        .usage = .{ .own = r.spend, .children_cost_microusd = r.costs().children, .elapsed_ms = r.elapsedMs() },
+        .ledger_truncated = cost.truncated,
+        .usage = .{ .own = r.spend, .children_cost_microusd = cost.children, .elapsed_ms = r.elapsedMs() },
     };
     if (info.changed(a, r)) |files| facts.changed_files = files else |err| facts.changed_files_error = @errorName(err);
     const sv = try inventory.read(a, r.io, r.session.dir);
@@ -1665,6 +1761,223 @@ test "reported usage on failed and incomplete attempts overrides status and char
         try std.testing.expectEqual(12, usage.cost_microusd.?);
         try std.testing.expect(!usage.cost_estimated);
     }
+}
+
+const ledgerOpts: Options = .{ .model = "fixture", .session_id = "sid", .link = .{ .url = "http://fixture.invalid", .key = "fixture" } };
+
+test "each charge replaces one private run file; resume preserves the previous exit" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(a);
+    const dir = try tmp.dir.createDirPathOpen(t.io, "reports", .{ .open_options = .{ .iterate = true } });
+    defer dir.close(t.io);
+    var opts = ledgerOpts;
+    opts.parent_ledger = try dir.realPathFileAlloc(t.io, ".", a);
+    opts.parent_run = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    opts.price = .{ .input = m.Price.scale, .output = m.Price.scale };
+    for (0..2) |i| {
+        var r = try init(t.allocator, t.io, tmp.dir, &env, "/", opts, i != 0, .{});
+        defer r.deinit();
+        const name = try a.print("{s}.json", .{r.run_id});
+        var job: ModelJob = undefined;
+        job.sent = .init(true);
+        job.out = .{ .failed = .{ .why = .{ .kind = .remote }, .partial = .{}, .usage = .{ .input_tokens = 3, .output_tokens = 1 } } };
+        for ([_]u64{ 4, 8 }) |cost| {
+            r.charge(&job);
+            const stat = try dir.statFile(t.io, name, .{});
+            try t.expect(stat.size <= 4096 and stat.permissions.toMode() & 0o777 == 0o600);
+            const item = try std.json.parseFromSliceLeaky(ledger.Entry, a, try dir.readFileAlloc(t.io, name, a, .limited(4096)), .{});
+            try t.expect(item.state == .running and item.cost_microusd == cost and item.estimated);
+            try t.expectEqualStrings("sid", item.session_id);
+            try t.expectEqualStrings(opts.parent_run.?, item.parent_run);
+        }
+    }
+    var it = dir.iterate();
+    var count: usize = 0;
+    while (try it.next(t.io)) |e| {
+        const item = try std.json.parseFromSliceLeaky(ledger.Entry, a, try dir.readFileAlloc(t.io, e.name, a, .limited(4096)), .{});
+        try t.expect(item.state == .exited and item.cost_microusd == 8);
+        count += 1;
+    }
+    try t.expectEqual(2, count);
+}
+
+fn childReport(a: A, r: *Runtime, id: u64, parent: []const u8, own: ?u64, descendants: ?u64) !void {
+    const run_id = try a.print("{x:0>32}", .{id});
+    const data = try std.json.Stringify.valueAlloc(a, .{ .schema = 1, .parent_run = parent, .child_run = run_id, .session_id = "child", .launch_path = "/", .model = "fixture", .effort = "high", .started_ms = 1, .updated_ms = 2, .state = "running", .turns = 1, .input = 3, .cached = 1, .output = 2, .cost_microusd = own, .estimated = false, .children_cost_microusd = descendants }, .{});
+    try Io.Dir.cwd().writeFile(r.io, .{ .sub_path = try a.print("{s}/{s}.json", .{ r.ledger_path, run_id }), .data = data });
+}
+
+test "resume isolates 300 old reports and corruption from the new hard limit" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(a);
+    const old = blk: {
+        var r = try init(t.allocator, t.io, tmp.dir, &env, "/", ledgerOpts, false, .{});
+        defer r.deinit();
+        for (0..300) |i| try childReport(a, &r, i, &r.run_id, 1, 0);
+        break :blk try Io.Dir.openDirAbsolute(t.io, r.ledger_path, .{});
+    };
+    defer old.close(t.io);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", ledgerOpts, true, .{});
+    defer r.deinit();
+    r.opts.limits = .{ .hard = true, .max_cost_microusd = 9 };
+    try childReport(a, &r, 301, &r.run_id, 9, 0);
+    const cost = r.costs();
+    try t.expect(!cost.truncated and cost.total == 9);
+    try t.expectError(error.LimitReached, r.beforeSend());
+    try old.writeFile(t.io, .{ .sub_path = "bad.json", .data = "{" });
+    try t.expectEqual(9, r.costs().children.?);
+    const current = try Io.Dir.openDirAbsolute(t.io, r.ledger_path, .{});
+    defer current.close(t.io);
+    try t.expectEqual(0o700, (try current.stat(t.io)).permissions.toMode() & 0o777);
+    try current.writeFile(t.io, .{ .sub_path = "bad.json", .data = "{" });
+    try t.expect(r.costs().total == null);
+}
+
+test "only this run's children and descendants count toward both cost limits and one meter" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(a);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", ledgerOpts, false, .{});
+    defer r.deinit();
+    try t.expectEqual(0o700, (try tmp.dir.statFile(t.io, "agents", .{})).permissions.toMode() & 0o777);
+    const info = try HandoffRun.init(a, &r, "/", null);
+    try childReport(a, &r, 1, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", null, null);
+    try t.expectEqual(0, r.costs().children.?);
+    try childReport(a, &r, 2, &info.nonce, 3, 2);
+    r.spend.cost_microusd = 1;
+    r.opts.limits.max_cost_microusd = 6;
+    try r.observeLimits(false);
+    try t.expect(r.limit_state.get(.cost).crossed);
+    const view = r.limitView(r.costs());
+    const meter = try m.feedback.formatForModel(a, .{}, .{ .call_id = "x", .exit_code = 0 }, null, view);
+    try t.expect(std.mem.find(u8, meter, "cost=$0.000006/$0.000006") != null and std.mem.find(u8, meter, "child") == null);
+    try t.expect(std.mem.find(u8, try m.feedback.notice(a, view), " Includes workers.") != null);
+    r.opts.limits.hard = true;
+    try t.expectError(error.LimitReached, r.beforeSend());
+    try childReport(a, &r, 2, &info.nonce, 3, null);
+    try t.expect(r.costs().total == null);
+    try t.expectError(error.LimitReached, r.beforeSend());
+    try childReport(a, &r, 2, &info.nonce, null, 0);
+    try t.expect(r.costs().children == null);
+    try childReport(a, &r, 2, &info.nonce, std.math.maxInt(u64), 1);
+    try t.expect(r.costs().total == null);
+}
+
+test "invalid, oversized, symlink and nonregular entries make child spend unknown" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", ledgerOpts, false, .{});
+    defer r.deinit();
+    const path = try Io.Dir.path.join(t.allocator, &.{ r.ledger_path, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json" });
+    defer t.allocator.free(path);
+    try tmp.dir.symLink(t.io, "missing", path, .{});
+    try t.expect(r.costs().total == null);
+    try tmp.dir.deleteFile(t.io, path);
+    for ([_][]const u8{ "{}", &@as([4097]u8, @splat(' ')) }) |bad| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = bad });
+        try t.expect(r.costs().total == null);
+    }
+    try tmp.dir.deleteFile(t.io, path);
+    try tmp.dir.createDir(t.io, path, .default_dir);
+    try t.expect(r.costs().total == null);
+}
+
+test "a valid 4096-byte ledger report becomes unknown with one extra JSON space" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(a);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", ledgerOpts, false, .{});
+    defer r.deinit();
+    try childReport(a, &r, 1, &r.run_id, 7, 2);
+    const dir = try Io.Dir.openDirAbsolute(t.io, r.ledger_path, .{});
+    defer dir.close(t.io);
+    const name = "00000000000000000000000000000001.json";
+    // The bounded reader returns only the first 4096 bytes. Keep that prefix valid.
+    var bytes: [4097]u8 = @splat(' ');
+    _ = try dir.readFile(t.io, name, &bytes);
+    try dir.writeFile(t.io, .{ .sub_path = name, .data = bytes[0..4096] });
+    try t.expectEqual(@as(?u64, 9), r.costs().children);
+    try dir.writeFile(t.io, .{ .sub_path = name, .data = &bytes });
+    try t.expectEqual(@as(?u64, null), r.costs().children);
+}
+
+test "ledger truncation keeps a soft subtotal but blocks the next hard send" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", ledgerOpts, false, .{});
+    defer r.deinit();
+    const info = try HandoffRun.init(ar.allocator(), &r, "/", null);
+    for (0..257) |i| try childReport(ar.allocator(), &r, i, &info.nonce, 1, 0);
+    const cost = r.costs();
+    try t.expectEqual(256, cost.total.?);
+    try t.expect(cost.truncated);
+    r.opts.limits = .{ .hard = true, .max_cost_microusd = 300 };
+    const hard = r.costs();
+    try t.expect(hard.truncated and hard.children == null and hard.total == null);
+    try t.expectError(error.LimitReached, r.beforeSend());
+}
+
+test "trusted Bash budget subtracts own turns and total spend, freezes time and omits unknown cost" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", ledgerOpts, false, .{});
+    defer r.deinit();
+    r.opts.limits = .{ .max_turns = 5, .max_cost_microusd = 1000007, .timeout_ms = 5000, .hard = true };
+    r.spend = .{ .turns = 3, .cost_microusd = 2 };
+    try childReport(ar.allocator(), &r, 1, &r.run_id, 2, 1);
+    var buf: ChildEnv = undefined;
+    const entries = r.childEnv(&buf, 2000);
+    r.spend.turns = 6;
+    try t.expectEqualStrings("2", envValue(entries, "HANU_MAX_TURNS").?);
+    try t.expectEqualStrings("1.000002", envValue(entries, "HANU_MAX_COST").?);
+    try t.expectEqualStrings("3s", envValue(entries, "HANU_TIMEOUT").?);
+    try t.expectEqualStrings("1", envValue(entries, "HANU_HARD_LIMITS").?);
+    try t.expectEqualStrings(&r.run_id, envValue(entries, "HANU_AGENT_RUN").?);
+    try t.expect(std.mem.endsWith(u8, envValue(entries, "HANU_AGENT_LEDGER").?, try ar.allocator().print("/agents/{s}", .{r.run_id})));
+    r.opts.limits.hard = false;
+    r.spend.cost_microusd = 1000007;
+    const zero = r.childEnv(&buf, 6000);
+    try t.expectEqualStrings("0", envValue(zero, "HANU_MAX_TURNS").?);
+    try t.expectEqualStrings("0", envValue(zero, "HANU_MAX_COST").?);
+    try t.expectEqualStrings("0s", envValue(zero, "HANU_TIMEOUT").?);
+    try t.expect(envValue(zero, "HANU_HARD_LIMITS") == null);
+    r.spend.cost_microusd = null;
+    try t.expect(envValue(r.childEnv(&buf, 0), "HANU_MAX_COST") == null);
+    r.opts.limits.hard = true;
+    try t.expectEqualStrings("0", envValue(r.childEnv(&buf, 0), "HANU_MAX_COST").?);
+}
+
+fn envValue(entries: []const m.EnvEntry, key: []const u8) ?[]const u8 {
+    for (entries) |e| if (std.mem.eql(u8, e.key, key)) return e.value;
+    return null;
 }
 
 test "hard limits block before consuming input, with time then cost then turns precedence" {
@@ -2459,8 +2772,9 @@ test "four workers join through a saturated mailbox and invalidate the prefix be
     const key: Mail.Key = .{ .epoch = .initial, .attempt = 1 };
     for (0..254) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .cancel } });
     for (0..2) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .ended = .model } });
+    r.opts.limits.max_turns = 2;
     try testWatches(&r, &.{
-        "[[ $HANU_API_KEY_ENV == HANU_WORKER_KEY && $HANU_WORKER_KEY == distinct && -z ${PRIVATE+x} ]] || exit 1; printf '%s' \"$HANU_TASK_STATE$HANU_CONTEXT_FILE$HANU_TODO_FILE$HANU_TASK_STAGING$KEPT\"; cd /tmp; export KEPT=changed",
+        "[[ $HANU_API_KEY_ENV == HANU_WORKER_KEY && $HANU_WORKER_KEY == distinct && -z ${PRIVATE+x} && -d $HANU_AGENT_LEDGER && ${#HANU_AGENT_RUN} == 32 && $HANU_MAX_TURNS == 2 ]] || exit 1; printf '%s' \"$HANU_TASK_STATE$HANU_CONTEXT_FILE$HANU_TODO_FILE$HANU_TASK_STAGING$KEPT\"; cd /tmp; export KEPT=changed",
         "dd if=/dev/zero bs=1048576 count=65 2>/dev/null",
         "exit 7",
         "kill -TERM $$",
@@ -2645,6 +2959,33 @@ pub fn testWatches(r: *Runtime, commands: []const []const u8) !void {
     try r.session.markIntent(g, .{ .call_id = call_id });
     const reg = try r.session.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = call_id, .args = .{ .command = "register" } }} } }, .{ .tool_exec = .{ .call_id = call_id, .exit_code = 0 } } }, 0);
     r.activate(&plan, reg.head);
+}
+
+test "background Bash inherits the timeout remaining at launch" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var clock = t.io.vtable.*;
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
+    defer r.deinit();
+    // Freeze the runtime clock only. The worker keeps the session's real clock.
+    clock.now = struct {
+        fn now(_: ?*anyopaque, _: Io.Clock) Io.Timestamp {
+            return .fromNanoseconds(10 * std.time.ns_per_s);
+        }
+    }.now;
+    r.io.vtable = &clock;
+    r.started_ms = 0;
+    r.opts.limits.timeout_ms = 30000;
+    try testWatches(&r, &.{"printf '%s' \"$HANU_TIMEOUT\""});
+    const slot = &r.slots[0];
+    slot.awaitWorker();
+    try t.expectEqual(0, slot.result.?.exit_code.?);
+    var buf: [32]u8 = undefined;
+    try t.expectEqualStrings("20s", try tmp.dir.readFile(t.io, slot.result.?.archive.?, &buf));
 }
 
 test "lost background evidence frees joined storage but retains unknown until human ack" {

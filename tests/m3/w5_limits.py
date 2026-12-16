@@ -68,7 +68,7 @@ with Lab('notice', tools) as lab:
     assert rows[-1]['result']['stop_reason'] == 'cost_limit'
     first, last, after = [r['output'] for _, body in lab.wires for r in outputs(body)]
     assert '[host:' not in first + after
-    assert last.endswith('[host: cost limit $0.000013 reached. Finishing may be cheaper than restarting; decide whether to wrap up or continue.]'), last
+    assert last.endswith('[host: cost limit $0.000013 reached. Finishing may be cheaper than restarting; decide whether to wrap up or continue. Includes workers.]'), last
     event, = [r['limit'] for r in rows if 'limit' in r]
     assert (event['cost_own'], event['cost_children'], event['cost_total']) == (13, 0, 13)
 
