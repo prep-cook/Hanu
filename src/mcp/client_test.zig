@@ -251,7 +251,14 @@ test "timeout: silence, initialize exemption, progress and blocked stdin" {
             const json = try a.print("{{\"x\":\"{s}\"}}", .{&@as([65000]u8, @splat('x'))});
             try t.expectError(error.Timeout, f.cmd.call(a, opts, "echo", json));
         } else {
-            f.cmd.started_ms -= if (i == 4) @as(i64, 26_000) else 29_400;
+            // Bracket the 3 s fallback on the client's clock: the silent peer must
+            // see only cancellation at 2.8 s, and the other must see initialize by 4 s.
+            const budget_ms: i64 = switch (i) {
+                0 => 2800,
+                4 => 4000,
+                else => 600,
+            };
+            f.cmd.started_ms -= 30_000 - budget_ms;
             try t.expectError(error.Timeout, f.cmd.list(a, opts));
         }
         try f.reaped(switch (i) {

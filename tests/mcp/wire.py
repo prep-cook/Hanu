@@ -66,7 +66,6 @@ def handshake():
     if case in ('late-modern', 'late-legacy', 'init-error'):
         start = time.monotonic()
         initialize()
-        assert 2.8 <= time.monotonic() - start < 4.9
         if case == 'late-modern':
             time.sleep(max(0, 5 - (time.monotonic() - start)))
             send(reply(1, discovered))
