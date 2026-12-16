@@ -45,8 +45,8 @@ graph TB
 
 | 层 | 职责 | 边界 |
 |---|---|---|
-| L0 | 封闭类型、强类型 ID、`EventTree`、纯投影与校验、shell 与计量快照、提示 | 仅 `std`。无外部 I/O 或 `std.Io` 句柄。`std.Io.Writer.fixed` 在内存中格式化字节。 |
-| L1 | 使用窄 `Opts` 值的独立 I/O 模块 | 不导入同级模块或 `config`。只有 `store` 管理持久化事件树。`hanu_mcp` 仅使用 `std`。 |
+| L0 | 封闭类型、强类型 ID、`EventTree`、纯投影与校验、shell 与计量快照、提示词 | 仅 `std`。无外部 I/O 或 `std.Io` 句柄。`std.Io.Writer.fixed` 在内存中格式化字节。 |
+| L1 | 各 I/O 模块独立，只接收各自所需的 `Opts` 参数 | 不导入同级模块或 `config`。只有 `store` 管理持久化事件树。`hanu_mcp` 仅使用 `std`。 |
 | L2 | 单一有界邮箱（`Mail`）、Epoch Fencing、内联 `reconcileTo()`、Steering 与后台任务 | 只有运行时派生 `ProgramStatus`，并同步通知观察者。 |
 | L3 | 配置、目录与 Skills 查询、装配、终端协议和两个前端 | 不直接发网络请求、启动工具或改写 `EventTree`。只有 `tui` 导入 `libvaxis`。 |
 

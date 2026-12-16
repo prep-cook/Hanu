@@ -4,7 +4,7 @@
 Worker 向 `Mail`（`runtime/queue.zig`）投递事件。只有 `engine.zig` 负责派发和提交。每次前台或后台提交后，运行时报告带新 head 的 `published`。`reconcileTo` 从不报告，因此前端只提交已发布历史。
 
 <a id="headless-turns"></a>
-## Headless 轮次
+## 无界面轮次
 
 一个 JSON 控制器独占 `Runtime.run`、`drainCommands`、计量重置和轮次编号。当 `Runtime.run` 成功且没有待处理取消时，控制器在轮次锁下调用 `takeSteering()`。它只取队首的 Steering 命令；若取到任何命令，就继续同一轮。控制器确定结果后，导出期间的输入属于下一轮。它在同一把锁下写入 `result` 并清除活动标志。随后按顺序执行待处理的导航。`reconciled` 跟在 `result` 之后。
 
@@ -20,7 +20,7 @@ Worker 向 `Mail`（`runtime/queue.zig`）投递事件。只有 `engine.zig` 负
 <a id="worktree-snapshots"></a>
 ### 工作树快照
 
-L1 `exec/turn_diff` 在每个端点分别固定 Git HEAD，并在返回前重新检查。私有仓库通过 `alternates` 读取源对象。Git status 使用一份保留原 mtime 的索引副本。全新索引从 HEAD 开始，只覆盖脏工作树字节，包括未被忽略的未跟踪文件和符号链接文本。包括并发编辑和提交。重命名按一次删除加一次新增计算。排除子模块和嵌套仓库。
+L1 `exec/turn_diff` 在每个端点分别固定 Git HEAD，并在返回前重新检查。私有仓库通过 `alternates` 读取源对象。Git status 使用一份保留原 mtime 的索引副本。以 HEAD 初始化新索引，只用工作树中的变更内容覆盖索引，包括未被忽略的未跟踪文件和符号链接的目标文本。包括并发编辑和提交。重命名按一次删除加一次新增计算。排除子模块和嵌套仓库。
 
 使用启动时的 `PATH`，忽略继承的 `GIT_*` 变量，并禁用 hooks、fsmonitor、分页和自动维护。私有仓库不运行用户 filter、外部 diff 或 textconv。若 Git 转换可能在检出时改变 blob，只将该路径标为 `unknown`，原因写 `Git conversion`。普通的 LF 编辑在 `text=auto` 或 `text eol=lf` 下保留计数。将 `/tmp/hanu-diff-<uid>` 下的目录保持为仅 owner 可访问，使用期间加锁，采集后删除。
 
@@ -63,16 +63,16 @@ L1 `exec/turn_diff` 在每个端点分别固定 Git HEAD，并在返回前重新
 <a id="steering-and-paused-input"></a>
 ## Steering 与停放输入
 
-忙时的普通输入共用一个有界 FIFO，包括在途提交。在邮箱锁下为交互提交分配不复用的 ID。在下一次请求快照中，owner 按顺序将其消费为 `user_message(source = .steer)`。重试和中断不能恢复取回。未消费的文本从不进入会话或 headless 事件。
+忙时的普通输入共用一个有界 FIFO，包括在途提交。在邮箱锁下为交互提交分配不复用的 ID。在下一次请求快照中，owner 按顺序将其消费为 `user_message(source = .steer)`。即使重试或中断，已消费的输入也不能取回。未消费的文本从不进入会话或无界面事件。
 
-取回只在空编辑器接受原始文本后移除预期尾项 ID。若键入、粘贴或浮层赢得竞争，则保持该项排队。
+取回在空编辑器接受原始文本后，只移除预期的尾项 ID。若用户先键入、粘贴或打开浮层，该项仍留在队列中。
 
 交互取消（`Esc`、`Ctrl+C` 或 `/cancel`）停放所有未消费项，包括取消在满邮箱中越过的邮件。后台任务可以结算但不发送。
 
 - 取回所有项以清空队列，或发送新消息按 FIFO 顺序恢复，停放项优先。空白输入、本地查看和被拒绝的提交不会恢复队列。
 - 成功的 `/rewind ID`、`/branch`、`/clear` 和 `/segment` 丢弃队列。未知副作用、凭据缺失、会话不可用和退出也会清除队列。确认或恢复都不重放它。
 
-在 headless JSON 中，空闲时的第一条用户行预定一轮。活动中的 Steering 使用运行时队列。溢出的输入和取消后的行在独立 FIFO 中等待后续轮次。队列满时，再读一行检查是否为取消。其他行暂存到出现空位。轮次结束前忽略重复取消。没有活动或已预定的轮次时，取消报告 `NoActiveTurn`。
+在无界面 JSON 中，空闲时的第一条用户行预定一轮。活动中的 Steering 使用运行时队列。溢出的输入和取消后的行在独立 FIFO 中等待后续轮次。队列满时，再读一行检查是否为取消。其他行暂存到出现空位。轮次结束前忽略重复取消。没有活动或已预定的轮次时，取消报告 `NoActiveTurn`。
 
 <a id="run-accounting"></a>
 ## 运行计量

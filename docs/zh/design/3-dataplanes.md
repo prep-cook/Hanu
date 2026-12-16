@@ -9,18 +9,18 @@
 
 ```text
 <sid>/
-├── session.jsonl                  # Single writer; checksummed node batches and optional turn_files records
-├── name                           # Optional display name from -n, set at creation or renamed later
-├── meta.json                      # Atomic publication of head, branches, epoch, context_hash, intents, pending_bg & telemetry
-├── working/context.jsonl          # Closed projection; during execution points to epoch draft edit-<epoch>.jsonl
-├── working/context.jsonl.rejected # Most recently preserved rejected draft
-├── working/todo.md                # The model's plan ($HANU_TODO_FILE), read by the TUI only
-├── working/task-<epoch>-<call>-<nonce>/{state,staging}.json   # Ephemeral handoff, ignored on recovery
-├── handoff/<nonce>-t<turn>.{json,md}  # Host export per stopped turn
-├── handoff/<nonce>-note.md            # Optional model note per run
-├── agents/<parent_run>/<child_run>.json  # latest usage per worker process
+├── session.jsonl                  # 单一写入者；带校验和的节点批次和可选的 turn_files 记录
+├── name                           # 可选显示名，来自 -n，创建时设置或之后重命名
+├── meta.json                      # 原子发布 head、分支、epoch、context_hash、intents、pending_bg 与遥测
+├── working/context.jsonl          # 闭合投影；执行期间指向本代草稿 edit-<epoch>.jsonl
+├── working/context.jsonl.rejected # 最近一次保存的拒绝草稿
+├── working/todo.md                # 模型计划（$HANU_TODO_FILE），仅由 TUI 读取
+├── working/task-<epoch>-<call>-<nonce>/{state,staging}.json   # 临时交接，恢复时忽略
+├── handoff/<nonce>-t<turn>.{json,md}  # 每个停止轮次的宿主导出
+├── handoff/<nonce>-note.md            # 每次运行的可选模型说明
+├── agents/<parent_run>/<child_run>.json  # 每个 worker 进程的最新用量
 ├── artifacts/bg/<epoch>-<sha256(id)>.log
-├── blobs/<sha256>                 # Shared by edit baselines and private replay blobs
+├── blobs/<sha256>                 # 由编辑基线和私有重放 blob 共用
 └── artifacts/<epoch>-<sha256(call_id)>.log
 ```
 
@@ -53,7 +53,7 @@
 ### 恢复与后台登记
 
 - `meta.json` 记录 `status`、`turn_count`、`usage`（含 `cost_microusd`）、`context_edits` 和 `cwd`。`session_init` 保存初始模型名。恢复流程先校验日志、已发布边界和环境指纹，再截断半行，并为所选谱系重建投影和遥测。
-- 提交时检查新的私有 blob，全量重放时检查选中的 blob（[§2.2](2-model.md#private-replay-data)）。恢复流程跳过读取 blob，使用户能在 blob 损坏或缺失前回退。
+- 提交时检查新的私有 blob，全量重放时检查选中的 blob（[§2.2](2-model.md#private-replay-data)）。恢复时不读取 blob，因此即使 blob 损坏或缺失，也能回退到引用它之前。
 - `model_turn` 记录缺少 `model` 的日志无法通过校验和验证。出现 `RecordHashMismatch` 时，`--resume` 警告可能损坏或来自旧版 Hanu 日志，并建议新建会话。
 - 登记批次在启动前将 `pending_bg` 记录与 `head` 原子发布。每项记录槽位、ID、来源 epoch/head/branch、超时、`command_sha256` 和取消标记。单行预览留在内存中。普通提交从不清除后台任务。当 `head` 已闭合且没有活动 Guard 或前台 intent 时，按槽位顺序提交仅含后台结果的批次，并在同一次发布中清除对应条目。
 
@@ -99,12 +99,12 @@ Chat 接受 `prompt_tokens_details.cached_tokens`、根 `cached_tokens` 和 `pro
 <a id="replay-and-segment-boundaries"></a>
 ### 重放与分段边界
 
-只有 Responses 使用 `previous_response_id`、WS 分段时钟，以及作为 `prompt_cache_key` 的会话 ID。`segment.zig` 中的 `Link.roll` 和 `Budget.failed` 做纯决策。SSE 总是发送完整历史。分段上限不能保证套接字存活。
+只有 Responses 使用 `previous_response_id`、WS 分段时钟，以及作为 `prompt_cache_key` 的会话 ID。`segment.zig` 的 `Link.roll` 和 `Budget.failed` 只根据输入作出判断，不产生副作用。SSE 总是发送完整历史。分段上限不能保证套接字存活。
 
 发布后台结果会立即重置链路，且发生在通知观察者之前。Chat 在发送或消耗尝试次数之前，以 `BackgroundReplayUnsupported` 在本地拒绝任何选中的 `background_result`。Responses 在下一次请求时执行全量重放：
 
 - 通过谱系授权表解析引用。只将它们作为 `developer` 项发送，并附带固定警告和有界元数据（每项 `<= 1024 B`）。这些项绝不发送命令、原始分支名、cwd 或输出。实际用户消息跟在历史之后。
-- 自动唤醒只发送闭合历史、`messages=[]`，且 WS 不带 `previous_response_id`。SSE 语义相同。绝不伪造用户行或 note 行。若提供方拒绝 `developer`，报告明确错误并解除自动唤醒武装，不改用其他角色重试。
+- 自动唤醒只发送闭合历史、`messages=[]`，且 WS 不带 `previous_response_id`。SSE 语义相同。绝不伪造用户行或 note 行。若提供方拒绝 `developer` 项，明确报错并解除自动唤醒武装，不换角色重试。
 
 | 切段触发 | 条件 | 下一次请求 |
 |---|---|---|
@@ -120,7 +120,7 @@ Chat 接受 `prompt_tokens_details.cached_tokens`、根 `cached_tokens` 和 `pro
 - 对 HTTP POST，普通 `400` 和 `401/403/404/422` 立即失败，不回退。状态丢失仍是例外。绝不将无效响应头、TLS 初始化错误或证书失败当作瞬态断连重试。
 - 收到 SSE 成功响应头或发出 WS 请求后，若 `300 s` 内没有解码后的 API 进展，就按断连中止。只有这种进展会重置期限，SSE 注释、空行或 WS Ping/Pong 不算。取消立即生效。此超时独立于轮次时长和请求间的 `ws_idle_ttl_s`。
 - 重试首个内容之前的断连、超时、HTTP `408/429/500/502/503/504/529`、已知瞬态流错误（如 `server_error`）以及 WS 关闭码 `1001/1006/1011/1012/1013`。瞬态错误不能使未列出的 HTTP 状态（如 `402` 或 `409`）变得可重试。Chat 从不解释 WS 恢复码。
-- 文本、私有推理内容和工具数据都算内容。默认重试流中途断连和可重试的 WS 关闭，除非响应已有未结算的副作用。只丢弃部分响应。此前的调用和结果保持已提交。使用相同的 `retry.max_attempts` 和退避。若重试关闭、`retry.retry_on_midstream_drop` 为 `false`、尝试次数耗尽或关闭码不可重试，则提交 `model_turn(status = .incomplete)`。
+- 文本、私有推理内容和工具数据都算内容。默认重试流中途断连和可重试的 WS 关闭，除非响应已有未结算的副作用。只丢弃部分响应。此前的调用和结果保持已提交。使用相同的 `retry.max_attempts` 和退避。在部分丢弃时，若重试关闭、`retry.retry_on_midstream_drop` 为 `false`、尝试次数耗尽或关闭码不可重试，则提交 `model_turn(status = .incomplete)`。
 - `max_attempts` 包含首次尝试。计算 `ms = min(max_delay_ms, initial_delay_ms × backoff_factor^(attempt−1))`。启用抖动时，在 `[0, ms]` 内使用整数 Full Jitter。启用 `respect_retry_after` 时，将 `Retry-After` 作为下限，并以上限 `max_delay_ms` 封顶。保持 `.working`，在编辑器上方显示尝试次数、原因和倒计时。取消或 `/retry off` 立即结束等待。
 - 即使 Bash 正在运行，也有一个专用任务处理 WS 读写。每 `25 s` 发送 Ping，收到 Ping 时回复 Pong，并在报告断连前尝试刷新 Close 回复。
 
@@ -129,7 +129,7 @@ Chat 接受 `prompt_tokens_details.cached_tokens`、根 `cached_tokens` 和 `pro
 
 `(base_env, ShellSnapshot, CommandSpec) -> (ToolExecResult, ?NextShellSnapshot)`
 
-要求 `command` 为字符串。可选字段：正整数 `timeout_s`、字符串 `cwd` 和字符串 `description`（主动语态，5–10 words）。拒绝非字符串 description。绝不执行 description。[§6.1](6-invariants.md#61-resource-limits) 规定超时、快照和输出上限。
+要求 `command` 为字符串。可选字段为正整数 `timeout_s`、字符串 `cwd` 和字符串 `description`（主动语态，5–10 个词）。拒绝非字符串 description。绝不执行 description。[§6.1](6-invariants.md#61-resource-limits) 规定超时、快照和输出上限。
 
 <a id="shell-transaction"></a>
 ### Shell 事务
@@ -159,5 +159,5 @@ Chat 接受 `prompt_tokens_details.cached_tokens`、根 `cached_tokens` 和 `pro
 - 发送带 `2026-07-28` 元数据的 `server/discover`。收到非新版专用 RPC 错误时，向同一子进程发送一次 `initialize`。若 `3 s` 后仍在等待，先处理已缓冲的行，再发送 `initialize`，并保留发现请求。随时响应 `ping`。以先到的有效结果为准，即使发现结果迟到。新版错误 `-32020` 至 `-32022` 终止协商。
 - 要求服务声明工具能力。协商结果为 `2025-03-26`、`2025-06-18` 或 `2025-11-25` 时，先发送 `notifications/initialized` 再使用工具。
 - 跟随不透明游标（包括 `""`），直到字段缺失或为 null。跳过名称不符合 `[A-Za-z0-9_.-]{1,128}` 的工具。这些工具计入列表上限，但绝不调用。拒绝可调用工具重名和不完整列表。保留输入 schema。
-- 调用前校验参数是一个 JSON 对象。保留带类型的内容块，并区分 `isError` 与 RPC 失败。六月版和十一月版增加资源链接和结构化对象。新版结果要求 `resultType: complete`，并允许任意结构化 JSON 值。绝不获取引用地址，也不执行服务端指令。
+- 对调用，在启动前校验参数是一个 JSON 对象。保留带类型的内容块，并区分 `isError` 与 RPC 失败。六月版和十一月版增加资源链接和结构化对象。新版结果要求 `resultType: complete`，并允许任意结构化 JSON 值。绝不获取引用，也不执行服务端指令。
 - 超时或取消时，尝试为未完成请求发送 `notifications/cancelled`，但绝不针对 `initialize`。关闭 stdin 后等待最多 `250 ms` 使其退出。若仍在运行，向进程组发送 SIGTERM，再最多等待 `500 ms`。服务退出或宽限期结束时，立即向进程组发送 SIGKILL，再回收服务。这样可在进程组 ID 复用前终止剩余后代进程。

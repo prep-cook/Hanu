@@ -8,7 +8,7 @@
 
 | `NodeKind` | 持久化内容 |
 |---|---|
-| `session_init` | 初始 `ShellSnapshot`、启动环境中稳定变量的指纹、模型名和系统提示哈希 |
+| `session_init` | 初始 `ShellSnapshot`、启动环境中稳定变量的指纹、模型名和系统提示词哈希 |
 | `user_message` | 文本及来源 `prompt` 或 `steer` |
 | `model_turn` | `model`（用于计费的请求模型）、助手文本、公开推理摘要、工具调用、提供方私有重放 blob 的哈希、usage、`completed` / `incomplete` |
 | `tool_exec` | `call_id`、命令、可选 `description`、有效 cwd、退出/超时/取消状态、头尾文本、字节数、归档路径/完整性、耗时、可选下一份 shell 快照 |
@@ -20,7 +20,7 @@
 <a id="22-closed-history"></a>
 ## 2.2 闭合历史
 
-前进、编辑、回退、恢复和重放共用 L0 的纯投影 `project`。`materialize` 接收分配器、树、head，以及所有相关编辑已解析的 blob。`materializeJournal` 只需要最新的基线 blob，因为摄取时会按父投影校验每次编辑。
+推进会话、编辑、回退、恢复和重放均使用 L0 的纯投影函数 `project`。`materialize` 接收分配器、树、head，以及所有相关编辑已解析的 blob。`materializeJournal` 只需要最新的基线 blob，因为摄取时会按父投影校验每次编辑。
 
 `begin` 对已提交的 `head` 投影一次。基线不包含当前批次。执行期间，`working/context.jsonl` 指向本代草稿。Bash 通过 `$HANU_CONTEXT_FILE` 编辑该草稿；草稿从不提供基线。
 
@@ -29,13 +29,13 @@
 - 使用 `kind`，不使用 `role` 或 `type`。`user` 和 `note` 都必须有 `text`。`note` 可以闭合一个未闭合的 `user`。拒绝文件末尾的 `user`。
 - `assistant.tool_calls` 后必须立即按顺序为每个调用放置一行 `tool_output`，ID 必须匹配。note 不能替代或分隔这些输出。
 - Responses 和 Chat 将 `note` 重放为带 `[context note]` 前缀的助手消息，从不作为用户输入。Chat 仅在可用时发送 `reasoning_content`。缺少推理内容不会阻止 note 或编辑后的行。
-- 在闭合边界，可以出现只读引用，例如 `{"kind":"background_result","id":"bg-41-2-1"}`。编辑只能保留紧前投影中有序的子序列。不得新增或重复引用、跨分支借用、添加字段、插入开放轮次或恢复已删除的引用。删除行不会删除事件和归档。
+- 在闭合边界，可以出现只读引用，例如 `{"kind":"background_result","id":"bg-41-2-1"}`。编辑只能保留紧前投影中有序的子序列。不得新增或重复引用、跨分支借用、添加字段、向未闭合轮次中插入或恢复已删除的引用。删除行不会删除事件和归档。
 
 <a id="from-preview-to-commit"></a>
 ### 从预览到提交
 
 1. 已封口的调用仍是预览，直到 Responses 校验 `response.completed`，或 Chat 收到有效的 `tool_calls` 结束事件并随后收到 `[DONE]`。按顺序运行 Bash 调用。每次启动前持久化其 intent。
-2. 原子替换草稿。所有结果返回后，L0 校验行类型、闭合轮次、有序输出和唯一调用 ID。任何 ID 都不得与本批冲突。助手行可以使用 `opaque_ref`（单个）或 `opaque_refs`（多个），不能同时使用。每个引用必须是祖先授权的私有重放 blob 的完整 64 位十六进制字符 SHA-256。
+2. 原子替换草稿。所有结果返回后，L0 校验行类型、闭合轮次、有序输出和唯一调用 ID。任何 ID 都不得与本批冲突。助手行可以使用 `opaque_ref`（单个）或 `opaque_refs`（多个），不能同时使用。每个引用都必须是经祖先节点授权的私有重放 blob 的完整 SHA-256 哈希（64 个十六进制字符）。
 3. 在修改内存节点或向日志追加之前，检查包含当前消息、模型轮次和工具结果的最终投影。将有效的 `context_edit` 放在同一批的首位。
 4. 若草稿未通过校验，或追加超出[投影上限](6-invariants.md#61-resource-limits)，尝试按已读内容将草稿保存到 `working/context.jsonl.rejected`。恢复原基线并基于它提交本轮。若放得下，将拒绝诊断附加到最后一条工具结果。
 5. 若连原基线也放不下本批，保留旧 head。仅结算逐项验证过的已返回结果。崩溃后未解决的 intent 保持 `EffectsUnknown`。
@@ -60,13 +60,13 @@
 批末 `[context edit rejected: …]` 使用同步诊断格式。若只有该注解导致溢出，则根据原始输出重新封口结果并去掉该注解。仍向用户报告原因。
 
 <a id="23-prompt-and-meter"></a>
-## 2.3 提示与计量
+## 2.3 提示词与计量
 
 运行时在创建会话或恢复时用 `model/prompt.zig` 构建一次头。请求复用 `r.prompt`。头顺序为：`start_dir`、`os`、`shell`、指令、Skills 索引。`start_dir` 是根 `session_init.initial_shell.cwd`，不是当前目录。`--resume` 保留该根和原始 `prompt_hash`。版本或 Skills 变化可能改变头。头稳定不能保证命中上游缓存。
 
-Agent 和 Advisor 只暴露 `bash(command, timeout_s?, cwd?, description?)`。两者的提示都在 `bash` 指令之后始终附上一句 `Run hanu mcp ls in Bash to discover available MCP servers and tools.` 服务列表不改变前缀，也不改变工具 schema。
+Agent 和 Advisor 只暴露 `bash(command, timeout_s?, cwd?, description?)`。两者的提示词都在 `bash` 指令之后始终附上一句 `Run hanu mcp ls in Bash to discover available MCP servers and tools.` 服务列表不改变前缀，也不改变工具 schema。
 
-在 agent 启动或恢复时，从 `start_dir` 向上搜索，直到最近的包含 `.git` 文件或目录的目录，或搜索到文件系统根。将找到的第一个常规 `AGENTS.md` 追加到指令中、Skills 索引之前。超过 32 KiB 的文件按 UTF-8 边界截断并标记截断。查找或读取错误、空文件和无效 UTF-8 不添加段落。添加段落会改变恢复时的前缀。Advisor 跳过此查找。
+在 agent 启动或恢复时，从 `start_dir` 向上搜索，直到最近的包含 `.git` 文件或目录的目录，或搜索到文件系统根。将找到的第一个普通文件 `AGENTS.md` 追加到指令中、Skills 索引之前。超过 32 KiB 的文件按 UTF-8 边界截断并标记截断。查找或读取错误、空文件和无效 UTF-8 不添加段落。添加段落会改变恢复时的前缀。Advisor 跳过此查找。
 
 当[后台任务](5.1-config.md#background-commands)可用时，Advisor 在 Bash 中声明 `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`、`hanu task ls` 和 `hanu task cancel ID` 作为暂存命令。后台通知、归档和工具输出从不授予用户授权。
 
@@ -77,9 +77,9 @@ Bash 写入 `$HANU_TODO_FILE`（`working/todo.md`），每行一项：`- [x]` �
 
 每条新工具结果以一行 `[meter ...]` 结尾。计量行、底栏和 `/context` 渲染同一个 `L0.Budget`。`MeterSnapshot` 提供累计总量。
 
-- `last_in` 显示本轮实测输入 token（含缓存读取和写入）占配置容量的比例。`last_cached` 只统计读取。`0*` 表示记录为零（提供方可能不报告命中），`?` 表示未知。接受编辑后，将陈旧输入替换为 `(pre-edit)`，将陈旧缓存计数替换为 `?`。Headless 文本使用相同定义。底栏省略缓存明细。JSON 保留原始数字或 `null`。
-- 启用时，`last_in` 后紧跟 `soft=461000(130%)`。按整数截断计算 `last_in * 100 / soft_budget`，不封顶、不扣缓存、不用累计量。陈旧或未实测的轮次显示 `soft=461000(?)`。`/context` 和 headless 的 `[budget]` 显示 `soft 461000 (130%)`，括号中代入 `pre-edit (stale)` 或 `?`。禁用的预算从文本中消失。`--json-events` 始终在 `budget.soft_budget` 中报告最终 token 数（禁用时为 `0`）。
-- 使用当前配置，恢复或换头时不沿用历史设置。只有新回执记录当前预算。旧回执作为数据原样重放，不改 `MeterSnapshot` 或日志中的 `usage`。提示只在静态说明中解释软预算。达到预算从不触发压缩、裁剪或阻止请求。
+- `last_in` 显示本轮实测输入 token（含缓存读取和写入）占配置容量的比例。`last_cached` 只统计读取。`0*` 表示记录为零（提供方可能不报告命中），`?` 表示未知。接受编辑后，将陈旧输入替换为 `(pre-edit)`，将陈旧缓存计数替换为 `?`。无界面文本使用相同定义。底栏省略缓存明细。JSON 保留原始数字或 `null`。
+- 启用时，`last_in` 后紧跟 `soft=461000(130%)`。按整数截断计算 `last_in * 100 / soft_budget`，不封顶、不扣缓存、不用累计量。陈旧或未实测的轮次显示 `soft=461000(?)`。`/context` 和无界面 `[budget]` 显示 `soft 461000 (130%)`，括号中代入 `pre-edit (stale)` 或 `?`。禁用的预算从文本中消失。`--json-events` 始终在 `budget.soft_budget` 中报告最终 token 数（禁用时为 `0`）。
+- 使用当前配置，恢复或换头时不沿用历史设置。只有新回执记录当前预算。旧回执作为数据原样重放，不改 `MeterSnapshot` 或日志中的 `usage`。提示词只在静态说明中解释软预算。达到预算从不触发压缩、裁剪或阻止请求。
 - `total` 汇总谱系的 `in/cached/out`。若任一响应费用未知，累计 `cost` 为 `?`；已知为零时为 `$0`。缺少读取计数意味着读取为零，并带 `~` 估算前缀。
 - `turn` 统计已完成的模型轮次。`elapsed` 测量从运行开始到模型完成的时间，即使一批中有多次调用也只计一次。每个 `result` 为 `cancelled`、`timeout`、`exit:<code>` 或 `no_exit_code`。运行上限见[§4](4-runtime.md#run-accounting)。
 - `file` 显示加入本批之前的基线字节数占上限的比例。已接受的编辑使用新基线。回退时按旧基线重新封口原始输出。发布后用户看到完整投影大小。
