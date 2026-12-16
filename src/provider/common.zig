@@ -28,6 +28,7 @@ pub const Usage = struct {
 };
 
 pub const Input = struct {
+    probe: bool = false,
     producer: ?Producer = null,
     background: []const m.BackgroundResult = &.{},
     history: []const m.context.Row = &.{},
@@ -51,7 +52,7 @@ pub const FailureCode = enum {
     previous_response_not_found,
 };
 
-/// Own the escaped bytes: neither the HTTP arena nor the Chat scratch buffer survives a failure.
+/// Own the escaped bytes: neither the HTTP arena nor the stream scratch buffer survives a failure.
 pub const Excerpt = struct {
     pub const limit = 200;
     bytes: [limit]u8 = @splat(0),

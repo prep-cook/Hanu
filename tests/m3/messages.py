@@ -1,0 +1,316 @@
+"""Messages through the production CLI, SSE transport, journal and Bash."""
+import hashlib, json, os, pathlib, subprocess, sys, threading
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from apis import ARGS, GLM, PRIVATE, events, final, run
+from fixture import Lab, Reject, answer, complete, exe, locate, project, setup
+
+
+FX = pathlib.Path(__file__).with_name('messages')
+OPUS, SONNET = 'claude-opus-5-5', 'claude-sonnet-5-5'
+PRICE = dict(input=4, cached_input=1, cache_write=5, output=8)
+
+
+def stream(name):
+    return [json.loads(line[6:]) for line in (FX / (name + '.sse')).read_text().splitlines()
+            if line.startswith('data: ')]
+
+
+def blocks(name):
+    # Compare wire and blob with the recorded fields, including split signatures.
+    result = []
+    for e in stream(name):
+        if 'content_block' in e:
+            block = e['content_block']
+            result.append(block)
+            args = ''
+        if e['type'] == 'content_block_delta':
+            for key, part in e['delta'].items():
+                if key == 'partial_json':
+                    args += part
+                elif key != 'type':
+                    block[key] += part
+        if e['type'] == 'content_block_stop' and args:
+            block['input'] = json.loads(args)
+    return result
+
+
+def catalog():
+    with Lab('catalog', None, mode='auto') as lab:
+        lab.catalog = json.loads((FX / 'models.json').read_text())
+        shown = run('config', 'show')
+        assert 'fixture-only' not in shown and 'fixture-extra' not in shown
+        rows = lab.cli('model', 'list', '-f', 'json', '--base-url', lab.base_url[:-3])[0]['models']
+        models = {m['id']: m for m in rows}
+        for record in lab.catalog['data']:
+            got = models[record['id']]
+            assert got['availability'] == 'listed'
+            assert (got['max_input_tokens'], got['max_tokens']) == (record['max_input_tokens'], record['max_tokens'])
+        assert models[OPUS]['api'] == 'messages' and models[OPUS]['profile'] is None
+        assert models['claude-opus-5']['api'] is None
+        row, = lab.cli('model', 'show', OPUS, '--offline', '-f', 'json')[0]['models']
+        assert row['max_tokens'] == 128000 and lab.gets == 1 and not lab.posts
+        os.environ['HANU_MODEL'] = GLM
+        try:
+            row, = lab.cli('model', 'show', SONNET, '--refresh', '-f', 'json', '-c', 'max_input_tokens', '-c', 'max_tokens')[0]['models']
+            assert row == dict(max_input_tokens=1000000, max_tokens=128000) and lab.gets == 2
+        finally:
+            os.environ['HANU_MODEL'] = OPUS
+
+
+def probe():
+    def reply(body, i, conn):
+        assert body['max_tokens'] == 1 and body['output_config'] == {'effort': 'low'}
+        assert 'tools' not in body and 'system' not in body and 'tool_choice' not in body
+        if i == 2:
+            return Reject(529, stream('overload')[0])
+        data = stream('answer')
+        data[-2]['delta']['stop_reason'] = 'max_tokens'
+        data[-2]['usage']['output_tokens'] = 1
+        return data, False
+
+    with Lab('probe', reply, mode='auto') as lab:
+        out = run('probe', '--base-url', lab.base_url[:-3])
+        assert 'sse PASS: api=messages' in out and 'input=10 cached=3 output=1 writes=2' in out
+        assert 'max_tokens=1' in out and 'effort=low' in out and OPUS in out
+        assert 'HTTP 529' in run('probe', code=1)
+        assert 'InvalidConfig' in run('probe', '--transport', 'ws', code=1)
+        assert 'SKIP' in run('probe', '--api-key-env', 'MISSING_KEY', code=77)
+        assert lab.posts == 2 and lab.gets == 0
+
+
+def check(body, model=OPUS, effort='medium'):
+    assert set(body) == {'model', 'stream', 'max_tokens', 'thinking', 'output_config', 'tool_choice', 'tools',
+                         'system', 'messages', 'cache_control'}
+    assert body['model'] == model and body['max_tokens'] == 16384 and body['stream'] is True
+    assert body['thinking'] == dict(type='adaptive') and body['output_config'] == dict(effort=effort)
+    assert body['cache_control'] == body['system'][-1]['cache_control'] == dict(type='ephemeral')
+    assert 'hanu task watch' not in str(body['system'])
+    assert body['tool_choice'] == dict(type='auto') and 'input_schema' in body['tools'][0]
+    return body['messages']
+
+
+def recorded():
+    # Each tuple is fresh, reads, writes, output. No separate write count in the journal.
+    sequence = [('parallel', (125, 0, 13124, 98)), ('cached', (2, 13124, 282, 44)),
+                ('growth', (4, 13406, 61, 51)), ('text', (88, 0, 13109, 10)),
+                ('tool', (106, 0, 13109, 54)), ('replay', (173, 13109, 0, 15))]
+
+    def reply(body, i, conn):
+        messages = check(body, effort='xhigh')
+        if i in (2, 4, 6):
+            prefix = blocks(sequence[i-2][0])
+            assert messages[-2] == dict(role='assistant', content=prefix)
+            assert [r['tool_use_id'] for r in messages[-1]['content']] == [b['id'] for b in prefix]
+        return stream(sequence[i-1][0]), False
+
+    with Lab('cache', reply, mode='auto') as lab:
+        for n in range(3):
+            rows = lab.cli(*(['-c'] if n else []), '--effort', 'xhigh', *ARGS)
+        sd = locate(rows[0]['start']['session_id'])
+        meta, ctx, hist = lab.snapshot(sd, 'cache')
+        turns = events(hist, 'model_turn')
+        assert lab.posts == len(turns) == 6 and not lab.gets and len(events(hist, 'tool_exec')) == 4
+        total = 0
+        for turn, (_, (fresh, reads, writes, output)) in zip(turns, sequence):
+            usage = turn['usage']
+            cost = fresh * 4 + reads + writes * 5 + output * 8
+            total += cost
+            assert [usage[k] for k in ('input', 'cached', 'output', 'cost_microusd')] == [fresh+reads+writes, reads, output, cost]
+            assert 'writes' not in usage and 'cache_write' not in usage
+        assert meta['usage']['cost_microusd'] == total
+
+
+def interactive(lab, cancel):
+    # The server pauses after a sealed call. Send steering or cancel only once
+    # the client has decoded that preview (and therefore message_start usage).
+    with subprocess.Popen([exe, '--json-events'], cwd=project, text=True, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        child.stdin.write('{"user":"go"}\n')
+        child.stdin.flush()
+        rows = []
+        for line in child.stdout:
+            row = json.loads(line)
+            rows.append(row)
+            if 'tool_ready' in row:
+                child.stdin.write('{"cancel":true}\n' if cancel else '{"user":"steering"}\n')
+                child.stdin.close()
+                if not cancel:
+                    lab.release.set()
+                break
+        try:
+            assert child.wait(timeout=10) == (130 if cancel else 0), child.stderr.read()
+        finally:
+            lab.release.set()
+        rows.extend(json.loads(line) for line in child.stdout)
+        lab.record(dict(argv=[], stdout=str(rows), stderr=child.stderr.read()))
+        return rows
+
+
+def paused(lab):
+    data = stream('calls')
+    yield from data[:-2]
+    assert lab.release.wait(12)
+    yield from data[-2:]
+
+
+def resume():
+    calls, signed = blocks('calls'), blocks('signed')
+    secrets = [calls[1]['signature'], calls[2]['data'], signed[0]['signature'], signed[0]['thinking'][:35]]
+    assert calls[1]['thinking'] == '' and all(secrets)
+
+    def reply(body, i, conn):
+        if body['model'] in (GLM, 'fixture', SONNET):
+            assert all(secret not in str(body) for secret in secrets)
+            assert calls[0]['id'] in str(body)
+            if body['model'] == GLM:
+                return final('glm')
+            if body['model'] == 'fixture':
+                private = dict(type='reasoning', id='r', summary=[], encrypted_content='responses-secret')
+                return [complete('response', private, answer('public'))], False
+            return stream('text'), False
+        messages = check(body)
+        assert PRIVATE not in str(body) and 'responses-secret' not in str(body)
+        if i == 1:
+            return paused(lab), False
+        assert messages[1] == dict(role='assistant', content=calls)
+        results = messages[2]['content']
+        assert [r['tool_use_id'] for r in results[:2]] == [calls[0]['id'], calls[3]['id']]
+        assert results[0]['content'].startswith('/tmp/project\n')
+        assert results[2:] == [dict(type='text', text='steering')]
+        if i == 3:
+            return stream('signed'), False
+        if i >= 4:
+            assert messages[5] == dict(role='assistant', content=signed)
+        return stream('answer'), False
+
+    with Lab('resume', reply, mode='sse') as lab:
+        lab.release = threading.Event()
+        rows = interactive(lab, False)
+        sd = locate(rows[0]['start']['session_id'])
+        meta, ctx, hist = lab.snapshot(sd, 'calls')
+        assert len(events(hist, 'tool_exec')) == 2 and meta['usage']['cost_microusd'] == 178
+        assert rows[-1]['result']['cost_microusd'] == 178
+        lab.cli('-c', *ARGS)
+        for target in (GLM, OPUS, 'fixture', OPUS, SONNET, OPUS):
+            lab.cli('--resume', sd.name, '--model', target, *ARGS)
+        assert lab.posts == 10 and not lab.gets
+        meta, ctx, hist = lab.snapshot(sd, 'resume')
+        contents = []
+        for blob in (sd / 'blobs').iterdir():
+            assert hashlib.sha256(blob.read_bytes()).hexdigest() == blob.name and blob.name in ctx
+            contents.append(json.loads(blob.read_bytes())['item'].get('content'))
+        assert signed in contents and calls in contents
+        for report in [ctx, (sd/'session.jsonl').read_text(), run('session', 'show', sd.name),
+                       run('session', 'export', sd.name, '-f', 'json'), run('session', 'export', sd.name, '-f', 'md'),
+                       *(p.read_text() for p in (sd/'handoff').glob('*')),
+                       *(line for line in pathlib.Path(lab.log.name).read_text().splitlines() if 'argv' in json.loads(line))]:
+            assert all(secret not in report for secret in secrets)
+    with Lab('endpoint', lambda *_: (stream('answer'), False), mode='auto') as lab:
+        lab.cli('--resume', sd.name, *ARGS)
+        assert all(secret not in str(lab.wires) for secret in secrets)
+
+
+def errors():
+    for name in ('budget', 'temperature', 'effort', 'choice', 'unknown', 'auth', 'denied', 'limit', 'server', 'busy', 'early', 'late'):
+        status = dict(unknown=404, auth=401, denied=403, limit=429, server=500, busy=529, early=529, late=529).get(name, 400)
+        fault = json.loads((FX / (name+'.json')).read_text()) if status in (400, 404) else stream('overload')[0]
+        message = fault['error']['message']
+        if status not in (400, 404):
+            fault['error']['message'] += ' x-api-key: fixture-only'
+            message += ' x-api-key: [redacted]'
+        def reply(body, i, conn):
+            if i > 1:
+                return stream('answer'), False
+            if name in ('early', 'late'):
+                return (stream('answer')[:3] if name == 'late' else []) + [fault], False
+            return Reject(status, fault)
+
+        retry = status in (429, 500, 529) and name != 'late'
+        with Lab('error-' + name, reply, mode='auto') as lab:
+            rows = lab.cli(*ARGS, code=int(not retry))
+            sd = locate(rows[0]['start']['session_id'])
+            meta, ctx, hist = lab.snapshot(sd, name)
+            retries = [row['retrying'] for row in rows if 'retrying' in row]
+            detail = retries[0]['reason'] if retry else rows[-1]['result']['error_detail']
+            assert detail == f'http {status}: {message}', detail
+            assert 'fixture-only' not in str(rows) and lab.posts == 1 + retry and len(retries) == int(retry)
+            assert not events(hist, 'tool_exec') and not lab.gets
+            turns = events(hist, 'model_turn')
+            if retry:
+                assert len(turns) == 1 and turns[0]['status'] == 'completed'
+            else:
+                assert not ctx and not list((sd/'blobs').iterdir())
+                assert (len(turns) == 1 and turns[0]['status'] == 'incomplete') if name == 'late' else not turns
+
+
+def drops():
+    for name in ('early', 'late', 'retry', 'truncated', 'cancel'):
+        marker = project / name
+        def reply(body, i, conn):
+            if name == 'truncated':
+                return stream('truncated'), False
+            if name == 'cancel':
+                return paused(lab), False
+            if name == 'early':
+                return (stream('answer')[:1], True) if i == 1 else (stream('answer'), False)
+            if i == 3:
+                return stream('answer'), False
+            assert not marker.exists()
+            data = stream('tool')
+            # Replace only the command, so a premature or duplicate spawn leaves evidence.
+            parts = [e['delta'] for e in data if 'partial_json' in e.get('delta', {})]
+            for part in parts:
+                part['partial_json'] = ''
+            parts[-1]['partial_json'] = json.dumps(dict(command=f'echo x >> {name}'))
+            return (data[:-2], True) if i == 1 else (data, False)
+
+        with Lab('drop-' + name, reply, mode='auto', retry={'retry_on_midstream_drop': name == 'retry'}) as lab:
+            lab.release = threading.Event()
+            rows = interactive(lab, True) if name == 'cancel' else lab.cli(*ARGS, code=int(name in ('late', 'truncated')))
+            sd = locate(rows[0]['start']['session_id'])
+            meta, ctx, hist = lab.snapshot(sd, name)
+            turns = events(hist, 'model_turn')
+            result, = [row['result'] for row in rows if 'result' in row]
+            cost = result['cost_microusd']
+            assert len(events(hist, 'tool_exec')) == int(name == 'retry')
+            if name == 'early':
+                assert lab.posts == 2 and len(turns) == 1 and cost == 41 + 89 and meta['usage']['cost_microusd'] == 89
+            elif name == 'retry':
+                assert marker.read_text() == 'x\n'
+                assert lab.posts == 3 and len(turns) == 2
+                assert cost == 106*4 + 13109*5 + 16*8 + meta['usage']['cost_microusd']
+            else:
+                assert not marker.exists() and lab.posts == 1 and not ctx and not list((sd/'blobs').iterdir())
+                if name == 'cancel':
+                    assert not turns and cost == 41
+                else:
+                    assert len(turns) == 1 and turns[0]['status'] == 'incomplete'
+                    assert cost == (106*4 + 13124 + 400*8 if name == 'truncated' else 106*4 + 13109*5 + 16*8)
+
+
+def limits():
+    with Lab('limits', lambda *_: (stream('answer'), False), mode='auto') as lab:
+        args = ['--model', 'unpriced', *ARGS, '--max-cost', '1']
+        err, = lab.cli(*args, '--hard-limits', code=2)
+        assert err['start_error']['code'] == 'CostUnenforceable' and 'price.cache_write' in err['start_error']['message']
+        rows = lab.cli(*args)
+        assert not rows[0]['start']['limits']['cost_enforced'] and rows[-1]['result']['cost_microusd'] is None
+        assert lab.posts == 1 and not lab.gets
+    with Lab('cap', lambda *_: (stream('calls'), False), mode='auto') as lab:
+        rows = lab.cli(*ARGS, '--max-cost', '0.000088', '--hard-limits', code=3)
+        result = rows[-1]['result']
+        assert result['stop_reason'] == 'cost_limit' and result['cost_microusd'] == 89 and lab.posts == 1
+
+
+if __name__ == '__main__':
+    setup()
+    os.environ.update(HANU_MODEL=OPUS, HANU_EXTRA_HEADERS='{"X-Test":"fixture-extra"}',
+                      HANU_API_KEY_ENV='TEST_KEY', TEST_KEY=os.environ.pop('HANU_API_KEY'))
+    models = {model: dict(api='messages', price=PRICE) for model in (OPUS, SONNET)}
+    models['unpriced'] = dict(api='messages', price=dict(input=4, output=8))
+    models[GLM] = dict(api='chat_completions', profile='glm')
+    (project/'.hanu/models.json').write_text(json.dumps(dict(version=1, models=models)))
+    for case in (catalog, probe, recorded, resume, errors, drops, limits):
+        if len(sys.argv) == 1 or case.__name__ in sys.argv[1:]:
+            case()
+            print('PASS Messages', case.__name__, flush=True)

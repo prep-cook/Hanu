@@ -48,7 +48,11 @@ pub const Entry = struct {
     field_sources: Sources = .{},
 
     fn validEffort(e: Entry, level: Effort) bool {
-        return e.api != .chat_completions or level == .low or level == .high or level == .max;
+        return switch (e.api orelse .unknown) {
+            .messages => level != .none and level != .minimal,
+            .chat_completions => level == .low or level == .high or level == .max,
+            else => true,
+        };
     }
 
     fn supports(e: Entry, level: Effort) ?bool {
@@ -56,12 +60,16 @@ pub const Entry = struct {
         return std.mem.findScalar(Effort, e.efforts orelse return null, level) != null;
     }
 
-    pub fn select(e: Entry, level: ?Text) !struct { api: transport.Api, effort: Text } {
-        const api: transport.Api = switch (e.api orelse .unknown) {
+    pub fn transportApi(e: Entry) transport.Api {
+        return switch (e.api orelse .unknown) {
             .unknown, .responses => .responses,
             .chat_completions => .{ .chat_completions = e.profile.? },
-            .messages => return error.UnsupportedApi,
+            .messages => .messages,
         };
+    }
+
+    pub fn selectEffort(e: Entry, level: ?Text, probe: bool) !Text {
+        if (probe and e.api == .messages and level == null and (e.supports(.low) orelse true)) return "low";
         const fallback: Effort = if (e.api == .chat_completions) .high else .medium;
         const selected = if (level) |v| std.meta.stringToEnum(Effort, v) orelse return error.InvalidConfig else e.default_effort orelse fallback;
         if (!(e.supports(selected) orelse true)) {
@@ -69,7 +77,7 @@ pub const Entry = struct {
             std.log.warn("EffortRequired: choose --effort from {f}", .{std.json.fmt(e.efforts.?, .{})});
             return error.EffortRequired;
         }
-        return .{ .api = api, .effort = @tagName(selected) };
+        return @tagName(selected);
     }
 };
 
@@ -373,11 +381,11 @@ pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Tex
             return d.conflict(src.profile.?, src.api, "profile requires api chat_completions", .{});
         for (e.efforts orelse &.{}) |level| {
             if (!e.validEffort(level))
-                return d.conflict(src.efforts.?, src.api, "effort \"{t}\" is not valid for api chat_completions", .{level});
+                return d.conflict(src.efforts.?, src.api, "effort \"{t}\" is not valid for api {t}", .{ level, e.api.? });
         }
         if (e.default_effort) |level| {
             if (!e.validEffort(level))
-                return d.conflict(src.default_effort.?, src.api, "default_effort \"{t}\" is not valid for api chat_completions", .{level});
+                return d.conflict(src.default_effort.?, src.api, "default_effort \"{t}\" is not valid for api {t}", .{ level, e.api.? });
             if (!(e.supports(level) orelse true))
                 return d.conflict(src.default_effort.?, src.efforts, "default_effort \"{t}\" is not in its efforts", .{level});
         }
@@ -487,6 +495,8 @@ pub const Row = struct {
     availability: enum { listed, detail, stale, configured_only, not_listed },
     owned_by: ?Text,
     created: ?u64,
+    max_input_tokens: ?u64,
+    max_tokens: ?u64,
     api: ?Api,
     profile: ?transport.Profile,
     context_window: ?u64,
@@ -538,6 +548,8 @@ fn listRows(a: A, dir: Directory, res: Result) ![]const Row {
             .availability = if (observed.row == null) (if (cache.fresh(now, res.gateway.listTime(), cache.gateway_ttl)) .not_listed else .configured_only) else if (!cache.fresh(now, observed.at, cache.gateway_ttl)) .stale else if (observed.detail) .detail else .listed,
             .owned_by = if (observed.row) |r| r.owned_by else null,
             .created = if (observed.row) |r| r.created else null,
+            .max_input_tokens = if (observed.row) |r| r.max_input_tokens else null,
+            .max_tokens = if (observed.row) |r| r.max_tokens else null,
             .api = e.api,
             .profile = e.profile,
             .context_window = e.context_window,
@@ -590,6 +602,7 @@ pub const Input = struct {
     headers: []const std.http.Header,
     user_agent: Text,
     aa_url: Text = catalog.aa_url,
+    api: transport.Api = .responses,
     gateway_key: Text,
     aa_key: Text,
     query: Query,
@@ -686,7 +699,7 @@ pub fn collect(a: A, io: Io, in: Input) !Result {
     var gr = gateway.reason();
     if (gateway == .get) {
         var failure: catalog.Failure = .{};
-        if (catalog.gateway(a, io, in.base, q.id, in.gateway_key, in.headers, in.user_agent, &failure)) |rows| {
+        if (catalog.gateway(a, io, in.base, q.id, .{ .api = in.api, .key = in.gateway_key, .headers = in.headers }, in.user_agent, &failure)) |rows| {
             const at = seconds(io);
             if (q.id != null) try g.upsert(a, rows[0], at) else g = .{ .base_key = key, .list = .{ .fetched_at = at, .rows = rows } };
             g.reason = null;
@@ -773,6 +786,7 @@ pub fn report(a: A, io: Io, cfg: config.Config, env: *const std.process.Environ.
     const res = try collect(a, io, .{
         .path = cfg.cache_dir,
         .base = cfg.urls.base,
+        .api = cfg.api,
         .headers = cfg.settings.extra_headers,
         .user_agent = user_agent,
         .gateway_key = if (q.offline) "" else env.get(cfg.settings.api_key_env) orelse "",

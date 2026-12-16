@@ -28,7 +28,7 @@ export PATH="$PWD/zig-out/bin:$PATH"
 hanu                                    # 以默认 agent 角色启动 TUI，也可传一个首题参数
 hanu advisor                            # 以 Advisor 角色启动 TUI（读取 ~/.config/hanu/advisor.md，仅 Responses 支持后台任务）
 hanu -p '说明这个项目如何运行测试'         # 最终回答写入 stdout，诊断写入 stderr
-hanu probe                              # Responses 默认探测 WS 和 SSE，Chat 仅探测 SSE
+hanu probe                              # Responses 默认探测 WS 和 SSE，Chat 和 Messages 仅探测 SSE
 hanu model list --refresh               # 查询并缓存网关模型列表与本地能力元数据
 hanu skill list                         # 列出本地 Skills，无需模型调用
 hanu mcp ls                             # 列出已配置服务当前提供的工具
@@ -83,7 +83,7 @@ TUI 中 `/resume` 按最近活动列出本目录的会话，每个会话两行�
 
 使用 `-p` 或 `--json-events` 时，可设置进程级上限，例如 `--max-turns 10 --max-cost 0.50 --timeout 30m`。轮数只计已完成的模型响应，失败请求报告的用量也计费，耗时包含空闲时间。默认在下一批工具回执中提醒模型，由模型决定是否继续；加上 `--hard-limits` 后，达到轮数或费用上限会阻止下一次请求（退出码 `3`），超时则取消（退出码 `124`）。已发出的请求仍可能超支，严格限额请在网关设置预算。`stop_reason` 取值为 `done`、`cancelled`、`error`、`stream_dropped_after_tool`、`turn_limit`、`cost_limit` 或 `timeout`。上限原因也可能表示模型收到软限制提醒后完成了本轮。
 
-设置 `--max-cost` 时，请在模型目录中配置 `price.input` 和 `price.output`。Kimi 还需要 `price.cache_write`。缺少必需的单价时，软限制会发出警告，费用显示为未知；加上 `--hard-limits` 后，Hanu 会在发送请求前报 `CostUnenforceable` 并退出（退出码 `2`）。运行中费用变为未知时，硬限制会阻止下一次请求或重试。
+设置 `--max-cost` 时，请在模型目录中配置 `price.input` 和 `price.output`。Kimi 和 Messages 还需要 `price.cache_write`。缺少必需的单价时，软限制会发出警告，费用显示为未知；加上 `--hard-limits` 后，Hanu 会在发送请求前报 `CostUnenforceable` 并退出（退出码 `2`）。运行中费用变为未知时，硬限制会阻止下一次请求或重试。
 
 流式响应中途断连时，Hanu 默认重试，不会重复执行此前的工具调用。将 `retry.retry_on_midstream_drop` 设为 `false` 可关闭中途断连重试。如果本轮此前已执行过工具，后续响应因中途断连最终未能完成，`result` 和交接记录中的 `stop_reason` 均为 `stream_dropped_after_tool`。
 
@@ -150,7 +150,33 @@ hanu probe --model kimi-k3 --base-url https://api.moonshot.ai/v1 --api-key-env M
 
 **Chat 的推理文本以明文保存在会话的 `blobs/` 目录中。** 切换 API、端点或模型时，Hanu 会略去其他来源的私有推理。笔记和编辑过的行即使没有推理文本也能重放。Chat 不支持 Advisor 后台任务，`/bg` 返回 `TaskUnavailable`。所选历史中若有后台结果，请使用 Responses 恢复会话，或回退到这些结果之前。
 
-**目前还不能选择 Anthropic Messages。** [编解码器测试](tests/m3/messages/README.md)覆盖带签名的历史重放和缓存写入计费。编解码器将返回的思考文本以明文保存在私有重放 blob 中。
+### 通过 Anthropic Messages 使用 Claude
+
+在**用户配置** `config.json` 中指定端点和存放密钥的环境变量：
+
+```json
+{
+  "base_url": "https://api.anthropic.com",
+  "api_key_env": "ANTHROPIC_API_KEY",
+  "model": "claude-sonnet-5-5"
+}
+```
+
+在同目录的 `models.json` 中选择 `messages`，省略 `profile`：
+
+```json
+{
+  "version": 1,
+  "models": {
+    "claude-sonnet-5-5": {"api": "messages"},
+    "claude-opus-5-5": {"api": "messages"}
+  }
+}
+```
+
+在 shell 中导出 `ANTHROPIC_API_KEY`，然后在项目目录执行 `hanu probe`。探测成功时，输出包含 `sse PASS: api=messages` 和各项用量，包括缓存写入量。执行 `hanu -p '请执行 pwd 并报告当前目录。'`，再用 `hanu -c -p '刚才在哪个目录？'` 恢复会话。
+
+Messages 仅支持 SSE（`auto` 或 `sse`），要求 `store:false`。模型采用自适应思考，用 `--effort low|medium|high|xhigh|max` 指定推理强度，默认为 `medium`。**Hanu 将思考文本以明文保存在会话的 `blobs/` 目录中。** 恢复会话时，只有 API、端点和模型都与原来相同，Hanu 才会原样重放带签名的思考块。
 
 ### 价格和用量
 

@@ -325,13 +325,21 @@ fn modelCells(a: A, row: config.models.Row) ![]const Cell {
         .{ .int = row.variants.len },
         .{ .flag = row.conflict },
         .{ .flag = row.ambiguous },
+        if (row.max_input_tokens) |v| .{ .int = v } else .none,
+        if (row.max_tokens) |v| .{ .int = v } else .none,
         text(row.notes),
     });
 }
 
+const show_key_width = blk: {
+    var n: usize = 0;
+    for (cli.model_columns) |name| n = @max(n, name.len);
+    break :blk n + 2;
+};
+
 fn model(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     const a = cx.arena;
-    const cfg = try config.resolve(a, cx.io, .cwd(), cx.env, args.flags, .{ .purpose = .models, .diagnostic = cx.config_diagnostic });
+    const cfg = try config.resolve(a, cx.io, .cwd(), cx.env, args.flags, .{ .purpose = .models, .catalog_id = args.query.id, .diagnostic = cx.config_diagnostic });
     const r = try config.models.report(a, cx.io, cfg, cx.env, args.query, cli.user_agent);
     const json = (args.format orelse .table) == .json;
     if (json and args.columns.len == 0) {
@@ -348,7 +356,8 @@ fn model(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     try r.writeSources(cx.err);
     if (c == .model_list or rows.len != 0) try emit(cx, args, c, rows);
     if (c == .model_show and args.columns.len == 0) for (r.rows) |row| {
-        try cx.out.print("sources       {f}\n", .{std.json.fmt(row.field_sources, .{ .emit_null_optional_fields = false })});
+        // Line up with the key column `emit` pads to the longest column name.
+        try cx.out.print("{s:<" ++ std.fmt.comptimePrint("{d}", .{show_key_width}) ++ "}{f}\n", .{ "sources", std.json.fmt(row.field_sources, .{ .emit_null_optional_fields = false }) });
         try config.models.writeBenchmarks(cx.out, row);
     };
     if (r.problem) |p| try cx.err.print("error: {s}\n", .{p});

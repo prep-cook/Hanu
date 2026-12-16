@@ -668,3 +668,21 @@ test "Messages reject overflow in a cache breakdown without a total" {
     try t.expectError(error.InvalidUsage, feed(&s, stop));
     try t.expectEqual(2, (try s.latest_usage).?.writes.?);
 }
+
+test "Messages probe accepts a validated one-token stop, not other incomplete replies" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]Text{ "max_tokens", "end_turn", "refusal", "pause_turn", "model_context_window_exceeded" }, 0..) |reason, i| {
+        var req = try msg.encode(a, endpoint, .{ .model = model, .effort = "low", .probe = true, .messages = &.{"Reply OK."} });
+        const root = try json(a, req.body);
+        try t.expectEqual(1, root.get("max_tokens").?.integer);
+        try t.expect(!root.contains("tools") and !root.contains("tool_choice"));
+        _ = try feed(&req.stream, start);
+        const result = try finish(&req.stream, reason);
+        if (i < 2) {
+            try t.expectEqual(1, result.completed.usage.?.output_tokens);
+            try t.expectEqual(0, result.completed.blobs.len);
+        } else try t.expect(result.failed.incomplete);
+    }
+}

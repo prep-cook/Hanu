@@ -504,6 +504,7 @@ fn probe(init: std.process.Init, flags: []const []const u8, out: *std.Io.Writer,
             .completed => |u| {
                 try out.print("{t} PASS: api={s}; input={d} cached={?d} output={d}", .{ wire, @tagName(cfg.api), u.input_tokens, u.reads, u.output_tokens });
                 if (cfg.api.billsWrites()) try out.print(" writes={?d}", .{u.writes});
+                if (cfg.api == .messages) try out.print(" model={s} max_tokens=1 effort={s}", .{ cfg.settings.model, cfg.settings.reasoning_effort });
                 try out.writeByte('\n');
             },
         }

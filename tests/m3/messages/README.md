@@ -24,3 +24,18 @@ Sources: [Pydantic AI recordings at 23514ad](https://github.com/pydantic/pydanti
 and the test model, and adjust counts. The `calls.sse` signature is split across two
 frames. Its bytes and the redacted data are unchanged. These are offline
 replay tests, not signatures for the assembled prompt.
+
+## CLI and fake server
+
+`messages.py` serves `calls.sse`, `answer.sse` and `overload.sse` through the CLI transport.
+The following captures use `anthropic-version: 2023-06-01`. They omit request
+and message IDs, retain tool IDs and preserve the recorded signature bytes.
+
+- `text.sse`, `tool.sse`, `replay.sse`: a text answer and a Bash round trip.
+- `signed.sse`, `truncated.sse`: signed thinking before Bash and a `max_tokens`
+  stop during thinking. Only the former enters replay.
+- `parallel.sse`, `cached.sse`, `growth.sse`: two calls and two follow-ups.
+  Cache reads rise from 0 to 13,124 to 13,406 tokens as the breakpoint moves.
+- `models.json`: the model list with input and output limits.
+- `budget.json`, `temperature.json`, `effort.json`, `choice.json`, `unknown.json`:
+  four HTTP 400 responses and one HTTP 404.

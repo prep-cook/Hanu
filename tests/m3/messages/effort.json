@@ -1,0 +1,7 @@
+{
+  "type": "error",
+  "error": {
+    "type": "invalid_request_error",
+    "message": "output_config.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'"
+  }
+}

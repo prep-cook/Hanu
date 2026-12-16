@@ -119,16 +119,16 @@ pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
     const body = try stringify(a, .{
         .model = in.model,
         .stream = true,
-        .max_tokens = 16_384,
+        .max_tokens = if (in.probe) @as(u32, 1) else 16_384,
         .thinking = .{ .type = "adaptive" },
         .output_config = if (in.effort) |effort| .{ .effort = effort } else null,
-        .tool_choice = .{ .type = "auto" },
-        .tools = .{tool},
+        .tool_choice = if (in.probe) null else .{ .type = "auto" },
+        .tools = if (in.probe) null else .{tool},
         .system = if (in.instructions.len == 0) null else .{system},
         .messages = history.messages.items,
         .cache_control = cache,
     }, .{ .emit_null_optional_fields = false });
-    return .{ .body = body, .stream = .{ .arena = a, .scratch = .init(a), .producer = producer } };
+    return .{ .body = body, .stream = .{ .arena = a, .scratch = .init(a), .producer = producer, .probe = in.probe } };
 }
 
 fn object(obj: Object, key: Text) !Object {
@@ -236,6 +236,8 @@ pub const Stream = struct {
     arena: A,
     scratch: std.heap.ArenaAllocator,
     producer: common.Producer,
+    probe: bool = false,
+    redact_key: Text = "",
     bytes: usize = 0,
     seen: bool = false,
     finished: bool = false,
@@ -364,11 +366,14 @@ pub const Stream = struct {
         switch (s.reason orelse return error.InvalidFinish) {
             .refusal => return .{ .failed = .{ .incomplete = true, .code = .refusal, .status = 0 } },
             .end_turn, .stop_sequence => if (s.calls.items.len != 0) return error.InvalidFinish,
-            .tool_use => if (s.calls.items.len == 0) return error.InvalidFinish,
+            .tool_use => if (s.probe or s.calls.items.len == 0) return error.InvalidFinish,
+            // A one-token probe can hit the limit. Still require message_stop and valid usage.
+            .max_tokens => if (!s.probe or s.calls.items.len != 0) return .{ .failed = .{ .incomplete = true, .code = .unknown, .status = 0 } },
             else => return .{ .failed = .{ .incomplete = true, .code = .unknown, .status = 0 } },
         }
         if (s.invalid_usage) return error.InvalidUsage;
         const report = (try s.latest_usage) orelse return error.MissingUsage;
+        if (s.probe) return .{ .completed = .{ .model = .{}, .blobs = &.{}, .usage = report } };
         const a = s.arena;
         const blobs = try a.alloc(m.context.ResolvedBlob, 1);
         blobs[0] = try s.producer.bind(a, Replay{
@@ -399,9 +404,15 @@ pub const Stream = struct {
         const event = std.meta.stringToEnum(Event, name) orelse return .ignored;
         switch (event) {
             .@"error" => {
-                const fault = Fault.classify(try string(try object(p, "error"), "type"));
+                const detail = try object(p, "error");
+                const fault = Fault.classify(try string(detail, "type"));
                 s.finished = true;
-                return .{ .failed = .{ .code = fault.code, .status = fault.status, .incomplete = false } };
+                return .{ .failed = .{
+                    .code = fault.code,
+                    .status = fault.status,
+                    .incomplete = false,
+                    .excerpt = .fromMessage(detail.get("message") orelse .null, s.redact_key),
+                } };
             },
             .message_start => {
                 if (s.phase != .initial) return error.InvalidStart;
