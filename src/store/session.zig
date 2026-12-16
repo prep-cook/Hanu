@@ -39,6 +39,9 @@ pub const Settlement = struct { token: m.task.Token, result: m.BackgroundResult 
 pub const Meta = struct {
     role: ?m.Role = null,
     env_hash_version: u8 = 1,
+    git_branch: []const u8 = "",
+    git_worktree: []const u8 = "",
+    git_common_dir: []const u8 = "",
 
     head: m.NodeId,
     branch: []const u8,
@@ -61,6 +64,12 @@ pub const Meta = struct {
     usage: m.MeterSnapshot = .{},
     context_edits: u64 = 0,
     cwd: []const u8 = "",
+
+    fn setGit(meta: *Meta, git: m.GitLaunch) void {
+        meta.git_branch = git.git_branch;
+        meta.git_worktree = git.git_worktree;
+        meta.git_common_dir = git.git_common_dir;
+    }
 
     fn identity(meta: *const Meta) !Identity {
         return switch (meta.env_hash_version) {
@@ -169,11 +178,12 @@ pub fn close(s: *Session) void {
     s.* = undefined;
 }
 
-pub fn create(a: A, io: Io, dir: Io.Dir, init: m.SessionInit, role: m.Role) !Session {
+pub fn create(a: A, io: Io, dir: Io.Dir, git: m.GitLaunch, init: m.SessionInit, role: m.Role) !Session {
     var s = try handles(a, io, dir, .create);
     errdefer s.close();
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
+    s.meta.setGit(git);
     s.meta.role = role;
     s.meta.env_hash_version = 2;
     _ = try s.publish(ar.allocator(), &.{.{
@@ -223,7 +233,7 @@ pub fn inspectIdentity(a: A, io: Io, dir: Io.Dir) !Identity {
     return (try readMeta(ar.allocator(), io, dir)).identity();
 }
 
-pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash, expected: Identity) !Session {
+pub fn recover(a: A, io: Io, dir: Io.Dir, git: m.GitLaunch, base_env_hash: m.BlobHash, expected: Identity) !Session {
     var s = try handles(a, io, dir, .recover);
     errdefer s.close();
     var ar = std.heap.ArenaAllocator.init(a);
@@ -238,6 +248,7 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, base_env_hash: m.BlobHash, expected: I
         try s.journal.sync(io);
     }
     var next = meta;
+    next.setGit(git);
     next.unpublished = checked.excluded;
     next.record_tip = s.ends.items[s.ends.items.len - 1];
     next.epoch = checked.epoch;

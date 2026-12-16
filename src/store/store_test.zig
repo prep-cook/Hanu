@@ -41,9 +41,9 @@ test "valid edit before new nodes, stable branch head, torn tail repaired after 
     var head: m.NodeId = undefined;
     var end: u64 = 0;
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
         defer s.close();
-        try t.expectError(error.WouldBlock, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{}));
+        try t.expectError(error.WouldBlock, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{}));
         const stale = try s.begin(a, .human);
         const old = try s.draftPath(a, stale);
         const g = try s.begin(a, .human);
@@ -63,7 +63,7 @@ test "valid edit before new nodes, stable branch head, torn tail repaired after 
         try s.journal.writePositionalAll(t.io, "{\"half", end);
     }
     {
-        var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
+        var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
         defer s.close();
         try t.expectEqual(end, try s.journal.length(t.io));
         try t.expectEqual(m.NodeId.root, s.meta.head);
@@ -72,7 +72,7 @@ test "valid edit before new nodes, stable branch head, torn tail repaired after 
         _ = try s.selectHead("main", head, null);
         try t.expect(std.mem.startsWith(u8, (try s.snapshot(a)).bytes, note));
     }
-    try t.expectError(error.BaseEnvironmentMismatch, S.recover(t.allocator, t.io, tmp.dir, m.BlobHash.of("changed"), .{}));
+    try t.expectError(error.BaseEnvironmentMismatch, S.recover(t.allocator, t.io, tmp.dir, .{}, m.BlobHash.of("changed"), .{}));
 }
 
 test "invalid, oversized and unauthorized drafts never replace the closed baseline" {
@@ -81,7 +81,7 @@ test "invalid, oversized and unauthorized drafts never replace the closed baseli
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
     defer s.close();
     const h = try s.putBlob("not authorized by any ancestor");
     for ([_][]const u8{ "{broken", try a.print("{{\"kind\":\"assistant\",\"opaque_ref\":\"{s}\"}}", .{h.hex()}) }) |bad| {
@@ -147,7 +147,7 @@ test "commit returns the published head and receipt when the draft is a director
     const a = ar.allocator();
     var head: m.NodeId = undefined;
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
         defer s.close();
         const g = try s.begin(a, .human);
         const path = try blockDraft(&s, a, g);
@@ -159,7 +159,7 @@ test "commit returns the published head and receipt when the draft is a director
         var buf: [256]u8 = undefined;
         try t.expectEqualStrings("NotRegular (read)", m.feedback.rejection(&buf, result.diagnostic.?));
     }
-    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
+    var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
     defer s.close();
     try t.expectEqual(head, s.meta.head);
     const receipt = (try s.tree().get(head)).kind.tool_exec.head_tail_output;
@@ -172,7 +172,7 @@ test "baseline overflow still settles intents and returns ContextTooLarge when t
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
     defer s.close();
     const payload = try a.alloc(u8, m.context.max_bytes - 80);
     @memset(payload, 'x');
@@ -192,7 +192,7 @@ test "selectHead publishes the joined switch and target budget when the draft is
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
     defer s.close();
     const target = try s.commit(try s.begin(a, .human), &turn, 1);
     _ = try s.commit(try s.begin(a, .human), &turn, 2);
@@ -212,7 +212,7 @@ test "begin links a usable new generation when the previous draft is a directory
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
     defer s.close();
     const old = try s.begin(a, .human);
     const path = try blockDraft(&s, a, old);
@@ -232,13 +232,13 @@ test "first recover restores the projection when the crashed generation's draft 
     var g: S.Guard = undefined;
     var path: []const u8 = undefined;
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
         defer s.close();
         _ = try s.commit(try s.begin(a, .human), &turn, 1);
         g = try s.begin(a, .human);
         path = try blockDraft(&s, a, g);
     }
-    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
+    var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
     defer s.close();
     try t.expectEqual(@backingInt(g.epoch) + 1, @backingInt(s.meta.epoch));
     try expectSettled(&s, a, g.pre_head);
@@ -251,7 +251,7 @@ test "a directory at context.jsonl.rejected cannot strand a joined intent" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
     defer s.close();
     const g = try s.begin(a, .human);
     try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = "{}" });
@@ -271,7 +271,7 @@ test "a directory at authoritative context.jsonl still fails commit and poisons 
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
     defer s.close();
     const g = try s.begin(a, .human);
     try s.working.deleteFile(t.io, "context.jsonl");
@@ -292,7 +292,7 @@ test "unpublished complete batch is not the head; pending intent means effects u
     defer ar.deinit();
     const a = ar.allocator();
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
         defer s.close();
         const g = try s.begin(a, .human);
         try s.markIntent(g, .{ .call_id = "x" });
@@ -302,7 +302,7 @@ test "unpublished complete batch is not the head; pending intent means effects u
         // Disk image at the log-sync / head-publication boundary.
         try fs.atomic(t.io, s.dir, "meta.json", prior);
     }
-    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
+    var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
     defer s.close();
     try t.expectEqual(m.NodeId.root, s.meta.head);
     try t.expectEqualStrings("x", s.meta.intents[0]);
@@ -317,7 +317,7 @@ test "complete corruption, invalid parents, missing or altered blobs fail closed
     const a = ar.allocator();
     var h: m.BlobHash = undefined;
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
         defer s.close();
         h = try s.putBlob("private");
         const g = try s.begin(a, .human);
@@ -328,19 +328,19 @@ test "complete corruption, invalid parents, missing or altered blobs fail closed
     const at = std.mem.find(u8, corrupt, "local").?;
     corrupt[at] = 'x';
     try tmp.dir.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = try a.print("{s}torn", .{corrupt}) });
-    try t.expectError(error.RecordHashMismatch, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{}));
+    try t.expectError(error.RecordHashMismatch, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{}));
     try t.expectEqual(journal.len + 4, (try tmp.dir.statFile(t.io, "session.jsonl", .{})).size);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = journal });
     const path = try a.print("blobs/{s}", .{h.hex()});
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "corrupt" });
-    try t.expectError(error.BlobMismatch, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{}));
+    try t.expectError(error.BlobMismatch, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{}));
     try tmp.dir.deleteFile(t.io, path);
-    try t.expectError(error.FileNotFound, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{}));
+    try t.expectError(error.FileNotFound, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{}));
     const bad = [_]m.EventNode{.{ .id = .root, .parent_id = .root, .kind = .{ .session_init = init() } }};
     const bytes = try std.json.Stringify.valueAlloc(a, bad, .{});
     const record = try a.print("{{\"hash\":\"{s}\",\"nodes\":{s}}}\n", .{ m.BlobHash.of(bytes).hex(), bytes });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = record });
-    try t.expectError(error.InvalidNode, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{}));
+    try t.expectError(error.InvalidNode, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{}));
 }
 
 test "a closed draft cannot steal the call ID of the about-to-be-published batch" {
@@ -349,7 +349,7 @@ test "a closed draft cannot steal the call ID of the about-to-be-published batch
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
     defer s.close();
     const g = try s.begin(a, .human);
     try s.markIntent(g, .{ .call_id = "live" });
@@ -377,7 +377,7 @@ test "diagnosis_survives_commit: last_not_total and only the batch tail reports 
     const why = "UnclosedCalls at line 10; assistant@9 expects tool_output #1";
     var pass: S.Commit = undefined;
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
         defer s.close();
         _ = try s.commit(try s.begin(a, .human), &.{.{ .model_turn = .{ .assistant_text = "kept", .usage = .{ .input = 100, .cached = 90 } } }}, 0);
         const g = try s.begin(a, .human);
@@ -392,7 +392,7 @@ test "diagnosis_survives_commit: last_not_total and only the batch tail reports 
         try t.expectEqualStrings(draft, try s.working.readFileAlloc(t.io, "context.jsonl.rejected", a, .unlimited));
         try t.expect(std.mem.startsWith(u8, (try s.snapshot(a)).bytes, g.snapshot.bytes));
     }
-    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
+    var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
     defer s.close();
     var buf: [256]u8 = undefined;
     const base = "{\"kind\":\"assistant\",\"text\":\"kept\"}\n";
@@ -411,7 +411,7 @@ test "telemetry travels with the published head and rebuilds old-format meta on 
     defer ar.deinit();
     const a = ar.allocator();
     {
-        var s = try S.create(t.allocator, t.io, d.dir, init(), .agent);
+        var s = try S.create(t.allocator, t.io, d.dir, .{}, init(), .agent);
         defer s.close();
         try s.setStatus(.working);
         const g = try s.begin(a, .human);
@@ -434,7 +434,7 @@ test "telemetry travels with the published head and rebuilds old-format meta on 
         }, .{});
         try fs.atomic(t.io, s.dir, "meta.json", prior);
     }
-    var r = try S.recover(t.allocator, t.io, d.dir, init().base_env_hash, .{ .env_hash_version = 1 });
+    var r = try S.recover(t.allocator, t.io, d.dir, .{}, init().base_env_hash, .{ .env_hash_version = 1 });
     defer r.close();
     try t.expectEqual(.idle, r.meta.status);
     try t.expectEqual(@as(u64, 1), r.meta.turn_count);
@@ -449,7 +449,7 @@ test "selecting a head settles exactly the joined generation, never a recovered 
     const a = ar.allocator();
     var d = t.tmpDir(.{});
     defer d.cleanup();
-    var s = try S.create(t.allocator, t.io, d.dir, init(), .agent);
+    var s = try S.create(t.allocator, t.io, d.dir, .{}, init(), .agent);
     defer s.close();
     const g = try s.begin(a, .human);
     try s.markIntent(g, .{ .call_id = "joined" });
@@ -471,7 +471,7 @@ test "fuzz multi-branch rewind and resume against independent parent and referen
 fn lineage(_: void, smith: *t.Smith) !void {
     var d = t.tmpDir(.{});
     defer d.cleanup();
-    var store = try S.create(t.allocator, t.io, d.dir, init(), .agent);
+    var store = try S.create(t.allocator, t.io, d.dir, .{}, init(), .agent);
     var open = true;
     defer if (open) store.close();
     const names = [_][]const u8{ "main", "a", "b", "c" };
@@ -502,7 +502,7 @@ fn lineage(_: void, smith: *t.Smith) !void {
             else => {
                 store.close();
                 open = false;
-                store = try S.recover(t.allocator, t.io, d.dir, init().base_env_hash, .{});
+                store = try S.recover(t.allocator, t.io, d.dir, .{}, init().base_env_hash, .{});
                 open = true;
             },
         }
@@ -538,7 +538,7 @@ test "the picker can revisit detached published ends but never adopt a synced un
     var kept: m.NodeId = undefined;
     var hidden: m.NodeId = undefined;
     {
-        var s = try S.create(t.allocator, t.io, d.dir, init(), .agent);
+        var s = try S.create(t.allocator, t.io, d.dir, .{}, init(), .agent);
         defer s.close();
         kept = (try s.commit(try s.begin(a, .human), &turn, 0)).head;
         _ = try s.selectHead("main", .root, null);
@@ -548,7 +548,7 @@ test "the picker can revisit detached published ends but never adopt a synced un
         try fs.atomic(t.io, s.dir, "meta.json", published);
     }
     for (0..2) |_| {
-        var s = try S.recover(t.allocator, t.io, d.dir, init().base_env_hash, .{});
+        var s = try S.recover(t.allocator, t.io, d.dir, .{}, init().base_env_hash, .{});
         defer s.close();
         try t.expect(s.boundary(kept) and !s.boundary(hidden));
         try t.expectError(error.InvalidBranch, s.selectHead("bad", hidden, null));
@@ -574,7 +574,7 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
     @memset(payload, 'x');
     var head: m.NodeId = undefined;
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
         defer s.close();
         const g = try s.begin(a, .human);
         const draft = try a.print("{{\"kind\":\"note\",\"text\":\"{s}\"}}\n", .{payload});
@@ -628,7 +628,7 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
         try t.expectEqual(journal, try s.journal.length(t.io));
         try t.expectEqualStrings(before.snapshot.bytes, try s.working.readFileAlloc(t.io, "context.jsonl", a, .unlimited));
     }
-    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
+    var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
     defer s.close();
     try t.expectEqual(head, (try s.begin(a, .human)).pre_head);
     _ = try s.selectHead("main", .root, null);
@@ -642,11 +642,11 @@ test "crash before any joined receipt does not settle a durable intent" {
     defer ar.deinit();
     const a = ar.allocator();
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
         defer s.close();
         try s.markIntent(try s.begin(a, .human), .{ .call_id = "unjoined" });
     }
-    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
+    var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
     defer s.close();
     try t.expectError(error.EffectsUnknown, s.begin(a, .human));
     try t.expectEqualStrings("unjoined", s.meta.intents[0]);
@@ -662,7 +662,7 @@ test "durable intent details bound both fields at UTF-8 boundaries" {
     const chars: [1500][3]u8 = @splat("界".*);
     const exact = std.mem.asBytes(&globes);
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
         defer s.close();
         const g = try s.begin(a, .human);
         try s.markIntent(g, .{
@@ -672,7 +672,7 @@ test "durable intent details bound both fields at UTF-8 boundaries" {
         });
         try s.markIntent(g, .{ .call_id = "keep", .command = exact, .cwd = "/" });
     }
-    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
+    var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
     defer s.close();
     const pending = try s.pendingIntents(a);
     try t.expectEqual(2, pending.len);
@@ -690,7 +690,7 @@ test "recover rejects orphan and duplicate details but accepts old ID-only metad
     defer ar.deinit();
     const a = ar.allocator();
     const old = blk: {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
         defer s.close();
         break :blk try std.json.Stringify.valueAlloc(a, .{
             .head = s.meta.head,
@@ -706,11 +706,11 @@ test "recover rejects orphan and duplicate details but accepts old ID-only metad
         meta.intent_details = bad;
         const invalid = try std.json.Stringify.valueAlloc(a, meta, .{});
         try fs.atomic(t.io, tmp.dir, "meta.json", invalid);
-        try t.expectError(error.InvalidIntent, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .env_hash_version = 1 }));
+        try t.expectError(error.InvalidIntent, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .env_hash_version = 1 }));
         try t.expectEqualStrings(invalid, try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited));
     }
     try fs.atomic(t.io, tmp.dir, "meta.json", old);
-    var resumed = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .env_hash_version = 1 });
+    var resumed = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .env_hash_version = 1 });
     defer resumed.close();
     const pending = try resumed.pendingIntents(a);
     try t.expectEqual(1, pending.len);
@@ -726,7 +726,7 @@ test "acknowledge effects refuses live work and only advances idle metadata" {
     defer ar.deinit();
     const a = ar.allocator();
     const head = blk: {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
         defer s.close();
         const head = (try s.commit(try s.begin(a, .human), &turn, 0)).head;
         _ = try s.selectHead("kept", head, null);
@@ -737,7 +737,7 @@ test "acknowledge effects refuses live work and only advances idle metadata" {
         try t.expectEqual(1, s.meta.intent_details.len);
         break :blk head;
     };
-    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
+    var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
     defer s.close();
     const epoch = s.meta.epoch;
     const journal = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
@@ -776,7 +776,7 @@ test "recovery rejects a frozen response without a model before changing the ses
         \\
     ;
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
         defer s.close();
         try s.journal.writePositionalAll(t.io, line, try s.journal.length(t.io));
         const meta = try std.json.Stringify.valueAlloc(a, .{
@@ -791,7 +791,7 @@ test "recovery rejects a frozen response without a model before changing the ses
     }
     const original = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
     const meta = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
-    try t.expectError(error.RecordHashMismatch, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .env_hash_version = 1 }));
+    try t.expectError(error.RecordHashMismatch, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .env_hash_version = 1 }));
     try t.expectEqualStrings(original, try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
     try t.expectEqualStrings(meta, try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited));
 }
@@ -808,7 +808,7 @@ test "only new receipts use the committing batch's soft budget" {
         "last_in=80/200(cfg) soft=40(200%) last_cached=0*",
         "last_in=80/200(cfg) soft=100(80%) last_cached=0*",
     }) |soft, id, expected| {
-        var s = if (previous.len == 0) try S.create(t.allocator, t.io, tmp.dir, init(), .agent) else try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
+        var s = if (previous.len == 0) try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent) else try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
         defer s.close();
         var g = try s.begin(a, .human);
         g.soft_budget = soft;
@@ -843,7 +843,7 @@ test "closed user and tool edits are accepted, reported against their own parent
     ;
     var edits: std.ArrayList(struct { id: m.NodeId, summary: m.EditSummary }) = .empty;
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
         defer s.close();
         const g = try s.begin(a, .human);
         try s.markIntent(g, .{ .call_id = "x" });
@@ -901,7 +901,7 @@ test "closed user and tool edits are accepted, reported against their own parent
             try edits.append(a, .{ .id = id, .summary = summary });
         }
     }
-    var r = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
+    var r = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
     defer r.close();
     const head = r.meta.head;
     const epoch = r.meta.epoch;
@@ -933,7 +933,7 @@ test "incomplete turns roll back pending users and do not refresh a pre-edit mea
     };
     var stale: m.Budget = undefined;
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
         defer s.close();
         const g = try s.begin(a, .human);
         try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = note });
@@ -947,7 +947,7 @@ test "incomplete turns roll back pending users and do not refresh a pre-edit mea
         try t.expectEqualDeep(stale, (try s.commit(try s.begin(a, .human), &partial, 3)).budget);
         try t.expectEqualDeep(stale.usage, s.meta.usage);
     }
-    var r = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
+    var r = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
     defer r.close();
     try t.expectEqualDeep(stale, (try r.snapshot(a)).budget);
     const fresh = (try r.commit(try r.begin(a, .human), &complete, 4)).budget;
@@ -975,7 +975,7 @@ test "an edit on an incomplete turn keeps receipts and published budgets in step
     var commits: [2]S.Commit = undefined;
     const expected = [_][]const u8{ "[meter last_in=(pre-edit)/200(cfg) last_cached=?", "[meter last_in=42/200(cfg) last_cached=0*" };
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
         defer s.close();
         _ = try s.commit(try s.begin(a, .human), &turn, 1);
         const guard = try s.begin(a, .human);
@@ -996,7 +996,7 @@ test "an edit on an incomplete turn keeps receipts and published budgets in step
             try t.expect(std.mem.find(u8, receipt, expected[i]) != null);
         }
     }
-    var r = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{});
+    var r = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
     defer r.close();
     try t.expectEqualDeep(commits[1].budget, (try r.snapshot(a)).budget);
     for (commits, expected) |result, marker| {
@@ -1012,7 +1012,7 @@ test "ordered call groups count changed rows without blocking closed edits" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .agent);
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
     defer s.close();
     const lhs = "{\"kind\":\"assistant\",\"tool_calls\":[";
     const rhs = "]}\n";
@@ -1076,7 +1076,7 @@ test "frozen v1 journal survives identity preflight, hash check and recovery" {
     defer log.deinit();
     try S.writeLog(t.allocator, t.io, tmp.dir, &log.writer);
     try t.expect(std.mem.find(u8, log.written(), "gpt-5.4") != null);
-    var s = try S.recover(t.allocator, t.io, tmp.dir, hash, disk);
+    var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, hash, disk);
     defer s.close();
     _ = try s.selectHead("fork", .root, null);
     try t.expectEqual(disk, try S.inspectIdentity(t.allocator, t.io, tmp.dir));
@@ -1089,19 +1089,19 @@ test "role and fingerprint version checked inside writer lock before torn tail r
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
         defer s.close();
         _ = try s.selectHead("fork", .root, null);
         try s.journal.writePositionalAll(t.io, "torn", try s.journal.length(t.io));
     }
     const disk = try S.inspectIdentity(t.allocator, t.io, tmp.dir);
     try t.expect(disk.role == .advisor and disk.env_hash_version == 2);
-    try t.expectError(error.RoleMismatch, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{}));
-    try t.expectError(error.RoleMismatch, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor, .env_hash_version = 1 }));
+    try t.expectError(error.RoleMismatch, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{}));
+    try t.expectError(error.RoleMismatch, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor, .env_hash_version = 1 }));
     const bytes = try tmp.dir.readFileAlloc(t.io, "session.jsonl", t.allocator, .unlimited);
     defer t.allocator.free(bytes);
     try t.expect(std.mem.endsWith(u8, bytes, "torn"));
-    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, disk);
+    var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, disk);
     defer s.close();
     try t.expect(s.meta.role == .advisor and s.meta.env_hash_version == 2);
 }
@@ -1113,7 +1113,7 @@ test "identity tokens reject ordinal roles and quoted or fractional versions bef
     defer ar.deinit();
     const a = ar.allocator();
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
         defer s.close();
         try s.journal.writePositionalAll(t.io, "torn", try s.journal.length(t.io));
     }
@@ -1133,7 +1133,7 @@ test "identity tokens reject ordinal roles and quoted or fractional versions bef
         try t.expectError(error.InvalidMeta, S.inspectIdentity(t.allocator, t.io, tmp.dir));
         try t.expectError(error.InvalidMeta, S.writeLog(t.allocator, t.io, tmp.dir, &log.writer));
         try t.expectEqual(0, log.written().len);
-        try t.expectError(error.InvalidMeta, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor }));
+        try t.expectError(error.InvalidMeta, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor }));
         try t.expectEqualStrings(bad, try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited));
         try t.expectEqualStrings(journal, try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
     }
@@ -1192,7 +1192,7 @@ test "pending_bg without local ownership is EffectsUnknown; only ack clears both
     defer ar.deinit();
     const a = ar.allocator();
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
         defer s.close();
         const token = try register(&s, a, null);
         try t.expect(s.unknown());
@@ -1209,7 +1209,7 @@ test "pending_bg without local ownership is EffectsUnknown; only ack clears both
         try t.expectError(error.BackgroundActive, s.selectHead("fork", s.meta.head, null));
         try s.markIntent(try s.begin(a, .human), .{ .call_id = "crash" });
     }
-    var restored = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor });
+    var restored = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
     defer restored.close();
     const head = restored.meta.head;
     try t.expectError(error.EffectsUnknown, restored.selectHead("fork", .root, null));
@@ -1227,7 +1227,7 @@ test "crash cuts: unpublished registration, unowned pending, unpublished settlem
         defer ar.deinit();
         const a = ar.allocator();
         {
-            var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+            var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
             defer s.close();
             var before: []const u8 = undefined;
             const token = try register(&s, a, &before);
@@ -1243,7 +1243,7 @@ test "crash cuts: unpublished registration, unowned pending, unpublished settlem
             if (cut == 0 or cut == 2) try fs.atomic(t.io, s.dir, "meta.json", if (cut == 0) before else pending);
             try fs.atomic(t.io, s.working, "context.jsonl", "stale");
         }
-        var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor });
+        var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
         defer s.close();
         try t.expectEqual(cut != 3, s.unknown());
         if (cut == 0) {
@@ -1271,7 +1271,7 @@ test "invalid pending metadata fails before repairing the tail" {
     const a = ar.allocator();
     var meta: S.Meta = undefined;
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
         defer s.close();
         _ = try register(&s, a, null);
         meta = try std.json.parseFromSliceLeaky(S.Meta, a, try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited), .{});
@@ -1300,7 +1300,7 @@ test "invalid pending metadata fails before repairing the tail" {
             else => 1,
         }];
         try tmp.dir.writeFile(t.io, .{ .sub_path = "meta.json", .data = try std.json.Stringify.valueAlloc(a, meta, .{}) });
-        try t.expectError(error.InvalidMeta, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor }));
+        try t.expectError(error.InvalidMeta, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor }));
         try t.expect(std.mem.endsWith(u8, try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited), "TORN"));
     }
 }
@@ -1313,7 +1313,7 @@ test "authorization is the ordered parent projection; deleting a result survives
     const a = ar.allocator();
     const line = "{\"kind\":\"background_result\",\"id\":\"bg-2-1-1\"}\n";
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
         defer s.close();
         const token = try register(&s, a, null);
         s.claim(token);
@@ -1341,7 +1341,7 @@ test "authorization is the ordered parent projection; deleting a result survives
         try t.expect((try s.commit(del, &turn, 4)).edit != null);
         try t.expectEqual(0, (try s.snapshot(a)).background.len);
     }
-    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor });
+    var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
     defer s.close();
     const g = try s.begin(a, .human);
     try fs.atomic(t.io, s.working, "context.jsonl", line);
@@ -1355,7 +1355,7 @@ test "pending reserves 128 bytes even on edit fallback and keeps capacity for re
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
     defer s.close();
     const token = try register(&s, a, null);
     s.claim(token);
@@ -1393,7 +1393,7 @@ test "handoff state inode lock, strict typed files, sealed and replaced paths" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
     defer s.close();
     var env = std.process.Environ.Map.init(a);
     var buf: [256]u8 = undefined;
@@ -1447,7 +1447,7 @@ test "failed stdout rolls back watch and cancel under the state lock" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
     defer s.close();
     var env = std.process.Environ.Map.init(a);
     const watch = &.{ "watch", "--timeout-s", "60", "--", "true" };
@@ -1474,7 +1474,7 @@ test "handoff and archive allow inherited setgid only on private directories" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
     defer s.close();
     try s.working.setPermissions(t.io, .fromMode(0o2700));
     try s.dir.setPermissions(t.io, .fromMode(0o2700));
@@ -1503,7 +1503,7 @@ test "releaseGuard fences stale owners and preserves unmatched foreground intent
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
     defer s.close();
     const empty = try s.begin(a, .human);
     s.releaseGuard(empty);
@@ -1527,7 +1527,7 @@ test "unpublished result ancestor invalidates log and recovery before tail repai
     defer ar.deinit();
     const a = ar.allocator();
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
         defer s.close();
         const token = try register(&s, a, null);
         s.claim(token);
@@ -1542,7 +1542,7 @@ test "unpublished result ancestor invalidates log and recovery before tail repai
     var log = std.Io.Writer.Allocating.init(a);
     try t.expectError(error.InvalidMeta, S.writeLog(t.allocator, t.io, tmp.dir, &log.writer));
     try t.expectEqual(0, log.written().len);
-    try t.expectError(error.InvalidMeta, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor }));
+    try t.expectError(error.InvalidMeta, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor }));
     try t.expect(std.mem.endsWith(u8, try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited), "TORN"));
 }
 
@@ -1554,7 +1554,7 @@ test "ingest rejects open tool groups and duplicate background results even beyo
         defer ar.deinit();
         const a = ar.allocator();
         {
-            var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+            var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
             defer s.close();
             const token = try register(&s, a, null);
             s.claim(token);
@@ -1570,7 +1570,7 @@ test "ingest rejects open tool groups and duplicate background results even beyo
             const record = try a.print("{{\"hash\":\"{s}\",\"nodes\":{s}}}\n", .{ m.BlobHash.of(canon).hex(), canon });
             try s.journal.writePositionalAll(t.io, record, try s.journal.length(t.io));
         }
-        try t.expectError(if (open) error.UnclosedCalls else error.InvalidBackground, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor }));
+        try t.expectError(if (open) error.UnclosedCalls else error.InvalidBackground, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor }));
     }
 }
 
@@ -1581,7 +1581,7 @@ test "automatic policy requires native tokens before tail repair; legacy omissio
     defer ar.deinit();
     const a = ar.allocator();
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
         defer s.close();
         try s.journal.writePositionalAll(t.io, "TORN", try s.journal.length(t.io));
     }
@@ -1593,7 +1593,7 @@ test "automatic policy requires native tokens before tail repair; legacy omissio
         "\"auto_tripped\":1,", "\"auto_tripped\":\"true\",", "\"auto_tripped\":null,", "",
     }) |fields| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = "meta.json", .data = try std.mem.concat(a, u8, &.{ bytes[0..at], fields, after }) });
-        const open = S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor });
+        const open = S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
         if (fields.len == 0) {
             var old = try open;
             defer old.close();
@@ -1612,7 +1612,7 @@ test "automatic debit precedes guard return; non-human selection and acknowledge
     defer ar.deinit();
     const a = ar.allocator();
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
         defer s.close();
         for (1..7) |count| {
             const g = try s.begin(a, .background);
@@ -1627,7 +1627,7 @@ test "automatic debit precedes guard return; non-human selection and acknowledge
             try t.expectEqual(count, s.meta.auto_used);
         }
     }
-    var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor });
+    var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
     defer s.close();
     try t.expectEqual(1, try s.acknowledgeEffects());
     try t.expectEqual(6, s.meta.auto_used);
@@ -1648,7 +1648,7 @@ test "settlement publishes the latch with the head; only trusted complete human 
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
         {
-            var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+            var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
             defer s.close();
             const token = try register(&s, a, null);
             s.claim(token);
@@ -1656,7 +1656,7 @@ test "settlement publishes the latch with the head; only trusted complete human 
             _ = try s.commit(g, turn[1..], 0);
             try settle(&s, token, trip);
         }
-        var s = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .role = .advisor });
+        var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
         defer s.close();
         try t.expect(s.meta.pending_bg.len == 0 and (try s.tree().get(s.meta.head)).kind == .background_result);
         if (trip) try t.expectError(error.AutoTripped, s.begin(a, .background));
@@ -1684,7 +1684,7 @@ test "settlement publishes the latch with the head; only trusted complete human 
 test "100 interleaved registrations, cancellations and settlements reuse only four slots" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var s = try S.create(t.allocator, t.io, tmp.dir, init(), .advisor);
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
     defer s.close();
     var lifetime = std.heap.ArenaAllocator.init(t.allocator);
     defer lifetime.deinit();

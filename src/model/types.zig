@@ -60,6 +60,12 @@ pub fn reservedEnv(key: []const u8, private: []const []const u8) bool {
 
 pub const StopReason = enum { done, turn_limit, cost_limit, timeout, cancelled, @"error" };
 
+pub const GitLaunch = struct {
+    git_branch: []const u8 = "",
+    git_worktree: []const u8 = "",
+    git_common_dir: []const u8 = "",
+};
+
 pub const ChangedFiles = struct {
     git_head_start: ?[]const u8,
     git_head_end: ?[]const u8,

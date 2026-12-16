@@ -89,6 +89,22 @@ fn git(a: A, io: Io, base: *const Map, argv: []const []const u8, truncated: ?*bo
     return bytes;
 }
 
+fn gitPrefix(a: A, io: Io, base: *const Map, cwd: []const u8) ![6][]const u8 {
+    return .{ try program(a, io, base, "git"), "--no-optional-locks", "-C", cwd, "-c", "core.fsmonitor=false" };
+}
+
+pub fn gitLaunch(a: A, io: Io, base: *const Map, cwd: []const u8) !m.GitLaunch {
+    const prefix = try gitPrefix(a, io, base, cwd);
+    const output = try git(a, io, base, &(prefix ++ .{ "rev-parse", "--abbrev-ref", "HEAD", "--path-format=absolute", "--show-toplevel", "--git-common-dir" }), null);
+    var lines = std.mem.tokenizeScalar(u8, output, '\n');
+    const git_branch = lines.next() orelse return error.InvalidGitOutput;
+    if (std.mem.eql(u8, git_branch, "HEAD")) return .{};
+    const git_worktree = lines.next() orelse return error.InvalidGitOutput;
+    const git_common_dir = lines.next() orelse return error.InvalidGitOutput;
+    if (lines.next() != null) return error.InvalidGitOutput;
+    return .{ .git_branch = git_branch, .git_worktree = git_worktree, .git_common_dir = git_common_dir };
+}
+
 pub const GitState = struct {
     head: ?[]const u8 = null,
     truncated: bool = false,
@@ -96,8 +112,7 @@ pub const GitState = struct {
 };
 
 pub fn gitState(a: A, io: Io, base: *const Map, cwd: []const u8, start: ?GitState) anyerror!GitState {
-    const exe = try program(a, io, base, "git");
-    const prefix = [_][]const u8{ exe, "--no-optional-locks", "-C", cwd, "-c", "core.fsmonitor=false" };
+    const prefix = try gitPrefix(a, io, base, cwd);
     var state: GitState = .{};
     const status = try git(a, io, base, &(prefix ++ .{ "status", "--porcelain=v1", "-z", "--untracked-files=all" }), &state.truncated);
     const rev = git(a, io, base, &(prefix ++ .{ "rev-parse", "--verify", "-q", "HEAD" }), null) catch |err| switch (err) {

@@ -763,7 +763,7 @@ test "sessions list newest node activity first with name, role, model and first 
     }) |c| {
         const dir = try tmp.dir.createDirPathOpen(t.io, c.id, .{});
         defer dir.close(t.io);
-        var s = try S.create(t.allocator, t.io, dir, testInit("/work"), c.role);
+        var s = try S.create(t.allocator, t.io, dir, .{}, testInit("/work"), c.role);
         defer s.close();
         try testTurn(&s, a, try a.print("  fix {s}\nsecond line", .{c.id}), "make", 0, "ok", c.ts);
         if (c.role == .advisor) try writeName(t.io, dir, "named");
@@ -789,7 +789,7 @@ test "glance stops at the first message; renameIdle refuses a held session" {
     const dir = try tmp.dir.createDirPathOpen(t.io, "sid", .{});
     defer dir.close(t.io);
     {
-        var s = try S.create(t.allocator, t.io, dir, testInit("/work"), .agent);
+        var s = try S.create(t.allocator, t.io, dir, .{}, testInit("/work"), .agent);
         defer s.close();
         try testTurn(&s, a, "first", "make", 0, "answer 1", 10);
         for (2..41) |i| try testTurn(&s, a, try a.print("turn {d}", .{i}), "make", 0, try a.print("answer {d}", .{i}), @intCast(10 * i));
@@ -815,7 +815,7 @@ test "rm and prune never delete a locked session" {
     const a = ar.allocator();
     const live = try tmp.dir.createDirPathOpen(t.io, "live", .{});
     defer live.close(t.io);
-    var s = try S.create(t.allocator, t.io, live, testInit("/"), .agent);
+    var s = try S.create(t.allocator, t.io, live, .{}, testInit("/"), .agent);
     try t.expect(try running(t.io, live));
     try t.expectError(error.SessionRunning, remove(t.io, tmp.dir, "live"));
     try t.expect(try running(t.io, live));
@@ -824,7 +824,7 @@ test "rm and prune never delete a locked session" {
     {
         const idle = try tmp.dir.createDirPathOpen(t.io, "idle", .{});
         defer idle.close(t.io);
-        var other = try S.create(t.allocator, t.io, idle, testInit("/"), .agent);
+        var other = try S.create(t.allocator, t.io, idle, .{}, testInit("/"), .agent);
         other.close();
     }
     try remove(t.io, tmp.dir, "idle");
@@ -840,7 +840,7 @@ test "export lists commands, exit codes, usage and the last answer from the veri
     defer ar.deinit();
     const a = ar.allocator();
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, testInit("/work"), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, testInit("/work"), .agent);
         defer s.close();
         try testTurn(&s, a, "build", "make", 2, "build failed", 10);
         try testTurn(&s, a, "test", "make test", 0, "all green", 20);
@@ -869,7 +869,7 @@ test "a corrupt batch is marked incomplete, not skipped, and later batches still
     defer ar.deinit();
     const a = ar.allocator();
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, testInit("/work"), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, testInit("/work"), .agent);
         defer s.close();
         try testTurn(&s, a, "one", "echo one", 0, "first", 10);
         try testTurn(&s, a, "two", "echo two", 0, "second", 20);
@@ -919,7 +919,7 @@ test "prune takes only idle sessions with a valid id and a journal, judged under
     for ([_][]const u8{ "backup.old", "idle", "resumed" }) |id| {
         const dir = try tmp.dir.createDirPathOpen(t.io, id, .{});
         defer dir.close(t.io);
-        var s = try S.create(t.allocator, t.io, dir, testInit("/"), .agent);
+        var s = try S.create(t.allocator, t.io, dir, .{}, testInit("/"), .agent);
         defer s.close();
         try testTurn(&s, a, "x", "true", 0, "ok", 10);
         // Resumed after a listing that saw it idle.
@@ -940,7 +940,7 @@ test "a session is complete exactly when recovery accepts it" {
         defer ar.deinit();
         const a = ar.allocator();
         {
-            var s = try S.create(t.allocator, t.io, tmp.dir, testInit("/work"), .agent);
+            var s = try S.create(t.allocator, t.io, tmp.dir, .{}, testInit("/work"), .agent);
             defer s.close();
             try testTurn(&s, a, "one", "echo one", 0, "first", 10);
             try testTurn(&s, a, "two", "echo two", 0, "second", 20);
@@ -967,7 +967,7 @@ test "a session is complete exactly when recovery accepts it" {
             },
         }
         const sv = try read(a, t.io, tmp.dir);
-        const accepted = if (S.recover(t.allocator, t.io, tmp.dir, m.BlobHash.of("base"), try S.inspectIdentity(a, t.io, tmp.dir))) |r| blk: {
+        const accepted = if (S.recover(t.allocator, t.io, tmp.dir, .{}, m.BlobHash.of("base"), try S.inspectIdentity(a, t.io, tmp.dir))) |r| blk: {
             var s = r;
             s.close();
             break :blk true;
@@ -999,7 +999,7 @@ test "export reports an unreadable meta file" {
     defer ar.deinit();
     const a = ar.allocator();
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, testInit("/work"), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, testInit("/work"), .agent);
         defer s.close();
     }
     try tmp.dir.writeFile(t.io, .{ .sub_path = "meta.json", .data = "{" });
@@ -1016,7 +1016,7 @@ test "glance never parses a record that ends past the listing limit" {
     const dir = try tmp.dir.createDirPathOpen(t.io, "sid", .{});
     defer dir.close(t.io);
     {
-        var s = try S.create(t.allocator, t.io, dir, testInit("/work"), .agent);
+        var s = try S.create(t.allocator, t.io, dir, .{}, testInit("/work"), .agent);
         defer s.close();
         const big = try a.alloc(u8, 2 * head_bytes);
         @memset(big, 'x');
@@ -1035,7 +1035,7 @@ test "peekUpTo reads the journal only up to the head a listing saw" {
     const a = ar.allocator();
     const dir = try tmp.dir.createDirPathOpen(t.io, "sid", .{});
     defer dir.close(t.io);
-    var s = try S.create(t.allocator, t.io, dir, testInit("/work"), .agent);
+    var s = try S.create(t.allocator, t.io, dir, .{}, testInit("/work"), .agent);
     defer s.close();
     try testTurn(&s, a, "first", "make", 0, "answer 1", 10);
     const head = @backingInt((try glance(a, t.io, dir)).meta.?.head);

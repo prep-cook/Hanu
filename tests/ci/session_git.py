@@ -1,0 +1,67 @@
+"""Session launches and read-only commands against real Git worktrees."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+exe = Path(sys.argv.pop(1)).resolve()
+
+
+class SessionGit(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.env = dict(HOME=str(self.root), XDG_DATA_HOME=str(self.root / 'data'),
+                        PATH=os.environ['PATH'], HANU_API_KEY='fixture-only')
+        self.repo = self.root / 'main tree'
+        self.git('init', '-q', '-b', 'topic/one', self.repo)
+        self.git('-C', self.repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+                 'commit', '-q', '--allow-empty', '-m', 'initial')
+
+    def git(self, *args):
+        subprocess.run(['git', *args], env=self.env, cwd=self.root, check=True)
+
+    def cli(self, cwd, *args):
+        return subprocess.check_output([exe, '-C', cwd, *args], env=self.env, cwd=self.root,
+                                       stdin=subprocess.DEVNULL, text=True, timeout=10)
+
+    def launch(self, cwd, sid, *args):
+        self.cli(cwd, '--json-events', *(args or ('--session-id', sid)))
+        meta, = (self.root / 'data/hanu/sessions').glob(f'*/{sid}/meta.json')
+        return json.loads(meta.read_bytes())
+
+    def check_git(self, row, branch='', tree=''):
+        self.assertEqual(row['git_branch'], branch)
+        self.assertEqual(row['git_worktree'], str(tree))
+        self.assertEqual(row['git_common_dir'], str(self.repo / '.git') if tree else '')
+
+    def test_worktrees(self):
+        sub = self.repo / 'sub'
+        sub.mkdir()
+        other = self.root / 'other'
+        self.git('-C', self.repo, 'worktree', 'add', '-q', '-b', 'two', other)
+        self.check_git(self.launch(sub, 'one'), 'topic/one', self.repo)
+        self.check_git(self.launch(other, 'two'), 'two', other)
+
+    def test_resume(self):
+        self.launch(self.repo, 'one')
+        self.git('-C', self.repo, 'switch', '-q', '-c', 'two')
+        resumed = self.launch(self.repo, 'one', '--resume', 'one')
+        self.assertEqual(resumed['branch'], 'main')
+        self.check_git(resumed, 'two', self.repo)
+
+    def test_detached(self):
+        self.launch(self.repo, 'one')
+        self.git('-C', self.repo, 'switch', '-q', '--detach')
+        self.check_git(self.launch(self.repo, 'one', '-c'))
+
+    def test_non_repo(self):
+        self.check_git(self.launch(self.root, 'outside'))
+
+
+if __name__ == '__main__':
+    unittest.main()

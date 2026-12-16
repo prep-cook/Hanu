@@ -150,6 +150,10 @@ with Lab('plain-beat', handover) as lab:
 # A slow Git probe makes the ordering of startup, stdin and export observable.
 git = pathlib.Path(exe).with_name('git')
 git.write_text(r'''#!/bin/bash
+if [[ $* == *--git-common-dir* ]]; then
+    echo launch >> launch-probes
+    exit 1
+fi
 grep -q '^{"start":' events || touch early
 if [[ $* == *status* ]] && ! mkdir first-probe 2>/dev/null; then
     touch probing
@@ -175,7 +179,8 @@ with Lab('slow-export', lambda *_: ([complete('one', tool('stop', 'true'))], Fal
     result = next(i for i, row in enumerate(rows) if 'result' in row)
     control = next(i for i, row in enumerate(rows) if 'retry_enabled' in row)
     assert diagnostic < result < control, (diagnostic, result, control)
-    assert not (project / 'early').exists(), 'Git ran before start'
+    assert (project / 'launch-probes').read_text().splitlines() == ['launch']
+    assert not (project / 'early').exists(), 'handoff probe ran before start'
     paths = rows[result]['result']['handoff']
     changed = json.loads(pathlib.Path(paths['json']).read_text())['changed_files']
     assert changed['truncated'] and len(changed['paths']) == 200
