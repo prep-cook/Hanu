@@ -992,3 +992,15 @@ test "turn diff cancels a stalled status, reaps git and removes its repository" 
     const path = Io.Dir.path.dirname(std.mem.trimEnd(u8, marker, "\n")).?;
     try t.expectError(error.FileNotFound, Io.Dir.accessAbsolute(t.io, path, .{}));
 }
+
+test "turn diff treats Git pathspec magic literally" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    const files = (try r.change("echo magic > ':(glob)plain'; printf 'a\\nb\\n' > plain")).files;
+    try t.expectEqual(2, files.len);
+    try t.expectEqualStrings(":(glob)plain", files[0].path);
+    try t.expectEqual(1, files[0].added);
+    try t.expect(mem.find(u8, files[0].hunks, "+magic") != null);
+    try t.expectEqual(2, files[1].added);
+}
