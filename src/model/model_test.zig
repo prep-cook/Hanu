@@ -364,7 +364,8 @@ test "one execution vocabulary for terminal lines, interruptions and done" {
         .command = "echo deferred",
     } } });
     for ([_][]const u8{ "Result available", "partial side effects possible", "never started; no side effects", "Workspace files and Git are NOT reverted" }) |msg| try t.expect(std.mem.find(u8, report, msg) != null);
-    try t.expectEqualStrings("incomplete · not in model context", m.feedback.incomplete);
+    try t.expectEqualStrings("incomplete · not in model context", m.feedback.incomplete(.@"error"));
+    try t.expectEqualStrings("incomplete · stream cut off after tool work ran", m.feedback.incomplete(.stream_dropped_after_tool));
 }
 
 test "legacy IDs keep their positions and pending guidance quotes controls" {

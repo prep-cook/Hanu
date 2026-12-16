@@ -18,6 +18,7 @@ test "load merges retry field-by-field; CLI > env > project > user" {
     try t.expectEqualStrings("http://127.0.0.1:8317/v1/responses", d.urls.http);
     try t.expectEqualStrings("http://127.0.0.1:8317/v1", d.urls.base);
     try t.expectEqual(@as(u8, 8), d.settings.retry.max_attempts);
+    try t.expect(d.settings.retry.retry_on_midstream_drop);
     try t.expect(mem.startsWith(u8, d.session_root.?, try g.print("{s}/.local/share/hanu/sessions/", .{home})));
     try tmp.dir.createDirPath(t.io, ".config/hanu");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data =

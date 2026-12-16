@@ -116,6 +116,7 @@ const View = struct {
     tool_id: [64]u8 = undefined,
     tool_len: usize = 0,
     terminal_status: ?Status = null,
+    dropped_after_tool: bool = false,
     limits: ?Limits = null,
     turn_usage: m.Spend = .{},
     calls_in_batch: usize = 0,
@@ -187,7 +188,7 @@ const View = struct {
             .turn_incomplete => |turn| {
                 v.call.clearRetainingCapacity();
                 if (turn.text.len != 0) try v.line(a, turn.text);
-                try v.line(a, try a.print("[" ++ m.feedback.incomplete ++ " · {s}]", .{turn.reason}));
+                try v.line(a, try a.print("[{s} · {s}]", .{ m.feedback.incomplete(turn.stop_reason), turn.reason }));
                 for (turn.calls) |call| try v.line(a, try m.feedback.toolLine(a, .{
                     .call_id = call.call_id,
                     .command = call.args.command,
@@ -243,6 +244,7 @@ const View = struct {
             if (phase != v.phase or e == .tool_started) v.phase_ms = Io.Clock.awake.now(v.io).toMilliseconds();
             v.phase = phase;
         }
+        if (e == .turn_incomplete) v.dropped_after_tool = e.turn_incomplete.stop_reason == .stream_dropped_after_tool;
         if (e == .status) switch (e.status) {
             .done, .blocked, .@"error" => v.terminal_status = std.meta.activeTag(e.status),
             .working => v.terminal_status = null, // a settlement pause can precede work
@@ -498,6 +500,7 @@ const Controller = struct {
         r.beginLimits();
         v.turn_usage = .{};
         v.terminal_status = null;
+        v.dropped_after_tool = false;
         var prompt = initial;
         while (true) {
             const ran = r.run(.human, prompt);
@@ -514,6 +517,7 @@ const Controller = struct {
                 c.turn_id += 1;
                 const blocked = r.opts.limits.hard and r.limit_hit != null;
                 var outcome = Outcome.limited(if (c.cancel_posted and (succeeded or blocked)) error.Canceled else ran, v.terminal_status, r.limit_hit, r.opts.limits.hard, c.deadline_hit == c.turn_id);
+                if (v.dropped_after_tool and outcome.reason == .@"error") outcome.reason = .stream_dropped_after_tool;
                 // Freeze the outcome. Input during export belongs to the next turn.
                 c.finishing = true;
                 c.turn_lock.unlock(r.io);
@@ -1366,6 +1370,7 @@ fn expectHandoff(a: std.mem.Allocator, bytes: []const u8, reason: []const u8, tu
         if (!std.mem.startsWith(u8, row, "{\"result\":")) continue;
         const result = (try std.json.parseFromSliceLeaky(std.json.Value, a, row, .{})).object.get("result").?.object;
         if (result.get("turn").?.integer != turn) continue;
+        try t.expectEqualStrings(reason, result.get("stop_reason").?.string);
         const paths = result.get("handoff").?;
         if (std.mem.eql(u8, reason, "done")) return t.expect(paths == .null);
         try t.expect(paths == .object);
@@ -2077,6 +2082,49 @@ test "retry charges, hard send boundaries, soft publication and final crossings"
     }
 }
 
+test "final answer after tool rounds: retry, opt-out and exhaustion" {
+    const t = std.testing;
+    const first = TestPeer.complete(
+        \\{"type":"function_call","name":"bash","call_id":"a","arguments":"{\"command\":\"true\"}"}
+    );
+    const second = TestPeer.complete(
+        \\{"type":"function_call","name":"bash","call_id":"b","arguments":"{\"command\":\"true\"}"}
+    );
+    const drop: TestPeer.Reply = .{ .body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"draft\"}\n\n" };
+    const answer = TestPeer.complete(
+        \\{"type":"message","content":[{"type":"output_text","text":"full answer"}]}
+    );
+    const Case = struct { replies: []const TestPeer.Reply, opt_out: bool = false, reason: m.StopReason };
+    for ([_]Case{
+        .{ .replies = &.{ first, second, drop }, .opt_out = true, .reason = .stream_dropped_after_tool },
+        .{ .replies = &.{ first, second, drop, answer }, .reason = .done },
+        .{ .replies = &.{ first, second, drop, drop }, .reason = .stream_dropped_after_tool },
+    }) |case| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var out: Io.Writer.Allocating = .init(a);
+        var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+        var rig = try ControllerFixture.init(a, tmp.dir, &view);
+        defer rig.deinit();
+        rig.r.link.opts.policy = .{ .max_attempts = 2, .initial_delay_ms = 0 };
+        if (case.opt_out) rig.r.link.opts.policy.retry_on_midstream_drop = false;
+        var handoff = try rt.HandoffRun.init(a, &rig.r, "/", null);
+        var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true, .eof = true, .handoff = &handoff };
+        defer ctl.deinit();
+        var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, case.replies });
+        defer peer.cancel(t.io) catch {};
+        try t.expectEqual(@as(u8, @intFromBool(case.reason != .done)), try ctl.driveJson("go"));
+        try peer.await(t.io);
+        try t.expectEqual(2, std.mem.count(u8, out.written(), "\"tool_started\":"));
+        try t.expectEqual(@intFromBool(!case.opt_out), std.mem.count(u8, out.written(), "\"retrying\":"));
+        if (case.reason == .done) try t.expectEqual(1, std.mem.count(u8, out.written(), "\"answer\":\"full answer\""));
+        try expectHandoff(a, out.written(), @tagName(case.reason), 1);
+    }
+}
+
 test "headless result ends a successful turn" {
     try expectResult(&.{TestPeer.complete("")}, null, "done", 3, 2);
 }
@@ -2090,6 +2138,9 @@ test "headless result covers both requests of a tool continuation" {
         \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"true\"}"}
     ;
     try expectResult(&.{ TestPeer.complete(call), TestPeer.complete("") }, null, "done", 6, 4);
+    const incomplete: TestPeer.Reply = .{ .body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"draft\"}\n\n" ++
+        "data: {\"type\":\"response.incomplete\"}\n\n" };
+    try expectResult(&.{ TestPeer.complete(call), incomplete }, error.ProviderFailed, "error", 3, 2);
 }
 
 fn expectResult(replies: []const TestPeer.Reply, failure: ?anyerror, status: []const u8, input_tokens: u64, output_tokens: u64) !void {

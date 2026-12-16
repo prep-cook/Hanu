@@ -58,7 +58,7 @@ pub fn reservedEnv(key: []const u8, private: []const []const u8) bool {
     return false;
 }
 
-pub const StopReason = enum { done, turn_limit, cost_limit, timeout, cancelled, @"error" };
+pub const StopReason = enum { done, turn_limit, cost_limit, timeout, cancelled, stream_dropped_after_tool, @"error" };
 
 pub const GitLaunch = struct {
     git_branch: []const u8 = "",

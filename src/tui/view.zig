@@ -361,14 +361,14 @@ fn stream(s: *View, k: Kind, delta: []const u8) !void {
     try s.blocks.items[i].doc.append(s.a, delta);
 }
 
-fn final(s: *View, k: Kind, text: []const u8, incomplete: bool) !void {
+fn final(s: *View, k: Kind, text: []const u8, incomplete: ?m.StopReason) !void {
     const which = if (k == .thought) &s.thought else &s.assistant;
     const sealed = if (k == .thought) &s.sealed_thought else &s.sealed_assistant;
     var i = which.* orelse sealed.* orelse try s.block(k, "", false);
     sealed.* = null;
     // A ready notice can precede either text stream. Seal in replay order
     // (thought, answer, calls), keeping the live documents and their expansion.
-    if (incomplete) {
+    if (incomplete != null) {
         const from = i;
         while (i > 0 and s.blocks.items[i - 1].staged) i -= 1;
         if (i != from) {
@@ -418,9 +418,9 @@ fn plan(s: *View, c: m.Call) !*Block {
     return b;
 }
 
-fn finishIncomplete(s: *View, text: []const u8, reasoning: []const u8, calls: []const m.Call) !void {
-    if (reasoning.len != 0 or s.thought != null) try s.final(.thought, reasoning, true);
-    try s.final(.assistant, text, true);
+fn finishIncomplete(s: *View, text: []const u8, reasoning: []const u8, calls: []const m.Call, reason: m.StopReason) !void {
+    if (reasoning.len != 0 or s.thought != null) try s.final(.thought, reasoning, reason);
+    try s.final(.assistant, text, reason);
     // Sparse or out-of-order previews are advisory; the sealed list is ordered.
     for (calls) |call| {
         const b = s.orderCall(try s.plan(call));
@@ -623,7 +623,7 @@ pub fn update(s: *View, e: rt.Report) !void {
             b.state = if (result.status == .exited and result.exit_code == 0) .ok else .failed;
         },
         .turn_incomplete => |turn| {
-            try s.finishIncomplete(turn.text, turn.reasoning, turn.calls);
+            try s.finishIncomplete(turn.text, turn.reasoning, turn.calls, turn.stop_reason);
             s.published_upto = s.blocks.items.len; // reported after its batch's commit
         },
         .interrupted => |event| {
@@ -700,9 +700,9 @@ pub fn update(s: *View, e: rt.Report) !void {
         },
         .text => |delta| try s.stream(.assistant, delta),
         .reasoning => |delta| try s.stream(.thought, delta),
-        .reasoning_done => |text| try s.final(.thought, text, false),
+        .reasoning_done => |text| try s.final(.thought, text, null),
         .answer => |text| {
-            try s.final(.assistant, text, false);
+            try s.final(.assistant, text, null);
             s.published_upto = s.blocks.items.len; // reported after its batch's commit
         },
         .rollback => s.rollback(),
@@ -1008,9 +1008,9 @@ fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
         .user_message => |u| try s.update(.{ .user = u.text }),
         .context_edit => unreachable,
         .model_turn => |turn| {
-            if (turn.status == .incomplete) return s.finishIncomplete(turn.assistant_text, turn.reasoning_summary, turn.tool_calls);
-            if (turn.reasoning_summary.len != 0) try s.final(.thought, turn.reasoning_summary, false);
-            if (turn.assistant_text.len != 0) try s.final(.assistant, turn.assistant_text, false);
+            if (turn.status == .incomplete) return s.finishIncomplete(turn.assistant_text, turn.reasoning_summary, turn.tool_calls, .@"error");
+            if (turn.reasoning_summary.len != 0) try s.final(.thought, turn.reasoning_summary, null);
+            if (turn.assistant_text.len != 0) try s.final(.assistant, turn.assistant_text, null);
             for (turn.tool_calls) |call| try s.update(.{ .tool_call = call });
         },
         .tool_exec => |tool| {
@@ -2201,13 +2201,13 @@ test "restore marks incomplete answers even when only reasoning survived" {
     const a = ar.allocator();
     var s: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     try s.restoreNode(a, .{ .model_turn = .{ .assistant_text = "draft", .status = .incomplete } });
-    try t.expect(s.visibleBlock(.assistant).?.incomplete);
+    try t.expect(s.visibleBlock(.assistant).?.incomplete != null);
     try t.expectEqualStrings("draft", s.visibleBlock(.assistant).?.doc.text.items);
     try s.restoreNode(a, .{ .model_turn = .{ .reasoning_summary = "thinking", .status = .incomplete } });
-    try t.expect(s.visibleBlock(.assistant).?.incomplete);
+    try t.expect(s.visibleBlock(.assistant).?.incomplete != null);
     try t.expectEqualStrings("", s.visibleBlock(.assistant).?.doc.text.items);
     try s.restoreNode(a, .{ .model_turn = .{ .assistant_text = "answer" } });
-    try t.expect(!s.visibleBlock(.assistant).?.incomplete);
+    try t.expect(s.visibleBlock(.assistant).?.incomplete == null);
     try t.expectEqualStrings("answer", s.visibleBlock(.assistant).?.doc.text.items);
 }
 
@@ -2335,7 +2335,7 @@ test "sealed cards and both partial captions survive live rollback and replay" {
         try t.expectEqual(4, ui.blocks.items.len);
         const thought = ui.visibleBlock(.thought).?;
         const answer = ui.visibleBlock(.assistant).?;
-        try t.expect(thought.incomplete and answer.incomplete and !thought.staged and !answer.staged);
+        try t.expect(thought.incomplete != null and answer.incomplete != null and !thought.staged and !answer.staged);
         try t.expectEqualStrings("why", thought.doc.text.items);
         try t.expectEqualStrings("draft", answer.doc.text.items);
         try t.expectEqual(2, ui.calls.items.len);
@@ -2346,7 +2346,7 @@ test "sealed cards and both partial captions survive live rollback and replay" {
         }
         const w = try testWindow(a, 80, 12);
         try ui.transcript(a, w, 0);
-        for ([_]u16{ 0, 3 }) |y| try t.expect(mem.find(u8, try rowText(a, w, y), m.feedback.incomplete) != null);
+        for ([_]u16{ 0, 3 }) |y| try t.expect(mem.find(u8, try rowText(a, w, y), m.feedback.incomplete(.@"error")) != null);
         try t.expectEqualStrings("○ Bash(never)", try rowText(a, w, 5));
         try t.expectEqualStrings("  ⎿  not started", try rowText(a, w, 6));
         try t.expectEqualStrings("○ Bash(also never)", try rowText(a, w, 8));

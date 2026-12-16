@@ -8,7 +8,13 @@ const Text = std.ArrayList(u8);
 
 pub const workspace = "Workspace files and Git are NOT reverted.";
 pub const navigation = "Rewinds conversation tree, working/context.jsonl, ShellSnapshot and WS chain ONLY. " ++ workspace;
-pub const incomplete = "incomplete · not in model context";
+
+pub fn incomplete(reason: m.StopReason) []const u8 {
+    return if (reason == .stream_dropped_after_tool)
+        "incomplete · stream cut off after tool work ran"
+    else
+        "incomplete · not in model context";
+}
 
 pub fn pendingEffects(a: A, intents: []const m.Intent) ![]const u8 {
     var out: Text = .empty;

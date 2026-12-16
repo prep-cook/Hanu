@@ -184,6 +184,7 @@ def cancel(lab):
 
 def drop(lab):
     rows = lab.cli('-p', 'DROP', '--json-events', code=1)
+    assert [r['retrying']['attempt'] for r in rows if 'retrying' in r] == [2, 3, 4]
     partial = event(rows, 'turn_incomplete')
     assert partial['text'] == 'partial answer' and partial['reasoning'] == 'thought'
     assert partial['calls'][0]['call_id'] == 'sealed' and partial['reason'] and not any('tool_started' in e for e in rows)
@@ -212,6 +213,10 @@ def drop(lab):
         assert screen.count(PARTIAL) == 2 and screen.count('partial answer') == 1, screen
         assert '○ Bash(touch never) ⎿ not started' in screen, screen
         assert 'QUEUED' not in screen and '0ms' not in screen, screen
+    with Terminal('drop-after-tool') as t:
+        t.submit('DROP-AFTER-TOOL', 'error')
+        screen = frame(t)
+        assert 'incomplete · stream cut off after tool work ran' in screen, screen
     print('Drop: matching live/restored TUI captions + NOT STARTED, plain and JSONL, 3 closed empty projections')
 
 
@@ -247,6 +252,8 @@ def main():
     setup()
 
     def reply(body, i, conn):
+        if body['input'][-1].get('call_id') == 'ran':
+            return [{'type': 'response.output_text.delta', 'delta': 'cut short'}], True
         if body['input'][-1].get('role') != 'user':
             return [complete(str(i), answer('finished'))], False
         msg = body['input'][-1]['content']
@@ -257,6 +264,7 @@ def main():
         items = {
             'CRASH': [tool('uncertain', 'printf x >> once; echo $$ > pid; exec sleep 60')],
             'CONTINUE': [answer('continued')],
+            'DROP-AFTER-TOOL': [tool('ran', 'true')],
             'BATCH': [tool('first', 'printf 1 >> progress'), tool('live', 'printf 2 >> progress; exec sleep 60'),
                       tool('last', 'printf 3 >> progress')],
             'FAIL': [tool('bad', 'printf x >> kept; exit 7')],
