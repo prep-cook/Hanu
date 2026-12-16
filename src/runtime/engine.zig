@@ -1022,6 +1022,7 @@ const TurnCapture = struct {
 };
 
 fn startFiles(r: *Runtime) void {
+    if (r.opts.record_files == null and r.observer.files == null) return;
     const c = &r.capture;
     if (c.active) return;
     c.active = true;
@@ -4479,4 +4480,22 @@ test "turn files reject a late baseline and retire unfinished work on its origin
         try t.expectEqual(committed.head, trace.head);
         try t.expect(r.capture.worker == null);
     }
+}
+
+test "turn files start no worker without a consumer and support a recorder alone" {
+    const t = std.testing;
+    const Recorder = struct {
+        fn record(_: *Session, _: m.TurnFiles) !void {}
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", ledgerOpts, false, .{});
+    defer r.deinit();
+    r.startFiles();
+    try t.expect(!r.capture.active and r.capture.worker == null);
+    r.opts.record_files = Recorder.record;
+    r.startFiles();
+    try t.expect(r.capture.active and r.capture.worker != null);
 }

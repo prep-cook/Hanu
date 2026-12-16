@@ -1,4 +1,5 @@
 """Headless send boundaries and cancellation against a local Responses peer."""
+import fcntl
 import json
 import os
 import pathlib
@@ -159,14 +160,9 @@ if [[ $* == *--git-common-dir* ]]; then
     exit 1
 fi
 grep -q '^{"start":' events || touch early
-case "$*" in
-    *--show-toplevel*) printf '%s\n' "$PWD" "$PWD/.git/objects" "$PWD/.git/index" "$PWD/.git/info/exclude" sha1 ;;
-    *--verify*) printf '%040d\n' 1 ;;
-    *--bare*) mkdir -p "$3/repo/objects/info" ;;
-esac
-if [[ $* == *status* && -e crash-scan ]]; then
-    echo "$GIT_DIR" > private-repo
-    exec sleep 2
+if [[ $* == *--git-path* && -d .git ]]; then
+    touch turn-scan
+    exit 1
 fi
 if [[ $* == *status* ]] && ! mkdir first-probe 2>/dev/null; then
     touch probing
@@ -199,20 +195,22 @@ with Lab('slow-export', lambda *_: ([complete('one', tool('stop', 'true'))], Fal
     assert changed['truncated'] and len(changed['paths']) == 200
     assert changed['paths'][-1]['path'] == f'file{199:050d}'
     assert r"a\|'b c" in pathlib.Path(paths['md']).read_text()
-# Kill the owner inside the status probe. Only startup may reclaim its locked tree.
+# A headless turn has no file consumer yet. Startup still sweeps abandoned scans.
 (project / '.git').mkdir()
-(project / 'crash-scan').touch()
-with Lab('crash-scan', lambda *_: ([], False)) as lab:
-    with subprocess.Popen([exe, *args, '--no-handoff'], cwd=project, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.DEVNULL) as child:
-        try:
-            marker = project / 'private-repo'
-            wait(lambda: marker.exists() and marker.read_text().strip(), 'private status')
-            scratch = pathlib.Path(marker.read_text().strip()).parent
-            assert scratch.parent == pathlib.Path(f'/tmp/hanu-diff-{os.geteuid()}')
-        finally:
-            child.kill()
-    assert scratch.is_dir()
+scratch = pathlib.Path(f'/tmp/hanu-diff-{os.geteuid()}')
+scratch.mkdir(mode=0o700, exist_ok=True)
+scratch /= os.urandom(16).hex()
+scratch.mkdir(mode=0o700)
+(scratch / 'repo').mkdir()
+with Lab('crash-scan', lambda *_: ([complete('end', answer('ok'))], False)) as lab:
+    fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        lab.cli(*args, '--no-handoff')
+        assert not (project / 'turn-scan').exists()
+        assert (scratch / 'repo').is_dir()
+    finally:
+        os.close(fd)  # Simulate a crash: release the lock without cleaning up.
     lab.cli('--json-events', '--no-handoff')
     assert not scratch.exists()
 (project / '.git').rmdir()
