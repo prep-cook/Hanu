@@ -243,7 +243,7 @@ test "fragmented WS plus Ping and chunked multiline SSE yield identical EventTre
 }
 
 const tr = @import("transport.zig");
-const Stall = enum { silent, keepalive, partial, cancel, done, partial_done };
+const Stall = enum { refused, silent, keepalive, partial, cancel, done, partial_done };
 
 fn sawDelta(ptr: *anyopaque, _: c.Notice) void {
     const ready: *Io.Event = @ptrCast(@alignCast(ptr));
@@ -265,6 +265,7 @@ fn stalledExchange(wire: c.Wire, stall: Stall) !void {
         .idle_timeout_ms = if (stall == .cancel) 300_000 else 400,
     });
     defer s.deinit();
+    if (stall == .refused) s.opts.open_timeout_ms = 400;
     var budget = try s.budget(true, "test");
     try budget.issue(s.opts.policy);
     var fence: tr.Fence = .{};
@@ -282,7 +283,11 @@ fn stalledExchange(wire: c.Wire, stall: Stall) !void {
     const w = &writer.interface;
     var http = std.http.Server.init(&reader.interface, w);
     var request = try http.receiveHead();
-    if (wire == .ws) {
+    if (stall == .refused) {
+        try t.expect(request.upgradeRequested() == .websocket);
+        try w.writeAll("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 32\r\n\r\n");
+        try w.flush();
+    } else if (wire == .ws) {
         var socket = try request.respondWebSocket(.{ .key = request.upgradeRequested().websocket.? });
         try w.flush();
         _ = try socket.readSmallMessage();
@@ -328,6 +333,13 @@ fn stalledExchange(wire: c.Wire, stall: Stall) !void {
         try t.expect(elapsed < 1000 and decision == .canceled);
         return;
     }
+    if (stall == .refused) {
+        var buf: [256]u8 = undefined;
+        try t.expectEqualStrings("http 503", try failure.why.describe(&buf, false));
+        try t.expect(failure.why.handshake);
+        try t.expect(elapsed < 1500);
+        return;
+    }
     try t.expectEqual(.drop, failure.why.kind);
     try t.expect(!failure.why.handshake);
     if (stall == .partial or stall == .partial_done) {
@@ -341,6 +353,10 @@ fn stalledExchange(wire: c.Wire, stall: Stall) !void {
         if (stall != .done) try t.expect(elapsed >= 350);
         try t.expect(decision == .retry);
     }
+}
+
+test "WS handshake deadline preserves HTTP 503 when the body stalls" {
+    try stalledExchange(.ws, .refused);
 }
 
 test "Responses: early SSE [DONE] is a drop before and after partial output" {

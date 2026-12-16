@@ -261,6 +261,7 @@ pub const Options = struct {
     policy: seg.Policy = .{},
     soft_s: u32 = seg.default_soft_s,
     idle_s: u32 = seg.default_idle_s,
+    open_timeout_ms: u32 = 20_000,
     idle_timeout_ms: u32 = seg.default_idle_timeout_ms,
 
     pub fn supportsBackground(o: Options) bool {
@@ -462,7 +463,7 @@ pub const Session = struct {
             }
         };
         try race.concurrent(.open, openOne, .{ s, wire, body, t });
-        try race.concurrent(.deadline, Io.sleep, .{ io, .fromSeconds(20), .awake });
+        try race.concurrent(.deadline, Io.sleep, .{ io, .fromMilliseconds(s.opts.open_timeout_ms), .awake });
         switch (try race.await()) {
             .open => |v| return v,
             .deadline => |v| {
