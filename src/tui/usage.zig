@@ -43,7 +43,6 @@ pub const Range = enum {
 
 pub const Action = enum { none, close };
 
-gpa: A,
 tab: Tab = .session,
 range: Range = .all,
 /// The first body row in view, and the rows the last paint had room for.
@@ -332,7 +331,7 @@ pub const shades = [_][]const u8{ "·", "░", "▒", "▓", "█" };
 const Tone = enum { text, subtle, muted, accent, warning };
 
 /// Text at column `x`, cut at column `end`.
-const Part = struct { x: u16, text: []const u8, tone: Tone = .text, bold: bool = false, end: ?u16 = null };
+const Part = struct { x: u16, text: []const u8, tone: Tone = .text, end: ?u16 = null };
 
 const Line = union(enum) {
     parts: []const Part,
@@ -576,8 +575,8 @@ fn month(day: i64) u8 {
     return es.getEpochDay().calculateYearDay().calculateMonthDay().month.numeric();
 }
 
-fn style(pal: *const theme.Palette, tone: Tone, bold: bool) v.Style {
-    return .{ .bold = bold, .fg = switch (tone) {
+fn style(pal: *const theme.Palette, tone: Tone) v.Style {
+    return .{ .fg = switch (tone) {
         .text => pal.text,
         .subtle => pal.subtle,
         .muted => pal.muted,
@@ -590,7 +589,7 @@ fn paintLine(pal: *const theme.Palette, w: v.Window, y: u16, line: Line, st: ?*c
     switch (line) {
         .parts => |parts| for (parts) |p| {
             const room = if (p.end) |e| w.child(.{ .width = @min(e, w.width) }) else w;
-            _ = pal.write(room, y, p.x, p.text, style(pal, p.tone, p.bold));
+            _ = pal.write(room, y, p.x, p.text, style(pal, p.tone));
         },
         .months => {
             const s = st orelse return;
@@ -707,7 +706,7 @@ test "Session: the totals are the meter's, one row for the model; cache hit is c
     var b: m.Budget = .{};
     b = b.measured(.{ .input = 30_000, .cached = 20_000, .output = 2_000, .cost_microusd = 300_000 });
     b = b.measured(.{ .input = 11_200, .cached = 10_500, .output = 1_100, .cost_microusd = 120_000 });
-    var u: Usage = .{ .gpa = testing.allocator };
+    var u: Usage = .{};
     defer u.deinit();
     const w = try testWindow(a, 120, 14);
     try u.render(a, w, theme.palette(.main), b.usage, "gpt-6.2-sol", "gpt-6.2-sol");
@@ -730,7 +729,7 @@ test "Session: an unpriced model shows — and the catalog footnote, never a gue
     const a = ar.allocator();
     var b: m.Budget = .{};
     b = b.measured(.{ .input = 2_000, .output = 400 });
-    var u: Usage = .{ .gpa = testing.allocator };
+    var u: Usage = .{};
     const w = try testWindow(a, 80, 14);
     try u.render(a, w, theme.palette(.main), b.usage, "other-model", "other-model");
     const text = try screenText(a, w);
@@ -738,7 +737,7 @@ test "Session: an unpriced model shows — and the catalog footnote, never a gue
     try testing.expect(has(text, "—*"));
     try testing.expect(has(text, "* no price for other-model; set it in the model catalog"));
     // No response yet: no table.
-    var empty: Usage = .{ .gpa = testing.allocator };
+    var empty: Usage = .{};
     const e = try testWindow(a, 80, 8);
     try empty.render(a, e, theme.palette(.main), .{}, "m", "m");
     try testing.expect(has(try screenText(a, e), "no responses yet"));
@@ -836,7 +835,7 @@ test "Stats: the heatmap, the totals, a share per model; r cycles the range" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var u: Usage = .{ .gpa = testing.allocator };
+    var u: Usage = .{};
     defer u.deinit();
     const w = try statsWindow(a, 120, &u);
     const text = try screenText(a, w);
@@ -868,7 +867,7 @@ test "Stats below 60 columns drops the heatmap, keeps the table and cuts names b
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var u: Usage = .{ .gpa = testing.allocator };
+    var u: Usage = .{};
     defer u.deinit();
     const w = try statsWindow(a, 50, &u);
     const text = try screenText(a, w);
@@ -884,7 +883,7 @@ test "Stats says loading… until the worker delivers, and when the sessions can
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var u: Usage = .{ .gpa = testing.allocator, .tab = .stats };
+    var u: Usage = .{ .tab = .stats };
     const w = try testWindow(a, 80, 10);
     try u.render(a, w, theme.palette(.main), .{}, "m", "m");
     try testing.expect(has(try screenText(a, w), "loading…"));
@@ -993,7 +992,7 @@ test "money prints as the limits do, exact; an all-unpriced total is —" {
     const st = try Stats.create(testing.allocator, now);
     try st.add(&try salvage(a, "free", &.{response(now - 1000, 1_000, 0, 10, null)}));
     st.finish();
-    var u: Usage = .{ .gpa = testing.allocator };
+    var u: Usage = .{};
     defer u.deinit();
     u.loaded(st);
     u.tab = .stats;
@@ -1015,7 +1014,7 @@ test "Session credits the model the session started with; a resume on another mo
     const a = ar.allocator();
     var b: m.Budget = .{};
     b = b.measured(.{ .input = 100, .output = 10, .cost_microusd = 1 });
-    var u: Usage = .{ .gpa = testing.allocator };
+    var u: Usage = .{};
     const w = try testWindow(a, 100, 14);
     try u.render(a, w, theme.palette(.main), b.usage, "gpt-start", "gpt-now");
     const moved = try screenText(a, w);

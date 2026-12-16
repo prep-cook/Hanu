@@ -208,7 +208,7 @@ pub fn sessionsView(a: A, list: Sessions, ui: *View) O {
 
 /// /usage and /cost: the Session tab at once, Stats once a worker delivers it.
 pub fn usageView(a: A, ui: *View) O {
-    return .{ .kind = .usage, .a = a, .view = ui, .usage = .{ .gpa = a } };
+    return .{ .kind = .usage, .a = a, .view = ui, .usage = .{} };
 }
 
 /// The /usage panel, when it is in view.
