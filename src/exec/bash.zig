@@ -404,6 +404,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
         .tool = .{
             .call_id = opts.call_id,
             .command = spec.command,
+            .description = spec.description,
             .effective_cwd = if (background) shell.cwd else try arena.dupe(u8, cwd),
             .exit_code = if (ended == .exited) ended.exited else null,
             .timed_out = flags.timed_out,

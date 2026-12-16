@@ -373,7 +373,10 @@ pub const Call = struct { call_id: []const u8, name: []const u8 = "bash", args: 
 pub const Intent = struct {
     call_id: []const u8,
     command: []const u8 = "",
+    description: ?[]const u8 = null,
     cwd: []const u8 = "",
+
+    pub const jsonStringify = writeCallFields;
 
     /// IDs are authoritative. A legacy or partially detailed list is still locked.
     pub fn join(a: std.mem.Allocator, ids: []const []const u8, details: []const Intent) ![]const Intent {
@@ -418,6 +421,7 @@ pub const CallState = enum {
 pub const CallFact = struct {
     call_id: []const u8,
     command: []const u8,
+    description: ?[]const u8 = null,
     state: CallState,
     code: ?u8 = null,
     bytes: u64 = 0,
@@ -425,10 +429,13 @@ pub const CallFact = struct {
     archive: ?[]const u8 = null,
     log_incomplete: bool = false,
 
+    pub const jsonStringify = writeCallFields;
+
     pub fn finished(tool: ToolExec) CallFact {
         return .{
             .call_id = tool.call_id,
             .command = tool.command,
+            .description = tool.description,
             .state = tool.state(),
             .code = tool.exit_code,
             .bytes = tool.total_bytes,
@@ -479,6 +486,7 @@ pub const ModelTurn = struct {
 pub const ToolExec = struct {
     call_id: []const u8,
     command: []const u8 = "",
+    description: ?[]const u8 = null,
     effective_cwd: []const u8 = "",
     exit_code: ?u8 = null,
     timed_out: bool = false,
@@ -489,6 +497,8 @@ pub const ToolExec = struct {
     log_incomplete: bool = false,
     duration_ms: u64 = 0,
     next_shell: ?ShellSnapshot = null,
+
+    pub const jsonStringify = writeCallFields;
 
     pub fn state(tool: ToolExec) CallState {
         return CallState.terminal(tool.exit_code, tool.timed_out, tool.cancelled);

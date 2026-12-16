@@ -115,7 +115,7 @@ graph TB
 | `session_init` | Initial `ShellSnapshot`, stable launch environment fingerprint, model name, and system prompt hash |
 | `user_message` | Text plus source `prompt` or `steer` |
 | `model_turn` | `model` (the request model used for pricing), assistant text, public reasoning summary, tool calls, hashes of provider-private replay blobs, usage, `completed` / `incomplete` |
-| `tool_exec` | `call_id`, command, effective cwd, exit/timeout/cancel status, head/tail text, byte count, archive path/completeness, duration, optional next shell snapshot |
+| `tool_exec` | `call_id`, command, optional `description`, effective cwd, exit/timeout/cancel status, head/tail text, byte count, archive path/completeness, duration, optional next shell snapshot |
 | `context_edit` | `prev_hash` and new baseline `snapshot_blob` (which is also the post-edit hash) |
 | `background_result` | Host ID, origin head, branch SHA-256, terminal state/exit code, duration, observed/saved bytes, nullable relative archive path & completeness; excludes command, output, and shell state |
 
@@ -486,6 +486,8 @@ With `--json-events`, stdin accepts one object with exactly one key per line: `{
 `--json-events` reads pipes and files until EOF. It does not read terminal stdin; with `-p`, it exits after the initial turn.
 
 The first output line is `{"start":{...}}`, reporting schema, version, session ID, model, effort, role and recovered state. A fork reports `resumed:true` and the source SID in `forked_from`. Other launches report `forked_from:null`, including later resumes of the fork. If startup fails, the only record is `{"start_error":{"schema":2,"code":"MissingCredential","message":"missing credential; no request sent"}}` (example). `-p PROMPT` starts a turn immediately. Turns share one session and can reuse one WS segment. A written `result` ends the turn, before navigation or idle status. EOF lets the active turn finish and drains queued lines in order; controls emit no `result`.
+
+The `tool_call` event includes `args.description` alongside `args.command` when the call has a description.
 
 While idle, accepting a user line reserves the next turn before the controller starts it. A following cancel can cancel that turn, and a following user line is steering for it.
 

@@ -154,12 +154,15 @@ pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
                     n.* = if (n.* == .text) .{ .text = copy } else .{ .reasoning = copy };
                 },
                 .ready => |v| {
-                    if (v.args.command.len + (if (v.args.cwd) |path| path.len else 0) > 8192) {
+                    const cwd = v.args.cwd orelse "";
+                    const description = v.args.description orelse "";
+                    if (v.args.command.len + cwd.len + description.len > 8192) {
                         e.release(a);
                         return;
                     }
                     n.* = .{ .ready = .{ .call_id = try g.dupe(u8, v.call_id), .args = .{
                         .command = try g.dupe(u8, v.args.command),
+                        .description = if (v.args.description) |s| try g.dupe(u8, s) else null,
                         .timeout_s = v.args.timeout_s,
                         .cwd = if (v.args.cwd) |s| try g.dupe(u8, s) else null,
                     } } };

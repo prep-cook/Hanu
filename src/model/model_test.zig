@@ -259,6 +259,8 @@ test "pre-Wave-A history retains byte-identical context hash" {
             } },
         },
     };
+    const journal = try std.json.Stringify.valueAlloc(ar.allocator(), nodes, .{});
+    try t.expect(std.mem.find(u8, journal, "\"description\"") == null);
     const snap = try c.materialize(ar.allocator(), .{ .nodes = &nodes }, nodes[2].id, &.{});
     const golden =
         \\{"kind":"assistant","text":"","tool_calls":[{"call_id":"x","name":"bash","args":{"command":"false","timeout_s":120}}]}

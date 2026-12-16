@@ -115,7 +115,7 @@ graph TB
 | `session_init` | 初始 `ShellSnapshot`、启动环境中稳定变量的指纹、模型名和系统提示哈希 |
 | `user_message` | 文本以及来源 `prompt` 或 `steer` |
 | `model_turn` | `model`（请求中指定、用于计费的模型）、回答、公开的推理摘要、工具调用、提供方私有重放 blob 的哈希、usage、`completed` / `incomplete` |
-| `tool_exec` | `call_id`、命令、实际 cwd、退出/超时/取消状态、头尾文本、字节数、归档路径/完整性、耗时、可选下一份 shell 快照 |
+| `tool_exec` | `call_id`、命令、可选的 `description`、实际 cwd、退出/超时/取消状态、头尾文本、字节数、归档路径/完整性、耗时、可选下一份 shell 快照 |
 | `context_edit` | `prev_hash` 与新基线的 `snapshot_blob`（也是编辑后的哈希） |
 | `background_result` | 宿主 ID、来源 head、分支 SHA-256、终态/退出码、耗时、观察/保存字节、可空相对归档及完整性；不含命令、输出或 shell |
 
@@ -486,6 +486,8 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 `--json-events` 从管道或文件读取到 EOF，不读取终端 stdin。stdin 为终端且指定 `-p` 时，首轮结束后退出。
 
 首行 `{"start":{...}}` 报告协议版本、程序版本、会话 ID、模型、推理强度、角色和恢复状态。用 `--fork` 启动时，`resumed` 为 `true`，`forked_from` 为原会话 SID。其他启动方式下 `forked_from` 为 `null`，包括以后恢复该副本时。启动失败只输出 `start_error`，例如 `{"start_error":{"schema":2,"code":"MissingCredential","message":"missing credential; no request sent"}}`。`-p PROMPT` 立即启动首轮。各轮共用一个会话，可沿用同一 WS 段。写入 `result` 即结束本轮，导航和空闲状态在此之后。读到 EOF 后，Hanu 完成本轮，再按顺序处理队列；控制命令不产生 `result`。
+
+如果调用带有说明，`tool_call` 事件会在 `args.command` 之外列出 `args.description`。
 
 空闲时，接收用户消息即预定下一轮，无需等控制器启动。紧随其后的取消请求会取消该轮，用户消息则作为该轮的 Steering。
 

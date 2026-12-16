@@ -241,6 +241,7 @@ const Batch = struct {
         for (b.planned[b.results.items.len..]) |call| try calls.append(a, .{
             .call_id = call.call_id,
             .command = call.args.command,
+            .description = call.args.description,
             .state = .not_started,
         });
         return calls.items;
@@ -897,6 +898,7 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
         r.session.markIntent(b.guard, .{
             .call_id = call.call_id,
             .command = call.args.command,
+            .description = call.args.description,
             .cwd = cwd,
         }) catch |err| {
             f.cancel(r.io);
@@ -913,6 +915,7 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
             error.FileNotFound, error.NotDir, error.InvalidCommand, error.NoExecutable, error.PermissionDenied, error.AccessDenied, error.Canceled => m.ToolExec{
                 .call_id = call.call_id,
                 .command = call.args.command,
+                .description = call.args.description,
                 .effective_cwd = cwd,
                 .cancelled = err == error.Canceled,
                 .head_tail_output = @errorName(err),
@@ -2610,6 +2613,21 @@ test "256 event slots reserve terminal/control capacity; 16 steering messages" {
     try t.expect(e.data == .command and e.data.command == .cancel);
     for (0..17) |_| try r.command(.{ .steer = "hi" });
     try t.expectEqual(@as(usize, 16), r.steered);
+}
+
+test "queued tool preview owns its description" {
+    const t = std.testing;
+    var q: Mail = .{};
+    defer q.clear(t.io, t.allocator);
+    var text = "List files in the directory".*;
+    try q.post(t.io, t.allocator, .{
+        .key = .{ .epoch = .initial, .attempt = 1 },
+        .data = .{ .preview = .{ .ready = .{ .call_id = "id", .args = .{ .command = "ls", .description = &text } } } },
+    });
+    @memset(&text, 'x');
+    const e = try q.take(t.io, .model, false);
+    defer e.release(t.allocator);
+    try t.expectEqualStrings("List files in the directory", e.data.preview.ready.args.description orelse "");
 }
 
 test "latest exec preview borrows ring parts and leaves terminal slots free" {

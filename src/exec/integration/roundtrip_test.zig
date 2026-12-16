@@ -24,6 +24,7 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
     try work.createDirPath(t.io, "sub/.venv/bin");
     try work.writeFile(t.io, .{ .sub_path = "sub/.venv/bin/activate", .data = "export VIRTUAL_ENV=\"$PWD/.venv\" PATH=\"$PWD/.venv/bin:$PATH\"" });
     const start = try work.realPathFileAlloc(t.io, ".", a);
+    const description = "Set up the project environment";
     var stop = bash.Cancellation.init(false);
     {
         var s = try Store.create(t.allocator, t.io, root, .{}, .{
@@ -35,12 +36,13 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
         defer s.close();
         const guard = try s.begin(a, .human);
         var spill = Io.Writer.fixed(&.{});
-        const spec: m.CommandSpec = .{ .command =
+        const spec: m.CommandSpec = .{ .description = description, .command =
             \\cd sub && source .venv/bin/activate && unset DROP || exit 1
             \\printf '%s\n' '{"kind":"note","text":"known baseline"}' > "$HANU_CONTEXT_FILE.tmp" && mv "$HANU_CONTEXT_FILE.tmp" "$HANU_CONTEXT_FILE" || exit 2
             \\printf 'first'
         };
-        try s.markIntent(guard, .{ .call_id = "one", .command = spec.command, .cwd = start });
+        try s.markIntent(guard, .{ .call_id = "one", .command = spec.command, .description = spec.description, .cwd = start });
+        try t.expectEqualStrings(description, s.meta.intent_details[0].description orelse "");
         const result = try bash.run(a, t.io, &base, (try s.snapshot(a)).shell, spec, .{
             .cancel = &stop,
             .call_id = "one",
@@ -58,6 +60,9 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
         defer s.close();
         const pre = try s.snapshot(a);
         try t.expect(std.mem.endsWith(u8, pre.shell.cwd, "/sub"));
+        try t.expectEqualStrings(description, s.tree().nodes[3].kind.model_turn.tool_calls[0].args.description orelse "");
+        try t.expectEqualStrings(description, s.tree().nodes[4].kind.tool_exec.description orelse "");
+        try t.expect(std.mem.find(u8, pre.bytes, "\"description\":\"" ++ description ++ "\"") != null);
         const g = try s.begin(a, .human);
         const spec: m.CommandSpec = .{ .command =
             \\[[ -z ${DROP+x} && $VIRTUAL_ENV == "$PWD/.venv" && $PATH == "$VIRTUAL_ENV/bin:"* && $(<"$HANU_CONTEXT_FILE") == *'known baseline'* ]] || exit 3
