@@ -373,7 +373,7 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
         .heartbeat_ms = parsed.heartbeat_ms,
         .handoff = parsed.handoff,
         .handoff_dir = parsed.handoff_dir,
-        .handoff_note = parsed.handoff_note orelse cfg.settings.handoff_note,
+        .handoff_note = cfg.settings.handoff_note,
         .out = out,
         .err = err_writer,
     });

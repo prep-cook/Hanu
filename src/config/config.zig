@@ -129,7 +129,19 @@ const Patch = struct {
     retry: RetryPatch = .{},
 };
 
+const Source = enum { default, @"models.json", user, project, env, flag };
+
+fn keyIndex(comptime name: []const u8) usize {
+    for (keys, 0..) |key, i| if (mem.eql(u8, key.name, name)) return i;
+    @compileError("unknown setting: " ++ name);
+}
+
+fn environment(env: *const Env, comptime name: []const u8) ?[]const u8 {
+    return env.get(keys[comptime keyIndex(name)].env.?);
+}
+
 const Settings = struct {
+    sources: [keys.len]Source = @splat(.default),
     theme: []const u8 = "main",
     base_url: []const u8 = "http://127.0.0.1:8317/v1",
     api_key_env: []const u8 = "HANU_API_KEY",
@@ -148,6 +160,13 @@ const Settings = struct {
     extra_headers: []const std.http.Header = &.{},
     skills_dirs: []const []const u8 = &.{ "~/.agents/skills", ".hanu/skills" },
     retry: Retry = .{},
+
+    fn assign(s: *Settings, comptime name: []const u8, source: Source, value: anytype) void {
+        if (comptime mem.cutPrefix(u8, name, "retry.")) |sub| {
+            @field(s.retry, sub) = value;
+        } else @field(s, name) = value;
+        s.sources[comptime keyIndex(name)] = source;
+    }
 
     fn subset(comptime names: anytype, arena: Allocator, bytes: []const u8) !Patch {
         const obj = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
@@ -187,27 +206,23 @@ const Settings = struct {
         // Repo-controlled config must not choose the request destination, credentials or executable.
         if (!user) inline for (.{ "base_url", "api_key_env", "extra_headers", "aa_api_key_env", "worker_api_key_env", "mcp_servers" }) |k|
             if (@field(patch, k) != null) return error.InvalidConfig;
-        if (patch.mcp_servers) |v| s.mcp_servers = try mcp.parse(arena, v);
-        if (patch.theme.value) |name| s.theme = name;
-        if (patch.aa_api_key_env) |v| s.aa_api_key_env = v;
+        const source: Source = if (user) .user else .project;
+        if (patch.mcp_servers) |v| s.assign("mcp_servers", source, try mcp.parse(arena, v));
+        if (patch.theme.value) |name| s.assign("theme", source, name);
         layer.* = .{
             .id = patch.model orelse s.model,
             .budget = patch.context_budget.value,
             .window = patch.context_window,
             .effort = patch.reasoning_effort,
         };
-        inline for (.{ "base_url", "api_key_env", "worker_api_key_env", "model", "transport", "skills_dirs", "store", "handoff_note", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
-            if (@field(patch, k)) |v| {
-                @field(s, k) = v;
-            };
-        if (patch.extra_headers) |obj| try s.headers(arena, obj);
+        inline for (.{ "base_url", "api_key_env", "worker_api_key_env", "aa_api_key_env", "model", "transport", "skills_dirs", "store", "handoff_note", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
+            if (@field(patch, k)) |v| s.assign(k, source, v);
+        if (patch.extra_headers) |obj| try s.headers(arena, obj, source);
         inline for (@typeInfo(RetryPatch).@"struct".field_names) |k|
-            if (@field(patch.retry, k)) |v| {
-                @field(s.retry, k) = v;
-            };
+            if (@field(patch.retry, k)) |v| s.assign("retry." ++ k, source, v);
     }
 
-    fn headers(s: *Settings, a: Allocator, obj: std.json.Value) !void {
+    fn headers(s: *Settings, a: Allocator, obj: std.json.Value, source: Source) !void {
         if (obj != .object) return error.InvalidHeader;
         var list: std.ArrayList(std.http.Header) = .empty;
         try list.appendSlice(a, s.extra_headers);
@@ -227,7 +242,7 @@ const Settings = struct {
                 try list.append(a, h);
             }
         }
-        s.extra_headers = list.items;
+        s.assign("extra_headers", source, list.items);
     }
 };
 
@@ -339,12 +354,12 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     const purpose = options.purpose;
     const home = absolute(env, "HOME") orelse "";
     var s: Settings = .{};
-    var layers: [4]Layer = @splat(.{});
-    const cli = &layers[3];
+    var layers = std.EnumArray(Source, Layer).initFill(.{});
+    const cli = layers.getPtr(.flag);
     const user = location(env, "XDG_CONFIG_HOME", home, ".config/hanu");
     const config_dir = if (user) |path| try Io.Dir.path.join(arena, &.{ path.root, path.relative }) else null;
-    if (config_dir) |dir| try s.read(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" }), &layers[0], true, purpose);
-    try s.read(arena, io, project, ".hanu/config.json", &layers[1], false, purpose);
+    if (config_dir) |dir| try s.read(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" }), layers.getPtr(.user), true, purpose);
+    try s.read(arena, io, project, ".hanu/config.json", layers.getPtr(.project), false, purpose);
     if (purpose == .skills or purpose == .mcp) return .{
         .settings = s,
         .directory = .empty,
@@ -354,70 +369,75 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         .config_dir = config_dir,
         .session_root = null,
     };
-    s.base_url = env.get("HANU_BASE_URL") orelse s.base_url;
-    s.api_key_env = env.get("HANU_API_KEY_ENV") orelse s.api_key_env;
-    s.aa_api_key_env = env.get("HANU_AA_API_KEY_ENV") orelse s.aa_api_key_env;
+    const env_layer = layers.getPtr(.env);
+    if (environment(env, "base_url")) |v| s.assign("base_url", .env, v);
+    if (environment(env, "api_key_env")) |v| s.assign("api_key_env", .env, v);
+    if (environment(env, "aa_api_key_env")) |v| s.assign("aa_api_key_env", .env, v);
     if (purpose == .run or purpose == .probe) {
-        s.model = env.get("HANU_MODEL") orelse s.model;
-        layers[2].id = s.model;
-        layers[2].effort = env.get("HANU_REASONING_EFFORT");
-        if (env.get("HANU_STORE")) |v| s.store = try parseBool(v);
-        if (env.get("HANU_TRANSPORT")) |v| s.transport = try parseTransport(v);
+        if (environment(env, "model")) |v| s.assign("model", .env, v);
+        env_layer.id = s.model;
+        env_layer.effort = environment(env, "reasoning_effort");
+        if (environment(env, "store")) |v| s.assign("store", .env, try parseBool(v));
+        if (environment(env, "transport")) |v| s.assign("transport", .env, try parseTransport(v));
     }
     if (purpose == .run) {
-        s.worker_api_key_env = env.get("HANU_WORKER_API_KEY_ENV") orelse s.worker_api_key_env;
-        if (env.get("HANU_CONTEXT_WINDOW")) |v| layers[2].window = try std.fmt.parseUnsigned(u64, v, 10);
-        if (env.get("HANU_CONTEXT_BUDGET")) |v| layers[2].budget = try SoftBudget.parse(v);
-        if (env.get("HANU_THEME")) |v| s.theme = try themeName(v);
-        if (env.get("HANU_AUTO_RETRY")) |v| s.retry.enabled = try parseBool(v);
-        if (env.get("HANU_RETRY_MAX")) |v| s.retry.max_attempts = try std.fmt.parseUnsigned(u8, v, 10);
-        if (env.get("HANU_RETRY_MAX_DELAY_MS")) |v| s.retry.max_delay_ms = try std.fmt.parseUnsigned(u32, v, 10);
-        if (env.get("HANU_HANDOFF_NOTE")) |v| s.handoff_note = try parseBool(v);
-        if (env.get("HANU_WS_SOFT_TTL_S")) |v| s.ws_soft_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
-        if (env.get("HANU_WS_IDLE_TTL_S")) |v| s.ws_idle_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
+        if (environment(env, "worker_api_key_env")) |v| s.assign("worker_api_key_env", .env, v);
+        if (environment(env, "context_window")) |v| env_layer.window = try std.fmt.parseUnsigned(u64, v, 10);
+        if (environment(env, "context_budget")) |v| env_layer.budget = try SoftBudget.parse(v);
+        if (environment(env, "theme")) |v| s.assign("theme", .env, try themeName(v));
+        if (environment(env, "retry.enabled")) |v| s.assign("retry.enabled", .env, try parseBool(v));
+        if (environment(env, "retry.max_attempts")) |v| s.assign("retry.max_attempts", .env, try std.fmt.parseUnsigned(u8, v, 10));
+        if (environment(env, "retry.max_delay_ms")) |v| s.assign("retry.max_delay_ms", .env, try std.fmt.parseUnsigned(u32, v, 10));
+        if (environment(env, "handoff_note")) |v| s.assign("handoff_note", .env, try parseBool(v));
+        if (environment(env, "ws_soft_ttl_s")) |v| s.assign("ws_soft_ttl_s", .env, try std.fmt.parseUnsigned(u32, v, 10));
+        if (environment(env, "ws_idle_ttl_s")) |v| s.assign("ws_idle_ttl_s", .env, try std.fmt.parseUnsigned(u32, v, 10));
     }
-    if (env.get("HANU_EXTRA_HEADERS")) |v| try s.headers(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, v, .{}));
+    if (environment(env, "extra_headers")) |v| try s.headers(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, v, .{}), .env);
     var i: usize = 0;
     while (i < flags.len) : (i += 1) {
         const arg = flags[i];
         if (mem.eql(u8, arg, "--auto-retry") or mem.eql(u8, arg, "--no-auto-retry")) {
-            s.retry.enabled = mem.eql(u8, arg, "--auto-retry");
+            s.assign("retry.enabled", .flag, mem.eql(u8, arg, "--auto-retry"));
             continue;
         }
         if (mem.eql(u8, arg, "--store") or mem.eql(u8, arg, "--no-store")) {
-            s.store = mem.eql(u8, arg, "--store");
+            s.assign("store", .flag, mem.eql(u8, arg, "--store"));
+            continue;
+        }
+        if (mem.eql(u8, arg, "--handoff-note") or mem.eql(u8, arg, "--no-handoff-note")) {
+            s.assign("handoff_note", .flag, mem.eql(u8, arg, "--handoff-note"));
             continue;
         }
         i += 1;
         if (i >= flags.len) return if (mem.eql(u8, arg, "--theme")) error.InvalidTheme else error.MissingOptionValue;
         const v = flags[i];
         if (mem.eql(u8, arg, "--retry-max")) {
-            s.retry.max_attempts = try std.fmt.parseUnsigned(u8, v, 10);
+            s.assign("retry.max_attempts", .flag, try std.fmt.parseUnsigned(u8, v, 10));
         } else if (mem.eql(u8, arg, "--retry-max-delay-ms")) {
-            s.retry.max_delay_ms = try std.fmt.parseUnsigned(u32, v, 10);
+            s.assign("retry.max_delay_ms", .flag, try std.fmt.parseUnsigned(u32, v, 10));
         } else if (mem.eql(u8, arg, "--base-url")) {
-            s.base_url = v;
+            s.assign("base_url", .flag, v);
         } else if (mem.eql(u8, arg, "--model")) {
-            s.model = v;
+            s.assign("model", .flag, v);
         } else if (mem.eql(u8, arg, "--context-window")) {
             cli.window = try std.fmt.parseUnsigned(u64, v, 10);
         } else if (mem.eql(u8, arg, "--context-budget")) {
             cli.budget = try SoftBudget.parse(v);
         } else if (mem.eql(u8, arg, "--api-key-env")) {
-            s.api_key_env = v;
+            s.assign("api_key_env", .flag, v);
         } else if (mem.eql(u8, arg, "--theme")) {
-            s.theme = try themeName(v);
+            s.assign("theme", .flag, try themeName(v));
         } else if (mem.eql(u8, arg, "--transport")) {
-            s.transport = try parseTransport(v);
+            s.assign("transport", .flag, try parseTransport(v));
         } else if (mem.eql(u8, arg, "--reasoning-effort") or mem.eql(u8, arg, "--effort")) {
             if (cli.effort != null) return error.DuplicateOption;
             cli.effort = v;
         } else if (mem.eql(u8, arg, "--ws-soft-ttl-s")) {
-            s.ws_soft_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
+            s.assign("ws_soft_ttl_s", .flag, try std.fmt.parseUnsigned(u32, v, 10));
         } else if (mem.eql(u8, arg, "--ws-idle-ttl-s")) {
-            s.ws_idle_ttl_s = try std.fmt.parseUnsigned(u32, v, 10);
+            s.assign("ws_idle_ttl_s", .flag, try std.fmt.parseUnsigned(u32, v, 10));
         } else if (mem.eql(u8, arg, "--extra-headers")) {
-            try s.headers(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, v, .{}));
+            try s.headers(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, v, .{}), .flag);
         } else return error.UnknownOption;
     }
     cli.id = s.model;
@@ -425,14 +445,22 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     var api: provider.transport.Api = .responses;
     if (purpose == .run or purpose == .probe) {
         const entry = dir.get(s.model) orelse models.Entry{};
-        var budget = entry.context_budget orelse SoftBudget.off;
+        layers.set(.@"models.json", .{ .id = s.model, .window = entry.context_window, .budget = entry.context_budget });
+        var budget: SoftBudget = .off;
         var effort: ?[]const u8 = null;
-        s.context_window = entry.context_window orelse 0;
-        for (layers) |layer| {
+        if (entry.default_effort != null) s.sources[comptime keyIndex("reasoning_effort")] = .@"models.json";
+        for ([_]Source{ .@"models.json", .user, .project, .env, .flag }) |source| {
+            const layer = layers.get(source);
             if (!mem.eql(u8, layer.id, s.model)) continue;
-            if (layer.window) |v| s.context_window = v;
-            if (layer.budget) |v| budget = v;
-            if (layer.effort) |v| effort = v;
+            if (layer.window) |v| s.assign("context_window", source, v);
+            if (layer.budget) |v| {
+                budget = v;
+                s.sources[comptime keyIndex("context_budget")] = source;
+            }
+            if (layer.effort) |v| {
+                effort = v;
+                s.sources[comptime keyIndex("reasoning_effort")] = source;
+            }
         }
         if (purpose == .run) s.context_budget = try budget.resolve(s.context_window);
         const selected = try entry.select(effort);
@@ -487,8 +515,6 @@ pub const Key = struct {
     kind: Kind,
     /// Only user config, the environment and flags may set it (the trust boundary).
     user_only: bool = false,
-    /// Applies only when its layer's model is the final model.
-    per_model: bool = false,
 };
 
 pub const keys = [_]Key{
@@ -499,9 +525,9 @@ pub const keys = [_]Key{
     .{ .name = "mcp_servers", .kind = .servers, .user_only = true },
     .{ .name = "extra_headers", .env = "HANU_EXTRA_HEADERS", .kind = .headers, .user_only = true },
     .{ .name = "model", .env = "HANU_MODEL", .kind = .string },
-    .{ .name = "reasoning_effort", .env = "HANU_REASONING_EFFORT", .kind = .string, .per_model = true },
-    .{ .name = "context_window", .env = "HANU_CONTEXT_WINDOW", .kind = .integer, .per_model = true },
-    .{ .name = "context_budget", .env = "HANU_CONTEXT_BUDGET", .kind = .budget, .per_model = true },
+    .{ .name = "reasoning_effort", .env = "HANU_REASONING_EFFORT", .kind = .string },
+    .{ .name = "context_window", .env = "HANU_CONTEXT_WINDOW", .kind = .integer },
+    .{ .name = "context_budget", .env = "HANU_CONTEXT_BUDGET", .kind = .budget },
     .{ .name = "theme", .env = "HANU_THEME", .kind = .string },
     .{ .name = "transport", .env = "HANU_TRANSPORT", .kind = .string },
     .{ .name = "store", .env = "HANU_STORE", .kind = .boolean },
@@ -527,55 +553,15 @@ pub fn findKey(name: []const u8) ?Key {
 /// One effective value (encoded JSON) and the layer it came from.
 pub const Item = struct { key: []const u8, value: []const u8, source: []const u8 };
 
-fn rawLayer(arena: Allocator, io: Io, project: Io.Dir, path: []const u8) !?std.json.ObjectMap {
-    const bytes = project.readFileAlloc(io, path, arena, .limited(max_file)) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
-    };
-    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
-    return if (v == .object) v.object else error.InvalidConfig;
-}
-
-fn field(obj: ?std.json.ObjectMap, name: []const u8) ?std.json.Value {
-    const o = obj orelse return null;
-    const v = if (mem.cutPrefix(u8, name, "retry.")) |sub| blk: {
-        const r = o.get("retry") orelse return null;
-        if (r != .object) return null;
-        break :blk r.object.get(sub) orelse return null;
-    } else o.get(name) orelse return null;
-    return if (v == .null) null else v;
-}
-
-fn modelOf(obj: ?std.json.ObjectMap, inherited: []const u8) []const u8 {
-    const v = field(obj, "model") orelse return inherited;
-    return if (v == .string) v.string else inherited;
-}
-
 /// The value a chat run would use for every key, and which layer set it:
 /// default, models.json, user, project or env. Header values stay hidden.
 pub fn explain(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, diagnostic: ?*?CatalogDiagnostic) ![]const Item {
     const cfg = try resolve(arena, io, project, env, &.{}, .{ .purpose = .run, .diagnostic = diagnostic });
-    const user = if (cfg.config_dir) |dir| try rawLayer(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" })) else null;
-    const local = try rawLayer(arena, io, project, ".hanu/config.json");
-    const final = cfg.settings.model;
-    const user_model = modelOf(user, (Settings{}).model);
-    const local_model = modelOf(local, user_model);
-    const env_model = env.get("HANU_MODEL") orelse local_model;
-    const entry = cfg.directory.get(final) orelse models.Entry{};
-    var items: std.ArrayList(Item) = .empty;
-    for (keys) |k| {
-        var source: []const u8 = "default";
-        if ((mem.eql(u8, k.name, "context_window") and entry.context_window != null) or
-            (mem.eql(u8, k.name, "context_budget") and entry.context_budget != null) or
-            (mem.eql(u8, k.name, "reasoning_effort") and entry.default_effort != null)) source = "models.json";
-        if (field(user, k.name) != null and (!k.per_model or mem.eql(u8, user_model, final))) source = "user";
-        if (field(local, k.name) != null and (!k.per_model or mem.eql(u8, local_model, final))) source = "project";
-        if (k.env) |name| if (env.get(name) != null and (!k.per_model or mem.eql(u8, env_model, final))) {
-            source = "env";
-        };
-        try items.append(arena, .{ .key = k.name, .value = try valueText(arena, cfg.settings, k.name), .source = source });
+    const items = try arena.alloc(Item, keys.len);
+    for (keys, cfg.settings.sources, items) |key, source, *item| {
+        item.* = .{ .key = key.name, .value = try valueText(arena, cfg.settings, key.name), .source = @tagName(source) };
     }
-    return items.items;
+    return items;
 }
 
 fn valueText(a: Allocator, s: Settings, name: []const u8) ![]const u8 {
