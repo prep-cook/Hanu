@@ -89,6 +89,25 @@ test "list: skip unsupported names across pages but reject them on call" {
     try f.reaped("");
 }
 
+test "probe: read buffered lines at cutoff and retain an incomplete frame" {
+    const env = std.process.Environ.Map.init(t.allocator);
+    var cmd = mcp.Command.start(t.io);
+    var conn = try @import("stdio.zig").Connection.open(&cmd, .{
+        .argv = &.{"/bin/cat"},
+        .environ = &env,
+        .version = "1.2.3",
+    }, 30_000);
+    defer conn.close();
+    const data = "first\nsecond\npartial";
+    @memcpy(conn.buffers.rx[0..data.len], data);
+    conn.end = data.len;
+    const cutoff = conn.now();
+    try t.expectEqualStrings("first", try conn.readLine(cutoff) orelse return error.MissingLine);
+    try t.expectEqualStrings("second", try conn.readLine(cutoff) orelse return error.MissingLine);
+    try t.expect(try conn.readLine(cutoff) == null);
+    try t.expectEqualStrings("partial", conn.buffers.rx[conn.start..conn.end]);
+}
+
 test "probe: discover at five seconds still wins; initialize can win first too" {
     for ([_]Revision{ modern, november, modern }, [_]Text{ "late-modern", "late-legacy", "init-error" }) |rev, case| {
         var f = Fixture.init();
@@ -189,7 +208,7 @@ test "probe: modern errors never fall back" {
 }
 
 test "invalid frames and incomplete lists fail closed" {
-    for ([_]Text{ "probe-version", "probe-cap", "probe-invalid-init", "missing", "both", "name-type", "ping", "batch", "duplicate", "schema", "invalid-utf8" }) |case| {
+    for ([_]Text{ "probe-version", "probe-cap", "probe-invalid-init", "missing", "both", "name-type", "server-request", "batch", "duplicate", "schema", "invalid-utf8" }) |case| {
         var f = Fixture.init();
         defer f.deinit();
         const opts = try f.fault(case);

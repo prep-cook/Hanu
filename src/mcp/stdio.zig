@@ -187,13 +187,13 @@ pub const Connection = struct {
         }
     }
 
-    /// Null only at the probe timer. Preserve any partial frame for the next read.
+    /// The probe timer bounds waiting, not delivery of already buffered lines.
     pub fn readLine(self: *Connection, until: i64) !?Text {
         const fd = self.child.stdout.?.handle;
         const rx = &self.buffers.rx;
         var from = self.start;
         while (true) {
-            if (try check(self.cmd, self.deadline) >= until) return null;
+            _ = try check(self.cmd, self.deadline);
             if (std.mem.findScalarPos(u8, rx[0..self.end], from, '\n')) |nl| {
                 const line = rx[self.start..nl];
                 self.start = nl + 1;

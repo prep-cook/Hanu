@@ -73,6 +73,8 @@ def handshake():
             send(failure(2, -32601))
             send(reply(1, discovered))
         else:
+            send(dict(jsonrpc='2.0', id='pending', method='ping'))
+            assert read() == reply('pending', {})
             send(reply(2, initialized))
             request('notifications/initialized', None)
             send(reply(1, discovered))

@@ -244,9 +244,13 @@ pub const Client = struct {
                     if (method != .string or obj.contains("result") or obj.contains("error")) return error.ProtocolError;
                     if (obj.get("params")) |p| if (p != .object and p != .array) return error.ProtocolError;
                     const request_id = key orelse continue;
-                    if (self.revision == modern or probe != null) return error.ProtocolError;
                     var response: Response = .{ .id = request_id };
-                    if (eq(method.string, "ping")) response.result = .{} else response.@"error" = .{};
+                    if (eq(method.string, "ping")) {
+                        response.result = .{};
+                    } else {
+                        if (self.revision == modern or probe != null) return error.ProtocolError;
+                        response.@"error" = .{};
+                    }
                     try responses.append(self.arena, response);
                     continue;
                 }

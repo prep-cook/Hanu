@@ -101,8 +101,8 @@ elif case == 'skipped-limit':
     send(reply(idx + 1, {'tools': [dict(tool, name=str(i)) for i in range(256)]}))
 elif case == 'both':
     send(dict(failure(idx, 7), result={'tools': []}))
-elif case == 'ping':
-    send(dict(jsonrpc='2.0', id='a', method='ping'))
+elif case == 'server-request':
+    send(dict(jsonrpc='2.0', id='a', method='sampling/createMessage'))
 elif case == 'batch':
     send([reply(idx, {'tools': []})])
 elif case == 'schema':

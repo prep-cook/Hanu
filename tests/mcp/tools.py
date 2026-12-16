@@ -8,8 +8,11 @@ if case == 'list':
     send(notify)
     send(reply(400, {}))
     send(failure(str(idx), -32021))
-    if revision != modern:
-        ping = dict(jsonrpc='2.0', id='abc', method='ping')
+    ping = dict(jsonrpc='2.0', id='abc', method='ping')
+    if revision == modern:
+        send(ping)
+        assert read() == reply('abc', {})
+    else:
         other = dict(jsonrpc='2.0', id=32, method='sampling/createMessage')
         if revision == '2025-03-26':
             send([notify, ping, other])
