@@ -716,3 +716,81 @@ test "reserved credential headers cannot be supplied as extra headers" {
         try t.expectError(error.ReservedHeader, config.resolve(a, t.io, tmp.dir, &env, &.{}, .probe));
     }
 }
+
+test "MCP definitions are user-only, replaced as a unit and explained without bindings" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const key = "mcp_servers";
+    try t.expectError(error.UserOnlyKey, config.set(a, t.io, tmp.dir, &env, key, "{}", .project));
+    const servers =
+        \\{"a-2.z_":{"transport":"stdio","command":"/bin/echo","args":["$HOME",""],"env":{"TOKEN":"MCP_NOTES"}}}
+    ;
+    try config.set(a, t.io, tmp.dir, &env, key, servers, .user);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    const path = ".hanu/config.json";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{\"mcp_servers\":null}" });
+    const selected = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .mcp);
+    try t.expectEqualStrings("$HOME", selected.settings.mcp_servers[0].argv[1]);
+    const shown = item(try config.explain(a, t.io, tmp.dir, &env), key);
+    try t.expectEqualStrings("user", shown.source);
+    try t.expectEqualStrings("{\"a-2.z_\":{\"transport\":\"stdio\"}}", shown.value);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{\"mcp_servers\":{}}" });
+    try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
+    try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .mcp));
+    inline for (.{ .models, .skills, .probe }) |purpose| _ = try config.resolve(a, t.io, tmp.dir, &env, &.{}, purpose);
+    try config.set(a, t.io, tmp.dir, &env, key, "{}", .user);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{}" });
+    try t.expectEqualStrings("{}", item(try config.explain(a, t.io, tmp.dir, &env), key).value);
+}
+
+test "MCP definitions reject ambiguous and unsafe fields offline" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("XDG_CONFIG_HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const key = "mcp_servers";
+    const fields = "\"transport\":\"stdio\",\"command\":\"/bin/x\"";
+    const entry = "{" ++ fields ++ "}";
+    for ([_][]const u8{
+        "[]",
+        "null",
+        "{\"-x\":" ++ entry ++ "}",
+        "{\"" ++ "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++ "\":" ++ entry ++ "}",
+        "{\"x\":" ++ entry ++ ",\"x\":" ++ entry ++ "}",
+        "{\"x\":{}}",
+        "{\"x\":{\"command\":\"/x\"}}",
+        "{\"x\":{\"transport\":\"stdio\",\"command\":\"x\"}}",
+        "{\"x\":{\"transport\":\"http\",\"url\":\"https://example.org\"}}",
+    }) |bad| try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, key, bad, .user));
+    for ([_][]const u8{
+        "\"transport\":\"stdio\"",
+        "\"url\":null",
+        "\"other\":0",
+        "\"args\":null",
+        "\"args\":[[]]",
+        "\"args\":[\"\\n\"]",
+        "\"args\":[\"\xff\"]",
+        "\"env\":{\"T\":\"literal\"}",
+        "\"env\":{\"T\":\"MCP_X\",\"T\":\"MCP_Y\"}",
+        "\"env\":{\"T\":\"MCP_X-Y\"}",
+    }) |extra| try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, key, try a.print("{{\"x\":{{" ++ fields ++ ",{s}}}}}", .{extra}), .user));
+    for ([_][]const u8{ "PATH", "HOME", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "HANU_TEST", "3", "X=Y", "" }) |name| {
+        const bad = try a.print("{{\"x\":{{" ++ fields ++ ",\"env\":{{\"{s}\":\"MCP_KEY\"}}}}}}", .{name});
+        try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, key, bad, .user));
+    }
+    var map: std.json.ObjectMap = .empty;
+    for (0..17) |i| {
+        try map.put(a, try a.print("{d}", .{i}), try std.json.parseFromSliceLeaky(std.json.Value, a, entry, .{}));
+        const encoded = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = map }, .{});
+        if (i == 15) try config.set(a, t.io, tmp.dir, &env, key, encoded, .user);
+        if (i == 16) try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, key, encoded, .user));
+    }
+}

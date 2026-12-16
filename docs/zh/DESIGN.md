@@ -321,13 +321,18 @@ L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块
 
 `"api":"chat_completions"` 要求 `"profile":"deepseek"` 或 `"profile":"glm"`，其他 API 不接受 `profile`。这两种配置都启用 `thinking.type:"enabled"`，`reasoning_effort` 可选 `low`、`high`（默认）或 `max`。DeepSeek 发送 `stream_options.include_usage:true`。GLM 设置 `thinking.clear_thinking:false` 和 `tool_stream:true`，省略 `stream_options`。两者均发送 `stream:true`，不发送 Responses 专用字段。
 
-**信任边界（V0）**：项目可以无弹窗覆盖 Skills 目录，但不能设置 `base_url`、`api_key_env`、`worker_api_key_env`、`extra_headers` 或 `aa_api_key_env`：读取某项的命令遇到启动目录 `.hanu/config.json` 中的非 null 值即报 `InvalidConfig`，不读取该项的命令会忽略它。只有用户配置、`HANU_*` 环境变量和 CLI 参数能覆盖这些项的内建默认值；`aa_api_key_env` 和 `worker_api_key_env` 分别可用 `HANU_AA_API_KEY_ENV` 和 `HANU_WORKER_API_KEY_ENV` 覆盖，均无 CLI 参数。两个模型目录均不能设置基础 URL 或凭据。额外请求头中不得出现 `Authorization`、`x-api-key` 或 `anthropic-version`，不区分大小写。worker 密钥来源不能是保留变量，值不能为空，也不能与父进程密钥相同。使用 `HANU_WORKER_KEY` 的子进程忽略 worker 配置，不再传递密钥。缺少凭据时，`hanu -p` 输出 `SKIP`，退出码为 `77`。先审查不熟悉项目的配置，再提供凭据或运行模型；Bash 使用当前用户权限，无命令审批或内置沙箱。下列为默认配置：
+**MCP 配置。** `mcp_servers` 是仅限用户配置的映射。`config set` 整体替换，`config show` 和 `get` 只显示名称与传输方式。项目值为 `null` 时继承，其他值（包括 `{}`）均在启动进程前报错。聊天启动时离线校验定义。MCP 只从两层配置中读取这一项，无需模型凭据。
+
+每项必须指定 `"transport":"stdio"` 和绝对路径 `command`。可选的 `args`（原样传入的字符串数组）和 `env`（目标变量名到 `MCP_` 开头的变量名的映射）默认为空。变量名须符合 shell 命名规则，目标不能是 `HOME`、`PATH`，也不能以 `LD_`、`DYLD_` 或 `HANU_` 开头。拒绝未知或重复字段、控制字符和无效 UTF-8。
+
+**信任边界（V0）**：项目可以无弹窗覆盖 Skills 目录，但不能设置 `base_url`、`api_key_env`、`worker_api_key_env`、`mcp_servers`、`extra_headers` 或 `aa_api_key_env`：读取某项的命令遇到启动目录 `.hanu/config.json` 中的非 null 值即报 `InvalidConfig`，不读取该项的命令会忽略它。`mcp_servers` 只能在用户配置中设置，其他受保护的键可有环境变量或命令行参数覆盖；`aa_api_key_env` 和 `worker_api_key_env` 分别可用 `HANU_AA_API_KEY_ENV` 和 `HANU_WORKER_API_KEY_ENV` 覆盖，均无 CLI 参数。两个模型目录均不能设置基础 URL 或凭据。额外请求头中不得出现 `Authorization`、`x-api-key` 或 `anthropic-version`，不区分大小写。worker 密钥来源不能是保留变量，值不能为空，也不能与父进程密钥相同。使用 `HANU_WORKER_KEY` 的子进程忽略 worker 配置，不再传递密钥。缺少凭据时，`hanu -p` 输出 `SKIP`，退出码为 `77`。先审查不熟悉项目的配置，再提供凭据或运行模型；Bash 使用当前用户权限，无命令审批或内置沙箱。下列为默认配置：
 
 ```json
 {
   "base_url": "http://127.0.0.1:8317/v1",
   "api_key_env": "HANU_API_KEY",
   "worker_api_key_env": null,
+  "mcp_servers": {},
   "model": "gpt-5.4",
   "context_window": 0,
   "context_budget": 0,
@@ -514,6 +519,7 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | **L1 `exec/sink`** | 采集器 payload（非进程 RSS） | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | 超 `16 KiB` 或 `200` 行尽力归档原始字节；邮箱的 UTF-8 预览副本另计 |
 | **L1 `exec/bash`** | 超时 / 候选 `env_delta` | 默认 `120s`、最多 `86400s` / `64 KiB`、`512` 条 | 超时/取消按 PGID 发 TERM，再升级 KILL 并回收；delta 超限**整份候选快照作废**，保留上一份，不截断提交 |
 <<<<<<< HEAD
+| **L3 config** | `mcp_servers` | 每个配置文件 `64 KiB`，最多 `16` 个服务 | 名称须唯一并匹配 `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`。联系服务前拒绝无效定义。 |
 | **L1 `mcp`** | 参数 / 单行 / 命令累计 stdout / 嵌套 / 列表 | `64 KiB` / `1 MiB` / `4 MiB` / `128` 层 / `32` 页且最多 `256` 个工具 | 拒绝超限、非法 UTF-8 和无效 base64，不截断 JSON。 |
 | **L1 `mcp`** | 命令期限（单调时钟） | 列表 `30 秒`，调用 `60 秒`，含启动和协商 | 进度消息不延长期限。超时取消并回收，见 §3.4。 |
 | **L1 `provider`** | SSE 和 WS 上的 Responses | SSE 每行、每个事件的数据各限 `1 MiB`，每条流的事件数据合计限 `16 MiB`，输出项最多 `1,024` 个 | 超限按协议错误处理。SSE 的数据大小包括连接 `data` 字段的 LF。 |
@@ -558,7 +564,7 @@ src/
 ├── mcp/{root,rpc,stdio}.zig                                                 # L1：MCP stdio 客户端
 ├── runtime/{engine,queue,background}.zig                                    # L2：控制、邮箱与后台槽
 ├── app/{main,cli,objects,output}.zig                                        # L3：CLI 语法、对象命令、表格/JSON 输出与装配
-├── config/{config,skills,models,advisor,cache,files}.zig                    # L3：配置、模型目录与 Skills
+├── config/{config,mcp,skills,models,advisor,cache,files}.zig                # L3：配置、模型目录与 Skills
 ├── term_proto/root.zig                                                      # L3：OSC 编码
 ├── headless/root.zig                                                        # L3：纯文本 / JSONL
 └── tui/{app,region,cells,view,slash,ui,command,input,render_text,overlays,progress,todo,selection,find,pager,markdown,media,theme}.zig # L3：交互前端

@@ -321,13 +321,18 @@ Precedence from highest to lowest: **CLI flags > `HANU_*` environment variables 
 
 `"api":"chat_completions"` requires `"profile":"deepseek"` or `"profile":"glm"`. Other APIs reject `profile`. Both profiles enable `thinking.type:"enabled"` and accept `reasoning_effort` of `low`, `high` (default) or `max`. DeepSeek requests `stream_options.include_usage:true`. GLM sets `thinking.clear_thinking:false` and `tool_stream:true` and omits `stream_options`. Both use `stream:true` and omit Responses-only fields.
 
-**Trust Boundary (V0)**: Projects can silently override `skills_dirs`, but never `base_url`, `api_key_env`, `worker_api_key_env`, `extra_headers`, or `aa_api_key_env`: every command that reads one of these keys rejects a non-null value in the launch-dir `.hanu/config.json` with `InvalidConfig`; commands that do not read it ignore it. Only user config, `HANU_*` env vars, and CLI flags override their built-in defaults; `aa_api_key_env` and `worker_api_key_env` have environment overrides (`HANU_AA_API_KEY_ENV` and `HANU_WORKER_API_KEY_ENV`) but no CLI flags. Neither catalog can set the base URL or credentials. Hanu rejects `Authorization`, `x-api-key` and `anthropic-version` in extra headers, ignoring case. The worker source must name a non-reserved variable with a nonempty value different from the parent key. A child using `HANU_WORKER_KEY` ignores the worker setting and does not forward the key. Without a credential, `hanu -p` prints `SKIP` and exits `77`. Review unfamiliar project configs before supplying credentials or running models; Bash runs as the current user without approval prompts or sandboxing. Default configuration:
+**MCP configuration.** `mcp_servers` is a user-only map. `config set` replaces it, and `config show` and `get` reveal only names and transports. A project value of `null` inherits. Any other project value, including `{}`, fails before spawn. Chat validates definitions offline. MCP reads only this setting from both layers and needs no model credential.
+
+Each entry requires `"transport":"stdio"` and an absolute `command`. Optional `args` (literal strings) and `env` (target name to `MCP_` variable name) default to empty. Names in `env` use shell variable syntax. Targets cannot be `HOME`, `PATH` or start with `LD_`, `DYLD_` or `HANU_`. Reject unknown or duplicate fields, control characters and invalid UTF-8.
+
+**Trust Boundary (V0)**: Projects can silently override `skills_dirs`, but never `base_url`, `api_key_env`, `worker_api_key_env`, `mcp_servers`, `extra_headers`, or `aa_api_key_env`: every command that reads one of these keys rejects a non-null value in the launch-dir `.hanu/config.json` with `InvalidConfig`; commands that do not read it ignore it. Only user config can set `mcp_servers`. Other protected keys may have environment or flag overrides; `aa_api_key_env` and `worker_api_key_env` have environment overrides (`HANU_AA_API_KEY_ENV` and `HANU_WORKER_API_KEY_ENV`) but no CLI flags. Neither catalog can set the base URL or credentials. Hanu rejects `Authorization`, `x-api-key` and `anthropic-version` in extra headers, ignoring case. The worker source must name a non-reserved variable with a nonempty value different from the parent key. A child using `HANU_WORKER_KEY` ignores the worker setting and does not forward the key. Without a credential, `hanu -p` prints `SKIP` and exits `77`. Review unfamiliar project configs before supplying credentials or running models; Bash runs as the current user without approval prompts or sandboxing. Default configuration:
 
 ```json
 {
   "base_url": "http://127.0.0.1:8317/v1",
   "api_key_env": "HANU_API_KEY",
   "worker_api_key_env": null,
+  "mcp_servers": {},
   "model": "gpt-5.4",
   "context_window": 0,
   "context_budget": 0,
@@ -513,6 +518,7 @@ Token counts and `cost_microusd` cover this turn's attempts. Both `limit` and `r
 | **L1 `exec/turn_diff`** | File size / patch / total patches / list | `1 MiB` per side / `64 KiB` / `256 KiB` / `200` files and `64 KiB` each for raw and encoded metadata | Compare oversized dirty files by size, modification time and executable bit. Mark changes `unknown`. Omit content for large or binary files. Keep counts on patch overflow and only complete entries on list overflow. |
 | **L1 `exec/sink`** | Collector payload (not process RSS) | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | Beyond `16 KiB` or `200` lines best-effort archives raw bytes; mailbox UTF-8 preview copies counted separately |
 | **L1 `exec/bash`** | Timeout / candidate `env_delta` | Default `120 s`, max `86400 s` / `64 KiB`, `512` entries | Timeout/cancel sends `SIGTERM(-pgid)`, escalates to `SIGKILL` and reaps; delta overflow **discards the entire candidate snapshot**, keeping the previous one without truncation |
+| **L3 config** | `mcp_servers` | `64 KiB` per config file, `16` servers | Require distinct names matching `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`. Reject invalid definitions before contact. |
 | **L1 `mcp`** | Arguments / line / command stdout / nesting / list | `64 KiB` / `1 MiB` / `4 MiB` / `128` levels / `32` pages and `256` tools | Reject overflow, invalid UTF-8 and malformed base64. Never truncate JSON. |
 | **L1 `mcp`** | Monotonic command deadline | List `30 s`, call `60 s`, including spawn and negotiation | Progress never extends the deadline. Cancel and reap (§3.4). |
 | **L1 `provider`** | Responses over SSE and WS, Chat over SSE | `1 MiB` per SSE line and per event payload, `16 MiB` of payloads per stream, `1,024` output items | Reject oversized input as a protocol error. SSE payload size includes the LF separators between `data` fields. |
@@ -554,7 +560,7 @@ src/
 ├── mcp/{root,rpc,stdio}.zig                                                 # L1: MCP over stdio
 ├── runtime/{engine,queue,background}.zig                                    # L2: control plane, mailbox & background slots
 ├── app/{main,cli,objects,output}.zig                                        # L3: CLI grammar, object commands, table/JSON output & wiring
-├── config/{config,skills,models,advisor,cache,files}.zig                    # L3: config, model catalog & Skills
+├── config/{config,mcp,skills,models,advisor,cache,files}.zig                # L3: config, model catalog & Skills
 ├── term_proto/root.zig                                                      # L3: OSC encoding
 ├── headless/root.zig                                                        # L3: plain text / JSONL frontend
 └── tui/{app,region,cells,view,slash,ui,command,input,render_text,overlays,progress,todo,selection,find,pager,markdown,media,theme}.zig # L3: interactive frontend

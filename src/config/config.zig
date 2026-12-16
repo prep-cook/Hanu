@@ -11,6 +11,7 @@ pub const advisor = @import("advisor.zig");
 pub const models = @import("models.zig");
 
 pub const default_aa_env = "ARTIFICIAL_ANALYSIS_API_KEY";
+pub const mcp = @import("mcp.zig");
 pub const skills = @import("skills.zig");
 
 const provider = @import("hanu_provider");
@@ -121,6 +122,7 @@ const Patch = struct {
     handoff_note: ?bool = null,
     ws_soft_ttl_s: ?u32 = null,
     ws_idle_ttl_s: ?u32 = null,
+    mcp_servers: ?std.json.Value = null,
     extra_headers: ?std.json.Value = null,
     skills_dirs: ?[]const []const u8 = null,
     retry: RetryPatch = .{},
@@ -141,6 +143,7 @@ const Settings = struct {
     handoff_note: bool = false,
     ws_soft_ttl_s: u32 = provider.segment.default_soft_s,
     ws_idle_ttl_s: u32 = provider.segment.default_idle_s,
+    mcp_servers: []const mcp.Server = &.{},
     extra_headers: []const std.http.Header = &.{},
     skills_dirs: []const []const u8 = &.{ "~/.agents/skills", ".hanu/skills" },
     retry: Retry = .{},
@@ -173,15 +176,17 @@ const Settings = struct {
         const patch = switch (purpose) {
             .run => std.json.parseFromSliceLeaky(Patch, arena, bytes, .{}),
             .models => subset(.{ "base_url", "api_key_env", "aa_api_key_env", "extra_headers" }, arena, bytes),
+            .mcp => subset(.{"mcp_servers"}, arena, bytes),
             .skills => subset(.{"skills_dirs"}, arena, bytes),
             .probe => subset(.{ "base_url", "api_key_env", "extra_headers", "model", "transport", "reasoning_effort", "store" }, arena, bytes),
         } catch |err| switch (err) {
             error.InvalidEnumTag => return error.InvalidConfig,
             else => return err,
         };
-        // Repo-controlled config must not choose the request destination, key, or headers.
-        if (!user) inline for (.{ "base_url", "api_key_env", "extra_headers", "aa_api_key_env", "worker_api_key_env" }) |k|
+        // Repo-controlled config must not choose the request destination, credentials or executable.
+        if (!user) inline for (.{ "base_url", "api_key_env", "extra_headers", "aa_api_key_env", "worker_api_key_env", "mcp_servers" }) |k|
             if (@field(patch, k) != null) return error.InvalidConfig;
+        if (patch.mcp_servers) |v| s.mcp_servers = try mcp.parse(arena, v);
         if (patch.theme.value) |name| s.theme = name;
         if (patch.aa_api_key_env) |v| s.aa_api_key_env = v;
         layer.* = .{
@@ -309,7 +314,7 @@ fn absolute(env: *const Env, key: []const u8) ?[]const u8 {
     return if (Io.Dir.path.isAbsolute(v)) v else null;
 }
 
-const Purpose = enum { run, probe, skills, models };
+const Purpose = enum { run, probe, skills, models, mcp };
 const max_file = 64 * 1024;
 
 fn location(env: *const Env, key: []const u8, home: []const u8, fallback: []const u8) ?files.Path {
@@ -326,7 +331,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     const config_dir = if (user) |path| try Io.Dir.path.join(arena, &.{ path.root, path.relative }) else null;
     if (config_dir) |dir| try s.read(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" }), &layers[0], true, purpose);
     try s.read(arena, io, project, ".hanu/config.json", &layers[1], false, purpose);
-    if (purpose == .skills) return .{
+    if (purpose == .skills or purpose == .mcp) return .{
         .settings = s,
         .directory = .empty,
         .cache_dir = null,
@@ -459,7 +464,7 @@ pub fn sessionRoot(arena: Allocator, io: Io, project: Io.Dir, env: *const Env) !
     return try Io.Dir.path.join(arena, &.{ dir, "hanu/sessions", &std.fmt.bytesToHex(digest, .lower) });
 }
 
-pub const Kind = enum { string, integer, budget, float, boolean, list, headers };
+pub const Kind = enum { string, integer, budget, float, boolean, list, headers, servers };
 
 /// Every settable key, with its environment variable. Nested keys use a dot.
 pub const Key = struct {
@@ -477,6 +482,7 @@ pub const keys = [_]Key{
     .{ .name = "api_key_env", .env = "HANU_API_KEY_ENV", .kind = .string, .user_only = true },
     .{ .name = "worker_api_key_env", .env = "HANU_WORKER_API_KEY_ENV", .kind = .string, .user_only = true },
     .{ .name = "aa_api_key_env", .env = "HANU_AA_API_KEY_ENV", .kind = .string, .user_only = true },
+    .{ .name = "mcp_servers", .kind = .servers, .user_only = true },
     .{ .name = "extra_headers", .env = "HANU_EXTRA_HEADERS", .kind = .headers, .user_only = true },
     .{ .name = "model", .env = "HANU_MODEL", .kind = .string },
     .{ .name = "reasoning_effort", .env = "HANU_REASONING_EFFORT", .kind = .string, .per_model = true },
@@ -563,6 +569,7 @@ fn valueText(a: Allocator, s: Settings, name: []const u8) ![]const u8 {
         inline for (@typeInfo(RetryPatch).@"struct".field_names) |f| if (mem.eql(u8, f, sub)) return std.json.Stringify.valueAlloc(a, @field(s.retry, f), .{});
         unreachable;
     }
+    if (mem.eql(u8, name, "mcp_servers")) return mcp.summary(a, s.mcp_servers);
     if (mem.eql(u8, name, "extra_headers")) {
         var hidden: std.json.ObjectMap = .empty;
         for (s.extra_headers) |h| try hidden.put(a, h.name, .{ .string = "<hidden>" });
@@ -627,8 +634,9 @@ fn parseValue(a: Allocator, k: Key, text: []const u8) !std.json.Value {
             break :blk .{ .number_string = text };
         },
         .boolean => .{ .bool = parseBool(text) catch return error.InvalidConfig },
-        .list, .headers => blk: {
+        .list, .headers, .servers => blk: {
             const v = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch return error.InvalidConfig;
+            if (k.kind == .servers) _ = try mcp.parse(a, v);
             const want: std.meta.Tag(std.json.Value) = if (k.kind == .list) .array else .object;
             if (std.meta.activeTag(v) != want) return error.InvalidConfig;
             break :blk v;
