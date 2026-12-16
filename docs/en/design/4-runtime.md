@@ -4,7 +4,7 @@ Workers post events to one bounded mailbox in `runtime/queue.zig`. Only `engine.
 
 **Turn ownership**
 
-One headless JSON controller calls `Runtime.run` and `drainCommands`, resets the turn meter and numbers turns. When the runtime has no more work, the controller takes steering from the front of the queue so late input can extend the same turn. Under the input lock, it writes `result` and clears the active flag. Pending navigation then runs in order. `reconciled` follows `result`.
+One headless JSON controller calls `Runtime.run` and `drainCommands`, resets the turn meter and numbers turns. After a successful run, if no cancel is pending, the controller calls `takeSteering()` under the turn lock. Leading steering extends the same turn. Once the controller fixes the outcome, input during export belongs to the next turn. Under the input lock, it writes `result` and clears the active flag. Pending navigation then runs in order. `reconciled` follows `result`.
 
 Turn file capture requires `Options.record_files` or `Observer.files`:
 
@@ -63,7 +63,7 @@ For headless JSON, the first idle user line reserves a turn. Active steering use
 - `--max-turns` / `HANU_MAX_TURNS`: 1–10000 completed responses.
 - `--max-cost` / `HANU_MAX_COST`: positive USD with up to six decimal places.
 - `--timeout` / `HANU_TIMEOUT`: positive integer followed by `s`, `m`, `h`, `d` or `w`. Include idle time.
-- `--hard-limits` / `HANU_HARD_LIMITS` (`1` or `0`): enforce caps instead of relying on notices.
+- `--hard-limits` / `HANU_HARD_LIMITS` (`1` or `0`).
 
 By default the last tool receipt carries one combined notice for each newly reached set of limits. Only publication counts. If the notice would exceed 8 MiB, omit it and retry on the next receipt.
 

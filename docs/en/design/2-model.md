@@ -60,7 +60,7 @@ Batch-end `[context edit rejected: …]` uses the synchronous diagnostic format.
 
 ### 2.3 FreeHand Minimal Prompt & Dual-View Meter
 
-At session creation and on every request, `model/prompt.zig` builds the header in this order: `start_dir`, `os`, `shell`, instructions, Skills index. `start_dir` is the root `session_init.initial_shell.cwd`, not the current directory. `--resume` preserves that root and the original `prompt_hash`. Version or Skills changes can alter the header. A stable header cannot guarantee upstream cache hits.
+At creation or resume the runtime calls `model/prompt.zig` once and reuses `r.prompt` for each request. Header order: `start_dir`, `os`, `shell`, instructions, Skills index. `start_dir` is the root `session_init.initial_shell.cwd`, not the current directory. `--resume` preserves that root and the original `prompt_hash`. Version or Skills changes can alter the header. A stable header cannot guarantee upstream cache hits.
 
 The only tool is `bash(command, timeout_s?, cwd?, description?)`. Agent and Advisor always follow the Bash paragraph with `Run hanu mcp ls in Bash to discover available MCP servers and tools.` This release changes the prefix once. Even with no servers, the line stays. Adding or removing servers changes neither prompt nor `bash` schema. Configured server names never enter the prefix. The model runs the CLI ([§5.1](5.1-config.md#51-minimal-configuration-configzig-essential-keys--retry-block-only)) through Bash to discover tools.
 
