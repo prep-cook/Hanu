@@ -1764,6 +1764,7 @@ test "100 interleaved registrations, cancellations and settlements reuse only fo
 test "fork takes only the published prefix and its assets across branches without touching the writer" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
+    var failure: S.ForkFailure = .{};
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -1820,8 +1821,7 @@ test "fork takes only the published prefix and its assets across branches withou
     const paths = [_][]const u8{ "meta.json", "session.jsonl", "working/context.jsonl", "agents/run/child.json", path, bg, try a.print("blobs/{s}", .{secret.hex()}), try a.print("blobs/{s}", .{m.BlobHash.of(note).hex()}) };
     var before: [paths.len]fs.Read = undefined;
     for (paths, &before) |p, *r| r.* = try fs.bounded(a, t.io, src, p, 65536);
-    const origin = try S.fork(t.allocator, t.io, src, dst);
-    defer t.allocator.free(origin.session);
+    try S.fork(t.allocator, t.io, src, "live", dst, &failure);
     for (paths, before) |p, r| try t.expectEqualDeep(r, try fs.bounded(a, t.io, src, p, 65536));
     try S.verify(t.allocator, t.io, dst);
     const copy = try S.readMeta(a, t.io, dst);
@@ -1853,6 +1853,7 @@ test "fork refuses live and unknown effects, never acknowledging them" {
     for ([_]bool{ false, true }) |background| {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
+        var failure: S.ForkFailure = .{};
         const dst = try tmp.dir.createDirPathOpen(t.io, "copy", .{});
         defer dst.close(t.io);
         var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
@@ -1860,14 +1861,14 @@ test "fork refuses live and unknown effects, never acknowledging them" {
         if (background) s.claim(try register(&s, a, null)) else try s.markIntent(try s.begin(a, .human), .{ .call_id = "active" });
         const before = try fs.bounded(a, t.io, tmp.dir, "meta.json", 8192);
         try t.expect(!s.unknown());
-        try t.expectError(error.UnsettledEffects, S.fork(t.allocator, t.io, tmp.dir, dst));
+        try t.expectError(error.UnsettledEffects, S.fork(t.allocator, t.io, tmp.dir, "source", dst, &failure));
         s.close();
-        try t.expectError(error.UnsettledEffects, S.fork(t.allocator, t.io, tmp.dir, dst));
+        try t.expectError(error.UnsettledEffects, S.fork(t.allocator, t.io, tmp.dir, "source", dst, &failure));
         try t.expectEqualDeep(before, try fs.bounded(a, t.io, tmp.dir, "meta.json", 8192));
     }
 }
 
-test "fork refuses a short archive or missing blob and removes only its new directory" {
+test "fork identifies a short archive and refuses a missing blob" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -1887,17 +1888,21 @@ test "fork refuses a short archive or missing blob and removes only its new dire
         .{ .model_turn = .{ .opaque_blobs = &.{h}, .tool_calls = &.{.{ .call_id = "tool", .args = .{ .command = "true" } }} } },
         .{ .tool_exec = .{ .call_id = "tool", .spill_path = path, .total_bytes = 6 } },
     }, 0);
-    try t.expectError(error.ArchiveSizeMismatch, S.inventory.createSession(a, t.io, tmp.dir, "copy", null, src));
-    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "copy", .{}));
-    try t.expectError(error.PathAlreadyExists, S.inventory.createSession(a, t.io, tmp.dir, "source", null, src));
+    const dst = try tmp.dir.createDirPathOpen(t.io, "copy", .{});
+    defer dst.close(t.io);
+    var failure: S.ForkFailure = .{};
+    try t.expectError(error.ArchiveSizeMismatch, S.fork(t.allocator, t.io, src, "source", dst, &failure));
+    try t.expectEqualStrings(path, failure.path[0..failure.len]);
     try s.blobs.deleteFile(t.io, &h.hex());
-    try t.expectError(error.FileNotFound, S.inventory.createSession(a, t.io, tmp.dir, "copy", null, src));
-    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "copy", .{}));
+    const other = try tmp.dir.createDirPathOpen(t.io, "other", .{});
+    defer other.close(t.io);
+    try t.expectError(error.FileNotFound, S.fork(t.allocator, t.io, src, "source", other, &failure));
 }
 
 test "fork without a watermark keeps all complete records but still verifies their hashes" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
+    var failure: S.ForkFailure = .{};
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -1910,11 +1915,13 @@ test "fork without a watermark keeps all complete records but still verifies the
     try fs.atomic(t.io, s.dir, "meta.json", try std.json.Stringify.valueAlloc(a, meta, .{}));
     const bytes = try s.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
     try s.journal.writePositionalAll(t.io, "partial", bytes.len);
-    const copy = try S.inventory.createSession(a, t.io, tmp.dir, "copy", null, tmp.dir);
-    defer copy.dir.close(t.io);
-    try t.expectEqualStrings(bytes, try copy.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
-    try t.expectEqual(null, (try S.readMeta(a, t.io, copy.dir)).record_tip);
+    const copy = try tmp.dir.createDirPathOpen(t.io, "copy", .{});
+    defer copy.close(t.io);
+    try S.fork(t.allocator, t.io, tmp.dir, "source", copy, &failure);
+    try t.expectEqualStrings(bytes, try copy.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
+    try t.expectEqual(null, (try S.readMeta(a, t.io, copy)).record_tip);
     try s.journal.writePositionalAll(t.io, "HELLO", std.mem.find(u8, bytes, "hello").?);
-    try t.expectError(error.RecordHashMismatch, S.inventory.createSession(a, t.io, tmp.dir, "bad", null, tmp.dir));
-    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "bad", .{}));
+    const bad = try tmp.dir.createDirPathOpen(t.io, "bad", .{});
+    defer bad.close(t.io);
+    try t.expectError(error.RecordHashMismatch, S.fork(t.allocator, t.io, tmp.dir, "source", bad, &failure));
 }

@@ -263,6 +263,19 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, git: m.GitLaunch, base_env_hash: m.Blo
     return s;
 }
 
+/// Check the immutable first record before reserving a fork, without locking the writer.
+pub fn checkEnvironment(a: A, io: Io, dir: Io.Dir, hash: m.BlobHash) !void {
+    var s = try handles(a, io, dir, .inspect);
+    defer s.close();
+    _ = try s.scanJournal(a, .root, null);
+    try s.checkRoot(hash);
+}
+
+fn checkRoot(s: *const Session, hash: ?m.BlobHash) !void {
+    if (s.nodes.items.len == 0) return error.MissingSessionInit;
+    if (hash) |h| if (!s.nodes.items[0].kind.session_init.base_env_hash.eql(h)) return error.BaseEnvironmentMismatch;
+}
+
 /// Recovery's checks of a stored session, without repairing anything. A null base hash
 /// skips the one check that depends on the caller's environment.
 fn validate(s: *Session, a: A, tmp: A, meta: Meta, base_env_hash: ?m.BlobHash) !struct {
@@ -272,8 +285,7 @@ fn validate(s: *Session, a: A, tmp: A, meta: Meta, base_env_hash: ?m.BlobHash) !
     epoch: m.Epoch,
 } {
     const scan = try s.scanJournal(a, null, null);
-    if (s.nodes.items.len == 0) return error.MissingSessionInit;
-    if (base_env_hash) |h| if (!s.nodes.items[0].kind.session_init.base_env_hash.eql(h)) return error.BaseEnvironmentMismatch;
+    try s.checkRoot(base_env_hash);
     s.meta = meta;
     if (meta.record_tip) |tip| if (!s.recordEnd(tip)) return error.InvalidMeta;
     var excluded: std.ArrayList(m.NodeId) = .empty;
@@ -317,9 +329,15 @@ pub fn verify(a: A, io: Io, dir: Io.Dir) !void {
     _ = try s.validate(a, ar.allocator(), try readMeta(s.meta_mem.allocator(), io, s.dir), null);
 }
 
-/// Copy one publication without locking the writer. The caller owns the new
-/// directory (including cleanup on failure) and the returned session string.
-pub fn fork(a: A, io: Io, src: Io.Dir, dst: Io.Dir) !Fork {
+/// Retain the validated relative path for the launcher's single diagnostic.
+pub const ForkFailure = struct {
+    path: [Io.Dir.max_path_bytes]u8 = undefined,
+    len: usize = 0,
+};
+
+/// Copy one publication without locking the writer. The launcher owns the
+/// new directory until the frontend starts, including cleanup on failure.
+pub fn fork(a: A, io: Io, src: Io.Dir, sid: []const u8, dst: Io.Dir, failure: *ForkFailure) !void {
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
     var meta = try readMeta(ar.allocator(), io, src);
@@ -327,23 +345,18 @@ pub fn fork(a: A, io: Io, src: Io.Dir, dst: Io.Dir) !Fork {
 
     var dest = try handles(a, io, dst, .create);
     defer dest.close();
-    try dest.copyPrefix(src, meta);
-    const path = try src.realPathFileAlloc(io, ".", ar.allocator());
-    const origin: Fork = .{ .session = try a.dupe(u8, Io.Dir.path.basename(path)), .head = meta.head };
-    errdefer a.free(origin.session);
-    meta.fork = origin;
+    try dest.copyPrefix(src, meta, failure);
+    meta.fork = .{ .session = sid, .head = meta.head };
     meta.setGit(.{});
     try dest.writeMeta(meta);
     try verify(a, io, dst);
-    return origin;
 }
 
 // Release the source tree before verify loads the destination tree.
-fn copyPrefix(dest: *Session, src: Io.Dir, meta: Meta) !void {
+fn copyPrefix(dest: *Session, src: Io.Dir, meta: Meta, failure: *ForkFailure) !void {
     var source = try handles(dest.gpa, dest.io, src, .inspect);
     defer source.close();
     source.meta = meta;
-    if (source.unknown()) return error.UnsettledEffects;
     // Meta follows journal sync. Its record_tip, not the selected head or EOF,
     // fixes the stable prefix across all branches, including unpublished holes.
     _ = try source.scanJournal(dest.gpa, meta.record_tip, dest.journal);
@@ -352,8 +365,8 @@ fn copyPrefix(dest: *Session, src: Io.Dir, meta: Meta) !void {
     for (source.nodes.items) |node| switch (node.kind) {
         .model_turn => |turn| for (turn.opaque_blobs) |h| try source.linkBlob(dest, h),
         .context_edit => |edit| try source.linkBlob(dest, edit.snapshot_blob),
-        .tool_exec => |tool| if (tool.spill_path) |path| try source.copyArchive(dest, path, tool.total_bytes),
-        .background_result => |bg| if (bg.archive) |path| try source.copyArchive(dest, path, bg.saved_bytes),
+        .tool_exec => |tool| if (tool.spill_path) |path| try source.copyArchive(dest, path, tool.total_bytes, failure),
+        .background_result => |bg| if (bg.archive) |path| try source.copyArchive(dest, path, bg.saved_bytes, failure),
         else => {},
     };
     // context_hash identifies a projection, not necessarily a stored blob.
@@ -381,7 +394,7 @@ fn linkBlob(s: *const Session, dst: *Session, h: m.BlobHash) !void {
     if (s.meta.context_hash.eql(h)) s.gpa.free(try dst.getBlob(s.gpa, h));
 }
 
-fn copyArchive(s: *const Session, dst: *Session, path: []const u8, size: u64) !void {
+fn copyArchive(s: *const Session, dst: *Session, path: []const u8, size: u64, failure: *ForkFailure) !void {
     const io = s.io;
     const input = try s.openArchive(path);
     defer input.close(io);
@@ -401,7 +414,7 @@ fn copyArchive(s: *const Session, dst: *Session, path: []const u8, size: u64) !v
         offset += n;
     }
     if (offset != size or try input.length(io) != size) {
-        std.log.warn("archive size mismatch: {s}/{s}", .{ sub, leaf });
+        failure.len = (try std.fmt.bufPrint(&failure.path, "{s}/{s}", .{ sub, leaf })).len;
         return error.ArchiveSizeMismatch;
     }
     try output.sync(io);

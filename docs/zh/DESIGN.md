@@ -209,7 +209,9 @@ graph TB
 
 `hanu --resume SID --fork` 从原会话已发布的历史新建会话。`-c --fork` 选择本目录最新的完整会话，包括正在运行的会话，跳过尚未发布元数据的副本。两种方式都不写入原会话，也不锁定其日志。原会话有未决前台命令、`pending_bg` 或结果未知的操作时，Hanu 拒绝复制。请等操作结束，或在核实外部影响后到原会话执行 `/ack-effects`。
 
-Hanu 以一次读取的 `meta.json` 为准，逐批校验并复制日志，直到包含 `record_tip` 的批次，即使当前 `head` 更早。没有 `record_tip` 时只复制到最后一个完整行。副本保留各分支的头、当前分支及其头、epoch、`context_hash`、`record_tip` 和 `unpublished`。Hanu 复制所有分支引用的归档并核对大小。不可变的 blob 优先用硬链接，不能链接时复制，再校验哈希。若基线没有单独存为 blob，则从历史重建。副本通过校验后才进入常规恢复流程。复制或校验失败时只删除新目录。
+创建新目录前，Hanu 按恢复会话时的规则核对原会话的启动环境指纹。Hanu 以一次读取的 `meta.json` 为准，逐批校验并复制日志，直到包含 `record_tip` 的批次，即使当前 `head` 更早。没有 `record_tip` 时只复制到最后一个完整行。副本保留各分支的头、当前分支及其头、epoch、`context_hash`、`record_tip` 和 `unpublished`。Hanu 复制所有分支引用的归档并核对大小。不可变的 blob 优先用硬链接，不能链接时复制，再校验哈希。若基线没有单独存为 blob，则从历史重建。副本通过校验后才进入常规恢复流程。
+
+复制、校验、恢复或前端启动失败时，Hanu 只删除本次新建的目录。错误信息包含原因和会话 ID。使用 `--json-events` 时只输出一条 `start_error`。启动成功后，即使某轮失败，仍可恢复副本。
 
 新会话在 `meta.json` 中用 `fork: {"session":"SID","head":N}` 记录来源，有独立的 SID 和 `prompt_cache_key`。`-n` 和 `--session-id` 指定新会话的名称和 ID。Git 字段取自本次启动时的探测结果，不沿用原会话的值。原会话的 worker 属于原来那次运行，因此不复制 `agents/` 用量账本。
 

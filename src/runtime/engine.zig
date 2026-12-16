@@ -78,6 +78,9 @@ pub const taskCli = Store.Handoff.cli;
 pub const taskRequest = m.task.request;
 pub const Identity = Store.Identity;
 pub const inspectIdentity = Store.inspectIdentity;
+pub const checkEnvironment = Store.checkEnvironment;
+pub const ForkFailure = Store.ForkFailure;
+pub const fork = Store.fork;
 pub const worktreeRoot = project_instructions.worktreeRoot;
 pub const fingerprint = exec.snapshot.fingerprint;
 pub const baseEnvironment = exec.snapshot.baseEnvironment;
@@ -326,8 +329,13 @@ retry_buf: [160]u8 = undefined,
 provider_error: ?[]const u8 = null,
 budget: m.Budget,
 
+pub fn baseHash(a: A, base: *const std.process.Environ.Map, identity: Identity, legacy: ?m.BlobHash) !m.BlobHash {
+    if (identity.env_hash_version == 1) return legacy orelse error.BaseEnvironmentMismatch;
+    return fingerprint(a, base);
+}
+
 pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd: []const u8, opts: Options, resuming: bool, observer: Observer) !Runtime {
-    const hash = if (opts.identity.env_hash_version == 1) opts.legacy_hash orelse return error.BaseEnvironmentMismatch else try fingerprint(a, base);
+    const hash = try baseHash(a, base, opts.identity, opts.legacy_hash);
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
     const git = exec.gitLaunch(ar.allocator(), io, base, cwd) catch m.GitLaunch{};
@@ -4192,6 +4200,7 @@ test "a fork recovers under a fresh session id and provider cache key" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
+    var failure: ForkFailure = .{};
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const src = try tmp.dir.createDirPathOpen(t.io, ledgerOpts.session_id, .{});
@@ -4199,14 +4208,14 @@ test "a fork recovers under a fresh session id and provider cache key" {
     const env = std.process.Environ.Map.init(t.allocator);
     var source = try init(t.allocator, t.io, src, &env, "/", ledgerOpts, false, .{});
     defer source.deinit();
-    const copy = try inventory.createSession(ar.allocator(), t.io, tmp.dir, null, "trial", src);
-    defer copy.dir.close(t.io);
     var opts = ledgerOpts;
-    opts.session_id = copy.id;
-    var child = try init(t.allocator, t.io, copy.dir, &env, "/", opts, true, .{});
+    opts.session_id = try inventory.newId(ar.allocator(), t.io);
+    const copy = try tmp.dir.createDirPathOpen(t.io, opts.session_id, .{});
+    defer copy.close(t.io);
+    try fork(t.allocator, t.io, src, ledgerOpts.session_id, copy, &failure);
+    var child = try init(t.allocator, t.io, copy, &env, "/", opts, true, .{});
     defer child.deinit();
     try t.expect(!std.mem.eql(u8, child.opts.session_id, source.opts.session_id));
-    try t.expectEqualStrings(copy.id, child.link.opts.session_id.?);
+    try t.expectEqualStrings(opts.session_id, child.link.opts.session_id.?);
     try t.expectEqualStrings(source.opts.session_id, child.session.meta.fork.?.session);
-    try t.expectEqualStrings("trial", (try inventory.readName(ar.allocator(), t.io, copy.dir)).?);
 }

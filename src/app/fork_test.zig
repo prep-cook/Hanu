@@ -45,7 +45,50 @@ const Project = struct {
         try t.expect(std.mem.find(u8, r.stderr, e.message) != null);
         try t.expectEqual(1, std.mem.count(u8, r.stderr, "error:"));
     }
+
+    fn absent(p: *const Project) !void {
+        try t.expectError(error.FileNotFound, p.dir.statFile(t.io, try p.a.print("{s}/copy", .{p.sessions}), .{}));
+    }
 };
+
+test "fork rejects a changed base before reserving the destination" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var p = try Project.init(ar.allocator(), tmp.dir);
+    try p.env.put("PATH", "/changed");
+    try p.failure(&fork, 1, "BaseEnvironmentMismatch", "session source");
+    try p.absent();
+    try tmp.dir.createDir(t.io, try p.a.print("{s}/copy", .{p.sessions}), .default_dir);
+    try p.failure(&fork, 1, "BaseEnvironmentMismatch", "session source");
+}
+
+test "fork removes the copy when transport initialization fails after recovery" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var p = try Project.init(ar.allocator(), tmp.dir);
+    try p.env.put("HANU_API_KEY", "invalid key");
+    try p.failure(&fork, 1, "InvalidCredential", "copy");
+    try p.absent();
+    try p.env.put("HANU_API_KEY", "fixture");
+    _ = try p.run(&fork, 0);
+}
+
+test "fork startup names the colliding destination and the unreadable source" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    _ = try p.run(&fork, 0);
+    try p.failure(&fork, 1, "PathAlreadyExists", "copy");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = try p.a.print("{s}/source/meta.json", .{p.sessions}), .data = "{" });
+    try p.failure(&fork, 1, "InvalidMeta", "source");
+    _ = try p.run(&.{ "--resume", "copy", "--json-events" }, 0);
+}
 
 test "-C --fork rejects another worktree and gives the original project's handoff command" {
     var tmp = t.tmpDir(.{});
@@ -100,4 +143,41 @@ fn expectForkKey(listener: *std.Io.net.Server) !void {
     const row = try std.json.parseFromSlice(struct { prompt_cache_key: Text }, t.allocator, body, .{ .ignore_unknown_fields = true });
     defer row.deinit();
     try t.expectEqualStrings("copy", row.value.prompt_cache_key);
+}
+
+test "fork reports an invalid source journal without leaving a directory" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    const path = try p.a.print("{s}/source/session.jsonl", .{p.sessions});
+    const file = try tmp.dir.openFile(t.io, path, .{ .mode = .write_only });
+    defer file.close(t.io);
+    try file.setLength(t.io, 0);
+    try p.failure(&fork, 1, "MissingSessionInit", "source");
+    try p.absent();
+}
+
+test "fork startup keeps the missing credential exit code and names the source" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var p = try Project.init(ar.allocator(), tmp.dir);
+    _ = p.env.swapRemove("HANU_API_KEY");
+    try p.failure(&fork, 77, "MissingCredential", "source");
+    try p.absent();
+}
+
+test "fork usage errors report the requested SID" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var p = try Project.init(ar.allocator(), tmp.dir);
+    try p.failure(&(.{ "-C", "absent" } ++ fork), 1, "FileNotFound", "source");
+    try p.env.put("HANU_MAX_TURNS", "invalid");
+    try p.failure(&fork, 2, "InvalidRunLimit", "source");
+    try p.absent();
 }
