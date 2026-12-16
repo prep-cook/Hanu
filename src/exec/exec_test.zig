@@ -579,3 +579,330 @@ test "real stdout and stderr continue draining after archive write failure" {
     try t.expect(r.log_incomplete and !r.timed_out and r.next_shell != null);
     try t.expectEqual(@as(u64, 400000), r.total_bytes);
 }
+
+const Diff = bash.TurnDiff;
+const Repo = struct {
+    tmp: t.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    env: std.process.Environ.Map,
+    cwd: []const u8,
+
+    fn init(r: *Repo) !void {
+        r.tmp = t.tmpDir(.{});
+        r.arena = .init(t.allocator);
+        errdefer r.deinit();
+        const a = r.arena.allocator();
+        r.cwd = try r.tmp.dir.realPathFileAlloc(t.io, ".", a);
+        r.env = try baseEnv(a);
+        try r.run("git init -q -b main; git config user.name Test; git config user.email test@example.org");
+    }
+
+    fn deinit(r: *Repo) void {
+        r.arena.deinit();
+        r.tmp.cleanup();
+    }
+
+    fn shell(r: *Repo, script: []const u8) ![]const u8 {
+        const out = try std.process.run(r.arena.allocator(), t.io, .{ .argv = &.{ "bash", "-ec", script }, .cwd = .{ .dir = r.tmp.dir }, .environ_map = &r.env });
+        if (!out.term.success()) std.debug.print("{s}\n{s}\n", .{ script, out.stderr });
+        try t.expect(out.term.success());
+        return out.stdout;
+    }
+
+    fn run(r: *Repo, script: []const u8) !void {
+        _ = try r.shell(script);
+    }
+
+    fn start(r: *Repo) !Diff {
+        return Diff.start(r.arena.allocator(), t.io, &r.env, r.cwd);
+    }
+
+    fn change(r: *Repo, script: []const u8) !m.TurnFiles {
+        var d = try r.start();
+        defer d.deinit();
+        try r.run(script);
+        return d.finish();
+    }
+
+    fn expectFailure(r: *Repo, reason: []const u8) !void {
+        var d = r.start() catch |err| return t.expectEqualStrings(reason, Diff.failure(err).reason.?);
+        defer d.deinit();
+        return error.UnexpectedSuccess;
+    }
+};
+
+test "turn diff captures worktree bytes, restore, staged recreation, delete/add renames, symlinks and odd names" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run(
+        \\for f in a b old restore staged; do echo initial > "$f"; done
+        \\ln -s old link; git add .; git commit -qm initial
+        \\echo dirty > restore; echo before > a; git add a
+        \\echo ignored > .git/info/exclude; git config core.excludesFile "$PWD/.git/more"; echo other > .git/more
+    );
+    const result = try r.change(
+        \\echo middle > a; git add a; echo after > a
+        \\git rm -q b staged; echo back > staged; git mv old new; git restore restore
+        \\ln -sfn new link; touch ignored other; echo odd > $':*\t\n'
+        \\git init -q nested; echo nested > nested/skip
+    );
+    try t.expectEqual(.ok, result.state);
+    try t.expectEqual(8, result.files.len);
+    for (result.files, [_][]const u8{ ":*\t\n", "a", "b", "link", "new", "old", "restore", "staged" }, "AMDMADMM") |file, path, status| {
+        try t.expectEqualStrings(path, file.path);
+        try t.expectEqual(status, @tagName(file.status)[0]);
+        try t.expectEqual(@as(?u64, @intFromBool(status != 'D')), file.added);
+        try t.expectEqual(@as(?u64, @intFromBool(status != 'A')), file.deleted);
+        try t.expect(mem.startsWith(u8, file.hunks, "@@"));
+    }
+    try t.expect(mem.find(u8, result.files[1].hunks, "-before\n+after") != null);
+}
+
+test "turn diff follows HEAD between scans, including unborn and already dirty commits" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run("echo existing > a");
+    const result = try r.change("echo added > b; git add .; git commit -qm initial");
+    try t.expectEqual(1, result.files.len);
+    try t.expectEqualStrings("b", result.files[0].path);
+    const next = try r.change("echo changed > a; git commit -qam next");
+    try t.expectEqual(.M, next.files[0].status);
+    try r.run("echo more > b");
+    try t.expectEqual(0, (try r.change("git commit -qam same")).files.len);
+}
+
+test "turn diff distinguishes binary, invalid UTF-8, mode-only and oversized committed or dirty files" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run("echo x > mode; git add .; git commit -qm initial");
+    const result = try r.change(
+        \\printf '\0\1' > bin; printf '\xff' > invalid; chmod +x mode
+        \\head -c 1048577 /dev/zero > large; git add large; git commit -qm big
+        \\head -c 1048577 /dev/zero > oversized
+    );
+    try t.expectEqual(5, result.files.len);
+    for (result.files[0..2]) |f| try t.expectEqualStrings("binary", f.reason.?);
+    try t.expectEqualStrings("file too large", result.files[2].reason.?);
+    try t.expectEqual(.A, result.files[2].status);
+    try t.expectEqual(0, result.files[3].added.?);
+    try t.expectEqual(0, result.files[3].deleted.?);
+    try t.expectEqualStrings("file too large", result.files[4].reason.?);
+    try t.expectEqual(.unknown, result.files[4].status);
+}
+
+test "turn diff and handoff run no repository helpers and leave .git byte-identical" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run(
+        \\echo before > f; echo 'f filter=hostile diff=hostile' > .gitattributes
+        \\git add .; git commit -qm initial
+        \\for key in filter.hostile.clean filter.hostile.smudge diff.hostile.textconv core.fsmonitor core.pager; do
+        \\  git config "$key" "touch '$PWD/ran-$key'; cat"
+        \\done
+        \\echo dirty > f
+    );
+    const checksum =
+        \\python3 - <<'PY'
+        \\import hashlib, pathlib
+        \\h = hashlib.sha256()
+        \\for p in sorted(pathlib.Path('.git').rglob('*')):
+        \\    h.update(str(p).encode() + b'\0')
+        \\    if p.is_file(): h.update(hashlib.sha256(p.read_bytes()).digest())
+        \\print(h.hexdigest())
+        \\PY
+    ;
+    const before = try r.shell(checksum);
+    try r.env.put("GIT_DIR", "/nonexistent");
+    try r.env.put("GIT_INDEX_FILE", "/nonexistent/index");
+    const a = r.arena.allocator();
+    const handoff = try bash.gitState(a, t.io, &r.env, r.cwd, null);
+    const files = (try r.change("echo later > f")).files;
+    _ = try bash.gitState(a, t.io, &r.env, r.cwd, handoff);
+    try t.expectEqual(1, files.len);
+    try t.expect(mem.find(u8, files[0].hunks, "-dirty\n+later") != null);
+    try r.run("! compgen -G 'ran-*'");
+    try t.expectEqualStrings(before, try r.shell(checksum));
+}
+
+test "turn diff cancels out unchanged bytes that need a clean filter" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run("git config filter.ptr.clean 'sed s/worktree/pointer/'; echo 'f filter=ptr' > .gitattributes; echo worktree > f; touch -t 200001010000 f; git add .; git commit -qm initial; git show :f | grep pointer");
+    const result = r.change("touch f") catch |err| return t.expectEqualStrings("snapshot failed", Diff.failure(err).reason.?);
+    try t.expectEqual(0, result.files.len);
+}
+
+test "turn diff bounds dirty paths, status and aggregate dirty bytes" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run("mkdir d; touch d/{1..1025}");
+    try r.expectFailure("too many dirty paths");
+    try r.run("git clean -qfd; mkdir d; for i in {1..400}; do printf -v f '%0180d' $i; : > d/$f; done");
+    try r.expectFailure("too many dirty paths");
+    try r.run("git clean -qfd; for i in {1..17}; do head -c 1048576 /dev/zero > $i; done");
+    try r.expectFailure("dirty data over 16 MiB");
+}
+
+test "turn diff keeps counts beyond per-patch and total limits" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    const result = try r.change("printf '%070000d\\n' 0 > a; for i in {1..5}; do printf '%060000d\\n' 0 > b$i; done");
+    try t.expectEqual(6, result.files.len);
+    for (result.files, 0..) |f, i| {
+        try t.expectEqual(1, f.added.?);
+        if (i == 0 or i == 5) try t.expectEqualStrings("size limit", f.reason.?) else try t.expect(f.hunks.len >= 60000);
+    }
+}
+
+test "turn diff scans 20k tracked files and a small dirty set under two seconds per endpoint" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run(
+        \\python3 -c 'for i in range(20000): open(str(i),"w").write("tracked\n")'
+        \\git add .; git commit -qm initial; echo before > 1
+    );
+    const a = Io.Clock.awake.now(t.io);
+    var d = try r.start();
+    defer d.deinit();
+    const start_ms = a.durationTo(Io.Clock.awake.now(t.io)).toMilliseconds();
+    try r.run("echo after > 1; echo more > new; echo edit > 1234");
+    const b = Io.Clock.awake.now(t.io);
+    const result = try d.finish();
+    const end_ms = b.durationTo(Io.Clock.awake.now(t.io)).toMilliseconds();
+    std.debug.print("20k: start {d} ms, end {d} ms\n", .{ start_ms, end_ms });
+    try t.expect(start_ms < 2000 and end_ms < 2000);
+    try t.expectEqual(3, result.files.len);
+}
+
+test "turn diff sweep leaves live captures locked and removes crash debris" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    var d = try r.start();
+    defer d.deinit();
+    const abandoned = try r.start();
+    const path = abandoned.path;
+    // A crashed process drops its descriptors without calling deinit.
+    abandoned.dir.close(t.io);
+    abandoned.parent.close(t.io);
+    Diff.sweep(t.io);
+    try t.expectError(error.FileNotFound, Io.Dir.accessAbsolute(t.io, path, .{}));
+    try Io.Dir.accessAbsolute(t.io, d.path, .{});
+}
+
+test "turn diff rejects a non-worktree and times out even when git closes stdout" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    const cwd = r.cwd;
+    r.cwd = "/tmp";
+    try r.expectFailure("not a Git work tree");
+    r.cwd = cwd;
+    try r.run("printf '#!/bin/sh\nexec >&-\nexec sleep 5\n' > git; chmod +x git");
+    try r.env.put("PATH", try r.arena.allocator().print("{s}:{s}", .{ cwd, r.env.get("PATH").? }));
+    const start = Io.Clock.awake.now(t.io);
+    try r.expectFailure("timeout");
+    try t.expect(start.durationTo(Io.Clock.awake.now(t.io)).toMilliseconds() < 3000);
+}
+
+test "turn diff rechecks HEAD after write-tree" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run(
+        \\git commit -qm initial --allow-empty
+        \\printf '#!/bin/sh\ncase "$*" in *write-tree*) (unset GIT_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY; "%s" -C "%s" commit -qm race --allow-empty);; esac\nexec "%s" "$@"\n' "$(command -v git)" "$PWD" "$(command -v git)" > git
+        \\chmod +x git
+    );
+    try r.env.put("PATH", try r.arena.allocator().print("{s}:{s}", .{ r.cwd, r.env.get("PATH").? }));
+    try r.expectFailure("snapshot failed");
+}
+
+test "turn diff handles linked worktrees and ignores submodules" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run(
+        \\echo one > f; git add f; git commit -qm initial
+        \\git update-index --add --cacheinfo 160000,$(git rev-parse HEAD),sub; git commit -qm gitlink
+        \\git worktree add -q --detach linked HEAD
+    );
+    r.cwd = try r.arena.allocator().print("{s}/linked", .{r.cwd});
+    const files = (try r.change("echo ignored > linked/sub/f; echo two > linked/f")).files;
+    try t.expectEqual(1, files.len);
+    try t.expectEqualStrings("f", files[0].path);
+}
+
+test "turn diff keeps at most 200 files and only complete raw pairs" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    const result = try r.change(
+        \\head -c 1048577 /dev/zero > big
+        \\for i in {1..205}; do ln big "$i"; done
+    );
+    try t.expect(result.truncated);
+    try t.expectEqual(200, result.files.len);
+    try r.run("git clean -qfd");
+    const raw = try r.change(
+        \\for i in {1..199}; do printf -v f '%0240d' "$i"; echo file > "$f"; done
+        \\git add .; git commit -qm long
+    );
+    try t.expect(raw.truncated);
+    try t.expect(raw.files.len > 0 and raw.files.len < 199);
+    for (raw.files) |file| try t.expectEqual(240, file.path.len);
+}
+
+test "turn diff handles a second hash batch and caps escaped metadata" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run("touch {1..513}");
+    const changed = try r.change("echo edit > 513");
+    try t.expectEqual(1, changed.files.len);
+    try t.expectEqualStrings("513", changed.files[0].path);
+    try r.run("git clean -qfd");
+    const encoded = try r.change(
+        \\head -c 1048577 /dev/zero > big
+        \\printf -v ctrl '\001%.0s' {1..80}
+        \\for i in {1..150}; do ln big "$ctrl$i"; done
+    );
+    try t.expect(encoded.truncated);
+    try t.expect(encoded.files.len > 0 and encoded.files.len < 150);
+}
+
+test "turn diff cancels a stalled status, reaps git and removes its repository" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run(
+        \\printf '#!/bin/sh\ncase "$*" in *status*) echo "$GIT_DIR" > "%s/marker"; exec sleep 20;; esac\nexec "%s" "$@"\n' "$PWD" "$(command -v git)" > git
+        \\chmod +x git
+    );
+    const a = r.arena.allocator();
+    try r.env.put("PATH", try a.print("{s}:{s}", .{ r.cwd, r.env.get("PATH").? }));
+    var job = try t.io.concurrent(Repo.start, .{&r});
+    defer if (job.cancel(t.io)) |capture| {
+        var d = capture;
+        d.deinit();
+    } else |_| {};
+    for (0..1000) |_| {
+        r.tmp.dir.access(t.io, "marker", .{}) catch {
+            try Io.sleep(t.io, .fromMilliseconds(1), .awake);
+            continue;
+        };
+        break;
+    } else return error.StatusNotStarted;
+    try t.expectError(error.Canceled, job.cancel(t.io));
+    const marker = try r.tmp.dir.readFileAlloc(t.io, "marker", a, .limited(512));
+    const path = Io.Dir.path.dirname(std.mem.trimEnd(u8, marker, "\n")).?;
+    try t.expectError(error.FileNotFound, Io.Dir.accessAbsolute(t.io, path, .{}));
+}

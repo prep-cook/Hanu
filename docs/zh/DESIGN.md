@@ -269,6 +269,8 @@ headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。
   4. 事务提交：过滤密钥变量和瞬态变量（如 `PWD`、`SHLVL`、`HANU_*`、`HC_*`、`REX_*`）算出紧凑 `env_delta`（上限 `64 KiB` / `512` 条）；仅在进程正常退出、状态捕获有效且未取消/超时时接受候选快照（退出码不必为 0），超时或 `Esc` 强杀（`SIGTERM(-pgid) -> 2s -> SIGKILL(-pgid) -> waitpid`）时保留原快照；显式 `cwd` 覆盖仅对该调用有效。
 - **后台隔离**：冻结进入注册 Bash 前的有效环境与本次 effective cwd；各自独立 PGID、超时、取消位和快照，不接收前台宿主路径或父进程凭据，不捕获导出、不回写主 shell 或 OSC。从首字节独占归档（目录 0700、文件 0600），失败或截短标 `log_incomplete`，继续排空。不是文件系统沙箱。
 - **前台输出的两个契约**：stdout/stderr 按观测排空顺序进入同一收集器。超过 `16 KiB` 或 `200` 行时，先补写此前字节，再将后续原始字节流写到 `artifacts/<epoch>-<sha256(call_id)>.log`，不把模型提供的 ID 当作路径。归档是 best-effort：写入失败仍继续排空，`log_incomplete` 表示可能不完整；成功归档逐字节保真。仅在头尾之间实际省略字节时，展示文本插入标明省略字节数的分隔行。模型头尾文本和送往 UI 的预览才作 UTF-8 替换（包括截在字符中间的边界），所以线上 `function_call_output.output` 是字符串。
+- **工作树快照**：`exec/turn_diff` 在每次扫描开始时固定 Git HEAD，返回前再次核对。私有仓库通过 `alternates` 读取源仓库的对象。查询状态时使用保留原修改时间的索引副本。另建索引，从 HEAD 出发，只用工作树中有变化的文件内容覆盖对应条目，包括未忽略的未跟踪文件和符号链接文本。比较结果包含并发编辑和提交。重命名计为一次删除和一次新增，跳过子模块和嵌套仓库。交接记录使用相同的隔离方式查询状态，限额独立。
+- **隔离**：Git 使用启动时的 PATH，清除继承的 `GIT_*` 变量，禁用钩子、fsmonitor、分页器和自动维护。私有仓库不执行用户配置的过滤器、外部 diff 或 textconv。若索引缓存让内容转换的结果无法判定，扫描失败，不把它误报为编辑。`/tmp/hanu-diff-<uid>` 下的私有目录仅限所有者访问，使用期间加锁，采集结束后删除。
 
 ### 3.4 `hanu_mcp`：通过 stdio 调用 MCP 工具
 
@@ -499,6 +501,8 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | **headless 交接记录** | 命令 / 路径 / 单次 Git 探测 / 交接说明 | 最近 200 条 / 200 条 / 64 KiB、2 秒 / 32 KiB | `commands_omitted` 表示省略的命令数，`truncated` 表示路径列表是否截断。交接说明在 UTF-8 字符边界截断，末尾加 `[truncated]`。 |
 | **L2 自动续算** | 每人类周期 ≤6 次逻辑请求，不受运行上限影响 | 最多 1 个合并提示、3 条快退时间记录 | 第六次可闭合已授权的工具，但 6/6 或熔断时拒绝新的自动 watch；未能跟进时清 WS 前缀，下一人类请求重放工具结果 |
 | **L2 后台槽** | 预留 + 活动 + 未结算 ≤4，无等待池 | 每命令 UTF-8 ≤4096 B，必须指定 `--timeout-s`（1..86400 秒）；每调用 ≤16 操作、每批 ≤64，state/staging ≤8/64 KiB | 每项预留 128 B 投影空间；每份归档 ≤64 MiB，最多同时 256 MiB；四个采集器 payload 共 192 KiB，含前台 240 KiB，不含快照、栈、历史归档等 |
+| **L1 `exec/turn_diff`** | 单次扫描 / Git 标准输出 / 变更路径 / 变更数据 | `.awake` 时钟 `2 秒` / 每条命令 `64 KiB` / `1,024` 条 / `16 MiB` | 拒绝不完整的状态列表。超时、路径或数据超限、Git 错误或扫描期间发生竞争时，快照不可用。每批最多对 512 个临时文件计算哈希。 |
+| **L1 `exec/turn_diff`** | 文件大小 / 单份补丁 / 补丁合计 / 文件列表 | 两端各 `1 MiB` / `64 KiB` / `256 KiB` / `200` 个文件，原始列表和编码后的元数据各 `64 KiB` | 跳过超大的变更文件并标为 `unknown`。大文件和二进制文件不保留内容。补丁超限时保留行数，列表超限时只保留完整条目。 |
 | **L1 `exec/sink`** | 采集器 payload（非进程 RSS） | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | 超 `16 KiB` 或 `200` 行尽力归档原始字节；邮箱的 UTF-8 预览副本另计 |
 | **L1 `exec/bash`** | 超时 / 候选 `env_delta` | 默认 `120s`、最多 `86400s` / `64 KiB`、`512` 条 | 超时/取消按 PGID 发 TERM，再升级 KILL 并回收；delta 超限**整份候选快照作废**，保留上一份，不截断提交 |
 | **L1 `mcp`** | 参数 / 单行 / 命令累计 stdout / 嵌套 / 列表 | `64 KiB` / `1 MiB` / `4 MiB` / `128` 层 / `32` 页且最多 `256` 个工具 | 拒绝超限、非法 UTF-8 和无效 base64，不截断 JSON。 |
@@ -538,7 +542,7 @@ src/
 ├── model/{types,context,prompt,feedback,task}.zig                           # L0：值、谱系、投影、反馈、任务
 ├── store/{files,session,handoff,inventory}.zig                              # L1：持久化、交接与只读会话清单
 ├── provider/{probe,common,codec,chat,segment,transport,wire_ws,wire_sse,catalog}.zig    # L1：API 编解码、传输与目录观测
-├── exec/{bash,sink,snapshot}.zig                                            # L1：执行与快照
+├── exec/{bash,sink,snapshot,turn_diff}.zig                                  # L1：执行与快照
 ├── mcp/{root,rpc,stdio}.zig                                                 # L1：MCP stdio 客户端
 ├── runtime/{engine,queue,background}.zig                                    # L2：控制、邮箱与后台槽
 ├── app/{main,cli,objects,output}.zig                                        # L3：CLI 语法、对象命令、表格/JSON 输出与装配

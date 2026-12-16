@@ -10,6 +10,7 @@ const A = std.mem.Allocator;
 const Map = std.process.Environ.Map;
 
 pub const snapshot = @import("snapshot.zig");
+pub const TurnDiff = @import("turn_diff.zig");
 pub const Sink = @import("sink.zig");
 
 pub const Cancellation = std.atomic.Value(bool);
@@ -65,17 +66,18 @@ fn program(a: A, io: Io, base: *const Map, name: []const u8) ![]const u8 {
     return error.NoExecutable;
 }
 
-const GitOptions = struct {
+pub const GitOptions = struct {
+    stdin: ?Io.File = null,
     truncated: ?*bool = null,
     deadline: ?Io.Clock.Timestamp = null,
 };
 
-fn gitDeadline(io: Io) Io.Clock.Timestamp {
+pub fn gitDeadline(io: Io) Io.Clock.Timestamp {
     return .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(2) });
 }
 
-fn git(a: A, io: Io, base: *const Map, argv: []const []const u8, opts: GitOptions) ![]const u8 {
-    var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = base, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore });
+pub fn git(a: A, io: Io, base: *const Map, argv: []const []const u8, opts: GitOptions) ![]const u8 {
+    var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = base, .stdin = if (opts.stdin) |file| .{ .file = file } else .ignore, .stdout = .pipe, .stderr = .ignore });
     defer child.kill(io);
     var storage: Io.File.MultiReader.Buffer(1) = undefined;
     var reader: Io.File.MultiReader = undefined;
@@ -85,24 +87,31 @@ fn git(a: A, io: Io, base: *const Map, argv: []const []const u8, opts: GitOption
     while (reader.fill(4096, timeout)) |_| {
         const bytes = reader.reader(0).buffered();
         if (bytes.len <= 65536) continue;
-        const flag = opts.truncated orelse return error.InvalidGitOutput;
+        const flag = opts.truncated orelse return error.GitOutputTooLong;
         const end = std.mem.findScalarLast(u8, bytes[0..65536], 0) orelse return error.InvalidGitOutput;
         flag.* = true;
         if (!std.unicode.utf8ValidateSlice(bytes[0..end])) return error.InvalidGitOutput;
         return a.dupe(u8, bytes[0..end]);
     } else |err| if (err != error.EndOfStream) return err;
     try reader.checkAnyError();
+    // EOF can precede exit. Keep the same deadline until wait cannot block.
+    while (!try exited(child.id.?)) {
+        if (timeout.deadline.durationFromNow(io).raw.toNanoseconds() <= 0) return error.Timeout;
+        try Io.sleep(io, .fromMicroseconds(100), .awake);
+    }
     if (!(try child.wait(io)).success()) return error.GitProbeFailed;
     const bytes = try reader.toOwnedSlice(0);
     if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidGitOutput;
     return bytes;
 }
 
-fn gitPrefix(a: A, io: Io, base: *const Map, cwd: []const u8) ![6][]const u8 {
-    return .{ try program(a, io, base, "git"), "--no-optional-locks", "-C", cwd, "-c", "core.fsmonitor=false" };
+pub fn gitPrefix(a: A, io: Io, base: *const Map, cwd: []const u8) ![14][]const u8 {
+    return .{ try program(a, io, base, "git"), "--no-optional-locks", "-C", cwd, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "--no-pager", "--literal-pathspecs" };
 }
 
-pub fn gitLaunch(a: A, io: Io, base: *const Map, cwd: []const u8) !m.GitLaunch {
+pub fn gitLaunch(a: A, io: Io, launch_env: *const Map, cwd: []const u8) !m.GitLaunch {
+    const env = try TurnDiff.environment(a, launch_env);
+    const base = &env;
     const prefix = try gitPrefix(a, io, base, cwd);
     const opts: GitOptions = .{ .deadline = gitDeadline(io) };
     const branch = git(a, io, base, &(prefix ++ .{ "symbolic-ref", "-q", "--short", "HEAD" }), opts) catch "";
@@ -129,14 +138,11 @@ pub const GitState = struct {
 };
 
 pub fn gitState(a: A, io: Io, base: *const Map, cwd: []const u8, start: ?GitState) anyerror!GitState {
-    const prefix = try gitPrefix(a, io, base, cwd);
-    var state: GitState = .{};
-    const status = try git(a, io, base, &(prefix ++ .{ "status", "--porcelain=v1", "-z", "--untracked-files=all" }), .{ .truncated = &state.truncated });
-    const rev = git(a, io, base, &(prefix ++ .{ "rev-parse", "--verify", "-q", "HEAD" }), .{}) catch |err| switch (err) {
-        error.GitProbeFailed => "", // unborn branch
-        else => return err,
-    };
-    if (rev.len != 0) state.head = std.mem.trimEnd(u8, rev, "\n");
+    var scan = try TurnDiff.Scan.init(a, io, base, cwd, true);
+    var diff = try scan.prepare(base);
+    defer diff.deinit();
+    var state: GitState = .{ .head = scan.head };
+    const status = try scan.status(&diff, &state.truncated);
     var rows = std.mem.tokenizeScalar(u8, status, 0);
     while (rows.next()) |row| {
         if (row.len < 4 or row[2] != ' ') return error.InvalidGitOutput;
@@ -148,9 +154,9 @@ pub fn gitState(a: A, io: Io, base: *const Map, cwd: []const u8, start: ?GitStat
     if (start) |s| if (state.head) |end| {
         if (s.head == null or !std.mem.eql(u8, s.head.?, end)) {
             const paths = if (s.head) |old|
-                try git(a, io, base, &(prefix ++ .{ "diff", "--name-only", "-z", try a.print("{s}..{s}", .{ old, end }), "--" }), .{ .truncated = &state.truncated })
+                try scan.run(diff.path, &.{ "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", try a.print("{s}..{s}", .{ old, end }), "--" }, .{ .truncated = &state.truncated })
             else
-                try git(a, io, base, &(prefix ++ .{ "ls-tree", "-r", "--name-only", "-z", end }), .{ .truncated = &state.truncated });
+                try scan.run(diff.path, &.{ "ls-tree", "-r", "--name-only", "-z", end }, .{ .truncated = &state.truncated });
             var names = std.mem.tokenizeScalar(u8, paths, 0);
             while (names.next()) |path| {
                 if (!state.dirty.contains(path)) try state.dirty.put(a, path, .{ .path = path, .status = "committed", .preexisting = s.dirty.contains(path) });

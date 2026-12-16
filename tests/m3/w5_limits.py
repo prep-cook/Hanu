@@ -159,6 +159,11 @@ if [[ $* == *--git-common-dir* ]]; then
     exit 1
 fi
 grep -q '^{"start":' events || touch early
+case "$*" in
+    *--show-toplevel*) printf '%s\n' "$PWD" "$PWD/.git/objects" "$PWD/.git/index" "$PWD/.git/info/exclude" sha1 ;;
+    *--verify*) printf '%040d\n' 1 ;;
+    *--bare*) mkdir -p "$3/repo/objects/info" ;;
+esac
 if [[ $* == *status* ]] && ! mkdir first-probe 2>/dev/null; then
     touch probing
     sleep 1
