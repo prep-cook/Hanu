@@ -51,6 +51,63 @@ pub const FailureCode = enum {
     previous_response_not_found,
 };
 
+/// Own the escaped bytes: neither the HTTP arena nor the Chat scratch buffer survives a failure.
+pub const Excerpt = struct {
+    pub const limit = 200;
+    bytes: [limit]u8 = @splat(0),
+    len: u8 = 0,
+
+    pub fn fromBody(a: A, body: []const u8, key: []const u8) Excerpt {
+        // Keep diagnostics independent of the API-specific retry code parser.
+        const root = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .parse_numbers = false, .duplicate_field_behavior = .use_first }) catch {
+            return fromText(body[0 .. std.mem.findAny(u8, body, "\r\n") orelse body.len], key);
+        };
+        if (root != .object) return .{};
+        const fault = root.object.get("error") orelse return .{};
+        if (fault != .object) return .{};
+        return fromMessage(fault.object.get("message") orelse .null, key);
+    }
+
+    pub fn fromMessage(message: std.json.Value, key: []const u8) Excerpt {
+        return if (message == .string) fromText(message.string, key) else .{};
+    }
+
+    fn append(result: *Excerpt, part: []const u8) bool {
+        if (result.len + part.len > limit) return false;
+        @memcpy(result.bytes[result.len..][0..part.len], part);
+        result.len += @intCast(part.len);
+        return true;
+    }
+
+    fn fromText(text: []const u8, key: []const u8) Excerpt {
+        var result: Excerpt = .{};
+        var rest = text;
+        while (rest.len != 0) {
+            // Match against the full input even when the key crosses the excerpt limit.
+            if (key.len != 0 and std.mem.startsWith(u8, rest, key)) {
+                if (!result.append("[redacted]")) break;
+                rest = rest[key.len..];
+                continue;
+            }
+            const n = std.unicode.utf8ByteSequenceLength(rest[0]) catch break;
+            if (n > rest.len) break;
+            const cp = std.unicode.utf8Decode(rest[0..n]) catch break;
+            var escape: [10]u8 = undefined;
+            const part: []const u8 = switch (cp) {
+                '\n' => "\\n",
+                '\r' => "\\r",
+                '\t' => "\\t",
+                0...8, 11, 12, 14...31, 127...159 => std.fmt.bufPrint(&escape, "\\x{x:0>2}", .{cp}) catch unreachable,
+                0x2028...0x202e, 0x2066...0x2069 => std.fmt.bufPrint(&escape, "\\u{x:0>4}", .{cp}) catch unreachable,
+                else => rest[0..n],
+            };
+            if (!result.append(part)) break;
+            rest = rest[n..];
+        }
+        return result;
+    }
+};
+
 pub const Complete = struct {
     model: m.ModelTurn,
     blobs: []const m.context.ResolvedBlob,
@@ -61,7 +118,7 @@ pub const Notice = union(enum) { text: []const u8, reasoning: []const u8, ready:
 // Invalid usage affects accounting, not the provider's failure or retry decision.
 pub const FailedUsage = error{InvalidUsage}!?Usage;
 
-pub const Update = union(enum) { ignored, none, notice: Notice, completed: Complete, failed: struct { code: FailureCode, status: u16, incomplete: bool } };
+pub const Update = union(enum) { ignored, none, notice: Notice, completed: Complete, failed: struct { code: FailureCode, status: u16, incomplete: bool, excerpt: Excerpt = .{} } };
 
 pub const item_limit = 1024;
 

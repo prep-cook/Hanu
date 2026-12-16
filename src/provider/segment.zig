@@ -3,6 +3,7 @@
 const std = @import("std");
 const codec = @import("codec.zig");
 const Wire = codec.Wire;
+const Excerpt = @import("common.zig").Excerpt;
 
 pub const Mode = enum { auto, ws, sse };
 
@@ -24,20 +25,26 @@ pub const Policy = struct {
 pub const Failure = struct {
     kind: enum { http, remote, drop, closed, tls, protocol, incomplete, canceled },
     handshake: bool = false,
+    empty_ws: bool = false,
     status: u16 = 0,
     code: codec.FailureCode = .unknown,
     retry_after: ?u32 = null,
     close_code: u16 = 1006,
     partial: bool = false,
+    excerpt: Excerpt = .{},
+
+    pub const description_limit = 80 + Excerpt.limit;
 
     pub fn describe(f: Failure, buf: []u8, background: bool) ![]const u8 {
         const label = if (f.code != .unknown) @tagName(f.code) else @tagName(f.kind);
         if (f.kind == .closed) return std.fmt.bufPrint(buf, "{s} {d}", .{ label, f.close_code });
+        const message = f.excerpt.bytes[0..f.excerpt.len];
+        const sep = if (message.len == 0) "" else ": ";
         if (f.status != 0) {
             const developer = background and !f.handshake and (f.kind == .http or f.kind == .remote) and f.status == 400;
-            return std.fmt.bufPrint(buf, "{s} {d}{s}", .{ label, f.status, if (developer) " · developer replay" else "" });
+            return std.fmt.bufPrint(buf, "http {d}{s}{s}{s}", .{ f.status, sep, message, if (developer) " · developer replay" else "" });
         }
-        return std.fmt.bufPrint(buf, "{s}", .{label});
+        return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ label, sep, message });
     }
 };
 
@@ -69,6 +76,7 @@ pub const Budget = struct {
     wire: Wire,
     used: u8 = 0,
     handshake_failures: u8 = 0,
+    empty_closes: u8 = 0,
 
     pub fn init(mode: Mode) Budget {
         return .{ .mode = mode, .wire = if (mode == .sse) .sse else .ws };
@@ -108,7 +116,8 @@ pub const Budget = struct {
         };
         if (!transient and !fallback) return .stop;
         if (f.handshake) b.handshake_failures += 1 else b.handshake_failures = 0;
-        if (fallback or (b.mode == .auto and b.handshake_failures >= 3)) b.wire = .sse;
+        if (f.empty_ws) b.empty_closes += 1;
+        if (fallback or (b.mode == .auto and (b.handshake_failures >= 3 or b.empty_closes >= 2))) b.wire = .sse;
         var delay: f64 = @floatFromInt(@min(p.initial_delay_ms, p.max_delay_ms));
         const limit: f64 = @floatFromInt(p.max_delay_ms);
         for (1..@max(b.used, 1)) |_| delay = @min(limit, delay * p.backoff_factor);

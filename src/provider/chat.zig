@@ -179,6 +179,7 @@ fn usage(profile: Profile, value: Value) !common.Usage {
 }
 
 const Fault = struct {
+    message: Value = .null,
     type: ?[]const u8 = null,
     code: ?Value = null,
     status: ?u16 = null,
@@ -280,6 +281,7 @@ const Finish = enum { stop, tool_calls, length, model_context_window_exceeded, a
 
 pub const Stream = struct {
     arena: A,
+    redact_key: []const u8 = "",
     scratch: std.heap.ArenaAllocator,
     producer: common.Producer,
     profile: Profile,
@@ -418,7 +420,12 @@ pub const Stream = struct {
             const fault = try std.json.parseFromValueLeaky(Fault, tmp, problem, .{ .ignore_unknown_fields = true });
             const status = try count(p, "status") orelse 0;
             s.markFinished();
-            return .{ .failed = .{ .incomplete = s.refused, .code = fault.classify(), .status = fault.status orelse std.math.cast(u16, status) orelse 0 } };
+            return .{ .failed = .{
+                .incomplete = s.refused,
+                .code = fault.classify(),
+                .status = fault.status orelse std.math.cast(u16, status) orelse 0,
+                .excerpt = .fromMessage(fault.message, s.redact_key),
+            } };
         }
         if (choice == null) return if (report != .null) .none else .ignored;
         if (s.id == null) return error.InvalidChoice;

@@ -59,6 +59,11 @@ const Outcome = struct {
     note_file: ?[]const u8 = null,
     handoff_error: ?[]const u8 = null,
 
+    fn detail(o: Outcome, r: *const rt) ?[]const u8 {
+        const err = o.failure orelse return null;
+        return if (err == error.ProviderFailed) r.provider_error else null;
+    }
+
     fn unknown(o: Outcome) bool {
         return if (o.failure) |err| err == error.EffectsUnknown else false;
     }
@@ -285,6 +290,7 @@ const View = struct {
             .stop_reason = outcome.reason,
             .effects_unknown = outcome.unknown(),
             .@"error" = if (outcome.failure) |err| @errorName(err) else null,
+            .error_detail = outcome.detail(r),
             .limits_crossed = crossed,
             .cost_own = cost.own,
             .cost_children = cost.children,
@@ -550,7 +556,9 @@ const Controller = struct {
                 } else {
                     try v.finishAnswer(if (outcome.code == 0) v.out else v.err);
                     if (outcome.failure) |err| {
-                        try v.err.print("error: {t}\n", .{err});
+                        try v.err.print("error: {t}", .{err});
+                        if (outcome.detail(r)) |detail| try v.err.print(": {s}", .{detail});
+                        try v.err.writeByte('\n');
                         try v.err.flush();
                     }
                 }
@@ -2263,4 +2271,86 @@ test "headless JSON normal turn and steer cancel keep event order and never emit
         if (std.mem.eql(u8, key, "steering_count")) try t.expectEqual(@as(i64, @intFromBool(i == 7)), row.value.object.get(key).?.integer);
     }
     try t.expect(lines.next() == null);
+}
+
+const badModel: TestPeer.Reply = .{ .status = .bad_request, .body =
+    \\{"error":{"message":"unknown model\ntry another\u001b"},"input":"private"}
+};
+const badModelDetail = "http 400: unknown model\\ntry another\\x1b";
+
+fn expectFailureDetail(reply: TestPeer.Reply, expected: []const u8, field: enum { status, result, plain }) !void {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const stdin = try Io.Dir.openFileAbsolute(t.io, "/dev/null", .{});
+    defer stdin.close(t.io);
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var err: Io.Writer.Allocating = .init(t.allocator);
+    defer err.deinit();
+    try runFixture(tmp.dir, .{ .in = stdin, .out = &out.writer, .err = &err.writer, .version = "test", .prompt = "go", .json = field != .plain }, &.{reply}, 1);
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    if (field == .plain) {
+        try t.expectEqualStrings("", out.written());
+        return t.expect(std.mem.endsWith(u8, err.written(), try a.print("error: ProviderFailed: {s}\n", .{expected})));
+    }
+    var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+    while (lines.next()) |line| {
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{});
+        const value = row.object.get(@tagName(field)) orelse continue;
+        if (field == .status) {
+            const failure = value.object.get("error") orelse continue;
+            return t.expectEqualStrings(expected, failure.object.get("msg").?.string);
+        }
+        try t.expectEqualStrings("ProviderFailed", value.object.get("error").?.string);
+        const detail = value.object.get("error_detail") orelse return error.MissingErrorDetail;
+        return t.expectEqualStrings(expected, detail.string);
+    }
+    return error.MissingEvent;
+}
+
+test "provider detail in status escapes controls and excludes other fields" {
+    try expectFailureDetail(badModel, badModelDetail, .status);
+}
+
+test "provider detail in result accompanies the stable error name" {
+    try expectFailureDetail(badModel, badModelDetail, .result);
+}
+
+test "provider detail in plain failure line goes to stderr" {
+    try expectFailureDetail(badModel, badModelDetail, .plain);
+}
+
+test "provider detail keeps the first non-JSON line only" {
+    try expectFailureDetail(.{ .body = "unknown model\r\nprivate", .status = .bad_request }, "http 400: unknown model", .result);
+}
+
+test "provider detail redacts the echoed Authorization header on HTTP 400" {
+    const reply: TestPeer.Reply = .{ .status = .bad_request, .body = "Authorization: Bearer fixture\r\nprivate" };
+    const expected = "http 400: Authorization: Bearer [redacted]";
+    try expectFailureDetail(reply, expected, .result);
+    try expectFailureDetail(reply, expected, .plain);
+}
+
+test "provider detail redacts every decoded key in a JSON error" {
+    try expectFailureDetail(.{ .status = .bad_request, .body =
+        \\{"error":{"message":"fixture and fi\u0078ture"}}
+    }, "http 400: [redacted] and [redacted]", .status);
+}
+
+test "provider detail redacts a key across the excerpt boundary" {
+    const prefix: [197]u8 = @splat('a');
+    try expectFailureDetail(.{ .body = prefix ++ "fixture", .status = .bad_request }, "http 400: " ++ prefix, .result);
+}
+
+test "provider detail stops at a UTF-8 boundary within 200 bytes" {
+    const prefix: [197]u8 = @splat('a');
+    try expectFailureDetail(.{ .body = prefix ++ "界more", .status = .bad_request }, "http 400: " ++ prefix ++ "界", .status);
+    try expectFailureDetail(.{ .body = prefix ++ "a界more", .status = .bad_request }, "http 400: " ++ prefix ++ "a", .status);
+}
+
+test "provider detail includes the reason in a remote 400 event" {
+    try expectFailureDetail(.{ .body = "data: {\"type\":\"error\",\"status\":400,\"error\":{\"message\":\"invalid input\"}}\n\n" }, "http 400: invalid input", .result);
 }

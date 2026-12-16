@@ -115,7 +115,7 @@ const Exchange = struct {
             .none => {},
             .notice => |n| x.obs.emit(n),
             .completed => |v| x.result = .{ .complete = v },
-            .failed => |c| x.fail(.{ .kind = if (c.incomplete) .incomplete else .remote, .code = c.code, .status = c.status }),
+            .failed => |c| x.fail(.{ .kind = if (c.incomplete) .incomplete else .remote, .code = c.code, .status = c.status, .excerpt = c.excerpt }),
         }
         x.advance(io);
     }
@@ -261,6 +261,7 @@ pub const Options = struct {
     policy: seg.Policy = .{},
     soft_s: u32 = seg.default_soft_s,
     idle_s: u32 = seg.default_idle_s,
+    open_timeout_ms: u32 = 20_000,
     idle_timeout_ms: u32 = seg.default_idle_timeout_ms,
 
     pub fn supportsBackground(o: Options) bool {
@@ -372,7 +373,8 @@ pub const Session = struct {
         s.client.io.random(&rnd);
         const d = b.failed(s.opts.policy, f, effect, std.mem.readInt(u32, &rnd, .little));
         s.reset();
-        s.preferred = b.wire;
+        // Only handshake fallback persists. Empty sockets affect this request alone.
+        if (f.handshake) s.preferred = b.wire;
         return d;
     }
 
@@ -425,12 +427,16 @@ pub const Session = struct {
             while (it.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "Retry-After")) {
                 why.retry_after = seg.retryAfter(h.value, @divFloor(Io.Clock.real.now(io).toMilliseconds(), 1000), s.opts.policy.max_delay_ms);
             };
-            // Authentication, permission and missing routes are definitive at the head.
-            // Never wait for their (possibly unending) body or reinterpret them as a connect timeout.
-            if (why.status == 401 or why.status == 403 or why.status == 404 or why.status == 422) return .{ .failed = why };
+            // Never wait for a body or reinterpret a code on a definitive rejection.
+            const definitive = why.status == 401 or why.status == 403 or why.status == 404 or why.status == 422;
+            if (definitive) {
+                const len = o.head.content_length orelse return .{ .failed = why };
+                if (o.head.transfer_encoding != .none or len > o.req.reader.in.bufferedLen()) return .{ .failed = why };
+            }
             var buf: [2048]u8 = undefined;
             const error_body = resp.reader(&buf).allocRemaining(tmp, .limited(65536)) catch "";
-            why.code = switch (s.opts.api) {
+            why.excerpt = .fromBody(tmp, error_body, s.opts.key);
+            if (!definitive) why.code = switch (s.opts.api) {
                 .responses => codec.httpError(tmp, error_body),
                 .chat_completions => chat.httpError(tmp, error_body),
             };
@@ -457,11 +463,19 @@ pub const Session = struct {
             }
         };
         try race.concurrent(.open, openOne, .{ s, wire, body, t });
-        try race.concurrent(.deadline, Io.sleep, .{ io, .fromSeconds(20), .awake });
+        try race.concurrent(.deadline, Io.sleep, .{ io, .fromMilliseconds(s.opts.open_timeout_ms), .awake });
         switch (try race.await()) {
             .open => |v| return v,
             .deadline => |v| {
                 try v;
+                // The deadline can interrupt the optional error body after a definitive head.
+                if (race.cancel()) |loser| {
+                    const res = loser.open catch return error.Timeout;
+                    switch (res) {
+                        .failed => |f| if (f.kind == .http) return res,
+                        .ok => |o| o.close(s.client.allocator),
+                    }
+                }
                 return error.Timeout;
             },
         }
@@ -479,11 +493,12 @@ pub const Session = struct {
                 return .{
                     .wire = b.wire,
                     .body = try codec.encode(arena, b.wire, in, s.prefix(b)),
-                    .stream = .{ .responses = .{ .arena = arena, .store = in.store, .producer = in.producer } },
+                    .stream = .{ .responses = .{ .arena = arena, .store = in.store, .producer = in.producer, .redact_key = s.opts.key } },
                 };
             },
             .chat_completions => |profile| {
-                const req = try chat.encode(arena, profile, s.opts.url, supplied);
+                var req = try chat.encode(arena, profile, s.opts.url, supplied);
+                req.stream.redact_key = s.opts.key;
                 return .{ .wire = .sse, .body = req.body, .stream = .{ .chat_completions = req.stream } };
             },
         }
@@ -619,8 +634,10 @@ const Link = struct {
         l.lock.lockUncancelable(l.io);
         defer l.lock.unlock(l.io);
         l.failed = why;
+        // A response.created frame counts as data even before the first content delta.
+        l.failed.?.empty_ws = if (l.active) |x| x.stream.responses.bytes == 0 else true;
         if (l.active) |x| if (x.result == null) {
-            x.fail(why);
+            x.fail(l.failed.?);
             x.done.set(l.io);
         };
     }
@@ -735,6 +752,28 @@ const Link = struct {
         }
     }
 };
+
+test "stream errors redact the configured key for Responses and Chat" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    for ([_]Api{ .responses, .{ .chat_completions = .glm } }) |api| {
+        var session = try Session.init(t.allocator, t.io, .{
+            .url = if (api == .responses) "https://example.com/responses" else "https://example.com/chat/completions",
+            .key = "test-secret",
+            .api = api,
+            .mode = .sse,
+        });
+        defer session.deinit();
+        const req = try session.prepare(ar.allocator(), try session.budget(true, "alias"), .{ .model = "alias" });
+        var x: Exchange = .{ .stream = req.stream, .obs = .{}, .idle_timeout_ms = 1000 };
+        try x.feedSse(t.io, .{ .event = null, .data =
+            \\{"type":"error","status":400,"error":{"message":"invalid test-secret"}}
+        });
+        var buf: [256]u8 = undefined;
+        try t.expectEqualStrings("http 400: invalid [redacted]", try x.result.?.failed.why.describe(&buf, false));
+    }
+}
 
 test "Chat drains all sealed calls before DONE over SSE" {
     const t = std.testing;

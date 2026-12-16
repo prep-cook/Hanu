@@ -237,7 +237,18 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
     };
     const interactive = runsTui(parsed, tty);
     const has_tui = @import("features").tui;
-    const resumed = if (session) |sid| try std.Io.Dir.openDirAbsolute(init.io, try std.Io.Dir.path.join(arena, &.{ cfg.session_root orelse return error.MissingDataHome, sid }), .{ .follow_symlinks = false }) else null;
+    const cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
+    const resumed = if (session) |sid| dir: {
+        const path = try std.Io.Dir.path.join(arena, &.{ cfg.session_root orelse return error.MissingDataHome, sid });
+        break :dir std.Io.Dir.openDirAbsolute(init.io, path, .{ .follow_symlinks = false }) catch |err| {
+            if (err != error.FileNotFound) return err;
+            const msg = try arena.print("no session {s} in this project ({f}); sessions are stored per project, so resume from the directory the session ran in", .{ sid, output.safe(cwd) });
+            try err_writer.print("hanu: {s}\n", .{msg});
+            try err_writer.flush();
+            if (json) try headless.writeStartMessage(out, error.SessionNotFound, msg);
+            return headless.startCode(error.SessionNotFound);
+        };
+    } else null;
     defer if (resumed) |d| d.close(init.io);
     const identity: runtime.Identity = if (resumed) |d| try runtime.inspectIdentity(init.gpa, init.io, d) else .{ .role = parsed.role orelse .agent };
     if (parsed.role) |role| if (role != identity.role) return error.RoleMismatch;
@@ -339,7 +350,6 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
         .advisor_text = advisor.text,
         .replace_advisor = advisor.replace,
     };
-    const cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
     if (has_tui and interactive) {
         const code = try @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{
             .theme = cfg.settings.theme,
