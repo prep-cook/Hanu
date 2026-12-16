@@ -229,7 +229,7 @@ pub const Notice = union(enum) { text: []const u8, reasoning: []const u8, ready:
 // Invalid usage affects accounting, not the provider's failure or retry decision.
 pub const FailedUsage = error{InvalidUsage}!?Usage;
 
-pub const Update = union(enum) { ignored, none, notice: Notice, completed: Complete, failed: struct { code: FailureCode, status: u16, incomplete: bool, usage: FailedUsage } };
+pub const Update = union(enum) { ignored, none, notice: Notice, completed: Complete, failed: struct { code: FailureCode, status: u16, incomplete: bool } };
 
 const Slot = struct {
     index: usize,
@@ -254,11 +254,21 @@ pub const Stream = struct {
     id: ?[]const u8 = null,
     seen: bool = false,
     finished: bool = false,
+    latest_usage: FailedUsage = null,
     bytes: usize = 0,
     slots: std.ArrayList(Slot) = .empty,
     ready: std.MultiArrayList(struct { index: usize, call: m.Call }) = .empty,
     text: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
+
+    pub fn recordUsage(s: *Stream, usage: Usage) void {
+        usage.validate() catch {
+            // A rejection with invalid usage costs an unknown amount, not zero.
+            if (s.finished and (s.latest_usage catch null) == null) s.latest_usage = error.InvalidUsage;
+            return;
+        };
+        s.latest_usage = usage;
+    }
 
     pub fn partial(s: *const Stream) m.ModelTurn {
         return .{
@@ -369,17 +379,15 @@ pub const Stream = struct {
         };
         if (eq(u8, p.type, "response.completed")) {
             s.finished = true;
-            return .{ .completed = try s.finish(p.response orelse return error.MissingResponse) };
+            const completed = try s.finish(p.response orelse return error.MissingResponse);
+            s.latest_usage = completed.usage;
+            return .{ .completed = completed };
         }
         const incomplete = eq(u8, p.type, "response.incomplete");
         if (incomplete or eq(u8, p.type, "response.failed") or eq(u8, p.type, "error")) {
             s.finished = true;
-            const usage: FailedUsage = blk: {
-                const u = (p.response orelse break :blk null).usage orelse break :blk null;
-                u.validate() catch break :blk error.InvalidUsage;
-                break :blk u;
-            };
-            return .{ .failed = .{ .code = code(if (p.@"error" != null) p.@"error" else if (p.response) |r| r.@"error" else null, p.code), .status = p.status orelse 0, .incomplete = incomplete, .usage = usage } };
+            if (p.response) |r| if (r.usage) |u| s.recordUsage(u);
+            return .{ .failed = .{ .code = code(if (p.@"error" != null) p.@"error" else if (p.response) |r| r.@"error" else null, p.code), .status = p.status orelse 0, .incomplete = incomplete } };
         }
         const reasoning = eq(u8, p.type, "response.reasoning_summary_text.delta");
         if (reasoning or eq(u8, p.type, "response.output_text.delta")) {
