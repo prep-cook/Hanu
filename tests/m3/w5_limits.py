@@ -164,6 +164,10 @@ case "$*" in
     *--verify*) printf '%040d\n' 1 ;;
     *--bare*) mkdir -p "$3/repo/objects/info" ;;
 esac
+if [[ $* == *status* && -e crash-scan ]]; then
+    echo "$GIT_DIR" > private-repo
+    exec sleep 2
+fi
 if [[ $* == *status* ]] && ! mkdir first-probe 2>/dev/null; then
     touch probing
     sleep 1
@@ -195,6 +199,23 @@ with Lab('slow-export', lambda *_: ([complete('one', tool('stop', 'true'))], Fal
     assert changed['truncated'] and len(changed['paths']) == 200
     assert changed['paths'][-1]['path'] == f'file{199:050d}'
     assert r"a\|'b c" in pathlib.Path(paths['md']).read_text()
+# Kill the owner inside the status probe. Only startup may reclaim its locked tree.
+(project / '.git').mkdir()
+(project / 'crash-scan').touch()
+with Lab('crash-scan', lambda *_: ([], False)) as lab:
+    with subprocess.Popen([exe, *args, '--no-handoff'], cwd=project, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL) as child:
+        try:
+            marker = project / 'private-repo'
+            wait(lambda: marker.exists() and marker.read_text().strip(), 'private status')
+            scratch = pathlib.Path(marker.read_text().strip()).parent
+            assert scratch.parent == pathlib.Path(f'/tmp/hanu-diff-{os.geteuid()}')
+        finally:
+            child.kill()
+    assert scratch.is_dir()
+    lab.cli('--json-events', '--no-handoff')
+    assert not scratch.exists()
+(project / '.git').rmdir()
 git.unlink()
 
 
