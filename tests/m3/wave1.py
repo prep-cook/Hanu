@@ -59,8 +59,14 @@ def diagnostics():
                    error=f"error: option '{option}' is given more than once")
         assert not r.stdout
     catalog = project / '.hanu/models.json'
-    catalog.write_text(json.dumps({'version': 1, 'models': {'test': {'efforts': ['low', 'max']}}}))
     try:
+        catalog.write_text(json.dumps({'version': 1, 'models': {'test': {'api': 'chat_completions'}}}))
+        message = 'hanu: invalid models catalog .hanu/models.json: model "test": api chat_completions needs a profile'
+        for args in (('model', 'list', '--offline'), ('probe',), ('config', 'get', 'model')):
+            r = invoke({}, *args, code=1, error=message)
+            assert not r.stdout and r.stderr == message + '\n'
+        print(message, flush=True)
+        catalog.write_text(json.dumps({'version': 1, 'models': {'test': {'efforts': ['low', 'max']}}}))
         r = invoke({}, 'agent', '--model', 'test', '-p', 'x', '--json-events', code=1, error='EffortRequired')
         assert json.loads(r.stdout)['start_error']['code'] == 'EffortRequired'
         assert 'low' in r.stderr and 'max' in r.stderr

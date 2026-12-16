@@ -275,7 +275,7 @@ test "only user config routes credentials; project values fail even when overrid
     }) |c| {
         const set = try a.print("{{\"{s}\":{s}}}", .{ c.key, c.json });
         // Skills never reads these keys and probe never reads aa_api_key_env, so those scopes ignore the value rather than apply it.
-        inline for (.{ .{ .run, true }, .{ .models, true }, .{ .probe, !mem.eql(u8, c.key, "aa_api_key_env") } }) |p| if (p[1]) {
+        inline for ([_]struct { config.ResolveOptions, bool }{ .{ .run, true }, .{ .models, true }, .{ .probe, !mem.eql(u8, c.key, "aa_api_key_env") } }) |p| if (p[1]) {
             try tmp.dir.writeFile(t.io, .{ .sub_path = user, .data = "{}" });
             try tmp.dir.writeFile(t.io, .{ .sub_path = project, .data = set });
             try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, p[0]));
@@ -314,7 +314,7 @@ test "worker source is user-only even with an environment override" {
     try tmp.dir.deleteFile(t.io, ".hanu/config.json");
     try config.set(a, t.io, tmp.dir, &env, "worker_api_key_env", "SOURCE", .user);
     for ([_][]const u8{ "\"OVERRIDE\"", "\"SOURCE\"" }) |want| {
-        const items = try config.explain(a, t.io, tmp.dir, &env);
+        const items = try config.explain(a, t.io, tmp.dir, &env, null);
         try t.expectEqualStrings(want, item(items, "worker_api_key_env").value);
         _ = env.swapRemove("HANU_WORKER_API_KEY_ENV");
     }
@@ -582,7 +582,7 @@ test "config show reports each value with the layer that set it" {
         \\{"theme":"moon","model":"other"}
     });
     try env.put("HANU_TRANSPORT", "sse");
-    const items = try config.explain(g, t.io, tmp.dir, &env);
+    const items = try config.explain(g, t.io, tmp.dir, &env, null);
     try t.expectEqual(config.keys.len, items.len);
     const want = [_][3][]const u8{
         .{ "base_url", "\"http://127.0.0.1:8317/v1\"", "default" },
@@ -636,7 +636,7 @@ test "config set writes the user or project file and refuses user-only keys in t
         \\
     , user);
     try t.expectEqual(0o600, (try tmp.dir.statFile(t.io, ".config/hanu/config.json", .{})).permissions.toMode() & 0o777);
-    const items = try config.explain(g, t.io, tmp.dir, &env);
+    const items = try config.explain(g, t.io, tmp.dir, &env, null);
     try t.expectEqualStrings("project", item(items, "skills_dirs").source);
     try t.expectEqualStrings("[\"skills\"]", item(items, "skills_dirs").value);
     try t.expectEqualStrings("user", item(items, "theme").source);
@@ -660,7 +660,7 @@ test "Chat catalog overlays select SSE, endpoint and effort for both run and pro
         \\{"version":1,"models":{"alias":{"profile":"glm"}}}
     });
     try env.put("HANU_MODEL", "alias");
-    inline for (.{ .run, .probe }) |purpose| {
+    for ([_]config.ResolveOptions{ .run, .probe }) |purpose| {
         const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{}, purpose);
         try t.expectEqualStrings("https://example.com/proxy%20path/v1/chat/completions", cfg.urls.http);
         try t.expectEqual(.sse, cfg.settings.transport);
@@ -682,7 +682,7 @@ test "Chat catalog overlays select SSE, endpoint and effort for both run and pro
         }
     }
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"store\":true}" });
-    inline for (.{ .run, .probe }) |purpose| try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, purpose));
+    for ([_]config.ResolveOptions{ .run, .probe }) |purpose| try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, purpose));
 }
 
 test "catalog validates Chat profile pairs and effort sets after overlay" {
@@ -738,16 +738,16 @@ test "MCP definitions are user-only, replaced as a unit and explained without bi
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{\"mcp_servers\":null}" });
     const selected = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .mcp);
     try t.expectEqualStrings("$HOME", selected.settings.mcp_servers[0].argv[1]);
-    const shown = item(try config.explain(a, t.io, tmp.dir, &env), key);
+    const shown = item(try config.explain(a, t.io, tmp.dir, &env, null), key);
     try t.expectEqualStrings("user", shown.source);
     try t.expectEqualStrings("{\"a-2.z_\":{\"transport\":\"stdio\"}}", shown.value);
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{\"mcp_servers\":{}}" });
     try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
     try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .mcp));
-    inline for (.{ .models, .skills, .probe }) |purpose| _ = try config.resolve(a, t.io, tmp.dir, &env, &.{}, purpose);
+    for ([_]config.ResolveOptions{ .models, .skills, .probe }) |purpose| _ = try config.resolve(a, t.io, tmp.dir, &env, &.{}, purpose);
     try config.set(a, t.io, tmp.dir, &env, key, "{}", .user);
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{}" });
-    try t.expectEqualStrings("{}", item(try config.explain(a, t.io, tmp.dir, &env), key).value);
+    try t.expectEqualStrings("{}", item(try config.explain(a, t.io, tmp.dir, &env, null), key).value);
 }
 
 test "MCP definitions reject ambiguous and unsafe fields offline" {
@@ -812,7 +812,7 @@ test "write pricing parses and displays exact decimals and replaces the whole pr
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data =
         \\{"version":1,"models":{"a":{"price":{"input":1,"output":2}},"c":{"price":{"input":4,"cache_write":0.00000000100,"output":8}}}}
     });
-    const dir = try config.models.loadDirectory(a, t.io, tmp.dir, .{ .relative = "user" });
+    const dir = try config.models.loadDirectory(a, t.io, tmp.dir, .{ .relative = "user" }, "", null);
     for ([_][]const u8{
         \\{"input":1,"output":2}
         ,
@@ -827,6 +827,6 @@ test "write pricing parses and displays exact decimals and replaces the whole pr
     for ([_][]const u8{ "-1", "1e2", "1.2E-3", "0.0000000001", "18446744073.709551616", "18446744074", "null", "\"5\"" }) |bad| {
         const raw = try mem.concat(a, u8, &.{ "{\"version\":1,\"models\":{\"a\":{\"price\":{\"input\":4,\"output\":8,\"cache_write\":", bad, "}}}}" });
         try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = raw });
-        try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, null));
+        try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, null, "", null));
     }
 }

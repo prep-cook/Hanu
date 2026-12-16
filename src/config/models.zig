@@ -99,88 +99,268 @@ fn rate(v: Value) !u64 {
     return std.math.add(u64, units, subunits);
 }
 
-fn prices(v: Value) !Price {
-    if (v != .object) return error.InvalidPrice;
-    var p: Price = .{
-        .input = try rate(v.object.get("input") orelse return error.InvalidPrice),
-        .output = try rate(v.object.get("output") orelse return error.InvalidPrice),
-    };
-    var fields: usize = 2;
-    inline for (.{ "cached_input", "cache_write" }) |key| {
-        if (v.object.get(key)) |value| {
-            @field(p, key) = try rate(value);
-            fields += 1;
-        }
+const Fragment = struct {
+    text: Text,
+
+    const limit = 64;
+
+    pub fn format(f: Fragment, w: *Io.Writer) Io.Writer.Error!void {
+        var end: usize = limit;
+        if (f.text.len <= end) return std.json.fmt(f.text, .{}).format(w);
+        while (f.text[end] & 0xc0 == 0x80) end -= 1;
+        var buf: [limit + "…".len]u8 = undefined;
+        @memcpy(buf[0..end], f.text[0..end]);
+        @memcpy(buf[end..][0.."…".len], "…");
+        try std.json.fmt(buf[0 .. end + "…".len], .{}).format(w);
     }
-    if (v.object.count() != fields) return error.InvalidPrice;
+};
+
+fn prices(v: Value, d: Diagnostic) !Price {
+    if (v != .object) return d.invalid("price: expected an object", .{});
+    var p: Price = undefined;
+    var fields: usize = 0;
+    inline for (.{ "input", "output", "cached_input", "cache_write" }) |key| {
+        if (v.object.get(key)) |value| {
+            @field(p, key) = rate(value) catch return d.invalid("price: " ++ key ++ " rate must be a nonnegative decimal with at most nine fractional digits, no exponent, and fit in u64 after scaling", .{});
+            fields += 1;
+        } else if (comptime eq(u8, key, "input") or eq(u8, key, "output")) {
+            return d.invalid("price: missing " ++ key ++ " rate", .{});
+        } else @field(p, key) = null;
+    }
+    if (v.object.count() != fields) return d.invalid("price: only input, output, cached_input, and cache_write are allowed", .{});
     return p;
 }
 
-fn overlay(a: A, e: *Entry, obj: Value, source: Source) !void {
-    if (obj != .object) return error.InvalidModel;
+fn overlay(e: *Entry, obj: Value, d: Diagnostic) !void {
+    if (obj != .object) return d.invalid("entry must be an object", .{});
     var fields = obj.object.iterator();
     while (fields.next()) |pair| {
         const v = pair.value_ptr.*;
-        const key = std.meta.stringToEnum(std.meta.FieldEnum(Sources), pair.key_ptr.*) orelse return error.InvalidField;
+        const key = std.meta.stringToEnum(std.meta.FieldEnum(Sources), pair.key_ptr.*) orelse
+            return d.invalid("unknown field {f}", .{Fragment{ .text = pair.key_ptr.* }});
         switch (key) {
-            .aa_slug => e.aa_slug = if (v == .null) null else if (v == .string and validSlug(v.string)) v.string else return error.InvalidSlug,
-            .context_window => e.context_window = if (v == .number_string) try std.fmt.parseUnsigned(u64, v.number_string, 10) else return error.InvalidWindow,
-            .context_budget => e.context_budget = if (v == .number_string) try Budget.parse(v.number_string) else return error.InvalidBudget,
-            .price => e.price = try prices(v),
+            .aa_slug => e.aa_slug = if (v == .null) null else if (v == .string and validSlug(v.string)) v.string else return d.invalid("aa_slug: expected null or a lowercase slug of up to 160 characters with single interior hyphens", .{}),
+            .context_window => {
+                const message = "context_window: expected an unsigned 64-bit integer";
+                if (v != .number_string) return d.invalid(message, .{});
+                e.context_window = std.fmt.parseUnsigned(u64, v.number_string, 10) catch return d.invalid(message, .{});
+            },
+            .context_budget => {
+                const message = "context_budget: expected an unsigned 64-bit token count or a decimal ratio between 0 and 1";
+                if (v != .number_string) return d.invalid(message, .{});
+                e.context_budget = Budget.parse(v.number_string) catch return d.invalid(message, .{});
+            },
+            .price => e.price = try prices(v, d),
             .efforts => {
-                if (v != .array or v.array.items.len == 0 or v.array.items.len > 7) return error.InvalidEffort;
-                const set = try a.alloc(Effort, v.array.items.len);
+                if (v != .array or v.array.items.len == 0 or v.array.items.len > 7)
+                    return d.invalid("efforts: expected an array of one to seven effort levels", .{});
+                const set = try d.a.alloc(Effort, v.array.items.len);
                 for (v.array.items, 0..) |level, i| {
-                    set[i] = try effort(level);
-                    if (std.mem.findScalar(Effort, set[0..i], set[i]) != null) return error.DuplicateEffort;
+                    set[i] = effort(level) catch {
+                        if (level != .string) return d.invalid("efforts: levels must be strings", .{});
+                        return d.invalid("effort {f} is not a valid level", .{Fragment{ .text = level.string }});
+                    };
+                    if (std.mem.findScalar(Effort, set[0..i], set[i]) != null)
+                        return d.invalid("efforts: duplicate level \"{t}\"", .{set[i]});
                 }
                 e.efforts = set;
             },
-            .default_effort => e.default_effort = try effort(v),
-            .api => e.api = if (v == .string) std.meta.stringToEnum(Api, v.string) orelse return error.InvalidApi else return error.InvalidApi,
-            .profile => e.profile = if (v == .string) std.meta.stringToEnum(transport.Profile, v.string) orelse return error.InvalidProfile else return error.InvalidProfile,
-            .notes => e.notes = if (v == .string and catalog.clean(v.string, 1024)) v.string else return error.InvalidNotes,
+            .default_effort => e.default_effort = effort(v) catch {
+                if (v != .string) return d.invalid("default_effort: expected a string", .{});
+                return d.invalid("default_effort: {f} is not a valid level", .{Fragment{ .text = v.string }});
+            },
+            .api => e.api = (if (v == .string) std.meta.stringToEnum(Api, v.string) else null) orelse
+                return d.invalid("api: expected responses, chat_completions, messages, or unknown", .{}),
+            .profile => e.profile = (if (v == .string) std.meta.stringToEnum(transport.Profile, v.string) else null) orelse
+                return d.invalid("profile: expected deepseek, glm, or kimi", .{}),
+            .notes => e.notes = if (v == .string and catalog.clean(v.string, 1024)) v.string else return d.invalid("notes: expected a string of up to 1024 bytes without control characters", .{}),
         }
         switch (key) {
-            inline else => |k| @field(e.field_sources, @tagName(k)) = source,
+            inline else => |k| @field(e.field_sources, @tagName(k)) = d.source,
         }
     }
 }
 
-fn loadFile(a: A, io: Io, project: Io.Dir, path: files.Path, source: Source, dir: *Directory) !void {
-    const d = try files.directory(io, project, path, false);
-    defer d.close(io);
-    const access: files.Access = if (source == .user) .user else .project;
-    const raw = try files.read(a, io, d, "models.json", access, 256 * 1024);
-    try files.checkDir(io, d, access);
-    const root = try std.json.parseFromSliceLeaky(Value, a, raw, .{ .parse_numbers = false, .duplicate_field_behavior = .@"error" });
-    if (root != .object or root.object.count() != 2) return error.InvalidSchema;
-    const version = root.object.get("version") orelse return error.InvalidSchema;
-    const entries = root.object.get("models") orelse return error.InvalidSchema;
-    if (version != .number_string or !eq(u8, version.number_string, "1") or entries != .object or entries.object.count() > 1024) return error.InvalidSchema;
-    var it = entries.object.iterator();
-    while (it.next()) |p| {
-        if (!validId(p.key_ptr.*)) return error.InvalidId;
-        const stored = try dir.getOrPut(a, p.key_ptr.*);
-        if (!stored.found_existing) stored.value_ptr.* = .{};
-        try overlay(a, stored.value_ptr, p.value_ptr.*, source);
+/// std.json reports DuplicateField but does not give the key. Rescan only on
+/// that error, checking decoded keys in their own object (not array) scope.
+fn duplicateKey(a: A, raw: Text) !?Text {
+    const Frame = struct { keys: ?std.StringHashMapUnmanaged(void), want_key: bool = true };
+    var stack: std.ArrayList(Frame) = .empty;
+    var scanner = std.json.Scanner.initCompleteInput(a, raw);
+    defer scanner.deinit();
+    while (true) {
+        const token = try scanner.peekNextTokenType();
+        if (stack.items.len != 0) {
+            const frame = &stack.items[stack.items.len - 1];
+            if (frame.keys) |*keys| {
+                if (frame.want_key and token == .string) {
+                    const key = (try scanner.nextAlloc(a, .alloc_always)).allocated_string;
+                    if ((try keys.getOrPut(a, key)).found_existing) return key;
+                    frame.want_key = false;
+                    continue;
+                }
+                frame.want_key = true;
+            }
+        }
+        switch (token) {
+            .object_begin, .array_begin => {
+                _ = try scanner.next();
+                try stack.append(a, .{ .keys = if (token == .object_begin) .empty else null });
+            },
+            .object_end, .array_end => {
+                _ = try scanner.next();
+                _ = stack.pop();
+            },
+            .end_of_document => return null,
+            else => try scanner.skipValue(),
+        }
     }
 }
 
-pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path) !Directory {
-    var dir: Directory = .empty;
-    for ([_]Source{ .user, .project }) |source| {
-        loadFile(a, io, project, if (source == .user) user orelse continue else .{ .relative = ".hanu" }, source, &dir) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            error.OutOfMemory => return err,
-            else => return error.InvalidModelsCatalog,
+const filename = "models.json";
+const project_dir = ".hanu";
+const project_file = project_dir ++ "/" ++ filename;
+const file_limit = 256 * 1024;
+
+fn readFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path) !Text {
+    var reason: ?Text = null;
+    const dir = files.directory(io, project, path, false, &reason) catch |err| return d.readFailure(err, reason orelse switch (err) {
+        error.AccessDenied => "permission denied opening catalog directory",
+        error.SymLinkLoop => "catalog directory must not be a symbolic link",
+        error.NotDir => "a catalog path component is not a directory or is a symbolic link",
+        else => null,
+    });
+    defer dir.close(io);
+    const access: files.Access = if (d.source == .user) .user else .project;
+    const raw = files.read(d.a, io, dir, filename, access, file_limit, &reason) catch |err| return d.readFailure(err, reason orelse switch (err) {
+        error.AccessDenied => "permission denied reading file",
+        error.SymLinkLoop => "file must not be a symbolic link",
+        error.FileTooLarge => "file exceeds 256 KiB",
+        error.FileChanged => "file changed while being read",
+        else => null,
+    });
+    files.checkDir(io, dir, access, &reason) catch |err| return d.readFailure(err, reason);
+    return raw;
+}
+
+fn loadFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path, dir: *Directory) !void {
+    const a = d.a;
+    const raw = try readFile(d, io, project, path);
+    var scanner = std.json.Scanner.initCompleteInput(a, raw);
+    defer scanner.deinit();
+    var pos: std.json.Diagnostics = .{};
+    scanner.enableDiagnostics(&pos);
+    const root = std.json.parseFromTokenSourceLeaky(Value, a, &scanner, .{ .parse_numbers = false }) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        if (d.out == null) return error.InvalidModelsCatalog;
+        if (err == error.DuplicateField) {
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            if (duplicateKey(scratch.allocator(), raw) catch null) |key|
+                return d.invalid("duplicate key {f}", .{Fragment{ .text = key }});
+            return d.invalid("duplicate key at line {d}", .{pos.getLine()});
+        }
+        return d.invalid("not valid JSON at line {d}", .{pos.getLine()});
+    };
+    const keys = "top level must have exactly \"version\" and \"models\"";
+    if (root != .object or root.object.count() != 2) return d.invalid(keys, .{});
+    const version = root.object.get("version") orelse return d.invalid(keys, .{});
+    const entries = root.object.get("models") orelse return d.invalid(keys, .{});
+    if (version != .number_string or !eq(u8, version.number_string, "1")) return d.invalid("version must be 1", .{});
+    if (entries != .object) return d.invalid("models must be an object", .{});
+    if (entries.object.count() > 1024) return d.invalid("models must have at most 1024 entries", .{});
+    var it = entries.object.iterator();
+    while (it.next()) |p| {
+        const id = p.key_ptr.*;
+        if (!validId(id)) return d.invalid("model id {f} is not allowed", .{Fragment{ .text = id }});
+        const stored = try dir.getOrPut(a, id);
+        if (!stored.found_existing) stored.value_ptr.* = .{};
+        var entry = d;
+        entry.model = id;
+        try overlay(stored.value_ptr, p.value_ptr.*, entry);
+    }
+}
+
+const Diagnostic = struct {
+    a: A,
+    user: ?files.Path,
+    home: Text,
+    out: ?*?Text,
+    source: Source = .project,
+    related: ?Source = null,
+    model: ?Text = null,
+
+    fn userFile(d: Diagnostic) !Text {
+        const user = d.user.?;
+        const path = try Io.Dir.path.join(d.a, &.{ user.root, user.relative, filename });
+        if (d.home.len != 0) {
+            const prefix = std.mem.trimEnd(u8, d.home, "/");
+            if (std.mem.cutPrefix(u8, path, prefix)) |suffix| {
+                if (std.mem.startsWith(u8, suffix, "/")) return d.a.print("~/{s}", .{std.mem.trimStart(u8, suffix, "/")});
+            }
+        }
+        return path;
+    }
+
+    fn invalid(d: Diagnostic, comptime fmt: Text, args: anytype) error{InvalidModelsCatalog} {
+        if (d.out) |out| {
+            const both = d.related != null and d.related.? != d.source;
+            const path = if (both or d.source == .user) d.userFile() catch return error.InvalidModelsCatalog else project_file;
+            const paths = .{ path, if (both) " and " ++ project_file else "" };
+            const prefix = "invalid models catalog {s}{s}: ";
+            out.* = if (d.model) |id|
+                d.a.print(prefix ++ "model {f}: " ++ fmt, paths ++ .{Fragment{ .text = id }} ++ args) catch null
+            else
+                d.a.print(prefix ++ fmt, paths ++ args) catch null;
+        }
+        return error.InvalidModelsCatalog;
+    }
+
+    fn conflict(d: Diagnostic, source: Source, related: ?Source, comptime fmt: Text, args: anytype) error{InvalidModelsCatalog} {
+        var at = d;
+        at.source = source;
+        at.related = related;
+        return at.invalid(fmt, args);
+    }
+
+    fn readFailure(d: Diagnostic, err: anyerror, reason: ?Text) error{ FileNotFound, OutOfMemory, InvalidModelsCatalog } {
+        return switch (err) {
+            error.FileNotFound => error.FileNotFound,
+            error.OutOfMemory => error.OutOfMemory,
+            else => if (reason) |msg| d.invalid("{s}", .{msg}) else d.invalid("cannot read catalog ({t})", .{err}),
         };
     }
-    var it = dir.valueIterator();
-    while (it.next()) |e| {
-        if ((e.api == .chat_completions) != (e.profile != null)) return error.InvalidModelsCatalog;
-        for (e.efforts orelse &.{}) |level| if (!e.validEffort(level)) return error.InvalidModelsCatalog;
-        if (e.default_effort) |level| if (!(e.supports(level) orelse true)) return error.InvalidModelsCatalog;
+};
+
+pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Text, diagnostic: ?*?Text) !Directory {
+    var d: Diagnostic = .{ .a = a, .user = user, .home = home, .out = diagnostic };
+    var dir: Directory = .empty;
+    for ([_]Source{ .user, .project }) |source| {
+        d.source = source;
+        loadFile(d, io, project, if (source == .user) user orelse continue else .{ .relative = project_dir }, &dir) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => |e| return e,
+        };
+    }
+    var it = dir.iterator();
+    while (it.next()) |pair| {
+        d.model = pair.key_ptr.*;
+        const e = pair.value_ptr;
+        const src = e.field_sources;
+        if (e.api == .chat_completions and e.profile == null)
+            return d.conflict(src.api.?, null, "api chat_completions needs a profile", .{});
+        if (e.profile != null and e.api != .chat_completions)
+            return d.conflict(src.profile.?, src.api, "profile requires api chat_completions", .{});
+        for (e.efforts orelse &.{}) |level| {
+            if (!e.validEffort(level))
+                return d.conflict(src.efforts.?, src.api, "effort \"{t}\" is not valid for api chat_completions", .{level});
+        }
+        if (e.default_effort) |level| {
+            if (!e.validEffort(level))
+                return d.conflict(src.default_effort.?, src.api, "default_effort \"{t}\" is not valid for api chat_completions", .{level});
+            if (!(e.supports(level) orelse true))
+                return d.conflict(src.default_effort.?, src.efforts, "default_effort \"{t}\" is not in its efforts", .{level});
+        }
     }
     return dir;
 }

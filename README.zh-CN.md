@@ -121,7 +121,7 @@ hanu mcp call notes echo '{"text":"hello"}' -f json -c tool -c content
 
 ### 模型目录：DeepSeek、GLM 和 Kimi
 
-在 `models.json` 中指定 `api` 和 `profile`。Hanu 不会根据模型 ID 或网关的 `/models` 列表推断这两个字段。若省略 `api` 或设为 `"unknown"`，Hanu 会警告并使用 Responses。Chat Completions 要求 `profile` 为 `deepseek`、`glm` 或 `kimi`，其他 API 不接受 `profile`。
+在 `models.json` 中指定 `api` 和 `profile`。Hanu 不会根据模型 ID 或网关的 `/models` 列表推断这两个字段。若省略 `api` 或设为 `"unknown"`，Hanu 会警告并使用 Responses。Chat Completions 要求 `profile` 为 `deepseek`、`glm` 或 `kimi`，其他 API 不接受 `profile`。模型目录无效时，Hanu 会在标准错误中指出文件和原因。如果出错的字段分别来自用户和项目模型目录，错误消息会列出两个文件。
 
 ```json
 {

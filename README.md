@@ -119,7 +119,7 @@ Use an absolute executable path. Hanu passes arguments literally in `/` and forw
 
 ### Model catalog: DeepSeek, GLM and Kimi
 
-Set `api` and `profile` in `models.json`. Hanu never infers either from a model ID or the gateway's `/models` list. If `api` is absent or `"unknown"`, Hanu warns and uses Responses. Chat Completions requires a `deepseek`, `glm` or `kimi` profile. Other APIs do not accept `profile`.
+Set `api` and `profile` in `models.json`. Hanu never infers either from a model ID or the gateway's `/models` list. If `api` is absent or `"unknown"`, Hanu warns and uses Responses. Chat Completions requires a `deepseek`, `glm` or `kimi` profile. Other APIs do not accept `profile`. If the catalog is invalid, Hanu names the file and the reason on stderr. If fields from both catalogs cause the error, Hanu names both files.
 
 ```json
 {
