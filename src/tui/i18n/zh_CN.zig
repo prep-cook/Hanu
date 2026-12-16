@@ -53,4 +53,17 @@ pub const strings: Strings = .{
         "/ 列出命令：↑/↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭 · /exit 退出\n" ++
         "分页器、上下文与帮助：/ 查找（智能大小写） · Enter 搜索 · n/N 下一个/上一个 · Esc 取消\n" ++
         "y 复制选区或已加载的文本 · Esc/q 关闭",
+    .viewer = .{
+        .copy = "y 复制",
+        .find = "/ 查找",
+        .next = "n/N 下一个/上一个",
+        .wheel = "滚轮",
+        .close = "Esc/q 关闭",
+        .enter_find = "Enter 搜索",
+        .cancel = "Esc 取消",
+        .match = "匹配",
+        .wrapped = "已绕回",
+        .missing = "未找到",
+        .quit = "q 关闭",
+    },
 };

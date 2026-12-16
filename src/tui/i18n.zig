@@ -19,6 +19,23 @@ pub const Strings = struct {
     help_title: []const u8,
     /// The /help body, one topic per line.
     help: []const u8,
+    /// The /help footer and find line. Other viewers show the English table.
+    viewer: Viewer,
+};
+
+/// Key hints first, then find states.
+pub const Viewer = struct {
+    copy: []const u8,
+    find: []const u8,
+    next: []const u8,
+    wheel: []const u8,
+    close: []const u8,
+    enter_find: []const u8,
+    cancel: []const u8,
+    match: []const u8,
+    wrapped: []const u8,
+    missing: []const u8,
+    quit: []const u8,
 };
 
 /// One field per `/` command, named without the slash.

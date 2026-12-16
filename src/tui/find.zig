@@ -5,6 +5,7 @@ const v = @import("vaxis");
 const Doc = @import("render_text.zig");
 const Archive = @import("pager.zig");
 const theme = @import("theme.zig");
+const i18n = @import("i18n.zig");
 const A = std.mem.Allocator;
 const Find = @This();
 const mem = std.mem;
@@ -212,16 +213,17 @@ pub fn seek(f: *Find, a: A, body: *Doc, archive: ?*Archive, info: *Doc, start: u
     }
 }
 
-pub fn hint(f: *const Find, a: A) !?[]const u8 {
-    if (f.input) |*q| return try a.print(" /{s}  · Enter find · Esc cancel", .{q.text()});
+pub fn hint(f: *const Find, a: A, words: *const i18n.Viewer) !?[]const u8 {
+    if (f.input) |*q| return try a.print(" /{s}  · {s} · {s}", .{ q.text(), words.enter_find, words.cancel });
     const state = switch (f.status) {
         .idle => return null,
-        .found => "match",
-        .wrapped => "wrapped",
-        .missing => "not found",
+        .found => words.match,
+        .wrapped => words.wrapped,
+        .missing => words.missing,
+        // Only an archive scan stops here, and only the pager reads archives.
         .limited => return " 16 MiB limit · n/N continue · q closes",
     };
-    return try a.print(" {s} · /{s} · n/N next/prev · q closes", .{ state, f.query.text() });
+    return try a.print(" {s} · /{s} · {s} · {s}", .{ state, f.query.text(), words.next, words.quit });
 }
 
 pub fn highlight(f: *const Find, win: v.Window, pal: *const theme.Palette, y: u16, text: []const u8, row: Doc.Row) void {

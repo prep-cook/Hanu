@@ -54,4 +54,17 @@ pub const strings: Strings = .{
         "/ lists commands: ↑/↓ select · Tab complete · Enter run · Esc close · /exit quits\n" ++
         "Pager, context and help: / find (smart case) · Enter search · n/N next/previous · Esc cancel\n" ++
         "y copy selection or loaded text · Esc/q close",
+    .viewer = .{
+        .copy = "y copy",
+        .find = "/ find",
+        .next = "n/N next/prev",
+        .wheel = "wheel",
+        .close = "Esc/q closes",
+        .enter_find = "Enter find",
+        .cancel = "Esc cancel",
+        .match = "match",
+        .wrapped = "wrapped",
+        .missing = "not found",
+        .quit = "q closes",
+    },
 };
