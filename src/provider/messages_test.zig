@@ -490,3 +490,33 @@ test "Messages bound retained block metadata before re-encoding" {
     const right: [256]u8 = @splat(']');
     try t.expectError(error.StreamLimit, feed(&s, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\",\"extra\":" ++ left ++ "0" ++ right ++ "}}"));
 }
+
+test "Messages M3: replay joined thinking bytes with the recorded signature" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try request(a);
+    var f = try Fixture.init(a, "thinking");
+    const turn = while (true) {
+        switch (try f.next(&s)) {
+            .completed => |v| break v,
+            .notice => |n| try t.expectEqualStrings("OK", n.text),
+            .none, .ignored => {},
+            .failed => return error.UnexpectedFailure,
+        }
+    };
+    try t.expectEqualStrings("OK", turn.model.assistant_text);
+    const ref = turn.blobs[0].hash.hex();
+    const req = try msg.encode(a, endpoint, .{
+        .model = model,
+        .instructions = "sys",
+        .history = &.{ .{ .kind = .user, .text = "go" }, .{ .kind = .assistant, .text = "OK", .opaque_ref = &ref } },
+        .blobs = turn.blobs,
+        .messages = &.{"again"},
+    });
+    const assistant = (try json(a, req.body)).get("messages").?.array.items[1].object;
+    const block = assistant.get("content").?.array.items[0].object;
+    try t.expectEqualStrings("thinking", block.get("type").?.string);
+    try t.expectEqualStrings("5e5e1b781d495f9e8e99d09c89ac6cef10603e50e5f8cffc55bac7985c037f0f", &m.BlobHash.of(block.get("thinking").?.string).hex());
+    try t.expectEqualStrings("dbf11c3eea54a1d58de342e14d5e1c4ea85b3388566d0862e9ce001453922ca5", &m.BlobHash.of(block.get("signature").?.string).hex());
+}
