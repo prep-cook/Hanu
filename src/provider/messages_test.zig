@@ -674,7 +674,7 @@ test "Messages probe accepts a validated one-token stop, not other incomplete re
     defer ar.deinit();
     const a = ar.allocator();
     for ([_]Text{ "max_tokens", "end_turn", "refusal", "pause_turn", "model_context_window_exceeded" }, 0..) |reason, i| {
-        var req = try msg.encode(a, endpoint, .{ .model = model, .effort = "low", .probe = true, .messages = &.{"Reply OK."} });
+        var req = try msg.encode(a, endpoint, .{ .model = model, .effort = "low", .probe = true, .max_tokens = 64_000, .messages = &.{"Reply OK."} });
         const root = try json(a, req.body);
         try t.expectEqual(1, root.get("max_tokens").?.integer);
         try t.expect(!root.contains("tools") and !root.contains("tool_choice"));

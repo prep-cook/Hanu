@@ -335,6 +335,7 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
         .parent_ledger = if (interactive) null else init.environ_map.get("HANU_AGENT_LEDGER"),
         .parent_run = if (interactive) null else init.environ_map.get("HANU_AGENT_RUN"),
         .context_window = cfg.settings.context_window,
+        .max_tokens = entry.max_tokens,
         .context_budget = cfg.settings.context_budget,
         .session_id = id,
         .reasoning_effort = cfg.settings.reasoning_effort,
