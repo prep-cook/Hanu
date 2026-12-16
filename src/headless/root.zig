@@ -405,6 +405,7 @@ const Controller = struct {
     }
 
     fn deinit(c: *Controller) void {
+        c.r.shutdownFiles();
         while (c.len != 0) c.pop().free(c.r.gpa);
     }
 
@@ -492,6 +493,8 @@ const Controller = struct {
             break :blk r.io.concurrent(heartbeat, .{ c, c.turn_id + 1, ms, start.toMilliseconds() }) catch null;
         } else null;
         defer if (ticker) |*f| f.cancel(r.io);
+        r.file_controller = .{ .mutex = &c.turn_lock, .changed = &c.changed };
+        errdefer r.closeFiles();
         r.beginLimits();
         v.turn_usage = .{};
         v.terminal_status = null;
@@ -514,6 +517,7 @@ const Controller = struct {
                 // Freeze the outcome. Input during export belongs to the next turn.
                 c.finishing = true;
                 c.turn_lock.unlock(r.io);
+                r.closeFiles();
                 const elapsed = start.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds();
                 var kinds: [3]m.LimitKind = undefined;
                 var n: usize = 0;
@@ -572,6 +576,7 @@ const Controller = struct {
                 try r.observeLimits(true);
                 if (r.opts.limits.hard) return null;
             }
+            r.drainFiles();
             try c.changed.wait(r.io, &c.turn_lock);
         }
         if (c.interrupted or c.len == 0) return null;

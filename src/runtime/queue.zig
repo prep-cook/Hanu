@@ -67,7 +67,14 @@ pub const Event = struct {
     }
 };
 
+pub const FileResult = struct {
+    arena: std.heap.ArenaAllocator,
+    value: m.TurnFiles,
+};
+
 items: [256]Event = undefined,
+// Like background completion, this single receipt never consumes a control slot.
+files: ?FileResult = null,
 len: usize = 0,
 mutex: Io.Mutex = .init,
 ready: Io.Condition = .init,
@@ -226,11 +233,26 @@ pub fn discardInputs(q: *Q, io: Io, a: std.mem.Allocator) void {
     q.input_count = 0;
 }
 
+pub fn postFiles(q: *Q, io: Io, result: FileResult) void {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    std.debug.assert(q.files == null);
+    q.files = result;
+    q.ready.signal(io);
+}
+
+pub fn takeFiles(q: *Q, io: Io) ?FileResult {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    defer q.files = null;
+    return q.files;
+}
+
 /// The empty observation is the admission point for the next guard.
 pub fn hasPendingWork(q: *Q, io: Io) bool {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
-    return q.ready_mask != 0 or q.cancel_pending or q.commandIndex(.live) != null;
+    return q.files != null or q.ready_mask != 0 or q.cancel_pending or q.commandIndex(.live) != null;
 }
 
 pub fn hasCommands(q: *Q, io: Io) bool {
