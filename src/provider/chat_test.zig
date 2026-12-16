@@ -626,6 +626,44 @@ test "Kimi defaults omitted writes to zero on failed attempts" {
     }
 }
 
+test "Kimi counts repeated stream usage once" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    inline for (.{
+        .{
+            "kimi-k2.6", 0, 0,
+            \\"cached_tokens":0
+        },
+        .{
+            "kimi-k2.6", 2048, 0,
+            \\"cached_tokens":2048,"prompt_tokens_details":{"cached_tokens":2048}
+        },
+        .{
+            "kimi-k3", 0, 3584,
+            \\"cached_tokens":0,"prompt_tokens_details":{"cache_write_tokens":3584}
+        },
+        .{
+            "kimi-k3", 3584, 0,
+            \\"cached_tokens":3584,"prompt_tokens_details":{"cached_tokens":3584,"cache_write_tokens":0}
+        },
+    }) |case| {
+        const model, const reads, const writes, const cache_fields = case;
+        var s = (try chat.encode(a, .kimi, endpoint, .{ .model = model })).stream;
+        const expected: c.Usage = .{ .input_tokens = 4096, .output_tokens = 7, .reads = reads, .writes = writes };
+        const report = "{\"prompt_tokens\":4096,\"completion_tokens\":7," ++ cache_fields ++ "}";
+        const finish =
+            \\{"id":"r","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":
+        ++ report ++ "}";
+        try t.expect((try feed(&s, finish)) == .none);
+        try t.expectEqualDeep(expected, (try s.latest_usage).?);
+        try t.expect((try feed(&s, "{\"choices\":[],\"usage\":" ++ report ++ "}")) == .none);
+        const done = (try feed(&s, "[DONE]")).completed;
+        try t.expectEqualDeep(expected, done.usage.?);
+        try t.expectEqualDeep(expected.snapshot(), done.model.usage);
+    }
+}
+
 test "Kimi rejects invalid write counts before dispatch without wrapping" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
