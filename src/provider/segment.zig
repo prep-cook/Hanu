@@ -30,10 +30,13 @@ pub const Failure = struct {
     close_code: u16 = 1006,
     partial: bool = false,
 
-    pub fn describe(f: Failure, buf: []u8) ![]const u8 {
+    pub fn describe(f: Failure, buf: []u8, background: bool) ![]const u8 {
         const label = if (f.code != .unknown) @tagName(f.code) else @tagName(f.kind);
         if (f.kind == .closed) return std.fmt.bufPrint(buf, "{s} {d}", .{ label, f.close_code });
-        if (f.status != 0) return std.fmt.bufPrint(buf, "{s} {d}", .{ label, f.status });
+        if (f.status != 0) {
+            const developer = background and !f.handshake and (f.kind == .http or f.kind == .remote) and f.status == 400;
+            return std.fmt.bufPrint(buf, "{s} {d}{s}", .{ label, f.status, if (developer) " · developer replay" else "" });
+        }
         return std.fmt.bufPrint(buf, "{s}", .{label});
     }
 };
@@ -97,7 +100,9 @@ pub const Budget = struct {
                 401, 403, 404, 422 => false,
                 400 => reset,
                 408, 429, 500, 502, 503, 504, 529 => true,
-                else => f.code != .unknown,
+                // A transient code does not turn a permanent status (e.g. 402) into a retry.
+                0 => f.code != .unknown,
+                else => reset,
             },
             else => false,
         };

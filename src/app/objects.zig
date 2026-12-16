@@ -311,6 +311,7 @@ fn modelCells(a: A, row: config.models.Row) ![]const Cell {
         .{ .text = row.id },
         .{ .text = @tagName(row.availability) },
         text(if (row.api) |v| @tagName(v) else null),
+        text(if (row.profile) |v| @tagName(v) else null),
         if (row.context_window) |v| .{ .int = v } else .none,
         if (row.context_budget) |b| .{ .raw = try std.json.Stringify.valueAlloc(a, b, .{}) } else .none,
         if (row.price) |p| .{ .raw = try std.json.Stringify.valueAlloc(a, p, .{}) } else .none,

@@ -183,7 +183,7 @@ pub fn main(init: std.process.Init) !u8 {
             if (err == error.WriteFailed) return err;
             return startFailure(parsed.json, out, err);
         },
-        .probe => probe(init, parsed.flags, out),
+        .probe => probe(init, parsed.flags, out) catch |err| startFailure(false, out, err),
         else => unreachable,
     };
 }
@@ -293,6 +293,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
     const opts: runtime.Options = .{
         .interactive = interactive,
         .link = .{
+            .api = cfg.api,
             .url = cfg.urls.http,
             .key = key,
             .headers = cfg.settings.extra_headers,
@@ -429,10 +430,13 @@ fn probe(init: std.process.Init, flags: []const []const u8, out: *std.Io.Writer)
         try out.flush();
         return 77;
     }
+    const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
+    if (entry.api == null or entry.api == .unknown) std.log.warn("API unconfirmed; assuming Responses", .{});
     var failed = false;
     for ([_]provider.Wire{ .ws, .sse }) |wire| {
         if ((cfg.settings.transport == .ws and wire == .sse) or (cfg.settings.transport == .sse and wire == .ws)) continue;
         const result = provider.run(init.gpa, init.io, .{
+            .api = cfg.api,
             .http_url = cfg.urls.http,
             .headers = cfg.settings.extra_headers,
             .effort = cfg.settings.reasoning_effort,
@@ -440,16 +444,16 @@ fn probe(init: std.process.Init, flags: []const []const u8, out: *std.Io.Writer)
             .model = cfg.settings.model,
             .wire = wire,
         }) catch |err| {
-            try out.print("{t} FAIL: {t}\n", .{ wire, err });
+            try out.print("{t} FAIL: api={s}; {t}\n", .{ wire, @tagName(cfg.api), err });
             failed = true;
             continue;
         };
         switch (result) {
             .http_status => |s| {
-                try out.print("{t} FAIL: HTTP {d}\n", .{ wire, @backingInt(s) });
+                try out.print("{t} FAIL: api={s}; HTTP {d}\n", .{ wire, @tagName(cfg.api), @backingInt(s) });
                 failed = true;
             },
-            .completed => |u| try out.print("{t} PASS: response.completed; store=false requested; input={d} output={d}\n", .{ wire, u.input_tokens, u.output_tokens }),
+            .completed => |u| try out.print("{t} PASS: api={s}; input={d} cached={?d} output={d}\n", .{ wire, @tagName(cfg.api), u.input_tokens, u.cachedTokens(), u.output_tokens }),
         }
     }
     try out.flush();

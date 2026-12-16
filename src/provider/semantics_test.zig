@@ -63,6 +63,21 @@ test "one codec: hydrate authorized reasoning, full vs incremental input and exa
     try t.expectEqualStrings("�A", legacy.object.get("input").?.array.items[0].object.get("output").?.string);
 }
 
+test "Responses server_error cannot override HTTP 402 or 409" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const code = c.httpError(ar.allocator(),
+        \\{"error":{"code":"server_error"}}
+    );
+    try t.expectEqual(.server_error, code);
+    var b = seg.Budget.init(.sse);
+    try b.issue(.{});
+    for ([_]u16{ 402, 409 }) |status| {
+        try t.expect(b.failed(.{}, .{ .kind = .http, .status = status, .code = code }, false, 0) == .stop);
+    }
+    try t.expect(b.failed(.{}, .{ .kind = .remote, .code = code }, false, 0) == .retry);
+}
+
 test "virtual clock: 128 schedules cover segmentation, classifications, full jitter and one budget" {
     const l: seg.Link = .{ .opened_ms = 0, .last_ms = 2699999 };
     try t.expect(!l.roll(2699999, .user) and l.roll(2700000, .user));
