@@ -3048,6 +3048,21 @@ test "a log line is painted by its level: warning, error, or muted" {
     }
 }
 
+test "usage rows own their names until history is cleared or the view closes" {
+    const t = std.testing;
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    var name = "first".*;
+    const node: m.EventNode = .{ .id = @fromBackingInt(1), .parent_id = .root, .kind = .{ .model_turn = .{ .model = &name } } };
+    try ui.includeUsage(&node);
+    name = "other".*;
+    try t.expectEqualStrings("first", ui.usage_rows.items[0].model);
+    ui.clearHistory();
+    try ui.includeUsage(&node);
+    try t.expectEqual(1, ui.usage_rows.items.len);
+    try t.expectEqualStrings("other", ui.usage_rows.items[0].model);
+}
+
 test "startup notices sit under the header, indented like other cells, once" {
     const t = std.testing;
     const Observer = struct {
