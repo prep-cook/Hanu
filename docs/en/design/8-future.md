@@ -1,7 +1,8 @@
 ## 8. Appendix: Future Directions (M4, Not Yet Implemented)
 
-V0–V1 **strictly prohibit speculative empty interfaces or unused config keys**; M4 extensions grow naturally from existing boundaries:
-- **Plugins / Hooks / RPC (`hanu_ext` in L3)**: Never embed a JS/Lua/WASM VM. Capability plugins = Skill + CLI or MCP; Hooks separate default async read-only `Observer` (bounded concurrency `4`, timeout `10 s`, non-blocking) from explicit opt-in hard-timeout (`3 s`) synchronous `pre_turn_inject` (persisted into `EventTree` for deterministic Rewind) and `pre_exec_gate`; external orchestration/ACP reuses L2's existing `Command / DomainEvent` protocol.
+V0–V1 forbid speculative empty interfaces and unused config keys. M4 would extend existing boundaries through `hanu_ext` in L3:
 
----
-
+- Plugins combine a Skill with a CLI or MCP. Never embed a JS/Lua/WASM VM.
+- Hooks default to an asynchronous, read-only `Observer`. It never blocks, limits concurrency to `4` and times out after `10 s`.
+- Synchronous `pre_turn_inject` and `pre_exec_gate` require explicit opt-in and a hard `3 s` timeout. Persist `pre_turn_inject` in `EventTree` for deterministic rewind.
+- External orchestration and ACP reuse the L2 `Command / DomainEvent` protocol for RPC.

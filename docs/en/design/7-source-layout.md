@@ -23,11 +23,8 @@ src/
 
 | Milestone | Implementation & Verification Boundary |
 |---|---|
-| M0 | Lock module DAG, dependencies, and config precedence; compile real `libvaxis` and `probe`. Missing credentials return `SKIP`, never auth success |
-| M1a | Event tree, single-writer transactions, Bash snapshots, and bounded output capture; verified across restarts and byte-exact archives |
-| M1b | Shared WS/SSE codec/budget, headless frontend driving the same runtime; verified by peer-observed wire frames and real Bash spawn counts under fencing |
-| M2 | Alt-Screen editor (since replaced by the inline region, [§5.2](5.2-tui.md#52-single-authoritative-libvaxis-tui-no-pseudo-dual-mode-no-wrapper-shells)), cards, scrolling, and status protocol; verified in private PTY / `hc` server for first prompt, paste, paging, Steering, and interrupts |
-| M3 | Branches & head reconciliation, `/context`, Pager, and crash recovery; verified for in-flight cancel & replay, TTL segmentation, handshake fallback, and persisted host telemetry |
-
----
-
+| M0 | Locked the module DAG, dependencies and config precedence. Compiled real `libvaxis` and `probe`. Missing credentials return `SKIP`, never authentication success. |
+| M1a | Event tree, single-writer transactions, Bash snapshots and bounded output capture. Verified across restarts and with byte-exact archives. |
+| M1b | WS and SSE share a codec and budget. Headless drives the same runtime. Verified wire frames at the peer and counted real Bash spawns under fencing. |
+| M2 | Alt-Screen editor (later replaced by the inline region, [§5.2](5.2-tui.md#52-single-authoritative-libvaxis-tui-no-pseudo-dual-mode-no-wrapper-shells)), cards, scrolling and status protocol. Verified first prompt, paste, paging, steering and interrupts in a private PTY / `hc` server. |
+| M3 | Branches, head reconciliation, `/context`, Pager and crash recovery. Verified in-flight cancel and replay, TTL segmentation, handshake fallback and persisted host telemetry. |
