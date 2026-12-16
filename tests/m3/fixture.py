@@ -92,7 +92,6 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         tool, = body['tools']
         if chat:
             assert tool['type'] == 'function' and tool['function']['name'] == 'bash'
-            assert body['messages'][0]['role'] == 'system'
         else:
             assert tool['name'] == 'bash'
         assert body.get('type')=='response.create' if ws else body['stream'] is True

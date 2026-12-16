@@ -89,7 +89,7 @@ pub fn encode(a: A, profile: Profile, endpoint: []const u8, in: common.Input) !R
         .profile = profile,
     };
     var messages: std.ArrayList(Message) = .empty;
-    try messages.append(a, try Message.text(a, "system", in.instructions));
+    if (in.instructions.len != 0) try messages.append(a, try Message.text(a, "system", in.instructions));
     for (in.history) |row| try messages.append(a, switch (row.kind) {
         .background_result => return error.BackgroundReplayUnsupported,
         .user => try Message.text(a, "user", row.text orelse return error.InvalidRow),

@@ -37,6 +37,27 @@ fn expectJson(a: A, expected: []const u8, actual: std.json.Value) !void {
     try t.expectEqualStrings(expected, try std.json.Stringify.valueAlloc(a, actual, .{}));
 }
 
+test "Chat sends a system message only for non-empty instructions" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const user =
+        \\{"role":"user","content":"Reply OK."}
+    ;
+    const system =
+        \\{"role":"system","content":"system prompt"}
+    ;
+    for (std.enums.values(chat.Profile)) |profile| {
+        var input: c.Input = .{ .model = "m", .messages = &.{"Reply OK."} };
+        const empty = try json(a, (try chat.encode(a, profile, endpoint, input)).body);
+        try expectJson(a, "[" ++ user ++ "]", empty.get("messages").?);
+
+        input.instructions = "system prompt";
+        const non_empty = try json(a, (try chat.encode(a, profile, endpoint, input)).body);
+        try expectJson(a, "[" ++ system ++ "," ++ user ++ "]", non_empty.get("messages").?);
+    }
+}
+
 test "Chat replays interleaved calls as one assistant, then exact receipts and steering" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -134,7 +155,7 @@ test "Chat allows notes, edited rows and missing reasoning, omits foreign blobs"
     } };
     const root = try json(a, (try chat.encode(a, .glm, endpoint, input)).body);
     try expectJson(a,
-        \\[{"role":"system","content":""},{"role":"assistant","content":"[context note]\nedited"},{"role":"assistant","content":""},{"role":"assistant","content":"authored"},{"role":"assistant","content":null,"tool_calls":[{"id":"x","type":"function","function":{"name":"bash","arguments":"{\"command\":\"pwd\",\"timeout_s\":120}"}}]},{"role":"tool","content":"�","tool_call_id":"x"}]
+        \\[{"role":"assistant","content":"[context note]\nedited"},{"role":"assistant","content":""},{"role":"assistant","content":"authored"},{"role":"assistant","content":null,"tool_calls":[{"id":"x","type":"function","function":{"name":"bash","arguments":"{\"command\":\"pwd\",\"timeout_s\":120}"}}]},{"role":"tool","content":"�","tool_call_id":"x"}]
     , root.get("messages").?);
     try expectJson(a, "{\"type\":\"enabled\",\"clear_thinking\":false}", root.get("thinking").?);
     try t.expect(root.get("tool_stream").?.bool and !root.contains("stream_options"));
@@ -159,7 +180,7 @@ test "DeepSeek replays reasoning without tool calls as empty assistant content" 
     const messages = (try json(a, request.body)).get("messages").?.array.items;
     try expectJson(a,
         \\{"role":"assistant","content":"","reasoning_content":"x"}
-    , messages[1]);
+    , messages[0]);
 }
 
 test "Chat keeps explicit empty content and reasoning but not stale private data after edits" {
@@ -709,6 +730,6 @@ test "Kimi restores null and empty content on unedited assistants without calls"
             .history = &.{.{ .kind = .assistant, .text = done.model.assistant_text, .opaque_ref = &done.blobs[0].hash.hex() }},
         });
         const messages = (try json(a, request.body)).get("messages").?.array.items;
-        try expectJson(a, "{\"role\":\"assistant\",\"content\":" ++ content ++ ",\"reasoning_content\":\"why\"}", messages[1]);
+        try expectJson(a, "{\"role\":\"assistant\",\"content\":" ++ content ++ ",\"reasoning_content\":\"why\"}", messages[0]);
     }
 }

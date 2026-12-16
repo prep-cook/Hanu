@@ -332,7 +332,7 @@ L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块
 
 **模型目录**：用户配置和项目配置所在目录都可放置版本为 1 的 `models.json`。模型 ID 完全相同时，项目配置逐字段覆盖用户配置。合并后校验 API、配置组合及推理强度。`hanu model list` 和 `show` 显示 `api`、`profile`，`show` 还显示字段来源。Hanu 不根据模型名或 `/models` 响应选择 API。若没有指定 `api` 或其值为 `"unknown"`，Hanu 会警告并使用 Responses。
 
-`"api":"chat_completions"` 要求 `profile` 为 `deepseek`、`glm` 或 `kimi`，其他 API 不接受 `profile`。三者均发送 `stream:true`，不发送 Responses 专用字段。`reasoning_effort` 可选 `low`、`high`（默认）或 `max`。DeepSeek 和 GLM 启用 `thinking.type:"enabled"`。Kimi 始终启用思考，省略 `thinking`，设置 `max_tokens:16384`。DeepSeek 和 Kimi 均发送 `stream_options.include_usage:true`。GLM 设置 `thinking.clear_thinking:false` 和 `tool_stream:true`，省略 `stream_options`。
+`"api":"chat_completions"` 要求 `profile` 为 `deepseek`、`glm` 或 `kimi`，其他 API 不接受 `profile`。三者均发送 `stream:true`，不发送 Responses 专用字段。`reasoning_effort` 可选 `low`、`high`（默认）或 `max`。仅当指令非空时，Chat 才在消息列表开头发送 `system` 消息。DeepSeek 和 GLM 启用 `thinking.type:"enabled"`。Kimi 始终启用思考，省略 `thinking`，设置 `max_tokens:16384`。DeepSeek 和 Kimi 均发送 `stream_options.include_usage:true`。GLM 设置 `thinking.clear_thinking:false` 和 `tool_stream:true`，省略 `stream_options`。
 
 **MCP 命令。** 每次执行都启动新的 stdio 服务进程。三个动作均支持 `-f`/`--format table|json` 和可重复的 `-c`/`--column COLUMN`，按指定顺序输出列。工具名以短横线开头时，在所有选项之后、工具名之前加 `--`。管道不改变默认输出。
 

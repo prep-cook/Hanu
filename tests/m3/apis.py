@@ -45,7 +45,7 @@ def calls(profile, arguments):
             *finish(dict(tool_calls=ends[::-1]), 'tool_calls', profile)]
 
 
-def check(body, model, effort='high'):
+def check(body, model, effort='high', *, expect_system=True):
     assert body['model'] == model and body['reasoning_effort'] == effort
     fields = {'model', 'messages', 'tools', 'stream', 'thinking', 'reasoning_effort'}
     if PROFILES[model] == 'kimi':
@@ -58,7 +58,10 @@ def check(body, model, effort='high'):
         assert set(body) == fields | {'tool_stream'} and body['tool_stream'] is True
         assert body['thinking'] == {'type': 'enabled', 'clear_thinking': False}
     messages = body['messages']
-    assert 'hanu task watch' not in messages[0]['content']
+    if expect_system:
+        system = messages[0]
+        assert system['role'] == 'system' and system['content']
+        assert 'hanu task watch' not in system['content']
     return messages
 
 
@@ -87,7 +90,7 @@ def probe():
 
     def reply(body, i, conn):
         model = models[i - 1]
-        assert check(body, model, 'max')[-1] == dict(role='user', content='Reply OK.')
+        assert check(body, model, 'max', expect_system=False) == [dict(role='user', content='Reply OK.')]
         return final(PROFILES[model]) if model != 'glm-5.3' else Reject(429, {'error': {'message': PRIVATE}})
 
     with Lab('probe', reply, mode='auto') as lab:
