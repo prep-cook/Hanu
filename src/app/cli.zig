@@ -12,7 +12,7 @@ pub const Format = output.Format;
 
 /// Bare verbs. Everything else that manages state is an object with actions.
 const Verb = enum { agent, advisor, task, probe, help };
-pub const Object = enum { session, model, skill, config };
+pub const Object = enum { session, model, skill, config, usage };
 pub const Command = enum {
     session_list,
     session_show,
@@ -27,6 +27,7 @@ pub const Command = enum {
     config_show,
     config_get,
     config_set,
+    usage_agents,
 };
 pub const Action = enum { run, task, probe, object, help, version };
 
@@ -66,6 +67,16 @@ pub const Spec = struct {
 
 pub fn spec(c: Command) Spec {
     return switch (c) {
+        .usage_agents => .{
+            .object = .usage,
+            .action = "--agents",
+            .args = &.{"[SID]"},
+            .formats = &table_json,
+            .columns = &.{ "run", "session_id", "state", "model", "effort", "turns", "input", "cached", "output", "cost", "children_cost", "updated" },
+            .brief = "worker usage and totals",
+            .summary = "List worker runs and totals. Costs are in micro-USD. Inside Hanu Bash,\nomit SID to read the current session's ledger.",
+            .example = "hanu usage --agents SESSION -f json",
+        },
         .session_list => .{
             .object = .session,
             .action = "list",
@@ -193,6 +204,7 @@ pub fn spec(c: Command) Spec {
 fn about(o: Object) Text {
     return switch (o) {
         .session => "Sessions belong to the directory Hanu started in; -C DIR picks another.",
+        .usage => "Show usage reported by workers.",
         .model => "Models come from the gateway, a local cache and local metadata files.",
         .skill => "Skills come from skills_dirs (default ~/.agents/skills and .hanu/skills).",
         .config => "Precedence: CLI > HANU_* environment > .hanu/config.json > user config >\ndefaults. The user config is ~/.config/hanu/config.json.",
@@ -677,6 +689,10 @@ fn parseObject(a: std.mem.Allocator, argv: []const Text, from: usize, object: Ob
     const word = if (i < argv.len) argv[i] else "";
     const c = commandOf(object, word) orelse {
         if (early(argv, i, .{ .action = .object })) |act| return .{ .action = act, .topic = diag.topic };
+        if (object == .usage) {
+            diag.arg = "--agents";
+            return error.MissingArgument;
+        }
         if (word.len == 0 or std.mem.startsWith(u8, word, "-")) return error.MissingAction;
         diag.arg = word;
         return error.UnknownAction;
@@ -751,7 +767,7 @@ fn parseObject(a: std.mem.Allocator, argv: []const Text, from: usize, object: Ob
             else => try flags.appendSlice(a, &.{ arg, v }),
         }
     }
-    if (n < s.args.len) {
+    if (n < s.args.len and c != .usage_agents) {
         diag.arg = s.args[n];
         return error.MissingArgument;
     }
@@ -762,6 +778,9 @@ fn parseObject(a: std.mem.Allocator, argv: []const Text, from: usize, object: Ob
     diag.arg = args.targets[0];
     switch (c) {
         .session_show, .session_log, .session_rm, .session_export => _ = try sessionId(args.targets[0]),
+        .usage_agents => if (n != 0) {
+            _ = try sessionId(args.targets[0]);
+        },
         .model_show => {
             if (!config.models.validId(args.targets[0])) return error.InvalidConfig;
             args.query.id = args.targets[0];
@@ -1058,6 +1077,7 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\  hanu --resume SID -p '/rewind ID'    rewind without the TUI (also /branch, /clear)
     \\  hanu session list | show SID | log SID | export SID
     \\  hanu session rm SID | prune --older 30d
+    \\  hanu usage --agents [SID]            worker usage and totals in micro-USD
     \\
     \\Models, skills and config
     \\  hanu model list | model show ID      gateway models with local metadata
@@ -1246,6 +1266,18 @@ test "each exhausted hard budget refuses startup with exit 3" {
         try t.expectError(error.BudgetExhausted, limits);
         try t.expectEqual(3, @import("headless").startCode(error.BudgetExhausted));
     }
+}
+
+test "usage requires --agents and validates its optional session" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var diag: Diag = .{};
+    try t.expectError(error.MissingArgument, parse(ar.allocator(), &.{ "hanu", "usage" }, false, &diag));
+    try t.expectEqualStrings("--agents", diag.arg);
+    try t.expectError(error.InvalidSession, testParse(ar.allocator(), &.{ "hanu", "usage", "--agents", "../" }, false));
+    const args = try testParse(ar.allocator(), &.{ "hanu", "usage", "--agents", "sid", "-c", "cost" }, false);
+    try t.expectEqualStrings("sid", args.targets[0]);
 }
 
 fn testParse(a: std.mem.Allocator, argv: []const Text, tty: bool) !Args {
