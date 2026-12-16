@@ -107,14 +107,20 @@ fn kept(word: []const u8) bool {
     return false;
 }
 
+/// Whether `c` continues an ASCII word. A hyphen does, so `/usage` is not
+/// found in `/usage-extra`.
+fn inWord(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '-';
+}
+
 /// Occurrences of `word` in `text` not inside a longer ASCII word.
 fn count(text: []const u8, word: []const u8) usize {
     var n: usize = 0;
     var from: usize = 0;
     while (std.mem.findPos(u8, text, from, word)) |at| : (from = at + 1) {
         const end = at + word.len;
-        const before = at == 0 or !std.ascii.isAlphanumeric(text[at - 1]);
-        const after = end == text.len or !std.ascii.isAlphanumeric(text[end]);
+        const before = at == 0 or !inWord(text[at - 1]);
+        const after = end == text.len or !inWord(text[end]);
         n += @intFromBool(before and after);
     }
     return n;
@@ -153,7 +159,7 @@ fn swap(comptime text: []const u8, comptime old: []const u8, comptime new: []con
     return text[0..at] ++ new ++ text[at + old.len ..];
 }
 
-test "a translation that drops a key, a letter key, a placeholder or a line fails" {
+test "a translation that drops a key, a letter key, a placeholder or a line, or renames a command, fails" {
     const tw = comptime of(.@"zh-TW").*;
     const wrong = comptime blk: {
         var arrows = tw;
@@ -164,7 +170,9 @@ test "a translation that drops a key, a letter key, a placeholder or a line fail
         name.help = swap(tw.help, "/skill NAME", "/skill");
         var line = tw;
         line.help = swap(tw.help, "\n", " ");
-        break :blk [_]Strings{ arrows, letter, name, line };
+        var command = tw;
+        command.about.cost = swap(tw.about.cost, "/usage", "/usage-extra");
+        break :blk [_]Strings{ arrows, letter, name, line, command };
     };
     inline for (wrong, 0..) |tr, i| if (mismatch(comptime of(.en).*, tr) == null) {
         std.debug.print("wrong translation {d} passed\n", .{i});
