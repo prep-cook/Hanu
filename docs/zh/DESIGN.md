@@ -203,7 +203,7 @@ graph TB
 
 最后一个前台批次同步到磁盘、`meta.json` 发布会话头且运行时发出 `Report.published` 后，控制者为该轮追加并同步一条可选的 `turn_files` 记录。`head` 是会话节点 ID，不是 Git HEAD。只有这种记录允许 `nodes:[]`。`hash` 是紧凑 JSON 对象 `{"turn_files":{…}}` 的 SHA-256，以小写十六进制表示。节点批次仍只对节点数组计算哈希。
 
-`turn_files` 包含 `head`、`state`、可为空的 `reason`、`truncated` 和 `files`。每项文件记录包含相对工作树根目录的 `path`、`status`（`A`、`M`、`D`、`T` 或 `unknown`）以及可为空的 `added`、`deleted`、`reason`。写入时按路径字节排序，不保存补丁。每条记录编码后最多 64 KiB，最多保留 200 项，只保留完整条目。列表不全时标记 `truncated`。没有变化时，`state` 为 `ok`，`truncated` 为 `false`，`files` 为空数组。`unavailable` 和 `not_git` 只说明原因。若追加前崩溃，该轮没有记录，不表示没有变化。
+`turn_files` 包含 `head`、`state`、可为空的 `reason`、`truncated` 和 `files`。每项文件记录包含相对工作树根目录的 `path`、`status`（`A`、`M`、`D`、`T` 或 `unknown`）以及可为空的 `added`、`deleted`、`reason`。写入时按路径字节排序，不保存补丁。每条记录编码后最多 64 KiB，最多保留 200 项，只保留完整条目。列表不全时标记 `truncated`。没有变化时，`state` 为 `ok`，`truncated` 为 `false`，`files` 为空数组。`unavailable` 和 `not_git` 只说明原因。若追加前崩溃，该轮没有记录，不表示没有变化。会话读入日志时记下每条已校验记录的位置；`Session.turnFiles` 按 head 读回单条记录，前端无需再扫描日志，记录内容仍留在磁盘上。
 
 读取时校验哈希、大小、条数和路径严格递增顺序，并确认 `head` 是此前已发布的前台批次末尾。同一会话头不允许重复记录。文件记录不推进 `record_tip`，不新增批次边界，也不改变投影或用量。追加失败时，存储层将日志截回原长度并同步，修复失败则必须重新恢复会话。运行时发出警告，不重试命令，也不改变本轮结果。
 
@@ -414,7 +414,7 @@ L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块
 
 **每次 Bash 调用**各占一个单元：`● Bash(cmd)`，命令截为一行，输出在 `⎿` 下方，保留输出自带的 SGR 样式。运行中显示最后三行；已结束但还不能提交的调用在活动区压成一行（`● Bash(ls) · exit 0 · 1.2s`）。正常结束显示前五行和 `… +N lines (ctrl+o to expand)`，有归档时附归档大小。失败改为显示尾部：非零退出在 `exit N` 下留最后六行；超时、结果未知、无退出码和日志不完整在标签下留最后四行；取消留最后三行，灰色显示。`Ctrl+O` 查看器展开全部调用。轮次摘要将 `no exit` 与未回收的 `unknown` 分开计数。
 
-**本轮文件变更**排在摘要之后。摘要在模型和工具活动结束时写出；文件由控制者稍后经 `Observer.files`（§4）交付，因此 Git 不会推迟摘要，也不会改写回滚缓冲区。`View.restore` 用自身的视图指针注册该回调。回调在视图锁内复制文件，仅当视图显示的是会话当前谱系时追加一个摘要单元，每个 head 只追加一次。没有变更的轮次和 Git 工作树以外的目录不显示任何内容。该单元沿用 Bash 输出的布局：最多五个文件，每个文件一行标题，如 `src/界.zig  +3 −1`（路径用 `text`，新增行数用 `success`，删除行数用 `error`），其下 `⎿` 后显示差异片段折行后的前五行和 `… +N lines (ctrl+o to expand)`，最后是 `+N files`。`@@` 行用 `focus`；`+`、`-` 行分别铺 `diff_add_bg`、`diff_del_bg`，折行沿用所在行的颜色。`Ctrl+O` 显示保留的全部文件和差异片段。宽度不足时，标题先省略前导目录（`…/src/界.zig`），再去掉行数，最后按字素截断文件名。路径中的控制字节、无效 UTF-8 和反斜杠显示为转义（`\x1b`、`\n`、`\\`）；差异片段逐行去掉终端控制序列和 SGR，控制序列不会跨行。以下提示用 `warning`：整轮不可用时为 `Diff unavailable (timeout)`（或 `too many dirty paths`、`dirty data over 16 MiB`、`scan incomplete`、`snapshot failed`）；单个文件为 `PATH  unavailable (binary)` 或 `(file too large)`；补丁超限时标题保留行数，其下为 `patch unavailable (size limit)`；列表截断时为 `File list truncated`。恢复会话或重建谱系时，从日志的 `turn_files` 记录（§3.1）读取各轮的文件标题，在同样的单元中显示于该轮之后，不含差异片段。
+**本轮文件变更**排在该轮最后一个单元之后：正常结束的轮次是摘要，中途停止的轮次是未完成的回答、中断提示或最后一次调用。控制者在该轮结束后才经 `Observer.files`（§4）交付文件，因此 Git 不会推迟这个单元，也不会改写回滚缓冲区。`View.restore` 用自身的视图指针注册该回调。回调在视图锁内复制文件，仅当视图显示的是会话当前谱系时追加一个摘要单元，每个 head 只追加一次。没有变更的轮次和 Git 工作树以外的目录不显示任何内容。该单元沿用 Bash 输出的布局：最多五个文件，每个文件一行标题，如 `src/界.zig  +3 −1`（路径用 `text`，新增行数用 `success`，删除行数用 `error`），其下 `⎿` 后显示差异片段折行后的前五行和 `… +N lines (ctrl+o to expand)`，最后是 `+N files`。`@@` 行用 `focus`；`+`、`-` 行分别铺 `diff_add_bg`、`diff_del_bg`，折行沿用所在行的颜色。`Ctrl+O` 显示保留的全部文件和差异片段。宽度不足时，标题先省略前导目录（`…/src/界.zig`），再去掉行数，最后按字素截断文件名。路径中的控制字节、无效 UTF-8 和反斜杠显示为转义（`\x1b`、`\n`、`\\`）；差异片段逐行去掉终端控制序列和 SGR，控制序列不会跨行。以下提示用 `warning`：整轮不可用时为 `Diff unavailable (timeout)`（或 `too many dirty paths`、`dirty data over 16 MiB`、`scan incomplete`、`snapshot failed`）；单个文件为 `PATH  unavailable (binary)` 或 `(file too large)`；补丁超限时标题保留行数，其下为 `patch unavailable (size limit)`；列表截断时为 `File list truncated`。恢复会话或重建谱系时，经会话的索引（§3.1）读回各轮的 `turn_files` 记录并显示其文件标题，在同样的单元中显示于该轮之后，不含差异片段。
 
 简单查找、读取与 Git 命令在头行可显示为 `search`、`read` 和 `git 子命令`，只对基准和参数角色明确的路径相对 cwd 或 HOME 缩写，搜索模式不缩写；复合或多行 Shell 不解释，仅做单行截断。以上均不改变执行参数、原始日志、事件或持久化内容。
 
@@ -539,7 +539,7 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | **L2 `engine`** | 轮次扫描 / 邮箱回执 | 一个采集线程、一份独立持有的结果 | 首次派发工具或本轮结束时基线仍未就绪，返回 `scan incomplete`。进入下一轮或导航前取消未完成的采集，结果仍归原 head。回收后才能复用，退出时在输出后收取结果。 |
 | **L1 `exec/turn_diff`** | 单次扫描 / Git 标准输出 / 变更路径 / 变更数据 | `.awake` 时钟 `2 秒` / 每条命令 `64 KiB` / `1,024` 条 / `16 MiB` | 拒绝不完整的状态列表。超时、路径或数据超限、Git 错误或扫描期间发生竞争时，快照不可用。每批最多对 512 个临时文件计算哈希。 |
 | **L1 `exec/turn_diff`** | 文件大小 / 单份补丁 / 补丁合计 / 文件列表 | 两端各 `1 MiB` / `64 KiB` / `256 KiB` / `200` 个文件，原始列表和编码后的元数据各 `64 KiB` | 对超限的脏文件只比较大小、修改时间和可执行位，有变化时标为 `unknown`。大文件和二进制文件不保留内容。补丁超限时保留行数，列表超限时只保留完整条目。 |
-| **L3 TUI 本轮文件** | 折叠显示的文件 / 每个文件的行数 / 复制的差异片段 | `5` 个文件、折行后 `5` 行；`Ctrl+O` 中全部显示 / 沿用上方 L1 补丁上限 | 路径转义控制字节；差异片段去掉控制序列和 SGR。恢复的轮次只读取日志中的标题，不含差异片段。 |
+| **L3 TUI 本轮文件** | 折叠显示的文件 / 每个文件的行数 / 复制的差异片段 | `5` 个文件、折行后 `5` 行；`Ctrl+O` 中全部显示 / 沿用上方 L1 补丁上限 | 路径转义控制字节；差异片段去掉控制序列和 SGR。恢复的轮次只显示日志中的标题，不含差异片段。 |
 | **L1 `exec/sink`** | 采集器 payload（非进程 RSS） | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | 超 `16 KiB` 或 `200` 行尽力归档原始字节；邮箱的 UTF-8 预览副本另计 |
 | **L1 `exec/bash`** | 超时 / 候选 `env_delta` | 默认 `120s`、最多 `86400s` / `64 KiB`、`512` 条 | 超时/取消按 PGID 发 TERM，再升级 KILL 并回收；delta 超限**整份候选快照作废**，保留上一份，不截断提交 |
 | **L3 `mcp`** | 格式化输出 / 命令期限 | `4 MiB` / `ls` 和 `show` 为 `30 秒`，`call` 为 `60 秒` | 缓冲后输出，超限不输出残缺 JSON。各服务共享期限。收到 SIGINT 或 SIGTERM 时按 §3.4 清理。 |
