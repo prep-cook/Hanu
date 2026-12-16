@@ -98,10 +98,13 @@ pub const Scope = struct {
 
 pub const Mode = enum { list, preview, rename };
 
-/// What the list shows: every project (Ctrl+A), or this directory and,
-/// with `worktrees` (Ctrl+W), every worktree of its repository; with
-/// `branch` (Ctrl+B), only sessions on the current branch.
-pub const Filter = struct { all: bool = false, worktrees: bool = false, branch: bool = false };
+/// Whose sessions the list shows: this directory's, those of every
+/// worktree of its repository (Ctrl+W), or every project's (Ctrl+A).
+pub const Range = enum { directory, worktrees, projects };
+
+/// What the list shows: a range and, with `branch` (Ctrl+B), only sessions
+/// on the current branch.
+pub const Filter = struct { range: Range = .directory, branch: bool = false };
 
 arena: std.heap.ArenaAllocator,
 entries: []Entry,
@@ -278,6 +281,17 @@ pub fn refresh(s: *Sessions, q: []const u8, project: []const u8, id: []const u8,
     try s.search(q);
 }
 
+/// The current session's Git branch and common directory as a probe found
+/// them now, in place of its latest launch's.
+pub fn live(s: *Sessions, branch: []const u8, common_dir: []const u8) !void {
+    const a = s.arena.allocator();
+    s.branch = try a.dupe(u8, branch);
+    s.common_dir = try a.dupe(u8, common_dir);
+    s.branch_name = (try clean(a, branch)) orelse "";
+    if (branch.len == 0) s.filter.branch = false;
+    try s.refilter();
+}
+
 /// Filter by `q`, as a fresh list takes over an old one's filter.
 pub fn search(s: *Sessions, q: []const u8) !void {
     const n = @min(q.len, max_query);
@@ -338,7 +352,7 @@ fn sameEnv(sv: *const rt.inventory.Salvage, env: m.BlobHash) bool {
 }
 
 pub fn init(gpa: A, list: []const Session, scope: Scope) !Sessions {
-    var s: Sessions = .{ .arena = .init(gpa), .entries = undefined, .filter = .{ .all = scope.all }, .every = scope.all };
+    var s: Sessions = .{ .arena = .init(gpa), .entries = undefined, .filter = .{ .range = if (scope.all) .projects else .directory }, .every = scope.all };
     errdefer s.deinit();
     const a = s.arena.allocator();
     // The current session before its first message or name is not one to
@@ -469,8 +483,8 @@ fn matches(e: Entry, q: []const u8) bool {
 /// Whether the filter keeps `e`, before the search.
 fn shows(s: *const Sessions, e: Entry) bool {
     if (s.filter.branch and !mem.eql(u8, e.git_branch, s.branch)) return false;
-    if (s.filter.all or e.here) return true;
-    return s.filter.worktrees and s.common_dir.len != 0 and mem.eql(u8, e.git_common_dir, s.common_dir);
+    if (s.filter.range == .projects or e.here) return true;
+    return s.filter.range == .worktrees and s.common_dir.len != 0 and mem.eql(u8, e.git_common_dir, s.common_dir);
 }
 
 /// Rebuild the visible entries; the selection stays on its session while it is shown.
@@ -604,9 +618,9 @@ fn open(s: *const Sessions) Action {
 }
 
 /// Show `f`: at once when the list holds the sessions it needs, or ask for
-/// them to be read again.
+/// every project's once.
 fn refine(s: *Sessions, f: Filter) !Action {
-    if ((f.all or f.worktrees) != s.every) return .{ .scope = f };
+    if (f.range != .directory and !s.every) return .{ .scope = f };
     s.filter = f;
     try s.refilter();
     return .none;
@@ -657,7 +671,7 @@ pub fn key(s: *Sessions, k: v.Key, pasted: bool) !Action {
         }
         var f = s.filter;
         if (k.matches('a', .{ .ctrl = true })) {
-            f.all = !f.all;
+            f.range = if (f.range == .projects) .directory else .projects;
             return s.refine(f);
         }
         if (k.matches('b', .{ .ctrl = true })) {
@@ -673,7 +687,7 @@ pub fn key(s: *Sessions, k: v.Key, pasted: bool) !Action {
                 s.note = "No other worktrees: not a Git repository";
                 return .none;
             }
-            f.worktrees = !f.worktrees;
+            f.range = if (f.range == .worktrees) .directory else .worktrees;
             return s.refine(f);
         }
         if (k.matches('r', .{ .ctrl = true })) if (s.chosen()) |e| {
@@ -782,9 +796,9 @@ fn hintItems(s: *const Sessions, buf: *[7][]const u8) []const []const u8 {
             buf.* = .{
                 "space to preview",
                 "enter to resume",
-                if (s.filter.all) "ctrl+a to show this directory" else "ctrl+a to show all projects",
+                if (s.filter.range == .projects) "ctrl+a to show this directory" else "ctrl+a to show all projects",
                 if (s.filter.branch) "ctrl+b to show all branches" else "ctrl+b to only show current branch",
-                if (s.filter.worktrees) "ctrl+w to show this worktree" else "ctrl+w to show all worktrees",
+                if (s.filter.range == .worktrees) "ctrl+w to show this worktree" else "ctrl+w to show all worktrees",
                 "ctrl+r to rename",
                 "esc to close",
             };
@@ -872,9 +886,13 @@ pub fn render(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, feed
         return;
     }
     if (lay.scope) |y| if (y < lay.footer) {
-        const scope = if (s.filter.all) "all projects" else s.here_name;
-        const text = if (!s.filter.branch) scope else if (scope.len == 0) s.branch_name else try a.print("{s}{s}{s}", .{ scope, kit.glyph.sep, s.branch_name });
-        _ = kit.dim(pal, room, y, kit.item_x + 2, text);
+        const x = kit.item_x + 2;
+        const scope = if (s.filter.range == .projects) "all projects" else s.here_name;
+        const text = if (!s.filter.branch) scope else if (scope.len == 0) s.branch_name else text: {
+            const cut = share(room.width -| x -| theme.width(kit.glyph.sep), theme.width(s.branch_name), theme.width(scope));
+            break :text try a.print("{s}{s}{s}", .{ try head(a, scope, cut[1]), kit.glyph.sep, try head(a, s.branch_name, cut[0]) });
+        };
+        _ = kit.dim(pal, room, y, x, text);
     };
     if (n == 0 and lay.top < lay.end) _ = kit.dim(pal, room, lay.top, kit.item_x + 2, "no sessions");
     for (s.top..n) |p| {
@@ -903,29 +921,65 @@ fn paintEntry(s: *const Sessions, a: A, w: v.Window, pal: *const theme.Palette, 
     }
     if (y + 1 >= end) return;
     const dim: v.Style = .{ .fg = pal.muted };
-    var at: u16 = x;
-    var first = true;
     const role = if (mem.eql(u8, e.role, "agent")) "" else e.role;
+    const bg = if (e.bg) "bg" else "";
+    const state = stateText(e.state);
+    const place = if (s.filter.range == .directory) "" else e.place;
+    // Everything else stays whole; the branch and the directory share what is left.
+    const sep = theme.width(kit.glyph.sep);
+    var fixed: u16 = 0;
+    for ([_][]const u8{ e.when, role, e.size, bg, state }) |text| if (text.len != 0) {
+        fixed += theme.width(text) + sep;
+    };
+    const bw = theme.width(e.branch);
+    const pw = theme.width(place);
+    const left = w.width -| x -| fixed +| sep;
+    var cut = share(left -| (if (bw == 0) 0 else sep) -| (if (pw == 0) 0 else sep), bw, pw);
+    // Too little room for the directory: the branch takes it.
+    if (cut[1] < min_cut) cut = .{ @min(bw, left -| sep), 0 };
     const parts = [_]struct { []const u8, v.Style }{
         .{ e.when, dim },
-        .{ e.branch, dim },
+        .{ if (cut[0] < 2) "" else try head(a, e.branch, cut[0]), dim },
         .{ role, dim },
         .{ e.size, dim },
-        .{ if (e.bg) "bg" else "", .{ .fg = pal.subtle } },
-        .{ stateText(e.state), .{ .fg = if (e.state == .current) pal.accent else pal.muted } },
+        .{ bg, .{ .fg = pal.subtle } },
+        .{ state, .{ .fg = if (e.state == .current) pal.accent else pal.muted } },
+        .{ if (cut[1] == 0) "" else try tail(a, place, cut[1]), dim },
     };
+    var at: u16 = x;
+    var first = true;
     for (parts) |part| {
         if (part[0].len == 0) continue;
         if (!first) at = pal.write(w, y + 1, at, kit.glyph.sep, dim);
         at = pal.write(w, y + 1, at, part[0], part[1]);
         first = false;
     }
-    if (!(s.filter.all or s.filter.worktrees) or e.place.len == 0) return;
-    const sep: u16 = if (first) 0 else theme.width(kit.glyph.sep);
-    const left = w.width -| at -| sep;
-    if (left < 2) return;
-    if (!first) at = pal.write(w, y + 1, at, kit.glyph.sep, dim);
-    _ = pal.write(w, y + 1, at, try tail(a, e.place, left), dim);
+}
+
+/// The fewest columns a cut branch or directory keeps.
+const min_cut = 4;
+
+/// Columns in `room` for a branch `branch` wide and a directory `place`
+/// wide: the branch gives way first, down to `min_cut`, then the directory.
+fn share(room: u16, branch: u16, place: u16) [2]u16 {
+    if (branch + place <= room) return .{ branch, place };
+    const b = @min(branch, room, @max(@min(branch, min_cut), room -| place));
+    return .{ b, @min(place, room - b) };
+}
+
+/// The start of `text` that fits `cols` columns, an ellipsis last when cut.
+fn head(a: A, text: []const u8, cols: u16) ![]const u8 {
+    if (theme.width(text) <= cols) return text;
+    var it = v.unicode.graphemeIterator(text);
+    var used: u16 = 0;
+    var end: usize = 0;
+    while (it.next()) |g| {
+        const n = v.gwidth.gwidth(g.bytes(text), .unicode);
+        if (used + n + 1 > cols) break;
+        used += n;
+        end = g.start + g.len;
+    }
+    return a.print("{s}{s}", .{ text[0..end], kit.glyph.ellipsis });
 }
 
 /// The end of `text` that fits `cols` columns, an ellipsis first when cut.
@@ -1390,7 +1444,7 @@ test "resume picker: Ctrl+A asks for every project; entries elsewhere show their
     defer ar.deinit();
     const a = ar.allocator();
     const pal = theme.palette(.main);
-    try testing.expectEqual(Action{ .scope = .{ .all = true } }, blk: {
+    try testing.expectEqual(Action{ .scope = .{ .range = .projects } }, blk: {
         const one = sample();
         var s = try init(testing.allocator, &one, local);
         defer s.deinit();
@@ -1655,10 +1709,21 @@ fn repo() [7]Session {
     };
 }
 
+/// The footer offers exactly `ctrl_a` and `ctrl_w`, and not their other wording.
+fn expectHints(a: A, w: v.Window, ctrl_a: []const u8, ctrl_w: []const u8) !void {
+    const text = try screenText(a, w);
+    for ([_][]const u8{ ctrl_a, ctrl_w }) |hint| try testing.expect(mem.find(u8, text, hint) != null);
+    var other: u8 = 0;
+    for ([_][]const u8{ "ctrl+a to show this directory", "ctrl+a to show all projects", "ctrl+w to show this worktree", "ctrl+w to show all worktrees" }) |hint| {
+        if (mem.find(u8, text, hint) != null) other += 1;
+    }
+    try testing.expectEqual(2, other);
+}
+
 /// The list Ctrl+A or Ctrl+W asked for: every project, read again under `f`
 /// with the search `q`, as the app does.
 fn reread(list: []const Session, f: Filter, q: []const u8) !Sessions {
-    var s = try init(testing.allocator, list, .{ .current = "me", .now_ms = noon, .here = "aaaa", .all = f.all or f.worktrees });
+    var s = try init(testing.allocator, list, .{ .current = "me", .now_ms = noon, .here = "aaaa", .all = f.range != .directory });
     errdefer s.deinit();
     s.filter = f;
     try s.search(q);
@@ -1699,7 +1764,7 @@ test "resume picker: Ctrl+B shows only the current branch and names it on the sc
     try testing.expectEqualStrings("    app", try rowText(a, w, 4));
 }
 
-test "resume picker: Ctrl+W adds this repository's other worktrees; Ctrl+A overrides it; both combine with Ctrl+B and the search" {
+test "resume picker: Ctrl+W shows this repository's worktrees, Ctrl+A every project; each key leaves the other's range; both combine with Ctrl+B and the search" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -1709,7 +1774,7 @@ test "resume picker: Ctrl+W adds this repository's other worktrees; Ctrl+A overr
     defer here.deinit();
     // This directory's list cannot show other worktrees: Ctrl+W asks for every project.
     const act = try ctrl(&here, 'w');
-    try testing.expectEqual(Action{ .scope = .{ .worktrees = true } }, act);
+    try testing.expectEqual(Action{ .scope = .{ .range = .worktrees } }, act);
     var s = try reread(&list, act.scope, "");
     defer s.deinit();
     try testing.expectEqualStrings("me mainA topic1 wt1 wt2 plain", try ids(&s, a));
@@ -1728,20 +1793,28 @@ test "resume picker: Ctrl+W adds this repository's other worktrees; Ctrl+A overr
     try testing.expectEqualStrings("me mainA wt1 other", try ids(&s, a));
     try s.render(a, w, pal, "");
     try testing.expectEqualStrings("    all projects · main", try rowText(a, w, 4));
-    try testing.expect(mem.find(u8, try screenText(a, w), "ctrl+a to show this directory") != null);
+    try expectHints(a, w, "ctrl+a to show this directory", "ctrl+w to show all worktrees");
+    // Ctrl+W from every project shows the worktrees, and the footer says so.
+    try testing.expectEqual(Action.none, try ctrl(&s, 'w'));
+    try testing.expectEqual(Range.worktrees, s.filter.range);
+    try testing.expectEqualStrings("me mainA wt1", try ids(&s, a));
+    try s.render(a, w, pal, "");
+    try testing.expectEqualStrings("    app · main", try rowText(a, w, 4));
+    try expectHints(a, w, "ctrl+a to show all projects", "ctrl+w to show this worktree");
+    // Ctrl+A twice: every project, then this directory, from the list already read.
     try testing.expectEqual(Action.none, try ctrl(&s, 'a'));
+    try testing.expectEqual(Action.none, try ctrl(&s, 'a'));
+    try testing.expectEqual(Range.directory, s.filter.range);
+    try testing.expectEqualStrings("me mainA", try ids(&s, a));
+    try s.render(a, w, pal, "");
+    try expectHints(a, w, "ctrl+a to show all projects", "ctrl+w to show all worktrees");
+    try testing.expectEqualStrings("    1h ago · main · 2.0KB", try rowText(a, w, 10));
+    // Ctrl+W on again reads nothing: the list already holds every project.
+    try testing.expectEqual(Action.none, try ctrl(&s, 'w'));
     try testing.expectEqualStrings("me mainA wt1", try ids(&s, a));
     try typeText(&s, "worktree");
     try testing.expectEqualStrings("wt1", try ids(&s, a));
     try testing.expectEqualStrings("wt1", s.chosen().?.id);
-    // Ctrl+W off: only this directory, read again, keeping Ctrl+B.
-    const back = try ctrl(&s, 'w');
-    try testing.expectEqual(Action{ .scope = .{ .branch = true } }, back);
-    // Ctrl+A off with Ctrl+W on keeps every worktree.
-    var t2 = try reread(&list, .{ .all = true, .worktrees = true }, "");
-    defer t2.deinit();
-    try testing.expectEqual(Action.none, try ctrl(&t2, 'a'));
-    try testing.expectEqualStrings("me mainA topic1 wt1 wt2 plain", try ids(&t2, a));
 }
 
 test "resume picker: Ctrl+B and Ctrl+W do nothing outside a repository or on a detached HEAD, and say why" {
@@ -1773,7 +1846,7 @@ test "resume picker: Ctrl+B and Ctrl+W do nothing outside a repository or on a d
     try testing.expectEqual(Action.none, try ctrl(&t2, 'b'));
     try t2.render(a, w, pal, "");
     try testing.expectEqualStrings("  No current branch: HEAD is detached", try rowText(a, w, 15));
-    try testing.expectEqual(Action{ .scope = .{ .worktrees = true } }, try ctrl(&t2, 'w'));
+    try testing.expectEqual(Action{ .scope = .{ .range = .worktrees } }, try ctrl(&t2, 'w'));
 }
 
 test "resume picker: line 2 shows a clean branch, and none without one; the footer wraps at narrow widths" {
@@ -1802,4 +1875,68 @@ test "resume picker: line 2 shows a clean branch, and none without one; the foot
     try testing.expectEqualStrings("  ctrl+w to show all worktrees", try rowText(a, w, 22));
     try testing.expectEqualStrings("  ctrl+r to rename · esc to close", try rowText(a, w, 23));
     for (0..w.height) |y| try testing.expect(theme.width(try rowText(a, w, @intCast(y))) <= 40);
+}
+
+test "resume picker: the branch a probe finds now replaces the recorded one; a detached HEAD turns Ctrl+B off" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    const list = repo();
+    var s = try init(testing.allocator, &[_]Session{ list[0], list[1], list[2], list[6] }, .{ .current = "me", .now_ms = noon, .here = "aaaa" });
+    defer s.deinit();
+    try testing.expectEqual(Action.none, try ctrl(&s, 'b'));
+    try testing.expectEqualStrings("me mainA", try ids(&s, a));
+    // Switched to `topic` since the launch: the filter follows at once.
+    try s.live("topic", "/r/app/.git");
+    try testing.expectEqualStrings("topic1", try ids(&s, a));
+    const w = try testWindow(a, 160, 20);
+    try s.render(a, w, pal, "");
+    try testing.expectEqualStrings("    app · topic", try rowText(a, w, 4));
+    // Detached since: no branch to keep, so the filter goes and Ctrl+B says why.
+    try s.live("", "/r/app/.git");
+    try testing.expect(!s.filter.branch);
+    try testing.expectEqualStrings("me mainA topic1 plain", try ids(&s, a));
+    try testing.expectEqual(Action.none, try ctrl(&s, 'b'));
+    try testing.expectEqualStrings("No current branch: HEAD is detached", s.note);
+}
+
+test "resume picker: at 40 and 60 columns a long branch gives way first, then the directory; time, size and state stay whole" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    const wide = "界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界";
+    const common = "/r/app/.git";
+    const list = [_]Session{
+        .{ .id = "me", .first = "this one", .project = "aaaa", .launch = "/r/a-very-long-directory-name-for-the-scope-line", .last_ms = noon, .git_branch = "main", .git_common_dir = common },
+        .{ .id = "x", .first = "held", .project = "bbbb", .launch = "/r/a-long-worktree-directory-name", .last_ms = noon - hour, .size = 2048, .busy = true, .git_branch = wide, .git_common_dir = common },
+    };
+    var s = try reread(&list, .{ .range = .worktrees, .branch = false }, "");
+    defer s.deinit();
+    for ([_]u16{ 40, 60 }) |cols| {
+        const w = try testWindow(a, cols, 24);
+        try s.render(a, w, pal, "");
+        const row = try rowText(a, w, 10);
+        try testing.expect(mem.startsWith(u8, row, "    1h ago · 界"));
+        try testing.expect(mem.find(u8, row, kit.glyph.ellipsis ++ " · 2.0KB · in use") != null);
+        try testing.expect(theme.width(row) <= cols - 1);
+        // At 60 the directory keeps its end; at 40 it goes, and the branch keeps the room.
+        try testing.expectEqual(cols == 60, mem.endsWith(u8, row, "directory-name"));
+        if (cols == 40) try testing.expect(mem.endsWith(u8, row, "in use"));
+    }
+    // The scope line: a long directory name gives way to the branch.
+    s.filter.branch = true;
+    try s.search("");
+    for ([_]u16{ 40, 60 }) |cols| {
+        const w = try testWindow(a, cols, 24);
+        try s.render(a, w, pal, "");
+        const row = try rowText(a, w, 4);
+        try testing.expect(mem.startsWith(u8, row, "    a-very-long"));
+        if (cols == 40)
+            try testing.expect(mem.endsWith(u8, row, kit.glyph.ellipsis ++ " · main"))
+        else
+            try testing.expectEqualStrings("    a-very-long-directory-name-for-the-scope-line · main", row);
+        try testing.expect(theme.width(row) <= cols - 1);
+    }
 }

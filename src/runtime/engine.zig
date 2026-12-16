@@ -84,6 +84,7 @@ pub const ForkFailure = Store.ForkFailure;
 pub const fork = Store.fork;
 pub const worktreeRoot = project_instructions.worktreeRoot;
 pub const fingerprint = exec.snapshot.fingerprint;
+pub const gitLaunch = exec.gitLaunch;
 pub const baseEnvironment = exec.snapshot.baseEnvironment;
 
 pub const Options = struct {

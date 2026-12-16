@@ -49,6 +49,10 @@ worker: ?Io.Future(void) = null,
 openers: Io.Group = .init,
 /// /resume previews being read and laid out.
 previews: Io.Group = .init,
+/// The Git probe of the launch directory /resume made.
+git_probe: Io.Group = .init,
+/// The directory this process was launched in.
+launch_dir: []const u8 = "",
 /// The /usage Stats tab being read.
 usage_load: Io.Group = .init,
 /// The /usage Agents tab being read.
@@ -325,6 +329,7 @@ fn shutdown(s: *App) void {
 fn stop(s: *App) void {
     s.openers.cancel(s.io);
     s.previews.cancel(s.io);
+    s.git_probe.cancel(s.io);
     s.stopReaders();
     if (s.worker) |*f| {
         s.engine.post(.cancel) catch unreachable; // coalesces even at capacity
@@ -634,14 +639,35 @@ fn submit(s: *App, raw: []const u8) !void {
     s.editor.clear(s.a);
 }
 
-/// /resume: this directory's sessions, read outside the view lock.
+/// /resume: this directory's sessions, read outside the view lock. The
+/// branch Ctrl+B keeps and the repository Ctrl+W shows are the launch
+/// directory's now: one worker probes it, never this thread, and until it
+/// finds a repository the list goes by this session's latest launch.
 fn openSessions(s: *App) !void {
+    s.git_probe.cancel(s.io);
     var list = (try s.readSessions(false)) orelse return;
     errdefer list.deinit();
-    try s.view.mutex.lock(s.io);
-    defer s.view.mutex.unlock(s.io);
-    s.closeOverlay();
-    s.overlay = Overlay.sessionsView(s.a, list, &s.view);
+    {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        s.closeOverlay();
+        s.overlay = Overlay.sessionsView(s.a, list, &s.view);
+    }
+    if (s.launch_dir.len != 0) s.git_probe.concurrent(s.io, probeGit, .{s}) catch {};
+}
+
+fn probeGit(s: *App) void {
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
+    const git = rt.gitLaunch(ar.allocator(), s.io, s.engine.base, s.launch_dir) catch return;
+    if (git.git_common_dir.len == 0) return;
+    {
+        s.view.mutex.lockUncancelable(s.io);
+        defer s.view.mutex.unlock(s.io);
+        const list = s.sessionList() orelse return;
+        list.live(git.git_branch, git.git_common_dir) catch return;
+    }
+    s.wake();
 }
 
 /// /usage and /cost: the panel opens on the Session tab at once; Stats reads
@@ -919,13 +945,14 @@ fn previewView(s: *App) !*View {
 
 /// Ctrl+A or Ctrl+W in /resume: read the sessions again for `f`, keeping the search.
 fn rescope(s: *App, f: Sessions.Filter) !void {
-    var fresh = (try s.readSessions(f.all or f.worktrees)) orelse return;
+    var fresh = (try s.readSessions(f.range != .directory)) orelse return;
     var owned = true;
     defer if (owned) fresh.deinit();
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     const old = s.sessionList() orelse return;
     fresh.filter = f;
+    try fresh.live(old.branch, old.common_dir);
     try fresh.search(old.query());
     old.deinit();
     old.* = fresh;
@@ -969,13 +996,14 @@ fn choose(s: *App, p: Sessions.Pick) !void {
         defer s.view.mutex.unlock(s.io);
         break :blk (s.sessionList() orelse return).filter;
     };
-    var fresh = (try s.readSessions(f.all or f.worktrees)) orelse return;
+    var fresh = (try s.readSessions(f.range != .directory)) orelse return;
     var owned = true;
     defer if (owned) fresh.deinit();
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     const old = s.sessionList() orelse return;
     fresh.filter = old.filter;
+    try fresh.live(old.branch, old.common_dir);
     try fresh.refresh(old.query(), p.project, p.id, why);
     old.deinit();
     old.* = fresh;
@@ -1768,6 +1796,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     };
     defer engine.deinit();
     app.engine = &engine;
+    app.launch_dir = cwd;
     defer {
         app.shutdown();
         engine.shutdownBackground() catch |err| std.log.err("background shutdown: {t}", .{err});
@@ -3979,7 +4008,7 @@ test "/resume: Ctrl+R renames under the journal lock; Ctrl+A lists every project
     // Ctrl+A: every project. The other project's session resumes in its own directory.
     try s.decoder.feed(&s, "\x01");
     const list = &s.overlay.?.sessions.?;
-    try t.expect(list.filter.all);
+    try t.expectEqual(.projects, list.filter.range);
     try t.expectEqual(3, list.entries.len);
     try s.decoder.feed(&s, "far");
     try t.expectEqualStrings("far", list.chosen().?.id);
@@ -4120,6 +4149,55 @@ test "the slash popup opens upward on the composer rule, capped at rows - 6; the
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /cost"));
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /copy"));
     try t.expectEqual(7, s.view.live_top);
+}
+
+test "/resume: Ctrl+B takes the branch the launch directory is on now, not the one it was launched on" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH") orelse return error.NoPath);
+    (try tmp.dir.createDirPathOpen(t.io, "work", .{})).close(t.io);
+    const work = try tmp.dir.realPathFileAlloc(t.io, "work", a);
+    const git = struct {
+        fn run(al: A, dir: []const u8, e: *std.process.Environ.Map, argv: []const []const u8) !void {
+            var full: std.ArrayList([]const u8) = .empty;
+            try full.appendSlice(al, &.{ "git", "-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.org" });
+            try full.appendSlice(al, argv);
+            const result = try std.process.run(al, t.io, .{ .argv = full.items, .environ_map = e });
+            try t.expect(result.term.success());
+        }
+    };
+    try git.run(a, work, &env, &.{ "init", "-q", "-b", "main" });
+    try git.run(a, work, &env, &.{ "commit", "-q", "--allow-empty", "-m", "initial" });
+    const cur = try tmp.dir.createDirPathOpen(t.io, "sessions/cur", .{});
+    defer cur.close(t.io);
+    var opts = edit_opts;
+    opts.session_id = "cur";
+    var r = try rt.init(t.allocator, t.io, cur, &env, work, opts, false, .{});
+    defer r.deinit();
+    try rt.inventory.writeName(t.io, cur, "here");
+    // Launched on main; on topic now.
+    try git.run(a, work, &env, &.{ "switch", "-q", "-c", "topic" });
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    defer s.closeOverlay();
+    s.launch_dir = work;
+    r.observer = s.observer();
+    try s.decoder.feed(&s, "/resume\r");
+    try s.git_probe.await(t.io);
+    try s.decoder.feed(&s, "\x02");
+    const list = &s.overlay.?.sessions.?;
+    try t.expectEqualStrings("topic", list.branch);
+    try t.expect(list.filter.branch);
+    // The recorded launch still says main.
+    try t.expectEqualStrings("main", list.entries[0].git_branch);
+    try t.expectEqual(0, list.visible.items.len);
 }
 
 test "/resume: a Ctrl-click that arrives after the preview closed copies a live link" {
