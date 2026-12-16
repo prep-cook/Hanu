@@ -515,10 +515,6 @@ fn fileBody(f: *const Files.File, pal: *const theme.Palette, fold: Fold) Body {
     return .{ .label = note, .head = ok_lines, .fold = .{ .text = "", .style = .{ .fg = pal.muted } }, .diff = true };
 }
 
-fn filesFold(b: *const Block, c: Ctx) Fold {
-    return if (b.expanded) .expanded else c.fold;
-}
-
 /// Files listed one by one: five, or every retained file in the Ctrl+O view.
 fn listed(f: *const Files, fold: Fold) []const Files.File {
     return f.list.items[0..if (fold == .expanded) f.list.items.len else @min(f.list.items.len, files_shown)];
@@ -614,9 +610,8 @@ fn cut(a: A, text: []const u8, cols: u16) ![]const u8 {
 fn paintFiles(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
     const pal = c.pal;
     const f = &b.files.?;
-    const fold = filesFold(b, c);
     const x = indent(b);
-    switch (spot(f, c, fold, j)) {
+    switch (spot(f, c, c.fold, j)) {
         .none => {},
         .unavailable => |why| _ = pal.write(w, y, x, try c.a.print("Diff unavailable ({s})", .{why}), .{ .fg = pal.warning }),
         .more => |n| _ = kit.dim(pal, w, y, x, try c.a.print("+{d} {s}", .{ n, if (n == 1) "file" else "files" })),
@@ -714,7 +709,7 @@ fn bodyCount(b: *const Block, c: Ctx) !usize {
         .thought => if (thoughtOpen(b, c)) b.lines() else 0,
         .header => rowsOf(b),
         .assistant => b.lines() + @intFromBool(b.incomplete != null),
-        .summary => if (b.files) |*f| filesCount(f, c, filesFold(b, c)) else b.lines(),
+        .summary => if (b.files) |*f| filesCount(f, c, c.fold) else b.lines(),
         else => b.lines(),
     };
 }
@@ -871,7 +866,7 @@ pub fn selectable(b: *const Block, c: Ctx, width: u16, j: usize) !?Selection.Row
         }
         return selectBody(&b.doc, try bashBody(b, c), j - 1, width);
     }
-    if (b.files) |*f| return switch (spot(f, c, filesFold(b, c), j)) {
+    if (b.files) |*f| return switch (spot(f, c, c.fold, j)) {
         .header => |file| if (file.shown.items.len == 0) null else .{ .text = file.shown.items, .x = indent(b), .limit = width },
         .body => |at| selectBody(&at.file.doc, at.p, at.k, width),
         else => null,
