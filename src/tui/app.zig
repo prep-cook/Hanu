@@ -2023,7 +2023,7 @@ const Next = struct {
 };
 
 /// The exit status: 1 when a /resume relaunch failed, which stderr has said.
-pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, args: []const [:0]const u8) !u8 {
+pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, carry: relaunch.Carry) !u8 {
     var next: Next = .{};
     defer next.free(gpa);
     try serve(gpa, io, dir, base, cwd, opts, resuming, initial, prefs, out, &next);
@@ -2031,14 +2031,14 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     prefs.flush_log();
     var buffer: [256]u8 = undefined;
     var stderr = Io.File.stderr().writerStreaming(io, &buffer);
-    return relaunchOrSay(gpa, io, cwd, args, next, &stderr.interface);
+    return relaunchOrSay(gpa, io, cwd, carry, next, &stderr.interface);
 }
 
 /// Replace this process with the session /resume picked. Every failure is
 /// reported here, once, with the command that resumes that session by hand.
-fn relaunchOrSay(gpa: A, io: Io, cwd: []const u8, args: []const [:0]const u8, next: Next, stderr: *Io.Writer) u8 {
+fn relaunchOrSay(gpa: A, io: Io, cwd: []const u8, carry: relaunch.Carry, next: Next, stderr: *Io.Writer) u8 {
     const id = next.id.?;
-    relaunch.exec(gpa, io, cwd, args, id, next.dir, next.project) catch |err| {
+    relaunch.exec(gpa, io, cwd, carry, id, next.dir, next.project) catch |err| {
         stderr.print("could not relaunch: {t} · hanu --resume {s}\n", .{ err, id }) catch {};
         stderr.flush() catch {};
     };
@@ -4726,9 +4726,8 @@ test "a failed relaunch, an allocation included, is reported once with the sessi
     var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
     var out = Io.Writer.Allocating.init(t.allocator);
     defer out.deinit();
-    const args = [_][:0]const u8{"hanu"};
     var id = "next".*;
-    try t.expectEqual(1, relaunchOrSay(failing.allocator(), t.io, "/", &args, .{ .id = &id }, &out.writer));
+    try t.expectEqual(1, relaunchOrSay(failing.allocator(), t.io, "/", .{}, .{ .id = &id }, &out.writer));
     try t.expectEqualStrings("could not relaunch: OutOfMemory · hanu --resume next\n", out.written());
 }
 

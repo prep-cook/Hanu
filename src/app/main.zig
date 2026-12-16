@@ -169,7 +169,7 @@ pub fn main(init: std.process.Init) !u8 {
             .config_diagnostic = &config_diagnostic,
             .width = if (try std.Io.File.stdout().isTty(init.io)) columns(init.io, std.Io.File.stdout()) else null,
         }, parsed),
-        .run => runAgent(init, args, parsed, tty, out, err_writer, &launch, &config_diagnostic),
+        .run => runAgent(init, parsed, tty, out, err_writer, &launch, &config_diagnostic),
         .probe => probe(init, parsed.flags, out, &config_diagnostic),
         else => unreachable,
     } catch |err| {
@@ -211,7 +211,7 @@ const Launch = struct {
     started: bool = false,
 };
 
-fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer, launch: *Launch, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
+fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer, launch: *Launch, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
     const arena = init.arena.allocator();
     const session = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role, parsed.fork)) orelse {
         return reportFailure(parsed.json, out, error.SessionNotFound, "no session to continue in this directory; 'hanu session list' shows them");
@@ -349,7 +349,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
             .pick = parsed.pick,
             .take_log = takeLog,
             .flush_log = flushLog,
-        }, out, args);
+        }, out, .{ .moved = parsed.cwd != null, .flags = parsed.flags });
         try out.flush();
         return code;
     }
@@ -603,6 +603,27 @@ test "a start without the relaunch's project is never refused" {
     const t = std.testing;
     try t.expect(sameProject(null, "/data/hanu/sessions/aaaa"));
     try t.expect(sameProject(null, null));
+}
+
+test "parsed launch flags reach /resume relaunch argv without the old session or fork" {
+    if (!@import("features").tui) return error.SkipZigTest;
+    const relaunch = @import("tui").relaunch;
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var out: std.Io.Writer = .failing;
+    var err: std.Io.Writer = .failing;
+    const args: []const []const u8 = &.{ "hanu", "-C", "rel", "--retry-max-delay-ms", "500", "--no-store", "--resume", "old", "--fork" };
+    const parsed = switch (try cli.start(a, args, true, &out, &err)) {
+        .run => |p| p,
+        .exit => return error.TestUnexpectedResult,
+    };
+    // Match the Carry that main passes to tui.run after entering -C.
+    const carry: relaunch.Carry = .{ .moved = parsed.cwd != null, .flags = parsed.flags };
+    const got = try relaunch.argv(a, "/opt/hanu", "/work/rel", carry, "next", null, "bbbb");
+    const want: []const []const u8 = &.{ "/opt/hanu", "-C", "/work/rel", "--retry-max-delay-ms", "500", "--no-store", "--resume", "next", "--resume-project", "bbbb" };
+    try t.expectEqualDeep(want, got);
 }
 
 test "an interactive start keeps warnings for the TUI, bounded, and counts the rest" {

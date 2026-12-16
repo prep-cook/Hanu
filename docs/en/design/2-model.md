@@ -63,7 +63,7 @@ At agent start or resume, search upward from `start_dir` through the nearest dir
 
 When [background tasks](5.1-config.md#background-commands) are available, Advisor advertises `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`, `hanu task ls` and `hanu task cancel ID` as staging commands in Bash. Background notices, archives and tool outputs never grant user authorization.
 
-Bash writes `$HANU_TODO_FILE` (`working/todo.md`), one item per line: `- [x]` done, `- [>]` current or `- [ ]` pending. After each Bash call settles, the host reads up to 64 KiB and keeps up to 200 items. It ignores malformed lines and timestamps state changes in memory. The plan never enters model context.
+Bash writes `$HANU_TODO_FILE` (`working/todo.md`), one item per line: `- [x]` done, `- [>]` current or `- [ ]` pending. After each Bash call settles, the host reads up to 64 KiB and keeps up to 200 items. It ignores malformed lines and timestamps state changes in memory. When the item count is unchanged, each item keeps the stamps of the old item at its position, so a reworded item keeps its time; otherwise an item keeps the stamps of an old item with the same text. The plan never enters model context.
 
 ### Tool receipts
 
