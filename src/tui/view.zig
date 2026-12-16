@@ -98,6 +98,8 @@ head: ?m.NodeId = null,
 owner: ?*rt = null,
 /// The head whose files were appended last, so a turn shows them once.
 files_head: ?m.NodeId = null,
+/// Files delivered while their turn still works, shown once it has ended.
+held: ?struct { head: m.NodeId, files: cells.Files } = null,
 /// Log lines held before the TUI started, shown under the header.
 notices: []const Notice = &.{},
 live_top: u16 = 0, // first row of the last live frame
@@ -290,6 +292,7 @@ pub fn clearHistory(s: *View) void {
     s.running = null;
     s.last_output_ms = null;
     s.files_head = null;
+    s.dropHeld();
 }
 
 pub fn block(s: *View, k: Kind, text: []const u8, staged: bool) !usize {
@@ -683,6 +686,7 @@ pub fn update(s: *View, e: rt.Report) !void {
                 try put(s.a, &s.problem, msg orelse "");
             }
             if ((st == .@"error" or st == .idle) and prev == .working) s.rollback();
+            if (st != .working and st != .blocked) try s.appendHeld();
         },
         .cwd => |path| {
             try put(s.a, &s.cwd, path);
@@ -811,15 +815,41 @@ fn turnSummary(s: *View) !void {
     _ = try s.block(.summary, text.items, false);
 }
 
-/// The owner delivers a turn's files after its summary, so Git never delays
-/// the summary or rewrites scrollback. Copy them under the view lock and
-/// append them once, while this view shows the session's lineage.
+/// The owner delivers a turn's files after the turn, so Git never delays its
+/// last cell or rewrites scrollback. Copy them under the view lock and append
+/// them once, while this view shows the session's lineage.
 fn receiveFiles(ptr: *anyopaque, value: m.TurnFiles) void {
     const s: *View = @ptrCast(@alignCast(ptr));
     s.mutex.lockUncancelable(s.io);
     defer s.mutex.unlock(s.io);
     if (!s.sameLineage(s.owner orelse return)) return;
+    if (s.status == .working) return s.holdFiles(value) catch {};
     s.appendFiles(value) catch return;
+    if (s.anchor != null) s.unread = true;
+}
+
+/// A navigation retires the capture before the runtime reports how the turn
+/// ended. Keep those files until the turn's last cell is in place.
+fn holdFiles(s: *View, value: m.TurnFiles) !void {
+    if (s.files_head == value.head) return;
+    const files = try cells.Files.copy(s.a, value) orelse return;
+    s.dropHeld();
+    s.held = .{ .head = value.head, .files = files };
+}
+
+fn dropHeld(s: *View) void {
+    if (s.held) |*h| h.files.deinit(s.a);
+    s.held = null;
+}
+
+fn appendHeld(s: *View) !void {
+    var h = s.held orelse return;
+    s.held = null;
+    if (s.files_head == h.head) return h.files.deinit(s.a);
+    errdefer h.files.deinit(s.a);
+    const i = try s.block(.summary, "", false);
+    s.blocks.items[i].files = h.files;
+    s.files_head = h.head;
     if (s.anchor != null) s.unread = true;
 }
 
@@ -3854,3 +3884,45 @@ test "turn files: a path whose escapes saturate the width still fits its header"
         try t.expect(theme.width(rows[0]) <= cols);
     }
 }
+
+test "turn files: a /rewind to the running batch's head shows the files after the interruption" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .interactive = true,
+        .identity = .{ .role = .agent },
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
+    defer r.deinit();
+    try ui.restore(&r);
+    // A Bash batch publishes; the continuation stalls; /rewind targets that head.
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try ui.update(.{ .user = "edit" });
+    const batch = try r.session.commit(try r.session.begin(a, .human), &.{
+        .{ .user_message = .{ .text = "edit" } },
+        .{ .model_turn = .{ .model = "m", .assistant_text = "Editing." } },
+    }, 1);
+    try ui.update(.{ .answer = "Editing." });
+    try ui.update(.{ .published = batch.head });
+    // reconcileTo retires the capture before it reports the interruption.
+    const notify = r.observer.files.?;
+    notify.notify(notify.ptr, .{ .head = batch.head, .state = .unavailable, .reason = "scan incomplete" });
+    try ui.restoreState(&r);
+    try ui.update(.{ .interrupted = .{ .action = .rewind, .calls = &.{} } });
+    try ui.update(.{ .status = .idle });
+    const rows = try committedRows(a, &ui, 60);
+    const stop = rowOf(rows, "Interrupted (/rewind)").?;
+    const files = rowOf(rows, "Diff unavailable (scan incomplete)").?;
+    try t.expect(rowOf(rows, "Editing.").? < stop and stop < files);
+}
+
