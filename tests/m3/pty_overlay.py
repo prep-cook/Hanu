@@ -9,7 +9,7 @@ from fixture import Lab, Terminal, answer, complete, exe, locate, outputs, proje
 def main():
     setup()
     cases={'bounded':check_bounded,'links':check_links,'selection':check_selection,'hierarchy':check_hierarchy,'reflow':check_reflow,'diff':check_diff,
-           'signals':check_signals,'suspend':check_suspend,'exec':check_exec}
+           'signals':check_signals,'suspend':check_suspend,'hangup':check_hangup,'exec':check_exec}
     for name in sys.argv[1:] or cases:
         cases[name]()
 
@@ -825,20 +825,32 @@ def check_signals():
                     term.until(at, [CLEAR])
                     if state == 'busy':
                         # Released first: the worker is still being reaped (2 s grace) after the reset.
+                        # The line discipline comes back just after CLEAR.
+                        wait(lambda: term.pump(.01) or cooked(term.fd), 'cooked during the join', 1.5)
                         assert os.waitpid(term.pid, os.WNOHANG) == (0, 0), 'exited before the check'
-                        assert cooked(term.fd), 'raw mode held during the join'
+                        # Restored once: a change made now survives the exit.
+                        attrs = termios.tcgetattr(term.fd)
+                        attrs[0] |= termios.IXANY
+                        termios.tcsetattr(term.fd, termios.TCSANOW, attrs)
                     code = reaped(term.pid)
                     term.exited = True
                     while not term.closed: term.pump(.05)
                     after = bytes(term.raw[at:])
                     assert code == 0 and cooked(term.fd), (code, after[-400:])
                     assert BP_RESET in after and after.index(BP_RESET) < after.index(CLEAR), after[-400:]
-                    assert after.index(CLEAR) < after.index(b'hanu session log '), after[-400:]
+                    # After a hangup nothing that could block follows the handback.
+                    assert (b'hanu session log ' in after) == (sig == signal.SIGTERM), after[-400:]
+                    if sig == signal.SIGTERM: assert after.index(CLEAR) < after.index(b'hanu session log '), after[-400:]
                     assert term.screen.primary is None, 'left on the alternate screen'
                     if state == 'viewer': assert b'\x1b[?1002;1003;1004;1006;1016l' in after and b'\x1b[?1049l' in after
+                    if state == 'busy':
+                        assert termios.tcgetattr(term.fd)[0] & termios.IXANY, 'the line discipline was restored twice'
+                        # The cancellation's receipt, published during the join, follows as plain text.
+                        notice = b'partial side effects possible'
+                        assert (notice in after[after.index(CLEAR):]) == (sig == signal.SIGTERM), after[-600:]
                 finally:
                     term._close()
-                print(f'{name} {state}: cooked, modes off, exit line, status 0', flush=True)
+                print(f'{name} {state}: cooked once, modes off, status 0', flush=True)
             # The startup caret wait: no reply to CSI 6n; the signal ends the wait early.
             pid, fd = pty.fork()
             if pid == 0:
@@ -887,24 +899,26 @@ def check_suspend():
             yield complete(str(i), answer('ARRIVED-IN-BACKGROUND'))
         return stream(),False
     with Lab('suspend', reply), Terminal('suspend', shell=True) as term:
+        hanu = os.tcgetpgrp(term.fd)  # the job, which outlives a killed shell
         try:
             at = term.submit('WAIT', 'working')
             term.until(at, [b'PARTIAL'])
             at = len(term.raw)
-            os.write(term.fd, b'\x1a')
+            # A kitty keyboard reply read in the same chunk as Ctrl+Z belongs to no one.
+            os.write(term.fd, b'\x1a\x1b[?1u')
             term.until(at, [b'Stopped'])
             stopped = bytes(term.raw[at:])
             assert BP_RESET in stopped and stopped.index(CLEAR) < stopped.index(b'Stopped'), stopped
             at = len(term.raw)
             os.write(term.fd, b'bg\r')
             term.until(at, [term.prompt])
-            # The turn ends in the background: Hanu must not draw, ask for the caret or read.
+            # The turn ends in the background: Hanu must not draw, ask for the caret, read or set a mode.
             release.set()
             term.pump(1.5)
             end = time.monotonic() + 1.5
             while time.monotonic() < end: term.pump(.05)
             quiet = bytes(term.raw[at:])
-            assert not any(seq in quiet for seq in (b'\x1b[?2026h', b'\x1b]7501', b'\x1b[6n', b'Stopped')), quiet
+            assert not any(seq in quiet for seq in (b'\x1b[?2026h', b'\x1b]7501', b'\x1b[6n', b'\x1b[>', b'Stopped')), quiet
             at = len(term.raw)
             os.write(term.fd, b'fg\r')
             term.until(at, [b'\x1b[6n'])
@@ -916,8 +930,76 @@ def check_suspend():
             seen = '\n'.join(term.screen.history())  # scrollback, then the screen
             assert seen.count('ARRIVED-IN-BACKGROUND') == 1 and 'Stopped' in seen, seen
             print('suspend: Ctrl+Z, quiet in the background, fg redraws:\n' + '\n'.join(lines), flush=True)
+            # Ctrl+Z, then fg straight away.
+            at = len(term.raw)
+            os.write(term.fd, b'\x1a')
+            term.until(at, [b'Stopped'])
+            at = len(term.raw)
+            os.write(term.fd, b'fg\r')
+            term.until(at, [b'\x1b[6n'])
+            term.until(at, [b'\x1b[?2026l'])
+            assert not cooked(term.fd), 'raw mode not taken back'
+            assert sum(line.startswith('❯ Message Hanu') for line in term.screen.lines()) == 1, term.screen.lines()
+            print('suspend: Ctrl+Z then fg redraws', flush=True)
+            # SIGTERM in the background exits without touching the line discipline, which the
+            # shell owns: a restore from there would stop Hanu with SIGTTOU.
+            at = len(term.raw)
+            os.write(term.fd, b'\x1a')
+            term.until(at, [b'Stopped'])
+            at = len(term.raw)
+            os.write(term.fd, b'bg\r')
+            term.until(at, [term.prompt])
+            at = len(term.raw)
+            os.write(term.fd, b'kill -TERM %1; wait %1; echo "status=$?"\r')
+            term.until(at, [b'status='])
+            term.until(term.raw.index(b'status=', at), [term.prompt])
+            after = bytes(term.raw[at:])
+            assert b'status=0' in after and b'hanu session log ' in after, after[-600:]
+            assert not any(seq in after for seq in (b'\x1b[?2026h', b'\x1b[6n', CLEAR)), after[-600:]
+            os.write(term.fd, b'exit\r')
+            assert reaped(term.pid) == 0
+            term.exited = True
+            print('suspend: SIGTERM in the background exits, status 0', flush=True)
         finally:
             release.set()
+            try: os.killpg(hanu, signal.SIGKILL)
+            except ProcessLookupError: pass
+
+
+def check_hangup():
+    """A real hangup, the PTY master closing, and SIGHUP while the terminal's output queue is
+    full: Hanu exits through its handler with status 0 and never blocks on a write."""
+    def reply(b,i,c): return [complete(str(i), answer('quiet'))],False
+    with Lab('hangup', reply):
+        term = Terminal('hangup-close')
+        try:
+            os.close(term.fd)
+            term.fd = os.open('/dev/null', os.O_RDWR)  # for _close
+            code = reaped(term.pid, 5)
+            term.exited = True
+            assert code == 0, code
+        finally:
+            term._close()
+        print('hangup: the master closed, status 0', flush=True)
+        term = Terminal('hangup-full')
+        extra = None
+        try:
+            # Fill the queue through a second descriptor on the same terminal, then stop reading.
+            TIOCGPTN = 0x80045430  # Linux; Python's termios lacks it
+            n = struct.unpack('I', fcntl.ioctl(term.fd, TIOCGPTN, b'\0' * 4))[0]
+            extra = os.open(f'/dev/pts/{n}', os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            filled = 0
+            try:
+                while True: filled += os.write(extra, b'x' * 1024)
+            except BlockingIOError: pass
+            os.kill(term.pid, signal.SIGHUP)
+            code = reaped(term.pid, 5)
+            term.exited = True
+            assert code == 0, code
+        finally:
+            if extra is not None: os.close(extra)
+            term._close()
+        print(f'hangup: SIGHUP with {filled} bytes queued, status 0', flush=True)
 
 
 def check_exec():
@@ -945,6 +1027,7 @@ def check_exec():
             after = bytes(term.raw[at:])
             assert code == 1 and cooked(term.fd), (code, after[-600:])
             assert after.index(CLEAR) < after.index(b'hanu session log ') < after.index(hint), after[-600:]
+            assert after.count(b'FileNotFound') == 1, 'reported more than once: ' + repr(after[-600:])
             assert term.screen.primary is None
             print('exec failure:\n' + '\n'.join(line for line in term.screen.lines() if line.strip()), flush=True)
         finally:
