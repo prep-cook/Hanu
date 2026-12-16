@@ -274,6 +274,7 @@ pub const Decoder = struct {
     }
 
     pub fn feed(s: *Decoder, h: anytype, bytes: []const u8) !void {
+        const holding = holds(h);
         var rest = bytes;
         while (rest.len != 0) {
             const n = @min(s.buf.len - s.len, rest.len);
@@ -285,10 +286,20 @@ pub const Decoder = struct {
                 const amount = try s.step(h, s.buf[used..s.len]);
                 if (amount == 0) break;
                 used += amount;
+                // Ctrl+Z handed the terminal back: what was read with it,
+                // a mode reply included, belongs to no one.
+                if (holding and !holds(h)) {
+                    s.len = 0;
+                    return;
+                }
             }
             mem.copyForwards(u8, s.buf[0 .. s.len - used], s.buf[used..s.len]);
             s.len -= used;
         }
+    }
+
+    fn holds(h: anytype) bool {
+        return if (comptime @hasField(@TypeOf(h.*), "held")) h.held else false;
     }
 
     pub fn expire(s: *Decoder, h: anytype) !void {

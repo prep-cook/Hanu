@@ -23,22 +23,46 @@ pub const relaunch = @import("relaunch.zig");
 pub const Notice = View.Notice;
 
 /// Hand the terminal back after a panic, best effort: a panic in the middle
-/// of a frame or of `release` may leave part of a sequence on screen.
+/// of a frame or of `release` may leave part of a sequence on screen. A
+/// panic on another thread waits for a `release` or `acquire` in progress,
+/// so the two never write at once; after `release` there is nothing to undo.
 pub fn recover() void {
+    const mine = Handback.owner.load(.acquire) == std.Thread.getCurrentId();
+    if (!mine) Handback.lock();
+    defer if (!mine) Handback.unlock();
     v.recover();
+    v.tty.global_tty = null;
 }
 const Io = std.Io;
 const A = std.mem.Allocator;
 const posix = std.posix;
 const App = @This();
 
-/// SIGTERM, SIGHUP and SIGCONT. A handler only records a termination and
+/// Held by `release` and `acquire` while they change the terminal's modes,
+/// and by `recover`. A thread id, or 0.
+const Handback = struct {
+    var owner: std.atomic.Value(std.Thread.Id) = .init(0);
+
+    fn lock() void {
+        const me = std.Thread.getCurrentId();
+        while (owner.cmpxchgWeak(0, me, .acquire, .monotonic) != null) std.Thread.yield() catch {};
+    }
+
+    fn unlock() void {
+        owner.store(0, .release);
+    }
+};
+
+/// SIGTERM, SIGHUP and SIGWINCH. A handler only records a termination and
 /// writes one byte to the wake pipe; both wake readers take the record
 /// (`signaled`) before they join a worker, read the terminal or paint.
 const Signals = struct {
     var exit: std.atomic.Value(bool) = .init(false);
+    var hangup: std.atomic.Value(bool) = .init(false);
     var wake_fd: std.atomic.Value(posix.fd_t) = .init(-1);
-    const caught = [_]posix.SIG{ .TERM, .HUP, .CONT };
+    /// Handlers that may hold `wake_fd`; `disarm` waits until there are none.
+    var writing: std.atomic.Value(u32) = .init(0);
+    const caught = [_]posix.SIG{ .TERM, .HUP, .WINCH };
 
     saved: [caught.len]posix.Sigaction = undefined,
 
@@ -48,8 +72,11 @@ const Signals = struct {
         defer if (builtin.link_libc) {
             std.c._errno().* = errno_was;
         };
-        if (sig != .CONT) exit.store(true, .release);
-        const fd = wake_fd.load(.acquire);
+        if (sig == .HUP) hangup.store(true, .release);
+        if (sig != .WINCH) exit.store(true, .release);
+        _ = writing.fetchAdd(1, .seq_cst);
+        defer _ = writing.fetchSub(1, .release);
+        const fd = wake_fd.load(.seq_cst);
         if (fd >= 0) _ = posix.system.write(fd, "\x01", 1);
     }
 
@@ -65,10 +92,12 @@ const Signals = struct {
         return s;
     }
 
-    /// Before the wake pipe closes: a later signal acts as it did before Hanu.
+    /// Before the wake pipe closes: a later signal acts as it did before Hanu,
+    /// and a handler already running on another thread has finished its write.
     fn disarm(s: *const Signals) void {
         for (caught, &s.saved) |sig, *old| posix.sigaction(sig, old, null);
-        wake_fd.store(-1, .release);
+        wake_fd.store(-1, .seq_cst);
+        while (writing.load(.seq_cst) != 0) std.Thread.yield() catch {};
     }
 };
 
@@ -120,6 +149,8 @@ tty: *v.Tty,
 /// after Ctrl+Z the loop takes it again (`reacquire`) once this process group
 /// owns it, and until then does no terminal I/O.
 held: bool = false,
+/// SIGHUP: the terminal may be gone or not reading, so no write may block.
+hung_up: bool = false,
 // The inline region on the primary screen, and where vaxis left the cursor
 // before an overlay took the alternate screen.
 region: Region,
@@ -370,6 +401,7 @@ fn endTurn(s: *App) !void {
 /// The terminal goes back first: a slow worker or a Bash call being reaped
 /// never holds it in raw mode or on the alternate screen.
 fn shutdown(s: *App) void {
+    _ = s.signaled(); // a SIGHUP since the loop ended
     s.release();
     s.engine.exiting.store(true, .release);
     s.stop();
@@ -1640,9 +1672,13 @@ fn finishTo(s: *App, w: *Io.Writer, rows: u16, cols: u16) !void {
 }
 
 /// SIGTERM or SIGHUP arrived: quit through the normal exit path. Each wake
-/// reader asks right after draining the pipe.
+/// reader asks right after draining the pipe, and the loop before it joins a
+/// worker or takes the terminal back.
 fn signaled(s: *App) bool {
-    if (Signals.exit.swap(false, .acq_rel)) s.quitting = true;
+    if (Signals.exit.swap(false, .acq_rel)) {
+        s.quitting = true;
+        if (Signals.hangup.swap(false, .acq_rel)) s.hung_up = true;
+    }
     return s.quitting;
 }
 
@@ -1650,17 +1686,27 @@ fn signaled(s: *App) bool {
 /// relaunch: the committed rows stay on the primary screen, then the
 /// alternate screen, mouse reporting, the pointer shape, bracketed paste and
 /// the kitty keyboard go off, hc hears `clear`, and the line discipline is
-/// cooked again. Write errors are ignored, as on a hung-up terminal; a
-/// second call does nothing.
+/// cooked again. This is the last change to the terminal's modes until
+/// `acquire`. Write errors are ignored, as on a hung-up terminal; after
+/// SIGHUP a write that would block is dropped. A second call does nothing.
 fn release(s: *App) void {
     if (!s.held) return;
     s.held = false;
-    {
-        // At exit the worker may still publish until shutdown joins it.
-        s.view.mutex.lockUncancelable(s.io);
-        defer s.view.mutex.unlock(s.io);
-        s.finishScreen();
-    }
+    // At exit the worker may still publish until shutdown joins it.
+    s.view.mutex.lockUncancelable(s.io);
+    defer s.view.mutex.unlock(s.io);
+    Handback.lock();
+    defer Handback.unlock();
+    // Hanu's own descriptor of /dev/tty: the shell's stays blocking.
+    if (comptime @hasField(v.Tty, "termios")) if (s.hung_up) {
+        const fd = s.tty.fd.handle;
+        const rc = posix.system.fcntl(fd, posix.F.GETFL, @as(u32, 0));
+        if (posix.errno(rc) == .SUCCESS) {
+            const flags: usize = @intCast(rc);
+            _ = posix.system.fcntl(fd, posix.F.SETFL, flags | @as(usize, 1 << @bitOffsetOf(posix.O, "NONBLOCK")));
+        }
+    };
+    s.finishScreen();
     const vx = s.terminal;
     const w = s.tty.writer();
     if (vx.screen_last.mouse_shape != .default) w.print(v.ctlseqs.osc22_mouse_shape, .{"default"}) catch {};
@@ -1681,6 +1727,8 @@ fn release(s: *App) void {
 /// starts with. The terminal state the shell left becomes the one restored.
 fn acquire(s: *App) !void {
     if (s.held) return;
+    Handback.lock();
+    defer Handback.unlock();
     if (comptime @hasField(v.Tty, "termios")) s.tty.termios = try v.tty.PosixTty.makeRaw(s.tty.fd.handle);
     s.held = true;
     v.tty.global_tty = s.tty.*;
@@ -1690,8 +1738,9 @@ fn acquire(s: *App) !void {
 }
 
 /// Ctrl+Z, which raw mode delivers as a key: hand the terminal back and stop
-/// as the shell's job. Execution continues here after SIGCONT; the loop takes
-/// the terminal again once this process group owns it.
+/// as the shell's job. Execution continues here after SIGCONT; the decoder
+/// drops the rest of what it read, and the loop takes the terminal again
+/// once this process group owns it.
 fn pause(s: *App) void {
     s.release();
     posix.raise(.TSTP) catch {};
@@ -1700,9 +1749,10 @@ fn pause(s: *App) void {
 
 /// After Ctrl+Z: once in the foreground, take the terminal, then start a new
 /// region at the caret below what the shell printed, without erasing
-/// anything. The old region's rows stay where they are.
+/// anything. The old region's rows stay where they are. A pending SIGTERM or
+/// SIGHUP wins over all of it.
 fn reacquire(s: *App) !void {
-    if (!s.foreground()) return;
+    if (s.signaled() or !s.foreground()) return;
     try s.acquire();
     const caret = try s.awaitCaret(500);
     // A Ctrl+Z or a signal read while waiting wins.
@@ -1789,10 +1839,17 @@ fn waitReady(io: Io, tty_fd: posix.fd_t, wake_fd: posix.fd_t, timeout_ms: i32) !
 }
 
 /// Read and decode the keys waiting on the terminal, and restart the wait
-/// for the rest of an escape sequence. False at end of input.
+/// for the rest of an escape sequence. False at end of input: raw mode
+/// reads none until the terminal hangs up, so exit as SIGHUP does.
 fn readInput(s: *App) !bool {
     var buf: [8192]u8 = undefined;
-    const got = try s.tty.read(&buf);
+    const got = s.tty.read(&buf) catch |err| switch (@as(anyerror, err)) {
+        error.EndOfStream, error.InputOutput => {
+            s.hung_up = true;
+            return false;
+        },
+        else => return err,
+    };
     if (got == 0) return false;
     try s.decoder.feed(s, buf[0..got]);
     s.esc_at = Io.Clock.awake.now(s.io).toMilliseconds() + @as(i64, if (s.decoder.len == 1 and s.decoder.buf[0] == 27) 25 else 500);
@@ -1812,9 +1869,12 @@ fn loop(s: *App, initial: ?[]const u8) !void {
     var first = initial;
     var interval: i32 = -1;
     while (!s.quitting) {
+        // A signal that arrived while the job was stopped, or between waits.
+        if (s.signaled()) break;
         try s.endTurn();
         // After Ctrl+Z nothing touches the terminal until this job owns it.
         if (!s.held) try s.reacquire();
+        if (s.quitting) break;
         if (s.repaint and s.held) {
             interval = try s.draw(&frame);
             s.drawn = true;
@@ -1921,11 +1981,22 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     defer launch_dir.close(io);
     defer std.process.setCurrentDir(io, launch_dir) catch {};
     var ttybuf: [16384]u8 = undefined;
-    var tty = try v.tty.PosixTty.init(io, &ttybuf);
+    // Not PosixTty.init: its SIGWINCH thread stops only in deinit, which sets
+    // the line discipline again after `release`, from the background too.
+    // Signals carries SIGWINCH to the wake pipe instead.
+    var tty: v.tty.PosixTty = tty: {
+        const f = try Io.Dir.openFileAbsolute(io, "/dev/tty", .{ .mode = .read_write });
+        errdefer f.close(io);
+        break :tty .{ .io = io, .fd = f, .termios = try v.tty.PosixTty.makeRaw(f.handle), .tty_writer = f.writerStreaming(io, &ttybuf) };
+    };
+    v.tty.global_tty = tty;
+    var hung_up = false;
     defer {
-        tty.deinit();
+        // Still raw only when the start failed before `release` could run.
+        if (v.tty.global_tty != null) posix.tcsetattr(tty.fd.handle, .FLUSH, tty.termios) catch {};
         v.tty.global_tty = null; // a later panic has no terminal to recover
-        if (started) {
+        if (builtin.os.tag != .macos) tty.fd.close(io); // closing /dev/tty may block on macOS
+        if (started and !hung_up) {
             out.print("Hanu session {s} · hanu --resume {s} · hanu session log {s}\n", .{ opts.session_id, opts.session_id, opts.session_id }) catch {};
             out.flush() catch {};
         }
@@ -1962,6 +2033,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     };
     defer app.view.deinit();
     defer shown = app.drawn;
+    defer hung_up = app.hung_up;
     defer app.region.deinit();
     // Every way out, an early error included; shutdown has usually done it.
     defer app.release();
@@ -1987,9 +2059,6 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     for (app.view.blocks.items) |*b| if (b.kind == .user) try app.editor.remember(gpa, b.original_user orelse b.doc.text.items);
     try app.view.update(.{ .cwd = engine.session.meta.cwd });
     try app.view.update(.{ .status = .idle });
-    const resize = v.tty.PosixTty.SignalHandler{ .context = &app, .callback = resized };
-    try v.tty.PosixTty.notifyWinsize(resize);
-    defer v.tty.PosixTty.removeWinsize(resize);
     // Layout supplies measured grapheme widths. Do not force an unqueried global terminal mode.
     try vx.enableDetectedFeatures(tty.writer());
     try vx.setBracketedPaste(tty.writer(), true);
@@ -4217,6 +4286,164 @@ test "Ctrl+Z suspends from an open overlay, never from a paste; fg starts a new 
     _ = std.os.linux.write(tty.pipe_write, reply, reply.len);
     try s.reacquire();
     try t.expect(s.held and s.repaint and s.region.origin == 8 and s.region.tail.items.len == 0);
+}
+
+test "Ctrl+Z ends decoding: a mode reply read in the same chunk changes nothing in the background" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    const saved = capture(&tty, try a.alloc(u8, 256 * 1024));
+    defer tty.writer().* = saved;
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, tty.writer());
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.region.deinit();
+    defer s.stop();
+    r.observer = s.observer();
+    s.terminal = &vx;
+    s.tty = &tty;
+    s.held = true;
+    const ignore: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.IGN }, .mask = if (builtin.os.tag.isDarwin()) 0 else posix.sigemptyset(), .flags = 0 };
+    var old: posix.Sigaction = undefined;
+    posix.sigaction(.TSTP, &ignore, &old);
+    defer posix.sigaction(.TSTP, &old, null);
+    const w = tty.writer();
+    try s.region.start(&vx, w, 40, 80, 0);
+    const from = w.end;
+    // Ctrl+Z, then the kitty keyboard reply and a key, in one read.
+    try s.decoder.feed(&s, "\x1a\x1b[?1ux");
+    try t.expect(!s.held and !vx.caps.kitty_keyboard and !vx.state.kitty_keyboard);
+    try t.expect(std.mem.find(u8, w.buffered()[from..], "\x1b[>") == null);
+    try t.expectEqual(0, s.decoder.len);
+    try t.expectEqualStrings("", s.editor.bytes.items);
+}
+
+test "SIGTERM pending when the job comes back wins over a join, the reacquisition and a frame" {
+    const t = std.testing;
+    if (comptime !@hasField(v.Tty, "pipe_write")) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    const saved = capture(&tty, try a.alloc(u8, 256 * 1024));
+    defer tty.writer().* = saved;
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, tty.writer());
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.region.deinit();
+    defer s.stop();
+    r.observer = s.observer();
+    s.terminal = &vx;
+    s.tty = &tty;
+    s.held = true;
+    s.wake_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer for (s.wake_fds) |fd| Io.Threaded.closeFd(fd);
+    const signals = Signals.arm(s.wake_fds[1]);
+    defer signals.disarm();
+    const w = tty.writer();
+    try s.region.start(&vx, w, 40, 80, 0);
+    try publishTurn(&s.view);
+    try s.paint(a, w, 40, 80, null);
+    s.release(); // as Ctrl+Z does, then `fg`
+    // Pending before the loop runs: no join, no raw mode, no frame.
+    s.worker = .{ .any_future = null, .result = {} };
+    s.finished.store(true, .release);
+    try posix.raise(.TERM);
+    var from = w.end;
+    try s.loop(null);
+    try t.expect(s.quitting and s.worker != null and !s.held);
+    try t.expectEqual(from, w.end);
+    // Arriving during fg's caret query: the old region is not painted.
+    s.quitting = false;
+    s.worker = null;
+    s.finished.store(false, .release);
+    const Late = struct {
+        fn run(io: Io) void {
+            io.sleep(.fromMilliseconds(100), .awake) catch {};
+            posix.raise(.TERM) catch {};
+        }
+    };
+    var late = try t.io.concurrent(Late.run, .{t.io});
+    defer late.await(t.io);
+    from = w.end;
+    try s.loop(null);
+    try t.expect(s.quitting);
+    const bytes = w.buffered()[from..];
+    try t.expect(std.mem.find(u8, bytes, v.ctlseqs.cursor_position_request) != null);
+    try t.expect(std.mem.find(u8, bytes, v.ctlseqs.sync_set) == null);
+}
+
+test "disarm waits for a handler that has taken the wake descriptor" {
+    const t = std.testing;
+    const fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer for (fds) |fd| Io.Threaded.closeFd(fd);
+    const signals = Signals.arm(fds[1]);
+    // A handler on another thread, between its load of the descriptor and its write.
+    _ = Signals.writing.fetchAdd(1, .seq_cst);
+    const Disarm = struct {
+        fn run(s: *const Signals, done: *std.atomic.Value(bool)) void {
+            s.disarm();
+            done.store(true, .release);
+        }
+    };
+    var done: std.atomic.Value(bool) = .init(false);
+    var f = try t.io.concurrent(Disarm.run, .{ &signals, &done });
+    try t.io.sleep(.fromMilliseconds(50), .awake);
+    const early = done.load(.acquire);
+    _ = Signals.writing.fetchSub(1, .seq_cst);
+    f.await(t.io);
+    try t.expect(!early and done.load(.acquire));
+}
+
+test "a panic on another thread waits for release; on release's own thread it goes ahead" {
+    const t = std.testing;
+    if (comptime !@hasField(v.Tty, "pipe_write")) return error.SkipZigTest;
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    const was = v.tty.global_tty;
+    defer v.tty.global_tty = was;
+    // release on this thread, halfway: the terminal is still recorded for a panic.
+    Handback.lock();
+    v.tty.global_tty = tty;
+    const Panic = struct {
+        fn run(done: *std.atomic.Value(bool)) void {
+            recover();
+            done.store(true, .release);
+        }
+    };
+    var done: std.atomic.Value(bool) = .init(false);
+    var f = try t.io.concurrent(Panic.run, .{&done});
+    try t.io.sleep(.fromMilliseconds(50), .awake);
+    const early = done.load(.acquire);
+    const wrote = tty.writer().end;
+    // release ends: nothing is left to undo.
+    v.tty.global_tty = null;
+    Handback.unlock();
+    f.await(t.io);
+    try t.expect(!early and done.load(.acquire));
+    try t.expectEqual(0, wrote);
+    try t.expectEqual(0, tty.writer().end);
+    // A panic inside release, on its own thread, does not wait for itself.
+    Handback.lock();
+    defer Handback.unlock();
+    recover();
+    try t.expect(v.tty.global_tty == null);
 }
 
 test "/resume lists this directory's sessions; Enter on another ends this one and names it for run" {
