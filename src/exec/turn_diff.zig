@@ -28,7 +28,7 @@ parent: Io.Dir,
 dir: Io.Dir,
 tree: Str = "",
 oversized: Paths = .empty,
-sampled_once: Paths = .empty,
+cached_side: std.StringArrayHashMapUnmanaged(Str) = .empty,
 autocrlf: bool = false,
 
 /// All bytes belong to the caller's arena. Call deinit even if finish is skipped.
@@ -383,7 +383,8 @@ pub const Scan = struct {
             }
             const number = try s.a.print("{d}", .{entries.items.len});
             const mode = try s.stage(d, root, path, number, &total) orelse continue;
-            if (!d.sampled_once.swapRemove(path)) try d.sampled_once.put(s.a, path, {});
+            // Only paths sampled on exactly one side need a conversion check.
+            if (!d.cached_side.swapRemove(path)) try d.cached_side.put(s.a, path, if (eq(u8, name, "start")) "end" else "start");
             try entries.append(s.a, .{ .path = path, .mode = mode });
         }
         var offset: usize = 0;
@@ -446,14 +447,22 @@ pub const Scan = struct {
         }
         const sizes = if (checks.written().len == 0) "" else try s.feed(d, &.{ "cat-file", "--batch-check=%(objectsize)" }, checks.written());
         var lines = std.mem.tokenizeScalar(u8, sizes, '\n');
+        // Reuse the Git buffers. Only kept hunks belong in the result arena.
+        var temp = std.heap.ArenaAllocator.init(s.a);
+        defer temp.deinit();
+        var probe = s.*;
+        probe.a = temp.allocator();
         var budget: usize = max_patch_total;
         for (files.items, 0..) |*f, i| {
             for (0..sides[i]) |_| {
                 const size = try std.fmt.parseInt(u64, lines.next() orelse return error.InvalidGitOutput, 10);
                 if (size > max_file) f.reason = "file too large";
             }
-            if (f.status == .M and d.sampled_once.contains(f.path)) try s.checkConversion(d, f.path);
-            if (f.reason == null) try s.content(d, tree, f, &budget);
+            defer _ = temp.reset(.retain_capacity);
+            if (f.status == .M) {
+                if (d.cached_side.get(f.path)) |side| try probe.checkConversion(d, f.path, side);
+            }
+            if (f.reason == null) try probe.content(d, tree, f, &budget);
         }
         if (lines.next() != null) return error.InvalidGitOutput;
         for (d.oversized.keys()) |path| {
@@ -482,9 +491,14 @@ pub const Scan = struct {
 
     // A stat cache hit on just one side can compare a clean pointer to its
     // unchanged checkout. Reject ambiguous conversions without running a filter.
-    fn checkConversion(s: *Scan, d: *Diff, path: Str) !void {
+    fn checkConversion(s: *Scan, d: *Diff, path: Str, side: Str) !void {
         if (d.autocrlf) return error.UnsafeConversion;
-        const attrs = try s.run(d.path, &.{ "check-attr", "--cached", "-z", "filter", "text", "eol", "working-tree-encoding", "ident", "--", path }, .{});
+        // The attributes themselves can change between endpoints. Consult the
+        // private index that supplied the cached blob, not today's worktree.
+        var cached = s.*;
+        cached.env = try s.env.clone(s.a);
+        try cached.env.put("GIT_INDEX_FILE", try s.a.print("{s}/{s}", .{ d.path, side }));
+        const attrs = try cached.run(d.path, &.{ "check-attr", "--cached", "-z", "filter", "text", "eol", "working-tree-encoding", "ident", "--", path }, .{});
         var it = std.mem.tokenizeScalar(u8, attrs, 0);
         while (it.next()) |_| {
             _ = it.next() orelse return error.InvalidGitOutput;
@@ -519,7 +533,7 @@ pub const Scan = struct {
             f.reason = "size limit";
             return;
         }
-        f.hunks = hunks;
+        f.hunks = try d.a.dupe(u8, hunks);
         budget.* -= patch.len;
     }
 };

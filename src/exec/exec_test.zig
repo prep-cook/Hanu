@@ -733,8 +733,16 @@ test "turn diff cancels out unchanged bytes that need a clean filter" {
     try r.init();
     defer r.deinit();
     try r.run("git config filter.ptr.clean 'sed s/worktree/pointer/'; echo 'f filter=ptr' > .gitattributes; echo worktree > f; touch -t 200001010000 f; git add .; git commit -qm initial; git show :f | grep pointer");
-    const result = r.change("touch f") catch |err| return t.expectEqualStrings("snapshot failed", Diff.failure(err).reason.?);
-    try t.expectEqual(0, result.files.len);
+    for ([_][]const u8{ "touch f", "git rm -q .gitattributes; touch f" }) |change| {
+        // Restore the stat-cache hit before each baseline.
+        try r.run("touch -t 200001010000 f; git add f");
+        const result = r.change(change) catch |err| {
+            try t.expectEqual(error.UnsafeConversion, err);
+            try t.expectEqualStrings("snapshot failed", Diff.failure(err).reason.?);
+            continue;
+        };
+        for (result.files) |file| try t.expect(!mem.eql(u8, "f", file.path));
+    }
 }
 
 test "turn diff bounds dirty paths, status and aggregate dirty bytes" {
