@@ -759,15 +759,15 @@ test "acknowledge effects refuses live work and only advances idle metadata" {
     _ = try s.begin(a, .human);
 }
 
-test "frozen legacy journal checksum and receipt survive recovery without treating output as input" {
+test "recovery rejects a frozen response without a model before changing the session" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    // The fixed hash covers the canonical nodes, including the verbatim old receipt.
+    // Original checksum from before model_turn recorded the request model.
     const line =
-        \\{"hash":"385f2831e15ace0e377bacf50d55d324fe5ff9ac0411e9a77e456db0767a2a33","nodes":[{"id":1,"parent_id":"root","kind":{"model_turn":{"model":"local","assistant_text":"","reasoning_summary":"","tool_calls":[{"call_id":"x","name":"bash","args":{"command":"true","timeout_s":120,"cwd":null}}],"opaque_blobs":[],"usage":{"context":17,"capacity":4096,"input":12,"cached":5,"output":5,"cost_microusd":null,"cost_estimated":false,"turn":0,"elapsed_s":1},"status":"completed"}},"ts_ms":1},{"id":2,"parent_id":1,"kind":{"tool_exec":{"call_id":"x","command":"true","effective_cwd":"/","exit_code":0,"timed_out":false,"cancelled":false,"head_tail_output":"ok\n[meter ctx=0/0 in=0 cached=0 out=0 cost=$0.000000 turn=0 elapsed=0s]","total_bytes":2,"spill_path":null,"log_incomplete":false,"duration_ms":1,"next_shell":null}},"ts_ms":1}]}
+        \\{"hash":"3028608869df66bec7ed73f960e23e38e57c596027b3397766471f115b6aaa3e","nodes":[{"id":1,"parent_id":"root","kind":{"model_turn":{"assistant_text":"","reasoning_summary":"","tool_calls":[{"call_id":"x","name":"bash","args":{"command":"true","timeout_s":120,"cwd":null}}],"opaque_blobs":[],"usage":{"context":17,"capacity":4096,"input":12,"cached":5,"output":5,"cost_microusd":null,"cost_estimated":false,"turn":0,"elapsed_s":1},"status":"completed"}},"ts_ms":1},{"id":2,"parent_id":1,"kind":{"tool_exec":{"call_id":"x","command":"true","effective_cwd":"/","exit_code":0,"timed_out":false,"cancelled":false,"head_tail_output":"ok\n[meter ctx=0/0 in=0 cached=0 out=0 cost=$0.000000 turn=0 elapsed=0s]","total_bytes":2,"spill_path":null,"log_incomplete":false,"duration_ms":1,"next_shell":null}},"ts_ms":1}]}
         \\
     ;
     const context =
@@ -790,24 +790,10 @@ test "frozen legacy journal checksum and receipt survive recovery without treati
         try fs.atomic(t.io, s.dir, "meta.json", meta);
     }
     const original = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
-    var r = try S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .env_hash_version = 1 });
-    defer r.close();
-    const snap = try r.snapshot(a);
+    const meta = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
+    try t.expectError(error.RecordHashMismatch, S.recover(t.allocator, t.io, tmp.dir, init().base_env_hash, .{ .env_hash_version = 1 }));
     try t.expectEqualStrings(original, try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
-    try t.expectEqualStrings(context, snap.bytes);
-    try t.expectEqualStrings(context, try r.working.readFileAlloc(t.io, "context.jsonl", a, .unlimited));
-    const b = snap.budget;
-    try t.expectEqualDeep(r.meta.usage, b.usage);
-    try t.expectEqual(17, b.usage.context);
-    try t.expectEqual(12, b.last_in.?);
-    try t.expectEqual(5, b.last_cached.?);
-    try t.expectEqual(5, b.last_out.?);
-    try t.expect(b.capacity == 0 and b.usage.capacity == 4096 and b.inputPercent() == null);
-    const configured = b.configured(120, 10);
-    try t.expectEqual(@as(?u128, 120), configured.softPercent());
-    try t.expectEqualDeep(r.meta.usage, configured.usage);
-    try t.expectEqual(@as(?u8, 10), configured.inputPercent());
-    try t.expectEqual(1, b.usage.turn);
+    try t.expectEqualStrings(meta, try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited));
 }
 
 test "only new receipts use the committing batch's soft budget" {

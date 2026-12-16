@@ -1,10 +1,10 @@
 """Real CLI, frozen pre-role session, PTY and both Responses wires. M3 only."""
 import hashlib, json, os, pathlib, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, P, Terminal, answer, complete, exe, locate, project, setup, users
+from fixture import Lab, P, Terminal, answer, complete, exe, locate, project, setup, tool, users
 
 
-# Fixed journal and snapshot with a legacy session identity and current usage fields.
+# Original journal and checksums from before responses recorded their model.
 # The final complete batch has no corresponding meta publication, then a torn line.
 FROZEN = {
     'blobs/f738a4fada216fae8c20b2b949adc362fc1527edf16e6ef96bc0edd0c61cb0fe': (
@@ -15,9 +15,9 @@ FROZEN = {
     ),
     'session.jsonl': (
         b'{"hash":"8759a588d4ac8cf486ed5acf5f4b16c0b49cbe8b8b8878021f842e36ba7c6911","nodes":[{"id":"root","parent_id":null,"kind":{"session_init":{"initial_shell":{"cwd":"/tmp/project","env_delta":[]},"base_env_hash":{"digest":[191,233,119,123,102,169,118,98,0,234,87,214,167,75,229,80,114,169,117,131,106,87,142,149,249,131,33,162,143,208,156,109]},"model":"legacy","prompt_hash":{"digest":[135,117,155,33,197,94,251,231,136,23,89,190,36,91,199,56,173,135,25,61,223,235,17,16,136,203,63,253,27,149,49,202]}}},"ts_ms":0}]}\n'
-        b'{"hash":"b9bea190a92d8b7230315e9fc78a1cf11b70b0690679f3d870f15a7100f5c9f6","nodes":[{"id":1,"parent_id":"root","kind":{"user_message":{"text":"old question","source":"prompt"}},"ts_ms":1},{"id":2,"parent_id":1,"kind":{"model_turn":{"model":"legacy","assistant_text":"","reasoning_summary":"","tool_calls":[{"call_id":"check","name":"bash","args":{"command":"true","timeout_s":120,"cwd":null}}],"opaque_blobs":[],"usage":{"context":0,"capacity":0,"input":0,"cached":0,"output":0,"cost_microusd":null,"cost_estimated":false,"turn":0,"elapsed_s":0},"status":"completed"}},"ts_ms":1},{"id":3,"parent_id":2,"kind":{"tool_exec":{"call_id":"check","command":"","effective_cwd":"","exit_code":0,"timed_out":false,"cancelled":false,"head_tail_output":"ok\\n[meter last_in=0/? last_cached=0* file=0/8388608 total=0/0/0 cost=? turn=1 elapsed=0s result=exit:0]","total_bytes":0,"spill_path":null,"log_incomplete":false,"duration_ms":0,"next_shell":null}},"ts_ms":1}]}\n'
-        b'{"hash":"50934d65360e5df298bfc2476e83d503d79b12f4395d1c41aa111773b144fa33","nodes":[{"id":4,"parent_id":3,"kind":{"context_edit":{"prev_hash":{"digest":[15,225,169,194,240,45,166,190,42,45,101,102,23,71,10,36,149,82,64,131,202,230,225,121,179,19,110,76,95,51,108,63]},"snapshot_blob":{"digest":[247,56,164,250,218,33,111,174,140,32,178,185,73,173,195,98,252,21,39,237,241,110,110,249,107,192,237,208,198,28,176,254]}}},"ts_ms":2},{"id":5,"parent_id":4,"kind":{"user_message":{"text":"second","source":"prompt"}},"ts_ms":2},{"id":6,"parent_id":5,"kind":{"model_turn":{"model":"legacy","assistant_text":"done","reasoning_summary":"","tool_calls":[],"opaque_blobs":[],"usage":{"context":0,"capacity":0,"input":0,"cached":0,"output":0,"cost_microusd":null,"cost_estimated":false,"turn":0,"elapsed_s":0},"status":"completed"}},"ts_ms":2}]}\n'
-        b'{"hash":"0e0ba1f686e65e8126407fb03eb93a5a541156e88ced3d0fd13aa1c9cca4708a","nodes":[{"id":7,"parent_id":6,"kind":{"user_message":{"text":"unpublished","source":"prompt"}},"ts_ms":3},{"id":8,"parent_id":7,"kind":{"model_turn":{"model":"legacy","assistant_text":"hidden","reasoning_summary":"","tool_calls":[],"opaque_blobs":[],"usage":{"context":0,"capacity":0,"input":0,"cached":0,"output":0,"cost_microusd":null,"cost_estimated":false,"turn":0,"elapsed_s":0},"status":"completed"}},"ts_ms":3}]}\n'
+        b'{"hash":"8d47c372ef4abb4ad5e7c32d6095a85c15b5f13c155976b5ecad91087ece1722","nodes":[{"id":1,"parent_id":"root","kind":{"user_message":{"text":"old question","source":"prompt"}},"ts_ms":1},{"id":2,"parent_id":1,"kind":{"model_turn":{"assistant_text":"","reasoning_summary":"","tool_calls":[{"call_id":"check","name":"bash","args":{"command":"true","timeout_s":120,"cwd":null}}],"opaque_blobs":[],"usage":{"context":0,"capacity":0,"input":0,"cached":0,"output":0,"cost_microusd":null,"cost_estimated":false,"turn":0,"elapsed_s":0},"status":"completed"}},"ts_ms":1},{"id":3,"parent_id":2,"kind":{"tool_exec":{"call_id":"check","command":"","effective_cwd":"","exit_code":0,"timed_out":false,"cancelled":false,"head_tail_output":"ok\\n[meter last_in=0/? last_cached=0* file=0/8388608 total=0/0/0 cost=? turn=1 elapsed=0s result=exit:0]","total_bytes":0,"spill_path":null,"log_incomplete":false,"duration_ms":0,"next_shell":null}},"ts_ms":1}]}\n'
+        b'{"hash":"d011b7e3407ba60564a279a634e75057be4c2cc7a3565d210d5fa531876bd6e9","nodes":[{"id":4,"parent_id":3,"kind":{"context_edit":{"prev_hash":{"digest":[15,225,169,194,240,45,166,190,42,45,101,102,23,71,10,36,149,82,64,131,202,230,225,121,179,19,110,76,95,51,108,63]},"snapshot_blob":{"digest":[247,56,164,250,218,33,111,174,140,32,178,185,73,173,195,98,252,21,39,237,241,110,110,249,107,192,237,208,198,28,176,254]}}},"ts_ms":2},{"id":5,"parent_id":4,"kind":{"user_message":{"text":"second","source":"prompt"}},"ts_ms":2},{"id":6,"parent_id":5,"kind":{"model_turn":{"assistant_text":"done","reasoning_summary":"","tool_calls":[],"opaque_blobs":[],"usage":{"context":0,"capacity":0,"input":0,"cached":0,"output":0,"cost_microusd":null,"cost_estimated":false,"turn":0,"elapsed_s":0},"status":"completed"}},"ts_ms":2}]}\n'
+        b'{"hash":"8591be58a56d04a247189932f08f6149f9a029161def178bfce604fd0bc775a8","nodes":[{"id":7,"parent_id":6,"kind":{"user_message":{"text":"unpublished","source":"prompt"}},"ts_ms":3},{"id":8,"parent_id":7,"kind":{"model_turn":{"assistant_text":"hidden","reasoning_summary":"","tool_calls":[],"opaque_blobs":[],"usage":{"context":0,"capacity":0,"input":0,"cached":0,"output":0,"cost_microusd":null,"cost_estimated":false,"turn":0,"elapsed_s":0},"status":"completed"}},"ts_ms":3}]}\n'
         b'{"torn'
     ),
     'working/context.jsonl': (
@@ -85,39 +85,48 @@ def frozen():
                 for p in sd.rglob('*')}
 
     before = image()
-    log = [json.loads(line) for line in invoke(env, 'session', 'log', sid).stdout.splitlines()]
+    assert not invoke(env, 'session', 'log', sid, code=1, error='RecordHashMismatch').stdout
     assert image() == before
-    assert [next(iter(n['kind'])) for n in log] == ['session_init', 'user_message', 'model_turn',
-                                                    'tool_exec', 'context_edit', 'user_message', 'model_turn']
     mismatch = invoke(env, 'advisor', *resume, code=1, error='RoleMismatch')
     assert json.loads(mismatch.stdout)['start_error']['code'] == 'RoleMismatch'
     assert image() == before
-    mismatch = invoke(dict(env, ARTIFICIAL_ANALYSIS_API_KEY='changed'), *resume, code=1)
-    assert json.loads(mismatch.stdout)['start_error']['code'] == 'BaseEnvironmentMismatch'
+    rejected = invoke(env, *resume, code=1, error='RecordHashMismatch')
+    assert json.loads(rejected.stdout)['start_error']['code'] == 'RecordHashMismatch'
     assert image() == before
-    journal = sd / 'session.jsonl'
-    original = FROZEN['session.jsonl']
-    journal.write_bytes(original.replace(b'8759a588', b'9759a588', 1))
-    damaged = image()
-    invoke(env, *resume, code=1, error='RecordHashMismatch')
-    assert image() == damaged
-    journal.write_bytes(original)
-    restored = invoke(env, *resume, error='API unconfirmed')
-    report = json.loads(restored.stdout.splitlines()[0])['start']
-    assert report['role'] == 'agent' and report['branch'] == 'fork' and report['head'] == 6
-    assert report['restored_edits'][0]['node'] == 4 and not report['auto_rerun']
-    assert journal.read_bytes() == original.removesuffix(b'{"torn')
-    meta = json.loads((sd / 'meta.json').read_bytes())
-    assert meta['env_hash_version'] == 1 and meta['unpublished'] == [8] and meta['record_tip'] == 8
-    assert meta['branches'] == json.loads(FROZEN['meta.json'])['branches']
-    for name in FROZEN.keys() - {'session.jsonl', 'meta.json'}:
-        assert (sd / name).read_bytes() == FROZEN[name]
-    assert [json.loads(line) for line in invoke(env, 'session', 'log', sid).stdout.splitlines()] == log
-    print('PASS frozen v1 CLI: log, mismatch, digest, edit, branch, unpublished and torn tail', flush=True)
+    invoke(env, 'session', 'rm', sid)
+    print('PASS pre-model journal rejected without repairing the torn tail', flush=True)
 
 
 def objects():
-    """Object commands on the recovered frozen session; -C resolves before config and sessions."""
+    """Exercise successful recovery and object commands on a session written by this binary."""
+    def reply(body, i, conn):
+        edit = '''echo '{"kind":"note","text":"kept"}' >> "$HANU_CONTEXT_FILE"'''
+        item = [tool('check', edit), answer('done'), answer('hidden')][i - 1]
+        return [complete(str(i), item)], False
+
+    with Lab('objects', reply, mode='sse') as lab:
+        lab.cli('--session-id', 'current', '-p', 'old question', '--json-events')
+        resume = ('--resume', 'current', '--json-events')
+        lab.cli(*resume, '-p', '/branch fork')
+        sd = locate('current')
+        meta = sd / 'meta.json'
+        journal = sd / 'session.jsonl'
+        published = meta.read_bytes()
+        log = lab.cli('session', 'log', 'current')
+        assert [next(iter(n['kind'])) for n in log] == ['session_init', 'context_edit', 'user_message',
+                                                        'model_turn', 'tool_exec', 'model_turn']
+        lab.cli(*resume, '-p', 'unpublished')
+        meta.write_bytes(published)
+        intact = journal.read_bytes()
+        journal.write_bytes(intact + b'{"torn')
+        first = lab.cli(*resume)[0]['start']
+        assert first['role'] == 'agent' and first['branch'] == 'fork' and first['head'] == 5
+        assert first['restored_edits'][0]['node'] == 1 and not first['auto_rerun']
+        assert journal.read_bytes() == intact and lab.cli('session', 'log', 'current') == log
+        recovered = json.loads(meta.read_bytes())
+        assert recovered['unpublished'] == [7] and recovered['record_tip'] == 7
+        assert recovered['branches'] == json.loads(published)['branches']
+
     env = dict(HOME='/tmp/home', XDG_DATA_HOME='/tmp/data')
 
     def at(cwd, *args, code=0, error=''):
@@ -128,21 +137,19 @@ def objects():
 
     here = ('-C', str(project))
     rows = json.loads(at('/', *here, 'session', 'list', '-f', 'json').stdout)
-    row, = [r for r in rows if r['id'] == 'frozen']
-    assert (row['role'], row['model'], row['first_message']) == ('agent', 'legacy', 'old question'), row
-    assert (row['launch_path'], row['head'], row['branch'], row['complete']) == (str(project), 6, 'fork', True), row
+    row, = [r for r in rows if r['id'] == 'current']
+    assert (row['role'], row['model'], row['first_message']) == ('agent', 'fixture', 'old question'), row
+    assert (row['launch_path'], row['head'], row['branch'], row['complete']) == (str(project), 5, 'fork', True), row
     assert json.loads(at('/', 'session', 'list', '-f', 'json').stdout) == []
     table = at('/', *here, 'session', 'list', '-c', 'id', '-c', 'model').stdout.splitlines()
-    assert table[0].split() == ['ID', 'MODEL'] and ['frozen', 'legacy'] in [line.split() for line in table[1:]], table
-    shown = json.loads(at(str(project), 'session', 'show', 'frozen', '-f', 'json').stdout)
+    assert table[0].split() == ['ID', 'MODEL'] and ['current', 'fixture'] in [line.split() for line in table[1:]], table
+    shown = json.loads(at(str(project), 'session', 'show', 'current', '-f', 'json').stdout)
     assert shown['running'] is False and shown['turns'] == 2, shown
-    journal = locate('frozen') / 'session.jsonl'
-    intact = journal.read_bytes()
     journal.write_bytes(intact + b'{"torn')
-    export = json.loads(at('/', *here, 'session', 'export', 'frozen').stdout)
-    assert (export['launch_path'], export['head'], export['last_answer'], export['complete']) == (str(project), 6, 'done', True)
+    export = json.loads(at('/', *here, 'session', 'export', 'current').stdout)
+    assert (export['launch_path'], export['head'], export['last_answer'], export['complete']) == (str(project), 5, 'done', True)
     assert [c['exit_code'] for c in export['commands']] == [0] and export['incomplete'] == [{'line': 5, 'reason': 'Truncated'}]
-    assert '## Commands' in at(str(project), 'session', 'export', 'frozen', '-f', 'md').stdout
+    assert '## Commands' in at(str(project), 'session', 'export', 'current', '-f', 'md').stdout
     journal.write_bytes(intact)
     at('/', *here, 'config', 'set', '--project', 'theme', 'moon')
     items = {i['key']: i for i in json.loads(at('/', *here, 'config', 'show', '-f', 'json').stdout)}
@@ -151,9 +158,9 @@ def objects():
     assert at('/', 'config', 'get', 'theme').stdout != 'moon\n'
     at(str(project), 'config', 'set', '--project', 'base_url', 'http://x', code=2, error='user-only key')
     (project / '.hanu/config.json').unlink()
-    at(str(project), 'session', 'rm', 'frozen')
-    at(str(project), 'session', 'show', 'frozen', code=1, error="no session 'frozen'")
-    at(str(project), 'log', 'frozen', code=2, error="Did you mean 'hanu session log'?")
+    at(str(project), 'session', 'rm', 'current')
+    at(str(project), 'session', 'show', 'current', code=1, error="no session 'current'")
+    at(str(project), 'log', 'current', code=2, error="Did you mean 'hanu session log'?")
     print('PASS -C first; session list/show/export/rm and config show/get/set on the recovered session', flush=True)
 
 
