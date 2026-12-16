@@ -26,11 +26,19 @@ pub const Notice = View.Notice;
 /// of a frame or of `release` may leave part of a sequence on screen. A
 /// panic on another thread waits for a `release` or `acquire` in progress,
 /// so the two never write at once; after `release` there is nothing to undo.
+/// Unlike `v.recover`, it leaves the descriptor open: `serve` closes it, and
+/// a `release` that comes later does nothing.
 pub fn recover() void {
     const mine = Handback.owner.load(.acquire) == std.Thread.getCurrentId();
     if (!mine) Handback.lock();
     defer if (!mine) Handback.unlock();
-    v.recover();
+    if (v.tty.global_tty) |*tty| {
+        Handback.recovered = true;
+        const w = tty.writer();
+        w.writeAll(v.ctlseqs.csi_u_pop ++ v.ctlseqs.mouse_reset ++ v.ctlseqs.bp_reset ++ v.ctlseqs.rmcup) catch {};
+        w.flush() catch {};
+        if (comptime @hasField(v.Tty, "termios")) posix.tcsetattr(tty.fd.handle, .FLUSH, tty.termios) catch {};
+    }
     v.tty.global_tty = null;
 }
 const Io = std.Io;
@@ -42,6 +50,8 @@ const App = @This();
 /// and by `recover`. A thread id, or 0.
 const Handback = struct {
     var owner: std.atomic.Value(std.Thread.Id) = .init(0);
+    /// A panic handed the terminal back; `release` leaves it alone.
+    var recovered = false;
 
     fn lock() void {
         const me = std.Thread.getCurrentId();
@@ -1731,6 +1741,7 @@ fn release(s: *App) void {
     defer s.view.mutex.unlock(s.io);
     Handback.lock();
     defer Handback.unlock();
+    if (Handback.recovered) return;
     // Hanu's own descriptor of /dev/tty: the shell's stays blocking.
     if (comptime @hasField(v.Tty, "termios")) if (s.hung_up) {
         const fd = s.tty.fd.handle;
@@ -4547,6 +4558,42 @@ test "end of input during a frame's caret query quits as a hangup does and paint
     try t.expectEqual(-1, try s.draw(&frame));
     try t.expect(s.quitting and s.hung_up);
     try t.expect(std.mem.find(u8, w.buffered()[from..], v.ctlseqs.sync_set) == null);
+}
+
+test "a panic first: release afterwards touches neither the terminal nor its descriptor" {
+    const t = std.testing;
+    if (comptime !@hasField(v.Tty, "pipe_write")) return error.SkipZigTest;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    const saved = capture(&tty, try a.alloc(u8, 256 * 1024));
+    defer tty.writer().* = saved;
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, tty.writer());
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.region.deinit();
+    s.terminal = &vx;
+    s.tty = &tty;
+    s.held = true;
+    const w = tty.writer();
+    try s.region.start(&vx, w, 40, 80, 0);
+    try publishTurn(&s.view);
+    try s.paint(a, w, 40, 80, null);
+    const was = v.tty.global_tty;
+    defer v.tty.global_tty = was;
+    v.tty.global_tty = tty;
+    defer Handback.recovered = false;
+    // A worker's panic takes the handback before the main thread's teardown.
+    recover();
+    const from = w.end;
+    s.release();
+    try t.expectEqual(from, w.end);
+    // Still open: serve closes it, once.
+    try t.expectEqual(.SUCCESS, posix.errno(posix.system.fcntl(tty.fd, posix.F.GETFD, @as(u32, 0))));
 }
 
 test "disarm waits for a handler that has taken the wake descriptor" {
