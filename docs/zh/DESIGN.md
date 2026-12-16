@@ -49,10 +49,11 @@ graph TB
         ENG["hanu_runtime (engine.zig · queue.zig · background.zig)\n单线程状态机 · 单一 EventQueue · Epoch Fencing\n换头对账 reconcileTo() · Steering · 后台槽与自动唤醒"]
     end
 
-    subgraph L1["L1 · dataplane (三大互相零依赖 I/O 数据面)"]
+    subgraph L1["L1 · dataplane (四个相互独立的 I/O 数据面)"]
         STR["hanu_store\nsession.jsonl · meta.json · 单内容寻址 blobs · working/context.jsonl · handoff"]
         PROV["hanu_provider\nResponses 与 Chat Completions 编解码器 · 重试策略\nWS 帧载体 / SSE 帧载体 · 模型目录观测"]
         EXEC["hanu_exec\n真 bash -c + ShellSnapshot 事务 · PGID\n48 KiB Head+Tail+Preview · 原始字节归档"]
+        MCP["hanu_mcp\nJSON-RPC 2.0 · stdio · tools/list · tools/call"]
     end
 
     subgraph L0["L0 · model (零 I/O 纯领域内核)"]
@@ -84,7 +85,7 @@ graph TB
 | 层 | 模块 | `honk` 类比 | 唯一职责 | 允许依赖 | 禁令（编译期/审查红线） |
 |---|---|---|---|---|---|
 | **L0** | `hanu_model` | `honk-ebpf-common` + IR | 封闭 ADT、强类型 ID、`EventTree`（仅 6 种语义节点）、纯函数 `materialize`/`validate`、`ShellSnapshot`、`ProgramStatus`、`MeterSnapshot`、FreeHand ~200 词 Prompt | 仅 `std` | **零 I/O**、零 `std.Io`、零 OpenAI 字段（无 `response_id`/`segment_id`/`prompt_cache_key`）、零 `libvaxis`、零转义符 |
-| **L1** | `hanu_store`<br>`hanu_provider`<br>`hanu_exec` | `honk-outbound` + `honk-nfqueue` + 持久化 | 三大**互相零依赖**的数据面：持久化与内容寻址 Blob；API 编解码、WS/SSE 分帧与重试策略；真 `bash -c` + `ShellSnapshot` 执行与有界输出采集。全部仅接收窄 `Opts` 值结构。 | `L0` + `std` | 互相零依赖；**零依赖 `config`**；仅 store 管理持久树，provider/exec 不直接改树 |
+| **L1** | `hanu_store`<br>`hanu_provider`<br>`hanu_exec`<br>`hanu_mcp` | `honk-outbound` + `honk-nfqueue` + 持久化 | 四大**互相零依赖**的数据面：持久化与内容寻址 Blob；API 编解码、WS/SSE 分帧与重试策略；真 `bash -c` + `ShellSnapshot` 执行与有界输出采集；通过 stdio 调用 MCP 工具。全部仅接收窄 `Opts` 值结构。 | `L0` + `std`；`hanu_mcp` 仅依赖 `std` | 互相零依赖；**零依赖 `config`**；仅 store 管理持久树，provider/exec/mcp 不直接改树 |
 | **L2** | `hanu_runtime` | `honk-core` 控制面 + 代际注册表 | 唯一控制决策者：单一有界 `EventQueue`、**Epoch Fencing**、内联 `reconcileTo()` 对账、Steering 队列、后台槽与自动唤醒、权威派生 `ProgramStatus` 与同步前端观察者分发。 | `L0` + `L1` | **零 `libvaxis` 依赖**、零转义符、不持第二套事件队列 |
 | **L3** | `hanu_app`<br>(`config` / `term_proto` / `tui` / `headless` / `main`) | `honk-config` + `observe` + UI/CLI 入口 | 分层配置加载、模型目录与 Skills 扫描、纯函数 OSC 7501/7/2/52 编码与 OSC 8 目标校验、直接使用 `libvaxis` 的偏 `omp` TUI、Headless 前端、DI 装配。 | `L0`–`L2`（仅 `tui` 依赖 `libvaxis`） | 不直接发网络请求或起业务子进程、不改写 `EventTree`、不包装假 `libvaxis` 转发壳 |
 
@@ -172,7 +173,7 @@ graph TB
 
 ---
 
-## 3. L1：三大独立 I/O 数据面（`hanu_store` · `hanu_provider` · `hanu_exec`）
+## 3. L1：四个独立的 I/O 数据面（`hanu_store` · `hanu_provider` · `hanu_exec` · `hanu_mcp`）
 
 ### 3.1 `hanu_store`：单内容寻址存储与崩溃一致落盘
 
@@ -268,6 +269,14 @@ headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。
   4. 事务提交：过滤密钥变量和瞬态变量（如 `PWD`、`SHLVL`、`HANU_*`、`HC_*`、`REX_*`）算出紧凑 `env_delta`（上限 `64 KiB` / `512` 条）；仅在进程正常退出、状态捕获有效且未取消/超时时接受候选快照（退出码不必为 0），超时或 `Esc` 强杀（`SIGTERM(-pgid) -> 2s -> SIGKILL(-pgid) -> waitpid`）时保留原快照；显式 `cwd` 覆盖仅对该调用有效。
 - **后台隔离**：冻结进入注册 Bash 前的有效环境与本次 effective cwd；各自独立 PGID、超时、取消位和快照，不接收前台宿主路径或父进程凭据，不捕获导出、不回写主 shell 或 OSC。从首字节独占归档（目录 0700、文件 0600），失败或截短标 `log_incomplete`，继续排空。不是文件系统沙箱。
 - **前台输出的两个契约**：stdout/stderr 按观测排空顺序进入同一收集器。超过 `16 KiB` 或 `200` 行时，先补写此前字节，再将后续原始字节流写到 `artifacts/<epoch>-<sha256(call_id)>.log`，不把模型提供的 ID 当作路径。归档是 best-effort：写入失败仍继续排空，`log_incomplete` 表示可能不完整；成功归档逐字节保真。仅在头尾之间实际省略字节时，展示文本插入标明省略字节数的分隔行。模型头尾文本和送往 UI 的预览才作 UTF-8 替换（包括截在字符中间的边界），所以线上 `function_call_output.output` 是字符串。
+
+### 3.4 `hanu_mcp`：通过 stdio 调用 MCP 工具
+
+`Command.list` 和 `Command.call` 每次各启动一个服务进程，单独建进程组。客户端在 `/` 下用绝对路径直接执行程序，参数原样传入，不经过 shell。子进程只接收 `PATH`、`HOME` 和显式指定的环境变量。客户端丢弃 stderr，每行收发一条 UTF-8 JSON-RPC 2.0 消息。服务以用户身份运行，没有沙箱。CLI 和模型工具都未接入此模块。
+
+- **版本协商**：先发带 `2026-07-28` 元数据的 `server/discover`。若收到新版专用错误码以外的 RPC 错误，向同一子进程发一次 `initialize`。若 `3 秒` 内未收到答复，也发 `initialize`，但继续等待发现结果。以先到的有效结果为准，迟到的发现结果仍可胜出。新版错误（`-32020` 至 `-32022`）终止协商。服务必须声明工具能力。协商为 `2025-03-26`、`2025-06-18` 或 `2025-11-25` 时，先发 `notifications/initialized` 再使用工具。
+- **工具**：游标原样传回，包括 `""`，直到字段缺失或值为 null。拒绝重名工具和不完整的列表，保留输入 schema。调用前先校验参数是单个 JSON 对象，再启动服务。保留各类内容块，区分 `isError` 和 RPC 错误。六月版和十一月版支持资源链接和结构化对象。新版要求 `resultType: complete`，结构化内容可以是任意 JSON 值。不访问引用地址，不执行服务端指令。
+- **退出**：超时或取消时，尽力为未完成的请求发送 `notifications/cancelled`，但不取消 `initialize`。无论如何退出，都先关闭 stdin，等 `250 毫秒` 后向进程组发 TERM，再等 `500 毫秒` 后发 KILL 并回收子进程。
 
 ---
 
@@ -492,6 +501,8 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | **L2 后台槽** | 预留 + 活动 + 未结算 ≤4，无等待池 | 每命令 UTF-8 ≤4096 B，必须指定 `--timeout-s`（1..86400 秒）；每调用 ≤16 操作、每批 ≤64，state/staging ≤8/64 KiB | 每项预留 128 B 投影空间；每份归档 ≤64 MiB，最多同时 256 MiB；四个采集器 payload 共 192 KiB，含前台 240 KiB，不含快照、栈、历史归档等 |
 | **L1 `exec/sink`** | 采集器 payload（非进程 RSS） | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | 超 `16 KiB` 或 `200` 行尽力归档原始字节；邮箱的 UTF-8 预览副本另计 |
 | **L1 `exec/bash`** | 超时 / 候选 `env_delta` | 默认 `120s`、最多 `86400s` / `64 KiB`、`512` 条 | 超时/取消按 PGID 发 TERM，再升级 KILL 并回收；delta 超限**整份候选快照作废**，保留上一份，不截断提交 |
+| **L1 `mcp`** | 参数 / 单行 / 命令累计 stdout / 嵌套 / 列表 | `64 KiB` / `1 MiB` / `4 MiB` / `128` 层 / `32` 页且最多 `256` 个工具 | 拒绝超限、非法 UTF-8 和无效 base64，不截断 JSON。 |
+| **L1 `mcp`** | 命令期限（单调时钟） | 列表 `30 秒`，调用 `60 秒`，含启动和协商 | 进度消息不延长期限。超时取消并回收，见 §3.4。 |
 | **L1 `provider`** | SSE 和 WS 上的 Responses | SSE 每行、每个事件的数据各限 `1 MiB`，每条流的事件数据合计限 `16 MiB`，输出项最多 `1,024` 个 | 超限按协议错误处理。SSE 的数据大小包括连接 `data` 字段的 LF。 |
 | **L1 `provider`** | WS 软/硬/空闲/心跳；重试 | 默认 `45m/53m/8m/25s`；`max_attempts <= 64`（默认 8），`max_delay_ms <= 300000`（默认 30000） | 只在请求边界切段；握手降级、退避和快速失败的条件见 §3.2 |
 | **L1 `store`** | 草稿与最终闭合投影 | `8 MiB` | 草稿拒绝后保留 `.rejected`（超长草稿只保存已读的有界前缀）；原基线加本轮也放不下时不推进 head，见 §2.2 |
@@ -512,6 +523,7 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | 8 | 借重启、复制会话、换头、本地控制或伪造可编辑历史补额度 | `--fork` 不补额度，也不解除熔断。计数与闩锁不随谱系移动。不从历史、轮数或空闲状态重建授权；启动及 `--resume` 均未武装。`/cancel`、`/segment`、导航、退出、提供方终局错误清除提示并解除武装；查看 `/bg`、`/theme`、`/retry`、`/ack-effects` 等均不补额。 |
 | 9 | 运行硬限制 | 不额外调用模型。收到用量前，最后一次请求可能已超支。本地限制只能尽力执行，不能防篡改。需要严格限额时，请在网关设置预算。 |
 | 10 | worker 凭据 | 用户单独指定 worker 密钥。所有 Bash 命令都能读取它。过滤环境变量不能替代沙箱。Bash 子进程仍可通过 Linux 的 `/proc/<pid>/environ` 或 macOS 的 `ps` 读取父进程的环境变量。如果模型把 worker 密钥复制到另一个导出的变量中，会话就会把该值记录在 `env_delta` 中。 |
+| 11 | `tools/call` 答复丢失 | 不重试，在命令诊断中标记 `effects_unknown`。RPC 错误只报告方法和错误码，不暴露服务返回的消息或数据。 |
 
 ---
 
@@ -527,6 +539,7 @@ src/
 ├── store/{files,session,handoff,inventory}.zig                              # L1：持久化、交接与只读会话清单
 ├── provider/{probe,common,codec,chat,segment,transport,wire_ws,wire_sse,catalog}.zig    # L1：API 编解码、传输与目录观测
 ├── exec/{bash,sink,snapshot}.zig                                            # L1：执行与快照
+├── mcp/{root,rpc,stdio}.zig                                                 # L1：MCP stdio 客户端
 ├── runtime/{engine,queue,background}.zig                                    # L2：控制、邮箱与后台槽
 ├── app/{main,cli,objects,output}.zig                                        # L3：CLI 语法、对象命令、表格/JSON 输出与装配
 ├── config/{config,skills,models,advisor,cache,files}.zig                    # L3：配置、模型目录与 Skills
@@ -550,7 +563,6 @@ src/
 ## 8. 附录：未来设想（M4，尚未实现）
 
 V0–V1 **严禁提前写任何空壳接口或未用配置项**；以下扩展在 M4 仅利用既有边界自然生长：
-- **MCP（L1 新增 `hanu_mcp`）**：宿主持久连接池（stdio / Streamable HTTP）+ 会话 UDS `$HANU_CONTROL_SOCK`，默认由模型经 `bash` 调用 `hanu mcp list/schema/call`（**0 `tools[]` Token Tax**，UDS 断开即发 `notifications/cancelled`，大输出自动走 `exec/sink.zig`）；仅对用户显式 `pin_native` 工具按 L0 既有 `Call.name` 同构直出。
 - **Plugins / Hooks / RPC（L3 新增 `hanu_ext`）**：绝不内嵌 JS/Lua/WASM VM。能力插件 = Skill+CLI 或 MCP；Hooks 区分默认异步只读 `Observer`（有界并发 4、超时 10s、不阻塞主干）与显式 opt-in 硬超时（3s）同步 `pre_turn_inject`（结果必须入 `EventTree` 保 Rewind 确定性）/ `pre_exec_gate`；外部编排/ACP 直接复用 L2 同一 `Command / DomainEvent` 协议。
 
 ---

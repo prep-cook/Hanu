@@ -1,0 +1,226 @@
+//! A single child and its two pipes. All deadlines use the awake clock.
+const std = @import("std");
+const mcp = @import("root.zig");
+const Io = std.Io;
+const posix = std.posix;
+const linux = std.os.linux;
+const c = std.c;
+const Text = []const u8;
+const limit = 1024 * 1024;
+const Buffers = struct { rx: [limit + 1]u8, tx: [limit + 1]u8 };
+const closeFd = Io.Threaded.closeFd;
+
+fn validTarget(key: Text) bool {
+    if (key.len == 0 or std.ascii.isDigit(key[0])) return false;
+    for (key) |ch| if (ch != '_' and !std.ascii.isAlphanumeric(ch)) return false;
+    for ([_]Text{ "PATH", "HOME" }) |name| if (std.mem.eql(u8, key, name)) return false;
+    for ([_]Text{ "HANU_", "LD_", "DYLD_" }) |prefix| if (std.mem.startsWith(u8, key, prefix)) return false;
+    return true;
+}
+
+fn spawn(opts: mcp.Options) !std.process.Child {
+    if (opts.argv.len == 0 or !std.Io.Dir.path.isAbsolute(opts.argv[0])) return error.InvalidCommand;
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const argv = try a.allocSentinel(?[*:0]const u8, opts.argv.len, null);
+    for (opts.argv, argv) |arg, *out| {
+        if (std.mem.findScalar(u8, arg, 0) != null or !std.unicode.utf8ValidateSlice(arg)) return error.InvalidCommand;
+        out.* = (try a.dupeSentinel(u8, arg, 0)).ptr;
+    }
+    var env = std.process.Environ.Map.init(a);
+    for ([_]Text{ "PATH", "HOME" }) |key| {
+        if (opts.environ.get(key)) |value| try env.put(key, value);
+    }
+    for (opts.env) |binding| {
+        if (!validTarget(binding.name) or env.contains(binding.name) or binding.value.len == 0 or
+            std.mem.findScalar(u8, binding.value, 0) != null) return error.InvalidEnvironment;
+        try env.put(binding.name, binding.value);
+    }
+    const envp = try env.createPosixBlock(a, .{});
+
+    const in = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer closeFd(in[0]);
+    errdefer closeFd(in[1]);
+    const out = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer closeFd(out[1]);
+    errdefer closeFd(out[0]);
+    const sink = try posix.openat(posix.AT.FDCWD, "/dev/null", .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+    defer closeFd(sink);
+    // A peer may stop reading even halfway through one tools/call.
+    const flags: u32 = @bitCast(posix.O{ .NONBLOCK = true });
+    if (posix.errno(posix.system.fcntl(in[1], posix.F.SETFL, flags)) != .SUCCESS) return error.SpawnFailed;
+    const fds = [3]posix.fd_t{ in[0], out[1], sink };
+    const pid = if (posix.SIG == linux.SIG)
+        try spawnLinux(argv.ptr, envp.slice.ptr, fds)
+    else
+        try spawnDarwin(argv.ptr, envp.slice.ptr, fds);
+    return .{
+        .id = pid,
+        .thread_handle = {},
+        .stdin = .{ .handle = in[1], .flags = .{ .nonblocking = true } },
+        .stdout = .{ .handle = out[0], .flags = .{ .nonblocking = false } },
+        .stderr = null,
+        .request_resource_usage_statistics = false,
+    };
+}
+
+const Strings = [*:null]const ?[*:0]const u8;
+
+// std.process.spawn allows ambient non-CLOEXEC descriptors through. On Linux
+// Zig 0.17.1 also drops the child handle on exec failure. Own it from fork
+// onward so even a failed exec (EOF) goes through the same close and reap.
+fn spawnLinux(argv: Strings, env: Strings, fds: [3]posix.fd_t) !posix.pid_t {
+    const pid = linux.fork();
+    if (linux.errno(pid) != .SUCCESS) return error.SpawnFailed;
+    if (pid != 0) return @intCast(pid);
+    if (linux.setpgid(0, 0) != 0 or linux.chdir("/") != 0) linux.exit(126);
+    for (fds, 0..) |fd, i| {
+        if (fd == i) {
+            if (linux.fcntl(fd, posix.F.SETFD, 0) != 0) linux.exit(126);
+        } else if (linux.dup2(fd, @intCast(i)) != i) linux.exit(126);
+    }
+    if (linux.close_range(3, std.math.maxInt(i32), .{ .UNSHARE = false, .CLOEXEC = false }) != 0) linux.exit(126);
+    _ = linux.execve(argv[0].?, argv, env);
+    linux.exit(127);
+}
+
+fn spawnDarwin(argv: Strings, env: Strings, fds: [3]posix.fd_t) !posix.pid_t {
+    var actions: c.posix_spawn_file_actions_t = undefined;
+    if (c.posix_spawn_file_actions_init(&actions) != 0) return error.SpawnFailed;
+    defer _ = c.posix_spawn_file_actions_destroy(&actions);
+    if (c.posix_spawn_file_actions_addchdir_np(&actions, "/") != 0) return error.SpawnFailed;
+    for (fds, 0..) |fd, i| {
+        if (c.posix_spawn_file_actions_adddup2(&actions, fd, @intCast(i)) != 0) return error.SpawnFailed;
+    }
+    var attr: c.posix_spawnattr_t = undefined;
+    if (c.posix_spawnattr_init(&attr) != 0) return error.SpawnFailed;
+    defer _ = c.posix_spawnattr_destroy(&attr);
+    if (c.posix_spawnattr_setpgroup(&attr, 0) != 0 or
+        c.posix_spawnattr_setflags(&attr, .{ .SETPGROUP = true, .CLOEXEC_DEFAULT = true }) != 0) return error.SpawnFailed;
+    var pid: posix.pid_t = undefined;
+    if (c.posix_spawn(&pid, argv[0].?, &actions, &attr, argv, env) != 0) return error.SpawnFailed;
+    return pid;
+}
+
+pub const Connection = struct {
+    cmd: *mcp.Command,
+    deadline: i64,
+    child: std.process.Child,
+    buffers: *Buffers,
+    start: usize = 0,
+    end: usize = 0,
+    partial_write: bool = false,
+
+    pub fn open(cmd: *mcp.Command, opts: mcp.Options, duration_ms: i64) !Connection {
+        const deadline = cmd.started_ms + duration_ms;
+        _ = try check(cmd, deadline);
+        if (cmd.remaining == 0) return error.OutputLimit;
+        const buffers = try std.heap.page_allocator.create(Buffers);
+        errdefer std.heap.page_allocator.destroy(buffers);
+        return .{
+            .cmd = cmd,
+            .deadline = deadline,
+            .buffers = buffers,
+            .child = try spawn(opts),
+        };
+    }
+
+    pub fn close(self: *Connection) void {
+        const io = self.cmd.io;
+        const prev = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(prev);
+        std.heap.page_allocator.destroy(self.buffers);
+        self.child.stdin.?.close(io);
+        self.child.stdin = null;
+        const pid = self.child.id.?;
+        // Keep the leader unreaped so its PGID cannot be recycled during grace.
+        io.sleep(.fromMilliseconds(250), .awake) catch unreachable;
+        posix.kill(-pid, .TERM) catch {};
+        io.sleep(.fromMilliseconds(500), .awake) catch unreachable;
+        posix.kill(-pid, .KILL) catch {};
+        // Child.kill sends only TERM before a blocking wait in Zig 0.17.1.
+        posix.kill(pid, .KILL) catch {};
+        self.child.kill(io);
+    }
+
+    fn check(cmd: *mcp.Command, deadline: i64) !i64 {
+        try cmd.io.checkCancel();
+        if (cmd.cancel) |flag| if (flag.load(.acquire)) return error.Canceled;
+        const ms = Io.Clock.awake.now(cmd.io).toMilliseconds();
+        if (ms >= deadline) return error.Timeout;
+        return ms;
+    }
+
+    pub fn now(self: *Connection) i64 {
+        return Io.Clock.awake.now(self.cmd.io).toMilliseconds();
+    }
+
+    fn ready(self: *Connection, fd: posix.fd_t, events: i16, until: i64) !bool {
+        var fds = [_]posix.pollfd{.{ .fd = fd, .events = events }};
+        while (true) {
+            const ms = try check(self.cmd, self.deadline);
+            const left = @min(until, self.deadline) - ms;
+            if (left <= 0) return false;
+            if (try posix.poll(&fds, @intCast(@min(20, left))) != 0) return true;
+        }
+    }
+
+    /// Null only at the probe timer. Preserve any partial frame for the next read.
+    pub fn readLine(self: *Connection, until: i64) !?Text {
+        const fd = self.child.stdout.?.handle;
+        const rx = &self.buffers.rx;
+        var from = self.start;
+        while (true) {
+            if (try check(self.cmd, self.deadline) >= until) return null;
+            if (std.mem.findScalarPos(u8, rx[0..self.end], from, '\n')) |nl| {
+                const line = rx[self.start..nl];
+                self.start = nl + 1;
+                return line;
+            }
+            if (self.start != 0) {
+                self.end -= self.start;
+                std.mem.copyForwards(u8, rx[0..self.end], rx[self.start..][0..self.end]);
+                self.start = 0;
+            }
+            if (self.end == rx.len) return error.OutputLimit;
+            if (!try self.ready(fd, posix.POLL.IN, until)) return null;
+            from = self.end;
+            const available = self.cmd.remaining;
+            const n = try posix.read(fd, rx[self.end..][0..@min(rx.len - self.end, available + 1)]);
+            if (n == 0) return error.EndOfStream;
+            self.cmd.remaining -|= n;
+            if (n > available) return error.OutputLimit;
+            self.end += n;
+        }
+    }
+
+    pub fn send(self: *Connection, value: anytype) !void {
+        var w = Io.Writer.fixed(&self.buffers.tx);
+        std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &w) catch return error.OutputLimit;
+        w.writeByte('\n') catch return error.OutputLimit;
+        const fd = self.child.stdin.?.handle;
+        var bytes = w.buffered();
+        while (bytes.len != 0) {
+            if (!try self.ready(fd, posix.POLL.OUT, self.deadline)) return error.Timeout;
+            const n = posix.system.write(fd, bytes.ptr, bytes.len);
+            switch (posix.errno(n)) {
+                .SUCCESS => {
+                    if (n == 0) return error.BrokenPipe;
+                    bytes = bytes[@intCast(n)..];
+                    self.partial_write = bytes.len != 0;
+                },
+                .INTR, .AGAIN => continue,
+                else => return error.BrokenPipe,
+            }
+        }
+    }
+
+    // A single best-effort, nonblocking write, even after the deadline. Never
+    // append a cancellation to a partially written JSON message.
+    pub fn cancel(self: *Connection, id: u32) void {
+        if (self.partial_write) return;
+        const line = std.fmt.bufPrint(&self.buffers.tx, "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{d}}}}}\n", .{id}) catch unreachable;
+        _ = posix.system.write(self.child.stdin.?.handle, line.ptr, line.len);
+    }
+};
