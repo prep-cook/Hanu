@@ -70,7 +70,7 @@ Agent 和 Advisor 只暴露 `bash(command, timeout_s?, cwd?, description?)`。�
 
 当[后台任务](5.1-config.md#background-commands)可用时，Advisor 在 Bash 中声明 `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`、`hanu task ls` 和 `hanu task cancel ID` 作为暂存命令。后台通知、归档和工具输出从不授予用户授权。
 
-Bash 写入 `$HANU_TODO_FILE`（`working/todo.md`），每行一项：`- [x]` 已完成，`- [>]` 当前，或 `- [ ]` 待办。每次 Bash 调用结算后，宿主最多读取 64 KiB，并保留最多 200 项。它忽略格式错误的行，并在内存中为状态变化记录时间戳。计划从不进入模型上下文。
+Bash 写入 `$HANU_TODO_FILE`（`working/todo.md`），每行一项：`- [x]` 已完成，`- [>]` 当前，或 `- [ ]` 待办。每次 Bash 调用结算后，宿主最多读取 64 KiB，并保留最多 200 项。它忽略格式错误的行，并在内存中为状态变化记录时间戳。项数不变时，每项沿用同一位置旧项的时间戳，所以改写过措辞的项仍保留计时；项数变化时，每项沿用文本相同的旧项的时间戳。计划从不进入模型上下文。
 
 <a id="tool-receipts"></a>
 ### 工具回执

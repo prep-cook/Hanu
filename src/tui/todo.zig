@@ -31,8 +31,10 @@ pub fn deinit(t: *Todo, a: A) void {
     t.* = .{};
 }
 
+pub const Line = struct { mark: Mark, text: []const u8 };
+
 /// One item line, or null when it is not one.
-pub fn line(raw: []const u8) ?struct { mark: Mark, text: []const u8 } {
+pub fn line(raw: []const u8) ?Line {
     const s = mem.trim(u8, raw, " \t\r");
     if (s.len < 7 or !mem.startsWith(u8, s, "- [") or s[4] != ']' or s[5] != ' ') return null;
     const mark: Mark = switch (s[3]) {
@@ -53,8 +55,10 @@ fn cut(text: []const u8) []const u8 {
     return text[0..end];
 }
 
-/// Replace the list with `bytes`, keeping the stamps of items whose text and
-/// mark carry over. A read longer than `max_bytes` drops its cut last line.
+/// Replace the list with `bytes`. A list of the same length keeps each
+/// position's stamps, so a reworded item keeps its time; otherwise an item
+/// keeps the stamps of an old item with the same text. A read longer than
+/// `max_bytes` drops its cut last line.
 pub fn update(t: *Todo, a: A, bytes: []const u8, now: i64) !void {
     var next: std.ArrayList(Item) = .empty;
     errdefer {
@@ -64,12 +68,18 @@ pub fn update(t: *Todo, a: A, bytes: []const u8, now: i64) !void {
     const cut_short = bytes.len > max_bytes;
     var body = bytes[0..@min(bytes.len, max_bytes)];
     if (cut_short) body = body[0..(mem.findScalarLast(u8, body, '\n') orelse 0)];
-    var used: [max_items]bool = @splat(false);
+    var parsed: [max_items]Line = undefined;
+    var n: usize = 0;
     var lines = mem.splitScalar(u8, body, '\n');
     while (lines.next()) |raw| {
-        if (next.items.len == max_items) break;
-        const p = line(raw) orelse continue;
-        const old: ?Item = for (t.items.items, 0..) |item, i| {
+        if (n == max_items) break;
+        parsed[n] = line(raw) orelse continue;
+        n += 1;
+    }
+    const by_position = n == t.items.items.len;
+    var used: [max_items]bool = @splat(false);
+    for (parsed[0..n], 0..) |p, at| {
+        const old: ?Item = if (by_position) t.items.items[at] else for (t.items.items, 0..) |item, i| {
             if (!used[i] and mem.eql(u8, item.text, p.text)) {
                 used[i] = true;
                 break item;
@@ -180,4 +190,50 @@ test "todo stamps: state changes stamp, carried items keep theirs, done takes it
     try t.update(tt.allocator, "- [ ] read\n", 130_000);
     try tt.expectEqual(null, t.items.items[0].started);
     try tt.expectEqual(null, t.items.items[0].ended);
+}
+
+/// read done after 20 s, write current since 21 s, ship pending.
+fn planned(t: *Todo) !void {
+    try t.update(tt.allocator, "- [>] read\n- [ ] write\n- [ ] ship\n", 1000);
+    try t.update(tt.allocator, "- [x] read\n- [>] write\n- [ ] ship\n", 21_000);
+}
+
+test "todo reword: the current item keeps its elapsed time" {
+    var t: Todo = .{};
+    defer t.deinit(tt.allocator);
+    try planned(&t);
+    try t.update(tt.allocator, "- [x] read\n- [>] write the exporter tests\n- [ ] ship\n", 40_000);
+    try tt.expectEqualStrings("write the exporter tests", t.current().?.text);
+    try tt.expectEqual(@as(?i64, 21_000), t.current().?.started);
+}
+
+test "todo reword: a done item keeps its duration" {
+    var t: Todo = .{};
+    defer t.deinit(tt.allocator);
+    try planned(&t);
+    try t.update(tt.allocator, "- [x] read the old exporter\n- [>] write\n- [ ] ship\n", 40_000);
+    try tt.expectEqualStrings("read the old exporter", t.items.items[0].text);
+    try tt.expectEqual(@as(?u64, 20_000), t.took(0));
+    try tt.expectEqual(@as(?i64, 21_000), t.items.items[1].started);
+}
+
+test "todo insert: an item added at the top leaves the others' times alone" {
+    var t: Todo = .{};
+    defer t.deinit(tt.allocator);
+    try planned(&t);
+    try t.update(tt.allocator, "- [ ] scope\n- [x] read\n- [>] write\n- [ ] ship\n", 40_000);
+    try tt.expectEqual(@as(?i64, null), t.items.items[0].started);
+    try tt.expectEqual(@as(?u64, 20_000), t.took(1));
+    try tt.expectEqual(@as(?i64, 21_000), t.items.items[2].started);
+    try tt.expectEqual(@as(?i64, null), t.items.items[3].started);
+}
+
+test "todo remove: dropping an item leaves the others' times alone" {
+    var t: Todo = .{};
+    defer t.deinit(tt.allocator);
+    try planned(&t);
+    try t.update(tt.allocator, "- [>] write\n- [ ] ship\n", 40_000);
+    try tt.expectEqual(@as(?i64, 21_000), t.items.items[0].started);
+    try tt.expectEqualStrings("ship", t.items.items[1].text);
+    try tt.expectEqual(@as(?i64, null), t.items.items[1].started);
 }
