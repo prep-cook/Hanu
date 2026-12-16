@@ -203,7 +203,7 @@ graph TB
 
 最后一个前台批次同步到磁盘、`meta.json` 发布会话头且运行时发出 `Report.published` 后，控制者为该轮追加并同步一条可选的 `turn_files` 记录。`head` 是会话节点 ID，不是 Git HEAD。只有这种记录允许 `nodes:[]`。`hash` 是紧凑 JSON 对象 `{"turn_files":{…}}` 的 SHA-256，以小写十六进制表示。节点批次仍只对节点数组计算哈希。
 
-`turn_files` 包含 `head`、`state`、可为空的 `reason`、`truncated` 和 `files`。每项文件记录包含相对工作树根目录的 `path`、`status`（`A`、`M`、`D`、`T` 或 `unknown`）以及可为空的 `added`、`deleted`、`reason`。写入时按路径字节排序，不保存补丁。每条记录编码后最多 64 KiB，最多保留 200 项，只保留完整条目。列表不全时标记 `truncated`。没有变化时，`state` 为 `ok`，`truncated` 为 `false`，`files` 为空数组。`unavailable` 和 `not_git` 只说明原因。若追加前崩溃，该轮没有记录，不表示没有变化。会话读入日志时记下每条已校验记录的位置；`Session.turnFiles` 按 head 读回单条记录，前端无需再扫描日志，记录内容仍留在磁盘上。
+`turn_files` 包含 `head`、`state`、可为空的 `reason`、`truncated` 和 `files`。每项文件记录包含相对工作树根目录的 `path`、`status`（`A`、`M`、`D`、`T` 或 `unknown`）以及可为空的 `added`、`deleted`、`reason`。写入时按路径字节排序，不保存补丁。每条记录编码后最多 64 KiB，最多保留 200 项，只保留完整条目。列表不全时标记 `truncated`。没有变化时，`state` 为 `ok`，`truncated` 为 `false`，`files` 为空数组。`unavailable` 和 `not_git` 只说明原因。若追加前崩溃，该轮没有记录，不表示没有变化。会话读入日志时记下每条已校验记录的位置；`Session.turnFiles` 按 head 读回单条记录，只接受当初校验过的原始字节（以整行摘要比对），前端无需再扫描日志，记录内容仍留在磁盘上。
 
 读取时校验哈希、大小、条数和路径严格递增顺序，并确认 `head` 是此前已发布的前台批次末尾。同一会话头不允许重复记录。文件记录不推进 `record_tip`，不新增批次边界，也不改变投影或用量。追加失败时，存储层将日志截回原长度并同步，修复失败则必须重新恢复会话。运行时发出警告，不重试命令，也不改变本轮结果。
 
