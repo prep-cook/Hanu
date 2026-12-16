@@ -55,94 +55,102 @@ pub fn of(lang: Language) *const Strings {
     };
 }
 
-/// Every string of a table in field order, with its field path.
-fn flat(comptime value: anytype, comptime path: []const u8) []const [2][]const u8 {
-    return switch (@typeInfo(@TypeOf(value))) {
-        .@"struct" => |s| blk: {
-            var out: []const [2][]const u8 = &.{};
-            for (s.field_names) |name| out = out ++ flat(@field(value, name), path ++ "." ++ name);
-            break :blk out;
-        },
-        .array => blk: {
-            var out: []const [2][]const u8 = &.{};
-            for (value, 0..) |item, i| out = out ++ flat(item, std.fmt.comptimePrint("{s}[{d}]", .{ path, i }));
-            break :blk out;
-        },
-        else => &.{.{ path, value }},
+/// Every string of a table in field order. A field is a string, an array of
+/// strings or a struct of strings.
+fn entries(comptime s: Strings) []const []const u8 {
+    var out: []const []const u8 = &.{};
+    for (@typeInfo(Strings).@"struct".field_names) |name| {
+        const value = @field(s, name);
+        out = out ++ switch (@typeInfo(@TypeOf(value))) {
+            .pointer => &[_][]const u8{value},
+            .array => &value,
+            else => blk: {
+                var fields: []const []const u8 = &.{};
+                for (@typeInfo(@TypeOf(value)).@"struct".field_names) |f| fields = fields ++ &[_][]const u8{@field(value, f)};
+                break :blk fields;
+            },
+        };
+    }
+    return out;
+}
+
+/// Words that are neither symbols nor single letters yet stay English: key
+/// names and the argument placeholders.
+const literal = [_][]const u8{ "Esc", "Tab", "Enter", "Space", "Backspace", "Home", "End", "PgUp", "PgDn", "Up", "Down", "Left", "Right", "Ctrl", "Alt", "Shift", "NAME", "ID", "PATH", "FOCUS", "KiB", "MiB" };
+
+/// Whether a word of English must appear unchanged in a translation: a
+/// literal, a single-letter key, or anything with a digit or symbol, such as
+/// `/retry`, `[ID]`, `Ctrl+R`, `↑` or `1-9`.
+fn kept(word: []const u8) bool {
+    // `a` and `A` are the article.
+    if (word.len == 0 or std.mem.eql(u8, word, "a") or std.mem.eql(u8, word, "A")) return false;
+    if (word.len == 1) return true;
+    for (word) |c| if (!std.ascii.isAlphabetic(c) and c != '\'') return true;
+    for (literal) |l| if (std.mem.eql(u8, l, word)) return true;
+    return false;
+}
+
+/// Occurrences of `word` in `text` not inside a longer ASCII word.
+fn count(text: []const u8, word: []const u8) usize {
+    var n: usize = 0;
+    var from: usize = 0;
+    while (std.mem.findPos(u8, text, from, word)) |at| : (from = at + 1) {
+        const end = at + word.len;
+        const before = at == 0 or !std.ascii.isAlphanumeric(text[at - 1]);
+        const after = end == text.len or !std.ascii.isAlphanumeric(text[end]);
+        n += @intFromBool(before and after);
+    }
+    return n;
+}
+
+/// The first English entry whose translation is empty, has another line count
+/// or holds a kept word fewer times. English words split at spaces, then at
+/// inner slashes: `Esc/q` keeps `Esc` and `q`; `/retry` and `Ctrl+/` stay whole.
+fn mismatch(comptime en: Strings, comptime tr: Strings) ?[]const u8 {
+    for (comptime entries(en), comptime entries(tr)) |source, text| {
+        if (text.len == 0 or std.mem.countScalar(u8, source, '\n') != std.mem.countScalar(u8, text, '\n')) return source;
+        var words = std.mem.tokenizeAny(u8, source, " \n");
+        while (words.next()) |w| {
+            const word = std.mem.trim(u8, w, ",.:;()&");
+            var start: usize = 0;
+            for (word, 0..) |c, i| {
+                if (c != '/' or i == 0 or i + 1 == word.len) continue;
+                if (kept(word[start..i]) and count(text, word[start..i]) < count(source, word[start..i])) return source;
+                start = i + 1;
+            }
+            if (kept(word[start..]) and count(text, word[start..]) < count(source, word[start..])) return source;
+        }
+    }
+    return null;
+}
+
+test "every translation keeps the English lines, keys, letters, placeholders and symbols" {
+    inline for (comptime std.enums.values(Language)) |lang| if (mismatch(comptime of(.en).*, comptime of(lang).*)) |source| {
+        std.debug.print("{t} breaks: {s}\n", .{ lang, source });
+        return error.TestUnexpectedResult;
     };
 }
 
-/// The parts no translation may change, sorted: `{…}` placeholders, `[…]`
-/// argument syntax, `/command` names and key names, once per occurrence.
-fn kept(a: std.mem.Allocator, text: []const u8) ![]const []const u8 {
-    const keys = [_][]const u8{ "Ctrl", "Alt", "Shift", "Esc", "Tab", "Enter", "Space", "PgUp", "Home", "Up", "Down", "Backspace" };
-    var out: std.ArrayList([]const u8) = .empty;
-    var i: usize = 0;
-    while (i < text.len) {
-        const c = text[i];
-        const before = i == 0 or !std.ascii.isAlphanumeric(text[i - 1]);
-        if (c == '{' or c == '[') {
-            const close = std.mem.findScalarPos(u8, text, i, if (c == '{') '}' else ']') orelse return error.Unbalanced;
-            try out.append(a, text[i .. close + 1]);
-            i = close + 1;
-        } else if (c == '/' and before and i + 1 < text.len and std.ascii.isLower(text[i + 1])) {
-            var end = i + 1;
-            while (end < text.len and (std.ascii.isLower(text[end]) or text[end] == '-')) end += 1;
-            try out.append(a, text[i..end]);
-            i = end;
-        } else if (before and std.ascii.isUpper(c)) {
-            var end = i;
-            while (end < text.len and std.ascii.isAlphabetic(text[end])) end += 1;
-            const word = text[i..end];
-            for (keys) |k| if (std.mem.eql(u8, k, word)) {
-                // A chord runs to the next space or non-ASCII character: `Ctrl+R/↑`, `Alt/Shift+Enter`.
-                while (end < text.len and text[end] > ' ' and text[end] < 0x80) end += 1;
-                try out.append(a, std.mem.trimEnd(u8, text[i..end], ",.:;)"));
-                break;
-            };
-            i = end;
-        } else i += 1;
-    }
-    std.mem.sort([]const u8, out.items, {}, lessThan);
-    return out.items;
+fn swap(comptime text: []const u8, comptime old: []const u8, comptime new: []const u8) []const u8 {
+    const at = std.mem.find(u8, text, old).?;
+    return text[0..at] ++ new ++ text[at + old.len ..];
 }
 
-fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-    return std.mem.lessThan(u8, x, y);
-}
-
-test "every language has every string, with the same placeholders, commands, keys and lines" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const source = comptime flat(of(.en).*, "");
-    var bad: usize = 0;
-    inline for (comptime std.enums.values(Language)) |lang| {
-        const table = comptime flat(of(lang).*, "");
-        comptime std.debug.assert(table.len == source.len);
-        for (source, table) |en, tr| {
-            const want = try kept(a, en[1]);
-            const got = try kept(a, tr[1]);
-            const same = want.len == got.len and for (want, got) |x, y| {
-                if (!std.mem.eql(u8, x, y)) break false;
-            } else true;
-            const lines = std.mem.countScalar(u8, en[1], '\n') == std.mem.countScalar(u8, tr[1], '\n');
-            if (tr[1].len == 0 or !same or !lines) {
-                std.debug.print("{t}{s}: kept {f} want {f}; lines {}\n", .{ lang, tr[0], std.json.fmt(got, .{}), std.json.fmt(want, .{}), lines });
-                bad += 1;
-            }
-        }
-    }
-    try t.expectEqual(0, bad);
-}
-
-test "the kept parts of a string" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const got = try kept(ar.allocator(), "/rewind [ID] · Ctrl+R/↑ older, Esc/q close {d} files · Alt/Shift+Enter · PgUp/Home · Esc/q · 按 Tab 補全");
-    const want = [_][]const u8{ "/rewind", "Alt/Shift+Enter", "Ctrl+R/", "Esc/q", "Esc/q", "PgUp/Home", "Tab", "[ID]", "{d}" };
-    try t.expectEqual(want.len, got.len);
-    for (want, got) |w, g| try t.expectEqualStrings(w, g);
+test "a translation that drops a key, a letter key, a placeholder or a line fails" {
+    const tw = comptime of(.@"zh-TW").*;
+    const wrong = comptime blk: {
+        var arrows = tw;
+        arrows.popup_keys[0] = "選擇";
+        var letter = tw;
+        letter.help = swap(tw.help, "r 重新整理", "重新整理");
+        var name = tw;
+        name.help = swap(tw.help, "/skill NAME", "/skill");
+        var line = tw;
+        line.help = swap(tw.help, "\n", " ");
+        break :blk [_]Strings{ arrows, letter, name, line };
+    };
+    inline for (wrong, 0..) |tr, i| if (mismatch(comptime of(.en).*, tr) == null) {
+        std.debug.print("wrong translation {d} passed\n", .{i});
+        return error.TestUnexpectedResult;
+    };
 }
