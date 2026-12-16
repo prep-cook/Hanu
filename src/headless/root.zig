@@ -1814,6 +1814,37 @@ const TestPeer = struct {
     }
 };
 
+test "truncated worker ledger is marked in the limit event and handoff JSON" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var out: Io.Writer.Allocating = .init(a);
+    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var rig = try ControllerFixture.init(a, tmp.dir, &view);
+    defer rig.deinit();
+    const r = &rig.r;
+    r.opts.limits.max_cost_microusd = 1;
+    const dir = try Io.Dir.openDirAbsolute(t.io, r.ledger_path, .{});
+    defer dir.close(t.io);
+    for (0..257) |i| {
+        const id = try a.print("{x:0>32}", .{i});
+        const data = try std.json.Stringify.valueAlloc(a, rt.ledger.Entry{ .schema = 1, .parent_run = &r.run_id, .child_run = id, .session_id = "child", .launch_path = "/", .model = "fixture", .effort = "high", .started_ms = 1, .updated_ms = 2, .state = .exited, .turns = 1, .input = 1, .cached = 0, .output = 0, .cost_microusd = 1, .estimated = false, .children_cost_microusd = 0 }, .{});
+        try dir.writeFile(t.io, .{ .sub_path = try a.print("{s}.json", .{id}), .data = data });
+    }
+    try r.observeLimits(false);
+    const Flag = struct { ledger_truncated: bool };
+    const event = try std.json.parseFromSliceLeaky(struct { limit: Flag }, a, out.written(), .{ .ignore_unknown_fields = true });
+    try t.expect(event.limit.ledger_truncated);
+    var info = try rt.HandoffRun.init(a, r, "/", null);
+    const paths = try r.writeHandoff(a, &info, 1, "done", .cost_limit, false, &.{.cost}, null);
+    const bytes = try Io.Dir.cwd().readFileAlloc(t.io, paths.json, a, .unlimited);
+    const handoff = try std.json.parseFromSliceLeaky(Flag, a, bytes, .{ .ignore_unknown_fields = true });
+    try t.expect(handoff.ledger_truncated);
+}
+
 test "soft zero announces before input" {
     const t = std.testing;
     const env = std.process.Environ.Map.init(t.allocator);
