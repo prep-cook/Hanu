@@ -148,6 +148,8 @@ Chat uses SSE for `transport: "auto"` or `"sse"`. `"ws"` and `store: true` cause
 
 **Chat reasoning is stored in plaintext** under the session's `blobs/` directory. Hanu omits private reasoning when switching APIs, endpoints or models. Notes and edited rows can replay without reasoning. Chat does not support Advisor background tasks: `/bg` returns `TaskUnavailable`. If the selected history contains background results, resume on Responses or rewind before those results.
 
+**Anthropic Messages is not selectable yet.** The [codec tests](tests/m3/messages/README.md) cover signed history replay and cache-write charges. The codec keeps any thinking text in plaintext in private replay blobs.
+
 ### Pricing and usage
 
 Add `price` to the model entry in `models.json`. Replace these example rates with your own in USD per million tokens. Use nonnegative decimals without exponents and at most nine fractional digits, excluding trailing zeros. A project `price` replaces the entire user price for that model. Check the rates with `hanu model show ID` or `hanu model list -c id -c price`.
