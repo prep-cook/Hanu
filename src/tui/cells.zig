@@ -589,7 +589,8 @@ fn elided(a: A, path: []const u8, cols: u16) ?[]const u8 {
     while (mem.findScalarPos(u8, path, at, '/')) |i| : (at = i + 1) {
         const rest = path[i + 1 ..];
         if (rest.len == 0) break;
-        if (theme.width(rest) + theme.width(kit.glyph.ellipsis ++ "/") <= cols) return mem.concat(a, u8, &.{ kit.glyph.ellipsis ++ "/", rest }) catch null;
+        // A path of escapes can saturate the width: never add past it.
+        if (theme.width(rest) +| theme.width(kit.glyph.ellipsis ++ "/") <= cols) return mem.concat(a, u8, &.{ kit.glyph.ellipsis ++ "/", rest }) catch null;
     }
     return null;
 }
@@ -603,7 +604,7 @@ fn cut(a: A, text: []const u8, cols: u16) ![]const u8 {
     var it = v.unicode.graphemeIterator(text);
     while (it.next()) |g| {
         const n = v.gwidth.gwidth(g.bytes(text), .unicode);
-        if (used + n > cols - 1) break;
+        if (used +| n > cols - 1) break;
         used += n;
         end = g.start + g.bytes(text).len;
     }

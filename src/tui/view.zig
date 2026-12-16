@@ -3842,3 +3842,23 @@ test "turn files: a resumed session shows the journal's headers without hunks, a
     try t.expectEqual(count + 1, ui.blocks.items.len);
     try t.expect(rowOf(try committedRows(a, &ui, 60), "Diff unavailable (scan incomplete)") != null);
 }
+
+test "turn files: a path whose escapes saturate the width still fits its header" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    // A valid journal path: 16,384 DEL bytes escape to 65,536 columns, past u16.
+    const path = try mem.concat(a, u8, &.{ "d/", &@as([16384]u8, @splat(0x7f)) });
+    const files = [_]m.TurnFiles.File{.{ .path = path, .status = .A, .added = 1, .deleted = 0 }};
+    for ([_]u16{ 60, 120 }) |cols| {
+        ui.clearHistory();
+        try ui.appendFiles(.{ .head = @fromBackingInt(1), .files = &files });
+        const rows = try committedRows(a, &ui, cols);
+        try t.expect(mem.startsWith(u8, rows[0], "  …/\\x7f\\x7f"));
+        try t.expect(mem.endsWith(u8, rows[0], "…"));
+        try t.expect(theme.width(rows[0]) <= cols);
+    }
+}
