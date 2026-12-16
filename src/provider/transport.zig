@@ -251,6 +251,7 @@ pub const Options = struct {
     url: []const u8,
     key: []const u8,
     headers: []const std.http.Header = &.{},
+    /// Resolve with Api.mode before creating the session.
     mode: seg.Mode = .auto,
     policy: seg.Policy = .{},
     soft_s: u32 = seg.default_soft_s,
@@ -305,9 +306,7 @@ pub const Session = struct {
     last_wire: ?codec.Wire = null,
     last_model: ?[]u8 = null,
 
-    pub fn init(a: A, io: Io, options: Options) !Session {
-        var opts = options;
-        opts.mode = try opts.api.mode(opts.mode, false);
+    pub fn init(a: A, io: Io, opts: Options) !Session {
         try opts.policy.validate();
         for (opts.headers) |h| try validateHeader(h);
         for (opts.key) |b| if (b < 33 or b >= 127) return error.InvalidCredential;
@@ -469,7 +468,6 @@ pub const Session = struct {
                 };
             },
             .chat_completions => |profile| {
-                if (b.wire != .sse or supplied.store) return error.InvalidConfig;
                 const req = try chat.encode(arena, profile, s.opts.url, supplied);
                 return .{ .wire = .sse, .body = req.body, .stream = .{ .chat_completions = req.stream } };
             },
@@ -723,11 +721,16 @@ const Link = struct {
     }
 };
 
-test "Chat auto uses one SSE budget and drains all sealed calls before DONE" {
+test "Chat drains all sealed calls before DONE over SSE" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
-    var opts: Options = .{ .url = "https://example.com/chat/completions", .key = "key", .api = .{ .chat_completions = .glm } };
+    const opts: Options = .{
+        .url = "https://example.com/chat/completions",
+        .key = "key",
+        .api = .{ .chat_completions = .glm },
+        .mode = .sse,
+    };
     try t.expect(!opts.supportsBackground());
     var session = try Session.init(t.allocator, t.io, opts);
     defer session.deinit();
@@ -757,6 +760,4 @@ test "Chat auto uses one SSE budget and drains all sealed calls before DONE" {
     try x.feedSse(t.io, .{ .event = null, .data = "[DONE]" });
     try t.expectEqual(2, recorder.count);
     try t.expectEqual(2, x.result.?.complete.model.tool_calls.len);
-    opts.mode = .ws;
-    try t.expectError(error.InvalidConfig, Session.init(t.allocator, t.io, opts));
 }
