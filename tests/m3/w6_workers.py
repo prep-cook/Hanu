@@ -1,10 +1,11 @@
 """A Bash-launched agent gets a separate credential for one generation."""
+import json
 import os
 import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fixture import Gateway, Lab, answer, complete, outputs, setup, tool, users
+from fixture import Gateway, Lab, answer, complete, outputs, project, setup, tool, users
 
 
 class WorkerGateway(Gateway):
@@ -26,20 +27,29 @@ out=$(hanu -p nested 2>&1); [[ $? == 77 && $out == SKIP:* ]] && echo skipped'''
 def reply(body, i, conn):
     if i == 1:
         assert users(body) == ['parent']
-        item = tool('delegate', clean + '&& hanu agent --model worker -p child', timeout=10)
+        item = tool('delegate', clean + '''&& [[ $HANU_MAX_COST == 0.000026 && $HANU_MAX_TURNS == 0 ]] &&
+            hanu agent --model worker -p child 2>/dev/null &&
+            hanu usage --agents -f json -c cost | python3 -c 'import json, sys; assert [x["cost"] for x in json.load(sys.stdin)] == [26, 26]' && echo reported''', timeout=10)
     elif i == 2:
         assert body['model'] == 'worker' and users(body) == ['child']
         item = tool('depth', clean + '|| exit 1\n' + skip, timeout=5)
     elif i == 3:
         assert body['model'] == 'worker' and 'skipped' in outputs(body)[-1]['output']
+        assert '[host: turn limit 0 reached.' in outputs(body)[-1]['output']
         item = answer('child-finished')
     else:
         assert i == 4 and body['model'] == 'fixture' and 'child-finished' in outputs(body)[-1]['output']
+        receipt = outputs(body)[-1]['output']
+        assert 'reported' in receipt and 'Includes workers.' in receipt
+        assert receipt.count('cost=') == 1 and 'cost=$0.000039/$0.000039' in receipt
+        assert 'children_cost' not in receipt and 'child_run' not in receipt
         item = answer('done')
     return [complete(str(i), item)], False
 
 
 setup()
+price = {'price': {'input': 1, 'output': 1}}
+(project / '.hanu/models.json').write_text(json.dumps({'version': 1, 'models': {'fixture': price, 'worker': price}}))
 with Lab('worker', reply, mode='sse', retry={'enabled': False}) as lab:
     lab.srv.RequestHandlerClass = WorkerGateway
     os.environ['HANU_WORKER_API_KEY_ENV'] = 'SOURCE'
@@ -52,8 +62,39 @@ with Lab('worker', reply, mode='sse', retry={'enabled': False}) as lab:
         assert bad == {'start_error': {'schema': 2, 'code': 'InvalidConfig', 'message': message}}
         assert not lab.wires
     os.environ['SOURCE'] = 'worker-fixture'
-    rows = lab.cli(*args)
-    assert len(lab.wires) == 4 and rows[-1]['result']['stop_reason'] == 'done'
+    rows = lab.cli(*args, '--max-turns', '1', '--max-cost', '0.000039')
+    result = rows[-1]['result']
+    assert len(lab.wires) == 4 and result['stop_reason'] == 'cost_limit'
+    assert (result['cost_own'], result['cost_children'], result['cost_total']) == (26, 26, 52)
+    event, = [r['limit'] for r in rows if r.get('limit', {}).get('kind') == 'cost']
+    assert (event['cost_own'], event['cost_children'], event['cost_total']) == (13, 26, 39)
+    usage, = lab.cli('usage', '--agents', rows[0]['start']['session_id'], '-f', 'json')
+    worker, total = usage
+    assert worker['model'] == 'worker' and worker['state'] == 'exited' and worker['turns'] == 2
+    assert total['run'] == 'total' and worker['cost'] == total['cost'] == 26
+    assert json.loads(pathlib.Path(result['handoff']['json']).read_text())['usage']['children_cost_microusd'] == 26
+    for name, zero in [('HANU_MAX_COST', '0'), ('HANU_MAX_TURNS', '0'), ('HANU_TIMEOUT', '0s')]:
+        os.environ[name] = zero
+        error, = lab.cli(*args, '--hard-limits', code=3)
+        assert error['start_error']['code'] == 'BudgetExhausted' and len(lab.wires) == 4
+        del os.environ[name]
+
+
+def hard(body, i, conn):
+    if i == 1:
+        item = tool('worker', '[[ $HANU_HARD_LIMITS == 1 ]] && hanu agent --model worker -p child', timeout=10)
+    else:
+        assert i == 2 and body['model'] == 'worker'
+        item = answer('paid')
+    return [complete(str(i), item)], False
+
+
+with Lab('hard-worker', hard, mode='sse', retry={'enabled': False}) as lab:
+    lab.srv.RequestHandlerClass = WorkerGateway
+    rows = lab.cli(*args, '--max-cost', '0.000026', '--hard-limits', code=3)
+    result = rows[-1]['result']
+    assert len(lab.wires) == 2 and result['stop_reason'] == 'cost_limit'
+    assert (result['cost_own'], result['cost_children'], result['cost_total']) == (13, 13, 26)
     del os.environ['HANU_WORKER_API_KEY_ENV'], os.environ['SOURCE']
 
 
