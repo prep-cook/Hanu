@@ -9,6 +9,7 @@ const files = @import("files.zig");
 
 pub const advisor = @import("advisor.zig");
 pub const models = @import("models.zig");
+pub const CatalogDiagnostic = models.CatalogDiagnostic;
 
 pub const default_aa_env = "ARTIFICIAL_ANALYSIS_API_KEY";
 pub const mcp = @import("mcp.zig");
@@ -315,6 +316,18 @@ fn absolute(env: *const Env, key: []const u8) ?[]const u8 {
 }
 
 const Purpose = enum { run, probe, skills, models, mcp };
+
+pub const ResolveOptions = struct {
+    purpose: Purpose,
+    /// On InvalidModelsCatalog, receives raw and escaped text owned by the resolve arena.
+    diagnostic: ?*?CatalogDiagnostic = null,
+
+    pub const run: ResolveOptions = .{ .purpose = .run };
+    pub const probe: ResolveOptions = .{ .purpose = .probe };
+    pub const skills: ResolveOptions = .{ .purpose = .skills };
+    pub const models: ResolveOptions = .{ .purpose = .models };
+    pub const mcp: ResolveOptions = .{ .purpose = .mcp };
+};
 const max_file = 64 * 1024;
 
 fn location(env: *const Env, key: []const u8, home: []const u8, fallback: []const u8) ?files.Path {
@@ -322,7 +335,8 @@ fn location(env: *const Env, key: []const u8, home: []const u8, fallback: []cons
     return if (home.len != 0) .{ .root = home, .relative = fallback } else null;
 }
 
-pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, purpose: Purpose) !Config {
+pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, options: ResolveOptions) !Config {
+    const purpose = options.purpose;
     const home = absolute(env, "HOME") orelse "";
     var s: Settings = .{};
     var layers: [4]Layer = @splat(.{});
@@ -407,7 +421,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         } else return error.UnknownOption;
     }
     cli.id = s.model;
-    const dir = try models.loadDirectory(arena, io, project, user);
+    const dir = try models.loadDirectory(arena, io, project, user, home, options.diagnostic);
     var api: provider.transport.Api = .responses;
     if (purpose == .run or purpose == .probe) {
         const entry = dir.get(s.model) orelse models.Entry{};
@@ -539,8 +553,8 @@ fn modelOf(obj: ?std.json.ObjectMap, inherited: []const u8) []const u8 {
 
 /// The value a chat run would use for every key, and which layer set it:
 /// default, models.json, user, project or env. Header values stay hidden.
-pub fn explain(arena: Allocator, io: Io, project: Io.Dir, env: *const Env) ![]const Item {
-    const cfg = try resolve(arena, io, project, env, &.{}, .run);
+pub fn explain(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, diagnostic: ?*?CatalogDiagnostic) ![]const Item {
+    const cfg = try resolve(arena, io, project, env, &.{}, .{ .purpose = .run, .diagnostic = diagnostic });
     const user = if (cfg.config_dir) |dir| try rawLayer(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" })) else null;
     const local = try rawLayer(arena, io, project, ".hanu/config.json");
     const final = cfg.settings.model;
@@ -592,7 +606,7 @@ pub fn set(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, name: []c
         .user => location(env, "XDG_CONFIG_HOME", home, ".config/hanu") orelse return error.MissingConfigHome,
         .project => .{ .relative = ".hanu" },
     };
-    const dir = try files.directory(io, project, path, true);
+    const dir = try files.directory(io, project, path, true, null);
     defer dir.close(io);
     const old = dir.readFileAlloc(io, "config.json", arena, .limited(max_file)) catch |err| switch (err) {
         error.FileNotFound => "{}",

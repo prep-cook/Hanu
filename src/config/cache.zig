@@ -130,7 +130,7 @@ fn parseAA(a: A, v: std.json.Value) !Analysis {
 }
 
 fn read(a: A, io: Io, dir: Io.Dir, invalid: *bool) !Disk {
-    const bytes = try files.read(a, io, dir, filename, .cache, max_bytes);
+    const bytes = try files.read(a, io, dir, filename, .cache, max_bytes, null);
     const obj = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
     if (obj != .object) return error.InvalidCache;
     const version = obj.object.get("version") orelse return error.InvalidCache;
@@ -156,7 +156,7 @@ fn lock(io: Io, dir: Io.Dir) !Io.File {
         .exclusive = true,
         .permissions = files.private,
     }) catch |err| switch (err) {
-        error.PathAlreadyExists => try files.regular(io, dir, name, .cache, .RDWR),
+        error.PathAlreadyExists => try files.regular(io, dir, name, .cache, .RDWR, null),
         else => return err,
     };
     errdefer file.close(io);
@@ -180,9 +180,9 @@ fn save(a: A, io: Io, dir: Io.Dir, tmp: *Io.File.Atomic, data: Disk) !void {
 }
 
 fn open(io: Io, path: files.Path, create: bool) !Io.Dir {
-    const dir = try files.directory(io, .cwd(), path, create);
+    const dir = try files.directory(io, .cwd(), path, create, null);
     errdefer dir.close(io);
-    try files.checkDir(io, dir, .cache);
+    try files.checkDir(io, dir, .cache, null);
     return dir;
 }
 

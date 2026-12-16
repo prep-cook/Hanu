@@ -10,7 +10,7 @@ pub const private = Io.File.Permissions.fromMode(0o600);
 /// owned by Hanu are walked one component at a time with NOFOLLOW.
 pub const Path = struct { root: []const u8 = ".", relative: []const u8 };
 
-pub fn directory(io: Io, base: Io.Dir, path: Path, create: bool) !Io.Dir {
+pub fn directory(io: Io, base: Io.Dir, path: Path, create: bool, reason: ?*?[]const u8) !Io.Dir {
     var dir = try base.openDir(io, path.root, .{ .iterate = true });
     errdefer dir.close(io);
     var it = std.mem.tokenizeScalar(u8, path.relative, '/');
@@ -21,7 +21,7 @@ pub fn directory(io: Io, base: Io.Dir, path: Path, create: bool) !Io.Dir {
         const next = try dir.openDir(io, part, .{ .iterate = true, .follow_symlinks = false });
         dir.close(io);
         dir = next;
-        if (it.peek() != null) try checkDir(io, dir, .user);
+        if (it.peek() != null) try checkDir(io, dir, .user, reason);
     }
     return dir;
 }
@@ -38,12 +38,19 @@ pub fn owned(fd: posix.fd_t) bool {
 
 pub const Access = enum { project, user, cache };
 
-pub fn checkDir(io: Io, dir: Io.Dir, access: Access) !void {
-    const mode = (try dir.stat(io)).permissions.toMode();
-    if ((access != .project and !owned(dir.handle)) or mode & 0o022 != 0 or (access == .cache and mode & 0o777 != 0o700)) return error.UnsafeDirectory;
+fn reject(reason: ?*?[]const u8, text: []const u8, err: anytype) @TypeOf(err) {
+    if (reason) |out| out.* = text;
+    return err;
 }
 
-pub fn regular(io: Io, dir: Io.Dir, path: []const u8, access: Access, mode_flag: posix.ACCMODE) !Io.File {
+pub fn checkDir(io: Io, dir: Io.Dir, access: Access, reason: ?*?[]const u8) !void {
+    const mode = (try dir.stat(io)).permissions.toMode();
+    if (access != .project and !owned(dir.handle)) return reject(reason, "directory is not owned by the current user", error.UnsafeDirectory);
+    if (mode & 0o022 != 0) return reject(reason, "directory is writable by other users", error.UnsafeDirectory);
+    if (access == .cache and mode & 0o777 != 0o700) return error.UnsafeDirectory;
+}
+
+pub fn regular(io: Io, dir: Io.Dir, path: []const u8, access: Access, mode_flag: posix.ACCMODE, reason: ?*?[]const u8) !Io.File {
     const fd = try posix.openat(dir.handle, path, .{
         .ACCMODE = mode_flag,
         .NOFOLLOW = true,
@@ -54,12 +61,16 @@ pub fn regular(io: Io, dir: Io.Dir, path: []const u8, access: Access, mode_flag:
     errdefer file.close(io);
     const st = try file.stat(io);
     const mode = st.permissions.toMode();
-    if (st.kind != .file or mode & 0o022 != 0 or (access != .project and (!owned(fd) or st.nlink != 1)) or (access == .cache and mode & 0o777 != 0o600)) return error.UnsafeFile;
+    if (st.kind != .file) return reject(reason, "not a regular file", error.UnsafeFile);
+    if (mode & 0o022 != 0) return reject(reason, "file is writable by other users", error.UnsafeFile);
+    if (access != .project and !owned(fd)) return reject(reason, "file is not owned by the current user", error.UnsafeFile);
+    if (access != .project and st.nlink != 1) return reject(reason, "file has multiple hard links", error.UnsafeFile);
+    if (access == .cache and mode & 0o777 != 0o600) return error.UnsafeFile;
     return file;
 }
 
-pub fn read(a: std.mem.Allocator, io: Io, dir: Io.Dir, path: []const u8, access: Access, limit: usize) ![]const u8 {
-    const file = try regular(io, dir, path, access, .RDONLY);
+pub fn read(a: std.mem.Allocator, io: Io, dir: Io.Dir, path: []const u8, access: Access, limit: usize, reason: ?*?[]const u8) ![]const u8 {
+    const file = try regular(io, dir, path, access, .RDONLY, reason);
     defer file.close(io);
     const st = try file.stat(io);
     if (st.size > limit) return error.FileTooLarge;

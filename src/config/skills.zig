@@ -134,12 +134,12 @@ fn scanDirs(arena: mem.Allocator, io: Io, project: Io.Dir, dirs: []const []const
     var buf: [8192]u8 = undefined;
     for (dirs) |dir_name| {
         const path = if (mem.cutPrefix(u8, dir_name, "~/")) |rel| if (home.len > 0) try Io.Dir.path.join(arena, &.{ home, rel }) else continue else dir_name;
-        var dir = if (trusted) fs.directory(io, project, .{ .root = home, .relative = path }, false) catch continue else project.openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        var dir = if (trusted) fs.directory(io, project, .{ .root = home, .relative = path }, false, null) catch continue else project.openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
         defer dir.close(io);
-        if (trusted) fs.checkDir(io, dir, .user) catch continue;
+        if (trusted) fs.checkDir(io, dir, .user, null) catch continue;
         var entries = dir.iterate();
         while (try entries.next(io)) |entry| {
             if (entry.kind != .directory and entry.kind != .sym_link) continue;
@@ -149,8 +149,8 @@ fn scanDirs(arena: mem.Allocator, io: Io, project: Io.Dir, dirs: []const []const
             };
             defer child.close(io);
             const prefix = if (trusted) blk: {
-                fs.checkDir(io, child, .user) catch continue;
-                const file = fs.regular(io, child, "SKILL.md", .user, .RDONLY) catch continue;
+                fs.checkDir(io, child, .user, null) catch continue;
+                const file = fs.regular(io, child, "SKILL.md", .user, .RDONLY, null) catch continue;
                 defer file.close(io);
                 break :blk buf[0 .. file.readPositionalAll(io, &buf, 0) catch continue];
             } else child.readFile(io, "SKILL.md", &buf) catch |err| switch (err) {

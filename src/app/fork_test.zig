@@ -69,6 +69,144 @@ test "a hard cost cap reports the missing model price or Kimi write rate at star
     try p.failure(&(args ++ .{"unpriced"}), 2, "CostUnenforceable", "set price for this model in models.json");
 }
 
+const CatalogCase = struct {
+    project: ?Text = null,
+    user: ?Text = null,
+    mode: std.posix.mode_t = 0o600,
+    symlink: bool = false,
+    escaped_reason: ?Text = null,
+};
+
+fn expectCatalogFailure(case: CatalogCase, path: Text, reason: Text) !void {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    if (case.user) |raw| {
+        try tmp.dir.createDirPath(t.io, ".config/hanu");
+        try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/models.json", .data = raw });
+    }
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    if (case.project) |raw| {
+        const file = try tmp.dir.createFile(t.io, ".hanu/models.json", .{ .permissions = .fromMode(case.mode) });
+        defer file.close(t.io);
+        try file.setPermissions(t.io, .fromMode(case.mode));
+        try file.writeStreamingAll(t.io, raw);
+    }
+    if (case.symlink) try tmp.dir.symLink(t.io, "missing", ".hanu/models.json", .{});
+    const r = try p.run(&.{"--json-events"}, 1);
+    const Failure = struct { start_error: struct { code: Text, message: Text } };
+    const e = (try std.json.parseFromSliceLeaky(Failure, p.a, r.stdout, .{ .ignore_unknown_fields = true })).start_error;
+    try t.expectEqualStrings("InvalidModelsCatalog", e.code);
+    try t.expectEqualStrings(try p.a.print("hanu: invalid models catalog {s}: {s}\n", .{ path, case.escaped_reason orelse reason }), r.stderr);
+    try t.expectEqualStrings(try p.a.print("invalid models catalog {s}: {s}", .{ path, reason }), e.message);
+}
+
+test "catalog errors explain syntax, schema, and entry constraints" {
+    const cases: []const struct { json: Text, reason: Text } = &.{
+        .{ .json = "{\n\"version\": 1,\n\"models\":\n ?}", .reason = "not valid JSON at line 4" },
+        // Compare decoded keys even when the first value was an object.
+        .{ .json =
+        \\{"version":1,"models":{"m":{"price":{"input":1},"\u0070rice":{"output":2}}}}
+        , .reason = "duplicate key \"price\"" },
+        .{ .json = "{\"version\":1,\"model\":{}}", .reason = "top level must have exactly \"version\" and \"models\"" },
+        .{ .json = "{\"version\":2,\"models\":{}}", .reason = "version must be 1" },
+        .{ .json = "{\"version\":1,\"models\":[]}", .reason = "models must be an object" },
+        .{ .json = "{\"version\":1,\"models\":{\"x y\":{}}}", .reason = "model id \"x y\" is not allowed" },
+        .{ .json = "{\"version\":1,\"models\":{\"m\":{\"price\":{\"input\":1}}}}", .reason = "model \"m\": price: missing output rate" },
+        .{ .json = "{\"version\":1,\"models\":{\"m\":{\"efforts\":[\"ultra\"]}}}", .reason = "model \"m\": effort \"ultra\" is not a valid level" },
+    };
+    for (cases) |case| try expectCatalogFailure(.{ .project = case.json }, ".hanu/models.json", case.reason);
+}
+
+test "catalog error escapes a quoted key once in JSON mode" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{"m":{"quo\"ted":0}}}
+    });
+    const r = try p.run(&.{"--json-events"}, 1);
+    const expected_json =
+        \\{"start_error":{"schema":2,"code":"InvalidModelsCatalog","message":"invalid models catalog .hanu/models.json: model \"m\": unknown field \"quo\"ted\""}}
+    ;
+    try t.expectEqualStrings(expected_json ++ "\n", r.stdout);
+    const plain = try p.run(&.{ "-p", "hi" }, 1);
+    const expected_stderr =
+        \\hanu: invalid models catalog .hanu/models.json: model "m": unknown field "quo\"ted"
+    ;
+    try t.expectEqualStrings(expected_stderr ++ "\n", plain.stderr);
+    try t.expectEqualStrings(plain.stderr, r.stderr);
+}
+
+test "catalog error gives the maximum number of entries" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var json: std.Io.Writer.Allocating = .init(ar.allocator());
+    const w = &json.writer;
+    try w.writeAll("{\"version\":1,\"models\":{");
+    for (0..1025) |i| try w.print("{s}\"m{d}\":{{}}", .{ if (i == 0) "" else ",", i });
+    try w.writeAll("}}");
+    try expectCatalogFailure(.{ .project = json.written() }, ".hanu/models.json", "models must have at most 1024 entries");
+}
+
+test "catalog error truncates a 300-byte key without splitting UTF-8" {
+    // After decoding the escapes, 界 straddles the 64-byte boundary.
+    const padding = @as([60]u8, @splat('x'));
+    const prefix = "\\n\\\\" ++ padding;
+    const key = prefix ++ "界" ++ @as([235]u8, @splat('x'));
+    try expectCatalogFailure(
+        .{
+            .project = "{\"version\":1,\"models\":{\"m\":{\"" ++ key ++ "\":0}}}",
+            .escaped_reason = "model \"m\": unknown field \"" ++ prefix ++ "…\"",
+        },
+        ".hanu/models.json",
+        "model \"m\": unknown field \"\n\\" ++ padding ++ "…\"",
+    );
+}
+
+test "catalog error names the user file that set Chat Completions without a profile" {
+    try expectCatalogFailure(.{ .user =
+        \\{"version":1,"models":{"kimi-k3":{"api":"chat_completions"}}}
+    , .project =
+        \\{"version":1,"models":{"kimi-k3":{"notes":"harmless override"}}}
+    }, "~/.config/hanu/models.json", "model \"kimi-k3\": api chat_completions needs a profile");
+}
+
+test "catalog error names the project file that set a profile without Chat Completions" {
+    try expectCatalogFailure(.{ .project =
+        \\{"version":1,"models":{"m":{"profile":"glm"}}}
+    }, ".hanu/models.json", "model \"m\": profile requires api chat_completions");
+}
+
+test "catalog error names the effort that is invalid for the merged API" {
+    try expectCatalogFailure(.{ .user =
+        \\{"version":1,"models":{"m":{"efforts":["medium"]}}}
+    , .project =
+        \\{"version":1,"models":{"m":{"api":"chat_completions","profile":"kimi"}}}
+    }, "~/.config/hanu/models.json and .hanu/models.json", "model \"m\": effort \"medium\" is not valid for api chat_completions");
+}
+
+test "catalog error names the unsupported default and both files when fields conflict" {
+    try expectCatalogFailure(.{ .user =
+        \\{"version":1,"models":{"m":{"default_effort":"minimal"}}}
+    , .project =
+        \\{"version":1,"models":{"m":{"efforts":["low","max"]}}}
+    }, "~/.config/hanu/models.json and .hanu/models.json", "model \"m\": default_effort \"minimal\" is not in its efforts");
+}
+
+test "catalog error explains a catalog denied by its file mode" {
+    try expectCatalogFailure(.{ .project = "{\"version\":1,\"models\":{}}", .mode = 0o622 }, ".hanu/models.json", "file is writable by other users");
+}
+
+test "catalog error explains why a symlink cannot be read" {
+    try expectCatalogFailure(.{ .symlink = true }, ".hanu/models.json", "file must not be a symbolic link");
+}
+
 test "fork rejects a changed base before reserving the destination" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

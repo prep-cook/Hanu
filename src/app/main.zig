@@ -119,7 +119,8 @@ pub fn main(init: std.process.Init) !u8 {
     const tty = has_tui and try std.Io.File.stdin().isTty(init.io) and try std.Io.File.stdout().isTty(init.io);
     var ebuf: [1024]u8 = undefined;
     var stderr = std.Io.File.stderr().writerStreaming(init.io, &ebuf);
-    const parsed = switch (try cli.start(arena, args, tty, out, &stderr.interface)) {
+    const err_writer = &stderr.interface;
+    const parsed = switch (try cli.start(arena, args, tty, out, err_writer)) {
         .exit => |code| return code,
         .run => |p| p,
     };
@@ -154,38 +155,47 @@ pub fn main(init: std.process.Init) !u8 {
         if (watch) std.Io.File.stderr().writeStreamingAll(init.io, "staged, not started\n") catch {};
         return 0;
     }
-    if (command == .object) {
-        const code = objects.run(.{
+    var config_diagnostic: ?config.CatalogDiagnostic = null;
+    var launch: Launch = .{};
+    const json = command == .run and parsed.json;
+    const code = switch (command) {
+        .object => objects.run(.{
             .gpa = init.gpa,
             .arena = arena,
             .io = init.io,
             .env = init.environ_map,
             .out = out,
-            .err = &stderr.interface,
+            .err = err_writer,
+            .config_diagnostic = &config_diagnostic,
             .width = if (try std.Io.File.stdout().isTty(init.io)) columns(init.io, std.Io.File.stdout()) else null,
-        }, parsed) catch |err| {
+        }, parsed),
+        .run => runAgent(init, args, parsed, tty, out, err_writer, &launch, &config_diagnostic),
+        .probe => probe(init, parsed.flags, out, &config_diagnostic),
+        else => unreachable,
+    } catch |err| {
+        if (command == .object) {
             out.flush() catch {};
-            stderr.interface.flush() catch {};
+            err_writer.flush() catch {};
+        }
+        if (config_diagnostic) |diagnostic| return reportCatalogFailure(json, out, err_writer, err, diagnostic);
+        if (command == .object) {
             std.log.err("{t}", .{err});
             return 1;
-        };
-        try out.flush();
-        try stderr.interface.flush();
-        return code;
-    }
-    var launch: Launch = .{};
-    return switch (command) {
-        .run => runAgent(init, args, parsed, tty, out, &stderr.interface, &launch) catch |err| {
+        }
+        if (command == .run) {
             if (launch.sid) |sid| {
                 if (!launch.started and (parsed.fork or err == error.BaseEnvironmentMismatch or err == error.RecordHashMismatch))
-                    return sessionFailure(arena, sid, parsed.json, out, err);
+                    return sessionFailure(arena, sid, json, out, err);
             }
             if (err == error.WriteFailed) return err;
-            return startFailure(parsed.json, out, err);
-        },
-        .probe => probe(init, parsed.flags, out) catch |err| startFailure(false, out, err),
-        else => unreachable,
+        }
+        return startFailure(json, out, err);
     };
+    if (command == .object) {
+        try out.flush();
+        try err_writer.flush();
+    }
+    return code;
 }
 
 fn foreignWorktree(io: std.Io, from: []const u8, to: []const u8) !?[]const u8 {
@@ -201,7 +211,7 @@ const Launch = struct {
     started: bool = false,
 };
 
-fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer, launch: *Launch) !u8 {
+fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer, launch: *Launch, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
     const arena = init.arena.allocator();
     const session = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role, parsed.fork)) orelse {
         return reportFailure(parsed.json, out, error.SessionNotFound, "no session to continue in this directory; 'hanu session list' shows them");
@@ -209,7 +219,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
     launch.sid = session;
     const prompt = parsed.prompt;
     const json = parsed.json;
-    const cfg = try config.resolve(arena, init.io, .cwd(), init.environ_map, parsed.flags, .run);
+    const cfg = try config.resolve(arena, init.io, .cwd(), init.environ_map, parsed.flags, .{ .purpose = .run, .diagnostic = config_diagnostic });
     if (!sameProject(parsed.resume_project, cfg.session_root)) {
         const msg = "this directory no longer leads to the project /resume checked; run hanu --resume from the session's own directory";
         return reportFailure(json, out, error.ProjectMoved, try sourceMessage(arena, parsed, session, msg));
@@ -399,6 +409,17 @@ fn reportFailure(json: bool, out: *std.Io.Writer, err: anyerror, msg: []const u8
     return headless.startCode(err);
 }
 
+fn reportCatalogFailure(json: bool, out: *std.Io.Writer, stderr: *std.Io.Writer, err: anyerror, diagnostic: config.CatalogDiagnostic) !u8 {
+    // Keep JSON backslash escapes intact while escaping terminal control characters.
+    var parts = std.mem.splitScalar(u8, diagnostic.escaped, '\\');
+    try stderr.print("hanu: {f}", .{output.safe(parts.first())});
+    while (parts.next()) |part| try stderr.print("\\{f}", .{output.safe(part)});
+    try stderr.writeByte('\n');
+    try stderr.flush();
+    if (json) try headless.writeStartMessage(out, err, diagnostic.raw);
+    return headless.startCode(err);
+}
+
 fn startFailure(json: bool, out: *std.Io.Writer, err: anyerror) !u8 {
     std.log.err("{t}", .{err});
     if (!json and err != error.BudgetExhausted) return 1;
@@ -437,8 +458,8 @@ fn checkCredential(key: []const u8, interactive: bool, json: bool, prompt: ?[]co
     return 77;
 }
 
-fn probe(init: std.process.Init, flags: []const []const u8, out: *std.Io.Writer) !u8 {
-    const cfg = try config.resolve(init.arena.allocator(), init.io, .cwd(), init.environ_map, flags, .probe);
+fn probe(init: std.process.Init, flags: []const []const u8, out: *std.Io.Writer, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
+    const cfg = try config.resolve(init.arena.allocator(), init.io, .cwd(), init.environ_map, flags, .{ .purpose = .probe, .diagnostic = config_diagnostic });
     const key = init.environ_map.get(cfg.settings.api_key_env) orelse "";
     if (key.len == 0) {
         try out.print("SKIP: {s} is unset or empty; no gateway request sent\n", .{cfg.settings.api_key_env});

@@ -20,6 +20,7 @@ pub const Context = struct {
     env: *const std.process.Environ.Map,
     out: *Writer,
     err: *Writer,
+    config_diagnostic: ?*?config.CatalogDiagnostic = null,
     /// Terminal columns when stdout is a terminal; tables then never wrap.
     width: ?usize,
 };
@@ -330,7 +331,7 @@ fn modelCells(a: A, row: config.models.Row) ![]const Cell {
 
 fn model(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     const a = cx.arena;
-    const cfg = try config.resolve(a, cx.io, .cwd(), cx.env, args.flags, .models);
+    const cfg = try config.resolve(a, cx.io, .cwd(), cx.env, args.flags, .{ .purpose = .models, .diagnostic = cx.config_diagnostic });
     const r = try config.models.report(a, cx.io, cfg, cx.env, args.query);
     const rows = try a.alloc([]const Cell, r.rows.len);
     for (r.rows, rows) |row, *cells| cells.* = try modelCells(a, row);
@@ -535,7 +536,7 @@ fn settings(cx: Context, args: cli.Args, c: cli.Command) !u8 {
         try config.set(a, cx.io, .cwd(), cx.env, args.targets[0], args.targets[1], if (args.project) .project else .user);
         return 0;
     }
-    const items = try config.explain(a, cx.io, .cwd(), cx.env);
+    const items = try config.explain(a, cx.io, .cwd(), cx.env, cx.config_diagnostic);
     if (c == .config_get) {
         for (items) |item| if (std.mem.eql(u8, item.key, args.targets[0])) {
             const v = try std.json.parseFromSliceLeaky(std.json.Value, a, item.value, .{});
