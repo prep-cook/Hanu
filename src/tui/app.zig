@@ -192,7 +192,10 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
     };
     if (replaces) s.readers.lockUncancelable(s.io);
     defer if (replaces) s.readers.unlock(s.io);
-    if (e == .inspect) return s.inspect(e.inspect);
+    if (e == .inspect) {
+        try s.inspect(e.inspect);
+        return s.wake();
+    }
     if (replaces) {
         s.usage_load.cancel(s.io);
         s.agents_load.cancel(s.io);
@@ -4602,4 +4605,27 @@ test "an inspect report that fails to build leaves /usage and its reads running"
     try t.expect(s.overlay.?.kind == .usage and s.usage_load.token.load(.acquire) != null);
     try s.usage_load.await(t.io);
     try t.expect(s.overlay.?.usage.?.stats != null);
+}
+
+test "an inspect report wakes the loop so the new overlay paints at once" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var opts = edit_opts;
+    opts.session_id = "cur";
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.closeOverlay();
+    s.wake_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer for (s.wake_fds) |fd| Io.Threaded.closeFd(fd);
+    var poll = [_]posix.pollfd{.{ .fd = s.wake_fds[0], .events = posix.POLL.IN }};
+    for ([_]@FieldType(rt.Report, "inspect"){ .context, .tree }) |kind| {
+        try observe(&s, .{ .inspect = kind });
+        try t.expect(s.overlay != null);
+        try t.expectEqual(1, try posix.poll(&poll, 0));
+        try s.drainWake(poll[0].revents);
+    }
 }
