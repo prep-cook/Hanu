@@ -169,7 +169,7 @@ pub fn main(init: std.process.Init) !u8 {
             .config_diagnostic = &config_diagnostic,
             .width = if (try std.Io.File.stdout().isTty(init.io)) columns(init.io, std.Io.File.stdout()) else null,
         }, parsed),
-        .run => runAgent(init, args, parsed, tty, out, err_writer, &launch, &config_diagnostic),
+        .run => runAgent(init, parsed, tty, out, err_writer, &launch, &config_diagnostic),
         .probe => probe(init, parsed.flags, out, &config_diagnostic),
         else => unreachable,
     } catch |err| {
@@ -211,7 +211,7 @@ const Launch = struct {
     started: bool = false,
 };
 
-fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer, launch: *Launch, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
+fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer, launch: *Launch, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
     const arena = init.arena.allocator();
     const session = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role, parsed.fork)) orelse {
         return reportFailure(parsed.json, out, error.SessionNotFound, "no session to continue in this directory; 'hanu session list' shows them");
@@ -349,7 +349,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
             .pick = parsed.pick,
             .take_log = takeLog,
             .flush_log = flushLog,
-        }, out, args);
+        }, out, .{ .moved = parsed.cwd != null, .flags = parsed.flags });
         try out.flush();
         return code;
     }

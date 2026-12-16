@@ -284,6 +284,7 @@ pub const Args = struct {
     older_s: u64 = 0,
     project: bool = false,
     query: config.models.Query = .{},
+    /// Options for config, as spelled; a /resume relaunch carries them over.
     flags: []const Text = &.{},
     /// The project /resume checked before it started this process; only its
     /// relaunch passes `--resume-project`.
@@ -524,7 +525,7 @@ fn checkTask(a: std.mem.Allocator, args: []const Text, diag: *Diag) (Usage || st
 }
 
 /// Whether `word` after a bare `--resume` is its session id: never a word
-/// that starts with a dash. The /resume relaunch applies the same rule.
+/// that starts with a dash.
 fn resumeId(word: Text) bool {
     return !std.mem.startsWith(u8, word, "-");
 }
@@ -1503,16 +1504,12 @@ test "--resume without an id opens the picker in a terminal; elsewhere it still 
     try t.expectError(error.ResumeNeedsId, testParse(a, &.{ "hanu", "--resume", "-p", "x" }, true));
     try t.expectError(error.ResumeNeedsId, testParse(a, &.{ "hanu", "--resume", "--json-events" }, true));
     try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "--resume", "-c" }, true));
-    // A bare --resume takes no word that starts with a dash as its id, the
-    // rule the relaunch applies too.
+    // A bare --resume takes no word that starts with a dash as its id.
     const gw = try testParse(a, &.{ "hanu", "--resume", "--base-url", "http://gw/v1" }, true);
     try t.expect(gw.pick and gw.session == null);
     try t.expectEqualDeep(@as([]const Text, &.{ "--base-url", "http://gw/v1" }), gw.flags);
     try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "--resume", "-zz" }, true));
     try t.expectError(error.ResumeNeedsId, testParse(a, &.{ "hanu", "--resume", "-zz" }, false));
-    if (@import("features").tui) for ([_]Text{ "abc", "--base-url", "-zz", "-h", "" }) |word| {
-        try t.expectEqual(resumeId(word), @import("tui").relaunch.resumeId(word));
-    };
 }
 
 test "--resume-project without --resume is a usage error" {
@@ -1521,23 +1518,31 @@ test "--resume-project without --resume is a usage error" {
     try std.testing.expectError(error.UnknownOption, testParse(ar.allocator(), &.{ "hanu", "--resume-project", "aaaa" }, true));
 }
 
-test "the /resume relaunch knows which run options take no value" {
-    if (@import("features").tui) {
-        const switches = @import("tui").relaunch.switches;
-        const run: Ctx = .{};
-        for (option_list) |entry| {
-            const opt = entry[1];
-            // `--` carries the prompt the relaunch drops.
-            if (opt == .literal or !allows(run, opt)) continue;
-            const listed = for (switches) |word| {
-                if (eq(u8, word, entry[0])) break true;
-            } else false;
-            std.testing.expectEqual(!takesValue(run, opt), listed) catch |err| {
-                std.debug.print("{s}\n", .{entry[0]});
-                return err;
-            };
-        }
-    } else return error.SkipZigTest;
+test "an interactive run keeps every flag a /resume relaunch carries, and nothing that chose the session" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const Case = struct { []const Text, []const Text };
+    const cases = [_]Case{
+        // The gateway, key variable and model stay, as spelled; -C, the role,
+        // the name and the first prompt do not.
+        .{
+            &.{ "hanu", "-C", "proj", "advisor", "--base-url", "http://gw/v1", "--api-key-env", "WORK_KEY", "-n", "old", "--reasoning-effort", "high", "--model", "gpt-6.2-sol", "fix the test" },
+            &.{ "--base-url", "http://gw/v1", "--api-key-env", "WORK_KEY", "--reasoning-effort", "high", "--model", "gpt-6.2-sol" },
+        },
+        .{ &.{ "hanu", "-c", "--effort", "high", "--store" }, &.{ "--effort", "high", "--store" } },
+        .{ &.{ "hanu", "--continue", "--fork", "--theme", "light", "--no-auto-retry" }, &.{ "--theme", "light", "--no-auto-retry" } },
+        .{ &.{ "hanu", "--resume", "prev", "--theme", "light", "--", "-starts with a dash" }, &.{ "--theme", "light" } },
+        .{ &.{ "hanu", "agent", "--session-id", "fixed", "--extra-headers", "X-A: 1", "hello" }, &.{ "--extra-headers", "X-A: 1" } },
+        .{ &.{"hanu"}, &.{} },
+        // A bare --resume, which opened the picker, takes no word that starts with a dash.
+        .{ &.{ "hanu", "--resume", "--base-url", "http://gw/v1" }, &.{ "--base-url", "http://gw/v1" } },
+        .{ &.{ "hanu", "--theme", "light", "--resume" }, &.{ "--theme", "light" } },
+        // A process a relaunch started relaunches again: the old project goes.
+        .{ &.{ "hanu", "--resume", "prev", "--resume-project", "aaaa", "--theme", "light" }, &.{ "--theme", "light" } },
+    };
+    for (cases) |c| try t.expectEqualDeep(c[1], (try testParse(a, c[0], true)).flags);
 }
 
 test "new sessions take a name and a caller-chosen id; -C comes first" {
