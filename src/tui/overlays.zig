@@ -611,7 +611,8 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     if (o.sessionList()) |c| return c.render(frame, win, pal, if (o.view) |ui| ui.feedback.items else "");
     if (o.usagePanel()) |u| {
         const ui = o.view.?;
-        return u.render(frame, win, pal, ui.budget.usage, try Doc.single(frame, ui.model));
+        const start = if (ui.start_model.items.len != 0) ui.start_model.items else ui.model;
+        return u.render(frame, win, pal, ui.budget.usage, try Doc.single(frame, start), try Doc.single(frame, ui.model));
     }
     const links = if (o.view) |ui| ui.links() else null;
     defer theme.wrapLinks(win);

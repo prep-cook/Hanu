@@ -472,7 +472,10 @@ fn priceNote(l: *Lines, rows: []const Row) !void {
 }
 
 /// The Session tab: `meter` is the view's budget usage, the footer's numbers.
-fn sessionLines(a: A, width: u16, meter: m.MeterSnapshot, model: []const u8) ![]const Line {
+fn sessionLines(a: A, width: u16, meter: m.MeterSnapshot, recorded: []const u8, current: []const u8) ![]const Line {
+    // Until responses record their model, the session's usage is credited to
+    // the one it started with, as Stats does.
+    const model = recorded;
     var l: Lines = .{ .a = a };
     try l.say("this session", .muted);
     if (meter.turn == 0) {
@@ -503,10 +506,10 @@ fn sessionLines(a: A, width: u16, meter: m.MeterSnapshot, model: []const u8) ![]
     const t: Table = .of(&rows, width, false);
     try t.head(&l);
     try t.row(&l, r, 0);
-    if (r.unpriced()) {
-        try l.blank();
-        try priceNote(&l, &rows);
-    }
+    const moved = !mem.eql(u8, recorded, current);
+    if (r.unpriced() or moved) try l.blank();
+    if (r.unpriced()) try priceNote(&l, &rows);
+    if (moved) try l.say(try a.print("model changed on resume; usage is shown under {s}", .{recorded}), .muted);
     return l.list.items;
 }
 
@@ -618,8 +621,9 @@ fn paintLine(pal: *const theme.Palette, w: v.Window, y: u16, line: Line, st: ?*c
     }
 }
 
-/// Paint the panel under its `▔` edge. `meter` and `model` are the view's.
-pub fn render(u: *Usage, a: A, win: v.Window, pal: *const theme.Palette, meter: m.MeterSnapshot, model: []const u8) !void {
+/// Paint the panel under its `▔` edge. `meter` is the view's; `recorded` the
+/// model the session started with, `current` the one it runs now.
+pub fn render(u: *Usage, a: A, win: v.Window, pal: *const theme.Palette, meter: m.MeterSnapshot, recorded: []const u8, current: []const u8) !void {
     pal.canvas(win);
     win.hideCursor();
     if (win.width == 0 or win.height == 0) return;
@@ -637,7 +641,7 @@ pub fn render(u: *Usage, a: A, win: v.Window, pal: *const theme.Palette, meter: 
     // Off the last column, as /resume.
     const body = theme.strip(win, 0, win.width -| 1);
     const lines = switch (u.tab) {
-        .session => try sessionLines(a, body.width, meter, model),
+        .session => try sessionLines(a, body.width, meter, recorded, current),
         .stats => try statsLines(a, body.width, u),
     };
     u.page = @max(1, rows);
@@ -706,7 +710,7 @@ test "Session: the totals are the meter's, one row for the model; cache hit is c
     var u: Usage = .{ .gpa = testing.allocator };
     defer u.deinit();
     const w = try testWindow(a, 120, 14);
-    try u.render(a, w, theme.palette(.main), b.usage, "gpt-6.2-sol");
+    try u.render(a, w, theme.palette(.main), b.usage, "gpt-6.2-sol", "gpt-6.2-sol");
     const text = try screenText(a, w);
     try testing.expect(mem.startsWith(u8, try rowText(a, w, 1), "  Session · Stats"));
     try testing.expect(has(text, "this session"));
@@ -728,7 +732,7 @@ test "Session: an unpriced model shows — and the catalog footnote, never a gue
     b = b.measured(.{ .input = 2_000, .output = 400 });
     var u: Usage = .{ .gpa = testing.allocator };
     const w = try testWindow(a, 80, 14);
-    try u.render(a, w, theme.palette(.main), b.usage, "other-model");
+    try u.render(a, w, theme.palette(.main), b.usage, "other-model", "other-model");
     const text = try screenText(a, w);
     try testing.expect(has(text, "cost — · cache hit 0% · 1 request"));
     try testing.expect(has(text, "—*"));
@@ -736,7 +740,7 @@ test "Session: an unpriced model shows — and the catalog footnote, never a gue
     // No response yet: no table.
     var empty: Usage = .{ .gpa = testing.allocator };
     const e = try testWindow(a, 80, 8);
-    try empty.render(a, e, theme.palette(.main), .{}, "m");
+    try empty.render(a, e, theme.palette(.main), .{}, "m", "m");
     try testing.expect(has(try screenText(a, e), "no responses yet"));
 }
 
@@ -824,7 +828,7 @@ fn statsWindow(a: A, cols: u16, u: *Usage) !v.Window {
     u.loaded(st);
     u.tab = .stats;
     const w = try testWindow(a, cols, 30);
-    try u.render(a, w, theme.palette(.main), .{}, "m");
+    try u.render(a, w, theme.palette(.main), .{}, "m", "m");
     return w;
 }
 
@@ -849,7 +853,7 @@ test "Stats: the heatmap, the totals, a share per model; r cycles the range" {
         if (mem.startsWith(u8, row, "  other ")) try testing.expect(mem.endsWith(u8, row, "—*      —"));
     }
     _ = u.key(.{ .codepoint = 'r' }, false);
-    try u.render(a, w, theme.palette(.main), .{}, "m");
+    try u.render(a, w, theme.palette(.main), .{}, "m", "m");
     const week = try screenText(a, w);
     try testing.expect(has(week, "this machine · 7d"));
     try testing.expect(has(week, "sessions 2 · active days 2"));
@@ -882,10 +886,10 @@ test "Stats says loading… until the worker delivers, and when the sessions can
     const a = ar.allocator();
     var u: Usage = .{ .gpa = testing.allocator, .tab = .stats };
     const w = try testWindow(a, 80, 10);
-    try u.render(a, w, theme.palette(.main), .{}, "m");
+    try u.render(a, w, theme.palette(.main), .{}, "m", "m");
     try testing.expect(has(try screenText(a, w), "loading…"));
     u.loaded(null);
-    try u.render(a, w, theme.palette(.main), .{}, "m");
+    try u.render(a, w, theme.palette(.main), .{}, "m", "m");
     try testing.expect(has(try screenText(a, w), "Cannot read the sessions"));
 }
 
@@ -994,13 +998,30 @@ test "money prints as the limits do, exact; an all-unpriced total is —" {
     u.loaded(st);
     u.tab = .stats;
     const w = try testWindow(a, 100, 24);
-    try u.render(a, w, theme.palette(.main), .{}, "m");
+    try u.render(a, w, theme.palette(.main), .{}, "m", "m");
     const text = try screenText(a, w);
     try testing.expect(has(text, "total —"));
     try testing.expect(!has(text, "$0.00"));
     var b: m.Budget = .{};
     b = b.measured(.{ .input = 100, .output = 10, .cost_microusd = 425_000 });
     u.tab = .session;
-    try u.render(a, w, theme.palette(.main), b.usage, "m");
+    try u.render(a, w, theme.palette(.main), b.usage, "m", "m");
     try testing.expect(has(try screenText(a, w), "cost $0.425 "));
+}
+
+test "Session credits the model the session started with; a resume on another model says so" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var b: m.Budget = .{};
+    b = b.measured(.{ .input = 100, .output = 10, .cost_microusd = 1 });
+    var u: Usage = .{ .gpa = testing.allocator };
+    const w = try testWindow(a, 100, 14);
+    try u.render(a, w, theme.palette(.main), b.usage, "gpt-start", "gpt-now");
+    const moved = try screenText(a, w);
+    try testing.expect(has(moved, "  gpt-start "));
+    try testing.expect(!has(moved, "  gpt-now "));
+    try testing.expect(has(moved, "model changed on resume; usage is shown under gpt-start"));
+    try u.render(a, w, theme.palette(.main), b.usage, "gpt-start", "gpt-start");
+    try testing.expect(!has(try screenText(a, w), "model changed"));
 }
