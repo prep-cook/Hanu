@@ -78,6 +78,7 @@ pub const taskCli = Store.Handoff.cli;
 pub const taskRequest = m.task.request;
 pub const Identity = Store.Identity;
 pub const inspectIdentity = Store.inspectIdentity;
+pub const worktreeRoot = project_instructions.worktreeRoot;
 pub const fingerprint = exec.snapshot.fingerprint;
 pub const baseEnvironment = exec.snapshot.baseEnvironment;
 
@@ -4185,4 +4186,27 @@ test "the plan file is read only from a regular file, never through a symlink" {
     try tmp.dir.deleteFile(t.io, todo_file);
     try tmp.dir.writeFile(t.io, .{ .sub_path = todo_file, .data = "- [>] plan\n" });
     try t.expectEqualStrings("- [>] plan\n", readPlan(t.io, tmp.dir, &buf));
+}
+
+test "a fork recovers under a fresh session id and provider cache key" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const src = try tmp.dir.createDirPathOpen(t.io, ledgerOpts.session_id, .{});
+    defer src.close(t.io);
+    const env = std.process.Environ.Map.init(t.allocator);
+    var source = try init(t.allocator, t.io, src, &env, "/", ledgerOpts, false, .{});
+    defer source.deinit();
+    const copy = try inventory.createSession(ar.allocator(), t.io, tmp.dir, null, "trial", src);
+    defer copy.dir.close(t.io);
+    var opts = ledgerOpts;
+    opts.session_id = copy.id;
+    var child = try init(t.allocator, t.io, copy.dir, &env, "/", opts, true, .{});
+    defer child.deinit();
+    try t.expect(!std.mem.eql(u8, child.opts.session_id, source.opts.session_id));
+    try t.expectEqualStrings(copy.id, child.link.opts.session_id.?);
+    try t.expectEqualStrings(source.opts.session_id, child.session.meta.fork.?.session);
+    try t.expectEqualStrings("trial", (try inventory.readName(ar.allocator(), t.io, copy.dir)).?);
 }

@@ -133,6 +133,16 @@ pub fn main(init: std.process.Init) !u8 {
             return 1;
         };
         defer dir.close(init.io);
+        if (parsed.fork) {
+            const from = std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena) catch |err| return startFailure(parsed.json, out, err);
+            const to = dir.realPathFileAlloc(init.io, ".", arena) catch |err| return startFailure(parsed.json, out, err);
+            if (foreignWorktree(init.io, from, to) catch |err| return startFailure(parsed.json, out, err)) |worktree| {
+                const msg = try arena.print("--fork stays in DIR's project; you are in worktree {f}. Export a handoff (hanu session export {s} -f md) and start a new session there.", .{ output.safe(worktree), parsed.session orelse "SID" });
+                std.log.err("{s}", .{msg});
+                if (parsed.json) try headless.writeStartMessage(out, error.CrossWorktree, msg);
+                return 2;
+            }
+        }
         std.process.setCurrentDir(init.io, dir) catch |err| return startFailure(parsed.json, out, err);
     }
     const command = parsed.action;
@@ -173,9 +183,15 @@ pub fn main(init: std.process.Init) !u8 {
     };
 }
 
+fn foreignWorktree(io: std.Io, from: []const u8, to: []const u8) !?[]const u8 {
+    const original = try runtime.worktreeRoot(io, from) orelse return null;
+    const target = try runtime.worktreeRoot(io, to) orelse return original;
+    return if (std.mem.eql(u8, original, target)) null else original;
+}
+
 fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer) !u8 {
     const arena = init.arena.allocator();
-    const session = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role)) orelse {
+    const session = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role, parsed.fork)) orelse {
         std.log.err("no session to continue in this directory; 'hanu session list' shows them", .{});
         if (parsed.json) try headless.writeStartError(out, error.SessionNotFound);
         return 1;
@@ -230,28 +246,24 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
     _ = base.swapRemove(config.default_aa_env);
     _ = base.swapRemove(cfg.settings.aa_api_key_env);
     if (entry.api == null or entry.api == .unknown) std.log.warn("API unconfirmed; assuming Responses", .{});
-    const root = if (session == null) try std.Io.Dir.cwd().createDirPathOpen(init.io, cfg.session_root orelse return error.MissingDataHome, .{ .permissions = .fromMode(0o700) }) else null;
+    const root = if (session == null or parsed.fork) try std.Io.Dir.cwd().createDirPathOpen(init.io, cfg.session_root orelse return error.MissingDataHome, .{ .permissions = .fromMode(0o700) }) else null;
     defer if (root) |d| d.close(init.io);
-    var random: [16]u8 = undefined;
-    var hex: [32]u8 = undefined;
-    const id = session orelse new: {
-        if (parsed.new_id) |chosen| {
-            root.?.createDir(init.io, chosen, .fromMode(0o700)) catch |err| {
-                if (err != error.PathAlreadyExists) return err;
-                std.log.err("session '{s}' already exists; resume it with --resume {s}", .{ chosen, chosen });
-                if (json) try headless.writeStartError(out, err);
-                return 1;
-            };
-            break :new chosen;
+    const created = if (root) |d| runtime.inventory.createSession(init.gpa, init.io, d, parsed.new_id, parsed.name, resumed) catch |err| {
+        if (err == error.PathAlreadyExists and parsed.new_id != null) {
+            const chosen = parsed.new_id.?;
+            std.log.err("session '{s}' already exists; resume it with --resume {s}", .{ chosen, chosen });
+            if (json) try headless.writeStartError(out, err);
+            return 1;
         }
-        try init.io.randomSecure(&random);
-        hex = std.fmt.bytesToHex(random, .lower);
-        try root.?.createDir(init.io, &hex, .fromMode(0o700));
-        break :new &hex;
+        if (session) |sid| return sessionFailure(arena, sid, json, out, err);
+        return err;
+    } else null;
+    defer if (created) |new| {
+        new.dir.close(init.io);
+        init.gpa.free(new.id);
     };
-    const dir = resumed orelse try root.?.openDir(init.io, id, .{ .follow_symlinks = false });
-    defer if (resumed == null) dir.close(init.io);
-    if (parsed.name) |name| try runtime.inventory.writeName(init.io, dir, name);
+    const id = if (created) |new| new.id else session.?;
+    const dir = if (created) |new| new.dir else resumed.?;
     const opts: runtime.Options = .{
         .interactive = interactive,
         .link = .{
@@ -308,6 +320,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
     return headless.run(init.gpa, init.io, dir, &base, cwd, opts, .{
         .version = @import("features").version,
         .resumed = session != null,
+        .forked_from = if (parsed.fork) session else null,
         .prompt = prompt,
         .json = json,
         .heartbeat_ms = parsed.heartbeat_ms,
@@ -341,6 +354,7 @@ fn sameProject(want: ?[]const u8, session_root: ?[]const u8) bool {
 
 fn sessionFailure(arena: std.mem.Allocator, id: []const u8, json: bool, out: *std.Io.Writer, err: anyerror) !u8 {
     const msg = switch (err) {
+        error.UnsettledEffects => "source has unsettled effects; settle or /ack-effects in the source first",
         error.BaseEnvironmentMismatch => try arena.print("session {s}: a compared environment variable changed (e.g. PATH, HOME or an API key); restore it or start a new session", .{id}),
         error.RecordHashMismatch => try arena.print("session {s} cannot be resumed (RecordHashMismatch): the journal is damaged or was written by an older Hanu; start a new session", .{id}),
         else => return err,
@@ -423,8 +437,8 @@ fn columns(io: std.Io, file: std.Io.File) usize {
     return if (rc >= 0 and size.col != 0) size.col else 80;
 }
 
-/// The newest session here that no running Hanu holds, of `role` when one is given.
-fn newest(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, role: ?runtime.Role) !?[]const u8 {
+/// A fork may read a live session. Never even probe its journal lock.
+fn newest(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, role: ?runtime.Role, fork: bool) !?[]const u8 {
     const path = try config.sessionRoot(a, io, .cwd(), env) orelse return error.MissingDataHome;
     const root = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -433,6 +447,7 @@ fn newest(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map,
     defer root.close(io);
     for (try runtime.inventory.list(a, io, root)) |s| {
         if (role != null and s.role != role) continue;
+        if (fork) return s.id;
         const dir = root.openDir(io, s.id, .{ .follow_symlinks = false }) catch continue;
         defer dir.close(io);
         if (!try runtime.inventory.running(io, dir)) return s.id;
@@ -561,4 +576,23 @@ test "app assembles the headless frontend and runtime" {
     _ = output;
     _ = @import("headless");
     _ = @import("hanu_runtime");
+}
+
+test "-C with --fork refuses another worktree even when .git is a file" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try tmp.dir.createDirPath(t.io, "repo/.git");
+    try tmp.dir.createDirPath(t.io, "repo/sub");
+    try tmp.dir.createDirPath(t.io, "repo/other/deep");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "repo/other/.git", .data = "gitdir: ../.git/worktrees/other" });
+    const repo = try tmp.dir.realPathFileAlloc(t.io, "repo", a);
+    const sub = try tmp.dir.realPathFileAlloc(t.io, "repo/sub", a);
+    const other = try tmp.dir.realPathFileAlloc(t.io, "repo/other/deep", a);
+    try t.expectEqual(null, try foreignWorktree(t.io, sub, repo));
+    try t.expectEqualStrings(repo, (try foreignWorktree(t.io, sub, other)).?);
+    try t.expectEqualStrings(try tmp.dir.realPathFileAlloc(t.io, "repo/other", a), (try foreignWorktree(t.io, other, repo)).?);
 }

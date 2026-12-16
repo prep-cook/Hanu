@@ -56,6 +56,8 @@ hanu config show                        # 列出每项设置及设定它的层
 
 在原启动目录运行 `hanu --resume <sid>` 继续会话，或用 `hanu -c` 继续该目录最新的会话。放在最前面的 `-C DIR` 视同在 `DIR` 中启动。会话角色和启动环境指纹必须匹配；指纹包含 `PATH` 和 `HOME`，不包含 `TERM`、`TMUX_PANE`、`WINDOWID`、`SSH_CONNECTION` 等终端、窗格、窗口和连接变量。`-n NAME` 为新会话命名，`--session-id ID` 指定其 ID。
 
+想换个思路又不改动原对话，可以运行 `hanu --resume <sid> --fork` 或 `hanu -c --fork`。新会话从原会话已发布的历史继续，无需退出原会话。`-n NAME` 和 `--session-id ID` 指定新会话的名称和 ID。**两个会话修改的是同一批文件。** 请等前台命令和后台任务结束后再运行 `--fork`。
+
 若崩溃后留有未决前台或后台副作用（`EffectsUnknown`），核实工作区和外部进程后运行 `/ack-effects` 解锁（不会自动重跑）。
 
 `hanu usage --agents [SID]` 列出各次 worker 运行的用量和合计，费用以微美元计。在 Hanu 的 Bash 中可省略 `SID`。`--max-cost` 计入 worker 上报的费用。

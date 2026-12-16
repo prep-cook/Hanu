@@ -207,6 +207,14 @@ graph TB
 
 注册批将最多四项 `pending_bg`（槽号、ID、来源 epoch/head/分支、超时、命令摘要、取消标记）和 head 一次发布，之后才启动。无活动 Guard 和前台 intent、head 已闭合时按槽批量提交纯结果，与移除对应 pending 同一发布点。普通提交不清后台。如果 `model_turn` 记录缺少 `model` 字段，日志就无法通过哈希校验。遇到 `RecordHashMismatch` 时，`--resume` 提示日志可能已损坏或由旧版 Hanu 写入，建议新建会话。
 
+`hanu --resume SID --fork` 从原会话已发布的历史新建会话。`-c --fork` 选择本目录最新的会话，即使它还在运行。两种方式都不写入原会话，也不锁定其日志。原会话有未决前台命令、`pending_bg` 或结果未知的操作时，Hanu 拒绝复制。请等操作结束，或在核实外部影响后到原会话执行 `/ack-effects`。
+
+Hanu 以一次读取的 `meta.json` 为准，逐批校验并复制日志，直到包含 `record_tip` 的批次，即使当前 `head` 更早。没有 `record_tip` 时只复制到最后一个完整行。副本保留各分支的头、当前分支及其头、epoch、`context_hash`、`record_tip` 和 `unpublished`。Hanu 复制所有分支引用的归档并核对大小。不可变的 blob 优先用硬链接，不能链接时复制，再校验哈希。若基线没有单独存为 blob，则从历史重建。副本通过校验后才进入常规恢复流程。复制或校验失败时只删除新目录。
+
+新会话在 `meta.json` 中用 `fork: {"session":"SID","head":N}` 记录来源，有独立的 SID 和 `prompt_cache_key`。`-n` 和 `--session-id` 指定新会话的名称和 ID。Git 字段取自本次启动时的探测结果，不沿用原会话的值。原会话的 worker 属于原来那次运行，因此不复制 `agents/` 用量账本。
+
+**两个会话修改的是同一批文件。** 指定 `-C DIR` 时，Hanu 分别从原工作目录和 `DIR` 向上查找最近的 `.git` 文件或目录。若原目录在 Git 工作树内，而两边的工作树根目录不同，Hanu 以 `2` 退出，不跨项目搜索。可用 `hanu session export SID -f md` 导出交接记录，再到目标目录新建会话。
+
 `hanu session log <sid>` 只按项目路径定位会话，不加载模型/重试配置，不用凭据。它读取 meta，顺扫并校验日志至已发布 head，再按父链从根输出 JSONL；**不是 O(1) 查询**，不会修日志尾部、改草稿或占用写锁。
 
 `hanu session list`、`show`、`export` 同样不加锁、不读配置、不用凭据，并按每行自己的记录哈希校验日志。校验失败的行连同行号标为不完整，不会被跳过，后续各行照常读取。`list` 按最新已发布节点的 `ts_ms` 排序；`meta.json` 不含时间戳，因此还没有轮次的会话改用日志文件的修改时间。`export` 不调用模型，输出状态、启动路径、head、已发布谱系上执行过的命令及退出码、用量和最后一条回答：JSON 输出是确定的，`-f md` 输出 Markdown 报告。`complete` 仅在恢复流程会接受该会话时为真，恢复时丢弃的残缺尾行仍列入 `incomplete`，但 `complete` 仍为真。`meta.json` 无法读取时以 `meta_error` 报告。`hanu session rm` 和 `prune --older DURATION` 从检查到删除全程持有日志的排他锁，即运行中的 Hanu 持有的那把锁，因此运行中的会话不会被删除；没有日志的目录（仍在启动的会话）也不会被删除。`prune` 只处理名称是合法会话 ID 的目录，并在持锁后重新读取最近活动。`-n NAME` 把至多 64 字节、首尾不是空格的可打印文本写入可选的 `name` 文件，`/rename` 用同一规则；`--session-id ID` 为新会话指定 ID，规则与 `--resume` 的 ID 相同。两者都不改动 `session.jsonl` 或 `meta.json`。
@@ -257,7 +265,7 @@ headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。
 - **Headless JSON 轮次**：控制器独占 `Runtime.run` 和 `drainCommands`，重置本轮用量并编号。一批结束时，控制器取出队首的 Steering，让迟到的输入仍可并入本轮。控制器持输入锁写入 `result` 并清除活动标记。待执行的导航在此之后按序处理，`reconciled` 晚于 `result`。
 - **后台**：同一邮箱锁保护四位就绪掩码与四个期望 token，旧代际在置位前拒绝。worker 不操作 Store 或 UI，只敲非阻塞 wake 管道。前台 owner 或其退出后接管的 UI 在闭合安全点锁外 join、发布并释放槽，不占前台终态队列。真正换头与退出先停前台，丢弃未发布计划，再在旧分支取消并结算后台，失败不换头。`/segment` 和前台取消不杀后台。
 - **自动唤醒**：仅交互式 Advisor 在成功发布真实、非空白的人类输入（含首题、`/skill` 展开或 steering）后武装。新结算批至少含一个非取消结果才可产生唤醒提示；单个提示绑定控制代际、已发布 head 和末项 ID，同代合并，不排队。退出、取消、导航、未知副作用优先于人类输入，其次是原有工具跟进，最后才是新唤醒。任何请求若已包含该批就消费提示。空闲时和开 Guard 前复核控制、head、凭据和额度；只有一个 owner 能发送。
-- **会话额度**：Meta 的 `auto_used`（原生整数 0..6）和 `auto_tripped`（布尔）缺省为 0、false，修尾前严格校验。只在成功发布人类轮的同一次 Meta 写入中重置两者，清空进程内快退窗。显式后台起因在 `begin` 中按逻辑请求预扣一次，之后才签发 Ticket；传输重试共用 Guard，失败或取消不退款。自动轮的工具跟进也扣额，直到真实人类接管；人类轮本身的工具跟进不扣额，也不重置。
+- **会话额度**：Meta 的 `auto_used`（原生整数 0..6）和 `auto_tripped`（布尔）缺省为 0、false，修尾前严格校验。`--fork` 原样保留这两个值。只在成功发布人类轮的同一次 Meta 写入中重置两者，清空进程内快退窗。显式后台起因在 `begin` 中按逻辑请求预扣一次，之后才签发 Ticket；传输重试共用 Guard，失败或取消不退款。自动轮的工具跟进也扣额，直到真实人类接管；人类轮本身的工具跟进不扣额，也不重置。
 - **快退熔断**：按 `.awake` 单调完成时间排序；同一人类周期内，10,000 ms 滑窗中第 3 个不同任务耗时 ≤2,000 ms 即熔断，含正常/非零退出、信号、超时及明确启动失败（按 0 ms）。不计人控取消、未启动撤销、重复通知、证据缺失和重置前已完成的迟到项。随结算结果原子锁存，连本次自动发送也抑制；不靠冷却、换头或重启解锁。
 - **两层围栏**：取消、`/rewind`、`/branch`、`/clear`、`/segment` 等导航推进 runtime 的 **Epoch**，使旧发送凭证失效。普通重试仍在同一 Epoch，只换 **Ticket generation**；预览/结束/唤醒都带相应的 key，发送前再检查 Ticket。磁盘上的草稿另由 store 的事务 epoch 隔离。
 - **换头**：先停模型/退避任务、回收已启动的 Bash 进程组。只接受已发布的批边界；要结清 intent 必须有本代已返回的全部结果。`selectHead` 原子发布新引用，恢复闭合上下文、cwd 和导出环境。`reconcileTo` 在任何可失败的前端通知前重置链路、清理 Steering（交互取消改为停放）、同步 meter，再报告 cwd/分支/`.idle`。`--resume` 则从磁盘恢复同一条谱系，并以新链路启动。
@@ -419,7 +427,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 
 `--json-events` 从管道或文件读取到 EOF，不读取终端 stdin。stdin 为终端且指定 `-p` 时，首轮结束后退出。
 
-首行 `{"start":{...}}` 报告协议版本、程序版本、会话 ID、模型、推理强度、角色和恢复状态。启动失败只输出 `start_error`，例如 `{"start_error":{"schema":2,"code":"MissingCredential","message":"missing credential; no request sent"}}`。`-p PROMPT` 立即启动首轮。各轮共用一个会话，可沿用同一 WS 段。写入 `result` 即结束本轮，导航和空闲状态在此之后。读到 EOF 后，Hanu 完成本轮，再按顺序处理队列；控制命令不产生 `result`。
+首行 `{"start":{...}}` 报告协议版本、程序版本、会话 ID、模型、推理强度、角色和恢复状态。用 `--fork` 启动时，`resumed` 为 `true`，`forked_from` 为原会话 SID。其他启动方式下 `forked_from` 为 `null`，包括以后恢复该副本时。启动失败只输出 `start_error`，例如 `{"start_error":{"schema":2,"code":"MissingCredential","message":"missing credential; no request sent"}}`。`-p PROMPT` 立即启动首轮。各轮共用一个会话，可沿用同一 WS 段。写入 `result` 即结束本轮，导航和空闲状态在此之后。读到 EOF 后，Hanu 完成本轮，再按顺序处理队列；控制命令不产生 `result`。
 
 空闲时，接收用户消息即预定下一轮，无需等控制器启动。紧随其后的取消请求会取消该轮，用户消息则作为该轮的 Steering。
 
@@ -481,7 +489,7 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 
 | # | 绕过 / 边界场景 | 闭合策略 |
 |---|---|---|
-| 0 | 崩溃后前台未决 intent 或无本地所有权的 `pending_bg` | `EffectsUnknown` 禁止发送、换头和重跑；不从 staging、未发布行、PID 或日志猜测终态。`start` 报告 `unknown_effects` / `unknown_bg` 和 `auto_rerun:false`。受阻轮次报告 `effects_unknown:true`；若为最后一轮，退出 `4`。核实外部进程与工作区后，`/ack-effects` 清除两类未知、推进 epoch，不改 head、不撤销。已发布结果不重复结算。 |
+| 0 | 崩溃后前台未决 intent 或无本地所有权的 `pending_bg` | 有未决操作或结果未知时，`--fork` 拒绝复制，即使原会话还在运行。`EffectsUnknown` 禁止发送、换头和重跑；不从 staging、未发布行、PID 或日志猜测终态。`start` 报告 `unknown_effects` / `unknown_bg` 和 `auto_rerun:false`。受阻轮次报告 `effects_unknown:true`；若为最后一轮，退出 `4`。核实外部进程与工作区后，`/ack-effects` 清除两类未知、推进 epoch，不改 head、不撤销。已发布结果不重复结算。 |
 | 1 | 子进程用 `setsid` 等方式显式脱离 PGID | 首版自由允许自主后台；PGID 回收覆盖所有未显式脱离的子孙树，不误杀宿主机其他进程。 |
 | 2 | `/rewind` 不回滚工作区 Git/文件 | 仅回退 `EventTree`、`working/context.jsonl`、`ShellSnapshot` 与 WS 链，弹窗明示不改工作区文件。 |
 | 3 | WS/SSE 半流断连（已有部分输出/参数） | 默认 `retry_on_midstream_drop = false`：落盘 `model_turn(status = .incomplete)`，不静默重复副作用；即使开启也仅允许在尚未发出工具调用副作用时丢弃半轮后重试。 |
@@ -489,7 +497,7 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | 5 | 模型写坏 `working/context.jsonl` 或孤立 `call_id` | 仅在闭合历史上校验，失败留 `.rejected` 并回滚，诊断回传模型自修正。 |
 | 6 | 命令覆盖或清除 `EXIT` trap，或 `exec` 绕过状态捕获 | 正常尾声不另采集；未得到完整捕获时保持上一有效 `ShellSnapshot`，绝不污染 `$?` 与输出。 |
 | 7 | 非导出局部 shell 变量/函数不跨轮保留 | 仅持久化 `cwd` 与导出环境变量（`export`/`PATH`/`.venv`），防止 completion 函数膨胀快照。 |
-| 8 | 借重启、换头、本地控制或伪造可编辑历史补额度 | 计数与闩锁不随谱系移动。不从历史、轮数或空闲状态重建授权；启动及 `--resume` 均未武装。`/cancel`、`/segment`、导航、退出、提供方终局错误清除提示并解除武装；查看 `/bg`、`/theme`、`/retry`、`/ack-effects` 等均不补额。 |
+| 8 | 借重启、复制会话、换头、本地控制或伪造可编辑历史补额度 | `--fork` 不补额度，也不解除熔断。计数与闩锁不随谱系移动。不从历史、轮数或空闲状态重建授权；启动及 `--resume` 均未武装。`/cancel`、`/segment`、导航、退出、提供方终局错误清除提示并解除武装；查看 `/bg`、`/theme`、`/retry`、`/ack-effects` 等均不补额。 |
 | 9 | 运行硬限制 | 不额外调用模型。收到用量前，最后一次请求可能已超支。本地限制只能尽力执行，不能防篡改。需要严格限额时，请在网关设置预算。 |
 | 10 | worker 凭据 | 用户单独指定 worker 密钥。所有 Bash 命令都能读取它。过滤环境变量不能替代沙箱。Bash 子进程仍可通过 Linux 的 `/proc/<pid>/environ` 或 macOS 的 `ps` 读取父进程的环境变量。如果模型把 worker 密钥复制到另一个导出的变量中，会话就会把该值记录在 `env_delta` 中。 |
 
