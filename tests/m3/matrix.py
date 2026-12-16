@@ -185,13 +185,14 @@ def legacy_ref(sd, blob, item):
     digest = hashlib.sha256(raw)
     (sd / 'blobs' / digest.hexdigest()).write_bytes(raw)
     journal = sd / 'session.jsonl'
-    root, batch = journal.read_bytes().splitlines()
+    root, batch, files = journal.read_bytes().splitlines()
+    assert json.loads(files)['turn_files']['head'] == json.loads(batch)['nodes'][-1]['id']
     record = json.loads(batch)
     turn, = events(record['nodes'], 'model_turn')
     turn['opaque_blobs'] = [{'digest': list(digest.digest())}]
     nodes = json.dumps(record['nodes'], separators=(',', ':')).encode()
     record['hash'] = hashlib.sha256(nodes).hexdigest()
-    journal.write_bytes(root + b'\n' + json.dumps(record).encode() + b'\n')
+    journal.write_bytes(b'\n'.join((root, json.dumps(record).encode(), files, b'')))
     path = sd / 'working/context.jsonl'
     ctx = path.read_bytes().replace(blob.name.encode(), digest.hexdigest().encode())
     path.write_bytes(ctx)

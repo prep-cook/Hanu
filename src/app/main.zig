@@ -291,6 +291,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
         };
     }
     const opts: runtime.Options = .{
+        .record_files = runtime.Session.appendTurnFiles,
         .interactive = interactive,
         .link = .{
             .api = cfg.api,

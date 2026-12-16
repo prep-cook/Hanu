@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, answer, complete, exe, outputs, project, setup, tool, wait
+from fixture import Lab, answer, complete, exe, locate, outputs, project, setup, tool, wait
 
 
 setup()
@@ -195,19 +195,29 @@ with Lab('slow-export', lambda *_: ([complete('one', tool('stop', 'true'))], Fal
     assert changed['truncated'] and len(changed['paths']) == 200
     assert changed['paths'][-1]['path'] == f'file{199:050d}'
     assert r"a\|'b c" in pathlib.Path(paths['md']).read_text()
-# A headless turn has no file consumer yet. Startup still sweeps abandoned scans.
+
+
+# Even without a handoff the journal consumes the turn scan. Keep the turn
+# open until discovery starts, so cancellation cannot race the marker.
+def scan_reply(*_):
+    wait((project / 'turn-scan').exists, 'turn discovery', timeout=30)
+    return [complete('end', answer('ok'))], False
+
+
 (project / '.git').mkdir()
 scratch = pathlib.Path(f'/tmp/hanu-diff-{os.geteuid()}')
 scratch.mkdir(mode=0o700, exist_ok=True)
 scratch /= os.urandom(16).hex()
 scratch.mkdir(mode=0o700)
 (scratch / 'repo').mkdir()
-with Lab('crash-scan', lambda *_: ([complete('end', answer('ok'))], False)) as lab:
+with Lab('crash-scan', scan_reply) as lab:
     fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        lab.cli(*args, '--no-handoff')
-        assert not (project / 'turn-scan').exists()
+        rows = lab.cli(*args, '--no-handoff', timeout=45)
+        result = rows[-1]['result']
+        journal = locate(result['session_id']) / 'session.jsonl'
+        assert json.loads(journal.read_bytes().splitlines()[-1])['turn_files']['head'] == result['head']
         assert (scratch / 'repo').is_dir()
     finally:
         os.close(fd)  # Simulate a crash: release the lock without cleaning up.
