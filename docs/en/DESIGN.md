@@ -211,7 +211,7 @@ The launch fingerprint includes `PATH` and `HOME` but excludes terminal, pane, w
 
 Hanu probes Git once in the launch directory when it creates or resumes a session. This applies to the TUI and headless mode, including `-c`, `--resume` and a `/resume` relaunch. `meta.json` keeps only the latest launch's `git_branch` (short name), `git_worktree` (absolute worktree root) and `git_common_dir` (absolute Git directory shared by the repository's worktrees).
 
-`git symbolic-ref` reads the branch even before the first commit. With a detached HEAD, the branch is empty. `git rev-parse` reads the paths independently, so they remain available with a detached HEAD. The commands share a 2-second deadline and each has a 64 KiB output limit. If a lookup fails, Hanu leaves the affected fields empty and continues. Turns and changes of directory do not refresh these fields.
+`git symbolic-ref` reads the branch even before the first commit. With a detached HEAD, the branch is empty. `git rev-parse` reads the paths independently, so they remain available with a detached HEAD. The commands share a 2-second deadline and each has a 64 KiB output limit; a command still running at the deadline gets `SIGKILL` before it is reaped, so one that ignores `SIGTERM` cannot hold the probe. If a lookup fails, Hanu leaves the affected fields empty and continues. Turns and changes of directory do not refresh these fields.
 
 `hanu session list -c git_branch` selects the saved Git branch. `hanu session show SID` and `hanu session export SID -f json` include all three fields. The `branch` column and the branch beside the working directory in the TUI header and footer refer to the conversation branch selected by `/branch`.
 
