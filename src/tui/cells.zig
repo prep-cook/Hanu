@@ -397,18 +397,20 @@ fn joins(b: *const Block) enum { call, pass, stop } {
             .not_started => .stop,
             else => .call,
         },
-        .thought, .effects, .background, .image, .stop => .pass,
+        .thought => .pass,
         .assistant => if (mem.trim(u8, b.doc.text.items, " \t\r\n").len == 0) .pass else .stop,
-        .user, .divider, .interruption, .summary, .header => .stop,
+        // A notice commits in order: the group before it must close.
+        .user, .divider, .interruption, .summary, .header, .effects, .background, .image, .stop => .stop,
     };
 }
 
 /// Mark runs of Bash calls with no assistant text between them. Thinking does
-/// not end a run; text, a user message, the turn summary or the end of the
-/// turn does. Outside the Ctrl+O view a run of two or more shows one line:
+/// not end a run; text, a user message, a notice, the turn summary or the end
+/// of the turn does. Outside the Ctrl+O view a run of two or more shows one line:
 /// its first call is the head, thinking and blank text inside it are hidden, and each call
 /// keeps only what `stepBody` shows. While `working`, the last run stays open;
-/// otherwise its last call is sealed so later calls start a new run.
+/// otherwise its last call is sealed so later calls start a new run. A group
+/// with a call still running stays open too: its line is not final.
 ///
 /// A head marked `expanded` keeps its run as single cells: the seam for an
 /// in-place toggle.
@@ -446,6 +448,7 @@ pub fn foldGroups(blocks: []Block, working: bool, fold: Fold) void {
 fn collapse(run: []Block, calls: usize, open: bool, fold: Fold) void {
     if (calls < 2 or fold == .expanded or run[0].expanded) return;
     var failed: usize = 0;
+    var running = false;
     var latest: []const u8 = "";
     for (run) |*b| {
         if (b.dropped) continue;
@@ -453,6 +456,7 @@ fn collapse(run: []Block, calls: usize, open: bool, fold: Fold) void {
             .bash => if (b.state != .queued) {
                 b.group.role = .member;
                 failed += @intFromBool(b.failure());
+                running = running or b.state == .running;
                 latest = b.cmd;
             },
             // Inside a run, text is blank.
@@ -460,7 +464,7 @@ fn collapse(run: []Block, calls: usize, open: bool, fold: Fold) void {
             else => {},
         }
     }
-    run[0].group = .{ .role = .head, .calls = calls, .failed = failed, .open = open, .hint = latest };
+    run[0].group = .{ .role = .head, .calls = calls, .failed = failed, .open = open or running, .hint = latest };
     run[run.len - 1].group.last = true;
 }
 

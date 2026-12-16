@@ -4242,6 +4242,34 @@ test "the end of a turn closes its group; the next turn's calls start another" {
     }
 }
 
+test "a notice closes the group before it, so both commit in order while the turn works" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try runCall(&ui, "a", "true", 0, "");
+    try runCall(&ui, "b", "true", 0, "");
+    try ui.update(.{ .published = @fromBackingInt(1) });
+    try ui.update(.{ .bg_list = "bg 1/4 · main\nslot 0 bg-1-1-1 ready" });
+    const rows = try committedRows(a, &ui, 60);
+    try t.expectEqualStrings("● Ran 2 shell commands (ctrl+o to expand)", rows[0]);
+    try t.expectEqualStrings("▸ bg 1/4 · main", rows[2]);
+    // A call still running keeps its group open: the line is not final yet.
+    try runCall(&ui, "c", "true", 0, "");
+    try ui.update(.{ .tool_call = .{ .call_id = "d", .args = .{ .command = "sleep 1" } } });
+    try ui.update(.{ .tool_started = "d" });
+    try ui.update(.{ .published = @fromBackingInt(2) });
+    try ui.update(.{ .bg_list = "bg 1/4 · main" });
+    try t.expectEqual(0, (try committedRows(a, &ui, 60)).len);
+    try ui.update(.{ .tool_summary = .{ .id = "d", .output = "", .code = 0, .failed = false, .bytes = 0, .ms = 5 } });
+    const after = try committedRows(a, &ui, 60);
+    try t.expectEqualStrings("● Ran 2 shell commands (ctrl+o to expand)", after[0]);
+    try t.expectEqualStrings("▸ bg 1/4 · main", after[2]);
+}
+
 test "an open group says Running, shows the latest command for at least 700 ms and the running call's last lines" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
