@@ -2108,7 +2108,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
             .active = active,
             .home_dir = prefs.home,
             .role = opts.identity.role,
-            .version = @import("build_info").version,
+            .version = @import("features").version,
             .model = opts.model,
             .effort = opts.reasoning_effort,
         },

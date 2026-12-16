@@ -43,6 +43,7 @@ pub const Failure = struct { status: u16 = 0, retry_at: ?i64 = null };
 const Request = struct {
     url: Text,
     limit: usize,
+    user_agent: Text,
     credential: union(enum) { aa: Text, bearer: struct { key: Text, headers: []const std.http.Header } },
 };
 
@@ -57,18 +58,19 @@ fn get(a: A, io: Io, req: Request, failure: *Failure) !Text {
     for (key) |b| if (b < 33 or b >= 127) return error.InvalidCredential;
     var headers: std.ArrayList(std.http.Header) = .empty;
     try headers.append(a, .{ .name = "Accept", .value = "application/json" });
+    var agent = req.user_agent;
     switch (req.credential) {
         .aa => try headers.append(a, .{ .name = "x-api-key", .value = key }),
         .bearer => |v| {
             for (v.headers) |h| try transport.validateHeader(h);
-            try headers.appendSlice(a, v.headers);
+            agent = try transport.appendExtraHeaders(a, &headers, v.headers, agent);
             try headers.append(a, .{ .name = "Authorization", .value = try a.print("Bearer {s}", .{key}) });
         },
     }
     var r = try client.request(.GET, try std.Uri.parse(req.url), .{
         .keep_alive = false,
         .redirect_behavior = .unhandled,
-        .headers = .{ .accept_encoding = .{ .override = "identity" } },
+        .headers = .{ .accept_encoding = .{ .override = "identity" }, .user_agent = .{ .override = agent } },
         .extra_headers = headers.items,
     });
     defer r.deinit();
@@ -167,7 +169,7 @@ fn model(a: A, v: V, key: Text) !Model {
     } };
 }
 
-pub fn gateway(a: A, io: Io, base: Text, id: ?Text, key: Text, headers: []const std.http.Header, failure: *Failure) ![]const Model {
+pub fn gateway(a: A, io: Io, base: Text, id: ?Text, key: Text, headers: []const std.http.Header, user_agent: Text, failure: *Failure) ![]const Model {
     var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer ar.deinit();
     const tmp = ar.allocator();
@@ -175,6 +177,7 @@ pub fn gateway(a: A, io: Io, base: Text, id: ?Text, key: Text, headers: []const 
     const bytes = try bounded(tmp, io, .{
         .url = url,
         .limit = 2 * 1024 * 1024,
+        .user_agent = user_agent,
         .credential = .{ .bearer = .{ .key = key, .headers = headers } },
     }, failure, 5000);
     const root = try parseObject(tmp, bytes);
@@ -235,7 +238,7 @@ fn count(v: V, max: u16) !u16 {
 }
 
 /// No data escapes to the caller until all pages have been checked.
-pub fn artificialAnalysis(a: A, io: Io, url: Text, key: Text, failure: *Failure) !Dataset {
+pub fn artificialAnalysis(a: A, io: Io, url: Text, key: Text, user_agent: Text, failure: *Failure) !Dataset {
     const deadline = Io.Clock.awake.now(io).toMilliseconds() + 24000;
     var variants: std.ArrayList(Variant) = .empty;
     var nested = false;
@@ -253,6 +256,7 @@ pub fn artificialAnalysis(a: A, io: Io, url: Text, key: Text, failure: *Failure)
         const bytes = try bounded(tmp, io, .{
             .url = target,
             .limit = @min(remaining, 4 * 1024 * 1024),
+            .user_agent = user_agent,
             .credential = .{ .aa = key },
         }, failure, @min(8000, deadline - Io.Clock.awake.now(io).toMilliseconds()));
         remaining -= bytes.len;

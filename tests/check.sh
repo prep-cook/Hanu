@@ -136,6 +136,7 @@ smoke "$headless"
 smoke "$tui"
 "$python" -IB tests/ci/session_git.py "$headless"
 "$python" -IB tests/ci/doc_links.py
+"$python" -IB tests/ci/user_agent.py "$headless"
 
 if [[ $os == Darwin ]]; then
     "$python" -IBu tests/ci/macos_smoke.py "$headless" "$tui"

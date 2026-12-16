@@ -588,6 +588,7 @@ pub const Input = struct {
     path: ?files.Path,
     base: Text,
     headers: []const std.http.Header,
+    user_agent: Text,
     aa_url: Text = catalog.aa_url,
     gateway_key: Text,
     aa_key: Text,
@@ -685,7 +686,7 @@ pub fn collect(a: A, io: Io, in: Input) !Result {
     var gr = gateway.reason();
     if (gateway == .get) {
         var failure: catalog.Failure = .{};
-        if (catalog.gateway(a, io, in.base, q.id, in.gateway_key, in.headers, &failure)) |rows| {
+        if (catalog.gateway(a, io, in.base, q.id, in.gateway_key, in.headers, in.user_agent, &failure)) |rows| {
             const at = seconds(io);
             if (q.id != null) try g.upsert(a, rows[0], at) else g = .{ .base_key = key, .list = .{ .fetched_at = at, .rows = rows } };
             g.reason = null;
@@ -708,7 +709,7 @@ pub fn collect(a: A, io: Io, in: Input) !Result {
     var ar = work.aa.reason();
     if (work.aa == .get) {
         var failure: catalog.Failure = .{};
-        if (catalog.artificialAnalysis(a, io, in.aa_url, in.aa_key, &failure)) |data| {
+        if (catalog.artificialAnalysis(a, io, in.aa_url, in.aa_key, in.user_agent, &failure)) |data| {
             aa.* = .{ .fetched_at = seconds(io), .variants = data.variants, .pages = data.pages };
         } else |err| {
             if (err == error.Canceled or err == error.OutOfMemory) return err;
@@ -768,11 +769,12 @@ pub const Report = struct {
     }
 };
 
-pub fn report(a: A, io: Io, cfg: config.Config, env: *const std.process.Environ.Map, q: Query) !Report {
+pub fn report(a: A, io: Io, cfg: config.Config, env: *const std.process.Environ.Map, q: Query, user_agent: Text) !Report {
     const res = try collect(a, io, .{
         .path = cfg.cache_dir,
         .base = cfg.urls.base,
         .headers = cfg.settings.extra_headers,
+        .user_agent = user_agent,
         .gateway_key = if (q.offline) "" else env.get(cfg.settings.api_key_env) orelse "",
         .aa_key = if (q.offline) "" else env.get(cfg.settings.aa_api_key_env) orelse "",
         .query = q,

@@ -13,6 +13,7 @@ pub const Result = union(enum) { completed: Usage, http_status: std.http.Status 
 
 pub const Options = struct {
     api: transport.Api,
+    user_agent: []const u8,
     headers: []const std.http.Header = &.{},
     effort: []const u8 = "medium",
     http_url: []const u8,
@@ -27,6 +28,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Result {
         .url = opts.http_url,
         .key = opts.key,
         .headers = opts.headers,
+        .user_agent = opts.user_agent,
         .mode = if (opts.wire == .ws) .ws else .sse,
         .policy = .{ .enabled = false, .max_attempts = 1 },
     });

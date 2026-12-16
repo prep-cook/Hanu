@@ -145,6 +145,7 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
         .path = .{ .root = home, .relative = ".cache/hanu" },
         .base = base,
         .aa_url = try aa.url(a),
+        .user_agent = "hanu/test",
         .headers = &.{.{ .name = "x-proxy", .value = "local" }},
         .query = .{},
         .directory = .empty,
@@ -229,7 +230,7 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
     try env.put(config.default_aa_env, aa_secret);
     const cfg = try config.resolve(a, io, tmp.dir, &env, &.{}, .models);
     var out: Io.Writer.Allocating = .init(a);
-    const r = try config.models.report(a, io, cfg, &env, .{ .offline = true });
+    const r = try config.models.report(a, io, cfg, &env, .{ .offline = true }, "hanu/test");
     try t.expectEqual(0, r.code());
     try r.writeJson(&out.writer);
     for ([_]Text{ gateway_secret, aa_secret, "astra-mini" }) |marker| try t.expect(std.mem.find(u8, out.written(), marker) == null);
@@ -256,6 +257,7 @@ fn peerInput(a: std.mem.Allocator, dir: Io.Dir, g: *Peer, aa: *Peer) !config.mod
         .path = .{ .root = try dir.realPathFileAlloc(io, ".", a), .relative = ".cache/hanu" },
         .base = try g.url(a),
         .aa_url = try aa.url(a),
+        .user_agent = "hanu/test",
         .headers = &.{.{ .name = "x-proxy", .value = "local" }},
         .query = .{},
         .directory = .empty,
@@ -364,9 +366,9 @@ test "bounded GET interrupts a slow gateway head and an incomplete AA body" {
     var second = try io.concurrent(Peer.serve, .{ &aa, 1, .ok });
     defer _ = second.cancel(io) catch {};
     var failure: catalog.Failure = .{};
-    try t.expectError(error.Timeout, catalog.gateway(a, io, try g.url(a), null, gateway_secret, &.{.{ .name = "x-proxy", .value = "local" }}, &failure));
+    try t.expectError(error.Timeout, catalog.gateway(a, io, try g.url(a), null, gateway_secret, &.{.{ .name = "x-proxy", .value = "local" }}, "hanu/test", &failure));
     try first.cancel(io);
-    try t.expectError(error.Timeout, catalog.artificialAnalysis(a, io, try aa.url(a), aa_secret, &failure));
+    try t.expectError(error.Timeout, catalog.artificialAnalysis(a, io, try aa.url(a), aa_secret, "hanu/test", &failure));
     try second.cancel(io);
 }
 
@@ -380,7 +382,7 @@ const Output = struct {
 
 fn query(a: std.mem.Allocator, cfg: config.Config, env: *const std.process.Environ.Map, q: config.models.Query, code: u8) !Output {
     var out: Io.Writer.Allocating = .init(a);
-    const r = try config.models.report(a, io, cfg, env, q);
+    const r = try config.models.report(a, io, cfg, env, q, "hanu/test");
     try t.expectEqual(code, r.code());
     try r.writeJson(&out.writer);
     const reply = try std.json.parseFromSliceLeaky(Output, a, out.written(), .{ .ignore_unknown_fields = true });

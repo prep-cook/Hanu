@@ -4,6 +4,7 @@ const runtime = @import("hanu_runtime");
 const output = @import("output.zig");
 const Role = runtime.Role;
 const version = @import("features").version;
+pub const user_agent = "hanu/" ++ version;
 
 const Text = []const u8;
 const Writer = std.Io.Writer;

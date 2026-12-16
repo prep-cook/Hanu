@@ -46,7 +46,7 @@ def main():
             # Two-line entries: the title, then the facts dim below.
             at = next(i for i, line in enumerate(lines) if 'SECOND' in line)
             assert lines[at] == '    SECOND' and lines[at + 1].startswith('    now · ') and lines[at + 1].endswith('current'), lines[at:at + 2]
-            at = next(i for i, line in enumerate(lines) if 'alpha' in line)
+            at = next(i for i, line in enumerate(lines) if line.strip(' ❯') == 'alpha')
             assert lines[at] == '  ❯ alpha' and lines[at + 1].startswith('    now · '), lines[at:at + 2]
             assert lines[-2:] == ['  space to preview · enter to resume · ctrl+a to show all projects · ctrl+b to only show current branch',
                                   '  ctrl+w to show all worktrees · ctrl+r to rename · esc to close'], lines[-2:]
