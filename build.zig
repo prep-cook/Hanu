@@ -88,15 +88,16 @@ pub fn build(b: *Build) void {
     b.step("run", "Run hanu").dependOn(&run.step);
 }
 
-/// Use the release version, or the commit before the first
-/// release, or `unknown` outside a Git checkout.
+/// A final release prints its version alone. A pre-release such as
+/// `0.1.0-alpha` adds the build commit as SemVer build metadata
+/// (`0.1.0-alpha+08e6e91`), or nothing outside a Git checkout.
 fn revision(b: *Build) []const u8 {
     const release: []const u8 = @import("build.zig.zon").version;
-    if (!std.mem.eql(u8, release, "0.0.0")) return release;
+    if (std.mem.indexOfScalar(u8, release, '-') == null) return release;
     var code: u8 = 0;
-    const out = b.runAllowFail(&.{ "git", "-C", b.root.toString(b.allocator) catch return "unknown", "rev-parse", "--short", "HEAD" }, &code, .ignore) catch return "unknown";
+    const out = b.runAllowFail(&.{ "git", "-C", b.root.toString(b.allocator) catch return release, "rev-parse", "--short", "HEAD" }, &code, .ignore) catch return release;
     const hash = std.mem.trim(u8, out, " \n");
-    return if (hash.len == 0) "unknown" else hash;
+    return if (hash.len == 0) release else b.fmt("{s}+{s}", .{ release, hash });
 }
 
 fn layer(b: *Build, comptime root: []const u8, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *Module {
