@@ -2018,9 +2018,10 @@ test "turn files fork retains both branches behind the tip, not a torn tail or t
     _ = try s.selectHead("main", main, null);
     const pinned = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
     const prefix = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
-    for ([_][]const u8{ "torn", "advanced" }, 0..) |name, i| {
-        if (i != 0) {
-            try s.journal.setLength(t.io, prefix.len);
+    for ([_][]const u8{ "torn", "unparseable", "advanced" }, 0..) |name, i| {
+        try s.journal.setLength(t.io, prefix.len);
+        if (i == 1) try s.journal.writePositionalAll(t.io, "\x00\x00\x00\n", prefix.len);
+        if (i == 2) {
             const next = (try s.commit(try s.begin(a, .human), &turn, 3)).head;
             try s.appendTurnFiles(.{ .head = next });
             try fs.atomic(t.io, s.dir, "meta.json", pinned);

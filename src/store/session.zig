@@ -556,7 +556,11 @@ fn scanJournal(s: *Session, a: A, until: ?m.NodeId, copy: ?Io.File) !Scan {
             if (len > max_record - line.items.len) return error.RecordTooLarge;
             try line.appendSlice(a, rest[0..len]);
             if (lf == null) break;
-            const r = try Record.parse(s.resident.allocator(), line.items);
+            const r = Record.parse(s.resident.allocator(), line.items) catch |err| {
+                // Beyond the pinned tip only recognizable annotations belong to the fork.
+                if (trailing and err != error.OutOfMemory) return .{ .end = offset, .good = good };
+                return err;
+            };
             if (trailing and r.nodes.len != 0) return .{ .end = offset, .good = good };
             try s.ingest(r, line.items.len);
             if (copy) |file| {
