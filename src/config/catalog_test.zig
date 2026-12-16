@@ -232,7 +232,7 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
     var out: Io.Writer.Allocating = .init(a);
     const r = try config.models.report(a, io, cfg, &env, .{ .offline = true }, "hanu/test");
     try t.expectEqual(0, r.code());
-    try r.writeJson(&out.writer);
+    try r.writeJson(&out.writer, r.rows);
     for ([_]Text{ gateway_secret, aa_secret, "astra-mini" }) |marker| try t.expect(std.mem.find(u8, out.written(), marker) == null);
     for ([_]Text{ "\"level\":\"max\"", "\"level\":\"none\"", "\"supported\":null", "\"context_window\":null" }) |value| try t.expect(std.mem.find(u8, out.written(), value) != null);
     try g.quiet();
@@ -384,7 +384,7 @@ fn query(a: std.mem.Allocator, cfg: config.Config, env: *const std.process.Envir
     var out: Io.Writer.Allocating = .init(a);
     const r = try config.models.report(a, io, cfg, env, q, "hanu/test");
     try t.expectEqual(code, r.code());
-    try r.writeJson(&out.writer);
+    try r.writeJson(&out.writer, r.rows);
     const reply = try std.json.parseFromSliceLeaky(Output, a, out.written(), .{ .ignore_unknown_fields = true });
     try t.expectEqual(1, reply.version);
     try t.expectEqualDeep(q.id, reply.query);

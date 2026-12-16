@@ -333,32 +333,16 @@ fn model(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     const a = cx.arena;
     const cfg = try config.resolve(a, cx.io, .cwd(), cx.env, args.flags, .{ .purpose = .models, .diagnostic = cx.config_diagnostic });
     const r = try config.models.report(a, cx.io, cfg, cx.env, args.query, cli.user_agent);
+    const json = (args.format orelse .table) == .json;
+    if (json and args.columns.len == 0) {
+        try r.writeJson(cx.out, r.rows);
+        return r.code();
+    }
     const rows = try a.alloc([]const Cell, r.rows.len);
     for (r.rows, rows) |row, *cells| cells.* = try modelCells(a, row);
-    if ((args.format orelse .table) == .json) {
-        if (args.columns.len == 0) {
-            try r.writeJson(cx.out);
-            return r.code();
-        }
-        // The same envelope as without -c; only each model is trimmed.
-        var s: std.json.Stringify = .{ .writer = cx.out };
-        try s.beginObject();
-        try s.objectField("version");
-        try s.write(1);
-        try s.objectField("query");
-        try s.write(r.query);
-        try s.objectField("sources");
-        try s.write(r.sources);
-        try s.objectField("models");
-        try s.beginArray();
-        for (rows) |row| try output.object(&s, args.columns, try output.pick(a, &cli.model_columns, row, args.columns));
-        try s.endArray();
-        try s.objectField("warnings");
-        try s.write(r.warnings);
-        try s.objectField("error");
-        try s.write(r.problem);
-        try s.endObject();
-        try cx.out.writeByte('\n');
+    if (json) {
+        for (rows) |*row| row.* = try output.pick(a, &cli.model_columns, row.*, args.columns);
+        try r.writeJson(cx.out, output.JsonRows{ .columns = args.columns, .rows = rows });
         return r.code();
     }
     try r.writeSources(cx.err);

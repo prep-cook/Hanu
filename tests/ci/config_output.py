@@ -22,3 +22,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert result.stdout == (golden / name).read_bytes(), (args, result.stdout)
 
     check('config-show.txt', 'config', 'show')
+    check('model-list.json', 'model', 'list', '--offline', '-f', 'json')
+    check('model-columns.json', 'model', 'list', '--offline', '-f', 'json', '-c', 'notes', '-c', 'id')
+    check('model-columns.txt', 'model', 'list', '--offline', '-c', 'notes', '-c', 'id')
+    check('model-show.json', 'model', 'show', 'other', '--offline', '-f', 'json')
+    check('model-show.txt', 'model', 'show', 'other', '--offline')

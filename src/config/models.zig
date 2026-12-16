@@ -746,13 +746,13 @@ pub const Report = struct {
         return if (eq(u8, err, "MissingCredential")) 77 else 1;
     }
 
-    /// The versioned envelope scripts read; `models` holds whole rows.
-    pub fn writeJson(r: Report, w: *Io.Writer) !void {
+    /// The versioned envelope scripts read; `models` holds the selected rows and columns.
+    pub fn writeJson(r: Report, w: *Io.Writer, rows: anytype) !void {
         try std.json.Stringify.value(.{
             .version = 1,
             .query = r.query,
             .sources = r.sources,
-            .models = r.rows,
+            .models = rows,
             .warnings = r.warnings,
             .@"error" = r.problem,
         }, .{}, w);
