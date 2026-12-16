@@ -949,12 +949,16 @@ pub fn restore(s: *View, r: *rt) !void {
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
     const a = ar.allocator();
+    // One journal record at a time: the cell keeps its own copy.
+    var record = std.heap.ArenaAllocator.init(s.a);
+    defer record.deinit();
     for (try r.session.tree().lineage(a, r.session.meta.head)) |node| {
         try s.includeUsage(node);
         if (node.kind == .context_edit) {
             try s.update(.{ .context_edited = try r.session.editSummary(node.id) });
         } else try s.restoreNode(a, node.kind);
-        if (try journalFiles(a, r, node.id)) |value| try s.appendFiles(value);
+        defer _ = record.reset(.retain_capacity);
+        if (try journalFiles(record.allocator(), r, node.id)) |value| try s.appendFiles(value);
     }
     s.budget = r.budget;
     s.batch_start = s.calls.items.len;
@@ -3926,3 +3930,86 @@ test "turn files: a /rewind to the running batch's head shows the files after th
     try t.expect(rowOf(rows, "Editing.").? < stop and stop < files);
 }
 
+/// Tracks the live and peak bytes of a child allocator.
+const Peak = struct {
+    child: A,
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(p: *Peak) A {
+        return .{ .ptr = p, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn grow(p: *Peak, old: usize, new: usize) void {
+        p.live = p.live - old + new;
+        p.peak = @max(p.peak, p.live);
+    }
+    fn alloc(ctx: *anyopaque, len: usize, al: mem.Alignment, ra: usize) ?[*]u8 {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        const out = p.child.rawAlloc(len, al, ra) orelse return null;
+        p.grow(0, len);
+        return out;
+    }
+    fn resize(ctx: *anyopaque, buf: []u8, al: mem.Alignment, len: usize, ra: usize) bool {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        if (!p.child.rawResize(buf, al, len, ra)) return false;
+        p.grow(buf.len, len);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, buf: []u8, al: mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        const out = p.child.rawRemap(buf, al, len, ra) orelse return null;
+        p.grow(buf.len, len);
+        return out;
+    }
+    fn free(ctx: *anyopaque, buf: []u8, al: mem.Alignment, ra: usize) void {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        p.child.rawFree(buf, al, ra);
+        p.grow(buf.len, 0);
+    }
+};
+
+test "turn files: a restore holds one journal record at a time" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    const opts: rt.Options = .{
+        .interactive = true,
+        .identity = .{ .role = .agent },
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    };
+    // Sixteen turns, each with a record of 150 long paths (about 40 KiB).
+    var files: [150]m.TurnFiles.File = undefined;
+    for (&files, 0..) |*f, i| f.* = .{ .path = try a.print("src/{d:0>200}.zig", .{i}), .status = .M, .added = 1, .deleted = 1 };
+    var record: usize = 0;
+    {
+        var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+        defer r.deinit();
+        for (0..16) |_| {
+            const turn = try r.session.commit(try r.session.begin(a, .human), &.{
+                .{ .user_message = .{ .text = "edit" } },
+                .{ .model_turn = .{ .model = "m", .assistant_text = "Edited." } },
+            }, 1);
+            try r.session.appendTurnFiles(.{ .head = turn.head, .files = &files });
+            record = r.session.turn_files.get(turn.head).?.len;
+        }
+    }
+    var peak: Peak = .{ .child = t.allocator };
+    var ui: View = .{ .a = peak.allocator(), .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, true, .{});
+    defer r.deinit();
+    try ui.restore(&r);
+    var shown: usize = 0;
+    for (ui.blocks.items) |b| shown += @intFromBool(b.files != null);
+    try t.expectEqual(16, shown);
+    // Beyond what the view keeps, a restore needs about one record, not sixteen.
+    const transient = peak.peak - peak.live;
+    try t.expect(transient < 4 * record);
+}
