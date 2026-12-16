@@ -404,7 +404,9 @@ pub fn headerRows(width: u16) u16 {
 }
 
 const chick_min = 40;
-const head_text_x = 11;
+/// The chick starts at the same indent as panel bodies, so it never touches the edge.
+const head_chick_x = 2;
+const head_text_x = head_chick_x + 8 + 3;
 
 /// Paint row `j` of the cell at `y`. The window is the cell's full width.
 pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
@@ -486,7 +488,7 @@ fn paintHeader(c: Ctx, w: v.Window, y: u16, j: usize) !void {
         return;
     }
     if (j >= theme.chick_rows) return;
-    theme.chick(pal, w, y, j);
+    theme.chick(pal, theme.strip(w, head_chick_x, 8), y, j);
     const text = theme.strip(w, head_text_x, w.width -| head_text_x);
     switch (j) {
         0 => {

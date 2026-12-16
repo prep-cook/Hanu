@@ -2562,13 +2562,18 @@ test "header cell: the chick and three lines, one line when narrow" {
     const w = try testWindow(a, 108, 8);
     try ui.transcript(a, w, 0);
     for ([_][]const u8{ "Hanu 1d1fc56", "fixture · high effort", "/repo (topic)" }, 0..) |want, y| {
-        try t.expectEqualStrings(want, try rowText(a, theme.strip(w, 11, 97), @intCast(y)));
+        try t.expectEqualStrings(want, try rowText(a, theme.strip(w, 13, 95), @intCast(y)));
     }
-    try t.expect(w.readCell(11, 0).?.style.bold);
-    try t.expectEqual(pal.muted, w.readCell(16, 0).?.style.fg);
+    try t.expect(w.readCell(13, 0).?.style.bold);
+    try t.expectEqual(pal.muted, w.readCell(18, 0).?.style.fg);
+    // The chick keeps a two-column margin from the left edge.
+    for (0..3) |y| for (0..2) |x| {
+        const g = w.readCell(@intCast(x), @intCast(y)).?.char.grapheme;
+        try t.expect(g.len == 0 or mem.eql(u8, g, " "));
+    };
     // Every chick pixel uses a palette role; nothing paints a background of its own.
     var painted: usize = 0;
-    for (0..3) |y| for (0..8) |x| {
+    for (0..3) |y| for (2..10) |x| {
         const cell = w.readCell(@intCast(x), @intCast(y)).?;
         if (mem.eql(u8, cell.char.grapheme, " ") or cell.char.grapheme.len == 0) continue;
         painted += 1;
@@ -2584,7 +2589,7 @@ test "header cell: the chick and three lines, one line when narrow" {
     try t.expectEqualStrings("", try rowText(a, narrow, 1));
     ui.role = .advisor;
     try ui.transcript(a, w, 0);
-    try t.expect(mem.startsWith(u8, try rowText(a, theme.strip(w, 11, 97), 0), "Hanu Advisor 1d1fc56"));
+    try t.expect(mem.startsWith(u8, try rowText(a, theme.strip(w, 13, 95), 0), "Hanu Advisor 1d1fc56"));
 }
 
 test "cells: ❯ user bar, ◆ answer without a caption, ◇ folded thought and a dim turn summary" {
