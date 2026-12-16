@@ -67,4 +67,12 @@ pub const strings: Strings = .{
         .missing = "not found",
         .quit = "q close",
     },
+    .activity = .{
+        .ran_one = "Ran N shell command",
+        .ran_many = "Ran N shell commands",
+        .running_one = "Running N shell command",
+        .running_many = "Running N shell commands",
+        .failed = "N failed",
+        .expand = "ctrl+o to expand",
+    },
 };

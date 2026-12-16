@@ -21,6 +21,20 @@ pub const Strings = struct {
     help: []const u8,
     /// The /help footer and find line. Other viewers show the English table.
     viewer: Viewer,
+    /// Grouped Bash calls in the transcript.
+    activity: Activity,
+};
+
+/// `N` stands for a count and stays as written; the code puts the number in
+/// its place. English has a singular and a plural form, Chinese one form for
+/// both. The code adds the `…` and the ` · ` separators.
+pub const Activity = struct {
+    ran_one: []const u8,
+    ran_many: []const u8,
+    running_one: []const u8,
+    running_many: []const u8,
+    failed: []const u8,
+    expand: []const u8,
 };
 
 /// Key hints first, then find states.

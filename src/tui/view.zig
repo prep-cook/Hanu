@@ -45,6 +45,9 @@ const Followed = struct { id: ?m.task.Id = null, raw: std.ArrayList(u8) = .empty
 /// A background task's command, kept after its slot settles.
 pub const Title = struct { id: m.task.Id, command: [160]u8 };
 
+/// An open group's hint keeps a command on screen at least this long.
+pub const hint_ms = 700;
+
 a: A,
 io: Io,
 host: []const u8,
@@ -141,6 +144,8 @@ session_dir: ?Io.Dir = null,
 tails: [4]Tail = @splat(.{}),
 followed: Followed = .{},
 titles: std.ArrayList(Title) = .empty,
+/// The call an open group's hint shows, and since when.
+hint_call: struct { serial: usize = 0, at: i64 = 0 } = .{},
 
 pub fn links(s: *View) Doc.Links {
     return .{ .a = s.a, .pool = s.borrowed_links orelse &s.link_pool, .host = s.host, .cwd = s.cwd.items };
@@ -665,6 +670,7 @@ pub fn update(s: *View, e: rt.Report) !void {
                 s.began = s.now();
                 s.turn_start = s.calls.items.len;
             }
+            if (prev == .working and st != .working) s.sealLast();
             if (st == .done) {
                 // Render the actual calls, not a rewrite of the runtime's wire message.
                 var issues: std.enums.EnumArray(Issue, usize) = .initFill(0);
@@ -1000,7 +1006,7 @@ fn committable(s: *const View, i: usize) bool {
     if (lineage and i >= s.published_upto) return false;
     return switch (b.kind) {
         .assistant, .thought => !b.staged,
-        .bash => b.finished() or b.state == .not_started,
+        .bash => (b.finished() or b.state == .not_started) and !(b.group.role == .head and b.group.open),
         else => true,
     };
 }
@@ -1010,6 +1016,7 @@ fn committable(s: *const View, i: usize) bool {
 pub fn commitInto(s: *View, a: A, win: v.Window) !u16 {
     var c = s.cellCtx(a, s.now());
     c.fold = .committed;
+    s.regroup(.committed);
     var y: u16 = 0;
     while (y < win.height and s.commit.block < s.blocks.items.len) {
         const i = s.commit.block;
@@ -1029,8 +1036,50 @@ pub fn commitInto(s: *View, a: A, win: v.Window) !u16 {
 }
 
 /// Whether a commit is waiting.
-pub fn committing(s: *const View) bool {
+pub fn committing(s: *View) bool {
+    s.regroup(.committed);
     return s.commit.block < s.blocks.items.len and s.committable(s.commit.block);
+}
+
+/// Group runs of Bash calls for `fold`. See `cells.foldGroups`.
+fn regroup(s: *View, fold: cells.Fold) void {
+    cells.foldGroups(s.blocks.items, s.status == .working, fold);
+}
+
+/// The turn has ended: its last call closes its group, so a later turn's
+/// calls never join a group already committed.
+fn sealLast(s: *View) void {
+    var it = mem.reverseIterator(s.calls.items);
+    while (it.next()) |i| {
+        const b = &s.blocks.items[i];
+        if (b.state == .queued) continue;
+        b.sealed = true;
+        return;
+    }
+}
+
+/// Keep an open group's hint on one call for at least `hint_ms`, then show
+/// the latest.
+fn holdHint(s: *View, tick: i64) void {
+    for (s.blocks.items, 0..) |*head, i| {
+        if (head.group.role != .head or !head.group.open) continue;
+        var latest: ?*const Block = null;
+        var held: ?*const Block = null;
+        for (s.blocks.items[i..]) |*b| {
+            if (b.kind == .bash and b.group.role != .none) {
+                latest = b;
+                if (b.serial == s.hint_call.serial) held = b;
+            }
+            if (b.group.last) break;
+        }
+        const newest = latest orelse return;
+        if (held == null or (held != newest and tick - s.hint_call.at >= hint_ms)) {
+            s.hint_call = .{ .serial = newest.serial, .at = tick };
+            held = newest;
+        }
+        head.group.hint = held.?.cmd;
+        return;
+    }
 }
 
 /// Paint the cells not yet committed, bottom-anchored in `win`, one column
@@ -1040,6 +1089,8 @@ fn liveCells(s: *View, a: A, win: v.Window, tick: i64) !u16 {
     if (win.height == 0 or win.width == 0) return 0;
     var c = s.cellCtx(a, tick);
     c.fold = .live;
+    s.regroup(.live);
+    s.holdHint(tick);
     const w = theme.strip(win, 0, win.width -| 1);
     const blocks = s.blocks.items[@min(s.commit.block, s.blocks.items.len)..];
     cells.foldQueued(blocks);
@@ -1135,7 +1186,7 @@ fn cellRows(s: *const View, b: *const Block) usize {
 
 fn cellCtx(s: *const View, a: A, tick: i64) cells.Ctx {
     const cwd = @constCast(s).shortCwd(a) catch "";
-    return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .fold = s.fold, .thinking = s.thinking, .head = .{
+    return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .fold = s.fold, .thinking = s.thinking, .lang = s.lang, .head = .{
         .role = s.role,
         .version = s.version,
         .model = Doc.single(a, s.model) catch "",
@@ -1457,6 +1508,7 @@ pub fn mouse(s: *View, m_event: @import("input.zig").Mouse) !bool {
 fn measure(s: *View, a: A, width: u16, tick: i64) !usize {
     var total: usize = 0;
     const c = s.cellCtx(a, tick);
+    s.regroup(s.fold);
     cells.foldQueued(s.blocks.items);
     for (s.blocks.items) |*b| {
         // A /resume preview laid out off the TTY thread stops here when replaced.
@@ -3061,7 +3113,8 @@ test "sparse live starts and sealed replay agree on command, alert ordinal and l
     const calls = [_]m.Call{ .{ .call_id = "a", .args = .{ .command = "first" } }, .{ .call_id = "b", .args = .{ .command = "second" } } };
     const w = try testWindow(a, 80, 9);
     for ([_][]const usize{ &.{1}, &.{ 1, 0 }, &.{}, &.{} }, 0..) |ready, case| {
-        var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+        // Each call its own cell, as the Ctrl+O view shows them.
+        var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low", .fold = .expanded };
         if (case == 3) try ui.restoreNode(a, .{ .model_turn = .{ .tool_calls = &calls } });
         for (ready) |i| try ui.update(.{ .tool_call = calls[i] });
         for (calls, 0..) |call, i| {
@@ -4023,4 +4076,132 @@ test "turn files: a restore holds one journal record at a time" {
     // Beyond what the view keeps, a restore needs about one record, not sixteen.
     const transient = peak.peak - peak.live;
     try t.expect(transient < 4 * record);
+}
+
+/// One Bash call from plan to result.
+fn runCall(ui: *View, id: []const u8, cmd: []const u8, code: ?u8, out: []const u8) !void {
+    try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = cmd } } });
+    try ui.update(.{ .tool_started = id });
+    try ui.update(.{ .tool_summary = .{ .id = id, .output = out, .code = code, .failed = code != 0, .bytes = out.len, .ms = 5 } });
+}
+
+test "calls with no text between them fold into one line; thinking stays inside, text and a user message flush it" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try ui.update(.{ .user = "build it" });
+    try ui.update(.{ .reasoning_done = "look first" });
+    try runCall(&ui, "a", "ls", 0, "A\n");
+    try ui.update(.{ .reasoning_done = "then build" });
+    try runCall(&ui, "b", "make", 2, "e1\ne2\ne3\ne4\ne5\ne6\ne7\ne8\n");
+    try ui.update(.{ .text = "\n" }); // blank text does not end the group
+    try runCall(&ui, "c", "true", 0, "");
+    try ui.update(.{ .published = @fromBackingInt(1) });
+    // Open while the turn works: only the thought before it commits.
+    const before = try committedRows(a, &ui, 60);
+    try t.expect(rowOf(before, "Thought") != null and rowOf(before, "Bash") == null and rowOf(before, "Ran") == null);
+    try t.expect(!ui.committing());
+    try ui.update(.{ .text = "Built with one error." });
+    const rows = try committedRows(a, &ui, 60);
+    const want = [_][]const u8{
+        "● Ran 3 shell commands · 1 failed (ctrl+o to expand)",
+        "  ⎿  $ make · exit 2",
+        "     … +2 earlier lines (ctrl+o to expand)",
+        "     e3",
+        "     e4",
+        "     e5",
+        "     e6",
+        "     e7",
+        "     e8",
+        "",
+    };
+    try t.expectEqual(want.len, rows.len);
+    for (want, rows) |line, got| try t.expectEqualStrings(line, got);
+    // The text ends the group: the next call is a cell of its own.
+    try ui.update(.{ .answer = "Built with one error." });
+    try ui.update(.{ .user = "and again" });
+    try runCall(&ui, "d", "make", 0, "ok\n");
+    try ui.update(.{ .user = "steer" });
+    try runCall(&ui, "e", "ls", 0, "A\n");
+    try ui.update(.{ .published = @fromBackingInt(2) });
+    try ui.update(.{ .status = .idle });
+    const later = try committedRows(a, &ui, 60);
+    try t.expect(rowOf(later, "● Bash(make)") != null and rowOf(later, "● Bash(ls)") != null and rowOf(later, "Ran") == null);
+    // The Ctrl+O view shows every call and both thoughts.
+    ui.fold = .expanded;
+    const w = try testWindow(a, 60, 60);
+    try ui.transcript(a, w, 0);
+    var calls: usize = 0;
+    var thoughts: usize = 0;
+    for (0..60) |y| {
+        const text = try rowText(a, w, @intCast(y));
+        calls += @intFromBool(mem.startsWith(u8, text, "● Bash("));
+        thoughts += @intFromBool(mem.find(u8, text, "Thought") != null);
+    }
+    try t.expectEqual(5, calls);
+    try t.expectEqual(2, thoughts);
+}
+
+test "the end of a turn closes its group; the next turn's calls start another" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    for (0..2) |turn| {
+        try ui.update(.{ .status = .{ .working = .{} } });
+        try runCall(&ui, if (turn == 0) "a" else "c", "true", 0, "");
+        try runCall(&ui, if (turn == 0) "b" else "d", "false", 1, "no\n");
+        try ui.update(.{ .published = @fromBackingInt(turn + 1) });
+        try t.expectEqual(0, (try committedRows(a, &ui, 60)).len);
+        // An auto turn needs no user message: a background result passes through.
+        try ui.update(.{ .status = .idle });
+        const rows = try committedRows(a, &ui, 60);
+        try t.expectEqualStrings("● Ran 2 shell commands · 1 failed (ctrl+o to expand)", rows[0]);
+        try t.expectEqualStrings("  ⎿  $ false · exit 1", rows[1]);
+        try t.expectEqualStrings("     no", rows[2]);
+        try t.expectEqual(4, rows.len);
+    }
+}
+
+test "an open group says Running, shows the latest command for at least 700 ms and the running call's last lines" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try runCall(&ui, "a", "zig fmt --check src", 0, "");
+    try ui.update(.{ .tool_call = .{ .call_id = "b", .args = .{ .command = "zig build test" } } });
+    try ui.update(.{ .tool_started = "b" });
+    try ui.update(.{ .tool_preview = .{ .id = "b", .text = "one\ntwo\nthree\nfour\n", .total = 19 } });
+    const w = try testWindow(a, 60, 8);
+    const live = struct {
+        fn rows(al: A, view: *View, win: v.Window, tick: i64) ![]const []const u8 {
+            view.palette().canvas(win);
+            const n = try view.liveCells(al, win, tick);
+            const out = try al.alloc([]const u8, n);
+            for (out, win.height - n..) |*line, y| line.* = try rowText(al, win, @intCast(y));
+            return out;
+        }
+    }.rows;
+    const first = try live(a, &ui, w, 1000);
+    const want = [_][]const u8{ "● Running 2 shell commands…", "  ⎿  $ zig build test", "     two", "     three", "     four", "" };
+    try t.expectEqual(want.len, first.len);
+    for (want, first) |line, got| try t.expectEqualStrings(line, got);
+    // Two quick calls later the hint still holds `zig build test`.
+    try ui.update(.{ .tool_summary = .{ .id = "b", .output = "", .code = 1, .failed = true, .bytes = 0, .ms = 5 } });
+    try runCall(&ui, "c", "git status", 0, "");
+    const held = try live(a, &ui, w, 1500);
+    try t.expectEqualStrings("● Running 3 shell commands… · 1 failed", held[0]);
+    try t.expectEqualStrings("  ⎿  $ zig build test", held[1]);
+    const moved = try live(a, &ui, w, 1700);
+    try t.expectEqualStrings("  ⎿  $ git status", moved[1]);
+    try t.expectEqual(3, moved.len);
 }
