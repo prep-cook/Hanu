@@ -1876,17 +1876,19 @@ fn waitReady(io: Io, tty_fd: posix.fd_t, wake_fd: posix.fd_t, timeout_ms: i32) !
 
 /// Read and decode the keys waiting on the terminal, and restart the wait
 /// for the rest of an escape sequence. False at end of input: raw mode
-/// reads none until the terminal hangs up, so exit as SIGHUP does.
+/// reads none until the terminal hangs up, so exit as SIGHUP does, from a
+/// caret wait too.
 fn readInput(s: *App) !bool {
     var buf: [8192]u8 = undefined;
     const got = s.tty.read(&buf) catch |err| switch (@as(anyerror, err)) {
-        error.EndOfStream, error.InputOutput => {
-            s.hung_up = true;
-            return false;
-        },
+        error.EndOfStream, error.InputOutput => 0,
         else => return err,
     };
-    if (got == 0) return false;
+    if (got == 0) {
+        s.hung_up = true;
+        s.quitting = true;
+        return false;
+    }
     try s.decoder.feed(s, buf[0..got]);
     s.esc_at = Io.Clock.awake.now(s.io).toMilliseconds() + @as(i64, if (s.decoder.len == 1 and s.decoder.buf[0] == 27) 25 else 500);
     return true;
@@ -4505,6 +4507,46 @@ test "resized while stopped, then SIGTERM during fg's caret query: teardown rest
     try t.expect(std.mem.find(u8, bytes, v.ctlseqs.bp_reset) != null);
     try t.expect(std.mem.find(u8, bytes, "\x1b[3J") == null);
     try t.expect(std.mem.find(u8, bytes, "done.") == null);
+}
+
+test "end of input during a frame's caret query quits as a hangup does and paints nothing" {
+    const t = std.testing;
+    if (comptime !@hasField(v.Tty, "pipe_write")) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    const saved = capture(&tty, try a.alloc(u8, 256 * 1024));
+    defer tty.writer().* = saved;
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, tty.writer());
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.region.deinit();
+    defer s.stop();
+    r.observer = s.observer();
+    s.terminal = &vx;
+    s.tty = &tty;
+    s.held = true;
+    s.wake_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer for (s.wake_fds) |fd| Io.Threaded.closeFd(fd);
+    const w = tty.writer();
+    // A 30-row region on the 40-row test terminal: taller, so the frame asks for the caret.
+    try s.region.start(&vx, w, 30, 80, 0);
+    _ = std.os.linux.close(tty.pipe_write);
+    tty.pipe_write = -1;
+    var frame = std.heap.ArenaAllocator.init(t.allocator);
+    defer frame.deinit();
+    const from = w.end;
+    try t.expectEqual(-1, try s.draw(&frame));
+    try t.expect(s.quitting and s.hung_up);
+    try t.expect(std.mem.find(u8, w.buffered()[from..], v.ctlseqs.sync_set) == null);
 }
 
 test "disarm waits for a handler that has taken the wake descriptor" {
