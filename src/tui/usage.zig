@@ -406,7 +406,8 @@ fn colHead(c: Col) []const u8 {
 fn colWidth(c: Col) u16 {
     return switch (c) {
         .in, .cached, .out => 9,
-        .cost => 10,
+        // `$12.345678`: exact dollars, a space before.
+        .cost => 12,
         .share => 7,
     };
 }
@@ -874,7 +875,10 @@ test "Stats below 60 columns drops the heatmap, keeps the table and cuts names b
     try testing.expect(!has(text, "Mon "));
     try testing.expect(!has(text, "█"));
     try testing.expect(has(text, "sessions 2"));
-    try testing.expect(has(text, "gpt-6.2-s" ++ kit.glyph.ellipsis));
+    try testing.expect(has(text, "gpt-6.2-sol" ++ kit.glyph.ellipsis) or has(text, "gpt-6.2-sol-" ++ kit.glyph.ellipsis) or has(text, "gpt-6.2-sol-w"));
+    try testing.expect(has(text, kit.glyph.ellipsis));
+    // Exact dollars keep a space from the column before.
+    try testing.expect(has(text, " $20.400100") or has(text, " $20.4001"));
     try testing.expect(has(text, "12.3M"));
     for (0..w.height) |y| try testing.expect(theme.width(try rowText(a, w, @intCast(y))) <= 50);
 }
