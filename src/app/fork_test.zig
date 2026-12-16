@@ -107,7 +107,7 @@ test "-c --fork skips an unpublished copy and launches with the new session key"
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
-    const p = try Project.init(ar.allocator(), tmp.dir);
+    var p = try Project.init(ar.allocator(), tmp.dir);
     const half = try tmp.dir.createDirPathOpen(t.io, try p.a.print("{s}/aaa", .{p.sessions}), .{});
     defer half.close(t.io);
     try half.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = "" });
@@ -123,6 +123,16 @@ test "-c --fork skips an unpublished copy and launches with the new session key"
     const start = (try std.json.parseFromSliceLeaky(Start, p.a, std.mem.sliceTo(r.stdout, '\n'), .{ .ignore_unknown_fields = true })).start;
     try t.expectEqualStrings("source", start.forked_from);
     try t.expectEqualStrings("copy", start.session_id);
+
+    // The CLI has exited and drained its one result. Export needs neither Git nor a key.
+    _ = p.env.swapRemove("HANU_API_KEY");
+    try p.env.put("PATH", "/no-programs");
+    const result = try p.run(&.{ "session", "export", "copy", "-f", "json" }, 0);
+    const Export = struct { head: u64, complete: bool, changed_files: []const struct { head: u64, state: enum { ok, unavailable, not_git } } };
+    const row = try std.json.parseFromSliceLeaky(Export, p.a, result.stdout, .{ .ignore_unknown_fields = true });
+    try t.expect(row.complete);
+    try t.expectEqual(1, row.changed_files.len);
+    try t.expectEqual(row.head, row.changed_files[0].head);
 }
 
 fn expectForkKey(listener: *std.Io.net.Server) !void {

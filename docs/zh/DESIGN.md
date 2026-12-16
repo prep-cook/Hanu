@@ -184,7 +184,7 @@ graph TB
 
 ```text
 <sid>/
-├── session.jsonl                  # 单写者；每行是带校验和的一批节点
+├── session.jsonl                  # 单写者；节点批次和可选的 turn_files 记录各带校验和
 ├── name                           # 可选显示名称，由 -n 在创建时写入一次
 ├── meta.json                      # 原子发布 head、分支表、epoch、context_hash、intents、pending_bg 和遥测
 ├── working/context.jsonl          # 闭合投影；执行期间可编辑本代 edit-<epoch>.jsonl
@@ -200,6 +200,12 @@ graph TB
 ```
 
 清理已退役的 `edit-<epoch>.jsonl` 和写入 `working/context.jsonl.rejected` 留证均为 best-effort：不递归删除目录，失败不阻断发布或恢复，也不使已发布状态失效。`session.jsonl`、`meta.json`、`working/context.jsonl` 的写入和同步错误仍须上抛。
+
+最后一个前台批次同步到磁盘、`meta.json` 发布会话头且运行时发出 `Report.published` 后，控制者为该轮追加并同步一条可选的 `turn_files` 记录。`head` 是会话节点 ID，不是 Git HEAD。只有这种记录允许 `nodes:[]`。`hash` 是紧凑 JSON 对象 `{"turn_files":{…}}` 的 SHA-256，以小写十六进制表示。节点批次仍只对节点数组计算哈希。
+
+`turn_files` 包含 `head`、`state`、可为空的 `reason`、`truncated` 和 `files`。每项文件记录包含相对工作树根目录的 `path`、`status`（`A`、`M`、`D`、`T` 或 `unknown`）以及可为空的 `added`、`deleted`、`reason`。写入时按路径字节排序，不保存补丁。每条记录编码后最多 64 KiB，最多保留 200 项，只保留完整条目。列表不全时标记 `truncated`。没有变化时，`state` 为 `ok`，`truncated` 为 `false`，`files` 为空数组。`unavailable` 和 `not_git` 只说明原因。若追加前崩溃，该轮没有记录，不表示没有变化。
+
+读取时校验哈希、大小、条数和路径严格递增顺序，并确认 `head` 是此前已发布的前台批次末尾。同一会话头不允许重复记录。文件记录不推进 `record_tip`，不新增批次边界，也不改变投影或用量。追加失败时，存储层将日志截回原长度并同步，修复失败则必须重新恢复会话。运行时发出警告，不重试命令，也不改变本轮结果。
 
 启动环境指纹包含 `PATH` 和 `HOME`，不包含 `TERM`、`TMUX_PANE`、`WINDOWID`、`DISPLAY`、`SSH_TTY`、`SSH_CONNECTION`、`SSH_AUTH_SOCK`、`MOSH_*` 等与终端、窗格、窗口和连接有关的变量。恢复会话后，命令继承这些变量的当前值，除非 shell 环境增量中记录了对它们的修改。
 
@@ -217,7 +223,7 @@ Hanu 在提交时校验新增的私有重放 blob，在构建全量重放请求�
 
 `hanu --resume SID --fork` 从原会话已发布的历史新建会话。`-c --fork` 选择本目录最新的完整会话，包括正在运行的会话，跳过尚未发布元数据的副本。两种方式都不写入原会话，也不锁定其日志。原会话有未决前台命令、`pending_bg` 或结果未知的操作时，Hanu 拒绝复制。请等操作结束，或在核实外部影响后到原会话执行 `/ack-effects`。
 
-创建新目录前，Hanu 按恢复会话时的规则核对原会话的启动环境指纹。Hanu 以一次读取的 `meta.json` 为准，逐批校验并复制日志，直到包含 `record_tip` 的批次，即使当前 `head` 更早。没有 `record_tip` 时只复制到最后一个完整行。副本保留各分支的头、当前分支及其头、epoch、`context_hash`、`record_tip` 和 `unpublished`。不可变的 blob 优先用硬链接，不能链接时复制，再校验哈希。若基线没有单独存为 blob，则从历史重建。副本通过校验后才进入常规恢复流程。
+创建新目录前，Hanu 按恢复会话时的规则核对原会话的启动环境指纹。Hanu 以一次读取的 `meta.json` 为准，逐批校验并复制日志，直到包含 `record_tip` 的批次，即使当前 `head` 更早。复制时只在读取日志长度时短暂持有原会话目录的共享锁。写入方追加文件记录时持有该目录的独占锁，直到同步或回滚结束。该批次之后的完整文件记录也一并复制，遇到下一个节点批次、无法解析的行或先前确定的文件末尾就停止。没有 `record_tip` 时只复制到最后一个完整行。不复制残缺的尾行或 Git 临时文件。副本保留各分支的头、当前分支及其头、epoch、`context_hash`、`record_tip` 和 `unpublished`。不可变的 blob 优先用硬链接，不能链接时复制，再校验哈希。若基线没有单独存为 blob，则从历史重建。副本通过校验后才进入常规恢复流程。
 
 Hanu 复制各分支引用的归档并核对大小。TUI 能打开这些副本，但 Hanu 不改写带校验和的日志。因此，模型在副本历史中看到的前台命令归档路径（`[archive: /abs/...]`）仍指向原会话的文件。删除原会话后，这些路径就会失效，即使归档副本还在。
 
@@ -232,6 +238,8 @@ Hanu 不复制 `working/` 下的文件，包括待办计划（`working/todo.md`�
 `hanu session log <sid>` 只按项目路径定位会话，不加载模型/重试配置，不用凭据。它读取 meta，顺扫并校验日志至已发布 head，再按父链从根输出 JSONL；**不是 O(1) 查询**，不会修日志尾部、改草稿或占用写锁。
 
 `hanu session list`、`show`、`export` 同样不加锁、不读配置、不用凭据，并按每行自己的记录哈希校验日志。校验失败的行连同行号标为不完整，不会被跳过，后续各行照常读取。`list` 按最新已发布节点的 `ts_ms` 排序；`meta.json` 不含时间戳，因此还没有轮次的会话改用日志文件的修改时间。`export` 不调用模型，输出状态、启动路径、head、已发布谱系上执行过的命令及退出码、用量和最后一条回答：JSON 输出是确定的，`-f md` 输出 Markdown 报告。`complete` 仅在恢复流程会接受该会话时为真，恢复时丢弃的残缺尾行仍列入 `incomplete`，但 `complete` 仍为真。`meta.json` 无法读取时以 `meta_error` 报告。`hanu session rm` 和 `prune --older DURATION` 从检查到删除全程持有日志的排他锁，即运行中的 Hanu 持有的那把锁，因此运行中的会话不会被删除；没有日志的目录（仍在启动的会话）也不会被删除。`prune` 只处理名称是合法会话 ID 的目录，并在持锁后重新读取最近活动。`-n NAME` 把至多 64 字节、首尾不是空格的可打印文本写入可选的 `name` 文件，`/rename` 用同一规则；`--session-id ID` 为新会话指定 ID，规则与 `--resume` 的 ID 相同。两者都不改动 `session.jsonl` 或 `meta.json`。
+
+`hanu session export SID -f json` 将校验通过的 `turn_files` 内容按从根到当前会话头的谱系顺序列入 `changed_files`，不运行 Git。坏行记入 `incomplete`，不影响后续有效记录。Markdown 导出和 `session log` 不含这些文件记录。交接记录中的 `changed_files` 独立统计整次运行的变化。
 
 `session show`、`session log`、`session export` 和交接记录都不展开私有重放 blob，也不输出私有推理内容。Hanu 从不预览私有推理内容。`ModelTurn.reasoning_summary` 只记录公开摘要。Chat 留空该字段。
 
@@ -290,7 +298,7 @@ L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块
 ## 4. L2：单一核心控制面与代际围栏（`hanu_runtime`）
 
 - **所有权**：worker 向 `runtime/queue.zig` 的单一有界邮箱投递事件；`engine.zig` 的控制者负责派发和提交。UI 观察者接收报告，不直接改写已发布的 head。前台或后台每提交一批，运行时报告 `published` 并带上新 head；`reconcileTo` 对账从不报告，所以前端只提交已发布的历史。
-- **本轮文件变更**：仅当设置了 `Options.record_files` 或 `Observer.files` 时，运行时才在首个 Guard 获准后从启动目录异步采集基线。重试、Steering 和各批工具调用共用同一份基线。交互模式下 `run` 返回时、无界面模式下控制器确定本轮结果时，启动结束扫描，不推迟结果输出或交接。只有控制者能交付文件变更，归属当前谱系中本轮最后发布的前台 head，含未完成的轮次。控制命令、后台结算和未发布的工作不产生文件结果。采集不新增日志记录、模型输入或 JSON 事件。启动时清理已失锁的遗留扫描目录。
+- **本轮文件变更**：仅当设置了 `Options.record_files` 或 `Observer.files` 时，运行时才在首个 Guard 获准后从启动目录异步采集基线。重试、Steering 和各批工具调用共用同一份基线。交互模式下 `run` 返回时、无界面模式下控制器确定本轮结果时，启动结束扫描，不推迟结果输出或交接。只有控制者能交付文件变更，归属当前谱系中本轮最后发布的前台 head，含未完成的轮次。控制命令、后台结算和未发布的工作不产生文件结果。应用将 `Options.record_files` 绑定到 `Session.appendTurnFiles`（§3.1）。采集不新增模型输入或 JSON 事件。启动时清理已失锁的遗留扫描目录。
 - **Headless JSON 轮次**：控制器独占 `Runtime.run` 和 `drainCommands`，重置本轮用量并编号。一批结束时，控制器取出队首的 Steering，让迟到的输入仍可并入本轮。控制器持输入锁写入 `result` 并清除活动标记。待执行的导航在此之后按序处理，`reconciled` 晚于 `result`。
 - **后台**：同一邮箱锁保护四位就绪掩码与四个期望 token，旧代际在置位前拒绝。worker 不操作 Store 或 UI，只敲非阻塞 wake 管道。前台 owner 或其退出后接管的 UI 在闭合安全点锁外 join、发布并释放槽，不占前台终态队列。真正换头与退出先停前台，丢弃未发布计划，再在旧分支取消并结算后台，失败不换头。`/segment` 和前台取消不杀后台。
 - **自动唤醒**：仅当 `Options.canTask()` 为真，且已成功发布真实、非空白的人类输入（含首题、`/skill` 展开或 steering）后才启用。新结算批至少含一个非取消结果才可产生唤醒提示；单个提示绑定控制代际、已发布 head 和末项 ID，同代合并，不排队。退出、取消、导航、未知副作用优先于人类输入，其次是原有工具跟进，最后才是新唤醒。任何请求若已包含该批就消费提示。空闲时和开 Guard 前复核控制、head、凭据和额度；只有一个 owner 能发送。
