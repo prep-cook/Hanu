@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const m = @import("hanu_model");
 const Store = @import("hanu_store");
+pub const ledger = @import("ledger.zig");
 const provider = @import("hanu_provider");
 const exec = @import("hanu_exec");
 const bg = @import("background.zig");
@@ -87,6 +88,8 @@ pub const Options = struct {
     legacy_hash: ?m.BlobHash = null,
     private_env: []const []const u8 = &.{},
     worker_env: []const m.EnvEntry = &.{},
+    parent_ledger: ?[]const u8 = null,
+    parent_run: ?[]const u8 = null,
     advisor_text: []const u8 = "",
     replace_advisor: bool = false,
     link: tr.Options,
@@ -302,6 +305,9 @@ epoch: m.Epoch = .initial,
 fence: tr.Fence = .{},
 stop: exec.Cancellation = .init(false),
 spend: m.Spend = .{},
+run_id: [32]u8,
+launch_path: []const u8,
+wall_start_ms: i64,
 started_ms: i64,
 note_file: ?[]const u8 = null,
 limit_hit: ?m.LimitKind = null,
@@ -343,6 +349,8 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
     const view = if (resuming) (try session.snapshot(ar.allocator())).budget else m.Budget{};
+    var nonce: [16]u8 = undefined;
+    io.random(&nonce);
     const link = try tr.Session.init(a, io, conn);
     return .{
         .io = io,
@@ -356,11 +364,15 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
         .queue = .{ .defer_navigation = opts.defer_navigation },
         .budget = view.configured(opts.context_window, opts.context_budget),
         .started_ms = Io.Clock.awake.now(io).toMilliseconds(),
+        .run_id = std.fmt.bytesToHex(nonce, .lower),
+        .launch_path = cwd,
+        .wall_start_ms = Io.Clock.real.now(io).toMilliseconds(),
     };
 }
 
 pub fn deinit(r: *Runtime) void {
     r.shutdownBackground() catch {};
+    r.publishUsage(.exited);
     // On I/O failure leave the published pending evidence for recovery.
     for (&r.slots) |*slot| slot.free();
     r.observer.steering = null;
@@ -638,6 +650,31 @@ fn charge(r: *Runtime, job: *ModelJob) void {
     } else |_| false;
     r.spend.include(u, complete);
     if (r.observer.turn_meter) |meter| meter.include(u, complete);
+    r.publishUsage(.running);
+}
+
+fn publishUsage(r: *const Runtime, state: ledger.State) void {
+    const path = r.opts.parent_ledger orelse return;
+    const parent = r.opts.parent_run orelse return;
+    ledger.write(r.io, path, .{
+        .schema = 1,
+        .parent_run = parent,
+        .child_run = &r.run_id,
+        .session_id = r.opts.session_id,
+        .launch_path = r.launch_path,
+        .model = r.opts.model,
+        .effort = r.opts.reasoning_effort,
+        .started_ms = r.wall_start_ms,
+        .updated_ms = Io.Clock.real.now(r.io).toMilliseconds(),
+        .state = state,
+        .turns = r.spend.turns,
+        .input = r.spend.input,
+        .cached = r.spend.cached,
+        .output = r.spend.output,
+        .cost_microusd = r.spend.cost_microusd,
+        .estimated = r.spend.estimated,
+        .children_cost_microusd = r.costs().children,
+    }) catch |err| std.log.warn("agent usage: {t}", .{err});
 }
 
 const ExecJob = struct {
@@ -1558,11 +1595,9 @@ pub const HandoffRun = struct {
             if (Io.Dir.path.isAbsolute(d)) d else try Io.Dir.path.join(a, &.{ cwd, d })
         else
             try Io.Dir.path.join(a, &.{ try r.session.dir.realPathFileAlloc(r.io, ".", a), "handoff" });
-        var nonce: [16]u8 = undefined;
-        r.io.random(&nonce);
         return .{
             .dir = dir,
-            .nonce = std.fmt.bytesToHex(nonce, .lower),
+            .nonce = r.run_id,
             .cwd = cwd,
             .head = @backingInt(r.session.meta.head),
         };
@@ -1665,6 +1700,49 @@ test "reported usage on failed and incomplete attempts overrides status and char
         try std.testing.expectEqual(12, usage.cost_microusd.?);
         try std.testing.expect(!usage.cost_estimated);
     }
+}
+
+const ledgerOpts: Options = .{ .model = "fixture", .session_id = "sid", .link = .{ .url = "http://fixture.invalid", .key = "fixture" } };
+
+test "each charge replaces one private run file; resume preserves the previous exit" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(a);
+    const dir = try tmp.dir.createDirPathOpen(t.io, "reports", .{ .open_options = .{ .iterate = true } });
+    defer dir.close(t.io);
+    var opts = ledgerOpts;
+    opts.parent_ledger = try dir.realPathFileAlloc(t.io, ".", a);
+    opts.parent_run = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    opts.price = .{ .input = m.Price.scale, .output = m.Price.scale };
+    for (0..2) |i| {
+        var r = try init(t.allocator, t.io, tmp.dir, &env, "/", opts, i != 0, .{});
+        defer r.deinit();
+        const name = try a.print("{s}.json", .{r.run_id});
+        var job: ModelJob = undefined;
+        job.sent = .init(true);
+        job.out = .{ .failed = .{ .why = .{ .kind = .remote }, .partial = .{}, .usage = .{ .input_tokens = 3, .output_tokens = 1 } } };
+        for ([_]u64{ 4, 8 }) |cost| {
+            r.charge(&job);
+            const stat = try dir.statFile(t.io, name, .{});
+            try t.expect(stat.size <= 4096 and stat.permissions.toMode() & 0o777 == 0o600);
+            const item = try std.json.parseFromSliceLeaky(ledger.Entry, a, try dir.readFileAlloc(t.io, name, a, .limited(4096)), .{});
+            try t.expect(item.state == .running and item.cost_microusd == cost and item.estimated);
+            try t.expectEqualStrings("sid", item.session_id);
+            try t.expectEqualStrings(opts.parent_run.?, item.parent_run);
+        }
+    }
+    var it = dir.iterate();
+    var count: usize = 0;
+    while (try it.next(t.io)) |e| {
+        const item = try std.json.parseFromSliceLeaky(ledger.Entry, a, try dir.readFileAlloc(t.io, e.name, a, .limited(4096)), .{});
+        try t.expect(item.state == .exited and item.cost_microusd == 8);
+        count += 1;
+    }
+    try t.expectEqual(2, count);
 }
 
 test "hard limits block before consuming input, with time then cost then turns precedence" {
