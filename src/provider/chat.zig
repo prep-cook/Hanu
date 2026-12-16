@@ -41,15 +41,10 @@ const Replay = struct {
     arguments: []const []const u8,
 };
 
-fn digest(a: A, text: []const u8, calls: []const m.Call) ![]const u8 {
-    const bytes = try stringify(a, .{ text, calls }, .{});
-    return a.dupe(u8, &m.BlobHash.of(bytes).hex());
-}
-
 fn assistant(s: *Stream, row: m.context.Row, blobs: []const m.context.ResolvedBlob) !Message {
     const a = s.arena;
     const calls = row.tool_calls orelse &.{};
-    const projection = try digest(a, row.text orelse "", calls);
+    const projection = try common.assistantDigest(a, row.text orelse "", calls);
     var replay: ?Replay = null;
     for (row.refs()) |ref| {
         const item = try s.producer.resolve(a, ref, blobs) orelse continue;
@@ -377,7 +372,7 @@ pub const Stream = struct {
         blobs[0] = try s.producer.bind(a, Replay{
             .profile = s.profile,
             .previous = s.previous,
-            .projection = try digest(a, s.text.items, s.ready),
+            .projection = try common.assistantDigest(a, s.text.items, s.ready),
             .null_content = !s.has_text,
             .reasoning_content = if (s.has_reasoning) s.reasoning.items else null,
             .arguments = args,

@@ -28,13 +28,13 @@
 
 - 使用 `kind`，不使用 `role` 或 `type`。`user` 和 `note` 都必须有 `text`。`note` 可以闭合一个未闭合的 `user`。拒绝文件末尾的 `user`。
 - `assistant.tool_calls` 后必须立即按顺序为每个调用放置一行 `tool_output`，ID 必须匹配。note 不能替代或分隔这些输出。
-- Responses 和 Chat 将 `note` 重放为带 `[context note]` 前缀的助手消息，从不作为用户输入。Chat 仅在可用时发送 `reasoning_content`。缺少推理内容不会阻止 note 或编辑后的行。
+- Responses、Chat 和 Messages 将 `note` 重放为带 `[context note]` 前缀的助手消息，从不作为用户输入。Chat 仅在可用时发送 `reasoning_content`。缺少推理内容不会阻止 note 或编辑后的行。
 - 在闭合边界，可以出现只读引用，例如 `{"kind":"background_result","id":"bg-41-2-1"}`。编辑只能保留紧前投影中有序的子序列。不得新增或重复引用、跨分支借用、添加字段、向未闭合轮次中插入或恢复已删除的引用。删除行不会删除事件和归档。
 
 <a id="from-preview-to-commit"></a>
 ### 从预览到提交
 
-1. 已封口的调用仍是预览，直到 Responses 校验 `response.completed`，或 Chat 收到有效的 `tool_calls` 结束事件并随后收到 `[DONE]`。按顺序运行 Bash 调用。每次启动前持久化其 intent。
+1. 已封口的调用仍是预览，直到 Responses 校验 `response.completed`，或 Chat 收到有效的 `tool_calls` 结束事件并随后收到 `[DONE]`。Messages 要求 `tool_use` 之后收到 `message_stop`。按顺序运行 Bash 调用。每次启动前持久化其 intent。
 2. 原子替换草稿。所有结果返回后，L0 校验行类型、闭合轮次、有序输出和唯一调用 ID。任何 ID 都不得与本批冲突。助手行可以使用 `opaque_ref`（单个）或 `opaque_refs`（多个），不能同时使用。每个引用都必须是经祖先节点授权的私有重放 blob 的完整 SHA-256 哈希（64 个十六进制字符）。
 3. 在修改内存节点或向日志追加之前，检查包含当前消息、模型轮次和工具结果的最终投影。将有效的 `context_edit` 放在同一批的首位。
 4. 若草稿未通过校验，或追加超出[投影上限](6-invariants.md#61-resource-limits)，尝试按已读内容将草稿保存到 `working/context.jsonl.rejected`。恢复原基线并基于它提交本轮。若放得下，将拒绝诊断附加到最后一条工具结果。
@@ -45,7 +45,7 @@
 
 编辑快照和提供方的 `opaque_blobs` 共用内容寻址存储 `blobs/<sha256>`。新的私有 blob 包含 API、规范化端点和请求模型的指纹。
 
-- Responses 存储密文。Chat 将推理内容**以明文存入磁盘**。Chat 保留原始参数字符串，并区分 `null` 与空内容。恢复这些字段前，它检查 profile、投影文本和调用，以及前一条助手消息的哈希。
+- Responses 存储密文。Chat 的推理内容和 Messages 的思考文本都**以明文存入磁盘**。Chat 保留原始参数字符串，并区分 `null` 与空内容。恢复这些字段前，它检查 profile、投影文本和调用，以及前一条助手消息的哈希。
 - Kimi 重放整条助手消息，包括没有调用时的 `null` 内容。其他 Chat profile 在内容缺失时发送 `""`，除非该消息包含工具调用。
 - 全量重放发送每一行，但省略来自其他 API、端点或模型的私有推理内容。切回后，下一次全量重放恢复原生产者的推理内容。未绑定的旧 blob 只发给 Responses。WS 续传跳过之前的 blob。
 - 在选定历史中，引用格式错误，或 blob 缺失、损坏时，会在任何请求、重试或提交之前于本地停止重放：`PrivateHistoryMismatch: restore original settings, rewind before private history or start fresh`。

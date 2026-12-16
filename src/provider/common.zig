@@ -42,6 +42,7 @@ pub const Input = struct {
 
 pub const FailureCode = enum {
     unknown,
+    refusal,
     rate_limit_exceeded,
     server_error,
     overloaded,
@@ -129,10 +130,14 @@ fn cleanDescription(a: A, text: []const u8) !?[]const u8 {
 }
 
 pub fn asCall(a: A, call_id: ?[]const u8, name: ?[]const u8, args: []const u8) !m.Call {
-    const id = call_id orelse return error.InvalidCall;
-    if (id.len == 0 or id.len > 256 or !eq(u8, name orelse "", "bash")) return error.InvalidCall;
     // A typed optional byte slice would also accept explicit null and JSON arrays.
     const value = try std.json.parseFromSliceLeaky(std.json.Value, a, args, .{ .parse_numbers = false });
+    return callFromValue(a, call_id, name, value);
+}
+
+pub fn callFromValue(a: A, call_id: ?[]const u8, name: ?[]const u8, value: std.json.Value) !m.Call {
+    const id = call_id orelse return error.InvalidCall;
+    if (id.len == 0 or id.len > 256 or !eq(u8, name orelse "", "bash")) return error.InvalidCall;
     if (value != .object) return error.InvalidArguments;
     if (value.object.get("description")) |d| if (d != .string) return error.InvalidArguments;
     var command = try std.json.parseFromValueLeaky(m.CommandSpec, a, value, .{});
@@ -140,6 +145,11 @@ pub fn asCall(a: A, call_id: ?[]const u8, name: ?[]const u8, args: []const u8) !
     if (command.timeout_s == 0 or command.timeout_s > 86400 or std.mem.findScalar(u8, command.command, 0) != null) return error.InvalidArguments;
     if (command.cwd) |p| if (p.len == 0 or std.mem.findScalar(u8, p, 0) != null) return error.InvalidArguments;
     return .{ .call_id = id, .args = command };
+}
+
+pub fn assistantDigest(a: A, text: []const u8, calls: []const m.Call) ![]const u8 {
+    const bytes = try std.json.Stringify.valueAlloc(a, .{ text, calls }, .{});
+    return a.dupe(u8, &m.BlobHash.of(bytes).hex());
 }
 
 // The journal hash covers both producer and payload.
@@ -168,7 +178,8 @@ pub const Producer = struct {
             if (hash.eql(b.hash)) break b.bytes;
         } else return error.PrivateHistoryMismatch;
 
-        const value = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch |err| switch (err) {
+        // Signed tool inputs must retain their number spelling through replay.
+        const value = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .parse_numbers = false }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.PrivateHistoryMismatch,
         };
@@ -179,7 +190,7 @@ pub const Producer = struct {
             if (obj.contains("producer")) return error.PrivateHistoryMismatch;
             return if (std.mem.eql(u8, p.api, "responses")) value else null;
         };
-        if (version != .integer or version.integer != 1) return error.PrivateHistoryMismatch;
+        if (version != .number_string or !eq(u8, version.number_string, "1")) return error.PrivateHistoryMismatch;
         const producer = obj.get("producer") orelse return error.PrivateHistoryMismatch;
         if (producer != .string) return error.PrivateHistoryMismatch;
         const fingerprint = m.BlobHash.parse(producer.string) catch return error.PrivateHistoryMismatch;

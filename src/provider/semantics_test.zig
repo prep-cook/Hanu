@@ -350,6 +350,7 @@ test "developer background replay is typed and cannot promote command or stdout 
 
 test {
     _ = @import("chat_test.zig");
+    _ = @import("messages_test.zig");
 }
 
 test "write pricing ignores a stray writes field on Responses" {
@@ -360,4 +361,12 @@ test "write pricing ignores a stray writes field on Responses" {
         \\{"type":"response.failed","response":{"usage":{"input_tokens":5,"output_tokens":2,"writes":4}}}
     );
     try t.expectEqual(@as(?u64, 0), (try s.latest_usage).?.writes);
+}
+
+test "Messages refusal does not turn a Responses error into a transient code" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    try t.expectEqual(c.FailureCode.unknown, c.httpError(ar.allocator(),
+        \\{"error":{"type":"refusal"}}
+    ));
 }

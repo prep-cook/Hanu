@@ -72,7 +72,7 @@ If copying, recovery or frontend startup fails, remove only the directory create
 
 L3 passes the catalog selection to `transport.zig`. This L1 module alone selects the codec, endpoint path and transport. It owns connections, keeps proxy paths, strips trailing `/responses` or `/chat/completions` suffixes and appends the selected path once. Both APIs use Bearer authentication and refuse redirects. Before allocating retries, Chat maps `auto` and `sse` to SSE and rejects `ws` or `store:true` with `InvalidConfig`.
 
-Responses shares `provider/codec.zig` across WS and HTTP SSE. Chat Completions uses `provider/chat.zig` over SSE. Both use `provider/common.zig` for history, Bash validation and results, and `provider/segment.zig` for retries.
+Responses shares `provider/codec.zig` across WS and HTTP SSE. Chat Completions uses `provider/chat.zig` over SSE. Messages has its own SSE codec in `provider/messages.zig`. The codecs use `provider/common.zig` for history, Bash validation and results, and `provider/segment.zig` for retries.
 
 ### SSE frames and usage
 
@@ -87,6 +87,16 @@ Kimi can send usage with `choices:[]` between finish and `[DONE]`. Prefer root `
 Chat accepts `prompt_tokens_details.cached_tokens`, root `cached_tokens` and `prompt_cache_hit_tokens`. All supplied read counts must agree. If present, `prompt_cache_miss_tokens` must equal input minus reads (zero reads if absent).
 
 For Kimi writes use `prompt_tokens_details.cache_write_tokens` per [Moonshot’s caching guide](https://platform.moonshot.ai/docs/guide/context-caching.md). Moonshot reports writes only for models that bill them. Count missing writes as zero; unreported writes would make cost a lower bound. Other profiles count zero writes.
+
+**Anthropic Messages (codec only).** Configuration and transport cannot select this codec yet. It targets [API version `2026-10-21`](https://platform.claude.com/docs/en/api/versioning). It sends adaptive thinking, automatic tool choice and the shared Bash schema as `input_schema`. It sends `output_config.effort` only when set. Otherwise the API chooses the default. The codec rejects `none` and `minimal` locally. It sends no sampling parameters or manual thinking budget. The top-level `cache_control` and the final system block, when present, use five-minute `ephemeral` caching.
+
+The codec groups adjacent roles. It puts all `tool_result` blocks in call order at the start of the next user message, before steering. Each carries the matching ID and receipt, without `is_error`. Text and notes need no blob. Calls require a reference. A foreign reference permits replay of public text and calls only. Background results fail locally.
+
+One blob per completed assistant preserves the [ordered content blocks](https://platform.claude.com/docs/en/build-with-claude/thinking-tool-workflows), including empty thinking, signatures, redacted data and original tool inputs without added defaults or changes to JSON number spelling. For the same producer, the codec checks a digest of this assistant’s projected text and calls only. Changing the system prompt or dropping earlier rows does not invalidate that digest. A mismatch fails locally with `PrivateHistoryMismatch`. Never remove signed blocks to retry a [prefix rejection](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks).
+
+A named SSE event must match the JSON type. Between `message_start` and the first `message_delta`, blocks open and close in contiguous index order. Only text and sealed Bash calls generate previews. Thinking and tool data also count as partial progress. Pings and unknown notices do not. One or more deltas and `message_stop` must confirm `end_turn` or `stop_sequence` without calls, or `tool_use` with calls. Truncation and `pause_turn` are incomplete. `refusal` is a distinct incomplete failure that discards partial text and calls. Missing, unknown or contradictory stops fail the protocol. Stream rate limits, API errors, timeouts and overloads map to 429, 500, 504 and 529 respectively for retry decisions.
+
+Messages merges each cumulative usage field by maximum from `message_start.message.usage` and `message_delta.usage`. It ignores usage on error events and does not read `total_tokens`. Input is `input_tokens` plus `cache_read_input_tokens` and `cache_creation_input_tokens`. When the [cache breakdown](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#1-hour-cache-duration) is present, the codec sums its tiers. It uses the sum if the write total is missing or null and rejects a conflicting total. Only reads count as cached. Writes go separately to `Price.charge` at `price.cache_write`. Missing reads make the charge an estimate. Missing writes leave it unknown. Invalid counts or missing input or output prevent completion. A failed attempt retains its latest valid merged report.
 
 ### Replay and segment boundaries
 

@@ -150,6 +150,8 @@ hanu probe --model kimi-k3 --base-url https://api.moonshot.ai/v1 --api-key-env M
 
 **Chat 的推理文本以明文保存在会话的 `blobs/` 目录中。** 切换 API、端点或模型时，Hanu 会略去其他来源的私有推理。笔记和编辑过的行即使没有推理文本也能重放。Chat 不支持 Advisor 后台任务，`/bg` 返回 `TaskUnavailable`。所选历史中若有后台结果，请使用 Responses 恢复会话，或回退到这些结果之前。
 
+**目前还不能选择 Anthropic Messages。** [编解码器测试](tests/m3/messages/README.md)覆盖带签名的历史重放和缓存写入计费。编解码器将返回的思考文本以明文保存在私有重放 blob 中。
+
 ### 价格和用量
 
 在 `models.json` 的模型条目中添加 `price`。以下单价仅用于演示，单位为美元/百万 token，请按实际账单填写。单价须为非负十进制数，不能用科学计数法，小数部分最多九位（不计末尾的零）。项目中的 `price` 会整体覆盖用户为同一模型配置的 `price`。用 `hanu model show ID` 或 `hanu model list -c id -c price` 核对生效的单价。

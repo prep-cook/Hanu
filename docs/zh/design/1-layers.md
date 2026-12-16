@@ -17,7 +17,7 @@ graph TB
     end
     subgraph L1["L1 · 数据面"]
         STR[hanu_store]
-        PROV[hanu_provider]
+        PROV["hanu_provider: Responses、Chat Completions、Messages"]
         EXEC[hanu_exec]
         MCP[hanu_mcp]
     end

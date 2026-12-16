@@ -79,7 +79,7 @@
 
 L3 将模型目录选择传给 `transport.zig`。只有这个 L1 模块选择编解码器、端点路径和传输方式。它管理连接、保留代理路径、去掉末尾的 `/responses` 或 `/chat/completions` 后缀，并只追加一次选中的路径。两个 API 都使用 Bearer 认证并拒绝重定向。在分配重试前，Chat 将 `auto` 和 `sse` 映射到 SSE，并以 `InvalidConfig` 拒绝 `ws` 或 `store:true`。
 
-Responses 在 WS 和 HTTP SSE 下共用 `provider/codec.zig`。Chat Completions 通过 SSE 使用 `provider/chat.zig`。两者都使用 `provider/common.zig` 处理历史、Bash 校验和结果，使用 `provider/segment.zig` 处理重试。
+Responses 在 WS 和 HTTP SSE 下共用 `provider/codec.zig`。Chat Completions 通过 SSE 使用 `provider/chat.zig`。Messages 的 SSE 编解码器位于 `provider/messages.zig`。这些编解码器共用 `provider/common.zig` 处理历史、Bash 校验和结果，使用 `provider/segment.zig` 处理重试。
 
 <a id="sse-frames-and-usage"></a>
 ### SSE 帧与用量
@@ -95,6 +95,16 @@ Kimi 可以在结束事件与 `[DONE]` 之间发送带 `choices:[]` 的用量。
 Chat 接受 `prompt_tokens_details.cached_tokens`、根 `cached_tokens` 和 `prompt_cache_hit_tokens`。所有提供的读取计数必须一致。若存在 `prompt_cache_miss_tokens`，它必须等于输入减去读取数（没有读取时按零计）。
 
 对 Kimi，写入量使用 `prompt_tokens_details.cache_write_tokens`，参见 [Moonshot 缓存指南](https://platform.moonshot.ai/docs/guide/context-caching.md)。Moonshot 只对计费写入的模型报告写入量。缺少写入量时按零计；未报告的写入会使费用成为下界。其他 profile 的写入量按零计。
+
+**Anthropic Messages（仅编解码器）。** 配置和传输层尚不支持选择此编解码器。它按 [API 版本 `2026-10-21`](https://platform.claude.com/docs/en/api/versioning) 编码请求，启用自适应思考，由模型自动选择工具。仅在指定强度时发送 `output_config.effort`，否则由 API 决定默认值。编解码器在本地拒绝 `none` 和 `minimal`。`input_schema` 沿用共用的 Bash 参数定义。请求不含采样参数或手动思考预算。请求顶层和最后一个系统提示块（如有）都用 `cache_control` 指定五分钟的 `ephemeral` 缓存。
+
+编解码器合并相邻的同角色消息。下一条用户消息先按调用顺序列出所有 `tool_result` 块，再追加引导消息。每个结果块带对应的调用 ID 和回执，不含 `is_error`。纯文本和笔记不需要 blob，工具调用必须有引用。若引用来自其他来源，只重放公开文本和调用。遇到后台结果则在本地报错。
+
+每条已完成的 assistant 消息对应一个 blob，保留[原始内容块及其顺序](https://platform.claude.com/docs/en/build-with-claude/thinking-tool-workflows)，包括空思考文本、签名、脱敏数据和原始工具参数。工具参数不补默认值，也不改写 JSON 数字。重放同一来源的数据时，编解码器只核对本条 assistant 消息投影中文本和调用的摘要。修改系统提示或删除此前的行不影响该摘要。摘要不符则在本地报 `PrivateHistoryMismatch`。若服务端[拒绝历史前缀](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)，不得删除带签名的块再重试。
+
+SSE 事件名若存在，须与 JSON 类型一致。`message_start` 和首个 `message_delta` 之间的块须按连续索引依次开始和结束。只预览文本和参数已确认的 Bash 调用，思考和工具数据也算作已收到部分内容。心跳和未知通知不计入进度。收到至少一个增量事件和 `message_stop` 后，无调用时仅 `end_turn` 和 `stop_sequence` 表示成功，有调用时仅 `tool_use` 表示成功。截断和 `pause_turn` 视为未完成。`refusal` 单独标明拒答，丢弃已收到的文本和调用，按未完成处理。结束原因缺失、未知或矛盾均为协议错误。流内限流、API 错误、超时和过载分别按 429、500、504 和 529 判断是否重试。
+
+Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累计用量，逐字段取最大值。编解码器忽略错误事件中的用量，也不读取 `total_tokens`。输入量为 `input_tokens`、`cache_read_input_tokens` 和 `cache_creation_input_tokens` 之和。若有[缓存写入明细](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#1-hour-cache-duration)，编解码器按缓存时长分项求和。写入总量缺失或为 `null` 时采用分项之和，总量与明细不符时报错。缓存命中量只计读取，写入量另传给 `Price.charge`，按 `price.cache_write` 计费。缺少读取量时费用为估算值，缺少写入量时费用未知。计数无效或缺少输入量、输出量时，不得判定为成功。失败的尝试保留最后一份有效的合并报告。
 
 <a id="replay-and-segment-boundaries"></a>
 ### 重放与分段边界

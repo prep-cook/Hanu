@@ -170,6 +170,8 @@ const Packet = struct {
 
 fn code(err: ?Fault, fallback: ?[]const u8) FailureCode {
     const name = if (err) |e| e.code orelse e.type orelse "" else fallback orelse "";
+    // Only a Messages stop reason can signal refusal, not a Responses error code.
+    if (eq(u8, name, "refusal")) return .unknown;
     return std.meta.stringToEnum(FailureCode, name) orelse .unknown;
 }
 
