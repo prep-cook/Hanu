@@ -2224,3 +2224,52 @@ test "turn files reject a changed digest, oversized line and duplicate head in e
         try t.expectEqual(@as(usize, @intFromBool(case.err == error.DuplicateTurnFiles)), e.changed_files.len);
     }
 }
+
+test "turn files reject an unpublished ancestor even off the selected branch" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+        defer s.close();
+        const hidden = (try s.commit(try s.begin(a, .human), &turn, 1)).head;
+        _ = try s.commit(try s.begin(a, .human), &turn, 2);
+        const child = (try s.commit(try s.begin(a, .human), &turn, 3)).head;
+        _ = try s.selectHead("main", .root, null);
+        s.meta.unpublished = &.{hidden};
+        try fs.atomic(t.io, s.dir, "meta.json", try std.json.Stringify.valueAlloc(a, s.meta, .{}));
+        try S.verify(t.allocator, t.io, tmp.dir);
+        try t.expectError(error.InvalidMeta, s.appendTurnFiles(.{ .head = child }));
+        try s.journal.writePositionalAll(t.io, try filesLine(a, child), try s.journal.length(t.io));
+    }
+    try t.expectError(error.InvalidMeta, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{}));
+    const sv = try S.inventory.peek(a, t.io, tmp.dir);
+    try t.expectEqual(1, sv.bad.len);
+    try t.expectEqual(5, sv.bad[0].line);
+    try t.expectEqualStrings("InvalidMeta", sv.bad[0].reason);
+    var count: CountBatches = .{};
+    try t.expect(!try S.inventory.stream(t.allocator, t.io, tmp.dir, &count));
+}
+
+test "turn files still verify when inventory cannot read meta" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+    defer s.close();
+    const head = (try s.commit(try s.begin(a, .human), &turn, 1)).head;
+    try s.appendTurnFiles(.{ .head = head });
+    try fs.atomic(t.io, s.dir, "meta.json", "{");
+    var count: CountBatches = .{};
+    try t.expect(try S.inventory.stream(t.allocator, t.io, tmp.dir, &count));
+    try t.expectEqual(2, count.count);
+    const sv = try S.inventory.peek(a, t.io, tmp.dir);
+    try t.expect(sv.meta_error != null);
+    try t.expectEqual(0, sv.bad.len);
+    try s.journal.writePositionalAll(t.io, try filesLine(a, head), try s.journal.length(t.io));
+    try t.expect(!try S.inventory.stream(t.allocator, t.io, tmp.dir, &count));
+}

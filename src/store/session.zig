@@ -139,11 +139,6 @@ pub const TurnFiles = struct {
         }
     }
 
-    pub fn checkHead(f: TurnFiles, meta: ?Meta, duplicate: bool) !void {
-        if (f.head == .root or meta == null or !meta.?.published(f.head)) return error.InvalidTurnHead;
-        if (duplicate) return error.DuplicateTurnFiles;
-    }
-
     fn hash(f: TurnFiles, a: A) !m.BlobHash {
         const canon = try std.json.Stringify.valueAlloc(a, .{ .turn_files = f }, .{});
         defer a.free(canon);
@@ -187,7 +182,7 @@ pub const Record = struct {
         return std.json.parseFromSliceLeaky(Record, a, line, .{ .allocate = .alloc_always });
     }
 
-    pub fn verify(r: Record, a: A, bytes: usize) !void {
+    pub fn verify(r: Record, a: A, bytes: usize, index: anytype) !void {
         const digest = if (r.turn_files) |f| blk: {
             if (r.nodes.len != 0) return error.InvalidTurnFiles;
             if (bytes > TurnFiles.max_bytes) return error.RecordTooLarge;
@@ -200,13 +195,46 @@ pub const Record = struct {
             break :blk m.BlobHash.of(canon);
         };
         if (!mem.eql(u8, r.hash, &digest.hex())) return error.RecordHashMismatch;
+        if (r.turn_files) |f| {
+            const end = try BatchEnd.published(index, f.head) orelse return error.InvalidTurnHead;
+            if (f.head == .root or !end.foreground) return error.InvalidTurnHead;
+            if (end.annotated) return error.DuplicateTurnFiles;
+        }
+    }
+};
+
+/// Enough of a verified batch to check annotations without retaining its nodes.
+pub const BatchEnd = struct {
+    parent: ?m.NodeId,
+    foreground: bool,
+    annotated: bool = false,
+
+    pub fn init(nodes: []const m.EventNode) BatchEnd {
+        return .{
+            .parent = nodes[0].parent_id,
+            .foreground = switch (nodes[nodes.len - 1].kind) {
+                .model_turn, .tool_exec => true,
+                else => false,
+            },
+        };
     }
 
-    pub fn foreground(node: m.EventNode) bool {
-        return switch (node.kind) {
-            .model_turn, .tool_exec => true,
-            else => false,
-        };
+    fn published(index: anytype, id: m.NodeId) !?BatchEnd {
+        const end = index.batchEnd(id) orelse return null;
+        // Inventory can still verify the journal when it cannot read meta.json.
+        const meta: ?Meta = index.meta;
+        const md = meta orelse return end;
+        if (!md.published(id)) return null;
+        if (md.unpublished.len == 0) return end;
+        // Each batch starts at a previous boundary, even on inactive branches.
+        var child = id;
+        var parent = end.parent;
+        while (parent) |p| {
+            if (@backingInt(p) >= @backingInt(child) or !md.published(p)) return error.InvalidMeta;
+            child = p;
+            parent = (index.batchEnd(p) orelse return error.InvalidMeta).parent;
+        }
+        return end;
     }
 };
 
@@ -606,12 +634,15 @@ pub fn boundary(s: *const Session, id: m.NodeId) bool {
 }
 
 fn checkPublished(s: *const Session, head: m.NodeId) !void {
-    if (!s.boundary(head)) return error.InvalidMeta;
-    // Parents strictly precede their children. Below the watermark the only
-    // possible holes are explicit exclusions, including on inactive branches.
-    if (s.meta.unpublished.len == 0) return;
-    var walk = s.tree().ancestors(head);
-    while (try walk.next()) |n| if (s.recordEnd(n.id) and !s.boundary(n.id)) return error.InvalidMeta;
+    _ = try BatchEnd.published(s, head) orelse return error.InvalidMeta;
+}
+
+fn batchEnd(s: *const Session, id: m.NodeId) ?BatchEnd {
+    const i = std.sort.binarySearch(m.NodeId, s.ends.items, id, orderId) orelse return null;
+    const start = if (i == 0) 0 else @backingInt(s.ends.items[i - 1]) + 1;
+    var end = BatchEnd.init(s.nodes.items[start .. @backingInt(id) + 1]);
+    end.annotated = s.turn_files.contains(id);
+    return end;
 }
 
 fn orderId(a: m.NodeId, b: m.NodeId) std.math.Order {
@@ -766,13 +797,8 @@ fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
 }
 
 fn ingest(s: *Session, r: Record, bytes: usize) !void {
-    try r.verify(s.gpa, bytes);
-    if (r.turn_files) |f| {
-        if (!s.recordEnd(f.head) or !Record.foreground(s.nodes.items[@backingInt(f.head)])) return error.InvalidTurnHead;
-        try f.checkHead(s.meta, s.turn_files.contains(f.head));
-        try s.checkPublished(f.head);
-        return s.turn_files.put(s.gpa, f.head, f);
-    }
+    try r.verify(s.gpa, bytes, s);
+    if (r.turn_files) |f| return s.turn_files.put(s.gpa, f.head, f);
     try s.nodes.appendSlice(s.gpa, r.nodes);
     try s.checkNodes(r.nodes);
     try s.ends.append(s.gpa, r.nodes[r.nodes.len - 1].id);

@@ -114,8 +114,11 @@ pub fn glance(a: A, io: Io, dir: Io.Dir) !Salvage {
 
 const head_bytes = 1024 * 1024;
 
-/// Each published, verified node batch in order, retaining only head IDs
-/// and annotation flags: `ctx.record(nodes)` sees one batch's nodes, valid only during the call.
+/// Each published, verified node batch in order, without retaining payloads.
+/// Annotations can refer to any earlier foreground end, in any order. Exact
+/// duplicate detection in one pass needs one slot per such end, plus other
+/// batch boundaries when checking unpublished ancestors.
+/// `ctx.record(nodes)` sees one batch's nodes, valid only during the call.
 /// False at the first line that cannot be read or verified, where it stops;
 /// an unterminated last line is a write in progress and is skipped.
 /// For a reader that sums a whole journal; `read` and `peek` keep every batch.
@@ -128,7 +131,8 @@ pub fn stream(gpa: A, io: Io, dir: Io.Dir, ctx: anytype) !bool {
         else => return err,
     };
     defer journal.close(io);
-    var index: Index = .{ .a = meta_ar.allocator(), .meta = meta };
+    var index: Index = .{ .a = gpa, .meta = meta };
+    defer index.heads.deinit(gpa);
     var rec = std.heap.ArenaAllocator.init(gpa);
     defer rec.deinit();
     var line: std.ArrayList(u8) = .empty;
@@ -201,14 +205,17 @@ fn scan(a: A, io: Io, journal: Io.File, meta: ?S.Meta, batches: *std.ArrayList(B
     if (line.items.len != 0 or oversize) try bad.append(a, .{ .line = number + 1, .reason = "Truncated" });
 }
 
-// Retain only verified foreground ends across stream's per-line arena resets.
 const Index = struct {
     a: A,
     meta: ?S.Meta,
     batches: ?*std.ArrayList(Batch) = null,
     heads: std.AutoHashMapUnmanaged(m.NodeId, Slot) = .empty,
 
-    const Slot = struct { batch: usize, annotated: bool = false };
+    const Slot = struct { batch: usize, end: S.BatchEnd };
+
+    pub fn batchEnd(index: *const Index, id: m.NodeId) ?S.BatchEnd {
+        return (index.heads.get(id) orelse return null).end;
+    }
 
     fn batch(index: *Index, a: A, number: u64, line: []const u8, bad: *std.ArrayList(Bad)) !Batch {
         var out: Batch = .{ .line = number, .nodes = &.{}, .verified = false, .published = false };
@@ -221,26 +228,26 @@ const Index = struct {
             out.nodes = r.nodes;
             out.published = if (index.meta) |md| md.published(r.nodes[r.nodes.len - 1].id) else true;
         }
-        index.verify(a, r, line.len) catch |err| {
+        r.verify(a, line.len, index) catch |err| {
             if (err == error.OutOfMemory) return err;
             try bad.append(a, .{ .line = number, .reason = @errorName(err) });
             return out;
         };
+        if (r.turn_files) |f| {
+            const slot = index.heads.getPtr(f.head).?;
+            if (index.batches) |bs| bs.items[slot.batch].turn_files = f;
+            slot.end.annotated = true;
+        } else {
+            const end = S.BatchEnd.init(r.nodes);
+            if (end.foreground or (index.meta != null and index.meta.?.unpublished.len != 0)) {
+                _ = try index.heads.getOrPutValue(index.a, r.nodes[r.nodes.len - 1].id, .{
+                    .batch = if (index.batches) |bs| bs.items.len else 0,
+                    .end = end,
+                });
+            }
+        }
         out.verified = true;
         return out;
-    }
-
-    fn verify(index: *Index, a: A, r: S.Record, bytes: usize) !void {
-        try r.verify(a, bytes);
-        if (r.turn_files) |f| {
-            const slot = index.heads.getPtr(f.head) orelse return error.InvalidTurnHead;
-            try f.checkHead(index.meta, slot.annotated);
-            if (index.batches) |bs| bs.items[slot.batch].turn_files = f;
-            slot.annotated = true;
-        } else {
-            const end = r.nodes[r.nodes.len - 1];
-            if (S.Record.foreground(end)) _ = try index.heads.getOrPutValue(index.a, end.id, .{ .batch = if (index.batches) |bs| bs.items.len else 0 });
-        }
     }
 };
 
