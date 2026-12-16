@@ -1,0 +1,176 @@
+"""Exercise the stdio CLI directly and through the model's only tool, Bash."""
+import hashlib
+import json
+import os
+import pathlib
+import signal
+import subprocess
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from fixture import Lab, answer, complete, exe, outputs, project, records, setup, tool, wait
+
+
+schema = {'type': 'object', 'properties': {'text': {'type': 'string'}}}
+media = [{'type': kind, 'data': 'YWJj', 'mimeType': kind + '/test'} for kind in ('image', 'audio')]
+media += [{'type': 'resource', 'resource': {'uri': 'file:///ignored', 'text': 'not printed'}},
+          {'type': 'resource_link', 'name': 'link', 'uri': 'file:///ignored'}]
+log = records / 'server'
+literal = 'a b; $HOME * $(false)'
+
+
+def serve():
+    with log.open('a', buffering=1) as events:
+        print('spawn', file=events)
+        assert os.getcwd() == '/' and sys.argv[2:] == [literal, '']
+        assert os.environ['TOKEN'] == 'binding-value'
+        assert os.environ['PATH'] and os.environ['HOME']
+        assert not {'MCP_TEST', 'HANU_API_KEY', 'UNRELATED', 'XDG_DATA_HOME'} & os.environ.keys()
+        print('private-stderr', file=sys.stderr, flush=True)
+        for line in sys.stdin:
+            req = json.loads(line)
+            method, params = req['method'], req['params']
+            print(method, file=events)
+            if method == 'notifications/cancelled':
+                break
+            response = {'jsonrpc': '2.0', 'id': req['id']}
+            if method == 'server/discover':
+                result = {'supportedVersions': ['2026-07-28'], 'capabilities': {'tools': {}}}
+            elif method == 'tools/list':
+                result = {'tools': [{'name': name, 'description': 'Echo text', 'inputSchema': schema}
+                                    for name in ['echo', '--help']]}
+            elif method == 'tools/call':
+                name = params['name']
+                if name == 'wait':
+                    continue
+                if name == 'drop':
+                    break
+                if name == 'rpc':
+                    response['error'] = {'code': -32001, 'message': 'private-message', 'data': 'private-data'}
+                text = params['arguments'].get('text', name)
+                content = [{'type': 'text', 'text': text}]
+                if name == 'mixed':
+                    content += media + [{'type': 'text', 'text': 'last'}]
+                result = {'resultType': 'complete', 'content': [] if name == 'structured' else content,
+                          'structuredContent': [1, True, None]}
+                if name == 'fail':
+                    result['isError'] = True
+            else:
+                continue  # A late modern handshake can cross initialize.
+            if 'error' not in response:
+                response['result'] = result
+            print(json.dumps(response), flush=True)
+
+
+if sys.argv[1:] and sys.argv[1] == 'serve':
+    serve()
+    sys.exit()
+
+setup()
+os.environ.update(MCP_TEST='binding-value', UNRELATED='unrelated')
+config = pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'hanu/config.json'
+local = project / '.hanu/config.json'
+server = {'transport': 'stdio', 'command': sys.executable, 'args': [__file__, 'serve', literal, ''],
+          'env': {'TOKEN': 'MCP_TEST'}}
+servers = {'fixture42': server}
+
+
+def cli(*args, code=0):
+    env = os.environ.copy()
+    del env['HANU_API_KEY']
+    res = subprocess.run([exe, '-C', project, 'mcp', *args], env=env, capture_output=True, text=True, timeout=90)
+    assert res.returncode == code, (args, res.returncode, res.stderr)
+    assert 'private-' not in res.stderr and 'binding-value' not in res.stdout + res.stderr
+    return res
+
+
+assert cli('ls').stdout.split() == ['SERVER', 'TOOL', 'STATUS']
+assert cli('ls', '-f', 'json').stdout == '[]\n'
+config.parent.mkdir(exist_ok=True)
+config.write_text(json.dumps({'mcp_servers': servers, 'context_budget': 'unrelated'}))
+local.write_text('{"mcp_servers":{}}')
+for args in [('ls',), ('show', 'fixture42', 'echo'), ('call', 'fixture42', 'echo', '{}')]:
+    assert 'InvalidConfig' in cli(*args, code=1).stderr
+local.write_text('{"mcp_servers":null}')
+for bad in ['[]', '{}{}', '{', '{"x":1,"x":2}', ' ' * 65536 + '{}']:
+    assert not cli('call', 'fixture42', 'echo', bad, code=2).stdout
+assert not log.exists()
+config.write_text(json.dumps({'mcp_servers': {**servers, 'absent': dict(server, env={'TOKEN': 'MCP_MISSING'})}}))
+partial = cli('ls', '-f', 'json', code=1)
+assert 'absent' in partial.stderr
+assert json.loads(partial.stdout) == [dict(server='absent', tool=None, status='unavailable'),
+                                     dict(server='fixture42', tool='--help', status='live'),
+                                     dict(server='fixture42', tool='echo', status='live')]
+assert log.read_text().splitlines().count('spawn') == 1
+projected = cli('show', 'fixture42', '--format', 'json', '-c', 'input_schema', '--column', 'tool', '--', '--help')
+assert list(json.loads(projected.stdout).items()) == [('input_schema', schema), ('tool', '--help')]
+assert cli('call', 'fixture42', '--', '--help', '{}').stdout == '--help\n'
+call = ('call', 'fixture42')
+body = json.dumps({'text': 'first\nsecond\x1b\n'})
+assert cli(*call, 'mixed', body, '-f', 'table').stdout == (
+    'first\nsecond\\x1b\n[image]\n[audio]\n[resource]\n[resource_link]\nlast\n')
+projection = cli(*call, 'mixed', body, '-f', 'json', '-c', 'structured_content', '-c', 'tool')
+assert list(json.loads(projection.stdout).items()) == [('structured_content', [1, True, None]), ('tool', 'mixed')]
+assert cli(*call, 'structured', '{}').stdout == '[structured only: use -f json]\n'
+assert cli(*call, 'fail', '{}', code=1).stdout == 'fail\n'
+assert cli(*call, 'fail', '{}', '-c', 'is_error', code=1).stdout == 'is_error  yes\n'
+row = json.loads(cli(*call, 'mixed', body, '-f', 'json').stdout)
+assert row['content'][1:-1] == media and row['content'][0]['text'] == json.loads(body)['text']
+assert row['structured_content'] == [1, True, None] and row['is_error'] is False
+err = cli(*call, 'rpc', '{}', code=1).stderr
+assert all(word in err for word in ('fixture42', 'tools/call', '-32001'))
+log.write_text('')
+assert 'effects unknown' in cli(*call, 'drop', '{}', code=1).stderr
+assert log.read_text().splitlines().count('tools/call') == 1
+for sig in (signal.SIGINT, signal.SIGTERM):
+    log.write_text('')
+    with subprocess.Popen([exe, 'mcp', *call, 'wait', '{}'], cwd=project, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        wait(lambda: 'tools/call' in log.read_text(), 'outstanding call', timeout=60)
+        proc.send_signal(sig)
+        stdout, stderr = proc.communicate(timeout=30)
+        assert proc.returncode == 130 and not stdout and b'effects unknown' in stderr
+    assert 'notifications/cancelled' in log.read_text()
+
+
+def reply(body, i, conn):
+    if i in (1, 6):
+        item = answer('ready')
+    elif i == 2:
+        item = tool('list', 'hanu mcp ls')
+    else:
+        receipt = outputs(body)[-1]
+        text = receipt['output']
+        assert '[meter ' in text and 'result=exit:0' in text, text
+        if i == 3:
+            assert receipt['call_id'] == 'list' and 'fixture42' in text and 'echo' in text
+            item = tool('show', 'hanu mcp show fixture42 echo')
+        elif i == 4:
+            assert receipt['call_id'] == 'show' and 'Echo text' in text and 'input_schema' in text
+            item = tool('invoke', "hanu mcp call fixture42 echo '{\"text\":\"ok\"}'")
+        else:
+            assert i == 5 and receipt['call_id'] == 'invoke' and 'ok' in text.splitlines()
+            assert log.read_text().splitlines().count('tools/call') == 1
+            item = answer('echo complete')
+    return [complete(str(i), item)], False
+
+
+log.write_text('')
+with Lab('mcp', reply, mode='sse', retry={'enabled': False}) as lab:
+    rows = lab.cli('--json-events', '-p', 'before')
+    sid = rows[0]['start']['session_id']
+    config.write_text(json.dumps({'base_url': lab.base_url, 'mcp_servers': servers}))
+    run = subprocess.run([exe, '--resume', sid, '-p', 'use echo'], cwd=project, capture_output=True, text=True, timeout=180)
+    assert run.returncode == 0 and run.stdout == 'echo complete\n', run.stderr
+    config.write_text(json.dumps({'base_url': lab.base_url}))
+    lab.cli('--resume', sid, '--json-events', '-p', 'after')
+    assert len(lab.wires) == 6
+    first = lab.wires[0][1]
+    line = 'Run hanu mcp ls in Bash to discover available MCP servers and tools.'
+    assert first['instructions'].splitlines().count(line) == 1 and 'fixture42' not in first['instructions']
+    assert [entry['name'] for entry in first['tools']] == ['bash']
+    for _, body in lab.wires:
+        assert body['instructions'] == first['instructions'] and body['tools'] == first['tools']
+    init = lab.cli('session', 'log', sid)[0]['kind']['session_init']
+    assert bytes(init['prompt_hash']['digest']) == hashlib.sha256(first['instructions'].encode()).digest()
+    assert log.read_text().splitlines().count('tools/call') == 1
+print('PASS: MCP stdio through Bash and stable resume instructions')
