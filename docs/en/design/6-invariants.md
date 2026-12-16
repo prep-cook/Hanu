@@ -43,3 +43,7 @@ Check external processes and the workspace before `/ack-effects`. Acknowledgment
 - Hard run limits allow no extra model turn. The last attempt can exceed the cap before usage arrives. Limits are best-effort and subject to tampering. Enforce strict budgets at the gateway.
 - If the user sets a worker key, every Bash command can read it. Environment filtering is not a sandbox. A Bash child can still read the parent's environment via `/proc/<pid>/environ` on Linux or `ps` on macOS. If the model copies the worker key to another exported variable, the session records it in `env_delta`.
 - Never retry a lost `tools/call` reply. Mark `effects_unknown` in the command diagnostic. Report RPC errors on stderr by server, method and numeric code, never the peer's message or data.
+
+| # | Failure | Rule |
+|---|---|---|
+| 12 | Terminal left in raw mode or on the alternate screen | Use one [teardown](5.2-tui.md#terminal-lifecycle) on exit, SIGTERM, SIGHUP, `Ctrl+Z` and before a `/resume` relaunch. Run it before shutdown joins, ignore write errors and never restore the line discipline twice. On panic, vaxis resets the basic modes best effort. SIGKILL and a terminal already gone are not covered. |
