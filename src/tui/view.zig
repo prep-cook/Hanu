@@ -834,23 +834,16 @@ fn appendFiles(s: *View, value: m.TurnFiles) !void {
     s.files_head = value.head;
 }
 
-/// The file headers the journal keeps for this session's turns. Hunks are
-/// never journaled. A journal that cannot be read shows no headers.
-fn journalFiles(a: A, r: *rt) !std.AutoHashMapUnmanaged(m.NodeId, m.TurnFiles) {
-    var out: std.AutoHashMapUnmanaged(m.NodeId, m.TurnFiles) = .empty;
-    if (r.session.turn_files.count() == 0) return out;
-    const sv = rt.inventory.peek(a, r.io, r.session.dir) catch |err| {
+/// The file headers the journal keeps for `head`: the session reads back
+/// that one record. Hunks are never journaled; a changed line shows nothing.
+fn journalFiles(a: A, r: *rt, head: m.NodeId) !?m.TurnFiles {
+    const f = r.session.turnFiles(a, head) catch |err| {
         if (err == error.OutOfMemory) return err;
-        return out;
-    };
-    for (sv.batches) |b| {
-        const f = b.turn_files orelse continue;
-        if (!b.verified or !r.session.turn_files.contains(f.head)) continue;
-        const files = try a.alloc(m.TurnFiles.File, f.files.len);
-        for (files, f.files) |*to, from| to.* = .{ .path = from.path, .status = from.status, .added = from.added, .deleted = from.deleted, .reason = from.reason };
-        try out.put(a, f.head, .{ .head = f.head, .state = f.state, .reason = f.reason, .truncated = f.truncated, .files = files });
-    }
-    return out;
+        return null;
+    } orelse return null;
+    const files = try a.alloc(m.TurnFiles.File, f.files.len);
+    for (files, f.files) |*to, from| to.* = .{ .path = from.path, .status = from.status, .added = from.added, .deleted = from.deleted, .reason = from.reason };
+    return .{ .head = f.head, .state = f.state, .reason = f.reason, .truncated = f.truncated, .files = files };
 }
 
 /// Every block so far belongs to a durable batch. Text streamed before it
@@ -926,13 +919,12 @@ pub fn restore(s: *View, r: *rt) !void {
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
     const a = ar.allocator();
-    const files = try journalFiles(a, r);
     for (try r.session.tree().lineage(a, r.session.meta.head)) |node| {
         try s.includeUsage(node);
         if (node.kind == .context_edit) {
             try s.update(.{ .context_edited = try r.session.editSummary(node.id) });
         } else try s.restoreNode(a, node.kind);
-        if (files.get(node.id)) |value| try s.appendFiles(value);
+        if (try journalFiles(a, r, node.id)) |value| try s.appendFiles(value);
     }
     s.budget = r.budget;
     s.batch_start = s.calls.items.len;
