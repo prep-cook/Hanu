@@ -1,7 +1,5 @@
 ## 6. Module Contracts, Bounded Resources & Negative-Space Audit (Hard Invariants)
 
-> If a PR changes any capacity, budget or phase below, update the table in the same commit.
-
 ### 6.1 Compile-Time Bounded Resource Contracts
 
 | Module | Resource | Compile-Time Constant / Default Upper Bound | Saturation / Overflow Behavior |
