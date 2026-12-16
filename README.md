@@ -168,4 +168,8 @@ In the TUI, `/usage` (or `/cost`) opens a panel with three tabs. Session shows t
 
 The TUI ships with four built-in themes: `main` (default), `moon`, `dawn` (Rosé Pine) and light `mist`. Select one via `hanu --theme dawn`, `HANU_THEME`, or `"theme": "dawn"`. Custom JSON palettes can be placed at `~/.config/hanu/themes/<name>.json` and reloaded live with `/theme <name>`.
 
+## Contributing
+
+This repository does not accept pull requests from outside contributors. Report bugs and suggestions in issues.
+
 [Architecture & Design](docs/en/DESIGN.md) · [AGPL-3.0-only](LICENSE)
