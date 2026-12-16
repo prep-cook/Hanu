@@ -164,6 +164,7 @@ else
     m3 "$tui" fork.py
     m3 "$tui" progress.py
     m3 "$tui" language.py
+    m3 "$tui" groups.py
 fi
 
 if [[ $profile == nightly ]]; then
