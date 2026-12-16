@@ -224,6 +224,12 @@ pub fn httpError(a: A, body: []const u8) FailureCode {
     return code(e.@"error", e.code);
 }
 
+/// Responses needs a terminal JSON event, even if the SSE peer sends [DONE].
+pub fn sseData(frame: @import("wire_sse.zig").Frame) error{IncompleteResponse}![]const u8 {
+    if (eq(u8, frame.data, "[DONE]")) return error.IncompleteResponse;
+    return frame.data;
+}
+
 pub const Complete = struct { model: m.ModelTurn, blobs: []const m.context.ResolvedBlob, usage: Usage };
 pub const Notice = union(enum) { text: []const u8, reasoning: []const u8, ready: m.Call };
 // Invalid usage affects accounting, not the provider's failure or retry decision.

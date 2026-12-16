@@ -106,11 +106,9 @@ const Exchange = struct {
         var frames: sse.Frames = .{};
         defer frames.deinit(a);
         while (x.result == null) {
-            const msg = frames.next(a, r) catch |err| {
-                x.fail(classify(if (err == error.IncompleteResponse) error.EndOfStream else err, false));
-                return;
-            };
-            x.feed(io, msg) catch x.fail(.{ .kind = .protocol });
+            const frame = frames.next(a, r) catch |err| return x.fail(classify(err, false));
+            const data = codec.sseData(frame) catch return x.fail(.{ .kind = .drop });
+            x.feed(io, data) catch x.fail(.{ .kind = .protocol });
         }
     }
 };

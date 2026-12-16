@@ -4,20 +4,26 @@ const std = @import("std");
 const A = std.mem.Allocator;
 const limit = @import("wire_ws.zig").limit;
 
+pub const Frame = struct { event: ?[]const u8, data: []const u8 };
+
 pub const Frames = struct {
     line: std.ArrayList(u8) = .empty,
+    event: std.ArrayList(u8) = .empty,
     data: std.ArrayList(u8) = .empty,
     first: bool = true,
     after_cr: bool = false,
 
     pub fn deinit(s: *Frames, a: A) void {
         s.line.deinit(a);
+        s.event.deinit(a);
         s.data.deinit(a);
     }
 
-    pub fn next(s: *Frames, a: A, r: *std.Io.Reader) ![]const u8 {
+    /// Both slices borrow storage until the next call or deinit.
+    pub fn next(s: *Frames, a: A, r: *std.Io.Reader) !Frame {
+        s.event.clearRetainingCapacity();
         s.data.clearRetainingCapacity();
-        var field = false;
+        var has_data = false;
         while (true) {
             s.line.clearRetainingCapacity();
             while (true) {
@@ -39,16 +45,26 @@ pub const Frames = struct {
                 s.first = false;
             }
             if (line.len == 0) {
-                if (!field) continue;
-                if (std.mem.eql(u8, s.data.items, "[DONE]")) return error.IncompleteResponse;
-                return s.data.items;
+                if (has_data) return .{
+                    .event = if (s.event.items.len == 0) null else s.event.items,
+                    .data = s.data.items,
+                };
+                s.event.clearRetainingCapacity();
+                continue;
             }
-            const data = std.mem.cutPrefix(u8, line, "data:") orelse if (std.mem.eql(u8, line, "data")) @as([]const u8, "") else continue;
-            const val = std.mem.cutPrefix(u8, data, " ") orelse data;
-            if (val.len + @intFromBool(field) > limit - s.data.items.len) return error.MessageTooLong;
-            if (field) try s.data.append(a, '\n');
+            var parts = std.mem.splitScalar(u8, line, ':');
+            const name = parts.first();
+            const val = std.mem.cutPrefix(u8, parts.rest(), " ") orelse parts.rest();
+            if (std.mem.eql(u8, name, "event")) {
+                s.event.clearRetainingCapacity();
+                try s.event.appendSlice(a, val);
+                continue;
+            }
+            if (!std.mem.eql(u8, name, "data")) continue;
+            if (val.len + @intFromBool(has_data) > limit - s.data.items.len) return error.MessageTooLong;
+            if (has_data) try s.data.append(a, '\n');
             try s.data.appendSlice(a, val);
-            field = true;
+            has_data = true;
         }
     }
 };

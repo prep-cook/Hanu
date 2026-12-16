@@ -91,7 +91,7 @@ graph TB
 ### 1.1 五大同构合一与唯一实证性能豁免
 
 - **五大同构合一**：
-  1. **WS 与 HTTP SSE**：100% 共享 `provider/codec.zig` 与 `provider/segment.zig`，差异仅限于极薄字节载体（`wire_ws` / `wire_sse`）。
+  1. **WS 与 HTTP SSE**：Responses 在两种传输方式下共用 JSON 编解码器 `provider/codec.zig` 和重试策略 `provider/segment.zig`。`wire_ws` 和 `wire_sse` 分别负责分帧。
   2. **TUI 与 Headless**：共享同一 `L2.Runtime` 与同一 `L3.term_proto`（OSC 7501/7/2），内核零 `if (is_tui)` 分叉。
   3. **推进 / `ContextEdit` / `/rewind` / `--resume` / WS 重放**：全部收敛为 L0 单一纯函数 `materialize(tree, head)`。
   4. **模型 `[meter ...]` 与 TUI 底栏、`/context`**：同一 `L0.Budget` 的两个纯渲染视图，累计用量来自 `MeterSnapshot`。
@@ -215,7 +215,11 @@ headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。
 
 ### 3.2 `hanu_provider`：OpenAI Responses、本机 `cook-router`、WS 自然分段与统一自动重试
 
-`codec.zig` 负责 Responses JSON，`wire_ws.zig` / `wire_sse.zig` 只处理各自的帧。`transport.zig` 持有连接、`previous_response_id` 和段时钟；`segment.zig` 的 `Link.roll` 和 `Budget.failed` 是纯决策。`prompt_cache_key` 取会话 ID；链路字段不写入 L0。
+`wire_sse.Frames.next` 返回 `{event?, data}`。它跳过流开头的 UTF-8 BOM，识别 LF、CRLF 和 CR 三种行尾。空行表示一帧结束。帧内至少有一个 `data` 字段时，返回最后一个事件名和用 LF 连接的 `data` 字段值。注释和保活空行不产生帧。
+
+读帧时原样返回 `[DONE]`。Responses 编解码器忽略 SSE 事件名，从 JSON 读取事件类型。若在终止事件之前收到 `[DONE]`，则按断链处理，不算成功完成。
+
+`transport.zig` 持有连接、`previous_response_id` 和段时钟；`segment.zig` 的 `Link.roll` 和 `Budget.failed` 是纯决策。`prompt_cache_key` 取会话 ID；链路字段不写入 L0。
 
 每次发布后台结果立即重置链路，再通知观察者。下一请求全量重放：由谱系授权表解析引用，仅用 `developer` 发送带固定警示的受限元信息（每项 ≤1024 B，不传命令、原始分支、cwd 或输出）。实际用户消息仍在历史之后。Wave 3 自动唤醒只发闭合历史，`messages=[]`，WS 不带 `previous_response_id`，SSE 语义相同。不伪造用户或 note；若提供方拒绝 `developer`，明确报错并解除武装，不改角色重发。
 
@@ -228,7 +232,7 @@ headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。
 
 **阶段决定是否重试。** `auto` 的 WS **升级握手**遇普通 `400/404/426/501` 可降级 SSE；连续 3 次临时握手失败（包括响应头前 EOF 或半截响应头）也可降级。降级仍消耗同一个请求预算，显式 `ws` 不暗切 SSE。对于 **HTTP POST**，普通 `400` 和 `401/403/404/422` 快速失败，不因这些状态降级；命名状态丢失的例外见上表。非法头、TLS 初始化或证书校验失败也不按临时断链重试。
 
-- **请求进度超时**：SSE 收到成功响应头、WS 开始一次请求后，连续 `300 s` 没有新的 Responses 事件就断开，按下述断链规则处理。只由解码后的事件续期，SSE 注释和 WS Ping/Pong 不续期。此期限可立即取消，不是整轮时限，也不是请求间的 `ws_idle_ttl_s`。
+- **请求进度超时**：SSE 收到成功响应头、WS 开始一次请求后，连续 `300 s` 没有新的 Responses 事件就断开，按下述断链规则处理。只有解码出 API 进度事件才重置计时，SSE 注释、空行和 WS Ping/Pong 均不重置。此期限可立即取消，不是整轮时限，也不是请求间的 `ws_idle_ttl_s`。
 - **可重试**：首个内容前的传输中断、超时、HTTP `408/429/500/502/503/504/529`、`server_error` 等已知临时错误，以及 WS 关闭码 `1001/1006/1011/1012/1013`。半流断链默认记录 `incomplete`；只有显式开启 `retry_on_midstream_drop` 且未产生工具副作用才允许回滚半轮再试。
 - **退避**：从首次请求计入 `max_attempts`。指数延时 `ms = min(max_delay_ms, initial_delay_ms × backoff_factor^(attempt−1))`，Full Jitter 在 `[0, ms]` 取整数；启用 `respect_retry_after` 时再取不低于 `Retry-After` 的延时（受 `max_delay_ms` 限制）。等待期间仍为 `.working`，输入框上方状态行显示下次尝试、原因与剩余时间；取消或 `/retry off` 可打断等待。
 - **收发所有权**：一个独立任务独占 WS 的读写，Bash 运行期间也能收帧；每 25 s 发 Ping，对 Ping 回 Pong，对 Close 尽力刷出回帧再报告断链。SSE 发送完整历史，不依赖 WS 前缀。
@@ -468,6 +472,7 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | **L2 后台槽** | 预留 + 活动 + 未结算 ≤4，无等待池 | 每命令 UTF-8 ≤4096 B，必须指定 `--timeout-s`（1..86400 秒）；每调用 ≤16 操作、每批 ≤64，state/staging ≤8/64 KiB | 每项预留 128 B 投影空间；每份归档 ≤64 MiB，最多同时 256 MiB；四个采集器 payload 共 192 KiB，含前台 240 KiB，不含快照、栈、历史归档等 |
 | **L1 `exec/sink`** | 采集器 payload（非进程 RSS） | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | 超 `16 KiB` 或 `200` 行尽力归档原始字节；邮箱的 UTF-8 预览副本另计 |
 | **L1 `exec/bash`** | 超时 / 候选 `env_delta` | 默认 `120s`、最多 `86400s` / `64 KiB`、`512` 条 | 超时/取消按 PGID 发 TERM，再升级 KILL 并回收；delta 超限**整份候选快照作废**，保留上一份，不截断提交 |
+| **L1 `provider`** | SSE 和 WS 上的 Responses | SSE 每行、每个事件的数据各限 `1 MiB`，每条流的事件数据合计限 `16 MiB`，输出项最多 `1,024` 个 | 超限按协议错误处理。SSE 的数据大小包括连接 `data` 字段的 LF。 |
 | **L1 `provider`** | WS 软/硬/空闲/心跳；重试 | 默认 `45m/53m/8m/25s`；`max_attempts <= 64`（默认 8），`max_delay_ms <= 300000`（默认 30000） | 只在请求边界切段；握手降级、退避和快速失败的条件见 §3.2 |
 | **L1 `store`** | 草稿与最终闭合投影 | `8 MiB` | 草稿拒绝后保留 `.rejected`（超长草稿只保存已读的有界前缀）；原基线加本轮也放不下时不推进 head，见 §2.2 |
 | **L3 `config`** | Skills 索引（不是扫描时间上限） | `64` 条 / `160` 字符每条 | 有序、去重；`hanu skill list` 对截断给出提示 |
