@@ -4654,8 +4654,12 @@ test "/usage Agents reads this session's ledger on a worker; r reads again; clos
     try t.expect(u.tab == .agents and u.agents != null);
     try t.expectEqual(1, u.agents.?.sum.entries.items.len);
     try t.expectEqual(@as(?u64, 81_200), u.agents.?.sum.own);
+    // A second worker appears; `r` reads the ledger again. The read may finish
+    // before the next line runs, so wait for it instead of checking the token.
+    try rt.ledger.write(t.io, r.ledger_path, .{ .schema = 1, .parent_run = &r.run_id, .child_run = "77c0a200000000000000000000000000", .session_id = "child2", .launch_path = "/", .model = "gpt-6.2-sol", .effort = "high", .started_ms = 3, .updated_ms = 4, .state = .exited, .turns = 1, .input = 1, .cached = 0, .output = 1, .cost_microusd = 1_000, .estimated = false, .children_cost_microusd = 0 });
     try s.decoder.feed(&s, "r");
-    try t.expect(s.agents_load.token.load(.acquire) != null);
+    try s.agents_load.await(t.io);
+    try t.expectEqual(2, s.overlay.?.usage.?.agents.?.sum.entries.items.len);
     try s.decoder.feed(&s, "q");
     try t.expect(s.overlay == null);
     // Joined: no read outlives the panel.
