@@ -28,7 +28,7 @@ By default Hanu connects to the OpenAI Responses API at `http://127.0.0.1:8317/v
 hanu                                    # Start TUI in default agent role; accepts an optional first message
 hanu advisor                            # Start TUI in Advisor role (~/.config/hanu/advisor.md, background tasks on Responses)
 hanu -p 'Explain how to run the tests'  # Final answer on stdout; diagnostics on stderr
-hanu probe                              # Responses: WS and SSE by default. Chat: SSE only
+hanu probe                              # Responses: WS and SSE by default. Chat and Messages: SSE only
 hanu model list --refresh               # Query and cache gateway models alongside local capability metadata
 hanu skill list                         # List local Skills without making a model request
 hanu mcp ls                             # List live tools from configured servers
@@ -81,7 +81,7 @@ In the TUI, `/resume` lists this directory's sessions, newest first, two lines e
 
 With `-p` or `--json-events`, set process-wide limits such as `--max-turns 10 --max-cost 0.50 --timeout 30m`. Hanu counts completed model responses, charges reported usage even on failed attempts, and includes idle time. By default the model receives a notice on the next tool receipt and can continue; `--hard-limits` blocks the next request (exit `3`) or cancels on timeout (`124`). A sent request can exceed the limit, so use a gateway budget for a strict cap. `stop_reason` is `done`, `cancelled`, `error`, `stream_dropped_after_tool`, `turn_limit`, `cost_limit` or `timeout`. A limit reason can also mean the turn completed after a soft notice.
 
-For `--max-cost`, set `price.input` and `price.output` in the model catalog. Kimi also requires `price.cache_write`. If a required rate is missing, a soft limit warns and cost stays unknown. With `--hard-limits`, Hanu exits before sending a request (`CostUnenforceable`, exit `2`). If cost becomes unknown during a run, a hard cost limit blocks the next request or retry.
+For `--max-cost`, set `price.input` and `price.output` in the model catalog. Kimi and Messages also require `price.cache_write`. If a required rate is missing, a soft limit warns and cost stays unknown. With `--hard-limits`, Hanu exits before sending a request (`CostUnenforceable`, exit `2`). If cost becomes unknown during a run, a hard cost limit blocks the next request or retry.
 
 If the connection drops mid-response, Hanu retries by default without repeating earlier tool calls. Set `retry.retry_on_midstream_drop` to `false` to disable mid-stream retries. If a disconnect leaves a partial response incomplete after tools ran earlier in the same turn, `result` and the handoff report `stream_dropped_after_tool`.
 
@@ -148,7 +148,33 @@ Chat uses SSE for `transport: "auto"` or `"sse"`. `"ws"` and `store: true` cause
 
 **Chat reasoning is stored in plaintext** under the session's `blobs/` directory. Hanu omits private reasoning when switching APIs, endpoints or models. Notes and edited rows can replay without reasoning. Chat does not support Advisor background tasks: `/bg` returns `TaskUnavailable`. If the selected history contains background results, resume on Responses or rewind before those results.
 
-**Anthropic Messages is not selectable yet.** The [codec tests](tests/m3/messages/README.md) cover signed history replay and cache-write charges. The codec keeps any thinking text in plaintext in private replay blobs.
+### Claude via Anthropic Messages
+
+Set the endpoint and key variable in your **user** `config.json`:
+
+```json
+{
+  "base_url": "https://api.anthropic.com",
+  "api_key_env": "ANTHROPIC_API_KEY",
+  "model": "claude-sonnet-5-5"
+}
+```
+
+In `models.json` beside it, select `messages` without a `profile`:
+
+```json
+{
+  "version": 1,
+  "models": {
+    "claude-sonnet-5-5": {"api": "messages"},
+    "claude-opus-5-5": {"api": "messages"}
+  }
+}
+```
+
+Export `ANTHROPIC_API_KEY` in your shell. From your project, run `hanu probe`. Look for `sse PASS: api=messages` and token counts, including cache writes. Then try `hanu -p 'Run pwd and report the directory.'` and `hanu -c -p 'Which directory was that?'`.
+
+Messages requires SSE (`auto` or `sse`) and `store:false`. It uses adaptive thinking with `--effort low|medium|high|xhigh|max` (default `medium`). **Hanu stores thinking text in plaintext** in the session's `blobs/` directory. On resume it replays signed blocks unchanged only for the original API, endpoint and model.
 
 ### Pricing and usage
 
