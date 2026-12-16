@@ -220,12 +220,11 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
         return reportFailure(json, out, error.InvalidRunLimit, try sourceMessage(arena, parsed, session, msg));
     } else .{};
     const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
-    const missing_write = cfg.api.billsWrites() and entry.price != null and entry.price.?.cache_write == null;
-    const price = if (missing_write) null else entry.price;
-    if (limits.hard and limits.max_cost_microusd != null and price == null) {
-        if (missing_write) return reportFailure(json, out, error.CostUnenforceable, "CostUnenforceable: set price.cache_write for this model in models.json");
-        return error.CostUnenforceable;
-    }
+    const price = startupPrice(cfg.api, entry.price, limits) catch |err| {
+        const field = if (entry.price == null) "price" else "price.cache_write";
+        const msg = try arena.print("{t}: set {s} for this model in models.json", .{ err, field });
+        return reportFailure(json, out, err, msg);
+    };
     const interactive = runsTui(parsed, tty);
     const has_tui = @import("features").tui;
     const resumed = if (session) |sid| try std.Io.Dir.openDirAbsolute(init.io, try std.Io.Dir.path.join(arena, &.{ cfg.session_root orelse return error.MissingDataHome, sid }), .{ .follow_symlinks = false }) else null;
@@ -402,9 +401,19 @@ fn reportFailure(json: bool, out: *std.Io.Writer, err: anyerror, msg: []const u8
 
 fn startFailure(json: bool, out: *std.Io.Writer, err: anyerror) !u8 {
     std.log.err("{t}", .{err});
-    if (!json and err != error.CostUnenforceable and err != error.BudgetExhausted) return 1;
+    if (!json and err != error.BudgetExhausted) return 1;
     if (json) try headless.writeStartError(out, err);
     return headless.startCode(err);
+}
+
+const RunPrice = @FieldType(runtime.Options, "price");
+
+fn startupPrice(api: provider.transport.Api, price: RunPrice, limits: config.Limits) error{CostUnenforceable}!RunPrice {
+    if (price) |p| {
+        if (!api.billsWrites() or p.cache_write != null) return p;
+    }
+    if (limits.hard and limits.max_cost_microusd != null) return error.CostUnenforceable;
+    return null;
 }
 
 fn workerKey(env: *const std.process.Environ.Map, parent: []const u8, source: ?[]const u8) !?[]const u8 {
@@ -501,6 +510,20 @@ fn newest(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map,
         if (!try runtime.inventory.running(io, dir)) return s.id;
     }
     return null;
+}
+
+test "startup rejects incomplete pricing only for a hard cost cap" {
+    const t = std.testing;
+    const kimi: provider.transport.Api = .{ .chat_completions = .kimi };
+    const cap: config.Limits = .{ .hard = true, .max_cost_microusd = 1 };
+    const base: RunPrice = .{ .input = 4, .output = 8 };
+    try t.expectError(error.CostUnenforceable, startupPrice(kimi, base, cap));
+    try t.expectError(error.CostUnenforceable, startupPrice(.responses, null, cap));
+    try t.expectEqual(null, try startupPrice(kimi, base, .{ .max_cost_microusd = 1 }));
+    try t.expectEqual(null, try startupPrice(kimi, base, .{ .hard = true }));
+    try t.expectEqualDeep(base, try startupPrice(.responses, base, cap));
+    const free_writes: RunPrice = .{ .input = 4, .output = 8, .cache_write = 0 };
+    try t.expectEqualDeep(free_writes, try startupPrice(kimi, free_writes, cap));
 }
 
 test "worker key must be present, nonempty and different from the parent" {

@@ -51,6 +51,24 @@ const Project = struct {
     }
 };
 
+test "a hard cost cap reports the missing model price or Kimi write rate at startup" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{
+        \\  "unpriced":{"api":"responses"},
+        \\  "kimi":{"api":"chat_completions","profile":"kimi","price":{"input":4,"output":8}}
+        \\}}
+    });
+    const args = .{ "--json-events", "--max-cost", "1", "--hard-limits", "--model" };
+    try p.failure(&(args ++ .{"kimi"}), 2, "CostUnenforceable", "set price.cache_write for this model in models.json");
+    try p.failure(&(args ++ .{"unpriced"}), 2, "CostUnenforceable", "set price for this model in models.json");
+}
+
 test "fork rejects a changed base before reserving the destination" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
