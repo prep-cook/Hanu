@@ -614,7 +614,7 @@ const Repo = struct {
     }
 
     fn start(r: *Repo) !Diff {
-        return Diff.start(r.arena.allocator(), t.io, &r.env, r.cwd);
+        return Diff.start(r.arena.allocator(), t.io, &r.env, r.cwd, null);
     }
 
     fn change(r: *Repo, script: []const u8) !m.TurnFiles {

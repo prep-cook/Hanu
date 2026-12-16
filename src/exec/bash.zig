@@ -68,6 +68,7 @@ fn program(a: A, io: Io, base: *const Map, name: []const u8) ![]const u8 {
 
 pub const GitOptions = struct {
     stdin: ?Io.File = null,
+    stop: ?*const Io.Event = null,
     truncated: ?*bool = null,
     deadline: ?Io.Clock.Timestamp = null,
 };
@@ -86,8 +87,21 @@ pub fn git(a: A, io: Io, base: *const Map, argv: []const []const u8, opts: GitOp
     var reader: Io.File.MultiReader = undefined;
     reader.init(a, io, storage.toStreams(), &.{child.stdout.?});
     defer reader.deinit();
-    const timeout: Io.Timeout = .{ .deadline = opts.deadline orelse gitDeadline(io) };
-    while (reader.fill(4096, timeout)) |_| {
+    const deadline = opts.deadline orelse gitDeadline(io);
+    while (true) {
+        // Future.cancel joins. Instead the turn owner signals a stop and this
+        // worker checks it even when Git has not written anything to stdout.
+        var until = deadline;
+        if (opts.stop) |stop| {
+            if (stop.isSet()) return error.Canceled;
+            const poll = Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(20) });
+            if (poll.compare(.lt, deadline)) until = poll;
+        }
+        reader.fill(4096, .{ .deadline = until }) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.Timeout => if (until.compare(.lt, deadline)) continue else return err,
+            else => return err,
+        };
         const bytes = reader.reader(0).buffered();
         if (bytes.len <= 65536) continue;
         const flag = opts.truncated orelse return error.GitOutputTooLong;
@@ -95,11 +109,12 @@ pub fn git(a: A, io: Io, base: *const Map, argv: []const []const u8, opts: GitOp
         flag.* = true;
         if (!std.unicode.utf8ValidateSlice(bytes[0..end])) return error.InvalidGitOutput;
         return a.dupe(u8, bytes[0..end]);
-    } else |err| if (err != error.EndOfStream) return err;
+    }
     try reader.checkAnyError();
     // EOF can precede exit. Keep the same deadline until wait cannot block.
     while (!try exited(child.id.?)) {
-        if (timeout.deadline.durationFromNow(io).raw.toNanoseconds() <= 0) return error.Timeout;
+        if (opts.stop) |stop| if (stop.isSet()) return error.Canceled;
+        if (deadline.durationFromNow(io).raw.toNanoseconds() <= 0) return error.Timeout;
         try Io.sleep(io, .fromMilliseconds(1), .awake);
     }
     if (!(try child.wait(io)).success()) return error.GitProbeFailed;

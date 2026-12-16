@@ -989,26 +989,17 @@ const TurnCapture = struct {
     stop: Io.Event = .unset,
 
     fn endpoints(r: *Runtime, a: A) !m.TurnFiles {
-        defer r.capture.stop.set(r.io);
         if (try worktreeRoot(r.io, r.launch_path) == null) return error.NotWorktree;
-        var d = try exec.TurnDiff.start(a, r.io, r.base, r.launch_path);
+        var d = try exec.TurnDiff.start(a, r.io, r.base, r.launch_path, &r.capture.stop);
         defer d.deinit();
         r.capture.ready.set(r.io);
         try r.capture.close.wait(r.io);
         return d.finish();
     }
 
-    // Future.cancel joins. Keep that wait off the owner even on first dispatch,
-    // navigation or a second turn arriving while Git is still running.
-    fn collect(r: *Runtime, a: A) !m.TurnFiles {
-        var job = try r.io.concurrent(endpoints, .{ r, a });
-        r.capture.stop.waitUncancelable(r.io);
-        return job.cancel(r.io);
-    }
-
     fn run(r: *Runtime, controller: ?FileController, observer: Observer) void {
         var arena = std.heap.ArenaAllocator.init(r.gpa);
-        const files = collect(r, arena.allocator()) catch |err| exec.TurnDiff.failure(err);
+        const files = endpoints(r, arena.allocator()) catch |err| exec.TurnDiff.failure(err);
         // Even an early discovery failure belongs to the eventual published head.
         r.capture.ready.set(r.io);
         r.capture.close.waitUncancelable(r.io);
@@ -4437,14 +4428,17 @@ test "turn files reject a late baseline and retire unfinished work on its origin
         const setup = try std.process.run(a, t.io, .{ .cwd = .{ .dir = tmp.dir }, .argv = &.{
             "bash", "-ec",
             \\git init -q; echo '*' > .git/info/exclude
-            \\printf '#!/bin/sh\ncase "$*" in *status*) if test -f "%s/slow"; then touch "%s/probing"; exec sleep 10; fi;; esac\nexec "%s" "$@"\n' "$PWD" "$PWD" "$(command -v git)" > git
+            \\printf '#!/bin/sh\ncase "$*" in *status*) if test -f "%s/slow"; then if test -f "%s/eof"; then exec >&-; fi; touch "%s/probing"; exec sleep 10; fi;; esac\nexec "%s" "$@"\n' "$PWD" "$PWD" "$PWD" "$(command -v git)" > git
             \\chmod +x git
         } });
         try t.expect(setup.term.success());
         var env = std.process.Environ.Map.init(a);
         try env.put("PATH", try a.print("{s}:{s}", .{ cwd, t.environ.getPosix("PATH").? }));
         var trace: Trace = .{};
-        var r = try init(t.allocator, t.io, tmp.dir, &env, cwd, ledgerOpts, false, .{
+        var limited = Io.Threaded.init(t.allocator, .{ .concurrent_limit = .limited(1) });
+        defer limited.deinit();
+        const io = if (case == .idle) limited.io() else t.io;
+        var r = try init(t.allocator, io, tmp.dir, &env, cwd, ledgerOpts, false, .{
             .ptr = &trace,
             .notifyIdle = Trace.notify,
             .files = .{ .ptr = &trace, .notify = Trace.files },
@@ -4452,6 +4446,7 @@ test "turn files reject a late baseline and retire unfinished work on its origin
         defer r.deinit();
         const g = try r.session.begin(a, .human);
         defer r.session.releaseGuard(g);
+        if (case == .next) try tmp.dir.writeFile(t.io, .{ .sub_path = "eof", .data = "" });
         if (case == .late) try tmp.dir.writeFile(t.io, .{ .sub_path = "slow", .data = "" });
         r.startFiles();
         if (case != .late) {
@@ -4484,13 +4479,15 @@ test "turn files reject a late baseline and retire unfinished work on its origin
             }
             try t.expectEqualStrings("scan incomplete", trace.reason.?);
         }
-        try trace.wake.waitTimeout(t.io, limit);
+        const cancel_limit: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(1) } };
+        try trace.wake.waitTimeout(t.io, if (case == .idle) limit else cancel_limit);
         if (case == .idle) {
             try t.expectEqual(0, trace.reports);
             try t.expect(r.queue.hasPendingWork(t.io));
         }
         try r.drainCommands();
         try t.expectEqual(1, trace.reports);
+        if (case == .idle) try t.expectEqual(null, trace.reason);
         try t.expectEqual(committed.head, trace.head);
         try t.expect(r.capture.worker == null);
     }
