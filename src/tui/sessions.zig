@@ -74,8 +74,6 @@ pub const Entry = struct {
     git_branch: []const u8 = "",
     git_worktree: []const u8 = "",
     git_common_dir: []const u8 = "",
-    /// The existing display slot stays empty.
-    branch: []const u8 = "",
 
     fn title(e: Entry) []const u8 {
         return e.name orelse e.first orelse "";
@@ -289,7 +287,7 @@ pub fn showTranscript(s: *Sessions, project: []const u8, id: []const u8, tv: *Vi
     s.shown_facts = kept;
 }
 
-/// The facts below a preview: last activity, message count and branch.
+/// The facts below a preview: last activity and message count.
 pub fn previewFacts(a: A, e: *const Entry, nodes: []const *const m.EventNode) ![]const u8 {
     var n: usize = 0;
     for (nodes) |node| switch (node.kind) {
@@ -297,13 +295,8 @@ pub fn previewFacts(a: A, e: *const Entry, nodes: []const *const m.EventNode) ![
         .model_turn => |t| n += @intFromBool(t.assistant_text.len != 0),
         else => {},
     };
-    var out: std.ArrayList(u8) = .empty;
-    for ([_][]const u8{ e.when, try a.print("{d} {s}", .{ n, if (n == 1) "message" else "messages" }), e.branch }) |part| {
-        if (part.len == 0) continue;
-        if (out.items.len != 0) try out.appendSlice(a, kit.glyph.sep);
-        try out.appendSlice(a, part);
-    }
-    return out.items;
+    const sep = if (e.when.len == 0) "" else kit.glyph.sep;
+    return a.print("{s}{s}{d} {s}", .{ e.when, sep, n, if (n == 1) "message" else "messages" });
 }
 
 pub fn renamed(s: *Sessions, id: []const u8, project: []const u8, name: []const u8) !void {
@@ -846,7 +839,6 @@ fn paintEntry(s: *const Sessions, a: A, w: v.Window, pal: *const theme.Palette, 
     const parts = [_]struct { []const u8, v.Style }{
         .{ e.when, dim },
         .{ role, dim },
-        .{ e.branch, dim },
         .{ e.size, dim },
         .{ if (e.bg) "bg" else "", .{ .fg = pal.subtle } },
         .{ stateText(e.state), .{ .fg = if (e.state == .current) pal.accent else pal.muted } },
