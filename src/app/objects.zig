@@ -392,7 +392,7 @@ fn skill(cx: Context, args: cli.Args, c: cli.Command) !u8 {
 // Object commands run synchronously on the main thread, before chat startup.
 // A handler must not interrupt cleanup or attempt protocol I/O itself.
 const Interrupt = struct {
-    threadlocal var canceled: std.atomic.Value(bool) = .init(false);
+    var canceled: std.atomic.Value(bool) = .init(false);
 
     fn signal(_: std.posix.SIG) callconv(.c) void {
         canceled.store(true, .release);
