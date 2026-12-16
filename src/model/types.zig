@@ -10,7 +10,18 @@ pub const task = @import("task.zig");
 pub const BackgroundResult = task.Result;
 pub const Role = enum { agent, advisor };
 /// The TUI's interface language. Configuration resolves it; headless output stays English.
-pub const Language = enum { en, @"zh-TW", @"zh-CN" };
+pub const Language = enum {
+    en,
+    @"zh-TW",
+    @"zh-CN",
+
+    /// The exact name only: std.json alone would also read `1` or `"1"` as `zh-TW`.
+    pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Language {
+        if (try source.peekNextTokenType() != .string) return error.InvalidEnumTag;
+        const name = try std.json.innerParse([]const u8, a, source, options);
+        return std.meta.stringToEnum(Language, name) orelse error.InvalidEnumTag;
+    }
+};
 
 /// Unicode White_Space. Decide admission without normalizing the user's bytes.
 pub fn isBlank(text: []const u8) bool {

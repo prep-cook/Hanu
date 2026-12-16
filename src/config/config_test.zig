@@ -630,7 +630,8 @@ test "language: the config key and HANU_LANGUAGE override the locale" {
         try t.expectError(error.InvalidLanguage, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
     }
     _ = env.swapRemove("HANU_LANGUAGE");
-    for ([_][]const u8{ "\"zh_TW\"", "\"\"", "\"fr\"" }) |bad| {
+    // std.json alone would read `1` and `"1"` as the second tag, `zh-TW`.
+    for ([_][]const u8{ "\"zh_TW\"", "\"\"", "\"fr\"", "1", "\"1\"" }) |bad| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = try a.print("{{\"language\":{s}}}", .{bad}) });
         try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
     }
@@ -638,6 +639,7 @@ test "language: the config key and HANU_LANGUAGE override the locale" {
     try config.set(a, t.io, tmp.dir, &env, "language", "zh-CN", .project);
     try t.expectEqual(.@"zh-CN", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.language);
     try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, "language", "zh", .user));
+    try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, "language", "1", .project));
 }
 
 fn item(items: []const config.Item, name: []const u8) config.Item {
