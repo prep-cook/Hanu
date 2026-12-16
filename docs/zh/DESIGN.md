@@ -539,15 +539,11 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | **L1 `exec/turn_diff`** | 文件大小 / 单份补丁 / 补丁合计 / 文件列表 | 两端各 `1 MiB` / `64 KiB` / `256 KiB` / `200` 个文件，原始列表和编码后的元数据各 `64 KiB` | 对超限的脏文件只比较大小、修改时间和可执行位，有变化时标为 `unknown`。大文件和二进制文件不保留内容。补丁超限时保留行数，列表超限时只保留完整条目。 |
 | **L1 `exec/sink`** | 采集器 payload（非进程 RSS） | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | 超 `16 KiB` 或 `200` 行尽力归档原始字节；邮箱的 UTF-8 预览副本另计 |
 | **L1 `exec/bash`** | 超时 / 候选 `env_delta` | 默认 `120s`、最多 `86400s` / `64 KiB`、`512` 条 | 超时/取消按 PGID 发 TERM，再升级 KILL 并回收；delta 超限**整份候选快照作废**，保留上一份，不截断提交 |
-<<<<<<< HEAD
 | **L3 `mcp`** | 格式化输出 / 命令期限 | `4 MiB` / `ls` 和 `show` 为 `30 秒`，`call` 为 `60 秒` | 缓冲后输出，超限不输出残缺 JSON。各服务共享期限。收到 SIGINT 或 SIGTERM 时按 §3.4 清理。 |
 | **L3 config** | `mcp_servers` | 每个配置文件 `64 KiB`，最多 `16` 个服务 | 名称须唯一并匹配 `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`。联系服务前拒绝无效定义。 |
 | **L1 `mcp`** | 参数 / 单行 / 命令累计 stdout / 嵌套 / 列表 | `64 KiB` / `1 MiB` / `4 MiB` / `128` 层 / `32` 页且最多 `256` 个工具 | 拒绝超限、非法 UTF-8 和无效 base64，不截断 JSON。 |
 | **L1 `mcp`** | 命令期限（单调时钟） | 列表 `30 秒`，调用 `60 秒`，含启动和协商 | 进度消息不延长期限。超时取消并回收，见 §3.4。 |
-| **L1 `provider`** | SSE 和 WS 上的 Responses | SSE 每行、每个事件的数据各限 `1 MiB`，每条流的事件数据合计限 `16 MiB`，输出项最多 `1,024` 个 | 超限按协议错误处理。SSE 的数据大小包括连接 `data` 字段的 LF。 |
-=======
 | **L1 `provider`** | 使用 SSE 或 WS 的 Responses、使用 SSE 的 Chat | SSE 每行、每个事件的数据各限 `1 MiB`，每条流的事件数据合计限 `16 MiB`，输出项最多 `1,024` 个 | 超限按协议错误处理。SSE 的数据大小包括连接 `data` 字段的 LF。 |
->>>>>>> a591b51 (feat(provider): stream Chat Completions over SSE and gate background tasks)
 | **L1 `provider`** | WS 软/硬/空闲/心跳；重试 | 默认 `45m/53m/8m/25s`；`max_attempts <= 64`（默认 8），`max_delay_ms <= 300000`（默认 30000） | 只在请求边界切段；握手降级、退避和快速失败的条件见 §3.2 |
 | **L1 `store`** | 草稿与最终闭合投影 | `8 MiB` | 草稿拒绝后保留 `.rejected`（超长草稿只保存已读的有界前缀）；原基线加本轮也放不下时不推进 head，见 §2.2 |
 | **L3 `config`** | Skills 索引（不是扫描时间上限） | `64` 条 / `160` 字符每条 | 有序、去重；`hanu skill list` 对截断给出提示 |
