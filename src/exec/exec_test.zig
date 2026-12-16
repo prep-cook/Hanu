@@ -693,6 +693,30 @@ test "turn diff distinguishes binary, invalid UTF-8, mode-only and oversized com
     try t.expectEqual(.unknown, result.files[4].status);
 }
 
+test "turn diff omits preexisting oversized files unless their metadata changes" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run(
+        \\echo initial > tracked; git add .; git commit -qm initial
+        \\for f in tracked untracked resize rewrite; do head -c 1048577 /dev/zero > "$f"; done
+        \\touch -t 200001010000 tracked untracked resize rewrite
+    );
+    const files = (try r.change(
+        \\echo small > edit; echo x >> resize; touch -t 200001010000 resize
+        \\printf y | dd of=rewrite conv=notrunc 2>/dev/null
+    )).files;
+    try t.expectEqual(3, files.len);
+    try t.expectEqualStrings("edit", files[0].path);
+    try t.expectEqualStrings("resize", files[1].path);
+    try t.expectEqualStrings("rewrite", files[2].path);
+    for (files[1..]) |f| {
+        try t.expectEqual(.unknown, f.status);
+        try t.expectEqualStrings("file too large", f.reason.?);
+    }
+    try t.expectEqual(0, (try r.change("git add .; git commit -qm unchanged")).files.len);
+}
+
 test "turn diff and handoff run no repository helpers and leave .git byte-identical" {
     var r: Repo = undefined;
     try r.init();

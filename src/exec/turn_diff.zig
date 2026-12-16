@@ -9,7 +9,12 @@ const Files = @import("hanu_model").TurnFiles;
 const Diff = @This();
 const Str = []const u8;
 const eq = std.mem.eql;
-const Paths = std.StringArrayHashMapUnmanaged(void);
+const LargeFile = struct {
+    size: u64,
+    mtime: Io.Timestamp,
+    executable: bool,
+    unchanged: bool = false,
+};
 const Sample = struct {
     cached_side: Str,
     crlf: bool = false,
@@ -33,7 +38,7 @@ path: Str,
 parent: Io.Dir,
 dir: Io.Dir,
 tree: Str = "",
-oversized: Paths = .empty,
+oversized: std.StringArrayHashMapUnmanaged(LargeFile) = .empty,
 samples: std.StringArrayHashMapUnmanaged(Sample) = .empty,
 autocrlf: bool = false,
 
@@ -336,10 +341,9 @@ pub const Scan = struct {
 
     const Entry = struct { path: Str, mode: Str };
 
-    fn stage(s: *Scan, d: *Diff, root: Io.Dir, path: Str, name: Str, total: *u64, sample: *Sample) !?Str {
-        const io = s.io;
+    fn openParent(io: Io, root: Io.Dir, path: Str) !Io.Dir {
         var parent = root;
-        defer if (parent.handle != root.handle) parent.close(io);
+        errdefer if (parent.handle != root.handle) parent.close(io);
         var parts = std.mem.splitScalar(u8, path, '/');
         while (parts.next()) |part| {
             if (part.len == 0 or eq(u8, part, "..") or eq(u8, part, ".")) return error.InvalidGitOutput;
@@ -348,12 +352,28 @@ pub const Scan = struct {
             if (parent.handle != root.handle) parent.close(io);
             parent = child;
         }
+        return parent;
+    }
+
+    // A commit can remove a path from status without changing the file.
+    fn unchanged(io: Io, root: Io.Dir, path: Str, before: LargeFile) !bool {
+        const parent = try openParent(io, root, path);
+        defer if (parent.handle != root.handle) parent.close(io);
+        const st = try parent.statFile(io, Io.Dir.path.basename(path), .{ .follow_symlinks = false });
+        return st.kind == .file and st.size == before.size and st.mtime.compare(.eq, before.mtime) and
+            (st.permissions.toMode() & 0o100 != 0) == before.executable;
+    }
+
+    fn stage(s: *Scan, d: *Diff, root: Io.Dir, path: Str, name: Str, total: *u64, sample: *Sample) !?Str {
+        const io = s.io;
+        const parent = try openParent(io, root, path);
+        defer if (parent.handle != root.handle) parent.close(io);
         const leaf = Io.Dir.path.basename(path);
         const st = try parent.statFile(io, leaf, .{ .follow_symlinks = false });
         if (st.kind == .directory) return null;
         if (st.kind != .sym_link and st.kind != .file) return error.UnsafeFile;
         if (st.size > max_file) {
-            try d.oversized.put(s.a, path, {});
+            try d.oversized.put(s.a, path, .{ .size = st.size, .mtime = st.mtime, .executable = st.permissions.toMode() & 0o100 != 0 });
             return null;
         }
         total.* += st.size;
@@ -392,6 +412,13 @@ pub const Scan = struct {
         }
         const root = try Io.Dir.openDirAbsolute(s.io, s.root, .{ .follow_symlinks = false });
         defer root.close(s.io);
+        for (d.oversized.keys(), d.oversized.values()) |path, *before| {
+            try s.check();
+            before.unchanged = unchanged(s.io, root, path, before.*) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir, error.SymLinkLoop => false,
+                else => return err,
+            };
+        }
         var updates: Io.Writer.Allocating = .init(s.a);
         const zeroes: [64]u8 = @splat('0');
         var entries: std.ArrayList(Entry) = .empty;
@@ -402,6 +429,7 @@ pub const Scan = struct {
                 try updates.writer.print("0 {s}\t{s}\x00", .{ zeroes[0..s.oidLen()], path });
                 continue;
             }
+            if (d.oversized.contains(path)) continue;
             const number = try s.a.print("{d}", .{entries.items.len});
             var sample: Sample = .{ .cached_side = if (eq(u8, name, "start")) "end" else "start" };
             const mode = try s.stage(d, root, path, number, &total, &sample) orelse continue;
@@ -492,7 +520,8 @@ pub const Scan = struct {
             try probe.content(d, tree, f, &budget);
         }
         if (lines.next() != null) return error.InvalidGitOutput;
-        for (d.oversized.keys()) |path| {
+        for (d.oversized.keys(), d.oversized.values()) |path, large| {
+            if (large.unchanged) continue;
             if (files.items.len == max_files) {
                 truncated = true;
                 break;
