@@ -7,6 +7,7 @@ const posix = std.posix;
 const A = std.mem.Allocator;
 const Client = std.http.Client;
 const codec = @import("codec.zig");
+const Producer = @import("common.zig").Producer;
 const seg = @import("segment.zig");
 const ws = @import("wire_ws.zig");
 const sse = @import("wire_sse.zig");
@@ -388,8 +389,9 @@ pub const Session = struct {
         const wire = budget_.wire;
         var in = supplied;
         in.cache_key = s.opts.session_id;
+        in.producer = try Producer.init(arena, "responses", s.opts.url, in.model);
         var x: Exchange = .{
-            .stream = .{ .arena = arena, .store = in.store },
+            .stream = .{ .arena = arena, .store = in.store, .producer = in.producer },
             .obs = obs,
             .idle_timeout_ms = s.opts.idle_timeout_ms,
         };

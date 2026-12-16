@@ -309,7 +309,7 @@ test "unpublished complete batch is not the head; pending intent means effects u
     try t.expectError(error.EffectsUnknown, s.begin(a, .human));
 }
 
-test "complete corruption, invalid parents, missing or altered blobs fail closed" {
+test "recovery rejects journal corruption and invalid parents but defers private blob reads" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -333,9 +333,14 @@ test "complete corruption, invalid parents, missing or altered blobs fail closed
     try tmp.dir.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = journal });
     const path = try a.print("blobs/{s}", .{h.hex()});
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "corrupt" });
-    try t.expectError(error.BlobMismatch, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{}));
-    try tmp.dir.deleteFile(t.io, path);
-    try t.expectError(error.FileNotFound, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{}));
+    for ([_]anyerror{ error.BlobMismatch, error.FileNotFound }) |err| {
+        if (err == error.FileNotFound) try tmp.dir.deleteFile(t.io, path);
+        var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
+        defer s.close();
+        try t.expectError(err, s.getBlob(a, h));
+        const g = try s.begin(a, .human);
+        try t.expectError(err, s.commit(g, &.{.{ .model_turn = .{ .opaque_blobs = &.{h} } }}, 1));
+    }
     const bad = [_]m.EventNode{.{ .id = .root, .parent_id = .root, .kind = .{ .session_init = init() } }};
     const bytes = try std.json.Stringify.valueAlloc(a, bad, .{});
     const record = try a.print("{{\"hash\":\"{s}\",\"nodes\":{s}}}\n", .{ m.BlobHash.of(bytes).hex(), bytes });

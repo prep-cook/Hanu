@@ -112,7 +112,7 @@ graph TB
 |---|---|
 | `session_init` | 初始 `ShellSnapshot`、启动环境中稳定变量的指纹、模型名和系统提示哈希 |
 | `user_message` | 文本以及来源 `prompt` 或 `steer` |
-| `model_turn` | `model`（请求中指定、用于计费的模型）、回答、推理摘要、工具调用、opaque blob 哈希、usage、`completed` / `incomplete` |
+| `model_turn` | `model`（请求中指定、用于计费的模型）、回答、公开的推理摘要、工具调用、提供方私有重放 blob 的哈希、usage、`completed` / `incomplete` |
 | `tool_exec` | `call_id`、命令、实际 cwd、退出/超时/取消状态、头尾文本、字节数、归档路径/完整性、耗时、可选下一份 shell 快照 |
 | `context_edit` | `prev_hash` 与新基线的 `snapshot_blob`（也是编辑后的哈希） |
 | `background_result` | 宿主 ID、来源 head、分支 SHA-256、终态/退出码、耗时、观察/保存字节、可空相对归档及完整性；不含命令、输出或 shell |
@@ -135,9 +135,10 @@ graph TB
 闭合边界还可出现只读行 `{"kind":"background_result","id":"bg-41-2-1"}`。只准原样保留紧前投影中有序的引用子序列，不能新增、重复、跨分支借用、夹带字段、插入开放轮次或复活已删引用。删行不会删除事件和归档。恢复时每个编辑按父投影验证，不用未来节点授权过去。
 
 1. `response.completed` 才派发 Bash；参数就绪事件只作预览。调用按序执行，启动前持久化 intent。
-2. 通过原子替换写草稿。全部结果返回后，L0 校验草稿：行类型合法、调用 ID 唯一且不与本批冲突、输出逐项按序匹配、轮次闭合。assistant 行的 `opaque_ref`（单个）和 `opaque_refs`（多个）互斥；每个引用必须是祖先已授权 blob 的**完整 SHA-256（64 个十六进制字符）**。
+2. 通过原子替换写草稿。全部结果返回后，L0 校验草稿：行类型合法、调用 ID 唯一且不与本批冲突、输出逐项按序匹配、轮次闭合。assistant 行的 `opaque_ref`（单个）和 `opaque_refs`（多个）互斥；每个引用必须是祖先节点已授权的私有重放 blob 的**完整 SHA-256（64 个十六进制字符）**。
 3. 在改动内存节点或追加日志**之前**，检查含本轮消息、模型和工具结果的最终投影。合法编辑作为同一批的首个 `context_edit`；发布后断开旧前缀。草稿不合法或追加后超 `8 MiB`，尽力将已读草稿存入 `working/context.jsonl.rejected`，恢复原基线，尝试在其上提交本轮；能放得下时把诊断附于最后一个工具结果。若原基线也放不下，保留旧 head，只结清能逐项核对的已返回结果；真实崩溃留下的未决 intent 仍是 `EffectsUnknown`。
-4. 加密推理内容存入 `blobs/<sha256>`，投影只留引用。全量重放时读取并校验所需 blob；可续传的 WS 只编码新增工具结果和消息，不读取旧密文。
+4. Hanu 将提供方私有的重放数据存入 `blobs/<sha256>`。日志和投影都用 blob 内容的 SHA-256 引用它。哈希涵盖来源指纹，指纹由 API、规范化后的端点和请求指定的模型生成。Responses 保存密文。按计划，Chat 的推理文本和 Claude 的思考文本将以明文存储在磁盘上。
+5. 全量重放前，Hanu 逐一校验所选历史中各个 blob 的哈希和来源。未绑定来源的旧引用视为来自当前配置端点的 Responses。若 blob 缺失、损坏或来源不符，Hanu 在本地报错 `PrivateHistoryMismatch`，不发请求、不重试、不提交。请恢复原配置、回退到私有历史之前，或新建会话。可续传的 WS 请求跳过先前的 blob。
 
 扫描在解析每行前计数（从 1 开始，末尾 LF 不另计）。拒稿只传错误码和按值位置，不带原文或 ID。例如 `UnclosedCalls at line 10; assistant@9 expects tool_output #1`、`OpenTurn at EOF after 1; open user@1`。仅可恢复的草稿读取或链接错误（`FileNotFound`、`NotRegular`、`NotLink`、`InvalidDraftLink`、`FileChanged`）标 `(read)`；其他系统 I/O 错误直接上抛，不转为拒稿。草稿超限为 `ContextTooLarge (draft)`，追加超限沿用 `ContextTooLarge`。批末 `[context edit rejected: …]` 与同步诊断共用格式；仅注解放不下时，从原始结果去注解重封，仍向人报告原因。
 
@@ -189,7 +190,7 @@ graph TB
 ├── handoff/<nonce>-note.md            # 模型为本次运行写的交接说明，可选
 ├── agents/<parent_run>/<child_run>.json  # 每个 worker 进程最近上报的用量
 ├── artifacts/bg/<epoch>-<sha256(id)>.log
-├── blobs/<sha256>                 # 编辑基线和 opaque reasoning 共用
+├── blobs/<sha256>                 # 编辑基线和私有重放 blob 共用
 └── artifacts/<epoch>-<sha256(call_id)>.log
 ```
 
@@ -210,6 +211,8 @@ graph TB
 `hanu session log <sid>` 只按项目路径定位会话，不加载模型/重试配置，不用凭据。它读取 meta，顺扫并校验日志至已发布 head，再按父链从根输出 JSONL；**不是 O(1) 查询**，不会修日志尾部、改草稿或占用写锁。
 
 `hanu session list`、`show`、`export` 同样不加锁、不读配置、不用凭据，并按每行自己的记录哈希校验日志。校验失败的行连同行号标为不完整，不会被跳过，后续各行照常读取。`list` 按最新已发布节点的 `ts_ms` 排序；`meta.json` 不含时间戳，因此还没有轮次的会话改用日志文件的修改时间。`export` 不调用模型，输出状态、启动路径、head、已发布谱系上执行过的命令及退出码、用量和最后一条回答：JSON 输出是确定的，`-f md` 输出 Markdown 报告。`complete` 仅在恢复流程会接受该会话时为真，恢复时丢弃的残缺尾行仍列入 `incomplete`，但 `complete` 仍为真。`meta.json` 无法读取时以 `meta_error` 报告。`hanu session rm` 和 `prune --older DURATION` 从检查到删除全程持有日志的排他锁，即运行中的 Hanu 持有的那把锁，因此运行中的会话不会被删除；没有日志的目录（仍在启动的会话）也不会被删除。`prune` 只处理名称是合法会话 ID 的目录，并在持锁后重新读取最近活动。`-n NAME` 把至多 64 字节、首尾不是空格的可打印文本写入可选的 `name` 文件，`/rename` 用同一规则；`--session-id ID` 为新会话指定 ID，规则与 `--resume` 的 ID 相同。两者都不改动 `session.jsonl` 或 `meta.json`。
+
+`session show`、`session log`、`session export` 和交接记录都不展开私有重放 blob，也不输出私有推理内容。Hanu 从不预览私有推理内容。`ModelTurn.reasoning_summary` 只记录公开摘要。按计划，Chat 和 Messages 将留空该字段。
 
 headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。每个文件以 `0600` 权限原子写入。记录还包括恢复命令、起始 head、停止原因、已达到的上限、进程用量、耗时和可选的交接说明。宿主发出 `start` 后在后台查询 Git 状态，标记已有改动。导出时列出未提交的路径。如果 HEAD 变动，还会列出两次提交之间有差异的路径。路径超过 200 条或 Git 输出超过 64 KiB 时，宿主最多保留前 200 条完整路径，并将 `changed_files.truncated` 设为 `true`。探测失败或不在 Git 工作区时，`changed_files` 为 `null`，原因见 `changed_files_error`。探测或导出失败都不改变本轮结果和退出码。
 
@@ -485,7 +488,7 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | 1 | 子进程用 `setsid` 等方式显式脱离 PGID | 首版自由允许自主后台；PGID 回收覆盖所有未显式脱离的子孙树，不误杀宿主机其他进程。 |
 | 2 | `/rewind` 不回滚工作区 Git/文件 | 仅回退 `EventTree`、`working/context.jsonl`、`ShellSnapshot` 与 WS 链，弹窗明示不改工作区文件。 |
 | 3 | WS/SSE 半流断连（已有部分输出/参数） | 默认 `retry_on_midstream_drop = false`：落盘 `model_turn(status = .incomplete)`，不静默重复副作用；即使开启也仅允许在尚未发出工具调用副作用时丢弃半轮后重试。 |
-| 4 | `cook-router` 重启 / `store: false` 缓存丢失 | L0+L1 持有完整 `WorkingSnapshot` 与 `blobs/`，收到 `previous_response_not_found` 在预算允许时开新段全量重放。 |
+| 4 | `cook-router` 重启 / `store: false` 缓存丢失 | L0+L1 持有完整 `WorkingSnapshot` 与 `blobs/`，收到 `previous_response_not_found` 后，在预算允许且所选私有引用通过 §2.2 的校验时开新段全量重放。 |
 | 5 | 模型写坏 `working/context.jsonl` 或孤立 `call_id` | 仅在闭合历史上校验，失败留 `.rejected` 并回滚，诊断回传模型自修正。 |
 | 6 | 命令覆盖或清除 `EXIT` trap，或 `exec` 绕过状态捕获 | 正常尾声不另采集；未得到完整捕获时保持上一有效 `ShellSnapshot`，绝不污染 `$?` 与输出。 |
 | 7 | 非导出局部 shell 变量/函数不跨轮保留 | 仅持久化 `cwd` 与导出环境变量（`export`/`PATH`/`.venv`），防止 completion 函数膨胀快照。 |
@@ -505,7 +508,7 @@ build.zig.zon                # 固定的 libvaxis 懒依赖
 src/
 ├── model/{types,context,prompt,feedback,task}.zig                           # L0：值、谱系、投影、反馈、任务
 ├── store/{files,session,handoff,inventory}.zig                              # L1：持久化、交接与只读会话清单
-├── provider/{probe,codec,segment,transport,wire_ws,wire_sse,catalog}.zig    # L1：Responses 与目录观测
+├── provider/{probe,common,codec,segment,transport,wire_ws,wire_sse,catalog}.zig    # L1：Responses 与目录观测
 ├── exec/{bash,sink,snapshot}.zig                                            # L1：执行与快照
 ├── runtime/{engine,queue,background}.zig                                    # L2：控制、邮箱与后台槽
 ├── app/{main,cli,objects,output}.zig                                        # L3：CLI 语法、对象命令、表格/JSON 输出与装配

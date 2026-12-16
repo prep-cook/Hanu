@@ -189,7 +189,7 @@ test "fragmented WS plus Ping and chunked multiline SSE yield identical EventTre
         defer sf.deinit(a);
         var wf: ws.Frames = .{};
         defer wf.deinit(a);
-        var stream: c.Stream = .{ .arena = a };
+        var stream: c.Stream = .{ .arena = a, .producer = try @import("common.zig").Producer.init(a, "responses", "http://local/responses", "fixture") };
         var pings: usize = 0;
         const final = while (true) {
             const msg = if (wire == .sse) try c.sseData(try sf.next(a, &r.interface)) else switch (try wf.next(a, &r.interface)) {

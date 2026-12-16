@@ -26,7 +26,8 @@ test "one codec: hydrate authorized reasoning, full vs incremental input and exa
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var s: c.Stream = .{ .arena = a };
+    const producer = try @import("common.zig").Producer.init(a, "responses", "http://local/responses", "m");
+    var s: c.Stream = .{ .arena = a, .producer = producer };
     _ = try s.feed("{\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}");
     _ = try s.feed("{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"why\"}");
     const turn = (try s.feed("{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs\",\"encrypted_content\":\"cipher\"},{\"type\":\"function_call\",\"call_id\":\"x\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}],\"usage\":{\"input_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":3},\"output_tokens\":2,\"total_tokens\":7}}}")).completed;
@@ -41,6 +42,7 @@ test "one codec: hydrate authorized reasoning, full vs incremental input and exa
         .model = "m",
         .history = try c.rows(a, history, null),
         .blobs = turn.blobs,
+        .producer = producer,
         .cache_key = "session",
     };
     const full = try c.encode(a, .sse, in, null);
@@ -52,7 +54,7 @@ test "one codec: hydrate authorized reasoning, full vs incremental input and exa
     try t.expect(std.mem.find(u8, delta, "function_call_output") != null and std.mem.find(u8, delta, "previous_response_id") != null);
     var missing = in;
     missing.blobs = &.{};
-    try t.expectError(error.MissingBlob, c.encode(a, .ws, missing, null));
+    try t.expectError(error.PrivateHistoryMismatch, c.encode(a, .ws, missing, null));
     try t.expectError(error.InvalidContinuation, c.encode(a, .ws, in, "r"));
     try t.expectError(error.InvalidContinuation, c.rows(a, history, 3));
     // Pre-fix journals may contain a byte array. Even a replay of one must put a string on the wire.

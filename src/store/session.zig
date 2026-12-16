@@ -506,7 +506,6 @@ fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
         defer ar.deinit();
         switch (n.kind) {
             .model_turn => |turn| {
-                for (turn.opaque_blobs) |h| _ = try s.getBlob(ar.allocator(), h);
                 if (turn.status == .completed) pending = turn.tool_calls;
             },
             .tool_exec => |tool| {
@@ -564,6 +563,10 @@ pub fn setStatus(s: *Session, state: std.meta.Tag(m.ProgramStatus)) !void {
 }
 
 fn publish(s: *Session, a: A, nodes: []const m.EventNode, proposed: Meta) !m.Budget {
+    // Check new private refs at publication. Recovery must allow rewinding past a damaged blob.
+    for (nodes) |node| if (node.kind == .model_turn) {
+        for (node.kind.model_turn.opaque_blobs) |h| s.gpa.free(try s.getBlob(s.gpa, h));
+    };
     const head = nodes[nodes.len - 1].id;
     const snap = try s.project(a, .{ .nodes = s.nodes.items, .pending = nodes }, head);
     if (!snap.closed) return error.OpenTurn;

@@ -932,7 +932,12 @@ fn blobs(r: *Runtime, a: A, rows: []const m.context.Row) ![]const m.context.Reso
     var seen = std.AutoHashMap([32]u8, void).init(a);
     for (rows) |row| for (row.refs()) |ref| {
         const h = try m.BlobHash.parse(ref);
-        if (!(try seen.getOrPut(h.digest)).found_existing) try out.append(a, .{ .hash = h, .bytes = try r.session.getBlob(a, h) });
+        if ((try seen.getOrPut(h.digest)).found_existing) continue;
+        const bytes = r.session.getBlob(a, h) catch |err| switch (err) {
+            error.FileNotFound, error.BlobMismatch, error.FileChanged, error.NotRegular => return error.PrivateHistoryMismatch,
+            else => return err,
+        };
+        try out.append(a, .{ .hash = h, .bytes = bytes });
     };
     return out.items;
 }
@@ -1346,6 +1351,7 @@ pub fn run(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
         r.link.reset();
         if (!r.session.usable) return err;
         if (!r.session.active) _ = try r.drainBackground();
+        if (err == error.PrivateHistoryMismatch) r.provider_error = "PrivateHistoryMismatch: restore original settings, rewind before private history or start fresh";
         try r.set(.{ .@"error" = .{ .msg = r.provider_error orelse @errorName(err) } });
         return err;
     };
