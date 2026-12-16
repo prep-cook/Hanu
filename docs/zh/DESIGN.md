@@ -502,7 +502,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 - `turn`：当前进程内的轮次编号，从 1 开始。控制命令不增加编号。
 - `status`：结束状态。完成为 `done`，请求被阻止为 `blocked`，取消为 `cancelled`，失败为 `error`。
 - `effects_unknown`：若本轮因未查明的副作用而受阻，值为 `true`。Hanu 不会自动重跑相关操作。
-- `stop_reason`：错误和用户取消优先于上限。因硬限制停止，或发布软限制提醒后正常完成时，按优先级依次取 `timeout`、`cost_limit`、`turn_limit`。最后一次响应未调用工具时，即使达到上限也可正常结束（`done`）。`limits_crossed` 列出本轮新达到的所有上限。
+- `stop_reason`：错误和用户取消优先于上限。如果本轮已有工具开始执行，随后流式响应中途断连，`result` 和两种格式的交接记录均报告 `stream_dropped_after_tool`，状态为 `error`。TUI 在未完成提示中说明断连前工具已执行。因硬限制停止，或发布软限制提醒后正常完成时，按优先级依次取 `timeout`、`cost_limit`、`turn_limit`。最后一次响应未调用工具时，即使达到上限也可正常结束（`done`）。`limits_crossed` 列出本轮新达到的所有上限。
 
 Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都按微美元报告进程费用：`cost_own`、`cost_children`（worker 上报的自身和后代费用）、`cost_total`，未知值为 `null`。`duration_ms` 是单调时钟测得的本轮耗时。退出码取最后一轮的结果：成功（含软限制提醒）为 `0`，出错为 `1`，轮数或费用硬限制阻止请求为 `3`，未知副作用为 `4`，取消为 `130`。硬超时（`124`）或 SIGINT（`130`）结束进程时覆盖最后一轮的退出码；未启动任何轮次且正常读到 EOF 时退出 `0`。启动失败时，硬限制额度耗尽为 `3`，缺少凭据为 `77`，用法错误为 `2`，其他错误为 `1`。
 

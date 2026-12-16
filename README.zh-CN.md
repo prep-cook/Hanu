@@ -81,7 +81,9 @@ TUI 中 `/resume` 按最近活动列出本目录的会话，每个会话两行�
 
 `--json-events` 从 stdin 每行读取一个 JSON 对象：`{"user":"文本"}`、`{"cancel":true}` 或 `{"control":"/retry off"}`。可用 `-p PROMPT` 启动首轮。事件流以一条 schema 2 的 `start` 记录开头（启动失败时为 `start_error`），每轮输出一条带 `stop_reason` 的 `result`；控制命令不产生 `result`。读到 EOF 后，Hanu 完成当前轮并处理完队列再退出。来自管道或文件的 JSON 输入读取到 EOF；终端 stdin 被忽略，因此 `-p PROMPT --json-events` 在首轮结束后退出。
 
-使用 `-p` 或 `--json-events` 时，可设置进程级上限，例如 `--max-turns 10 --max-cost 0.50 --timeout 30m`。轮数只计已完成的模型响应，失败请求报告的用量也计费，耗时包含空闲时间。默认在下一批工具回执中提醒模型，由模型决定是否继续；加上 `--hard-limits` 后，达到轮数或费用上限会阻止下一次请求（退出码 `3`），超时则取消（退出码 `124`）。费用硬限制要求模型目录中有单价；已发出的请求仍可能超支，严格限额请在网关设置预算。`stop_reason` 取值为 `done`、`cancelled`、`error`、`turn_limit`、`cost_limit` 或 `timeout`；上限原因也可能表示模型收到软限制提醒后完成了本轮。
+使用 `-p` 或 `--json-events` 时，可设置进程级上限，例如 `--max-turns 10 --max-cost 0.50 --timeout 30m`。轮数只计已完成的模型响应，失败请求报告的用量也计费，耗时包含空闲时间。默认在下一批工具回执中提醒模型，由模型决定是否继续；加上 `--hard-limits` 后，达到轮数或费用上限会阻止下一次请求（退出码 `3`），超时则取消（退出码 `124`）。费用硬限制要求模型目录中有单价；已发出的请求仍可能超支，严格限额请在网关设置预算。`stop_reason` 取值为 `done`、`cancelled`、`error`、`stream_dropped_after_tool`、`turn_limit`、`cost_limit` 或 `timeout`。上限原因也可能表示模型收到软限制提醒后完成了本轮。
+
+流式响应中途断连时，Hanu 默认重试。如果本轮已有工具开始执行，Hanu 不会重试，`result` 和交接记录中的 `stop_reason` 均为 `stream_dropped_after_tool`。将 `retry.retry_on_midstream_drop` 设为 `false` 可关闭中途断连重试。
 
 `--heartbeat 30s` 在当前轮次连续 30 秒没有输出时报告活跃状态（间隔可设为 `1s` 到 `1h`）。心跳写入 JSON 事件流，纯文本 `-p` 模式下写入 stderr；输出流忙时跳过。
 

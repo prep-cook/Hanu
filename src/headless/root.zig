@@ -116,6 +116,7 @@ const View = struct {
     tool_id: [64]u8 = undefined,
     tool_len: usize = 0,
     terminal_status: ?Status = null,
+    incomplete_reason: ?m.StopReason = null,
     limits: ?Limits = null,
     turn_usage: m.Spend = .{},
     calls_in_batch: usize = 0,
@@ -187,7 +188,7 @@ const View = struct {
             .turn_incomplete => |turn| {
                 v.call.clearRetainingCapacity();
                 if (turn.text.len != 0) try v.line(a, turn.text);
-                try v.line(a, try a.print("[" ++ m.feedback.incomplete ++ " · {s}]", .{turn.reason}));
+                try v.line(a, try a.print("[{s} · {s}]", .{ m.feedback.incomplete(turn.stop_reason), turn.reason }));
                 for (turn.calls) |call| try v.line(a, try m.feedback.toolLine(a, .{
                     .call_id = call.call_id,
                     .command = call.args.command,
@@ -243,6 +244,7 @@ const View = struct {
             if (phase != v.phase or e == .tool_started) v.phase_ms = Io.Clock.awake.now(v.io).toMilliseconds();
             v.phase = phase;
         }
+        if (e == .turn_incomplete) v.incomplete_reason = e.turn_incomplete.stop_reason;
         if (e == .status) switch (e.status) {
             .done, .blocked, .@"error" => v.terminal_status = std.meta.activeTag(e.status),
             .working => v.terminal_status = null, // a settlement pause can precede work
@@ -498,6 +500,7 @@ const Controller = struct {
         r.beginLimits();
         v.turn_usage = .{};
         v.terminal_status = null;
+        v.incomplete_reason = null;
         var prompt = initial;
         while (true) {
             const ran = r.run(.human, prompt);
@@ -514,6 +517,7 @@ const Controller = struct {
                 c.turn_id += 1;
                 const blocked = r.opts.limits.hard and r.limit_hit != null;
                 var outcome = Outcome.limited(if (c.cancel_posted and (succeeded or blocked)) error.Canceled else ran, v.terminal_status, r.limit_hit, r.opts.limits.hard, c.deadline_hit == c.turn_id);
+                if (v.incomplete_reason) |reason| outcome.reason = reason;
                 // Freeze the outcome. Input during export belongs to the next turn.
                 c.finishing = true;
                 c.turn_lock.unlock(r.io);

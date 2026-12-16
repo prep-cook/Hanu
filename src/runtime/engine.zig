@@ -144,6 +144,7 @@ pub const Report = union(enum) {
         reasoning: []const u8,
         calls: []const m.Call,
         reason: []const u8,
+        stop_reason: m.StopReason = .@"error",
     },
     diagnostic: []const u8,
     user: []const u8,
@@ -1365,6 +1366,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                                     .reasoning = failure.partial.reasoning_summary,
                                     .calls = failure.partial.tool_calls,
                                     .reason = r.provider_error.?,
+                                    .stop_reason = if (dropped_after_tool) .stream_dropped_after_tool else .@"error",
                                 } });
                             }
                             return error.ProviderFailed;

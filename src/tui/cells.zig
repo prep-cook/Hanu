@@ -59,7 +59,7 @@ pub const Block = struct {
     since: i64 = 0,
     timeout: u32 = 120,
     staged: bool = false,
-    incomplete: bool = false,
+    incomplete: ?m.StopReason = null,
     edit_warning: bool = false,
     /// An effects cell that shows a log line, painted by its level.
     level: ?std.log.Level = null,
@@ -382,7 +382,7 @@ fn bodyCount(b: *const Block, c: Ctx) !usize {
         .bash => (try bashBody(b, c)).count(),
         .thought => if (thoughtOpen(b, c)) b.lines() else 0,
         .header => rowsOf(b),
-        .assistant => b.lines() + @intFromBool(b.incomplete),
+        .assistant => b.lines() + @intFromBool(b.incomplete != null),
         else => b.lines(),
     };
 }
@@ -423,7 +423,7 @@ pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
     if (k >= try bodyCount(b, c)) return; // breathing room
     if (k >= b.lines()) {
         // The assistant's incomplete marker.
-        _ = kit.dim(pal, w, y, 2, m.feedback.incomplete);
+        _ = kit.dim(pal, w, y, 2, m.feedback.incomplete(b.incomplete.?));
         return;
     }
     const row = b.doc.rows.items[k];
@@ -478,7 +478,7 @@ fn caption(c: Ctx, w: v.Window, y: u16, b: *const Block) !void {
     const key: []const u8 = if (c.fold == .expanded) "ctrl+t" else "ctrl+o";
     const label = if (thoughtOpen(b, c)) kit.glyph.thought ++ " Thought" else try c.a.print(kit.glyph.thought ++ " Thought · {s} ({s})", .{ try bytes(c.a, b.doc.text.items.len), key });
     const x = kit.dim(pal, w, y, 0, label);
-    if (b.incomplete) _ = kit.dim(pal, w, y, kit.separator(pal, w, y, x, .default), m.feedback.incomplete);
+    if (b.incomplete) |reason| _ = kit.dim(pal, w, y, kit.separator(pal, w, y, x, .default), m.feedback.incomplete(reason));
 }
 
 /// The session header: the chick and three lines at 40 columns or more, one line below.
