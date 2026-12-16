@@ -372,7 +372,8 @@ pub const Session = struct {
         s.client.io.random(&rnd);
         const d = b.failed(s.opts.policy, f, effect, std.mem.readInt(u32, &rnd, .little));
         s.reset();
-        s.preferred = b.wire;
+        // Only handshake fallback persists. Empty sockets affect this request alone.
+        if (f.handshake) s.preferred = b.wire;
         return d;
     }
 
@@ -462,6 +463,14 @@ pub const Session = struct {
             .open => |v| return v,
             .deadline => |v| {
                 try v;
+                // The deadline can interrupt the optional error body after a definitive head.
+                if (race.cancel()) |loser| {
+                    const res = loser.open catch return error.Timeout;
+                    switch (res) {
+                        .failed => |f| if (f.kind == .http) return res,
+                        .ok => |o| o.close(s.client.allocator),
+                    }
+                }
                 return error.Timeout;
             },
         }
@@ -619,8 +628,10 @@ const Link = struct {
         l.lock.lockUncancelable(l.io);
         defer l.lock.unlock(l.io);
         l.failed = why;
+        // A response.created frame counts as data even before the first content delta.
+        l.failed.?.empty_ws = if (l.active) |x| x.stream.responses.bytes == 0 else true;
         if (l.active) |x| if (x.result == null) {
-            x.fail(why);
+            x.fail(l.failed.?);
             x.done.set(l.io);
         };
     }

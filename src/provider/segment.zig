@@ -24,6 +24,7 @@ pub const Policy = struct {
 pub const Failure = struct {
     kind: enum { http, remote, drop, closed, tls, protocol, incomplete, canceled },
     handshake: bool = false,
+    empty_ws: bool = false,
     status: u16 = 0,
     code: codec.FailureCode = .unknown,
     retry_after: ?u32 = null,
@@ -35,7 +36,7 @@ pub const Failure = struct {
         if (f.kind == .closed) return std.fmt.bufPrint(buf, "{s} {d}", .{ label, f.close_code });
         if (f.status != 0) {
             const developer = background and !f.handshake and (f.kind == .http or f.kind == .remote) and f.status == 400;
-            return std.fmt.bufPrint(buf, "{s} {d}{s}", .{ label, f.status, if (developer) " · developer replay" else "" });
+            return std.fmt.bufPrint(buf, "http {d}{s}", .{ f.status, if (developer) " · developer replay" else "" });
         }
         return std.fmt.bufPrint(buf, "{s}", .{label});
     }
@@ -69,6 +70,7 @@ pub const Budget = struct {
     wire: Wire,
     used: u8 = 0,
     handshake_failures: u8 = 0,
+    empty_closes: u8 = 0,
 
     pub fn init(mode: Mode) Budget {
         return .{ .mode = mode, .wire = if (mode == .sse) .sse else .ws };
@@ -108,7 +110,8 @@ pub const Budget = struct {
         };
         if (!transient and !fallback) return .stop;
         if (f.handshake) b.handshake_failures += 1 else b.handshake_failures = 0;
-        if (fallback or (b.mode == .auto and b.handshake_failures >= 3)) b.wire = .sse;
+        if (f.empty_ws) b.empty_closes += 1;
+        if (fallback or (b.mode == .auto and (b.handshake_failures >= 3 or b.empty_closes >= 2))) b.wire = .sse;
         var delay: f64 = @floatFromInt(@min(p.initial_delay_ms, p.max_delay_ms));
         const limit: f64 = @floatFromInt(p.max_delay_ms);
         for (1..@max(b.used, 1)) |_| delay = @min(limit, delay * p.backoff_factor);

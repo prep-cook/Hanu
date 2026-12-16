@@ -117,6 +117,7 @@ Publishing background results resets the link immediately, before notifying obse
 ### Retries and I/O
 
 - During an `auto` WS upgrade handshake, fall back to SSE within the same request budget on plain `400/404/426/501` or 3 consecutive transient handshake failures. These include EOF before response headers and truncated headers. Explicit `ws` never silently switches.
+- Report an HTTP response to a failed upgrade as `http N`, even if the error body times out. After two retryable WS disconnects before the first data frame, `auto` uses SSE for the remaining attempts of that request only. Ping and Pong do not count as data.
 - For HTTP POST, plain `400` and `401/403/404/422` fail immediately without fallback. State loss remains an exception. Never retry invalid headers, TLS initialization errors or certificate failures as transient disconnects.
 - After SSE success headers or a WS request send, abort as a disconnect after `300 s` without decoded API progress. Only that progress resets the deadline, not SSE comments, blank lines or WS Ping/Pong. Cancellation is immediate. This timeout is independent of turn duration and inter-request `ws_idle_ttl_s`.
 - Retry drops before first content, timeouts, HTTP `408/429/500/502/503/504/529`, known transient stream errors such as `server_error` and WS closes `1001/1006/1011/1012/1013`. A transient code cannot make an unlisted HTTP status such as `402` or `409` retryable. Chat never interprets WS recovery codes.

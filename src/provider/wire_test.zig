@@ -362,3 +362,70 @@ test "active exchange deadline: partial output renews idle time and obeys midstr
 test "cancel interrupts an active SSE or WS read without waiting for the idle deadline" {
     for ([_]c.Wire{ .sse, .ws }) |wire| try stalledExchange(wire, .cancel);
 }
+
+fn unavailable(closes: usize) !void {
+    const io = t.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try tr.Session.init(t.allocator, io, .{
+        .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}),
+        .key = "test",
+        .policy = .{ .max_attempts = if (closes == 0) 1 else 4 },
+    });
+    defer s.deinit();
+    var budget = try s.budget(true, "test");
+    var fence: tr.Fence = .{};
+    for (0..s.opts.policy.max_attempts) |i| {
+        try budget.issue(s.opts.policy);
+        const req = try s.prepare(a, budget, .{ .model = "test" });
+        var job = try io.concurrent(tr.Session.attempt, .{ &s, req, fence.issue(), tr.Observer{} });
+        defer _ = job.cancel(io) catch {};
+        {
+            const stream = try listener.accept(io);
+            defer stream.close(io);
+            var in: [8192]u8 = undefined;
+            var out: [512]u8 = undefined;
+            var reader = stream.reader(io, &in);
+            var writer = stream.writer(io, &out);
+            var http = std.http.Server.init(&reader.interface, &writer.interface);
+            var request = try http.receiveHead();
+            try t.expectEqual(if (i < closes or closes == 0) std.http.Method.GET else .POST, request.head.method);
+            if (i < closes) {
+                var socket = try request.respondWebSocket(.{ .key = request.upgradeRequested().websocket.? });
+                try writer.interface.flush();
+                _ = try socket.readSmallMessage();
+                // First EOF, then a retryable Close without a data frame.
+                if (i == 1) {
+                    try writer.interface.writeAll("\x88\x02\x03\xf3");
+                    try writer.interface.flush();
+                }
+            } else {
+                _ = try request.readerExpectNone(&.{}).discardRemaining();
+                try request.respond(
+                    \\{"error":{"code":"server_error"}}
+                , .{ .status = .service_unavailable, .keep_alive = false });
+            }
+        }
+        const why = (try job.await(io)).failed.why;
+        const decision = s.afterFailure(&budget, why, false);
+        if (i >= closes) {
+            var buf: [256]u8 = undefined;
+            try t.expectEqualStrings("http 503", try why.describe(&buf, false));
+            try t.expectEqual(closes == 0, why.handshake);
+        }
+        try t.expectEqual(i + 1 < s.opts.policy.max_attempts, decision == .retry);
+    }
+    try t.expectEqual(c.Wire.ws, (try s.budget(true, "test")).wire);
+}
+
+test "auto reports HTTP 503 on a refused WS handshake" {
+    try unavailable(0);
+}
+
+test "auto uses SSE for the rest of the request after two empty WS closes" {
+    try unavailable(2);
+}
