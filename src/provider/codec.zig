@@ -85,9 +85,9 @@ fn wireText(a: A, bytes: []const u8) ![]const u8 {
     return a.print("{f}", .{std.unicode.fmtUtf8(bytes)});
 }
 
-fn hydrate(a: A, ref: []const u8, in: Input) !std.json.Value {
+fn hydrate(a: A, ref: []const u8, in: Input) !?std.json.Value {
     const producer = in.producer orelse return error.PrivateHistoryMismatch;
-    const item = try producer.resolve(a, ref, in.blobs);
+    const item = try producer.resolve(a, ref, in.blobs) orelse return null;
     if (item != .object) return error.PrivateHistoryMismatch;
     const kind = item.object.get("type") orelse return error.PrivateHistoryMismatch;
     const cipher = item.object.get("encrypted_content") orelse return error.PrivateHistoryMismatch;
@@ -144,7 +144,9 @@ pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
         },
         .user => try items.append(a, try value(a, .{ .role = "user", .content = try wireText(a, row.text orelse return error.InvalidRow) })),
         .assistant => {
-            for (row.refs()) |ref| try items.append(a, try hydrate(a, ref, in));
+            for (row.refs()) |ref| {
+                if (try hydrate(a, ref, in)) |item| try items.append(a, item);
+            }
             if (row.text) |text| if (text.len > 0) {
                 try items.append(a, try value(a, .{ .role = "assistant", .content = try wireText(a, text) }));
             };

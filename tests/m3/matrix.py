@@ -210,6 +210,8 @@ def private_history():
     def reply(body, i, conn):
         if users(body) == ['seed'] and not outputs(body):
             return one('first', item, tool('step', 'true'))
+        if users(body)[-1] == 'switch':
+            return one('other', dict(item, id='other-item', encrypted_content='other-ciphertext'), answer('switched'))
         return one('last', answer('ok'))
 
     for case in sys.argv[2:] or ('legacy', 'resume', 'model', 'endpoint', 'corrupt', 'missing'):
@@ -238,14 +240,25 @@ def private_history():
                 assert lab.posts == 2 and item in lab.wires[-1][1]['input']
                 fact(case + ': replayed original reasoning item')
                 continue
+            if case in ('model', 'endpoint'):
+                change = ['--model', 'other'] if case == 'model' else ['--base-url', lab.base_url.replace('127.0.0.1', 'localhost')]
+                lab.cli(*resume, *change, '-p', 'switch')
+                switched = lab.wires[-1][1]
+                assert lab.posts == 2 and users(switched) == ['seed', 'switch']
+                assert switched['model'] == ('other' if case == 'model' else 'fixture')
+                assert [x.get('type') for x in switched['input']] == [None, 'function_call', 'function_call_output', None]
+                assert secret not in str(switched)
+                lab.cli(*resume, '-p', 'back')
+                back = lab.wires[-1][1]
+                assert lab.posts == 3 and users(back) == ['seed', 'switch', 'back']
+                assert [x for x in back['input'] if x.get('type') == 'reasoning'] == [item]
+                assert dict(role='assistant', content='switched') in back['input']
+                fact(case + ': kept tool history across switch, replayed only original reasoning on return')
+                continue
             if case == 'corrupt':
                 blob.write_bytes(blob.read_bytes().replace(b'private-ciphertext', b'damaged-ciphertext'))
             elif case == 'missing':
                 blob.unlink()
-            elif case == 'model':
-                resume.extend(['--model', 'other'])
-            elif case == 'endpoint':
-                resume.extend(['--base-url', lab.base_url.replace('127.0.0.1', 'localhost')])
             before = list((sd / 'blobs').iterdir())
             rows = lab.cli(*resume, '-p', 'blocked', code=1)
             assert lab.posts == 1 and lab.gets == 0

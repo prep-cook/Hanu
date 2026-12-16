@@ -138,7 +138,8 @@ graph TB
 2. 通过原子替换写草稿。全部结果返回后，L0 校验草稿：行类型合法、调用 ID 唯一且不与本批冲突、输出逐项按序匹配、轮次闭合。assistant 行的 `opaque_ref`（单个）和 `opaque_refs`（多个）互斥；每个引用必须是祖先节点已授权的私有重放 blob 的**完整 SHA-256（64 个十六进制字符）**。
 3. 在改动内存节点或追加日志**之前**，检查含本轮消息、模型和工具结果的最终投影。合法编辑作为同一批的首个 `context_edit`；发布后断开旧前缀。草稿不合法或追加后超 `8 MiB`，尽力将已读草稿存入 `working/context.jsonl.rejected`，恢复原基线，尝试在其上提交本轮；能放得下时把诊断附于最后一个工具结果。若原基线也放不下，保留旧 head，只结清能逐项核对的已返回结果；真实崩溃留下的未决 intent 仍是 `EffectsUnknown`。
 4. Hanu 将提供方私有的重放数据存入 `blobs/<sha256>`。日志和投影都用 blob 内容的 SHA-256 引用它。哈希涵盖来源指纹，指纹由 API、规范化后的端点和请求指定的模型生成。Responses 保存密文。按计划，Chat 的推理文本和 Claude 的思考文本将以明文存储在磁盘上。
-5. 全量重放前，Hanu 逐一校验所选历史中各个 blob 的哈希和来源。未绑定来源的旧引用视为来自当前配置端点的 Responses。若 blob 缺失、损坏或来源不符，Hanu 在本地报错 `PrivateHistoryMismatch`，不发请求、不重试、不提交。请恢复原配置、回退到私有历史之前，或新建会话。可续传的 WS 请求跳过先前的 blob。
+5. 全量重放时，Hanu 保留每一行，但略去 API、端点或模型与当前请求不符的私有推理。切回原配置后，下次全量重放会重新发送原来的私有推理。未绑定来源的旧 blob 视为来自 Responses，只随 Responses 请求发送。可续传的 WS 请求跳过先前的 blob。
+6. 若所选历史中的引用格式有误，或 blob 缺失、损坏，Hanu 在本地报错 `PrivateHistoryMismatch`，不发请求、不重试、不提交。请恢复原配置、回退到私有历史之前，或新建会话。
 
 扫描在解析每行前计数（从 1 开始，末尾 LF 不另计）。拒稿只传错误码和按值位置，不带原文或 ID。例如 `UnclosedCalls at line 10; assistant@9 expects tool_output #1`、`OpenTurn at EOF after 1; open user@1`。仅可恢复的草稿读取或链接错误（`FileNotFound`、`NotRegular`、`NotLink`、`InvalidDraftLink`、`FileChanged`）标 `(read)`；其他系统 I/O 错误直接上抛，不转为拒稿。草稿超限为 `ContextTooLarge (draft)`，追加超限沿用 `ContextTooLarge`。批末 `[context edit rejected: …]` 与同步诊断共用格式；仅注解放不下时，从原始结果去注解重封，仍向人报告原因。
 
