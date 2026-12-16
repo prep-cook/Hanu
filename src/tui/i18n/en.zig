@@ -74,5 +74,9 @@ pub const strings: Strings = .{
         .running_many = "Running N shell commands",
         .failed = "N failed",
         .expand = "ctrl+o to expand",
+        .stop_task = "Stop task",
+        .stopped = "stopped",
+        .cancel_failed = "cancel failed",
+        .already_finished = "already finished",
     },
 };

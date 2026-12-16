@@ -73,5 +73,9 @@ pub const strings: Strings = .{
         .running_many = "正在執行 N 個 shell 命令",
         .failed = "N 個失敗",
         .expand = "ctrl+o 展開",
+        .stop_task = "停止任務",
+        .stopped = "已停止",
+        .cancel_failed = "取消失敗",
+        .already_finished = "已結束",
     },
 };

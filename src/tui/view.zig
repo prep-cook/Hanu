@@ -146,6 +146,10 @@ followed: Followed = .{},
 titles: std.ArrayList(Title) = .empty,
 /// The call an open group's hint shows, and since when.
 hint_call: struct { serial: usize = 0, at: i64 = 0 } = .{},
+/// Tasks a `/bg cancel` names, until the runtime answers it.
+stopping: ?[4]?m.task.Id = null,
+/// Staged tasks that left their slot: an interruption discards them.
+unstaged: [4]?m.task.Id = @splat(null),
 
 pub fn links(s: *View) Doc.Links {
     return .{ .a = s.a, .pool = s.borrowed_links orelse &s.link_pool, .host = s.host, .cwd = s.cwd.items };
@@ -166,12 +170,78 @@ pub fn setTodo(s: *View, raw: []const u8, at: i64) !void {
 
 /// Take the runtime's task slots, remembering each command for Progress.
 pub fn setTasks(s: *View, tasks: rt.TaskViews) !void {
+    for (s.tasks) |entry| if (entry) |old| if (old.state == .staged) {
+        const kept = for (tasks) |entry_now| {
+            if (entry_now != null and std.meta.eql(entry_now.?.id, old.id)) break true;
+        } else false;
+        if (!kept) for (&s.unstaged) |*slot| if (slot.* == null) {
+            slot.* = old.id;
+            break;
+        };
+    };
     s.tasks = tasks;
     for (tasks) |entry| if (entry) |task| {
         if (mem.sliceTo(&task.command, 0).len == 0 or s.taskTitle(task.id) != null) continue;
         if (s.titles.items.len == 64) _ = s.titles.orderedRemove(0);
         try s.titles.append(s.a, .{ .id = task.id, .command = task.command });
     };
+}
+
+/// Remember which tasks a `/bg cancel` names, to show a stop-task cell for
+/// each once the runtime answers.
+pub fn requestStop(s: *View, op: @FieldType(rt.Command, "bg")) void {
+    var ids: [4]?m.task.Id = @splat(null);
+    switch (op) {
+        .list => return,
+        .cancel => |id| ids[0] = id,
+        .all => for (s.tasks, &ids) |entry, *id| if (entry) |task| switch (task.state) {
+            .staged, .running, .cancel_requested => id.* = task.id,
+            .ready, .unknown => {},
+        },
+    }
+    s.stopping = ids;
+}
+
+/// Stop-task cells for the runtime's answer to a `/bg cancel`, or for staged
+/// tasks an interruption discarded. False when `text` is another report.
+fn stopCells(s: *View, text: []const u8) !bool {
+    const notes = rt.bg_note;
+    if (mem.eql(u8, text, notes.discarded)) {
+        defer s.unstaged = @splat(null);
+        return s.stopRows(s.unstaged, .stopped);
+    }
+    const ids = s.stopping orelse return false;
+    const outcome: cells.Stop = if (mem.eql(u8, text, notes.requested))
+        .stopped
+    else if (mem.eql(u8, text, notes.finished))
+        .already_finished
+    else if (mem.eql(u8, text, notes.not_found))
+        .cancel_failed
+    else
+        return false;
+    s.stopping = null;
+    s.unstaged = @splat(null);
+    return s.stopRows(ids, outcome);
+}
+
+/// A refused `/bg cancel` leaves its tasks running.
+pub fn stopsFailed(s: *View) !void {
+    const ids = s.stopping orelse return;
+    s.stopping = null;
+    _ = try s.stopRows(ids, .cancel_failed);
+}
+
+fn stopRows(s: *View, ids: [4]?m.task.Id, outcome: cells.Stop) !bool {
+    var any = false;
+    for (ids) |entry| if (entry) |id| {
+        const what = if (s.taskTitle(id)) |title| try s.a.dupe(u8, title) else try id.text(s.a);
+        errdefer s.a.free(what);
+        const i = try s.block(.stop, "", false);
+        s.blocks.items[i].cmd = what;
+        s.blocks.items[i].stop = outcome;
+        any = true;
+    };
+    return any;
 }
 
 /// The remembered command of a background task.
@@ -633,7 +703,7 @@ pub fn update(s: *View, e: rt.Report) !void {
         },
         .bg_count => |n| s.bg_count = n,
         .bg_list => |text| {
-            _ = try s.block(.background, text, false);
+            if (!try s.stopCells(text)) _ = try s.block(.background, text, false);
         },
         .background_result => |result| {
             var ar = std.heap.ArenaAllocator.init(s.a);
@@ -656,7 +726,10 @@ pub fn update(s: *View, e: rt.Report) !void {
             _ = try s.block(.interruption, text, false);
             try s.note("Turn interrupted · " ++ m.feedback.workspace);
         },
-        .diagnostic => |text| try s.note(text),
+        .diagnostic => |text| {
+            try s.stopsFailed();
+            try s.note(text);
+        },
         .status => |st| {
             const prev = s.status;
             s.status = st;
@@ -4204,4 +4277,54 @@ test "an open group says Running, shows the latest command for at least 700 ms a
     const moved = try live(a, &ui, w, 1700);
     try t.expectEqualStrings("  ⎿  $ git status", moved[1]);
     try t.expectEqual(3, moved.len);
+}
+
+test "stop-task cells: a /bg cancel answered stopped, already finished or not found, a refused one, and staged tasks an interruption discards" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    var tasks: rt.TaskViews = @splat(null);
+    const id: m.task.Id = .{ .epoch = 1, .call = 2, .op = 3 };
+    tasks[0] = .{ .id = id, .state = .running, .timeout_s = 600, .start_ms = 0 };
+    tasks[0].?.preview("sleep 600");
+    tasks[1] = .{ .id = .{ .epoch = 1, .call = 2, .op = 4 }, .state = .staged, .timeout_s = 600 };
+    tasks[1].?.preview("make watch");
+    try ui.setTasks(tasks);
+    const answers = [_]struct { []const u8, []const u8 }{
+        .{ rt.bg_note.requested, "sleep 600 · stopped" },
+        .{ rt.bg_note.finished, "sleep 600 · already finished" },
+    };
+    for (answers) |answer| {
+        ui.requestStop(.{ .cancel = id });
+        try ui.update(.{ .bg_list = answer[0] });
+        const rows = try committedRows(a, &ui, 60);
+        try t.expectEqualStrings("● Stop task", rows[0]);
+        try t.expectEqualStrings("  ⎿  " ++ "", rows[1][0..7]);
+        try t.expectEqualStrings(answer[1], rows[1]["  ⎿  ".len..]);
+    }
+    // An ID with no slot: the cell names it.
+    ui.requestStop(.{ .cancel = .{ .epoch = 9, .call = 9, .op = 9 } });
+    try ui.update(.{ .bg_list = rt.bg_note.not_found });
+    try t.expectEqualStrings("  ⎿  bg-9-9-9 · cancel failed", (try committedRows(a, &ui, 60))[1]);
+    // A refusal leaves every named task running.
+    ui.requestStop(.all);
+    try ui.update(.{ .diagnostic = "TaskUnavailable" });
+    const refused = try committedRows(a, &ui, 60);
+    try t.expectEqual(6, refused.len);
+    try t.expectEqualStrings("  ⎿  sleep 600 · cancel failed", refused[1]);
+    try t.expectEqualStrings("  ⎿  make watch · cancel failed", refused[4]);
+    // A listing is not an answer to a cancel.
+    try ui.update(.{ .bg_list = "bg 2/4 · main" });
+    try t.expect(mem.startsWith(u8, (try committedRows(a, &ui, 60))[0], "▸ bg 2/4"));
+    // Esc discards the staged task: it leaves its slot, then the runtime says so.
+    tasks[1] = null;
+    try ui.setTasks(tasks);
+    try ui.update(.{ .bg_list = rt.bg_note.discarded });
+    const discarded = try committedRows(a, &ui, 60);
+    try t.expectEqualStrings("● Stop task", discarded[0]);
+    try t.expectEqualStrings("  ⎿  make watch · stopped", discarded[1]);
+    try t.expectEqual(3, discarded.len);
 }

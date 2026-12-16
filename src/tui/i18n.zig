@@ -21,7 +21,7 @@ pub const Strings = struct {
     help: []const u8,
     /// The /help footer and find line. Other viewers show the English table.
     viewer: Viewer,
-    /// Grouped Bash calls in the transcript.
+    /// Transcript cells: grouped Bash calls and stopped background tasks.
     activity: Activity,
 };
 
@@ -35,6 +35,10 @@ pub const Activity = struct {
     running_many: []const u8,
     failed: []const u8,
     expand: []const u8,
+    stop_task: []const u8,
+    stopped: []const u8,
+    cancel_failed: []const u8,
+    already_finished: []const u8,
 };
 
 /// Key hints first, then find states.

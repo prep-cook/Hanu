@@ -15,7 +15,10 @@ const mem = std.mem;
 
 const Bytes = std.ArrayList(u8);
 
-pub const Kind = enum { header, user, assistant, thought, bash, divider, image, effects, interruption, background, summary };
+pub const Kind = enum { header, user, assistant, thought, bash, divider, image, effects, interruption, background, summary, stop };
+
+/// How a `/bg cancel` or an interruption left a background task.
+pub const Stop = enum { stopped, cancel_failed, already_finished };
 
 /// A Bash call's place in a run of calls that `foldGroups` collapses to one
 /// line. `none` is a cell of its own.
@@ -72,6 +75,7 @@ pub const Block = struct {
     group: Group = .{},
     /// Ends its group: the turn that ran it has ended.
     sealed: bool = false,
+    stop: Stop = .stopped,
     state: m.CallState = .queued,
     expanded: bool = false,
     log_incomplete: bool = false,
@@ -393,7 +397,7 @@ fn joins(b: *const Block) enum { call, pass, stop } {
             .not_started => .stop,
             else => .call,
         },
-        .thought, .effects, .background, .image => .pass,
+        .thought, .effects, .background, .image, .stop => .pass,
         .assistant => if (mem.trim(u8, b.doc.text.items, " \t\r\n").len == 0) .pass else .stop,
         .user, .divider, .interruption, .summary, .header => .stop,
     };
@@ -808,7 +812,7 @@ fn status(b: *const Block) kit.Status {
 fn indent(b: *const Block) u16 {
     return switch (b.kind) {
         .user, .assistant, .effects, .background, .summary, .divider => 2,
-        .interruption, .bash => body_x,
+        .interruption, .bash, .stop => body_x,
         .thought => 4,
         .image, .header => 0,
     };
@@ -866,7 +870,7 @@ fn thoughtOpen(b: *const Block, c: Ctx) bool {
 /// Rows above the document: the Bash header and the thought caption.
 fn top(b: *const Block) usize {
     return switch (b.kind) {
-        .bash, .thought => 1,
+        .bash, .thought, .stop => 1,
         else => 0,
     };
 }
@@ -874,6 +878,7 @@ fn top(b: *const Block) usize {
 fn bodyCount(b: *const Block, c: Ctx) !usize {
     return switch (b.kind) {
         .bash => commandRows(b, c) + (try bashBody(b, c)).count(),
+        .stop => 1,
         .thought => if (thoughtOpen(b, c)) b.lines() else 0,
         .header => rowsOf(b),
         .assistant => b.lines() + @intFromBool(b.incomplete != null),
@@ -922,6 +927,7 @@ pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
     const pal = c.pal;
     switch (b.kind) {
         .bash => return paintBash(b, c, w, y, j),
+        .stop => return paintStop(b, c, w, y, j),
         .header => return paintHeader(c, w, y, j),
         .summary => if (b.files != null) return paintFiles(b, c, w, y, j),
         .thought => if (j == 0) return caption(c, w, y, b),
@@ -1102,8 +1108,35 @@ fn groupLine(b: *const Block, c: Ctx, w: v.Window, y: u16) !void {
     if (!g.open) _ = kit.dim(pal, w, y, x, try c.a.print(" ({s})", .{text.expand}));
 }
 
+/// `● Stop task`, then the task's command and what became of it.
+fn paintStop(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
+    const pal = c.pal;
+    const text = i18n.of(c.lang).activity;
+    switch (j) {
+        0 => {
+            const dot = kit.mark(pal, if (b.stop == .cancel_failed) .failed else .cancelled);
+            _ = pal.write(w, y, 0, dot.glyph, .{ .fg = dot.color });
+            _ = pal.write(w, y, 2, text.stop_task, .{ .fg = pal.text, .bold = true });
+        },
+        1 => {
+            _ = kit.dim(pal, w, y, elbow_x, kit.glyph.elbow);
+            const outcome = switch (b.stop) {
+                .stopped => text.stopped,
+                .cancel_failed => text.cancel_failed,
+                .already_finished => text.already_finished,
+            };
+            const room = w.width -| body_x -| theme.width(kit.glyph.sep) -| theme.width(outcome);
+            const x = pal.write(w, y, body_x, try command.preview(c.a, b.cmd, 0, "", c.home, room), .{ .fg = pal.subtle });
+            const end = kit.separator(pal, w, y, x, .default);
+            _ = pal.write(w, y, end, outcome, .{ .fg = if (b.stop == .cancel_failed) pal.@"error" else pal.muted });
+        },
+        else => {},
+    }
+}
+
 /// The text a reader can select on row `j`, or null for chrome and labels.
 pub fn selectable(b: *const Block, c: Ctx, width: u16, j: usize) !?Selection.Row {
+    if (b.kind == .stop) return null;
     if (b.kind == .bash and b.group.role != .none) {
         const head: usize = if (b.group.role == .head) 1 + @as(usize, @intFromBool(b.group.open)) else 0;
         if (j < head) return null;
@@ -1423,6 +1456,34 @@ test "the Ctrl+O view and an expanded head keep every call its own cell; one cal
     const one = try testRun(a, &.{.{ .failed, 1 }});
     foldGroups(one, true, .committed);
     try t.expect(one[0].group.role == .none);
+}
+
+test "a stop-task cell names the task and what became of it, cut to fit at 60 and 120 columns in every language" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    var b: Block = .{ .kind = .stop, .cmd = "sleep 600" };
+    const c: Ctx = .{ .gpa = a, .a = a, .pal = pal };
+    for ([_]Stop{ .stopped, .cancel_failed, .already_finished }, [_][]const u8{ "stopped", "cancel failed", "already finished" }) |outcome, word| {
+        b.stop = outcome;
+        const cell = try render(a, &b, c, 60);
+        try t.expectEqual(3, cell.len);
+        try t.expectEqualStrings("● Stop task", cell[0]);
+        try t.expectEqualStrings(try a.print("  ⎿  sleep 600 · {s}", .{word}), cell[1]);
+    }
+    b.stop = .cancel_failed;
+    const w = try testWindow(a, 60, 3);
+    for (0..3) |j| try paint(&b, c, w, @intCast(j), j);
+    try t.expectEqual(pal.@"error", w.readCell(0, 0).?.style.fg);
+    b.cmd = "while true; do printf 'a very long background command that will not fit\\n'; sleep 5; done";
+    for (std.enums.values(m.Language)) |lang| for ([_]u16{ 60, 120 }) |cols| {
+        const text = i18n.of(lang).activity;
+        const cell = try render(a, &b, .{ .gpa = a, .a = a, .pal = pal, .lang = lang }, cols);
+        try t.expectEqualStrings(try a.print("● {s}", .{text.stop_task}), cell[0]);
+        try t.expect(theme.width(cell[1]) <= cols and mem.endsWith(u8, cell[1], text.cancel_failed));
+    };
 }
 
 test "the group line fits 60 and 120 columns in every language" {
