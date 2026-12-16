@@ -3,6 +3,7 @@
 const std = @import("std");
 const m = @import("hanu_model");
 const A = std.mem.Allocator;
+const Producer = @import("common.zig").Producer;
 const eq = std.mem.eql;
 
 pub const Wire = enum { ws, sse };
@@ -25,6 +26,7 @@ pub const Usage = struct {
 };
 
 pub const Input = struct {
+    producer: ?Producer = null,
     background: []const m.BackgroundResult = &.{},
     history: []const m.context.Row = &.{},
     blobs: []const m.context.ResolvedBlob = &.{},
@@ -83,15 +85,14 @@ fn wireText(a: A, bytes: []const u8) ![]const u8 {
     return a.print("{f}", .{std.unicode.fmtUtf8(bytes)});
 }
 
-fn hydrate(a: A, ref: []const u8, blobs: []const m.context.ResolvedBlob) !std.json.Value {
-    const hash = try m.BlobHash.parse(ref);
-    for (blobs) |b| if (hash.eql(b.hash)) {
-        if (!hash.eql(m.BlobHash.of(b.bytes))) return error.BlobMismatch;
-        const item = try std.json.parseFromSliceLeaky(Item, a, b.bytes, .{ .ignore_unknown_fields = true });
-        if (!eq(u8, item.type, "reasoning") or item.encrypted_content == null) return error.InvalidReasoning;
-        return std.json.parseFromSliceLeaky(std.json.Value, a, b.bytes, .{});
-    };
-    return error.MissingBlob;
+fn hydrate(a: A, ref: []const u8, in: Input) !?std.json.Value {
+    const producer = in.producer orelse return error.PrivateHistoryMismatch;
+    const item = try producer.resolve(a, ref, in.blobs) orelse return null;
+    if (item != .object) return error.PrivateHistoryMismatch;
+    const kind = item.object.get("type") orelse return error.PrivateHistoryMismatch;
+    const cipher = item.object.get("encrypted_content") orelse return error.PrivateHistoryMismatch;
+    if (kind != .string or !eq(u8, kind.string, "reasoning") or cipher != .string) return error.PrivateHistoryMismatch;
+    return item;
 }
 
 pub fn rows(a: A, bytes: []const u8, tail: ?usize) ![]const m.context.Row {
@@ -143,7 +144,9 @@ pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
         },
         .user => try items.append(a, try value(a, .{ .role = "user", .content = try wireText(a, row.text orelse return error.InvalidRow) })),
         .assistant => {
-            for (row.refs()) |ref| try items.append(a, try hydrate(a, ref, in.blobs));
+            for (row.refs()) |ref| {
+                if (try hydrate(a, ref, in)) |item| try items.append(a, item);
+            }
             if (row.text) |text| if (text.len > 0) {
                 try items.append(a, try value(a, .{ .role = "assistant", .content = try wireText(a, text) }));
             };
@@ -256,6 +259,7 @@ fn asCall(a: A, item: Item, args: []const u8) !m.Call {
 
 pub const Stream = struct {
     arena: A,
+    producer: ?Producer = null,
     store: bool = false,
     id: ?[]const u8 = null,
     seen: bool = false,
@@ -344,13 +348,13 @@ pub const Stream = struct {
             } else if (eq(u8, item.type, "reasoning")) {
                 for (item.summary) |part| try summary.appendSlice(s.arena, part.text);
                 if (item.encrypted_content != null) {
-                    const raw = try std.json.Stringify.valueAlloc(s.arena, .{
+                    const producer = s.producer orelse return error.MissingProducer;
+                    try blobs.append(s.arena, try producer.bind(s.arena, .{
                         .type = "reasoning",
                         .id = item.id,
                         .summary = item.summary,
                         .encrypted_content = item.encrypted_content,
-                    }, .{ .emit_null_optional_fields = false });
-                    try blobs.append(s.arena, .{ .hash = m.BlobHash.of(raw), .bytes = raw });
+                    }));
                 }
             } else return error.UnknownOutputItem;
         }

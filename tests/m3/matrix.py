@@ -179,6 +179,107 @@ def no_effect_replay():
         fact('preflight: first=1, conflicting batch=0; SIGKILL after durable intent, two resumes: unknown=1, reruns=0')
 
 
+def legacy_ref(sd, blob, item):
+    # Pre-binding Responses stored the bare item. Rebuild the checksummed batch and projection.
+    raw = json.dumps(item, separators=(',', ':')).encode()
+    digest = hashlib.sha256(raw)
+    (sd / 'blobs' / digest.hexdigest()).write_bytes(raw)
+    journal = sd / 'session.jsonl'
+    root, batch = journal.read_bytes().splitlines()
+    record = json.loads(batch)
+    turn, = events(record['nodes'], 'model_turn')
+    turn['opaque_blobs'] = [{'digest': list(digest.digest())}]
+    nodes = json.dumps(record['nodes'], separators=(',', ':')).encode()
+    record['hash'] = hashlib.sha256(nodes).hexdigest()
+    journal.write_bytes(root + b'\n' + json.dumps(record).encode() + b'\n')
+    path = sd / 'working/context.jsonl'
+    ctx = path.read_bytes().replace(blob.name.encode(), digest.hexdigest().encode())
+    path.write_bytes(ctx)
+    meta = sd / 'meta.json'
+    data = json.loads(meta.read_bytes())
+    data['context_hash']['digest'] = list(hashlib.sha256(ctx).digest())
+    meta.write_text(json.dumps(data))
+
+
+def private_history():
+    secret = 'private-ciphertext-marker'
+    item = dict(type='reasoning', id='private-item', summary=[dict(type='summary_text', text='public')],
+                encrypted_content=secret)
+    remedy = 'PrivateHistoryMismatch: restore original settings, rewind before private history or start fresh'
+
+    def reply(body, i, conn):
+        if users(body) == ['seed'] and not outputs(body):
+            return one('first', item, tool('step', 'true'))
+        if users(body)[-1] == 'switch':
+            return one('other', dict(item, id='other-item', encrypted_content='other-ciphertext'), answer('switched'))
+        return one('last', answer('ok'))
+
+    for case in sys.argv[2:] or ('legacy', 'resume', 'model', 'endpoint', 'corrupt', 'missing', 'malformed'):
+        with Lab(case, reply, mode='sse') as lab:
+            rows = lab.cli('-p', 'seed', '--json-events', '--max-turns', '1', '--hard-limits', code=3)
+            sd = locate(rows[0]['start']['session_id'])
+            blob, = (sd / 'blobs').iterdir()
+            assert secret.encode() in blob.read_bytes() and hashlib.sha256(blob.read_bytes()).hexdigest() == blob.name
+            meta = json.loads((sd / 'meta.json').read_text())
+            ctx = (sd / 'working/context.jsonl').read_text()
+            assert blob.name in ctx
+            journal = sd / 'session.jsonl'
+            reports = [str(rows), ctx, journal.read_text()]
+            for args in [('log', sd.name), ('show', sd.name), ('show', sd.name, '-f', 'json'), ('export', sd.name), ('export', sd.name, '-f', 'md')]:
+                proc = subprocess.run([exe, 'session', *args], cwd=project, capture_output=True, text=True, timeout=5, check=True)
+                if args[0] == 'log':
+                    hist = [json.loads(line) for line in proc.stdout.splitlines()]
+                    assert events(hist, 'model_turn')[0]['reasoning_summary'] == 'public'
+                reports.extend([proc.stdout, proc.stderr])
+            for ext in ('json', 'md'):
+                reports.append(P(rows[-1]['result']['handoff'][ext]).read_text())
+            assert all(secret not in text and 'private-item' not in text for text in reports)
+            fact(case + ': no private item in events, projection, journal, log, show, export or handoffs')
+
+            resume = ['--resume', sd.name, '--json-events']
+            if case in ('legacy', 'resume'):
+                if case == 'legacy':
+                    legacy_ref(sd, blob, item)
+                lab.cli(*resume, '--base-url', lab.base_url + '/responses/', '-p', 'again')
+                assert lab.posts == 2 and item in lab.wires[-1][1]['input']
+                fact(case + ': replayed original reasoning item')
+                continue
+            if case in ('model', 'endpoint'):
+                change = ['--model', 'other'] if case == 'model' else ['--base-url', lab.base_url.replace('127.0.0.1', 'localhost')]
+                lab.cli(*resume, *change, '-p', 'switch')
+                switched = lab.wires[-1][1]
+                assert lab.posts == 2 and users(switched) == ['seed', 'switch']
+                assert switched['model'] == ('other' if case == 'model' else 'fixture')
+                assert [x.get('type') for x in switched['input']] == [None, 'function_call', 'function_call_output', None]
+                assert secret not in str(switched)
+                lab.cli(*resume, '-p', 'back')
+                back = lab.wires[-1][1]
+                assert lab.posts == 3 and users(back) == ['seed', 'switch', 'back']
+                assert [x for x in back['input'] if x.get('type') == 'reasoning'] == [item]
+                assert dict(role='assistant', content='switched') in back['input']
+                fact(case + ': kept tool history across switch, replayed only original reasoning on return')
+                continue
+            if case == 'corrupt':
+                blob.write_bytes(blob.read_bytes().replace(b'private-ciphertext', b'damaged-ciphertext'))
+            elif case == 'missing':
+                blob.unlink()
+            elif case == 'malformed':
+                legacy_ref(sd, blob, dict(item, encrypted_content=42))
+            saved = journal.read_bytes()
+            before = list((sd / 'blobs').iterdir())
+            rows = lab.cli(*resume, '-p', 'blocked', code=1)
+            assert lab.posts == 1 and lab.gets == 0
+            assert rows[-1]['result']['error'] == 'PrivateHistoryMismatch' and remedy in str(rows)
+            assert not any('connecting' in row or 'retrying' in row for row in rows)
+            assert all(rows[-1]['result'][k] == 0 for k in ('input_tokens', 'cached_tokens', 'output_tokens', 'cost_microusd', 'cost_own'))
+            assert journal.read_bytes() == saved and list((sd / 'blobs').iterdir()) == before
+            assert lab.snapshot(sd, 'blocked')[0]['head'] == meta['head']
+            subprocess.run([exe, *resume], cwd=project, input='{"control":"/rewind 0"}\n{"user":"fresh"}\n',
+                           capture_output=True, text=True, timeout=10, check=True)
+            assert lab.posts == 2 and users(lab.wires[-1][1]) == ['fresh'] and secret not in str(lab.wires[-1])
+            fact(case + ': refused locally, rewind restored replay')
+
+
 def segmentation():
     cipher={'type':'reasoning','id':'private-id','encrypted_content':'fixture-ciphertext','summary':[]}
     for code in ['websocket_connection_limit_reached','previous_response_not_found']:
@@ -320,7 +421,7 @@ def jsonl_stdin_modes():
 
 if __name__=='__main__':
     setup()
-    cases = {'live':live, 'prefix':prefix, 'compact':compact, 'segment':segmentation, 'hard':hard, 'drops':drops,
+    cases = {'private':private_history, 'live':live, 'prefix':prefix, 'compact':compact, 'segment':segmentation, 'hard':hard, 'drops':drops,
              'cwd':stable_start_dir_across_cd, 'diagnosis':diagnosis_survives_commit, 'effects':no_effect_replay,
              'jsonl_multi_turn':jsonl_multi_turn, 'jsonl_stdin_modes':jsonl_stdin_modes}
     cases[sys.argv[1]]()

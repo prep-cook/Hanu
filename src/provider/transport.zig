@@ -7,6 +7,7 @@ const posix = std.posix;
 const A = std.mem.Allocator;
 const Client = std.http.Client;
 const codec = @import("codec.zig");
+const Producer = @import("common.zig").Producer;
 const seg = @import("segment.zig");
 const ws = @import("wire_ws.zig");
 const sse = @import("wire_sse.zig");
@@ -383,20 +384,31 @@ pub const Session = struct {
         }
     }
 
-    pub fn attempt(s: *Session, arena: A, budget_: seg.Budget, supplied: codec.Input, t: Ticket, obs: Observer) !Outcome {
-        try t.check();
-        const wire = budget_.wire;
+    pub const Request = struct { wire: codec.Wire, body: []const u8, stream: codec.Stream };
+
+    /// Build the entire request before the caller spends an attempt or reports a connection.
+    pub fn prepare(s: *const Session, arena: A, b: seg.Budget, supplied: codec.Input) !Request {
         var in = supplied;
         in.cache_key = s.opts.session_id;
+        in.producer = try Producer.init(arena, "responses", s.opts.url, in.model);
+        return .{
+            .wire = b.wire,
+            .body = try codec.encode(arena, b.wire, in, s.prefix(b)),
+            .stream = .{ .arena = arena, .store = in.store, .producer = in.producer },
+        };
+    }
+
+    pub fn attempt(s: *Session, request: Request, t: Ticket, obs: Observer) !Outcome {
+        try t.check();
+        const wire = request.wire;
         var x: Exchange = .{
-            .stream = .{ .arena = arena, .store = in.store },
+            .stream = request.stream,
             .obs = obs,
             .idle_timeout_ms = s.opts.idle_timeout_ms,
         };
-        const body = try codec.encode(arena, wire, in, s.prefix(budget_));
         const io = s.client.io;
         if (wire == .sse or s.link == null) {
-            const res = s.open(wire, body, t) catch |err| {
+            const res = s.open(wire, request.body, t) catch |err| {
                 x.fail(classify(err, wire == .ws));
                 return x.result.?;
             };
@@ -424,7 +436,7 @@ pub const Session = struct {
             }
         }
         if (wire == .ws) {
-            s.link.?.exchange(&x, t, body) catch |err| {
+            s.link.?.exchange(&x, t, request.body) catch |err| {
                 s.reset();
                 x.fail(classify(err, false));
             };

@@ -112,7 +112,7 @@ graph TB
 |---|---|
 | `session_init` | Initial `ShellSnapshot`, stable launch environment fingerprint, model name, and system prompt hash |
 | `user_message` | Text plus source `prompt` or `steer` |
-| `model_turn` | `model` (the request model used for pricing), assistant text, reasoning summary, tool calls, opaque blob hashes, usage, `completed` / `incomplete` |
+| `model_turn` | `model` (the request model used for pricing), assistant text, public reasoning summary, tool calls, hashes of provider-private replay blobs, usage, `completed` / `incomplete` |
 | `tool_exec` | `call_id`, command, effective cwd, exit/timeout/cancel status, head/tail text, byte count, archive path/completeness, duration, optional next shell snapshot |
 | `context_edit` | `prev_hash` and new baseline `snapshot_blob` (which is also the post-edit hash) |
 | `background_result` | Host ID, origin head, branch SHA-256, terminal state/exit code, duration, observed/saved bytes, nullable relative archive path & completeness; excludes command, output, and shell state |
@@ -135,9 +135,11 @@ The discriminator key is `kind`, not `role` or `type`. `user` and `note` require
 Read-only rows `{"kind":"background_result","id":"bg-41-2-1"}` may also appear at closed boundaries. Edits may only retain an ordered subsequence of references already present in the immediately preceding projection — never adding, duplicating, borrowing across branches, attaching extra fields, inserting into an open turn, or resurrecting deleted references. Deleting a row does not delete the event or archive. During recovery, each edit is validated against its parent projection, never authorizing the past with future nodes.
 
 1. Bash is dispatched only upon `response.completed`; argument-ready events are preview-only. Calls execute sequentially, persisting an intent before spawn.
-2. Draft edits are written via atomic replacement. After all results return, L0 validates the draft: valid row kinds, unique call IDs not colliding with the current batch, exact ordered output matching, and closed turns. On assistant rows, `opaque_ref` (single) and `opaque_refs` (multiple) are mutually exclusive; every ref must be a **full 64-hex-character SHA-256** of an ancestor-authorized blob.
+2. Draft edits are written via atomic replacement. After all results return, L0 validates the draft: valid row kinds, unique call IDs not colliding with the current batch, exact ordered output matching, and closed turns. On assistant rows, `opaque_ref` (single) and `opaque_refs` (multiple) are mutually exclusive; every ref must be a **full 64-hex-character SHA-256** of a private replay blob authorized by an ancestor.
 3. **Before** mutating in-memory nodes or appending to the log, the final projection including the current turn's message, model turn, and tool results is checked. A valid edit becomes the first `context_edit` in the same batch; publication clears the old WS prefix. If the draft is invalid or appending exceeds `8 MiB`, the read draft is best-effort saved to `working/context.jsonl.rejected`, the original baseline is restored, and the turn is committed on top of it (attaching the rejection diagnostic to the last tool result if it fits). If even the original baseline cannot fit the batch, the old head is kept and only item-verified returned results are settled; unresolved intents left by an actual crash remain `EffectsUnknown`.
-4. Encrypted reasoning content is stored in `blobs/<sha256>` with only hashes in the projection. Full replay loads and verifies required blobs; continuable WS sends only new tool outputs and messages without reading older ciphertext.
+4. Hanu stores provider-private replay blobs in `blobs/<sha256>`. The journal and projection reference each blob by the SHA-256 of its contents, including a fingerprint of the API, normalized endpoint and requested model. Responses stores ciphertext. The planned Chat and Messages codecs will store Chat reasoning and Claude thinking text in plaintext on disk.
+5. On full replay, Hanu sends each row but omits private reasoning from a different API, endpoint or model. Switching back restores the original producer's reasoning on the next full replay. Unbound legacy blobs count as Responses data: Hanu sends them on Responses requests only. A continuable WS request skips prior blobs.
+6. A malformed reference or a missing or corrupt blob in the selected history stops replay locally, before any request, retry or commit: `PrivateHistoryMismatch: restore original settings, rewind before private history or start fresh`.
 
 Line scanning counts before parsing each line (1-based; trailing LF does not add an extra line). Rejection diagnostics report only error codes and value-based locations — never raw content or IDs — e.g., `UnclosedCalls at line 10; assistant@9 expects tool_output #1`, `OpenTurn at EOF after 1; open user@1`. Only recoverable draft read/link errors (`FileNotFound`, `NotRegular`, `NotLink`, `InvalidDraftLink`, `FileChanged`) carry `(read)`; other system I/O errors propagate rather than downgrading to a rejection. Oversize drafts report `ContextTooLarge (draft)`; append overflow reports `ContextTooLarge`. Batch-end `[context edit rejected: …]` shares the same format as synchronous diagnostics; if the annotation alone causes overflow, results are resealed from raw output without the annotation while still reporting the reason to the human.
 
@@ -189,7 +191,7 @@ The project key is the SHA-256 (64 lowercase hex chars) of the **canonical absol
 ├── handoff/<nonce>-note.md            # Optional model note per run
 ├── agents/<parent_run>/<child_run>.json  # latest usage per worker process
 ├── artifacts/bg/<epoch>-<sha256(id)>.log
-├── blobs/<sha256>                 # Shared by edit baselines and opaque reasoning
+├── blobs/<sha256>                 # Shared by edit baselines and private replay blobs
 └── artifacts/<epoch>-<sha256(call_id)>.log
 ```
 
@@ -204,6 +206,8 @@ Hanu probes Git once in the launch directory when it creates or resumes a sessio
 `hanu session list -c git_branch` selects the saved Git branch. `hanu session show SID` and `hanu session export SID -f json` include all three fields. The `branch` column and the branch beside the working directory in the TUI header and footer refer to the conversation branch selected by `/branch`.
 
 `meta.json` telemetry fields are `status`, `turn_count`, `usage` (including `cost_microusd`), `context_edits`, and `cwd`; initial model name lives in `session_init`. Recovery validates the log, published boundary, and environment fingerprint first, then truncates any partial trailing line and rebuilds projection and telemetry for the selected lineage.
+
+Hanu checks new private replay blobs at commit and verifies the selected blobs when it builds a full replay (§2.2). Recovery does not read those blobs. If one is missing or corrupt, you can still resume the session and rewind to a point before the affected turn.
 
 A registration batch atomically publishes up to four `pending_bg` records (slot, ID, origin epoch/head/branch, timeout, command summary, cancel marker) alongside `head` before spawning them. When no Guard or foreground intent is active and `head` is closed, pure background results commit in slot order in the same publication point that clears their `pending_bg` entries. Ordinary commits do not clear background tasks. Journals with `model_turn` records that lack `model` fail checksum verification. On `RecordHashMismatch`, `--resume` warns that the journal may be damaged or from an older Hanu and suggests starting a new session.
 
@@ -224,6 +228,8 @@ The new `meta.json` records the source as `fork: {"session":"SID"}`. `hanu sessi
 `hanu session log <sid>` locates the session by project path alone without loading model/retry config or credentials. It reads `meta.json`, sequentially scans and verifies the log through the published `head`, and emits the root-to-head chain as JSONL; it is **not O(1)** and never repairs log tails, modifies drafts, or acquires a write lock.
 
 `hanu session list`, `show` and `export` read the same files without a lock, config or credentials, and check every journal line against its own record hash. A line that fails is reported as incomplete with its line number, never skipped, and later lines are still read. `list` orders sessions by their newest published node `ts_ms`; `meta.json` has no timestamp, so a session without a turn falls back to the journal's modification time. `export` reports status, launch path, head, the commands on the published lineage with exit codes, usage and the last answer, without a model call: JSON is deterministic and `-f md` renders a Markdown report. `complete` is true exactly when recovery would accept the session: a torn tail, which recovery drops, is still listed in `incomplete` but leaves `complete` true. An unreadable `meta.json` appears as `meta_error`. `hanu session rm` and `prune --older DURATION` hold the journal's exclusive lock, the one a running Hanu holds, from the check to the deletion, so a running session is never deleted, and a directory without a journal (a session still starting) is never deleted either. `prune` considers only directories named by a valid session ID and re-reads their activity under the lock. `-n NAME` writes up to 64 bytes of printable text, with no space at either end, to the optional `name` file; `/rename` applies the same rule; `--session-id ID` picks a new session's ID under the `--resume` ID rule. Neither changes `session.jsonl` or `meta.json`.
+
+`session show`, `session log`, `session export` and handoffs never expand private replay blobs or print private reasoning. Hanu never previews private reasoning. Only public summaries enter `ModelTurn.reasoning_summary`. The planned Chat and Messages codecs will leave it empty.
 
 Headless handoffs use the same verified lineage and JSON/Markdown export rules. Each file is published atomically with mode `0600`. The report adds the resume command, starting head, stop reason, crossed limits, process spend, elapsed time and optional note. After `start`, Hanu checks Git status in the background to mark preexisting paths. The final snapshot includes dirty paths and, if HEAD moved, paths in the diff between commits. Hanu keeps up to 200 complete paths and sets `changed_files.truncated` if the list exceeds 200 paths or Git output exceeds 64 KiB. A failed probe or a non-Git directory gives `changed_files:null` with `changed_files_error`. Neither probe nor export failure changes the turn outcome or exit code.
 
@@ -499,7 +505,7 @@ Token counts and `cost_microusd` cover this turn's attempts. Both `limit` and `r
 | 1 | Child explicitly leaves PGID via `setsid` etc. | V0 allows autonomous background daemons; PGID reaping covers all descendants that did not detach, never killing unrelated host processes. |
 | 2 | `/rewind` does not revert workspace Git/files | Rewinds only `EventTree`, `working/context.jsonl`, `ShellSnapshot`, and WS chain; picker explicitly warns workspace files are untouched. |
 | 3 | WS/SSE mid-stream drop (after partial text/args) | Defaults to `retry_on_midstream_drop = false`: commits `model_turn(status = .incomplete)` without silently duplicating side effects; even if enabled, only rolls back and retries before any tool side effects begin. |
-| 4 | `cook-router` restart / `store: false` cache eviction | L0+L1 hold complete `WorkingSnapshot` and `blobs/`; `previous_response_not_found` opens a fresh segment and replays in full within budget. |
+| 4 | `cook-router` restart / `store: false` cache eviction | L0+L1 hold complete `WorkingSnapshot` and `blobs/`; `previous_response_not_found` opens a fresh segment and replays in full within budget if the selected private refs pass the checks in §2.2. |
 | 5 | Model corrupts `working/context.jsonl` or orphans a `call_id` | Validated strictly on closed history; failure preserves `.rejected`, rolls back to prior baseline, and returns diagnostics for self-correction. |
 | 6 | Command overwrites/clears `EXIT` trap or uses `exec` to bypass capture | No secondary normal-exit capture; incomplete capture retains prior valid `ShellSnapshot` without polluting `$?` or output. |
 | 7 | Non-exported local shell variables/functions do not persist across turns | Persists only `cwd` and exported env vars (`export`/`PATH`/`.venv`), preventing completion functions from bloating snapshots. |
@@ -519,7 +525,7 @@ build.zig.zon                # Pinned lazy libvaxis dependency
 src/
 ├── model/{types,context,prompt,feedback,task}.zig                           # L0: values, lineage, projection, feedback, tasks
 ├── store/{files,session,handoff,inventory}.zig                              # L1: persistence, handoff & read-only session inventory
-├── provider/{probe,codec,segment,transport,wire_ws,wire_sse,catalog}.zig    # L1: Responses & catalog observation
+├── provider/{probe,common,codec,segment,transport,wire_ws,wire_sse,catalog}.zig    # L1: Responses & catalog observation
 ├── exec/{bash,sink,snapshot}.zig                                            # L1: execution & snapshots
 ├── runtime/{engine,queue,background}.zig                                    # L2: control plane, mailbox & background slots
 ├── app/{main,cli,objects,output}.zig                                        # L3: CLI grammar, object commands, table/JSON output & wiring
