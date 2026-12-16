@@ -93,9 +93,26 @@ fn read(a: std.mem.Allocator, io: Io, dir: Io.Dir, name: Text) !Entry {
 
 /// The CLI keeps rows in its arena. Enforcement retains only the current run's sums.
 pub fn scan(a: std.mem.Allocator, io: Io, dir: Io.Dir, parent: ?Text) !Summary {
+    var result: Summary = .{};
+    try scanRun(a, io, dir, parent, &result);
+    return result;
+}
+
+pub fn scanSession(a: std.mem.Allocator, io: Io, agents: Io.Dir) !Summary {
+    var result: Summary = .{};
+    var it = agents.iterate();
+    while (try it.next(io)) |run| {
+        if (!validRun(run.name)) continue;
+        const dir = try agents.openDir(io, run.name, .{ .iterate = true, .follow_symlinks = false });
+        defer dir.close(io);
+        try scanRun(a, io, dir, null, &result);
+    }
+    return result;
+}
+
+fn scanRun(a: std.mem.Allocator, io: Io, dir: Io.Dir, parent: ?Text, result: *Summary) !void {
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
-    var result: Summary = .{};
     var it = dir.iterate();
     var count: usize = 0;
     while (try it.next(io)) |file| {
@@ -118,5 +135,4 @@ pub fn scan(a: std.mem.Allocator, io: Io, dir: Io.Dir, parent: ?Text) !Summary {
         result.own = add(result.own, e.cost_microusd);
         result.descendants = add(result.descendants, e.children_cost_microusd);
     }
-    return result;
 }

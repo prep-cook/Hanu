@@ -33,7 +33,7 @@ pub fn run(cx: Context, args: cli.Args) !u8 {
             };
             const dir = try Io.Dir.cwd().openDir(cx.io, path, .{ .iterate = true, .follow_symlinks = false });
             defer dir.close(cx.io);
-            break :blk usage(cx, args, dir);
+            break :blk usage(cx, args, try runtime.ledger.scan(cx.arena, cx.io, dir, null));
         } else session(cx, args, c),
         .session_list, .session_show, .session_log, .session_rm, .session_prune, .session_export => session(cx, args, c),
         .model_list, .model_show => model(cx, args, c),
@@ -156,11 +156,11 @@ fn session(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     switch (c) {
         .usage_agents => {
             const agents = dir.openDir(cx.io, "agents", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => return usage(cx, args, null),
+                error.FileNotFound => return usage(cx, args, .{}),
                 else => return err,
             };
             defer agents.close(cx.io);
-            return usage(cx, args, agents);
+            return usage(cx, args, try runtime.ledger.scanSession(a, cx.io, agents));
         },
         .session_log => try runtime.log(cx.gpa, cx.io, dir, cx.out),
         .session_show => {
@@ -182,9 +182,8 @@ fn amount(v: ?u64) Cell {
     return if (v) |n| .{ .int = n } else .none;
 }
 
-fn usage(cx: Context, args: cli.Args, dir: ?Io.Dir) !u8 {
+fn usage(cx: Context, args: cli.Args, sum: runtime.ledger.Summary) !u8 {
     const a = cx.arena;
-    const sum = if (dir) |d| try runtime.ledger.scan(a, cx.io, d, null) else runtime.ledger.Summary{};
     if (sum.invalid) try cx.err.writeAll("warning: invalid agent report; total cost unknown\n");
     if (sum.truncated) try cx.err.writeAll("warning: agent ledger truncated at 256 entries\n");
     const rows = try a.alloc([]const Cell, sum.entries.items.len + 1);
@@ -212,11 +211,23 @@ test "usage --agents reads the Bash ledger and ends table and JSON with totals" 
     defer ar.deinit();
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
-    try env.put("HANU_AGENT_LEDGER", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try env.put("XDG_DATA_HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const root = (try config.sessionRoot(a, t.io, .cwd(), &env)).?;
+    const agents = try Io.Dir.path.join(a, &.{ root, "sid", "agents" });
+    const first = try Io.Dir.path.join(a, &.{ agents, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" });
+    const second = try Io.Dir.path.join(a, &.{ agents, "cccccccccccccccccccccccccccccccc" });
+    try Io.Dir.cwd().createDirPath(t.io, second);
+    const dir = try Io.Dir.cwd().createDirPathOpen(t.io, first, .{ .open_options = .{ .iterate = true } });
+    defer dir.close(t.io);
+    try env.put("HANU_AGENT_LEDGER", first);
     const data =
         \\{"schema":1,"child_run":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","parent_run":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","session_id":"child","state":"running","launch_path":"/","model":"fixture","effort":"high","turns":1,"input":2,"cached":1,"output":3,"cost_microusd":12,"children_cost_microusd":4,"estimated":false,"started_ms":1,"updated_ms":2}
     ;
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ ".json", .data = data });
+    try dir.writeFile(t.io, .{ .sub_path = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json", .data = data });
+    var other = try std.json.parseFromSliceLeaky(runtime.ledger.Entry, a, data, .{});
+    other.parent_run = "cccccccccccccccccccccccccccccccc";
+    other.child_run = "dddddddddddddddddddddddddddddddd";
+    try runtime.ledger.write(t.io, second, other);
     for ([_]Text{ "json", "table" }) |fmt| {
         var out: Writer.Allocating = .init(a);
         var err: Writer.Allocating = .init(a);
@@ -237,10 +248,17 @@ test "usage --agents reads the Bash ledger and ends table and JSON with totals" 
             try t.expect(lines.next() == null);
         }
     }
+    var out: Writer.Allocating = .init(a);
+    var err: Writer.Allocating = .init(a);
+    const parsed = try cli.start(a, &.{ "hanu", "usage", "--agents", "sid", "-f", "json" }, false, &out.writer, &err.writer);
+    try t.expectEqual(0, try run(.{ .arena = a, .gpa = t.allocator, .env = &env, .out = &out.writer, .err = &err.writer, .io = t.io, .width = null }, parsed.run));
+    const rows = try std.json.parseFromSliceLeaky([]const struct { run: Text, cost: u64, children_cost: u64 }, a, out.written(), .{ .ignore_unknown_fields = true });
+    try t.expectEqual(3, rows.len);
+    try t.expect(!std.mem.eql(u8, rows[0].run, rows[1].run));
+    try t.expectEqualStrings("total", rows[2].run);
+    try t.expect(rows[2].cost == 24 and rows[2].children_cost == 8);
     const invalid = try std.mem.replaceOwned(u8, a, data, "\"updated_ms\":2", "\"updated_ms\":9223372036854775807");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json", .data = invalid });
-    const dir = try tmp.dir.openDir(t.io, ".", .{ .iterate = true });
-    defer dir.close(t.io);
+    try dir.writeFile(t.io, .{ .sub_path = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json", .data = invalid });
     const sum = try runtime.ledger.scan(a, t.io, dir, null);
     try t.expect(sum.invalid and sum.own == null);
 }
