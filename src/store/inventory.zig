@@ -323,6 +323,9 @@ pub const Summary = struct {
     first_message: ?[]const u8,
     status: ?[]const u8,
     launch_path: ?[]const u8,
+    git_branch: ?[]const u8,
+    git_worktree: ?[]const u8,
+    git_common_dir: ?[]const u8,
     head: ?u64,
     branch: ?[]const u8,
     turns: ?u64,
@@ -367,6 +370,9 @@ pub fn summarize(a: A, id: []const u8, sv: *const Salvage, name: ?[]const u8) !S
         .first_message = if (found.first) |text| try a.dupe(u8, firstLine(text)) else null,
         .status = if (md) |v| @tagName(v.status) else null,
         .launch_path = if (init) |v| try a.dupe(u8, v.initial_shell.cwd) else null,
+        .git_branch = if (md) |v| try a.dupe(u8, v.git_branch) else null,
+        .git_worktree = if (md) |v| try a.dupe(u8, v.git_worktree) else null,
+        .git_common_dir = if (md) |v| try a.dupe(u8, v.git_common_dir) else null,
         .head = if (md) |v| @backingInt(v.head) else null,
         .branch = if (md) |v| try a.dupe(u8, v.branch) else null,
         .turns = if (md) |v| v.turn_count else null,
@@ -492,6 +498,9 @@ pub const Export = struct {
     meta_error: ?[]const u8,
     complete: bool,
     launch_path: ?[]const u8,
+    git_branch: ?[]const u8,
+    git_worktree: ?[]const u8,
+    git_common_dir: ?[]const u8,
     role: ?m.Role,
     model: ?[]const u8,
     branch: ?[]const u8,
@@ -545,6 +554,9 @@ pub fn exportOf(a: A, id: []const u8, sv: *const Salvage) !Export {
         .meta_error = sv.meta_error,
         .complete = sv.complete,
         .launch_path = if (init) |v| v.initial_shell.cwd else null,
+        .git_branch = if (md) |v| v.git_branch else null,
+        .git_worktree = if (md) |v| v.git_worktree else null,
+        .git_common_dir = if (md) |v| v.git_common_dir else null,
         .role = if (md) |v| v.role orelse .agent else null,
         .model = if (init) |v| v.model else null,
         .branch = if (md) |v| v.branch else null,
@@ -763,7 +775,7 @@ test "sessions list newest node activity first with name, role, model and first 
     }) |c| {
         const dir = try tmp.dir.createDirPathOpen(t.io, c.id, .{});
         defer dir.close(t.io);
-        var s = try S.create(t.allocator, t.io, dir, testInit("/work"), c.role);
+        var s = try S.create(t.allocator, t.io, dir, .{}, testInit("/work"), c.role);
         defer s.close();
         try testTurn(&s, a, try a.print("  fix {s}\nsecond line", .{c.id}), "make", 0, "ok", c.ts);
         if (c.role == .advisor) try writeName(t.io, dir, "named");
@@ -789,7 +801,7 @@ test "glance stops at the first message; renameIdle refuses a held session" {
     const dir = try tmp.dir.createDirPathOpen(t.io, "sid", .{});
     defer dir.close(t.io);
     {
-        var s = try S.create(t.allocator, t.io, dir, testInit("/work"), .agent);
+        var s = try S.create(t.allocator, t.io, dir, .{}, testInit("/work"), .agent);
         defer s.close();
         try testTurn(&s, a, "first", "make", 0, "answer 1", 10);
         for (2..41) |i| try testTurn(&s, a, try a.print("turn {d}", .{i}), "make", 0, try a.print("answer {d}", .{i}), @intCast(10 * i));
@@ -815,7 +827,7 @@ test "rm and prune never delete a locked session" {
     const a = ar.allocator();
     const live = try tmp.dir.createDirPathOpen(t.io, "live", .{});
     defer live.close(t.io);
-    var s = try S.create(t.allocator, t.io, live, testInit("/"), .agent);
+    var s = try S.create(t.allocator, t.io, live, .{}, testInit("/"), .agent);
     try t.expect(try running(t.io, live));
     try t.expectError(error.SessionRunning, remove(t.io, tmp.dir, "live"));
     try t.expect(try running(t.io, live));
@@ -824,7 +836,7 @@ test "rm and prune never delete a locked session" {
     {
         const idle = try tmp.dir.createDirPathOpen(t.io, "idle", .{});
         defer idle.close(t.io);
-        var other = try S.create(t.allocator, t.io, idle, testInit("/"), .agent);
+        var other = try S.create(t.allocator, t.io, idle, .{}, testInit("/"), .agent);
         other.close();
     }
     try remove(t.io, tmp.dir, "idle");
@@ -840,7 +852,7 @@ test "export lists commands, exit codes, usage and the last answer from the veri
     defer ar.deinit();
     const a = ar.allocator();
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, testInit("/work"), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, testInit("/work"), .agent);
         defer s.close();
         try testTurn(&s, a, "build", "make", 2, "build failed", 10);
         try testTurn(&s, a, "test", "make test", 0, "all green", 20);
@@ -869,7 +881,7 @@ test "a corrupt batch is marked incomplete, not skipped, and later batches still
     defer ar.deinit();
     const a = ar.allocator();
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, testInit("/work"), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, testInit("/work"), .agent);
         defer s.close();
         try testTurn(&s, a, "one", "echo one", 0, "first", 10);
         try testTurn(&s, a, "two", "echo two", 0, "second", 20);
@@ -919,7 +931,7 @@ test "prune takes only idle sessions with a valid id and a journal, judged under
     for ([_][]const u8{ "backup.old", "idle", "resumed" }) |id| {
         const dir = try tmp.dir.createDirPathOpen(t.io, id, .{});
         defer dir.close(t.io);
-        var s = try S.create(t.allocator, t.io, dir, testInit("/"), .agent);
+        var s = try S.create(t.allocator, t.io, dir, .{}, testInit("/"), .agent);
         defer s.close();
         try testTurn(&s, a, "x", "true", 0, "ok", 10);
         // Resumed after a listing that saw it idle.
@@ -940,7 +952,7 @@ test "a session is complete exactly when recovery accepts it" {
         defer ar.deinit();
         const a = ar.allocator();
         {
-            var s = try S.create(t.allocator, t.io, tmp.dir, testInit("/work"), .agent);
+            var s = try S.create(t.allocator, t.io, tmp.dir, .{}, testInit("/work"), .agent);
             defer s.close();
             try testTurn(&s, a, "one", "echo one", 0, "first", 10);
             try testTurn(&s, a, "two", "echo two", 0, "second", 20);
@@ -967,7 +979,7 @@ test "a session is complete exactly when recovery accepts it" {
             },
         }
         const sv = try read(a, t.io, tmp.dir);
-        const accepted = if (S.recover(t.allocator, t.io, tmp.dir, m.BlobHash.of("base"), try S.inspectIdentity(a, t.io, tmp.dir))) |r| blk: {
+        const accepted = if (S.recover(t.allocator, t.io, tmp.dir, .{}, m.BlobHash.of("base"), try S.inspectIdentity(a, t.io, tmp.dir))) |r| blk: {
             var s = r;
             s.close();
             break :blk true;
@@ -999,7 +1011,7 @@ test "export reports an unreadable meta file" {
     defer ar.deinit();
     const a = ar.allocator();
     {
-        var s = try S.create(t.allocator, t.io, tmp.dir, testInit("/work"), .agent);
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, testInit("/work"), .agent);
         defer s.close();
     }
     try tmp.dir.writeFile(t.io, .{ .sub_path = "meta.json", .data = "{" });
@@ -1016,7 +1028,7 @@ test "glance never parses a record that ends past the listing limit" {
     const dir = try tmp.dir.createDirPathOpen(t.io, "sid", .{});
     defer dir.close(t.io);
     {
-        var s = try S.create(t.allocator, t.io, dir, testInit("/work"), .agent);
+        var s = try S.create(t.allocator, t.io, dir, .{}, testInit("/work"), .agent);
         defer s.close();
         const big = try a.alloc(u8, 2 * head_bytes);
         @memset(big, 'x');
@@ -1035,7 +1047,7 @@ test "peekUpTo reads the journal only up to the head a listing saw" {
     const a = ar.allocator();
     const dir = try tmp.dir.createDirPathOpen(t.io, "sid", .{});
     defer dir.close(t.io);
-    var s = try S.create(t.allocator, t.io, dir, testInit("/work"), .agent);
+    var s = try S.create(t.allocator, t.io, dir, .{}, testInit("/work"), .agent);
     defer s.close();
     try testTurn(&s, a, "first", "make", 0, "answer 1", 10);
     const head = @backingInt((try glance(a, t.io, dir)).meta.?.head);

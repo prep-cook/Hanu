@@ -343,6 +343,51 @@ test "done summarizes only committed failed or timed out calls across batches" {
     }
 }
 
+test "recovery updates the latest launch after git switch" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH") orelse return error.NoPath);
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const common = try a.print("{s}/.git", .{cwd});
+    const dir = try tmp.dir.createDirPathOpen(t.io, "session", .{});
+    defer dir.close(t.io);
+    const opts: R.Options = .{
+        .model = "offline",
+        .session_id = "session",
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+    };
+    const init = try std.process.run(a, t.io, .{
+        .argv = &.{ "git", "init", "-q", "-b", "first", cwd },
+        .environ_map = &env,
+    });
+    try t.expect(init.term.success());
+    {
+        var r = try R.init(t.allocator, t.io, dir, &env, cwd, opts, false, .{});
+        defer r.deinit();
+        try t.expectEqualStrings("first", r.session.meta.git_branch);
+        try t.expectEqualStrings(cwd, r.session.meta.git_worktree);
+        try t.expectEqualStrings(common, r.session.meta.git_common_dir);
+    }
+    for ([_][]const []const u8{
+        &.{ "git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-q", "--allow-empty", "-m", "initial" },
+        &.{ "git", "switch", "-q", "-c", "topic" },
+        &.{ "git", "tag", "topic" },
+    }) |argv| {
+        const result = try std.process.run(a, t.io, .{ .argv = argv, .cwd = .{ .dir = tmp.dir }, .environ_map = &env });
+        try t.expect(result.term.success());
+    }
+    var resumed = try R.init(t.allocator, t.io, dir, &env, cwd, opts, true, .{});
+    resumed.deinit();
+    const saved = (try R.inventory.read(a, t.io, dir)).meta.?;
+    try t.expectEqualStrings("topic", saved.git_branch);
+    try t.expectEqualStrings(cwd, saved.git_worktree);
+    try t.expectEqualStrings(common, saved.git_common_dir);
+}
+
 test "only explicit idle ack unlocks a recovered session; refusals do not flash working" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

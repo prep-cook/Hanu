@@ -46,13 +46,14 @@ pub const Session = struct {
     project: []const u8 = "",
     /// Where it was launched: the first shell directory of its root node.
     launch: ?[]const u8 = null,
-    /// The Git branch it ran on; not recorded yet, so always null for now.
-    branch: ?[]const u8 = null,
+    git_branch: []const u8 = "",
+    git_worktree: []const u8 = "",
+    git_common_dir: []const u8 = "",
     /// No journal: the session never started or its files are gone.
     missing: bool = false,
 };
 
-/// One list entry, every text on one clean line.
+/// One list entry, each display string on one clean line.
 pub const Entry = struct {
     id: []const u8,
     name: ?[]const u8,
@@ -69,7 +70,10 @@ pub const Entry = struct {
     elsewhere: ?[]const u8 = null,
     /// The launch directory with the home directory as `~`.
     place: []const u8 = "",
-    branch: []const u8 = "",
+    /// Raw identities for matching, not display text.
+    git_branch: []const u8 = "",
+    git_worktree: []const u8 = "",
+    git_common_dir: []const u8 = "",
 
     fn title(e: Entry) []const u8 {
         return e.name orelse e.first orelse "";
@@ -207,6 +211,9 @@ const Collect = struct {
             .missing = size == null,
             .project = try c.tmp.dupe(u8, project_name),
             .launch = f.launch_path,
+            .git_branch = f.git_branch orelse "",
+            .git_worktree = f.git_worktree orelse "",
+            .git_common_dir = f.git_common_dir orelse "",
         });
     }
 };
@@ -280,7 +287,7 @@ pub fn showTranscript(s: *Sessions, project: []const u8, id: []const u8, tv: *Vi
     s.shown_facts = kept;
 }
 
-/// The facts below a preview: last activity, message count and branch.
+/// The facts below a preview: last activity and message count.
 pub fn previewFacts(a: A, e: *const Entry, nodes: []const *const m.EventNode) ![]const u8 {
     var n: usize = 0;
     for (nodes) |node| switch (node.kind) {
@@ -288,13 +295,8 @@ pub fn previewFacts(a: A, e: *const Entry, nodes: []const *const m.EventNode) ![
         .model_turn => |t| n += @intFromBool(t.assistant_text.len != 0),
         else => {},
     };
-    var out: std.ArrayList(u8) = .empty;
-    for ([_][]const u8{ e.when, try a.print("{d} {s}", .{ n, if (n == 1) "message" else "messages" }), e.branch }) |part| {
-        if (part.len == 0) continue;
-        if (out.items.len != 0) try out.appendSlice(a, kit.glyph.sep);
-        try out.appendSlice(a, part);
-    }
-    return out.items;
+    const sep = if (e.when.len == 0) "" else kit.glyph.sep;
+    return a.print("{s}{s}{d} {s}", .{ e.when, sep, n, if (n == 1) "message" else "messages" });
 }
 
 pub fn renamed(s: *Sessions, id: []const u8, project: []const u8, name: []const u8) !void {
@@ -362,7 +364,9 @@ pub fn init(gpa: A, list: []const Session, scope: Scope) !Sessions {
             .project = try a.dupe(u8, src.project),
             .elsewhere = if (elsewhere) |p| try a.dupe(u8, p) else null,
             .place = if (src.launch) |p| try tilde(a, (try clean(a, p)) orelse "", scope.home) else "",
-            .branch = if (src.branch) |b| (try clean(a, b)) orelse "" else "",
+            .git_branch = try a.dupe(u8, src.git_branch),
+            .git_worktree = try a.dupe(u8, src.git_worktree),
+            .git_common_dir = try a.dupe(u8, src.git_common_dir),
         };
     }
     s.entries = entries;
@@ -835,7 +839,6 @@ fn paintEntry(s: *const Sessions, a: A, w: v.Window, pal: *const theme.Palette, 
     const parts = [_]struct { []const u8, v.Style }{
         .{ e.when, dim },
         .{ role, dim },
-        .{ e.branch, dim },
         .{ e.size, dim },
         .{ if (e.bg) "bg" else "", .{ .fg = pal.subtle } },
         .{ stateText(e.state), .{ .fg = if (e.state == .current) pal.accent else pal.muted } },
@@ -932,7 +935,7 @@ fn sample() [7]Session {
         .{ .id = "busy1234aaaa", .first = "review PR 12", .role = .advisor, .last_ms = noon - 2 * hour, .busy = true },
         .{ .id = "named567", .name = "billing split", .first = "split the billing module", .role = .agent, .last_ms = noon - 5 * hour, .bg = true, .size = 683_213 },
         .{ .id = "fresh999", .role = .agent, .last_ms = noon - 30 * std.time.ms_per_min },
-        .{ .id = "me000000", .first = "fix the \x1b[31mflaky\x1b[0m test\nsecond line", .role = .agent, .last_ms = noon, .size = 512, .launch = "/home/zakk/code/billing" },
+        .{ .id = "me000000", .first = "fix the \x1b[31mflaky\x1b[0m test\nsecond line", .role = .agent, .last_ms = noon, .size = 512, .launch = "/home/zakk/code/billing", .git_branch = "topic" },
         .{ .id = "plain222", .first = "write the README", .role = .advisor, .last_ms = noon - 10 * std.time.ms_per_min, .size = 2048 },
     };
 }
@@ -958,6 +961,40 @@ fn ctrl(s: *Sessions, c: u21) !Action {
 
 fn typeText(s: *Sessions, text: []const u8) !void {
     for (text) |c| _ = try s.key(.{ .codepoint = c, .text = &.{c} }, false);
+}
+
+test "resume picker: entries own the Git fields from the latest launch" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", testing.environ.getPosix("PATH") orelse return error.NoPath);
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    for ([_][]const []const u8{
+        &.{ "git", "init", "-q", "-b", "topic" },
+        &.{ "git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-q", "--allow-empty", "-m", "initial" },
+    }) |argv| {
+        const result = try std.process.run(a, io, .{ .argv = argv, .cwd = .{ .dir = tmp.dir }, .environ_map = &env });
+        try testing.expect(result.term.success());
+    }
+    const dir = try tmp.dir.createDirPathOpen(io, "here/saved", .{});
+    defer dir.close(io);
+    var run = try rt.init(testing.allocator, io, dir, &env, cwd, .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .model = "m",
+        .session_id = "saved",
+    }, false, .{});
+    run.deinit();
+    var s = try load(testing.allocator, io, tmp.dir, try rt.fingerprint(a, &env), .{ .current = "cur", .here = "here", .now_ms = noon });
+    defer s.deinit();
+    const entry = s.chosen().?;
+    try testing.expectEqualStrings("topic", entry.git_branch);
+    try testing.expectEqualStrings(cwd, entry.git_worktree);
+    try testing.expectEqualStrings(try a.print("{s}/.git", .{cwd}), entry.git_common_dir);
+    try testing.expect(mem.find(u8, try previewFacts(a, entry, &.{}), "topic") == null);
 }
 
 test "resume picker: newest first, the current session marked and skipped, clean titles" {

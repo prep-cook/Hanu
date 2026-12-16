@@ -327,16 +327,19 @@ budget: m.Budget,
 
 pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd: []const u8, opts: Options, resuming: bool, observer: Observer) !Runtime {
     const hash = if (opts.identity.env_hash_version == 1) opts.legacy_hash orelse return error.BaseEnvironmentMismatch else try fingerprint(a, base);
+    var ar = std.heap.ArenaAllocator.init(a);
+    defer ar.deinit();
+    const git = exec.gitLaunch(ar.allocator(), io, base, cwd) catch m.GitLaunch{};
     var session: Store = undefined;
     const prompt = if (resuming) recovered: {
-        session = try Store.recover(a, io, dir, hash, opts.identity);
+        session = try Store.recover(a, io, dir, git, hash, opts.identity);
         errdefer session.close();
         const root = (try session.tree().get(.root)).kind.session_init;
         break :recovered try opts.instructions(a, io, root.initial_shell.cwd);
     } else created: {
         const prompt = try opts.instructions(a, io, cwd);
         errdefer a.free(prompt);
-        session = try Store.create(a, io, dir, .{
+        session = try Store.create(a, io, dir, git, .{
             .initial_shell = .{ .cwd = cwd },
             .base_env_hash = hash,
             .model = opts.model,
@@ -348,8 +351,6 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     errdefer a.free(prompt);
     var conn = opts.link;
     conn.session_id = opts.session_id;
-    var ar = std.heap.ArenaAllocator.init(a);
-    defer ar.deinit();
     const view = if (resuming) (try session.snapshot(ar.allocator())).budget else m.Budget{};
     const agents = try dir.createDirPathOpen(io, "agents", .{ .permissions = .fromMode(0o700), .open_options = .{ .follow_symlinks = false } });
     defer agents.close(io);

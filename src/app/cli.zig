@@ -38,8 +38,8 @@ const removed = [_]struct { Text, Text }{
     .{ "skills", "hanu skill list" },
 };
 
-pub const session_columns = [_]Text{ "id", "name", "last_activity", "role", "model", "first_message", "status", "launch_path", "head", "branch", "turns", "complete" };
-const session_show_columns = session_columns ++ [_]Text{"running"};
+pub const session_columns = [_]Text{ "id", "name", "last_activity", "role", "model", "first_message", "status", "launch_path", "head", "branch", "git_branch", "turns", "complete" };
+const session_show_columns = session_columns ++ [_]Text{ "git_worktree", "git_common_dir", "running" };
 pub const model_columns = [_]Text{ "id", "availability", "api", "window", "budget", "price", "efforts", "default", "owner", "family", "aa", "conflict", "ambiguous", "notes" };
 const model_defaults = [_]Text{ "id", "availability", "api", "window", "efforts", "default", "aa" };
 pub const skill_columns = [_]Text{ "name", "description", "path" };
@@ -94,7 +94,7 @@ pub fn spec(c: Command) Spec {
             .formats = &table_json,
             .columns = &session_show_columns,
             .brief = "one session's details",
-            .summary = "Show one session: name, role, model, launch path, head, turns, and\nwhether a running Hanu holds it.",
+            .summary = "Show one session: name, role, model, launch path, Git branch and\nworktree, head, turns, and whether a running Hanu holds it.",
             .example = "hanu session show SESSION -f json",
         },
         .session_log => .{
@@ -1515,7 +1515,7 @@ test "object usage errors name the problem and the command" {
         .{ .argv = &.{ "hanu", "config", "set", "theme" }, .err = "error: 'hanu config set' needs VALUE\nRun 'hanu config set --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "session", "prune" }, .err = "error: 'hanu session prune' needs --older DURATION\nRun 'hanu session prune --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "session", "prune", "--older", "30x" }, .err = "error: invalid duration '30x': use a whole number followed by s, m, h, d or w, like 30d\nRun 'hanu session prune --help' for usage.\n" },
-        .{ .argv = &.{ "hanu", "session", "list", "-c", "nme" }, .err = "error: unknown column 'nme' for 'hanu session list'\nDid you mean 'name'?\nColumns: id name last_activity role model first_message status launch_path head branch turns complete\nRun 'hanu session list --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "session", "list", "-c", "nme" }, .err = "error: unknown column 'nme' for 'hanu session list'\nDid you mean 'name'?\nColumns: id name last_activity role model first_message status launch_path head branch git_branch turns complete\nRun 'hanu session list --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "session", "list", "-f", "yaml" }, .err = "error: invalid format 'yaml' for 'hanu session list': use table or json\nRun 'hanu session list --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "session", "export", "sid", "-f", "table" }, .err = "error: invalid format 'table' for 'hanu session export': use json or md\nRun 'hanu session export --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "session", "rm", "../x" }, .err = "error: invalid session id '../x'\nRun 'hanu session rm --help' for usage.\n" },
