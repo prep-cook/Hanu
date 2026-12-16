@@ -160,7 +160,7 @@ Input includes cache reads and writes. `cached` counts reads only. Without `cach
 
 The meter and `/context` show `?` for unknown cost and `$0` for known zero. If the provider omits reads, Hanu estimates the cost with zero reads and adds a `~` prefix.
 
-If a Kimi response omits `prompt_tokens_details.cache_write_tokens`, the cost of that turn is unknown even if you set `price.cache_write`. A hard cost cap then stops the run before the next request or retry.
+If a Kimi response omits `prompt_tokens_details.cache_write_tokens`, Hanu counts zero writes. Moonshot reports writes only for models that bill them. A hard cost cap still requires `price.cache_write` at startup.
 
 In the TUI, `/usage` (or `/cost`) opens a panel with three tabs. Session shows this session's cost, cache hit rate and tokens from the meter. Agents lists this session's workers from the same ledger as `hanu usage --agents`, with a total; `r` reads it again. Stats covers every session on this machine: a 52-week activity heatmap, then sessions, active days and per-model tokens, cost and share; `r` switches between all time, 7 days and 30 days. A model without a price shows `—` and a note to set one.
 

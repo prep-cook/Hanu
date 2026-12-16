@@ -251,7 +251,7 @@ headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。
 
 读帧时原样返回 `[DONE]`。Chat 必须在 `[DONE]` 之前收到成功的结束原因和用量报告。用量报告无效时，DeepSeek 和 GLM 仍可完成。Kimi 的用量报告若无效（如缓存读写量之和超过输入量），即使结束原因表示成功，Hanu 也会在执行 Bash 前拒绝该响应。Hanu 按最后一份有效报告计费；若所有报告均无效，费用记为未知。一次结束事件可同时确认多个调用。传输层在读取下一帧前逐个发出预览，收到 `[DONE]` 后才允许执行。Responses 编解码器忽略 SSE 事件名，从 JSON 读取事件类型。若在终止事件之前收到 `[DONE]`，则按断链处理，不算成功完成。
 
-Kimi 可在结束原因之后、`[DONE]` 之前发送带 `choices:[]` 的用量报告。L1 优先读取根对象的 `usage`，其次读取第 0 个选项的 `usage`。`prompt_tokens` 已含缓存读写量，`completion_tokens` 已含推理用量。读取量取 `prompt_tokens_details.cached_tokens`，缺失时取 `cached_tokens`。按 [Moonshot 缓存文档](https://platform.moonshot.ai/docs/guide/context-caching.md)，写入量取 `prompt_tokens_details.cache_write_tokens`。缺失时费用未知，不能当作零。其他已支持的配置按写入量为零计算。
+Kimi 可在结束原因之后、`[DONE]` 之前发送带 `choices:[]` 的用量报告。L1 优先读取根对象的 `usage`，其次读取第 0 个选项的 `usage`。`prompt_tokens` 已含缓存读写量，`completion_tokens` 已含推理用量。读取量取 `prompt_tokens_details.cached_tokens`，缺失时取 `cached_tokens`。按 [Moonshot 缓存文档](https://platform.moonshot.ai/docs/guide/context-caching.md)，写入量取 `prompt_tokens_details.cache_write_tokens`。缺失时按写入量为零计费，因为 Moonshot 只对收取缓存写入费用的模型报告写入量。其他已支持的配置按写入量为零计算。
 
 L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块按 API 选择编解码器、端点路径和传输方式。它保留代理路径，去掉末尾的 `/responses` 或 `/chat/completions`，再追加一次所选路径。两种 API 都采用 Bearer 认证，不跟随重定向。Chat 在分配重试预算前将 `auto` 和 `sse` 解析为 SSE，遇到 `ws` 或 `store:true` 则报 `InvalidConfig`。
 
