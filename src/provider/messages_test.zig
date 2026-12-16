@@ -330,8 +330,6 @@ test "Messages invalid usage blocks completion but not the last good charge" {
         \\{"cache_creation_input_tokens":-1}
         ,
         \\{"cache_read_input_tokens":"1"}
-        ,
-        \\{"total_tokens":23}
     }) |usage| {
         var s = try request(a);
         _ = try feed(&s, start);
@@ -585,4 +583,53 @@ test "Messages reject empty redacted thinking data" {
     try t.expectError(error.InvalidBlock, feed(&s,
         \\{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":""}}
     ));
+}
+
+test "Messages preserve start-frame tool numbers through blob storage and replay" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try request(a);
+    _ = try feed(&s, start);
+    _ = try feed(&s,
+        \\{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"x","name":"bash","input":{"command":"pwd","timeout_s":1.0}}}
+    );
+    _ = try feed(&s, block_stop);
+    const turn = (try finish(&s, "tool_use")).completed;
+    const input = "\"input\":{\"command\":\"pwd\",\"timeout_s\":1.0}";
+    try t.expect(std.mem.find(u8, turn.blobs[0].bytes, input) != null);
+    const ref = turn.blobs[0].hash.hex();
+    const replay = try msg.encode(a, endpoint, .{
+        .model = model,
+        .instructions = "sys",
+        .blobs = turn.blobs,
+        .history = &.{
+            .{ .kind = .user, .text = "go" },
+            .{ .kind = .assistant, .tool_calls = turn.model.tool_calls, .opaque_ref = &ref },
+            .{ .kind = .tool_output, .call_id = "x", .output = "ok" },
+        },
+    });
+    try t.expect(std.mem.find(u8, replay.body, input) != null);
+}
+
+test "Messages ignore usage on error events" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s = try request(ar.allocator());
+    _ = try feed(&s, start);
+    _ = try feed(&s,
+        \\{"type":"error","error":{"type":"overloaded_error"},"usage":{"output_tokens":99}}
+    );
+    try t.expectEqual(1, (try s.latest_usage).?.output_tokens);
+}
+
+test "Messages ignore non-API total_tokens" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s = try request(ar.allocator());
+    _ = try feed(&s, start);
+    _ = try feed(&s,
+        \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"total_tokens":23}}
+    );
+    try t.expect((try feed(&s, stop)) == .completed);
 }

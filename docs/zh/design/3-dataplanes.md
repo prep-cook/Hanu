@@ -100,11 +100,11 @@ Chat 接受 `prompt_tokens_details.cached_tokens`、根 `cached_tokens` 和 `pro
 
 编解码器合并相邻的同角色消息。下一条用户消息先按调用顺序列出所有 `tool_result` 块，再追加引导消息。每个结果块带对应的调用 ID 和回执，不含 `is_error`。纯文本和笔记不需要 blob，工具调用必须有引用。若引用来自其他来源，只重放公开文本和调用。遇到后台结果则在本地报错。
 
-每条已完成的 assistant 消息对应一个 blob，保留[原始内容块及其顺序](https://platform.claude.com/docs/en/build-with-claude/thinking-tool-workflows)，包括空思考文本、签名、脱敏数据和未补默认值的工具参数。重放同一来源的数据时，编解码器只核对本条 assistant 消息投影中文本和调用的摘要。修改系统提示或删除此前的行不影响该摘要。摘要不符则在本地报 `PrivateHistoryMismatch`。若服务端[拒绝历史前缀](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)，不得删除带签名的块再重试。
+每条已完成的 assistant 消息对应一个 blob，保留[原始内容块及其顺序](https://platform.claude.com/docs/en/build-with-claude/thinking-tool-workflows)，包括空思考文本、签名、脱敏数据和原始工具参数。工具参数不补默认值，也不改写 JSON 数字。重放同一来源的数据时，编解码器只核对本条 assistant 消息投影中文本和调用的摘要。修改系统提示或删除此前的行不影响该摘要。摘要不符则在本地报 `PrivateHistoryMismatch`。若服务端[拒绝历史前缀](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)，不得删除带签名的块再重试。
 
 SSE 事件名若存在，须与 JSON 类型一致。`message_start` 和首个 `message_delta` 之间的块须按连续索引依次开始和结束。只预览文本和参数已确认的 Bash 调用，思考和工具数据也算作已收到部分内容。心跳和未知通知不计入进度。收到至少一个增量事件和 `message_stop` 后，无调用时仅 `end_turn` 和 `stop_sequence` 表示成功，有调用时仅 `tool_use` 表示成功。截断和 `pause_turn` 视为未完成。`refusal` 单独标明拒答，丢弃已收到的文本和调用，按未完成处理。结束原因缺失、未知或矛盾均为协议错误。流内限流、API 错误、超时和过载分别按 429、500、504 和 529 判断是否重试。
 
-Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累计用量，逐字段取最大值。输入量为 `input_tokens`、`cache_read_input_tokens` 和 `cache_creation_input_tokens` 之和。缓存命中量只计读取，写入量另传给 `Price.charge`，按 `price.cache_write` 计费。缺少读取量时费用为估算值，缺少写入量时费用未知。计数无效或缺少输入量、输出量时，不得判定为成功。失败的尝试保留最后一份有效的合并报告。
+Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累计用量，逐字段取最大值。编解码器忽略错误事件中的用量，也不读取 `total_tokens`。输入量为 `input_tokens`、`cache_read_input_tokens` 和 `cache_creation_input_tokens` 之和。缓存命中量只计读取，写入量另传给 `Price.charge`，按 `price.cache_write` 计费。缺少读取量时费用为估算值，缺少写入量时费用未知。计数无效或缺少输入量、输出量时，不得判定为成功。失败的尝试保留最后一份有效的合并报告。
 
 <a id="replay-and-segment-boundaries"></a>
 ### 重放与分段边界

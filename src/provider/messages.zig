@@ -179,7 +179,6 @@ const Counts = struct {
             .reads = reads,
             .writes = writes,
             .output_tokens = counts.output_tokens orelse return null,
-            .total_tokens = try count(obj, "total_tokens"),
         };
         try report.validate();
         return report;
@@ -276,7 +275,7 @@ pub const Stream = struct {
         if (s.content.items.len >= common.item_limit) return error.StreamLimit;
         // Only block headers survive the frame. Retain even fields we do not
         // interpret, such as caller metadata on a tool_use.
-        const header = try std.json.parseFromSliceLeaky(struct { content_block: Value }, s.arena, raw, .{ .ignore_unknown_fields = true });
+        const header = try std.json.parseFromSliceLeaky(struct { content_block: Value }, s.arena, raw, .{ .ignore_unknown_fields = true, .parse_numbers = false });
         if (header.content_block != .object) return error.InvalidBlock;
         try checkDepth(header.content_block, 0);
         const fields = header.content_block.object;
@@ -394,7 +393,6 @@ pub const Stream = struct {
         const event = std.meta.stringToEnum(Event, name) orelse return .ignored;
         switch (event) {
             .@"error" => {
-                s.usage(p);
                 const fault = Fault.classify(try string(try object(p, "error"), "type"));
                 s.finished = true;
                 return .{ .failed = .{ .code = fault.code, .status = fault.status, .incomplete = false } };

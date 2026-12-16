@@ -178,7 +178,8 @@ pub const Producer = struct {
             if (hash.eql(b.hash)) break b.bytes;
         } else return error.PrivateHistoryMismatch;
 
-        const value = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch |err| switch (err) {
+        // Signed tool inputs must retain their number spelling through replay.
+        const value = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .parse_numbers = false }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.PrivateHistoryMismatch,
         };
@@ -189,7 +190,7 @@ pub const Producer = struct {
             if (obj.contains("producer")) return error.PrivateHistoryMismatch;
             return if (std.mem.eql(u8, p.api, "responses")) value else null;
         };
-        if (version != .integer or version.integer != 1) return error.PrivateHistoryMismatch;
+        if (version != .number_string or !eq(u8, version.number_string, "1")) return error.PrivateHistoryMismatch;
         const producer = obj.get("producer") orelse return error.PrivateHistoryMismatch;
         if (producer != .string) return error.PrivateHistoryMismatch;
         const fingerprint = m.BlobHash.parse(producer.string) catch return error.PrivateHistoryMismatch;
