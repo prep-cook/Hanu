@@ -147,7 +147,7 @@ Line scanning counts before parsing each line (1-based; trailing LF does not add
 
 ### 2.3 FreeHand Minimal Prompt & Dual-View Meter
 
-`model/prompt.zig` constructs the prompt header in fixed order — `start_dir`, `os`, `shell`, instructions, Skills index — at session creation and on every request. `start_dir` is the root `session_init.initial_shell.cwd`, not the current directory. `--resume` preserves the original root without altering the original `prompt_hash`. Version or Skills changes can still alter the header; header stability does not guarantee upstream cache hits. The sole tool is `bash(command, timeout_s?, cwd?)`.
+`model/prompt.zig` constructs the prompt header in fixed order — `start_dir`, `os`, `shell`, instructions, Skills index — at session creation and on every request. `start_dir` is the root `session_init.initial_shell.cwd`, not the current directory. `--resume` preserves the original root without altering the original `prompt_hash`. Version or Skills changes can still alter the header; header stability does not guarantee upstream cache hits. The sole tool is `bash(command, timeout_s?, cwd?, description?)`.
 
 Agent and Advisor always include this line after the Bash paragraph, even with no configured servers: `Run hanu mcp ls in Bash to discover available MCP servers and tools.` This release changes the prefix once. Adding or removing servers changes neither the prompt nor the `bash` schema. Server names never enter the prefix through configuration. The model discovers tools by running the CLI (§5.1) through Bash.
 
@@ -273,7 +273,7 @@ Every publication of background results immediately resets the transport link be
 
 ### 3.3 `hanu_exec`: Real `bash -c` + Host-Managed `ShellSnapshot` (Design C) & Bounded Sink
 
-- **Sole Tool Schema**: `bash(command: string, timeout_s?: int [1..86400, default 120], cwd?: string)`.
+- **Sole Tool Schema**: `bash(command: string, timeout_s?: int [1..86400, default 120], cwd?: string, description?: string)`. Only `command` is required. The model can describe the command in 5–10 words using active voice. Hanu rejects non-string descriptions and never executes the description.
 - **Replaceable L1 Contract**: `(base_env, ShellSnapshot, CommandSpec) -> (ToolExecResult, ?NextShellSnapshot)`.
 - **Non-login `bash -c` + native `execve`/`chdir` (prevents `bash -lc` from clobbering `.venv` `PATH`)**:
   1. Before fingerprinting `base_env`, Hanu removes the parent key variable, both default and configured AA key variables, the worker key source, `HANU_WORKER_KEY`, `HANU_API_KEY_ENV`, `HANU_CONTEXT_FILE`, `HANU_TODO_FILE`, `HANU_NOTE_FILE`, `HANU_TASK_*`, `HANU_AGENT_*`, `HANU_MAX_*`, `HANU_TIMEOUT` and `HANU_HARD_LIMITS`.
@@ -546,6 +546,7 @@ Token counts and `cost_microusd` cover this turn's attempts. Both `limit` and `r
 | **L3 config** | `mcp_servers` | `64 KiB` per config file, `16` servers | Require distinct names matching `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`. Reject invalid definitions before contact. |
 | **L1 `mcp`** | Arguments / line / command stdout / nesting / list | `64 KiB` / `1 MiB` / `4 MiB` / `128` levels / `32` pages and `256` tools | Reject overflow, invalid UTF-8 and malformed base64. Never truncate JSON. |
 | **L1 `mcp`** | Monotonic command deadline | List `30 s`, call `60 s`, including spawn and negotiation | Progress never extends the deadline. Cancel and reap (§3.4). |
+| **L1 `provider`** | Bash `description` | `160 B` | Collapse runs of control characters and whitespace to one space, trim, and cut at a UTF-8 boundary. Omit empty descriptions. |
 | **L1 `provider`** | Responses over SSE and WS, Chat over SSE | `1 MiB` per SSE line and per event payload, `16 MiB` of payloads per stream, `1,024` output items | Reject oversized input as a protocol error. SSE payload size includes the LF separators between `data` fields. |
 | **L1 `provider`** | WS soft/hard/idle/ping; retries | Defaults `45m/53m/8m/25s`; `max_attempts <= 64` (default `11`), `max_delay_ms <= 300000` (default `60000`) | Rolls segments at request boundaries only; handshake fallback, backoff, and fail-fast rules in §3.2 |
 | **L1 `store`** | Draft & final closed projection | `8 MiB` | Rejected drafts saved to `.rejected` (oversize drafts keep bounded read prefix); if original baseline + turn cannot fit, head does not advance (§2.2) |

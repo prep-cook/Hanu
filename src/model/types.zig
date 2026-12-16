@@ -345,7 +345,29 @@ pub const EditSummary = struct {
     tools_altered: usize = 0,
 };
 
-pub const CommandSpec = struct { command: []const u8, timeout_s: u32 = 120, cwd: ?[]const u8 = null };
+// Journal and replay hashes include existing null fields. An absent description
+// must not change those bytes, even when the writer emits other nulls.
+fn writeCallFields(value: anytype, j: *std.json.Stringify) !void {
+    try j.beginObject();
+    inline for (@typeInfo(@TypeOf(value.*)).@"struct".field_names) |name| {
+        const field = @field(value, name);
+        const omit_null = !j.options.emit_null_optional_fields or comptime std.mem.eql(u8, name, "description");
+        if (@typeInfo(@TypeOf(field)) != .optional or field != null or !omit_null) {
+            try j.objectField(name);
+            try j.write(field);
+        }
+    }
+    try j.endObject();
+}
+
+pub const CommandSpec = struct {
+    command: []const u8,
+    timeout_s: u32 = 120,
+    cwd: ?[]const u8 = null,
+    description: ?[]const u8 = null,
+
+    pub const jsonStringify = writeCallFields;
+};
 pub const Call = struct { call_id: []const u8, name: []const u8 = "bash", args: CommandSpec };
 
 pub const Intent = struct {

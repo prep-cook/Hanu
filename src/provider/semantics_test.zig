@@ -4,6 +4,32 @@ const m = @import("hanu_model");
 const c = @import("codec.zig");
 const seg = @import("segment.zig");
 
+test "Responses advertises an optional Bash description and replays it with the command" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const body = try c.encode(a, .sse, .{ .model = "m" }, null);
+    const root = (try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{})).object;
+    const schema = root.get("tools").?.array.items[0].object.get("parameters").?.object;
+    try t.expect(!schema.get("additionalProperties").?.bool);
+    const required = schema.get("required").?.array.items;
+    try t.expectEqual(1, required.len);
+    try t.expectEqualStrings("command", required[0].string);
+    const prop = schema.get("properties").?.object.get("description") orelse return error.MissingDescription;
+    try t.expectEqualStrings("string", prop.object.get("type").?.string);
+
+    const history = try c.rows(a,
+        \\{"kind":"assistant","tool_calls":[{"call_id":"x","args":{"command":"pwd","description":"Show the current working directory"}}]}
+        \\{"kind":"tool_output","call_id":"x","output":"/"}
+    , null);
+    const replay = try c.encode(a, .ws, .{ .model = "m", .history = history }, null);
+    const input = (try std.json.parseFromSliceLeaky(std.json.Value, a, replay, .{})).object.get("input").?.array.items;
+    const args = input[0].object.get("arguments").?.string;
+    try t.expectEqualStrings(
+        \\{"command":"pwd","timeout_s":120,"description":"Show the current working directory"}
+    , args);
+}
+
 test "failed and incomplete responses retain validated usage" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();

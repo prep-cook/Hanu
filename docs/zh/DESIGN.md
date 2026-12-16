@@ -147,7 +147,7 @@ graph TB
 
 ### 2.3 FreeHand 极简 Prompt 与双向 Meter
 
-`model/prompt.zig` 在创建会话及每次请求时按 `start_dir`、`os`、`shell`、指令、Skills 索引的固定顺序构造首部。`start_dir` 是根 `session_init.initial_shell.cwd`，不是当前目录。`--resume` 沿用原根，不改旧 `prompt_hash`。版本或 Skills 变化仍可改变首部；首部稳定不保证上游缓存命中。唯一工具是 `bash(command, timeout_s?, cwd?)`。
+`model/prompt.zig` 在创建会话及每次请求时按 `start_dir`、`os`、`shell`、指令、Skills 索引的固定顺序构造首部。`start_dir` 是根 `session_init.initial_shell.cwd`，不是当前目录。`--resume` 沿用原根，不改旧 `prompt_hash`。版本或 Skills 变化仍可改变首部；首部稳定不保证上游缓存命中。唯一工具是 `bash(command, timeout_s?, cwd?, description?)`。
 
 无论是否配置服务，Agent 和 Advisor 都在 Bash 段落后加入固定的一行：`Run hanu mcp ls in Bash to discover available MCP servers and tools.` 本次发布只改变一次前缀。增删服务不会改变提示词或 `bash` 工具模式，配置中的服务名也不会写入前缀。模型通过 Bash 运行 CLI（§5.1）发现工具。
 
@@ -273,7 +273,7 @@ L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块
 
 ### 3.3 `hanu_exec`：真 `bash -c` + 宿主托管 `ShellSnapshot`（方案 C）与有界 Sink
 
-- **唯一工具 Schema**：`bash(command: string, timeout_s?: int [1..86400, default 120], cwd?: string)`。
+- **唯一工具 Schema**：`bash(command: string, timeout_s?: int [1..86400, default 120], cwd?: string, description?: string)`。只有 `command` 必填。模型可用 5–10 个词简述命令的用途，建议使用主动语态。Hanu 拒绝非字符串的 `description`，也不会执行说明中的内容。
 - **L1 可替换契约**：`(base_env, ShellSnapshot, CommandSpec) -> (ToolExecResult, ?NextShellSnapshot)`。
 - **非登录 `bash -c` + 原生 `execve`/`chdir`（修复 `bash -lc` 覆盖 `.venv` `PATH` 漏洞）**：
   1. Hanu 在计算 `base_env` 指纹前移除父进程密钥变量、默认和用户指定的 AA 密钥变量、worker 密钥来源变量，以及 `HANU_WORKER_KEY`、`HANU_API_KEY_ENV`、`HANU_CONTEXT_FILE`、`HANU_TODO_FILE`、`HANU_NOTE_FILE`、`HANU_TASK_*`、`HANU_AGENT_*`、`HANU_MAX_*`、`HANU_TIMEOUT` 和 `HANU_HARD_LIMITS`。
@@ -546,6 +546,7 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | **L3 config** | `mcp_servers` | 每个配置文件 `64 KiB`，最多 `16` 个服务 | 名称须唯一并匹配 `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`。联系服务前拒绝无效定义。 |
 | **L1 `mcp`** | 参数 / 单行 / 命令累计 stdout / 嵌套 / 列表 | `64 KiB` / `1 MiB` / `4 MiB` / `128` 层 / `32` 页且最多 `256` 个工具 | 拒绝超限、非法 UTF-8 和无效 base64，不截断 JSON。 |
 | **L1 `mcp`** | 命令期限（单调时钟） | 列表 `30 秒`，调用 `60 秒`，含启动和协商 | 进度消息不延长期限。超时取消并回收，见 §3.4。 |
+| **L1 `provider`** | Bash `description` | `160 B` | 将连续的控制字符和空白字符合并为一个空格，去掉首尾空格，按 UTF-8 字符边界截断。结果为空则省略该字段。 |
 | **L1 `provider`** | 使用 SSE 或 WS 的 Responses、使用 SSE 的 Chat | SSE 每行、每个事件的数据各限 `1 MiB`，每条流的事件数据合计限 `16 MiB`，输出项最多 `1,024` 个 | 超限按协议错误处理。SSE 的数据大小包括连接 `data` 字段的 LF。 |
 | **L1 `provider`** | WS 软/硬/空闲/心跳；重试 | 默认 `45m/53m/8m/25s`；`max_attempts <= 64`（默认 11），`max_delay_ms <= 300000`（默认 60000） | 只在请求边界切段；握手降级、退避和快速失败的条件见 §3.2 |
 | **L1 `store`** | 草稿与最终闭合投影 | `8 MiB` | 草稿拒绝后保留 `.rejected`（超长草稿只保存已读的有界前缀）；原基线加本轮也放不下时不推进 head，见 §2.2 |
