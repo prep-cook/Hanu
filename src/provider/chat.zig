@@ -142,8 +142,12 @@ fn string(obj: Object, key: []const u8) !?[]const u8 {
 }
 
 fn count(obj: Object, key: []const u8) !?u64 {
-    return switch (obj.get(key) orelse return null) {
-        .null => null,
+    const value = obj.get(key) orelse return null;
+    return if (value == .null) null else try tokenCount(value);
+}
+
+fn tokenCount(value: Value) !u64 {
+    return switch (value) {
         .integer => |n| std.math.cast(u64, n) orelse error.InvalidUsage,
         .number_string => |n| std.fmt.parseInt(u64, n, 10) catch error.InvalidUsage,
         else => error.InvalidUsage,
@@ -155,7 +159,11 @@ fn usage(profile: Profile, value: Value) !common.Usage {
     const obj = value.object;
     const input = try count(obj, "prompt_tokens") orelse return error.InvalidUsage;
     const output = try count(obj, "completion_tokens") orelse return error.InvalidUsage;
-    const details = try object(obj, "prompt_tokens_details");
+    const details: Object = if (obj.get("prompt_tokens_details")) |v| switch (v) {
+        .object => |d| d,
+        .null => if (profile == .kimi) return error.InvalidUsage else .empty,
+        else => return error.InvalidUsage,
+    } else .empty;
     var cached = try count(details, "cached_tokens");
     for ([_][]const u8{ "cached_tokens", "prompt_cache_hit_tokens" }) |key| {
         const n = try count(obj, key) orelse continue;
@@ -170,8 +178,8 @@ fn usage(profile: Profile, value: Value) !common.Usage {
         .output_tokens = output,
         .total_tokens = try count(obj, "total_tokens"),
         .reads = cached,
-        // Already included in prompt_tokens: https://platform.moonshot.ai/docs/guide/context-caching.md
-        .writes = if (profile == .kimi) try count(details, "cache_write_tokens") else 0,
+        // Moonshot reports writes only for models that bill them.
+        .writes = if (profile == .kimi) try tokenCount(details.get("cache_write_tokens") orelse .{ .integer = 0 }) else 0,
     };
 }
 

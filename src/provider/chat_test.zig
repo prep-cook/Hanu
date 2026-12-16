@@ -604,11 +604,11 @@ test "Kimi omits thinking and reads the write count from a usage trailer" {
     try t.expectEqual(@as(?u64, 0), (try other.latest_usage).?.writes);
 }
 
-test "Kimi distinguishes absent writes from zero on choice usage and retains writes on failure" {
+test "Kimi defaults omitted writes to zero on failed attempts" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    for ([_][]const u8{ "{}", "{\"cache_write_tokens\":0}", "{\"cache_write_tokens\":2}" }, [_]?u64{ null, 0, 2 }) |details, writes| {
+    for ([_][]const u8{ "{}", "{\"cache_write_tokens\":0}", "{\"cache_write_tokens\":2}" }, [_]?u64{ 0, 0, 2 }) |details, writes| {
         var s = (try chat.encode(a, .kimi, endpoint, .{ .model = "m" })).stream;
         _ = try feed(&s, try std.mem.concat(a, u8, &.{
             \\{"id":"r","choices":[{"index":0,"usage":{"prompt_tokens":10,"completion_tokens":7,"cached_tokens":3,"prompt_tokens_details":
@@ -630,15 +630,25 @@ test "Kimi rejects invalid write counts before dispatch without wrapping" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    for ([_][]const u8{ "8", "-1", "18446744073709551615", "18446744073709551616" }) |bad| {
+    const counts = "{\"cached_tokens\":3,\"cache_write_tokens\":";
+    for ([_][]const u8{
+        "null",
+        "[]",
+        counts ++ "8}",
+        counts ++ "-1}",
+        counts ++ "null}",
+        counts ++ "\"2\"}",
+        counts ++ "18446744073709551615}",
+        counts ++ "18446744073709551616}",
+    }) |details| {
         var s = (try chat.encode(a, .kimi, endpoint, .{ .model = "m" })).stream;
         _ = try feed(&s, call);
         _ = try feed(&s, tools);
         _ = try feed(&s, try std.mem.concat(a, u8, &.{
-            \\{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":3,"cache_write_tokens":
+            \\{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":7,"prompt_tokens_details":
             ,
-            bad,
-            "}}}",
+            details,
+            "}}",
         }));
         try t.expectError(error.InvalidUsage, feed(&s, "[DONE]"));
         try t.expectError(error.InvalidUsage, s.latest_usage);

@@ -1913,7 +1913,7 @@ test "a Zig error after send without an Outcome costs unknown" {
     try std.testing.expect(attemptUsage(error.MissingTerminal, true, null).?.cost_microusd == null);
 }
 
-test "write pricing on success and drop distinguishes a missing write count from zero" {
+test "attempt pricing preserves known and unknown write counts on success and drop" {
     const price: m.Price = .{ .input = 4 * m.Price.scale, .cached_input = m.Price.scale, .cache_write = 5 * m.Price.scale, .output = 8 * m.Price.scale };
     for ([_]?u64{ 2, 0, null }, [_]?u64{ 89, 87, null }) |writes, cost| {
         const usage: provider.Usage = .{ .input_tokens = 10, .reads = 3, .writes = writes, .output_tokens = 7 };

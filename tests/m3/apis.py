@@ -199,7 +199,7 @@ def kimi_limits():
         assert error['start_error']['code'] == 'CostUnenforceable' and lab.posts == 1 and not lab.gets
         assert 'price.cache_write' in error['start_error']['message']
 
-    for writes, cost in [(0, 87), (2, 89), (None, None)]:
+    for writes, cost in [(0, 87), (2, 89), (None, 87)]:
         def capped(body, i, conn):
             check(body, KIMI)
             if i > 1:
@@ -213,16 +213,16 @@ def kimi_limits():
             return batch + ['[DONE]'], False
 
         with Lab(f'kimi-cap-{writes}', capped, mode='auto') as lab:
-            rows = lab.cli('--model', KIMI, *ARGS, '--max-cost', '0.000088', '--hard-limits', code=0 if writes == 0 else 3)
+            rows = lab.cli('--model', KIMI, *ARGS, '--max-cost', '0.000088', '--hard-limits', code=0 if cost < 88 else 3)
             assert rows[0]['start']['limits']['cost_enforced']
             result = rows[-1]['result']
             hist = lab.cli('session', 'log', rows[0]['start']['session_id'])
             assert events(hist, 'model_turn')[0]['usage']['cost_microusd'] == cost
-            if writes == 0:
+            if cost < 88:
                 assert lab.posts == 2 and result['cost_microusd'] == cost + 89
             else:
                 assert lab.posts == 1 and result['stop_reason'] == 'cost_limit' and result['cost_microusd'] == cost
-    print('PASS Kimi missing price, soft warning, hard cap and zero versus absent writes', flush=True)
+    print('PASS Kimi missing price, soft warning, hard cap and exact charges for omitted, zero and nonzero writes', flush=True)
 
 
 def redirects():
