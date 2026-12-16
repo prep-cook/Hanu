@@ -218,6 +218,27 @@ test "timeout: silence, initialize exemption, progress and blocked stdin" {
     }
 }
 
+test "shutdown: list returns promptly when the server exits on EOF" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const opts = try f.fault("eof");
+    const start = std.Io.Clock.awake.now(t.io);
+    _ = try f.cmd.list(f.arena.allocator(), opts);
+    try t.expect(start.untilNow(t.io, .awake).toMilliseconds() < 450);
+    try f.reaped("eof\n");
+}
+
+test "shutdown: list kills and reaps a server that ignores EOF and TERM" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const opts = try f.fault("ignore-eof");
+    const start = std.Io.Clock.awake.now(t.io);
+    _ = try f.cmd.list(f.arena.allocator(), opts);
+    const elapsed = start.untilNow(t.io, .awake).toMilliseconds();
+    try t.expect(elapsed >= 700 and elapsed < 1500);
+    try f.reaped("eof\nterm\n");
+}
+
 test "cancel: notify, close stdin, TERM, KILL a stubborn server and reap within grace" {
     var f = Fixture.init();
     defer f.deinit();

@@ -134,14 +134,35 @@ pub const Connection = struct {
         self.child.stdin.?.close(io);
         self.child.stdin = null;
         const pid = self.child.id.?;
-        // Keep the leader unreaped so its PGID cannot be recycled during grace.
-        io.sleep(.fromMilliseconds(250), .awake) catch unreachable;
+        if (self.reapWithin(250)) return;
         posix.kill(-pid, .TERM) catch {};
-        io.sleep(.fromMilliseconds(500), .awake) catch unreachable;
+        if (self.reapWithin(500)) return;
         posix.kill(-pid, .KILL) catch {};
         // Child.kill sends only TERM before a blocking wait in Zig 0.17.1.
         posix.kill(pid, .KILL) catch {};
         self.child.kill(io);
+    }
+
+    // Once waitpid reaps the leader, its PGID is no longer safe to signal.
+    fn reapWithin(self: *Connection, grace_ms: i64) bool {
+        const end = self.now() + grace_ms;
+        while (true) {
+            var status: i32 = undefined;
+            const rc = posix.system.waitpid(self.child.id.?, &status, posix.W.NOHANG);
+            switch (posix.errno(rc)) {
+                .SUCCESS => if (rc != 0) break,
+                .CHILD => break,
+                .INTR => continue,
+                else => return false,
+            }
+            const left = end - self.now();
+            if (left <= 0) return false;
+            self.cmd.io.sleep(.fromMilliseconds(@min(left, 10)), .awake) catch unreachable;
+        }
+        self.child.id = null;
+        self.child.stdout.?.close(self.cmd.io);
+        self.child.stdout = null;
+        return true;
     }
 
     fn check(cmd: *mcp.Command, deadline: i64) !i64 {

@@ -55,7 +55,15 @@ if case in ('dropped', 'rpc', 'cancel'):
     sys.exit()
 request('tools/list', idx)
 tool = dict(name='abc', inputSchema={'type': 'object'})
-if case == 'invalid-utf8':
+if case in ('eof', 'ignore-eof'):
+    if case == 'ignore-eof':
+        signal.signal(signal.SIGTERM, lambda *_: mark('term'))
+    send(reply(idx, {'tools': []}))
+    assert not sys.stdin.buffer.read()
+    mark('eof')
+    if case == 'ignore-eof':
+        time.sleep(10)
+elif case == 'invalid-utf8':
     sys.stdout.buffer.write(b'{"jsonrpc":"2.0","id":2,"result":{"tools":[],"x":"\xff"}}\n')
 elif case == 'partial':
     print('{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}', end='')

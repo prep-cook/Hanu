@@ -276,7 +276,7 @@ Every publication of background results immediately resets the transport link be
 
 - **Negotiation**: Send `server/discover` with `2026-07-28` metadata. On a non-modern RPC error, send `initialize` once on the same child. After `3 s` of silence, also send `initialize` but keep discovery open. The first valid result wins, even a late discovery. Modern errors (`-32020` through `-32022`) stop negotiation. Require the tools capability. For `2025-03-26`, `2025-06-18` or `2025-11-25`, send `notifications/initialized` before using tools.
 - **Tools**: Follow opaque cursors, including `""`, until absent or null. Reject duplicate names and incomplete lists. Preserve input schemas. Validate one JSON object before spawning for a call. Preserve typed content and distinguish `isError` from RPC failures. June and November add resource links and structured objects. Modern results require `resultType: complete` and allow any structured JSON value. Never fetch references or act on server instructions.
-- **Shutdown**: On timeout or cancellation, try to send `notifications/cancelled` for the outstanding request, never for `initialize`. On every exit path, close stdin, wait `250 ms`, send TERM to the group, wait `500 ms`, then send KILL and reap the child.
+- **Shutdown**: On timeout or cancellation, try to send `notifications/cancelled` for the outstanding request, never for `initialize`. Always close stdin and reap the child as soon as it exits. If the child is still running after `250 ms`, send SIGTERM to the process group. If it survives another `500 ms`, send SIGKILL.
 
 ---
 
