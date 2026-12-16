@@ -195,7 +195,7 @@ const Settings = struct {
         // configuration must not disable the local index or transport probe.
         const patch = switch (purpose) {
             .run => std.json.parseFromSliceLeaky(Patch, arena, bytes, .{}),
-            .models => subset(.{ "base_url", "api_key_env", "aa_api_key_env", "extra_headers" }, arena, bytes),
+            .models => subset(.{ "base_url", "api_key_env", "aa_api_key_env", "extra_headers", "model" }, arena, bytes),
             .mcp => subset(.{"mcp_servers"}, arena, bytes),
             .skills => subset(.{"skills_dirs"}, arena, bytes),
             .probe => subset(.{ "base_url", "api_key_env", "extra_headers", "model", "transport", "reasoning_effort", "store" }, arena, bytes),
@@ -334,6 +334,7 @@ const Purpose = enum { run, probe, skills, models, mcp };
 
 pub const ResolveOptions = struct {
     purpose: Purpose,
+    catalog_id: ?[]const u8 = null,
     /// On InvalidModelsCatalog, receives raw and escaped text owned by the resolve arena.
     diagnostic: ?*?CatalogDiagnostic = null,
 
@@ -373,8 +374,8 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     if (environment(env, "base_url")) |v| s.assign("base_url", .env, v);
     if (environment(env, "api_key_env")) |v| s.assign("api_key_env", .env, v);
     if (environment(env, "aa_api_key_env")) |v| s.assign("aa_api_key_env", .env, v);
+    if (environment(env, "model")) |v| s.assign("model", .env, v);
     if (purpose == .run or purpose == .probe) {
-        if (environment(env, "model")) |v| s.assign("model", .env, v);
         env_layer.id = s.model;
         env_layer.effort = environment(env, "reasoning_effort");
         if (environment(env, "store")) |v| s.assign("store", .env, try parseBool(v));
@@ -442,9 +443,11 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     }
     cli.id = s.model;
     const dir = try models.loadDirectory(arena, io, project, user, home, options.diagnostic);
-    var api: provider.transport.Api = .responses;
+    // A detail query can name a different API. Unlisted IDs use the configured gateway.
+    const target = if (options.catalog_id) |id| dir.get(id) else null;
+    const entry = target orelse dir.get(s.model) orelse models.Entry{};
+    const api = entry.transportApi();
     if (purpose == .run or purpose == .probe) {
-        const entry = dir.get(s.model) orelse models.Entry{};
         layers.set(.@"models.json", .{ .id = s.model, .window = entry.context_window, .budget = entry.context_budget });
         var budget: SoftBudget = .off;
         var effort: ?[]const u8 = null;
@@ -463,9 +466,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
             }
         }
         if (purpose == .run) s.context_budget = try budget.resolve(s.context_window);
-        const selected = try entry.select(effort);
-        s.reasoning_effort = selected.effort;
-        api = selected.api;
+        s.reasoning_effort = try entry.selectEffort(effort, purpose == .probe);
         s.transport = try api.mode(s.transport, s.store);
     }
     const urls = try validate(arena, s, purpose, api);

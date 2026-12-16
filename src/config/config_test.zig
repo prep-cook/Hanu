@@ -462,7 +462,7 @@ test "scoped model settings never borrow another window, budget, or effort" {
     try t.expect(b.directory.get("D").?.price == null);
     try t.expectError(error.UnsupportedEffort, config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "B", "--effort", "max" }, .run));
     try t.expectError(error.EffortRequired, config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "C" }, .run));
-    try t.expectError(error.UnsupportedApi, config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "D" }, .run));
+    try t.expectEqualStrings("medium", (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "D" }, .run)).settings.reasoning_effort);
     try env.put("HANU_MODEL", "B");
     try env.put("HANU_CONTEXT_WINDOW", "80000");
     try t.expectEqual(80000, (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "B" }, .run)).settings.context_window);
@@ -685,7 +685,43 @@ test "Chat catalog overlays select SSE, endpoint and effort for both run and pro
     for ([_]config.ResolveOptions{ .run, .probe }) |purpose| try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, purpose));
 }
 
-test "catalog validates Chat profile pairs and effort sets after overlay" {
+test "Messages selects SSE, a single v1 path and catalog-supported effort without a profile" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{"alias":{"api":"messages"},"limited":{"api":"messages","efforts":["high"],"default_effort":"high"}}}
+    });
+    try env.put("HANU_MODEL", "alias");
+    for ([_][]const u8{ "", "/v1/", "/v1/messages/", "/v1/responses" }) |suffix| {
+        try env.put("HANU_BASE_URL", try a.print("https://example.com/a%20b{s}", .{suffix}));
+        const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run);
+        try t.expectEqualStrings("messages", @tagName(cfg.api));
+        try t.expectEqualStrings("https://example.com/a%20b/v1/messages", cfg.urls.http);
+        try t.expectEqualStrings("https://example.com/a%20b/v1", cfg.urls.base);
+        try t.expectEqual(.sse, cfg.settings.transport);
+    }
+    for ([_]config.ResolveOptions{ .run, .probe }) |purpose| {
+        for ([_][]const u8{ "low", "medium", "high", "xhigh", "max" }) |level| {
+            const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{ "--effort", level }, purpose);
+            try t.expectEqualStrings(level, cfg.settings.reasoning_effort);
+        }
+        for ([_][]const u8{ "none", "minimal" }) |level| {
+            try t.expectError(error.UnsupportedEffort, config.resolve(a, t.io, tmp.dir, &env, &.{ "--effort", level }, purpose));
+        }
+        try t.expectError(error.UnsupportedEffort, config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "limited", "--effort", "max" }, purpose));
+        try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{ "--transport", "ws" }, purpose));
+        try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{"--store"}, purpose));
+    }
+    try t.expectEqualStrings("low", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .probe)).settings.reasoning_effort);
+    try t.expectEqualStrings("high", (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "limited" }, .probe)).settings.reasoning_effort);
+}
+
+test "catalog validates API profile pairs and effort sets after overlay" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -694,6 +730,9 @@ test "catalog validates Chat profile pairs and effort sets after overlay" {
     var env = std.process.Environ.Map.init(a);
     try tmp.dir.createDirPath(t.io, ".hanu");
     for ([_][]const u8{
+        "{\"api\":\"messages\",\"profile\":\"glm\"}",
+        "{\"api\":\"messages\",\"efforts\":[\"minimal\"]}",
+        "{\"api\":\"messages\",\"default_effort\":\"none\"}",
         "{\"api\":\"chat_completions\"}",
         "{\"api\":\"chat_completions\",\"profile\":\"other\"}",
         "{\"api\":\"responses\",\"profile\":\"glm\"}",

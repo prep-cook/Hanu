@@ -374,7 +374,7 @@ test "bounded GET interrupts a slow gateway head and an incomplete AA body" {
     var second = try io.concurrent(Peer.serve, .{ &aa, 1, .ok });
     defer _ = second.cancel(io) catch {};
     var failure: catalog.Failure = .{};
-    try t.expectError(error.Timeout, catalog.gateway(a, io, try g.url(a), null, gateway_secret, &.{.{ .name = "x-proxy", .value = "local" }}, "hanu/test", &failure));
+    try t.expectError(error.Timeout, catalog.gateway(a, io, try g.url(a), null, .{ .api = .responses, .key = gateway_secret, .headers = &.{.{ .name = "x-proxy", .value = "local" }} }, "hanu/test", &failure));
     try first.cancel(io);
     try t.expectError(error.Timeout, catalog.artificialAnalysis(a, io, try aa.url(a), aa_secret, "hanu/test", &failure));
     try second.cancel(io);

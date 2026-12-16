@@ -325,13 +325,15 @@ fn modelCells(a: A, row: config.models.Row) ![]const Cell {
         .{ .int = row.variants.len },
         .{ .flag = row.conflict },
         .{ .flag = row.ambiguous },
+        if (row.max_input_tokens) |v| .{ .int = v } else .none,
+        if (row.max_tokens) |v| .{ .int = v } else .none,
         text(row.notes),
     });
 }
 
 fn model(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     const a = cx.arena;
-    const cfg = try config.resolve(a, cx.io, .cwd(), cx.env, args.flags, .{ .purpose = .models, .diagnostic = cx.config_diagnostic });
+    const cfg = try config.resolve(a, cx.io, .cwd(), cx.env, args.flags, .{ .purpose = .models, .catalog_id = args.query.id, .diagnostic = cx.config_diagnostic });
     const r = try config.models.report(a, cx.io, cfg, cx.env, args.query, cli.user_agent);
     const json = (args.format orelse .table) == .json;
     if (json and args.columns.len == 0) {

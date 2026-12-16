@@ -16,6 +16,8 @@ pub const Model = struct {
     object: ?Text = null,
     created: ?u64 = null,
     owned_by: ?Text = null,
+    max_input_tokens: ?u64 = null,
+    max_tokens: ?u64 = null,
 };
 
 pub const Variant = struct {
@@ -40,11 +42,13 @@ pub const Variant = struct {
 pub const Dataset = struct { pages: u8, variants: []const Variant };
 pub const Failure = struct { status: u16 = 0, retry_at: ?i64 = null };
 
+pub const GatewayAuth = struct { api: transport.Api, key: Text, headers: []const std.http.Header };
+
 const Request = struct {
     url: Text,
     limit: usize,
     user_agent: Text,
-    credential: union(enum) { aa: Text, bearer: struct { key: Text, headers: []const std.http.Header } },
+    credential: union(enum) { aa: Text, gateway: GatewayAuth },
 };
 
 fn get(a: A, io: Io, req: Request, failure: *Failure) !Text {
@@ -52,7 +56,7 @@ fn get(a: A, io: Io, req: Request, failure: *Failure) !Text {
     defer client.deinit();
     const key = switch (req.credential) {
         .aa => |v| v,
-        .bearer => |v| v.key,
+        .gateway => |v| v.key,
     };
     if (key.len == 0 or key.len > 8192) return error.InvalidCredential;
     for (key) |b| if (b < 33 or b >= 127) return error.InvalidCredential;
@@ -61,10 +65,11 @@ fn get(a: A, io: Io, req: Request, failure: *Failure) !Text {
     var agent = req.user_agent;
     switch (req.credential) {
         .aa => try headers.append(a, .{ .name = "x-api-key", .value = key }),
-        .bearer => |v| {
+        .gateway => |v| {
             for (v.headers) |h| try transport.validateHeader(h);
             agent = try transport.appendExtraHeaders(a, &headers, v.headers, agent);
-            try headers.append(a, .{ .name = "Authorization", .value = try a.print("Bearer {s}", .{key}) });
+            try v.api.appendAuth(a, &headers, key);
+            if (v.api == .messages) try headers.append(a, .{ .name = "Content-Type", .value = "application/json" });
         },
     }
     var r = try client.request(.GET, try std.Uri.parse(req.url), .{
@@ -158,18 +163,28 @@ fn text(a: A, v: V, key: Text, max: usize) !?Text {
     return try a.dupe(u8, v.string);
 }
 
-fn model(a: A, v: V, key: Text) !Model {
-    const id = try text(a, field(v, "id"), key, 256) orelse return error.MissingId;
-    if (!validId(id)) return error.InvalidId;
-    const created = field(v, "created");
-    return .{ .id = id, .object = try text(a, field(v, "object"), key, 64), .owned_by = try text(a, field(v, "owned_by"), key, 256), .created = switch (created) {
+fn unsigned(v: V) !?u64 {
+    return switch (v) {
         .null => null,
-        .integer => |i| if (i >= 0) @intCast(i) else return error.InvalidField,
-        else => return error.InvalidField,
-    } };
+        .integer => |i| if (i >= 0) @intCast(i) else error.InvalidField,
+        else => error.InvalidField,
+    };
 }
 
-pub fn gateway(a: A, io: Io, base: Text, id: ?Text, key: Text, headers: []const std.http.Header, user_agent: Text, failure: *Failure) ![]const Model {
+fn model(a: A, v: V, auth: GatewayAuth) !Model {
+    const id = try text(a, field(v, "id"), auth.key, 256) orelse return error.MissingId;
+    if (!validId(id)) return error.InvalidId;
+    return .{
+        .id = id,
+        .object = try text(a, field(v, "object"), auth.key, 64),
+        .owned_by = try text(a, field(v, "owned_by"), auth.key, 256),
+        .created = try unsigned(field(v, "created")),
+        .max_input_tokens = if (auth.api == .messages) try unsigned(field(v, "max_input_tokens")) else null,
+        .max_tokens = if (auth.api == .messages) try unsigned(field(v, "max_tokens")) else null,
+    };
+}
+
+pub fn gateway(a: A, io: Io, base: Text, id: ?Text, auth: GatewayAuth, user_agent: Text, failure: *Failure) ![]const Model {
     var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer ar.deinit();
     const tmp = ar.allocator();
@@ -178,12 +193,12 @@ pub fn gateway(a: A, io: Io, base: Text, id: ?Text, key: Text, headers: []const 
         .url = url,
         .limit = 2 * 1024 * 1024,
         .user_agent = user_agent,
-        .credential = .{ .bearer = .{ .key = key, .headers = headers } },
+        .credential = .{ .gateway = auth },
     }, failure, 5000);
     const root = try parseObject(tmp, bytes);
     if (id) |name| {
         const rows = try a.alloc(Model, 1);
-        rows[0] = try model(a, root, key);
+        rows[0] = try model(a, root, auth);
         if (!eq(u8, rows[0].id, name)) return error.WrongModel;
         return rows;
     }
@@ -193,7 +208,7 @@ pub fn gateway(a: A, io: Io, base: Text, id: ?Text, key: Text, headers: []const 
     const rows = try a.alloc(Model, data.array.items.len);
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (data.array.items, rows) |v, *row| {
-        row.* = try model(a, v, key);
+        row.* = try model(a, v, auth);
         if ((try seen.getOrPut(tmp, row.id)).found_existing) return error.DuplicateModel;
     }
     return rows;

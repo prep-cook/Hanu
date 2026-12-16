@@ -44,7 +44,7 @@ const removed = [_]struct { Text, Text }{
 
 pub const session_columns = [_]Text{ "id", "name", "last_activity", "role", "model", "first_message", "status", "launch_path", "head", "branch", "git_branch", "turns", "complete" };
 const session_show_columns = session_columns ++ [_]Text{ "git_worktree", "git_common_dir", "forked_from", "running" };
-pub const model_columns = [_]Text{ "id", "availability", "api", "profile", "window", "budget", "price", "efforts", "default", "owner", "family", "aa", "conflict", "ambiguous", "notes" };
+pub const model_columns = [_]Text{ "id", "availability", "api", "profile", "window", "budget", "price", "efforts", "default", "owner", "family", "aa", "conflict", "ambiguous", "max_input_tokens", "max_tokens", "notes" };
 const model_defaults = [_]Text{ "id", "availability", "api", "profile", "window", "efforts", "default", "aa" };
 pub const skill_columns = [_]Text{ "name", "description", "path" };
 pub const config_columns = [_]Text{ "key", "value", "source" };
@@ -1244,7 +1244,7 @@ const probe_help =
     \\Usage: hanu probe [options]
     \\
     \\Send one authenticated request per selected transport. With auto, Responses
-    \\checks WS and SSE; Chat Completions checks SSE only. No retries.
+    \\checks WS and SSE; Chat Completions and Messages check SSE only. No retries.
     \\No key: SKIP (exit 77); any failed check: exit 1.
     \\
     \\Options
