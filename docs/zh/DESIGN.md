@@ -25,7 +25,7 @@ Hanu 保留 FreeHand 的灵魂，并补齐三个维度：
 **架构裁决序与工程红线：**
 
 1. **实证热路径性能豁免（唯一例外） > 同构合一（默认最高） > 函数式核心 / 指令式外壳**。
-2. **零 Wire 倒灌 & 零反向依赖**：OpenAI Responses 字段（`previous_response_id`、`prompt_cache_key`、`encrypted_content`）、HTTP/WS 细节、`libvaxis` 类型与终端转义符严禁渗入 L0/L2 控制核心；编译期由 `build.zig` 模块 DAG 强制锁死。
+2. **零 Wire 倒灌 & 零反向依赖**：API 字段（`previous_response_id`、`prompt_cache_key`、`encrypted_content`、`reasoning_content`）、HTTP/WS 细节、`libvaxis` 类型与终端转义符严禁渗入 L0/L2 控制核心；编译期由 `build.zig` 模块 DAG 强制锁死。
 3. **零假抽象 & 零伪双模**：不写 1-impl 转发壳（如包装 `libvaxis` 的自定义 `Canvas`）、不造偶发模式开关（如 `inline|alt` 双布局引擎）、不暴露内部队列/缓冲大小为配置项、不往生产代码塞 `*_with` 测试钩子、零全局可变状态。
 4. **旁路不阻塞主流程**：链路任务负责 WS 保活。读取方跟不上时，Hanu 可以丢弃 Bash 实时预览和 headless 心跳。
 5. **V0 Non-Goals（首版自由）**：无命令审批弹窗、无沙箱拦截笼、无 20 个特化工具、无黑盒自动压缩、无嵌入式脚本 VM。
@@ -150,7 +150,7 @@ graph TB
 
 启动或恢复 agent 会话时，Hanu 从 `start_dir` 向上读取首个普通文件 `AGENTS.md`，查找到最近含 `.git` 文件或目录的目录为止，否则到文件系统根目录为止。内容附在指令末尾、Skills 索引之前；超过 32 KiB 时在 UTF-8 字符边界截断，并加上截断标记。查找或读取失败、文件为空或内容不是有效的 UTF-8 时，不添加此段。若既有会话新增此段，恢复后的首次请求不会命中旧的提示词缓存前缀。Advisor 不读取 `AGENTS.md`。
 
-仅交互式 Advisor 的宿主行声明 `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`、`hanu task ls`、`hanu task cancel ID`。它们是 Bash 内的暂存协议，不是新模型工具。后台通知、归档和工具输出都不是用户授权。
+仅当交互式 Advisor 使用的 API 支持后台结果时，宿主才在提示词中声明 `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`、`hanu task ls`、`hanu task cancel ID`。它们是 Bash 内的暂存协议，不是新模型工具。后台通知、归档和工具输出都不是用户授权。
 
 指令用一句话说明计划文件：`$HANU_TODO_FILE`（`working/todo.md`），每行一项，`- [x]` 已完成、`- [>]` 进行中、`- [ ]` 待办，由 Bash 像普通文件一样写入。每次 Bash 调用结算后宿主读取该文件，忽略格式不符的行，最多读 64 KiB、200 项，并在内存中记下每项状态变化的时间；文件内容不进入模型上下文。
 
@@ -238,11 +238,13 @@ headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。
 
 `wire_sse.Frames.next` 返回 `{event?, data}`。它跳过流开头的 UTF-8 BOM，识别 LF、CRLF 和 CR 三种行尾。空行表示一帧结束。帧内至少有一个 `data` 字段时，返回最后一个事件名和用 LF 连接的 `data` 字段值。注释和保活空行不产生帧。
 
-读帧时原样返回 `[DONE]`。Chat 必须在 `[DONE]` 之前收到成功的结束原因和用量报告。无效的用量报告不影响完成。Hanu 按最后一份有效报告计费；若所有报告均无效，费用记为未知。目前传输层仍只使用 Responses。Responses 编解码器忽略 SSE 事件名，从 JSON 读取事件类型。若在终止事件之前收到 `[DONE]`，则按断链处理，不算成功完成。
+读帧时原样返回 `[DONE]`。Chat 必须在 `[DONE]` 之前收到成功的结束原因和用量报告。无效的用量报告不影响完成。Hanu 按最后一份有效报告计费；若所有报告均无效，费用记为未知。一次结束事件可同时确认多个调用。传输层在读取下一帧前逐个发出预览，收到 `[DONE]` 后才允许执行。Responses 编解码器忽略 SSE 事件名，从 JSON 读取事件类型。若在终止事件之前收到 `[DONE]`，则按断链处理，不算成功完成。
+
+L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块按 API 选择编解码器、端点路径和传输方式。它保留代理路径，去掉末尾的 `/responses` 或 `/chat/completions`，再追加一次所选路径。两种 API 都采用 Bearer 认证，不跟随重定向。Chat 在分配重试预算前将 `auto` 和 `sse` 解析为 SSE，遇到 `ws` 或 `store:true` 则报 `InvalidConfig`。
 
 `transport.zig` 持有连接。只有 Responses 使用 `previous_response_id`、WS 段时钟和以会话 ID 为值的 `prompt_cache_key`。`segment.zig` 的 `Link.roll` 和 `Budget.failed` 是纯决策。链路字段不写入 L0。
 
-每次发布后台结果立即重置链路，再通知观察者。下一请求全量重放：由谱系授权表解析引用，仅用 `developer` 发送带固定警示的受限元信息（每项 ≤1024 B，不传命令、原始分支、cwd 或输出）。实际用户消息仍在历史之后。Wave 3 自动唤醒只发闭合历史，`messages=[]`，WS 不带 `previous_response_id`，SSE 语义相同。不伪造用户或 note；若提供方拒绝 `developer`，明确报错并解除武装，不改角色重发。
+每次发布后台结果立即重置链路，再通知观察者。所选历史中若含 `background_result`，Chat 在本地报 `BackgroundReplayUnsupported`，不发送请求，也不消耗尝试次数。Responses 的下一请求全量重放：由谱系授权表解析引用，仅用 `developer` 发送带固定警示的受限元信息（每项 ≤1024 B，不传命令、原始分支、cwd 或输出）。实际用户消息仍在历史之后。自动唤醒只发闭合历史，`messages=[]`，WS 不带 `previous_response_id`，SSE 语义相同。不伪造用户或 note；若提供方拒绝 `developer`，明确报错并解除武装，不改角色重发。
 
 | 切段时机 | 条件 | 下一次请求 |
 |---|---|---|
@@ -253,8 +255,8 @@ headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。
 
 **阶段决定是否重试。** `auto` 的 WS **升级握手**遇普通 `400/404/426/501` 可降级 SSE；连续 3 次临时握手失败（包括响应头前 EOF 或半截响应头）也可降级。降级仍消耗同一个请求预算，显式 `ws` 不暗切 SSE。对于 **HTTP POST**，普通 `400` 和 `401/403/404/422` 快速失败，不因这些状态降级；命名状态丢失的例外见上表。非法头、TLS 初始化或证书校验失败也不按临时断链重试。
 
-- **请求进度超时**：SSE 收到成功响应头、WS 开始一次请求后，连续 `300 s` 没有新的 Responses 事件就断开，按下述断链规则处理。只有解码出 API 进度事件才重置计时，SSE 注释、空行和 WS Ping/Pong 均不重置。此期限可立即取消，不是整轮时限，也不是请求间的 `ws_idle_ttl_s`。
-- **可重试**：首个内容前的传输中断、超时、HTTP `408/429/500/502/503/504/529`、`server_error` 等已知临时错误，以及 WS 关闭码 `1001/1006/1011/1012/1013`。半流断链默认记录 `incomplete`；只有显式开启 `retry_on_midstream_drop` 且未产生工具副作用才允许回滚半轮再试。
+- **请求进度超时**：SSE 收到成功响应头、WS 开始一次请求后，连续 `300 s` 未解码出新的 API 进度事件就断开，按下述断链规则处理。只有解码出 API 进度事件才重置计时，SSE 注释、空行和 WS Ping/Pong 均不重置。此期限可立即取消，不是整轮时限，也不是请求间的 `ws_idle_ttl_s`。
+- **可重试**：首个内容前的传输中断、超时、HTTP `408/429/500/502/503/504/529`、`server_error` 等已知的流内临时错误，以及 WS 关闭码 `1001/1006/1011/1012/1013`。HTTP 状态码表明请求不可重试时，响应体中的临时错误码不能改变这一判断。Chat 不识别 WS 恢复码。正文、私有推理和工具数据均算作内容。半流断链默认记录 `incomplete`；只有显式开启 `retry_on_midstream_drop` 且未产生工具副作用才允许回滚半轮再试。
 - **退避**：从首次请求计入 `max_attempts`。指数延时 `ms = min(max_delay_ms, initial_delay_ms × backoff_factor^(attempt−1))`，Full Jitter 在 `[0, ms]` 取整数；启用 `respect_retry_after` 时再取不低于 `Retry-After` 的延时（受 `max_delay_ms` 限制）。等待期间仍为 `.working`，输入框上方状态行显示下次尝试、原因与剩余时间；取消或 `/retry off` 可打断等待。
 - **收发所有权**：一个独立任务独占 WS 的读写，Bash 运行期间也能收帧；每 25 s 发 Ping，对 Ping 回 Pong，对 Close 尽力刷出回帧再报告断链。SSE 发送完整历史，不依赖 WS 前缀。
 
@@ -285,7 +287,7 @@ headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。
 - **所有权**：worker 向 `runtime/queue.zig` 的单一有界邮箱投递事件；`engine.zig` 的控制者负责派发和提交。UI 观察者接收报告，不直接改写已发布的 head。前台或后台每提交一批，运行时报告 `published` 并带上新 head；`reconcileTo` 对账从不报告，所以前端只提交已发布的历史。
 - **Headless JSON 轮次**：控制器独占 `Runtime.run` 和 `drainCommands`，重置本轮用量并编号。一批结束时，控制器取出队首的 Steering，让迟到的输入仍可并入本轮。控制器持输入锁写入 `result` 并清除活动标记。待执行的导航在此之后按序处理，`reconciled` 晚于 `result`。
 - **后台**：同一邮箱锁保护四位就绪掩码与四个期望 token，旧代际在置位前拒绝。worker 不操作 Store 或 UI，只敲非阻塞 wake 管道。前台 owner 或其退出后接管的 UI 在闭合安全点锁外 join、发布并释放槽，不占前台终态队列。真正换头与退出先停前台，丢弃未发布计划，再在旧分支取消并结算后台，失败不换头。`/segment` 和前台取消不杀后台。
-- **自动唤醒**：仅交互式 Advisor 在成功发布真实、非空白的人类输入（含首题、`/skill` 展开或 steering）后武装。新结算批至少含一个非取消结果才可产生唤醒提示；单个提示绑定控制代际、已发布 head 和末项 ID，同代合并，不排队。退出、取消、导航、未知副作用优先于人类输入，其次是原有工具跟进，最后才是新唤醒。任何请求若已包含该批就消费提示。空闲时和开 Guard 前复核控制、head、凭据和额度；只有一个 owner 能发送。
+- **自动唤醒**：仅当 `Options.canTask()` 为真，且已成功发布真实、非空白的人类输入（含首题、`/skill` 展开或 steering）后才启用。新结算批至少含一个非取消结果才可产生唤醒提示；单个提示绑定控制代际、已发布 head 和末项 ID，同代合并，不排队。退出、取消、导航、未知副作用优先于人类输入，其次是原有工具跟进，最后才是新唤醒。任何请求若已包含该批就消费提示。空闲时和开 Guard 前复核控制、head、凭据和额度；只有一个 owner 能发送。
 - **会话额度**：Meta 的 `auto_used`（原生整数 0..6）和 `auto_tripped`（布尔）缺省为 0、false，修尾前严格校验。`--fork` 原样保留这两个值。只在成功发布人类轮的同一次 Meta 写入中重置两者，清空进程内快退窗。显式后台起因在 `begin` 中按逻辑请求预扣一次，之后才签发 Ticket；传输重试共用 Guard，失败或取消不退款。自动轮的工具跟进也扣额，直到真实人类接管；人类轮本身的工具跟进不扣额，也不重置。
 - **快退熔断**：按 `.awake` 单调完成时间排序；同一人类周期内，10,000 ms 滑窗中第 3 个不同任务耗时 ≤2,000 ms 即熔断，含正常/非零退出、信号、超时及明确启动失败（按 0 ms）。不计人控取消、未启动撤销、重复通知、证据缺失和重置前已完成的迟到项。随结算结果原子锁存，连本次自动发送也抑制；不靠冷却、换头或重启解锁。
 - **两层围栏**：取消、`/rewind`、`/branch`、`/clear`、`/segment` 等导航推进 runtime 的 **Epoch**，使旧发送凭证失效。普通重试仍在同一 Epoch，只换 **Ticket generation**；预览/结束/唤醒都带相应的 key，发送前再检查 Ticket。磁盘上的草稿另由 store 的事务 epoch 隔离。
@@ -306,7 +308,7 @@ headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。
 
 ### 5.1 配置极简化（`config.zig`，仅保留必要配置项 + `retry` 块）
 
-任务能力按恢复的角色和本次交互方式共同决定；agent、`-p`、`--json-events` 均不开放。CLI 不读会话，只通过 `HANU_TASK_STATE` / `HANU_TASK_STAGING` 访问本调用私有目录。以固定的 state FD 限时加锁，顺序折叠并原子替换 staging；宿主在 Bash 返回后封口复核。仅正常退出 0 才接纳该条操作，批发布才生效。`watch` 后撤销不启动；对运行中任务请求取消不提前释放槽。
+`Options.canTask()` 要求恢复的角色为 Advisor、本次会话为交互式，且 `transport.Options.supportsBackground()` 为真。只有 Responses 支持后台结果。使用 Chat 时，引擎不添加任务指令，不创建暂存文件，也不启用自动唤醒。`/bg` 返回 `TaskUnavailable`。CLI 不读会话，只通过 `HANU_TASK_STATE` / `HANU_TASK_STAGING` 访问本调用私有目录。以固定的 state FD 限时加锁，顺序折叠并原子替换 staging；宿主在 Bash 返回后封口复核。仅正常退出 0 才接纳该条操作，批发布才生效。`watch` 后撤销不启动；对运行中任务请求取消不提前释放槽。
 
 优先级从高到低：**CLI flags > `HANU_*` 环境变量 > 启动目录 `.hanu/config.json` > 用户配置 > 内建默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取绝对 `$HOME/.config/hanu/config.json`。`/retry [on|off|status]` 是当前运行时的控制，不改配置文件。
 
@@ -371,7 +373,7 @@ headless 交接记录沿用上述谱系校验和 JSON、Markdown 导出规则。
 **单元**：会话头含像素小鸡、`Hanu` 与构建版本（首个发布前为提交短哈希）、模型 · effort、cwd（分支）；用户消息带 `❯` 条；回答以 `◆` 开头；折叠的推理显示为 `◇ Thought · size (ctrl+o)`；每次 Bash 调用一个单元；轮次末尾一行摘要（调用数 · 耗时 · token · 异常）。
 
 - 正文下方按槽显示最多四个后台任务，按列对齐：ID、单行命令预览、状态与计时、运行中任务输出的最后一行（每秒至多从归档读一次）。`staged` 尚未发布，`cancel staged` 是未发布的取消，`cancel requested` 正等待停机，`ready` 等待结算，`unknown` 不猜测命令或耗时。只有前台工作时才按各自启动时间刷新运行中任务的耗时/超时，其余时间静态显示等待状态和超时上限。矮屏先折叠为 `+N`，再让位于最后一行正文，改在状态行提示 `bg N`；空时不占行。
-- 交互 Advisor 在后台任务运行期间可继续聊天。自动轮不动编辑区、光标和输入历史，回车仍可 steering。六次用尽显示 `Auto paused 6/6 · send a message`，快退显示 `rapid exits · /bg · send a message`；自然结束用 `done`，有未发工具结果时用 `blocked(question)`，不盖过未知副作用、认证或错误。已有任务继续收尾，可用 `/bg` 查询或取消。
+- 使用 Responses 时，交互式 Advisor 在后台任务运行期间可继续聊天。自动轮不动编辑区、光标和输入历史，回车仍可 steering。六次用尽显示 `Auto paused 6/6 · send a message`，快退显示 `rapid exits · /bg · send a message`；自然结束用 `done`，有未发工具结果时用 `blocked(question)`，不盖过未知副作用、认证或错误。已有任务继续收尾，可用 `/bg` 查询或取消。
 - 待执行输入紧贴输入框上方，位于后台任务下方。按顺序显示最近三条单行预览，`+N` 表示折叠的更早项，`›` 指向可取回的尾项；两区都空时不占行。
 - 状态行忙时显示 `◇ <命令> · 41s · esc to interrupt`（首次调用前为 `◇ working`），其他时候显示重试等待、错误、待确认副作用或临时操作反馈；待执行输入区放不下时才显示 `steer N`，后台任务区放不下时才显示 `bg N`。忙时若有计划，行尾加 `todo 3/6 ▸ <当前项>`，按宽度截断；错误、重试或待确认副作用取代忙碌状态时一并去掉。耗时按秒、分秒、小时分钟递进。临时反馈不覆盖错误、异常完成、待确认副作用或重试。空闲且无事可报时不占行。
 - 底栏为 `◆ Hanu  model · effort · cwd (branch) · ctx ~14% · 150k/922k`（Advisor 会话为 `◆ Hanu Advisor`）。不足 100 列时不显示本次输入/容量，再窄依次去掉 cwd、effort 和模型。容量未知时显示 `ctx 1.2k/?`。有效实测输入达到或超过软预算时，上下文数字染为 `warning`，百分比仍以容量为分母。已编辑的陈旧读数或工作文件达到 6 MiB 时改报 `edited · file …` 或 `file …`。链路段、精确缓存数（含 `0*`）、累计输入输出、费用和轮次在 `/context` 查看。
@@ -426,7 +428,7 @@ TUI 只从用户目录 `${XDG_CONFIG_HOME:-$HOME/.config}/hanu/themes/<name>.jso
 | `Ctrl+左键`（Ctrl+Click） | 主视图中 `Cmd`/`Ctrl`+点击由终端处理。查看器或浮层中的链接由 Hanu 打开：桌面直接调用 `open`（macOS）或 `xdg-open`（Linux），不经过 Shell。最多 4 个在途任务，满时提示忙，不排队。SSH、Linux 无图形环境或无法启动程序时改用 OSC 52 复制链接；启动后按退出结果更新状态行，非零或异常退出不复制，不覆盖较新的操作反馈 |
 | `/rewind` 或 `/rewind ID`；`/branch NAME [ID]` | 打开已提交边界选择器（Enter 选择），或直接换头；创建/切换会话分支。ID 可为 `root`，不操作 Git |
 | `/resume`；`/rename [NAME]` | `/resume`，以及不带会话 ID 的 `hanu --resume`（在会话头之后立即打开），打开本目录的会话选择器，按最近活动倒序排列，布局与 Claude Code 一致：顶部一条 `▔` 边线，`Resume session` 标题，搜索行（`⌕ type to search`），其下一行变暗显示范围（本目录名，即当前会话启动目录的最后一段，或 `all projects`），再往下每个会话占两行，会话之间空一行。第一行是名称或首条消息，超出窗口宽度时在完整字符处截断；第二行变暗，依次是最近活动时间（`3m ago`、`2h ago`，更早显示 UTC 日期）、角色（`agent` 不显示）、日志大小、`bg`（会话有已登记但未结算的后台任务）和状态。列表只读取每个日志开头到第一条用户消息为止的部分，长会话与短会话开销相同，最近活动时间取日志文件的修改时间。当前会话标为 `current`，在第一条消息或命名之前不列出；`hanu --resume` 切换到其他会话后，留下的空会话会保留，与启动 Hanu 后立即退出的情况相同；被其他运行中的 Hanu 占用的会话标为 `in use`；在另一稳定启动环境中创建、`--resume` 会拒绝的会话标为 `other env`；没有日志的会话标为 `incomplete`；这些会话都不可选，标题变暗。输入文字按名称、ID 或首条消息过滤；没有匹配时显示 `No sessions match "TEXT".`，底栏变为 `esc to clear`。`Esc` 先清空搜索，搜索为空时再关闭选择器。选择器是主屏幕底部的面板，盖住活动区和最新的对话行，关闭后这些行原样恢复；面板占满屏幕上最早几行以下的空间，会话较短时上方留出会话头及其下的空行（不足 41 列时为两行）；留给面板的行数不足 12 行时占满全屏。与主视图一样，面板不开启鼠标报告。`Space` 此时才读取所选会话的日志，只读到列表读取时的头节点，在全窗口视图中用主界面的单元格只读显示完整对话记录，从末尾开始，图片只显示名称、不读取文件，下方显示最近活动时间和消息数；`↑`/`↓`、`PgUp`/`PgDn`、`Home` 和 `End` 滚动，`Enter` 恢复该会话，`Esc` 回到列表。`Ctrl+R` 在第一行编辑所选会话的名称：`Enter` 在持有该会话日志锁时按 `hanu -n` 的规则保存，因此期间被其他 Hanu 占用的会话会被拒绝、标为 `in use`，底栏说明原因；`Esc` 取消；改名期间滚轮不移动正在改名的行；搜索条件随即作用于新名称。滚轮把选中项滚出视野后，`Enter` 和 `Space` 只把它滚回视野。`Ctrl+A` 在本目录与会话根目录下所有项目之间切换，保留搜索条件；此时第二行末尾显示每个会话的启动目录，家目录写作 `~`，过长时从左侧截断。选择器从 `meta.json` 读取 Git 字段，但不显示这些字段，也不按它们过滤。底栏用 Claude Code 的措辞列出这些按键，按窗口宽度换行。`Enter` 先重新检查所选会话的锁，并确认恢复流程接受其日志；若是其他项目的会话，还确认其启动目录仍然存在且仍对应同一项目。检查不通过时，当前会话继续，列表重新读取，该会话标为 `in use`、`incomplete` 或 `moved`，底栏显示原因。否则 `Enter` 按 `/exit` 的方式结束当前会话，丢弃与之同时读入的按键，再以本次启动的命令行替换当前进程：`--base-url`、`--api-key-env` 等参数全部保留，`-C` 改为绝对路径，其他项目的会话则改为该会话的启动目录，`-c`、`--resume`、`-n`、`--session-id`、角色和初始提示词换成 `--resume ID`，角色由会话恢复。新命令行还用 `--resume-project` 传入已检查的项目目录，该选项只由这次重新启动添加；若新进程的目录现在对应另一个项目则拒绝启动，`--json-events` 模式下输出 `ProjectMoved` 启动错误。`/rename NAME` 按 `hanu -n` 的规则（1 到 64 字节可打印文本，首尾不是空格）为当前会话命名，不带参数时显示当前名称 |
-| `/bg`、`/bg ls`、`/bg cancel ID`、`/bg cancel all` | 交互 Advisor 列槽和最近 16 个结果，或立即请求停止；all 同时禁止本批继续注册。状态栏空位显示 `bg` 数量，`/pager bg-…` 查看对应归档 |
+| `/bg`、`/bg ls`、`/bg cancel ID`、`/bg cancel all` | 使用 Responses 的交互式 Advisor 列槽和最近 16 个结果，或立即请求停止；all 同时禁止本批继续注册。状态栏空位显示 `bg` 数量，`/pager bg-…` 查看对应归档 |
 | `/segment`、`/clear`、`/cancel` | 保持 head 并重置段；回到根；取消当前轮。都不撤销工作区文件 |
 | `/compact [focus]` | 在历史末尾发送一条普通用户消息，请模型改写 `$HANU_CONTEXT_FILE` 来压缩上下文；带参数时附加 `Keep what matters for: <focus>`。宿主不做摘要，不改写历史，也不改系统提示。忙时与键入的消息一样排队 |
 | `/usage`、`/cost` | 打开与 `/resume` 选择器相同布局的底部面板（顶部 `▔` 边线，上方保留会话头；剩余不足 12 行时占满整屏），含 `Session` 和 `Stats` 两页：`←`/`→` 或 `Tab` 切换，`↑`/`↓`、`PgUp`/`PgDn`、`Home`、`End` 滚动，`Esc` 或 `q` 关闭。Session 直接读取视图计量值，与进度面板的数字同源，不另行累加：费用（按限额输出的格式显示精确金额；有响应缺少目录单价时显示 `—`，供应商未报告缓存用量时带 `~`）、缓存命中率（缓存 token 除以输入 token）、已完成响应数，按模型分行列出当前谱系的用量；模型没有单价时加注 `* no price for MODEL; set it in the model catalog`。会话导出的 JSON 在 `usage_by_model` 中按模型汇总同一批响应。Stats 按 `/resume` 中 `Ctrl+A` 的方式列出会话根目录下的全部会话，在一个工作线程上逐条读取每个日志，只保留合计（读完前显示 `loading…`，关闭或重新打开面板会取消读取），统计所有分支上已完成的响应，按每条响应记录的模型归类。因此 Stats 统计日志记录的响应，包括已回退的分支；运行限额还计入失败尝试报告的用量，这部分不写入日志。含坏行的日志跳过并计数（`2 sessions unreadable`）；未以换行结尾的最后一行是运行中的 Hanu 尚未写完的记录，直接跳过。页面显示最近 52 周的热力图，每个 UTC 日一格，按输入加输出 token 着色（无用量为 `·`，`░▒▓█` 按当日用量占最高一日的四分位），宽度不足 60 列时省略；其下是会话数、活跃天数、总费用（范围内没有任何响应有单价时显示 `—`），以及每个模型的输入、缓存、输出 token、费用和占比。`r` 按响应时间在全部时间、7 天和 30 天之间切换。窄面板按宽度截断模型名，先省略占比列，再省略缓存列。 |
@@ -501,9 +503,13 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | **L2 后台槽** | 预留 + 活动 + 未结算 ≤4，无等待池 | 每命令 UTF-8 ≤4096 B，必须指定 `--timeout-s`（1..86400 秒）；每调用 ≤16 操作、每批 ≤64，state/staging ≤8/64 KiB | 每项预留 128 B 投影空间；每份归档 ≤64 MiB，最多同时 256 MiB；四个采集器 payload 共 192 KiB，含前台 240 KiB，不含快照、栈、历史归档等 |
 | **L1 `exec/sink`** | 采集器 payload（非进程 RSS） | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | 超 `16 KiB` 或 `200` 行尽力归档原始字节；邮箱的 UTF-8 预览副本另计 |
 | **L1 `exec/bash`** | 超时 / 候选 `env_delta` | 默认 `120s`、最多 `86400s` / `64 KiB`、`512` 条 | 超时/取消按 PGID 发 TERM，再升级 KILL 并回收；delta 超限**整份候选快照作废**，保留上一份，不截断提交 |
+<<<<<<< HEAD
 | **L1 `mcp`** | 参数 / 单行 / 命令累计 stdout / 嵌套 / 列表 | `64 KiB` / `1 MiB` / `4 MiB` / `128` 层 / `32` 页且最多 `256` 个工具 | 拒绝超限、非法 UTF-8 和无效 base64，不截断 JSON。 |
 | **L1 `mcp`** | 命令期限（单调时钟） | 列表 `30 秒`，调用 `60 秒`，含启动和协商 | 进度消息不延长期限。超时取消并回收，见 §3.4。 |
 | **L1 `provider`** | SSE 和 WS 上的 Responses | SSE 每行、每个事件的数据各限 `1 MiB`，每条流的事件数据合计限 `16 MiB`，输出项最多 `1,024` 个 | 超限按协议错误处理。SSE 的数据大小包括连接 `data` 字段的 LF。 |
+=======
+| **L1 `provider`** | 使用 SSE 或 WS 的 Responses、使用 SSE 的 Chat | SSE 每行、每个事件的数据各限 `1 MiB`，每条流的事件数据合计限 `16 MiB`，输出项最多 `1,024` 个 | 超限按协议错误处理。SSE 的数据大小包括连接 `data` 字段的 LF。 |
+>>>>>>> a591b51 (feat(provider): stream Chat Completions over SSE and gate background tasks)
 | **L1 `provider`** | WS 软/硬/空闲/心跳；重试 | 默认 `45m/53m/8m/25s`；`max_attempts <= 64`（默认 8），`max_delay_ms <= 300000`（默认 30000） | 只在请求边界切段；握手降级、退避和快速失败的条件见 §3.2 |
 | **L1 `store`** | 草稿与最终闭合投影 | `8 MiB` | 草稿拒绝后保留 `.rejected`（超长草稿只保存已读的有界前缀）；原基线加本轮也放不下时不推进 head，见 §2.2 |
 | **L3 `config`** | Skills 索引（不是扫描时间上限） | `64` 条 / `160` 字符每条 | 有序、去重；`hanu skill list` 对截断给出提示 |
