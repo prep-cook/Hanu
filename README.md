@@ -31,6 +31,9 @@ hanu -p 'Explain how to run the tests'  # Final answer on stdout; diagnostics on
 hanu probe                              # Responses: WS and SSE by default. Chat: SSE only
 hanu model list --refresh               # Query and cache gateway models alongside local capability metadata
 hanu skill list                         # List local Skills without making a model request
+hanu mcp ls                             # List live tools from configured servers
+hanu mcp show SERVER TOOL               # Inspect a tool's input schema
+hanu mcp call SERVER TOOL '{}'          # Call a tool that takes no arguments
 hanu config show                        # Show each setting and the layer that set it
 ```
 
@@ -38,7 +41,7 @@ hanu config show                        # Show each setting and the layer that s
 
 ## Commands and keys
 
-`hanu agent --help` and `hanu advisor --help` list all flags (`--effort` is an alias for `--reasoning-effort`); `hanu help OBJECT` covers `session`, `model`, `skill` and `config`; `hanu help task` covers background tasks. Every `list` and `show` prints a table; add `-f json` for scripts and `-c COLUMN` (repeatable) to choose columns. `hanu config set KEY VALUE` writes the user config; `--project` writes `.hanu/config.json` and refuses the user-only keys listed under Configuration.
+`hanu agent --help` and `hanu advisor --help` list all flags (`--effort` is an alias for `--reasoning-effort`); `hanu help OBJECT` covers `session`, `model`, `skill`, `mcp` and `config`; `hanu help mcp [ACTION]` lists the MCP commands or explains one action; `hanu help task` covers background tasks. Every `list` and `show` prints a table; add `-f json` for scripts and `-c COLUMN` (repeatable) to choose columns. `hanu config set KEY VALUE` writes the user config; `--project` writes `.hanu/config.json` and refuses the user-only keys listed under Configuration.
 
 | Goal | In the TUI |
 |---|---|
@@ -86,9 +89,27 @@ Precedence is **CLI > `HANU_*` environment > `.hanu/config.json` > user config >
 
 Override the gateway, model, reasoning effort, context window or soft budget via `HANU_BASE_URL`, `HANU_MODEL`, `HANU_REASONING_EFFORT`, `HANU_CONTEXT_WINDOW`, `HANU_CONTEXT_BUDGET`, or CLI flags.
 
-Trust boundary: Hanu loads `.hanu/config.json` from the launch directory without a trust prompt. Project configuration can never set `base_url`, `api_key_env`, `extra_headers`, `worker_api_key_env` or `aa_api_key_env`: every command that reads one of these keys rejects a non-null project value with `InvalidConfig`, and commands that do not read it ignore it. Only user config, `HANU_*` environment variables and CLI flags override their built-in defaults (`aa_api_key_env` and `worker_api_key_env` have environment overrides but no CLI flags). Hanu reserves `Authorization`, `x-api-key` and `anthropic-version` regardless of case. Project configuration can still change the Skills directories, and `bash` runs with the current user's privileges, with no per-command approval prompt or built-in sandbox. Inspect unfamiliar project configs before supplying credentials.
+Trust boundary: Hanu loads `.hanu/config.json` from the launch directory without a trust prompt. Project configuration can never set `base_url`, `api_key_env`, `extra_headers`, `worker_api_key_env`, `mcp_servers` or `aa_api_key_env`: every command that reads one of these keys rejects a non-null project value with `InvalidConfig`, and commands that do not read it ignore it. Only user config can set `mcp_servers`. Other protected keys may have environment or flag overrides (`aa_api_key_env` and `worker_api_key_env` have environment overrides but no CLI flags). Hanu reserves `Authorization`, `x-api-key` and `anthropic-version` regardless of case. Project configuration can still change the Skills directories, and `bash` runs with the current user's privileges, with no per-command approval prompt or built-in sandbox. Inspect unfamiliar project configs before supplying credentials.
 
 For the agent role, Hanu adds up to 32 KiB of the nearest `AGENTS.md` to the model prompt at session start and on `--resume`. The search starts at the launch directory and stops at the Git worktree root (or the filesystem root outside Git); Advisor skips the search.
+
+### Use a local MCP server
+
+**Even `ls` runs local programs as you, without a sandbox.** Configure only servers you trust. Bash can read MCP credentials, and server output can enter the session archive. The model runs these commands through Bash, its only tool. No model API key is required for the MCP CLI.
+
+For example, suppose `/opt/bin/notes` is a stdio server with an `echo` tool. Export `MCP_NOTES_TOKEN` before starting Hanu if the server needs a token. `config set` replaces the entire server map. Omit `env` if no token is needed.
+
+```sh
+hanu config set mcp_servers '{"notes":{"transport":"stdio","command":"/opt/bin/notes","args":["--stdio"],"env":{"TOKEN":"MCP_NOTES_TOKEN"}}}'
+hanu mcp ls
+hanu mcp show notes echo
+hanu mcp call notes echo '{"text":"hello"}'
+hanu mcp call notes echo '{"text":"hello"}' -f json -c tool -c content
+```
+
+Use an absolute executable path. Hanu passes arguments literally in `/` and forwards only `PATH`, `HOME` and explicit bindings. Map each target to an `MCP_` variable name, never a secret value. `config get mcp_servers` shows only server names and transports. A missing or empty binding makes that server unavailable. Every command contacts servers live over stdio. There is no cache or HTTP transport.
+
+`call` prints text even on a pipe. Use `-f json` for typed content or `-c` to select fields. For a tool named `-echo`, use `hanu mcp show notes -- -echo`. Partial lists and tool errors still print results but exit `1`. If a reply is lost, check what happened before calling again.
 
 ### Model catalog: DeepSeek and GLM
 

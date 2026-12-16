@@ -28,6 +28,7 @@ pub fn build(b: *Build) void {
     headless.addImport("hanu_runtime", runtime);
     headless.addImport("term_proto", proto);
     app.addImport("hanu_runtime", runtime);
+    app.addImport("hanu_mcp", mcp);
     config.addImport("hanu_provider", provider); // consume the same retry value and header validation
     config.addImport("hanu_model", model);
     app.addImport("config", config);

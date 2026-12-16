@@ -61,6 +61,7 @@ graph TB
     end
 
     MAIN --> PROV
+    MAIN --> MCP
     MAIN --> TUI
     MAIN --> HEAD
     MAIN --> ENG
@@ -147,6 +148,8 @@ graph TB
 ### 2.3 FreeHand 极简 Prompt 与双向 Meter
 
 `model/prompt.zig` 在创建会话及每次请求时按 `start_dir`、`os`、`shell`、指令、Skills 索引的固定顺序构造首部。`start_dir` 是根 `session_init.initial_shell.cwd`，不是当前目录。`--resume` 沿用原根，不改旧 `prompt_hash`。版本或 Skills 变化仍可改变首部；首部稳定不保证上游缓存命中。唯一工具是 `bash(command, timeout_s?, cwd?)`。
+
+无论是否配置服务，Agent 和 Advisor 都在 Bash 段落后加入固定的一行：`Run hanu mcp ls in Bash to discover available MCP servers and tools.` 本次发布只改变一次前缀。增删服务不会改变提示词或 `bash` 工具模式，配置中的服务名也不会写入前缀。模型通过 Bash 运行 CLI（§5.1）发现工具。
 
 启动或恢复 agent 会话时，Hanu 从 `start_dir` 向上读取首个普通文件 `AGENTS.md`，查找到最近含 `.git` 文件或目录的目录为止，否则到文件系统根目录为止。内容附在指令末尾、Skills 索引之前；超过 32 KiB 时在 UTF-8 字符边界截断，并加上截断标记。查找或读取失败、文件为空或内容不是有效的 UTF-8 时，不添加此段。若既有会话新增此段，恢复后的首次请求不会命中旧的提示词缓存前缀。Advisor 不读取 `AGENTS.md`。
 
@@ -276,7 +279,7 @@ L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块
 
 ### 3.4 `hanu_mcp`：通过 stdio 调用 MCP 工具
 
-`Command.list` 和 `Command.call` 每次各启动一个服务进程，单独建进程组。客户端在 `/` 下用绝对路径直接执行程序，参数原样传入，不经过 shell。找不到可执行文件时，Linux 和 macOS 都返回 `SpawnFailed`。子进程只接收 `PATH`、`HOME` 和显式指定的环境变量。客户端丢弃 stderr，每行收发一条 UTF-8 JSON-RPC 2.0 消息。服务以用户身份运行，没有沙箱。CLI 和模型工具都未接入此模块。
+`Command.list` 和 `Command.call` 每次各启动一个服务进程，单独建进程组。客户端在 `/` 下用绝对路径直接执行程序，参数原样传入，不经过 shell。找不到可执行文件时，Linux 和 macOS 都返回 `SpawnFailed`。子进程只接收 `PATH`、`HOME` 和显式指定的环境变量。客户端丢弃 stderr，每行收发一条 UTF-8 JSON-RPC 2.0 消息。服务以用户身份运行，没有沙箱。只有 L3 的 `hanu mcp` 命令调用此模块，运行时不依赖 MCP。
 
 - **版本协商**：先发带 `2026-07-28` 元数据的 `server/discover`。若收到新版专用错误码以外的 RPC 错误，向同一子进程发一次 `initialize`。`3 秒` 到期时，先处理已缓冲的完整消息。若仍未收到答复，也发 `initialize`，但继续等待发现结果。任何阶段都响应 `ping`。以先到的有效结果为准，迟到的发现结果仍可胜出。新版错误（`-32020` 至 `-32022`）终止协商。服务必须声明工具能力。协商为 `2025-03-26`、`2025-06-18` 或 `2025-11-25` 时，先发 `notifications/initialized` 再使用工具。
 - **工具**：游标原样传回，包括 `""`，直到字段缺失或值为 null。跳过并统计名称不符合 `[A-Za-z0-9_.-]{1,128}` 的工具。这些工具仍计入列表上限，不能调用。拒绝可调用工具重名和列表不完整的情况，保留输入 schema。调用前先校验参数是单个 JSON 对象，再启动服务。保留各类内容块，区分 `isError` 和 RPC 错误。六月版和十一月版支持资源链接和结构化对象。新版要求 `resultType: complete`，结构化内容可以是任意 JSON 值。不访问引用地址，不执行服务端指令。
@@ -315,19 +318,34 @@ L3 将模型目录中的选择交给 L1 的 `transport.zig`。只有这个模块
 
 优先级从高到低：**CLI flags > `HANU_*` 环境变量 > 启动目录 `.hanu/config.json` > 用户配置 > 内建默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取绝对 `$HOME/.config/hanu/config.json`。`/retry [on|off|status]` 是当前运行时的控制，不改配置文件。
 
-**命令行。** 单独的动词负责启动或检查：`hanu [agent|advisor]`、`probe`、`task`、`usage --agents`、`help`。`hanu usage --agents [SID] [-f table|json] [-c COLUMN]` 列出该会话中 worker 的各次运行，末行为 `total`。在 Hanu 的 Bash 中省略 SID 时读取 `$HANU_AGENT_LEDGER`。`cost` 和 `children_cost` 分别汇总自身和后代的费用，单位为微美元。状态通过对象及其动作管理：`session list|show|log|rm|prune|export`、`model list|show`、`skill list|show`、`config show|get|set`；`hanu help OBJECT [ACTION]` 与 `--help` 输出同一页。所有 `list` 和 `show` 默认输出表格（管道中也一样），并接受 `-f table|json` 和可重复的 `-c COLUMN`；列名既是表头，也是 JSON 键。在终端中，若某行会折行，则按显示宽度截断最后一个自由文本列（如 `first_message`）并加省略号；ID 不截断，输出到管道时保留完整值。`model` 的 JSON 保留带版本的外层结构（`version`、`query`、`sources`、`models`、`warnings`、`error`），`-c` 只裁剪每个模型的字段。`-C DIR` 必须放在最前面。在顶层，`-c`/`--continue` 恢复本目录中最新、且没有被运行中的 Hanu 占用的会话（在 `agent` 或 `advisor` 之后只选该角色）；在对象动作之后，`-c` 选列。`config show` 列出每个键的生效值和设定它的层（`default`、`models.json`、`user`、`project` 或 `env`），并隐藏请求头的值。`config set KEY VALUE` 按目标层校验整个文件后写入；`--project` 写入 `.hanu/config.json`，并拒绝下述仅限用户配置的键。已移除的 `hanu log`、`hanu models`、`hanu skills` 报未知命令，错误信息给出替代命令。
+**命令行。** 单独的动词负责启动或检查：`hanu [agent|advisor]`、`probe`、`task`、`usage --agents`、`help`。`hanu usage --agents [SID] [-f table|json] [-c COLUMN]` 列出该会话中 worker 的各次运行，末行为 `total`。在 Hanu 的 Bash 中省略 SID 时读取 `$HANU_AGENT_LEDGER`。`cost` 和 `children_cost` 分别汇总自身和后代的费用，单位为微美元。状态通过对象及其动作管理：`session list|show|log|rm|prune|export`、`model list|show`、`skill list|show`、`mcp ls|show|call`、`config show|get|set`；`hanu help OBJECT [ACTION]` 与 `--help` 输出同一页。所有 `list` 和 `show` 默认输出表格（管道中也一样），并接受 `-f table|json` 和可重复的 `-c COLUMN`；列名既是表头，也是 JSON 键。在终端中，若某行会折行，则按显示宽度截断最后一个自由文本列（如 `first_message`）并加省略号；ID 不截断，输出到管道时保留完整值。`model` 的 JSON 保留带版本的外层结构（`version`、`query`、`sources`、`models`、`warnings`、`error`），`-c` 只裁剪每个模型的字段。`-C DIR` 必须放在最前面。在顶层，`-c`/`--continue` 恢复本目录中最新、且没有被运行中的 Hanu 占用的会话（在 `agent` 或 `advisor` 之后只选该角色）；在对象动作之后，`-c` 选列。`config show` 列出每个键的生效值和设定它的层（`default`、`models.json`、`user`、`project` 或 `env`），并隐藏请求头的值。`config set KEY VALUE` 按目标层校验整个文件后写入；`--project` 写入 `.hanu/config.json`，并拒绝下述仅限用户配置的键。已移除的 `hanu log`、`hanu models`、`hanu skills` 报未知命令，错误信息给出替代命令。
 
 **模型目录**：用户配置和项目配置所在目录都可放置版本为 1 的 `models.json`。模型 ID 完全相同时，项目配置逐字段覆盖用户配置。合并后校验 API、配置组合及推理强度。`hanu model list` 和 `show` 显示 `api`、`profile`，`show` 还显示字段来源。Hanu 不根据模型名或 `/models` 响应选择 API。若没有指定 `api` 或其值为 `"unknown"`，Hanu 会警告并使用 Responses。
 
 `"api":"chat_completions"` 要求 `"profile":"deepseek"` 或 `"profile":"glm"`，其他 API 不接受 `profile`。这两种配置都启用 `thinking.type:"enabled"`，`reasoning_effort` 可选 `low`、`high`（默认）或 `max`。DeepSeek 发送 `stream_options.include_usage:true`。GLM 设置 `thinking.clear_thinking:false` 和 `tool_stream:true`，省略 `stream_options`。两者均发送 `stream:true`，不发送 Responses 专用字段。
 
-**信任边界（V0）**：项目可以无弹窗覆盖 Skills 目录，但不能设置 `base_url`、`api_key_env`、`worker_api_key_env`、`extra_headers` 或 `aa_api_key_env`：读取某项的命令遇到启动目录 `.hanu/config.json` 中的非 null 值即报 `InvalidConfig`，不读取该项的命令会忽略它。只有用户配置、`HANU_*` 环境变量和 CLI 参数能覆盖这些项的内建默认值；`aa_api_key_env` 和 `worker_api_key_env` 分别可用 `HANU_AA_API_KEY_ENV` 和 `HANU_WORKER_API_KEY_ENV` 覆盖，均无 CLI 参数。两个模型目录均不能设置基础 URL 或凭据。额外请求头中不得出现 `Authorization`、`x-api-key` 或 `anthropic-version`，不区分大小写。worker 密钥来源不能是保留变量，值不能为空，也不能与父进程密钥相同。使用 `HANU_WORKER_KEY` 的子进程忽略 worker 配置，不再传递密钥。缺少凭据时，`hanu -p` 输出 `SKIP`，退出码为 `77`。先审查不熟悉项目的配置，再提供凭据或运行模型；Bash 使用当前用户权限，无命令审批或内置沙箱。下列为默认配置：
+**MCP 命令。** 每次执行都启动新的 stdio 服务进程。三个动作均支持 `-f`/`--format table|json` 和可重复的 `-c`/`--column COLUMN`，按指定顺序输出列。工具名以短横线开头时，在所有选项之后、工具名之前加 `--`。管道不改变默认输出。
+
+- `hanu mcp ls` 依次联系各服务，输出 `server`、`tool`、`status`，先按服务名再按工具名排序。JSON 为数组。服务没有工具或不可用时，工具名为 null，状态分别为 `live` 和 `unavailable`。部分失败时保留成功行。未配置服务时只输出表头或 `[]`。
+- `hanu mcp show SERVER TOOL` 读取指定服务的工具列表，精确匹配名称后输出 `server`、`tool`、`description`、`input_schema`。JSON 为单个对象。
+- `hanu mcp call SERVER TOOL JSON` 接受一个 JSON 对象（无参数用 `{}`），直接调用一次，不先列举工具。纯文本保留文本块顺序和换行，转义终端控制字符，其他内容用 `[image]`、`[audio]`、`[resource]`、`[resource_link]` 或 `[structured only: use -f json]` 占位。仅加 `-f table` 仍输出纯文本，`-c` 选列。`-f json` 返回单个对象，未选列时包含 `server`、`tool`、`is_error`、`content`、`structured_content`。重新编码参数模式和结果，保留内容块类型和 base64。
+
+成功退出 `0`，用法错误（包括参数 JSON 无效）退出 `2`，中断退出 `130`，其他失败退出 `1`。环境变量缺失或为空时，仅对应服务失败，不返回 `77`。在启动该服务前报告 `MissingEnvironment`，注明服务名和变量名。工具报错（`isError: true`）时仍输出结果，退出 `1`；省略该字段视为 false。RPC 错误只向 stderr 报告服务名、方法和错误码，不输出原始载荷。丢失回复时警告操作结果未知，不重试。
+
+即使是 `ls` 也会以当前用户身份运行程序，没有沙箱。服务可以读取文件或脱离进程组。Bash 能读取 MCP 凭据。服务可能滥用输入、误导模型或把密钥回显到 Bash 归档（§3.3）。回复不代表授权，不访问 URI 或参数模式引用。
+
+**MCP 配置。** `mcp_servers` 是仅限用户配置的映射。`config set` 整体替换，`config show` 和 `get` 只显示名称与传输方式。项目值为 `null` 时继承，其他值（包括 `{}`）均在启动进程前报错。聊天启动时离线校验定义。MCP 只从两层配置中读取这一项，无需模型凭据。
+
+每项必须指定 `"transport":"stdio"` 和绝对路径 `command`。可选的 `args`（原样传入的字符串数组）和 `env`（目标变量名到 `MCP_` 开头的变量名的映射）默认为空。变量名须符合 shell 命名规则，目标不能是 `HOME`、`PATH`，也不能以 `LD_`、`DYLD_` 或 `HANU_` 开头。拒绝未知或重复字段、控制字符和无效 UTF-8。
+
+**信任边界（V0）**：项目可以无弹窗覆盖 Skills 目录，但不能设置 `base_url`、`api_key_env`、`worker_api_key_env`、`mcp_servers`、`extra_headers` 或 `aa_api_key_env`：读取某项的命令遇到启动目录 `.hanu/config.json` 中的非 null 值即报 `InvalidConfig`，不读取该项的命令会忽略它。`mcp_servers` 只能在用户配置中设置，其他受保护的键可有环境变量或命令行参数覆盖；`aa_api_key_env` 和 `worker_api_key_env` 分别可用 `HANU_AA_API_KEY_ENV` 和 `HANU_WORKER_API_KEY_ENV` 覆盖，均无 CLI 参数。两个模型目录均不能设置基础 URL 或凭据。额外请求头中不得出现 `Authorization`、`x-api-key` 或 `anthropic-version`，不区分大小写。worker 密钥来源不能是保留变量，值不能为空，也不能与父进程密钥相同。使用 `HANU_WORKER_KEY` 的子进程忽略 worker 配置，不再传递密钥。缺少凭据时，`hanu -p` 输出 `SKIP`，退出码为 `77`。先审查不熟悉项目的配置，再提供凭据或运行模型；Bash 使用当前用户权限，无命令审批或内置沙箱。下列为默认配置：
 
 ```json
 {
   "base_url": "http://127.0.0.1:8317/v1",
   "api_key_env": "HANU_API_KEY",
   "worker_api_key_env": null,
+  "mcp_servers": {},
   "model": "gpt-5.4",
   "context_window": 0,
   "context_budget": 0,
@@ -514,6 +532,8 @@ Token 数和 `cost_microusd` 汇总本轮各次请求。`limit` 和 `result` 都
 | **L1 `exec/sink`** | 采集器 payload（非进程 RSS） | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | 超 `16 KiB` 或 `200` 行尽力归档原始字节；邮箱的 UTF-8 预览副本另计 |
 | **L1 `exec/bash`** | 超时 / 候选 `env_delta` | 默认 `120s`、最多 `86400s` / `64 KiB`、`512` 条 | 超时/取消按 PGID 发 TERM，再升级 KILL 并回收；delta 超限**整份候选快照作废**，保留上一份，不截断提交 |
 <<<<<<< HEAD
+| **L3 `mcp`** | 格式化输出 / 命令期限 | `4 MiB` / `ls` 和 `show` 为 `30 秒`，`call` 为 `60 秒` | 缓冲后输出，超限不输出残缺 JSON。各服务共享期限。收到 SIGINT 或 SIGTERM 时按 §3.4 清理。 |
+| **L3 config** | `mcp_servers` | 每个配置文件 `64 KiB`，最多 `16` 个服务 | 名称须唯一并匹配 `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`。联系服务前拒绝无效定义。 |
 | **L1 `mcp`** | 参数 / 单行 / 命令累计 stdout / 嵌套 / 列表 | `64 KiB` / `1 MiB` / `4 MiB` / `128` 层 / `32` 页且最多 `256` 个工具 | 拒绝超限、非法 UTF-8 和无效 base64，不截断 JSON。 |
 | **L1 `mcp`** | 命令期限（单调时钟） | 列表 `30 秒`，调用 `60 秒`，含启动和协商 | 进度消息不延长期限。超时取消并回收，见 §3.4。 |
 | **L1 `provider`** | SSE 和 WS 上的 Responses | SSE 每行、每个事件的数据各限 `1 MiB`，每条流的事件数据合计限 `16 MiB`，输出项最多 `1,024` 个 | 超限按协议错误处理。SSE 的数据大小包括连接 `data` 字段的 LF。 |
@@ -557,8 +577,8 @@ src/
 ├── exec/{bash,sink,snapshot,turn_diff}.zig                                  # L1：执行与快照
 ├── mcp/{root,rpc,stdio}.zig                                                 # L1：MCP stdio 客户端
 ├── runtime/{engine,queue,background}.zig                                    # L2：控制、邮箱与后台槽
-├── app/{main,cli,objects,output}.zig                                        # L3：CLI 语法、对象命令、表格/JSON 输出与装配
-├── config/{config,skills,models,advisor,cache,files}.zig                    # L3：配置、模型目录与 Skills
+├── app/{main,cli,objects,output}.zig                                        # L3：CLI 语法、对象命令、MCP 装配与输出
+├── config/{config,mcp,skills,models,advisor,cache,files}.zig                # L3：配置、MCP 定义、模型目录与 Skills
 ├── term_proto/root.zig                                                      # L3：OSC 编码
 ├── headless/root.zig                                                        # L3：纯文本 / JSONL
 └── tui/{app,region,cells,view,slash,ui,command,input,render_text,overlays,progress,todo,selection,find,pager,markdown,media,theme}.zig # L3：交互前端

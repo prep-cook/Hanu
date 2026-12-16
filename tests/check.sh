@@ -148,6 +148,7 @@ else
     m3 "$headless" w4_budget.py soft-headless
     m3 "$headless" w5_limits.py
     m3 "$headless" w6_workers.py
+    m3 "$headless" mcp.py
     m3 "$tui" apis.py
     m3 "$tui" matrix.py prefix
     m3 "$tui" matrix.py compact
