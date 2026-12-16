@@ -29,6 +29,7 @@ pub const Launch = struct {
 pub fn startCode(err: anyerror) u8 {
     return switch (err) {
         error.MissingCredential => 77,
+        error.BudgetExhausted => 3,
         error.InvalidCommand, error.TuiOnly, error.CostUnenforceable => 2,
         else => 1,
     };
@@ -1046,6 +1047,7 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
             try launch.err.flush();
         }
     }
+    if (opts.limits.max_turns == 0 or opts.limits.max_cost_microusd == 0 or opts.limits.timeout_ms == 0) try engine.observeLimits(!c.active);
     try View.emit(&view, .{ .cwd = engine.session.meta.cwd });
     try View.emit(&view, .{ .status = .idle });
     if (!launch.json and launch.prompt == null) return 0;
@@ -1811,6 +1813,22 @@ const TestPeer = struct {
         }
     }
 };
+
+test "soft zero announces before input" {
+    const t = std.testing;
+    const env = std.process.Environ.Map.init(t.allocator);
+    for ([_]m.Limits{ .{ .max_turns = 0 }, .{ .max_cost_microusd = 0 }, .{ .timeout_ms = 0 } }) |limits| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var out: Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        var opts = test_effects_opts;
+        opts.interactive = false;
+        opts.limits = limits;
+        try t.expectEqual(0, try testRun(tmp.dir, &env, "/", opts, false, null, &out.writer));
+        try t.expectEqual(1, std.mem.count(u8, out.written(), "\"limit\":{"));
+    }
+}
 
 test "cost enforcement describes startup pricing, not later spend" {
     const t = std.testing;

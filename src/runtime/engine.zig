@@ -776,6 +776,37 @@ fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, usage: m.MeterSnapshot)
     };
 }
 
+const ChildEnv = bg.ChildEnv;
+
+fn childEnv(r: *const Runtime, buf: *ChildEnv, elapsed_ms: u64) []const m.EnvEntry {
+    const limits = r.opts.limits;
+    var entries = &buf.entries;
+    entries[0] = .{ .key = "HANU_AGENT_LEDGER", .value = r.ledger_path };
+    entries[1] = .{ .key = "HANU_AGENT_RUN", .value = &r.run_id };
+    var n: usize = 2;
+    if (limits.max_turns) |turns| {
+        entries[n] = .{ .key = "HANU_MAX_TURNS", .value = std.fmt.bufPrint(&buf.turns, "{d}", .{@as(u64, turns) -| r.spend.turns}) catch unreachable };
+        n += 1;
+    }
+    if (limits.max_cost_microusd) |max| {
+        const spent = r.costs().total;
+        if (spent != null or limits.hard) {
+            const left = max -| (spent orelse max);
+            entries[n] = .{ .key = "HANU_MAX_COST", .value = if (left == 0) "0" else m.feedback.dollars(&buf.cost, left)[1..] };
+            n += 1;
+        }
+    }
+    if (limits.timeout_ms) |ms| {
+        entries[n] = .{ .key = "HANU_TIMEOUT", .value = std.fmt.bufPrint(&buf.timeout, "{d}s", .{(ms -| elapsed_ms) / 1000}) catch unreachable };
+        n += 1;
+    }
+    if (limits.hard) {
+        entries[n] = .{ .key = "HANU_HARD_LIMITS", .value = "1" };
+        n += 1;
+    }
+    return entries[0..n];
+}
+
 fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
     try b.results.ensureUnusedCapacity(a, b.planned.len);
     for (b.planned) |call| try r.session.checkIntent(b.guard, call.call_id); // preflight the entire set before the first spawn
@@ -793,7 +824,8 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
         var scratch = std.heap.ArenaAllocator.init(r.gpa);
         defer scratch.deinit();
         const tmp = scratch.allocator();
-        var env: [5]m.EnvEntry = undefined;
+        var child: ChildEnv = undefined;
+        var env: [5 + child.entries.len]m.EnvEntry = undefined;
         env[0] = .{ .key = "HANU_CONTEXT_FILE", .value = draft };
         env[1] = .{ .key = "HANU_TODO_FILE", .value = try std.fs.path.join(a, &.{ std.fs.path.dirname(draft).?, todo_file }) };
         var slots: [4]m.task.Slot = undefined;
@@ -808,6 +840,9 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
             env[count] = .{ .key = "HANU_NOTE_FILE", .value = path };
             count += 1;
         }
+        const budget = r.childEnv(&child, r.elapsedMs());
+        @memcpy(env[count..][0..budget.len], budget);
+        count += budget.len;
         var job: ExecJob = .{
             .pub_ = .{ .rt = r, .key = key },
             .a = a,
@@ -1427,6 +1462,7 @@ fn activate(r: *Runtime, p: *bg.Plan, head: m.NodeId) void {
         .base = r.base,
         .private_env = r.opts.private_env,
         .worker_env = r.opts.worker_env,
+        .host_env = r.childEnv(&s.child_env, r.elapsedMs()),
         .wake = .{ .ptr = r.observer.ptr, .notifyIdle = r.observer.notifyIdle },
     });
     p.reserved = 0;
@@ -1838,6 +1874,45 @@ test "ledger truncation keeps a known subtotal of at most 256 reports" {
     const cost = r.costs();
     try t.expectEqual(256, cost.total.?);
     try t.expect(cost.truncated);
+}
+
+test "trusted Bash budget subtracts own turns and total spend, freezes time and omits unknown cost" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", ledgerOpts, false, .{});
+    defer r.deinit();
+    r.opts.limits = .{ .max_turns = 5, .max_cost_microusd = 1000007, .timeout_ms = 5000, .hard = true };
+    r.spend = .{ .turns = 3, .cost_microusd = 2 };
+    try childReport(ar.allocator(), &r, 1, &r.run_id, 2, 1);
+    var buf: ChildEnv = undefined;
+    const entries = r.childEnv(&buf, 2000);
+    r.spend.turns = 6;
+    try t.expectEqualStrings("2", envValue(entries, "HANU_MAX_TURNS").?);
+    try t.expectEqualStrings("1.000002", envValue(entries, "HANU_MAX_COST").?);
+    try t.expectEqualStrings("3s", envValue(entries, "HANU_TIMEOUT").?);
+    try t.expectEqualStrings("1", envValue(entries, "HANU_HARD_LIMITS").?);
+    try t.expectEqualStrings(&r.run_id, envValue(entries, "HANU_AGENT_RUN").?);
+    try t.expect(std.mem.endsWith(u8, envValue(entries, "HANU_AGENT_LEDGER").?, "/agents"));
+    r.opts.limits.hard = false;
+    r.spend.cost_microusd = 1000007;
+    const zero = r.childEnv(&buf, 6000);
+    try t.expectEqualStrings("0", envValue(zero, "HANU_MAX_TURNS").?);
+    try t.expectEqualStrings("0", envValue(zero, "HANU_MAX_COST").?);
+    try t.expectEqualStrings("0s", envValue(zero, "HANU_TIMEOUT").?);
+    try t.expect(envValue(zero, "HANU_HARD_LIMITS") == null);
+    r.spend.cost_microusd = null;
+    try t.expect(envValue(r.childEnv(&buf, 0), "HANU_MAX_COST") == null);
+    r.opts.limits.hard = true;
+    try t.expectEqualStrings("0", envValue(r.childEnv(&buf, 0), "HANU_MAX_COST").?);
+}
+
+fn envValue(entries: []const m.EnvEntry, key: []const u8) ?[]const u8 {
+    for (entries) |e| if (std.mem.eql(u8, e.key, key)) return e.value;
+    return null;
 }
 
 test "hard limits block before consuming input, with time then cost then turns precedence" {
@@ -2632,8 +2707,9 @@ test "four workers join through a saturated mailbox and invalidate the prefix be
     const key: Mail.Key = .{ .epoch = .initial, .attempt = 1 };
     for (0..254) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .cancel } });
     for (0..2) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .ended = .model } });
+    r.opts.limits.max_turns = 2;
     try testWatches(&r, &.{
-        "[[ $HANU_API_KEY_ENV == HANU_WORKER_KEY && $HANU_WORKER_KEY == distinct && -z ${PRIVATE+x} ]] || exit 1; printf '%s' \"$HANU_TASK_STATE$HANU_CONTEXT_FILE$HANU_TODO_FILE$HANU_TASK_STAGING$KEPT\"; cd /tmp; export KEPT=changed",
+        "[[ $HANU_API_KEY_ENV == HANU_WORKER_KEY && $HANU_WORKER_KEY == distinct && -z ${PRIVATE+x} && -d $HANU_AGENT_LEDGER && ${#HANU_AGENT_RUN} == 32 && $HANU_MAX_TURNS == 2 ]] || exit 1; printf '%s' \"$HANU_TASK_STATE$HANU_CONTEXT_FILE$HANU_TODO_FILE$HANU_TASK_STAGING$KEPT\"; cd /tmp; export KEPT=changed",
         "dd if=/dev/zero bs=1048576 count=65 2>/dev/null",
         "exit 7",
         "kill -TERM $$",

@@ -1222,6 +1222,32 @@ test "run limits are headless only and override environment values exactly" {
     for ([_]Text{ "0s", "1", "18446744073709552s" }) |n| try t.expectError(error.InvalidDuration, testParse(a, &.{ "hanu", "-p", "x", "--timeout", n }, false));
 }
 
+test "inherited zero budgets allow unbounded explicit overrides" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("HANU_MAX_COST", "0");
+    try env.put("HANU_MAX_TURNS", "0");
+    try env.put("HANU_TIMEOUT", "0s");
+    const zero = try config.runLimits(&env, .{});
+    try t.expect(zero.max_turns == 0 and zero.max_cost_microusd == 0 and zero.timeout_ms == 0);
+    const more = try config.runLimits(&env, .{ .max_turns = 50, .max_cost_microusd = 1, .timeout_ms = 1000 });
+    try t.expect(more.max_turns == 50 and more.max_cost_microusd == 1 and more.timeout_ms == 1000);
+}
+
+test "each exhausted hard budget refuses startup with exit 3" {
+    const t = std.testing;
+    for ([_]Text{ "HANU_MAX_TURNS", "HANU_MAX_COST", "HANU_TIMEOUT" }) |name| {
+        var env = std.process.Environ.Map.init(t.allocator);
+        defer env.deinit();
+        try env.put(name, if (eq(u8, name, "HANU_TIMEOUT")) "0s" else "0");
+        try env.put("HANU_HARD_LIMITS", "1");
+        const limits = config.runLimits(&env, .{});
+        try t.expectError(error.BudgetExhausted, limits);
+        try t.expectEqual(3, @import("headless").startCode(error.BudgetExhausted));
+    }
+}
+
 fn testParse(a: std.mem.Allocator, argv: []const Text, tty: bool) !Args {
     var diag: Diag = .{};
     return parse(a, argv, tty, &diag);

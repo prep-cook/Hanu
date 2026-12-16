@@ -190,6 +190,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
         return 1;
     }
     const limits: config.Limits = if (parsed.print_once or json) config.runLimits(init.environ_map, parsed.limits) catch |err| {
+        if (err == error.BudgetExhausted) return err;
         const msg = try arena.print("invalid value for {s}", .{@errorName(err)});
         std.log.err("{s}", .{msg});
         if (json) try headless.writeStartMessage(out, error.InvalidRunLimit, msg);
@@ -351,8 +352,8 @@ fn environmentMismatch(arena: std.mem.Allocator, id: []const u8, json: bool, out
 
 fn startFailure(json: bool, out: *std.Io.Writer, err: anyerror) !u8 {
     std.log.err("{t}", .{err});
-    if (!json) return if (err == error.CostUnenforceable) 2 else 1;
-    try headless.writeStartError(out, err);
+    if (!json and err != error.CostUnenforceable and err != error.BudgetExhausted) return 1;
+    if (json) try headless.writeStartError(out, err);
     return headless.startCode(err);
 }
 
