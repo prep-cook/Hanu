@@ -93,6 +93,8 @@ viewer_from: enum { end, page_up, home } = .end,
 commit: struct { block: usize = 0, row: usize = 0 } = .{},
 published_upto: usize = 0,
 head: ?m.NodeId = null,
+/// Warnings and errors logged before the TUI started, shown under the header.
+notices: []const []const u8 = &.{},
 live_top: u16 = 0, // first row of the last live frame
 /// The `/` popup above the composer.
 slash: Popup = .{},
@@ -846,6 +848,8 @@ pub fn restore(s: *View, r: *rt) !void {
     s.clearHistory();
     if (first) {
         _ = try s.block(.header, "", false);
+        for (s.notices) |text| _ = try s.block(.effects, text, false);
+        s.notices = &.{};
     } else {
         const line = try std.fmt.allocPrint(s.a, "branch {s} · #{d}", .{ r.session.meta.branch, @backingInt(r.session.meta.head) });
         defer s.a.free(line);
@@ -3002,6 +3006,48 @@ test "one visible row excludes a call below it and narrow labels keep their fact
     ui.blocks.items[1].log_incomplete = true;
     try ui.logRow(a, w, 5, 0, .{});
     try t.expect(mem.find(u8, try rowText(a, w, 5), "!OK") != null);
+}
+
+test "startup notices sit under the header, indented like other cells, once" {
+    const t = std.testing;
+    const Observer = struct {
+        fn tasks(_: *anyopaque, _: rt.TaskViews) void {}
+        fn receive(ptr: *anyopaque, e: rt.Report) !void {
+            const ui: *View = @ptrCast(@alignCast(ptr));
+            try ui.update(e);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    const warning = "warning: API unconfirmed; assuming Responses";
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low", .ready = true, .notices = &.{warning} };
+    defer ui.deinit();
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .interactive = true,
+        .identity = .{ .role = .agent },
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{ .ptr = &ui, .receive = Observer.receive, .tasks = Observer.tasks });
+    defer r.deinit();
+    try ui.restore(&r);
+    try t.expectEqual(.header, ui.blocks.items[0].kind);
+    try t.expectEqual(.effects, ui.blocks.items[1].kind);
+    try t.expectEqualStrings(warning, ui.blocks.items[1].doc.text.items);
+    const w = try testWindow(a, 120, 20);
+    try ui.transcript(a, w, 0);
+    // The header and its gap, then the notice: the warning glyph, text at column 2.
+    const y = cells.headerRows(120) + 1;
+    try t.expectEqualStrings("▲", w.readCell(0, y).?.char.grapheme);
+    try t.expectEqualStrings(warning, mem.trimEnd(u8, try rowText(a, theme.strip(w, 2, 118), y), " "));
+    // A later restore rebuilds under a divider; the notice stays in scrollback only.
+    try ui.restore(&r);
+    for (ui.blocks.items) |b| try t.expect(b.kind != .effects);
 }
 
 test "lost live background receipt replaces working OSC and survives transient feedback until ack" {

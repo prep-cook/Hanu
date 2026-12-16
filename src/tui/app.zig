@@ -1564,7 +1564,13 @@ pub const Preferences = struct {
     home: []const u8,
     /// `hanu --resume` without an id: open /resume under the header.
     pick: bool = false,
+    /// Warnings and errors logged before the TUI started, shown under the header.
+    notices: []const []const u8 = &.{},
+    /// Writes log lines held during the run to stderr before a /resume relaunch replaces this process.
+    flush_log: *const fn () void = noop,
 };
+
+fn noop() void {}
 
 /// What /resume continues with once this session has ended.
 const Next = struct {
@@ -1581,10 +1587,21 @@ pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []c
     var next: Next = .{};
     defer next.free(gpa);
     try serve(gpa, io, dir, base, cwd, opts, resuming, initial, prefs, out, &next);
-    if (next.id) |id| return relaunch.exec(gpa, io, cwd, args, id, next.dir, next.project);
+    if (next.id) |id| {
+        prefs.flush_log();
+        return relaunch.exec(gpa, io, cwd, args, id, next.dir, next.project);
+    }
 }
 
 fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, next: *Next) !void {
+    var started = false;
+    // Startup warnings the screen never showed still reach stderr.
+    defer if (!started) {
+        var buffer: [64]u8 = undefined;
+        const stderr = std.debug.lockStderr(&buffer);
+        defer std.debug.unlockStderr();
+        for (prefs.notices) |text| stderr.file_writer.interface.print("{s}\n", .{text}) catch {};
+    };
     const active = try theme.load(gpa, io, prefs.config_dir, prefs.theme);
     const fds = Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch return error.NoWakeDescriptor;
     defer for (fds) |fd| Io.Threaded.closeFd(fd);
@@ -1595,7 +1612,6 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     defer std.process.setCurrentDir(io, launch_dir) catch {};
     var ttybuf: [16384]u8 = undefined;
     var tty = try v.tty.PosixTty.init(io, &ttybuf);
-    var started = false;
     defer {
         tty.deinit();
         if (started) {
@@ -1627,6 +1643,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
             .version = @import("build_info").version,
             .model = opts.model,
             .effort = opts.reasoning_effort,
+            .notices = prefs.notices,
         },
         .config_dir = prefs.config_dir,
         .skills = opts.skills,

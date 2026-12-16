@@ -1,7 +1,114 @@
 const std = @import("std");
 
 // Keep dependency diagnostics from painting over the live terminal.
-pub const std_options: std.Options = .{ .log_level = .warn };
+pub const std_options: std.Options = .{ .log_level = .warn, .logFn = log };
+
+/// Before the TUI starts, a log line would land above its header, and while
+/// it runs one would paint over it, so an interactive run holds them: the TUI
+/// shows the startup ones under its header, the rest reach stderr at exit.
+var held: Held = .{};
+
+fn log(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
+    const name = if (scope == .default) "" else "(" ++ @tagName(scope) ++ ")";
+    {
+        var none: [0]u8 = .{};
+        _ = std.debug.lockStderr(&none);
+        defer std.debug.unlockStderr();
+        if (held.keep(level, name, format, args)) return;
+    }
+    std.log.defaultLog(level, scope, format, args);
+}
+
+/// Write the held lines to stderr and stop holding: anything logged after
+/// this, such as the error `main` returns, goes straight to stderr.
+fn flushLog() void {
+    var buffer: [64]u8 = undefined;
+    const stderr = std.debug.lockStderr(&buffer).terminal();
+    defer std.debug.unlockStderr();
+    held.flush(stderr);
+}
+
+/// Up to 16 log lines of up to 512 bytes each, and a count of the rest.
+const Held = struct {
+    on: bool = false,
+    lines: [16]Line = undefined,
+    len: usize = 0,
+    dropped: usize = 0,
+
+    const Line = struct { level: std.log.Level, scope: []const u8, text: [512]u8, len: usize };
+
+    /// Keep one line; false when not holding.
+    fn keep(h: *Held, level: std.log.Level, scope: []const u8, comptime format: []const u8, args: anytype) bool {
+        if (!h.on) return false;
+        if (h.len == h.lines.len) {
+            h.dropped += 1;
+            return true;
+        }
+        const line = &h.lines[h.len];
+        var w: std.Io.Writer = .fixed(&line.text);
+        w.print(format, args) catch {}; // a longer line keeps its first 512 bytes
+        line.level = level;
+        line.scope = scope;
+        line.len = w.end;
+        h.len += 1;
+        return true;
+    }
+
+    /// The kept lines as std.log words them, and the dropped count, for the
+    /// TUI; holding goes on.
+    fn take(h: *Held, a: std.mem.Allocator) ![]const []const u8 {
+        const lines = try a.alloc([]const u8, h.len + @intFromBool(h.dropped != 0));
+        for (h.lines[0..h.len], lines[0..h.len]) |*line, *text| {
+            text.* = try a.print("{s}{s}: {s}", .{ word(line.level), line.scope, line.text[0..line.len] });
+        }
+        if (h.dropped != 0) lines[h.len] = try a.print("warning: {d} more log {s} dropped", .{ h.dropped, if (h.dropped == 1) "line" else "lines" });
+        h.len = 0;
+        h.dropped = 0;
+        return lines;
+    }
+
+    /// Write the kept lines as std.log would have, in order, and stop holding.
+    fn flush(h: *Held, t: std.Io.Terminal) void {
+        h.on = false;
+        for (h.lines[0..h.len]) |*line| write(t, line.level, line.scope, line.text[0..line.len]) catch {};
+        if (h.dropped != 0) {
+            var buf: [64]u8 = undefined;
+            const text = std.fmt.bufPrint(&buf, "{d} more log {s} dropped", .{ h.dropped, if (h.dropped == 1) "line" else "lines" }) catch unreachable;
+            write(t, .warn, "", text) catch {};
+        }
+        h.len = 0;
+        h.dropped = 0;
+    }
+
+    /// `std.log.Level.asText`, which only runs at compile time.
+    fn word(level: std.log.Level) []const u8 {
+        return switch (level) {
+            .err => "error",
+            .warn => "warning",
+            .info => "info",
+            .debug => "debug",
+        };
+    }
+
+    /// One line in `std.log.defaultLogFileTerminal`'s format.
+    fn write(t: std.Io.Terminal, level: std.log.Level, scope: []const u8, text: []const u8) !void {
+        t.setColor(switch (level) {
+            .err => .red,
+            .warn => .yellow,
+            .info => .green,
+            .debug => .magenta,
+        }) catch {};
+        t.setColor(.bold) catch {};
+        try t.writer.writeAll(word(level));
+        t.setColor(.reset) catch {};
+        t.setColor(.dim) catch {};
+        t.setColor(.bold) catch {};
+        try t.writer.print("{s}: ", .{scope});
+        t.setColor(.reset) catch {};
+        try t.writer.print("{s}\n", .{text});
+    }
+};
+
 const config = @import("config");
 const provider = @import("hanu_provider");
 const headless = @import("headless");
@@ -24,6 +131,8 @@ pub fn main(init: std.process.Init) !u8 {
         .exit => |code| return code,
         .run => |p| p,
     };
+    held.on = holdsLog(parsed, tty);
+    defer flushLog();
     if (parsed.cwd) |path| {
         // Everything below (config, prompt, sessions, bash) starts from this directory.
         const dir = std.Io.Dir.cwd().openDir(init.io, path, .{}) catch |err| {
@@ -96,7 +205,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
     } else .{};
     const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
     if (limits.hard and limits.max_cost_microusd != null and entry.price == null) return error.CostUnenforceable;
-    const interactive = tty and !parsed.print_once and !json;
+    const interactive = runsTui(parsed, tty);
     const has_tui = @import("features").tui;
     const resumed = if (session) |sid| try std.Io.Dir.openDirAbsolute(init.io, try std.Io.Dir.path.join(arena, &.{ cfg.session_root orelse return error.MissingDataHome, sid }), .{ .follow_symlinks = false }) else null;
     defer if (resumed) |d| d.close(init.io);
@@ -187,6 +296,8 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
             .config_dir = cfg.config_dir,
             .home = cfg.home,
             .pick = parsed.pick,
+            .notices = try held.take(arena),
+            .flush_log = flushLog,
         }, out, args) catch |err| {
             if (err == error.BaseEnvironmentMismatch) return environmentMismatch(arena, id, json, out);
             // Theme loading precedes session initialization. Only rmdir
@@ -215,6 +326,16 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
         if (err == error.BaseEnvironmentMismatch) return environmentMismatch(arena, id, json, out);
         return err;
     };
+}
+
+/// Whether this run starts the TUI; `tty` already folds in a build without it.
+fn runsTui(parsed: cli.Args, tty: bool) bool {
+    return tty and !parsed.print_once and !parsed.json;
+}
+
+/// Whether this launch holds its log lines for the TUI.
+fn holdsLog(parsed: cli.Args, tty: bool) bool {
+    return parsed.action == .run and runsTui(parsed, tty);
 }
 
 /// Whether this launch resolves to `want`, the project /resume checked
@@ -377,6 +498,60 @@ test "a start without the relaunch's project is never refused" {
     const t = std.testing;
     try t.expect(sameProject(null, "/data/hanu/sessions/aaaa"));
     try t.expect(sameProject(null, null));
+}
+
+test "an interactive start keeps warnings for the TUI, bounded, and counts the rest" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var h: Held = .{ .on = true };
+    try t.expect(h.keep(.warn, "", "API unconfirmed; assuming {s}", .{"Responses"}));
+    const long: [600]u8 = @splat('x');
+    try t.expect(h.keep(.err, "(vaxis)", "{s}", .{&long}));
+    for (0..16) |i| try t.expect(h.keep(.warn, "", "line {d}", .{i}));
+    const lines = try h.take(a);
+    try t.expectEqual(17, lines.len);
+    try t.expectEqualStrings("warning: API unconfirmed; assuming Responses", lines[0]);
+    try t.expectEqualStrings("error(vaxis): " ++ long[0..512], lines[1]);
+    try t.expectEqualStrings("warning: line 13", lines[15]);
+    try t.expectEqualStrings("warning: 2 more log lines dropped", lines[16]);
+    try t.expectEqual(0, (try h.take(a)).len);
+    try t.expect(h.on);
+}
+
+test "an exit before the TUI starts writes the kept lines to stderr in order" {
+    const t = std.testing;
+    var h: Held = .{ .on = true };
+    try t.expect(h.keep(.warn, "", "API unconfirmed; assuming Responses", .{}));
+    try t.expect(h.keep(.err, "", "no session to continue in this directory", .{}));
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    h.flush(.{ .writer = &w, .mode = .no_color });
+    try t.expectEqualStrings("warning: API unconfirmed; assuming Responses\nerror: no session to continue in this directory\n", w.buffered());
+    // Anything later, such as a returned error, goes straight to stderr.
+    try t.expect(!h.on and !h.keep(.err, "", "late", .{}));
+}
+
+test "headless runs and other commands log straight to stderr" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const Case = struct { argv: []const []const u8, tty: bool, holds: bool };
+    for ([_]Case{
+        .{ .argv = &.{"hanu"}, .tty = true, .holds = true },
+        .{ .argv = &.{ "hanu", "-p", "x" }, .tty = true, .holds = false },
+        .{ .argv = &.{ "hanu", "--json-events" }, .tty = true, .holds = false },
+        .{ .argv = &.{ "hanu", "session", "list" }, .tty = true, .holds = false },
+    }) |case| {
+        var buf: [4096]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        const parsed = (try cli.start(a, case.argv, case.tty, &w, &w)).run;
+        try t.expectEqual(case.holds, holdsLog(parsed, case.tty));
+    }
+    var h: Held = .{};
+    try t.expect(!h.keep(.warn, "", "API unconfirmed; assuming Responses", .{}));
 }
 
 test "app assembles the headless frontend and runtime" {
