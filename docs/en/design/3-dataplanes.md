@@ -70,7 +70,7 @@ If copying, recovery or frontend startup fails, remove only the directory create
 
 ## 3.2 Provider transport (`hanu_provider`)
 
-L3 passes the catalog selection to `transport.zig`. This L1 module alone selects the codec, endpoint path and transport. It owns connections, keeps proxy paths, strips trailing `/responses` or `/chat/completions` suffixes and appends the selected path once. Both APIs use Bearer authentication and refuse redirects. Before allocating retries, Chat maps `auto` and `sse` to SSE and rejects `ws` or `store:true` with `InvalidConfig`.
+L3 passes the catalog selection to `transport.zig`. This L1 module selects the codec, endpoint path, authentication and transport. It keeps proxy paths, strips trailing `/responses`, `/chat/completions` or `/messages` suffixes and appends the selected path once. Responses and Chat use Bearer authentication. Messages adds `/v1` if absent and uses `x-api-key` instead of `Authorization`. All three refuse redirects. Before allocating retries, Chat and Messages map `auto` and `sse` to SSE and reject `ws` or `store:true` with `InvalidConfig`.
 
 Responses shares `provider/codec.zig` across WS and HTTP SSE. Chat Completions uses `provider/chat.zig` over SSE. Messages has its own SSE codec in `provider/messages.zig`. The codecs use `provider/common.zig` for history, Bash validation and results, and `provider/segment.zig` for retries.
 
@@ -88,7 +88,9 @@ Chat accepts `prompt_tokens_details.cached_tokens`, root `cached_tokens` and `pr
 
 For Kimi writes use `prompt_tokens_details.cache_write_tokens` per [Moonshot’s caching guide](https://platform.moonshot.ai/docs/guide/context-caching.md). Moonshot reports writes only for models that bill them. Count missing writes as zero; unreported writes would make cost a lower bound. Other profiles count zero writes.
 
-**Anthropic Messages (codec only).** Configuration and transport cannot select this codec yet. It targets [API version `2026-10-21`](https://platform.claude.com/docs/en/api/versioning). It sends adaptive thinking, automatic tool choice and the shared Bash schema as `input_schema`. It sends `output_config.effort` only when set. Otherwise the API chooses the default. The codec rejects `none` and `minimal` locally. It sends no sampling parameters or manual thinking budget. The top-level `cache_control` and the final system block, when present, use five-minute `ephemeral` caching.
+**Anthropic Messages.** Hanu sends `anthropic-version: 2023-06-01` on both `POST /v1/messages` and catalog GETs. [Version `2026-10-21`](https://platform.claude.com/docs/en/api/versioning) rejects `temperature`, `top_p` and `top_k` on all models. Hanu sends none of them.
+
+Turn requests use adaptive thinking, `output_config.effort`, automatic tool choice and the shared Bash schema as `input_schema`. No manual thinking budget. Hanu rejects `none` and `minimal` locally. The top-level `cache_control` and the final system block, when present, use five-minute `ephemeral` caching. The top-level breakpoint moves as the conversation grows.
 
 The codec groups adjacent roles. It puts all `tool_result` blocks in call order at the start of the next user message, before steering. Each carries the matching ID and receipt, without `is_error`. Text and notes need no blob. Calls require a reference. A foreign reference permits replay of public text and calls only. Background results fail locally.
 
@@ -102,7 +104,7 @@ Messages merges each cumulative usage field by maximum from `message_start.messa
 
 Only Responses uses `previous_response_id`, WS segment clocks and the session ID as `prompt_cache_key`. `Link.roll` and `Budget.failed` in `segment.zig` make pure decisions. SSE always sends full history. Segment limits cannot guarantee socket lifetime.
 
-Publishing background results resets the link immediately, before notifying observers. Chat rejects any selected `background_result` locally with `BackgroundReplayUnsupported` before sending or spending an attempt. Responses performs a full replay on the next request:
+Publishing background results resets the link immediately, before notifying observers. Chat and Messages reject any selected `background_result` locally with `BackgroundReplayUnsupported` before sending or spending an attempt. Responses performs a full replay on the next request:
 
 - Resolve references through the lineage authorization table. Send them only as `developer` items with a fixed caution and bounded metadata (`<= 1024 B` each). Never send commands, raw branch names, cwd or output in these items. Actual user messages follow history.
 - Auto-wake sends only closed history, `messages=[]` and no WS `previous_response_id`. SSE has the same semantics. Never invent user or note rows. If the provider rejects `developer`, report an explicit error and disarm auto-wake without retrying under another role.
@@ -121,7 +123,7 @@ Publishing background results resets the link immediately, before notifying obse
 - For HTTP POST, plain `400` and `401/403/404/422` fail immediately without fallback. State loss remains an exception. Never retry invalid headers, TLS initialization errors or certificate failures as transient disconnects.
 - Append the [bounded message](6-invariants.md#61-resource-limits) to HTTP and stream failure reports. Read at most `64 KiB` of an HTTP error body. For `401/403/404/422`, use only a complete body already buffered with the headers. The message never determines whether to retry.
 - After SSE success headers or a WS request send, abort as a disconnect after `300 s` without decoded API progress. Only that progress resets the deadline, not SSE comments, blank lines or WS Ping/Pong. Cancellation is immediate. This timeout is independent of turn duration and inter-request `ws_idle_ttl_s`.
-- Retry drops before first content, timeouts, HTTP `408/429/500/502/503/504/529`, known transient stream errors such as `server_error` and WS closes `1001/1006/1011/1012/1013`. A transient code cannot make an unlisted HTTP status such as `402` or `409` retryable. Chat never interprets WS recovery codes.
+- Retry drops before first content, timeouts, HTTP `408/429/500/502/503/504/529`, known transient stream errors such as `server_error` and WS closes `1001/1006/1011/1012/1013`. A transient code cannot make an unlisted HTTP status such as `402` or `409` retryable. Neither Chat nor Messages interprets WS recovery codes.
 - Text, private reasoning and tool data count as content. By default, retry mid-stream drops and retryable WS closes unless the response has an open side effect. Discard only the partial response. Earlier calls and results stay committed. Use the same `retry.max_attempts` and backoff. Commit `model_turn(status = .incomplete)` on a partial drop if retries are off, `retry.retry_on_midstream_drop` is `false`, attempts run out or the close code is not retryable.
 - `max_attempts` includes the initial attempt. Compute `ms = min(max_delay_ms, initial_delay_ms × backoff_factor^(attempt−1))`. With jitter enabled, use integer Full Jitter in `[0, ms]`. With `respect_retry_after`, apply `Retry-After` as a floor capped at `max_delay_ms`. Stay `.working` and show attempt count, reason and countdown above the editor. Cancel or `/retry off` ends the wait immediately.
 - One dedicated task services WS reads and writes even while Bash runs. Send Ping every `25 s`, answer Ping with Pong and try to flush a Close reply before reporting disconnect.

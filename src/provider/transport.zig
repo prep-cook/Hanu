@@ -7,6 +7,7 @@ const posix = std.posix;
 const A = std.mem.Allocator;
 const Client = std.http.Client;
 const chat = @import("chat.zig");
+const messages = @import("messages.zig");
 const codec = @import("codec.zig");
 const Producer = @import("common.zig").Producer;
 const seg = @import("segment.zig");
@@ -56,7 +57,7 @@ pub const Observer = struct {
 
 pub const Outcome = union(enum) { complete: codec.Complete, failed: struct { why: seg.Failure, partial: m.ModelTurn, usage: codec.FailedUsage = null } };
 
-const Stream = union(enum) { responses: codec.Stream, chat_completions: chat.Stream };
+const Stream = union(enum) { responses: codec.Stream, chat_completions: chat.Stream, messages: messages.Stream };
 
 const Exchange = struct {
     stream: Stream,
@@ -102,6 +103,7 @@ const Exchange = struct {
     fn feedSse(x: *Exchange, io: Io, frame: sse.Frame) !void {
         switch (x.stream) {
             .responses => try x.feedResponses(io, codec.sseData(frame) catch return x.fail(.{ .kind = .drop })),
+            .messages => |*stream| x.apply(io, try stream.feed(frame)),
             .chat_completions => |*stream| {
                 x.apply(io, try stream.feed(frame));
                 while (stream.nextReady()) |notice| x.obs.emit(notice);
@@ -210,15 +212,25 @@ pub const Profile = chat.Profile;
 pub const Api = union(enum) {
     responses,
     chat_completions: Profile,
+    messages,
 
     pub fn billsWrites(api: Api) bool {
-        return api == .chat_completions and api.chat_completions == .kimi;
+        return api == .messages or (api == .chat_completions and api.chat_completions == .kimi);
+    }
+
+    pub fn appendAuth(api: Api, a: A, headers: *std.ArrayList(std.http.Header), key: []const u8) !void {
+        if (api == .messages) {
+            try headers.appendSlice(a, &.{
+                .{ .name = "x-api-key", .value = key },
+                .{ .name = "anthropic-version", .value = "2023-06-01" },
+            });
+        } else try headers.append(a, .{ .name = "Authorization", .value = try a.print("Bearer {s}", .{key}) });
     }
 
     pub fn mode(api: Api, requested: seg.Mode, store: bool) !seg.Mode {
         return switch (api) {
             .responses => requested,
-            .chat_completions => if (requested == .ws or store) error.InvalidConfig else .sse,
+            .chat_completions, .messages => if (requested == .ws or store) error.InvalidConfig else .sse,
         };
     }
 };
@@ -235,12 +247,15 @@ pub fn endpoints(arena: A, url: []const u8, api: Api) !Endpoints {
     // Preserve encoded proxy paths, even when the trusted URL includes an API suffix.
     const responses = "/responses";
     const completions = "/chat/completions";
+    const message_path = "/messages";
     var path = std.mem.trimEnd(u8, uri.path.percent_encoded, "/");
-    while (std.mem.cutSuffix(u8, path, responses) orelse std.mem.cutSuffix(u8, path, completions)) |prefix|
+    while (std.mem.cutSuffix(u8, path, responses) orelse std.mem.cutSuffix(u8, path, completions) orelse std.mem.cutSuffix(u8, path, message_path)) |prefix|
         path = std.mem.trimEnd(u8, prefix, "/");
+    if (api == .messages and !std.mem.endsWith(u8, path, "/v1")) path = try arena.print("{s}/v1", .{path});
     const suffix: []const u8 = switch (api) {
         .responses => responses,
         .chat_completions => completions,
+        .messages => message_path,
     };
     uri.path = .{ .percent_encoded = try arena.print("{s}{s}", .{ path, suffix }) };
     uri.scheme = if (tls) "https" else "http";
@@ -389,6 +404,7 @@ pub const Session = struct {
         const tmp = o.arena.allocator();
         var headers: std.ArrayList(std.http.Header) = .empty;
         const agent = try appendExtraHeaders(tmp, &headers, s.opts.headers, s.opts.user_agent);
+        try s.opts.api.appendAuth(tmp, &headers, s.opts.key);
         var nonce: [16]u8 = undefined;
         var enc: [24]u8 = undefined;
         const is_ws = wire == .ws;
@@ -402,7 +418,7 @@ pub const Session = struct {
             .redirect_behavior = .unhandled,
             .headers = .{
                 .user_agent = .{ .override = agent },
-                .authorization = .{ .override = try tmp.print("Bearer {s}", .{s.opts.key}) },
+                .authorization = .omit,
                 .connection = .{ .override = if (is_ws) "Upgrade" else "close" },
                 .content_type = if (is_ws) .omit else .{ .override = "application/json" },
                 .accept_encoding = .{ .override = "identity" },
@@ -439,6 +455,7 @@ pub const Session = struct {
             if (!definitive) why.code = switch (s.opts.api) {
                 .responses => codec.httpError(tmp, error_body),
                 .chat_completions => chat.httpError(tmp, error_body),
+                .messages => messages.httpError(tmp, error_body),
             };
             return .{ .failed = why };
         }
@@ -495,6 +512,11 @@ pub const Session = struct {
                     .body = try codec.encode(arena, b.wire, in, s.prefix(b)),
                     .stream = .{ .responses = .{ .arena = arena, .store = in.store, .producer = in.producer, .redact_key = s.opts.key } },
                 };
+            },
+            .messages => {
+                var req = try messages.encode(arena, s.opts.url, supplied);
+                req.stream.redact_key = s.opts.key;
+                return .{ .wire = .sse, .body = req.body, .stream = .{ .messages = req.stream } };
             },
             .chat_completions => |profile| {
                 var req = try chat.encode(arena, profile, s.opts.url, supplied);
@@ -814,4 +836,28 @@ test "Chat drains all sealed calls before DONE over SSE" {
     try x.feedSse(t.io, .{ .event = null, .data = "[DONE]" });
     try t.expectEqual(2, recorder.count);
     try t.expectEqual(2, x.result.?.complete.model.tool_calls.len);
+}
+
+test "Messages stream overload retains usage and only a redacted excerpt" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const opts: Options = .{ .url = "https://example.com/v1/messages", .key = "test-secret", .api = .messages, .mode = .sse };
+    try t.expect(!opts.supportsBackground() and opts.api.billsWrites());
+    var session = try Session.init(t.allocator, t.io, opts);
+    defer session.deinit();
+    const req = try session.prepare(ar.allocator(), try session.budget(true, "alias"), .{ .model = "alias" });
+    var x: Exchange = .{ .stream = req.stream, .obs = .{}, .idle_timeout_ms = 1000 };
+    try x.feedSse(t.io, .{ .event = "message_start", .data =
+        \\{"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}}
+    });
+    try x.feedSse(t.io, .{ .event = "error", .data =
+        \\{"type":"error","error":{"type":"overloaded_error","message":"busy test-secret"},"request_id":"private"}
+    });
+    const f = x.result.?.failed;
+    try t.expectEqual(.remote, f.why.kind);
+    try t.expectEqual(.overloaded, f.why.code);
+    try t.expectEqual(10, (try f.usage).?.input_tokens);
+    var buf: [256]u8 = undefined;
+    try t.expectEqualStrings("http 529: busy [redacted]", try f.why.describe(&buf, false));
 }

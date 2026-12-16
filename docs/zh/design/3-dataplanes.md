@@ -77,7 +77,7 @@
 <a id="32-provider-transport-hanu_provider"></a>
 ## 3.2 提供方传输（`hanu_provider`）
 
-L3 将模型目录选择传给 `transport.zig`。只有这个 L1 模块选择编解码器、端点路径和传输方式。它管理连接、保留代理路径、去掉末尾的 `/responses` 或 `/chat/completions` 后缀，并只追加一次选中的路径。两个 API 都使用 Bearer 认证并拒绝重定向。在分配重试前，Chat 将 `auto` 和 `sse` 映射到 SSE，并以 `InvalidConfig` 拒绝 `ws` 或 `store:true`。
+L3 将模型目录中的设置传给 `transport.zig`，由这个 L1 模块选择编解码器、端点路径、认证方式和传输方式。它保留代理路径，去掉末尾的 `/responses`、`/chat/completions` 或 `/messages`，再追加一次所选路径。Responses 和 Chat 使用 Bearer 认证。Messages 在路径末尾缺少 `/v1` 时补上该后缀，使用 `x-api-key`，不发送 `Authorization`。三个 API 都拒绝重定向。在分配重试次数前，Chat 和 Messages 将 `auto` 和 `sse` 解析为 SSE，遇到 `ws` 或 `store:true` 则报 `InvalidConfig`。
 
 Responses 在 WS 和 HTTP SSE 下共用 `provider/codec.zig`。Chat Completions 通过 SSE 使用 `provider/chat.zig`。Messages 的 SSE 编解码器位于 `provider/messages.zig`。这些编解码器共用 `provider/common.zig` 处理历史、Bash 校验和结果，使用 `provider/segment.zig` 处理重试。
 
@@ -96,7 +96,9 @@ Chat 接受 `prompt_tokens_details.cached_tokens`、根 `cached_tokens` 和 `pro
 
 对 Kimi，写入量使用 `prompt_tokens_details.cache_write_tokens`，参见 [Moonshot 缓存指南](https://platform.moonshot.ai/docs/guide/context-caching.md)。Moonshot 只对计费写入的模型报告写入量。缺少写入量时按零计；未报告的写入会使费用成为下界。其他 profile 的写入量按零计。
 
-**Anthropic Messages（仅编解码器）。** 配置和传输层尚不支持选择此编解码器。它按 [API 版本 `2026-10-21`](https://platform.claude.com/docs/en/api/versioning) 编码请求，启用自适应思考，由模型自动选择工具。仅在指定强度时发送 `output_config.effort`，否则由 API 决定默认值。编解码器在本地拒绝 `none` 和 `minimal`。`input_schema` 沿用共用的 Bash 参数定义。请求不含采样参数或手动思考预算。请求顶层和最后一个系统提示块（如有）都用 `cache_control` 指定五分钟的 `ephemeral` 缓存。
+**Anthropic Messages。** Hanu 在 `POST /v1/messages` 和查询模型目录的 GET 请求中都发送 `anthropic-version: 2023-06-01`。[`2026-10-21` 版 API](https://platform.claude.com/docs/en/api/versioning) 对所有模型都拒绝 `temperature`、`top_p` 和 `top_k`。Hanu 不发送这三个参数。
+
+会话请求启用自适应思考，通过 `output_config.effort` 设置推理强度，不手动指定思考预算。Hanu 在本地拒绝 `none` 和 `minimal`。模型自动选择工具，`input_schema` 沿用共用的 Bash 参数定义。请求顶层和最后一个系统提示块（如有）都用 `cache_control` 指定五分钟的 `ephemeral` 缓存。顶层缓存断点随对话延长而后移。
 
 编解码器合并相邻的同角色消息。下一条用户消息先按调用顺序列出所有 `tool_result` 块，再追加引导消息。每个结果块带对应的调用 ID 和回执，不含 `is_error`。纯文本和笔记不需要 blob，工具调用必须有引用。若引用来自其他来源，只重放公开文本和调用。遇到后台结果则在本地报错。
 
@@ -111,7 +113,7 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 
 只有 Responses 使用 `previous_response_id`、WS 分段时钟，以及作为 `prompt_cache_key` 的会话 ID。`segment.zig` 的 `Link.roll` 和 `Budget.failed` 只根据输入作出判断，不产生副作用。SSE 总是发送完整历史。分段上限不能保证套接字存活。
 
-发布后台结果会立即重置链路，且发生在通知观察者之前。Chat 在发送或消耗尝试次数之前，以 `BackgroundReplayUnsupported` 在本地拒绝任何选中的 `background_result`。Responses 在下一次请求时执行全量重放：
+发布后台结果会立即重置链路，且发生在通知观察者之前。Chat 和 Messages 在发送或消耗尝试次数之前，以 `BackgroundReplayUnsupported` 在本地拒绝任何选中的 `background_result`。Responses 在下一次请求时执行全量重放：
 
 - 通过谱系授权表解析引用。只将它们作为 `developer` 项发送，并附带固定警告和有界元数据（每项 `<= 1024 B`）。这些项绝不发送命令、原始分支名、cwd 或输出。实际用户消息跟在历史之后。
 - 自动唤醒只发送闭合历史、`messages=[]`，且 WS 不带 `previous_response_id`。SSE 语义相同。绝不伪造用户行或 note 行。若提供方拒绝 `developer` 项，明确报错并解除自动唤醒武装，不换角色重试。
@@ -131,7 +133,7 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 - 对 HTTP POST，普通 `400` 和 `401/403/404/422` 立即失败，不回退。状态丢失仍是例外。绝不将无效响应头、TLS 初始化错误或证书失败当作瞬态断连重试。
 - 报告 HTTP 和流式请求错误时，附上[限制长度的错误消息](6-invariants.md#61-resource-limits)。HTTP 错误响应体最多读取 `64 KiB`。对于 `401/403/404/422`，只在响应体已随响应头完整到达时提取错误消息。错误消息不影响重试判断。
 - 收到 SSE 成功响应头或发出 WS 请求后，若 `300 s` 内没有解码后的 API 进展，就按断连中止。只有这种进展会重置期限，SSE 注释、空行或 WS Ping/Pong 不算。取消立即生效。此超时独立于轮次时长和请求间的 `ws_idle_ttl_s`。
-- 重试首个内容之前的断连、超时、HTTP `408/429/500/502/503/504/529`、已知瞬态流错误（如 `server_error`）以及 WS 关闭码 `1001/1006/1011/1012/1013`。瞬态错误不能使未列出的 HTTP 状态（如 `402` 或 `409`）变得可重试。Chat 从不解释 WS 恢复码。
+- 重试首个内容之前的断连、超时、HTTP `408/429/500/502/503/504/529`、已知瞬态流错误（如 `server_error`）以及 WS 关闭码 `1001/1006/1011/1012/1013`。瞬态错误不能使未列出的 HTTP 状态（如 `402` 或 `409`）变得可重试。Chat 和 Messages 都不处理 WS 恢复码。
 - 文本、私有推理内容和工具数据都算内容。默认重试流中途断连和可重试的 WS 关闭，除非响应已有未结算的副作用。只丢弃部分响应。此前的调用和结果保持已提交。使用相同的 `retry.max_attempts` 和退避。在部分丢弃时，若重试关闭、`retry.retry_on_midstream_drop` 为 `false`、尝试次数耗尽或关闭码不可重试，则提交 `model_turn(status = .incomplete)`。
 - `max_attempts` 包含首次尝试。计算 `ms = min(max_delay_ms, initial_delay_ms × backoff_factor^(attempt−1))`。启用抖动时，在 `[0, ms]` 内使用整数 Full Jitter。启用 `respect_retry_after` 时，将 `Retry-After` 作为下限，并以上限 `max_delay_ms` 封顶。保持 `.working`，在编辑器上方显示尝试次数、原因和倒计时。取消或 `/retry off` 立即结束等待。
 - 即使 Bash 正在运行，也有一个专用任务处理 WS 读写。每 `25 s` 发送 Ping，收到 Ping 时回复 Pong，并在报告断连前尝试刷新 Close 回复。
