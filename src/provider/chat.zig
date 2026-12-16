@@ -64,10 +64,10 @@ fn assistant(s: *Stream, row: m.context.Row, blobs: []const m.context.ResolvedBl
     }
     s.previous = if (row.refs().len == 1) row.refs()[0] else projection;
     var msg = try Message.text(a, "assistant", row.text orelse "");
-    const is_null = if (replay) |r| r.null_content else row.text == null;
-    if (is_null) msg.content = .null;
     if (replay) |r| msg.reasoning_content = r.reasoning_content;
     if (calls.len > 0) {
+        const is_null = if (replay) |r| r.null_content else row.text == null;
+        if (is_null) msg.content = .null;
         const out = try a.alloc(ToolCall, calls.len);
         for (out, calls, 0..) |*dst, call, i| {
             const args = if (replay) |r| r.arguments[i] else try stringify(a, call.args, .{ .emit_null_optional_fields = false });

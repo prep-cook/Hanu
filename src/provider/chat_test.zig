@@ -141,6 +141,27 @@ test "Chat allows notes, edited rows and missing reasoning, omits foreign blobs"
     try t.expectError(error.BackgroundReplayUnsupported, chat.encode(a, .glm, endpoint, .{ .model = "m", .history = &.{.{ .kind = .background_result }} }));
 }
 
+test "Chat replays reasoning without tool calls as empty assistant content" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try stream(a);
+    _ = try feed(&s,
+        \\{"id":"r","choices":[{"index":0,"delta":{"reasoning_content":"x"},"finish_reason":"stop"}]}
+    );
+    _ = try feed(&s, trailer);
+    const done = (try feed(&s, "[DONE]")).completed;
+    const request = try chat.encode(a, .deepseek, endpoint, .{
+        .model = "m",
+        .blobs = done.blobs,
+        .history = &.{.{ .kind = .assistant, .text = done.model.assistant_text, .opaque_ref = &done.blobs[0].hash.hex() }},
+    });
+    const messages = (try json(a, request.body)).get("messages").?.array.items;
+    try expectJson(a,
+        \\{"role":"assistant","content":"","reasoning_content":"x"}
+    , messages[1]);
+}
+
 test "Chat keeps explicit empty content and reasoning but not stale private data after edits" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
