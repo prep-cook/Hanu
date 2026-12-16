@@ -215,6 +215,11 @@ fn refused(obj: Object) !bool {
     return value.len > 0;
 }
 
+fn toolIdentity(obj: Object, key: []const u8) !?[]const u8 {
+    const value = try string(obj, key) orelse return null;
+    return if (value.len == 0) null else value;
+}
+
 const Slot = struct {
     id: ?[]const u8 = null,
     name: ?[]const u8 = null,
@@ -315,9 +320,9 @@ pub const Stream = struct {
         if (try string(d, "type")) |kind| if (!eq(u8, kind, "function")) return error.InvalidCall;
         while (s.slots.items.len <= index) try s.slots.append(s.arena, .{});
         const slot = &s.slots.items[@intCast(index)];
-        try stable(s.arena, &slot.id, try string(d, "id"), shielded);
+        try stable(s.arena, &slot.id, try toolIdentity(d, "id"), shielded);
         const f = try object(d, "function");
-        try stable(s.arena, &slot.name, try string(f, "name"), shielded);
+        try stable(s.arena, &slot.name, try toolIdentity(f, "name"), shielded);
         if (try string(f, "arguments")) |args| try append(s.arena, &slot.args, args, shielded);
     }
 

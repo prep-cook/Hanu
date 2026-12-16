@@ -209,10 +209,29 @@ test "Chat joins UTF-8 split across deltas without previewing partial code point
     try t.expectEqualDeep(done.usage, (try s.latest_usage).?);
 }
 
+test "Chat ignores empty tool IDs and names in argument deltas" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s = try stream(ar.allocator());
+    _ = try feed(&s,
+        \\{"id":"r","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"bash","arguments":"{\"command\":"}}]}}]}
+    );
+    _ = try feed(&s,
+        \\{"id":"r","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"","arguments":"\"pwd\"}"}}]},"finish_reason":"tool_calls"}]}
+    );
+    _ = try feed(&s, trailer);
+    const calls = (try feed(&s, "[DONE]")).completed.model.tool_calls;
+    try t.expectEqual(1, calls.len);
+    try t.expectEqualStrings("x", calls[0].call_id);
+    try t.expectEqualStrings("pwd", calls[0].args.command);
+}
+
 test "Chat rejects identity conflicts, legacy calls and contradictory finishes" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     for ([_][]const u8{
+        \\{"id":"","choices":[{"index":0,"delta":{}}]}
+        ,
         \\{"id":"other","choices":[{"index":0,"delta":{}}]}
         ,
         \\{"id":"r","choices":[{"index":1,"delta":{}}]}
