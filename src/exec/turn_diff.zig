@@ -214,8 +214,13 @@ pub const Scan = struct {
         const io = s.io;
         var buf: [64]u8 = undefined;
         const top = scratch(&buf);
-        for ([_]Str{ s.root, Io.Dir.path.dirname(s.objects).?, Io.Dir.path.dirname(s.index).? }) |root| {
-            if (inside(top, root) or inside(root, top)) return error.UnsafeDirectory;
+        // Git reports physical paths. On Darwin /tmp is itself an OS alias.
+        const tmp = try Io.Dir.cwd().realPathFileAlloc(io, "/tmp", s.a);
+        const physical = try Io.Dir.path.join(s.a, &.{ tmp, Io.Dir.path.basename(top) });
+        const common = Io.Dir.path.dirname(s.objects) orelse return error.UnsafeDirectory;
+        const git_dir = Io.Dir.path.dirname(s.index) orelse return error.UnsafeDirectory;
+        for ([_]Str{ s.root, common, git_dir }) |root| {
+            if (inside(physical, root) or inside(root, physical)) return error.UnsafeDirectory;
         }
         Io.Dir.createDirAbsolute(io, top, .fromMode(0o700)) catch |err| if (err != error.PathAlreadyExists) return err;
         const parent = try privateDir(io, .cwd(), top);

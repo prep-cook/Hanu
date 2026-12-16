@@ -798,12 +798,14 @@ test "turn diff sweep leaves live captures locked and removes crash debris" {
     defer d.deinit();
     const abandoned = try r.start();
     const path = abandoned.path;
+    try abandoned.dir.symLink(t.io, r.cwd, "link", .{ .is_directory = true });
     // A crashed process drops its descriptors without calling deinit.
     abandoned.dir.close(t.io);
     abandoned.parent.close(t.io);
     Diff.sweep(t.io);
     try t.expectError(error.FileNotFound, Io.Dir.accessAbsolute(t.io, path, .{}));
     try Io.Dir.accessAbsolute(t.io, d.path, .{});
+    try r.tmp.dir.access(t.io, ".git/HEAD", .{});
 }
 
 test "turn diff rejects a non-worktree and times out even when git closes stdout" {
