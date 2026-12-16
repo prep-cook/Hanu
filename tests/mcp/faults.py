@@ -1,3 +1,4 @@
+import json
 import select
 import signal
 import sys
@@ -38,6 +39,19 @@ if case.startswith('probe-'):
         send(reply(1, dict(discovered, capabilities={})))
     else:
         send(failure(1, -int(case[6:]), supported=['2025-11-25']))
+    sys.exit()
+
+if case == 'stderr':
+    noise = b'x' * (256 * 1024)
+    sys.stderr.buffer.write(noise)
+    sys.stderr.buffer.flush()
+    idx = handshake()
+    request('tools/call', idx, name='echo', arguments={})
+    response = json.dumps(reply(idx, dict(resultType='complete', content=[dict(type='text', text='ok')])))
+    print(response[:20], end='', flush=True)
+    sys.stderr.buffer.write(noise)
+    sys.stderr.buffer.flush()
+    print(response[20:], flush=True)
     sys.exit()
 
 idx = handshake()

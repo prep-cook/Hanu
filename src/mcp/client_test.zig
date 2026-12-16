@@ -117,6 +117,16 @@ test "call: preserve typed content, structured values and distinguish isError fr
     }
 }
 
+test "call: stderr bursts before discovery and mid-reply cannot block stdout" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const opts = try f.fault("stderr");
+    f.cmd.started_ms -= 58_000;
+    const result = try f.cmd.call(f.arena.allocator(), opts, "echo", "{}");
+    try t.expectEqualStrings("ok", result.content[0].object.get("text").?.string);
+    try f.reaped("");
+}
+
 test "call: reject incompatible results, invalid media and input requests" {
     for ([_]Text{ "link", "object", "scalar", "input_required", "unknown", "missing", "bad64", "bad-block", "bad-flag" }, [_]Revision{ march, march, june, modern, modern, modern, modern, modern, modern }) |case, rev| {
         var f = Fixture.init();
