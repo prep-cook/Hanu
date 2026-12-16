@@ -170,4 +170,4 @@ TUI 中 `/usage`（或 `/cost`）打开有三页的面板。Session 页显示计
 
 TUI 内置四套主题：`main`（默认）、`moon`、`dawn`（Rosé Pine）与浅色的 `mist`。可用 `hanu --theme dawn`、`HANU_THEME` 或 `"theme": "dawn"` 选择，也支持将自定义 JSON 色板放在 `~/.config/hanu/themes/<name>.json` 并用 `/theme <name>` 热重载。
 
-[架构与设计](docs/zh/DESIGN.md) · [MIT 许可证](LICENSE)
+[架构与设计](docs/zh/DESIGN.md) · [AGPL-3.0-only 许可证](LICENSE)
