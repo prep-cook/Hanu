@@ -49,10 +49,11 @@ graph TB
         ENG["hanu_runtime (engine.zig · queue.zig · background.zig)\nSingle-Threaded State Machine · Single EventQueue · Epoch Fencing\nHead Reconciliation reconcileTo() · Steering · Background Slots & Auto-Wake"]
     end
 
-    subgraph L1["L1 · dataplane (Three Mutually Independent I/O Dataplanes)"]
+    subgraph L1["L1 · dataplane (Four Mutually Independent I/O Dataplanes)"]
         STR["hanu_store\nsession.jsonl · meta.json · Content-Addressed blobs · working/context.jsonl · handoff"]
         PROV["hanu_provider\nResponses & Chat Completions Codecs · Retry Policy\nWS Wire / SSE Wire · Catalog Observation"]
         EXEC["hanu_exec\nReal bash -c + ShellSnapshot Transaction · PGID\n48 KiB Head+Tail+Preview · Raw-Byte Archiving"]
+        MCP["hanu_mcp\nJSON-RPC 2.0 · stdio · tools/list · tools/call"]
     end
 
     subgraph L0["L0 · model (Zero-I/O Pure Domain Core)"]
@@ -84,7 +85,7 @@ graph TB
 | Layer | Module | `honk` Analogy | Sole Responsibility | Allowed Deps | Prohibitions (Compile-Time / Review Red Lines) |
 |---|---|---|---|---|---|
 | **L0** | `hanu_model` | `honk-ebpf-common` + IR | Closed ADTs, strongly typed IDs, `EventTree` (6 semantic node kinds only), pure `materialize`/`validate`, `ShellSnapshot`, `ProgramStatus`, `MeterSnapshot`, FreeHand ~200-word prompt | `std` only | **Zero I/O**, zero `std.Io`, zero OpenAI fields (no `response_id`/`segment_id`/`prompt_cache_key`), zero `libvaxis`, zero escape sequences |
-| **L1** | `hanu_store`<br>`hanu_provider`<br>`hanu_exec` | `honk-outbound` + `honk-nfqueue` + persistence | Three **mutually independent** dataplanes: persistence & content-addressed blobs; API codecs, WS/SSE framing and retry policy; real `bash -c` + `ShellSnapshot` execution & bounded output capture. All take narrow `Opts` value structs only. | `L0` + `std` | Mutually independent; **zero dependency on `config`**; only `store` manages the persisted tree; `provider`/`exec` never mutate the tree directly |
+| **L1** | `hanu_store`<br>`hanu_provider`<br>`hanu_exec`<br>`hanu_mcp` | `honk-outbound` + `honk-nfqueue` + persistence | Four **mutually independent** dataplanes: persistence & content-addressed blobs; API codecs, WS/SSE framing and retry policy; real `bash -c` + `ShellSnapshot` execution & bounded output capture; MCP tools over stdio. All take narrow `Opts` value structs only. | `L0` + `std`; `hanu_mcp` uses only `std` | Mutually independent; **zero dependency on `config`**; only `store` manages the persisted tree; `provider`/`exec`/`mcp` never mutate the tree directly |
 | **L2** | `hanu_runtime` | `honk-core` control plane + generational registry | Sole control decision maker: single bounded `EventQueue`, **Epoch Fencing**, inline `reconcileTo()`, Steering queue, background slots & auto-wake, authoritative `ProgramStatus` derivation, synchronous frontend observer dispatch. | `L0` + `L1` | **Zero `libvaxis` dependency**, zero escape sequences, never holds a second event queue |
 | **L3** | `hanu_app`<br>(`config` / `term_proto` / `tui` / `headless` / `main`) | `honk-config` + `observe` + UI/CLI entry | Layered config loading, model catalog & Skills scanning, pure OSC 7501/7/2/52 encoding & OSC 8 target validation, `omp`-inspired direct-`libvaxis` TUI, Headless frontend, DI wiring. | `L0`–`L2` (only `tui` depends on `libvaxis`) | Never issues network requests or spawns business subprocesses directly, never mutates `EventTree`, never wraps `libvaxis` in fake forwarding shells |
 
@@ -172,7 +173,7 @@ Each new tool result appends one meter line, for example:
 
 ---
 
-## 3. L1: Three Independent I/O Dataplanes (`hanu_store` · `hanu_provider` · `hanu_exec`)
+## 3. L1: Four Independent I/O Dataplanes (`hanu_store` · `hanu_provider` · `hanu_exec` · `hanu_mcp`)
 
 ### 3.1 `hanu_store`: Content-Addressed Storage & Crash-Consistent Durability
 
@@ -268,6 +269,14 @@ Every publication of background results immediately resets the transport link be
   4. Transactional commit: filters private key variables and transient variables (`PWD`, `SHLVL`, `HANU_*`, `HC_*`, `REX_*`) to compute a compact `env_delta` (capped at `64 KiB` / `512` entries); accepts the candidate snapshot only on normal exit with valid capture and no timeout/cancellation (non-zero exit codes may still commit). On timeout or `Esc` kill (`SIGTERM(-pgid) -> 2s -> SIGKILL(-pgid) -> waitpid`), the previous snapshot is retained. An explicit `cwd` override applies to that invocation only.
 - **Background isolation**: Freezes the effective environment prior to the registering Bash call and that call's effective `cwd`; each task has its own PGID, timeout, cancellation flag, and snapshot, receives no foreground host paths or parent credentials, and neither captures exports nor mutates the main shell or OSC state. Exclusively archives from byte 0 (`0700` dir, `0600` file), marking `log_incomplete` on write error or truncation while continuing to drain. Not a filesystem sandbox.
 - **Dual output contract (foreground)**: `stdout` and `stderr` drain into one collector in observation order. Beyond `16 KiB` or `200` lines, prior bytes are flushed and subsequent raw bytes stream to `artifacts/<epoch>-<sha256(call_id)>.log` (model-supplied IDs are never used as path components). Archiving is best-effort: write failure keeps draining and sets `log_incomplete`; successful archives are byte-exact. Only when bytes are actually omitted between head and tail does display text insert an omission separator with the omitted byte count. UTF-8 replacement (including mid-codepoint cuts) applies only to model head/tail strings and UI previews, ensuring valid JSON strings on the wire.
+
+### 3.4 `hanu_mcp`: MCP tools over stdio
+
+`Command.list` and `Command.call` each start one server in its own process group. The client runs an absolute executable with literal arguments in `/`, without a shell. A missing executable returns `SpawnFailed` on Linux and macOS. The client passes only `PATH`, `HOME` and explicit bindings, discards stderr and exchanges one UTF-8 JSON-RPC 2.0 message per line. The server runs as the user, without a sandbox. No CLI or model tool invokes this module.
+
+- **Negotiation**: Send `server/discover` with `2026-07-28` metadata. On a non-modern RPC error, send `initialize` once on the same child. After `3 s`, process any buffered lines before sending `initialize` and keep discovery open. Answer `ping` at any time. The first valid result wins, even a late discovery. Modern errors (`-32020` through `-32022`) stop negotiation. Require the tools capability. For `2025-03-26`, `2025-06-18` or `2025-11-25`, send `notifications/initialized` before using tools.
+- **Tools**: Follow opaque cursors, including `""`, until absent or null. Skip and count names outside `[A-Za-z0-9_.-]{1,128}`. They still count toward the list limit and cannot be called. Reject duplicate callable names and incomplete lists. Preserve input schemas. Validate one JSON object before spawning for a call. Preserve typed content and distinguish `isError` from RPC failures. June and November add resource links and structured objects. Modern results require `resultType: complete` and allow any structured JSON value. Never fetch references or act on server instructions.
+- **Shutdown**: On timeout or cancellation, try to send `notifications/cancelled` for the outstanding request, never for `initialize`. Close stdin and wait up to `250 ms` for the server to exit. If it is still running, send SIGTERM to the process group and wait up to `500 ms` more. As soon as the server exits or the grace period expires, send SIGKILL to the group before reaping the server. This stops remaining descendants before the group ID can be reused.
 
 ---
 
@@ -492,6 +501,8 @@ Token counts and `cost_microusd` cover this turn's attempts. Both `limit` and `r
 | **L2 background slots** | Reserved + active + unsettled `<= 4`, no wait queue | Command UTF-8 `<= 4096 B`, required `--timeout-s` (`1..86400`); `<= 16` ops/call, `<= 64`/batch, state/staging `<= 8/64 KiB` | Reserves `128 B` projection space per item; `<= 64 MiB` per archive (`256 MiB` concurrent max); 4 collector payloads = `192 KiB` (`240 KiB` incl. foreground), excluding snapshots, stacks, and historical archives |
 | **L1 `exec/sink`** | Collector payload (not process RSS) | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | Beyond `16 KiB` or `200` lines best-effort archives raw bytes; mailbox UTF-8 preview copies counted separately |
 | **L1 `exec/bash`** | Timeout / candidate `env_delta` | Default `120 s`, max `86400 s` / `64 KiB`, `512` entries | Timeout/cancel sends `SIGTERM(-pgid)`, escalates to `SIGKILL` and reaps; delta overflow **discards the entire candidate snapshot**, keeping the previous one without truncation |
+| **L1 `mcp`** | Arguments / line / command stdout / nesting / list | `64 KiB` / `1 MiB` / `4 MiB` / `128` levels / `32` pages and `256` tools | Reject overflow, invalid UTF-8 and malformed base64. Never truncate JSON. |
+| **L1 `mcp`** | Monotonic command deadline | List `30 s`, call `60 s`, including spawn and negotiation | Progress never extends the deadline. Cancel and reap (§3.4). |
 | **L1 `provider`** | Responses over SSE and WS | `1 MiB` per SSE line and per event payload, `16 MiB` of payloads per stream, `1,024` output items | Reject oversized input as a protocol error. SSE payload size includes the LF separators between `data` fields. |
 | **L1 `provider`** | WS soft/hard/idle/ping; retries | Defaults `45m/53m/8m/25s`; `max_attempts <= 64` (default `8`), `max_delay_ms <= 300000` (default `30000`) | Rolls segments at request boundaries only; handshake fallback, backoff, and fail-fast rules in §3.2 |
 | **L1 `store`** | Draft & final closed projection | `8 MiB` | Rejected drafts saved to `.rejected` (oversize drafts keep bounded read prefix); if original baseline + turn cannot fit, head does not advance (§2.2) |
@@ -512,6 +523,7 @@ Token counts and `cost_microusd` cover this turn's attempts. Both `limit` and `r
 | 8 | Attempting to replenish auto-budget via restart, fork, rewind, local controls, or edited history | Forks preserve the auto-budget and breaker. Counters and latches never move with lineage. Authorization is never reconstructed from history, turn count, or idle state; startup and `--resume` start disarmed. `/cancel`, `/segment`, navigation, exit, and terminal provider errors clear hints and disarm; read-only controls (`/bg`, `/theme`, `/retry`, `/ack-effects`) never replenish budget. |
 | 9 | Hard run limits | No extra model turn. The last attempt may exceed the cap before usage arrives. Limits are best-effort, not tamper-proof. Enforce strict budgets at the gateway. |
 | 10 | Worker credentials | The user chooses a separate secret. Every Bash command can read it. Environment filtering is not a sandbox. A Bash child can still read the parent’s environment through `/proc/<pid>/environ` on Linux or `ps` on macOS. If the model copies the worker key into another exported variable, the session records that value in `env_delta`. |
+| 11 | Lost `tools/call` reply | Never retry. Mark `effects_unknown` in the command diagnostic. RPC errors expose the method and code, not the peer’s message or data. |
 
 ---
 
@@ -527,6 +539,7 @@ src/
 ├── store/{files,session,handoff,inventory}.zig                              # L1: persistence, handoff & read-only session inventory
 ├── provider/{probe,common,codec,chat,segment,transport,wire_ws,wire_sse,catalog}.zig    # L1: API codecs, transport & catalog observation
 ├── exec/{bash,sink,snapshot}.zig                                            # L1: execution & snapshots
+├── mcp/{root,rpc,stdio}.zig                                                 # L1: MCP over stdio
 ├── runtime/{engine,queue,background}.zig                                    # L2: control plane, mailbox & background slots
 ├── app/{main,cli,objects,output}.zig                                        # L3: CLI grammar, object commands, table/JSON output & wiring
 ├── config/{config,skills,models,advisor,cache,files}.zig                    # L3: config, model catalog & Skills
@@ -550,7 +563,6 @@ src/
 ## 8. Appendix: Future Directions (M4, Not Yet Implemented)
 
 V0–V1 **strictly prohibit speculative empty interfaces or unused config keys**; M4 extensions grow naturally from existing boundaries:
-- **MCP (`hanu_mcp` in L1)**: Host-managed persistent connection pool (stdio / Streamable HTTP) + session UDS `$HANU_CONTROL_SOCK`; invoked by default via `bash` using `hanu mcp list/schema/call` (**zero `tools[]` token tax**, UDS close emits `notifications/cancelled`, large outputs flow through `exec/sink.zig`); only user-pinned `pin_native` tools surface directly via L0's existing `Call.name`.
 - **Plugins / Hooks / RPC (`hanu_ext` in L3)**: Never embed a JS/Lua/WASM VM. Capability plugins = Skill + CLI or MCP; Hooks separate default async read-only `Observer` (bounded concurrency `4`, timeout `10 s`, non-blocking) from explicit opt-in hard-timeout (`3 s`) synchronous `pre_turn_inject` (persisted into `EventTree` for deterministic Rewind) and `pre_exec_gate`; external orchestration/ACP reuses L2's existing `Command / DomainEvent` protocol.
 
 ---
