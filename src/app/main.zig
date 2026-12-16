@@ -605,6 +605,27 @@ test "a start without the relaunch's project is never refused" {
     try t.expect(sameProject(null, null));
 }
 
+test "parsed launch flags reach /resume relaunch argv without the old session or fork" {
+    if (!@import("features").tui) return error.SkipZigTest;
+    const relaunch = @import("tui").relaunch;
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var out: std.Io.Writer = .failing;
+    var err: std.Io.Writer = .failing;
+    const args: []const []const u8 = &.{ "hanu", "-C", "rel", "--retry-max-delay-ms", "500", "--no-store", "--resume", "old", "--fork" };
+    const parsed = switch (try cli.start(a, args, true, &out, &err)) {
+        .run => |p| p,
+        .exit => return error.TestUnexpectedResult,
+    };
+    // Match the Carry that main passes to tui.run after entering -C.
+    const carry: relaunch.Carry = .{ .moved = parsed.cwd != null, .flags = parsed.flags };
+    const got = try relaunch.argv(a, "/opt/hanu", "/work/rel", carry, "next", null, "bbbb");
+    const want: []const []const u8 = &.{ "/opt/hanu", "-C", "/work/rel", "--retry-max-delay-ms", "500", "--no-store", "--resume", "next", "--resume-project", "bbbb" };
+    try t.expectEqualDeep(want, got);
+}
+
 test "an interactive start keeps warnings for the TUI, bounded, and counts the rest" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);

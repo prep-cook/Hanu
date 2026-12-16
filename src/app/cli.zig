@@ -1518,6 +1518,62 @@ test "--resume-project without --resume is a usage error" {
     try std.testing.expectError(error.UnknownOption, testParse(ar.allocator(), &.{ "hanu", "--resume-project", "aaaa" }, true));
 }
 
+test "parser carries every config flag spelling and keeps repeated options in argv order" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    // Take spellings (including aliases) from the parser table. The exhaustive
+    // switch requires new option kinds to be classified as carried or not.
+    for (option_list) |entry| {
+        const flag, const opt = entry;
+        const value: ?Text = switch (opt) {
+            .boolean => null,
+            .model => "gpt-6.2-sol",
+            .effort => "high",
+            .base_url => "http://gw/v1",
+            .key_env => "WORK_KEY",
+            .headers => "{}",
+            .value => if (eq(u8, flag, "--transport")) "ws" else if (eq(u8, flag, "--theme")) "light" else "30",
+            .literal,
+            .once,
+            .resume_id,
+            .fork,
+            .events,
+            .max_turns,
+            .max_cost,
+            .timeout,
+            .hard_limits,
+            .heartbeat,
+            .handoff,
+            .no_handoff,
+            .handoff_note,
+            .no_handoff_note,
+            .c_short,
+            .cont,
+            .column,
+            .format,
+            .older,
+            .project,
+            .name,
+            .session_id,
+            .cwd,
+            .offline,
+            .refresh,
+            .help,
+            .version,
+            => continue,
+        };
+        const words = [_]Text{ "hanu", flag, value orelse "" };
+        const argv = words[0..if (value == null) 2 else 3];
+        try t.expectEqualDeep(argv[1..], (try testParse(a, argv, true)).flags);
+    }
+
+    const repeated: []const Text = &.{ "hanu", "--retry-max-delay-ms", "500", "--no-store", "--retry-max-delay-ms", "100" };
+    try t.expectEqualDeep(repeated[1..], (try testParse(a, repeated, true)).flags);
+}
+
 test "an interactive run keeps every flag a /resume relaunch carries, and nothing that chose the session" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
