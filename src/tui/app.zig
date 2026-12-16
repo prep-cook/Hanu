@@ -5503,7 +5503,8 @@ test "closing /usage cancels and joins the Stats read" {
     defer s.stop();
     r.observer = s.observer();
     try s.decoder.feed(&s, "/usage\r");
-    try t.expect(s.overlay != null and s.usage_load.token.load(.acquire) != null);
+    // The read may already be done on a fast machine; closing must leave none running.
+    try t.expect(s.overlay != null);
     try s.decoder.feed(&s, "q");
     try t.expect(s.overlay == null);
     // Joined: no read outlives the panel.
@@ -5564,7 +5565,9 @@ test "an inspect report that replaces /usage cancels and joins its readers first
     defer s.stop();
     r.observer = s.observer();
     try s.decoder.feed(&s, "/usage\r\t");
-    try t.expect(s.usage_load.token.load(.acquire) != null and s.agents_load.token.load(.acquire) != null);
+    // The readers scan an empty sessions root and may already be done here, so
+    // only the panel is a precondition; the replacement must leave none running.
+    try t.expect(s.overlay != null and s.overlay.?.kind == .usage);
     // /context submitted during a turn answers while the panel is open.
     try observe(&s, .{ .inspect = .context });
     try t.expect(s.overlay != null and s.overlay.?.kind == .context);
@@ -5615,7 +5618,8 @@ test "an inspect report that fails to build leaves /usage and its reads running"
     const failed = observe(&s, .{ .inspect = .context });
     r.session.meta.head = head;
     try t.expectError(error.InvalidNode, failed);
-    try t.expect(s.overlay.?.kind == .usage and s.usage_load.token.load(.acquire) != null);
+    // The read may already be done; that it still delivers its stats shows nothing cancelled it.
+    try t.expect(s.overlay.?.kind == .usage);
     try s.usage_load.await(t.io);
     try t.expect(s.overlay.?.usage.?.stats != null);
 }
