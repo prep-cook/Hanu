@@ -323,7 +323,7 @@ test "no inherited or leaked descriptors on EOF and failed exec" {
     try t.expectError(error.EndOfStream, f.cmd.list(f.arena.allocator(), opts));
     try f.reaped("");
     opts.argv = &.{"/no/such/mcp-server"};
-    if (f.cmd.list(f.arena.allocator(), opts)) |_| return error.UnexpectedSuccess else |_| {}
+    try t.expectError(error.SpawnFailed, f.cmd.list(f.arena.allocator(), opts));
     try t.expectEqual(before, try fdCount());
     const linux = std.os.linux;
     if (posix.SIG == linux.SIG) {

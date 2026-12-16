@@ -81,6 +81,7 @@ elif case == 'invalid-utf8':
     sys.stdout.buffer.write(b'{"jsonrpc":"2.0","id":2,"result":{"tools":[],"x":"\xff"}}\n')
 elif case == 'partial':
     print('{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}', end='')
+    sys.exit(127)  # A server exit is not an exec failure.
 elif case == 'oversize':
     print('x' * (1024 * 1024 + 1), end='', flush=True)
     time.sleep(10)

@@ -18,7 +18,7 @@ fn validTarget(key: Text) bool {
     return true;
 }
 
-fn spawn(opts: mcp.Options) !std.process.Child {
+fn spawn(opts: mcp.Options, exec_status: *?posix.fd_t) !std.process.Child {
     if (opts.argv.len == 0 or !std.Io.Dir.path.isAbsolute(opts.argv[0])) return error.InvalidCommand;
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
@@ -52,7 +52,7 @@ fn spawn(opts: mcp.Options) !std.process.Child {
     if (posix.errno(posix.system.fcntl(in[1], posix.F.SETFL, flags)) != .SUCCESS) return error.SpawnFailed;
     const fds = [3]posix.fd_t{ in[0], out[1], sink };
     const pid = if (posix.SIG == linux.SIG)
-        try spawnLinux(argv.ptr, envp.slice.ptr, fds)
+        try spawnLinux(argv.ptr, envp.slice.ptr, fds, exec_status)
     else
         try spawnDarwin(argv.ptr, envp.slice.ptr, fds);
     return .{
@@ -68,20 +68,31 @@ fn spawn(opts: mcp.Options) !std.process.Child {
 const Strings = [*:null]const ?[*:0]const u8;
 
 // std.process.spawn allows ambient non-CLOEXEC descriptors through. On Linux
-// Zig 0.17.1 also drops the child handle on exec failure. Own it from fork
-// onward so even a failed exec (EOF) goes through the same close and reap.
-fn spawnLinux(argv: Strings, env: Strings, fds: [3]posix.fd_t) !posix.pid_t {
+// Zig 0.17.1 also drops the child handle on exec failure. Keep it for reaping
+// and use a separate pipe to distinguish exec failure from a server exit.
+fn spawnLinux(argv: Strings, env: Strings, fds: [3]posix.fd_t, exec_status: *?posix.fd_t) !posix.pid_t {
+    const status = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer closeFd(status[1]);
+    errdefer closeFd(status[0]);
     const pid = linux.fork();
     if (linux.errno(pid) != .SUCCESS) return error.SpawnFailed;
-    if (pid != 0) return @intCast(pid);
-    if (linux.setpgid(0, 0) != 0 or linux.chdir("/") != 0) linux.exit(126);
+    if (pid != 0) {
+        exec_status.* = status[0];
+        return @intCast(pid);
+    }
+    if (linux.setpgid(0, 0) != 0 or linux.chdir("/") != 0) spawnFailed(status[1]);
     for (fds, 0..) |fd, i| {
         if (fd == i) {
-            if (linux.fcntl(fd, posix.F.SETFD, 0) != 0) linux.exit(126);
-        } else if (linux.dup2(fd, @intCast(i)) != i) linux.exit(126);
+            if (linux.fcntl(fd, posix.F.SETFD, 0) != 0) spawnFailed(status[1]);
+        } else if (linux.dup2(fd, @intCast(i)) != i) spawnFailed(status[1]);
     }
-    if (linux.close_range(3, std.math.maxInt(i32), .{ .UNSHARE = false, .CLOEXEC = false }) != 0) linux.exit(126);
+    if (linux.close_range(3, std.math.maxInt(i32), .{ .UNSHARE = false, .CLOEXEC = true }) != 0) spawnFailed(status[1]);
     _ = linux.execve(argv[0].?, argv, env);
+    spawnFailed(status[1]);
+}
+
+fn spawnFailed(fd: posix.fd_t) noreturn {
+    while (linux.errno(linux.write(fd, "!", 1)) == .INTR) {}
     linux.exit(127);
 }
 
@@ -118,19 +129,32 @@ pub const Connection = struct {
         if (cmd.remaining == 0) return error.OutputLimit;
         const buffers = try std.heap.page_allocator.create(Buffers);
         errdefer std.heap.page_allocator.destroy(buffers);
-        return .{
+        var exec_status: ?posix.fd_t = null;
+        var conn: Connection = .{
             .cmd = cmd,
             .deadline = deadline,
             .buffers = buffers,
-            .child = try spawn(opts),
+            .child = try spawn(opts, &exec_status),
         };
+        errdefer conn.shutdown();
+        if (exec_status) |fd| {
+            defer closeFd(fd);
+            if (!try conn.ready(fd, posix.POLL.IN, deadline)) return error.Timeout;
+            var failure: [1]u8 = undefined;
+            if (try posix.read(fd, &failure) != 0) return error.SpawnFailed;
+        }
+        return conn;
     }
 
     pub fn close(self: *Connection) void {
+        std.heap.page_allocator.destroy(self.buffers);
+        self.shutdown();
+    }
+
+    fn shutdown(self: *Connection) void {
         const io = self.cmd.io;
         const prev = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(prev);
-        std.heap.page_allocator.destroy(self.buffers);
         self.child.stdin.?.close(io);
         self.child.stdin = null;
         const pid = self.child.id.?;
