@@ -350,6 +350,7 @@ test "developer background replay is typed and cannot promote command or stdout 
 
 test {
     _ = @import("chat_test.zig");
+    _ = @import("messages_test.zig");
 }
 
 test "write pricing ignores a stray writes field on Responses" {
