@@ -559,6 +559,7 @@ pub const RunFacts = struct {
     effects_unknown: bool,
     limits_crossed: []const m.LimitKind,
     usage: Usage,
+    ledger_truncated: bool = false,
     changed_files: ?m.ChangedFiles = null,
     changed_files_error: ?[]const u8 = null,
     note: ?[]const u8 = null,
@@ -577,6 +578,7 @@ pub const Handoff = struct {
     effects_unknown: bool,
     limits_crossed: []const m.LimitKind,
     usage: Usage,
+    ledger_truncated: bool = false,
     commands: []const Command,
     commands_omitted: usize,
     changed_files: ?m.ChangedFiles,
@@ -604,6 +606,7 @@ pub fn handoffOf(a: A, id: []const u8, sv: *const Salvage, run: RunFacts) !Hando
         .effects_unknown = run.effects_unknown,
         .limits_crossed = run.limits_crossed,
         .usage = run.usage,
+        .ledger_truncated = run.ledger_truncated,
         .commands = e.commands[omitted..],
         .commands_omitted = omitted,
         .changed_files = run.changed_files,
@@ -647,6 +650,7 @@ fn handoffMarkdown(w: *Io.Writer, e: Handoff) !void {
     var buf: [24]u8 = undefined;
     try w.print("- Usage: {d} turns; tokens in {d}, cached {d}, out {d}; cost {s}{s}; elapsed {d} ms\n", .{ u.turns, u.input, u.cached, u.output, if (u.estimated) "~" else "", m.feedback.dollars(&buf, u.cost_microusd), e.usage.elapsed_ms });
     try w.print("- Children: {s}\n", .{m.feedback.dollars(&buf, e.usage.children_cost_microusd)});
+    if (e.ledger_truncated) try w.writeAll("- Agent ledger truncated at 256 entries.\n");
     if (e.note) |note| try w.print("\n## Agent note\n\n{s}\n", .{note});
     try w.writeAll("\n## Changed files\n\n");
     if (e.changed_files) |files| {

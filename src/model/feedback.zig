@@ -149,7 +149,8 @@ pub fn notice(a: A, v: m.LimitView) ![]const u8 {
     if (v.announce.contains(.cost)) try w.print("{s}cost limit {s}", .{ if (w.end == 0) "" else ", ", dollars(&value, v.limits.max_cost_microusd) });
     if (v.announce.contains(.time)) try w.print("{s}time limit {s}", .{ if (w.end == 0) "" else ", ", duration(&value, v.limits.timeout_ms.?) });
     const note = if (v.note_file) " Before you stop, write a handoff to $HANU_NOTE_FILE: progress, remaining work, next step, pitfalls." else "";
-    return a.print("[host: {s} reached. Finishing may be cheaper than restarting; decide whether to wrap up or continue.{s}]", .{ w.buffered(), note });
+    const workers = if (v.announce.contains(.cost)) " Includes workers." else "";
+    return a.print("[host: {s} reached. Finishing may be cheaper than restarting; decide whether to wrap up or continue.{s}{s}]", .{ w.buffered(), workers, note });
 }
 
 /// Seal only new receipts. Historical output (including its meter) is data.
