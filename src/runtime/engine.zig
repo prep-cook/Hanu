@@ -78,6 +78,10 @@ pub const taskCli = Store.Handoff.cli;
 pub const taskRequest = m.task.request;
 pub const Identity = Store.Identity;
 pub const inspectIdentity = Store.inspectIdentity;
+pub const checkEnvironment = Store.checkEnvironment;
+pub const ForkFailure = Store.ForkFailure;
+pub const fork = Store.fork;
+pub const worktreeRoot = project_instructions.worktreeRoot;
 pub const fingerprint = exec.snapshot.fingerprint;
 pub const baseEnvironment = exec.snapshot.baseEnvironment;
 
@@ -325,8 +329,13 @@ retry_buf: [160]u8 = undefined,
 provider_error: ?[]const u8 = null,
 budget: m.Budget,
 
+pub fn baseHash(a: A, base: *const std.process.Environ.Map, identity: Identity, legacy: ?m.BlobHash) !m.BlobHash {
+    if (identity.env_hash_version == 1) return legacy orelse error.BaseEnvironmentMismatch;
+    return fingerprint(a, base);
+}
+
 pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd: []const u8, opts: Options, resuming: bool, observer: Observer) !Runtime {
-    const hash = if (opts.identity.env_hash_version == 1) opts.legacy_hash orelse return error.BaseEnvironmentMismatch else try fingerprint(a, base);
+    const hash = try baseHash(a, base, opts.identity, opts.legacy_hash);
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
     const git = exec.gitLaunch(ar.allocator(), io, base, cwd) catch m.GitLaunch{};
@@ -4211,4 +4220,37 @@ test "the plan file is read only from a regular file, never through a symlink" {
     try tmp.dir.deleteFile(t.io, todo_file);
     try tmp.dir.writeFile(t.io, .{ .sub_path = todo_file, .data = "- [>] plan\n" });
     try t.expectEqualStrings("- [>] plan\n", readPlan(t.io, tmp.dir, &buf));
+}
+
+test "a fork retains lineage usage but starts with a fresh cache key and run limits" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var failure: ForkFailure = .{};
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const src = try tmp.dir.createDirPathOpen(t.io, ledgerOpts.session_id, .{});
+    defer src.close(t.io);
+    const env = std.process.Environ.Map.init(t.allocator);
+    var source = try init(t.allocator, t.io, src, &env, "/", ledgerOpts, false, .{});
+    defer source.deinit();
+    const g = try source.session.begin(ar.allocator(), .human);
+    _ = try source.session.commit(g, &.{.{ .model_turn = .{ .usage = .{ .input = 12, .cost_microusd = 50 } } }}, 1);
+    var opts = ledgerOpts;
+    opts.limits = .{ .hard = true, .max_turns = 1, .max_cost_microusd = 1 };
+    opts.session_id = try inventory.newId(ar.allocator(), t.io);
+    const copy = try tmp.dir.createDirPathOpen(t.io, opts.session_id, .{});
+    defer copy.close(t.io);
+    try fork(t.allocator, t.io, src, ledgerOpts.session_id, copy, &failure);
+    var child = try init(t.allocator, t.io, copy, &env, "/", opts, true, .{});
+    defer child.deinit();
+    try t.expect(!std.mem.eql(u8, child.opts.session_id, source.opts.session_id));
+    try t.expectEqualStrings(opts.session_id, child.link.opts.session_id.?);
+    try t.expectEqualStrings(source.opts.session_id, child.session.meta.fork.?.session);
+    try t.expectEqual(1, child.session.meta.usage.turn);
+    try t.expectEqual(50, child.session.meta.usage.cost_microusd.?);
+    const limits = child.limitView(child.costs());
+    try t.expectEqual(0, limits.own.turns);
+    try t.expectEqual(0, limits.total_cost_microusd.?);
+    try t.expect(limits.announce.count() == 0);
 }

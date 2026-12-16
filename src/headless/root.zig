@@ -19,6 +19,8 @@ pub const Launch = struct {
     handoff_dir: ?[]const u8 = null,
     handoff_note: bool = false,
     resumed: bool = false,
+    forked_from: ?[]const u8 = null,
+    started: ?*bool = null,
     prompt: ?[]const u8 = null,
     json: bool = false,
     in: Io.File = Io.File.stdin(),
@@ -30,7 +32,7 @@ pub fn startCode(err: anyerror) u8 {
     return switch (err) {
         error.MissingCredential => 77,
         error.BudgetExhausted => 3,
-        error.InvalidCommand, error.TuiOnly, error.CostUnenforceable => 2,
+        error.InvalidCommand, error.TuiOnly, error.CostUnenforceable, error.InvalidRunLimit, error.CrossWorktree => 2,
         else => 1,
     };
 }
@@ -909,12 +911,14 @@ fn drive(c: *Controller, launch: Launch, control: ?rt.Command, mask: *const posi
 }
 
 pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, cwd: []const u8, opts: rt.Options, launch: Launch) !u8 {
-    var started = false;
-    return runSession(gpa, io, dir, env, cwd, opts, launch, &started) catch |err| {
+    var local = false;
+    const started = launch.started orelse &local;
+    return runSession(gpa, io, dir, env, cwd, opts, launch, started) catch |err| {
+        if (!started.* and launch.forked_from != null) return err;
         if (err == error.WriteFailed or err == error.BaseEnvironmentMismatch or
-            (!started and launch.resumed and err == error.RecordHashMismatch)) return err;
+            (!started.* and launch.resumed and err == error.RecordHashMismatch)) return err;
         std.log.warn("{t}", .{err});
-        if (!started and launch.json) {
+        if (!started.* and launch.json) {
             try writeStartError(launch.out, err);
             return startCode(err);
         }
@@ -1007,7 +1011,6 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
                 if (node.kind == .context_edit) try restored.append(a, .{ .node = node.id, .summary = try engine.session.editSummary(node.id) });
             }
         }
-        started.* = true;
         if (launch.json) {
             try launch.out.print("{f}\n", .{std.json.fmt(.{ .start = .{
                 .schema = schema,
@@ -1018,7 +1021,7 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
                 .cwd = cwd,
                 .role = opts.identity.role,
                 .resumed = launch.resumed,
-                .forked_from = null,
+                .forked_from = launch.forked_from,
                 .head = @backingInt(meta.head),
                 .branch = meta.branch,
                 .branches = meta.branches,
@@ -1048,6 +1051,7 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
             try launch.err.flush();
         }
     }
+    started.* = true;
     if (opts.limits.max_turns == 0 or opts.limits.max_cost_microusd == 0 or opts.limits.timeout_ms == 0) try engine.observeLimits(!c.active);
     try View.emit(&view, .{ .cwd = engine.session.meta.cwd });
     try View.emit(&view, .{ .status = .idle });
