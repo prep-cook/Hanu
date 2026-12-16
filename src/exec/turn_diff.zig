@@ -10,6 +10,12 @@ const Diff = @This();
 const Str = []const u8;
 const eq = std.mem.eql;
 const Paths = std.StringArrayHashMapUnmanaged(void);
+const Sample = struct {
+    cached_side: Str,
+    crlf: bool = false,
+    ident: bool = false,
+    nul: bool = false,
+};
 const max_file = 1024 * 1024;
 const max_files = 200;
 const max_dirty = 1024;
@@ -28,7 +34,7 @@ parent: Io.Dir,
 dir: Io.Dir,
 tree: Str = "",
 oversized: Paths = .empty,
-cached_side: std.StringArrayHashMapUnmanaged(Str) = .empty,
+samples: std.StringArrayHashMapUnmanaged(Sample) = .empty,
 autocrlf: bool = false,
 
 /// All bytes belong to the caller's arena. Call deinit even if finish is skipped.
@@ -197,11 +203,11 @@ pub const Scan = struct {
         };
         s.excludes_file = std.mem.trimEnd(u8, excludes, "\n");
         if (!handoff) {
-            const crlf = s.run(cwd, &.{ "config", "--get", "core.autocrlf" }, .{}) catch |err| switch (err) {
+            const crlf = s.run(cwd, &.{ "config", "--type=bool-or-str", "--get", "core.autocrlf" }, .{}) catch |err| switch (err) {
                 error.GitProbeFailed => "",
                 else => return err,
             };
-            s.autocrlf = crlf.len != 0 and !std.ascii.eqlIgnoreCase(crlf, "false\n");
+            s.autocrlf = eq(u8, crlf, "true\n") or std.ascii.eqlIgnoreCase(crlf, "input\n");
         }
         s.source = try s.env.clone(a);
         try s.env.put("GIT_CONFIG_NOSYSTEM", "1");
@@ -281,15 +287,25 @@ pub const Scan = struct {
         return f;
     }
 
-    fn copy(s: *Scan, src: Io.File, st: Io.File.Stat, dst: Io.File) !void {
-        var buf: [64 * 1024]u8 = undefined;
+    fn copy(s: *Scan, src: Io.File, st: Io.File.Stat, dst: Io.File, sample: ?*Sample) !void {
+        var buf: [64 * 1024 + 3]u8 = undefined;
+        var tail: usize = 0;
         var offset: u64 = 0;
         while (offset < st.size) {
             try s.check();
-            const chunk = buf[0..@min(buf.len, st.size - offset)];
+            const chunk = buf[tail..][0..@min(64 * 1024, st.size - offset)];
             if (try src.readPositionalAll(s.io, chunk, offset) != chunk.len) return error.FileChanged;
             try dst.writeStreamingAll(s.io, chunk);
             offset += chunk.len;
+            if (sample) |raw| {
+                // Keep enough overlap for a CRLF or $Id: across a read boundary.
+                const bytes = buf[0 .. tail + chunk.len];
+                raw.crlf = raw.crlf or std.mem.find(u8, bytes, "\r\n") != null;
+                raw.ident = raw.ident or std.mem.find(u8, bytes, "$Id:") != null;
+                raw.nul = raw.nul or std.mem.findScalar(u8, bytes, 0) != null;
+                tail = @min(3, bytes.len);
+                @memmove(buf[0..tail], bytes[bytes.len - tail ..]);
+            }
         }
         const end = try src.stat(s.io);
         if (st.size != end.size or !st.ctime.compare(.eq, end.ctime)) return error.FileChanged;
@@ -306,7 +322,7 @@ pub const Scan = struct {
         const st = try src.stat(s.io);
         const dst = try dir.createFile(s.io, dest, .{ .exclusive = true });
         defer dst.close(s.io);
-        try s.copy(src, st, dst);
+        try s.copy(src, st, dst, null);
         try dst.setTimestamps(s.io, .{ .modify_timestamp = .{ .new = st.mtime } });
     }
 
@@ -320,7 +336,7 @@ pub const Scan = struct {
 
     const Entry = struct { path: Str, mode: Str };
 
-    fn stage(s: *Scan, d: *Diff, root: Io.Dir, path: Str, name: Str, total: *u64) !?Str {
+    fn stage(s: *Scan, d: *Diff, root: Io.Dir, path: Str, name: Str, total: *u64, sample: *Sample) !?Str {
         const io = s.io;
         var parent = root;
         defer if (parent.handle != root.handle) parent.close(io);
@@ -354,12 +370,12 @@ pub const Scan = struct {
         const src = try openRegular(io, parent, leaf);
         defer src.close(io);
         if ((try src.stat(io)).inode != st.inode) return error.FileChanged;
-        try s.copy(src, st, dst);
+        try s.copy(src, st, dst, sample);
         return if (st.permissions.toMode() & 0o100 != 0) "100755" else "100644";
     }
 
     fn snapshot(s: *Scan, d: *Diff, name: Str) !Str {
-        d.autocrlf = d.autocrlf or s.autocrlf;
+        if (eq(u8, name, "start")) d.autocrlf = s.autocrlf;
         const rows = try s.status(d, null);
         if (rows.len != 0 and rows[rows.len - 1] != 0) return error.InvalidGitOutput;
         try s.env.put("GIT_INDEX_FILE", try s.a.print("{s}/{s}", .{ d.path, name }));
@@ -387,9 +403,10 @@ pub const Scan = struct {
                 continue;
             }
             const number = try s.a.print("{d}", .{entries.items.len});
-            const mode = try s.stage(d, root, path, number, &total) orelse continue;
+            var sample: Sample = .{ .cached_side = if (eq(u8, name, "start")) "end" else "start" };
+            const mode = try s.stage(d, root, path, number, &total, &sample) orelse continue;
             // Only paths sampled on exactly one side need a conversion check.
-            if (!d.cached_side.swapRemove(path)) try d.cached_side.put(s.a, path, if (eq(u8, name, "start")) "end" else "start");
+            if (!eq(u8, mode, "120000") and !d.samples.swapRemove(path)) try d.samples.put(s.a, path, sample);
             try entries.append(s.a, .{ .path = path, .mode = mode });
         }
         var offset: usize = 0;
@@ -439,8 +456,10 @@ pub const Scan = struct {
             var cols = std.mem.splitScalar(u8, header, ' ');
             _ = cols.next();
             _ = cols.next();
-            for (0..2) |_| {
-                const oid = cols.next() orelse return error.InvalidGitOutput;
+            const old = cols.next() orelse return error.InvalidGitOutput;
+            const new = cols.next() orelse return error.InvalidGitOutput;
+            if (eq(u8, old, new)) _ = d.samples.swapRemove(path); // mode only
+            for ([_]Str{ old, new }) |oid| {
                 if (oid.len != s.oidLen()) return error.InvalidGitOutput;
                 if (std.mem.trim(u8, oid, "0").len == 0) continue;
                 try checks.writer.print("{s}\n", .{oid});
@@ -464,10 +483,13 @@ pub const Scan = struct {
                 if (size > max_file) f.reason = "file too large";
             }
             defer _ = temp.reset(.retain_capacity);
-            if (f.status == .M) {
-                if (d.cached_side.get(f.path)) |side| try probe.checkConversion(d, f.path, side);
+            if (f.reason != null) continue;
+            if (f.status == .M and try probe.mayConvert(d, f.path)) {
+                f.status = .unknown;
+                f.reason = "Git conversion";
+                continue;
             }
-            if (f.reason == null) try probe.content(d, tree, f, &budget);
+            try probe.content(d, tree, f, &budget);
         }
         if (lines.next() != null) return error.InvalidGitOutput;
         for (d.oversized.keys()) |path| {
@@ -496,20 +518,36 @@ pub const Scan = struct {
 
     // A stat cache hit on just one side can compare a clean pointer to its
     // unchanged checkout. Reject ambiguous conversions without running a filter.
-    fn checkConversion(s: *Scan, d: *Diff, path: Str, side: Str) !void {
-        if (d.autocrlf) return error.UnsafeConversion;
+    fn mayConvert(s: *Scan, d: *Diff, path: Str) !bool {
+        const sample = d.samples.get(path) orelse return false;
         // The attributes themselves can change between endpoints. Consult the
         // private index that supplied the cached blob, not today's worktree.
         var cached = s.*;
         cached.env = try s.env.clone(s.a);
-        try cached.env.put("GIT_INDEX_FILE", try s.a.print("{s}/{s}", .{ d.path, side }));
-        const attrs = try cached.run(d.path, &.{ "check-attr", "--cached", "-z", "filter", "text", "eol", "working-tree-encoding", "ident", "--", path }, .{});
-        var it = std.mem.tokenizeScalar(u8, attrs, 0);
-        while (it.next()) |_| {
-            _ = it.next() orelse return error.InvalidGitOutput;
+        try cached.env.put("GIT_INDEX_FILE", try s.a.print("{s}/{s}", .{ d.path, sample.cached_side }));
+        const attrs = cached.run(d.path, &.{ "check-attr", "--cached", "-z", "filter", "text", "eol", "working-tree-encoding", "ident", "--", path }, .{}) catch |err| switch (err) {
+            error.GitOutputTooLong, error.InvalidGitOutput => return true,
+            else => return err,
+        };
+        var it = std.mem.splitScalar(u8, attrs, 0);
+        var text: Str = "unspecified";
+        var eol = false;
+        while (it.next()) |attr_path| {
+            if (attr_path.len == 0) break;
+            const key = it.next() orelse return error.InvalidGitOutput;
             const value = it.next() orelse return error.InvalidGitOutput;
-            if (!eq(u8, value, "unspecified") and !eq(u8, value, "unset")) return error.UnsafeConversion;
+            if (eq(u8, key, "text")) text = value;
+            if (eq(u8, value, "unspecified") or eq(u8, value, "unset")) continue;
+            if (eq(u8, key, "filter")) return true;
+            if (eq(u8, key, "working-tree-encoding") and !std.ascii.eqlIgnoreCase(value, "UTF-8")) return true;
+            if (eq(u8, key, "ident") and sample.ident) return true;
+            if (eq(u8, key, "eol")) eol = true;
         }
+        if (!sample.crlf or eq(u8, text, "unset")) return false;
+        if (eq(u8, text, "set")) return true;
+        if (eq(u8, text, "auto")) return !sample.nul;
+        const autocrlf = if (eq(u8, sample.cached_side, "start")) d.autocrlf else s.autocrlf;
+        return eol or (autocrlf and !sample.nul);
     }
 
     fn content(s: *Scan, d: *Diff, tree: Str, f: *Files.File, budget: *usize) !void {

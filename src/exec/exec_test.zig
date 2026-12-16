@@ -728,7 +728,82 @@ test "turn diff and handoff run no repository helpers and leave .git byte-identi
     try t.expectEqualStrings(before, try r.shell(checksum));
 }
 
-test "turn diff cancels out unchanged bytes that need a clean filter" {
+fn expectTextEdit(file: m.TurnFiles.File, path: []const u8) !void {
+    try t.expectEqualStrings(path, file.path);
+    try t.expectEqual(.M, file.status);
+    try t.expectEqual(1, file.added);
+    try t.expectEqual(1, file.deleted);
+}
+
+fn editWithAttributes(attrs: []const u8, filtered: bool) !void {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.tmp.dir.writeFile(t.io, .{ .sub_path = ".gitattributes", .data = attrs });
+    try r.run(
+        \\echo before > edit.txt; echo before > other
+        \\touch -t 200001010000 edit.txt other; git add .; git commit -qm initial
+    );
+    const result = try r.change("echo after > edit.txt; echo after > other");
+    try t.expectEqual(.ok, result.state);
+    try t.expectEqual(2, result.files.len);
+    const edit = result.files[0];
+    if (filtered and edit.reason != null) {
+        try t.expectEqualStrings("edit.txt", edit.path);
+        try t.expectEqual(.unknown, edit.status);
+        try t.expectEqualStrings("Git conversion", edit.reason.?);
+    } else try expectTextEdit(edit, "edit.txt");
+    try expectTextEdit(result.files[1], "other");
+}
+
+test "turn diff counts ordinary edits with text=auto" {
+    try editWithAttributes("* text=auto\n", false);
+}
+
+test "turn diff counts ordinary edits with text eol=lf" {
+    try editWithAttributes("*.txt text eol=lf\n", false);
+}
+
+test "turn diff isolates a filter=lfs edit from other edits" {
+    try editWithAttributes("*.txt filter=lfs\n", true);
+}
+
+test "turn diff autocrlf avoids a false edit for unchanged CRLF bytes without hiding LF edits" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run(
+        \\git config core.autocrlf true
+        \\printf 'before\r\n' > crlf; echo before > lf
+        \\touch -t 200001010000 crlf lf; git add .; git commit -qm initial
+        \\test "$(git show :crlf)" = before
+    );
+    const files = (try r.change("touch crlf; echo after > lf")).files;
+    try t.expectEqual(2, files.len);
+    try t.expectEqualStrings("crlf", files[0].path);
+    try t.expectEqual(.unknown, files[0].status);
+    try t.expectEqualStrings("Git conversion", files[0].reason.?);
+    try expectTextEdit(files[1], "lf");
+}
+
+test "turn diff skips conversion checks for mode-only changes and -text files" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run(
+        \\git config core.autocrlf true
+        \\printf 'mode filter=ptr\nraw -text\n' > .gitattributes
+        \\echo before > mode; printf 'before\r\n' > raw
+        \\touch -t 200001010000 mode raw; git add .; git commit -qm initial
+    );
+    const files = (try r.change("chmod +x mode; printf 'after\\r\\n' > raw")).files;
+    try t.expectEqual(2, files.len);
+    try t.expectEqual(0, files[0].added);
+    try t.expectEqual(0, files[0].deleted);
+    try expectTextEdit(files[1], "raw");
+}
+
+test "turn diff never reports a clean pointer as an edit even if attributes change" {
     var r: Repo = undefined;
     try r.init();
     defer r.deinit();
@@ -736,12 +811,13 @@ test "turn diff cancels out unchanged bytes that need a clean filter" {
     for ([_][]const u8{ "touch f", "git rm -q .gitattributes; touch f" }) |change| {
         // Restore the stat-cache hit before each baseline.
         try r.run("touch -t 200001010000 f; git add f");
-        const result = r.change(change) catch |err| {
-            try t.expectEqual(error.UnsafeConversion, err);
-            try t.expectEqualStrings("snapshot failed", Diff.failure(err).reason.?);
-            continue;
-        };
-        for (result.files) |file| try t.expect(!mem.eql(u8, "f", file.path));
+        const result = try r.change(change);
+        for (result.files) |file| {
+            if (!mem.eql(u8, "f", file.path)) continue;
+            try t.expectEqual(.unknown, file.status);
+            try t.expectEqualStrings("Git conversion", file.reason.?);
+            try t.expect(file.added == null and file.deleted == null and file.hunks.len == 0);
+        }
     }
 }
 
