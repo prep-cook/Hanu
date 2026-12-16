@@ -261,11 +261,11 @@ dir: Io.Dir,
 blobs: Io.Dir,
 working: Io.Dir,
 journal: Io.File,
-resident: std.heap.ArenaAllocator,
+resident: std.ArrayList(std.heap.ArenaAllocator.State) = .empty,
 meta_mem: std.heap.ArenaAllocator,
 nodes: std.ArrayList(m.EventNode) = .empty,
 ends: std.ArrayList(m.NodeId) = .empty,
-turn_files: std.AutoHashMapUnmanaged(m.NodeId, TurnFiles) = .empty,
+turn_files: std.AutoHashMapUnmanaged(m.NodeId, void) = .empty,
 meta: Meta = .{
     .head = .root,
     .branch = "main",
@@ -307,7 +307,6 @@ fn handles(a: A, io: Io, parent: Io.Dir, mode: enum { create, recover, inspect }
         .journal = journal,
         .blobs = blobs,
         .working = working,
-        .resident = .init(a),
         .meta_mem = .init(a),
     };
 }
@@ -317,7 +316,8 @@ pub fn close(s: *Session) void {
     s.ends.deinit(s.gpa);
     s.nodes.deinit(s.gpa);
     s.meta_mem.deinit();
-    s.resident.deinit();
+    for (s.resident.items) |state| state.promote(s.gpa).deinit();
+    s.resident.deinit(s.gpa);
     s.working.close(s.io);
     s.blobs.close(s.io);
     s.journal.close(s.io);
@@ -584,13 +584,15 @@ fn scanJournal(s: *Session, a: A, until: ?m.NodeId, copy: ?Io.File) !Scan {
             if (len > max_record - line.items.len) return error.RecordTooLarge;
             try line.appendSlice(a, rest[0..len]);
             if (lf == null) break;
-            const r = Record.parse(s.resident.allocator(), line.items) catch |err| {
+            var record = std.heap.ArenaAllocator.init(s.gpa);
+            defer record.deinit();
+            const r = Record.parse(record.allocator(), line.items) catch |err| {
                 // Beyond the pinned tip only recognizable annotations belong to the fork.
                 if (trailing and err != error.OutOfMemory) return .{ .end = offset, .good = good };
                 return err;
             };
             if (trailing and r.nodes.len != 0) return .{ .end = offset, .good = good };
-            try s.ingest(r, line.items.len);
+            try s.ingest(&record, r, line.items.len);
             if (copy) |file| {
                 try file.writePositionalAll(s.io, line.items, good);
                 try file.writePositionalAll(s.io, "\n", good + line.items.len);
@@ -796,9 +798,12 @@ fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
     if (pending.len != 0) return error.UnclosedCalls;
 }
 
-fn ingest(s: *Session, r: Record, bytes: usize) !void {
+fn ingest(s: *Session, record: *std.heap.ArenaAllocator, r: Record, bytes: usize) !void {
     try r.verify(s.gpa, bytes, s);
-    if (r.turn_files) |f| return s.turn_files.put(s.gpa, f.head, f);
+    if (r.turn_files) |f| return s.turn_files.put(s.gpa, f.head, {});
+    // Only node batches lend strings to the session tree.
+    try s.resident.append(s.gpa, record.state);
+    record.state = .init;
     try s.nodes.appendSlice(s.gpa, r.nodes);
     try s.checkNodes(r.nodes);
     try s.ends.append(s.gpa, r.nodes[r.nodes.len - 1].id);
@@ -811,7 +816,7 @@ pub fn appendTurnFiles(s: *Session, value: m.TurnFiles) !void {
     defer ar.deinit();
     const line = try TurnFiles.encode(ar.allocator(), value);
     const offset = try s.journal.length(s.io);
-    try s.ingest(try Record.parse(s.resident.allocator(), line), line.len);
+    try s.ingest(&ar, try Record.parse(ar.allocator(), line), line.len);
     errdefer {
         _ = s.turn_files.remove(value.head);
         s.repairTail(offset) catch {
@@ -873,7 +878,9 @@ fn publish(s: *Session, a: A, nodes: []const m.EventNode, proposed: Meta) !m.Bud
     const prepared = try s.preparePoint(a, next, snap);
     // Validate and reserve before any journal write. On uncertain I/O, stop instead of retrying effects.
     errdefer s.usable = false;
-    try s.ingest(try Record.parse(s.resident.allocator(), line), line.len);
+    var record = std.heap.ArenaAllocator.init(s.gpa);
+    defer record.deinit();
+    try s.ingest(&record, try Record.parse(record.allocator(), line), line.len);
     try s.writeLine(line, try s.journal.length(s.io));
     try s.point(prepared, snap);
     return snap.budget;

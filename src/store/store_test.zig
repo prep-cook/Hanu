@@ -2140,7 +2140,10 @@ test "turn files cap the whole encoded line and keep only complete entries" {
         const offset = try s.journal.length(t.io);
         try s.appendTurnFiles(.{ .head = head, .files = &files });
         try t.expect(try s.journal.length(t.io) - offset <= 65536 + 1);
-        const f = s.turn_files.get(head).?;
+        const sv = try S.inventory.peek(a, t.io, tmp.dir);
+        const e = try S.inventory.exportOf(a, "demo", &sv);
+        const f = e.changed_files[e.changed_files.len - 1];
+        try t.expectEqual(head, f.head);
         try t.expect(f.truncated);
         if (suffix.len == 0) try t.expectEqual(200, f.files.len) else try t.expect(f.files.len > 0 and f.files.len < 200);
         for (f.files, 0..) |file, i| try t.expectEqualStrings(files[i].path, file.path);
@@ -2272,4 +2275,27 @@ test "turn files still verify when inventory cannot read meta" {
     try t.expectEqual(0, sv.bad.len);
     try s.journal.writePositionalAll(t.io, try filesLine(a, head), try s.journal.length(t.io));
     try t.expect(!try S.inventory.stream(t.allocator, t.io, tmp.dir, &count));
+}
+
+test "turn files payloads do not stay resident after append or recovery" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var meter = t.FailingAllocator.init(t.allocator, .{});
+    const payload: [48 * 1024]u8 = @splat('a');
+    var head: m.NodeId = undefined;
+    var baseline: usize = undefined;
+    {
+        var s = try S.create(meter.allocator(), t.io, tmp.dir, .{}, init(), .agent);
+        defer s.close();
+        head = (try s.commit(try s.begin(ar.allocator(), .human), &turn, 1)).head;
+        baseline = meter.allocated_bytes - meter.freed_bytes;
+        try s.appendTurnFiles(.{ .head = head, .state = .unavailable, .reason = &payload });
+        try t.expect(meter.allocated_bytes - meter.freed_bytes < baseline + payload.len);
+    }
+    var copy = try S.recover(meter.allocator(), t.io, tmp.dir, .{}, init().base_env_hash, .{});
+    defer copy.close();
+    try t.expect(copy.turn_files.contains(head));
+    try t.expect(meter.allocated_bytes - meter.freed_bytes < baseline + payload.len);
 }
