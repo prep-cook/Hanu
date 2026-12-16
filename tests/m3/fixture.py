@@ -1,6 +1,6 @@
 """Black-box helpers. Refuse to start without a disposable Linux sandbox."""
 import base64, collections, errno, fcntl, hashlib, http.server, json, os, pathlib, pty, select, signal
-import socket, struct, subprocess, termios, threading, time, traceback, unicodedata, zlib
+import shutil, socket, struct, subprocess, termios, threading, time, traceback, unicodedata, zlib
 
 P = pathlib.Path
 project, records = P('/tmp/project'), P('/tmp/records')
@@ -429,10 +429,15 @@ class Screen:
 
 
 class Terminal:
-    def __init__(self, name, args=()):
+    """Hanu on a PTY. With shell=True an interactive bash starts it as a job in its own
+    process group, and pid is the shell's."""
+    prompt = b'M3-SHELL$ '
+
+    def __init__(self, name, args=(), shell=False):
         self.raw = bytearray()
         self.screen = Screen(32, 110)
         self.exited = self.closed = False
+        self.shell = shell
         self.log = (records / (name + '.pty')).open('wb')
         try:
             self.pid, self.fd = pty.fork()
@@ -443,10 +448,16 @@ class Terminal:
             try:
                 os.chdir(project)
                 fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 32, 110, 0, 0))
+                if shell:
+                    os.environ['PS1'] = self.prompt.decode()
+                    os.execv(shutil.which('bash'), ['bash', '--norc', '--noprofile', '-i'])
                 os.execv(exe, ['hanu', *args])
             finally:
                 os._exit(127)
         try:
+            if shell:
+                self.until(0, [self.prompt])
+                os.write(self.fd, ' '.join([exe, *args]).encode() + b'\r')
             self.until(0, [self.osc('idle')])
             self.pump(.08)
         except BaseException:
@@ -544,6 +555,10 @@ class Terminal:
             at = len(self.raw)
             os.write(self.fd, b'\x03\x03')
             self.until(at, [b'hanu session log '])
+            if self.shell:
+                # The shell exits with Hanu's status.
+                self.until(at, [self.prompt])
+                os.write(self.fd, b'exit\r')
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 pid, status = os.waitpid(self.pid, os.WNOHANG)
