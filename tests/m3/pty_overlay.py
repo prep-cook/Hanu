@@ -7,7 +7,7 @@ from fixture import Lab, Terminal, answer, complete, exe, locate, outputs, proje
 
 def main():
     setup()
-    cases={'bounded':check_bounded,'links':check_links,'selection':check_selection,'hierarchy':check_hierarchy,'reflow':check_reflow}
+    cases={'bounded':check_bounded,'links':check_links,'selection':check_selection,'hierarchy':check_hierarchy,'reflow':check_reflow,'diff':check_diff}
     for name in sys.argv[1:] or cases:
         cases[name]()
 
@@ -683,6 +683,63 @@ def check_reflow():
         text = check(36, 120, False)
         assert all(len(re.findall(rf'(?<!\w)b{n:02d}(?!\w)', text)) == 1 for n in range(48)), text
     print('PTY reflow: width changes and a shorter screen reprint the transcript once while a turn streams; a taller screen keeps it', flush=True)
+
+
+
+def check_diff():
+    """A turn's files follow its summary once. The image has no Git: a probe that never answers
+    passes its 2 s deadline, the turn still ends on time, and the files row says why it is
+    missing, live and again from the journal on resume."""
+    git, probes = pathlib.Path(exe).with_name('git'), pathlib.Path('/tmp/git-probes')
+    # Launch probes fail at once; the turn's scan starts with --git-path and hangs.
+    git.write_text('#!/bin/bash\nif [[ $* == *--git-path* ]]; then echo $$ >> /tmp/git-probes; exec sleep 60; fi\nexit 1\n')
+    git.chmod(0o755)
+    def killed():
+        # Hanu kills and reaps the probe at its deadline.
+        pids = probes.read_text().split() if probes.exists() else []
+        def gone(pid):
+            try: os.kill(int(pid), 0)
+            except ProcessLookupError: return True
+            return False
+        return pids and all(gone(pid) for pid in pids)
+    def reply(b, i, c):
+        if i == 1:
+            # The first call waits for the scan baseline to finish, as Git normally does.
+            wait(killed, 'probe deadline', timeout=20)
+            time.sleep(.5)
+            return [complete('1', tool('one', 'echo ONE'), tool('two', 'echo TWO'))], False
+        return [complete(str(i), answer('DIFF-DONE'))], False
+    def sessions(): return set(pathlib.Path('/tmp/data/hanu/sessions').glob('*/*/meta.json'))
+    prior = sessions()
+    (project / '.git').mkdir()
+    try:
+        with Lab('diff', reply):
+            with Terminal('diff') as term:
+                at = term.submit('edit', timeout=30)
+                term.until(at, [b'Diff unavailable (timeout)'])
+                term.until(term.raw.index(b'Diff unavailable (timeout)', at), [b'\x1b[?2026l'])
+                h = term.screen.history()
+                summary = [i for i, row in enumerate(h) if '2 tool calls · ' in row]
+                diff = [i for i, row in enumerate(h) if row.strip() == 'Diff unavailable (timeout)']
+                assert len(summary) == 1 and len(diff) == 1 and summary[0] < diff[0], h
+                assert h[diff[0]].startswith('  Diff') and not h[diff[0] - 1].strip(), h
+                assert h.index(next(row for row in h if 'DIFF-DONE' in row)) < summary[0], h
+            meta, = sessions() - prior
+            sd = meta.parent
+            record = json.loads((sd / 'session.jsonl').read_bytes().splitlines()[-1])['turn_files']
+            assert record['state'] == 'unavailable' and record['reason'] == 'timeout', record
+            with Terminal('diff-resume', ['--resume', sd.name]) as term:
+                term.until(0, [b'Diff unavailable (timeout)'])
+                term.until(term.raw.index(b'Diff unavailable (timeout)'), [b'\x1b[?2026l'])
+                h = term.screen.history()
+                done = [i for i, row in enumerate(h) if 'DIFF-DONE' in row]
+                diff = [i for i, row in enumerate(h) if row.strip() == 'Diff unavailable (timeout)']
+                assert len(done) == 1 and len(diff) == 1 and done[0] < diff[0], h
+    finally:
+        (project / '.git').rmdir()
+        git.unlink()
+        probes.unlink(missing_ok=True)
+    print('PTY diff: a timed out scan shows once after the summary, live and on resume', flush=True)
 
 
 if __name__=='__main__':main()
