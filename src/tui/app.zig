@@ -149,6 +149,9 @@ tty: *v.Tty,
 /// after Ctrl+Z the loop takes it again (`reacquire`) once this process group
 /// owns it, and until then does no terminal I/O.
 held: bool = false,
+/// Ctrl+Z handed the region back and `fg` has not started a new one: where
+/// its rows are now is unknown, so teardown paints none of it.
+stale: bool = false,
 /// SIGHUP: the terminal may be gone or not reading, so no write may block.
 hung_up: bool = false,
 // The inline region on the primary screen, and where vaxis left the cursor
@@ -1689,7 +1692,7 @@ fn finishScreen(s: *App) void {
 /// current size and reprint, as a frame would.
 fn finishTo(s: *App, w: *Io.Writer, rows: u16, cols: u16) !void {
     // A start that failed before the region began left nothing on screen.
-    if (s.region.rows == 0) return;
+    if (s.region.rows == 0 or s.stale) return;
     if (s.terminal.state.alt_screen) s.leaveOverlay(w, rows, cols) catch {};
     if (rows != 0 and cols != 0 and s.region.change(rows, cols) != .none) {
         try s.region.reprint(s.terminal, w, rows, cols);
@@ -1774,6 +1777,7 @@ fn acquire(s: *App) !void {
 /// once this process group owns it.
 fn pause(s: *App) void {
     s.release();
+    s.stale = true;
     posix.raise(.TSTP) catch {};
     s.repaint = true;
 }
@@ -1794,6 +1798,7 @@ fn reacquire(s: *App) !void {
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     try s.region.start(s.terminal, s.tty.writer(), size.rows, size.cols, if (caret) |c| c[0] else null);
+    s.stale = false;
     // release told hc `clear`; the next frame repeats the current state.
     try s.view.emitStatus();
     s.repaint = true;
@@ -4439,6 +4444,67 @@ test "SIGTERM pending when the job comes back wins over a join, the reacquisitio
     const bytes = w.buffered()[from..];
     try t.expect(std.mem.find(u8, bytes, v.ctlseqs.cursor_position_request) != null);
     try t.expect(std.mem.find(u8, bytes, v.ctlseqs.sync_set) == null);
+}
+
+test "resized while stopped, then SIGTERM during fg's caret query: teardown restores the modes and paints nothing of the old region" {
+    const t = std.testing;
+    if (comptime !@hasField(v.Tty, "pipe_write")) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    const saved = capture(&tty, try a.alloc(u8, 256 * 1024));
+    defer tty.writer().* = saved;
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, tty.writer());
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.region.deinit();
+    defer s.stop();
+    r.observer = s.observer();
+    s.terminal = &vx;
+    s.tty = &tty;
+    s.held = true;
+    s.wake_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer for (s.wake_fds) |fd| Io.Threaded.closeFd(fd);
+    const signals = Signals.arm(s.wake_fds[1]);
+    defer signals.disarm();
+    const ignore: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.IGN }, .mask = if (builtin.os.tag.isDarwin()) 0 else posix.sigemptyset(), .flags = 0 };
+    var old: posix.Sigaction = undefined;
+    posix.sigaction(.TSTP, &ignore, &old);
+    defer posix.sigaction(.TSTP, &old, null);
+    const w = tty.writer();
+    try s.region.start(&vx, w, 40, 80, 0);
+    try publishTurn(&s.view);
+    try s.paint(a, w, 40, 80, null);
+    s.pause();
+    // Resized while stopped. The test terminal always reports 40x80, so the
+    // region records the other size.
+    s.region.rows = 30;
+    s.region.cols = 60;
+    const Late = struct {
+        fn run(io: Io) void {
+            io.sleep(.fromMilliseconds(100), .awake) catch {};
+            posix.raise(.TERM) catch {};
+        }
+    };
+    var late = try t.io.concurrent(Late.run, .{t.io});
+    defer late.await(t.io);
+    // fg: the caret query gets no reply before SIGTERM.
+    try s.loop(null);
+    try t.expect(s.quitting and s.held);
+    const from = w.end;
+    s.release();
+    const bytes = w.buffered()[from..];
+    try t.expect(std.mem.find(u8, bytes, v.ctlseqs.bp_reset) != null);
+    try t.expect(std.mem.find(u8, bytes, "\x1b[3J") == null);
+    try t.expect(std.mem.find(u8, bytes, "done.") == null);
 }
 
 test "disarm waits for a handler that has taken the wake descriptor" {
