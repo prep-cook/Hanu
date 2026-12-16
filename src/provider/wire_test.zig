@@ -5,6 +5,55 @@ const c = @import("codec.zig");
 const ws = @import("wire_ws.zig");
 const sse = @import("wire_sse.zig");
 
+fn expectFrames(input: []const u8, expected: []const sse.Frame) !void {
+    for (0..input.len + 1) |split| {
+        errdefer std.debug.print("SSE split at byte {d}\n", .{split});
+        var buf: [256]u8 = undefined;
+        var r = t.Reader.init(&buf, &.{ .{ .buffer = input[0..split] }, .{ .buffer = input[split..] } });
+        var frames: sse.Frames = .{};
+        defer frames.deinit(t.allocator);
+        for (expected) |frame| try t.expectEqualDeep(frame, try frames.next(t.allocator, &r.interface));
+        try t.expectError(error.EndOfStream, frames.next(t.allocator, &r.interface));
+    }
+}
+
+test "SSE: strip a UTF-8 BOM only at stream start" {
+    try expectFrames("\xef\xbb\xbfevent: start\ndata: \xef\xbb\xbfhi\n\n", &.{
+        .{ .event = "start", .data = "\xef\xbb\xbfhi" },
+    });
+}
+
+test "SSE: CRLF and bare CR delimit named events at every byte split" {
+    const input = "\xef\xbb\xbfevent:first\r\ndata: café\r\n: ping\r\ndata: ☕\r\n\r\n" ++
+        "event: second\rdata: two\r\r\rdata: three\n\n";
+    try expectFrames(input, &.{
+        .{ .event = "first", .data = "café\n☕" },
+        .{ .event = "second", .data = "two" },
+        .{ .event = null, .data = "three" },
+    });
+}
+
+test "SSE: join empty and multiline data, keep the last event name" {
+    try expectFrames("event: old\ndata\ndata:  x:y\nevent: new\ndata:\n\nevent: old\nevent:\ndata:\n\n", &.{
+        .{ .event = "new", .data = "\n x:y\n" },
+        .{ .event = null, .data = "" },
+    });
+}
+
+test "SSE: comments and blank keep-alives never dispatch or leak event names" {
+    try expectFrames(": ping\n\n\nevent: unused\n\ndata: one\n\nevent: next\n: ping\ndata: two\n\ndata: unfinished\n", &.{
+        .{ .event = null, .data = "one" },
+        .{ .event = "next", .data = "two" },
+    });
+}
+
+test "SSE: [DONE] is ordinary data" {
+    try expectFrames("data: [DONE]\n\ndata: after\n\n", &.{
+        .{ .event = null, .data = "[DONE]" },
+        .{ .event = null, .data = "after" },
+    });
+}
+
 test "SSE: multi-line completion and usage, not status code or EOF" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -12,9 +61,10 @@ test "SSE: multi-line completion and usage, not status code or EOF" {
     var frames: sse.Frames = .{};
     defer frames.deinit(t.allocator);
     var r = Io.Reader.fixed(": one\r\n\r\nevent: response.completed\r\ndata: {\"type\":\"response.completed\",\r\ndata: \"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\r\n\r\n");
-    try t.expectEqual(@as(u64, 2), (try st.feed(try frames.next(t.allocator, &r))).completed.usage.input_tokens);
+    const data = try c.sseData(try frames.next(t.allocator, &r));
+    try t.expectEqual(@as(u64, 2), (try st.feed(data)).completed.usage.input_tokens);
     var eof = Io.Reader.fixed("data: [DONE]\n\n");
-    try t.expectError(error.IncompleteResponse, frames.next(t.allocator, &eof));
+    try t.expectError(error.IncompleteResponse, c.sseData(try frames.next(t.allocator, &eof)));
     var bad: c.Stream = .{ .arena = ar.allocator() };
     try t.expectError(error.MissingUsage, bad.feed("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}"));
 }
@@ -81,7 +131,7 @@ fn fuzz(_: void, s: *t.Smith) !void {
     var chunked: sse.Frames = .{};
     defer chunked.deinit(t.allocator);
     var expected: [69]u8 = undefined;
-    try t.expectEqualSlices(u8, try std.fmt.bufPrint(&expected, "{s}\ntail", .{hex}), try chunked.next(t.allocator, &rr.interface));
+    try t.expectEqualSlices(u8, try std.fmt.bufPrint(&expected, "{s}\ntail", .{hex}), (try chunked.next(t.allocator, &rr.interface)).data);
 }
 
 // Fix the domain clock and recorded tool outcome: the only varied input is the byte carrier.
@@ -142,7 +192,7 @@ test "fragmented WS plus Ping and chunked multiline SSE yield identical EventTre
         var stream: c.Stream = .{ .arena = a };
         var pings: usize = 0;
         const final = while (true) {
-            const msg = if (wire == .sse) try sf.next(a, &r.interface) else switch (try wf.next(a, &r.interface)) {
+            const msg = if (wire == .sse) try c.sseData(try sf.next(a, &r.interface)) else switch (try wf.next(a, &r.interface)) {
                 .text => |p| p,
                 .ping => {
                     pings += 1;
@@ -193,7 +243,7 @@ test "fragmented WS plus Ping and chunked multiline SSE yield identical EventTre
 }
 
 const tr = @import("transport.zig");
-const Stall = enum { silent, keepalive, partial, cancel };
+const Stall = enum { silent, keepalive, partial, cancel, done, partial_done };
 
 fn sawDelta(ptr: *anyopaque, _: c.Notice) void {
     const ready: *Io.Event = @ptrCast(@alignCast(ptr));
@@ -241,7 +291,7 @@ fn stalledExchange(wire: c.Wire, stall: Stall) !void {
         try w.flush();
     }
     const start = Io.Clock.awake.now(io);
-    if (stall == .partial or stall == .cancel) {
+    if (stall == .partial or stall == .partial_done or stall == .cancel) {
         // A real delta extends the deadline; subsequent silence must still expire.
         if (stall == .partial) try io.sleep(.fromMilliseconds(220), .awake);
         const delta = "{\"type\":\"response.output_text.delta\",\"delta\":\"draft\"}";
@@ -249,6 +299,10 @@ fn stalledExchange(wire: c.Wire, stall: Stall) !void {
         try w.flush();
         try ready.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
         if (stall == .cancel) _ = try job.cancel(io);
+    }
+    if (stall == .done or stall == .partial_done) {
+        try w.writeAll("data: [DONE]\n\ndata: invalid\n\n");
+        try w.flush();
     }
     // Require client teardown, not just a returned error or a server-side EOF.
     var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN }};
@@ -273,14 +327,24 @@ fn stalledExchange(wire: c.Wire, stall: Stall) !void {
         try t.expect(elapsed < 1000 and decision == .canceled);
         return;
     }
-    try t.expect(failure.why.kind == .drop and !failure.why.handshake);
-    if (stall == .partial) {
-        try t.expect(elapsed >= 580 and decision == .incomplete);
+    try t.expectEqual(.drop, failure.why.kind);
+    try t.expect(!failure.why.handshake);
+    if (stall == .partial or stall == .partial_done) {
+        if (stall == .partial) try t.expect(elapsed >= 580);
+        try t.expect(decision == .incomplete);
         try t.expectEqualStrings("draft", failure.partial.assistant_text);
         try t.expect(failure.partial.status == .incomplete);
         try t.expect(budget.failed(.{ .retry_on_midstream_drop = true }, failure.why, false, 0) == .retry);
         try t.expect(budget.failed(.{ .retry_on_midstream_drop = true }, failure.why, true, 0) == .incomplete);
-    } else try t.expect(elapsed >= 350 and decision == .retry);
+    } else {
+        if (stall != .done) try t.expect(elapsed >= 350);
+        try t.expect(decision == .retry);
+    }
+}
+
+test "Responses: early SSE [DONE] is a drop before and after partial output" {
+    try stalledExchange(.sse, .done);
+    try stalledExchange(.sse, .partial_done);
 }
 
 test "active exchange deadline: silence after SSE 200, comments and WS Pongs are not progress" {

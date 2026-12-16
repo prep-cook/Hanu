@@ -91,7 +91,7 @@ graph TB
 ### 1.1 Five Isomorphic Unifications & Sole Proven Performance Exemption
 
 - **Five isomorphic unifications**:
-  1. **WS and HTTP SSE**: 100% shared `provider/codec.zig` and `provider/segment.zig`; differences are confined to thin byte carriers (`wire_ws` / `wire_sse`).
+  1. **WS and HTTP SSE**: Responses uses the same JSON codec (`provider/codec.zig`) and retry policy (`provider/segment.zig`) over both transports. `wire_ws` and `wire_sse` handle framing.
   2. **TUI and Headless**: Share the exact same `L2.Runtime` and `L3.term_proto` (OSC 7501/7/2), with zero `if (is_tui)` branching in the core.
   3. **Forward progress / `ContextEdit` / `/rewind` / `--resume` / WS replay**: All converge on a single L0 pure function `materialize(tree, head)`.
   4. **Model `[meter ...]` and TUI footer / `/context`**: Two pure render views of the same `L0.Budget`, with cumulative totals from `MeterSnapshot`.
@@ -215,7 +215,11 @@ Headless handoffs use the same verified lineage and JSON/Markdown export rules. 
 
 ### 3.2 `hanu_provider`: OpenAI Responses, Local `cook-router`, Natural WS Segmentation & Unified Auto-Retry
 
-`codec.zig` handles Responses JSON; `wire_ws.zig` and `wire_sse.zig` handle only their respective framing. `transport.zig` owns connections, `previous_response_id`, and segment clocks; `segment.zig`'s `Link.roll` and `Budget.failed` are pure decisions. `prompt_cache_key` uses the session ID; transport fields never enter L0.
+`wire_sse.Frames.next` returns `{event?, data}`. It skips an initial UTF-8 BOM and accepts LF, CRLF and CR. A blank line ends the frame. If the frame has at least one `data` field, the reader returns the last event name and the `data` values joined with LF. It ignores comments and blank keep-alives.
+
+The reader passes `[DONE]` through as data. The Responses codec ignores the SSE event name and reads the event type from JSON. It treats `[DONE]` before a terminal event as a disconnect, not a successful completion.
+
+`transport.zig` owns connections, `previous_response_id`, and segment clocks; `segment.zig`'s `Link.roll` and `Budget.failed` are pure decisions. `prompt_cache_key` uses the session ID; transport fields never enter L0.
 
 Every publication of background results immediately resets the transport link before notifying observers. The next request performs a full replay: references are resolved via the lineage authorization table and sent strictly as `developer` items with a fixed caution and bounded metadata (`<= 1024 B` per item; never sending commands, raw branch names, cwd, or outputs). Actual user messages follow the history. Wave 3 auto-wake sends only closed history with `messages=[]`, no `previous_response_id` on WS, and identical semantics on SSE. It never fabricates user or note rows; if a provider rejects `developer`, Hanu reports an explicit error and disarms auto-wake rather than retrying under another role.
 
@@ -228,7 +232,7 @@ Every publication of background results immediately resets the transport link be
 
 **Phase determines retry/fallback behavior.** During an `auto` WS **upgrade handshake**, plain `400/404/426/501` or 3 consecutive transient handshake failures (including EOF before response headers or truncated headers) fall back to SSE within the same request budget; explicit `ws` never silently switches to SSE. For **HTTP POST**, plain `400` and `401/403/404/422` fail fast without fallback (named state-loss exceptions above still apply). Invalid headers, TLS initialization failures, and certificate verification failures never retry as transient disconnects.
 
-- **Request progress timeout**: After SSE receives success headers or WS sends a request, `300 s` without a decoded Responses event aborts the request under the disconnect rules below. Only decoded events reset the deadline — SSE comments and WS Ping/Pong do not. Immediately cancelable; distinct from whole-turn duration and inter-request `ws_idle_ttl_s`.
+- **Request progress timeout**: After SSE receives success headers or WS sends a request, `300 s` without a decoded Responses event aborts the request under the disconnect rules below. Only decoded API progress resets the deadline. SSE comments, blank lines and WS Ping/Pong do not. Immediately cancelable; distinct from whole-turn duration and inter-request `ws_idle_ttl_s`.
 - **Retryable**: Transport drop before first content, timeouts, HTTP `408/429/500/502/503/504/529`, transient errors such as `server_error`, and WS close codes `1001/1006/1011/1012/1013`. Mid-stream drops default to recording `incomplete`; only when `retry_on_midstream_drop` is explicitly enabled and no tool side effects have started may the half-turn be rolled back and retried.
 - **Backoff**: `max_attempts` counts from the initial attempt. Exponential delay `ms = min(max_delay_ms, initial_delay_ms × backoff_factor^(attempt−1))` with integer Full Jitter in `[0, ms]`; with `respect_retry_after`, floored by `Retry-After` (capped by `max_delay_ms`). Status remains `.working` while waiting, and the status line above the editor displays attempt count, reason, and countdown; cancel or `/retry off` interrupts waiting immediately.
 - **I/O ownership**: A single dedicated task owns WS reads and writes so frames are still serviced while Bash runs; sends Ping every `25 s`, replies Pong to Ping, and best-effort flushes a Close reply before reporting disconnect. SSE always sends full history without WS prefix dependence.
@@ -468,6 +472,7 @@ Token counts and `cost_microusd` cover this turn's attempts. Both `limit` and `r
 | **L2 background slots** | Reserved + active + unsettled `<= 4`, no wait queue | Command UTF-8 `<= 4096 B`, required `--timeout-s` (`1..86400`); `<= 16` ops/call, `<= 64`/batch, state/staging `<= 8/64 KiB` | Reserves `128 B` projection space per item; `<= 64 MiB` per archive (`256 MiB` concurrent max); 4 collector payloads = `192 KiB` (`240 KiB` incl. foreground), excluding snapshots, stacks, and historical archives |
 | **L1 `exec/sink`** | Collector payload (not process RSS) | `48 KiB` = 4 KiB head + 12 KiB tail + 32 KiB preview | Beyond `16 KiB` or `200` lines best-effort archives raw bytes; mailbox UTF-8 preview copies counted separately |
 | **L1 `exec/bash`** | Timeout / candidate `env_delta` | Default `120 s`, max `86400 s` / `64 KiB`, `512` entries | Timeout/cancel sends `SIGTERM(-pgid)`, escalates to `SIGKILL` and reaps; delta overflow **discards the entire candidate snapshot**, keeping the previous one without truncation |
+| **L1 `provider`** | Responses over SSE and WS | `1 MiB` per SSE line and per event payload, `16 MiB` of payloads per stream, `1,024` output items | Reject oversized input as a protocol error. SSE payload size includes the LF separators between `data` fields. |
 | **L1 `provider`** | WS soft/hard/idle/ping; retries | Defaults `45m/53m/8m/25s`; `max_attempts <= 64` (default `8`), `max_delay_ms <= 300000` (default `30000`) | Rolls segments at request boundaries only; handshake fallback, backoff, and fail-fast rules in §3.2 |
 | **L1 `store`** | Draft & final closed projection | `8 MiB` | Rejected drafts saved to `.rejected` (oversize drafts keep bounded read prefix); if original baseline + turn cannot fit, head does not advance (§2.2) |
 | **L3 `config`** | Skills index (not scan time limit) | `64` entries / `160` codepoints each | Sorted, deduplicated; `hanu skill list` warns on truncation |
