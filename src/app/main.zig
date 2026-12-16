@@ -326,7 +326,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
     };
     const cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
     if (has_tui and interactive) {
-        try @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{
+        const code = try @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{
             .theme = cfg.settings.theme,
             .started = &launch.started,
             .config_dir = cfg.config_dir,
@@ -336,7 +336,7 @@ fn runAgent(init: std.process.Init, args: []const [:0]const u8, parsed: cli.Args
             .flush_log = flushLog,
         }, out, args);
         try out.flush();
-        return 0;
+        return code;
     }
     return headless.run(init.gpa, init.io, dir, &base, cwd, opts, .{
         .version = @import("features").version,

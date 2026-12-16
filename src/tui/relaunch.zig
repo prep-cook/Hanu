@@ -62,25 +62,18 @@ pub fn argv(a: A, exe: []const u8, cwd: []const u8, args: []const []const u8, id
 /// Replace this process with `hanu ... --resume ID`, once the session has
 /// ended as /exit ends it: the runtime shut down, the terminal restored and
 /// the exit line printed. The environment, the API key included, carries over.
-/// When that fails, `stderr` says how to resume by hand.
-pub fn exec(gpa: A, io: Io, cwd: []const u8, args: []const [:0]const u8, id: []const u8, elsewhere: ?[]const u8, project: ?[]const u8, stderr: *Io.Writer) !void {
+/// Returns only on failure, which the caller reports.
+pub fn exec(gpa: A, io: Io, cwd: []const u8, args: []const [:0]const u8, id: []const u8, elsewhere: ?[]const u8, project: ?[]const u8) !void {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
-    const exe = std.process.executablePathAlloc(io, ar.allocator()) catch |err| return failed(stderr, err, id);
-    return execAs(ar.allocator(), io, exe, cwd, args, id, elsewhere, project, stderr);
+    const exe = try std.process.executablePathAlloc(io, ar.allocator());
+    return execAs(ar.allocator(), io, exe, cwd, args, id, elsewhere, project);
 }
 
-fn execAs(a: A, io: Io, exe: []const u8, cwd: []const u8, args: []const [:0]const u8, id: []const u8, elsewhere: ?[]const u8, project: ?[]const u8, stderr: *Io.Writer) !void {
+fn execAs(a: A, io: Io, exe: []const u8, cwd: []const u8, args: []const [:0]const u8, id: []const u8, elsewhere: ?[]const u8, project: ?[]const u8) !void {
     const words = try a.alloc([]const u8, args.len);
     for (words, args) |*w, arg| w.* = arg;
-    const err = std.process.replace(io, .{ .argv = try argv(a, exe, cwd, words, id, elsewhere, project) });
-    return failed(stderr, err, id);
-}
-
-fn failed(stderr: *Io.Writer, err: anytype, id: []const u8) @TypeOf(err) {
-    stderr.print("could not relaunch: {t} · hanu --resume {s}\n", .{ err, id }) catch {};
-    stderr.flush() catch {};
-    return err;
+    return std.process.replace(io, .{ .argv = try argv(a, exe, cwd, words, id, elsewhere, project) });
 }
 
 const testing = std.testing;
@@ -113,14 +106,13 @@ test "relaunch keeps every flag and replaces only what chose or started the sess
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "/opt/hanu", "-C", "/other/repo", "--resume", "next" }), try argv(a, "/opt/hanu", "/work/proj", &.{ "hanu", "-C", "proj", "advisor" }, "next", "/other/repo", null));
 }
 
-test "a relaunch that cannot start names the session to resume by hand" {
+test "a relaunch that cannot start or allocate returns the error" {
+    const args = [_][:0]const u8{ "hanu", "--theme", "light" };
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
-    var out = Io.Writer.Allocating.init(testing.allocator);
-    defer out.deinit();
-    const args = [_][:0]const u8{ "hanu", "--theme", "light" };
-    try testing.expectError(error.FileNotFound, execAs(ar.allocator(), testing.io, "/nonexistent/hanu", "/", &args, "next", null, null, &out.writer));
-    try testing.expectEqualStrings("could not relaunch: FileNotFound · hanu --resume next\n", out.written());
+    try testing.expectError(error.FileNotFound, execAs(ar.allocator(), testing.io, "/nonexistent/hanu", "/", &args, "next", null, null));
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, execAs(failing.allocator(), testing.io, "/nonexistent/hanu", "/", &args, "next", null, null));
 }
 
 test "relaunch names the checked project on the command line, never twice" {
