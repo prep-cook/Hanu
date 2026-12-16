@@ -6,7 +6,7 @@ Hanu is a terminal coding assistant for Linux and macOS whose model uses a singl
 
 **English** | [简体中文](README.zh-CN.md)
 
-Hanu follows FreeHand's single-tool philosophy and `omp`-style terminal interaction. Zig `0.17.x` builds a four-layer unidirectional DAG from the domain model, storage/transport/execution dataplanes, runtime and frontends. The inline terminal interface uses `libvaxis`; headless script mode shares the same session and execution runtime; interactive `advisor` sessions add four isolated background task slots with budgeted auto-wake. Philosophy, architecture and the full key reference are in [docs/en/DESIGN.md](docs/en/DESIGN.md).
+Hanu follows FreeHand's single-tool philosophy and `omp`-style terminal interaction. Zig `0.17.x` builds a four-layer unidirectional DAG from the domain model, storage/transport/execution dataplanes, runtime and frontends. The inline terminal interface uses `libvaxis`; headless script mode shares the same session and execution runtime; interactive `advisor` sessions add four isolated background task slots with budgeted auto-wake. See [philosophy](docs/en/design/0-philosophy.md#0-philosophy-feature-admission-gate--anti-bloat-red-lines), [architecture](docs/en/design/1-layers.md#1-strict-l0l3-layered-isomorphic-architecture-compile-time-locked-by-buildzig) and the [full key reference](docs/en/design/5.2-tui.md#52-single-authoritative-libvaxis-tui-no-pseudo-dual-mode-no-wrapper-shells).
 
 ## Build
 

@@ -31,7 +31,7 @@ tests/check.sh fast
 
 ## Rules
 
-- DESIGN is the contract. Update [docs/en/DESIGN.md](docs/en/DESIGN.md) in the same change as the behaviour. Layering and forbidden imports: section 1. Hard invariants: section 6. TUI: section 5.
+- DESIGN is the contract. Update [docs/en/DESIGN.md](docs/en/DESIGN.md) in the same change as the behaviour. Layering and forbidden imports: [§1](docs/en/design/1-layers.md#1-strict-l0l3-layered-isomorphic-architecture-compile-time-locked-by-buildzig). Hard invariants: [§6](docs/en/design/6-invariants.md#6-module-contracts-bounded-resources--negative-space-audit-hard-invariants). TUI: [§5.2](docs/en/design/5.2-tui.md#52-single-authoritative-libvaxis-tui-no-pseudo-dual-mode-no-wrapper-shells).
 - Change English and Chinese together: `docs/en` and `docs/zh`, `README.md` and `README.zh-CN.md`.
 - Commit subjects use `type(scope): summary`, for example `fix(tui): keep the header chick two columns from the left edge`. Types in use: `feat`, `fix`, `refactor`, `perf`, `test`, `docs`.
 - Keep no backward-compatibility shims. Change the callers instead.
