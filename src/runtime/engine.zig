@@ -1005,7 +1005,7 @@ pub fn costs(r: *const Runtime) Costs {
     const dir = agents.openDir(r.io, &r.run_id, .{ .iterate = true, .follow_symlinks = false }) catch return unknown;
     defer dir.close(r.io);
     const sum = ledger.scan(r.gpa, r.io, dir, &r.run_id) catch return unknown;
-    const children = ledger.add(sum.own, sum.descendants);
+    const children = if (sum.truncated and r.opts.limits.hard) null else ledger.add(sum.own, sum.descendants);
     if (sum.truncated) std.log.warn("agent ledger truncated at 256 entries", .{});
     return .{ .own = own, .children = children, .total = ledger.add(own, children), .truncated = sum.truncated };
 }
@@ -1898,7 +1898,7 @@ test "invalid, oversized, symlink and nonregular entries make child spend unknow
     try t.expect(r.costs().total == null);
 }
 
-test "ledger truncation keeps a known subtotal of at most 256 reports" {
+test "ledger truncation keeps a soft subtotal but blocks the next hard send" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1912,6 +1912,10 @@ test "ledger truncation keeps a known subtotal of at most 256 reports" {
     const cost = r.costs();
     try t.expectEqual(256, cost.total.?);
     try t.expect(cost.truncated);
+    r.opts.limits = .{ .hard = true, .max_cost_microusd = 300 };
+    const hard = r.costs();
+    try t.expect(hard.truncated and hard.children == null and hard.total == null);
+    try t.expectError(error.LimitReached, r.beforeSend());
 }
 
 test "trusted Bash budget subtracts own turns and total spend, freezes time and omits unknown cost" {
