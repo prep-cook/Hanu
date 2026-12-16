@@ -209,7 +209,7 @@ pub const Observer = struct {
     /// Interactive projection only. Never part of the Report/JSONL stream.
     tasks: ?*const fn (*anyopaque, TaskViews) void = null,
     steering: ?*const fn (*anyopaque, SteeringView, bool) void = null,
-    /// The turn starts no further request or tool; called before its final task refresh.
+    /// The turn starts no further request or tool. Called before done and the final task refresh.
     ended: ?*const fn (*anyopaque) void = null,
     /// Per-frontend-turn charges, independent of head changes.
     turn_meter: ?*m.Spend = null,
@@ -1210,7 +1210,7 @@ fn beforeSend(r: *Runtime) !void {
 
 fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     var ended = false;
-    defer if (!ended) r.endTurn(); // returns before a batch exists
+    defer r.endTurn(&ended); // also covers returns before a batch exists
     if (!r.session.usable) return error.ReopenRequired;
     if (r.session.unknown() or r.session.meta.intents.len != 0) return error.EffectsUnknown;
     const first_node = r.session.tree().nodes.len;
@@ -1247,7 +1247,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
         }
         if (r.held or r.exiting.load(.acquire)) return;
         // The last queued input can be recalled between commit and this Guard.
-        if (finishing and r.steered == 0) return r.finish(a, summary);
+        if (finishing and r.steered == 0) return r.finish(a, summary, &ended);
         if (original != null or r.steered != 0) {
             current = .human;
         } else if (current == .human and new_outputs == 0) return;
@@ -1284,10 +1284,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
             r.refreshTasks();
         }
         var next = false; // only falling off this body continues the turn
-        defer if (!next) {
-            ended = true;
-            r.endTurn();
-        };
+        defer if (!next) r.endTurn(&ended);
         var nodes: std.ArrayList(m.NodeKind) = .empty;
         var msgs: std.ArrayList([]const u8) = .empty;
         if (original) |v| {
@@ -1425,7 +1422,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                     if (v.model.assistant_text.len != 0) try r.report(.{ .answer = v.model.assistant_text });
                     new_outputs = v.model.tool_calls.len;
                     finishing = new_outputs == 0;
-                    if (finishing and r.steered == 0) return r.finish(a, summary);
+                    if (finishing and r.steered == 0) return r.finish(a, summary, &ended);
                     break;
                 },
             }
@@ -1434,13 +1431,16 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     }
 }
 
-fn finish(r: *Runtime, a: A, summary: m.TurnSummary) !void {
+fn finish(r: *Runtime, a: A, summary: m.TurnSummary, ended: *bool) !void {
     var msg = try m.feedback.failureSummary(a, summary);
     if (r.pauseReason()) |why| {
         r.disarm();
         msg = if (msg) |issues| try a.print("{s} · {s}", .{ why, issues }) else why;
     }
-    try r.set(.{ .done = .{ .msg = msg } });
+    try r.session.setStatus(.done);
+    // The TUI can act on done before this worker runs its cleanup defers.
+    r.endTurn(ended);
+    try r.report(.{ .status = .{ .done = .{ .msg = msg } } });
 }
 
 pub fn run(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
@@ -1565,7 +1565,9 @@ pub fn taskViews(r: *Runtime) TaskViews {
     return out;
 }
 
-fn endTurn(r: *Runtime) void {
+fn endTurn(r: *Runtime, ended: *bool) void {
+    if (ended.*) return;
+    ended.* = true;
     if (r.observer.ended) |f| f(r.observer.ptr.?);
 }
 
@@ -3095,7 +3097,7 @@ test "clear posted during tool commit reaches the owner before a second SSE requ
     try t.expectEqual(0, try std.posix.poll(&fds, 0));
 }
 
-test "a tool continuation does not end the turn; done ends it before the final task refresh" {
+test "a tool continuation does not end the turn; the turn ends before done and the final task refresh" {
     const t = std.testing;
     const item =
         \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"true\"}"}
@@ -3152,7 +3154,8 @@ test "a tool continuation does not end the turn; done ends it before the final t
     try t.expectEqual(2, std.mem.count(u8, seen, "c"));
     try t.expectEqual(1, std.mem.count(u8, seen, "e"));
     try t.expect(std.mem.lastIndexOfScalar(u8, seen, 'c').? < std.mem.indexOfScalar(u8, seen, 'd').?);
-    try t.expect(std.mem.endsWith(u8, seen, "det"));
+    // The TUI can receive Ctrl-C as soon as the observer publishes done.
+    try t.expectEqualStrings("edt", seen[seen.len - 3 ..]);
 }
 
 pub fn testWatches(r: *Runtime, commands: []const []const u8) !void {
