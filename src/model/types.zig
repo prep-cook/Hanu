@@ -421,6 +421,7 @@ pub const SessionInit = struct {
 };
 
 pub const ModelTurn = struct {
+    model: []const u8 = "",
     assistant_text: []const u8 = "",
     reasoning_summary: []const u8 = "",
     tool_calls: []const Call = &.{},

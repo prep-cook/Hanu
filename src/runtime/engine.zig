@@ -655,11 +655,17 @@ fn attemptUsage(result: anyerror!tr.Outcome, sent: bool, price: ?m.Price) ?m.Met
 }
 
 fn charge(r: *Runtime, job: *ModelJob) void {
-    const u = attemptUsage(job.out, job.sent.load(.acquire), r.opts.price) orelse return;
+    const usage = attemptUsage(job.out, job.sent.load(.acquire), r.opts.price);
     const complete = if (job.out) |*out| blk: {
-        if (out.* == .complete) out.complete.model.usage = u;
+        const turn = switch (out.*) {
+            .complete => |*v| &v.model,
+            .failed => |*f| &f.partial,
+        };
+        turn.model = r.opts.model;
+        if (usage) |u| turn.usage = u;
         break :blk out.* == .complete;
     } else |_| false;
+    const u = usage orelse return;
     r.spend.include(u, complete);
     if (r.observer.turn_meter) |meter| meter.include(u, complete);
     r.publishUsage(.running);
