@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One offline case per container. The host checkout and HOME are never mounted.
 set -euo pipefail
-image=${HANU_M3_IMAGE-docker.io/library/python@sha256:a01e48f10f90ac3ee65ef6937b9d7c831a3570c81b98d39a547ff09fb359de7f}
+image=${HANU_M3_IMAGE-mirror.gcr.io/library/python@sha256:a01e48f10f90ac3ee65ef6937b9d7c831a3570c81b98d39a547ff09fb359de7f}
 [[ -n $image && $image != -* && ! $image =~ [[:space:]] ]] || {
     echo 'invalid HANU_M3_IMAGE: expected a nonempty image reference without whitespace or leading dash' >&2
     exit 2

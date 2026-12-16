@@ -17,7 +17,7 @@ The checks do not fetch anything. On a connected staging machine, provision
 for Linux containers:
 
 ```sh
-docker pull docker.io/library/python@sha256:a01e48f10f90ac3ee65ef6937b9d7c831a3570c81b98d39a547ff09fb359de7f
+docker pull mirror.gcr.io/library/python@sha256:a01e48f10f90ac3ee65ef6937b9d7c831a3570c81b98d39a547ff09fb359de7f
 ```
 
 `fast` checks formatting and syntax, then tests and installs both binaries
