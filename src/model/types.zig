@@ -9,6 +9,8 @@ pub const task = @import("task.zig");
 
 pub const BackgroundResult = task.Result;
 pub const Role = enum { agent, advisor };
+/// The TUI's interface language. Configuration resolves it; headless output stays English.
+pub const Language = enum { en, @"zh-TW", @"zh-CN" };
 
 /// Unicode White_Space. Decide admission without normalizing the user's bytes.
 pub fn isBlank(text: []const u8) bool {

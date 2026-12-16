@@ -10,6 +10,7 @@ reasoning_effort               "medium"                             default
 context_window                 8000                                 models.json
 context_budget                 4000                                 models.json
 theme                          "moon"                               project
+language                       "en"                                 locale
 transport                      "sse"                                env
 store                          false                                default
 handoff_note                   false                                default
