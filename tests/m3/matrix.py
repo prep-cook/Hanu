@@ -214,7 +214,7 @@ def private_history():
             return one('other', dict(item, id='other-item', encrypted_content='other-ciphertext'), answer('switched'))
         return one('last', answer('ok'))
 
-    for case in sys.argv[2:] or ('legacy', 'resume', 'model', 'endpoint', 'corrupt', 'missing'):
+    for case in sys.argv[2:] or ('legacy', 'resume', 'model', 'endpoint', 'corrupt', 'missing', 'malformed'):
         with Lab(case, reply, mode='sse') as lab:
             rows = lab.cli('-p', 'seed', '--json-events', '--max-turns', '1', '--hard-limits', code=3)
             sd = locate(rows[0]['start']['session_id'])
@@ -222,8 +222,8 @@ def private_history():
             assert secret.encode() in blob.read_bytes() and hashlib.sha256(blob.read_bytes()).hexdigest() == blob.name
             meta, ctx, hist = lab.snapshot(sd, 'seed')
             assert events(hist, 'model_turn')[0]['reasoning_summary'] == 'public' and blob.name in ctx
-            journal = (sd / 'session.jsonl').read_text()
-            reports = [str(rows), ctx, journal, str(hist)]
+            journal = sd / 'session.jsonl'
+            reports = [str(rows), ctx, journal.read_text(), str(hist)]
             for args in [('show', sd.name), ('show', sd.name, '-f', 'json'), ('export', sd.name), ('export', sd.name, '-f', 'md')]:
                 proc = subprocess.run([exe, 'session', *args], cwd=project, capture_output=True, text=True, timeout=5, check=True)
                 reports.extend([proc.stdout, proc.stderr])
@@ -259,12 +259,16 @@ def private_history():
                 blob.write_bytes(blob.read_bytes().replace(b'private-ciphertext', b'damaged-ciphertext'))
             elif case == 'missing':
                 blob.unlink()
+            elif case == 'malformed':
+                legacy_ref(sd, blob, dict(item, encrypted_content=42))
+            saved = journal.read_bytes()
             before = list((sd / 'blobs').iterdir())
             rows = lab.cli(*resume, '-p', 'blocked', code=1)
             assert lab.posts == 1 and lab.gets == 0
             assert rows[-1]['result']['error'] == 'PrivateHistoryMismatch' and remedy in str(rows)
-            assert not any('retrying' in row for row in rows)
-            assert (sd / 'session.jsonl').read_text() == journal and list((sd / 'blobs').iterdir()) == before
+            assert not any('connecting' in row or 'retrying' in row for row in rows)
+            assert all(rows[-1]['result'][k] == 0 for k in ('input_tokens', 'cached_tokens', 'output_tokens', 'cost_microusd', 'cost_own'))
+            assert journal.read_bytes() == saved and list((sd / 'blobs').iterdir()) == before
             assert lab.snapshot(sd, 'blocked')[0]['head'] == meta['head']
             subprocess.run([exe, *resume], cwd=project, input='{"control":"/rewind 0"}\n{"user":"fresh"}\n',
                            capture_output=True, text=True, timeout=10, check=True)

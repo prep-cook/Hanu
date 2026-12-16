@@ -269,7 +269,8 @@ fn stalledExchange(wire: c.Wire, stall: Stall) !void {
     try budget.issue(s.opts.policy);
     var fence: tr.Fence = .{};
     var ready: Io.Event = .unset;
-    var job = try io.concurrent(tr.Session.attempt, .{ &s, ar.allocator(), budget, c.Input{ .model = "test" }, fence.issue(), tr.Observer{ .ptr = &ready, .notify = sawDelta } });
+    const prepared = try s.prepare(ar.allocator(), budget, .{ .model = "test" });
+    var job = try io.concurrent(tr.Session.attempt, .{ &s, prepared, fence.issue(), tr.Observer{ .ptr = &ready, .notify = sawDelta } });
     defer _ = job.cancel(io) catch {};
 
     const stream = try listener.accept(io);

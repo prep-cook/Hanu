@@ -628,9 +628,7 @@ const Publish = struct {
 
 const ModelJob = struct {
     pub_: Publish,
-    a: A,
-    budget: provider.segment.Budget,
-    input: provider.codec.Input,
+    request: tr.Session.Request,
     t: tr.Ticket,
     out: anyerror!tr.Outcome = error.NotStarted,
     sent: std.atomic.Value(bool) = .init(false),
@@ -638,7 +636,7 @@ const ModelJob = struct {
     fn run(j: *ModelJob) void {
         defer j.pub_.end(.model);
         j.t.sent = &j.sent;
-        j.out = j.pub_.rt.link.attempt(j.a, j.budget, j.input, j.t, .{ .ptr = &j.pub_, .notify = Publish.notify });
+        j.out = j.pub_.rt.link.attempt(j.request, j.t, .{ .ptr = &j.pub_, .notify = Publish.notify });
     }
 };
 
@@ -927,14 +925,15 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
     try r.pollControls();
 }
 
-fn blobs(r: *Runtime, a: A, rows: []const m.context.Row) ![]const m.context.ResolvedBlob {
+fn loadBlobs(r: *Runtime, a: A, rows: []const m.context.Row) ![]const m.context.ResolvedBlob {
     var out: std.ArrayList(m.context.ResolvedBlob) = .empty;
     var seen = std.AutoHashMap([32]u8, void).init(a);
     for (rows) |row| for (row.refs()) |ref| {
-        const h = try m.BlobHash.parse(ref);
+        // Leave damaged refs unresolved. The codec rejects them when it builds the request.
+        const h = m.BlobHash.parse(ref) catch continue;
         if ((try seen.getOrPut(h.digest)).found_existing) continue;
         const bytes = r.session.getBlob(a, h) catch |err| switch (err) {
-            error.FileNotFound, error.BlobMismatch, error.FileChanged, error.NotRegular => return error.PrivateHistoryMismatch,
+            error.FileNotFound, error.BlobMismatch, error.FileChanged, error.NotRegular => continue,
             else => return err,
         };
         try out.append(a, .{ .hash = h, .bytes = bytes });
@@ -1179,30 +1178,29 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
         while (true) {
             try ticket.check();
             try r.beforeSend();
-            try budget.issue(r.link.opts.policy);
-            try r.report(.{ .connecting = @tagName(budget.wire) });
-            if (budget.used > 1) try r.set(.{ .working = .{} });
             var attempt_ar = std.heap.ArenaAllocator.init(r.gpa);
             defer attempt_ar.deinit();
             const key: Mail.Key = .{ .epoch = r.epoch, .attempt = ticket.generation };
             const tmp = attempt_ar.allocator();
             const full = r.link.prefix(budget) == null;
             const rows = try provider.codec.rows(tmp, snap.bytes, if (full) null else new_outputs);
+            const request = try r.link.prepare(tmp, budget, .{
+                .instructions = r.prompt,
+                .history = rows,
+                .background = if (full) snap.background else &.{},
+                .blobs = if (full) try r.loadBlobs(tmp, rows) else &.{},
+                .messages = msgs.items,
+                .model = r.opts.model,
+                .effort = r.opts.reasoning_effort,
+                .store = r.opts.store,
+            });
+            try budget.issue(r.link.opts.policy);
+            try r.report(.{ .connecting = @tagName(budget.wire) });
+            if (budget.used > 1) try r.set(.{ .working = .{} });
             var job: ModelJob = .{
                 .pub_ = .{ .rt = r, .key = key },
-                .a = tmp,
-                .budget = budget,
+                .request = request,
                 .t = ticket,
-                .input = .{
-                    .instructions = r.prompt,
-                    .history = rows,
-                    .background = if (full) snap.background else &.{},
-                    .blobs = if (full) try r.blobs(tmp, rows) else &.{},
-                    .messages = msgs.items,
-                    .model = r.opts.model,
-                    .effort = r.opts.reasoning_effort,
-                    .store = r.opts.store,
-                },
             };
             {
                 var f = try r.io.concurrent(ModelJob.run, .{&job});
@@ -1778,6 +1776,28 @@ test "reported usage on failed and incomplete attempts overrides status and char
 
 const ledgerOpts: Options = .{ .model = "fixture", .session_id = "sid", .link = .{ .url = "http://fixture.invalid", .key = "fixture" } };
 
+test "malformed and missing private refs reach the codec unresolved" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env = std.process.Environ.Map.init(a);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", ledgerOpts, false, .{});
+    defer r.deinit();
+    const budget = try r.link.budget(true, ledgerOpts.model);
+    for ([_][]const u8{ "bad", &m.BlobHash.of("missing").hex() }) |ref| {
+        const rows = [_]m.context.Row{.{ .kind = .assistant, .opaque_ref = ref }};
+        const resolved = try r.loadBlobs(a, &rows);
+        try t.expectError(error.PrivateHistoryMismatch, r.link.prepare(a, budget, .{
+            .model = ledgerOpts.model,
+            .history = &rows,
+            .blobs = resolved,
+        }));
+    }
+}
+
 test "charge a drop and its retry once each but leave partial journal usage empty" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -1789,8 +1809,8 @@ test "charge a drop and its retry once each but leave partial journal usage empt
     defer r.deinit();
     var job: ModelJob = undefined;
     job.sent = .init(true);
-    job.budget = try r.link.budget(true, opts.model);
-    try job.budget.issue(r.link.opts.policy);
+    var budget = try r.link.budget(true, opts.model);
+    try budget.issue(r.link.opts.policy);
     const usage: provider.Usage = .{ .input_tokens = 3, .output_tokens = 1 };
     var stream: provider.codec.Stream = .{ .arena = t.allocator };
     stream.recordUsage(usage);
@@ -1802,8 +1822,8 @@ test "charge a drop and its retry once each but leave partial journal usage empt
     try t.expectEqualStrings(opts.model, failure.partial.model);
     try t.expectEqualDeep(m.MeterSnapshot{}, failure.partial.usage);
 
-    try t.expect(r.link.afterFailure(&job.budget, failure.why, false) == .retry);
-    try job.budget.issue(r.link.opts.policy);
+    try t.expect(r.link.afterFailure(&budget, failure.why, false) == .retry);
+    try budget.issue(r.link.opts.policy);
     job.out = .{ .complete = .{ .model = .{}, .blobs = &.{}, .usage = usage } };
     r.charge(&job);
     try t.expectEqual(8, r.spend.cost_microusd.?);

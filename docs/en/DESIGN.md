@@ -207,6 +207,8 @@ Hanu probes Git once in the launch directory when it creates or resumes a sessio
 
 `meta.json` telemetry fields are `status`, `turn_count`, `usage` (including `cost_microusd`), `context_edits`, and `cwd`; initial model name lives in `session_init`. Recovery validates the log, published boundary, and environment fingerprint first, then truncates any partial trailing line and rebuilds projection and telemetry for the selected lineage.
 
+Hanu checks new private replay blobs at commit and verifies the selected blobs when it builds a full replay (§2.2). Recovery does not read those blobs. If one is missing or corrupt, you can still resume the session and rewind to a point before the affected turn.
+
 A registration batch atomically publishes up to four `pending_bg` records (slot, ID, origin epoch/head/branch, timeout, command summary, cancel marker) alongside `head` before spawning them. When no Guard or foreground intent is active and `head` is closed, pure background results commit in slot order in the same publication point that clears their `pending_bg` entries. Ordinary commits do not clear background tasks. Journals with `model_turn` records that lack `model` fail checksum verification. On `RecordHashMismatch`, `--resume` warns that the journal may be damaged or from an older Hanu and suggests starting a new session.
 
 `hanu session log <sid>` locates the session by project path alone without loading model/retry config or credentials. It reads `meta.json`, sequentially scans and verifies the log through the published `head`, and emits the root-to-head chain as JSONL; it is **not O(1)** and never repairs log tails, modifies drafts, or acquires a write lock.

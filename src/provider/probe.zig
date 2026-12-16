@@ -36,11 +36,12 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Result {
     var buf: [2]Race = undefined;
     var race = std.Io.Select(Race).init(io, &buf);
     defer race.cancelDiscard();
-    try race.concurrent(.request, transport.Session.attempt, .{ &s, ar.allocator(), try s.budget(true, opts.model), codec.Input{
+    const request = try s.prepare(ar.allocator(), try s.budget(true, opts.model), .{
         .effort = opts.effort,
         .model = opts.model,
         .messages = &.{"Reply OK."},
-    }, fence.issue(), transport.Observer{} });
+    });
+    try race.concurrent(.request, transport.Session.attempt, .{ &s, request, fence.issue(), transport.Observer{} });
     try race.concurrent(.timeout, std.Io.sleep, .{ io, .fromSeconds(20), .awake });
     const res = switch (try race.await()) {
         .request => |r| try r,
