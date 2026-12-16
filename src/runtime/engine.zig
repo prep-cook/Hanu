@@ -353,10 +353,14 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     const view = if (resuming) (try session.snapshot(ar.allocator())).budget else m.Budget{};
     const agents = try dir.createDirPathOpen(io, "agents", .{ .permissions = .fromMode(0o700), .open_options = .{ .follow_symlinks = false } });
     defer agents.close(io);
-    const ledger_path = try agents.realPathFileAlloc(io, ".", a);
-    errdefer a.free(ledger_path);
     var nonce: [16]u8 = undefined;
     io.random(&nonce);
+    const run_id = std.fmt.bytesToHex(nonce, .lower);
+    try agents.createDir(io, &run_id, .fromMode(0o700));
+    const run_dir = try agents.openDir(io, &run_id, .{ .follow_symlinks = false });
+    defer run_dir.close(io);
+    const ledger_path = try run_dir.realPathFileAlloc(io, ".", a);
+    errdefer a.free(ledger_path);
     const link = try tr.Session.init(a, io, conn);
     return .{
         .io = io,
@@ -370,7 +374,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
         .queue = .{ .defer_navigation = opts.defer_navigation },
         .budget = view.configured(opts.context_window, opts.context_budget),
         .started_ms = Io.Clock.awake.now(io).toMilliseconds(),
-        .run_id = std.fmt.bytesToHex(nonce, .lower),
+        .run_id = run_id,
         .launch_path = cwd,
         .ledger_path = ledger_path,
         .wall_start_ms = Io.Clock.real.now(io).toMilliseconds(),
@@ -996,7 +1000,9 @@ const Costs = struct { own: ?u64, children: ?u64, total: ?u64, truncated: bool =
 pub fn costs(r: *const Runtime) Costs {
     const own = r.spend.cost_microusd;
     const unknown: Costs = .{ .own = own, .children = null, .total = null };
-    const dir = r.session.dir.openDir(r.io, "agents", .{ .iterate = true, .follow_symlinks = false }) catch return unknown;
+    const agents = r.session.dir.openDir(r.io, "agents", .{ .follow_symlinks = false }) catch return unknown;
+    defer agents.close(r.io);
+    const dir = agents.openDir(r.io, &r.run_id, .{ .iterate = true, .follow_symlinks = false }) catch return unknown;
     defer dir.close(r.io);
     const sum = ledger.scan(r.gpa, r.io, dir, &r.run_id) catch return unknown;
     const children = ledger.add(sum.own, sum.descendants);
@@ -1803,7 +1809,38 @@ test "each charge replaces one private run file; resume preserves the previous e
 fn childReport(a: A, r: *Runtime, id: u64, parent: []const u8, own: ?u64, descendants: ?u64) !void {
     const run_id = try a.print("{x:0>32}", .{id});
     const data = try std.json.Stringify.valueAlloc(a, .{ .schema = 1, .parent_run = parent, .child_run = run_id, .session_id = "child", .launch_path = "/", .model = "fixture", .effort = "high", .started_ms = 1, .updated_ms = 2, .state = "running", .turns = 1, .input = 3, .cached = 1, .output = 2, .cost_microusd = own, .estimated = false, .children_cost_microusd = descendants }, .{});
-    try r.session.dir.writeFile(r.io, .{ .sub_path = try a.print("agents/{s}.json", .{run_id}), .data = data });
+    try Io.Dir.cwd().writeFile(r.io, .{ .sub_path = try a.print("{s}/{s}.json", .{ r.ledger_path, run_id }), .data = data });
+}
+
+test "resume isolates 300 old reports and corruption from the new hard limit" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(a);
+    const old = blk: {
+        var r = try init(t.allocator, t.io, tmp.dir, &env, "/", ledgerOpts, false, .{});
+        defer r.deinit();
+        for (0..300) |i| try childReport(a, &r, i, &r.run_id, 1, 0);
+        break :blk try Io.Dir.openDirAbsolute(t.io, r.ledger_path, .{});
+    };
+    defer old.close(t.io);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", ledgerOpts, true, .{});
+    defer r.deinit();
+    r.opts.limits = .{ .hard = true, .max_cost_microusd = 9 };
+    try childReport(a, &r, 301, &r.run_id, 9, 0);
+    const cost = r.costs();
+    try t.expect(!cost.truncated and cost.total == 9);
+    try t.expectError(error.LimitReached, r.beforeSend());
+    try old.writeFile(t.io, .{ .sub_path = "bad.json", .data = "{" });
+    try t.expectEqual(9, r.costs().children.?);
+    const current = try Io.Dir.openDirAbsolute(t.io, r.ledger_path, .{});
+    defer current.close(t.io);
+    try t.expectEqual(0o700, (try current.stat(t.io)).permissions.toMode() & 0o777);
+    try current.writeFile(t.io, .{ .sub_path = "bad.json", .data = "{" });
+    try t.expect(r.costs().total == null);
 }
 
 test "only this run's children and descendants count toward both cost limits and one meter" {
@@ -1847,7 +1884,8 @@ test "invalid, oversized, symlink and nonregular entries make child spend unknow
     const env = std.process.Environ.Map.init(t.allocator);
     var r = try init(t.allocator, t.io, tmp.dir, &env, "/", ledgerOpts, false, .{});
     defer r.deinit();
-    const path = "agents/" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ ".json";
+    const path = try Io.Dir.path.join(t.allocator, &.{ r.ledger_path, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json" });
+    defer t.allocator.free(path);
     try tmp.dir.symLink(t.io, "missing", path, .{});
     try t.expect(r.costs().total == null);
     try tmp.dir.deleteFile(t.io, path);
@@ -1896,7 +1934,7 @@ test "trusted Bash budget subtracts own turns and total spend, freezes time and 
     try t.expectEqualStrings("3s", envValue(entries, "HANU_TIMEOUT").?);
     try t.expectEqualStrings("1", envValue(entries, "HANU_HARD_LIMITS").?);
     try t.expectEqualStrings(&r.run_id, envValue(entries, "HANU_AGENT_RUN").?);
-    try t.expect(std.mem.endsWith(u8, envValue(entries, "HANU_AGENT_LEDGER").?, "/agents"));
+    try t.expect(std.mem.endsWith(u8, envValue(entries, "HANU_AGENT_LEDGER").?, try ar.allocator().print("/agents/{s}", .{r.run_id})));
     r.opts.limits.hard = false;
     r.spend.cost_microusd = 1000007;
     const zero = r.childEnv(&buf, 6000);
