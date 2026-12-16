@@ -158,7 +158,9 @@ Add `price` to the model entry in `models.json`. Replace these example rates wit
 
 Input includes cache reads and writes. `cached` counts reads only. Without `cached_input`, reads cost the same as ordinary input. For 10 input tokens including 3 reads and 2 writes, plus 7 output tokens, the example rates give `5×4 + 3×1 + 2×5 + 7×8 = 89` µUSD. Hanu rounds the sum once per attempt.
 
-The meter and `/context` show `?` for unknown cost and `$0` for known zero. If the provider omits reads, Hanu estimates the cost with zero reads and adds a `~` prefix. If Kimi omits writes, cost is unknown.
+The meter and `/context` show `?` for unknown cost and `$0` for known zero. If the provider omits reads, Hanu estimates the cost with zero reads and adds a `~` prefix.
+
+If a Kimi response omits `prompt_tokens_details.cache_write_tokens`, the cost of that turn is unknown even if you set `price.cache_write`. A hard cost cap then stops the run before the next request or retry.
 
 In the TUI, `/usage` (or `/cost`) opens a panel with three tabs. Session shows this session's cost, cache hit rate and tokens from the meter. Agents lists this session's workers from the same ledger as `hanu usage --agents`, with a total; `r` reads it again. Stats covers every session on this machine: a 52-week activity heatmap, then sessions, active days and per-model tokens, cost and share; `r` switches between all time, 7 days and 30 days. A model without a price shows `—` and a note to set one.
 

@@ -160,7 +160,9 @@ hanu probe --model kimi-k3 --base-url https://api.moonshot.ai/v1 --api-key-env M
 
 输入量包含缓存读取量和写入量，`cached` 只计读取量。省略 `cached_input` 时，读取按 `input` 计费。按上例，10 个输入 token 中有 3 个读自缓存、2 个写入缓存，另有 7 个输出 token，费用为 `5×4 + 3×1 + 2×5 + 7×8 = 89` 微美元。每次请求尝试只对总和四舍五入一次。
 
-计量行和 `/context` 用 `?` 表示费用未知，用 `$0` 表示已知费用为零。若供应商未报告读取量，Hanu 按读取量为零估算，费用带 `~` 前缀。若 Kimi 未报告写入量，费用记为未知。
+计量行和 `/context` 用 `?` 表示费用未知，用 `$0` 表示已知费用为零。若供应商未报告读取量，Hanu 按读取量为零估算，费用带 `~` 前缀。
+
+如果 Kimi 的响应中缺少 `prompt_tokens_details.cache_write_tokens`，即使已配置 `price.cache_write`，本轮费用仍为未知。此时，若设置了费用硬上限，Hanu 会在下一次请求或重试前停止运行。
 
 TUI 中 `/usage`（或 `/cost`）打开有三页的面板。Session 页显示计量行记录的本会话费用、缓存命中率和 token 用量。Agents 页读取与 `hanu usage --agents` 相同的用量文件，列出本会话的 worker 及合计；`r` 重新读取。Stats 页汇总本机全部会话：52 周活动热力图，以及会话数、活跃天数和按模型的 token、费用与占比；`r` 在全部时间、7 天和 30 天之间切换。没有单价的模型显示 `—`，并提示配置单价。
 
