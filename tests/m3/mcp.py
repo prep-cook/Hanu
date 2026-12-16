@@ -102,6 +102,7 @@ assert json.loads(partial.stdout) == [dict(server='absent', tool=None, status='u
                                      dict(server='fixture42', tool='--help', status='live'),
                                      dict(server='fixture42', tool='echo', status='live')]
 assert log.read_text().splitlines().count('spawn') == 1
+assert 'Echo text' in cli('show', 'fixture42', 'echo').stdout
 projected = cli('show', 'fixture42', '--format', 'json', '-c', 'input_schema', '--column', 'tool', '--', '--help')
 assert list(json.loads(projected.stdout).items()) == [('input_schema', schema), ('tool', '--help')]
 assert cli('call', 'fixture42', '--', '--help', '{}').stdout == '--help\n'
