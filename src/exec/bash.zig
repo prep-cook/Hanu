@@ -138,6 +138,15 @@ fn captureFile(io: Io, dir: Io.Dir) !Io.File {
     return f;
 }
 
+/// Changes the calling thread's mask only. Darwin's sigprocmask changes every thread's.
+pub fn threadMask(comptime how: comptime_int, set: *const posix.sigset_t) posix.sigset_t {
+    var old: posix.sigset_t = undefined;
+    if (builtin.os.tag == .macos) {
+        if (std.c.pthread_sigmask(how, set, &old) != 0) unreachable;
+    } else posix.sigprocmask(how, set, &old);
+    return old;
+}
+
 fn signalGroup(pid: posix.pid_t, sig: posix.SIG, leader_exited: bool) !void {
     std.debug.assert(pid > 1);
     posix.kill(-pid, sig) catch |err| switch (err) {
@@ -302,9 +311,8 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     var child = blk: {
         var mask = posix.sigemptyset();
         posix.sigaddset(&mask, .INT);
-        var old: posix.sigset_t = undefined;
-        posix.sigprocmask(posix.SIG.UNBLOCK, &mask, &old);
-        defer posix.sigprocmask(posix.SIG.SETMASK, &old, null);
+        const old = threadMask(posix.SIG.UNBLOCK, &mask);
+        defer _ = threadMask(posix.SIG.SETMASK, &old);
         break :blk try std.process.spawn(io, spawn);
     };
     if (opts.background) |bg| bg.spawned = true;

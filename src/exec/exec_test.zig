@@ -377,9 +377,8 @@ test "spawn unblocks SIGINT in Bash and restores a blocked caller on success and
     const opts = options(tmp.dir, &w, &stop);
     var mask = posix.sigemptyset();
     posix.sigaddset(&mask, .INT);
-    var old: posix.sigset_t = undefined;
-    posix.sigprocmask(posix.SIG.BLOCK, &mask, &old);
-    defer posix.sigprocmask(posix.SIG.SETMASK, &old, null);
+    const old = bash.threadMask(posix.SIG.BLOCK, &mask);
+    defer _ = bash.threadMask(posix.SIG.SETMASK, &old);
     // Bash cannot trap INT if it was ignored on entry, even when unblocked.
     var previous: posix.Sigaction = undefined;
     posix.sigaction(.INT, &.{
@@ -397,6 +396,35 @@ test "spawn unblocks SIGINT in Bash and restores a blocked caller on success and
     try t.expectError(error.FileNotFound, bash.run(a, t.io, &env, shell, .{ .command = "true", .cwd = "missing" }, opts));
     posix.sigprocmask(posix.SIG.BLOCK, null, &current);
     try t.expect(posix.sigismember(&current, .INT));
+}
+
+test "spawn from a thread with SIGINT blocked leaves other threads' masks alone" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    const shell: m.ShellSnapshot = .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) };
+    var stop = bash.Cancellation.init(false);
+    var w = Io.Writer.fixed(&.{});
+    var mask = posix.sigemptyset();
+    posix.sigaddset(&mask, .INT);
+    // Headless waits for INT on this thread while a pool thread, created with INT blocked, runs Bash.
+    const old = bash.threadMask(posix.SIG.UNBLOCK, &mask);
+    defer _ = bash.threadMask(posix.SIG.SETMASK, &old);
+    const Pool = struct {
+        fn run(ar_: std.mem.Allocator, env_: *const std.process.Environ.Map, shell_: m.ShellSnapshot, opts: bash.Options, mask_: *const posix.sigset_t, out: *anyerror!m.ToolExec) void {
+            _ = bash.threadMask(posix.SIG.BLOCK, mask_);
+            out.* = bash.run(ar_, t.io, env_, shell_, .{ .command = "true" }, opts);
+        }
+    };
+    var result: anyerror!m.ToolExec = error.NotRun;
+    const thread = try std.Thread.spawn(.{}, Pool.run, .{ a, &env, shell, options(tmp.dir, &w, &stop), &mask, &result });
+    thread.join();
+    try t.expectEqual(@as(?u8, 0), (try result).exit_code);
+    const current = bash.threadMask(posix.SIG.BLOCK, &posix.sigemptyset());
+    try t.expect(!posix.sigismember(&current, .INT));
 }
 
 test "EXIT alone captures normal failure with set -au; trap removal and closed FD never publish" {
