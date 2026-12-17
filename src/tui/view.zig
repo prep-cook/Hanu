@@ -149,7 +149,8 @@ hint_call: struct { serial: usize = 0, at: i64 = 0 } = .{},
 /// `/bg` commands the runtime accepted and has not answered, oldest first.
 /// It answers them in order.
 asked: std.ArrayList(Asked) = .empty,
-/// Running tasks whose cancellation was requested, until each one ends.
+/// Tasks whose cancellation was accepted, once each, until its result
+/// arrives or a restore finds it gone.
 stopping: std.ArrayList(m.task.Id) = .empty,
 /// Staged tasks that left their slot: an interruption discards them.
 unstaged: [4]?m.task.Id = @splat(null),
@@ -259,16 +260,34 @@ fn bgAnswer(s: *View, text: []const u8) !bool {
         for (&s.unstaged) |*left| if (left.* != null and std.meta.eql(left.*.?, id)) {
             left.* = null;
         };
-        const slot = for (s.tasks) |entry_now| {
-            if (entry_now != null and std.meta.eql(entry_now.?.id, id)) break entry_now.?;
-        } else null;
-        // A revoked staged task has left its slot: that is its stop. A task
-        // gone or ready otherwise finished first.
-        if (slot) |task| {
-            if (task.state == .ready) _ = try s.stopRows(.{ id, null, null, null }, .already_finished) else s.stopping.appendAssumeCapacity(id);
+        // A task still in its slot waits for its result, even when ready: only
+        // the result says whether the cancel stopped it. A second cancel waits
+        // with the first. A revoked staged task has left its slot: that is its
+        // stop. Any other task gone finished first.
+        if (s.slotOf(id) != null) {
+            if (s.stoppingAt(id) == null) s.stopping.appendAssumeCapacity(id);
         } else _ = try s.stopRows(.{ id, null, null, null }, if (staged) .stopped else .already_finished);
     };
     return false;
+}
+
+fn slotOf(s: *const View, id: m.task.Id) ?usize {
+    for (s.tasks, 0..) |entry, i| if (entry != null and std.meta.eql(entry.?.id, id)) return i;
+    return null;
+}
+
+fn stoppingAt(s: *const View, id: m.task.Id) ?usize {
+    for (s.stopping.items, 0..) |entry, i| if (std.meta.eql(entry, id)) return i;
+    return null;
+}
+
+/// After a restore, a cancel waiting on a task the session no longer has
+/// gets no result: it waits no more.
+fn dropGoneStops(s: *View) void {
+    var i: usize = 0;
+    while (i < s.stopping.items.len) {
+        if (s.slotOf(s.stopping.items[i]) == null) _ = s.stopping.swapRemove(i) else i += 1;
+    }
 }
 
 /// A refused `/bg` command: a cancel leaves its tasks running.
@@ -283,11 +302,9 @@ pub fn bgRefused(s: *View) !void {
 /// A background task ended: the cell for a cancel that was waiting on it.
 fn stopEnded(s: *View, result: m.BackgroundResult) !void {
     const id = m.task.Id.parse(result.id) catch return;
-    for (s.stopping.items, 0..) |entry, i| if (std.meta.eql(entry, id)) {
-        _ = s.stopping.swapRemove(i);
-        _ = try s.stopRows(.{ id, null, null, null }, if (result.status == .cancelled) .stopped else .already_finished);
-        return;
-    };
+    const i = s.stoppingAt(id) orelse return;
+    _ = s.stopping.swapRemove(i);
+    _ = try s.stopRows(.{ id, null, null, null }, if (result.status == .cancelled) .stopped else .already_finished);
 }
 
 fn stopRows(s: *View, ids: [4]?m.task.Id, outcome: cells.Stop) !bool {
@@ -1060,6 +1077,7 @@ pub fn restoreState(s: *View, r: *rt) !void {
     s.unknown_effects = (try r.session.pendingIntents(ar.allocator())).len;
     if (!r.session.unknown()) if (r.pauseReason()) |why| try s.note(why);
     s.tasks = r.taskViews();
+    s.dropGoneStops();
     s.steering = r.steeringView();
     s.queued = s.steering.len;
     s.bg_count = r.session.meta.pending_bg.len;
@@ -1119,6 +1137,7 @@ pub fn restore(s: *View, r: *rt) !void {
     s.unknown_effects = intents.len;
     if (!r.session.unknown()) if (r.pauseReason()) |why| try s.note(why);
     s.tasks = r.taskViews();
+    s.dropGoneStops();
     s.steering = r.steeringView();
     s.queued = s.steering.len;
     s.bg_count = r.session.meta.pending_bg.len;
@@ -3383,8 +3402,11 @@ test "startup notices sit under the header, indented like other cells, once" {
     try t.expectEqualStrings("▲", w.readCell(0, y).?.char.grapheme);
     try t.expectEqualStrings(warning, mem.trimEnd(u8, try rowText(a, theme.strip(w, 2, 118), y), " "));
     // A later restore rebuilds under a divider; the notice stays in scrollback only.
+    // A cancel waiting on a task the restored session does not have waits no more.
+    try ui.stopping.append(t.allocator, .{ .epoch = 7, .call = 1, .op = 1 });
     try ui.restore(&r);
     for (ui.blocks.items) |b| try t.expect(b.kind != .effects);
+    try t.expectEqual(0, ui.stopping.items.len);
 }
 
 test "lost live background receipt replaces working OSC and survives transient feedback until ack" {
@@ -4570,4 +4592,71 @@ test "each /bg cancel gets its own answer; a request alone is no stop; an unrela
     const stopped = try committedRows(a, &ui, 60);
     try t.expectEqual(1, mem.count(u8, try mem.join(a, "\n", stopped), "Stop task"));
     try t.expect(rowOf(stopped, "  ⎿  sleep 600 · stopped") != null);
+}
+
+fn cancelledResult(id: []const u8) m.BackgroundResult {
+    return .{
+        .id = id,
+        .origin_head = @fromBackingInt(1),
+        .branch_ref = "",
+        .status = .cancelled,
+        .exit_code = null,
+        .duration_ms = 900,
+        .observed_bytes = 0,
+        .saved_bytes = 0,
+        .archive = null,
+        .log_incomplete = false,
+    };
+}
+
+test "two cancels of one task leave one stop-task cell and nothing waiting" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    var tasks: rt.TaskViews = @splat(null);
+    tasks[0] = .{ .id = .{ .epoch = 1, .call = 2, .op = 3 }, .state = .running, .timeout_s = 600, .start_ms = 0 };
+    tasks[0].?.preview("sleep 600");
+    try ui.setTasks(tasks);
+    for (0..2) |_| {
+        try ui.askRoom();
+        ui.asking(.{ .cancel = tasks[0].?.id });
+        try ui.update(.{ .bg_list = rt.bg_note.requested });
+    }
+    tasks[0] = null;
+    try ui.setTasks(tasks);
+    try ui.update(.{ .background_result = cancelledResult("bg-1-2-3") });
+    const rows = try committedRows(a, &ui, 60);
+    try t.expectEqual(1, mem.count(u8, try mem.join(a, "\n", rows), "Stop task"));
+    try t.expect(rowOf(rows, "  ⎿  sleep 600 · stopped") != null);
+    try t.expectEqual(0, ui.stopping.items.len);
+}
+
+test "a task ready before the cancel's answer still waits for its result" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    var tasks: rt.TaskViews = @splat(null);
+    tasks[0] = .{ .id = .{ .epoch = 1, .call = 2, .op = 3 }, .state = .running, .timeout_s = 600, .start_ms = 0 };
+    tasks[0].?.preview("sleep 600");
+    try ui.setTasks(tasks);
+    try ui.askRoom();
+    ui.asking(.{ .cancel = tasks[0].?.id });
+    // The worker saw the stop and finished before the runtime answered.
+    tasks[0].?.state = .ready;
+    try ui.setTasks(tasks);
+    try ui.update(.{ .bg_list = rt.bg_note.requested });
+    try t.expect(rowOf(try committedRows(a, &ui, 60), "Stop task") == null);
+    tasks[0] = null;
+    try ui.setTasks(tasks);
+    try ui.update(.{ .background_result = cancelledResult("bg-1-2-3") });
+    const rows = try committedRows(a, &ui, 60);
+    try t.expect(rowOf(rows, "  ⎿  sleep 600 · stopped") != null);
+    try t.expect(rowOf(rows, "already finished") == null);
+    try t.expectEqual(0, ui.stopping.items.len);
 }
