@@ -13,7 +13,7 @@ const path = Io.Dir.path;
 const state_name = "state.json";
 const staging_name = "staging.json";
 const max_staging = 64 * 1024;
-const max_state = 256 + task.capacity * 83;
+const max_state = 256 + task.capacity * 320;
 const Handoff = @This();
 
 io: Io,
@@ -201,7 +201,7 @@ pub fn create(a: A, io: Io, parent: Io.Dir, epoch: m.Epoch, call: u16, remaining
         table.deinit(a);
     }
     const name = try a.print("task-{d}-{d}-{s}", .{ s.epoch, call, tx });
-    const bytes = try std.json.Stringify.valueAlloc(a, s, .{});
+    const bytes = try std.json.Stringify.valueAlloc(a, s, .{ .emit_null_optional_fields = false });
     if (bytes.len > max_state) return error.TaskLimit;
     try parent.createDir(io, name, .fromMode(0o700));
     errdefer parent.deleteDir(io, name) catch {};
@@ -283,7 +283,7 @@ pub fn cli(a: A, io: Io, env: *const std.process.Environ.Map, args: []const Text
     // State is always host-encoded. Comparing canonical bytes rejects coerced
     // tokens without materializing a second JSON tree for up to 65,536 slots.
     const s = std.json.parseFromSliceLeaky(task.State, a, bytes, .{}) catch return error.TaskUnavailable;
-    if (!eq(u8, bytes, try std.json.Stringify.valueAlloc(a, s, .{}))) return error.TaskUnavailable;
+    if (!eq(u8, bytes, try std.json.Stringify.valueAlloc(a, s, .{ .emit_null_optional_fields = false }))) return error.TaskUnavailable;
     try checkName(a, s, absolute);
     const before = staging(a, io, dir) catch return error.TaskUnavailable;
     var ops = task.decode(task.Staging, a, before) catch return error.TaskUnavailable;
@@ -302,7 +302,8 @@ pub fn cli(a: A, io: Io, env: *const std.process.Environ.Map, args: []const Text
         const from = try task.cursor(args);
         if (from > total) return error.InvalidTask;
         const to = @min(total, from + page_size);
-        const slots = try a.alloc(task.Slot, @min(to, occupied) -| from);
+        const Row = struct { slot: u32, id: Text, state: @FieldType(task.Slot, "state"), progress: ?task.Progress, archive: ?Text };
+        const slots = try a.alloc(Row, @min(to, occupied) -| from);
         var skip = from;
         var filled: usize = 0;
         var i: u32 = 0;
@@ -312,7 +313,15 @@ pub fn cli(a: A, io: Io, env: *const std.process.Environ.Map, args: []const Text
                 skip -= 1;
                 continue;
             }
-            slots[filled] = slot;
+            var buf: [128]u8 = undefined;
+            const available = if (slot.progress) |p| p.hasArchive() else false;
+            slots[filled] = .{
+                .slot = slot.slot,
+                .id = slot.id,
+                .state = slot.state,
+                .progress = slot.progress,
+                .archive = if (available) try a.dupe(u8, try task.archivePath(&buf, slot.id)) else null,
+            };
             filled += 1;
         }
         const notices = idx.page(a, io, index, from -| occupied, to -| occupied) catch return error.TaskUnavailable;
@@ -361,7 +370,7 @@ pub fn cli(a: A, io: Io, env: *const std.process.Environ.Map, args: []const Text
 }
 
 test "S1 state bound and staged bytes" {
-    try std.testing.expectEqual(@as(usize, 5439744), max_state);
+    try std.testing.expectEqual(@as(usize, 20971776), max_state);
     try std.testing.expectEqual(@as(usize, 65536), max_staging);
 }
 
@@ -442,7 +451,7 @@ test "S1 maximal state round trips and rejects one extra slot" {
     const a = ar.allocator();
     const slots = try a.alloc(task.Slot, task.capacity + 1);
     const epoch = std.math.maxInt(u64);
-    for (slots, 0..) |*slot, i| slot.* = .{ .slot = @intCast(i), .id = try a.print("bg-{d}-1024-16", .{epoch - i - 1}), .state = .cancel_requested };
+    for (slots, 0..) |*slot, i| slot.* = .{ .slot = @intCast(i), .id = try a.print("bg-{d}-1024-16", .{epoch - i - 1}), .progress = .{ .saved_bytes = epoch - 1, .observed_bytes = epoch, .cut = .archive_total, .cut_offset = epoch - 1, .archive_error = .identity, .log_incomplete = true }, .state = .cancel_requested };
     const h = try create(a, t.io, tmp.dir, @fromBackingInt(epoch), 1024, 64, slots[0..task.capacity], .{});
     defer h.close();
     try t.expect(h.original.len <= max_state);

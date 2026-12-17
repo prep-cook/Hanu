@@ -2587,7 +2587,7 @@ test "S1 synthetic reverse pure batch fits journal and projection at ceiling" {
             token.slot = p.slot;
             token.id = m.BlobHash.of(id);
             var path: [128]u8 = undefined;
-            receipts[count - 1 - i] = .{ .token = token, .result = .{ .id = id, .origin_head = origin.origin_head, .branch_ref = &hex, .status = .exited, .exit_code = 255, .duration_ms = std.math.maxInt(u64), .observed_bytes = std.math.maxInt(u64), .saved_bytes = m.task.max_saved, .archive = try a.dupe(u8, try m.task.archivePath(&path, id)), .log_incomplete = true } };
+            receipts[count - 1 - i] = .{ .token = token, .result = .{ .id = id, .origin_head = origin.origin_head, .branch_ref = &hex, .status = .exited, .exit_code = 255, .duration_ms = std.math.maxInt(u64), .observed_bytes = std.math.maxInt(u64), .saved_bytes = std.math.maxInt(u64) - 1, .cut = .archive_total, .cut_offset = std.math.maxInt(u64) - 1, .archive_error = .sync, .archive = try a.dupe(u8, try m.task.archivePath(&path, id)), .log_incomplete = true } };
         }
         s.meta.pending_bg = pending;
         for (receipts[0..count]) |item| s.claim(item.token);
@@ -2706,4 +2706,50 @@ test "S1 GC defers uncertain intent archives and leaves unrelated entries alone"
     _ = try s.acknowledgeEffects();
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, path, .{}));
     try tmp.dir.access(t.io, link, .{});
+}
+
+test "S3 sparse archive survives wide counters, then replays after deletion" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const size: u64 = (1 << 32) + 31;
+    var buf: [128]u8 = undefined;
+    const path = try m.task.archivePath(&buf, task_id);
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
+        defer s.close();
+        const token = try register(&s, a, null);
+        s.claim(token);
+        const f = try S.createBackgroundArchive(t.io, s.dir, task_id);
+        defer f.close(t.io);
+        try f.writePositionalAll(t.io, "end", size - 3);
+        const opened = try s.openArchive(path);
+        defer opened.close(t.io);
+        var bytes: [3]u8 = undefined;
+        try t.expectEqual(3, try opened.readPositionalAll(t.io, &bytes, size - 3));
+        try t.expectEqualStrings("end", &bytes);
+        _ = try s.commitBackground(&.{.{ .token = token, .result = .{
+            .id = task_id,
+            .origin_head = token.origin_head,
+            .branch_ref = &token.branch.hex(),
+            .status = .exited,
+            .exit_code = 0,
+            .observed_bytes = size + 1,
+            .saved_bytes = size,
+            .cut = .archive_total,
+            .cut_offset = size,
+            .duration_ms = 1,
+            .archive = path,
+            .log_incomplete = true,
+        } }});
+    }
+    try tmp.dir.deleteFile(t.io, path);
+    var recovered = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
+    defer recovered.close();
+    const result = (try recovered.snapshot(a)).background[0];
+    try t.expectEqual(size, result.saved_bytes);
+    try t.expectEqual(size, result.cut_offset.?);
+    try t.expectEqual(m.task.Cut.archive_total, result.cut.?);
 }

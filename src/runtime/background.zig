@@ -18,6 +18,7 @@ pub const TaskView = struct {
     id: task.Id,
     state: enum { staged, running, ready, cancel_requested, unknown },
     cancel_staged: bool = false,
+    progress: ?task.Progress = null,
     timeout_s: u32,
     start_ms: ?i64 = null,
     command: [160]u8 = @splat(0),
@@ -218,6 +219,9 @@ pub const Plan = struct {
 pub const Wake = struct { ptr: ?*anyopaque = null, notifyIdle: ?*const fn (*anyopaque) void = null };
 
 pub const Worker = struct {
+    policy: task.Policy,
+    budget: *exec.Archive.Budget,
+    changed: *std.atomic.Value(u64),
     startup: *Io.Mutex,
     queue: *Mail,
     base: *const std.process.Environ.Map,
@@ -248,6 +252,9 @@ pub const Slot = struct {
     token: task.Token = undefined,
     start_ms: i64 = 0,
     stop: exec.Cancellation = .init(false),
+    bg: exec.Background = .{},
+    monitor: exec.Archive.Monitor = .{ .changed = undefined },
+    reported: bool = false,
     future: ?Io.Future(void) = null,
     result: ?m.BackgroundResult = null,
     start: ?task.Facts = null,
@@ -287,9 +294,12 @@ pub const Slot = struct {
     pub fn launch(s: *Slot, worker: Worker) void {
         std.debug.assert(s.phase == .reserved);
         s.phase = .running;
+        s.monitor.changed = worker.changed;
+        s.bg.archive = .{ .policy = worker.policy, .shared = worker.budget, .monitor = &s.monitor };
         s.start_ms = Io.Clock.awake.now(s.io).toMilliseconds();
         worker.queue.expect(s.io, s.token);
         s.future = s.io.concurrent(run, .{ s, worker }) catch |err| {
+            s.bg.archive.retire();
             s.result = s.failure(err);
             s.notify(worker);
             return;
@@ -320,6 +330,8 @@ pub const Slot = struct {
 
     fn run(s: *Slot, w: Worker) void {
         defer s.notify(w);
+        const archive = &s.bg.archive;
+        defer archive.retire();
         // Serialize only descriptor acquisition, never supervision or reaping.
         w.startup.lockUncancelable(s.io);
         const Ack = struct {
@@ -331,8 +343,9 @@ pub const Slot = struct {
             }
         };
         var ack: Ack = .{ .q = w.queue, .slot = s };
-        var bg: exec.Background = .{ .startup = w.startup, .on_spawn = .{ .ptr = &ack, .notify = Ack.notify } };
-        defer bg.endStartup(s.io);
+        s.bg.startup = w.startup;
+        s.bg.on_spawn = .{ .ptr = &ack, .notify = Ack.notify };
+        defer s.bg.endStartup(s.io);
         if (exec.descriptors.denied()) |reason| {
             s.result = s.failure(error.fd_headroom);
             s.result.?.headroom = reason;
@@ -345,7 +358,10 @@ pub const Slot = struct {
             },
             else => null,
         };
-        defer if (file) |f| f.close(s.io);
+        if (file == null) {
+            archive.fail(.open);
+            archive.publish(s.io);
+        }
         var writer: Io.File.Writer = undefined;
         var discard: Io.Writer = .failing;
         if (file) |f| writer = f.writerStreaming(s.io, &.{});
@@ -354,38 +370,25 @@ pub const Slot = struct {
             .private_env = w.private_env,
             .worker_env = w.worker_env,
             .host_env = w.host_env,
-            .background = &bg,
+            .background = &s.bg,
             .spill = if (file == null) &discard else &writer.interface,
             .spill_path = s.path,
             .call_id = s.id,
             .cancel = &s.stop,
         }) catch |err| {
             // Missing evidence after spawn is not proof of a terminal status.
-            if (!bg.spawned) {
+            const path = s.finishArchive(file);
+            if (!s.bg.spawned) {
                 var receipt = s.failure(err);
-                if (file) |f| {
-                    receipt.archive = s.path;
-                    f.sync(s.io) catch {
-                        receipt.log_incomplete = true;
-                    };
-                }
+                receipt.archive = path;
+                receipt.log_incomplete = archive.progress.log_incomplete;
+                receipt.archive_error = archive.progress.archive_error;
                 s.result = receipt;
             }
             return;
         };
-        var incomplete = tool.log_incomplete or file == null;
-        var saved: u64 = 0;
-        if (file) |f| {
-            f.sync(s.io) catch {
-                incomplete = true;
-            };
-            const size = f.length(s.io) catch blk: {
-                incomplete = true;
-                break :blk 0;
-            };
-            saved = @min(size, tool.total_bytes, task.max_saved);
-            if (size != tool.total_bytes) incomplete = true;
-        }
+        const path = s.finishArchive(file);
+        const progress = archive.progress;
         const exited = !tool.timed_out and !tool.cancelled and tool.exit_code != null;
         s.result = .{
             .id = s.id,
@@ -393,12 +396,66 @@ pub const Slot = struct {
             .branch_ref = s.branch_ref,
             .status = if (exited) .exited else if (tool.timed_out) .timeout else if (tool.cancelled) .cancelled else .signaled,
             .exit_code = if (exited) tool.exit_code else null,
-            .signal = if (!tool.cancelled and !tool.timed_out) bg.signal else null,
+            .signal = if (!tool.cancelled and !tool.timed_out) s.bg.signal else null,
             .duration_ms = tool.duration_ms,
             .observed_bytes = tool.total_bytes,
-            .saved_bytes = saved,
-            .log_incomplete = incomplete,
-            .archive = if (file != null) s.path else null,
+            .saved_bytes = progress.saved_bytes,
+            .cut = progress.cut,
+            .cut_offset = progress.cut_offset,
+            .archive_error = progress.archive_error,
+            .log_incomplete = tool.log_incomplete or progress.log_incomplete,
+            .archive = path,
         };
     }
+
+    // Keep the original descriptor pinned until the path, link count and size
+    // have been checked. Never attest to a replacement or truncate a prefix.
+    fn finishArchive(s: *Slot, file: ?Io.File) ?Text {
+        const f = file orelse return null;
+        const archive = &s.bg.archive;
+        defer archive.publish(s.io);
+        defer f.close(s.io);
+        f.sync(s.io) catch archive.fail(.sync);
+        const current = Store.openArchiveAt(s.io, s.scratch, s.path) catch return s.unverified(.identity);
+        defer current.close(s.io);
+        const named = current.stat(s.io) catch return s.unverified(.identity);
+        const pinned = f.stat(s.io) catch return s.unverified(.identity);
+        if (named.inode != pinned.inode or pinned.nlink != 1 or pinned.permissions.toMode() & 0o7777 != 0o600) return s.unverified(.identity);
+        if (pinned.size != archive.progress.saved_bytes) return s.unverified(.size);
+        return s.path;
+    }
+
+    fn unverified(s: *Slot, reason: task.ArchiveError) ?Text {
+        s.bg.archive.fail(reason);
+        return null;
+    }
 };
+
+test "S3 sync, replacement and size failures are not policy cuts" {
+    const t = std.testing;
+    for ([_]task.ArchiveError{ .sync, .identity, .size }) |fault| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const id = "bg-1-1-1";
+        var buf: [128]u8 = undefined;
+        var vt = t.io.vtable.*;
+        if (fault == .sync) vt.fileSync = Io.failingFileSync;
+        var slot: Slot = .{ .io = .{ .userdata = t.io.userdata, .vtable = &vt }, .path = try task.archivePath(&buf, id), .scratch = tmp.dir };
+        const file = try Store.createBackgroundArchive(t.io, tmp.dir, id);
+        try file.writeStreamingAll(t.io, "abc");
+        slot.bg.archive.progress = .{ .saved_bytes = 3, .observed_bytes = 3 };
+        if (fault == .identity) {
+            try tmp.dir.deleteFile(t.io, slot.path);
+            const replacement = try Store.createBackgroundArchive(t.io, tmp.dir, id);
+            defer replacement.close(t.io);
+            try replacement.writeStreamingAll(t.io, "xyz");
+        }
+        if (fault == .size) try file.writeStreamingAll(t.io, "d");
+        const path = slot.finishArchive(file);
+        const progress = slot.bg.archive.progress;
+        try t.expectEqual(fault, progress.archive_error.?);
+        try t.expectEqual(fault == .sync, path != null);
+        try t.expect(progress.log_incomplete and progress.cut == null);
+        try t.expectEqual(3, progress.saved_bytes);
+    }
+}

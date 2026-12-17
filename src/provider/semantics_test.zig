@@ -523,3 +523,37 @@ test "largest background facts retain the notice bound and replay exact GiB unit
     try t.expectEqual(2, std.mem.count(u8, bytes, "reserve=64"));
     try t.expectEqualStrings(bytes, try c.encode(a, .ws, input, null));
 }
+
+test "S3 replay wide archive counters on every attempt within the notice bound" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const id = "bg-18446744073709551615-1024-16";
+    const max = std.math.maxInt(u64);
+    const sample: m.task.Facts = .{ .running = 65536, .memory = .{ .available = max, .total = max, .host = true } };
+    var buf: [128]u8 = undefined;
+    const r: m.BackgroundResult = .{
+        .id = id,
+        .origin_head = @fromBackingInt(1),
+        .branch_ref = &m.BlobHash.of("branch").hex(),
+        .status = .signaled,
+        .signal = 9,
+        .exit_code = null,
+        .duration_ms = max,
+        .observed_bytes = max,
+        .saved_bytes = max - 1,
+        .cut = .archive_total,
+        .cut_offset = max - 1,
+        .archive_error = .sync,
+        .archive = try m.task.archivePath(&buf, id),
+        .log_incomplete = true,
+        .start = sample,
+        .finish = sample,
+    };
+    const in: c.Input = .{ .model = "m", .history = &.{.{ .kind = .background_result, .id = id }}, .background = &.{r} };
+    for ([_]c.Wire{ .ws, .sse }) |wire| {
+        const body = try c.encode(a, wire, in, null);
+        try t.expect(std.mem.find(u8, body, "18446744073709551614") != null);
+        for ([_][]const u8{ "archive_total", "cut_offset", "sync" }) |word| try t.expect(std.mem.find(u8, body, word) != null);
+    }
+}

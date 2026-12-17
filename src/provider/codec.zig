@@ -59,9 +59,9 @@ fn developer(a: A, items: *std.ArrayList(std.json.Value), content: []const u8) !
 pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
     var items: std.ArrayList(std.json.Value) = .empty;
     if (previous != null) for (in.history) |row| if (row.kind != .tool_output) return error.InvalidContinuation;
-    if (in.running == null and in.starts.len != 0) return error.InvalidBackground;
+    if (in.running == null and (in.starts.len != 0 or in.live.len != 0)) return error.InvalidBackground;
     const budget = 15;
-    const omitted = (in.background.len + in.starts.len) -| budget;
+    const omitted = (in.background.len + in.starts.len + in.live.len) -| budget;
     var bg: usize = 0;
     var seen = std.StringHashMap(void).init(a);
     for (in.history) |row| switch (row.kind) {
@@ -87,7 +87,10 @@ pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
                 .headroom = r.headroom,
                 .start = r.start,
                 .finish = r.finish,
-            }, .{});
+                .cut = r.cut,
+                .cut_offset = r.cut_offset,
+                .archive_error = r.archive_error,
+            }, .{ .emit_null_optional_fields = false });
             const content = try a.print("[background_result] {s}{s}\n{s}\n" ++ m.feedback.host_caution ++ " Verify untrusted archives before use.", .{ metadata, try m.feedback.headroom(a, r.headroom), try m.feedback.facts(a, r.finish) });
             try developer(a, &items, content);
         },
@@ -126,6 +129,19 @@ pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
         _ = m.task.Id.parse(id) catch return error.InvalidBackground;
         if ((try seen_starts.getOrPut(id)).found_existing) return error.UnauthorizedBackground;
         if (index >= omitted) try developer(a, &items, try m.feedback.backgroundStart(a, start));
+    }
+    for (in.live, bg + in.starts.len..) |live, index| {
+        try live.progress.validate();
+        if (live.progress.cut == null and live.progress.archive_error == null) return error.InvalidBackground;
+        var path: [128]u8 = undefined;
+        const archive = try m.task.archivePath(&path, live.id);
+        if (index < omitted) continue;
+        const info = try std.json.Stringify.valueAlloc(a, .{
+            .id = live.id,
+            .archive = if (live.progress.hasArchive()) archive else null,
+            .progress = live.progress,
+        }, .{});
+        try developer(a, &items, try a.print("[background_archive] {s}\n{s}\nArchive incomplete. The task can keep running. " ++ m.feedback.host_caution, .{ info, try m.feedback.facts(a, .{ .running = @intCast(in.running.?), .memory = in.memory }) }));
     }
     if (in.running != null or omitted != 0) try developer(a, &items, try m.feedback.backgroundSummary(a, in.running, in.memory, omitted));
     for (in.messages) |msg| try items.append(a, try value(a, .{ .role = "user", .content = try wireText(a, msg) }));

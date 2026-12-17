@@ -731,24 +731,28 @@ pub fn createBackgroundArchive(io: Io, dir: Io.Dir, id: []const u8) !Io.File {
 /// An archive ref from a journal is data, not an arbitrary path to open. Resolve
 /// just an epoch/hash leaf under this session's no-follow artifacts descriptor.
 pub fn openArchive(s: *const Session, path: []const u8) !Io.File {
+    return openArchiveAt(s.io, s.dir, path);
+}
+
+pub fn openArchiveAt(io: Io, dir: Io.Dir, path: []const u8) !Io.File {
     const leaf = Io.Dir.path.basename(path);
     const stem = mem.cutSuffix(u8, leaf, ".log") orelse return error.InvalidArtifact;
     const pair = mem.cutScalar(u8, stem, '-') orelse return error.InvalidArtifact;
     _ = std.fmt.parseUnsigned(u64, pair[0], 10) catch return error.InvalidArtifact;
     _ = m.BlobHash.parse(pair[1]) catch return error.InvalidArtifact;
-    const artifacts = try s.dir.openDir(s.io, "artifacts", .{ .follow_symlinks = false });
-    defer artifacts.close(s.io);
+    const artifacts = try dir.openDir(io, "artifacts", .{ .follow_symlinks = false });
+    defer artifacts.close(io);
     if (archives.isBackground(path)) {
         if (!mem.eql(u8, path["artifacts/bg/".len..], leaf) or !m.task.validHex(pair[1], 64) or pair[0].len == 0 or pair[0][0] == '0') return error.InvalidArtifact;
         for (pair[0]) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidArtifact;
-        const bg = try artifacts.openDir(s.io, "bg", .{ .follow_symlinks = false });
-        defer bg.close(s.io);
-        const f = try fs.regular(s.io, bg, leaf);
-        errdefer f.close(s.io);
-        if ((try f.stat(s.io)).nlink != 1) return error.InvalidArtifact;
+        const bg = try artifacts.openDir(io, "bg", .{ .follow_symlinks = false });
+        defer bg.close(io);
+        const f = try fs.regular(io, bg, leaf);
+        errdefer f.close(io);
+        if ((try f.stat(io)).nlink != 1) return error.InvalidArtifact;
         return f;
     }
-    return fs.regular(s.io, artifacts, leaf);
+    return fs.regular(io, artifacts, leaf);
 }
 
 pub fn getBlob(s: *const Session, a: A, h: m.BlobHash) ![]const u8 {

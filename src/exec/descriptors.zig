@@ -5,9 +5,9 @@ const task = @import("hanu_model").task;
 // The startup mutex covers the check through acquisition. The session
 // directory, any previous workers, viewer and wake handles are already open.
 // Archive creation holds two directories and one file. The directories close
-// before spawn, which uses /dev/null and two output pipes. Linux additionally
+// before spawn, which uses /dev/null and one output pipe. Linux additionally
 // needs an exec error pipe. dup2/dup3 targets existing descriptors 0..2.
-const peak = @max(2 + 1, 1 + 1 + 4 + (if (@import("builtin").os.tag == .linux) 2 else 0));
+const peak = @max(2 + 1, 1 + 1 + 2 + (if (@import("builtin").os.tag == .linux) 2 else 0));
 
 pub fn denied() ?task.Headroom {
     var reason: task.Headroom = .{ .need = peak };

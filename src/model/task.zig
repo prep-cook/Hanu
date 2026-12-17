@@ -17,7 +17,6 @@ pub const Policy = struct {
     }
 };
 
-pub const max_saved = 64 * 1024 * 1024;
 pub const max_batch = 64;
 pub const max_call = 16;
 pub const auto_limit = 6;
@@ -88,6 +87,38 @@ pub const Start = struct {
     facts: ?Facts = null,
 };
 
+pub const Cut = enum { archive_max, archive_total };
+pub const ArchiveError = enum { open, read, write, flush, sync, size, identity, drain };
+
+/// Byte offsets and counters describe this archive, not the current policy.
+pub const Progress = struct {
+    observed_bytes: u64 = 0,
+    saved_bytes: u64 = 0,
+    cut: ?Cut = null,
+    cut_offset: ?u64 = null,
+    archive_error: ?ArchiveError = null,
+    log_incomplete: bool = false,
+
+    pub fn hasArchive(p: Progress) bool {
+        return switch (p.archive_error orelse return true) {
+            .open, .size, .identity => false,
+            else => true,
+        };
+    }
+
+    pub fn validate(p: Progress) !void {
+        if (p.archive_error == .open and (p.cut != null or p.saved_bytes != 0)) return error.InvalidBackground;
+        if (p.saved_bytes > p.observed_bytes) return error.InvalidBackground;
+        if ((p.cut != null) != (p.cut_offset != null)) return error.InvalidBackground;
+        if (p.cut_offset) |offset| {
+            if (offset != p.saved_bytes or offset >= p.observed_bytes) return error.InvalidBackground;
+        }
+        if (!p.log_incomplete and (p.cut != null or p.archive_error != null or p.saved_bytes != p.observed_bytes)) return error.InvalidBackground;
+    }
+};
+
+pub const LiveNotice = struct { id: Text, progress: Progress };
+
 pub const Result = struct {
     id: Text,
     origin_head: m.NodeId,
@@ -104,6 +135,13 @@ pub const Result = struct {
     headroom: ?Headroom = null,
     start: ?Facts = null,
     finish: ?Facts = null,
+    cut: ?Cut = null,
+    cut_offset: ?u64 = null,
+    archive_error: ?ArchiveError = null,
+
+    pub fn progress(r: Result) Progress {
+        return .{ .observed_bytes = r.observed_bytes, .saved_bytes = r.saved_bytes, .cut = r.cut, .cut_offset = r.cut_offset, .archive_error = r.archive_error, .log_incomplete = r.log_incomplete };
+    }
 
     // Omit absent additions: the canonical encoding is also the journal hash.
     pub fn jsonStringify(r: *const Result, j: *std.json.Stringify) !void {
@@ -133,14 +171,16 @@ pub const Result = struct {
             if (name.len == 0 or name.len > 48) return error.InvalidBackground;
             for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidBackground;
         }
-        if (r.saved_bytes > max_saved or r.saved_bytes > r.observed_bytes or (!r.log_incomplete and r.saved_bytes != r.observed_bytes)) return error.InvalidBackground;
+        try r.progress().validate();
+        if (r.cut != null and r.status == .spawn_failed) return error.InvalidBackground;
         if (r.archive) |p| {
+            if (!r.progress().hasArchive()) return error.InvalidBackground;
             if (!eq(u8, path, p)) return error.InvalidBackground;
-        } else if (r.saved_bytes != 0) return error.InvalidBackground;
+        } else if ((r.saved_bytes != 0 or r.cut != null) and r.archive_error != .identity and r.archive_error != .size) return error.InvalidBackground;
     }
 };
 
-pub const Slot = struct { slot: u32, id: Text, state: enum { running, cancel_requested, ready, staged } };
+pub const Slot = struct { slot: u32, id: Text, progress: ?Progress = null, state: enum { running, cancel_requested, ready, staged } };
 
 pub const State = struct {
     v: u8,
@@ -298,6 +338,7 @@ pub fn fold(a: A, s: State, staged: Staging) !Table {
         const id = try Id.parse(slot.id);
         if (slot.slot >= capacity or (i != 0 and s.slots[i - 1].slot >= slot.slot) or table.find(slot.id) != null) return error.InvalidTask;
         if (id.epoch > s.epoch or (id.epoch == s.epoch and id.call >= s.call) or (id.epoch == s.epoch) != (slot.state == .staged)) return error.InvalidTask;
+        if (slot.progress) |p| try p.validate();
         table.insert(slot);
     }
     for (staged.ops, 1..) |op, i| try table.apply(op, .{ .epoch = s.epoch, .call = s.call, .op = @intCast(i) });
@@ -430,4 +471,23 @@ test "S1 dynamic table validates ordered slots, IDs and reuses the lowest hole" 
     slots[2].slot = 2;
     slots[2].id = slots[0].id;
     try t.expectError(error.InvalidTask, fold(a, s, st));
+}
+
+test "S3 cuts require a discarded byte and exactly the saved offset" {
+    const t = std.testing;
+    var p: Progress = .{ .cut = .archive_max, .cut_offset = 4, .observed_bytes = 5, .saved_bytes = 4, .log_incomplete = true };
+    try p.validate();
+    p.log_incomplete = false;
+    try t.expectError(error.InvalidBackground, p.validate());
+    p.log_incomplete = true;
+    p.observed_bytes = 4;
+    try t.expectError(error.InvalidBackground, p.validate());
+    p.observed_bytes = 10;
+    p.cut_offset = 2;
+    try t.expectError(error.InvalidBackground, p.validate());
+    p.cut_offset = null;
+    try t.expectError(error.InvalidBackground, p.validate());
+    p.cut = null;
+    p.archive_error = .write;
+    try p.validate();
 }

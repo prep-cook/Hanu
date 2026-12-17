@@ -258,10 +258,26 @@ pub fn backgroundStart(a: A, start: m.task.Start) ![]const u8 {
     return a.print("[background_start] {s}\n{s}{s}\n{s}\n" ++ host_caution, .{ start.id, start.cause orelse "started", try headroom(a, start.headroom), try facts(a, start.facts) });
 }
 
+pub fn writeArchiveStatus(w: *std.Io.Writer, p: m.task.Progress) !void {
+    try w.print("saved {d}/{d} B", .{ p.saved_bytes, p.observed_bytes });
+    if (p.cut) |cause| try w.print(" · cut {t} at byte {d}", .{ cause, p.cut_offset.? });
+    if (p.archive_error) |err| try w.print(" · archive I/O failure: {t}", .{err});
+    if (p.log_incomplete) try w.writeAll(" (incomplete)");
+}
+
+pub fn archiveStatus(a: A, p: m.task.Progress) ![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(a);
+    defer text.deinit();
+    try writeArchiveStatus(&text.writer, p);
+    return text.toOwnedSlice();
+}
+
 pub fn background(a: A, res: m.BackgroundResult) ![]const u8 {
     var buf: [52]u8 = undefined;
     const detail = if (res.exit_code) |code| try std.fmt.bufPrint(&buf, ":{d}", .{code}) else if (res.signal) |sig| try std.fmt.bufPrint(&buf, ": signal {d}", .{sig}) else if (res.cause) |name| try std.fmt.bufPrint(&buf, ": {s}", .{name}) else "";
-    return a.print("bg {s} · origin #{d} · {t}{s} · {d}ms · saved {d}/{d} B · {s}{s}{s}\n{s}", .{ res.id, @backingInt(res.origin_head), res.status, detail, res.duration_ms, res.saved_bytes, res.observed_bytes, res.archive orelse "no archive", if (res.log_incomplete) " (incomplete)" else "", try headroom(a, res.headroom), try facts(a, res.finish) });
+    const archive = try archiveStatus(a, res.progress());
+    defer a.free(archive);
+    return a.print("bg {s} · origin #{d} · {t}{s} · {d}ms · {s} · {s}{s}\n{s}", .{ res.id, @backingInt(res.origin_head), res.status, detail, res.duration_ms, archive, res.archive orelse "no archive", try headroom(a, res.headroom), try facts(a, res.finish) });
 }
 
 pub fn unknownBackground(a: A, id: []const u8) ![]const u8 {

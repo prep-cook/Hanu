@@ -34,6 +34,7 @@ pub const Input = struct {
     running: ?usize = null,
     memory: m.task.Memory = .{},
     starts: []const m.task.Start = &.{},
+    live: []const m.task.LiveNotice = &.{},
     background: []const m.BackgroundResult = &.{},
     history: []const m.context.Row = &.{},
     blobs: []const m.context.ResolvedBlob = &.{},

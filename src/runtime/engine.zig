@@ -297,6 +297,8 @@ queue: Mail = .{},
 capture: TurnCapture = .{},
 file_controller: ?FileController = null,
 slots: bg.Set,
+live_saved: exec.Archive.Budget = .init(0),
+archive_version: std.atomic.Value(u64) = .init(0),
 task_rows: [100]TaskView = undefined,
 cached_tasks: TaskViews = .{},
 startup: Io.Mutex = .init,
@@ -1311,6 +1313,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
         try r.report(.{ .steering_count = 0 });
         for (msgs.items) |msg| try r.report(.{ .user = msg });
         var budget = try r.link.budget(msgs.items.len != 0, r.opts.model);
+        const live = try r.archiveNotices(a);
         const sample: ?m.task.Facts = if (!r.opts.canTask()) null else if (starts.len != 0) starts[0].facts else r.backgroundFacts();
         var ticket = r.fence.issue();
 
@@ -1330,6 +1333,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                 .running = if (sample) |v| v.running else null,
                 .memory = if (sample) |v| v.memory else .{},
                 .starts = starts,
+                .live = live,
                 .blobs = if (full) try r.loadBlobs(tmp, rows) else &.{},
                 .messages = msgs.items,
                 .model = r.opts.model,
@@ -1553,6 +1557,7 @@ fn stateLocked(r: *Runtime, i: u32, s: *bg.Slot) m.task.Slot {
     return .{
         .slot = i,
         .id = s.id,
+        .progress = if (s.phase == .reserved) null else s.monitor.snapshot(r.io),
         .state = if (s.phase == .reserved) .staged else if (finished) .ready else if (s.stop.load(.acquire) or staged) .cancel_requested else .running,
     };
 }
@@ -1579,7 +1584,7 @@ pub fn taskViews(r: *Runtime) TaskViews {
 pub fn taskWindow(r: *Runtime, cursor: u32) TaskViews {
     r.queue.mutex.lockUncancelable(r.io);
     defer r.queue.mutex.unlock(r.io);
-    const version = r.slots.version + r.queue.completion_seq;
+    const version = r.slots.version + r.queue.completion_seq + r.archive_version.load(.acquire);
     if (r.cached_tasks.version == version and r.cached_tasks.cursor == cursor) return r.cached_tasks;
     const indices = r.slots.order.items[r.slots.lower(cursor)..];
     const rows = r.task_rows[0..@min(indices.len, r.task_rows.len)];
@@ -1594,7 +1599,9 @@ pub fn taskWindow(r: *Runtime, cursor: u32) TaskViews {
         const e = r.slots.entries.get(i).?;
         row.* = .{ .slot = i, .id = e.id, .timeout_s = e.timeout_s, .state = .unknown };
         const s = e.run orelse continue;
-        row.state = switch (r.stateLocked(i, s).state) {
+        const state = r.stateLocked(i, s);
+        row.progress = state.progress;
+        row.state = switch (state.state) {
             inline else => |tag| @field(@TypeOf(row.state), @tagName(tag)),
         };
         if (row.state != .staged) row.start_ms = s.start_ms;
@@ -1664,6 +1671,9 @@ fn activate(r: *Runtime, p: *bg.Plan, head: m.NodeId) void {
     for (p.reserved.items) |i| {
         const s = r.slots.get(i).?;
         s.launch(.{
+            .policy = r.opts.background,
+            .budget = &r.live_saved,
+            .changed = &r.archive_version,
             .startup = &r.startup,
             .queue = &r.queue,
             .base = r.base,
@@ -1677,6 +1687,21 @@ fn activate(r: *Runtime, p: *bg.Plan, head: m.NodeId) void {
     p.reserved.clearRetainingCapacity();
     p.discard(&r.slots);
     r.refreshTasks();
+}
+
+/// Freeze once per logical request, not on transport retry. Settlement
+/// still carries these facts even if this request omits or loses a notice.
+fn archiveNotices(r: *Runtime, a: A) ![]const m.task.LiveNotice {
+    var notices: std.ArrayList(m.task.LiveNotice) = .empty;
+    for (r.slots.order.items) |i| {
+        const s = r.slots.get(i) orelse continue;
+        if (s.phase != .running or s.reported) continue;
+        const p = s.monitor.snapshot(r.io);
+        if (p.cut == null and p.archive_error == null) continue;
+        try notices.append(a, .{ .id = s.id, .progress = p });
+        s.reported = true;
+    }
+    return notices.items;
 }
 
 fn backgroundFacts(r: *Runtime) m.task.Facts {
@@ -1849,7 +1874,8 @@ fn backgroundCommand(r: *Runtime, op: Mail.Background) !void {
             const s = r.slots.get(v.slot).?;
             const staged = v.state == .staged;
             const elapsed = if (staged) 0 else @max(0, Io.Clock.awake.now(r.io).toMilliseconds() - s.start_ms);
-            try list.print(a, "\nslot {d} {s} {t} · origin #{d} · {d}ms · archive pending", .{ v.slot, id, v.state, @backingInt(if (staged) r.session.meta.head else s.token.origin_head), elapsed });
+            try list.print(a, "\nslot {d} {s} {t} · origin #{d} · {d}ms · {s}", .{ v.slot, id, v.state, @backingInt(if (staged) r.session.meta.head else s.token.origin_head), elapsed, if (v.progress) |p| try m.feedback.archiveStatus(a, p) else "archive pending" });
+            if (v.progress) |p| try list.print(a, " · {s}", .{if (p.hasArchive()) s.path else "no archive"});
         }
         if (view.next != null) try list.print(a, "\n+{d}", .{view.total - view.rows.len});
         for (try r.recent(a)) |res| try list.print(a, "\n{s}", .{try m.feedback.background(a, res)});
@@ -1894,6 +1920,7 @@ fn backgroundCommand(r: *Runtime, op: Mail.Background) !void {
 fn stopTask(r: *Runtime, s: *bg.Slot) void {
     r.queue.cancellingTask(r.io, s.token, true);
     s.stop.store(true, .release);
+    s.bg.wake.set(r.io);
     r.slots.version += 1;
 }
 
@@ -3166,6 +3193,7 @@ test "five workers join through a saturated mailbox and invalidate the prefix be
     for (0..254) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .clear } });
     for (0..2) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .ended = .model } });
     r.opts.limits.max_turns = 2;
+    r.opts.background.archive_max = 64 * 1024 * 1024;
     try testWatches(&r, &.{
         "[[ $HANU_API_KEY_ENV == HANU_WORKER_KEY && $HANU_WORKER_KEY == distinct && -z ${PRIVATE+x} && -d $HANU_AGENT_LEDGER && ${#HANU_AGENT_RUN} == 32 && $HANU_MAX_TURNS == 2 ]] || exit 1; printf '%s' \"$HANU_TASK_STATE$HANU_CONTEXT_FILE$HANU_TODO_FILE$HANU_TASK_STAGING$KEPT\"; cd /tmp; export KEPT=changed",
         "dd if=/dev/zero bs=1048576 count=65 2>/dev/null",
@@ -4794,4 +4822,71 @@ test "configured max_tasks counts reservations in Set.add and releases them on r
     try t.expectEqual(i, try r.slots.add(&r.session, op, shell, "/"));
     r.slots.release(i, false);
     r.slots.compact();
+}
+
+test "S3 exact prefix, one over, early output close, live charge reuse and independent noisy siblings" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var opts = test_advisor;
+    opts.background = .{ .archive_max = 5, .archive_total = 7 };
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var r = try init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), opts, false, .{});
+    defer r.deinit();
+    try testWatches(&r, &.{ "printf 12345; exec 1>&- 2>&-; while [[ ! -f release ]]; do sleep .02; done", "printf abcdef; while [[ ! -f release ]]; do sleep .02; done" });
+    const end = Io.Clock.awake.now(t.io).toMilliseconds() + 5000;
+    while (true) {
+        var sum: u64 = 0;
+        for (r.slots.order.items) |i| {
+            const size = (try tmp.dir.statFile(t.io, r.slots.get(i).?.path, .{})).size;
+            try t.expect(size <= 5);
+            sum += size;
+        }
+        try t.expect(sum <= 7);
+        if (sum == 7) break;
+        if (Io.Clock.awake.now(t.io).toMilliseconds() >= end) return error.Starved;
+        try t.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testWatches(&r, &.{"printf '%0100000d' 0; printf done > marker"});
+    const zero = r.slots.get(2).?;
+    zero.awaitWorker();
+    try t.expectEqual(7, r.live_saved.load(.monotonic));
+    try t.expectEqual(.archive_total, zero.result.?.cut.?);
+    try t.expectEqual(0, zero.result.?.cut_offset.?);
+    try t.expectEqual(0, zero.result.?.saved_bytes);
+    try t.expectEqual(100000, zero.result.?.observed_bytes);
+    const views = r.taskViews();
+    try t.expectEqual(100000, views.rows[2].progress.?.observed_bytes);
+    const notices = try r.archiveNotices(a);
+    try t.expect(notices.len >= 2);
+    try t.expectEqual(0, (try r.archiveNotices(a)).len);
+    try t.expectEqualStrings("done", try tmp.dir.readFileAlloc(t.io, "marker", a, .unlimited));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "release", .data = "" });
+    for (0..2) |i| r.slots.get(@intCast(i)).?.awaitWorker();
+    try t.expectEqual(0, r.live_saved.load(.monotonic));
+    // Publishing the joined receipts can fail. That must not pin the budget
+    // or release it a second time on retry.
+    zero.result.?.cut_offset = 1;
+    try t.expectError(error.InvalidBackground, r.drainBackground());
+    zero.result.?.cut_offset = 0;
+    _ = try r.drainBackground();
+    try t.expectEqual(0, r.live_saved.load(.monotonic));
+    for ([_][]const u8{ "12345", "123456" }) |bytes| {
+        try testWatches(&r, &.{try a.print("printf {s}", .{bytes})});
+        const s = r.slots.get(0).?;
+        s.awaitWorker();
+        const result = s.result.?;
+        try t.expectEqualStrings("12345", try tmp.dir.readFileAlloc(t.io, result.archive.?, a, .unlimited));
+        try t.expectEqual(bytes.len > 5, result.log_incomplete);
+        if (bytes.len > 5) {
+            try t.expectEqual(.archive_max, result.cut.?);
+            try t.expectEqual(5, result.cut_offset.?);
+        } else try t.expect(result.cut == null);
+        _ = try r.drainBackground();
+    }
 }
