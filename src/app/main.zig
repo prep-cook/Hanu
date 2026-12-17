@@ -794,3 +794,46 @@ test "status identifies the running provider and never formats the credential" {
     try t.expect(std.mem.find(u8, next, live.key) == null);
     try t.expect(std.mem.endsWith(u8, next, "Key: env HANU_API_KEY"));
 }
+
+test "fork removes the recovered copy if writing the start event fails" {
+    // Calling runAgent directly would instantiate the real TUI against libvaxis's test TTY.
+    if (@import("features").tui) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try env.put("HANU_API_KEY", "fixture");
+    try env.put("HANU_MODEL", "m");
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{"m":{"api":"responses"}}}
+    });
+    const init: std.process.Init = .{
+        .minimal = .{ .environ = .empty, .args = .{ .vector = &.{} } },
+        .arena = &ar,
+        .gpa = t.allocator,
+        .io = t.io,
+        .environ_map = &env,
+        .preopens = .empty,
+    };
+    var messages: std.Io.Writer.Allocating = .init(a);
+    var source: Launch = .{};
+    var diagnostic: ?config.CatalogDiagnostic = null;
+    try t.expectEqual(0, try runAgent(init, tmp.dir, .{ .new_id = "source" }, false, &messages.writer, &messages.writer, &source, &diagnostic));
+
+    // The JSON start event follows recovery but precedes the startup commit.
+    var prefix: [128]u8 = undefined;
+    var out = std.Io.Writer.fixed(&prefix);
+    var launch: Launch = .{};
+    const args: cli.Args = .{ .session = "source", .fork = true, .new_id = "copy", .json = true };
+    try t.expectError(error.WriteFailed, runAgent(init, tmp.dir, args, false, &out, &messages.writer, &launch, &diagnostic));
+    try t.expect(std.mem.startsWith(u8, out.buffered(), "{\"start\":"));
+    try t.expect(!launch.started);
+    const sessions = (try config.sessionRoot(a, t.io, tmp.dir, &env)).?;
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, try a.print("{s}/copy", .{sessions}), .{}));
+    _ = try tmp.dir.statFile(t.io, try a.print("{s}/source/session.jsonl", .{sessions}), .{});
+}
