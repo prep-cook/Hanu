@@ -530,7 +530,7 @@ fn settings(cx: Context, args: cli.Args, c: cli.Command) !u8 {
         try config.set(a, cx.io, cx.project, cx.env, if (args.project) .project else .user, &.{.{ .name = args.targets[0], .text = args.targets[1] }});
         return 0;
     }
-    const items = try config.explain(a, cx.io, cx.project, cx.env, cx.config_diagnostic);
+    const items = try config.explain(a, cx.io, cx.project, cx.env, .{ .diagnostic = cx.config_diagnostic });
     if (c == .config_get) {
         for (items) |item| if (std.mem.eql(u8, item.key, args.targets[0])) {
             const v = try std.json.parseFromSliceLeaky(std.json.Value, a, item.value, .{});

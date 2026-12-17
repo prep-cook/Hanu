@@ -21,7 +21,7 @@ pub const Query = struct {
 pub const Effort = enum { none, minimal, low, medium, high, xhigh, max };
 const transport = @import("hanu_provider").transport;
 const Api = enum { responses, chat_completions, messages, unknown };
-const Source = enum { user, project };
+const Source = config.Target;
 
 const Sources = struct {
     aa_slug: ?Source = null,
@@ -280,9 +280,10 @@ fn readFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path) !Text {
     return raw;
 }
 
-fn loadFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path, dir: *Directory) !void {
+fn loadFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path, dir: *Directory, staged: ?Text) !void {
     const a = d.a;
-    const raw = try readFile(d, io, project, path);
+    const raw = staged orelse try readFile(d, io, project, path);
+    if (raw.len > file_limit) return d.invalid("file exceeds 256 KiB", .{});
     var scanner = std.json.Scanner.initCompleteInput(a, raw);
     defer scanner.deinit();
     var pos: std.json.Diagnostics = .{};
@@ -369,12 +370,16 @@ const Diagnostic = struct {
     }
 };
 
-pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Text, diagnostic: ?*?CatalogDiagnostic) !Directory {
+const Staged = struct { target: Source, bytes: Text };
+
+pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Text, diagnostic: ?*?CatalogDiagnostic, staged: ?Staged) !Directory {
     var d: Diagnostic = .{ .a = a, .user = user, .home = home, .out = diagnostic };
     var dir: Directory = .empty;
     for ([_]Source{ .user, .project }) |source| {
         d.source = source;
-        loadFile(d, io, project, if (source == .user) user orelse continue else .{ .relative = project_dir }, &dir) catch |err| switch (err) {
+        const path = if (source == .user) user orelse continue else files.Path{ .relative = project_dir };
+        const bytes = if (staged != null and staged.?.target == source) staged.?.bytes else null;
+        loadFile(d, io, project, path, &dir, bytes) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => |e| return e,
         };

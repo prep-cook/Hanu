@@ -314,7 +314,7 @@ test "worker source is user-only even with an environment override" {
     try tmp.dir.deleteFile(t.io, ".hanu/config.json");
     try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "worker_api_key_env", .text = "SOURCE" }});
     for ([_][]const u8{ "\"OVERRIDE\"", "\"SOURCE\"" }) |want| {
-        const items = try config.explain(a, t.io, tmp.dir, &env, null);
+        const items = try config.explain(a, t.io, tmp.dir, &env, .{});
         try t.expectEqualStrings(want, item(items, "worker_api_key_env").value);
         _ = env.swapRemove("HANU_WORKER_API_KEY_ENV");
     }
@@ -610,21 +610,24 @@ test "language: the config key and HANU_LANGUAGE override the locale" {
     try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
     try env.put("LANG", "zh_TW.UTF-8");
     try t.expectEqual(.@"zh-TW", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.language);
-    try t.expectEqualStrings("locale", item(try config.explain(a, t.io, tmp.dir, &env, null), "language").source);
+    const inherited = item(try config.explain(a, t.io, tmp.dir, &env, .{}), "language");
+    try t.expect(inherited.target == null);
+    try t.expectEqualStrings("locale", inherited.source);
     try tmp.dir.createDirPath(t.io, ".config/hanu");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"language\":\"en\"}" });
     try t.expectEqual(.en, (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.language);
-    try t.expectEqualStrings("user", item(try config.explain(a, t.io, tmp.dir, &env, null), "language").source);
+    try t.expectEqualStrings("user", item(try config.explain(a, t.io, tmp.dir, &env, .{}), "language").source);
     try tmp.dir.createDirPath(t.io, ".hanu");
     const path = ".hanu/config.json";
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{\"language\":\"zh-CN\"}" });
     try t.expectEqual(.@"zh-CN", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.language);
-    const items = try config.explain(a, t.io, tmp.dir, &env, null);
+    const items = try config.explain(a, t.io, tmp.dir, &env, .{});
     try t.expectEqualStrings("\"zh-CN\"", item(items, "language").value);
+    try t.expectEqualStrings("\"en\"", item(items, "language").target.?);
     try t.expectEqualStrings("project", item(items, "language").source);
     try env.put("HANU_LANGUAGE", "zh-TW");
     try t.expectEqual(.@"zh-TW", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.language);
-    try t.expectEqualStrings("env", item(try config.explain(a, t.io, tmp.dir, &env, null), "language").source);
+    try t.expectEqualStrings("env", item(try config.explain(a, t.io, tmp.dir, &env, .{}), "language").source);
     for ([_][]const u8{ "", "zh", "zh_TW", "zh-tw", "EN", "fr" }) |bad| {
         try env.put("HANU_LANGUAGE", bad);
         try t.expectError(error.InvalidLanguage, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
@@ -664,7 +667,7 @@ test "config show reports each value with the layer that set it" {
         \\{"theme":"moon","model":"other"}
     });
     try env.put("HANU_TRANSPORT", "sse");
-    const items = try config.explain(g, t.io, tmp.dir, &env, null);
+    const items = try config.explain(g, t.io, tmp.dir, &env, .{});
     try t.expectEqual(config.keys.len, items.len);
     const want = [_][3][]const u8{
         .{ "base_url", "\"http://127.0.0.1:8317/v1\"", "default" },
@@ -718,7 +721,7 @@ test "config set writes the user or project file and refuses user-only keys in t
         \\
     , user);
     try t.expectEqual(0o600, (try tmp.dir.statFile(t.io, ".config/hanu/config.json", .{})).permissions.toMode() & 0o777);
-    const items = try config.explain(g, t.io, tmp.dir, &env, null);
+    const items = try config.explain(g, t.io, tmp.dir, &env, .{});
     try t.expectEqualStrings("project", item(items, "skills_dirs").source);
     try t.expectEqualStrings("[\"skills\"]", item(items, "skills_dirs").value);
     try t.expectEqualStrings("user", item(items, "theme").source);
@@ -837,7 +840,7 @@ fn expectMaxTokensError(entry: []const u8, reason: []const u8) !void {
     const raw = try a.print("{{\"version\":1,\"models\":{{\"m\":{s}}}}}", .{entry});
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data = raw });
     var diag: ?config.models.CatalogDiagnostic = null;
-    try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, null, "", &diag));
+    try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, null, "", &diag, null));
     try t.expect(mem.endsWith(u8, diag.?.raw, reason));
 }
 
@@ -887,7 +890,7 @@ test "MCP definitions are user-only, replaced as a unit and explained without bi
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{\"mcp_servers\":null}" });
     const selected = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .mcp);
     try t.expectEqualStrings("$HOME", selected.settings.mcp_servers[0].argv[1]);
-    const shown = item(try config.explain(a, t.io, tmp.dir, &env, null), key);
+    const shown = item(try config.explain(a, t.io, tmp.dir, &env, .{}), key);
     try t.expectEqualStrings("user", shown.source);
     try t.expectEqualStrings("{\"a-2.z_\":{\"transport\":\"stdio\"}}", shown.value);
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{\"mcp_servers\":{}}" });
@@ -896,7 +899,7 @@ test "MCP definitions are user-only, replaced as a unit and explained without bi
     for ([_]config.ResolveOptions{ .models, .skills, .probe }) |purpose| _ = try config.resolve(a, t.io, tmp.dir, &env, &.{}, purpose);
     try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = key, .text = "{}" }});
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{}" });
-    try t.expectEqualStrings("{}", item(try config.explain(a, t.io, tmp.dir, &env, null), key).value);
+    try t.expectEqualStrings("{}", item(try config.explain(a, t.io, tmp.dir, &env, .{}), key).value);
 }
 
 test "MCP definitions reject ambiguous and unsafe fields offline" {
@@ -961,7 +964,7 @@ test "write pricing parses and displays exact decimals and replaces the whole pr
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data =
         \\{"version":1,"models":{"a":{"price":{"input":1,"output":2}},"c":{"price":{"input":4,"cache_write":0.00000000100,"output":8}}}}
     });
-    const dir = try config.models.loadDirectory(a, t.io, tmp.dir, .{ .relative = "user" }, "", null);
+    const dir = try config.models.loadDirectory(a, t.io, tmp.dir, .{ .relative = "user" }, "", null, null);
     for ([_][]const u8{
         \\{"input":1,"output":2}
         ,
@@ -976,7 +979,7 @@ test "write pricing parses and displays exact decimals and replaces the whole pr
     for ([_][]const u8{ "-1", "1e2", "1.2E-3", "0.0000000001", "18446744073.709551616", "18446744074", "null", "\"5\"" }) |bad| {
         const raw = try mem.concat(a, u8, &.{ "{\"version\":1,\"models\":{\"a\":{\"price\":{\"input\":4,\"output\":8,\"cache_write\":", bad, "}}}}" });
         try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = raw });
-        try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, null, "", null));
+        try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, null, "", null, null));
     }
 }
 
@@ -1037,4 +1040,72 @@ test "setup publication checks all original files before the first replacement" 
     try tmp.dir.deleteFile(t.io, ".hanu/config.json");
     try files.publish(a, t.io, tmp.dir, writes, &completed);
     try t.expect(completed.contains(.@"models.json") and completed.contains(.@"config.json"));
+}
+
+test "setup source report separates target, inherited values, catalog, environment and flags" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try env.put("HANU_THEME", "moon");
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data =
+        \\{"model":"m","retry":{"jitter":false},"theme":"dawn","context_budget":0.2500,"extra_headers":{"x-test":"hidden-value"}}
+    });
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
+        \\{"retry":{"jitter":true}}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{"m":{"context_window":100}}}
+    });
+    const items = try config.explain(a, t.io, tmp.dir, &env, .{ .target = .user, .flags = &.{"--store"} });
+    for ([_][3][]const u8{
+        .{ "model", "user", "\"m\"" },           .{ "retry.jitter", "project", "true" },      .{ "theme", "env", "\"moon\"" },
+        .{ "store", "flag", "true" },            .{ "context_window", "models.json", "100" }, .{ "context_budget", "user", "25" },
+        .{ "retry.enabled", "default", "true" },
+    }) |row| {
+        try t.expectEqualStrings(row[1], item(items, row[0]).source);
+        try t.expectEqualStrings(row[2], item(items, row[0]).value);
+    }
+    try t.expectEqualStrings("false", item(items, "retry.jitter").target.?);
+    try t.expectEqualStrings("0.2500", item(items, "context_budget").target.?);
+    try t.expect(item(items, "store").target == null);
+    try t.expect(mem.find(u8, try std.json.Stringify.valueAlloc(a, items, .{}), "hidden-value") == null);
+}
+
+test "setup save validates staged config and both catalogs against project, environment and flags" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{"m":{"profile":"kimi"}}}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
+        \\{"context_budget":0.5}
+    });
+    const edit = try config.prepare(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "model", .text = "m" }});
+    var writes = config.files.Writes.initFill(null);
+    var catalog = edit.write;
+    catalog.bytes =
+        \\{"version":1,"models":{"m":{"api":"chat_completions"}}}
+    ;
+    writes.set(.@"models.json", catalog);
+    var done: config.files.Completed = .empty;
+    try t.expectError(error.InvalidConfig, edit.save(a, t.io, tmp.dir, &env, &.{}, writes, &done));
+    try env.put("HANU_CONTEXT_WINDOW", "200");
+    try t.expectError(error.UnsupportedEffort, edit.save(a, t.io, tmp.dir, &env, &.{ "--effort", "medium" }, writes, &done));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".config", .{}));
+    try edit.save(a, t.io, tmp.dir, &env, &.{ "--effort", "high" }, writes, &done);
+    const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run);
+    try t.expectEqual(100, cfg.settings.context_budget);
+    try t.expect(cfg.api.chat_completions == .kimi);
 }
