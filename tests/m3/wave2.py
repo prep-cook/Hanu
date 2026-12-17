@@ -100,6 +100,58 @@ def policy():
                 print('PASS', label, results[-1]['output'][-300:], starts[0], completed[0], flush=True)
 
 
+def archive_caps():
+    for cause, per_task, total, offset in [('archive_max', 7, 31, 7), ('archive_total', 31, 5, 5)]:
+        release = project / (cause + '-release')
+        marker = project / (cause + '-after')
+        quiet = project / (cause + '-quiet')
+        # Hold the noisy worker across the next request. Its sibling produces
+        # no output, so it cannot take the noisy worker's last reservation.
+        noisy = (f'printf ABCDEFGHI; printf %0100000d 0; touch {marker}; '
+                 f'until test -e {release}; do printf %065536d 0; sleep .01; done')
+        calls = [tool('start', f"hanu task watch --timeout-s 60 -- '{noisy}'\n"
+                      f"hanu task watch --timeout-s 60 -- 'until test -e {marker}; do sleep .01; done; touch {quiet}'")]
+
+        def reply(body, i, conn):
+            if i == 2:
+                wait(quiet.exists, 'quiet sibling past the cut')
+                return [complete(str(i), tool('inspect', 'hanu task ls > live-page'))], False
+            return [complete(str(i), *(calls if i == 1 else [answer('done')]))], False
+
+        with Lab(cause, reply) as lab:
+            for key, value in [('archive_max', per_task), ('archive_total', total)]:
+                subprocess.run([exe, 'config', 'set', 'background.' + key, str(value)], cwd=project, check=True)
+            with Terminal(cause, ['advisor']) as term, ExitStack() as cleanup:
+                cleanup.callback(release.touch)
+                term.submit('capture')
+                sd = locate(lab.wires[0][1]['prompt_cache_key'])
+                live = json.loads((project / 'live-page').read_bytes())['slots'][0]
+                assert live['state'] == 'running' and marker.exists() and quiet.exists(), live
+                progress = live['progress']
+                assert progress['cut'] == cause and progress['cut_offset'] == progress['saved_bytes'] == offset, live
+                assert progress['observed_bytes'] >= 100009 and progress['log_incomplete'] and not progress['archive_error']
+                send(term, '/bg ls', f'cut {cause} at byte {offset}'.encode())
+                items = [x for _, body in lab.wires for x in notices(body) if x.startswith('[background_archive] ')]
+                assert len(items) == 1, items
+                event = json.loads(items[0].splitlines()[0].split(' ', 1)[1])
+                assert event['id'] == live['id'] and event['progress']['cut'] == cause
+                release.touch()
+                wait(lambda: term.pump(.02) or any(cause in x for _, body in lab.wires for x in notices(body)
+                                                    if x.startswith('[background_result] ')), 'cut on replay')
+                settle(term)
+                _, _, history = lab.snapshot(sd, 'cuts')
+                results = [n['kind']['background_result'] for n in history if 'background_result' in n['kind']]
+                assert len(results) == 2 and all(r['exit_code'] == 0 for r in results), results
+                r, = [r for r in results if r['id'] == live['id']]
+                assert r['cut'] == cause and r['cut_offset'] == r['saved_bytes'] == offset
+                assert r['observed_bytes'] >= progress['observed_bytes'] and r['log_incomplete']
+                assert (sd / r['archive']).read_bytes() == b'ABCDEFGHI'[:offset]
+                send(term, '/pager ' + r['id'], b'ABCDE')
+                os.write(term.fd, b'q')
+                settle(term)
+    print('PASS exact task and live caps, post-cut output, quiet sibling, listings, peer and pager', flush=True)
+
+
 def replay():
     (project / 'sub').mkdir()
     os.environ['ARTIFICIAL_ANALYSIS_API_KEY'] = 'private-sentinel'
@@ -385,6 +437,7 @@ if __name__ == '__main__':
     policy()
     if 'policy' in sys.argv:
         sys.exit(0)
+    archive_caps()
     replay()
     entry_snapshots()
     controls()
