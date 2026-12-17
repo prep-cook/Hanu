@@ -1557,3 +1557,26 @@ test "metadata publication owns 1000 pending rows within a bounded scratch budge
     try t.expectEqualStrings(try std.json.Stringify.valueAlloc(a, meta, .{}), prepared.bytes);
     try t.expectEqualDeep(rows, prepared.owned.pending_bg);
 }
+
+test "plan rejects slot 65537 and oversized cancellation deltas before allocation" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try handles(t.allocator, t.io, tmp.dir, .create);
+    defer s.close();
+    s.meta.role = .advisor;
+    const pending = try t.allocator.alloc(PendingBg, 65536);
+    defer t.allocator.free(pending);
+    s.meta.pending_bg = pending;
+    const nodes = [_]m.EventNode{.{ .id = @fromBackingInt(1), .parent_id = .root, .ts_ms = 0, .kind = .{ .tool_exec = .{ .call_id = "ok", .exit_code = 0 } } }};
+    const one = [_]Registration{.{ .slot = 65536, .id = "bg-1-1-1", .timeout_s = 1, .command_hash = m.BlobHash.of("true") }};
+    var empty: std.heap.FixedBufferAllocator = .init(&.{});
+    try t.expectError(error.InvalidTask, s.plan(empty.allocator(), .{ .new = &one }, &nodes));
+    const cancel = try t.allocator.alloc(u32, 65537);
+    defer t.allocator.free(cancel);
+    for (cancel, 0..) |*slot, i| slot.* = @intCast(i);
+    try t.expectError(error.InvalidTask, s.plan(empty.allocator(), .{ .cancel = cancel }, &nodes));
+    try t.expectError(error.InvalidTask, s.plan(empty.allocator(), .{ .cancel = cancel[0..65] }, &nodes));
+    s.meta.pending_bg = pending[0..64];
+    try t.expectError(error.InvalidTask, s.plan(empty.allocator(), .{ .cancel = cancel[0..64], .new = &one }, &nodes));
+}

@@ -49,10 +49,6 @@ pub fn singleLine(dest: []u8, cmd: Text) void {
     }
 }
 
-fn less(_: void, x: u32, y: u32) std.math.Order {
-    return std.math.order(x, y);
-}
-
 fn compare(x: u32, y: u32) std.math.Order {
     return std.math.order(x, y);
 }
@@ -64,7 +60,11 @@ pub const Set = struct {
     entries: std.AutoHashMapUnmanaged(u32, Entry) = .empty,
     ids: std.AutoHashMapUnmanaged(task.Id, u32) = .empty,
     order: std.ArrayList(u32) = .empty,
-    holes: std.PriorityQueue(u32, void, less) = .empty,
+    holes: std.PriorityQueue(u32, void, struct {
+        fn order(_: void, x: u32, y: u32) std.math.Order {
+            return compare(x, y);
+        }
+    }.order) = .empty,
     high: u32 = 0,
     unknown: usize = 0,
     joined: usize = 0,

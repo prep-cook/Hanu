@@ -4862,3 +4862,28 @@ test "archive and spawn refusals settle with their own cause and no rerun" {
         }.refuse;
     }
 }
+
+test "slot 65537 is refused but holes still take priority in ascending order" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
+    defer r.deinit();
+    const slots = &r.slots;
+    // Model an occupied prefix without allocating 65,533 unrelated workers.
+    slots.high = 65533;
+    var op: m.task.Op = .{ .op = .watch, .id = "", .command = "true", .timeout_s = 1 };
+    for ([_][]const u8{ "bg-2-1-1", "bg-2-1-2", "bg-2-1-3" }, 65533..) |id, i| {
+        op.id = id;
+        try t.expectEqual(i, try slots.add(&r.session, op, .{ .cwd = "/" }, "/"));
+    }
+    op.id = "bg-2-1-4";
+    try t.expectError(error.TaskLimit, slots.add(&r.session, op, .{ .cwd = "/" }, "/"));
+    slots.release(65535, false);
+    slots.release(65533, false);
+    slots.compact();
+    try t.expectEqual(65533, try slots.add(&r.session, op, .{ .cwd = "/" }, "/"));
+    try t.expectEqualSlices(u32, &.{ 65533, 65534 }, slots.order.items);
+    try t.expectEqual(1, slots.lower(65534));
+}
