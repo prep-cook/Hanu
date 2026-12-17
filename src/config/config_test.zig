@@ -1244,3 +1244,78 @@ test "setup batch includes the trailing newline in the 64 KiB limit" {
     try t.expectEqual(limit, bytes.len);
     try t.expectEqual('\n', bytes[limit - 1]);
 }
+
+test "background policy merges dotted keys independently and rejects invalid writes atomically" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const defaults = try config.explain(a, t.io, tmp.dir, &env, .{});
+    try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "retry.max_attempts", .text = "2" }});
+    try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "background.max_tasks", .text = "65536" }});
+    try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "background.archive_max", .text = "2 GiB" }});
+    try config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "background.archive_total", .text = "1KiB" }});
+    try config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "background.max_tasks", .text = "3" }});
+    const path = ".hanu/config.json";
+    const before = try tmp.dir.readFileAlloc(t.io, path, a, .limited(4096));
+    for ([_][]const u8{ "65537", "-1", "1.0", "null" }) |bad|
+        try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "background.max_tasks", .text = bad }}));
+    for ([_][]const u8{ "0", "0 MiB", "1GB", "1.5 GiB", "18446744073709551616", "17179869184 GiB" }) |bad|
+        try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "background.archive_max", .text = bad }}));
+    try t.expectEqualStrings(before, try tmp.dir.readFileAlloc(t.io, path, a, .limited(4096)));
+    const values = try config.explain(a, t.io, tmp.dir, &env, .{});
+    for ([_][4][]const u8{ .{ "background.max_tasks", "0", "3", "project" }, .{ "background.archive_max", "5368709120", "2147483648", "user" }, .{ "background.archive_total", "21474836480", "1024", "project" }, .{ "retry.max_attempts", "11", "2", "user" } }) |want| {
+        for (values, defaults) |row, d| {
+            if (!mem.eql(u8, row.key, want[0])) continue;
+            try t.expectEqualStrings(want[1], d.value);
+            try t.expectEqualStrings(want[2], row.value);
+            try t.expectEqualStrings(want[3], row.source);
+            break;
+        } else return error.MissingKey;
+    }
+    for ([_][]const u8{ "null", "[]", "1", "{\"bad\":1}", "{\"max_tasks\":\"3\"}", "{\"max_tasks\":1,\"max_tasks\":2}", "{\"archive_max\":null}", "{\"archive_total\":\"1\"}", "{\"archive_total\":1.0}" }) |bad| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = try a.print("{{\"background\":{s}}}", .{bad}) });
+        _ = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .skills);
+        if (config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)) |_| return error.AcceptedInvalidPolicy else |_| {}
+    }
+}
+
+test "a mixed background and retry batch is atomic and resets only the selected leaf" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "background.max_tasks", .text = "7" }});
+    try config.set(a, t.io, tmp.dir, &env, .project, &.{
+        .{ .name = "background.max_tasks", .text = "3" },
+        .{ .name = "background.archive_total", .text = "18446744073709551615" },
+        .{ .name = "retry.jitter", .text = "false" },
+    });
+    const path = ".hanu/config.json";
+    const before = try tmp.dir.readFileAlloc(t.io, path, a, .unlimited);
+    var batch = [_]config.Change{
+        .{ .name = "background.archive_max", .text = "512 MiB" },
+        .{ .name = "background.max_tasks", .text = null },
+        .{ .name = "retry.max_attempts", .text = "0" },
+    };
+    try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .project, &batch));
+    try t.expectEqualStrings(before, try tmp.dir.readFileAlloc(t.io, path, a, .unlimited));
+    batch[2].text = "5";
+    try config.set(a, t.io, tmp.dir, &env, .project, &batch);
+    const items = try config.explain(a, t.io, tmp.dir, &env, .{ .target = .project });
+    const tasks = item(items, "background.max_tasks");
+    try t.expect(tasks.target == null);
+    try t.expectEqualStrings("user", tasks.source);
+    try t.expectEqualStrings("7", tasks.value);
+    try t.expectEqualStrings("\"512 MiB\"", item(items, "background.archive_max").target.?);
+    try t.expectEqualStrings("536870912", item(items, "background.archive_max").value);
+    try t.expectEqualStrings("18446744073709551615", item(items, "background.archive_total").target.?);
+    try t.expectEqualStrings("5", item(items, "retry.max_attempts").target.?);
+    try t.expectEqualStrings("false", item(items, "retry.jitter").target.?);
+}

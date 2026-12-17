@@ -1055,3 +1055,29 @@ test "turn diff treats Git pathspec magic literally" {
     try t.expect(mem.find(u8, files[0].hunks, "+magic") != null);
     try t.expectEqual(2, files[1].added);
 }
+
+test "background OOM preference reaches descendants but not the host" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    var sink = Io.Writer.fixed(&.{});
+    var stop = bash.Cancellation.init(false);
+    var opts = options(tmp.dir, &sink, &stop);
+    var bg: bash.Background = .{};
+    opts.background = &bg;
+    const path = "/proc/self/oom_score_adj";
+    const file = try Io.Dir.cwd().openFile(t.io, path, .{});
+    defer file.close(t.io);
+    var buf: [64]u8 = undefined;
+    var after: [64]u8 = undefined;
+    const original = buf[0..try file.readPositionalAll(t.io, &buf, 0)];
+    const score = try std.fmt.parseInt(i32, mem.trim(u8, original, "\n"), 10);
+    const cmd = try a.print("bash -c 'read n </proc/self/oom_score_adj; test \"$n\" = {d}'", .{@max(score, 500)});
+    const result = try bash.run(a, t.io, &env, .{ .cwd = "/" }, .{ .command = cmd, .timeout_s = 5 }, opts);
+    try t.expectEqualStrings(original, after[0..try file.readPositionalAll(t.io, &after, 0)]);
+    try t.expectEqual(@as(?u8, 0), result.exit_code);
+}

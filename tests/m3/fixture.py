@@ -456,7 +456,7 @@ class Terminal:
     process group, and pid is the shell's."""
     prompt = b'M3-SHELL$ '
 
-    def __init__(self, name, args=(), shell=False):
+    def __init__(self, name, args=(), shell=False, *, nofile=None):
         self.raw = bytearray()
         self.screen = Screen(32, 110)
         self.exited = self.closed = False
@@ -469,6 +469,9 @@ class Terminal:
             raise
         if self.pid == 0:
             try:
+                if nofile:
+                    import resource
+                    resource.setrlimit(resource.RLIMIT_NOFILE, nofile)
                 os.chdir(project)
                 fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 32, 110, 0, 0))
                 if shell:

@@ -4797,7 +4797,7 @@ test "descriptor exhaustion settles individual watches without aborting registra
     defer r.deinit();
     const old = try std.posix.getrlimit(.NOFILE);
     var limited = old;
-    limited.cur = @min(old.cur, 40);
+    limited.cur = @min(old.cur, 90);
     try std.posix.setrlimit(.NOFILE, limited);
     defer std.posix.setrlimit(.NOFILE, old) catch unreachable;
     const commands: [16][]const u8 = @splat("exec sleep 60");
@@ -4823,7 +4823,7 @@ test "descriptor exhaustion settles individual watches without aborting registra
     try t.expect(try r.drainBackground());
     const result = (try r.session.tree().get(r.session.meta.head)).kind.background_result;
     try t.expectEqual(.spawn_failed, result.status);
-    try t.expectEqualStrings("ProcessFdQuotaExceeded", result.cause.?);
+    try t.expectEqualStrings("fd_headroom", result.cause.?);
     try t.expect(r.taskViews().running > 0);
     try r.shutdownBackground();
     try t.expectEqual(0, r.session.meta.pending_bg.len);
@@ -4845,7 +4845,7 @@ test "archive and spawn refusals settle with their own cause and no rerun" {
             return error.SystemResources;
         }
     }.refuse;
-    for ([_][]const u8{ "SystemResources", "SystemFdQuotaExceeded" }) |cause| {
+    for ([_][]const u8{ "SystemResources", "ENFILE" }) |cause| {
         try testWatches(&r, &.{"true"});
         const slot = r.slots.get(0).?;
         try t.expectEqual(r.session.dir.handle, slot.scratch.handle);

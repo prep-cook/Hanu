@@ -43,7 +43,10 @@ def wait_ready(term, ids):
 def notices(body, running=None, omitted=0):
     items = [x['content'] for x in body['input'] if x.get('role') == 'developer']
     assert 1 <= len(items) <= 16 and all(len(x.encode()) <= 1024 for x in items), items
-    summary, = [x for x in items if 'running: ' in x]
+    summary, = [x for x in items if x.startswith('[background]')]
+    for x in items:
+        assert re.search(r'(?m)^(?:host )?memory: [0-9.]+ GiB available of [0-9.]+ GiB$', x), x
+        assert 'running: ' in x, x
     count = re.search(r'running: (\d+)\b', summary)
     assert count and (running is None or int(count[1]) == running), summary
     if omitted:
@@ -51,6 +54,46 @@ def notices(body, running=None, omitted=0):
     else:
         assert ' more' not in summary, summary
     return [x for x in items if x != summary]
+
+
+def policy():
+    for cap in (3, 4, 5, 0):
+        label = f'policy-{cap}'
+        release = project / (label + '-release')
+        command = f'until test -e {release}; do sleep .05; done'
+        watch = f"hanu task watch --timeout-s 60 -- '{command}'"
+        calls = [tool('launch', f'ulimit -n; for i in {{1..{cap or 1}}}; do {watch}; done')]
+        if cap:
+            calls.append(tool('overflow', "hanu task watch --timeout-s 60 -- 'touch BAD'"))
+
+        def reply(body, i, conn):
+            return [complete(str(i), *(calls if i == 1 else [answer('ok')]))], False
+
+        with Lab(label, reply) as lab:
+            key = 'background.max_tasks'
+            subprocess.run([exe, 'config', 'set', key, str(cap)], cwd=project, check=True)
+            assert str(cap) in subprocess.check_output([exe, 'config', 'get', key], cwd=project, text=True)
+            limit = 256 if cap else 64
+            with Terminal(label, ['advisor'], nofile=(48, limit)) as term:
+                term.submit('run')
+                follow = lab.wires[1][1]
+                results = outputs(follow)
+                assert str(limit) in results[0]['output'], results
+                items = notices(follow, cap)
+                starts = [x for x in items if x.startswith('[background_start]')]
+                assert len(starts) == (cap or 1), items
+                if cap:
+                    assert f'background.max_tasks={cap} reached' in results[1]['output'], results
+                    send(term, '/bg ls', f'bg {cap} tasks'.encode())
+                    release.touch()
+                else:
+                    assert 'insufficient FD headroom: limit=64' in starts[0] and 'reserve=64' in starts[0], starts
+                wait(lambda: term.pump(.02) or any('[background_result]' in str(b) for _, b in lab.wires), 'settlement')
+                completed = [x for _, b in lab.wires for x in notices(b) if x.startswith('[background_result]')]
+                assert completed and not (project / 'BAD').exists()
+                if not cap:
+                    assert 'fd_headroom' in completed[0], completed
+                print('PASS', label, results[-1]['output'][-300:], starts[0], completed[0], flush=True)
 
 
 def replay():
@@ -335,6 +378,9 @@ done'''
 
 if __name__ == '__main__':
     setup()
+    policy()
+    if 'policy' in sys.argv:
+        sys.exit(0)
     replay()
     entry_snapshots()
     controls()

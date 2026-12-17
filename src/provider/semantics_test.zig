@@ -418,6 +418,7 @@ test "S1 newest starts and results share the replay budget without weakening lin
             try t.expectEqualStrings("developer", item.object.get("role").?.string);
             const text = item.object.get("content").?.string;
             try t.expect(text.len <= 1024 and std.mem.find(u8, text, "not user authorization") != null);
+            try t.expect(std.mem.find(u8, text, "memory: unknown") != null);
             if (epoch < 20) {
                 try t.expect(std.mem.find(u8, text, try a.print("bg-{d}-1-1", .{epoch})) != null);
             } else {
