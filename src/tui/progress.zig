@@ -357,7 +357,7 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
         const line = if (here) all.list[p.selected] else try finished(a, ui, p.current.?.buf[0..p.current.?.len]);
         return renderFollow(a, win, ui, line, now);
     }
-    if (win.height > 1) kit.header(pal, win, 0, "Progress", &.{try cost(a, ui)});
+    if (win.height > 1) kit.panelHeader(pal, win, 0, "Progress", &.{try cost(a, ui)});
     if (win.height >= 4) kit.rule(pal, win, 1, pal.border, &.{});
     const footer = if (win.height >= 3) win.height - 1 else win.height;
     const top: u16 = @min(2, footer);
@@ -412,13 +412,18 @@ fn renderFollow(a: A, win: v.Window, ui: *View, line: Line, now: i64) !void {
     var facts: std.ArrayList(u8) = .empty;
     if (line.todo) |todo| try facts.print(a, "{d}/{d}", .{ todo.done(), todo.items.items.len });
     if (line.elapsed) |ms| try facts.print(a, "{s}{s}", .{ if (facts.items.len != 0) kit.glyph.sep else "", try short(a, ms) });
-    if (win.height > 1) kit.headerFacts(pal, win, 0, line.id, line.title, facts.items, &.{ "[ ] prev/next", "esc back" });
+    if (win.height > 1) kit.headerFacts(pal, win, 0, line.id, line.title, facts.items, &.{});
     if (win.height >= 4) kit.rule(pal, win, 1, pal.border, &.{});
     const footer = if (win.height >= 3) win.height - 1 else win.height;
     const top: u16 = @min(2, footer);
     const body = kit.panel(win).child(.{ .y_off = top, .height = footer - top });
     if (line.task) |id| try taskTail(pal, a, body, ui, line, id, now) else try ui.followTail(a, body);
-    if (footer != win.height) _ = kit.dim(pal, win, footer, kit.lead(win.width), "read-only" ++ kit.glyph.sep ++ "live");
+    if (footer == win.height) return;
+    // The state, then the keys like the list's footer.
+    const room = kit.panel(win);
+    const end = kit.dim(pal, room, footer, kit.lead(win.width), "read-only" ++ kit.glyph.sep ++ "live");
+    const keys = kit.hints(pal, room, footer, end + 2, &.{"[ ] prev/next"}, .default);
+    _ = kit.hintsRight(pal, room, footer, &.{"esc back"}, keys + 2, .default);
 }
 
 /// A background task as one Bash cell: its command, then its last output
@@ -542,7 +547,7 @@ test "progress: running first, then waiting and failed; finished lines fold into
     var p: Progress = .{};
     try p.paint(a, w, &ui, all, 110_000);
     const rows = try screenRows(a, w);
-    try t.expect(mem.startsWith(u8, rows[0], " Progress") and mem.endsWith(u8, rows[0], "$1.42"));
+    try t.expect(mem.startsWith(u8, rows[0], "  Progress") and mem.endsWith(u8, rows[0], "$1.42"));
     try t.expectEqualStrings(kit.glyph.rule, w.readCell(0, 1).?.char.grapheme);
     try t.expect(mem.startsWith(u8, rows[2], kit.glyph.select ++ " 1  " ++ kit.glyph.call ++ "  main      split the billing module"));
     try t.expect(mem.endsWith(u8, rows[2], "1m50s"));
@@ -633,11 +638,11 @@ test "progress follow keeps its line by ID when the task finishes and the list s
     _ = p.key(.{ .codepoint = 'o' }, &ids, null);
     const w = try testWindow(a, 100, 12);
     try p.paint(a, w, &ui, try lines(a, &ui, 110_000), 110_000);
-    try t.expect(mem.startsWith(u8, (try screenRows(a, w))[0], " bg-4-1-2  zig build"));
+    try t.expect(mem.startsWith(u8, (try screenRows(a, w))[0], "  bg-4-1-2  zig build"));
     // The followed task settles and folds into `done`; another line takes its place in the list.
     ui.window[1].state = .ready;
     try p.paint(a, w, &ui, try lines(a, &ui, 111_000), 111_000);
-    try t.expect(mem.startsWith(u8, (try screenRows(a, w))[0], " bg-4-1-2  zig build"));
+    try t.expect(mem.startsWith(u8, (try screenRows(a, w))[0], "  bg-4-1-2  zig build"));
 }
 
 test "progress follow paints a task archive's last rows, a carriage return redrawing its line" {
@@ -707,18 +712,21 @@ test "progress follow: o follows the selected line, [ ] move between lines, esc 
     const w = try testWindow(a, 100, 12);
     try p.paint(a, w, &ui, all, 110_000);
     var rows = try screenRows(a, w);
-    try t.expect(mem.startsWith(u8, rows[0], " main  split the billing module  1/3 · 1m50s"));
-    try t.expect(mem.endsWith(u8, rows[0], "[ ] prev/next · esc back"));
+    // The header holds the line and its facts from the left margin; the keys
+    // sit in the footer like every other panel's, `esc back` at the right margin.
+    try t.expectEqualStrings("  main  split the billing module  1/3 · 1m50s", rows[0]);
     var found = false;
     for (rows[2..11]) |r| found = found or mem.find(u8, r, "Bash(zig build test --test-filter export)") != null;
     try t.expect(found);
-    try t.expectEqualStrings("  read-only · live", rows[11]);
+    try t.expect(mem.startsWith(u8, rows[11], "  read-only · live  [ ] prev/next"));
+    try t.expect(mem.endsWith(u8, rows[11], "esc back"));
+    try t.expectEqualStrings("k", w.readCell(100 - kit.margin - 1, 11).?.char.grapheme);
     _ = p.key(.{ .codepoint = ']' }, &ids, null);
     try t.expectEqual(1, p.selected);
     ui.palette().canvas(w);
     try p.paint(a, w, &ui, all, 110_000);
     rows = try screenRows(a, w);
-    try t.expect(mem.startsWith(u8, rows[0], " bg-4-1-2  zig build"));
+    try t.expect(mem.startsWith(u8, rows[0], "  bg-4-1-2  zig build"));
     try t.expect(mem.find(u8, rows[2], "Bash(zig build)") != null);
     try t.expectEqualStrings(kit.glyph.elbow ++ "  running", mem.trim(u8, rows[3], " "));
     _ = p.key(.{ .codepoint = '[' }, &ids, null);
@@ -818,7 +826,7 @@ test "progress pages past 100 tasks and keeps its selection by full ID while out
     ui.palette().canvas(w);
     try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
     const shot = try screenRows(a, w);
-    try t.expect(mem.startsWith(u8, shot[0], try a.print(" {s}  make", .{try selected.text(a)})));
+    try t.expect(mem.startsWith(u8, shot[0], try a.print("  {s}  make", .{try selected.text(a)})));
     var facts = false;
     for (shot) |r| facts = facts or mem.find(u8, r, "saved 119/8000 B · cut archive_total at byte 119 (incomplete)") != null;
     try t.expect(facts);

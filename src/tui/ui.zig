@@ -168,19 +168,29 @@ fn wrapped(pal: ?*const Palette, w: v.Window, y: u16, x: u16, items: []const []c
     return rows;
 }
 
-/// The one panel header: an overlay_bg bar, the title in accent bold, and an
-/// optional key hint flush right. Overlays, the Ctrl+O viewer and the Ctrl+R panel.
+/// The one header bar: an overlay_bg bar, the title in accent bold from
+/// column 1, and an optional key hint flush right. The Ctrl+O viewer and the
+/// Ctrl+R panel; full-window panels use `panelHeader`.
 pub fn header(pal: *const Palette, w: v.Window, y: u16, title: []const u8, hint: []const []const u8) void {
     pal.bar(w, y, pal.overlay_bg);
     const end = pal.write(w, y, 1, title, .{ .fg = pal.accent, .bg = pal.overlay_bg, .bold = true });
     _ = hintsRight(pal, w, y, hint, end + 2, pal.overlay_bg);
 }
 
-/// A header whose title is followed by a name in text and facts in subtle.
+/// `header` for a full-window panel: the bar spans the window, the title
+/// starts and the hint ends at the panel's margins.
+pub fn panelHeader(pal: *const Palette, w: v.Window, y: u16, title: []const u8, hint: []const []const u8) void {
+    pal.bar(w, y, pal.overlay_bg);
+    const end = pal.write(w, y, lead(w.width), title, .{ .fg = pal.accent, .bg = pal.overlay_bg, .bold = true });
+    _ = hintsRight(pal, panel(w), y, hint, end + 2, pal.overlay_bg);
+}
+
+/// A panel header whose title is followed by a name in text and facts in subtle.
 pub fn headerFacts(pal: *const Palette, w: v.Window, y: u16, title: []const u8, name: []const u8, facts: []const u8, hint: []const []const u8) void {
     pal.bar(w, y, pal.overlay_bg);
-    var end = pal.write(w, y, 1, title, .{ .fg = pal.accent, .bg = pal.overlay_bg, .bold = true });
-    const right = hintsRight(pal, w, y, hint, end + 2, pal.overlay_bg) orelse w.width;
+    const inner = panel(w);
+    var end = pal.write(w, y, lead(w.width), title, .{ .fg = pal.accent, .bg = pal.overlay_bg, .bold = true });
+    const right = hintsRight(pal, inner, y, hint, end + 2, pal.overlay_bg) orelse inner.width + 2;
     const room = w.child(.{ .width = right -| 2 });
     if (name.len != 0) end = pal.write(room, y, end + 2, name, .{ .fg = pal.text, .bg = pal.overlay_bg });
     if (facts.len != 0) _ = pal.write(room, y, end + 2, facts, .{ .fg = pal.subtle, .bg = pal.overlay_bg });
@@ -412,10 +422,18 @@ test "popup, picker, Ctrl+O viewer and dock share hints, selection and header" {
     o.selected = 1;
     try o.render(a, picker, pal);
     try t.expect(std.mem.endsWith(u8, try rowText(a, picker, 0), "2/2"));
+    // A full-window panel's header keeps its margins: the title starts and
+    // the badge ends two columns from the edges, on a bar that spans the row.
+    try t.expectEqualStrings("Rewind", (try rowText(a, picker, 0))[margin..][0..6]);
+    try t.expectEqualStrings("/", picker.readCell(cols - margin - 2, 0).?.char.grapheme);
+    for ([_]u16{ 0, 1, cols - 2, cols - 1 }) |x| {
+        try t.expectEqualStrings(" ", picker.readCell(x, 0).?.char.grapheme);
+        try t.expectEqual(pal.overlay_bg, picker.readCell(x, 0).?.style.bg);
+    }
     // Hints share the subtle role on whatever bar they sit.
     try t.expectEqual(pal.subtle, popup_hint.fg);
-    try t.expectEqual(popup_hint.fg, picker.readCell(cols - 1, 0).?.style.fg);
-    try t.expectEqual(pal.overlay_bg, picker.readCell(cols - 1, 0).?.style.bg);
+    try t.expectEqual(popup_hint.fg, picker.readCell(cols - margin - 1, 0).?.style.fg);
+    try t.expectEqual(pal.overlay_bg, picker.readCell(cols - margin - 1, 0).?.style.bg);
     const picked = for (0..10) |y| {
         if (std.mem.eql(u8, picker.readCell(0, @intCast(y)).?.char.grapheme, glyph.select)) break @as(u16, @intCast(y));
     } else return error.TestUnexpectedResult;
@@ -433,7 +451,7 @@ test "popup, picker, Ctrl+O viewer and dock share hints, selection and header" {
     try t.expect(std.mem.endsWith(u8, try rowText(a, viewer, 11), "End ↓"));
     try t.expectEqual(popup_hint.fg, viewer.readCell(cols - 1, 11).?.style.fg);
     try t.expect(!std.mem.eql(u8, " ", viewer.readCell(cols - 1, 11).?.char.grapheme));
-    try t.expectEqualDeep(picker.readCell(1, 0).?.style, viewer.readCell(1, 0).?.style);
+    try t.expectEqualDeep(picker.readCell(margin, 0).?.style, viewer.readCell(1, 0).?.style);
     try t.expectEqualDeep(picker.readCell(cols / 2, 0).?.style.bg, viewer.readCell(cols / 2, 0).?.style.bg);
     try t.expectEqual(pal.accent, viewer.readCell(1, 0).?.style.fg);
 

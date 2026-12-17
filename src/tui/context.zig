@@ -444,7 +444,7 @@ pub fn render(c: *Context, a: A, win: v.Window, pal: *const theme.Palette, feedb
     pal.canvas(win);
     win.hideCursor();
     if (win.width == 0 or win.height == 0) return;
-    if (win.height > 1) kit.header(pal, win, 0, "Context", if (win.width >= 100) c.facts_wide else c.facts);
+    if (win.height > 1) kit.panelHeader(pal, win, 0, "Context", if (win.width >= 100) c.facts_wide else c.facts);
     if (win.height >= 4) kit.rule(pal, win, 1, pal.border, &.{});
     const footer = if (win.height >= 3) win.height - 1 else win.height;
     const top: u16 = @min(@as(u16, if (win.height >= 4) 2 else 1), footer);

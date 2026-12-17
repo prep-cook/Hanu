@@ -71,7 +71,8 @@ def main():
         assert lines[-1].startswith('  1-9 jump · enter open · o follow') and lines[-1].endswith(' esc'), lines[-1]
         print('Progress expanded:\n' + '\n'.join(lines[:8]), flush=True)
         lines = key(b'o', 'read-only · live')
-        assert lines[0].startswith(' main  make a plan  2/3'), lines[0]
+        assert lines[0].startswith('  main  make a plan  2/3') and 'esc' not in lines[0], lines[0]
+        assert lines[-1].startswith('  read-only · live  [ ] prev/next') and lines[-1].endswith(' esc back'), lines[-1]
         assert any('PLAN DONE' in line for line in lines), lines
         key(b'\x1b', 'Progress')
         at = len(term.raw)

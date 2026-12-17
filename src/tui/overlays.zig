@@ -751,7 +751,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         .pager => if (o.archive != null) "archive" else if (o.background) "no file" else "inline",
     };
     if (win.height > 1) {
-        kit.header(pal, win, 0, title, &.{badge});
+        kit.panelHeader(pal, win, 0, title, &.{badge});
         if (win.height >= 4) kit.rule(pal, win, 1, pal.border, &.{});
     }
     const old = o.selection.port;
@@ -1904,10 +1904,10 @@ test "context ranks rows largest first: rank, kind, turn, preview, bar, size and
         break :blk r;
     };
     // Header: the title, and the facts flush right.
-    try t.expect(std.mem.startsWith(u8, rows[0], " Context "));
+    try t.expect(std.mem.startsWith(u8, rows[0], "  Context "));
     try t.expect(std.mem.find(u8, rows[0], "ctx ~16% · 150k/922k · file ") != null);
     try t.expect(std.mem.endsWith(u8, rows[0], " · soft 150%"));
-    try t.expectEqual(100, theme.width(rows[0]));
+    try t.expectEqual(100 - kit.margin, theme.width(rows[0]));
     try t.expectEqualStrings(kit.glyph.rule, w.readCell(0, 1).?.char.grapheme);
     // The rows by size, the largest first and selected; the equal notes keep file order.
     const order = try contextRanking(a, bytes);
@@ -2007,7 +2007,7 @@ test "context keys: arrows select, r keeps the row in file order, enter opens it
     try t.expectEqual(Action.none, try o.key(.{ .codepoint = v.Key.enter }, false));
     try o.render(a, w, pal);
     const head = try screenRow(a, w, 0);
-    try t.expect(std.mem.startsWith(u8, head, " Context"));
+    try t.expect(std.mem.startsWith(u8, head, "  Context"));
     try t.expect(std.mem.find(u8, head, "bash · t1 · #4 · ") != null);
     try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 2), "  src/billing/invoice_1.zig    ok"));
     try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 3), "  src/billing/invoice_2.zig    ok"));
@@ -2027,7 +2027,7 @@ test "context keys: arrows select, r keeps the row in file order, enter opens it
     try t.expectEqual(Action.none, try o.key(.{ .codepoint = 'i' }, false));
     try o.render(a, w, pal);
     const raw = try screenText(a, w);
-    try t.expect(std.mem.startsWith(u8, raw, " Context · working/context.jsonl (read only)"));
+    try t.expect(std.mem.startsWith(u8, raw, "  Context · working/context.jsonl (read only)"));
     try t.expect(std.mem.find(u8, raw, " snapshot\n") != null);
     try t.expect(std.mem.find(u8, raw, "head #8 · 10 rows · 2 notes · 0 opaque blobs · 1 context edits") != null);
     try t.expect(std.mem.find(u8, raw, "{\"kind\":\"note\",\"text\":\"Tax rules live in tax.zig\"}") != null);
@@ -2085,7 +2085,7 @@ test "context fits tiny terminals: 1-6 rows, 1-40 columns, the selected row in v
             try o.render(a, w, ui.palette());
             if (rows < 3 or cols < 20) continue;
             // The header on top, the footer at the bottom, the selection between.
-            try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 0), " Context"));
+            try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 0), "  Context"));
             const marked = for (0..rows) |y| {
                 if (std.mem.eql(u8, w.readCell(0, @intCast(y)).?.char.grapheme, kit.glyph.select)) break y;
             } else return error.TestUnexpectedResult;
@@ -2139,7 +2139,7 @@ test "context fits tiny terminals: 1-6 rows, 1-40 columns, the selected row in v
     try o.render(a, w, ui.palette());
     try t.expectEqual(Action.none, try o.key(.{ .codepoint = v.Key.escape }, false));
     try o.render(a, w, ui.palette());
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 0), " Context"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 0), "  Context"));
 }
 
 fn testEngine(tmp: *std.testing.TmpDir, env: *std.process.Environ.Map) !rt {
