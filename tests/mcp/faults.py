@@ -4,8 +4,8 @@ import select
 import signal
 import sys
 import time
-from wire import (case, discovered, failure, handshake, initialize, mark,
-                  read, reply, request, send)
+from wire import (case, discovered, failure, first_tool_request, handshake,
+                  initialize, mark, read, reply, request, send)
 
 
 def cancelled(i):
@@ -20,6 +20,9 @@ if case.startswith('probe-'):
     request('server/discover', 1)
     if case == 'probe-silent':
         cancelled(1)
+    elif case == 'probe-closed':
+        os.close(0)
+        send(reply(1, discovered))
     elif case == 'probe-both':
         initialize()
         cancelled(1)
@@ -46,8 +49,7 @@ if case == 'stderr':
     noise = b'x' * (256 * 1024)
     sys.stderr.buffer.write(noise)
     sys.stderr.buffer.flush()
-    idx = handshake()
-    request('tools/call', idx, name='echo', arguments={})
+    idx = first_tool_request('tools/call', name='echo', arguments={})
     response = json.dumps(reply(idx, dict(resultType='complete', content=[dict(type='text', text='ok')])))
     print(response[:20], end='', flush=True)
     sys.stderr.buffer.write(noise)
@@ -55,11 +57,12 @@ if case == 'stderr':
     print(response[20:], flush=True)
     sys.exit()
 
-idx = handshake()
 if case == 'stalled-write':
+    handshake()
     time.sleep(10)
+    sys.exit()
 if case in ('dropped', 'rpc', 'cancel'):
-    request('tools/call', idx, name='echo', arguments={})
+    idx = first_tool_request('tools/call', name='echo', arguments={})
     mark('called')
     if case == 'rpc':
         send(failure(idx, -32602))
@@ -68,7 +71,7 @@ if case in ('dropped', 'rpc', 'cancel'):
         cancelled(idx)
         time.sleep(10)
     sys.exit()
-request('tools/list', idx)
+idx = first_tool_request('tools/list')
 tool = dict(name='abc', inputSchema={'type': 'object'})
 if case in ('eof', 'eof-grandchild', 'ignore-eof'):
     if case == 'eof-grandchild':
