@@ -787,11 +787,20 @@ pub fn render(u: *Usage, a: A, win: v.Window, pal: *const theme.Palette, meter: 
             .stats => "Stats",
         }, .{ .fg = if (on) pal.accent else pal.muted, .bold = on });
     }
-    _ = kit.hintsRight(pal, win, 1, &.{ "←/→ tab", "esc" }, x + 2, .default);
+    // Right-aligned columns and hints end at the right margin, as /resume.
+    const body = kit.bottomPanel(win);
+    const refresh: []const u8 = switch (u.tab) {
+        .session => "",
+        .agents => "r refresh",
+        .stats => "r all/7d/30d",
+    };
+    var keys: std.ArrayList([]const u8) = .empty;
+    try keys.appendSlice(a, &.{ "←/→/Tab tab", "↑/↓ scroll" });
+    if (refresh.len != 0) try keys.append(a, refresh);
+    try keys.append(a, "esc");
+    _ = kit.hintsRight(pal, body, 1, keys.items, x + 2, .default);
     const top = 2;
     const rows: usize = win.height -| top;
-    // Off the last column, as /resume.
-    const body = theme.strip(win, 0, win.width -| 1);
     const lines = switch (u.tab) {
         .session => try sessionLines(a, body.width, meter, session),
         .agents => try agentsLines(a, body.width, u),
@@ -1329,15 +1338,15 @@ test "Agents on narrow panels drops children, then model, then turns; rows fit t
     try ledger(a, tmp.dir);
     var u: Usage = .{};
     defer u.deinit();
-    const full = try rowStarting(a, try agentsWindow(a, &u, tmp.dir, 60), "run ");
+    const full = try rowStarting(a, try agentsWindow(a, &u, tmp.dir, 61), "run ");
     try testing.expect(has(full, "children") and has(full, "model"));
-    const mid = try agentsWindow(a, &u, tmp.dir, 50);
+    const mid = try agentsWindow(a, &u, tmp.dir, 51);
     const head = try rowStarting(a, mid, "run ");
     try testing.expect(!has(head, "children") and has(head, "model") and has(head, "cost"));
     try testing.expect(has(try rowStarting(a, mid, "9be4f2"), "gpt-6.3-astra"));
-    const small = try rowStarting(a, try agentsWindow(a, &u, tmp.dir, 40), "run ");
+    const small = try rowStarting(a, try agentsWindow(a, &u, tmp.dir, 41), "run ");
     try testing.expect(!has(small, "model") and has(small, "turns") and has(small, "cost"));
-    const narrow = try agentsWindow(a, &u, tmp.dir, 34);
+    const narrow = try agentsWindow(a, &u, tmp.dir, 35);
     const least = try rowStarting(a, narrow, "run ");
     try testing.expect(!has(least, "turns") and has(least, "state") and has(least, "cost"));
     try testing.expect(has(try rowStarting(a, narrow, "77c0a1"), "$0.0812"));
@@ -1396,12 +1405,12 @@ test "Agents keeps money whole on the narrowest panels, dropping or cutting run 
     try rt.ledger.write(testing.io, try tmp.dir.realPathFileAlloc(testing.io, sub, a), worker(parent_a, "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", .running, "gpt-6.2-sol", 9, 123_456_789, 0, 30));
     var u: Usage = .{};
     defer u.deinit();
-    const wide = try agentsWindow(a, &u, tmp.dir, 28);
+    const wide = try agentsWindow(a, &u, tmp.dir, 29);
     const head = try rowStarting(a, wide, "run ");
     try testing.expect(!has(head, "state") and has(head, "cost"));
     try testing.expect(has(try rowStarting(a, wide, "d4d4d4"), "$123.456789"));
     try testing.expect(has(try rowStarting(a, wide, "total "), "$123.747989"));
-    const narrow = try agentsWindow(a, &u, tmp.dir, 20);
+    const narrow = try agentsWindow(a, &u, tmp.dir, 21);
     try testing.expect(has(try screenText(a, narrow), "  d4d" ++ kit.glyph.ellipsis ++ "  $123.456789"));
     try testing.expect(has(try screenText(a, narrow), "$123.747989"));
     for ([_]v.Window{ wide, narrow }) |w| for (0..w.height) |y| try testing.expect(theme.width(try rowText(a, w, @intCast(y))) <= w.width);

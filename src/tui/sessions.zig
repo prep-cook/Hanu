@@ -818,7 +818,7 @@ fn hintItems(s: *const Sessions, buf: *[7][]const u8) []const []const u8 {
                 if (s.filter.branch) "ctrl+b to show all branches" else "ctrl+b to only show current branch",
                 if (s.filter.range == .worktrees) "ctrl+w to show this worktree" else "ctrl+w to show all worktrees",
                 "ctrl+r to rename",
-                "esc to close",
+                if (s.query_len != 0) "esc to clear" else "esc to close",
             };
             break :list buf;
         },
@@ -860,18 +860,18 @@ pub fn render(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, feed
     if (s.mode == .preview) if (s.chosen()) |e| return s.paintPreview(a, win, pal, e);
     kit.panelEdge(pal, win, 0, pal.border);
     if (win.height < 2) return;
-    const room = theme.strip(win, 0, win.width -| 1);
+    const room = kit.bottomPanel(win);
     _ = pal.write(room, 1, kit.item_x, "Resume session", .{ .fg = pal.accent, .bold = true });
     const note = if (feedback.len != 0) feedback else s.note;
     var buf: [7][]const u8 = undefined;
     const items = s.hintItems(&buf);
-    const foot: u16 = if (win.height < 4) 0 else if (note.len != 0) 1 else @min(kit.hintRows(items, kit.item_x, win.width), win.height / 4 + 1);
+    const foot: u16 = if (win.height < 4) 0 else if (note.len != 0) 1 else @min(kit.hintRows(items, kit.item_x, room.width), win.height / 4 + 1);
     const lay: Layout = .of(win.height, foot);
     if (foot != 0) {
         if (note.len != 0)
             _ = pal.write(room, lay.footer, kit.item_x, try Doc.single(a, note), .{ .fg = pal.subtle })
         else
-            _ = kit.wrapHints(pal, theme.strip(win, 0, win.width).child(.{ .y_off = lay.footer, .height = foot }), 0, kit.item_x, items);
+            _ = kit.wrapHints(pal, room.child(.{ .y_off = lay.footer, .height = foot }), 0, kit.item_x, items);
     }
     if (lay.search < lay.footer) {
         const x = pal.write(room, lay.search, kit.item_x, kit.glyph.search, .{ .fg = pal.muted }) + 1;
@@ -1019,7 +1019,7 @@ fn tail(a: A, text: []const u8, cols: u16) ![]const u8 {
 /// The preview: the selected session's transcript in the cells of the main
 /// view, then a rule, its facts and the key hints.
 fn paintPreview(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, e: *const Entry) !void {
-    const room = theme.strip(win, 0, win.width -| 1);
+    const room = kit.bottomPanel(win);
     const rows = win.height;
     if (rows < 4) return;
     kit.rule(pal, win, rows - 3, pal.border, &.{});
@@ -1491,8 +1491,9 @@ test "resume picker: Ctrl+A asks for every project; entries elsewhere show their
     const narrow = try testWindow(a, 40, 20);
     try s.render(a, narrow, pal, "");
     const cut_row = try rowText(a, narrow, 13);
-    try testing.expectEqualStrings("    2h ago · " ++ kit.glyph.ellipsis ++ "roject-directory-name/sub", cut_row);
-    try testing.expectEqual(39, theme.width(cut_row));
+    try testing.expectEqualStrings("    2h ago · " ++ kit.glyph.ellipsis ++ "oject-directory-name/sub", cut_row);
+    // It ends at the right margin.
+    try testing.expectEqual(38, theme.width(cut_row));
     _ = try press(&s, v.Key.down);
     const act = try press(&s, v.Key.enter);
     try testing.expectEqualStrings("far", act.open.id);

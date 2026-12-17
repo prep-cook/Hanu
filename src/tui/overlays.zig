@@ -24,6 +24,7 @@ const Ledger = @import("context.zig");
 const Sessions = @import("sessions.zig");
 const Usage = @import("usage.zig");
 const cells = @import("cells.zig");
+const Help = @import("help.zig");
 const Bookmark = struct { only: bool = false, query: Find.Query = .{}, top: usize = 0 };
 
 kind: Kind,
@@ -62,6 +63,9 @@ ledger: ?Ledger = null,
 sessions: ?Sessions = null,
 /// /usage and /cost.
 usage: ?Usage = null,
+/// /help: how to draw each body row, and the width the body is laid out for.
+marks: std.ArrayList(Help.Mark) = .empty,
+help_width: u16 = 0,
 
 pub fn deinit(o: *O) void {
     if (o.sessions) |*c| c.deinit();
@@ -71,6 +75,7 @@ pub fn deinit(o: *O) void {
     if (o.matches) |*list| list.deinit(o.a);
     for (o.entries.items) |e| o.a.free(e.label);
     o.entries.deinit(o.a);
+    o.marks.deinit(o.a);
     o.body.deinit(o.a);
     o.info.deinit(o.a);
 }
@@ -207,6 +212,11 @@ fn contextKey(o: *O, k: v.Key, pasted: bool) !Action {
         .copy => if (o.view) |ui| try ui.copy(c.file),
     }
     return .none;
+}
+
+/// /help in the interface language, laid out at each width it is drawn in.
+pub fn help(a: A, ui: *View) O {
+    return .{ .kind = .help, .a = a, .view = ui };
 }
 
 /// /resume: a picker over a snapshot of this directory's sessions.
@@ -469,6 +479,15 @@ fn last(o: *const O) usize {
 }
 
 fn layout(o: *O, width: u16) !void {
+    if (o.kind == .help and o.help_width != width) {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(o.a);
+        const source = if (o.find.hit) |at| Help.sourceOffset(o.marks.items, at) else null;
+        try Help.build(o.a, &o.strings().help, width, &text, &o.marks);
+        if (source) |at| o.find.remap(text.items, Help.displayOffset(o.marks.items, at));
+        try o.body.replace(o.a, text.items);
+        o.help_width = width;
+    }
     if (o.info.text.items.len != 0) try o.info.layout(o.a, width);
     o.page = @max(1, o.height -| 3 -| (o.info.rows.items.len - o.scrollHeader()));
     if (!o.picker()) try o.body.layout(o.a, width);
@@ -734,7 +753,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         .pager => if (o.archive != null) "archive" else if (o.background) "no file" else "inline",
     };
     if (win.height > 1) {
-        kit.header(pal, win, 0, title, &.{badge});
+        kit.panelHeader(pal, win, 0, title, &.{badge});
         if (win.height >= 4) kit.rule(pal, win, 1, pal.border, &.{});
     }
     const old = o.selection.port;
@@ -744,11 +763,18 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     const in_header = o.top < o.scrollHeader();
     const anchor = if (in_header) o.info.rows.items[o.top].start else o.firstByte();
     o.height = win.height;
-    // A loaded document is immutable until an archive seek. Don't re-wrap
-    // an entire window at both widths on every drag or search keystroke.
-    const cols = if (!resized and old.overflow()) old.cols() else win.width;
-    try o.layout(cols);
-    if (cols == win.width and cols >= 4 and o.totalRows() > o.page) try o.layout(cols - 1);
+    // Text keeps the margins; the scrollbar sits in the right one. Narrow
+    // windows have none, and the scrollbar takes the text's last column.
+    const margin = kit.marginAt(win.width);
+    if (margin != 0) {
+        try o.layout(win.width - 2 * margin);
+    } else {
+        // A loaded document is immutable until an archive seek. Don't re-wrap
+        // an entire window at both widths on every drag or search keystroke.
+        const cols = if (!resized and old.overflow()) old.cols() else win.width;
+        try o.layout(cols);
+        if (cols == win.width and cols >= 4 and o.totalRows() > o.page) try o.layout(cols - 1);
+    }
     const header = o.scrollHeader();
 
     const height: u16 = @intCast(o.page);
@@ -758,8 +784,12 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         .y = footer - height,
         .height = height,
         .total = o.totalRows(),
+        .x = if (o.picker()) 0 else margin,
+        .inset = margin,
     };
-    const body = theme.strip(win, 0, port.cols());
+    // List rows put their marker in the left margin; text starts after it.
+    const rows = theme.strip(win, 0, port.cols());
+    const body = theme.strip(win, margin, port.cols() -| margin);
     var y: u16 = @min(2, port.y);
     if (!o.picker()) {
         if (o.find.hit) |at| {
@@ -776,14 +806,16 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         y += 1;
     }
     if (o.picker()) {
+        var log_cols: View.LogColumns = .{};
+        if (o.kind == .logs) for (0..o.entryCount()) |i| try o.view.?.fitLog(frame, &log_cols, o.rawIndex(i));
         for (o.top..o.entryCount()) |i| {
             if (y >= footer) break;
             const active = i == o.selected;
-            const bg = kit.listRow(pal, body, y, active, .default);
-            const row = theme.strip(body, kit.item_x, body.width);
+            const bg = kit.listRow(pal, rows, y, active, .default);
+            const row = theme.strip(rows, kit.item_x, rows.width);
             const style: v.Style = .{ .fg = if (active) pal.text else pal.subtle, .bg = bg };
             if (o.kind == .logs) {
-                try o.view.?.logRow(frame, row, y, o.rawIndex(i), style);
+                try o.view.?.logRow(frame, row, y, o.rawIndex(i), style, log_cols);
             } else try Doc.label(frame, pal, row, y, o.entries.items[i].label, style, links);
             y += 1;
         }
@@ -791,6 +823,11 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         for (o.body.rows.items[o.top -| header..]) |row| {
             if (y >= footer) break;
             o.body.paint(pal, body, y, row, .{ .fg = pal.text }, links);
+            // One mark per line; a key wider than a narrow window wraps.
+            if (o.kind == .help) {
+                const line = std.mem.countScalar(u8, o.body.text.items[0..row.start], '\n');
+                if (line < o.marks.items.len) Help.style(pal, body, y, o.marks.items[line]);
+            }
             o.find.highlight(body, pal, y, o.body.text.items, row);
             y += 1;
         }
@@ -804,7 +841,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     const words = &o.strings().viewer;
     const message = if (feedback.len != 0) feedback else if (o.picker()) null else try o.find.hint(frame, words);
     if (message) |text| {
-        _ = pal.write(win, footer, 0, try Doc.single(frame, text), .{ .fg = pal.subtle });
+        _ = pal.write(kit.panel(win), footer, margin, try Doc.single(frame, text), .{ .fg = pal.subtle });
         return;
     }
     const q = try Doc.single(frame, o.query().text());
@@ -822,7 +859,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         try list.appendSlice(frame, if (o.back != null or o.ledger != null) @as([]const []const u8, &.{ "Esc back", words.quit }) else &.{ "PgUp/PgDn", "Home/End", words.wheel, words.close });
         break :blk list.items;
     };
-    _ = kit.hints(pal, win, footer, 1, keys, .default);
+    kit.footer(pal, win, footer, keys, &.{});
 }
 
 test "fuzz overlay navigation, resize and bounded chunked pager" {
@@ -949,15 +986,16 @@ test "logs reuse the rewind selector, show live call states and navigate by page
     const labels = [_][]const u8{ "OK", "exit=7", "TIMEOUT", "CANCELLED", "NO_EXIT", "RUN", "QUEUED" };
     for (labels, 0..) |id, i| {
         try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = "  printf \x1b[31mtest\nsecret" } } });
+        // Durations, sizes and line counts of different widths.
         if (i < 5) try ui.update(.{ .tool_summary = .{
             .id = id,
-            .output = "first\nlast\n",
+            .output = if (i == 1) "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n" else "first\nlast\n",
             .code = if (i == 0) 0 else if (i == 4) null else 7,
             .failed = i != 0,
             .timed_out = i == 2,
             .cancelled = i == 3,
-            .bytes = 2048,
-            .ms = 9,
+            .bytes = if (i == 3) 512 else 2048,
+            .ms = if (i == 2) 1234 else 9,
             .archive = if (i == 0) "out.log" else null,
         } });
     }
@@ -975,8 +1013,15 @@ test "logs reuse the rewind selector, show live call states and navigate by page
         try t.expect(std.mem.find(u8, text.items, label) != null);
         if (i == 1) try t.expectEqual(pal.warning, w.readCell(5, y).?.style.fg);
         if (i >= 2 and i <= 4) try t.expectEqual(pal.@"error", w.readCell(5, y).?.style.fg);
-        if (i == 0) try t.expect(std.mem.endsWith(u8, text.items, "9ms · 2.0 KiB · 2L [log]"));
+        // The facts end at the right margin, `[log]` after the columns.
+        if (i == 0) try t.expect(std.mem.endsWith(u8, text.items, "9ms  2.0 KiB   2L  [log]  "));
         try t.expectEqual(i == 6, v.Color.eql(w.readCell(2, y).?.style.bg, pal.selection_bg));
+    }
+    // Each fact column ends in one column on every row that has facts, the
+    // durations (9ms, 1234ms), sizes (2.0 KiB, 512 B) and counts (2L, 12L)
+    // of different widths: before the 5-column notes field at the margin.
+    for (2..7) |y| {
+        for ([_]u16{ 55, 56, 65, 70 }, [_][]const u8{ "m", "s", "B", "L" }) |x, c| try t.expectEqualStrings(c, w.readCell(x, @intCast(y)).?.char.grapheme);
     }
     try t.expectEqualStrings(kit.glyph.select, w.readCell(0, 8).?.char.grapheme);
     o.page = 3;
@@ -987,7 +1032,7 @@ test "logs reuse the rewind selector, show live call states and navigate by page
     try t.expect(try o.key(.{ .codepoint = v.Key.enter }, false) == .pager);
     o.kind = .pager;
     try o.render(a, w, pal);
-    try t.expectEqualStrings("b", w.readCell(1, 9).?.char.grapheme);
+    try t.expectEqualStrings("b", w.readCell(2, 9).?.char.grapheme);
     try t.expect(try o.key(.{ .codepoint = v.Key.backspace }, false) == .logs);
 }
 
@@ -1115,9 +1160,9 @@ test "pager repaints blank cells, raw text and SGR resets in the active palette"
         try o.render(a, win, pal);
         try t.expectEqual(pal.overlay_bg, win.readCell(0, 0).?.style.bg);
         try t.expectEqual(v.Color.default, win.readCell(0, 1).?.style.bg);
-        try t.expectEqual(v.Color.default, win.readCell(1, 3).?.style.bg);
-        try t.expectEqual(1, win.readCell(1, 3).?.style.fg.index);
-        for ([_]u16{ 0, 2, 49 }) |x| {
+        try t.expectEqual(v.Color.default, win.readCell(3, 3).?.style.bg);
+        try t.expectEqual(1, win.readCell(3, 3).?.style.fg.index);
+        for ([_]u16{ 0, 2, 4, 49 }) |x| {
             try t.expectEqual(pal.text, win.readCell(x, 3).?.style.fg);
             try t.expectEqual(v.Color.default, win.readCell(x, 3).?.style.bg);
         }
@@ -1157,9 +1202,9 @@ test "context and inline pager share smart case, highlights, wrap and miss posit
         try lookup(&o, "alpha");
         try t.expectEqual(0, o.find.hit.?);
         try o.render(a, w, pal);
-        try t.expectEqual(pal.warning, w.readCell(3, 2).?.style.bg);
-        try t.expectEqual(pal.focus, w.readCell(6, 2).?.style.bg);
-        try t.expectEqual(v.Color.default, w.readCell(5, 2).?.style.bg);
+        try t.expectEqual(pal.warning, w.readCell(5, 2).?.style.bg);
+        try t.expectEqual(pal.focus, w.readCell(8, 2).?.style.bg);
+        try t.expectEqual(v.Color.default, w.readCell(7, 2).?.style.bg);
         _ = try o.key(.{ .codepoint = 'n' }, false);
         try t.expectEqual(6, o.find.hit.?);
         _ = try o.key(.{ .codepoint = 'N' }, false);
@@ -1275,16 +1320,16 @@ test "short context overlay scrolls past the ledger and finds only working rows"
     try o.body.replace(a, "first\nsecond\nturn\nthird\nfourth\nfifth\nlast");
     const pal = theme.palette(.main);
     try o.render(a, w, pal);
-    try t.expectEqualStrings("h", w.readCell(0, 2).?.char.grapheme);
+    try t.expectEqualStrings("h", w.readCell(2, 2).?.char.grapheme);
     _ = try o.key(.{ .codepoint = '/' }, false);
     _ = try o.key(.{ .codepoint = 't', .text = "turn" }, true);
     _ = try o.key(.{ .codepoint = v.Key.enter }, false);
     try o.render(a, w, pal);
     try t.expectEqual(13, o.find.hit.?);
-    try t.expectEqualStrings("t", w.readCell(0, 2).?.char.grapheme);
+    try t.expectEqualStrings("t", w.readCell(2, 2).?.char.grapheme);
     _ = try o.key(.{ .codepoint = v.Key.end }, false);
     try o.render(a, w, pal);
-    try t.expectEqualStrings("l", w.readCell(0, 6).?.char.grapheme);
+    try t.expectEqualStrings("l", w.readCell(2, 6).?.char.grapheme);
 }
 
 test "context height changes preserve the first body row across pinned and scrolling headers" {
@@ -1309,20 +1354,20 @@ test "context height changes preserve the first body row across pinned and scrol
     try o.body.replace(a, "A\nB\nC\nD\nE\nF\nG\nH\nI");
     try o.render(a, short, pal);
     try t.expectEqual(5, o.scrollHeader());
-    try t.expectEqualStrings("h", short.readCell(0, 2).?.char.grapheme);
+    try t.expectEqualStrings("h", short.readCell(2, 2).?.char.grapheme);
     try o.scroll(6);
     for ([_]v.Window{ short, tall, short, tall }) |w| {
         try o.render(a, w, pal);
         try t.expect(o.find.hit == null);
         try t.expectEqual(2, o.firstByte());
-        try t.expectEqualStrings("B", w.readCell(0, if (w.height == 8) 2 else 7).?.char.grapheme);
+        try t.expectEqualStrings("B", w.readCell(2, if (w.height == 8) 2 else 7).?.char.grapheme);
     }
     try o.scroll(2);
     try o.render(a, short, pal);
-    try t.expectEqualStrings("D", short.readCell(0, 2).?.char.grapheme);
+    try t.expectEqualStrings("D", short.readCell(2, 2).?.char.grapheme);
     _ = try o.key(.{ .codepoint = v.Key.home }, false);
     try o.render(a, short, pal);
-    try t.expectEqualStrings("h", short.readCell(0, 2).?.char.grapheme);
+    try t.expectEqualStrings("h", short.readCell(2, 2).?.char.grapheme);
 }
 
 test "all overlays reserve exactly one column on overflow, pickers drag without selecting text" {
@@ -1344,7 +1389,8 @@ test "all overlays reserve exactly one column on overflow, pickers drag without 
     const pal = theme.palette(.main);
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     for (std.enums.values(Kind)) |kind| {
-        if (kind == .transcript or kind == .progress or kind == .usage) continue; // their own layouts, tested with them
+        // Their own layouts, tested with them; /help lays out its own rows.
+        if (kind == .transcript or kind == .progress or kind == .usage or kind == .help) continue;
         var o: O = .{ .a = a, .kind = kind, .view = &ui };
         if (o.picker()) {
             for (0..8) |i| {
@@ -1442,7 +1488,7 @@ test "overlay anchors header and body bytes independently and applies wheel befo
         try t.expectEqualStrings("B", w.readCell(0, o.selection.port.y).?.char.grapheme);
     }
     for ([_]bool{ false, true }) |paint| {
-        o = .{ .a = a, .kind = .help, .view = &ui };
+        o = .{ .a = a, .kind = .command, .view = &ui };
         try o.body.replace(a, "a\nb\nc\nd\ne\nf\ng\nh\ni\nj");
         try o.render(a, w, ui.palette());
         _ = try o.mouse(.{ .row = 3, .col = 0, .kind = .press, .button = .left });
@@ -1511,7 +1557,9 @@ test "tiny modal windows keep one usable row, not just the title and metadata" {
         for (1..5) |rows| for (1..33) |cols| {
             const win = w.child(.{ .height = @intCast(rows), .width = @intCast(cols) });
             try o.render(a, win, ui.palette());
-            try t.expectEqualStrings(if (kind == .logs) kit.glyph.select else "X", win.readCell(0, o.selection.port.y).?.char.grapheme);
+            // Text keeps the margin from 20 columns; the logs marker sits in it.
+            const x = if (kind == .logs) 0 else kit.marginAt(win.width);
+            try t.expectEqualStrings(if (kind == .logs) kit.glyph.select else "X", win.readCell(x, o.selection.port.y).?.char.grapheme);
         };
     }
 }
@@ -1533,34 +1581,211 @@ fn screenText(a: A, w: v.Window) ![]const u8 {
     return text.items;
 }
 
+/// The text of row `y` from column `from` to `to`.
+fn cellSpan(a: A, w: v.Window, y: u16, from: u16, to: u16) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    var x = from;
+    while (x < @min(to, w.width)) {
+        const cell = w.readCell(x, y).?;
+        try text.appendSlice(a, if (cell.char.grapheme.len == 0) " " else cell.char.grapheme);
+        x += @max(1, cell.char.width);
+    }
+    return text.items;
+}
+
 fn testScreen(a: A, cols: u16, rows: u16) !v.Window {
     const screen = try a.create(v.Screen);
     screen.* = try v.Screen.init(a, .{ .cols = cols, .rows = rows, .x_pixel = 0, .y_pixel = 0 });
     return .{ .screen = screen, .width = cols, .height = rows, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
 }
 
-test "/help wraps inside 60 and 120 columns in every language, under its own title" {
+test "/help: headings, keys and one description column inside the margins at 120 and 60 columns" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    inline for (comptime std.enums.values(i18n.Language)) |lang| for ([_]u16{ 60, 120 }) |cols| {
+    inline for (comptime std.enums.values(i18n.Language)) |lang| for ([_]u16{ 120, 60 }) |cols| {
         const words = i18n.of(lang);
         var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low", .lang = lang };
-        var o: O = .{ .a = a, .kind = .help, .view = &ui };
-        try o.body.replace(a, words.help);
-        const w = try testScreen(a, cols, 36);
-        try o.render(a, w, ui.palette());
+        const pal = ui.palette();
+        var o = O.help(a, &ui);
+        const w = try testScreen(a, cols, 60);
+        try o.render(a, w, pal);
         try t.expectEqualStrings(words.help_title, std.mem.trimStart(u8, try screenRow(a, w, 0), " "));
-        try t.expect(o.body.rows.items.len >= std.mem.countScalar(u8, words.help, '\n') + 1);
-        for (o.body.rows.items) |row| {
-            const n = theme.width(o.body.text.items[row.start..row.end]);
-            t.expect(n <= cols) catch |e| {
-                std.debug.print("{t} at {d}: {d} columns: {s}\n", .{ lang, cols, n, o.body.text.items[row.start..row.end] });
+        // Every row keeps two blank columns on each side.
+        for (2..59) |y| for ([_]u16{ 0, 1, cols - 2, cols - 1 }) |x| {
+            t.expectEqualStrings(" ", w.readCell(x, @intCast(y)).?.char.grapheme) catch |e| {
+                std.debug.print("{t} at {d}: column {d} of row {d}: {s}\n", .{ lang, cols, x, y, try screenRow(a, w, @intCast(y)) });
                 return e;
             };
+        };
+        var keys: u16 = 0;
+        for (words.help.groups) |g| for (g.rows) |r| {
+            keys = @max(keys, theme.width(r.key));
+        };
+        const desc_x = kit.margin + keys + 2;
+        // Each key bold at the margin, its description plain in the shared column.
+        var rows: usize = 0;
+        for (words.help.groups) |g| {
+            const heading = for (2..59) |y| {
+                if (std.mem.eql(u8, try screenRow(a, w, @intCast(y)), try std.fmt.allocPrint(a, "  {s}", .{g.title}))) break @as(u16, @intCast(y));
+            } else return error.TestUnexpectedResult;
+            try t.expectEqual(pal.accent, w.readCell(kit.margin, heading).?.style.fg);
+            try t.expect(w.readCell(kit.margin, heading).?.style.bold);
+            var y = heading + 1;
+            for (g.rows) |r| {
+                try t.expectEqualStrings(r.key, std.mem.trim(u8, try cellSpan(a, w, y, 0, desc_x), " "));
+                try t.expect(w.readCell(kit.margin, y).?.style.bold);
+                const first = try cellSpan(a, w, y, desc_x, cols);
+                try t.expect(first.len != 0 and std.mem.startsWith(u8, r.about, first[0..@min(first.len, 3)]));
+                try t.expect(!w.readCell(desc_x, y).?.style.bold);
+                y += 1;
+                // Wrapped lines stay in the description column.
+                while ((try screenRow(a, w, y)).len != 0 and std.mem.trim(u8, try cellSpan(a, w, y, 0, desc_x), " ").len == 0) : (y += 1) {
+                    try t.expect(!std.mem.eql(u8, " ", w.readCell(desc_x, y).?.char.grapheme));
+                }
+                rows += 1;
+            }
+        }
+        try t.expectEqual(17, rows);
+        // The warning in its colour, after the glyph.
+        const warn = for (2..59) |y| {
+            if (std.mem.startsWith(u8, try screenRow(a, w, @intCast(y)), "  " ++ kit.glyph.warn ++ " ")) break @as(u16, @intCast(y));
+        } else return error.TestUnexpectedResult;
+        try t.expectEqual(pal.warning, w.readCell(kit.margin + 2, warn).?.style.fg);
+        // The intro's slash is the only bold cell on its row.
+        try t.expect(w.readCell(kit.margin + theme.width(words.help.intro[0]), 3).?.style.bold);
+        try t.expect(!w.readCell(kit.margin, 3).?.style.bold);
+    };
+    // At 60 columns a long English description wraps under its own column.
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    var o = O.help(a, &ui);
+    const w = try testScreen(a, 60, 60);
+    try o.render(a, w, ui.palette());
+    const text = try screenText(a, w);
+    try t.expect(std.mem.find(u8, text, "  Esc / Ctrl+C             cancel when busy, pausing\n" ++ @as([27]u8, @splat(' ')) ++ "unsent inputs\n") != null);
+    // Too narrow for the column: each description goes under its key.
+    const thin = try testScreen(a, 36, 80);
+    try o.render(a, thin, ui.palette());
+    try t.expect(std.mem.find(u8, try screenText(a, thin), "  Alt+Enter / Shift+Enter\n    new line\n") != null);
+}
+
+test "full-window panels start their text at column 2 and keep the scrollbar in the right margin" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    var o: O = .{ .a = a, .kind = .pager, .view = &ui };
+    var text: std.ArrayList(u8) = .empty;
+    for (0..30) |i| try text.print(a, "line {d} " ++ @as([40]u8, @splat('x')) ++ "\n", .{i});
+    try o.body.replace(a, text.items);
+    const w = try testScreen(a, 40, 10);
+    try o.render(a, w, ui.palette());
+    // Wrapped at 36 columns, two blank columns on the left.
+    try t.expectEqualStrings("  line 0 " ++ @as([29]u8, @splat('x')) ++ " " ++ kit.glyph.scrollbar, try screenRow(a, w, 2));
+    try t.expectEqualStrings("  " ++ @as([11]u8, @splat('x')), try screenRow(a, w, 3));
+    try t.expectEqual(36, o.body.width);
+    try t.expectEqual(38, o.selection.port.cols());
+    try t.expectEqualStrings(kit.glyph.scrollbar, w.readCell(39, 2).?.char.grapheme);
+    try t.expectEqualStrings(" ", w.readCell(38, 2).?.char.grapheme);
+    // The footer starts in the same column.
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 9), "  c command · y copy"));
+}
+
+test "a drag, a double click and a triple click select the text right of the margin" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    var o: O = .{ .a = a, .kind = .pager, .view = &ui };
+    try o.body.replace(a, "alpha beta gamma\nsecond line\n");
+    const w = try testScreen(a, 40, 10);
+    try o.render(a, w, ui.palette());
+    const Mouse = @import("input.zig").Mouse;
+    const at = struct {
+        fn press(col: u16, row: u16, kind: @FieldType(Mouse, "kind")) Mouse {
+            return .{ .col = col, .row = row, .kind = kind, .button = .left };
         }
     };
+    // From the margin's first column to "beta": the copy starts at "alpha".
+    _ = try o.mouse(at.press(0, 2, .press));
+    _ = try o.mouse(at.press(11, 2, .drag));
+    _ = try o.mouse(at.press(11, 2, .release));
+    const span = o.selection.range.?.ordered();
+    try t.expectEqual(0, span.anchor.col);
+    try t.expectEqual(9, span.focus.col);
+    var got = try span.extract(a, &o);
+    try t.expectEqualStrings("alpha beta", got.items);
+    // The highlight sits on the text, not on the margin.
+    try o.render(a, w, ui.palette());
+    try t.expect(!std.meta.eql(ui.palette().selection_bg, w.readCell(1, 2).?.style.bg));
+    try t.expectEqual(ui.palette().selection_bg, w.readCell(2, 2).?.style.bg);
+    try t.expectEqual(ui.palette().selection_bg, w.readCell(11, 2).?.style.bg);
+    try t.expect(!std.meta.eql(ui.palette().selection_bg, w.readCell(12, 2).?.style.bg));
+    // A double click on "gamma" takes the word under the pointer.
+    _ = try o.mouse(at.press(14, 2, .press));
+    _ = try o.mouse(at.press(14, 2, .release));
+    _ = try o.mouse(at.press(14, 2, .press));
+    got = try o.selection.range.?.ordered().extract(a, &o);
+    try t.expectEqualStrings("gamma", got.items);
+    // A triple click takes the line.
+    _ = try o.mouse(at.press(14, 2, .press));
+    got = try o.selection.range.?.ordered().extract(a, &o);
+    try t.expectEqualStrings("alpha beta gamma", got.items);
+}
+
+test "/help keeps a find hit on its match when a resize wraps the rows anew" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    const pal = ui.palette();
+    var o = O.help(a, &ui);
+    try o.render(a, try testScreen(a, 120, 12), pal);
+    // The second "word": the description of the erase-word keys.
+    try lookup(&o, "word");
+    _ = try o.key(.{ .codepoint = 'n' }, false);
+    try t.expectEqual(.found, o.find.status);
+    const words = "erase word";
+    try t.expect(std.mem.startsWith(u8, o.body.text.items[o.find.hit.? - 6 ..], words));
+    // Narrow: each description goes under its key, at other byte offsets.
+    for ([_]u16{ 40, 70, 120 }) |cols| {
+        const w = try testScreen(a, cols, 12);
+        try o.render(a, w, pal);
+        try t.expect(std.mem.startsWith(u8, o.body.text.items[o.find.hit.? - 6 ..], words));
+        var shown = false;
+        for (2..11) |y| shown = shown or std.mem.find(u8, try screenRow(a, w, @intCast(y)), words) != null;
+        try t.expect(shown);
+    }
+}
+
+test "/help keeps the PgUp hit when widening reveals an earlier empty draft" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    var o = O.help(a, &ui);
+    const needle = "empty draft";
+    for ([_]u16{ 47, 120 }) |cols| {
+        try o.render(a, try testScreen(a, cols, 12), ui.palette());
+        if (cols == 47) try lookup(&o, needle);
+        const text = o.body.text.items;
+        const pgup = std.mem.find(u8, text, "PgUp / Home").?;
+        try t.expectEqual(std.mem.findPos(u8, text, pgup, needle).?, o.find.hit.?);
+    }
+    // When the Alt+↑ hit splits, fall forward to PgUp.
+    _ = try o.key(.{ .codepoint = 'N' }, false);
+    try t.expectEqual(.found, o.find.status);
+    try o.render(a, try testScreen(a, 47, 12), ui.palette());
+    try t.expectEqual(std.mem.find(u8, o.body.text.items, needle).?, o.find.hit.?);
+    // Only Alt+↑ fits now. Don't jump backward when PgUp splits.
+    try o.render(a, try testScreen(a, 55, 12), ui.palette());
+    try t.expect(std.mem.find(u8, o.body.text.items, needle) != null);
+    try t.expect(o.find.hit == null and o.find.status == .idle);
 }
 
 test "/help shows its footer and find line in its language; the pager keeps English" {
@@ -1572,7 +1797,7 @@ test "/help shows its footer and find line in its language; the pager keeps Engl
     inline for (comptime std.enums.values(i18n.Language)) |lang| for ([_]Kind{ .help, .pager }) |kind| {
         var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low", .lang = lang };
         var o: O = .{ .a = a, .kind = kind, .view = &ui };
-        try o.body.replace(a, i18n.of(lang).help);
+        if (kind == .pager) try o.body.replace(a, "pager text");
         const w = try testScreen(a, 160, 12);
         var rows: [3][]const u8 = undefined;
         try o.render(a, w, ui.palette());
@@ -1742,10 +1967,10 @@ test "context ranks rows largest first: rank, kind, turn, preview, bar, size and
         break :blk r;
     };
     // Header: the title, and the facts flush right.
-    try t.expect(std.mem.startsWith(u8, rows[0], " Context "));
+    try t.expect(std.mem.startsWith(u8, rows[0], "  Context "));
     try t.expect(std.mem.find(u8, rows[0], "ctx ~16% · 150k/922k · file ") != null);
     try t.expect(std.mem.endsWith(u8, rows[0], " · soft 150%"));
-    try t.expectEqual(100, theme.width(rows[0]));
+    try t.expectEqual(100 - kit.margin, theme.width(rows[0]));
     try t.expectEqualStrings(kit.glyph.rule, w.readCell(0, 1).?.char.grapheme);
     // The rows by size, the largest first and selected; the equal notes keep file order.
     const order = try contextRanking(a, bytes);
@@ -1765,17 +1990,19 @@ test "context ranks rows largest first: rank, kind, turn, preview, bar, size and
     for (3..12) |y| try t.expectEqual(kind, column(rows[y], kinds[order[y - 2]]));
     try t.expectEqual(column(rows[2], "t1"), column(rows[4], "t2"));
     try t.expectEqual(column(rows[2], "src/"), column(rows[4], "$ zig build test"));
-    for (2..12) |y| try t.expectEqual(100, theme.width(rows[y]));
-    try t.expectEqualStrings(kit.glyph.bar, w.readCell(78, 2).?.char.grapheme);
-    try t.expectEqual(pal.focus, w.readCell(78, 2).?.style.fg);
-    try t.expectEqual(pal.selection_bg, w.readCell(99, 2).?.style.bg);
+    // Shares end at the right margin, two columns before the window edge.
+    for (2..12) |y| try t.expectEqual(98, theme.width(rows[y]));
+    try t.expectEqualStrings(kit.glyph.bar, w.readCell(76, 2).?.char.grapheme);
+    try t.expectEqual(pal.focus, w.readCell(76, 2).?.style.fg);
+    try t.expectEqual(pal.selection_bg, w.readCell(97, 2).?.style.bg);
     // The long output stands out; a small row does not.
     try t.expectEqual(pal.warning, w.readCell(@intCast(kind), 2).?.style.fg);
     try t.expectEqual(pal.text, w.readCell(@intCast(kind), 3).?.style.fg);
     // Every other number on one dim line; key hints below, esc flush right.
-    try t.expect(std.mem.startsWith(u8, rows[14], " turn 2 · $1.42 · Σ in 300k cached 150k out 9k · last cached 70k out 4k · edited 1x · 0 blobs"));
+    try t.expect(std.mem.startsWith(u8, rows[14], "  turn 2 · $1.42 · Σ in 300k cached 150k out 9k · last cached 70k out 4k · edited 1x · 0 blobs"));
     try t.expectEqual(pal.muted, w.readCell(2, 14).?.style.fg);
-    try t.expect(std.mem.startsWith(u8, rows[15], " enter open · r file order · i raw · y copy") and std.mem.endsWith(u8, rows[15], " esc"));
+    try t.expect(std.mem.startsWith(u8, rows[15], "  enter open · r file order · i raw · y copy") and std.mem.endsWith(u8, rows[15], " esc"));
+    try t.expectEqualStrings("c", w.readCell(97, 15).?.char.grapheme);
     // Wider, the line ends with the cwd and the environment delta; the rest is behind `i`.
     const wide = try testScreen(a, 140, 16);
     try o.render(a, wide, pal);
@@ -1843,10 +2070,10 @@ test "context keys: arrows select, r keeps the row in file order, enter opens it
     try t.expectEqual(Action.none, try o.key(.{ .codepoint = v.Key.enter }, false));
     try o.render(a, w, pal);
     const head = try screenRow(a, w, 0);
-    try t.expect(std.mem.startsWith(u8, head, " Context"));
+    try t.expect(std.mem.startsWith(u8, head, "  Context"));
     try t.expect(std.mem.find(u8, head, "bash · t1 · #4 · ") != null);
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 2), "src/billing/invoice_1.zig    ok"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 3), "src/billing/invoice_2.zig    ok"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 2), "  src/billing/invoice_1.zig    ok"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 3), "  src/billing/invoice_2.zig    ok"));
     try t.expect(std.mem.find(u8, try screenRow(a, w, 15), "Esc back") != null);
     // Esc goes back to the list, the selection kept; Esc again closes.
     try t.expectEqual(Action.none, try o.key(.{ .codepoint = v.Key.escape }, false));
@@ -1863,7 +2090,7 @@ test "context keys: arrows select, r keeps the row in file order, enter opens it
     try t.expectEqual(Action.none, try o.key(.{ .codepoint = 'i' }, false));
     try o.render(a, w, pal);
     const raw = try screenText(a, w);
-    try t.expect(std.mem.startsWith(u8, raw, " Context · working/context.jsonl (read only)"));
+    try t.expect(std.mem.startsWith(u8, raw, "  Context · working/context.jsonl (read only)"));
     try t.expect(std.mem.find(u8, raw, " snapshot\n") != null);
     try t.expect(std.mem.find(u8, raw, "head #8 · 10 rows · 2 notes · 0 opaque blobs · 1 context edits") != null);
     try t.expect(std.mem.find(u8, raw, "{\"kind\":\"note\",\"text\":\"Tax rules live in tax.zig\"}") != null);
@@ -1921,7 +2148,7 @@ test "context fits tiny terminals: 1-6 rows, 1-40 columns, the selected row in v
             try o.render(a, w, ui.palette());
             if (rows < 3 or cols < 20) continue;
             // The header on top, the footer at the bottom, the selection between.
-            try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 0), " Context"));
+            try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 0), "  Context"));
             const marked = for (0..rows) |y| {
                 if (std.mem.eql(u8, w.readCell(0, @intCast(y)).?.char.grapheme, kit.glyph.select)) break y;
             } else return error.TestUnexpectedResult;
@@ -1975,7 +2202,7 @@ test "context fits tiny terminals: 1-6 rows, 1-40 columns, the selected row in v
     try o.render(a, w, ui.palette());
     try t.expectEqual(Action.none, try o.key(.{ .codepoint = v.Key.escape }, false));
     try o.render(a, w, ui.palette());
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 0), " Context"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 0), "  Context"));
 }
 
 fn testEngine(tmp: *std.testing.TmpDir, env: *std.process.Environ.Map) !rt {

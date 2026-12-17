@@ -1,7 +1,6 @@
 //! English, the source language.
 
 const Strings = @import("../i18n.zig").Strings;
-const workspace = @import("hanu_model").feedback.workspace;
 
 pub const strings: Strings = .{
     .group = .{ .session = "Session", .settings = "Model & settings", .view = "View", .help = "Help" },
@@ -31,29 +30,36 @@ pub const strings: Strings = .{
         .exit = "quit Hanu",
     },
     .help_title = "Help · Hanu",
-    .help = "/retry [on|off|status] · /clear · /skill NAME (Tab) · /theme [main|moon|dawn|mist] or /theme NAME (Tab) · /help\n" ++
-        "/rewind [ID] · /branch NAME [ID] · /context · /compact [FOCUS] · /segment · /image PATH\n" ++
-        "/resume: type to search · Enter resume · Space preview · Ctrl+R rename · Ctrl+A all projects · Ctrl+B current branch · Ctrl+W all worktrees · Esc clear/close · /rename [NAME]\n" ++
-        "/usage or /cost: Session, Agents (this session's workers) and Stats (this machine) · ←/→ or Tab switch · ↑/↓ scroll · r refresh Agents, all time/7d/30d in Stats · Esc close\n" ++
-        "/rewind, /branch and /clear: " ++ workspace ++ "\n" ++
-        "/ack-effects unlocks a session after you check pending effects; never reruns commands\n" ++
-        "Advisor: /bg [ls|cancel ID|cancel all] · /pager bg-ID opens a background archive\n" ++
-        "/logs pick a Bash call · /pager current · Ctrl+P log or picker · c command · b calls\n" ++
-        "Logs: f issues only · / filter #, command, retained output · b/Esc back from pager · q close\n" ++
-        "Ctrl+O transcript (PgUp/Home on an empty draft) · Ctrl+T thinking in it · Alt/Shift+Enter newline\n" ++
-        "Ctrl+T progress: 1-9 jump · Enter open · o follow · [ ] prev/next · Esc back\n" ++
-        "/context: largest rows first · r file order · Enter open row · i raw file · y copy file · Esc back\n" ++
-        "Up/Down lines or history at edges · Ctrl+A/E line start/end · Ctrl+U/K erase to start/end\n" ++
-        "Ctrl+R search history: type to narrow · Ctrl+R/↑ older · Enter edit · Esc/Ctrl+G keep draft\n" ++
-        "A paste of 20+ lines or 2 KiB shows as [pasted N lines] or [pasted N KiB]; sent in full\n" ++
-        "Alt+↑ with empty editor: edit newest queued input · Esc/Ctrl+C while busy pauses unsent inputs\n" ++
-        "Send a message to continue in order (paused inputs first); not saved on exit\n" ++
-        "Ctrl/Alt+Left/Right or Alt+B/F move by word · Ctrl+W or Alt+Backspace erase word\n" ++
-        "Ctrl+Y yank text erased by Ctrl+U/K/W · Alt+Y older yank · Ctrl+_ or Ctrl+/ undo\n" ++
-        "/copy [code|bash] · in Ctrl+O: drag to copy · double click word · triple click line · Ctrl+click link\n" ++
-        "/ lists commands: ↑/↓ select · Tab complete · Enter run · Esc close · /exit quits\n" ++
-        "Pager, context and help: / find (smart case) · Enter find · n/N next/previous · Esc cancel\n" ++
-        "y copy selection or loaded text · Esc/q close",
+    .help = .{
+        .intro = .{ "Type ", "/", " for commands" },
+        .groups = .{
+            .{ .title = "Send & queue", .rows = &.{
+                .{ .key = "Enter", .about = "send" },
+                .{ .key = "Alt+Enter / Shift+Enter", .about = "new line" },
+                .{ .key = "Esc / Ctrl+C", .about = "cancel when busy, pausing unsent inputs" },
+                .{ .key = "Alt+↑", .about = "edit newest queued input (on an empty draft)" },
+            } },
+            .{ .title = "Views", .rows = &.{
+                .{ .key = "Ctrl+O", .about = "full transcript" },
+                .{ .key = "PgUp / Home", .about = "same (Home on an empty draft)" },
+                .{ .key = "Ctrl+T", .about = "show progress" },
+                .{ .key = "Ctrl+T in Ctrl+O", .about = "show or hide thinking" },
+                .{ .key = "Ctrl+P", .about = "show Bash logs" },
+                .{ .key = "Ctrl+R", .about = "search history" },
+            } },
+            .{ .title = "Editing", .rows = &.{
+                .{ .key = "Ctrl+A / Ctrl+E", .about = "line start / end" },
+                .{ .key = "Ctrl+U / Ctrl+K", .about = "erase to start / end" },
+                .{ .key = "Alt+B / Alt+F", .about = "move by word (Ctrl/Alt+←/→)" },
+                .{ .key = "Ctrl+W / Alt+Backspace", .about = "erase word" },
+                .{ .key = "Ctrl+Y / Alt+Y", .about = "paste erased / older text" },
+                .{ .key = "Ctrl+_ / Ctrl+/", .about = "undo" },
+                .{ .key = "Large paste", .about = "[pasted N lines], sent in full" },
+            } },
+        },
+        .panels = .{ .title = "Panels", .text = "/resume, /usage, /logs, /context and Ctrl+T show their keys at the bottom." },
+        .warning = "/rewind, /branch and /clear never revert workspace files or Git.",
+    },
     .viewer = .{
         .copy = "y copy",
         .find = "/ find",

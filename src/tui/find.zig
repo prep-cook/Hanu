@@ -90,6 +90,13 @@ pub fn moved(f: *Find) void {
     f.status = .idle;
 }
 
+/// Keep the first match at or after the remapped byte, without wrapping.
+pub fn remap(f: *Find, text: []const u8, start: usize) void {
+    if (f.query.find(text[start..], false)) |i| {
+        f.hit = start + i;
+    } else f.moved();
+}
+
 /// Return true only for an accepted, nonempty query.
 pub fn edit(f: *Find, k: v.Key, pasted: bool) bool {
     const q = &f.input.?;

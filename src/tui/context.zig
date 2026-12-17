@@ -336,8 +336,8 @@ const Widths = struct {
 };
 
 /// Column positions shared by every row: number, kind, turn and preview from
-/// the left; the bar, size and share flush right, the shares ending where
-/// the footer's `esc` does. As the window narrows, whole columns drop in a
+/// the left; the bar, size and share flush right, the shares ending at the
+/// panel's right margin, where the footer's `esc` does. As the window narrows, whole columns drop in a
 /// fixed order, so no two ever overlap: the preview, the bar, the turn, the
 /// share, the kind, then the size.
 const Cols = struct {
@@ -444,7 +444,7 @@ pub fn render(c: *Context, a: A, win: v.Window, pal: *const theme.Palette, feedb
     pal.canvas(win);
     win.hideCursor();
     if (win.width == 0 or win.height == 0) return;
-    if (win.height > 1) kit.header(pal, win, 0, "Context", if (win.width >= 100) c.facts_wide else c.facts);
+    if (win.height > 1) kit.panelHeader(pal, win, 0, "Context", if (win.width >= 100) c.facts_wide else c.facts);
     if (win.height >= 4) kit.rule(pal, win, 1, pal.border, &.{});
     const footer = if (win.height >= 3) win.height - 1 else win.height;
     const top: u16 = @min(@as(u16, if (win.height >= 4) 2 else 1), footer);
@@ -458,30 +458,30 @@ pub fn render(c: *Context, a: A, win: v.Window, pal: *const theme.Palette, feedb
         c.top = @min(c.top, pos);
     }
     c.top = @min(c.top, c.rows.len -| c.page);
-    const cols: Cols = .of(win.width, c.widths);
-    if (c.rows.len == 0 and top < bottom) _ = kit.dim(pal, win, top, kit.item_x, "empty");
+    const body = kit.panel(win);
+    const cols: Cols = .of(body.width, c.widths);
+    if (c.rows.len == 0 and top < bottom) _ = kit.dim(pal, body, top, kit.item_x, "empty");
     for (c.top..c.rows.len) |p| {
         const y = c.place(p, top) orelse break;
         if (y >= bottom) break;
         const active = p == pos;
-        const bg = kit.listRow(pal, win, y, active, .default);
-        try c.paintRow(pal, a, win, y, cols, c.rows[c.at(p)], p, bg, active);
+        const bg = kit.listRow(pal, body, y, active, .default);
+        try c.paintRow(pal, a, body, y, cols, c.rows[c.at(p)], p, bg, active);
     }
     if (ledger) {
-        var x: u16 = 1;
+        var x = kit.lead(win.width);
         if (c.differs) {
             const mk = kit.mark(pal, .unknown);
-            x = pal.write(win, footer - 1, x, mk.glyph, .{ .fg = mk.color }) + 1;
+            x = pal.write(body, footer - 1, x, mk.glyph, .{ .fg = mk.color }) + 1;
         }
-        _ = kit.dim(pal, win, footer - 1, x, c.line);
+        _ = kit.dim(pal, body, footer - 1, x, c.line);
     }
     if (footer == win.height) return;
     if (feedback.len != 0) {
-        _ = pal.write(win, footer, 1, try Doc.single(a, feedback), .{ .fg = pal.subtle });
+        _ = pal.write(body, footer, kit.lead(win.width), try Doc.single(a, feedback), .{ .fg = pal.subtle });
         return;
     }
-    const end = kit.hints(pal, win, footer, 1, &.{ "enter open", if (c.ranked) "r file order" else "r by size", "i raw", "y copy" }, .default);
-    _ = kit.hintsRight(pal, win, footer, &.{"esc"}, end + 2, .default);
+    kit.footer(pal, win, footer, &.{ "enter open", if (c.ranked) "r file order" else "r by size", "i raw", "y copy" }, &.{"esc"});
 }
 
 /// The row view's header facts: kind, turn, row and size.

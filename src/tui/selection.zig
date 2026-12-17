@@ -270,13 +270,25 @@ pub const Viewport = struct {
     total: usize = 0,
     top: usize = 0,
     reserved: bool = false,
+    /// The text's first window column, a selection's column 0.
+    x: u16 = 0,
+    /// Columns kept clear right of the text, the scrollbar in the last of
+    /// them. Without them the scrollbar takes the text's last column.
+    inset: u16 = 0,
 
     pub fn overflow(p: Viewport) bool {
         return p.width >= 4 and p.height > 0 and (p.reserved or p.total > p.height);
     }
 
+    /// The window column right after the text.
     pub fn cols(p: Viewport) u16 {
+        if (p.inset != 0) return p.width -| p.inset;
         return p.width - @as(u16, @intFromBool(p.overflow()));
+    }
+
+    /// The scrollbar's window column, when it overflows.
+    pub fn bar(p: Viewport) u16 {
+        return if (p.inset != 0) p.width - 1 else p.cols();
     }
 
     pub fn thumb(p: Viewport) ?Thumb {
@@ -300,8 +312,9 @@ pub const Viewport = struct {
 
     fn point(p: Viewport, m: Mouse) Point {
         const row = p.top + @min(m.row -| p.y, p.height - 1);
-        if (row >= p.total) return .{ .row = p.total - 1, .col = p.cols() - 1 };
-        return .{ .row = row, .col = @min(m.col, p.cols() - 1) };
+        const last = p.cols() -| p.x -| 1;
+        if (row >= p.total) return .{ .row = p.total - 1, .col = last };
+        return .{ .row = row, .col = @min(m.col -| p.x, last) };
     }
 };
 
@@ -327,7 +340,7 @@ pub fn clear(s: *Selection) void {
 }
 
 pub fn place(s: *Selection, port: Viewport) void {
-    if (s.port.cols() != port.cols() or s.port.y != port.y or s.port.height != port.height or s.port.overflow() != port.overflow()) s.clear();
+    if (s.port.cols() != port.cols() or s.port.x != port.x or s.port.y != port.y or s.port.height != port.height or s.port.overflow() != port.overflow()) s.clear();
     s.port = port;
 }
 
@@ -349,7 +362,7 @@ pub fn mouse(s: *Selection, src: anytype, m: Mouse, ms: i64, selectable: bool) A
             const clear_action: Action = if (s.range != null or s.grab != null) .paint else .none;
             s.clear();
             if (m.row < p.y or m.row - p.y >= p.height or m.col >= p.width) return clear_action;
-            if (m.col == p.cols()) {
+            if (p.overflow() and m.col == p.bar()) {
                 const bar = p.thumb().?;
                 if (m.row >= bar.y and m.row - bar.y < bar.len) {
                     s.grab = m.row - bar.y;

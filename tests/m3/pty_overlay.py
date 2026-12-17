@@ -68,9 +68,13 @@ def check_bounded():
             # Ctrl+O: the transcript viewer, every cell expanded, on the alternate screen.
             viewer=key(b'\x0f',b'UNIQUE-REAL-EOF');assert b'\x1b[?1049h' in viewer and b'1006h' in viewer and b'mTranscript' in viewer
             key(b'\x1b[H','L · End ↓'.encode());closed=key(b'q',b'\x1b[?1049l');term.until(len(term.raw)-len(closed),[b'Message Hanu'])
-            key(b'/help\r', b'/rewind [ID]')
-            help_at=len(term.raw);termios.tcsetwinsize(term.fd,(33,112));term.until(help_at,[b'n/N next/previous'])
-            assert b'/theme [main|moon|dawn|mist]' in term.raw[help_at:]
+            # The warning fits only after the resize. Finish the old frame before
+            # looking for Large paste, which appears in both frames.
+            help_at=len(term.raw);key(b'/help\r', b'Send & queue')
+            term.until(term.raw.index(b'Send & queue',help_at),[tick])
+            help_at=len(term.raw);termios.tcsetwinsize(term.fd,(33,112));term.until(help_at,[b'Large paste'])
+            term.until(term.raw.index(b'Large paste',help_at),[tick])
+            assert b'never revert workspace files or Git.' in term.raw[help_at:]
             key(b'q',b'Hanu');key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'i raw');key(b'q',b'Hanu');assert len(lab.wires)==2
         # A project may select a theme but cannot supply (or poison) the palette.
         shadow=project/'.hanu/themes';shadow.mkdir();(shadow/'moon.json').write_text('{')
@@ -285,18 +289,19 @@ def check_selection():
         send(b'q',closed)
         copied(b'/cop\t\r',text);copied(b'/copy c\t\r',code);copied(b'/copy b\t\r',output)
         send(b'/pager\r',b'Bash log pager');copied(b'y',output)
-        copied(b'\x1b[<0;1;4M\x1b[<32;5;4M\x1b[<0;5;4m','BEGIN');copied(b'y','BEGIN')
+        # The text starts two columns in; a press in the margin starts at its first column.
+        copied(b'\x1b[<0;1;4M\x1b[<32;7;4M\x1b[<0;7;4m','BEGIN');copied(b'y','BEGIN')
         assert not clips(send(b'/y',b'/y'))
         send(b'\x1b');send(b'q',closed)
         send(b'/context\r',b'i raw');copied(b'y',(sd/'working/context.jsonl').read_text());send(b'q',closed)
-        send(b'/help\r',b'Help');copied(b'\x1b[<0;1;3M\x1b[<32;6;3M\x1b[<0;6;3m','/retry');copied(b'y','/retry')
+        send(b'/help\r',b'Help');copied(b'\x1b[<0;1;4M\x1b[<32;8;4M\x1b[<0;8;4m','Type /');copied(b'y','Type /')
         assert thumb in resize(9)
         count=len(clips(term.raw))
         # Force a full paint for assertions: diffs can omit common letters.
         send(b'\x1b[<0;110;8M\x1b[<0;110;8m')
-        assert b'y copy selection or loaded text' in resize(9,111)
+        assert b'never revert workspace files or Git.' in resize(9,111)
         send(b'\x1b[<0;111;8M\x1b[<32;111;3M\x1b[<0;111;3m')
-        assert b'/retry [on|off|status]' in resize(9)
+        assert b'for commands' in resize(9)
         send(b'q',closed)
         resize(13)
         # The viewer's live thumb starts at the bottom. Drag it up, jump down via the
