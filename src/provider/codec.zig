@@ -60,7 +60,7 @@ pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
     var items: std.ArrayList(std.json.Value) = .empty;
     if (previous != null) for (in.history) |row| if (row.kind != .tool_output) return error.InvalidContinuation;
     if (in.running == null and in.starts.len != 0) return error.InvalidBackground;
-    const budget: usize = if (in.running != null) 15 else 16;
+    const budget = 15;
     const omitted = (in.background.len + in.starts.len) -| budget;
     var bg: usize = 0;
     var seen = std.StringHashMap(void).init(a);
@@ -121,7 +121,7 @@ pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
         if ((try seen_starts.getOrPut(id)).found_existing) return error.UnauthorizedBackground;
         if (index >= omitted) try developer(a, &items, try m.feedback.backgroundStart(a, id));
     }
-    if (in.running) |running| try developer(a, &items, try m.feedback.backgroundSummary(a, running, omitted));
+    if (in.running != null or omitted != 0) try developer(a, &items, try m.feedback.backgroundSummary(a, in.running, omitted));
     for (in.messages) |msg| try items.append(a, try value(a, .{ .role = "user", .content = try wireText(a, msg) }));
     return std.json.Stringify.valueAlloc(a, .{
         .type = if (wire == .ws) @as(?[]const u8, "response.create") else null,

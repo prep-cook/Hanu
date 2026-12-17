@@ -395,6 +395,14 @@ test "S1 newest starts and results share the replay budget without weakening lin
         };
     }
     var input: c.Input = .{ .model = "m", .history = &rows, .background = &results, .messages = &.{"next"} };
+    for ([_]c.Wire{ .sse, .ws }) |wire| {
+        const bytes = try c.encode(a, wire, input, null);
+        try t.expect(std.mem.find(u8, bytes, "+2 more, see `hanu task ls`") != null);
+        try t.expect(std.mem.find(u8, bytes, "running:") == null);
+        const items = (try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{})).object.get("input").?.array.items;
+        try t.expectEqual(17, items.len);
+        try t.expect(std.mem.find(u8, items[0].object.get("content").?.string, results[2].id) != null);
+    }
     input.running = 65536;
     input.starts = &.{ "bg-18-1-1", "bg-19-1-1" };
     for ([_]c.Wire{ .sse, .ws }) |wire| {
