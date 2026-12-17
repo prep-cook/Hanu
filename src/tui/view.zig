@@ -1214,12 +1214,13 @@ fn sealLast(s: *View) void {
 }
 
 /// Keep an open group's hint on one call for at least `hint_ms`, then show
-/// the latest.
+/// the latest. The hint sits above the call it names, so a call arriving
+/// meanwhile does not move it.
 fn holdHint(s: *View, tick: i64) void {
     for (s.blocks.items, 0..) |*head, i| {
         if (head.group.role != .head or !head.group.open) continue;
         var latest: ?*Block = null;
-        var held: ?*const Block = null;
+        var held: ?*Block = null;
         for (s.blocks.items[i..]) |*b| {
             if (b.kind == .bash and b.group.role != .none) {
                 latest = b;
@@ -1227,13 +1228,13 @@ fn holdHint(s: *View, tick: i64) void {
             }
             if (b.group.last) break;
         }
-        // The group's last block is its newest call; it carries the hint.
         const newest = latest orelse return;
         if (held == null or (held != newest and tick - s.hint_call.at >= hint_ms)) {
             s.hint_call = .{ .serial = newest.serial, .at = tick };
             held = newest;
         }
-        newest.group.hint = held.?.cmd;
+        newest.group.hint = "";
+        held.?.group.hint = held.?.cmd;
         return;
     }
 }
@@ -4390,14 +4391,19 @@ test "an open group says Running, shows the latest command for at least 700 ms a
     const want = [_][]const u8{ "● Running 2 shell commands…", "  ⎿  $ zig build test", "     two", "     three", "     four", "" };
     try t.expectEqual(want.len, first.len);
     for (want, first) |line, got| try t.expectEqualStrings(line, got);
-    // Two quick calls later the hint still holds `zig build test`.
+    // The call fails: the hint stays above its tail.
     try ui.update(.{ .tool_summary = .{ .id = "b", .output = "", .code = 1, .failed = true, .bytes = 0, .ms = 5 } });
+    const failed = try live(a, &ui, w, 1100);
+    try t.expectEqualStrings("  ⎿  $ zig build test", failed[1]);
+    try t.expectEqualStrings("  ⎿  $ zig build test · exit 1", failed[2]);
+    // A quick call later the hint still holds `zig build test`, in the same place.
     try runCall(&ui, "c", "git status", 0, "");
     const held = try live(a, &ui, w, 1500);
     try t.expectEqualStrings("● Running 3 shell commands… · 1 failed", held[0]);
-    try t.expectEqualStrings("  ⎿  $ zig build test · exit 1", held[1]);
-    try t.expectEqualStrings("  ⎿  $ zig build test", held[2]);
+    try t.expectEqualStrings(failed[1], held[1]);
+    try t.expectEqualStrings(failed[2], held[2]);
     const moved = try live(a, &ui, w, 1700);
+    try t.expectEqualStrings("  ⎿  $ zig build test · exit 1", moved[1]);
     try t.expectEqualStrings("  ⎿  $ git status", moved[2]);
     try t.expectEqual(4, moved.len);
 }

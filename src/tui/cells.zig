@@ -32,7 +32,8 @@ pub const Group = struct {
     /// Until text or the turn's end flushes it; an open group never commits.
     /// A single call at the end of a working turn is held the same way.
     open: bool = false,
-    /// The command the open group's hint row shows, on its last block.
+    /// The command the open group's hint row shows, on the call it names:
+    /// the last block until the view holds an earlier one.
     hint: []const u8 = "",
 };
 
@@ -476,7 +477,7 @@ fn collapse(run: []Block, calls: usize, open: bool, fold: Fold) void {
     // The hint sits on the last call, right above the running call's lines.
     run[run.len - 1].group.last = true;
     run[run.len - 1].group.open = open or running;
-    run[run.len - 1].group.hint = latest;
+    if (open or running) run[run.len - 1].group.hint = latest;
 }
 
 const Label = struct { text: []const u8, style: v.Style };
@@ -930,7 +931,7 @@ pub fn rows(b: *const Block, c: Ctx) !usize {
     return top(b) + try bodyCount(b, c) + 1;
 }
 
-/// A grouped call's rows: the head's line, the open group's hint on its last
+/// A grouped call's rows: the head's line, the open group's hint on its held
 /// call, what `stepBody` shows, and the gap after the group's last block.
 fn groupRows(b: *const Block, c: Ctx) !usize {
     return groupTop(b) + (try stepBody(b, c)).count() + @intFromBool(b.group.last);
@@ -942,7 +943,7 @@ fn groupTop(b: *const Block) usize {
 }
 
 fn hinted(b: *const Block) bool {
-    return b.group.role == .member and b.group.last and b.group.open;
+    return b.group.hint.len != 0;
 }
 
 /// Rows of a header cell, without its gap: the chick, or one line when narrow.
@@ -1106,8 +1107,8 @@ fn commandRow(b: *const Block, c: Ctx, w: v.Window, y: u16, i: usize, shown: usi
 }
 
 /// A collapsed group: the head's `● Ran N shell commands · K failed` line,
-/// or `Running…` while open; what each call keeps; and on the open group's
-/// last call a dim hint with the latest command.
+/// or `Running…` while open; what each call keeps; and above the open group's
+/// held call a dim hint with its command.
 fn paintGroup(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
     const pal = c.pal;
     var k = j;
