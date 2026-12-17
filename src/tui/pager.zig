@@ -6,6 +6,7 @@
 const std = @import("std");
 const m = @import("hanu_model");
 const Doc = @import("render_text.zig");
+const sep = @import("ui.zig").glyph.sep;
 const A = std.mem.Allocator;
 const Io = std.Io;
 const Archive = @This();
@@ -172,9 +173,9 @@ pub fn describe(arc: *const Archive, a: A, info: *Doc) !void {
     defer label.deinit();
     const w = &label.writer;
     if (arc.size > arc.span)
-        try w.print("bytes {d}..{d} of {d} · 512 KiB window · artifacts/{s}", .{ arc.offset, arc.end, arc.size, arc.name })
+        try w.print("bytes {d}..{d} of {d}" ++ sep ++ "512 KiB window" ++ sep ++ "artifacts/{s}", .{ arc.offset, arc.end, arc.size, arc.name })
     else
-        try w.print("artifacts/{s} · {d} bytes", .{ arc.name, arc.size });
+        try w.print("artifacts/{s}" ++ sep ++ "{d} bytes", .{ arc.name, arc.size });
     if (arc.facts) |facts| {
         try w.writeByte('\n');
         try m.feedback.writeArchiveStatus(w, facts);
