@@ -6,7 +6,7 @@ const A = std.mem.Allocator;
 
 const Text = []const u8;
 const eq = std.mem.eql;
-pub const capacity = 4;
+pub const capacity = 65_536;
 pub const max_saved = 64 * 1024 * 1024;
 pub const max_batch = 64;
 pub const max_call = 16;
@@ -81,14 +81,14 @@ pub const Result = struct {
     }
 };
 
-pub const Slot = struct { slot: u8, id: Text, state: enum { running, cancel_requested, ready, staged } };
+pub const Slot = struct { slot: u32, id: Text, state: enum { running, cancel_requested, ready, staged } };
 
 pub const State = struct {
     v: u8,
     tx: Text,
     epoch: u64,
     call: u16,
-    capacity: u8,
+    capacity: u32,
     remaining_ops: u8,
     slots: []const Slot,
 };
@@ -143,8 +143,17 @@ fn validSpec(cmd: Text, timeout: u32) !void {
     if (cmd.len == 0 or cmd.len > 4096 or std.mem.findScalar(u8, cmd, 0) != null or !std.unicode.utf8ValidateSlice(cmd) or timeout == 0 or timeout > 86400) return error.InvalidTask;
 }
 
+pub fn cursor(args: []const Text) !u32 {
+    if (args.len == 1) return 0;
+    if (args.len != 3 or !eq(u8, args[1], "--cursor")) return error.InvalidTask;
+    return if (eq(u8, args[2], "0")) 0 else decimal(u32, args[2]);
+}
+
 pub fn request(args: []const Text, a: A, id: Id) !?Op {
-    if (args.len == 1 and eq(u8, args[0], "ls")) return null;
+    if (args.len != 0 and eq(u8, args[0], "ls")) {
+        _ = try cursor(args);
+        return null;
+    }
     if (args.len == 2 and eq(u8, args[0], "cancel")) {
         _ = try Id.parse(args[1]);
         return .{ .op = .cancel, .id = args[1] };
@@ -159,30 +168,42 @@ pub fn request(args: []const Text, a: A, id: Id) !?Op {
 }
 
 pub const Table = struct {
-    slots: [capacity]?Slot = @splat(null),
+    slots: std.AutoHashMapUnmanaged(u32, Slot) = .empty,
+    ids: std.StringHashMapUnmanaged(u32) = .empty,
+    limit: u32,
+    first_free: u32 = 0,
+    running: u32 = 0,
 
-    pub fn list(t: Table, buf: *[capacity]Slot) []const Slot {
-        var n: usize = 0;
-        for (t.slots) |entry| if (entry) |s| {
-            buf[n] = s;
-            n += 1;
-        };
-        return buf[0..n];
+    pub fn deinit(t: *Table, a: A) void {
+        t.ids.deinit(a);
+        t.slots.deinit(a);
     }
 
-    pub fn find(t: Table, id: Text) ?usize {
-        for (t.slots, 0..) |entry, i| if (entry) |s| {
-            if (eq(u8, id, s.id)) return i;
-        };
-        return null;
+    pub fn get(t: *const Table, slot: u32) ?Slot {
+        return t.slots.get(slot);
+    }
+
+    pub fn find(t: *const Table, id: Text) ?u32 {
+        return t.ids.get(id);
+    }
+
+    fn insert(t: *Table, slot: Slot) void {
+        t.slots.putAssumeCapacityNoClobber(slot.slot, slot);
+        t.ids.putAssumeCapacityNoClobber(slot.id, slot.slot);
+        if (slot.state == .running or slot.state == .cancel_requested) t.running += 1;
     }
 
     pub fn cancel(t: *Table, id: Text) !void {
         const i = t.find(id) orelse return error.TaskNotFound;
-        switch (t.slots[i].?.state) {
+        const slot = t.slots.getPtr(i).?;
+        switch (slot.state) {
             .ready => return error.AlreadyFinished,
-            .staged => t.slots[i] = null,
-            .running, .cancel_requested => t.slots[i].?.state = .cancel_requested,
+            .staged => {
+                _ = t.ids.remove(id);
+                _ = t.slots.remove(i);
+                t.first_free = @min(t.first_free, i);
+            },
+            .running, .cancel_requested => slot.state = .cancel_requested,
         }
     }
 
@@ -191,11 +212,10 @@ pub const Table = struct {
             .watch => {
                 if (!std.meta.eql(try Id.parse(op.id), id) or t.find(op.id) != null) return error.InvalidTask;
                 try validSpec(op.command orelse return error.InvalidTask, op.timeout_s orelse return error.InvalidTask);
-                for (&t.slots, 0..) |*entry, i| if (entry.* == null) {
-                    entry.* = .{ .slot = @intCast(i), .id = op.id, .state = .staged };
-                    return;
-                };
-                return error.TaskLimit;
+                // Within a fold only staged cancellations can reopen an earlier hole.
+                while (t.first_free < t.limit and t.slots.contains(t.first_free)) t.first_free += 1;
+                if (t.first_free == t.limit) return error.TaskLimit;
+                t.insert(.{ .slot = t.first_free, .id = op.id, .state = .staged });
             },
             .cancel => {
                 if (op.command != null or op.timeout_s != null) return error.InvalidTask;
@@ -205,16 +225,20 @@ pub const Table = struct {
     }
 };
 
-pub fn fold(s: State, staged: Staging) !Table {
-    if (s.v != 1 or staged.v != 1 or s.epoch == 0 or s.call == 0 or s.call > 1024 or s.capacity != capacity or s.remaining_ops > max_batch) return error.InvalidTask;
+pub fn fold(a: A, s: State, staged: Staging) !Table {
+    if (s.v != 1 or staged.v != 1 or s.epoch == 0 or s.call == 0 or s.call > 1024 or s.capacity > capacity or s.slots.len > s.capacity or s.remaining_ops > max_batch) return error.InvalidTask;
     if (!validHex(s.tx, 32) or !eq(u8, s.tx, staged.tx) or s.epoch != staged.epoch or s.call != staged.call) return error.InvalidTask;
     if (staged.ops.len > @min(max_call, s.remaining_ops)) return error.TaskLimit;
-    var table: Table = .{};
+    var table: Table = .{ .limit = s.capacity };
+    errdefer table.deinit(a);
+    const n: u32 = @intCast(@min(s.capacity, s.slots.len + staged.ops.len));
+    try table.slots.ensureTotalCapacity(a, n);
+    try table.ids.ensureTotalCapacity(a, n);
     for (s.slots, 0..) |slot, i| {
         const id = try Id.parse(slot.id);
-        if (slot.slot >= capacity or (i != 0 and s.slots[i - 1].slot >= slot.slot) or table.find(slot.id) != null) return error.InvalidTask;
+        if (slot.slot >= s.capacity or (i != 0 and s.slots[i - 1].slot >= slot.slot) or table.find(slot.id) != null) return error.InvalidTask;
         if (id.epoch > s.epoch or (id.epoch == s.epoch and id.call >= s.call) or (id.epoch == s.epoch) != (slot.state == .staged)) return error.InvalidTask;
-        table.slots[slot.slot] = slot;
+        table.insert(slot);
     }
     for (staged.ops, 1..) |op, i| try table.apply(op, .{ .epoch = s.epoch, .call = s.call, .op = @intCast(i) });
     return table;
@@ -222,7 +246,7 @@ pub fn fold(s: State, staged: Staging) !Table {
 
 /// Mailbox identities contain no borrowed pointers, even after Meta replacement.
 pub const Token = struct {
-    slot: u8,
+    slot: u32,
     generation: u64,
     control: u64,
     id: m.BlobHash,
@@ -274,15 +298,15 @@ test "strict native task tokens and limits; cancellation does not free running c
     var st = empty(s);
     var ops: [17]Op = @splat(.{ .op = .cancel, .id = "bg-1-1-1" });
     st.ops = &ops;
-    try t.expectError(error.TaskLimit, fold(s, st));
+    try t.expectError(error.TaskLimit, fold(a, s, st));
     st.ops = ops[0..16];
-    try t.expect((try fold(s, st)).slots[0].?.state == .cancel_requested);
+    try t.expect((try fold(a, s, st)).get(0).?.state == .cancel_requested);
     ops[15] = .{ .op = .watch, .id = "bg-2-1-16", .command = "true", .timeout_s = 120 };
-    try t.expectError(error.TaskLimit, fold(s, st));
+    try t.expectError(error.TaskLimit, fold(a, s, st));
     ops[15].id = "bg-2-1-15";
-    try t.expectError(error.InvalidTask, fold(s, st));
+    try t.expectError(error.InvalidTask, fold(a, s, st));
     ops[15] = .{ .op = .cancel, .id = "bg-1-1-3" };
-    try t.expectError(error.AlreadyFinished, fold(s, st));
+    try t.expectError(error.AlreadyFinished, fold(a, s, st));
 }
 
 test "handoff enums require names and origin heads require unsigned integer tokens" {
@@ -298,4 +322,49 @@ test "handoff enums require names and origin heads require unsigned integer toke
     for ([_]Text{ "", "-1", "1.0", "1e0" }) |token| try t.expectError(error.InvalidTask, strict(m.NodeId, .{ .number_string = token }));
     try t.expectError(error.InvalidTask, strict(m.NodeId, .{ .string = "1" }));
     try strict(m.NodeId, .{ .number_string = "42" });
+}
+
+test "S1 ls cursor uses native decimal u32" {
+    const id: Id = .{ .epoch = 2, .call = 1, .op = 1 };
+    for ([_]Text{ "0", "100", "65536" }) |n| try std.testing.expect(try request(&.{ "ls", "--cursor", n }, std.testing.allocator, id) == null);
+    for ([_]Text{ "", "-1", "+2", "1_0", "4294967296" }) |n| try std.testing.expectError(error.InvalidTask, request(&.{ "ls", "--cursor", n }, std.testing.allocator, id));
+}
+
+test "S1 dynamic table validates ordered slots, IDs and reuses the lowest hole" {
+    const t = std.testing;
+    try t.expectEqual(@as(u32, 65536), capacity);
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const slots = try a.alloc(Slot, capacity);
+    for (slots, 0..) |*slot, i| slot.* = .{ .slot = @intCast(i), .id = try a.print("bg-{d}-1-1", .{i + 1}), .state = .running };
+    var s: State = .{ .v = 1, .tx = "00000000000000000000000000000000", .epoch = 70000, .call = 2, .capacity = capacity, .remaining_ops = 64, .slots = slots };
+    var st = empty(s);
+    for ([_]usize{ 1, 5, 257, capacity }) |n| {
+        s.slots = slots[0..n];
+        const table = try fold(a, s, st);
+        try t.expectEqual(n - 1, table.find(slots[n - 1].id).?);
+    }
+    st.ops = &.{.{ .op = .watch, .id = "bg-70000-2-1", .command = &@as([4096]u8, @splat('x')), .timeout_s = 1 }};
+    try t.expectError(error.TaskLimit, fold(a, s, st));
+    s.capacity = capacity + 1;
+    try t.expectError(error.InvalidTask, fold(a, s, st));
+    s.capacity = capacity;
+    s.slots = slots[capacity - 1 ..];
+    try t.expectEqual(0, (try fold(a, s, st)).find(st.ops[0].id).?);
+    s.slots = slots[0..3];
+    slots[1].id = "bg-70000-1-1";
+    slots[1].state = .staged;
+    st.ops = &.{ .{ .op = .cancel, .id = slots[1].id }, .{ .op = .watch, .id = "bg-70000-2-2", .command = "true", .timeout_s = 1 } };
+    try t.expectEqual(1, (try fold(a, s, st)).find(st.ops[1].id).?);
+    s.remaining_ops = 1;
+    try t.expectError(error.TaskLimit, fold(a, s, st));
+    s.remaining_ops = 65;
+    try t.expectError(error.InvalidTask, fold(a, s, st));
+    s.remaining_ops = 64;
+    slots[2].slot = 1;
+    try t.expectError(error.InvalidTask, fold(a, s, st));
+    slots[2].slot = 2;
+    slots[2].id = slots[0].id;
+    try t.expectError(error.InvalidTask, fold(a, s, st));
 }

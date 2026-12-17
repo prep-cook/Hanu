@@ -478,14 +478,14 @@ fn optionWord(word: Text) bool {
 
 /// -h/--help and -V/--version count only where an option may stand: never as the
 /// value of an option the command takes, nor after `--`. task takes no option values
-/// except --timeout-s.
+/// except --timeout-s and --cursor.
 fn early(argv: []const Text, from: usize, x: Ctx) ?Action {
     const task = x.action == .task;
     var i = from;
     while (i < argv.len) : (i += 1) {
         if (task and eq(u8, argv[i], "--")) return null;
-        // --timeout-s takes the next word unless that word is the -- terminator.
-        if (task and eq(u8, argv[i], "--timeout-s")) {
+        // Each takes the next word unless that word is the -- terminator.
+        if (task and (eq(u8, argv[i], "--timeout-s") or eq(u8, argv[i], "--cursor"))) {
             i += @intFromBool(i + 1 < argv.len and !eq(u8, argv[i + 1], "--"));
             continue;
         }
@@ -1154,7 +1154,7 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\
     \\Background tasks (inside the Advisor's bash tool)
     \\  hanu task watch --timeout-s 60 -- 'make test'
-    \\  hanu task ls | hanu task cancel ID
+    \\  hanu task ls [--cursor N] | hanu task cancel ID
     \\
     \\Options
     \\  --base-url URL  --api-key-env NAME  --model ID  --effort LEVEL
@@ -1278,12 +1278,15 @@ const probe_help =
 
 const task_help =
     \\Usage: hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'
-    \\       hanu task ls
+    \\       hanu task ls [--cursor N]
     \\       hanu task cancel ID
     \\
     \\Stage a background task for the interactive Advisor. Works only inside the
-    \\Advisor's bash tool; up to 4 slots. watch prints the task id, ls prints the
-    \\table as JSON, cancel stages a cancellation. Set a timeout of 1..86400 s.
+    \\Advisor's bash tool. watch prints the task ID (timeout 1..86400 s).
+    \\watch and cancel take effect after a normal zero exit and batch publication.
+    \\ls costs no operations. It prints JSON with running and occupied counts,
+    \\remaining_ops and up to 100 slots and notices combined. Pass next_cursor
+    \\to --cursor until it is null to see all IDs and omitted notices.
     \\
     \\Examples
     \\  hanu task watch --timeout-s 60 -- 'make test'
@@ -1443,6 +1446,7 @@ test "every object action parses to its command, targets and output options" {
     try t.expectEqualStrings("v/gpt-5.4", (try testParse(a, &.{ "hanu", "model", "show", "v/gpt-5.4" }, false)).query.id.?);
     // Bare verbs keep their grammar.
     try t.expect((try testParse(a, &.{ "hanu", "probe" }, false)).action == .probe);
+    try t.expect((try testParse(a, &.{ "hanu", "task", "ls", "--cursor", "100" }, false)).action == .task);
     const task = try testParse(a, &.{ "hanu", "-C", "d", "task", "ls" }, false);
     try t.expect(task.action == .task and task.flags.len == 1 and eq(u8, task.cwd.?, "d"));
 }
@@ -1902,6 +1906,7 @@ test "malformed task requests are usage errors" {
         .{ .argv = &.{ "hanu", "task", "watch", "--", "true" }, .err = "error: watch needs --timeout-s N (estimate the run time; 1..86400)\n" ++ hint },
         .{ .argv = &.{ "hanu", "task", "watch", "--timeout-s", "0", "--", "true" }, .err = "error: invalid arguments for 'hanu task watch'\n" ++ hint },
         .{ .argv = &.{ "hanu", "task", "cancel", "7" }, .err = "error: invalid arguments for 'hanu task cancel'\n" ++ hint },
+        .{ .argv = &.{ "hanu", "task", "ls", "--cursor", "-h" }, .err = "error: invalid arguments for 'hanu task ls'\n" ++ hint },
         // -- ends option scanning even where --timeout-s expects its value.
         .{ .argv = &.{ "hanu", "task", "watch", "--timeout-s", "--", "-h" }, .err = "error: invalid arguments for 'hanu task watch'\n" ++ hint },
     };
