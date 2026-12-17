@@ -3223,7 +3223,10 @@ test "five workers join through a saturated mailbox and invalidate the prefix be
     });
     defer r.deinit();
     const key: Mail.Key = .{ .epoch = .initial, .attempt = 1 };
-    for (0..254) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .cancel } });
+    // Fill with deferred controls: live cancellation is now serviced while
+    // the owner waits for start acknowledgments and would free a cell.
+    r.queue.defer_navigation = true;
+    for (0..254) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .clear } });
     for (0..2) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .ended = .model } });
     r.opts.limits.max_turns = 2;
     try testWatches(&r, &.{
