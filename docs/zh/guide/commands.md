@@ -1,5 +1,7 @@
 # 命令与按键
 
+在项目目录中执行 `hanu status` 可查看下次启动时的模型、服务商、推理强度和密钥来源。Hanu 读取当前配置文件、环境变量和命令行参数，不打开会话，不连接服务商，也不显示密钥。
+
 `hanu agent --help` 和 `hanu advisor --help` 列出全部参数（`--effort` 是 `--reasoning-effort` 的别名）；`hanu help OBJECT` 覆盖 `session`、`model`、`skill`、`mcp` 和 `config`；`hanu help mcp [ACTION]` 列出 MCP 命令或说明指定动作；`hanu help task` 说明后台任务。所有 `list` 和 `show` 默认输出表格；脚本可加 `-f json`，用可重复的 `-c COLUMN` 选择列。`hanu config set KEY VALUE` 写入用户配置；`--project` 写入 `.hanu/config.json`，并拒绝配置一节列出的仅限用户配置的键。
 
 | 目标 | TUI 操作 |

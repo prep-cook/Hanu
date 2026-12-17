@@ -80,3 +80,98 @@ pub fn read(a: std.mem.Allocator, io: Io, dir: Io.Dir, path: []const u8, access:
     if (n != bytes.len or end.size != st.size or !std.meta.eql(st.ctime, end.ctime)) return error.FileChanged;
     return bytes;
 }
+
+pub fn lock(io: Io, dir: Io.Dir, name: []const u8) !Io.File {
+    const file = dir.createFile(io, name, .{
+        .read = true,
+        .exclusive = true,
+        .permissions = private,
+    }) catch |err| switch (err) {
+        error.PathAlreadyExists => try regular(io, dir, name, .cache, .RDWR, null),
+        else => return err,
+    };
+    errdefer file.close(io);
+    if (!try file.tryLock(io, .exclusive)) return error.WouldBlock;
+    return file;
+}
+
+pub fn syncDir(dir: Io.Dir) !void {
+    while (true) switch (std.posix.errno(std.posix.system.fsync(dir.handle))) {
+        .SUCCESS => return,
+        .INTR => continue,
+        else => return error.DirectorySyncFailed,
+    };
+}
+
+const Text = []const u8;
+const A = std.mem.Allocator;
+
+pub const Write = struct {
+    path: Path,
+    access: Access,
+    limit: usize,
+    original: ?Text,
+    bytes: Text,
+};
+
+pub const Destination = enum { @"models.json", credentials, @"config.json" };
+pub const Writes = std.EnumArray(Destination, ?Write);
+pub const Completed = std.EnumSet(Destination);
+
+pub fn snapshot(a: A, io: Io, dir: Io.Dir, name: Text, access: Access, limit: usize) !?Text {
+    return read(a, io, dir, name, access, limit, null) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+}
+
+const Pending = struct {
+    dir: Io.Dir,
+    guard: Io.File,
+    tmp: Io.File.Atomic,
+
+    fn deinit(p: *Pending, io: Io) void {
+        p.tmp.deinit(io);
+        p.guard.close(io);
+        p.dir.close(io);
+    }
+};
+
+fn checkOriginal(a: A, io: Io, dir: Io.Dir, name: Text, w: Write) !void {
+    const current = try snapshot(a, io, dir, name, w.access, w.limit);
+    if (current) |bytes| {
+        if (!std.mem.eql(u8, bytes, w.original orelse return error.FileChanged)) return error.FileChanged;
+    } else if (w.original != null) return error.FileChanged;
+}
+
+/// Prepare every destination before the first rename. A directory sync can fail
+/// after replacement, so record the name as soon as the file becomes visible.
+pub fn publish(a: A, io: Io, project: Io.Dir, writes: Writes, completed: *Completed) !void {
+    completed.* = .empty;
+    var pending = std.EnumArray(Destination, ?Pending).initFill(null);
+    defer for (&pending.values) |*slot| if (slot.*) |*p| p.deinit(io);
+    for (std.enums.values(Destination)) |dest| {
+        const w = writes.get(dest) orelse continue;
+        if (w.bytes.len > w.limit) return error.FileTooLarge;
+        const name = @tagName(dest);
+        const dir = try directory(io, project, w.path, true, null);
+        errdefer dir.close(io);
+        try checkDir(io, dir, w.access, null);
+        const guard = try lock(io, dir, try a.print("{s}.lock", .{name}));
+        errdefer guard.close(io);
+        try checkOriginal(a, io, dir, name, w);
+        var tmp = try dir.createFileAtomic(io, name, .{ .replace = true, .permissions = private });
+        errdefer tmp.deinit(io);
+        try tmp.file.writeStreamingAll(io, w.bytes);
+        try tmp.file.sync(io);
+        pending.set(dest, .{ .dir = dir, .guard = guard, .tmp = tmp });
+    }
+    for (std.enums.values(Destination)) |dest| {
+        const p = if (pending.getPtr(dest).*) |*p| p else continue;
+        const w = writes.get(dest).?;
+        try checkOriginal(a, io, p.dir, @tagName(dest), w);
+        if (w.original == null) try p.tmp.link(io) else try p.tmp.replace(io);
+        completed.insert(dest);
+        try syncDir(p.dir);
+    }
+}

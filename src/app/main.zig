@@ -155,11 +155,14 @@ pub fn main(init: std.process.Init) !u8 {
         if (watch) std.Io.File.stderr().writeStreamingAll(init.io, "staged, not started\n") catch {};
         return 0;
     }
+    const project = std.Io.Dir.cwd().openDir(init.io, ".", .{}) catch |err| return startFailure(parsed.json, out, err);
+    defer project.close(init.io);
     var config_diagnostic: ?config.CatalogDiagnostic = null;
     var launch: Launch = .{};
     const json = command == .run and parsed.json;
     const code = switch (command) {
         .object => objects.run(.{
+            .project = project,
             .gpa = init.gpa,
             .arena = arena,
             .io = init.io,
@@ -169,8 +172,9 @@ pub fn main(init: std.process.Init) !u8 {
             .config_diagnostic = &config_diagnostic,
             .width = if (try std.Io.File.stdout().isTty(init.io)) columns(init.io, std.Io.File.stdout()) else null,
         }, parsed),
-        .run => runAgent(init, parsed, tty, out, err_writer, &launch, &config_diagnostic),
-        .probe => probe(init, parsed.flags, out, &config_diagnostic),
+        .run => runAgent(init, project, parsed, tty, out, err_writer, &launch, &config_diagnostic),
+        .status => status(init, project, parsed.flags, out, &config_diagnostic),
+        .probe => probe(init, project, parsed.flags, out, &config_diagnostic),
         else => unreachable,
     } catch |err| {
         if (command == .object) {
@@ -211,7 +215,7 @@ const Launch = struct {
     started: bool = false,
 };
 
-fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer, launch: *Launch, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
+fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer, launch: *Launch, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
     const arena = init.arena.allocator();
     const session = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role, parsed.fork)) orelse {
         return reportFailure(parsed.json, out, error.SessionNotFound, "no session to continue in this directory; 'hanu session list' shows them");
@@ -219,7 +223,7 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
     launch.sid = session;
     const prompt = parsed.prompt;
     const json = parsed.json;
-    const cfg = try config.resolve(arena, init.io, .cwd(), init.environ_map, parsed.flags, .{ .purpose = .run, .diagnostic = config_diagnostic });
+    const cfg = try config.resolve(arena, init.io, project, init.environ_map, parsed.flags, .{ .purpose = .run, .diagnostic = config_diagnostic });
     if (!sameProject(parsed.resume_project, cfg.session_root)) {
         const msg = "this directory no longer leads to the project /resume checked; run hanu --resume from the session's own directory";
         return reportFailure(json, out, error.ProjectMoved, try sourceMessage(arena, parsed, session, msg));
@@ -237,7 +241,7 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
     };
     const interactive = runsTui(parsed, tty);
     const has_tui = @import("features").tui;
-    const cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
+    const cwd = try project.realPathFileAlloc(init.io, ".", arena);
     const resumed = if (session) |sid| dir: {
         const path = try std.Io.Dir.path.join(arena, &.{ cfg.session_root orelse return error.MissingDataHome, sid });
         break :dir std.Io.Dir.openDirAbsolute(init.io, path, .{ .follow_symlinks = false }) catch |err| {
@@ -253,13 +257,17 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
     const identity: runtime.Identity = if (resumed) |d| try runtime.inspectIdentity(init.gpa, init.io, d) else .{ .role = parsed.role orelse .agent };
     if (parsed.role) |role| if (role != identity.role) return error.RoleMismatch;
     const advisor: config.advisor.Override = if (identity.role == .advisor) try config.advisor.load(arena, init.io, cfg.home) else .{};
-    const key = if (interactive or prompt != null or json) init.environ_map.get(cfg.settings.api_key_env) orelse "" else "";
     const control = if (!interactive and prompt != null) try runtime.control(prompt.?) else null;
+    const credential: config.auth.Credential = if (interactive or json or (prompt != null and control == null))
+        try config.auth.resolve(cfg, init.environ_map, null)
+    else
+        .{};
+    const key = credential.key;
     if (try checkCredential(key, interactive, json, prompt, control, parsed.fork, if (json) out else err_writer)) |code| return code;
-    const idx = if (identity.role == .advisor) try config.skills.advisor(arena, init.io, cfg.home) else try config.skills.scan(arena, init.io, .cwd(), cfg.settings.skills_dirs, cfg.home);
+    const idx = if (identity.role == .advisor) try config.skills.advisor(arena, init.io, cfg.home) else try config.skills.scan(arena, init.io, project, cfg.settings.skills_dirs, cfg.home);
     const lines = try idx.forPrompt(arena);
     const source = cfg.settings.worker_api_key_env;
-    const worker = workerKey(init.environ_map, cfg.settings.api_key_env, source) catch |err| {
+    const worker = workerKey(init.environ_map, cfg.settings.api_key_env, key, source) catch |err| {
         const msg = switch (err) {
             error.SameWorkerKey => "worker key equals the parent key",
             error.InvalidConfig => "worker key is unset or empty",
@@ -450,12 +458,12 @@ fn startupPrice(api: provider.transport.Api, price: RunPrice, limits: config.Lim
     return null;
 }
 
-fn workerKey(env: *const std.process.Environ.Map, parent: []const u8, source: ?[]const u8) !?[]const u8 {
+fn workerKey(env: *const std.process.Environ.Map, parent: []const u8, key: []const u8, source: ?[]const u8) !?[]const u8 {
     const name = source orelse return null;
     if (std.mem.eql(u8, parent, "HANU_WORKER_KEY")) return null;
     const value = env.get(name) orelse return error.InvalidConfig;
     if (value.len == 0) return error.InvalidConfig;
-    if (std.mem.eql(u8, value, env.get(parent) orelse "")) return error.SameWorkerKey;
+    if (std.mem.eql(u8, value, key)) return error.SameWorkerKey;
     return value;
 }
 
@@ -471,9 +479,43 @@ fn checkCredential(key: []const u8, interactive: bool, json: bool, prompt: ?[]co
     return 77;
 }
 
-fn probe(init: std.process.Init, flags: []const []const u8, out: *std.Io.Writer, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
-    const cfg = try config.resolve(init.arena.allocator(), init.io, .cwd(), init.environ_map, flags, .{ .purpose = .probe, .diagnostic = config_diagnostic });
-    const key = init.environ_map.get(cfg.settings.api_key_env) orelse "";
+fn status(init: std.process.Init, project: std.Io.Dir, flags: []const []const u8, out: *std.Io.Writer, diagnostic: *?config.CatalogDiagnostic) !u8 {
+    const a = init.arena.allocator();
+    const cfg = try config.resolve(a, init.io, project, init.environ_map, flags, .{ .purpose = .run, .diagnostic = diagnostic });
+    const credential = try config.auth.resolve(cfg, init.environ_map, null);
+    try out.print("{s}\n", .{try selectionText(a, cfg, credential.source)});
+    try out.flush();
+    return 0;
+}
+
+fn providerName(cfg: config.Config) []const u8 {
+    return switch (cfg.api) {
+        .responses => "Responses",
+        .messages => "Messages",
+        .chat_completions => |profile| switch (profile) {
+            .deepseek => "DeepSeek",
+            .glm => "GLM",
+            .kimi => "Kimi",
+        },
+    };
+}
+
+/// Format the resolved selection for display without taking the key value.
+pub fn selectionText(a: std.mem.Allocator, cfg: config.Config, source: config.auth.Source) ![]const u8 {
+    const name = providerName(cfg);
+    const label: []const u8 = switch (source) {
+        .none => "none",
+        .env => |variable| try a.print("env {f}", .{output.safe(variable)}),
+        .saved => try a.print("saved ({s})", .{name}),
+    };
+    return a.print("Model: {f}\nProvider: {s}\nEffort: {s}\nKey: {s}", .{
+        output.safe(cfg.settings.model), name, cfg.settings.reasoning_effort, label,
+    });
+}
+
+fn probe(init: std.process.Init, project: std.Io.Dir, flags: []const []const u8, out: *std.Io.Writer, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
+    const cfg = try config.resolve(init.arena.allocator(), init.io, project, init.environ_map, flags, .{ .purpose = .probe, .diagnostic = config_diagnostic });
+    const key = (try config.auth.resolve(cfg, init.environ_map, null)).key;
     if (key.len == 0) {
         try out.print("SKIP: {s} is unset or empty; no gateway request sent\n", .{cfg.settings.api_key_env});
         try out.flush();
@@ -566,14 +608,13 @@ test "worker key must be present, nonempty and different from the parent" {
     const t = std.testing;
     var env = std.process.Environ.Map.init(t.allocator);
     defer env.deinit();
-    try env.put("PARENT", "fixture");
-    try t.expectError(error.InvalidConfig, workerKey(&env, "PARENT", "SOURCE"));
+    try t.expectError(error.InvalidConfig, workerKey(&env, "PARENT", "fixture", "SOURCE"));
     try env.put("SOURCE", "");
-    try t.expectError(error.InvalidConfig, workerKey(&env, "PARENT", "SOURCE"));
+    try t.expectError(error.InvalidConfig, workerKey(&env, "PARENT", "fixture", "SOURCE"));
     try env.put("SOURCE", "fixture");
-    try t.expectError(error.SameWorkerKey, workerKey(&env, "PARENT", "SOURCE"));
+    try t.expectError(error.SameWorkerKey, workerKey(&env, "PARENT", "fixture", "SOURCE"));
     try env.put("SOURCE", "distinct");
-    try t.expectEqualStrings("distinct", (try workerKey(&env, "PARENT", "SOURCE")).?);
+    try t.expectEqualStrings("distinct", (try workerKey(&env, "PARENT", "fixture", "SOURCE")).?);
 }
 
 test "an inherited worker key never authorizes another generation" {
@@ -581,10 +622,10 @@ test "an inherited worker key never authorizes another generation" {
     var env = std.process.Environ.Map.init(t.allocator);
     defer env.deinit();
     try env.put("HANU_WORKER_KEY", "fixture");
-    try t.expect(try workerKey(&env, "PARENT", null) == null);
-    try t.expect(try workerKey(&env, "HANU_WORKER_KEY", "SOURCE") == null);
+    try t.expect(try workerKey(&env, "PARENT", "fixture", null) == null);
+    try t.expect(try workerKey(&env, "HANU_WORKER_KEY", "fixture", "SOURCE") == null);
     try env.put("SOURCE", "other");
-    try t.expect(try workerKey(&env, "HANU_WORKER_KEY", "SOURCE") == null);
+    try t.expect(try workerKey(&env, "HANU_WORKER_KEY", "fixture", "SOURCE") == null);
 }
 
 test "missing credential is one schema-2 start error for prompt and idle JSON" {
@@ -723,4 +764,74 @@ test "-C with --fork refuses another worktree even when .git is a file" {
     try t.expectEqual(null, try foreignWorktree(t.io, sub, repo));
     try t.expectEqualStrings(repo, (try foreignWorktree(t.io, sub, other)).?);
     try t.expectEqualStrings(try tmp.dir.realPathFileAlloc(t.io, "repo/other", a), (try foreignWorktree(t.io, other, repo)).?);
+}
+
+test "status identifies the running provider and key source" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{"m":{"api":"chat_completions","profile":"glm"}}}
+    });
+    const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "m" }, .run);
+    const lookup: config.auth.Lookup = .{ .get = struct {
+        fn get(_: ?*anyopaque, _: config.Config) !?[]const u8 {
+            return "fixture-saved";
+        }
+    }.get };
+    const saved = try config.auth.resolve(cfg, &env, lookup);
+    const text = try selectionText(a, cfg, saved.source);
+    try t.expectEqualStrings("Model: m\nProvider: GLM\nEffort: high\nKey: saved (GLM)", text);
+    try env.put("HANU_API_KEY", "fixture-live");
+    const live = try config.auth.resolve(cfg, &env, lookup);
+    const next = try selectionText(a, cfg, live.source);
+    try t.expect(std.mem.endsWith(u8, next, "Key: env HANU_API_KEY"));
+}
+
+test "fork removes the recovered copy if writing the start event fails" {
+    // Calling runAgent directly would instantiate the real TUI against libvaxis's test TTY.
+    if (@import("features").tui) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try env.put("HANU_API_KEY", "fixture");
+    try env.put("HANU_MODEL", "m");
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{"m":{"api":"responses"}}}
+    });
+    const init: std.process.Init = .{
+        .minimal = .{ .environ = .empty, .args = .{ .vector = &.{} } },
+        .arena = &ar,
+        .gpa = t.allocator,
+        .io = t.io,
+        .environ_map = &env,
+        .preopens = .empty,
+    };
+    var messages: std.Io.Writer.Allocating = .init(a);
+    var source: Launch = .{};
+    var diagnostic: ?config.CatalogDiagnostic = null;
+    try t.expectEqual(0, try runAgent(init, tmp.dir, .{ .new_id = "source" }, false, &messages.writer, &messages.writer, &source, &diagnostic));
+
+    // The JSON start event follows recovery but precedes the startup commit.
+    var prefix: [128]u8 = undefined;
+    var out = std.Io.Writer.fixed(&prefix);
+    var launch: Launch = .{};
+    const args: cli.Args = .{ .session = "source", .fork = true, .new_id = "copy", .json = true };
+    try t.expectError(error.WriteFailed, runAgent(init, tmp.dir, args, false, &out, &messages.writer, &launch, &diagnostic));
+    try t.expect(std.mem.startsWith(u8, out.buffered(), "{\"start\":"));
+    try t.expect(!launch.started);
+    const sessions = (try config.sessionRoot(a, t.io, tmp.dir, &env)).?;
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, try a.print("{s}/copy", .{sessions}), .{}));
+    _ = try tmp.dir.statFile(t.io, try a.print("{s}/source/session.jsonl", .{sessions}), .{});
 }

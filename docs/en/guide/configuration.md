@@ -2,6 +2,8 @@
 
 Precedence is **CLI > `HANU_*` environment > `.hanu/config.json` > user config > built-in defaults**. User config is read from absolute `$XDG_CONFIG_HOME/hanu/config.json`, otherwise `$HOME/.config/hanu/config.json` (requires an absolute `HOME`). The optional user catalog `models.json` goes beside the user config. `.hanu/models.json` overrides individual fields for matching model IDs.
 
+Run `hanu config show` in the project directory to see each effective value and its source. For example, `project` means the value comes from `.hanu/config.json`, and `env` means an environment variable overrides it. Hanu hides header values.
+
 Override the gateway, model, reasoning effort, context window or soft budget via `HANU_BASE_URL`, `HANU_MODEL`, `HANU_REASONING_EFFORT`, `HANU_CONTEXT_WINDOW`, `HANU_CONTEXT_BUDGET`, or CLI flags.
 
 Trust boundary: Hanu loads `.hanu/config.json` from the launch directory without a trust prompt. Project configuration can never set `base_url`, `api_key_env`, `extra_headers`, `worker_api_key_env`, `mcp_servers` or `aa_api_key_env`: every command that reads one of these keys rejects a non-null project value with `InvalidConfig`, and commands that do not read it ignore it. Other protected keys may have environment or flag overrides; `aa_api_key_env` and `worker_api_key_env` have only environment overrides. Hanu reserves `Authorization`, `x-api-key` and `anthropic-version` regardless of case. Project configuration can still change Skills directories; `bash` runs with the current user's privileges, with no per-command approval prompt or built-in sandbox. Inspect unfamiliar project configs before supplying credentials.

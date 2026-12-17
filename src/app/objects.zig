@@ -14,6 +14,7 @@ const Text = []const u8;
 const Cell = output.Cell;
 
 pub const Context = struct {
+    project: Io.Dir = .cwd(),
     gpa: A,
     arena: A,
     io: Io,
@@ -76,7 +77,7 @@ fn text(v: ?Text) Cell {
 }
 
 fn sessions(cx: Context) !?Io.Dir {
-    const path = try config.sessionRoot(cx.arena, cx.io, .cwd(), cx.env) orelse return error.MissingDataHome;
+    const path = try config.sessionRoot(cx.arena, cx.io, cx.project, cx.env) orelse return error.MissingDataHome;
     return Io.Dir.openDirAbsolute(cx.io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => null,
         else => err,
@@ -339,8 +340,8 @@ const show_key_width = blk: {
 
 fn model(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     const a = cx.arena;
-    const cfg = try config.resolve(a, cx.io, .cwd(), cx.env, args.flags, .{ .purpose = .models, .catalog_id = args.query.id, .diagnostic = cx.config_diagnostic });
-    const r = try config.models.report(a, cx.io, cfg, cx.env, args.query, cli.user_agent);
+    const cfg = try config.resolve(a, cx.io, cx.project, cx.env, args.flags, .{ .purpose = .models, .catalog_id = args.query.id, .diagnostic = cx.config_diagnostic });
+    const r = try config.models.report(a, cx.io, cfg, cx.env, args.query, cli.user_agent, null);
     const json = (args.format orelse .table) == .json;
     if (json and args.columns.len == 0) {
         try r.writeJson(cx.out, r.rows);
@@ -366,8 +367,8 @@ fn model(cx: Context, args: cli.Args, c: cli.Command) !u8 {
 
 fn skill(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     const a = cx.arena;
-    const cfg = try config.resolve(a, cx.io, .cwd(), cx.env, &.{}, .skills);
-    const idx = try config.skills.scan(a, cx.io, .cwd(), cfg.settings.skills_dirs, cfg.home);
+    const cfg = try config.resolve(a, cx.io, cx.project, cx.env, &.{}, .skills);
+    const idx = try config.skills.scan(a, cx.io, cx.project, cfg.settings.skills_dirs, cfg.home);
     if (idx.truncated) try cx.err.writeAll("warning: skill index truncated at 64 entries or 160 characters\n");
     var rows: std.ArrayList([]const Cell) = .empty;
     for (idx.entries[0..idx.len]) |*s| {
@@ -463,7 +464,7 @@ fn toolBefore(_: void, lhs: []const Cell, rhs: []const Cell) bool {
 
 fn mcpRun(cx: Context, args: cli.Args, c: cli.Command, cmd: *mcp.Command) !u8 {
     const a = cx.arena;
-    const cfg = try config.resolve(a, cx.io, .cwd(), cx.env, &.{}, .mcp);
+    const cfg = try config.resolve(a, cx.io, cx.project, cx.env, &.{}, .mcp);
     const servers = cfg.settings.mcp_servers;
     if (c == .mcp_ls) {
         var rows: std.ArrayList([]const Cell) = .empty;
@@ -526,10 +527,10 @@ fn encoded(a: A, value: anytype) !Cell {
 fn settings(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     const a = cx.arena;
     if (c == .config_set) {
-        try config.set(a, cx.io, .cwd(), cx.env, args.targets[0], args.targets[1], if (args.project) .project else .user);
+        try config.set(a, cx.io, cx.project, cx.env, if (args.project) .project else .user, &.{.{ .name = args.targets[0], .text = args.targets[1] }});
         return 0;
     }
-    const items = try config.explain(a, cx.io, .cwd(), cx.env, cx.config_diagnostic);
+    const items = try config.explain(a, cx.io, cx.project, cx.env, .{ .diagnostic = cx.config_diagnostic });
     if (c == .config_get) {
         for (items) |item| if (std.mem.eql(u8, item.key, args.targets[0])) {
             const v = try std.json.parseFromSliceLeaky(std.json.Value, a, item.value, .{});

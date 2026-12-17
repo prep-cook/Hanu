@@ -144,21 +144,6 @@ fn read(a: A, io: Io, dir: Io.Dir, invalid: *bool) !Disk {
     return disk;
 }
 
-fn lock(io: Io, dir: Io.Dir) !Io.File {
-    const name = "models-cache.lock";
-    const file = dir.createFile(io, name, .{
-        .read = true,
-        .exclusive = true,
-        .permissions = files.private,
-    }) catch |err| switch (err) {
-        error.PathAlreadyExists => try files.regular(io, dir, name, .cache, .RDWR, null),
-        else => return err,
-    };
-    errdefer file.close(io);
-    if (!try file.tryLock(io, .exclusive)) return error.WouldBlock;
-    return file;
-}
-
 fn save(a: A, io: Io, dir: Io.Dir, tmp: *Io.File.Atomic, data: Disk) !void {
     var disk = data;
     if (disk.gateway) |*g| g.details = g.details[g.details.len -| 256..];
@@ -167,11 +152,7 @@ fn save(a: A, io: Io, dir: Io.Dir, tmp: *Io.File.Atomic, data: Disk) !void {
     try tmp.file.writeStreamingAll(io, bytes);
     try tmp.file.sync(io);
     try tmp.replace(io);
-    while (true) switch (std.posix.errno(std.posix.system.fsync(dir.handle))) {
-        .SUCCESS => return,
-        .INTR => continue,
-        else => return error.DirectorySyncFailed,
-    };
+    try files.syncDir(dir);
 }
 
 fn open(io: Io, path: files.Path, create: bool) !Io.Dir {
@@ -261,7 +242,7 @@ pub const Transaction = struct {
     pub fn prepare(tx: *Transaction, a: A, io: Io, path: ?files.Path) !void {
         const d = tx.dir orelse try open(io, path orelse return error.NoCacheHome, true);
         tx.dir = d;
-        tx.handle = try lock(io, d);
+        tx.handle = try files.lock(io, d, "models-cache.lock");
         tx.load(a, io, path);
         // Reserve the actual publication file before spending requests on a refresh.
         tx.tmp = try d.createFileAtomic(io, filename, .{ .permissions = files.private, .replace = true });

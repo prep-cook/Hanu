@@ -5,8 +5,9 @@ const Io = std.Io;
 const Env = std.process.Environ.Map;
 const Allocator = std.mem.Allocator;
 const mem = std.mem;
-const files = @import("files.zig");
+pub const files = @import("files.zig");
 
+pub const auth = @import("auth.zig");
 pub const advisor = @import("advisor.zig");
 pub const models = @import("models.zig");
 pub const CatalogDiagnostic = models.CatalogDiagnostic;
@@ -183,12 +184,16 @@ const Settings = struct {
         return patch;
     }
 
-    fn read(s: *Settings, arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, layer: *Layer, user: bool, purpose: Purpose) !void {
-        const bytes = dir.readFileAlloc(io, path, arena, .limited(max_file)) catch |err| switch (err) {
+    fn read(s: *Settings, arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, layer: *Layer, target: Target, options: ResolveOptions) !void {
+        const preview = if (options.preview != null and options.preview.?.options.target == target) options.preview else null;
+        const staged = if (preview) |p| p.options.config_json else null;
+        const bytes = staged orelse dir.readFileAlloc(io, path, arena, .limited(max_file)) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
         };
-        try s.apply(arena, bytes, layer, user, purpose);
+        if (bytes.len > max_file) return error.InvalidConfig;
+        if (preview) |p| p.raw = bytes;
+        try s.apply(arena, bytes, layer, target == .user, options.purpose);
     }
 
     pub fn credentialNames(s: *const Settings) [3][]const u8 {
@@ -352,7 +357,13 @@ fn absolute(env: *const Env, key: []const u8) ?[]const u8 {
 
 const Purpose = enum { run, probe, skills, models, mcp };
 
+const Preview = struct {
+    options: ExplainOptions,
+    raw: []const u8 = "{}",
+};
+
 pub const ResolveOptions = struct {
+    preview: ?*Preview = null,
     purpose: Purpose,
     catalog_id: ?[]const u8 = null,
     /// On InvalidModelsCatalog, receives raw and escaped text owned by the resolve arena.
@@ -379,8 +390,8 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     const cli = layers.getPtr(.flag);
     const user = location(env, "XDG_CONFIG_HOME", home, ".config/hanu");
     const config_dir = if (user) |path| try Io.Dir.path.join(arena, &.{ path.root, path.relative }) else null;
-    if (config_dir) |dir| try s.read(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" }), layers.getPtr(.user), true, purpose);
-    try s.read(arena, io, project, ".hanu/config.json", layers.getPtr(.project), false, purpose);
+    if (config_dir) |dir| try s.read(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" }), layers.getPtr(.user), .user, options);
+    try s.read(arena, io, project, ".hanu/config.json", layers.getPtr(.project), .project, options);
     if (purpose == .skills or purpose == .mcp) return .{
         .settings = s,
         .directory = .empty,
@@ -464,9 +475,14 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         } else return error.UnknownOption;
     }
     cli.id = s.model;
-    const dir = try models.loadDirectory(arena, io, project, user, home, options.diagnostic);
+    const staged = if (options.preview) |p| p.options else ExplainOptions{};
+    const dir = try models.loadDirectory(arena, io, project, user, home, options.diagnostic, if (staged.models_json) |bytes| .{
+        .target = staged.target,
+        .bytes = bytes,
+    } else null);
     // A detail query can name a different API. Unlisted IDs use the configured gateway.
     const target = if (options.catalog_id) |id| dir.get(id) else null;
+    if (purpose == .models and target != null) s.model = options.catalog_id.?;
     const entry = target orelse dir.get(s.model) orelse models.Entry{};
     const api = entry.transportApi();
     if (purpose == .run or purpose == .probe) {
@@ -575,17 +591,52 @@ pub fn findKey(name: []const u8) ?Key {
 }
 
 /// One effective value (encoded JSON) and the layer it came from.
-pub const Item = struct { key: []const u8, value: []const u8, source: []const u8 };
+pub const Item = struct {
+    key: []const u8,
+    /// JSON in the selected file, or null when the field inherits.
+    target: ?[]const u8,
+    value: []const u8,
+    source: []const u8,
+};
 
-/// The value a chat run would use for every key, and which layer set it:
-/// default, models.json, user, project, env or locale. Header values stay hidden.
-pub fn explain(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, diagnostic: ?*?CatalogDiagnostic) ![]const Item {
-    const cfg = try resolve(arena, io, project, env, &.{}, .{ .purpose = .run, .diagnostic = diagnostic });
+pub const ExplainOptions = struct {
+    target: Target = .user,
+    flags: []const []const u8 = &.{},
+    diagnostic: ?*?CatalogDiagnostic = null,
+    config_json: ?[]const u8 = null,
+    models_json: ?[]const u8 = null,
+};
+
+/// Read target and effective values from one resolution, including staged files.
+pub fn explain(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, options: ExplainOptions) ![]const Item {
+    var preview: Preview = .{ .options = options };
+    const cfg = try resolve(arena, io, project, env, options.flags, .{ .purpose = .run, .diagnostic = options.diagnostic, .preview = &preview });
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, preview.raw, .{ .parse_numbers = false });
     const items = try arena.alloc(Item, keys.len);
     for (keys, cfg.settings.sources, items) |key, source, *item| {
-        item.* = .{ .key = key.name, .value = try valueText(arena, cfg.settings, key.name), .source = @tagName(source) };
+        item.* = .{
+            .key = key.name,
+            .target = try targetText(arena, root.object, key),
+            .value = try valueText(arena, cfg.settings, key.name),
+            .source = @tagName(source),
+        };
     }
     return items;
+}
+
+fn targetText(a: Allocator, root: std.json.ObjectMap, key: Key) !?[]const u8 {
+    const v = if (mem.cutPrefix(u8, key.name, "retry.")) |sub|
+        (root.get("retry") orelse return null).object.get(sub) orelse return null
+    else
+        root.get(key.name) orelse return null;
+    if (v == .null) return null;
+    if (key.kind == .servers) return try mcp.summary(a, try mcp.parse(a, v));
+    if (key.kind == .headers) {
+        var s: Settings = .{};
+        try s.headers(a, v, .user);
+        return try valueText(a, s, key.name);
+    }
+    return try std.json.Stringify.valueAlloc(a, v, .{});
 }
 
 fn valueText(a: Allocator, s: Settings, name: []const u8) ![]const u8 {
@@ -606,30 +657,86 @@ fn valueText(a: Allocator, s: Settings, name: []const u8) ![]const u8 {
 
 pub const Target = enum { user, project };
 
-/// Write one key into the user or project config file after checking the file
-/// as that layer would load it. The project file never takes a user-only key.
-pub fn set(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, name: []const u8, text: []const u8, target: Target) !void {
-    const k = findKey(name) orelse return error.UnknownKey;
-    if (k.user_only and target == .project) return error.UserOnlyKey;
+pub const Change = struct {
+    name: []const u8,
+    /// Null removes this field from the target, restoring inheritance.
+    text: ?[]const u8,
+};
+
+pub const Edit = struct {
+    target: Target,
+    write: files.Write,
+
+    /// Interactive Save checks the complete next launch. CLI set validates only its own layer.
+    pub fn save(edit: Edit, a: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, additional: files.Writes, completed: *files.Completed) !void {
+        completed.* = .empty;
+        var writes = additional;
+        writes.set(.@"config.json", edit.write);
+        if (edit.target == .project and writes.get(.credentials) != null) return error.UserOnlyKey;
+        const catalog = writes.get(.@"models.json");
+        if (catalog) |c| {
+            if (c.access != edit.write.access or !mem.eql(u8, c.path.root, edit.write.path.root) or
+                !mem.eql(u8, c.path.relative, edit.write.path.relative)) return error.InvalidConfig;
+        }
+        _ = try explain(a, io, project, env, .{
+            .target = edit.target,
+            .flags = flags,
+            .config_json = edit.write.bytes,
+            .models_json = if (catalog) |c| c.bytes else null,
+        });
+        try files.publish(a, io, project, writes, completed);
+    }
+
+    pub fn publish(edit: Edit, a: Allocator, io: Io, project: Io.Dir) !void {
+        var writes = files.Writes.initFill(null);
+        writes.set(.@"config.json", edit.write);
+        var completed: files.Completed = undefined;
+        try files.publish(a, io, project, writes, &completed);
+    }
+};
+
+pub fn set(a: Allocator, io: Io, project: Io.Dir, env: *const Env, target: Target, changes: []const Change) !void {
+    const edit = try prepare(a, io, project, env, target, changes);
+    try edit.publish(a, io, project);
+}
+
+fn original(a: Allocator, io: Io, project: Io.Dir, path: files.Path, access: files.Access) !?[]const u8 {
+    const dir = files.directory(io, project, path, false, null) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer dir.close(io);
+    try files.checkDir(io, dir, access, null);
+    return files.snapshot(a, io, dir, "config.json", access, max_file);
+}
+
+/// Stage a single layer without creating any files or directories.
+pub fn prepare(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, target: Target, changes: []const Change) !Edit {
     const home = absolute(env, "HOME") orelse "";
     const path: files.Path = switch (target) {
         .user => location(env, "XDG_CONFIG_HOME", home, ".config/hanu") orelse return error.MissingConfigHome,
         .project => .{ .relative = ".hanu" },
     };
-    const dir = try files.directory(io, project, path, true, null);
-    defer dir.close(io);
-    const old = dir.readFileAlloc(io, "config.json", arena, .limited(max_file)) catch |err| switch (err) {
-        error.FileNotFound => "{}",
-        else => return err,
-    };
-    var root = try std.json.parseFromSliceLeaky(std.json.Value, arena, old, .{});
+    const access: files.Access = if (target == .user) .user else .project;
+    const old = try original(arena, io, project, path, access);
+    var root = try std.json.parseFromSliceLeaky(std.json.Value, arena, old orelse "{}", .{ .parse_numbers = false });
     if (root != .object) return error.InvalidConfig;
-    const value = try parseValue(arena, k, text);
-    if (mem.cutPrefix(u8, name, "retry.")) |sub| {
-        const slot = try root.object.getOrPut(arena, "retry");
-        if (!slot.found_existing or slot.value_ptr.* != .object) slot.value_ptr.* = .{ .object = .empty };
-        try slot.value_ptr.object.put(arena, sub, value);
-    } else try root.object.put(arena, name, value);
+    for (changes) |change| {
+        const k = findKey(change.name) orelse return error.UnknownKey;
+        if (k.user_only and target == .project) return error.UserOnlyKey;
+        const sub = mem.cutPrefix(u8, k.name, "retry.");
+        const fields = if (sub != null) blk: {
+            if (change.text == null and !root.object.contains("retry")) continue;
+            const slot = try root.object.getOrPut(arena, "retry");
+            if (!slot.found_existing) slot.value_ptr.* = .{ .object = .empty };
+            if (slot.value_ptr.* != .object) return error.InvalidConfig;
+            break :blk &slot.value_ptr.object;
+        } else &root.object;
+        const name = sub orelse k.name;
+        if (change.text) |text| {
+            try fields.put(arena, name, try parseValue(arena, k, text));
+        } else _ = fields.orderedRemove(name);
+    }
     const bytes = try std.json.Stringify.valueAlloc(arena, root, .{ .whitespace = .indent_2 });
     if (bytes.len >= max_file) return error.InvalidConfig;
     var s: Settings = .{};
@@ -637,18 +744,22 @@ pub fn set(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, name: []c
     s.apply(arena, bytes, &layer, target == .user, .run) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
     _ = validate(arena, s, .run, .responses) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
     if (layer.effort) |v| if (std.meta.stringToEnum(models.Effort, v) == null) return error.InvalidConfig;
-    var file = try dir.createFileAtomic(io, "config.json", .{ .replace = true, .permissions = files.private });
-    defer file.deinit(io);
-    try file.file.writeStreamingAll(io, bytes);
-    try file.file.writeStreamingAll(io, "\n");
-    try file.file.sync(io);
-    try file.replace(io);
+    return .{ .target = target, .write = .{
+        .path = path,
+        .access = access,
+        .limit = max_file,
+        .original = old,
+        .bytes = try mem.concat(arena, u8, &.{ bytes, "\n" }),
+    } };
 }
 
 fn parseValue(a: Allocator, k: Key, text: []const u8) !std.json.Value {
     return switch (k.kind) {
         .string => .{ .string = text },
-        .integer => .{ .integer = std.math.cast(i64, std.fmt.parseUnsigned(u64, text, 10) catch return error.InvalidConfig) orelse return error.InvalidConfig },
+        .integer => blk: {
+            const n = std.fmt.parseUnsigned(u64, text, 10) catch return error.InvalidConfig;
+            break :blk .{ .number_string = try a.print("{d}", .{n}) };
+        },
         .budget => blk: {
             _ = try SoftBudget.parse(text);
             break :blk .{ .number_string = text };

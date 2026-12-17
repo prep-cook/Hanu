@@ -27,3 +27,18 @@ with tempfile.TemporaryDirectory() as tmp:
     check('model-columns.txt', 'model', 'list', '--offline', '-c', 'notes', '-c', 'id')
     check('model-show.json', 'model', 'show', 'other', '--offline', '-f', 'json')
     check('model-show.txt', 'model', 'show', 'other', '--offline')
+
+    for value, source in [('fixture-live', 'env CUSTOM'), ('', 'none')]:
+        result = subprocess.run([exe, '-C', root, 'status', '--api-key-env', 'CUSTOM'],
+                                env=dict(HOME=tmp, CUSTOM=value), capture_output=True, timeout=10)
+        assert result.returncode == 0 and not result.stderr
+        assert b'fixture' not in result.stdout
+        assert result.stdout == f'Model: other\nProvider: Responses\nEffort: medium\nKey: {source}\n'.encode()
+        assert not (root / '.local').exists()
+
+    for command in [('status',), ('probe',), ('-p', 'hello'), ('model', 'list')]:
+        result = subprocess.run([exe, *command], cwd=root, env=dict(HOME=tmp, HANU_API_KEY='invalid fixture'),
+                                capture_output=True, timeout=10)
+        assert result.returncode != 0 and b'InvalidCredential' in result.stderr
+        assert b'fixture' not in result.stdout + result.stderr
+        assert not (root / '.local').exists()
