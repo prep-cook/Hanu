@@ -132,8 +132,11 @@ poll_at: i64 = 0,
 /// The last frame's wait ends at `poll_at`.
 poll_wait: bool = false,
 /// Under view.mutex: the page posted to the owner and not yet delivered.
-/// Only another cursor posts again; a refused post leaves this unset.
+/// Only another cursor posts again.
 window_asked: ?u32 = null,
+/// Under view.mutex: the page a full queue refused. Only the `poll_at` tick
+/// posts it again, and only while Progress still asks for it.
+window_refused: ?u32 = null,
 openers: Io.Group = .init,
 /// /resume previews being read and laid out.
 previews: Io.Group = .init,
@@ -543,13 +546,21 @@ fn bgSettled(s: *App) !void {
 /// Ask for the window Progress lists when it has not arrived and was not
 /// already asked for. While idle it loads at once; during a turn the owner
 /// delivers it, even within a silent Bash call. Requests coalesce at the
-/// latest cursor.
-fn askWindow(s: *App) !void {
+/// latest cursor. A key never repeats a refused post; `.retry` does.
+fn askWindow(s: *App, why: enum { ask, retry }) !void {
     const cursor = blk: {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
         const o = s.overlay orelse return;
         const at = s.view.task_cursor;
+        switch (why) {
+            .ask => if (s.window_refused == at) return,
+            .retry => {
+                const refused = s.window_refused orelse return;
+                s.window_refused = null;
+                if (refused != at) return;
+            },
+        }
         if (o.kind != .progress or at == s.view.window_cursor or s.window_asked == at) return;
         s.window_asked = at;
         break :blk at;
@@ -560,6 +571,7 @@ fn askWindow(s: *App) !void {
         defer s.view.mutex.unlock(s.io);
         if (s.window_asked == cursor) s.window_asked = null;
         if (err != error.QueueFull) return err;
+        s.window_refused = cursor;
     };
 }
 
@@ -1458,7 +1470,7 @@ pub fn event(s: *App, e: input.Event) !void {
                 if (action == .agents) s.readAgents();
                 if (action == .rewind) _ = try s.ctl(.{ .rewind = action.rewind });
                 if (picked) |act| try s.sessionAction(act);
-                try s.askWindow();
+                try s.askWindow(.ask);
                 return; // never forward modal keys (including Esc) to the editor/runtime
             }
             if (!k.pasted and try s.slashKey(k.k)) return;
@@ -1498,7 +1510,7 @@ pub fn event(s: *App, e: input.Event) !void {
                 },
             }
             // Progress may open on the window of an earlier page.
-            if (action == .thinking) try s.askWindow();
+            if (action == .thinking) try s.askWindow(.ask);
         },
     }
 }
@@ -1600,7 +1612,7 @@ fn pollTasks(s: *App, now: i64) !void {
         if (s.worker != null or s.view.owner == null) break :blk null;
         break :blk s.view.task_cursor;
     };
-    if (cursor == null and s.worker != null) try s.askWindow();
+    if (cursor == null and s.worker != null) try s.askWindow(.retry);
     // Borrowed until the next call; copied under the view lock.
     const tasks = if (cursor) |at| s.engine.taskWindow(at) else null;
     try s.view.mutex.lock(s.io);
@@ -2966,7 +2978,7 @@ test "while idle, Progress reads the task window once a second, at once on a pag
     engine.observer = app.observer();
     defer engine.observer = .{};
     app.view.task_cursor = 100;
-    try app.askWindow();
+    try app.askWindow(.ask);
     try t.expectEqual(100, app.view.window_cursor);
     // The wait runs to the deadline: time spent painting and after it counts.
     app.poll_at = 0;
@@ -3053,21 +3065,25 @@ test "during a turn Progress posts a page once, and retries a post the full queu
     // PgDn asked for slot 100 and the owner took the request.
     s.overlay.?.progress.cursor = 100;
     s.view.task_cursor = 100;
-    try s.askWindow();
+    try s.askWindow(.ask);
     (engine.queue.popCommand(t.io) orelse return error.TestUnexpectedResult).release(engine.gpa);
     // While that delivery is pending an arrow key posts nothing.
     try s.event(.{ .key = .{ .k = .{ .codepoint = v.Key.down }, .pasted = false } });
     try t.expectEqual(0, engine.queue.len);
     observeTasks(&s, engine.taskWindow(100));
     try t.expectEqual(100, s.view.window_cursor);
-    // A full queue refuses the next page; the deadline posts it again.
+    // A full queue refuses the next page. Keys before the deadline post
+    // nothing even once there is room; the deadline posts it again.
     while (true) engine.post(.ack_effects) catch |err| switch (err) {
         error.QueueFull => break,
         else => return err,
     };
+    s.overlay.?.progress.cursor = 200;
     s.view.task_cursor = 200;
-    try s.askWindow();
+    try s.askWindow(.ask);
     engine.queue.clear(t.io, engine.gpa);
+    for (0..3) |_| try s.event(.{ .key = .{ .k = .{ .codepoint = v.Key.down }, .pasted = false } });
+    try t.expectEqual(0, engine.queue.len);
     s.poll_at = 0;
     try s.pollTasks(s.view.now());
     const ev = engine.queue.popCommand(t.io) orelse return error.TestUnexpectedResult;
