@@ -4749,3 +4749,33 @@ test "observer windows stop at 100 and keep sparse tasks ordered on reuse" {
     try t.expectEqual(3, r.taskViews().rows[5].id.epoch);
     try t.expect(r.slots.get(256).? == survivor);
 }
+
+test "engine restores six unresolved watches as disarmed unknown tasks" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    {
+        var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
+        defer r.deinit();
+        try testWatches(&r, &(@as([6][]const u8, @splat("true"))));
+        // Shutdown cannot settle the workers across an open foreground guard.
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        _ = try r.session.begin(ar.allocator(), .human);
+    }
+    var resumed = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, true, .{});
+    defer resumed.deinit();
+    const view = resumed.taskViews();
+    try t.expectEqual(6, view.rows.len);
+    try t.expectEqual(6, view.unknown);
+    try t.expect(!resumed.armed and resumed.session.unknown());
+    for (view.rows, 0..) |row, i| {
+        try t.expectEqual(i, row.slot);
+        try t.expectEqual(i + 1, row.id.op);
+        try t.expectEqual(.unknown, row.state);
+    }
+    try resumed.command(.ack_effects);
+    try t.expectEqual(0, resumed.taskViews().total);
+}
