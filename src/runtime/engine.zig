@@ -4884,12 +4884,13 @@ test "archive and spawn refusals settle with their own cause and no rerun" {
     var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
     defer r.deinit();
     r.session.io.vtable = &hooks;
-    hooks.processSpawn = struct {
-        fn refuse(_: ?*anyopaque, _: std.process.SpawnOptions) std.process.SpawnError!std.process.Child {
-            return error.SystemResources;
-        }
-    }.refuse;
-    for ([_][]const u8{ "SystemResources", "ENFILE" }) |cause| {
+    const bad_dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(bad_dir);
+    const bad = try tmp.dir.createFile(t.io, "bash", .{ .permissions = .fromMode(0o755) });
+    try bad.writeStreamingAll(t.io, "#!/nonexistent/interpreter\n");
+    bad.close(t.io);
+    try env.put("PATH", bad_dir);
+    for ([_][]const u8{ "FileNotFound", "ENFILE" }) |cause| {
         try testWatches(&r, &.{"true"});
         const slot = r.slots.get(0).?;
         try t.expectEqual(r.session.dir.handle, slot.scratch.handle);

@@ -85,10 +85,14 @@ def policy():
                 if cap:
                     assert f'background.max_tasks={cap} reached' in results[1]['output'], results
                     send(term, '/bg ls', f'bg {cap} tasks'.encode())
+                    time.sleep(2.1)  # Do not trip the rapid-exit breaker.
                     release.touch()
                 else:
                     assert 'insufficient FD headroom: limit=64' in starts[0] and 'reserve=64' in starts[0], starts
                 wait(lambda: term.pump(.02) or any('[background_result]' in str(b) for _, b in lab.wires), 'settlement')
+                sd = locate(lab.wires[0][1]["prompt_cache_key"])
+                wait(lambda: term.pump(.02) or not meta(sd)["pending_bg"], "all tasks settled")
+                settle(term)
                 completed = [x for _, b in lab.wires for x in notices(b) if x.startswith('[background_result]')]
                 assert completed and not (project / 'BAD').exists()
                 if not cap:

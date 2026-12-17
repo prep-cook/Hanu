@@ -391,6 +391,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
         posix.sigaddset(&mask, .INT);
         const old = threadMask(posix.SIG.UNBLOCK, &mask);
         defer _ = threadMask(posix.SIG.SETMASK, &old);
+        if (background) break :blk try @import("watch_spawn.zig").spawn(tmp, io, spawn);
         break :blk try std.process.spawn(io, spawn);
     };
     if (opts.background) |bg| {

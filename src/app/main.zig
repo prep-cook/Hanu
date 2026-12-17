@@ -884,7 +884,7 @@ fn raiseSoft(limit: std.posix.rlimit, setter: anytype) void {
     // Darwin can reject an infinite hard limit as a soft value. Never
     // replace the hard field with the kernel's per-process ceiling.
     var lo = limit.cur;
-    var hi = @min(limit.max - 1, std.math.maxInt(std.posix.fd_t));
+    var hi: std.posix.rlim_t = @min(limit.max - 1, std.math.maxInt(std.posix.fd_t));
     while (lo < hi) {
         next.cur = lo + (hi - lo + 1) / 2;
         if (setter.apply(next)) lo = next.cur else hi = next.cur - 1;
