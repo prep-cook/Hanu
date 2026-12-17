@@ -436,25 +436,26 @@ fn screenRows(a: A, w: v.Window) ![]const []const u8 {
 
 const rt = @import("hanu_runtime");
 
-fn testTasks() rt.TaskViews {
-    var tasks: rt.TaskViews = @splat(null);
+fn testTasks() [4]rt.TaskView {
+    var tasks: [4]rt.TaskView = undefined;
     const commands = [_][]const u8{ "update the docs", "zig build", "", "true" };
     for (&tasks, commands, 0..) |*item, cmd, i| {
         item.* = .{ .id = .{ .epoch = 4, .call = 1, .op = @intCast(i + 1) }, .state = .running, .timeout_s = 600, .start_ms = 1000 };
-        item.*.?.state = switch (i) {
+        item.state = switch (i) {
             0 => .staged,
             1 => .running,
             2 => .unknown,
             else => .ready,
         };
-        item.*.?.preview(cmd);
+        item.preview(cmd);
     }
     return tasks;
 }
 
 fn testView(a: A) !View {
     var ui: View = .{ .a = a, .io = std.testing.io, .host = "h", .model = "m", .effort = "low" };
-    try ui.setTasks(testTasks());
+    const tasks = testTasks();
+    try ui.setTasks(.{ .rows = &tasks, .total = 4, .unknown = 1 });
     try ui.update(.{ .user = "split the billing module" });
     try ui.update(.{ .status = .{ .working = .{} } });
     ui.began = 0;

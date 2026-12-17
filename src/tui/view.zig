@@ -126,7 +126,10 @@ done_msg: Bytes = .empty,
 unknown_effects: usize = 0,
 unknown_bg: usize = 0,
 bg_count: usize = 0,
-tasks: rt.TaskViews = @splat(null),
+tasks: DockTasks = @splat(null),
+task_version: u64 = 0,
+hidden_tasks: usize = 0,
+hidden_unknown: usize = 0,
 retry_reason: Bytes = .empty,
 budget: m.Budget = .{},
 queued: usize = 0,
@@ -151,9 +154,7 @@ hint_call: struct { serial: usize = 0, at: i64 = 0 } = .{},
 asked: std.ArrayList(Asked) = .empty,
 /// Tasks whose cancellation was accepted, once each, until its result
 /// arrives or a restore finds it gone.
-stopping: std.ArrayList(m.task.Id) = .empty,
-/// Staged tasks that left their slot: an interruption discards them.
-unstaged: [4]?m.task.Id = @splat(null),
+stopping: std.AutoHashMapUnmanaged(m.task.Id, void) = .empty,
 
 pub fn links(s: *View) Doc.Links {
     return .{ .a = s.a, .pool = s.borrowed_links orelse &s.link_pool, .host = s.host, .cwd = s.cwd.items };
@@ -172,57 +173,41 @@ pub fn setTodo(s: *View, raw: []const u8, at: i64) !void {
     try s.todo.update(s.a, raw, at);
 }
 
-/// Take the runtime's task slots, remembering each command for Progress.
+pub const DockTasks = [4]?rt.TaskView;
+
+/// The dock owns just the first rows, never the runtime's borrowed window.
 pub fn setTasks(s: *View, tasks: rt.TaskViews) !void {
-    for (s.tasks) |entry| if (entry) |old| if (old.state == .staged) {
-        const kept = for (tasks) |entry_now| {
-            if (entry_now != null and std.meta.eql(entry_now.?.id, old.id)) break true;
-        } else false;
-        if (!kept) for (&s.unstaged) |*slot| if (slot.* == null) {
-            slot.* = old.id;
-            break;
-        };
-    };
-    s.tasks = tasks;
-    for (tasks) |entry| if (entry) |task| {
+    s.tasks = @splat(null);
+    s.task_version = tasks.version;
+    const n = @min(tasks.rows.len, s.tasks.len);
+    s.hidden_tasks = tasks.total - n;
+    s.hidden_unknown = tasks.unknown;
+    for (tasks.rows[0..n], 0..) |task, i| {
+        s.tasks[i] = task;
+        if (task.state == .unknown) s.hidden_unknown -= 1;
+    }
+    for (s.tasks) |entry| if (entry) |task| {
         if (mem.sliceTo(&task.command, 0).len == 0 or s.taskTitle(task.id) != null) continue;
         if (s.titles.items.len == 64) _ = s.titles.orderedRemove(0);
         try s.titles.append(s.a, .{ .id = task.id, .command = task.command });
     };
 }
 
-/// A `/bg` command waiting for its answer: a listing, or the tasks a cancel
-/// names and which of them were staged.
-pub const Asked = struct { list: bool = false, ids: [4]?m.task.Id = @splat(null), staged: [4]bool = @splat(false) };
+pub const Asked = @FieldType(rt.Command, "bg");
 
 /// Make room to remember one more `/bg` command before posting it.
 pub fn askRoom(s: *View) !void {
     try s.asked.ensureUnusedCapacity(s.a, 1);
 }
 
-/// Remember a `/bg` command the runtime accepted, with the tasks a cancel
-/// names, so its answer meets it. Call `askRoom` first.
-pub fn asking(s: *View, op: @FieldType(rt.Command, "bg")) void {
-    var ask: Asked = .{ .list = op == .list };
-    switch (op) {
-        .list => {},
-        .cancel => |id| ask.ids[0] = id,
-        .all => for (s.tasks, &ask.ids) |entry, *id| if (entry) |task| switch (task.state) {
-            .staged, .running, .cancel_requested => id.* = task.id,
-            .ready, .unknown => {},
-        },
-    }
-    for (ask.ids, &ask.staged) |entry, *staged| if (entry) |id| {
-        staged.* = for (s.tasks) |task| {
-            if (task != null and std.meta.eql(task.?.id, id)) break task.?.state == .staged;
-        } else false;
-    };
-    s.asked.appendAssumeCapacity(ask);
+/// Remember a `/bg` command the runtime accepted. Call `askRoom` first.
+pub fn asking(s: *View, op: Asked) void {
+    s.asked.appendAssumeCapacity(op);
 }
 
 /// The oldest command waiting, when it is of the kind an answer is for.
 fn answered(s: *View, list: bool) ?Asked {
-    if (s.asked.items.len == 0 or s.asked.items[0].list != list) return null;
+    if (s.asked.items.len == 0 or (s.asked.items[0] == .list) != list) return null;
     return s.asked.orderedRemove(0);
 }
 
@@ -230,94 +215,78 @@ fn answered(s: *View, list: bool) ?Asked {
 /// answer to an error, so its tasks still run; nothing waits for a later answer.
 pub fn bgSettled(s: *View) !void {
     defer s.asked.clearRetainingCapacity();
-    for (s.asked.items) |ask| if (!ask.list) {
-        _ = try s.stopRows(ask.ids, .cancel_failed);
-    };
+    for (s.asked.items) |ask| try s.failAsk(ask);
 }
 
-/// The runtime's answer to the oldest `/bg` command, or the staged tasks an
-/// interruption discarded. A refused or unknown cancel and a task already
-/// finished leave stop-task cells now; an accepted one watches its tasks
-/// until each ends. True when the cells replace the note.
-fn bgAnswer(s: *View, text: []const u8) !bool {
+/// The owner's reply names the tasks, even when they are off screen. Only a
+/// revoked reservation has stopped for certain. A ready task still has a real
+/// result coming, and repeated cancels wait for the same result.
+fn bgAnswer(s: *View, answer: rt.BgAnswer) !bool {
     const notes = rt.bg_note;
-    if (mem.eql(u8, text, notes.discarded)) {
-        defer s.unstaged = @splat(null);
-        return s.stopRows(s.unstaged, .stopped);
+    const text = answer.text;
+    const discarded = mem.eql(u8, text, notes.discarded);
+    if (!discarded) {
+        const requested = mem.eql(u8, text, notes.requested);
+        const finished = mem.eql(u8, text, notes.finished);
+        const missing = mem.eql(u8, text, notes.not_found);
+        const ask = s.answered(!requested and !finished and !missing) orelse return false;
+        if (finished or missing) {
+            if (ask != .cancel) return false;
+            try s.stopRow(ask.cancel, if (finished) .already_finished else .cancel_failed);
+            return true;
+        }
+        for (answer.waiting) |id| try s.stopping.put(s.a, id, {});
     }
-    const requested = mem.eql(u8, text, notes.requested);
-    const outcome: ?cells.Stop = if (mem.eql(u8, text, notes.finished))
-        .already_finished
-    else if (mem.eql(u8, text, notes.not_found))
-        .cancel_failed
-    else
-        null;
-    const ask = s.answered(!requested and outcome == null) orelse return false;
-    if (outcome) |o| return s.stopRows(ask.ids, o);
-    if (!requested) return false;
-    try s.stopping.ensureUnusedCapacity(s.a, ask.ids.len);
-    for (ask.ids, ask.staged) |entry, staged| if (entry) |id| {
-        for (&s.unstaged) |*left| if (left.* != null and std.meta.eql(left.*.?, id)) {
-            left.* = null;
-        };
-        // A task still in its slot waits for its result, even when ready: only
-        // the result says whether the cancel stopped it. A second cancel waits
-        // with the first. A revoked staged task has left its slot: that is its
-        // stop. Any other task gone finished first.
-        if (s.slotOf(id) != null) {
-            if (s.stoppingAt(id) == null) s.stopping.appendAssumeCapacity(id);
-        } else _ = try s.stopRows(.{ id, null, null, null }, if (staged) .stopped else .already_finished);
-    };
-    return false;
+    for (answer.revoked) |id| try s.stopRow(id, .stopped);
+    return discarded and answer.revoked.len != 0;
 }
 
-fn slotOf(s: *const View, id: m.task.Id) ?usize {
-    for (s.tasks, 0..) |entry, i| if (entry != null and std.meta.eql(entry.?.id, id)) return i;
-    return null;
+/// Restore is owner-synchronous. A missing row on one page does not mean
+/// the task is gone, and a new task can occupy the same slot.
+fn dropGoneStops(s: *View, r: *const rt) void {
+    var ids = s.stopping.keyIterator();
+    while (ids.next()) |id| if (!r.hasTask(id.*)) s.stopping.removeByPtr(id);
 }
 
-fn stoppingAt(s: *const View, id: m.task.Id) ?usize {
-    for (s.stopping.items, 0..) |entry, i| if (std.meta.eql(entry, id)) return i;
-    return null;
-}
-
-/// After a restore, a cancel waiting on a task the session no longer has
-/// gets no result: it waits no more.
-fn dropGoneStops(s: *View) void {
-    var i: usize = 0;
-    while (i < s.stopping.items.len) {
-        if (s.slotOf(s.stopping.items[i]) == null) _ = s.stopping.swapRemove(i) else i += 1;
-    }
-}
-
-/// A refused `/bg` command: a cancel leaves its tasks running.
 pub fn bgRefused(s: *View) !void {
-    const ask = s.answered(false) orelse {
-        _ = s.answered(true);
-        return;
-    };
-    _ = try s.stopRows(ask.ids, .cancel_failed);
+    if (s.asked.items.len != 0) try s.failAsk(s.asked.orderedRemove(0));
+}
+
+/// A refusal is delivered by the owner or after it joins. For `all` look
+/// beyond the dock without changing the page Progress asked for.
+fn failAsk(s: *View, ask: Asked) !void {
+    switch (ask) {
+        .list => {},
+        .cancel => |id| try s.stopRow(id, .cancel_failed),
+        .all => if (s.owner) |r| {
+            var tasks = r.taskViews();
+            while (true) {
+                for (tasks.rows) |task| try s.refusedTask(task);
+                tasks = r.taskWindow(tasks.next orelse break);
+            }
+        } else for (s.tasks) |entry| if (entry) |task| try s.refusedTask(task),
+    }
+}
+
+fn refusedTask(s: *View, task: rt.TaskView) !void {
+    switch (task.state) {
+        .staged, .running, .cancel_requested => try s.stopRow(task.id, .cancel_failed),
+        .ready, .unknown => {},
+    }
 }
 
 /// A background task ended: the cell for a cancel that was waiting on it.
 fn stopEnded(s: *View, result: m.BackgroundResult) !void {
     const id = m.task.Id.parse(result.id) catch return;
-    const i = s.stoppingAt(id) orelse return;
-    _ = s.stopping.swapRemove(i);
-    _ = try s.stopRows(.{ id, null, null, null }, if (result.status == .cancelled) .stopped else .already_finished);
+    if (s.stopping.remove(id)) try s.stopRow(id, if (result.status == .cancelled) .stopped else .already_finished);
 }
 
-fn stopRows(s: *View, ids: [4]?m.task.Id, outcome: cells.Stop) !bool {
-    var any = false;
-    for (ids) |entry| if (entry) |id| {
-        const what = if (s.taskTitle(id)) |title| try s.a.dupe(u8, title) else try id.text(s.a);
-        errdefer s.a.free(what);
-        const i = try s.block(.stop, "", false);
-        s.blocks.items[i].cmd = what;
-        s.blocks.items[i].stop = outcome;
-        any = true;
-    };
-    return any;
+fn stopRow(s: *View, id: m.task.Id, outcome: cells.Stop) !void {
+    const what = if (s.taskTitle(id)) |title| try s.a.dupe(u8, title) else try id.text(s.a);
+    errdefer s.a.free(what);
+    const i = try s.block(.stop, "", false);
+    s.blocks.items[i].cmd = what;
+    s.blocks.items[i].stop = outcome;
 }
 
 /// The remembered command of a background task.
@@ -780,8 +749,8 @@ pub fn update(s: *View, e: rt.Report) !void {
             _ = try s.block(.effects, text, false);
         },
         .bg_count => |n| s.bg_count = n,
-        .bg_list => |text| {
-            if (!try s.bgAnswer(text)) _ = try s.block(.background, text, false);
+        .bg_list => |answer| {
+            if (!try s.bgAnswer(answer)) _ = try s.block(.background, answer.text, false);
         },
         .background_result => |result| {
             try s.stopEnded(result);
@@ -1076,8 +1045,8 @@ pub fn restoreState(s: *View, r: *rt) !void {
     s.batch_start = s.calls.items.len;
     s.unknown_effects = (try r.session.pendingIntents(ar.allocator())).len;
     if (!r.session.unknown()) if (r.pauseReason()) |why| try s.note(why);
-    s.tasks = r.taskViews();
-    s.dropGoneStops();
+    try s.setTasks(r.taskViews());
+    s.dropGoneStops(r);
     s.steering = r.steeringView();
     s.queued = s.steering.len;
     s.bg_count = r.session.meta.pending_bg.len;
@@ -1136,12 +1105,12 @@ pub fn restore(s: *View, r: *rt) !void {
     const intents = try r.session.pendingIntents(a);
     s.unknown_effects = intents.len;
     if (!r.session.unknown()) if (r.pauseReason()) |why| try s.note(why);
-    s.tasks = r.taskViews();
-    s.dropGoneStops();
+    try s.setTasks(r.taskViews());
+    s.dropGoneStops(r);
     s.steering = r.steeringView();
     s.queued = s.steering.len;
     s.bg_count = r.session.meta.pending_bg.len;
-    for (r.session.meta.pending_bg) |p| if (r.session.local[p.slot] == null) {
+    for (r.session.meta.pending_bg) |p| if (r.session.local.get(p.slot) == null) {
         try s.update(.{ .effects_unknown = .{ .intents = intents.len, .bg_id = p.id } });
     };
     if (intents.len != 0) {
@@ -1887,14 +1856,14 @@ fn searchMatch(s: *View, a: A, w: v.Window, y: u16, entry: []const u8, query: []
 const Dock = struct {
     top: u16 = 0,
     rows: u16 = 0,
-    count: u16 = 0,
-    unknown: u16 = 0,
+    count: usize = 0,
+    unknown: usize = 0,
     inputs: u16 = 0,
 
     /// Above `edge`, keeping `keep` rows for the transcript and the status row.
-    fn layout(edge: u16, tasks: rt.TaskViews, queued: usize, keep: u16) Dock {
-        var d: Dock = .{ .top = edge };
-        for (tasks) |entry| if (entry) |task| {
+    fn layout(edge: u16, view: *const View, queued: usize, keep: u16) Dock {
+        var d: Dock = .{ .top = edge, .count = view.hidden_tasks, .unknown = view.hidden_unknown };
+        for (view.tasks) |entry| if (entry) |task| {
             d.count += 1;
             d.unknown += @intFromBool(task.state == .unknown);
         };
@@ -1902,7 +1871,7 @@ const Dock = struct {
         // Prefer the editable tail, but keep a task row if both can fit.
         const reserve: u16 = @intFromBool(room >= 2 and d.count != 0);
         d.inputs = @intCast(@min(queued, 3, room - reserve));
-        d.rows = @min(d.count, room - d.inputs);
+        d.rows = @intCast(@min(d.count, view.tasks.len + 1, room - d.inputs));
         d.top -= d.rows + d.inputs;
         return d;
     }
@@ -1911,12 +1880,15 @@ const Dock = struct {
 fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
     const pal = s.palette();
     const Row = struct { mark: []const u8, id: []const u8, cmd: []const u8, state: []const u8, out: []const u8, color: v.Color };
-    var rows: [4]Row = undefined;
+    const overflow = d.rows != 0 and d.count > d.rows;
+    const shown = d.rows - @as(u16, @intFromBool(overflow));
+    if (overflow) _ = kit.dim(pal, w, d.top + shown, 0, try a.print("+{d}", .{d.count - shown}));
+    const rows = try a.alloc(Row, shown);
     var n: u16 = 0;
     // Columns: mark, id, command, state with its clock, last output line.
     var widths: [4]u16 = @splat(0);
     for (&s.tasks) |*entry| {
-        if (n == d.rows) break;
+        if (n == shown) break;
         const task = if (entry.*) |*item| item else continue;
         const live = task.state == .running or task.state == .cancel_requested;
         const timed = live and s.status == .working;
@@ -1929,10 +1901,8 @@ fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
             .unknown => "unknown",
         };
         const clock = if (task.state == .unknown) "" else if (timed) try a.print(" {s}/{d}s", .{ try duration(a, @intCast(elapsed)), task.timeout_s }) else try a.print(" · timeout {d}s", .{task.timeout_s});
-        const last = n + 1 == d.rows and n + 1 < d.count;
-        const more = if (last) try a.print("+{d} ", .{d.count - n - 1}) else "";
         const row: Row = .{
-            .mark = try a.print("{s}{s}", .{ more, if (task.state == .unknown) kit.glyph.warn else kit.glyph.task }),
+            .mark = if (task.state == .unknown) kit.glyph.warn else kit.glyph.task,
             .id = try task.id.text(a),
             .cmd = try Doc.single(a, mem.sliceTo(&task.command, 0)),
             .state = try a.print("{s}{s}", .{ label, clock }),
@@ -2153,8 +2123,8 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     const popup: u16 = if (s.slash.active(draft, editor.search != null)) @min(Popup.rows(draft), win.height -| 6, rule -| 1) else 0;
     const edge = rule - popup;
     s.popup_rows = popup;
-    const bare = Dock.layout(edge, s.tasks, s.steering.len, 1);
-    const with_status = Dock.layout(edge, s.tasks, s.steering.len, 2);
+    const bare = Dock.layout(edge, s, s.steering.len, 1);
+    const with_status = Dock.layout(edge, s, s.steering.len, 2);
     const status = edge >= 2 and (s.hasStatus(bare) or s.hasStatus(with_status));
     const dock = if (status) with_status else bare;
     const status_y: ?u16 = if (status) dock.top - 1 else null;
@@ -3404,10 +3374,10 @@ test "startup notices sit under the header, indented like other cells, once" {
     try t.expectEqualStrings(warning, mem.trimEnd(u8, try rowText(a, theme.strip(w, 2, 118), y), " "));
     // A later restore rebuilds under a divider; the notice stays in scrollback only.
     // A cancel waiting on a task the restored session does not have waits no more.
-    try ui.stopping.append(t.allocator, .{ .epoch = 7, .call = 1, .op = 1 });
+    try ui.stopping.put(t.allocator, .{ .epoch = 7, .call = 1, .op = 1 }, {});
     try ui.restore(&r);
     for (ui.blocks.items) |b| try t.expect(b.kind != .effects);
-    try t.expectEqual(0, ui.stopping.items.len);
+    try t.expectEqual(0, ui.stopping.count());
 }
 
 test "lost live background receipt replaces working OSC and survives transient feedback until ack" {
@@ -3415,7 +3385,7 @@ test "lost live background receipt replaces working OSC and survives transient f
     const Observer = struct {
         fn tasks(ptr: *anyopaque, rows: rt.TaskViews) void {
             const ui: *View = @ptrCast(@alignCast(ptr));
-            ui.tasks = rows;
+            ui.setTasks(rows) catch unreachable;
         }
 
         fn receive(ptr: *anyopaque, e: rt.Report) !void {
@@ -3452,8 +3422,8 @@ test "lost live background receipt replaces working OSC and survives transient f
     try t.expectEqual(1, ui.bg_count);
     try t.expect(ui.tasks[0].?.start_ms != null);
     try ui.update(.{ .status = .{ .working = .{} } });
-    r.slots[0].awaitWorker();
-    r.slots[0].result = null;
+    r.slots.get(0).?.awaitWorker();
+    r.slots.get(0).?.result = null;
     try t.expectError(error.EffectsUnknown, r.drainBackground());
     try t.expect(ui.unknown_bg == 1 and ui.bg_count == 0 and ui.status == .@"error");
     try t.expect(mem.find(u8, ui.state_record.items, "state=error") != null and mem.endsWith(u8, ui.pending.items, ui.state_record.items));
@@ -3476,8 +3446,8 @@ test "lost live background receipt replaces working OSC and survives transient f
     try t.expect(ui.unknown_bg == 0 and ui.status == .idle);
 }
 
-fn fourTasks() rt.TaskViews {
-    var tasks: rt.TaskViews = @splat(null);
+fn fourTasks() DockTasks {
+    var tasks: DockTasks = @splat(null);
     for (&tasks, 0..) |*item, i| {
         item.* = .{
             .id = .{ .epoch = 12, .call = 3, .op = @intCast(i + 1) },
@@ -3501,8 +3471,8 @@ test "task dock clocks use slot origins only while working; static states never 
     ui.tasks[2].?.state = .staged;
     ui.tasks[2].?.start_ms = null;
     ui.tasks[3].?.state = .ready;
-    const dock = Dock.layout(4, ui.tasks, 0, 1);
-    const full = Dock.layout(5, ui.tasks, 0, 1);
+    const dock = Dock.layout(4, &ui, 0, 1);
+    const full = Dock.layout(5, &ui, 0, 1);
     try t.expect(dock.rows == 3 and full.rows == 4);
     try ui.update(.{ .status = .{ .working = .{} } });
     ui.began = 9000;
@@ -3563,7 +3533,7 @@ test "task rows align id, command, state and the last output line in columns" {
     try lastLine(a, &ui.tails[0].line, "\x1b[1mCompiling\x1b[0m a\r\x1b[1mCompiling\x1b[0m app (412/980)\n\n");
     ui.tails[0].id = ui.tasks[0].?.id;
     try ui.update(.{ .status = .{ .working = .{} } });
-    const d = Dock.layout(4, ui.tasks, 0, 1);
+    const d = Dock.layout(4, &ui, 0, 1);
     ui.palette().canvas(w);
     try ui.taskRows(a, w, d, 10000);
     const one = try rowText(a, w, d.top);
@@ -3599,7 +3569,7 @@ test "task rows share one column layout at 80 columns with long commands and out
         tail.id = task.?.id;
     }
     try ui.update(.{ .status = .{ .working = .{} } });
-    const d = Dock.layout(4, ui.tasks, 0, 1);
+    const d = Dock.layout(4, &ui, 0, 1);
     ui.palette().canvas(w);
     try ui.taskRows(a, w, d, 10000);
     const one = try rowText(a, w, d.top);
@@ -3683,13 +3653,13 @@ test "task dock collapses above the composer without covering a single transcrip
             if (rows >= 5) try expectRule(w, rows - 2);
             if (rows >= 6) try expectRule(w, y - 1);
             // Idle with no status row: the dock sits on the rule and folds the rest into its last row.
-            if (rows >= 7 and rows <= 8 and cols >= 4) try t.expect(mem.startsWith(u8, try rowText(a, w, rows - 5), try a.print("+{d} ", .{9 - rows})));
+            if (rows >= 7 and rows <= 8 and cols >= 4) try t.expect(mem.startsWith(u8, try rowText(a, w, rows - 5), try a.print("+{d}", .{10 - rows})));
         }
     }
     try editor.set(a, "1\n2\n3\n4");
     try ui.render(a, screen, &editor);
     try t.expect(screen.screen.cursor.row == 6);
-    try t.expect(mem.startsWith(u8, try rowText(a, screen, 2), "+2 "));
+    try t.expect(mem.startsWith(u8, try rowText(a, screen, 2), "+3"));
 }
 
 fn queuedInputs() rt.SteeringView {
@@ -4348,7 +4318,7 @@ test "a notice closes the group before it, so both commit in order while the tur
     try runCall(&ui, "a", "true", 0, "");
     try runCall(&ui, "b", "true", 0, "");
     try ui.update(.{ .published = @fromBackingInt(1) });
-    try ui.update(.{ .bg_list = "bg 1/4 · main\nslot 0 bg-1-1-1 ready" });
+    try ui.update(.{ .bg_list = .{ .text = "bg 1/4 · main\nslot 0 bg-1-1-1 ready" } });
     const rows = try committedRows(a, &ui, 60);
     try t.expectEqualStrings("● Ran 2 shell commands (ctrl+o to expand)", rows[0]);
     try t.expectEqualStrings("▸ bg 1/4 · main", rows[2]);
@@ -4357,7 +4327,7 @@ test "a notice closes the group before it, so both commit in order while the tur
     try ui.update(.{ .tool_call = .{ .call_id = "d", .args = .{ .command = "sleep 1" } } });
     try ui.update(.{ .tool_started = "d" });
     try ui.update(.{ .published = @fromBackingInt(2) });
-    try ui.update(.{ .bg_list = "bg 1/4 · main" });
+    try ui.update(.{ .bg_list = .{ .text = "bg 1/4 · main" } });
     try t.expectEqual(0, (try committedRows(a, &ui, 60)).len);
     try ui.update(.{ .tool_summary = .{ .id = "d", .output = "", .code = 0, .failed = false, .bytes = 0, .ms = 5 } });
     const after = try committedRows(a, &ui, 60);
@@ -4415,25 +4385,25 @@ test "stop-task cells: a staged task revoked, one already finished or not found,
     const a = ar.allocator();
     var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     defer ui.deinit();
-    var tasks: rt.TaskViews = @splat(null);
+    var tasks: [2]rt.TaskView = undefined;
     const id: m.task.Id = .{ .epoch = 1, .call = 2, .op = 3 };
     const staged: m.task.Id = .{ .epoch = 1, .call = 2, .op = 4 };
     tasks[0] = .{ .id = id, .state = .ready, .timeout_s = 600, .start_ms = 0 };
-    tasks[0].?.preview("sleep 600");
+    tasks[0].preview("sleep 600");
     tasks[1] = .{ .id = staged, .state = .staged, .timeout_s = 600 };
-    tasks[1].?.preview("make watch");
-    try ui.setTasks(tasks);
+    tasks[1].preview("make watch");
+    try ui.setTasks(.{ .rows = &tasks, .total = tasks.len });
     // The runtime says a task finished before the cancel.
     try ui.askRoom();
     ui.asking(.{ .cancel = id });
-    try ui.update(.{ .bg_list = rt.bg_note.finished });
+    try ui.update(.{ .bg_list = .{ .text = rt.bg_note.finished } });
     const finished = try committedRows(a, &ui, 60);
     try t.expectEqualStrings("● Stop task", finished[0]);
     try t.expectEqualStrings("  ⎿  sleep 600 · already finished", finished[1]);
     // An ID with no slot: the cell names it.
     try ui.askRoom();
     ui.asking(.{ .cancel = .{ .epoch = 9, .call = 9, .op = 9 } });
-    try ui.update(.{ .bg_list = rt.bg_note.not_found });
+    try ui.update(.{ .bg_list = .{ .text = rt.bg_note.not_found } });
     try t.expectEqualStrings("  ⎿  bg-9-9-9 · cancel failed", (try committedRows(a, &ui, 60))[1]);
     // A refusal leaves every named task running.
     try ui.askRoom();
@@ -4450,24 +4420,22 @@ test "stop-task cells: a staged task revoked, one already finished or not found,
     // A listing answers a listing, not a cancel.
     try ui.askRoom();
     ui.asking(.list);
-    try ui.update(.{ .bg_list = "bg 2/4 · main" });
+    try ui.update(.{ .bg_list = .{ .text = "bg 2/4 · main" } });
     try t.expect(mem.startsWith(u8, (try committedRows(a, &ui, 60))[0], "▸ bg 2/4"));
     // An accepted cancel revokes the staged task: it leaves its slot, and that is its stop.
     try ui.askRoom();
     ui.asking(.{ .cancel = staged });
-    tasks[1] = null;
-    try ui.setTasks(tasks);
-    try ui.update(.{ .bg_list = rt.bg_note.requested });
+    try ui.setTasks(.{ .rows = tasks[0..1], .total = 1 });
+    try ui.update(.{ .bg_list = .{ .text = rt.bg_note.requested, .revoked = &.{staged} } });
     const revoked = try committedRows(a, &ui, 60);
     try t.expectEqualStrings("  ⎿  make watch · stopped", revoked[1]);
     try t.expect(rowOf(revoked, "bg cancellation requested") != null);
     // Esc discards a staged task: it leaves its slot, then the runtime says so.
     tasks[1] = .{ .id = .{ .epoch = 1, .call = 3, .op = 1 }, .state = .staged, .timeout_s = 600 };
-    tasks[1].?.preview("make check");
-    try ui.setTasks(tasks);
-    tasks[1] = null;
-    try ui.setTasks(tasks);
-    try ui.update(.{ .bg_list = rt.bg_note.discarded });
+    tasks[1].preview("make check");
+    try ui.setTasks(.{ .rows = &tasks, .total = tasks.len });
+    try ui.setTasks(.{ .rows = tasks[0..1], .total = 1 });
+    try ui.update(.{ .bg_list = .{ .text = rt.bg_note.discarded, .revoked = &.{tasks[1].id} } });
     const discarded = try committedRows(a, &ui, 60);
     try t.expectEqualStrings("● Stop task", discarded[0]);
     try t.expectEqualStrings("  ⎿  make check · stopped", discarded[1]);
@@ -4555,14 +4523,14 @@ test "each /bg cancel gets its own answer; a request alone is no stop; an unrela
     const a = ar.allocator();
     var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     defer ui.deinit();
-    var tasks: rt.TaskViews = @splat(null);
+    var tasks: [2]rt.TaskView = undefined;
     const first: m.task.Id = .{ .epoch = 1, .call = 2, .op = 3 };
     const second: m.task.Id = .{ .epoch = 1, .call = 2, .op = 4 };
     tasks[0] = .{ .id = first, .state = .running, .timeout_s = 600, .start_ms = 0 };
-    tasks[0].?.preview("sleep 600");
+    tasks[0].preview("sleep 600");
     tasks[1] = .{ .id = second, .state = .running, .timeout_s = 600, .start_ms = 0 };
-    tasks[1].?.preview("make watch");
-    try ui.setTasks(tasks);
+    tasks[1].preview("make watch");
+    try ui.setTasks(.{ .rows = &tasks, .total = tasks.len });
     for ([_]m.task.Id{ first, second }) |id| {
         try ui.askRoom();
         ui.asking(.{ .cancel = id });
@@ -4570,19 +4538,18 @@ test "each /bg cancel gets its own answer; a request alone is no stop; an unrela
     try ui.update(.{ .diagnostic = "NotCommittedBoundary" });
     try t.expect(rowOf(try committedRows(a, &ui, 60), "Stop task") == null);
     // The first answer is the first request's, and only a request.
-    try ui.update(.{ .bg_list = rt.bg_note.requested });
+    try ui.update(.{ .bg_list = .{ .text = rt.bg_note.requested, .waiting = &.{first} } });
     const requested = try committedRows(a, &ui, 60);
     try t.expect(rowOf(requested, "Stop task") == null and rowOf(requested, "bg cancellation requested") != null);
-    try ui.update(.{ .bg_list = rt.bg_note.not_found });
+    try ui.update(.{ .bg_list = .{ .text = rt.bg_note.not_found } });
     const refused = try committedRows(a, &ui, 60);
     try t.expectEqualStrings("● Stop task", refused[0]);
     try t.expectEqualStrings("  ⎿  make watch · cancel failed", refused[1]);
     try t.expectEqual(3, refused.len);
     // The first task stops: now its cell says so.
-    tasks[0].?.state = .cancel_requested;
-    try ui.setTasks(tasks);
-    tasks[0] = null;
-    try ui.setTasks(tasks);
+    tasks[0].state = .cancel_requested;
+    try ui.setTasks(.{ .rows = &tasks, .total = tasks.len });
+    try ui.setTasks(.{ .rows = tasks[1..], .total = 1 });
     try ui.update(.{ .background_result = .{
         .id = "bg-1-2-3",
         .origin_head = @fromBackingInt(1),
@@ -4622,22 +4589,21 @@ test "two cancels of one task leave one stop-task cell and nothing waiting" {
     const a = ar.allocator();
     var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     defer ui.deinit();
-    var tasks: rt.TaskViews = @splat(null);
+    var tasks: [1]rt.TaskView = undefined;
     tasks[0] = .{ .id = .{ .epoch = 1, .call = 2, .op = 3 }, .state = .running, .timeout_s = 600, .start_ms = 0 };
-    tasks[0].?.preview("sleep 600");
-    try ui.setTasks(tasks);
+    tasks[0].preview("sleep 600");
+    try ui.setTasks(.{ .rows = &tasks, .total = tasks.len });
     for (0..2) |_| {
         try ui.askRoom();
-        ui.asking(.{ .cancel = tasks[0].?.id });
-        try ui.update(.{ .bg_list = rt.bg_note.requested });
+        ui.asking(.{ .cancel = tasks[0].id });
+        try ui.update(.{ .bg_list = .{ .text = rt.bg_note.requested, .waiting = &.{tasks[0].id} } });
     }
-    tasks[0] = null;
-    try ui.setTasks(tasks);
+    try ui.setTasks(.{});
     try ui.update(.{ .background_result = cancelledResult("bg-1-2-3") });
     const rows = try committedRows(a, &ui, 60);
     try t.expectEqual(1, mem.count(u8, try mem.join(a, "\n", rows), "Stop task"));
     try t.expect(rowOf(rows, "  ⎿  sleep 600 · stopped") != null);
-    try t.expectEqual(0, ui.stopping.items.len);
+    try t.expectEqual(0, ui.stopping.count());
 }
 
 test "a task ready before the cancel's answer still waits for its result" {
@@ -4647,22 +4613,33 @@ test "a task ready before the cancel's answer still waits for its result" {
     const a = ar.allocator();
     var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     defer ui.deinit();
-    var tasks: rt.TaskViews = @splat(null);
+    var tasks: [1]rt.TaskView = undefined;
     tasks[0] = .{ .id = .{ .epoch = 1, .call = 2, .op = 3 }, .state = .running, .timeout_s = 600, .start_ms = 0 };
-    tasks[0].?.preview("sleep 600");
-    try ui.setTasks(tasks);
+    tasks[0].preview("sleep 600");
+    try ui.setTasks(.{ .rows = &tasks, .total = tasks.len });
     try ui.askRoom();
-    ui.asking(.{ .cancel = tasks[0].?.id });
+    ui.asking(.{ .cancel = tasks[0].id });
     // The worker saw the stop and finished before the runtime answered.
-    tasks[0].?.state = .ready;
-    try ui.setTasks(tasks);
-    try ui.update(.{ .bg_list = rt.bg_note.requested });
+    tasks[0].state = .ready;
+    try ui.setTasks(.{ .rows = &tasks, .total = tasks.len });
+    try ui.update(.{ .bg_list = .{ .text = rt.bg_note.requested, .waiting = &.{tasks[0].id} } });
     try t.expect(rowOf(try committedRows(a, &ui, 60), "Stop task") == null);
-    tasks[0] = null;
-    try ui.setTasks(tasks);
+    try ui.setTasks(.{});
     try ui.update(.{ .background_result = cancelledResult("bg-1-2-3") });
     const rows = try committedRows(a, &ui, 60);
     try t.expect(rowOf(rows, "  ⎿  sleep 600 · stopped") != null);
     try t.expect(rowOf(rows, "already finished") == null);
-    try t.expectEqual(0, ui.stopping.items.len);
+    try t.expectEqual(0, ui.stopping.count());
+}
+
+test "short task dock reserves a plain line for the hidden remainder" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const w = try testWindow(a, 108, 8);
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
+    ui.palette().canvas(w);
+    try ui.taskRows(a, w, Dock.layout(4, &ui, 0, 1), 10000);
+    try t.expectEqualStrings("+2", try rowText(a, w, 3));
 }

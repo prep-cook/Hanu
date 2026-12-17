@@ -351,7 +351,6 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
 // (b) The same pieces look the same on every surface.
 test "popup, picker, Ctrl+O viewer and dock share hints, selection and header" {
     const t = std.testing;
-    const rt = @import("hanu_runtime");
     const View = @import("view.zig");
     const Overlay = @import("overlays.zig");
     const Popup = @import("slash.zig").Popup;
@@ -403,7 +402,7 @@ test "popup, picker, Ctrl+O viewer and dock share hints, selection and header" {
     try t.expectEqual(pal.accent, viewer.readCell(1, 0).?.style.fg);
 
     // The dock: the task hint and the queued-input hint both end on the last column.
-    var tasks: rt.TaskViews = @splat(null);
+    var tasks: View.DockTasks = @splat(null);
     tasks[0] = .{ .id = .{ .epoch = 1, .call = 1, .op = 1 }, .state = .running, .timeout_s = 60, .start_ms = 0 };
     var dock: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low", .tasks = tasks, .queued = 1 };
     dock.steering.len = 1;

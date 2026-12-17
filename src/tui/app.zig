@@ -212,7 +212,7 @@ fn observeTasks(ptr: *anyopaque, tasks: rt.TaskViews) void {
     const s: *App = @ptrCast(@alignCast(ptr));
     s.view.mutex.lockUncancelable(s.io);
     defer s.view.mutex.unlock(s.io);
-    if (std.meta.eql(s.view.tasks, tasks)) return;
+    if (s.view.task_version == tasks.version) return;
     s.view.setTasks(tasks) catch {};
     s.wake();
 }
@@ -2773,10 +2773,10 @@ test "draw schedules a poll timeout only while working" {
     try t.expect(View.frame_ms >= 200 and View.frame_ms <= 250);
     for (0..2) |pass| {
         if (pass != 0) {
-            var tasks: rt.TaskViews = @splat(null);
-            tasks[3] = .{ .id = .{ .epoch = 1, .call = 1, .op = 1 }, .state = .running, .start_ms = 1, .timeout_s = 42 };
+            const row: rt.TaskView = .{ .id = .{ .epoch = 1, .call = 1, .op = 1 }, .state = .running, .start_ms = 1, .timeout_s = 42 };
+            const tasks: rt.TaskViews = .{ .version = 1, .rows = &.{row}, .total = 1 };
             observeTasks(&app, tasks);
-            try t.expect(app.view.tasks[3].?.state == .running);
+            try t.expect(app.view.tasks[0].?.state == .running);
             try t.expectEqual(1, try posix.poll(&poll, 0));
             try app.drainWake(poll[0].revents);
             observeTasks(&app, tasks); // unchanged projection must not schedule another frame
@@ -2790,9 +2790,9 @@ test "draw schedules a poll timeout only while working" {
             if (pass != 0 and state != .working) {
                 const flushed = tty.writer().end;
                 for (0..3) |_| try t.expectEqual(@as(i32, -1), try app.draw(&frame));
-                var changed = app.view.tasks;
-                changed[3].?.timeout_s += 1;
-                observeTasks(&app, changed);
+                var changed = app.view.tasks[0].?;
+                changed.timeout_s += 1;
+                observeTasks(&app, .{ .rows = &.{changed}, .total = 1, .version = app.view.task_version + 1 });
                 try t.expectEqual(1, try posix.poll(&poll, 0));
                 try app.drainWake(poll[0].revents);
                 try t.expectEqual(@as(i32, -1), try app.draw(&frame));
@@ -3311,7 +3311,7 @@ test "unknown effects block steering restart before and after acknowledgement" {
     defer s.stop();
     engine.armed = true;
     try rt.testWatches(&engine, &.{"true"});
-    engine.slots[0].awaitWorker();
+    engine.slots.get(0).?.awaitWorker();
     try t.expect(try engine.drainBackground());
     try t.expect(engine.canAutoWake());
     try t.expect(try s.ctl(.{ .steer = "never replay" }));
@@ -3427,7 +3427,7 @@ test "endTurn prioritizes steering over wake and never steals a live editor draf
     for ([_]bool{ true, false }) |steering| {
         engine.armed = true;
         try rt.testWatches(&engine, &.{"true"});
-        engine.slots[0].awaitWorker();
+        engine.slots.get(0).?.awaitWorker();
         try t.expect(try engine.drainBackground());
         try t.expect(engine.canAutoWake());
         if (steering) try t.expect(try s.ctl(.{ .steer = "steering" }));
@@ -3665,6 +3665,33 @@ test "steering reservations protect full drafts and oversize skill expansion wit
     try t.expect(r.steered == 15 and !r.held);
 }
 
+test "/bg cancel all leaves one stop cell per task, including those beyond the dock" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    r.observer = s.observer();
+    const jobs: [6][]const u8 = @splat("exec sleep 60");
+    try rt.testWatches(&r, &jobs);
+    try t.expectEqual(2, s.view.hidden_tasks);
+    try t.expect(try s.ctl(.{ .bg = .all }));
+    try r.shutdownBackground();
+    var stops: usize = 0;
+    for (s.view.blocks.items) |b| if (b.kind == .stop) {
+        try t.expectEqual(.stopped, b.stop);
+        stops += 1;
+    };
+    try t.expectEqual(jobs.len, stops);
+    try t.expectEqual(0, s.view.stopping.count());
+}
+
 test "interactive cancellation parks drafts across endTurn resize and background completion until explicit input" {
     const t = std.testing;
     for ([_][]const u8{ "\x03", "\x1b" }) |cancel| {
@@ -3687,7 +3714,7 @@ test "interactive cancellation parks drafts across endTurn resize and background
         try t.expectEqualStrings("draft", s.editor.bytes.items);
         try t.expectEqual(5, s.editor.cursor);
         try rt.testWatches(&r, &.{"true"});
-        r.slots[0].awaitWorker();
+        r.slots.get(0).?.awaitWorker();
         resized(&s);
         try s.endTurn();
         try s.endTurn();

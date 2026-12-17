@@ -131,7 +131,7 @@ pub const Report = union(enum) {
     inspect: Mail.Inspect,
     background_result: m.BackgroundResult,
     bg_count: usize,
-    bg_list: []const u8,
+    bg_list: BgAnswer,
     reconciled: struct {
         branch: []const u8,
         head: m.NodeId,
@@ -209,6 +209,14 @@ pub const TaskViews = struct {
     ready: usize = 0,
     staged: usize = 0,
     unknown: usize = 0,
+};
+
+/// Only the owner knows which tasks a cancel reached, including those
+/// outside the current window. Revoked reservations will have no result.
+pub const BgAnswer = struct {
+    text: []const u8,
+    waiting: []const m.task.Id = &.{},
+    revoked: []const m.task.Id = &.{},
 };
 
 /// What `/bg cancel` and an interruption report as `bg_list`. The TUI turns
@@ -622,7 +630,13 @@ fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
     const navigate = target.action == .branch or target.action == .rewind or target.action == .clear;
     var joined: ?Store.Joined = if (live) |b| .{ .guard = b.guard, .results = b.results.items } else null;
     const discarded = if (live) |b| b.plan.reserved.items.len != 0 or b.plan.cancel.items.len != 0 else false;
+    var revoked: [m.task.max_batch]m.task.Id = undefined;
+    var n: usize = 0;
     if (r.planning) |p| {
+        for (p.reserved.items) |i| {
+            revoked[n] = r.slots.entries.get(i).?.id;
+            n += 1;
+        }
         p.discard(&r.slots);
         r.refreshTasks();
     }
@@ -656,7 +670,7 @@ fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
         var ar = std.heap.ArenaAllocator.init(r.gpa);
         defer ar.deinit();
         try r.report(.{ .interrupted = .{ .action = target.action, .calls = try b.facts(ar.allocator(), r.session.tree()) } });
-        if (discarded) try r.report(.{ .bg_list = bg_note.discarded });
+        if (discarded) try r.report(.{ .bg_list = .{ .text = bg_note.discarded, .revoked = revoked[0..n] } });
     }
     if (r.opts.defer_navigation and target.action == .cancel) {
         r.cancel_idle = true;
@@ -1594,6 +1608,11 @@ fn table(r: *Runtime, a: A) ![]const m.task.Slot {
     return slots;
 }
 
+/// A task that can still deliver a result, regardless of the visible page.
+pub fn hasTask(r: *const Runtime, id: m.task.Id) bool {
+    return r.slots.ids.contains(id);
+}
+
 pub fn taskViews(r: *Runtime) TaskViews {
     return r.taskWindow(0);
 }
@@ -1847,33 +1866,42 @@ fn backgroundCommand(r: *Runtime, op: Mail.Background) !void {
         }
         if (view.next != null) try list.print(a, "\n+{d}", .{view.total - view.rows.len});
         for (try r.recent(a)) |res| try list.print(a, "\n{s}", .{try m.feedback.background(a, res)});
-        return r.report(.{ .bg_list = list.items });
+        return r.report(.{ .bg_list = .{ .text = list.items } });
     }
     if (r.session.unknown()) return error.EffectsUnknown;
-    const one = if (op == .cancel) r.slots.ids.get(op.cancel) orelse return r.report(.{ .bg_list = bg_note.not_found }) else null;
+    const one = if (op == .cancel) r.slots.ids.get(op.cancel) orelse return r.report(.{ .bg_list = .{ .text = bg_note.not_found } }) else null;
     errdefer r.refreshTasks();
     if (op == .all) if (r.planning) |p| {
         p.inhibit = true;
     };
     const indices: []const u32 = if (one) |i| try a.dupe(u32, &.{i}) else try a.dupe(u32, r.slots.order.items);
     var cancel: std.ArrayList(u32) = .empty;
+    var revoked: std.ArrayList(m.task.Id) = .empty;
     for (indices) |i| {
         const s = r.slots.get(i).?;
         r.queue.mutex.lockUncancelable(r.io);
         const v = r.stateLocked(i, s);
         r.queue.mutex.unlock(r.io);
         switch (v.state) {
-            .staged => r.planning.?.revoke(&r.slots, i),
-            .ready => if (one != null) return r.report(.{ .bg_list = bg_note.finished }),
+            .staged => {
+                try revoked.append(a, r.slots.entries.get(i).?.id);
+                r.planning.?.revoke(&r.slots, i);
+            },
+            .ready => if (one != null) return r.report(.{ .bg_list = .{ .text = bg_note.finished } }),
             .running, .cancel_requested => try cancel.append(a, i),
         }
     }
+    const waiting = try a.alloc(m.task.Id, cancel.items.len);
     if (cancel.items.len != 0) {
         try r.session.markCancel(cancel.items);
-        for (cancel.items) |i| r.stopTask(r.slots.get(i).?);
+        for (cancel.items, waiting) |i, *id| {
+            const entry = r.slots.entries.get(i).?;
+            id.* = entry.id;
+            r.stopTask(entry.run.?);
+        }
     }
     r.refreshTasks();
-    try r.report(.{ .bg_list = bg_note.requested });
+    try r.report(.{ .bg_list = .{ .text = bg_note.requested, .waiting = waiting, .revoked = revoked.items } });
 }
 
 fn stopTask(r: *Runtime, s: *bg.Slot) void {
