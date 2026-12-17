@@ -220,15 +220,19 @@ test "fork rejects a changed base before reserving the destination" {
     try p.failure(&fork, 1, "BaseEnvironmentMismatch", "session source");
 }
 
-test "fork removes the copy when transport initialization fails after recovery" {
+test "fork rejects an invalid live key before reserving the destination" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     var p = try Project.init(ar.allocator(), tmp.dir);
     try p.env.put("HANU_API_KEY", "invalid key");
-    try p.failure(&fork, 1, "InvalidCredential", "copy");
+    try p.failure(&fork, 1, "InvalidCredential", "session source");
     try p.absent();
+    const copy = try p.a.print("{s}/copy", .{p.sessions});
+    try tmp.dir.createDir(t.io, copy, .default_dir);
+    try p.failure(&fork, 1, "InvalidCredential", "session source");
+    try tmp.dir.deleteDir(t.io, copy);
     try p.env.put("HANU_API_KEY", "fixture");
     _ = try p.run(&fork, 0);
 }
