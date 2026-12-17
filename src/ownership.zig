@@ -1,6 +1,19 @@
 //! Check the open descriptor, never a path that can be replaced.
 const std = @import("std");
 const builtin = @import("builtin");
+const Io = std.Io;
+const posix = std.posix;
+
+pub const private_file = Io.File.Permissions.fromMode(0o600);
+pub const private_dir = Io.File.Permissions.fromMode(0o700);
+
+pub fn syncDir(dir: Io.Dir) !void {
+    while (true) switch (posix.errno(posix.system.fsync(dir.handle))) {
+        .SUCCESS => return,
+        .INTR => continue,
+        else => return error.DirectorySyncFailed,
+    };
+}
 
 pub fn euid() u32 {
     return if (builtin.os.tag == .linux) std.os.linux.geteuid() else std.c.geteuid();

@@ -6,6 +6,11 @@ The Messages codec is in `src/provider/messages.zig`.
 
 `src/config/auth.zig` resolves gateway credentials and identifies their source. `src/config/credentials.zig` checks saved keys against the selected gateway and stages changes for the batch writer in `src/config/files.zig`.
 
-`src/ownership.zig` checks the owner of an open descriptor for `config`, `hanu_store` and `hanu_exec`.
+`src/ownership.zig` checks open descriptors for `config`, `hanu_store` and `hanu_exec`. Config and Store also share private creation modes and directory sync.
 
-`src/store/inventory.zig` walks sessions and verifies journal batches. `src/store/stats.zig` owns the daily cache and range summaries. `src/runtime/engine.zig` exports both APIs. L3 resolves the private cache directory and supplies the clock reading.
+In `src/store/`:
+
+- `session.zig` owns the writer, turn guards and commits. `metadata.zig` checks publication metadata and plans pending tasks. `background_history.zig` indexes their origins and settlements.
+- `journal.zig` frames JSONL records in 16 KiB chunks, verifies hashes and annotations, and replays the journal for recovery and hot forks. `files.zig` handles bounded reads, file identity and atomic replacement. `archives.zig` opens, creates, copies and collects archives.
+- `scan.zig` walks sessions, streams verified batches and salvages damaged logs. `inventory.zig` handles names, listings and locked removal. `report.zig` builds exports and run handoffs; `handoff.zig` manages the separate live task exchange.
+- `stats.zig` owns the daily cache and range summaries. A clean zero-byte journal with no `meta.json` means the session has not started. After publication, a zero-byte journal is unreadable, including in a fork. `src/runtime/engine.zig` exposes inventory and Stats. L3 supplies the private cache directory and clock reading.

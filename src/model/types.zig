@@ -23,12 +23,25 @@ pub const Language = enum {
     }
 };
 
+/// Unicode space separators (Zs), not line breaks or controls.
+pub fn isSpaceSeparator(cp: u21) bool {
+    return switch (cp) {
+        0x20, 0xa0, 0x1680, 0x2000...0x200a, 0x202f, 0x205f, 0x3000 => true,
+        else => false,
+    };
+}
+
+/// C0, DEL, C1 and Unicode line/paragraph separators.
+pub fn isControlOrLineBreak(cp: u21) bool {
+    return cp < 0x20 or (cp >= 0x7f and cp < 0xa0) or cp == 0x2028 or cp == 0x2029;
+}
+
 /// Unicode White_Space. Decide admission without normalizing the user's bytes.
 pub fn isBlank(text: []const u8) bool {
     var it = (std.unicode.Utf8View.init(text) catch return false).iterator();
     while (it.nextCodepoint()) |cp| switch (cp) {
-        9...13, 32, 0x85, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => {},
-        else => return false,
+        9...13, 0x85, 0x2028, 0x2029 => {},
+        else => if (!isSpaceSeparator(cp)) return false,
     };
     return true;
 }

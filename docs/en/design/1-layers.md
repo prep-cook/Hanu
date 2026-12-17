@@ -54,6 +54,10 @@ graph TB
 
 Keep API fields (`response_id`, `segment_id`, `previous_response_id`, `prompt_cache_key`, `encrypted_content`, `reasoning_content`), HTTP/WS details, `libvaxis` types and terminal escapes out of L0 and L2. `tui` and `headless` share the runtime and `term_proto`. The core has no `if (is_tui)` branches.
 
+L0 defines Unicode space separators and single-line controls. Callers decide which characters to reject. `hanu_ownership` shares descriptor ownership checks, private permissions and directory sync without a peer import between data planes.
+
+Within `hanu_store`, `session.zig` owns publication. `journal.zig` supplies framing and replay; `scan.zig` uses the same framing for read-only inventory and Stats. Only recovery repairs torn tails. Neither inventory nor archives imports the writer. See the [source layout](7-source-layout.md).
+
 ## Performance exception
 
 `L1 exec/sink.zig` is the only approved exception (`KEEP(perf-exemption)`). Foreground Bash uses one output pipe. Read it directly into the preview ring. Background tasks use `exec/archive.zig` without a ring. Streaming previews and truncated model output use the same collector. [§6.1](6-invariants.md#61-resource-limits) bounds only its payload, not all memory per call.

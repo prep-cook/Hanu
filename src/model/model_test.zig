@@ -448,3 +448,16 @@ test "both roles get one fixed MCP discovery line after the Bash paragraph" {
         try t.expect(std.mem.find(u8, p, "Inspect before repeating it.\nRun hanu mcp ls in Bash to discover available MCP servers and tools.\n") != null);
     }
 }
+
+test "space separators and single-line controls differ from blank input" {
+    for ([_]u21{ 0x20, 0xa0, 0x1680, 0x2000, 0x200a, 0x202f, 0x205f, 0x3000 }) |cp| {
+        try t.expect(m.isSpaceSeparator(cp) and !m.isControlOrLineBreak(cp));
+    }
+    for ([_]u21{ 0, 9, 10, 0x1f, 0x7f, 0x85, 0x9f, 0x2028, 0x2029 }) |cp| {
+        try t.expect(!m.isSpaceSeparator(cp) and m.isControlOrLineBreak(cp));
+    }
+    for ([_]u21{ 0x21, 0x7e, 0x200b, 0x202a, 0xfeff, '界' }) |cp| {
+        try t.expect(!m.isSpaceSeparator(cp) and !m.isControlOrLineBreak(cp));
+    }
+    try t.expect(!m.isBlank("\x00") and m.isBlank("\t\u{2029}"));
+}

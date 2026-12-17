@@ -3,6 +3,7 @@
 const std = @import("std");
 const m = @import("hanu_model");
 const task = m.task;
+const owner = @import("hanu_ownership");
 const fs = @import("files.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -28,22 +29,16 @@ original: Text,
 state_path: Text,
 staging_path: Text,
 
-fn owned(fd: std.posix.fd_t) !void {
-    if (!@import("hanu_ownership").owned(fd)) return error.TaskUnavailable;
-}
-
 fn directory(io: Io, dir: Io.Dir, absolute: Text) !void {
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    if (!eq(u8, absolute, buf[0..try dir.realPath(io, &buf)]) or (try dir.stat(io)).permissions.toMode() & 0o5777 != 0o700) return error.TaskUnavailable;
-    try owned(dir.handle);
+    if (!eq(u8, absolute, buf[0..try dir.realPath(io, &buf)]) or (try dir.stat(io)).permissions.toMode() & 0o5777 != owner.private_dir.toMode()) return error.TaskUnavailable;
+    if (!owner.owned(dir.handle)) return error.TaskUnavailable;
 }
 
 fn read(a: A, io: Io, file: Io.File, max: usize) !Text {
-    try owned(file.handle);
-    const stat = try file.stat(io);
-    if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o7777 != 0o600 or stat.size > max) return error.TaskUnavailable;
-    const buf = try a.alloc(u8, @intCast(stat.size));
-    if (try file.readPositionalAll(io, buf, 0) != buf.len or try file.length(io) != buf.len) return error.FileChanged;
+    if (!owner.owned(file.handle)) return error.TaskUnavailable;
+    const buf = fs.readPrivate(a, io, file, 0, max) catch |err| return if (err == error.UnsafeFile) error.TaskUnavailable else err;
+    if (try file.length(io) != buf.len) return error.FileChanged;
     return buf;
 }
 
@@ -102,7 +97,7 @@ const Index = struct {
 
     fn publish(io: Io, dir: Io.Dir, state: Text, opts: Options) !Io.File {
         if (opts.results.len > max_results or opts.starts.len > task.capacity) return error.TaskLimit;
-        const f = try dir.createFile(io, index_name, .{ .exclusive = true, .permissions = fs.private });
+        const f = try dir.createFile(io, index_name, .{ .exclusive = true, .permissions = owner.private_file });
         defer f.close(io);
         errdefer dir.deleteFile(io, index_name) catch {};
         var buffer: [8192]u8 = undefined;
@@ -130,7 +125,7 @@ const Index = struct {
     }
 
     fn open(io: Io, f: Io.File, state: Text) !Index {
-        try owned(f.handle);
+        if (!owner.owned(f.handle)) return error.TaskUnavailable;
         const stat = try f.stat(io);
         if (stat.nlink != 1 or stat.permissions.toMode() & 0o7777 != 0o400) return error.TaskUnavailable;
         var header: [header_size]u8 = undefined;
@@ -196,7 +191,7 @@ pub fn create(a: A, io: Io, parent: Io.Dir, epoch: m.Epoch, call: u16, remaining
     const name = try a.print("task-{d}-{d}-{s}", .{ s.epoch, call, tx });
     const bytes = try std.json.Stringify.valueAlloc(a, s, .{ .emit_null_optional_fields = false });
     if (bytes.len > max_state) return error.TaskLimit;
-    try parent.createDir(io, name, .fromMode(0o700));
+    try parent.createDir(io, name, owner.private_dir);
     errdefer parent.deleteDir(io, name) catch {};
     const dir = try parent.openDir(io, name, .{ .follow_symlinks = false, .iterate = true });
     errdefer dir.close(io);
@@ -205,7 +200,7 @@ pub fn create(a: A, io: Io, parent: Io.Dir, epoch: m.Epoch, call: u16, remaining
     const lock = try dir.createFile(io, state_name, .{
         .read = true,
         .exclusive = true,
-        .permissions = fs.private,
+        .permissions = owner.private_file,
     });
     errdefer lock.close(io);
     errdefer dir.deleteFile(io, state_name) catch {};

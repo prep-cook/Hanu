@@ -7,6 +7,11 @@ Messages 编解码器位于 `src/provider/messages.zig`。
 
 `src/config/auth.zig` 负责解析网关密钥并标明来源。 `src/config/credentials.zig` 核对保存的密钥是否与所选网关匹配，并准备要交给 `src/config/files.zig` 批量写入的内容。
 
-`config`、`hanu_store` 和 `hanu_exec` 都通过 `src/ownership.zig` 核对已打开文件或目录的所有者。
+`config`、`hanu_store` 和 `hanu_exec` 都通过 `src/ownership.zig` 核对已打开描述符的所有者。配置与存储还共用私有创建权限和目录同步。
 
-`src/store/inventory.zig` 遍历会话并逐批校验日志。`src/store/stats.zig` 管理每日统计缓存，按时间范围汇总用量。`src/runtime/engine.zig` 导出这两个模块的接口。L3 确定私有缓存目录并读取当前时间。
+`src/store/` 内的职责：
+
+- `session.zig` 管理写入方、轮次守卫和提交。`metadata.zig` 校验发布元数据并规划待处理任务。`background_history.zig` 索引任务来源与结算记录。
+- `journal.zig` 按 16 KiB 分块读取 JSONL，校验哈希与标注，并为恢复和热分叉重放日志。`files.zig` 负责有界读取、文件身份和原子替换。`archives.zig` 打开、创建、复制和回收归档。
+- `scan.zig` 遍历会话、流式校验批次并抢救损坏日志。`inventory.zig` 管理会话名、列表和加锁删除。`report.zig` 生成导出和运行交接报告；`handoff.zig` 单独负责运行中的任务交接。
+- `stats.zig` 管理每日缓存，按时间范围汇总用量。仅在没有 `meta.json` 时，合法的零字节日志才表示会话尚未开始。发布后日志被清空则计为不可读，分叉会话也一样。`src/runtime/engine.zig` 导出清单和统计接口。L3 提供私有缓存目录和当前时间。
