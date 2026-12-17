@@ -145,3 +145,29 @@ pub fn prepare(a: A, io: Io, home: Text, api: Api, url: Text, paste: ?Text, conf
     const bytes = try std.json.Stringify.valueAlloc(a, .{ .version = 1, .providers = Value{ .object = store.providers } }, .{});
     return .{ .path = .{ .root = home, .relative = ".config/hanu" }, .access = .credentials, .limit = limit, .original = store.original, .bytes = bytes };
 }
+
+test "Reader.get requires both the saved base and the trusted API to match" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try env.put("HANU_BASE_URL", "https://example.test/proxy/v1");
+    const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run);
+    var writes = files.Writes.initFill(null);
+    writes.set(.credentials, try prepare(a, t.io, cfg.home, cfg.api, cfg.urls.base, "fixture", null));
+    var done: files.Completed = .empty;
+    try files.publish(a, t.io, tmp.dir, writes, &done);
+
+    var reader: Reader = .{ .arena = a, .io = t.io };
+    try t.expectEqualStrings("fixture", (try Reader.get(&reader, cfg)).?);
+    var other_base = cfg;
+    other_base.urls = try transport.endpoints(a, "https://example.test/other/v1", cfg.api);
+    try t.expectEqual(null, try Reader.get(&reader, other_base));
+    var other_api = cfg;
+    other_api.trusted_api = .messages;
+    try t.expectEqual(null, try Reader.get(&reader, other_api));
+}

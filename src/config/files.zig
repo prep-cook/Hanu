@@ -245,3 +245,19 @@ test "credentialDirectory refuses symlinks above, at and below HOME" {
     try tmp.dir.symLink(t.io, "other", "real/home/.config", .{ .is_directory = true });
     try expectCredentialLinkRefused(root, "real/home");
 }
+
+test "checkCredentialFile refuses group or world reads and multiple links" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "credentials", .{ .permissions = private });
+    defer file.close(t.io);
+    try checkCredentialFile(t.io, file);
+    for ([_]posix.mode_t{ 0o640, 0o604 }) |mode| {
+        try file.setPermissions(t.io, .fromMode(mode));
+        try t.expectError(error.ReadableCredentials, checkCredentialFile(t.io, file));
+    }
+    try file.setPermissions(t.io, private);
+    try tmp.dir.hardLink("credentials", tmp.dir, "second", t.io, .{});
+    try t.expectError(error.UnsafeFile, checkCredentialFile(t.io, file));
+}

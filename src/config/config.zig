@@ -853,6 +853,8 @@ fn parseValue(a: Allocator, k: Key, text: []const u8) !std.json.Value {
 }
 
 test {
+    _ = files;
+    _ = credentials;
     _ = skills;
     _ = models;
     _ = @import("catalog_test.zig");
