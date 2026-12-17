@@ -39,6 +39,13 @@ entries: std.ArrayList(Entry) = .empty,
 // never pointers into the growing transcript or copies of unselected logs.
 view: ?*View = null,
 background: bool = false,
+/// A background pager's task while it still runs: its archive keeps growing
+/// up to the saved prefix, and its facts keep changing after a cut.
+task: ?m.task.Id = null,
+/// A background pager's facts when it has no readable archive.
+facts: ?m.task.Progress = null,
+/// Why a background pager has no archive: no verified file, or the open error.
+missing: []const u8 = "",
 // Picker coordinates are visible positions. The pager retains a raw call
 // index and a small return bookmark, never the match list or log contents.
 back: ?Bookmark = null,
@@ -258,7 +265,7 @@ pub fn pager(a: A, runtime: *rt, archive: ?[]const u8, inline_doc: *const Doc) !
     var o: O = .{ .kind = .pager, .a = a };
     errdefer o.deinit();
     if (archive) |path| {
-        o.archive = try Archive.open(a, runtime, path);
+        o.archive = try Archive.open(a, runtime, path, null);
         _ = try o.archive.?.window(a, &o.body, &o.info, .{ .raw = 0 });
     } else {
         try o.info.replace(a, "inline output");
@@ -267,6 +274,58 @@ pub fn pager(a: A, runtime: *rt, archive: ?[]const u8, inline_doc: *const Doc) !
         try o.body.tabs.appendSlice(a, inline_doc.tabs.items);
     }
     return o;
+}
+
+/// A background task's archive: a live task's (`live`) or a settled result's.
+/// A missing or refused file still shows the task's archive facts.
+pub fn backgroundPager(a: A, runtime: *rt, path: ?[]const u8, facts: m.task.Progress, live: ?m.task.Id) !O {
+    var o: O = .{ .kind = .pager, .a = a, .background = true, .task = live, .facts = facts };
+    errdefer o.deinit();
+    o.missing = "no verified archive";
+    if (path) |p| {
+        if (Archive.open(a, runtime, p, facts)) |arc| {
+            o.archive = arc;
+            _ = try o.archive.?.window(a, &o.body, &o.info, .{ .raw = 0 });
+            return o;
+        } else |err| o.missing = @errorName(err);
+    }
+    try o.describeMissing();
+    return o;
+}
+
+fn describeMissing(o: *O) !void {
+    var label: Io.Writer.Allocating = .init(o.a);
+    defer label.deinit();
+    try label.writer.print("{s}\n", .{o.missing});
+    try m.feedback.writeArchiveStatus(&label.writer, o.facts.?);
+    try o.info.replace(o.a, label.written());
+}
+
+/// Take a background pager's newest facts: `live` while its task runs, else
+/// its settled result's, which ends the follow. A reader at the end of the
+/// window stays at the end as the saved prefix grows; one scrolled up keeps
+/// its place.
+pub fn backgroundFacts(o: *O, facts: m.task.Progress, live: bool) !void {
+    if (!live) o.task = null;
+    o.facts = facts;
+    const arc = if (o.archive) |*arc| arc else return o.describeMissing();
+    const tail = o.top >= o.last() and arc.end == arc.size;
+    if (!try arc.refresh(facts) or !tail) return arc.describe(o.a, &o.info);
+    const width = o.body.width;
+    o.selection = .{};
+    _ = try arc.window(o.a, &o.body, &o.info, .{ .raw = arc.size });
+    if (width == 0) return;
+    try o.layout(width);
+    o.top = o.last();
+    o.syncTop();
+}
+
+/// Whether `y` may copy the whole loaded body: never a background log that
+/// is still running or incomplete.
+fn wholeCopy(o: *const O) bool {
+    if (!o.background) return true;
+    const facts = o.facts orelse return false;
+    return o.task == null and !facts.log_incomplete;
 }
 
 fn picker(o: *const O) bool {
@@ -509,7 +568,11 @@ pub fn key(o: *O, k: v.Key, pasted: bool) !Action {
     };
     if (!o.picker() and !pasted and o.find.input == null and k.matches('y', .{})) {
         if (o.view) |ui| {
-            if (o.selection.range) |span| try ui.copySelection(o, span) else try ui.copyDoc(&o.body, o.body.text.items);
+            if (o.selection.range) |span| {
+                try ui.copySelection(o, span);
+            } else if (!o.wholeCopy()) {
+                try ui.showFeedback("Cannot copy an incomplete background log; select text to copy it");
+            } else try ui.copyDoc(&o.body, o.body.text.items);
         }
         return .none;
     }
@@ -649,7 +712,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         .tree, .logs => try frame.print("{d}/{d}", .{ @min(o.selected + 1, o.entryCount()), o.entryCount() }),
         .context => if (o.ledger != null and o.ledger.?.open == .row) try o.ledger.?.rowFacts(frame) else "snapshot",
         .help, .command, .transcript, .progress, .sessions, .usage => "",
-        .pager => if (o.archive == null) "inline" else "archive",
+        .pager => if (o.archive != null) "archive" else if (o.background) "no file" else "inline",
     };
     if (win.height > 1) {
         kit.header(pal, win, 0, title, &.{badge});
@@ -1894,4 +1957,149 @@ test "context fits tiny terminals: 1-6 rows, 1-40 columns, the selected row in v
     try t.expectEqual(Action.none, try o.key(.{ .codepoint = v.Key.escape }, false));
     try o.render(a, w, ui.palette());
     try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 0), " Context"));
+}
+
+fn testEngine(tmp: *std.testing.TmpDir, env: *std.process.Environ.Map) !rt {
+    return rt.init(std.testing.allocator, std.testing.io, tmp.dir, env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
+}
+
+test "a background pager reads a sparse archive past 4 GiB by positional windows, never past the saved prefix" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var engine = try testEngine(&tmp, &env);
+    defer engine.deinit();
+    var buf: [128]u8 = undefined;
+    const path = try m.task.archivePath(&buf, "bg-7-1-1");
+    try tmp.dir.createDirPath(t.io, "artifacts/bg");
+    const wrap: u64 = 1 << 32;
+    const saved = wrap + 3 * Archive.limit;
+    {
+        const f = try tmp.dir.createFile(t.io, path, .{});
+        defer f.close(t.io);
+        try f.writePositionalAll(t.io, "HEAD\n", 0);
+        // 界 straddles byte 2^32.
+        try f.writePositionalAll(t.io, "\nAB界CD\n", wrap - 4);
+        try f.writePositionalAll(t.io, "\nTAIL\n", saved - 6);
+        // Bytes past the saved prefix: a replaced file, never shown.
+        try f.writePositionalAll(t.io, "SECRET\n", saved);
+    }
+    const facts: m.task.Progress = .{ .observed_bytes = saved + 4096, .saved_bytes = saved, .cut = .archive_max, .cut_offset = saved, .log_incomplete = true };
+    var o = try backgroundPager(a, &engine, path, facts, null);
+    defer o.deinit();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    o.view = &ui;
+    const arc = &o.archive.?;
+    try t.expectEqual(saved, arc.size);
+    const status = try std.fmt.allocPrint(a, "\nsaved {d}/{d} B · cut archive_max at byte {d} (incomplete)", .{ saved, saved + 4096, saved });
+    defer a.free(status);
+    try t.expect(std.mem.endsWith(u8, o.info.text.items, status));
+    try t.expect(std.mem.startsWith(u8, o.body.text.items, "HEAD\n"));
+    o.height = 12;
+    try o.layout(80);
+    // The last window ends at the saved prefix, never in the discarded bytes.
+    _ = try o.key(.{ .codepoint = v.Key.end }, false);
+    try t.expect(arc.offset > wrap and arc.end == saved);
+    try t.expect(std.mem.endsWith(u8, o.body.text.items, "TAIL\n"));
+    try t.expect(std.mem.find(u8, o.body.text.items, "SECRET") == null);
+    // A window across 2^32 decodes the split character whole; scrolling back
+    // from its top loads the window before it.
+    _ = try arc.window(a, &o.body, &o.info, .{ .raw = wrap });
+    try t.expect(arc.offset < wrap and wrap < arc.end);
+    try t.expect(std.mem.find(u8, o.body.text.items, "AB界CD") != null);
+    try o.layout(80);
+    o.top = 0;
+    const before = arc.offset;
+    try o.scroll(-1);
+    try t.expect(arc.offset < before and std.unicode.utf8ValidateSlice(o.body.text.items));
+    try t.expect(o.body.text.capacity <= Archive.limit);
+    // A saved prefix is never copied as the whole log; a selection still copies.
+    _ = try o.key(.{ .codepoint = 'y' }, false);
+    try t.expect(std.mem.startsWith(u8, ui.feedback.items, "Cannot copy an incomplete background log"));
+    // The file shrinks under the window: a short read, not bytes from elsewhere.
+    const f = try tmp.dir.openFile(t.io, path, .{ .mode = .read_write });
+    defer f.close(t.io);
+    try f.setLength(t.io, wrap);
+    try t.expectError(error.EndOfStream, o.key(.{ .codepoint = v.Key.end }, false));
+}
+
+test "a background pager without a readable file keeps the task's archive facts" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var engine = try testEngine(&tmp, &env);
+    defer engine.deinit();
+    var buf: [128]u8 = undefined;
+    const path = try m.task.archivePath(&buf, "bg-7-1-2");
+    const open_failed: m.task.Progress = .{ .observed_bytes = 4, .archive_error = .open, .log_incomplete = true };
+    for ([_]?[]const u8{ path, null }, [_][]const u8{ "FileNotFound", "no verified archive" }) |file, why| {
+        var o = try backgroundPager(a, &engine, file, open_failed, null);
+        defer o.deinit();
+        try t.expect(o.archive == null and o.background);
+        const want = try std.fmt.allocPrint(a, "{s}\nsaved 0/4 B · archive I/O failure: open (incomplete)", .{why});
+        defer a.free(want);
+        try t.expectEqualStrings(want, o.info.text.items);
+    }
+    // A live task's file appears later: its facts still change, never into another task's file.
+    var o = try backgroundPager(a, &engine, path, .{ .observed_bytes = 0 }, m.task.Id.parse("bg-7-1-2") catch unreachable);
+    defer o.deinit();
+    try o.backgroundFacts(.{ .observed_bytes = 9, .saved_bytes = 9 }, true);
+    try t.expectEqualStrings("FileNotFound\nsaved 9/9 B", o.info.text.items);
+    try o.backgroundFacts(.{ .observed_bytes = 9, .saved_bytes = 9 }, false);
+    try t.expectEqual(null, o.task);
+}
+
+test "a live background pager grows with the saved prefix, follows its end and keeps a scrolled place" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var engine = try testEngine(&tmp, &env);
+    defer engine.deinit();
+    var buf: [128]u8 = undefined;
+    const path = try m.task.archivePath(&buf, "bg-7-1-3");
+    try tmp.dir.createDirPath(t.io, "artifacts/bg");
+    const f = try tmp.dir.createFile(t.io, path, .{});
+    defer f.close(t.io);
+    var log: std.ArrayList(u8) = .empty;
+    defer log.deinit(a);
+    for (0..40) |i| try log.print(a, "line {d}\n", .{i});
+    try f.writePositionalAll(t.io, log.items, 0);
+    const id = try m.task.Id.parse("bg-7-1-3");
+    var o = try backgroundPager(a, &engine, path, .{ .observed_bytes = log.items.len, .saved_bytes = log.items.len }, id);
+    defer o.deinit();
+    o.height = 10;
+    try o.layout(60);
+    o.top = o.last();
+    // New bytes inside the saved prefix: the reader at the end stays there.
+    try f.writePositionalAll(t.io, "line 40\nline 41\n", log.items.len);
+    const grown = log.items.len + 16;
+    try o.backgroundFacts(.{ .observed_bytes = grown, .saved_bytes = grown }, true);
+    try t.expectEqual(grown, o.archive.?.size);
+    try t.expect(std.mem.endsWith(u8, o.body.text.items, "line 41\n") and o.top == o.last());
+    // Cut: the saved prefix stops, the observed count goes on; bytes the
+    // file may hold past the prefix stay unread.
+    try f.writePositionalAll(t.io, "DISCARDED\n", grown);
+    const cut: m.task.Progress = .{ .observed_bytes = grown + 4000, .saved_bytes = grown, .cut = .archive_total, .cut_offset = grown, .log_incomplete = true };
+    o.top = 0;
+    try o.backgroundFacts(cut, true);
+    try t.expectEqual(0, o.top);
+    try t.expectEqual(grown, o.archive.?.size);
+    try t.expect(std.mem.find(u8, o.body.text.items, "DISCARDED") == null);
+    const want = try std.fmt.allocPrint(a, "saved {d}/{d} B · cut archive_total at byte {d} (incomplete)", .{ grown, grown + 4000, grown });
+    defer a.free(want);
+    try t.expect(std.mem.endsWith(u8, o.info.text.items, want));
 }

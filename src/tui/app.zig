@@ -661,7 +661,7 @@ fn copyBash(s: *App) !void {
     const ui = &s.view;
     const b = (try ui.copyBash()) orelse return;
     const total = b.total;
-    const arc = @import("pager.zig").open(s.a, s.engine, b.archive.?) catch return ui.showFeedback("Cannot open Bash log");
+    const arc = @import("pager.zig").open(s.a, s.engine, b.archive.?, null) catch return ui.showFeedback("Cannot open Bash log");
     defer arc.close(s.a);
     var doc: @import("render_text.zig") = .{};
     defer doc.deinit(s.a);
@@ -730,17 +730,20 @@ fn submit(s: *App, raw: []const u8) !void {
         if (id.len == 0) {
             if (!try s.openLog(.pager)) return;
         } else {
-            _ = m.task.Id.parse(id) catch return s.view.note("Usage: /pager bg-EPOCH-CALL-OP");
-            for (s.view.blocks.items) |*b| {
-                if (b.kind != .background or !std.mem.eql(u8, id, b.id)) continue;
-                const archive = b.archive orelse return s.view.note("No archive");
-                var next = Overlay.pager(s.a, s.engine, archive, &b.doc) catch |err| return s.view.note(@errorName(err));
-                next.view = &s.view;
-                next.background = true;
-                s.closeOverlay();
-                s.overlay = next;
-                break;
-            } else return s.view.note("No background result for that ID");
+            const task = m.task.Id.parse(id) catch return s.view.note("Usage: /pager bg-EPOCH-CALL-OP");
+            // A settled result reads only its verified file; a live task its
+            // own archive by full ID, never the slot's next occupant.
+            var path: [128]u8 = undefined;
+            var next = if (s.view.settled(task)) |b|
+                Overlay.backgroundPager(s.a, s.engine, b.archive, b.bg.?, null) catch |err| return s.view.note(@errorName(err))
+            else if (s.view.findTask(task)) |row| blk: {
+                const facts = row.progress orelse return s.view.note("No archive yet: the task has not started");
+                const live = if (facts.hasArchive()) try m.task.archivePath(&path, id) else null;
+                break :blk Overlay.backgroundPager(s.a, s.engine, live, facts, task) catch |err| return s.view.note(@errorName(err));
+            } else return s.view.note("No background task or result for that ID");
+            next.view = &s.view;
+            s.closeOverlay();
+            s.overlay = next;
         }
     } else if (std.mem.eql(u8, line, "/logs")) {
         try s.view.mutex.lock(s.io);
@@ -1491,6 +1494,7 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
             caret = null;
         }
     }
+    try s.pollTasks();
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     s.receiveEdit();
@@ -1519,8 +1523,38 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     // A purely decorative repaint must leave a quiet interval for hc's input-settle gate.
     // Keyboard, resize and phase changes wake poll without waiting for this timeout.
     if (s.view.status == .working) return View.frame_ms;
-    // Progress keeps its clocks and the followed output live while idle too.
-    return if (s.overlay != null and s.overlay.?.kind == .progress) 1000 else -1;
+    // Progress and a running task's pager keep their clocks, facts and
+    // followed output live while idle too.
+    return if (s.watching()) 1000 else -1;
+}
+
+/// Progress, or the pager on a running background task.
+fn watching(s: *const App) bool {
+    const o = s.overlay orelse return false;
+    return o.kind == .progress or (o.kind == .pager and o.task != null);
+}
+
+/// While no turn runs the UI thread owns the runtime: read the task window
+/// that Progress or a live pager shows. Workers publish no event per archive
+/// read, so this is how observed bytes and states keep moving after an
+/// archive stops growing. During a turn the owner's own refreshes arrive.
+fn pollTasks(s: *App) !void {
+    if (s.worker != null or s.view.owner == null) return;
+    const cursor = blk: {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        if (!s.watching()) return;
+        break :blk s.view.task_cursor;
+    };
+    // Borrowed until the next call; copied under the view lock.
+    const tasks = s.engine.taskWindow(cursor);
+    try s.view.mutex.lock(s.io);
+    defer s.view.mutex.unlock(s.io);
+    try s.view.setTasks(tasks);
+    const o = if (s.overlay) |*o| o else return;
+    const id = if (o.kind == .pager) o.task orelse return else return;
+    if (s.view.settled(id)) |b| return o.backgroundFacts(b.bg.?, false);
+    if (s.view.findTask(id)) |row| if (row.progress) |facts| try o.backgroundFacts(facts, true);
 }
 
 fn winsize(rows: u16, cols: u16) v.Winsize {
@@ -3181,7 +3215,7 @@ test "whole-output copy refuses a live tail, incomplete log and length mismatch"
             s.view.pending.clearRetainingCapacity();
         }
     }
-    const arc = try @import("pager.zig").open(s.a, &engine, path);
+    const arc = try @import("pager.zig").open(s.a, &engine, path, null);
     defer arc.close(s.a);
     try file.setLength(t.io, 2);
     var doc: @import("render_text.zig") = .{};
