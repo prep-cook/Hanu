@@ -1948,14 +1948,14 @@ const Dock = struct {
 
 fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
     const pal = s.palette();
-    const Row = struct { mark: []const u8, id: []const u8, cmd: []const u8, state: []const u8, word: []const u8, out: []const u8, facts: ?m.task.Progress, color: v.Color };
+    const Row = struct { mark: []const u8, id: []const u8, cmd: []const u8, state: []const u8, word: []const u8, label: []const u8, out: []const u8, facts: ?m.task.Progress, color: v.Color };
     const overflow = d.rows != 0 and d.count > @min(d.rows, s.tasks.len);
     const shown = d.rows - @as(u16, @intFromBool(overflow));
     if (overflow) _ = kit.dim(pal, w, d.top + shown, 0, try a.print("+{d}", .{d.count - shown}));
     const rows = try a.alloc(Row, shown);
     var n: u16 = 0;
     // Columns: mark, id, command, state with its clock, archive facts, last output line.
-    var widths: [5]u16 = @splat(0);
+    var widths: [6]u16 = @splat(0);
     for (&s.tasks) |*entry| {
         if (n == shown) break;
         const task = if (entry.*) |*item| item else continue;
@@ -1976,6 +1976,7 @@ fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
             .cmd = try Doc.single(a, mem.sliceTo(&task.command, 0)),
             .state = try a.print("{s}{s}", .{ label, clock }),
             .word = if (timed) try a.print("{s}{s}", .{ label, clock }) else label,
+            .label = label,
             .out = if (live) try Doc.single(a, s.taskTail(task.id)) else "",
             // A staged or unknown row without facts shows its state, never 0/0.
             .facts = task.progress,
@@ -1986,7 +1987,7 @@ fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
                 .running => pal.focus,
             },
         };
-        for ([_][]const u8{ row.mark, row.id, row.cmd, row.state, row.word }, &widths) |text, *width| width.* = @max(width.*, theme.width(text));
+        for ([_][]const u8{ row.mark, row.id, row.cmd, row.state, row.word, row.label }, &widths) |text, *width| width.* = @max(width.*, theme.width(text));
         rows[n] = row;
         n += 1;
     }
@@ -1995,11 +1996,13 @@ fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
     const min_cmd = @min(widths[2], 8);
     // Archive facts stay whole before the command gives way below 8 columns.
     // When they still do not fit, a narrow row drops the command and the
-    // static timeout, and a cut or failure keeps only its labels.
+    // static timeout, and a cut or failure keeps only its labels; then the
+    // busy clock goes.
     var facts_w = try factsWidth(a, rows[0..n], false);
     const narrow = facts_w != 0 and cmd_x + min_cmd + 2 + widths[3] + 2 + facts_w > w.width;
     if (narrow) facts_w = try factsWidth(a, rows[0..n], true);
-    const state_w = if (narrow) widths[4] else widths[3];
+    const clocked = !narrow or cmd_x + widths[4] + 2 + facts_w <= w.width;
+    const state_w = if (!narrow) widths[3] else if (clocked) widths[4] else widths[5];
     const tail_w: u16 = if (facts_w == 0) 0 else facts_w + 2;
     // One layout for every row: all of them stop short of the first row's
     // hint, which archive facts may displace.
@@ -2015,7 +2018,7 @@ fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
         _ = pal.write(line, y, 0, row.mark, .{ .fg = row.color });
         _ = pal.write(line, y, id_x, row.id, .{ .fg = pal.subtle });
         if (cmd_w != 0) _ = pal.write(theme.strip(line, 0, cmd_x + cmd_w), y, cmd_x, row.cmd, .{ .fg = pal.text });
-        const edge = pal.write(line, y, state_x, if (narrow) row.word else row.state, .{ .fg = row.color });
+        const edge = pal.write(line, y, state_x, if (!narrow) row.state else if (clocked) row.word else row.label, .{ .fg = row.color });
         if (row.facts) |p| _ = pal.write(line, y, facts_x, try archiveText(a, p, narrow), .{ .fg = archiveColor(pal, p) });
         const out_x = @max(edge, state_x + state_w) + 2 + tail_w;
         if (row.out.len != 0 and line.width > edge + 4 + tail_w) _ = kit.dim(pal, line, y, out_x, row.out);
@@ -4846,6 +4849,28 @@ test "dock rows show saved and observed bytes, each cut with its offset and an I
         try t.expectEqualStrings(text, try archiveText(a, b.bg.?, false));
         try t.expect(mem.find(u8, b.doc.text.items, text) != null);
     }
+}
+
+test "a narrow busy dock row keeps a cut and an I/O failure whole before its clock" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const all = archiveTasks();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try ui.setTasks(.{ .rows = all[4..5], .total = 1 });
+    const d = Dock.layout(2, &ui, 0, 1);
+    const tick = 1000 + 299_000;
+    const w = try testWindow(a, 60, 3);
+    ui.palette().canvas(w);
+    try ui.taskRows(a, w, d, tick);
+    try t.expect(mem.find(u8, try rowText(a, w, d.top), "running  cut archive_max@9 · I/O failure: sync") != null);
+    // With room for both labels, the clock stays.
+    const wide = try testWindow(a, 80, 3);
+    ui.palette().canvas(wide);
+    try ui.taskRows(a, wide, d, tick);
+    try t.expect(mem.find(u8, try rowText(a, wide, d.top), "running 4m59s/300s  cut archive_max@9 · I/O failure: sync") != null);
 }
 
 test "a staged or unknown row without facts shows its state, not 0/0" {
