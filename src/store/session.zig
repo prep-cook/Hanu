@@ -264,6 +264,7 @@ working: Io.Dir,
 journal: Io.File,
 resident: std.ArrayList(std.heap.ArenaAllocator.State) = .empty,
 meta_mem: std.heap.ArenaAllocator,
+pending_rows: []const []const u8 = &.{},
 nodes: std.ArrayList(m.EventNode) = .empty,
 ends: std.ArrayList(m.NodeId) = .empty,
 /// Where each verified `turn_files` record lies in the journal, by head.
@@ -428,7 +429,7 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, git: m.GitLaunch, base_env_hash: m.Blo
     next.epoch = checked.epoch;
     next.status = .idle;
     next.project(checked.snap);
-    var prepared = try PreparedMeta.init(a, next);
+    var prepared = try PreparedMeta.init(&s, next);
     defer prepared.arena.deinit();
     if (checked.scan.end != checked.scan.good) try s.repairTail(checked.scan.good);
     try prepared.install(&s);
@@ -523,7 +524,7 @@ pub fn fork(a: A, io: Io, src: Io.Dir, sid: []const u8, dst: Io.Dir, failure: *F
     const original = meta;
     meta.fork = .{ .session = sid };
     meta.setGit(.{});
-    var prepared = try PreparedMeta.init(a, meta);
+    var prepared = try PreparedMeta.init(&dest, meta);
     defer prepared.arena.deinit();
     try dest.copyPrefix(src, original, failure, prepared.bytes.len);
     try prepared.install(&dest);
@@ -935,14 +936,50 @@ const PreparedMeta = struct {
     arena: std.heap.ArenaAllocator,
     bytes: []const u8,
     owned: Meta,
+    pending_rows: []const []const u8 = &.{},
 
-    fn init(a: A, meta: Meta) !PreparedMeta {
-        try checkMetaSize(meta);
-        var arena = std.heap.ArenaAllocator.init(a);
+    fn init(s: *const Session, meta: Meta) !PreparedMeta {
+        const pending = meta.pending_bg;
+        if (pending.len > m.task.capacity) return error.InvalidMeta;
+        var arena = std.heap.ArenaAllocator.init(s.gpa);
         errdefer arena.deinit();
-        const bytes = try std.json.Stringify.valueAlloc(arena.allocator(), meta, .{});
-        const owned = try std.json.parseFromSliceLeaky(Meta, arena.allocator(), bytes, .{});
-        return .{ .arena = arena, .bytes = bytes, .owned = owned };
+        const a = arena.allocator();
+        var base = meta;
+        base.pending_bg = &.{};
+        try checkMetaSize(base);
+        const bytes = try std.json.Stringify.valueAlloc(a, base, .{});
+        var owned = try std.json.parseFromSliceLeaky(Meta, a, bytes, .{});
+        if (pending.len == 0) return .{ .arena = arena, .bytes = bytes, .owned = owned };
+
+        // Only the host encoder produces this empty array. The opening quote
+        // cannot match inside a string, where it would be escaped.
+        const key = ",\"pending_bg\":[";
+        const at = (mem.find(u8, bytes, key) orelse unreachable) + key.len;
+        var out = Io.Writer.fixed(try a.alloc(u8, bytes.len + 512 * pending.len));
+        try out.writeAll(bytes[0..at]);
+        const rows = try a.alloc([]const u8, pending.len);
+        const copy = try a.dupe(PendingBg, pending);
+        // Merge sorted slots. Only unchanged, already bounded rows can be
+        // copied verbatim. No slice may outlive the arena replaced by install.
+        var prev: usize = 0;
+        for (copy, rows, 0..) |*entry, *row, i| {
+            if (i != 0) try out.writeByte(',');
+            const start = out.end;
+            while (prev < s.pending_rows.len and s.meta.pending_bg[prev].slot < entry.slot) prev += 1;
+            if (prev < s.pending_rows.len and std.meta.eql(s.meta.pending_bg[prev], entry.*)) {
+                try out.writeAll(s.pending_rows[prev]);
+            } else {
+                std.json.Stringify.value(entry.*, .{}, &out) catch return error.InvalidMeta;
+                if (out.end - start >= 512) return error.InvalidMeta;
+            }
+            row.* = out.buffered()[start..];
+            entry.id = try a.dupe(u8, entry.id);
+            entry.branch = try a.dupe(u8, entry.branch);
+            entry.command_sha256 = try a.dupe(u8, entry.command_sha256);
+        }
+        try out.writeAll(bytes[at..]);
+        owned.pending_bg = copy;
+        return .{ .arena = arena, .bytes = out.buffered(), .owned = owned, .pending_rows = rows };
     }
 
     fn install(prepared: *PreparedMeta, s: *Session) !void {
@@ -952,11 +989,12 @@ const PreparedMeta = struct {
         s.meta_mem = prepared.arena;
         prepared.arena.state = .init;
         s.meta = prepared.owned;
+        s.pending_rows = prepared.pending_rows;
     }
 };
 
 fn writeMeta(s: *Session, meta: Meta) !void {
-    var prepared = try PreparedMeta.init(s.gpa, meta);
+    var prepared = try PreparedMeta.init(s, meta);
     defer prepared.arena.deinit();
     try prepared.install(s);
 }
@@ -988,7 +1026,7 @@ fn publish(s: *Session, a: A, nodes: []const m.EventNode, proposed: Meta) !m.Bud
     var next = proposed;
     next.record_tip = head;
     next.head = head;
-    var prepared = try PreparedMeta.init(s.gpa, try s.preparePoint(a, next, snap));
+    var prepared = try PreparedMeta.init(s, try s.preparePoint(a, next, snap));
     defer prepared.arena.deinit();
     // Validate and reserve before any journal write. On uncertain I/O, stop instead of retrying effects.
     errdefer s.usable = false;
@@ -1488,4 +1526,34 @@ pub fn commitBackground(s: *Session, results: []const Settlement, trip: bool) !m
 test {
     _ = inventory;
     _ = @import("store_test.zig");
+}
+
+test "metadata publication owns 1000 pending rows within a bounded scratch budget" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const rows = try a.alloc(PendingBg, 1000);
+    const hash = m.BlobHash.of("test").hex();
+    for (rows, 0..) |*row, i| row.* = .{
+        .id = try a.print("bg-{d}-1-1", .{i + 1}),
+        .slot = @intCast(i),
+        .branch = "main",
+        .origin_epoch = i + 1,
+        .origin_head = @fromBackingInt(i + 1),
+        .timeout_s = 60,
+        .command_sha256 = &hash,
+        .cancel_requested = false,
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.FixedBufferAllocator = .init(try a.alloc(u8, 1500 * 1024));
+    var s = try handles(scratch.allocator(), t.io, tmp.dir, .create);
+    defer s.close();
+    var meta = s.meta;
+    meta.pending_bg = rows;
+    var prepared = try PreparedMeta.init(&s, meta);
+    defer prepared.arena.deinit();
+    try t.expectEqualStrings(try std.json.Stringify.valueAlloc(a, meta, .{}), prepared.bytes);
+    try t.expectEqualDeep(rows, prepared.owned.pending_bg);
 }
