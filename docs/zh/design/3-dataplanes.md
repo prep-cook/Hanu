@@ -117,6 +117,7 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 发布后台结果会立即重置链路，且发生在通知观察者之前。Chat 和 Messages 在发送或消耗尝试次数之前，以 `BackgroundReplayUnsupported` 在本地拒绝任何选中的 `background_result`。Responses 在下一次请求时执行全量重放：
 
 - 通过谱系授权表解析引用。只将它们作为 `developer` 项发送，并附带固定警告和有界元数据（每项 `<= 1024 B`）。这些项绝不发送命令、原始分支名、cwd 或输出。实际用户消息跟在历史之后。
+- 启动结果、完成通知和请求摘要都报告运行中的任务数和 `memory: X GiB available of Y GiB`。Linux 读取 `MemAvailable` 和 `MemTotal`。若 cgroup v2 设有上限，Y 为 `memory.max`，X 取 `MemAvailable` 和 `max(0, memory.max − memory.current)` 中的较小值。macOS 用 `host_statistics64` 读取空闲、不活跃和可清除的页数，三者之和乘以页大小为 X，`hw.memsize` 为 Y。读不到的值显示为 `unknown`。模型自行判断是否继续，宿主不因内存余量拒绝任务或发出警告。
 - 启用后台任务时，每次 Responses 请求最多携带 16 条后台 `developer` 消息，每条最多 1,024 字节。其中一条摘要用 `[background] running: N` 报告仍在运行的进程数，包括正在停止的进程。暂存、就绪和结果未知的任务不计入。`[background_start]` 标明上一批启动的任务 ID。启动和终态通知共用其余 15 个名额。先校验所选谱系的全部引用，再选取最新的 15 条通知，按原顺序发送。超出时摘要另起一行显示“+N more, see `hanu task ls`”，N 是省略的通知数。每次重放都选最新的通知，较早的结果可能始终需要手动查询。即使没有运行数，只要省略了通知，就保留一条摘要显示省略数。宿主数据不可信，消息不含 shell 状态。
 - 同一逻辑请求重试时沿用已选的通知。WS 续传、全量重放、SSE 和恢复会话都遵守同一上限。续传时先校验历史只含工具输出，再将元数据附在必需的工具输出之后。所有工具输出、可编辑的 ID 行和日志结果均保留。省略通知不会触发额外请求。
 - 自动唤醒只发送闭合历史、`messages=[]`，且 WS 不带 `previous_response_id`。SSE 语义相同。绝不伪造用户行或 note 行。若提供方拒绝 `developer` 项，明确报错并解除自动唤醒武装，不换角色重试。
@@ -161,6 +162,8 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 ### 输出采集
 
 **后台任务。** 每项任务冻结登记它的 Bash 调用之前的有效环境，以及该调用的有效 `cwd`。每项任务有独立的 PGID、超时、取消标志和快照。任务不接收前台宿主路径或父凭据，不捕获导出变量，也不改变主 shell 或 OSC 状态。从字节 0 开始独占归档（目录 `0700`，文件 `0600`）。截断时设置 `log_incomplete` 并继续排空。
+
+Linux 后台 Bash 在运行命令前尝试将 `oom_score_adj` 设为当前值与 500 中较大者。所有后代进程（包括守护进程）都会继承此值。读写失败不影响启动。进程若收到 `SIGKILL`，结果记录信号 9，不推断原因。
 
 **前台输出。** `exec/sink.zig` 按观察顺序排空 `stdout` 和 `stderr`。达到任一溢出阈值时，刷新之前的字节，并将后续原始字节流式写入 `artifacts/<epoch>-<sha256(call_id)>.log`。绝不把模型 ID 用作路径组成部分。成功归档的字节完全一致。
 

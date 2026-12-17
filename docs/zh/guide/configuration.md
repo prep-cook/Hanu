@@ -10,6 +10,24 @@
 
 启动或恢复 agent 会话时，Hanu 从启动目录向上查找最近的 `AGENTS.md`，最多读取 32 KiB 加入模型提示词。查找到 Git 工作树根目录为止；不在 Git 工作树内时到文件系统根目录为止。Advisor 不查找该文件。
 
+## 限制 Advisor 后台任务数
+
+在目标项目目录中执行 `hanu config set background.max_tasks 3`，再用 `hanu config get background.max_tasks` 确认生效值。项目配置可覆盖用户配置。启动交互式 Advisor 并使用 Responses 后，已有三个任务占用槽时，第四次注册会返回 `background.max_tasks=3 reached`，不会排队。`/bg ls` 显示占用数和运行数。
+
+| 配置项 | 默认值 | 用途 |
+|---|---|---|
+| `background.max_tasks` | `0` | 限制同时占用的槽数。`0` 不另设上限，正整数最大为 65,536。 |
+| `background.archive_max` | `5 GiB` | 单个任务的归档上限。 |
+| `background.archive_total` | `20 GiB` | 所有未结算任务的归档总预算，不含历史归档。 |
+
+归档大小可写成正整数字节数，也可写成带 `KiB`、`MiB` 或 `GiB` 的正整数字符串。总预算可低于单个任务的上限。当前版本只校验并传递这两个值，归档仍按每个任务 64 MiB 截断。
+
+Hanu 启动时尝试将文件描述符软上限提高到硬上限，后台启动时预留 64 个描述符。`fd_headroom` 表示余量不足或未知。`EAGAIN`、`EMFILE`、`ENFILE` 分别可能表示进程资源不足、进程描述符用尽、系统文件表已满。
+
+启动结果、完成通知和请求摘要都报告运行中的任务数和 `memory: X GiB available of Y GiB`。Linux 读取 `MemAvailable` 和 `MemTotal`，没有 cgroup 内存上限时标为 `host memory:`。若 cgroup v2 设有上限，Y 为 `memory.max`，X 取 `MemAvailable` 和 `max(0, memory.max − memory.current)` 中的较小值。macOS 用 `host_statistics64` 读取空闲、不活跃和可清除的页数，三者之和乘以页大小为 X，`hw.memsize` 为 Y。读不到的值显示为 `unknown`。模型自行判断是否继续，宿主不因内存余量拒绝任务或发出警告。
+
+Linux 后台 Bash 在运行命令前尝试将 `oom_score_adj` 设为当前值与 500 中较大者。所有后代进程（包括守护进程）都会继承此值。读写失败不影响启动。进程若收到 `SIGKILL`，结果记录信号 9，不推断原因。
+
 ## 使用本地 MCP 服务
 
 **即使是 `ls` 也会以当前用户身份运行本地程序。** 只配置可信的服务。模型通过唯一的工具 Bash 执行这些命令；Bash 能读取 MCP 凭据，服务输出可能进入会话归档。MCP 命令本身不需要模型 API 密钥。
