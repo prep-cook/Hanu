@@ -193,13 +193,15 @@ def controls():
                     settle(term)
                     break
                 term.submit(control.format(task['id']), end=None)
-                wait(lambda: not meta(sd)['pending_bg'], 'settled before navigation')
+                # Read the terminal while waiting: a full PTY (about 20 KiB) blocks
+                # the TUI's writes, and with them the settlement.
+                wait(lambda: term.pump(.02) or not meta(sd)['pending_bg'], 'settled before navigation')
                 if i == 2:
-                    wait(lambda: meta(sd)['branch'] == 'fork', 'fork')
+                    wait(lambda: term.pump(.02) or meta(sd)['branch'] == 'fork', 'fork')
                     assert meta(sd)['head'] == before['head']
                     assert next(b['head'] for b in meta(sd)['branches'] if b['name'] == 'main') > before['head']
                 if i > 2:
-                    wait(lambda: meta(sd)['head'] == 'root', 'navigation')
+                    wait(lambda: term.pump(.02) or meta(sd)['head'] == 'root', 'navigation')
         assert not meta(sd)['pending_bg'] and len(lab.wires) == 14
         results = [n['kind']['background_result'] for row in (sd / 'session.jsonl').read_text().splitlines()
                    for n in json.loads(row)['nodes'] if 'background_result' in n['kind']]
