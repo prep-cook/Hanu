@@ -130,6 +130,7 @@ def archive_caps():
                 progress = live['progress']
                 assert progress['cut'] == cause and progress['cut_offset'] == progress['saved_bytes'] == offset, live
                 assert progress['observed_bytes'] >= 100009 and progress['log_incomplete'] and not progress['archive_error']
+                tui_archive(term, live['id'], cause, offset)
                 send(term, '/bg ls', f'cut {cause} at byte {offset}'.encode())
                 items = [x for _, body in lab.wires for x in notices(body) if x.startswith('[background_archive] ')]
                 assert len(items) == 1, items
@@ -150,6 +151,48 @@ def archive_caps():
                 os.write(term.fd, b'q')
                 settle(term)
     print('PASS exact task and live caps, post-cut output, quiet sibling, listings, peer and pager', flush=True)
+
+
+def tui_archive(term, task, cause, offset):
+    """The dock names the noisy task's cut beside its running state; Progress
+    follows it past the cut, the observed count still moving; the pager reads
+    only the saved prefix."""
+    label = f'cut {cause} at byte {offset}'
+    observed = re.compile(rf'saved {offset}/(\d+) B')
+
+    def screen(needle):
+        return term.pump(.05) or next((line for line in term.screen.lines() if needle in line), None)
+
+    def dock():
+        return term.pump(.05) or next((line for line in term.screen.lines() if line.startswith('▸ ' + task + ' ')), None)
+
+    row = wait(dock, 'dock row')
+    assert label in row and observed.search(row), term.screen.lines()
+    os.write(term.fd, b'\x14')
+    # Running lines sort first, and an auto-wake turn moves main among them:
+    # follow by number, then check the header names the task.
+    number = re.compile(rf'^\S?\s+(\d)\s+\S+\s+{task} ')
+    for _ in range(5):
+        digit = wait(lambda: term.pump(.05) or next((m.group(1) for line in term.screen.lines() if (m := number.match(line))), None), 'Progress line')
+        os.write(term.fd, digit.encode() + b'o')
+        if wait(lambda: term.pump(.05) or ((h := term.screen.lines()[0].split()[:1]) != ['Progress'] and h) or None, 'follow header') == [task]:
+            break
+        os.write(term.fd, b'\x1b')
+    assert term.screen.lines()[0].split()[:1] == [task], term.screen.lines()
+    first = int(observed.search(wait(lambda: screen(label), 'follow facts')).group(1))
+    later, deadline = first, time.monotonic() + 8
+    while later <= first and time.monotonic() < deadline:
+        if found := screen(label):
+            later = int(observed.search(found).group(1))
+    assert later > first, (first, term.screen.lines())
+    os.write(term.fd, b'\x1b')
+    wait(lambda: screen(' Progress'), 'Progress list')
+    os.write(term.fd, b'\x1b')
+    wait(lambda: screen('Message Hanu'), 'Progress closed')
+    send(term, '/pager ' + task, label.encode())
+    wait(lambda: term.pump(.05) or 'ABCDEFGHI'[:offset] in [line.strip() for line in term.screen.lines()], 'saved prefix')
+    os.write(term.fd, b'q')
+    wait(lambda: screen('Message Hanu'), 'pager closed')
 
 
 def replay():
