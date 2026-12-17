@@ -5,6 +5,7 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const m = @import("hanu_model");
 const c = m.context;
+const archives = @import("archives.zig");
 pub const fs = @import("files.zig");
 
 pub const Handoff = @import("handoff.zig");
@@ -13,12 +14,12 @@ pub const inventory = @import("inventory.zig");
 const mem = std.mem;
 const Session = @This();
 
-const max_record = 64 * 1024 * 1024;
+pub const max_record = 64 * 1024 * 1024;
 const Branch = struct { name: []const u8, head: m.NodeId };
 pub const Identity = struct { role: m.Role = .agent, env_hash_version: u8 = 2 };
 
 pub const PendingBg = struct {
-    slot: u8,
+    slot: u32,
     id: []const u8,
     origin_epoch: u64,
     origin_head: m.NodeId,
@@ -32,8 +33,8 @@ pub const PendingBg = struct {
     }
 };
 
-pub const Registration = struct { slot: u8, id: []const u8, timeout_s: u32, command_hash: m.BlobHash };
-pub const Delta = struct { new: []const Registration = &.{}, cancel: u4 = 0 };
+pub const Registration = struct { slot: u32, id: []const u8, timeout_s: u32, command_hash: m.BlobHash };
+pub const Delta = struct { new: []const Registration = &.{}, cancel: []const u32 = &.{} };
 pub const Settlement = struct { token: m.task.Token, result: m.BackgroundResult };
 
 pub const Fork = struct { session: []const u8 };
@@ -278,7 +279,8 @@ meta: Meta = .{
 },
 usable: bool = true,
 active: bool = false,
-local: [4]?m.task.Token = @splat(null),
+local: std.AutoHashMapUnmanaged(u32, m.task.Token) = .empty,
+history: @import("background_history.zig") = .{},
 
 fn handles(a: A, io: Io, parent: Io.Dir, mode: enum { create, recover, inspect }) !Session {
     const dir = try parent.openDir(io, ".", .{ .iterate = true });
@@ -314,6 +316,8 @@ fn handles(a: A, io: Io, parent: Io.Dir, mode: enum { create, recover, inspect }
 }
 
 pub fn close(s: *Session) void {
+    s.local.deinit(s.gpa);
+    s.history.deinit(s.gpa);
     s.turn_files.deinit(s.gpa);
     s.ends.deinit(s.gpa);
     s.nodes.deinit(s.gpa);
@@ -343,27 +347,52 @@ pub fn create(a: A, io: Io, dir: Io.Dir, git: m.GitLaunch, init: m.SessionInit, 
     return s;
 }
 
+// Validate one native object at a time without retaining a second metadata tree.
+const PendingWire = struct {
+    bytes: usize = 0,
+
+    pub fn jsonParse(a: A, source: anytype, options: std.json.ParseOptions) !PendingWire {
+        if (try source.next() != .array_begin) return error.UnexpectedToken;
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const start = source.cursor;
+        var count: usize = 0;
+        var last = start;
+        while (try source.peekNextTokenType() != .array_end) {
+            if (count == m.task.capacity) return error.UnexpectedToken;
+            const item = try std.json.innerParse(std.json.Value, scratch.allocator(), source, options);
+            if (source.cursor - last + @as(usize, @intFromBool(count == 0)) > 512) return error.UnexpectedToken;
+            m.task.strict(PendingBg, item) catch return error.UnexpectedToken;
+            _ = scratch.reset(.retain_capacity);
+            count += 1;
+            last = source.cursor;
+        }
+        _ = try source.next();
+        return .{ .bytes = last - start };
+    }
+};
+
 // The default enum/int decoders also accept ordinals and quoted numbers.
 // Require native tokens for identity, pending tasks and automatic admission.
 pub fn readMeta(a: A, io: Io, dir: Io.Dir) !Meta {
-    const file = try fs.bounded(a, io, dir, "meta.json", c.max_bytes);
+    const file = try fs.bounded(a, io, dir, "meta.json", c.max_bytes + m.task.capacity * 512);
     if (file.oversize) return error.InvalidMeta;
     const Wire = struct {
         role: std.json.Value = .null,
         auto_used: std.json.Value = .{ .number_string = "0" },
         auto_tripped: std.json.Value = .{ .bool = false },
-        pending_bg: std.json.Value = .{ .array = .init(std.heap.page_allocator) },
+        pending_bg: PendingWire = .{},
         env_hash_version: std.json.Value = .{ .number_string = "1" },
     };
     const wire = std.json.parseFromSliceLeaky(Wire, a, file.bytes, .{ .ignore_unknown_fields = true, .parse_numbers = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidMeta;
     if (wire.role != .null and (wire.role != .string or std.meta.stringToEnum(m.Role, wire.role.string) == null)) return error.InvalidMeta;
     const version = wire.env_hash_version;
     if (version != .number_string or !(mem.eql(u8, version.number_string, "1") or mem.eql(u8, version.number_string, "2"))) return error.InvalidMeta;
-    if (wire.pending_bg != .array or wire.pending_bg.array.items.len > 4) return error.InvalidMeta;
-    m.task.strict([]const PendingBg, wire.pending_bg) catch return error.InvalidMeta;
+    if (file.bytes.len - wire.pending_bg.bytes > c.max_bytes) return error.InvalidMeta;
     m.task.strict(u8, wire.auto_used) catch return error.InvalidMeta;
     m.task.strict(bool, wire.auto_tripped) catch return error.InvalidMeta;
     const meta = std.json.parseFromSliceLeaky(Meta, a, file.bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidMeta;
+    try checkMetaSize(meta);
     if (meta.auto_used > m.task.auto_limit) return error.InvalidMeta;
     _ = try meta.identity();
     // Both log and recovery binary-search this exclusion set.
@@ -392,7 +421,6 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, git: m.GitLaunch, base_env_hash: m.Blo
     if (!std.meta.eql(expected, try meta.identity())) return error.RoleMismatch;
     // Validate every complete record and the selected reference BEFORE repairing the torn tail.
     const checked = try s.validate(a, tmp, meta, base_env_hash);
-    if (checked.scan.end != checked.scan.good) try s.repairTail(checked.scan.good);
     var next = meta;
     next.setGit(git);
     next.unpublished = checked.excluded;
@@ -400,9 +428,13 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, git: m.GitLaunch, base_env_hash: m.Blo
     next.epoch = checked.epoch;
     next.status = .idle;
     next.project(checked.snap);
-    try s.writeMeta(next);
+    var prepared = try PreparedMeta.init(a, next);
+    defer prepared.arena.deinit();
+    if (checked.scan.end != checked.scan.good) try s.repairTail(checked.scan.good);
+    try prepared.install(&s);
     try fs.atomic(io, s.working, "context.jsonl", checked.snap.bytes);
     s.removeDraft(meta.epoch);
+    archives.collect(&s) catch {};
     return s;
 }
 
@@ -455,9 +487,9 @@ fn validate(s: *Session, a: A, tmp: A, meta: Meta, base_env_hash: ?m.BlobHash) !
     if (@backingInt(meta.epoch) == 0) return error.InvalidMeta;
     const epoch = try advance(meta.epoch);
     _ = try s.pendingIntents(tmp);
-    try s.validatePending();
+    try s.validatePending(tmp);
     const snap = try s.snapshot(tmp);
-    if (snap.bytes.len + 128 * meta.pending_bg.len > c.max_bytes) return error.InvalidMeta;
+    if (!c.fitsPending(snap.bytes.len, meta.pending_bg.len)) return error.InvalidMeta;
     if (!snap.closed or !m.BlobHash.of(snap.bytes).eql(meta.context_hash)) return error.InvalidHead;
     return .{ .scan = scan, .excluded = excluded.items, .snap = snap, .epoch = epoch };
 }
@@ -488,15 +520,18 @@ pub fn fork(a: A, io: Io, src: Io.Dir, sid: []const u8, dst: Io.Dir, failure: *F
 
     var dest = try handles(a, io, dst, .create);
     defer dest.close();
-    try dest.copyPrefix(src, meta, failure);
+    const original = meta;
     meta.fork = .{ .session = sid };
     meta.setGit(.{});
-    try dest.writeMeta(meta);
+    var prepared = try PreparedMeta.init(a, meta);
+    defer prepared.arena.deinit();
+    try dest.copyPrefix(src, original, failure, prepared.bytes.len);
+    try prepared.install(&dest);
     try verify(a, io, dst);
 }
 
 // Release the source tree before verify loads the destination tree.
-fn copyPrefix(dest: *Session, src: Io.Dir, meta: Meta, failure: *ForkFailure) !void {
+fn copyPrefix(dest: *Session, src: Io.Dir, meta: Meta, failure: *ForkFailure, meta_bytes: u64) !void {
     var source = try handles(dest.gpa, dest.io, src, .inspect);
     defer source.close();
     source.meta = meta;
@@ -505,13 +540,21 @@ fn copyPrefix(dest: *Session, src: Io.Dir, meta: Meta, failure: *ForkFailure) !v
     _ = try source.scanJournal(dest.gpa, meta.record_tip, dest.journal);
     if (meta.record_tip) |tip| if (!source.recordEnd(tip)) return error.InvalidMeta;
     try dest.journal.sync(dest.io);
-    for (source.nodes.items) |node| switch (node.kind) {
-        .model_turn => |turn| for (turn.opaque_blobs) |h| try source.linkBlob(dest, h),
-        .context_edit => |edit| try source.linkBlob(dest, edit.snapshot_blob),
-        .tool_exec => |tool| if (tool.spill_path) |path| try source.copyArchive(dest, path, tool.total_bytes, failure),
-        .background_result => |bg| if (bg.archive) |path| try source.copyArchive(dest, path, bg.saved_bytes, failure),
-        else => {},
-    };
+    const Archive = struct { path: []const u8, size: u64 };
+    var files: std.ArrayList(Archive) = .empty;
+    defer files.deinit(dest.gpa);
+    var start: usize = 0;
+    for (source.ends.items) |end| {
+        const batch = source.nodes.items[start .. @backingInt(end) + 1];
+        start += batch.len;
+        for (batch) |node| switch (node.kind) {
+            .model_turn => |turn| for (turn.opaque_blobs) |h| try source.linkBlob(dest, h),
+            .context_edit => |edit| try source.linkBlob(dest, edit.snapshot_blob),
+            .tool_exec => |tool| if (tool.spill_path) |path| if (meta.published(end)) try files.append(dest.gpa, .{ .path = path, .size = tool.total_bytes }),
+            .background_result => |bg| if (bg.archive) |path| if (meta.published(end)) try files.append(dest.gpa, .{ .path = path, .size = bg.saved_bytes }),
+            else => {},
+        };
+    }
     // context_hash identifies a projection, not necessarily a stored blob.
     // Never read working/context.jsonl: it may already be a live draft.
     source.linkBlob(dest, meta.context_hash) catch |err| {
@@ -520,6 +563,9 @@ fn copyPrefix(dest: *Session, src: Io.Dir, meta: Meta, failure: *ForkFailure) !v
         if (!(try dest.putBlob(snap.bytes)).eql(meta.context_hash)) return error.InvalidHead;
     };
     try fs.syncDir(dest.blobs);
+    // Journal, metadata and actual blob copies are charged before any clone.
+    try archives.reserve(dest.dir, meta_bytes, files.items.len + 3);
+    for (files.items, 0..) |file, i| try source.copyArchive(dest, file.path, file.size, failure, files.items.len - i, meta_bytes);
 }
 
 fn linkBlob(s: *const Session, dst: *Session, h: m.BlobHash) !void {
@@ -537,31 +583,30 @@ fn linkBlob(s: *const Session, dst: *Session, h: m.BlobHash) !void {
     if (s.meta.context_hash.eql(h)) s.gpa.free(try dst.getBlob(s.gpa, h));
 }
 
-fn copyArchive(s: *const Session, dst: *Session, path: []const u8, size: u64, failure: *ForkFailure) !void {
+fn copyArchive(s: *const Session, dst: *Session, path: []const u8, size: u64, failure: *ForkFailure, remaining: usize, meta_bytes: u64) !void {
     const io = s.io;
     const input = try s.openArchive(path);
     defer input.close(io);
-    // Foreground paths may be absolute. Only use the leaf openArchive validated.
-    const sub = if (mem.startsWith(u8, path, "artifacts/bg/")) "artifacts/bg" else "artifacts";
-    const dir = try dst.dir.createDirPathOpen(io, sub, .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true, .follow_symlinks = false } });
-    defer dir.close(io);
+    const bg = archives.isBackground(path);
     const leaf = Io.Dir.path.basename(path);
-    const output = try dir.createFile(io, leaf, .{ .exclusive = true, .permissions = fs.private });
-    defer output.close(io);
-    var buf: [64 * 1024]u8 = undefined;
-    var offset: u64 = 0;
-    while (offset < size) {
-        const n = try input.readPositional(io, &.{buf[0..@min(buf.len, size - offset)]}, offset);
-        if (n == 0) break;
-        try output.writeStreamingAll(io, buf[0..n]);
-        offset += n;
-    }
-    if (offset != size or try input.length(io) != size) {
-        failure.len = (try std.fmt.bufPrint(&failure.path, "{s}/{s}", .{ sub, leaf })).len;
-        return error.ArchiveSizeMismatch;
-    }
-    try output.sync(io);
-    try fs.syncDir(dir);
+    const sub = if (bg) "artifacts/bg" else "artifacts";
+    const before = try input.stat(io);
+    failure.len = (try std.fmt.bufPrint(&failure.path, "{s}/{s}", .{ sub, leaf })).len;
+    if (before.size != size) return error.ArchiveSizeMismatch;
+    const options: Io.Dir.CreateDirPathOpenOptions = .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true, .follow_symlinks = false } };
+    const root = try dst.dir.createDirPathOpen(io, "artifacts", options);
+    defer root.close(io);
+    const dir = if (bg) try root.createDirPathOpen(io, "bg", options) else root;
+    defer if (bg) dir.close(io);
+    try archives.copy(io, dir, leaf, input, size, remaining, meta_bytes);
+    errdefer dir.deleteFile(io, leaf) catch {};
+    const current = try s.openArchive(path);
+    defer current.close(io);
+    const after = try current.stat(io);
+    if (before.inode != after.inode or before.mtime.nanoseconds != after.mtime.nanoseconds or after.size != size) return error.ArchiveSizeMismatch;
+    if (bg) try fs.syncDir(root);
+    try fs.syncDir(dst.dir);
+    failure.len = 0;
 }
 
 const Scan = struct { end: u64, good: u64 };
@@ -695,7 +740,7 @@ pub fn openArchive(s: *const Session, path: []const u8) !Io.File {
     _ = m.BlobHash.parse(pair[1]) catch return error.InvalidArtifact;
     const artifacts = try s.dir.openDir(s.io, "artifacts", .{ .follow_symlinks = false });
     defer artifacts.close(s.io);
-    if (mem.startsWith(u8, path, "artifacts/bg/")) {
+    if (archives.isBackground(path)) {
         if (!mem.eql(u8, path["artifacts/bg/".len..], leaf) or !m.task.validHex(pair[1], 64) or pair[0].len == 0 or pair[0][0] == '0') return error.InvalidArtifact;
         for (pair[0]) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidArtifact;
         const bg = try artifacts.openDir(s.io, "bg", .{ .follow_symlinks = false });
@@ -763,7 +808,7 @@ pub fn editSummary(s: *const Session, id: m.NodeId) !m.EditSummary {
 fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
     if (batch.len == 0) return error.EmptyBatch;
     const pure = batch[0].kind == .background_result;
-    if (pure and batch.len > 4) return error.InvalidBatch;
+    if (pure and (batch.len > m.task.capacity or s.meta.role != .advisor)) return error.InvalidBatch;
     const base = s.nodes.items.len - batch.len;
     // Only closed records enter ends. Thus a result's parent is already
     // closed, without re-serializing the entire lineage for every result.
@@ -791,12 +836,12 @@ fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
             .background_result => |result| {
                 try result.validate();
                 const parent = batch[0].parent_id orelse return error.InvalidBatch;
-                if (!s.validOrigin(parent, result.origin_head, try m.task.Id.parse(result.id))) return error.InvalidBackground;
+                const id = try m.task.Id.parse(result.id);
+                if (id.epoch > @backingInt(s.meta.epoch) or !s.history.validOrigin(parent, result.origin_head, id)) return error.InvalidBackground;
                 if (i != 0 and !mem.eql(u8, batch[0].kind.background_result.branch_ref, result.branch_ref)) return error.InvalidBackground;
-                // Include earlier members of this same batch, even for IDs
-                // later removed from the editable projection.
-                var walk = s.tree().ancestors(n.parent_id.?);
-                while (try walk.next()) |prior| if (prior.kind == .background_result and mem.eql(u8, prior.kind.background_result.id, result.id)) return error.InvalidBackground;
+                const entry = try s.history.settled.getOrPut(s.gpa, result.id);
+                if (entry.found_existing) return error.InvalidBackground;
+                entry.value_ptr.* = batch[batch.len - 1].id;
             },
             .user_message => if (i + 1 == batch.len) return error.OpenTurn,
             .session_init => {},
@@ -827,6 +872,7 @@ fn ingest(s: *Session, record: *std.heap.ArenaAllocator, r: Record, line: []cons
     record.state = .init;
     try s.nodes.appendSlice(s.gpa, r.nodes);
     try s.checkNodes(r.nodes);
+    try s.history.add(s.gpa, r.nodes);
     try s.ends.append(s.gpa, r.nodes[r.nodes.len - 1].id);
 }
 
@@ -870,18 +916,49 @@ fn writeLine(s: *Session, line: []const u8, offset: u64) !void {
     try s.journal.sync(s.io);
 }
 
+fn checkMetaSize(meta: Meta) !void {
+    if (meta.pending_bg.len > m.task.capacity) return error.InvalidMeta;
+    var base = meta;
+    base.pending_bg = &.{};
+    var count: Io.Writer.Discarding = .init(&.{});
+    try std.json.Stringify.value(base, .{}, &count.writer);
+    if (count.fullCount() > c.max_bytes) return error.InvalidMeta;
+    for (meta.pending_bg) |p| {
+        var entry: Io.Writer.Discarding = .init(&.{});
+        try std.json.Stringify.value(p, .{}, &entry.writer);
+        if (entry.fullCount() >= 512) return error.InvalidMeta;
+    }
+}
+
+// Finish allocations before journal append, including the next resident metadata.
+const PreparedMeta = struct {
+    arena: std.heap.ArenaAllocator,
+    bytes: []const u8,
+    owned: Meta,
+
+    fn init(a: A, meta: Meta) !PreparedMeta {
+        try checkMetaSize(meta);
+        var arena = std.heap.ArenaAllocator.init(a);
+        errdefer arena.deinit();
+        const bytes = try std.json.Stringify.valueAlloc(arena.allocator(), meta, .{});
+        const owned = try std.json.parseFromSliceLeaky(Meta, arena.allocator(), bytes, .{});
+        return .{ .arena = arena, .bytes = bytes, .owned = owned };
+    }
+
+    fn install(prepared: *PreparedMeta, s: *Session) !void {
+        errdefer s.usable = false;
+        try fs.atomic(s.io, s.dir, "meta.json", prepared.bytes);
+        s.meta_mem.deinit();
+        s.meta_mem = prepared.arena;
+        prepared.arena.state = .init;
+        s.meta = prepared.owned;
+    }
+};
+
 fn writeMeta(s: *Session, meta: Meta) !void {
-    const bytes = try std.json.Stringify.valueAlloc(s.gpa, meta, .{});
-    defer s.gpa.free(bytes);
-    if (bytes.len > c.max_bytes) return error.InvalidMeta;
-    var fresh = std.heap.ArenaAllocator.init(s.gpa);
-    errdefer fresh.deinit();
-    const owned = try std.json.parseFromSliceLeaky(Meta, fresh.allocator(), bytes, .{ .allocate = .alloc_always });
-    errdefer s.usable = false;
-    try fs.atomic(s.io, s.dir, "meta.json", bytes);
-    s.meta_mem.deinit();
-    s.meta_mem = fresh;
-    s.meta = owned;
+    var prepared = try PreparedMeta.init(s.gpa, meta);
+    defer prepared.arena.deinit();
+    try prepared.install(s);
 }
 
 pub fn setStatus(s: *Session, state: std.meta.Tag(m.ProgramStatus)) !void {
@@ -900,15 +977,19 @@ fn publish(s: *Session, a: A, nodes: []const m.EventNode, proposed: Meta) !m.Bud
     const head = nodes[nodes.len - 1].id;
     const snap = try s.project(a, .{ .nodes = s.nodes.items, .pending = nodes }, head);
     if (!snap.closed) return error.OpenTurn;
-    if (snap.bytes.len + 128 * proposed.pending_bg.len > c.max_bytes) return error.ContextTooLarge;
-    const canon = try std.json.Stringify.valueAlloc(a, nodes, .{});
-    const h = m.BlobHash.of(canon);
+    if (!c.fitsPending(snap.bytes.len, proposed.pending_bg.len)) return error.ContextTooLarge;
+    const h = blk: {
+        const canon = try std.json.Stringify.valueAlloc(s.gpa, nodes, .{});
+        defer s.gpa.free(canon);
+        break :blk m.BlobHash.of(canon);
+    };
     const line = try std.json.Stringify.valueAlloc(a, .{ .hash = &h.hex(), .nodes = nodes }, .{});
     if (line.len > max_record) return error.RecordTooLarge;
     var next = proposed;
     next.record_tip = head;
     next.head = head;
-    const prepared = try s.preparePoint(a, next, snap);
+    var prepared = try PreparedMeta.init(s.gpa, try s.preparePoint(a, next, snap));
+    defer prepared.arena.deinit();
     // Validate and reserve before any journal write. On uncertain I/O, stop instead of retrying effects.
     errdefer s.usable = false;
     var record = std.heap.ArenaAllocator.init(s.gpa);
@@ -916,7 +997,8 @@ fn publish(s: *Session, a: A, nodes: []const m.EventNode, proposed: Meta) !m.Bud
     const offset = try s.journal.length(s.io);
     try s.ingest(&record, try Record.parse(record.allocator(), line), line, offset);
     try s.writeLine(line, offset);
-    try s.point(prepared, snap);
+    try prepared.install(s);
+    try fs.atomic(s.io, s.working, "context.jsonl", snap.bytes);
     return snap.budget;
 }
 
@@ -934,9 +1016,6 @@ fn preparePoint(s: *Session, a: A, meta: Meta, snap: c.WorkingSnapshot) !Meta {
     next.project(snap);
     next.context_hash = m.BlobHash.of(snap.bytes);
     next.clearIntents();
-    var count: Io.Writer.Discarding = .init(&.{});
-    try std.json.Stringify.value(next, .{}, &count.writer);
-    if (count.fullCount() > c.max_bytes) return error.InvalidMeta;
     return next;
 }
 
@@ -1051,7 +1130,7 @@ pub fn pendingIntents(s: *const Session, a: A) ![]const m.Intent {
 pub fn acknowledgeEffects(s: *Session) !usize {
     if (!s.usable) return error.ReopenRequired;
     if (s.active) return error.TurnActive;
-    for (s.local) |owner| if (owner != null) return error.TurnActive;
+    if (s.local.count() != 0) return error.TurnActive;
     const count = s.meta.intents.len + s.meta.pending_bg.len;
     if (count == 0) return 0;
     var next = s.meta;
@@ -1059,6 +1138,7 @@ pub fn acknowledgeEffects(s: *Session) !usize {
     next.clearIntents();
     next.pending_bg = &.{};
     try s.writeMeta(next);
+    archives.collect(s) catch {};
     return count;
 }
 
@@ -1266,70 +1346,69 @@ fn successful(nodes: []const m.EventNode, call: u16) bool {
     return false;
 }
 
-fn validOrigin(s: *const Session, head: m.NodeId, origin: m.NodeId, id: m.task.Id) bool {
-    if (!s.recordEnd(origin) or origin == .root) return false;
-    var walk = s.tree().ancestors(head);
-    while (walk.next() catch return false) |node| if (node.id == origin) {
-        const i = std.sort.binarySearch(m.NodeId, s.ends.items, origin, orderId).?;
-        return successful(s.nodes.items[@backingInt(s.ends.items[i - 1]) + 1 .. @backingInt(origin) + 1], id.call);
-    };
-    return false;
-}
-
-fn validatePending(s: *const Session) !void {
+fn validatePending(s: *const Session, a: A) !void {
     const meta = s.meta;
-    if (meta.pending_bg.len > 4) return error.InvalidMeta;
-    for (meta.pending_bg, 0..) |p, i| {
+    var ids = std.StringHashMap(void).init(a);
+    var slots = std.AutoHashMap(u32, void).init(a);
+    for (meta.pending_bg) |p| {
         const id = m.task.Id.parse(p.id) catch return error.InvalidMeta;
-        if (meta.role != .advisor or p.slot >= 4 or p.origin_epoch != id.epoch or p.origin_epoch > @backingInt(meta.epoch)) return error.InvalidMeta;
+        if (meta.role != .advisor or p.slot >= m.task.capacity or p.origin_epoch != id.epoch or p.origin_epoch > @backingInt(meta.epoch)) return error.InvalidMeta;
         if (!m.task.validBranch(p.branch) or !mem.eql(u8, p.branch, meta.branch) or !m.task.validHex(p.command_sha256, 64)) return error.InvalidMeta;
-        if (p.timeout_s == 0 or p.timeout_s > 86400 or !s.boundary(p.origin_head) or !s.validOrigin(meta.head, p.origin_head, id)) return error.InvalidMeta;
-        for (meta.pending_bg[0..i]) |prev| if (prev.slot == p.slot or mem.eql(u8, prev.id, p.id)) return error.InvalidMeta;
-        for (s.ends.items, 0..) |end, j| if (s.boundary(end) and s.nodes.items[@backingInt(end)].kind == .background_result) {
-            for (s.nodes.items[@backingInt(s.ends.items[j - 1]) + 1 .. @backingInt(end) + 1]) |n| if (mem.eql(u8, n.kind.background_result.id, p.id)) return error.InvalidMeta;
-        };
+        if (p.timeout_s == 0 or p.timeout_s > 86400 or !meta.published(p.origin_head) or !s.history.validOrigin(meta.head, p.origin_head, id)) return error.InvalidMeta;
+        if ((try ids.getOrPut(p.id)).found_existing or (try slots.getOrPut(p.slot)).found_existing) return error.InvalidMeta;
+        // A complete settlement past the watermark is still an unresolved effect.
+        if (s.history.settled.get(p.id)) |end| if (meta.published(end)) return error.InvalidMeta;
     }
 }
 
 pub fn unknown(s: *const Session) bool {
     if (!s.active and s.meta.intents.len != 0) return true;
-    for (s.meta.pending_bg) |p| if (!p.matches(s.local[p.slot] orelse return true)) return true;
+    for (s.meta.pending_bg) |p| if (!p.matches(s.local.get(p.slot) orelse return true)) return true;
     return false;
 }
 
 /// Only after publication, with all slot memory prepared. Never reconstructed by recover().
 pub fn claim(s: *Session, token: m.task.Token) void {
-    std.debug.assert(s.local[token.slot] == null);
-    for (s.meta.pending_bg) |p| if (p.matches(token)) {
-        s.local[token.slot] = token;
-        return;
-    };
-    unreachable;
+    const p = s.meta.pending_bg[findSlot(s.meta.pending_bg, token.slot) orelse unreachable];
+    std.debug.assert(p.matches(token));
+    s.local.putAssumeCapacityNoClobber(token.slot, token);
 }
 
-fn bit(slot: u8) u4 {
-    return @as(u4, 1) << @intCast(slot);
+fn lessSlot(_: void, lhs: PendingBg, rhs: PendingBg) bool {
+    return lhs.slot < rhs.slot;
 }
 
-fn plan(s: *const Session, a: A, delta: Delta, nodes: []const m.EventNode) ![]const PendingBg {
-    if (delta.new.len == 0 and delta.cancel == 0) return s.meta.pending_bg;
-    if (nodes[nodes.len - 1].kind != .tool_exec) return error.InvalidTask;
-    if (s.meta.role != .advisor or !m.task.validBranch(s.meta.branch) or delta.new.len > 4 - s.meta.pending_bg.len) return error.InvalidTask;
-    var cancel = delta.cancel;
-    var slots: [4]?PendingBg = @splat(null);
-    for (s.meta.pending_bg) |p| {
-        slots[p.slot] = p;
-        if (cancel & bit(p.slot) != 0) slots[p.slot].?.cancel_requested = true;
-        cancel &= ~bit(p.slot);
+fn findSlot(pending: []const PendingBg, slot: u32) ?usize {
+    return std.sort.binarySearch(PendingBg, pending, slot, struct {
+        fn order(key: u32, p: PendingBg) std.math.Order {
+            return std.math.order(key, p.slot);
+        }
+    }.order);
+}
+
+fn cancelSlots(pending: []PendingBg, slots: []const u32) !void {
+    for (slots) |slot| {
+        const i = findSlot(pending, slot) orelse return error.InvalidTask;
+        pending[i].cancel_requested = true;
     }
-    if (cancel != 0) return error.InvalidTask;
-    for (delta.new) |r| {
+}
+
+fn plan(s: *Session, a: A, delta: Delta, nodes: []const m.EventNode) ![]const PendingBg {
+    if (delta.new.len == 0 and delta.cancel.len == 0) return s.meta.pending_bg;
+    const old = s.meta.pending_bg;
+    if (nodes[nodes.len - 1].kind != .tool_exec or s.meta.role != .advisor or !m.task.validBranch(s.meta.branch)) return error.InvalidTask;
+    if (delta.new.len > m.task.max_batch or delta.new.len > m.task.capacity - old.len or delta.cancel.len > m.task.max_batch - delta.new.len) return error.InvalidTask;
+    const pending = try a.alloc(PendingBg, old.len + delta.new.len);
+    @memcpy(pending[0..old.len], old);
+    try cancelSlots(pending[0..old.len], delta.cancel);
+    var ids = std.StringHashMap(void).init(a);
+    try ids.ensureTotalCapacity(@intCast(pending.len));
+    for (old) |p| try ids.putNoClobber(p.id, {});
+    for (delta.new, pending[old.len..]) |r, *p| {
         const id = try m.task.Id.parse(r.id);
-        if (r.slot >= 4 or slots[r.slot] != null or id.epoch != @backingInt(s.meta.epoch) or r.timeout_s < 1 or r.timeout_s > 86400 or !successful(nodes, id.call)) return error.InvalidTask;
-        for (slots) |maybe| if (maybe) |p| {
-            if (mem.eql(u8, p.id, r.id)) return error.InvalidTask;
-        };
-        slots[r.slot] = .{
+        if (r.slot >= m.task.capacity or id.epoch != @backingInt(s.meta.epoch) or r.timeout_s < 1 or r.timeout_s > 86400 or !successful(nodes, id.call)) return error.InvalidTask;
+        if ((try ids.getOrPut(r.id)).found_existing or s.history.settled.contains(r.id)) return error.InvalidTask;
+        p.* = .{
             .slot = r.slot,
             .id = r.id,
             .origin_epoch = id.epoch,
@@ -1340,21 +1419,20 @@ fn plan(s: *const Session, a: A, delta: Delta, nodes: []const m.EventNode) ![]co
             .cancel_requested = false,
         };
     }
-    var pending: std.ArrayList(PendingBg) = .empty;
-    for (slots) |maybe| if (maybe) |p| try pending.append(a, p);
-    return pending.items;
+    mem.sortUnstable(PendingBg, pending, {}, lessSlot);
+    for (pending[1..], pending[0 .. pending.len - 1]) |p, prev| if (p.slot == prev.slot) return error.InvalidTask;
+    try s.local.ensureTotalCapacity(s.gpa, @intCast(pending.len));
+    return pending;
 }
 
-pub fn markCancel(s: *Session, mask: u4) !void {
+pub fn markCancel(s: *Session, slots: []const u32) !void {
     if (!s.usable) return error.ReopenRequired;
     if (s.unknown()) return error.EffectsUnknown;
-    var buf: [4]PendingBg = undefined;
     var next = s.meta;
-    for (next.pending_bg, 0..) |p, i| {
-        buf[i] = p;
-        if (mask & bit(p.slot) != 0) buf[i].cancel_requested = true;
-    }
-    next.pending_bg = buf[0..next.pending_bg.len];
+    const pending = try s.gpa.dupe(PendingBg, next.pending_bg);
+    defer s.gpa.free(pending);
+    try cancelSlots(pending, slots);
+    next.pending_bg = pending;
     try s.writeMeta(next);
 }
 
@@ -1363,7 +1441,7 @@ pub fn commitBackground(s: *Session, results: []const Settlement, trip: bool) !m
     if (!s.usable) return error.ReopenRequired;
     if (s.active) return error.TurnActive;
     if (s.unknown() or s.meta.intents.len != 0) return error.EffectsUnknown;
-    if (results.len == 0 or results.len > 4) return error.InvalidBatch;
+    if (results.len == 0 or results.len > m.task.capacity) return error.InvalidBatch;
     var ar = std.heap.ArenaAllocator.init(s.gpa);
     defer ar.deinit();
     const a = ar.allocator();
@@ -1371,14 +1449,21 @@ pub fn commitBackground(s: *Session, results: []const Settlement, trip: bool) !m
     var pending: std.ArrayList(PendingBg) = .empty;
     var parent = s.meta.head;
     const now = Io.Clock.real.now(s.io).toMilliseconds();
-    for (0..4) |slot| for (s.meta.pending_bg) |p| {
-        if (p.slot != slot) continue;
-        for (results) |settled| {
-            if (settled.token.slot != slot) continue;
+    var by_slot = std.AutoHashMap(u32, *const Settlement).init(a);
+    try by_slot.ensureTotalCapacity(@intCast(results.len));
+    for (results) |*item| {
+        const entry = try by_slot.getOrPut(item.token.slot);
+        if (entry.found_existing) return error.InvalidBackground;
+        entry.value_ptr.* = item;
+    }
+    try nodes.ensureTotalCapacityPrecise(a, results.len);
+    try pending.ensureTotalCapacityPrecise(a, s.meta.pending_bg.len -| results.len);
+    for (s.meta.pending_bg) |p| {
+        if (by_slot.get(p.slot)) |settled| {
             const r = settled.result;
-            if (!std.meta.eql(s.local[slot].?, settled.token) or !mem.eql(u8, p.id, r.id) or p.origin_head != r.origin_head) return error.InvalidBackground;
+            if (!std.meta.eql(s.local.get(p.slot).?, settled.token) or !mem.eql(u8, p.id, r.id) or p.origin_head != r.origin_head) return error.InvalidBackground;
             if (!mem.eql(u8, r.branch_ref, &m.BlobHash.of(s.meta.branch).hex()) or !mem.eql(u8, s.meta.branch, p.branch)) return error.InvalidBackground;
-            if (!s.validOrigin(s.meta.head, p.origin_head, try m.task.Id.parse(r.id))) return error.InvalidBackground;
+            if (!s.history.validOrigin(s.meta.head, p.origin_head, try m.task.Id.parse(r.id))) return error.InvalidBackground;
             try r.validate();
             const id: m.NodeId = @fromBackingInt(@intCast(s.nodes.items.len + nodes.items.len));
             try nodes.append(a, .{
@@ -1388,15 +1473,15 @@ pub fn commitBackground(s: *Session, results: []const Settlement, trip: bool) !m
                 .kind = .{ .background_result = r },
             });
             parent = id;
-            break;
         } else try pending.append(a, p);
-    };
+    }
     if (nodes.items.len != results.len) return error.InvalidBackground;
     var next = s.meta;
     next.pending_bg = pending.items;
     if (trip) next.auto_tripped = true;
     const budget = try s.publish(a, nodes.items, next);
-    for (results) |settled| s.local[settled.token.slot] = null;
+    for (results) |settled| _ = s.local.remove(settled.token.slot);
+    if (s.local.count() == 0) s.local.clearAndFree(s.gpa);
     return budget;
 }
 

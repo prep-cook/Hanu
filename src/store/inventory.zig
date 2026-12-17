@@ -45,7 +45,7 @@ pub const Salvage = struct {
     }
 };
 
-const max_record = 64 * 1024 * 1024;
+const max_record = S.max_record;
 
 pub fn read(a: A, io: Io, dir: Io.Dir) !Salvage {
     var sv = try peek(a, io, dir);

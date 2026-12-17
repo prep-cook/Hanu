@@ -1286,22 +1286,22 @@ test "invalid pending metadata fails before repairing the tail" {
     for (0..10) |case| {
         var p = orig;
         switch (case) {
-            0 => p.slot = 4,
+            0 => p.slot = m.task.capacity,
             1 => p.branch = "other",
             2 => p.command_sha256 = "BAD",
             3 => p.origin_epoch = 3,
             4 => p.timeout_s = 0,
             5 => p.origin_head = .root,
             6 => p.id = "bg-2-2-1",
-            7, 8, 9 => {},
+            7, 8 => {},
+            9 => p.timeout_s = 86401,
             else => unreachable,
         }
-        var many: [5]S.PendingBg = @splat(p);
+        var many: [2]S.PendingBg = @splat(p);
         if (case == 7) many[1].id = "bg-2-1-2"; // only slot collides
         if (case == 8) many[1].slot = 1; // only ID collides
         meta.pending_bg = many[0..switch (case) {
             7, 8 => @as(usize, 2),
-            9 => 5,
             else => 1,
         }];
         try tmp.dir.writeFile(t.io, .{ .sub_path = "meta.json", .data = try std.json.Stringify.valueAlloc(a, meta, .{}) });
@@ -1354,7 +1354,7 @@ test "authorization is the ordered parent projection; deleting a result survives
     try t.expectEqual(0, (try s.snapshot(a)).background.len);
 }
 
-test "pending reserves 128 bytes even on edit fallback and keeps capacity for real settlement" {
+test "pending reserves 82 bytes even on edit fallback and keeps capacity for real settlement" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -1368,7 +1368,7 @@ test "pending reserves 128 bytes even on edit fallback and keeps capacity for re
     const empty = [_]m.NodeKind{.{ .model_turn = .{} }};
     const overhead = "{\"kind\":\"assistant\",\"text\":\"\"}\n".len;
     const g = try s.begin(a, .human);
-    const draft = try a.alloc(u8, m.context.max_bytes - overhead - 127);
+    const draft = try a.alloc(u8, m.context.max_bytes - overhead - 81);
     const prefix = "{\"kind\":\"note\",\"text\":\"";
     const suffix = "\"}\n";
     @memset(draft, 'x');
@@ -1381,13 +1381,13 @@ test "pending reserves 128 bytes even on edit fallback and keeps capacity for re
     try t.expectEqual(1, s.meta.pending_bg.len);
     const resealed = try s.snapshot(a);
     try t.expect(std.mem.startsWith(u8, resealed.bytes, snap.bytes));
-    const data = try a.alloc(u8, m.context.max_bytes - resealed.bytes.len - overhead - 127);
+    const data = try a.alloc(u8, m.context.max_bytes - resealed.bytes.len - overhead - 81);
     @memset(data, 'x');
     const too_big = [_]m.NodeKind{.{ .model_turn = .{ .assistant_text = data } }};
     try t.expectError(error.ContextTooLarge, s.commit(try s.begin(a, .human), &too_big, 0));
     try t.expect(s.meta.head == fallback.head and !s.active);
     _ = try s.commit(try s.begin(a, .human), &.{.{ .model_turn = .{ .assistant_text = data[0 .. data.len - 1] } }}, 1);
-    try t.expectEqual(m.context.max_bytes - 128, (try s.snapshot(a)).bytes.len);
+    try t.expectEqual(m.context.max_bytes - 82, (try s.snapshot(a)).bytes.len);
     try finish(&s, token);
     try t.expect(s.meta.pending_bg.len == 0 and (try s.snapshot(a)).bytes.len <= m.context.max_bytes);
 }
@@ -1407,7 +1407,7 @@ test "handoff state inode lock, strict typed files, sealed and replaced paths" {
     const watch = &.{ "watch", "--timeout-s", "60", "--", "echo hi" };
     try t.expectError(error.TaskUnavailable, S.Handoff.cli(a, t.io, &env, ls, &out));
     for (0..8) |case| {
-        const h = try S.Handoff.create(a, t.io, s.working, .initial, 1, if (case == 0) 1 else 64, &.{});
+        const h = try S.Handoff.create(a, t.io, s.working, .initial, 1, if (case == 0) 1 else 64, &.{}, .{});
         defer h.close();
         try env.put("HANU_TASK_STATE", h.state_path);
         try env.put("HANU_TASK_STAGING", h.staging_path);
@@ -1457,7 +1457,7 @@ test "failed stdout rolls back watch and cancel under the state lock" {
     var env = std.process.Environ.Map.init(a);
     const watch = &.{ "watch", "--timeout-s", "60", "--", "true" };
     for ([_]bool{ false, true }) |cancel| {
-        const h = try S.Handoff.create(a, t.io, s.working, .initial, 1, 64, &.{});
+        const h = try S.Handoff.create(a, t.io, s.working, .initial, 1, 64, &.{}, .{});
         defer h.close();
         try env.put("HANU_TASK_STATE", h.state_path);
         try env.put("HANU_TASK_STAGING", h.staging_path);
@@ -1483,7 +1483,7 @@ test "handoff and archive allow inherited setgid only on private directories" {
     defer s.close();
     try s.working.setPermissions(t.io, .fromMode(0o2700));
     try s.dir.setPermissions(t.io, .fromMode(0o2700));
-    const h = try S.Handoff.create(a, t.io, s.working, .initial, 1, 64, &.{});
+    const h = try S.Handoff.create(a, t.io, s.working, .initial, 1, 64, &.{}, .{});
     defer h.close();
     const f = try S.createBackgroundArchive(t.io, s.dir, task_id);
     defer f.close(t.io);
@@ -1686,7 +1686,7 @@ test "settlement publishes the latch with the head; only trusted complete human 
     }
 }
 
-test "100 interleaved registrations, cancellations and settlements reuse only four slots" {
+test "100 interleaved registrations, cancellations and settlements reuse five slots" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
@@ -1695,15 +1695,15 @@ test "100 interleaved registrations, cancellations and settlements reuse only fo
     defer lifetime.deinit();
     const branch = m.BlobHash.of("main");
     const hex = branch.hex();
-    var receipts: [4]S.Settlement = undefined;
+    const receipts = try lifetime.allocator().alloc(S.Settlement, 5);
     var ids = std.StringHashMap(void).init(lifetime.allocator());
-    // Fill four, settle the oldest, then register in that slot while the other three stay live.
-    for (0..103) |i| {
+    // Fill five, settle the oldest, then register in that slot while the other four stay live.
+    for (0..104) |i| {
         var ar = std.heap.ArenaAllocator.init(t.allocator);
         defer ar.deinit();
         const a = ar.allocator();
         if (i < 100) {
-            const slot: u8 = @intCast(i % 4);
+            const slot: u32 = @intCast(i % 5);
             var g = try s.begin(a, .human);
             const id = try lifetime.allocator().print("bg-{d}-1-1", .{@backingInt(g.epoch)});
             try ids.putNoClobber(id, {});
@@ -1725,7 +1725,7 @@ test "100 interleaved registrations, cancellations and settlements reuse only fo
                 .generation = i + 1,
             };
             s.claim(token);
-            if (i >= 4) try t.expectError(error.InvalidBackground, s.commitBackground(&.{receipts[slot]}, false));
+            if (i >= 5) try t.expectError(error.InvalidBackground, s.commitBackground(&.{receipts[slot]}, false));
             receipts[slot] = .{ .token = token, .result = .{
                 .id = id,
                 .origin_head = reg.head,
@@ -1738,12 +1738,12 @@ test "100 interleaved registrations, cancellations and settlements reuse only fo
                 .archive = null,
                 .log_incomplete = false,
             } };
-            try t.expectEqual(@min(4, i + 1), s.meta.pending_bg.len);
+            try t.expectEqual(@min(5, i + 1), s.meta.pending_bg.len);
         }
-        if (i < 3) continue;
-        const slot: u2 = @intCast((i - 3) % 4);
+        if (i < 4) continue;
+        const slot: u32 = @intCast((i - 4) % 5);
         const count = s.meta.pending_bg.len;
-        try s.markCancel(@as(u4, 1) << slot);
+        try s.markCancel(&.{slot});
         try t.expectEqual(count, s.meta.pending_bg.len);
         for (s.meta.pending_bg) |pending| try t.expectEqual(pending.slot == slot, pending.cancel_requested);
         var receipt = receipts[slot];
@@ -1756,7 +1756,7 @@ test "100 interleaved registrations, cancellations and settlements reuse only fo
         try t.expectEqual(count - 1, s.meta.pending_bg.len);
         try t.expectEqual(receipt.result.status, (try s.tree().get(s.meta.head)).kind.background_result.status);
         try t.expectError(error.InvalidBackground, s.commitBackground(&.{receipt}, false));
-        try t.expect(s.local[slot] == null and !s.unknown());
+        try t.expect(s.local.get(slot) == null and !s.unknown());
     }
     try t.expectEqual(0, s.meta.pending_bg.len);
     try t.expectEqual(100, ids.count());
@@ -1900,6 +1900,7 @@ test "fork identifies a short archive and refuses a missing blob" {
     var failure: S.ForkFailure = .{};
     try t.expectError(error.ArchiveSizeMismatch, S.fork(t.allocator, t.io, src, "source", dst, &failure));
     try t.expectEqualStrings(path, failure.path[0..failure.len]);
+    try t.expectError(error.FileNotFound, dst.access(t.io, path, .{}));
     try s.blobs.deleteFile(t.io, &h.hex());
     const other = try tmp.dir.createDirPathOpen(t.io, "other", .{});
     defer other.close(t.io);
@@ -2474,4 +2475,237 @@ test "turn files reread rejects a mixed record of the same length and annotation
     try tmp.dir.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = mixed });
     try t.expectEqual(head, (try S.Record.parse(a, mixed[cut..])).turn_files.?.head);
     try t.expectError(error.JournalChanged, s.turnFiles(a, head));
+}
+
+test "S1 accepts five registrations and recovers disarmed" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
+        defer s.close();
+        var g = try s.begin(a, .human);
+        const call: m.Call = .{ .call_id = "five", .args = .{ .command = "watch" } };
+        try s.markIntent(g, .{ .call_id = call.call_id });
+        const regs = try a.alloc(S.Registration, 5);
+        for (regs, 1..) |*r, i| r.* = .{ .slot = @intCast(5 - i), .id = try a.print("bg-2-1-{d}", .{i}), .timeout_s = 1, .command_hash = m.BlobHash.of("watch") };
+        g.background = .{ .new = regs };
+        _ = try s.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{call} } }, .{ .tool_exec = .{ .call_id = call.call_id, .exit_code = 0 } } }, 1);
+        for (s.meta.pending_bg, 0..) |p, i| try t.expectEqual(i, p.slot);
+    }
+    var restored = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
+    defer restored.close();
+    try t.expect(restored.unknown());
+    try t.expectEqual(5, try restored.acknowledgeEffects());
+}
+
+test "S1 exclusive GC protects pending archives until ack" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var buf: [128]u8 = undefined;
+    const path = try m.task.archivePath(&buf, task_id);
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
+        defer s.close();
+        _ = try register(&s, ar.allocator(), null);
+        (try S.createBackgroundArchive(t.io, s.dir, task_id)).close(t.io);
+        (try S.createBackgroundArchive(t.io, s.dir, "bg-2-1-2")).close(t.io);
+    }
+    var other: [128]u8 = undefined;
+    const orphan = try m.task.archivePath(&other, "bg-2-1-2");
+    try S.verify(t.allocator, t.io, tmp.dir);
+    try tmp.dir.access(t.io, orphan, .{});
+    var restored = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
+    defer restored.close();
+    try tmp.dir.access(t.io, path, .{});
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, orphan, .{}));
+    _ = try restored.acknowledgeEffects();
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, path, .{}));
+}
+
+test "S1 metadata ceiling and one over" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
+    defer s.close();
+    var meta = s.meta;
+    const pending = try a.alloc(S.PendingBg, 65537);
+    const hash = m.BlobHash.of("job").hex();
+    for (pending, 0..) |*p, i| {
+        const epoch = std.math.maxInt(u64) - i;
+        p.* = .{ .slot = @intCast(i), .id = try a.print("bg-{d}-1024-16", .{epoch}), .origin_epoch = epoch, .origin_head = @fromBackingInt(std.math.maxInt(u64)), .branch = &@as([96]u8, @splat('b')), .timeout_s = 86400, .command_sha256 = &hash, .cancel_requested = false };
+    }
+    for ([_]usize{ 65536, 65537 }) |n| {
+        meta.pending_bg = pending[0..n];
+        const bytes = try std.json.Stringify.valueAlloc(a, meta, .{});
+        try t.expect(bytes.len > m.context.max_bytes and bytes.len <= 40 * 1024 * 1024);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "meta.json", .data = bytes });
+        var read = std.heap.ArenaAllocator.init(t.allocator);
+        defer read.deinit();
+        const result = S.readMeta(read.allocator(), t.io, tmp.dir);
+        if (n == 65536) {
+            try t.expectEqual(n, (try result).pending_bg.len);
+            const sv = try S.inventory.peek(read.allocator(), t.io, tmp.dir);
+            try t.expectEqual(n, sv.meta.?.pending_bg.len);
+            const exported = try S.inventory.exportOf(read.allocator(), "test", &sv);
+            try t.expect(exported.meta_error == null);
+        } else try t.expectError(error.InvalidMeta, result);
+    }
+}
+
+test "S1 synthetic reverse pure batch fits journal and projection at ceiling" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const count = 65536;
+    const branch = m.BlobHash.of("main");
+    const hex = branch.hex();
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
+        defer s.close();
+        const origin = try register(&s, a, null);
+        const pending = try a.alloc(S.PendingBg, count);
+        const receipts = try a.alloc(S.Settlement, count + 1);
+        // Share one checked origin to isolate settlement scaling from foreground turns.
+        s.meta.epoch = @fromBackingInt(std.math.maxInt(u64) - 2);
+        try s.local.ensureTotalCapacity(t.allocator, count);
+        for (pending, 0..) |*p, i| {
+            const epoch = @backingInt(s.meta.epoch) - i;
+            const id = try a.print("bg-{d}-1-16", .{epoch});
+            p.* = s.meta.pending_bg[0];
+            p.slot = @intCast(i);
+            p.id = id;
+            p.origin_epoch = epoch;
+            var token = origin;
+            token.slot = p.slot;
+            token.id = m.BlobHash.of(id);
+            var path: [128]u8 = undefined;
+            receipts[count - 1 - i] = .{ .token = token, .result = .{ .id = id, .origin_head = origin.origin_head, .branch_ref = &hex, .status = .exited, .exit_code = 255, .duration_ms = std.math.maxInt(u64), .observed_bytes = std.math.maxInt(u64), .saved_bytes = m.task.max_saved, .archive = try a.dupe(u8, try m.task.archivePath(&path, id)), .log_incomplete = true } };
+        }
+        s.meta.pending_bg = pending;
+        for (receipts[0..count]) |item| s.claim(item.token);
+        const before = try s.journal.length(t.io);
+        try t.expectError(error.InvalidBatch, s.commitBackground(receipts, false));
+        try t.expectEqual(before, try s.journal.length(t.io));
+        const budget = try s.commitBackground(receipts[0..count], false);
+        try t.expect(budget.file.bytes <= count * 82 + 4096);
+        try t.expect(try s.journal.length(t.io) - before <= count * 962 + 1024);
+        try t.expectEqualStrings(pending[count - 1].id, s.nodes.items[s.nodes.items.len - 1].kind.background_result.id);
+        try t.expectEqual(0, s.local.count());
+    }
+    try S.verify(t.allocator, t.io, tmp.dir);
+}
+
+test "S1 raw metadata cannot borrow pending space for padding" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
+    defer s.close();
+    _ = try register(&s, a, null);
+    const raw = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
+    const at = std.mem.find(u8, raw, "\"slot\"").?;
+    const pad = try a.alloc(u8, m.context.max_bytes);
+    @memset(pad, ' ');
+    for ([_][]const u8{ try std.mem.concat(a, u8, &.{ raw[0..at], pad[0..512], raw[at..] }), try std.mem.concat(a, u8, &.{ raw, pad }) }) |bad| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "meta.json", .data = bad });
+        try t.expectError(error.InvalidMeta, S.readMeta(a, t.io, tmp.dir));
+    }
+}
+
+test "S1 257 registrations claim the highest sparse slot and cancel across calls" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
+        defer s.close();
+        const regs = try a.alloc(S.Registration, 16);
+        for (0..17) |batch| {
+            var g = try s.begin(a, .human);
+            const call: m.Call = .{ .call_id = try a.print("reg-{d}", .{batch}), .args = .{ .command = "watch" } };
+            try s.markIntent(g, .{ .call_id = call.call_id });
+            const group = regs[0..if (batch == 16) @as(usize, 1) else 16];
+            for (group, 0..) |*r, i| r.* = .{
+                .slot = if (batch == 0 and i == 0) 65535 else @intCast(batch * 16 + i),
+                .id = try a.print("bg-{d}-1-{d}", .{ @backingInt(g.epoch), i + 1 }),
+                .timeout_s = 86400,
+                .command_hash = m.BlobHash.of("job"),
+            };
+            g.background = .{ .new = group, .cancel = if (batch == 16) &.{65535} else &.{} };
+            const result = try s.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{call} } }, .{ .tool_exec = .{ .call_id = call.call_id, .exit_code = 0 } } }, 1);
+            for (group) |r| s.claim(.{ .slot = r.slot, .generation = r.slot, .control = 1, .origin_head = result.head, .branch = m.BlobHash.of("main"), .id = m.BlobHash.of(r.id) });
+        }
+        try t.expectEqual(257, s.meta.pending_bg.len);
+        try t.expect(s.meta.pending_bg[256].cancel_requested and !s.unknown());
+        try t.expectError(error.InvalidTask, s.markCancel(&.{ 256, 65536 }));
+        try t.expect(!s.meta.pending_bg[255].cancel_requested);
+        try s.markCancel(&.{256});
+    }
+    var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
+    defer s.close();
+    try t.expect(s.unknown() and s.meta.pending_bg[255].cancel_requested);
+    try t.expectEqual(257, try s.acknowledgeEffects());
+}
+test "S1 preserve any published spill_path that openArchive resolves" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var buf: [128]u8 = undefined;
+    const path = try m.task.archivePath(&buf, task_id);
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
+        defer s.close();
+        (try S.createBackgroundArchive(t.io, s.dir, task_id)).close(t.io);
+        const g = try s.begin(a, .human);
+        try s.markIntent(g, .{ .call_id = "call" });
+        _ = try s.commit(g, &.{
+            .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "call", .args = .{ .command = "true" } }} } },
+            .{ .tool_exec = .{ .call_id = "call", .exit_code = 0, .spill_path = path, .total_bytes = 0 } },
+        }, 1);
+        (try s.openArchive(path)).close(t.io);
+    }
+    var restored = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
+    defer restored.close();
+    (try restored.openArchive(path)).close(t.io);
+}
+
+test "S1 GC defers uncertain intent archives and leaves unrelated entries alone" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var buf: [128]u8 = undefined;
+    const path = try m.task.archivePath(&buf, task_id);
+    const link = try a.print("artifacts/2-{s}.log", .{m.BlobHash.of("link").hex()});
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
+        defer s.close();
+        try s.markIntent(try s.begin(a, .human), .{ .call_id = "unfinished" });
+        (try S.createBackgroundArchive(t.io, s.dir, task_id)).close(t.io);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "artifacts/notes.log", .data = "keep" });
+        try tmp.dir.symLink(t.io, "notes.log", link, .{});
+    }
+    var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
+    defer s.close();
+    try tmp.dir.access(t.io, path, .{});
+    _ = try s.acknowledgeEffects();
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, path, .{}));
+    try tmp.dir.access(t.io, link, .{});
 }
