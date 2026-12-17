@@ -13,9 +13,9 @@ const Overlay = @import("overlays.zig");
 const input = @import("input.zig");
 const Region = @import("region.zig");
 const slash = @import("slash.zig");
-const i18n = @import("i18n.zig");
 const Todo = @import("todo.zig");
 const Sessions = @import("sessions.zig");
+const i18n = @import("i18n.zig");
 const Usage = @import("usage.zig");
 const kit = @import("ui.zig");
 const cells = @import("cells.zig");
@@ -760,11 +760,8 @@ fn submit(s: *App, raw: []const u8) !void {
     } else if (std.mem.eql(u8, line, "/help")) {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        var help: Overlay = .{ .a = s.a, .kind = .help, .view = &s.view };
-        errdefer help.deinit();
-        try help.body.replace(s.a, i18n.of(s.view.lang).help);
         s.closeOverlay();
-        s.overlay = help;
+        s.overlay = Overlay.help(s.a, &s.view);
     } else if (std.mem.eql(u8, line, "/image") or std.mem.startsWith(u8, line, "/image ")) {
         const path = std.mem.trim(u8, line[6..], " ");
         if (path.len == 0 or std.mem.findScalar(u8, path, '\n') != null) return s.note("Usage: /image PATH (local file)");
@@ -3160,24 +3157,25 @@ test "Ctrl-click reads stable painted links across view, overlay, frame reset an
     try app.overlay.?.render(frame.allocator(), w, app.view.palette());
     try vx.render(&out.writer);
     _ = frame.reset(.free_all);
-    const left = w.readCell(0, 2).?;
+    // The text starts in the margin's next column.
+    const left = w.readCell(2, 2).?;
     try t.expectEqualStrings("http://a.test/long/wrapped", left.link.uri);
-    try t.expectEqualStrings(left.link.params, w.readCell(1, 3).?.link.params);
+    try t.expectEqualStrings(left.link.params, w.readCell(3, 3).?.link.params);
     try t.expectEqual(app.view.palette().link, left.style.fg);
     try t.expectEqual(.single, left.style.ul_style);
-    try t.expectEqualStrings(url, w.readCell(19, 10).?.link.uri);
-    try t.expectEqualStrings("", w.readCell(19, 11).?.link.uri);
+    try t.expectEqualStrings(url, w.readCell(10, 10).?.link.uri);
+    try t.expectEqualStrings("", w.readCell(10, 11).?.link.uri);
     const last = std.mem.findLast(u8, out.written(), "\x1b]8;").?;
     try t.expect(std.mem.startsWith(u8, out.written()[last..], v.ctlseqs.osc8_clear));
-    try app.decoder.feed(&app, "\x1b[<16;20;11M");
+    try app.decoder.feed(&app, "\x1b[<16;11;11M");
     const copied = try proto.clipboard(a, url);
     defer a.free(copied);
     try t.expectEqualStrings(copied, app.view.pending.items);
     app.closeOverlay();
-    try t.expectEqualStrings(url, w.readCell(19, 10).?.link.uri);
+    try t.expectEqualStrings(url, w.readCell(10, 10).?.link.uri);
     try app.view.render(frame.allocator(), w, &.{});
     try vx.render(&out.writer);
-    try t.expectEqualStrings("", w.readCell(19, 10).?.link.uri);
+    try t.expectEqualStrings("", w.readCell(10, 10).?.link.uri);
 }
 
 test "local copy completes, chooses last complete fence or raw Bash, rejects oversize and misses" {
@@ -3666,9 +3664,10 @@ test "background pager shares copy and mouse selection but never binds a Bash ca
     try t.expectEqualStrings(try proto.clipboard(a, text), s.view.pending.items);
     s.view.pending.clearRetainingCapacity();
     const y = o.selection.port.y;
+    // From the margin to the fourth text column, two columns in.
     _ = try o.mouse(.{ .row = y, .col = 0, .kind = .press, .button = .left });
-    _ = try o.mouse(.{ .row = y, .col = 3, .kind = .drag, .button = .left });
-    _ = try o.mouse(.{ .row = y, .col = 3, .kind = .release, .button = .left });
+    _ = try o.mouse(.{ .row = y, .col = 5, .kind = .drag, .button = .left });
+    _ = try o.mouse(.{ .row = y, .col = 5, .kind = .release, .button = .left });
     try t.expectEqualStrings(try proto.clipboard(a, "data"), s.view.pending.items);
     try s.decoder.feed(&s, "q");
     try s.submit("/pager\t ");

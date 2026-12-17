@@ -68,7 +68,7 @@ def main():
         assert re.search(r'✓ read the old exporter +[1-9]\d*s$', rows[0]), rows
         assert re.search(r'✓ write exporter tests +[1-9]\d*s$', rows[1]), rows
         assert re.search(r'▸ implement +now +[1-9]\d*s$', rows[2]), rows
-        assert lines[-1].startswith(' 1-9 jump · enter open · o follow') and lines[-1].endswith(' esc'), lines[-1]
+        assert lines[-1].startswith('  1-9 jump · enter open · o follow') and lines[-1].endswith(' esc'), lines[-1]
         print('Progress expanded:\n' + '\n'.join(lines[:8]), flush=True)
         lines = key(b'o', 'read-only · live')
         assert lines[0].startswith(' main  make a plan  2/3'), lines[0]

@@ -51,22 +51,23 @@ pub const Palette = struct {
         const p = s.port;
         if (p.thumb()) |bar_pos| {
             for (bar_pos.y..bar_pos.y + bar_pos.len) |y|
-                _ = pal.write(w, @intCast(y), p.cols(), kit.glyph.scrollbar, .{ .fg = if (s.grab != null) pal.subtle else pal.muted });
+                _ = pal.write(w, @intCast(y), p.bar(), kit.glyph.scrollbar, .{ .fg = if (s.grab != null) pal.subtle else pal.muted });
         }
         const span = (s.range orelse return).ordered();
         const start = @max(p.top, span.anchor.row);
         const end = @min(p.top + p.height, span.focus.row + 1, p.total);
         if (start >= end) return;
+        const text = strip(w, p.x, p.cols() -| p.x);
         for (start..end) |i| {
             const row = src.selectionRow(i) orelse continue;
             const y: u16 = @intCast(p.y + i - p.top);
             var it = row.glyphs();
             while (it.next()) |g| {
-                if (!span.includes(i, g) or g.first >= p.cols()) continue;
-                for (g.first..@min(p.cols(), g.last + 1)) |x| {
-                    var cell = w.readCell(@intCast(x), y).?;
+                if (!span.includes(i, g) or g.first >= text.width) continue;
+                for (g.first..@min(text.width, g.last + 1)) |x| {
+                    var cell = text.readCell(@intCast(x), y).?;
                     cell.style.bg = pal.selection_bg;
-                    w.writeCell(@intCast(x), y, cell);
+                    text.writeCell(@intCast(x), y, cell);
                 }
             }
         }

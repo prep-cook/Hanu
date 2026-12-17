@@ -30,29 +30,36 @@ pub const strings: Strings = .{
         .exit = "結束 Hanu",
     },
     .help_title = "說明 · Hanu",
-    .help = "/retry [on|off|status] · /clear · /skill NAME (Tab) · /theme [main|moon|dawn|mist] 或 /theme NAME (Tab) · /help\n" ++
-        "/rewind [ID] · /branch NAME [ID] · /context · /compact [FOCUS] · /segment · /image PATH\n" ++
-        "/resume：輸入即可搜尋 · Enter 恢復 · Space 預覽 · Ctrl+R 重新命名 · Ctrl+A 所有專案 · Ctrl+B 目前分支 · Ctrl+W 所有工作樹 · Esc 清除/關閉 · /rename [NAME]\n" ++
-        "/usage 或 /cost：Session、Agents（此工作階段的工作者）與 Stats（此機器） · ←/→ 或 Tab 切換 · ↑/↓ 捲動 · r 重新整理 Agents，Stats 中為全部時間/7d/30d · Esc 關閉\n" ++
-        "/rewind、/branch 與 /clear：工作區檔案與 Git 不會還原。\n" ++
-        "/ack-effects 確認命令造成的影響後，再解鎖工作階段；不會重新執行命令\n" ++
-        "Advisor：/bg [ls|cancel ID|cancel all] · /pager bg-ID 開啟背景封存檔\n" ++
-        "/logs 選擇 Bash 呼叫 · /pager 目前的呼叫 · Ctrl+P 日誌或選擇器 · c 命令 · b 呼叫\n" ++
-        "日誌：f 僅顯示問題 · / 篩選 #、命令、保留的輸出 · b/Esc 從分頁器返回 · q 關閉\n" ++
-        "Ctrl+O 對話記錄（在空白草稿中按 PgUp/Home） · Ctrl+T 切換顯示思考 · Alt/Shift+Enter 換行\n" ++
-        "Ctrl+T 進度：1-9 跳至指定項目 · Enter 開啟 · o 跟隨 · [ ] 上一個/下一個 · Esc 返回\n" ++
-        "/context：依大小遞減排列 · r 依檔案順序 · Enter 開啟列 · i 原始檔案 · y 複製檔案 · Esc 返回\n" ++
-        "Up/Down 逐行移動，在首尾行切換輸入紀錄 · Ctrl+A/E 行首/行尾 · Ctrl+U/K 刪除至行首/行尾\n" ++
-        "Ctrl+R 搜尋輸入紀錄：輸入可縮小範圍 · Ctrl+R/↑ 較舊 · Enter 編輯 · Esc/Ctrl+G 保留草稿\n" ++
-        "貼上 20+ 行或 2 KiB 的內容會顯示為 [pasted N lines] 或 [pasted N KiB]；仍完整送出\n" ++
-        "Alt+↑ 於空白編輯器：編輯最新的佇列輸入 · Esc/Ctrl+C 在忙碌時暫停未送出的輸入\n" ++
-        "傳送訊息即可依序繼續（先處理暫停的輸入）；結束時不會儲存\n" ++
-        "Ctrl/Alt+Left/Right 或 Alt+B/F 依字詞移動 · Ctrl+W 或 Alt+Backspace 刪除字詞\n" ++
-        "Ctrl+Y 取回由 Ctrl+U/K/W 刪除的文字 · Alt+Y 換成先前刪除的文字 · Ctrl+_ 或 Ctrl+/ 復原\n" ++
-        "/copy [code|bash] · 在 Ctrl+O 中：拖曳複製 · 按兩下選取字詞 · 按三下選取整行 · Ctrl+click 開啟連結\n" ++
-        "/ 列出命令：↑/↓ 選擇 · Tab 自動完成 · Enter 執行 · Esc 關閉 · /exit 結束\n" ++
-        "分頁器、上下文與說明：/ 尋找（智慧大小寫） · Enter 尋找 · n/N 下一個/上一個 · Esc 取消\n" ++
-        "y 複製選取範圍或已載入的文字 · Esc/q 關閉",
+    .help = .{
+        .intro = .{ "輸入 ", "/", " 查看命令" },
+        .groups = .{
+            .{ .title = "傳送與佇列", .rows = &.{
+                .{ .key = "Enter", .about = "傳送" },
+                .{ .key = "Alt+Enter / Shift+Enter", .about = "換行" },
+                .{ .key = "Esc / Ctrl+C", .about = "忙碌時取消，並暫停未送出的輸入" },
+                .{ .key = "Alt+↑", .about = "編輯最新的佇列輸入" },
+            } },
+            .{ .title = "檢視", .rows = &.{
+                .{ .key = "Ctrl+O", .about = "完整對話記錄" },
+                .{ .key = "PgUp / Home", .about = "同上（Home 限空白草稿）" },
+                .{ .key = "Ctrl+T", .about = "顯示進度" },
+                .{ .key = "Ctrl+O 中的 Ctrl+T", .about = "顯示或隱藏思考" },
+                .{ .key = "Ctrl+P", .about = "顯示 Bash 日誌" },
+                .{ .key = "Ctrl+R", .about = "搜尋輸入紀錄" },
+            } },
+            .{ .title = "編輯", .rows = &.{
+                .{ .key = "Ctrl+A / Ctrl+E", .about = "行首 / 行尾" },
+                .{ .key = "Ctrl+U / Ctrl+K", .about = "刪除至行首 / 行尾" },
+                .{ .key = "Alt+B / Alt+F", .about = "依字詞移動（Ctrl+←/→）" },
+                .{ .key = "Ctrl+W", .about = "刪除字詞" },
+                .{ .key = "Ctrl+Y / Alt+Y", .about = "貼回刪除的文字 / 更早的文字" },
+                .{ .key = "Ctrl+_ / Ctrl+/", .about = "復原" },
+                .{ .key = "大段貼上", .about = "[pasted N lines]，完整送出" },
+            } },
+        },
+        .panels = .{ .title = "面板", .text = "/resume、/usage、/logs、/context 與 Ctrl+T 的按鍵列在各自底部。" },
+        .warning = "/rewind、/branch 與 /clear 不會還原工作區檔案或 Git。",
+    },
     .viewer = .{
         .copy = "y 複製",
         .find = "/ 尋找",

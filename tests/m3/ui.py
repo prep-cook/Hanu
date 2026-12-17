@@ -56,8 +56,8 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             send('/image absent.png');find('absent.png (unavailable)')
             send('/image https://invalid.test/a');find('https://invalid.test/a (unavailable)')
             assert not lab.wires and journal.read_bytes()==before
-            send('/help');helptext=find('Alt+Backspace');assert '/rewind [ID]' in helptext and '/pager' in helptext and '/segment' in helptext and '/logs' in helptext
-            assert all(key in helptext for key in ['Up/Down','history','Ctrl+A/E','Ctrl+U/K','Ctrl+W','Alt+B/F'])
+            send('/help');helptext=find('Large paste');assert 'Send & queue' in helptext and 'Ctrl+O' in helptext and '/logs' in helptext and 'never revert workspace files' in helptext
+            assert all(key in helptext for key in ['Ctrl+R','search history','Ctrl+A / Ctrl+E','Ctrl+U / Ctrl+K','Ctrl+W','Alt+B / Alt+F'])
             keys('q');find('Message Hanu…')
             keys('/');txt=find('Session');assert '❯ /clear' in txt and txt.index('Session')<txt.rindex('❯ /')
             keys('up');assert 'Help' in find('❯ /exit');keys('esc');keys('ctrl+u');find('Message Hanu…')

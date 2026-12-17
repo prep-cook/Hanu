@@ -189,6 +189,42 @@ pub fn headerFacts(pal: *const Palette, w: v.Window, y: u16, title: []const u8, 
 /// Where list items start, right of the selection marker in column 0.
 pub const item_x = 2;
 
+/// Full-window panels keep their text this many columns from both window
+/// edges: a list's selection marker sits in the left margin, the scrollbar
+/// in the right one. Text starts at `item_x` in a list and at the margin
+/// elsewhere, so both start in the same column.
+pub const margin = item_x;
+
+/// The margin a panel `width` columns wide keeps: none below 20 columns.
+pub fn marginAt(width: u16) u16 {
+    return if (width >= 20) margin else 0;
+}
+
+/// Where a panel's footer and other lines of plain text start.
+pub fn lead(width: u16) u16 {
+    return @max(1, marginAt(width));
+}
+
+/// A full-window panel up to its right margin. Rows, selection bars and
+/// right-aligned columns end at its last column.
+pub fn panel(w: v.Window) v.Window {
+    return w.child(.{ .width = w.width - marginAt(w.width) });
+}
+
+/// `panel` for a bottom panel on the primary screen, such as /resume. It
+/// also keeps off the last column when narrow, so no row autowraps.
+pub fn bottomPanel(w: v.Window) v.Window {
+    return w.child(.{ .width = w.width -| @max(1, marginAt(w.width)) });
+}
+
+/// A full-window panel's footer: key hints from the left margin and `last`
+/// flush right at the right margin, when they fit.
+pub fn footer(pal: *const Palette, w: v.Window, y: u16, items: []const []const u8, last: []const []const u8) void {
+    const room = panel(w);
+    const end = hints(pal, room, y, lead(w.width), items, .default);
+    _ = hintsRight(pal, room, y, last, end + 2, .default);
+}
+
 /// The one selected-row style: a selection_bg bar and the marker.
 pub fn highlight(pal: *const Palette, w: v.Window, y: u16) void {
     pal.bar(w, y, pal.selection_bg);
