@@ -351,7 +351,8 @@ const background_prelude = if (builtin.os.tag == .linux)
     \\    printf '%d\n' "$((_hanu_adj > 500 ? _hanu_adj : 500))" >/proc/self/oom_score_adj
     \\  fi; unset _hanu_adj; } 2>/dev/null || :
     \\
-else "";
+else
+    "";
 
 pub fn run(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !m.ToolExec {
     const pending = try capture(arena, io, base, shell, spec, opts);
@@ -408,7 +409,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     _ = io.swapCancelProtection(protection);
     const ended = try term;
     if (opts.background) |bg| if (ended == .signal) {
-        bg.signal = @intCast(@intFromEnum(ended.signal));
+        bg.signal = @intCast(@backingInt(ended.signal));
     };
     const flags = try drained;
     sink.finish(opts.spill);

@@ -77,7 +77,7 @@ pub fn spawn(a: std.mem.Allocator, io: std.Io, options: std.process.SpawnOptions
 fn childCheck(fd: Fd, rc: usize) void {
     const e = linux.errno(rc);
     if (e == .SUCCESS) return;
-    const code: u8 = @intCast(@intFromEnum(e));
+    const code: u8 = @intCast(@backingInt(e));
     while (linux.errno(linux.write(fd, @ptrCast(&code), 1)) == .INTR) {}
     linux.exit(127);
 }
