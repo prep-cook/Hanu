@@ -129,6 +129,8 @@ decoder: input.Decoder = .{},
 worker: ?Io.Future(void) = null,
 /// When Progress or a live pager next reads the task window while idle.
 poll_at: i64 = 0,
+/// The last frame's wait ends at `poll_at`.
+poll_wait: bool = false,
 openers: Io.Group = .init,
 /// /resume previews being read and laid out.
 previews: Io.Group = .init,
@@ -1498,8 +1500,7 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
             caret = null;
         }
     }
-    const now = Io.Clock.awake.now(s.io).toMilliseconds();
-    try s.pollTasks(now);
+    try s.pollTasks(Io.Clock.awake.now(s.io).toMilliseconds());
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     s.receiveEdit();
@@ -1527,10 +1528,21 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     s.repaint = false;
     // A purely decorative repaint must leave a quiet interval for hc's input-settle gate.
     // Keyboard, resize and phase changes wake poll without waiting for this timeout.
+    s.poll_wait = false;
     if (s.view.status == .working) return View.frame_ms;
     // Progress and a running task's pager keep their clocks, facts and
     // followed output live while idle too.
-    return if (s.watching()) @intCast(@max(1, s.poll_at - now)) else -1;
+    s.poll_wait = s.watching();
+    return s.pollWait(-1);
+}
+
+/// How long the loop may wait after a frame. While idle under Progress or a
+/// live pager, until the absolute deadline: a slow paint must not push the
+/// next read back.
+fn pollWait(s: *const App, interval: i32) i32 {
+    if (!s.poll_wait) return interval;
+    const left = s.poll_at - Io.Clock.awake.now(s.io).toMilliseconds();
+    return @intCast(std.math.clamp(left, 1, 1000));
 }
 
 /// Progress, or the pager on a running background task.
@@ -1544,14 +1556,15 @@ fn watching(s: *const App) bool {
 /// page. Workers publish no event per archive read, so this is how observed
 /// bytes and states keep moving after an archive stops growing. During a
 /// turn the owner delivers the window. Either way the pager follows the
-/// copied rows.
+/// copied rows at the same deadline; a redraw before it touches no file.
 fn pollTasks(s: *App, now: i64) !void {
     const cursor = blk: {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
         if (!s.watching()) return;
         const turned = s.view.task_cursor != s.view.window_cursor;
-        if (now < s.poll_at and !turned) break :blk null;
+        // A key's redraw before the deadline reads neither the window nor the pager's file.
+        if (now < s.poll_at and !turned) return;
         s.poll_at = now + 1000;
         if (s.worker != null or s.view.owner == null) break :blk null;
         break :blk s.view.task_cursor;
@@ -2019,7 +2032,7 @@ fn loop(s: *App, initial: ?[]const u8) !void {
         try s.refreshPreview();
         // Keys read while the frame waited for the caret may have quit.
         if (s.quitting) break;
-        var timeout = interval;
+        var timeout = s.pollWait(interval);
         if (first) |msg| {
             first = null;
             // The first submitted line uses exactly the editor grammar, after
@@ -2865,7 +2878,8 @@ test "draw schedules a poll timeout only while working" {
     }
     // Ctrl+T Progress keeps a slow clock while idle, for its elapsed times and follow view.
     app.overlay = Overlay.progressView(&app.view);
-    try t.expectEqual(@as(i32, 1000), try app.draw(&frame));
+    const slow = try app.draw(&frame);
+    try t.expect(slow > 0 and slow <= 1000);
     app.closeOverlay();
     try t.expectEqual(@as(i32, -1), try app.draw(&frame));
 }
@@ -2903,7 +2917,8 @@ test "while idle, Progress reads the task window once a second, at once on a pag
     app.overlay = Overlay.progressView(&app.view);
     // Archive activity without new file bytes still reaches Progress.
     _ = engine.archive_version.fetchAdd(1, .release);
-    try t.expectEqual(@as(i32, 1000), try app.draw(&frame));
+    const wait = try app.draw(&frame);
+    try t.expect(wait > 0 and wait <= 1000);
     const first = engine.taskViews().version;
     try t.expectEqual(first, app.view.task_version);
     // A key's redraw before the deadline reads nothing and keeps the deadline.
@@ -2919,9 +2934,14 @@ test "while idle, Progress reads the task window once a second, at once on a pag
     app.view.task_cursor = 100;
     _ = try app.draw(&frame);
     try t.expectEqual(100, app.view.window_cursor);
+    // The wait runs to the deadline: time spent painting and after it counts.
+    app.poll_at = 0;
+    const interval = try app.draw(&frame);
+    try app.io.sleep(.fromMilliseconds(50), .awake);
+    try t.expect(app.pollWait(interval) <= 950);
 }
 
-test "during a turn the owner delivers the window Progress asked for, and a live pager follows the copied rows" {
+test "during a turn the owner delivers the window Progress asked for, and a live pager follows the copied rows at the deadline" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -2952,8 +2972,17 @@ test "during a turn the owner delivers the window Progress asked for, and a live
     s.overlay = try Overlay.backgroundPager(t.allocator, &engine, null, row.progress.?, id);
     row.progress.?.observed_bytes = 40;
     observeTasks(&s, .{ .version = 2, .rows = &.{row}, .total = 1 });
-    try s.pollTasks(s.view.now());
+    const now = s.view.now();
+    try s.pollTasks(now);
     try t.expectEqual(40, s.overlay.?.facts.?.observed_bytes);
+    // A key's redraw before the deadline leaves the pager and its file alone;
+    // the deadline brings the newer rows.
+    row.progress.?.observed_bytes = 80;
+    observeTasks(&s, .{ .version = 3, .rows = &.{row}, .total = 1 });
+    try s.pollTasks(now + 10);
+    try t.expectEqual(40, s.overlay.?.facts.?.observed_bytes);
+    try s.pollTasks(now + 1000);
+    try t.expectEqual(80, s.overlay.?.facts.?.observed_bytes);
 }
 
 test "Ctrl-click reads stable painted links across view, overlay, frame reset and diff; motion is quiet" {
