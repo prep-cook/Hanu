@@ -415,6 +415,11 @@ test "S1 read-only notice index cannot be replaced under the host" {
     const a = ar.allocator();
     const h = try create(a, t.io, tmp.dir, .initial, 1, 64, &.{}, .{});
     defer h.close();
+    // Even an identical task list gets a fresh transaction. A stale writer may
+    // still hold the old inode after close, so never update it in place.
+    const next = try create(a, t.io, tmp.dir, .initial, 2, 64, &.{}, .{});
+    defer next.close();
+    try t.expectError(error.TaskUnavailable, Index.open(t.io, h.index, next.original));
     const file = try fs.regular(t.io, h.dir, "notices.idx");
     defer file.close(t.io);
     try t.expectEqual(0o400, (try file.stat(t.io)).permissions.toMode() & 0o7777);
