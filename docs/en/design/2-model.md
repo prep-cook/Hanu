@@ -78,3 +78,12 @@ Each new tool result ends with one `[meter ...]` line. The meter, footer and `/c
 - `file` shows baseline bytes divided by the limit, before adding this batch. Accepted edits use the new baseline. Fallbacks reseal raw output against the old one. After publication the user sees the full projection size.
 
 Apply valid `next_shell` snapshots in order from the pre-batch `ShellSnapshot`. Only the last receipt includes `cwd`, and only if the default directory changed or the host accepted an edit. Never report a call-local override. Encode the path as a single-line JSON string or `cwd=?` if unrepresentable. Check with `pwd -P`. Batches without tools have no receipt.
+
+### Local Stats
+
+Stats counts published, completed `model_turn` nodes once per response across forks. Include all branches, even rewound work. Group by the recorded `model`. An empty ID forms its own unknown group. Never substitute the launch model.
+
+- One response counts as one request. Tokens equal input plus output. Input already includes cache reads and writes. Keep reads separate. Journals do not yet record writes. Omit writes unless at least one response in range records a count, including zero. Any missing count makes that row or total unknown.
+- The UTC date is `floor(ts_ms / 86400000)`, independent of file time. All time includes every date. The 7d and 30d ranges include today and the preceding 6 or 29 whole UTC dates. Count each contributing project and session ID pair once per range.
+- A response activates its date even at zero tokens. The longest streak spans consecutive active dates. The current streak ends today, or yesterday if today is empty. Otherwise it is zero.
+- Session duration spans the first to last response in range, including idle time. A single response gives zero. For equal durations choose the smallest project key, then session ID, in byte order. The most active date has the largest token sum across models, earliest date first on ties. An empty range has zero streaks and no winning session or date.

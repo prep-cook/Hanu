@@ -34,6 +34,7 @@
 | L1 `provider` | Bash `description` | `160 B` | 将连续控制字符和空白合并为一个空格。去掉首尾空白并在 UTF-8 边界截断。省略空 description。 |
 | L1 `provider` | 提供方流 | 每行 SSE 和每个事件 payload `1 MiB`；每条流的 payload 共 `16 MiB`；`1,024` 个输出项。Kimi 的请求最多允许输出 `16,384` 个 token。Messages 使用模型的 `max_tokens` 设置，未设置时上限为 `16,384`。Messages 每个块最多嵌套 128 层。 | 溢出是协议错误。payload 大小计入 SSE `data` 字段之间的 LF 分隔符。 |
 | L1 `provider` | 重试 | `max_attempts <= 64`，`max_delay_ms <= 300000` | 回退和退避见[§3.2](3-dataplanes.md#retries-and-io)。 |
+| L1 `store/stats` | 序列化后的 JSON 缓存（含元数据） | `16 MiB` | 解码前检查文件大小。按日志修改时间从早到晚淘汰整个会话的缓存记录。按保留记录序列化后的实际大小分配写入缓冲区。下次打开时重新校验这些日志。 |
 | L1 `store` | 草稿和最终闭合投影 | `8 MiB` | 超大草稿在 `.rejected` 中只保留有界读取前缀。回滚见[§2.2](2-model.md#22-closed-history)。 |
 | L3 `config` | Skills 索引（不是扫描时间） | `64` 条 / 每条 `160` 个码点 | 排序去重。`hanu skill list` 对截断发出警告。 |
 
@@ -53,6 +54,7 @@
 
 - 启动时将 `RLIMIT_NOFILE` 软上限提高到硬上限，不改变硬上限。Bash 子进程继承新的软上限。若内核拒绝，查找允许的最高值，重新读取并报告实际值。后台任务共用会话目录，依次检查描述符、打开归档并启动 Bash。若无法确定余量，或启动峰值后不足 64 个空闲描述符，任务不启动，已发布的 ID 以 `spawn_failed` 结算，`cause` 为 `fd_headroom`。诊断列出上限、用量、需求和预留数。前台和后台都用 `std.process.spawn` 启动 Bash。若启动失败，任务以 `spawn_failed` 结算，`cause` 记录 Zig 错误名（如 `SystemResources`），没有退出码。Hanu 不重试，也不中断其他任务。
 - 只有父进程写归档。读管道或写磁盘时不持有邮箱锁，也不等待其他任务释放空间。
+- 仅在私有缓存目录中写入 Stats 缓存。写入权限为 `0600` 的临时文件并同步，重命名以替换旧缓存，再同步目录。重命名前出错或取消时，删除临时文件并保留旧缓存。缓存失败不影响统计结果。取消请求继续向上传递。
 - V0 允许自主后台守护进程。若子进程显式脱离 PGID（例如通过 `setsid`），只回收仍在组内的后代，绝不回收无关的宿主机进程。
 - 只回退 `EventTree`、`working/context.jsonl`、`ShellSnapshot` 和 WS 链。在选择器中警告 Git 和工作区文件保持不变。
 - `cook-router` 重启或 `store: false` 缓存驱逐不能清除本地 `WorkingSnapshot` 或 `blobs/`。[全量重放](3-dataplanes.md#replay-and-segment-boundaries)要求有效的私有引用。

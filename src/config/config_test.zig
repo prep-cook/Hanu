@@ -84,7 +84,11 @@ test "XDG roots require absolute paths and work independently without HOME; sess
     try env.put("HOME", home);
     try env.put("XDG_CONFIG_HOME", "custom");
     try env.put("XDG_DATA_HOME", "data");
+    try env.put("XDG_CACHE_HOME", "relative");
     const fallback = try config.resolve(a, t.io, alias, &env, &.{}, .run);
+    const fallback_cache = (try fallback.openCacheDir(t.io)).?;
+    defer fallback_cache.close(t.io);
+    try t.expectEqualStrings(try a.print("{s}/.cache/hanu", .{home}), try fallback_cache.realPathFileAlloc(t.io, ".", a));
     try t.expectEqualStrings("moon", fallback.settings.theme);
     try t.expectEqualStrings(try a.print("{s}/.config/hanu", .{home}), fallback.config_dir.?);
     try t.expectEqualStrings(try a.print("{s}/.local/share{s}", .{ home, suffix }), fallback.session_root.?);
@@ -92,6 +96,7 @@ test "XDG roots require absolute paths and work independently without HOME; sess
     _ = env.swapRemove("HOME");
     const none = try config.resolve(a, t.io, project, &env, &.{}, .run);
     try t.expect(none.session_root == null and none.home.len == 0 and none.config_dir == null);
+    try t.expect(try none.openCacheDir(t.io) == null);
     try t.expectEqualStrings("main", none.settings.theme);
     try env.put("XDG_CONFIG_HOME", try project.realPathFileAlloc(t.io, "custom", a));
     const cfg = try config.resolve(a, t.io, project, &env, &.{}, .run);
@@ -100,7 +105,12 @@ test "XDG roots require absolute paths and work independently without HOME; sess
     try t.expectEqualStrings(try project.realPathFileAlloc(t.io, "custom/hanu", a), cfg.config_dir.?);
     _ = env.swapRemove("XDG_CONFIG_HOME");
     try env.put("XDG_DATA_HOME", try a.print("{s}/data", .{home}));
+    try env.put("XDG_CACHE_HOME", try a.print("{s}/new-cache", .{home}));
     const data = try config.resolve(a, t.io, alias, &env, &.{}, .run);
+    const cache = try data.openCacheDir(t.io) orelse return error.NoCache;
+    defer cache.close(t.io);
+    try t.expectEqualStrings(try a.print("{s}/new-cache/hanu", .{home}), try cache.realPathFileAlloc(t.io, ".", a));
+    try t.expectEqual(0o700, (try cache.stat(t.io)).permissions.toMode() & 0o777);
     try t.expectEqualStrings("main", data.settings.theme);
     try t.expect(data.config_dir == null);
     try t.expectEqualStrings(try a.print("{s}/data{s}", .{ home, suffix }), data.session_root.?);

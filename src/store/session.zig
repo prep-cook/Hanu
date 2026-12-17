@@ -10,6 +10,7 @@ pub const fs = @import("files.zig");
 
 pub const Handoff = @import("handoff.zig");
 pub const inventory = @import("inventory.zig");
+pub const stats = @import("stats.zig");
 
 const mem = std.mem;
 const Session = @This();
@@ -1525,6 +1526,7 @@ test {
     _ = Handoff;
     _ = inventory;
     _ = @import("store_test.zig");
+    _ = @import("stats_test.zig");
 }
 
 test "metadata publication owns 1000 pending rows within a bounded scratch budget" {

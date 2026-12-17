@@ -24,6 +24,19 @@
 
 Always propagate write and sync errors on `session.jsonl`, `meta.json` and `working/context.jsonl`. Removing retired `edit-<epoch>.jsonl` files and saving `working/context.jsonl.rejected` are best-effort. Never delete directories recursively for either operation. Failures cannot block publication or recovery, or invalidate published state.
 
+### Stats snapshot and cache
+
+On the worker, call `hanu_runtime.stats.load(gpa, io, root, cache, now_ms)` with an iterable sessions root, the optional directory from `Config.openCacheDir(io)` and one clock reading. The caller closes both directories. The owned snapshot serves `summary(.all)`, `summary(.week)` and `summary(.month)` without I/O. Release it with `destroy()`.
+
+1. Walk projects and valid session IDs on each open. Never follow directory symlinks. Match each project and ID against the journal’s device, inode, size and nanosecond mtime. Check `meta.json` the same way because publication can advance after journal sync.
+2. On a miss, verify the journal from byte zero, one batch at a time. Ignore an unterminated final line. Keep published sums separate until verification succeeds. A missing journal is empty. Discard the entire contribution of a corrupt or unrooted journal and count it as unreadable. Also exclude sessions with unreadable publication metadata.
+3. Process sources before forks. `meta.json` names the source but not the fork point. Chain the published batch hashes within each project to identify copied prefixes. Count a fork’s responses only after the last shared batch. Identical batches after divergent histories count separately.
+4. Cache the session keys, source ID and IDs of the last shared response batch and all contributing batches. Store daily counters by model and each row’s first and last response times. Replace changed sessions and drop deleted ones. Recheck the shared boundary on cache hits so a surviving fork can account for a deleted source. Never cache transcripts or verifier state. Build all three ranges before [eviction](6-invariants.md#61-resource-limits).
+
+`Config.cache_dir` selects `$XDG_CACHE_HOME/hanu/usage-stats-v1.json` or `$HOME/.cache/hanu/usage-stats-v1.json`. Ignore relative roots. Without an absolute root and a private directory, skip disk caching. Rebuild on invalid JSON, checksum failure, version mismatch or a different sessions root (device and inode). Bump the version when counting, verification or units change.
+
+The cache is checked, not authenticated. Accept only a single-link `0600` file owned by the effective user. The unkeyed SHA-256 checksum detects corruption. Anyone who can rewrite the file can also replace its checksum. Reject duplicate day and model pairs within a session, cached tokens above input, inconsistent request counts and spans outside the row’s UTC day.
+
 ### Turn file records
 
 The store syncs the final foreground batch and publishes its head in `meta.json`. Only after `Report.published` may the owner append and sync one `turn_files` record for the turn. Its `head` is a session node ID, not Git HEAD. A missing record does not mean a clean turn.
