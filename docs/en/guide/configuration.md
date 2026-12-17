@@ -20,7 +20,9 @@ In the project directory, run `hanu config set background.max_tasks 3`, then `ha
 | `background.archive_max` | `5 GiB` | Archive limit per task. |
 | `background.archive_total` | `20 GiB` | Archive budget across live tasks, excluding historical archives. |
 
-Use positive integer byte counts or strings such as `"512 MiB"` with a positive integer and `KiB`, `MiB` or `GiB`. The total may be smaller than the per-task limit. This revision validates and passes both archive values to the runtime. The collector still cuts each archive at 64 MiB.
+Use positive integer byte counts or strings such as `"512 MiB"` with a positive integer and `KiB`, `MiB` or `GiB`. The total may be smaller than the per-task limit.
+
+At either limit Hanu keeps the saved prefix. The command keeps running. Hanu counts and discards further output from that task, even if space becomes available later. `/bg ls` shows saved and observed bytes. The next model request and the final result report which limit applied (`archive_max` or `archive_total`) and the byte offset of the cut. Older archives still take up disk space.
 
 Hanu tries to raise the soft file descriptor limit to the hard limit at startup. It reserves 64 descriptors when launching tasks. `fd_headroom` means insufficient or unknown capacity. If Bash fails to start, the task result names the error, for example `spawn_failed: SystemResources`. Other tasks continue.
 

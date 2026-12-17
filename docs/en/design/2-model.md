@@ -11,7 +11,7 @@
 | `model_turn` | `model` (the request model used for pricing), assistant text, public reasoning summary, tool calls, hashes of provider-private replay blobs, usage, `completed` / `incomplete` |
 | `tool_exec` | `call_id`, command, optional `description`, effective cwd, exit/timeout/cancel status, head/tail text, byte count, archive path/completeness, duration, optional next shell snapshot |
 | `context_edit` | `prev_hash` and new baseline `snapshot_blob` (which is also the post-edit hash) |
-| `background_result` | Host ID, origin head, branch SHA-256, terminal state/exit code, duration, observed/saved bytes, nullable relative archive path & completeness; excludes command, output, and shell state |
+| `background_result` | Host ID, origin head, branch SHA-256, terminal state/exit code, duration, observed/saved bytes, optional relative archive path, `log_incomplete`, limit (`cut`), first discarded byte (`cut_offset`, zero-based) and separate I/O fault (`archive_error`); excludes command, output, and shell state |
 
 `ShellSnapshot` holds `cwd` and changes to exported variables since launch (set or unset). `ProgramStatus` has exactly five states: `.idle`, `.working`, `.done`, `.blocked` and `.@"error"`.
 

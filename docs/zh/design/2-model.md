@@ -13,7 +13,7 @@
 | `model_turn` | `model`（用于计费的请求模型）、助手文本、公开推理摘要、工具调用、提供方私有重放 blob 的哈希、usage、`completed` / `incomplete` |
 | `tool_exec` | `call_id`、命令、可选 `description`、有效 cwd、退出/超时/取消状态、头尾文本、字节数、归档路径/完整性、耗时、可选下一份 shell 快照 |
 | `context_edit` | `prev_hash` 与新基线 `snapshot_blob`（也是编辑后的哈希） |
-| `background_result` | 宿主 ID、来源 head、分支 SHA-256、终态/退出码、耗时、观察/保存字节、可空相对归档路径及完整性；不含命令、输出或 shell 状态 |
+| `background_result` | 宿主 ID、来源 head、分支 SHA-256、终态/退出码、耗时、观察/保存字节、可选的归档相对路径、`log_incomplete`、触发的上限（`cut`）、首个丢弃字节的位置（`cut_offset`，从 0 起算）和独立的 I/O 错误（`archive_error`）；不含命令、输出或 shell 状态 |
 
 `ShellSnapshot` 保存 `cwd` 和自启动以来导出变量的变化（设置或取消设置）。`ProgramStatus` 恰好有五种状态：`.idle`、`.working`、`.done`、`.blocked` 和 `.@"error"`。
 
