@@ -37,7 +37,7 @@ pub const strings: Strings = .{
                 .{ .key = "Enter", .about = "send" },
                 .{ .key = "Alt+Enter / Shift+Enter", .about = "new line" },
                 .{ .key = "Esc / Ctrl+C", .about = "cancel when busy, pausing unsent inputs" },
-                .{ .key = "Alt+↑", .about = "edit newest queued input" },
+                .{ .key = "Alt+↑", .about = "edit newest queued input (on an empty draft)" },
             } },
             .{ .title = "Views", .rows = &.{
                 .{ .key = "Ctrl+O", .about = "full transcript" },
@@ -50,8 +50,8 @@ pub const strings: Strings = .{
             .{ .title = "Editing", .rows = &.{
                 .{ .key = "Ctrl+A / Ctrl+E", .about = "line start / end" },
                 .{ .key = "Ctrl+U / Ctrl+K", .about = "erase to start / end" },
-                .{ .key = "Alt+B / Alt+F", .about = "move by word (Ctrl+←/→)" },
-                .{ .key = "Ctrl+W", .about = "erase word" },
+                .{ .key = "Alt+B / Alt+F", .about = "move by word (Ctrl/Alt+←/→)" },
+                .{ .key = "Ctrl+W / Alt+Backspace", .about = "erase word" },
                 .{ .key = "Ctrl+Y / Alt+Y", .about = "paste erased / older text" },
                 .{ .key = "Ctrl+_ / Ctrl+/", .about = "undo" },
                 .{ .key = "Large paste", .about = "[pasted N lines], sent in full" },

@@ -37,7 +37,7 @@ pub const strings: Strings = .{
                 .{ .key = "Enter", .about = "发送" },
                 .{ .key = "Alt+Enter / Shift+Enter", .about = "换行" },
                 .{ .key = "Esc / Ctrl+C", .about = "忙碌时取消，并暂停未发送的输入" },
-                .{ .key = "Alt+↑", .about = "编辑最新的队列输入" },
+                .{ .key = "Alt+↑", .about = "编辑最新的队列输入（限空白草稿）" },
             } },
             .{ .title = "视图", .rows = &.{
                 .{ .key = "Ctrl+O", .about = "完整对话记录" },
@@ -50,8 +50,8 @@ pub const strings: Strings = .{
             .{ .title = "编辑", .rows = &.{
                 .{ .key = "Ctrl+A / Ctrl+E", .about = "行首 / 行尾" },
                 .{ .key = "Ctrl+U / Ctrl+K", .about = "删除至行首 / 行尾" },
-                .{ .key = "Alt+B / Alt+F", .about = "按词移动（Ctrl+←/→）" },
-                .{ .key = "Ctrl+W", .about = "删除词" },
+                .{ .key = "Alt+B / Alt+F", .about = "按词移动（Ctrl/Alt+←/→）" },
+                .{ .key = "Ctrl+W / Alt+Backspace", .about = "删除词" },
                 .{ .key = "Ctrl+Y / Alt+Y", .about = "粘贴删除的文本 / 更早的文本" },
                 .{ .key = "Ctrl+_ / Ctrl+/", .about = "撤销" },
                 .{ .key = "大段粘贴", .about = "[pasted N lines]，完整发送" },

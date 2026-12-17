@@ -37,7 +37,7 @@ pub const strings: Strings = .{
                 .{ .key = "Enter", .about = "傳送" },
                 .{ .key = "Alt+Enter / Shift+Enter", .about = "換行" },
                 .{ .key = "Esc / Ctrl+C", .about = "忙碌時取消，並暫停未送出的輸入" },
-                .{ .key = "Alt+↑", .about = "編輯最新的佇列輸入" },
+                .{ .key = "Alt+↑", .about = "編輯最新的佇列輸入（限空白草稿）" },
             } },
             .{ .title = "檢視", .rows = &.{
                 .{ .key = "Ctrl+O", .about = "完整對話記錄" },
@@ -50,8 +50,8 @@ pub const strings: Strings = .{
             .{ .title = "編輯", .rows = &.{
                 .{ .key = "Ctrl+A / Ctrl+E", .about = "行首 / 行尾" },
                 .{ .key = "Ctrl+U / Ctrl+K", .about = "刪除至行首 / 行尾" },
-                .{ .key = "Alt+B / Alt+F", .about = "依字詞移動（Ctrl+←/→）" },
-                .{ .key = "Ctrl+W", .about = "刪除字詞" },
+                .{ .key = "Alt+B / Alt+F", .about = "依字詞移動（Ctrl/Alt+←/→）" },
+                .{ .key = "Ctrl+W / Alt+Backspace", .about = "刪除字詞" },
                 .{ .key = "Ctrl+Y / Alt+Y", .about = "貼回刪除的文字 / 更早的文字" },
                 .{ .key = "Ctrl+_ / Ctrl+/", .about = "復原" },
                 .{ .key = "大段貼上", .about = "[pasted N lines]，完整送出" },
