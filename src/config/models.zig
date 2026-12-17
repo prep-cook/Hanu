@@ -798,14 +798,14 @@ pub const Report = struct {
     }
 };
 
-pub fn report(a: A, io: Io, cfg: config.Config, env: *const std.process.Environ.Map, q: Query, user_agent: Text) !Report {
+pub fn report(a: A, io: Io, cfg: config.Config, env: *const std.process.Environ.Map, q: Query, user_agent: Text, lookup: ?config.auth.Lookup) !Report {
     const res = try collect(a, io, .{
         .path = cfg.cache_dir,
         .base = cfg.urls.base,
         .api = cfg.api,
         .headers = cfg.settings.extra_headers,
         .user_agent = user_agent,
-        .gateway_key = if (q.offline) "" else env.get(cfg.settings.api_key_env) orelse "",
+        .gateway_key = if (q.offline) "" else (try config.auth.resolve(cfg, env, lookup)).key,
         .aa_key = if (q.offline) "" else env.get(cfg.settings.aa_api_key_env) orelse "",
         .query = q,
         .directory = cfg.directory,

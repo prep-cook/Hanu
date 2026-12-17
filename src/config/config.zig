@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const mem = std.mem;
 pub const files = @import("files.zig");
 
+pub const auth = @import("auth.zig");
 pub const advisor = @import("advisor.zig");
 pub const models = @import("models.zig");
 pub const CatalogDiagnostic = models.CatalogDiagnostic;
@@ -481,6 +482,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     } else null);
     // A detail query can name a different API. Unlisted IDs use the configured gateway.
     const target = if (options.catalog_id) |id| dir.get(id) else null;
+    if (purpose == .models and target != null) s.model = options.catalog_id.?;
     const entry = target orelse dir.get(s.model) orelse models.Entry{};
     const api = entry.transportApi();
     if (purpose == .run or purpose == .probe) {

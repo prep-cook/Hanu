@@ -51,6 +51,11 @@ const Request = struct {
     credential: union(enum) { aa: Text, gateway: GatewayAuth },
 };
 
+pub fn validateKey(key: Text) error{InvalidCredential}!void {
+    if (key.len == 0 or key.len > 8192) return error.InvalidCredential;
+    for (key) |b| if (b < 33 or b >= 127) return error.InvalidCredential;
+}
+
 fn get(a: A, io: Io, req: Request, failure: *Failure) !Text {
     var client: std.http.Client = .{ .io = io, .allocator = std.heap.page_allocator };
     defer client.deinit();
@@ -58,8 +63,7 @@ fn get(a: A, io: Io, req: Request, failure: *Failure) !Text {
         .aa => |v| v,
         .gateway => |v| v.key,
     };
-    if (key.len == 0 or key.len > 8192) return error.InvalidCredential;
-    for (key) |b| if (b < 33 or b >= 127) return error.InvalidCredential;
+    try validateKey(key);
     var headers: std.ArrayList(std.http.Header) = .empty;
     try headers.append(a, .{ .name = "Accept", .value = "application/json" });
     var agent = req.user_agent;

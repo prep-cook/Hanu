@@ -238,7 +238,7 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
     try env.put(config.default_aa_env, aa_secret);
     const cfg = try config.resolve(a, io, tmp.dir, &env, &.{}, .models);
     var out: Io.Writer.Allocating = .init(a);
-    const r = try config.models.report(a, io, cfg, &env, .{ .offline = true }, "hanu/test");
+    const r = try config.models.report(a, io, cfg, &env, .{ .offline = true }, "hanu/test", null);
     try t.expectEqual(0, r.code());
     try r.writeJson(&out.writer, r.rows);
     for ([_]Text{ gateway_secret, aa_secret, "astra-mini" }) |marker| try t.expect(std.mem.find(u8, out.written(), marker) == null);
@@ -390,7 +390,7 @@ const Output = struct {
 
 fn query(a: std.mem.Allocator, cfg: config.Config, env: *const std.process.Environ.Map, q: config.models.Query, code: u8) !Output {
     var out: Io.Writer.Allocating = .init(a);
-    const r = try config.models.report(a, io, cfg, env, q, "hanu/test");
+    const r = try config.models.report(a, io, cfg, env, q, "hanu/test", null);
     try t.expectEqual(code, r.code());
     try r.writeJson(&out.writer, r.rows);
     const reply = try std.json.parseFromSliceLeaky(Output, a, out.written(), .{ .ignore_unknown_fields = true });

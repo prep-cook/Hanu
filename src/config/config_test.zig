@@ -1109,3 +1109,70 @@ test "setup save validates staged config and both catalogs against project, envi
     try t.expectEqual(100, cfg.settings.context_budget);
     try t.expect(cfg.api.chat_completions == .kimi);
 }
+
+test "setup auth selects the variable before lookup and never falls through an invalid live key" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try env.put("HANU_API_KEY", "fixture-default");
+    try env.put("CUSTOM", "fixture-live");
+    try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "api_key_env", .text = "CUSTOM" }});
+    try env.put("HANU_API_KEY_ENV", "OTHER");
+    const lookup: config.auth.Lookup = .{ .get = struct {
+        fn get(_: ?*anyopaque, _: config.Config) !?[]const u8 {
+            return "fixture-saved";
+        }
+    }.get };
+    const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{ "--api-key-env", "CUSTOM" }, .run);
+    const live = try config.auth.resolve(cfg, &env, lookup);
+    try t.expect(mem.eql(u8, live.key, env.get("CUSTOM").?));
+    try t.expect(live.source == .env and mem.eql(u8, live.source.env, "CUSTOM"));
+    try env.put("CUSTOM", "not valid");
+    if (config.auth.resolve(cfg, &env, lookup)) |_| return error.ExpectedInvalidCredential else |err| try t.expect(err == error.InvalidCredential);
+    try env.put("CUSTOM", "");
+    const saved = try config.auth.resolve(cfg, &env, lookup);
+    try t.expect(mem.eql(u8, saved.key, "fixture-saved"));
+    try t.expect(saved.source == .saved);
+    const override = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run);
+    try t.expectEqualStrings("OTHER", override.settings.api_key_env);
+    try t.expect((try config.auth.resolve(override, &env, lookup)).source == .saved);
+    _ = env.swapRemove("HANU_API_KEY_ENV");
+    try env.put("CUSTOM", "fixture-live");
+    const user = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run);
+    try t.expectEqualStrings("CUSTOM", user.settings.api_key_env);
+    try t.expect((try config.auth.resolve(user, &env, null)).source == .env);
+    _ = env.swapRemove("CUSTOM");
+    try t.expect((try config.auth.resolve(user, &env, null)).source == .none);
+}
+
+test "setup auth skips saved reads for live, invalid, worker and offline credentials; show uses the requested provider" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{"detail":{"api":"messages"}}}
+    });
+    const lookup: config.auth.Lookup = .{ .get = struct {
+        fn get(_: ?*anyopaque, cfg: config.Config) !?[]const u8 {
+            try t.expect(cfg.api == .messages and mem.eql(u8, cfg.settings.model, "detail"));
+            return error.ReaderFailed;
+        }
+    }.get };
+    const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .{ .purpose = .models, .catalog_id = "detail" });
+    const worker = try config.resolve(a, t.io, tmp.dir, &env, &.{ "--api-key-env", "HANU_WORKER_KEY" }, .run);
+    try t.expect((try config.auth.resolve(worker, &env, lookup)).source == .none);
+    try t.expectError(error.ReaderFailed, config.models.report(a, t.io, cfg, &env, .{ .id = "detail" }, "hanu/test", lookup));
+    try env.put("HANU_API_KEY", &@as([8192]u8, @splat('x')));
+    try t.expect((try config.auth.resolve(cfg, &env, lookup)).source == .env);
+    try env.put("HANU_API_KEY", &@as([8193]u8, @splat('x')));
+    _ = try config.models.report(a, t.io, cfg, &env, .{ .id = "detail", .offline = true }, "hanu/test", lookup);
+    try t.expectError(error.InvalidCredential, config.models.report(a, t.io, cfg, &env, .{ .id = "detail" }, "hanu/test", lookup));
+}

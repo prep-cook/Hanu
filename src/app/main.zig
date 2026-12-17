@@ -256,13 +256,17 @@ fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, tty: 
     const identity: runtime.Identity = if (resumed) |d| try runtime.inspectIdentity(init.gpa, init.io, d) else .{ .role = parsed.role orelse .agent };
     if (parsed.role) |role| if (role != identity.role) return error.RoleMismatch;
     const advisor: config.advisor.Override = if (identity.role == .advisor) try config.advisor.load(arena, init.io, cfg.home) else .{};
-    const key = if (interactive or prompt != null or json) init.environ_map.get(cfg.settings.api_key_env) orelse "" else "";
     const control = if (!interactive and prompt != null) try runtime.control(prompt.?) else null;
+    const credential: config.auth.Credential = if (interactive or json or (prompt != null and control == null))
+        try config.auth.resolve(cfg, init.environ_map, null)
+    else
+        .{};
+    const key = credential.key;
     if (try checkCredential(key, interactive, json, prompt, control, parsed.fork, if (json) out else err_writer)) |code| return code;
     const idx = if (identity.role == .advisor) try config.skills.advisor(arena, init.io, cfg.home) else try config.skills.scan(arena, init.io, project, cfg.settings.skills_dirs, cfg.home);
     const lines = try idx.forPrompt(arena);
     const source = cfg.settings.worker_api_key_env;
-    const worker = workerKey(init.environ_map, cfg.settings.api_key_env, source) catch |err| {
+    const worker = workerKey(init.environ_map, cfg.settings.api_key_env, key, source) catch |err| {
         const msg = switch (err) {
             error.SameWorkerKey => "worker key equals the parent key",
             error.InvalidConfig => "worker key is unset or empty",
@@ -453,12 +457,12 @@ fn startupPrice(api: provider.transport.Api, price: RunPrice, limits: config.Lim
     return null;
 }
 
-fn workerKey(env: *const std.process.Environ.Map, parent: []const u8, source: ?[]const u8) !?[]const u8 {
+fn workerKey(env: *const std.process.Environ.Map, parent: []const u8, key: []const u8, source: ?[]const u8) !?[]const u8 {
     const name = source orelse return null;
     if (std.mem.eql(u8, parent, "HANU_WORKER_KEY")) return null;
     const value = env.get(name) orelse return error.InvalidConfig;
     if (value.len == 0) return error.InvalidConfig;
-    if (std.mem.eql(u8, value, env.get(parent) orelse "")) return error.SameWorkerKey;
+    if (std.mem.eql(u8, value, key)) return error.SameWorkerKey;
     return value;
 }
 
@@ -476,7 +480,7 @@ fn checkCredential(key: []const u8, interactive: bool, json: bool, prompt: ?[]co
 
 fn probe(init: std.process.Init, project: std.Io.Dir, flags: []const []const u8, out: *std.Io.Writer, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
     const cfg = try config.resolve(init.arena.allocator(), init.io, project, init.environ_map, flags, .{ .purpose = .probe, .diagnostic = config_diagnostic });
-    const key = init.environ_map.get(cfg.settings.api_key_env) orelse "";
+    const key = (try config.auth.resolve(cfg, init.environ_map, null)).key;
     if (key.len == 0) {
         try out.print("SKIP: {s} is unset or empty; no gateway request sent\n", .{cfg.settings.api_key_env});
         try out.flush();
@@ -569,14 +573,13 @@ test "worker key must be present, nonempty and different from the parent" {
     const t = std.testing;
     var env = std.process.Environ.Map.init(t.allocator);
     defer env.deinit();
-    try env.put("PARENT", "fixture");
-    try t.expectError(error.InvalidConfig, workerKey(&env, "PARENT", "SOURCE"));
+    try t.expectError(error.InvalidConfig, workerKey(&env, "PARENT", "fixture", "SOURCE"));
     try env.put("SOURCE", "");
-    try t.expectError(error.InvalidConfig, workerKey(&env, "PARENT", "SOURCE"));
+    try t.expectError(error.InvalidConfig, workerKey(&env, "PARENT", "fixture", "SOURCE"));
     try env.put("SOURCE", "fixture");
-    try t.expectError(error.SameWorkerKey, workerKey(&env, "PARENT", "SOURCE"));
+    try t.expectError(error.SameWorkerKey, workerKey(&env, "PARENT", "fixture", "SOURCE"));
     try env.put("SOURCE", "distinct");
-    try t.expectEqualStrings("distinct", (try workerKey(&env, "PARENT", "SOURCE")).?);
+    try t.expectEqualStrings("distinct", (try workerKey(&env, "PARENT", "fixture", "SOURCE")).?);
 }
 
 test "an inherited worker key never authorizes another generation" {
@@ -584,10 +587,10 @@ test "an inherited worker key never authorizes another generation" {
     var env = std.process.Environ.Map.init(t.allocator);
     defer env.deinit();
     try env.put("HANU_WORKER_KEY", "fixture");
-    try t.expect(try workerKey(&env, "PARENT", null) == null);
-    try t.expect(try workerKey(&env, "HANU_WORKER_KEY", "SOURCE") == null);
+    try t.expect(try workerKey(&env, "PARENT", "fixture", null) == null);
+    try t.expect(try workerKey(&env, "HANU_WORKER_KEY", "fixture", "SOURCE") == null);
     try env.put("SOURCE", "other");
-    try t.expect(try workerKey(&env, "HANU_WORKER_KEY", "SOURCE") == null);
+    try t.expect(try workerKey(&env, "HANU_WORKER_KEY", "fixture", "SOURCE") == null);
 }
 
 test "missing credential is one schema-2 start error for prompt and idle JSON" {
