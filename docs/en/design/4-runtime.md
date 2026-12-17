@@ -72,6 +72,8 @@ Each [run limit](5.3-herdr.md#run-limits) replaces only its own meter field: `tu
 
 Charge each attempt once at its latest valid usage, even if incomplete, failed, retried, cancelled, rewound or never committed. Rejection without usage, failed handshake and unfinished writes cost nothing. Otherwise missing usage after a full send makes cost unknown.
 
+[Local Stats](2-model.md#local-stats) counts recorded responses, not attempts, provider bills or subscription allowances. Do not add worker ledger totals or reprice history. Keep the priced count, recorded microdollar subtotal and estimate flag. Zero priced responses means unknown cost. Fewer priced responses than requests means partial cost. Sort models by descending recorded cost, then descending tokens, then ascending model ID bytes.
+
 ## Workers
 
 Every Bash launch, including background tasks, receives the remaining `HANU_MAX_TURNS` (own responses), `HANU_MAX_COST` (own plus reported worker costs), `HANU_TIMEOUT` (whole seconds with `s`) and, in hard mode, `HANU_HARD_LIMITS=1`. Unknown cost omits the soft cap and leaves no hard allowance.

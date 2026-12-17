@@ -1940,6 +1940,7 @@ pub fn recent(r: *Runtime, a: A) ![]const m.BackgroundResult {
 
 pub const log = Store.writeLog;
 pub const inventory = Store.inventory;
+pub const stats = Store.stats;
 
 pub const HandoffRun = struct {
     dir: []const u8,

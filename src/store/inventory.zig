@@ -1,4 +1,4 @@
-//! Read-only views of the sessions under one project root for `hanu session`: summaries,
+//! Session inventory across projects, including `hanu session` summaries,
 //! export and lock-checked removal. Never repairs a journal or touches a draft.
 
 const std = @import("std");
@@ -8,6 +8,34 @@ const mem = std.mem;
 const m = @import("hanu_model");
 const S = @import("session.zig");
 const fs = @import("files.zig");
+
+/// Walk an iterable sessions root. Names and directory handles are borrowed
+/// only for ctx.visit(io, project, id, dir). Never descend through a link.
+pub fn each(io: Io, base: Io.Dir, ctx: anytype) !void {
+    var projects = base.iterate();
+    while (try projects.next(io)) |p| {
+        if (p.kind != .directory) continue;
+        const project = base.openDir(io, p.name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => continue,
+        };
+        defer project.close(io);
+        try eachIn(io, project, p.name, ctx);
+    }
+}
+
+pub fn eachIn(io: Io, project: Io.Dir, name: []const u8, ctx: anytype) !void {
+    var sessions = project.iterate();
+    while (try sessions.next(io)) |entry| {
+        if (entry.kind != .directory or !validId(entry.name)) continue;
+        const dir = project.openDir(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => continue,
+        };
+        defer dir.close(io);
+        try ctx.visit(io, name, entry.name, dir);
+    }
+}
 
 /// A session's optional display name, written once at creation beside the journal.
 pub const name_file = "name";
@@ -123,14 +151,29 @@ const head_bytes = 1024 * 1024;
 /// an unterminated last line is a write in progress and is skipped.
 /// For a reader that sums a whole journal; `read` and `peek` keep every batch.
 pub fn stream(gpa: A, io: Io, dir: Io.Dir, ctx: anytype) !bool {
+    var reads: Reads = .{};
+    return streamCounted(gpa, io, dir, ctx, &reads, .salvage);
+}
+
+pub const Reads = struct { opens: usize = 0, bytes: u64 = 0 };
+
+/// Count actual journal opens and bytes, even on verification failure.
+/// Salvage can check hashes without metadata. Stats must not cache a guess
+/// about which batches an unreadable publication record excludes.
+pub fn streamCounted(gpa: A, io: Io, dir: Io.Dir, ctx: anytype, reads: *Reads, policy: enum { salvage, published_only }) !bool {
     var meta_ar = std.heap.ArenaAllocator.init(gpa);
     defer meta_ar.deinit();
-    const meta: ?S.Meta = S.readMeta(meta_ar.allocator(), io, dir) catch |err| if (err == error.OutOfMemory) return err else null;
+    const meta: ?S.Meta = S.readMeta(meta_ar.allocator(), io, dir) catch |err| switch (err) {
+        error.Canceled, error.OutOfMemory => return err,
+        error.FileNotFound => null,
+        else => if (policy == .published_only) return false else null,
+    };
     const journal = fs.regular(io, dir, "session.jsonl") catch |err| switch (err) {
         error.FileNotFound => return true,
         else => return err,
     };
     defer journal.close(io);
+    reads.opens += 1;
     var index: Index = .{ .a = gpa, .meta = meta };
     defer index.heads.deinit(gpa);
     var rec = std.heap.ArenaAllocator.init(gpa);
@@ -143,6 +186,7 @@ pub fn stream(gpa: A, io: Io, dir: Io.Dir, ctx: anytype) !bool {
     while (true) {
         const n = try journal.readPositional(io, &.{&buf}, offset);
         if (n == 0) break;
+        reads.bytes += n;
         offset += n;
         var rest = buf[0..n];
         while (rest.len > 0) {

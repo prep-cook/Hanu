@@ -26,6 +26,17 @@
 
 始终传播 `session.jsonl`、`meta.json` 和 `working/context.jsonl` 的写入与同步错误。移除已退役的 `edit-<epoch>.jsonl` 文件和保存 `working/context.jsonl.rejected` 都是尽力而为。这两种操作都不得递归删除目录。失败不得阻塞发布或恢复，也不得使已发布状态失效。
 
+<a id="stats-snapshot-and-cache"></a>
+### Stats 快照与缓存
+
+工作线程调用 `hanu_runtime.stats.load(gpa, io, root, cache, now_ms)`，传入可遍历的会话根目录、`Config.openCacheDir(io)` 返回的可选缓存目录和一次读取的当前时间。调用方负责关闭目录。快照的 `summary(.all)`、`summary(.week)` 和 `summary(.month)` 均不访问磁盘。用完后调用 `destroy()` 释放快照。
+
+1. 每次打开时遍历所有项目和有效的会话 ID，不跟随目录符号链接。按项目键和会话 ID 查找缓存，核对日志的设备号、inode 号、大小和纳秒级修改时间。日志同步后，`meta.json` 仍可能发布新批次，因此也要核对它的这四项信息。
+2. 缓存未命中时，从日志开头逐批校验，忽略末尾没有换行符的行。暂存已发布批次的统计结果，整份日志通过校验后才计入总量。日志文件不存在时视为空。日志损坏、缺少根节点或无法读取已有的 `meta.json` 时，丢弃该会话的全部统计结果，计入不可读会话数。
+3. 会话有变动时替换原有统计结果，删除会话后移除对应记录，分叉出的新会话单独校验。缓存只保存索引键、按天和模型汇总的计数以及每行首末两条响应的时间，不保存对话内容和校验器状态。先生成三个范围的完整快照，再按[容量上限](6-invariants.md#61-resource-limits)淘汰缓存记录。
+
+`Config.cache_dir` 优先选用 `$XDG_CACHE_HOME/hanu/usage-stats-v1.json`，其次为 `$HOME/.cache/hanu/usage-stats-v1.json`。忽略相对路径。没有绝对路径或无法打开私有目录时，不使用磁盘缓存。JSON 无效、校验和不符、版本不匹配或会话根目录的设备号或 inode 号变化时，重建缓存。更改统计规则、校验规则或单位时，递增缓存版本号。
+
 <a id="turn-file-records"></a>
 ### 轮次文件记录
 
