@@ -135,18 +135,45 @@ const Span = struct {
 
 const Row = struct { day: i64, model: []const u8, totals: Counts, span: Span };
 
+const Seen = std.StringHashMapUnmanaged(void);
+const hash_len = 64;
+
 /// Journal buffers expire at the next batch. Only copy a model on first use.
 const One = struct {
     io: Io,
     a: A,
     rooted: bool = false,
+    seen: *const Seen,
+    prefix: m.BlobHash,
+    defer_forks: bool,
+    parent: ?[]const u8 = null,
+    shared: ?[hash_len]u8 = null,
+    owned: std.ArrayList(u8) = .empty,
     days: std.AutoArrayHashMapUnmanaged(i64, std.StringArrayHashMapUnmanaged(Row)) = .empty,
 
-    pub fn record(one: *One, nodes: []const m.EventNode) !void {
+    pub fn beginFork(one: *One, parent: []const u8) !bool {
+        one.parent = try one.a.dupe(u8, parent);
+        return !one.defer_forks;
+    }
+
+    pub fn record(one: *One, nodes: []const m.EventNode, hash: []const u8) !void {
         try one.io.checkCancel();
+        // Forks copy whole batches. Hash the history too: after divergence
+        // two resumes can write identical batches at the same node IDs.
+        one.prefix = m.BlobHash.of(&(one.prefix.digest ++ hash[0..hash_len].*));
+        var counted = false;
         for (nodes) |n| switch (n.kind) {
             .session_init => one.rooted = one.rooted or n.id == .root,
             .model_turn => |turn| if (turn.status == .completed) {
+                if (!counted) {
+                    const id = one.prefix.hex();
+                    if (one.parent != null and one.seen.contains(&id)) {
+                        one.shared = id;
+                        return;
+                    }
+                    try one.owned.appendSlice(one.a, &id);
+                    counted = true;
+                }
                 const day = utcDay(n.ts_ms);
                 const models = (try one.days.getOrPutValue(one.a, day, .empty)).value_ptr;
                 const slot = try models.getOrPut(one.a, turn.model);
@@ -258,7 +285,7 @@ fn summarize(st: *Snapshot, io: Io, tmp: A, sessions: []const Session) !void {
 const filename = "usage-stats-v1.json";
 const max_bytes = 16 * 1024 * 1024;
 // Bump for any change in verification, counting rules or units.
-const version = 1;
+const version = 2;
 const Identity = struct { device: u64, inode: u64 };
 const Stamp = struct {
     file: Identity,
@@ -316,6 +343,11 @@ const Session = struct {
     id: []const u8,
     key: Key,
     rows: []const Row,
+    parent: ?[]const u8 = null,
+    // Last inherited response batch and concatenated SHA-256 hex IDs of
+    // the batches contributing to rows. A cache hit must still own this suffix.
+    shared: []const u8 = "",
+    owned: []const u8 = "",
 
     fn newest(_: void, x: Session, y: Session) bool {
         return x.key.journal.mtime_ns > y.key.journal.mtime_ns;
@@ -344,6 +376,7 @@ fn readCache(a: A, io: Io, cache: Io.Dir, root: Identity) !Index {
     for (disk.sessions) |session| {
         try io.checkCancel();
         if (!inventory.validId(session.id)) return error.InvalidCache;
+        if (session.owned.len % hash_len != 0 or (session.shared.len != 0 and session.shared.len != hash_len)) return error.InvalidCache;
         for (session.rows) |row| {
             const c = row.totals;
             if (c.requests == 0 or c.priced > c.requests or c.write_reports > c.requests or
@@ -393,8 +426,59 @@ const Scan = struct {
     st: *Snapshot,
     old: Index = .empty,
     sessions: std.ArrayList(Session) = .empty,
+    seen: Seen = .empty,
+    forks: std.StringHashMapUnmanaged([]const u8) = .empty,
+    defer_forks: bool = true,
     hits: usize = 0,
     stable: bool = true,
+
+    fn include(scan: *Scan, session: Session) !void {
+        try scan.sessions.append(scan.a, session);
+        var ids = mem.window(u8, session.owned, hash_len, hash_len);
+        while (ids.next()) |id| try scan.seen.put(scan.a, id, {});
+    }
+
+    fn queue(scan: *Scan, project: []const u8, name: []const u8, parent: []const u8) !void {
+        try scan.forks.put(scan.a, name, try scan.a.print("{s}/{s}", .{ project, parent }));
+    }
+
+    // Visit sources before copies, regardless of directory order. Removing
+    // each pending entry also bounds the walk for cyclic fork metadata.
+    fn finish(scan: *Scan, io: Io, root: Io.Dir) !void {
+        scan.defer_forks = false;
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = scan.forks.keyIterator();
+        while (it.next()) |name| try names.append(scan.a, name.*);
+        mem.sort([]const u8, names.items, {}, struct {
+            fn less(_: void, x: []const u8, y: []const u8) bool {
+                return mem.lessThan(u8, x, y);
+            }
+        }.less);
+        var chain: std.ArrayList([]const u8) = .empty;
+        for (names.items) |start| {
+            var name = start;
+            while (scan.forks.fetchRemove(name)) |entry| {
+                try chain.append(scan.a, entry.key);
+                name = entry.value;
+            }
+            while (chain.pop()) |path| {
+                const slash = mem.findScalar(u8, path, '/').?;
+                const project = path[0..slash];
+                const id = path[slash + 1 ..];
+                const base = root.openDir(io, project, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                    error.Canceled => return err,
+                    else => continue,
+                };
+                defer base.close(io);
+                const dir = base.openDir(io, id, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                    error.Canceled => return err,
+                    else => continue,
+                };
+                defer dir.close(io);
+                try scan.visit(io, project, id, dir);
+            }
+        }
+    }
 
     pub fn visit(scan: *Scan, io: Io, project: []const u8, id: []const u8, dir: Io.Dir) !void {
         try io.checkCancel();
@@ -406,19 +490,25 @@ const Scan = struct {
         const name = try scan.a.print("{s}/{s}", .{ project, id });
         if (scan.old.get(name)) |cached| {
             if (std.meta.eql(cached.key, key)) {
-                try scan.sessions.append(scan.a, cached);
-                scan.hits += 1;
-                return;
+                if (cached.parent) |parent| if (scan.defer_forks) return scan.queue(project, name, parent);
+                // A deleted or replaced source can move the fork boundary.
+                if ((cached.shared.len == 0 or scan.seen.contains(cached.shared)) and
+                    (cached.parent == null or cached.owned.len == 0 or !scan.seen.contains(cached.owned[0..hash_len])))
+                {
+                    scan.hits += 1;
+                    return scan.include(cached);
+                }
             }
         }
         const gpa = st.arena.child_allocator;
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
-        var one: One = .{ .a = scratch.allocator(), .io = io };
+        var one: One = .{ .a = scratch.allocator(), .io = io, .seen = &scan.seen, .prefix = m.BlobHash.of(project), .defer_forks = scan.defer_forks };
         const clean = inventory.streamCounted(gpa, io, dir, &one, &st.reads, .published_only) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             else => false,
         };
+        if (one.parent) |parent| if (scan.defer_forks) return scan.queue(project, name, parent);
         if (!clean or !one.rooted) {
             st.unreadable += 1;
             return;
@@ -428,11 +518,14 @@ const Scan = struct {
         if (Key.read(dir)) |after| {
             if (!std.meta.eql(key, after)) scan.stable = false;
         } else |_| scan.stable = false;
-        try scan.sessions.append(scan.a, .{
+        try scan.include(.{
             .project = name[0..project.len],
             .id = name[project.len + 1 ..],
             .key = key,
             .rows = try one.rows(scan.a),
+            .parent = if (one.parent) |parent| try scan.a.dupe(u8, parent) else null,
+            .owned = try scan.a.dupe(u8, one.owned.items),
+            .shared = if (one.shared) |id_hash| try scan.a.dupe(u8, &id_hash) else "",
         });
     }
 };
@@ -459,6 +552,7 @@ pub fn load(gpa: A, io: Io, root: Io.Dir, cache: ?Io.Dir, now_ms: i64) !*Snapsho
         };
     }
     try inventory.each(io, root, &scan);
+    try scan.finish(io, root);
     try summarize(st, io, a, scan.sessions.items);
     if (cache) |dir| {
         // A hit for every old and current session also rules out deletions.

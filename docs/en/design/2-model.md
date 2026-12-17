@@ -81,7 +81,7 @@ Apply valid `next_shell` snapshots in order from the pre-batch `ShellSnapshot`. 
 
 ### Local Stats
 
-Stats counts each published, completed `model_turn` once per journal across all branches, including rewound work. Group by the recorded `model`. An empty ID forms its own unknown group. Never substitute the launch model.
+Stats counts published, completed `model_turn` nodes once per response across forks. Include all branches, even rewound work. Group by the recorded `model`. An empty ID forms its own unknown group. Never substitute the launch model.
 
 - One response counts as one request. Tokens equal input plus output. Input already includes cache reads and writes. Keep reads separate. Journals do not yet record writes. Omit writes unless at least one response in range records a count, including zero. Any missing count makes that row or total unknown.
 - The UTC date is `floor(ts_ms / 86400000)`, independent of file time. All time includes every date. The 7d and 30d ranges include today and the preceding 6 or 29 whole UTC dates. Count each contributing project and session ID pair once per range.

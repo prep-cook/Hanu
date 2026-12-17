@@ -42,6 +42,15 @@ const Fixture = struct {
         return out.items.len;
     }
 
+    fn fork(f: *Fixture, path: []const u8, parent: []const u8, nodes: []const m.EventNode) !u64 {
+        const bytes = try f.write(path, nodes, "");
+        const tip = nodes[nodes.len - 1].id;
+        const meta: S.Meta = .{ .fork = .{ .session = parent }, .head = tip, .branch = "main", .branches = &.{}, .epoch = .initial, .context_hash = m.BlobHash.of(""), .intents = &.{}, .record_tip = tip };
+        const a = f.arena.allocator();
+        try S.fs.atomic(t.io, f.root, try a.print("{s}/meta.json", .{path}), try std.json.Stringify.valueAlloc(a, meta, .{}));
+        return bytes;
+    }
+
     fn batch(f: *Fixture, out: *std.ArrayList(u8), node: m.EventNode) !void {
         const a = f.arena.allocator();
         const bytes = try std.json.Stringify.valueAlloc(a, &[_]m.EventNode{node}, .{});
@@ -162,8 +171,9 @@ test "stats: cold and warm after append, fork, deletion, replacement and truncat
     try f.compare(now, 1, full, 2);
     try original.setTimestamps(t.io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(1_000_000_000) } });
     try f.compare(now, 1, full, 2);
-    _ = try f.write("p/fork", &nodes, "");
-    try f.compare(now, 1, full, 4);
+    const child = try f.fork("p/fork", "id", &.{ root_node, nodes[1], nodes[2], turn(3, now, "m", 3) });
+    try f.compare(now, 1, child, 3);
+    try f.compare(now, 0, 0, 3);
     try f.root.deleteTree(t.io, "p/fork");
     try f.compare(now, 0, 0, 2);
     try t.expect(std.mem.find(u8, try f.cached(), "fork") == null);
@@ -177,6 +187,60 @@ test "stats: cold and warm after append, fork, deletion, replacement and truncat
     try file.setLength(t.io, first);
     try f.compare(now, 1, first, 1);
     try f.compare(now, 0, 0, 1);
+}
+
+test "stats: fork of a fork counts each priced response once even after deletion" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var paid = turn(1, now - day, "m", 7);
+    paid.kind.model_turn.usage.cost_microusd = 12;
+    const nodes = [_]m.EventNode{ root_node, paid, turn(2, now, "m", 4), turn(3, now + 1, "m", 1) };
+    _ = try f.fork("p/a", "b", &nodes);
+    _ = try f.fork("p/b", "c", nodes[0..3]);
+    _ = try f.write("p/c", nodes[0..2], "");
+    for ([_][]const u8{ "p/b", "p/c", "p/a" }, 0..) |path, i| {
+        const st = try f.load(now);
+        defer st.destroy();
+        const all = st.summary(.all);
+        try t.expectEqual(12, all.totals.cost_microusd);
+        try t.expectEqual(12, all.totals.tokens());
+        try t.expectEqual(3 - i, all.sessions);
+        try t.expectEqual(([_]u64{ 0, 1, day + 1 })[i], all.longest_session.?.duration_ms);
+        try f.compare(now, 0, 0, 3);
+        try f.root.deleteTree(t.io, path);
+    }
+}
+
+test "stats: resume both sides of a fork with overlapping node IDs" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const common = turn(1, now, "m", 1);
+    _ = try f.write("p/source", &.{ root_node, common }, "");
+    _ = try f.fork("p/child", "source", &.{ root_node, common });
+    const initial = try f.load(now);
+    defer initial.destroy();
+    try t.expectEqual(1, initial.summary(.all).sessions);
+    const parent = try f.write("p/source", &.{ root_node, common, turn(2, now, "m", 2) }, "");
+    try f.compare(now, 1, parent, 2);
+    const child = try f.fork("p/child", "source", &.{ root_node, common, turn(2, now, "m", 4) });
+    try f.compare(now, 1, child, 3);
+    try f.compare(now, 0, 0, 3);
+    const st = try f.load(now);
+    defer st.destroy();
+    try t.expectEqual(7, st.summary(.week).totals.tokens());
+}
+
+test "stats: identical batches after fork divergence remain separate" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const common = turn(1, now, "m", 1);
+    const same = turn(3, now, "m", 8);
+    const child = try f.fork("p/child", "source", &.{ root_node, common, turn(2, now, "m", 2), same });
+    try f.compare(now, 1, child, 3);
+    // A previously missing parent now owns the prefix again.
+    const source = try f.write("p/source", &.{ root_node, common, turn(2, now, "m", 4), same }, "");
+    try f.compare(now, 2, source + child, 5);
+    try f.compare(now, 0, 0, 5);
 }
 
 test "stats: publication changes without journal writes" {
@@ -203,7 +267,7 @@ test "stats: invalid version, corrupt or oversize cache and different root rebui
     const bytes = try f.write("p/id", &.{ root_node, turn(1, now, "m", 1) }, "");
     try f.compare(now, 1, bytes, 1);
     const data = try f.arena.allocator().dupe(u8, try f.cached());
-    const field = "\"version\":1";
+    const field = "\"version\":2";
     data[(std.mem.find(u8, data, field) orelse return error.NoVersion) + field.len - 1] = '9';
     // Isolate the version check from the checksum check.
     const checksum = ",\"sha256\":\"";

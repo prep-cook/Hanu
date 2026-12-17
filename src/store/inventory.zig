@@ -47,6 +47,7 @@ pub const Bad = struct { line: u64, reason: []const u8 };
 const Batch = struct {
     line: u64,
     nodes: []const m.EventNode,
+    hash: []const u8 = "",
     verified: bool,
     published: bool,
     turn_files: ?S.TurnFiles = null,
@@ -159,8 +160,9 @@ pub const Reads = struct { opens: usize = 0, bytes: u64 = 0 };
 
 /// Count actual journal opens and bytes, even on verification failure.
 /// Salvage can check hashes without metadata. Stats must not cache a guess
-/// about which batches an unreadable publication record excludes.
-pub fn streamCounted(gpa: A, io: Io, dir: Io.Dir, ctx: anytype, reads: *Reads, policy: enum { salvage, published_only }) !bool {
+/// about which batches an unreadable publication record excludes. In that
+/// mode beginFork can defer a stream and record receives the checked hash.
+pub fn streamCounted(gpa: A, io: Io, dir: Io.Dir, ctx: anytype, reads: *Reads, comptime policy: enum { salvage, published_only }) !bool {
     var meta_ar = std.heap.ArenaAllocator.init(gpa);
     defer meta_ar.deinit();
     const meta: ?S.Meta = S.readMeta(meta_ar.allocator(), io, dir) catch |err| switch (err) {
@@ -168,6 +170,10 @@ pub fn streamCounted(gpa: A, io: Io, dir: Io.Dir, ctx: anytype, reads: *Reads, p
         error.FileNotFound => null,
         else => if (policy == .published_only) return false else null,
     };
+    if (policy == .published_only) {
+        const fork = if (meta) |md| md.fork else null;
+        if (fork) |f| if (!try ctx.beginFork(f.session)) return true;
+    }
     const journal = fs.regular(io, dir, "session.jsonl") catch |err| switch (err) {
         error.FileNotFound => return true,
         else => return err,
@@ -200,7 +206,10 @@ pub fn streamCounted(gpa: A, io: Io, dir: Io.Dir, ctx: anytype, reads: *Reads, p
             var bad: std.ArrayList(Bad) = .empty;
             const b = try index.batch(rec.allocator(), number, line.items, &bad);
             if (bad.items.len != 0) return false;
-            if (b.published) try ctx.record(b.nodes);
+            if (b.published) switch (policy) {
+                .salvage => try ctx.record(b.nodes),
+                .published_only => try ctx.record(b.nodes, b.hash),
+            };
             line.clearRetainingCapacity();
             rest = rest[len + 1 ..];
         }
@@ -290,6 +299,7 @@ const Index = struct {
                 });
             }
         }
+        out.hash = r.hash;
         out.verified = true;
         return out;
     }
