@@ -1042,6 +1042,48 @@ test "setup publication checks all original files before the first replacement" 
     try t.expect(completed.contains(.@"models.json") and completed.contains(.@"config.json"));
 }
 
+test "setup publication rechecks the first original after staging the whole batch" {
+    const Io = std.Io;
+    const files = config.files;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "models.json", .data = "original" });
+    var writes = files.Writes.initFill(null);
+    const path: files.Path = .{ .relative = "." };
+    writes.set(.@"models.json", .{ .path = path, .access = .project, .limit = 64, .original = "original", .bytes = "staged" });
+    writes.set(.@"config.json", .{ .path = path, .access = .project, .limit = 64, .original = null, .bytes = "new" });
+
+    // Edit the first destination at the last temporary file's sync, before any rename.
+    const Editor = struct {
+        threaded: Io.Threaded,
+        dir: Io.Dir,
+        synced: usize = 0,
+
+        fn sync(ctx: ?*anyopaque, file: Io.File) Io.File.SyncError!void {
+            try file.sync(t.io);
+            const threaded: *Io.Threaded = @ptrCast(@alignCast(ctx));
+            const self: *@This() = @fieldParentPtr("threaded", threaded);
+            self.synced += 1;
+            if (self.synced == 2) self.dir.writeFile(t.io, .{ .sub_path = "models.json", .data = "external" }) catch return error.InputOutput;
+        }
+    };
+    var editor: Editor = .{ .threaded = .init(t.allocator, .{}), .dir = tmp.dir };
+    defer editor.threaded.deinit();
+    var io = editor.threaded.io();
+    var ops = io.vtable.*;
+    ops.fileSync = Editor.sync;
+    io.vtable = &ops;
+
+    var completed: files.Completed = undefined;
+    try t.expectError(error.FileChanged, files.publish(a, io, tmp.dir, writes, &completed));
+    try t.expectEqual(0, completed.count());
+    try t.expectEqualStrings("external", try tmp.dir.readFileAlloc(t.io, "models.json", a, .unlimited));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "config.json", .{}));
+}
+
 test "setup source report separates target, inherited values, catalog, environment and flags" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
