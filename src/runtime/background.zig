@@ -330,7 +330,16 @@ pub const Slot = struct {
         defer s.notify(w);
         // Serialize only descriptor acquisition, never supervision or reaping.
         w.startup.lockUncancelable(s.io);
-        var bg: exec.Background = .{ .startup = w.startup };
+        const Ack = struct {
+            q: *Mail,
+            slot: *Slot,
+            fn notify(ptr: *anyopaque) void {
+                const ack: *@This() = @ptrCast(@alignCast(ptr));
+                ack.q.started(ack.slot.io, ack.slot.token);
+            }
+        };
+        var ack: Ack = .{ .q = w.queue, .slot = s };
+        var bg: exec.Background = .{ .startup = w.startup, .on_spawn = .{ .ptr = &ack, .notify = Ack.notify } };
         defer bg.endStartup(s.io);
         if (exec.descriptors.denied()) |reason| {
             s.result = s.failure(error.fd_headroom);

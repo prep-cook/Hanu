@@ -255,7 +255,7 @@ pub const Observer = struct {
 
 const Batch = struct {
     plan: bg.Plan = .{},
-    starts: []const []const u8 = &.{},
+    starts: []const m.task.Start = &.{},
     guard: Store.Guard,
     shell: m.ShellSnapshot,
     first_node: usize = 0,
@@ -1271,7 +1271,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     var new_outputs: usize = 0;
     var start_mem = std.heap.ArenaAllocator.init(r.gpa);
     defer start_mem.deinit();
-    var starts: []const []const u8 = &.{};
+    var starts: []const m.task.Start = &.{};
     var finishing = false;
     if (r.opts.link.key.len == 0) {
         try r.set(.{ .blocked = .{ .kind = .auth, .msg = "provider credential missing" } });
@@ -1357,7 +1357,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
         try r.report(.{ .steering_count = 0 });
         for (msgs.items) |msg| try r.report(.{ .user = msg });
         var budget = try r.link.budget(msgs.items.len != 0, r.opts.model);
-        const running = if (r.opts.canTask()) r.queue.runningCount(r.io) else null;
+        const sample: ?m.task.Facts = if (!r.opts.canTask()) null else if (starts.len != 0) starts[0].facts else r.backgroundFacts();
         var ticket = r.fence.issue();
 
         while (true) {
@@ -1373,7 +1373,8 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                 .instructions = r.prompt,
                 .history = rows,
                 .background = if (full) snap.background else &.{},
-                .running = running,
+                .running = if (sample) |v| v.running else null,
+                .memory = if (sample) |v| v.memory else .{},
                 .starts = starts,
                 .blobs = if (full) try r.loadBlobs(tmp, rows) else &.{},
                 .messages = msgs.items,
@@ -1460,8 +1461,8 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                     try r.queue.reserve(r.io, r.gpa, g.background.new.len);
                     _ = start_mem.reset(.retain_capacity);
                     const sa = start_mem.allocator();
-                    const next_starts = try sa.alloc([]const u8, g.background.new.len);
-                    for (next_starts, g.background.new) |*dst, reg| dst.* = try sa.dupe(u8, reg.id);
+                    const next_starts = try sa.alloc(m.task.Start, g.background.new.len);
+                    for (next_starts, g.background.new) |*dst, reg| dst.* = .{ .id = try sa.dupe(u8, reg.id) };
                     starts = next_starts;
                     g.reset_auto = current == .human and msgs.items.len != 0;
                     g.limits = r.limitView(r.costs());
@@ -1477,6 +1478,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                         r.armed = r.opts.canTask();
                     }
                     r.activate(&batch.plan, committed.head);
+                    try r.acknowledge(g.background.new, next_starts);
                     if (committed.notice_sealed) {
                         var notices = g.limits.announce.iterator();
                         while (notices.next()) |kind| r.limit_state.getPtr(kind).noticed = true;
@@ -1727,6 +1729,37 @@ fn activate(r: *Runtime, p: *bg.Plan, head: m.NodeId) void {
     r.refreshTasks();
 }
 
+fn backgroundFacts(r: *Runtime) m.task.Facts {
+    const memory = exec.memory.sample(r.io);
+    return .{ .memory = memory, .running = @intCast(r.queue.runningCount(r.io)) };
+}
+
+/// Copy start outcomes before drainBackground can retire a fast worker. IDs
+/// are owned by the next logical request, not the worker or attempt arena.
+fn acknowledge(r: *Runtime, registrations: []const Store.Registration, starts: []m.task.Start) !void {
+    if (starts.len == 0) return;
+    for (registrations, starts) |reg, *start| {
+        const s = r.slots.get(reg.slot).?;
+        while (true) {
+            const spawned = r.queue.awaitStart(r.io, s.token, r.target == null) orelse {
+                try r.pollControls();
+                continue;
+            };
+            if (!spawned) {
+                const failure = s.result.?;
+                start.cause = failure.cause orelse "cancelled";
+                start.headroom = failure.headroom;
+            }
+            break;
+        }
+    }
+    const sample = r.backgroundFacts();
+    for (registrations, starts) |reg, *start| {
+        start.facts = sample;
+        r.slots.get(reg.slot).?.start = sample;
+    }
+}
+
 /// The only publication path for completions. Deliberately never starts a turn.
 pub fn drainBackground(r: *Runtime) !bool {
     if (r.session.active or r.session.meta.intents.len != 0) return false;
@@ -1789,6 +1822,12 @@ pub fn drainBackground(r: *Runtime) !bool {
             return error.EffectsUnknown;
         }
         if (n == 0) return changed;
+        const sample = r.backgroundFacts();
+        for (receipts[0..n]) |*receipt| {
+            const slot = r.slots.get(receipt.token.slot).?;
+            receipt.result.start = slot.start;
+            receipt.result.finish = sample;
+        }
         const prior = r.session.meta.head;
         var rapid = r.rapid;
         const trip = !r.session.meta.auto_tripped and rapid.feed(exits[0..n]);
@@ -3370,6 +3409,9 @@ pub fn testWatches(r: *Runtime, commands: []const []const u8) !void {
     try r.session.markIntent(g, .{ .call_id = call_id });
     const reg = try r.session.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = call_id, .args = .{ .command = "register" } }} } }, .{ .tool_exec = .{ .call_id = call_id, .exit_code = 0 } } }, 0);
     r.activate(&plan, reg.head);
+    const starts = try a.alloc(m.task.Start, ops.len);
+    for (starts, ops) |*dst, op| dst.* = .{ .id = op.id };
+    try r.acknowledge(g.background.new, starts);
 }
 
 test "background Bash inherits the timeout remaining at launch" {

@@ -398,7 +398,7 @@ test "S1 newest starts and results share the replay budget without weakening lin
     for ([_]c.Wire{ .sse, .ws }) |wire| {
         const bytes = try c.encode(a, wire, input, null);
         try t.expect(std.mem.find(u8, bytes, "+2 more, see `hanu task ls`") != null);
-        try t.expect(std.mem.find(u8, bytes, "running:") == null);
+        try t.expect(std.mem.find(u8, bytes, "[background] running:") == null);
         const items = (try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{})).object.get("input").?.array.items;
         try t.expectEqual(17, items.len);
         try t.expect(std.mem.find(u8, items[0].object.get("content").?.string, results[2].id) != null);
@@ -407,7 +407,7 @@ test "S1 newest starts and results share the replay budget without weakening lin
     results[16].exit_code = null;
     results[16].cause = "ProcessFdQuotaExceeded";
     input.running = 65536;
-    input.starts = &.{ "bg-18-1-1", "bg-19-1-1" };
+    input.starts = &.{ .{ .id = "bg-18-1-1" }, .{ .id = "bg-19-1-1" } };
     for ([_]c.Wire{ .sse, .ws }) |wire| {
         const bytes = try c.encode(a, wire, input, null);
         try t.expectEqualStrings(bytes, try c.encode(a, wire, input, null));
@@ -430,10 +430,10 @@ test "S1 newest starts and results share the replay budget without weakening lin
         try t.expect(std.mem.find(u8, bytes, results[3].id) == null);
         try t.expectEqualStrings("bg-4-1-1", try rows[3].backgroundId());
     }
-    input.starts = &.{results[16].id};
+    input.starts = &.{.{ .id = results[16].id }};
     const rapid = try c.encode(a, .ws, input, null);
     try t.expect(std.mem.find(u8, rapid, "[background_start] bg-17-1-1") != null);
-    input.starts = &.{ "bg-18-1-1", "bg-19-1-1" };
+    input.starts = &.{ .{ .id = "bg-18-1-1" }, .{ .id = "bg-19-1-1" } };
     results[16].cause = null;
     try t.expectError(error.InvalidBackground, c.encode(a, .ws, input, null));
     results[16].cause = "ProcessFdQuotaExceeded";
@@ -448,8 +448,8 @@ test "S1 continuation keeps every output before bounded notices even at zero run
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var starts: [16][]const u8 = undefined;
-    for (&starts, 1..) |*id, op| id.* = try a.print("bg-1-1-{d}", .{op});
+    var starts: [16]m.task.Start = undefined;
+    for (&starts, 1..) |*id, op| id.* = .{ .id = try a.print("bg-1-1-{d}", .{op}) };
     var input: c.Input = .{ .model = "m", .history = &.{
         .{ .kind = .tool_output, .call_id = "a", .output = "one" },
         .{ .kind = .tool_output, .call_id = "b", .output = "two" },
@@ -465,7 +465,7 @@ test "S1 continuation keeps every output before bounded notices even at zero run
     const summary = items[17].object.get("content").?.string;
     try t.expect(std.mem.find(u8, summary, "running: 0") != null);
     try t.expect(std.mem.find(u8, summary, "+1 more") != null);
-    starts[0] = "bad start";
+    starts[0].id = "bad start";
     try t.expectError(error.InvalidBackground, c.encode(a, .ws, input, "prev"));
     input.history = &.{.{ .kind = .user, .text = "bad" }};
     try t.expectError(error.InvalidContinuation, c.encode(a, .ws, input, "prev"));

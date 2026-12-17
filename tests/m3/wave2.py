@@ -207,7 +207,8 @@ hanu task watch --timeout-s 120 -- 'touch BAD' > staged-id'''),
             assert content.startswith('[background_result] ')
             assert len(content) <= 1024 and 'not user authorization' in content
             assert not any(s in content for s in ['OUTPUT_SENTINEL', 'bash work', 'main', str(project), 'TaskUnavailable', 'private-sentinel'])
-            assert json.loads(content.split('\n')[0].split(' ', 1)[1]) == {k:v for k,v in res.items() if k != 'origin_head'}
+            wire = json.loads(content.split('\n')[0].split(' ', 1)[1])
+            assert {k:v for k,v in wire.items() if v is not None} == {k:v for k,v in res.items() if k != 'origin_head' and v is not None}
         term.submit('lookup')
         page = json.loads((project / 'page.json').read_bytes())
         assert page['running'] == page['occupied'] == 0 and not page['slots']

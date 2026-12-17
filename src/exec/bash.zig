@@ -24,6 +24,7 @@ pub const Background = struct {
     spawned: bool = false,
     signal: ?u8 = null,
     startup: ?*Io.Mutex = null,
+    on_spawn: ?struct { ptr: *anyopaque, notify: *const fn (*anyopaque) void } = null,
 
     pub fn endStartup(bg: *Background, io: Io) void {
         if (bg.startup) |lock| lock.unlock(io);
@@ -394,6 +395,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     };
     if (opts.background) |bg| {
         bg.spawned = true;
+        if (bg.on_spawn) |callback| callback.notify(callback.ptr);
         bg.endStartup(io);
     }
     var sink: Sink = if (background) .{ .spilled = true, .limit = m.task.max_saved } else .{};

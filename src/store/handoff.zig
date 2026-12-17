@@ -88,7 +88,7 @@ const page_size = 100;
 const Options = struct {
     policy: task.Policy = .{},
     results: []const m.BackgroundResult = &.{},
-    starts: []const Text = &.{},
+    starts: []const task.Start = &.{},
 };
 
 // A state digest binds the index to the invocation. Fixed strides allow a
@@ -98,8 +98,8 @@ const Index = struct {
     starts: u32,
 
     const header_size = 40;
-    const result_size = 512;
-    const start_size = 33;
+    const result_size = 1024;
+    const start_size = 384;
     const min_ref = "{\"kind\":\"background_result\",\"id\":\"bg-1-1-1\"}".len;
     const max_results = m.context.max_bytes / min_ref;
 
@@ -124,10 +124,11 @@ const Index = struct {
             _ = try std.fmt.bufPrint(&row, "{f}", .{std.json.fmt(result, .{})});
             try w.writeAll(&row);
         }
-        for (opts.starts) |id| {
-            _ = try task.Id.parse(id);
-            try w.writeAll(id);
-            try w.splatByteAll(' ', start_size - id.len);
+        for (opts.starts) |start| {
+            _ = try task.Id.parse(start.id);
+            var row: [start_size]u8 = @splat(' ');
+            _ = try std.fmt.bufPrint(&row, "{f}", .{std.json.fmt(start, .{})});
+            try w.writeAll(&row);
         }
         try w.flush();
         try f.setPermissions(io, .fromMode(0o400));
@@ -148,12 +149,12 @@ const Index = struct {
 
     const Notice = union(enum) {
         result: m.BackgroundResult,
-        start: Text,
+        start: task.Start,
 
         pub fn jsonStringify(notice: Notice, j: *std.json.Stringify) !void {
             switch (notice) {
                 .result => |result| try j.write(result),
-                .start => |id| try j.write(.{ .kind = "start", .id = id }),
+                .start => |v| try j.write(.{ .kind = "start", .id = v.id, .cause = v.cause, .headroom = v.headroom, .facts = v.facts }),
             }
         }
     };
@@ -172,9 +173,9 @@ const Index = struct {
                 try result.validate();
                 notice.* = .{ .result = result };
             } else {
-                const id = std.mem.trimEnd(u8, row, " ");
-                _ = try task.Id.parse(id);
-                notice.* = .{ .start = id };
+                const start = try std.json.parseFromSliceLeaky(task.Start, a, row, .{});
+                _ = try task.Id.parse(start.id);
+                notice.* = .{ .start = start };
             }
         }
         return notices;
@@ -379,7 +380,7 @@ test "S1 ls pages occupied slots and notice facts without spending operations" {
     slots[0].state = .ready;
     slots[1].state = .cancel_requested;
     const h = try create(a, t.io, working, @fromBackingInt(200), 1, 64, slots, .{
-        .starts = &.{slots[1].id},
+        .starts = &.{.{ .id = slots[1].id }},
         .results = &.{.{ .id = "bg-150-1-1", .origin_head = @fromBackingInt(1), .branch_ref = &@as([64]u8, @splat('a')), .status = .exited, .exit_code = 0, .duration_ms = 2, .observed_bytes = 0, .saved_bytes = 0, .archive = null, .log_incomplete = false }},
     });
     defer h.close();

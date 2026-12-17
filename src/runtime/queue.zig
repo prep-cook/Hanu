@@ -92,7 +92,7 @@ expected: std.AutoHashMapUnmanaged(TaskKey, Expected) = .empty,
 defer_navigation: bool = false,
 
 const TaskKey = struct { slot: u32, generation: u64 };
-const Expected = struct { token: m.task.Token, cancelling: bool = false };
+const Expected = struct { token: m.task.Token, started: bool = false, cancelling: bool = false };
 fn identity(t: m.task.Token) TaskKey {
     return .{ .slot = t.slot, .generation = t.generation };
 }
@@ -376,6 +376,28 @@ pub fn expect(q: *Q, io: Io, t: m.task.Token) void {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
     q.expected.putAssumeCapacityNoClobber(identity(t), .{ .token = t });
+}
+
+/// Starts use the existing token latch, never a lossy preview. An early
+/// completion without a successful spawn is itself the acknowledgment.
+pub fn started(q: *Q, io: Io, token: m.task.Token) void {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    const entry = q.expected.getPtr(identity(token)) orelse return;
+    if (!std.meta.eql(entry.token, token)) return;
+    entry.started = true;
+    q.ready.signal(io);
+}
+
+pub fn awaitStart(q: *Q, io: Io, token: m.task.Token, controls: bool) ?bool {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    while (true) {
+        if (q.expected.get(identity(token)).?.started) return true;
+        if (q.readyLocked(token)) return false;
+        if (controls and (q.cancel_pending or q.commandIndex(.live) != null)) return null;
+        q.ready.waitUncancelable(io, &q.mutex);
+    }
 }
 
 pub fn complete(q: *Q, io: Io, t: m.task.Token) bool {
