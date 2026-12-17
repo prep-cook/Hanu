@@ -1,6 +1,6 @@
 //! Two Git trees in a disposable repository. Only the index probe sees the worktree.
 const std = @import("std");
-const bash = @import("bash.zig");
+const git = @import("git.zig");
 const ownership = @import("hanu_ownership");
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -125,18 +125,6 @@ pub fn deinit(d: *Diff) void {
     d.parent.close(d.io);
 }
 
-fn environment(a: A, base: *const Map) !Map {
-    var env = Map.init(a);
-    var it = base.iterator();
-    while (it.next()) |kv| {
-        if (!std.mem.startsWith(u8, kv.key_ptr.*, "GIT_")) try env.put(kv.key_ptr.*, kv.value_ptr.*);
-    }
-    try env.put("LC_ALL", "C");
-    try env.put("GIT_TERMINAL_PROMPT", "0");
-    try env.put("GIT_NO_LAZY_FETCH", "1");
-    return env;
-}
-
 fn inside(path: Str, root: Str) bool {
     return eq(u8, root, "/") or (std.mem.startsWith(u8, path, root) and (path.len == root.len or path[root.len] == '/'));
 }
@@ -164,9 +152,9 @@ const Scan = struct {
         if (s.deadline.durationFromNow(s.io).raw.toNanoseconds() <= 0) return error.Timeout;
     }
 
-    fn run(s: *Scan, dir: Str, args: []const Str, options: bash.GitOptions) !Str {
+    fn run(s: *Scan, dir: Str, args: []const Str, options: git.Options) !Str {
         try s.check();
-        const prefix = (try bash.gitPrefix(s.a, s.io, &s.env, dir)) ++ .{
+        const prefix = (try git.argvPrefix(s.a, s.io, &s.env, dir)) ++ .{
             "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "--no-pager", "--literal-pathspecs",
         };
         var argv: [32]Str = undefined;
@@ -175,7 +163,7 @@ const Scan = struct {
         var opts = options;
         opts.deadline = s.deadline;
         opts.stop = s.options.stop;
-        return bash.git(s.a, s.io, &s.env, argv[0 .. prefix.len + args.len], opts);
+        return git.run(s.a, s.io, &s.env, argv[0 .. prefix.len + args.len], opts);
     }
 
     fn rev(s: *Scan) !?Str {
@@ -194,11 +182,8 @@ const Scan = struct {
     }
 
     fn init(a: A, io: Io, base: *const Map, cwd: Str, options: Options) !Scan {
-        const deadline: Io.Clock.Timestamp = if (options.scan_timeout) |timeout|
-            .fromNow(io, .{ .clock = .awake, .raw = timeout })
-        else
-            bash.gitDeadline(io);
-        var s: Scan = .{ .a = a, .io = io, .cwd = cwd, .deadline = deadline, .options = options, .env = try environment(a, base) };
+        const deadline = git.deadlineFromNow(io, options.scan_timeout);
+        var s: Scan = .{ .a = a, .io = io, .cwd = cwd, .deadline = deadline, .options = options, .env = try git.scanEnvironment(a, base) };
         const paths = s.run(cwd, &.{ "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "objects", "--git-path", "index", "--git-path", "info/exclude", "--show-object-format" }, .{}) catch |err| switch (err) {
             error.GitProbeFailed => return error.NotWorktree,
             else => return err,

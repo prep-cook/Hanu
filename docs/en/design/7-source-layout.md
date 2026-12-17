@@ -8,6 +8,8 @@ The Messages codec is in `src/provider/messages.zig`.
 
 `src/ownership.zig` checks open descriptors for `config`, `hanu_store` and `hanu_exec`. Config and Store also share private creation modes and directory sync.
 
+`src/exec/git.zig` owns the launch and status probes. `src/exec/bash.zig` shares its executable lookup and non-reaping exit check. `src/exec/turn_diff.zig` uses the Git runner directly and clears inherited `GIT_*` variables for each scan.
+
 In `src/store/`:
 
 - `session.zig` owns the writer, turn guards and commits. `metadata.zig` checks publication metadata and plans pending tasks. `background_history.zig` indexes their origins and settlements.

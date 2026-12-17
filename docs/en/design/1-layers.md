@@ -52,6 +52,8 @@ graph TB
 | L2 | One bounded mailbox (`Mail`), epoch fencing, inline `reconcileTo()`, steering and background tasks | The runtime alone derives `ProgramStatus` and notifies observers synchronously. |
 | L3 | Configuration, catalog and Skills lookup, wiring, terminal protocol and both frontends | Never send network requests, launch tools or mutate `EventTree` directly. Only `tui` imports `libvaxis`. |
 
+`zig build test-dag` compiles `src/exec/deny_*.zig` with the `hanu_exec` import table. It checks that the compiler rejects `hanu_store`, `config` and relative imports outside the module. The `roundtrip_test` integration test imports both `hanu_exec` and `hanu_store` under its own root.
+
 Keep API fields (`response_id`, `segment_id`, `previous_response_id`, `prompt_cache_key`, `encrypted_content`, `reasoning_content`), HTTP/WS details, `libvaxis` types and terminal escapes out of L0 and L2. `tui` and `headless` share the runtime and `term_proto`. The core has no `if (is_tui)` branches.
 
 L0 defines Unicode space separators and single-line controls. Callers decide which characters to reject. `hanu_ownership` shares descriptor ownership checks, private permissions and directory sync without a peer import between data planes.

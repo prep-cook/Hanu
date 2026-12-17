@@ -9,6 +9,8 @@ Messages 编解码器位于 `src/provider/messages.zig`。
 
 `config`、`hanu_store` 和 `hanu_exec` 都通过 `src/ownership.zig` 核对已打开描述符的所有者。配置与存储还共用私有创建权限和目录同步。
 
+`src/exec/git.zig` 负责启动时的 Git 探测和工作区状态查询。`src/exec/bash.zig` 复用该模块查找可执行文件，检查子进程是否退出但不提前回收。`src/exec/turn_diff.zig` 直接调用该模块执行 Git 命令，每次扫描前清除继承的 `GIT_*` 变量。
+
 `src/store/` 内的职责：
 
 - `session.zig` 管理写入方、轮次守卫和提交。`metadata.zig` 校验发布元数据并规划待处理任务。`background_history.zig` 索引任务来源与结算记录。

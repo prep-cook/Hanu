@@ -4,7 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const m = @import("hanu_model");
-const linux = std.os.linux;
+const git = @import("git.zig");
 const posix = std.posix;
 const A = std.mem.Allocator;
 const Map = std.process.Environ.Map;
@@ -12,6 +12,9 @@ const Map = std.process.Environ.Map;
 pub const memory = @import("memory.zig");
 pub const descriptors = @import("descriptors.zig");
 pub const snapshot = @import("snapshot.zig");
+pub const gitLaunch = git.launch;
+pub const GitState = git.State;
+pub const gitState = git.state;
 pub const TurnDiff = @import("turn_diff.zig");
 pub const Archive = @import("archive.zig");
 pub const Sink = @import("sink.zig");
@@ -68,139 +71,6 @@ const wrapper =
     \\builtin exit "$?"
 ;
 
-fn program(a: A, io: Io, base: *const Map, name: []const u8) ![]const u8 {
-    var paths = std.mem.splitScalar(u8, base.get("PATH") orelse return error.NoExecutable, ':');
-    while (paths.next()) |p| {
-        if (!Io.Dir.path.isAbsolute(p)) continue;
-        const path = try Io.Dir.path.join(a, &.{ p, name });
-        Io.Dir.accessAbsolute(io, path, .{ .execute = true }) catch |err| switch (err) {
-            error.FileNotFound, error.AccessDenied, error.PermissionDenied => continue,
-            else => return err,
-        };
-        return path;
-    }
-    return error.NoExecutable;
-}
-
-pub const GitOptions = struct {
-    stdin: ?Io.File = null,
-    stop: ?*const Io.Event = null,
-    truncated: ?*bool = null,
-    deadline: ?Io.Clock.Timestamp = null,
-};
-
-pub fn gitDeadline(io: Io) Io.Clock.Timestamp {
-    return .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(2) });
-}
-
-pub fn git(a: A, io: Io, base: *const Map, argv: []const []const u8, opts: GitOptions) ![]const u8 {
-    var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = base, .stdin = if (opts.stdin) |file| .{ .file = file } else .ignore, .stdout = .pipe, .stderr = .ignore });
-    defer {
-        if (child.id) |pid| posix.kill(pid, .KILL) catch {};
-        child.kill(io);
-    }
-    var storage: Io.File.MultiReader.Buffer(1) = undefined;
-    var reader: Io.File.MultiReader = undefined;
-    reader.init(a, io, storage.toStreams(), &.{child.stdout.?});
-    defer reader.deinit();
-    const deadline = opts.deadline orelse gitDeadline(io);
-    while (true) {
-        // Future.cancel joins. Instead the turn owner signals a stop and this
-        // worker checks it even when Git has not written anything to stdout.
-        var until = deadline;
-        if (opts.stop) |stop| {
-            if (stop.isSet()) return error.Canceled;
-            const poll = Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(20) });
-            if (poll.compare(.lt, deadline)) until = poll;
-        }
-        reader.fill(4096, .{ .deadline = until }) catch |err| switch (err) {
-            error.EndOfStream => break,
-            error.Timeout => if (until.compare(.lt, deadline)) continue else return err,
-            else => return err,
-        };
-        const bytes = reader.reader(0).buffered();
-        if (bytes.len <= 65536) continue;
-        const flag = opts.truncated orelse return error.GitOutputTooLong;
-        const end = std.mem.findScalarLast(u8, bytes[0..65536], 0) orelse return error.InvalidGitOutput;
-        flag.* = true;
-        if (!std.unicode.utf8ValidateSlice(bytes[0..end])) return error.InvalidGitOutput;
-        return a.dupe(u8, bytes[0..end]);
-    }
-    try reader.checkAnyError();
-    // EOF can precede exit. Keep the same deadline until wait cannot block.
-    while (!try exited(child.id.?)) {
-        if (opts.stop) |stop| if (stop.isSet()) return error.Canceled;
-        if (deadline.durationFromNow(io).raw.toNanoseconds() <= 0) return error.Timeout;
-        try Io.sleep(io, .fromMilliseconds(1), .awake);
-    }
-    if (!(try child.wait(io)).success()) return error.GitProbeFailed;
-    const bytes = try reader.toOwnedSlice(0);
-    if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidGitOutput;
-    return bytes;
-}
-
-pub fn gitPrefix(a: A, io: Io, base: *const Map, cwd: []const u8) ![6][]const u8 {
-    return .{ try program(a, io, base, "git"), "--no-optional-locks", "-C", cwd, "-c", "core.fsmonitor=false" };
-}
-
-pub fn gitLaunch(a: A, io: Io, base: *const Map, cwd: []const u8) !m.GitLaunch {
-    const prefix = try gitPrefix(a, io, base, cwd);
-    const opts: GitOptions = .{ .deadline = gitDeadline(io) };
-    const branch = git(a, io, base, &(prefix ++ .{ "symbolic-ref", "-q", "--short", "HEAD" }), opts) catch "";
-    var launch: m.GitLaunch = .{ .git_branch = std.mem.trimEnd(u8, branch, "\n") };
-    // --short returns heads/main for a tag clash, but heads/main can itself be a branch.
-    if (std.mem.startsWith(u8, launch.git_branch, "heads/")) {
-        const full = git(a, io, base, &(prefix ++ .{ "symbolic-ref", "-q", "HEAD" }), opts) catch "";
-        launch.git_branch = std.mem.cutPrefix(u8, std.mem.trimEnd(u8, full, "\n"), "refs/heads/") orelse "";
-    }
-    const paths = git(a, io, base, &(prefix ++ .{ "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir" }), opts) catch return launch;
-    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, paths, "\n"), '\n');
-    const worktree = lines.first();
-    const common = lines.next() orelse "";
-    if (lines.next() != null) return launch;
-    launch.git_worktree = worktree;
-    launch.git_common_dir = common;
-    return launch;
-}
-
-pub const GitState = struct {
-    head: ?[]const u8 = null,
-    truncated: bool = false,
-    dirty: std.StringArrayHashMapUnmanaged(m.ChangedFiles.Path) = .empty,
-};
-
-pub fn gitState(a: A, io: Io, base: *const Map, cwd: []const u8, start: ?GitState) anyerror!GitState {
-    const prefix = try gitPrefix(a, io, base, cwd);
-    var state: GitState = .{};
-    const status = try git(a, io, base, &(prefix ++ .{ "status", "--porcelain=v1", "-z", "--untracked-files=all" }), .{ .truncated = &state.truncated });
-    const rev = git(a, io, base, &(prefix ++ .{ "rev-parse", "--verify", "-q", "HEAD" }), .{}) catch |err| switch (err) {
-        error.GitProbeFailed => "", // unborn branch
-        else => return err,
-    };
-    if (rev.len != 0) state.head = std.mem.trimEnd(u8, rev, "\n");
-    var rows = std.mem.tokenizeScalar(u8, status, 0);
-    while (rows.next()) |row| {
-        if (row.len < 4 or row[2] != ' ') return error.InvalidGitOutput;
-        const path = row[3..];
-        const code = std.mem.trim(u8, row[0..2], " ");
-        try state.dirty.put(a, path, .{ .path = path, .status = code, .preexisting = if (start) |s| s.dirty.contains(path) else false });
-        if (std.mem.findAny(u8, code, "RC") != null) _ = rows.next();
-    }
-    if (start) |s| if (state.head) |end| {
-        if (s.head == null or !std.mem.eql(u8, s.head.?, end)) {
-            const paths = if (s.head) |old|
-                try git(a, io, base, &(prefix ++ .{ "diff", "--name-only", "-z", try a.print("{s}..{s}", .{ old, end }), "--" }), .{ .truncated = &state.truncated })
-            else
-                try git(a, io, base, &(prefix ++ .{ "ls-tree", "-r", "--name-only", "-z", end }), .{ .truncated = &state.truncated });
-            var names = std.mem.tokenizeScalar(u8, paths, 0);
-            while (names.next()) |path| {
-                if (!state.dirty.contains(path)) try state.dirty.put(a, path, .{ .path = path, .status = "committed", .preexisting = s.dirty.contains(path) });
-            }
-        }
-    };
-    return state;
-}
-
 fn captureFile(io: Io, dir: Io.Dir) !Io.File {
     var nonce: [16]u8 = undefined;
     try io.randomSecure(&nonce);
@@ -225,45 +95,9 @@ fn signalGroup(pid: posix.pid_t, sig: posix.SIG, leader_exited: bool) !void {
     posix.kill(-pid, sig) catch |err| switch (err) {
         error.ProcessNotFound => {},
         // Darwin may report EPERM when only the unreaped anchor remains (foreground or background).
-        error.PermissionDenied => if (builtin.os.tag != .macos or !(leader_exited or (exited(pid) catch false))) return err,
+        error.PermissionDenied => if (builtin.os.tag != .macos or !(leader_exited or (git.exited(pid) catch false))) return err,
         else => return err,
     };
-}
-
-fn exited(pid: posix.pid_t) !bool {
-    if (builtin.os.tag == .macos) {
-        // Darwin sys/wait.h: observe the leader without releasing the PGID anchor.
-        const Darwin = struct {
-            const P_PID = 1;
-            const WEXITED = 0x04;
-            const WNOWAIT = 0x20;
-            const WNOHANG = 1;
-
-            extern "c" fn waitid(c_int, u32, *std.c.siginfo_t, c_int) c_int;
-        };
-        while (true) {
-            var info: std.c.siginfo_t = std.mem.zeroes(std.c.siginfo_t);
-            const rc = Darwin.waitid(Darwin.P_PID, @intCast(pid), &info, Darwin.WEXITED | Darwin.WNOWAIT | Darwin.WNOHANG);
-            switch (posix.errno(rc)) {
-                .SUCCESS => {
-                    if (info.pid == 0) return false;
-                    if (info.pid == pid) return true;
-                    return error.WaitObservationFailed;
-                },
-                .INTR => continue,
-                else => return error.WaitObservationFailed,
-            }
-        }
-    }
-    var info: linux.siginfo_t = undefined;
-    while (true) {
-        info.fields.common.first.piduid.pid = 0;
-        switch (linux.errno(linux.waitid(.PID, pid, &info, linux.W.EXITED | linux.W.NOWAIT | linux.W.NOHANG, null))) {
-            .SUCCESS => return info.fields.common.first.piduid.pid != 0,
-            .INTR => continue,
-            else => return error.WaitObservationFailed,
-        }
-    }
 }
 
 fn now(io: Io) i64 {
@@ -290,7 +124,7 @@ fn supervise(io: Io, pid: posix.pid_t, fd: posix.fd_t, deadline: i64, sink: ?*Si
         }
         const ms = now(io);
         var next = ms + idle;
-        if (exit_at == null and try exited(pid)) exit_at = ms;
+        if (exit_at == null and try git.exited(pid)) exit_at = ms;
         const task_cancel = if (io.checkCancel()) false else |_| true;
         // A dead background leader fixes its own status, not the lifetime of
         // siblings still in the PGID (even with output redirected).
@@ -392,7 +226,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     var ar = std.heap.ArenaAllocator.init(arena);
     defer ar.deinit();
     const tmp = ar.allocator();
-    const bash = try program(tmp, io, base, "bash");
+    const bash = try git.program(tmp, io, base, "bash");
     const background = opts.background != null;
     const cwd = try effectiveCwd(tmp, shell, spec);
     var env = try snapshot.environment(tmp, base, shell, opts.private_env, opts.host_env, opts.worker_env);
@@ -412,7 +246,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     if (posix.errno(posix.system.fcntl(pipe[0], posix.F.SETFL, nonblock)) != .SUCCESS) return error.SpawnFailed;
     const output: Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
     const spawn: std.process.SpawnOptions = .{
-        .argv = if (background) &.{ bash, "-c", try std.mem.concat(tmp, u8, &.{ background_prelude, spec.command }), "hanu-bg" } else &.{ bash, "-c", wrapper, "hanu-bash", spec.command, try tmp.print("{d}", .{state.?.handle}), try program(tmp, io, base, "env") },
+        .argv = if (background) &.{ bash, "-c", try std.mem.concat(tmp, u8, &.{ background_prelude, spec.command }), "hanu-bg" } else &.{ bash, "-c", wrapper, "hanu-bash", spec.command, try tmp.print("{d}", .{state.?.handle}), try git.program(tmp, io, base, "env") },
         .environ_map = &env,
         .cwd = .{ .path = cwd },
         .pgid = 0,
