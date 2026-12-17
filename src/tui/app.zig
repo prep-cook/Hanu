@@ -131,6 +131,9 @@ worker: ?Io.Future(void) = null,
 poll_at: i64 = 0,
 /// The last frame's wait ends at `poll_at`.
 poll_wait: bool = false,
+/// Under view.mutex: the page posted to the owner and not yet delivered.
+/// Only another cursor posts again; a refused post leaves this unset.
+window_asked: ?u32 = null,
 openers: Io.Group = .init,
 /// /resume previews being read and laid out.
 previews: Io.Group = .init,
@@ -216,6 +219,7 @@ fn observeTasks(ptr: *anyopaque, tasks: rt.TaskViews) void {
     const s: *App = @ptrCast(@alignCast(ptr));
     s.view.mutex.lockUncancelable(s.io);
     defer s.view.mutex.unlock(s.io);
+    if (s.window_asked == tasks.cursor) s.window_asked = null;
     // An unchanged version still brings the window Progress asked for.
     const asked = tasks.cursor == s.view.task_cursor and tasks.cursor != s.view.window_cursor;
     if (s.view.task_version == tasks.version and !asked) return;
@@ -536,19 +540,27 @@ fn bgSettled(s: *App) !void {
     try s.view.bgSettled();
 }
 
-/// Ask for the window Progress lists when it has not arrived. While idle it
-/// loads at once; during a turn the owner delivers it, even within a silent
-/// Bash call. Requests coalesce at the latest cursor.
+/// Ask for the window Progress lists when it has not arrived and was not
+/// already asked for. While idle it loads at once; during a turn the owner
+/// delivers it, even within a silent Bash call. Requests coalesce at the
+/// latest cursor.
 fn askWindow(s: *App) !void {
     const cursor = blk: {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
         const o = s.overlay orelse return;
-        if (o.kind != .progress or s.view.task_cursor == s.view.window_cursor) return;
-        break :blk s.view.task_cursor;
+        const at = s.view.task_cursor;
+        if (o.kind != .progress or at == s.view.window_cursor or s.window_asked == at) return;
+        s.window_asked = at;
+        break :blk at;
     };
     // Idle ctl drains synchronously, so never post while holding view.mutex.
-    _ = s.ctl(.{ .task_window = cursor }) catch |err| if (err != error.QueueFull) return err;
+    _ = s.ctl(.{ .task_window = cursor }) catch |err| {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        if (s.window_asked == cursor) s.window_asked = null;
+        if (err != error.QueueFull) return err;
+    };
 }
 
 fn note(s: *App, msg: []const u8) !void {
@@ -1574,8 +1586,9 @@ fn watching(s: *const App) bool {
 /// that Progress or a live pager shows once a second. Workers publish no
 /// event per archive read, so this is how observed bytes and states keep
 /// moving after an archive stops growing. A new page comes from askWindow.
-/// During a turn the owner delivers the window. Either way the pager follows
-/// the copied rows at the same deadline; a redraw before it touches no file.
+/// During a turn the owner delivers the window, and the deadline posts again
+/// a page the full queue refused. Either way the pager follows the copied
+/// rows at the same deadline; a redraw before it touches no file.
 fn pollTasks(s: *App, now: i64) !void {
     const cursor = blk: {
         try s.view.mutex.lock(s.io);
@@ -1587,6 +1600,7 @@ fn pollTasks(s: *App, now: i64) !void {
         if (s.worker != null or s.view.owner == null) break :blk null;
         break :blk s.view.task_cursor;
     };
+    if (cursor == null and s.worker != null) try s.askWindow();
     // Borrowed until the next call; copied under the view lock.
     const tasks = if (cursor) |at| s.engine.taskWindow(at) else null;
     try s.view.mutex.lock(s.io);
@@ -3013,6 +3027,54 @@ test "during a turn the owner delivers the window Progress asked for, and a live
     try t.expectEqual(40, s.overlay.?.facts.?.observed_bytes);
     try s.pollTasks(now + 1000);
     try t.expectEqual(80, s.overlay.?.facts.?.observed_bytes);
+}
+
+test "during a turn Progress posts a page once, and retries a post the full queue refused at the deadline" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
+    defer engine.deinit();
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    defer s.stop();
+    defer s.closeOverlay();
+    s.wake_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer for (s.wake_fds) |fd| Io.Threaded.closeFd(fd);
+    s.view.owner = &engine;
+    s.worker = .{ .any_future = null, .result = {} };
+    defer s.worker = null;
+    s.overlay = Overlay.progressView(&s.view);
+    // PgDn asked for slot 100 and the owner took the request.
+    s.overlay.?.progress.cursor = 100;
+    s.view.task_cursor = 100;
+    try s.askWindow();
+    (engine.queue.popCommand(t.io) orelse return error.TestUnexpectedResult).release(engine.gpa);
+    // While that delivery is pending an arrow key posts nothing.
+    try s.event(.{ .key = .{ .k = .{ .codepoint = v.Key.down }, .pasted = false } });
+    try t.expectEqual(0, engine.queue.len);
+    observeTasks(&s, engine.taskWindow(100));
+    try t.expectEqual(100, s.view.window_cursor);
+    // A full queue refuses the next page; the deadline posts it again.
+    while (true) engine.post(.ack_effects) catch |err| switch (err) {
+        error.QueueFull => break,
+        else => return err,
+    };
+    s.view.task_cursor = 200;
+    try s.askWindow();
+    engine.queue.clear(t.io, engine.gpa);
+    s.poll_at = 0;
+    try s.pollTasks(s.view.now());
+    const ev = engine.queue.popCommand(t.io) orelse return error.TestUnexpectedResult;
+    defer ev.release(engine.gpa);
+    try t.expectEqual(200, ev.data.command.task_window);
+    observeTasks(&s, engine.taskWindow(200));
+    try t.expectEqual(200, s.view.window_cursor);
 }
 
 test "Ctrl-click reads stable painted links across view, overlay, frame reset and diff; motion is quiet" {
