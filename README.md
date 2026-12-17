@@ -37,6 +37,20 @@ hanu config show                        # Show each setting and the layer that s
 
 `probe` reads the model catalog and makes one attempt per selected transport. Without a key it prints `SKIP` and exits `77` without sending a request. Any failed check exits `1`.
 
+## Memory use
+
+Hanu is one statically linked binary with no JavaScript or other runtime underneath. Idle memory after the first screen:
+
+| Agent | Version | Idle RSS | Peak RSS (VmHWM) |
+|---|---|---|---|
+| Hanu | 0.1.0-alpha | 4.8 MiB | 4.8 MiB |
+| Codex CLI | 0.178.0 | 86–90 MiB | 99–102 MiB |
+| Claude Code | 2.1.348 | 102.7 MiB | 105–107 MiB |
+| Gemini CLI | 0.74.0 | 421 MiB | 421 MiB |
+| OpenCode | 1.19.6 | 1.7–1.8 GiB | 1.8–2.3 GiB |
+
+Measured on Linux x86_64 on 2026-12-17. Each agent started in a 120×40 pseudo-terminal with an empty `HOME` and sat idle for 12 seconds. The figures sum `/proc/<pid>/status` over the agent's process tree, across two runs. Gemini CLI and OpenCode were installed from npm. Memory grows with a long conversation, so these are lower bounds for every agent.
+
 ## Documentation
 
 - [Commands and keys](docs/en/guide/commands.md)
