@@ -221,7 +221,7 @@ pub fn hint(f: *const Find, a: A, words: *const i18n.Viewer) !?[]const u8 {
         .wrapped => words.wrapped,
         .missing => words.missing,
         // Only an archive scan stops here, and only the pager reads archives.
-        .limited => return " 16 MiB limit · n/N continue · q closes",
+        .limited => return " 16 MiB limit · n/N continue · q close",
     };
     return try a.print(" {s} · /{s} · {s} · {s}", .{ state, f.query.text(), words.next, words.quit });
 }

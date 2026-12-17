@@ -23,7 +23,10 @@ def check_bounded():
             idle=term.raw.index(term.osc('idle'))
             assert b'\x1b_Gi=31,' in term.raw[:idle] and b'Message Hanu' in term.raw[:idle] and b'\x1b[?2026l' in term.raw[:idle]
             assert b'\x1b[?1049h' not in term.raw[:idle]  # inline on the primary screen
-            term.submit('BIG');sd=locate();log=next((sd/'artifacts').glob('*.log'));size=log.stat().st_size;cap=512*1024;assert size>2*cap
+            # A lone call commits with the text after it: wait for that frame, so the
+            # title, which quotes the caption, is in scrollback before the pager opens.
+            at=term.submit('BIG');term.until(at,[b'finished']);term.until(term.raw.index(b'finished',at),[b'\x1b[?2026l'])
+            sd=locate();log=next((sd/'artifacts').glob('*.log'));size=log.stat().st_size;cap=512*1024;assert size>2*cap
             def key(data,marker):
                 at=len(term.raw);os.write(term.fd,data);term.until(at,[marker]);return bytes(term.raw[at:])
             page=len(term.raw);key(b'/pag\t\r',b'512 KiB');assert b'bytes 0..524288' in term.raw[page:] and b'\x1b[?1049h' in term.raw[page:];assert b'UNTRUSTED-CAPTION' not in term.raw[page:] and b'\x1b]2;UNTRUSTED-CAPTION' not in term.raw
@@ -463,10 +466,23 @@ def check_hierarchy():
                 return needle()
             wait(pumped, 'PTY condition', seconds)
 
+        def transcript():
+            # Every body row of the Ctrl+O viewer from Home to the end. PgDn moves one
+            # row less than the body; the footer counts the rows still below.
+            viewer()
+            send(b'\x1b[H')
+            body = lambda: [row.removesuffix('▕').rstrip() for row in t.screen.lines()[2:-1]]
+            rows = body()
+            while (below := re.search(r'↑ (\d+)L', t.screen.lines()[-1])):
+                send(b'\x1b[6~')
+                page = body()
+                rows += page[-min(int(below.group(1)), len(page) - 1):]
+            return rows
+
         began = time.monotonic()
         at = t.submit(prompt, 'working')
         t.until(at, [b'LIVE-64'], 5)
-        _, live = inline()
+        raw, live = inline()
         elapsed = time.monotonic()-began
         print(f'live after {elapsed:.3f}s\n'+'\n'.join(live), flush=True)
         assert elapsed < 5
@@ -474,16 +490,21 @@ def check_hierarchy():
         assert live[c].startswith('❯ Queue another message…') and live[c-1] == live[c+1] == '─'*len(live[c-1])
         assert re.fullmatch(r'\S g\(\)\{ git · \d+s · esc to interrupt', live[c-2]), live[c-2]
         assert live[-1] == '◆ Hanu  fixture · medium · /tmp/project (main) · ctx ~22% · 209k/922k', live[-1]
-        # Finished calls of the unpublished batch wait compact in the live area; the
-        # running call shows its tail. No groups, rails or hint rows.
-        assert any(re.fullmatch(r'● Bash\(g\(\)\{ git .*\) · exit 0 · \d+\.\ds', row) for row in live), live
+        # The calls wait in one open group: its Running line, the failure's label, the
+        # dim hint with the latest command, then the running call's tail.
+        assert [row for row in live if row.startswith('● ')] == ['● Running 64 shell commands… · 1 failed'], live
+        assert sum(bool(re.fullmatch(r'  ⎿  \$ g\(\)\{ git .* · exit 1', row)) for row in live) == 1, live
+        hint = live[c-7]
+        assert re.fullmatch(r'  ⎿  \$ g\(\)\{ git .*', hint) and ' · ' not in hint, live
+        colors = re.findall(r'\x1b\[38;2;(\d+;\d+;\d+)m', raw[:raw.rindex(hint.removeprefix('  ⎿  '))])
+        assert colors[-1] == '97;114;132', ('the hint is not muted', colors[-1])
         assert live[c-4].strip() == 'LIVE-64' and not live[c-3] and not any(x in row for row in live for x in ('│ ▾', '┃', '^O', '^P', '╭─ Bash', '● idle'))
-        print('live: compact unpublished calls, running tail, status, footer', flush=True)
+        print('live: one open group, its failure, the dim hint, running tail, status, footer', flush=True)
 
         # The viewer expands every cell, including the running call, and keeps its
         # place while output arrives.
         lines = viewer()
-        assert all(any(row.removesuffix('▕').strip() == x for row in lines) for x in ('⎿  omitted', '2', '3', '4', '5', 'LIVE-64')), lines
+        assert all(any(row.removesuffix('▕').strip() == x for row in lines) for x in ('omitted', '2', '3', '4', '5', 'LIVE-64')), lines
         send(b'\x1b[H')
         top = t.screen.lines()
         assert top[-1].endswith('L · End ↓') and once('❯ hc:t86  Verify the workspace gate and report.', top), top
@@ -540,8 +561,8 @@ def check_hierarchy():
         (project / 'release64').touch()
         settle(lambda: (project / 'reached70').exists(), 10)
         _, live = inline()
-        # The second batch (#2..#64) is published and committed; #65..#69 wait compact.
-        assert sum(bool(re.fullmatch(r'● Bash\(.*\) · exit 0 · \d+\.\ds', row)) for row in live) == 5, live
+        # No text between the batches: all 70 calls stay in the one open group.
+        assert [row for row in live if row.startswith('● ')] == ['● Running 70 shell commands… · 1 failed'], live
         assert 'LIVE-70' in '\n'.join(live)
         at = len(t.raw)
         (project / 'release70').touch()
@@ -549,16 +570,18 @@ def check_hierarchy():
         _, finished = inline()
         print('done:\n'+'\n'.join(finished), flush=True)
         c = composer(finished)
-        # Idle: no status row, only the breathing row above the rule.
-        assert finished[c].startswith('❯ Message Hanu…') and finished[c-5] == '◆ ' + answer_text and finished[c-2] == ''
-        assert re.fullmatch(r'  70 tool calls · [\d.]+s · ↑ 209k ↓ 3 · 1 exit≠0', finished[c-3]), finished[c-3]
-        # Commit once: every call is in scrollback + screen exactly once.
+        # Idle: no status row, only blank rows above the rule. One group line leaves the
+        # transcript short of the screen, so the region sits below blank rows.
+        a = finished.index('◆ ' + answer_text)
+        assert finished[c].startswith('❯ Message Hanu…') and not finished[a+1] and not any(finished[a+3:c-1])
+        assert re.fullmatch(r'  70 tool calls · [\d.]+s · ↑ 209k ↓ 3 · 1 exit≠0', finished[a+2]), finished[a+2]
+        # Commit once: the 70 calls are one line and the failure's tail, exactly once.
         h = history()
-        heads = [i for i, row in enumerate(h) if row.startswith('● Bash(')]
-        assert len(heads) == 70 and not any(' · exit 0 · ' in row for row in h), (len(heads), '\n'.join(h))
-        assert all(h.count(f'  ⎿  content {n}') == 1 for n in range(1, 71) if n not in (41, 62, 64, 70))
+        assert h.count('● Ran 70 shell commands · 1 failed (ctrl+o to expand)') == 1, '\n'.join(h)
+        assert not any(row.startswith(('● Bash(', '● Running')) or ' · exit 0 · ' in row or 'content ' in row for row in h), '\n'.join(h)
+        assert sum(bool(re.fullmatch(r'  ⎿  \$ g\(\)\{ git .* · exit 1', row)) for row in h) == 1, '\n'.join(h)
         assert all(once(x, h) for x in ('❯ hc:t86  Verify the workspace gate and report.', '◆ ' + prose,
-                                        '◆ ' + answer_text, 'FIRST-62', '⎿  exit 1')), h
+                                        '◆ ' + answer_text)), h
         assert not any('<hc ' in row for row in h)
         context = journal.parent / 'working/context.jsonl'
         snapshots = {p:p.read_bytes() for p in [journal, context, *(journal.parent/'artifacts').glob('*.log')]}
@@ -568,7 +591,12 @@ def check_hierarchy():
         final_output = 'omitted\n2\n3\n4\n5\nLIVE-70\n'+last
         copied(b'/copy bash\r', final_output)
         copied(b'/copy\r', answer_text)
-        assert any('LAST-70' in row for row in viewer())
+        # Ctrl+O keeps every call: its own cell, command, output and log.
+        rows = transcript()
+        assert sum(row.startswith('● Bash(') for row in rows) == 70, '\n'.join(rows)
+        assert all(sum(row.strip() == f'content {n}' for row in rows) == 1 for n in range(1, 71) if n not in (41, 62, 64, 70))
+        assert sum(row.strip() == 'exit 1' for row in rows) == 1 and once('FIRST-62', rows) and once('LAST-70', rows)
+        assert sum(row.strip().startswith('… full log · ') for row in rows) == 2, '\n'.join(rows)
         send(b'q', b'\x1b[?1049l')
         assert len(lab.wires)==4 and all(p.read_bytes()==data for p,data in snapshots.items())
         print(f'70 calls committed once; /copy bash {len(final_output)} bytes including spill middle, /copy answer, unchanged journal/context/logs',flush=True)
@@ -579,9 +607,10 @@ def check_hierarchy():
             settle(lambda: '  +98 queued' in t.screen.lines())  # a cell diff may reuse the digits
             _, queue = inline()
             print('102 real ready notices:\n'+'\n'.join(queue),flush=True)
-            assert any(re.fullmatch(r'● Bash\(pwd\) · no exit code · [\d.]+s', row) for row in queue), queue
-            running = queue.index('● Bash(echo LIVE-QUEUE; while [[ ! -e finish-queue ]]; do sleep .05; done)')
-            assert queue[running+1].strip() == 'LIVE-QUEUE'
+            assert queue.count('● Running 2 shell commands… · 1 failed') == 1 and not any(row.startswith('● Bash(') for row in queue), queue
+            assert '  ⎿  $ pwd · no exit code' in queue
+            running = queue.index('     LIVE-QUEUE')
+            assert queue[running-1].startswith('  ⎿  $ '), queue  # the hint
             assert [row for row in queue if row.startswith('○ Bash(')] == ['○ Bash(true queue-0)', '○ Bash(true queue-1)']
             assert '  +98 queued' in queue
             send(b'/theme sky\r')
@@ -596,7 +625,8 @@ def check_hierarchy():
         t.until(at,[t.osc('done')])
         _, after = inline()
         c = composer(after)
-        assert after[c-5] == '◆ QUEUE DONE' and re.fullmatch(r'  102 tool calls · [\d.]+s · ↑ 10 ↓ 3 · 1 no exit', after[c-3]), after
+        a = after.index('◆ QUEUE DONE')
+        assert re.fullmatch(r'  102 tool calls · [\d.]+s · ↑ 10 ↓ 3 · 1 no exit', after[a+2]) and not any(after[a+3:c-1]), after
         assert len(lab.wires) == 6
         print('102 ready: hard and running compact rows, two queued rows and a count; f lists only #41 and #71', flush=True)
 

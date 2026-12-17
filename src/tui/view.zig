@@ -45,6 +45,9 @@ const Followed = struct { id: ?m.task.Id = null, raw: std.ArrayList(u8) = .empty
 /// A background task's command, kept after its slot settles.
 pub const Title = struct { id: m.task.Id, command: [160]u8 };
 
+/// An open group's hint keeps a command on screen at least this long.
+pub const hint_ms = 700;
+
 a: A,
 io: Io,
 host: []const u8,
@@ -141,6 +144,16 @@ session_dir: ?Io.Dir = null,
 tails: [4]Tail = @splat(.{}),
 followed: Followed = .{},
 titles: std.ArrayList(Title) = .empty,
+/// The call an open group's hint shows, and since when.
+hint_call: struct { serial: usize = 0, at: i64 = 0 } = .{},
+/// `/bg` commands the runtime accepted and has not answered, oldest first.
+/// It answers them in order.
+asked: std.ArrayList(Asked) = .empty,
+/// Tasks whose cancellation was accepted, once each, until its result
+/// arrives or a restore finds it gone.
+stopping: std.ArrayList(m.task.Id) = .empty,
+/// Staged tasks that left their slot: an interruption discards them.
+unstaged: [4]?m.task.Id = @splat(null),
 
 pub fn links(s: *View) Doc.Links {
     return .{ .a = s.a, .pool = s.borrowed_links orelse &s.link_pool, .host = s.host, .cwd = s.cwd.items };
@@ -161,12 +174,150 @@ pub fn setTodo(s: *View, raw: []const u8, at: i64) !void {
 
 /// Take the runtime's task slots, remembering each command for Progress.
 pub fn setTasks(s: *View, tasks: rt.TaskViews) !void {
+    for (s.tasks) |entry| if (entry) |old| if (old.state == .staged) {
+        const kept = for (tasks) |entry_now| {
+            if (entry_now != null and std.meta.eql(entry_now.?.id, old.id)) break true;
+        } else false;
+        if (!kept) for (&s.unstaged) |*slot| if (slot.* == null) {
+            slot.* = old.id;
+            break;
+        };
+    };
     s.tasks = tasks;
     for (tasks) |entry| if (entry) |task| {
         if (mem.sliceTo(&task.command, 0).len == 0 or s.taskTitle(task.id) != null) continue;
         if (s.titles.items.len == 64) _ = s.titles.orderedRemove(0);
         try s.titles.append(s.a, .{ .id = task.id, .command = task.command });
     };
+}
+
+/// A `/bg` command waiting for its answer: a listing, or the tasks a cancel
+/// names and which of them were staged.
+pub const Asked = struct { list: bool = false, ids: [4]?m.task.Id = @splat(null), staged: [4]bool = @splat(false) };
+
+/// Make room to remember one more `/bg` command before posting it.
+pub fn askRoom(s: *View) !void {
+    try s.asked.ensureUnusedCapacity(s.a, 1);
+}
+
+/// Remember a `/bg` command the runtime accepted, with the tasks a cancel
+/// names, so its answer meets it. Call `askRoom` first.
+pub fn asking(s: *View, op: @FieldType(rt.Command, "bg")) void {
+    var ask: Asked = .{ .list = op == .list };
+    switch (op) {
+        .list => {},
+        .cancel => |id| ask.ids[0] = id,
+        .all => for (s.tasks, &ask.ids) |entry, *id| if (entry) |task| switch (task.state) {
+            .staged, .running, .cancel_requested => id.* = task.id,
+            .ready, .unknown => {},
+        },
+    }
+    for (ask.ids, &ask.staged) |entry, *staged| if (entry) |id| {
+        staged.* = for (s.tasks) |task| {
+            if (task != null and std.meta.eql(task.?.id, id)) break task.?.state == .staged;
+        } else false;
+    };
+    s.asked.appendAssumeCapacity(ask);
+}
+
+/// The oldest command waiting, when it is of the kind an answer is for.
+fn answered(s: *View, list: bool) ?Asked {
+    if (s.asked.items.len == 0 or s.asked.items[0].list != list) return null;
+    return s.asked.orderedRemove(0);
+}
+
+/// Every command posted has been processed. A cancel still waiting lost its
+/// answer to an error, so its tasks still run; nothing waits for a later answer.
+pub fn bgSettled(s: *View) !void {
+    defer s.asked.clearRetainingCapacity();
+    for (s.asked.items) |ask| if (!ask.list) {
+        _ = try s.stopRows(ask.ids, .cancel_failed);
+    };
+}
+
+/// The runtime's answer to the oldest `/bg` command, or the staged tasks an
+/// interruption discarded. A refused or unknown cancel and a task already
+/// finished leave stop-task cells now; an accepted one watches its tasks
+/// until each ends. True when the cells replace the note.
+fn bgAnswer(s: *View, text: []const u8) !bool {
+    const notes = rt.bg_note;
+    if (mem.eql(u8, text, notes.discarded)) {
+        defer s.unstaged = @splat(null);
+        return s.stopRows(s.unstaged, .stopped);
+    }
+    const requested = mem.eql(u8, text, notes.requested);
+    const outcome: ?cells.Stop = if (mem.eql(u8, text, notes.finished))
+        .already_finished
+    else if (mem.eql(u8, text, notes.not_found))
+        .cancel_failed
+    else
+        null;
+    const ask = s.answered(!requested and outcome == null) orelse return false;
+    if (outcome) |o| return s.stopRows(ask.ids, o);
+    if (!requested) return false;
+    try s.stopping.ensureUnusedCapacity(s.a, ask.ids.len);
+    for (ask.ids, ask.staged) |entry, staged| if (entry) |id| {
+        for (&s.unstaged) |*left| if (left.* != null and std.meta.eql(left.*.?, id)) {
+            left.* = null;
+        };
+        // A task still in its slot waits for its result, even when ready: only
+        // the result says whether the cancel stopped it. A second cancel waits
+        // with the first. A revoked staged task has left its slot: that is its
+        // stop. Any other task gone finished first.
+        if (s.slotOf(id) != null) {
+            if (s.stoppingAt(id) == null) s.stopping.appendAssumeCapacity(id);
+        } else _ = try s.stopRows(.{ id, null, null, null }, if (staged) .stopped else .already_finished);
+    };
+    return false;
+}
+
+fn slotOf(s: *const View, id: m.task.Id) ?usize {
+    for (s.tasks, 0..) |entry, i| if (entry != null and std.meta.eql(entry.?.id, id)) return i;
+    return null;
+}
+
+fn stoppingAt(s: *const View, id: m.task.Id) ?usize {
+    for (s.stopping.items, 0..) |entry, i| if (std.meta.eql(entry, id)) return i;
+    return null;
+}
+
+/// After a restore, a cancel waiting on a task the session no longer has
+/// gets no result: it waits no more.
+fn dropGoneStops(s: *View) void {
+    var i: usize = 0;
+    while (i < s.stopping.items.len) {
+        if (s.slotOf(s.stopping.items[i]) == null) _ = s.stopping.swapRemove(i) else i += 1;
+    }
+}
+
+/// A refused `/bg` command: a cancel leaves its tasks running.
+pub fn bgRefused(s: *View) !void {
+    const ask = s.answered(false) orelse {
+        _ = s.answered(true);
+        return;
+    };
+    _ = try s.stopRows(ask.ids, .cancel_failed);
+}
+
+/// A background task ended: the cell for a cancel that was waiting on it.
+fn stopEnded(s: *View, result: m.BackgroundResult) !void {
+    const id = m.task.Id.parse(result.id) catch return;
+    const i = s.stoppingAt(id) orelse return;
+    _ = s.stopping.swapRemove(i);
+    _ = try s.stopRows(.{ id, null, null, null }, if (result.status == .cancelled) .stopped else .already_finished);
+}
+
+fn stopRows(s: *View, ids: [4]?m.task.Id, outcome: cells.Stop) !bool {
+    var any = false;
+    for (ids) |entry| if (entry) |id| {
+        const what = if (s.taskTitle(id)) |title| try s.a.dupe(u8, title) else try id.text(s.a);
+        errdefer s.a.free(what);
+        const i = try s.block(.stop, "", false);
+        s.blocks.items[i].cmd = what;
+        s.blocks.items[i].stop = outcome;
+        any = true;
+    };
+    return any;
 }
 
 /// The remembered command of a background task.
@@ -263,6 +414,8 @@ pub fn deinit(s: *View) void {
     s.calls.deinit(s.a);
     s.todo.deinit(s.a);
     s.titles.deinit(s.a);
+    s.asked.deinit(s.a);
+    s.stopping.deinit(s.a);
     s.followed.raw.deinit(s.a);
     s.usage_rows.deinit(s.a);
     inline for (.{ "state_record", "branch", "cwd", "pending", "hint", "problem", "done_msg", "retry_reason" }) |f| @field(s, f).deinit(s.a);
@@ -413,12 +566,21 @@ fn plan(s: *View, c: m.Call) !*Block {
         };
         break :blk try s.newCard(c.call_id);
     };
+    const description = c.args.description orelse "";
+    if (!mem.eql(u8, b.description, description)) {
+        const text = try s.a.dupe(u8, description);
+        b.preview_cols = null;
+        s.invalidate(s.calls.items[b.ordinal - 1]);
+        s.a.free(b.description);
+        b.description = text;
+    }
     if (!mem.eql(u8, b.cmd, c.args.command)) {
         const cmd = try s.a.dupe(u8, c.args.command);
         b.preview_cols = null;
         s.invalidate(s.calls.items[b.ordinal - 1]);
         s.a.free(b.cmd);
         b.cmd = cmd;
+        b.cmd_doc.reset();
         // An override or a preceding tool in the same batch can make the
         // execution directory unknowable. Never rebase a historical command.
         if (c.args.cwd == null and b.ordinal == s.batch_start + 1 and b.base.len == 0)
@@ -619,9 +781,10 @@ pub fn update(s: *View, e: rt.Report) !void {
         },
         .bg_count => |n| s.bg_count = n,
         .bg_list => |text| {
-            _ = try s.block(.background, text, false);
+            if (!try s.bgAnswer(text)) _ = try s.block(.background, text, false);
         },
         .background_result => |result| {
+            try s.stopEnded(result);
             var ar = std.heap.ArenaAllocator.init(s.a);
             defer ar.deinit();
             const i = try s.block(.background, try m.feedback.background(ar.allocator(), result), false);
@@ -642,7 +805,11 @@ pub fn update(s: *View, e: rt.Report) !void {
             _ = try s.block(.interruption, text, false);
             try s.note("Turn interrupted · " ++ m.feedback.workspace);
         },
-        .diagnostic => |text| try s.note(text),
+        .diagnostic => |text| {
+            // A command the worker refuses reports its error name; only `/bg` raises this one.
+            if (mem.eql(u8, text, "TaskUnavailable")) try s.bgRefused();
+            try s.note(text);
+        },
         .status => |st| {
             const prev = s.status;
             s.status = st;
@@ -656,6 +823,7 @@ pub fn update(s: *View, e: rt.Report) !void {
                 s.began = s.now();
                 s.turn_start = s.calls.items.len;
             }
+            if (prev == .working and st != .working) s.sealLast();
             if (st == .done) {
                 // Render the actual calls, not a rewrite of the runtime's wire message.
                 var issues: std.enums.EnumArray(Issue, usize) = .initFill(0);
@@ -909,6 +1077,7 @@ pub fn restoreState(s: *View, r: *rt) !void {
     s.unknown_effects = (try r.session.pendingIntents(ar.allocator())).len;
     if (!r.session.unknown()) if (r.pauseReason()) |why| try s.note(why);
     s.tasks = r.taskViews();
+    s.dropGoneStops();
     s.steering = r.steeringView();
     s.queued = s.steering.len;
     s.bg_count = r.session.meta.pending_bg.len;
@@ -968,6 +1137,7 @@ pub fn restore(s: *View, r: *rt) !void {
     s.unknown_effects = intents.len;
     if (!r.session.unknown()) if (r.pauseReason()) |why| try s.note(why);
     s.tasks = r.taskViews();
+    s.dropGoneStops();
     s.steering = r.steeringView();
     s.queued = s.steering.len;
     s.bg_count = r.session.meta.pending_bg.len;
@@ -991,7 +1161,7 @@ fn committable(s: *const View, i: usize) bool {
     if (lineage and i >= s.published_upto) return false;
     return switch (b.kind) {
         .assistant, .thought => !b.staged,
-        .bash => b.finished() or b.state == .not_started,
+        .bash => (b.finished() or b.state == .not_started) and !b.group.open,
         else => true,
     };
 }
@@ -1001,6 +1171,7 @@ fn committable(s: *const View, i: usize) bool {
 pub fn commitInto(s: *View, a: A, win: v.Window) !u16 {
     var c = s.cellCtx(a, s.now());
     c.fold = .committed;
+    s.regroup(.committed);
     var y: u16 = 0;
     while (y < win.height and s.commit.block < s.blocks.items.len) {
         const i = s.commit.block;
@@ -1020,8 +1191,52 @@ pub fn commitInto(s: *View, a: A, win: v.Window) !u16 {
 }
 
 /// Whether a commit is waiting.
-pub fn committing(s: *const View) bool {
+pub fn committing(s: *View) bool {
+    s.regroup(.committed);
     return s.commit.block < s.blocks.items.len and s.committable(s.commit.block);
+}
+
+/// Group runs of Bash calls for `fold`. See `cells.foldGroups`.
+fn regroup(s: *View, fold: cells.Fold) void {
+    cells.foldGroups(s.blocks.items, s.status == .working, fold);
+}
+
+/// The turn has ended: its last call closes its group, so a later turn's
+/// calls never join a group already committed.
+fn sealLast(s: *View) void {
+    var it = mem.reverseIterator(s.calls.items);
+    while (it.next()) |i| {
+        const b = &s.blocks.items[i];
+        if (b.state == .queued) continue;
+        b.sealed = true;
+        return;
+    }
+}
+
+/// Keep an open group's hint on one call for at least `hint_ms`, then show
+/// the latest. The hint sits above the call it names, so a call arriving
+/// meanwhile does not move it.
+fn holdHint(s: *View, tick: i64) void {
+    for (s.blocks.items, 0..) |*head, i| {
+        if (head.group.role != .head or !head.group.open) continue;
+        var latest: ?*Block = null;
+        var held: ?*Block = null;
+        for (s.blocks.items[i..]) |*b| {
+            if (b.kind == .bash and b.group.role != .none) {
+                latest = b;
+                if (b.serial == s.hint_call.serial) held = b;
+            }
+            if (b.group.last) break;
+        }
+        const newest = latest orelse return;
+        if (held == null or (held != newest and tick - s.hint_call.at >= hint_ms)) {
+            s.hint_call = .{ .serial = newest.serial, .at = tick };
+            held = newest;
+        }
+        newest.group.hint = "";
+        held.?.group.hint = held.?.cmd;
+        return;
+    }
 }
 
 /// Paint the cells not yet committed, bottom-anchored in `win`, one column
@@ -1031,9 +1246,11 @@ fn liveCells(s: *View, a: A, win: v.Window, tick: i64) !u16 {
     if (win.height == 0 or win.width == 0) return 0;
     var c = s.cellCtx(a, tick);
     c.fold = .live;
+    s.regroup(.live);
+    s.holdHint(tick);
     const w = theme.strip(win, 0, win.width -| 1);
     const blocks = s.blocks.items[@min(s.commit.block, s.blocks.items.len)..];
-    cells.foldQueued(blocks);
+    cells.foldQueued(blocks, .live);
     var total: usize = 0;
     for (blocks) |*b| {
         try cells.layout(b, c, w.width, s.cwd.items);
@@ -1126,7 +1343,7 @@ fn cellRows(s: *const View, b: *const Block) usize {
 
 fn cellCtx(s: *const View, a: A, tick: i64) cells.Ctx {
     const cwd = @constCast(s).shortCwd(a) catch "";
-    return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .fold = s.fold, .thinking = s.thinking, .head = .{
+    return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .fold = s.fold, .thinking = s.thinking, .lang = s.lang, .head = .{
         .role = s.role,
         .version = s.version,
         .model = Doc.single(a, s.model) catch "",
@@ -1448,7 +1665,8 @@ pub fn mouse(s: *View, m_event: @import("input.zig").Mouse) !bool {
 fn measure(s: *View, a: A, width: u16, tick: i64) !usize {
     var total: usize = 0;
     const c = s.cellCtx(a, tick);
-    cells.foldQueued(s.blocks.items);
+    s.regroup(s.fold);
+    cells.foldQueued(s.blocks.items, s.fold);
     for (s.blocks.items) |*b| {
         // A /resume preview laid out off the TTY thread stops here when replaced.
         try s.io.checkCancel();
@@ -1885,8 +2103,12 @@ pub fn viewer(s: *View, a: A, win: v.Window) !void {
     const keys = theme.strip(win, 0, if (where) |right| right - 2 else win.width);
     if (s.feedback.items.len != 0)
         _ = pal.write(keys, y, 0, try Doc.single(a, s.feedback.items), .{ .fg = pal.subtle })
-    else
-        _ = kit.hints(pal, keys, y, 1, &.{ "ctrl+t thinking", "y copy", "Esc/q closes" }, .default);
+    else {
+        const all = [_][]const u8{ "ctrl+t thinking", "y copy", "Esc/q close", "ctrl+p logs" };
+        // A narrow footer drops the last hint whole rather than cut it.
+        const fit = if (1 + kit.hintWidth(&all) <= keys.width) all.len else all.len - 1;
+        _ = kit.hints(pal, keys, y, 1, all[0..fit], .default);
+    }
 }
 
 /// Lay out the /resume preview for a window `width` wide before it is shown,
@@ -3052,7 +3274,8 @@ test "sparse live starts and sealed replay agree on command, alert ordinal and l
     const calls = [_]m.Call{ .{ .call_id = "a", .args = .{ .command = "first" } }, .{ .call_id = "b", .args = .{ .command = "second" } } };
     const w = try testWindow(a, 80, 9);
     for ([_][]const usize{ &.{1}, &.{ 1, 0 }, &.{}, &.{} }, 0..) |ready, case| {
-        var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+        // Each call its own cell, as the Ctrl+O view shows them.
+        var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low", .fold = .expanded };
         if (case == 3) try ui.restoreNode(a, .{ .model_turn = .{ .tool_calls = &calls } });
         for (ready) |i| try ui.update(.{ .tool_call = calls[i] });
         for (calls, 0..) |call, i| {
@@ -3180,8 +3403,11 @@ test "startup notices sit under the header, indented like other cells, once" {
     try t.expectEqualStrings("▲", w.readCell(0, y).?.char.grapheme);
     try t.expectEqualStrings(warning, mem.trimEnd(u8, try rowText(a, theme.strip(w, 2, 118), y), " "));
     // A later restore rebuilds under a divider; the notice stays in scrollback only.
+    // A cancel waiting on a task the restored session does not have waits no more.
+    try ui.stopping.append(t.allocator, .{ .epoch = 7, .call = 1, .op = 1 });
     try ui.restore(&r);
     for (ui.blocks.items) |b| try t.expect(b.kind != .effects);
+    try t.expectEqual(0, ui.stopping.items.len);
 }
 
 test "lost live background receipt replaces working OSC and survives transient feedback until ack" {
@@ -3603,9 +3829,13 @@ test "inline: nothing commits before its batch is published, a same-head reconci
     try t.expectEqualStrings("", try committedText(a, &ui));
     try ui.update(.{ .published = @fromBackingInt(2) });
     const batch = try committedText(a, &ui);
-    for ([_][]const u8{ "❯ second", "◆ let me", "● Bash(echo y)" }) |part| try t.expect(mem.find(u8, batch, part) != null);
+    for ([_][]const u8{ "❯ second", "◆ let me" }) |part| try t.expect(mem.find(u8, batch, part) != null);
+    // The lone call waits: a call in the next batch could join it.
+    try t.expect(mem.find(u8, batch, "Bash(") == null);
     try ui.update(.{ .text = "do" });
-    try t.expectEqualStrings("", try committedText(a, &ui)); // streaming
+    // The text closes it; the text itself still streams.
+    try t.expectEqualStrings("● Bash(echo y)", (try committedRows(a, &ui, 60))[0]);
+    try t.expectEqualStrings("", try committedText(a, &ui));
     try ui.update(.{ .answer = "done." });
     try t.expect(mem.startsWith(u8, try committedText(a, &ui), "◆ done."));
     try t.expect(!ui.committing());
@@ -4014,4 +4244,425 @@ test "turn files: a restore holds one journal record at a time" {
     // Beyond what the view keeps, a restore needs about one record, not sixteen.
     const transient = peak.peak - peak.live;
     try t.expect(transient < 4 * record);
+}
+
+/// One Bash call from plan to result.
+fn runCall(ui: *View, id: []const u8, cmd: []const u8, code: ?u8, out: []const u8) !void {
+    try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = cmd } } });
+    try ui.update(.{ .tool_started = id });
+    try ui.update(.{ .tool_summary = .{ .id = id, .output = out, .code = code, .failed = code != 0, .bytes = out.len, .ms = 5 } });
+}
+
+test "calls with no text between them fold into one line; thinking stays inside, text and a user message flush it" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try ui.update(.{ .user = "build it" });
+    try ui.update(.{ .reasoning_done = "look first" });
+    try runCall(&ui, "a", "ls", 0, "A\n");
+    try ui.update(.{ .reasoning_done = "then build" });
+    try runCall(&ui, "b", "make", 2, "e1\ne2\ne3\ne4\ne5\ne6\ne7\ne8\n");
+    try ui.update(.{ .text = "\n" }); // blank text does not end the group
+    try runCall(&ui, "c", "true", 0, "");
+    try ui.update(.{ .published = @fromBackingInt(1) });
+    // Open while the turn works: only the thought before it commits.
+    const before = try committedRows(a, &ui, 60);
+    try t.expect(rowOf(before, "Thought") != null and rowOf(before, "Bash") == null and rowOf(before, "Ran") == null);
+    try t.expect(!ui.committing());
+    try ui.update(.{ .text = "Built with one error." });
+    const rows = try committedRows(a, &ui, 60);
+    const want = [_][]const u8{
+        "● Ran 3 shell commands · 1 failed (ctrl+o to expand)",
+        "  ⎿  $ make · exit 2",
+        "     … +2 earlier lines (ctrl+o to expand)",
+        "     e3",
+        "     e4",
+        "     e5",
+        "     e6",
+        "     e7",
+        "     e8",
+        "",
+    };
+    try t.expectEqual(want.len, rows.len);
+    for (want, rows) |line, got| try t.expectEqualStrings(line, got);
+    // The text ends the group: the next call is a cell of its own.
+    try ui.update(.{ .answer = "Built with one error." });
+    try ui.update(.{ .user = "and again" });
+    try runCall(&ui, "d", "make", 0, "ok\n");
+    try ui.update(.{ .user = "steer" });
+    try runCall(&ui, "e", "ls", 0, "A\n");
+    try ui.update(.{ .published = @fromBackingInt(2) });
+    try ui.update(.{ .status = .idle });
+    const later = try committedRows(a, &ui, 60);
+    try t.expect(rowOf(later, "● Bash(make)") != null and rowOf(later, "● Bash(ls)") != null and rowOf(later, "Ran") == null);
+    // The Ctrl+O view shows every call and both thoughts.
+    ui.fold = .expanded;
+    const w = try testWindow(a, 60, 60);
+    try ui.transcript(a, w, 0);
+    var calls: usize = 0;
+    var thoughts: usize = 0;
+    for (0..60) |y| {
+        const text = try rowText(a, w, @intCast(y));
+        calls += @intFromBool(mem.startsWith(u8, text, "● Bash("));
+        thoughts += @intFromBool(mem.find(u8, text, "Thought") != null);
+    }
+    try t.expectEqual(5, calls);
+    try t.expectEqual(2, thoughts);
+}
+
+test "the end of a turn closes its group; the next turn's calls start another" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    for (0..2) |turn| {
+        try ui.update(.{ .status = .{ .working = .{} } });
+        try runCall(&ui, if (turn == 0) "a" else "c", "true", 0, "");
+        try runCall(&ui, if (turn == 0) "b" else "d", "false", 1, "no\n");
+        try ui.update(.{ .published = @fromBackingInt(turn + 1) });
+        try t.expectEqual(0, (try committedRows(a, &ui, 60)).len);
+        // An auto turn needs no user message: a background result passes through.
+        try ui.update(.{ .status = .idle });
+        const rows = try committedRows(a, &ui, 60);
+        try t.expectEqualStrings("● Ran 2 shell commands · 1 failed (ctrl+o to expand)", rows[0]);
+        try t.expectEqualStrings("  ⎿  $ false · exit 1", rows[1]);
+        try t.expectEqualStrings("     no", rows[2]);
+        try t.expectEqual(4, rows.len);
+    }
+}
+
+test "a notice closes the group before it, so both commit in order while the turn works" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try runCall(&ui, "a", "true", 0, "");
+    try runCall(&ui, "b", "true", 0, "");
+    try ui.update(.{ .published = @fromBackingInt(1) });
+    try ui.update(.{ .bg_list = "bg 1/4 · main\nslot 0 bg-1-1-1 ready" });
+    const rows = try committedRows(a, &ui, 60);
+    try t.expectEqualStrings("● Ran 2 shell commands (ctrl+o to expand)", rows[0]);
+    try t.expectEqualStrings("▸ bg 1/4 · main", rows[2]);
+    // A call still running keeps its group open: the line is not final yet.
+    try runCall(&ui, "c", "true", 0, "");
+    try ui.update(.{ .tool_call = .{ .call_id = "d", .args = .{ .command = "sleep 1" } } });
+    try ui.update(.{ .tool_started = "d" });
+    try ui.update(.{ .published = @fromBackingInt(2) });
+    try ui.update(.{ .bg_list = "bg 1/4 · main" });
+    try t.expectEqual(0, (try committedRows(a, &ui, 60)).len);
+    try ui.update(.{ .tool_summary = .{ .id = "d", .output = "", .code = 0, .failed = false, .bytes = 0, .ms = 5 } });
+    const after = try committedRows(a, &ui, 60);
+    try t.expectEqualStrings("● Ran 2 shell commands (ctrl+o to expand)", after[0]);
+    try t.expectEqualStrings("▸ bg 1/4 · main", after[2]);
+}
+
+test "an open group says Running, shows the latest command for at least 700 ms and the running call's last lines" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try runCall(&ui, "a", "zig fmt --check src", 0, "");
+    try ui.update(.{ .tool_call = .{ .call_id = "b", .args = .{ .command = "zig build test" } } });
+    try ui.update(.{ .tool_started = "b" });
+    try ui.update(.{ .tool_preview = .{ .id = "b", .text = "one\ntwo\nthree\nfour\n", .total = 19 } });
+    const w = try testWindow(a, 60, 8);
+    const live = struct {
+        fn rows(al: A, view: *View, win: v.Window, tick: i64) ![]const []const u8 {
+            view.palette().canvas(win);
+            const n = try view.liveCells(al, win, tick);
+            const out = try al.alloc([]const u8, n);
+            for (out, win.height - n..) |*line, y| line.* = try rowText(al, win, @intCast(y));
+            return out;
+        }
+    }.rows;
+    const first = try live(a, &ui, w, 1000);
+    const want = [_][]const u8{ "● Running 2 shell commands…", "  ⎿  $ zig build test", "     two", "     three", "     four", "" };
+    try t.expectEqual(want.len, first.len);
+    for (want, first) |line, got| try t.expectEqualStrings(line, got);
+    // The call fails: the hint stays above its tail.
+    try ui.update(.{ .tool_summary = .{ .id = "b", .output = "", .code = 1, .failed = true, .bytes = 0, .ms = 5 } });
+    const failed = try live(a, &ui, w, 1100);
+    try t.expectEqualStrings("  ⎿  $ zig build test", failed[1]);
+    try t.expectEqualStrings("  ⎿  $ zig build test · exit 1", failed[2]);
+    // A quick call later the hint still holds `zig build test`, in the same place.
+    try runCall(&ui, "c", "git status", 0, "");
+    const held = try live(a, &ui, w, 1500);
+    try t.expectEqualStrings("● Running 3 shell commands… · 1 failed", held[0]);
+    try t.expectEqualStrings(failed[1], held[1]);
+    try t.expectEqualStrings(failed[2], held[2]);
+    const moved = try live(a, &ui, w, 1700);
+    try t.expectEqualStrings("  ⎿  $ zig build test · exit 1", moved[1]);
+    try t.expectEqualStrings("  ⎿  $ git status", moved[2]);
+    try t.expectEqual(4, moved.len);
+}
+
+test "stop-task cells: a staged task revoked, one already finished or not found, a refused cancel, and staged tasks an interruption discards" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    var tasks: rt.TaskViews = @splat(null);
+    const id: m.task.Id = .{ .epoch = 1, .call = 2, .op = 3 };
+    const staged: m.task.Id = .{ .epoch = 1, .call = 2, .op = 4 };
+    tasks[0] = .{ .id = id, .state = .ready, .timeout_s = 600, .start_ms = 0 };
+    tasks[0].?.preview("sleep 600");
+    tasks[1] = .{ .id = staged, .state = .staged, .timeout_s = 600 };
+    tasks[1].?.preview("make watch");
+    try ui.setTasks(tasks);
+    // The runtime says a task finished before the cancel.
+    try ui.askRoom();
+    ui.asking(.{ .cancel = id });
+    try ui.update(.{ .bg_list = rt.bg_note.finished });
+    const finished = try committedRows(a, &ui, 60);
+    try t.expectEqualStrings("● Stop task", finished[0]);
+    try t.expectEqualStrings("  ⎿  sleep 600 · already finished", finished[1]);
+    // An ID with no slot: the cell names it.
+    try ui.askRoom();
+    ui.asking(.{ .cancel = .{ .epoch = 9, .call = 9, .op = 9 } });
+    try ui.update(.{ .bg_list = rt.bg_note.not_found });
+    try t.expectEqualStrings("  ⎿  bg-9-9-9 · cancel failed", (try committedRows(a, &ui, 60))[1]);
+    // A refusal leaves every named task running.
+    try ui.askRoom();
+    ui.asking(.all);
+    try ui.update(.{ .diagnostic = "TaskUnavailable" });
+    const refused = try committedRows(a, &ui, 60);
+    try t.expectEqualStrings("  ⎿  make watch · cancel failed", refused[1]);
+    try t.expectEqual(1, mem.count(u8, try mem.join(a, "\n", refused), "Stop task"));
+    // So does an error that ends the command without an answer.
+    try ui.askRoom();
+    ui.asking(.all);
+    try ui.bgSettled();
+    try t.expectEqualStrings("  ⎿  make watch · cancel failed", (try committedRows(a, &ui, 60))[1]);
+    // A listing answers a listing, not a cancel.
+    try ui.askRoom();
+    ui.asking(.list);
+    try ui.update(.{ .bg_list = "bg 2/4 · main" });
+    try t.expect(mem.startsWith(u8, (try committedRows(a, &ui, 60))[0], "▸ bg 2/4"));
+    // An accepted cancel revokes the staged task: it leaves its slot, and that is its stop.
+    try ui.askRoom();
+    ui.asking(.{ .cancel = staged });
+    tasks[1] = null;
+    try ui.setTasks(tasks);
+    try ui.update(.{ .bg_list = rt.bg_note.requested });
+    const revoked = try committedRows(a, &ui, 60);
+    try t.expectEqualStrings("  ⎿  make watch · stopped", revoked[1]);
+    try t.expect(rowOf(revoked, "bg cancellation requested") != null);
+    // Esc discards a staged task: it leaves its slot, then the runtime says so.
+    tasks[1] = .{ .id = .{ .epoch = 1, .call = 3, .op = 1 }, .state = .staged, .timeout_s = 600 };
+    tasks[1].?.preview("make check");
+    try ui.setTasks(tasks);
+    tasks[1] = null;
+    try ui.setTasks(tasks);
+    try ui.update(.{ .bg_list = rt.bg_note.discarded });
+    const discarded = try committedRows(a, &ui, 60);
+    try t.expectEqualStrings("● Stop task", discarded[0]);
+    try t.expectEqualStrings("  ⎿  make check · stopped", discarded[1]);
+    try t.expectEqual(3, discarded.len);
+}
+
+/// The live area as painted at `tick`, bottom-anchored in `win`.
+fn liveRows(a: A, ui: *View, win: v.Window, tick: i64) ![]const []const u8 {
+    ui.palette().canvas(win);
+    const n = try ui.liveCells(a, win, tick);
+    const out = try a.alloc([]const u8, n);
+    for (out, win.height - n..) |*line, y| line.* = try rowText(a, win, @intCast(y));
+    return out;
+}
+
+test "a lone call waits for a boundary, so a call in the next batch joins its group after a repaint" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try runCall(&ui, "a", "true", 0, "");
+    try ui.update(.{ .published = @fromBackingInt(1) });
+    // Painted between the batches: the live area shows the call, scrollback does not.
+    try t.expectEqual(0, (try committedRows(a, &ui, 60)).len);
+    try t.expect(rowOf(try liveRows(a, &ui, try testWindow(a, 60, 8), 1000), "Bash(true)") != null);
+    try runCall(&ui, "b", "false", 1, "no\n");
+    try ui.update(.{ .published = @fromBackingInt(2) });
+    try t.expectEqual(0, (try committedRows(a, &ui, 60)).len);
+    try ui.update(.{ .text = "Done." });
+    const rows = try committedRows(a, &ui, 60);
+    try t.expectEqualStrings("● Ran 2 shell commands · 1 failed (ctrl+o to expand)", rows[0]);
+    try t.expectEqualStrings("  ⎿  $ false · exit 1", rows[1]);
+    try t.expectEqualStrings("     no", rows[2]);
+    try t.expect(rowOf(rows, "Bash(") == null);
+}
+
+test "an open group keeps each failed call's label and tail while the next call runs" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try runCall(&ui, "a", "make", 2, "e1\ne2\n");
+    try ui.update(.{ .tool_call = .{ .call_id = "b", .args = .{ .command = "sleep 60" } } });
+    try ui.update(.{ .tool_started = "b" });
+    try ui.update(.{ .tool_preview = .{ .id = "b", .text = "tick\n", .total = 5 } });
+    const got = try liveRows(a, &ui, try testWindow(a, 60, 12), 1000);
+    const want = [_][]const u8{ "● Running 2 shell commands… · 1 failed", "  ⎿  $ make · exit 2", "     e1", "     e2", "  ⎿  $ sleep 60", "     tick", "" };
+    try t.expectEqual(want.len, got.len);
+    for (want, got) |line, row| try t.expectEqualStrings(line, row);
+}
+
+test "the Ctrl+O view shows every queued call" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try ui.update(.{ .tool_call = .{ .call_id = "r", .args = .{ .command = "sleep 9" } } });
+    try ui.update(.{ .tool_started = "r" });
+    for ([_][]const u8{ "q0", "q1", "q2", "q3" }) |id| try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = try a.print("true {s}", .{id}) } } });
+    ui.fold = .expanded;
+    const w = try testWindow(a, 60, 30);
+    try ui.transcript(a, w, 0);
+    var queued: usize = 0;
+    for (0..30) |y| {
+        const text = try rowText(a, w, @intCast(y));
+        queued += @intFromBool(mem.startsWith(u8, text, "○ Bash(true q"));
+        try t.expect(mem.find(u8, text, "queued") == null);
+    }
+    try t.expectEqual(4, queued);
+}
+
+test "each /bg cancel gets its own answer; a request alone is no stop; an unrelated diagnostic answers nothing" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    var tasks: rt.TaskViews = @splat(null);
+    const first: m.task.Id = .{ .epoch = 1, .call = 2, .op = 3 };
+    const second: m.task.Id = .{ .epoch = 1, .call = 2, .op = 4 };
+    tasks[0] = .{ .id = first, .state = .running, .timeout_s = 600, .start_ms = 0 };
+    tasks[0].?.preview("sleep 600");
+    tasks[1] = .{ .id = second, .state = .running, .timeout_s = 600, .start_ms = 0 };
+    tasks[1].?.preview("make watch");
+    try ui.setTasks(tasks);
+    for ([_]m.task.Id{ first, second }) |id| {
+        try ui.askRoom();
+        ui.asking(.{ .cancel = id });
+    }
+    try ui.update(.{ .diagnostic = "NotCommittedBoundary" });
+    try t.expect(rowOf(try committedRows(a, &ui, 60), "Stop task") == null);
+    // The first answer is the first request's, and only a request.
+    try ui.update(.{ .bg_list = rt.bg_note.requested });
+    const requested = try committedRows(a, &ui, 60);
+    try t.expect(rowOf(requested, "Stop task") == null and rowOf(requested, "bg cancellation requested") != null);
+    try ui.update(.{ .bg_list = rt.bg_note.not_found });
+    const refused = try committedRows(a, &ui, 60);
+    try t.expectEqualStrings("● Stop task", refused[0]);
+    try t.expectEqualStrings("  ⎿  make watch · cancel failed", refused[1]);
+    try t.expectEqual(3, refused.len);
+    // The first task stops: now its cell says so.
+    tasks[0].?.state = .cancel_requested;
+    try ui.setTasks(tasks);
+    tasks[0] = null;
+    try ui.setTasks(tasks);
+    try ui.update(.{ .background_result = .{
+        .id = "bg-1-2-3",
+        .origin_head = @fromBackingInt(1),
+        .branch_ref = "",
+        .status = .cancelled,
+        .exit_code = null,
+        .duration_ms = 900,
+        .observed_bytes = 0,
+        .saved_bytes = 0,
+        .archive = null,
+        .log_incomplete = false,
+    } });
+    const stopped = try committedRows(a, &ui, 60);
+    try t.expectEqual(1, mem.count(u8, try mem.join(a, "\n", stopped), "Stop task"));
+    try t.expect(rowOf(stopped, "  ⎿  sleep 600 · stopped") != null);
+}
+
+fn cancelledResult(id: []const u8) m.BackgroundResult {
+    return .{
+        .id = id,
+        .origin_head = @fromBackingInt(1),
+        .branch_ref = "",
+        .status = .cancelled,
+        .exit_code = null,
+        .duration_ms = 900,
+        .observed_bytes = 0,
+        .saved_bytes = 0,
+        .archive = null,
+        .log_incomplete = false,
+    };
+}
+
+test "two cancels of one task leave one stop-task cell and nothing waiting" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    var tasks: rt.TaskViews = @splat(null);
+    tasks[0] = .{ .id = .{ .epoch = 1, .call = 2, .op = 3 }, .state = .running, .timeout_s = 600, .start_ms = 0 };
+    tasks[0].?.preview("sleep 600");
+    try ui.setTasks(tasks);
+    for (0..2) |_| {
+        try ui.askRoom();
+        ui.asking(.{ .cancel = tasks[0].?.id });
+        try ui.update(.{ .bg_list = rt.bg_note.requested });
+    }
+    tasks[0] = null;
+    try ui.setTasks(tasks);
+    try ui.update(.{ .background_result = cancelledResult("bg-1-2-3") });
+    const rows = try committedRows(a, &ui, 60);
+    try t.expectEqual(1, mem.count(u8, try mem.join(a, "\n", rows), "Stop task"));
+    try t.expect(rowOf(rows, "  ⎿  sleep 600 · stopped") != null);
+    try t.expectEqual(0, ui.stopping.items.len);
+}
+
+test "a task ready before the cancel's answer still waits for its result" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    var tasks: rt.TaskViews = @splat(null);
+    tasks[0] = .{ .id = .{ .epoch = 1, .call = 2, .op = 3 }, .state = .running, .timeout_s = 600, .start_ms = 0 };
+    tasks[0].?.preview("sleep 600");
+    try ui.setTasks(tasks);
+    try ui.askRoom();
+    ui.asking(.{ .cancel = tasks[0].?.id });
+    // The worker saw the stop and finished before the runtime answered.
+    tasks[0].?.state = .ready;
+    try ui.setTasks(tasks);
+    try ui.update(.{ .bg_list = rt.bg_note.requested });
+    try t.expect(rowOf(try committedRows(a, &ui, 60), "Stop task") == null);
+    tasks[0] = null;
+    try ui.setTasks(tasks);
+    try ui.update(.{ .background_result = cancelledResult("bg-1-2-3") });
+    const rows = try committedRows(a, &ui, 60);
+    try t.expect(rowOf(rows, "  ⎿  sleep 600 · stopped") != null);
+    try t.expect(rowOf(rows, "already finished") == null);
+    try t.expectEqual(0, ui.stopping.items.len);
 }

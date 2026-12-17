@@ -66,4 +66,16 @@ pub const strings: Strings = .{
         .missing = "未找到",
         .quit = "q 关闭",
     },
+    .activity = .{
+        .ran_one = "执行了 N 条 shell 命令",
+        .ran_many = "执行了 N 条 shell 命令",
+        .running_one = "正在执行 N 条 shell 命令",
+        .running_many = "正在执行 N 条 shell 命令",
+        .failed = "N 条失败",
+        .expand = "ctrl+o 展开",
+        .stop_task = "停止任务",
+        .stopped = "已停止",
+        .cancel_failed = "取消失败",
+        .already_finished = "已结束",
+    },
 };
