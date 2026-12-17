@@ -66,6 +66,20 @@ test "probe rejects an invalid configured key before trying either transport" {
     try t.expect(std.mem.find(u8, r.stderr, "InvalidCredential") != null);
 }
 
+test "status reports the key source without printing the credential" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var p = try Project.init(ar.allocator(), tmp.dir);
+    const key = "fixture-status-key";
+    try p.env.put("HANU_API_KEY", key);
+    const r = try p.run(&.{"status"}, 0);
+    try t.expect(std.mem.find(u8, r.stdout, "Key: env HANU_API_KEY") != null);
+    try t.expect(std.mem.find(u8, r.stdout, key) == null);
+    try t.expect(std.mem.find(u8, r.stderr, key) == null);
+}
+
 test "a hard cost cap reports the missing model price or Kimi write rate at startup" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

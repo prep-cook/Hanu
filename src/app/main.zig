@@ -766,7 +766,7 @@ test "-C with --fork refuses another worktree even when .git is a file" {
     try t.expectEqualStrings(try tmp.dir.realPathFileAlloc(t.io, "repo/other", a), (try foreignWorktree(t.io, other, repo)).?);
 }
 
-test "status identifies the running provider and never formats the credential" {
+test "status identifies the running provider and key source" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -786,12 +786,10 @@ test "status identifies the running provider and never formats the credential" {
     }.get };
     const saved = try config.auth.resolve(cfg, &env, lookup);
     const text = try selectionText(a, cfg, saved.source);
-    try t.expect(std.mem.find(u8, text, saved.key) == null);
     try t.expectEqualStrings("Model: m\nProvider: GLM\nEffort: high\nKey: saved (GLM)", text);
     try env.put("HANU_API_KEY", "fixture-live");
     const live = try config.auth.resolve(cfg, &env, lookup);
     const next = try selectionText(a, cfg, live.source);
-    try t.expect(std.mem.find(u8, next, live.key) == null);
     try t.expect(std.mem.endsWith(u8, next, "Key: env HANU_API_KEY"));
 }
 
