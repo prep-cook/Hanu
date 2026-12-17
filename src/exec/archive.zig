@@ -12,10 +12,11 @@ pub const Budget = Atomic(u64);
 /// A short, copy-only lock: neither process supervision nor disk I/O holds it.
 pub const Monitor = struct {
     mutex: Io.Mutex = .init,
-    progress: task.Progress = .{},
+    // EOF can publish a measured zero even while the process is running.
+    progress: ?task.Progress = null,
     changed: *Atomic(u64),
 
-    pub fn snapshot(m: *Monitor, io: Io) task.Progress {
+    pub fn snapshot(m: *Monitor, io: Io) ?task.Progress {
         m.mutex.lockUncancelable(io);
         defer m.mutex.unlock(io);
         return m.progress;

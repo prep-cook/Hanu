@@ -112,7 +112,8 @@ def paging():
         term.submit('wait', end='working')
         wait(lambda: len(lab.wires) == 7, 'silent call')
         os.write(term.fd, b'\x14')
-        wait(lambda: shown('t001'), 'Progress page 1')
+        wait(lambda: shown('t002'), 'Progress page 1')
+        assert not any('saved 0/0 B' in line for line in term.screen.lines()), term.screen.lines()
         assert not any('t101' in line for line in term.screen.lines()), term.screen.lines()
         wires = len(lab.wires)
         # PgDn scrolls to the end of the first window, then asks for the next.

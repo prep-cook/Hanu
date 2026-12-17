@@ -120,7 +120,7 @@ pub fn lines(a: A, ui: *const View, now: i64) !Lines {
             .word = word,
             .elapsed = if (task.start_ms) |start| @intCast(@max(0, now - start)) else null,
             .task = task.id,
-            .facts = task.progress,
+            .facts = if (task.archive_pending) null else task.progress,
         });
     }
     for (ui.blocks.items) |*b| {

@@ -2019,8 +2019,7 @@ fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
             .word = if (timed) try a.print("{s}{s}", .{ label, clock }) else label,
             .label = label,
             .out = if (live) try Doc.single(a, s.taskTail(task.id)) else "",
-            // A staged or unknown row without facts shows its state, never 0/0.
-            .facts = task.progress,
+            .facts = if (task.archive_pending) null else task.progress,
             .color = switch (task.state) {
                 .unknown => pal.@"error",
                 .cancel_requested => pal.warning,
