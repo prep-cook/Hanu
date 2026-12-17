@@ -2020,8 +2020,12 @@ pub fn viewer(s: *View, a: A, win: v.Window) !void {
     const keys = theme.strip(win, 0, if (where) |right| right - 2 else win.width);
     if (s.feedback.items.len != 0)
         _ = pal.write(keys, y, 0, try Doc.single(a, s.feedback.items), .{ .fg = pal.subtle })
-    else
-        _ = kit.hints(pal, keys, y, 1, &.{ "ctrl+t thinking", "y copy", "Esc/q close" }, .default);
+    else {
+        const all = [_][]const u8{ "ctrl+t thinking", "y copy", "Esc/q close", "ctrl+p logs" };
+        // A narrow footer drops the last hint whole rather than cut it.
+        const fit = if (1 + kit.hintWidth(&all) <= keys.width) all.len else all.len - 1;
+        _ = kit.hints(pal, keys, y, 1, all[0..fit], .default);
+    }
 }
 
 /// Lay out the /resume preview for a window `width` wide before it is shown,

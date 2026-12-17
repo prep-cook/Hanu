@@ -583,6 +583,14 @@ fn expand(a: A, n: usize, earlier: bool, size: []const u8) ![]const u8 {
 }
 
 fn bashBody(b: *const Block, c: Ctx) !Body {
+    var p = try outputBody(b, c);
+    // The viewer shows retained output; the archive opens from /logs.
+    if (b.archive != null and b.finished() and viewed(b, c))
+        p.fold = .{ .text = try c.a.print(kit.glyph.ellipsis ++ " full log · {s} (ctrl+p for logs)", .{try bytes(c.a, b.total)}), .style = .{ .fg = c.pal.muted } };
+    return p;
+}
+
+fn outputBody(b: *const Block, c: Ctx) !Body {
     const pal = c.pal;
     const n = b.lines();
     const quiet: v.Style = .{ .fg = pal.subtle };
@@ -1554,4 +1562,28 @@ test "the Ctrl+O view shows the literal command under a title that cuts or rewri
     // A command the title shows whole gets no second row.
     var plain = try testBash(a, "ls", .ok, 1);
     try t.expectEqualStrings("  ⎿  row-1", (try render(a, &plain, expanded, 60))[1]);
+}
+
+test "the Ctrl+O view ends a spilled log with a row that points at /logs" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    const expanded: Ctx = .{ .gpa = a, .a = a, .pal = pal, .fold = .expanded };
+    var b = try testBash(a, "ls", .ok, 1);
+    b.archive = try a.dupe(u8, "artifacts/1.log");
+    b.total = 2048;
+    const want = [_][]const u8{ "● Bash(ls)", "  ⎿  row-1", "     … full log · 2.0 KiB (ctrl+p for logs)", "" };
+    const cell = try render(a, &b, expanded, 60);
+    try t.expectEqual(want.len, cell.len);
+    for (want, cell) |line, got| try t.expectEqualStrings(line, got);
+    // A failure keeps its label first.
+    var failed = try testBash(a, "ls", .failed, 1);
+    failed.code = 2;
+    failed.archive = try a.dupe(u8, "artifacts/2.log");
+    failed.total = 2048;
+    const fail = try render(a, &failed, expanded, 60);
+    try t.expectEqualStrings("  ⎿  exit 2", fail[1]);
+    try t.expectEqualStrings("     … full log · 2.0 KiB (ctrl+p for logs)", fail[3]);
 }

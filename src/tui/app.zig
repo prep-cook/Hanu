@@ -538,7 +538,9 @@ fn closeOverlay(s: *App) void {
 fn openLog(s: *App, mode: enum { smart, logs, pager }) !bool {
     const count = s.view.calls.items.len;
     const origin = if (s.overlay) |*o| o.bookmark() else null;
-    const selected = if (s.overlay) |*o| o.selectedCall() else s.view.visibleCall() orelse count -| 1;
+    // The main view and the Ctrl+O viewer pick the last call they show.
+    const shown = if (s.overlay) |*o| o.kind == .transcript else true;
+    const selected = if (shown) s.view.visibleCall() orelse count -| 1 else s.overlay.?.selectedCall();
     if (count == 0 and origin == null) {
         s.closeOverlay();
         try s.view.note("No Bash card in this history");
@@ -2558,6 +2560,31 @@ test "user themes are discovered on demand, same-name reload is atomic and faile
     try s.editor.set(s.a, "/theme");
     try s.decoder.feed(&s, "\r");
     try t.expectEqualStrings("main", s.view.active.name.text());
+}
+
+test "Ctrl+P in the Ctrl+O viewer opens the logs on the last call it shows" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
+    defer engine.deinit();
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    defer s.stop();
+    for ([_][]const u8{ "first", "last" }) |id| {
+        try s.view.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = "echo" } } });
+        try s.view.update(.{ .tool_summary = .{ .id = id, .output = "out\n", .code = 0, .failed = false, .bytes = 4, .ms = 1 } });
+    }
+    s.overlay = Overlay.transcript(&s.view);
+    try s.decoder.feed(&s, "\x10");
+    try t.expectEqual(.logs, s.overlay.?.kind);
+    try t.expectEqual(1, s.overlay.?.selected);
 }
 
 test "smart Ctrl+P, /logs and /pager open the selected archive or inline output without editing" {

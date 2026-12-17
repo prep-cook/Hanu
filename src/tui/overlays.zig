@@ -598,6 +598,8 @@ fn viewerKey(o: *O, k: v.Key, pasted: bool) !Action {
     }
     ui.selection.clear();
     if (k.matches('q', .{}) or k.codepoint == v.Key.escape or k.matches('o', .{ .ctrl = true })) return .close;
+    // Archived output: /logs on the last call shown, Enter opens its log.
+    if (k.matches('p', .{ .ctrl = true })) return .logs;
     if (k.matches('t', .{ .ctrl = true })) ui.thinking = !ui.thinking;
     const page: i64 = @intCast(ui.page_size);
     switch (k.codepoint) {
@@ -1552,6 +1554,12 @@ test "Ctrl+O viewer opens at the end with every cell expanded; Home shows the ro
         try t.expectEqual(Action.close, try o.key(k, false));
     }
     try t.expectEqual(Action.none, try o.key(.{ .codepoint = 'x' }, false));
+    // Ctrl+P opens /logs; its hint comes last, after the keys a narrow footer keeps.
+    try t.expectEqual(Action.logs, try o.key(.{ .codepoint = 'p', .mods = .{ .ctrl = true } }, false));
+    _ = try o.key(.{ .codepoint = v.Key.end }, false);
+    const wide = try testScreen(a, 60, 12);
+    try o.render(a, wide, pal);
+    try t.expectEqualStrings(" ctrl+t thinking · y copy · Esc/q close · ctrl+p logs", try screenRow(a, wide, 11));
 }
 
 test "viewer drag copies the rendered graphemes and y copies the selection again" {

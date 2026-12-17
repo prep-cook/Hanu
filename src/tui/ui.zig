@@ -106,7 +106,8 @@ pub fn flushRight(pal: *const Palette, w: v.Window, y: u16, text: []const u8, st
     return w.width - n;
 }
 
-fn hintWidth(items: []const []const u8) u16 {
+/// Columns `items` take as one hint line.
+pub fn hintWidth(items: []const []const u8) u16 {
     var n: u16 = 0;
     for (items, 0..) |item, i| n +|= theme.width(item) +| if (i == 0) 0 else theme.width(glyph.sep);
     return n;
