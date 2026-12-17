@@ -4910,13 +4910,12 @@ test "archive and spawn refusals settle with their own cause and no rerun" {
     var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
     defer r.deinit();
     r.session.io.vtable = &hooks;
-    const bad_dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
-    defer t.allocator.free(bad_dir);
-    const bad = try tmp.dir.createFile(t.io, "bash", .{ .permissions = .fromMode(0o755) });
-    try bad.writeStreamingAll(t.io, "#!/nonexistent/interpreter\n");
-    bad.close(t.io);
-    try env.put("PATH", bad_dir);
-    for ([_][]const u8{ "FileNotFound", "ENFILE" }) |cause| {
+    hooks.processSpawn = struct {
+        fn refuse(_: ?*anyopaque, _: std.process.SpawnOptions) std.process.SpawnError!std.process.Child {
+            return error.SystemResources;
+        }
+    }.refuse;
+    for ([_][]const u8{ "SystemResources", "SystemFdQuotaExceeded" }) |cause| {
         try testWatches(&r, &.{"true"});
         const slot = r.slots.get(0).?;
         try t.expectEqual(r.session.dir.handle, slot.scratch.handle);
@@ -4925,6 +4924,11 @@ test "archive and spawn refusals settle with their own cause and no rerun" {
         const result = (try r.session.tree().get(r.session.meta.head)).kind.background_result;
         try t.expectEqual(.spawn_failed, result.status);
         try t.expectEqualStrings(cause, result.cause.?);
+        try t.expect(result.exit_code == null);
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const text = try m.feedback.background(arena.allocator(), result);
+        try t.expect(std.mem.find(u8, text, cause) != null);
         hooks.dirCreateFile = struct {
             fn refuse(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.CreateFileOptions) Io.File.OpenError!Io.File {
                 if (std.mem.endsWith(u8, path, ".log")) return error.SystemFdQuotaExceeded;

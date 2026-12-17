@@ -22,7 +22,7 @@
 
 归档大小可写成正整数字节数，也可写成带 `KiB`、`MiB` 或 `GiB` 的正整数字符串。总预算可低于单个任务的上限。当前版本只校验并传递这两个值，归档仍按每个任务 64 MiB 截断。
 
-Hanu 启动时尝试将文件描述符软上限提高到硬上限，后台启动时预留 64 个描述符。`fd_headroom` 表示余量不足或未知。`EAGAIN`、`EMFILE`、`ENFILE` 分别可能表示进程资源不足、进程描述符用尽、系统文件表已满。
+Hanu 启动时尝试将文件描述符软上限提高到硬上限，后台启动时预留 64 个描述符。`fd_headroom` 表示余量不足或未知。若 Bash 启动失败，任务结果会列出错误名，例如 `spawn_failed: SystemResources`。其他任务继续运行。
 
 启动结果、完成通知和请求摘要都报告运行中的任务数和 `memory: X GiB available of Y GiB`。Linux 读取 `MemAvailable` 和 `MemTotal`，没有 cgroup 内存上限时标为 `host memory:`。若 cgroup v2 设有上限，Y 为 `memory.max`，X 取 `MemAvailable` 和 `max(0, memory.max − memory.current)` 中的较小值。macOS 用 `host_statistics64` 读取空闲、不活跃和可清除的页数，三者之和乘以页大小为 X，`hw.memsize` 为 Y。读不到的值显示为 `unknown`。模型自行判断是否继续，宿主不因内存余量拒绝任务或发出警告。
 

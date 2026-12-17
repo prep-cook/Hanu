@@ -311,12 +311,7 @@ pub const Slot = struct {
             .origin_head = s.token.origin_head,
             .branch_ref = s.branch_ref,
             .status = if (err == error.Canceled) .cancelled else .spawn_failed,
-            .cause = switch (err) {
-                error.Canceled => null,
-                error.ProcessFdQuotaExceeded => "EMFILE",
-                error.SystemFdQuotaExceeded => "ENFILE",
-                else => @errorName(err),
-            },
+            .cause = if (err == error.Canceled) null else @errorName(err),
             .exit_code = null,
             .observed_bytes = 0,
             .saved_bytes = 0,

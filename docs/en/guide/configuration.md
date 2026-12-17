@@ -22,7 +22,7 @@ In the project directory, run `hanu config set background.max_tasks 3`, then `ha
 
 Use positive integer byte counts or strings such as `"512 MiB"` with a positive integer and `KiB`, `MiB` or `GiB`. The total may be smaller than the per-task limit. This revision validates and passes both archive values to the runtime. The collector still cuts each archive at 64 MiB.
 
-Hanu tries to raise the soft file descriptor limit to the hard limit at startup. It reserves 64 descriptors when launching tasks. `fd_headroom` means insufficient or unknown capacity. `EAGAIN`, `EMFILE` and `ENFILE` can indicate process limits, a full per-process descriptor table or a full system file table, respectively.
+Hanu tries to raise the soft file descriptor limit to the hard limit at startup. It reserves 64 descriptors when launching tasks. `fd_headroom` means insufficient or unknown capacity. If Bash fails to start, the task result names the error, for example `spawn_failed: SystemResources`. Other tasks continue.
 
 Start results, completion notices and request summaries report the running count and `memory: X GiB available of Y GiB`. Linux reads `MemAvailable` and `MemTotal` and labels them `host memory:` when no cgroup limit applies. With a finite cgroup v2 limit, Y is `memory.max` and X is the smaller of `MemAvailable` and `max(0, memory.max − memory.current)`. On macOS, X is the sum of free, inactive and purgeable pages from `host_statistics64` times the page size. Y is `hw.memsize`. Missing values read `unknown`. The model decides how to proceed. Hanu neither warns nor refuses work based on memory.
 
