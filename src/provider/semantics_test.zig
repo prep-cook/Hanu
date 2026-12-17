@@ -217,7 +217,7 @@ test "full replay distinguishes context notes from user and steering input" {
         \\{"kind":"user","text":"request"}
         \\{"kind":"note","text":"closed"}
     ;
-    try m.context.validateWorkingContext(a, draft, &.{});
+    _ = try m.context.validateForTurn(a, draft, &.{}, &.{}, null);
     const in: common.Input = .{ .model = "m", .history = try c.rows(a, draft, null), .messages = &.{"steer"} };
     for ([_]seg.Wire{ .ws, .sse }) |wire| {
         const body = try std.json.parseFromSliceLeaky(std.json.Value, a, try c.encode(a, wire, in, null), .{});
@@ -240,7 +240,7 @@ test "WS and SSE keep byte-array history and steering text as strings" {
         \\{"kind":"user","text":[117,255]}
         \\{"kind":"assistant","text":[97,255]}
     ;
-    try m.context.validateWorkingContext(a, draft, &.{});
+    _ = try m.context.validateForTurn(a, draft, &.{}, &.{}, null);
     const in: common.Input = .{ .model = "m", .history = try c.rows(a, draft, null), .messages = &.{"s\xff"} };
     for ([_]seg.Wire{ .ws, .sse }) |wire| {
         const body = try std.json.parseFromSliceLeaky(std.json.Value, a, try c.encode(a, wire, in, null), .{});

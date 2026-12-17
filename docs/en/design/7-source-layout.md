@@ -20,3 +20,10 @@ In `src/store/`:
 - `journal.zig` frames JSONL records in 16 KiB chunks, verifies hashes and annotations, and replays the journal for recovery and hot forks. `files.zig` handles bounded reads, file identity and atomic replacement. `archives.zig` opens, creates, copies and collects archives.
 - `scan.zig` walks sessions, streams verified batches and salvages damaged logs. `inventory.zig` handles names, listings and locked removal. `report.zig` builds exports and run handoffs; `handoff.zig` manages the separate live task exchange.
 - `stats.zig` owns the daily cache and range summaries. A clean zero-byte journal with no `meta.json` means the session has not started. After publication, a zero-byte journal is unreadable, including in a fork. `src/runtime/engine.zig` exposes inventory and Stats. L3 supplies the private cache directory and clock reading.
+
+Inside `src/runtime/`:
+
+- `engine.zig` owns runtime state, initialization, shutdown and frontend queries. It binds sibling implementations to the owner type at compile time. Only test builds load `engine_test.zig` and `recovery_test.zig`.
+- `controls.zig` parses commands, manages steering and reconciles navigation. `turn.zig` owns foreground attempts, tool authorization and publication. `queue.zig` is the single mailbox.
+- `tasks.zig` plans, activates and settles background work and checks auto-wake eligibility. `background.zig` manages slots, workers and archive verification.
+- `files.zig` reads the plan and captures turn files. `project_instructions.zig` locates project instructions. `accounting.zig` tracks limits, child budgets and run handoffs; `ledger.zig` reads and writes run reports.

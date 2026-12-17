@@ -92,7 +92,7 @@ test "invalid, oversized and unauthorized drafts never replace the closed baseli
         const result = try s.commit(g, &turn, 0);
         try t.expect(result.diagnostic != null);
         try t.expectEqualStrings(bad, try s.working.readFileAlloc(t.io, "context.jsonl.rejected", a, .unlimited));
-        try m.context.validateWorkingContext(a, (try s.snapshot(a)).bytes, &.{});
+        _ = try m.context.validateForTurn(a, (try s.snapshot(a)).bytes, &.{}, &.{}, null);
     }
     const g = try s.begin(a, .human);
     const f = try tmp.dir.openFile(t.io, try s.draftPath(a, g), .{ .mode = .write_only });
@@ -585,7 +585,7 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
         defer s.close();
         const g = try s.begin(a, .human);
         const draft = try a.print("{{\"kind\":\"note\",\"text\":\"{s}\"}}\n", .{payload});
-        try m.context.validateWorkingContext(a, draft, &.{});
+        _ = try m.context.validateForTurn(a, draft, &.{}, &.{}, null);
         try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = draft });
         try s.markIntent(g, .{ .call_id = call.call_id });
         const pass = try s.commit(g, &tool_turn, 1);
@@ -1331,7 +1331,7 @@ test "authorization is the ordered parent projection; deleting a result survives
         try t.expectEqual(1, snap.background.len);
         try t.expectEqual(1, snap.budget.usage.turn);
         try t.expect(std.mem.endsWith(u8, snap.bytes, line));
-        try t.expectError(error.UnauthorizedBackground, m.context.validateWorkingContext(a, line, &.{}));
+        try t.expectError(error.UnauthorizedBackground, m.context.validateForTurn(a, line, &.{}, &.{}, null));
         try t.expectError(error.UnauthorizedBackground, m.context.editSummary(a, snap.bytes, line ++ line));
         for ([_][]const u8{ line ++ line, "{\"kind\":\"background_result\",\"id\":\"bg-2-1-1\",\"text\":null}", "{\"kind\":\"user\",\"text\":\"open\"}\n" ++ line, "{\"kind\":\"background_result\",\"id\":\"bg-2-1-2\"}" }) |bad| {
             const g = try s.begin(a, .human);

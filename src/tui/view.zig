@@ -291,23 +291,18 @@ pub fn bgSettled(s: *View) !void {
 /// revoked reservation has stopped for certain. A ready task still has a real
 /// result coming, and repeated cancels wait for the same result.
 fn bgAnswer(s: *View, answer: rt.BgAnswer) !bool {
-    const notes = rt.bg_note;
-    const text = answer.text;
-    const discarded = mem.eql(u8, text, notes.discarded);
-    if (!discarded) {
-        const requested = mem.eql(u8, text, notes.requested);
-        const finished = mem.eql(u8, text, notes.finished);
-        const missing = mem.eql(u8, text, notes.not_found);
-        const ask = s.answered(!requested and !finished and !missing) orelse return false;
-        if (finished or missing) {
+    const kind = answer.kind;
+    if (kind != .discarded) {
+        const ask = s.answered(kind == .list) orelse return false;
+        if (kind == .finished or kind == .not_found) {
             if (ask != .cancel) return false;
-            try s.stopRow(ask.cancel, if (finished) .already_finished else .cancel_failed);
+            try s.stopRow(ask.cancel, if (kind == .finished) .already_finished else .cancel_failed);
             return true;
         }
         for (answer.waiting) |id| try s.stopping.put(s.a, id, {});
     }
     for (answer.revoked) |id| try s.stopRow(id, .stopped);
-    return discarded and answer.revoked.len != 0;
+    return kind == .discarded and answer.revoked.len != 0;
 }
 
 /// Restore is owner-synchronous. A missing row on one page does not mean
@@ -328,7 +323,7 @@ fn failAsk(s: *View, ask: Asked) !void {
         .list => {},
         .cancel => |id| try s.stopRow(id, .cancel_failed),
         .all => if (s.owner) |r| {
-            var tasks = r.taskViews();
+            var tasks = r.taskWindow(0);
             while (true) {
                 for (tasks.rows) |task| try s.refusedTask(task);
                 tasks = r.taskWindow(tasks.next orelse break);
@@ -411,7 +406,7 @@ fn readArchive(s: *const View, a: A, id: m.task.Id, buf: []u8) []const u8 {
         if (!facts.hasArchive()) return "";
         break :blk .{ m.task.archivePath(&path, id.text(a) catch return "") catch return "", facts.saved_bytes };
     };
-    const file = rt.Session.openArchiveAt(s.io, dir, name) catch return "";
+    const file = rt.openArchiveAt(s.io, dir, name) catch return "";
     defer file.close(s.io);
     const extent = @min(file.length(s.io) catch return "", saved);
     const n: usize = @intCast(@min(extent, buf.len));
@@ -826,7 +821,7 @@ pub fn update(s: *View, e: rt.Report) !void {
         },
         .bg_count => |n| s.bg_count = n,
         .bg_list => |answer| {
-            if (!try s.bgAnswer(answer)) _ = try s.block(.background, answer.text, false);
+            if (!try s.bgAnswer(answer)) _ = try s.block(.background, answer.message(), false);
         },
         .background_result => |result| {
             try s.stopEnded(result);
@@ -1032,8 +1027,7 @@ fn turnSummary(s: *View) !void {
 /// The owner delivers a turn's files after the turn, so Git never delays its
 /// last cell or rewrites scrollback. Copy them under the view lock and append
 /// them once, while this view shows the session's lineage.
-fn receiveFiles(ptr: *anyopaque, value: m.TurnFiles) void {
-    const s: *View = @ptrCast(@alignCast(ptr));
+pub fn receiveFiles(s: *View, value: m.TurnFiles) void {
     s.mutex.lockUncancelable(s.io);
     defer s.mutex.unlock(s.io);
     if (!s.sameLineage(s.owner orelse return)) return;
@@ -1078,18 +1072,6 @@ fn appendFiles(s: *View, value: m.TurnFiles) !void {
     s.files_head = value.head;
 }
 
-/// The file headers the journal keeps for `head`: the session reads back
-/// that one record. Hunks are never journaled; a changed line shows nothing.
-fn journalFiles(a: A, r: *rt, head: m.NodeId) !?m.TurnFiles {
-    const f = r.session.turnFiles(a, head) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        return null;
-    } orelse return null;
-    const files = try a.alloc(m.TurnFiles.File, f.files.len);
-    for (files, f.files) |*to, from| to.* = .{ .path = from.path, .status = from.status, .added = from.added, .deleted = from.deleted, .reason = from.reason };
-    return .{ .head = f.head, .state = f.state, .reason = f.reason, .truncated = f.truncated, .files = files };
-}
-
 /// Every block so far belongs to a durable batch. Text streamed before it
 /// is final: a later model turn starts a new cell.
 fn publish(s: *View, head: m.NodeId) void {
@@ -1107,25 +1089,29 @@ fn publish(s: *View, head: m.NodeId) void {
 /// Whether `r` still has the head and branch this view shows.
 pub fn sameLineage(s: *const View, r: *rt) bool {
     const head = s.head orelse return false;
-    return head == r.session.meta.head and mem.eql(u8, s.branch.items, r.session.meta.branch);
+    const pos = r.position();
+    return head == pos.head and mem.eql(u8, s.branch.items, pos.branch);
 }
 
 /// A reconcile to the same head: keep the committed cells, discard the
 /// unpublished lineage blocks (notices stay), refresh the counters.
 pub fn restoreState(s: *View, r: *rt) !void {
     s.dropUnpublished();
-    var ar = std.heap.ArenaAllocator.init(s.a);
-    defer ar.deinit();
+    try s.syncState(r);
+}
+
+fn syncState(s: *View, r: *rt) !void {
+    const pos = r.readiness();
     s.budget = r.budget;
     s.batch_start = s.calls.items.len;
-    s.unknown_effects = (try r.session.pendingIntents(ar.allocator())).len;
+    s.unknown_effects = pos.intents;
     var pause_buf: [64]u8 = undefined;
-    if (!r.session.unknown()) if (r.pauseReason(&pause_buf)) |why| try s.note(why);
-    try s.setTasks(r.taskViews());
+    if (!pos.unknown) if (r.pauseReason(&pause_buf)) |why| try s.note(why);
+    try s.setTasks(r.taskWindow(0));
     s.dropGoneStops(r);
     s.steering = r.steeringView();
     s.queued = s.steering.len;
-    s.bg_count = r.session.meta.pending_bg.len;
+    s.bg_count = pos.pending;
 }
 
 fn dropUnpublished(s: *View) void {
@@ -1146,21 +1132,21 @@ pub fn includeUsage(s: *View, node: *const m.EventNode) !void {
 /// under a divider after a change of head or branch.
 pub fn restore(s: *View, r: *rt) !void {
     const first = s.head == null;
+    const pos = r.position();
     s.clearHistory();
     if (first) {
         _ = try s.block(.header, "", false);
         for (s.notices) |n| try s.logLine(n);
         s.notices = &.{};
     } else {
-        const line = try std.fmt.allocPrint(s.a, "branch {s} · #{d}", .{ r.session.meta.branch, @backingInt(r.session.meta.head) });
+        const line = try std.fmt.allocPrint(s.a, "branch {s} · #{d}", .{ pos.branch, @backingInt(pos.head) });
         defer s.a.free(line);
         _ = try s.block(.divider, line, false);
     }
-    s.head = r.session.meta.head;
-    try put(s.a, &s.branch, r.session.meta.branch);
+    s.head = pos.head;
+    try put(s.a, &s.branch, pos.branch);
     s.wire = "offline";
     s.seq = 0;
-    r.observer.files = .{ .ptr = s, .notify = receiveFiles };
     s.owner = r;
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
@@ -1168,31 +1154,24 @@ pub fn restore(s: *View, r: *rt) !void {
     // One journal record at a time: the cell keeps its own copy.
     var record = std.heap.ArenaAllocator.init(s.a);
     defer record.deinit();
-    for (try r.session.tree().lineage(a, r.session.meta.head)) |node| {
+    const history = try r.replay(a);
+    var edits = history.edits;
+    for (history.nodes) |node| {
         try s.includeUsage(node);
         if (node.kind == .context_edit) {
-            try s.update(.{ .context_edited = try r.session.editSummary(node.id) });
+            try s.update(.{ .context_edited = edits[0].summary });
+            edits = edits[1..];
         } else try s.restoreNode(a, node.kind);
         defer _ = record.reset(.retain_capacity);
-        if (try journalFiles(record.allocator(), r, node.id)) |value| try s.appendFiles(value);
+        if (try r.journalFiles(record.allocator(), node.id)) |value| try s.appendFiles(value);
     }
-    s.budget = r.budget;
-    s.batch_start = s.calls.items.len;
-    const intents = try r.session.pendingIntents(a);
-    s.unknown_effects = intents.len;
-    var pause_buf: [64]u8 = undefined;
-    if (!r.session.unknown()) if (r.pauseReason(&pause_buf)) |why| try s.note(why);
-    try s.setTasks(r.taskViews());
-    s.dropGoneStops(r);
-    s.steering = r.steeringView();
-    s.queued = s.steering.len;
-    s.bg_count = r.session.meta.pending_bg.len;
-    for (r.session.meta.pending_bg) |p| if (r.session.local.get(p.slot) == null) {
-        try s.update(.{ .effects_unknown = .{ .intents = intents.len, .bg_id = p.id } });
-    };
+    try s.syncState(r);
+    const effects = try r.effects(a);
+    const intents = effects.intents;
+    for (effects.missing) |p| try s.update(.{ .effects_unknown = .{ .intents = intents.len, .bg_id = p.id } });
     if (intents.len != 0) {
         const i = try s.block(.effects, try m.feedback.pendingEffects(a, intents), false);
-        if (r.session.meta.unpublished.len != 0) try s.blocks.items[i].doc.append(s.a, "\nUnpublished journal batches were not adopted as head.");
+        if (r.readiness().unpublished) try s.blocks.items[i].doc.append(s.a, "\nUnpublished journal batches were not adopted as head.");
     }
     s.published_upto = s.blocks.items.len;
 }
@@ -1364,18 +1343,7 @@ fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
                 b.base = base;
                 b.preview_cols = null;
             }
-            try s.update(.{ .tool_summary = .{
-                .id = tool.call_id,
-                .output = data,
-                .failed = tool.state() != .ok,
-                .log_incomplete = tool.log_incomplete,
-                .timed_out = tool.timed_out,
-                .cancelled = tool.cancelled,
-                .code = tool.exit_code,
-                .ms = tool.duration_ms,
-                .bytes = tool.total_bytes,
-                .archive = tool.spill_path,
-            } });
+            try s.update(rt.Report.tool(tool, data));
         },
     }
 }
@@ -2298,6 +2266,11 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
         try s.statusLine(a, win, y, tick, dock);
     }
     s.live_top = if (win.height < 3) 0 else limit - used;
+}
+
+fn testFiles(ptr: *anyopaque, value: m.TurnFiles) void {
+    const ui: *View = @ptrCast(@alignCast(ptr));
+    ui.receiveFiles(value);
 }
 
 test "each Bash call is its own cell: five lines and a fold row when done, a three line tail while running" {
@@ -4189,7 +4162,7 @@ test "turn files: a resumed session shows the journal's headers without hunks, a
     }
     var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     defer ui.deinit();
-    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, true, .{});
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, true, .{ .ptr = &ui, .files = testFiles });
     defer r.deinit();
     try ui.restore(&r);
     const rows = try committedRows(a, &ui, 60);
@@ -4201,17 +4174,17 @@ test "turn files: a resumed session shows the journal's headers without hunks, a
 
     // The owner's delivery reaches this view once, and only on its lineage.
     const notify = r.observer.files.?;
-    try t.expect(notify.ptr == @as(*anyopaque, &ui));
+    try t.expect(r.observer.ptr.? == @as(*anyopaque, &ui));
     const later: m.TurnFiles = .{ .head = head, .state = .unavailable, .reason = "scan incomplete" };
     const count = ui.blocks.items.len;
-    notify.notify(notify.ptr, later);
+    notify(r.observer.ptr.?, later);
     try t.expectEqual(count, ui.blocks.items.len);
     ui.files_head = null;
     ui.head = @fromBackingInt(@backingInt(head) + 7);
-    notify.notify(notify.ptr, later);
+    notify(r.observer.ptr.?, later);
     try t.expectEqual(count, ui.blocks.items.len);
     ui.head = head;
-    notify.notify(notify.ptr, later);
+    notify(r.observer.ptr.?, later);
     try t.expectEqual(count + 1, ui.blocks.items.len);
     try t.expect(rowOf(try committedRows(a, &ui, 60), "Diff unavailable (scan incomplete)") != null);
 }
@@ -4253,7 +4226,7 @@ test "turn files: a /rewind to the running batch's head shows the files after th
         .link = .{ .url = "http://fixture.invalid", .key = "" },
         .session_id = "test",
         .model = "m",
-    }, false, .{});
+    }, false, .{ .ptr = &ui, .files = testFiles });
     defer r.deinit();
     try ui.restore(&r);
     // A Bash batch publishes; the continuation stalls; /rewind targets that head.
@@ -4267,7 +4240,7 @@ test "turn files: a /rewind to the running batch's head shows the files after th
     try ui.update(.{ .published = batch.head });
     // reconcileTo retires the capture before it reports the interruption.
     const notify = r.observer.files.?;
-    notify.notify(notify.ptr, .{ .head = batch.head, .state = .unavailable, .reason = "scan incomplete" });
+    notify(r.observer.ptr.?, .{ .head = batch.head, .state = .unavailable, .reason = "scan incomplete" });
     try ui.restoreState(&r);
     try ui.update(.{ .interrupted = .{ .action = .rewind, .calls = &.{} } });
     try ui.update(.{ .status = .idle });
@@ -4541,14 +4514,14 @@ test "stop-task cells: a staged task revoked, one already finished or not found,
     // The runtime says a task finished before the cancel.
     try ui.askRoom();
     ui.asking(.{ .cancel = id });
-    try ui.update(.{ .bg_list = .{ .text = rt.bg_note.finished } });
+    try ui.update(.{ .bg_list = .{ .kind = .finished } });
     const finished = try committedRows(a, &ui, 60);
     try t.expectEqualStrings("● Stop task", finished[0]);
     try t.expectEqualStrings("  ⎿  sleep 600 · already finished", finished[1]);
     // An ID with no slot: the cell names it.
     try ui.askRoom();
     ui.asking(.{ .cancel = .{ .epoch = 9, .call = 9, .op = 9 } });
-    try ui.update(.{ .bg_list = .{ .text = rt.bg_note.not_found } });
+    try ui.update(.{ .bg_list = .{ .kind = .not_found } });
     try t.expectEqualStrings("  ⎿  bg-9-9-9 · cancel failed", (try committedRows(a, &ui, 60))[1]);
     // A refusal leaves every named task running.
     try ui.askRoom();
@@ -4571,7 +4544,7 @@ test "stop-task cells: a staged task revoked, one already finished or not found,
     try ui.askRoom();
     ui.asking(.{ .cancel = staged });
     try ui.setTasks(.{ .rows = tasks[0..1], .total = 1 });
-    try ui.update(.{ .bg_list = .{ .text = rt.bg_note.requested, .revoked = &.{staged} } });
+    try ui.update(.{ .bg_list = .{ .kind = .requested, .revoked = &.{staged} } });
     const revoked = try committedRows(a, &ui, 60);
     try t.expectEqualStrings("  ⎿  make watch · stopped", revoked[1]);
     try t.expect(rowOf(revoked, "bg cancellation requested") != null);
@@ -4580,7 +4553,7 @@ test "stop-task cells: a staged task revoked, one already finished or not found,
     tasks[1].preview("make check");
     try ui.setTasks(.{ .rows = &tasks, .total = tasks.len });
     try ui.setTasks(.{ .rows = tasks[0..1], .total = 1 });
-    try ui.update(.{ .bg_list = .{ .text = rt.bg_note.discarded, .revoked = &.{tasks[1].id} } });
+    try ui.update(.{ .bg_list = .{ .kind = .discarded, .revoked = &.{tasks[1].id} } });
     const discarded = try committedRows(a, &ui, 60);
     try t.expectEqualStrings("● Stop task", discarded[0]);
     try t.expectEqualStrings("  ⎿  make check · stopped", discarded[1]);
@@ -4683,10 +4656,10 @@ test "each /bg cancel gets its own answer; a request alone is no stop; an unrela
     try ui.update(.{ .diagnostic = "NotCommittedBoundary" });
     try t.expect(rowOf(try committedRows(a, &ui, 60), "Stop task") == null);
     // The first answer is the first request's, and only a request.
-    try ui.update(.{ .bg_list = .{ .text = rt.bg_note.requested, .waiting = &.{first} } });
+    try ui.update(.{ .bg_list = .{ .kind = .requested, .waiting = &.{first} } });
     const requested = try committedRows(a, &ui, 60);
     try t.expect(rowOf(requested, "Stop task") == null and rowOf(requested, "bg cancellation requested") != null);
-    try ui.update(.{ .bg_list = .{ .text = rt.bg_note.not_found } });
+    try ui.update(.{ .bg_list = .{ .kind = .not_found } });
     const refused = try committedRows(a, &ui, 60);
     try t.expectEqualStrings("● Stop task", refused[0]);
     try t.expectEqualStrings("  ⎿  make watch · cancel failed", refused[1]);
@@ -4741,7 +4714,7 @@ test "two cancels of one task leave one stop-task cell and nothing waiting" {
     for (0..2) |_| {
         try ui.askRoom();
         ui.asking(.{ .cancel = tasks[0].id });
-        try ui.update(.{ .bg_list = .{ .text = rt.bg_note.requested, .waiting = &.{tasks[0].id} } });
+        try ui.update(.{ .bg_list = .{ .kind = .requested, .waiting = &.{tasks[0].id} } });
     }
     try ui.setTasks(.{});
     try ui.update(.{ .background_result = cancelledResult("bg-1-2-3") });
@@ -4767,7 +4740,7 @@ test "a task ready before the cancel's answer still waits for its result" {
     // The worker saw the stop and finished before the runtime answered.
     tasks[0].state = .ready;
     try ui.setTasks(.{ .rows = &tasks, .total = tasks.len });
-    try ui.update(.{ .bg_list = .{ .text = rt.bg_note.requested, .waiting = &.{tasks[0].id} } });
+    try ui.update(.{ .bg_list = .{ .kind = .requested, .waiting = &.{tasks[0].id} } });
     try t.expect(rowOf(try committedRows(a, &ui, 60), "Stop task") == null);
     try ui.setTasks(.{});
     try ui.update(.{ .background_result = cancelledResult("bg-1-2-3") });

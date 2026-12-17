@@ -1,8 +1,14 @@
 # 4. Runtime and turn ownership (`hanu_runtime`)
 
-Workers post events to `Mail` (`runtime/queue.zig`). Only `engine.zig` dispatches and commits. After each foreground or background commit, the runtime reports `published` with the new head. `reconcileTo` never does, so frontends commit only published history.
+Workers post events to `Mail` (`runtime/queue.zig`). Only the runtime owner dispatches and commits. After each foreground or background commit, the runtime reports `published` with the new head. `reconcileTo` never does, so frontends commit only published history.
+
+Frontends use `Runtime` queries instead of reading the session or mailbox. `mail()` takes the mailbox lock; `position()`, `replay()` and `effects()` are owner views whose borrowed data expires on publication. `committed()` projects the selected head, never the Bash draft. `BgAnswer.kind` distinguishes listings, cancellation outcomes and discarded reservations independently of display text.
 
 ## Headless turns
+
+Create `HeadlessHost` before `Runtime.init` and retain it through `deinit`. The observer and options are fixed at initialization. The owner calls `charged` with each billable attempt’s usage and completion flag. Only completed attempts count as turns; no extra JSON event is emitted.
+
+After posting a file receipt the worker releases the mailbox lock, then calls `notifyIdle`. The host broadcasts `changed` under the turn lock. The controller checks the mailbox predicate under that same lock before waiting and drains files outside it. This covers a post between the check and the wait without requiring a second mailbox.
 
 One JSON controller owns `Runtime.run`, `drainCommands`, meter resets and turn numbering. The controller never nests the turn lock and the stream lock or holds the turn lock across `takeSteering()`, `observeLimits()`, `drainFiles()` or stream writes. When `Runtime.run` succeeds and no cancel is pending, it checks for steering under the turn lock, takes steering commands in order outside it (skipping task window requests and stopping at any other control) and continues the turn unless a cancel arrived. Once the controller fixes the outcome and marks the turn finishing under the turn lock, input during export and output belongs to the next turn. It emits `result` (or plain-mode final output) under the stream lock only, then clears the active and finishing flags under the turn lock. Pending navigation then runs in order. `reconciled` follows `result`.
 
@@ -12,7 +18,7 @@ Capture requires `Options.record_files` or `Observer.files`:
 
 - The first admitted Guard starts an asynchronous baseline scan at the launch path. Retries, steering and tool batches share it. The end scan starts when interactive `run` returns or the headless controller fixes the outcome. Neither result nor handoff waits for it.
 - Only the owner delivers files, and only for the last published foreground head on the current lineage, even for incomplete turns. Controls, background settlement and unpublished work have no file result.
-- The app binds `Options.record_files` to `Session.appendTurnFiles` ([§3.1](3-dataplanes.md#turn-file-records)). Capture adds no model input or JSON event. Startup removes abandoned, unlocked scan directories.
+- When `Options.record_files` is true, L2 calls `Session.appendTurnFiles` directly ([§3.1](3-dataplanes.md#turn-file-records)). The TUI receives borrowed files via the original observer pointer. Capture adds no model input or JSON event. Startup removes abandoned, unlocked scan directories.
 
 ### Worktree snapshots
 

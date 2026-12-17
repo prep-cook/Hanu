@@ -36,7 +36,7 @@ pub fn main(init: std.process.Init) !void {
         defer r.deinit();
         if (std.mem.eql(u8, args[1], "rewind")) {
             try r.run(.human, "ONE");
-            const head = r.session.meta.head;
+            const head = r.position().head;
             try r.run(.human, "TWO");
             try r.post(.{ .steer = "discarded steering" });
             try r.post(.{ .rewind = head });
@@ -47,7 +47,8 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
         try std.testing.expectError(error.ObserverRejected, r.run(.human, "BATCH"));
-        try std.testing.expect(r.session.usable and !r.session.active and r.session.meta.intents.len == 0);
+        const ready = r.readiness();
+        try std.testing.expect(ready.usable and ready.settled);
     }
     var resumed = try R.init(init.gpa, init.io, dir, init.environ_map, cwd, opts, true, .{});
     defer resumed.deinit();

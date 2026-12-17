@@ -106,7 +106,7 @@ const Limits = struct {
     }
 };
 
-const View = struct {
+const HeadlessHost = struct {
     a: std.mem.Allocator,
     io: Io,
     out: *Io.Writer,
@@ -114,6 +114,8 @@ const View = struct {
     tty: ?*Io.Writer,
     host: []const u8,
     json: bool,
+    turn_lock: Io.Mutex = .init,
+    changed: Io.Condition = .init,
     stream_lock: Io.Mutex = .init,
     heartbeat_ms: ?u64 = null,
     heartbeat_fd: ?posix.fd_t = null,
@@ -133,17 +135,35 @@ const View = struct {
     call: std.ArrayList(u8) = .empty,
     id_len: usize = 0,
 
-    fn wrote(v: *View) void {
+    fn observer(v: *HeadlessHost) rt.Observer {
+        return .{ .ptr = v, .receive = emit, .charged = if (v.json) charge else null, .notifyIdle = notifyIdle };
+    }
+
+    fn charge(ptr: *anyopaque, usage: m.MeterSnapshot, complete: bool) void {
+        const v: *HeadlessHost = @ptrCast(@alignCast(ptr));
+        v.turn_usage.include(usage, complete);
+    }
+
+    // The producer released the mailbox. Serialize with the predicate check
+    // and changed.wait, never with stream writes or a worker join.
+    fn notifyIdle(ptr: *anyopaque) void {
+        const v: *HeadlessHost = @ptrCast(@alignCast(ptr));
+        v.turn_lock.lockUncancelable(v.io);
+        defer v.turn_lock.unlock(v.io);
+        v.changed.broadcast(v.io);
+    }
+
+    fn wrote(v: *HeadlessHost) void {
         if (v.heartbeat_ms != null) v.last_write_ms.store(Io.Clock.awake.now(v.io).toMilliseconds(), .monotonic);
     }
 
-    fn line(v: *View, a: std.mem.Allocator, text: []const u8) !void {
+    fn line(v: *HeadlessHost, a: std.mem.Allocator, text: []const u8) !void {
         try v.err.writeAll(try proto.printable(a, text));
         try v.err.writeByte('\n');
         v.wrote();
     }
 
-    fn finishAnswer(v: *View, w: *Io.Writer) !void {
+    fn finishAnswer(v: *HeadlessHost, w: *Io.Writer) !void {
         if (v.answer.items.len == 0) return;
         try w.writeAll(v.answer.items);
         try w.writeByte('\n');
@@ -152,7 +172,7 @@ const View = struct {
         v.wrote();
     }
 
-    fn plain(v: *View, a: std.mem.Allocator, e: rt.Report) !void {
+    fn plain(v: *HeadlessHost, a: std.mem.Allocator, e: rt.Report) !void {
         const text = switch (e) {
             .connecting => {
                 v.calls_in_batch = 0;
@@ -232,7 +252,7 @@ const View = struct {
 
     fn emit(ptr: *anyopaque, e: rt.Report) !void {
         if (e == .published) return; // frontend bookkeeping, not part of the headless output
-        const v: *View = @ptrCast(@alignCast(ptr));
+        const v: *HeadlessHost = @ptrCast(@alignCast(ptr));
         v.stream_lock.lockUncancelable(v.io);
         defer v.stream_lock.unlock(v.io);
         if (v.heartbeat_ms != null) {
@@ -281,7 +301,7 @@ const View = struct {
         }
     }
 
-    fn writeResult(v: *View, outcome: Outcome, duration_ms: u64, turn: u64, r: *const rt, crossed: []const m.LimitKind) !void {
+    fn writeResult(v: *HeadlessHost, outcome: Outcome, duration_ms: u64, turn: u64, r: *const rt, crossed: []const m.LimitKind) !void {
         const cost = r.costs();
         v.stream_lock.lockUncancelable(v.io);
         defer v.stream_lock.unlock(v.io);
@@ -303,7 +323,7 @@ const View = struct {
             .cost_microusd = v.turn_usage.cost_microusd,
             .duration_ms = duration_ms,
             .session_id = r.opts.session_id,
-            .head = @backingInt(r.session.meta.head),
+            .head = @backingInt(r.position().head),
             .limits = v.limits,
             .handoff = outcome.handoff,
             .handoff_error = outcome.handoff_error,
@@ -312,7 +332,7 @@ const View = struct {
         try v.out.flush();
     }
 
-    fn finishPlain(v: *View, outcome: Outcome, r: *const rt) !void {
+    fn finishPlain(v: *HeadlessHost, outcome: Outcome, r: *const rt) !void {
         v.stream_lock.lockUncancelable(v.io);
         defer v.stream_lock.unlock(v.io);
         try v.finishAnswer(if (outcome.code == 0) v.out else v.err);
@@ -352,9 +372,7 @@ const Pending = struct {
 
 const Controller = struct {
     r: *rt,
-    v: *View,
-    turn_lock: Io.Mutex = .init,
-    changed: Io.Condition = .init,
+    v: *HeadlessHost,
     pending: [rt.steering_bound]Pending = undefined,
     first: usize = 0,
     len: usize = 0,
@@ -373,8 +391,8 @@ const Controller = struct {
     fn beat(c: *Controller, fd: posix.fd_t, id: u64, ms: u64, now: i64, started: i64) bool {
         const v = c.v;
         {
-            if (!c.turn_lock.tryLock()) return false;
-            defer c.turn_lock.unlock(v.io);
+            if (!c.v.turn_lock.tryLock()) return false;
+            defer c.v.turn_lock.unlock(v.io);
             if (!c.active or c.finishing or c.turn_id + 1 != id) return false;
         }
         if (!v.stream_lock.tryLock()) return false;
@@ -419,14 +437,14 @@ const Controller = struct {
         const io = c.r.io;
         const until: Io.Clock.Timestamp = .{ .clock = .awake, .raw = .fromNanoseconds((@as(i96, c.r.started_ms) + ms) * std.time.ns_per_ms) };
         until.wait(io) catch return;
-        c.turn_lock.lock(io) catch return;
-        defer c.turn_lock.unlock(io);
+        c.v.turn_lock.lock(io) catch return;
+        defer c.v.turn_lock.unlock(io);
         c.expired = true;
         if (c.active and !c.finishing and c.r.opts.limits.hard and !c.cancel_posted) {
             c.deadline_hit = c.turn_id + 1;
             c.requestCancel() catch unreachable; // Cancel always has a reserved mailbox slot.
         }
-        c.changed.broadcast(io);
+        c.v.changed.broadcast(io);
     }
 
     fn deinit(c: *Controller) void {
@@ -444,14 +462,14 @@ const Controller = struct {
     fn submit(c: *Controller, cmd: rt.Command) !void {
         const io = c.r.io;
         const no_active = blk: {
-            try c.turn_lock.lock(io);
-            defer c.turn_lock.unlock(io);
+            try c.v.turn_lock.lock(io);
+            defer c.v.turn_lock.unlock(io);
             if (cmd == .cancel) {
                 if (!c.active or c.finishing) break :blk true;
                 try c.requestCancel();
                 return;
             }
-            while (c.len == c.pending.len) try c.changed.wait(io, &c.turn_lock);
+            while (c.len == c.pending.len) try c.v.changed.wait(io, &c.v.turn_lock);
             // New input must not overtake rows already waiting for their own turn.
             if (c.active and !c.starting and !c.finishing and !c.cancel_posted and c.len == 0) {
                 if (c.post(cmd)) |_| return else |err| switch (err) {
@@ -460,17 +478,17 @@ const Controller = struct {
                 }
             }
             var p = try Pending.copy(c.r.gpa, cmd);
-            if (cmd == .steer and !c.active and !c.hasPendingUser() and !c.r.queue.hasSteering(io)) {
+            if (cmd == .steer and !c.active and !c.hasPendingUser() and !c.r.mail().steering) {
                 c.active = true;
                 c.starting = true;
             }
             p.for_start = c.starting and !c.cancel_posted;
             c.pending[(c.first + c.len) % c.pending.len] = p;
             c.len += 1;
-            c.changed.broadcast(io);
+            c.v.changed.broadcast(io);
             break :blk false;
         };
-        if (no_active) try View.emit(c.v, .{ .diagnostic = "NoActiveTurn" });
+        if (no_active) try HeadlessHost.emit(c.v, .{ .diagnostic = "NoActiveTurn" });
     }
 
     fn post(c: *Controller, cmd: rt.Command) !void {
@@ -494,18 +512,18 @@ const Controller = struct {
 
     fn finishInput(c: *Controller) void {
         const io = c.r.io;
-        c.turn_lock.lockUncancelable(io);
-        defer c.turn_lock.unlock(io);
+        c.v.turn_lock.lockUncancelable(io);
+        defer c.v.turn_lock.unlock(io);
         c.eof = true;
-        c.changed.broadcast(io);
+        c.v.changed.broadcast(io);
     }
 
     fn interrupt(c: *Controller) !void {
         const io = c.r.io;
-        c.turn_lock.lockUncancelable(io);
-        defer c.turn_lock.unlock(io);
+        c.v.turn_lock.lockUncancelable(io);
+        defer c.v.turn_lock.unlock(io);
         c.interrupted = true;
-        c.changed.broadcast(io);
+        c.v.changed.broadcast(io);
         if (c.active and !c.finishing) try c.requestCancel();
     }
 
@@ -513,15 +531,14 @@ const Controller = struct {
         const r = c.r;
         const v = c.v;
         defer {
-            c.turn_lock.lockUncancelable(r.io);
+            c.v.turn_lock.lockUncancelable(r.io);
             c.finishing = false;
             c.active = false;
             c.cancel_posted = false;
-            c.turn_lock.unlock(r.io);
+            c.v.turn_lock.unlock(r.io);
         }
         const start = Io.Clock.awake.now(r.io);
         const note_since = if (r.note_file != null) Io.Clock.real.now(r.io).toNanoseconds() else 0;
-        r.file_controller = .{ .mutex = &c.turn_lock, .changed = &c.changed };
         errdefer r.closeFiles();
         r.beginLimits();
         v.turn_usage = .{};
@@ -544,8 +561,8 @@ const Controller = struct {
             const Frozen = struct { turn_id: u64, canceled: bool, deadline_hit: bool };
             const frozen: Frozen = (while (true) {
                 const state: ?Frozen = blk: {
-                    c.turn_lock.lockUncancelable(r.io);
-                    defer c.turn_lock.unlock(r.io);
+                    c.v.turn_lock.lockUncancelable(r.io);
+                    defer c.v.turn_lock.unlock(r.io);
                     if (succeeded and !c.cancel_posted and r.hasNextSteering()) break :blk null;
                     // A late cancel can sit behind steering in the mailbox. Remove
                     // that turn's input so drain cannot stop before the cancel.
@@ -562,8 +579,8 @@ const Controller = struct {
                 if (state) |s| break @as(?Frozen, s);
                 if (try r.takeSteering()) {
                     const canceled = blk: {
-                        c.turn_lock.lockUncancelable(r.io);
-                        defer c.turn_lock.unlock(r.io);
+                        c.v.turn_lock.lockUncancelable(r.io);
+                        defer c.v.turn_lock.unlock(r.io);
                         break :blk c.cancel_posted;
                     };
                     if (!canceled) break @as(?Frozen, null);
@@ -623,8 +640,8 @@ const Controller = struct {
                 take_steering,
                 line: Pending,
             } = blk: {
-                try c.turn_lock.lock(r.io);
-                defer c.turn_lock.unlock(r.io);
+                try c.v.turn_lock.lock(r.io);
+                defer c.v.turn_lock.unlock(r.io);
                 if (c.interrupted or (c.expired and r.opts.limits.hard)) {
                     break :blk if (c.expired and !observed_expired) .observe_and_stop else .done;
                 }
@@ -634,8 +651,8 @@ const Controller = struct {
                 }
                 while (c.len == 0 and !c.eof and !c.interrupted) {
                     if (c.expired and !observed_expired) break :blk .observe_idle;
-                    if (r.hasFiles()) break :blk .drain_files;
-                    try c.changed.wait(r.io, &c.turn_lock);
+                    if (r.mail().files) break :blk .drain_files;
+                    try c.v.changed.wait(r.io, &c.v.turn_lock);
                 }
                 if (c.interrupted or c.len == 0) break :blk .done;
                 const p = c.pop();
@@ -652,7 +669,7 @@ const Controller = struct {
                         if (c.cancel_posted) try r.post(.cancel);
                     }
                 }
-                c.changed.broadcast(r.io);
+                c.v.changed.broadcast(r.io);
                 break :blk .{ .line = p };
             };
             switch (step) {
@@ -670,17 +687,17 @@ const Controller = struct {
                 .drain_files => {},
                 .take_steering => {
                     const took = r.takeSteering() catch |err| {
-                        c.turn_lock.lockUncancelable(r.io);
+                        c.v.turn_lock.lockUncancelable(r.io);
                         c.active = false;
                         c.cancel_posted = false;
-                        c.turn_lock.unlock(r.io);
+                        c.v.turn_lock.unlock(r.io);
                         return err;
                     };
                     if (took) return .steering;
-                    c.turn_lock.lockUncancelable(r.io);
+                    c.v.turn_lock.lockUncancelable(r.io);
                     c.active = false;
                     c.cancel_posted = false;
-                    c.turn_lock.unlock(r.io);
+                    c.v.turn_lock.unlock(r.io);
                 },
                 .line => |p| return .{ .line = p },
             }
@@ -691,7 +708,7 @@ const Controller = struct {
         while (true) {
             c.r.drainCommands() catch |err| switch (err) {
                 error.NotCommittedBoundary, error.TaskUnavailable, error.EffectsUnknown => {
-                    try View.emit(c.v, .{ .diagnostic = @errorName(err) });
+                    try HeadlessHost.emit(c.v, .{ .diagnostic = @errorName(err) });
                     continue;
                 },
                 else => return err,
@@ -775,7 +792,7 @@ fn jsonInputLine(c: *Controller, bytes: []const u8, number: usize, overflow: boo
         };
         return c.submit(cmd);
     };
-    try View.emit(c.v, .{ .diagnostic = try a.print("InvalidInput at line {d}: {s}", .{ number, reason }) });
+    try HeadlessHost.emit(c.v, .{ .diagnostic = try a.print("InvalidInput at line {d}: {s}", .{ number, reason }) });
 }
 
 fn inputJson(c: *Controller, in: Io.File) !void {
@@ -975,7 +992,7 @@ fn drive(c: *Controller, launch: Launch, control: ?rt.Command, mask: *const posi
     if (control) |cmd| {
         try r.post(cmd);
         r.drainCommands() catch |err| {
-            try View.emit(c.v, .{ .diagnostic = @errorName(err) });
+            try HeadlessHost.emit(c.v, .{ .diagnostic = @errorName(err) });
             std.log.warn("{t}", .{err});
             initial_code = Outcome.of(err, null).code;
         };
@@ -992,8 +1009,8 @@ fn drive(c: *Controller, launch: Launch, control: ?rt.Command, mask: *const posi
             reader.cancel(r.io) catch |err| if (err != error.Canceled) return err;
             break :blk code;
         };
-        c.turn_lock.lockUncancelable(r.io);
-        defer c.turn_lock.unlock(r.io);
+        c.v.turn_lock.lockUncancelable(r.io);
+        defer c.v.turn_lock.unlock(r.io);
         if (c.expired and r.opts.limits.hard) return 124;
         return if (c.turn_id == 0) initial_code else code;
     }
@@ -1051,7 +1068,7 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
     };
     const uts = posix.uname();
     const host = proto.host(std.mem.sliceTo(&uts.nodename, 0));
-    var view: View = .{
+    var view: HeadlessHost = .{
         .a = gpa,
         .io = io,
         .out = launch.out,
@@ -1068,11 +1085,7 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
     var noninteractive = opts;
     noninteractive.interactive = false;
     noninteractive.defer_navigation = launch.json;
-    var engine = try rt.init(gpa, io, dir, env, cwd, noninteractive, launch.resumed, .{
-        .ptr = &view,
-        .receive = View.emit,
-        .turn_meter = if (launch.json) &view.turn_usage else null,
-    });
+    var engine = try rt.init(gpa, io, dir, env, cwd, noninteractive, launch.resumed, view.observer());
     defer engine.deinit();
     var run_arena = std.heap.ArenaAllocator.init(gpa);
     defer run_arena.deinit();
@@ -1095,17 +1108,10 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
         var ar = std.heap.ArenaAllocator.init(gpa);
         defer ar.deinit();
         const a = ar.allocator();
-        const meta = engine.session.meta;
-        const unknown = try engine.session.pendingIntents(a);
+        const meta = engine.position();
+        const effects = try engine.effects(a);
         const recent = try engine.recent(a);
-        // Keep historical edits separate from new events and follow the selected
-        // lineage only. A later compression does not erase a prior warning.
-        var restored: std.ArrayList(struct { node: m.NodeId, summary: m.EditSummary }) = .empty;
-        if (engine.budget.context_edits != 0) {
-            for (try engine.session.tree().lineage(a, meta.head)) |node| {
-                if (node.kind == .context_edit) try restored.append(a, .{ .node = node.id, .summary = try engine.session.editSummary(node.id) });
-            }
-        }
+        const restored = if (engine.budget.context_edits == 0) &.{} else (try engine.replay(a)).edits;
         if (launch.json) {
             try launch.out.print("{f}\n", .{std.json.fmt(.{ .start = .{
                 .schema = schema,
@@ -1122,9 +1128,9 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
                 .branches = meta.branches,
                 .meter = meta.usage,
                 .budget = engine.budget,
-                .restored_edits = restored.items,
-                .unknown_effects = unknown,
-                .unknown_bg = meta.pending_bg,
+                .restored_edits = restored,
+                .unknown_effects = effects.intents,
+                .unknown_bg = effects.missing,
                 .recent_bg = recent,
                 .auto_rerun = false,
                 .limits = view.limits,
@@ -1135,10 +1141,10 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
             try launch.out.flush();
         } else {
             try view.line(a, try a.print("[session {s}] branch={s} head=#{d}", .{ opts.session_id, meta.branch, @backingInt(meta.head) }));
-            if (unknown.len != 0) try view.line(a, try m.feedback.pendingEffects(a, unknown));
-            for (meta.pending_bg) |p| try view.line(a, try m.feedback.unknownBackground(a, p.id));
+            if (effects.intents.len != 0) try view.line(a, try m.feedback.pendingEffects(a, effects.intents));
+            for (effects.missing) |p| try view.line(a, try m.feedback.unknownBackground(a, p.id));
             for (recent) |result| try view.plain(a, .{ .background_result = result });
-            for (restored.items) |edit| {
+            for (restored) |edit| {
                 try launch.err.print("[restored #{d}] ", .{@backingInt(edit.node)});
                 try view.plain(a, .{ .context_edited = edit.summary });
             }
@@ -1148,8 +1154,8 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
     }
     started.* = true;
     if (opts.limits.max_turns == 0 or opts.limits.max_cost_microusd == 0 or opts.limits.timeout_ms == 0) try engine.observeLimits(!c.active);
-    try View.emit(&view, .{ .cwd = engine.session.meta.cwd });
-    try View.emit(&view, .{ .status = .idle });
+    try HeadlessHost.emit(&view, .{ .cwd = engine.position().cwd });
+    try HeadlessHost.emit(&view, .{ .status = .idle });
     if (!launch.json and launch.prompt == null) return 0;
     if (c.handoff) |info| info.probe(run_arena.allocator(), &engine);
     defer if (c.handoff) |info| info.cancel(io);
@@ -1265,7 +1271,7 @@ test "heartbeat requires quiet, the same turn, an empty unlocked stream and a wr
     defer Io.Threaded.closeFd(pipe[1]);
     var buf: [4096]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
-    var v: View = .{ .a = t.allocator, .io = t.io, .out = &w, .err = &w, .tty = null, .host = "", .json = true };
+    var v: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &w, .err = &w, .tty = null, .host = "", .json = true };
     var c: Controller = .{ .v = &v, .r = undefined, .active = true, .turn_id = 2 };
     v.last_write_ms.store(1000, .monotonic);
     try t.expect(!c.beat(pipe[1], 3, 1000, 1999, 0));
@@ -1292,9 +1298,9 @@ test "JSONL tool_call includes the optional description alongside the command" {
     const t = std.testing;
     var out: Io.Writer.Allocating = .init(t.allocator);
     defer out.deinit();
-    var v: View = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
-    try View.emit(&v, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "pwd", .description = "Show the current directory" } } });
-    try View.emit(&v, .{ .tool_call = .{ .call_id = "y", .args = .{ .command = "true" } } });
+    var v: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    try HeadlessHost.emit(&v, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "pwd", .description = "Show the current directory" } } });
+    try HeadlessHost.emit(&v, .{ .tool_call = .{ .call_id = "y", .args = .{ .command = "true" } } });
     try t.expectEqualStrings(
         \\{"tool_call":{"call_id":"x","name":"bash","args":{"command":"pwd","timeout_s":120,"cwd":null,"description":"Show the current directory"}}}
         \\{"tool_call":{"call_id":"y","name":"bash","args":{"command":"true","timeout_s":120,"cwd":null}}}
@@ -1306,20 +1312,20 @@ test "compact plain output owns one bounded command and quotes every terminal fa
     const t = std.testing;
     var out: Io.Writer.Allocating = .init(t.allocator);
     defer out.deinit();
-    var v: View = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = false };
+    var v: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = false };
     defer v.call.deinit(t.allocator);
     const long: [1400][3]u8 = @splat("界".*);
-    try View.emit(&v, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = std.mem.asBytes(&long) } } });
+    try HeadlessHost.emit(&v, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = std.mem.asBytes(&long) } } });
     try t.expect(v.call.items.len <= 4097 and std.unicode.utf8ValidateSlice(v.call.items));
     try t.expect(std.mem.endsWith(u8, v.call.items, "…"));
-    try View.emit(&v, .rollback);
+    try HeadlessHost.emit(&v, .rollback);
     try t.expectEqual(0, v.call.items.len);
     for ([_][]const u8{ "ok exit=0", "failed exit=3", "failed no exit code", "timed_out", "cancelled" }, 0..) |label, i| {
         var command = "echo \x1b\n".*;
-        try View.emit(&v, .{ .tool_call = .{ .call_id = "id", .args = .{ .command = &command } } });
+        try HeadlessHost.emit(&v, .{ .tool_call = .{ .call_id = "id", .args = .{ .command = &command } } });
         @memset(&command, 'z');
         const at = out.written().len;
-        try View.emit(&v, .{ .tool_summary = .{
+        try HeadlessHost.emit(&v, .{ .tool_summary = .{
             .id = "id",
             .code = if (i == 0) 0 else if (i == 2) null else 3,
             .failed = i != 0,
@@ -1337,12 +1343,12 @@ test "compact plain output owns one bounded command and quotes every terminal fa
         try t.expect(std.mem.find(u8, line, "tool body") == null and v.call.items.len == 0);
     }
     const at = out.written().len;
-    try View.emit(&v, .{ .status = .{ .done = .{} } });
+    try HeadlessHost.emit(&v, .{ .status = .{ .done = .{} } });
     try t.expectEqual(at, out.written().len);
-    try View.emit(&v, .{ .context_edited = .{} });
-    try View.emit(&v, .{ .answer = "answer\x1b" });
-    try View.emit(&v, .{ .status = .{ .blocked = .{ .kind = .auth, .msg = "missing" } } });
-    try View.emit(&v, .{ .status = .{ .@"error" = .{ .msg = "drop\x07" } } });
+    try HeadlessHost.emit(&v, .{ .context_edited = .{} });
+    try HeadlessHost.emit(&v, .{ .answer = "answer\x1b" });
+    try HeadlessHost.emit(&v, .{ .status = .{ .blocked = .{ .kind = .auth, .msg = "missing" } } });
+    try HeadlessHost.emit(&v, .{ .status = .{ .@"error" = .{ .msg = "drop\x07" } } });
     try t.expectEqualStrings("context edited · bytes 0 → 0 · rows 0 → 0 · notes 0 · users removed 0, added 0 · tools altered 0\nanswer\n[blocked: auth] missing\n[error] drop\n", out.written()[at..]);
     try t.expect(std.mem.findScalar(u8, out.written(), 27) == null);
 }
@@ -1351,18 +1357,18 @@ test "plain budget and edit reports are complete, one line each and never silent
     const t = std.testing;
     var out: Io.Writer.Allocating = .init(t.allocator);
     defer out.deinit();
-    var v: View = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = false };
-    try View.emit(&v, .{ .budget = .{} });
+    var v: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = false };
+    try HeadlessHost.emit(&v, .{ .budget = .{} });
     const initial = out.written();
     try t.expect(std.mem.startsWith(u8, initial, "[budget] last_in=?/? last_cached=? last_out=?"));
     try t.expect(std.mem.find(u8, initial, "cost=?") != null and std.mem.find(u8, initial, "0%") == null);
     const root: m.Budget = .{ .capacity = 200 };
     const b = root.measured(.{ .input = 50, .cached = 5, .output = 3 }).measured(.{ .input = 80, .output = 2 });
-    try View.emit(&v, .{ .budget = b });
-    try View.emit(&v, .{ .budget = b.projected(.{ .bytes = 31 }, 1) });
+    try HeadlessHost.emit(&v, .{ .budget = b });
+    try HeadlessHost.emit(&v, .{ .budget = b.projected(.{ .bytes = 31 }, 1) });
     for ([_]m.EditSummary{ .{ .users_added = 1 }, .{ .users_removed = 1 }, .{ .tools_altered = 1 } }) |edit| {
         const offset = out.written().len;
-        try View.emit(&v, .{ .context_edited = edit });
+        try HeadlessHost.emit(&v, .{ .context_edited = edit });
         const line = out.written()[offset..];
         try t.expect(std.mem.startsWith(u8, line, "[warning] context edited"));
         try t.expect(std.mem.find(u8, line, "check /context") != null and std.mem.find(u8, line, "session.jsonl") != null);
@@ -1379,13 +1385,13 @@ test "plain soft share and JSON budget use the same measurement, never journal u
     const t = std.testing;
     var out: Io.Writer.Allocating = .init(t.allocator);
     defer out.deinit();
-    var v: View = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = false };
+    var v: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = false };
     const b: m.Budget = .{ .soft_budget = 40, .last_in = 52 };
-    try View.emit(&v, .{ .budget = b });
+    try HeadlessHost.emit(&v, .{ .budget = b });
     try t.expect(std.mem.find(u8, out.written(), " · soft 40 (130%) · ") != null);
     const offset = out.written().len;
     v.json = true;
-    try View.emit(&v, .{ .budget = b });
+    try HeadlessHost.emit(&v, .{ .budget = b });
     const row = try std.json.parseFromSlice(struct { budget: m.Budget }, t.allocator, out.written()[offset..], .{});
     defer row.deinit();
     try t.expectEqualDeep(b, row.value.budget);
@@ -1623,7 +1629,7 @@ test "steering queued before a rewind extends the same turn" {
 
         fn report(ctx: *anyopaque, e: rt.Report) !void {
             const h: *@This() = @ptrCast(@alignCast(ctx));
-            try View.emit(h.ctl.v, e);
+            try HeadlessHost.emit(h.ctl.v, e);
             if (e == .connecting) h.requests += 1;
             if (e == .status and e.status == .done and h.requests == 1) {
                 try jsonInputLine(h.ctl, "{\"user\":\"A\"}", 1, false);
@@ -1639,13 +1645,12 @@ test "steering queued before a rewind extends the same turn" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var out: Io.Writer.Allocating = .init(a);
-    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
-    var rig = try ControllerFixture.init(a, tmp.dir, &view);
-    defer rig.deinit();
-    var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
+    var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var ctl: Controller = undefined;
     var hook: Hook = .{ .ctl = &ctl };
-    rig.r.observer.ptr = &hook;
-    rig.r.observer.receive = Hook.report;
+    var rig = try ControllerFixture.init(a, tmp.dir, ControllerFixture.hooked(&hook));
+    defer rig.deinit();
+    ctl = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
     var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
     defer peer.cancel(t.io) catch {};
     try t.expectEqual(0, try ctl.driveJson("first"));
@@ -1662,7 +1667,7 @@ test "steering queued before a rewind extends the same turn" {
     const rewind_at = std.mem.find(u8, text, "\"action\":\"rewind\"").?;
     try t.expect(result_at < rewind_at and rewind_at < branch_at);
     try t.expectEqualStrings("chosen", rig.r.session.meta.branch);
-    try t.expectEqual(m.NodeId.root, rig.r.session.meta.head);
+    try t.expectEqual(m.NodeId.root, rig.r.position().head);
 }
 
 test "a full pending FIFO still admits the next cancel" {
@@ -1673,8 +1678,8 @@ test "a full pending FIFO still admits the next cancel" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var out: Io.Writer.Allocating = .init(a);
-    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
-    var rig = try ControllerFixture.init(a, tmp.dir, &view);
+    var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var rig = try ControllerFixture.init(a, tmp.dir, view.observer());
     defer rig.deinit();
     var ctl: Controller = .{ .r = &rig.r, .v = &view };
     defer ctl.deinit();
@@ -1705,8 +1710,8 @@ test "duplicate cancel is silent and EOF drains the full FIFO in order" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var out: Io.Writer.Allocating = .init(a);
-    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
-    var rig = try ControllerFixture.init(a, tmp.dir, &view);
+    var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var rig = try ControllerFixture.init(a, tmp.dir, view.observer());
     defer rig.deinit();
     var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true };
     defer ctl.deinit();
@@ -1762,8 +1767,8 @@ fn expectPipelinedUser(cancel: bool) !void {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
         var out: Io.Writer.Allocating = .init(a);
-        var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
-        var rig = try ControllerFixture.init(a, tmp.dir, &view);
+        var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+        var rig = try ControllerFixture.init(a, tmp.dir, view.observer());
         defer rig.deinit();
         var ctl: Controller = .{ .r = &rig.r, .v = &view };
         defer ctl.deinit();
@@ -1796,8 +1801,8 @@ test "active steering beyond sixteen is never dropped" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var out: Io.Writer.Allocating = .init(a);
-    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
-    var rig = try ControllerFixture.init(a, tmp.dir, &view);
+    var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var rig = try ControllerFixture.init(a, tmp.dir, view.observer());
     defer rig.deinit();
     var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true };
     defer ctl.deinit();
@@ -1822,7 +1827,7 @@ test "cancel after final response does not cancel the next turn" {
 
         fn report(ctx: *anyopaque, e: rt.Report) !void {
             const h: *@This() = @ptrCast(@alignCast(ctx));
-            try View.emit(h.ctl.v, e);
+            try HeadlessHost.emit(h.ctl.v, e);
             if (!h.sent and e == .status and e.status == .done) {
                 h.sent = true;
                 try h.ctl.submit(.{ .steer = "late first-turn steering" });
@@ -1837,16 +1842,15 @@ test "cancel after final response does not cancel the next turn" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var out: Io.Writer.Allocating = .init(a);
-    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
-    var rig = try ControllerFixture.init(a, tmp.dir, &view);
+    var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var ctl: Controller = undefined;
+    var hook: Hook = .{ .ctl = &ctl };
+    var rig = try ControllerFixture.init(a, tmp.dir, ControllerFixture.hooked(&hook));
     defer rig.deinit();
-    var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
+    ctl = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
     defer ctl.deinit();
     var export_run = try rt.HandoffRun.init(a, &rig.r, "/", null);
     ctl.handoff = &export_run;
-    var hook: Hook = .{ .ctl = &ctl };
-    rig.r.observer.ptr = &hook;
-    rig.r.observer.receive = Hook.report;
     const replies: [2]TestPeer.Reply = @splat(TestPeer.complete(""));
     var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
     defer peer.cancel(t.io) catch {};
@@ -1876,7 +1880,17 @@ const ControllerFixture = struct {
     r: rt,
     listener: Io.net.Server,
 
-    fn init(a: std.mem.Allocator, dir: Io.Dir, v: *View) !ControllerFixture {
+    fn hooked(hook: anytype) rt.Observer {
+        const Hook = @TypeOf(hook.*);
+        return .{ .ptr = hook, .receive = Hook.report, .charged = struct {
+            fn charge(ptr: *anyopaque, usage: m.MeterSnapshot, complete: bool) void {
+                const h: *Hook = @ptrCast(@alignCast(ptr));
+                HeadlessHost.charge(h.ctl.v, usage, complete);
+            }
+        }.charge };
+    }
+
+    fn init(a: std.mem.Allocator, dir: Io.Dir, observer: rt.Observer) !ControllerFixture {
         const t = std.testing;
         const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var listener = try addr.listen(t.io, .{});
@@ -1889,7 +1903,7 @@ const ControllerFixture = struct {
             .session_id = "turn-session",
             .defer_navigation = true,
             .link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse, .policy = .{ .max_attempts = 1 } },
-        }, false, .{ .ptr = v, .receive = View.emit, .turn_meter = &v.turn_usage });
+        }, false, observer);
         return .{ .r = r, .listener = listener };
     }
 
@@ -1937,8 +1951,8 @@ test "truncated worker ledger is marked in the limit event and handoff JSON" {
     defer ar.deinit();
     const a = ar.allocator();
     var out: Io.Writer.Allocating = .init(a);
-    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
-    var rig = try ControllerFixture.init(a, tmp.dir, &view);
+    var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var rig = try ControllerFixture.init(a, tmp.dir, view.observer());
     defer rig.deinit();
     const r = &rig.r;
     r.opts.limits.max_cost_microusd = 1;
@@ -2045,8 +2059,8 @@ test "failed commit still charges and leaves the notice for the next tool batch"
     defer ar.deinit();
     const a = ar.allocator();
     var out: Io.Writer.Allocating = .init(a);
-    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
-    var rig = try ControllerFixture.init(a, tmp.dir, &view);
+    var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var rig = try ControllerFixture.init(a, tmp.dir, view.observer());
     defer rig.deinit();
     const r = &rig.r;
     r.opts.limits = .{ .max_turns = 1 };
@@ -2077,14 +2091,15 @@ test "wait failure after a sent preview cannot refund the attempt" {
     defer ar.deinit();
     const a = ar.allocator();
     var out: Io.Writer.Allocating = .init(a);
-    var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
-    var rig = try ControllerFixture.init(a, tmp.dir, &view);
-    defer rig.deinit();
-    rig.r.observer.receive = struct {
+    var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var observer = view.observer();
+    observer.receive = struct {
         fn fail(_: *anyopaque, report: rt.Report) !void {
             if (report == .text) return error.PreviewFailed;
         }
     }.fail;
+    var rig = try ControllerFixture.init(a, tmp.dir, observer);
+    defer rig.deinit();
     rig.r.link.opts.idle_timeout_ms = 1000;
     const replies = [_]TestPeer.Reply{.{ .body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n" }};
     var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
@@ -2151,8 +2166,8 @@ test "retry charges, hard send boundaries, soft publication and final crossings"
         defer ar.deinit();
         const a = ar.allocator();
         var out: Io.Writer.Allocating = .init(a);
-        var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
-        var rig = try ControllerFixture.init(a, tmp.dir, &view);
+        var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+        var rig = try ControllerFixture.init(a, tmp.dir, view.observer());
         defer rig.deinit();
         const r = &rig.r;
         r.opts.limits = case.limits;
@@ -2206,8 +2221,8 @@ test "final answer after tool rounds: retry, opt-out and exhaustion" {
         defer ar.deinit();
         const a = ar.allocator();
         var out: Io.Writer.Allocating = .init(a);
-        var view: View = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
-        var rig = try ControllerFixture.init(a, tmp.dir, &view);
+        var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+        var rig = try ControllerFixture.init(a, tmp.dir, view.observer());
         defer rig.deinit();
         rig.r.link.opts.policy = .{ .max_attempts = 2, .initial_delay_ms = 0 };
         if (case.opt_out) rig.r.link.opts.policy.retry_on_midstream_drop = false;
@@ -2318,7 +2333,7 @@ test "headless JSON normal turn and steer cancel keep event order and never emit
     defer tmp.cleanup();
     var out: Io.Writer.Allocating = .init(t.allocator);
     defer out.deinit();
-    var view: View = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var view: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
     const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(t.io, .{});
     defer listener.deinit(t.io);
@@ -2329,7 +2344,7 @@ test "headless JSON normal turn and steer cancel keep event order and never emit
         .model = "m",
         .session_id = "s",
         .link = .{ .url = url, .key = "fixture", .mode = .sse },
-    }, false, .{ .ptr = &view, .receive = View.emit });
+    }, false, .{ .ptr = &view, .receive = HeadlessHost.emit });
     defer r.deinit();
     var peer = try t.io.concurrent(TestPeer.reply, .{ &listener, &.{TestPeer.complete("")} });
     defer peer.cancel(t.io) catch {};
@@ -2437,7 +2452,7 @@ test "tool_started with 65 continuation bytes does not underflow UTF-8 backtrack
     const t = std.testing;
     var out: Io.Writer.Allocating = .init(t.allocator);
     defer out.deinit();
-    var v: View = .{
+    var v: HeadlessHost = .{
         .a = t.allocator,
         .io = t.io,
         .out = &out.writer,
@@ -2448,11 +2463,11 @@ test "tool_started with 65 continuation bytes does not underflow UTF-8 backtrack
         .heartbeat_ms = 1000,
     };
     const cont: [65]u8 = @splat(0x80);
-    try View.emit(&v, .{ .tool_started = &cont });
+    try HeadlessHost.emit(&v, .{ .tool_started = &cont });
     try t.expectEqual(0, v.tool_len);
     try t.expectEqual(.tool, v.phase);
     const boundary = @as([63]u8, @splat('a')) ++ "界";
-    try View.emit(&v, .{ .tool_started = boundary });
+    try HeadlessHost.emit(&v, .{ .tool_started = boundary });
     try t.expectEqual(63, v.tool_len);
     try t.expectEqualStrings(boundary[0..63], v.tool_id[0..v.tool_len]);
 }
@@ -2485,7 +2500,7 @@ fn drainPipe(fd: posix.fd_t) void {
     } else |_| return;
 }
 
-fn waitStreamLocked(v: *View) !void {
+fn waitStreamLocked(v: *HeadlessHost) !void {
     const deadline_ms = Io.Clock.awake.now(std.testing.io).toMilliseconds() + 2000;
     while (Io.Clock.awake.now(std.testing.io).toMilliseconds() < deadline_ms) {
         if (!v.stream_lock.tryLock()) return;
@@ -2506,7 +2521,7 @@ test "pipe backpressure never deadlocks SIGINT or submit(.cancel) on turn_lock/s
 
             fn report(ctx: *anyopaque, e: rt.Report) !void {
                 const h: *@This() = @ptrCast(@alignCast(ctx));
-                try View.emit(h.ctl.v, e);
+                try HeadlessHost.emit(h.ctl.v, e);
                 if (e == .status and e.status == .done) {
                     try fillBlockingPipe(h.pipe_wr);
                     h.filled.set(t.io);
@@ -2526,14 +2541,13 @@ test "pipe backpressure never deadlocks SIGINT or submit(.cancel) on turn_lock/s
         const out_file: Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
         var out_buf: [64]u8 = undefined;
         var out_w = out_file.writerStreaming(t.io, &out_buf);
-        var view: View = .{ .a = a, .io = t.io, .out = &out_w.interface, .err = &out_w.interface, .tty = null, .host = "local", .json = true };
-        var rig = try ControllerFixture.init(a, tmp.dir, &view);
-        defer rig.deinit();
-        var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
-        defer ctl.deinit();
+        var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out_w.interface, .err = &out_w.interface, .tty = null, .host = "local", .json = true };
+        var ctl: Controller = undefined;
         var hook: Hook = .{ .ctl = &ctl, .pipe_wr = pipe[1] };
-        rig.r.observer.ptr = &hook;
-        rig.r.observer.receive = Hook.report;
+        var rig = try ControllerFixture.init(a, tmp.dir, ControllerFixture.hooked(&hook));
+        defer rig.deinit();
+        ctl = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
+        defer ctl.deinit();
         const replies = [_]TestPeer.Reply{TestPeer.complete("")};
         var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
         defer peer.cancel(t.io) catch {};
@@ -2578,7 +2592,7 @@ test "pipe backpressure never deadlocks SIGINT or submit(.cancel) on turn_lock/s
 
             fn report(ctx: *anyopaque, e: rt.Report) !void {
                 const h: *@This() = @ptrCast(@alignCast(ctx));
-                try View.emit(h.ctl.v, e);
+                try HeadlessHost.emit(h.ctl.v, e);
                 if (e == .connecting) {
                     try fillBlockingPipe(h.pipe_wr);
                     h.filled.set(t.io);
@@ -2598,14 +2612,13 @@ test "pipe backpressure never deadlocks SIGINT or submit(.cancel) on turn_lock/s
         const out_file: Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
         var out_buf: [64]u8 = undefined;
         var out_w = out_file.writerStreaming(t.io, &out_buf);
-        var view: View = .{ .a = a, .io = t.io, .out = &out_w.interface, .err = &out_w.interface, .tty = null, .host = "local", .json = true };
-        var rig = try ControllerFixture.init(a, tmp.dir, &view);
-        defer rig.deinit();
-        var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
-        defer ctl.deinit();
+        var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out_w.interface, .err = &out_w.interface, .tty = null, .host = "local", .json = true };
+        var ctl: Controller = undefined;
         var hook: Hook = .{ .ctl = &ctl, .pipe_wr = pipe[1] };
-        rig.r.observer.ptr = &hook;
-        rig.r.observer.receive = Hook.report;
+        var rig = try ControllerFixture.init(a, tmp.dir, ControllerFixture.hooked(&hook));
+        defer rig.deinit();
+        ctl = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
+        defer ctl.deinit();
         const call = TestPeer.complete(
             \\{"type":"function_call","name":"bash","call_id":"slow","arguments":"{\"command\":\"sleep 30\",\"timeout_s\":30}"}
         );
@@ -2642,7 +2655,7 @@ test "pipe backpressure never deadlocks SIGINT or submit(.cancel) on turn_lock/s
         try peer.await(t.io);
     }
 
-    // Case 3: idle submit(.cancel) releases turn_lock before View.emit("NoActiveTurn").
+    // Case 3: idle submit(.cancel) releases turn_lock before HeadlessHost.emit("NoActiveTurn").
     {
         var ar = std.heap.ArenaAllocator.init(t.allocator);
         defer ar.deinit();
@@ -2658,8 +2671,8 @@ test "pipe backpressure never deadlocks SIGINT or submit(.cancel) on turn_lock/s
         const out_file: Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
         var out_buf: [64]u8 = undefined;
         var out_w = out_file.writerStreaming(t.io, &out_buf);
-        var view: View = .{ .a = a, .io = t.io, .out = &out_w.interface, .err = &out_w.interface, .tty = null, .host = "local", .json = true };
-        var rig = try ControllerFixture.init(a, tmp.dir, &view);
+        var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out_w.interface, .err = &out_w.interface, .tty = null, .host = "local", .json = true };
+        var rig = try ControllerFixture.init(a, tmp.dir, view.observer());
         defer rig.deinit();
         var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = false };
         defer ctl.deinit();
@@ -2691,11 +2704,11 @@ test "pipe backpressure never deadlocks SIGINT or submit(.cancel) on turn_lock/s
         defer out.deinit();
         var err_w: Io.Writer.Allocating = .init(t.allocator);
         defer err_w.deinit();
-        var view: View = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &err_w.writer, .tty = null, .host = "local", .json = false };
+        var view: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &err_w.writer, .tty = null, .host = "local", .json = false };
         defer view.answer.deinit(t.allocator);
         try view.answer.appendSlice(t.allocator, "final answer");
         view.stream_lock.lockUncancelable(t.io);
-        var finished = try t.io.concurrent(View.finishPlain, .{ &view, Outcome{ .code = 0, .status = "done", .reason = .done }, undefined });
+        var finished = try t.io.concurrent(HeadlessHost.finishPlain, .{ &view, Outcome{ .code = 0, .status = "done", .reason = .done }, undefined });
         defer _ = finished.cancel(t.io) catch {};
         try Io.sleep(t.io, .fromMilliseconds(20), .awake);
         // Must not have written while stream_lock is held by another caller.
@@ -2782,5 +2795,43 @@ test "heartbeat writes to injected Launch.heartbeat_fd instead of hardcoded stdo
         const err_text = try tmp.dir.readFileAlloc(t.io, "err.log", a, .unlimited);
         try t.expect(std.mem.find(u8, out_text, "heartbeat") == null);
         try t.expect(std.mem.find(u8, err_text, "heartbeat") == null);
+    }
+}
+
+test "HeadlessHost notifyIdle closes the postFiles to changed.wait gap 1000 times" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var out: Io.Writer.Allocating = .init(arena.allocator());
+    var host: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var rig = try ControllerFixture.init(arena.allocator(), tmp.dir, host.observer());
+    defer rig.deinit();
+    const r = &rig.r;
+    const limit: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } };
+    for (0..1000) |i| {
+        // The real worker's non-worktree path needs no provider or Git subprocess.
+        r.capture = .{ .active = true };
+        r.capture.worker = try t.io.concurrent(@TypeOf(r.capture).run, .{r});
+        try r.capture.ready.waitTimeout(t.io, limit);
+        {
+            host.turn_lock.lockUncancelable(t.io);
+            defer host.turn_lock.unlock(t.io);
+            try t.expect(!r.mail().files);
+            r.closeFiles();
+            if (i % 2 == 0) {
+                // Force publication in the gap after the negative predicate check,
+                // before registering as a waiter. The other half race freely.
+                const q = &r.queue;
+                q.mutex.lockUncancelable(t.io);
+                defer q.mutex.unlock(t.io);
+                while (q.files == null) try q.ready.waitTimeout(t.io, &q.mutex, limit);
+            }
+            try host.changed.waitTimeout(t.io, &host.turn_lock, limit);
+            try t.expect(r.mail().files);
+        }
+        r.drainFiles();
+        try t.expect(!r.mail().files and r.capture.worker == null);
     }
 }

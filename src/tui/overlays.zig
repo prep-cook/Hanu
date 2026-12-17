@@ -84,26 +84,25 @@ pub fn tree(a: A, r: *rt) !O {
     var o: O = .{ .kind = .tree, .a = a };
     errdefer o.deinit();
     try o.info.replace(a, m.feedback.navigation);
-    var start: usize = 0;
-    for (r.session.ends.items) |id| {
+    const pos = r.position();
+    var cursor: usize = 0;
+    while (r.nextBoundary(&cursor)) |batch| {
+        const id = batch[batch.len - 1].id;
         var ar = std.heap.ArenaAllocator.init(a);
         defer ar.deinit();
         const tmp = ar.allocator();
-        const batch = r.session.tree().nodes[start .. @backingInt(id) + 1];
-        start = @backingInt(id) + 1;
-        if (!r.session.boundary(id)) continue;
         var label: std.Io.Writer.Allocating = .init(tmp);
         const w = &label.writer;
         try w.print("#{d}", .{@backingInt(id)});
         if (batch[0].parent_id) |p| try w.print(" <- #{d}", .{@backingInt(p)}) else try w.writeAll(" root");
-        for (r.session.meta.branches) |br| if (br.head == id) try w.print(" [{s}{s}]", .{ if (std.mem.eql(u8, br.name, r.session.meta.branch)) @as([]const u8, "*") else "", br.name });
+        for (pos.branches) |br| if (br.head == id) try w.print(" [{s}{s}]", .{ if (std.mem.eql(u8, br.name, pos.branch)) @as([]const u8, "*") else "", br.name });
         if (batch[0].kind == .background_result) for (batch) |n| try w.print("  {s}", .{n.kind.background_result.id});
         for (batch) |n| if (n.kind == .user_message) {
             const text = std.mem.sliceTo(n.kind.user_message.text, '\n');
             try w.print("  {s}", .{text[0..@min(120, text.len)]});
             break;
         };
-        if (id == r.session.meta.head) o.selected = o.entries.items.len;
+        if (id == pos.head) o.selected = o.entries.items.len;
         try o.entries.ensureUnusedCapacity(a, 1);
         o.entries.appendAssumeCapacity(.{ .id = id, .label = try a.dupe(u8, label.written()) });
     }
@@ -148,11 +147,11 @@ pub fn context(a: A, r: *rt, ui: *const View) !O {
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
     const tmp = ar.allocator();
-    const snap = try r.session.snapshot(tmp); // committed head, NOT the live Bash edit draft
+    const snap = try r.committed(tmp); // committed head, NOT the live Bash edit draft
     const wire = if (ui.seq == 0) ui.wire else try tmp.print("{s}#{d}", .{ ui.wire, ui.seq });
     return contextView(a, snap.bytes, .{
-        .budget = snap.budget.configured(r.budget.capacity, r.budget.soft_budget),
-        .head = r.session.meta.head,
+        .budget = snap.budget,
+        .head = r.position().head,
         .shell = snap.shell,
         .wire = wire,
     });

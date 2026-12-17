@@ -332,7 +332,7 @@ fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, tty: 
     }
     const opts: runtime.Options = .{
         .background = cfg.settings.background,
-        .record_files = runtime.Session.appendTurnFiles,
+        .record_files = true,
         .interactive = interactive,
         .link = .{
             .api = cfg.api,

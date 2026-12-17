@@ -210,7 +210,12 @@ fn resized(ptr: *anyopaque) void {
 }
 
 fn observer(s: *App) rt.Observer {
-    return .{ .ptr = s, .receive = observe, .notifyIdle = resized, .tasks = observeTasks, .steering = observeSteering, .recall = transfer, .ended = observeEnded };
+    return .{ .ptr = s, .receive = observe, .files = observeFiles, .notifyIdle = resized, .tasks = observeTasks, .steering = observeSteering, .recall = transfer, .ended = observeEnded };
+}
+
+fn observeFiles(ptr: *anyopaque, value: m.TurnFiles) void {
+    const s: *App = @ptrCast(@alignCast(ptr));
+    s.view.receiveFiles(value);
 }
 
 fn observeEnded(ptr: *anyopaque) void {
@@ -274,7 +279,7 @@ fn recall(s: *App) !void {
         defer s.view.mutex.unlock(s.io);
         if (s.overlay != null or s.loan != null) return;
         if (s.editor.bytes.items.len != 0 or s.editor.draft != null) return s.view.note("Empty the editor to recall queued input");
-        const tail = s.engine.queue.inputTail(s.io);
+        const tail = s.engine.mail().tail;
         if (tail == 0) return s.view.note("No queued input");
         try s.editor.bytes.ensureTotalCapacity(s.a, input.Editor.limit);
         s.request = try std.math.add(u64, s.request, 1);
@@ -337,7 +342,7 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
             else => {
                 const serial = if (s.overlay) |*o| o.focusedCall() else null;
                 if (e == .published) {
-                    var walk = s.engine.session.tree().ancestors(e.published);
+                    var walk = s.engine.published();
                     while (try walk.next()) |node| {
                         if (node.id == s.view.head) break;
                         try s.view.includeUsage(node);
@@ -417,7 +422,7 @@ fn joinFinished(s: *App) !bool {
     s.worker = null;
     // A poisoned store cannot publish a final status. Close the local clock
     // after the owner has returned, without writing to the store or Report.
-    if (!s.engine.session.usable) {
+    if (!s.engine.readiness().usable) {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
         if (s.view.status == .working) {
@@ -432,8 +437,9 @@ fn joinFinished(s: *App) !bool {
 
 fn endTurn(s: *App) !void {
     if (!try s.joinFinished() or s.worker != null) return;
-    if (s.engine.queue.hasPendingWork(s.io) and !try s.drain()) return;
-    if (!s.engine.session.usable or s.engine.session.unknown()) return s.engine.clearInputs();
+    if (s.engine.mail().work and !try s.drain()) return;
+    const ready = s.engine.readiness();
+    if (!ready.usable or ready.unknown) return s.engine.clearInputs();
     if (s.quitting or s.engine.held) return;
     if (s.engine.steered != 0) return s.startHuman(null);
     if (s.engine.canAutoWake()) try s.startBackground();
@@ -515,12 +521,12 @@ fn drain(s: *App) !bool {
                 try s.note(refusal(err));
                 // With the worker joined, only the TTY posts commands. A
                 // refusal before the last command is not its admission result.
-                if (s.engine.queue.hasCommands(s.io)) continue;
+                if (s.engine.mail().commands) continue;
                 return false;
             },
             error.EffectsUnknown, error.ReopenRequired => {
                 try s.note(refusal(err));
-                if (s.engine.queue.hasPendingWork(s.io)) s.wake();
+                if (s.engine.mail().work) s.wake();
                 return false;
             },
             else => return err,
@@ -547,7 +553,7 @@ fn ctl(s: *App, c: rt.Command) !bool {
 /// With the worker joined and the queue empty, every `/bg` command has its
 /// answer: one still waiting was refused.
 fn bgSettled(s: *App) !void {
-    if (s.engine.queue.hasCommands(s.io)) return;
+    if (s.engine.mail().commands) return;
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     try s.view.bgSettled();
@@ -817,7 +823,7 @@ fn submit(s: *App, raw: []const u8) !void {
             else
                 (try compactPrompt(temp.allocator(), line)) orelse raw;
             if (msg.len > input.Editor.limit or raw.len > input.Editor.limit) return s.note("Message exceeds 64 KiB; not sent");
-            if (s.worker != null or s.engine.steered != 0 or s.engine.queue.inputTail(s.io) != 0) {
+            if (s.worker != null or s.engine.steered != 0 or s.engine.mail().tail != 0) {
                 cmd = .{ .enqueue = .{ .text = msg, .raw = if (msg.ptr == raw.ptr) null else raw } };
             } else try s.startHuman(msg);
         }
@@ -967,7 +973,7 @@ fn readAgents(s: *App) void {
 }
 
 fn loadAgents(s: *App) void {
-    const ag = Usage.Agents.load(s.a, s.io, s.engine.session.dir) catch |err| switch (err) {
+    const ag = Usage.Agents.load(s.a, s.io, s.engine.sessionDir()) catch |err| switch (err) {
         error.Canceled => return,
         else => null,
     };
@@ -983,7 +989,7 @@ fn sessionList(s: *App) ?*Sessions {
 
 /// The sessions root, which holds one directory per project.
 fn sessionsRoot(s: *App) !Io.Dir {
-    return s.engine.session.dir.openDir(s.io, "../..", .{ .iterate = true });
+    return s.engine.sessionDir().openDir(s.io, "../..", .{ .iterate = true });
 }
 
 /// This directory's sessions, or every project's, or null once a note says
@@ -992,7 +998,7 @@ fn readSessions(s: *App, all: bool) !?Sessions {
     const unreadable = "Cannot read the sessions";
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
-    const project = s.engine.session.dir.realPathFileAlloc(s.io, "..", ar.allocator()) catch {
+    const project = s.engine.sessionDir().realPathFileAlloc(s.io, "..", ar.allocator()) catch {
         try s.note(unreadable);
         return null;
     };
@@ -1255,7 +1261,7 @@ fn rename(s: *App, arg: []const u8) !void {
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
     const a = ar.allocator();
-    const dir = s.engine.session.dir;
+    const dir = s.engine.sessionDir();
     if (arg.len == 0) {
         const name = rt.inventory.readName(a, s.io, dir) catch return s.note("Cannot read the session name");
         return s.note(if (name) |n| try a.print("name: {s}", .{n}) else "No name · /rename NAME sets one");
@@ -2281,11 +2287,11 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     app.view.notices = try prefs.take_log(logs.allocator());
     try taken.appendSlice(logs.allocator(), app.view.notices);
     try app.view.restore(&engine);
-    app.view.session_dir = engine.session.dir;
+    app.view.session_dir = dir;
     try app.readTodo();
     // Seed once from the selected lineage, never on a later branch switch or rewind.
     for (app.view.blocks.items) |*b| if (b.kind == .user) try app.editor.remember(gpa, b.original_user orelse b.doc.text.items);
-    try app.view.update(.{ .cwd = engine.session.meta.cwd });
+    try app.view.update(.{ .cwd = engine.position().cwd });
     try app.view.update(.{ .status = .idle });
     // Layout supplies measured grapheme widths. Do not force an unqueried global terminal mode.
     try vx.enableDetectedFeatures(tty.writer());
@@ -2438,11 +2444,11 @@ test "/compact [focus] sends one user turn asking for a context edit, or queues 
     defer s.worker = null;
     try s.submit("/compact keep the test plan");
     try t.expectEqual(3, trace.users);
-    const queued = engine.queue.popCommand(s.io).?;
+    const queued = engine.queue.popCommandMatching(s.io, .all).?;
     defer queued.release(s.a);
     try t.expectEqualStrings(ask ++ " Keep what matters for: keep the test plan", queued.data.command.enqueue.text);
     try t.expectEqualStrings("/compact keep the test plan", queued.data.command.enqueue.raw.?);
-    try t.expect(engine.queue.popCommand(s.io) == null);
+    try t.expect(engine.queue.popCommandMatching(s.io, .all) == null);
 }
 
 test "submit keeps draft bytes and cursor on rejection, clears only after acceptance" {
@@ -2479,7 +2485,7 @@ test "submit keeps draft bytes and cursor on rejection, clears only after accept
     try s.decoder.feed(&s, "\r");
     try t.expectEqual(@as(usize, 0), s.editor.bytes.items.len);
     try t.expectEqual(@as(usize, 0), s.editor.cursor);
-    const queued = engine.queue.popCommand(s.io).?;
+    const queued = engine.queue.popCommandMatching(s.io, .all).?;
     defer queued.release(s.a);
     try t.expectEqualStrings("Use skill sample (/tmp/SKILL.md): test", queued.data.command.enqueue.text);
     try t.expectEqualStrings("/skill sample", queued.data.command.enqueue.raw.?);
@@ -2538,7 +2544,7 @@ test "pasted placeholders are sent, queued and remembered as the full text" {
     try s.decoder.feed(&s, "\r");
     try t.expectEqual(0, s.editor.bytes.items.len);
     const full = "see " ++ log ++ " and " ++ wide;
-    const queued = engine.queue.popCommand(s.io).?;
+    const queued = engine.queue.popCommandMatching(s.io, .all).?;
     defer queued.release(s.a);
     try t.expectEqualStrings(full, queued.data.command.enqueue.text);
     try t.expect(queued.data.command.enqueue.raw == null);
@@ -2648,7 +2654,7 @@ test "theme completion, selection and cycling stay local even with a busy worker
     try t.expectEqualStrings("main", s.view.active.name.text());
     try t.expectEqual(.working, s.view.status);
     try t.expectEqual(head, engine.session.meta.head);
-    try t.expect(engine.queue.popCommand(s.io) == null);
+    try t.expect(engine.queue.popCommandMatching(s.io, .all) == null);
     try t.expectEqual(0, s.view.blocks.items.len);
 }
 
@@ -2810,7 +2816,7 @@ test "smart Ctrl+P, /logs and /pager open the selected archive or inline output 
     try t.expectEqual(0, s.overlay.?.selected);
     try s.decoder.feed(&s, "q/pager\r");
     try t.expectEqualStrings("first full output\n", s.overlay.?.body.text.items);
-    try t.expect(engine.queue.popCommand(s.io) == null);
+    try t.expect(engine.queue.popCommandMatching(s.io, .all) == null);
 }
 
 test "search owns q b Esc and bounded single-line pasted text without touching the draft" {
@@ -2972,7 +2978,7 @@ test "while idle, Progress reads the task window once a second, at once on a pag
     _ = engine.archive_version.fetchAdd(1, .release);
     const wait = try app.draw(&frame);
     try t.expect(wait > 0 and wait <= 1000);
-    const first = engine.taskViews().version;
+    const first = engine.taskWindow(0).version;
     try t.expectEqual(first, app.view.task_version);
     // A key's redraw before the deadline reads nothing and keeps the deadline.
     _ = engine.archive_version.fetchAdd(1, .release);
@@ -3075,7 +3081,7 @@ test "during a turn Progress posts a page once, and retries a post the full queu
     s.overlay.?.progress.cursor = 100;
     s.view.task_cursor = 100;
     try s.askWindow(.ask);
-    (engine.queue.popCommand(t.io) orelse return error.TestUnexpectedResult).release(engine.gpa);
+    (engine.queue.popCommandMatching(t.io, .all) orelse return error.TestUnexpectedResult).release(engine.gpa);
     // While that delivery is pending an arrow key posts nothing.
     try s.event(.{ .key = .{ .k = .{ .codepoint = v.Key.down }, .pasted = false } });
     try t.expectEqual(0, engine.queue.len);
@@ -3095,7 +3101,7 @@ test "during a turn Progress posts a page once, and retries a post the full queu
     try t.expectEqual(0, engine.queue.len);
     s.poll_at = 0;
     try s.pollTasks(s.view.now());
-    const ev = engine.queue.popCommand(t.io) orelse return error.TestUnexpectedResult;
+    const ev = engine.queue.popCommandMatching(t.io, .all) orelse return error.TestUnexpectedResult;
     defer ev.release(engine.gpa);
     try t.expectEqual(200, ev.data.command.task_window);
     observeTasks(&s, engine.taskWindow(200));
@@ -3359,9 +3365,9 @@ test "a settlement pause keeps Esc and Ctrl-C on cancel until the turn ends" {
     for ([_][]const u8{ "\x1b", "draft\x03" }) |keys| {
         try s.decoder.feed(&s, keys);
         try s.decoder.expire(&s);
-        const ev = r.queue.popCommand(t.io) orelse return error.TestUnexpectedResult;
+        const ev = r.queue.popCommandMatching(t.io, .all) orelse return error.TestUnexpectedResult;
         defer ev.release(t.allocator);
-        try t.expect(ev.data.command == .cancel and r.queue.popCommand(t.io) == null);
+        try t.expect(ev.data.command == .cancel and r.queue.popCommandMatching(t.io, .all) == null);
     }
     try t.expect(!s.quitting and s.editor.armed == null);
     try t.expectEqualStrings("draft", s.editor.bytes.items);
@@ -3928,7 +3934,7 @@ test "steering reservations protect full drafts and oversize skill expansion wit
     r.observer = s.observer();
     s.worker = .{ .any_future = null, .result = {} };
     for (0..16) |_| try s.decoder.feed(&s, "x\r");
-    const tail = r.queue.inputTail(t.io);
+    const tail = r.mail().tail;
     try s.decoder.feed(&s, "draft\r");
     try t.expectEqualStrings("draft", s.editor.bytes.items);
     try t.expectEqual(16, r.queue.len);
@@ -3941,7 +3947,7 @@ test "steering reservations protect full drafts and oversize skill expansion wit
     s.editor.clear(s.a);
     try s.decoder.feed(&s, alt_up);
     try t.expectEqualStrings("x", s.editor.bytes.items);
-    const last = r.queue.inputTail(t.io);
+    const last = r.mail().tail;
     try t.expect(last == tail - 1);
     const huge = try s.a.alloc(u8, 65537);
     defer s.a.free(huge);
@@ -3952,7 +3958,7 @@ test "steering reservations protect full drafts and oversize skill expansion wit
     try s.decoder.feed(&s, "\r");
     try t.expectEqualStrings("/skill big", s.editor.bytes.items);
     try t.expectError(error.MessageTooLong, r.post(.{ .steer = huge }));
-    try t.expect(r.queue.inputTail(t.io) == last and r.steered == 15 and r.held);
+    try t.expect(r.mail().tail == last and r.steered == 15 and r.held);
     try s.editor.set(s.a, huge[0..65536]);
     try s.decoder.feed(&s, "\r" ++ alt_up);
     try t.expectEqualStrings(huge[0..65536], s.editor.bytes.items);
@@ -4054,7 +4060,7 @@ test "hard input fences clear queued projection mail and outstanding recalls bef
     s.worker = .{ .any_future = null, .result = {} };
     try s.decoder.feed(&s, alt_up);
     try t.expectError(error.EffectsUnknown, r.run(.human, null));
-    try t.expect(s.loan == null and s.view.queued == 0 and r.queue.inputTail(t.io) == 0);
+    try t.expect(s.loan == null and s.view.queued == 0 and r.mail().tail == 0);
     s.worker = null;
     try t.expect(try s.ctl(.ack_effects));
     try t.expect(try s.ctl(.{ .steer = "missing credential" }));
@@ -4070,7 +4076,7 @@ test "hard input fences clear queued projection mail and outstanding recalls bef
     try s.decoder.feed(&s, "late\r" ++ alt_up);
     s.quitting = true;
     s.shutdown();
-    try t.expect(r.steered == 0 and s.view.queued == 0 and s.loan == null and r.queue.inputTail(t.io) == 0);
+    try t.expect(r.steered == 0 and s.view.queued == 0 and s.loan == null and r.mail().tail == 0);
 }
 
 test "ordered controls preserve later Alt-Up loans but not superseded tail IDs" {
@@ -4094,7 +4100,7 @@ test "ordered controls preserve later Alt-Up loans but not superseded tail IDs" 
         try t.expect(try s.joinFinished());
         try t.expect(r.steered == 0 and !r.held and s.received == 1 and s.loan == null);
         try s.endTurn();
-        try t.expect(s.worker == null and !r.queue.hasPendingWork(t.io));
+        try t.expect(s.worker == null and !r.mail().work);
         try s.decoder.feed(&s, "!");
         try t.expectEqualStrings(if (i == 2) "A!" else "C!", s.editor.bytes.items);
         try t.expectEqual(0, s.received);
@@ -4150,7 +4156,7 @@ test "wake before tty drains rejected controls without ghost drafts or reversed 
             s.worker.?.await(t.io);
             s.worker = null;
             try t.expectError(error.NotCommittedBoundary, r.drainCommands());
-            try t.expect(r.steered == 0 and r.queue.inputTail(t.io) != 0);
+            try t.expect(r.steered == 0 and r.mail().tail != 0);
         } else {
             // Same order as loop when both descriptors are readable. No intervening endTurn.
             _ = try s.joinFinished();
@@ -4158,7 +4164,7 @@ test "wake before tty drains rejected controls without ghost drafts or reversed 
         try s.decoder.feed(&s, "C\r");
         try t.expect(s.worker == null and s.editor.bytes.items.len == 0 and s.editor.cursor == 0);
         try t.expectEqualStrings("C", s.editor.history.items[s.editor.history.items.len - 1]);
-        try t.expect(r.steered == 2 and !r.held and !r.queue.hasPendingWork(t.io));
+        try t.expect(r.steered == 2 and !r.held and !r.mail().work);
         try s.decoder.feed(&s, "\r"); // empty Enter must not duplicate C
         r.opts.link.key = "fixture";
         r.observer = .{ .ptr = &trace, .receive = Trace.record };
@@ -4168,7 +4174,7 @@ test "wake before tty drains rejected controls without ghost drafts or reversed 
         try s.endTurn();
         try t.expect(s.worker == null and trace.attempts == 1 and trace.n == 2);
         try t.expectEqualStrings(if (i == 0) "AC" else "BC", &trace.users);
-        try t.expectEqual(0, r.queue.inputTail(t.io));
+        try t.expectEqual(0, r.mail().tail);
     }
 }
 
@@ -5341,12 +5347,12 @@ test "slash popup: arrows select without history, Tab completes, Enter runs or a
     s.worker = .{ .any_future = null, .result = {} };
     try s.decoder.feed(&s, "/he\x1b");
     try s.decoder.expire(&s);
-    try t.expect(r.queue.popCommand(t.io) == null);
+    try t.expect(r.queue.popCommandMatching(t.io, .all) == null);
     try t.expectEqualStrings("/he", s.editor.bytes.items);
     try t.expect(!s.view.slash.active("/he", false));
     try s.decoder.feed(&s, "\x1b");
     try s.decoder.expire(&s);
-    const ev = r.queue.popCommand(t.io) orelse return error.TestUnexpectedResult;
+    const ev = r.queue.popCommandMatching(t.io, .all) orelse return error.TestUnexpectedResult;
     defer ev.release(t.allocator);
     try t.expect(ev.data.command == .cancel);
     // Editing the draft opens it again; a command recalled from history does not.

@@ -1,0 +1,624 @@
+//! One foreground turn: guards, fenced attempts, tool execution and commit.
+
+const std = @import("std");
+const m = @import("hanu_model");
+const Store = @import("hanu_store");
+const provider = @import("hanu_provider");
+const exec = @import("hanu_exec");
+const bg = @import("background.zig");
+const Mail = @import("queue.zig");
+const tr = provider.transport;
+const Io = std.Io;
+const A = std.mem.Allocator;
+
+pub fn Turn(comptime Runtime: type) type {
+    return struct {
+        const Controls = @import("controls.zig").Controls(Runtime);
+        const Tasks = @import("tasks.zig").Tasks(Runtime);
+        const Files = @import("files.zig").Files(Runtime);
+        const Accounting = @import("accounting.zig").Accounting(Runtime);
+        pub const Batch = struct {
+            plan: bg.Plan = .{},
+            starts: []const m.task.Start = &.{},
+            guard: Store.Guard,
+            shell: m.ShellSnapshot,
+            first_node: usize = 0,
+            planned: []const m.Call = &.{},
+            results: std.ArrayList(m.ToolExec) = .empty,
+
+            pub fn facts(b: *const Batch, a: A, tree: m.EventTree) ![]const m.CallFact {
+                var calls: std.ArrayList(m.CallFact) = .empty;
+                // Earlier batches of this prompt are already durable. Only the current
+                // batch borrows the attempt's plan and the joined prefix of receipts.
+                for (tree.nodes[b.first_node..]) |node| if (node.kind == .tool_exec) try calls.append(a, .finished(node.kind.tool_exec));
+                for (b.results.items) |tool| try calls.append(a, .finished(tool));
+                for (b.planned[b.results.items.len..]) |call| try calls.append(a, .{
+                    .call_id = call.call_id,
+                    .command = call.args.command,
+                    .description = call.args.description,
+                    .state = .not_started,
+                });
+                return calls.items;
+            }
+        };
+
+        pub const Publish = struct {
+            rt: *Runtime,
+            key: Mail.Key,
+
+            pub fn notify(ptr: *anyopaque, n: provider.codec.Notice) void {
+                const p: *Publish = @ptrCast(@alignCast(ptr));
+                p.rt.queue.post(p.rt.io, p.rt.gpa, .{ .key = p.key, .data = .{ .preview = n } }) catch {};
+            }
+
+            pub fn end(p: Publish, k: Mail.Kind) void {
+                p.rt.queue.post(p.rt.io, p.rt.gpa, .{ .key = p.key, .data = .{ .ended = k } }) catch unreachable;
+            }
+        };
+
+        pub const ModelJob = struct {
+            pub_: Publish,
+            request: tr.Session.Request,
+            t: tr.Ticket,
+            out: anyerror!tr.Outcome = error.NotStarted,
+            sent: std.atomic.Value(bool) = .init(false),
+
+            fn run(j: *ModelJob) void {
+                defer j.pub_.end(.model);
+                j.t.sent = &j.sent;
+                j.out = j.pub_.rt.link.attempt(j.request, j.t, .{ .ptr = &j.pub_, .notify = Publish.notify });
+            }
+        };
+
+        pub fn attemptUsage(result: anyerror!tr.Outcome, sent: bool, price: ?m.Price) ?m.MeterSnapshot {
+            const usage = if (result) |out| switch (out) {
+                .complete => |v| v.usage orelse return .{},
+                .failed => |f| (f.usage catch return .{}) orelse {
+                    if (!sent or f.why.handshake or f.why.kind == .http or f.why.status != 0) return null;
+                    return .{};
+                },
+            } else |_| return if (sent) .{} else null;
+            var u = usage.snapshot();
+            if (price) |p| p.charge(&u, usage.reads != null, usage.writes);
+            return u;
+        }
+
+        pub fn charge(r: *Runtime, job: *ModelJob) void {
+            const usage = attemptUsage(job.out, job.sent.load(.acquire), r.opts.price);
+            const complete = if (job.out) |*out| blk: {
+                const turn = switch (out.*) {
+                    .complete => |*v| &v.model,
+                    .failed => |*f| &f.partial,
+                };
+                turn.model = r.opts.model;
+                if (out.* == .complete) turn.usage = usage.?;
+                break :blk out.* == .complete;
+            } else |_| false;
+            const u = usage orelse return;
+            r.spend.include(u, complete);
+            if (r.observer.charged) |notify| notify(r.observer.ptr.?, u, complete);
+            Accounting.publishUsage(r, .running);
+        }
+
+        const ExecJob = struct {
+            pub_: Publish,
+            a: A,
+            shell: m.ShellSnapshot,
+            call: m.Call,
+            opts: exec.Options,
+            authorized: Io.Event = .unset,
+            out: anyerror!m.ToolExec = error.NotStarted,
+
+            fn preview(ptr: *anyopaque, parts: [2][]const u8, total: u64) void {
+                const j: *ExecJob = @ptrCast(@alignCast(ptr));
+                const r = j.pub_.rt;
+                r.queue.output(r.io, r.gpa, j.pub_.key, j.call.call_id, parts, total);
+            }
+
+            fn run(j: *ExecJob) void {
+                const r = j.pub_.rt;
+                j.authorized.wait(r.io) catch return;
+                defer j.pub_.end(.exec);
+                if (r.observer.receive != null) j.opts.preview = .{ .ptr = j, .update = ExecJob.preview };
+                j.out = exec.run(j.a, r.io, r.base, j.shell, j.call.args, j.opts);
+            }
+        };
+
+        pub fn timer(p: Publish, t: tr.Ticket, ms: u32) void {
+            const wake = t.wait(p.rt.io, ms) catch null;
+            p.rt.queue.post(p.rt.io, p.rt.gpa, .{ .key = p.key, .data = .{ .wake = wake } }) catch unreachable;
+        }
+
+        pub fn wait(r: *Runtime, key: Mail.Key, k: Mail.Kind, f: *Io.Future(void)) anyerror!?tr.Ticket {
+            errdefer {
+                r.stop.store(true, .release);
+                f.cancel(r.io);
+            }
+            while (true) {
+                const ev = try r.queue.take(r.io, k, r.target != null);
+                defer ev.release(r.gpa);
+                switch (ev.data) {
+                    .background_ready => Tasks.refreshTasks(r),
+                    .command => |cmd| {
+                        try Controls.liveCommand(r, cmd);
+                        if (cmd == .task_window) continue;
+                        if (r.target != null and k != .exec) f.cancel(r.io);
+                        if (k == .timer and !r.link.opts.policy.enabled) {
+                            r.fence.invalidate();
+                            f.cancel(r.io);
+                        }
+                    },
+                    .preview => |n| {
+                        if (ev.key.epoch != r.epoch or ev.key.attempt != key.attempt) continue;
+                        switch (n) {
+                            .text => |v| try r.report(.{ .text = v }),
+                            .reasoning => |v| try r.report(.{ .reasoning = v }),
+                            .ready => |call| {
+                                try r.report(.{ .tool_call = call });
+                                try r.report(.{ .tool_ready = call.call_id });
+                            },
+                        }
+                    },
+                    .output => |v| if (std.meta.eql(key, ev.key) and ev.key.epoch == r.epoch) {
+                        try r.report(.{ .tool_preview = v });
+                    },
+                    .ended, .wake => {
+                        if (!std.meta.eql(key, ev.key)) continue;
+                        f.await(r.io);
+                        return if (ev.data == .wake) ev.data.wake else null;
+                    },
+                }
+            }
+        }
+
+        pub fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, usage: m.MeterSnapshot) anyerror!void {
+            if (b.planned.len != 0) Files.checkBaseline(r);
+            // A completed response has measured this input. Never promote the staged
+            // measurement over the committed head on cancellation or observer failure.
+            const prior = r.budget;
+            const snap = &b.guard.snapshot;
+            r.budget = snap.budget.measured(usage).projected(snap.budget.file, snap.last_edit_turn).configured(r.opts.context_window, r.opts.context_budget);
+            defer r.budget = prior;
+            executeCalls(r, a, b, key) catch |err| {
+                if (b.results.items.len != 0 and b.results.items.len == r.session.meta.intents.len) _ = try r.session.selectHead(r.session.meta.branch, b.guard.pre_head, .{ .guard = b.guard, .results = b.results.items });
+                return err;
+            };
+        }
+
+        fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
+            try b.results.ensureUnusedCapacity(a, b.planned.len);
+            for (b.planned) |call| try r.session.checkIntent(b.guard, call.call_id); // preflight the entire set before the first spawn
+            for (b.planned, 1..) |call, index| {
+                try r.pollControls();
+                if (r.target != null) break; // never claim an unlaunched call as a joined result
+                // Never use model-controlled IDs as filesystem paths. A name is unique to this turn and call.
+                const artifact = try a.print("artifacts/{d}-{s}.log", .{ @backingInt(b.guard.epoch), m.BlobHash.of(call.call_id).hex() });
+                _ = try r.session.dir.createDirPathStatus(r.io, "artifacts", .fromMode(0o700));
+                const file = try r.session.dir.createFile(r.io, artifact, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+                defer file.close(r.io);
+                var w = file.writerStreaming(r.io, &.{});
+                const draft = try r.session.draftPath(a, b.guard);
+                const dest = try r.session.dir.realPathFileAlloc(r.io, artifact, a);
+                var scratch = std.heap.ArenaAllocator.init(r.gpa);
+                defer scratch.deinit();
+                const tmp = scratch.allocator();
+                var child: bg.ChildEnv = undefined;
+                var entries: [5 + child.entries.len]m.EnvEntry = undefined;
+                var env: std.ArrayList(m.EnvEntry) = .initBuffer(&entries);
+                env.appendAssumeCapacity(.{ .key = "HANU_CONTEXT_FILE", .value = draft });
+                if (r.opts.interactive) env.appendAssumeCapacity(.{ .key = "HANU_TODO_FILE", .value = try std.fs.path.join(a, &.{ std.fs.path.dirname(draft).?, Files.todo_file }) });
+                const handoff = if (r.opts.canTask() and !b.plan.inhibit) try Store.Handoff.create(tmp, r.io, r.session.working, b.guard.epoch, @intCast(index), b.plan.remaining, try Tasks.table(r, tmp), .{ .policy = r.opts.background, .results = b.guard.snapshot.background, .starts = b.starts }) else null;
+                defer if (handoff) |h| h.close();
+                if (handoff) |h| {
+                    env.appendAssumeCapacity(.{ .key = "HANU_TASK_STATE", .value = h.state_path });
+                    env.appendAssumeCapacity(.{ .key = "HANU_TASK_STAGING", .value = h.staging_path });
+                }
+                if (r.note_file) |path| env.appendAssumeCapacity(.{ .key = "HANU_NOTE_FILE", .value = path });
+                env.appendSliceAssumeCapacity(Accounting.childEnv(r, &child, Accounting.elapsedMs(r)));
+                var job: ExecJob = .{
+                    .pub_ = .{ .rt = r, .key = key },
+                    .a = a,
+                    .shell = b.shell,
+                    .call = call,
+                    .opts = .{
+                        .scratch = r.session.dir,
+                        .host_env = env.items,
+                        .private_env = r.opts.private_env,
+                        .worker_env = r.opts.worker_env,
+                        .spill = &w.interface,
+                        .spill_path = dest,
+                        .call_id = call.call_id,
+                        .cancel = &r.stop,
+                    },
+                };
+                errdefer if (!job.authorized.isSet()) r.session.dir.deleteFile(r.io, artifact) catch {};
+                const cwd = try exec.effectiveCwd(a, b.shell, call.args);
+                try r.report(.{ .tool_call = call });
+                try r.report(.{ .tool_started = call.call_id });
+                var f = try r.io.concurrent(ExecJob.run, .{&job});
+                r.session.markIntent(b.guard, .{
+                    .call_id = call.call_id,
+                    .command = call.args.command,
+                    .description = call.args.description,
+                    .cwd = cwd,
+                }) catch |err| {
+                    f.cancel(r.io);
+                    return err;
+                };
+                job.authorized.set(r.io);
+                // wait joins the worker even on observer error. Preserve any concrete receipt first.
+                var wait_error: ?anyerror = null;
+                _ = wait(r, key, .exec, &f) catch |err| blk: {
+                    wait_error = err;
+                    break :blk null;
+                };
+                const result = job.out catch |err| switch (err) {
+                    error.FileNotFound, error.NotDir, error.InvalidCommand, error.NoExecutable, error.PermissionDenied, error.AccessDenied, error.Canceled => m.ToolExec{
+                        .call_id = call.call_id,
+                        .command = call.args.command,
+                        .description = call.args.description,
+                        .effective_cwd = cwd,
+                        .cancelled = err == error.Canceled,
+                        .head_tail_output = @errorName(err),
+                    },
+                    else => return err,
+                };
+                b.results.appendAssumeCapacity(result);
+                if (result.spill_path == null) try r.session.dir.deleteFile(r.io, artifact);
+                if (wait_error) |err| return err;
+                // A navigation racing an already reaped child must not relabel its receipt.
+                if (key.epoch != r.epoch) break;
+                if (handoff) |h| {
+                    const receipt = try Tasks.accept(r, tmp, b, h, result, cwd);
+                    if (receipt) |msg| b.results.items[b.results.items.len - 1].head_tail_output = try a.print("{s}\n[host: {s}]", .{ result.head_tail_output, msg });
+                }
+                b.shell = try m.context.afterTool(b.shell, result);
+                try r.report(Runtime.Report.tool(result, b.results.items[b.results.items.len - 1].head_tail_output));
+                try r.report(.{ .tool_finished = call.call_id });
+            }
+            try r.pollControls();
+        }
+
+        pub fn loadBlobs(r: *Runtime, a: A, rows: []const m.context.Row) ![]const m.context.ResolvedBlob {
+            var out: std.ArrayList(m.context.ResolvedBlob) = .empty;
+            var seen = std.AutoHashMap([32]u8, void).init(a);
+            for (rows) |row| for (row.refs()) |ref| {
+                // Leave damaged refs unresolved. The codec rejects them when it builds the request.
+                const h = m.BlobHash.parse(ref) catch continue;
+                if ((try seen.getOrPut(h.digest)).found_existing) continue;
+                const bytes = r.session.getBlob(a, h) catch |err| switch (err) {
+                    error.FileNotFound, error.BlobMismatch, error.FileChanged, error.NotRegular => continue,
+                    else => return err,
+                };
+                try out.append(a, .{ .hash = h, .bytes = bytes });
+            };
+            return out.items;
+        }
+
+        pub fn retryStatus(r: *Runtime, attempt: u8, max: u8, ms: u32, f: provider.segment.Failure) !void {
+            var reason_buf: [provider.segment.Failure.description_limit]u8 = undefined;
+            const reason = try f.describe(&reason_buf, false);
+            const msg = try std.fmt.bufPrint(&r.retry_buf, "retry {d}/{d} in {d}ms ({s})", .{ attempt, max, ms, reason });
+            try r.set(.{ .working = .{ .msg = msg } });
+            try r.report(.{ .retrying = .{
+                .epoch = r.epoch,
+                .attempt = attempt,
+                .max_attempts = max,
+                .wait_ms = ms,
+                .reason = reason,
+            } });
+        }
+
+        pub fn reportCommit(r: *Runtime, result: Store.Commit) !void {
+            r.budget = result.budget.configured(r.opts.context_window, r.opts.context_budget);
+            if (result.edit) |summary| {
+                r.link.reset();
+                try r.report(.{ .context_edited = summary });
+            }
+            var buf: [256]u8 = undefined;
+            if (result.diagnostic) |why| try r.report(.{ .diagnostic = m.feedback.rejection(&buf, why) });
+            try r.report(.{ .budget = r.budget });
+            try r.report(.{ .published = result.head });
+            if (r.capture.active) r.capture.head = result.head;
+        }
+
+        fn loop(r: *Runtime, origin: Store.Origin, prompt: ?[]const u8) !void {
+            var ended = false;
+            defer endTurn(r, &ended); // also covers returns before a batch exists
+            if (!r.session.usable) return error.ReopenRequired;
+            if (r.session.unknown() or r.session.meta.intents.len != 0) return error.EffectsUnknown;
+            const first_node = r.session.tree().nodes.len;
+            var summary: m.TurnSummary = .{};
+            var original = if (m.isBlank(prompt orelse "")) null else prompt;
+            var new_outputs: usize = 0;
+            var start_mem = std.heap.ArenaAllocator.init(r.gpa);
+            defer start_mem.deinit();
+            var starts: []const m.task.Start = &.{};
+            var finishing = false;
+            if (r.opts.link.key.len == 0) {
+                try r.set(.{ .blocked = .{ .kind = .auth, .msg = "provider credential missing" } });
+                return error.MissingCredential;
+            }
+            if (r.held and original != null) {
+                try r.post(.{ .steer = original.? });
+                original = null;
+            }
+            var current = origin;
+            const start = Io.Clock.awake.now(r.io);
+            while (true) {
+                var ar = std.heap.ArenaAllocator.init(r.gpa);
+                defer ar.deinit();
+                const a = ar.allocator();
+                // Settlement resets the transport prefix, not the logical need for a
+                // tool continuation (which may still owe a debit or a pause).
+                while (true) {
+                    _ = try r.drainBackground();
+                    if (r.session.unknown()) return error.EffectsUnknown;
+                    try r.pollControls();
+                    if (Controls.takeTarget(r)) |nav| {
+                        try Controls.reconcileTo(r, nav, null);
+                        return error.Reconciled;
+                    }
+                    r.drainFiles();
+                    if (!r.mail().work) break;
+                }
+                if (r.held or r.exiting.load(.acquire)) return;
+                // The last queued input can be recalled between commit and this Guard.
+                if (finishing and r.steered == 0) return finish(r, a, summary, &ended);
+                if (original != null or r.steered != 0) {
+                    current = .human;
+                } else if (current == .human and new_outputs == 0) return;
+                if (current == .background) {
+                    var pause_buf: [64]u8 = undefined;
+                    if (r.pauseReason(&pause_buf)) |why| {
+                        Tasks.disarm(r);
+                        if (new_outputs != 0) {
+                            r.link.reset(); // Last outputs are durable but absent from the WS prefix.
+                            try r.set(.{ .blocked = .{ .kind = .question, .msg = why } });
+                        }
+                        return;
+                    }
+                    if (new_outputs == 0 and !r.canAutoWake()) return;
+                }
+                try Accounting.beforeSend(r);
+                var g = try r.session.begin(a, current);
+                Files.startFiles(r);
+                r.pending_wake = null; // This snapshot includes all settled results, regardless of origin.
+                defer r.session.releaseGuard(g);
+                // Restore an abandoned draft only when no effect needs evidence.
+                errdefer if (r.session.usable and r.session.active and r.session.meta.epoch == g.epoch and r.session.meta.intents.len == 0) {
+                    _ = r.session.selectHead(r.session.meta.branch, g.pre_head, null) catch {
+                        r.session.usable = false;
+                    };
+                };
+                if (r.session.meta.status != .working) try r.set(.{ .working = .{} });
+                g.soft_budget = r.opts.context_budget;
+                const snap = g.snapshot;
+                var batch: Batch = .{ .guard = g, .shell = snap.shell, .first_node = first_node, .starts = starts };
+                r.planning = &batch.plan;
+                defer {
+                    batch.plan.discard(&r.slots);
+                    r.planning = null;
+                    Tasks.refreshTasks(r);
+                }
+                var next = false; // only falling off this body continues the turn
+                defer if (!next) endTurn(r, &ended);
+                var nodes: std.ArrayList(m.NodeKind) = .empty;
+                var msgs: std.ArrayList([]const u8) = .empty;
+                if (original) |v| {
+                    try msgs.append(a, v);
+                    try nodes.append(a, .{ .user_message = .{ .text = v } });
+                    original = null;
+                }
+                for (r.steering[0..r.steered]) |v| {
+                    const msg = try a.dupe(u8, v.text);
+                    try msgs.append(a, msg);
+                    try nodes.append(a, .{ .user_message = .{ .text = msg, .source = .steer } });
+                }
+                Controls.dropSteering(r);
+                Controls.publishSteering(r, false);
+                try r.report(.{ .steering_count = 0 });
+                for (msgs.items) |msg| try r.report(.{ .user = msg });
+                var budget = try r.link.budget(msgs.items.len != 0, r.opts.model);
+                const live = try Tasks.archiveNotices(r, a);
+                const sample: ?m.task.Facts = if (!r.opts.canTask()) null else if (starts.len != 0) starts[0].facts else Tasks.backgroundFacts(r);
+                var ticket = r.fence.issue();
+
+                while (true) {
+                    try ticket.check();
+                    try Accounting.beforeSend(r);
+                    var attempt_ar = std.heap.ArenaAllocator.init(r.gpa);
+                    defer attempt_ar.deinit();
+                    const key: Mail.Key = .{ .epoch = r.epoch, .attempt = ticket.generation };
+                    const tmp = attempt_ar.allocator();
+                    const full = r.link.prefix(budget) == null;
+                    const rows = try provider.codec.rows(tmp, snap.bytes, if (full) null else new_outputs);
+                    const request = try r.link.prepare(tmp, budget, .{
+                        .instructions = r.prompt,
+                        .history = rows,
+                        .background = if (full) snap.background else &.{},
+                        .running = if (sample) |v| v.running else null,
+                        .memory = if (sample) |v| v.memory else .{},
+                        .starts = starts,
+                        .live = live,
+                        .blobs = if (full) try loadBlobs(r, tmp, rows) else &.{},
+                        .messages = msgs.items,
+                        .model = r.opts.model,
+                        .effort = r.opts.reasoning_effort,
+                        .max_tokens = r.opts.max_tokens,
+                        .store = r.opts.store,
+                    });
+                    try budget.issue(r.link.opts.policy);
+                    try r.report(.{ .connecting = @tagName(budget.wire) });
+                    if (budget.used > 1) try r.set(.{ .working = .{} });
+                    var job: ModelJob = .{ .pub_ = .{ .rt = r, .key = key }, .request = request, .t = ticket };
+                    {
+                        var f = try r.io.concurrent(ModelJob.run, .{&job});
+                        defer charge(r, &job);
+                        _ = try wait(r, key, .model, &f);
+                    }
+                    try r.observeLimits(false);
+                    // Observe the joined stream, not a (possibly dropped) preview. Both
+                    // complete and sealed-only plans live until this attempt is released.
+                    batch.planned = if (job.out) |*out| switch (out.*) {
+                        .complete => |*v| v.model.tool_calls,
+                        .failed => |failure| failure.partial.tool_calls,
+                    } else |_| &.{};
+                    if (Controls.takeTarget(r)) |nav| return Controls.reconcileTo(r, nav, &batch);
+                    if (r.link.last_wire) |wire| try r.report(.{ .link_state = .{ .name = @tagName(wire), .seq = r.link.segment_seq } });
+                    switch (try job.out) {
+                        .failed => |failure| {
+                            // Earlier batches are committed. Only this response's effects can block replay.
+                            const effect = r.session.meta.intents.len != 0 or batch.results.items.len != 0;
+                            const d = r.link.afterFailure(&budget, failure.why, effect);
+                            switch (d) {
+                                .canceled => return error.Canceled,
+                                .stop, .incomplete => {
+                                    r.provider_error = try failure.why.describe(&r.retry_buf, full and snap.background.len != 0);
+                                    if (failure.why.partial or d == .incomplete) {
+                                        try nodes.append(a, .{ .model_turn = failure.partial });
+                                        try reportCommit(r, try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds()));
+                                        const dropped_after_tool = summary.total != 0 and failure.why.partial and
+                                            (failure.why.kind == .drop or failure.why.kind == .closed);
+                                        try r.report(.{ .turn_incomplete = .{
+                                            .text = failure.partial.assistant_text,
+                                            .reasoning = failure.partial.reasoning_summary,
+                                            .calls = failure.partial.tool_calls,
+                                            .reason = r.provider_error.?,
+                                            .stop_reason = if (dropped_after_tool) .stream_dropped_after_tool else .@"error",
+                                        } });
+                                    }
+                                    return error.ProviderFailed;
+                                },
+                                .retry => |ms| {
+                                    batch.planned = &.{};
+                                    if (failure.why.partial) try r.report(.rollback);
+                                    ticket = r.fence.issue();
+                                    try retryStatus(r, budget.used + 1, r.link.opts.policy.max_attempts, ms, failure.why);
+                                    const retry_key: Mail.Key = .{ .epoch = r.epoch, .attempt = ticket.generation };
+                                    var waiter = try r.io.concurrent(timer, .{ Publish{ .rt = r, .key = retry_key }, ticket, ms });
+                                    const wake = try wait(r, retry_key, .timer, &waiter);
+                                    if (Controls.takeTarget(r)) |nav| return Controls.reconcileTo(r, nav, &batch);
+                                    if (!r.link.opts.policy.enabled) return error.RetryDisabled;
+                                    ticket = wake orelse return error.Canceled;
+                                    continue;
+                                },
+                            }
+                        },
+                        .complete => |v| {
+                            for (v.blobs) |blob| {
+                                const hash = try r.session.putBlob(blob.bytes);
+                                if (!hash.eql(blob.hash)) return error.BlobMismatch;
+                            }
+                            var recorded = v.model;
+                            recorded.usage.elapsed_s = @intCast(@divTrunc(@max(0, start.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds()), 1000));
+                            recorded.usage.capacity = r.opts.context_window;
+                            if (recorded.reasoning_summary.len != 0) try r.report(.{ .reasoning_done = recorded.reasoning_summary });
+                            try nodes.append(a, .{ .model_turn = recorded });
+                            try dispatch(r, a, &batch, key, recorded.usage);
+                            if (Controls.takeTarget(r)) |nav| return Controls.reconcileTo(r, nav, &batch);
+                            for (batch.results.items) |result| try nodes.append(a, .{ .tool_exec = result });
+                            g.background = try batch.plan.delta(a, &r.slots);
+                            try r.queue.reserve(r.io, r.gpa, g.background.new.len);
+                            _ = start_mem.reset(.retain_capacity);
+                            const sa = start_mem.allocator();
+                            const next_starts = try sa.alloc(m.task.Start, g.background.new.len);
+                            for (next_starts, g.background.new) |*dst, reg| dst.* = .{ .id = try sa.dupe(u8, reg.id) };
+                            starts = next_starts;
+                            g.reset_auto = current == .human and msgs.items.len != 0;
+                            g.limits = Accounting.limitView(r, r.costs());
+                            for (std.enums.values(m.LimitKind)) |kind| {
+                                if (r.opts.limits.hard or r.limit_state.get(kind).noticed) g.limits.announce.remove(kind);
+                            }
+                            const committed = r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds()) catch |err| {
+                                if (r.session.usable and r.session.active) _ = try r.session.selectHead(r.session.meta.branch, g.pre_head, .{ .guard = g, .results = batch.results.items });
+                                return err;
+                            };
+                            if (committed.reset_auto) r.armed = r.opts.canTask();
+                            Tasks.activate(r, &batch.plan, committed.head);
+                            try Tasks.acknowledge(r, g.background.new, next_starts);
+                            if (committed.notice_sealed) {
+                                var notices = g.limits.announce.iterator();
+                                while (notices.next()) |kind| r.limit_state.getPtr(kind).noticed = true;
+                                if (r.limit_hit) |prior| g.limits.announce.insert(prior);
+                                r.limit_hit = Accounting.strongest(g.limits.announce);
+                            }
+                            try r.observeLimits(false);
+                            try reportCommit(r, committed);
+                            if (g.background.new.len != 0) try r.report(.{ .bg_count = r.session.meta.pending_bg.len });
+                            for (batch.results.items) |result| summary.include(result);
+                            if (!std.mem.eql(u8, batch.shell.cwd, snap.shell.cwd)) try r.report(.{ .cwd = batch.shell.cwd });
+                            if (v.model.assistant_text.len != 0) try r.report(.{ .answer = v.model.assistant_text });
+                            new_outputs = v.model.tool_calls.len;
+                            finishing = new_outputs == 0;
+                            if (finishing and r.steered == 0) return finish(r, a, summary, &ended);
+                            break;
+                        },
+                    }
+                }
+                next = true;
+            }
+        }
+
+        fn finish(r: *Runtime, a: A, summary: m.TurnSummary, ended: *bool) !void {
+            var msg = try m.feedback.failureSummary(a, summary);
+            var pause_buf: [64]u8 = undefined;
+            if (r.pauseReason(&pause_buf)) |why| {
+                Tasks.disarm(r);
+                msg = if (msg) |issues| try a.print("{s} · {s}", .{ why, issues }) else why;
+            }
+            try r.session.setStatus(.done);
+            // The TUI can act on done before this worker runs its cleanup defers.
+            endTurn(r, ended);
+            try r.report(.{ .status = .{ .done = .{ .msg = msg } } });
+        }
+
+        pub fn run(r: *Runtime, origin: Store.Origin, prompt: ?[]const u8) !void {
+            std.debug.assert(origin == .human or prompt == null);
+            if (!r.capture.active) Files.retireFiles(r);
+            defer if (r.opts.interactive) r.closeFiles();
+            r.provider_error = null;
+            r.stop.store(false, .release);
+            defer if (r.session.unknown() or !r.session.usable or r.exiting.load(.acquire)) r.clearInputs();
+            loop(r, origin, prompt) catch |err| {
+                Tasks.disarm(r);
+                if (err == error.LimitReached) {
+                    r.clearInputs();
+                    _ = try r.drainBackground();
+                    var buf: [24]u8 = undefined;
+                    const msg = switch (r.limit_hit.?) {
+                        .turns => try std.fmt.bufPrint(&r.retry_buf, "turn_limit: {d} reached", .{r.opts.limits.max_turns.?}),
+                        .cost => if (r.costs().total == null) "cost unknown" else try std.fmt.bufPrint(&r.retry_buf, "cost_limit: {s} reached", .{m.feedback.dollars(&buf, r.opts.limits.max_cost_microusd)}),
+                        .time => "timeout",
+                    };
+                    try r.set(.{ .blocked = .{ .kind = .limit, .msg = msg } });
+                    return err;
+                }
+                if (err == error.MissingCredential or !r.session.usable) {
+                    r.clearInputs();
+                    try r.report(.{ .steering_count = 0 });
+                }
+                if (err == error.EffectsUnknown) r.clearInputs();
+                if (err == error.MissingCredential or err == error.EffectsUnknown) return err;
+                if (err == error.Reconciled) {
+                    _ = try r.drainBackground();
+                    return error.Canceled;
+                }
+                if (Controls.takeTarget(r)) |v| r.gpa.free(v.branch);
+                r.link.reset();
+                if (!r.session.usable) return err;
+                if (!r.session.active) _ = try r.drainBackground();
+                if (err == error.PrivateHistoryMismatch) r.provider_error = "PrivateHistoryMismatch: restore original settings, rewind before private history or start fresh";
+                try r.set(.{ .@"error" = .{ .msg = r.provider_error orelse @errorName(err) } });
+                return err;
+            };
+            _ = try r.drainBackground();
+        }
+
+        fn endTurn(r: *Runtime, ended: *bool) void {
+            if (ended.*) return;
+            ended.* = true;
+            if (r.observer.ended) |f| f(r.observer.ptr.?);
+        }
+    };
+}
