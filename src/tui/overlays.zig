@@ -7,6 +7,7 @@ const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
 const theme = @import("theme.zig");
 const kit = @import("ui.zig");
+const i18n = @import("i18n.zig");
 const Doc = @import("render_text.zig");
 const Selection = @import("selection.zig");
 const View = @import("view.zig");
@@ -362,6 +363,11 @@ pub fn logs(a: A, ui: *View, selected: usize, origin: ?Bookmark) O {
     };
 }
 
+/// /help speaks the interface language; the other viewers stay English.
+fn strings(o: *const O) *const i18n.Strings {
+    return i18n.of(if (o.kind == .help and o.view != null) o.view.?.lang else .en);
+}
+
 fn backToLogs(o: *const O) bool {
     return !o.background and (o.kind == .command or (o.kind == .pager and (o.back != null or o.entryCount() > 1)));
 }
@@ -631,7 +637,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         .logs => "Bash calls · logs",
         .pager => if (o.background) "Background log pager" else "Bash log pager",
         .command => "Bash command",
-        .help => "Help · Hanu",
+        .help => o.strings().help_title,
         .sessions => "Resume",
         .usage => "Usage",
         .transcript, .progress => unreachable,
@@ -710,7 +716,8 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
     if (footer == win.height) return;
     // Feedback and find messages are whole lines; everything else is key hints.
     const feedback = if (o.view) |ui| ui.feedback.items else "";
-    const message = if (feedback.len != 0) feedback else if (o.picker()) null else try o.find.hint(frame);
+    const words = &o.strings().viewer;
+    const message = if (feedback.len != 0) feedback else if (o.picker()) null else try o.find.hint(frame, words);
     if (message) |text| {
         _ = pal.write(win, footer, 0, try Doc.single(frame, text), .{ .fg = pal.subtle });
         return;
@@ -726,8 +733,8 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         var list: std.ArrayList([]const u8) = .empty;
         if (o.backToLogs()) try list.append(frame, "b calls");
         if (o.kind == .pager and !o.background) try list.append(frame, "c command");
-        try list.appendSlice(frame, &.{ "y copy", "/ find", "n/N next/prev" });
-        try list.appendSlice(frame, if (o.back != null or o.ledger != null) @as([]const []const u8, &.{ "Esc back", "q closes" }) else &.{ "PgUp/PgDn", "Home/End", "wheel", "Esc/q closes" });
+        try list.appendSlice(frame, &.{ words.copy, words.find, words.next });
+        try list.appendSlice(frame, if (o.back != null or o.ledger != null) @as([]const []const u8, &.{ "Esc back", words.quit }) else &.{ "PgUp/PgDn", "Home/End", words.wheel, words.close });
         break :blk list.items;
     };
     _ = kit.hints(pal, win, footer, 1, keys, .default);
@@ -1111,7 +1118,7 @@ test "archive scan pauses at 16 MiB and resumes with decoder and overlap intact"
     try lookup(&o, "failed");
     try t.expectEqual(.limited, o.find.status);
     try t.expectEqual(boundary, o.find.scan.?.pos);
-    try t.expect(std.mem.find(u8, (try o.find.hint(a)).?, "n/N continue") != null);
+    try t.expect(std.mem.find(u8, (try o.find.hint(a, &i18n.of(.en).viewer)).?, "n/N continue") != null);
     try t.expectEqual(0, o.archive.?.offset);
     _ = try o.key(.{ .codepoint = 'n' }, false);
     try t.expectEqual(.found, o.find.status);
@@ -1445,6 +1452,63 @@ fn testScreen(a: A, cols: u16, rows: u16) !v.Window {
     const screen = try a.create(v.Screen);
     screen.* = try v.Screen.init(a, .{ .cols = cols, .rows = rows, .x_pixel = 0, .y_pixel = 0 });
     return .{ .screen = screen, .width = cols, .height = rows, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+}
+
+test "/help wraps inside 60 and 120 columns in every language, under its own title" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    inline for (comptime std.enums.values(i18n.Language)) |lang| for ([_]u16{ 60, 120 }) |cols| {
+        const words = i18n.of(lang);
+        var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low", .lang = lang };
+        var o: O = .{ .a = a, .kind = .help, .view = &ui };
+        try o.body.replace(a, words.help);
+        const w = try testScreen(a, cols, 36);
+        try o.render(a, w, ui.palette());
+        try t.expectEqualStrings(words.help_title, std.mem.trimStart(u8, try screenRow(a, w, 0), " "));
+        try t.expect(o.body.rows.items.len >= std.mem.countScalar(u8, words.help, '\n') + 1);
+        for (o.body.rows.items) |row| {
+            const n = theme.width(o.body.text.items[row.start..row.end]);
+            t.expect(n <= cols) catch |e| {
+                std.debug.print("{t} at {d}: {d} columns: {s}\n", .{ lang, cols, n, o.body.text.items[row.start..row.end] });
+                return e;
+            };
+        }
+    };
+}
+
+test "/help shows its footer and find line in its language; the pager keeps English" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const english = [_][]const u8{ "copy", "find", "next/prev", "wheel", "closes", "cancel", "not found" };
+    inline for (comptime std.enums.values(i18n.Language)) |lang| for ([_]Kind{ .help, .pager }) |kind| {
+        var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low", .lang = lang };
+        var o: O = .{ .a = a, .kind = kind, .view = &ui };
+        try o.body.replace(a, i18n.of(lang).help);
+        const w = try testScreen(a, 160, 12);
+        var rows: [3][]const u8 = undefined;
+        try o.render(a, w, ui.palette());
+        rows[0] = try screenRow(a, w, 11);
+        try lookup(&o, "absent-word");
+        try o.render(a, w, ui.palette());
+        rows[1] = try screenRow(a, w, 11);
+        _ = try o.key(.{ .codepoint = '/' }, false);
+        try o.render(a, w, ui.palette());
+        rows[2] = try screenRow(a, w, 11);
+        const localized = kind == .help and lang != .en;
+        for (rows, 0..) |row, i| {
+            const found = for (english) |word| {
+                if (std.mem.find(u8, row, word) != null) break true;
+            } else false;
+            t.expect(found != localized) catch |e| {
+                std.debug.print("{t} {t} row {d}: {s}\n", .{ lang, kind, i, row });
+                return e;
+            };
+        }
+    };
 }
 
 test "Ctrl+O viewer opens at the end with every cell expanded; Home shows the rows below; Ctrl+T hides thinking" {

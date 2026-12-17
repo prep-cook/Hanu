@@ -88,5 +88,6 @@ rejects `ui.py`. There is no automatic fallback or skip.
 | `resume.py` | headless restarts and 12 commands across Bash, partial streams and retry timers |
 | `w3_recovery.py` | real process loss, interrupted batches, partial and failed turns |
 | `w4_budget.py` | full edits, cache accounting, soft budgets, warning colors and PTY restores |
+| `language.py` (fast, TUI) | `HANU_LANGUAGE` and the `language` key over the locale: translated popup lines and `/help` title |
 | `pty_overlay.py` | completion, pager, themes, OSC, selection, links, Bash hierarchy and queue |
 | `ui.py` (hc-ui only) | disposable hc server, idle ticks, picker, context, spill, branch refs and restart |

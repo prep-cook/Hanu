@@ -211,7 +211,7 @@ pub fn spec(c: Command) Spec {
             .formats = &table_json,
             .columns = &config_columns,
             .brief = "every value and the layer that set it",
-            .summary = "Show the value a chat run would use for every key and the layer that\nset it: default, models.json, user, project or env. Header values stay\nhidden.",
+            .summary = "Show the value a chat run would use for every key and the layer that\nset it: default, models.json, user, project, env or locale. Header values\nstay hidden.",
             .example = "hanu config show -c key -c source",
         },
         .config_get => .{

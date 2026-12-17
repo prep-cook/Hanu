@@ -560,6 +560,88 @@ test "strict catalog keys, unicode model IDs and diagnostic scopes" {
     try t.expectEqualStrings("m", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .probe)).settings.model);
 }
 
+test "language: LC_ALL, then LC_MESSAGES, then LANG, when no layer sets it" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var env = std.process.Environ.Map.init(ar.allocator());
+    try t.expectEqual(.en, config.localeLanguage(&env));
+    const cases = [_]struct { []const u8, config.Language }{
+        .{ "zh_TW.UTF-8", .@"zh-TW" },
+        .{ "zh_HK.UTF-8", .@"zh-TW" },
+        .{ "zh_Hant_TW", .@"zh-TW" },
+        .{ "zh-Hant", .@"zh-TW" },
+        .{ "zh_CN.UTF-8", .@"zh-CN" },
+        .{ "zh_SG.GB2312", .@"zh-CN" },
+        .{ "zh_Hans_CN", .@"zh-CN" },
+        .{ "zh", .@"zh-CN" },
+        .{ "zh.UTF-8@pinyin", .@"zh-CN" },
+        .{ "en_US.UTF-8", .en },
+        .{ "C.UTF-8", .en },
+        .{ "POSIX", .en },
+        .{ "zhx_TW", .en },
+        .{ "ja_JP.UTF-8", .en },
+    };
+    for (cases) |c| {
+        try env.put("LANG", c[0]);
+        t.expectEqual(c[1], config.localeLanguage(&env)) catch |e| {
+            std.debug.print("LANG={s}\n", .{c[0]});
+            return e;
+        };
+    }
+    // LC_MESSAGES outranks LANG and LC_ALL outranks both; an empty one is unset.
+    try env.put("LANG", "zh_CN.UTF-8");
+    try env.put("LC_MESSAGES", "zh_TW.UTF-8");
+    try t.expectEqual(.@"zh-TW", config.localeLanguage(&env));
+    try env.put("LC_ALL", "C");
+    try t.expectEqual(.en, config.localeLanguage(&env));
+    try env.put("LC_ALL", "");
+    try t.expectEqual(.@"zh-TW", config.localeLanguage(&env));
+    try env.put("LC_MESSAGES", "");
+    try t.expectEqual(.@"zh-CN", config.localeLanguage(&env));
+}
+
+test "language: the config key and HANU_LANGUAGE override the locale" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try env.put("LANG", "zh_TW.UTF-8");
+    try t.expectEqual(.@"zh-TW", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.language);
+    try t.expectEqualStrings("locale", item(try config.explain(a, t.io, tmp.dir, &env, null), "language").source);
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"language\":\"en\"}" });
+    try t.expectEqual(.en, (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.language);
+    try t.expectEqualStrings("user", item(try config.explain(a, t.io, tmp.dir, &env, null), "language").source);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    const path = ".hanu/config.json";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{\"language\":\"zh-CN\"}" });
+    try t.expectEqual(.@"zh-CN", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.language);
+    const items = try config.explain(a, t.io, tmp.dir, &env, null);
+    try t.expectEqualStrings("\"zh-CN\"", item(items, "language").value);
+    try t.expectEqualStrings("project", item(items, "language").source);
+    try env.put("HANU_LANGUAGE", "zh-TW");
+    try t.expectEqual(.@"zh-TW", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.language);
+    try t.expectEqualStrings("env", item(try config.explain(a, t.io, tmp.dir, &env, null), "language").source);
+    for ([_][]const u8{ "", "zh", "zh_TW", "zh-tw", "EN", "fr" }) |bad| {
+        try env.put("HANU_LANGUAGE", bad);
+        try t.expectError(error.InvalidLanguage, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
+    }
+    _ = env.swapRemove("HANU_LANGUAGE");
+    // std.json alone would read `1` and `"1"` as the second tag, `zh-TW`.
+    for ([_][]const u8{ "\"zh_TW\"", "\"\"", "\"fr\"", "1", "\"1\"" }) |bad| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = try a.print("{{\"language\":{s}}}", .{bad}) });
+        try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{}" });
+    try config.set(a, t.io, tmp.dir, &env, "language", "zh-CN", .project);
+    try t.expectEqual(.@"zh-CN", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.language);
+    try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, "language", "zh", .user));
+    try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, "language", "1", .project));
+}
+
 fn item(items: []const config.Item, name: []const u8) config.Item {
     for (items) |i| if (mem.eql(u8, i.key, name)) return i;
     unreachable;

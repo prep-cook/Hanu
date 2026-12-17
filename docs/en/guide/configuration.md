@@ -104,3 +104,7 @@ In the TUI, `/usage` (or `/cost`) opens a panel with three tabs. Session shows t
 ## Themes
 
 The TUI ships with four built-in themes: `main` (default), `moon`, `dawn` (Rosé Pine) and light `mist`. Select one via `hanu --theme dawn`, `HANU_THEME`, or `"theme": "dawn"`. Place custom JSON palettes at `~/.config/hanu/themes/<name>.json` and reload them live with `/theme <name>`.
+
+## Language
+
+The TUI's `/` popup and `/help` come in English, Traditional Chinese (Taiwan) and Simplified Chinese. Select one with `"language": "zh-TW"` (`en`, `zh-TW` or `zh-CN`) or `HANU_LANGUAGE`. Unset, Hanu follows the locale: `LC_ALL`, then `LC_MESSAGES`, then `LANG`. `zh_TW`, `zh_HK` and `zh_Hant` select Traditional Chinese, any other `zh` Simplified Chinese, anything else English. `hanu config show` reports that case with the source `locale`. Commands, keys and headless output stay English.

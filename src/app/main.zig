@@ -354,6 +354,7 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
     if (has_tui and interactive) {
         const code = try @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{
             .theme = cfg.settings.theme,
+            .language = cfg.settings.language.?,
             .started = &launch.started,
             .config_dir = cfg.config_dir,
             .home = cfg.home,

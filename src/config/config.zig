@@ -30,6 +30,7 @@ const RetryPatch = struct {
 };
 
 pub const Transport = provider.segment.Mode;
+pub const Language = @import("hanu_model").Language;
 
 // Configuration validates names only. The interactive frontend resolves them.
 fn themeName(name: []const u8) ![]const u8 {
@@ -118,6 +119,7 @@ const Patch = struct {
         }
     } = .{},
     transport: ?Transport = null,
+    language: ?Language = null,
     reasoning_effort: ?[]const u8 = null,
     store: ?bool = null,
     handoff_note: ?bool = null,
@@ -129,7 +131,8 @@ const Patch = struct {
     retry: RetryPatch = .{},
 };
 
-const Source = enum { default, @"models.json", user, project, env, flag };
+/// `locale`: no layer set `language`, so the run read LC_ALL, LC_MESSAGES or LANG.
+const Source = enum { default, @"models.json", user, project, env, flag, locale };
 
 fn keyIndex(comptime name: []const u8) usize {
     for (keys, 0..) |key, i| if (mem.eql(u8, key.name, name)) return i;
@@ -143,6 +146,8 @@ fn environment(env: *const Env, comptime name: []const u8) ?[]const u8 {
 const Settings = struct {
     sources: [keys.len]Source = @splat(.default),
     theme: []const u8 = "main",
+    /// Unset: a run takes it from the locale (`localeLanguage`).
+    language: ?Language = null,
     base_url: []const u8 = "http://127.0.0.1:8317/v1",
     api_key_env: []const u8 = "HANU_API_KEY",
     worker_api_key_env: ?[]const u8 = null,
@@ -215,7 +220,7 @@ const Settings = struct {
             .window = patch.context_window,
             .effort = patch.reasoning_effort,
         };
-        inline for (.{ "base_url", "api_key_env", "worker_api_key_env", "aa_api_key_env", "model", "transport", "skills_dirs", "store", "handoff_note", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
+        inline for (.{ "base_url", "api_key_env", "worker_api_key_env", "aa_api_key_env", "model", "transport", "language", "skills_dirs", "store", "handoff_note", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
             if (@field(patch, k)) |v| s.assign(k, source, v);
         if (patch.extra_headers) |obj| try s.headers(arena, obj, source);
         inline for (@typeInfo(RetryPatch).@"struct".field_names) |k|
@@ -321,6 +326,21 @@ pub fn runLimits(env: *const Env, cli: Limits) !Limits {
     return l;
 }
 
+/// The interface language the locale asks for. The first nonempty of
+/// `LC_ALL`, `LC_MESSAGES` and `LANG` decides: `zh_TW`, `zh_HK` and `zh_Hant`
+/// give zh-TW, any other `zh` gives zh-CN, everything else English.
+pub fn localeLanguage(env: *const Env) Language {
+    const locale = for ([_][]const u8{ "LC_ALL", "LC_MESSAGES", "LANG" }) |name| {
+        if (env.get(name)) |v| if (v.len != 0) break v;
+    } else return .en;
+    // Language, then script or territory: `zh`, `zh_TW.UTF-8`, `zh_Hant_HK`, `zh-Hant`.
+    var parts = mem.tokenizeAny(u8, mem.sliceTo(mem.sliceTo(locale, '.'), '@'), "_-");
+    if (!mem.eql(u8, parts.next() orelse return .en, "zh")) return .en;
+    const next = parts.next() orelse return .@"zh-CN";
+    for ([_][]const u8{ "TW", "HK", "Hant" }) |traditional| if (mem.eql(u8, next, traditional)) return .@"zh-TW";
+    return .@"zh-CN";
+}
+
 fn parseTransport(v: []const u8) !Transport {
     return std.meta.stringToEnum(Transport, v) orelse error.InvalidTransport;
 }
@@ -386,6 +406,8 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         if (environment(env, "context_window")) |v| env_layer.window = try std.fmt.parseUnsigned(u64, v, 10);
         if (environment(env, "context_budget")) |v| env_layer.budget = try SoftBudget.parse(v);
         if (environment(env, "theme")) |v| s.assign("theme", .env, try themeName(v));
+        if (environment(env, "language")) |v| s.assign("language", .env, std.meta.stringToEnum(Language, v) orelse return error.InvalidLanguage);
+        if (s.language == null) s.assign("language", .locale, localeLanguage(env));
         if (environment(env, "retry.enabled")) |v| s.assign("retry.enabled", .env, try parseBool(v));
         if (environment(env, "retry.max_attempts")) |v| s.assign("retry.max_attempts", .env, try std.fmt.parseUnsigned(u8, v, 10));
         if (environment(env, "retry.max_delay_ms")) |v| s.assign("retry.max_delay_ms", .env, try std.fmt.parseUnsigned(u32, v, 10));
@@ -530,6 +552,7 @@ pub const keys = [_]Key{
     .{ .name = "context_window", .env = "HANU_CONTEXT_WINDOW", .kind = .integer },
     .{ .name = "context_budget", .env = "HANU_CONTEXT_BUDGET", .kind = .budget },
     .{ .name = "theme", .env = "HANU_THEME", .kind = .string },
+    .{ .name = "language", .env = "HANU_LANGUAGE", .kind = .string },
     .{ .name = "transport", .env = "HANU_TRANSPORT", .kind = .string },
     .{ .name = "store", .env = "HANU_STORE", .kind = .boolean },
     .{ .name = "handoff_note", .env = "HANU_HANDOFF_NOTE", .kind = .boolean },
@@ -555,7 +578,7 @@ pub fn findKey(name: []const u8) ?Key {
 pub const Item = struct { key: []const u8, value: []const u8, source: []const u8 };
 
 /// The value a chat run would use for every key, and which layer set it:
-/// default, models.json, user, project or env. Header values stay hidden.
+/// default, models.json, user, project, env or locale. Header values stay hidden.
 pub fn explain(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, diagnostic: ?*?CatalogDiagnostic) ![]const Item {
     const cfg = try resolve(arena, io, project, env, &.{}, .{ .purpose = .run, .diagnostic = diagnostic });
     const items = try arena.alloc(Item, keys.len);
@@ -576,7 +599,7 @@ fn valueText(a: Allocator, s: Settings, name: []const u8) ![]const u8 {
         for (s.extra_headers) |h| try hidden.put(a, h.name, .{ .string = "<hidden>" });
         return std.json.Stringify.valueAlloc(a, std.json.Value{ .object = hidden }, .{});
     }
-    inline for (.{ "base_url", "api_key_env", "aa_api_key_env", "worker_api_key_env", "model", "reasoning_effort", "context_window", "context_budget", "theme", "transport", "store", "handoff_note", "ws_soft_ttl_s", "ws_idle_ttl_s", "skills_dirs" }) |f|
+    inline for (.{ "base_url", "api_key_env", "aa_api_key_env", "worker_api_key_env", "model", "reasoning_effort", "context_window", "context_budget", "theme", "language", "transport", "store", "handoff_note", "ws_soft_ttl_s", "ws_idle_ttl_s", "skills_dirs" }) |f|
         if (mem.eql(u8, f, name)) return std.json.Stringify.valueAlloc(a, @field(s, f), .{});
     unreachable;
 }

@@ -42,7 +42,7 @@ hanu config show                        # Show each setting and the layer that s
 - [Commands and keys](docs/en/guide/commands.md)
 - [Sessions and resume](docs/en/guide/sessions.md)
 - [Headless mode](docs/en/guide/headless.md)
-- [Configuration](docs/en/guide/configuration.md): configuration, MCP, the model catalog (DeepSeek, GLM, Kimi), Claude via Messages, pricing and usage, and themes
+- [Configuration](docs/en/guide/configuration.md): configuration, MCP, the model catalog (DeepSeek, GLM, Kimi), Claude via Messages, pricing and usage, themes and the interface language
 - [Architecture and design](docs/en/DESIGN.md)
 
 ## Contributing

@@ -4,23 +4,10 @@ const std = @import("std");
 const v = @import("vaxis");
 const theme = @import("theme.zig");
 const kit = @import("ui.zig");
+const i18n = @import("i18n.zig");
 const mem = std.mem;
 
-pub const Group = enum {
-    session,
-    settings,
-    view,
-    help,
-
-    fn title(g: Group) []const u8 {
-        return switch (g) {
-            .session => "Session",
-            .settings => "Model & settings",
-            .view => "View",
-            .help => "Help",
-        };
-    }
-};
+pub const Group = enum { session, settings, view, help };
 
 pub const Args = enum { none, optional, required };
 
@@ -28,37 +15,38 @@ pub const Command = struct {
     name: []const u8,
     group: Group,
     args: Args = .none,
-    about: []const u8,
+    /// Argument syntax shown before the description; never translated.
+    usage: []const u8 = "",
     /// Tab completes these after `name `.
     subs: []const []const u8 = &.{},
 };
 
 /// Registry order is completion order: Tab and Enter pick the first match.
 pub const registry = [_]Command{
-    .{ .name = "/clear", .group = .session, .about = "rewind to an empty history" },
-    .{ .name = "/rewind", .group = .session, .args = .optional, .about = "[ID] · return to an earlier turn" },
-    .{ .name = "/branch", .group = .session, .args = .required, .about = "NAME [ID] · fork a branch" },
-    .{ .name = "/resume", .group = .session, .about = "switch to another session here" },
-    .{ .name = "/rename", .group = .session, .args = .optional, .about = "[NAME] · name this session" },
-    .{ .name = "/segment", .group = .session, .about = "start a fresh provider segment" },
-    .{ .name = "/cancel", .group = .session, .about = "stop the current turn" },
-    .{ .name = "/ack-effects", .group = .session, .about = "unlock after checking effects" },
-    .{ .name = "/theme", .group = .settings, .args = .optional, .about = "[NAME] · switch the colour theme" },
-    .{ .name = "/retry", .group = .settings, .args = .optional, .about = "[on|off|status] · automatic retry", .subs = &.{ "status", "on", "off" } },
-    .{ .name = "/context", .group = .view, .about = "what the model sees" },
+    .{ .name = "/clear", .group = .session },
+    .{ .name = "/rewind", .group = .session, .args = .optional, .usage = "[ID]" },
+    .{ .name = "/branch", .group = .session, .args = .required, .usage = "NAME [ID]" },
+    .{ .name = "/resume", .group = .session },
+    .{ .name = "/rename", .group = .session, .args = .optional, .usage = "[NAME]" },
+    .{ .name = "/segment", .group = .session },
+    .{ .name = "/cancel", .group = .session },
+    .{ .name = "/ack-effects", .group = .session },
+    .{ .name = "/theme", .group = .settings, .args = .optional, .usage = "[NAME]" },
+    .{ .name = "/retry", .group = .settings, .args = .optional, .usage = "[on|off|status]", .subs = &.{ "status", "on", "off" } },
+    .{ .name = "/context", .group = .view },
     // After /context: `/co` Enter must open the free view, not send a model turn.
-    .{ .name = "/compact", .group = .view, .args = .optional, .about = "[FOCUS] · ask the model to compact its context" },
-    .{ .name = "/usage", .group = .view, .about = "cost and tokens: this session, this machine" },
+    .{ .name = "/compact", .group = .view, .args = .optional, .usage = "[FOCUS]" },
+    .{ .name = "/usage", .group = .view },
     // After /context and /compact: `/co` and `/com` keep their first match.
-    .{ .name = "/cost", .group = .view, .about = "same as /usage" },
-    .{ .name = "/logs", .group = .view, .about = "pick a Bash call" },
-    .{ .name = "/copy", .group = .view, .args = .optional, .about = "[code|bash] · copy the last answer", .subs = &.{ "code", "bash" } },
-    .{ .name = "/pager", .group = .view, .args = .optional, .about = "[bg-ID] · open output in the pager" },
-    .{ .name = "/image", .group = .view, .args = .required, .about = "PATH · show an image" },
-    .{ .name = "/bg", .group = .view, .args = .optional, .about = "[ls|cancel ID|cancel all] · background tasks", .subs = &.{ "ls", "cancel ", "cancel all" } },
-    .{ .name = "/help", .group = .help, .about = "keys and commands" },
-    .{ .name = "/skill", .group = .help, .args = .required, .about = "NAME · run a skill" },
-    .{ .name = "/exit", .group = .help, .about = "quit Hanu" },
+    .{ .name = "/cost", .group = .view },
+    .{ .name = "/logs", .group = .view },
+    .{ .name = "/copy", .group = .view, .args = .optional, .usage = "[code|bash]", .subs = &.{ "code", "bash" } },
+    .{ .name = "/pager", .group = .view, .args = .optional, .usage = "[bg-ID]" },
+    .{ .name = "/image", .group = .view, .args = .required, .usage = "PATH" },
+    .{ .name = "/bg", .group = .view, .args = .optional, .usage = "[ls|cancel ID|cancel all]", .subs = &.{ "ls", "cancel ", "cancel all" } },
+    .{ .name = "/help", .group = .help },
+    .{ .name = "/skill", .group = .help, .args = .required, .usage = "NAME" },
+    .{ .name = "/exit", .group = .help },
 };
 
 pub fn find(name: []const u8) ?*const Command {
@@ -78,8 +66,19 @@ pub fn completion(c: *const Command, draft: []const u8, buf: []u8) []const u8 {
 /// Description column.
 const about_x = 18;
 
-/// Keys shown flush right on the popup's first row, trailing ones dropped to fit.
-const keys = [_][]const u8{ "↑/↓ select", "Tab complete", "Enter run", "Esc close" };
+/// The description column of each command in each language: the argument
+/// syntax, then the line from the `about` field named after the command.
+const descriptions = blk: {
+    // No `about` field outlives its command.
+    std.debug.assert(@typeInfo(i18n.About).@"struct".field_names.len == registry.len);
+    const langs = std.enums.values(i18n.Language);
+    var out: [langs.len][registry.len][]const u8 = undefined;
+    for (langs) |lang| for (registry, 0..) |c, i| {
+        const about = @field(i18n.of(lang).about, c.name[1..]);
+        out[@backingInt(lang)][i] = if (c.usage.len == 0) about else c.usage ++ kit.glyph.sep ++ about;
+    };
+    break :blk out;
+};
 
 pub const Popup = struct {
     /// Index of the selected match.
@@ -144,7 +143,8 @@ pub const Popup = struct {
     }
 
     /// Paint `height` rows from `y`, scrolled so the selection and its header show.
-    pub fn paint(p: *Popup, pal: *const theme.Palette, w: v.Window, y: u16, height: u16, draft: []const u8) void {
+    pub fn paint(p: *Popup, pal: *const theme.Palette, lang: i18n.Language, w: v.Window, y: u16, height: u16, draft: []const u8) void {
+        const words = i18n.of(lang);
         if (height == 0) return;
         // The selection's list row, and its header's when it opens a group.
         var at: usize = 0;
@@ -169,10 +169,12 @@ pub const Popup = struct {
         last = null;
         // The first row's end and background, for the key hint.
         var first: struct { end: u16 = 0, bg: v.Color = .default } = .{};
-        for (&registry) |*c| if (matches(draft, c)) {
+        for (&registry, 0..) |*c, n| if (matches(draft, c)) {
             if (last != c.group) {
                 if (at >= p.top and at < p.top + height) {
-                    const end = kit.dim(pal, w, y + @as(u16, @intCast(at - p.top)), 0, c.group.title());
+                    const end = kit.dim(pal, w, y + @as(u16, @intCast(at - p.top)), 0, switch (c.group) {
+                        inline else => |g| @field(words.group, @tagName(g)),
+                    });
                     if (at == p.top) first = .{ .end = end };
                 }
                 at += 1;
@@ -184,14 +186,14 @@ pub const Popup = struct {
                 const bg = kit.listRow(pal, w, row, chosen, .default);
                 const end = kit.columns(pal, w, row, &.{
                     .{ .x = kit.item_x, .text = c.name, .style = .{ .fg = pal.text, .bg = bg, .bold = chosen } },
-                    .{ .x = about_x, .text = c.about, .style = .{ .fg = pal.subtle, .bg = bg } },
+                    .{ .x = about_x, .text = descriptions[@backingInt(lang)][n], .style = .{ .fg = pal.subtle, .bg = bg } },
                 });
                 if (at == p.top) first = .{ .end = end, .bg = bg };
             }
             at += 1;
             i += 1;
         };
-        _ = kit.hintsRight(pal, w, y, &keys, first.end + 2, first.bg);
+        _ = kit.hintsRight(pal, w, y, &words.popup_keys, first.end + 2, first.bg);
     }
 };
 
@@ -270,7 +272,7 @@ test "a short popup scrolls with the selection and shows its group header" {
     const pal = theme.palette(.main);
     var p: Popup = .{};
     _ = p.active("/", false);
-    p.paint(pal, w, 0, 4, "/");
+    p.paint(pal, .en, w, 0, 4, "/");
     try t.expectEqualStrings("S", w.readCell(0, 0).?.char.grapheme); // "Session"
     try t.expectEqualStrings(kit.glyph.select, w.readCell(0, 1).?.char.grapheme);
     try t.expectEqual(pal.selection_bg, w.readCell(30, 1).?.style.bg);
@@ -278,9 +280,72 @@ test "a short popup scrolls with the selection and shows its group header" {
     // Moving into the next group scrolls its header into view above the selection.
     for (0..8) |_| p.move("/", true);
     screen.clear();
-    p.paint(pal, w, 0, 4, "/");
+    p.paint(pal, .en, w, 0, 4, "/");
     try t.expectEqualStrings("M", w.readCell(0, 2).?.char.grapheme); // "Model & settings"
     try t.expectEqualStrings("/", w.readCell(2, 3).?.char.grapheme); // "/theme"
     try t.expectEqualStrings("t", w.readCell(3, 3).?.char.grapheme);
     try t.expectEqualStrings(kit.glyph.select, w.readCell(0, 3).?.char.grapheme);
+}
+
+fn rowText(a: std.mem.Allocator, w: v.Window, y: u16) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    var x: u16 = 0;
+    while (x < w.width) {
+        const cell = w.readCell(x, y).?;
+        try text.appendSlice(a, cell.char.grapheme);
+        x += @max(1, cell.char.width);
+    }
+    return mem.trimEnd(u8, text.items, " ");
+}
+
+test "the popup fits 60 and 120 columns in every language, cutting descriptions with an ellipsis" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    const height = Popup.rows("/");
+    var cut: usize = 0;
+    inline for (comptime std.enums.values(i18n.Language)) |lang| for ([_]u16{ 60, 120 }) |cols| {
+        const words = i18n.of(lang);
+        var screen = try v.Screen.init(a, .{ .cols = cols, .rows = height, .x_pixel = 0, .y_pixel = 0 });
+        const w: v.Window = .{ .screen = &screen, .width = cols, .height = height, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+        var p: Popup = .{};
+        _ = p.active("/", false);
+        p.paint(pal, lang, w, 0, height, "/");
+        var y: u16 = 0;
+        var last: ?Group = null;
+        inline for (registry, 0..) |c, i| {
+            if (last != c.group) {
+                const title = switch (c.group) {
+                    inline else => |g| @field(words.group, @tagName(g)),
+                };
+                const row = try rowText(a, w, y);
+                // The first row also carries the key hints, never over the title.
+                try t.expect(mem.eql(u8, row, title) or mem.startsWith(u8, row, try a.print("{s}  ", .{title})));
+                y += 1;
+            }
+            last = c.group;
+            const lead = if (i == 0) kit.glyph.select ++ " " else "  ";
+            const pad = about_x - kit.item_x - c.name.len;
+            const blank = "                ";
+            const about = @field(words.about, c.name[1..]);
+            const want = try mem.concat(a, u8, &.{ lead, c.name, blank[0..pad], c.usage, if (c.usage.len == 0) "" else kit.glyph.sep, about });
+            const row = try rowText(a, w, y);
+            try t.expect(theme.width(row) <= cols);
+            if (theme.width(want) <= cols) {
+                try t.expectEqualStrings(want, row);
+            } else {
+                const kept = mem.cutSuffix(u8, row, kit.glyph.ellipsis) orelse {
+                    std.debug.print("{t} at {d}: no ellipsis: {s}\n", .{ lang, cols, row });
+                    return error.TestUnexpectedResult;
+                };
+                try t.expect(mem.startsWith(u8, want, kept));
+                cut += 1;
+            }
+            y += 1;
+        }
+    };
+    // The longest descriptions are cut at 60 columns.
+    try t.expect(cut != 0);
 }

@@ -42,7 +42,7 @@ hanu config show                        # 列出每项设置及设定它的层
 - [命令与按键](docs/zh/guide/commands.md)
 - [会话与恢复](docs/zh/guide/sessions.md)
 - [Headless 模式](docs/zh/guide/headless.md)
-- [配置](docs/zh/guide/configuration.md)：配置、MCP、模型目录（DeepSeek、GLM、Kimi）、通过 Anthropic Messages 使用 Claude、价格和用量、主题
+- [配置](docs/zh/guide/configuration.md)：配置、MCP、模型目录（DeepSeek、GLM、Kimi）、通过 Anthropic Messages 使用 Claude、价格和用量、主题、界面语言
 - [架构与设计](docs/zh/DESIGN.md)
 
 ## 参与贡献
