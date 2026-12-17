@@ -1055,3 +1055,113 @@ test "turn diff treats Git pathspec magic literally" {
     try t.expect(mem.find(u8, files[0].hunks, "+magic") != null);
     try t.expectEqual(2, files[1].added);
 }
+
+test "background OOM preference reaches descendants but not the host" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    var sink = Io.Writer.fixed(&.{});
+    var stop = bash.Cancellation.init(false);
+    var opts = options(tmp.dir, &sink, &stop);
+    var bg: bash.Background = .{};
+    opts.background = &bg;
+    const path = "/proc/self/oom_score_adj";
+    const file = try Io.Dir.cwd().openFile(t.io, path, .{});
+    defer file.close(t.io);
+    var buf: [64]u8 = undefined;
+    var after: [64]u8 = undefined;
+    const original = buf[0..try file.readPositionalAll(t.io, &buf, 0)];
+    const score = try std.fmt.parseInt(i32, mem.trim(u8, original, "\n"), 10);
+    const cmd = try a.print("bash -c 'read n </proc/self/oom_score_adj; test \"$n\" = {d}'", .{@max(score, 500)});
+    const result = try bash.run(a, t.io, &env, .{ .cwd = "/" }, .{ .command = cmd, .timeout_s = 5 }, opts);
+    try t.expectEqualStrings(original, after[0..try file.readPositionalAll(t.io, &after, 0)]);
+    try t.expectEqual(@as(?u8, 0), result.exit_code);
+}
+
+test "S3 both Bash modes preserve kernel order and binary bytes without leaking the write end" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    var stop = bash.Cancellation.init(false);
+    var bg: bash.Background = .{};
+    for ([_]?*bash.Background{ null, &bg }) |mode| {
+        var w: Io.Writer.Allocating = .init(a);
+        var opts = options(tmp.dir, &w.writer, &stop);
+        opts.background = mode;
+        const result = try bash.run(a, t.io, &env, .{ .cwd = "/" }, .{
+            .command = "[[ /dev/fd/1 -ef /dev/fd/2 ]] || exit 44; for i in {1..32}; do printf 'a\\0'; printf 'b' >&2; done; export MERGED=1",
+            .timeout_s = 5,
+        }, opts);
+        try t.expectEqual(0, result.exit_code.?);
+        const expected: [32][3]u8 = @splat("a\x00b".*);
+        try t.expectEqualStrings(mem.asBytes(&expected), if (mode != null) w.written() else result.head_tail_output);
+        try t.expectEqual(mode == null, result.next_shell != null);
+        try t.expect(!result.log_incomplete);
+    }
+}
+
+test "S3 short write followed by disk full refunds unused bytes and keeps draining" {
+    const Disk = struct {
+        total: *bash.Archive.Budget,
+        count: usize = 0,
+        w: Io.Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+
+        fn drain(w: *Io.Writer, data: []const []const u8, _: usize) Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("w", w);
+            std.debug.assert(self.total.load(.monotonic) == 23);
+            if (self.count >= 3) return error.WriteFailed;
+            const n = @min(data[0].len, 3 - self.count);
+            self.count += n;
+            return n;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    var stop = bash.Cancellation.init(false);
+    var budget = bash.Archive.Budget.init(7);
+    var bg: bash.Background = .{ .archive = .{ .shared = &budget, .policy = .{ .archive_total = 23 } } };
+    var disk = Disk{ .total = &budget };
+    var opts = options(tmp.dir, &disk.w, &stop);
+    opts.background = &bg;
+    const result = try bash.run(a, t.io, &env, .{ .cwd = "/" }, .{ .command = "printf '%0200000d' 0; exit 12", .timeout_s = 4 }, opts);
+    try t.expectEqual(12, result.exit_code.?);
+    try t.expectEqual(200000, result.total_bytes);
+    try t.expectEqual(3, bg.archive.progress.saved_bytes);
+    try t.expectEqual(.write, bg.archive.progress.archive_error.?);
+    try t.expect(bg.archive.progress.cut == null and result.log_incomplete);
+    try t.expectEqual(16384, bg.archive.max_read);
+    try t.expect(@sizeOf(bash.Background) < 1024);
+    try t.expectEqual(10, budget.load(.monotonic));
+    bg.archive.retire();
+    try t.expectEqual(7, budget.load(.monotonic));
+}
+
+test "S3 quiet background backs off, bounds descendant drain and releases after reap" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    var stop = bash.Cancellation.init(false);
+    var bg: bash.Background = .{};
+    var w: Io.Writer.Allocating = .init(a);
+    var opts = options(tmp.dir, &w.writer, &stop);
+    opts.background = &bg;
+    const result = try bash.run(a, t.io, &env, .{ .cwd = "/" }, .{ .command = "sleep 1; sleep 5 & exit 9", .timeout_s = 4 }, opts);
+    try t.expectEqual(9, result.exit_code.?);
+    try t.expect(result.duration_ms >= 950 and result.duration_ms < 3000);
+    try t.expect(bg.probes >= 5 and bg.probes <= 20);
+    try t.expect(bg.archive.done.load(.acquire));
+}

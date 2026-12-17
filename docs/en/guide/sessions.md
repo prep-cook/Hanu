@@ -2,9 +2,9 @@
 
 From the original launch directory, `hanu --resume <sid>` resumes a session and `hanu -c` continues the newest one there. `-C DIR` (placed first) acts as if Hanu started in `DIR`. The session role and launch environment fingerprint must match; the fingerprint includes `PATH` and `HOME` but excludes terminal, pane, window and connection variables such as `TERM`, `TMUX_PANE`, `WINDOWID` and `SSH_CONNECTION`. `-n NAME` names a new session and `--session-id ID` picks its ID.
 
-To try another approach without changing the original conversation, run `hanu --resume <sid> --fork` or `hanu -c --fork`. The new session starts from the published history, even if the original is still open. **Both sessions edit the same files.** Wait for pending commands and background tasks to finish before forking.
+To try another approach without changing the original conversation, run `hanu --resume <sid> --fork` or `hanu -c --fork`. The new session starts from the published history, even if the original is still open. **Both sessions edit the same files.** Pending foreground commands or unsettled background tasks block the fork. The new session gets private copies of settled archives from every branch.
 
-If a crash leaves pending foreground or background effects (`EffectsUnknown`), inspect the workspace and external processes and run `/ack-effects` to unlock (no automatic rerun).
+After a crash, `EffectsUnknown` blocks sending, changing heads and rerunning commands. With `--json-events`, `start.unknown_bg` lists every background task whose outcome is unknown. Check external processes and the workspace before running `/ack-effects`. It clears both foreground and background warnings without undoing or rerunning commands.
 
 `hanu usage --agents [SID]` lists worker runs and totals in micro-USD. Omit `SID` inside Hanu Bash. `--max-cost` includes reported worker costs.
 

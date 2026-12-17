@@ -53,6 +53,6 @@ Keep API fields (`response_id`, `segment_id`, `previous_response_id`, `prompt_ca
 
 ## Performance exception
 
-`L1 exec/sink.zig` is the only approved exception (`KEEP(perf-exemption)`). Both pipes read directly into the preview ring. Streaming previews and truncated model output use the same collector. [§6.1](6-invariants.md#61-resource-limits) bounds only its payload, not all memory per call.
+`L1 exec/sink.zig` is the only approved exception (`KEEP(perf-exemption)`). Foreground Bash uses one output pipe. Read it directly into the preview ring. Background tasks use `exec/archive.zig` without a ring. Streaming previews and truncated model output use the same collector. [§6.1](6-invariants.md#61-resource-limits) bounds only its payload, not all memory per call.
 
 `L3 tui` needs no exception for `frame.reset(.retain_capacity)` or caching line wraps by width.

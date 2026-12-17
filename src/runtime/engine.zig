@@ -88,6 +88,7 @@ pub const gitLaunch = exec.gitLaunch;
 pub const baseEnvironment = exec.snapshot.baseEnvironment;
 
 pub const Options = struct {
+    background: m.task.Policy = .{},
     record_files: ?*const fn (*Session, m.TurnFiles) anyerror!void = null,
     interactive: bool = false,
     defer_navigation: bool = false,
@@ -131,7 +132,7 @@ pub const Report = union(enum) {
     inspect: Mail.Inspect,
     background_result: m.BackgroundResult,
     bg_count: usize,
-    bg_list: []const u8,
+    bg_list: BgAnswer,
     reconciled: struct {
         branch: []const u8,
         head: m.NodeId,
@@ -197,7 +198,27 @@ pub const Report = union(enum) {
     steering_full,
 };
 
-pub const TaskViews = [4]?bg.TaskView;
+pub const TaskView = bg.TaskView;
+pub const TaskViews = struct {
+    version: u64 = 0,
+    cursor: u32 = 0,
+    next: ?u32 = null,
+    rows: []const TaskView = &.{},
+    total: usize = 0,
+    running: usize = 0,
+    cancel_requested: usize = 0,
+    ready: usize = 0,
+    staged: usize = 0,
+    unknown: usize = 0,
+};
+
+/// Only the owner knows which tasks a cancel reached, including those
+/// outside the current window. Revoked reservations will have no result.
+pub const BgAnswer = struct {
+    text: []const u8,
+    waiting: []const m.task.Id = &.{},
+    revoked: []const m.task.Id = &.{},
+};
 
 /// What `/bg cancel` and an interruption report as `bg_list`. The TUI turns
 /// them into stop-task cells.
@@ -234,6 +255,7 @@ pub const Observer = struct {
 
 const Batch = struct {
     plan: bg.Plan = .{},
+    starts: []const m.task.Start = &.{},
     guard: Store.Guard,
     shell: m.ShellSnapshot,
     first_node: usize = 0,
@@ -261,50 +283,6 @@ const Batch = struct {
 pub const Origin = Store.Origin;
 const WakeHint = struct { control: u64, head: m.NodeId, last_id: m.BlobHash };
 
-const RapidWindow = struct {
-    const Exit = struct {
-        id: m.BlobHash,
-        ms: i64,
-        seq: u64,
-        duration_ms: u64,
-        status: @FieldType(m.BackgroundResult, "status"),
-
-        fn earlier(_: void, x: Exit, y: Exit) bool {
-            if (x.ms != y.ms) return x.ms < y.ms;
-            if (x.seq != y.seq) return x.seq < y.seq;
-            return std.mem.lessThan(u8, &x.id.digest, &y.id.digest);
-        }
-    };
-
-    cycle_watermark: u64 = 0,
-    recent: [3]Exit = undefined,
-    len: usize = 0,
-
-    fn reset(w: *RapidWindow, watermark: u64) void {
-        w.* = .{ .cycle_watermark = watermark };
-    }
-
-    fn feed(w: *RapidWindow, batch: []Exit) bool {
-        std.mem.sort(Exit, batch, {}, Exit.earlier);
-        next: for (batch) |e| {
-            if (e.seq <= w.cycle_watermark or e.status == .cancelled) continue;
-            if (e.status != .spawn_failed and e.duration_ms > 2000) continue;
-            for (w.recent[0..w.len]) |old| if (old.id.eql(e.id)) continue :next;
-            // A delayed notification cannot evict a newer completion.
-            if (w.len == w.recent.len) {
-                if (Exit.earlier({}, e, w.recent[0])) continue;
-                w.recent[0] = e;
-            } else {
-                w.recent[w.len] = e;
-                w.len += 1;
-            }
-            std.mem.sort(Exit, w.recent[0..w.len], {}, Exit.earlier);
-            if (w.len == 3 and w.recent[2].ms - w.recent[0].ms <= 10_000) return true;
-        }
-        return false;
-    }
-};
-
 const Target = struct { head: m.NodeId, branch: []const u8, action: m.Action };
 
 io: Io,
@@ -318,12 +296,17 @@ observer: Observer,
 queue: Mail = .{},
 capture: TurnCapture = .{},
 file_controller: ?FileController = null,
-slots: [4]bg.Slot = @splat(.{}),
+slots: bg.Set,
+live_saved: exec.Archive.Budget = .init(0),
+archive_version: std.atomic.Value(u64) = .init(0),
+task_rows: [100]TaskView = undefined,
+cached_tasks: TaskViews = .{},
+startup: Io.Mutex = .init,
+reported_tasks: u64 = 0,
 planning: ?*bg.Plan = null,
 control_generation: u64 = 1,
 armed: bool = false,
 pending_wake: ?WakeHint = null,
-rapid: RapidWindow = .{},
 slot_generation: u64 = 0,
 epoch: m.Epoch = .initial,
 fence: tr.Fence = .{},
@@ -391,11 +374,15 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     defer run_dir.close(io);
     const ledger_path = try run_dir.realPathFileAlloc(io, ".", a);
     errdefer a.free(ledger_path);
+    var slots = try bg.Set.restore(a, session.meta.pending_bg);
+    slots.limit = opts.background.limit();
+    errdefer slots.deinit();
     const link = try tr.Session.init(a, io, conn);
     return .{
         .io = io,
         .gpa = a,
         .session = session,
+        .slots = slots,
         .link = link,
         .opts = opts,
         .prompt = prompt,
@@ -417,7 +404,8 @@ pub fn deinit(r: *Runtime) void {
     r.publishUsage(.exited);
     r.gpa.free(r.ledger_path);
     // On I/O failure leave the published pending evidence for recovery.
-    for (&r.slots) |*slot| slot.free();
+    r.slots.deinit();
+    r.queue.deinitTasks(r.gpa);
     r.observer.steering = null;
     r.dropSteering();
     if (r.target) |v| r.gpa.free(v.branch);
@@ -520,6 +508,8 @@ pub fn post(r: *Runtime, c: Command) !void {
 fn command(r: *Runtime, c: Command) !void {
     switch (c) {
         .bg => |op| try r.backgroundCommand(op),
+        // Explicit pages must not suppress the next versioned refresh of the first window.
+        .task_window => |cursor| if (r.observer.tasks) |f| f(r.observer.ptr.?, r.taskWindow(cursor)),
         .inspect => |kind| try r.report(.{ .inspect = kind }),
         .ack_effects => {
             if (r.session.unknown()) {
@@ -529,9 +519,10 @@ fn command(r: *Runtime, c: Command) !void {
             }
             if (r.session.active) return r.report(.{ .diagnostic = "Turn active; /ack-effects refused" });
             if (!r.session.unknown()) return r.report(.{ .diagnostic = "No pending effects to acknowledge" });
-            for (&r.slots) |*slot| if (slot.phase != .free) return r.report(.{ .diagnostic = "Unsettled background receipts; reopen before /ack-effects" });
+            if (r.slots.ids.count() != 0) return r.report(.{ .diagnostic = "Unsettled background receipts; reopen before /ack-effects" });
             r.disarm();
             const cleared = try r.session.acknowledgeEffects();
+            r.slots.deinit();
             r.refreshTasks();
             r.link.reset();
             try r.report(.{ .effects_resolved = .{
@@ -600,8 +591,14 @@ fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
     r.disarm();
     const navigate = target.action == .branch or target.action == .rewind or target.action == .clear;
     var joined: ?Store.Joined = if (live) |b| .{ .guard = b.guard, .results = b.results.items } else null;
-    const discarded = if (live) |b| b.plan.reserved != 0 or b.plan.cancel != 0 else false;
+    const discarded = if (live) |b| b.plan.reserved.items.len != 0 or b.plan.cancel.items.len != 0 else false;
+    var revoked: [m.task.max_batch]m.task.Id = undefined;
+    var n: usize = 0;
     if (r.planning) |p| {
+        for (p.reserved.items) |i| {
+            revoked[n] = r.slots.entries.get(i).?.id;
+            n += 1;
+        }
         p.discard(&r.slots);
         r.refreshTasks();
     }
@@ -635,7 +632,7 @@ fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
         var ar = std.heap.ArenaAllocator.init(r.gpa);
         defer ar.deinit();
         try r.report(.{ .interrupted = .{ .action = target.action, .calls = try b.facts(ar.allocator(), r.session.tree()) } });
-        if (discarded) try r.report(.{ .bg_list = bg_note.discarded });
+        if (discarded) try r.report(.{ .bg_list = .{ .text = bg_note.discarded, .revoked = revoked[0..n] } });
     }
     if (r.opts.defer_navigation and target.action == .cancel) {
         r.cancel_idle = true;
@@ -769,6 +766,7 @@ fn wait(r: *Runtime, key: Mail.Key, k: Mail.Kind, f: *Io.Future(void)) anyerror!
                     error.NotCommittedBoundary, error.TaskUnavailable => try r.report(.{ .diagnostic = @errorName(err) }),
                     else => return err,
                 };
+                if (cmd == .task_window) continue;
                 if (r.target != null and k != .exec) f.cancel(r.io);
                 if (k == .timer and !r.link.opts.policy.enabled) {
                     r.fence.invalidate();
@@ -869,8 +867,7 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
         var env: [5 + child.entries.len]m.EnvEntry = undefined;
         env[0] = .{ .key = "HANU_CONTEXT_FILE", .value = draft };
         env[1] = .{ .key = "HANU_TODO_FILE", .value = try std.fs.path.join(a, &.{ std.fs.path.dirname(draft).?, todo_file }) };
-        var slots: [4]m.task.Slot = undefined;
-        const handoff = if (r.opts.canTask() and !b.plan.inhibit) try Store.Handoff.create(tmp, r.io, r.session.working, b.guard.epoch, @intCast(index), b.plan.remaining, r.table().list(&slots)) else null;
+        const handoff = if (r.opts.canTask() and !b.plan.inhibit) try Store.Handoff.create(tmp, r.io, r.session.working, b.guard.epoch, @intCast(index), b.plan.remaining, try r.table(tmp), .{ .policy = r.opts.background, .results = b.guard.snapshot.background, .starts = b.starts }) else null;
         defer if (handoff) |h| h.close();
         if (handoff) |h| {
             env[2] = .{ .key = "HANU_TASK_STATE", .value = h.state_path };
@@ -1118,7 +1115,6 @@ fn disarm(r: *Runtime) void {
 }
 
 pub fn pauseReason(r: *const Runtime) ?[]const u8 {
-    if (r.session.meta.auto_tripped) return m.task.rapid;
     if (r.session.meta.auto_used >= m.task.auto_limit) return m.task.paused;
     return null;
 }
@@ -1232,6 +1228,9 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     var summary: m.TurnSummary = .{};
     var original = if (m.isBlank(prompt orelse "")) null else prompt;
     var new_outputs: usize = 0;
+    var start_mem = std.heap.ArenaAllocator.init(r.gpa);
+    defer start_mem.deinit();
+    var starts: []const m.task.Start = &.{};
     var finishing = false;
     if (r.opts.link.key.len == 0) {
         try r.set(.{ .blocked = .{ .kind = .auth, .msg = "provider credential missing" } });
@@ -1291,7 +1290,7 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
         if (r.session.meta.status != .working) try r.set(.{ .working = .{} });
         g.soft_budget = r.opts.context_budget;
         const snap = g.snapshot;
-        var batch: Batch = .{ .guard = g, .shell = snap.shell, .first_node = first_node };
+        var batch: Batch = .{ .guard = g, .shell = snap.shell, .first_node = first_node, .starts = starts };
         r.planning = &batch.plan;
         defer {
             batch.plan.discard(&r.slots);
@@ -1317,6 +1316,8 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
         try r.report(.{ .steering_count = 0 });
         for (msgs.items) |msg| try r.report(.{ .user = msg });
         var budget = try r.link.budget(msgs.items.len != 0, r.opts.model);
+        const live = try r.archiveNotices(a);
+        const sample: ?m.task.Facts = if (!r.opts.canTask()) null else if (starts.len != 0) starts[0].facts else r.backgroundFacts();
         var ticket = r.fence.issue();
 
         while (true) {
@@ -1332,6 +1333,10 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                 .instructions = r.prompt,
                 .history = rows,
                 .background = if (full) snap.background else &.{},
+                .running = if (sample) |v| v.running else null,
+                .memory = if (sample) |v| v.memory else .{},
+                .starts = starts,
+                .live = live,
                 .blobs = if (full) try r.loadBlobs(tmp, rows) else &.{},
                 .messages = msgs.items,
                 .model = r.opts.model,
@@ -1413,8 +1418,13 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                     try r.dispatch(a, &batch, key, recorded.usage);
                     if (r.takeTarget()) |nav| return r.reconcileTo(nav, &batch);
                     for (batch.results.items) |result| try nodes.append(a, .{ .tool_exec = result });
-                    var registrations: [4]Store.Registration = undefined;
-                    g.background = batch.plan.delta(&r.slots, &registrations);
+                    g.background = try batch.plan.delta(a, &r.slots);
+                    try r.queue.reserve(r.io, r.gpa, g.background.new.len);
+                    _ = start_mem.reset(.retain_capacity);
+                    const sa = start_mem.allocator();
+                    const next_starts = try sa.alloc(m.task.Start, g.background.new.len);
+                    for (next_starts, g.background.new) |*dst, reg| dst.* = .{ .id = try sa.dupe(u8, reg.id) };
+                    starts = next_starts;
                     g.reset_auto = current == .human and msgs.items.len != 0;
                     g.limits = r.limitView(r.costs());
                     for (std.enums.values(m.LimitKind)) |kind| {
@@ -1424,6 +1434,11 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                         if (r.session.usable and r.session.active) _ = try r.session.selectHead(r.session.meta.branch, g.pre_head, .{ .guard = g, .results = batch.results.items });
                         return err;
                     };
+                    if (committed.reset_auto) {
+                        r.armed = r.opts.canTask();
+                    }
+                    r.activate(&batch.plan, committed.head);
+                    try r.acknowledge(g.background.new, next_starts);
                     if (committed.notice_sealed) {
                         var notices = g.limits.announce.iterator();
                         while (notices.next()) |kind| r.limit_state.getPtr(kind).noticed = true;
@@ -1431,11 +1446,6 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                         r.limit_hit = strongest(g.limits.announce);
                     }
                     try r.observeLimits(false);
-                    if (committed.reset_auto) {
-                        r.rapid.reset(r.queue.watermark(r.io));
-                        r.armed = r.opts.canTask();
-                    }
-                    r.activate(&batch.plan, committed.head);
                     try r.reportCommit(committed);
                     if (g.background.new.len != 0) try r.report(.{ .bg_count = r.session.meta.pending_bg.len });
                     for (batch.results.items) |result| summary.include(result);
@@ -1506,8 +1516,8 @@ pub fn run(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     _ = try r.drainBackground();
 }
 
-/// Take leading steering without consuming a later control. Navigation must
-/// not discard steering that arrived before it at the end of a turn.
+/// Skip task windows but stop at other controls so navigation cannot
+/// discard steering that arrived before it at the end of a turn.
 pub fn takeSteering(r: *Runtime) !bool {
     while (r.queue.popCommandMatching(r.io, .steering)) |ev| {
         defer ev.release(r.gpa);
@@ -1544,46 +1554,77 @@ fn pollControls(r: *Runtime) !void {
     }
 }
 
-fn table(r: *Runtime) m.task.Table {
-    var out: m.task.Table = .{};
-    const ready = r.queue.readyTokens(r.io);
-    const staged = if (r.planning) |p| p.cancel else 0;
-    for (&r.slots, 0..) |*s, i| {
-        if (s.phase == .free) continue;
-        const finished = s.phase == .joined or (s.phase == .running and ready[i] != null and std.meta.eql(s.token, ready[i].?));
-        out.slots[i] = .{
-            .slot = @intCast(i),
-            .id = s.id,
-            .state = if (s.phase == .reserved) .staged else if (finished) .ready else if (s.stop.load(.acquire) or staged & bg.bit(i) != 0) .cancel_requested else .running,
-        };
-    }
-    return out;
+fn stateLocked(r: *Runtime, i: u32, s: *bg.Slot) m.task.Slot {
+    const finished = s.phase == .joined or (s.phase == .running and r.queue.readyLocked(s.token));
+    const staged = if (r.planning) |p| std.mem.findScalar(u32, p.cancel.items, i) != null else false;
+    return .{
+        .slot = i,
+        .id = s.id,
+        .progress = if (s.phase == .reserved) null else s.monitor.snapshot(r.io),
+        .state = if (s.phase == .reserved) .staged else if (finished) .ready else if (s.stop.load(.acquire) or staged) .cancel_requested else .running,
+    };
 }
 
-/// Owner-only, including synchronous restore. Never borrow a worker receipt.
+/// Only an invocation needs all the occupied slots. Observers use taskWindow.
+fn table(r: *Runtime, a: A) ![]const m.task.Slot {
+    const slots = try a.alloc(m.task.Slot, r.slots.order.items.len);
+    r.queue.mutex.lockUncancelable(r.io);
+    defer r.queue.mutex.unlock(r.io);
+    for (r.slots.order.items, slots) |i, *row| row.* = r.stateLocked(i, r.slots.get(i) orelse return error.EffectsUnknown);
+    return slots;
+}
+
+/// A task that can still deliver a result, regardless of the visible page.
+pub fn hasTask(r: *const Runtime, id: m.task.Id) bool {
+    return r.slots.ids.contains(id);
+}
+
 pub fn taskViews(r: *Runtime) TaskViews {
-    var out: TaskViews = @splat(null);
-    const live = r.table();
-    for (live.slots, &r.slots, 0..) |entry, *slot, i| if (entry) |item| {
-        var v = bg.TaskView.init(item.id, slot.spec.timeout_s);
-        v.state = switch (item.state) {
-            inline else => |tag| @field(@TypeOf(v.state), @tagName(tag)),
-        };
-        if (v.state != .staged) v.start_ms = slot.start_ms;
-        v.cancel_staged = v.state == .cancel_requested and !slot.stop.load(.acquire);
-        v.preview(slot.spec.command);
-        out[i] = v;
+    return r.taskWindow(0);
+}
+
+/// Owner-only. The rows expire on the next call. No worker receipt crosses this boundary.
+pub fn taskWindow(r: *Runtime, cursor: u32) TaskViews {
+    r.queue.mutex.lockUncancelable(r.io);
+    defer r.queue.mutex.unlock(r.io);
+    const version = r.slots.version + r.queue.completion_seq + r.archive_version.load(.acquire);
+    if (r.cached_tasks.version == version and r.cached_tasks.cursor == cursor) return r.cached_tasks;
+    const indices = r.slots.order.items[r.slots.lower(cursor)..];
+    const rows = r.task_rows[0..@min(indices.len, r.task_rows.len)];
+    const live = r.queue.expected.count() - r.queue.completed.count();
+    var cancelling = r.queue.cancelling;
+    if (r.planning) |p| for (p.cancel.items) |i| {
+        const s = r.slots.get(i) orelse continue;
+        if (!s.stop.load(.acquire) and !r.queue.readyLocked(s.token)) cancelling += 1;
     };
-    // Lost evidence and recovered registrations have no local clock or command.
-    for (r.session.meta.pending_bg) |p| {
-        const slot = &r.slots[p.slot];
-        if (r.session.local[p.slot]) |token| {
-            if ((slot.phase == .running or slot.phase == .joined) and std.meta.eql(token, slot.token) and
-                token.origin_head == p.origin_head and token.id.eql(m.BlobHash.of(p.id)) and token.branch.eql(m.BlobHash.of(p.branch))) continue;
-        }
-        out[p.slot] = bg.TaskView.init(p.id, p.timeout_s);
+    const ready = r.queue.completed.count() + r.slots.joined;
+    for (rows, indices[0..rows.len]) |*row, i| {
+        const e = r.slots.entries.get(i).?;
+        row.* = .{ .slot = i, .id = e.id, .timeout_s = e.timeout_s, .state = .unknown };
+        const s = e.run orelse continue;
+        const state = r.stateLocked(i, s);
+        row.progress = state.progress;
+        row.state = switch (state.state) {
+            inline else => |tag| @field(@TypeOf(row.state), @tagName(tag)),
+        };
+        if (row.state != .staged) row.start_ms = s.start_ms;
+        row.cancel_staged = row.state == .cancel_requested and !s.stop.load(.acquire);
+        row.preview(s.spec.command);
     }
-    return out;
+    const total = r.slots.order.items.len;
+    r.cached_tasks = .{
+        .version = version,
+        .cursor = cursor,
+        .next = if (indices.len > rows.len) indices[rows.len] else null,
+        .rows = rows,
+        .total = total,
+        .running = live - cancelling,
+        .cancel_requested = cancelling,
+        .ready = ready,
+        .unknown = r.slots.unknown,
+        .staged = total - live - ready - r.slots.unknown,
+    };
+    return r.cached_tasks;
 }
 
 fn endTurn(r: *Runtime, ended: *bool) void {
@@ -1593,7 +1634,12 @@ fn endTurn(r: *Runtime, ended: *bool) void {
 }
 
 fn refreshTasks(r: *Runtime) void {
-    if (r.observer.tasks) |f| f(r.observer.ptr.?, r.taskViews());
+    if (r.observer.tasks) |f| {
+        const view = r.taskViews();
+        if (view.version == r.reported_tasks) return;
+        r.reported_tasks = view.version;
+        f(r.observer.ptr.?, view);
+    }
 }
 
 fn accept(r: *Runtime, a: A, b: *Batch, h: Store.Handoff, result: m.ToolExec, cwd: []const u8) !?[]const u8 {
@@ -1602,10 +1648,7 @@ fn accept(r: *Runtime, a: A, b: *Batch, h: Store.Handoff, result: m.ToolExec, cw
     if (b.plan.inhibit) return "task operations discarded: /bg cancel all";
     if (result.state() != .ok) return "task operations discarded: Bash did not exit successfully";
     if (b.guard.origin == .background and r.pauseReason() != null) {
-        for (accepted.ops) |op| if (op.op == .watch) return if (r.session.meta.auto_tripped)
-            "task operations discarded: rapid exits"
-        else
-            "task operations discarded: auto budget exhausted";
+        for (accepted.ops) |op| if (op.op == .watch) return "task operations discarded: auto budget exhausted";
     }
     defer r.refreshTasks();
     try b.plan.accept(&r.slots, &r.session, accepted, b.shell, cwd);
@@ -1614,7 +1657,8 @@ fn accept(r: *Runtime, a: A, b: *Batch, h: Store.Handoff, result: m.ToolExec, cw
 
 /// No allocation or fallible observer between the Meta point and live ownership.
 fn activate(r: *Runtime, p: *bg.Plan, head: m.NodeId) void {
-    for (&r.slots, 0..) |*s, i| if (p.reserved & bg.bit(i) != 0) {
+    for (p.reserved.items) |i| {
+        const s = r.slots.get(i).?;
         r.slot_generation += 1;
         s.token = .{
             .generation = r.slot_generation,
@@ -1625,82 +1669,143 @@ fn activate(r: *Runtime, p: *bg.Plan, head: m.NodeId) void {
             .branch = m.BlobHash.of(r.session.meta.branch),
         };
         r.session.claim(s.token);
-    };
-    for (&r.slots, 0..) |*s, i| if (p.cancel & bg.bit(i) != 0) s.stop.store(true, .release);
-    for (&r.slots, 0..) |*s, i| if (p.reserved & bg.bit(i) != 0) s.launch(.{
-        .queue = &r.queue,
-        .base = r.base,
-        .private_env = r.opts.private_env,
-        .worker_env = r.opts.worker_env,
-        .host_env = r.childEnv(&s.child_env, r.elapsedMs()),
-        .wake = .{ .ptr = r.observer.ptr, .notifyIdle = r.observer.notifyIdle },
-    });
-    p.reserved = 0;
+    }
+    for (p.cancel.items) |i| r.stopTask(r.slots.get(i).?);
+    for (p.reserved.items) |i| {
+        const s = r.slots.get(i).?;
+        s.launch(.{
+            .policy = r.opts.background,
+            .budget = &r.live_saved,
+            .changed = &r.archive_version,
+            .startup = &r.startup,
+            .queue = &r.queue,
+            .base = r.base,
+            .private_env = r.opts.private_env,
+            .worker_env = r.opts.worker_env,
+            .host_env = r.childEnv(&s.child_env, r.elapsedMs()),
+            .wake = .{ .ptr = r.observer.ptr, .notifyIdle = r.observer.notifyIdle },
+        });
+    }
+    if (p.reserved.items.len != 0) r.slots.version += 1;
+    p.reserved.clearRetainingCapacity();
+    p.discard(&r.slots);
     r.refreshTasks();
+}
+
+/// Freeze once per logical request, not on transport retry. Settlement
+/// still carries these facts even if this request omits or loses a notice.
+fn archiveNotices(r: *Runtime, a: A) ![]const m.task.LiveNotice {
+    var notices: std.ArrayList(m.task.LiveNotice) = .empty;
+    for (r.slots.order.items) |i| {
+        const s = r.slots.get(i) orelse continue;
+        if (s.phase != .running or s.reported) continue;
+        const p = s.monitor.snapshot(r.io);
+        if (p.cut == null and p.archive_error == null) continue;
+        try notices.append(a, .{ .id = s.id, .progress = p });
+        s.reported = true;
+    }
+    return notices.items;
+}
+
+fn backgroundFacts(r: *Runtime) m.task.Facts {
+    const memory = exec.memory.sample(r.io);
+    return .{ .memory = memory, .running = @intCast(r.queue.runningCount(r.io)) };
+}
+
+/// Copy start outcomes before drainBackground can retire a fast worker. IDs
+/// are owned by the next logical request, not the worker or attempt arena.
+fn acknowledge(r: *Runtime, registrations: []const Store.Registration, starts: []m.task.Start) !void {
+    if (starts.len == 0) return;
+    for (registrations, starts) |reg, *start| {
+        const s = r.slots.get(reg.slot).?;
+        while (true) {
+            const spawned = r.queue.awaitStart(r.io, s.token, r.target == null) orelse {
+                try r.pollControls();
+                continue;
+            };
+            if (!spawned) {
+                const failure = s.result.?;
+                start.cause = failure.cause orelse "cancelled";
+                start.headroom = failure.headroom;
+            }
+            break;
+        }
+    }
+    const sample = r.backgroundFacts();
+    for (registrations, starts) |reg, *start| {
+        start.facts = sample;
+        r.slots.get(reg.slot).?.start = sample;
+    }
 }
 
 /// The only publication path for completions. Deliberately never starts a turn.
 pub fn drainBackground(r: *Runtime) !bool {
-    if (r.session.active) return false;
+    if (r.session.active or r.session.meta.intents.len != 0) return false;
     errdefer r.disarm();
     var changed = false;
     while (true) {
-        const completions = r.queue.collect(r.io);
-        var receipts: [4]Store.Settlement = undefined;
-        var exits: [4]RapidWindow.Exit = undefined;
+        if (r.queue.readyCount(r.io) == 0 and r.slots.joined == 0) return changed;
+        var ar = std.heap.ArenaAllocator.init(r.gpa);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const count = r.slots.order.items.len;
+        const stamps = try a.alloc(Mail.Completion, count);
+        const receipts = try a.alloc(Store.Settlement, count);
         var reportable = false;
-        var lost: u4 = 0;
+        var lost = false;
         var n: usize = 0;
-        for (&r.slots, completions) |*s, completion| {
-            if (completion) |stamp| {
-                const t = stamp.token;
-                std.debug.assert(s.phase == .running and std.meta.eql(t, s.token));
-                s.completed_ms = stamp.ms;
-                s.completion_seq = stamp.seq;
-                s.awaitWorker();
-                s.phase = .joined;
-                if (s.result == null) {
-                    r.session.local[t.slot] = null;
-                    s.free(); // The only remaining evidence is the durable pending ID.
-                    lost |= bg.bit(t.slot);
-                }
+        for (r.queue.collect(r.io, r.gpa, stamps)) |stamp| {
+            const t = stamp.token;
+            const s = r.slots.get(t.slot).?;
+            std.debug.assert(s.phase == .running and std.meta.eql(t, s.token));
+            s.awaitWorker();
+            s.phase = .joined;
+            r.slots.joined += 1;
+            if (s.result == null) {
+                _ = r.session.local.remove(t.slot);
+                r.slots.release(t.slot, true);
+                lost = true;
             }
+        }
+        for (r.slots.order.items) |i| {
+            const s = r.slots.get(i) orelse continue;
             if (s.phase == .joined and s.result != null) {
                 const result = s.result.?;
                 receipts[n] = .{ .token = s.token, .result = result };
-                exits[n] = .{
-                    .id = s.token.id,
-                    .ms = s.completed_ms,
-                    .seq = s.completion_seq,
-                    .duration_ms = result.duration_ms,
-                    .status = result.status,
-                };
                 if (result.status != .cancelled) reportable = true;
                 n += 1;
             }
         }
         // Consume every collected token before returning. Real receipts stay
         // joined, even if another slot in this drain has lost its evidence.
-        if (lost != 0 or n != 0) r.refreshTasks();
-        if (lost != 0) {
+        if (lost or n != 0) r.refreshTasks();
+        if (lost) {
             r.disarm();
             r.clearInputs();
             try r.set(.{ .@"error" = .{ .msg = "EffectsUnknown: verify before /ack-effects" } });
             try r.report(.{ .steering_count = 0 });
-            for (r.session.meta.pending_bg) |p| if (lost & bg.bit(p.slot) != 0) {
+            for (r.session.meta.pending_bg) |p| if (r.session.local.get(p.slot) == null) {
                 try r.report(.{ .effects_unknown = .{ .intents = r.session.meta.intents.len, .bg_id = p.id } });
             };
             return error.EffectsUnknown;
         }
         if (n == 0) return changed;
+        // A retry may include both retained receipts and new completions.
+        // Only the latter need a sample; keep facts stable across write faults.
+        var sample: ?m.task.Facts = null;
+        for (receipts[0..n]) |*receipt| {
+            if (receipt.result.finish != null) continue;
+            if (sample == null) sample = r.backgroundFacts();
+            const slot = r.slots.get(receipt.token.slot).?;
+            receipt.result.start = slot.start;
+            receipt.result.finish = sample;
+            slot.result = receipt.result;
+        }
         const prior = r.session.meta.head;
-        var rapid = r.rapid;
-        const trip = !r.session.meta.auto_tripped and rapid.feed(exits[0..n]);
-        const budget = try r.session.commitBackground(receipts[0..n], trip);
+        const budget = try r.session.commitBackground(receipts[0..n]);
         r.link.reset();
-        r.rapid = rapid;
         const pause = r.pauseReason();
-        const notify = trip or (r.armed and reportable);
+        const notify = r.armed and reportable;
         if (pause != null) {
             r.disarm();
         } else if (r.opts.canTask() and r.armed and reportable) {
@@ -1715,7 +1820,8 @@ pub fn drainBackground(r: *Runtime) !bool {
         }
         changed = true;
         r.budget = budget.configured(r.opts.context_window, r.opts.context_budget);
-        for (receipts[0..n]) |entry| r.slots[entry.token.slot].free();
+        for (receipts[0..n]) |entry| r.slots.release(entry.token.slot, false);
+        r.slots.compact();
         r.refreshTasks();
         const nodes = r.session.tree().nodes;
         try r.report(.{ .bg_count = r.session.meta.pending_bg.len });
@@ -1725,20 +1831,24 @@ pub fn drainBackground(r: *Runtime) !bool {
         if (pause) |why| {
             if (notify and (r.session.meta.status == .idle or r.session.meta.status == .done)) {
                 try r.set(.{ .blocked = .{ .kind = .question, .msg = why } });
-            } else if (notify or r.session.meta.auto_tripped) try r.report(.{ .diagnostic = why });
+            } else if (notify) try r.report(.{ .diagnostic = why });
         }
     }
 }
 
 pub fn shutdownBackground(r: *Runtime) !void {
     r.disarm();
-    for (&r.slots) |*s| if (s.phase == .running) s.stop.store(true, .release);
+    for (r.slots.order.items) |i| if (r.slots.get(i)) |s| {
+        if (s.phase == .running) r.stopTask(s);
+    };
     r.refreshTasks();
-    for (&r.slots) |*s| if (s.phase == .running) s.awaitWorker();
+    for (r.slots.order.items) |i| if (r.slots.get(i)) |s| {
+        if (s.phase == .running) s.awaitWorker();
+    };
     // Never assume an open guard has been reconciled during an error shutdown.
-    if (r.session.active) {
-        for (&r.slots) |*s| if (s.phase == .running) {
-            s.phase = .joined;
+    if (r.session.active or r.session.meta.intents.len != 0) {
+        for (r.slots.order.items) |i| if (r.slots.get(i)) |s| {
+            if (s.phase == .running) s.phase = .joined;
         };
         r.refreshTasks();
         if (r.session.meta.pending_bg.len != 0) return error.EffectsUnknown;
@@ -1752,44 +1862,69 @@ fn backgroundCommand(r: *Runtime, op: Mail.Background) !void {
     var ar = std.heap.ArenaAllocator.init(r.gpa);
     defer ar.deinit();
     const a = ar.allocator();
-    const view = r.table();
     if (op == .list) {
+        const view = r.taskViews();
         var list: std.ArrayList(u8) = .empty;
-        const reserved = if (r.planning) |p| @popCount(p.reserved) else 0;
-        try list.print(a, "bg {d}/4 · {s}", .{ r.session.meta.pending_bg.len + reserved, r.session.meta.branch });
-        for (r.session.meta.pending_bg) |p| if (r.session.local[p.slot] == null) try list.print(a, "\n{s}", .{try m.feedback.unknownBackground(a, p.id)});
-        for (view.slots, &r.slots) |item, *s| if (item) |v| {
+        try list.print(a, "bg {d} tasks · {s}", .{ view.total, r.session.meta.branch });
+        if (r.opts.background.max_tasks != 0) try list.print(a, " · background.max_tasks={d}", .{r.opts.background.max_tasks});
+        try list.print(a, " · running: {d}", .{view.running + view.cancel_requested});
+        for (view.rows) |v| {
+            const id = try v.id.text(a);
+            if (v.state == .unknown) {
+                try list.print(a, "\n{s}", .{try m.feedback.unknownBackground(a, id)});
+                continue;
+            }
+            const s = r.slots.get(v.slot).?;
             const staged = v.state == .staged;
             const elapsed = if (staged) 0 else @max(0, Io.Clock.awake.now(r.io).toMilliseconds() - s.start_ms);
-            try list.print(a, "\nslot {d} {s} {t} · origin #{d} · {d}ms · archive pending", .{ v.slot, v.id, v.state, @backingInt(if (staged) r.session.meta.head else s.token.origin_head), elapsed });
-        };
+            try list.print(a, "\nslot {d} {s} {t} · origin #{d} · {d}ms · {s}", .{ v.slot, id, v.state, @backingInt(if (staged) r.session.meta.head else s.token.origin_head), elapsed, if (v.progress) |p| try m.feedback.archiveStatus(a, p) else "archive pending" });
+            if (v.progress) |p| try list.print(a, " · {s}", .{if (p.hasArchive()) s.path else "no archive"});
+        }
+        if (view.next != null) try list.print(a, "\n+{d}", .{view.total - view.rows.len});
         for (try r.recent(a)) |res| try list.print(a, "\n{s}", .{try m.feedback.background(a, res)});
-        return r.report(.{ .bg_list = list.items });
+        return r.report(.{ .bg_list = .{ .text = list.items } });
     }
     if (r.session.unknown()) return error.EffectsUnknown;
-    const id = if (op == .cancel) try op.cancel.text(a) else null;
-    var mask: u4 = 0;
-    var found = false;
-    errdefer r.refreshTasks(); // staged revocations survive a later markCancel failure
+    const one = if (op == .cancel) r.slots.ids.get(op.cancel) orelse return r.report(.{ .bg_list = .{ .text = bg_note.not_found } }) else null;
+    errdefer r.refreshTasks();
     if (op == .all) if (r.planning) |p| {
         p.inhibit = true;
     };
-    for (view.slots, &r.slots, 0..) |item, *s, i| if (item) |v| {
-        if (id != null and !std.mem.eql(u8, id.?, v.id)) continue;
-        found = true;
+    const indices: []const u32 = if (one) |i| try a.dupe(u32, &.{i}) else try a.dupe(u32, r.slots.order.items);
+    var cancel: std.ArrayList(u32) = .empty;
+    var revoked: std.ArrayList(m.task.Id) = .empty;
+    for (indices) |i| {
+        const s = r.slots.get(i).?;
+        r.queue.mutex.lockUncancelable(r.io);
+        const v = r.stateLocked(i, s);
+        r.queue.mutex.unlock(r.io);
         switch (v.state) {
-            .staged => r.planning.?.revoke(s, i),
-            .ready => if (id != null) return r.report(.{ .bg_list = bg_note.finished }),
-            .running, .cancel_requested => mask |= bg.bit(i),
+            .staged => {
+                try revoked.append(a, r.slots.entries.get(i).?.id);
+                r.planning.?.revoke(&r.slots, i);
+            },
+            .ready => if (one != null) return r.report(.{ .bg_list = .{ .text = bg_note.finished } }),
+            .running, .cancel_requested => try cancel.append(a, i),
         }
-    };
-    if (id != null and !found) return r.report(.{ .bg_list = bg_note.not_found });
-    if (mask != 0) {
-        try r.session.markCancel(mask);
-        for (&r.slots, 0..) |*s, i| if (mask & bg.bit(i) != 0) s.stop.store(true, .release);
+    }
+    const waiting = try a.alloc(m.task.Id, cancel.items.len);
+    if (cancel.items.len != 0) {
+        try r.session.markCancel(cancel.items);
+        for (cancel.items, waiting) |i, *id| {
+            const entry = r.slots.entries.get(i).?;
+            id.* = entry.id;
+            r.stopTask(entry.run.?);
+        }
     }
     r.refreshTasks();
-    try r.report(.{ .bg_list = bg_note.requested });
+    try r.report(.{ .bg_list = .{ .text = bg_note.requested, .waiting = waiting, .revoked = revoked.items } });
+}
+
+fn stopTask(r: *Runtime, s: *bg.Slot) void {
+    r.queue.cancellingTask(r.io, s.token, true);
+    s.stop.store(true, .release);
+    s.bg.wake.set(r.io);
+    r.slots.version += 1;
 }
 
 pub fn recent(r: *Runtime, a: A) ![]const m.BackgroundResult {
@@ -2977,24 +3112,27 @@ test "saturated mailbox delivers coalesced cancel and rejects ABA on slot reuse"
         .origin_head = @fromBackingInt(2),
         .branch = m.BlobHash.of("main"),
     };
+    try q.reserve(t.io, t.allocator, 1);
     q.expect(t.io, token);
     try t.expect(q.hasPendingWork(t.io));
     try t.expect(q.complete(t.io, token));
-    const stamp = q.completed[1];
-    try t.expect(q.complete(t.io, token));
-    try t.expectEqual(stamp, q.completed[1]);
+    const stamp = q.watermark(t.io);
+    try t.expect(!q.complete(t.io, token));
+    try t.expectEqual(stamp, q.watermark(t.io));
     try t.expectEqual(1, q.watermark(t.io));
-    const first = q.collect(t.io)[1].?;
+    var buf: [1]Mail.Completion = undefined;
+    const first = q.collect(t.io, t.allocator, &buf)[0];
     try t.expectEqual(token, first.token);
     try t.expectEqual(1, first.seq);
     const old = token;
     token.generation += 1;
+    try q.reserve(t.io, t.allocator, 1);
     q.expect(t.io, token);
     try t.expect(!q.complete(t.io, old));
     try t.expectEqual(1, q.watermark(t.io));
-    try t.expectEqual(0, q.readyMask(t.io));
+    try t.expectEqual(0, q.readyCount(t.io));
     try t.expect(q.complete(t.io, token));
-    try t.expectEqual(2, q.readyMask(t.io));
+    try t.expectEqual(1, q.readyCount(t.io));
     try t.expectEqual(256, q.len);
     const stop: Mail.Event = .{ .key = key, .data = .{ .command = .cancel } };
     try q.post(t.io, t.allocator, stop);
@@ -3008,11 +3146,11 @@ test "saturated mailbox delivers coalesced cancel and rejects ABA on slot reuse"
     q.clear(t.io, t.allocator);
     try t.expect(q.popCommand(t.io) == null);
     try t.expect(q.hasPendingWork(t.io)); // still has a completion, no commands
-    _ = q.collect(t.io);
+    _ = q.collect(t.io, t.allocator, &buf);
     try t.expect(!q.hasPendingWork(t.io));
 }
 
-test "four workers join through a saturated mailbox and invalidate the prefix before observer failure" {
+test "five workers join through a saturated mailbox and invalidate the prefix before observer failure" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -3052,20 +3190,25 @@ test "four workers join through a saturated mailbox and invalidate the prefix be
     });
     defer r.deinit();
     const key: Mail.Key = .{ .epoch = .initial, .attempt = 1 };
-    for (0..254) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .cancel } });
+    // Fill with deferred controls: live cancellation is now serviced while
+    // the owner waits for start acknowledgments and would free a cell.
+    r.queue.defer_navigation = true;
+    for (0..254) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .clear } });
     for (0..2) |_| try r.queue.post(t.io, t.allocator, .{ .key = key, .data = .{ .ended = .model } });
     r.opts.limits.max_turns = 2;
+    r.opts.background.archive_max = 64 * 1024 * 1024;
     try testWatches(&r, &.{
         "[[ $HANU_API_KEY_ENV == HANU_WORKER_KEY && $HANU_WORKER_KEY == distinct && -z ${PRIVATE+x} && -d $HANU_AGENT_LEDGER && ${#HANU_AGENT_RUN} == 32 && $HANU_MAX_TURNS == 2 ]] || exit 1; printf '%s' \"$HANU_TASK_STATE$HANU_CONTEXT_FILE$HANU_TODO_FILE$HANU_TASK_STAGING$KEPT\"; cd /tmp; export KEPT=changed",
         "dd if=/dev/zero bs=1048576 count=65 2>/dev/null",
         "exit 7",
         "kill -TERM $$",
+        "exit 9",
     });
     r.link.previous = try t.allocator.dupe(u8, "previous");
-    for (&r.slots) |*s| s.awaitWorker();
-    try t.expectEqual(4, trace.wakeups.load(.acquire));
-    try t.expectEqual(15, r.queue.readyMask(t.io));
-    try t.expectEqual(4, r.session.meta.pending_bg.len);
+    for (r.slots.order.items) |i| r.slots.get(i).?.awaitWorker();
+    try t.expectEqual(5, trace.wakeups.load(.acquire));
+    try t.expectEqual(5, r.queue.readyCount(t.io));
+    try t.expectEqual(5, r.session.meta.pending_bg.len);
     try t.expectError(error.ObserverFailed, r.drainBackground());
     try t.expect(r.link.previous == null);
     try t.expectEqual(0, r.session.meta.pending_bg.len);
@@ -3077,7 +3220,8 @@ test "four workers join through a saturated mailbox and invalidate the prefix be
     try t.expectEqualStrings("/", snapshot.shell.cwd);
     try t.expect(snapshot.shell.env_delta.len == 0 and snapshot.budget.usage.turn == 1);
     const results = snapshot.background;
-    try t.expectEqual(4, results.len);
+    try t.expectEqual(5, results.len);
+    try t.expectEqual(9, results[4].exit_code.?);
     try t.expectEqualStrings("small", try tmp.dir.readFileAlloc(t.io, results[0].archive.?, a, .unlimited));
     try t.expectEqual(65 * 1024 * 1024, results[1].observed_bytes);
     try t.expectEqual(64 * 1024 * 1024, results[1].saved_bytes);
@@ -3147,7 +3291,7 @@ test "clear posted during tool commit reaches the owner before a second SSE requ
     try t.expectEqual(0, try std.posix.poll(&fds, 0));
 }
 
-test "a tool continuation does not end the turn; the turn ends before done and the final task refresh" {
+test "a tool continuation does not end the turn; the turn ends before done without duplicating an unchanged task view" {
     const t = std.testing;
     const item =
         \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"true\"}"}
@@ -3205,7 +3349,8 @@ test "a tool continuation does not end the turn; the turn ends before done and t
     try t.expectEqual(1, std.mem.count(u8, seen, "e"));
     try t.expect(std.mem.lastIndexOfScalar(u8, seen, 'c').? < std.mem.indexOfScalar(u8, seen, 'd').?);
     // The TUI can receive Ctrl-C as soon as the observer publishes done.
-    try t.expectEqualStrings("edt", seen[seen.len - 3 ..]);
+    try t.expectEqualStrings("ed", seen[seen.len - 2 ..]);
+    try t.expectEqual(1, std.mem.count(u8, seen, "t"));
 }
 
 pub fn testWatches(r: *Runtime, commands: []const []const u8) !void {
@@ -3220,7 +3365,7 @@ pub fn testWatches(r: *Runtime, commands: []const []const u8) !void {
         .tx = "0123456789abcdef0123456789abcdef",
         .epoch = @backingInt(g.epoch),
         .call = 1,
-        .capacity = 4,
+        .capacity = m.task.capacity,
         .remaining_ops = 64,
         .slots = &.{},
     };
@@ -3235,13 +3380,23 @@ pub fn testWatches(r: *Runtime, commands: []const []const u8) !void {
     defer plan.discard(&r.slots);
     var shell = g.snapshot.shell;
     shell.env_delta = &.{.{ .key = "KEPT", .value = try a.dupe(u8, "small") }};
-    try plan.accept(&r.slots, &r.session, .{ .table = try m.task.fold(s, staged), .ops = ops }, shell, try a.dupe(u8, shell.cwd));
+    try plan.accept(&r.slots, &r.session, .{ .table = try m.task.fold(a, s, staged), .ops = ops }, shell, try a.dupe(u8, shell.cwd));
     const call_id = try a.print("register-{d}", .{s.epoch});
-    var regs: [4]Store.Registration = undefined;
-    g.background = plan.delta(&r.slots, &regs);
+    g.background = try plan.delta(a, &r.slots);
+    try r.queue.reserve(r.io, r.gpa, g.background.new.len);
     try r.session.markIntent(g, .{ .call_id = call_id });
     const reg = try r.session.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = call_id, .args = .{ .command = "register" } }} } }, .{ .tool_exec = .{ .call_id = call_id, .exit_code = 0 } } }, 0);
     r.activate(&plan, reg.head);
+    const starts = try a.alloc(m.task.Start, ops.len);
+    for (starts, ops) |*dst, op| dst.* = .{ .id = op.id };
+    try r.acknowledge(g.background.new, starts);
+    for (starts, g.background.new) |start, registration| {
+        const retained = r.slots.get(registration.slot).?.start;
+        try std.testing.expectEqualDeep(retained, start.facts);
+        const notice = try m.feedback.backgroundStart(a, start);
+        try std.testing.expect(std.mem.startsWith(u8, notice, "[background_start] "));
+        try std.testing.expect(std.mem.find(u8, notice, try a.print("\nrunning: {d}\nmemory: ", .{retained.?.running})) != null);
+    }
 }
 
 test "background Bash inherits the timeout remaining at launch" {
@@ -3264,7 +3419,7 @@ test "background Bash inherits the timeout remaining at launch" {
     r.started_ms = 0;
     r.opts.limits.timeout_ms = 30000;
     try testWatches(&r, &.{"printf '%s' \"$HANU_TIMEOUT\""});
-    const slot = &r.slots[0];
+    const slot = r.slots.get(0).?;
     slot.awaitWorker();
     try t.expectEqual(0, slot.result.?.exit_code.?);
     var buf: [32]u8 = undefined;
@@ -3281,15 +3436,15 @@ test "lost background evidence frees joined storage but retains unknown until hu
     var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
     defer r.deinit();
     try testWatches(&r, &.{"true"});
-    const slot = &r.slots[0];
+    const slot = r.slots.get(0).?;
     slot.awaitWorker();
     try t.expect(slot.result.?.status == .exited);
     slot.result = null; // Model loss of post-spawn evidence, after the real worker joined.
     try r.command(.{ .steer = "stale" });
     const head = r.session.meta.head;
     try t.expectError(error.EffectsUnknown, r.drainBackground());
-    try t.expectEqual(.free, slot.phase);
-    try t.expect(r.session.unknown() and r.session.local[0] == null and r.steered == 0);
+    try t.expect(r.slots.get(0) == null);
+    try t.expect(r.session.unknown() and r.session.local.get(0) == null and r.steered == 0);
     try t.expectEqual(.@"error", r.session.meta.status);
     try t.expectEqual(1, r.session.meta.pending_bg.len);
     try t.expectError(error.EffectsUnknown, r.command(.{ .steer = "late" }));
@@ -3313,29 +3468,36 @@ test "failed settlement retains joined receipt; spawn_failed publishes and slot 
     defer env.deinit();
     var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
     defer r.deinit();
-    const slot = &r.slots[0];
     try testWatches(&r, &.{"true"}); // no PATH, no executable
+    var slot = r.slots.get(0).?;
     slot.awaitWorker();
     const token = slot.token;
     try t.expectEqual(.spawn_failed, slot.result.?.status);
+    const failure = try m.feedback.background(t.allocator, slot.result.?);
+    defer t.allocator.free(failure);
+    try t.expect(std.mem.find(u8, failure, "NoExecutable") != null);
+    try t.expect(std.mem.endsWith(u8, failure, "running: unknown\nmemory: unknown"));
     slot.result.?.exit_code = 7;
     try t.expectError(error.InvalidBackground, r.drainBackground());
     try t.expectEqual(.joined, slot.phase);
-    try t.expectEqual(0, r.rapid.len); // a rejected batch cannot advance the window
-    try t.expectEqual(0, r.queue.readyMask(t.io));
-    try t.expect(r.session.meta.pending_bg.len == 1 and std.meta.eql(token, r.session.local[0].?));
+    try t.expect(slot.result.?.finish != null);
+    const sampled = slot.result.?.finish;
+    try t.expectEqual(0, r.queue.readyCount(t.io));
+    try t.expect(r.session.meta.pending_bg.len == 1 and std.meta.eql(token, r.session.local.get(0).?));
     try t.expectError(error.TurnActive, r.session.acknowledgeEffects());
     slot.result.?.exit_code = null;
     try t.expect(try r.drainBackground());
     try t.expectEqual(.spawn_failed, (try r.session.tree().get(r.session.meta.head)).kind.background_result.status);
-    try t.expect(slot.phase == .free and r.session.meta.pending_bg.len == 0);
+    try t.expectEqualDeep(sampled, (try r.session.tree().get(r.session.meta.head)).kind.background_result.finish);
+    try t.expect(r.slots.get(0) == null and r.session.meta.pending_bg.len == 0);
     try env.put("PATH", t.environ.getPosix("PATH").?);
     try testWatches(&r, &.{"exit 0"});
+    slot = r.slots.get(0).?;
     try t.expect(slot.token.generation > token.generation);
     slot.awaitWorker();
     try t.expect(try r.drainBackground());
     try t.expectEqual(.exited, (try r.session.tree().get(r.session.meta.head)).kind.background_result.status);
-    try t.expect(slot.phase == .free and r.session.meta.pending_bg.len == 0);
+    try t.expect(r.slots.get(0) == null and r.session.meta.pending_bg.len == 0);
 }
 
 test "background leader exit preserves code and cleans same-group descendants with or without pipes" {
@@ -3352,8 +3514,8 @@ test "background leader exit preserves code and cleans same-group descendants wi
     defer r.deinit();
     for ([_][]const u8{ "sleep 30 & echo $! > pid; exit 0", "trap '' TERM; sleep 30 >/dev/null 2>&1 & echo $! > pid; exit 0" }) |cmd| {
         try testWatches(&r, &.{cmd});
-        r.slots[0].awaitWorker();
-        const receipt = r.slots[0].result.?;
+        r.slots.get(0).?.awaitWorker();
+        const receipt = r.slots.get(0).?.result.?;
         try t.expectEqual(.exited, receipt.status);
         try t.expectEqual(0, receipt.exit_code.?);
         var buf: [64]u8 = undefined;
@@ -3388,65 +3550,21 @@ test "only a net task plan earns the interruption discard notice" {
     var notices: usize = 0;
     var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{ .ptr = &notices, .receive = Notices.observe });
     defer r.deinit();
-    for ([_]u4{ 0, 1 }) |cancel| {
+    for (0..2) |cancel| {
         const g = try r.session.begin(a, .human);
         var b: Batch = .{
             .guard = g,
             .shell = g.snapshot.shell,
-            .plan = .{ .cancel = cancel },
+
             .planned = &.{.{ .call_id = "tool", .args = .{ .command = "true" } }},
         };
         try r.session.markIntent(g, .{ .call_id = "tool" });
         try b.results.append(a, .{ .call_id = "tool", .exit_code = 0 });
+        if (cancel != 0) try b.plan.cancel.append(a, 0);
         try r.command(.cancel);
         try t.expectError(error.Reconciled, r.reconcileTo(r.takeTarget().?, &b));
         try t.expectEqual(@as(usize, cancel), notices);
     }
-}
-
-test "rapid window exact boundaries, distinct completions, late batches and reset" {
-    const t = std.testing;
-    const Exit = RapidWindow.Exit;
-    const batch = [_]Exit{
-        .{ .ms = 10_000, .seq = 3, .duration_ms = 2000, .id = m.BlobHash.of("c"), .status = .exited },
-        .{ .ms = 0, .seq = 1, .duration_ms = 2000, .id = m.BlobHash.of("a"), .status = .timeout },
-        .{ .ms = 5000, .seq = 2, .duration_ms = 2000, .id = m.BlobHash.of("b"), .status = .signaled },
-    };
-    var w: RapidWindow = .{};
-    var events = batch;
-    try t.expect(!w.feed(events[1..]));
-    var candidate = batch[0];
-    candidate.status = .cancelled;
-    try t.expect(!w.feed((&candidate)[0..1]));
-    candidate = batch[0];
-    candidate.id = batch[1].id;
-    try t.expect(!w.feed((&candidate)[0..1]));
-    candidate = batch[0];
-    candidate.duration_ms = 2001;
-    try t.expect(!w.feed((&candidate)[0..1]));
-    try t.expect(w.feed(events[0..1]));
-    w.reset(0);
-    events[0].ms = 10_001;
-    try t.expect(!w.feed(&events));
-    var next = [_]Exit{.{
-        .id = m.BlobHash.of("fourth"),
-        .ms = 14_999,
-        .seq = 4,
-        .duration_ms = 0,
-        .status = .spawn_failed,
-    }};
-    try t.expect(w.feed(&next));
-    w.reset(1);
-    events = batch;
-    try t.expect(!w.feed(&events)); // late ms=0 belongs to the previous cycle
-    try t.expect(w.feed(&next));
-    w.reset(0);
-    next[0].ms = 30_000; // The first three trip even if the latest three would not.
-    var four = next ++ batch;
-    try t.expect(w.feed(&four));
-    w.reset(0);
-    for (&four) |*e| e.status = .spawn_failed;
-    try t.expect(w.feed(&four));
 }
 
 test "resume is disarmed even with an unconsumed result on the published head" {
@@ -3462,7 +3580,7 @@ test "resume is disarmed even with an unconsumed result on the published head" {
         defer r.deinit();
         r.armed = true;
         try testWatches(&r, &.{"true"});
-        r.slots[0].awaitWorker();
+        r.slots.get(0).?.awaitWorker();
         try t.expect(try r.drainBackground());
         try t.expect(r.canAutoWake());
         hint = r.pending_wake.?;
@@ -3495,14 +3613,14 @@ test "cancelled batch publishes but cannot wake; cancel and segment disarm late 
     r.armed = true;
     try testWatches(&r, &.{"sleep 60"});
     try r.command(.{ .bg = .all });
-    r.slots[0].awaitWorker();
+    r.slots.get(0).?.awaitWorker();
     try t.expect(try r.drainBackground());
     try t.expectEqual(.cancelled, (try r.session.tree().get(r.session.meta.head)).kind.background_result.status);
     try t.expect(r.armed and r.pending_wake == null and !r.canAutoWake());
     for ([_]Command{ .cancel, .segment }) |cmd| {
         r.armed = true;
         try testWatches(&r, &.{"true"});
-        r.slots[0].awaitWorker();
+        r.slots.get(0).?.awaitWorker();
         try r.post(cmd);
         try r.drainCommands();
         try t.expect(!r.armed and r.pending_wake == null and r.session.meta.pending_bg.len == 0);
@@ -3534,7 +3652,7 @@ const AutoTrace = struct {
                     .steer => try r.post(.{ .steer = "hi\u{3000}there" }),
                     .foreground => {
                         try r.session.dir.writeFile(r.io, .{ .sub_path = "finish", .data = "" });
-                        r.slots[0].awaitWorker(); // pending while the foreground guard is active
+                        r.slots.get(0).?.awaitWorker(); // pending while the foreground guard is active
                     },
                     else => {},
                 };
@@ -3589,7 +3707,7 @@ fn exerciseAuto(scenario: AutoCase) !void {
     r.armed = true;
     try testWatches(&r, &.{if (scenario == .foreground) "while [[ ! -e finish ]]; do sleep .01; done" else "true"});
     if (scenario != .foreground) {
-        r.slots[0].awaitWorker();
+        r.slots.get(0).?.awaitWorker();
         try t.expect(try r.drainBackground());
         try t.expect(r.canAutoWake());
     }
@@ -3610,7 +3728,7 @@ fn exerciseAuto(scenario: AutoCase) !void {
         return;
     }
     const replay = bodies[@intFromBool(scenario == .foreground)];
-    try t.expectEqual(1, std.mem.count(u8, replay, "\"role\":\"developer\""));
+    try t.expectEqual(2, std.mem.count(u8, replay, "\"role\":\"developer\""));
     try t.expectEqual(@as(usize, @intFromBool(foreground)), std.mem.count(u8, replay, "\"role\":\"user\""));
     const wire = try std.json.parseFromSliceLeaky(struct { instructions: []const u8 }, a, replay, .{ .ignore_unknown_fields = true });
     try t.expect((try r.session.tree().get(.root)).kind.session_init.prompt_hash.eql(m.BlobHash.of(wire.instructions)));
@@ -3640,7 +3758,7 @@ fn exerciseAuto(scenario: AutoCase) !void {
         .steer => {
             try t.expectEqualSlices(u8, &.{ 1, 1 }, trace.debits[0..trace.attempts]);
             try t.expect(std.mem.find(u8, bodies[1], "hi\u{3000}there") != null);
-            try t.expect(r.armed and r.session.meta.auto_used == 0 and r.rapid.len == 0);
+            try t.expect(r.armed and r.session.meta.auto_used == 0);
             try t.expectEqual(1, trace.users);
         },
         .human, .foreground => {
@@ -3667,112 +3785,6 @@ test "steering owns the next request; human and foreground tool snapshots consum
     try exerciseAuto(.foreground);
 }
 
-test "pre-Guard settlement catches third rapid exit in control callback before debit" {
-    const t = std.testing;
-    const Trace = struct {
-        r: *Runtime,
-        sends: usize = 0,
-        released: bool = false,
-
-        fn receive(ptr: *anyopaque, e: Report) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            const r = self.r;
-            switch (e) {
-                .bg_list => {
-                    try t.expect(!r.session.active and r.queue.readyMask(r.io) == 0);
-                    try r.session.dir.writeFile(r.io, .{ .sub_path = "finish", .data = "" });
-                    r.slots[2].awaitWorker();
-                    try t.expectEqual(4, r.queue.readyMask(r.io));
-                    self.released = true;
-                },
-                .connecting => {
-                    self.sends += 1;
-                    return error.UnexpectedSend;
-                },
-                else => {},
-            }
-        }
-    };
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    var env = std.process.Environ.Map.init(a);
-    try env.put("PATH", t.environ.getPosix("PATH").?);
-    var opts = test_advisor;
-    opts.link.key = "fixture";
-    var r = try init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), opts, false, .{});
-    defer r.deinit();
-    r.armed = true;
-    try testWatches(&r, &.{ "true", "exit 1", "until test -e finish; do sleep .01; done" });
-    for (r.slots[0..2]) |*slot| slot.awaitWorker();
-    try t.expect(try r.drainBackground());
-    try t.expect(r.canAutoWake() and r.rapid.len == 2 and !r.session.meta.auto_tripped);
-    const prior = r.session.meta.head;
-    var trace: Trace = .{ .r = &r };
-    r.observer = .{ .ptr = &trace, .receive = Trace.receive };
-    try r.post(.{ .bg = .list });
-    const result = r.run(.background, null);
-    try t.expect(trace.released);
-    try t.expectEqual(0, r.session.meta.auto_used);
-    try result;
-    try t.expectEqual(0, r.fence.serial.load(.acquire));
-    try t.expectEqual(0, trace.sends);
-    try t.expect(!r.armed and r.pending_wake == null);
-    const disk = try std.json.parseFromSliceLeaky(Store.Meta, a, try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited), .{});
-    try t.expect(disk.auto_tripped and disk.auto_used == 0 and disk.pending_bg.len == 0);
-    const node = try r.session.tree().get(disk.head);
-    try t.expect(node.parent_id == prior and node.kind == .background_result);
-    try t.expectEqualStrings("bg-2-1-3", node.kind.background_result.id);
-}
-
-test "same-millisecond watermark distinguishes old and new exits across drains" {
-    const t = std.testing;
-    var q: Mail = .{};
-    const id = m.BlobHash.of("old");
-    const token: m.task.Token = .{
-        .slot = 0,
-        .generation = 1,
-        .control = 1,
-        .id = id,
-        .origin_head = @fromBackingInt(2),
-        .branch = m.BlobHash.of("main"),
-    };
-    q.expect(t.io, token);
-    try t.expect(q.complete(t.io, token));
-    var w: RapidWindow = .{};
-    w.reset(q.watermark(t.io));
-    try t.expect(q.complete(t.io, token)); // duplicate after reset retains its old sequence
-    const old = q.collect(t.io)[0].?;
-    try t.expect(!q.hasPendingWork(t.io));
-    var batch = [_]RapidWindow.Exit{
-        .{ .ms = old.ms, .seq = 3, .duration_ms = 2000, .id = m.BlobHash.of("b"), .status = .exited },
-        .{ .ms = old.ms, .seq = old.seq, .duration_ms = 0, .id = id, .status = .spawn_failed },
-        .{ .ms = old.ms, .seq = 2, .duration_ms = 2000, .id = m.BlobHash.of("a"), .status = .timeout },
-    };
-    try t.expect(!w.feed(&batch));
-    try t.expectEqual(2, w.len);
-    try t.expectEqual(2, w.recent[0].seq);
-    try t.expectEqual(3, w.recent[1].seq);
-    var last = [_]RapidWindow.Exit{.{
-        .ms = old.ms + 10_000,
-        .seq = 4,
-        .duration_ms = 1,
-        .id = m.BlobHash.of("c"),
-        .status = .signaled,
-    }};
-    try t.expect(w.feed(&last));
-    // Delivery order differs from completion order. The closed interval is inclusive.
-    for ([_]i64{ 10_000, 10_001 }) |gap| {
-        w.reset(1);
-        last[0].ms = old.ms + gap;
-        try t.expect(!w.feed(&last));
-        try t.expectEqual(gap == 10_000, w.feed(&batch));
-        try t.expectEqual(4, w.recent[2].seq);
-    }
-}
-
 test "wake hint rejects forged and off-lineage IDs but survives cancellation-only head" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -3786,7 +3798,7 @@ test "wake hint rejects forged and off-lineage IDs but survives cancellation-onl
     defer r.deinit();
     r.armed = true;
     try testWatches(&r, &.{ "true", "sleep 60" });
-    r.slots[0].awaitWorker();
+    r.slots.get(0).?.awaitWorker();
     try t.expect(try r.drainBackground());
     try t.expect(r.canAutoWake());
     const hint = r.pending_wake.?;
@@ -3794,7 +3806,7 @@ test "wake hint rejects forged and off-lineage IDs but survives cancellation-onl
     try t.expect(!r.canAutoWake());
     r.pending_wake = hint;
     try r.command(.{ .bg = .all });
-    r.slots[1].awaitWorker();
+    r.slots.get(1).?.awaitWorker();
     try t.expect(try r.drainBackground());
     try t.expect((try r.session.tree().get(r.session.meta.head)).kind.background_result.status == .cancelled);
     try t.expect(r.pending_wake.?.head != hint.head and r.pending_wake.?.last_id.eql(hint.last_id));
@@ -3808,6 +3820,12 @@ test "live WS prefix with two outputs, settlement and steering is fully replayed
     const t = std.testing;
     const Peer = struct {
         r: *Runtime,
+        var probes: usize = 0;
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (std.mem.eql(u8, path, "/proc/meminfo")) probes += 1;
+            return t.io.vtable.dirOpenFile(userdata, dir, path, options);
+        }
 
         fn observe(ptr: *anyopaque, e: Report) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -3816,8 +3834,8 @@ test "live WS prefix with two outputs, settlement and steering is fully replayed
             try t.expectEqualStrings("old", r.link.previous.?);
             try t.expect(r.session.active and r.session.meta.intents.len == 2);
             try r.session.dir.writeFile(r.io, .{ .sub_path = "release", .data = "" });
-            r.slots[0].awaitWorker();
-            try t.expectEqual(1, r.queue.readyMask(r.io));
+            r.slots.get(0).?.awaitWorker();
+            try t.expectEqual(1, r.queue.readyCount(r.io));
             try r.post(.{ .steer = "take over" });
         }
 
@@ -3868,6 +3886,9 @@ test "live WS prefix with two outputs, settlement and steering is fully replayed
     };
     var r = try init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), opts, false, .{});
     defer r.deinit();
+    var hooks = t.io.vtable.*;
+    hooks.dirOpenFile = Peer.open;
+    r.io.vtable = &hooks;
     var trace: Peer = .{ .r = &r };
     r.observer = .{ .ptr = &trace, .receive = Peer.observe };
     try testWatches(&r, &.{"until test -e release; do sleep .01; done"});
@@ -3876,11 +3897,14 @@ test "live WS prefix with two outputs, settlement and steering is fully replayed
     defer peer.cancel(t.io) catch {};
     try r.run(.human, "run both");
     try peer.await(t.io);
+    // One start batch, two logical requests and one settlement. No retry probe.
+    if (builtin.os.tag == .linux) try t.expectEqual(4, Peer.probes);
     try t.expectEqualStrings(bodies[1], bodies[2]);
+    try t.expectEqual(2, std.mem.count(u8, bodies[1], "memory: "));
     const body = (try std.json.parseFromSliceLeaky(std.json.Value, a, bodies[1], .{})).object;
     try t.expect(!body.contains("previous_response_id"));
     const items = body.get("input").?.array.items;
-    try t.expectEqual(9, items.len);
+    try t.expectEqual(10, items.len);
     try t.expectEqualStrings("run both", items[2].object.get("content").?.string);
     for ([_][]const u8{ "first", "second" }, [_][]const u8{ "ONE\n", "TWO\n" }, 0..) |id, text, i| {
         const call = items[3 + i].object;
@@ -3893,8 +3917,9 @@ test "live WS prefix with two outputs, settlement and steering is fully replayed
     }
     try t.expectEqualStrings("developer", items[7].object.get("role").?.string);
     try t.expect(std.mem.startsWith(u8, items[7].object.get("content").?.string, "[background_result] {\"id\":\"bg-2-1-1\""));
-    try t.expectEqualStrings("user", items[8].object.get("role").?.string);
-    try t.expectEqualStrings("take over", items[8].object.get("content").?.string);
+    try t.expect(std.mem.find(u8, items[8].object.get("content").?.string, "running: 0") != null);
+    try t.expectEqualStrings("user", items[9].object.get("role").?.string);
+    try t.expectEqualStrings("take over", items[9].object.get("content").?.string);
     try t.expect(r.session.meta.auto_used == 0 and r.pending_wake == null and !r.canAutoWake());
 }
 
@@ -3919,37 +3944,34 @@ test "blank initial prompts and steering leave a paused cycle unarmed" {
         const guard = try r.session.begin(ar.allocator(), .background);
         _ = try r.session.commit(guard, &.{.{ .model_turn = .{} }}, 0);
     }
-    try testWatches(&r, &.{ "true", "true", "true" }); // no PATH: three confirmed spawn failures
-    for (r.slots[0..3]) |*slot| slot.awaitWorker();
-    try t.expect(try r.drainBackground());
     const epoch = r.session.meta.epoch;
     for ([_][]const u8{ "\u{3000}", "\u{a0}", "\t\u{3000}\u{a0}\n " }) |s| {
         try r.post(.{ .steer = s });
         try r.run(.human, s);
         try t.expectEqual(epoch, r.session.meta.epoch);
-        try t.expect(r.session.meta.auto_used == 6 and r.session.meta.auto_tripped);
+        try t.expect(r.session.meta.auto_used == 6);
         try t.expect(!r.armed and r.steered == 0 and r.pending_wake == null);
     }
 }
 
 const TaskTrace = struct {
-    rows: TaskViews = @splat(null),
+    rows: [100]?TaskView = @splat(null),
 
     fn observe(ptr: *anyopaque, rows: TaskViews) void {
         const trace: *TaskTrace = @ptrCast(@alignCast(ptr));
-        trace.rows = rows;
+        trace.rows = @splat(null);
+        for (rows.rows) |row| trace.rows[row.slot] = row;
     }
 
     fn stage(r: *Runtime, a: A, batch: *Batch, call: u16, cancel: ?m.task.Id, watch: ?[]const u8) !void {
-        var slots: [4]m.task.Slot = undefined;
-        const h = try Store.Handoff.create(a, r.io, r.session.working, batch.guard.epoch, call, batch.plan.remaining, r.table().list(&slots));
+        const h = try Store.Handoff.create(a, r.io, r.session.working, batch.guard.epoch, call, batch.plan.remaining, try r.table(a), .{});
         defer h.close();
         var env = std.process.Environ.Map.init(a);
         try env.put("HANU_TASK_STATE", h.state_path);
         try env.put("HANU_TASK_STAGING", h.staging_path);
         var out: Io.Writer.Allocating = .init(a);
-        if (cancel) |id| _ = try taskCli(a, r.io, &env, &.{ "cancel", try id.text(a) }, &out.writer);
-        if (watch) |cmd| _ = try taskCli(a, r.io, &env, &.{ "watch", "--timeout-s", "60", "--", cmd }, &out.writer);
+        if (cancel) |id| _ = try taskCli(a, r.io, &env, &.{ "cancel", try id.text(a) }, &out.writer, null);
+        if (watch) |cmd| _ = try taskCli(a, r.io, &env, &.{ "watch", "--timeout-s", "60", "--", cmd }, &out.writer, null);
         _ = try r.accept(a, batch, h, .{ .call_id = "bash", .exit_code = 0 }, "/");
     }
 };
@@ -3969,12 +3991,13 @@ test "task projection follows equal-count replacement, revocation and discarded 
     // A long-running cancellation target; assertions use owner boundaries, not delays.
     try testWatches(&r, &.{"exec sleep 60"});
     const running = trace.rows[0].?;
-    try t.expect(running.state == .running and running.start_ms == r.slots[0].start_ms);
+    try t.expect(running.state == .running and running.start_ms == r.slots.get(0).?.start_ms);
     const g = try r.session.begin(a, .human);
     defer r.session.releaseGuard(g);
     var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell };
     r.planning = &batch.plan;
     defer r.planning = null;
+    defer batch.plan.discard(&r.slots);
     try TaskTrace.stage(&r, a, &batch, 1, null, "echo\n界\x1b" ++ @as([160]u8, @splat('x')));
     const first = trace.rows[1].?;
     try t.expect(first.state == .staged and first.start_ms == null and first.timeout_s == 60);
@@ -4020,6 +4043,7 @@ test "task projection preserves staged revocations if cancel all fails to mark r
     var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell };
     r.planning = &batch.plan;
     defer r.planning = null;
+    defer batch.plan.discard(&r.slots);
     try TaskTrace.stage(&r, a, &batch, 1, null, "staged");
     try t.expect(trace.rows[1].?.state == .staged);
     r.session.usable = false;
@@ -4036,32 +4060,35 @@ test "task readiness is one non-consuming edge per complete token and survives f
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const env = std.process.Environ.Map.init(t.allocator);
-    var trace: TaskTrace = .{};
-    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{ .ptr = &trace, .tasks = TaskTrace.observe });
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
     defer r.deinit();
     try testWatches(&r, &.{"true"}); // missing PATH -> spawn_failed
-    const slot = &r.slots[0];
+    const slot = r.slots.get(0).?;
     slot.awaitWorker();
     var stale = slot.token;
     stale.generation += 1;
     try t.expect(!r.queue.complete(t.io, stale));
     slot.token = stale;
-    try t.expect(r.table().slots[0].?.state == .running);
-    slot.token = r.session.local[0].?;
+    const state = try r.table(t.allocator);
+    defer t.allocator.free(state);
+    try t.expect(state[0].state == .running);
+    slot.token = r.session.local.get(0).?;
     const key: Mail.Key = .{ .epoch = r.epoch, .attempt = 1 };
     try r.queue.post(t.io, r.gpa, .{ .key = key, .data = .{ .ended = .model } });
     var done: Io.Future(void) = .{ .any_future = null, .result = {} };
-    trace.rows = @splat(null);
+    // Activation can already see .ready. Observe only the pending mailbox edge in wait.
+    var trace: TaskTrace = .{};
+    r.observer = .{ .ptr = &trace, .tasks = TaskTrace.observe };
     _ = try r.wait(key, .model, &done);
     try t.expect(trace.rows[0].?.state == .ready and slot.phase == .running);
-    try t.expectEqual(1, r.queue.readyMask(t.io));
+    try t.expectEqual(1, r.queue.readyCount(t.io));
     try t.expectEqual(0, r.queue.len);
     slot.result.?.exit_code = 7;
     try r.post(.clear);
     const head = r.session.meta.head;
     try t.expectError(error.InvalidBackground, r.drainCommands());
     try t.expect(slot.phase == .joined and trace.rows[0].?.state == .ready and r.session.meta.head == head);
-    try t.expectEqual(0, r.queue.readyMask(t.io));
+    try t.expectEqual(0, r.queue.readyCount(t.io));
     slot.result.?.exit_code = null;
     try t.expect(try r.drainBackground());
     try t.expect(trace.rows[0] == null);
@@ -4350,7 +4377,7 @@ test "joining observes late background readiness once before exec ends without c
 
         fn observe(ptr: *anyopaque, tasks: TaskViews) void {
             const j: *@This() = @ptrCast(@alignCast(ptr));
-            if (tasks[0] != null and tasks[0].?.state == .ready) {
+            if (tasks.rows.len != 0 and tasks.rows[0].state == .ready) {
                 j.edges += 1;
                 j.signal.set(t.io);
             }
@@ -4376,13 +4403,13 @@ test "joining observes late background readiness once before exec ends without c
     const key: Mail.Key = .{ .epoch = r.epoch, .attempt = 1 };
     try r.command(.cancel);
     try r.post(.{ .retry = false });
-    try t.expect(r.target != null and r.queue.readyMask(t.io) == 0);
+    try t.expect(r.target != null and r.queue.readyCount(t.io) == 0);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "release", .data = "" });
     var f = try t.io.concurrent(Join.reap, .{ &j, Publish{ .rt = &r, .key = key } });
     _ = try r.wait(key, .exec, &f);
     try t.expectEqual(1, j.edges);
     try t.expect(r.queue.len == 1 and r.queue.items[0].data.command == .retry);
-    try t.expect(r.queue.readyMask(t.io) == 1 and r.slots[0].phase == .running);
+    try t.expect(r.queue.readyCount(t.io) == 1 and r.slots.get(0).?.phase == .running);
     try t.expect(r.session.meta.pending_bg.len == 1);
     r.observer.tasks = null;
     try t.expect(try r.drainBackground());
@@ -4557,4 +4584,477 @@ test "turn files start no worker without a consumer and support a recorder alone
     r.opts.record_files = Recorder.record;
     r.startFiles();
     try t.expect(r.capture.active and r.capture.worker != null);
+}
+
+test "a burst of 257 reverse completions does not occupy mail or repeat a ready edge" {
+    const t = std.testing;
+    var q: Mail = .{};
+    defer q.clear(t.io, t.allocator);
+    defer q.deinitTasks(t.allocator);
+    try q.reserve(t.io, t.allocator, 257);
+    var token: m.task.Token = .{ .slot = 0, .generation = 1, .control = 2, .id = m.BlobHash.of("id"), .origin_head = @fromBackingInt(2), .branch = m.BlobHash.of("main") };
+    for (0..257) |i| {
+        token.slot = @intCast(i);
+        q.expect(t.io, token);
+    }
+    for (0..257) |i| {
+        token.slot = @intCast(256 - i);
+        var stale = token;
+        stale.control += 1;
+        try t.expect(!q.complete(t.io, stale));
+        try t.expect(q.complete(t.io, token));
+        try t.expect(!q.complete(t.io, token));
+    }
+    try t.expectEqual(257, q.watermark(t.io));
+    try t.expectEqual(0, q.len);
+    try t.expect((try q.take(t.io, .model, false)).data == .background_ready);
+}
+
+test "task window requests coalesce at the latest cursor before checking capacity" {
+    const t = std.testing;
+    var q: Mail = .{};
+    const key: Mail.Key = .{ .epoch = .initial, .attempt = 0 };
+    for ([_]u32{ 100, 100, 200 }) |cursor| {
+        try q.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .{ .task_window = cursor } } });
+    }
+    try t.expectEqual(1, q.len);
+    try t.expectEqual(200, q.items[0].data.command.task_window);
+    for (0..251) |_| try q.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .{ .retry = null } } });
+    try q.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .{ .task_window = 0 } } });
+    try t.expectEqual(252, q.len);
+    try t.expectEqual(0, q.items[0].data.command.task_window);
+}
+
+test "task window requests do not block same-turn steering or let it cross navigation" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var opts = test_advisor;
+    opts.interactive = false;
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+    defer r.deinit();
+    try r.post(.{ .task_window = 100 });
+    try r.post(.{ .steer = "now" });
+    try r.post(.clear);
+    try r.post(.{ .steer = "later" });
+
+    try t.expect(try r.takeSteering());
+    try t.expectEqual(1, r.steered);
+    try t.expectEqualStrings("now", r.steering[0].text);
+    try t.expectEqual(3, r.queue.len);
+    try t.expectEqual(100, r.queue.items[0].data.command.task_window);
+    try t.expect(r.queue.items[1].data.command == .clear);
+    try t.expectEqualStrings("later", r.queue.items[2].data.command.steer);
+}
+
+fn expectWindowWait(kind: Mail.Kind) !void {
+    const t = std.testing;
+    const Probe = struct {
+        delivered: Io.Event = .unset,
+        received: usize = 0,
+
+        fn observe(ptr: *anyopaque, _: TaskViews) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.delivered.set(t.io);
+        }
+
+        fn run(self: *@This(), pub_: Publish, k: Mail.Kind, ticket: tr.Ticket) void {
+            defer if (k == .timer) timer(pub_, ticket, 0) else pub_.end(.model);
+            // The first callback precedes the cancellation checks. Only a worker
+            // that survives them can receive the second window.
+            for (0..2) |_| {
+                pub_.rt.post(.{ .task_window = 0 }) catch return;
+                self.delivered.waitTimeout(t.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch return;
+                self.delivered.reset();
+                self.received += 1;
+            }
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var probe: Probe = .{};
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{ .ptr = &probe, .tasks = Probe.observe });
+    defer r.deinit();
+    const ticket = r.fence.issue();
+    const key: Mail.Key = .{ .epoch = r.epoch, .attempt = ticket.generation };
+    if (kind == .model) try r.command(.cancel) else r.link.opts.policy.enabled = false;
+    var worker = try t.io.concurrent(Probe.run, .{ &probe, Publish{ .rt = &r, .key = key }, kind, ticket });
+    const wake = try r.wait(key, kind, &worker);
+    try t.expectEqual(2, probe.received);
+    if (kind == .timer) try (wake orelse return error.Canceled).check();
+}
+
+test "task window requests preserve a timer wait with retry disabled" {
+    try expectWindowWait(.timer);
+}
+
+test "task window requests preserve a model wait with a pending target" {
+    try expectWindowWait(.model);
+}
+
+test "task window requests notify while idle and during a silent exec without changing the turn" {
+    const t = std.testing;
+    const Trace = struct {
+        delivered: Io.Event = .unset,
+        before_end: bool = false,
+        windows: usize = 0,
+        reports: usize = 0,
+        version: u64 = 0,
+        cursor: u32 = 0,
+        first: ?u32 = null,
+
+        fn observe(ptr: *anyopaque, view: TaskViews) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.windows += 1;
+            self.version = view.version;
+            self.cursor = view.cursor;
+            self.first = if (view.rows.len == 0) null else view.rows[0].slot;
+            if (view.cursor == 1) self.delivered.set(t.io);
+        }
+
+        fn receive(ptr: *anyopaque, _: Report) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.reports += 1;
+        }
+
+        fn silent(self: *@This(), pub_: Publish) void {
+            defer pub_.end(.exec);
+            pub_.rt.post(.{ .task_window = 1 }) catch return;
+            // Only the requested window can release the worker before the timeout.
+            self.delivered.waitTimeout(t.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch return;
+            self.before_end = true;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var trace: Trace = .{};
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{ .ptr = &trace, .tasks = Trace.observe, .receive = Trace.receive });
+    defer r.deinit();
+    for ([_][]const u8{ "bg-2-1-1", "bg-2-2-1" }) |id| {
+        _ = try r.slots.add(&r.session, .{ .op = .watch, .id = id, .command = "true", .timeout_s = 5 }, .{ .cwd = "/" }, "/");
+    }
+    r.refreshTasks();
+    const version = trace.version;
+    const bytes = try r.session.journal.length(t.io);
+    try r.post(.{ .task_window = 0 });
+    try r.drainCommands();
+    try t.expectEqual(2, trace.windows);
+    try t.expectEqual(version, trace.version);
+    try t.expectEqual(0, trace.first.?);
+    try t.expectEqual(bytes, try r.session.journal.length(t.io));
+
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const g = try r.session.begin(ar.allocator(), .human);
+    defer r.session.releaseGuard(g);
+    const key: Mail.Key = .{ .epoch = r.epoch, .attempt = 1 };
+    const active_bytes = try r.session.journal.length(t.io);
+    for ([_]bool{ false, true }) |joining| {
+        const windows = trace.windows;
+        if (joining) {
+            try r.command(.cancel);
+            try r.post(.{ .retry = false });
+            trace.delivered.reset();
+            trace.before_end = false;
+        }
+        var f = try t.io.concurrent(Trace.silent, .{ &trace, Publish{ .rt = &r, .key = key } });
+        _ = try r.wait(key, .exec, &f);
+        try t.expect(trace.before_end);
+        try t.expectEqual(windows + 1, trace.windows);
+        try t.expectEqual(version, trace.version);
+        try t.expectEqual(1, trace.cursor);
+        try t.expectEqual(1, trace.first.?);
+        try t.expectEqual(0, trace.reports);
+        try t.expectEqual(active_bytes, try r.session.journal.length(t.io));
+        try t.expect(r.session.active and r.steered == 0);
+    }
+    try t.expect(r.queue.len == 1 and r.queue.items[0].data.command == .retry);
+}
+
+test "observer windows stop at 100 and keep sparse tasks ordered on reuse" {
+    const t = std.testing;
+    try t.expect(m.task.capacity >= 65536);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
+    defer r.deinit();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for (0..257) |i| {
+        const id: m.task.Id = .{ .epoch = 2, .call = @intCast(i + 1), .op = 1 };
+        const index = try r.slots.add(&r.session, .{ .op = .watch, .id = try id.text(a), .command = "true", .timeout_s = 5 }, .{ .cwd = "/" }, "/");
+        try t.expectEqual(i, index);
+    }
+    const first = r.taskViews();
+    try t.expectEqual(257, first.staged);
+    try t.expectEqual(100, first.rows.len);
+    const second = r.taskWindow(first.next.?);
+    try t.expectEqual(100, second.rows[0].slot);
+    const last = r.taskWindow(second.next.?);
+    try t.expect(last.next == null and last.rows.len == 57);
+    const survivor = r.slots.get(256).?;
+    r.slots.release(101, false);
+    r.slots.release(5, false);
+    r.slots.compact();
+    try t.expectEqual(6, r.taskWindow(5).rows[0].slot);
+    const hole = try r.slots.add(&r.session, .{ .op = .watch, .id = "bg-3-1-1", .command = "true", .timeout_s = 5 }, .{ .cwd = "/" }, "/");
+    try t.expectEqual(5, hole);
+    try t.expectEqual(3, r.taskViews().rows[5].id.epoch);
+    try t.expect(r.slots.get(256).? == survivor);
+}
+
+test "engine restores six unresolved watches as disarmed unknown tasks" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    {
+        var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
+        defer r.deinit();
+        try testWatches(&r, &(@as([6][]const u8, @splat("true"))));
+        // Shutdown cannot settle the workers across an open foreground guard.
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        _ = try r.session.begin(ar.allocator(), .human);
+    }
+    var resumed = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, true, .{});
+    defer resumed.deinit();
+    const view = resumed.taskViews();
+    try t.expectEqual(6, view.rows.len);
+    try t.expectEqual(6, view.unknown);
+    try t.expect(!resumed.armed and resumed.session.unknown());
+    for (view.rows, 0..) |row, i| {
+        try t.expectEqual(i, row.slot);
+        try t.expectEqual(i + 1, row.id.op);
+        try t.expectEqual(.unknown, row.state);
+    }
+    try resumed.command(.ack_effects);
+    try t.expectEqual(0, resumed.taskViews().total);
+}
+
+test "descriptor exhaustion settles individual watches without aborting registration" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
+    defer r.deinit();
+    const old = try std.posix.getrlimit(.NOFILE);
+    var limited = old;
+    limited.cur = @min(old.cur, 90);
+    try std.posix.setrlimit(.NOFILE, limited);
+    defer std.posix.setrlimit(.NOFILE, old) catch unreachable;
+    const commands: [16][]const u8 = @splat("exec sleep 60");
+    try testWatches(&r, &commands);
+    for (0..500) |_| {
+        if (r.queue.readyCount(t.io) != 0) break;
+        try t.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try t.expect(r.queue.readyCount(t.io) != 0);
+    // A foreground call still needs its handoff, capture file and spawn pipes.
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const g = try r.session.begin(a, .human);
+    defer r.session.releaseGuard(g);
+    var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell, .planned = &.{.{
+        .call_id = "next",
+        .args = .{ .command = "true" },
+    }} };
+    try r.dispatch(a, &batch, .{ .epoch = r.epoch, .attempt = 1 }, .{});
+    try t.expectEqual(0, batch.results.items[0].exit_code.?);
+    _ = try r.session.commit(g, &.{ .{ .model_turn = .{ .tool_calls = batch.planned } }, .{ .tool_exec = batch.results.items[0] } }, 0);
+    try t.expect(try r.drainBackground());
+    const result = (try r.session.tree().get(r.session.meta.head)).kind.background_result;
+    try t.expectEqual(.spawn_failed, result.status);
+    try t.expectEqualStrings("fd_headroom", result.cause.?);
+    try t.expect(result.headroom.?.use.? + result.headroom.?.need + m.task.Headroom.reserve > limited.cur);
+    try t.expect(r.taskViews().running > 0);
+    try r.shutdownBackground();
+    try t.expectEqual(0, r.session.meta.pending_bg.len);
+}
+
+test "archive and spawn refusals settle with their own cause and no rerun" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var hooks = t.io.vtable.*;
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
+    defer r.deinit();
+    r.session.io.vtable = &hooks;
+    hooks.processSpawn = struct {
+        fn refuse(_: ?*anyopaque, _: std.process.SpawnOptions) std.process.SpawnError!std.process.Child {
+            return error.SystemResources;
+        }
+    }.refuse;
+    for ([_][]const u8{ "SystemResources", "SystemFdQuotaExceeded" }) |cause| {
+        try testWatches(&r, &.{"true"});
+        const slot = r.slots.get(0).?;
+        try t.expectEqual(r.session.dir.handle, slot.scratch.handle);
+        slot.awaitWorker();
+        try t.expect(try r.drainBackground());
+        const result = (try r.session.tree().get(r.session.meta.head)).kind.background_result;
+        try t.expectEqual(.spawn_failed, result.status);
+        try t.expectEqualStrings(cause, result.cause.?);
+        try t.expect(result.exit_code == null);
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const text = try m.feedback.background(arena.allocator(), result);
+        try t.expect(std.mem.find(u8, text, cause) != null);
+        hooks.dirCreateFile = struct {
+            fn refuse(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.CreateFileOptions) Io.File.OpenError!Io.File {
+                if (std.mem.endsWith(u8, path, ".log")) return error.SystemFdQuotaExceeded;
+                return std.testing.io.vtable.dirCreateFile(userdata, dir, path, options);
+            }
+        }.refuse;
+    }
+}
+
+test "slot 65537 is refused but holes still take priority in ascending order" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
+    defer r.deinit();
+    const slots = &r.slots;
+    // Model an occupied prefix without allocating 65,533 unrelated workers.
+    slots.high = 65533;
+    var op: m.task.Op = .{ .op = .watch, .id = "", .command = "true", .timeout_s = 1 };
+    for ([_][]const u8{ "bg-2-1-1", "bg-2-1-2", "bg-2-1-3" }, 65533..) |id, i| {
+        op.id = id;
+        try t.expectEqual(i, try slots.add(&r.session, op, .{ .cwd = "/" }, "/"));
+    }
+    op.id = "bg-2-1-4";
+    try t.expectError(error.TaskLimit, slots.add(&r.session, op, .{ .cwd = "/" }, "/"));
+    slots.release(65535, false);
+    slots.release(65533, false);
+    slots.compact();
+    try t.expectEqual(65533, try slots.add(&r.session, op, .{ .cwd = "/" }, "/"));
+    try t.expectEqualSlices(u32, &.{ 65533, 65534 }, slots.order.items);
+    try t.expectEqual(1, slots.lower(65534));
+}
+
+test "background signal 9 is an ordinary settlement with retained start and finish facts" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
+    defer r.deinit();
+    try testWatches(&r, &.{ "kill -9 $$", "true" });
+    for (0..2) |i| r.slots.get(@intCast(i)).?.awaitWorker();
+    try t.expect(try r.drainBackground());
+    const nodes = r.session.tree().nodes;
+    const killed = nodes[nodes.len - 2].kind.background_result;
+    const other = nodes[nodes.len - 1].kind.background_result;
+    try t.expectEqual(.signaled, killed.status);
+    try t.expectEqual(9, killed.signal.?);
+    try t.expectEqual(0, other.exit_code.?);
+    try t.expectEqualDeep(killed.start.?, other.start.?);
+    try t.expectEqualDeep(killed.finish.?, other.finish.?);
+    try t.expectEqual(0, killed.finish.?.running);
+}
+
+test "configured max_tasks counts reservations in Set.add and releases them on rollback" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var opts = test_advisor;
+    opts.background.max_tasks = 1;
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var op: m.task.Op = .{ .op = .watch, .id = "bg-1-1-1", .command = "true", .timeout_s = 1 };
+    const shell: m.ShellSnapshot = .{ .cwd = "/", .env_delta = &.{} };
+    const i = try r.slots.add(&r.session, op, shell, "/");
+    op.id = "bg-1-1-2";
+    try t.expectError(error.TaskLimit, r.slots.add(&r.session, op, shell, "/"));
+    r.slots.release(i, false);
+    r.slots.compact();
+    try t.expectEqual(i, try r.slots.add(&r.session, op, shell, "/"));
+    r.slots.release(i, false);
+    r.slots.compact();
+}
+
+test "S3 exact prefix, one over, early output close, live charge reuse and independent noisy siblings" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var opts = test_advisor;
+    opts.background = .{ .archive_max = 5, .archive_total = 7 };
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var r = try init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), opts, false, .{});
+    defer r.deinit();
+    try testWatches(&r, &.{ "printf 12345; exec 1>&- 2>&-; while [[ ! -f release ]]; do sleep .02; done", "printf abcdef; while [[ ! -f release ]]; do sleep .02; done" });
+    const end = Io.Clock.awake.now(t.io).toMilliseconds() + 5000;
+    while (true) {
+        var sum: u64 = 0;
+        for (r.slots.order.items) |i| {
+            const size = (try tmp.dir.statFile(t.io, r.slots.get(i).?.path, .{})).size;
+            try t.expect(size <= 5);
+            sum += size;
+        }
+        try t.expect(sum <= 7);
+        if (sum == 7) break;
+        if (Io.Clock.awake.now(t.io).toMilliseconds() >= end) return error.Starved;
+        try t.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testWatches(&r, &.{"printf '%0100000d' 0; printf done > marker"});
+    const zero = r.slots.get(2).?;
+    zero.awaitWorker();
+    try t.expectEqual(7, r.live_saved.load(.monotonic));
+    try t.expectEqual(.archive_total, zero.result.?.cut.?);
+    try t.expectEqual(0, zero.result.?.cut_offset.?);
+    try t.expectEqual(0, zero.result.?.saved_bytes);
+    try t.expectEqual(100000, zero.result.?.observed_bytes);
+    const views = r.taskViews();
+    try t.expectEqual(100000, views.rows[2].progress.?.observed_bytes);
+    const notices = try r.archiveNotices(a);
+    try t.expect(notices.len >= 2);
+    try t.expectEqual(0, (try r.archiveNotices(a)).len);
+    try t.expectEqualStrings("done", try tmp.dir.readFileAlloc(t.io, "marker", a, .unlimited));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "release", .data = "" });
+    for (0..2) |i| r.slots.get(@intCast(i)).?.awaitWorker();
+    try t.expectEqual(0, r.live_saved.load(.monotonic));
+    // Publishing the joined receipts can fail. That must not pin the budget
+    // or release it a second time on retry.
+    zero.result.?.cut_offset = 1;
+    try t.expectError(error.InvalidBackground, r.drainBackground());
+    zero.result.?.cut_offset = 0;
+    _ = try r.drainBackground();
+    try t.expectEqual(0, r.live_saved.load(.monotonic));
+    for ([_][]const u8{ "12345", "123456" }) |bytes| {
+        try testWatches(&r, &.{try a.print("printf {s}", .{bytes})});
+        const s = r.slots.get(0).?;
+        s.awaitWorker();
+        const result = s.result.?;
+        try t.expectEqualStrings("12345", try tmp.dir.readFileAlloc(t.io, result.archive.?, a, .unlimited));
+        try t.expectEqual(bytes.len > 5, result.log_incomplete);
+        if (bytes.len > 5) {
+            try t.expectEqual(.archive_max, result.cut.?);
+            try t.expectEqual(5, result.cut_offset.?);
+        } else try t.expect(result.cut == null);
+        _ = try r.drainBackground();
+    }
 }

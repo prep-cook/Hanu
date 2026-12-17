@@ -5,6 +5,10 @@ const m = @import("types.zig");
 const A = std.mem.Allocator;
 
 pub const max_bytes = 8 * 1024 * 1024;
+
+pub fn fitsPending(bytes: usize, count: usize) bool {
+    return bytes <= max_bytes and count <= (max_bytes - bytes) / 82;
+}
 pub const ResolvedBlob = struct { hash: m.BlobHash, bytes: []const u8 };
 
 pub const WorkingSnapshot = struct {

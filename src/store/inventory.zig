@@ -45,7 +45,7 @@ pub const Salvage = struct {
     }
 };
 
-const max_record = 64 * 1024 * 1024;
+const max_record = S.max_record;
 
 pub fn read(a: A, io: Io, dir: Io.Dir) !Salvage {
     var sv = try peek(a, io, dir);
@@ -558,6 +558,7 @@ pub const Export = struct {
     usage: ?m.MeterSnapshot,
     usage_by_model: std.json.ArrayHashMap(m.Spend),
     commands: []const Command,
+    background: []const m.BackgroundResult,
     changed_files: []const S.TurnFiles,
     last_answer: ?[]const u8,
     incomplete: []const Bad,
@@ -566,6 +567,7 @@ pub const Export = struct {
 pub fn exportOf(a: A, id: []const u8, sv: *const Salvage) !Export {
     var usage_by_model: std.json.ArrayHashMap(m.Spend) = .{};
     var commands: std.ArrayList(Command) = .empty;
+    var background: std.ArrayList(m.BackgroundResult) = .empty;
     var changed_files: std.ArrayList(S.TurnFiles) = .empty;
     var answer: ?[]const u8 = null;
     var marked: ?usize = null;
@@ -578,6 +580,7 @@ pub fn exportOf(a: A, id: []const u8, sv: *const Salvage) !Export {
         }
         if (b.turn_files) |f| if (step.node.id == f.head) try changed_files.append(a, f);
         switch (step.node.kind) {
+            .background_result => |result| try background.append(a, result),
             .tool_exec => |tool| try commands.append(a, .{
                 .line = b.line,
                 .node = @backingInt(step.node.id),
@@ -619,6 +622,7 @@ pub fn exportOf(a: A, id: []const u8, sv: *const Salvage) !Export {
         .usage = if (md) |v| v.usage else null,
         .usage_by_model = usage_by_model,
         .commands = commands.items,
+        .background = background.items,
         .changed_files = changed_files.items,
         .last_answer = answer,
         .incomplete = sv.bad,
@@ -718,6 +722,14 @@ pub fn render(w: *Io.Writer, e: Export, markdown: bool) !void {
         try w.writeAll("  - ");
         try escaped(w, row.key_ptr.*);
         try w.print(": {d} turns; tokens in {d}, cached {d}, out {d}; cost {s}{s}\n", .{ u.turns, u.input, u.cached, u.output, if (u.estimated) "~" else "", m.feedback.dollars(&buf, u.cost_microusd) });
+    }
+    if (e.background.len != 0) try w.writeAll("\n## Background tasks\n");
+    for (e.background) |result| {
+        if (result.validate()) |_| {
+            try w.print("- {s} · {t} · {s} · ", .{ result.id, result.status, result.archive orelse "no archive" });
+            try m.feedback.writeArchiveStatus(w, result.progress());
+            try w.writeByte('\n');
+        } else |_| try w.writeAll("- invalid background result\n");
     }
     try tail(w, e, 0);
 }

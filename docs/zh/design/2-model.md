@@ -13,7 +13,7 @@
 | `model_turn` | `model`（用于计费的请求模型）、助手文本、公开推理摘要、工具调用、提供方私有重放 blob 的哈希、usage、`completed` / `incomplete` |
 | `tool_exec` | `call_id`、命令、可选 `description`、有效 cwd、退出/超时/取消状态、头尾文本、字节数、归档路径/完整性、耗时、可选下一份 shell 快照 |
 | `context_edit` | `prev_hash` 与新基线 `snapshot_blob`（也是编辑后的哈希） |
-| `background_result` | 宿主 ID、来源 head、分支 SHA-256、终态/退出码、耗时、观察/保存字节、可空相对归档路径及完整性；不含命令、输出或 shell 状态 |
+| `background_result` | 宿主 ID、来源 head、分支 SHA-256、终态/退出码、耗时、观察/保存字节、可选的归档相对路径、`log_incomplete`、触发的上限（`cut`）、首个丢弃字节的位置（`cut_offset`，从 0 起算）和独立的 I/O 错误（`archive_error`）；不含命令、输出或 shell 状态 |
 
 `ShellSnapshot` 保存 `cwd` 和自启动以来导出变量的变化（设置或取消设置）。`ProgramStatus` 恰好有五种状态：`.idle`、`.working`、`.done`、`.blocked` 和 `.@"error"`。
 
@@ -30,6 +30,7 @@
 - `assistant.tool_calls` 后必须立即按顺序为每个调用放置一行 `tool_output`，ID 必须匹配。note 不能替代或分隔这些输出。
 - Responses、Chat 和 Messages 将 `note` 重放为带 `[context note]` 前缀的助手消息，从不作为用户输入。Chat 仅在可用时发送 `reasoning_content`。缺少推理内容不会阻止 note 或编辑后的行。
 - 在闭合边界，可以出现只读引用，例如 `{"kind":"background_result","id":"bg-41-2-1"}`。编辑只能保留紧前投影中有序的子序列。不得新增或重复引用、跨分支借用、添加字段、向未闭合轮次中插入或恢复已删除的引用。删除行不会删除事件和归档。
+- 恢复时每个编辑按父投影验证，不用未来节点授权过去。接受编辑或注册前，在 `8 MiB` 的闭合投影中为每个待结算 ID 预留 `82 B`，满载时共 `5.125 MiB`。规范编码的结果行最长 69 字节，另有至多两个换行符。
 
 <a id="from-preview-to-commit"></a>
 ### 从预览到提交
@@ -68,7 +69,7 @@ Agent 和 Advisor 只暴露 `bash(command, timeout_s?, cwd?, description?)`。�
 
 在 agent 启动或恢复时，从 `start_dir` 向上搜索，直到最近的包含 `.git` 文件或目录的目录，或搜索到文件系统根。将找到的第一个普通文件 `AGENTS.md` 追加到指令中、Skills 索引之前。超过 32 KiB 的文件按 UTF-8 边界截断并标记截断。查找或读取错误、空文件和无效 UTF-8 不添加段落。添加段落会改变恢复时的前缀。Advisor 跳过此查找。
 
-当[后台任务](5.1-config.md#background-commands)可用时，Advisor 在 Bash 中声明 `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`、`hanu task ls` 和 `hanu task cancel ID` 作为暂存命令。后台通知、归档和工具输出从不授予用户授权。
+当[后台任务](5.1-config.md#background-commands)可用时，Advisor 在 Bash 中声明 `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`、`hanu task ls [--cursor N]` 和 `hanu task cancel ID` 作为暂存命令。后台通知、归档和工具输出从不授予用户授权。每次请求都报告 `running: N`。用 `hanu task ls` 查看省略的通知。
 
 Bash 写入 `$HANU_TODO_FILE`（`working/todo.md`），每行一项：`- [x]` 已完成，`- [>]` 当前，或 `- [ ]` 待办。每次 Bash 调用结算后，宿主最多读取 64 KiB，并保留最多 200 项。它忽略格式错误的行，并在内存中为状态变化记录时间戳。项数不变时，每项沿用同一位置旧项的时间戳，所以改写过措辞的项仍保留计时；项数变化时，每项沿用文本相同的旧项的时间戳。计划从不进入模型上下文。
 

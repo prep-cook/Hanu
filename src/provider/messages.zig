@@ -104,6 +104,7 @@ const History = struct {
 };
 
 pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
+    if (in.running != null or in.live.len != 0 or in.starts.len != 0 or in.background.len != 0) return error.BackgroundReplayUnsupported;
     if (in.effort) |effort| {
         if (eq(u8, effort, "none")) return error.MessagesUnsupportedEffortNone;
         if (eq(u8, effort, "minimal")) return error.MessagesUnsupportedEffortMinimal;

@@ -10,6 +10,8 @@ Reject a feature if all three answers are "no".
 2. Does a person need it to understand or control the agent?
 3. Must the host provide it to guarantee correctness?
 
+Under question 3, protecting Hanu and the journal is the host's responsibility. A higher Linux OOM score makes the kernel more likely to kill a background process than interrupt a journal write. macOS has no Linux OOM score adjustment and takes no extra step.
+
 ## Design rules
 
 - Prefer one implementation for equivalent behavior, then a functional core with an imperative shell. Only a proven hot path justifies an exception ([§1](1-layers.md#performance-exception)).

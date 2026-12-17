@@ -10,6 +10,26 @@ Trust boundary: Hanu loads `.hanu/config.json` from the launch directory without
 
 For the agent role, Hanu adds up to 32 KiB of the nearest `AGENTS.md` to the model prompt at session start and on `--resume`. The search starts at the launch directory and stops at the Git worktree root (or the filesystem root outside Git); Advisor skips the search.
 
+## Limit Advisor background tasks
+
+In the project directory, run `hanu config set background.max_tasks 3`, then `hanu config get background.max_tasks` to check the effective value. Project settings can override the user file. In a new interactive Advisor session on Responses, a fourth watch returns `background.max_tasks=3 reached` rather than waiting if three slots are occupied. `/bg ls` shows occupied and running counts.
+
+| Key | Default | Purpose |
+|---|---|---|
+| `background.max_tasks` | `0` | Limit occupied slots. `0` adds no user limit. Positive integers may not exceed 65,536. |
+| `background.archive_max` | `5 GiB` | Archive limit per task. |
+| `background.archive_total` | `20 GiB` | Archive budget across live tasks, excluding historical archives. |
+
+Use positive integer byte counts or strings such as `"512 MiB"` with a positive integer and `KiB`, `MiB` or `GiB`. The total may be smaller than the per-task limit.
+
+At either limit Hanu keeps the saved prefix. The command keeps running. Hanu counts and discards further output from that task, even if space becomes available later. `/bg ls` shows saved and observed bytes. The next model request and the final result report which limit applied (`archive_max` or `archive_total`) and the byte offset of the cut. Older archives still take up disk space.
+
+Hanu tries to raise the soft file descriptor limit to the hard limit at startup. It reserves 64 descriptors when launching tasks. `fd_headroom` means insufficient or unknown capacity. If Bash fails to start, the task result names the error, for example `spawn_failed: SystemResources`. Other tasks continue.
+
+Start results, completion notices and request summaries report the running count and `memory: X GiB available of Y GiB`. Linux reads `MemAvailable` and `MemTotal`. With a finite cgroup v2 limit, Y is `memory.max` and X is the smaller of `MemAvailable` and `max(0, memory.max − memory.current)`. On macOS, X is the sum of free, inactive and purgeable pages from `host_statistics64` times the page size. Y is `hw.memsize`. Missing values read `unknown`. The model decides how to proceed. Hanu neither warns nor refuses work based on memory.
+
+On Linux, background Bash tries to set `oom_score_adj` to the greater of its current value and 500 before running the command. All descendants inherit the adjustment, including daemons. Read or write failure does not block launch. A `SIGKILL` result reports signal 9 without guessing the cause.
+
 ## Use a local MCP server
 
 **Even `ls` runs local programs as you.** Configure only servers you trust. The model runs these commands through Bash, its only tool; Bash can read MCP credentials, and server output can enter the session archive. No model API key is required for the MCP CLI.

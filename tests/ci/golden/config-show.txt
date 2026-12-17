@@ -17,6 +17,9 @@ handoff_note                   false                                default
 ws_soft_ttl_s                  2700                                 default
 ws_idle_ttl_s                  480                                  default
 skills_dirs                    ["~/.agents/skills",".hanu/skills"]  default
+background.max_tasks           0                                    default
+background.archive_max         536870912                            project
+background.archive_total       21474836480                          default
 retry.enabled                  true                                 default
 retry.max_attempts             2                                    user
 retry.initial_delay_ms         1000                                 default

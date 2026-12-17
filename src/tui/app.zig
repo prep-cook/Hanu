@@ -127,6 +127,16 @@ loan: ?[]u8 = null,
 received: usize = 0,
 decoder: input.Decoder = .{},
 worker: ?Io.Future(void) = null,
+/// When Progress or a live pager next reads the task window while idle.
+poll_at: i64 = 0,
+/// The last frame's wait ends at `poll_at`.
+poll_wait: bool = false,
+/// Under view.mutex: the page posted to the owner and not yet delivered.
+/// Only another cursor posts again.
+window_asked: ?u32 = null,
+/// Under view.mutex: the page a full queue refused. Only the `poll_at` tick
+/// posts it again, and only while Progress still asks for it.
+window_refused: ?u32 = null,
 openers: Io.Group = .init,
 /// /resume previews being read and laid out.
 previews: Io.Group = .init,
@@ -212,8 +222,13 @@ fn observeTasks(ptr: *anyopaque, tasks: rt.TaskViews) void {
     const s: *App = @ptrCast(@alignCast(ptr));
     s.view.mutex.lockUncancelable(s.io);
     defer s.view.mutex.unlock(s.io);
-    if (std.meta.eql(s.view.tasks, tasks)) return;
+    if (s.window_asked == tasks.cursor) s.window_asked = null;
+    // An unchanged version still brings the window Progress asked for.
+    const asked = tasks.cursor == s.view.task_cursor and tasks.cursor != s.view.window_cursor;
+    if (s.view.task_version == tasks.version and !asked) return;
     s.view.setTasks(tasks) catch {};
+    // A refresh of another window also rereads the one Progress lists.
+    if (tasks.cursor != s.view.task_cursor) s.ownWindow() catch {};
     s.wake();
 }
 
@@ -528,6 +543,38 @@ fn bgSettled(s: *App) !void {
     try s.view.bgSettled();
 }
 
+/// Ask for the window Progress lists when it has not arrived and was not
+/// already asked for. While idle it loads at once; during a turn the owner
+/// delivers it, even within a silent Bash call. Requests coalesce at the
+/// latest cursor. A key never repeats a refused post; `.retry` does.
+fn askWindow(s: *App, why: enum { ask, retry }) !void {
+    const cursor = blk: {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        const o = s.overlay orelse return;
+        const at = s.view.task_cursor;
+        switch (why) {
+            .ask => if (s.window_refused == at) return,
+            .retry => {
+                const refused = s.window_refused orelse return;
+                s.window_refused = null;
+                if (refused != at) return;
+            },
+        }
+        if (o.kind != .progress or at == s.view.window_cursor or s.window_asked == at) return;
+        s.window_asked = at;
+        break :blk at;
+    };
+    // Idle ctl drains synchronously, so never post while holding view.mutex.
+    _ = s.ctl(.{ .task_window = cursor }) catch |err| {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        if (s.window_asked == cursor) s.window_asked = null;
+        if (err != error.QueueFull) return err;
+        s.window_refused = cursor;
+    };
+}
+
 fn note(s: *App, msg: []const u8) !void {
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
@@ -545,6 +592,7 @@ fn closeOverlay(s: *App) void {
         o.deinit();
     }
     s.overlay = null;
+    s.view.task_cursor = 0;
 }
 
 // Caller holds view.mutex across selection, archive lookup and modal replacement.
@@ -660,7 +708,7 @@ fn copyBash(s: *App) !void {
     const ui = &s.view;
     const b = (try ui.copyBash()) orelse return;
     const total = b.total;
-    const arc = @import("pager.zig").open(s.a, s.engine, b.archive.?) catch return ui.showFeedback("Cannot open Bash log");
+    const arc = @import("pager.zig").open(s.a, s.engine, b.archive.?, null) catch return ui.showFeedback("Cannot open Bash log");
     defer arc.close(s.a);
     var doc: @import("render_text.zig") = .{};
     defer doc.deinit(s.a);
@@ -729,17 +777,19 @@ fn submit(s: *App, raw: []const u8) !void {
         if (id.len == 0) {
             if (!try s.openLog(.pager)) return;
         } else {
-            _ = m.task.Id.parse(id) catch return s.view.note("Usage: /pager bg-EPOCH-CALL-OP");
-            for (s.view.blocks.items) |*b| {
-                if (b.kind != .background or !std.mem.eql(u8, id, b.id)) continue;
-                const archive = b.archive orelse return s.view.note("No archive");
-                var next = Overlay.pager(s.a, s.engine, archive, &b.doc) catch |err| return s.view.note(@errorName(err));
-                next.view = &s.view;
-                next.background = true;
-                s.closeOverlay();
-                s.overlay = next;
-                break;
-            } else return s.view.note("No background result for that ID");
+            const task = m.task.Id.parse(id) catch return s.view.note("Usage: /pager bg-EPOCH-CALL-OP");
+            // A settled result reads only its verified file; a live task its
+            // own archive by full ID, never the slot's next occupant.
+            var path: [128]u8 = undefined;
+            var next = if (s.view.settled(task)) |b|
+                Overlay.backgroundPager(s.a, s.engine, b.archive, b.bg.?, null) catch |err| return s.view.note(@errorName(err))
+            else if (s.view.findTask(task)) |row| blk: {
+                const facts = row.progress orelse return s.view.note("No archive yet: the task has not started");
+                break :blk Overlay.backgroundPager(s.a, s.engine, try livePath(&path, task, facts), facts, task) catch |err| return s.view.note(@errorName(err));
+            } else return s.view.note("No background task or result for that ID");
+            next.view = &s.view;
+            s.closeOverlay();
+            s.overlay = next;
         }
     } else if (std.mem.eql(u8, line, "/logs")) {
         try s.view.mutex.lock(s.io);
@@ -1420,6 +1470,7 @@ pub fn event(s: *App, e: input.Event) !void {
                 if (action == .agents) s.readAgents();
                 if (action == .rewind) _ = try s.ctl(.{ .rewind = action.rewind });
                 if (picked) |act| try s.sessionAction(act);
+                try s.askWindow(.ask);
                 return; // never forward modal keys (including Esc) to the editor/runtime
             }
             if (!k.pasted and try s.slashKey(k.k)) return;
@@ -1458,6 +1509,8 @@ pub fn event(s: *App, e: input.Event) !void {
                     }
                 },
             }
+            // Progress may open on the window of an earlier page.
+            if (action == .thinking) try s.askWindow(.ask);
         },
     }
 }
@@ -1490,6 +1543,7 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
             caret = null;
         }
     }
+    try s.pollTasks(Io.Clock.awake.now(s.io).toMilliseconds());
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     s.receiveEdit();
@@ -1517,9 +1571,72 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     s.repaint = false;
     // A purely decorative repaint must leave a quiet interval for hc's input-settle gate.
     // Keyboard, resize and phase changes wake poll without waiting for this timeout.
+    s.poll_wait = false;
     if (s.view.status == .working) return View.frame_ms;
-    // Progress keeps its clocks and the followed output live while idle too.
-    return if (s.overlay != null and s.overlay.?.kind == .progress) 1000 else -1;
+    // Progress and a running task's pager keep their clocks, facts and
+    // followed output live while idle too.
+    s.poll_wait = s.watching();
+    return s.pollWait(-1);
+}
+
+/// How long the loop may wait after a frame. While idle under Progress or a
+/// live pager, until the absolute deadline: a slow paint must not push the
+/// next read back.
+fn pollWait(s: *const App, interval: i32) i32 {
+    if (!s.poll_wait) return interval;
+    const left = s.poll_at - Io.Clock.awake.now(s.io).toMilliseconds();
+    return @intCast(std.math.clamp(left, 1, 1000));
+}
+
+/// Progress, or the pager on a running background task.
+fn watching(s: *const App) bool {
+    const o = s.overlay orelse return false;
+    return o.kind == .progress or (o.kind == .pager and o.task != null);
+}
+
+/// While no turn runs the UI thread owns the runtime: read the task window
+/// that Progress or a live pager shows once a second. Workers publish no
+/// event per archive read, so this is how observed bytes and states keep
+/// moving after an archive stops growing. A new page comes from askWindow.
+/// During a turn the owner delivers the window, and the deadline posts again
+/// a page the full queue refused. Either way the pager follows the copied
+/// rows at the same deadline; a redraw before it touches no file.
+fn pollTasks(s: *App, now: i64) !void {
+    const cursor = blk: {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        if (!s.watching()) return;
+        // A key's redraw before the deadline reads neither the window nor the pager's file.
+        if (now < s.poll_at) return;
+        s.poll_at = now + 1000;
+        if (s.worker != null or s.view.owner == null) break :blk null;
+        break :blk s.view.task_cursor;
+    };
+    if (cursor == null and s.worker != null) try s.askWindow(.retry);
+    // Borrowed until the next call; copied under the view lock.
+    const tasks = if (cursor) |at| s.engine.taskWindow(at) else null;
+    try s.view.mutex.lock(s.io);
+    defer s.view.mutex.unlock(s.io);
+    if (tasks) |rows| try s.view.setTasks(rows);
+    const o = if (s.overlay) |*o| o else return;
+    const id = if (o.kind == .pager) o.task orelse return else return;
+    if (s.view.settled(id)) |b| return o.backgroundFacts(s.engine, b.archive, b.bg.?, false);
+    const facts = (s.view.findTask(id) orelse return).progress orelse return;
+    var buf: [128]u8 = undefined;
+    try o.backgroundFacts(s.engine, try livePath(&buf, id, facts), facts, true);
+}
+
+/// A running task's own archive by full ID, once it has one.
+fn livePath(buf: *[128]u8, id: m.task.Id, facts: m.task.Progress) !?[]const u8 {
+    if (!facts.hasArchive()) return null;
+    var name: [64]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&name);
+    return try m.task.archivePath(buf, try id.text(fixed.allocator()));
+}
+
+/// On the owner's thread: the window Progress asked for. Caller holds view.mutex.
+fn ownWindow(s: *App) !void {
+    try s.view.setTasks(s.engine.taskWindow(s.view.task_cursor));
 }
 
 fn winsize(rows: u16, cols: u16) v.Winsize {
@@ -1959,7 +2076,7 @@ fn loop(s: *App, initial: ?[]const u8) !void {
         try s.refreshPreview();
         // Keys read while the frame waited for the caret may have quit.
         if (s.quitting) break;
-        var timeout = interval;
+        var timeout = s.pollWait(interval);
         if (first) |msg| {
             first = null;
             // The first submitted line uses exactly the editor grammar, after
@@ -2773,10 +2890,10 @@ test "draw schedules a poll timeout only while working" {
     try t.expect(View.frame_ms >= 200 and View.frame_ms <= 250);
     for (0..2) |pass| {
         if (pass != 0) {
-            var tasks: rt.TaskViews = @splat(null);
-            tasks[3] = .{ .id = .{ .epoch = 1, .call = 1, .op = 1 }, .state = .running, .start_ms = 1, .timeout_s = 42 };
+            const row: rt.TaskView = .{ .id = .{ .epoch = 1, .call = 1, .op = 1 }, .state = .running, .start_ms = 1, .timeout_s = 42 };
+            const tasks: rt.TaskViews = .{ .version = 1, .rows = &.{row}, .total = 1 };
             observeTasks(&app, tasks);
-            try t.expect(app.view.tasks[3].?.state == .running);
+            try t.expect(app.view.tasks[0].?.state == .running);
             try t.expectEqual(1, try posix.poll(&poll, 0));
             try app.drainWake(poll[0].revents);
             observeTasks(&app, tasks); // unchanged projection must not schedule another frame
@@ -2790,9 +2907,9 @@ test "draw schedules a poll timeout only while working" {
             if (pass != 0 and state != .working) {
                 const flushed = tty.writer().end;
                 for (0..3) |_| try t.expectEqual(@as(i32, -1), try app.draw(&frame));
-                var changed = app.view.tasks;
-                changed[3].?.timeout_s += 1;
-                observeTasks(&app, changed);
+                var changed = app.view.tasks[0].?;
+                changed.timeout_s += 1;
+                observeTasks(&app, .{ .rows = &.{changed}, .total = 1, .version = app.view.task_version + 1 });
                 try t.expectEqual(1, try posix.poll(&poll, 0));
                 try app.drainWake(poll[0].revents);
                 try t.expectEqual(@as(i32, -1), try app.draw(&frame));
@@ -2805,9 +2922,175 @@ test "draw schedules a poll timeout only while working" {
     }
     // Ctrl+T Progress keeps a slow clock while idle, for its elapsed times and follow view.
     app.overlay = Overlay.progressView(&app.view);
-    try t.expectEqual(@as(i32, 1000), try app.draw(&frame));
+    const slow = try app.draw(&frame);
+    try t.expect(slow > 0 and slow <= 1000);
     app.closeOverlay();
     try t.expectEqual(@as(i32, -1), try app.draw(&frame));
+}
+
+test "while idle, Progress reads the task window once a second, at once on a page change, and not on every redraw" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
+    defer engine.deinit();
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    const output = try t.allocator.alloc(u8, 128 * 1024);
+    defer t.allocator.free(output);
+    const saved = tty.writer().*;
+    tty.writer().* = .fixed(output);
+    defer tty.writer().* = saved;
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, tty.writer());
+    var frame = std.heap.ArenaAllocator.init(t.allocator);
+    defer frame.deinit();
+    var app = testApp(&engine);
+    defer app.view.deinit();
+    defer app.region.deinit();
+    defer app.closeOverlay();
+    app.tty = &tty;
+    app.terminal = &vx;
+    app.view.owner = &engine;
+    app.overlay = Overlay.progressView(&app.view);
+    // Archive activity without new file bytes still reaches Progress.
+    _ = engine.archive_version.fetchAdd(1, .release);
+    const wait = try app.draw(&frame);
+    try t.expect(wait > 0 and wait <= 1000);
+    const first = engine.taskViews().version;
+    try t.expectEqual(first, app.view.task_version);
+    // A key's redraw before the deadline reads nothing and keeps the deadline.
+    _ = engine.archive_version.fetchAdd(1, .release);
+    const left = try app.draw(&frame);
+    try t.expect(left > 0 and left <= 1000);
+    try t.expectEqual(first, app.view.task_version);
+    // At the deadline the next redraw reads again.
+    app.poll_at = 0;
+    _ = try app.draw(&frame);
+    try t.expectEqual(first + 1, app.view.task_version);
+    // A page change loads at once, through the runtime, not the redraw.
+    engine.observer = app.observer();
+    defer engine.observer = .{};
+    app.view.task_cursor = 100;
+    try app.askWindow(.ask);
+    try t.expectEqual(100, app.view.window_cursor);
+    // The wait runs to the deadline: time spent painting and after it counts.
+    app.poll_at = 0;
+    const interval = try app.draw(&frame);
+    try app.io.sleep(.fromMilliseconds(50), .awake);
+    try t.expect(app.pollWait(interval) <= 950);
+}
+
+test "during a turn the owner delivers the window Progress asked for, and a live pager follows the copied rows at the deadline" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
+    defer engine.deinit();
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    defer s.stop();
+    s.wake_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer for (s.wake_fds) |fd| Io.Threaded.closeFd(fd);
+    s.view.owner = &engine;
+    s.worker = .{ .any_future = null, .result = {} };
+    defer s.worker = null;
+    // Progress asked for the window at slot 100; the owner's refresh of the
+    // first window reads that one too, on the owner's thread.
+    s.view.task_cursor = 100;
+    observeTasks(&s, .{ .version = 1 });
+    try t.expectEqual(100, s.view.window_cursor);
+    // During a silent Bash call the version stays put: a page asked for
+    // with PgUp or PgDn still lands, and a stale one does not.
+    s.view.task_cursor = 0;
+    observeTasks(&s, .{ .version = 1 });
+    try t.expectEqual(0, s.view.window_cursor);
+    observeTasks(&s, .{ .version = 1, .cursor = 100 });
+    try t.expectEqual(0, s.view.window_cursor);
+    s.view.task_cursor = 100;
+    observeTasks(&s, .{ .version = 1, .cursor = 100 });
+    try t.expectEqual(100, s.view.window_cursor);
+    // A pager on a running task takes its facts from the rows the owner delivered.
+    s.view.task_cursor = 0;
+    const id: m.task.Id = .{ .epoch = 2, .call = 1, .op = 1 };
+    var row: rt.TaskView = .{ .id = id, .state = .running, .start_ms = 1, .timeout_s = 60, .progress = .{ .observed_bytes = 4, .saved_bytes = 4 } };
+    s.overlay = try Overlay.backgroundPager(t.allocator, &engine, null, row.progress.?, id);
+    row.progress.?.observed_bytes = 40;
+    observeTasks(&s, .{ .version = 2, .rows = &.{row}, .total = 1 });
+    const now = s.view.now();
+    try s.pollTasks(now);
+    try t.expectEqual(40, s.overlay.?.facts.?.observed_bytes);
+    // A key's redraw before the deadline leaves the pager and its file alone;
+    // the deadline brings the newer rows.
+    row.progress.?.observed_bytes = 80;
+    observeTasks(&s, .{ .version = 3, .rows = &.{row}, .total = 1 });
+    try s.pollTasks(now + 10);
+    try t.expectEqual(40, s.overlay.?.facts.?.observed_bytes);
+    try s.pollTasks(now + 1000);
+    try t.expectEqual(80, s.overlay.?.facts.?.observed_bytes);
+}
+
+test "during a turn Progress posts a page once, and retries a post the full queue refused at the deadline" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
+    defer engine.deinit();
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    defer s.stop();
+    defer s.closeOverlay();
+    s.wake_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer for (s.wake_fds) |fd| Io.Threaded.closeFd(fd);
+    s.view.owner = &engine;
+    s.worker = .{ .any_future = null, .result = {} };
+    defer s.worker = null;
+    s.overlay = Overlay.progressView(&s.view);
+    // PgDn asked for slot 100 and the owner took the request.
+    s.overlay.?.progress.cursor = 100;
+    s.view.task_cursor = 100;
+    try s.askWindow(.ask);
+    (engine.queue.popCommand(t.io) orelse return error.TestUnexpectedResult).release(engine.gpa);
+    // While that delivery is pending an arrow key posts nothing.
+    try s.event(.{ .key = .{ .k = .{ .codepoint = v.Key.down }, .pasted = false } });
+    try t.expectEqual(0, engine.queue.len);
+    observeTasks(&s, engine.taskWindow(100));
+    try t.expectEqual(100, s.view.window_cursor);
+    // A full queue refuses the next page. Keys before the deadline post
+    // nothing even once there is room; the deadline posts it again.
+    while (true) engine.post(.ack_effects) catch |err| switch (err) {
+        error.QueueFull => break,
+        else => return err,
+    };
+    s.overlay.?.progress.cursor = 200;
+    s.view.task_cursor = 200;
+    try s.askWindow(.ask);
+    engine.queue.clear(t.io, engine.gpa);
+    for (0..3) |_| try s.event(.{ .key = .{ .k = .{ .codepoint = v.Key.down }, .pasted = false } });
+    try t.expectEqual(0, engine.queue.len);
+    s.poll_at = 0;
+    try s.pollTasks(s.view.now());
+    const ev = engine.queue.popCommand(t.io) orelse return error.TestUnexpectedResult;
+    defer ev.release(engine.gpa);
+    try t.expectEqual(200, ev.data.command.task_window);
+    observeTasks(&s, engine.taskWindow(200));
+    try t.expectEqual(200, s.view.window_cursor);
 }
 
 test "Ctrl-click reads stable painted links across view, overlay, frame reset and diff; motion is quiet" {
@@ -3180,7 +3463,7 @@ test "whole-output copy refuses a live tail, incomplete log and length mismatch"
             s.view.pending.clearRetainingCapacity();
         }
     }
-    const arc = try @import("pager.zig").open(s.a, &engine, path);
+    const arc = try @import("pager.zig").open(s.a, &engine, path, null);
     defer arc.close(s.a);
     try file.setLength(t.io, 2);
     var doc: @import("render_text.zig") = .{};
@@ -3311,7 +3594,7 @@ test "unknown effects block steering restart before and after acknowledgement" {
     defer s.stop();
     engine.armed = true;
     try rt.testWatches(&engine, &.{"true"});
-    engine.slots[0].awaitWorker();
+    engine.slots.get(0).?.awaitWorker();
     try t.expect(try engine.drainBackground());
     try t.expect(engine.canAutoWake());
     try t.expect(try s.ctl(.{ .steer = "never replay" }));
@@ -3427,7 +3710,7 @@ test "endTurn prioritizes steering over wake and never steals a live editor draf
     for ([_]bool{ true, false }) |steering| {
         engine.armed = true;
         try rt.testWatches(&engine, &.{"true"});
-        engine.slots[0].awaitWorker();
+        engine.slots.get(0).?.awaitWorker();
         try t.expect(try engine.drainBackground());
         try t.expect(engine.canAutoWake());
         if (steering) try t.expect(try s.ctl(.{ .steer = "steering" }));
@@ -3665,6 +3948,33 @@ test "steering reservations protect full drafts and oversize skill expansion wit
     try t.expect(r.steered == 15 and !r.held);
 }
 
+test "/bg cancel all leaves one stop cell per task, including those beyond the dock" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    r.observer = s.observer();
+    const jobs: [6][]const u8 = @splat("exec sleep 60");
+    try rt.testWatches(&r, &jobs);
+    try t.expectEqual(2, s.view.hidden_tasks);
+    try t.expect(try s.ctl(.{ .bg = .all }));
+    try r.shutdownBackground();
+    var stops: usize = 0;
+    for (s.view.blocks.items) |b| if (b.kind == .stop) {
+        try t.expectEqual(.stopped, b.stop);
+        stops += 1;
+    };
+    try t.expectEqual(jobs.len, stops);
+    try t.expectEqual(0, s.view.stopping.count());
+}
+
 test "interactive cancellation parks drafts across endTurn resize and background completion until explicit input" {
     const t = std.testing;
     for ([_][]const u8{ "\x03", "\x1b" }) |cancel| {
@@ -3687,7 +3997,7 @@ test "interactive cancellation parks drafts across endTurn resize and background
         try t.expectEqualStrings("draft", s.editor.bytes.items);
         try t.expectEqual(5, s.editor.cursor);
         try rt.testWatches(&r, &.{"true"});
-        r.slots[0].awaitWorker();
+        r.slots.get(0).?.awaitWorker();
         resized(&s);
         try s.endTurn();
         try s.endTurn();

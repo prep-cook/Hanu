@@ -54,9 +54,11 @@ cp -R "$here/messages" "$input/"
 chmod 755 "$input/hanu" "$input/messages"
 chmod 644 "$input"/*.py "$input/messages"/*
 shift
+# The pids limit counts threads. progress.py paging peaks at 445: 108 tasks,
+# each a Bash process, its sleep and two Hanu threads (supervisor, archive).
 docker run --rm --cidfile "$stage/cid" --stop-timeout=1 --pull=never \
     --network=none --cap-drop=ALL --security-opt=no-new-privileges \
-    --pids-limit=256 --memory=1g --tmpfs /root:mode=0700 --tmpfs /tmp:rw,exec,nosuid,nodev,mode=0700 \
+    --pids-limit=1024 --memory=1g --tmpfs /root:mode=0700 --tmpfs /tmp:rw,exec,nosuid,nodev,mode=0700 \
     --mount "type=bind,src=$input,dst=/case,readonly" --entrypoint bash -- "$image" -euc '
         cd /tmp
         mkdir -m700 bin run config data state cache tmp home project

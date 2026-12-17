@@ -1,4 +1,4 @@
-//! The only payload buffers in the collector. Stream order is observed drain order.
+//! Foreground only. One merged pipe feeds the preview and head/tail rings.
 
 const std = @import("std");
 const Writer = std.Io.Writer;
@@ -39,7 +39,6 @@ preview: Ring(preview_cap) = .{},
 total: u64 = 0,
 newlines: u64 = 0,
 spilled: bool = false,
-limit: u64 = std.math.maxInt(u64),
 incomplete: bool = false,
 
 fn write(s: *Sink, w: *Writer, b: []const u8) void {
@@ -53,7 +52,7 @@ fn writePrefix(s: *Sink, w: *Writer) void {
     for (s.tail.parts()) |p| s.write(w, p);
 }
 
-/// Drain either pipe directly into the ring. No fourth ingress payload buffer.
+/// Drain the pipe directly into the ring. No fourth ingress payload buffer.
 pub fn writable(s: *Sink) []u8 {
     return s.preview.data[s.preview.end..];
 }
@@ -67,11 +66,7 @@ pub fn advance(s: *Sink, w: *Writer, count: usize) void {
         s.spilled = true;
         s.writePrefix(w);
     }
-    if (s.spilled) {
-        const keep = @min(b.len, s.limit -| (s.total - b.len));
-        if (keep != 0) s.write(w, b[0..keep]);
-        if (keep < b.len) s.incomplete = true;
-    }
+    if (s.spilled) s.write(w, b);
     const n = @min(b.len, head_cap - s.head_len);
     @memcpy(s.head[s.head_len..][0..n], b[0..n]);
     s.head_len += n;

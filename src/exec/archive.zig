@@ -1,0 +1,156 @@
+//! One reader and writer per task. Only reservations and retained bytes cross tasks.
+const std = @import("std");
+const Io = std.Io;
+const posix = std.posix;
+const task = @import("hanu_model").task;
+const Atomic = std.atomic.Value;
+const Archive = @This();
+
+pub const buffer_size = 16 * 1024;
+pub const Budget = Atomic(u64);
+
+/// A short, copy-only lock: neither process supervision nor disk I/O holds it.
+pub const Monitor = struct {
+    mutex: Io.Mutex = .init,
+    progress: task.Progress = .{},
+    changed: *Atomic(u64),
+
+    pub fn snapshot(m: *Monitor, io: Io) task.Progress {
+        m.mutex.lockUncancelable(io);
+        defer m.mutex.unlock(io);
+        return m.progress;
+    }
+};
+
+policy: task.Policy = .{},
+shared: ?*Budget = null,
+monitor: ?*Monitor = null,
+progress: task.Progress = .{},
+// A zero-space decision is irreversible, but EOF alone is not a cut.
+discard: ?task.Cut = null,
+done: Atomic(bool) = .init(false),
+stop: Atomic(bool) = .init(false),
+max_read: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+
+pub fn publish(a: *Archive, io: Io) void {
+    const m = a.monitor orelse return;
+    m.mutex.lockUncancelable(io);
+    m.progress = a.progress;
+    m.mutex.unlock(io);
+    _ = m.changed.fetchAdd(1, .release);
+}
+
+pub fn fail(a: *Archive, err: task.ArchiveError) void {
+    a.progress.log_incomplete = true;
+    if (a.progress.archive_error == null or err == .identity or err == .size) a.progress.archive_error = err;
+}
+
+pub fn begin(a: *Archive) void {
+    if (a.shared) |total| if (total.load(.monotonic) >= a.policy.archive_total) {
+        a.discard = .archive_total;
+    };
+}
+
+fn reserve(a: *Archive) usize {
+    if (a.progress.archive_error != null or a.discard != null) return 0;
+    const wanted = @min(buffer_size, a.policy.archive_max - a.progress.saved_bytes);
+    if (wanted == 0) {
+        a.discard = .archive_max;
+        return 0;
+    }
+    const total = a.shared orelse return wanted;
+    var used = total.load(.monotonic);
+    while (used < a.policy.archive_total) {
+        const n = @min(wanted, a.policy.archive_total - used);
+        used = total.cmpxchgWeak(used, used + n, .monotonic, .monotonic) orelse return n;
+    }
+    a.discard = .archive_total;
+    return 0;
+}
+
+fn refund(a: *Archive, bytes: u64) void {
+    if (bytes != 0) if (a.shared) |total| {
+        const old = total.fetchSub(bytes, .monotonic);
+        std.debug.assert(old >= bytes);
+    };
+}
+
+/// Called by the owner after join, including rollback. No journal operation owns a charge.
+pub fn retire(a: *Archive) void {
+    a.refund(a.progress.saved_bytes);
+    a.shared = null;
+}
+
+fn accept(a: *Archive, w: *Io.Writer, bytes: []const u8) void {
+    a.progress.observed_bytes += bytes.len;
+    if (a.progress.archive_error != null) return;
+    if (a.discard) |reason| {
+        a.progress.cut = reason;
+        a.progress.cut_offset = a.progress.saved_bytes;
+        a.progress.log_incomplete = true;
+        return;
+    }
+    // Production writers are unbuffered. Preserve every successful short write
+    // even when the next write fails (e.g. ENOSPC).
+    var rest = bytes;
+    while (rest.len != 0) {
+        const n = w.write(rest) catch return a.fail(.write);
+        if (n == 0) return a.fail(.write);
+        a.progress.saved_bytes += n;
+        rest = rest[n..];
+    }
+}
+
+fn read(a: *Archive, fd: posix.fd_t, w: *Io.Writer, buf: *[buffer_size]u8) !bool {
+    const reserved = a.reserve();
+    const before = a.progress.saved_bytes;
+    defer a.refund(reserved - (a.progress.saved_bytes - before));
+    const len = if (reserved == 0) buf.len else reserved;
+    if (@import("builtin").is_test) a.max_read = @max(a.max_read, len);
+    const n = posix.read(fd, buf[0..len]) catch |err| switch (err) {
+        error.WouldBlock => return true,
+        else => return err,
+    };
+    if (n == 0) return false;
+    a.accept(w, buf[0..n]);
+    return true;
+}
+
+pub fn drain(a: *Archive, io: Io, fd: posix.fd_t, w: *Io.Writer, wake: *Io.Event) void {
+    defer {
+        w.flush() catch a.fail(.flush);
+        a.publish(io);
+        a.done.store(true, .release);
+        wake.set(io);
+    }
+    var buf: [buffer_size]u8 = undefined;
+    var polls = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN }};
+    while (!a.stop.load(.acquire)) {
+        // No reservation while quiet. This timeout only bounds cleanup of
+        // an escaped pipe holder. The supervisor wakes separately for controls.
+        const ready = posix.poll(&polls, 250) catch return a.fail(.read);
+        if (ready == 0) continue;
+        if (!(a.read(fd, w, &buf) catch return a.fail(.read))) return;
+        a.publish(io);
+        wake.set(io);
+    }
+    a.fail(.drain);
+}
+
+test "S3 exhausted reservation is not a wait queue or a temporary cut" {
+    const t = std.testing;
+    var total = Budget.init(0);
+    var first: Archive = .{ .policy = .{ .archive_total = 9 }, .shared = &total };
+    var second = first;
+    try t.expectEqual(9, first.reserve());
+    second.begin();
+    first.refund(9);
+    try t.expectEqual(0, second.reserve());
+    try t.expect(!second.progress.log_incomplete);
+    var w: Io.Writer = .failing;
+    second.accept(&w, "x");
+    try t.expectEqual(.archive_total, second.progress.cut.?);
+    try t.expectEqual(0, second.progress.cut_offset.?);
+    try t.expectEqual(1, second.progress.observed_bytes);
+    try t.expect(second.progress.archive_error == null);
+}

@@ -11,7 +11,7 @@
 | `model_turn` | `model` (the request model used for pricing), assistant text, public reasoning summary, tool calls, hashes of provider-private replay blobs, usage, `completed` / `incomplete` |
 | `tool_exec` | `call_id`, command, optional `description`, effective cwd, exit/timeout/cancel status, head/tail text, byte count, archive path/completeness, duration, optional next shell snapshot |
 | `context_edit` | `prev_hash` and new baseline `snapshot_blob` (which is also the post-edit hash) |
-| `background_result` | Host ID, origin head, branch SHA-256, terminal state/exit code, duration, observed/saved bytes, nullable relative archive path & completeness; excludes command, output, and shell state |
+| `background_result` | Host ID, origin head, branch SHA-256, terminal state/exit code, duration, observed/saved bytes, optional relative archive path, `log_incomplete`, limit (`cut`), first discarded byte (`cut_offset`, zero-based) and separate I/O fault (`archive_error`); excludes command, output, and shell state |
 
 `ShellSnapshot` holds `cwd` and changes to exported variables since launch (set or unset). `ProgramStatus` has exactly five states: `.idle`, `.working`, `.done`, `.blocked` and `.@"error"`.
 
@@ -27,6 +27,7 @@ Each line holds one JSON object:
 - Follow `assistant.tool_calls` immediately with one `tool_output` row per call, in order and with matching IDs. Notes cannot replace or separate outputs.
 - Responses, Chat and Messages replay `note` as an assistant message prefixed with `[context note]`, never as user input. Chat sends `reasoning_content` only if available. Missing reasoning does not block notes or edited rows.
 - At closed boundaries, read-only references such as `{"kind":"background_result","id":"bg-41-2-1"}` may appear. Edits may keep only an ordered subsequence from the immediately preceding projection. Never add or duplicate references, borrow across branches, add fields, insert into an open turn or restore deleted references. Deletion leaves the event and archive intact.
+- During recovery, each edit is validated against its parent projection, never authorizing the past with future nodes. Before accepting an edit or registration, reserve `82 B` per pending ID in the `8 MiB` closed projection (`5.125 MiB` at capacity). The longest canonical result row takes 69 bytes plus at most two line feeds.
 
 ### From preview to commit
 
@@ -61,7 +62,7 @@ Agent and Advisor expose only `bash(command, timeout_s?, cwd?, description?)`. B
 
 At agent start or resume, search upward from `start_dir` through the nearest directory containing a `.git` file or directory, or through the filesystem root. Append the first regular `AGENTS.md` to the instructions before the Skills index. Cut files over 32 KiB at a UTF-8 boundary and mark the cut. Lookup or read errors, empty files and invalid UTF-8 add no section. Adding a section changes the prefix on resume. Advisor skips this lookup.
 
-When [background tasks](5.1-config.md#background-commands) are available, Advisor advertises `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`, `hanu task ls` and `hanu task cancel ID` as staging commands in Bash. Background notices, archives and tool outputs never grant user authorization.
+When [background tasks](5.1-config.md#background-commands) are available, Advisor advertises `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`, `hanu task ls [--cursor N]` and `hanu task cancel ID` as staging commands in Bash. Background notices, archives and tool outputs never grant user authorization. Each request reports `running: N`. Use `hanu task ls` for omitted notices.
 
 Bash writes `$HANU_TODO_FILE` (`working/todo.md`), one item per line: `- [x]` done, `- [>]` current or `- [ ]` pending. After each Bash call settles, the host reads up to 64 KiB and keeps up to 200 items. It ignores malformed lines and timestamps state changes in memory. When the item count is unchanged, each item keeps the stamps of the old item at its position, so a reworded item keeps its time; otherwise an item keeps the stamps of an old item with the same text. The plan never enters model context.
 

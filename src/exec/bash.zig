@@ -9,8 +9,11 @@ const posix = std.posix;
 const A = std.mem.Allocator;
 const Map = std.process.Environ.Map;
 
+pub const memory = @import("memory.zig");
+pub const descriptors = @import("descriptors.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const TurnDiff = @import("turn_diff.zig");
+pub const Archive = @import("archive.zig");
 pub const Sink = @import("sink.zig");
 
 pub const Cancellation = std.atomic.Value(bool);
@@ -18,7 +21,20 @@ pub const Cancellation = std.atomic.Value(bool);
 /// These spans borrow the collector ring only during update. The runtime mailbox may
 /// copy a bounded UTF-8 preview; that copy is outside the 48 KiB collector payload.
 pub const Preview = struct { ptr: *anyopaque, update: *const fn (*anyopaque, [2][]const u8, u64) void };
-pub const Background = struct { spawned: bool = false };
+pub const Background = struct {
+    archive: Archive = .{},
+    wake: Io.Event = .unset,
+    probes: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+    spawned: bool = false,
+    signal: ?u8 = null,
+    startup: ?*Io.Mutex = null,
+    on_spawn: ?struct { ptr: *anyopaque, notify: *const fn (*anyopaque) void } = null,
+
+    pub fn endStartup(bg: *Background, io: Io) void {
+        if (bg.startup) |lock| lock.unlock(io);
+        bg.startup = null;
+    }
+};
 
 pub const Options = struct {
     background: ?*Background = null,
@@ -256,9 +272,9 @@ fn now(io: Io) i64 {
 
 const Drain = struct { timed_out: bool = false, cancelled: bool = false, cut_short: bool = false };
 
-fn supervise(io: Io, child: *const std.process.Child, deadline: i64, sink: *Sink, opts: Options) !Drain {
-    const pid = child.id.?;
-    var fds = [_]posix.pollfd{ .{ .fd = child.stdout.?.handle, .events = posix.POLL.IN }, .{ .fd = child.stderr.?.handle, .events = posix.POLL.IN } };
+fn supervise(io: Io, pid: posix.pid_t, fd: posix.fd_t, deadline: i64, sink: ?*Sink, opts: Options) !Drain {
+    var polls = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN }};
+    var idle: i64 = 10;
     var state: Drain = .{};
     var term_at: ?i64 = null;
     var kill_at: ?i64 = null;
@@ -266,11 +282,18 @@ fn supervise(io: Io, child: *const std.process.Child, deadline: i64, sink: *Sink
     var preview_at: i64 = -1;
     var previewed: u64 = 0;
     while (true) {
+        // Reset before checking the stop flag and EOF, so a concurrent wake
+        // either remains pending or is already reflected in the state below.
+        if (opts.background) |bg| {
+            bg.wake.reset();
+            if (builtin.is_test) bg.probes += 1;
+        }
         const ms = now(io);
+        var next = ms + idle;
         if (exit_at == null and try exited(pid)) exit_at = ms;
         const task_cancel = if (io.checkCancel()) false else |_| true;
         // A dead background leader fixes its own status, not the lifetime of
-        // siblings still in the PGID (even with both pipes redirected).
+        // siblings still in the PGID (even with output redirected).
         const post_exit = opts.background != null and exit_at != null;
         const cancel = task_cancel or opts.cancel.load(.acquire);
         if (term_at == null and (post_exit or cancel or ms >= deadline)) {
@@ -283,30 +306,45 @@ fn supervise(io: Io, child: *const std.process.Child, deadline: i64, sink: *Sink
         }
         // Hold the unreaped anchor through escalation; keep the full grace
         // period for cancellation/timeout initiated against a live leader.
+        if (term_at == null) next = @min(next, deadline);
         if (term_at) |at| {
             const grace_ms: i64 = if (state.cancelled or state.timed_out) 2000 else 50;
+            if (kill_at == null) next = @min(next, at + grace_ms);
             if (kill_at == null and ms - at >= grace_ms) {
                 try signalGroup(pid, .KILL, exit_at != null);
                 kill_at = ms;
             }
         }
         if (exit_at != null and (term_at == null or kill_at != null)) {
-            if (fds[0].fd == -1 and fds[1].fd == -1) break;
+            const done = if (opts.background) |bg| bg.archive.done.load(.acquire) else polls[0].fd == -1;
+            if (done) break;
+            next = @min(next, (kill_at orelse exit_at.?) + 150);
             if (ms - (kill_at orelse exit_at.?) >= 150) {
                 state.cut_short = true;
                 break;
             } // e.g. a detached holder of a write end
         }
-        if (opts.preview) |p| if (ms >= preview_at and previewed != sink.total) {
-            p.update(p.ptr, sink.previewParts(), sink.total);
-            preview_at = ms + 40;
-            previewed = sink.total;
-        };
-        _ = try posix.poll(&fds, 10);
-        for (&fds) |*p| {
-            if (p.fd < 0 or p.revents == 0) continue;
-            const n = try posix.read(p.fd, sink.writable());
-            if (n == 0) p.fd = -1 else sink.advance(opts.spill, n);
+        if (opts.background) |bg| {
+            bg.wake.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(@max(0, next - now(io))), .clock = .awake } }) catch |err| {
+                if (err == error.Timeout) idle = @min(250, idle * 2);
+                continue;
+            };
+            idle = 10;
+        } else {
+            const fg = sink.?;
+            if (opts.preview) |p| if (previewed != fg.total) {
+                if (ms >= preview_at) {
+                    p.update(p.ptr, fg.previewParts(), fg.total);
+                    preview_at = ms + 40;
+                    previewed = fg.total;
+                } else next = @min(next, preview_at);
+            };
+            if (try posix.poll(&polls, @intCast(@max(0, next - now(io)))) == 0) continue;
+            const n = posix.read(fd, fg.writable()) catch |err| switch (err) {
+                error.WouldBlock => continue,
+                else => return err,
+            };
+            if (n == 0) polls[0].fd = -1 else fg.advance(opts.spill, n);
         }
     }
     return state;
@@ -332,6 +370,16 @@ pub fn effectiveCwd(arena: A, shell: m.ShellSnapshot, spec: m.CommandSpec) ![]co
     return cwd;
 }
 
+// Only the background shell changes its preference. The group redirection
+// silences both open and write failures without hiding command diagnostics.
+const background_prelude = if (builtin.os.tag == .linux)
+    \\{ if read -r _hanu_adj </proc/self/oom_score_adj; then
+    \\    printf '%d\n' "$((_hanu_adj > 500 ? _hanu_adj : 500))" >/proc/self/oom_score_adj
+    \\  fi; unset _hanu_adj; } 2>/dev/null || :
+    \\
+else
+    "";
+
 pub fn run(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !m.ToolExec {
     const pending = try capture(arena, io, base, shell, spec, opts);
     // A cancellation racing an already exited background child cannot rewrite its status.
@@ -353,17 +401,37 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     defer if (state) |f| f.close(io);
     if (state != null and state.?.handle <= 2) return error.InvalidCaptureDescriptor;
     try io.checkCancel();
-    const start = now(io);
+    const pipe = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer Io.Threaded.closeFd(pipe[0]);
+    var writer: ?Io.Future(void) = null;
+    defer if (writer) |*future| future.await(io);
+    var write_open = true;
+    defer if (write_open) Io.Threaded.closeFd(pipe[1]);
+    if (pipe[0] <= 2 or pipe[1] <= 2) return error.InvalidCaptureDescriptor;
+    const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
+    if (posix.errno(posix.system.fcntl(pipe[0], posix.F.SETFL, nonblock)) != .SUCCESS) return error.SpawnFailed;
+    const output: Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
     const spawn: std.process.SpawnOptions = .{
-        .argv = if (background) &.{ bash, "-c", spec.command, "hanu-bg" } else &.{ bash, "-c", wrapper, "hanu-bash", spec.command, try tmp.print("{d}", .{state.?.handle}), try program(tmp, io, base, "env") },
+        .argv = if (background) &.{ bash, "-c", try std.mem.concat(tmp, u8, &.{ background_prelude, spec.command }), "hanu-bg" } else &.{ bash, "-c", wrapper, "hanu-bash", spec.command, try tmp.print("{d}", .{state.?.handle}), try program(tmp, io, base, "env") },
         .environ_map = &env,
         .cwd = .{ .path = cwd },
         .pgid = 0,
         .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
+        .stdout = .{ .file = output },
+        .stderr = .{ .file = output },
         .inherit_files = if (background) &.{} else &.{state.?},
     };
+    // Never put the display ring on a background worker's stack or in its arena.
+    const sink = if (opts.background) |bg| blk: {
+        bg.archive.begin();
+        writer = try io.concurrent(Archive.drain, .{ &bg.archive, io, pipe[0], opts.spill, &bg.wake });
+        break :blk null;
+    } else blk: {
+        const fg = try tmp.create(Sink);
+        fg.* = .{};
+        break :blk fg;
+    };
+    const start = now(io);
     // A pooled execution thread may have inherited a blocked SIGINT.
     var child = blk: {
         var mask = posix.sigemptyset();
@@ -372,17 +440,30 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
         defer _ = threadMask(posix.SIG.SETMASK, &old);
         break :blk try std.process.spawn(io, spawn);
     };
-    if (opts.background) |bg| bg.spawned = true;
-    var sink: Sink = if (background) .{ .spilled = true, .limit = m.task.max_saved } else .{};
+    Io.Threaded.closeFd(pipe[1]);
+    write_open = false;
+    if (opts.background) |bg| {
+        bg.spawned = true;
+        if (bg.on_spawn) |callback| callback.notify(callback.ptr);
+        bg.endStartup(io);
+    }
     // After spawn, all paths converge on exactly one wait. Don't let task cancellation interrupt the reap.
-    const drained = supervise(io, &child, start + @as(i64, spec.timeout_s) * 1000, &sink, opts);
+    const drained = supervise(io, child.id.?, pipe[0], start + @as(i64, spec.timeout_s) * 1000, sink, opts);
     if (std.meta.isError(drained)) signalGroup(child.id.?, .KILL, false) catch {};
     const protection = io.swapCancelProtection(.blocked);
     const term = child.wait(io);
     _ = io.swapCancelProtection(protection);
+    if (opts.background) |bg| {
+        bg.archive.stop.store(true, .release);
+        writer.?.await(io);
+        writer = null;
+    }
     const ended = try term;
+    if (opts.background) |bg| if (ended == .signal) {
+        bg.signal = @intCast(@backingInt(ended.signal));
+    };
     const flags = try drained;
-    sink.finish(opts.spill);
+    if (sink) |fg| fg.finish(opts.spill);
     var next: ?m.ShellSnapshot = null;
     if (!background and ended == .exited) {
         const len = try state.?.length(io);
@@ -409,10 +490,10 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
             .exit_code = if (ended == .exited) ended.exited else null,
             .timed_out = flags.timed_out,
             .cancelled = flags.cancelled,
-            .head_tail_output = if (background) "" else try sink.headTail(arena),
-            .total_bytes = sink.total,
-            .spill_path = if (sink.spilled) opts.spill_path else null,
-            .log_incomplete = sink.incomplete or flags.cut_short,
+            .head_tail_output = if (background) "" else try sink.?.headTail(arena),
+            .total_bytes = if (opts.background) |bg| bg.archive.progress.observed_bytes else sink.?.total,
+            .spill_path = if (background or sink.?.spilled) opts.spill_path else null,
+            .log_incomplete = flags.cut_short or if (opts.background) |bg| bg.archive.progress.log_incomplete else sink.?.incomplete,
             .duration_ms = @intCast(now(io) - start),
         },
         .candidate = next,
@@ -420,6 +501,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
 }
 
 test {
+    _ = memory;
     _ = @import("exec_test.zig");
 }
 

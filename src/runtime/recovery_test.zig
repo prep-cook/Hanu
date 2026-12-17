@@ -254,7 +254,7 @@ test "a background receipt is reported before its publication" {
     defer r.deinit();
     trace.runtime = &r;
     try R.testWatches(&r, &.{"true"});
-    r.slots[0].awaitWorker();
+    r.slots.get(0).?.awaitWorker();
     trace.events.clearRetainingCapacity();
     try t.expect(try r.drainBackground());
     var received = false;

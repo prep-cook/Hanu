@@ -110,6 +110,7 @@ const objects = @import("objects.zig");
 const output = @import("output.zig");
 
 pub fn main(init: std.process.Init) !u8 {
+    raiseDescriptors() catch |err| std.log.warn("RLIMIT_NOFILE: {t}", .{err});
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     var buf: [4096]u8 = undefined;
@@ -148,8 +149,13 @@ pub fn main(init: std.process.Init) !u8 {
     }
     const command = parsed.action;
     if (command == .task) {
-        const watch = runtime.taskCli(arena, init.io, init.environ_map, parsed.flags, out) catch |err| {
-            std.log.err("{t}", .{err});
+        var cap: u32 = 0;
+        const watch = runtime.taskCli(arena, init.io, init.environ_map, parsed.flags, out, &cap) catch |err| {
+            if (err != error.MaxTasks) {
+                std.log.err("{t}", .{err});
+            } else if (cap != 0) {
+                std.log.err("max_tasks: background.max_tasks={d} reached", .{cap});
+            } else std.log.err("max_tasks: structural ceiling of 65,536 tasks reached", .{});
             return 1;
         };
         if (watch) std.Io.File.stderr().writeStreamingAll(init.io, "staged, not started\n") catch {};
@@ -324,6 +330,7 @@ fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, tty: 
         };
     }
     const opts: runtime.Options = .{
+        .background = cfg.settings.background,
         .record_files = runtime.Session.appendTurnFiles,
         .interactive = interactive,
         .link = .{
@@ -834,4 +841,60 @@ test "fork removes the recovered copy if writing the start event fails" {
     const sessions = (try config.sessionRoot(a, t.io, tmp.dir, &env)).?;
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, try a.print("{s}/copy", .{sessions}), .{}));
     _ = try tmp.dir.statFile(t.io, try a.print("{s}/source/session.jsonl", .{sessions}), .{});
+}
+
+test "NOFILE fallback preserves hard, never lowers soft and stops at the kernel ceiling" {
+    const Sim = struct {
+        limit: std.posix.rlimit,
+        ceiling: u64,
+        calls: usize = 0,
+
+        fn apply(self: *@This(), limit: std.posix.rlimit) bool {
+            std.debug.assert(limit.max == self.limit.max and limit.cur > self.limit.cur);
+            self.calls += 1;
+            if (limit.cur > self.ceiling) return false;
+            self.limit = limit;
+            return true;
+        }
+    };
+    for ([_]u64{ 256, 10233, 65535 }) |ceiling| {
+        var sim: Sim = .{ .limit = .{ .cur = 256, .max = 65535 }, .ceiling = ceiling };
+        raiseSoft(sim.limit, &sim);
+        try std.testing.expectEqual(ceiling, sim.limit.cur);
+        try std.testing.expect(sim.calls <= 17);
+        sim.limit.cur = sim.limit.max;
+        sim.calls = 0;
+        raiseSoft(sim.limit, &sim);
+        try std.testing.expectEqual(0, sim.calls);
+    }
+}
+
+const NoFile = struct {
+    fn apply(_: @This(), limit: std.posix.rlimit) bool {
+        std.posix.setrlimit(.NOFILE, limit) catch return false;
+        return true;
+    }
+};
+
+fn raiseSoft(limit: std.posix.rlimit, setter: anytype) void {
+    if (limit.cur >= limit.max) return;
+    var next = limit;
+    next.cur = limit.max;
+    if (setter.apply(next)) return;
+    // Darwin can reject an infinite hard limit as a soft value. Never
+    // replace the hard field with the kernel's per-process ceiling.
+    var lo = limit.cur;
+    var hi: std.posix.rlim_t = @min(limit.max - 1, std.math.maxInt(std.posix.fd_t));
+    while (lo < hi) {
+        next.cur = lo + (hi - lo + 1) / 2;
+        if (setter.apply(next)) lo = next.cur else hi = next.cur - 1;
+    }
+}
+
+fn raiseDescriptors() !void {
+    const old = try std.posix.getrlimit(.NOFILE);
+    if (old.cur == old.max) return;
+    raiseSoft(old, NoFile{});
+    const actual = try std.posix.getrlimit(.NOFILE);
+    if (actual.cur != actual.max) std.log.warn("RLIMIT_NOFILE: using soft limit {d}, hard limit {d}", .{ actual.cur, actual.max });
 }

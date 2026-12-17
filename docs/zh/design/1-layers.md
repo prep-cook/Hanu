@@ -55,6 +55,6 @@ graph TB
 <a id="performance-exception"></a>
 ## 性能例外
 
-`L1 exec/sink.zig` 是唯一获批的例外（`KEEP(perf-exemption)`）。两条管道直接读入预览环。流式预览和被截断的模型输出共用同一个采集器。[§6.1](6-invariants.md#61-resource-limits) 只限制其 payload，不限制每次调用的全部内存。
+`L1 exec/sink.zig` 是唯一获批的例外（`KEEP(perf-exemption)`）。前台 Bash 的输出通过一条管道直接读入预览环。后台任务用 `exec/archive.zig` 读取输出，不分配预览环。流式预览和被截断的模型输出共用同一个采集器。[§6.1](6-invariants.md#61-resource-limits) 只限制其 payload，不限制每次调用的全部内存。
 
 `L3 tui` 使用 `frame.reset(.retain_capacity)` 或按宽度缓存折行时不需要例外。

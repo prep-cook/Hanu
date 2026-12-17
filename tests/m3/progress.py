@@ -1,7 +1,8 @@
 """The model's plan: todo.md through Bash, the status-row todo and Ctrl+T Progress."""
 import os, pathlib, re, sys, time
+from contextlib import ExitStack
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, Terminal, answer, complete, locate, setup, tool, wait
+from fixture import Lab, Terminal, answer, complete, locate, project, setup, tool, wait
 
 
 def plan(*marks):
@@ -80,5 +81,60 @@ def main():
     print('PASS todo through Bash: status row 1/3 then 2/3; Ctrl+T Progress expands with times and follows', flush=True)
 
 
+
+def paging():
+    """Past 100 tasks, PgDn in Progress during a silent Bash call shows the
+    next window at once: no report, output or model request brings it."""
+    gate, hold = project / 'paging-release', project / 'paging-hold'
+
+    def watch(n):
+        return f"hanu task watch --timeout-s 600 -- ': t{n:03d}; until test -e {gate}; do sleep .5; done'"
+
+    # Three turns of three calls with 12 watches each: 108 tasks in slot order.
+    starts = [[tool(f'w{turn}{call}', '\n'.join(watch(36 * turn + 12 * call + n) for n in range(1, 13)))
+               for call in range(3)] for turn in range(3)]
+
+    def reply(body, i, conn):
+        if i <= 6 and i % 2:
+            return [complete(str(i), *starts[i // 2])], False
+        if i == 7:
+            return [complete(str(i), tool('silent', f'until test -e {hold}; do sleep .05; done', 120))], False
+        return [complete(str(i), answer('ok'))], False
+
+    def shown(needle):
+        return term.pump(.05) or any(needle in line for line in term.screen.lines())
+
+    with Lab('paging', reply) as lab, Terminal('paging', ['advisor']) as term, ExitStack() as cleanup:
+        cleanup.callback(hold.touch)
+        for turn in range(3):
+            term.submit(f'start batch {turn}')
+        term.submit('wait', end='working')
+        wait(lambda: len(lab.wires) == 7, 'silent call')
+        os.write(term.fd, b'\x14')
+        wait(lambda: shown('t001'), 'Progress page 1')
+        assert not any('t101' in line for line in term.screen.lines()), term.screen.lines()
+        wires = len(lab.wires)
+        # PgDn scrolls to the end of the first window, then asks for the next.
+        deadline = time.monotonic() + 8
+        while not shown('t101') and time.monotonic() < deadline:
+            os.write(term.fd, b'\x1b[6~')
+            for _ in range(4):
+                term.pump(.05)
+        lines = term.screen.lines()
+        assert any('t101' in line for line in lines) and any('t108' in line for line in lines), lines
+        assert not any('t100' in line for line in lines), lines
+        # PgUp at the top goes back to the first window, again without an event.
+        os.write(term.fd, b'\x1b[5~')
+        wait(lambda: shown('t001'), 'Progress page 1 again', 5)
+        assert len(lab.wires) == wires and not hold.exists(), lab.wires[wires:]
+        at = len(term.raw)
+        hold.touch()
+        term.until(at, [term.osc('done')], 20)
+        os.write(term.fd, b'\x1b')
+        wait(lambda: shown('Message Hanu'), 'Progress closed', 5)
+    print('PASS Progress pages past 100 tasks with PgDn and PgUp during a silent Bash call', flush=True)
+
+
 if __name__ == '__main__':
     main()
+    paging()

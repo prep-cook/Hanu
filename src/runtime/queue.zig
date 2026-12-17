@@ -20,6 +20,7 @@ pub const Input = struct {
 
 pub const Command = union(enum) {
     bg: Background,
+    task_window: u32,
     cancel,
     clear,
     segment,
@@ -84,12 +85,18 @@ input_seq: u64 = 0,
 input_tail: u64 = 0,
 input_count: usize = 0,
 cancel_through: u64 = 0,
-ready_mask: u4 = 0,
 completion_seq: u64 = 0,
 observed_seq: u64 = 0,
-completed: [4]struct { ms: i64 = 0, seq: u64 = 0 } = @splat(.{}),
-expected: [4]?m.task.Token = @splat(null),
+cancelling: usize = 0,
+completed: std.AutoHashMapUnmanaged(TaskKey, Completion) = .empty,
+expected: std.AutoHashMapUnmanaged(TaskKey, Expected) = .empty,
 defer_navigation: bool = false,
+
+const TaskKey = struct { slot: u32, generation: u64 };
+const Expected = struct { token: m.task.Token, started: bool = false, cancelling: bool = false };
+fn identity(t: m.task.Token) TaskKey {
+    return .{ .slot = t.slot, .generation = t.generation };
+}
 
 fn urgent(e: Event) bool {
     return e.data == .command and switch (e.data.command) {
@@ -106,11 +113,24 @@ fn remove(q: *Q, i: usize) Event {
     return e;
 }
 
+fn windowIndex(q: *const Q) ?usize {
+    for (q.items[0..q.len], 0..) |e, i| {
+        if (e.data == .command and e.data.command == .task_window) return i;
+    }
+    return null;
+}
+
 pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
     var e = in;
     if (e.data == .preview and q.len >= 248) return;
+    if (e.data == .command and e.data.command == .task_window) {
+        if (q.windowIndex()) |i| {
+            q.items[i].data.command = e.data.command;
+            return;
+        }
+    }
     if (e.data == .command and !urgent(e) and q.len >= 252) return error.QueueFull;
     // Reserve two slots for joined workers. Keep distinct commands in arrival order:
     // e.g. a branch followed by a rewind must create the branch before moving it.
@@ -255,7 +275,7 @@ pub fn takeFiles(q: *Q, io: Io) ?FileResult {
 pub fn hasPendingWork(q: *Q, io: Io) bool {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
-    return q.files != null or q.ready_mask != 0 or q.cancel_pending or q.commandIndex(.live) != null;
+    return q.files != null or q.completed.count() != 0 or q.cancel_pending or q.commandIndex(.live) != null;
 }
 
 pub fn hasCommands(q: *Q, io: Io) bool {
@@ -290,7 +310,11 @@ fn commandIndex(q: *Q, mode: CommandMode) ?usize {
         const cmd = e.data.command;
         switch (mode) {
             .all => return i,
-            .steering => return if (cmd == .steer or cmd == .enqueue) i else null,
+            .steering => switch (cmd) {
+                .task_window => continue,
+                .steer, .enqueue => return i,
+                else => return null,
+            },
             .controls => return if (cmd == .steer or cmd == .enqueue) null else i,
             .live => {
                 if (q.defer_navigation and switch (cmd) {
@@ -317,7 +341,7 @@ fn commandLocked(q: *Q, mode: CommandMode) ?Event {
 
 // A notification is not a receipt: leave the level intact for collect.
 fn edgeLocked(q: *Q) ?Event {
-    if (q.ready_mask == 0 or q.observed_seq == q.completion_seq) return null;
+    if (q.completed.count() == 0 or q.observed_seq == q.completion_seq) return null;
     q.observed_seq = q.completion_seq;
     return .{ .key = .{ .epoch = .initial, .attempt = 0 }, .data = .background_ready };
 }
@@ -338,9 +362,12 @@ pub fn take(q: *Q, io: Io, want: Kind, joining: bool) !Event {
             .ended => |k| if (k == want) return q.remove(i),
             .wake => if (want == .timer) return q.remove(i),
         };
-        // During join, prefer an existing terminal event over the edge. No
-        // controls may run, but a long reap must not freeze the task view.
-        if (joining) if (q.edgeLocked()) |e| return e;
+        // During join, prefer terminal events and defer controls. A long
+        // reap must still serve task pages and background readiness.
+        if (joining) {
+            if (q.edgeLocked()) |e| return e;
+            if (q.windowIndex()) |i| return q.remove(i);
+        }
         try q.ready.wait(io, &q.mutex);
     }
 }
@@ -352,43 +379,87 @@ pub fn clear(q: *Q, io: Io, a: std.mem.Allocator) void {
     while (q.len > 0) q.remove(q.len - 1).release(a);
 }
 
-/// Level-triggered completions share the mailbox lock, never an Event slot.
+/// Reserve both maps before publishing a foreground batch. Completion must not allocate.
+pub fn reserve(q: *Q, io: Io, a: std.mem.Allocator, n: usize) !void {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    const size: u32 = @intCast(q.expected.count() + n);
+    try q.expected.ensureTotalCapacity(a, size);
+    try q.completed.ensureTotalCapacity(a, size);
+}
+
+pub fn deinitTasks(q: *Q, a: std.mem.Allocator) void {
+    q.expected.deinit(a);
+    q.completed.deinit(a);
+}
+
 pub fn expect(q: *Q, io: Io, t: m.task.Token) void {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
-    std.debug.assert(q.expected[t.slot] == null);
-    q.expected[t.slot] = t;
+    q.expected.putAssumeCapacityNoClobber(identity(t), .{ .token = t });
+}
+
+/// Starts use the existing token latch, never a lossy preview. An early
+/// completion without a successful spawn is itself the acknowledgment.
+pub fn started(q: *Q, io: Io, token: m.task.Token) void {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    const entry = q.expected.getPtr(identity(token)) orelse return;
+    if (!std.meta.eql(entry.token, token)) return;
+    entry.started = true;
+    q.ready.signal(io);
+}
+
+pub fn awaitStart(q: *Q, io: Io, token: m.task.Token, controls: bool) ?bool {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    while (true) {
+        if (q.expected.get(identity(token)).?.started) return true;
+        if (q.readyLocked(token)) return false;
+        if (controls and (q.cancel_pending or q.commandIndex(.live) != null)) return null;
+        q.ready.waitUncancelable(io, &q.mutex);
+    }
 }
 
 pub fn complete(q: *Q, io: Io, t: m.task.Token) bool {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
-    const expected_token = q.expected[t.slot] orelse return false;
-    if (!std.meta.eql(expected_token, t)) return false;
-    const bit = @as(u4, 1) << @intCast(t.slot);
-    if (q.ready_mask & bit == 0) {
-        q.completion_seq += 1;
-        q.completed[t.slot] = .{ .ms = Io.Clock.awake.now(io).toMilliseconds(), .seq = q.completion_seq };
-        q.ready_mask |= bit;
-        q.ready.signal(io);
-    }
+    const key = identity(t);
+    const entry = q.expected.get(key) orelse return false;
+    if (!std.meta.eql(entry.token, t) or q.completed.contains(key)) return false;
+    if (entry.cancelling) q.cancelling -= 1;
+    q.completion_seq += 1;
+    q.completed.putAssumeCapacityNoClobber(key, .{ .token = t, .seq = q.completion_seq });
+    q.ready.signal(io);
     return true;
 }
 
-pub fn readyTokens(q: *Q, io: Io) [4]?m.task.Token {
+pub fn cancellingTask(q: *Q, io: Io, t: m.task.Token, value: bool) void {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
-    var out: [4]?m.task.Token = @splat(null);
-    for (q.expected, 0..) |token, i| {
-        if (q.ready_mask & (@as(u4, 1) << @intCast(i)) != 0) out[i] = token;
-    }
-    return out;
+    const key = identity(t);
+    const entry = q.expected.getPtr(key) orelse return;
+    if (entry.cancelling == value or q.completed.contains(key)) return;
+    entry.cancelling = value;
+    if (value) q.cancelling += 1 else q.cancelling -= 1;
 }
 
-pub fn readyMask(q: *Q, io: Io) u4 {
+/// The owner holds the mailbox lock while copying a single window.
+pub fn readyLocked(q: *Q, t: m.task.Token) bool {
+    const stamp = q.completed.get(identity(t)) orelse return false;
+    return std.meta.eql(stamp.token, t);
+}
+
+pub fn readyCount(q: *Q, io: Io) usize {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
-    return q.ready_mask;
+    return q.completed.count();
+}
+
+pub fn runningCount(q: *Q, io: Io) usize {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    return q.expected.count() - q.completed.count();
 }
 
 pub fn watermark(q: *Q, io: Io) u64 {
@@ -397,16 +468,22 @@ pub fn watermark(q: *Q, io: Io) u64 {
     return q.completion_seq;
 }
 
-pub const Completion = struct { token: m.task.Token, ms: i64, seq: u64 };
+pub const Completion = struct { token: m.task.Token, seq: u64 };
 
-pub fn collect(q: *Q, io: Io) [4]?Completion {
+pub fn collect(q: *Q, io: Io, a: std.mem.Allocator, buf: []Completion) []Completion {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
-    var out: [4]?Completion = @splat(null);
-    for (&q.expected, 0..) |*item, i| if (q.ready_mask & (@as(u4, 1) << @intCast(i)) != 0) {
-        out[i] = .{ .token = item.*.?, .ms = q.completed[i].ms, .seq = q.completed[i].seq };
-        item.* = null;
-    };
-    q.ready_mask = 0;
-    return out;
+    var it = q.completed.iterator();
+    const n = q.completed.count();
+    for (buf[0..n]) |*dest| {
+        const e = it.next().?;
+        dest.* = e.value_ptr.*;
+        std.debug.assert(q.expected.remove(e.key_ptr.*));
+    }
+    q.completed.clearRetainingCapacity();
+    if (q.expected.count() == 0) {
+        q.expected.clearAndFree(a);
+        q.completed.clearAndFree(a);
+    }
+    return buf[0..n];
 }

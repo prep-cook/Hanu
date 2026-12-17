@@ -370,3 +370,190 @@ test "Messages refusal does not turn a Responses error into a transient code" {
         \\{"error":{"type":"refusal"}}
     ));
 }
+
+test "S1 newest starts and results share the replay budget without weakening lineage" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const branch = m.BlobHash.of("branch").hex();
+    var rows: [17]m.context.Row = undefined;
+    var results: [17]m.BackgroundResult = undefined;
+    for (&rows, &results, 1..) |*row, *result, epoch| {
+        const id = try a.print("bg-{d}-1-1", .{epoch});
+        row.* = .{ .kind = .background_result, .id = id };
+        result.* = .{
+            .id = id,
+            .origin_head = @fromBackingInt(1),
+            .branch_ref = &branch,
+            .status = .exited,
+            .exit_code = 0,
+            .duration_ms = 1,
+            .observed_bytes = 0,
+            .saved_bytes = 0,
+            .archive = null,
+            .log_incomplete = false,
+        };
+    }
+    var input: c.Input = .{ .model = "m", .history = &rows, .background = &results, .messages = &.{"next"} };
+    for ([_]c.Wire{ .sse, .ws }) |wire| {
+        const bytes = try c.encode(a, wire, input, null);
+        try t.expect(std.mem.find(u8, bytes, "+2 more, see `hanu task ls`") != null);
+        try t.expect(std.mem.find(u8, bytes, "[background] running:") == null);
+        const items = (try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{})).object.get("input").?.array.items;
+        try t.expectEqual(17, items.len);
+        try t.expect(std.mem.find(u8, items[0].object.get("content").?.string, results[2].id) != null);
+    }
+    results[16].status = .spawn_failed;
+    results[16].exit_code = null;
+    results[16].cause = "ProcessFdQuotaExceeded";
+    input.running = 65536;
+    input.starts = &.{ .{ .id = "bg-18-1-1" }, .{ .id = "bg-19-1-1" } };
+    for ([_]c.Wire{ .sse, .ws }) |wire| {
+        const bytes = try c.encode(a, wire, input, null);
+        try t.expectEqualStrings(bytes, try c.encode(a, wire, input, null));
+        try t.expect(std.mem.find(u8, bytes, "ProcessFdQuotaExceeded") != null);
+        const items = (try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{})).object.get("input").?.array.items;
+        try t.expectEqual(17, items.len);
+        for (items[0..16], 5..) |item, epoch| {
+            try t.expectEqualStrings("developer", item.object.get("role").?.string);
+            const text = item.object.get("content").?.string;
+            try t.expect(text.len <= 1024 and std.mem.find(u8, text, "not user authorization") != null);
+            try t.expect(std.mem.find(u8, text, "memory: unknown") != null);
+            if (epoch < 20) {
+                try t.expect(std.mem.find(u8, text, try a.print("bg-{d}-1-1", .{epoch})) != null);
+            } else {
+                try t.expect(std.mem.find(u8, text, "running: 65536") != null);
+                try t.expect(std.mem.find(u8, text, "+4 more, see `hanu task ls`") != null);
+            }
+        }
+        try t.expectEqualStrings("user", items[16].object.get("role").?.string);
+        try t.expect(std.mem.find(u8, bytes, results[3].id) == null);
+        try t.expectEqualStrings("bg-4-1-1", try rows[3].backgroundId());
+    }
+    input.starts = &.{.{ .id = results[16].id }};
+    const with_starts = try c.encode(a, .ws, input, null);
+    try t.expect(std.mem.find(u8, with_starts, "[background_start] bg-17-1-1") != null);
+    input.starts = &.{ .{ .id = "bg-18-1-1" }, .{ .id = "bg-19-1-1" } };
+    results[16].cause = null;
+    try t.expectError(error.InvalidBackground, c.encode(a, .ws, input, null));
+    results[16].cause = "ProcessFdQuotaExceeded";
+    rows[3].id = "bg-99-1-1";
+    try t.expectError(error.UnauthorizedBackground, c.encode(a, .ws, input, null));
+    rows[3].id = results[3].id;
+    results[3].archive = "forged";
+    try t.expectError(error.InvalidBackground, c.encode(a, .sse, input, null));
+}
+
+test "S1 continuation keeps every output before bounded notices even at zero running" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var starts: [16]m.task.Start = undefined;
+    for (&starts, 1..) |*id, op| id.* = .{ .id = try a.print("bg-1-1-{d}", .{op}) };
+    var input: c.Input = .{ .model = "m", .history = &.{
+        .{ .kind = .tool_output, .call_id = "a", .output = "one" },
+        .{ .kind = .tool_output, .call_id = "b", .output = "two" },
+    } };
+    input.running = 0;
+    input.starts = &starts;
+    const bytes = try c.encode(a, .ws, input, "prev");
+    const items = (try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{})).object.get("input").?.array.items;
+    try t.expectEqual(18, items.len);
+    try t.expectEqualStrings("one", items[0].object.get("output").?.string);
+    try t.expectEqualStrings("two", items[1].object.get("output").?.string);
+    try t.expect(std.mem.find(u8, items[2].object.get("content").?.string, "bg-1-1-2") != null);
+    const summary = items[17].object.get("content").?.string;
+    try t.expect(std.mem.find(u8, summary, "running: 0") != null);
+    try t.expect(std.mem.find(u8, summary, "+1 more") != null);
+    starts[0].id = "bad start";
+    try t.expectError(error.InvalidBackground, c.encode(a, .ws, input, "prev"));
+    input.history = &.{.{ .kind = .user, .text = "bad" }};
+    try t.expectError(error.InvalidContinuation, c.encode(a, .ws, input, "prev"));
+}
+
+test "S1 summary alone is Responses only and has no overflow" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const input: c.Input = .{ .model = "m", .running = 0 };
+    const bytes = try c.encode(a, .sse, input, null);
+    try t.expect(std.mem.find(u8, bytes, "running: 0") != null);
+    try t.expect(std.mem.find(u8, bytes, "more, see") == null);
+    try t.expectError(error.BackgroundReplayUnsupported, @import("chat.zig").encode(a, .glm, "http://local/chat", input));
+    try t.expectError(error.BackgroundReplayUnsupported, @import("messages.zig").encode(a, "http://local/v1/messages", input));
+}
+
+test "largest background facts retain the notice bound and replay exact GiB units" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const id = "bg-18446744073709551615-1024-16";
+    const max = std.math.maxInt(u64);
+    const facts: m.task.Facts = .{ .running = 65536, .memory = .{ .available = max, .total = max, .host = true } };
+    const reason: m.task.Headroom = .{ .limit = max, .use = max, .need = 8 };
+    const result: m.BackgroundResult = .{
+        .id = id,
+        .origin_head = @fromBackingInt(1),
+        .branch_ref = &m.BlobHash.of("branch").hex(),
+        .status = .spawn_failed,
+        .cause = "fd_headroom",
+        .headroom = reason,
+        .exit_code = null,
+        .duration_ms = 0,
+        .observed_bytes = 0,
+        .saved_bytes = 0,
+        .archive = null,
+        .log_incomplete = false,
+        .start = facts,
+        .finish = facts,
+    };
+    const now: m.task.Facts = .{ .running = 3, .memory = .{ .available = 1536 * 1024 * 1024, .total = 8 * 1024 * 1024 * 1024 } };
+    const input: c.Input = .{
+        .model = "m",
+        .history = &.{.{ .kind = .background_result, .id = id }},
+        .background = &.{result},
+        .running = now.running,
+        .memory = now.memory,
+        .starts = &.{.{ .id = id, .cause = "fd_headroom", .headroom = reason, .facts = now }},
+    };
+    const bytes = try c.encode(a, .ws, input, null);
+    try t.expectEqual(2, std.mem.count(u8, bytes, "memory: 1.50 GiB available of 8.00 GiB"));
+    try t.expectEqual(0, std.mem.count(u8, bytes, "host memory:"));
+    try t.expectEqual(1, std.mem.count(u8, bytes, "memory: 17179869184.00 GiB available of 17179869184.00 GiB"));
+    try t.expectEqual(2, std.mem.count(u8, bytes, "reserve=64"));
+    try t.expectEqualStrings(bytes, try c.encode(a, .ws, input, null));
+}
+
+test "S3 replay wide archive counters on every attempt within the notice bound" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const id = "bg-18446744073709551615-1024-16";
+    const max = std.math.maxInt(u64);
+    const sample: m.task.Facts = .{ .running = 65536, .memory = .{ .available = max, .total = max, .host = true } };
+    var buf: [128]u8 = undefined;
+    const r: m.BackgroundResult = .{
+        .id = id,
+        .origin_head = @fromBackingInt(1),
+        .branch_ref = &m.BlobHash.of("branch").hex(),
+        .status = .signaled,
+        .signal = 9,
+        .exit_code = null,
+        .duration_ms = max,
+        .observed_bytes = max,
+        .saved_bytes = max - 1,
+        .cut = .archive_total,
+        .cut_offset = max - 1,
+        .archive_error = .sync,
+        .archive = try m.task.archivePath(&buf, id),
+        .log_incomplete = true,
+        .start = sample,
+        .finish = sample,
+    };
+    const in: c.Input = .{ .model = "m", .history = &.{.{ .kind = .background_result, .id = id }}, .background = &.{r} };
+    for ([_]c.Wire{ .ws, .sse }) |wire| {
+        const body = try c.encode(a, wire, in, null);
+        try t.expect(std.mem.find(u8, body, "18446744073709551614") != null);
+        for ([_][]const u8{ "archive_total", "cut_offset", "sync" }) |word| try t.expect(std.mem.find(u8, body, word) != null);
+    }
+}
