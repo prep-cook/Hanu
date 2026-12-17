@@ -4060,8 +4060,7 @@ test "task readiness is one non-consuming edge per complete token and survives f
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const env = std.process.Environ.Map.init(t.allocator);
-    var trace: TaskTrace = .{};
-    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{ .ptr = &trace, .tasks = TaskTrace.observe });
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
     defer r.deinit();
     try testWatches(&r, &.{"true"}); // missing PATH -> spawn_failed
     const slot = r.slots.get(0).?;
@@ -4077,7 +4076,9 @@ test "task readiness is one non-consuming edge per complete token and survives f
     const key: Mail.Key = .{ .epoch = r.epoch, .attempt = 1 };
     try r.queue.post(t.io, r.gpa, .{ .key = key, .data = .{ .ended = .model } });
     var done: Io.Future(void) = .{ .any_future = null, .result = {} };
-    trace.rows = @splat(null);
+    // Activation can already see .ready. Observe only the pending mailbox edge in wait.
+    var trace: TaskTrace = .{};
+    r.observer = .{ .ptr = &trace, .tasks = TaskTrace.observe };
     _ = try r.wait(key, .model, &done);
     try t.expect(trace.rows[0].?.state == .ready and slot.phase == .running);
     try t.expectEqual(1, r.queue.readyCount(t.io));
