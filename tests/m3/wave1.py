@@ -241,6 +241,12 @@ def roles(mode):
             assert bytes(root['prompt_hash']['digest']) == hashlib.sha256(instructions.encode()).digest()
             return instructions
 
+        sessions = P('/tmp/data/hanu/sessions')
+        journals = set(sessions.glob('*/*/session.jsonl'))
+        status = invoke(os.environ, 'status')
+        assert 'fixture-only' not in status.stdout + status.stderr
+        assert set(sessions.glob('*/*/session.jsonl')) == journals
+        assert len(status.stdout.splitlines()) == 4
         with Terminal('empty-' + mode, ['agent']):
             assert not lab.wires
         assert not lab.wires and lab.gets == lab.posts == 0

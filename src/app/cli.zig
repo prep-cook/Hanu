@@ -12,7 +12,7 @@ const eq = std.mem.eql;
 pub const Format = output.Format;
 
 /// Bare verbs. Everything else that manages state is an object with actions.
-const Verb = enum { agent, advisor, task, probe, help };
+const Verb = enum { agent, advisor, task, probe, status, help };
 pub const Object = enum { session, model, skill, mcp, config, usage };
 pub const Command = enum {
     session_list,
@@ -33,7 +33,7 @@ pub const Command = enum {
     config_set,
     usage_agents,
 };
-pub const Action = enum { run, task, probe, object, help, version };
+pub const Action = enum { run, task, probe, status, object, help, version };
 
 /// Removed spellings and the command that replaced each one.
 const removed = [_]struct { Text, Text }{
@@ -442,6 +442,7 @@ fn wantsJson(argv: []const Text) bool {
 
 fn allows(x: Ctx, opt: Option) bool {
     const run = x.action == .run;
+    const selection = run or x.action == .probe or x.action == .status;
     const s: ?Spec = if (x.command) |c| spec(c) else null;
     const catalog = if (s) |v| v.catalog else false;
     return switch (opt) {
@@ -453,8 +454,8 @@ fn allows(x: Ctx, opt: Option) bool {
         .older => s != null and s.?.older,
         .project => s != null and s.?.project,
         .offline, .refresh => catalog,
-        .base_url, .key_env, .headers => run or x.action == .probe or catalog,
-        .model, .effort, .value, .boolean => run or x.action == .probe,
+        .base_url, .key_env, .headers => selection or catalog,
+        .model, .effort, .value, .boolean => selection,
         .cwd, .help, .version => false,
     };
 }
@@ -569,6 +570,7 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
                 return .{ .action = .task, .cwd = args.cwd, .flags = argv[i..] };
             },
             .probe => args.action = .probe,
+            .status => args.action = .status,
             .agent => args.role = .agent,
             .advisor => args.role = .advisor,
         }
@@ -1025,6 +1027,7 @@ pub fn help(topic: Topic) Text {
             .agent => agent_help,
             .advisor => advisor_help,
             .probe => probe_help,
+            .status => status_help,
             .task => task_help,
             .help => top_help,
         },
@@ -1146,6 +1149,7 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\  list and show print a table; -f json for scripts, -c COLUMN to pick columns
     \\
     \\Setup and checks
+    \\  hanu status                          show the next launch and key source offline
     \\  hanu probe [--transport ws|sse]      test the gateway; exit 77 without a key
     \\
     \\Background tasks (inside the Advisor's bash tool)
@@ -1237,6 +1241,21 @@ const advisor_help =
     \\Examples
     \\  hanu advisor
     \\  hanu advisor -p 'review the plan in PLAN.md'
+    \\
+;
+
+const status_help =
+    \\Usage: hanu status [options]
+    \\
+    \\Show the model, provider, reasoning effort and key source for the next launch.
+    \\No session or network request.
+    \\
+    \\Options
+    \\  --model ID  --effort LEVEL (alias --reasoning-effort)  --api-key-env NAME
+    \\  --base-url URL  --transport auto|ws|sse  --extra-headers JSON
+    \\  --context-window N  --context-budget VALUE  --theme NAME
+    \\  --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
+    \\  --store | --no-store  --ws-soft-ttl-s S  --ws-idle-ttl-s S
     \\
 ;
 
@@ -1735,6 +1754,7 @@ test "chat lines parse as before" {
         .{ .argv = &.{ "hanu", "--model", "m", "--effort", "high", "-p", "x" }, .action = .run, .prompt = "x", .once = true, .flags = &.{ "--model", "m", "--effort", "high" } },
         .{ .argv = &.{ "hanu", "--no-auto-retry", "--retry-max", "3", "-p", "x" }, .action = .run, .prompt = "x", .once = true, .flags = &.{ "--no-auto-retry", "--retry-max", "3" } },
         .{ .argv = &.{ "hanu", "--theme", "dawn" }, .tty = true, .action = .run, .flags = &.{ "--theme", "dawn" } },
+        .{ .argv = &.{ "hanu", "status", "--model", "m", "--effort", "high" }, .action = .status, .flags = &.{ "--model", "m", "--effort", "high" } },
         .{ .argv = &.{ "hanu", "probe", "--transport", "ws" }, .action = .probe, .flags = &.{ "--transport", "ws" } },
         .{ .argv = &.{ "hanu", "task", "watch", "--timeout-s", "60", "--", "make test" }, .action = .task, .flags = &.{ "watch", "--timeout-s", "60", "--", "make test" } },
     };
@@ -1775,6 +1795,7 @@ test "-h and --help print the help of their command in any option position" {
         .{ .argv = &.{ "hanu", "agent", "x", "--help" }, .head = "Usage: hanu [-C DIR] [agent]" },
         .{ .argv = &.{ "hanu", "advisor", "-h" }, .head = "Usage: hanu [-C DIR] advisor" },
         .{ .argv = &.{ "hanu", "model", "list", "--offline", "-h" }, .head = "Usage: hanu model list" },
+        .{ .argv = &.{ "hanu", "help", "status" }, .head = "Usage: hanu status" },
         .{ .argv = &.{ "hanu", "probe", "--help" }, .head = "Usage: hanu probe" },
         .{ .argv = &.{ "hanu", "skill", "-h" }, .head = "Usage: hanu skill <action>" },
         .{ .argv = &.{ "hanu", "session", "log", "--help" }, .head = "Usage: hanu session log SESSION" },

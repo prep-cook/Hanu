@@ -173,6 +173,7 @@ pub fn main(init: std.process.Init) !u8 {
             .width = if (try std.Io.File.stdout().isTty(init.io)) columns(init.io, std.Io.File.stdout()) else null,
         }, parsed),
         .run => runAgent(init, project, parsed, tty, out, err_writer, &launch, &config_diagnostic),
+        .status => status(init, project, parsed.flags, out, &config_diagnostic),
         .probe => probe(init, project, parsed.flags, out, &config_diagnostic),
         else => unreachable,
     } catch |err| {
@@ -478,6 +479,40 @@ fn checkCredential(key: []const u8, interactive: bool, json: bool, prompt: ?[]co
     return 77;
 }
 
+fn status(init: std.process.Init, project: std.Io.Dir, flags: []const []const u8, out: *std.Io.Writer, diagnostic: *?config.CatalogDiagnostic) !u8 {
+    const a = init.arena.allocator();
+    const cfg = try config.resolve(a, init.io, project, init.environ_map, flags, .{ .purpose = .run, .diagnostic = diagnostic });
+    const credential = try config.auth.resolve(cfg, init.environ_map, null);
+    try out.print("{s}\n", .{try selectionText(a, cfg, credential.source)});
+    try out.flush();
+    return 0;
+}
+
+fn providerName(cfg: config.Config) []const u8 {
+    return switch (cfg.api) {
+        .responses => "Responses",
+        .messages => "Messages",
+        .chat_completions => |profile| switch (profile) {
+            .deepseek => "DeepSeek",
+            .glm => "GLM",
+            .kimi => "Kimi",
+        },
+    };
+}
+
+/// Format the resolved selection for display without taking the key value.
+pub fn selectionText(a: std.mem.Allocator, cfg: config.Config, source: config.auth.Source) ![]const u8 {
+    const name = providerName(cfg);
+    const label: []const u8 = switch (source) {
+        .none => "none",
+        .env => |variable| try a.print("env {f}", .{output.safe(variable)}),
+        .saved => try a.print("saved ({s})", .{name}),
+    };
+    return a.print("Model: {f}\nProvider: {s}\nEffort: {s}\nKey: {s}", .{
+        output.safe(cfg.settings.model), name, cfg.settings.reasoning_effort, label,
+    });
+}
+
 fn probe(init: std.process.Init, project: std.Io.Dir, flags: []const []const u8, out: *std.Io.Writer, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
     const cfg = try config.resolve(init.arena.allocator(), init.io, project, init.environ_map, flags, .{ .purpose = .probe, .diagnostic = config_diagnostic });
     const key = (try config.auth.resolve(cfg, init.environ_map, null)).key;
@@ -729,4 +764,33 @@ test "-C with --fork refuses another worktree even when .git is a file" {
     try t.expectEqual(null, try foreignWorktree(t.io, sub, repo));
     try t.expectEqualStrings(repo, (try foreignWorktree(t.io, sub, other)).?);
     try t.expectEqualStrings(try tmp.dir.realPathFileAlloc(t.io, "repo/other", a), (try foreignWorktree(t.io, other, repo)).?);
+}
+
+test "status identifies the running provider and never formats the credential" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{"m":{"api":"chat_completions","profile":"glm"}}}
+    });
+    const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "m" }, .run);
+    const lookup: config.auth.Lookup = .{ .get = struct {
+        fn get(_: ?*anyopaque, _: config.Config) !?[]const u8 {
+            return "fixture-saved";
+        }
+    }.get };
+    const saved = try config.auth.resolve(cfg, &env, lookup);
+    const text = try selectionText(a, cfg, saved.source);
+    try t.expect(std.mem.find(u8, text, saved.key) == null);
+    try t.expectEqualStrings("Model: m\nProvider: GLM\nEffort: high\nKey: saved (GLM)", text);
+    try env.put("HANU_API_KEY", "fixture-live");
+    const live = try config.auth.resolve(cfg, &env, lookup);
+    const next = try selectionText(a, cfg, live.source);
+    try t.expect(std.mem.find(u8, next, live.key) == null);
+    try t.expect(std.mem.endsWith(u8, next, "Key: env HANU_API_KEY"));
 }
