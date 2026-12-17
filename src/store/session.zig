@@ -711,7 +711,7 @@ pub fn tree(s: *const Session) m.EventTree {
     return .{ .nodes = s.nodes.items };
 }
 
-/// Create only a derived, exclusive leaf. A worker owns its own session directory FD.
+/// Create only a derived, exclusive leaf. Workers borrow the session directory until joined.
 pub fn createBackgroundArchive(io: Io, dir: Io.Dir, id: []const u8) !Io.File {
     var buf: [128]u8 = undefined;
     const leaf = Io.Dir.path.basename(try m.task.archivePath(&buf, id));

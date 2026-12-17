@@ -216,7 +216,27 @@ pub const Plan = struct {
 
 pub const Wake = struct { ptr: ?*anyopaque = null, notifyIdle: ?*const fn (*anyopaque) void = null };
 
+// Check without opening a probe fd. Scan down from the normally unused end,
+// stopping as soon as both launches fit. Other opens can still race spawn.
+fn checkDescriptors() !void {
+    const p = std.posix;
+    const limit = try p.getrlimit(.NOFILE);
+    var fd: p.fd_t = @intCast(@min(limit.cur, std.math.maxInt(p.fd_t)));
+    // Archive, two pipes and the spawn error pipe. A foreground call also
+    // needs its artifact, three handoff files, capture, pipes and /dev/null.
+    const background_peak = 1 + 4 + 2;
+    const foreground_peak = 1 + 3 + 1 + 6 + 1;
+    var free: usize = 0;
+    while (fd > 0) {
+        fd -= 1;
+        if (p.errno(p.system.fcntl(fd, p.F.GETFD, @as(usize, 0))) == .BADF) free += 1;
+        if (free == background_peak + foreground_peak) return;
+    }
+    return error.ProcessFdQuotaExceeded;
+}
+
 pub const Worker = struct {
+    startup: *Io.Mutex,
     queue: *Mail,
     base: *const std.process.Environ.Map,
     private_env: []const Text,
@@ -266,14 +286,14 @@ pub const Slot = struct {
         s.branch_ref = try a.dupe(u8, &m.BlobHash.of(store.meta.branch).hex());
         var buf: [128]u8 = undefined;
         s.path = try a.dupe(u8, try task.archivePath(&buf, s.id));
-        s.scratch = try store.dir.openDir(s.io, ".", .{});
+        // The owner joins every worker before closing the session.
+        s.scratch = store.dir;
         s.phase = .reserved;
     }
 
     pub fn free(s: *Slot) void {
         std.debug.assert(s.phase != .running and s.future == null);
         if (s.phase != .free) {
-            s.scratch.close(s.io);
             s.mem.deinit();
             s.* = .{};
         }
@@ -289,8 +309,8 @@ pub const Slot = struct {
         s.phase = .running;
         s.start_ms = Io.Clock.awake.now(s.io).toMilliseconds();
         worker.queue.expect(s.io, s.token);
-        s.future = s.io.concurrent(run, .{ s, worker }) catch {
-            s.result = s.failure(false);
+        s.future = s.io.concurrent(run, .{ s, worker }) catch |err| {
+            s.result = s.failure(err);
             s.notify(worker);
             return;
         };
@@ -302,12 +322,13 @@ pub const Slot = struct {
         }
     }
 
-    fn failure(s: *Slot, cancelled: bool) m.BackgroundResult {
+    fn failure(s: *Slot, err: anyerror) m.BackgroundResult {
         return .{
             .id = s.id,
             .origin_head = s.token.origin_head,
             .branch_ref = s.branch_ref,
-            .status = if (cancelled) .cancelled else .spawn_failed,
+            .status = if (err == error.Canceled) .cancelled else .spawn_failed,
+            .cause = if (err == error.Canceled) null else @errorName(err),
             .exit_code = null,
             .observed_bytes = 0,
             .saved_bytes = 0,
@@ -319,12 +340,25 @@ pub const Slot = struct {
 
     fn run(s: *Slot, w: Worker) void {
         defer s.notify(w);
-        const file = Store.createBackgroundArchive(s.io, s.scratch, s.id) catch null;
+        // Serialize only descriptor acquisition, never supervision or reaping.
+        w.startup.lockUncancelable(s.io);
+        var bg: exec.Background = .{ .startup = w.startup };
+        defer bg.endStartup(s.io);
+        checkDescriptors() catch |err| {
+            s.result = s.failure(err);
+            return;
+        };
+        const file = Store.createBackgroundArchive(s.io, s.scratch, s.id) catch |err| switch (err) {
+            error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => {
+                s.result = s.failure(err);
+                return;
+            },
+            else => null,
+        };
         defer if (file) |f| f.close(s.io);
         var writer: Io.File.Writer = undefined;
         var discard: Io.Writer = .failing;
         if (file) |f| writer = f.writerStreaming(s.io, &.{});
-        var bg: exec.Background = .{};
         const tool = exec.run(s.mem.allocator(), s.io, w.base, s.shell, s.spec, .{
             .scratch = s.scratch,
             .private_env = w.private_env,
@@ -338,7 +372,7 @@ pub const Slot = struct {
         }) catch |err| {
             // Missing evidence after spawn is not proof of a terminal status.
             if (!bg.spawned) {
-                var receipt = s.failure(err == error.Canceled);
+                var receipt = s.failure(err);
                 if (file) |f| {
                     receipt.archive = s.path;
                     f.sync(s.io) catch {

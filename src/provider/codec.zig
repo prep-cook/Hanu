@@ -76,6 +76,7 @@ pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
                 .id = r.id,
                 .branch_ref = r.branch_ref,
                 .status = r.status,
+                .cause = r.cause,
                 .exit_code = r.exit_code,
                 .duration_ms = r.duration_ms,
                 .observed_bytes = r.observed_bytes,

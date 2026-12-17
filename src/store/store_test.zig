@@ -1180,6 +1180,7 @@ fn settle(s: *S, token: m.task.Token, trip: bool) !void {
         .origin_head = token.origin_head,
         .branch_ref = &hash,
         .status = .spawn_failed,
+        .cause = "SystemResources",
         .exit_code = null,
         .observed_bytes = 0,
         .saved_bytes = 0,

@@ -403,11 +403,15 @@ test "S1 newest starts and results share the replay budget without weakening lin
         try t.expectEqual(17, items.len);
         try t.expect(std.mem.find(u8, items[0].object.get("content").?.string, results[2].id) != null);
     }
+    results[16].status = .spawn_failed;
+    results[16].exit_code = null;
+    results[16].cause = "ProcessFdQuotaExceeded";
     input.running = 65536;
     input.starts = &.{ "bg-18-1-1", "bg-19-1-1" };
     for ([_]c.Wire{ .sse, .ws }) |wire| {
         const bytes = try c.encode(a, wire, input, null);
         try t.expectEqualStrings(bytes, try c.encode(a, wire, input, null));
+        try t.expect(std.mem.find(u8, bytes, "ProcessFdQuotaExceeded") != null);
         const items = (try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{})).object.get("input").?.array.items;
         try t.expectEqual(17, items.len);
         for (items[0..16], 5..) |item, epoch| {
@@ -429,6 +433,9 @@ test "S1 newest starts and results share the replay budget without weakening lin
     const rapid = try c.encode(a, .ws, input, null);
     try t.expect(std.mem.find(u8, rapid, "[background_start] bg-17-1-1") != null);
     input.starts = &.{ "bg-18-1-1", "bg-19-1-1" };
+    results[16].cause = null;
+    try t.expectError(error.InvalidBackground, c.encode(a, .ws, input, null));
+    results[16].cause = "ProcessFdQuotaExceeded";
     rows[3].id = "bg-99-1-1";
     try t.expectError(error.UnauthorizedBackground, c.encode(a, .ws, input, null));
     rows[3].id = results[3].id;

@@ -342,6 +342,7 @@ file_controller: ?FileController = null,
 slots: bg.Set,
 task_rows: [100]TaskView = undefined,
 cached_tasks: TaskViews = .{},
+startup: Io.Mutex = .init,
 reported_tasks: u64 = 0,
 planning: ?*bg.Plan = null,
 control_generation: u64 = 1,
@@ -1709,6 +1710,7 @@ fn activate(r: *Runtime, p: *bg.Plan, head: m.NodeId) void {
     for (p.reserved.items) |i| {
         const s = r.slots.get(i).?;
         s.launch(.{
+            .startup = &r.startup,
             .queue = &r.queue,
             .base = r.base,
             .private_env = r.opts.private_env,
@@ -3442,6 +3444,9 @@ test "failed settlement retains joined receipt; spawn_failed publishes and slot 
     slot.awaitWorker();
     const token = slot.token;
     try t.expectEqual(.spawn_failed, slot.result.?.status);
+    const failure = try m.feedback.background(t.allocator, slot.result.?);
+    defer t.allocator.free(failure);
+    try t.expect(std.mem.find(u8, failure, "NoExecutable") != null);
     slot.result.?.exit_code = 7;
     try t.expectError(error.InvalidBackground, r.drainBackground());
     try t.expectEqual(.joined, slot.phase);
@@ -4778,4 +4783,82 @@ test "engine restores six unresolved watches as disarmed unknown tasks" {
     }
     try resumed.command(.ack_effects);
     try t.expectEqual(0, resumed.taskViews().total);
+}
+
+test "descriptor exhaustion settles individual watches without aborting registration" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
+    defer r.deinit();
+    const old = try std.posix.getrlimit(.NOFILE);
+    var limited = old;
+    limited.cur = @min(old.cur, 40);
+    try std.posix.setrlimit(.NOFILE, limited);
+    defer std.posix.setrlimit(.NOFILE, old) catch unreachable;
+    const commands: [16][]const u8 = @splat("exec sleep 60");
+    try testWatches(&r, &commands);
+    for (0..500) |_| {
+        if (r.queue.readyCount(t.io) != 0) break;
+        try t.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try t.expect(r.queue.readyCount(t.io) != 0);
+    // A foreground call still needs its handoff, capture file and spawn pipes.
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const g = try r.session.begin(a, .human);
+    defer r.session.releaseGuard(g);
+    var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell, .planned = &.{.{
+        .call_id = "next",
+        .args = .{ .command = "true" },
+    }} };
+    try r.dispatch(a, &batch, .{ .epoch = r.epoch, .attempt = 1 }, .{});
+    try t.expectEqual(0, batch.results.items[0].exit_code.?);
+    _ = try r.session.commit(g, &.{ .{ .model_turn = .{ .tool_calls = batch.planned } }, .{ .tool_exec = batch.results.items[0] } }, 0);
+    try t.expect(try r.drainBackground());
+    const result = (try r.session.tree().get(r.session.meta.head)).kind.background_result;
+    try t.expectEqual(.spawn_failed, result.status);
+    try t.expectEqualStrings("ProcessFdQuotaExceeded", result.cause.?);
+    try t.expect(r.taskViews().running > 0);
+    try r.shutdownBackground();
+    try t.expectEqual(0, r.session.meta.pending_bg.len);
+}
+
+test "archive and spawn refusals settle with their own cause and no rerun" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var hooks = t.io.vtable.*;
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
+    defer r.deinit();
+    r.session.io.vtable = &hooks;
+    hooks.processSpawn = struct {
+        fn refuse(_: ?*anyopaque, _: std.process.SpawnOptions) std.process.SpawnError!std.process.Child {
+            return error.SystemResources;
+        }
+    }.refuse;
+    for ([_][]const u8{ "SystemResources", "SystemFdQuotaExceeded" }) |cause| {
+        try testWatches(&r, &.{"true"});
+        const slot = r.slots.get(0).?;
+        try t.expectEqual(r.session.dir.handle, slot.scratch.handle);
+        slot.awaitWorker();
+        try t.expect(try r.drainBackground());
+        const result = (try r.session.tree().get(r.session.meta.head)).kind.background_result;
+        try t.expectEqual(.spawn_failed, result.status);
+        try t.expectEqualStrings(cause, result.cause.?);
+        hooks.dirCreateFile = struct {
+            fn refuse(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.CreateFileOptions) Io.File.OpenError!Io.File {
+                if (std.mem.endsWith(u8, path, ".log")) return error.SystemFdQuotaExceeded;
+                return std.testing.io.vtable.dirCreateFile(userdata, dir, path, options);
+            }
+        }.refuse;
+    }
 }

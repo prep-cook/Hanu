@@ -18,7 +18,15 @@ pub const Cancellation = std.atomic.Value(bool);
 /// These spans borrow the collector ring only during update. The runtime mailbox may
 /// copy a bounded UTF-8 preview; that copy is outside the 48 KiB collector payload.
 pub const Preview = struct { ptr: *anyopaque, update: *const fn (*anyopaque, [2][]const u8, u64) void };
-pub const Background = struct { spawned: bool = false };
+pub const Background = struct {
+    spawned: bool = false,
+    startup: ?*Io.Mutex = null,
+
+    pub fn endStartup(bg: *Background, io: Io) void {
+        if (bg.startup) |lock| lock.unlock(io);
+        bg.startup = null;
+    }
+};
 
 pub const Options = struct {
     background: ?*Background = null,
@@ -372,7 +380,10 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
         defer _ = threadMask(posix.SIG.SETMASK, &old);
         break :blk try std.process.spawn(io, spawn);
     };
-    if (opts.background) |bg| bg.spawned = true;
+    if (opts.background) |bg| {
+        bg.spawned = true;
+        bg.endStartup(io);
+    }
     var sink: Sink = if (background) .{ .spilled = true, .limit = m.task.max_saved } else .{};
     // After spawn, all paths converge on exactly one wait. Don't let task cancellation interrupt the reap.
     const drained = supervise(io, &child, start + @as(i64, spec.timeout_s) * 1000, &sink, opts);

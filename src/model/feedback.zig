@@ -237,7 +237,9 @@ pub fn backgroundStart(a: A, id: []const u8) ![]const u8 {
 }
 
 pub fn background(a: A, res: m.BackgroundResult) ![]const u8 {
-    return a.print("bg {s} · origin #{d} · {t}{s} · {d}ms · saved {d}/{d} B · {s}{s}", .{ res.id, @backingInt(res.origin_head), res.status, if (res.exit_code) |code| try a.print(":{d}", .{code}) else "", res.duration_ms, res.saved_bytes, res.observed_bytes, res.archive orelse "no archive", if (res.log_incomplete) " (incomplete)" else "" });
+    var buf: [52]u8 = undefined;
+    const detail = if (res.exit_code) |code| try std.fmt.bufPrint(&buf, ":{d}", .{code}) else if (res.cause) |name| try std.fmt.bufPrint(&buf, ": {s}", .{name}) else "";
+    return a.print("bg {s} · origin #{d} · {t}{s} · {d}ms · saved {d}/{d} B · {s}{s}", .{ res.id, @backingInt(res.origin_head), res.status, detail, res.duration_ms, res.saved_bytes, res.observed_bytes, res.archive orelse "no archive", if (res.log_incomplete) " (incomplete)" else "" });
 }
 
 pub fn unknownBackground(a: A, id: []const u8) ![]const u8 {

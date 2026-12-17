@@ -63,6 +63,7 @@ pub const Result = struct {
     origin_head: m.NodeId,
     branch_ref: Text,
     status: enum { exited, timeout, cancelled, signaled, spawn_failed },
+    cause: ?Text = null,
     exit_code: ?u8,
     duration_ms: u64,
     observed_bytes: u64,
@@ -74,6 +75,11 @@ pub const Result = struct {
         var buf: [128]u8 = undefined;
         const path = try archivePath(&buf, r.id);
         if (r.origin_head == .root or !validHex(r.branch_ref, 64) or (r.status == .exited) != (r.exit_code != null)) return error.InvalidBackground;
+        if ((r.status == .spawn_failed) != (r.cause != null)) return error.InvalidBackground;
+        if (r.cause) |name| {
+            if (name.len == 0 or name.len > 48) return error.InvalidBackground;
+            for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidBackground;
+        }
         if (r.saved_bytes > max_saved or r.saved_bytes > r.observed_bytes or (!r.log_incomplete and r.saved_bytes != r.observed_bytes)) return error.InvalidBackground;
         if (r.archive) |p| {
             if (!eq(u8, path, p)) return error.InvalidBackground;
