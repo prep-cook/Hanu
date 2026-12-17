@@ -316,6 +316,22 @@ pub const Config = struct {
     config_dir: ?[]const u8,
     session_root: ?[]const u8, // No persistent sessions without an absolute data home.
     home: []const u8,
+
+    /// Caller closes the private Hanu directory. Return null if it is unavailable.
+    pub fn openCacheDir(cfg: *const Config, io: Io) Io.Cancelable!?Io.Dir {
+        const path = cfg.cache_dir orelse return null;
+        // The XDG root may not exist yet. Never create HOME itself.
+        if (mem.eql(u8, path.relative, "hanu")) {
+            _ = Io.Dir.cwd().createDirPathStatus(io, path.root, .fromMode(0o700)) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return null,
+            };
+        }
+        return @import("cache.zig").open(io, path, true) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => null,
+        };
+    }
 };
 
 fn parseBool(v: []const u8) !bool {

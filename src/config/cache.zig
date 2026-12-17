@@ -155,7 +155,7 @@ fn save(a: A, io: Io, dir: Io.Dir, tmp: *Io.File.Atomic, data: Disk) !void {
     try files.syncDir(dir);
 }
 
-fn open(io: Io, path: files.Path, create: bool) !Io.Dir {
+pub fn open(io: Io, path: files.Path, create: bool) !Io.Dir {
     const dir = try files.directory(io, .cwd(), path, create, null);
     errdefer dir.close(io);
     try files.checkDir(io, dir, .cache, null);
