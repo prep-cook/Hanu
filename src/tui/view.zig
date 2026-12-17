@@ -182,6 +182,11 @@ pub fn setTodo(s: *View, raw: []const u8, at: i64) !void {
     try s.todo.update(s.a, raw, at);
 }
 
+/// Clear the model's plan after navigation reconciliation.
+pub fn clearTodo(s: *View) void {
+    s.todo.deinit(s.a);
+}
+
 pub const DockTasks = [4]?rt.TaskView;
 
 /// Copy the runtime's borrowed rows: the window Progress asked for, and from
@@ -487,6 +492,7 @@ pub fn clearHistory(s: *View) void {
     s.last_output_ms = null;
     s.files_head = null;
     s.dropHeld();
+    s.clearTodo();
 }
 
 pub fn block(s: *View, k: Kind, text: []const u8, staged: bool) !usize {

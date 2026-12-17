@@ -389,6 +389,7 @@ fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, tty: 
         .prompt = prompt,
         .json = json,
         .heartbeat_ms = parsed.heartbeat_ms,
+        .heartbeat_fd = if (json) std.Io.File.stdout().handle else std.Io.File.stderr().handle,
         .handoff = parsed.handoff,
         .handoff_dir = parsed.handoff_dir,
         .handoff_note = cfg.settings.handoff_note,

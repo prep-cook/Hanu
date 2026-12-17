@@ -311,61 +311,71 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
         s.usage_load.cancel(s.io);
         s.agents_load.cancel(s.io);
     }
-    try s.view.mutex.lock(s.io);
-    defer s.view.mutex.unlock(s.io);
-    switch (e) {
-        .inspect => unreachable,
-        .reconciled, .effects_resolved => {
-            s.closeOverlay();
-            // The same head keeps the committed rows; another head starts a page.
-            if (s.view.sameLineage(s.engine)) try s.view.restoreState(s.engine) else {
-                try s.view.restore(s.engine);
-                s.page_break = true;
-            }
-            if (e == .effects_resolved) {
-                const ack = e.effects_resolved;
-                const receipt = try s.a.print("Unlocked {s} #{d} · acknowledged {d} · " ++ m.feedback.workspace, .{ ack.branch, @backingInt(ack.head), ack.cleared });
-                defer s.a.free(receipt);
-                try s.view.note(receipt);
-            } else try s.view.note(m.feedback.workspace);
-        },
-        else => {
-            const serial = if (s.overlay) |*o| o.focusedCall() else null;
-            if (e == .published) {
-                var walk = s.engine.session.tree().ancestors(e.published);
-                while (try walk.next()) |node| {
-                    if (node.id == s.view.head) break;
-                    try s.view.includeUsage(node);
+    const should_wake = blk: {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        switch (e) {
+            .inspect => unreachable,
+            .reconciled, .effects_resolved => {
+                s.closeOverlay();
+                // The same head keeps the committed rows; another head starts a page.
+                if (s.view.sameLineage(s.engine)) try s.view.restoreState(s.engine) else {
+                    try s.view.restore(s.engine);
+                    s.page_break = true;
                 }
-            }
-            try s.view.update(e);
-            if (e == .tool_summary) try s.readTodo();
-            if (s.overlay) |*o| switch (e) {
-                .tool_call, .tool_started, .tool_preview, .tool_summary, .turn_incomplete, .rollback, .status => o.followCall(serial),
-                else => {},
-            };
-        },
-    }
-    // Update the view on every report, but wake for passive streams at most once per
-    // 1000 ms settle window. Keys, resize and phase changes do not wait for that window.
-    switch (e) {
-        .text, .reasoning, .tool_preview => {
-            const ms = Io.Clock.awake.now(s.io).toMilliseconds();
-            if (ms < s.next_stream_frame) return;
-            s.next_stream_frame = ms + 1000;
-        },
-        .tool_started, .user => s.next_stream_frame = 0,
-        else => {},
-    }
-    s.wake();
+                if (e == .reconciled) switch (e.reconciled.action) {
+                    .clear, .rewind, .branch => s.view.clearTodo(),
+                    .cancel, .segment => {},
+                };
+                if (e == .effects_resolved) {
+                    const ack = e.effects_resolved;
+                    const receipt = try s.a.print("Unlocked {s} #{d} · acknowledged {d} · " ++ m.feedback.workspace, .{ ack.branch, @backingInt(ack.head), ack.cleared });
+                    defer s.a.free(receipt);
+                    try s.view.note(receipt);
+                } else try s.view.note(m.feedback.workspace);
+            },
+            else => {
+                const serial = if (s.overlay) |*o| o.focusedCall() else null;
+                if (e == .published) {
+                    var walk = s.engine.session.tree().ancestors(e.published);
+                    while (try walk.next()) |node| {
+                        if (node.id == s.view.head) break;
+                        try s.view.includeUsage(node);
+                    }
+                }
+                try s.view.update(e);
+                if (s.overlay) |*o| switch (e) {
+                    .tool_call, .tool_started, .tool_preview, .tool_summary, .turn_incomplete, .rollback, .status => o.followCall(serial),
+                    else => {},
+                };
+            },
+        }
+        // Update the view on every report, but wake for passive streams at most once per
+        // 1000 ms settle window. Keys, resize and phase changes do not wait for that window.
+        switch (e) {
+            .text, .reasoning, .tool_preview => {
+                const ms = Io.Clock.awake.now(s.io).toMilliseconds();
+                if (ms < s.next_stream_frame) break :blk false;
+                s.next_stream_frame = ms + 1000;
+            },
+            .tool_started, .user => s.next_stream_frame = 0,
+            else => {},
+        }
+        break :blk true;
+    };
+    if (e == .tool_summary) try s.readTodo();
+    if (should_wake) s.wake();
 }
 
-/// Read the plan file once a Bash call settles, on the runtime's thread.
+/// Read the plan file outside `view.mutex`, then update `view.todo` under it.
 fn readTodo(s: *App) !void {
-    if (s.view.session_dir == null) return; // set once a real session is open
+    if (s.view.session_dir == null) return; // immutable after startup; null in engine-less tests
     const buf = try s.a.alloc(u8, Todo.max_bytes + 1);
     defer s.a.free(buf);
-    try s.view.setTodo(s.engine.readTodo(buf), s.view.now());
+    const raw = s.engine.readTodo(buf);
+    try s.view.mutex.lock(s.io);
+    defer s.view.mutex.unlock(s.io);
+    try s.view.setTodo(raw, s.view.now());
 }
 
 fn refusal(err: anyerror) []const u8 {
@@ -1084,7 +1094,7 @@ fn previewSession(s: *App, tv: *View, p: Sessions.Pick, width: u16) !void {
 fn readPreview(s: *App, a: A, p: Sessions.Pick, head: u64) !rt.inventory.Salvage {
     const root = try s.sessionsRoot();
     defer root.close(s.io);
-    const project = try root.openDir(s.io, p.project, .{});
+    const project = try root.openDir(s.io, p.project, .{ .follow_symlinks = false });
     defer project.close(s.io);
     const dir = try project.openDir(s.io, p.id, .{ .follow_symlinks = false });
     defer dir.close(s.io);
@@ -1158,7 +1168,7 @@ fn choose(s: *App, p: Sessions.Pick) !void {
     const why = check: {
         const root = s.sessionsRoot() catch break :check Sessions.State.gone;
         defer root.close(s.io);
-        const project = root.openDir(s.io, p.project, .{}) catch break :check .gone;
+        const project = root.openDir(s.io, p.project, .{ .follow_symlinks = false }) catch break :check .gone;
         defer project.close(s.io);
         if (p.elsewhere) |dir| if (!Sessions.placed(s.a, s.io, dir, p.project)) break :check .moved;
         break :check Sessions.recheck(s.a, s.io, project, p.id) catch |err| switch (err) {
@@ -1214,7 +1224,7 @@ fn renameSession(s: *App, p: Sessions.Pick, name: []const u8) !void {
     const outcome: Outcome = blk: {
         const root = s.sessionsRoot() catch |err| break :blk .{ .failed = err };
         defer root.close(s.io);
-        const project = root.openDir(s.io, p.project, .{}) catch |err| break :blk .{ .failed = err };
+        const project = root.openDir(s.io, p.project, .{ .follow_symlinks = false }) catch |err| break :blk .{ .failed = err };
         defer project.close(s.io);
         rt.inventory.renameIdle(s.io, project, p.id, name) catch |err| break :blk switch (err) {
             error.SessionRunning => .held,
@@ -5990,4 +6000,139 @@ test "an inspect report wakes the loop so the new overlay paints at once" {
         try t.expectEqual(1, try posix.poll(&poll, 0));
         try s.drainWake(poll[0].revents);
     }
+}
+
+test "todo resets on /clear at head == .root and on cross-lineage navigation, and readTodo reads outside view.mutex" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var opts = edit_opts;
+    opts.interactive = true;
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var app = testApp(&r);
+    defer app.view.deinit();
+    defer app.stop();
+    defer app.closeOverlay();
+    r.observer = app.observer();
+    try app.view.restore(&r);
+    app.view.session_dir = r.session.dir;
+
+    // At head == .root (0 turns): write working/todo.md -> readTodo -> /clear removes disk file AND clears view.todo.
+    try r.session.working.writeFile(t.io, .{ .sub_path = rt.todo_file, .data = "- [>] step one\n- [ ] step two\n" });
+    try app.readTodo();
+    try t.expectEqual(@as(usize, 2), app.view.todo.items.items.len);
+    try t.expect(app.view.sameLineage(&r));
+    try app.submit("/clear");
+    try t.expectError(error.FileNotFound, r.session.working.statFile(t.io, rt.todo_file, .{}));
+    try t.expectEqual(@as(usize, 0), app.view.todo.items.items.len);
+
+    // Same-lineage /rewind to current head also removes working/todo.md and clears view.todo.
+    try r.session.working.writeFile(t.io, .{ .sub_path = rt.todo_file, .data = "- [>] rewind root\n" });
+    try app.readTodo();
+    try t.expectEqual(@as(usize, 1), app.view.todo.items.items.len);
+    try app.submit("/rewind root");
+    try t.expectError(error.FileNotFound, r.session.working.statFile(t.io, rt.todo_file, .{}));
+    try t.expectEqual(@as(usize, 0), app.view.todo.items.items.len);
+
+    // /cancel preserves working/todo.md and view.todo.
+    try r.session.working.writeFile(t.io, .{ .sub_path = rt.todo_file, .data = "- [>] keep on cancel\n" });
+    try app.readTodo();
+    try t.expectEqual(@as(usize, 1), app.view.todo.items.items.len);
+    try app.submit("/cancel");
+    _ = try r.session.working.statFile(t.io, rt.todo_file, .{});
+    try t.expectEqual(@as(usize, 1), app.view.todo.items.items.len);
+
+    // Cross-lineage /branch and /rewind remove working/todo.md and clear view.todo.
+    const g = try r.session.begin(ar.allocator(), .human);
+    defer r.session.releaseGuard(g);
+    const committed = try r.session.commit(g, &.{ .{ .user_message = .{ .text = "hi" } }, .{ .model_turn = .{} } }, 1);
+    app.view.head = committed.head;
+    try app.submit("/branch alt root");
+    try t.expectError(error.FileNotFound, r.session.working.statFile(t.io, rt.todo_file, .{}));
+    try t.expectEqual(@as(usize, 0), app.view.todo.items.items.len);
+
+    // observe(.tool_summary) runs readTodo() disk I/O outside view.mutex and updates view.todo.
+    const LockProbe = struct {
+        var target: *App = undefined;
+        var saw_unlocked = false;
+        var base_stat: @FieldType(Io.VTable, "fileStat") = undefined;
+
+        fn fileStat(userdata: ?*anyopaque, file: Io.File) Io.File.StatError!Io.File.Stat {
+            if (target.view.mutex.tryLock()) {
+                saw_unlocked = true;
+                target.view.mutex.unlock(t.io);
+            }
+            return base_stat(userdata, file);
+        }
+    };
+    LockProbe.target = &app;
+    LockProbe.saw_unlocked = false;
+    LockProbe.base_stat = t.io.vtable.fileStat;
+    var probe_vtable = t.io.vtable.*;
+    probe_vtable.fileStat = LockProbe.fileStat;
+    const saved_io = r.io;
+    r.io.vtable = &probe_vtable;
+    defer r.io = saved_io;
+
+    try r.session.working.writeFile(t.io, .{ .sub_path = rt.todo_file, .data = "- [x] done\n- [>] next\n" });
+    try observe(&app, .{ .tool_call = .{ .call_id = "c1", .args = .{ .command = "true" } } });
+    try observe(&app, .{ .tool_summary = .{
+        .id = "c1",
+        .output = "",
+        .code = 0,
+        .failed = false,
+        .bytes = 0,
+        .ms = 1,
+    } });
+    try t.expect(LockProbe.saw_unlocked);
+    try t.expectEqual(@as(usize, 2), app.view.todo.items.items.len);
+}
+
+test "/resume preview, choose and rename reject a symlinked project directory under sessions root" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(a);
+    const cur = try tmp.dir.createDirPathOpen(t.io, "sessions/projA/cur", .{});
+    defer cur.close(t.io);
+    const target_sess = try tmp.dir.createDirPathOpen(t.io, "outside/ext1", .{});
+    defer target_sess.close(t.io);
+    var opts = edit_opts;
+    opts.session_id = "ext1";
+    var ext_rt = try rt.init(t.allocator, t.io, target_sess, &env, "/", opts, false, .{});
+    ext_rt.deinit();
+    opts.session_id = "cur";
+    var r = try rt.init(t.allocator, t.io, cur, &env, "/", opts, false, .{});
+    defer r.deinit();
+    try rt.inventory.writeName(t.io, cur, "here");
+    const sessions_root = try tmp.dir.openDir(t.io, "sessions", .{ .iterate = true });
+    defer sessions_root.close(t.io);
+    const outside_abs = try tmp.dir.realPathFileAlloc(t.io, "outside", a);
+    try sessions_root.symLink(t.io, outside_abs, "proj_link", .{ .is_directory = true });
+
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    defer s.closeOverlay();
+    defer if (s.next) |id| s.a.free(id);
+    defer if (s.next_project) |b| s.a.free(b);
+    defer if (s.next_dir) |d| s.a.free(d);
+    r.observer = s.observer();
+    try s.decoder.feed(&s, "/resume\r");
+
+    const link_pick: Sessions.Pick = .{ .id = "ext1", .project = "proj_link", .head = 0 };
+    if (s.readPreview(a, link_pick, 0)) |_| return error.TestUnexpectedResult else |err| try t.expect(err == error.NotDir or err == error.SymLinkLoop);
+
+    try s.choose(link_pick);
+    try t.expect(!s.quitting and s.next == null);
+
+    try s.renameSession(link_pick, "hijacked");
+    try t.expectError(error.FileNotFound, target_sess.statFile(t.io, rt.inventory.name_file, .{}));
 }

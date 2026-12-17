@@ -116,15 +116,27 @@ pub const Options = struct {
         return o.interactive and o.identity.role == .advisor and o.link.supportsBackground();
     }
 
+    const todo_prompt = "\n\nKeep your plan in $HANU_TODO_FILE, one item per line: \"- [x] done\", \"- [>] current\", \"- [ ] pending\".";
+
+    fn stripTodoPrompt(a: A, full: []const u8) ![]const u8 {
+        const at = std.mem.find(u8, full, todo_prompt) orelse return full;
+        errdefer a.free(full);
+        const stripped = try std.mem.concat(a, u8, &.{ full[0..at], full[at + todo_prompt.len ..] });
+        a.free(full);
+        return stripped;
+    }
+
     fn instructions(o: Options, a: A, io: Io, cwd: []const u8) ![]const u8 {
         var buf: [project_instructions.limit]u8 = undefined;
-        return m.prompt.build(a, cwd, host_os, "bash", o.skills, .{
+        const full = try m.prompt.build(a, cwd, host_os, "bash", o.skills, .{
             .project = if (o.identity.role == .advisor) null else project_instructions.load(io, cwd, &buf) catch null,
             .role = o.identity.role,
             .can_task = o.canTask(),
             .extra = o.advisor_text,
             .replace = o.replace_advisor,
         });
+        if (o.interactive) return full;
+        return stripTodoPrompt(a, full);
     }
 };
 
@@ -433,6 +445,13 @@ fn readPlan(io: Io, dir: Io.Dir, buf: []u8) []const u8 {
     return buf[0 .. file.readPositionalAll(io, buf, 0) catch return ""];
 }
 
+fn clearTodo(r: *Runtime) void {
+    r.session.working.deleteFile(r.io, todo_file) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => std.log.warn("todo clear: {t}", .{err}),
+    };
+}
+
 fn report(r: *Runtime, e: Report) !void {
     if (r.observer.receive) |f| try f(r.observer.ptr.?, e);
 }
@@ -614,6 +633,7 @@ fn reconcileTo(r: *Runtime, target: Target, live: ?*const Batch) !void {
         r.control_generation += 1;
     }
     const view = try r.session.selectHead(target.branch, target.head, joined);
+    if (navigate) r.clearTodo();
     r.link.reset();
     if (target.action != .cancel or !r.opts.interactive or r.exiting.load(.acquire)) r.dropSteering();
     // A loan may already target mail *after* this control. Old IDs miss in
@@ -866,14 +886,18 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
         var child: ChildEnv = undefined;
         var env: [5 + child.entries.len]m.EnvEntry = undefined;
         env[0] = .{ .key = "HANU_CONTEXT_FILE", .value = draft };
-        env[1] = .{ .key = "HANU_TODO_FILE", .value = try std.fs.path.join(a, &.{ std.fs.path.dirname(draft).?, todo_file }) };
+        var count: usize = 1;
+        if (r.opts.interactive) {
+            env[count] = .{ .key = "HANU_TODO_FILE", .value = try std.fs.path.join(a, &.{ std.fs.path.dirname(draft).?, todo_file }) };
+            count += 1;
+        }
         const handoff = if (r.opts.canTask() and !b.plan.inhibit) try Store.Handoff.create(tmp, r.io, r.session.working, b.guard.epoch, @intCast(index), b.plan.remaining, try r.table(tmp), .{ .policy = r.opts.background, .results = b.guard.snapshot.background, .starts = b.starts }) else null;
         defer if (handoff) |h| h.close();
         if (handoff) |h| {
-            env[2] = .{ .key = "HANU_TASK_STATE", .value = h.state_path };
-            env[3] = .{ .key = "HANU_TASK_STAGING", .value = h.staging_path };
+            env[count] = .{ .key = "HANU_TASK_STATE", .value = h.state_path };
+            env[count + 1] = .{ .key = "HANU_TASK_STAGING", .value = h.staging_path };
+            count += 2;
         }
-        var count: usize = if (handoff != null) 4 else 2;
         if (r.note_file) |path| {
             env[count] = .{ .key = "HANU_NOTE_FILE", .value = path };
             count += 1;
@@ -1071,12 +1095,24 @@ pub fn closeFiles(r: *Runtime) void {
     if (c.rejected) r.deliverFiles(exec.TurnDiff.failure(error.Canceled));
 }
 
+fn awaitFiles(r: *Runtime) void {
+    if (r.capture.worker) |*job| {
+        job.await(r.io);
+        r.capture.worker = null;
+    }
+}
+
+pub fn hasFiles(r: *Runtime) bool {
+    r.queue.mutex.lockUncancelable(r.io);
+    defer r.queue.mutex.unlock(r.io);
+    return r.queue.files != null;
+}
+
 /// Never join a live probe. A mailbox receipt means all Git work is over.
 pub fn drainFiles(r: *Runtime) void {
     var result = r.queue.takeFiles(r.io) orelse return;
     defer result.arena.deinit();
-    r.capture.worker.?.await(r.io);
-    r.capture.worker = null;
+    r.awaitFiles();
     if (!r.capture.active) r.deliverFiles(result.value);
 }
 
@@ -1092,7 +1128,7 @@ fn retireFiles(r: *Runtime) void {
 /// Shutdown runs after output, while the observer and session are still alive.
 pub fn shutdownFiles(r: *Runtime) void {
     r.closeFiles();
-    if (r.capture.worker) |*job| job.await(r.io);
+    r.awaitFiles();
     r.drainFiles();
 }
 
@@ -1514,6 +1550,23 @@ pub fn run(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
         return err;
     };
     _ = try r.drainBackground();
+}
+
+/// Whether `takeSteering()` has steering ready before any other control.
+pub fn hasNextSteering(r: *Runtime) bool {
+    if (r.steered != 0) return true;
+    r.queue.mutex.lockUncancelable(r.io);
+    defer r.queue.mutex.unlock(r.io);
+    if (r.queue.cancel_pending) return false;
+    for (r.queue.items[0..r.queue.len]) |ev| {
+        if (ev.data != .command) continue;
+        switch (ev.data.command) {
+            .task_window => continue,
+            .steer, .enqueue => return true,
+            else => return false,
+        }
+    }
+    return false;
 }
 
 /// Skip task windows but stop at other controls so navigation cannot
@@ -2469,7 +2522,7 @@ test "session prompt hash and actual request instructions agree on the host OS" 
     const uts = std.posix.uname();
     const sys = std.mem.sliceTo(&uts.sysname, 0);
     const os: []const u8 = if (std.mem.eql(u8, sys, "Darwin")) "macOS" else if (std.mem.eql(u8, sys, "Linux")) "Linux" else return error.UnexpectedHost;
-    const expected = try m.prompt.build(a, cwd, os, "bash", opts.skills, .{});
+    const expected = try Options.stripTodoPrompt(a, try m.prompt.build(a, cwd, os, "bash", opts.skills, .{}));
     for ([_]bool{ false, true }) |resuming| {
         var r = try init(t.allocator, t.io, tmp.dir, &base, if (resuming) "/different" else cwd, opts, resuming, .{});
         defer r.deinit();
@@ -2553,7 +2606,7 @@ fn expectProjectPrompt(comptime scenario: ProjectPromptCase) !void {
         },
     };
     const base = std.process.Environ.Map.init(a);
-    const fixed = try m.prompt.build(a, cwd, host_os, "bash", &.{}, .{ .role = opts.identity.role });
+    const fixed = try Options.stripTodoPrompt(a, try m.prompt.build(a, cwd, host_os, "bash", &.{}, .{ .role = opts.identity.role }));
     const original = try std.mem.concat(a, u8, &.{ fixed, "- demo\n" });
     if (resuming) {
         var initial = try init(t.allocator, t.io, session_dir, &base, cwd, opts, false, .{});
@@ -5065,5 +5118,143 @@ test "S3 exact prefix, one over, early output close, live charge reuse and indep
             try t.expectEqual(5, result.cut_offset.?);
         } else try t.expect(result.cut == null);
         _ = try r.drainBackground();
+    }
+}
+
+test "shutdownFiles awaits an active TurnCapture worker once and drainFiles handles cleared worker" {
+    const t = std.testing;
+    const Counter = struct {
+        var awaits: std.atomic.Value(usize) = .init(0);
+        var base_await: @FieldType(Io.VTable, "await") = undefined;
+
+        fn countAwait(userdata: ?*anyopaque, future: *Io.AnyFuture, result: []u8, result_alignment: std.mem.Alignment) void {
+            _ = awaits.fetchAdd(1, .monotonic);
+            base_await(userdata, future, result, result_alignment);
+        }
+    };
+    const Trace = struct {
+        reports: usize = 0,
+        head: m.NodeId = .root,
+
+        fn files(ptr: *anyopaque, result: m.TurnFiles) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.reports += 1;
+            self.head = result.head;
+        }
+    };
+    Counter.base_await = t.io.vtable.await;
+    var vtable = t.io.vtable.*;
+    vtable.await = Counter.countAwait;
+    var io = t.io;
+    io.vtable = &vtable;
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env = std.process.Environ.Map.init(a);
+    var trace: Trace = .{};
+    var r = try init(t.allocator, io, tmp.dir, &env, "/", ledgerOpts, false, .{
+        .ptr = &trace,
+        .files = .{ .ptr = &trace, .notify = Trace.files },
+    });
+    defer r.deinit();
+    const g = try r.session.begin(a, .human);
+    defer r.session.releaseGuard(g);
+    r.startFiles();
+    try t.expect(r.capture.active and r.capture.worker != null and r.capture.worker.?.any_future != null);
+    const committed = try r.session.commit(g, &.{.{ .model_turn = .{} }}, 1);
+    try r.reportCommit(committed);
+
+    Counter.awaits.store(0, .monotonic);
+    r.shutdownFiles();
+    try t.expectEqual(@as(usize, 1), Counter.awaits.load(.monotonic));
+    try t.expect(r.capture.worker == null);
+    try t.expect(!r.hasFiles());
+    try t.expectEqual(@as(usize, 1), trace.reports);
+    try t.expectEqual(committed.head, trace.head);
+
+    // Second shutdown is idempotent (e.g. Controller.deinit followed by Runtime.deinit).
+    r.shutdownFiles();
+    try t.expectEqual(@as(usize, 1), Counter.awaits.load(.monotonic));
+
+    // Draining a queued result after worker is already cleared must not panic.
+    r.capture.head = committed.head;
+    r.queue.postFiles(io, .{ .arena = .init(t.allocator), .value = exec.TurnDiff.failure(error.NotWorktree) });
+    r.drainFiles();
+    try t.expect(!r.hasFiles());
+    try t.expectEqual(@as(usize, 2), trace.reports);
+}
+
+test "headless omits HANU_TODO_FILE from prompt and Bash env while interactive retains both" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |interactive| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var env = std.process.Environ.Map.init(a);
+        try env.put("PATH", t.environ.getPosix("PATH") orelse return error.NoPath);
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try addr.listen(t.io, .{});
+        defer listener.deinit(t.io);
+        var opts = ledgerOpts;
+        opts.interactive = interactive;
+        opts.link.url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
+        opts.link.key = "fixture";
+        opts.link.mode = .sse;
+        var r = try init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+        defer r.deinit();
+        try t.expectEqual(interactive, std.mem.find(u8, r.prompt, "HANU_TODO_FILE") != null);
+
+        var peer = try t.io.concurrent(TestPeer.receive, .{ &listener, a, "" });
+        defer _ = peer.cancel(t.io) catch {};
+        try r.run(.human, "go");
+        const body = try peer.await(t.io);
+        const wire = try std.json.parseFromSliceLeaky(struct { instructions: []const u8 }, a, body, .{ .ignore_unknown_fields = true });
+        try t.expectEqual(interactive, std.mem.find(u8, wire.instructions, "HANU_TODO_FILE") != null);
+
+        const g = try r.session.begin(a, .human);
+        defer r.session.releaseGuard(g);
+        var batch: Batch = .{
+            .guard = g,
+            .shell = g.snapshot.shell,
+            .planned = &.{.{
+                .call_id = "check_todo_env",
+                .args = .{ .command = if (interactive)
+                    "[[ $HANU_TODO_FILE == */working/todo.md ]]"
+                else
+                    "[[ -z ${HANU_TODO_FILE+x} ]]" },
+            }},
+        };
+        try r.dispatch(a, &batch, .{ .epoch = r.epoch, .attempt = 1 }, .{});
+        try t.expectEqual(@as(?u8, 0), batch.results.items[0].exit_code);
+        _ = try r.session.selectHead(r.session.meta.branch, g.pre_head, .{ .guard = g, .results = batch.results.items });
+    }
+}
+
+test "navigation reconciliation removes working/todo.md while cancel and segment preserve it" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", ledgerOpts, false, .{});
+    defer r.deinit();
+
+    // Non-navigation controls preserve working/todo.md.
+    for ([_]Command{ .cancel, .segment }) |cmd| {
+        try r.session.working.writeFile(t.io, .{ .sub_path = todo_file, .data = "- [>] keep\n" });
+        try r.post(cmd);
+        try r.drainCommands();
+        _ = try r.session.working.statFile(t.io, todo_file, .{});
+    }
+    // Navigation controls remove working/todo.md even on same-lineage root reconciliation.
+    for ([_]Command{ .clear, .{ .rewind = .root }, .{ .branch = .{ .name = "main" } } }) |cmd| {
+        try r.session.working.writeFile(t.io, .{ .sub_path = todo_file, .data = "- [>] clear me\n" });
+        try r.post(cmd);
+        try r.drainCommands();
+        try t.expectError(error.FileNotFound, r.session.working.statFile(t.io, todo_file, .{}));
     }
 }

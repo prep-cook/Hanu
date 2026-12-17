@@ -15,6 +15,7 @@ const Status = std.meta.Tag(m.ProgramStatus);
 pub const Launch = struct {
     version: []const u8,
     heartbeat_ms: ?u64 = null,
+    heartbeat_fd: ?posix.fd_t = null,
     handoff: bool = true,
     handoff_dir: ?[]const u8 = null,
     handoff_note: bool = false,
@@ -115,6 +116,7 @@ const View = struct {
     json: bool,
     stream_lock: Io.Mutex = .init,
     heartbeat_ms: ?u64 = null,
+    heartbeat_fd: ?posix.fd_t = null,
     last_write_ms: std.atomic.Value(i64) = .init(0),
     phase: enum { model, tool, retry_wait, settling } = .model,
     phase_ms: i64 = 0,
@@ -238,7 +240,7 @@ const View = struct {
                 .connecting => .model,
                 .tool_started => |id| blk: {
                     v.tool_len = @min(id.len, v.tool_id.len);
-                    while (v.tool_len < id.len and id[v.tool_len] & 0xc0 == 0x80) v.tool_len -= 1;
+                    while (v.tool_len > 0 and v.tool_len < id.len and id[v.tool_len] & 0xc0 == 0x80) v.tool_len -= 1;
                     @memcpy(v.tool_id[0..v.tool_len], id[0..v.tool_len]);
                     break :blk .tool;
                 },
@@ -280,9 +282,9 @@ const View = struct {
     }
 
     fn writeResult(v: *View, outcome: Outcome, duration_ms: u64, turn: u64, r: *const rt, crossed: []const m.LimitKind) !void {
+        const cost = r.costs();
         v.stream_lock.lockUncancelable(v.io);
         defer v.stream_lock.unlock(v.io);
-        const cost = r.costs();
         try v.out.print("{f}\n", .{std.json.fmt(.{ .result = .{
             .schema = schema,
             .turn = turn,
@@ -308,6 +310,19 @@ const View = struct {
             .note_file = outcome.note_file,
         } }, .{})});
         try v.out.flush();
+    }
+
+    fn finishPlain(v: *View, outcome: Outcome, r: *const rt) !void {
+        v.stream_lock.lockUncancelable(v.io);
+        defer v.stream_lock.unlock(v.io);
+        try v.finishAnswer(if (outcome.code == 0) v.out else v.err);
+        if (outcome.failure) |err| {
+            try v.err.print("error: {t}", .{err});
+            if (outcome.detail(r)) |detail| try v.err.print(": {s}", .{detail});
+            try v.err.writeByte('\n');
+            try v.err.flush();
+            v.wrote();
+        }
     }
 };
 
@@ -357,9 +372,12 @@ const Controller = struct {
 
     fn beat(c: *Controller, fd: posix.fd_t, id: u64, ms: u64, now: i64, started: i64) bool {
         const v = c.v;
-        if (!c.turn_lock.tryLock()) return false;
-        defer c.turn_lock.unlock(v.io);
-        if (!c.active or c.turn_id + 1 != id or !v.stream_lock.tryLock()) return false;
+        {
+            if (!c.turn_lock.tryLock()) return false;
+            defer c.turn_lock.unlock(v.io);
+            if (!c.active or c.finishing or c.turn_id + 1 != id) return false;
+        }
+        if (!v.stream_lock.tryLock()) return false;
         defer v.stream_lock.unlock(v.io);
         const quiet = now - v.last_write_ms.load(.monotonic);
         if (quiet < ms or (if (v.json) v.out else v.err).end != 0) return false;
@@ -384,9 +402,8 @@ const Controller = struct {
         return true;
     }
 
-    fn heartbeat(c: *Controller, id: u64, ms: u64, started: i64) void {
+    fn heartbeat(c: *Controller, fd: posix.fd_t, id: u64, ms: u64, started: i64) void {
         const v = c.v;
-        const fd = if (v.json) Io.File.stdout().handle else Io.File.stderr().handle;
         var last = v.last_write_ms.load(.monotonic);
         while (true) {
             const until: Io.Clock.Timestamp = .{ .clock = .awake, .raw = .fromNanoseconds((@as(i96, last) + ms) * std.time.ns_per_ms) };
@@ -426,29 +443,34 @@ const Controller = struct {
 
     fn submit(c: *Controller, cmd: rt.Command) !void {
         const io = c.r.io;
-        try c.turn_lock.lock(io);
-        defer c.turn_lock.unlock(io);
-        if (cmd == .cancel) {
-            if (!c.active or c.finishing) return View.emit(c.v, .{ .diagnostic = "NoActiveTurn" });
-            return c.requestCancel();
-        }
-        while (c.len == c.pending.len) try c.changed.wait(io, &c.turn_lock);
-        // New input must not overtake rows already waiting for their own turn.
-        if (c.active and !c.starting and !c.finishing and !c.cancel_posted and c.len == 0) {
-            if (c.post(cmd)) |_| return else |err| switch (err) {
-                error.QueueFull, error.SteeringFull => {},
-                else => return err,
+        const no_active = blk: {
+            try c.turn_lock.lock(io);
+            defer c.turn_lock.unlock(io);
+            if (cmd == .cancel) {
+                if (!c.active or c.finishing) break :blk true;
+                try c.requestCancel();
+                return;
             }
-        }
-        var p = try Pending.copy(c.r.gpa, cmd);
-        if (cmd == .steer and !c.active and !c.hasPendingUser() and !c.r.queue.hasSteering(io)) {
-            c.active = true;
-            c.starting = true;
-        }
-        p.for_start = c.starting and !c.cancel_posted;
-        c.pending[(c.first + c.len) % c.pending.len] = p;
-        c.len += 1;
-        c.changed.broadcast(io);
+            while (c.len == c.pending.len) try c.changed.wait(io, &c.turn_lock);
+            // New input must not overtake rows already waiting for their own turn.
+            if (c.active and !c.starting and !c.finishing and !c.cancel_posted and c.len == 0) {
+                if (c.post(cmd)) |_| return else |err| switch (err) {
+                    error.QueueFull, error.SteeringFull => {},
+                    else => return err,
+                }
+            }
+            var p = try Pending.copy(c.r.gpa, cmd);
+            if (cmd == .steer and !c.active and !c.hasPendingUser() and !c.r.queue.hasSteering(io)) {
+                c.active = true;
+                c.starting = true;
+            }
+            p.for_start = c.starting and !c.cancel_posted;
+            c.pending[(c.first + c.len) % c.pending.len] = p;
+            c.len += 1;
+            c.changed.broadcast(io);
+            break :blk false;
+        };
+        if (no_active) try View.emit(c.v, .{ .diagnostic = "NoActiveTurn" });
     }
 
     fn post(c: *Controller, cmd: rt.Command) !void {
@@ -490,82 +512,99 @@ const Controller = struct {
     fn turn(c: *Controller, initial: ?[]const u8) !u8 {
         const r = c.r;
         const v = c.v;
+        defer {
+            c.turn_lock.lockUncancelable(r.io);
+            c.finishing = false;
+            c.active = false;
+            c.cancel_posted = false;
+            c.turn_lock.unlock(r.io);
+        }
         const start = Io.Clock.awake.now(r.io);
         const note_since = if (r.note_file != null) Io.Clock.real.now(r.io).toNanoseconds() else 0;
-        var ticker = if (v.heartbeat_ms) |ms| blk: {
-            v.stream_lock.lockUncancelable(r.io);
-            v.phase = .model;
-            v.phase_ms = start.toMilliseconds();
-            v.wrote();
-            v.stream_lock.unlock(r.io);
-            break :blk r.io.concurrent(heartbeat, .{ c, c.turn_id + 1, ms, start.toMilliseconds() }) catch null;
-        } else null;
-        defer if (ticker) |*f| f.cancel(r.io);
         r.file_controller = .{ .mutex = &c.turn_lock, .changed = &c.changed };
         errdefer r.closeFiles();
         r.beginLimits();
         v.turn_usage = .{};
         v.terminal_status = null;
         v.dropped_after_tool = false;
+        var ticker = if (v.heartbeat_ms) |ms| if (v.heartbeat_fd) |fd| blk: {
+            v.stream_lock.lockUncancelable(r.io);
+            v.phase = .model;
+            v.phase_ms = start.toMilliseconds();
+            v.wrote();
+            v.stream_lock.unlock(r.io);
+            break :blk r.io.concurrent(heartbeat, .{ c, fd, c.turn_id + 1, ms, start.toMilliseconds() }) catch null;
+        } else null else null;
+        defer if (ticker) |*f| f.cancel(r.io);
         var prompt = initial;
         while (true) {
             const ran = r.run(.human, prompt);
             prompt = null;
-            {
-                c.turn_lock.lockUncancelable(r.io);
-                defer c.turn_lock.unlock(r.io);
-                const succeeded = if (ran) |_| true else |_| false;
-                if (succeeded and !c.cancel_posted and try r.takeSteering()) continue;
-                // A late cancel can sit behind steering in the mailbox. Remove
-                // that turn's input so drain cannot stop before the cancel.
-                if (c.cancel_posted) r.clearInputs();
-                try r.observeLimits(false);
-                c.turn_id += 1;
-                const blocked = r.opts.limits.hard and r.limit_hit != null;
-                var outcome = Outcome.limited(if (c.cancel_posted and (succeeded or blocked)) error.Canceled else ran, v.terminal_status, r.limit_hit, r.opts.limits.hard, c.deadline_hit == c.turn_id);
-                if (v.dropped_after_tool and outcome.reason == .@"error") outcome.reason = .stream_dropped_after_tool;
-                // Freeze the outcome. Input during export belongs to the next turn.
-                c.finishing = true;
-                c.turn_lock.unlock(r.io);
-                r.closeFiles();
-                const elapsed = start.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds();
-                var kinds: [3]m.LimitKind = undefined;
-                var n: usize = 0;
-                for (std.enums.values(m.LimitKind)) |kind| {
-                    if (!r.limit_state.get(kind).crossed) continue;
-                    kinds[n] = kind;
-                    n += 1;
+            const succeeded = if (ran) |_| true else |_| false;
+            const Frozen = struct { turn_id: u64, canceled: bool, deadline_hit: bool };
+            const frozen: Frozen = (while (true) {
+                const state: ?Frozen = blk: {
+                    c.turn_lock.lockUncancelable(r.io);
+                    defer c.turn_lock.unlock(r.io);
+                    if (succeeded and !c.cancel_posted and r.hasNextSteering()) break :blk null;
+                    // A late cancel can sit behind steering in the mailbox. Remove
+                    // that turn's input so drain cannot stop before the cancel.
+                    if (c.cancel_posted) r.clearInputs();
+                    c.turn_id += 1;
+                    // Freeze the outcome. Input during export belongs to the next turn.
+                    c.finishing = true;
+                    break :blk .{
+                        .turn_id = c.turn_id,
+                        .canceled = c.cancel_posted,
+                        .deadline_hit = c.deadline_hit == c.turn_id,
+                    };
+                };
+                if (state) |s| break @as(?Frozen, s);
+                if (try r.takeSteering()) {
+                    const canceled = blk: {
+                        c.turn_lock.lockUncancelable(r.io);
+                        defer c.turn_lock.unlock(r.io);
+                        break :blk c.cancel_posted;
+                    };
+                    if (!canceled) break @as(?Frozen, null);
                 }
-                var ar = std.heap.ArenaAllocator.init(r.gpa);
-                defer ar.deinit();
-                const note = r.turnNote(ar.allocator(), note_since);
-                if (note != null) outcome.note_file = r.note_file;
-                if (outcome.reason != .done) {
-                    outcome.handoff_error = c.handoff_error;
-                    if (c.handoff) |run_info| {
-                        if (r.writeHandoff(ar.allocator(), run_info, c.turn_id, outcome.status, outcome.reason, outcome.unknown(), kinds[0..n], note)) |paths| {
-                            outcome.handoff = paths;
-                        } else |err| outcome.handoff_error = @errorName(err);
-                    }
-                    if (outcome.handoff_error) |err| std.log.warn("handoff: {s}", .{err});
-                }
-                c.turn_lock.lockUncancelable(r.io);
-                c.finishing = false;
-                if (v.json) {
-                    try v.writeResult(outcome, @intCast(elapsed), c.turn_id, r, kinds[0..n]);
-                } else {
-                    try v.finishAnswer(if (outcome.code == 0) v.out else v.err);
-                    if (outcome.failure) |err| {
-                        try v.err.print("error: {t}", .{err});
-                        if (outcome.detail(r)) |detail| try v.err.print(": {s}", .{detail});
-                        try v.err.writeByte('\n');
-                        try v.err.flush();
-                    }
-                }
-                c.active = false;
-                c.cancel_posted = false;
-                return outcome.code;
+            }) orelse continue;
+            if (ticker) |*f| {
+                f.cancel(r.io);
+                ticker = null;
             }
+            try r.observeLimits(false);
+            const blocked = r.opts.limits.hard and r.limit_hit != null;
+            var outcome = Outcome.limited(if (frozen.canceled and (succeeded or blocked)) error.Canceled else ran, v.terminal_status, r.limit_hit, r.opts.limits.hard, frozen.deadline_hit);
+            if (v.dropped_after_tool and outcome.reason == .@"error") outcome.reason = .stream_dropped_after_tool;
+            r.closeFiles();
+            const elapsed = start.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds();
+            var kinds: [3]m.LimitKind = undefined;
+            var n: usize = 0;
+            for (std.enums.values(m.LimitKind)) |kind| {
+                if (!r.limit_state.get(kind).crossed) continue;
+                kinds[n] = kind;
+                n += 1;
+            }
+            var ar = std.heap.ArenaAllocator.init(r.gpa);
+            defer ar.deinit();
+            const note = r.turnNote(ar.allocator(), note_since);
+            if (note != null) outcome.note_file = r.note_file;
+            if (outcome.reason != .done) {
+                outcome.handoff_error = c.handoff_error;
+                if (c.handoff) |run_info| {
+                    if (r.writeHandoff(ar.allocator(), run_info, frozen.turn_id, outcome.status, outcome.reason, outcome.unknown(), kinds[0..n], note)) |paths| {
+                        outcome.handoff = paths;
+                    } else |err| outcome.handoff_error = @errorName(err);
+                }
+                if (outcome.handoff_error) |err| std.log.warn("handoff: {s}", .{err});
+            }
+            if (v.json) {
+                try v.writeResult(outcome, @intCast(elapsed), frozen.turn_id, r, kinds[0..n]);
+            } else {
+                try v.finishPlain(outcome, r);
+            }
+            return outcome.code;
         }
     }
 
@@ -573,41 +612,79 @@ const Controller = struct {
 
     fn next(c: *Controller) !?Work {
         const r = c.r;
-        try c.turn_lock.lock(r.io);
-        defer c.turn_lock.unlock(r.io);
-        if (c.interrupted or (c.expired and r.opts.limits.hard)) {
-            if (c.expired) try r.observeLimits(true);
-            return null;
-        }
-        if (!c.starting and try r.takeSteering()) {
-            c.active = true;
-            return .steering;
-        }
-        while (c.len == 0 and !c.eof and !c.interrupted) {
-            if (c.expired) {
-                try r.observeLimits(true);
-                if (r.opts.limits.hard) return null;
-            }
+        var observed_expired = false;
+        while (true) {
             r.drainFiles();
-            try c.changed.wait(r.io, &c.turn_lock);
-        }
-        if (c.interrupted or c.len == 0) return null;
-        const p = c.pop();
-        errdefer p.free(r.gpa);
-        if (p.command == .steer) {
-            c.active = true;
-            if (p.for_start) {
-                while (c.len != 0 and c.pending[c.first].for_start) {
-                    const follow = c.pop();
-                    defer follow.free(r.gpa);
-                    try c.post(follow.command);
+            const step: union(enum) {
+                done,
+                observe_and_stop,
+                observe_idle,
+                drain_files,
+                take_steering,
+                line: Pending,
+            } = blk: {
+                try c.turn_lock.lock(r.io);
+                defer c.turn_lock.unlock(r.io);
+                if (c.interrupted or (c.expired and r.opts.limits.hard)) {
+                    break :blk if (c.expired and !observed_expired) .observe_and_stop else .done;
                 }
-                c.starting = false;
-                if (c.cancel_posted) try r.post(.cancel);
+                if (!c.starting and r.hasNextSteering()) {
+                    c.active = true;
+                    break :blk .take_steering;
+                }
+                while (c.len == 0 and !c.eof and !c.interrupted) {
+                    if (c.expired and !observed_expired) break :blk .observe_idle;
+                    if (r.hasFiles()) break :blk .drain_files;
+                    try c.changed.wait(r.io, &c.turn_lock);
+                }
+                if (c.interrupted or c.len == 0) break :blk .done;
+                const p = c.pop();
+                errdefer p.free(r.gpa);
+                if (p.command == .steer) {
+                    c.active = true;
+                    if (p.for_start) {
+                        while (c.len != 0 and c.pending[c.first].for_start) {
+                            const follow = c.pop();
+                            defer follow.free(r.gpa);
+                            try c.post(follow.command);
+                        }
+                        c.starting = false;
+                        if (c.cancel_posted) try r.post(.cancel);
+                    }
+                }
+                c.changed.broadcast(r.io);
+                break :blk .{ .line = p };
+            };
+            switch (step) {
+                .done => return null,
+                .observe_and_stop => {
+                    observed_expired = true;
+                    try r.observeLimits(true);
+                    return null;
+                },
+                .observe_idle => {
+                    observed_expired = true;
+                    try r.observeLimits(true);
+                    if (r.opts.limits.hard) return null;
+                },
+                .drain_files => {},
+                .take_steering => {
+                    const took = r.takeSteering() catch |err| {
+                        c.turn_lock.lockUncancelable(r.io);
+                        c.active = false;
+                        c.cancel_posted = false;
+                        c.turn_lock.unlock(r.io);
+                        return err;
+                    };
+                    if (took) return .steering;
+                    c.turn_lock.lockUncancelable(r.io);
+                    c.active = false;
+                    c.cancel_posted = false;
+                    c.turn_lock.unlock(r.io);
+                },
+                .line => |p| return .{ .line = p },
             }
         }
-        c.changed.broadcast(r.io);
-        return .{ .line = p };
     }
 
     fn drain(c: *Controller) !void {
@@ -984,6 +1061,7 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
         .json = launch.json,
         .limits = Limits.of(opts.limits, opts.price != null),
         .heartbeat_ms = launch.heartbeat_ms,
+        .heartbeat_fd = launch.heartbeat_fd,
     };
     defer view.call.deinit(gpa);
     defer view.answer.deinit(gpa);
@@ -2353,4 +2431,356 @@ test "provider detail stops at a UTF-8 boundary within 200 bytes" {
 
 test "provider detail includes the reason in a remote 400 event" {
     try expectFailureDetail(.{ .body = "data: {\"type\":\"error\",\"status\":400,\"error\":{\"message\":\"invalid input\"}}\n\n" }, "http 400: invalid input", .result);
+}
+
+test "tool_started with 65 continuation bytes does not underflow UTF-8 backtrack" {
+    const t = std.testing;
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var v: View = .{
+        .a = t.allocator,
+        .io = t.io,
+        .out = &out.writer,
+        .err = &out.writer,
+        .tty = null,
+        .host = "local",
+        .json = true,
+        .heartbeat_ms = 1000,
+    };
+    const cont: [65]u8 = @splat(0x80);
+    try View.emit(&v, .{ .tool_started = &cont });
+    try t.expectEqual(0, v.tool_len);
+    try t.expectEqual(.tool, v.phase);
+    const boundary = @as([63]u8, @splat('a')) ++ "界";
+    try View.emit(&v, .{ .tool_started = boundary });
+    try t.expectEqual(63, v.tool_len);
+    try t.expectEqualStrings(boundary[0..63], v.tool_id[0..v.tool_len]);
+}
+
+fn fillBlockingPipe(fd: posix.fd_t) !void {
+    const fl = posix.system.fcntl(fd, posix.F.GETFL, @as(u32, 0));
+    if (posix.errno(fl) != .SUCCESS) return error.FcntlFailed;
+    const saved: usize = @intCast(fl);
+    const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
+    if (posix.errno(posix.system.fcntl(fd, posix.F.SETFL, saved | nonblock)) != .SUCCESS) return error.FcntlFailed;
+    defer _ = posix.system.fcntl(fd, posix.F.SETFL, saved);
+    const chunk: [4096]u8 = @splat(' ');
+    while (true) {
+        const rc = posix.system.write(fd, &chunk, chunk.len);
+        if (posix.errno(rc) == .AGAIN) break;
+        if (posix.errno(rc) != .SUCCESS) return error.WriteFailed;
+    }
+    var one: [1]u8 = .{' '};
+    while (true) {
+        const rc = posix.system.write(fd, &one, 1);
+        if (posix.errno(rc) == .AGAIN) break;
+        if (posix.errno(rc) != .SUCCESS) return error.WriteFailed;
+    }
+}
+
+fn drainPipe(fd: posix.fd_t) void {
+    var buf: [4096]u8 = undefined;
+    while (posix.read(fd, &buf)) |n| {
+        if (n == 0) return;
+    } else |_| return;
+}
+
+fn waitStreamLocked(v: *View) !void {
+    const deadline_ms = Io.Clock.awake.now(std.testing.io).toMilliseconds() + 2000;
+    while (Io.Clock.awake.now(std.testing.io).toMilliseconds() < deadline_ms) {
+        if (!v.stream_lock.tryLock()) return;
+        v.stream_lock.unlock(std.testing.io);
+        try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    return error.StreamNotLocked;
+}
+
+test "pipe backpressure never deadlocks SIGINT or submit(.cancel) on turn_lock/stream_lock" {
+    const t = std.testing;
+    // Case 1: stdout pipe fills just before turn finalization (writeResult).
+    {
+        const Hook = struct {
+            ctl: *Controller,
+            pipe_wr: posix.fd_t,
+            filled: Io.Event = .unset,
+
+            fn report(ctx: *anyopaque, e: rt.Report) !void {
+                const h: *@This() = @ptrCast(@alignCast(ctx));
+                try View.emit(h.ctl.v, e);
+                if (e == .status and e.status == .done) {
+                    try fillBlockingPipe(h.pipe_wr);
+                    h.filled.set(t.io);
+                }
+            }
+        };
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const pipe = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        var rd_open = true;
+        var wr_open = true;
+        defer if (rd_open) Io.Threaded.closeFd(pipe[0]);
+        defer if (wr_open) Io.Threaded.closeFd(pipe[1]);
+        const out_file: Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+        var out_buf: [64]u8 = undefined;
+        var out_w = out_file.writerStreaming(t.io, &out_buf);
+        var view: View = .{ .a = a, .io = t.io, .out = &out_w.interface, .err = &out_w.interface, .tty = null, .host = "local", .json = true };
+        var rig = try ControllerFixture.init(a, tmp.dir, &view);
+        defer rig.deinit();
+        var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
+        defer ctl.deinit();
+        var hook: Hook = .{ .ctl = &ctl, .pipe_wr = pipe[1] };
+        rig.r.observer.ptr = &hook;
+        rig.r.observer.receive = Hook.report;
+        const replies = [_]TestPeer.Reply{TestPeer.complete("")};
+        var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
+        defer peer.cancel(t.io) catch {};
+        var driver = try t.io.concurrent(Controller.driveJson, .{ &ctl, "go" });
+        defer _ = driver.cancel(t.io) catch {};
+        try hook.filled.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } });
+        try waitStreamLocked(&view);
+        // While writeResult is blocked holding stream_lock on the full pipe,
+        // interrupt() and submit(.steer) must acquire turn_lock immediately.
+        const Race = union(enum) { done: anyerror!void, timeout: Io.Cancelable!void };
+        var storage: [2]Race = undefined;
+        var race = Io.Select(Race).init(t.io, &storage);
+        defer race.cancelDiscard();
+        try race.concurrent(.done, struct {
+            fn act(c: *Controller) !void {
+                try c.interrupt();
+                try c.submit(.{ .steer = "queued" });
+            }
+        }.act, .{&ctl});
+        try race.concurrent(.timeout, Io.sleep, .{ t.io, .fromSeconds(2), .awake });
+        switch (try race.await()) {
+            .done => |res| try res,
+            .timeout => return error.LockDeadlock,
+        }
+        var drainer = try t.io.concurrent(drainPipe, .{pipe[0]});
+        const code = try driver.await(t.io);
+        try t.expectEqual(@as(u8, 0), code);
+        Io.Threaded.closeFd(pipe[1]);
+        wr_open = false;
+        drainer.await(t.io);
+        Io.Threaded.closeFd(pipe[0]);
+        rd_open = false;
+        try peer.await(t.io);
+    }
+
+    // Case 2: stdout pipe fills during an active turn; submit(.cancel) + interrupt() cancel promptly.
+    {
+        const Hook = struct {
+            ctl: *Controller,
+            pipe_wr: posix.fd_t,
+            filled: Io.Event = .unset,
+
+            fn report(ctx: *anyopaque, e: rt.Report) !void {
+                const h: *@This() = @ptrCast(@alignCast(ctx));
+                try View.emit(h.ctl.v, e);
+                if (e == .connecting) {
+                    try fillBlockingPipe(h.pipe_wr);
+                    h.filled.set(t.io);
+                }
+            }
+        };
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const pipe = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        var rd_open = true;
+        var wr_open = true;
+        defer if (rd_open) Io.Threaded.closeFd(pipe[0]);
+        defer if (wr_open) Io.Threaded.closeFd(pipe[1]);
+        const out_file: Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+        var out_buf: [64]u8 = undefined;
+        var out_w = out_file.writerStreaming(t.io, &out_buf);
+        var view: View = .{ .a = a, .io = t.io, .out = &out_w.interface, .err = &out_w.interface, .tty = null, .host = "local", .json = true };
+        var rig = try ControllerFixture.init(a, tmp.dir, &view);
+        defer rig.deinit();
+        var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
+        defer ctl.deinit();
+        var hook: Hook = .{ .ctl = &ctl, .pipe_wr = pipe[1] };
+        rig.r.observer.ptr = &hook;
+        rig.r.observer.receive = Hook.report;
+        const call = TestPeer.complete(
+            \\{"type":"function_call","name":"bash","call_id":"slow","arguments":"{\"command\":\"sleep 30\",\"timeout_s\":30}"}
+        );
+        const replies = [_]TestPeer.Reply{call};
+        var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
+        defer peer.cancel(t.io) catch {};
+        var driver = try t.io.concurrent(Controller.driveJson, .{ &ctl, "go" });
+        defer _ = driver.cancel(t.io) catch {};
+        try hook.filled.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } });
+        try waitStreamLocked(&view);
+        const Race = union(enum) { done: anyerror!void, timeout: Io.Cancelable!void };
+        var storage: [2]Race = undefined;
+        var race = Io.Select(Race).init(t.io, &storage);
+        defer race.cancelDiscard();
+        try race.concurrent(.done, struct {
+            fn act(c: *Controller) !void {
+                try c.submit(.cancel);
+                try c.interrupt();
+            }
+        }.act, .{&ctl});
+        try race.concurrent(.timeout, Io.sleep, .{ t.io, .fromSeconds(2), .awake });
+        switch (try race.await()) {
+            .done => |res| try res,
+            .timeout => return error.LockDeadlock,
+        }
+        var drainer = try t.io.concurrent(drainPipe, .{pipe[0]});
+        const code = try driver.await(t.io);
+        try t.expectEqual(@as(u8, 130), code);
+        Io.Threaded.closeFd(pipe[1]);
+        wr_open = false;
+        drainer.await(t.io);
+        Io.Threaded.closeFd(pipe[0]);
+        rd_open = false;
+        try peer.await(t.io);
+    }
+
+    // Case 3: idle submit(.cancel) releases turn_lock before View.emit("NoActiveTurn").
+    {
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const pipe = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        var rd_open = true;
+        var wr_open = true;
+        defer if (rd_open) Io.Threaded.closeFd(pipe[0]);
+        defer if (wr_open) Io.Threaded.closeFd(pipe[1]);
+        try fillBlockingPipe(pipe[1]);
+        const out_file: Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+        var out_buf: [64]u8 = undefined;
+        var out_w = out_file.writerStreaming(t.io, &out_buf);
+        var view: View = .{ .a = a, .io = t.io, .out = &out_w.interface, .err = &out_w.interface, .tty = null, .host = "local", .json = true };
+        var rig = try ControllerFixture.init(a, tmp.dir, &view);
+        defer rig.deinit();
+        var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = false };
+        defer ctl.deinit();
+        var sub = try t.io.concurrent(Controller.submit, .{ &ctl, .cancel });
+        defer _ = sub.cancel(t.io) catch {};
+        try waitStreamLocked(&view);
+        const Race = union(enum) { done: anyerror!void, timeout: Io.Cancelable!void };
+        var storage: [2]Race = undefined;
+        var race = Io.Select(Race).init(t.io, &storage);
+        defer race.cancelDiscard();
+        try race.concurrent(.done, Controller.interrupt, .{&ctl});
+        try race.concurrent(.timeout, Io.sleep, .{ t.io, .fromSeconds(2), .awake });
+        switch (try race.await()) {
+            .done => |res| try res,
+            .timeout => return error.LockDeadlock,
+        }
+        var drainer = try t.io.concurrent(drainPipe, .{pipe[0]});
+        try sub.await(t.io);
+        Io.Threaded.closeFd(pipe[1]);
+        wr_open = false;
+        drainer.await(t.io);
+        Io.Threaded.closeFd(pipe[0]);
+        rd_open = false;
+    }
+
+    // Case 4: plain-mode finishPlain serializes under stream_lock without holding turn_lock.
+    {
+        var out: Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        var err_w: Io.Writer.Allocating = .init(t.allocator);
+        defer err_w.deinit();
+        var view: View = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &err_w.writer, .tty = null, .host = "local", .json = false };
+        defer view.answer.deinit(t.allocator);
+        try view.answer.appendSlice(t.allocator, "final answer");
+        view.stream_lock.lockUncancelable(t.io);
+        var finished = try t.io.concurrent(View.finishPlain, .{ &view, Outcome{ .code = 0, .status = "done", .reason = .done }, undefined });
+        defer _ = finished.cancel(t.io) catch {};
+        try Io.sleep(t.io, .fromMilliseconds(20), .awake);
+        // Must not have written while stream_lock is held by another caller.
+        try t.expectEqual(@as(usize, 0), out.written().len);
+        view.stream_lock.unlock(t.io);
+        try finished.await(t.io);
+        try t.expectEqualStrings("final answer\n", out.written());
+    }
+}
+
+test "heartbeat writes to injected Launch.heartbeat_fd instead of hardcoded stdout/stderr" {
+    const t = std.testing;
+    const SlowPeer = struct {
+        fn reply(listener: *Io.net.Server, delay_ms: i64, response: TestPeer.Reply) !void {
+            var fds = [_]posix.pollfd{.{ .fd = listener.socket.handle, .events = posix.POLL.IN }};
+            if (try posix.poll(&fds, 5000) == 0) return error.Timeout;
+            const stream = try listener.accept(t.io);
+            defer stream.close(t.io);
+            var in: [8192]u8 = undefined;
+            var buffer: [1024]u8 = undefined;
+            var reader = stream.reader(t.io, &in);
+            var writer = stream.writer(t.io, &buffer);
+            var server = std.http.Server.init(&reader.interface, &writer.interface);
+            var request = try server.receiveHead();
+            _ = try request.readerExpectNone(&.{}).discardRemaining();
+            try Io.sleep(t.io, .fromMilliseconds(delay_ms), .awake);
+            try request.respond(response.body, .{
+                .status = response.status,
+                .keep_alive = false,
+                .extra_headers = &.{.{ .name = "Content-Type", .value = "text/event-stream" }},
+            });
+        }
+    };
+    const stdin = try Io.Dir.openFileAbsolute(t.io, "/dev/null", .{});
+    defer stdin.close(t.io);
+    for ([_]bool{ true, false }) |json| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const hb = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+        defer Io.Threaded.closeFd(hb[0]);
+        defer Io.Threaded.closeFd(hb[1]);
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try addr.listen(t.io, .{});
+        defer listener.deinit(t.io);
+        var peer = try t.io.concurrent(SlowPeer.reply, .{ &listener, 120, TestPeer.complete("") });
+        defer peer.cancel(t.io) catch {};
+        var env = std.process.Environ.Map.init(a);
+        const out_file = try tmp.dir.createFile(t.io, "out.log", .{});
+        defer out_file.close(t.io);
+        const err_file = try tmp.dir.createFile(t.io, "err.log", .{});
+        defer err_file.close(t.io);
+        var out_buf: [4096]u8 = undefined;
+        var err_buf: [4096]u8 = undefined;
+        var out_w = out_file.writerStreaming(t.io, &out_buf);
+        var err_w = err_file.writerStreaming(t.io, &err_buf);
+        const code = try run(t.allocator, t.io, tmp.dir, &env, "/", .{
+            .model = "fixture",
+            .session_id = "hb",
+            .link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse, .policy = .{ .max_attempts = 1 } },
+        }, .{
+            .version = "test",
+            .json = json,
+            .prompt = "go",
+            .heartbeat_ms = 20,
+            .heartbeat_fd = hb[1],
+            .in = stdin,
+            .out = &out_w.interface,
+            .err = &err_w.interface,
+        });
+        try peer.await(t.io);
+        try t.expectEqual(@as(u8, 0), code);
+        var buf: [4096]u8 = undefined;
+        const n = try posix.read(hb[0], &buf);
+        const got = buf[0..n];
+        if (json) {
+            try t.expect(std.mem.find(u8, got, "\"heartbeat\":{\"turn\":1,\"phase\":\"model\"") != null);
+        } else {
+            try t.expect(std.mem.find(u8, got, "[heartbeat] model ") != null);
+        }
+        const out_text = try tmp.dir.readFileAlloc(t.io, "out.log", a, .unlimited);
+        const err_text = try tmp.dir.readFileAlloc(t.io, "err.log", a, .unlimited);
+        try t.expect(std.mem.find(u8, out_text, "heartbeat") == null);
+        try t.expect(std.mem.find(u8, err_text, "heartbeat") == null);
+    }
 }

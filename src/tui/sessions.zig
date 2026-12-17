@@ -170,39 +170,17 @@ pub fn load(gpa: A, io: Io, root: Io.Dir, env: m.BlobHash, scope: Scope) !Sessio
     defer ar.deinit();
     var c: Collect = .{ .gpa = gpa, .tmp = ar.allocator(), .env = env, .scope = scope };
     if (scope.all) {
-        try each(io, root, &c);
+        try rt.inventory.each(io, root, &c);
     } else {
-        const dir = try root.openDir(io, scope.here, .{ .iterate = true });
+        const dir = try root.openDir(io, scope.here, .{ .iterate = true, .follow_symlinks = false });
         defer dir.close(io);
-        try eachIn(io, dir, scope.here, &c);
+        try rt.inventory.eachIn(io, dir, scope.here, &c);
     }
     return init(gpa, c.list.items, scope);
 }
 
-/// Every session directory under `root`, the sessions root with one
-/// directory per project, as Ctrl+A lists them: `ctx.visit(io, project, id, dir)`
-/// for each id `--resume` accepts. Directories that cannot be opened are skipped.
-pub fn each(io: Io, root: Io.Dir, ctx: anytype) !void {
-    var it = root.iterate();
-    while (try it.next(io)) |p| {
-        if (p.kind != .directory) continue;
-        const dir = root.openDir(io, p.name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
-        defer dir.close(io);
-        try eachIn(io, dir, p.name, ctx);
-    }
-}
-
-/// `each` within one project directory.
-fn eachIn(io: Io, project: Io.Dir, project_name: []const u8, ctx: anytype) !void {
-    var it = project.iterate();
-    while (try it.next(io)) |entry| {
-        // Only an id `--resume` accepts can be switched to.
-        if (entry.kind != .directory or !rt.inventory.validId(entry.name)) continue;
-        const dir = project.openDir(io, entry.name, .{ .follow_symlinks = false }) catch continue;
-        defer dir.close(io);
-        try ctx.visit(io, project_name, entry.name, dir);
-    }
-}
+/// Walk every session directory under `root`, propagating cancellation.
+pub const each = rt.inventory.each;
 
 const Collect = struct {
     gpa: A,
@@ -211,7 +189,7 @@ const Collect = struct {
     scope: Scope,
     list: std.ArrayList(Session) = .empty,
 
-    fn visit(c: *Collect, io: Io, project_name: []const u8, id: []const u8, dir: Io.Dir) !void {
+    pub fn visit(c: *Collect, io: Io, project_name: []const u8, id: []const u8, dir: Io.Dir) !void {
         var one = std.heap.ArenaAllocator.init(c.gpa);
         defer one.deinit();
         // Only the head of each journal is read, and only the session Enter
@@ -219,7 +197,7 @@ const Collect = struct {
         const sv = try rt.inventory.glance(one.allocator(), io, dir);
         const f = try rt.inventory.summarize(c.tmp, id, &sv, try rt.inventory.readName(one.allocator(), io, dir));
         const own = mem.eql(u8, project_name, c.scope.here) and mem.eql(u8, f.id, c.scope.current);
-        const size = journalSize(io, dir);
+        const size = try journalSize(io, dir);
         try c.list.append(c.tmp, .{
             .id = f.id,
             .name = f.name,
@@ -229,7 +207,10 @@ const Collect = struct {
             // The head holds only the oldest nodes; the last write is the newest.
             .last_ms = if (sv.journal_mtime_ms) |t| @max(t, f.last_activity_ms orelse t) else f.last_activity_ms,
             // An unreadable lock counts as held.
-            .busy = !own and (rt.inventory.running(io, dir) catch true),
+            .busy = !own and (rt.inventory.running(io, dir) catch |err| switch (err) {
+                error.Canceled => return err,
+                else => true,
+            }),
             .foreign = !own and !sameEnv(&sv, c.env),
             .bg = if (sv.meta) |md| md.pending_bg.len != 0 else false,
             .size = size,
@@ -243,10 +224,16 @@ const Collect = struct {
     }
 };
 
-fn journalSize(io: Io, dir: Io.Dir) ?u64 {
-    const f = dir.openFile(io, "session.jsonl", .{ .follow_symlinks = false }) catch return null;
+fn journalSize(io: Io, dir: Io.Dir) !?u64 {
+    const f = dir.openFile(io, "session.jsonl", .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return null,
+    };
     defer f.close(io);
-    return (f.stat(io) catch return null).size;
+    return (f.stat(io) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return null,
+    }).size;
 }
 
 /// Why `id` cannot be resumed now, or null when it can. The list is a
@@ -259,7 +246,10 @@ pub fn recheck(gpa: A, io: Io, project: Io.Dir, id: []const u8) !?State {
         else => return err,
     };
     defer dir.close(io);
-    if (rt.inventory.running(io, dir) catch true) return .busy;
+    if (rt.inventory.running(io, dir) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => true,
+    }) return .busy;
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
     return if ((try rt.inventory.read(ar.allocator(), io, dir)).complete) null else .incomplete;
@@ -1977,5 +1967,84 @@ test "resume picker: at 40 and 60 columns a long branch gives way first, then th
         else
             try testing.expectEqualStrings("    a-very-long-directory-name-for-the-scope-line · main", row);
         try testing.expect(theme.width(row) <= cols - 1);
+    }
+}
+
+test "sessions scan propagates error.Canceled and rejects symlinked project directories" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(a);
+    const root = try tmp.dir.createDirPathOpen(testing.io, "sessions", .{ .open_options = .{ .iterate = true } });
+    defer root.close(testing.io);
+    const real_sess = try tmp.dir.createDirPathOpen(testing.io, "sessions/projA/sess1", .{});
+    defer real_sess.close(testing.io);
+    const outside_sess = try tmp.dir.createDirPathOpen(testing.io, "outside/ext1", .{});
+    defer outside_sess.close(testing.io);
+    var opts: rt.Options = .{
+        .model = "local",
+        .session_id = "ext1",
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+    };
+    var ext_rt = try rt.init(testing.allocator, testing.io, outside_sess, &env, "/", opts, false, .{});
+    ext_rt.deinit();
+    opts.session_id = "sess1";
+    var real_rt = try rt.init(testing.allocator, testing.io, real_sess, &env, "/", opts, false, .{});
+    real_rt.deinit();
+    const outside_abs = try tmp.dir.realPathFileAlloc(testing.io, "outside", a);
+    try root.symLink(testing.io, outside_abs, "proj_link", .{ .is_directory = true });
+
+    // Symlinked project directory under sessions root is rejected for direct load and skipped for all-projects scan.
+    const fp = try rt.fingerprint(testing.allocator, &env);
+    if (load(testing.allocator, testing.io, root, fp, .{
+        .current = "other",
+        .now_ms = 0,
+        .here = "proj_link",
+        .all = false,
+    })) |_| return error.TestUnexpectedResult else |err| try testing.expect(err == error.NotDir or err == error.SymLinkLoop);
+    var all = try load(testing.allocator, testing.io, root, fp, .{
+        .current = "other",
+        .now_ms = 0,
+        .here = "projA",
+        .all = true,
+    });
+    defer all.deinit();
+    try testing.expectEqual(@as(usize, 1), all.entries.len);
+    try testing.expectEqualStrings("sess1", all.entries[0].id);
+
+    // Cancellation during project or session dir open propagates error.Canceled instead of being swallowed.
+    const CancelOpen = struct {
+        var fail_on: usize = 0;
+        var calls: usize = 0;
+        var base_open: @FieldType(Io.VTable, "dirOpenDir") = undefined;
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, sub_path: []const u8, options: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            calls += 1;
+            if (calls == fail_on) return error.Canceled;
+            return base_open(userdata, dir, sub_path, options);
+        }
+    };
+    const Noop = struct {
+        pub fn visit(_: *@This(), _: Io, _: []const u8, _: []const u8, _: Io.Dir) !void {}
+    };
+    CancelOpen.base_open = testing.io.vtable.dirOpenDir;
+    var vtable = testing.io.vtable.*;
+    vtable.dirOpenDir = CancelOpen.openDir;
+    var io = testing.io;
+    io.vtable = &vtable;
+    for ([_]usize{ 1, 2 }) |which| {
+        CancelOpen.fail_on = which;
+        CancelOpen.calls = 0;
+        var noop: Noop = .{};
+        try testing.expectError(error.Canceled, each(io, root, &noop));
+        CancelOpen.calls = 0;
+        try testing.expectError(error.Canceled, load(testing.allocator, io, root, fp, .{
+            .current = "other",
+            .now_ms = 0,
+            .here = "projA",
+            .all = true,
+        }));
     }
 }
