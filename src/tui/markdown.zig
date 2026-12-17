@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const v = @import("vaxis");
-const Doc = @import("render_text.zig");
+const units = @import("text_units.zig");
 const t = @import("theme.zig");
 const media = @import("media.zig");
 const mem = std.mem;
@@ -47,7 +47,7 @@ pub const Part = struct {
     kind: enum { decoration, content, gap, cell } = .decoration,
     card: ?*media.Card = null,
 
-    pub fn paint(p: Part, pal: *const t.Palette, w: v.Window, y: u16, g: ?*media.Graphics, links: ?Doc.Links) void {
+    pub fn paint(p: Part, pal: *const t.Palette, w: v.Window, y: u16, g: ?*media.Graphics, links: anytype) void {
         if (p.kind == .gap) return;
         if (p.card) |card| return card.paint(pal, g, w, y, p.x);
         var style = p.style.resolve(pal);
@@ -62,16 +62,19 @@ pub const Part = struct {
 };
 
 a: A,
-doc: *Doc,
+text: []const u8,
+rows: *std.ArrayList(units.Row),
+parts: *std.ArrayList(Part),
+media_cache: *media.Cache,
 width: u16,
 
 fn begin(l: *Layout, start: usize, end: usize) !void {
-    try l.doc.rows.append(l.a, .{ .start = start, .end = end, .first = @intCast(l.doc.parts.items.len) });
+    try l.rows.append(l.a, .{ .start = start, .end = end, .first = @intCast(l.parts.items.len) });
 }
 
 fn add(l: *Layout, part: Part) !void {
-    try l.doc.parts.append(l.a, part);
-    l.doc.rows.items[l.doc.rows.items.len - 1].count += 1;
+    try l.parts.append(l.a, part);
+    l.rows.items[l.rows.items.len - 1].count += 1;
 }
 
 fn put(l: *Layout, x: u16, text: []const u8, style: Style) !void {
@@ -83,7 +86,7 @@ fn fill(l: *Layout, x: u16, n: u16, glyph: []const u8, style: Style) !void {
 }
 
 fn picture(l: *Layout, start: usize, end: usize, alt: []const u8, path: []const u8) !void {
-    const card = try l.doc.media_cache.get(l.a, alt, path);
+    const card = try l.media_cache.get(l.a, alt, path);
     try card.layout(l.a, l.width);
     const count = if (card.rows == 0) 1 else card.rows + 2;
     for (0..count) |i| {
@@ -177,7 +180,7 @@ const Inline = struct {
         if (it.literal or span.style.fg == .code or span.image != null or span.link != null) return span;
         var at: usize = 0;
         while (mem.findAnyPos(u8, span.text, at, "hf")) |i| : (at = i + 1) {
-            const url = Doc.bareUrl(span.text[i..]) orelse continue;
+            const url = units.bareUrl(span.text[i..]) orelse continue;
             if (i != 0) {
                 it.prose = span.suffix(i);
                 span.text = span.text[0..i];
@@ -213,7 +216,7 @@ const Flow = struct {
             f.pending = null;
             var it = v.unicode.graphemeIterator(span.text);
             const end = while (it.next()) |g| {
-                if (!Doc.isSpace(g.bytes(span.text))) break g.start;
+                if (!units.isSpace(g.bytes(span.text))) break g.start;
             } else span.text.len;
             if (end != 0) try l.add(.{ .x = x, .text = span.text[0..end], .kind = .gap });
             if (end < span.text.len) {
@@ -224,7 +227,7 @@ const Flow = struct {
     }
 
     fn take(f: *Flow, l: *Layout, start: u16, width: u16) !u16 {
-        const row = &l.doc.rows.items[l.doc.rows.items.len - 1];
+        const row = &l.rows.items[l.rows.items.len - 1];
         var gap: ?Break = null;
         var spaced = true;
         var used: u16 = 0;
@@ -235,7 +238,7 @@ const Flow = struct {
             while (it.next()) |g| {
                 const glyph = g.bytes(span.text);
                 if (!f.tokens.literal) {
-                    const space = Doc.isSpace(glyph);
+                    const space = units.isSpace(glyph);
                     if (space and !spaced) gap = .{
                         .used = used,
                         .count = row.count,
@@ -248,7 +251,7 @@ const Flow = struct {
                 if (n > width - used) {
                     if (gap) |br| {
                         row.count = br.count;
-                        l.doc.parts.shrinkRetainingCapacity(row.first + row.count);
+                        l.parts.shrinkRetainingCapacity(row.first + row.count);
                         if (br.prefix.text.len != 0) try l.add(br.prefix);
                         f.* = br.next;
                         try f.skipSpaces(l, start);
@@ -295,8 +298,8 @@ fn wrap(l: *Layout, start: usize, end: usize, text: []const u8, line: Line) !voi
         _ = try flow.take(l, hang, l.width - hang);
         const next = flow.rest();
         if (next.len == 0) break;
-        off = @intFromPtr(next.ptr) - @intFromPtr(l.doc.text.items.ptr);
-        l.doc.rows.items[l.doc.rows.items.len - 1].end = off;
+        off = @intFromPtr(next.ptr) - @intFromPtr(l.text.ptr);
+        l.rows.items[l.rows.items.len - 1].end = off;
     }
 }
 
@@ -309,7 +312,7 @@ fn paragraph(l: *Layout, start: usize, end: usize, s: []const u8, line: Line) !v
             if (span.image) |path| {
                 const before = @intFromPtr(span.text.ptr) - @intFromPtr(text.ptr) - 2;
                 const prefix = mem.trimEnd(u8, text[0..before], " ");
-                const at = @intFromPtr(text.ptr) - @intFromPtr(l.doc.text.items.ptr) + before;
+                const at = @intFromPtr(text.ptr) - @intFromPtr(l.text.ptr) + before;
                 if (prefix.len > 0) try l.wrap(off, at, prefix, line);
                 off = end - it.rest.len;
                 try l.picture(at, off, span.text, path);
@@ -437,8 +440,8 @@ fn fence(l: *Layout, start: usize, end: usize, lang: ?[]const u8) !void {
     }
 }
 
-pub fn layout(d: *Doc, a: A, width: u16) !void {
-    var l: Layout = .{ .a = a, .doc = d, .width = width };
+pub fn layout(d: anytype, a: A, width: u16) !void {
+    var l: Layout = .{ .a = a, .text = d.text.items, .rows = &d.rows, .parts = &d.parts, .media_cache = &d.media_cache, .width = width };
     const s = d.text.items;
     if (d.preview) return l.picture(0, s.len, "", s);
     var inside: ?Fence = null;
@@ -545,7 +548,7 @@ fn tableRow(l: *Layout, off: usize, line: []const u8, cols: []Column, pad: u16, 
         for (cols, cells[0..cols.len]) |c, *cell| {
             const n = c.width + pad * 2;
             if (header) try l.fill(x, n, " ", base);
-            const first = l.doc.parts.items.len;
+            const first = l.parts.items.len;
             const used = try cell.take(l, x + pad, c.width);
             const gap = c.width - used;
             const shift = switch (c.alignment) {
@@ -553,7 +556,7 @@ fn tableRow(l: *Layout, off: usize, line: []const u8, cols: []Column, pad: u16, 
                 .right => gap,
                 .center => gap / 2,
             };
-            for (l.doc.parts.items[first..]) |*part| part.x += shift;
+            for (l.parts.items[first..]) |*part| part.x += shift;
             more = more or cell.rest().len != 0;
             x += n;
             try l.add(.{ .x = x, .text = "│", .style = border_style, .kind = .cell });
@@ -564,7 +567,7 @@ fn tableRow(l: *Layout, off: usize, line: []const u8, cols: []Column, pad: u16, 
 
 fn table(l: *Layout, start: usize, header: []const u8, pos: *usize) !bool {
     if (header[header.len - 1] != '|') return false;
-    const s = l.doc.text.items;
+    const s = l.text;
     const sep = mem.sliceTo(s[pos.*..], '\n');
     var p = Pipes.init(sep);
     var heads = Pipes.init(header);
@@ -618,7 +621,7 @@ fn table(l: *Layout, start: usize, header: []const u8, pos: *usize) !bool {
     return true;
 }
 
-fn rowParts(d: *const Doc, i: usize) []const Part {
+fn rowParts(d: anytype, i: usize) []const Part {
     const r = d.rows.items[i];
     return d.parts.items[r.first..][0..r.count];
 }
@@ -626,7 +629,7 @@ fn rowParts(d: *const Doc, i: usize) []const Part {
 test "streaming Markdown: bullets are not deletions; only patches and hunks color code" {
     const test_ = std.testing;
     const a = test_.allocator;
-    var d: Doc = .{ .mode = .markdown };
+    var d: @import("render_text.zig") = .{ .mode = .markdown };
     defer d.deinit(a);
     const cases = [_]struct { []const u8, []const u8, Role }{
         .{ "- item", "item", .text },               .{ "+ list", "+ list", .text },               .{ "```zig", "zig", .code },
@@ -666,7 +669,7 @@ test "headings, hanging markers, rules, balanced spans and cards are Markdown-on
     const a = test_.allocator;
     const input = "# A\n## B\n### C\n  * nested\n12. order\n> quote\n---\n***\n___\n**bold** `x` [go](here) **open\n" ++
         "before ![alt](missing) after\n```\n![literal](ignored) **x**\n```";
-    var d: Doc = .{};
+    var d: @import("render_text.zig") = .{};
     defer d.deinit(a);
     try d.replace(a, input);
     try d.layout(a, 120);
@@ -707,7 +710,7 @@ test "headings, hanging markers, rules, balanced spans and cards are Markdown-on
 test "words wrap across inline styles and align under markers and in table cells" {
     const test_ = std.testing;
     const a = test_.allocator;
-    var d: Doc = .{ .mode = .markdown };
+    var d: @import("render_text.zig") = .{ .mode = .markdown };
     defer d.deinit(a);
     try d.replace(a, "alpha **ch**ange\n- alpha   change\n> alpha change\n1. hello change\n```\nalpha change\n```\n@@ a change");
     try d.layout(a, 9);
@@ -746,7 +749,7 @@ test "words wrap across inline styles and align under markers and in table cells
 test "pipe tables: bytewise streaming, rendered grapheme widths, alignment and wrapping" {
     const test_ = std.testing;
     const a = test_.allocator;
-    var d: Doc = .{ .mode = .markdown };
+    var d: @import("render_text.zig") = .{ .mode = .markdown };
     defer d.deinit(a);
     const input = "| **Key** | Column | Count |\n|:---|:---:|---:|\n| **界** | `👩‍🚀` | 7 |";
     for (input) |byte| {
@@ -794,7 +797,7 @@ test "pipe tables: bytewise streaming, rendered grapheme widths, alignment and w
 test "a wrapped label or bare URL retains one borrowed target across word and grapheme breaks" {
     const T = std.testing;
     const a = T.allocator;
-    var d: Doc = .{ .mode = .markdown };
+    var d: @import("render_text.zig") = .{ .mode = .markdown };
     defer d.deinit(a);
     const url = "https://a.test/b(c)[d]{e}";
     const target = "./a b#L5";
@@ -823,14 +826,14 @@ test "a wrapped label or bare URL retains one borrowed target across word and gr
     for ([_][]const u8{ " ", "\n", "\u{3000}", "\"", "<", ">", "\u{9c}", "\x9c", "\x1b" }) |sep| {
         const raw = try a.print("http://h/x(a))]}}.{s}tail", .{sep});
         defer a.free(raw);
-        try T.expectEqualStrings("http://h/x(a)", Doc.bareUrl(raw).?);
+        try T.expectEqualStrings("http://h/x(a)", units.bareUrl(raw).?);
     }
 }
 
 test "fence info and zero to three spaces agree in layout and lastCode" {
     const T = std.testing;
     const a = T.allocator;
-    var d: Doc = .{ .mode = .markdown };
+    var d: @import("render_text.zig") = .{ .mode = .markdown };
     defer d.deinit(a);
     const input = "```name```\n   ```zig\nvalid()\n    ```\n```\n    ```txt\nignored\n    ```";
     try d.replace(a, input);

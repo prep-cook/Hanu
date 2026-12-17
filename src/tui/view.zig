@@ -12,7 +12,7 @@ const Selection = @import("selection.zig");
 const theme = @import("theme.zig");
 const kit = @import("ui.zig");
 const media = @import("media.zig");
-const Editor = @import("input.zig").Editor;
+const Editor = @import("editor.zig").Editor;
 const cells = @import("cells.zig");
 const Popup = @import("slash.zig").Popup;
 const Todo = @import("todo.zig");
@@ -1228,9 +1228,9 @@ pub fn committing(s: *View) bool {
     return s.commit.block < s.blocks.items.len and s.committable(s.commit.block);
 }
 
-/// Group runs of Bash calls for `fold`. See `cells.foldGroups`.
+/// Group runs of Bash calls for `fold`. See `cells.Bash.foldGroups`.
 fn regroup(s: *View, fold: cells.Fold) void {
-    cells.foldGroups(s.blocks.items, s.status == .working, fold);
+    cells.Bash.foldGroups(s.blocks.items, s.status == .working, fold);
 }
 
 /// The turn has ended: its last call closes its group, so a later turn's
@@ -1282,7 +1282,7 @@ fn liveCells(s: *View, a: A, win: v.Window, tick: i64) !u16 {
     s.holdHint(tick);
     const w = theme.strip(win, 0, win.width -| 1);
     const blocks = s.blocks.items[@min(s.commit.block, s.blocks.items.len)..];
-    cells.foldQueued(blocks, .live);
+    cells.Bash.foldQueued(blocks, .live);
     var total: usize = 0;
     for (blocks) |*b| {
         try cells.layout(b, c, w.width, s.cwd.items);
@@ -1431,6 +1431,12 @@ pub fn scroll(s: *View, step: i64) void {
     s.moveTo(p.top, bottom);
 }
 
+pub fn navigate(s: *View, cp: u21) void {
+    if (@import("list_cursor.zig").delta(cp, s.page_size)) |by| s.scroll(by);
+    if (cp == v.Key.home) s.home();
+    if (cp == v.Key.end) s.end();
+}
+
 pub fn home(s: *View) void {
     s.selection.port.top = 0;
     s.anchor = .{ .block = 0, .byte = null };
@@ -1536,63 +1542,6 @@ const bytes = cells.bytes;
 const tokens = cells.tokens;
 const duration = cells.duration;
 
-/// The /logs fact columns: duration, size and line count each right-aligned,
-/// then the log notes left-aligned, so every column's values share an edge.
-pub const LogColumns = struct {
-    widths: [4]u16 = @splat(0),
-    const gap = 2;
-
-    pub fn fit(c: *LogColumns, facts: [4][]const u8) void {
-        for (&c.widths, facts) |*n, fact| n.* = @max(n.*, theme.width(fact));
-    }
-
-    /// The columns' width with the gaps between them.
-    fn width(c: LogColumns) u16 {
-        const notes = c.widths[3];
-        return c.widths[0] + c.widths[1] + c.widths[2] + 2 * gap + if (notes == 0) 0 else gap + notes;
-    }
-};
-
-/// Widen `cols` to fit call `i`'s facts.
-pub fn fitLog(s: *View, a: A, cols: *LogColumns, i: usize) !void {
-    if (try s.callAt(i).facts(a, s.now())) |facts| cols.fit(facts);
-}
-
-/// One /logs row: number, state and command, then the facts in `cols`.
-pub fn logRow(s: *View, a: A, w: v.Window, y: u16, i: usize, style: v.Style, cols: LogColumns) !void {
-    const b = s.callAt(i);
-    const pal = s.palette();
-    const badge = try b.badge(a);
-    const number = try a.print("#{d} ", .{i + 1});
-    const marker: []const u8 = if (b.log_incomplete) "!" else "";
-    var x: u16 = if (w.width >= number.len + badge.len + marker.len) pal.write(w, y, 0, number, style) else 0;
-    x = pal.write(w, y, x, marker, .{ .fg = pal.@"error", .bg = style.bg, .bold = true });
-    x = pal.write(w, y, x, badge, .{ .fg = b.accent(pal), .bg = style.bg, .bold = true });
-    x = pal.write(w, y, x, " $", style);
-    const st: v.Style = .{ .fg = if (b.log_incomplete) pal.@"error" else pal.subtle, .bg = style.bg };
-    const available = w.width -| x -| 8;
-    var right = w.width;
-    if (try b.facts(a, s.now())) |facts| {
-        var c = cols;
-        c.fit(facts);
-        if (c.width() <= available) {
-            var edge = w.width;
-            if (c.widths[3] != 0) {
-                _ = pal.write(w, y, edge - c.widths[3], facts[3], st);
-                edge -= c.widths[3] + LogColumns.gap;
-            }
-            var k: usize = 3;
-            while (k > 0) {
-                k -= 1;
-                _ = pal.write(w, y, edge - theme.width(facts[k]), facts[k], st);
-                edge -|= c.widths[k] + LogColumns.gap;
-            }
-            right = w.width - c.width() - 2;
-        } else if (kit.flushRight(pal, w, y, b.shortFacts(available), st, 0)) |at| right = at - 2;
-    }
-    try Doc.label(a, pal, theme.strip(w, x, right -| x), y, try command.literal(a, b.cmd), style, s.links());
-}
-
 fn shortCwd(s: *View, a: A) ![]const u8 {
     const cwd = try Doc.single(a, s.cwd.items);
     if (command.under(cwd, s.home_dir)) |rest| return a.print("~{s}", .{rest});
@@ -1694,7 +1643,7 @@ pub fn selectionRow(s: *const View, index: usize) ?Selection.Row {
     return cells.selectable(b, s.cellCtx(fba.allocator(), 0), s.selection.port.cols(), index - b.first_row) catch null;
 }
 
-pub fn mouse(s: *View, m_event: @import("input.zig").Mouse) !bool {
+pub fn mouse(s: *View, m_event: @import("decoder.zig").Mouse) !bool {
     const action = s.selection.mouse(s, m_event, s.now(), true);
     // An event may also enter the dirty suffix before the next frame.
     if (try s.checkSelection()) return true;
@@ -1714,7 +1663,7 @@ fn measure(s: *View, a: A, width: u16, tick: i64) !usize {
     var total: usize = 0;
     const c = s.cellCtx(a, tick);
     s.regroup(s.fold);
-    cells.foldQueued(s.blocks.items, s.fold);
+    cells.Bash.foldQueued(s.blocks.items, s.fold);
     for (s.blocks.items) |*b| {
         // A /resume preview laid out off the TTY thread stops here when replaced.
         try s.io.checkCancel();
@@ -2173,7 +2122,7 @@ pub fn viewer(s: *View, a: A, win: v.Window) !void {
         try s.transcript(a, body, s.now());
     }
     s.viewer_from = .end;
-    pal.selection(win, &s.selection, s);
+    s.selection.paint(pal, win, s);
     const y = win.height - 1;
     const where = if (s.hidden_rows == 0) null else kit.hintsRight(pal, win, y, &.{ try a.print("↑ {d}L", .{s.hidden_rows}), "End ↓" }, 2, .default);
     const keys = theme.strip(win, 0, if (where) |right| right - 2 else win.width);
@@ -2829,7 +2778,7 @@ test "sealed cards and both partial captions survive live rollback and replay" {
         try t.expectEqualStrings("○ Bash(also never)", try rowText(a, w, 8));
         try t.expectEqual(10, ui.selection.port.total);
         try t.expectEqual(ui.palette().muted, w.readCell(0, 5).?.style.fg);
-        try ui.logRow(a, w, 10, 0, .{}, .{});
+        try @import("picker.zig").logRow(&ui, a, w, 10, 0, .{}, .{});
         const row = try rowText(a, w, 10);
         try t.expect(mem.find(u8, row, "NOT STARTED") != null);
         try t.expect(mem.find(u8, row, "0ms") == null and mem.find(u8, row, "0 B") == null);
@@ -2856,7 +2805,7 @@ test "incomplete output stays visible on the command and in logs" {
     for ([_]u16{ 80, 36 }) |width| {
         const w = try testWindow(a, width, 6);
         try ui.transcript(a, w, 0);
-        try ui.logRow(a, w, 5, 0, .{}, .{});
+        try @import("picker.zig").logRow(&ui, a, w, 5, 0, .{}, .{});
         for ([_]u16{ 1, 5 }) |y| try t.expect(mem.find(u8, try rowText(a, w, y), "incomplete") != null);
     }
 }
@@ -3498,7 +3447,7 @@ test "one visible row excludes a call below it and narrow labels keep their fact
     try t.expectEqualStrings("  ⎿  not started", try rowText(a, w, 3));
     ui.blocks.items[1].state = .ok;
     ui.blocks.items[1].log_incomplete = true;
-    try ui.logRow(a, w, 5, 0, .{}, .{});
+    try @import("picker.zig").logRow(&ui, a, w, 5, 0, .{}, .{});
     try t.expect(mem.find(u8, try rowText(a, w, 5), "!OK") != null);
 }
 

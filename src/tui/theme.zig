@@ -2,8 +2,7 @@
 
 const std = @import("std");
 const v = @import("vaxis");
-const Selection = @import("selection.zig");
-const kit = @import("ui.zig");
+pub const ellipsis = "…";
 const Io = std.Io;
 const mem = std.mem;
 const A = mem.Allocator;
@@ -46,33 +45,6 @@ pub const Palette = struct {
         pal.fill(w, y, 0, w.width, " ", .{ .fg = pal.text, .bg = color });
     }
 
-    /// Composite onto the existing cells, including OSC 8 continuation cells.
-    pub fn selection(pal: *const Palette, w: v.Window, s: *const Selection, src: anytype) void {
-        const p = s.port;
-        if (p.thumb()) |bar_pos| {
-            for (bar_pos.y..bar_pos.y + bar_pos.len) |y|
-                _ = pal.write(w, @intCast(y), p.bar(), kit.glyph.scrollbar, .{ .fg = if (s.grab != null) pal.subtle else pal.muted });
-        }
-        const span = (s.range orelse return).ordered();
-        const start = @max(p.top, span.anchor.row);
-        const end = @min(p.top + p.height, span.focus.row + 1, p.total);
-        if (start >= end) return;
-        const text = strip(w, p.x, p.cols() -| p.x);
-        for (start..end) |i| {
-            const row = src.selectionRow(i) orelse continue;
-            const y: u16 = @intCast(p.y + i - p.top);
-            var it = row.glyphs();
-            while (it.next()) |g| {
-                if (!span.includes(i, g) or g.first >= text.width) continue;
-                for (g.first..@min(text.width, g.last + 1)) |x| {
-                    var cell = text.readCell(@intCast(x), y).?;
-                    cell.style.bg = pal.selection_bg;
-                    text.writeCell(@intCast(x), y, cell);
-                }
-            }
-        }
-    }
-
     /// Trusted or already sanitized single-line text only. Truncate at grapheme boundaries.
     pub fn write(pal: *const Palette, w: v.Window, y: u16, start: u16, s: []const u8, st: v.Style) u16 {
         return pal.writeLinked(w, y, start, s, st, .{});
@@ -88,7 +60,7 @@ pub const Palette = struct {
             if (x >= w.width) break;
             const left = w.width - x;
             if (left < n or (left == n and g.start + glyph.len < s.len)) {
-                pal.fill(w, y, x, x + 1, kit.glyph.ellipsis, st);
+                pal.fill(w, y, x, x + 1, ellipsis, st);
                 return x + 1;
             }
             glyphCell(w, x, y, glyph, n, st, link);

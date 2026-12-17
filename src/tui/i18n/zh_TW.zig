@@ -1,6 +1,6 @@
 //! Traditional Chinese, Taiwan wording.
 
-const Strings = @import("../i18n.zig").Strings;
+const Strings = @import("strings.zig");
 
 pub const strings: Strings = .{
     .group = .{ .session = "工作階段", .settings = "模型與設定", .view = "檢視", .help = "說明" },

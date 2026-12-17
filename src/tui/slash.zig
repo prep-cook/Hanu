@@ -1,6 +1,7 @@
 //! The `/` command registry and the popup that lists it above the composer.
 
 const std = @import("std");
+const ListCursor = @import("list_cursor.zig");
 const v = @import("vaxis");
 const theme = @import("theme.zig");
 const kit = @import("ui.zig");
@@ -70,7 +71,7 @@ const about_x = 18;
 /// syntax, then the line from the `about` field named after the command.
 const descriptions = blk: {
     // No `about` field outlives its command.
-    std.debug.assert(@typeInfo(i18n.About).@"struct".field_names.len == registry.len);
+    std.debug.assert(@typeInfo(i18n.Strings.About).@"struct".field_names.len == registry.len);
     const langs = std.enums.values(i18n.Language);
     var out: [langs.len][registry.len][]const u8 = undefined;
     for (langs) |lang| for (registry, 0..) |c, i| {
@@ -84,7 +85,7 @@ pub const Popup = struct {
     /// Index of the selected match.
     selected: usize = 0,
     /// First visible list row, headers included.
-    top: usize = 0,
+    list: ListCursor = .{},
     /// The draft the selection belongs to.
     filter: u64 = 0,
     /// Esc closed the popup on this draft; it stays closed until the draft changes.
@@ -162,8 +163,9 @@ pub const Popup = struct {
             at += 1;
             i += 1;
         };
-        if (head < p.top) p.top = head;
-        if (sel >= p.top + height) p.top = sel + 1 - height;
+        p.list.page = height;
+        // In a one-row popup the command takes precedence over its header.
+        p.list.fit(std.math.maxInt(usize), if (height == 1) sel else head, sel + 1);
         at = 0;
         i = 0;
         last = null;
@@ -171,24 +173,23 @@ pub const Popup = struct {
         var first: struct { end: u16 = 0, bg: v.Color = .default } = .{};
         for (&registry, 0..) |*c, n| if (matches(draft, c)) {
             if (last != c.group) {
-                if (at >= p.top and at < p.top + height) {
-                    const end = kit.dim(pal, w, y + @as(u16, @intCast(at - p.top)), 0, switch (c.group) {
+                if (p.list.at(at, y)) |row| {
+                    const end = kit.dim(pal, w, row, 0, switch (c.group) {
                         inline else => |g| @field(words.group, @tagName(g)),
                     });
-                    if (at == p.top) first = .{ .end = end };
+                    if (at == p.list.top) first = .{ .end = end };
                 }
                 at += 1;
             }
             last = c.group;
-            if (at >= p.top and at < p.top + height) {
-                const row = y + @as(u16, @intCast(at - p.top));
+            if (p.list.at(at, y)) |row| {
                 const chosen = i == p.selected;
                 const bg = kit.listRow(pal, w, row, chosen, .default);
                 const end = kit.columns(pal, w, row, &.{
                     .{ .x = kit.item_x, .text = c.name, .style = .{ .fg = pal.text, .bg = bg, .bold = chosen } },
                     .{ .x = about_x, .text = descriptions[@backingInt(lang)][n], .style = .{ .fg = pal.subtle, .bg = bg } },
                 });
-                if (at == p.top) first = .{ .end = end, .bg = bg };
+                if (at == p.list.top) first = .{ .end = end, .bg = bg };
             }
             at += 1;
             i += 1;

@@ -47,4 +47,9 @@
 `src/tui/` 内的职责：
 
 - `app.zig` 管理 `/usage` 工作线程。`usage.zig` 绘制 Session 计量、Agents 账本与 Stats 快照；只有测试构建加载 `usage_test.zig`。
-- `cells.zig` 测量并绘制块。`view.zig` 使用这些测量结果定位滚动锚点和选区。
+- `decoder.zig` 解析终端输入帧，包括鼠标报告、终端应答和括号粘贴。`editor.zig` 管理草稿、历史、撤销、剪切环与粘贴令牌。
+- `overlays.zig` 用标签联合体分派面板。`picker.zig` 绘制回退和日志列表。`text_viewer.zig` 为上下文详情、命令、日志和帮助提供选区、滚动与搜索，使用 `find.zig` 搜索、`pager.zig` 读取归档窗口。
+- `list_cursor.zig` 与 `line_input.zig` 提供不分配堆内存的视口和单行编辑状态。`sessions_scan.zig` 扫描和过滤会话，不依赖 libvaxis；`sessions.zig` 处理按键、预览和绘制。`progress.zig` 按 ID 跟踪任务。
+- `cells.zig` 负责块布局和滚动锚点测量。`bash_cell.zig` 处理调用与分组，`turn_files.zig` 将变更文件映射到行。`view.zig` 使用这些测量结果定位滚动和选区。只有绘制阶段写入链接池。
+- `text_units.zig` 为原文和 Markdown 布局定义行和文本边界。各语言共用 `i18n/strings.zig` 中的结构定义。
+- 只有测试构建加载 `input_test.zig`、`overlays_test.zig`、`cells_test.zig`、`sessions_test.zig` 和 `progress_test.zig`。

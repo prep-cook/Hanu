@@ -46,4 +46,9 @@ Inside `src/headless/`:
 Inside `src/tui/`:
 
 - `app.zig` owns the `/usage` workers. `usage.zig` renders the Session meter, Agents ledger and Stats snapshot; only test builds load `usage_test.zig`.
-- `cells.zig` measures and paints blocks. `view.zig` uses those measurements to anchor scrolling and selection.
+- `decoder.zig` frames terminal input, including mouse reports, replies and bracketed paste. `editor.zig` owns the draft, history, undo, kill ring and paste tokens.
+- `overlays.zig` dispatches a tagged union. `picker.zig` draws the rewind and log lists. `text_viewer.zig` handles selection, scrolling and search for context details, commands, logs and help, using `find.zig` and `pager.zig` for search and archive windows.
+- `list_cursor.zig` and `line_input.zig` provide allocation-free viewport and single-line editing state. `sessions_scan.zig` scans and filters sessions without libvaxis; `sessions.zig` handles keys, preview and drawing. `progress.zig` follows work by ID.
+- `cells.zig` owns block layout and scroll-anchor measurements. `bash_cell.zig` handles calls and groups, and `turn_files.zig` maps changed files to rows. `view.zig` uses these measurements for scrolling and selection. Only painting interns links.
+- `text_units.zig` defines row and text boundaries for raw and Markdown layout. Each locale uses the schema in `i18n/strings.zig`.
+- Only test builds load `input_test.zig`, `overlays_test.zig`, `cells_test.zig`, `sessions_test.zig` and `progress_test.zig`.

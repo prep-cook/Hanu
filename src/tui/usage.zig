@@ -2,6 +2,7 @@
 //! and machine-wide Stats. The last two are loaded on workers.
 
 const std = @import("std");
+const ListCursor = @import("list_cursor.zig");
 const v = @import("vaxis");
 const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
@@ -24,8 +25,7 @@ pub const Action = enum { none, close, agents };
 tab: Tab = .session,
 range: Range = .all,
 /// The first body row in view, and the rows the last paint had room for.
-top: usize = 0,
-page: usize = 1,
+list: ListCursor = .{},
 /// Null while the worker reads the sessions.
 stats: ?*rt.stats.Snapshot = null,
 /// The worker could not read the sessions root.
@@ -62,12 +62,8 @@ pub fn key(u: *Usage, k: v.Key, pasted: bool) Action {
         v.Key.escape, 'q' => return .close,
         v.Key.left => return u.switchTab(std.enums.values(Tab).len - 1),
         v.Key.right, v.Key.tab => return u.switchTab(1),
-        v.Key.up => u.top -|= 1,
-        v.Key.down => u.top +|= 1,
-        v.Key.page_up => u.top -|= u.page,
-        v.Key.page_down => u.top +|= u.page,
-        v.Key.home => u.top = 0,
-        v.Key.end => u.top = std.math.maxInt(u32),
+        v.Key.home => u.list.top = 0,
+        v.Key.end => u.list.top = std.math.maxInt(u32),
         'r' => switch (u.tab) {
             .session => {},
             .agents => return .agents,
@@ -77,7 +73,7 @@ pub fn key(u: *Usage, k: v.Key, pasted: bool) Action {
                 .month => .all,
             },
         },
-        else => {},
+        else => if (ListCursor.delta(k.codepoint, u.list.page)) |by| u.list.scroll(by),
     }
     return .none;
 }
@@ -85,7 +81,7 @@ pub fn key(u: *Usage, k: v.Key, pasted: bool) Action {
 /// `step` tabs forward, wrapping; opening Agents reads the ledger again.
 fn switchTab(u: *Usage, step: usize) Action {
     u.tab = @fromBackingInt(@intCast((@backingInt(u.tab) + step) % std.enums.values(Tab).len));
-    u.top = 0;
+    u.list.top = 0;
     return if (u.tab == .agents) .agents else .none;
 }
 
@@ -289,7 +285,7 @@ pub fn level(n: u64, max: u64) u8 {
     return @intCast(@max(1, @min(4, q)));
 }
 
-pub const shades = [_][]const u8{ "·", "░", "▒", "▓", "█" };
+pub const shades = [_][]const u8{ kit.glyph.pending, "░", "▒", "▓", "█" };
 
 // ---- Layout ------------------------------------------------------------
 
@@ -593,16 +589,13 @@ pub fn render(u: *Usage, a: A, win: v.Window, pal: *const theme.Palette, meter: 
     }
     // Right-aligned columns and hints end at the right margin, as /resume.
     const body = kit.bottomPanel(win);
-    const refresh: []const u8 = switch (u.tab) {
-        .session => "",
-        .agents => "r refresh",
-        .stats => "r all/7d/30d",
+    const common = [_][]const u8{ "←/→/Tab tab", "↑/↓ scroll" };
+    const keys: []const []const u8 = switch (u.tab) {
+        .session => &(common ++ .{"esc"}),
+        .agents => &(common ++ .{ "r refresh", "esc" }),
+        .stats => &(common ++ .{ "r all/7d/30d", "esc" }),
     };
-    var keys: std.ArrayList([]const u8) = .empty;
-    try keys.appendSlice(a, &.{ "←/→/Tab tab", "↑/↓ scroll" });
-    if (refresh.len != 0) try keys.append(a, refresh);
-    try keys.append(a, "esc");
-    _ = kit.hintsRight(pal, body, 1, keys.items, x + 2, .default);
+    _ = kit.hintsRight(pal, body, 1, keys, x + 2, .default);
     const top = 2;
     const rows: usize = win.height -| top;
     const lines = switch (u.tab) {
@@ -610,9 +603,9 @@ pub fn render(u: *Usage, a: A, win: v.Window, pal: *const theme.Palette, meter: 
         .agents => try agentsLines(a, body.width, u),
         .stats => try statsLines(a, body.width, u),
     };
-    u.page = @max(1, rows);
-    u.top = @min(u.top, lines.len -| rows);
-    for (lines[u.top..][0..@min(rows, lines.len - u.top)], 0..) |line, i| paintLine(pal, body, top + @as(u16, @intCast(i)), line);
+    u.list.page = @max(1, rows);
+    u.list.top = @min(u.list.top, lines.len -| rows);
+    for (lines[u.list.top..][0..@min(rows, lines.len - u.list.top)], 0..) |line, i| paintLine(pal, body, top + @as(u16, @intCast(i)), line);
 }
 
 test {

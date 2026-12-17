@@ -30,7 +30,7 @@ pub const glyph = struct {
     pub const newest = "›";
     /// The composer scrolled past its first row.
     pub const more = "⋮";
-    pub const ellipsis = "…";
+    pub const ellipsis = theme.ellipsis;
     /// Deleted lines in a file's `+3 −1` counts.
     pub const minus = "−";
     pub const sep = " · ";
@@ -166,6 +166,22 @@ fn wrapped(pal: ?*const Palette, w: v.Window, y: u16, x: u16, items: []const []c
         end +|= n;
     }
     return rows;
+}
+
+/// `text` within `cols`, ending in `…` when cut, never inside a grapheme.
+pub fn cut(a: std.mem.Allocator, text: []const u8, cols: u16) ![]const u8 {
+    if (theme.width(text) <= cols) return text;
+    if (cols == 0) return "";
+    var used: u16 = 0;
+    var end: usize = 0;
+    var it = v.unicode.graphemeIterator(text);
+    while (it.next()) |g| {
+        const n = v.gwidth.gwidth(g.bytes(text), .unicode);
+        if (used +| n > cols - 1) break;
+        used += n;
+        end = g.start + g.bytes(text).len;
+    }
+    return std.mem.concat(a, u8, &.{ text[0..end], glyph.ellipsis });
 }
 
 /// The one header bar: an overlay_bg bar, the title in accent bold from
@@ -356,6 +372,22 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
     } ++ glyph.spinner;
     const pieces = [_][]const u8{ "\"" ++ glyph.ellipsis ++ "\"", "\"·\"", "\"" ++ glyph.sep ++ "\"", "\" ·\"", "\"· \"", ".rule(", ".fill(" };
     const files = .{
+        .{ "selection.zig", @embedFile("selection.zig") },
+        .{ "i18n/strings.zig", @embedFile("i18n/strings.zig") },
+        .{ "text_units.zig", @embedFile("text_units.zig") },
+        .{ "bash_cell.zig", @embedFile("bash_cell.zig") },
+        .{ "turn_files.zig", @embedFile("turn_files.zig") },
+        .{ "sessions_scan.zig", @embedFile("sessions_scan.zig") },
+        .{ "text_viewer.zig", @embedFile("text_viewer.zig") },
+        .{ "picker.zig", @embedFile("picker.zig") },
+        .{ "decoder.zig", @embedFile("decoder.zig") },
+        .{ "editor.zig", @embedFile("editor.zig") },
+        .{ "line_input.zig", @embedFile("line_input.zig") },
+        .{ "list_cursor.zig", @embedFile("list_cursor.zig") },
+        .{ "find.zig", @embedFile("find.zig") },
+        .{ "help.zig", @embedFile("help.zig") },
+        .{ "usage.zig", @embedFile("usage.zig") },
+        .{ "pager.zig", @embedFile("pager.zig") },
         .{ "cells.zig", @embedFile("cells.zig") },
         .{ "view.zig", @embedFile("view.zig") },
         .{ "overlays.zig", @embedFile("overlays.zig") },
@@ -398,7 +430,7 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
 test "popup, picker, Ctrl+O viewer and dock share hints, selection and header" {
     const t = std.testing;
     const View = @import("view.zig");
-    const Overlay = @import("overlays.zig");
+    const Overlay = @import("overlays.zig").Overlay;
     const Popup = @import("slash.zig").Popup;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -417,10 +449,11 @@ test "popup, picker, Ctrl+O viewer and dock share hints, selection and header" {
 
     // The rewind picker: header hint flush right, the selected row like the popup's.
     const picker = try testWindow(a, cols, 10);
-    var o: Overlay = .{ .a = a, .kind = .tree };
-    try o.entries.appendSlice(a, &.{ .{ .id = .root, .label = "root" }, .{ .id = @fromBackingInt(1), .label = "leaf" } });
-    o.selected = 1;
-    try o.render(a, picker, pal);
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    var o: Overlay = .{ .tree = .{} };
+    try o.tree.entries.appendSlice(a, &.{ .{ .id = .root, .label = "root" }, .{ .id = @fromBackingInt(1), .label = "leaf" } });
+    o.tree.picker.selected = 1;
+    try o.render(&ui, a, picker, pal);
     try t.expect(std.mem.endsWith(u8, try rowText(a, picker, 0), "2/2"));
     // A full-window panel's header keeps its margins: the title starts and
     // the badge ends two columns from the edges, on a bar that spans the row.
@@ -443,7 +476,6 @@ test "popup, picker, Ctrl+O viewer and dock share hints, selection and header" {
     try t.expectEqual(pal.selection_bg, picker.readCell(cols - 20, picked).?.style.bg);
 
     // The Ctrl+O viewer: the same header as the picker, its position hint flush right.
-    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     for (0..12) |_| try ui.update(.{ .user = "line" });
     const viewer = try testWindow(a, cols, 12);
     ui.home();

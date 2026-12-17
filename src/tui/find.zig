@@ -10,40 +10,18 @@ const A = std.mem.Allocator;
 const Find = @This();
 const mem = std.mem;
 
+const Line = @import("line_input.zig").LineInput(256);
 pub const Query = struct {
-    buf: [256]u8 = undefined,
-    len: usize = 0,
+    line: Line = .{},
     exact: bool = false,
 
-    pub fn text(q: *const Query) []const u8 {
-        return q.buf[0..q.len];
-    }
-
-    fn smartCase(q: *Query) void {
-        q.exact = for (q.text()) |b| {
-            if (std.ascii.isUpper(b)) break true;
-        } else false;
-    }
-
-    fn push(q: *Query, bytes: []const u8) void {
-        const utf = std.unicode.Utf8View.init(bytes) catch return;
-        var it = utf.iterator();
-        while (it.nextCodepointSlice()) |s| {
-            const cp = std.unicode.utf8Decode(s) catch unreachable;
-            if (cp < 32 or (cp >= 127 and cp <= 159) or cp == 0x2028 or cp == 0x2029) continue;
-            if (q.len + s.len > q.buf.len) break;
-            @memcpy(q.buf[q.len..][0..s.len], s);
-            q.len += s.len;
-        }
-    }
-
     pub fn find(q: *const Query, bytes: []const u8, reverse: bool) ?usize {
-        if (q.len == 0 or bytes.len < q.len) return null;
-        if (q.exact) return if (reverse) mem.findLast(u8, bytes, q.text()) else mem.find(u8, bytes, q.text());
-        if (!reverse) return std.ascii.findIgnoreCase(bytes, q.text());
+        if (q.line.len == 0 or bytes.len < q.line.len) return null;
+        if (q.exact) return if (reverse) mem.findLast(u8, bytes, q.line.text()) else mem.find(u8, bytes, q.line.text());
+        if (!reverse) return std.ascii.findIgnoreCase(bytes, q.line.text());
         var end = bytes.len;
-        while (end >= q.len) : (end -= 1) {
-            if (std.ascii.eqlIgnoreCase(bytes[end - q.len .. end], q.text())) return end - q.len;
+        while (end >= q.line.len) : (end -= 1) {
+            if (std.ascii.eqlIgnoreCase(bytes[end - q.line.len .. end], q.line.text())) return end - q.line.len;
         }
         return null;
     }
@@ -54,15 +32,14 @@ const Scan = struct {
     wrapped: bool = false,
     pos: u64 = 0,
     decoder: Doc.Decoder = .{},
-    carry: Query = .{},
+    carry: Line = .{},
     best: ?Archive.Anchor = null,
     prior: Archive.Checkpoint = .{},
     recent: Archive.Checkpoint = .{},
 
     fn overlap(s: *Scan, bytes: []const u8, len: usize) void {
         const tail = bytes[bytes.len -| (len - 1)..];
-        @memcpy(s.carry.buf[0..tail.len], tail);
-        s.carry.len = tail.len;
+        s.carry.set(tail);
     }
 
     fn begin(reverse: bool, wrapped: bool, arc: *const Archive, body: *const Doc, len: usize) Scan {
@@ -78,8 +55,34 @@ const Scan = struct {
     }
 };
 
-query: Query = .{},
-input: ?Query = null,
+pub const Prompt = struct {
+    query: Query = .{},
+    input: ?Query = null,
+    /// Return true only for an accepted, nonempty query.
+    pub fn edit(f: *Prompt, k: v.Key, pasted: bool) bool {
+        const q = &f.input.?;
+        if (!pasted) switch (k.codepoint) {
+            v.Key.escape => {
+                f.input = null;
+                return false;
+            },
+            v.Key.enter => {
+                f.query = q.*;
+                f.input = null;
+                return f.query.line.len != 0;
+            },
+            else => {},
+        };
+        if (!pasted and k.codepoint == v.Key.backspace) {
+            q.line.erase();
+        } else if (k.mods.ctrl or k.mods.alt or k.mods.super or !q.line.typeKey(k, true)) return false;
+        q.exact = for (q.line.text()) |b| {
+            if (std.ascii.isUpper(b)) break true;
+        } else false;
+        return false;
+    }
+};
+prompt: Prompt = .{},
 hit: ?usize = null,
 scan: ?Scan = null,
 status: enum { idle, found, wrapped, missing, limited } = .idle,
@@ -92,43 +95,9 @@ pub fn moved(f: *Find) void {
 
 /// Keep the first match at or after the remapped byte, without wrapping.
 pub fn remap(f: *Find, text: []const u8, start: usize) void {
-    if (f.query.find(text[start..], false)) |i| {
+    if (f.prompt.query.find(text[start..], false)) |i| {
         f.hit = start + i;
     } else f.moved();
-}
-
-/// Return true only for an accepted, nonempty query.
-pub fn edit(f: *Find, k: v.Key, pasted: bool) bool {
-    const q = &f.input.?;
-    if (!pasted) switch (k.codepoint) {
-        v.Key.escape => {
-            f.input = null;
-            return false;
-        },
-        v.Key.enter => {
-            f.query = q.*;
-            f.input = null;
-            f.moved();
-            return f.query.len != 0;
-        },
-        v.Key.backspace => {
-            var it = v.unicode.graphemeIterator(q.text());
-            while (it.next()) |g| q.len = g.start;
-            q.smartCase();
-            return false;
-        },
-        else => {},
-    };
-    if (k.mods.ctrl or k.mods.alt or k.mods.super) return false;
-    if (k.text) |text| {
-        q.push(text);
-    } else if (k.codepoint >= 32 and (k.codepoint < 57344 or k.codepoint > 63743)) {
-        var buf: [4]u8 = undefined;
-        const n = std.unicode.utf8Encode(k.codepoint, &buf) catch return false;
-        q.push(buf[0..n]);
-    }
-    q.smartCase();
-    return false;
 }
 
 // The decoder must run forward even for N. Keep only the last candidate of
@@ -138,7 +107,7 @@ fn outside(f: *Find, a: A, arc: *const Archive, body: *const Doc, reverse: bool)
     var block: Doc = .{};
     defer block.deinit(a);
     var budget: usize = 16 * 1024 * 1024;
-    if (f.scan == null) f.scan = Scan.begin(reverse, false, arc, body, f.query.len);
+    if (f.scan == null) f.scan = Scan.begin(reverse, false, arc, body, f.prompt.query.line.len);
     const s = &f.scan.?;
     while (true) {
         const prefix = reverse != s.wrapped;
@@ -161,10 +130,10 @@ fn outside(f: *Find, a: A, arc: *const Archive, body: *const Doc, reverse: bool)
             try block.append(a, part);
             if (s.pos + part.len == stop) {
                 if (prefix) {
-                    try block.text.appendSlice(a, body.text.items[0..@min(f.query.len - 1, body.text.items.len)]);
+                    try block.text.appendSlice(a, body.text.items[0..@min(f.prompt.query.line.len - 1, body.text.items.len)]);
                 } else try block.finish(a);
             }
-            if (f.query.find(block.text.items, reverse)) |at| {
+            if (f.prompt.query.find(block.text.items, reverse)) |at| {
                 s.best = .{
                     .raw = s.pos,
                     .seed = s.prior,
@@ -172,7 +141,7 @@ fn outside(f: *Find, a: A, arc: *const Archive, body: *const Doc, reverse: bool)
                 };
                 if (!reverse) break;
             }
-            s.overlap(block.text.items, f.query.len);
+            s.overlap(block.text.items, f.prompt.query.line.len);
             s.decoder = block.decoder;
             s.pos += part.len;
         }
@@ -182,21 +151,21 @@ fn outside(f: *Find, a: A, arc: *const Archive, body: *const Doc, reverse: bool)
             return p;
         }
         if (s.wrapped) break;
-        s.* = Scan.begin(reverse, true, arc, body, f.query.len);
+        s.* = Scan.begin(reverse, true, arc, body, f.prompt.query.line.len);
     }
     f.scan = null;
     return null;
 }
 
 pub fn seek(f: *Find, a: A, body: *Doc, archive: ?*Archive, info: *Doc, start: usize, reverse: bool) !void {
-    const q = &f.query;
-    if (q.len == 0) return;
+    const q = &f.prompt.query;
+    if (q.line.len == 0) return;
     if (f.scan) |s| if (s.reverse != reverse) {
         f.scan = null;
     };
     const bytes = body.text.items;
     const pivot = if (f.hit) |i| i + @as(usize, @intFromBool(!reverse)) else start;
-    const before = bytes[0..@min(bytes.len, pivot + q.len - 1)];
+    const before = bytes[0..@min(bytes.len, pivot + q.line.len - 1)];
     const after = bytes[@min(bytes.len, pivot)..];
     if (f.scan == null) {
         if (q.find(if (reverse) before else after, reverse)) |at| {
@@ -220,8 +189,8 @@ pub fn seek(f: *Find, a: A, body: *Doc, archive: ?*Archive, info: *Doc, start: u
     }
 }
 
-pub fn hint(f: *const Find, a: A, words: *const i18n.Viewer) !?[]const u8 {
-    if (f.input) |*q| return try a.print(" /{s}  · {s} · {s}", .{ q.text(), words.enter_find, words.cancel });
+pub fn hint(f: *const Find, a: A, words: *const i18n.Strings.Viewer) !?[]const u8 {
+    if (f.prompt.input) |*q| return try a.print(" /{s}  · {s} · {s}", .{ q.line.text(), words.enter_find, words.cancel });
     const state = switch (f.status) {
         .idle => return null,
         .found => words.match,
@@ -230,25 +199,25 @@ pub fn hint(f: *const Find, a: A, words: *const i18n.Viewer) !?[]const u8 {
         // Only an archive scan stops here, and only the pager reads archives.
         .limited => return " 16 MiB limit · n/N continue · q close",
     };
-    return try a.print(" {s} · /{s} · {s} · {s}", .{ state, f.query.text(), words.next, words.quit });
+    return try a.print(" {s} · /{s} · {s} · {s}", .{ state, f.prompt.query.line.text(), words.next, words.quit });
 }
 
 pub fn highlight(f: *const Find, win: v.Window, pal: *const theme.Palette, y: u16, text: []const u8, row: Doc.Row) void {
-    const q = &f.query;
-    if (q.len == 0 or row.start == row.end) return;
-    const end = @min(text.len, row.end + q.len - 1);
-    var start = row.start -| (q.len - 1);
+    const q = &f.prompt.query;
+    if (q.line.len == 0 or row.start == row.end) return;
+    const end = @min(text.len, row.end + q.line.len - 1);
+    var start = row.start -| (q.line.len - 1);
     start += q.find(text[start..end], false) orelse return;
     var x: u16 = 0;
     var it = v.unicode.graphemeIterator(text[row.start..row.end]);
     while (it.next()) |g| {
         const at = row.start + g.start;
-        while (at >= start + q.len) {
+        while (at >= start + q.line.len) {
             start += 1;
             start += q.find(text[start..end], false) orelse return;
         }
         var cell = win.readCell(x, y) orelse break;
-        if (at < start + q.len and at + g.len > start) {
+        if (at < start + q.line.len and at + g.len > start) {
             cell.style = .{
                 .fg = pal.tool_bg,
                 .bg = if (f.hit == start) pal.warning else pal.focus,

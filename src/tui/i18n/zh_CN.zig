@@ -1,6 +1,6 @@
 //! Simplified Chinese, mainland wording.
 
-const Strings = @import("../i18n.zig").Strings;
+const Strings = @import("strings.zig");
 
 pub const strings: Strings = .{
     .group = .{ .session = "会话", .settings = "模型与设置", .view = "视图", .help = "帮助" },

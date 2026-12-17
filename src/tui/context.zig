@@ -6,6 +6,7 @@
 //! ui.zig.
 
 const std = @import("std");
+const ListCursor = @import("list_cursor.zig");
 const v = @import("vaxis");
 const m = @import("hanu_model");
 const theme = @import("theme.zig");
@@ -77,9 +78,7 @@ ranked: bool = true,
 /// The selected row, by file index, so `r` keeps it.
 current: usize = 0,
 /// The first list row painted, and the rows the last paint had room for.
-top: usize = 0,
-page: usize = 1,
-reveal: bool = true,
+list: ListCursor = .{},
 open: Open = .list,
 
 pub fn deinit(c: *Context) void {
@@ -267,14 +266,7 @@ pub fn chosen(c: *const Context) ?*const Row {
 fn pick(c: *Context, pos: usize) void {
     if (c.rows.len == 0) return;
     c.current = c.at(@min(pos, c.rows.len - 1));
-    c.reveal = true;
-}
-
-/// Move the list by `by` rows: PgUp/PgDn and the wheel.
-pub fn scroll(c: *Context, by: i64) void {
-    c.reveal = false;
-    const n: usize = @intCast(@abs(by));
-    c.top = if (by < 0) c.top -| n else c.top +| n;
+    c.list.reveal = true;
 }
 
 pub const Action = enum { none, close, open, raw, copy };
@@ -285,15 +277,11 @@ pub fn key(c: *Context, k: v.Key) Action {
     if (k.matches('i', .{})) return .raw;
     if (k.matches('r', .{})) {
         c.ranked = !c.ranked;
-        c.reveal = true;
+        c.list.reveal = true;
         return .none;
     }
-    const pos = c.selected();
+    if (ListCursor.delta(k.codepoint, c.list.page)) |by| c.pick(ListCursor.move(c.selected(), by));
     switch (k.codepoint) {
-        v.Key.up => c.pick(pos -| 1),
-        v.Key.down => c.pick(pos + 1),
-        v.Key.page_up => c.pick(pos -| c.page),
-        v.Key.page_down => c.pick(pos +| c.page),
         v.Key.home => c.pick(0),
         v.Key.end => c.pick(c.rows.len -| 1),
         v.Key.enter => if (c.rows.len != 0) return .open,
@@ -433,12 +421,6 @@ fn paintRow(c: *const Context, pal: *const theme.Palette, a: A, w: v.Window, y: 
     }
 }
 
-/// The window row of list position `pos`, when it is in view.
-fn place(c: *const Context, pos: usize, top: u16) ?u16 {
-    if (pos < c.top or pos - c.top >= c.page) return null;
-    return top + @as(u16, @intCast(pos - c.top));
-}
-
 /// Paint the list. `feedback`, when set, takes the footer.
 pub fn render(c: *Context, a: A, win: v.Window, pal: *const theme.Palette, feedback: []const u8) !void {
     pal.canvas(win);
@@ -451,18 +433,14 @@ pub fn render(c: *Context, a: A, win: v.Window, pal: *const theme.Palette, feedb
     // The ledger line needs a list row left above it.
     const ledger = win.height >= 6;
     const bottom = if (ledger) footer - 1 else footer;
-    c.page = @max(1, bottom -| top);
+    c.list.page = @max(1, bottom -| top);
     const pos = c.selected();
-    if (c.reveal) {
-        if (pos >= c.top + c.page) c.top = pos + 1 - c.page;
-        c.top = @min(c.top, pos);
-    }
-    c.top = @min(c.top, c.rows.len -| c.page);
+    c.list.fit(c.rows.len, pos, pos + 1);
     const body = kit.panel(win);
     const cols: Cols = .of(body.width, c.widths);
     if (c.rows.len == 0 and top < bottom) _ = kit.dim(pal, body, top, kit.item_x, "empty");
-    for (c.top..c.rows.len) |p| {
-        const y = c.place(p, top) orelse break;
+    for (c.list.top..c.rows.len) |p| {
+        const y = c.list.at(p, top) orelse break;
         if (y >= bottom) break;
         const active = p == pos;
         const bg = kit.listRow(pal, body, y, active, .default);

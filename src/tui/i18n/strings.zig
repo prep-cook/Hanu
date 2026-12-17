@@ -1,0 +1,86 @@
+//! The common schema has no defaults: a missing translation cannot compile.
+/// The `/` popup's group titles.
+group: struct { session: []const u8, settings: []const u8, view: []const u8, help: []const u8 },
+/// The popup's key hints, flush right on its first row.
+popup_keys: [4][]const u8,
+/// Each command's one-line description, after its argument syntax.
+about: About,
+help_title: []const u8,
+/// The /help body: rows of keys under headings.
+help: Help,
+/// The /help footer and find line. Other viewers show the English table.
+viewer: Viewer,
+/// Transcript cells: grouped Bash calls and stopped background tasks.
+activity: Activity,
+
+/// `N` stands for a count and stays as written; the code puts the number in
+/// its place. English has a singular and a plural form, Chinese one form for
+/// both. The code adds the `…` and the ` · ` separators.
+pub const Activity = struct {
+    ran_one: []const u8,
+    ran_many: []const u8,
+    running_one: []const u8,
+    running_many: []const u8,
+    failed: []const u8,
+    expand: []const u8,
+    stop_task: []const u8,
+    stopped: []const u8,
+    cancel_failed: []const u8,
+    already_finished: []const u8,
+};
+
+/// /help: an intro line, groups of key rows, a note on the panels and the
+/// warning. Every language lists the same rows in the same order.
+pub const Help = struct {
+    /// "Type ", "/", " for commands": the middle piece is drawn bold.
+    intro: [3][]const u8,
+    groups: [3]Group,
+    panels: struct { title: []const u8, text: []const u8 },
+    warning: []const u8,
+};
+
+pub const Group = struct { title: []const u8, rows: []const Row };
+
+/// A key, or a short name for an input such as a large paste, and what it does.
+pub const Row = struct { key: []const u8, about: []const u8 };
+
+/// Key hints first, then find states.
+pub const Viewer = struct {
+    copy: []const u8,
+    find: []const u8,
+    next: []const u8,
+    wheel: []const u8,
+    close: []const u8,
+    enter_find: []const u8,
+    cancel: []const u8,
+    match: []const u8,
+    wrapped: []const u8,
+    missing: []const u8,
+    quit: []const u8,
+};
+
+/// One field per `/` command, named without the slash.
+pub const About = struct {
+    clear: []const u8,
+    rewind: []const u8,
+    branch: []const u8,
+    @"resume": []const u8,
+    rename: []const u8,
+    segment: []const u8,
+    cancel: []const u8,
+    @"ack-effects": []const u8,
+    theme: []const u8,
+    retry: []const u8,
+    context: []const u8,
+    compact: []const u8,
+    usage: []const u8,
+    cost: []const u8,
+    logs: []const u8,
+    copy: []const u8,
+    pager: []const u8,
+    image: []const u8,
+    bg: []const u8,
+    help: []const u8,
+    skill: []const u8,
+    exit: []const u8,
+};

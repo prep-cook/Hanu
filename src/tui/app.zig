@@ -9,11 +9,15 @@ const proto = @import("term_proto");
 const media = @import("media.zig");
 const theme = @import("theme.zig");
 const View = @import("view.zig");
-const Overlay = @import("overlays.zig");
-const input = @import("input.zig");
+const overlays = @import("overlays.zig");
+const Overlay = overlays.Overlay;
+const Picker = @import("picker.zig");
+const framing = @import("decoder.zig");
+const Editor = @import("editor.zig").Editor;
 const Region = @import("region.zig");
 const slash = @import("slash.zig");
 const Todo = @import("todo.zig");
+const Index = @import("sessions_scan.zig");
 const Sessions = @import("sessions.zig");
 const i18n = @import("i18n.zig");
 const Usage = @import("usage.zig");
@@ -120,13 +124,13 @@ config_dir: ?[]const u8 = null,
 cache_dir: ?Io.Dir = null,
 skills: []const []const u8,
 wake_fds: [2]posix.fd_t,
-editor: input.Editor = .{},
+editor: Editor = .{},
 // Under view.mutex the TTY can lend its empty, preallocated storage to
 // exactly one recall. Only the TTY publishes the resulting editor length.
 request: u64 = 0,
 loan: ?[]u8 = null,
 received: usize = 0,
-decoder: input.Decoder = .{},
+decoder: framing.Decoder = .{},
 worker: ?Io.Future(void) = null,
 /// When Progress or a live pager next reads the task window while idle.
 poll_at: i64 = 0,
@@ -155,7 +159,7 @@ agents_load: Io.Group = .init,
 /// it replaces the panel. Taken before view.mutex, never under it.
 readers: Io.Mutex = .init,
 opening: u8 = 0, // protected by view.mutex, like the corresponding feedback
-pointer: ?input.Mouse = null,
+pointer: ?framing.Mouse = null,
 finished: std.atomic.Value(bool) = .init(false),
 turn_ended: std.atomic.Value(bool) = .init(false), // the worker is only cleaning up before join
 quitting: bool = false,
@@ -282,7 +286,7 @@ fn recall(s: *App) !void {
         if (s.editor.bytes.items.len != 0 or s.editor.draft != null) return s.view.note("Empty the editor to recall queued input");
         const tail = s.engine.mail().tail;
         if (tail == 0) return s.view.note("No queued input");
-        try s.editor.bytes.ensureTotalCapacity(s.a, input.Editor.limit);
+        try s.editor.bytes.ensureTotalCapacity(s.a, Editor.limit);
         s.request = try std.math.add(u64, s.request, 1);
         s.loan = s.editor.bytes.allocatedSlice();
         break :blk .{ .recall = .{ .tail = tail, .request = s.request } };
@@ -341,7 +345,7 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
                 } else try s.view.note(m.feedback.workspace);
             },
             else => {
-                const serial = if (s.overlay) |*o| o.focusedCall() else null;
+                const serial = if (s.overlay) |*o| o.focusedCall(&s.view) else null;
                 if (e == .published) {
                     var walk = s.engine.published();
                     while (try walk.next()) |node| {
@@ -351,7 +355,7 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
                 }
                 try s.view.update(e);
                 if (s.overlay) |*o| switch (e) {
-                    .tool_call, .tool_started, .tool_preview, .tool_summary, .turn_incomplete, .rollback, .status => o.followCall(serial),
+                    .tool_call, .tool_started, .tool_preview, .tool_summary, .turn_incomplete, .rollback, .status => o.followCall(&s.view, serial),
                     else => {},
                 };
             },
@@ -578,7 +582,7 @@ fn askWindow(s: *App, why: enum { ask, retry }) !void {
                 if (refused != at) return;
             },
         }
-        if (o.kind != .progress or at == s.view.window_cursor or s.window_asked == at) return;
+        if (o != .progress or at == s.view.window_cursor or s.window_asked == at) return;
         s.window_asked = at;
         break :blk at;
     };
@@ -601,12 +605,12 @@ fn note(s: *App, msg: []const u8) !void {
 fn closeOverlay(s: *App) void {
     _ = s.opened.fetchAdd(1, .monotonic);
     if (s.overlay) |*o| {
-        if (o.kind == .transcript or o.kind == .progress) {
+        if (o.* == .transcript or o.* == .progress) {
             s.view.selection = .{};
             s.view.fold = .committed;
             s.view.end();
         }
-        o.deinit();
+        o.deinit(s.a);
     }
     s.overlay = null;
     s.view.task_cursor = 0;
@@ -615,10 +619,9 @@ fn closeOverlay(s: *App) void {
 // Caller holds view.mutex across selection, archive lookup and modal replacement.
 fn openLog(s: *App, mode: enum { smart, logs, pager }) !bool {
     const count = s.view.calls.items.len;
-    const origin = if (s.overlay) |*o| o.bookmark() else null;
-    // The main view and the Ctrl+O viewer pick the last call they show.
-    const shown = if (s.overlay) |*o| o.kind == .transcript else true;
-    const selected = if (shown) s.view.visibleCall() orelse count -| 1 else s.overlay.?.selectedCall();
+    const call = if (s.overlay) |*o| o.call(&s.view) else null;
+    const origin = if (call) |c| c.back else null;
+    const selected = if (call) |c| (if (c.raw < count or s.overlay.? == .logs) c.raw else 0) else s.view.visibleCall() orelse count -| 1;
     if (count == 0 and origin == null) {
         s.closeOverlay();
         try s.view.note("No Bash card in this history");
@@ -626,18 +629,16 @@ fn openLog(s: *App, mode: enum { smart, logs, pager }) !bool {
     }
     if (mode == .logs or (mode == .smart and count > 1)) {
         s.closeOverlay();
-        s.overlay = Overlay.logs(s.a, &s.view, @min(selected, count -| 1), origin);
+        s.overlay = .{ .logs = .init(@min(selected, count -| 1), origin) };
         return true;
     }
     const b = s.view.callAt(selected);
-    var next = Overlay.pager(s.a, s.engine, b.archive, &b.doc) catch |err| {
+    var next = overlays.pager(s.a, s.engine, b.archive, &b.doc) catch |err| {
         try s.view.showFeedback(@errorName(err));
         return false;
     };
     s.closeOverlay();
-    next.selected = selected;
-    next.view = &s.view;
-    next.back = origin;
+    next.pager.source.call = .{ .raw = selected, .back = origin };
     s.overlay = next;
     return true;
 }
@@ -778,7 +779,7 @@ fn submit(s: *App, raw: []const u8) !void {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
         s.closeOverlay();
-        s.overlay = Overlay.help(s.a, &s.view);
+        s.overlay = .{ .help = .{} };
     } else if (std.mem.eql(u8, line, "/image") or std.mem.startsWith(u8, line, "/image ")) {
         const path = std.mem.trim(u8, line[6..], " ");
         if (path.len == 0 or std.mem.findScalar(u8, path, '\n') != null) return s.note("Usage: /image PATH (local file)");
@@ -795,13 +796,12 @@ fn submit(s: *App, raw: []const u8) !void {
             // A settled result reads only its verified file; a live task its
             // own archive by full ID, never the slot's next occupant.
             var path: [128]u8 = undefined;
-            var next = if (s.view.settled(task)) |b|
-                Overlay.backgroundPager(s.a, s.engine, b.archive, b.bg.?, null) catch |err| return s.view.note(@errorName(err))
+            const next = if (s.view.settled(task)) |b|
+                overlays.backgroundPager(s.a, s.engine, b.archive, b.bg.?, null) catch |err| return s.view.note(@errorName(err))
             else if (s.view.findTask(task)) |row| blk: {
                 const facts = row.progress orelse return s.view.note("No archive yet: the task has not started");
-                break :blk Overlay.backgroundPager(s.a, s.engine, try livePath(&path, task, facts), facts, task) catch |err| return s.view.note(@errorName(err));
+                break :blk overlays.backgroundPager(s.a, s.engine, try livePath(&path, task, facts), facts, task) catch |err| return s.view.note(@errorName(err));
             } else return s.view.note("No background task or result for that ID");
-            next.view = &s.view;
             s.closeOverlay();
             s.overlay = next;
         }
@@ -823,7 +823,7 @@ fn submit(s: *App, raw: []const u8) !void {
                 (try skillPrompt(temp.allocator(), s.skills, line)) orelse return s.note("Type /skill and press Tab to complete a skill name")
             else
                 (try compactPrompt(temp.allocator(), line)) orelse raw;
-            if (msg.len > input.Editor.limit or raw.len > input.Editor.limit) return s.note("Message exceeds 64 KiB; not sent");
+            if (msg.len > Editor.limit or raw.len > Editor.limit) return s.note("Message exceeds 64 KiB; not sent");
             if (s.worker != null or s.engine.steered != 0 or s.engine.mail().tail != 0) {
                 cmd = .{ .enqueue = .{ .text = msg, .raw = if (msg.ptr == raw.ptr) null else raw } };
             } else try s.startHuman(msg);
@@ -856,7 +856,7 @@ fn openSessions(s: *App) !void {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
         s.closeOverlay();
-        s.overlay = Overlay.sessionsView(s.a, list, &s.view);
+        s.overlay = .{ .sessions = list };
         break :blk s.opened.fetchAdd(1, .monotonic) + 1;
     };
     // An earlier probe is not waited for: the 2 s bound ends it, and closing
@@ -874,7 +874,7 @@ fn probeGit(s: *App, opening: u64) void {
     defer s.view.mutex.unlock(s.io);
     if (s.opened.load(.monotonic) != opening) return;
     const list = s.sessionList() orelse return;
-    list.live(git.git_branch, git.git_common_dir) catch {};
+    list.index.live(list.arena.allocator(), git.git_branch, git.git_common_dir) catch {};
 }
 
 /// /usage and /cost: the panel opens on the Session tab at once; Stats reads
@@ -890,7 +890,7 @@ fn openUsage(s: *App) !void {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
         s.closeOverlay();
-        s.overlay = Overlay.usageView(s.a, &s.view);
+        s.overlay = .{ .usage = .{} };
     }
     const now = Io.Clock.real.now(s.io).toMilliseconds();
     s.usage_load.concurrent(s.io, loadUsage, .{ s, now }) catch s.deliver(@as(?*rt.stats.Snapshot, null));
@@ -904,17 +904,16 @@ fn inspect(s: *App, kind: @FieldType(rt.Report, "inspect")) !void {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
         break :blk switch (kind) {
-            .tree => try Overlay.tree(s.a, s.engine),
-            .context => try Overlay.context(s.a, s.engine, &s.view),
+            .tree => Overlay{ .tree = try Picker.Tree.init(s.a, s.engine) },
+            .context => try overlays.context(s.a, s.engine, &s.view),
         };
     };
-    errdefer next.deinit();
+    errdefer next.deinit(s.a);
     s.usage_load.cancel(s.io);
     s.agents_load.cancel(s.io);
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     s.loan = null;
-    next.view = &s.view;
     s.closeOverlay();
     s.overlay = next;
 }
@@ -922,7 +921,7 @@ fn inspect(s: *App, kind: @FieldType(rt.Report, "inspect")) !void {
 fn usageOpen(s: *App) bool {
     s.view.mutex.lockUncancelable(s.io);
     defer s.view.mutex.unlock(s.io);
-    return if (s.overlay) |o| o.kind == .usage else false;
+    return if (s.overlay) |*o| o.* == .usage else false;
 }
 
 /// Cancel and join the /usage readers. Never under view.mutex: a reader
@@ -940,11 +939,11 @@ fn deliver(s: *App, result: anytype) void {
     s.view.mutex.lockUncancelable(s.io);
     defer s.view.mutex.unlock(s.io);
     const o = if (s.overlay) |*o| o else null;
-    if (o == null or o.?.kind != .usage) {
+    if (o == null or o.?.* != .usage) {
         if (result) |done| done.destroy();
         return;
     }
-    const u = &o.?.usage.?;
+    const u = &o.?.usage;
     if (@TypeOf(result) == ?*rt.stats.Snapshot) u.loaded(result) else u.agentsLoaded(result);
 }
 
@@ -988,7 +987,7 @@ fn loadAgents(s: *App) void {
 /// The open /resume list; under view.mutex.
 fn sessionList(s: *App) ?*Sessions {
     const o = if (s.overlay) |*o| o else return null;
-    return if (o.sessions) |*c| c else null;
+    return if (o.* == .sessions) &o.sessions else null;
 }
 
 /// The sessions root, which holds one directory per project.
@@ -1123,7 +1122,7 @@ fn showPreview(s: *App, p: Sessions.Pick, tv: *View, width: u16, nodes: []const 
         s.a.destroy(tv);
         return;
     };
-    const e = list.chosen() orelse {
+    const e = list.index.chosen() orelse {
         tv.deinit();
         s.a.destroy(tv);
         return;
@@ -1154,16 +1153,16 @@ fn previewView(s: *App) !*View {
 }
 
 /// Ctrl+A or Ctrl+W in /resume: read the sessions again for `f`, keeping the search.
-fn rescope(s: *App, f: Sessions.Filter) !void {
+fn rescope(s: *App, f: Index.Filter) !void {
     var fresh = (try s.readSessions(f.range != .directory)) orelse return;
     var owned = true;
     defer if (owned) fresh.deinit();
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     const old = s.sessionList() orelse return;
-    fresh.filter = f;
-    try fresh.keep(old);
-    try fresh.search(old.query());
+    fresh.index.filter = f;
+    try fresh.index.keep(fresh.arena.allocator(), &old.index);
+    try fresh.search(old.query.text());
     old.deinit();
     old.* = fresh;
     owned = false;
@@ -1176,12 +1175,12 @@ fn rescope(s: *App, f: Sessions.Filter) !void {
 /// is now, with why.
 fn choose(s: *App, p: Sessions.Pick) !void {
     const why = check: {
-        const root = s.sessionsRoot() catch break :check Sessions.State.gone;
+        const root = s.sessionsRoot() catch break :check Index.State.gone;
         defer root.close(s.io);
         const project = root.openDir(s.io, p.project, .{ .follow_symlinks = false }) catch break :check .gone;
         defer project.close(s.io);
-        if (p.elsewhere) |dir| if (!Sessions.placed(s.a, s.io, dir, p.project)) break :check .moved;
-        break :check Sessions.recheck(s.a, s.io, project, p.id) catch |err| switch (err) {
+        if (p.elsewhere) |dir| if (!Index.placed(s.a, s.io, dir, p.project)) break :check .moved;
+        break :check Index.recheck(s.a, s.io, project, p.id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => break :check .incomplete,
         };
@@ -1204,7 +1203,7 @@ fn choose(s: *App, p: Sessions.Pick) !void {
     const every = blk: {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        break :blk (s.sessionList() orelse return).every;
+        break :blk (s.sessionList() orelse return).index.every;
     };
     var fresh = (try s.readSessions(every)) orelse return;
     var owned = true;
@@ -1212,9 +1211,9 @@ fn choose(s: *App, p: Sessions.Pick) !void {
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     const old = s.sessionList() orelse return;
-    fresh.filter = old.filter;
-    try fresh.keep(old);
-    try fresh.refresh(old.query(), p.project, p.id, why);
+    fresh.index.filter = old.index.filter;
+    try fresh.index.keep(fresh.arena.allocator(), &old.index);
+    try fresh.refresh(old.query.text(), p.project, p.id, why);
     old.deinit();
     old.* = fresh;
     owned = false;
@@ -1253,7 +1252,7 @@ fn renameSession(s: *App, p: Sessions.Pick, name: []const u8) !void {
             try s.view.showFeedback(try std.fmt.bufPrint(&buf, "renamed {s}: {s}", .{ short, name }));
         },
         .held => {
-            try list.refresh(list.query(), p.project, p.id, .busy);
+            try list.refresh(list.query.text(), p.project, p.id, .busy);
             try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s} is in use by another Hanu: not renamed", .{short}));
         },
         .failed => |err| try s.view.showFeedback(try std.fmt.bufPrint(&buf, "Cannot rename {s}: {t}", .{ short, err })),
@@ -1366,7 +1365,7 @@ fn syncPointer(s: *App) bool {
     return true;
 }
 
-fn mouseEvent(s: *App, mouse: input.Mouse) !void {
+fn mouseEvent(s: *App, mouse: framing.Mouse) !void {
     // Mouse reporting is on only while an overlay holds the alternate screen.
     if (s.overlay == null) return;
     s.pointer = mouse;
@@ -1379,7 +1378,7 @@ fn mouseEvent(s: *App, mouse: input.Mouse) !void {
                 s.view.clearFeedback();
                 s.repaint = true;
             }
-            const changed = if (s.overlay) |*o| try o.mouse(mouse) else false;
+            const changed = if (s.overlay) |*o| try o.mouse(&s.view, mouse) else false;
             if (changed) s.repaint = true;
             if (!mouse.ctrl or mouse.kind != .press) return;
             const uri = if (s.terminal.window().readCell(mouse.col, mouse.row)) |cell| cell.link.uri else return;
@@ -1396,7 +1395,7 @@ fn mouseEvent(s: *App, mouse: input.Mouse) !void {
             defer s.view.mutex.unlock(s.io);
             const by: i64 = if (mouse.kind == .wheel_up) -3 else 3;
             if (s.overlay) |*o| {
-                o.scroll(by) catch |err| {
+                o.scroll(&s.view, by) catch |err| {
                     s.closeOverlay();
                     try s.view.note(@errorName(err));
                 };
@@ -1407,7 +1406,7 @@ fn mouseEvent(s: *App, mouse: input.Mouse) !void {
     s.repaint = true;
 }
 
-pub fn event(s: *App, e: input.Event) !void {
+pub fn event(s: *App, e: framing.Event) !void {
     // Input read together with the Enter that switched sessions belongs to
     // neither: this session has ended, and the next one has not started.
     if (s.next != null) return;
@@ -1449,7 +1448,7 @@ pub fn event(s: *App, e: input.Event) !void {
             var picked: ?Sessions.Action = null;
             var kept = std.heap.ArenaAllocator.init(s.a);
             defer kept.deinit();
-            const modal: ?Overlay.Action = blk: {
+            const modal: ?overlays.Action = blk: {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
                 s.receiveEdit();
@@ -1457,7 +1456,7 @@ pub fn event(s: *App, e: input.Event) !void {
                 s.loan = null; // claim won, or this key revokes it before touching the editor
                 s.view.clearFeedback();
                 // The viewer's selection lives in the view and `y` copies it.
-                if (s.overlay == null or s.overlay.?.kind != .transcript) s.view.selection.clear();
+                if (s.overlay == null or s.overlay.? != .transcript) s.view.selection.clear();
                 // Dismiss transient hints with the next input, without an idle timer.
                 s.view.hint.clearRetainingCapacity();
                 const o = if (s.overlay) |*o| o else {
@@ -1467,7 +1466,7 @@ pub fn event(s: *App, e: input.Event) !void {
                     }
                     break :blk null;
                 };
-                const act: Overlay.Action = o.key(k.k, k.pasted) catch |err| close: {
+                const act: overlays.Action = o.key(&s.view, k.k, k.pasted) catch |err| close: {
                     try s.view.note(@errorName(err));
                     break :close .close;
                 };
@@ -1516,12 +1515,12 @@ pub fn event(s: *App, e: input.Event) !void {
                     switch (action) {
                         // Scrollback is the terminal's. PgUp and Home open the viewer.
                         .page_up, .home => {
-                            s.overlay = Overlay.transcript(&s.view);
+                            s.overlay = overlays.transcript(&s.view);
                             s.view.viewer_from = if (action == .home) .home else .page_up;
                         },
                         .page_down, .end => {},
-                        .thinking => s.overlay = Overlay.progressView(&s.view),
-                        .card => s.overlay = Overlay.transcript(&s.view),
+                        .thinking => s.overlay = overlays.progressView(&s.view),
+                        .card => s.overlay = overlays.transcript(&s.view),
                         else => unreachable,
                     }
                 },
@@ -1608,7 +1607,7 @@ fn pollWait(s: *const App, interval: i32) i32 {
 /// Progress, or the pager on a running background task.
 fn watching(s: *const App) bool {
     const o = s.overlay orelse return false;
-    return o.kind == .progress or (o.kind == .pager and o.task != null);
+    return o == .progress or o.task() != null;
 }
 
 /// While no turn runs the UI thread owns the runtime: read the task window
@@ -1636,11 +1635,11 @@ fn pollTasks(s: *App, now: i64) !void {
     defer s.view.mutex.unlock(s.io);
     if (tasks) |rows| try s.view.setTasks(rows);
     const o = if (s.overlay) |*o| o else return;
-    const id = if (o.kind == .pager) o.task orelse return else return;
-    if (s.view.settled(id)) |b| return o.backgroundFacts(s.engine, b.archive, b.bg.?, false);
+    const id = o.task() orelse return;
+    if (s.view.settled(id)) |b| return o.pager.backgroundFacts(s.a, s.engine, b.archive, b.bg.?, false);
     const facts = (s.view.findTask(id) orelse return).progress orelse return;
     var buf: [128]u8 = undefined;
-    try o.backgroundFacts(s.engine, try livePath(&buf, id, facts), facts, true);
+    try o.pager.backgroundFacts(s.a, s.engine, try livePath(&buf, id, facts), facts, true);
 }
 
 /// A running task's own archive by full ID, once it has one.
@@ -1697,7 +1696,7 @@ fn awaitCaret(s: *App, ms: i64) !?[2]u16 {
 /// The /resume list and /usage, drawn as a bottom panel on the primary
 /// screen; the /resume preview takes the alternate screen like the other overlays.
 fn panel(s: *App) ?*Overlay {
-    if (s.overlay) |*o| if (o.kind == .usage) return o;
+    if (s.overlay) |*o| if (o.* == .usage) return o;
     const list = s.sessionList() orelse return null;
     return if (list.mode == .preview) null else &s.overlay.?;
 }
@@ -1734,7 +1733,7 @@ fn paint(s: *App, a: A, w: *Io.Writer, rows: u16, cols: u16, caret: ?[2]u16) !vo
             try vx.resize(s.a, w, winsize(rows, cols));
             vx.screen_last.mouse_shape = sent;
         }
-        try o.render(a, vx.window(), s.view.palette());
+        try o.render(&s.view, a, vx.window(), s.view.palette());
         _ = s.syncPointer();
         return vx.render(w);
     }
@@ -1771,7 +1770,7 @@ fn paint(s: *App, a: A, w: *Io.Writer, rows: u16, cols: u16, caret: ?[2]u16) !vo
         const keep = panelKeep(r.rows, r.cols);
         top = keep;
         cover = r.tail.items.len -| keep;
-        try o.render(a, live.child(.{ .y_off = top }), s.view.palette());
+        try o.render(&s.view, a, live.child(.{ .y_off = top }), s.view.palette());
     } else {
         try s.view.render(a, live, &s.editor);
         top = s.view.live_top;
@@ -2328,20 +2327,20 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
 }
 
 test {
-    _ = Overlay;
-    _ = @import("cells.zig");
+    _ = @import("overlays_test.zig");
+    _ = @import("cells_test.zig");
     _ = @import("region.zig");
     _ = @import("slash.zig");
     _ = @import("ui.zig");
     _ = @import("render_text.zig");
     _ = @import("todo.zig");
-    _ = @import("progress.zig");
+    _ = @import("progress_test.zig");
     _ = @import("context.zig");
-    _ = Sessions;
+    _ = @import("sessions_test.zig");
     _ = Usage;
     _ = relaunch;
     _ = media;
-    _ = input;
+    _ = @import("input_test.zig");
     _ = i18n;
 }
 
@@ -2513,7 +2512,7 @@ test "submit keeps draft bytes and cursor on rejection, clears only after accept
     try s.decoder.feed(&s, "\r");
     try t.expectEqual(@as(usize, 0), s.editor.bytes.items.len);
     try t.expectEqual(@as(usize, 0), s.editor.cursor);
-    try t.expectEqual(.help, s.overlay.?.kind);
+    try t.expectEqual(.help, std.meta.activeTag(s.overlay.?));
     try s.decoder.feed(&s, "q\x1b[A");
     try t.expectEqualStrings("/help", s.editor.bytes.items);
 }
@@ -2591,11 +2590,11 @@ test "Home and PgUp with an empty draft open the viewer; with a draft Home and E
     try s.decoder.feed(&s, "\x01\x1b[F\x1b[6~");
     try t.expect(s.overlay == null);
     try s.decoder.feed(&s, "\x1b[H");
-    try t.expect(s.overlay.?.kind == .transcript and s.view.viewer_from == .home);
+    try t.expect(s.overlay.? == .transcript and s.view.viewer_from == .home);
     try s.decoder.feed(&s, "q");
     try t.expect(s.overlay == null);
     try s.decoder.feed(&s, "\x1b[5~");
-    try t.expect(s.overlay.?.kind == .transcript and s.view.viewer_from == .page_up);
+    try t.expect(s.overlay.? == .transcript and s.view.viewer_from == .page_up);
     s.closeOverlay();
     try s.editor.set(s.a, "one\n界abc\nthree");
     s.editor.cursor = "one\n界".len;
@@ -2728,10 +2727,10 @@ test "Ctrl+P in the Ctrl+O viewer opens the logs on the last call it shows" {
         try s.view.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = "echo" } } });
         try s.view.update(.{ .tool_summary = .{ .id = id, .output = "out\n", .code = 0, .failed = false, .bytes = 4, .ms = 1 } });
     }
-    s.overlay = Overlay.transcript(&s.view);
+    s.overlay = overlays.transcript(&s.view);
     try s.decoder.feed(&s, "\x10");
-    try t.expectEqual(.logs, s.overlay.?.kind);
-    try t.expectEqual(1, s.overlay.?.selected);
+    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expectEqual(1, s.overlay.?.logs.picker.selected);
 }
 
 test "smart Ctrl+P, /logs and /pager open the selected archive or inline output without editing" {
@@ -2770,12 +2769,12 @@ test "smart Ctrl+P, /logs and /pager open the selected archive or inline output 
         .ms = 7,
     } });
     try s.decoder.feed(&s, "\x10b");
-    try t.expectEqual(.pager, s.overlay.?.kind);
-    try t.expectEqualStrings("first full output\n", s.overlay.?.body.text.items);
+    try t.expectEqual(.pager, std.meta.activeTag(s.overlay.?));
+    try t.expectEqualStrings("first full output\n", s.overlay.?.pager.text.body.text.items);
     try s.decoder.feed(&s, "q/logs\r");
-    try t.expectEqual(.logs, s.overlay.?.kind);
+    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
     try s.decoder.feed(&s, "\rb");
-    try t.expectEqual(.logs, s.overlay.?.kind);
+    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
     try s.decoder.feed(&s, "q");
     try t.expect(s.overlay == null);
 
@@ -2790,39 +2789,39 @@ test "smart Ctrl+P, /logs and /pager open the selected archive or inline output 
         .ms = 5,
     } });
     try s.decoder.feed(&s, "draft\x10");
-    try t.expectEqual(.logs, s.overlay.?.kind);
-    try t.expectEqual(1, s.overlay.?.selected);
+    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expectEqual(1, s.overlay.?.logs.picker.selected);
     try s.decoder.feed(&s, "\r");
-    try t.expectEqualStrings("last inline\n", s.overlay.?.body.text.items);
+    try t.expectEqualStrings("last inline\n", s.overlay.?.pager.text.body.text.items);
     try s.decoder.feed(&s, "\x1bb\x1b\x7f");
-    try t.expectEqual(.pager, s.overlay.?.kind);
+    try t.expectEqual(.pager, std.meta.activeTag(s.overlay.?));
     try s.decoder.feed(&s, "\x7f\x1b[A\r");
-    try t.expectEqual(.pager, s.overlay.?.kind);
-    try t.expect(s.overlay.?.archive != null);
-    try t.expectEqualStrings("first full output\n", s.overlay.?.body.text.items);
+    try t.expectEqual(.pager, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.?.pager.archive != null);
+    try t.expectEqualStrings("first full output\n", s.overlay.?.pager.text.body.text.items);
     try s.decoder.feed(&s, "b");
-    try t.expectEqual(.logs, s.overlay.?.kind);
-    try t.expectEqual(0, s.overlay.?.selected);
+    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expectEqual(0, s.overlay.?.logs.picker.selected);
     try s.decoder.feed(&s, "\r\x1b");
     try s.decoder.expire(&s);
-    try t.expectEqual(.logs, s.overlay.?.kind);
-    try t.expectEqual(0, s.overlay.?.selected);
+    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expectEqual(0, s.overlay.?.logs.picker.selected);
     try s.decoder.feed(&s, "q");
     try t.expect(s.overlay == null);
     try t.expectEqualStrings("draft", s.editor.bytes.items);
     s.editor.clear(s.a);
     try s.decoder.feed(&s, "/pager\r");
-    try t.expectEqual(.pager, s.overlay.?.kind);
-    try t.expectEqualStrings("last inline\n", s.overlay.?.body.text.items);
+    try t.expectEqual(.pager, std.meta.activeTag(s.overlay.?));
+    try t.expectEqualStrings("last inline\n", s.overlay.?.pager.text.body.text.items);
     try s.decoder.feed(&s, "b");
-    try t.expectEqual(.logs, s.overlay.?.kind);
+    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
     try s.decoder.feed(&s, "\rq");
     try t.expect(s.overlay == null and s.editor.bytes.items.len == 0);
     s.view.home();
     try s.decoder.feed(&s, "\x10");
-    try t.expectEqual(0, s.overlay.?.selected);
+    try t.expectEqual(0, s.overlay.?.logs.picker.selected);
     try s.decoder.feed(&s, "q/pager\r");
-    try t.expectEqualStrings("first full output\n", s.overlay.?.body.text.items);
+    try t.expectEqualStrings("first full output\n", s.overlay.?.pager.text.body.text.items);
     try t.expect(engine.queue.popCommandMatching(s.io, .all) == null);
 }
 
@@ -2832,25 +2831,25 @@ test "search owns q b Esc and bounded single-line pasted text without touching t
     defer s.view.deinit();
     defer s.stop();
     try s.editor.set(s.a, "keep");
-    s.overlay = .{ .kind = .pager, .a = s.a, .back = .{} };
-    try s.overlay.?.body.replace(s.a, "a match: 问题");
+    s.overlay = .{ .pager = .{ .source = .{ .call = .{ .back = .{} } } } };
+    try s.overlay.?.pager.text.body.replace(s.a, "a match: 问题");
     try s.decoder.feed(&s, "\x1b[200~/qb\r\x1b[201~");
-    try t.expect(s.overlay != null and s.overlay.?.find.input == null);
+    try t.expect(s.overlay != null and s.overlay.?.pager.text.find.prompt.input == null);
     try s.decoder.feed(&s, "/qb");
-    try t.expect(s.overlay != null and s.overlay.?.kind == .pager);
-    try t.expectEqual(2, s.overlay.?.find.input.?.len);
+    try t.expect(s.overlay != null and s.overlay.? == .pager);
+    try t.expectEqual(2, s.overlay.?.pager.text.find.prompt.input.?.line.len);
     try s.decoder.feed(&s, "\x7f\x1b");
-    try t.expectEqual(1, s.overlay.?.find.input.?.len);
+    try t.expectEqual(1, s.overlay.?.pager.text.find.prompt.input.?.line.len);
     try s.decoder.expire(&s);
-    try t.expect(s.overlay != null and s.overlay.?.find.input == null);
+    try t.expect(s.overlay != null and s.overlay.?.pager.text.find.prompt.input == null);
     try s.decoder.feed(&s, "/\x1b[200~问\n\x07题\r\x1b[201~");
-    try t.expectEqual("问题".len, s.overlay.?.find.input.?.len);
-    try t.expect(s.overlay.?.find.hit == null);
+    try t.expectEqual("问题".len, s.overlay.?.pager.text.find.prompt.input.?.line.len);
+    try t.expect(s.overlay.?.pager.text.find.hit == null);
     try s.decoder.feed(&s, "\r");
-    try t.expectEqual("a match: ".len, s.overlay.?.find.hit.?);
+    try t.expectEqual("a match: ".len, s.overlay.?.pager.text.find.hit.?);
     const long: [256]u8 = @splat('a');
     try s.decoder.feed(&s, "/\x1b[200~" ++ long[0..255] ++ "界aa\x1b[201~");
-    const q = &s.overlay.?.find.input.?;
+    const q = &s.overlay.?.pager.text.find.prompt.input.?.line;
     try t.expectEqualStrings(&long, q.buf[0..q.len]);
     try t.expectEqualStrings("keep", s.editor.bytes.items);
 }
@@ -2865,18 +2864,16 @@ test "wheel and keyboard close the pager on a short archive read" {
     for ([_][]const u8{ "\x1b[<65;3;4M", "\x1b[B" }) |keys| {
         const file = try tmp.dir.createFile(t.io, "log", .{ .read = true });
         try file.setLength(t.io, 1024 * 1024);
-        s.overlay = .{
-            .kind = .pager,
-            .a = s.a,
+        s.overlay = .{ .pager = .{
             .archive = .{
                 .io = t.io,
                 .file = file,
                 .name = try s.a.dupe(u8, "log"),
                 .size = try file.length(t.io),
             },
-        };
-        const o = &s.overlay.?;
-        _ = try o.archive.?.window(s.a, &o.body, &o.info, .{ .raw = 0 });
+        } };
+        const o = &s.overlay.?.pager;
+        _ = try o.archive.?.window(s.a, &o.text.body, &o.text.info, .{ .raw = 0 });
         try file.setLength(t.io, 0);
         try s.decoder.feed(&s, keys);
         try t.expect(s.overlay == null);
@@ -2943,7 +2940,7 @@ test "draw schedules a poll timeout only while working" {
         try t.expectEqual(0, try posix.poll(&poll, 0));
     }
     // Ctrl+T Progress keeps a slow clock while idle, for its elapsed times and follow view.
-    app.overlay = Overlay.progressView(&app.view);
+    app.overlay = overlays.progressView(&app.view);
     const slow = try app.draw(&frame);
     try t.expect(slow > 0 and slow <= 1000);
     app.closeOverlay();
@@ -2980,7 +2977,7 @@ test "while idle, Progress reads the task window once a second, at once on a pag
     app.tty = &tty;
     app.terminal = &vx;
     app.view.owner = &engine;
-    app.overlay = Overlay.progressView(&app.view);
+    app.overlay = overlays.progressView(&app.view);
     // Archive activity without new file bytes still reaches Progress.
     _ = engine.archive_version.fetchAdd(1, .release);
     const wait = try app.draw(&frame);
@@ -3047,20 +3044,20 @@ test "during a turn the owner delivers the window Progress asked for, and a live
     s.view.task_cursor = 0;
     const id: m.task.Id = .{ .epoch = 2, .call = 1, .op = 1 };
     var row: rt.TaskView = .{ .id = id, .state = .running, .start_ms = 1, .timeout_s = 60, .progress = .{ .observed_bytes = 4, .saved_bytes = 4 } };
-    s.overlay = try Overlay.backgroundPager(t.allocator, &engine, null, row.progress.?, id);
+    s.overlay = try overlays.backgroundPager(t.allocator, &engine, null, row.progress.?, id);
     row.progress.?.observed_bytes = 40;
     observeTasks(&s, .{ .version = 2, .rows = &.{row}, .total = 1 });
     const now = s.view.now();
     try s.pollTasks(now);
-    try t.expectEqual(40, s.overlay.?.facts.?.observed_bytes);
+    try t.expectEqual(40, s.overlay.?.pager.source.background.facts.observed_bytes);
     // A key's redraw before the deadline leaves the pager and its file alone;
     // the deadline brings the newer rows.
     row.progress.?.observed_bytes = 80;
     observeTasks(&s, .{ .version = 3, .rows = &.{row}, .total = 1 });
     try s.pollTasks(now + 10);
-    try t.expectEqual(40, s.overlay.?.facts.?.observed_bytes);
+    try t.expectEqual(40, s.overlay.?.pager.source.background.facts.observed_bytes);
     try s.pollTasks(now + 1000);
-    try t.expectEqual(80, s.overlay.?.facts.?.observed_bytes);
+    try t.expectEqual(80, s.overlay.?.pager.source.background.facts.observed_bytes);
 }
 
 test "during a turn Progress posts a page once, and retries a post the full queue refused at the deadline" {
@@ -3083,7 +3080,7 @@ test "during a turn Progress posts a page once, and retries a post the full queu
     s.view.owner = &engine;
     s.worker = .{ .any_future = null, .result = {} };
     defer s.worker = null;
-    s.overlay = Overlay.progressView(&s.view);
+    s.overlay = overlays.progressView(&s.view);
     // PgDn asked for slot 100 and the owner took the request.
     s.overlay.?.progress.cursor = 100;
     s.view.task_cursor = 100;
@@ -3146,9 +3143,9 @@ test "Ctrl-click reads stable painted links across view, overlay, frame reset an
     try app.view.update(.{ .answer = "[界](foo bar#L5) [no](javascript:alert(1))" });
     const file = "file://local/tmp/foo%20bar#L5";
     // The main view leaves links to the terminal; the viewer opens them itself.
-    app.overlay = Overlay.transcript(&app.view);
+    app.overlay = overlays.transcript(&app.view);
     for (0..3) |_| {
-        try app.overlay.?.render(frame.allocator(), w, app.view.palette());
+        try app.overlay.?.render(&app.view, frame.allocator(), w, app.view.palette());
         try vx.render(&out.writer);
         _ = frame.reset(.free_all);
         try t.expectEqualStrings(file, w.readCell(3, 2).?.link.uri);
@@ -3175,11 +3172,11 @@ test "Ctrl-click reads stable painted links across view, overlay, frame reset an
     try t.expectEqualStrings("copied link (remote/no display)", app.view.feedback.items);
     app.view.pending.clearRetainingCapacity();
     app.closeOverlay();
-    app.overlay = .{ .kind = .pager, .a = a, .view = &app.view };
+    app.overlay = .{ .pager = .{} };
     const url = "https://example.test";
-    try app.overlay.?.body.replace(a, "http://a.test/\x1b[31mlong/wrapped\x1b[0m.\n\n\n\n\n\n\n" ++ url);
+    try app.overlay.?.pager.text.body.replace(a, "http://a.test/\x1b[31mlong/wrapped\x1b[0m.\n\n\n\n\n\n\n" ++ url);
     out.clearRetainingCapacity();
-    try app.overlay.?.render(frame.allocator(), w, app.view.palette());
+    try app.overlay.?.render(&app.view, frame.allocator(), w, app.view.palette());
     try vx.render(&out.writer);
     _ = frame.reset(.free_all);
     // The text starts in the margin's next column.
@@ -3262,8 +3259,13 @@ test "overlay y copies selection or loaded body, never steals a search or paste"
     defer s.view.deinit();
     defer s.stop();
     inline for (.{ .context, .help, .pager }) |kind| {
-        s.overlay = .{ .kind = kind, .a = s.a, .view = &s.view };
-        const o = &s.overlay.?;
+        s.overlay = switch (kind) {
+            .context => .{ .context = .{ .ledger = .{ .arena = .init(s.a), .open = .raw } } },
+            .help => .{ .help = .{} },
+            .pager => .{ .pager = .{} },
+            else => unreachable,
+        };
+        const o = &@field(s.overlay.?, @tagName(kind)).text;
         const text = "abc xyz\ntail\n\treal    spaces\n";
         try o.body.replace(s.a, text);
         try o.body.layout(s.a, 4);
@@ -3280,8 +3282,8 @@ test "overlay y copies selection or loaded body, never steals a search or paste"
         try s.decoder.feed(&s, "y");
         try t.expect(o.selection.range == null and s.view.pending.items.len == 0);
         try s.decoder.feed(&s, "\x1b[200~y\x1b[201~/y");
-        try t.expectEqual(1, o.find.input.?.len);
-        try t.expectEqual('y', o.find.input.?.buf[0]);
+        try t.expectEqual(1, o.find.prompt.input.?.line.len);
+        try t.expectEqual('y', o.find.prompt.input.?.line.buf[0]);
         try t.expectEqual(0, s.view.pending.items.len);
         s.closeOverlay();
     }
@@ -3415,12 +3417,12 @@ test "ordered starts repair missing or out-of-order ready calls, anchors and ope
             try t.expectEqualStrings(call.args.command, s.view.callAt(i).cmd);
         }
         if (case < 2) {
-            try t.expectEqual(1, s.overlay.?.selected);
+            try t.expectEqual(1, s.overlay.?.logs.picker.selected);
             try t.expectEqual(1, s.view.anchor.?.block);
             s.view.end();
         } else try s.decoder.feed(&s, "\x10");
         try s.decoder.feed(&s, "cy");
-        try t.expectEqual(.command, s.overlay.?.kind);
+        try t.expectEqual(.command, std.meta.activeTag(s.overlay.?));
         const raw = try proto.clipboard(s.a, calls[1].args.command);
         defer s.a.free(raw);
         try t.expectEqualStrings(raw, s.view.pending.items);
@@ -3527,46 +3529,46 @@ test "log filters restore original ordinal, query, issues and scroll position fr
         } });
     }
     try s.decoder.feed(&s, "draft\x10f/apple");
-    try s.overlay.?.render(a, w, pal);
-    try t.expectEqual(11, s.overlay.?.selection.port.total);
+    try s.overlay.?.render(&s.view, a, w, pal);
+    try t.expectEqual(11, s.overlay.?.logs.picker.selection.port.total);
     try s.decoder.feed(&s, "\r\x1b[A\x1b[A");
-    try s.overlay.?.render(a, w, pal);
-    try t.expectEqual(7, s.overlay.?.top);
-    try t.expectEqual(15, s.overlay.?.selectedCall());
+    try s.overlay.?.render(&s.view, a, w, pal);
+    try t.expectEqual(7, s.overlay.?.logs.picker.list.top);
+    try t.expectEqual(15, s.overlay.?.call(&s.view).?.raw);
     for ([_][]const u8{ "c", "\r", "\rc" }, 0..) |keys, i| {
         try s.decoder.feed(&s, keys);
-        try t.expectEqualStrings(if (i == 1) "Apple 16" else "command\nbody-16", s.overlay.?.body.text.items);
+        try t.expectEqualStrings(if (i == 1) "Apple 16" else "command\nbody-16", if (i == 1) s.overlay.?.pager.text.body.text.items else s.overlay.?.command.text.body.text.items);
         try s.decoder.feed(&s, "/bqcfynN/\x1b");
         try s.decoder.expire(&s);
-        try t.expect(s.overlay.?.find.input == null and s.overlay.?.kind != .logs);
+        try t.expect(s.overlay.? != .logs and (if (i == 1) s.overlay.?.pager.text.find.prompt.input else s.overlay.?.command.text.find.prompt.input) == null);
         try s.decoder.feed(&s, if (i == 0) "b" else "\x1b");
         try s.decoder.expire(&s);
-        try s.overlay.?.render(a, w, pal);
-        try t.expectEqual(.logs, s.overlay.?.kind);
-        try t.expectEqualStrings("apple", s.overlay.?.find.query.text());
-        try t.expect(s.overlay.?.only);
-        try t.expectEqual(7, s.overlay.?.top);
-        try t.expectEqual(15, s.overlay.?.selectedCall());
+        try s.overlay.?.render(&s.view, a, w, pal);
+        try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+        try t.expectEqualStrings("apple", s.overlay.?.logs.filter.query.line.text());
+        try t.expect(s.overlay.?.logs.only);
+        try t.expectEqual(7, s.overlay.?.logs.picker.list.top);
+        try t.expectEqual(15, s.overlay.?.call(&s.view).?.raw);
     }
     try s.decoder.feed(&s, "/aP");
-    try s.overlay.?.render(a, w, pal);
-    try t.expectEqual(0, s.overlay.?.selection.port.total);
+    try s.overlay.?.render(&s.view, a, w, pal);
+    try t.expectEqual(0, s.overlay.?.logs.picker.selection.port.total);
     try s.decoder.feed(&s, "\x7fp");
-    try s.overlay.?.render(a, w, pal);
-    try t.expectEqual(11, s.overlay.?.selection.port.total);
+    try s.overlay.?.render(&s.view, a, w, pal);
+    try t.expectEqual(11, s.overlay.?.logs.picker.selection.port.total);
     try s.decoder.feed(&s, "\x1b[200~cbfqynN/\x1b[201~");
-    try t.expectEqualStrings("apcbfqynN/", s.overlay.?.find.input.?.text());
+    try t.expectEqualStrings("apcbfqynN/", s.overlay.?.logs.filter.input.?.line.text());
     try s.decoder.feed(&s, "\x1b");
     try s.decoder.expire(&s);
-    try t.expectEqualStrings("apple", s.overlay.?.find.query.text());
+    try t.expectEqualStrings("apple", s.overlay.?.logs.filter.query.line.text());
     try s.decoder.feed(&s, "/no-match\r\rc\x1b[F");
-    try t.expectEqual(.logs, s.overlay.?.kind);
-    try s.overlay.?.render(a, w, pal);
-    try t.expectEqual(0, s.overlay.?.selection.port.total);
+    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try s.overlay.?.render(&s.view, a, w, pal);
+    try t.expectEqual(0, s.overlay.?.logs.picker.selection.port.total);
     try s.decoder.feed(&s, "/#12\rc");
-    try t.expectEqualStrings("command\nbody-12", s.overlay.?.body.text.items);
+    try t.expectEqualStrings("command\nbody-12", s.overlay.?.command.text.body.text.items);
     try s.decoder.feed(&s, "b/body-18\r\r");
-    try t.expectEqualStrings("Apple 18", s.overlay.?.body.text.items);
+    try t.expectEqualStrings("Apple 18", s.overlay.?.pager.text.body.text.items);
     try s.decoder.feed(&s, "q");
     try t.expect(s.overlay == null and s.view.pending.items.len == 0);
     try t.expectEqualStrings("draft", s.editor.bytes.items);
@@ -3584,19 +3586,19 @@ test "a filtered log list follows reordered starts and changes membership on rol
     try observe(&s, .{ .tool_call = a });
     try observe(&s, .{ .tool_started = "a" });
     try s.decoder.feed(&s, "c");
-    try t.expectEqual(1, s.overlay.?.selected);
-    try t.expectEqualStrings("job B", s.overlay.?.body.text.items);
+    try t.expectEqual(1, s.overlay.?.command.call.raw);
+    try t.expectEqualStrings("job B", s.overlay.?.command.text.body.text.items);
     try s.decoder.feed(&s, "b/live\r\r");
-    try t.expectEqual(.logs, s.overlay.?.kind);
+    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
     try observe(&s, .{ .tool_preview = .{ .id = "a", .text = "live", .total = 4 } });
     try s.decoder.feed(&s, "\r");
-    try t.expectEqualStrings("live", s.overlay.?.body.text.items);
+    try t.expectEqualStrings("live", s.overlay.?.pager.text.body.text.items);
     try s.decoder.feed(&s, "b/job B\r\x1b[H");
     try observe(&s, .rollback);
     try s.decoder.feed(&s, "\rc");
-    try t.expectEqual(.logs, s.overlay.?.kind);
+    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
     try s.decoder.feed(&s, "/\rfc");
-    try t.expectEqualStrings("job A", s.overlay.?.body.text.items);
+    try t.expectEqualStrings("job A", s.overlay.?.command.text.body.text.items);
 }
 
 test "unknown effects block steering restart before and after acknowledgement" {
@@ -3682,21 +3684,21 @@ test "background pager shares copy and mouse selection but never binds a Bash ca
     } });
     try s.submit(" /pager\t" ++ task_id ++ " ");
     const o = &s.overlay.?;
-    try t.expect(o.background and o.focusedCall() == null);
-    try o.render(a, win, s.view.palette());
+    try t.expect(o.pager.source == .background and o.focusedCall(&s.view) == null);
+    try o.render(&s.view, a, win, s.view.palette());
     try s.decoder.feed(&s, "cby");
-    try t.expect(o.kind == .pager and o.background);
+    try t.expect(o.* == .pager and o.pager.source == .background);
     try t.expectEqualStrings(try proto.clipboard(a, text), s.view.pending.items);
     s.view.pending.clearRetainingCapacity();
-    const y = o.selection.port.y;
+    const y = o.pager.text.selection.port.y;
     // From the margin to the fourth text column, two columns in.
-    _ = try o.mouse(.{ .row = y, .col = 0, .kind = .press, .button = .left });
-    _ = try o.mouse(.{ .row = y, .col = 5, .kind = .drag, .button = .left });
-    _ = try o.mouse(.{ .row = y, .col = 5, .kind = .release, .button = .left });
+    _ = try o.mouse(&s.view, .{ .row = y, .col = 0, .kind = .press, .button = .left });
+    _ = try o.mouse(&s.view, .{ .row = y, .col = 5, .kind = .drag, .button = .left });
+    _ = try o.mouse(&s.view, .{ .row = y, .col = 5, .kind = .release, .button = .left });
     try t.expectEqualStrings(try proto.clipboard(a, "data"), s.view.pending.items);
     try s.decoder.feed(&s, "q");
     try s.submit("/pager\t ");
-    try t.expect(s.overlay.?.kind == .pager and !s.overlay.?.background);
+    try t.expect(s.overlay.? == .pager and s.overlay.?.pager.source == .call);
 }
 
 test "endTurn prioritizes steering over wake and never steals a live editor draft" {
@@ -3775,7 +3777,7 @@ test "missing credential consumes queued steering once and leaves endTurn idle" 
     for ([_][]const u8{ "\u{3000}", "\u{a0}", " \t\u{3000}\u{a0}" }) |blank| {
         try s.submit(blank);
         try s.editor.set(s.a, blank);
-        try t.expectEqual(input.Action.none, try s.editor.press(s.a, .{ .codepoint = v.Key.enter }, false, false, 0));
+        try t.expectEqual(@import("editor.zig").Action.none, try s.editor.press(s.a, .{ .codepoint = v.Key.enter }, false, false, 0));
         try t.expect(s.worker == null and !engine.armed and s.editor.history.items.len == 0);
     }
     try t.expect(try s.ctl(.{ .steer = "waiting" }));
@@ -4247,13 +4249,13 @@ test "overlays take the alternate screen in draw: a replaced overlay stays there
     try t.expect(!vx.state.alt_screen and !vx.state.mouse);
     const h = app.region.height();
     out.clearRetainingCapacity();
-    app.overlay = Overlay.transcript(&app.view);
+    app.overlay = overlays.transcript(&app.view);
     try app.paint(a, &out.writer, 12, 40, null);
     try t.expect(vx.state.alt_screen and vx.state.mouse);
     try t.expect(std.mem.find(u8, out.written(), v.ctlseqs.smcup) != null);
     // Replacing the overlay inside one event (logs → pager) keeps the alternate screen.
     app.closeOverlay();
-    app.overlay = Overlay.transcript(&app.view);
+    app.overlay = overlays.transcript(&app.view);
     vx.setMouseShape(.pointer);
     out.clearRetainingCapacity();
     try app.paint(a, &out.writer, 12, 40, null);
@@ -4286,11 +4288,11 @@ test "viewer mouse: the wheel scrolls, double and triple clicks copy a word and 
     // The main view has no mouse: reporting is off and events are ignored.
     try s.decoder.feed(&s, "\x1b[<0;4;3M\x1b[<0;4;3m");
     try t.expect(s.view.pending.items.len == 0);
-    s.overlay = Overlay.transcript(&s.view);
-    try s.overlay.?.render(a, win, s.view.palette());
+    s.overlay = overlays.transcript(&s.view);
+    try s.overlay.?.render(&s.view, a, win, s.view.palette());
     try t.expectEqualStrings("f", win.readCell(2, 5).?.char.grapheme);
     try s.decoder.feed(&s, "\x1b[<64;4;3M");
-    try s.overlay.?.render(a, win, s.view.palette());
+    try s.overlay.?.render(&s.view, a, win, s.view.palette());
     try t.expectEqualStrings("f", win.readCell(2, 2).?.char.grapheme); // "❯ first word"
     const click = "\x1b[<0;4;3M\x1b[<0;4;3m";
     try s.decoder.feed(&s, click);
@@ -4328,8 +4330,8 @@ test "viewer drag copies every output row of a call the main view folds" {
     try s.view.update(.{ .published = @fromBackingInt(1) });
     _ = try s.view.commitInto(a, try sheet(a, 29, 16));
     try s.view.render(a, try sheet(a, 30, 16), &s.editor);
-    s.overlay = Overlay.transcript(&s.view);
-    try s.overlay.?.render(a, win, s.view.palette());
+    s.overlay = overlays.transcript(&s.view);
+    try s.overlay.?.render(&s.view, a, win, s.view.palette());
     var first: u16 = 0;
     var last: u16 = 0;
     for (0..16) |y| {
@@ -4487,7 +4489,7 @@ test "exit after a resize behind an overlay reprints at the terminal's size" {
         try app.view.update(.{ .answer = "done." });
         try app.view.update(.{ .status = .{ .done = .{} } });
         try app.paint(a, w, 14, 60, null);
-        app.overlay = Overlay.transcript(&app.view);
+        app.overlay = overlays.transcript(&app.view);
         try app.paint(a, w, 14, 60, null);
         // The terminal takes the test tty's 40x80 while the viewer is open, which
         // closes; Hanu quits before another frame.
@@ -4545,7 +4547,7 @@ test "exit commits the cells published while the viewer was open, once" {
     try app.view.update(.{ .status = .{ .working = .{} } });
     try app.view.update(.{ .user = "request" });
     try app.paint(a, &out.writer, 14, 60, null);
-    app.overlay = Overlay.transcript(&app.view);
+    app.overlay = overlays.transcript(&app.view);
     try app.paint(a, &out.writer, 14, 60, null);
     // The turn ends behind the viewer; it closes and Hanu quits before another frame.
     try app.view.update(.{ .published = @fromBackingInt(1) });
@@ -4600,7 +4602,7 @@ test "release hands the terminal back once, from an overlay; acquire turns its m
     try vx.setBracketedPaste(w, true);
     try app.region.start(&vx, w, 40, 80, 0);
     try publishTurn(&app.view);
-    app.overlay = Overlay.transcript(&app.view);
+    app.overlay = overlays.transcript(&app.view);
     try app.paint(a, w, 40, 80, null);
     vx.screen_last.mouse_shape = .pointer; // as sent over a link
     try t.expect(vx.state.alt_screen and vx.state.mouse);
@@ -4752,7 +4754,7 @@ test "Ctrl+Z suspends from an open overlay, never from a paste; fg starts a new 
     try s.region.start(&vx, tty.writer(), 40, 80, 0);
     try publishTurn(&s.view);
     try s.paint(a, tty.writer(), 40, 80, null);
-    s.overlay = Overlay.transcript(&s.view);
+    s.overlay = overlays.transcript(&s.view);
     try s.paint(a, tty.writer(), 40, 80, null);
     // The decoder drops control bytes inside a paste; a key marked pasted never suspends either.
     try s.decoder.feed(&s, "\x1b[200~\x1a\x1b[201~");
@@ -5139,13 +5141,13 @@ test "/resume lists this directory's sessions; Enter on another ends this one an
     defer if (s.next_project) |b| s.a.free(b);
     r.observer = s.observer();
     try s.decoder.feed(&s, "/resume\r");
-    const list = &s.overlay.?.sessions.?;
-    try t.expectEqual(4, list.entries.len);
-    for (list.entries) |e| {
-        const want: Sessions.State = if (std.mem.eql(u8, e.id, "cur")) .current else if (std.mem.eql(u8, e.id, "held")) .busy else if (std.mem.eql(u8, e.id, "away")) .foreign else .free;
+    const list = &s.overlay.?.sessions;
+    try t.expectEqual(4, list.index.entries.len);
+    for (list.index.entries) |e| {
+        const want: Index.State = if (std.mem.eql(u8, e.id, "cur")) .current else if (std.mem.eql(u8, e.id, "held")) .busy else if (std.mem.eql(u8, e.id, "away")) .foreign else .free;
         try t.expectEqual(want, e.state);
     }
-    try t.expectEqualStrings("other", list.chosen().?.id);
+    try t.expectEqualStrings("other", list.index.chosen().?.id);
     // Keys read together with Enter belong to no session: this one has ended.
     try s.decoder.feed(&s, "\r/rename departing\r");
     try t.expect(s.overlay == null and s.quitting);
@@ -5192,26 +5194,26 @@ test "/resume checks the target again on Enter: one taken or broken since the li
     defer if (s.next_project) |b| s.a.free(b);
     r.observer = s.observer();
     try s.decoder.feed(&s, "/resume\r");
-    try t.expectEqual(3, s.overlay.?.sessions.?.entries.len);
+    try t.expectEqual(3, s.overlay.?.sessions.index.entries.len);
     // Every project, then this directory again: the broad list stays for the picker's life.
     try s.decoder.feed(&s, "\x01\x01");
-    try t.expect(s.overlay.?.sessions.?.every);
+    try t.expect(s.overlay.?.sessions.index.every);
     // Another Hanu takes `other` after the list was read.
     const taken = try other.openFile(t.io, "session.jsonl", .{ .lock = .exclusive });
     defer taken.close(t.io);
-    for ([_]struct { []const u8, Sessions.State, []const u8 }{ .{ "other", .busy, "in use" }, .{ "broken", .incomplete, "incomplete" } }) |c| {
+    for ([_]struct { []const u8, Index.State, []const u8 }{ .{ "other", .busy, "in use" }, .{ "broken", .incomplete, "incomplete" } }) |c| {
         try s.decoder.feed(&s, "\x15");
         try s.decoder.feed(&s, c[0]);
-        try t.expectEqualStrings(c[0], s.overlay.?.sessions.?.chosen().?.id);
+        try t.expectEqualStrings(c[0], s.overlay.?.sessions.index.chosen().?.id);
         try s.decoder.feed(&s, "\r");
         // This session goes on, the list is read again and says why.
         try t.expect(!s.quitting and s.next == null);
-        const list = &s.overlay.?.sessions.?;
-        try t.expectEqualStrings(c[0], list.query());
-        try t.expectEqual(null, list.chosen());
-        for (list.entries) |e| if (std.mem.eql(u8, e.id, c[0])) try t.expectEqual(c[1], e.state);
+        const list = &s.overlay.?.sessions;
+        try t.expectEqualStrings(c[0], list.query.text());
+        try t.expectEqual(null, list.index.chosen());
+        for (list.index.entries) |e| if (std.mem.eql(u8, e.id, c[0])) try t.expectEqual(c[1], e.state);
         try t.expect(std.mem.find(u8, s.view.feedback.items, c[2]) != null);
-        try t.expect(list.every);
+        try t.expect(list.index.every);
     }
 }
 
@@ -5255,11 +5257,11 @@ test "/resume: Ctrl+R renames under the journal lock; Ctrl+A lists every project
     defer if (s.next_dir) |d| s.a.free(d);
     r.observer = s.observer();
     try s.decoder.feed(&s, "/resume\r");
-    try t.expectEqual(2, s.overlay.?.sessions.?.entries.len);
+    try t.expectEqual(2, s.overlay.?.sessions.index.entries.len);
     // Ctrl+R on `near`: written beside its journal, and shown in the list.
     try s.decoder.feed(&s, "\x12docs pass\r");
     try t.expectEqualStrings("docs pass", (try rt.inventory.readName(a, t.io, near)).?);
-    try t.expectEqualStrings("docs pass", s.overlay.?.sessions.?.chosen().?.name.?);
+    try t.expectEqualStrings("docs pass", s.overlay.?.sessions.index.chosen().?.name.?);
     // Held by another Hanu since the list was read: refused and marked in use.
     {
         const taken = try near.openFile(t.io, "session.jsonl", .{ .lock = .exclusive });
@@ -5267,16 +5269,16 @@ test "/resume: Ctrl+R renames under the journal lock; Ctrl+A lists every project
         try s.decoder.feed(&s, "\x12\x15x\r");
         try t.expect(std.mem.find(u8, s.view.feedback.items, "in use by another Hanu: not renamed") != null);
         try t.expectEqualStrings("docs pass", (try rt.inventory.readName(a, t.io, near)).?);
-        try t.expectEqual(null, s.overlay.?.sessions.?.chosen());
+        try t.expectEqual(null, s.overlay.?.sessions.index.chosen());
     }
     // Ctrl+A: every project. The other project's session resumes in its own directory.
     try s.decoder.feed(&s, "\x01");
-    const list = &s.overlay.?.sessions.?;
-    try t.expectEqual(.projects, list.filter.range);
-    try t.expectEqual(3, list.entries.len);
+    const list = &s.overlay.?.sessions;
+    try t.expectEqual(.projects, list.index.filter.range);
+    try t.expectEqual(3, list.index.entries.len);
     try s.decoder.feed(&s, "far");
-    try t.expectEqualStrings("far", list.chosen().?.id);
-    try t.expectEqualStrings(work, list.chosen().?.elsewhere.?);
+    try t.expectEqualStrings("far", list.index.chosen().?.id);
+    try t.expectEqualStrings(work, list.index.chosen().?.elsewhere.?);
     try s.decoder.feed(&s, "\r");
     try t.expect(s.quitting);
     try t.expectEqualStrings("far", s.next.?);
@@ -5344,10 +5346,10 @@ test "slash popup: arrows select without history, Tab completes, Enter runs or a
     s.editor.clear(s.a);
     // Enter on a prefix runs the selected command; on an exact name it runs that.
     try s.decoder.feed(&s, "/he\r");
-    try t.expect(s.overlay.?.kind == .help and s.editor.bytes.items.len == 0);
+    try t.expect(s.overlay.? == .help and s.editor.bytes.items.len == 0);
     s.closeOverlay();
     try s.decoder.feed(&s, "/help\r");
-    try t.expect(s.overlay.?.kind == .help);
+    try t.expect(s.overlay.? == .help);
     s.closeOverlay();
     // While busy, Esc closes the popup and keeps the turn; the next Esc on the
     // unchanged draft reaches the editor and cancels.
@@ -5456,12 +5458,12 @@ test "/resume: Ctrl+B takes the branch the launch directory is on now, not the o
     try s.decoder.feed(&s, "/resume\r");
     try s.git_probe.await(t.io);
     try s.decoder.feed(&s, "\x02");
-    const list = &s.overlay.?.sessions.?;
-    try t.expectEqualStrings("topic", list.branch);
-    try t.expect(list.filter.branch);
+    const list = &s.overlay.?.sessions;
+    try t.expectEqualStrings("topic", list.index.branch);
+    try t.expect(list.index.filter.branch);
     // The recorded launch still says main.
-    try t.expectEqualStrings("main", list.entries[0].git_branch);
-    try t.expectEqual(0, list.visible.items.len);
+    try t.expectEqualStrings("main", list.index.entries[0].git_branch);
+    try t.expectEqual(0, list.index.visible.items.len);
 }
 
 test "/resume: closing the picker never waits for its Git probe, even one that ignores SIGTERM" {
@@ -5496,7 +5498,7 @@ test "/resume: closing the picker never waits for its Git probe, even one that i
     try s.decoder.expire(&s);
     try t.expect(s.overlay == null);
     try s.decoder.feed(&s, "/resume\r");
-    try t.expect(s.overlay.?.sessions != null);
+    try t.expect(s.overlay.? == .sessions);
     try t.expect(Io.Clock.awake.now(t.io).toMilliseconds() - start < 1000);
 }
 
@@ -5522,16 +5524,16 @@ test "/resume: a Ctrl-click that arrives after the preview closed copies a live 
     const w = vx.window();
     var frame = std.heap.ArenaAllocator.init(a);
     defer frame.deinit();
-    const list = [_]Sessions.Session{ .{ .id = "me", .last_ms = 2 }, .{ .id = "other", .first = "links", .last_ms = 1 } };
-    app.overlay = Overlay.sessionsView(a, try Sessions.init(a, &list, .{ .current = "me", .now_ms = 2 }), &app.view);
-    const picker = &app.overlay.?.sessions.?;
+    const list = [_]Index.Session{ .{ .id = "me", .last_ms = 2 }, .{ .id = "other", .first = "links", .last_ms = 1 } };
+    app.overlay = .{ .sessions = try Sessions.init(a, &list, .{ .current = "me", .now_ms = 2 }) };
+    const picker = &app.overlay.?.sessions;
     _ = try picker.key(.{ .codepoint = v.Key.space }, false);
     const url = "https://example.test/docs";
     const tv = try app.previewView();
     const nodes = [_]m.EventNode{.{ .id = @fromBackingInt(@intCast(1)), .parent_id = @fromBackingInt(@intCast(0)), .kind = .{ .model_turn = .{ .assistant_text = "see [docs](" ++ url ++ ")" } } }};
     try tv.replay(&.{&nodes[0]});
     try picker.showTranscript("", "other", tv, 40, "");
-    try app.overlay.?.render(frame.allocator(), w, app.view.palette());
+    try app.overlay.?.render(&app.view, frame.allocator(), w, app.view.palette());
     try vx.render(&out.writer);
     const at = for (0..w.height) |y| {
         const row: u16 = @intCast(y);
@@ -5541,7 +5543,7 @@ test "/resume: a Ctrl-click that arrives after the preview closed copies a live 
         if (hit) |x| break .{ x, row };
     } else return error.LinkNotPainted;
     // Esc drops the preview; the click lands before the next frame.
-    _ = try app.overlay.?.key(.{ .codepoint = v.Key.escape }, false);
+    _ = try app.overlay.?.key(&app.view, .{ .codepoint = v.Key.escape }, false);
     var buf: [32]u8 = undefined;
     try app.decoder.feed(&app, try std.fmt.bufPrint(&buf, "\x1b[<16;{d};{d}M", .{ at[0] + 1, at[1] + 1 }));
     const record = try proto.clipboard(a, url);
@@ -5653,8 +5655,8 @@ fn panelFrame(a: A, vx: *v.Vaxis, out: *Io.Writer.Allocating, app: *App, rows: u
     try app.view.update(.{ .cwd = "/repo" });
     _ = try app.view.block(.header, "", false);
     try app.paint(a, &out.writer, rows, cols, null);
-    const list = [_]Sessions.Session{ .{ .id = "me", .first = "this one", .last_ms = 2 }, .{ .id = "other", .first = "older work", .last_ms = 1 } };
-    app.overlay = Overlay.sessionsView(app.a, try Sessions.init(app.a, &list, .{ .current = "me", .now_ms = 2 }), &app.view);
+    const list = [_]Index.Session{ .{ .id = "me", .first = "this one", .last_ms = 2 }, .{ .id = "other", .first = "older work", .last_ms = 1 } };
+    app.overlay = .{ .sessions = try Sessions.init(app.a, &list, .{ .current = "me", .now_ms = 2 }) };
     try app.paint(a, &out.writer, rows, cols, null);
 }
 
@@ -5729,10 +5731,10 @@ test "/resume on a short screen takes the whole screen; the preview still takes 
     try t.expect(!vx.state.alt_screen);
     try t.expectEqualStrings(kit.glyph.edge, w.readCell(0, 0).?.char.grapheme);
     try t.expectEqualStrings("  Resume session", try screenRow(a, w, 1));
-    _ = try app.overlay.?.sessions.?.key(.{ .codepoint = v.Key.space }, false);
+    _ = try app.overlay.?.sessions.key(.{ .codepoint = v.Key.space }, false);
     try app.paint(a, &out.writer, 14, 80, null);
     try t.expect(vx.state.alt_screen and vx.state.mouse);
-    _ = try app.overlay.?.sessions.?.key(.{ .codepoint = v.Key.escape }, false);
+    _ = try app.overlay.?.sessions.key(.{ .codepoint = v.Key.escape }, false);
     try app.paint(a, &out.writer, 14, 80, null);
     try t.expect(!vx.state.alt_screen and !vx.state.mouse);
 }
@@ -5812,9 +5814,9 @@ test "/cost opens /usage as a bottom panel; Stats reads every project's sessions
     r.observer = s.observer();
     try s.view.update(.{ .budget = (m.Budget{}).measured(.{ .input = 41_200, .cached = 30_500, .output = 3_100, .cost_microusd = 420_000 }) });
     try s.decoder.feed(&s, "/cost\r");
-    try t.expect(s.overlay != null and s.overlay.?.kind == .usage and s.panel() != null);
+    try t.expect(s.overlay != null and s.overlay.? == .usage and s.panel() != null);
     try s.usage_load.await(t.io);
-    const st = s.overlay.?.usage.?.stats.?;
+    const st = s.overlay.?.usage.stats.?;
     const all = st.summary(.all);
     try t.expectEqual(3, all.sessions);
     try t.expectEqual(1, st.unreadable);
@@ -5852,7 +5854,7 @@ test "/cost opens /usage as a bottom panel; Stats reads every project's sessions
     try t.expect(std.mem.find(u8, stats, "sessions 3 · active days 1 · total $3.00*") != null);
     try t.expect(std.mem.find(u8, stats, "* no price for free; set it in the model catalog") != null);
     try t.expect(std.mem.find(u8, stats, "1 session unreadable") != null);
-    try t.expectEqual(Overlay.Action.close, try s.overlay.?.key(.{ .codepoint = v.Key.escape }, false));
+    try t.expectEqual(overlays.Action.close, try s.overlay.?.key(&s.view, .{ .codepoint = v.Key.escape }, false));
 }
 
 test "/usage Stats counts a fork prefix once and reopens from the private disk cache" {
@@ -5888,7 +5890,7 @@ test "/usage Stats counts a fork prefix once and reopens from the private disk c
     for ([_]usize{ 2, 0 }) |opens| {
         try s.decoder.feed(&s, "/usage\r");
         try s.usage_load.await(t.io);
-        const st = s.overlay.?.usage.?.stats.?;
+        const st = s.overlay.?.usage.stats.?;
         const all = st.summary(.all);
         try t.expectEqual(0, st.unreadable);
         try t.expectEqual(2, all.sessions);
@@ -5947,7 +5949,7 @@ test "/usage Agents reads this session's ledger on a worker; r reads again; clos
     try t.expect(s.agents_load.token.load(.acquire) == null);
     try s.decoder.feed(&s, "\t");
     try s.agents_load.await(t.io);
-    const u = &s.overlay.?.usage.?;
+    const u = &s.overlay.?.usage;
     try t.expect(u.tab == .agents and u.agents != null);
     try t.expectEqual(1, u.agents.?.sum.entries.items.len);
     try t.expectEqual(@as(?u64, 81_200), u.agents.?.sum.own);
@@ -5956,7 +5958,7 @@ test "/usage Agents reads this session's ledger on a worker; r reads again; clos
     try rt.ledger.write(t.io, r.ledger_path, .{ .schema = 1, .parent_run = &r.run_id, .child_run = "77c0a200000000000000000000000000", .session_id = "child2", .launch_path = "/", .model = "gpt-6.2-sol", .effort = "high", .started_ms = 3, .updated_ms = 4, .state = .exited, .turns = 1, .input = 1, .cached = 0, .output = 1, .cost_microusd = 1_000, .estimated = false, .children_cost_microusd = 0 });
     try s.decoder.feed(&s, "r");
     try s.agents_load.await(t.io);
-    try t.expectEqual(2, s.overlay.?.usage.?.agents.?.sum.entries.items.len);
+    try t.expectEqual(2, s.overlay.?.usage.agents.?.sum.entries.items.len);
     try s.decoder.feed(&s, "q");
     try t.expect(s.overlay == null);
     // Joined: no read outlives the panel.
@@ -5981,10 +5983,10 @@ test "an inspect report that replaces /usage cancels and joins its readers first
     try s.decoder.feed(&s, "/usage\r\t");
     // The readers scan an empty sessions root and may already be done here, so
     // only the panel is a precondition; the replacement must leave none running.
-    try t.expect(s.overlay != null and s.overlay.?.kind == .usage);
+    try t.expect(s.overlay != null and s.overlay.? == .usage);
     // /context submitted during a turn answers while the panel is open.
     try observe(&s, .{ .inspect = .context });
-    try t.expect(s.overlay != null and s.overlay.?.kind == .context);
+    try t.expect(s.overlay != null and s.overlay.? == .context);
     try t.expect(s.usage_load.token.load(.acquire) == null and s.agents_load.token.load(.acquire) == null);
 }
 
@@ -6007,7 +6009,7 @@ test "an Agents refresh asked before an inspect report replaced /usage starts no
     try observe(&s, .{ .inspect = .context });
     // The key that asked for the refresh was read before the report landed.
     s.readAgents();
-    try t.expect(s.overlay.?.kind == .context and s.agents_load.token.load(.acquire) == null);
+    try t.expect(s.overlay.? == .context and s.agents_load.token.load(.acquire) == null);
 }
 
 test "an inspect report that fails to build leaves /usage and its reads running" {
@@ -6033,9 +6035,9 @@ test "an inspect report that fails to build leaves /usage and its reads running"
     r.session.meta.head = head;
     try t.expectError(error.InvalidNode, failed);
     // The read may already be done; that it still delivers its stats shows nothing cancelled it.
-    try t.expect(s.overlay.?.kind == .usage);
+    try t.expect(s.overlay.? == .usage);
     try s.usage_load.await(t.io);
-    try t.expect(s.overlay.?.usage.?.stats != null);
+    try t.expect(s.overlay.?.usage.stats != null);
 }
 
 test "an inspect report wakes the loop so the new overlay paints at once" {
