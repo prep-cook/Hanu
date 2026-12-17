@@ -308,12 +308,13 @@ fn describeMissing(o: *O) !void {
 /// running task's archive, or a settled result's verified file. `live`
 /// while its task runs; a settled result ends the follow. A file that
 /// appears opens at its end. Without one, an open file closes with its body
-/// and only the facts remain. A reader at the end of the window stays at
+/// and only the facts remain, as does one the settled path no longer names;
+/// the named file then opens. A reader at the end of the window stays at
 /// the end as the saved prefix grows; one scrolled up keeps its place.
 pub fn backgroundFacts(o: *O, runtime: *rt, path: ?[]const u8, facts: m.task.Progress, live: bool) !void {
     if (!live) o.task = null;
     o.facts = facts;
-    if (path == null) if (o.archive) |arc| {
+    if (o.archive) |arc| if (path == null or (!live and !(arc.names(runtime, path.?) catch false))) {
         arc.close(o.a);
         o.archive = null;
         o.missing = "no verified archive";
@@ -2154,6 +2155,34 @@ test "settlement reconciles a background pager with the verified file: one that 
     try p.backgroundFacts(&engine, null, .{ .observed_bytes = 9, .saved_bytes = 9, .archive_error = .identity, .log_incomplete = true }, false);
     try t.expect(p.archive == null and p.body.text.items.len == 0 and p.top == 0);
     try t.expectEqualStrings("no verified archive\nsaved 9/9 B · archive I/O failure: identity (incomplete)", p.info.text.items);
+}
+
+test "settlement drops a descriptor on a file the verified path no longer names and opens the named one" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var engine = try testEngine(&tmp, &env);
+    defer engine.deinit();
+    var buf: [128]u8 = undefined;
+    const path = try m.task.archivePath(&buf, "bg-7-1-5");
+    const id = try m.task.Id.parse("bg-7-1-5");
+    try tmp.dir.createDirPath(t.io, "artifacts/bg");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "replaced\n" });
+    var o = try backgroundPager(a, &engine, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, id);
+    defer o.deinit();
+    o.height = 10;
+    try o.layout(60);
+    try t.expect(std.mem.find(u8, o.body.text.items, "replaced") != null);
+    // The path settles on another inode of the same length.
+    try tmp.dir.deleteFile(t.io, path);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "verified\n" });
+    try o.backgroundFacts(&engine, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, false);
+    try t.expect(o.archive != null and o.task == null);
+    try t.expect(std.mem.find(u8, o.body.text.items, "verified") != null);
+    try t.expect(std.mem.find(u8, o.body.text.items, "replaced") == null);
 }
 
 test "Progress pages forward once until the window it asked for arrives" {

@@ -4,6 +4,7 @@
 //! verified saved prefix, never into the bytes its task discarded.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const m = @import("hanu_model");
 const Doc = @import("render_text.zig");
 const sep = @import("ui.zig").glyph.sep;
@@ -44,6 +45,27 @@ pub fn open(a: A, runtime: *@import("hanu_runtime"), path: []const u8, facts: ?m
 pub fn close(arc: Archive, a: A) void {
     arc.file.close(arc.io);
     a.free(arc.name);
+}
+
+/// Whether `path` still names this handle's file: the same device and inode.
+pub fn names(arc: *const Archive, runtime: *@import("hanu_runtime"), path: []const u8) !bool {
+    const file = try runtime.session.openArchive(path);
+    defer file.close(arc.io);
+    return sameFile(arc.file, file);
+}
+
+fn sameFile(x: Io.File, y: Io.File) !bool {
+    if (builtin.os.tag == .linux) {
+        const l = std.os.linux;
+        var st: [2]l.Statx = undefined;
+        for ([_]Io.File{ x, y }, &st) |f, *s| {
+            if (l.statx(f.handle, "", l.AT.EMPTY_PATH, .{ .INO = true }, s) != 0 or !s.mask.INO) return error.Unexpected;
+        }
+        return st[0].dev_major == st[1].dev_major and st[0].dev_minor == st[1].dev_minor and st[0].ino == st[1].ino;
+    }
+    var st: [2]std.c.Stat = undefined;
+    for ([_]Io.File{ x, y }, &st) |f, *s| if (std.c.fstat(f.handle, s) != 0) return error.Unexpected;
+    return st[0].dev == st[1].dev and st[0].ino == st[1].ino;
 }
 
 /// The readable length now: the file's, capped by the saved prefix.
