@@ -400,7 +400,9 @@ fn joinFinished(s: *App) !bool {
             s.repaint = true;
         }
     }
-    return s.drain();
+    const drained = try s.drain();
+    try s.bgSettled();
+    return drained;
 }
 
 fn endTurn(s: *App) !void {
@@ -485,14 +487,14 @@ fn drain(s: *App) !bool {
     while (true) {
         s.engine.drainCommands() catch |err| switch (err) {
             error.NotCommittedBoundary, error.TaskUnavailable => {
-                try s.refuse(err);
+                try s.note(refusal(err));
                 // With the worker joined, only the TTY posts commands. A
                 // refusal before the last command is not its admission result.
                 if (s.engine.queue.hasCommands(s.io)) continue;
                 return false;
             },
             error.EffectsUnknown, error.ReopenRequired => {
-                try s.refuse(err);
+                try s.note(refusal(err));
                 if (s.engine.queue.hasPendingWork(s.io)) s.wake();
                 return false;
             },
@@ -503,16 +505,27 @@ fn drain(s: *App) !bool {
 }
 
 fn ctl(s: *App, c: rt.Command) !bool {
-    try s.engine.post(c);
-    return s.worker != null or try s.drain();
+    if (c == .bg) {
+        // Remembered before the worker can answer it, and only once accepted.
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        try s.view.askRoom();
+        try s.engine.post(c);
+        s.view.asking(c.bg);
+    } else try s.engine.post(c);
+    if (s.worker != null) return true;
+    const accepted = try s.drain();
+    try s.bgSettled();
+    return accepted;
 }
 
-/// A refused command's note; a refused `/bg cancel` also leaves stop-task cells.
-fn refuse(s: *App, err: anyerror) !void {
+/// With the worker joined and the queue empty, every `/bg` command has its
+/// answer: one still waiting was refused.
+fn bgSettled(s: *App) !void {
+    if (s.engine.queue.hasCommands(s.io)) return;
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
-    try s.view.stopsFailed();
-    try s.view.note(refusal(err));
+    try s.view.bgSettled();
 }
 
 fn note(s: *App, msg: []const u8) !void {
@@ -752,11 +765,6 @@ fn submit(s: *App, raw: []const u8) !void {
             } else try s.startHuman(msg);
         }
         if (cmd) |c| {
-            if (c == .bg) {
-                try s.view.mutex.lock(s.io);
-                defer s.view.mutex.unlock(s.io);
-                s.view.requestStop(c.bg);
-            }
             const accepted = s.ctl(c) catch |err| switch (err) {
                 error.QueueFull => return s.note("input queue full; not sent"),
                 error.SteeringFull => return s.note("Steering queue full (16); not sent"),

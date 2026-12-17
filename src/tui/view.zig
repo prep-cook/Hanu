@@ -146,8 +146,11 @@ followed: Followed = .{},
 titles: std.ArrayList(Title) = .empty,
 /// The call an open group's hint shows, and since when.
 hint_call: struct { serial: usize = 0, at: i64 = 0 } = .{},
-/// Tasks a `/bg cancel` names, until the runtime answers it.
-stopping: ?[4]?m.task.Id = null,
+/// `/bg` commands the runtime accepted and has not answered, oldest first.
+/// It answers them in order.
+asked: std.ArrayList(Asked) = .empty,
+/// Running tasks whose cancellation was requested, until each one ends.
+stopping: std.ArrayList(m.task.Id) = .empty,
 /// Staged tasks that left their slot: an interruption discards them.
 unstaged: [4]?m.task.Id = @splat(null),
 
@@ -187,48 +190,104 @@ pub fn setTasks(s: *View, tasks: rt.TaskViews) !void {
     };
 }
 
-/// Remember which tasks a `/bg cancel` names, to show a stop-task cell for
-/// each once the runtime answers.
-pub fn requestStop(s: *View, op: @FieldType(rt.Command, "bg")) void {
-    var ids: [4]?m.task.Id = @splat(null);
+/// A `/bg` command waiting for its answer: a listing, or the tasks a cancel
+/// names and which of them were staged.
+pub const Asked = struct { list: bool = false, ids: [4]?m.task.Id = @splat(null), staged: [4]bool = @splat(false) };
+
+/// Make room to remember one more `/bg` command before posting it.
+pub fn askRoom(s: *View) !void {
+    try s.asked.ensureUnusedCapacity(s.a, 1);
+}
+
+/// Remember a `/bg` command the runtime accepted, with the tasks a cancel
+/// names, so its answer meets it. Call `askRoom` first.
+pub fn asking(s: *View, op: @FieldType(rt.Command, "bg")) void {
+    var ask: Asked = .{ .list = op == .list };
     switch (op) {
-        .list => return,
-        .cancel => |id| ids[0] = id,
-        .all => for (s.tasks, &ids) |entry, *id| if (entry) |task| switch (task.state) {
+        .list => {},
+        .cancel => |id| ask.ids[0] = id,
+        .all => for (s.tasks, &ask.ids) |entry, *id| if (entry) |task| switch (task.state) {
             .staged, .running, .cancel_requested => id.* = task.id,
             .ready, .unknown => {},
         },
     }
-    s.stopping = ids;
+    for (ask.ids, &ask.staged) |entry, *staged| if (entry) |id| {
+        staged.* = for (s.tasks) |task| {
+            if (task != null and std.meta.eql(task.?.id, id)) break task.?.state == .staged;
+        } else false;
+    };
+    s.asked.appendAssumeCapacity(ask);
 }
 
-/// Stop-task cells for the runtime's answer to a `/bg cancel`, or for staged
-/// tasks an interruption discarded. False when `text` is another report.
-fn stopCells(s: *View, text: []const u8) !bool {
+/// The oldest command waiting, when it is of the kind an answer is for.
+fn answered(s: *View, list: bool) ?Asked {
+    if (s.asked.items.len == 0 or s.asked.items[0].list != list) return null;
+    return s.asked.orderedRemove(0);
+}
+
+/// Every command posted has been processed. A cancel still waiting lost its
+/// answer to an error, so its tasks still run; nothing waits for a later answer.
+pub fn bgSettled(s: *View) !void {
+    defer s.asked.clearRetainingCapacity();
+    for (s.asked.items) |ask| if (!ask.list) {
+        _ = try s.stopRows(ask.ids, .cancel_failed);
+    };
+}
+
+/// The runtime's answer to the oldest `/bg` command, or the staged tasks an
+/// interruption discarded. A refused or unknown cancel and a task already
+/// finished leave stop-task cells now; an accepted one watches its tasks
+/// until each ends. True when the cells replace the note.
+fn bgAnswer(s: *View, text: []const u8) !bool {
     const notes = rt.bg_note;
     if (mem.eql(u8, text, notes.discarded)) {
         defer s.unstaged = @splat(null);
         return s.stopRows(s.unstaged, .stopped);
     }
-    const ids = s.stopping orelse return false;
-    const outcome: cells.Stop = if (mem.eql(u8, text, notes.requested))
-        .stopped
-    else if (mem.eql(u8, text, notes.finished))
+    const requested = mem.eql(u8, text, notes.requested);
+    const outcome: ?cells.Stop = if (mem.eql(u8, text, notes.finished))
         .already_finished
     else if (mem.eql(u8, text, notes.not_found))
         .cancel_failed
     else
-        return false;
-    s.stopping = null;
-    s.unstaged = @splat(null);
-    return s.stopRows(ids, outcome);
+        null;
+    const ask = s.answered(!requested and outcome == null) orelse return false;
+    if (outcome) |o| return s.stopRows(ask.ids, o);
+    if (!requested) return false;
+    try s.stopping.ensureUnusedCapacity(s.a, ask.ids.len);
+    for (ask.ids, ask.staged) |entry, staged| if (entry) |id| {
+        for (&s.unstaged) |*left| if (left.* != null and std.meta.eql(left.*.?, id)) {
+            left.* = null;
+        };
+        const slot = for (s.tasks) |entry_now| {
+            if (entry_now != null and std.meta.eql(entry_now.?.id, id)) break entry_now.?;
+        } else null;
+        // A revoked staged task has left its slot: that is its stop. A task
+        // gone or ready otherwise finished first.
+        if (slot) |task| {
+            if (task.state == .ready) _ = try s.stopRows(.{ id, null, null, null }, .already_finished) else s.stopping.appendAssumeCapacity(id);
+        } else _ = try s.stopRows(.{ id, null, null, null }, if (staged) .stopped else .already_finished);
+    };
+    return false;
 }
 
-/// A refused `/bg cancel` leaves its tasks running.
-pub fn stopsFailed(s: *View) !void {
-    const ids = s.stopping orelse return;
-    s.stopping = null;
-    _ = try s.stopRows(ids, .cancel_failed);
+/// A refused `/bg` command: a cancel leaves its tasks running.
+pub fn bgRefused(s: *View) !void {
+    const ask = s.answered(false) orelse {
+        _ = s.answered(true);
+        return;
+    };
+    _ = try s.stopRows(ask.ids, .cancel_failed);
+}
+
+/// A background task ended: the cell for a cancel that was waiting on it.
+fn stopEnded(s: *View, result: m.BackgroundResult) !void {
+    const id = m.task.Id.parse(result.id) catch return;
+    for (s.stopping.items, 0..) |entry, i| if (std.meta.eql(entry, id)) {
+        _ = s.stopping.swapRemove(i);
+        _ = try s.stopRows(.{ id, null, null, null }, if (result.status == .cancelled) .stopped else .already_finished);
+        return;
+    };
 }
 
 fn stopRows(s: *View, ids: [4]?m.task.Id, outcome: cells.Stop) !bool {
@@ -338,6 +397,8 @@ pub fn deinit(s: *View) void {
     s.calls.deinit(s.a);
     s.todo.deinit(s.a);
     s.titles.deinit(s.a);
+    s.asked.deinit(s.a);
+    s.stopping.deinit(s.a);
     s.followed.raw.deinit(s.a);
     s.usage_rows.deinit(s.a);
     inline for (.{ "state_record", "branch", "cwd", "pending", "hint", "problem", "done_msg", "retry_reason" }) |f| @field(s, f).deinit(s.a);
@@ -703,9 +764,10 @@ pub fn update(s: *View, e: rt.Report) !void {
         },
         .bg_count => |n| s.bg_count = n,
         .bg_list => |text| {
-            if (!try s.stopCells(text)) _ = try s.block(.background, text, false);
+            if (!try s.bgAnswer(text)) _ = try s.block(.background, text, false);
         },
         .background_result => |result| {
+            try s.stopEnded(result);
             var ar = std.heap.ArenaAllocator.init(s.a);
             defer ar.deinit();
             const i = try s.block(.background, try m.feedback.background(ar.allocator(), result), false);
@@ -727,7 +789,8 @@ pub fn update(s: *View, e: rt.Report) !void {
             try s.note("Turn interrupted · " ++ m.feedback.workspace);
         },
         .diagnostic => |text| {
-            try s.stopsFailed();
+            // A command the worker refuses reports its error name; only `/bg` raises this one.
+            if (mem.eql(u8, text, "TaskUnavailable")) try s.bgRefused();
             try s.note(text);
         },
         .status => |st| {
@@ -4317,7 +4380,7 @@ test "an open group says Running, shows the latest command for at least 700 ms a
     try t.expectEqual(4, moved.len);
 }
 
-test "stop-task cells: a /bg cancel answered stopped, already finished or not found, a refused one, and staged tasks an interruption discards" {
+test "stop-task cells: a staged task revoked, one already finished or not found, a refused cancel, and staged tasks an interruption discards" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -4326,44 +4389,60 @@ test "stop-task cells: a /bg cancel answered stopped, already finished or not fo
     defer ui.deinit();
     var tasks: rt.TaskViews = @splat(null);
     const id: m.task.Id = .{ .epoch = 1, .call = 2, .op = 3 };
-    tasks[0] = .{ .id = id, .state = .running, .timeout_s = 600, .start_ms = 0 };
+    const staged: m.task.Id = .{ .epoch = 1, .call = 2, .op = 4 };
+    tasks[0] = .{ .id = id, .state = .ready, .timeout_s = 600, .start_ms = 0 };
     tasks[0].?.preview("sleep 600");
-    tasks[1] = .{ .id = .{ .epoch = 1, .call = 2, .op = 4 }, .state = .staged, .timeout_s = 600 };
+    tasks[1] = .{ .id = staged, .state = .staged, .timeout_s = 600 };
     tasks[1].?.preview("make watch");
     try ui.setTasks(tasks);
-    const answers = [_]struct { []const u8, []const u8 }{
-        .{ rt.bg_note.requested, "sleep 600 · stopped" },
-        .{ rt.bg_note.finished, "sleep 600 · already finished" },
-    };
-    for (answers) |answer| {
-        ui.requestStop(.{ .cancel = id });
-        try ui.update(.{ .bg_list = answer[0] });
-        const rows = try committedRows(a, &ui, 60);
-        try t.expectEqualStrings("● Stop task", rows[0]);
-        try t.expectEqualStrings("  ⎿  " ++ "", rows[1][0..7]);
-        try t.expectEqualStrings(answer[1], rows[1]["  ⎿  ".len..]);
-    }
+    // The runtime says a task finished before the cancel.
+    try ui.askRoom();
+    ui.asking(.{ .cancel = id });
+    try ui.update(.{ .bg_list = rt.bg_note.finished });
+    const finished = try committedRows(a, &ui, 60);
+    try t.expectEqualStrings("● Stop task", finished[0]);
+    try t.expectEqualStrings("  ⎿  sleep 600 · already finished", finished[1]);
     // An ID with no slot: the cell names it.
-    ui.requestStop(.{ .cancel = .{ .epoch = 9, .call = 9, .op = 9 } });
+    try ui.askRoom();
+    ui.asking(.{ .cancel = .{ .epoch = 9, .call = 9, .op = 9 } });
     try ui.update(.{ .bg_list = rt.bg_note.not_found });
     try t.expectEqualStrings("  ⎿  bg-9-9-9 · cancel failed", (try committedRows(a, &ui, 60))[1]);
     // A refusal leaves every named task running.
-    ui.requestStop(.all);
+    try ui.askRoom();
+    ui.asking(.all);
     try ui.update(.{ .diagnostic = "TaskUnavailable" });
     const refused = try committedRows(a, &ui, 60);
-    try t.expectEqual(6, refused.len);
-    try t.expectEqualStrings("  ⎿  sleep 600 · cancel failed", refused[1]);
-    try t.expectEqualStrings("  ⎿  make watch · cancel failed", refused[4]);
-    // A listing is not an answer to a cancel.
+    try t.expectEqualStrings("  ⎿  make watch · cancel failed", refused[1]);
+    try t.expectEqual(1, mem.count(u8, try mem.join(a, "\n", refused), "Stop task"));
+    // So does an error that ends the command without an answer.
+    try ui.askRoom();
+    ui.asking(.all);
+    try ui.bgSettled();
+    try t.expectEqualStrings("  ⎿  make watch · cancel failed", (try committedRows(a, &ui, 60))[1]);
+    // A listing answers a listing, not a cancel.
+    try ui.askRoom();
+    ui.asking(.list);
     try ui.update(.{ .bg_list = "bg 2/4 · main" });
     try t.expect(mem.startsWith(u8, (try committedRows(a, &ui, 60))[0], "▸ bg 2/4"));
-    // Esc discards the staged task: it leaves its slot, then the runtime says so.
+    // An accepted cancel revokes the staged task: it leaves its slot, and that is its stop.
+    try ui.askRoom();
+    ui.asking(.{ .cancel = staged });
+    tasks[1] = null;
+    try ui.setTasks(tasks);
+    try ui.update(.{ .bg_list = rt.bg_note.requested });
+    const revoked = try committedRows(a, &ui, 60);
+    try t.expectEqualStrings("  ⎿  make watch · stopped", revoked[1]);
+    try t.expect(rowOf(revoked, "bg cancellation requested") != null);
+    // Esc discards a staged task: it leaves its slot, then the runtime says so.
+    tasks[1] = .{ .id = .{ .epoch = 1, .call = 3, .op = 1 }, .state = .staged, .timeout_s = 600 };
+    tasks[1].?.preview("make check");
+    try ui.setTasks(tasks);
     tasks[1] = null;
     try ui.setTasks(tasks);
     try ui.update(.{ .bg_list = rt.bg_note.discarded });
     const discarded = try committedRows(a, &ui, 60);
     try t.expectEqualStrings("● Stop task", discarded[0]);
-    try t.expectEqualStrings("  ⎿  make watch · stopped", discarded[1]);
+    try t.expectEqualStrings("  ⎿  make check · stopped", discarded[1]);
     try t.expectEqual(3, discarded.len);
 }
 
@@ -4439,4 +4518,56 @@ test "the Ctrl+O view shows every queued call" {
         try t.expect(mem.find(u8, text, "queued") == null);
     }
     try t.expectEqual(4, queued);
+}
+
+test "each /bg cancel gets its own answer; a request alone is no stop; an unrelated diagnostic answers nothing" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    var tasks: rt.TaskViews = @splat(null);
+    const first: m.task.Id = .{ .epoch = 1, .call = 2, .op = 3 };
+    const second: m.task.Id = .{ .epoch = 1, .call = 2, .op = 4 };
+    tasks[0] = .{ .id = first, .state = .running, .timeout_s = 600, .start_ms = 0 };
+    tasks[0].?.preview("sleep 600");
+    tasks[1] = .{ .id = second, .state = .running, .timeout_s = 600, .start_ms = 0 };
+    tasks[1].?.preview("make watch");
+    try ui.setTasks(tasks);
+    for ([_]m.task.Id{ first, second }) |id| {
+        try ui.askRoom();
+        ui.asking(.{ .cancel = id });
+    }
+    try ui.update(.{ .diagnostic = "NotCommittedBoundary" });
+    try t.expect(rowOf(try committedRows(a, &ui, 60), "Stop task") == null);
+    // The first answer is the first request's, and only a request.
+    try ui.update(.{ .bg_list = rt.bg_note.requested });
+    const requested = try committedRows(a, &ui, 60);
+    try t.expect(rowOf(requested, "Stop task") == null and rowOf(requested, "bg cancellation requested") != null);
+    try ui.update(.{ .bg_list = rt.bg_note.not_found });
+    const refused = try committedRows(a, &ui, 60);
+    try t.expectEqualStrings("● Stop task", refused[0]);
+    try t.expectEqualStrings("  ⎿  make watch · cancel failed", refused[1]);
+    try t.expectEqual(3, refused.len);
+    // The first task stops: now its cell says so.
+    tasks[0].?.state = .cancel_requested;
+    try ui.setTasks(tasks);
+    tasks[0] = null;
+    try ui.setTasks(tasks);
+    try ui.update(.{ .background_result = .{
+        .id = "bg-1-2-3",
+        .origin_head = @fromBackingInt(1),
+        .branch_ref = "",
+        .status = .cancelled,
+        .exit_code = null,
+        .duration_ms = 900,
+        .observed_bytes = 0,
+        .saved_bytes = 0,
+        .archive = null,
+        .log_incomplete = false,
+    } });
+    const stopped = try committedRows(a, &ui, 60);
+    try t.expectEqual(1, mem.count(u8, try mem.join(a, "\n", stopped), "Stop task"));
+    try t.expect(rowOf(stopped, "  ⎿  sleep 600 · stopped") != null);
 }
