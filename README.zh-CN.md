@@ -37,6 +37,20 @@ hanu config show                        # 列出每项设置及设定它的层
 
 `probe` 读取模型目录，对每种选定的传输方式只尝试一次。无密钥时输出 `SKIP`，退出码为 `77`，不发请求。任一探测失败时退出码为 `1`。
 
+## 内存占用
+
+Hanu 是一个静态链接的可执行文件，底层没有 JavaScript 或其他运行时。首屏绘制后的空闲内存：
+
+| 工具 | 版本 | 空闲 RSS | 峰值 RSS（VmHWM） |
+|---|---|---|---|
+| Hanu | 0.1.0-alpha | 4.8 MiB | 4.8 MiB |
+| Codex CLI | 0.178.0 | 86–90 MiB | 99–102 MiB |
+| Claude Code | 2.1.348 | 102.7 MiB | 105–107 MiB |
+| Gemini CLI | 0.74.0 | 421 MiB | 421 MiB |
+| OpenCode | 1.19.6 | 1.7–1.8 GiB | 1.8–2.3 GiB |
+
+2026-12-17 在 Linux x86_64 上测量。每个工具都在 120×40 的伪终端中、以空 `HOME` 启动，空闲 12 秒后读取。数值为该工具整个进程树的 `/proc/<pid>/status` 之和，取两次运行的范围。Gemini CLI 和 OpenCode 从 npm 安装。对话变长后内存会增加，所以这些都是各工具的下限。
+
 ## 文档
 
 - [命令与按键](docs/zh/guide/commands.md)
