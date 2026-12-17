@@ -51,6 +51,21 @@ const Project = struct {
     }
 };
 
+test "probe rejects an invalid configured key before trying either transport" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var p = try Project.init(ar.allocator(), tmp.dir);
+    _ = p.env.swapRemove("HANU_API_KEY");
+    try p.env.put("HANU_API_KEY_ENV", "PROBE_KEY");
+    try p.env.put("PROBE_KEY", "invalid key");
+    const r = try p.run(&.{"probe"}, 1);
+    // A raw environment lookup instead reports InvalidCredential per wire on stdout.
+    try t.expectEqualStrings("", r.stdout);
+    try t.expect(std.mem.find(u8, r.stderr, "InvalidCredential") != null);
+}
+
 test "a hard cost cap reports the missing model price or Kimi write rate at startup" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
