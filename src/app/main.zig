@@ -689,6 +689,21 @@ test "parsed launch flags reach /resume relaunch argv without the old session or
     try t.expectEqualDeep(want, got);
 }
 
+test "the held HTTP key warning fits a 4096-byte destination" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const prefix = "http://example.test/";
+    const path: [4096 - prefix.len - "/responses".len]u8 = @splat('x');
+    const urls = try provider.transport.endpoints(ar.allocator(), prefix ++ path, .responses);
+    try t.expectEqual(4096, urls.http.len);
+
+    var h: Held = .{ .on = true };
+    try t.expect(h.keep(.warn, .default, "HTTP sends the gateway key unencrypted to {s}", .{urls.http}));
+    const line = &h.lines[0];
+    try t.expect(std.mem.endsWith(u8, line.text[0..line.len], urls.http));
+}
+
 test "an interactive start keeps warnings for the TUI, bounded, and counts the rest" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
