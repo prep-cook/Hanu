@@ -126,6 +126,7 @@ pub const Result = struct {
         if ((r.status == .spawn_failed) != (r.cause != null)) return error.InvalidBackground;
         if (r.signal != null and r.status != .signaled) return error.InvalidBackground;
         if ((r.headroom != null) != eq(u8, r.cause orelse "", "fd_headroom")) return error.InvalidBackground;
+        if (r.headroom != null and (r.archive != null or r.duration_ms != 0 or r.observed_bytes != 0)) return error.InvalidBackground;
         for ([_]?Facts{ r.start, r.finish }) |sample| if (sample) |f| {
             if (f.running > capacity) return error.InvalidBackground;
         };

@@ -84,7 +84,7 @@ def policy():
                 assert len(starts) == (cap or 1), items
                 if cap:
                     assert f'background.max_tasks={cap} reached' in results[1]['output'], results
-                    send(term, '/bg ls', f'bg {cap} tasks'.encode())
+                    send(term, '/bg ls', f'background.max_tasks={cap} · running: {cap}'.encode())
                     time.sleep(2.1)  # Do not trip the rapid-exit breaker.
                     release.touch()
                 else:
@@ -95,6 +95,7 @@ def policy():
                 settle(term)
                 completed = [x for _, b in lab.wires for x in notices(b) if x.startswith('[background_result]')]
                 assert completed and not (project / 'BAD').exists()
+                term.until(0, [b'memory: '])
                 if not cap:
                     assert 'fd_headroom' in completed[0], completed
                 print('PASS', label, results[-1]['output'][-300:], starts[0], completed[0], flush=True)

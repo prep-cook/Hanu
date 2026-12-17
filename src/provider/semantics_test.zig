@@ -482,3 +482,43 @@ test "S1 summary alone is Responses only and has no overflow" {
     try t.expectError(error.BackgroundReplayUnsupported, @import("chat.zig").encode(a, .glm, "http://local/chat", input));
     try t.expectError(error.BackgroundReplayUnsupported, @import("messages.zig").encode(a, "http://local/v1/messages", input));
 }
+
+test "largest background facts retain the notice bound and replay exact GiB units" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const id = "bg-18446744073709551615-1024-16";
+    const max = std.math.maxInt(u64);
+    const facts: m.task.Facts = .{ .running = 65536, .memory = .{ .available = max, .total = max, .host = true } };
+    const reason: m.task.Headroom = .{ .limit = max, .use = max, .need = 8 };
+    const result: m.BackgroundResult = .{
+        .id = id,
+        .origin_head = @fromBackingInt(1),
+        .branch_ref = &m.BlobHash.of("branch").hex(),
+        .status = .spawn_failed,
+        .cause = "fd_headroom",
+        .headroom = reason,
+        .exit_code = null,
+        .duration_ms = 0,
+        .observed_bytes = 0,
+        .saved_bytes = 0,
+        .archive = null,
+        .log_incomplete = false,
+        .start = facts,
+        .finish = facts,
+    };
+    const now: m.task.Facts = .{ .running = 3, .memory = .{ .available = 1536 * 1024 * 1024, .total = 8 * 1024 * 1024 * 1024 } };
+    const input: c.Input = .{
+        .model = "m",
+        .history = &.{.{ .kind = .background_result, .id = id }},
+        .background = &.{result},
+        .running = now.running,
+        .memory = now.memory,
+        .starts = &.{.{ .id = id, .cause = "fd_headroom", .headroom = reason, .facts = now }},
+    };
+    const bytes = try c.encode(a, .ws, input, null);
+    try t.expectEqual(2, std.mem.count(u8, bytes, "memory: 1.50 GiB available of 8.00 GiB"));
+    try t.expectEqual(1, std.mem.count(u8, bytes, "host memory: 17179869184.00 GiB available of 17179869184.00 GiB"));
+    try t.expectEqual(2, std.mem.count(u8, bytes, "reserve=64"));
+    try t.expectEqualStrings(bytes, try c.encode(a, .ws, input, null));
+}

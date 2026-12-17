@@ -1822,11 +1822,16 @@ pub fn drainBackground(r: *Runtime) !bool {
             return error.EffectsUnknown;
         }
         if (n == 0) return changed;
-        const sample = r.backgroundFacts();
+        // A retry may include both retained receipts and new completions.
+        // Only the latter need a sample; keep facts stable across write faults.
+        var sample: ?m.task.Facts = null;
         for (receipts[0..n]) |*receipt| {
+            if (receipt.result.finish != null) continue;
+            if (sample == null) sample = r.backgroundFacts();
             const slot = r.slots.get(receipt.token.slot).?;
             receipt.result.start = slot.start;
             receipt.result.finish = sample;
+            slot.result = receipt.result;
         }
         const prior = r.session.meta.head;
         var rapid = r.rapid;
@@ -1896,6 +1901,8 @@ fn backgroundCommand(r: *Runtime, op: Mail.Background) !void {
         const view = r.taskViews();
         var list: std.ArrayList(u8) = .empty;
         try list.print(a, "bg {d} tasks · {s}", .{ view.total, r.session.meta.branch });
+        if (r.opts.background.max_tasks != 0) try list.print(a, " · background.max_tasks={d}", .{r.opts.background.max_tasks});
+        try list.print(a, " · running: {d}", .{view.running + view.cancel_requested});
         for (view.rows) |v| {
             const id = try v.id.text(a);
             if (v.state == .unknown) {
@@ -3494,6 +3501,8 @@ test "failed settlement retains joined receipt; spawn_failed publishes and slot 
     slot.result.?.exit_code = 7;
     try t.expectError(error.InvalidBackground, r.drainBackground());
     try t.expectEqual(.joined, slot.phase);
+    try t.expect(slot.result.?.finish != null);
+    const sampled = slot.result.?.finish;
     try t.expectEqual(0, r.rapid.len); // a rejected batch cannot advance the window
     try t.expectEqual(0, r.queue.readyCount(t.io));
     try t.expect(r.session.meta.pending_bg.len == 1 and std.meta.eql(token, r.session.local.get(0).?));
@@ -3501,6 +3510,7 @@ test "failed settlement retains joined receipt; spawn_failed publishes and slot 
     slot.result.?.exit_code = null;
     try t.expect(try r.drainBackground());
     try t.expectEqual(.spawn_failed, (try r.session.tree().get(r.session.meta.head)).kind.background_result.status);
+    try t.expectEqualDeep(sampled, (try r.session.tree().get(r.session.meta.head)).kind.background_result.finish);
     try t.expect(r.slots.get(0) == null and r.session.meta.pending_bg.len == 0);
     try env.put("PATH", t.environ.getPosix("PATH").?);
     try testWatches(&r, &.{"exit 0"});
@@ -3985,6 +3995,12 @@ test "live WS prefix with two outputs, settlement and steering is fully replayed
     const t = std.testing;
     const Peer = struct {
         r: *Runtime,
+        var probes: usize = 0;
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (std.mem.eql(u8, path, "/proc/meminfo")) probes += 1;
+            return t.io.vtable.dirOpenFile(userdata, dir, path, options);
+        }
 
         fn observe(ptr: *anyopaque, e: Report) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -4045,6 +4061,9 @@ test "live WS prefix with two outputs, settlement and steering is fully replayed
     };
     var r = try init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), opts, false, .{});
     defer r.deinit();
+    var hooks = t.io.vtable.*;
+    hooks.dirOpenFile = Peer.open;
+    r.io.vtable = &hooks;
     var trace: Peer = .{ .r = &r };
     r.observer = .{ .ptr = &trace, .receive = Peer.observe };
     try testWatches(&r, &.{"until test -e release; do sleep .01; done"});
@@ -4053,7 +4072,10 @@ test "live WS prefix with two outputs, settlement and steering is fully replayed
     defer peer.cancel(t.io) catch {};
     try r.run(.human, "run both");
     try peer.await(t.io);
+    // One start batch, two logical requests and one settlement. No retry probe.
+    if (builtin.os.tag == .linux) try t.expectEqual(4, Peer.probes);
     try t.expectEqualStrings(bodies[1], bodies[2]);
+    try t.expectEqual(2, std.mem.count(u8, bodies[1], "memory: "));
     const body = (try std.json.parseFromSliceLeaky(std.json.Value, a, bodies[1], .{})).object;
     try t.expect(!body.contains("previous_response_id"));
     const items = body.get("input").?.array.items;
@@ -4868,6 +4890,7 @@ test "descriptor exhaustion settles individual watches without aborting registra
     const result = (try r.session.tree().get(r.session.meta.head)).kind.background_result;
     try t.expectEqual(.spawn_failed, result.status);
     try t.expectEqualStrings("fd_headroom", result.cause.?);
+    try t.expect(result.headroom.?.use.? + result.headroom.?.need + m.task.Headroom.reserve > limited.cur);
     try t.expect(r.taskViews().running > 0);
     try r.shutdownBackground();
     try t.expectEqual(0, r.session.meta.pending_bg.len);
