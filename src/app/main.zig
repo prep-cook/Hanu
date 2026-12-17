@@ -148,8 +148,13 @@ pub fn main(init: std.process.Init) !u8 {
     }
     const command = parsed.action;
     if (command == .task) {
-        const watch = runtime.taskCli(arena, init.io, init.environ_map, parsed.flags, out) catch |err| {
-            std.log.err("{t}", .{err});
+        var cap: u32 = 0;
+        const watch = runtime.taskCli(arena, init.io, init.environ_map, parsed.flags, out, &cap) catch |err| {
+            if (err != error.MaxTasks) {
+                std.log.err("{t}", .{err});
+            } else if (cap != 0) {
+                std.log.err("max_tasks: background.max_tasks={d} reached", .{cap});
+            } else std.log.err("max_tasks: structural ceiling of 65,536 tasks reached", .{});
             return 1;
         };
         if (watch) std.Io.File.stderr().writeStreamingAll(init.io, "staged, not started\n") catch {};

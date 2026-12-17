@@ -1406,20 +1406,20 @@ test "handoff state inode lock, strict typed files, sealed and replaced paths" {
     var out = std.Io.Writer.fixed(&buf);
     const ls = &.{"ls"};
     const watch = &.{ "watch", "--timeout-s", "60", "--", "echo hi" };
-    try t.expectError(error.TaskUnavailable, S.Handoff.cli(a, t.io, &env, ls, &out));
+    try t.expectError(error.TaskUnavailable, S.Handoff.cli(a, t.io, &env, ls, &out, null));
     for (0..8) |case| {
         const h = try S.Handoff.create(a, t.io, s.working, .initial, 1, if (case == 0) 1 else 64, &.{}, .{});
         defer h.close();
         try env.put("HANU_TASK_STATE", h.state_path);
         try env.put("HANU_TASK_STAGING", h.staging_path);
         out.end = 0;
-        try t.expect(try S.Handoff.cli(a, t.io, &env, watch, &out));
+        try t.expect(try S.Handoff.cli(a, t.io, &env, watch, &out, null));
         try t.expectEqualStrings("bg-1-1-1\n", out.buffered());
         switch (case) {
             0 => {
-                try t.expectError(error.TaskLimit, S.Handoff.cli(a, t.io, &env, watch, &out));
+                try t.expectError(error.TaskLimit, S.Handoff.cli(a, t.io, &env, watch, &out, null));
                 try t.expectEqual(1, (try h.seal(a)).ops.len);
-                try t.expectError(error.TaskUnavailable, S.Handoff.cli(a, t.io, &env, ls, &out));
+                try t.expectError(error.TaskUnavailable, S.Handoff.cli(a, t.io, &env, ls, &out, null));
                 continue;
             },
             1 => try fs.atomic(t.io, h.dir, "state.json", h.original),
@@ -1436,7 +1436,7 @@ test "handoff state inode lock, strict typed files, sealed and replaced paths" {
             },
             7 => {
                 try h.lock.lock(t.io, .exclusive);
-                try t.expectError(error.TaskBusy, S.Handoff.cli(a, t.io, &env, watch, &out));
+                try t.expectError(error.TaskBusy, S.Handoff.cli(a, t.io, &env, watch, &out, null));
                 h.lock.unlock(t.io);
                 try t.expectEqual(1, (try h.seal(a)).ops.len);
                 continue;
@@ -1463,10 +1463,10 @@ test "failed stdout rolls back watch and cancel under the state lock" {
         try env.put("HANU_TASK_STATE", h.state_path);
         try env.put("HANU_TASK_STAGING", h.staging_path);
         var ok = std.Io.Writer.Discarding.init(&.{});
-        if (cancel) try t.expect(try S.Handoff.cli(a, t.io, &env, watch, &ok.writer));
+        if (cancel) try t.expect(try S.Handoff.cli(a, t.io, &env, watch, &ok.writer, null));
         const before = try h.dir.readFileAlloc(t.io, "staging.json", a, .unlimited);
         var failing = std.Io.Writer.failing;
-        try t.expectError(error.WriteFailed, S.Handoff.cli(a, t.io, &env, if (cancel) &.{ "cancel", "bg-1-1-1" } else watch, &failing));
+        try t.expectError(error.WriteFailed, S.Handoff.cli(a, t.io, &env, if (cancel) &.{ "cancel", "bg-1-1-1" } else watch, &failing, null));
         const after = try h.dir.readFileAlloc(t.io, "staging.json", a, .unlimited);
         const sealed = try h.seal(a);
         try t.expectEqual(@as(usize, @intFromBool(cancel)), sealed.ops.len);

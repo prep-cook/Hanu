@@ -105,6 +105,7 @@ pub const State = struct {
     epoch: u64,
     call: u16,
     capacity: u32,
+    configured: bool = false,
     remaining_ops: u8,
     slots: []const Slot,
 };
@@ -229,8 +230,8 @@ pub const Table = struct {
                 if (!std.meta.eql(try Id.parse(op.id), id) or t.find(op.id) != null) return error.InvalidTask;
                 try validSpec(op.command orelse return error.InvalidTask, op.timeout_s orelse return error.InvalidTask);
                 // Within a fold only staged cancellations can reopen an earlier hole.
-                while (t.first_free < t.limit and t.slots.contains(t.first_free)) t.first_free += 1;
-                if (t.first_free == t.limit) return error.TaskLimit;
+                if (t.slots.count() >= t.limit) return error.TaskLimit;
+                while (t.slots.contains(t.first_free)) t.first_free += 1;
                 t.insert(.{ .slot = t.first_free, .id = op.id, .state = .staged });
             },
             .cancel => {
@@ -242,17 +243,17 @@ pub const Table = struct {
 };
 
 pub fn fold(a: A, s: State, staged: Staging) !Table {
-    if (s.v != 1 or staged.v != 1 or s.epoch == 0 or s.call == 0 or s.call > 1024 or s.capacity > capacity or s.slots.len > s.capacity or s.remaining_ops > max_batch) return error.InvalidTask;
+    if (s.v != 1 or staged.v != 1 or s.epoch == 0 or s.call == 0 or s.call > 1024 or s.capacity > capacity or s.slots.len > capacity or s.remaining_ops > max_batch) return error.InvalidTask;
     if (!validHex(s.tx, 32) or !eq(u8, s.tx, staged.tx) or s.epoch != staged.epoch or s.call != staged.call) return error.InvalidTask;
     if (staged.ops.len > @min(max_call, s.remaining_ops)) return error.TaskLimit;
     var table: Table = .{ .limit = s.capacity };
     errdefer table.deinit(a);
-    const n: u32 = @intCast(@min(s.capacity, s.slots.len + staged.ops.len));
+    const n: u32 = @intCast(@min(capacity, s.slots.len + staged.ops.len));
     try table.slots.ensureTotalCapacity(a, n);
     try table.ids.ensureTotalCapacity(a, n);
     for (s.slots, 0..) |slot, i| {
         const id = try Id.parse(slot.id);
-        if (slot.slot >= s.capacity or (i != 0 and s.slots[i - 1].slot >= slot.slot) or table.find(slot.id) != null) return error.InvalidTask;
+        if (slot.slot >= capacity or (i != 0 and s.slots[i - 1].slot >= slot.slot) or table.find(slot.id) != null) return error.InvalidTask;
         if (id.epoch > s.epoch or (id.epoch == s.epoch and id.call >= s.call) or (id.epoch == s.epoch) != (slot.state == .staged)) return error.InvalidTask;
         table.insert(slot);
     }
@@ -365,9 +366,12 @@ test "S1 dynamic table validates ordered slots, IDs and reuses the lowest hole" 
     try t.expectError(error.TaskLimit, fold(a, s, st));
     s.capacity = capacity + 1;
     try t.expectError(error.InvalidTask, fold(a, s, st));
-    s.capacity = capacity;
+    s.capacity = 2;
     s.slots = slots[capacity - 1 ..];
     try t.expectEqual(0, (try fold(a, s, st)).find(st.ops[0].id).?);
+    s.slots = slots[capacity - 2 ..];
+    try t.expectError(error.TaskLimit, fold(a, s, st));
+    s.capacity = capacity;
     s.slots = slots[0..3];
     slots[1].id = "bg-70000-1-1";
     slots[1].state = .staged;

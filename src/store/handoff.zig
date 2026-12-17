@@ -86,7 +86,7 @@ fn write(a: A, io: Io, dir: Io.Dir, ops: task.Staging) !void {
 const index_name = "notices.idx";
 const page_size = 100;
 const Options = struct {
-    capacity: u32 = task.capacity,
+    policy: task.Policy = .{},
     results: []const m.BackgroundResult = &.{},
     starts: []const Text = &.{},
 };
@@ -190,7 +190,8 @@ pub fn create(a: A, io: Io, parent: Io.Dir, epoch: m.Epoch, call: u16, remaining
         .tx = &tx,
         .epoch = @backingInt(epoch),
         .call = call,
-        .capacity = opts.capacity,
+        .capacity = opts.policy.limit(),
+        .configured = opts.policy.max_tasks != 0,
         .remaining_ops = remaining,
         .slots = slots,
     };
@@ -266,7 +267,7 @@ pub fn seal(h: Handoff, a: A) !Accepted {
 }
 
 /// Return true only for a staged watch. Stdout is part of the locked transaction.
-pub fn cli(a: A, io: Io, env: *const std.process.Environ.Map, args: []const Text, out: *Io.Writer) !bool {
+pub fn cli(a: A, io: Io, env: *const std.process.Environ.Map, args: []const Text, out: *Io.Writer, cap: ?*u32) !bool {
     const state_path = env.get("HANU_TASK_STATE") orelse return error.TaskUnavailable;
     const staging_path = env.get("HANU_TASK_STAGING") orelse return error.TaskUnavailable;
     const absolute = std.mem.cutSuffix(u8, state_path, "/" ++ state_name) orelse return error.TaskUnavailable;
@@ -330,6 +331,10 @@ pub fn cli(a: A, io: Io, env: *const std.process.Environ.Map, args: []const Text
         try out.flush();
         return false;
     };
+    if (op.op == .watch and t.slots.count() >= s.capacity) {
+        if (cap) |value| value.* = if (s.configured) s.capacity else 0;
+        return error.MaxTasks;
+    }
     ops.ops = try std.mem.concat(a, task.Op, &.{ ops.ops, &.{op} });
     var after = try task.fold(a, s, ops);
     defer after.deinit(a);
@@ -382,14 +387,14 @@ test "S1 ls pages occupied slots and notice facts without spending operations" {
     try env.put("HANU_TASK_STATE", h.state_path);
     try env.put("HANU_TASK_STAGING", h.staging_path);
     var out: Io.Writer.Allocating = .init(a);
-    try t.expect(!try cli(a, t.io, &env, &.{"ls"}, &out.writer));
+    try t.expect(!try cli(a, t.io, &env, &.{"ls"}, &out.writer, null));
     const page = (try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), .{})).object;
     try t.expectEqual(100, page.get("slots").?.array.items.len);
     try t.expectEqual(100, page.get("running").?.integer);
     try t.expectEqual(101, page.get("occupied").?.integer);
     try t.expectEqual(100, page.get("next_cursor").?.integer);
     var last: Io.Writer.Allocating = .init(a);
-    try t.expect(!try cli(a, t.io, &env, &.{ "ls", "--cursor", "100" }, &last.writer));
+    try t.expect(!try cli(a, t.io, &env, &.{ "ls", "--cursor", "100" }, &last.writer, null));
     const tail = (try std.json.parseFromSliceLeaky(std.json.Value, a, last.written(), .{})).object;
     try t.expectEqual(1, tail.get("slots").?.array.items.len);
     const notices = tail.get("notices").?.array.items;
@@ -400,9 +405,9 @@ test "S1 ls pages occupied slots and notice facts without spending operations" {
     try t.expectEqualStrings("start", notices[1].object.get("kind").?.string);
     try t.expectEqual(64, tail.get("remaining_ops").?.integer);
     try t.expect(tail.get("next_cursor").? == .null);
-    try t.expectError(error.InvalidTask, cli(a, t.io, &env, &.{ "ls", "--cursor", "104" }, &last.writer));
+    try t.expectError(error.InvalidTask, cli(a, t.io, &env, &.{ "ls", "--cursor", "104" }, &last.writer, null));
     var broken = Io.Writer.fixed(&.{});
-    try t.expectError(error.WriteFailed, cli(a, t.io, &env, &.{ "watch", "--timeout-s", "1", "--", "true" }, &broken));
+    try t.expectError(error.WriteFailed, cli(a, t.io, &env, &.{ "watch", "--timeout-s", "1", "--", "true" }, &broken, null));
     try t.expectEqual(0, (try h.seal(a)).ops.len);
 }
 

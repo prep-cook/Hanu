@@ -34,7 +34,7 @@ pub const PendingBg = struct {
 };
 
 pub const Registration = struct { slot: u32, id: []const u8, timeout_s: u32, command_hash: m.BlobHash };
-pub const Delta = struct { new: []const Registration = &.{}, cancel: []const u32 = &.{} };
+pub const Delta = struct { limit: u32 = m.task.capacity, new: []const Registration = &.{}, cancel: []const u32 = &.{} };
 pub const Settlement = struct { token: m.task.Token, result: m.BackgroundResult };
 
 pub const Fork = struct { session: []const u8 };
@@ -1435,7 +1435,7 @@ fn plan(s: *Session, a: A, delta: Delta, nodes: []const m.EventNode) ![]const Pe
     if (delta.new.len == 0 and delta.cancel.len == 0) return s.meta.pending_bg;
     const old = s.meta.pending_bg;
     if (nodes[nodes.len - 1].kind != .tool_exec or s.meta.role != .advisor or !m.task.validBranch(s.meta.branch)) return error.InvalidTask;
-    if (delta.new.len > m.task.max_batch or delta.new.len > m.task.capacity - old.len or delta.cancel.len > m.task.max_batch - delta.new.len) return error.InvalidTask;
+    if (delta.new.len > m.task.max_batch or delta.new.len > @min(m.task.capacity, delta.limit) -| old.len or delta.cancel.len > m.task.max_batch - delta.new.len) return error.InvalidTask;
     const pending = try a.alloc(PendingBg, old.len + delta.new.len);
     @memcpy(pending[0..old.len], old);
     try cancelSlots(pending[0..old.len], delta.cancel);

@@ -418,6 +418,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     const ledger_path = try run_dir.realPathFileAlloc(io, ".", a);
     errdefer a.free(ledger_path);
     var slots = try bg.Set.restore(a, session.meta.pending_bg);
+    slots.limit = opts.background.limit();
     errdefer slots.deinit();
     const link = try tr.Session.init(a, io, conn);
     return .{
@@ -906,7 +907,7 @@ fn executeCalls(r: *Runtime, a: A, b: *Batch, key: Mail.Key) !void {
         var env: [5 + child.entries.len]m.EnvEntry = undefined;
         env[0] = .{ .key = "HANU_CONTEXT_FILE", .value = draft };
         env[1] = .{ .key = "HANU_TODO_FILE", .value = try std.fs.path.join(a, &.{ std.fs.path.dirname(draft).?, todo_file }) };
-        const handoff = if (r.opts.canTask() and !b.plan.inhibit) try Store.Handoff.create(tmp, r.io, r.session.working, b.guard.epoch, @intCast(index), b.plan.remaining, try r.table(tmp), .{ .capacity = m.task.capacity, .results = b.guard.snapshot.background, .starts = b.starts }) else null;
+        const handoff = if (r.opts.canTask() and !b.plan.inhibit) try Store.Handoff.create(tmp, r.io, r.session.working, b.guard.epoch, @intCast(index), b.plan.remaining, try r.table(tmp), .{ .policy = r.opts.background, .results = b.guard.snapshot.background, .starts = b.starts }) else null;
         defer if (handoff) |h| h.close();
         if (handoff) |h| {
             env[2] = .{ .key = "HANU_TASK_STATE", .value = h.state_path };
@@ -4083,8 +4084,8 @@ const TaskTrace = struct {
         try env.put("HANU_TASK_STATE", h.state_path);
         try env.put("HANU_TASK_STAGING", h.staging_path);
         var out: Io.Writer.Allocating = .init(a);
-        if (cancel) |id| _ = try taskCli(a, r.io, &env, &.{ "cancel", try id.text(a) }, &out.writer);
-        if (watch) |cmd| _ = try taskCli(a, r.io, &env, &.{ "watch", "--timeout-s", "60", "--", cmd }, &out.writer);
+        if (cancel) |id| _ = try taskCli(a, r.io, &env, &.{ "cancel", try id.text(a) }, &out.writer, null);
+        if (watch) |cmd| _ = try taskCli(a, r.io, &env, &.{ "watch", "--timeout-s", "60", "--", cmd }, &out.writer, null);
         _ = try r.accept(a, batch, h, .{ .call_id = "bash", .exit_code = 0 }, "/");
     }
 };

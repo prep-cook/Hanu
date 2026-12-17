@@ -65,6 +65,7 @@ pub const Set = struct {
             return compare(x, y);
         }
     }.order) = .empty,
+    limit: u32 = task.capacity,
     high: u32 = 0,
     unknown: usize = 0,
     joined: usize = 0,
@@ -92,7 +93,7 @@ pub const Set = struct {
         set.ids.deinit(set.a);
         set.order.deinit(set.a);
         set.holes.deinit(set.a);
-        set.* = .{ .a = set.a, .version = set.version + 1 };
+        set.* = .{ .a = set.a, .limit = set.limit, .version = set.version + 1 };
     }
 
     pub fn get(set: *const Set, i: u32) ?*Slot {
@@ -106,7 +107,7 @@ pub const Set = struct {
     pub fn add(set: *Set, store: *Store, op: task.Op, shell: m.ShellSnapshot, cwd: Text) !u32 {
         if (set.unknown != 0) return error.EffectsUnknown;
         const i = set.holes.peek() orelse set.high;
-        if (i >= task.capacity) return error.TaskLimit;
+        if (set.entries.count() >= set.limit or i >= task.capacity) return error.TaskLimit;
         const id = try task.Id.parse(op.id);
         if (set.ids.contains(id)) return error.InvalidTask;
         // Retirement, including rollback after a failed commit, cannot allocate.
@@ -185,7 +186,7 @@ pub const Plan = struct {
             const s = set.get(i).?;
             dst.* = .{ .slot = i, .id = s.id, .timeout_s = s.spec.timeout_s, .command_hash = m.BlobHash.of(s.spec.command) };
         }
-        return .{ .cancel = p.cancel.items, .new = buf };
+        return .{ .limit = set.limit, .cancel = p.cancel.items, .new = buf };
     }
 
     /// Apply only operations issued in this call. Human revocations made while
