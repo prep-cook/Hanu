@@ -247,8 +247,18 @@ def roles(mode):
         assert 'fixture-only' not in status.stdout + status.stderr
         assert set(sessions.glob('*/*/session.jsonl')) == journals
         assert len(status.stdout.splitlines()) == 4
-        with Terminal('empty-' + mode, ['agent']):
+        credentials = prompt.with_name('credentials')
+        record = dict(api='responses', base=lab.base_url, key=os.environ.pop('HANU_API_KEY'))
+        credentials.write_text(json.dumps(dict(version=1, providers=dict(responses=record))))
+        credentials.chmod(0o600)
+        status = invoke(os.environ, 'status')
+        assert 'Key: saved (Responses)' in status.stdout
+        assert 'fixture-only' not in status.stdout + status.stderr
+        with Terminal('empty-' + mode, ['agent']) as terminal:
             assert not lab.wires
+        assert b'fixture-only' not in terminal.raw
+        credentials.unlink()
+        os.environ['HANU_API_KEY'] = record['key']
         assert not lab.wires and lab.gets == lab.posts == 0
         sid = run('agent', 'agent', '-p', 'x')
         agent = wire(sid, 'x')

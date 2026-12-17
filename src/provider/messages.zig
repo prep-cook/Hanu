@@ -238,7 +238,7 @@ pub const Stream = struct {
     scratch: std.heap.ArenaAllocator,
     producer: common.Producer,
     probe: bool = false,
-    redact_key: Text = "",
+    secrets: common.Secrets = .{},
     bytes: usize = 0,
     seen: bool = false,
     finished: bool = false,
@@ -412,7 +412,7 @@ pub const Stream = struct {
                     .code = fault.code,
                     .status = fault.status,
                     .incomplete = false,
-                    .excerpt = .fromMessage(detail.get("message") orelse .null, s.redact_key),
+                    .excerpt = .fromMessage(detail.get("message") orelse .null, s.secrets),
                 } };
             },
             .message_start => {

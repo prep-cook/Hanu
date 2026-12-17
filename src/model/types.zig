@@ -67,7 +67,7 @@ pub const ShellSnapshot = struct { cwd: []const u8, env_delta: []const EnvEntry 
 pub fn reservedEnv(key: []const u8, private: []const []const u8) bool {
     for (private) |name| if (std.mem.eql(u8, key, name)) return true;
     for ([_][]const u8{ "HANU_TASK_", "HANU_AGENT_", "HANU_MAX_" }) |prefix| if (std.mem.startsWith(u8, key, prefix)) return true;
-    for ([_][]const u8{ "HANU_WORKER_KEY", "HANU_API_KEY_ENV", "HANU_CONTEXT_FILE", "HANU_TODO_FILE", "HANU_NOTE_FILE", "HANU_TIMEOUT", "HANU_HARD_LIMITS" }) |name| if (std.mem.eql(u8, key, name)) return true;
+    for ([_][]const u8{ "HANU_WORKER_KEY", "HANU_API_KEY_ENV", "HANU_EXTRA_HEADERS", "HANU_CONTEXT_FILE", "HANU_TODO_FILE", "HANU_NOTE_FILE", "HANU_TIMEOUT", "HANU_HARD_LIMITS" }) |name| if (std.mem.eql(u8, key, name)) return true;
     return false;
 }
 

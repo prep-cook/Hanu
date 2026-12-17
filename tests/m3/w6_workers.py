@@ -14,12 +14,15 @@ class WorkerGateway(Gateway):
 
     def exchange(self, body, ws, conn):
         key = 'worker-fixture' if body['model'] == 'worker' else 'fixture-only'
+        if 'HANU_EXTRA_HEADERS' in os.environ:
+            expected = None if body['model'] == 'worker' else 'private-proxy'
+            assert self.headers.get('x-route') == expected
         assert self.headers.get_all('Authorization') == ['Bearer ' + key]
         return super().exchange(body, ws, conn)
 
 
 # Check names and values locally. Never return the environment to the model.
-clean = '''python3 -c 'import os; assert not {"HANU_API_KEY", "SOURCE"}.intersection(os.environ); assert "fixture-only" not in os.environ.values()' '''
+clean = '''python3 -c 'import os; assert not {"HANU_API_KEY", "HANU_EXTRA_HEADERS", "SOURCE"}.intersection(os.environ); assert "fixture-"+"only" not in os.environ.values()' '''
 skip = '''[[ -z ${HANU_WORKER_KEY+x}${HANU_API_KEY_ENV+x} ]] || exit 1
 out=$(hanu -p nested 2>&1); [[ $? == 77 && $out == SKIP:* ]] && echo skipped'''
 
@@ -52,6 +55,12 @@ price = {'price': {'input': 1, 'output': 1}}
 (project / '.hanu/models.json').write_text(json.dumps({'version': 1, 'models': {'fixture': price, 'worker': price}}))
 with Lab('worker', reply, mode='sse', retry={'enabled': False}) as lab:
     lab.srv.RequestHandlerClass = WorkerGateway
+    path = pathlib.Path.home() / '.config/hanu/credentials'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = dict(api='responses', base=lab.base_url, key=os.environ.pop('HANU_API_KEY'))
+    path.write_text(json.dumps(dict(version=1, providers=dict(responses=record))))
+    path.chmod(0o600)
+    os.environ['HANU_EXTRA_HEADERS'] = '{"x-route":"private-proxy"}'
     os.environ['HANU_WORKER_API_KEY_ENV'] = 'SOURCE'
     args = ['--json-events', '-p', 'parent']
     for value in (None, '', 'fixture-only'):
@@ -78,6 +87,13 @@ with Lab('worker', reply, mode='sse', retry={'enabled': False}) as lab:
         error, = lab.cli(*args, '--hard-limits', code=3)
         assert error['start_error']['code'] == 'BudgetExhausted' and len(lab.wires) == 4
         del os.environ[name]
+    del os.environ['HANU_EXTRA_HEADERS']
+    os.environ['HANU_API_KEY'] = record['key']
+    path.unlink()
+    for artifact in pathlib.Path('/tmp/data').rglob('*'):
+        if artifact.is_file():
+            data = artifact.read_bytes()
+            assert b'private-proxy' not in data and b'fixture-only' not in data
 
 
 def hard(body, i, conn):

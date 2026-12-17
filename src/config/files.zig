@@ -36,7 +36,33 @@ pub fn owned(fd: posix.fd_t) bool {
     return std.c.fstat(fd, &st) == 0 and st.uid == std.c.geteuid();
 }
 
-pub const Access = enum { project, user, cache };
+pub const Access = enum { project, user, cache, credentials };
+
+/// Resolve system aliases through HOME, never below it. Never create HOME.
+pub fn credentialDirectory(io: Io, home: []const u8, create: bool) !Io.Dir {
+    if (!Io.Dir.path.isAbsolute(home)) return error.MissingHome;
+    var parts = std.mem.tokenizeScalar(u8, home, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return error.UnsafePath;
+    }
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try Io.Dir.realPathFileAbsolute(io, home, &buf);
+    const dir = try Io.Dir.openDirAbsolute(io, buf[0..len], .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(io);
+    try checkDir(io, dir, .user, null);
+    const child = try directory(io, dir, .{ .relative = ".config/hanu" }, create, null);
+    errdefer child.close(io);
+    try checkDir(io, child, .user, null);
+    return child;
+}
+
+fn checkCredentialFile(io: Io, file: Io.File) !void {
+    const st = try file.stat(io);
+    if (st.kind != .file or st.nlink != 1 or !owned(file.handle)) return error.UnsafeFile;
+    const mode = st.permissions.toMode() & 0o7777;
+    if (mode & 0o044 != 0) return error.ReadableCredentials;
+    if (mode != 0o600) return error.UnsafeFile;
+}
 
 fn reject(reason: ?*?[]const u8, text: []const u8, err: anytype) @TypeOf(err) {
     if (reason) |out| out.* = text;
@@ -59,6 +85,10 @@ pub fn regular(io: Io, dir: Io.Dir, path: []const u8, access: Access, mode_flag:
     }, 0);
     const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     errdefer file.close(io);
+    if (access == .credentials) {
+        try checkCredentialFile(io, file);
+        return file;
+    }
     const st = try file.stat(io);
     const mode = st.permissions.toMode();
     if (st.kind != .file) return reject(reason, "not a regular file", error.UnsafeFile);
@@ -76,6 +106,7 @@ pub fn read(a: std.mem.Allocator, io: Io, dir: Io.Dir, path: []const u8, access:
     if (st.size > limit) return error.FileTooLarge;
     const bytes = try a.alloc(u8, @intCast(st.size));
     const n = try file.readPositionalAll(io, bytes, 0);
+    if (access == .credentials) try checkCredentialFile(io, file);
     const end = try file.stat(io);
     if (n != bytes.len or end.size != st.size or !std.meta.eql(st.ctime, end.ctime)) return error.FileChanged;
     return bytes;
@@ -154,7 +185,10 @@ pub fn publish(a: A, io: Io, project: Io.Dir, writes: Writes, completed: *Comple
         const w = writes.get(dest) orelse continue;
         if (w.bytes.len > w.limit) return error.FileTooLarge;
         const name = @tagName(dest);
-        const dir = try directory(io, project, w.path, true, null);
+        const dir = if (dest == .credentials) blk: {
+            if (w.access != .credentials or !std.mem.eql(u8, w.path.relative, ".config/hanu")) return error.UnsafePath;
+            break :blk try credentialDirectory(io, w.path.root, true);
+        } else try directory(io, project, w.path, true, null);
         errdefer dir.close(io);
         try checkDir(io, dir, w.access, null);
         const guard = try lock(io, dir, try a.print("{s}.lock", .{name}));
@@ -162,6 +196,7 @@ pub fn publish(a: A, io: Io, project: Io.Dir, writes: Writes, completed: *Comple
         try checkOriginal(a, io, dir, name, w);
         var tmp = try dir.createFileAtomic(io, name, .{ .replace = true, .permissions = private });
         errdefer tmp.deinit(io);
+        if (dest == .credentials) try checkCredentialFile(io, tmp.file);
         try tmp.file.writeStreamingAll(io, w.bytes);
         try tmp.file.sync(io);
         pending.set(dest, .{ .dir = dir, .guard = guard, .tmp = tmp });
@@ -170,8 +205,79 @@ pub fn publish(a: A, io: Io, project: Io.Dir, writes: Writes, completed: *Comple
         const p = if (pending.getPtr(dest).*) |*p| p else continue;
         const w = writes.get(dest).?;
         try checkOriginal(a, io, p.dir, @tagName(dest), w);
+        if (dest == .credentials) {
+            try checkDir(io, p.dir, .user, null);
+            try checkCredentialFile(io, p.tmp.file);
+        }
         if (w.original == null) try p.tmp.link(io) else try p.tmp.replace(io);
         completed.insert(dest);
         try syncDir(p.dir);
     }
+}
+
+test "credentialDirectory accepts symlinks at HOME and above it" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    try tmp.dir.createDirPath(t.io, "real/home");
+    try tmp.dir.symLink(t.io, "real", "ancestor", .{ .is_directory = true });
+    try tmp.dir.symLink(t.io, "real/home", "alias", .{ .is_directory = true });
+    const alias = try t.allocator.print("{s}/alias", .{root});
+    defer t.allocator.free(alias);
+    const nested = try t.allocator.print("{s}/ancestor/home", .{root});
+    defer t.allocator.free(nested);
+    const dir = try credentialDirectory(t.io, alias, true);
+    dir.close(t.io);
+    const reopened = try credentialDirectory(t.io, nested, false);
+    reopened.close(t.io);
+}
+
+test "credentialDirectory refuses symlinks at .config and .config/hanu" {
+    const t = std.testing;
+    for ([_]Text{ ".config", ".config/hanu" }) |path| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+        defer t.allocator.free(home);
+        try tmp.dir.createDirPath(t.io, ".config/hanu");
+        const target = try t.allocator.print("{s}.real", .{path});
+        defer t.allocator.free(target);
+        try tmp.dir.rename(path, tmp.dir, target, t.io);
+        try tmp.dir.symLink(t.io, Io.Dir.path.basename(target), path, .{ .is_directory = true });
+        const dir = credentialDirectory(t.io, home, false) catch |err| switch (err) {
+            error.NotDir, error.SymLinkLoop => continue,
+            else => return err,
+        };
+        dir.close(t.io);
+        return error.FollowedSymlink;
+    }
+}
+
+test "regular refuses a symlink to a private credentials file" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "target", .{ .permissions = private });
+    defer file.close(t.io);
+    try checkCredentialFile(t.io, file);
+    try tmp.dir.symLink(t.io, "target", "credentials", .{});
+    try t.expectError(error.SymLinkLoop, regular(t.io, tmp.dir, "credentials", .credentials, .RDONLY, null));
+}
+
+test "checkCredentialFile refuses group or world reads and multiple links" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "credentials", .{ .permissions = private });
+    defer file.close(t.io);
+    try checkCredentialFile(t.io, file);
+    for ([_]posix.mode_t{ 0o640, 0o604 }) |mode| {
+        try file.setPermissions(t.io, .fromMode(mode));
+        try t.expectError(error.ReadableCredentials, checkCredentialFile(t.io, file));
+    }
+    try file.setPermissions(t.io, private);
+    try tmp.dir.hardLink("credentials", tmp.dir, "second", t.io, .{});
+    try t.expectError(error.UnsafeFile, checkCredentialFile(t.io, file));
 }

@@ -10,6 +10,22 @@
 
 启动或恢复 agent 会话时，Hanu 从启动目录向上查找最近的 `AGENTS.md`，最多读取 32 KiB 加入模型提示词。查找到 Git 工作树根目录为止；不在 Git 工作树内时到文件系统根目录为止。Advisor 不查找该文件。
 
+## 检查网关密钥
+
+执行 `hanu status` 可查看下次启动时使用的密钥来源，不会连接网关。`Key: env NAME` 表示密钥来自变量 `NAME`。Hanu 按 `--api-key-env`、`HANU_API_KEY_ENV`、用户配置中的 `api_key_env`、默认值 `HANU_API_KEY` 的顺序选定一个变量名。变量值非空但无效时，Hanu 停止启动。
+
+如果变量未设置或值为空，Hanu 会检查 `$HOME/.config/hanu/credentials`。设置 `XDG_CONFIG_HOME` 不会改变这个路径。例如，`Key: saved (GLM)` 表示已保存的 GLM 密钥与所选 API、`profile` 和最终生效的基础 URL（含代理路径）匹配。如果看到 `Key: none`，请检查用户模型目录中的模型设置，以及是否有其他设置覆盖了基础 URL。项目不能把已保存的密钥发往其他地址，也不能改用其他服务商的密钥。
+
+Hanu 只解析一次 `$HOME`，因此 `$HOME` 本身或任一上级目录都可以是符号链接。如果 `$HOME` 下的 `.config`、`hanu` 或 `credentials` 是符号链接，Hanu 就拒绝读取或保存密钥。
+
+凭据文件以**明文**保存密钥。以你的身份运行的 Bash 和 MCP 程序都能读取它。该文件必须是你所有的普通文件，硬链接数为 1。如果 Hanu 提示组或其他用户有读权限，请执行：
+
+```sh
+chmod 600 "$HOME/.config/hanu/credentials"
+```
+
+Hanu 不自动修复凭据文件。环境变量中的有效密钥仍可使用。嵌套的 worker 和 Artificial Analysis 只使用环境变量中的密钥。通过 HTTP 发送密钥前，Hanu 会发出警告，即使目标是回环地址。访问远程网关时请使用 HTTPS。Hanu 会隐藏服务商错误消息中的当前密钥和非空的额外请求头值。
+
 ## 限制 Advisor 后台任务数
 
 在目标项目目录中执行 `hanu config set background.max_tasks 3`，再用 `hanu config get background.max_tasks` 确认生效值。项目配置可覆盖用户配置。启动交互式 Advisor 并使用 Responses 后，已有三个任务占用槽时，第四次注册会返回 `background.max_tasks=3 reached`，不会排队。`/bg ls` 显示占用数和运行数。

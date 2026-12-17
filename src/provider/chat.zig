@@ -282,7 +282,7 @@ const Finish = enum { stop, tool_calls, length, model_context_window_exceeded, a
 
 pub const Stream = struct {
     arena: A,
-    redact_key: []const u8 = "",
+    secrets: common.Secrets = .{},
     scratch: std.heap.ArenaAllocator,
     producer: common.Producer,
     profile: Profile,
@@ -425,7 +425,7 @@ pub const Stream = struct {
                 .incomplete = s.refused,
                 .code = fault.classify(),
                 .status = fault.status orelse std.math.cast(u16, status) orelse 0,
-                .excerpt = .fromMessage(fault.message, s.redact_key),
+                .excerpt = .fromMessage(fault.message, s.secrets),
             } };
         }
         if (choice == null) return if (report != .null) .none else .ignored;
