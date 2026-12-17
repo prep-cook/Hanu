@@ -370,12 +370,13 @@ pub const live_lines = 3;
 pub const queued_shown = 2;
 
 /// Show the first two queued calls of a run; fold the rest into one row.
-pub fn foldQueued(blocks: []Block) void {
+/// The Ctrl+O view shows them all.
+pub fn foldQueued(blocks: []Block, fold: Fold) void {
     var run: usize = 0;
     for (blocks, 0..) |*b, i| {
         b.hidden = false;
         b.more = 0;
-        if (b.kind != .bash or b.state != .queued or b.dropped) {
+        if (fold == .expanded or b.kind != .bash or b.state != .queued or b.dropped) {
             run = 0;
             continue;
         }
@@ -866,17 +867,22 @@ pub fn layout(b: *Block, c: Ctx, width: u16, cwd: []const u8) !void {
 }
 
 /// Whether `⎿ $ cmd` rows follow the title: under a description, and in the
-/// Ctrl+O view whenever the title cuts the command.
+/// Ctrl+O view whenever the title cuts or rewrites the command.
 fn commandShown(b: *const Block, c: Ctx) bool {
     if (b.description.len != 0) return true;
-    return (b.expanded or c.fold == .expanded) and mem.endsWith(u8, b.preview.items, kit.glyph.ellipsis);
+    return viewed(b, c) and !mem.eql(u8, b.preview.items, b.cmd);
+}
+
+/// Shown in full: in the Ctrl+O view, or marked expanded.
+fn viewed(b: *const Block, c: Ctx) bool {
+    return b.expanded or c.fold == .expanded;
 }
 
 /// Rows of the command under the title: the first three, all in the Ctrl+O view.
 fn commandRows(b: *const Block, c: Ctx) usize {
     if (!commandShown(b, c)) return 0;
     const n = docLines(&b.cmd_doc);
-    return if (b.expanded or c.fold == .expanded) n else @min(n, cmd_lines);
+    return if (viewed(b, c)) n else @min(n, cmd_lines);
 }
 
 fn thoughtOpen(b: *const Block, c: Ctx) bool {
@@ -912,7 +918,7 @@ pub fn rows(b: *const Block, c: Ctx) !usize {
         .hidden => return 0,
         .head, .member => return groupRows(b, c),
     }
-    if (b.kind == .bash and (try compact(b, c) != null or b.state == .queued)) return 1;
+    if (b.kind == .bash and (try compact(b, c) != null or (b.state == .queued and !viewed(b, c)))) return 1;
     return top(b) + try bodyCount(b, c) + 1;
 }
 
@@ -1527,4 +1533,25 @@ test "the group line fits 60 and 120 columns in every language" {
         try t.expect(theme.width(line) <= cols);
         try t.expectEqual(open, mem.find(u8, line, text.expand) == null);
     };
+}
+
+test "the Ctrl+O view shows the literal command under a title that cuts or rewrites it" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    const expanded: Ctx = .{ .gpa = a, .a = a, .pal = pal, .home = "/home/me", .fold = .expanded };
+    var b = try testBash(a, "sed -n '1,9p' /home/me/repository/x", .ok, 2);
+    b.base = "/home/me/repo";
+    const want = [_][]const u8{ "● Bash(read '1,9p' ~/repository/x)", "  ⎿  $ sed -n '1,9p' /home/me/repository/x", "     row-1", "     row-2", "" };
+    const cell = try render(a, &b, expanded, 60);
+    try t.expectEqual(want.len, cell.len);
+    for (want, cell) |line, got| try t.expectEqualStrings(line, got);
+    // Outside the viewer the title alone stands for the command.
+    b.preview_cols = null;
+    try t.expectEqualStrings("  ⎿  row-1", (try render(a, &b, .{ .gpa = a, .a = a, .pal = pal, .home = "/home/me" }, 60))[1]);
+    // A command the title shows whole gets no second row.
+    var plain = try testBash(a, "ls", .ok, 1);
+    try t.expectEqualStrings("  ⎿  row-1", (try render(a, &plain, expanded, 60))[1]);
 }

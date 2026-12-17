@@ -1167,7 +1167,7 @@ fn liveCells(s: *View, a: A, win: v.Window, tick: i64) !u16 {
     s.holdHint(tick);
     const w = theme.strip(win, 0, win.width -| 1);
     const blocks = s.blocks.items[@min(s.commit.block, s.blocks.items.len)..];
-    cells.foldQueued(blocks);
+    cells.foldQueued(blocks, .live);
     var total: usize = 0;
     for (blocks) |*b| {
         try cells.layout(b, c, w.width, s.cwd.items);
@@ -1583,7 +1583,7 @@ fn measure(s: *View, a: A, width: u16, tick: i64) !usize {
     var total: usize = 0;
     const c = s.cellCtx(a, tick);
     s.regroup(s.fold);
-    cells.foldQueued(s.blocks.items);
+    cells.foldQueued(s.blocks.items, s.fold);
     for (s.blocks.items) |*b| {
         // A /resume preview laid out off the TTY thread stops here when replaced.
         try s.io.checkCancel();
@@ -4412,4 +4412,27 @@ test "an open group keeps each failed call's label and tail while the next call 
     const want = [_][]const u8{ "● Running 2 shell commands… · 1 failed", "  ⎿  $ make · exit 2", "     e1", "     e2", "  ⎿  $ sleep 60", "     tick", "" };
     try t.expectEqual(want.len, got.len);
     for (want, got) |line, row| try t.expectEqualStrings(line, row);
+}
+
+test "the Ctrl+O view shows every queued call" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try ui.update(.{ .tool_call = .{ .call_id = "r", .args = .{ .command = "sleep 9" } } });
+    try ui.update(.{ .tool_started = "r" });
+    for ([_][]const u8{ "q0", "q1", "q2", "q3" }) |id| try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = try a.print("true {s}", .{id}) } } });
+    ui.fold = .expanded;
+    const w = try testWindow(a, 60, 30);
+    try ui.transcript(a, w, 0);
+    var queued: usize = 0;
+    for (0..30) |y| {
+        const text = try rowText(a, w, @intCast(y));
+        queued += @intFromBool(mem.startsWith(u8, text, "○ Bash(true q"));
+        try t.expect(mem.find(u8, text, "queued") == null);
+    }
+    try t.expectEqual(4, queued);
 }
