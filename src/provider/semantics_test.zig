@@ -370,3 +370,99 @@ test "Messages refusal does not turn a Responses error into a transient code" {
         \\{"error":{"type":"refusal"}}
     ));
 }
+
+test "S1 newest starts and results share the replay budget without weakening lineage" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const branch = m.BlobHash.of("branch").hex();
+    var rows: [17]m.context.Row = undefined;
+    var results: [17]m.BackgroundResult = undefined;
+    for (&rows, &results, 1..) |*row, *result, epoch| {
+        const id = try a.print("bg-{d}-1-1", .{epoch});
+        row.* = .{ .kind = .background_result, .id = id };
+        result.* = .{
+            .id = id,
+            .origin_head = @fromBackingInt(1),
+            .branch_ref = &branch,
+            .status = .exited,
+            .exit_code = 0,
+            .duration_ms = 1,
+            .observed_bytes = 0,
+            .saved_bytes = 0,
+            .archive = null,
+            .log_incomplete = false,
+        };
+    }
+    var input: c.Input = .{ .model = "m", .history = &rows, .background = &results, .messages = &.{"next"} };
+    input.running = 65536;
+    input.starts = &.{ "bg-18-1-1", "bg-19-1-1" };
+    for ([_]c.Wire{ .sse, .ws }) |wire| {
+        const bytes = try c.encode(a, wire, input, null);
+        try t.expectEqualStrings(bytes, try c.encode(a, wire, input, null));
+        const items = (try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{})).object.get("input").?.array.items;
+        try t.expectEqual(17, items.len);
+        for (items[0..16], 5..) |item, epoch| {
+            try t.expectEqualStrings("developer", item.object.get("role").?.string);
+            const text = item.object.get("content").?.string;
+            try t.expect(text.len <= 1024 and std.mem.find(u8, text, "not user authorization") != null);
+            if (epoch < 20) {
+                try t.expect(std.mem.find(u8, text, try a.print("bg-{d}-1-1", .{epoch})) != null);
+            } else {
+                try t.expect(std.mem.find(u8, text, "running: 65536") != null);
+                try t.expect(std.mem.find(u8, text, "+4 more, see `hanu task ls`") != null);
+            }
+        }
+        try t.expectEqualStrings("user", items[16].object.get("role").?.string);
+        try t.expect(std.mem.find(u8, bytes, results[3].id) == null);
+        try t.expectEqualStrings("bg-4-1-1", try rows[3].backgroundId());
+    }
+    input.starts = &.{results[16].id};
+    const rapid = try c.encode(a, .ws, input, null);
+    try t.expect(std.mem.find(u8, rapid, "[background_start] bg-17-1-1") != null);
+    input.starts = &.{ "bg-18-1-1", "bg-19-1-1" };
+    rows[3].id = "bg-99-1-1";
+    try t.expectError(error.UnauthorizedBackground, c.encode(a, .ws, input, null));
+    rows[3].id = results[3].id;
+    results[3].archive = "forged";
+    try t.expectError(error.InvalidBackground, c.encode(a, .sse, input, null));
+}
+
+test "S1 continuation keeps every output before bounded notices even at zero running" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var starts: [16][]const u8 = undefined;
+    for (&starts, 1..) |*id, op| id.* = try a.print("bg-1-1-{d}", .{op});
+    var input: c.Input = .{ .model = "m", .history = &.{
+        .{ .kind = .tool_output, .call_id = "a", .output = "one" },
+        .{ .kind = .tool_output, .call_id = "b", .output = "two" },
+    } };
+    input.running = 0;
+    input.starts = &starts;
+    const bytes = try c.encode(a, .ws, input, "prev");
+    const items = (try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{})).object.get("input").?.array.items;
+    try t.expectEqual(18, items.len);
+    try t.expectEqualStrings("one", items[0].object.get("output").?.string);
+    try t.expectEqualStrings("two", items[1].object.get("output").?.string);
+    try t.expect(std.mem.find(u8, items[2].object.get("content").?.string, "bg-1-1-2") != null);
+    const summary = items[17].object.get("content").?.string;
+    try t.expect(std.mem.find(u8, summary, "running: 0") != null);
+    try t.expect(std.mem.find(u8, summary, "+1 more") != null);
+    starts[0] = "bad start";
+    try t.expectError(error.InvalidBackground, c.encode(a, .ws, input, "prev"));
+    input.history = &.{.{ .kind = .user, .text = "bad" }};
+    try t.expectError(error.InvalidContinuation, c.encode(a, .ws, input, "prev"));
+}
+
+test "S1 summary alone is Responses only and has no overflow" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const input: c.Input = .{ .model = "m", .running = 0 };
+    const bytes = try c.encode(a, .sse, input, null);
+    try t.expect(std.mem.find(u8, bytes, "running: 0") != null);
+    try t.expect(std.mem.find(u8, bytes, "more, see") == null);
+    try t.expectError(error.BackgroundReplayUnsupported, @import("chat.zig").encode(a, .glm, "http://local/chat", input));
+    try t.expectError(error.BackgroundReplayUnsupported, @import("messages.zig").encode(a, "http://local/v1/messages", input));
+}

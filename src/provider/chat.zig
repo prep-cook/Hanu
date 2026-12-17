@@ -77,6 +77,7 @@ fn assistant(s: *Stream, row: m.context.Row, blobs: []const m.context.ResolvedBl
 /// Encode a closed projection followed by pending user messages. The stream inherits
 /// the same producer and preceding assistant as the request it will complete.
 pub fn encode(a: A, profile: Profile, endpoint: []const u8, in: common.Input) !Request {
+    if (in.running != null or in.starts.len != 0 or in.background.len != 0) return error.BackgroundReplayUnsupported;
     var stream: Stream = .{
         .arena = a,
         .scratch = .init(a),
