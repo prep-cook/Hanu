@@ -431,8 +431,8 @@ test "S1 newest starts and results share the replay budget without weakening lin
         try t.expectEqualStrings("bg-4-1-1", try rows[3].backgroundId());
     }
     input.starts = &.{.{ .id = results[16].id }};
-    const rapid = try c.encode(a, .ws, input, null);
-    try t.expect(std.mem.find(u8, rapid, "[background_start] bg-17-1-1") != null);
+    const with_starts = try c.encode(a, .ws, input, null);
+    try t.expect(std.mem.find(u8, with_starts, "[background_start] bg-17-1-1") != null);
     input.starts = &.{ .{ .id = "bg-18-1-1" }, .{ .id = "bg-19-1-1" } };
     results[16].cause = null;
     try t.expectError(error.InvalidBackground, c.encode(a, .ws, input, null));

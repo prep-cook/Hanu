@@ -247,9 +247,6 @@ pub const Slot = struct {
     child_env: ChildEnv = undefined,
     token: task.Token = undefined,
     start_ms: i64 = 0,
-    // Only the owner writes these, retaining the original stamp on publication failure.
-    completed_ms: i64 = 0,
-    completion_seq: u64 = 0,
     stop: exec.Cancellation = .init(false),
     future: ?Io.Future(void) = null,
     result: ?m.BackgroundResult = null,

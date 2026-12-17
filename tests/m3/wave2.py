@@ -85,7 +85,6 @@ def policy():
                 if cap:
                     assert f'background.max_tasks={cap} reached' in results[1]['output'], results
                     send(term, '/bg ls', f'background.max_tasks={cap} · running: {cap}'.encode())
-                    time.sleep(2.1)  # Do not trip the rapid-exit breaker.
                     release.touch()
                 else:
                     assert 'insufficient FD headroom: limit=64' in starts[0] and 'reserve=64' in starts[0], starts
@@ -112,7 +111,6 @@ hanu task ls 2>&1 && exit 17
 export TEST_EXPORT=dirty
 cd ..
 : > start-$1
-sleep 2.1  # Test coalescing, not the rapid-exit breaker.
 while [[ ! -f finish ]]; do sleep .03; done
 printf OUTPUT_SENTINEL-$1
 ''')

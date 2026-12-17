@@ -802,9 +802,7 @@ pub fn update(s: *View, e: rt.Report) !void {
                     if (b.issue()) |i| issues.getPtr(i).* += 1;
                 }
                 if (st.done.msg) |msg| {
-                    for ([_][]const u8{ m.task.paused, m.task.rapid }) |pause| {
-                        if (mem.startsWith(u8, msg, pause)) try s.done_msg.appendSlice(s.a, pause);
-                    }
+                    if (mem.startsWith(u8, msg, m.task.paused)) try s.done_msg.appendSlice(s.a, m.task.paused);
                 }
                 for (std.enums.values(Issue)) |issue| {
                     const n = issues.get(issue);

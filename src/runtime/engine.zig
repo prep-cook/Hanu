@@ -283,50 +283,6 @@ const Batch = struct {
 pub const Origin = Store.Origin;
 const WakeHint = struct { control: u64, head: m.NodeId, last_id: m.BlobHash };
 
-const RapidWindow = struct {
-    const Exit = struct {
-        id: m.BlobHash,
-        ms: i64,
-        seq: u64,
-        duration_ms: u64,
-        status: @FieldType(m.BackgroundResult, "status"),
-
-        fn earlier(_: void, x: Exit, y: Exit) bool {
-            if (x.ms != y.ms) return x.ms < y.ms;
-            if (x.seq != y.seq) return x.seq < y.seq;
-            return std.mem.lessThan(u8, &x.id.digest, &y.id.digest);
-        }
-    };
-
-    cycle_watermark: u64 = 0,
-    recent: [3]Exit = undefined,
-    len: usize = 0,
-
-    fn reset(w: *RapidWindow, watermark: u64) void {
-        w.* = .{ .cycle_watermark = watermark };
-    }
-
-    fn feed(w: *RapidWindow, batch: []Exit) bool {
-        std.mem.sort(Exit, batch, {}, Exit.earlier);
-        next: for (batch) |e| {
-            if (e.seq <= w.cycle_watermark or e.status == .cancelled) continue;
-            if (e.status != .spawn_failed and e.duration_ms > 2000) continue;
-            for (w.recent[0..w.len]) |old| if (old.id.eql(e.id)) continue :next;
-            // A delayed notification cannot evict a newer completion.
-            if (w.len == w.recent.len) {
-                if (Exit.earlier({}, e, w.recent[0])) continue;
-                w.recent[0] = e;
-            } else {
-                w.recent[w.len] = e;
-                w.len += 1;
-            }
-            std.mem.sort(Exit, w.recent[0..w.len], {}, Exit.earlier);
-            if (w.len == 3 and w.recent[2].ms - w.recent[0].ms <= 10_000) return true;
-        }
-        return false;
-    }
-};
-
 const Target = struct { head: m.NodeId, branch: []const u8, action: m.Action };
 
 io: Io,
@@ -349,7 +305,6 @@ planning: ?*bg.Plan = null,
 control_generation: u64 = 1,
 armed: bool = false,
 pending_wake: ?WakeHint = null,
-rapid: RapidWindow = .{},
 slot_generation: u64 = 0,
 epoch: m.Epoch = .initial,
 fence: tr.Fence = .{},
@@ -1155,7 +1110,6 @@ fn disarm(r: *Runtime) void {
 }
 
 pub fn pauseReason(r: *const Runtime) ?[]const u8 {
-    if (r.session.meta.auto_tripped) return m.task.rapid;
     if (r.session.meta.auto_used >= m.task.auto_limit) return m.task.paused;
     return null;
 }
@@ -1474,7 +1428,6 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
                         return err;
                     };
                     if (committed.reset_auto) {
-                        r.rapid.reset(r.queue.watermark(r.io));
                         r.armed = r.opts.canTask();
                     }
                     r.activate(&batch.plan, committed.head);
@@ -1685,10 +1638,7 @@ fn accept(r: *Runtime, a: A, b: *Batch, h: Store.Handoff, result: m.ToolExec, cw
     if (b.plan.inhibit) return "task operations discarded: /bg cancel all";
     if (result.state() != .ok) return "task operations discarded: Bash did not exit successfully";
     if (b.guard.origin == .background and r.pauseReason() != null) {
-        for (accepted.ops) |op| if (op.op == .watch) return if (r.session.meta.auto_tripped)
-            "task operations discarded: rapid exits"
-        else
-            "task operations discarded: auto budget exhausted";
+        for (accepted.ops) |op| if (op.op == .watch) return "task operations discarded: auto budget exhausted";
     }
     defer r.refreshTasks();
     try b.plan.accept(&r.slots, &r.session, accepted, b.shell, cwd);
@@ -1773,7 +1723,6 @@ pub fn drainBackground(r: *Runtime) !bool {
         const count = r.slots.order.items.len;
         const stamps = try a.alloc(Mail.Completion, count);
         const receipts = try a.alloc(Store.Settlement, count);
-        const exits = try a.alloc(RapidWindow.Exit, count);
         var reportable = false;
         var lost = false;
         var n: usize = 0;
@@ -1781,8 +1730,6 @@ pub fn drainBackground(r: *Runtime) !bool {
             const t = stamp.token;
             const s = r.slots.get(t.slot).?;
             std.debug.assert(s.phase == .running and std.meta.eql(t, s.token));
-            s.completed_ms = stamp.ms;
-            s.completion_seq = stamp.seq;
             s.awaitWorker();
             s.phase = .joined;
             r.slots.joined += 1;
@@ -1797,13 +1744,6 @@ pub fn drainBackground(r: *Runtime) !bool {
             if (s.phase == .joined and s.result != null) {
                 const result = s.result.?;
                 receipts[n] = .{ .token = s.token, .result = result };
-                exits[n] = .{
-                    .id = s.token.id,
-                    .ms = s.completed_ms,
-                    .seq = s.completion_seq,
-                    .duration_ms = result.duration_ms,
-                    .status = result.status,
-                };
                 if (result.status != .cancelled) reportable = true;
                 n += 1;
             }
@@ -1834,13 +1774,10 @@ pub fn drainBackground(r: *Runtime) !bool {
             slot.result = receipt.result;
         }
         const prior = r.session.meta.head;
-        var rapid = r.rapid;
-        const trip = !r.session.meta.auto_tripped and rapid.feed(exits[0..n]);
-        const budget = try r.session.commitBackground(receipts[0..n], trip);
+        const budget = try r.session.commitBackground(receipts[0..n]);
         r.link.reset();
-        r.rapid = rapid;
         const pause = r.pauseReason();
-        const notify = trip or (r.armed and reportable);
+        const notify = r.armed and reportable;
         if (pause != null) {
             r.disarm();
         } else if (r.opts.canTask() and r.armed and reportable) {
@@ -1866,7 +1803,7 @@ pub fn drainBackground(r: *Runtime) !bool {
         if (pause) |why| {
             if (notify and (r.session.meta.status == .idle or r.session.meta.status == .done)) {
                 try r.set(.{ .blocked = .{ .kind = .question, .msg = why } });
-            } else if (notify or r.session.meta.auto_tripped) try r.report(.{ .diagnostic = why });
+            } else if (notify) try r.report(.{ .diagnostic = why });
         }
     }
 }
@@ -3514,7 +3451,6 @@ test "failed settlement retains joined receipt; spawn_failed publishes and slot 
     try t.expectEqual(.joined, slot.phase);
     try t.expect(slot.result.?.finish != null);
     const sampled = slot.result.?.finish;
-    try t.expectEqual(0, r.rapid.len); // a rejected batch cannot advance the window
     try t.expectEqual(0, r.queue.readyCount(t.io));
     try t.expect(r.session.meta.pending_bg.len == 1 and std.meta.eql(token, r.session.local.get(0).?));
     try t.expectError(error.TurnActive, r.session.acknowledgeEffects());
@@ -3598,51 +3534,6 @@ test "only a net task plan earns the interruption discard notice" {
         try t.expectError(error.Reconciled, r.reconcileTo(r.takeTarget().?, &b));
         try t.expectEqual(@as(usize, cancel), notices);
     }
-}
-
-test "rapid window exact boundaries, distinct completions, late batches and reset" {
-    const t = std.testing;
-    const Exit = RapidWindow.Exit;
-    const batch = [_]Exit{
-        .{ .ms = 10_000, .seq = 3, .duration_ms = 2000, .id = m.BlobHash.of("c"), .status = .exited },
-        .{ .ms = 0, .seq = 1, .duration_ms = 2000, .id = m.BlobHash.of("a"), .status = .timeout },
-        .{ .ms = 5000, .seq = 2, .duration_ms = 2000, .id = m.BlobHash.of("b"), .status = .signaled },
-    };
-    var w: RapidWindow = .{};
-    var events = batch;
-    try t.expect(!w.feed(events[1..]));
-    var candidate = batch[0];
-    candidate.status = .cancelled;
-    try t.expect(!w.feed((&candidate)[0..1]));
-    candidate = batch[0];
-    candidate.id = batch[1].id;
-    try t.expect(!w.feed((&candidate)[0..1]));
-    candidate = batch[0];
-    candidate.duration_ms = 2001;
-    try t.expect(!w.feed((&candidate)[0..1]));
-    try t.expect(w.feed(events[0..1]));
-    w.reset(0);
-    events[0].ms = 10_001;
-    try t.expect(!w.feed(&events));
-    var next = [_]Exit{.{
-        .id = m.BlobHash.of("fourth"),
-        .ms = 14_999,
-        .seq = 4,
-        .duration_ms = 0,
-        .status = .spawn_failed,
-    }};
-    try t.expect(w.feed(&next));
-    w.reset(1);
-    events = batch;
-    try t.expect(!w.feed(&events)); // late ms=0 belongs to the previous cycle
-    try t.expect(w.feed(&next));
-    w.reset(0);
-    next[0].ms = 30_000; // The first three trip even if the latest three would not.
-    var four = next ++ batch;
-    try t.expect(w.feed(&four));
-    w.reset(0);
-    for (&four) |*e| e.status = .spawn_failed;
-    try t.expect(w.feed(&four));
 }
 
 test "resume is disarmed even with an unconsumed result on the published head" {
@@ -3836,7 +3727,7 @@ fn exerciseAuto(scenario: AutoCase) !void {
         .steer => {
             try t.expectEqualSlices(u8, &.{ 1, 1 }, trace.debits[0..trace.attempts]);
             try t.expect(std.mem.find(u8, bodies[1], "hi\u{3000}there") != null);
-            try t.expect(r.armed and r.session.meta.auto_used == 0 and r.rapid.len == 0);
+            try t.expect(r.armed and r.session.meta.auto_used == 0);
             try t.expectEqual(1, trace.users);
         },
         .human, .foreground => {
@@ -3861,114 +3752,6 @@ test "steering owns the next request; human and foreground tool snapshots consum
     try exerciseAuto(.steer);
     try exerciseAuto(.human);
     try exerciseAuto(.foreground);
-}
-
-test "pre-Guard settlement catches third rapid exit in control callback before debit" {
-    const t = std.testing;
-    const Trace = struct {
-        r: *Runtime,
-        sends: usize = 0,
-        released: bool = false,
-
-        fn receive(ptr: *anyopaque, e: Report) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            const r = self.r;
-            switch (e) {
-                .bg_list => {
-                    try t.expect(!r.session.active and r.queue.readyCount(r.io) == 0);
-                    try r.session.dir.writeFile(r.io, .{ .sub_path = "finish", .data = "" });
-                    r.slots.get(2).?.awaitWorker();
-                    try t.expectEqual(1, r.queue.readyCount(r.io));
-                    self.released = true;
-                },
-                .connecting => {
-                    self.sends += 1;
-                    return error.UnexpectedSend;
-                },
-                else => {},
-            }
-        }
-    };
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    var env = std.process.Environ.Map.init(a);
-    try env.put("PATH", t.environ.getPosix("PATH").?);
-    var opts = test_advisor;
-    opts.link.key = "fixture";
-    var r = try init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), opts, false, .{});
-    defer r.deinit();
-    r.armed = true;
-    try testWatches(&r, &.{ "true", "exit 1", "until test -e finish; do sleep .01; done" });
-    for (0..2) |i| r.slots.get(@intCast(i)).?.awaitWorker();
-    try t.expect(try r.drainBackground());
-    try t.expect(r.canAutoWake() and r.rapid.len == 2 and !r.session.meta.auto_tripped);
-    const prior = r.session.meta.head;
-    var trace: Trace = .{ .r = &r };
-    r.observer = .{ .ptr = &trace, .receive = Trace.receive };
-    try r.post(.{ .bg = .list });
-    const result = r.run(.background, null);
-    try t.expect(trace.released);
-    try t.expectEqual(0, r.session.meta.auto_used);
-    try result;
-    try t.expectEqual(0, r.fence.serial.load(.acquire));
-    try t.expectEqual(0, trace.sends);
-    try t.expect(!r.armed and r.pending_wake == null);
-    const disk = try std.json.parseFromSliceLeaky(Store.Meta, a, try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited), .{});
-    try t.expect(disk.auto_tripped and disk.auto_used == 0 and disk.pending_bg.len == 0);
-    const node = try r.session.tree().get(disk.head);
-    try t.expect(node.parent_id == prior and node.kind == .background_result);
-    try t.expectEqualStrings("bg-2-1-3", node.kind.background_result.id);
-}
-
-test "same-millisecond watermark distinguishes old and new exits across drains" {
-    const t = std.testing;
-    var q: Mail = .{};
-    const id = m.BlobHash.of("old");
-    const token: m.task.Token = .{
-        .slot = 0,
-        .generation = 1,
-        .control = 1,
-        .id = id,
-        .origin_head = @fromBackingInt(2),
-        .branch = m.BlobHash.of("main"),
-    };
-    try q.reserve(t.io, t.allocator, 1);
-    q.expect(t.io, token);
-    try t.expect(q.complete(t.io, token));
-    var w: RapidWindow = .{};
-    w.reset(q.watermark(t.io));
-    try t.expect(!q.complete(t.io, token)); // duplicate after reset retains its old sequence
-    var buf: [1]Mail.Completion = undefined;
-    const old = q.collect(t.io, t.allocator, &buf)[0];
-    try t.expect(!q.hasPendingWork(t.io));
-    var batch = [_]RapidWindow.Exit{
-        .{ .ms = old.ms, .seq = 3, .duration_ms = 2000, .id = m.BlobHash.of("b"), .status = .exited },
-        .{ .ms = old.ms, .seq = old.seq, .duration_ms = 0, .id = id, .status = .spawn_failed },
-        .{ .ms = old.ms, .seq = 2, .duration_ms = 2000, .id = m.BlobHash.of("a"), .status = .timeout },
-    };
-    try t.expect(!w.feed(&batch));
-    try t.expectEqual(2, w.len);
-    try t.expectEqual(2, w.recent[0].seq);
-    try t.expectEqual(3, w.recent[1].seq);
-    var last = [_]RapidWindow.Exit{.{
-        .ms = old.ms + 10_000,
-        .seq = 4,
-        .duration_ms = 1,
-        .id = m.BlobHash.of("c"),
-        .status = .signaled,
-    }};
-    try t.expect(w.feed(&last));
-    // Delivery order differs from completion order. The closed interval is inclusive.
-    for ([_]i64{ 10_000, 10_001 }) |gap| {
-        w.reset(1);
-        last[0].ms = old.ms + gap;
-        try t.expect(!w.feed(&last));
-        try t.expectEqual(gap == 10_000, w.feed(&batch));
-        try t.expectEqual(4, w.recent[2].seq);
-    }
 }
 
 test "wake hint rejects forged and off-lineage IDs but survives cancellation-only head" {
@@ -4130,15 +3913,12 @@ test "blank initial prompts and steering leave a paused cycle unarmed" {
         const guard = try r.session.begin(ar.allocator(), .background);
         _ = try r.session.commit(guard, &.{.{ .model_turn = .{} }}, 0);
     }
-    try testWatches(&r, &.{ "true", "true", "true" }); // no PATH: three confirmed spawn failures
-    for (0..3) |i| r.slots.get(@intCast(i)).?.awaitWorker();
-    try t.expect(try r.drainBackground());
     const epoch = r.session.meta.epoch;
     for ([_][]const u8{ "\u{3000}", "\u{a0}", "\t\u{3000}\u{a0}\n " }) |s| {
         try r.post(.{ .steer = s });
         try r.run(.human, s);
         try t.expectEqual(epoch, r.session.meta.epoch);
-        try t.expect(r.session.meta.auto_used == 6 and r.session.meta.auto_tripped);
+        try t.expect(r.session.meta.auto_used == 6);
         try t.expect(!r.armed and r.steered == 0 and r.pending_wake == null);
     }
 }

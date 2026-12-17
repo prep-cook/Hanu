@@ -62,16 +62,16 @@ def headless_refusals(lab, sd):
     assert set(sessions.glob('*/*')) == dirs and len(lab.wires) == count
 
 
-def resume(lab, sd, used, tripped):
+def resume(lab, sd, used):
     headless_refusals(lab, sd)
     count = len(lab.wires)
     with Terminal(lab.name + '-resume', ['--resume', sd.name]) as term:
         local(term, '/bg ls', b'bg 0 tasks')
         quiet(term)
         assert len(lab.wires) == count
-        assert meta(sd)['auto_used'] == used and meta(sd)['auto_tripped'] is tripped
+        assert meta(sd)['auto_used'] == used
         term.submit('restart')
-        assert meta(sd)['auto_used'] == 0 and meta(sd)['auto_tripped'] is False
+        assert meta(sd)['auto_used'] == 0
         assert len(lab.wires) == count + 2 and len(meta(sd)['pending_bg']) == 1
         at = len(term.raw)
         (project / (lab.name + '-again')).touch()
@@ -86,7 +86,7 @@ def restart(name):
 
 def hard_cap():
     def watch(n):
-        return (f"hanu task watch --timeout-s 120 -- 'sleep 2.1; touch started-{n}; "
+        return (f"hanu task watch --timeout-s 120 -- 'touch started-{n}; "
                 f"until test -e go-{n}; do sleep .01; done; echo job-{n}'")
 
     def release(n):
@@ -134,7 +134,7 @@ def hard_cap():
                     local(term, '/bg ls', b'bg 2 tasks')
                 if n == 6:
                     paused(term, at, 'Auto paused 6/6 · send a message', blocked=False)
-                assert meta(sd)['auto_used'] == min(n, 6) and not meta(sd)['auto_tripped']
+                assert meta(sd)['auto_used'] == min(n, 6)
             local(term, '/bg ls', b'bg 0 tasks')
             quiet(term)
             assert len(lab.wires) == 8 and len({conn for conn, _ in lab.wires}) == 7
@@ -143,13 +143,12 @@ def hard_cap():
             _, _, history = lab.snapshot(sd, 'paused')
             results = [n['kind']['background_result'] for n in history if 'background_result' in n['kind']]
             assert len(results) == 7 and [(sd / r['archive']).read_text() for r in results] == [f'job-{n}\n' for n in range(1, 8)]
-            assert all(r['duration_ms'] > 2000 for r in results)
             assert sum('user_message' in n['kind'] for n in history) == 1
             local(term, '/pager ' + results[-1]['id'], b'job-7')
             os.write(term.fd, b'q')
             quiet(term)
         assert len(lab.wires) == 8
-        resume(lab, sd, 6, False)
+        resume(lab, sd, 6)
         replay(lab.wires[8][1], ['chain', 'restart'], 7)
     print('PASS seven sequential settlements, six automatic WS requests, local controls, durable pause and human rearm', flush=True)
 
@@ -188,39 +187,6 @@ def tool_chain():
         assert last['call_id'] == 'call-6' and 'receipt-6' in last['output']
         assert 'task operations discarded: auto budget exhausted' in last['output']
     print('PASS single wake cannot bypass 6/6 via seven tools; blocked(question), no new watch, full human replay', flush=True)
-
-
-def rapid():
-    # Register one fast task per wake. Release it at the immediately following
-    # request, never after waiting for other tasks, PTY frames or model answers.
-    def reply(body, i, conn):
-        if i in (1, 3, 5):
-            cmd = 'exit 1' if i == 3 else 'true'
-            item = tool(f'fast-{i}', f"hanu task watch --timeout-s 120 -- 'until test -e rapid-{i}; do sleep .01; done; {cmd}'")
-        elif i in (2, 4, 6):
-            assert outputs(body)[-1]['call_id'] == f'fast-{i-1}'
-            (project / f'rapid-{i-1}').touch()
-            item = answer('fast result')
-        else:
-            item = restart('rapid') if i == 7 else answer('done')
-        return [complete(str(i), item)], False
-
-    with Lab('rapid', reply) as lab:
-        with Terminal('rapid', ['advisor']) as term:
-            at = term.submit('quick', end='working')
-            until(term, lambda: lab.wires, 'quick request')
-            sd = locate(lab.wires[0][1]['prompt_cache_key'])
-            paused(term, at, 'rapid exits · /bg · send a message', blocked=True)
-            quiet(term)
-            # Two wakes and their two tool follow-ups; no third wake.
-            assert len(lab.wires) == 6 and meta(sd)['auto_used'] == 4 and meta(sd)['auto_tripped']
-            for n in (1, 2):
-                replay(lab.wires[2*n][1], ['quick'], n)
-            assert not meta(sd)['pending_bg']
-            results = [n['kind']['background_result'] for n in lab.cli('session', 'log', sd.name) if 'background_result' in n['kind']]
-            assert [r['exit_code'] for r in results] == [0, 1, 0] and max(r['duration_ms'] for r in results) <= 2000
-        resume(lab, sd, 4, True)
-    print('PASS live rapid exits latch before third wake, persist across resume, reset only on human publication', flush=True)
 
 
 def detached_agent():
@@ -298,5 +264,4 @@ def detached_agent():
 setup()
 hard_cap()
 tool_chain()
-rapid()
 detached_agent()

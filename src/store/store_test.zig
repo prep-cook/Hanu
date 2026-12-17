@@ -1170,10 +1170,10 @@ fn register(s: *S, a: std.mem.Allocator, before: ?*[]const u8) !m.task.Token {
 }
 
 fn finish(s: *S, token: m.task.Token) !void {
-    try settle(s, token, false);
+    try settle(s, token);
 }
 
-fn settle(s: *S, token: m.task.Token, trip: bool) !void {
+fn settle(s: *S, token: m.task.Token) !void {
     const hash = token.branch.hex();
     const settled: S.Settlement = .{ .token = token, .result = .{
         .id = task_id,
@@ -1188,7 +1188,7 @@ fn settle(s: *S, token: m.task.Token, trip: bool) !void {
         .archive = null,
         .log_incomplete = false,
     } };
-    _ = try s.commitBackground(&.{settled}, trip);
+    _ = try s.commitBackground(&.{settled});
 }
 
 test "pending_bg without local ownership is EffectsUnknown; only ack clears both sources" {
@@ -1592,18 +1592,18 @@ test "automatic policy requires native tokens before tail repair; legacy omissio
         try s.journal.writePositionalAll(t.io, "TORN", try s.journal.length(t.io));
     }
     const bytes = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
-    const at = std.mem.find(u8, bytes, "\"auto_used\":0,\"auto_tripped\":false,").?;
-    const after = bytes[at + "\"auto_used\":0,\"auto_tripped\":false,".len ..];
+    const at = std.mem.find(u8, bytes, "\"auto_used\":0,").?;
+    const after = bytes[at + "\"auto_used\":0,".len ..];
     for ([_][]const u8{
-        "\"auto_used\":7,",    "\"auto_used\":\"1\",",       "\"auto_used\":1.0,",     "\"auto_used\":1e0,", "\"auto_used\":-0,", "\"auto_used\":null,",
-        "\"auto_tripped\":1,", "\"auto_tripped\":\"true\",", "\"auto_tripped\":null,", "",
+        "\"auto_used\":7,", "\"auto_used\":\"1\",", "\"auto_used\":1.0,", "\"auto_used\":1e0,", "\"auto_used\":-0,", "\"auto_used\":null,",
+        "",
     }) |fields| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = "meta.json", .data = try std.mem.concat(a, u8, &.{ bytes[0..at], fields, after }) });
         const open = S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
         if (fields.len == 0) {
             var old = try open;
             defer old.close();
-            try t.expect(old.meta.auto_used == 0 and !old.meta.auto_tripped);
+            try t.expect(old.meta.auto_used == 0);
         } else {
             try t.expectError(error.InvalidMeta, open);
             try t.expect(std.mem.endsWith(u8, try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited), "TORN"));
@@ -1646,11 +1646,11 @@ test "automatic debit precedes guard return; non-human selection and acknowledge
     try t.expectEqual(6, s.meta.auto_used);
 }
 
-test "settlement publishes the latch with the head; only trusted complete human input resets both" {
+test "only trusted complete human input resets the automatic request budget" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    for ([_]bool{ false, true }) |trip| {
+    {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
         {
@@ -1660,12 +1660,11 @@ test "settlement publishes the latch with the head; only trusted complete human 
             s.claim(token);
             const g = try s.begin(a, .background);
             _ = try s.commit(g, turn[1..], 0);
-            try settle(&s, token, trip);
+            try settle(&s, token);
         }
         var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
         defer s.close();
         try t.expect(s.meta.pending_bg.len == 0 and (try s.tree().get(s.meta.head)).kind == .background_result);
-        if (trip) try t.expectError(error.AutoTripped, s.begin(a, .background));
         _ = try s.selectHead("alternate", .root, null);
         _ = try s.commit(try s.begin(a, .human), &turn, 0); // untrusted source
         for ([_][]const m.NodeKind{
@@ -1678,12 +1677,11 @@ test "settlement publishes the latch with the head; only trusted complete human 
             &.{ .{ .user_message = .{ .text = "hi\u{3000}there" } }, turn[1] },
         }) |batch| {
             var g = try s.begin(a, .human);
-            try t.expectEqual(trip, s.meta.auto_tripped);
             try t.expectEqual(1, s.meta.auto_used);
             g.reset_auto = true;
             _ = try s.commit(g, batch, 0);
         }
-        try t.expect(!s.meta.auto_tripped and s.meta.auto_used == 0);
+        try t.expect(s.meta.auto_used == 0);
     }
 }
 
@@ -1726,7 +1724,7 @@ test "100 interleaved registrations, cancellations and settlements reuse five sl
                 .generation = i + 1,
             };
             s.claim(token);
-            if (i >= 5) try t.expectError(error.InvalidBackground, s.commitBackground(&.{receipts[slot]}, false));
+            if (i >= 5) try t.expectError(error.InvalidBackground, s.commitBackground(&.{receipts[slot]}));
             receipts[slot] = .{ .token = token, .result = .{
                 .id = id,
                 .origin_head = reg.head,
@@ -1753,10 +1751,10 @@ test "100 interleaved registrations, cancellations and settlements reuse five sl
             receipt.result.status = .exited;
             receipt.result.exit_code = 0;
         }
-        _ = try s.commitBackground(&.{receipt}, false);
+        _ = try s.commitBackground(&.{receipt});
         try t.expectEqual(count - 1, s.meta.pending_bg.len);
         try t.expectEqual(receipt.result.status, (try s.tree().get(s.meta.head)).kind.background_result.status);
-        try t.expectError(error.InvalidBackground, s.commitBackground(&.{receipt}, false));
+        try t.expectError(error.InvalidBackground, s.commitBackground(&.{receipt}));
         try t.expect(s.local.get(slot) == null and !s.unknown());
     }
     try t.expectEqual(0, s.meta.pending_bg.len);
@@ -1798,7 +1796,7 @@ test "fork takes only the published prefix and its assets across branches withou
         .saved_bytes = 3,
         .archive = bg,
         .log_incomplete = true,
-    } }}, false);
+    } }});
     const g = try s.begin(a, .human);
     try fs.atomic(t.io, s.working, "context.jsonl", note);
     const secret = try s.putBlob("secret");
@@ -1818,7 +1816,6 @@ test "fork takes only the published prefix and its assets across branches withou
     meta.record_tip = hidden.head;
     meta.unpublished = &.{hidden.head};
     meta.auto_used = 5;
-    meta.auto_tripped = true;
     const prefix = try src.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
     _ = try s.commit(try s.begin(a, .human), &turn, 5);
     try fs.atomic(t.io, s.dir, "meta.json", try std.json.Stringify.valueAlloc(a, meta, .{}));
@@ -1850,7 +1847,7 @@ test "fork takes only the published prefix and its assets across branches withou
     defer resumed.close();
     try t.expectEqualStrings("new", resumed.meta.git_branch);
     try t.expectEqualStrings(baseline, try resumed.getBlob(a, copy.context_hash));
-    try t.expect(resumed.meta.auto_used == 5 and resumed.meta.auto_tripped);
+    try t.expect(resumed.meta.auto_used == 5);
     try t.expect(!resumed.boundary(hidden.head));
     _ = try resumed.selectHead("main", main.head, null);
 }
@@ -2595,9 +2592,9 @@ test "S1 synthetic reverse pure batch fits journal and projection at ceiling" {
         s.meta.pending_bg = pending;
         for (receipts[0..count]) |item| s.claim(item.token);
         const before = try s.journal.length(t.io);
-        try t.expectError(error.InvalidBatch, s.commitBackground(receipts, false));
+        try t.expectError(error.InvalidBatch, s.commitBackground(receipts));
         try t.expectEqual(before, try s.journal.length(t.io));
-        const budget = try s.commitBackground(receipts[0..count], false);
+        const budget = try s.commitBackground(receipts[0..count]);
         try t.expect(budget.file.bytes <= count * 82 + 4096);
         try t.expect(try s.journal.length(t.io) - before <= count * 962 + 1024);
         try t.expectEqualStrings(pending[count - 1].id, s.nodes.items[s.nodes.items.len - 1].kind.background_result.id);

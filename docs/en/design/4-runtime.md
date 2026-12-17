@@ -23,9 +23,9 @@ Use launch `PATH`, ignore inherited `GIT_*` variables and disable hooks, fsmonit
 ## Background tasks and auto-wake
 
 - **Background tasks** use stable heap allocations indexed by slot and ID. Reuse the lowest free slot from a min-heap before extending the range. Generations increase independently of reuse. Retire all per-run resources and trim empty storage. Keep batch scratch on the heap.
-- **Completion** uses expected-token and ready sets keyed by (slot, generation), prepared before publication under the single mailbox protocol. Claim tokens before fallible observers, then launch. Persist live cancellation before signaling. Under the mailbox lock, check control generation, ID hash, origin and branch hash. Stamp the first matching completion with awake time and sequence. Ignore duplicates and stale completions. Workers signal one coalesced wake through the nonblocking pipe without queuing per-task terminal events or touching Store or UI.
+- **Completion** uses expected-token and ready sets keyed by (slot, generation), prepared before publication under the single mailbox protocol. Claim tokens before fallible observers, then launch. Persist live cancellation before signaling. Under the mailbox lock, check control generation, ID hash, origin and branch hash. Assign a sequence number to the first matching completion. Ignore duplicates and stale completions. Workers signal one coalesced wake through the nonblocking pipe without queuing per-task terminal events or touching Store or UI.
 - **Start receipts**: Use the mailbox token to acknowledge launch or failure. The owner services controls while waiting for acknowledgments, not process exit. Copy receipts before freeing slots. Send them after tool outputs on the next legal request without changing the staging receipt. L1 `exec` samples memory once per logical request or settlement batch. Share the sample across that batch and retries, without polling. Terminal records retain start and settlement counts and samples for replay. If a sample is missing, display `unknown` for both the running count and memory.
-- **Settlement** detaches ready entries under lock. The foreground owner or its UI successor joins outside the lock and publishes in slot order (§3.1). Feed the rapid-exit window in completion time and sequence order. On retryable failure retain joined results and original stamps. Missing evidence leaves an unowned pending ID. Reset the WS prefix and free settled slots before notifying observers.
+- **Settlement** detaches ready entries under lock. The foreground owner or its UI successor joins outside the lock and publishes in slot order (§3.1). On retryable failure retain joined results. Missing evidence leaves an unowned pending ID. Reset the WS prefix and free settled slots before notifying observers.
 - **Task observers** receive versioned state counts, a cursor and one borrowed window of up to 100 value rows in slot order. Maintain counts and the slot index incrementally, coalesce changes and check readiness without consuming it. Refresh when the version or cursor changes and on restore. The synchronous callback never exposes worker pointers or the full invocation state.
 
 Before changing the head or exiting, stop foreground work and drop unpublished plans. Cancel and settle background tasks on the old branch. If settlement fails, leave `head` unchanged. `/segment` and foreground cancellation leave background tasks running.
@@ -37,15 +37,9 @@ Auto-wake requires `Options.canTask()`. Arm it only after publishing real, non-b
 
 ### Auto-wake budget
 
-`meta.json` persists `auto_used` (native integer `0..6`, default `0`) and `auto_tripped` (bool, default `false`). Validate both strictly before tail repair. Forks inherit both. Reset them only in the `meta.json` write that publishes a human turn. Clear the in-process rapid-exit window then too.
+`meta.json` stores `auto_used` as an integer (`0..6`, default `0`). Validate it before tail repair. Forks inherit the count. Reset it only when publishing a human turn.
 
 `begin` charges each logical background request once before issuing a Ticket. Transport retries share the Guard. Failure and cancellation give no refund. Tool follow-ups in an auto turn keep charging until a human takes over. Human-turn follow-ups neither charge nor reset the budget.
-
-The rapid-exit breaker uses `.awake` monotonic completion order. Within one human cycle it trips on the 3rd distinct task lasting `<= 2,000 ms` in a sliding `10,000 ms` window.
-
-- Count normal and non-zero exits, signals, timeouts and explicit launch failures (as `0 ms`).
-- Exclude human-requested cancellations, revocations before start, duplicate notices, missing evidence and late reports of completions before reset.
-- Latch the breaker atomically with settlement. Suppress even the current auto-send. Cooldown, head navigation and restart never unlock it.
 
 ## Fencing and head changes
 

@@ -408,7 +408,7 @@ pub fn complete(q: *Q, io: Io, t: m.task.Token) bool {
     if (!std.meta.eql(entry.token, t) or q.completed.contains(key)) return false;
     if (entry.cancelling) q.cancelling -= 1;
     q.completion_seq += 1;
-    q.completed.putAssumeCapacityNoClobber(key, .{ .token = t, .ms = Io.Clock.awake.now(io).toMilliseconds(), .seq = q.completion_seq });
+    q.completed.putAssumeCapacityNoClobber(key, .{ .token = t, .seq = q.completion_seq });
     q.ready.signal(io);
     return true;
 }
@@ -447,7 +447,7 @@ pub fn watermark(q: *Q, io: Io) u64 {
     return q.completion_seq;
 }
 
-pub const Completion = struct { token: m.task.Token, ms: i64, seq: u64 };
+pub const Completion = struct { token: m.task.Token, seq: u64 };
 
 pub fn collect(q: *Q, io: Io, a: std.mem.Allocator, buf: []Completion) []Completion {
     q.mutex.lockUncancelable(io);

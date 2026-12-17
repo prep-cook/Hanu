@@ -56,7 +56,6 @@ pub const Meta = struct {
     pending_bg: []const PendingBg = &.{},
     // Session policy, not lineage telemetry. Moving the head never replenishes it.
     auto_used: u8 = 0,
-    auto_tripped: bool = false,
     intent_details: []const m.Intent = &.{},
     // A synced journal line can precede its meta publication. Remember its physical
     // extent, not just the active branch tip (which can legitimately move backward).
@@ -381,7 +380,6 @@ pub fn readMeta(a: A, io: Io, dir: Io.Dir) !Meta {
     const Wire = struct {
         role: std.json.Value = .null,
         auto_used: std.json.Value = .{ .number_string = "0" },
-        auto_tripped: std.json.Value = .{ .bool = false },
         pending_bg: PendingWire = .{},
         env_hash_version: std.json.Value = .{ .number_string = "1" },
     };
@@ -391,7 +389,6 @@ pub fn readMeta(a: A, io: Io, dir: Io.Dir) !Meta {
     if (version != .number_string or !(mem.eql(u8, version.number_string, "1") or mem.eql(u8, version.number_string, "2"))) return error.InvalidMeta;
     if (file.bytes.len - wire.pending_bg.bytes > c.max_bytes) return error.InvalidMeta;
     m.task.strict(u8, wire.auto_used) catch return error.InvalidMeta;
-    m.task.strict(bool, wire.auto_tripped) catch return error.InvalidMeta;
     const meta = std.json.parseFromSliceLeaky(Meta, a, file.bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidMeta;
     try checkMetaSize(meta);
     if (meta.auto_used > m.task.auto_limit) return error.InvalidMeta;
@@ -1078,7 +1075,6 @@ pub fn begin(s: *Session, arena: A, origin: Origin) !Guard {
     if (s.unknown() or s.meta.intents.len != 0) return error.EffectsUnknown;
     var next = s.meta;
     if (origin == .background) {
-        if (next.auto_tripped) return error.AutoTripped;
         if (next.auto_used >= m.task.auto_limit) return error.AutoBudgetExhausted;
         next.auto_used += 1;
     }
@@ -1301,7 +1297,6 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
         next.pending_bg = try s.plan(a, g.background, nodes);
         if (reset_auto) {
             next.auto_used = 0;
-            next.auto_tripped = false;
         }
         break s.publish(a, nodes, next) catch |err| {
             if (err != error.ContextTooLarge or !s.usable) return err;
@@ -1475,7 +1470,7 @@ pub fn markCancel(s: *Session, slots: []const u32) !void {
 }
 
 /// A pure settlement does not open an editable draft or impersonate a model turn.
-pub fn commitBackground(s: *Session, results: []const Settlement, trip: bool) !m.Budget {
+pub fn commitBackground(s: *Session, results: []const Settlement) !m.Budget {
     if (!s.usable) return error.ReopenRequired;
     if (s.active) return error.TurnActive;
     if (s.unknown() or s.meta.intents.len != 0) return error.EffectsUnknown;
@@ -1516,7 +1511,6 @@ pub fn commitBackground(s: *Session, results: []const Settlement, trip: bool) !m
     if (nodes.items.len != results.len) return error.InvalidBackground;
     var next = s.meta;
     next.pending_bg = pending.items;
-    if (trip) next.auto_tripped = true;
     const budget = try s.publish(a, nodes.items, next);
     for (results) |settled| _ = s.local.remove(settled.token.slot);
     if (s.local.count() == 0) s.local.clearAndFree(s.gpa);
