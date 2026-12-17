@@ -9,7 +9,15 @@
 - `transport.zig` 管理会话。`exchange.zig` 跟踪单次尝试的进度期限和终态。`ws_link.zig` 在多次尝试间复用同一个任务负责读写，因为 TLS 1.3 KeyUpdate 可能同时改变两个方向的状态。调用 `poll` 前，先检查明文缓冲区和底层流缓冲区。
 - `http.zig` 处理凭据、请求头、端点、内容类型和 `Retry-After`。`catalog.zig` 直接使用这些原语。HTTP 客户端与每页临时 Arena 都由传入的通用分配器分配。下一次 GET 前释放本页临时内存；只有解码后的行及其字符串进入模型报告持有的输出 Arena。
 
-`src/config/auth.zig` 负责解析网关密钥并标明来源。 `src/config/credentials.zig` 核对保存的密钥是否与所选网关匹配，并准备要交给 `src/config/files.zig` 批量写入的内容。
+`src/app/` 内部按职责拆分：
+
+- `cli.zig` 定义命令名、输出列和选项规则。`parse.zig` 只读取一次选项值，记住首个用法错误后继续检查帮助、版本和 JSON 事件选项。`help.zig` 在编译期根据命令规格与 `config.keys` 生成帮助。
+- `main.zig` 分派命令。`launch.zig` 检查启动目录、创建或恢复会话并启动前端。只有在前端确认启动之前失败，才会清理新建的 fork。`startup_log.zig` 为 TUI 暂存最多 16 条警告或错误，每条上限 4,224 字节，并统计丢弃的行数。
+
+`src/config/` 内部按职责拆分：
+
+- `settings.zig` 定义配置键并读取单层配置。`config.zig` 合并各层并解释值的来源。`edit.zig` 暂存修改，交互式保存前校验合并预览。`files.zig` 负责加锁和批量发布。
+- `models.zig` 读取本地模型能力，在应用项目覆盖前记录可信 API。只有 `catalog.zig` 会合并远端观测和基准数据。在线查询使用 `auth.zig`，先检查环境变量，再通过 `credentials.zig` 直接读取保存的密钥。
 
 `config`、`hanu_store` 和 `hanu_exec` 都通过 `src/ownership.zig` 核对已打开描述符的所有者。配置与存储还共用私有创建权限和目录同步。
 

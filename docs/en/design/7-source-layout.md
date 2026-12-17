@@ -8,7 +8,15 @@ Inside `src/provider`:
 - `transport.zig` owns the session. `exchange.zig` tracks one attempt, including its progress deadline and terminal result. `ws_link.zig` keeps a single reader and writer task across attempts: TLS 1.3 KeyUpdate can change both directions. Check both buffered plaintext and underlying stream bytes before polling.
 - `http.zig` owns credentials, headers, endpoints, content type and `Retry-After`. `catalog.zig` uses it directly. The HTTP client and each page’s scratch arena use the supplied general-purpose allocator. Release scratch before the next GET; only decoded rows and their strings go into the output arena owned by the model report.
 
-`src/config/auth.zig` resolves gateway credentials and identifies their source. `src/config/credentials.zig` checks saved keys against the selected gateway and stages changes for the batch writer in `src/config/files.zig`.
+Inside `src/app/`:
+
+- `cli.zig` defines command names, output columns and option rules. `parse.zig` reads operands once, keeping the first usage error while checking for help, version and JSON events. `help.zig` builds help at compile time from the command specifications and `config.keys`.
+- `main.zig` dispatches commands. `launch.zig` checks the launch directory, creates or resumes the session and starts the frontend. A new fork is removed on failure only until the frontend signals startup. `startup_log.zig` holds up to 16 warnings or errors of 4,224 bytes each for the TUI and counts dropped lines.
+
+Inside `src/config/`:
+
+- `settings.zig` defines keys and reads individual layers. `config.zig` resolves them and explains each value. `edit.zig` stages edits and checks the combined preview before interactive save. `files.zig` locks and publishes the batch.
+- `models.zig` loads local capabilities and records the trusted API before applying project overrides. Only `catalog.zig` combines remote observations with benchmark data. Online queries use `auth.zig`, which checks the environment before reading the saved key directly through `credentials.zig`.
 
 `src/ownership.zig` checks open descriptors for `config`, `hanu_store` and `hanu_exec`. Config and Store also share private creation modes and directory sync.
 

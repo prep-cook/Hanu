@@ -116,12 +116,12 @@ const Peer = struct {
     }
 };
 
-fn collect(a: std.mem.Allocator, input: config.models.Input, g: *Peer, aa: *Peer, gets: usize, gs: std.http.Status, pages: usize, status: std.http.Status) !config.models.Result {
+fn collect(a: std.mem.Allocator, input: config.catalog.Input, g: *Peer, aa: *Peer, gets: usize, gs: std.http.Status, pages: usize, status: std.http.Status) !config.catalog.Result {
     var first = try io.concurrent(Peer.serve, .{ g, gets, gs });
     defer _ = first.cancel(io) catch {};
     var second = try io.concurrent(Peer.serve, .{ aa, pages, status });
     defer _ = second.cancel(io) catch {};
-    const result = try config.models.collect(t.allocator, a, io, input);
+    const result = try config.catalog.collect(t.allocator, a, io, input);
     // Cancel also joins: a missing connection must fail the test rather than hanging it.
     try first.cancel(io);
     try second.cancel(io);
@@ -142,7 +142,7 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
     defer aa.listener.deinit(io);
     const home = try tmp.dir.realPathFileAlloc(io, ".", a);
     const base = try g.url(a);
-    var in: config.models.Input = .{
+    var in: config.catalog.Input = .{
         .path = .{ .root = home, .relative = ".cache/hanu" },
         .base = base,
         .aa_url = try aa.url(a),
@@ -236,10 +236,10 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
     try env.put("HANU_MODEL", "never-filter-by-this");
     try env.put("HANU_BASE_URL", base);
     try env.put("HANU_API_KEY", gateway_secret);
-    try env.put(config.default_aa_env, aa_secret);
+    try env.put(config.schema.default_aa_env, aa_secret);
     const cfg = try config.resolve(a, io, tmp.dir, &env, &.{}, .models);
     var out: Io.Writer.Allocating = .init(a);
-    const r = try config.models.report(t.allocator, io, cfg, &env, .{ .offline = true }, "hanu/test", null);
+    const r = try config.catalog.report(t.allocator, io, cfg, &env, .{ .offline = true }, "hanu/test");
     defer r.arena.deinit();
     try t.expectEqual(0, r.code());
     try r.writeJson(&out.writer, r.rows);
@@ -262,7 +262,7 @@ const page2 = "{\"pagination\":{\"page\":2,\"page_size\":1,\"total_pages\":2,\"h
 const model = "{\"slug\":\"n\",\"name\":\"N\"}";
 const empty_list = "{\"data\":[]}";
 
-fn peerInput(a: std.mem.Allocator, dir: Io.Dir, g: *Peer, aa: *Peer) !config.models.Input {
+fn peerInput(a: std.mem.Allocator, dir: Io.Dir, g: *Peer, aa: *Peer) !config.catalog.Input {
     return .{
         .path = .{ .root = try dir.realPathFileAlloc(io, ".", a), .relative = ".cache/hanu" },
         .base = try g.url(a),
@@ -456,9 +456,9 @@ const Output = struct {
     @"error": ?Text,
 };
 
-fn query(a: std.mem.Allocator, cfg: config.Config, env: *const std.process.Environ.Map, q: config.models.Query, code: u8) !Output {
+fn query(a: std.mem.Allocator, cfg: config.Config, env: *const std.process.Environ.Map, q: config.catalog.Query, code: u8) !Output {
     var out: Io.Writer.Allocating = .init(a);
-    const r = try config.models.report(t.allocator, io, cfg, env, q, "hanu/test", null);
+    const r = try config.catalog.report(t.allocator, io, cfg, env, q, "hanu/test");
     defer r.arena.deinit();
     try t.expectEqual(code, r.code());
     try r.writeJson(&out.writer, r.rows);

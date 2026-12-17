@@ -1,0 +1,304 @@
+//! Render the command grammar at compile time.
+const std = @import("std");
+const config = @import("config");
+const cli = @import("cli.zig");
+const version = @import("features").version;
+const Text = []const u8;
+const Object = cli.Object;
+const Command = cli.Command;
+const Format = cli.Format;
+const spec = cli.spec;
+
+fn about(o: Object) Text {
+    return switch (o) {
+        .session => "Sessions belong to the directory Hanu started in; -C DIR picks another.",
+        .usage => "Show usage reported by workers.",
+        .model => "Models come from the gateway, a local cache and local metadata files.",
+        .mcp => "MCP servers come from mcp_servers in user config. Even ls runs local\nprograms as you, without a sandbox. No model key is needed.",
+        .skill => "Skills come from skills_dirs (default ~/.agents/skills and .hanu/skills).",
+        .config => "Precedence: CLI > HANU_* environment > .hanu/config.json > user config >\ndefaults. The user config is ~/.config/hanu/config.json.",
+    };
+}
+
+pub fn help(topic: cli.Topic) Text {
+    return switch (topic) {
+        .top => top_help,
+        .verb => |v| switch (v) {
+            .agent => agent_help,
+            .advisor => advisor_help,
+            .probe => probe_help,
+            .status => status_help,
+            .task => task_help,
+            .help => top_help,
+        },
+        .object => |o| switch (o) {
+            inline else => |known| comptime objectHelp(known),
+        },
+        .command => |c| switch (c) {
+            inline else => |known| comptime actionHelp(known),
+        },
+    };
+}
+
+fn join(comptime items: anytype, comptime sep: Text) Text {
+    var text: Text = "";
+    for (items, 0..) |item, i| text = text ++ (if (i == 0) "" else sep) ++ (if (@TypeOf(item) == Format) @tagName(item) else item);
+    return text;
+}
+
+/// `head a, b, c` wrapped before column 79, continuation lines indented.
+fn wrapList(comptime head: Text, comptime items: []const Text) Text {
+    var text: Text = head;
+    var used = head.len;
+    for (items, 0..) |item, i| {
+        const piece = item ++ (if (i + 1 < items.len) "," else "");
+        if (used + 1 + piece.len > 78) {
+            text = text ++ "\n ";
+            used = 1;
+        }
+        text = text ++ " " ++ piece;
+        used += 1 + piece.len;
+    }
+    return text ++ "\n";
+}
+
+fn pad(comptime left: Text, comptime width: usize) Text {
+    return left ++ @as([if (left.len < width) width - left.len else 1]u8, @splat(' '));
+}
+
+fn usageLine(comptime c: Command) Text {
+    const s = spec(c);
+    var u: Text = "hanu " ++ @tagName(cli.path(c).object) ++ " " ++ cli.path(c).action;
+    for (s.args) |arg| u = u ++ " " ++ arg;
+    if (s.older) u = u ++ " --older DURATION";
+    if (s.formats.len != 0) u = u ++ " [-f " ++ join(s.formats, "|") ++ "]";
+    if (s.columns.len != 0) u = u ++ " [-c COLUMN]...";
+    if (s.project) u = u ++ " [--project]";
+    if (s.catalog) u = u ++ " [options]";
+    return u;
+}
+
+fn actionHelp(comptime c: Command) Text {
+    @setEvalBranchQuota(100_000);
+    const s = spec(c);
+    var text: Text = "Usage: " ++ usageLine(c) ++ "\n\n" ++ s.summary ++ "\n";
+    if (s.columns.len != 0) {
+        text = text ++ "\n" ++ wrapList("Columns:", s.columns);
+        if (s.defaults.len != 0) text = text ++ wrapList("Table default:", s.defaults);
+    }
+    var opts: Text = "";
+    if (s.formats.len != 0) opts = opts ++ pad("  -f, --format " ++ join(s.formats, "|"), 26) ++ "output format (default " ++ @tagName(s.formats[0]) ++ ")\n";
+    if (s.columns.len != 0) opts = opts ++ pad("  -c, --column COLUMN", 26) ++ "show this column; repeat to pick more\n";
+    if (s.older) opts = opts ++ pad("  --older DURATION", 26) ++ "a whole number and s, m, h, d or w, like 30d\n";
+    if (s.project) opts = opts ++ pad("  --project", 26) ++ "write .hanu/config.json, not the user config\n";
+    if (s.catalog) opts = opts ++ pad("  --offline", 26) ++ "read the cache only; send no request\n" ++
+        pad("  --refresh", 26) ++ "query the gateway now and update the cache\n" ++
+        "  --base-url URL  --api-key-env NAME  --extra-headers JSON\n";
+    if (opts.len != 0) text = text ++ "\nOptions\n" ++ opts;
+    return text ++ "\nExample\n  " ++ s.example ++ "\n";
+}
+
+fn objectHelp(comptime o: Object) Text {
+    @setEvalBranchQuota(100_000);
+    var text: Text = "Usage: hanu " ++ @tagName(o) ++ " <action> [options]\n\n" ++ about(o) ++ "\n\nActions\n";
+    for (std.meta.tags(Command)) |c| {
+        const s = spec(c);
+        if (cli.path(c).object != o) continue;
+        var left: Text = "  " ++ cli.path(c).action;
+        for (s.args) |arg| left = left ++ " " ++ arg;
+        if (s.older) left = left ++ " --older DUR";
+        text = text ++ pad(left, 26) ++ s.brief ++ "\n";
+    }
+    return text ++ "\nRun 'hanu " ++ @tagName(o) ++ " <action> --help' for its options and columns.\n";
+}
+
+fn environmentHelp() Text {
+    var names: [config.keys.len + 1]Text = undefined;
+    names[0] = "HANU_API_KEY";
+    var n = 1;
+    for (config.keys) |key| if (key.env) |name| {
+        names[n] = name;
+        n += 1;
+    };
+    return wrapList("Environment:", names[0..n]);
+}
+
+const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one tool is bash\n" ++
+    \\
+    \\Usage: hanu [-C DIR] [agent|advisor] [options] [FIRST_MESSAGE]
+    \\       hanu [-C DIR] <command> [<action>] [options]
+    \\'hanu help <command>' or 'hanu <command> --help' shows the details.
+    \\
+    \\Start
+    \\  hanu                                 interactive TUI (agent role)
+    \\  hanu 'fix the failing test'          TUI with a first message
+    \\  hanu -- session                      first message that looks like a command or option
+    \\  hanu advisor                         TUI as the Advisor (+ ~/.config/hanu/advisor.md)
+    \\  hanu -n NAME | --session-id ID       name a new session or choose its id
+    \\
+    \\Headless
+    \\  hanu -p 'explain how tests run'      print only the final answer to stdout
+    \\  hanu --json-events                   read JSONL from stdin and write JSONL events
+    \\
+    \\Sessions (kept per launch directory; -C DIR picks another)
+    \\  hanu -c                              continue the newest session here
+    \\  hanu --resume SID                    resume a session
+    \\  hanu --resume SID --fork             copy history into a new session; files stay shared
+    \\  hanu --resume SID -p '/rewind ID'    rewind without the TUI (also /branch, /clear)
+    \\  hanu session list | show SID | log SID | export SID
+    \\  hanu session rm SID | prune --older 30d
+    \\  hanu usage --agents [SID]            worker usage and totals in micro-USD
+    \\
+    \\Models, skills, MCP and config
+    \\  hanu model list | model show ID      gateway models with local metadata
+    \\  hanu --model ID --effort high        choose the model and reasoning effort
+    \\  hanu skill list | skill show NAME    the local skill index
+    \\  hanu mcp ls                          run configured servers to list tools
+    \\  hanu mcp show SERVER TOOL            describe a tool and its input schema
+    \\  hanu mcp call SERVER TOOL JSON       call once and print text
+    \\  hanu config show | get KEY | set KEY VALUE [--project]
+    \\  list and show print a table; -f json for scripts, -c COLUMN to pick columns
+    \\
+    \\Setup and checks
+    \\  hanu status                          show the next launch and key source offline
+    \\  hanu probe [--transport ws|sse]      test the gateway; exit 77 without a key
+    \\
+    \\Background tasks (inside the Advisor's bash tool)
+    \\  hanu task watch --timeout-s 60 -- 'make test'
+    \\  hanu task ls [--cursor N] | hanu task cancel ID
+    \\
+    \\Options
+    \\  --base-url URL  --api-key-env NAME  --model ID  --effort LEVEL
+    \\  --transport auto|ws|sse  --context-window N  --context-budget VALUE
+    \\  --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
+    \\  --store | --no-store  --ws-soft-ttl-s S  --ws-idle-ttl-s S
+    \\  --extra-headers JSON  --theme NAME  -C, --cwd DIR  -h, --help  -V, --version
+    \\  Inside the TUI, /help lists keys and slash commands.
+    \\
+    \\
+++ environmentHelp() ++
+    \\Precedence: CLI > HANU_* environment > .hanu/config.json > ~/.config/hanu/config.json
+    \\User-only keys: base_url, api_key_env, extra_headers, aa_api_key_env, worker_api_key_env,
+    \\  mcp_servers (not in .hanu/config.json)
+    \\Exit codes: 0 ok, 1 failure, 2 usage error, 3 hard limit, 4 unknown effects,
+    \\  77 no API key, 124 hard timeout, 130 cancelled
+    \\
+;
+
+const chat_options =
+    \\Options
+    \\  -p PROMPT              run one plain turn or start the first JSONL turn
+    \\  --json-events          read JSONL from non-terminal stdin; emit JSONL without OSC
+    \\  --max-turns N          completed responses, 1..10000 (-p or --json-events)
+    \\  --max-cost USD         positive decimal, up to six fractional digits (headless)
+    \\  --timeout DURATION     process time including idle, e.g. 30s or 5m (headless)
+    \\  --hard-limits          stop before the next send; cancel on timeout (headless)
+    \\  --heartbeat DURATION   report quiet active turns (1s to 1h, headless)
+    \\  --handoff DIR          export stopped turns here (default: session's handoff/)
+    \\  --no-handoff           disable automatic headless exports
+    \\  --handoff-note | --no-handoff-note  request a note at a soft limit (default off)
+    \\  --resume [SESSION]     resume a session; without one, pick it from a list
+    \\  -c, --continue         resume the newest session of this directory
+    \\  --fork                 with --resume SID or -c, copy history into a new session
+    \\                         Both sessions edit the same files.
+    \\  -n, --name NAME        name a new session (shown by 'hanu session list')
+    \\  --session-id ID        choose a new session's id (letters, digits, - and _)
+    \\  --model ID  --effort LEVEL (alias --reasoning-effort)
+    \\  --base-url URL  --api-key-env NAME  --extra-headers JSON
+    \\  --transport auto|ws|sse  --ws-soft-ttl-s S  --ws-idle-ttl-s S
+    \\  --store | --no-store  --context-window N
+    \\  --context-budget VALUE soft budget: 0 disables it, a token count, or a fraction
+    \\                         like 0.5 (a fraction needs a known window; a token
+    \\                         count cannot exceed it)
+    \\  --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
+    \\  --theme NAME           TUI theme: main (default), moon, dawn, mist, or a user
+    \\                         theme saved as ~/.config/hanu/themes/NAME.json
+    \\
+;
+
+const agent_help =
+    \\Usage: hanu [-C DIR] [agent] [options] [FIRST_MESSAGE]
+    \\       hanu [agent] -p PROMPT [options]
+    \\       hanu [agent] --json-events [-p PROMPT] [options]
+    \\       hanu [agent] --resume SESSION|-c [-p PROMPT] [--json-events] [options]
+    \\
+    \\Chat in the default agent role: the TUI on a terminal, or one turn with -p.
+    \\Use -- FIRST_MESSAGE when the message looks like a command or an option.
+    \\
+++ chat_options ++
+    \\
+    \\Examples
+    \\  hanu agent 'fix the failing test'
+    \\  hanu -n flaky-test -p 'explain how tests run' --json-events
+    \\  hanu -c -p '/rewind 3'
+    \\
+;
+
+const advisor_help =
+    \\Usage: hanu [-C DIR] advisor [options] [FIRST_MESSAGE]
+    \\       hanu advisor -p PROMPT [options]
+    \\       hanu advisor --json-events [-p PROMPT] [options]
+    \\       hanu advisor --resume SESSION|-c [-p PROMPT] [--json-events] [options]
+    \\
+    \\Chat in the Advisor role: the Advisor prompt plus ~/.config/hanu/advisor.md.
+    \\The interactive Advisor stages background tasks ('hanu task --help');
+    \\inspect or stop them with /bg [ls|cancel ID|cancel all]. With -c, the newest
+    \\Advisor session continues.
+    \\
+++ chat_options ++
+    \\
+    \\Examples
+    \\  hanu advisor
+    \\  hanu advisor -p 'review the plan in PLAN.md'
+    \\
+;
+
+const status_help =
+    \\Usage: hanu status [options]
+    \\
+    \\Show the model, provider, reasoning effort and key source for the next launch.
+    \\No session or network request.
+    \\
+    \\Options
+    \\  --model ID  --effort LEVEL (alias --reasoning-effort)  --api-key-env NAME
+    \\  --base-url URL  --transport auto|ws|sse  --extra-headers JSON
+    \\  --context-window N  --context-budget VALUE  --theme NAME
+    \\  --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
+    \\  --store | --no-store  --ws-soft-ttl-s S  --ws-idle-ttl-s S
+    \\
+;
+
+const probe_help =
+    \\Usage: hanu probe [options]
+    \\
+    \\Send one authenticated request per selected transport. With auto, Responses
+    \\checks WS and SSE; Chat Completions and Messages check SSE only. No retries.
+    \\No key: SKIP (exit 77); any failed check: exit 1.
+    \\
+    \\Options
+    \\  --transport auto|ws|sse  --model ID  --effort LEVEL (alias --reasoning-effort)
+    \\  --base-url URL  --api-key-env NAME  --extra-headers JSON
+    \\
+    \\Examples
+    \\  hanu probe
+    \\  hanu probe --transport sse --base-url http://127.0.0.1:8317/v1
+    \\
+;
+
+const task_help =
+    \\Usage: hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'
+    \\       hanu task ls [--cursor N]
+    \\       hanu task cancel ID
+    \\
+    \\Stage a background task for the interactive Advisor. Works only inside the
+    \\Advisor's bash tool. watch prints the task ID (timeout 1..86400 s).
+    \\watch and cancel take effect after a normal zero exit and batch publication.
+    \\ls costs no operations. It prints JSON with running and occupied counts,
+    \\remaining_ops and up to 100 slots and notices combined. Pass next_cursor
+    \\to --cursor until it is null to see all IDs and omitted notices.
+    \\
+    \\Examples
+    \\  hanu task watch --timeout-s 60 -- 'make test'
+    \\  hanu task cancel ID
+    \\
+;

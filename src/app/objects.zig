@@ -21,7 +21,7 @@ pub const Context = struct {
     env: *const std.process.Environ.Map,
     out: *Writer,
     err: *Writer,
-    config_diagnostic: ?*?config.CatalogDiagnostic = null,
+    config_diagnostic: ?*?config.models.CatalogDiagnostic = null,
     /// Terminal columns when stdout is a terminal; tables then never wrap.
     width: ?usize,
 };
@@ -239,7 +239,7 @@ test "session list -c git_branch prints only the saved Git branch" {
 
     var out: Writer.Allocating = .init(a);
     var err: Writer.Allocating = .init(a);
-    const parsed = try cli.start(a, &.{ "hanu", "session", "list", "-c", "git_branch" }, false, &out.writer, &err.writer);
+    const parsed = try @import("parse.zig").start(a, &.{ "hanu", "session", "list", "-c", "git_branch" }, false, &out.writer, &err.writer);
     try t.expect(parsed == .run);
     try t.expectEqual(0, try run(.{ .arena = a, .gpa = t.allocator, .env = &env, .out = &out.writer, .err = &err.writer, .io = t.io, .width = null }, parsed.run));
     try t.expectEqualStrings("GIT BRANCH\ntopic/one\n", out.written());
@@ -273,7 +273,7 @@ test "usage --agents reads the Bash ledger and ends table and JSON with totals" 
     for ([_]Text{ "json", "table" }) |fmt| {
         var out: Writer.Allocating = .init(a);
         var err: Writer.Allocating = .init(a);
-        const parsed = try cli.start(a, &.{ "hanu", "usage", "--agents", "-f", fmt, "-c", "run", "-c", "cost", "-c", "children_cost" }, false, &out.writer, &err.writer);
+        const parsed = try @import("parse.zig").start(a, &.{ "hanu", "usage", "--agents", "-f", fmt, "-c", "run", "-c", "cost", "-c", "children_cost" }, false, &out.writer, &err.writer);
         try t.expect(parsed == .run);
         const args = parsed.run;
         try t.expectEqual(0, try run(.{ .arena = a, .gpa = t.allocator, .env = &env, .out = &out.writer, .err = &err.writer, .io = t.io, .width = null }, args));
@@ -292,7 +292,7 @@ test "usage --agents reads the Bash ledger and ends table and JSON with totals" 
     }
     var out: Writer.Allocating = .init(a);
     var err: Writer.Allocating = .init(a);
-    const parsed = try cli.start(a, &.{ "hanu", "usage", "--agents", "sid", "-f", "json" }, false, &out.writer, &err.writer);
+    const parsed = try @import("parse.zig").start(a, &.{ "hanu", "usage", "--agents", "sid", "-f", "json" }, false, &out.writer, &err.writer);
     try t.expectEqual(0, try run(.{ .arena = a, .gpa = t.allocator, .env = &env, .out = &out.writer, .err = &err.writer, .io = t.io, .width = null }, parsed.run));
     const rows = try std.json.parseFromSliceLeaky([]const struct { run: Text, cost: u64, children_cost: u64 }, a, out.written(), .{ .ignore_unknown_fields = true });
     try t.expectEqual(3, rows.len);
@@ -305,7 +305,7 @@ test "usage --agents reads the Bash ledger and ends table and JSON with totals" 
     try t.expect(sum.invalid and sum.own == null);
 }
 
-fn modelCells(a: A, row: config.models.Row) ![]const Cell {
+fn modelCells(a: A, row: config.catalog.Row) ![]const Cell {
     const efforts: ?[]const Text = if (row.efforts) |set| blk: {
         const words = try a.alloc(Text, set.len);
         for (set, words) |v, *word| word.* = @tagName(v);
@@ -338,7 +338,7 @@ const show_key_width = blk: {
     break :blk n + 2;
 };
 
-fn writeBenchmarks(w: *Writer, row: config.models.Row) !void {
+fn writeBenchmarks(w: *Writer, row: config.catalog.Row) !void {
     if (row.variants.len == 0) return;
     try w.writeAll("AA benchmark (not billing): level supported IQ Eng Coding Agentic USD/task in out hit write (USD/M) tok/s TTFT-s first-answer-s slug\n");
     for (row.variants) |v| {
@@ -354,7 +354,7 @@ fn writeBenchmarks(w: *Writer, row: config.models.Row) !void {
 fn model(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     const a = cx.arena;
     const cfg = try config.resolve(a, cx.io, cx.project, cx.env, args.flags, .{ .purpose = .models, .catalog_id = args.query.id, .diagnostic = cx.config_diagnostic });
-    const r = try config.models.report(cx.gpa, cx.io, cfg, cx.env, args.query, cli.user_agent, null);
+    const r = try config.catalog.report(cx.gpa, cx.io, cfg, cx.env, args.query, cli.user_agent);
     defer r.arena.deinit();
     const json = (args.format orelse .table) == .json;
     if (json and args.columns.len == 0) {
@@ -565,7 +565,7 @@ test "model benchmark output escapes Unicode bidi and ANSI control sequences" {
     defer ar.deinit();
     const a = ar.allocator();
 
-    const Matched = std.meta.Child(@FieldType(config.models.Row, "variants"));
+    const Matched = std.meta.Child(@FieldType(config.catalog.Row, "variants"));
     const Variant = std.meta.Child(@FieldType(Matched, "metrics"));
     const variant: Variant = .{
         .slug = "bad\x1b[31m-slug\u{202e}x",
@@ -573,7 +573,7 @@ test "model benchmark output escapes Unicode bidi and ANSI control sequences" {
         .creator = "Evil\u{202e}Corp\x1b[2J",
         .iq = 60,
     };
-    const row: config.models.Row = .{
+    const row: config.catalog.Row = .{
         .id = "bad",
         .availability = .configured_only,
         .owned_by = null,
@@ -623,7 +623,7 @@ test "model benchmark output escapes Unicode bidi and ANSI control sequences" {
     try env.put("HOME", home);
     var out: Writer.Allocating = .init(a);
     var err: Writer.Allocating = .init(a);
-    const parsed = try cli.start(a, &.{ "hanu", "model", "show", "astra", "--offline" }, false, &out.writer, &err.writer);
+    const parsed = try @import("parse.zig").start(a, &.{ "hanu", "model", "show", "astra", "--offline" }, false, &out.writer, &err.writer);
     try t.expect(parsed == .run);
     try t.expectEqual(0, try run(.{ .project = tmp.dir, .arena = a, .gpa = t.allocator, .env = &env, .out = &out.writer, .err = &err.writer, .io = t.io, .width = null }, parsed.run));
     try t.expect(std.mem.find(u8, out.written(), "AA benchmark (not billing):") != null);

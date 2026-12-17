@@ -29,6 +29,7 @@ pub fn directory(io: Io, base: Io.Dir, path: Path, create: bool, reason: ?*?[]co
     return dir;
 }
 
+pub const Target = enum { user, project };
 pub const Access = enum { project, user, cache, credentials };
 
 /// Resolve system aliases through HOME, never below it. Never create HOME.
