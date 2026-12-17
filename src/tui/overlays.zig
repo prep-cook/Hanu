@@ -255,6 +255,9 @@ fn progressKey(o: *O, k: v.Key, pasted: bool) !Action {
     const ids = try ar.allocator().alloc([]const u8, all.list.len);
     for (all.list, ids) |line, *id| id.* = line.id;
     defer ui.task_cursor = o.progress.cursor;
+    // Until the window asked for arrives, PgDn asks for nothing more: each
+    // next cursor once.
+    if (k.codepoint == v.Key.page_down and ui.window_cursor != o.progress.cursor) return .none;
     return switch (o.progress.key(k, ids, ui.window_next)) {
         .none => .none,
         .close => .close,
@@ -2151,4 +2154,24 @@ test "settlement reconciles a background pager with the verified file: one that 
     try p.backgroundFacts(&engine, null, .{ .observed_bytes = 9, .saved_bytes = 9, .archive_error = .identity, .log_incomplete = true }, false);
     try t.expect(p.archive == null and p.body.text.items.len == 0 and p.top == 0);
     try t.expectEqualStrings("no verified archive\nsaved 9/9 B · archive I/O failure: identity (incomplete)", p.info.text.items);
+}
+
+test "Progress pages forward once until the window it asked for arrives" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var ui: View = .{ .a = ar.allocator(), .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    var rows: [150]rt.TaskView = undefined;
+    for (&rows, 0..) |*task, i| task.* = .{ .slot = @intCast(i), .id = .{ .epoch = 1, .call = 1, .op = @intCast(i + 1) }, .state = .running, .timeout_s = 60 };
+    try ui.setTasks(.{ .rows = rows[0..100], .total = 150, .next = 100, .version = 1 });
+    var o = progressView(&ui);
+    o.progress.at_end = true;
+    for (0..3) |_| _ = try o.key(.{ .codepoint = v.Key.page_down }, false);
+    try t.expectEqual(1, o.progress.depth);
+    try t.expectEqual(100, ui.task_cursor);
+    // The window arrives; PgUp at its top goes back to the first.
+    try ui.setTasks(.{ .cursor = 100, .rows = rows[100..150], .total = 150, .version = 1 });
+    _ = try o.key(.{ .codepoint = v.Key.page_up }, false);
+    try t.expectEqual(0, o.progress.depth);
+    try t.expectEqual(0, ui.task_cursor);
 }
