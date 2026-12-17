@@ -1075,6 +1075,12 @@ test "setup source report separates target, inherited values, catalog, environme
     try t.expectEqualStrings("0.2500", item(items, "context_budget").target.?);
     try t.expect(item(items, "store").target == null);
     try t.expect(mem.find(u8, try std.json.Stringify.valueAlloc(a, items, .{}), "hidden-value") == null);
+    const project = try config.explain(a, t.io, tmp.dir, &env, .{ .target = .project, .flags = &.{ "--extra-headers", "{\"x-test\":\"flag-value\"}" } });
+    try t.expectEqualStrings("true", item(project, "retry.jitter").target.?);
+    try t.expect(item(project, "context_budget").target == null);
+    const headers = item(project, "extra_headers");
+    try t.expect(headers.target == null and mem.eql(u8, headers.source, "flag"));
+    try t.expect(mem.find(u8, headers.value, "<hidden>") != null and mem.find(u8, headers.value, "flag-value") == null);
 }
 
 test "setup save validates staged config and both catalogs against project, environment and flags" {
@@ -1175,4 +1181,24 @@ test "setup auth skips saved reads for live, invalid, worker and offline credent
     try env.put("HANU_API_KEY", &@as([8193]u8, @splat('x')));
     _ = try config.models.report(a, t.io, cfg, &env, .{ .id = "detail", .offline = true }, "hanu/test", lookup);
     try t.expectError(error.InvalidCredential, config.models.report(a, t.io, cfg, &env, .{ .id = "detail" }, "hanu/test", lookup));
+}
+
+test "setup batch includes the trailing newline in the 64 KiB limit" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(a);
+    const empty = try config.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "skills_dirs", .text = "[\"\"]" }});
+    const limit = 64 * 1024;
+    const padding = try a.alloc(u8, limit - empty.write.bytes.len + 1);
+    @memset(padding, 'a');
+    const fit = try a.print("[\"{s}\"]", .{padding[1..]});
+    try config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "skills_dirs", .text = fit }});
+    const too_big = try a.print("[\"{s}\"]", .{padding});
+    try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "skills_dirs", .text = too_big }}));
+    const bytes = try tmp.dir.readFileAlloc(t.io, ".hanu/config.json", a, .unlimited);
+    try t.expectEqual(limit, bytes.len);
+    try t.expectEqual('\n', bytes[limit - 1]);
 }
