@@ -29,14 +29,7 @@ state_path: Text,
 staging_path: Text,
 
 fn owned(fd: std.posix.fd_t) !void {
-    if (@import("builtin").os.tag == .linux) {
-        const linux = std.os.linux;
-        var stat: linux.Statx = undefined;
-        if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .UID = true }, &stat)) != .SUCCESS or !stat.mask.UID or stat.uid != linux.geteuid()) return error.TaskUnavailable;
-    } else {
-        var stat: std.c.Stat = undefined;
-        if (std.c.fstat(fd, &stat) != 0 or stat.uid != std.c.geteuid()) return error.TaskUnavailable;
-    }
+    if (!@import("hanu_ownership").owned(fd)) return error.TaskUnavailable;
 }
 
 fn directory(io: Io, dir: Io.Dir, absolute: Text) !void {

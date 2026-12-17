@@ -32,7 +32,7 @@
 | L1 `provider` | Bash `description` | `160 B` | Collapse runs of controls and whitespace to one space. Trim and cut at a UTF-8 boundary. Omit empty descriptions. |
 | L1 `provider` | Provider streams | `1 MiB` per SSE line and per event payload; `16 MiB` of payloads per stream; `1,024` output items. Kimi requests at most `16,384` output tokens. Messages uses the model’s configured `max_tokens` or `16,384` if unset. Messages allows at most 128 nesting levels per block. | Overflow is a protocol error. Count LF separators between SSE `data` fields in payload size. |
 | L1 `provider` | Retries | `max_attempts <= 64`, `max_delay_ms <= 300000` | See [§3.2](3-dataplanes.md#retries-and-io) for fallback and backoff. |
-| L1 `store/stats` | Serialized JSON cache including metadata | `16 MiB` | Check size before decoding. Evict whole sessions oldest journal mtime first. Verify evicted journals again on the next open. |
+| L1 `store/stats` | Serialized JSON cache including metadata | `16 MiB` | Check size before decoding. Evict whole sessions oldest journal mtime first. Measure the remaining JSON before allocating the write buffer. Verify evicted journals again on the next open. |
 | L1 `store` | Draft and final closed projection | `8 MiB` | Preserve only the bounded read prefix of an oversized draft in `.rejected`. See [§2.2](2-model.md#22-closed-history) for rollback. |
 | L3 `config` | Skills index, not scan time | `64` entries / `160` codepoints each | Sort and deduplicate. `hanu skill list` warns on truncation. |
 

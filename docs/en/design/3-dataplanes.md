@@ -35,6 +35,8 @@ On the worker, call `hanu_runtime.stats.load(gpa, io, root, cache, now_ms)` with
 
 `Config.cache_dir` selects `$XDG_CACHE_HOME/hanu/usage-stats-v1.json` or `$HOME/.cache/hanu/usage-stats-v1.json`. Ignore relative roots. Without an absolute root and a private directory, skip disk caching. Rebuild on invalid JSON, checksum failure, version mismatch or a different sessions root (device and inode). Bump the version when counting, verification or units change.
 
+The cache is checked, not authenticated. Accept only a single-link `0600` file owned by the effective user. The unkeyed SHA-256 checksum detects corruption. Anyone who can rewrite the file can also replace its checksum. Reject duplicate day and model pairs within a session, cached tokens above input, inconsistent request counts and spans outside the row’s UTC day.
+
 ### Turn file records
 
 The store syncs the final foreground batch and publishes its head in `meta.json`. Only after `Report.published` may the owner append and sync one `turn_files` record for the turn. Its `head` is a session node ID, not Git HEAD. A missing record does not mean a clean turn.

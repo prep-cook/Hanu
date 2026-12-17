@@ -26,15 +26,7 @@ pub fn directory(io: Io, base: Io.Dir, path: Path, create: bool, reason: ?*?[]co
     return dir;
 }
 
-pub fn owned(fd: posix.fd_t) bool {
-    if (@import("builtin").os.tag == .linux) {
-        const l = std.os.linux;
-        var st: l.Statx = undefined;
-        return l.statx(fd, "", l.AT.EMPTY_PATH, .{ .UID = true }, &st) == 0 and st.mask.UID and st.uid == l.geteuid();
-    }
-    var st: std.c.Stat = undefined;
-    return std.c.fstat(fd, &st) == 0 and st.uid == std.c.geteuid();
-}
+pub const owned = @import("hanu_ownership").owned;
 
 pub const Access = enum { project, user, cache, credentials };
 

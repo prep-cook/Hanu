@@ -11,6 +11,7 @@ pub fn build(b: *Build) void {
     tests.dependOn(dag);
 
     const model = layer(b, "model/types", target, optimize);
+    const ownership = layer(b, "ownership", target, optimize);
     const store = layer(b, "store/session", target, optimize);
     const provider = layer(b, "provider/probe", target, optimize);
     fuzz(b, "fuzz-lineage", store, "fuzz multi-branch rewind");
@@ -22,6 +23,8 @@ pub fn build(b: *Build) void {
     const config = layer(b, "config/config", target, optimize);
     const app = layer(b, "app/main", target, optimize);
     for ([_]*Module{ store, provider, exec, runtime, proto, headless }) |m| m.addImport("hanu_model", model);
+    store.addImport("hanu_ownership", ownership);
+    config.addImport("hanu_ownership", ownership);
     runtime.addImport("hanu_store", store);
     runtime.addImport("hanu_provider", provider);
     runtime.addImport("hanu_exec", exec);

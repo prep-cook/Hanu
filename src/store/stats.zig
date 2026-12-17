@@ -364,8 +364,13 @@ const Index = std.StringHashMapUnmanaged(Session);
 fn readCache(a: A, io: Io, cache: Io.Dir, root: Identity) !Index {
     const file = try fs.regular(io, cache, filename);
     defer file.close(io);
+    return readCacheFile(a, io, file, root, @import("hanu_ownership").owned(file.handle));
+}
+
+fn readCacheFile(a: A, io: Io, file: Io.File, root: Identity, owned: bool) !Index {
+    if (!owned) return error.InvalidCache;
     const stat = try file.stat(io);
-    if (stat.size <= trailer_size or stat.size > max_bytes or stat.permissions.toMode() & 0o777 != 0o600 or stat.nlink != 1) return error.InvalidCache;
+    if (stat.size <= trailer_size or stat.size > max_bytes or stat.permissions.toMode() & 0o7777 != 0o600 or stat.nlink != 1) return error.InvalidCache;
     const bytes = try a.alloc(u8, @intCast(stat.size));
     if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.InvalidCache;
     const disk = try std.json.parseFromSliceLeaky(Disk, a, bytes, .{});
@@ -377,11 +382,16 @@ fn readCache(a: A, io: Io, cache: Io.Dir, root: Identity) !Index {
         try io.checkCancel();
         if (!inventory.validId(session.id)) return error.InvalidCache;
         if (session.owned.len % hash_len != 0 or (session.shared.len != 0 and session.shared.len != hash_len)) return error.InvalidCache;
+        var days: std.AutoHashMapUnmanaged(i64, std.StringHashMapUnmanaged(void)) = .empty;
         for (session.rows) |row| {
             const c = row.totals;
-            if (c.requests == 0 or c.priced > c.requests or c.write_reports > c.requests or
+            if (c.requests == 0 or c.priced > c.requests or c.write_reports > c.requests or c.cached > c.input or
                 row.span.first_ms > row.span.last_ms or utcDay(row.span.first_ms) != row.day or
                 utcDay(row.span.last_ms) != row.day) return error.InvalidCache;
+            if (session.rows.len > 1) {
+                const models = (try days.getOrPutValue(a, row.day, .empty)).value_ptr;
+                if ((try models.getOrPut(a, row.model)).found_existing) return error.InvalidCache;
+            }
         }
         const name = try a.print("{s}/{s}", .{ session.project, session.id });
         const entry = try index.getOrPut(a, name);
@@ -391,11 +401,8 @@ fn readCache(a: A, io: Io, cache: Io.Dir, root: Identity) !Index {
     return index;
 }
 
-fn writeCache(a: A, io: Io, cache: Io.Dir, root: Identity, sessions: []Session) !void {
-    mem.sort(Session, sessions, {}, Session.newest);
-    const buf = try a.alloc(u8, max_bytes);
-    var w = Io.Writer.fixed(buf[0 .. buf.len - 1 - trailer_size]);
-    var json: std.json.Stringify = .{ .writer = &w };
+fn cacheHeader(w: *Io.Writer, root: Identity) !std.json.Stringify {
+    var json: std.json.Stringify = .{ .writer = w };
     try json.beginObject();
     try json.objectField("version");
     try json.write(version);
@@ -403,16 +410,31 @@ fn writeCache(a: A, io: Io, cache: Io.Dir, root: Identity, sessions: []Session) 
     try json.write(root);
     try json.objectField("sessions");
     try json.beginArray();
+    return json;
+}
+
+fn writeCache(a: A, io: Io, cache: Io.Dir, root: Identity, sessions: []Session) !void {
+    mem.sort(Session, sessions, {}, Session.newest);
+    // Measure complete sessions, reserving the closing bracket and checksum.
+    var scratch: [4096]u8 = undefined;
+    var size = Io.Writer.Discarding.init(&scratch);
+    var measure = try cacheHeader(&size.writer, root);
+    var count: usize = 0;
+    var len = size.fullCount();
     for (sessions) |session| {
         try io.checkCancel();
-        const before = w.end;
-        json.write(session) catch {
-            w.end = before;
-            break;
-        };
+        try measure.write(session);
+        if (size.fullCount() > max_bytes - 1 - trailer_size) break;
+        len = size.fullCount();
+        count += 1;
     }
-    w.buffer = buf;
-    try w.writeByte(']');
+    var w = Io.Writer.fixed(try a.alloc(u8, @intCast(len + 1 + trailer_size)));
+    var json = try cacheHeader(&w, root);
+    for (sessions[0..count]) |session| {
+        try io.checkCancel();
+        try json.write(session);
+    }
+    try json.endArray();
     const hash = m.BlobHash.of(w.buffered());
     try w.writeAll(checksum_field);
     try w.writeAll(&hash.hex());
@@ -583,4 +605,115 @@ test "stats: write coverage follows the selected days and models" {
     try t.expect(all.models[0].totals.writes() == null);
     try t.expectEqual(0, all.models[1].totals.writes().?);
     try t.expectEqual(0, st.summary(.week).totals.writes().?);
+}
+
+// Use the writer so every malformed cache still has a matching checksum.
+fn expectInvalidCache(fault: enum { mode, links, owner, id, shared, owned, requests, priced, writes, cached, span, first, last, duplicate }) !void {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root: Identity = .{ .device = 1, .inode = 2 };
+    const row: Row = .{ .day = 0, .model = "m", .totals = .{ .requests = 1, .input = 1 }, .span = .{ .first_ms = 1, .last_ms = 2 } };
+    var rows = [_]Row{ row, row };
+    var session: Session = .{ .project = "p", .id = "id", .key = std.mem.zeroes(Key), .rows = rows[0..1], .owned = &m.BlobHash.of("test").hex() };
+    switch (fault) {
+        .id => session.id = "a.b",
+        .shared => {
+            session.parent = "source";
+            session.shared = "short";
+        },
+        .owned => session.owned = "short",
+        .requests => rows[0].totals.requests = 0,
+        .priced => rows[0].totals.priced = 2,
+        .writes => rows[0].totals.write_reports = 2,
+        .cached => rows[0].totals.cached = 2,
+        .span => rows[0].span.first_ms = 3,
+        .first => rows[0].span.first_ms = -1,
+        .last => rows[0].span.last_ms = 86_400_000,
+        .duplicate => session.rows = &rows,
+        else => {},
+    }
+    var sessions = [_]Session{session};
+    try writeCache(a, t.io, tmp.dir, root, &sessions);
+    switch (fault) {
+        .mode => try tmp.dir.setFilePermissions(t.io, filename, .fromMode(0o640), .{}),
+        .links => try tmp.dir.hardLink(filename, tmp.dir, "copy", t.io, .{}),
+        .owner => {
+            // Simulate a foreign owner without requiring chown privileges.
+            const file = try fs.regular(t.io, tmp.dir, filename);
+            defer file.close(t.io);
+            return t.expectError(error.InvalidCache, readCacheFile(a, t.io, file, root, false));
+        },
+        else => {},
+    }
+    try t.expectError(error.InvalidCache, readCache(a, t.io, tmp.dir, root));
+}
+
+test "stats: cache rejects group-readable mode" {
+    try expectInvalidCache(.mode);
+}
+
+test "stats: cache rejects multiple hard links" {
+    try expectInvalidCache(.links);
+}
+
+test "stats: cache rejects a foreign owner" {
+    try expectInvalidCache(.owner);
+}
+
+test "stats: cache rejects an invalid session ID" {
+    try expectInvalidCache(.id);
+}
+
+test "stats: cache rejects a truncated shared batch ID" {
+    try expectInvalidCache(.shared);
+}
+
+test "stats: cache rejects a truncated contributing batch ID" {
+    try expectInvalidCache(.owned);
+}
+
+test "stats: cache rejects zero requests" {
+    try expectInvalidCache(.requests);
+}
+
+test "stats: cache rejects more prices than requests" {
+    try expectInvalidCache(.priced);
+}
+
+test "stats: cache rejects more write reports than requests" {
+    try expectInvalidCache(.writes);
+}
+
+test "stats: cache rejects more cached tokens than input" {
+    try expectInvalidCache(.cached);
+}
+
+test "stats: cache rejects a reversed span" {
+    try expectInvalidCache(.span);
+}
+
+test "stats: cache rejects a start before the row day" {
+    try expectInvalidCache(.first);
+}
+
+test "stats: cache rejects an end after the row day" {
+    try expectInvalidCache(.last);
+}
+
+test "stats: cache rejects duplicate day and model rows" {
+    try expectInvalidCache(.duplicate);
+}
+
+test "stats: small cache write fits a small allocator" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    var small = std.heap.FixedBufferAllocator.init(&buf);
+    var sessions = [_]Session{.{ .project = "p", .id = "id", .key = std.mem.zeroes(Key), .rows = &.{} }};
+    try writeCache(small.allocator(), t.io, tmp.dir, .{ .device = 1, .inode = 2 }, &sessions);
 }

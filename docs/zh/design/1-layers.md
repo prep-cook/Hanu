@@ -29,6 +29,8 @@ graph TB
     MAIN --> MCP
     CFG --> PROV
     CFG --> MOD
+    CFG --> UID[hanu_ownership]
+    STR --> UID
     TUI --> ENG
     TUI --> MOD
     HEAD --> ENG
