@@ -1567,7 +1567,30 @@ const bytes = cells.bytes;
 const tokens = cells.tokens;
 const duration = cells.duration;
 
-pub fn logRow(s: *View, a: A, w: v.Window, y: u16, i: usize, style: v.Style) !void {
+/// The /logs fact columns: duration, size and line count each right-aligned,
+/// then the log notes left-aligned, so every column's values share an edge.
+pub const LogColumns = struct {
+    widths: [4]u16 = @splat(0),
+    const gap = 2;
+
+    pub fn fit(c: *LogColumns, facts: [4][]const u8) void {
+        for (&c.widths, facts) |*n, fact| n.* = @max(n.*, theme.width(fact));
+    }
+
+    /// The columns' width with the gaps between them.
+    fn width(c: LogColumns) u16 {
+        const notes = c.widths[3];
+        return c.widths[0] + c.widths[1] + c.widths[2] + 2 * gap + if (notes == 0) 0 else gap + notes;
+    }
+};
+
+/// Widen `cols` to fit call `i`'s facts.
+pub fn fitLog(s: *View, a: A, cols: *LogColumns, i: usize) !void {
+    if (try s.callAt(i).facts(a, s.now())) |facts| cols.fit(facts);
+}
+
+/// One /logs row: number, state and command, then the facts in `cols`.
+pub fn logRow(s: *View, a: A, w: v.Window, y: u16, i: usize, style: v.Style, cols: LogColumns) !void {
     const b = s.callAt(i);
     const pal = s.palette();
     const badge = try b.badge(a);
@@ -1577,9 +1600,27 @@ pub fn logRow(s: *View, a: A, w: v.Window, y: u16, i: usize, style: v.Style) !vo
     x = pal.write(w, y, x, marker, .{ .fg = pal.@"error", .bg = style.bg, .bold = true });
     x = pal.write(w, y, x, badge, .{ .fg = b.accent(pal), .bg = style.bg, .bold = true });
     x = pal.write(w, y, x, " $", style);
-    const stat = try b.stats(a, s.now(), " [log]", w.width -| x -| 8);
+    const st: v.Style = .{ .fg = if (b.log_incomplete) pal.@"error" else pal.subtle, .bg = style.bg };
+    const available = w.width -| x -| 8;
     var right = w.width;
-    if (kit.flushRight(pal, w, y, stat, .{ .fg = if (b.log_incomplete) pal.@"error" else pal.subtle, .bg = style.bg }, 0)) |at| right = at - 2;
+    if (try b.facts(a, s.now())) |facts| {
+        var c = cols;
+        c.fit(facts);
+        if (c.width() <= available) {
+            var edge = w.width;
+            if (c.widths[3] != 0) {
+                _ = pal.write(w, y, edge - c.widths[3], facts[3], st);
+                edge -= c.widths[3] + LogColumns.gap;
+            }
+            var k: usize = 3;
+            while (k > 0) {
+                k -= 1;
+                _ = pal.write(w, y, edge - theme.width(facts[k]), facts[k], st);
+                edge -|= c.widths[k] + LogColumns.gap;
+            }
+            right = w.width - c.width() - 2;
+        } else if (kit.flushRight(pal, w, y, b.shortFacts(available), st, 0)) |at| right = at - 2;
+    }
     try Doc.label(a, pal, theme.strip(w, x, right -| x), y, try command.literal(a, b.cmd), style, s.links());
 }
 
@@ -2720,7 +2761,7 @@ test "sealed cards and both partial captions survive live rollback and replay" {
         try t.expectEqualStrings("○ Bash(also never)", try rowText(a, w, 8));
         try t.expectEqual(10, ui.selection.port.total);
         try t.expectEqual(ui.palette().muted, w.readCell(0, 5).?.style.fg);
-        try ui.logRow(a, w, 10, 0, .{});
+        try ui.logRow(a, w, 10, 0, .{}, .{});
         const row = try rowText(a, w, 10);
         try t.expect(mem.find(u8, row, "NOT STARTED") != null);
         try t.expect(mem.find(u8, row, "0ms") == null and mem.find(u8, row, "0 B") == null);
@@ -2747,7 +2788,7 @@ test "incomplete output stays visible on the command and in logs" {
     for ([_]u16{ 80, 36 }) |width| {
         const w = try testWindow(a, width, 6);
         try ui.transcript(a, w, 0);
-        try ui.logRow(a, w, 5, 0, .{});
+        try ui.logRow(a, w, 5, 0, .{}, .{});
         for ([_]u16{ 1, 5 }) |y| try t.expect(mem.find(u8, try rowText(a, w, y), "incomplete") != null);
     }
 }
@@ -3389,7 +3430,7 @@ test "one visible row excludes a call below it and narrow labels keep their fact
     try t.expectEqualStrings("  ⎿  not started", try rowText(a, w, 3));
     ui.blocks.items[1].state = .ok;
     ui.blocks.items[1].log_incomplete = true;
-    try ui.logRow(a, w, 5, 0, .{});
+    try ui.logRow(a, w, 5, 0, .{}, .{});
     try t.expect(mem.find(u8, try rowText(a, w, 5), "!OK") != null);
 }
 

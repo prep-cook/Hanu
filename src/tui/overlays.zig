@@ -804,6 +804,8 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         y += 1;
     }
     if (o.picker()) {
+        var log_cols: View.LogColumns = .{};
+        if (o.kind == .logs) for (0..o.entryCount()) |i| try o.view.?.fitLog(frame, &log_cols, o.rawIndex(i));
         for (o.top..o.entryCount()) |i| {
             if (y >= footer) break;
             const active = i == o.selected;
@@ -811,7 +813,7 @@ pub fn render(o: *O, frame: A, win: v.Window, pal: *const theme.Palette) !void {
             const row = theme.strip(rows, kit.item_x, rows.width);
             const style: v.Style = .{ .fg = if (active) pal.text else pal.subtle, .bg = bg };
             if (o.kind == .logs) {
-                try o.view.?.logRow(frame, row, y, o.rawIndex(i), style);
+                try o.view.?.logRow(frame, row, y, o.rawIndex(i), style, log_cols);
             } else try Doc.label(frame, pal, row, y, o.entries.items[i].label, style, links);
             y += 1;
         }
@@ -982,15 +984,16 @@ test "logs reuse the rewind selector, show live call states and navigate by page
     const labels = [_][]const u8{ "OK", "exit=7", "TIMEOUT", "CANCELLED", "NO_EXIT", "RUN", "QUEUED" };
     for (labels, 0..) |id, i| {
         try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = "  printf \x1b[31mtest\nsecret" } } });
+        // Durations, sizes and line counts of different widths.
         if (i < 5) try ui.update(.{ .tool_summary = .{
             .id = id,
-            .output = "first\nlast\n",
+            .output = if (i == 1) "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n" else "first\nlast\n",
             .code = if (i == 0) 0 else if (i == 4) null else 7,
             .failed = i != 0,
             .timed_out = i == 2,
             .cancelled = i == 3,
-            .bytes = 2048,
-            .ms = 9,
+            .bytes = if (i == 3) 512 else 2048,
+            .ms = if (i == 2) 1234 else 9,
             .archive = if (i == 0) "out.log" else null,
         } });
     }
@@ -1008,9 +1011,15 @@ test "logs reuse the rewind selector, show live call states and navigate by page
         try t.expect(std.mem.find(u8, text.items, label) != null);
         if (i == 1) try t.expectEqual(pal.warning, w.readCell(5, y).?.style.fg);
         if (i >= 2 and i <= 4) try t.expectEqual(pal.@"error", w.readCell(5, y).?.style.fg);
-        // The facts end at the right margin.
-        if (i == 0) try t.expect(std.mem.endsWith(u8, text.items, "9ms · 2.0 KiB · 2L [log]  "));
+        // The facts end at the right margin, `[log]` after the columns.
+        if (i == 0) try t.expect(std.mem.endsWith(u8, text.items, "9ms  2.0 KiB   2L  [log]  "));
         try t.expectEqual(i == 6, v.Color.eql(w.readCell(2, y).?.style.bg, pal.selection_bg));
+    }
+    // Each fact column ends in one column on every row that has facts, the
+    // durations (9ms, 1234ms), sizes (2.0 KiB, 512 B) and counts (2L, 12L)
+    // of different widths: before the 5-column notes field at the margin.
+    for (2..7) |y| {
+        for ([_]u16{ 55, 56, 65, 70 }, [_][]const u8{ "m", "s", "B", "L" }) |x, c| try t.expectEqualStrings(c, w.readCell(x, @intCast(y)).?.char.grapheme);
     }
     try t.expectEqualStrings(kit.glyph.select, w.readCell(0, 8).?.char.grapheme);
     o.page = 3;

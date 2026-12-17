@@ -166,12 +166,20 @@ pub const Block = struct {
         };
     }
 
-    pub fn stats(b: *const Block, a: A, tick: i64, log_suffix: []const u8, available: u16) ![]const u8 {
-        if (b.state == .not_started or b.state == .queued or available == 0) return "";
-        const count = b.logical_lines;
-        const full = try a.print("{d}ms · {s} · {d}L{s}{s}", .{ b.elapsed(tick), try bytes(a, b.total), count, if (b.archive != null) log_suffix else "", if (b.log_incomplete) " · output incomplete" else "" });
-        if (theme.width(full) <= available) return full;
-        if (b.log_incomplete) return if (available >= 10) "incomplete" else "!";
+    /// The /logs facts: duration, size, line count and the notes on its
+    /// log; null before the call starts.
+    pub fn facts(b: *const Block, a: A, tick: i64) !?[4][]const u8 {
+        if (b.state == .not_started or b.state == .queued) return null;
+        const note: []const u8 = if (b.archive == null)
+            if (b.log_incomplete) "output incomplete" else ""
+        else if (b.log_incomplete) "[log] · output incomplete" else "[log]";
+        return .{ try a.print("{d}ms", .{b.elapsed(tick)}), try bytes(a, b.total), try a.print("{d}L", .{b.logical_lines}), note };
+    }
+
+    /// What a /logs row too narrow for its facts keeps in `available` columns.
+    pub fn shortFacts(b: *const Block, available: u16) []const u8 {
+        if (b.state == .not_started or b.state == .queued) return "";
+        if (b.log_incomplete) return if (available >= 10) "incomplete" else if (available >= 1) "!" else "";
         return if (b.archive != null and available >= 5) "[log]" else "";
     }
 
