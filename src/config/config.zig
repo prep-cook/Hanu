@@ -50,7 +50,7 @@ fn Leaf(comptime count: bool) type {
                 .string => if (count) return error.InvalidEnumTag else sizeString(try std.json.innerParse([]const u8, a, source, options)) catch return error.InvalidEnumTag,
                 else => return error.InvalidEnumTag,
             };
-            if (if (count) n > task.capacity else n == 0) return error.InvalidEnumTag;
+            if (count and n > std.math.maxInt(u32)) return error.InvalidEnumTag;
             return .{ .value = n };
         }
     };
@@ -573,6 +573,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
 /// The checks every resolved configuration passes, ending with the endpoints.
 fn validate(arena: Allocator, s: Settings, purpose: Purpose, api: provider.transport.Api) !provider.transport.Endpoints {
     try s.retry.validate();
+    if (s.background.max_tasks > task.capacity or s.background.archive_max == 0 or s.background.archive_total == 0) return error.InvalidConfig;
     if (s.ws_soft_ttl_s == 0 or s.ws_idle_ttl_s == 0) return error.InvalidConfig;
     if (!models.validId(s.model) or s.api_key_env.len == 0 or mem.findAny(u8, s.api_key_env, "=\x00") != null) return error.InvalidConfig;
     if (mem.eql(u8, s.api_key_env, s.aa_api_key_env) or mem.eql(u8, s.api_key_env, default_aa_env)) return error.InvalidConfig;
