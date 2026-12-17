@@ -4624,6 +4624,52 @@ test "task window requests coalesce at the latest cursor before checking capacit
     try t.expectEqual(0, q.items[0].data.command.task_window);
 }
 
+fn expectWindowWait(kind: Mail.Kind) !void {
+    const t = std.testing;
+    const Probe = struct {
+        delivered: Io.Event = .unset,
+        received: usize = 0,
+
+        fn observe(ptr: *anyopaque, _: TaskViews) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.delivered.set(t.io);
+        }
+
+        fn run(self: *@This(), pub_: Publish, k: Mail.Kind, ticket: tr.Ticket) void {
+            defer if (k == .timer) timer(pub_, ticket, 0) else pub_.end(.model);
+            // The first callback precedes the cancellation checks. Only a worker
+            // that survives them can receive the second window.
+            for (0..2) |_| {
+                pub_.rt.post(.{ .task_window = 0 }) catch return;
+                self.delivered.waitTimeout(t.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch return;
+                self.delivered.reset();
+                self.received += 1;
+            }
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var probe: Probe = .{};
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{ .ptr = &probe, .tasks = Probe.observe });
+    defer r.deinit();
+    const ticket = r.fence.issue();
+    const key: Mail.Key = .{ .epoch = r.epoch, .attempt = ticket.generation };
+    if (kind == .model) try r.command(.cancel) else r.link.opts.policy.enabled = false;
+    var worker = try t.io.concurrent(Probe.run, .{ &probe, Publish{ .rt = &r, .key = key }, kind, ticket });
+    const wake = try r.wait(key, kind, &worker);
+    try t.expectEqual(2, probe.received);
+    if (kind == .timer) try (wake orelse return error.Canceled).check();
+}
+
+test "task window requests preserve a timer wait with retry disabled" {
+    try expectWindowWait(.timer);
+}
+
+test "task window requests preserve a model wait with a pending target" {
+    try expectWindowWait(.model);
+}
+
 test "task window requests notify while idle and during a silent exec without changing the turn" {
     const t = std.testing;
     const Trace = struct {
