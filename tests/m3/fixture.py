@@ -168,7 +168,7 @@ class Gateway(http.server.BaseHTTPRequestHandler):
 
 
 class Lab:
-    def __init__(self,name, reply, *, mode='ws', handshake=lambda n:(101,None), retry=None):
+    def __init__(self,name, reply, *, mode='ws', handshake=lambda n:(101,None), retry=None, background=None):
         self.name=name; self.reply=reply; self.handshake=handshake; self.wires=[]; self.gets=0; self.posts=0; self.errors=[]
         self.log=(records/(name+'-wire.jsonl')).open('w',buffering=1); self.lock=threading.Lock()
         self.srv=http.server.ThreadingHTTPServer(('127.0.0.1',0),Gateway); self.srv.env=self
@@ -178,7 +178,9 @@ class Lab:
         self.base_url = f'http://127.0.0.1:{self.srv.server_port}/v1'
         (user/'config.json').write_text(json.dumps({'base_url':self.base_url}))
         policy = {'max_attempts': 4, 'initial_delay_ms': 0, 'max_delay_ms': 2000, 'jitter': False, **(retry or {})}
-        (project/'.hanu/config.json').write_text(json.dumps({'model':'fixture','transport':mode,'retry':policy}))
+        cfg = {'model':'fixture','transport':mode,'retry':policy}
+        if background is not None: cfg['background'] = background
+        (project/'.hanu/config.json').write_text(json.dumps(cfg))
     def record(self, obj):
         with self.lock: self.log.write(json.dumps(obj,ensure_ascii=False)+'\n')
     def __enter__(self):return self

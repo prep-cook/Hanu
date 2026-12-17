@@ -3734,7 +3734,7 @@ test "endTurn prioritizes steering over wake and never steals a live editor draf
         s.worker.?.await(t.io);
         try t.expect(try s.joinFinished());
         try t.expectEqual(1, trace.users);
-        try t.expectEqual(@as(u8, @intFromBool(!steering)), engine.session.meta.auto_used);
+        try t.expectEqual(@as(u32, @intFromBool(!steering)), engine.session.meta.auto_used);
         try t.expectEqualStrings("draft 保留", s.editor.bytes.items);
         try t.expectEqual(cursor, s.editor.cursor);
         try t.expectEqual(1, s.editor.history.items.len);

@@ -39,7 +39,7 @@ Auto-wake requires `Options.canTask()`. Arm it only after publishing real, non-b
 
 ### Auto-wake budget
 
-`meta.json` stores `auto_used` as an integer (`0..6`, default `0`). Validate it before tail repair. Forks inherit the count. Reset it only when publishing a human turn.
+`meta.json` stores `auto_used` as an unsigned 32-bit integer (default `0`). Validate it before tail repair. Forks inherit the count. Reset it only when publishing a human turn. `background.auto_limit` sets the cap per human turn (`0` disables the cap by default).
 
 `begin` charges each logical background request once before issuing a Ticket. Transport retries share the Guard. Failure and cancellation give no refund. Tool follow-ups in an auto turn keep charging until a human takes over. Human-turn follow-ups neither charge nor reset the budget.
 

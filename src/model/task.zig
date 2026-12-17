@@ -9,6 +9,7 @@ const eq = std.mem.eql;
 pub const capacity = 65_536;
 pub const Policy = struct {
     max_tasks: u32 = 0,
+    auto_limit: u32 = 0,
     archive_max: u64 = 5 * 1024 * 1024 * 1024,
     archive_total: u64 = 20 * 1024 * 1024 * 1024,
 
@@ -19,8 +20,22 @@ pub const Policy = struct {
 
 pub const max_batch = 64;
 pub const max_call = 16;
-pub const auto_limit = 6;
-pub const paused = "Auto paused 6/6 · send a message";
+pub const paused_prefix = "Auto paused ";
+pub const paused_suffix = " · send a message";
+
+pub fn pausedMessage(buf: *[64]u8, used: u32, limit: u32) Text {
+    return std.fmt.bufPrint(buf, "{s}{d}/{d}{s}", .{ paused_prefix, used, limit, paused_suffix }) catch unreachable;
+}
+
+pub fn pausedPrefix(msg: Text) ?Text {
+    const rest = std.mem.cutPrefix(u8, msg, paused_prefix) orelse return null;
+    const counts = std.mem.sliceTo(rest, ' ');
+    const slash = std.mem.findScalar(u8, counts, '/') orelse return null;
+    _ = std.fmt.parseUnsigned(u32, counts[0..slash], 10) catch return null;
+    const limit = std.fmt.parseUnsigned(u32, counts[slash + 1 ..], 10) catch return null;
+    if (limit == 0 or !std.mem.startsWith(u8, rest[counts.len..], paused_suffix)) return null;
+    return msg[0 .. paused_prefix.len + counts.len + paused_suffix.len];
+}
 
 fn decimal(comptime T: type, s: Text) !T {
     if (s.len == 0 or s[0] == '0') return error.InvalidTask;
@@ -490,4 +505,16 @@ test "S3 cuts require a discarded byte and exactly the saved offset" {
     p.cut = null;
     p.archive_error = .write;
     try p.validate();
+}
+
+test "pausedMessage formats dynamic limits and pausedPrefix matches only valid prefixes" {
+    const t = std.testing;
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("Auto paused 6/6 · send a message", pausedMessage(&buf, 6, 6));
+    try t.expectEqualStrings("Auto paused 12800/12800 · send a message", pausedMessage(&buf, 12800, 12800));
+    try t.expectEqualStrings("Auto paused 4294967295/4294967295 · send a message", pausedMessage(&buf, std.math.maxInt(u32), std.math.maxInt(u32)));
+    try t.expectEqualStrings("Auto paused 12800/12800 · send a message", pausedPrefix("Auto paused 12800/12800 · send a message · 1 failed").?);
+    try t.expectEqualStrings("Auto paused 10/6 · send a message", pausedPrefix("Auto paused 10/6 · send a message").?);
+    for ([_]Text{ "", "1 failed", "Auto paused 0/0 · send a message", "Auto paused 6/6", "Auto paused a/6 · send a message" }) |bad|
+        try t.expect(pausedPrefix(bad) == null);
 }

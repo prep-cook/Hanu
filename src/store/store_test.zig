@@ -1595,15 +1595,15 @@ test "automatic policy requires native tokens before tail repair; legacy omissio
     const at = std.mem.find(u8, bytes, "\"auto_used\":0,").?;
     const after = bytes[at + "\"auto_used\":0,".len ..];
     for ([_][]const u8{
-        "\"auto_used\":7,", "\"auto_used\":\"1\",", "\"auto_used\":1.0,", "\"auto_used\":1e0,", "\"auto_used\":-0,", "\"auto_used\":null,",
-        "",
+        "\"auto_used\":4294967296,", "\"auto_used\":\"1\",", "\"auto_used\":1.0,", "\"auto_used\":1e0,", "\"auto_used\":-0,", "\"auto_used\":null,",
+        "\"auto_used\":12800,",      "",
     }) |fields| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = "meta.json", .data = try std.mem.concat(a, u8, &.{ bytes[0..at], fields, after }) });
         const open = S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
-        if (fields.len == 0) {
+        if (fields.len == 0 or std.mem.eql(u8, fields, "\"auto_used\":12800,")) {
             var old = try open;
             defer old.close();
-            try t.expect(old.meta.auto_used == 0);
+            try t.expectEqual(@as(u32, if (fields.len == 0) 0 else 12800), old.meta.auto_used);
         } else {
             try t.expectError(error.InvalidMeta, open);
             try t.expect(std.mem.endsWith(u8, try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited), "TORN"));
@@ -1620,6 +1620,7 @@ test "automatic debit precedes guard return; non-human selection and acknowledge
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
         defer s.close();
+        s.auto_limit = 6;
         for (1..7) |count| {
             const g = try s.begin(a, .background);
             const disk = try std.json.parseFromSliceLeaky(S.Meta, a, try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited), .{});
@@ -1635,6 +1636,7 @@ test "automatic debit precedes guard return; non-human selection and acknowledge
     }
     var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
     defer s.close();
+    s.auto_limit = 6;
     try t.expectEqual(1, try s.acknowledgeEffects());
     try t.expectEqual(6, s.meta.auto_used);
     try t.expectError(error.AutoBudgetExhausted, s.begin(a, .background));
@@ -1644,6 +1646,9 @@ test "automatic debit precedes guard return; non-human selection and acknowledge
     @memset(data, 'x');
     try t.expectError(error.ContextTooLarge, s.commit(g, &.{ turn[0], .{ .model_turn = .{ .assistant_text = data } } }, 0));
     try t.expectEqual(6, s.meta.auto_used);
+    s.auto_limit = 0;
+    _ = try s.begin(a, .background);
+    try t.expectEqual(7, s.meta.auto_used);
 }
 
 test "only trusted complete human input resets the automatic request budget" {

@@ -59,6 +59,7 @@ fn Leaf(comptime count: bool) type {
 
 const BackgroundPatch = struct {
     max_tasks: Leaf(true) = .{},
+    auto_limit: Leaf(true) = .{},
     archive_max: Leaf(false) = .{},
     archive_total: Leaf(false) = .{},
 };
@@ -668,6 +669,7 @@ pub const keys = [_]Key{
     .{ .name = "ws_idle_ttl_s", .env = "HANU_WS_IDLE_TTL_S", .kind = .integer },
     .{ .name = "skills_dirs", .kind = .list },
     .{ .name = "background.max_tasks", .kind = .count },
+    .{ .name = "background.auto_limit", .kind = .count },
     .{ .name = "background.archive_max", .kind = .size },
     .{ .name = "background.archive_total", .kind = .size },
     .{ .name = "retry.enabled", .env = "HANU_AUTO_RETRY", .kind = .boolean },

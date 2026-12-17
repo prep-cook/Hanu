@@ -33,6 +33,7 @@ Hanu 不自动修复凭据文件。环境变量中的有效密钥仍可使用。
 | 配置项 | 默认值 | 用途 |
 |---|---|---|
 | `background.max_tasks` | `0` | 限制同时占用的槽数。`0` 不另设上限，正整数最大为 65,536。 |
+| `background.auto_limit` | `0` | 限制每个人类轮次的自动请求数（含工具跟进）。`0` 不设上限。 |
 | `background.archive_max` | `5 GiB` | 单个任务的归档上限。 |
 | `background.archive_total` | `20 GiB` | 所有未结算任务的归档总预算，不含历史归档。 |
 

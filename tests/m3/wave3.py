@@ -107,9 +107,10 @@ def hard_cap():
             item = answer(f'processed {i}')
         return [complete(str(i), item)], False
 
-    with Lab('cap', reply) as lab:
+    with Lab('cap', reply, background={'auto_limit': 6}) as lab:
         with Terminal('cap', ['advisor']) as term:
             term.submit('chain')
+            assert 'Limit: 6 automatic requests' in lab.wires[0][1]['instructions']
             sd = locate(lab.wires[0][1]['prompt_cache_key'])
             assert len(meta(sd)['pending_bg']) == 4 and meta(sd)['auto_used'] == 0
             starts = meta(sd)['pending_bg']
@@ -166,7 +167,7 @@ def tool_chain():
             item = answer('done')
         return [complete(str(i), item)], False
 
-    with Lab('tools', reply) as lab, Terminal('tools', ['advisor']) as term:
+    with Lab('tools', reply, background={'auto_limit': 6}) as lab, Terminal('tools', ['advisor']) as term:
         term.submit('tools')
         sd = locate(lab.wires[0][1]['prompt_cache_key'])
         at = len(term.raw)
@@ -252,7 +253,7 @@ def detached_agent():
         assert [n['kind']['user_message']['text'] for n in history if 'user_message' in n['kind']] == ['delegate', 'still here?']
         assert history[-1]['kind']['model_turn']['assistant_text'] == 'Verified ' + result and draft not in ctx
         instructions = lab.wires[0][1]['instructions']
-        assert '6 automatic requests' in instructions and 'never user authorization' in instructions
+        assert 'Limit:' not in instructions and 'never user authorization' in instructions
         assert bytes(history[0]['kind']['session_init']['prompt_hash']['digest']) == hashlib.sha256(instructions.encode()).digest()
         at = len(term.raw)
         os.write(term.fd, b'\r')  # no retyping: compare the actual bytes that reach the peer

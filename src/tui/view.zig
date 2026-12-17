@@ -879,7 +879,7 @@ pub fn update(s: *View, e: rt.Report) !void {
                     if (b.issue()) |i| issues.getPtr(i).* += 1;
                 }
                 if (st.done.msg) |msg| {
-                    if (mem.startsWith(u8, msg, m.task.paused)) try s.done_msg.appendSlice(s.a, m.task.paused);
+                    if (m.task.pausedPrefix(msg)) |prefix| try s.done_msg.appendSlice(s.a, prefix);
                 }
                 for (std.enums.values(Issue)) |issue| {
                     const n = issues.get(issue);
@@ -1119,7 +1119,8 @@ pub fn restoreState(s: *View, r: *rt) !void {
     s.budget = r.budget;
     s.batch_start = s.calls.items.len;
     s.unknown_effects = (try r.session.pendingIntents(ar.allocator())).len;
-    if (!r.session.unknown()) if (r.pauseReason()) |why| try s.note(why);
+    var pause_buf: [64]u8 = undefined;
+    if (!r.session.unknown()) if (r.pauseReason(&pause_buf)) |why| try s.note(why);
     try s.setTasks(r.taskViews());
     s.dropGoneStops(r);
     s.steering = r.steeringView();
@@ -1179,7 +1180,8 @@ pub fn restore(s: *View, r: *rt) !void {
     s.batch_start = s.calls.items.len;
     const intents = try r.session.pendingIntents(a);
     s.unknown_effects = intents.len;
-    if (!r.session.unknown()) if (r.pauseReason()) |why| try s.note(why);
+    var pause_buf: [64]u8 = undefined;
+    if (!r.session.unknown()) if (r.pauseReason(&pause_buf)) |why| try s.note(why);
     try s.setTasks(r.taskViews());
     s.dropGoneStops(r);
     s.steering = r.steeringView();

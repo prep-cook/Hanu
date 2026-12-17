@@ -132,6 +132,7 @@ pub const Options = struct {
             .project = if (o.identity.role == .advisor) null else project_instructions.load(io, cwd, &buf) catch null,
             .role = o.identity.role,
             .can_task = o.canTask(),
+            .auto_limit = o.background.auto_limit,
             .extra = o.advisor_text,
             .replace = o.replace_advisor,
         });
@@ -388,6 +389,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     errdefer a.free(ledger_path);
     var slots = try bg.Set.restore(a, session.meta.pending_bg);
     slots.limit = opts.background.limit();
+    session.auto_limit = opts.background.auto_limit;
     errdefer slots.deinit();
     const link = try tr.Session.init(a, io, conn);
     return .{
@@ -1150,9 +1152,14 @@ fn disarm(r: *Runtime) void {
     r.pending_wake = null;
 }
 
-pub fn pauseReason(r: *const Runtime) ?[]const u8 {
-    if (r.session.meta.auto_used >= m.task.auto_limit) return m.task.paused;
-    return null;
+pub fn autoPaused(r: *const Runtime) bool {
+    const limit = r.opts.background.auto_limit;
+    return limit != 0 and r.session.meta.auto_used >= limit;
+}
+
+pub fn pauseReason(r: *const Runtime, buf: *[64]u8) ?[]const u8 {
+    if (!r.autoPaused()) return null;
+    return m.task.pausedMessage(buf, r.session.meta.auto_used, r.opts.background.auto_limit);
 }
 
 pub fn canAutoWake(r: *const Runtime) bool {
@@ -1160,7 +1167,7 @@ pub fn canAutoWake(r: *const Runtime) bool {
     if (!r.opts.canTask() or !r.armed or hint.control != r.control_generation or
         hint.head != r.session.meta.head or !r.session.boundary(hint.head) or
         !r.session.usable or r.session.active or r.target != null or r.steered != 0 or
-        r.session.unknown() or r.opts.link.key.len == 0 or r.pauseReason() != null) return false;
+        r.session.unknown() or r.opts.link.key.len == 0 or r.autoPaused()) return false;
     var walk = r.session.tree().ancestors(hint.head);
     while (walk.next() catch return false) |node| {
         if (node.kind == .background_result and hint.last_id.eql(m.BlobHash.of(node.kind.background_result.id))) return true;
@@ -1302,7 +1309,8 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
             current = .human;
         } else if (current == .human and new_outputs == 0) return;
         if (current == .background) {
-            if (r.pauseReason()) |why| {
+            var pause_buf: [64]u8 = undefined;
+            if (r.pauseReason(&pause_buf)) |why| {
                 r.disarm();
                 if (new_outputs != 0) {
                     r.link.reset(); // Last outputs are durable but absent from the WS prefix.
@@ -1500,7 +1508,8 @@ fn loop(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
 
 fn finish(r: *Runtime, a: A, summary: m.TurnSummary, ended: *bool) !void {
     var msg = try m.feedback.failureSummary(a, summary);
-    if (r.pauseReason()) |why| {
+    var pause_buf: [64]u8 = undefined;
+    if (r.pauseReason(&pause_buf)) |why| {
         r.disarm();
         msg = if (msg) |issues| try a.print("{s} · {s}", .{ why, issues }) else why;
     }
@@ -1708,7 +1717,7 @@ fn accept(r: *Runtime, a: A, b: *Batch, h: Store.Handoff, result: m.ToolExec, cw
     if (accepted.ops.len == 0) return null;
     if (b.plan.inhibit) return "task operations discarded: /bg cancel all";
     if (result.state() != .ok) return "task operations discarded: Bash did not exit successfully";
-    if (b.guard.origin == .background and r.pauseReason() != null) {
+    if (b.guard.origin == .background and r.autoPaused()) {
         for (accepted.ops) |op| if (op.op == .watch) return "task operations discarded: auto budget exhausted";
     }
     defer r.refreshTasks();
@@ -1865,7 +1874,8 @@ pub fn drainBackground(r: *Runtime) !bool {
         const prior = r.session.meta.head;
         const budget = try r.session.commitBackground(receipts[0..n]);
         r.link.reset();
-        const pause = r.pauseReason();
+        var pause_buf: [64]u8 = undefined;
+        const pause = r.pauseReason(&pause_buf);
         const notify = r.armed and reportable;
         if (pause != null) {
             r.disarm();
@@ -3695,7 +3705,7 @@ const AutoTrace = struct {
     runtime: *Runtime = undefined,
     scenario: AutoCase,
     attempts: usize = 0,
-    debits: [8]u8 = @splat(0),
+    debits: [8]u32 = @splat(0),
     users: usize = 0,
     paused: bool = false,
 
@@ -3720,7 +3730,7 @@ const AutoTrace = struct {
                 };
             },
             .status => |st| if (st == .blocked) {
-                self.paused = st.blocked.kind == .question and std.mem.eql(u8, m.task.paused, st.blocked.msg.?);
+                self.paused = st.blocked.kind == .question and std.mem.eql(u8, "Auto paused 6/6 · send a message", st.blocked.msg.?);
             },
             else => {},
         }
@@ -3756,6 +3766,7 @@ fn exerciseAuto(scenario: AutoCase) !void {
     try env.put("PATH", t.environ.getPosix("PATH").?);
     var trace: AutoTrace = .{ .scenario = scenario };
     var opts = test_advisor;
+    if (scenario == .cap) opts.background.auto_limit = 6;
     opts.link = .{
         .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}),
         .key = "fixture",
@@ -3796,7 +3807,7 @@ fn exerciseAuto(scenario: AutoCase) !void {
     try t.expect((try r.session.tree().get(.root)).kind.session_init.prompt_hash.eql(m.BlobHash.of(wire.instructions)));
     switch (scenario) {
         .cap => {
-            try t.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6 }, trace.debits[0..6]);
+            try t.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6 }, trace.debits[0..6]);
             try t.expect(trace.paused and !r.armed and r.link.last_wire == null and r.session.meta.auto_used == 6);
             try t.expectEqual(0, trace.users);
             var manual = try t.io.concurrent(TestPeer.receive, .{ &listener, a, "" });
@@ -3806,19 +3817,19 @@ fn exerciseAuto(scenario: AutoCase) !void {
             try t.expect(r.armed and r.session.meta.auto_used == 0 and trace.debits[6] == 6);
         },
         .retry => {
-            try t.expectEqualSlices(u8, &.{ 1, 1 }, trace.debits[0..trace.attempts]);
+            try t.expectEqualSlices(u32, &.{ 1, 1 }, trace.debits[0..trace.attempts]);
             try t.expectEqualStrings(bodies[0], bodies[1]);
             try t.expectEqual(1, r.session.meta.auto_used);
         },
         .handshake => unreachable,
         .reject, .reject_human => {
             try t.expect(r.session.meta.status == .@"error" and !r.armed);
-            try t.expectEqual(@as(u8, @intFromBool(!foreground)), r.session.meta.auto_used);
+            try t.expectEqual(@as(u32, @intFromBool(!foreground)), r.session.meta.auto_used);
             try t.expectEqualStrings("http 400 · developer replay", r.provider_error.?);
             try t.expectEqual(1, trace.attempts);
         },
         .steer => {
-            try t.expectEqualSlices(u8, &.{ 1, 1 }, trace.debits[0..trace.attempts]);
+            try t.expectEqualSlices(u32, &.{ 1, 1 }, trace.debits[0..trace.attempts]);
             try t.expect(std.mem.find(u8, bodies[1], "hi\u{3000}there") != null);
             try t.expect(r.armed and r.session.meta.auto_used == 0);
             try t.expectEqual(1, trace.users);
@@ -3996,13 +4007,14 @@ test "blank initial prompts and steering leave a paused cycle unarmed" {
     defer tmp.cleanup();
     const env = std.process.Environ.Map.init(t.allocator);
     var opts = test_advisor;
+    opts.background.auto_limit = 6;
     opts.link.key = "fixture";
     var trace: Trace = .{};
     var r = try init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{ .ptr = &trace, .receive = Trace.observe });
     defer r.deinit();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
-    for (0..m.task.auto_limit) |_| {
+    for (0..6) |_| {
         const guard = try r.session.begin(ar.allocator(), .background);
         _ = try r.session.commit(guard, &.{.{ .model_turn = .{} }}, 0);
     }
@@ -4014,6 +4026,33 @@ test "blank initial prompts and steering leave a paused cycle unarmed" {
         try t.expect(r.session.meta.auto_used == 6);
         try t.expect(!r.armed and r.steered == 0 and r.pending_wake == null);
     }
+}
+
+test "background.auto_limit 0 is unlimited and positive limits format pause reasons dynamically" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var opts = test_advisor;
+    opts.link.key = "fixture";
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var buf: [64]u8 = undefined;
+    for (1..9) |n| {
+        const guard = try r.session.begin(ar.allocator(), .background);
+        _ = try r.session.commit(guard, &.{.{ .model_turn = .{} }}, 0);
+        try t.expectEqual(@as(u32, @intCast(n)), r.session.meta.auto_used);
+        try t.expect(r.pauseReason(&buf) == null);
+    }
+    r.opts.background.auto_limit = 6;
+    r.session.auto_limit = 6;
+    try t.expectEqualStrings("Auto paused 8/6 · send a message", r.pauseReason(&buf).?);
+    try t.expectError(error.AutoBudgetExhausted, r.session.begin(ar.allocator(), .background));
+    r.opts.background.auto_limit = 12800;
+    r.session.auto_limit = 12800;
+    try t.expect(r.pauseReason(&buf) == null);
 }
 
 const TaskTrace = struct {

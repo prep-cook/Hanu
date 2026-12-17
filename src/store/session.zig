@@ -56,7 +56,7 @@ pub const Meta = struct {
     intents: []const []const u8,
     pending_bg: []const PendingBg = &.{},
     // Session policy, not lineage telemetry. Moving the head never replenishes it.
-    auto_used: u8 = 0,
+    auto_used: u32 = 0,
     intent_details: []const m.Intent = &.{},
     // A synced journal line can precede its meta publication. Remember its physical
     // extent, not just the active branch tip (which can legitimately move backward).
@@ -280,6 +280,7 @@ meta: Meta = .{
 },
 usable: bool = true,
 active: bool = false,
+auto_limit: u32 = 0,
 local: std.AutoHashMapUnmanaged(u32, m.task.Token) = .empty,
 history: @import("background_history.zig") = .{},
 
@@ -389,10 +390,9 @@ pub fn readMeta(a: A, io: Io, dir: Io.Dir) !Meta {
     const version = wire.env_hash_version;
     if (version != .number_string or !(mem.eql(u8, version.number_string, "1") or mem.eql(u8, version.number_string, "2"))) return error.InvalidMeta;
     if (file.bytes.len - wire.pending_bg.bytes > c.max_bytes) return error.InvalidMeta;
-    m.task.strict(u8, wire.auto_used) catch return error.InvalidMeta;
+    m.task.strict(u32, wire.auto_used) catch return error.InvalidMeta;
     const meta = std.json.parseFromSliceLeaky(Meta, a, file.bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidMeta;
     try checkMetaSize(meta);
-    if (meta.auto_used > m.task.auto_limit) return error.InvalidMeta;
     _ = try meta.identity();
     // Both log and recovery binary-search this exclusion set.
     var prev: m.NodeId = .root;
@@ -1123,8 +1123,8 @@ pub fn begin(s: *Session, arena: A, origin: Origin) !Guard {
     if (s.unknown() or s.meta.intents.len != 0) return error.EffectsUnknown;
     var next = s.meta;
     if (origin == .background) {
-        if (next.auto_used >= m.task.auto_limit) return error.AutoBudgetExhausted;
-        next.auto_used += 1;
+        if (s.auto_limit != 0 and next.auto_used >= s.auto_limit) return error.AutoBudgetExhausted;
+        next.auto_used +|= 1;
     }
     const snap = try s.snapshot(arena);
     const old = s.meta.epoch;

@@ -1266,6 +1266,7 @@ test "background policy merges dotted keys independently and rejects invalid wri
     const defaults = try config.explain(a, t.io, tmp.dir, &env, .{});
     try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "retry.max_attempts", .text = "2" }});
     try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "background.max_tasks", .text = "65536" }});
+    try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "background.auto_limit", .text = "12800" }});
     try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "background.archive_max", .text = "2 GiB" }});
     try config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "background.archive_total", .text = "1KiB" }});
     try config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "background.max_tasks", .text = "3" }});
@@ -1273,11 +1274,13 @@ test "background policy merges dotted keys independently and rejects invalid wri
     const before = try tmp.dir.readFileAlloc(t.io, path, a, .limited(4096));
     for ([_][]const u8{ "65537", "-1", "1.0", "null" }) |bad|
         try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "background.max_tasks", .text = bad }}));
+    for ([_][]const u8{ "4294967296", "-1", "1.0", "null" }) |bad|
+        try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "background.auto_limit", .text = bad }}));
     for ([_][]const u8{ "0", "0 MiB", "1GB", "1.5 GiB", "18446744073709551616", "17179869184 GiB" }) |bad|
         try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "background.archive_max", .text = bad }}));
     try t.expectEqualStrings(before, try tmp.dir.readFileAlloc(t.io, path, a, .limited(4096)));
     const values = try config.explain(a, t.io, tmp.dir, &env, .{});
-    for ([_][4][]const u8{ .{ "background.max_tasks", "0", "3", "project" }, .{ "background.archive_max", "5368709120", "2147483648", "user" }, .{ "background.archive_total", "21474836480", "1024", "project" }, .{ "retry.max_attempts", "11", "2", "user" } }) |want| {
+    for ([_][4][]const u8{ .{ "background.max_tasks", "0", "3", "project" }, .{ "background.auto_limit", "0", "12800", "user" }, .{ "background.archive_max", "5368709120", "2147483648", "user" }, .{ "background.archive_total", "21474836480", "1024", "project" }, .{ "retry.max_attempts", "11", "2", "user" } }) |want| {
         for (values, defaults) |row, d| {
             if (!mem.eql(u8, row.key, want[0])) continue;
             try t.expectEqualStrings(want[1], d.value);
