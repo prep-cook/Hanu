@@ -483,6 +483,8 @@ fn layout(o: *O, width: u16) !void {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(o.a);
         try Help.build(o.a, &o.strings().help, width, &text, &o.marks);
+        // The rows wrap anew: keep a find hit on its match, not its byte.
+        o.find.remap(o.body.text.items, text.items);
         try o.body.replace(o.a, text.items);
         o.help_width = width;
     }
@@ -1732,6 +1734,36 @@ test "a drag, a double click and a triple click select the text right of the mar
     _ = try o.mouse(at.press(14, 2, .press));
     got = try o.selection.range.?.ordered().extract(a, &o);
     try t.expectEqualStrings("alpha beta gamma", got.items);
+}
+
+test "/help keeps a find hit on its match when a resize wraps the rows anew" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    const pal = ui.palette();
+    var o = O.help(a, &ui);
+    try o.render(a, try testScreen(a, 120, 12), pal);
+    // The second "word": the description of the erase-word keys.
+    try lookup(&o, "word");
+    _ = try o.key(.{ .codepoint = 'n' }, false);
+    try t.expectEqual(.found, o.find.status);
+    const words = "erase word";
+    try t.expect(std.mem.startsWith(u8, o.body.text.items[o.find.hit.? - 6 ..], words));
+    // Narrow: each description goes under its key, at other byte offsets.
+    for ([_]u16{ 40, 70, 120 }) |cols| {
+        const w = try testScreen(a, cols, 12);
+        try o.render(a, w, pal);
+        try t.expect(std.mem.startsWith(u8, o.body.text.items[o.find.hit.? - 6 ..], words));
+        var shown = false;
+        for (2..11) |y| shown = shown or std.mem.find(u8, try screenRow(a, w, @intCast(y)), words) != null;
+        try t.expect(shown);
+    }
+    // A query the new rows no longer hold as many times goes idle.
+    o.find.hit = o.body.text.items.len;
+    o.find.remap(o.body.text.items, "word");
+    try t.expect(o.find.hit == null and o.find.status == .idle);
 }
 
 test "/help shows its footer and find line in its language; the pager keeps English" {
