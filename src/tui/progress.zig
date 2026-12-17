@@ -663,6 +663,7 @@ test "progress follow: o follows the selected line, [ ] move between lines, esc 
     try t.expectEqualStrings(" read-only · live", rows[11]);
     _ = p.key(.{ .codepoint = ']' }, &ids);
     try t.expectEqual(1, p.selected);
+    ui.palette().canvas(w);
     try p.paint(a, w, &ui, all, 110_000);
     rows = try screenRows(a, w);
     try t.expect(mem.startsWith(u8, rows[0], " bg-4-1-2  zig build"));

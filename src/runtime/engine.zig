@@ -3501,6 +3501,7 @@ test "failed settlement retains joined receipt; spawn_failed publishes and slot 
     const failure = try m.feedback.background(t.allocator, slot.result.?);
     defer t.allocator.free(failure);
     try t.expect(std.mem.find(u8, failure, "NoExecutable") != null);
+    try t.expect(std.mem.endsWith(u8, failure, "running: unknown\nmemory: unknown"));
     slot.result.?.exit_code = 7;
     try t.expectError(error.InvalidBackground, r.drainBackground());
     try t.expectEqual(.joined, slot.phase);
