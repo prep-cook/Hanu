@@ -26,6 +26,8 @@ pub const Line = struct {
     todo: ?*const Todo = null,
     /// A background task's ID, for the follow view's archive tail.
     task: ?m.task.Id = null,
+    /// A background task's archive facts, shown on a row under its own.
+    facts: ?m.task.Progress = null,
 };
 
 pub const Lines = struct { list: []const Line, done: usize };
@@ -60,6 +62,13 @@ page: usize = 1,
 /// Keep the selected line, and as much of its plan as fits, in view; a
 /// scroll lets the list move on its own until the selection moves again.
 reveal: bool = true,
+/// The first slot of the task window listed: PgDn past the end of a window
+/// of 100 tasks moves to the next one, PgUp at the top back.
+cursor: u32 = 0,
+pages: [m.task.capacity / 100 + 1]u32 = undefined,
+depth: u16 = 0,
+/// The last paint showed the end of the list.
+at_end: bool = true,
 
 fn rank(s: kit.Line) u8 {
     return switch (s) {
@@ -92,7 +101,7 @@ pub fn lines(a: A, ui: *const View, now: i64) !Lines {
         .elapsed = if (working) @intCast(@max(0, now - ui.began)) else null,
         .todo = if (ui.todo.items.items.len != 0) &ui.todo else null,
     });
-    for (ui.tasks) |entry| if (entry) |task| {
+    for (ui.window[0..ui.window_len]) |task| {
         const state: kit.Line, const word: []const u8 = switch (task.state) {
             .running => .{ .running, "running" },
             .cancel_requested => .{ .waiting, "cancelling" },
@@ -111,15 +120,13 @@ pub fn lines(a: A, ui: *const View, now: i64) !Lines {
             .word = word,
             .elapsed = if (task.start_ms) |start| @intCast(@max(0, now - start)) else null,
             .task = task.id,
+            .facts = task.progress,
         });
-    };
+    }
     for (ui.blocks.items) |*b| {
         if (b.kind != .background or b.id.len == 0) continue;
         const id = m.task.Id.parse(b.id) catch continue;
-        const live = for (ui.tasks) |entry| {
-            if (entry) |task| if (std.meta.eql(task.id, id)) break true;
-        } else false;
-        if (live) continue;
+        if (ui.findTask(id) != null) continue;
         if (b.state != .failed) {
             done += 1;
             continue;
@@ -131,6 +138,7 @@ pub fn lines(a: A, ui: *const View, now: i64) !Lines {
             .word = if (b.code) |code| try a.print("exit {d}", .{code}) else "failed",
             .elapsed = b.ms,
             .task = id,
+            .facts = b.bg,
         });
     }
     std.sort.insertion(Line, list.items, {}, lessThan);
@@ -138,11 +146,13 @@ pub fn lines(a: A, ui: *const View, now: i64) !Lines {
 }
 
 /// A followed line gone from the list: its task finished and folded into
-/// `done`. The follow view keeps it, settled, with its last output.
+/// `done`, or left this window. The follow view keeps it, with its settled
+/// result's facts once there is one, never the slot's next occupant.
 fn finished(a: A, ui: *const View, id: []const u8) !Line {
     const task = m.task.Id.parse(id) catch null;
     const title = if (task) |t| ui.taskTitle(t) orelse "" else "";
-    return .{ .id = try a.dupe(u8, id), .title = try Doc.single(a, title), .state = .done, .word = "done", .task = task };
+    const result = if (task) |t| ui.settled(t) else null;
+    return .{ .id = try a.dupe(u8, id), .title = try Doc.single(a, title), .state = .done, .word = "done", .task = task, .facts = if (result) |b| b.bg else null };
 }
 
 /// Find the selected line by ID. Outside the follow view a line that is gone
@@ -176,8 +186,18 @@ pub fn scroll(p: *Progress, by: i64) void {
 
 pub const Action = enum { none, close };
 
-/// `ids` are the lines now, in list order.
-pub fn key(p: *Progress, k: v.Key, ids: []const []const u8) Action {
+/// List the window starting at `cursor`, from its first line.
+fn turn(p: *Progress, cursor: u32) void {
+    p.cursor = cursor;
+    p.top = 0;
+    p.selected = 0;
+    p.current = null;
+    p.reveal = true;
+}
+
+/// `ids` are the lines now, in list order; `next` starts the window after
+/// the listed one.
+pub fn key(p: *Progress, k: v.Key, ids: []const []const u8, next: ?u32) Action {
     const count = ids.len;
     const here = p.locate(ids);
     if (p.follow) {
@@ -197,8 +217,15 @@ pub fn key(p: *Progress, k: v.Key, ids: []const []const u8) Action {
     switch (k.codepoint) {
         v.Key.up => p.pick(ids, p.selected -| 1),
         v.Key.down => p.pick(ids, @min(p.selected + 1, count -| 1)),
-        v.Key.page_up => p.scroll(-@as(i64, @intCast(p.page))),
-        v.Key.page_down => p.scroll(@intCast(p.page)),
+        v.Key.page_up => if (p.top == 0 and p.depth != 0) {
+            p.depth -= 1;
+            p.turn(p.pages[p.depth]);
+        } else p.scroll(-@as(i64, @intCast(p.page))),
+        v.Key.page_down => if (p.at_end and next != null) {
+            p.pages[p.depth] = p.cursor;
+            p.depth += 1;
+            p.turn(next.?);
+        } else p.scroll(@intCast(p.page)),
         v.Key.enter => if (p.selected < count) {
             const id = ids[p.selected];
             p.open = if (p.open) |o| (if (o.is(id)) null else Key.of(id)) else Key.of(id);
@@ -292,6 +319,14 @@ fn planItem(pal: *const theme.Palette, a: A, w: v.Window, y: u16, c: Cols, todo:
     } else if (todo.took(i)) |ms| c.clock(pal, w, y, try short(a, ms), .{ .fg = pal.muted });
 }
 
+/// A task's archive facts on the row under its own, from column `x`; on a
+/// narrow window a cut or failure keeps its labels and drops the counts.
+fn detail(pal: *const theme.Palette, a: A, w: v.Window, y: u16, x: u16, end: u16, facts: m.task.Progress) !void {
+    const full = try View.archiveText(a, facts, false);
+    const text = if (theme.width(full) > end -| x) try View.archiveText(a, facts, true) else full;
+    _ = pal.write(theme.strip(w, 0, end), y, x, text, .{ .fg = View.archiveColor(pal, facts) });
+}
+
 fn expanded(p: *const Progress, line: Line) ?*const Todo {
     const o = p.open orelse return null;
     return if (o.is(line.id)) line.todo else null;
@@ -334,7 +369,7 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
     var last: usize = 0;
     for (all.list, 0..) |line, i| {
         if (i == p.selected) first = total;
-        total += 1 + if (p.expanded(line)) |todo| todo.items.items.len else 0;
+        total += @as(usize, 1) + @intFromBool(line.facts != null) + if (p.expanded(line)) |todo| todo.items.items.len else 0;
         if (i == p.selected) last = total;
     }
     total += @intFromBool(all.done != 0);
@@ -343,6 +378,7 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
         p.top = @min(p.top, first);
     }
     p.top = @min(p.top, total -| p.page);
+    p.at_end = p.top + p.page >= total;
     var r: usize = 0;
     for (all.list, 0..) |line, i| {
         if (p.at(r, top)) |y| {
@@ -350,6 +386,10 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
             try row(pal, a, win, y, c, line, i, bg);
         }
         r += 1;
+        if (line.facts) |facts| {
+            if (p.at(r, top)) |y| try detail(pal, a, win, y, c.title, c.end, facts);
+            r += 1;
+        }
         if (p.expanded(line)) |todo| for (0..todo.items.items.len) |n| {
             if (p.at(r, top)) |y| try planItem(pal, a, win, y, c, todo, n, now);
             r += 1;
@@ -359,7 +399,9 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
         _ = kit.dim(pal, win, y, c.title, try a.print("{d} done", .{all.done}));
     };
     if (footer == win.height) return;
-    const end = kit.hints(pal, win, footer, 1, &.{ "1-9 jump", "enter open", "o follow" }, .default);
+    const more: []const u8 = if (ui.window_next != null) "pgdn next 100" else if (p.depth != 0) "pgup back 100" else "";
+    const keys: []const []const u8 = &.{ "1-9 jump", "enter open", "o follow", more };
+    const end = kit.hints(pal, win, footer, 1, keys[0 .. keys.len - @intFromBool(more.len == 0)], .default);
     _ = kit.hintsRight(pal, win, footer, &.{"esc"}, end + 2, .default);
 }
 
@@ -393,17 +435,20 @@ fn taskTail(pal: *const theme.Palette, a: A, w: v.Window, ui: *View, line: Line,
     const end = pal.write(w, 0, 2, "Bash(", .{ .fg = pal.text, .bold = true });
     const close = pal.write(theme.strip(w, 0, w.width -| 1), 0, end, line.title, .{ .fg = pal.tool_cmd });
     _ = pal.write(w, 0, close, ")", .{ .fg = pal.text, .bold = true });
+    // The archive facts take the last row: after a cut the saved tail stays
+    // put while the observed count and the state keep moving.
+    const facts_row: u16 = @intFromBool(line.facts != null and w.height > 2);
     // Decode only the rows that fit.
-    const shown = View.lastRows(try a.alloc([]const u8, w.height - 1), try ui.followTask(a, id, now));
+    const shown = View.lastRows(try a.alloc([]const u8, w.height - 1 - facts_row), try ui.followTask(a, id, now));
     if (shown.len == 0 and w.height > 1) {
         _ = kit.dim(pal, w, 1, 2, kit.glyph.elbow);
         _ = pal.write(w, 1, 5, line.word, .{ .fg = if (line.state == .running) pal.focus else pal.subtle });
-        return;
     }
     for (shown, 1..) |raw, y| {
         if (y == 1) _ = kit.dim(pal, w, 1, 2, kit.glyph.elbow);
         _ = pal.write(w, @intCast(y), 5, try Doc.single(a, raw), .{ .fg = pal.text });
     }
+    if (facts_row != 0) try detail(pal, a, w, @intCast(@max(shown.len, 1) + 1), 5, w.width, line.facts.?);
 }
 
 fn testWindow(a: A, cols: u16, rows: u16) !v.Window {
@@ -502,12 +547,15 @@ test "progress: running first, then waiting and failed; finished lines fold into
     try t.expect(mem.startsWith(u8, rows[2], kit.glyph.select ++ " 1  " ++ kit.glyph.call ++ "  main      split the billing module"));
     try t.expect(mem.endsWith(u8, rows[2], "1m50s"));
     try t.expect(mem.startsWith(u8, rows[3], "  2  " ++ kit.glyph.call ++ "  bg-4-1-2  zig build"));
-    try t.expectEqualStrings("3 done", mem.trim(u8, rows[7], " "));
+    // A settled result keeps its archive facts on the row under its own.
+    try t.expectEqualStrings("saved 0/0 B", mem.trim(u8, rows[7], " "));
+    try t.expectEqualStrings("3 done", mem.trim(u8, rows[8], " "));
     // Every row puts its title, cell and time in the same columns.
     const title = column(rows[3], "zig build");
     try t.expectEqual(title, column(rows[2], "split"));
     try t.expectEqual(title, column(rows[4], "update the docs"));
-    try t.expectEqual(title, column(rows[7], "3 done"));
+    try t.expectEqual(title, column(rows[7], "saved"));
+    try t.expectEqual(title, column(rows[8], "3 done"));
     const cell = column(rows[4], "staged");
     try t.expectEqual(cell, column(rows[5], "unknown"));
     try t.expectEqual(cell, column(rows[6], "exit 1"));
@@ -535,18 +583,18 @@ test "progress keys: 1-9 jump, arrows select, enter opens one line at a time wit
     const all = try lines(a, &ui, 110_000);
     const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
     var p: Progress = .{};
-    try t.expectEqual(Action.none, p.key(.{ .codepoint = '3' }, &ids));
+    try t.expectEqual(Action.none, p.key(.{ .codepoint = '3' }, &ids, null));
     try t.expectEqual(2, p.selected);
-    _ = p.key(.{ .codepoint = '9' }, &ids);
+    _ = p.key(.{ .codepoint = '9' }, &ids, null);
     try t.expectEqual(2, p.selected);
-    _ = p.key(.{ .codepoint = v.Key.down }, &ids);
-    _ = p.key(.{ .codepoint = v.Key.down }, &ids);
-    _ = p.key(.{ .codepoint = v.Key.down }, &ids);
+    _ = p.key(.{ .codepoint = v.Key.down }, &ids, null);
+    _ = p.key(.{ .codepoint = v.Key.down }, &ids, null);
+    _ = p.key(.{ .codepoint = v.Key.down }, &ids, null);
     try t.expectEqual(4, p.selected);
-    _ = p.key(.{ .codepoint = '1' }, &ids);
-    _ = p.key(.{ .codepoint = v.Key.up }, &ids);
+    _ = p.key(.{ .codepoint = '1' }, &ids, null);
+    _ = p.key(.{ .codepoint = v.Key.up }, &ids, null);
     try t.expectEqual(0, p.selected);
-    _ = p.key(.{ .codepoint = v.Key.enter }, &ids);
+    _ = p.key(.{ .codepoint = v.Key.enter }, &ids, null);
     try t.expect(p.open.?.is("main"));
     const w = try testWindow(a, 100, 14);
     try p.paint(a, w, &ui, all, 110_000);
@@ -563,12 +611,12 @@ test "progress keys: 1-9 jump, arrows select, enter opens one line at a time wit
     try t.expect(w.readCell(@intCast(title), 4).?.style.bold);
     try t.expect(mem.find(u8, rows[6], "bg-4-1-2") != null);
     // Opening another line closes the first.
-    _ = p.key(.{ .codepoint = '2' }, &ids);
-    _ = p.key(.{ .codepoint = v.Key.enter }, &ids);
+    _ = p.key(.{ .codepoint = '2' }, &ids, null);
+    _ = p.key(.{ .codepoint = v.Key.enter }, &ids, null);
     try t.expect(p.open.?.is("bg-4-1-2"));
-    _ = p.key(.{ .codepoint = v.Key.enter }, &ids);
+    _ = p.key(.{ .codepoint = v.Key.enter }, &ids, null);
     try t.expectEqual(null, p.open);
-    try t.expectEqual(Action.close, p.key(.{ .codepoint = v.Key.escape }, &ids));
+    try t.expectEqual(Action.close, p.key(.{ .codepoint = v.Key.escape }, &ids, null));
 }
 
 test "progress follow keeps its line by ID when the task finishes and the list shifts" {
@@ -579,13 +627,13 @@ test "progress follow keeps its line by ID when the task finishes and the list s
     var ui = try testView(a);
     const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
     var p: Progress = .{};
-    _ = p.key(.{ .codepoint = '2' }, &ids);
-    _ = p.key(.{ .codepoint = 'o' }, &ids);
+    _ = p.key(.{ .codepoint = '2' }, &ids, null);
+    _ = p.key(.{ .codepoint = 'o' }, &ids, null);
     const w = try testWindow(a, 100, 12);
     try p.paint(a, w, &ui, try lines(a, &ui, 110_000), 110_000);
     try t.expect(mem.startsWith(u8, (try screenRows(a, w))[0], " bg-4-1-2  zig build"));
     // The followed task settles and folds into `done`; another line takes its place in the list.
-    ui.tasks[1].?.state = .ready;
+    ui.window[1].state = .ready;
     try p.paint(a, w, &ui, try lines(a, &ui, 111_000), 111_000);
     try t.expect(mem.startsWith(u8, (try screenRows(a, w))[0], " bg-4-1-2  zig build"));
 }
@@ -606,16 +654,18 @@ test "progress follow paints a task archive's last rows, a carriage return redra
     for (1..40) |i| try log.print(a, "line {d}\n", .{i});
     try log.appendSlice(a, "Compiling 1/9\rCompiling 9/9\n\n");
     try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = log.items });
+    ui.window[1].progress = .{ .observed_bytes = log.items.len, .saved_bytes = log.items.len };
     const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
     var p: Progress = .{};
-    _ = p.key(.{ .codepoint = '2' }, &ids);
-    _ = p.key(.{ .codepoint = 'o' }, &ids);
+    _ = p.key(.{ .codepoint = '2' }, &ids, null);
+    _ = p.key(.{ .codepoint = 'o' }, &ids, null);
     const w = try testWindow(a, 60, 8);
     try p.paint(a, w, &ui, try lines(a, &ui, 110_000), 110_000);
     const rows = try screenRows(a, w);
     try t.expect(mem.find(u8, rows[2], "Bash(zig build)") != null);
-    try t.expectEqualStrings(kit.glyph.elbow ++ "  line 37", mem.trim(u8, rows[3], " "));
-    for ([_][]const u8{ "line 38", "line 39", "Compiling 9/9" }, rows[4..7]) |want, got| try t.expectEqualStrings(want, mem.trim(u8, got, " "));
+    try t.expectEqualStrings(kit.glyph.elbow ++ "  line 38", mem.trim(u8, rows[3], " "));
+    for ([_][]const u8{ "line 39", "Compiling 9/9" }, rows[4..6]) |want, got| try t.expectEqualStrings(want, mem.trim(u8, got, " "));
+    try t.expectEqualStrings(try std.fmt.allocPrint(a, "saved {d}/{d} B", .{ log.items.len, log.items.len }), mem.trim(u8, rows[6], " "));
 }
 
 test "progress scrolls an expanded plan longer than the window to its last item" {
@@ -629,10 +679,10 @@ test "progress scrolls an expanded plan longer than the window to its last item"
     try ui.setTodo(plan.items, 60_000);
     const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
     var p: Progress = .{};
-    _ = p.key(.{ .codepoint = v.Key.enter }, &ids);
+    _ = p.key(.{ .codepoint = v.Key.enter }, &ids, null);
     const w = try testWindow(a, 80, 10);
     try p.paint(a, w, &ui, try lines(a, &ui, 110_000), 110_000);
-    for (0..3) |_| _ = p.key(.{ .codepoint = v.Key.page_down }, &ids);
+    for (0..3) |_| _ = p.key(.{ .codepoint = v.Key.page_down }, &ids, null);
     try p.paint(a, w, &ui, try lines(a, &ui, 110_000), 110_000);
     var found = false;
     for (try screenRows(a, w)) |r| found = found or mem.find(u8, r, "step 20") != null;
@@ -650,7 +700,7 @@ test "progress follow: o follows the selected line, [ ] move between lines, esc 
     const all = try lines(a, &ui, 110_000);
     const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
     var p: Progress = .{};
-    _ = p.key(.{ .codepoint = 'o' }, &ids);
+    _ = p.key(.{ .codepoint = 'o' }, &ids, null);
     try t.expect(p.follow);
     const w = try testWindow(a, 100, 12);
     try p.paint(a, w, &ui, all, 110_000);
@@ -661,7 +711,7 @@ test "progress follow: o follows the selected line, [ ] move between lines, esc 
     for (rows[2..11]) |r| found = found or mem.find(u8, r, "Bash(zig build test --test-filter export)") != null;
     try t.expect(found);
     try t.expectEqualStrings(" read-only · live", rows[11]);
-    _ = p.key(.{ .codepoint = ']' }, &ids);
+    _ = p.key(.{ .codepoint = ']' }, &ids, null);
     try t.expectEqual(1, p.selected);
     ui.palette().canvas(w);
     try p.paint(a, w, &ui, all, 110_000);
@@ -669,10 +719,131 @@ test "progress follow: o follows the selected line, [ ] move between lines, esc 
     try t.expect(mem.startsWith(u8, rows[0], " bg-4-1-2  zig build"));
     try t.expect(mem.find(u8, rows[2], "Bash(zig build)") != null);
     try t.expectEqualStrings(kit.glyph.elbow ++ "  running", mem.trim(u8, rows[3], " "));
-    _ = p.key(.{ .codepoint = '[' }, &ids);
-    _ = p.key(.{ .codepoint = '[' }, &ids);
+    _ = p.key(.{ .codepoint = '[' }, &ids, null);
+    _ = p.key(.{ .codepoint = '[' }, &ids, null);
     try t.expectEqual(4, p.selected);
-    try t.expectEqual(Action.none, p.key(.{ .codepoint = v.Key.escape }, &ids));
+    try t.expectEqual(Action.none, p.key(.{ .codepoint = v.Key.escape }, &ids, null));
     try t.expect(!p.follow);
-    try t.expectEqual(Action.close, p.key(.{ .codepoint = v.Key.escape }, &ids));
+    try t.expectEqual(Action.close, p.key(.{ .codepoint = v.Key.escape }, &ids, null));
+}
+
+fn manyTasks(rows: []rt.TaskView) void {
+    for (rows, 0..) |*task, i| {
+        task.* = .{ .slot = @intCast(i), .id = .{ .epoch = 5, .call = @intCast(i / 16 + 1), .op = @intCast(i % 16 + 1) }, .state = .running, .timeout_s = 60, .start_ms = 0, .progress = .{ .observed_bytes = i, .saved_bytes = i } };
+        task.preview("make");
+    }
+}
+
+/// The ids of the lines now, as the overlay hands them to `key`.
+fn lineIds(a: A, ui: *const View) ![]const []const u8 {
+    const all = try lines(a, ui, 1000);
+    const ids = try a.alloc([]const u8, all.list.len);
+    for (all.list, ids) |line, *id| id.* = line.id;
+    return ids;
+}
+
+fn press(p: *Progress, a: A, ui: *View, code: u21) !void {
+    _ = p.key(.{ .codepoint = code }, try lineIds(a, ui), ui.window_next);
+    ui.task_cursor = p.cursor;
+}
+
+test "progress pages past 100 tasks and keeps its selection by full ID while output, cancellation, settlement and slot reuse change the window" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var rows: [150]rt.TaskView = undefined;
+    manyTasks(&rows);
+    var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
+    try ui.setTasks(.{ .rows = rows[0..100], .total = 150, .next = 100, .version = 1 });
+    const w = try testWindow(a, 80, 24);
+    var p: Progress = .{};
+    try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
+    try t.expect(mem.endsWith(u8, (try screenRows(a, w))[23], "o follow · pgdn next 100") or mem.find(u8, (try screenRows(a, w))[23], "pgdn next 100") != null);
+    // PgDn to the end of the window, then once more for the next 100.
+    while (!p.at_end) {
+        try press(&p, a, &ui, v.Key.page_down);
+        try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
+    }
+    try press(&p, a, &ui, v.Key.page_down);
+    try t.expectEqual(100, ui.task_cursor);
+    try ui.setTasks(.{ .cursor = 100, .rows = rows[100..150], .total = 150, .version = 1 });
+    try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
+    // Running tasks list before an idle main line.
+    try t.expectEqualStrings(try rows[100].id.text(a), (try lines(a, &ui, 1000)).list[0].id);
+    try t.expect(p.current.?.is(try rows[100].id.text(a)));
+    for (0..19) |_| try press(&p, a, &ui, v.Key.down);
+    const selected = rows[119].id;
+    const name = try selected.text(a);
+    try t.expect(p.current.?.is(name));
+    // Output changes, a task before it is cancelled and another settles.
+    rows[119].progress.?.observed_bytes += 4096;
+    rows[105].state = .cancel_requested;
+    var window: [49]rt.TaskView = undefined;
+    @memcpy(window[0..10], rows[100..110]);
+    @memcpy(window[10..], rows[111..150]);
+    try ui.setTasks(.{ .cursor = 100, .rows = &window, .total = 149, .version = 2 });
+    try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
+    try t.expect(p.current.?.is(name));
+    try t.expectEqualStrings(name, (try lines(a, &ui, 1000)).list[p.selected].id);
+    // Follow it; its slot settles and a new task takes the slot: the
+    // follow view stays on the settled ID with its own facts.
+    _ = p.key(.{ .codepoint = 'o' }, try lineIds(a, &ui), ui.window_next);
+    window[18] = rows[119];
+    window[18].id = .{ .epoch = 5, .call = 9, .op = 1 };
+    window[18].progress = .{};
+    try ui.setTasks(.{ .cursor = 100, .rows = &window, .total = 149, .version = 3 });
+    try ui.update(.{ .background_result = .{
+        .id = try selected.text(a),
+        .origin_head = @fromBackingInt(@intCast(1)),
+        .branch_ref = "",
+        .status = .cancelled,
+        .exit_code = null,
+        .duration_ms = 9,
+        .observed_bytes = 8000,
+        .saved_bytes = 119,
+        .cut = .archive_total,
+        .cut_offset = 119,
+        .archive = null,
+        .log_incomplete = true,
+    } });
+    ui.palette().canvas(w);
+    try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
+    const shot = try screenRows(a, w);
+    try t.expect(mem.startsWith(u8, shot[0], try a.print(" {s}  make", .{try selected.text(a)})));
+    var facts = false;
+    for (shot) |r| facts = facts or mem.find(u8, r, "saved 119/8000 B · cut archive_total at byte 119 (incomplete)") != null;
+    try t.expect(facts);
+    // Back in the list and to the first window.
+    _ = p.key(.{ .codepoint = v.Key.escape }, try lineIds(a, &ui), ui.window_next);
+    p.top = 0;
+    try press(&p, a, &ui, v.Key.page_up);
+    try t.expectEqual(0, ui.task_cursor);
+}
+
+test "progress shows each task's archive facts under its row, briefly on a narrow window" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var rows: [2]rt.TaskView = undefined;
+    manyTasks(&rows);
+    rows[0].progress = .{ .observed_bytes = 20, .saved_bytes = 9, .cut = .archive_max, .cut_offset = 9, .archive_error = .sync, .log_incomplete = true };
+    rows[1].progress = .{ .observed_bytes = 4, .saved_bytes = 4, .archive_error = .sync, .log_incomplete = true };
+    var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
+    try ui.setTasks(.{ .rows = &rows, .total = 2, .version = 1 });
+    for ([_]u16{ 120, 60 }, [2][2][]const u8{
+        .{ "saved 9/20 B · cut archive_max at byte 9 · archive I/O failure: sync (incomplete)", "saved 4/4 B · archive I/O failure: sync (incomplete)" },
+        .{ "cut archive_max@9 · I/O failure: sync", "I/O failure: sync" },
+    }) |cols, want| {
+        const w = try testWindow(a, cols, 10);
+        var p: Progress = .{};
+        try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
+        const shot = try screenRows(a, w);
+        try t.expect(mem.find(u8, shot[2], try rows[0].id.text(a)) != null);
+        try t.expectEqualStrings(want[0], mem.trim(u8, shot[3], " "));
+        try t.expectEqualStrings(want[1], mem.trim(u8, shot[5], " "));
+        try t.expectEqual(column(shot[2], "make"), column(shot[3], want[0][0..4]));
+        try t.expectEqual(ui.palette().@"error", w.readCell(@intCast(column(shot[3], want[0][0..4])), 3).?.style.fg);
+    }
 }

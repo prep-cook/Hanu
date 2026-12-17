@@ -247,7 +247,8 @@ fn progressKey(o: *O, k: v.Key, pasted: bool) !Action {
     const all = try Progress.lines(ar.allocator(), ui, ui.now());
     const ids = try ar.allocator().alloc([]const u8, all.list.len);
     for (all.list, ids) |line, *id| id.* = line.id;
-    return switch (o.progress.key(k, ids)) {
+    defer ui.task_cursor = o.progress.cursor;
+    return switch (o.progress.key(k, ids, ui.window_next)) {
         .none => .none,
         .close => .close,
     };

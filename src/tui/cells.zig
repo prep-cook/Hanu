@@ -82,6 +82,8 @@ pub const Block = struct {
     expanded: bool = false,
     log_incomplete: bool = false,
     archive: ?[]const u8 = null,
+    /// A background result's archive facts: saved and observed bytes, cut, I/O failure.
+    bg: ?m.task.Progress = null,
     code: ?u8 = null,
     total: u64 = 0,
     ms: u64 = 0,

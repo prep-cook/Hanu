@@ -545,6 +545,7 @@ fn closeOverlay(s: *App) void {
         o.deinit();
     }
     s.overlay = null;
+    s.view.task_cursor = 0;
 }
 
 // Caller holds view.mutex across selection, archive lookup and modal replacement.

@@ -126,7 +126,16 @@ done_msg: Bytes = .empty,
 unknown_effects: usize = 0,
 unknown_bg: usize = 0,
 bg_count: usize = 0,
+/// The dock: the first rows of the window from the first slot.
 tasks: DockTasks = @splat(null),
+/// The rows Progress lists, copied from the runtime's borrowed window that
+/// starts at `window_cursor`; `window_next` is where the following one starts.
+window: [100]rt.TaskView = undefined,
+window_len: usize = 0,
+window_cursor: u32 = 0,
+window_next: ?u32 = null,
+/// The first slot of the window Progress asks for; 0 once it closes.
+task_cursor: u32 = 0,
 task_version: u64 = 0,
 hidden_tasks: usize = 0,
 hidden_unknown: usize = 0,
@@ -175,8 +184,17 @@ pub fn setTodo(s: *View, raw: []const u8, at: i64) !void {
 
 pub const DockTasks = [4]?rt.TaskView;
 
-/// The dock owns just the first rows, never the runtime's borrowed window.
+/// Copy the runtime's borrowed rows: the window Progress asked for, and from
+/// the first slot also the dock's first rows and hidden counts.
 pub fn setTasks(s: *View, tasks: rt.TaskViews) !void {
+    if (tasks.cursor == s.task_cursor) {
+        s.window_len = @min(tasks.rows.len, s.window.len);
+        @memcpy(s.window[0..s.window_len], tasks.rows[0..s.window_len]);
+        s.window_cursor = tasks.cursor;
+        s.window_next = tasks.next;
+        for (s.window[0..s.window_len]) |task| try s.remember(task);
+    }
+    if (tasks.cursor != 0) return;
     s.tasks = @splat(null);
     s.task_version = tasks.version;
     const n = @min(tasks.rows.len, s.tasks.len);
@@ -185,12 +203,58 @@ pub fn setTasks(s: *View, tasks: rt.TaskViews) !void {
     for (tasks.rows[0..n], 0..) |task, i| {
         s.tasks[i] = task;
         if (task.state == .unknown) s.hidden_unknown -= 1;
+        try s.remember(task);
     }
-    for (s.tasks) |entry| if (entry) |task| {
-        if (mem.sliceTo(&task.command, 0).len == 0 or s.taskTitle(task.id) != null) continue;
-        if (s.titles.items.len == 64) _ = s.titles.orderedRemove(0);
-        try s.titles.append(s.a, .{ .id = task.id, .command = task.command });
-    };
+}
+
+/// Keep a task's command for after its slot settles, evicting the oldest.
+fn remember(s: *View, task: rt.TaskView) !void {
+    if (mem.sliceTo(&task.command, 0).len == 0 or s.taskTitle(task.id) != null) return;
+    if (s.titles.items.len == 128) _ = s.titles.orderedRemove(0);
+    try s.titles.append(s.a, .{ .id = task.id, .command = task.command });
+}
+
+/// A live task's newest row by full ID: the Progress window, then the dock.
+pub fn findTask(s: *const View, id: m.task.Id) ?rt.TaskView {
+    for (s.window[0..s.window_len]) |task| if (std.meta.eql(task.id, id)) return task;
+    for (s.tasks) |entry| if (entry) |task| if (std.meta.eql(task.id, id)) return task;
+    return null;
+}
+
+/// A task's settled result cell, which replaces its live row for good.
+pub fn settled(s: *const View, id: m.task.Id) ?*const Block {
+    var i = s.blocks.items.len;
+    while (i > 0) {
+        i -= 1;
+        const b = &s.blocks.items[i];
+        if (b.kind != .background or b.bg == null) continue;
+        if (std.meta.eql(m.task.Id.parse(b.id) catch continue, id)) return b;
+    }
+    return null;
+}
+
+/// A task's archive facts in the shared words: `saved X/Y B`, the cut and
+/// its offset, an I/O failure with its stage, incomplete. `brief`, for a
+/// narrow row, keeps only the labels of a cut or failed archive, the cut as
+/// `cut CAUSE@OFFSET`: its offset is its saved count, and either one means
+/// an incomplete log.
+pub fn archiveText(a: A, p: m.task.Progress, brief: bool) ![]const u8 {
+    var text: Io.Writer.Allocating = .init(a);
+    const w = &text.writer;
+    if (!brief or (p.cut == null and p.archive_error == null)) {
+        try m.feedback.writeArchiveStatus(w, p);
+        return text.written();
+    }
+    if (p.cut) |cause| try w.print("cut {t}@{d}", .{ cause, p.cut_offset.? });
+    if (p.archive_error) |err| try w.print("{s}I/O failure: {t}", .{ if (p.cut != null) kit.glyph.sep else "", err });
+    return text.written();
+}
+
+/// Archive facts in muted, a cut or incomplete log in warning, an I/O
+/// failure in error.
+pub fn archiveColor(pal: *const theme.Palette, p: m.task.Progress) v.Color {
+    if (p.archive_error != null) return pal.@"error";
+    return if (p.cut != null or p.log_incomplete) pal.warning else pal.muted;
 }
 
 pub const Asked = @FieldType(rt.Command, "bg");
@@ -328,19 +392,25 @@ pub fn followTask(s: *View, a: A, id: m.task.Id, tick: i64) ![]const u8 {
     return f.raw.items;
 }
 
-/// The last `buf.len` bytes of a task's archive; empty when it is missing,
-/// a symlink, not a regular file or unreadable. Drawing holds the view's
-/// mutex, so a FIFO must never block the open.
+/// The last `buf.len` bytes of a task's verified saved prefix: a settled
+/// result's own file, or a live task's by full ID. Empty while there is none
+/// or when the file is missing, a symlink, not a regular file or unreadable.
+/// Drawing holds the view's mutex, so a FIFO must never block the open.
 fn readArchive(s: *const View, a: A, id: m.task.Id, buf: []u8) []const u8 {
     const dir = s.session_dir orelse return "";
     var path: [128]u8 = undefined;
-    const name = m.task.archivePath(&path, id.text(a) catch return "") catch return "";
-    const fd = std.posix.openat(dir.handle, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch return "";
-    const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    const name: []const u8, const saved: u64 = if (s.settled(id)) |b|
+        .{ b.archive orelse return "", b.bg.?.saved_bytes }
+    else blk: {
+        const facts = (s.findTask(id) orelse return "").progress orelse return "";
+        if (!facts.hasArchive()) return "";
+        break :blk .{ m.task.archivePath(&path, id.text(a) catch return "") catch return "", facts.saved_bytes };
+    };
+    const file = rt.Session.openArchiveAt(s.io, dir, name) catch return "";
     defer file.close(s.io);
-    const stat = file.stat(s.io) catch return "";
-    if (stat.kind != .file) return "";
-    return buf[0 .. file.readPositionalAll(s.io, buf, stat.size -| buf.len) catch return ""];
+    const extent = @min(file.length(s.io) catch return "", saved);
+    const n: usize = @intCast(@min(extent, buf.len));
+    return buf[0 .. file.readPositionalAll(s.io, buf[0..n], extent - n) catch return ""];
 }
 
 /// The last lines of raw output, oldest first, at most `out.len`, after
@@ -760,6 +830,7 @@ pub fn update(s: *View, e: rt.Report) !void {
             const b = &s.blocks.items[i];
             b.id = try s.a.dupe(u8, result.id);
             if (result.archive) |path| b.archive = try s.a.dupe(u8, path);
+            b.bg = result.progress();
             b.code = result.exit_code;
             b.ms = result.duration_ms;
             b.state = if (result.status == .exited and result.exit_code == 0) .ok else .failed;
@@ -1877,14 +1948,14 @@ const Dock = struct {
 
 fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
     const pal = s.palette();
-    const Row = struct { mark: []const u8, id: []const u8, cmd: []const u8, state: []const u8, out: []const u8, color: v.Color };
+    const Row = struct { mark: []const u8, id: []const u8, cmd: []const u8, state: []const u8, word: []const u8, out: []const u8, facts: ?m.task.Progress, color: v.Color };
     const overflow = d.rows != 0 and d.count > @min(d.rows, s.tasks.len);
     const shown = d.rows - @as(u16, @intFromBool(overflow));
     if (overflow) _ = kit.dim(pal, w, d.top + shown, 0, try a.print("+{d}", .{d.count - shown}));
     const rows = try a.alloc(Row, shown);
     var n: u16 = 0;
-    // Columns: mark, id, command, state with its clock, last output line.
-    var widths: [4]u16 = @splat(0);
+    // Columns: mark, id, command, state with its clock, archive facts, last output line.
+    var widths: [5]u16 = @splat(0);
     for (&s.tasks) |*entry| {
         if (n == shown) break;
         const task = if (entry.*) |*item| item else continue;
@@ -1904,7 +1975,10 @@ fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
             .id = try task.id.text(a),
             .cmd = try Doc.single(a, mem.sliceTo(&task.command, 0)),
             .state = try a.print("{s}{s}", .{ label, clock }),
+            .word = if (timed) try a.print("{s}{s}", .{ label, clock }) else label,
             .out = if (live) try Doc.single(a, s.taskTail(task.id)) else "",
+            // A staged or unknown row without facts shows its state, never 0/0.
+            .facts = task.progress,
             .color = switch (task.state) {
                 .unknown => pal.@"error",
                 .cancel_requested => pal.warning,
@@ -1912,26 +1986,48 @@ fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
                 .running => pal.focus,
             },
         };
-        for ([_][]const u8{ row.mark, row.id, row.cmd, row.state }, &widths) |text, *width| width.* = @max(width.*, theme.width(text));
+        for ([_][]const u8{ row.mark, row.id, row.cmd, row.state, row.word }, &widths) |text, *width| width.* = @max(width.*, theme.width(text));
         rows[n] = row;
         n += 1;
     }
-    // One layout for every row: all of them stop short of the first row's hint.
-    const right = if (n != 0 and w.width >= 60) kit.hintsRight(pal, w, d.top, &.{"/bg to manage"}, 0, .default) orelse w.width else w.width;
-    const line = theme.strip(w, 0, if (right == w.width) right else right - 2);
     const id_x = widths[0] + 1;
     const cmd_x = id_x + widths[1] + 2;
+    const min_cmd = @min(widths[2], 8);
+    // Archive facts stay whole before the command gives way below 8 columns.
+    // When they still do not fit, a narrow row drops the command and the
+    // static timeout, and a cut or failure keeps only its labels.
+    var facts_w = try factsWidth(a, rows[0..n], false);
+    const narrow = facts_w != 0 and cmd_x + min_cmd + 2 + widths[3] + 2 + facts_w > w.width;
+    if (narrow) facts_w = try factsWidth(a, rows[0..n], true);
+    const state_w = if (narrow) widths[4] else widths[3];
+    const tail_w: u16 = if (facts_w == 0) 0 else facts_w + 2;
+    // One layout for every row: all of them stop short of the first row's
+    // hint, which archive facts may displace.
+    const reserve = if (facts_w == 0) 0 else cmd_x + min_cmd + 2 + state_w + tail_w;
+    const right = if (n != 0 and w.width >= 60) kit.hintsRight(pal, w, d.top, &.{"/bg to manage"}, reserve, .default) orelse w.width else w.width;
+    const line = theme.strip(w, 0, if (right == w.width) right else right - 2);
     // The command gives way first, down to 8 columns, to keep the state whole.
-    const cmd_w = @max(@min(widths[2], 40, line.width -| (cmd_x + 2 + widths[3])), @min(widths[2], 8));
-    const state_x = if (widths[2] == 0) cmd_x else cmd_x + cmd_w + 2;
+    const cmd_w = if (narrow) 0 else @max(@min(widths[2], 40, line.width -| (cmd_x + 2 + widths[3] + tail_w)), min_cmd);
+    const state_x = if (cmd_w == 0) cmd_x else cmd_x + cmd_w + 2;
+    const facts_x = state_x + state_w + 2;
     for (rows[0..n], 0..) |row, i| {
         const y = d.top + @as(u16, @intCast(i));
         _ = pal.write(line, y, 0, row.mark, .{ .fg = row.color });
         _ = pal.write(line, y, id_x, row.id, .{ .fg = pal.subtle });
-        _ = pal.write(theme.strip(line, 0, cmd_x + cmd_w), y, cmd_x, row.cmd, .{ .fg = pal.text });
-        const edge = pal.write(line, y, state_x, row.state, .{ .fg = row.color });
-        if (row.out.len != 0 and line.width > edge + 4) _ = kit.dim(pal, line, y, @max(edge, state_x + widths[3]) + 2, row.out);
+        if (cmd_w != 0) _ = pal.write(theme.strip(line, 0, cmd_x + cmd_w), y, cmd_x, row.cmd, .{ .fg = pal.text });
+        const edge = pal.write(line, y, state_x, if (narrow) row.word else row.state, .{ .fg = row.color });
+        if (row.facts) |p| _ = pal.write(line, y, facts_x, try archiveText(a, p, narrow), .{ .fg = archiveColor(pal, p) });
+        const out_x = @max(edge, state_x + state_w) + 2 + tail_w;
+        if (row.out.len != 0 and line.width > edge + 4 + tail_w) _ = kit.dim(pal, line, y, out_x, row.out);
     }
+}
+
+fn factsWidth(a: A, rows: anytype, brief: bool) !u16 {
+    var width: u16 = 0;
+    for (rows) |row| if (row.facts) |p| {
+        width = @max(width, theme.width(try archiveText(a, p, brief)));
+    };
+    return width;
 }
 
 fn inputRows(s: *View, a: A, w: v.Window, dock: Dock) !void {
@@ -4661,4 +4757,186 @@ test "task dock counts all tasks beyond the first four even with room to spare" 
         for (tasks[0..4], 5..) |task, row| try t.expect(mem.find(u8, try rowText(a, w, @intCast(row)), try task.id.text(a)) != null);
         try t.expectEqualStrings(try a.print("+{d}", .{total - 4}), try rowText(a, w, 9));
     }
+}
+
+/// Six live tasks with the archive cases the dock must tell apart.
+fn archiveTasks() [6]rt.TaskView {
+    const cases = [_]m.task.Progress{
+        // Exact fit at EOF: no cut.
+        .{ .observed_bytes = 9, .saved_bytes = 9 },
+        // One byte over the per-task limit.
+        .{ .observed_bytes = 10, .saved_bytes = 9, .cut = .archive_max, .cut_offset = 9, .log_incomplete = true },
+        // The live total was spent before this task's first byte.
+        .{ .observed_bytes = 5, .saved_bytes = 0, .cut = .archive_total, .cut_offset = 0, .log_incomplete = true },
+        .{ .observed_bytes = 4, .archive_error = .open, .log_incomplete = true },
+        // A sync failure after a cut keeps both labels.
+        .{ .observed_bytes = 20, .saved_bytes = 9, .cut = .archive_max, .cut_offset = 9, .archive_error = .sync, .log_incomplete = true },
+        // Equal counts, still incomplete.
+        .{ .observed_bytes = 4, .saved_bytes = 4, .archive_error = .sync, .log_incomplete = true },
+    };
+    var tasks: [6]rt.TaskView = undefined;
+    for (&tasks, cases, 0..) |*task, p, i| {
+        task.* = .{ .id = .{ .epoch = 12, .call = 3, .op = @intCast(i + 1) }, .state = .running, .timeout_s = 300, .start_ms = 1000, .progress = p };
+        task.preview("make");
+    }
+    return tasks;
+}
+
+test "dock rows show saved and observed bytes, each cut with its offset and an I/O failure apart from it" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const want = [_][]const u8{
+        "saved 9/9 B",
+        "saved 9/10 B · cut archive_max at byte 9 (incomplete)",
+        "saved 0/5 B · cut archive_total at byte 0 (incomplete)",
+        "saved 0/4 B · archive I/O failure: open (incomplete)",
+        "saved 9/20 B · cut archive_max at byte 9 · archive I/O failure: sync (incomplete)",
+        "saved 4/4 B · archive I/O failure: sync (incomplete)",
+    };
+    // On a narrow row a cut or failure keeps its labels and drops the counts.
+    const brief = [_][]const u8{
+        "saved 9/9 B",
+        "cut archive_max@9",
+        "cut archive_total@0",
+        "I/O failure: open",
+        "cut archive_max@9 · I/O failure: sync",
+        "I/O failure: sync",
+    };
+    const all = archiveTasks();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    for ([_]usize{ 0, 2 }) |from| {
+        try ui.setTasks(.{ .rows = all[from..][0..4], .total = 4 });
+        for ([_]u16{ 160, 60 }) |cols| {
+            const w = try testWindow(a, cols, 6);
+            ui.palette().canvas(w);
+            const d = Dock.layout(5, &ui, 0, 1);
+            try ui.taskRows(a, w, d, 10000);
+            for (0..4) |i| {
+                const row = try rowText(a, w, d.top + @as(u16, @intCast(i)));
+                const text = if (cols == 60) brief[from + i] else want[from + i];
+                try t.expect(mem.find(u8, row, text) != null);
+                // A narrow row keeps the state word and drops the command and static timeout.
+                try t.expect(mem.find(u8, row, if (cols == 60) "  waiting  " else "make  waiting · timeout 300s") != null);
+                const p = all[from + i].progress.?;
+                const color = if (p.archive_error != null) ui.palette().@"error" else if (p.cut != null) ui.palette().warning else ui.palette().muted;
+                try t.expectEqual(color, w.readCell(@intCast(theme.width(row[0..mem.find(u8, row, text).?])), d.top + @as(u16, @intCast(i))).?.style.fg);
+            }
+        }
+    }
+    // Restored results replay their own facts, whatever the limits are now.
+    for (all) |task| try ui.update(.{ .background_result = .{
+        .id = try task.id.text(a),
+        .origin_head = @fromBackingInt(@intCast(1)),
+        .branch_ref = "",
+        .status = .exited,
+        .exit_code = 0,
+        .duration_ms = 9,
+        .observed_bytes = task.progress.?.observed_bytes,
+        .saved_bytes = task.progress.?.saved_bytes,
+        .cut = task.progress.?.cut,
+        .cut_offset = task.progress.?.cut_offset,
+        .archive_error = task.progress.?.archive_error,
+        .archive = null,
+        .log_incomplete = task.progress.?.log_incomplete,
+    } });
+    for (all, want) |task, text| {
+        const b = ui.settled(task.id).?;
+        try t.expectEqualStrings(text, try archiveText(a, b.bg.?, false));
+        try t.expect(mem.find(u8, b.doc.text.items, text) != null);
+    }
+}
+
+test "a staged or unknown row without facts shows its state, not 0/0" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tasks = archiveTasks();
+    tasks[0] = .{ .id = tasks[0].id, .state = .staged, .timeout_s = 300 };
+    tasks[1] = .{ .id = tasks[1].id, .state = .unknown, .timeout_s = 300 };
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    try ui.setTasks(.{ .rows = tasks[0..2], .total = 2, .unknown = 1 });
+    const w = try testWindow(a, 100, 4);
+    ui.palette().canvas(w);
+    const d = Dock.layout(3, &ui, 0, 1);
+    try ui.taskRows(a, w, d, 10000);
+    for ([_][]const u8{ "staged · timeout 300s", "unknown" }, 0..) |state, i| {
+        const row = try rowText(a, w, d.top + @as(u16, @intCast(i)));
+        try t.expect(mem.find(u8, row, state) != null and mem.find(u8, row, "saved") == null and mem.find(u8, row, "0/0") == null);
+    }
+}
+
+test "task rows read the saved prefix by full ID, never discarded bytes or another task's file" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var tasks = archiveTasks();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    ui.session_dir = tmp.dir;
+    var path: [128]u8 = undefined;
+    const name = try m.task.archivePath(&path, try tasks[1].id.text(a));
+    try tmp.dir.createDirPath(t.io, "artifacts/bg");
+    // Nine saved bytes, then bytes a replaced file holds past the prefix.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "ABCDEFGH\nDISCARDED\n" });
+    try ui.setTasks(.{ .rows = tasks[0..2], .total = 2, .version = 1 });
+    ui.refreshTails(a, 5000);
+    try t.expectEqualStrings("ABCDEFGH", ui.taskTail(tasks[1].id));
+    try t.expectEqualStrings("ABCDEFGH\n", try ui.followTask(a, tasks[1].id, 5000));
+    // Only the observed count grows: the tail stays, the facts move.
+    tasks[1].progress.?.observed_bytes = 90_000;
+    try ui.setTasks(.{ .rows = tasks[0..2], .total = 2, .version = 2 });
+    try t.expectEqualStrings("ABCDEFGH\n", try ui.followTask(a, tasks[1].id, 6000));
+    try t.expectEqual(90_000, ui.findTask(tasks[1].id).?.progress.?.observed_bytes);
+    // The slot's next occupant has another ID and never borrows this file.
+    var reused = tasks[1];
+    reused.id.op = 99;
+    try ui.setTasks(.{ .rows = &.{ tasks[0], reused }, .total = 2, .version = 3 });
+    ui.refreshTails(a, 7000);
+    try t.expectEqualStrings("", ui.taskTail(reused.id));
+    try t.expectEqualStrings("", try ui.followTask(a, tasks[1].id, 7000));
+    // Settled, the result's own verified file is read, up to its saved prefix.
+    try ui.update(.{ .background_result = .{
+        .id = try tasks[1].id.text(a),
+        .origin_head = @fromBackingInt(@intCast(1)),
+        .branch_ref = "",
+        .status = .exited,
+        .exit_code = 0,
+        .duration_ms = 9,
+        .observed_bytes = 90_001,
+        .saved_bytes = 9,
+        .cut = .archive_max,
+        .cut_offset = 9,
+        .archive = name,
+        .log_incomplete = true,
+    } });
+    try t.expectEqualStrings("ABCDEFGH\n", try ui.followTask(a, tasks[1].id, 9000));
+}
+
+test "the task window is copied, not borrowed, and the dock comes only from the first slot" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    var rows: [150]rt.TaskView = undefined;
+    for (&rows, 0..) |*task, i| task.* = .{ .slot = @intCast(i), .id = .{ .epoch = 1, .call = 1, .op = @intCast(i + 1) }, .state = .running, .timeout_s = 60 };
+    try ui.setTasks(.{ .rows = rows[0..100], .total = 150, .next = 100, .version = 1 });
+    try t.expect(ui.window_len == 100 and ui.window_next == 100 and ui.hidden_tasks == 146);
+    rows[0].id.op = 250; // the runtime reuses its buffer
+    try t.expectEqual(1, ui.window[0].id.op);
+    try t.expectEqual(1, ui.tasks[0].?.id.op);
+    // Progress asks for the next window; the dock keeps the first rows.
+    ui.task_cursor = 100;
+    try ui.setTasks(.{ .cursor = 100, .rows = rows[100..150], .total = 150, .version = 2 });
+    try t.expect(ui.window_len == 50 and ui.window_cursor == 100 and ui.window_next == null);
+    try t.expectEqual(1, ui.tasks[0].?.id.op);
+    try t.expectEqual(1, ui.task_version);
+    // A refresh of the first window from the owner leaves Progress's window alone.
+    try ui.setTasks(.{ .rows = rows[0..100], .total = 150, .next = 100, .version = 3 });
+    try t.expect(ui.window_cursor == 100 and ui.window[0].id.op == 101 and ui.task_version == 3);
 }
