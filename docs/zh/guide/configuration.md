@@ -16,6 +16,8 @@
 
 如果变量未设置或值为空，Hanu 会检查 `$HOME/.config/hanu/credentials`。设置 `XDG_CONFIG_HOME` 不会改变这个路径。例如，`Key: saved (GLM)` 表示已保存的 GLM 密钥与所选 API、`profile` 和最终生效的基础 URL（含代理路径）匹配。如果看到 `Key: none`，请检查用户模型目录中的模型设置，以及是否有其他设置覆盖了基础 URL。项目不能把已保存的密钥发往其他地址，也不能改用其他服务商的密钥。
 
+Hanu 只解析一次 `$HOME`，因此 `$HOME` 本身或任一上级目录都可以是符号链接。如果 `$HOME` 下的 `.config`、`hanu` 或 `credentials` 是符号链接，Hanu 就拒绝读取或保存密钥。
+
 凭据文件以**明文**保存密钥。以你的身份运行的 Bash 和 MCP 程序都能读取它。该文件必须是你所有的普通文件，硬链接数为 1。如果 Hanu 提示组或其他用户有读权限，请执行：
 
 ```sh

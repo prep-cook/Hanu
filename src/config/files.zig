@@ -38,23 +38,21 @@ pub fn owned(fd: posix.fd_t) bool {
 
 pub const Access = enum { project, user, cache, credentials };
 
-/// HOME is the ownership boundary, not an alias to follow. Never create HOME.
+/// Resolve system aliases through HOME, never below it. Never create HOME.
 pub fn credentialDirectory(io: Io, home: []const u8, create: bool) !Io.Dir {
     if (!Io.Dir.path.isAbsolute(home)) return error.MissingHome;
-    var dir = try Io.Dir.openDirAbsolute(io, "/", .{ .iterate = true });
-    errdefer dir.close(io);
     var parts = std.mem.tokenizeScalar(u8, home, '/');
     while (parts.next()) |part| {
         if (std.mem.eql(u8, part, "..")) return error.UnsafePath;
-        const next = try dir.openDir(io, part, .{ .iterate = true, .follow_symlinks = false });
-        dir.close(io);
-        dir = next;
     }
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try Io.Dir.realPathFileAbsolute(io, home, &buf);
+    const dir = try Io.Dir.openDirAbsolute(io, buf[0..len], .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(io);
     try checkDir(io, dir, .user, null);
     const child = try directory(io, dir, .{ .relative = ".config/hanu" }, create, null);
     errdefer child.close(io);
     try checkDir(io, child, .user, null);
-    dir.close(io);
     return child;
 }
 
@@ -217,33 +215,55 @@ pub fn publish(a: A, io: Io, project: Io.Dir, writes: Writes, completed: *Comple
     }
 }
 
-fn expectCredentialLinkRefused(root: []const u8, path: []const u8) !void {
-    const t = std.testing;
-    const home = try t.allocator.print("{s}/{s}", .{ root, path });
-    defer t.allocator.free(home);
-    const dir = credentialDirectory(t.io, home, false) catch |err| switch (err) {
-        error.NotDir, error.SymLinkLoop => return,
-        else => return err,
-    };
-    dir.close(t.io);
-    return error.FollowedSymlink;
-}
-
-test "credentialDirectory refuses symlinks above, at and below HOME" {
+test "credentialDirectory accepts symlinks at HOME and above it" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
     defer t.allocator.free(root);
-    try tmp.dir.createDirPath(t.io, "real/home/.config/hanu");
+    try tmp.dir.createDirPath(t.io, "real/home");
     try tmp.dir.symLink(t.io, "real", "ancestor", .{ .is_directory = true });
     try tmp.dir.symLink(t.io, "real/home", "alias", .{ .is_directory = true });
-    try expectCredentialLinkRefused(root, "ancestor/home");
-    try expectCredentialLinkRefused(root, "alias");
+    const alias = try t.allocator.print("{s}/alias", .{root});
+    defer t.allocator.free(alias);
+    const nested = try t.allocator.print("{s}/ancestor/home", .{root});
+    defer t.allocator.free(nested);
+    const dir = try credentialDirectory(t.io, alias, true);
+    dir.close(t.io);
+    const reopened = try credentialDirectory(t.io, nested, false);
+    reopened.close(t.io);
+}
 
-    try tmp.dir.rename("real/home/.config", tmp.dir, "real/home/other", t.io);
-    try tmp.dir.symLink(t.io, "other", "real/home/.config", .{ .is_directory = true });
-    try expectCredentialLinkRefused(root, "real/home");
+test "credentialDirectory refuses symlinks at .config and .config/hanu" {
+    const t = std.testing;
+    for ([_]Text{ ".config", ".config/hanu" }) |path| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+        defer t.allocator.free(home);
+        try tmp.dir.createDirPath(t.io, ".config/hanu");
+        const target = try t.allocator.print("{s}.real", .{path});
+        defer t.allocator.free(target);
+        try tmp.dir.rename(path, tmp.dir, target, t.io);
+        try tmp.dir.symLink(t.io, Io.Dir.path.basename(target), path, .{ .is_directory = true });
+        const dir = credentialDirectory(t.io, home, false) catch |err| switch (err) {
+            error.NotDir, error.SymLinkLoop => continue,
+            else => return err,
+        };
+        dir.close(t.io);
+        return error.FollowedSymlink;
+    }
+}
+
+test "regular refuses a symlink to a private credentials file" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "target", .{ .permissions = private });
+    defer file.close(t.io);
+    try checkCredentialFile(t.io, file);
+    try tmp.dir.symLink(t.io, "target", "credentials", .{});
+    try t.expectError(error.SymLinkLoop, regular(t.io, tmp.dir, "credentials", .credentials, .RDONLY, null));
 }
 
 test "checkCredentialFile refuses group or world reads and multiple links" {

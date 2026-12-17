@@ -16,6 +16,8 @@ Run `hanu status` to check the next launch without contacting the gateway. `Key:
 
 If the variable is unset or empty, Hanu checks `$HOME/.config/hanu/credentials`, even when `XDG_CONFIG_HOME` points elsewhere. `Key: saved (GLM)`, for example, means the saved GLM key matches the selected API, profile and final base URL, including the proxy path. If you see `Key: none`, check the model in your user catalog and any URL overrides. A project cannot redirect a saved key or select a different provider’s key.
 
+Hanu resolves `$HOME` once, so `$HOME` or any parent directory can be a symlink. Below `$HOME`, Hanu refuses to read or save keys if `.config`, `hanu` or `credentials` is a symlink.
+
 The credentials file holds **plaintext**. Bash and MCP programs running as you can read it. Use a regular file with one link, owned by you. If Hanu reports group or other read access, run:
 
 ```sh
