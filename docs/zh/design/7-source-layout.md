@@ -43,3 +43,8 @@
 - `input.zig` 按大小限制读取 JSONL 命令。`controller.zig` 预留轮次、管理输入队列，处理取消、超时和交接。
 - `host.zig` 输出纯文本、JSONL 和终端状态。`heartbeat.zig` 跟踪静默时长，先核对活跃轮次，再尝试写入输出流。轮次锁和输出流锁从不嵌套。
 - `signals.zig` 在 Linux 上用 `signalfd`、在 macOS 上用 `kqueue` 处理 SIGINT 和工作线程完成通知。
+
+`src/tui/` 内的职责：
+
+- `app.zig` 管理 `/usage` 工作线程。`usage.zig` 绘制 Session 计量、Agents 账本与 Stats 快照；只有测试构建加载 `usage_test.zig`。
+- `cells.zig` 测量并绘制块。`view.zig` 使用这些测量结果定位滚动锚点和选区。

@@ -42,3 +42,8 @@ Inside `src/headless/`:
 - `input.zig` reads bounded JSONL commands. `controller.zig` reserves turns, queues input and handles cancellation, deadlines and handoffs.
 - `host.zig` renders plain text, JSONL and terminal status. `heartbeat.zig` tracks quiet periods and checks the active turn before trying the output stream. The turn and stream locks never nest.
 - `signals.zig` handles SIGINT and worker completion with `signalfd` on Linux and `kqueue` on macOS.
+
+Inside `src/tui/`:
+
+- `app.zig` owns the `/usage` workers. `usage.zig` renders the Session meter, Agents ledger and Stats snapshot; only test builds load `usage_test.zig`.
+- `cells.zig` measures and paints blocks. `view.zig` uses those measurements to anchor scrolling and selection.

@@ -103,7 +103,7 @@ pub const Block = struct {
     files: ?Files = null,
     width: u16 = 0, // of the last layout
     // Measured identity of the last published row range, not a second layout.
-    published: struct { header: usize = 0, first_body: usize = 0, height: usize = 0 } = .{},
+    published: struct { height: usize = 0, metrics: Metrics = .{} } = .{},
 
     pub fn free(b: *Block, a: A) void {
         b.doc.deinit(a);
@@ -674,7 +674,7 @@ fn stepBody(b: *const Block, c: Ctx) !Body {
     const name = if (b.description.len != 0)
         try cut(c.a, try Doc.single(c.a, b.description), room)
     else
-        try c.a.print("$ {s}", .{try command.preview(c.a, b.cmd, 0, b.base, c.home, room - 2)});
+        try c.a.print("$ {s}", .{try command.preview(c.a, b.cmd, b.base, c.home, room - 2)});
     p.step = .{ .text = name, .style = .{ .fg = c.pal.subtle } };
     return p;
 }
@@ -705,11 +705,31 @@ fn listed(f: *const Files, fold: Fold) []const Files.File {
     return f.list.items[0..if (fold == .expanded) f.list.items.len else @min(f.list.items.len, files_shown)];
 }
 
-fn filesCount(f: *const Files, c: Ctx, fold: Fold) usize {
+/// Locate a file by painted row, or the same file after reflow. The end
+/// position (no file) is also where the optional list notices start.
+const Target = union(enum) { row: usize, file: usize };
+const FileAt = struct { start: usize, index: usize, file: ?*const Files.File = null, body: Body = .{} };
+
+fn fileAt(f: *const Files, pal: *const theme.Palette, fold: Fold, target: Target) FileAt {
+    const shown = listed(f, fold);
+    var start: usize = 0;
+    for (shown, 0..) |*file, i| {
+        const body = fileBody(file, pal, fold);
+        const end = start + 1 + body.count();
+        if (switch (target) {
+            .row => |j| j < end,
+            .file => |index| i == index,
+        })
+            return .{ .start = start, .index = i, .file = file, .body = body };
+        start = end;
+    }
+    return .{ .start = start, .index = shown.len };
+}
+
+fn filesCount(f: *const Files, c: Ctx) usize {
     if (f.unavailable != null) return 1;
-    var n: usize = 0;
-    for (listed(f, fold)) |*file| n += 1 + fileBody(file, c.pal, fold).count();
-    return n + @intFromBool(listed(f, fold).len < f.list.items.len) + @intFromBool(f.truncated);
+    const end = fileAt(f, c.pal, c.fold, .{ .file = f.list.items.len });
+    return end.start + @intFromBool(end.index < f.list.items.len) + @intFromBool(f.truncated);
 }
 
 /// What row `j` of a files cell shows.
@@ -722,18 +742,16 @@ const Spot = union(enum) {
     none,
 };
 
-fn spot(f: *const Files, c: Ctx, fold: Fold, j: usize) Spot {
+fn spot(f: *const Files, c: Ctx, j: usize) Spot {
     if (f.unavailable) |why| return if (j == 0) .{ .unavailable = why } else .none;
-    var k = j;
-    const shown = listed(f, fold);
-    for (shown) |*file| {
+    const at = fileAt(f, c.pal, c.fold, .{ .row = j });
+    var k = j - at.start;
+    if (at.file) |file| {
         if (k == 0) return .{ .header = file };
-        const p = fileBody(file, c.pal, fold);
-        if (k <= p.count()) return .{ .body = .{ .file = file, .p = p, .k = k - 1 } };
-        k -= 1 + p.count();
+        return .{ .body = .{ .file = file, .p = at.body, .k = k - 1 } };
     }
-    if (shown.len < f.list.items.len) {
-        if (k == 0) return .{ .more = f.list.items.len - shown.len };
+    if (at.index < f.list.items.len) {
+        if (k == 0) return .{ .more = f.list.items.len - at.index };
         k -= 1;
     }
     return if (k == 0 and f.truncated) .truncated else .none;
@@ -796,7 +814,7 @@ fn paintFiles(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
     const pal = c.pal;
     const f = &b.files.?;
     const x = indent(b);
-    switch (spot(f, c, c.fold, j)) {
+    switch (spot(f, c, j)) {
         .none => {},
         .unavailable => |why| _ = pal.write(w, y, x, try c.a.print("Diff unavailable ({s})", .{why}), .{ .fg = pal.warning }),
         .more => |n| _ = kit.dim(pal, w, y, x, try c.a.print("+{d} {s}", .{ n, if (n == 1) "file" else "files" })),
@@ -874,7 +892,7 @@ pub fn layout(b: *Block, c: Ctx, width: u16, cwd: []const u8) !void {
         const text = if (b.description.len != 0)
             try cut(c.a, try Doc.single(c.a, b.description), cols)
         else
-            try command.preview(c.a, b.cmd, 0, b.base, c.home, cols);
+            try command.preview(c.a, b.cmd, b.base, c.home, cols);
         b.preview.clearRetainingCapacity();
         try b.preview.appendSlice(c.gpa, text);
         b.preview_cols = cols;
@@ -908,24 +926,39 @@ fn thoughtOpen(b: *const Block, c: Ctx) bool {
     return b.expanded or (c.fold == .expanded and c.thinking);
 }
 
-/// Rows above the document: the Bash header and the thought caption.
-fn top(b: *const Block) usize {
+/// Only `lines` index the primary document. Captions and synthetic rows
+/// participate in layout but never map to document bytes.
+pub const Metrics = struct { header: usize = 0, lines: usize = 0, trailer: usize = 0 };
+
+pub fn anchorMetrics(b: *const Block, c: Ctx) Metrics {
     return switch (b.kind) {
-        .bash, .thought, .stop => 1,
-        else => 0,
+        .header => .{ .header = headerRows(b.width) },
+        .bash => .{ .header = 1 },
+        .stop => .{ .header = 1, .trailer = 1 },
+        .thought => .{ .header = 1, .lines = if (thoughtOpen(b, c)) b.lines() else 0 },
+        .assistant => .{ .lines = b.lines(), .trailer = @intFromBool(b.incomplete != null) },
+        .summary => if (b.files) |*f| .{ .trailer = filesCount(f, c) } else .{ .lines = b.lines() },
+        else => .{ .lines = b.lines() },
     };
 }
 
-fn bodyCount(b: *const Block, c: Ctx) !usize {
-    return switch (b.kind) {
-        .bash => commandRows(b, c) + (try bashBody(b, c)).count(),
-        .stop => 1,
-        .thought => if (thoughtOpen(b, c)) b.lines() else 0,
-        .header => rowsOf(b),
-        .assistant => b.lines() + @intFromBool(b.incomplete != null),
-        .summary => if (b.files) |*f| filesCount(f, c, c.fold) else b.lines(),
-        else => b.lines(),
-    };
+/// A file has its own header and document. Never index the empty summary
+/// document with a hunk row, or an assistant document with its stop marker.
+pub const Span = struct { start: usize = 0, header: usize = 0, text: []const Doc.Row = &.{}, file: ?usize = null };
+
+pub fn anchorSpan(b: *const Block, pal: *const theme.Palette, fold: Fold, target: Target) Span {
+    if (b.files) |*f| {
+        const at = fileAt(f, pal, fold, target);
+        const file = at.file orelse return .{ .start = at.start, .file = at.index };
+        return .{
+            .start = at.start,
+            .header = 1 + @as(usize, @intFromBool(at.body.label != null)),
+            .text = file.doc.rows.items[0..at.body.head],
+            .file = at.index,
+        };
+    }
+    const mtr = b.published.metrics;
+    return .{ .header = mtr.header, .text = b.doc.rows.items[0..@min(mtr.lines, b.doc.rows.items.len)] };
 }
 
 /// Rows of the cell at the width of its last `layout`, including the blank
@@ -938,7 +971,9 @@ pub fn rows(b: *const Block, c: Ctx) !usize {
         .head, .member => return groupRows(b, c),
     }
     if (b.kind == .bash and (try compact(b, c) != null or (b.state == .queued and !viewed(b, c)))) return 1;
-    return top(b) + try bodyCount(b, c) + 1;
+    const mtr = anchorMetrics(b, c);
+    const extra = if (b.kind == .bash) commandRows(b, c) + (try bashBody(b, c)).count() else mtr.trailer;
+    return mtr.header + mtr.lines + extra + 1;
 }
 
 /// A grouped call's rows: the head's line, the open group's hint on its held
@@ -954,11 +989,6 @@ fn groupTop(b: *const Block) usize {
 
 fn hinted(b: *const Block) bool {
     return b.group.hint.len != 0;
-}
-
-/// Rows of a header cell, without its gap: the chick, or one line when narrow.
-pub fn rowsOf(b: *const Block) usize {
-    return headerRows(b.width);
 }
 
 /// Rows of a header cell laid out `width` columns wide, without its gap.
@@ -982,9 +1012,10 @@ pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
         .thought => if (j == 0) return caption(c, w, y, b),
         else => {},
     }
-    const k = j - top(b);
-    if (k >= try bodyCount(b, c)) return; // breathing room
-    if (k >= b.lines()) {
+    const mtr = anchorMetrics(b, c);
+    const k = j - mtr.header;
+    if (k >= mtr.lines + mtr.trailer) return; // breathing room
+    if (k >= mtr.lines) {
         // The assistant's incomplete marker.
         _ = kit.dim(pal, w, y, 2, m.feedback.incomplete(b.incomplete.?));
         return;
@@ -1129,7 +1160,7 @@ fn paintGroup(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
     if (hinted(b)) {
         if (k == 0) {
             _ = kit.dim(pal, w, y, elbow_x, kit.glyph.elbow);
-            const cmd = try command.preview(c.a, b.group.hint, 0, "", c.home, w.width -| body_x -| 2);
+            const cmd = try command.preview(c.a, b.group.hint, "", c.home, w.width -| body_x -| 2);
             _ = kit.dim(pal, w, y, body_x, try c.a.print("$ {s}", .{cmd}));
             return;
         }
@@ -1175,7 +1206,7 @@ fn paintStop(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
                 .already_finished => text.already_finished,
             };
             const room = w.width -| body_x -| theme.width(kit.glyph.sep) -| theme.width(outcome);
-            const x = pal.write(w, y, body_x, try command.preview(c.a, b.cmd, 0, "", c.home, room), .{ .fg = pal.subtle });
+            const x = pal.write(w, y, body_x, try command.preview(c.a, b.cmd, "", c.home, room), .{ .fg = pal.subtle });
             const end = kit.separator(pal, w, y, x, .default);
             _ = pal.write(w, y, end, outcome, .{ .fg = if (b.stop == .cancel_failed) pal.@"error" else pal.muted });
         },
@@ -1209,14 +1240,14 @@ pub fn selectable(b: *const Block, c: Ctx, width: u16, j: usize) !?Selection.Row
         }
         return selectBody(&b.doc, try bashBody(b, c), j - 1 - shown, width);
     }
-    if (b.files) |*f| return switch (spot(f, c, c.fold, j)) {
+    if (b.files) |*f| return switch (spot(f, c, j)) {
         .header => |file| if (file.shown.items.len == 0) null else .{ .text = file.shown.items, .x = indent(b), .limit = width },
         .body => |at| selectBody(&at.file.doc, at.p, at.k, width),
         else => null,
     };
-    if (b.kind == .header or j < top(b)) return null;
-    const row = j - top(b);
-    if (row >= b.lines()) return null;
+    const mtr = anchorMetrics(b, c);
+    if (j < mtr.header or j >= mtr.header + mtr.lines) return null;
+    const row = j - mtr.header;
     var content = Selection.Row.fromDoc(&b.doc, row) orelse return null;
     content.x = if (b.kind == .divider) (width -| theme.width(content.text)) / 2 else indent(b);
     content.limit = width;

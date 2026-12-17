@@ -192,11 +192,14 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         .replace_advisor = advisor.replace,
     };
     if (has_tui and interactive) {
+        const cache_dir = try cfg.openCacheDir(init.io);
+        defer if (cache_dir) |cache| cache.close(init.io);
         const code = try @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{
             .theme = cfg.settings.theme,
             .language = cfg.settings.language.?,
             .started = &launch.started,
             .config_dir = cfg.config_dir,
+            .cache_dir = cache_dir,
             .home = cfg.home,
             .pick = parsed.pick,
             .take_log = startup.takeLog,

@@ -34,7 +34,14 @@ fn put(a: A, b: *Bytes, s: []const u8) !void {
     try b.appendSlice(a, s);
 }
 
-const Anchor = struct { block: usize, byte: ?usize, subrow: usize = 0, on_command: bool = false };
+const Anchor = struct {
+    block: usize,
+    file: ?usize = null,
+    byte: ?usize = null,
+    subrow: usize = 0,
+    on_command: bool = false,
+    after_text: bool = false,
+};
 
 /// The last output line of a running background task, read from its archive
 /// at most once a second.
@@ -1348,13 +1355,6 @@ fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
     }
 }
 
-/// Rows of `b` at its last layout. Labels need a few bytes, never the frame.
-fn cellRows(s: *const View, b: *const Block) usize {
-    var buf: [1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    return cells.rows(b, s.cellCtx(fba.allocator(), 0)) catch 1;
-}
-
 fn cellCtx(s: *const View, a: A, tick: i64) cells.Ctx {
     const cwd = @constCast(s).shortCwd(a) catch "";
     return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .fold = s.fold, .thinking = s.thinking, .lang = s.lang, .head = .{
@@ -1367,26 +1367,14 @@ fn cellCtx(s: *const View, a: A, tick: i64) cells.Ctx {
     } };
 }
 
-/// Body rows that track document bytes. Bash anchors use row offsets only.
-fn header(b: *const Block) usize {
-    return switch (b.kind) {
-        .thought, .bash => 1,
-        .header => cells.rowsOf(b) -| 1,
-        else => 0,
-    };
-}
-
-fn bodyCount(b: *const Block) usize {
-    return switch (b.kind) {
-        .bash => 0,
-        .thought => if (b.expanded) b.lines() else 0,
-        else => b.lines(),
-    };
-}
-
-fn bodyRows(b: *const Block) []const Doc.Row {
-    const n = b.lines();
-    return b.doc.rows.items[n - bodyCount(b) .. n];
+/// Home and Ctrl+P can arrive together, before the first viewer layout.
+/// Reuse measured heights up to the first block changed since that frame.
+fn cellRows(s: *const View, i: usize) usize {
+    const b = &s.blocks.items[i];
+    if (i < s.laid_blocks) return b.published.height;
+    var buf: [1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    return cells.rows(b, s.cellCtx(fba.allocator(), 0)) catch 1;
 }
 
 fn visibleEnd(s: *const View) usize {
@@ -1396,7 +1384,7 @@ fn visibleEnd(s: *const View) usize {
         var remaining: usize = @max(1, s.selection.port.height);
         if (i < s.blocks.items.len) remaining += s.atOffset(&s.blocks.items[i], p);
         while (i < s.blocks.items.len and remaining != 0) : (i += 1) {
-            remaining -|= s.cellRows(&s.blocks.items[i]);
+            remaining -|= s.cellRows(i);
         }
     }
     return i;
@@ -1458,11 +1446,15 @@ pub fn end(s: *View) void {
 }
 
 fn atOffset(s: *const View, b: *const Block, p: Anchor) usize {
-    const count = bodyCount(b);
-    if (p.on_command) return header(b) -| 1;
-    const off = p.byte orelse return @min(p.subrow, s.cellRows(b) -| 1);
-    if (count == 0) return header(b) -| 1;
-    const rows = bodyRows(b);
+    const span = cells.anchorSpan(b, s.palette(), s.fold, .{ .file = p.file orelse 0 });
+    const rows = span.text;
+    const first = span.start + span.header;
+    const last = b.published.height -| 1;
+    const off = p.byte orelse {
+        const base = if (p.after_text) first + rows.len else span.start;
+        return @min(base + p.subrow, last);
+    };
+    if (rows.len == 0) return @min(first -| 1, last);
     var lo: usize = 0;
     var hi = rows.len;
     while (lo < hi) {
@@ -1471,19 +1463,20 @@ fn atOffset(s: *const View, b: *const Block, p: Anchor) usize {
     }
     var row = if (lo < rows.len and rows[lo].start == off) lo else lo -| 1;
     // A grid row or image can get shorter on resize. Keep the anchor inside it.
-    while (row < lo + p.subrow and row + 1 < count and rows[row + 1].start == off) row += 1;
-    return header(b) + row;
+    while (row < lo + p.subrow and row + 1 < rows.len and rows[row + 1].start == off) row += 1;
+    return @min(first + row, last);
 }
 
-fn rowAnchor(b: *const Block, i: usize, row: usize) Anchor {
-    const count = bodyCount(b);
-    if (b.kind == .bash and row == 0) return .{ .block = i, .byte = null, .on_command = true };
-    if (row < header(b) or row >= header(b) + count) return .{ .block = i, .byte = null, .subrow = row };
-    const rows = bodyRows(b);
-    const r = row - header(b);
+fn rowAnchor(s: *const View, b: *const Block, i: usize, row: usize) Anchor {
+    const span = cells.anchorSpan(b, s.palette(), s.fold, .{ .row = row });
+    const rows = span.text;
+    const start = span.start + span.header;
+    if (row < start or rows.len == 0) return .{ .block = i, .file = span.file, .subrow = row - span.start, .on_command = b.kind == .bash and row == 0 };
+    const r = row - start;
+    if (r >= rows.len) return .{ .block = i, .file = span.file, .after_text = true, .subrow = r - rows.len };
     var first = r;
     while (first > 0 and rows[first - 1].start == rows[r].start) first -= 1;
-    return .{ .block = i, .byte = rows[r].start, .subrow = r - first };
+    return .{ .block = i, .file = span.file, .byte = rows[r].start, .subrow = r - first };
 }
 
 fn top(s: *View, total: usize, h: u16) usize {
@@ -1512,7 +1505,7 @@ fn top(s: *View, total: usize, h: u16) usize {
                 if (s.shift == 0) return pos;
                 break;
             }
-            pos += s.cellRows(b);
+            pos += b.published.height;
         }
     }
     const offset: usize = @intCast(std.math.clamp(@as(i64, @intCast(pos)) +| s.shift, 0, @as(i64, @intCast(bottom))));
@@ -1527,9 +1520,9 @@ fn moveTo(s: *View, offset: usize, bottom: usize) void {
     } else {
         var rem = offset;
         for (s.blocks.items, 0..) |*b, i| {
-            const n = s.cellRows(b);
+            const n = s.cellRows(i);
             if (rem < n) {
-                s.anchor = rowAnchor(b, i, rem);
+                s.anchor = s.rowAnchor(b, i, rem);
                 break;
             }
             rem -= n;
@@ -1755,11 +1748,11 @@ fn transcript(s: *View, a: A, win: v.Window, tick: i64) !void {
         try cells.layout(b, c, w.width, s.cwd.items);
         const h = try cells.rows(b, c);
         const old = b.published;
-        const first_body = b.lines() - bodyCount(b);
+        const metrics = cells.anchorMetrics(b, c);
         if (s.selection.touches(b.first_row, b.first_row + old.height) and
-            (b.first_row != total or old.header != header(b) or old.first_body != first_body or old.height != h)) try s.cancelLayout();
+            (b.first_row != total or !std.meta.eql(old.metrics, metrics) or old.height != h)) try s.cancelLayout();
         if (b.kind == .bash and s.selection.touches(total, total + 1) and !mem.eql(u8, old_preview, b.preview.items)) try s.cancelLayout();
-        b.published = .{ .height = h, .header = header(b), .first_body = first_body };
+        b.published = .{ .height = h, .metrics = metrics };
         b.first_row = total;
         total += h;
     }
@@ -2072,7 +2065,7 @@ fn inputRows(s: *View, a: A, w: v.Window, dock: Dock) !void {
 fn runningLabel(s: *const View, a: A, b: *const Block) ![]const u8 {
     const line = try command.literal(a, b.cmd);
     const cut = if (mem.find(u8, line, " -")) |i| line[0..i] else line;
-    return command.preview(a, cut, 0, b.base, s.home_dir, 40);
+    return command.preview(a, cut, b.base, s.home_dir, 40);
 }
 
 /// Whether the status row has anything to say. Idle with no feedback, it
@@ -2299,7 +2292,7 @@ test "each Bash call is its own cell: five lines and a fold row when done, a thr
     // An expanded call shows all of its lines.
     ui.blocks.items[ui.calls.items[0]].expanded = true;
     try ui.transcript(a, w, 0);
-    try t.expectEqual(32, ui.cellRows(&ui.blocks.items[ui.calls.items[0]]));
+    try t.expectEqual(32, ui.cellRows(ui.calls.items[0]));
 }
 
 test "queued calls show the next two and fold the rest into one row" {
@@ -2342,6 +2335,101 @@ fn testWindow(a: A, cols: u16, rows: u16) !v.Window {
         .parent_x_off = 0,
         .parent_y_off = 0,
     };
+}
+
+/// A hard line after soft wraps must stay at the top of the actual Ctrl+O
+/// viewport, not just at the same row index within the previous layout.
+fn checkViewerAnchor(kind: Kind) !void {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low", .viewer_from = .home };
+    defer ui.deinit();
+    const wrap = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+    _ = try ui.block(.user, wrap, false);
+    switch (kind) {
+        .thought => _ = try ui.block(.thought, wrap ++ "\nTARGET", false),
+        .stop => {
+            const i = try ui.block(.stop, "", false);
+            ui.blocks.items[i].cmd = try ui.a.dupe(u8, "sleep 1");
+        },
+        .summary => try ui.appendFiles(.{ .head = @fromBackingInt(2), .files = &.{
+            .{ .path = "first", .status = .M, .added = 1, .deleted = 0, .hunks = "@@\n+" ++ wrap },
+            .{ .path = "second", .status = .M, .added = 2, .deleted = 0, .hunks = "@@\n+" ++ wrap ++ "\n+TARGET" },
+        } }),
+        .assistant => try ui.final(.assistant, wrap ++ "\nTARGET", .cancelled),
+        else => unreachable,
+    }
+    _ = try ui.block(.effects, "tail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\n", false);
+    const b = &ui.blocks.items[1];
+    try ui.viewer(a, try testWindow(a, 96, 8));
+    const marker = kind == .assistant;
+    const offset = b.first_row + b.published.height - 2 - @as(usize, @intFromBool(marker));
+    ui.scroll(@intCast(offset));
+    try t.expectEqual(1, ui.anchor.?.block);
+    if (kind == .stop) {
+        try t.expect(ui.anchor.?.byte == null);
+    } else {
+        const prefix = if (kind == .summary) "@@\n+" ++ wrap ++ "\n" else wrap ++ "\n";
+        try t.expectEqual(prefix.len, ui.anchor.?.byte);
+        if (kind == .summary) try t.expectEqual(1, ui.anchor.?.file);
+    }
+    for ([_]u16{ 24, 96, 30, 96 }) |cols| {
+        const w = try testWindow(a, cols, 8);
+        try ui.viewer(a, w);
+        const c = ui.cellCtx(a, 0);
+        const first = try cells.rows(&ui.blocks.items[0], c);
+        const height = try cells.rows(b, c);
+        try t.expectEqual(first, b.first_row);
+        try t.expectEqual(height, b.published.height);
+        try t.expectEqual(first + height - 2 - @as(usize, @intFromBool(marker)), ui.selection.port.top);
+        try t.expect(mem.find(u8, try rowText(a, w, 2), if (kind == .stop) "stopped" else "TARGET") != null);
+        for (0..height) |j| try t.expectEqual(j, ui.atOffset(b, ui.rowAnchor(b, 1, j)));
+        if (kind == .stop) {
+            try t.expectEqual(3, height);
+            try t.expect(ui.selectionRow(first + 1) == null);
+        }
+    }
+    if (kind == .thought) {
+        try t.expect(!b.expanded);
+        ui.thinking = false;
+        const w = try testWindow(a, 24, 8);
+        try ui.viewer(a, w);
+        try t.expectEqual(2, b.published.height);
+        try t.expectEqual(b.first_row, ui.selection.port.top);
+        try t.expect(ui.selectionRow(b.first_row + 1) == null);
+        try t.expect(mem.find(u8, try rowText(a, w, 2), "Thought") != null);
+        ui.thinking = true;
+        try ui.viewer(a, w);
+        try t.expect(mem.find(u8, try rowText(a, w, 2), "TARGET") != null);
+    } else if (marker) {
+        ui.scroll(1);
+        try t.expect(ui.anchor.?.byte == null);
+        for ([_]u16{ 24, 96 }) |cols| {
+            const w = try testWindow(a, cols, 8);
+            try ui.viewer(a, w);
+            try t.expectEqual(b.first_row + b.lines(), ui.selection.port.top);
+            try t.expect(ui.selectionRow(ui.selection.port.top) == null);
+            try t.expect(mem.find(u8, try rowText(a, w, 2), "incomplete") != null);
+        }
+    }
+}
+
+test "Ctrl+O resize anchor: expanded thought tracks bytes across the thinking toggle" {
+    try checkViewerAnchor(.thought);
+}
+
+test "Ctrl+O resize anchor: stop outcome is a synthetic row" {
+    try checkViewerAnchor(.stop);
+}
+
+test "Ctrl+O resize anchor: summary tracks the second file's hunk bytes" {
+    try checkViewerAnchor(.summary);
+}
+
+test "Ctrl+O resize anchor: incomplete assistant keeps both text and marker" {
+    try checkViewerAnchor(.assistant);
 }
 
 fn expectBlank(w: v.Window, y: u16) !void {
@@ -2794,7 +2882,7 @@ test "warning rails wrap the entire narrow body and idle preserves the interrupt
             try ui.transcript(a, w, 0);
             try t.expectEqual(.prose, ui.blocks.items[0].doc.mode);
             var visible: Bytes = .empty;
-            for (0..bodyCount(&ui.blocks.items[0])) |i| {
+            for (0..ui.blocks.items[0].lines()) |i| {
                 const y: u16 = @intCast(i);
                 try t.expectEqualStrings(if (i == 0) glyph else " ", w.readCell(gx, y).?.char.grapheme);
                 try t.expectEqual(fg, w.readCell(tx, y).?.style.fg);
@@ -3130,7 +3218,7 @@ test "edit divider wraps facts and uses the warning color for each kind of chang
             ui.palette().canvas(w);
             try ui.transcript(a, w, 0);
             var text: Bytes = .empty;
-            for (0..bodyCount(&ui.blocks.items[0])) |y| {
+            for (0..ui.blocks.items[0].lines()) |y| {
                 const line = try rowText(a, w, @intCast(y));
                 var it = v.unicode.graphemeIterator(line);
                 while (it.next()) |g| {

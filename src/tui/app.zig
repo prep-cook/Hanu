@@ -117,6 +117,7 @@ io: Io,
 engine: *rt,
 view: View,
 config_dir: ?[]const u8 = null,
+cache_dir: ?Io.Dir = null,
 skills: []const []const u8,
 wake_fds: [2]posix.fd_t,
 editor: input.Editor = .{},
@@ -892,7 +893,7 @@ fn openUsage(s: *App) !void {
         s.overlay = Overlay.usageView(s.a, &s.view);
     }
     const now = Io.Clock.real.now(s.io).toMilliseconds();
-    s.usage_load.concurrent(s.io, loadUsage, .{ s, now }) catch s.deliver(@as(?*Usage.Stats, null));
+    s.usage_load.concurrent(s.io, loadUsage, .{ s, now }) catch s.deliver(@as(?*rt.stats.Snapshot, null));
 }
 
 /// /tree or /context, built before it replaces the overlay: a failure
@@ -944,14 +945,17 @@ fn deliver(s: *App, result: anytype) void {
         return;
     }
     const u = &o.?.usage.?;
-    if (@TypeOf(result) == ?*Usage.Stats) u.loaded(result) else u.agentsLoaded(result);
+    if (@TypeOf(result) == ?*rt.stats.Snapshot) u.loaded(result) else u.agentsLoaded(result);
 }
 
 fn loadUsage(s: *App, now: i64) void {
     const st = blk: {
-        const root = s.sessionsRoot() catch break :blk null;
+        const root = s.sessionsRoot() catch |err| switch (err) {
+            error.Canceled => return,
+            else => break :blk null,
+        };
         defer root.close(s.io);
-        break :blk Usage.Stats.load(s.a, s.io, root, now) catch |err| switch (err) {
+        break :blk rt.stats.load(s.a, s.io, root, s.cache_dir, now) catch |err| switch (err) {
             error.Canceled => return,
             else => null,
         };
@@ -2129,6 +2133,8 @@ pub const Preferences = struct {
     theme: []const u8,
     language: m.Language,
     config_dir: ?[]const u8,
+    /// Borrowed until run returns; null without a private cache.
+    cache_dir: ?Io.Dir = null,
     home: []const u8,
     /// `hanu --resume` without an id: open /resume under the header.
     pick: bool = false,
@@ -2247,6 +2253,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
             .effort = opts.reasoning_effort,
         },
         .config_dir = prefs.config_dir,
+        .cache_dir = prefs.cache_dir,
         .skills = opts.skills,
         .wake_fds = fds,
         .terminal = &vx,
@@ -5808,12 +5815,12 @@ test "/cost opens /usage as a bottom panel; Stats reads every project's sessions
     try t.expect(s.overlay != null and s.overlay.?.kind == .usage and s.panel() != null);
     try s.usage_load.await(t.io);
     const st = s.overlay.?.usage.?.stats.?;
-    const all = st.ranges.get(.all);
+    const all = st.summary(.all);
     try t.expectEqual(3, all.sessions);
     try t.expectEqual(1, st.unreadable);
-    try t.expectEqual(3_000_000, all.cost);
-    try t.expectEqual(2, all.rows.items.len);
-    try t.expectEqual(2000, all.rows.items[0].input);
+    try t.expectEqual(3_000_000, all.totals.cost_microusd);
+    try t.expectEqual(2, all.models.len);
+    try t.expectEqual(2000, all.models[0].totals.input);
 
     var venv = std.process.Environ.Map.init(a);
     var out = Io.Writer.Allocating.init(a);
@@ -5846,6 +5853,52 @@ test "/cost opens /usage as a bottom panel; Stats reads every project's sessions
     try t.expect(std.mem.find(u8, stats, "* no price for free; set it in the model catalog") != null);
     try t.expect(std.mem.find(u8, stats, "1 session unreadable") != null);
     try t.expectEqual(Overlay.Action.close, try s.overlay.?.key(.{ .codepoint = v.Key.escape }, false));
+}
+
+test "/usage Stats counts a fork prefix once and reopens from the private disk cache" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const source = try tmp.dir.createDirPathOpen(t.io, "sessions/p/source", .{});
+    defer source.close(t.io);
+    const fork = try tmp.dir.createDirPathOpen(t.io, "sessions/p/fork", .{});
+    defer fork.close(t.io);
+    const cache = try tmp.dir.createDirPathOpen(t.io, "cache", .{ .permissions = .fromMode(0o700) });
+    defer cache.close(t.io);
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var opts = edit_opts;
+    opts.session_id = "source";
+    {
+        var parent = try rt.init(t.allocator, t.io, source, &env, "/", opts, false, .{});
+        defer parent.deinit();
+        _ = try parent.session.commit(try parent.session.begin(ar.allocator(), .human), &.{.{ .model_turn = .{ .model = opts.model, .usage = .{ .cost_microusd = 13 } } }}, 1);
+    }
+    var failure: rt.ForkFailure = .{};
+    try rt.fork(t.allocator, t.io, source, opts.session_id, fork, &failure);
+    opts.session_id = "fork";
+    var r = try rt.init(t.allocator, t.io, fork, &env, "/", opts, true, .{});
+    defer r.deinit();
+    _ = try r.session.commit(try r.session.begin(ar.allocator(), .human), &.{.{ .model_turn = .{ .model = opts.model, .usage = .{ .cost_microusd = 26 } } }}, 2);
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.stop();
+    s.cache_dir = cache;
+    for ([_]usize{ 2, 0 }) |opens| {
+        try s.decoder.feed(&s, "/usage\r");
+        try s.usage_load.await(t.io);
+        const st = s.overlay.?.usage.?.stats.?;
+        const all = st.summary(.all);
+        try t.expectEqual(0, st.unreadable);
+        try t.expectEqual(2, all.sessions);
+        try t.expectEqual(2, all.totals.requests);
+        try t.expectEqual(39, all.totals.cost_microusd);
+        try t.expectEqual(opens, st.reads.opens);
+        try t.expectEqual(opens == 0, st.reads.bytes == 0);
+        try s.decoder.feed(&s, "q");
+    }
+    try cache.access(t.io, "usage-stats-v1.json", .{});
 }
 
 test "closing /usage cancels and joins the Stats read" {
