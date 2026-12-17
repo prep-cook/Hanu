@@ -1,0 +1,106 @@
+# Configuration
+
+Precedence is **CLI > `HANU_*` environment > `.hanu/config.json` > user config > built-in defaults**. User config is read from absolute `$XDG_CONFIG_HOME/hanu/config.json`, otherwise `$HOME/.config/hanu/config.json` (requires an absolute `HOME`). The optional user catalog `models.json` goes beside the user config. `.hanu/models.json` overrides individual fields for matching model IDs.
+
+Override the gateway, model, reasoning effort, context window or soft budget via `HANU_BASE_URL`, `HANU_MODEL`, `HANU_REASONING_EFFORT`, `HANU_CONTEXT_WINDOW`, `HANU_CONTEXT_BUDGET`, or CLI flags.
+
+Trust boundary: Hanu loads `.hanu/config.json` from the launch directory without a trust prompt. Project configuration can never set `base_url`, `api_key_env`, `extra_headers`, `worker_api_key_env`, `mcp_servers` or `aa_api_key_env`: every command that reads one of these keys rejects a non-null project value with `InvalidConfig`, and commands that do not read it ignore it. Other protected keys may have environment or flag overrides; `aa_api_key_env` and `worker_api_key_env` have only environment overrides. Hanu reserves `Authorization`, `x-api-key` and `anthropic-version` regardless of case. Project configuration can still change Skills directories; `bash` runs with the current user's privileges, with no per-command approval prompt or built-in sandbox. Inspect unfamiliar project configs before supplying credentials.
+
+For the agent role, Hanu adds up to 32 KiB of the nearest `AGENTS.md` to the model prompt at session start and on `--resume`. The search starts at the launch directory and stops at the Git worktree root (or the filesystem root outside Git); Advisor skips the search.
+
+## Use a local MCP server
+
+**Even `ls` runs local programs as you.** Configure only servers you trust. The model runs these commands through Bash, its only tool; Bash can read MCP credentials, and server output can enter the session archive. No model API key is required for the MCP CLI.
+
+For example, `/opt/bin/notes` is a stdio server with an `echo` tool. Export `MCP_NOTES_TOKEN` before starting Hanu if it needs a token. `config set` replaces the entire server map. Omit `env` if no token is needed.
+
+```sh
+hanu config set mcp_servers '{"notes":{"transport":"stdio","command":"/opt/bin/notes","args":["--stdio"],"env":{"TOKEN":"MCP_NOTES_TOKEN"}}}'
+hanu mcp ls
+hanu mcp show notes echo
+hanu mcp call notes echo '{"text":"hello"}'
+hanu mcp call notes echo '{"text":"hello"}' -f json -c tool -c content
+```
+
+Use an absolute executable path. Hanu passes arguments literally in `/` and forwards only `PATH`, `HOME` and explicit bindings. Map each target to an `MCP_` variable name, never a secret value. `config get mcp_servers` shows only server names and transports. A missing or empty binding makes that server unavailable. Every command contacts servers live over stdio. There is no cache or HTTP transport.
+
+`call` prints text even on a pipe. Use `-f json` for typed content or `-c` to select fields. For a tool named `-echo`, use `hanu mcp show notes -- -echo`. Partial lists and tool errors still print results but exit `1`. If a reply is lost, check what happened before calling again.
+
+## Model catalog: DeepSeek, GLM and Kimi
+
+Set `api` and `profile` in `models.json`. Hanu never infers either from a model ID or the gateway's `/models` list. If `api` is absent or `"unknown"`, Hanu warns and uses Responses. Chat Completions requires a `deepseek`, `glm` or `kimi` profile. Other APIs do not accept `profile`. If the catalog is invalid, Hanu names the file and reason on stderr, or both files when fields from both catalogs cause the error.
+
+```json
+{
+  "version": 1,
+  "models": {
+    "deepseek-flash": {"api": "chat_completions", "profile": "deepseek", "default_effort": "high"},
+    "deepseek-v4-pro": {"api": "chat_completions", "profile": "deepseek", "default_effort": "high"},
+    "glm-5.3": {"api": "chat_completions", "profile": "glm", "default_effort": "high"},
+    "glm-5.4": {"api": "chat_completions", "profile": "glm", "default_effort": "high"},
+    "kimi-k3": {"api": "chat_completions", "profile": "kimi", "default_effort": "high"},
+    "kimi-k3.1-pro": {"api": "chat_completions", "profile": "kimi", "default_effort": "high"}
+  }
+}
+```
+
+Choose one trusted base URL per run. Export the corresponding Bearer token in `HANU_API_KEY` or the variable named by `--api-key-env`. The profile never sets the destination; use `base_url` in the user config, `HANU_BASE_URL` or `--base-url`. Hanu preserves proxy paths and appends `/chat/completions` once.
+
+```sh
+hanu model list --offline -c id -c api -c profile
+hanu probe --model deepseek-flash --base-url https://api.deepseek.com --api-key-env DEEPSEEK_API_KEY
+hanu probe --model glm-5.4 --base-url https://api.z.ai/api/paas/v4 --api-key-env GLM_API_KEY
+hanu probe --model kimi-k3 --base-url https://api.moonshot.ai/v1 --api-key-env MOONSHOT_API_KEY
+```
+
+Chat uses SSE for `transport: "auto"` or `"sse"`. `"ws"` and `store: true` cause `InvalidConfig`. DeepSeek and GLM explicitly enable thinking. Kimi’s thinking mode is always on. Hanu omits `thinking` and requests up to 16,384 output tokens. The Kimi probe reports cache writes as `writes`. Use `--effort low|high|max` (default `high`). `hanu model show ID` shows the profile and its source.
+
+**Chat reasoning is stored in plaintext** under the session's `blobs/` directory. Hanu omits private reasoning when switching APIs, endpoints or models. Notes and edited rows can replay without reasoning. Chat does not support Advisor background tasks: `/bg` returns `TaskUnavailable`. If the selected history contains background results, resume on Responses or rewind before those results.
+
+## Claude via Anthropic Messages
+
+Set the endpoint and key variable in your **user** `config.json`:
+
+```json
+{
+  "base_url": "https://api.anthropic.com",
+  "api_key_env": "ANTHROPIC_API_KEY",
+  "model": "claude-sonnet-5-5"
+}
+```
+
+In `models.json` beside it, select `messages` without a `profile`:
+
+```json
+{
+  "version": 1,
+  "models": {
+    "claude-sonnet-5-5": {"api": "messages"},
+    "claude-opus-5-5": {"api": "messages"}
+  }
+}
+```
+
+Export `ANTHROPIC_API_KEY` in your shell, then run `hanu probe` from your project. Look for `sse PASS: api=messages` and token counts, including cache writes. Then try `hanu -p 'Run pwd and report the directory.'` and `hanu -c -p 'Which directory was that?'`.
+
+Messages requires SSE (`auto` or `sse`) and `store:false`. It uses adaptive thinking with `--effort low|medium|high|xhigh|max` (default `medium`). **Hanu stores thinking text in plaintext** in the session's `blobs/` directory. On resume it replays signed blocks unchanged only for the original API, endpoint and model.
+
+## Pricing and usage
+
+Add `price` to the model entry in `models.json`. Replace these example rates with your own in USD per million tokens. Use nonnegative decimals without exponents and at most nine fractional digits, excluding trailing zeros. A project `price` replaces the entire user price for that model. Check the rates with `hanu model show ID` or `hanu model list -c id -c price`.
+
+```json
+{"price": {"input": 4, "cached_input": 1, "cache_write": 5, "output": 8}}
+```
+
+Input includes cache reads and writes. `cached` counts reads only. Without `cached_input`, reads cost the same as ordinary input. For 10 input tokens including 3 reads and 2 writes, plus 7 output tokens, the example rates give `5×4 + 3×1 + 2×5 + 7×8 = 89` µUSD. Hanu rounds the sum once per attempt.
+
+The meter and `/context` show `?` for unknown cost and `$0` for known zero. If the provider omits reads, Hanu estimates the cost with zero reads and adds a `~` prefix.
+
+If a Kimi response omits `prompt_tokens_details.cache_write_tokens`, Hanu counts zero writes. Moonshot reports writes only for models that bill them, so if it ever drops the field after a real write, the shown cost is a lower bound. A hard cost cap still requires `price.cache_write` at startup.
+
+In the TUI, `/usage` (or `/cost`) opens a panel with three tabs. Session shows this session's cost, cache hit rate and tokens from the meter. Agents lists this session's workers from the same ledger as `hanu usage --agents`, with a total; `r` reads it again. Stats covers every session on this machine: a 52-week activity heatmap, then sessions, active days and per-model tokens, cost and share; `r` switches between all time, 7 days and 30 days. A model without a price shows `—` and a note to set one.
+
+## Themes
+
+The TUI ships with four built-in themes: `main` (default), `moon`, `dawn` (Rosé Pine) and light `mist`. Select one via `hanu --theme dawn`, `HANU_THEME`, or `"theme": "dawn"`. Place custom JSON palettes at `~/.config/hanu/themes/<name>.json` and reload them live with `/theme <name>`.

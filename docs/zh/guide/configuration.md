@@ -1,0 +1,106 @@
+# 配置
+
+优先级为 **CLI > `HANU_*` 环境变量 > `.hanu/config.json` > 用户配置 > 内建默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取 `$HOME/.config/hanu/config.json`（需要绝对 `HOME`）。用户可在配置文件所在目录添加模型目录文件 `models.json`。模型 ID 相同时，`.hanu/models.json` 逐字段覆盖用户设置。
+
+网关、模型、推理强度、上下文容量和软预算可用 `HANU_BASE_URL`、`HANU_MODEL`、`HANU_REASONING_EFFORT`、`HANU_CONTEXT_WINDOW`、`HANU_CONTEXT_BUDGET` 或 CLI 参数覆盖。
+
+信任边界：Hanu 自动读取启动目录的 `.hanu/config.json`，不弹信任提示。项目配置不能设置 `base_url`、`api_key_env`、`extra_headers`、`worker_api_key_env`、`mcp_servers` 或 `aa_api_key_env`：读取这些键的命令遇到项目中的非 null 值即报 `InvalidConfig`，不读取该键的命令忽略它。其他受保护的键可有环境变量或命令行参数覆盖；`aa_api_key_env` 和 `worker_api_key_env` 只有环境变量。`Authorization`、`x-api-key` 和 `anthropic-version` 是保留请求头，不区分大小写。项目配置仍可改变 Skills 目录；`bash` 以当前用户权限运行，无命令审批或内置沙箱。提供凭据前请先检查陌生项目的配置。
+
+启动或恢复 agent 会话时，Hanu 从启动目录向上查找最近的 `AGENTS.md`，最多读取 32 KiB 加入模型提示词。查找到 Git 工作树根目录为止；不在 Git 工作树内时到文件系统根目录为止。Advisor 不查找该文件。
+
+## 使用本地 MCP 服务
+
+**即使是 `ls` 也会以当前用户身份运行本地程序。** 只配置可信的服务。模型通过唯一的工具 Bash 执行这些命令；Bash 能读取 MCP 凭据，服务输出可能进入会话归档。MCP 命令本身不需要模型 API 密钥。
+
+例如 `/opt/bin/notes` 是提供 `echo` 工具的 stdio 服务。需要令牌时，在启动 Hanu 前导出 `MCP_NOTES_TOKEN`。`config set` 会替换整个服务映射。不需要令牌时可省略 `env`。
+
+```sh
+hanu config set mcp_servers '{"notes":{"transport":"stdio","command":"/opt/bin/notes","args":["--stdio"],"env":{"TOKEN":"MCP_NOTES_TOKEN"}}}'
+hanu mcp ls
+hanu mcp show notes echo
+hanu mcp call notes echo '{"text":"hello"}'
+hanu mcp call notes echo '{"text":"hello"}' -f json -c tool -c content
+```
+
+请使用可执行文件的绝对路径。Hanu 在 `/` 中原样传入参数，只传递 `PATH`、`HOME` 和显式绑定的变量。每个目标变量都映射到以 `MCP_` 开头的变量名，不要填写密钥值。`config get mcp_servers` 只显示服务名与传输方式。绑定的变量缺失或为空时，对应服务不可用。每次调用通过 stdio 实时联系服务，无缓存，不支持 HTTP。
+
+`call` 在管道中也默认输出文本。用 `-f json` 获取带类型的内容，用 `-c` 选择字段。工具名为 `-echo` 时，运行 `hanu mcp show notes -- -echo`。部分服务不可用或工具报错时仍输出结果，退出码为 `1`。若回复丢失，请先确认操作是否生效，再决定是否重试。
+
+## 模型目录：DeepSeek、GLM 和 Kimi
+
+在 `models.json` 中指定 `api` 和 `profile`。Hanu 不会根据模型 ID 或网关的 `/models` 列表推断这两个字段。若省略 `api` 或设为 `"unknown"`，Hanu 会警告并使用 Responses。Chat Completions 要求 `profile` 为 `deepseek`、`glm` 或 `kimi`，其他 API 不接受 `profile`。模型目录无效时，Hanu 在标准错误中指出文件和原因，出错字段来自用户和项目两个目录时列出两个文件。
+
+```json
+{
+  "version": 1,
+  "models": {
+    "deepseek-flash": {"api": "chat_completions", "profile": "deepseek", "default_effort": "high"},
+    "deepseek-v4-pro": {"api": "chat_completions", "profile": "deepseek", "default_effort": "high"},
+    "glm-5.3": {"api": "chat_completions", "profile": "glm", "default_effort": "high"},
+    "glm-5.4": {"api": "chat_completions", "profile": "glm", "default_effort": "high"},
+    "kimi-k3": {"api": "chat_completions", "profile": "kimi", "default_effort": "high"},
+    "kimi-k3.1-pro": {"api": "chat_completions", "profile": "kimi", "default_effort": "high"}
+  }
+}
+```
+
+每次运行只使用一个可信的基础 URL。请将对应的 Bearer 令牌放入 `HANU_API_KEY` 或 `--api-key-env` 指定的环境变量中。`profile` 不决定请求发往哪里：请通过用户配置的 `base_url`、`HANU_BASE_URL` 或 `--base-url` 指定地址。Hanu 保留代理路径，只追加一次 `/chat/completions`。
+
+```sh
+hanu model list --offline -c id -c api -c profile
+hanu probe --model deepseek-flash --base-url https://api.deepseek.com --api-key-env DEEPSEEK_API_KEY
+hanu probe --model glm-5.4 --base-url https://api.z.ai/api/paas/v4 --api-key-env GLM_API_KEY
+hanu probe --model kimi-k3 --base-url https://api.moonshot.ai/v1 --api-key-env MOONSHOT_API_KEY
+```
+
+使用 Chat 时，`transport` 设为 `"auto"` 或 `"sse"` 都使用 SSE。设为 `"ws"` 或启用 `store: true` 会报 `InvalidConfig`。DeepSeek 和 GLM 显式启用思考模式。Kimi 始终启用思考，Hanu 不发送 `thinking`，每次请求的输出上限为 16,384 个 token。探测结果中的 `writes` 表示缓存写入量。用 `--effort low|high|max` 指定推理强度，默认为 `high`。用 `hanu model show ID` 查看 `profile` 及其来源。
+
+**Chat 的推理文本以明文保存在会话的 `blobs/` 目录中。** 切换 API、端点或模型时，Hanu 会略去其他来源的私有推理。笔记和编辑过的行即使没有推理文本也能重放。Chat 不支持 Advisor 后台任务，`/bg` 返回 `TaskUnavailable`。所选历史中若有后台结果，请使用 Responses 恢复会话，或回退到这些结果之前。
+
+## 通过 Anthropic Messages 使用 Claude
+
+在**用户配置** `config.json` 中指定端点和存放密钥的环境变量：
+
+```json
+{
+  "base_url": "https://api.anthropic.com",
+  "api_key_env": "ANTHROPIC_API_KEY",
+  "model": "claude-sonnet-5-5"
+}
+```
+
+在同目录的 `models.json` 中选择 `messages`，省略 `profile`：
+
+```json
+{
+  "version": 1,
+  "models": {
+    "claude-sonnet-5-5": {"api": "messages"},
+    "claude-opus-5-5": {"api": "messages"}
+  }
+}
+```
+
+在 shell 中导出 `ANTHROPIC_API_KEY`，然后在项目目录执行 `hanu probe`。探测成功时，输出包含 `sse PASS: api=messages` 和各项用量，包括缓存写入量。执行 `hanu -p '请执行 pwd 并报告当前目录。'`，再用 `hanu -c -p '刚才在哪个目录？'` 恢复会话。
+
+Messages 仅支持 SSE（`auto` 或 `sse`），要求 `store:false`。模型采用自适应思考，用 `--effort low|medium|high|xhigh|max` 指定推理强度，默认为 `medium`。**Hanu 将思考文本以明文保存在会话的 `blobs/` 目录中。** 恢复会话时，只有 API、端点和模型都与原来相同，Hanu 才会原样重放带签名的思考块。
+
+## 价格和用量
+
+在 `models.json` 的模型条目中添加 `price`。以下单价仅供演示，单位为美元/百万 token，请按实际账单填写。单价须为非负十进制数，不能用科学计数法，小数部分最多九位（不计末尾的零）。项目中的 `price` 会整体覆盖用户为同一模型配置的 `price`。用 `hanu model show ID` 或 `hanu model list -c id -c price` 核对生效的单价。
+
+```json
+{"price": {"input": 4, "cached_input": 1, "cache_write": 5, "output": 8}}
+```
+
+输入量包含缓存读取量和写入量，`cached` 只计读取量。省略 `cached_input` 时，读取按 `input` 计费。按上例，10 个输入 token 中有 3 个读自缓存、2 个写入缓存，另有 7 个输出 token，费用为 `5×4 + 3×1 + 2×5 + 7×8 = 89` 微美元。每次请求尝试只对总和四舍五入一次。
+
+计量行和 `/context` 用 `?` 表示费用未知，用 `$0` 表示已知费用为零。若供应商未报告读取量，Hanu 按读取量为零估算，费用带 `~` 前缀。
+
+如果 Kimi 的响应中缺少 `prompt_tokens_details.cache_write_tokens`，Hanu 按写入量为零计费。Moonshot 只对收取缓存写入费用的模型报告写入量；若实际有写入而响应漏报，显示的费用会偏低。设置费用硬上限时，启动前仍须配置 `price.cache_write`。
+
+TUI 中 `/usage`（或 `/cost`）打开有三页的面板。Session 页显示计量行记录的本会话费用、缓存命中率和 token 用量。Agents 页读取与 `hanu usage --agents` 相同的用量文件，列出本会话的 worker 及合计；`r` 重新读取。Stats 页汇总本机全部会话：52 周活动热力图，以及会话数、活跃天数和按模型的 token、费用与占比；`r` 在全部时间、7 天和 30 天之间切换。没有单价的模型显示 `—`，并提示配置单价。
+
+## 主题
+
+TUI 内置四套主题：`main`（默认）、`moon`、`dawn`（Rosé Pine）与浅色的 `mist`。可用 `hanu --theme dawn`、`HANU_THEME` 或 `"theme": "dawn"` 选择，自定义 JSON 色板放在 `~/.config/hanu/themes/<name>.json`，用 `/theme <name>` 热重载。
