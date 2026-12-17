@@ -1792,13 +1792,14 @@ fn commit(s: *App, a: A, w: *Io.Writer) !void {
         rows_.clear();
         const n = try s.view.commitInto(a, rows_);
         if (n == 0) break;
+        // Settle between chunks only. The caller fits the last chunk and
+        // the live area together so they scroll just once.
+        if (r.tail.items.len > r.height()) try r.settle(vx, w, 0, 0);
         for (0..n) |y| {
             const row = try Region.capture(r.a, rows_, @intCast(y));
             errdefer row.deinit(r.a);
             try r.tail.append(r.a, row);
         }
-        // Keep at most a screen of rows: scroll the oldest away once painted.
-        if (r.tail.items.len > r.height()) try r.settle(vx, w, 0, 0);
     }
 }
 
@@ -1841,6 +1842,7 @@ fn finishTo(s: *App, w: *Io.Writer, rows: u16, cols: u16) !void {
     var frame = std.heap.ArenaAllocator.init(s.a);
     defer frame.deinit();
     try s.commit(frame.allocator(), w);
+    try s.region.settle(s.terminal, w, 0, 0);
     try s.region.finish(s.terminal, w);
 }
 
@@ -4377,6 +4379,13 @@ test "real layout commits published cells once and paints the live chrome on the
     try t.expectEqual(1, std.mem.count(u8, committed, "◆ done."));
     try app.paint(a, &out.writer, 14, 60, null);
     try t.expectEqualStrings(committed, try tailText(a, &app.region));
+    // The notice overflows the screen even before reserving the live rows.
+    // Each scroll starts with a style reset, carriage return and newline.
+    _ = try app.view.block(.background, "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight", false);
+    out.clearRetainingCapacity();
+    try app.paint(a, &out.writer, 14, 60, null);
+    try t.expectEqual(1, std.mem.count(u8, out.written(), v.ctlseqs.sgr_reset ++ "\r\n"));
+    try t.expectEqual(app.view.live_top, app.region.tail.items.len);
     // Narrow and short terminals keep the composer and never fail.
     for ([_]u16{ 1, 2, 3, 5, 9, 16, 31, 32, 80, 160 }) |cols| {
         try app.paint(a, &out.writer, @min(12, cols), cols, null);
