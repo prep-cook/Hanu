@@ -10,6 +10,20 @@ Trust boundary: Hanu loads `.hanu/config.json` from the launch directory without
 
 For the agent role, Hanu adds up to 32 KiB of the nearest `AGENTS.md` to the model prompt at session start and on `--resume`. The search starts at the launch directory and stops at the Git worktree root (or the filesystem root outside Git); Advisor skips the search.
 
+## Check the gateway key
+
+Run `hanu status` to check the next launch without contacting the gateway. `Key: env NAME` means the named variable supplies the key. Hanu checks the variable selected by `--api-key-env`, `HANU_API_KEY_ENV`, user `api_key_env` or the default `HANU_API_KEY`, in that order. An invalid nonempty value stops the launch.
+
+If the variable is unset or empty, Hanu checks `$HOME/.config/hanu/credentials`, even when `XDG_CONFIG_HOME` points elsewhere. `Key: saved (GLM)`, for example, means the saved GLM key matches the selected API, profile and final base URL, including the proxy path. If you see `Key: none`, check the model in your user catalog and any URL overrides. A project cannot redirect a saved key or select a different provider’s key.
+
+The credentials file holds **plaintext**. Bash and MCP programs running as you can read it. Use a regular file with one link, owned by you. If Hanu reports group or other read access, run:
+
+```sh
+chmod 600 "$HOME/.config/hanu/credentials"
+```
+
+Hanu never repairs the file automatically. A valid environment key still works. Nested workers and Artificial Analysis use only environment keys. Hanu warns before sending a key over HTTP, even to a loopback address. Use HTTPS for remote gateways. Provider error messages hide the active key and nonempty extra header values.
+
 ## Limit Advisor background tasks
 
 In the project directory, run `hanu config set background.max_tasks 3`, then `hanu config get background.max_tasks` to check the effective value. Project settings can override the user file. In a new interactive Advisor session on Responses, a fourth watch returns `background.max_tasks=3 reached` rather than waiting if three slots are occupied. `/bg ls` shows occupied and running counts.
