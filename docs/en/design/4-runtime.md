@@ -4,7 +4,7 @@ Workers post events to `Mail` (`runtime/queue.zig`). Only `engine.zig` dispatche
 
 ## Headless turns
 
-One JSON controller owns `Runtime.run`, `drainCommands`, meter resets and turn numbering. When `Runtime.run` succeeds and no cancel is pending, the controller calls `takeSteering()` under the turn lock. It takes only leading steering commands and continues the same turn if it finds any. Once the controller fixes the outcome, input during export belongs to the next turn. Under the same lock it writes `result` and clears the active flag. Pending navigation then runs in order. `reconciled` follows `result`.
+One JSON controller owns `Runtime.run`, `drainCommands`, meter resets and turn numbering. When `Runtime.run` succeeds and no cancel is pending, the controller calls `takeSteering()` under the turn lock. It takes steering commands in order, skips task window requests and stops at any other control. If it takes a steering command, the turn continues. Once the controller fixes the outcome, input during export belongs to the next turn. Under the same lock it writes `result` and clears the active flag. Pending navigation then runs in order. `reconciled` follows `result`.
 
 ## Turn file capture
 

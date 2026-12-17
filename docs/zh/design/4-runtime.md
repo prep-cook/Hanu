@@ -6,7 +6,7 @@ Worker 向 `Mail`（`runtime/queue.zig`）投递事件。只有 `engine.zig` 负
 <a id="headless-turns"></a>
 ## 无界面轮次
 
-一个 JSON 控制器独占 `Runtime.run`、`drainCommands`、计量重置和轮次编号。当 `Runtime.run` 成功且没有待处理取消时，控制器在轮次锁下调用 `takeSteering()`。它只取队首的 Steering 命令；若取到任何命令，就继续同一轮。控制器确定结果后，导出期间的输入属于下一轮。它在同一把锁下写入 `result` 并清除活动标志。随后按顺序执行待处理的导航。`reconciled` 跟在 `result` 之后。
+一个 JSON 控制器独占 `Runtime.run`、`drainCommands`、计量重置和轮次编号。当 `Runtime.run` 成功且没有待处理取消时，控制器在轮次锁下调用 `takeSteering()`。它跳过任务窗口请求，依次取出 Steering 命令，遇到其他控制命令就停止。只要取到一条 Steering 命令，就继续当前轮次。控制器确定结果后，导出期间的输入属于下一轮。它在同一把锁下写入 `result` 并清除活动标志。随后按顺序执行待处理的导航。`reconciled` 跟在 `result` 之后。
 
 <a id="turn-file-capture"></a>
 ## 轮次文件采集

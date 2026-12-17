@@ -310,7 +310,11 @@ fn commandIndex(q: *Q, mode: CommandMode) ?usize {
         const cmd = e.data.command;
         switch (mode) {
             .all => return i,
-            .steering => return if (cmd == .steer or cmd == .enqueue) i else null,
+            .steering => switch (cmd) {
+                .task_window => continue,
+                .steer, .enqueue => return i,
+                else => return null,
+            },
             .controls => return if (cmd == .steer or cmd == .enqueue) null else i,
             .live => {
                 if (q.defer_navigation and switch (cmd) {

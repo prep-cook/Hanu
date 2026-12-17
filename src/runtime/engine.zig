@@ -1516,8 +1516,8 @@ pub fn run(r: *Runtime, origin: Origin, prompt: ?[]const u8) !void {
     _ = try r.drainBackground();
 }
 
-/// Take leading steering without consuming a later control. Navigation must
-/// not discard steering that arrived before it at the end of a turn.
+/// Skip task windows but stop at other controls so navigation cannot
+/// discard steering that arrived before it at the end of a turn.
 pub fn takeSteering(r: *Runtime) !bool {
     while (r.queue.popCommandMatching(r.io, .steering)) |ev| {
         defer ev.release(r.gpa);
@@ -4622,6 +4622,29 @@ test "task window requests coalesce at the latest cursor before checking capacit
     try q.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .{ .task_window = 0 } } });
     try t.expectEqual(252, q.len);
     try t.expectEqual(0, q.items[0].data.command.task_window);
+}
+
+test "task window requests do not block same-turn steering or let it cross navigation" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var opts = test_advisor;
+    opts.interactive = false;
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+    defer r.deinit();
+    try r.post(.{ .task_window = 100 });
+    try r.post(.{ .steer = "now" });
+    try r.post(.clear);
+    try r.post(.{ .steer = "later" });
+
+    try t.expect(try r.takeSteering());
+    try t.expectEqual(1, r.steered);
+    try t.expectEqualStrings("now", r.steering[0].text);
+    try t.expectEqual(3, r.queue.len);
+    try t.expectEqual(100, r.queue.items[0].data.command.task_window);
+    try t.expect(r.queue.items[1].data.command == .clear);
+    try t.expectEqualStrings("later", r.queue.items[2].data.command.steer);
 }
 
 fn expectWindowWait(kind: Mail.Kind) !void {
