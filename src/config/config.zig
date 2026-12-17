@@ -5,7 +5,7 @@ const Io = std.Io;
 const Env = std.process.Environ.Map;
 const Allocator = std.mem.Allocator;
 const mem = std.mem;
-const files = @import("files.zig");
+pub const files = @import("files.zig");
 
 pub const advisor = @import("advisor.zig");
 pub const models = @import("models.zig");
@@ -606,30 +606,66 @@ fn valueText(a: Allocator, s: Settings, name: []const u8) ![]const u8 {
 
 pub const Target = enum { user, project };
 
-/// Write one key into the user or project config file after checking the file
-/// as that layer would load it. The project file never takes a user-only key.
-pub fn set(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, name: []const u8, text: []const u8, target: Target) !void {
-    const k = findKey(name) orelse return error.UnknownKey;
-    if (k.user_only and target == .project) return error.UserOnlyKey;
+pub const Change = struct {
+    name: []const u8,
+    /// Null removes this field from the target, restoring inheritance.
+    text: ?[]const u8,
+};
+
+pub const Edit = struct {
+    target: Target,
+    write: files.Write,
+
+    pub fn publish(edit: Edit, a: Allocator, io: Io, project: Io.Dir) !void {
+        var writes = files.Writes.initFill(null);
+        writes.set(.@"config.json", edit.write);
+        var completed: files.Completed = undefined;
+        try files.publish(a, io, project, writes, &completed);
+    }
+};
+
+pub fn set(a: Allocator, io: Io, project: Io.Dir, env: *const Env, target: Target, changes: []const Change) !void {
+    const edit = try prepare(a, io, project, env, target, changes);
+    try edit.publish(a, io, project);
+}
+
+fn original(a: Allocator, io: Io, project: Io.Dir, path: files.Path, access: files.Access) !?[]const u8 {
+    const dir = files.directory(io, project, path, false, null) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer dir.close(io);
+    try files.checkDir(io, dir, access, null);
+    return files.snapshot(a, io, dir, "config.json", access, max_file);
+}
+
+/// Stage a single layer without creating any files or directories.
+pub fn prepare(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, target: Target, changes: []const Change) !Edit {
     const home = absolute(env, "HOME") orelse "";
     const path: files.Path = switch (target) {
         .user => location(env, "XDG_CONFIG_HOME", home, ".config/hanu") orelse return error.MissingConfigHome,
         .project => .{ .relative = ".hanu" },
     };
-    const dir = try files.directory(io, project, path, true, null);
-    defer dir.close(io);
-    const old = dir.readFileAlloc(io, "config.json", arena, .limited(max_file)) catch |err| switch (err) {
-        error.FileNotFound => "{}",
-        else => return err,
-    };
-    var root = try std.json.parseFromSliceLeaky(std.json.Value, arena, old, .{});
+    const access: files.Access = if (target == .user) .user else .project;
+    const old = try original(arena, io, project, path, access);
+    var root = try std.json.parseFromSliceLeaky(std.json.Value, arena, old orelse "{}", .{ .parse_numbers = false });
     if (root != .object) return error.InvalidConfig;
-    const value = try parseValue(arena, k, text);
-    if (mem.cutPrefix(u8, name, "retry.")) |sub| {
-        const slot = try root.object.getOrPut(arena, "retry");
-        if (!slot.found_existing or slot.value_ptr.* != .object) slot.value_ptr.* = .{ .object = .empty };
-        try slot.value_ptr.object.put(arena, sub, value);
-    } else try root.object.put(arena, name, value);
+    for (changes) |change| {
+        const k = findKey(change.name) orelse return error.UnknownKey;
+        if (k.user_only and target == .project) return error.UserOnlyKey;
+        const sub = mem.cutPrefix(u8, k.name, "retry.");
+        const fields = if (sub != null) blk: {
+            if (change.text == null and !root.object.contains("retry")) continue;
+            const slot = try root.object.getOrPut(arena, "retry");
+            if (!slot.found_existing) slot.value_ptr.* = .{ .object = .empty };
+            if (slot.value_ptr.* != .object) return error.InvalidConfig;
+            break :blk &slot.value_ptr.object;
+        } else &root.object;
+        const name = sub orelse k.name;
+        if (change.text) |text| {
+            try fields.put(arena, name, try parseValue(arena, k, text));
+        } else _ = fields.orderedRemove(name);
+    }
     const bytes = try std.json.Stringify.valueAlloc(arena, root, .{ .whitespace = .indent_2 });
     if (bytes.len >= max_file) return error.InvalidConfig;
     var s: Settings = .{};
@@ -637,18 +673,22 @@ pub fn set(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, name: []c
     s.apply(arena, bytes, &layer, target == .user, .run) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
     _ = validate(arena, s, .run, .responses) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
     if (layer.effort) |v| if (std.meta.stringToEnum(models.Effort, v) == null) return error.InvalidConfig;
-    var file = try dir.createFileAtomic(io, "config.json", .{ .replace = true, .permissions = files.private });
-    defer file.deinit(io);
-    try file.file.writeStreamingAll(io, bytes);
-    try file.file.writeStreamingAll(io, "\n");
-    try file.file.sync(io);
-    try file.replace(io);
+    return .{ .target = target, .write = .{
+        .path = path,
+        .access = access,
+        .limit = max_file,
+        .original = old,
+        .bytes = try mem.concat(arena, u8, &.{ bytes, "\n" }),
+    } };
 }
 
 fn parseValue(a: Allocator, k: Key, text: []const u8) !std.json.Value {
     return switch (k.kind) {
         .string => .{ .string = text },
-        .integer => .{ .integer = std.math.cast(i64, std.fmt.parseUnsigned(u64, text, 10) catch return error.InvalidConfig) orelse return error.InvalidConfig },
+        .integer => blk: {
+            const n = std.fmt.parseUnsigned(u64, text, 10) catch return error.InvalidConfig;
+            break :blk .{ .number_string = try a.print("{d}", .{n}) };
+        },
         .budget => blk: {
             _ = try SoftBudget.parse(text);
             break :blk .{ .number_string = text };

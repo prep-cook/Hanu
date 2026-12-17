@@ -312,7 +312,7 @@ test "worker source is user-only even with an environment override" {
     try env.put("HANU_WORKER_API_KEY_ENV", "OVERRIDE");
     try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
     try tmp.dir.deleteFile(t.io, ".hanu/config.json");
-    try config.set(a, t.io, tmp.dir, &env, "worker_api_key_env", "SOURCE", .user);
+    try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "worker_api_key_env", .text = "SOURCE" }});
     for ([_][]const u8{ "\"OVERRIDE\"", "\"SOURCE\"" }) |want| {
         const items = try config.explain(a, t.io, tmp.dir, &env, null);
         try t.expectEqualStrings(want, item(items, "worker_api_key_env").value);
@@ -636,10 +636,10 @@ test "language: the config key and HANU_LANGUAGE override the locale" {
         try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
     }
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{}" });
-    try config.set(a, t.io, tmp.dir, &env, "language", "zh-CN", .project);
+    try config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "language", .text = "zh-CN" }});
     try t.expectEqual(.@"zh-CN", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.language);
-    try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, "language", "zh", .user));
-    try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, "language", "1", .project));
+    try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "language", .text = "zh" }}));
+    try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "language", .text = "1" }}));
 }
 
 fn item(items: []const config.Item, name: []const u8) config.Item {
@@ -696,16 +696,16 @@ test "config set writes the user or project file and refuses user-only keys in t
     const g = a.allocator();
     var env = std.process.Environ.Map.init(g);
     try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", g));
-    try config.set(g, t.io, tmp.dir, &env, "theme", "dawn", .user);
-    try config.set(g, t.io, tmp.dir, &env, "retry.max_attempts", "3", .user);
-    try config.set(g, t.io, tmp.dir, &env, "base_url", "https://gw/v1", .user);
-    try config.set(g, t.io, tmp.dir, &env, "context_budget", "1000", .project);
-    try config.set(g, t.io, tmp.dir, &env, "skills_dirs", "[\"skills\"]", .project);
+    try config.set(g, t.io, tmp.dir, &env, .user, &.{.{ .name = "theme", .text = "dawn" }});
+    try config.set(g, t.io, tmp.dir, &env, .user, &.{.{ .name = "retry.max_attempts", .text = "3" }});
+    try config.set(g, t.io, tmp.dir, &env, .user, &.{.{ .name = "base_url", .text = "https://gw/v1" }});
+    try config.set(g, t.io, tmp.dir, &env, .project, &.{.{ .name = "context_budget", .text = "1000" }});
+    try config.set(g, t.io, tmp.dir, &env, .project, &.{.{ .name = "skills_dirs", .text = "[\"skills\"]" }});
     for ([_][]const u8{ "base_url", "api_key_env", "aa_api_key_env", "worker_api_key_env", "extra_headers" }) |name|
-        try t.expectError(error.UserOnlyKey, config.set(g, t.io, tmp.dir, &env, name, "x", .project));
+        try t.expectError(error.UserOnlyKey, config.set(g, t.io, tmp.dir, &env, .project, &.{.{ .name = name, .text = "x" }}));
     for ([_][2][]const u8{ .{ "theme", "Bad" }, .{ "retry.max_attempts", "0" }, .{ "store", "maybe" }, .{ "context_budget", "1.5" }, .{ "reasoning_effort", "huge" }, .{ "skills_dirs", "{}" }, .{ "base_url", "not-a-url" }, .{ "api_key_env", "A=B" }, .{ "aa_api_key_env", "1X" } }) |bad|
-        try t.expectError(error.InvalidConfig, config.set(g, t.io, tmp.dir, &env, bad[0], bad[1], .user));
-    try t.expectError(error.UnknownKey, config.set(g, t.io, tmp.dir, &env, "nope", "1", .user));
+        try t.expectError(error.InvalidConfig, config.set(g, t.io, tmp.dir, &env, .user, &.{.{ .name = bad[0], .text = bad[1] }}));
+    try t.expectError(error.UnknownKey, config.set(g, t.io, tmp.dir, &env, .user, &.{.{ .name = "nope", .text = "1" }}));
     const user = try tmp.dir.readFileAlloc(t.io, ".config/hanu/config.json", g, .unlimited);
     try t.expectEqualStrings(
         \\{
@@ -877,11 +877,11 @@ test "MCP definitions are user-only, replaced as a unit and explained without bi
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
     const key = "mcp_servers";
-    try t.expectError(error.UserOnlyKey, config.set(a, t.io, tmp.dir, &env, key, "{}", .project));
+    try t.expectError(error.UserOnlyKey, config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = key, .text = "{}" }}));
     const servers =
         \\{"a-2.z_":{"transport":"stdio","command":"/bin/echo","args":["$HOME",""],"env":{"TOKEN":"MCP_NOTES"}}}
     ;
-    try config.set(a, t.io, tmp.dir, &env, key, servers, .user);
+    try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = key, .text = servers }});
     try tmp.dir.createDirPath(t.io, ".hanu");
     const path = ".hanu/config.json";
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{\"mcp_servers\":null}" });
@@ -894,7 +894,7 @@ test "MCP definitions are user-only, replaced as a unit and explained without bi
     try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
     try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .mcp));
     for ([_]config.ResolveOptions{ .models, .skills, .probe }) |purpose| _ = try config.resolve(a, t.io, tmp.dir, &env, &.{}, purpose);
-    try config.set(a, t.io, tmp.dir, &env, key, "{}", .user);
+    try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = key, .text = "{}" }});
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{}" });
     try t.expectEqualStrings("{}", item(try config.explain(a, t.io, tmp.dir, &env, null), key).value);
 }
@@ -920,7 +920,7 @@ test "MCP definitions reject ambiguous and unsafe fields offline" {
         "{\"x\":{\"command\":\"/x\"}}",
         "{\"x\":{\"transport\":\"stdio\",\"command\":\"x\"}}",
         "{\"x\":{\"transport\":\"http\",\"url\":\"https://example.org\"}}",
-    }) |bad| try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, key, bad, .user));
+    }) |bad| try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = key, .text = bad }}));
     for ([_][]const u8{
         "\"transport\":\"stdio\"",
         "\"url\":null",
@@ -932,17 +932,17 @@ test "MCP definitions reject ambiguous and unsafe fields offline" {
         "\"env\":{\"T\":\"literal\"}",
         "\"env\":{\"T\":\"MCP_X\",\"T\":\"MCP_Y\"}",
         "\"env\":{\"T\":\"MCP_X-Y\"}",
-    }) |extra| try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, key, try a.print("{{\"x\":{{" ++ fields ++ ",{s}}}}}", .{extra}), .user));
+    }) |extra| try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = key, .text = try a.print("{{\"x\":{{" ++ fields ++ ",{s}}}}}", .{extra}) }}));
     for ([_][]const u8{ "PATH", "HOME", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "HANU_TEST", "3", "X=Y", "" }) |name| {
         const bad = try a.print("{{\"x\":{{" ++ fields ++ ",\"env\":{{\"{s}\":\"MCP_KEY\"}}}}}}", .{name});
-        try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, key, bad, .user));
+        try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = key, .text = bad }}));
     }
     var map: std.json.ObjectMap = .empty;
     for (0..17) |i| {
         try map.put(a, try a.print("{d}", .{i}), try std.json.parseFromSliceLeaky(std.json.Value, a, entry, .{}));
         const encoded = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = map }, .{});
-        if (i == 15) try config.set(a, t.io, tmp.dir, &env, key, encoded, .user);
-        if (i == 16) try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, key, encoded, .user));
+        if (i == 15) try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = key, .text = encoded }});
+        if (i == 16) try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = key, .text = encoded }}));
     }
 }
 
@@ -978,4 +978,63 @@ test "write pricing parses and displays exact decimals and replaces the whole pr
         try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = raw });
         try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, null, "", null));
     }
+}
+
+test "setup batch is atomic, preserves exact numbers and resets only the selected field" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    const path = ".hanu/config.json";
+    const batch = [_]config.Change{
+        .{ .name = "context_window", .text = "18446744073709551615" },
+        .{ .name = "context_budget", .text = "0.123456789012345678901" },
+        .{ .name = "retry.jitter", .text = "false" },
+        .{ .name = "retry.max_attempts", .text = "5" },
+    };
+    try config.set(a, t.io, tmp.dir, &env, .project, &batch);
+    const before = try tmp.dir.readFileAlloc(t.io, path, a, .unlimited);
+    try tmp.dir.deleteFile(t.io, path);
+    for (batch) |change| try config.set(a, t.io, tmp.dir, &env, .project, &.{change});
+    try t.expectEqualStrings(before, try tmp.dir.readFileAlloc(t.io, path, a, .unlimited));
+    try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .project, &.{
+        .{ .name = "theme", .text = "moon" }, .{ .name = "retry.max_attempts", .text = "0" },
+    }));
+    try t.expectEqualStrings(before, try tmp.dir.readFileAlloc(t.io, path, a, .unlimited));
+    const edit = try config.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "theme", .text = "moon" }});
+    try config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "retry.jitter", .text = null }});
+    try t.expectError(error.FileChanged, edit.publish(a, t.io, tmp.dir));
+    const after = try tmp.dir.readFileAlloc(t.io, path, a, .unlimited);
+    for ([_][]const u8{ batch[0].text.?, batch[1].text.?, "max_attempts" }) |text| try t.expect(mem.find(u8, after, text) != null);
+    try t.expect(mem.find(u8, after, "jitter") == null);
+    try tmp.dir.deleteFile(t.io, path);
+    try tmp.dir.symLink(t.io, "other", path, .{});
+    try t.expectError(error.SymLinkLoop, config.set(a, t.io, tmp.dir, &env, .project, &batch));
+}
+test "setup publication checks all original files before the first replacement" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(a);
+    const edit = try config.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "model", .text = "m" }});
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".hanu", .{}));
+    const files = config.files;
+    var writes = files.Writes.initFill(null);
+    var catalog = edit.write;
+    catalog.bytes = "{\"version\":1,\"models\":{}}";
+    writes.set(.@"models.json", catalog);
+    writes.set(.@"config.json", edit.write);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{}" });
+    var completed: files.Completed = undefined;
+    try t.expectError(error.FileChanged, files.publish(a, t.io, tmp.dir, writes, &completed));
+    try t.expectEqual(0, completed.count());
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".hanu/models.json", .{}));
+    try tmp.dir.deleteFile(t.io, ".hanu/config.json");
+    try files.publish(a, t.io, tmp.dir, writes, &completed);
+    try t.expect(completed.contains(.@"models.json") and completed.contains(.@"config.json"));
 }

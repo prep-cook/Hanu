@@ -155,11 +155,14 @@ pub fn main(init: std.process.Init) !u8 {
         if (watch) std.Io.File.stderr().writeStreamingAll(init.io, "staged, not started\n") catch {};
         return 0;
     }
+    const project = std.Io.Dir.cwd().openDir(init.io, ".", .{}) catch |err| return startFailure(parsed.json, out, err);
+    defer project.close(init.io);
     var config_diagnostic: ?config.CatalogDiagnostic = null;
     var launch: Launch = .{};
     const json = command == .run and parsed.json;
     const code = switch (command) {
         .object => objects.run(.{
+            .project = project,
             .gpa = init.gpa,
             .arena = arena,
             .io = init.io,
@@ -169,8 +172,8 @@ pub fn main(init: std.process.Init) !u8 {
             .config_diagnostic = &config_diagnostic,
             .width = if (try std.Io.File.stdout().isTty(init.io)) columns(init.io, std.Io.File.stdout()) else null,
         }, parsed),
-        .run => runAgent(init, parsed, tty, out, err_writer, &launch, &config_diagnostic),
-        .probe => probe(init, parsed.flags, out, &config_diagnostic),
+        .run => runAgent(init, project, parsed, tty, out, err_writer, &launch, &config_diagnostic),
+        .probe => probe(init, project, parsed.flags, out, &config_diagnostic),
         else => unreachable,
     } catch |err| {
         if (command == .object) {
@@ -211,7 +214,7 @@ const Launch = struct {
     started: bool = false,
 };
 
-fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer, launch: *Launch, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
+fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer, launch: *Launch, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
     const arena = init.arena.allocator();
     const session = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role, parsed.fork)) orelse {
         return reportFailure(parsed.json, out, error.SessionNotFound, "no session to continue in this directory; 'hanu session list' shows them");
@@ -219,7 +222,7 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
     launch.sid = session;
     const prompt = parsed.prompt;
     const json = parsed.json;
-    const cfg = try config.resolve(arena, init.io, .cwd(), init.environ_map, parsed.flags, .{ .purpose = .run, .diagnostic = config_diagnostic });
+    const cfg = try config.resolve(arena, init.io, project, init.environ_map, parsed.flags, .{ .purpose = .run, .diagnostic = config_diagnostic });
     if (!sameProject(parsed.resume_project, cfg.session_root)) {
         const msg = "this directory no longer leads to the project /resume checked; run hanu --resume from the session's own directory";
         return reportFailure(json, out, error.ProjectMoved, try sourceMessage(arena, parsed, session, msg));
@@ -237,7 +240,7 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
     };
     const interactive = runsTui(parsed, tty);
     const has_tui = @import("features").tui;
-    const cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
+    const cwd = try project.realPathFileAlloc(init.io, ".", arena);
     const resumed = if (session) |sid| dir: {
         const path = try std.Io.Dir.path.join(arena, &.{ cfg.session_root orelse return error.MissingDataHome, sid });
         break :dir std.Io.Dir.openDirAbsolute(init.io, path, .{ .follow_symlinks = false }) catch |err| {
@@ -256,7 +259,7 @@ fn runAgent(init: std.process.Init, parsed: cli.Args, tty: bool, out: *std.Io.Wr
     const key = if (interactive or prompt != null or json) init.environ_map.get(cfg.settings.api_key_env) orelse "" else "";
     const control = if (!interactive and prompt != null) try runtime.control(prompt.?) else null;
     if (try checkCredential(key, interactive, json, prompt, control, parsed.fork, if (json) out else err_writer)) |code| return code;
-    const idx = if (identity.role == .advisor) try config.skills.advisor(arena, init.io, cfg.home) else try config.skills.scan(arena, init.io, .cwd(), cfg.settings.skills_dirs, cfg.home);
+    const idx = if (identity.role == .advisor) try config.skills.advisor(arena, init.io, cfg.home) else try config.skills.scan(arena, init.io, project, cfg.settings.skills_dirs, cfg.home);
     const lines = try idx.forPrompt(arena);
     const source = cfg.settings.worker_api_key_env;
     const worker = workerKey(init.environ_map, cfg.settings.api_key_env, source) catch |err| {
@@ -471,8 +474,8 @@ fn checkCredential(key: []const u8, interactive: bool, json: bool, prompt: ?[]co
     return 77;
 }
 
-fn probe(init: std.process.Init, flags: []const []const u8, out: *std.Io.Writer, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
-    const cfg = try config.resolve(init.arena.allocator(), init.io, .cwd(), init.environ_map, flags, .{ .purpose = .probe, .diagnostic = config_diagnostic });
+fn probe(init: std.process.Init, project: std.Io.Dir, flags: []const []const u8, out: *std.Io.Writer, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
+    const cfg = try config.resolve(init.arena.allocator(), init.io, project, init.environ_map, flags, .{ .purpose = .probe, .diagnostic = config_diagnostic });
     const key = init.environ_map.get(cfg.settings.api_key_env) orelse "";
     if (key.len == 0) {
         try out.print("SKIP: {s} is unset or empty; no gateway request sent\n", .{cfg.settings.api_key_env});
