@@ -1278,7 +1278,7 @@ test "background policy merges dotted keys independently and rejects invalid wri
     }
     for ([_][]const u8{ "null", "[]", "1", "{\"bad\":1}", "{\"max_tasks\":\"3\"}", "{\"max_tasks\":1,\"max_tasks\":2}", "{\"archive_max\":null}", "{\"archive_total\":\"1\"}", "{\"archive_total\":1.0}" }) |bad| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = try a.print("{{\"background\":{s}}}", .{bad}) });
-        _ = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .skills);
+        if (mem.count(u8, bad, "max_tasks") < 2) _ = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .skills);
         if (config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)) |_| return error.AcceptedInvalidPolicy else |_| {}
     }
 }

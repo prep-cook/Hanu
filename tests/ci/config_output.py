@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as tmp:
     user.mkdir(parents=True)
     project.mkdir()
     (user / 'config.json').write_text('{"extra_headers":{"x-token":"fixture-secret"},"context_window":100,"retry":{"max_attempts":2}}')
-    (project / 'config.json').write_text('{"model":"other","theme":"moon"}')
+    (project / 'config.json').write_text('{"model":"other","theme":"moon","background":{"archive_max":"512 MiB"}}')
     (project / 'models.json').write_text('{"version":1,"models":{"other":{"context_window":8000,"context_budget":0.5,"notes":"fixture"}}}')
 
     def check(name, *args):

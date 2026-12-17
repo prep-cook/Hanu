@@ -7,6 +7,16 @@ const A = std.mem.Allocator;
 const Text = []const u8;
 const eq = std.mem.eql;
 pub const capacity = 65_536;
+pub const Policy = struct {
+    max_tasks: u32 = 0,
+    archive_max: u64 = 5 * 1024 * 1024 * 1024,
+    archive_total: u64 = 20 * 1024 * 1024 * 1024,
+
+    pub fn limit(p: Policy) u32 {
+        return if (p.max_tasks == 0) capacity else p.max_tasks;
+    }
+};
+
 pub const max_saved = 64 * 1024 * 1024;
 pub const max_batch = 64;
 pub const max_call = 16;

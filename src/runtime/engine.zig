@@ -88,6 +88,7 @@ pub const gitLaunch = exec.gitLaunch;
 pub const baseEnvironment = exec.snapshot.baseEnvironment;
 
 pub const Options = struct {
+    background: m.task.Policy = .{},
     record_files: ?*const fn (*Session, m.TurnFiles) anyerror!void = null,
     interactive: bool = false,
     defer_navigation: bool = false,

@@ -19,6 +19,49 @@ pub const skills = @import("skills.zig");
 const provider = @import("hanu_provider");
 pub const Retry = provider.segment.Policy;
 
+const task = @import("hanu_model").task;
+
+fn unsignedDecimal(text: []const u8) !u64 {
+    for (text) |c| if (!std.ascii.isDigit(c)) return error.InvalidConfig;
+    return std.fmt.parseUnsigned(u64, text, 10) catch error.InvalidConfig;
+}
+
+fn sizeString(text: []const u8) !u64 {
+    inline for (.{ "KiB", "MiB", "GiB" }, 1..) |unit, power| {
+        if (mem.cutSuffix(u8, text, unit)) |n| {
+            const count = try unsignedDecimal(mem.trimEnd(u8, n, " "));
+            return std.math.mul(u64, count, 1 << (power * 10)) catch error.InvalidConfig;
+        }
+    }
+    return error.InvalidConfig;
+}
+
+fn Leaf(comptime count: bool) type {
+    return struct {
+        value: ?u64 = null,
+
+        pub fn jsonParse(a: Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+            const n = switch (try source.peekNextTokenType()) {
+                .number => blk: {
+                    const token = try source.next();
+                    if (token != .number) return error.InvalidEnumTag;
+                    break :blk unsignedDecimal(token.number) catch return error.InvalidEnumTag;
+                },
+                .string => if (count) return error.InvalidEnumTag else sizeString(try std.json.innerParse([]const u8, a, source, options)) catch return error.InvalidEnumTag,
+                else => return error.InvalidEnumTag,
+            };
+            if (if (count) n > task.capacity else n == 0) return error.InvalidEnumTag;
+            return .{ .value = n };
+        }
+    };
+}
+
+const BackgroundPatch = struct {
+    max_tasks: Leaf(true) = .{},
+    archive_max: Leaf(false) = .{},
+    archive_total: Leaf(false) = .{},
+};
+
 const RetryPatch = struct {
     enabled: ?bool = null,
     max_attempts: ?u8 = null,
@@ -129,6 +172,7 @@ const Patch = struct {
     mcp_servers: ?std.json.Value = null,
     extra_headers: ?std.json.Value = null,
     skills_dirs: ?[]const []const u8 = null,
+    background: BackgroundPatch = .{},
     retry: RetryPatch = .{},
 };
 
@@ -165,11 +209,14 @@ const Settings = struct {
     mcp_servers: []const mcp.Server = &.{},
     extra_headers: []const std.http.Header = &.{},
     skills_dirs: []const []const u8 = &.{ "~/.agents/skills", ".hanu/skills" },
+    background: task.Policy = .{},
     retry: Retry = .{},
 
     fn assign(s: *Settings, comptime name: []const u8, source: Source, value: anytype) void {
         if (comptime mem.cutPrefix(u8, name, "retry.")) |sub| {
             @field(s.retry, sub) = value;
+        } else if (comptime mem.cutPrefix(u8, name, "background.")) |sub| {
+            @field(s.background, sub) = value;
         } else @field(s, name) = value;
         s.sources[comptime keyIndex(name)] = source;
     }
@@ -228,6 +275,8 @@ const Settings = struct {
         inline for (.{ "base_url", "api_key_env", "worker_api_key_env", "aa_api_key_env", "model", "transport", "language", "skills_dirs", "store", "handoff_note", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
             if (@field(patch, k)) |v| s.assign(k, source, v);
         if (patch.extra_headers) |obj| try s.headers(arena, obj, source);
+        inline for (@typeInfo(BackgroundPatch).@"struct".field_names) |k|
+            if (@field(patch.background, k).value) |v| s.assign("background." ++ k, source, @as(@FieldType(task.Policy, k), @intCast(v)));
         inline for (@typeInfo(RetryPatch).@"struct".field_names) |k|
             if (@field(patch.retry, k)) |v| s.assign("retry." ++ k, source, v);
     }
@@ -545,7 +594,7 @@ pub fn sessionRoot(arena: Allocator, io: Io, project: Io.Dir, env: *const Env) !
     return try Io.Dir.path.join(arena, &.{ dir, "hanu/sessions", &std.fmt.bytesToHex(digest, .lower) });
 }
 
-pub const Kind = enum { string, integer, budget, float, boolean, list, headers, servers };
+pub const Kind = enum { string, integer, count, size, budget, float, boolean, list, headers, servers };
 
 /// Every settable key, with its environment variable. Nested keys use a dot.
 pub const Key = struct {
@@ -575,6 +624,9 @@ pub const keys = [_]Key{
     .{ .name = "ws_soft_ttl_s", .env = "HANU_WS_SOFT_TTL_S", .kind = .integer },
     .{ .name = "ws_idle_ttl_s", .env = "HANU_WS_IDLE_TTL_S", .kind = .integer },
     .{ .name = "skills_dirs", .kind = .list },
+    .{ .name = "background.max_tasks", .kind = .count },
+    .{ .name = "background.archive_max", .kind = .size },
+    .{ .name = "background.archive_total", .kind = .size },
     .{ .name = "retry.enabled", .env = "HANU_AUTO_RETRY", .kind = .boolean },
     .{ .name = "retry.max_attempts", .env = "HANU_RETRY_MAX", .kind = .integer },
     .{ .name = "retry.initial_delay_ms", .kind = .integer },
@@ -625,8 +677,8 @@ pub fn explain(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, optio
 }
 
 fn targetText(a: Allocator, root: std.json.ObjectMap, key: Key) !?[]const u8 {
-    const v = if (mem.cutPrefix(u8, key.name, "retry.")) |sub|
-        (root.get("retry") orelse return null).object.get(sub) orelse return null
+    const v = if (mem.cutScalar(u8, key.name, '.')) |parts|
+        (root.get(parts[0]) orelse return null).object.get(parts[1]) orelse return null
     else
         root.get(key.name) orelse return null;
     if (v == .null) return null;
@@ -640,6 +692,10 @@ fn targetText(a: Allocator, root: std.json.ObjectMap, key: Key) !?[]const u8 {
 }
 
 fn valueText(a: Allocator, s: Settings, name: []const u8) ![]const u8 {
+    if (mem.cutPrefix(u8, name, "background.")) |sub| {
+        inline for (@typeInfo(task.Policy).@"struct".field_names) |f| if (mem.eql(u8, f, sub)) return a.print("{d}", .{@field(s.background, f)});
+        unreachable;
+    }
     if (mem.cutPrefix(u8, name, "retry.")) |sub| {
         inline for (@typeInfo(RetryPatch).@"struct".field_names) |f| if (mem.eql(u8, f, sub)) return std.json.Stringify.valueAlloc(a, @field(s.retry, f), .{});
         unreachable;
@@ -724,15 +780,14 @@ pub fn prepare(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, targe
     for (changes) |change| {
         const k = findKey(change.name) orelse return error.UnknownKey;
         if (k.user_only and target == .project) return error.UserOnlyKey;
-        const sub = mem.cutPrefix(u8, k.name, "retry.");
-        const fields = if (sub != null) blk: {
-            if (change.text == null and !root.object.contains("retry")) continue;
-            const slot = try root.object.getOrPut(arena, "retry");
+        const section, const name = mem.cutScalar(u8, k.name, '.') orelse .{ "", k.name };
+        const fields = if (section.len != 0) blk: {
+            if (change.text == null and !root.object.contains(section)) continue;
+            const slot = try root.object.getOrPut(arena, section);
             if (!slot.found_existing) slot.value_ptr.* = .{ .object = .empty };
             if (slot.value_ptr.* != .object) return error.InvalidConfig;
             break :blk &slot.value_ptr.object;
         } else &root.object;
-        const name = sub orelse k.name;
         if (change.text) |text| {
             try fields.put(arena, name, try parseValue(arena, k, text));
         } else _ = fields.orderedRemove(name);
@@ -758,6 +813,14 @@ fn parseValue(a: Allocator, k: Key, text: []const u8) !std.json.Value {
         .string => .{ .string = text },
         .integer => blk: {
             const n = std.fmt.parseUnsigned(u64, text, 10) catch return error.InvalidConfig;
+            break :blk .{ .number_string = try a.print("{d}", .{n}) };
+        },
+        .count, .size => blk: {
+            const n = unsignedDecimal(text) catch {
+                if (k.kind != .size) return error.InvalidConfig;
+                _ = try sizeString(text);
+                break :blk .{ .string = text };
+            };
             break :blk .{ .number_string = try a.print("{d}", .{n}) };
         },
         .budget => blk: {
