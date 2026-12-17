@@ -6,6 +6,7 @@ const Io = std.Io;
 const posix = std.posix;
 const A = std.mem.Allocator;
 const Client = std.http.Client;
+const catalog = @import("catalog.zig");
 const chat = @import("chat.zig");
 const messages = @import("messages.zig");
 const codec = @import("codec.zig");
@@ -344,7 +345,7 @@ pub const Session = struct {
     pub fn init(a: A, io: Io, opts: Options) !Session {
         try opts.policy.validate();
         for (opts.headers) |h| try validateHeader(h);
-        for (opts.key) |b| if (b < 33 or b >= 127) return error.InvalidCredential;
+        if (opts.key.len != 0) try catalog.validateKey(opts.key);
         return .{
             .opts = opts,
             .client = .{ .io = io, .allocator = a },
@@ -867,4 +868,50 @@ test "Messages stream overload retains usage and only a redacted excerpt" {
     try t.expectEqual(10, (try f.usage).?.input_tokens);
     var buf: [256]u8 = undefined;
     try t.expect(std.mem.eql(u8, "http 529: busy [redacted] [redacted]", try f.why.describe(&buf, false)));
+}
+
+test "Session.init rejects keys over 8192 bytes and accepts empty key for offline use" {
+    const t = std.testing;
+    var offline = try Session.init(t.allocator, t.io, .{ .url = "http://fixture.invalid", .key = "" });
+    defer offline.deinit();
+    var max_key = try Session.init(t.allocator, t.io, .{ .url = "https://example.com/v1/responses", .key = &@as([8192]u8, @splat('x')) });
+    defer max_key.deinit();
+    try t.expectError(error.InvalidCredential, Session.init(t.allocator, t.io, .{
+        .url = "https://example.com/v1/responses",
+        .key = &@as([8193]u8, @splat('x')),
+    }));
+    try t.expectError(error.InvalidCredential, Session.init(t.allocator, t.io, .{
+        .url = "https://example.com/v1/responses",
+        .key = "bad key",
+    }));
+}
+
+test "Messages Exchange keeps invalid usage null on unfinished drop and preserves InvalidUsage on SSE error" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const opts: Options = .{ .url = "https://example.com/v1/messages", .key = "key", .api = .messages, .mode = .sse };
+    var session = try Session.init(t.allocator, t.io, opts);
+    defer session.deinit();
+    const bad_start =
+        \\{"type":"message_start","message":{"usage":{"input_tokens":-1,"output_tokens":1}}}
+    ;
+    const req1 = try session.prepare(ar.allocator(), try session.budget(true, "alias"), .{ .model = "alias" });
+    var dropped: Exchange = .{ .stream = req1.stream, .obs = .{}, .idle_timeout_ms = 1000 };
+    try dropped.feedSse(t.io, .{ .event = "message_start", .data = bad_start });
+    dropped.fail(.{ .kind = .drop });
+    try t.expect(!dropped.stream.messages.finished);
+    try t.expect(try dropped.result.?.failed.usage == null);
+
+    const req2 = try session.prepare(ar.allocator(), try session.budget(true, "alias"), .{ .model = "alias" });
+    var errored: Exchange = .{ .stream = req2.stream, .obs = .{}, .idle_timeout_ms = 1000 };
+    try errored.feedSse(t.io, .{ .event = "message_start", .data = bad_start });
+    try errored.feedSse(t.io, .{ .event = "error", .data =
+        \\{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}
+    });
+    const f = errored.result.?.failed;
+    try t.expectEqual(.remote, f.why.kind);
+    try t.expectEqual(.rate_limit_exceeded, f.why.code);
+    try t.expectEqual(429, f.why.status);
+    try t.expectError(error.InvalidUsage, f.usage);
 }

@@ -8,7 +8,7 @@ Override the gateway, model, reasoning effort, context window or soft budget via
 
 Trust boundary: Hanu loads `.hanu/config.json` from the launch directory without a trust prompt. Project configuration can never set `base_url`, `api_key_env`, `extra_headers`, `worker_api_key_env`, `mcp_servers` or `aa_api_key_env`: every command that reads one of these keys rejects a non-null project value with `InvalidConfig`, and commands that do not read it ignore it. Other protected keys may have environment or flag overrides; `aa_api_key_env` and `worker_api_key_env` have only environment overrides. Hanu reserves `Authorization`, `x-api-key` and `anthropic-version` regardless of case. Project configuration can still change Skills directories; `bash` runs with the current user's privileges, with no per-command approval prompt or built-in sandbox. Inspect unfamiliar project configs before supplying credentials.
 
-For the agent role, Hanu adds up to 32 KiB of the nearest `AGENTS.md` to the model prompt at session start and on `--resume`. The search starts at the launch directory and stops at the Git worktree root (or the filesystem root outside Git); Advisor skips the search.
+For the agent role, Hanu adds up to 32 KiB of the nearest `AGENTS.md` to the model prompt at session start and on `--resume`. Inside a Git worktree, the search starts at the launch directory and stops at the worktree root; outside Git, Hanu checks only the launch directory. Symlinks are followed only when their resolved target stays strictly inside that root; Advisor skips the search.
 
 ## Check the gateway key
 

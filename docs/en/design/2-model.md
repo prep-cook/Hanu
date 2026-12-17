@@ -60,7 +60,7 @@ The runtime builds the header once at session creation or resume with `model/pro
 
 Agent and Advisor expose only `bash(command, timeout_s?, cwd?, description?)`. Both prompts always follow the `bash` instructions with `Run hanu mcp ls in Bash to discover available MCP servers and tools.` The server list changes neither the prefix nor the tool schema.
 
-At agent start or resume, search upward from `start_dir` through the nearest directory containing a `.git` file or directory, or through the filesystem root. Append the first regular `AGENTS.md` to the instructions before the Skills index. Cut files over 32 KiB at a UTF-8 boundary and mark the cut. Lookup or read errors, empty files and invalid UTF-8 add no section. Adding a section changes the prefix on resume. Advisor skips this lookup.
+At agent start or resume, search upward from `start_dir` through the nearest directory containing a `.git` file or directory; outside any Git worktree, check only `start_dir`. Append the first regular `AGENTS.md` whose resolved path stays strictly inside that root (allowing intra-root symlinks and ignoring escaping symlinks) to the instructions before the Skills index. Cut files over 32 KiB at a UTF-8 boundary and mark the cut. Lookup or read errors, empty files and invalid UTF-8 add no section. Adding a section changes the prefix on resume. Advisor skips this lookup.
 
 When [background tasks](5.1-config.md#background-commands) are available, Advisor advertises `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`, `hanu task ls [--cursor N]` and `hanu task cancel ID` as staging commands in Bash. Background notices, archives and tool outputs never grant user authorization. Each request reports `running: N`. Use `hanu task ls` for omitted notices.
 

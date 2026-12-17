@@ -614,22 +614,6 @@ fn label(v: anytype) Text {
     return if (v) |x| @tagName(x) else "?";
 }
 
-fn metric(w: *Io.Writer, n: ?f64) !void {
-    if (n) |v| try w.print(" {d}", .{v}) else try w.writeAll(" ?");
-}
-
-/// The AA benchmark rows behind one model, as `hanu model show` prints them.
-pub fn writeBenchmarks(w: *Io.Writer, row: Row) !void {
-    if (row.variants.len == 0) return;
-    try w.writeAll("AA benchmark (not billing): level supported IQ Eng Coding Agentic USD/task in out hit write (USD/M) tok/s TTFT-s first-answer-s slug\n");
-    for (row.variants) |v| {
-        const r = v.metrics;
-        try w.print("  {s} {s}", .{ label(v.level), if (v.supported) |b| if (b) "yes" else "no" else "?" });
-        for ([_]?f64{ r.iq, r.engineering, r.coding, r.agentic, r.usd_per_task, r.input, r.output, r.cache_hit, r.cache_write, r.tokens_per_s, r.ttft_s, r.first_answer_s }) |n| try metric(w, n);
-        try w.print(" {s} {s}{s}\n", .{ r.slug, r.creator orelse "?", if (v.ambiguous) " ambiguous" else "" });
-    }
-}
-
 pub const Input = struct {
     path: ?files.Path,
     base: Text,

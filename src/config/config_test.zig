@@ -1388,3 +1388,57 @@ test "credentials require explicit confirmation for non-loopback HTTP and an abs
     for ([_][]const u8{ "http://127.0.0.1:8317", "http://[::1]/v1", "http://localhost/v1", "https://example.org" }) |url|
         _ = try prepare(a, t.io, home, .responses, url, "fixture", null);
 }
+
+test "config reads reject FIFOs without hanging, follow dotfiles symlinks, and cap staged previews at 64 KiB" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", home);
+
+    try tmp.dir.createDirPath(t.io, "store");
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "store/user.json", .data = "{\"theme\":\"dawn\"}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "store/project.json", .data = "{\"model\":\"symlink-model\"}" });
+    try tmp.dir.symLink(t.io, "../../store/user.json", ".config/hanu/config.json", .{});
+    try tmp.dir.symLink(t.io, "../store/project.json", ".hanu/config.json", .{});
+    const linked = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run);
+    try t.expectEqualStrings("dawn", linked.settings.theme);
+    try t.expectEqualStrings("symlink-model", linked.settings.model);
+
+    const limit = 64 * 1024;
+    const prefix = "{\"model\":\"m\"}";
+    const over_staged = try a.alloc(u8, limit + 1);
+    @memcpy(over_staged[0..prefix.len], prefix);
+    @memset(over_staged[prefix.len..], ' ');
+    try t.expectError(error.InvalidConfig, config.explain(a, t.io, tmp.dir, &env, .{ .target = .project, .config_json = over_staged }));
+    const at_limit = over_staged[0..limit];
+    try t.expectEqualStrings("\"m\"", item(try config.explain(a, t.io, tmp.dir, &env, .{ .target = .project, .config_json = at_limit }), "model").value);
+
+    try tmp.dir.deleteFile(t.io, ".hanu/config.json");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = over_staged });
+    try t.expectError(error.FileTooLarge, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = at_limit });
+    try t.expectEqualStrings("m", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.model);
+
+    try tmp.dir.deleteFile(t.io, ".hanu/config.json");
+    const proj_fifo = try std.process.run(a, t.io, .{ .argv = &.{ "mkfifo", ".hanu/config.json" }, .cwd = .{ .dir = tmp.dir } });
+    try t.expect(proj_fifo.term.success());
+    try t.expectError(error.UnsafeFile, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
+
+    const store_fifo = try std.process.run(a, t.io, .{ .argv = &.{ "mkfifo", "store/pipe.json" }, .cwd = .{ .dir = tmp.dir } });
+    try t.expect(store_fifo.term.success());
+    try tmp.dir.deleteFile(t.io, ".hanu/config.json");
+    try tmp.dir.symLink(t.io, "../store/pipe.json", ".hanu/config.json", .{});
+    try t.expectError(error.UnsafeFile, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
+
+    try tmp.dir.deleteFile(t.io, ".hanu/config.json");
+    try tmp.dir.deleteFile(t.io, ".config/hanu/config.json");
+    const user_fifo = try std.process.run(a, t.io, .{ .argv = &.{ "mkfifo", ".config/hanu/config.json" }, .cwd = .{ .dir = tmp.dir } });
+    try t.expect(user_fifo.term.success());
+    try t.expectError(error.UnsafeFile, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
+}

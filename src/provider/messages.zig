@@ -258,13 +258,17 @@ pub const Stream = struct {
         return .{ .status = .incomplete, .assistant_text = s.text.items, .tool_calls = s.calls.items };
     }
 
+    fn markFinished(s: *Stream) void {
+        s.finished = true;
+        if (s.invalid_usage and (s.latest_usage catch null) == null) s.latest_usage = error.InvalidUsage;
+    }
+
     fn usage(s: *Stream, obj: Object) void {
         const value = obj.get("usage") orelse return;
         if (value == .null) return;
         var next = s.counts;
         const report = next.merge(value) catch {
             s.invalid_usage = true;
-            if ((s.latest_usage catch null) == null) s.latest_usage = error.InvalidUsage;
             return;
         };
         s.counts = next;
@@ -363,7 +367,7 @@ pub const Stream = struct {
     }
 
     fn done(s: *Stream) !common.Update {
-        s.finished = true;
+        s.markFinished();
         switch (s.reason orelse return error.InvalidFinish) {
             .refusal => return .{ .failed = .{ .incomplete = true, .code = .refusal, .status = 0 } },
             .end_turn, .stop_sequence => if (s.calls.items.len != 0) return error.InvalidFinish,
@@ -393,7 +397,7 @@ pub const Stream = struct {
     /// Tool previews are provisional until the matching stop reason and message_stop.
     pub fn feed(s: *Stream, frame: Frame) !common.Update {
         if (s.finished) return error.InvalidFinish;
-        errdefer s.finished = true;
+        errdefer s.markFinished();
         try common.countPayload(&s.bytes, frame.data.len);
         const tmp = s.scratch.allocator();
         defer _ = s.scratch.reset(.retain_capacity);
@@ -407,7 +411,7 @@ pub const Stream = struct {
             .@"error" => {
                 const detail = try object(p, "error");
                 const fault = Fault.classify(try string(detail, "type"));
-                s.finished = true;
+                s.markFinished();
                 return .{ .failed = .{
                     .code = fault.code,
                     .status = fault.status,
