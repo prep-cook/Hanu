@@ -12,8 +12,34 @@ const A = std.mem.Allocator;
 
 pub const Role = enum { text, heading, warning };
 
-/// How to draw one row: its role and the columns drawn bold.
-pub const Mark = struct { role: Role = .text, bold: [2]u16 = .{ 0, 0 } };
+/// Row style and byte offsets in the displayed and unwrapped help text.
+pub const Mark = struct {
+    role: Role = .text,
+    bold: [2]u16 = .{ 0, 0 },
+    indent: u16 = 0,
+    start: usize = 0,
+    source: usize = 0,
+};
+
+pub fn sourceOffset(marks: []const Mark, hit: usize) usize {
+    var it = std.mem.reverseIterator(marks);
+    while (it.next()) |m| {
+        if (m.start <= hit) return m.source + (hit - m.start -| m.indent);
+    }
+    return 0;
+}
+
+pub fn displayOffset(marks: []const Mark, source: usize) usize {
+    var it = std.mem.reverseIterator(marks);
+    var next: usize = std.math.maxInt(usize);
+    while (it.next()) |m| {
+        if (m.source == source) return m.start;
+        // Padding between a key and its description can disappear.
+        if (m.source < source) return @min(next, m.start + m.indent + (source - m.source));
+        next = m.start;
+    }
+    return 0;
+}
 
 /// Columns between the widest key and the descriptions.
 const gap = 2;
@@ -26,18 +52,34 @@ const Builder = struct {
     a: A,
     text: *std.ArrayList(u8),
     marks: *std.ArrayList(Mark),
+    // In the unwrapped text all descriptions start in the same column.
+    source: usize = 0,
 
-    fn line(b: Builder, indent: u16, parts: []const []const u8, mark: Mark) !void {
+    fn line(b: *Builder, indent: u16, parts: []const []const u8, mark: Mark) !void {
         if (b.marks.items.len != 0) try b.text.append(b.a, '\n');
+        var row = mark;
+        row.start = b.text.items.len;
+        row.indent = indent;
+        row.source = b.source;
         try b.text.appendNTimes(b.a, ' ', indent);
         for (parts) |p| try b.text.appendSlice(b.a, p);
-        try b.marks.append(b.a, mark);
+        try b.marks.append(b.a, row);
+        b.source += b.text.items.len - row.start - indent + 1;
     }
 
     /// `text` wrapped in `cols` columns, each line from `indent`.
-    fn wrapped(b: Builder, indent: u16, cols: u16, text: []const u8, role: Role) !void {
+    fn wrapped(b: *Builder, indent: u16, cols: u16, text: []const u8, role: Role) !void {
         var it: Lines = .{ .text = text, .cols = cols };
-        while (it.next()) |piece| try b.line(indent, &.{piece}, .{ .role = role });
+        try b.rest(&it, b.source, indent, role);
+    }
+
+    fn rest(b: *Builder, it: *Lines, base: usize, indent: u16, role: Role) !void {
+        // A break can consume a space or split a word without consuming one.
+        while (it.at < it.text.len) {
+            b.source = base + it.at;
+            try b.line(indent, &.{it.next().?}, .{ .role = role });
+        }
+        b.source = base + it.text.len + 1;
     }
 };
 
@@ -50,7 +92,7 @@ pub fn build(a: A, words: *const i18n.Help, width: u16, text: *std.ArrayList(u8)
     const tmp = ar.allocator();
     text.clearRetainingCapacity();
     marks.clearRetainingCapacity();
-    const b: Builder = .{ .a = a, .text = text, .marks = marks };
+    var b: Builder = .{ .a = a, .text = text, .marks = marks };
     const w = @max(width, 1);
     try b.line(0, &.{}, .{});
     const intro = theme.width(words.intro[0]);
@@ -71,23 +113,26 @@ pub fn build(a: A, words: *const i18n.Help, width: u16, text: *std.ArrayList(u8)
         for (g.rows) |r| {
             const key = theme.width(r.key);
             const bold: Mark = .{ .bold = .{ 0, key } };
+            const about = b.source + r.key.len + (column - key);
             if (!beside) {
                 try b.line(0, &.{r.key}, bold);
+                b.source = about;
                 try b.wrapped(hang, w -| hang, r.about, .text);
                 continue;
             }
             var it: Lines = .{ .text = r.about, .cols = w - column };
             try b.line(0, &.{ r.key, try spaces(tmp, column - key), it.next() orelse "" }, bold);
-            while (it.next()) |piece| try b.line(column, &.{piece}, .{});
+            try b.rest(&it, about, column, .text);
         }
     }
     try b.line(0, &.{}, .{});
     try b.line(0, &.{words.panels.title}, .{ .role = .heading });
     try b.wrapped(0, w, words.panels.text, .text);
     try b.line(0, &.{}, .{});
+    const warning = b.source + kit.glyph.warn.len + 1;
     var it: Lines = .{ .text = words.warning, .cols = w -| hang };
     try b.line(0, &.{ kit.glyph.warn, " ", it.next() orelse "" }, .{ .role = .warning });
-    while (it.next()) |piece| try b.line(hang, &.{piece}, .{ .role = .warning });
+    try b.rest(&it, warning, hang, .warning);
 }
 
 fn spaces(a: A, n: u16) ![]const u8 {

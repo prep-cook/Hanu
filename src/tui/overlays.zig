@@ -482,9 +482,9 @@ fn layout(o: *O, width: u16) !void {
     if (o.kind == .help and o.help_width != width) {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(o.a);
+        const source = if (o.find.hit) |at| Help.sourceOffset(o.marks.items, at) else null;
         try Help.build(o.a, &o.strings().help, width, &text, &o.marks);
-        // The rows wrap anew: keep a find hit on its match, not its byte.
-        o.find.remap(o.body.text.items, text.items);
+        if (source) |at| o.find.remap(text.items, Help.displayOffset(o.marks.items, at));
         try o.body.replace(o.a, text.items);
         o.help_width = width;
     }
@@ -1760,9 +1760,31 @@ test "/help keeps a find hit on its match when a resize wraps the rows anew" {
         for (2..11) |y| shown = shown or std.mem.find(u8, try screenRow(a, w, @intCast(y)), words) != null;
         try t.expect(shown);
     }
-    // A query the new rows no longer hold as many times goes idle.
-    o.find.hit = o.body.text.items.len;
-    o.find.remap(o.body.text.items, "word");
+}
+
+test "/help keeps the PgUp hit when widening reveals an earlier empty draft" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    var o = O.help(a, &ui);
+    const needle = "empty draft";
+    for ([_]u16{ 47, 120 }) |cols| {
+        try o.render(a, try testScreen(a, cols, 12), ui.palette());
+        if (cols == 47) try lookup(&o, needle);
+        const text = o.body.text.items;
+        const pgup = std.mem.find(u8, text, "PgUp / Home").?;
+        try t.expectEqual(std.mem.findPos(u8, text, pgup, needle).?, o.find.hit.?);
+    }
+    // When the Alt+↑ hit splits, fall forward to PgUp.
+    _ = try o.key(.{ .codepoint = 'N' }, false);
+    try t.expectEqual(.found, o.find.status);
+    try o.render(a, try testScreen(a, 47, 12), ui.palette());
+    try t.expectEqual(std.mem.find(u8, o.body.text.items, needle).?, o.find.hit.?);
+    // Only Alt+↑ fits now. Don't jump backward when PgUp splits.
+    try o.render(a, try testScreen(a, 55, 12), ui.palette());
+    try t.expect(std.mem.find(u8, o.body.text.items, needle) != null);
     try t.expect(o.find.hit == null and o.find.status == .idle);
 }
 

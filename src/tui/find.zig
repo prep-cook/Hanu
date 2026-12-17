@@ -90,23 +90,11 @@ pub fn moved(f: *Find) void {
     f.status = .idle;
 }
 
-/// Keep the hit on the same match after `old` is laid out again as `new`:
-/// the match with as many matches before it. Without one the search is idle.
-pub fn remap(f: *Find, old: []const u8, new: []const u8) void {
-    const at = f.hit orelse return;
-    const q = &f.query;
-    var before: usize = 0;
-    var pos: usize = 0;
-    while (pos < at) : (before += 1) pos += 1 + (q.find(old[pos..@min(old.len, at + q.len - 1)], false) orelse break);
-    pos = 0;
-    while (q.find(new[pos..], false)) |i| : (before -= 1) {
-        if (before == 0) {
-            f.hit = pos + i;
-            return;
-        }
-        pos += i + 1;
-    }
-    f.moved();
+/// Keep the first match at or after the remapped byte, without wrapping.
+pub fn remap(f: *Find, text: []const u8, start: usize) void {
+    if (f.query.find(text[start..], false)) |i| {
+        f.hit = start + i;
+    } else f.moved();
 }
 
 /// Return true only for an accepted, nonempty query.
