@@ -62,11 +62,7 @@ const History = struct {
         const refs = row.refs();
         var restored = false;
         for (refs) |ref| {
-            const item = try h.producer.resolve(a, ref, blobs) orelse continue;
-            const replay = std.json.parseFromValueLeaky(Replay, a, item, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return error.PrivateHistoryMismatch,
-            };
+            const replay = try h.producer.replay(Replay, a, ref, blobs) orelse continue;
             if (refs.len != 1 or !eq(u8, replay.projection, try common.assistantDigest(a, text, calls))) return error.PrivateHistoryMismatch;
             for (replay.content) |block| {
                 if (block != .object) return error.PrivateHistoryMismatch;
@@ -91,7 +87,7 @@ const History = struct {
         switch (row.kind) {
             .background_result => return error.BackgroundReplayUnsupported,
             .user => try h.append(.user, .{ .text = try common.wireText(a, row.text orelse return error.InvalidRow) }),
-            .note => try h.append(.assistant, .{ .text = try a.print("[context note]\n{s}", .{try common.wireText(a, row.text orelse return error.InvalidRow)}) }),
+            .note => try h.append(.assistant, .{ .text = try common.noteText(a, row) }),
             .assistant => try h.assistant(row, blobs),
             .tool_output => {
                 const id = row.call_id orelse return error.InvalidRow;
@@ -104,7 +100,7 @@ const History = struct {
 };
 
 pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
-    if (in.running != null or in.live.len != 0 or in.starts.len != 0 or in.background.len != 0) return error.BackgroundReplayUnsupported;
+    try in.rejectBackground();
     if (in.effort) |effort| {
         if (eq(u8, effort, "none")) return error.MessagesUnsupportedEffortNone;
         if (eq(u8, effort, "minimal")) return error.MessagesUnsupportedEffortMinimal;
@@ -142,22 +138,13 @@ fn string(obj: Object, key: Text) !Text {
     return if (v == .string) v.string else error.UnexpectedToken;
 }
 
-fn count(obj: Object, key: Text) !?u64 {
-    return switch (obj.get(key) orelse return null) {
-        .null => null,
-        .integer => |n| std.math.cast(u64, n) orelse error.InvalidUsage,
-        .number_string => |n| std.fmt.parseInt(u64, n, 10) catch error.InvalidUsage,
-        else => error.InvalidUsage,
-    };
-}
-
 fn cacheWrites(obj: Object) !?u64 {
-    const total = try count(obj, "cache_creation_input_tokens");
+    const total = try common.count(obj, "cache_creation_input_tokens");
     if ((obj.get("cache_creation") orelse .null) == .null) return total;
     const tiers = try object(obj, "cache_creation");
     var sum: u64 = 0;
     for (tiers.keys()) |key| {
-        const tokens = try count(tiers, key) orelse return error.InvalidUsage;
+        const tokens = try common.count(tiers, key) orelse return error.InvalidUsage;
         sum = try std.math.add(u64, sum, tokens);
     }
     if (total != null and total != sum) return error.InvalidUsage;
@@ -174,7 +161,7 @@ const Counts = struct {
         if (value != .object) return error.InvalidUsage;
         const obj = value.object;
         inline for (@typeInfo(Counts).@"struct".field_names) |key| {
-            const n = if (comptime eq(u8, key, "cache_creation_input_tokens")) try cacheWrites(obj) else try count(obj, key);
+            const n = if (comptime eq(u8, key, "cache_creation_input_tokens")) try cacheWrites(obj) else try common.count(obj, key);
             if (n) |tokens| @field(counts, key) = @max(tokens, @field(counts, key) orelse 0);
         }
         const fresh = counts.input_tokens orelse return null;
@@ -256,11 +243,6 @@ pub const Stream = struct {
     pub fn partial(s: *const Stream) m.ModelTurn {
         if (s.reason == .refusal) return .{ .status = .incomplete };
         return .{ .status = .incomplete, .assistant_text = s.text.items, .tool_calls = s.calls.items };
-    }
-
-    fn markFinished(s: *Stream) void {
-        s.finished = true;
-        if (s.invalid_usage and (s.latest_usage catch null) == null) s.latest_usage = error.InvalidUsage;
     }
 
     fn usage(s: *Stream, obj: Object) void {
@@ -367,7 +349,7 @@ pub const Stream = struct {
     }
 
     fn done(s: *Stream) !common.Update {
-        s.markFinished();
+        common.markFinished(s);
         switch (s.reason orelse return error.InvalidFinish) {
             .refusal => return .{ .failed = .{ .incomplete = true, .code = .refusal, .status = 0 } },
             .end_turn, .stop_sequence => if (s.calls.items.len != 0) return error.InvalidFinish,
@@ -380,24 +362,16 @@ pub const Stream = struct {
         const report = (try s.latest_usage) orelse return error.MissingUsage;
         if (s.probe) return .{ .completed = .{ .model = .{}, .blobs = &.{}, .usage = report } };
         const a = s.arena;
-        const blobs = try a.alloc(m.context.ResolvedBlob, 1);
-        blobs[0] = try s.producer.bind(a, Replay{
+        return s.producer.complete(a, .{ .assistant_text = s.text.items, .tool_calls = s.calls.items }, report, Replay{
             .projection = try common.assistantDigest(a, s.text.items, s.calls.items),
             .content = s.content.items,
         });
-        const hashes = try a.alloc(m.BlobHash, 1);
-        hashes[0] = blobs[0].hash;
-        return .{ .completed = .{
-            .model = .{ .assistant_text = s.text.items, .tool_calls = s.calls.items, .opaque_blobs = hashes, .usage = report.snapshot() },
-            .blobs = blobs,
-            .usage = report,
-        } };
     }
 
     /// Tool previews are provisional until the matching stop reason and message_stop.
     pub fn feed(s: *Stream, frame: Frame) !common.Update {
         if (s.finished) return error.InvalidFinish;
-        errdefer s.markFinished();
+        errdefer common.markFinished(s);
         try common.countPayload(&s.bytes, frame.data.len);
         const tmp = s.scratch.allocator();
         defer _ = s.scratch.reset(.retain_capacity);
@@ -411,7 +385,7 @@ pub const Stream = struct {
             .@"error" => {
                 const detail = try object(p, "error");
                 const fault = Fault.classify(try string(detail, "type"));
-                s.markFinished();
+                common.markFinished(s);
                 return .{ .failed = .{
                     .code = fault.code,
                     .status = fault.status,
@@ -430,7 +404,7 @@ pub const Stream = struct {
                 s.phase = .blocks;
             },
             .content_block_start, .content_block_delta, .content_block_stop => {
-                if (s.phase != .blocks or try count(p, "index") != s.content.items.len) return error.InvalidBlock;
+                if (s.phase != .blocks or try common.count(p, "index") != s.content.items.len) return error.InvalidBlock;
                 switch (event) {
                     .content_block_start => return s.begin(frame.data),
                     .content_block_delta => return s.delta(try object(p, "delta")),

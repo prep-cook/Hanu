@@ -60,6 +60,8 @@ L0 defines Unicode space separators and single-line controls. Callers decide whi
 
 Within `hanu_store`, `session.zig` owns publication. `journal.zig` supplies framing and replay; `scan.zig` uses the same framing for read-only inventory and Stats. Only recovery repairs torn tails. Neither inventory nor archives imports the writer. See the [source layout](7-source-layout.md).
 
+`hanu_provider` imports only `std` and `hanu_model`. `zig build test-dag` compiles negative fixtures with the provider’s actual imports: importing `hanu_store`, `config` or a relative path outside `src/provider` must fail. Inside the module, catalog GETs and model requests share HTTP primitives. Neither depends on the other.
+
 ## Performance exception
 
 `L1 exec/sink.zig` is the only approved exception (`KEEP(perf-exemption)`). Foreground Bash uses one output pipe. Read it directly into the preview ring. Background tasks use `exec/archive.zig` without a ring. Streaming previews and truncated model output use the same collector. [§6.1](6-invariants.md#61-resource-limits) bounds only its payload, not all memory per call.

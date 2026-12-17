@@ -1,0 +1,248 @@
+const std = @import("std");
+const m = @import("hanu_model");
+const common = @import("common.zig");
+const seg = @import("segment.zig");
+const Exchange = @import("exchange.zig");
+const tr = @import("transport.zig");
+const Session = tr.Session;
+const Api = tr.Api;
+const Options = tr.Options;
+
+test "drop and cancellation retain only the latest valid stream usage" {
+    const t = std.testing;
+    const latest: common.Usage = .{ .input_tokens = 5, .output_tokens = 2, .reads = 3 };
+    for ([_]seg.Failure{ .{ .kind = .drop }, .{ .kind = .canceled } }) |why| {
+        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = t.allocator } }, .obs = .{}, .idle_timeout_ms = 1000 };
+        x.stream.responses.recordUsage(.{ .input_tokens = 5, .output_tokens = 0 });
+        x.stream.responses.recordUsage(latest);
+        x.stream.responses.recordUsage(.{ .input_tokens = 5, .output_tokens = 3, .total_tokens = 6 });
+        x.fail(why);
+        const f = x.result.?.failed;
+        try t.expectEqualDeep(why, f.why);
+        try t.expectEqualDeep(@as(?common.Usage, latest), try f.usage);
+        try t.expectEqualDeep(m.MeterSnapshot{}, f.partial.usage);
+    }
+}
+
+test "invalid stream usage alone leaves usage unknown on drop" {
+    const t = std.testing;
+    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = t.allocator } }, .obs = .{}, .idle_timeout_ms = 1000 };
+    x.stream.responses.recordUsage(.{ .input_tokens = std.math.maxInt(u64), .output_tokens = 1 });
+    x.fail(.{ .kind = .drop });
+    try t.expect(try x.result.?.failed.usage == null);
+}
+
+test "terminal failure usage replaces partial usage and survives teardown" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = ar.allocator() } }, .obs = .{}, .idle_timeout_ms = 1000 };
+    x.stream.responses.recordUsage(.{ .input_tokens = 5, .output_tokens = 1 });
+    try x.feedResponses(t.io,
+        \\{"type":"response.failed","response":{"usage":{"input_tokens":5,"output_tokens":4}}}
+    );
+    x.fail(.{ .kind = .canceled });
+    const f = x.result.?.failed;
+    try t.expectEqual(.remote, f.why.kind);
+    try t.expectEqual(4, (try f.usage).?.output_tokens);
+}
+
+test "invalid failed usage keeps the remote retry decision" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = ar.allocator() } }, .obs = .{}, .idle_timeout_ms = 1000 };
+    x.feedResponses(t.io,
+        \\{"type":"response.failed","status":429,"response":{"error":{"code":"rate_limit_exceeded"},"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":5}}}
+    ) catch x.fail(.{ .kind = .protocol });
+    const f = x.result.?.failed;
+    try t.expectEqual(.remote, f.why.kind);
+    try t.expectEqual(.rate_limit_exceeded, f.why.code);
+    try t.expectEqual(429, f.why.status);
+    var budget = seg.Budget.init(.sse);
+    try budget.issue(.{});
+    try t.expect(budget.failed(.{}, f.why, false, 0) == .retry);
+    try t.expectError(error.InvalidUsage, f.usage);
+}
+
+test "terminal completion survives a retryable teardown error" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = ar.allocator() } }, .obs = .{}, .idle_timeout_ms = 1000 };
+    x.stream.responses.recordUsage(.{ .input_tokens = 1, .output_tokens = 0 });
+    try x.feedResponses(t.io,
+        \\{"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1}}}
+    );
+    x.fail(.{ .kind = .drop });
+    try t.expect(x.result.? == .complete);
+    try t.expectEqual(2, x.result.?.complete.usage.?.input_tokens);
+    try t.expectEqualDeep(x.result.?.complete.usage, try x.stream.responses.latest_usage);
+}
+
+test "SSE and WebSocket errors redact gateway keys and headers" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    for ([_]Api{ .responses, .{ .chat_completions = .glm }, .responses }, [_]seg.Mode{ .sse, .sse, .ws }) |api, mode| {
+        var session = try Session.init(t.allocator, t.io, .{
+            .url = if (api == .responses) "https://example.com/responses" else "https://example.com/chat/completions",
+            .key = "test-secret",
+            .headers = &.{.{ .name = "X-Proxy", .value = "proxy-value" }},
+            .api = api,
+            .mode = mode,
+        });
+        defer session.deinit();
+        const req = try session.prepare(ar.allocator(), try session.budget(true, "alias"), .{ .model = "alias" });
+        var x: Exchange = .{ .stream = req.stream, .obs = .{}, .idle_timeout_ms = 1000 };
+        const data =
+            \\{"type":"error","status":400,"error":{"message":"invalid test-secret proxy-value"}}
+        ;
+        if (mode == .ws) try x.feedResponses(t.io, data) else try x.feedSse(t.io, .{ .event = null, .data = data });
+        var buf: [256]u8 = undefined;
+        try t.expect(std.mem.eql(u8, "http 400: invalid [redacted] [redacted]", try x.result.?.failed.why.describe(&buf, false)));
+    }
+}
+
+test "Chat drains all sealed calls before DONE over SSE" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const opts: Options = .{
+        .url = "https://example.com/chat/completions",
+        .key = "key",
+        .api = .{ .chat_completions = .glm },
+        .mode = .sse,
+    };
+    try t.expect(!opts.supportsBackground());
+    var session = try Session.init(t.allocator, t.io, opts);
+    defer session.deinit();
+    const b = try session.budget(true, "alias");
+    try t.expectEqual(.sse, b.mode);
+    try t.expectEqual(.sse, b.wire);
+    try t.expect(session.prefix(b) == null);
+    const req = try session.prepare(ar.allocator(), b, .{ .model = "alias" });
+    const Recorder = struct {
+        calls: [2][]const u8 = undefined,
+        count: usize = 0,
+        fn notify(ptr: *anyopaque, n: common.Notice) void {
+            const r: *@This() = @ptrCast(@alignCast(ptr));
+            r.calls[r.count] = n.ready.call_id;
+            r.count += 1;
+        }
+    };
+    var recorder: Recorder = .{};
+    var x: Exchange = .{ .stream = req.stream, .obs = .{ .ptr = &recorder, .notify = Recorder.notify }, .idle_timeout_ms = 1000 };
+    try x.feedSse(t.io, .{ .event = "message", .data =
+        \\{"id":"c","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"bash","arguments":"{\"command\":\"pwd\"}"}},{"index":0,"id":"a","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}
+    });
+    try t.expectEqual(2, recorder.count);
+    try t.expectEqualStrings("a", recorder.calls[0]);
+    try t.expectEqualStrings("b", recorder.calls[1]);
+    try t.expect(x.result == null);
+    try x.feedSse(t.io, .{ .event = null, .data = "[DONE]" });
+    try t.expectEqual(2, recorder.count);
+    try t.expectEqual(2, x.result.?.complete.model.tool_calls.len);
+}
+
+test "Messages stream overload retains usage and only a redacted excerpt" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const opts: Options = .{ .url = "https://example.com/v1/messages", .key = "test-secret", .headers = &.{.{ .name = "X-Proxy", .value = "proxy-value" }}, .api = .messages, .mode = .sse };
+    try t.expect(!opts.supportsBackground() and opts.api.billsWrites());
+    var session = try Session.init(t.allocator, t.io, opts);
+    defer session.deinit();
+    const req = try session.prepare(ar.allocator(), try session.budget(true, "alias"), .{ .model = "alias" });
+    var x: Exchange = .{ .stream = req.stream, .obs = .{}, .idle_timeout_ms = 1000 };
+    try x.feedSse(t.io, .{ .event = "message_start", .data =
+        \\{"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}}
+    });
+    try x.feedSse(t.io, .{ .event = "error", .data =
+        \\{"type":"error","error":{"type":"overloaded_error","message":"busy test-secret proxy-value"},"request_id":"private"}
+    });
+    const f = x.result.?.failed;
+    try t.expectEqual(.remote, f.why.kind);
+    try t.expectEqual(.overloaded, f.why.code);
+    try t.expectEqual(10, (try f.usage).?.input_tokens);
+    var buf: [256]u8 = undefined;
+    try t.expect(std.mem.eql(u8, "http 529: busy [redacted] [redacted]", try f.why.describe(&buf, false)));
+}
+
+test "Session.init rejects keys over 8192 bytes and accepts empty key for offline use" {
+    const t = std.testing;
+    var offline = try Session.init(t.allocator, t.io, .{ .url = "http://fixture.invalid", .key = "" });
+    defer offline.deinit();
+    var max_key = try Session.init(t.allocator, t.io, .{ .url = "https://example.com/v1/responses", .key = &@as([8192]u8, @splat('x')) });
+    defer max_key.deinit();
+    try t.expectError(error.InvalidCredential, Session.init(t.allocator, t.io, .{
+        .url = "https://example.com/v1/responses",
+        .key = &@as([8193]u8, @splat('x')),
+    }));
+    try t.expectError(error.InvalidCredential, Session.init(t.allocator, t.io, .{
+        .url = "https://example.com/v1/responses",
+        .key = "bad key",
+    }));
+}
+
+test "Messages Exchange keeps invalid usage null on unfinished drop and preserves InvalidUsage on SSE error" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const opts: Options = .{ .url = "https://example.com/v1/messages", .key = "key", .api = .messages, .mode = .sse };
+    var session = try Session.init(t.allocator, t.io, opts);
+    defer session.deinit();
+    const bad_start =
+        \\{"type":"message_start","message":{"usage":{"input_tokens":-1,"output_tokens":1}}}
+    ;
+    const req1 = try session.prepare(ar.allocator(), try session.budget(true, "alias"), .{ .model = "alias" });
+    var dropped: Exchange = .{ .stream = req1.stream, .obs = .{}, .idle_timeout_ms = 1000 };
+    try dropped.feedSse(t.io, .{ .event = "message_start", .data = bad_start });
+    dropped.fail(.{ .kind = .drop });
+    try t.expect(!dropped.stream.messages.finished);
+    try t.expect(try dropped.result.?.failed.usage == null);
+
+    const req2 = try session.prepare(ar.allocator(), try session.budget(true, "alias"), .{ .model = "alias" });
+    var errored: Exchange = .{ .stream = req2.stream, .obs = .{}, .idle_timeout_ms = 1000 };
+    try errored.feedSse(t.io, .{ .event = "message_start", .data = bad_start });
+    try errored.feedSse(t.io, .{ .event = "error", .data =
+        \\{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}
+    });
+    const f = errored.result.?.failed;
+    try t.expectEqual(.remote, f.why.kind);
+    try t.expectEqual(.rate_limit_exceeded, f.why.code);
+    try t.expectEqual(429, f.why.status);
+    try t.expectError(error.InvalidUsage, f.usage);
+}
+
+test "gateway headers keep one User-Agent slot and separate Messages auth from Bearer" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const extra = [_]std.http.Header{ .{ .name = "user-AGENT", .value = "custom" }, .{ .name = "X-Proxy", .value = "local" } };
+    for ([_]Api{ .responses, .{ .chat_completions = .kimi }, .messages }) |api| {
+        var headers: std.ArrayList(std.http.Header) = .empty;
+        try t.expectEqualStrings("custom", try api.appendHeaders(ar.allocator(), &headers, "fixture", &extra, "default"));
+        try t.expectEqualDeep(extra[1], headers.items[0]);
+        if (api == .messages) {
+            try t.expectEqualDeep(@as([]const std.http.Header, &.{
+                .{ .name = "x-api-key", .value = "fixture" },
+                .{ .name = "anthropic-version", .value = "2023-06-01" },
+            }), headers.items[1..]);
+        } else try t.expectEqualDeep(@as([]const std.http.Header, &.{.{ .name = "Authorization", .value = "Bearer fixture" }}), headers.items[1..]);
+    }
+}
+
+test "HTTP heads require identity bodies and expose each Retry-After including invalid duplicates" {
+    const t = std.testing;
+    const http = @import("http.zig");
+    const head = try std.http.Client.Response.Head.parse("HTTP/1.1 429 Too Many Requests\r\nContent-Type: Application/JSON ; charset=utf-8\r\nRetry-After: 30\r\nretry-after: broken\r\n\r\n");
+    try t.expect(http.isContentType(head, "application/json"));
+    try t.expect(!http.isContentType(head, "text/event-stream"));
+    var it = head.iterateHeaders();
+    try t.expectEqual(2500, http.nextRetryAfter(&it, t.io, 2500).?.ms.?);
+    try t.expect(http.nextRetryAfter(&it, t.io, 2500).?.ms == null);
+    try t.expect(http.nextRetryAfter(&it, t.io, 2500) == null);
+    const zipped = try std.http.Client.Response.Head.parse("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\n\r\n");
+    try t.expect(!http.isContentType(zipped, "text/event-stream"));
+}

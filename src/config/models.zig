@@ -691,7 +691,7 @@ fn plan(a: A, in: Input, g: cache.Gateway, aa: cache.Analysis, now: i64, blocked
     };
 }
 
-pub fn collect(a: A, io: Io, in: Input) !Result {
+pub fn collect(gpa: A, a: A, io: Io, in: Input) !Result {
     const q = in.query;
     const key = try cache.baseKey(a, in.base);
     var tx: cache.Transaction = .{};
@@ -718,7 +718,7 @@ pub fn collect(a: A, io: Io, in: Input) !Result {
     if (gateway == .get) {
         config.auth.warnHttp(in.base, in.gateway_key, in.headers);
         var failure: catalog.Failure = .{};
-        if (catalog.gateway(a, io, in.base, q.id, .{ .api = in.api, .key = in.gateway_key, .headers = in.headers }, in.user_agent, &failure)) |rows| {
+        if (catalog.gateway(gpa, a, io, in.base, q.id, .{ .api = in.api, .key = in.gateway_key, .headers = in.headers }, in.user_agent, &failure)) |rows| {
             const at = seconds(io);
             if (q.id != null) try g.upsert(a, rows[0], at) else g = .{ .base_key = key, .list = .{ .fetched_at = at, .rows = rows } };
             g.reason = null;
@@ -741,7 +741,7 @@ pub fn collect(a: A, io: Io, in: Input) !Result {
     var ar = work.aa.reason();
     if (work.aa == .get) {
         var failure: catalog.Failure = .{};
-        if (catalog.artificialAnalysis(a, io, in.aa_url, in.aa_key, in.user_agent, &failure)) |data| {
+        if (catalog.artificialAnalysis(gpa, a, io, in.aa_url, in.aa_key, in.user_agent, &failure)) |data| {
             aa.* = .{ .fetched_at = seconds(io), .variants = data.variants, .pages = data.pages };
         } else |err| {
             if (err == error.Canceled or err == error.OutOfMemory) return err;
@@ -766,6 +766,7 @@ pub fn collect(a: A, io: Io, in: Input) !Result {
 pub const Freshness = struct { gateway: cache.Status, aa: cache.Status };
 
 pub const Report = struct {
+    arena: std.heap.ArenaAllocator,
     query: ?Text,
     rows: []const Row,
     sources: Freshness,
@@ -801,8 +802,12 @@ pub const Report = struct {
     }
 };
 
-pub fn report(a: A, io: Io, cfg: config.Config, env: *const std.process.Environ.Map, q: Query, user_agent: Text, lookup: ?config.auth.Lookup) !Report {
-    const res = try collect(a, io, .{
+/// Borrows cfg and q. Release the collected rows with report.arena.deinit().
+pub fn report(gpa: A, io: Io, cfg: config.Config, env: *const std.process.Environ.Map, q: Query, user_agent: Text, lookup: ?config.auth.Lookup) !Report {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    const res = try collect(gpa, a, io, .{
         .path = cfg.cache_dir,
         .base = cfg.urls.base,
         .api = cfg.api,
@@ -825,7 +830,7 @@ pub fn report(a: A, io: Io, cfg: config.Config, env: *const std.process.Environ.
         "ModelNotFound"
     else
         "MissingCredential";
-    return .{ .query = q.id, .rows = rows, .sources = sources, .warnings = res.warnings, .problem = problem };
+    return .{ .arena = arena, .query = q.id, .rows = rows, .sources = sources, .warnings = res.warnings, .problem = problem };
 }
 
 test "AA exact families, non-reasoning alias, conflicts, duplicates and support" {

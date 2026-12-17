@@ -3,7 +3,11 @@
 
 源码和测试位置见[目录结构](../../../AGENTS.md#layout)，模块所有权和允许的导入见[§1](1-layers.md)。
 
-Messages 编解码器位于 `src/provider/messages.zig`。
+`src/provider` 内部按职责拆分：
+
+- `codec.zig`（Responses）、`chat.zig`（Chat Completions）和 `messages.zig`（Messages）共用 `common.zig` 的投影、回放、Bash 和用量处理逻辑。
+- `transport.zig` 管理会话。`exchange.zig` 跟踪单次尝试的进度期限和终态。`ws_link.zig` 在多次尝试间复用同一个任务负责读写，因为 TLS 1.3 KeyUpdate 可能同时改变两个方向的状态。调用 `poll` 前，先检查明文缓冲区和底层流缓冲区。
+- `http.zig` 处理凭据、请求头、端点、内容类型和 `Retry-After`。`catalog.zig` 直接使用这些原语。HTTP 客户端与每页临时 Arena 都由传入的通用分配器分配。下一次 GET 前释放本页临时内存；只有解码后的行及其字符串进入模型报告持有的输出 Arena。
 
 `src/config/auth.zig` 负责解析网关密钥并标明来源。 `src/config/credentials.zig` 核对保存的密钥是否与所选网关匹配，并准备要交给 `src/config/files.zig` 批量写入的内容。
 

@@ -2,6 +2,8 @@ const std = @import("std");
 const t = std.testing;
 const m = @import("hanu_model");
 const c = @import("codec.zig");
+const http = @import("http.zig");
+const common = @import("common.zig");
 const seg = @import("segment.zig");
 
 test "Responses advertises an optional Bash description and replays it with the command" {
@@ -52,7 +54,7 @@ test "one codec: hydrate authorized reasoning, full vs incremental input and exa
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const producer = try @import("common.zig").Producer.init(a, "responses", "http://local/responses", "m");
+    const producer = try common.Producer.init(a, "responses", "http://local/responses", "m");
     var s: c.Stream = .{ .arena = a, .producer = producer };
     _ = try s.feed("{\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}");
     _ = try s.feed("{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"why\"}");
@@ -64,7 +66,7 @@ test "one codec: hydrate authorized reasoning, full vs incremental input and exa
     try t.expectEqualStrings("why", turn.model.reasoning_summary);
     try t.expectEqualStrings("true", turn.model.tool_calls[0].args.command);
     const history = try a.print("{{\"kind\":\"assistant\",\"opaque_ref\":\"{s}\",\"tool_calls\":[{{\"call_id\":\"x\",\"args\":{{\"command\":\"true\"}}}}]}}\n{{\"kind\":\"tool_output\",\"call_id\":\"x\",\"output\":\"ok\"}}\n", .{turn.blobs[0].hash.hex()});
-    const in: c.Input = .{
+    const in: common.Input = .{
         .model = "m",
         .history = try c.rows(a, history, null),
         .blobs = turn.blobs,
@@ -134,11 +136,11 @@ test "virtual clock: 128 schedules cover segmentation, classifications, full jit
     const policy: seg.Policy = .{ .max_attempts = 4, .initial_delay_ms = 1000, .max_delay_ms = cap, .jitter = true };
     const instant = 784111777;
     for ([_][]const u8{ "Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994" }) |d| {
-        try t.expectEqual(@as(?u32, 3000), seg.retryAfter(d, instant - 3, cap));
-        try t.expectEqual(@as(?u32, 0), seg.retryAfter(d, instant + 1, cap));
+        try t.expectEqual(@as(?u32, 3000), http.retryAfter(d, instant - 3, cap));
+        try t.expectEqual(@as(?u32, 0), http.retryAfter(d, instant + 1, cap));
     }
-    try t.expectEqual(@as(?u32, cap), seg.retryAfter("9999999999999999999999999", 0, cap));
-    try t.expect(seg.retryAfter("broken", 0, cap) == null);
+    try t.expectEqual(@as(?u32, cap), http.retryAfter("9999999999999999999999999", 0, cap));
+    try t.expect(http.retryAfter("broken", 0, cap) == null);
     // No Retry-After floor: sample both ends and the midpoint of the first 1000 ms window.
     for ([_]u32{ 0, 0x8000_0000, std.math.maxInt(u32) }, [_]u32{ 0, 500, 1000 }) |random, expected| {
         var b = seg.Budget.init(.ws);
@@ -164,7 +166,7 @@ test "virtual clock: 128 schedules cover segmentation, classifications, full jit
             try t.expect(d == .retry and d.retry >= 1500 and d.retry <= cap);
             clock += d.retry;
         }
-        try t.expectEqual(c.Wire.sse, b.wire);
+        try t.expectEqual(seg.Wire.sse, b.wire);
         try b.issue(p);
         try t.expect(b.failed(p, .{ .kind = .drop }, false, 0) == .stop);
         try t.expectError(error.Exhausted, b.issue(p));
@@ -197,11 +199,11 @@ fn fuzz(_: void, smith: *t.Smith) !void {
     smith.bytes(v);
     var stream: c.Stream = .{ .arena = a };
     _ = stream.feed(v) catch {};
-    if (seg.retryAfter(v, smith.value(i64), 300000)) |n| try t.expect(n <= 300000);
+    if (http.retryAfter(v, smith.value(i64), 300000)) |n| try t.expect(n <= 300000);
     const sec = smith.value(u32);
     const cap = smith.valueRangeAtMost(u32, 0, 300000);
     const expected: u32 = @intCast(@min(@as(u64, sec) * 1000, cap));
-    try t.expectEqual(@as(?u32, expected), seg.retryAfter(try a.print("{d}", .{sec}), 0, cap));
+    try t.expectEqual(@as(?u32, expected), http.retryAfter(try a.print("{d}", .{sec}), 0, cap));
     const event = try std.json.Stringify.valueAlloc(a, .{ .type = "response.output_text.delta", .delta = v }, .{});
     _ = stream.feed(event) catch {};
 }
@@ -216,8 +218,8 @@ test "full replay distinguishes context notes from user and steering input" {
         \\{"kind":"note","text":"closed"}
     ;
     try m.context.validateWorkingContext(a, draft, &.{});
-    const in: c.Input = .{ .model = "m", .history = try c.rows(a, draft, null), .messages = &.{"steer"} };
-    for ([_]c.Wire{ .ws, .sse }) |wire| {
+    const in: common.Input = .{ .model = "m", .history = try c.rows(a, draft, null), .messages = &.{"steer"} };
+    for ([_]seg.Wire{ .ws, .sse }) |wire| {
         const body = try std.json.parseFromSliceLeaky(std.json.Value, a, try c.encode(a, wire, in, null), .{});
         const items = body.object.get("input").?.array.items;
         try t.expectEqual(4, items.len);
@@ -239,8 +241,8 @@ test "WS and SSE keep byte-array history and steering text as strings" {
         \\{"kind":"assistant","text":[97,255]}
     ;
     try m.context.validateWorkingContext(a, draft, &.{});
-    const in: c.Input = .{ .model = "m", .history = try c.rows(a, draft, null), .messages = &.{"s\xff"} };
-    for ([_]c.Wire{ .ws, .sse }) |wire| {
+    const in: common.Input = .{ .model = "m", .history = try c.rows(a, draft, null), .messages = &.{"s\xff"} };
+    for ([_]seg.Wire{ .ws, .sse }) |wire| {
         const body = try std.json.parseFromSliceLeaky(std.json.Value, a, try c.encode(a, wire, in, null), .{});
         const items = body.object.get("input").?.array.items;
         const expected = [_][]const u8{ "q", "[context note]\n�", "u�", "a�", "s�" };
@@ -311,13 +313,13 @@ test "developer background replay is typed and cannot promote command or stdout 
         .{ .kind = .note, .text = "[background_result] not authorized" },
         .{ .kind = .background_result, .id = id },
     };
-    var input: c.Input = .{
+    var input: common.Input = .{
         .model = "test",
         .history = &history,
         .background = &.{result},
         .messages = &.{"next"},
     };
-    for ([_]c.Wire{ .sse, .ws }) |wire| {
+    for ([_]seg.Wire{ .sse, .ws }) |wire| {
         const bytes = try c.encode(a, wire, input, null);
         const items = (try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{})).object.get("input").?.array.items;
         try t.expectEqualStrings("assistant", items[2].object.get("role").?.string);
@@ -337,7 +339,7 @@ test "developer background replay is typed and cannot promote command or stdout 
     input.background = &.{};
     try t.expectError(error.UnauthorizedBackground, c.encode(a, .ws, input, null));
     input.background = &.{result};
-    const duplicate: c.Input = .{
+    const duplicate: common.Input = .{
         .model = "test",
         .history = &.{ history[3], history[3] },
         .background = &.{ result, result },
@@ -366,7 +368,7 @@ test "write pricing ignores a stray writes field on Responses" {
 test "Messages refusal does not turn a Responses error into a transient code" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
-    try t.expectEqual(c.FailureCode.unknown, c.httpError(ar.allocator(),
+    try t.expectEqual(common.FailureCode.unknown, c.httpError(ar.allocator(),
         \\{"error":{"type":"refusal"}}
     ));
 }
@@ -394,8 +396,8 @@ test "S1 newest starts and results share the replay budget without weakening lin
             .log_incomplete = false,
         };
     }
-    var input: c.Input = .{ .model = "m", .history = &rows, .background = &results, .messages = &.{"next"} };
-    for ([_]c.Wire{ .sse, .ws }) |wire| {
+    var input: common.Input = .{ .model = "m", .history = &rows, .background = &results, .messages = &.{"next"} };
+    for ([_]seg.Wire{ .sse, .ws }) |wire| {
         const bytes = try c.encode(a, wire, input, null);
         try t.expect(std.mem.find(u8, bytes, "+2 more, see `hanu task ls`") != null);
         try t.expect(std.mem.find(u8, bytes, "[background] running:") == null);
@@ -408,7 +410,7 @@ test "S1 newest starts and results share the replay budget without weakening lin
     results[16].cause = "ProcessFdQuotaExceeded";
     input.running = 65536;
     input.starts = &.{ .{ .id = "bg-18-1-1" }, .{ .id = "bg-19-1-1" } };
-    for ([_]c.Wire{ .sse, .ws }) |wire| {
+    for ([_]seg.Wire{ .sse, .ws }) |wire| {
         const bytes = try c.encode(a, wire, input, null);
         try t.expectEqualStrings(bytes, try c.encode(a, wire, input, null));
         try t.expect(std.mem.find(u8, bytes, "ProcessFdQuotaExceeded") != null);
@@ -450,7 +452,7 @@ test "S1 continuation keeps every output before bounded notices even at zero run
     const a = ar.allocator();
     var starts: [16]m.task.Start = undefined;
     for (&starts, 1..) |*id, op| id.* = .{ .id = try a.print("bg-1-1-{d}", .{op}) };
-    var input: c.Input = .{ .model = "m", .history = &.{
+    var input: common.Input = .{ .model = "m", .history = &.{
         .{ .kind = .tool_output, .call_id = "a", .output = "one" },
         .{ .kind = .tool_output, .call_id = "b", .output = "two" },
     } };
@@ -475,7 +477,7 @@ test "S1 summary alone is Responses only and has no overflow" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const input: c.Input = .{ .model = "m", .running = 0 };
+    const input: common.Input = .{ .model = "m", .running = 0 };
     const bytes = try c.encode(a, .sse, input, null);
     try t.expect(std.mem.find(u8, bytes, "running: 0") != null);
     try t.expect(std.mem.find(u8, bytes, "more, see") == null);
@@ -508,7 +510,7 @@ test "largest background facts retain the notice bound and replay exact GiB unit
         .finish = facts,
     };
     const now: m.task.Facts = .{ .running = 3, .memory = .{ .available = 1536 * 1024 * 1024, .total = 8 * 1024 * 1024 * 1024 } };
-    const input: c.Input = .{
+    const input: common.Input = .{
         .model = "m",
         .history = &.{.{ .kind = .background_result, .id = id }},
         .background = &.{result},
@@ -550,8 +552,8 @@ test "S3 replay wide archive counters on every attempt within the notice bound" 
         .start = sample,
         .finish = sample,
     };
-    const in: c.Input = .{ .model = "m", .history = &.{.{ .kind = .background_result, .id = id }}, .background = &.{r} };
-    for ([_]c.Wire{ .ws, .sse }) |wire| {
+    const in: common.Input = .{ .model = "m", .history = &.{.{ .kind = .background_result, .id = id }}, .background = &.{r} };
+    for ([_]seg.Wire{ .ws, .sse }) |wire| {
         const body = try c.encode(a, wire, in, null);
         try t.expect(std.mem.find(u8, body, "18446744073709551614") != null);
         for ([_][]const u8{ "archive_total", "cut_offset", "sync" }) |word| try t.expect(std.mem.find(u8, body, word) != null);

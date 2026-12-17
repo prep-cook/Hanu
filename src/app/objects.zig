@@ -354,7 +354,8 @@ fn writeBenchmarks(w: *Writer, row: config.models.Row) !void {
 fn model(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     const a = cx.arena;
     const cfg = try config.resolve(a, cx.io, cx.project, cx.env, args.flags, .{ .purpose = .models, .catalog_id = args.query.id, .diagnostic = cx.config_diagnostic });
-    const r = try config.models.report(a, cx.io, cfg, cx.env, args.query, cli.user_agent, null);
+    const r = try config.models.report(cx.gpa, cx.io, cfg, cx.env, args.query, cli.user_agent, null);
+    defer r.arena.deinit();
     const json = (args.format orelse .table) == .json;
     if (json and args.columns.len == 0) {
         try r.writeJson(cx.out, r.rows);

@@ -5,6 +5,26 @@ const A = std.mem.Allocator;
 const Blob = m.context.ResolvedBlob;
 const eq = std.mem.eql;
 
+pub const Profile = enum { deepseek, glm, kimi };
+
+pub fn field(v: std.json.Value, key: []const u8) std.json.Value {
+    if (v != .object) return .null;
+    return v.object.get(key) orelse .null;
+}
+
+pub fn tokenCount(value: std.json.Value) !u64 {
+    return switch (value) {
+        .integer => |n| std.math.cast(u64, n) orelse error.InvalidUsage,
+        .number_string => |n| std.fmt.parseInt(u64, n, 10) catch error.InvalidUsage,
+        else => error.InvalidUsage,
+    };
+}
+
+pub fn count(obj: std.json.ObjectMap, key: []const u8) !?u64 {
+    const value = obj.get(key) orelse return null;
+    return if (value == .null) null else try tokenCount(value);
+}
+
 pub const Usage = struct {
     input_tokens: u64,
     output_tokens: u64,
@@ -44,6 +64,10 @@ pub const Input = struct {
     cache_key: ?[]const u8 = null,
     effort: ?[]const u8 = null,
     store: bool = false,
+
+    pub fn rejectBackground(in: Input) !void {
+        if (in.running != null or in.live.len != 0 or in.starts.len != 0 or in.background.len != 0) return error.BackgroundReplayUnsupported;
+    }
 };
 
 pub const FailureCode = enum {
@@ -91,10 +115,7 @@ pub const Excerpt = struct {
         const root = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .parse_numbers = false, .duplicate_field_behavior = .use_first }) catch {
             return fromText(body[0 .. std.mem.findAny(u8, body, "\r\n") orelse body.len], secrets);
         };
-        if (root != .object) return .{};
-        const fault = root.object.get("error") orelse return .{};
-        if (fault != .object) return .{};
-        return fromMessage(fault.object.get("message") orelse .null, secrets);
+        return fromMessage(field(field(root, "error"), "message"), secrets);
     }
 
     pub fn fromMessage(message: std.json.Value, secrets: Secrets) Excerpt {
@@ -143,12 +164,28 @@ pub const Complete = struct {
     blobs: []const m.context.ResolvedBlob,
     /// Null means no valid report, not a report of zero tokens.
     usage: ?Usage,
+
+    pub fn init(a: A, model: m.ModelTurn, blobs: []const Blob, usage: ?Usage) !Complete {
+        const hashes = try a.alloc(m.BlobHash, blobs.len);
+        for (hashes, blobs) |*h, b| h.* = b.hash;
+        var turn = model;
+        turn.opaque_blobs = hashes;
+        if (usage) |u| turn.usage = u.snapshot();
+        return .{ .model = turn, .blobs = blobs, .usage = usage };
+    }
 };
 pub const Notice = union(enum) { text: []const u8, reasoning: []const u8, ready: m.Call };
 // Invalid usage affects accounting, not the provider's failure or retry decision.
 pub const FailedUsage = error{InvalidUsage}!?Usage;
 
 pub const Update = union(enum) { ignored, none, notice: Notice, completed: Complete, failed: struct { code: FailureCode, status: u16, incomplete: bool, excerpt: Excerpt = .{} } };
+
+// Chat and Messages can see multiple reports. An invalid one without a
+// valid predecessor means unknown on a drop, but InvalidUsage at the terminal.
+pub fn markFinished(stream: anytype) void {
+    stream.finished = true;
+    if (stream.invalid_usage and (stream.latest_usage catch null) == null) stream.latest_usage = error.InvalidUsage;
+}
 
 pub const item_limit = 1024;
 
@@ -182,6 +219,10 @@ pub const ArgSchema = .{
 pub fn wireText(a: A, bytes: []const u8) ![]const u8 {
     if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
     return a.print("{f}", .{std.unicode.fmtUtf8(bytes)});
+}
+
+pub fn noteText(a: A, row: m.context.Row) ![]const u8 {
+    return a.print("[context note]\n{s}", .{try wireText(a, row.text orelse return error.InvalidRow)});
 }
 
 pub fn rows(a: A, bytes: []const u8, tail: ?usize) ![]const m.context.Row {
@@ -256,6 +297,21 @@ pub const Producer = struct {
             .item = item,
         }, .{ .emit_null_optional_fields = false });
         return .{ .hash = m.BlobHash.of(bytes), .bytes = bytes };
+    }
+
+    /// Chat and Messages seal one replay blob for the entire assistant turn.
+    pub fn complete(p: Producer, a: A, model: m.ModelTurn, usage: ?Usage, item: anytype) !Update {
+        const blobs = try a.alloc(Blob, 1);
+        blobs[0] = try p.bind(a, item);
+        return .{ .completed = try Complete.init(a, model, blobs, usage) };
+    }
+
+    pub fn replay(p: Producer, comptime T: type, a: A, ref: []const u8, blobs: []const Blob) !?T {
+        const item = try p.resolve(a, ref, blobs) orelse return null;
+        return std.json.parseFromValueLeaky(T, a, item, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.PrivateHistoryMismatch,
+        };
     }
 
     /// A foreign item stays in the session but does not enter this request.

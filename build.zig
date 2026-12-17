@@ -72,6 +72,9 @@ pub fn build(b: *Build) void {
     forbidden(b, dag, exec, "src/exec/deny_store.zig", "no module named 'hanu_store' available within module 'root'");
     forbidden(b, dag, exec, "src/exec/deny_config.zig", "no module named 'config' available within module 'root'");
     forbidden(b, dag, exec, "src/exec/deny_relative.zig", "import of file outside module path");
+    forbidden(b, dag, provider, "src/provider/deny_store.zig", "no module named 'hanu_store' available within module 'root'");
+    forbidden(b, dag, provider, "src/provider/deny_config.zig", "no module named 'config' available within module 'root'");
+    forbidden(b, dag, provider, "src/provider/deny_relative.zig", "import of file outside module path");
     forbidden(b, dag, mcp, "src/mcp/deny_config.zig", "no module named 'config' available within module 'root'");
     forbidden(b, dag, mcp, "src/mcp/deny_provider.zig", "no module named 'hanu_provider' available within module 'root'");
     forbidden(b, dag, mcp, "src/mcp/deny_relative.zig", "import of file outside module path");

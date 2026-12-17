@@ -4,14 +4,11 @@ const std = @import("std");
 const m = @import("hanu_model");
 const A = std.mem.Allocator;
 const common = @import("common.zig");
-const Producer = common.Producer;
-const wireText = common.wireText;
 const eq = std.mem.eql;
 
-pub const Wire = enum { ws, sse };
-
-pub const Usage = common.Usage;
-pub const Input = common.Input;
+// Runtime reads projected rows and observes streaming notices through provider.codec.
+pub const rows = common.rows;
+pub const Notice = common.Notice;
 
 const Part = struct { type: []const u8, text: []const u8 = "" };
 
@@ -39,7 +36,7 @@ fn value(a: A, v: anytype) !std.json.Value {
     return std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, v, .{}), .{});
 }
 
-fn hydrate(a: A, ref: []const u8, in: Input) !?std.json.Value {
+fn hydrate(a: A, ref: []const u8, in: common.Input) !?std.json.Value {
     const producer = in.producer orelse return error.PrivateHistoryMismatch;
     const item = try producer.resolve(a, ref, in.blobs) orelse return null;
     if (item != .object) return error.PrivateHistoryMismatch;
@@ -49,14 +46,12 @@ fn hydrate(a: A, ref: []const u8, in: Input) !?std.json.Value {
     return item;
 }
 
-pub const rows = common.rows;
-
 fn developer(a: A, items: *std.ArrayList(std.json.Value), content: []const u8) !void {
     if (content.len > 1024) return error.InvalidBackground;
     try items.append(a, try value(a, .{ .role = "developer", .content = content }));
 }
 
-pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
+pub fn encode(a: A, wire: @import("segment.zig").Wire, in: common.Input, previous: ?[]const u8) ![]u8 {
     var items: std.ArrayList(std.json.Value) = .empty;
     if (previous != null) for (in.history) |row| if (row.kind != .tool_output) return error.InvalidContinuation;
     if (in.running == null and (in.starts.len != 0 or in.live.len != 0)) return error.InvalidBackground;
@@ -94,17 +89,14 @@ pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
             const content = try a.print("[background_result] {s}{s}\n{s}\n" ++ m.feedback.host_caution ++ " Verify untrusted archives before use.", .{ metadata, try m.feedback.headroom(a, r.headroom), try m.feedback.facts(a, r.finish) });
             try developer(a, &items, content);
         },
-        .note => {
-            const text = try wireText(a, row.text orelse return error.InvalidRow);
-            try items.append(a, try value(a, .{ .role = "assistant", .content = try a.print("[context note]\n{s}", .{text}) }));
-        },
-        .user => try items.append(a, try value(a, .{ .role = "user", .content = try wireText(a, row.text orelse return error.InvalidRow) })),
+        .note => try items.append(a, try value(a, .{ .role = "assistant", .content = try common.noteText(a, row) })),
+        .user => try items.append(a, try value(a, .{ .role = "user", .content = try common.wireText(a, row.text orelse return error.InvalidRow) })),
         .assistant => {
             for (row.refs()) |ref| {
                 if (try hydrate(a, ref, in)) |item| try items.append(a, item);
             }
             if (row.text) |text| if (text.len > 0) {
-                try items.append(a, try value(a, .{ .role = "assistant", .content = try wireText(a, text) }));
+                try items.append(a, try value(a, .{ .role = "assistant", .content = try common.wireText(a, text) }));
             };
             for (row.tool_calls orelse &.{}) |call| try items.append(a, try value(a, .{
                 .type = "function_call",
@@ -118,7 +110,7 @@ pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
             try items.append(a, try value(a, .{
                 .type = "function_call_output",
                 .call_id = row.call_id orelse return error.InvalidRow,
-                .output = try wireText(a, output),
+                .output = try common.wireText(a, output),
             }));
         },
     };
@@ -144,7 +136,7 @@ pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
         try developer(a, &items, try a.print("[background_archive] {s}\n{s}\nArchive incomplete. The task can keep running. " ++ m.feedback.host_caution, .{ info, try m.feedback.facts(a, .{ .running = @intCast(in.running.?), .memory = in.memory }) }));
     }
     if (in.running != null or omitted != 0) try developer(a, &items, try m.feedback.backgroundSummary(a, in.running, in.memory, omitted));
-    for (in.messages) |msg| try items.append(a, try value(a, .{ .role = "user", .content = try wireText(a, msg) }));
+    for (in.messages) |msg| try items.append(a, try value(a, .{ .role = "user", .content = try common.wireText(a, msg) }));
     return std.json.Stringify.valueAlloc(a, .{
         .type = if (wire == .ws) @as(?[]const u8, "response.create") else null,
         .stream = if (wire == .sse) @as(?bool, true) else null,
@@ -160,8 +152,6 @@ pub fn encode(a: A, wire: Wire, in: Input, previous: ?[]const u8) ![]u8 {
     }, .{ .emit_null_optional_fields = false });
 }
 
-pub const FailureCode = common.FailureCode;
-
 const Fault = struct { message: std.json.Value = .null, code: ?[]const u8 = null, type: ?[]const u8 = null };
 
 // Responses has no billed writes. Never decode the internal write count from the wire.
@@ -172,7 +162,7 @@ const ResponseUsage = struct {
     input_tokens_details: ?struct { cached_tokens: ?u64 = null } = null,
     output_tokens_details: ?struct { reasoning_tokens: u64 = 0 } = null,
 
-    fn normalized(u: ResponseUsage) Usage {
+    fn normalized(u: ResponseUsage) common.Usage {
         return .{
             .input_tokens = u.input_tokens,
             .output_tokens = u.output_tokens,
@@ -205,14 +195,14 @@ const Packet = struct {
     code: ?[]const u8 = null,
 };
 
-fn code(err: ?Fault, fallback: ?[]const u8) FailureCode {
+fn code(err: ?Fault, fallback: ?[]const u8) common.FailureCode {
     const name = if (err) |e| e.code orelse e.type orelse "" else fallback orelse "";
     // Only a Messages stop reason can signal refusal, not a Responses error code.
     if (eq(u8, name, "refusal")) return .unknown;
-    return std.meta.stringToEnum(FailureCode, name) orelse .unknown;
+    return std.meta.stringToEnum(common.FailureCode, name) orelse .unknown;
 }
 
-pub fn httpError(a: A, body: []const u8) FailureCode {
+pub fn httpError(a: A, body: []const u8) common.FailureCode {
     const e = std.json.parseFromSliceLeaky(struct { @"error": ?Fault = null, code: ?[]const u8 = null }, a, body, .{ .ignore_unknown_fields = true }) catch return .unknown;
     return code(e.@"error", e.code);
 }
@@ -222,11 +212,6 @@ pub fn sseData(frame: @import("wire_sse.zig").Frame) error{IncompleteResponse}![
     if (eq(u8, frame.data, "[DONE]")) return error.IncompleteResponse;
     return frame.data;
 }
-
-pub const Complete = common.Complete;
-pub const Notice = common.Notice;
-pub const FailedUsage = common.FailedUsage;
-pub const Update = common.Update;
 
 const Slot = struct {
     index: usize,
@@ -239,19 +224,19 @@ const Slot = struct {
 pub const Stream = struct {
     arena: A,
     secrets: common.Secrets = .{},
-    producer: ?Producer = null,
+    producer: ?common.Producer = null,
     store: bool = false,
     id: ?[]const u8 = null,
     seen: bool = false,
     finished: bool = false,
-    latest_usage: FailedUsage = null,
+    latest_usage: common.FailedUsage = null,
     bytes: usize = 0,
     slots: std.ArrayList(Slot) = .empty,
     ready: std.MultiArrayList(struct { index: usize, call: m.Call }) = .empty,
     text: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
 
-    pub fn recordUsage(s: *Stream, usage: Usage) void {
+    pub fn recordUsage(s: *Stream, usage: common.Usage) void {
         usage.validate() catch {
             // A rejection with invalid usage costs an unknown amount, not zero.
             if (s.finished and (s.latest_usage catch null) == null) s.latest_usage = error.InvalidUsage;
@@ -271,10 +256,10 @@ pub const Stream = struct {
 
     // Capture only validated calls at the same boundary as .ready. Unlike the
     // advisory mailbox this receipt is lossless, including on cancellation.
-    fn seal(s: *Stream, v: *Slot, args: []const u8) !Update {
+    fn seal(s: *Stream, v: *Slot, args: []const u8) !common.Update {
         if (v.args.items.len != 0 and !eq(u8, args, v.args.items)) return error.ArgumentMismatch;
         const call = try common.asCall(s.arena, v.item.call_id, v.item.name, args);
-        const update: Update = .{ .notice = .{ .ready = call } };
+        const update: common.Update = .{ .notice = .{ .ready = call } };
         v.sealed_args = args;
         for (s.ready.items(.call), 0..) |old, i| if (eq(u8, old.call_id, call.call_id)) {
             if (s.ready.items(.index)[i] < v.index) return update;
@@ -296,7 +281,7 @@ pub const Stream = struct {
         return eq(u8, x.type, y.type) and (x.id == null or y.id == null or eq(u8, x.id.?, y.id.?)) and (x.call_id == null or y.call_id == null or eq(u8, x.call_id.?, y.call_id.?)) and (x.name == null or y.name == null or eq(u8, x.name.?, y.name.?));
     }
 
-    fn finish(s: *Stream, r: Response) !Complete {
+    fn finish(s: *Stream, r: Response) !common.Complete {
         if (!eq(u8, r.status orelse "", "completed") or (!s.store and r.store == true)) return error.UnexpectedResponse;
         const u = (r.usage orelse return error.MissingUsage).normalized();
         try u.validate();
@@ -337,22 +322,14 @@ pub const Stream = struct {
                 }
             } else return error.UnknownOutputItem;
         }
-        const hashes = try s.arena.alloc(m.BlobHash, blobs.items.len);
-        for (hashes, blobs.items) |*h, b| h.* = b.hash;
-        return .{
-            .model = .{
-                .assistant_text = if (txt.items.len != 0) txt.items else s.text.items,
-                .reasoning_summary = if (summary.items.len != 0) summary.items else s.reasoning.items,
-                .tool_calls = calls.items,
-                .opaque_blobs = hashes,
-                .usage = u.snapshot(),
-            },
-            .blobs = blobs.items,
-            .usage = u,
-        };
+        return common.Complete.init(s.arena, .{
+            .assistant_text = if (txt.items.len != 0) txt.items else s.text.items,
+            .reasoning_summary = if (summary.items.len != 0) summary.items else s.reasoning.items,
+            .tool_calls = calls.items,
+        }, blobs.items, u);
     }
 
-    pub fn feed(s: *Stream, raw: []const u8) !Update {
+    pub fn feed(s: *Stream, raw: []const u8) !common.Update {
         if (s.finished) return error.StreamLimit;
         try common.countPayload(&s.bytes, raw.len);
         const p = try std.json.parseFromSliceLeaky(Packet, s.arena, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });

@@ -1,10 +1,9 @@
 //! One logical request owns one budget across reconnect, replay and fallback.
 
 const std = @import("std");
-const codec = @import("codec.zig");
-const Wire = codec.Wire;
-const Excerpt = @import("common.zig").Excerpt;
+const common = @import("common.zig");
 
+pub const Wire = enum { ws, sse };
 pub const Mode = enum { auto, ws, sse };
 
 pub const Policy = struct {
@@ -22,18 +21,27 @@ pub const Policy = struct {
     }
 };
 
+pub fn classify(err: anyerror, handshake: bool) Failure {
+    return .{ .kind = switch (err) {
+        error.Canceled => .canceled,
+        error.TlsInitializationFailed, error.CertificateBundleLoadFailure => .tls,
+        error.EndOfStream, error.HttpConnectionClosing, error.HttpRequestTruncated, error.HostUnreachable, error.ReadFailed, error.WriteFailed, error.ConnectionResetByPeer, error.ConnectionRefused, error.ConnectionTimedOut, error.Timeout, error.HostLacksNetworkAddresses, error.NetworkUnreachable, error.UnknownHostName => .drop,
+        else => .protocol,
+    }, .handshake = handshake };
+}
+
 pub const Failure = struct {
     kind: enum { http, remote, drop, closed, tls, protocol, incomplete, canceled },
     handshake: bool = false,
     empty_ws: bool = false,
     status: u16 = 0,
-    code: codec.FailureCode = .unknown,
+    code: common.FailureCode = .unknown,
     retry_after: ?u32 = null,
     close_code: u16 = 1006,
     partial: bool = false,
-    excerpt: Excerpt = .{},
+    excerpt: common.Excerpt = .{},
 
-    pub const description_limit = 80 + Excerpt.limit;
+    pub const description_limit = 80 + common.Excerpt.limit;
 
     pub fn describe(f: Failure, buf: []u8, background: bool) ![]const u8 {
         const label = if (f.code != .unknown) @tagName(f.code) else @tagName(f.kind);
@@ -130,74 +138,9 @@ pub const Budget = struct {
     }
 };
 
-fn num(s: []const u8) ?i64 {
-    if (s.len == 0 or s.len > 4) return null;
-    for (s) |b| if (!std.ascii.isDigit(b)) return null;
-    return std.fmt.parseInt(i64, s, 10) catch null;
-}
-
-fn days(y: i64, month: i64, day: i64) i64 {
-    const yr = y - @intFromBool(month <= 2);
-    const era = @divFloor(yr, 400);
-    const yy = yr - era * 400;
-    const mm = month + @as(i64, if (month > 2) -3 else 9);
-    return era * 146097 + yy * 365 + @divFloor(yy, 4) - @divFloor(yy, 100) + @divFloor(153 * mm + 2, 5) + day - 1 - 719468;
-}
-
-fn date(y: i64, mon: []const u8, day: i64, hms: []const u8) ?i64 {
-    if (y < 1601 or y > 9999 or hms.len != 8 or hms[2] != ':' or hms[5] != ':') return null;
-    const mo: i64 = for ([_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }, 1..) |s, i| {
-        if (std.mem.eql(u8, s, mon)) break @intCast(i);
-    } else return null;
-    const h = num(hms[0..2]) orelse return null;
-    const m = num(hms[3..5]) orelse return null;
-    const s = num(hms[6..8]) orelse return null;
-    const leap = @mod(y, 4) == 0 and (@mod(y, 100) != 0 or @mod(y, 400) == 0);
-    if (day < 1 or day > switch (mo) {
-        2 => @as(i64, 28) + @intFromBool(leap),
-        4, 6, 9, 11 => @as(i64, 30),
-        else => @as(i64, 31),
-    } or h > 23 or m > 59 or s > 59) return null;
-    return days(y, mo, day) * 86400 + h * 3600 + m * 60 + s;
-}
-
-pub fn retryAfter(raw: []const u8, wall_s: i64, cap: u32) ?u32 {
-    const v = std.mem.trim(u8, raw, " \t");
-    if (v.len == 0) return null;
-    var seconds: u64 = 0;
-    for (v) |b| {
-        if (!std.ascii.isDigit(b)) break;
-        seconds = seconds *| 10 +| (b - '0');
-    } else return @intCast(@min(cap, seconds *| 1000));
-    const stamp = stamp: {
-        if (v.len == 29 and v[3] == ',' and v[4] == ' ' and v[7] == ' ' and v[11] == ' ' and v[16] == ' ' and std.mem.eql(u8, v[25..], " GMT") and weekday(v[0..3], false))
-            break :stamp date(num(v[12..16]) orelse return null, v[8..11], num(v[5..7]) orelse return null, v[17..25]) orelse return null;
-        if (std.mem.cut(u8, v, ", ")) |pair| {
-            const d = pair[1];
-            if (!weekday(pair[0], true) or d.len != 22 or d[2] != '-' or d[6] != '-' or d[9] != ' ' or !std.mem.eql(u8, d[18..], " GMT")) return null;
-            const dayno = @divFloor(std.math.clamp(wall_s, days(1601, 1, 1) * 86400, days(9999, 12, 31) * 86400), 86400);
-            var year = 1970 + @divFloor(dayno * 400, 146097);
-            if (days(year + 1, 1, 1) <= dayno) year += 1;
-            if (days(year, 1, 1) > dayno) year -= 1;
-            var y = @divFloor(year, 100) * 100 + (num(d[7..9]) orelse return null);
-            if (y > year + 50) y -= 100;
-            break :stamp date(y, d[3..6], num(d[0..2]) orelse return null, d[10..18]) orelse return null;
-        }
-        if (v.len == 24 and weekday(v[0..3], false) and v[3] == ' ' and v[7] == ' ' and v[10] == ' ' and v[19] == ' ')
-            break :stamp date(num(v[20..24]) orelse return null, v[4..7], num(std.mem.trimStart(u8, v[8..10], " ")) orelse return null, v[11..19]) orelse return null;
-        return null;
-    };
-    return @intCast(@min(@as(i64, cap), @max(0, stamp -| wall_s) *| 1000));
-}
-
-fn weekday(v: []const u8, long: bool) bool {
-    for ([_][]const u8{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" }) |d| if (std.mem.eql(u8, v, if (long) d else d[0..3])) return true;
-    return false;
-}
-
 test "HTTP 400 naming an expired WS segment retries WS before generic upgrade fallback" {
     const t = std.testing;
-    for ([_]codec.FailureCode{ .websocket_connection_limit_reached, .previous_response_not_found }) |c| {
+    for ([_]common.FailureCode{ .websocket_connection_limit_reached, .previous_response_not_found }) |c| {
         var b = Budget.init(.auto);
         try b.issue(.{});
         try t.expect(b.failed(.{}, .{

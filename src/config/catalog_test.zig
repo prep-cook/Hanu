@@ -5,6 +5,7 @@ const t = std.testing;
 const io = t.io;
 const Io = std.Io;
 const cache = @import("cache.zig");
+const catalog = @import("hanu_provider").catalog;
 const config = @import("config.zig");
 
 const Text = []const u8;
@@ -120,7 +121,7 @@ fn collect(a: std.mem.Allocator, input: config.models.Input, g: *Peer, aa: *Peer
     defer _ = first.cancel(io) catch {};
     var second = try io.concurrent(Peer.serve, .{ aa, pages, status });
     defer _ = second.cancel(io) catch {};
-    const result = try config.models.collect(a, io, input);
+    const result = try config.models.collect(t.allocator, a, io, input);
     // Cancel also joins: a missing connection must fail the test rather than hanging it.
     try first.cancel(io);
     try second.cancel(io);
@@ -238,7 +239,8 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
     try env.put(config.default_aa_env, aa_secret);
     const cfg = try config.resolve(a, io, tmp.dir, &env, &.{}, .models);
     var out: Io.Writer.Allocating = .init(a);
-    const r = try config.models.report(a, io, cfg, &env, .{ .offline = true }, "hanu/test", null);
+    const r = try config.models.report(t.allocator, io, cfg, &env, .{ .offline = true }, "hanu/test", null);
+    defer r.arena.deinit();
     try t.expectEqual(0, r.code());
     try r.writeJson(&out.writer, r.rows);
     for ([_]Text{ gateway_secret, aa_secret, "astra-mini" }) |marker| try t.expect(std.mem.find(u8, out.written(), marker) == null);
@@ -358,8 +360,74 @@ test "AA pages reject changing shape, wrong number, repeated projection and type
     try t.expect(!after.aa_status.refresh_failed and after.aa.variants.len == 2);
 }
 
+test "catalog rejects empty credentials before either GET" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var failure: catalog.Failure = .{};
+    const auth: catalog.GatewayAuth = .{ .api = .messages, .key = "", .headers = &.{} };
+    try t.expectError(error.InvalidCredential, catalog.gateway(t.allocator, ar.allocator(), io, "invalid", null, auth, "hanu/test", &failure));
+    try t.expectError(error.InvalidCredential, catalog.artificialAnalysis(t.allocator, ar.allocator(), io, "invalid", "", "hanu/test", &failure));
+}
+
+test "catalog frees each AA page before fetching the next, retaining only decoded rows" {
+    const page_size = 512 * 1024;
+    // Count returns to zero after a full body. Freeing everything just once on
+    // return, or bypassing the supplied gpa, cannot satisfy this check.
+    const Meter = struct {
+        live: usize = 0,
+        peak: usize = 0,
+        released: usize = 0,
+
+        fn alloc(ctx: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = t.allocator.rawAlloc(n, alignment, ra) orelse return null;
+            self.live += n;
+            self.peak = @max(self.peak, self.live);
+            return ptr;
+        }
+
+        fn free(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            t.allocator.rawFree(mem, alignment, ra);
+            self.live -= mem.len;
+            if (self.live == 0) {
+                if (self.peak >= page_size) self.released += 1;
+                self.peak = 0;
+            }
+        }
+    };
+    var meter: Meter = .{};
+    const A = std.mem.Allocator;
+    const gpa: A = .{ .ptr = &meter, .vtable = &.{ .alloc = Meter.alloc, .free = Meter.free, .resize = A.noResize, .remap = A.noRemap } };
+    var fixtures = std.heap.ArenaAllocator.init(t.allocator);
+    defer fixtures.deinit();
+    const a = fixtures.allocator();
+    var script: [8]Reply = undefined;
+    for (&script, 1..) |*step, page| {
+        const body = try a.alloc(u8, page_size);
+        const json = try std.fmt.bufPrint(body,
+            \\{{"pagination":{{"page":{d},"page_size":1,"total_pages":8,"has_more":{}}},"data":[{{"slug":"m{d}","name":"M"}}]}}
+        , .{ page, page < script.len, page });
+        @memset(body[json.len..], ' ');
+        step.* = .{ .target = try a.print("/free?page={d}", .{page}), .body = body };
+    }
+    var aa = try Peer.init(true);
+    defer aa.listener.deinit(io);
+    aa.script = &script;
+    var server = try io.concurrent(Peer.serve, .{ &aa, script.len, .ok });
+    defer _ = server.cancel(io) catch {};
+    var storage: [64 * 1024]u8 = undefined;
+    var output = std.heap.FixedBufferAllocator.init(&storage);
+    var failure: catalog.Failure = .{};
+    const data = try catalog.artificialAnalysis(gpa, output.allocator(), io, try aa.url(a), aa_secret, "hanu/test", &failure);
+    try server.cancel(io);
+    try t.expectEqual(0, meter.live);
+    try t.expectEqual(script.len, meter.released);
+    try t.expectEqual(script.len, data.variants.len);
+    for (data.variants, 1..) |v, page| try t.expectEqualStrings(try a.print("m{d}", .{page}), v.slug);
+}
+
 test "bounded GET interrupts a slow gateway head and an incomplete AA body" {
-    const catalog = @import("hanu_provider").catalog;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -374,9 +442,9 @@ test "bounded GET interrupts a slow gateway head and an incomplete AA body" {
     var second = try io.concurrent(Peer.serve, .{ &aa, 1, .ok });
     defer _ = second.cancel(io) catch {};
     var failure: catalog.Failure = .{};
-    try t.expectError(error.Timeout, catalog.gateway(a, io, try g.url(a), null, .{ .api = .responses, .key = gateway_secret, .headers = &.{.{ .name = "x-proxy", .value = "local" }} }, "hanu/test", &failure));
+    try t.expectError(error.Timeout, catalog.gateway(t.allocator, a, io, try g.url(a), null, .{ .api = .responses, .key = gateway_secret, .headers = &.{.{ .name = "x-proxy", .value = "local" }} }, "hanu/test", &failure));
     try first.cancel(io);
-    try t.expectError(error.Timeout, catalog.artificialAnalysis(a, io, try aa.url(a), aa_secret, "hanu/test", &failure));
+    try t.expectError(error.Timeout, catalog.artificialAnalysis(t.allocator, a, io, try aa.url(a), aa_secret, "hanu/test", &failure));
     try second.cancel(io);
 }
 
@@ -390,7 +458,8 @@ const Output = struct {
 
 fn query(a: std.mem.Allocator, cfg: config.Config, env: *const std.process.Environ.Map, q: config.models.Query, code: u8) !Output {
     var out: Io.Writer.Allocating = .init(a);
-    const r = try config.models.report(a, io, cfg, env, q, "hanu/test", null);
+    const r = try config.models.report(t.allocator, io, cfg, env, q, "hanu/test", null);
+    defer r.arena.deinit();
     try t.expectEqual(code, r.code());
     try r.writeJson(&out.writer, r.rows);
     const reply = try std.json.parseFromSliceLeaky(Output, a, out.written(), .{ .ignore_unknown_fields = true });

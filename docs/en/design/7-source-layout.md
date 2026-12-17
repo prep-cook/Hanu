@@ -2,7 +2,11 @@
 
 See the [directory map](../../../AGENTS.md#layout) for source and test locations and [§1](1-layers.md) for module ownership and allowed imports.
 
-The Messages codec is in `src/provider/messages.zig`.
+Inside `src/provider`:
+
+- `codec.zig` (Responses), `chat.zig` (Chat Completions) and `messages.zig` (Messages) share projection, replay, Bash and usage helpers in `common.zig`.
+- `transport.zig` owns the session. `exchange.zig` tracks one attempt, including its progress deadline and terminal result. `ws_link.zig` keeps a single reader and writer task across attempts: TLS 1.3 KeyUpdate can change both directions. Check both buffered plaintext and underlying stream bytes before polling.
+- `http.zig` owns credentials, headers, endpoints, content type and `Retry-After`. `catalog.zig` uses it directly. The HTTP client and each page’s scratch arena use the supplied general-purpose allocator. Release scratch before the next GET; only decoded rows and their strings go into the output arena owned by the model report.
 
 `src/config/auth.zig` resolves gateway credentials and identifies their source. `src/config/credentials.zig` checks saved keys against the selected gateway and stages changes for the batch writer in `src/config/files.zig`.
 
