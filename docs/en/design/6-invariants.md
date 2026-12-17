@@ -37,13 +37,13 @@
 ### Unknown effects
 
 A pending foreground intent or unowned `pending_bg` after a crash means `EffectsUnknown`. Block sends, head changes and reruns. Never infer completion from staging, unpublished lines, PIDs or logs. `start` reports `unknown_effects` / `unknown_bg` and `auto_rerun:false`.
-- At startup raise soft `RLIMIT_NOFILE` to hard without changing hard. Bash children inherit the new soft limit. If the kernel refuses, find the highest permitted value, reread and report the actual limit. Workers share the session directory and serialize the descriptor check, archive open and Bash launch. Unknown capacity or fewer than 64 free descriptors at projected peak prevents launch. The published ID settles as `spawn_failed` with cause `fd_headroom` and a diagnostic listing limit, use, need and reserve. Foreground and background Bash both use `std.process.spawn`. If it fails, the task settles as `spawn_failed` with the Zig error name (for example, `SystemResources`) as the cause and no exit code. Hanu does not retry the launch or stop other tasks.
 - Include every unowned pending ID in `unknown_bg`. A blocked turn reports `effects_unknown:true` and exits `4` if last. Even on a live source, `--fork` refuses pending or unknown effects.
 
 Check external processes and the workspace before `/ack-effects`. Acknowledgment clears both kinds of uncertainty, advances the epoch, keeps `head` and reverts nothing. Never settle published results twice.
 
 ### Process and persistence boundaries
 
+- At startup raise soft `RLIMIT_NOFILE` to hard without changing hard. Bash children inherit the new soft limit. If the kernel refuses, find the highest permitted value, reread and report the actual limit. Workers share the session directory and serialize the descriptor check, archive open and Bash launch. Unknown capacity or fewer than 64 free descriptors at projected peak prevents launch. The published ID settles as `spawn_failed` with `cause` `fd_headroom` and a diagnostic listing limit, use, need and reserve. Foreground and background Bash both use `std.process.spawn`. If it fails, the task settles as `spawn_failed` with the Zig error name (for example, `SystemResources`) as the cause and no exit code. Hanu does not retry the launch or stop other tasks.
 - V0 allows autonomous background daemons. If a child leaves the PGID explicitly, for example via `setsid`, reap only descendants still in the group, never unrelated host processes.
 - Rewind only `EventTree`, `working/context.jsonl`, `ShellSnapshot` and the WS chain. Warn in the picker that Git and workspace files stay unchanged.
 - A `cook-router` restart or `store: false` cache eviction cannot erase the local `WorkingSnapshot` or `blobs/`. [Full replay](3-dataplanes.md#replay-and-segment-boundaries) requires valid private references.

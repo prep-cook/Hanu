@@ -3422,6 +3422,13 @@ pub fn testWatches(r: *Runtime, commands: []const []const u8) !void {
     const starts = try a.alloc(m.task.Start, ops.len);
     for (starts, ops) |*dst, op| dst.* = .{ .id = op.id };
     try r.acknowledge(g.background.new, starts);
+    for (starts, g.background.new) |start, registration| {
+        const retained = r.slots.get(registration.slot).?.start;
+        try std.testing.expectEqualDeep(retained, start.facts);
+        const notice = try m.feedback.backgroundStart(a, start);
+        try std.testing.expect(std.mem.startsWith(u8, notice, "[background_start] "));
+        try std.testing.expect(std.mem.find(u8, notice, try a.print("\nrunning: {d}\nmemory: ", .{retained.?.running})) != null);
+    }
 }
 
 test "background Bash inherits the timeout remaining at launch" {
@@ -4985,4 +4992,26 @@ test "background signal 9 is an ordinary settlement with retained start and fini
     try t.expectEqualDeep(killed.start.?, other.start.?);
     try t.expectEqualDeep(killed.finish.?, other.finish.?);
     try t.expectEqual(0, killed.finish.?.running);
+}
+
+test "configured max_tasks counts reservations in Set.add and releases them on rollback" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var opts = test_advisor;
+    opts.background.max_tasks = 1;
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var op: m.task.Op = .{ .op = .watch, .id = "bg-1-1-1", .command = "true", .timeout_s = 1 };
+    const shell: m.ShellSnapshot = .{ .cwd = "/", .env_delta = &.{} };
+    const i = try r.slots.add(&r.session, op, shell, "/");
+    op.id = "bg-1-1-2";
+    try t.expectError(error.TaskLimit, r.slots.add(&r.session, op, shell, "/"));
+    r.slots.release(i, false);
+    r.slots.compact();
+    try t.expectEqual(i, try r.slots.add(&r.session, op, shell, "/"));
+    r.slots.release(i, false);
+    r.slots.compact();
 }

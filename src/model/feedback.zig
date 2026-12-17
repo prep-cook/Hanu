@@ -233,7 +233,7 @@ fn gib(a: A, bytes: ?u64) ![]const u8 {
 }
 
 fn memoryLine(a: A, memory: m.task.Memory) ![]const u8 {
-    return a.print("{s}memory: {s} available of {s}", .{ if (memory.host) "host " else "", try gib(a, memory.available), try gib(a, memory.total) });
+    return a.print("memory: {s} available of {s}", .{ try gib(a, memory.available), try gib(a, memory.total) });
 }
 
 pub fn facts(a: A, sample: ?m.task.Facts) ![]const u8 {

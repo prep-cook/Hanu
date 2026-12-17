@@ -45,7 +45,7 @@ def notices(body, running=None, omitted=0):
     assert 1 <= len(items) <= 16 and all(len(x.encode()) <= 1024 for x in items), items
     summary, = [x for x in items if x.startswith('[background]')]
     for x in items:
-        assert re.search(r'(?m)^(?:host )?memory: [0-9.]+ GiB available of [0-9.]+ GiB$', x), x
+        assert re.search(r'(?m)^memory: [0-9.]+ GiB available of [0-9.]+ GiB$', x), x
         assert 'running: ' in x, x
     count = re.search(r'running: (\d+)\b', summary)
     assert count and (running is None or int(count[1]) == running), summary

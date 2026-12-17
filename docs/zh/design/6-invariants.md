@@ -41,7 +41,6 @@
 ### 未知副作用
 
 崩溃后存在未决前台 intent 或无主的 `pending_bg` 表示 `EffectsUnknown`。阻止发送、换 head 和重新运行。绝不从 staging、未发布行、PID 或日志推断已完成。`start` 报告 `unknown_effects` / `unknown_bg` 和 `auto_rerun:false`。
-- 启动时将 `RLIMIT_NOFILE` 软上限提高到硬上限，不改变硬上限。Bash 子进程继承新的软上限。若内核拒绝，查找允许的最高值，重新读取并报告实际值。后台任务共用会话目录，依次检查描述符、打开归档并启动 Bash。若无法确定余量，或启动峰值后不足 64 个空闲描述符，任务不启动，已发布的 ID 以 `spawn_failed` 结算，`cause` 为 `fd_headroom`。诊断列出上限、用量、需求和预留数。前台和后台都用 `std.process.spawn` 启动 Bash。若启动失败，任务以 `spawn_failed` 结算，`cause` 记录 Zig 错误名（如 `SystemResources`），没有退出码。Hanu 不重试，也不中断其他任务。
 - `unknown_bg` 列出所有无主的待结算 ID。受阻轮次报告 `effects_unknown:true`，若为最后一轮则退出 `4`。有未决操作或结果未知时，`--fork` 拒绝复制，即使原会话还在运行。
 
 在使用 `/ack-effects` 前核实外部进程和工作区。确认会清除两类不确定性、推进 epoch、保留 `head` 且不撤销任何内容。绝不重复结算已发布结果。
@@ -49,6 +48,7 @@
 <a id="process-and-persistence-boundaries"></a>
 ### 进程与持久化边界
 
+- 启动时将 `RLIMIT_NOFILE` 软上限提高到硬上限，不改变硬上限。Bash 子进程继承新的软上限。若内核拒绝，查找允许的最高值，重新读取并报告实际值。后台任务共用会话目录，依次检查描述符、打开归档并启动 Bash。若无法确定余量，或启动峰值后不足 64 个空闲描述符，任务不启动，已发布的 ID 以 `spawn_failed` 结算，`cause` 为 `fd_headroom`。诊断列出上限、用量、需求和预留数。前台和后台都用 `std.process.spawn` 启动 Bash。若启动失败，任务以 `spawn_failed` 结算，`cause` 记录 Zig 错误名（如 `SystemResources`），没有退出码。Hanu 不重试，也不中断其他任务。
 - V0 允许自主后台守护进程。若子进程显式脱离 PGID（例如通过 `setsid`），只回收仍在组内的后代，绝不回收无关的宿主机进程。
 - 只回退 `EventTree`、`working/context.jsonl`、`ShellSnapshot` 和 WS 链。在选择器中警告 Git 和工作区文件保持不变。
 - `cook-router` 重启或 `store: false` 缓存驱逐不能清除本地 `WorkingSnapshot` 或 `blobs/`。[全量重放](3-dataplanes.md#replay-and-segment-boundaries)要求有效的私有引用。

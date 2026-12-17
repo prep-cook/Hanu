@@ -518,7 +518,8 @@ test "largest background facts retain the notice bound and replay exact GiB unit
     };
     const bytes = try c.encode(a, .ws, input, null);
     try t.expectEqual(2, std.mem.count(u8, bytes, "memory: 1.50 GiB available of 8.00 GiB"));
-    try t.expectEqual(1, std.mem.count(u8, bytes, "host memory: 17179869184.00 GiB available of 17179869184.00 GiB"));
+    try t.expectEqual(0, std.mem.count(u8, bytes, "host memory:"));
+    try t.expectEqual(1, std.mem.count(u8, bytes, "memory: 17179869184.00 GiB available of 17179869184.00 GiB"));
     try t.expectEqual(2, std.mem.count(u8, bytes, "reserve=64"));
     try t.expectEqualStrings(bytes, try c.encode(a, .ws, input, null));
 }

@@ -472,3 +472,27 @@ test "S1 staging accepts exactly 64 KiB and preserves it on overflow" {
     try t.expectError(error.TaskLimit, write(a, t.io, tmp.dir, st));
     try t.expectEqualStrings(before, try staging(a, t.io, tmp.dir));
 }
+
+test "configured max_tasks refuses another staged watch and names the cap" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try tmp.dir.createDir(t.io, "working", .fromMode(0o700));
+    const working = try tmp.dir.openDir(t.io, "working", .{});
+    defer working.close(t.io);
+    const h = try create(a, t.io, working, @fromBackingInt(2), 1, 64, &.{}, .{ .policy = .{ .max_tasks = 1 } });
+    defer h.close();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HANU_TASK_STATE", h.state_path);
+    try env.put("HANU_TASK_STAGING", h.staging_path);
+    var out: Io.Writer.Allocating = .init(a);
+    const args = &.{ "watch", "--timeout-s", "1", "--", "true" };
+    var cap: u32 = 0;
+    try t.expect(try cli(a, t.io, &env, args, &out.writer, &cap));
+    try t.expectError(error.MaxTasks, cli(a, t.io, &env, args, &out.writer, &cap));
+    try t.expectEqual(1, cap);
+    try t.expectEqual(1, (try h.seal(a)).ops.len);
+}

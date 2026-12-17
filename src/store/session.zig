@@ -1524,6 +1524,7 @@ pub fn commitBackground(s: *Session, results: []const Settlement, trip: bool) !m
 }
 
 test {
+    _ = Handoff;
     _ = inventory;
     _ = @import("store_test.zig");
 }
@@ -1579,4 +1580,24 @@ test "plan rejects slot 65537 and oversized cancellation deltas before allocatio
     try t.expectError(error.InvalidTask, s.plan(empty.allocator(), .{ .cancel = cancel[0..65] }, &nodes));
     s.meta.pending_bg = pending[0..64];
     try t.expectError(error.InvalidTask, s.plan(empty.allocator(), .{ .cancel = cancel[0..64], .new = &one }, &nodes));
+}
+
+test "configured max_tasks includes pending registrations in the session plan" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try handles(t.allocator, t.io, tmp.dir, .create);
+    defer s.close();
+    s.meta.role = .advisor;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const nodes = [_]m.EventNode{.{ .id = @fromBackingInt(1), .parent_id = .root, .ts_ms = 0, .kind = .{ .tool_exec = .{ .call_id = "ok", .exit_code = 0 } } }};
+    const policy: m.task.Policy = .{ .max_tasks = 1 };
+    var reg: Registration = .{ .slot = 0, .id = "bg-1-1-1", .timeout_s = 1, .command_hash = m.BlobHash.of("true") };
+    s.meta.pending_bg = try s.plan(a, .{ .limit = policy.limit(), .new = &.{reg} }, &nodes);
+    reg.slot = 1;
+    reg.id = "bg-1-1-2";
+    try t.expectError(error.InvalidTask, s.plan(a, .{ .limit = policy.limit(), .new = &.{reg} }, &nodes));
+    try t.expectEqual(2, (try s.plan(a, .{ .limit = 2, .new = &.{reg} }, &nodes)).len);
 }
