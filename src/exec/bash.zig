@@ -9,6 +9,7 @@ const posix = std.posix;
 const A = std.mem.Allocator;
 const Map = std.process.Environ.Map;
 
+pub const memory = @import("memory.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const TurnDiff = @import("turn_diff.zig");
 pub const Sink = @import("sink.zig");
@@ -20,6 +21,7 @@ pub const Cancellation = std.atomic.Value(bool);
 pub const Preview = struct { ptr: *anyopaque, update: *const fn (*anyopaque, [2][]const u8, u64) void };
 pub const Background = struct {
     spawned: bool = false,
+    signal: ?u8 = null,
     startup: ?*Io.Mutex = null,
 
     pub fn endStartup(bg: *Background, io: Io) void {
@@ -340,6 +342,15 @@ pub fn effectiveCwd(arena: A, shell: m.ShellSnapshot, spec: m.CommandSpec) ![]co
     return cwd;
 }
 
+// Only the background shell changes its preference. The group redirection
+// silences both open and write failures without hiding command diagnostics.
+const background_prelude = if (builtin.os.tag == .linux)
+    \\{ if read -r _hanu_adj </proc/self/oom_score_adj; then
+    \\    printf '%d\n' "$((_hanu_adj > 500 ? _hanu_adj : 500))" >/proc/self/oom_score_adj
+    \\  fi; unset _hanu_adj; } 2>/dev/null || :
+    \\
+else "";
+
 pub fn run(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !m.ToolExec {
     const pending = try capture(arena, io, base, shell, spec, opts);
     // A cancellation racing an already exited background child cannot rewrite its status.
@@ -363,7 +374,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     try io.checkCancel();
     const start = now(io);
     const spawn: std.process.SpawnOptions = .{
-        .argv = if (background) &.{ bash, "-c", spec.command, "hanu-bg" } else &.{ bash, "-c", wrapper, "hanu-bash", spec.command, try tmp.print("{d}", .{state.?.handle}), try program(tmp, io, base, "env") },
+        .argv = if (background) &.{ bash, "-c", try std.mem.concat(tmp, u8, &.{ background_prelude, spec.command }), "hanu-bg" } else &.{ bash, "-c", wrapper, "hanu-bash", spec.command, try tmp.print("{d}", .{state.?.handle}), try program(tmp, io, base, "env") },
         .environ_map = &env,
         .cwd = .{ .path = cwd },
         .pgid = 0,
@@ -392,6 +403,9 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     const term = child.wait(io);
     _ = io.swapCancelProtection(protection);
     const ended = try term;
+    if (opts.background) |bg| if (ended == .signal) {
+        bg.signal = @intCast(@intFromEnum(ended.signal));
+    };
     const flags = try drained;
     sink.finish(opts.spill);
     var next: ?m.ShellSnapshot = null;
@@ -431,6 +445,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
 }
 
 test {
+    _ = memory;
     _ = @import("exec_test.zig");
 }
 

@@ -68,6 +68,8 @@ pub fn archivePath(buf: *[128]u8, id: Text) !Text {
     return std.fmt.bufPrint(buf, "artifacts/bg/{d}-{s}.log", .{ parsed.epoch, m.BlobHash.of(id).hex() });
 }
 
+pub const Memory = struct { available: ?u64 = null, total: ?u64 = null, host: bool = false };
+
 pub const Result = struct {
     id: Text,
     origin_head: m.NodeId,
