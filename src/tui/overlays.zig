@@ -301,16 +301,31 @@ fn describeMissing(o: *O) !void {
     try o.info.replace(o.a, label.written());
 }
 
-/// Take a background pager's newest facts: `live` while its task runs, else
-/// its settled result's, which ends the follow. A reader at the end of the
-/// window stays at the end as the saved prefix grows; one scrolled up keeps
-/// its place.
-pub fn backgroundFacts(o: *O, facts: m.task.Progress, live: bool) !void {
+/// Take a background pager's newest facts and the file they vouch for: a
+/// running task's archive, or a settled result's verified file. `live`
+/// while its task runs; a settled result ends the follow. A file that
+/// appears opens at its end. Without one, an open file closes with its body
+/// and only the facts remain. A reader at the end of the window stays at
+/// the end as the saved prefix grows; one scrolled up keeps its place.
+pub fn backgroundFacts(o: *O, runtime: *rt, path: ?[]const u8, facts: m.task.Progress, live: bool) !void {
     if (!live) o.task = null;
     o.facts = facts;
+    if (path == null) if (o.archive) |arc| {
+        arc.close(o.a);
+        o.archive = null;
+        o.missing = "no verified archive";
+        o.body.reset();
+        o.selection = .{};
+        o.top = 0;
+    };
+    const opened = o.archive == null and path != null;
+    if (opened) o.archive = Archive.open(o.a, runtime, path.?, facts) catch |err| blk: {
+        o.missing = @errorName(err);
+        break :blk null;
+    };
     const arc = if (o.archive) |*arc| arc else return o.describeMissing();
-    const tail = o.top >= o.last() and arc.end == arc.size;
-    if (!try arc.refresh(facts) or !tail) return arc.describe(o.a, &o.info);
+    const tail = opened or (o.top >= o.last() and arc.end == arc.size);
+    if (!(try arc.refresh(facts) or opened) or !tail) return arc.describe(o.a, &o.info);
     const width = o.body.width;
     o.selection = .{};
     _ = try arc.window(o.a, &o.body, &o.info, .{ .raw = arc.size });
@@ -2054,9 +2069,9 @@ test "a background pager without a readable file keeps the task's archive facts"
     // A live task's file appears later: its facts still change, never into another task's file.
     var o = try backgroundPager(a, &engine, path, .{ .observed_bytes = 0 }, m.task.Id.parse("bg-7-1-2") catch unreachable);
     defer o.deinit();
-    try o.backgroundFacts(.{ .observed_bytes = 9, .saved_bytes = 9 }, true);
+    try o.backgroundFacts(&engine, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, true);
     try t.expectEqualStrings("FileNotFound\nsaved 9/9 B", o.info.text.items);
-    try o.backgroundFacts(.{ .observed_bytes = 9, .saved_bytes = 9 }, false);
+    try o.backgroundFacts(&engine, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, false);
     try t.expectEqual(null, o.task);
 }
 
@@ -2087,7 +2102,7 @@ test "a live background pager grows with the saved prefix, follows its end and k
     // New bytes inside the saved prefix: the reader at the end stays there.
     try f.writePositionalAll(t.io, "line 40\nline 41\n", log.items.len);
     const grown = log.items.len + 16;
-    try o.backgroundFacts(.{ .observed_bytes = grown, .saved_bytes = grown }, true);
+    try o.backgroundFacts(&engine, path, .{ .observed_bytes = grown, .saved_bytes = grown }, true);
     try t.expectEqual(grown, o.archive.?.size);
     try t.expect(std.mem.endsWith(u8, o.body.text.items, "line 41\n") and o.top == o.last());
     // Cut: the saved prefix stops, the observed count goes on; bytes the
@@ -2095,11 +2110,45 @@ test "a live background pager grows with the saved prefix, follows its end and k
     try f.writePositionalAll(t.io, "DISCARDED\n", grown);
     const cut: m.task.Progress = .{ .observed_bytes = grown + 4000, .saved_bytes = grown, .cut = .archive_total, .cut_offset = grown, .log_incomplete = true };
     o.top = 0;
-    try o.backgroundFacts(cut, true);
+    try o.backgroundFacts(&engine, path, cut, true);
     try t.expectEqual(0, o.top);
     try t.expectEqual(grown, o.archive.?.size);
     try t.expect(std.mem.find(u8, o.body.text.items, "DISCARDED") == null);
     const want = try std.fmt.allocPrint(a, "saved {d}/{d} B · cut archive_total at byte {d} (incomplete)", .{ grown, grown + 4000, grown });
     defer a.free(want);
     try t.expect(std.mem.endsWith(u8, o.info.text.items, want));
+}
+
+test "settlement reconciles a background pager with the verified file: one that appeared opens, one refused closes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var engine = try testEngine(&tmp, &env);
+    defer engine.deinit();
+    var buf: [128]u8 = undefined;
+    const path = try m.task.archivePath(&buf, "bg-7-1-4");
+    const id = try m.task.Id.parse("bg-7-1-4");
+    // Opened before the file existed, the pager shows the file it settles with.
+    var o = try backgroundPager(a, &engine, path, .{ .observed_bytes = 0 }, id);
+    defer o.deinit();
+    o.height = 10;
+    try o.layout(60);
+    try tmp.dir.createDirPath(t.io, "artifacts/bg");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "verified\n" });
+    try o.backgroundFacts(&engine, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, false);
+    try t.expect(o.archive != null and o.task == null);
+    try t.expect(std.mem.find(u8, o.body.text.items, "verified") != null);
+    // Open while the task ran, the file then fails its identity check: the
+    // body goes, nothing is left to select, the facts stay.
+    var p = try backgroundPager(a, &engine, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, id);
+    defer p.deinit();
+    p.height = 10;
+    try p.layout(60);
+    try t.expect(std.mem.find(u8, p.body.text.items, "verified") != null);
+    try p.backgroundFacts(&engine, null, .{ .observed_bytes = 9, .saved_bytes = 9, .archive_error = .identity, .log_incomplete = true }, false);
+    try t.expect(p.archive == null and p.body.text.items.len == 0 and p.top == 0);
+    try t.expectEqualStrings("no verified archive\nsaved 9/9 B · archive I/O failure: identity (incomplete)", p.info.text.items);
 }

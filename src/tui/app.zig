@@ -127,6 +127,8 @@ loan: ?[]u8 = null,
 received: usize = 0,
 decoder: input.Decoder = .{},
 worker: ?Io.Future(void) = null,
+/// When Progress or a live pager next reads the task window while idle.
+poll_at: i64 = 0,
 openers: Io.Group = .init,
 /// /resume previews being read and laid out.
 previews: Io.Group = .init,
@@ -214,6 +216,7 @@ fn observeTasks(ptr: *anyopaque, tasks: rt.TaskViews) void {
     defer s.view.mutex.unlock(s.io);
     if (s.view.task_version == tasks.version) return;
     s.view.setTasks(tasks) catch {};
+    if (s.view.task_cursor != 0) s.ownWindow() catch {};
     s.wake();
 }
 
@@ -325,6 +328,8 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
             }
             try s.view.update(e);
             if (e == .tool_summary) try s.readTodo();
+            // A page Progress asked for during a turn comes with the next report.
+            if (s.view.task_cursor != s.view.window_cursor) try s.ownWindow();
             if (s.overlay) |*o| switch (e) {
                 .tool_call, .tool_started, .tool_preview, .tool_summary, .turn_incomplete, .rollback, .status => o.followCall(serial),
                 else => {},
@@ -738,8 +743,7 @@ fn submit(s: *App, raw: []const u8) !void {
                 Overlay.backgroundPager(s.a, s.engine, b.archive, b.bg.?, null) catch |err| return s.view.note(@errorName(err))
             else if (s.view.findTask(task)) |row| blk: {
                 const facts = row.progress orelse return s.view.note("No archive yet: the task has not started");
-                const live = if (facts.hasArchive()) try m.task.archivePath(&path, id) else null;
-                break :blk Overlay.backgroundPager(s.a, s.engine, live, facts, task) catch |err| return s.view.note(@errorName(err));
+                break :blk Overlay.backgroundPager(s.a, s.engine, try livePath(&path, task, facts), facts, task) catch |err| return s.view.note(@errorName(err));
             } else return s.view.note("No background task or result for that ID");
             next.view = &s.view;
             s.closeOverlay();
@@ -1494,7 +1498,8 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
             caret = null;
         }
     }
-    try s.pollTasks();
+    const now = Io.Clock.awake.now(s.io).toMilliseconds();
+    try s.pollTasks(now);
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     s.receiveEdit();
@@ -1525,7 +1530,7 @@ fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     if (s.view.status == .working) return View.frame_ms;
     // Progress and a running task's pager keep their clocks, facts and
     // followed output live while idle too.
-    return if (s.watching()) 1000 else -1;
+    return if (s.watching()) @intCast(@max(1, s.poll_at - now)) else -1;
 }
 
 /// Progress, or the pager on a running background task.
@@ -1535,26 +1540,46 @@ fn watching(s: *const App) bool {
 }
 
 /// While no turn runs the UI thread owns the runtime: read the task window
-/// that Progress or a live pager shows. Workers publish no event per archive
-/// read, so this is how observed bytes and states keep moving after an
-/// archive stops growing. During a turn the owner's own refreshes arrive.
-fn pollTasks(s: *App) !void {
-    if (s.worker != null or s.view.owner == null) return;
+/// that Progress or a live pager shows, once a second and at once for a new
+/// page. Workers publish no event per archive read, so this is how observed
+/// bytes and states keep moving after an archive stops growing. During a
+/// turn the owner delivers the window. Either way the pager follows the
+/// copied rows.
+fn pollTasks(s: *App, now: i64) !void {
     const cursor = blk: {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
         if (!s.watching()) return;
+        const turned = s.view.task_cursor != s.view.window_cursor;
+        if (now < s.poll_at and !turned) break :blk null;
+        s.poll_at = now + 1000;
+        if (s.worker != null or s.view.owner == null) break :blk null;
         break :blk s.view.task_cursor;
     };
     // Borrowed until the next call; copied under the view lock.
-    const tasks = s.engine.taskWindow(cursor);
+    const tasks = if (cursor) |at| s.engine.taskWindow(at) else null;
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
-    try s.view.setTasks(tasks);
+    if (tasks) |rows| try s.view.setTasks(rows);
     const o = if (s.overlay) |*o| o else return;
     const id = if (o.kind == .pager) o.task orelse return else return;
-    if (s.view.settled(id)) |b| return o.backgroundFacts(b.bg.?, false);
-    if (s.view.findTask(id)) |row| if (row.progress) |facts| try o.backgroundFacts(facts, true);
+    if (s.view.settled(id)) |b| return o.backgroundFacts(s.engine, b.archive, b.bg.?, false);
+    const facts = (s.view.findTask(id) orelse return).progress orelse return;
+    var buf: [128]u8 = undefined;
+    try o.backgroundFacts(s.engine, try livePath(&buf, id, facts), facts, true);
+}
+
+/// A running task's own archive by full ID, once it has one.
+fn livePath(buf: *[128]u8, id: m.task.Id, facts: m.task.Progress) !?[]const u8 {
+    if (!facts.hasArchive()) return null;
+    var name: [64]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&name);
+    return try m.task.archivePath(buf, try id.text(fixed.allocator()));
+}
+
+/// On the owner's thread: the window Progress asked for. Caller holds view.mutex.
+fn ownWindow(s: *App) !void {
+    try s.view.setTasks(s.engine.taskWindow(s.view.task_cursor));
 }
 
 fn winsize(rows: u16, cols: u16) v.Winsize {
@@ -2843,6 +2868,92 @@ test "draw schedules a poll timeout only while working" {
     try t.expectEqual(@as(i32, 1000), try app.draw(&frame));
     app.closeOverlay();
     try t.expectEqual(@as(i32, -1), try app.draw(&frame));
+}
+
+test "while idle, Progress reads the task window once a second, at once on a page change, and not on every redraw" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
+    defer engine.deinit();
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    const output = try t.allocator.alloc(u8, 128 * 1024);
+    defer t.allocator.free(output);
+    const saved = tty.writer().*;
+    tty.writer().* = .fixed(output);
+    defer tty.writer().* = saved;
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, tty.writer());
+    var frame = std.heap.ArenaAllocator.init(t.allocator);
+    defer frame.deinit();
+    var app = testApp(&engine);
+    defer app.view.deinit();
+    defer app.region.deinit();
+    defer app.closeOverlay();
+    app.tty = &tty;
+    app.terminal = &vx;
+    app.view.owner = &engine;
+    app.overlay = Overlay.progressView(&app.view);
+    // Archive activity without new file bytes still reaches Progress.
+    _ = engine.archive_version.fetchAdd(1, .release);
+    try t.expectEqual(@as(i32, 1000), try app.draw(&frame));
+    const first = engine.taskViews().version;
+    try t.expectEqual(first, app.view.task_version);
+    // A key's redraw before the deadline reads nothing and keeps the deadline.
+    _ = engine.archive_version.fetchAdd(1, .release);
+    const left = try app.draw(&frame);
+    try t.expect(left > 0 and left <= 1000);
+    try t.expectEqual(first, app.view.task_version);
+    // At the deadline the next redraw reads again.
+    app.poll_at = 0;
+    _ = try app.draw(&frame);
+    try t.expectEqual(first + 1, app.view.task_version);
+    // A page change reads at once.
+    app.view.task_cursor = 100;
+    _ = try app.draw(&frame);
+    try t.expectEqual(100, app.view.window_cursor);
+}
+
+test "during a turn the owner delivers the window Progress asked for, and a live pager follows the copied rows" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
+    defer engine.deinit();
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    defer s.stop();
+    s.wake_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer for (s.wake_fds) |fd| Io.Threaded.closeFd(fd);
+    s.view.owner = &engine;
+    s.worker = .{ .any_future = null, .result = {} };
+    defer s.worker = null;
+    // Progress asked for the window at slot 100; the owner's refresh of the
+    // first window reads that one too, on the owner's thread.
+    s.view.task_cursor = 100;
+    observeTasks(&s, .{ .version = 1 });
+    try t.expectEqual(100, s.view.window_cursor);
+    // A pager on a running task takes its facts from the rows the owner delivered.
+    s.view.task_cursor = 0;
+    const id: m.task.Id = .{ .epoch = 2, .call = 1, .op = 1 };
+    var row: rt.TaskView = .{ .id = id, .state = .running, .start_ms = 1, .timeout_s = 60, .progress = .{ .observed_bytes = 4, .saved_bytes = 4 } };
+    s.overlay = try Overlay.backgroundPager(t.allocator, &engine, null, row.progress.?, id);
+    row.progress.?.observed_bytes = 40;
+    observeTasks(&s, .{ .version = 2, .rows = &.{row}, .total = 1 });
+    try s.pollTasks(s.view.now());
+    try t.expectEqual(40, s.overlay.?.facts.?.observed_bytes);
 }
 
 test "Ctrl-click reads stable painted links across view, overlay, frame reset and diff; motion is quiet" {
