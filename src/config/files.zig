@@ -216,3 +216,32 @@ pub fn publish(a: A, io: Io, project: Io.Dir, writes: Writes, completed: *Comple
         try syncDir(p.dir);
     }
 }
+
+fn expectCredentialLinkRefused(root: []const u8, path: []const u8) !void {
+    const t = std.testing;
+    const home = try t.allocator.print("{s}/{s}", .{ root, path });
+    defer t.allocator.free(home);
+    const dir = credentialDirectory(t.io, home, false) catch |err| switch (err) {
+        error.NotDir, error.SymLinkLoop => return,
+        else => return err,
+    };
+    dir.close(t.io);
+    return error.FollowedSymlink;
+}
+
+test "credentialDirectory refuses symlinks above, at and below HOME" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    try tmp.dir.createDirPath(t.io, "real/home/.config/hanu");
+    try tmp.dir.symLink(t.io, "real", "ancestor", .{ .is_directory = true });
+    try tmp.dir.symLink(t.io, "real/home", "alias", .{ .is_directory = true });
+    try expectCredentialLinkRefused(root, "ancestor/home");
+    try expectCredentialLinkRefused(root, "alias");
+
+    try tmp.dir.rename("real/home/.config", tmp.dir, "real/home/other", t.io);
+    try tmp.dir.symLink(t.io, "other", "real/home/.config", .{ .is_directory = true });
+    try expectCredentialLinkRefused(root, "real/home");
+}
