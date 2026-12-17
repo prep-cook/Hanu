@@ -1,10 +1,10 @@
-from wire import case, revision, modern, handshake, send, read, reply, failure, request
+import os
+from wire import case, revision, modern, first_tool_request, send, read, reply, failure, request
 
-idx = handshake()
 notify = dict(jsonrpc='2.0', method='notifications/progress', params={})
 tool = dict(name='a.B-_0', description='你好', inputSchema=dict(type='object', properties={}))
-if case == 'list':
-    request('tools/list', idx)
+if case in ('list', 'queued-init'):
+    idx = first_tool_request('tools/list')
     send(notify)
     send(reply(400, {}))
     send(failure(str(idx), -32021))
@@ -30,12 +30,13 @@ if case == 'list':
     send(reply(idx + 1, {'tools': [], 'nextCursor': 'a\nb'}))
     request('tools/list', idx + 2, cursor='a\nb')
     last = reply(idx + 2, {'tools': [dict(tool, name='A.B-_0')], 'nextCursor': None})
+    os.close(0)
     send([last] if revision == '2025-03-26' else last)
 elif case in ('late-modern', 'late-legacy', 'init-error'):
-    request('tools/list', idx)
+    idx = first_tool_request('tools/list')
     send(reply(idx, {'tools': []}))
 else:
-    request('tools/call', idx, name='-test', arguments={'n': 123456789012345678901, 's': '\n'})
+    idx = first_tool_request('tools/call', name='-test', arguments={'n': 123456789012345678901, 's': '\n'})
     blocks = [dict(type='text', text='line 1\nline 2'),
               dict(type='image', data='AA==', mimeType='image/png'),
               dict(type='audio', data='YWI=', mimeType='audio/wav'),

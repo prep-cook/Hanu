@@ -48,8 +48,7 @@ def read():
     return json.loads(sys.stdin.buffer.readline())
 
 
-def request(method, i, **params):
-    msg = read()
+def check_request(msg, method, i, **params):
     assert msg['jsonrpc'] == '2.0' and msg['method'] == method
     assert ('id' in msg) == (i is not None) and msg.get('id') == i
     if method == 'server/discover' or (revision == modern and method.startswith('tools/')):
@@ -57,8 +56,14 @@ def request(method, i, **params):
     assert msg.get('params', {}) == params
 
 
-def initialize():
-    request('initialize', 2, protocolVersion='2025-11-25', clientInfo=client, capabilities={})
+def request(method, i, **params):
+    check_request(read(), method, i, **params)
+
+
+def initialize(msg=None):
+    if msg is None:
+        msg = read()
+    check_request(msg, 'initialize', 2, protocolVersion='2025-11-25', clientInfo=client, capabilities={})
 
 
 def handshake():
@@ -81,6 +86,9 @@ def handshake():
             send(reply(1, discovered))
         return 3
     if revision == modern:
+        if case == 'queued-init':
+            # Wait for the fallback without consuming it, as on a cold Python start.
+            assert sys.stdin.buffer.peek(1)
         send(reply(1, discovered))
         return 2
     send(failure(1, -32099))
@@ -88,3 +96,17 @@ def handshake():
     send(reply(2, initialized))
     request('notifications/initialized', None)
     return 3
+
+
+def first_tool_request(method, **params):
+    i = handshake()
+    msg = read()
+    # A slow start can leave initialize queued behind discovery. The modern
+    # reply still wins, but initialize has already taken request ID 2.
+    if i == 2 and msg.get('method') == 'initialize':
+        initialize(msg)
+        send(failure(2, -32601))
+        i = 3
+        msg = read()
+    check_request(msg, method, i, **params)
+    return i

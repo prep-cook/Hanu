@@ -75,6 +75,25 @@ test "list: four revisions, opaque cursors, stale and unknown ids, ping and batc
     }
 }
 
+test "list: initialize already queued when the modern peer answers discovery" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const opts = try f.options("tests/mcp/tools.py", "queued-init", modern);
+    const result = try f.cmd.list(f.arena.allocator(), opts);
+    try t.expectEqual(modern, result.revision);
+    try t.expectEqual(2, result.tools.len);
+    try f.reaped("");
+}
+
+test "list: peer closes stdin before delivering discovery" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const opts = try f.fault("probe-closed");
+    try t.expectError(error.BrokenPipe, f.cmd.list(f.arena.allocator(), opts));
+    try t.expectEqualStrings("tools/list", f.cmd.diagnostic.method);
+    try f.reaped("");
+}
+
 test "list: skip unsupported names across pages but reject them on call" {
     var f = Fixture.init();
     defer f.deinit();
