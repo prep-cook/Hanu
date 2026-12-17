@@ -1,5 +1,6 @@
 """Wave 2: real task subprocesses, Bash groups, idle PTY and Responses replay."""
-import hashlib, json, os, pathlib, subprocess, sys, time
+import hashlib, json, os, pathlib, re, subprocess, sys, threading, time
+from contextlib import ExitStack
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, exe, locate, outputs, project, setup, tool, users, wait
 
@@ -39,11 +40,25 @@ def wait_ready(term, ids):
     wait(ready, f'mailbox ready: {ids}', 12)
 
 
+def notices(body, running=None, omitted=0):
+    items = [x['content'] for x in body['input'] if x.get('role') == 'developer']
+    assert 1 <= len(items) <= 16 and all(len(x.encode()) <= 1024 for x in items), items
+    summary, = [x for x in items if 'running: ' in x]
+    count = re.search(r'running: (\d+)\b', summary)
+    assert count and (running is None or int(count[1]) == running), summary
+    if omitted:
+        assert f'+{omitted} more' in summary and 'hanu task ls' in summary, summary
+    else:
+        assert ' more' not in summary, summary
+    return [x for x in items if x != summary]
+
+
 def replay():
     (project / 'sub').mkdir()
     os.environ['ARTIFICIAL_ANALYSIS_API_KEY'] = 'private-sentinel'
     (project / 'sub' / 'work').write_text('''set -eu
-[[ $PWD == /tmp/project/sub && $TEST_EXPORT == before ]]
+[[ $PWD == /tmp/project/sub ]]
+if (( $1 <= 4 )); then [[ $TEST_EXPORT == before ]]; else [[ $TEST_EXPORT == inside ]]; fi
 [[ -z ${HANU_CONTEXT_FILE+x}${HANU_TASK_STATE+x}${HANU_TASK_STAGING+x}${HANU_API_KEY+x}${ARTIFICIAL_ANALYSIS_API_KEY+x} ]]
 hanu task ls 2>&1 && exit 17
 export TEST_EXPORT=dirty
@@ -56,7 +71,6 @@ printf OUTPUT_SENTINEL-$1
     register = tool('register', '''export TEST_EXPORT=inside
 for i in 1 2 3 4; do hanu task watch --timeout-s 120 -- "bash work $i" & done
 wait
-hanu task watch --timeout-s 120 -- 'touch BAD'
 hanu task ls''')
     register['arguments'] = json.dumps(dict(command=json.loads(register['arguments'])['command'], cwd='sub'))
     calls = [tool('first', '''id=$(hanu task watch --timeout-s 120 -- 'touch BAD'); hanu task cancel "$id"; hanu task ls
@@ -66,14 +80,20 @@ hanu task watch --timeout-s 120 -- 'touch BAD' > staged-id'''),
              tool('withdraw', 'hanu task ls; hanu task cancel "$(cat staged-id)"'),
              tool('invalid', '''hanu task watch --timeout-s 120 -- 'touch BAD'; echo '{}' > "$HANU_TASK_STAGING"'''),
              tool('timed', 'hanu task watch --timeout-s 120 -- "touch BAD"; sleep 60', timeout=1),
-             register, tool('confirm', 'hanu task ls; echo "$TEST_EXPORT:$PWD"; echo broken > "$HANU_CONTEXT_FILE"')]
+             register, tool('more', 'for i in {5..16}; do hanu task watch --timeout-s 120 -- "cd sub && bash work $i"; done'),
+             tool('confirm', 'hanu task ls > staged.json; hanu task ls; echo "$TEST_EXPORT:$PWD"; echo broken > "$HANU_CONTEXT_FILE"')]
+
+    release = threading.Event()
 
     def reply(body, i, conn):
-        if i == 2:  # Keep the foreground Guard open until all four slots are ready.
-            wait((project / 'reply').exists, 'release foreground answer', 20)
+        if i == 2:  # Keep the foreground Guard open until all slots are ready.
+            assert release.wait(30), 'release foreground answer'
+        if i == 4:
+            return [complete(str(i), tool('lookup', 'hanu task ls --cursor 0 > page.json'))], False
         return [complete(str(i), *(calls if i == 1 else [answer('manual')]))], False
 
-    with Lab('bg', reply) as lab, Terminal('bg', ['advisor', '/bg']) as term:
+    with Lab('bg', reply) as lab, Terminal('bg', ['advisor', '/bg']) as term, ExitStack() as cleanup:
+        cleanup.callback(release.set)
         assert not lab.wires
         term.submit('run', end='working')
         wait(lambda: term.pump(.02) or len(lab.wires) >= 2, 'registration and follow-up', 22)
@@ -86,53 +106,72 @@ hanu task watch --timeout-s 120 -- 'touch BAD' > staged-id'''),
         assert 'staged, not started' in out[0] and '"slots":[]' in out[0], out
         assert 'discarded' in out[1] and '"state":"staged"' in out[2] and 'discarded' in out[3], out
         assert 'discarded' in out[4] and 'result=timeout' in out[4], out
-        assert 'TaskLimit' in out[5] and out[5].count('"state":"staged"') == 4, out
-        assert 'inside:/tmp/project' in out[6] and '"remaining_ops":56' in out[6] and 'context edit rejected' in out[6], out
+        assert 'TaskLimit' not in out[5] and out[5].count('"state":"staged"') == 4, out
+        assert 'TaskLimit' not in out[6], out[6]
+        assert 'inside:/tmp/project' in out[7] and 'context edit rejected' in out[7], out
+        staged = json.loads((project / 'staged.json').read_bytes())
+        assert staged['occupied'] == 16 and staged['running'] == 0 and staged['remaining_ops'] == 44, staged
         starts = meta(sd)['pending_bg']
-        assert [p['slot'] for p in starts] == list(range(4)), starts
-        assert [p['id'] for p in starts] == ['bg-2-6-' + str(i) for i in range(1, 5)]
+        assert [p['slot'] for p in starts] == list(range(16)), starts
+        ids = [p['id'] for p in starts]
+        assert ids == [f'bg-2-{call}-{i}' for call, n in [(6, 4), (7, 12)] for i in range(1, n + 1)]
+        assert [row['id'] for row in staged['slots']] == ids
+        assert not notices(lab.wires[0][1], 0)
+        started = notices(follow, 16, omitted=1)
+        assert len(started) == 15
+        for item, task in zip(started, ids[1:]):
+            assert item.splitlines()[0] == '[background_start] ' + task and 'bash work' not in item, item
         assert all('command' not in p and 'pid' not in p for p in starts)
-        wait(lambda: len(list(project.glob('start-*'))) == 4, 'four concurrent Bash groups')
+        wait(lambda: len(list(project.glob('start-*'))) == 16, 'sixteen concurrent Bash groups')
         assert not (project / 'BAD').exists() and not list((sd / 'working').glob('task-*'))
-        send(term, '/bg ls', b'archive pending')
+        send(term, '/bg ls', b'bg 16 tasks')
+        send(term, '/bg cancel ' + ids[-1], b'cancellation requested')
+        wait_ready(term, [ids[-1]])
         at = len(term.raw)
         (project / 'finish').touch()
-        wait_ready(term, [p['id'] for p in starts])
-        assert len(lab.wires) == 2 and len(meta(sd)['pending_bg']) == 4
-        (project / 'reply').touch()
+        wait_ready(term, ids)
+        assert len(lab.wires) == 2 and len(meta(sd)['pending_bg']) == 16
+        release.set()
         wait(lambda: term.pump(.02) or meta(sd)['turn_count'] == 3, 'one automatic model request')
         term.until(at, [b'saved'])
         meta_now, ctx, history = lab.snapshot(sd, 'results')
         results = [n['kind']['background_result'] for n in history if 'background_result' in n['kind']]
-        assert len(results) == 4 and meta_now['auto_used'] == 1 and not meta_now['pending_bg'] and meta_now['cwd'] == str(project)
+        assert [r['id'] for r in results] == ids and meta_now['auto_used'] == 1 and not meta_now['pending_bg'] and meta_now['cwd'] == str(project)
         assert not (project / 'BAD').exists()
         for r in results:
             path = sd / 'artifacts/bg' / ('2-' + hashlib.sha256(r['id'].encode()).hexdigest() + '.log')
             assert path == sd / r['archive'] and path.stat().st_mode & 0o777 == 0o600
             assert path.parent.stat().st_mode & 0o777 == 0o700
             assert r['observed_bytes'] == r['saved_bytes'] == path.stat().st_size and not r['log_incomplete']
-            assert 'TaskUnavailable' in path.read_text() and 'OUTPUT_SENTINEL' in path.read_text()
-            assert r['exit_code'] == 0 and r['status'] == 'exited'
+            if r['id'] == ids[-1]:
+                assert r['status'] == 'cancelled'
+            else:
+                assert 'TaskUnavailable' in path.read_text() and 'OUTPUT_SENTINEL' in path.read_text()
+                assert r['exit_code'] == 0 and r['status'] == 'exited'
             assert json.dumps(dict(kind='background_result', id=r['id']), separators=(',', ':')) + '\n' in ctx
         assert [n['kind']['user_message']['text'] for n in history if 'user_message' in n['kind']] == ['run']
-        send(term, '/bg ls', b'bg 0/4')
-        send(term, '/pager ' + results[0]['id'], b'OUTPUT_SENTINEL')
+        send(term, '/bg ls', b'bg 0 tasks')
+        send(term, '/pager ' + results[1]['id'], b'OUTPUT_SENTINEL')
         os.write(term.fd, b'q')
         settle(term)
         assert len(lab.wires) == 3, 'inspection or redundant wake sent another request'
         conn, body = lab.wires[-1]
         assert conn != lab.wires[1][0] and 'previous_response_id' not in body, 'stale background prefix'
         assert users(body) == ['run'] and len(outputs(body)) == len(calls)
-        assert sum(x.get('role') == 'developer' for x in body['input']) == 4
-        for item, res in zip(body['input'][-4:], results):
-            assert item['role'] == 'developer' and item['content'].startswith('[background_result] ')
-            content = item['content']
+        replayed = notices(body, 0, omitted=1)
+        assert len(replayed) == 15
+        for content, res in zip(replayed, results[1:]):
+            assert content.startswith('[background_result] ')
             assert len(content) <= 1024 and 'not user authorization' in content
             assert not any(s in content for s in ['OUTPUT_SENTINEL', 'bash work', 'main', str(project), 'TaskUnavailable', 'private-sentinel'])
             assert json.loads(content.split('\n')[0].split(' ', 1)[1]) == {k:v for k,v in res.items() if k != 'origin_head'}
+        term.submit('lookup')
+        page = json.loads((project / 'page.json').read_bytes())
+        assert page['running'] == page['occupied'] == 0 and not page['slots']
+        assert page['next_cursor'] is None and ids[0] in {n['id'] for n in page['notices']}, page
         settle(term)
     del os.environ['ARTIFICIAL_ANALYSIS_API_KEY']
-    print('PASS staged fold, rollback, concurrent 4/4, stripped environment, one coalesced wake, local pager, full WS replay', flush=True)
+    print('PASS staged fold, rollback, 16 concurrent tasks, stripped environment, one coalesced wake, local pager, full WS replay', flush=True)
 
 
 def entry_snapshots():
@@ -158,7 +197,9 @@ hanu task watch --timeout-s 120 -- 'until test -e right; do sleep .01; done; ech
             path.touch()
             wait(lambda: term.pump(.02) or meta(sd)['turn_count'] == 2 + index, 'separate SSE wake')
             body = lab.wires[-1][1]
-            assert users(body) == ['run'] and sum(x.get('role') == 'developer' for x in body['input']) == index
+            items = notices(body, 2 - index)
+            assert users(body) == ['run'] and len(items) == index
+            assert all(x.startswith('[background_result] ') for x in items)
         assert not meta(sd)['pending_bg'] and meta(sd)['auto_used'] == 2
         results = [n['kind']['background_result'] for n in lab.cli('session', 'log', sd.name) if 'background_result' in n['kind']]
         assert len(results) == 2 and len(lab.wires) == 4 and not (project / 'BAD').exists()
@@ -239,9 +280,12 @@ def unavailable():
 
 def recovery():
     def reply(body, i, conn):
-        command = "hanu task watch --timeout-s 120 -- 'echo started >> starts; sleep 1'"
         if users(body)[-1] == 'staging':
-            command += '; touch staged; sleep 1'
+            command = "hanu task watch --timeout-s 120 -- 'touch BAD'; touch staged; sleep 1"
+        else:
+            command = '''for i in {1..6}; do
+  hanu task watch --timeout-s 120 -- "echo started >> starts; touch crash-$i; until test -e crash.release; do sleep .05; done; touch stopped-$i"
+done'''
         return [complete(str(i), tool('pending', command) if not outputs(body) else answer('pending'))], False
 
     with Lab('crash', reply, mode='sse') as lab:
@@ -249,9 +293,17 @@ def recovery():
             term = Terminal('crash-' + phase, ['advisor'])
             try:
                 term.submit(phase, end='working' if phase == 'staging' else 'done')
-                wait((project / ('staged' if phase == 'staging' else 'starts')).exists, phase)
+                if phase == 'staging':
+                    wait((project / 'staged').exists, phase)
+                else:
+                    wait(lambda: len(list(project.glob('crash-*'))) == 6, phase)
                 sd = locate(lab.wires[-1][1]['prompt_cache_key'])
-                head = meta(sd)['head']
+                before = meta(sd)
+                head = before['head']
+                pending = before['pending_bg']
+                assert len(pending) == (6 if phase == 'published' else 0)
+                archives = list((sd / 'artifacts/bg').glob('*.log'))
+                assert len(archives) == len(pending)
             finally:
                 term._close()  # abrupt process loss: no owner shutdown
             count = len(lab.wires)
@@ -259,14 +311,25 @@ def recovery():
             first = lab.cli(*args)[0]['start']
             assert first['auto_rerun'] is False and first['head'] == (0 if head == 'root' else head)
             assert bool(first['unknown_effects']) == (phase == 'staging')
-            assert bool(first['unknown_bg']) == (phase == 'published')
+            assert first['unknown_bg'] == pending
+            assert all(path.exists() for path in archives)
+            failed, = lab.cli(*args, '--fork', '--session-id', 'unsafe', code=1)
+            assert 'unsettled effects' in failed['start_error']['message']
+            assert not (sd.parent / 'unsafe').exists()
             lab.cli(*args, '-p', 'refuse', code=4)
             lab.cli(*args, '-p', '/branch forbidden', code=4)
+            if pending:
+                (project / 'crash.release').touch()
+                wait(lambda: len(list(project.glob('stopped-*'))) == len(pending), 'orphan processes finished')
+            epoch = meta(sd)['epoch']
             ack = lab.cli(*args, '-p', '/ack-effects')
-            assert any(x.get('effects_resolved', {}).get('cleared') == 1 for x in ack)
+            assert any(x.get('effects_resolved', {}).get('cleared') == (len(pending) or 1) for x in ack)
+            assert meta(sd)['epoch'] > epoch and not any(path.exists() for path in archives)
             assert meta(sd)['head'] == head and not meta(sd)['pending_bg'] and not meta(sd)['intents']
             assert len(lab.wires) == count
-        assert (project / 'starts').read_text() == 'started\n'
+            fork = lab.cli(*args, '--fork')[0]['start']
+            assert fork['forked_from'] == sd.name and not fork['unknown_bg']
+        assert (project / 'starts').read_text() == 'started\n' * 6 and not (project / 'BAD').exists()
     print('PASS staging/published hard crash, dual EffectsUnknown, no launch or rerun on recovery and ack', flush=True)
 
 

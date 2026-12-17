@@ -2,7 +2,7 @@
 import base64, hashlib, json, os, pathlib, shlex, subprocess, sys, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, exe, locate, outputs, project, setup, tool, users, wait
-from wave2 import wait_ready
+from wave2 import notices, wait_ready
 
 
 def meta(sd):
@@ -21,8 +21,8 @@ def quiet(term):
 
 
 def events(body):
-    return [json.loads(item['content'].split('\n')[0].removeprefix('[background_result] '))
-            for item in body['input'] if item.get('role') == 'developer']
+    return [json.loads(item.split('\n')[0].removeprefix('[background_result] '))
+            for item in notices(body) if item.startswith('[background_result] ')]
 
 
 def replay(body, prompts, count):
@@ -66,7 +66,7 @@ def resume(lab, sd, used, tripped):
     headless_refusals(lab, sd)
     count = len(lab.wires)
     with Terminal(lab.name + '-resume', ['--resume', sd.name]) as term:
-        local(term, '/bg ls', b'0/4')
+        local(term, '/bg ls', b'bg 0 tasks')
         quiet(term)
         assert len(lab.wires) == count
         assert meta(sd)['auto_used'] == used and meta(sd)['auto_tripped'] is tripped
@@ -123,7 +123,7 @@ def hard_cap():
             until(term, lambda: meta(sd)['turn_count'] == 6 and meta(sd)['status'] == 'done', 'four automatic requests')
             assert len(meta(sd)['pending_bg']) == 3 and meta(sd)['auto_used'] == 4
             local(term, '/theme', b'theme:')
-            local(term, '/bg ls', b'3/4')
+            local(term, '/bg ls', b'bg 3 tasks')
             assert len(lab.wires) == 6 and meta(sd)['auto_used'] == 4
             for n in [5, 6, 7]:
                 at = len(term.raw)
@@ -131,11 +131,11 @@ def hard_cap():
                 until(term, lambda: len(meta(sd)['pending_bg']) == 7 - n, f'settled {n}')
                 if n == 5:
                     term.until(at, [term.osc('done')])
-                    local(term, '/bg ls', b'2/4')
+                    local(term, '/bg ls', b'bg 2 tasks')
                 if n == 6:
                     paused(term, at, 'Auto paused 6/6 · send a message', blocked=False)
                 assert meta(sd)['auto_used'] == min(n, 6) and not meta(sd)['auto_tripped']
-            local(term, '/bg ls', b'0/4')
+            local(term, '/bg ls', b'bg 0 tasks')
             quiet(term)
             assert len(lab.wires) == 8 and len({conn for conn, _ in lab.wires}) == 7
             for n, (_, body) in enumerate(lab.wires[2:], 1):
