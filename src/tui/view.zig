@@ -1079,7 +1079,7 @@ fn committable(s: *const View, i: usize) bool {
     if (lineage and i >= s.published_upto) return false;
     return switch (b.kind) {
         .assistant, .thought => !b.staged,
-        .bash => (b.finished() or b.state == .not_started) and !(b.group.role == .head and b.group.open),
+        .bash => (b.finished() or b.state == .not_started) and !b.group.open,
         else => true,
     };
 }
@@ -3738,9 +3738,13 @@ test "inline: nothing commits before its batch is published, a same-head reconci
     try t.expectEqualStrings("", try committedText(a, &ui));
     try ui.update(.{ .published = @fromBackingInt(2) });
     const batch = try committedText(a, &ui);
-    for ([_][]const u8{ "❯ second", "◆ let me", "● Bash(echo y)" }) |part| try t.expect(mem.find(u8, batch, part) != null);
+    for ([_][]const u8{ "❯ second", "◆ let me" }) |part| try t.expect(mem.find(u8, batch, part) != null);
+    // The lone call waits: a call in the next batch could join it.
+    try t.expect(mem.find(u8, batch, "Bash(") == null);
     try ui.update(.{ .text = "do" });
-    try t.expectEqualStrings("", try committedText(a, &ui)); // streaming
+    // The text closes it; the text itself still streams.
+    try t.expectEqualStrings("● Bash(echo y)", (try committedRows(a, &ui, 60))[0]);
+    try t.expectEqualStrings("", try committedText(a, &ui));
     try ui.update(.{ .answer = "done." });
     try t.expect(mem.startsWith(u8, try committedText(a, &ui), "◆ done."));
     try t.expect(!ui.committing());
@@ -4355,4 +4359,37 @@ test "stop-task cells: a /bg cancel answered stopped, already finished or not fo
     try t.expectEqualStrings("● Stop task", discarded[0]);
     try t.expectEqualStrings("  ⎿  make watch · stopped", discarded[1]);
     try t.expectEqual(3, discarded.len);
+}
+
+/// The live area as painted at `tick`, bottom-anchored in `win`.
+fn liveRows(a: A, ui: *View, win: v.Window, tick: i64) ![]const []const u8 {
+    ui.palette().canvas(win);
+    const n = try ui.liveCells(a, win, tick);
+    const out = try a.alloc([]const u8, n);
+    for (out, win.height - n..) |*line, y| line.* = try rowText(a, win, @intCast(y));
+    return out;
+}
+
+test "a lone call waits for a boundary, so a call in the next batch joins its group after a repaint" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try runCall(&ui, "a", "true", 0, "");
+    try ui.update(.{ .published = @fromBackingInt(1) });
+    // Painted between the batches: the live area shows the call, scrollback does not.
+    try t.expectEqual(0, (try committedRows(a, &ui, 60)).len);
+    try t.expect(rowOf(try liveRows(a, &ui, try testWindow(a, 60, 8), 1000), "Bash(true)") != null);
+    try runCall(&ui, "b", "false", 1, "no\n");
+    try ui.update(.{ .published = @fromBackingInt(2) });
+    try t.expectEqual(0, (try committedRows(a, &ui, 60)).len);
+    try ui.update(.{ .text = "Done." });
+    const rows = try committedRows(a, &ui, 60);
+    try t.expectEqualStrings("● Ran 2 shell commands · 1 failed (ctrl+o to expand)", rows[0]);
+    try t.expectEqualStrings("  ⎿  $ false · exit 1", rows[1]);
+    try t.expectEqualStrings("     no", rows[2]);
+    try t.expect(rowOf(rows, "Bash(") == null);
 }

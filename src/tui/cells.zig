@@ -30,6 +30,7 @@ pub const Group = struct {
     calls: usize = 0,
     failed: usize = 0,
     /// Until text or the turn's end flushes it; an open group never commits.
+    /// A single call at the end of a working turn is held the same way.
     open: bool = false,
     /// The command the open group's hint row shows.
     hint: []const u8 = "",
@@ -408,9 +409,10 @@ fn joins(b: *const Block) enum { call, pass, stop } {
 /// not end a run; text, a user message, a notice, the turn summary or the end
 /// of the turn does. Outside the Ctrl+O view a run of two or more shows one line:
 /// its first call is the head, thinking and blank text inside it are hidden, and each call
-/// keeps only what `stepBody` shows. While `working`, the last run stays open;
-/// otherwise its last call is sealed so later calls start a new run. A group
-/// with a call still running stays open too: its line is not final.
+/// keeps only what `stepBody` shows. While `working`, the last run stays open,
+/// even a single call, which the next batch can join; otherwise its last call
+/// is sealed so later calls start a new run. A group with a call still running
+/// stays open too: its line is not final.
 ///
 /// A head marked `expanded` keeps its run as single cells: the seam for an
 /// in-place toggle.
@@ -446,7 +448,12 @@ pub fn foldGroups(blocks: []Block, working: bool, fold: Fold) void {
 }
 
 fn collapse(run: []Block, calls: usize, open: bool, fold: Fold) void {
-    if (calls < 2 or fold == .expanded or run[0].expanded) return;
+    if (fold == .expanded or run[0].expanded) return;
+    if (calls < 2) {
+        // A later call can still join it and put a group line on top: hold it.
+        run[0].group.open = open;
+        return;
+    }
     var failed: usize = 0;
     var running = false;
     var latest: []const u8 = "";
