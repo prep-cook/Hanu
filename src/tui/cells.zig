@@ -32,7 +32,7 @@ pub const Group = struct {
     /// Until text or the turn's end flushes it; an open group never commits.
     /// A single call at the end of a working turn is held the same way.
     open: bool = false,
-    /// The command the open group's hint row shows.
+    /// The command the open group's hint row shows, on its last block.
     hint: []const u8 = "",
 };
 
@@ -471,8 +471,11 @@ fn collapse(run: []Block, calls: usize, open: bool, fold: Fold) void {
             else => {},
         }
     }
-    run[0].group = .{ .role = .head, .calls = calls, .failed = failed, .open = open or running, .hint = latest };
+    run[0].group = .{ .role = .head, .calls = calls, .failed = failed, .open = open or running };
+    // The hint sits on the last call, right above the running call's lines.
     run[run.len - 1].group.last = true;
+    run[run.len - 1].group.open = open or running;
+    run[run.len - 1].group.hint = latest;
 }
 
 const Label = struct { text: []const u8, style: v.Style };
@@ -637,12 +640,14 @@ fn bashBody(b: *const Block, c: Ctx) !Body {
     return .{ .head = head, .fold = .{ .text = more, .style = .{ .fg = pal.muted } }, .text = quiet };
 }
 
-/// What a call inside a collapsed group shows: a running call's last lines;
-/// once committed, a failure's tail under a label naming the call.
+/// What a call inside a collapsed group shows: a running call's last lines,
+/// and a failure's tail under a label naming the call, live or committed.
 fn stepBody(b: *const Block, c: Ctx) !Body {
     if (b.state == .running) return .{ .tail = @min(b.lines(), live_lines), .text = .{ .fg = c.pal.subtle }, .elbow = false };
-    if (c.fold == .live or !b.exceptional()) return .{};
-    var p = try bashBody(b, c);
+    if (!b.exceptional()) return .{};
+    var committed = c;
+    if (c.fold == .live) committed.fold = .committed;
+    var p = try bashBody(b, committed);
     const label = p.label orelse return p;
     const room = b.width -| body_x -| theme.width(kit.glyph.sep) -| theme.width(label.text);
     if (room < 8) return p;
@@ -911,11 +916,19 @@ pub fn rows(b: *const Block, c: Ctx) !usize {
     return top(b) + try bodyCount(b, c) + 1;
 }
 
-/// A grouped call's rows: the head's line (and the open group's hint), what
-/// `stepBody` shows, and the gap after the group's last block.
+/// A grouped call's rows: the head's line, the open group's hint on its last
+/// call, what `stepBody` shows, and the gap after the group's last block.
 fn groupRows(b: *const Block, c: Ctx) !usize {
-    const head: usize = if (b.group.role == .head) 1 + @as(usize, @intFromBool(b.group.open)) else 0;
-    return head + (try stepBody(b, c)).count() + @intFromBool(b.group.last);
+    return groupTop(b) + (try stepBody(b, c)).count() + @intFromBool(b.group.last);
+}
+
+/// Rows before a grouped call's body: the head's line, then the hint.
+fn groupTop(b: *const Block) usize {
+    return @as(usize, @intFromBool(b.group.role == .head)) + @intFromBool(hinted(b));
+}
+
+fn hinted(b: *const Block) bool {
+    return b.group.role == .member and b.group.last and b.group.open;
 }
 
 /// Rows of a header cell, without its gap: the chick, or one line when narrow.
@@ -1079,23 +1092,23 @@ fn commandRow(b: *const Block, c: Ctx, w: v.Window, y: u16, i: usize, shown: usi
 }
 
 /// A collapsed group: the head's `● Ran N shell commands · K failed` line,
-/// or `Running…` and a dim hint with the latest command while open; then
-/// what each call keeps.
+/// or `Running…` while open; what each call keeps; and on the open group's
+/// last call a dim hint with the latest command.
 fn paintGroup(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
     const pal = c.pal;
     var k = j;
     if (b.group.role == .head) {
         if (k == 0) return groupLine(b, c, w, y);
         k -= 1;
-        if (b.group.open) {
-            if (k == 0) {
-                _ = kit.dim(pal, w, y, elbow_x, kit.glyph.elbow);
-                const cmd = try command.preview(c.a, b.group.hint, 0, "", c.home, w.width -| body_x -| 2);
-                _ = kit.dim(pal, w, y, body_x, try c.a.print("$ {s}", .{cmd}));
-                return;
-            }
-            k -= 1;
+    }
+    if (hinted(b)) {
+        if (k == 0) {
+            _ = kit.dim(pal, w, y, elbow_x, kit.glyph.elbow);
+            const cmd = try command.preview(c.a, b.group.hint, 0, "", c.home, w.width -| body_x -| 2);
+            _ = kit.dim(pal, w, y, body_x, try c.a.print("$ {s}", .{cmd}));
+            return;
         }
+        k -= 1;
     }
     const p = try stepBody(b, c);
     if (k < p.count()) paintBody(c, w, y, &b.doc, p, k);
@@ -1149,9 +1162,9 @@ fn paintStop(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
 pub fn selectable(b: *const Block, c: Ctx, width: u16, j: usize) !?Selection.Row {
     if (b.kind == .stop) return null;
     if (b.kind == .bash and b.group.role != .none) {
-        const head: usize = if (b.group.role == .head) 1 + @as(usize, @intFromBool(b.group.open)) else 0;
-        if (j < head) return null;
-        return selectBody(&b.doc, try stepBody(b, c), j - head, width);
+        const top_rows = groupTop(b);
+        if (j < top_rows) return null;
+        return selectBody(&b.doc, try stepBody(b, c), j - top_rows, width);
     }
     if (b.kind == .bash) {
         if (j == 0) {

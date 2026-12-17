@@ -1136,7 +1136,7 @@ fn sealLast(s: *View) void {
 fn holdHint(s: *View, tick: i64) void {
     for (s.blocks.items, 0..) |*head, i| {
         if (head.group.role != .head or !head.group.open) continue;
-        var latest: ?*const Block = null;
+        var latest: ?*Block = null;
         var held: ?*const Block = null;
         for (s.blocks.items[i..]) |*b| {
             if (b.kind == .bash and b.group.role != .none) {
@@ -1145,12 +1145,13 @@ fn holdHint(s: *View, tick: i64) void {
             }
             if (b.group.last) break;
         }
+        // The group's last block is its newest call; it carries the hint.
         const newest = latest orelse return;
         if (held == null or (held != newest and tick - s.hint_call.at >= hint_ms)) {
             s.hint_call = .{ .serial = newest.serial, .at = tick };
             held = newest;
         }
-        head.group.hint = held.?.cmd;
+        newest.group.hint = held.?.cmd;
         return;
     }
 }
@@ -4305,10 +4306,11 @@ test "an open group says Running, shows the latest command for at least 700 ms a
     try runCall(&ui, "c", "git status", 0, "");
     const held = try live(a, &ui, w, 1500);
     try t.expectEqualStrings("● Running 3 shell commands… · 1 failed", held[0]);
-    try t.expectEqualStrings("  ⎿  $ zig build test", held[1]);
+    try t.expectEqualStrings("  ⎿  $ zig build test · exit 1", held[1]);
+    try t.expectEqualStrings("  ⎿  $ zig build test", held[2]);
     const moved = try live(a, &ui, w, 1700);
-    try t.expectEqualStrings("  ⎿  $ git status", moved[1]);
-    try t.expectEqual(3, moved.len);
+    try t.expectEqualStrings("  ⎿  $ git status", moved[2]);
+    try t.expectEqual(4, moved.len);
 }
 
 test "stop-task cells: a /bg cancel answered stopped, already finished or not found, a refused one, and staged tasks an interruption discards" {
@@ -4392,4 +4394,22 @@ test "a lone call waits for a boundary, so a call in the next batch joins its gr
     try t.expectEqualStrings("  ⎿  $ false · exit 1", rows[1]);
     try t.expectEqualStrings("     no", rows[2]);
     try t.expect(rowOf(rows, "Bash(") == null);
+}
+
+test "an open group keeps each failed call's label and tail while the next call runs" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    try ui.update(.{ .status = .{ .working = .{} } });
+    try runCall(&ui, "a", "make", 2, "e1\ne2\n");
+    try ui.update(.{ .tool_call = .{ .call_id = "b", .args = .{ .command = "sleep 60" } } });
+    try ui.update(.{ .tool_started = "b" });
+    try ui.update(.{ .tool_preview = .{ .id = "b", .text = "tick\n", .total = 5 } });
+    const got = try liveRows(a, &ui, try testWindow(a, 60, 12), 1000);
+    const want = [_][]const u8{ "● Running 2 shell commands… · 1 failed", "  ⎿  $ make · exit 2", "     e1", "     e2", "  ⎿  $ sleep 60", "     tick", "" };
+    try t.expectEqual(want.len, got.len);
+    for (want, got) |line, row| try t.expectEqualStrings(line, row);
 }
