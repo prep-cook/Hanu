@@ -122,6 +122,8 @@ def paging():
             os.write(term.fd, b'\x1b[6~')
             for _ in range(4):
                 term.pump(.05)
+        # The window can paint t101 before its last row arrives on a slow runner.
+        wait(lambda: shown('t101') and shown('t108'), 'Progress page 2', 5)
         lines = term.screen.lines()
         assert any('t101' in line for line in lines) and any('t108' in line for line in lines), lines
         assert not any('t100' in line for line in lines), lines
