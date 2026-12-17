@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const mem = std.mem;
 pub const files = @import("files.zig");
 
+pub const credentials = @import("credentials.zig");
 pub const auth = @import("auth.zig");
 pub const advisor = @import("advisor.zig");
 pub const models = @import("models.zig");
@@ -310,6 +311,7 @@ pub const Config = struct {
     directory: models.Directory,
     cache_dir: ?files.Path,
     api: provider.transport.Api = .responses,
+    trusted_api: ?provider.transport.Api = null,
     urls: provider.transport.Endpoints,
     config_dir: ?[]const u8,
     session_root: ?[]const u8, // No persistent sessions without an absolute data home.
@@ -440,6 +442,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     const user = location(env, "XDG_CONFIG_HOME", home, ".config/hanu");
     const config_dir = if (user) |path| try Io.Dir.path.join(arena, &.{ path.root, path.relative }) else null;
     if (config_dir) |dir| try s.read(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" }), layers.getPtr(.user), .user, options);
+    const user_model = s.model;
     try s.read(arena, io, project, ".hanu/config.json", layers.getPtr(.project), .project, options);
     if (purpose == .skills or purpose == .mcp) return .{
         .settings = s,
@@ -525,10 +528,15 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     }
     cli.id = s.model;
     const staged = if (options.preview) |p| p.options else ExplainOptions{};
+    // Never let a project model override choose which saved credential to load.
+    var trusted: models.Selection = .{
+        .id = if (s.sources[comptime keyIndex("model")] == .project) user_model else s.model,
+        .detail = options.catalog_id,
+    };
     const dir = try models.loadDirectory(arena, io, project, user, home, options.diagnostic, if (staged.models_json) |bytes| .{
         .target = staged.target,
         .bytes = bytes,
-    } else null);
+    } else null, &trusted);
     // A detail query can name a different API. Unlisted IDs use the configured gateway.
     const target = if (options.catalog_id) |id| dir.get(id) else null;
     if (purpose == .models and target != null) s.model = options.catalog_id.?;
@@ -563,6 +571,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         .directory = dir,
         .cache_dir = cache_dir,
         .api = api,
+        .trusted_api = trusted.api,
         .urls = urls,
         .home = home,
         .config_dir = config_dir,

@@ -45,7 +45,7 @@ fn flushLog() void {
     held.flush(&stderr.file_writer.interface);
 }
 
-/// Up to 16 log lines of up to 512 bytes each, worded as std.log words them
+/// Up to 16 log lines of up to 4224 bytes each, worded as std.log words them
 /// without colour, and a count of the rest.
 const Held = struct {
     on: bool = false,
@@ -53,7 +53,8 @@ const Held = struct {
     len: usize = 0,
     dropped: usize = 0,
 
-    const Line = struct { level: std.log.Level, text: [512]u8, len: usize };
+    const line_limit = 4096 + 128; // A complete HTTP destination plus the warning.
+    const Line = struct { level: std.log.Level, text: [line_limit]u8, len: usize };
 
     /// Keep one line; false when not holding.
     fn keep(h: *Held, comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) bool {
@@ -64,7 +65,6 @@ const Held = struct {
         }
         const line = &h.lines[h.len];
         var w: std.Io.Writer = .fixed(&line.text);
-        // A longer line keeps its first 512 bytes.
         std.log.defaultLogFileTerminal(level, scope, format, args, .{ .writer = &w, .mode = .no_color }) catch {};
         line.level = level;
         line.len = if (std.mem.endsWith(u8, w.buffered(), "\n")) w.end - 1 else w.end;
@@ -265,10 +265,11 @@ fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, tty: 
     const advisor: config.advisor.Override = if (identity.role == .advisor) try config.advisor.load(arena, init.io, cfg.home) else .{};
     const control = if (!interactive and prompt != null) try runtime.control(prompt.?) else null;
     const credential: config.auth.Credential = if (interactive or json or (prompt != null and control == null))
-        try config.auth.resolve(cfg, init.environ_map, null)
+        try config.auth.load(arena, init.io, cfg, init.environ_map, null)
     else
         .{};
     const key = credential.key;
+    config.auth.warnHttp(cfg.urls.http, key, cfg.settings.extra_headers);
     if (try checkCredential(key, interactive, json, prompt, control, parsed.fork, if (json) out else err_writer)) |code| return code;
     const idx = if (identity.role == .advisor) try config.skills.advisor(arena, init.io, cfg.home) else try config.skills.scan(arena, init.io, project, cfg.settings.skills_dirs, cfg.home);
     const lines = try idx.forPrompt(arena);
@@ -467,7 +468,7 @@ fn startupPrice(api: provider.transport.Api, price: RunPrice, limits: config.Lim
 
 fn workerKey(env: *const std.process.Environ.Map, parent: []const u8, key: []const u8, source: ?[]const u8) !?[]const u8 {
     const name = source orelse return null;
-    if (std.mem.eql(u8, parent, "HANU_WORKER_KEY")) return null;
+    if (config.auth.nested(env) or std.mem.eql(u8, parent, "HANU_WORKER_KEY")) return null;
     const value = env.get(name) orelse return error.InvalidConfig;
     if (value.len == 0) return error.InvalidConfig;
     if (std.mem.eql(u8, value, key)) return error.SameWorkerKey;
@@ -489,7 +490,7 @@ fn checkCredential(key: []const u8, interactive: bool, json: bool, prompt: ?[]co
 fn status(init: std.process.Init, project: std.Io.Dir, flags: []const []const u8, out: *std.Io.Writer, diagnostic: *?config.CatalogDiagnostic) !u8 {
     const a = init.arena.allocator();
     const cfg = try config.resolve(a, init.io, project, init.environ_map, flags, .{ .purpose = .run, .diagnostic = diagnostic });
-    const credential = try config.auth.resolve(cfg, init.environ_map, null);
+    const credential = try config.auth.load(a, init.io, cfg, init.environ_map, null);
     try out.print("{s}\n", .{try selectionText(a, cfg, credential.source)});
     try out.flush();
     return 0;
@@ -522,7 +523,8 @@ pub fn selectionText(a: std.mem.Allocator, cfg: config.Config, source: config.au
 
 fn probe(init: std.process.Init, project: std.Io.Dir, flags: []const []const u8, out: *std.Io.Writer, config_diagnostic: *?config.CatalogDiagnostic) !u8 {
     const cfg = try config.resolve(init.arena.allocator(), init.io, project, init.environ_map, flags, .{ .purpose = .probe, .diagnostic = config_diagnostic });
-    const key = (try config.auth.resolve(cfg, init.environ_map, null)).key;
+    const key = (try config.auth.load(init.arena.allocator(), init.io, cfg, init.environ_map, null)).key;
+    config.auth.warnHttp(cfg.urls.http, key, cfg.settings.extra_headers);
     if (key.len == 0) {
         try out.print("SKIP: {s} is unset or empty; no gateway request sent\n", .{cfg.settings.api_key_env});
         try out.flush();
@@ -695,14 +697,14 @@ test "an interactive start keeps warnings for the TUI, bounded, and counts the r
     const Notice = struct { level: std.log.Level, text: []const u8 };
     var h: Held = .{ .on = true };
     try t.expect(h.keep(.warn, .default, "API unconfirmed; assuming {s}", .{"Responses"}));
-    const long: [600]u8 = @splat('x');
+    const long: [Held.line_limit + 1]u8 = @splat('x');
     try t.expect(h.keep(.err, .vaxis, "{s}", .{&long}));
     for (0..16) |i| try t.expect(h.keep(.warn, .default, "line {d}", .{i}));
     const lines = try h.take(Notice, a);
     try t.expectEqual(17, lines.len);
     try t.expectEqualDeep(Notice{ .level = .warn, .text = "warning: API unconfirmed; assuming Responses" }, lines[0]);
     try t.expectEqual(.err, lines[1].level);
-    try t.expectEqualStrings("error(vaxis): " ++ long[0 .. 512 - "error(vaxis): ".len], lines[1].text);
+    try t.expectEqualStrings("error(vaxis): " ++ long[0 .. Held.line_limit - "error(vaxis): ".len], lines[1].text);
     try t.expectEqualStrings("warning: line 13", lines[15].text);
     try t.expectEqualDeep(Notice{ .level = .warn, .text = "warning: 2 more log lines dropped" }, lines[16]);
     // Holding goes on: a line logged after this take shows in the next.

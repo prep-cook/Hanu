@@ -840,7 +840,7 @@ fn expectMaxTokensError(entry: []const u8, reason: []const u8) !void {
     const raw = try a.print("{{\"version\":1,\"models\":{{\"m\":{s}}}}}", .{entry});
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data = raw });
     var diag: ?config.models.CatalogDiagnostic = null;
-    try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, null, "", &diag, null));
+    try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, null, "", &diag, null, null));
     try t.expect(mem.endsWith(u8, diag.?.raw, reason));
 }
 
@@ -964,7 +964,7 @@ test "write pricing parses and displays exact decimals and replaces the whole pr
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data =
         \\{"version":1,"models":{"a":{"price":{"input":1,"output":2}},"c":{"price":{"input":4,"cache_write":0.00000000100,"output":8}}}}
     });
-    const dir = try config.models.loadDirectory(a, t.io, tmp.dir, .{ .relative = "user" }, "", null, null);
+    const dir = try config.models.loadDirectory(a, t.io, tmp.dir, .{ .relative = "user" }, "", null, null, null);
     for ([_][]const u8{
         \\{"input":1,"output":2}
         ,
@@ -979,7 +979,7 @@ test "write pricing parses and displays exact decimals and replaces the whole pr
     for ([_][]const u8{ "-1", "1e2", "1.2E-3", "0.0000000001", "18446744073.709551616", "18446744074", "null", "\"5\"" }) |bad| {
         const raw = try mem.concat(a, u8, &.{ "{\"version\":1,\"models\":{\"a\":{\"price\":{\"input\":4,\"output\":8,\"cache_write\":", bad, "}}}}" });
         try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = raw });
-        try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, null, "", null, null));
+        try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, null, "", null, null, null));
     }
 }
 
@@ -1318,4 +1318,63 @@ test "a mixed background and retry batch is atomic and resets only the selected 
     try t.expectEqualStrings("18446744073709551615", item(items, "background.archive_total").target.?);
     try t.expectEqualStrings("5", item(items, "retry.max_attempts").target.?);
     try t.expectEqualStrings("false", item(items, "retry.jitter").target.?);
+}
+
+test "credentials stage a private atomic replacement, preserve other providers and refuse stale saves" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const path = ".config/hanu/credentials";
+    const credentials = config.credentials;
+    const files = config.files;
+    var writes = files.Writes.initFill(null);
+    var done: files.Completed = .empty;
+    const base = "https://example.test/proxy/v1";
+    writes.set(.credentials, try credentials.prepare(a, t.io, home, .messages, base, "original", null));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, path, .{}));
+    try files.publish(a, t.io, tmp.dir, writes, &done);
+    try t.expect(done.contains(.credentials));
+    const old = try tmp.dir.openFile(t.io, path, .{});
+    defer old.close(t.io);
+    const before = try old.stat(t.io);
+    try t.expectEqual(0o600, before.permissions.toMode() & 0o7777);
+    const stale = try credentials.prepare(a, t.io, home, .messages, base, "stale", null);
+    writes.set(.credentials, try credentials.prepare(a, t.io, home, .responses, base ++ "/responses/", "second", null));
+    try files.publish(a, t.io, tmp.dir, writes, &done);
+    const after = try tmp.dir.statFile(t.io, path, .{});
+    try t.expect(after.inode != before.inode);
+    try t.expectEqual(0o600, after.permissions.toMode() & 0o7777);
+    writes.set(.credentials, stale);
+    try t.expectError(error.FileChanged, files.publish(a, t.io, tmp.dir, writes, &done));
+    try t.expectEqual(0, done.count());
+    const bytes = try tmp.dir.readFileAlloc(t.io, path, a, .unlimited);
+    try t.expect(mem.find(u8, bytes, "original") != null and mem.find(u8, bytes, "second") != null);
+    try t.expect(mem.find(u8, bytes, "/responses/") == null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "malformed" });
+    try t.expectError(error.InvalidCredentials, credentials.prepare(a, t.io, home, .responses, base, "new", null));
+}
+
+test "credentials require explicit confirmation for non-loopback HTTP and an absolute HOME" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const prepare = config.credentials.prepare;
+    const remote = "http://localhost.example:1234/proxy";
+    try t.expectError(error.MissingHome, prepare(a, t.io, "relative", .responses, remote, "fixture", null));
+    try t.expectError(error.InsecureHttp, prepare(a, t.io, home, .responses, remote, "fixture", null));
+    const confirm = struct {
+        fn yes(url: []const u8) bool {
+            return mem.eql(u8, url, remote);
+        }
+    }.yes;
+    _ = try prepare(a, t.io, home, .responses, remote, "fixture", confirm);
+    try t.expectError(error.InsecureHttp, prepare(a, t.io, home, .responses, "http://127.example", "fixture", confirm));
+    for ([_][]const u8{ "http://127.0.0.1:8317", "http://[::1]/v1", "http://localhost/v1", "https://example.org" }) |url|
+        _ = try prepare(a, t.io, home, .responses, url, "fixture", null);
 }

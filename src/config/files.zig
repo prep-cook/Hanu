@@ -36,7 +36,35 @@ pub fn owned(fd: posix.fd_t) bool {
     return std.c.fstat(fd, &st) == 0 and st.uid == std.c.geteuid();
 }
 
-pub const Access = enum { project, user, cache };
+pub const Access = enum { project, user, cache, credentials };
+
+/// HOME is the ownership boundary, not an alias to follow. Never create HOME.
+pub fn credentialDirectory(io: Io, home: []const u8, create: bool) !Io.Dir {
+    if (!Io.Dir.path.isAbsolute(home)) return error.MissingHome;
+    var dir = try Io.Dir.openDirAbsolute(io, "/", .{ .iterate = true });
+    errdefer dir.close(io);
+    var parts = std.mem.tokenizeScalar(u8, home, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return error.UnsafePath;
+        const next = try dir.openDir(io, part, .{ .iterate = true, .follow_symlinks = false });
+        dir.close(io);
+        dir = next;
+    }
+    try checkDir(io, dir, .user, null);
+    const child = try directory(io, dir, .{ .relative = ".config/hanu" }, create, null);
+    errdefer child.close(io);
+    try checkDir(io, child, .user, null);
+    dir.close(io);
+    return child;
+}
+
+fn checkCredentialFile(io: Io, file: Io.File) !void {
+    const st = try file.stat(io);
+    if (st.kind != .file or st.nlink != 1 or !owned(file.handle)) return error.UnsafeFile;
+    const mode = st.permissions.toMode() & 0o7777;
+    if (mode & 0o044 != 0) return error.ReadableCredentials;
+    if (mode != 0o600) return error.UnsafeFile;
+}
 
 fn reject(reason: ?*?[]const u8, text: []const u8, err: anytype) @TypeOf(err) {
     if (reason) |out| out.* = text;
@@ -59,6 +87,10 @@ pub fn regular(io: Io, dir: Io.Dir, path: []const u8, access: Access, mode_flag:
     }, 0);
     const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     errdefer file.close(io);
+    if (access == .credentials) {
+        try checkCredentialFile(io, file);
+        return file;
+    }
     const st = try file.stat(io);
     const mode = st.permissions.toMode();
     if (st.kind != .file) return reject(reason, "not a regular file", error.UnsafeFile);
@@ -76,6 +108,7 @@ pub fn read(a: std.mem.Allocator, io: Io, dir: Io.Dir, path: []const u8, access:
     if (st.size > limit) return error.FileTooLarge;
     const bytes = try a.alloc(u8, @intCast(st.size));
     const n = try file.readPositionalAll(io, bytes, 0);
+    if (access == .credentials) try checkCredentialFile(io, file);
     const end = try file.stat(io);
     if (n != bytes.len or end.size != st.size or !std.meta.eql(st.ctime, end.ctime)) return error.FileChanged;
     return bytes;
@@ -154,7 +187,10 @@ pub fn publish(a: A, io: Io, project: Io.Dir, writes: Writes, completed: *Comple
         const w = writes.get(dest) orelse continue;
         if (w.bytes.len > w.limit) return error.FileTooLarge;
         const name = @tagName(dest);
-        const dir = try directory(io, project, w.path, true, null);
+        const dir = if (dest == .credentials) blk: {
+            if (w.access != .credentials or !std.mem.eql(u8, w.path.relative, ".config/hanu")) return error.UnsafePath;
+            break :blk try credentialDirectory(io, w.path.root, true);
+        } else try directory(io, project, w.path, true, null);
         errdefer dir.close(io);
         try checkDir(io, dir, w.access, null);
         const guard = try lock(io, dir, try a.print("{s}.lock", .{name}));
@@ -162,6 +198,7 @@ pub fn publish(a: A, io: Io, project: Io.Dir, writes: Writes, completed: *Comple
         try checkOriginal(a, io, dir, name, w);
         var tmp = try dir.createFileAtomic(io, name, .{ .replace = true, .permissions = private });
         errdefer tmp.deinit(io);
+        if (dest == .credentials) try checkCredentialFile(io, tmp.file);
         try tmp.file.writeStreamingAll(io, w.bytes);
         try tmp.file.sync(io);
         pending.set(dest, .{ .dir = dir, .guard = guard, .tmp = tmp });
@@ -170,6 +207,10 @@ pub fn publish(a: A, io: Io, project: Io.Dir, writes: Writes, completed: *Comple
         const p = if (pending.getPtr(dest).*) |*p| p else continue;
         const w = writes.get(dest).?;
         try checkOriginal(a, io, p.dir, @tagName(dest), w);
+        if (dest == .credentials) {
+            try checkDir(io, p.dir, .user, null);
+            try checkCredentialFile(io, p.tmp.file);
+        }
         if (w.original == null) try p.tmp.link(io) else try p.tmp.replace(io);
         completed.insert(dest);
         try syncDir(p.dir);

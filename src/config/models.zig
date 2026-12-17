@@ -372,10 +372,28 @@ const Diagnostic = struct {
 
 const Staged = struct { target: Source, bytes: Text };
 
-pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Text, diagnostic: ?*?CatalogDiagnostic, staged: ?Staged) !Directory {
+/// Capture the API before project fields overwrite the user catalog. Incomplete
+/// user entries may be valid after the merge, but cannot authorize a saved key.
+pub const Selection = struct {
+    id: Text,
+    detail: ?Text,
+    api: ?transport.Api = null,
+
+    fn capture(s: *Selection, dir: Directory) void {
+        const target = if (s.detail) |id| dir.get(id) else null;
+        const entry = target orelse dir.get(s.id) orelse Entry{};
+        if ((entry.api == .chat_completions) != (entry.profile != null)) return;
+        s.api = entry.transportApi();
+    }
+};
+
+pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Text, diagnostic: ?*?CatalogDiagnostic, staged: ?Staged, trusted: ?*Selection) !Directory {
     var d: Diagnostic = .{ .a = a, .user = user, .home = home, .out = diagnostic };
     var dir: Directory = .empty;
     for ([_]Source{ .user, .project }) |source| {
+        if (source == .project) {
+            if (trusted) |selection| selection.capture(dir);
+        }
         d.source = source;
         const path = if (source == .user) user orelse continue else files.Path{ .relative = project_dir };
         const bytes = if (staged != null and staged.?.target == source) staged.?.bytes else null;
@@ -714,6 +732,7 @@ pub fn collect(a: A, io: Io, in: Input) !Result {
     const gateway = work.gateway;
     var gr = gateway.reason();
     if (gateway == .get) {
+        config.auth.warnHttp(in.base, in.gateway_key, in.headers);
         var failure: catalog.Failure = .{};
         if (catalog.gateway(a, io, in.base, q.id, .{ .api = in.api, .key = in.gateway_key, .headers = in.headers }, in.user_agent, &failure)) |rows| {
             const at = seconds(io);
@@ -805,7 +824,7 @@ pub fn report(a: A, io: Io, cfg: config.Config, env: *const std.process.Environ.
         .api = cfg.api,
         .headers = cfg.settings.extra_headers,
         .user_agent = user_agent,
-        .gateway_key = if (q.offline) "" else (try config.auth.resolve(cfg, env, lookup)).key,
+        .gateway_key = if (q.offline) "" else (try config.auth.load(a, io, cfg, env, lookup)).key,
         .aa_key = if (q.offline) "" else env.get(cfg.settings.aa_api_key_env) orelse "",
         .query = q,
         .directory = cfg.directory,

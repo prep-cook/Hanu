@@ -22,9 +22,28 @@ pub fn resolve(cfg: config.Config, env: *const std.process.Environ.Map, lookup: 
             return .{ .key = key, .source = .{ .env = name } };
         }
     }
-    if (std.mem.eql(u8, name, "HANU_WORKER_KEY")) return .{};
+    if (nested(env) or std.mem.eql(u8, name, "HANU_WORKER_KEY")) return .{};
     const reader = lookup orelse return .{};
     const key = try reader.get(reader.context, cfg) orelse return .{};
     try validateKey(key);
     return .{ .key = key, .source = .saved };
+}
+
+/// Bash injects the ledger identity even when no worker key was delegated.
+pub fn nested(env: *const std.process.Environ.Map) bool {
+    return env.contains("HANU_AGENT_RUN") or env.contains("HANU_AGENT_LEDGER");
+}
+
+pub fn load(a: std.mem.Allocator, io: std.Io, cfg: config.Config, env: *const std.process.Environ.Map, lookup: ?Lookup) !Credential {
+    var reader: config.credentials.Reader = .{ .arena = a, .io = io };
+    const credential = try resolve(cfg, env, lookup orelse reader.lookup());
+    if (credential.source == .env and !nested(env) and !std.mem.eql(u8, cfg.settings.api_key_env, "HANU_WORKER_KEY"))
+        config.credentials.checkPermissions(io, cfg.home);
+    return credential;
+}
+
+pub fn warnHttp(destination: Text, key: Text, headers: []const std.http.Header) void {
+    if (key.len == 0 or !std.mem.startsWith(u8, destination, "http://")) return;
+    const secrets: @import("hanu_provider").transport.Secrets = .{ .key = key, .headers = headers };
+    std.log.warn("HTTP sends the gateway key unencrypted to {s}", .{if (secrets.reflected(destination)) "[redacted]" else destination});
 }

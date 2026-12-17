@@ -136,6 +136,7 @@ smoke "$headless"
 smoke "$tui"
 "$python" -IB tests/ci/session_git.py "$headless"
 "$python" -IB tests/ci/config_output.py "$headless"
+"$python" -IB tests/ci/credentials.py "$headless"
 "$python" -IB tests/ci/doc_links.py
 "$python" -IB tests/ci/user_agent.py "$headless"
 
