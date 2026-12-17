@@ -1880,7 +1880,7 @@ const Dock = struct {
 fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
     const pal = s.palette();
     const Row = struct { mark: []const u8, id: []const u8, cmd: []const u8, state: []const u8, out: []const u8, color: v.Color };
-    const overflow = d.rows != 0 and d.count > d.rows;
+    const overflow = d.rows != 0 and d.count > @min(d.rows, s.tasks.len);
     const shown = d.rows - @as(u16, @intFromBool(overflow));
     if (overflow) _ = kit.dim(pal, w, d.top + shown, 0, try a.print("+{d}", .{d.count - shown}));
     const rows = try a.alloc(Row, shown);
@@ -4642,4 +4642,25 @@ test "short task dock reserves a plain line for the hidden remainder" {
     ui.palette().canvas(w);
     try ui.taskRows(a, w, Dock.layout(4, &ui, 0, 1), 10000);
     try t.expectEqualStrings("+2", try rowText(a, w, 3));
+}
+
+test "task dock counts all tasks beyond the first four even with room to spare" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const w = try testWindow(a, 108, 12);
+    var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    var tasks: [7]rt.TaskView = undefined;
+    for (&tasks, 0..) |*task, i| task.* = .{ .id = .{ .epoch = 12, .call = 3, .op = @intCast(i + 1) }, .state = .running, .timeout_s = 300 };
+    for ([_]usize{ 5, 7, 107 }) |total| {
+        try ui.setTasks(.{ .rows = tasks[0..@min(tasks.len, total)], .total = total });
+        const dock = Dock.layout(10, &ui, 0, 1);
+        try t.expectEqual(total, dock.count);
+        try t.expectEqual(5, dock.rows);
+        ui.palette().canvas(w);
+        try ui.taskRows(a, w, dock, 10000);
+        for (tasks[0..4], 5..) |task, row| try t.expect(mem.find(u8, try rowText(a, w, @intCast(row)), try task.id.text(a)) != null);
+        try t.expectEqualStrings(try a.print("+{d}", .{total - 4}), try rowText(a, w, 9));
+    }
 }
