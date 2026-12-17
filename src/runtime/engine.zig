@@ -1570,7 +1570,11 @@ fn table(r: *Runtime, a: A) ![]const m.task.Slot {
     const slots = try a.alloc(m.task.Slot, r.slots.order.items.len);
     r.queue.mutex.lockUncancelable(r.io);
     defer r.queue.mutex.unlock(r.io);
-    for (r.slots.order.items, slots) |i, *row| row.* = r.stateLocked(i, r.slots.get(i) orelse return error.EffectsUnknown);
+    for (r.slots.order.items, slots) |i, *row| {
+        row.* = r.stateLocked(i, r.slots.get(i) orelse return error.EffectsUnknown);
+        // The handoff exposes a started task's archive before its first read.
+        if (row.state != .staged and row.progress == null) row.progress = .{};
+    }
     return slots;
 }
 
@@ -1604,6 +1608,10 @@ pub fn taskWindow(r: *Runtime, cursor: u32) TaskViews {
         const s = e.run orelse continue;
         const state = r.stateLocked(i, s);
         row.progress = state.progress;
+        if (state.state != .staged and row.progress == null) {
+            row.progress = .{};
+            row.archive_pending = true;
+        }
         row.state = switch (state.state) {
             inline else => |tag| @field(@TypeOf(row.state), @tagName(tag)),
         };
@@ -1699,7 +1707,7 @@ fn archiveNotices(r: *Runtime, a: A) ![]const m.task.LiveNotice {
     for (r.slots.order.items) |i| {
         const s = r.slots.get(i) orelse continue;
         if (s.phase != .running or s.reported) continue;
-        const p = s.monitor.snapshot(r.io);
+        const p = s.monitor.snapshot(r.io) orelse continue;
         if (p.cut == null and p.archive_error == null) continue;
         try notices.append(a, .{ .id = s.id, .progress = p });
         s.reported = true;

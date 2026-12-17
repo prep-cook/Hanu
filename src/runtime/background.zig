@@ -19,6 +19,7 @@ pub const TaskView = struct {
     state: enum { staged, running, ready, cancel_requested, unknown },
     cancel_staged: bool = false,
     progress: ?task.Progress = null,
+    archive_pending: bool = false,
     timeout_s: u32,
     start_ms: ?i64 = null,
     command: [160]u8 = @splat(0),
