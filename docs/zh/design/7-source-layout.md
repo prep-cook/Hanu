@@ -28,3 +28,10 @@
 - `controls.zig` 解析命令、管理 Steering 并协调导航。`turn.zig` 管理前台尝试、工具授权和发布。`queue.zig` 是唯一邮箱。
 - `tasks.zig` 规划、激活和结算后台任务，检查自动唤醒条件。`background.zig` 管理槽位、Worker 和归档核验。
 - `files.zig` 读取计划并采集轮次文件。`project_instructions.zig` 查找项目指令。`accounting.zig` 管理限制、子进程预算与运行交接；`ledger.zig` 读写运行报告。
+
+`src/headless/` 内的职责：
+
+- `root.zig` 管理启动和关闭。宿主在运行时初始化前创建，在运行时关闭后释放。只有测试构建加载 `headless_test.zig`。
+- `input.zig` 按大小限制读取 JSONL 命令。`controller.zig` 预留轮次、管理输入队列，处理取消、超时和交接。
+- `host.zig` 输出纯文本、JSONL 和终端状态。`heartbeat.zig` 跟踪静默时长，先核对活跃轮次，再尝试写入输出流。轮次锁和输出流锁从不嵌套。
+- `signals.zig` 在 Linux 上用 `signalfd`、在 macOS 上用 `kqueue` 处理 SIGINT 和工作线程完成通知。

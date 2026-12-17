@@ -27,3 +27,10 @@ Inside `src/runtime/`:
 - `controls.zig` parses commands, manages steering and reconciles navigation. `turn.zig` owns foreground attempts, tool authorization and publication. `queue.zig` is the single mailbox.
 - `tasks.zig` plans, activates and settles background work and checks auto-wake eligibility. `background.zig` manages slots, workers and archive verification.
 - `files.zig` reads the plan and captures turn files. `project_instructions.zig` locates project instructions. `accounting.zig` tracks limits, child budgets and run handoffs; `ledger.zig` reads and writes run reports.
+
+Inside `src/headless/`:
+
+- `root.zig` owns launch and shutdown. It creates the host before the runtime and releases it after runtime shutdown. Only test builds load `headless_test.zig`.
+- `input.zig` reads bounded JSONL commands. `controller.zig` reserves turns, queues input and handles cancellation, deadlines and handoffs.
+- `host.zig` renders plain text, JSONL and terminal status. `heartbeat.zig` tracks quiet periods and checks the active turn before trying the output stream. The turn and stream locks never nest.
+- `signals.zig` handles SIGINT and worker completion with `signalfd` on Linux and `kqueue` on macOS.

@@ -1,0 +1,302 @@
+const std = @import("std");
+const Io = std.Io;
+const m = @import("hanu_model");
+const rt = @import("hanu_runtime");
+const HeadlessHost = @import("host.zig");
+const Controller = @This();
+pub const Ticker = @import("heartbeat.zig").Ticker(Controller);
+
+r: *rt,
+v: *HeadlessHost,
+pending: [rt.steering_bound]Pending = undefined,
+first: usize = 0,
+len: usize = 0,
+active: bool = false,
+starting: bool = false,
+finishing: bool = false,
+cancel_posted: bool = false,
+eof: bool = false,
+interrupted: bool = false,
+turn_id: u64 = 0,
+expired: bool = false,
+deadline_hit: ?u64 = null,
+handoff: ?*rt.HandoffRun = null,
+handoff_error: ?[]const u8 = null,
+
+const Pending = struct {
+    command: rt.Command,
+    for_start: bool,
+
+    fn free(p: Pending, a: std.mem.Allocator) void {
+        switch (p.command) {
+            .steer => |text| a.free(text),
+            .branch => |branch| a.free(branch.name),
+            else => {},
+        }
+    }
+};
+
+pub fn deadline(c: *Controller, ms: u64) void {
+    const io = c.r.io;
+    const until: Io.Clock.Timestamp = .{ .clock = .awake, .raw = .fromNanoseconds((@as(i96, c.r.started_ms) + ms) * std.time.ns_per_ms) };
+    until.wait(io) catch return;
+    c.v.turn_lock.lock(io) catch return;
+    defer c.v.turn_lock.unlock(io);
+    c.expired = true;
+    if (c.active and !c.finishing and c.r.opts.limits.hard and !c.cancel_posted) {
+        c.deadline_hit = c.turn_id + 1;
+        c.requestCancel() catch unreachable; // Cancel always has a reserved mailbox slot.
+    }
+    c.v.changed.broadcast(io);
+}
+
+pub fn deinit(c: *Controller) void {
+    c.r.shutdownFiles();
+    while (c.len != 0) c.pop().free(c.r.gpa);
+}
+
+fn pop(c: *Controller) Pending {
+    const line = c.pending[c.first];
+    c.first = (c.first + 1) % c.pending.len;
+    c.len -= 1;
+    return line;
+}
+
+pub fn submit(c: *Controller, cmd: rt.Command) !void {
+    const io = c.r.io;
+    no_active: {
+        try c.v.turn_lock.lock(io);
+        defer c.v.turn_lock.unlock(io);
+        if (cmd == .cancel) {
+            if (!c.active or c.finishing) break :no_active;
+            return c.requestCancel();
+        }
+        while (c.len == c.pending.len) try c.v.changed.wait(io, &c.v.turn_lock);
+        // New input must not overtake rows already waiting for their own turn.
+        if (c.active and !c.starting and !c.finishing and !c.cancel_posted and c.len == 0) {
+            if (c.postActive(cmd)) |_| return else |err| switch (err) {
+                error.QueueFull, error.SteeringFull => {},
+                else => return err,
+            }
+        }
+        // The scanner's arena dies as soon as submit returns.
+        var owned = cmd;
+        switch (owned) {
+            .steer => |*text| text.* = try c.r.gpa.dupe(u8, text.*),
+            .branch => |*branch| branch.name = try c.r.gpa.dupe(u8, branch.name),
+            else => {},
+        }
+        if (cmd == .steer and !c.active and !c.hasPendingUser() and !c.r.mail().steering) {
+            c.active = true;
+            c.starting = true;
+        }
+        c.pending[(c.first + c.len) % c.pending.len] = .{ .command = owned, .for_start = c.starting and !c.cancel_posted };
+        c.len += 1;
+        c.v.changed.broadcast(io);
+        return;
+    }
+    try HeadlessHost.emit(c.v, .{ .diagnostic = "NoActiveTurn" });
+}
+
+fn postActive(c: *Controller, cmd: rt.Command) !void {
+    // Reserve the same capacity in flight and in runtime steering.
+    try c.r.post(if (cmd == .steer) .{ .enqueue = .{ .text = cmd.steer } } else cmd);
+}
+
+fn hasPendingUser(c: *const Controller) bool {
+    for (0..c.len) |i|
+        if (c.pending[(c.first + i) % c.pending.len].command == .steer) return true;
+    return false;
+}
+
+fn requestCancel(c: *Controller) !void {
+    if (c.cancel_posted) return;
+    // Earlier idle controls still own the mailbox until the start is claimed.
+    if (!c.starting) try c.r.post(.cancel);
+    c.cancel_posted = true;
+}
+
+pub fn finishInput(c: *Controller) void {
+    const io = c.r.io;
+    c.v.turn_lock.lockUncancelable(io);
+    defer c.v.turn_lock.unlock(io);
+    c.eof = true;
+    c.v.changed.broadcast(io);
+}
+
+pub fn interrupt(c: *Controller) !void {
+    const io = c.r.io;
+    c.v.turn_lock.lockUncancelable(io);
+    defer c.v.turn_lock.unlock(io);
+    c.interrupted = true;
+    c.v.changed.broadcast(io);
+    if (c.active and !c.finishing) try c.requestCancel();
+}
+
+fn endTurn(c: *Controller) void {
+    c.v.turn_lock.lockUncancelable(c.r.io);
+    defer c.v.turn_lock.unlock(c.r.io);
+    c.finishing = false;
+    c.active = false;
+    c.cancel_posted = false;
+}
+
+const Frozen = struct { turn_id: u64, canceled: bool, deadline: bool };
+
+// Freeze before export: new input now belongs to the next turn. Steering
+// can emit reports, so take it unlocked and recheck for a concurrent cancel.
+fn freeze(c: *Controller, succeeded: bool) !?Frozen {
+    const r = c.r;
+    var took = false;
+    while (true) {
+        {
+            c.v.turn_lock.lockUncancelable(r.io);
+            defer c.v.turn_lock.unlock(r.io);
+            if (took and !c.cancel_posted) return null;
+            if (!succeeded or c.cancel_posted or !r.hasNextSteering()) {
+                // A late cancel can sit behind steering. Don't let drain stop before it.
+                if (c.cancel_posted) r.clearInputs();
+                c.turn_id += 1;
+                c.finishing = true;
+                return .{ .turn_id = c.turn_id, .canceled = c.cancel_posted, .deadline = c.deadline_hit == c.turn_id };
+            }
+        }
+        took = try r.takeSteering();
+    }
+}
+
+pub fn turn(c: *Controller, initial: ?[]const u8) !u8 {
+    const r = c.r;
+    const v = c.v;
+    defer c.endTurn();
+    const start = Io.Clock.awake.now(r.io);
+    const note_since = if (r.note_file != null) Io.Clock.real.now(r.io).toNanoseconds() else 0;
+    errdefer r.closeFiles();
+    r.beginLimits();
+    v.turn_usage = .{};
+    v.terminal_status = null;
+    v.dropped_after_tool = false;
+    const ran, const succeeded, const frozen = blk: {
+        var ticker = Ticker.start(c, start.toMilliseconds());
+        defer if (ticker) |*f| f.cancel(r.io);
+        var prompt = initial;
+        while (true) : (prompt = null) {
+            const attempt = r.run(.human, prompt);
+            const ok = if (attempt) |_| true else |_| false;
+            const state = try c.freeze(ok) orelse continue;
+            break :blk .{ attempt, ok, state };
+        }
+    };
+    try r.observeLimits(false);
+    const blocked = r.opts.limits.hard and r.limit_hit != null;
+    const result = if (frozen.canceled and (succeeded or blocked)) error.Canceled else ran;
+    var outcome = HeadlessHost.Outcome.limited(result, v.terminal_status, r.limit_hit, r.opts.limits.hard, frozen.deadline);
+    if (v.dropped_after_tool and outcome.reason == .@"error") outcome.reason = .stream_dropped_after_tool;
+    r.closeFiles();
+    const elapsed = start.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds();
+    var kinds: [std.enums.values(m.LimitKind).len]m.LimitKind = undefined;
+    var crossed = std.ArrayList(m.LimitKind).initBuffer(&kinds);
+    for (std.enums.values(m.LimitKind)) |kind| if (r.limit_state.get(kind).crossed) crossed.appendAssumeCapacity(kind);
+    var ar = std.heap.ArenaAllocator.init(r.gpa);
+    defer ar.deinit();
+    const note = r.turnNote(ar.allocator(), note_since);
+    if (note != null) outcome.note_file = r.note_file;
+    if (outcome.reason != .done) {
+        outcome.handoff_error = c.handoff_error;
+        if (c.handoff) |run_info| {
+            if (r.writeHandoff(ar.allocator(), run_info, frozen.turn_id, outcome.status, outcome.reason, outcome.unknown(), crossed.items, note)) |paths| {
+                outcome.handoff = paths;
+            } else |err| outcome.handoff_error = @errorName(err);
+        }
+        if (outcome.handoff_error) |err| std.log.warn("handoff: {s}", .{err});
+    }
+    try v.finish(outcome, @intCast(elapsed), frozen.turn_id, r, crossed.items);
+    return outcome.code;
+}
+
+const Work = union(enum) { steering, line: Pending };
+
+fn next(c: *Controller) !?Work {
+    const r = c.r;
+    var observed_expired = false;
+    poll: while (true) {
+        r.drainFiles();
+        // Only inspect predicates and claim work under turn_lock. Joining
+        // a file worker or emitting a report here can block its producer.
+        const step: enum { observe_idle, observe_and_stop, take_steering } = blk: {
+            try c.v.turn_lock.lock(r.io);
+            defer c.v.turn_lock.unlock(r.io);
+            if (c.interrupted or (c.expired and r.opts.limits.hard)) {
+                if (c.expired and !observed_expired) break :blk .observe_and_stop;
+                return null;
+            }
+            if (!c.starting and r.hasNextSteering()) {
+                c.active = true;
+                break :blk .take_steering;
+            }
+            while (c.len == 0 and !c.eof and !c.interrupted) {
+                if (c.expired and !observed_expired) break :blk .observe_idle;
+                if (r.mail().files) continue :poll;
+                try c.v.changed.wait(r.io, &c.v.turn_lock);
+            }
+            if (c.interrupted or c.len == 0) return null;
+            const p = c.pop();
+            errdefer p.free(r.gpa);
+            if (p.command == .steer) {
+                c.active = true;
+                if (p.for_start) {
+                    while (c.len != 0 and c.pending[c.first].for_start) {
+                        const follow = c.pop();
+                        defer follow.free(r.gpa);
+                        try c.postActive(follow.command);
+                    }
+                    c.starting = false;
+                    if (c.cancel_posted) try r.post(.cancel);
+                }
+            }
+            c.v.changed.broadcast(r.io);
+            return .{ .line = p };
+        };
+        switch (step) {
+            .observe_and_stop, .observe_idle => {
+                observed_expired = true;
+                try r.observeLimits(true);
+                if (step == .observe_and_stop or r.opts.limits.hard) return null;
+            },
+            .take_steering => {
+                errdefer c.endTurn();
+                if (try r.takeSteering()) return .steering;
+                c.endTurn();
+            },
+        }
+    }
+}
+
+fn drain(c: *Controller) !void {
+    while (true) {
+        if (c.r.drainCommands()) |_| return else |err| switch (err) {
+            error.NotCommittedBoundary, error.TaskUnavailable, error.EffectsUnknown => try HeadlessHost.emit(c.v, .{ .diagnostic = @errorName(err) }),
+            else => return err,
+        }
+    }
+}
+
+pub fn driveJson(c: *Controller, initial: ?[]const u8) !u8 {
+    var code: u8 = 0;
+    if (initial) |prompt| {
+        code = try c.turn(prompt);
+        try c.drain();
+    }
+    while (try c.next()) |work| {
+        defer if (work == .line) work.line.free(c.r.gpa);
+        switch (work) {
+            .steering => code = try c.turn(null),
+            .line => |p| switch (p.command) {
+                .steer => |text| code = try c.turn(text),
+                else => try c.r.post(p.command),
+            },
+        }
+        try c.drain();
+    }
+    return code;
+}

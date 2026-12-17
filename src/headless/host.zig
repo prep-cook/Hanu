@@ -1,0 +1,322 @@
+const std = @import("std");
+const Io = std.Io;
+const m = @import("hanu_model");
+const rt = @import("hanu_runtime");
+const proto = @import("term_proto");
+const HeadlessHost = @This();
+const Status = std.meta.Tag(m.ProgramStatus);
+pub const schema = 2;
+
+pub fn writeJson(out: *Io.Writer, event: anytype) !void {
+    try out.print("{f}\n", .{std.json.fmt(event, .{})});
+    try out.flush();
+}
+
+pub const Outcome = struct {
+    code: u8,
+    status: []const u8,
+    reason: m.StopReason,
+    failure: ?anyerror = null,
+    handoff: ?rt.HandoffPaths = null,
+    note_file: ?[]const u8 = null,
+    handoff_error: ?[]const u8 = null,
+
+    fn detail(o: Outcome, r: *const rt) ?[]const u8 {
+        const err = o.failure orelse return null;
+        return if (err == error.ProviderFailed) r.provider_error else null;
+    }
+
+    pub fn unknown(o: Outcome) bool {
+        return if (o.failure) |err| err == error.EffectsUnknown else false;
+    }
+
+    pub fn limited(result: anyerror!void, terminal: ?Status, hit: ?m.LimitKind, hard: bool, deadline: bool) Outcome {
+        var out = of(result, terminal);
+        if (out.failure) |err| if (err != error.LimitReached) return out;
+        if (deadline or (hard and hit == .time)) return .{ .code = 124, .status = "cancelled", .reason = .timeout };
+        if (out.reason == .cancelled) return out;
+        const kind = hit orelse return out;
+        if (hard) out = .{ .code = 3, .status = "blocked", .reason = .done };
+        out.reason = switch (kind) {
+            .time => .timeout,
+            .cost => .cost_limit,
+            .turns => .turn_limit,
+        };
+        return out;
+    }
+
+    pub fn of(result: anyerror!void, terminal: ?Status) Outcome {
+        if (result) |_| return .{ .code = 0, .status = if (terminal) |tag| @tagName(tag) else "done", .reason = .done } else |err| return switch (err) {
+            error.Canceled => .{ .code = 130, .status = "cancelled", .reason = .cancelled },
+            error.EffectsUnknown => .{ .code = 4, .status = "error", .reason = .@"error", .failure = err },
+            else => .{ .code = 1, .status = if (terminal == .blocked) "blocked" else "error", .reason = .@"error", .failure = err },
+        };
+    }
+};
+
+pub const Limits = struct {
+    max_turns: ?u32,
+    max_cost_microusd: ?u64,
+    timeout_ms: ?u64,
+    hard: bool,
+    cost_enforced: ?bool,
+
+    pub fn of(l: m.Limits, priced: bool) ?Limits {
+        if (l.max_turns == null and l.max_cost_microusd == null and l.timeout_ms == null and !l.hard) return null;
+        return .{ .max_turns = l.max_turns, .max_cost_microusd = l.max_cost_microusd, .timeout_ms = l.timeout_ms, .hard = l.hard, .cost_enforced = if (l.max_cost_microusd != null) priced else null };
+    }
+};
+
+a: std.mem.Allocator,
+io: Io,
+out: *Io.Writer,
+err: *Io.Writer,
+tty: ?*Io.Writer,
+host: []const u8,
+json: bool,
+// Never nest these locks. A blocked stream must not prevent cancellation.
+turn_lock: Io.Mutex = .init,
+changed: Io.Condition = .init,
+stream_lock: Io.Mutex = .init,
+heartbeat: @import("heartbeat.zig") = .{},
+terminal_status: ?Status = null,
+dropped_after_tool: bool = false,
+limits: ?Limits = null,
+turn_usage: m.Spend = .{},
+calls_in_batch: usize = 0,
+answer: std.ArrayList(u8) = .empty,
+// Execution is serial. Only retain the most recent call, never borrowed
+// preview bytes: runtime repeats tool_call immediately before tool_started.
+call: std.ArrayList(u8) = .empty,
+id_len: usize = 0,
+
+pub fn observer(v: *HeadlessHost) rt.Observer {
+    return .{ .ptr = v, .receive = emit, .charged = if (v.json) charge else null, .notifyIdle = notifyIdle };
+}
+
+pub fn charge(ptr: *anyopaque, usage: m.MeterSnapshot, complete: bool) void {
+    const v: *HeadlessHost = @ptrCast(@alignCast(ptr));
+    v.turn_usage.include(usage, complete);
+}
+
+// The producer released the mailbox. Serialize with the predicate check
+// and changed.wait, never with stream writes or a worker join.
+fn notifyIdle(ptr: *anyopaque) void {
+    const v: *HeadlessHost = @ptrCast(@alignCast(ptr));
+    v.turn_lock.lockUncancelable(v.io);
+    defer v.turn_lock.unlock(v.io);
+    v.changed.broadcast(v.io);
+}
+
+pub fn start(v: *HeadlessHost, engine: *rt, version: []const u8, resumed: bool, forked_from: ?[]const u8, handoff: ?*rt.HandoffRun) !void {
+    var ar = std.heap.ArenaAllocator.init(v.a);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const meta = engine.position();
+    const effects = try engine.effects(a);
+    const recent = try engine.recent(a);
+    const restored = if (engine.budget.context_edits == 0) &.{} else (try engine.replay(a)).edits;
+    if (v.json) {
+        try writeJson(v.out, .{ .start = .{
+            .schema = schema,
+            .version = version,
+            .model = engine.opts.model,
+            .effort = engine.opts.reasoning_effort,
+            .session_id = engine.opts.session_id,
+            .cwd = engine.launch_path,
+            .role = engine.opts.identity.role,
+            .resumed = resumed,
+            .forked_from = forked_from,
+            .head = @backingInt(meta.head),
+            .branch = meta.branch,
+            .branches = meta.branches,
+            .meter = meta.usage,
+            .budget = engine.budget,
+            .restored_edits = restored,
+            .unknown_effects = effects.intents,
+            .unknown_bg = effects.missing,
+            .recent_bg = recent,
+            .auto_rerun = false,
+            .limits = v.limits,
+            .handoff_dir = if (handoff) |info| info.dir else null,
+            .handoff_note = engine.note_file != null,
+            .note_file = engine.note_file,
+        } });
+    } else {
+        try v.line(a, try a.print("[session {s}] branch={s} head=#{d}", .{ engine.opts.session_id, meta.branch, @backingInt(meta.head) }));
+        if (effects.intents.len != 0) try v.line(a, try m.feedback.pendingEffects(a, effects.intents));
+        for (effects.missing) |p| try v.line(a, try m.feedback.unknownBackground(a, p.id));
+        for (recent) |result| try v.plain(a, .{ .background_result = result });
+        for (restored) |edit| {
+            try v.err.print("[restored #{d}] ", .{@backingInt(edit.node)});
+            try v.plain(a, .{ .context_edited = edit.summary });
+        }
+        try v.plain(a, .{ .budget = engine.budget });
+        try v.err.flush();
+    }
+}
+
+fn line(v: *HeadlessHost, a: std.mem.Allocator, text: []const u8) !void {
+    try v.err.writeAll(try proto.printable(a, text));
+    try v.err.writeByte('\n');
+    v.heartbeat.wrote(v.io);
+}
+
+fn finishAnswer(v: *HeadlessHost, w: *Io.Writer) !void {
+    if (v.answer.items.len == 0) return;
+    try w.writeAll(v.answer.items);
+    try w.writeByte('\n');
+    try w.flush();
+    v.answer.clearRetainingCapacity();
+    v.heartbeat.wrote(v.io);
+}
+
+fn plain(v: *HeadlessHost, a: std.mem.Allocator, e: rt.Report) !void {
+    const text = switch (e) {
+        .connecting => {
+            v.calls_in_batch = 0;
+            return v.finishAnswer(v.err);
+        },
+        .tool_call => |c| {
+            v.calls_in_batch += 1;
+            v.call.clearRetainingCapacity();
+            try v.call.appendSlice(v.a, c.call_id); // provider caps IDs at 256 bytes
+            v.id_len = c.call_id.len;
+            const cmd = c.args.command;
+            if (cmd.len <= 4096) return v.call.appendSlice(v.a, cmd);
+            const end = m.utf8PrefixEnd(cmd, 4096 - "…".len);
+            try v.call.appendSlice(v.a, cmd[0..end]);
+            return v.call.appendSlice(v.a, "…");
+        },
+        .rollback => return v.call.clearRetainingCapacity(),
+        .tool_summary => |r| blk: {
+            defer v.call.clearRetainingCapacity();
+            const bytes = v.call.items;
+            const match = bytes.len >= v.id_len and std.mem.eql(u8, bytes[0..v.id_len], r.id);
+            break :blk try m.feedback.toolLine(a, .{
+                .call_id = r.id,
+                .command = if (match) bytes[v.id_len..] else "",
+                .state = m.CallState.terminal(r.code, r.timed_out, r.cancelled),
+                .code = r.code,
+                .bytes = r.bytes,
+                .ms = r.ms,
+                .archive = r.archive,
+                .log_incomplete = r.log_incomplete,
+            });
+        },
+        .answer => |text| blk: {
+            if (v.calls_in_batch != 0) break :blk text;
+            return v.answer.appendSlice(v.a, try proto.printable(a, text));
+        },
+        .background_result => |result| try m.feedback.background(a, result),
+        .effects_unknown => |lost| try m.feedback.unknownBackground(a, lost.bg_id),
+        .turn_incomplete => |turn| {
+            v.call.clearRetainingCapacity();
+            if (turn.text.len != 0) try v.line(a, turn.text);
+            try v.line(a, try a.print("[{s} · {s}]", .{ m.feedback.incomplete(turn.stop_reason), turn.reason }));
+            for (turn.calls) |call| try v.line(a, try m.feedback.toolLine(a, .{
+                .call_id = call.call_id,
+                .command = call.args.command,
+                .state = .not_started,
+            }));
+            return;
+        },
+        .interrupted => |event| try m.feedback.interrupted(a, event),
+        .reconciled => |nav| blk: {
+            v.call.clearRetainingCapacity();
+            break :blk try a.print("[/{t}] branch={s} head=#{d} · " ++ m.feedback.navigation, .{ nav.action, nav.branch, @backingInt(nav.head) });
+        },
+        .effects_resolved => |ack| try a.print("[effects acknowledged: {d}] branch={s} head=#{d} · " ++ m.feedback.workspace, .{ ack.cleared, ack.branch, @backingInt(ack.head) }),
+        .status => |st| switch (st) {
+            .done => |done| try a.print("[done] {s}", .{done.msg orelse return}),
+            .blocked => |blocked| try a.print("[blocked: {t}] {s}", .{ blocked.kind, blocked.msg orelse "" }),
+            .@"error" => |err| try a.print("[error] {s}", .{err.msg orelse ""}),
+            .idle, .working => return,
+        },
+        .context_edited => |edit| if (m.feedback.editWarning(edit)) |warning|
+            try a.print("[warning] {s} · {s} in TUI · execution facts remain in session.jsonl", .{ try m.feedback.editSummary(a, edit), warning })
+        else
+            try m.feedback.editSummary(a, edit),
+        .budget => |b| try a.print("[budget] {s} · input share {s}", .{ try m.feedback.budgetSummary(a, b), try m.feedback.inputShare(a, b) }),
+        .limit => |l| if (l.kind == .cost and !l.known) "[limit] cost unknown" else try a.print("[limit] {t} reached", .{l.kind}),
+        .diagnostic => |msg| {
+            std.log.warn("{s}", .{try proto.printable(a, msg)});
+            return v.heartbeat.wrote(v.io);
+        },
+        else => return,
+    };
+    try v.line(a, text);
+}
+
+pub fn emit(ptr: *anyopaque, e: rt.Report) !void {
+    if (e == .published) return; // frontend bookkeeping, not part of the headless output
+    const v: *HeadlessHost = @ptrCast(@alignCast(ptr));
+    v.stream_lock.lockUncancelable(v.io);
+    defer v.stream_lock.unlock(v.io);
+    v.heartbeat.observe(v.io, e);
+    if (e == .turn_incomplete) v.dropped_after_tool = e.turn_incomplete.stop_reason == .stream_dropped_after_tool;
+    if (e == .status) switch (e.status) {
+        .done, .blocked, .@"error" => v.terminal_status = std.meta.activeTag(e.status),
+        .working => v.terminal_status = null, // a settlement pause can precede work
+        .idle => {},
+    };
+    var ar = std.heap.ArenaAllocator.init(v.a);
+    defer ar.deinit();
+    const a = ar.allocator();
+    if (v.json) {
+        try writeJson(v.out, e);
+        v.heartbeat.wrote(v.io);
+    } else {
+        try v.plain(a, e);
+        try v.err.flush();
+    }
+    if (v.tty) |w| {
+        switch (e) {
+            .status => |s| try w.writeAll(try proto.status(a, s)),
+            .cwd => |cwd| {
+                try w.writeAll(try proto.cwd(a, v.host, cwd));
+                try w.writeAll(try proto.title(a, try a.print("hanu · {s}", .{cwd})));
+            },
+            else => return,
+        }
+        try w.flush();
+    }
+}
+
+pub fn finish(v: *HeadlessHost, outcome: Outcome, duration_ms: u64, turn: u64, r: *const rt, crossed: []const m.LimitKind) !void {
+    const costs = if (v.json) r.costs() else null; // Scan the ledger before taking the stream lock.
+    v.stream_lock.lockUncancelable(v.io);
+    defer v.stream_lock.unlock(v.io);
+    if (costs) |cost| return writeJson(v.out, .{ .result = .{
+        .schema = schema,
+        .turn = turn,
+        .status = outcome.status,
+        .stop_reason = outcome.reason,
+        .effects_unknown = outcome.unknown(),
+        .@"error" = if (outcome.failure) |err| @errorName(err) else null,
+        .error_detail = outcome.detail(r),
+        .limits_crossed = crossed,
+        .cost_own = cost.own,
+        .cost_children = cost.children,
+        .cost_total = cost.total,
+        .input_tokens = v.turn_usage.input,
+        .output_tokens = v.turn_usage.output,
+        .cached_tokens = v.turn_usage.cached,
+        .cost_microusd = v.turn_usage.cost_microusd,
+        .duration_ms = duration_ms,
+        .session_id = r.opts.session_id,
+        .head = @backingInt(r.position().head),
+        .limits = v.limits,
+        .handoff = outcome.handoff,
+        .handoff_error = outcome.handoff_error,
+        .note_file = outcome.note_file,
+    } });
+    try v.finishAnswer(if (outcome.code == 0) v.out else v.err);
+    if (outcome.failure) |err| {
+        try v.err.print("error: {t}", .{err});
+        if (outcome.detail(r)) |detail| try v.err.print(": {s}", .{detail});
+        try v.err.writeByte('\n');
+        try v.err.flush();
+        v.heartbeat.wrote(v.io);
+    }
+}
