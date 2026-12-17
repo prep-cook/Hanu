@@ -1,0 +1,2915 @@
+const std = @import("std");
+const v = @import("vaxis");
+const m = @import("hanu_model");
+const rt = @import("hanu_runtime");
+const proto = @import("term_proto");
+const Selection = @import("selection.zig");
+const theme = @import("theme.zig");
+const kit = @import("ui.zig");
+const Editor = @import("editor.zig").Editor;
+const cells = @import("cells.zig");
+const Block = cells.Block;
+const Kind = cells.Kind;
+const A = std.mem.Allocator;
+const mem = std.mem;
+const View = @import("view.zig");
+const Bytes = std.ArrayList(u8);
+const put = View.put;
+const DockTasks = View.DockTasks;
+const frame_ms = View.frame_ms;
+const Dock = task_view.Dock;
+const projection = @import("projection.zig");
+const transcript = @import("transcript.zig");
+const task_view = @import("tasks_view.zig");
+const chrome = @import("chrome.zig");
+
+fn visibleBlock(s: *View, k: Kind) ?*Block {
+    var i = transcript.visibleEnd(s);
+    while (i != 0) {
+        i -= 1;
+        if (s.blocks.items[i].kind == k) {
+            return &s.blocks.items[i];
+        }
+    }
+    return null;
+}
+
+fn testFiles(ptr: *anyopaque, value: m.TurnFiles) void {
+    const view: *View = @ptrCast(@alignCast(ptr));
+    projection.receiveFiles(view, value);
+}
+
+test "each Bash call is its own cell: five lines and a fold row when done, a three line tail while running" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    defer view.deinit();
+    var lines: Bytes = .empty;
+    for (1..31) |i| try lines.print(a, "row-{d}\n", .{i});
+    try projection.update(&view, .{ .tool_call = .{ .call_id = "k", .args = .{ .command = "test" } } });
+    try projection.update(&view, .{ .tool_call = .{ .call_id = "j", .args = .{ .command = "true" } } });
+    try projection.update(&view, .{ .tool_started = "k" });
+    try projection.update(&view, .{ .tool_preview = .{ .id = "k", .text = lines.items, .total = lines.items.len } });
+    const w = try testWindow(a, 60, 24);
+    // The committed painter; the live area shows the same cells bottom-anchored.
+    try transcript.paint(&view, a, w, 0);
+    const running = [_][]const u8{ "● Bash(test)", "     row-28", "     row-29", "     row-30", "", "○ Bash(true)" };
+    for (running, 0..) |want, y| try t.expectEqualStrings(want, try rowText(a, w, @intCast(y)));
+    try projection.update(&view, .{ .tool_summary = .{ .id = "k", .output = lines.items, .code = 0, .failed = false, .bytes = lines.items.len, .ms = 180 } });
+    view.palette().canvas(w);
+    try transcript.paint(&view, a, w, 0);
+    const done = [_][]const u8{ "● Bash(test)", "  ⎿  row-1", "     row-2", "     row-3", "     row-4", "     row-5", "     … +25 lines (ctrl+o to expand)", "", "○ Bash(true)" };
+    for (done, 0..) |want, y| try t.expectEqualStrings(want, try rowText(a, w, @intCast(y)));
+    // An expanded call shows all of its lines.
+    view.ui.fold = .expanded;
+    try transcript.paint(&view, a, w, 0);
+    try t.expectEqual(32, transcript.cellRows(&view, view.calls.items[0]));
+}
+
+test "queued calls show the next two and fold the rest into one row" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    defer view.deinit();
+    for ([_][]const u8{ "a", "b", "c", "d", "e", "f" }) |id| try projection.update(&view, .{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+    try projection.update(&view, .{ .tool_started = "a" });
+    const w = try testWindow(a, 40, 16);
+    try chrome.render(&view, a, w, &.{});
+    const want = [_][]const u8{ "● Bash(a)", "", "○ Bash(b)", "○ Bash(c)", "  +3 queued" };
+    // The live area sits on the composer's top rule (row 12).
+    for (want, 12 - want.len..) |line, y| try t.expectEqualStrings(line, try rowText(a, w, @intCast(y)));
+    try t.expectEqual(12 - want.len, view.ui.live_top);
+}
+
+fn rowText(a: A, w: v.Window, y: u16) ![]const u8 {
+    var text: Bytes = .empty;
+    var x: u16 = 0;
+    while (x < w.width) {
+        const cell = w.readCell(x, y).?;
+        try text.appendSlice(a, cell.char.grapheme);
+        x += @max(1, cell.char.width); // a terminal never shows the cell under a wide glyph's right half
+    }
+    return mem.trimEnd(u8, text.items, " ");
+}
+
+fn testWindow(a: A, cols: u16, rows: u16) !v.Window {
+    const screen = try a.create(v.Screen);
+    screen.* = try v.Screen.init(a, .{ .rows = rows, .cols = cols, .x_pixel = 0, .y_pixel = 0 });
+    return .{
+        .screen = screen,
+        .width = cols,
+        .height = rows,
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+    };
+}
+
+/// A hard line after soft wraps must stay at the top of the actual Ctrl+O
+/// viewport, not just at the same row index within the previous layout.
+fn checkViewerAnchor(kind: Kind) !void {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low", .ui = .{ .viewer_from = .home } };
+    defer view.deinit();
+    const wrap = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+    _ = try view.block(.user, wrap, false);
+    switch (kind) {
+        .thought => _ = try view.block(.thought, wrap ++ "\nTARGET", false),
+        .stop => {
+            const i = try view.block(.stop, "", false);
+            view.blocks.items[i].cmd = try view.a.dupe(u8, "sleep 1");
+        },
+        .summary => try projection.appendFiles(&view, .{ .head = @fromBackingInt(2), .files = &.{
+            .{ .path = "first", .status = .M, .added = 1, .deleted = 0, .hunks = "@@\n+" ++ wrap },
+            .{ .path = "second", .status = .M, .added = 2, .deleted = 0, .hunks = "@@\n+" ++ wrap ++ "\n+TARGET" },
+        } }),
+        .assistant => try projection.final(&view, .assistant, wrap ++ "\nTARGET", .cancelled),
+        else => unreachable,
+    }
+    _ = try view.block(.effects, "tail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\n", false);
+    const b = &view.blocks.items[1];
+    try transcript.viewer(&view, a, try testWindow(a, 96, 8));
+    const marker = kind == .assistant;
+    const offset = b.first_row + b.published.height - 2 - @as(usize, @intFromBool(marker));
+    transcript.scroll(&view, @intCast(offset));
+    try t.expectEqual(1, view.ui.anchor.?.block);
+    if (kind == .stop) {
+        try t.expect(view.ui.anchor.?.byte == null);
+    } else {
+        const prefix = if (kind == .summary) "@@\n+" ++ wrap ++ "\n" else wrap ++ "\n";
+        try t.expectEqual(prefix.len, view.ui.anchor.?.byte);
+        if (kind == .summary) try t.expectEqual(1, view.ui.anchor.?.file);
+    }
+    for ([_]u16{ 24, 96, 30, 96 }) |cols| {
+        const w = try testWindow(a, cols, 8);
+        try transcript.viewer(&view, a, w);
+        const c = view.cellCtx(a, 0);
+        const first = try cells.rows(&view.blocks.items[0], c);
+        const height = try cells.rows(b, c);
+        try t.expectEqual(first, b.first_row);
+        try t.expectEqual(height, b.published.height);
+        try t.expectEqual(first + height - 2 - @as(usize, @intFromBool(marker)), view.ui.selection.port.top);
+        try t.expect(mem.find(u8, try rowText(a, w, 2), if (kind == .stop) "stopped" else "TARGET") != null);
+        for (0..height) |j| try t.expectEqual(j, transcript.atOffset(&view, b, transcript.rowAnchor(&view, b, 1, j)));
+        if (kind == .stop) {
+            try t.expectEqual(3, height);
+            try t.expect(view.selectionRow(first + 1) == null);
+        }
+    }
+    if (kind == .thought) {
+        try t.expect(view.ui.fold == .expanded and view.ui.thinking);
+        view.ui.thinking = false;
+        const w = try testWindow(a, 24, 8);
+        try transcript.viewer(&view, a, w);
+        try t.expectEqual(2, b.published.height);
+        try t.expectEqual(b.first_row, view.ui.selection.port.top);
+        try t.expect(view.selectionRow(b.first_row + 1) == null);
+        try t.expect(mem.find(u8, try rowText(a, w, 2), "Thought") != null);
+        view.ui.thinking = true;
+        try transcript.viewer(&view, a, w);
+        try t.expect(mem.find(u8, try rowText(a, w, 2), "TARGET") != null);
+    } else if (marker) {
+        transcript.scroll(&view, 1);
+        try t.expect(view.ui.anchor.?.byte == null);
+        for ([_]u16{ 24, 96 }) |cols| {
+            const w = try testWindow(a, cols, 8);
+            try transcript.viewer(&view, a, w);
+            try t.expectEqual(b.first_row + b.lines(), view.ui.selection.port.top);
+            try t.expect(view.selectionRow(view.ui.selection.port.top) == null);
+            try t.expect(mem.find(u8, try rowText(a, w, 2), "incomplete") != null);
+        }
+    }
+}
+
+test "Ctrl+O resize anchor: expanded thought tracks bytes across the thinking toggle" {
+    try checkViewerAnchor(.thought);
+}
+
+test "Ctrl+O resize anchor: stop outcome is a synthetic row" {
+    try checkViewerAnchor(.stop);
+}
+
+test "Ctrl+O resize anchor: summary tracks the second file's hunk bytes" {
+    try checkViewerAnchor(.summary);
+}
+
+test "Ctrl+O resize anchor: incomplete assistant keeps both text and marker" {
+    try checkViewerAnchor(.assistant);
+}
+
+fn expectBlank(w: v.Window, y: u16) !void {
+    for (0..w.width) |x| {
+        const cell = w.readCell(@intCast(x), y).?;
+        try std.testing.expectEqual(v.Color.default, cell.style.bg);
+        try std.testing.expectEqualStrings(" ", cell.char.grapheme);
+        try std.testing.expectEqualStrings("", cell.link.uri);
+    }
+}
+
+fn expectRule(w: v.Window, y: u16) !void {
+    for (0..w.width) |x| try std.testing.expectEqualStrings(kit.glyph.rule, w.readCell(@intCast(x), y).?.char.grapheme);
+}
+
+test "user and Bash have independent rails, text and fills; composer can opt into a solid background" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    try projection.update(&view, .{ .user = "request" });
+    try projection.update(&view, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "echo ok" } } });
+    try projection.update(&view, .{ .tool_summary = .{
+        .id = "x",
+        .output = "ok",
+        .code = 0,
+        .failed = false,
+        .bytes = 2,
+        .ms = 1,
+    } });
+    const w = try testWindow(a, 48, 16);
+    var editor: Editor = .{};
+    try editor.set(a, "first\nsecond");
+    for ([_]theme.Palette{
+        theme.palette(.mist).*,
+        try theme.parseJson(a,
+            \\{"base":"main","colors":{"user_bg":"","user_border":"#986712","user_fg":"","composer_bg":"#123456"}}
+        ),
+    }) |pal| {
+        view.ui.active.colors = pal;
+        view.palette().canvas(w);
+        try transcript.paint(&view, a, w, 0);
+        try t.expectEqualStrings("❯ request", try rowText(a, w, 0));
+        try t.expectEqual(pal.user_border, w.readCell(0, 0).?.style.fg);
+        try t.expectEqual(pal.user_fg, w.readCell(2, 0).?.style.fg);
+        try t.expectEqualStrings("o", w.readCell(5, 3).?.char.grapheme);
+        try t.expectEqual(pal.subtle, w.readCell(5, 3).?.style.fg);
+        for (0..w.width) |i| {
+            const x: u16 = @intCast(i);
+            try t.expectEqual(pal.user_bg, w.readCell(x, 0).?.style.bg);
+            try t.expectEqual(v.Color.default, w.readCell(x, 3).?.style.bg);
+        }
+        try chrome.render(&view, a, w, &editor);
+        for (0..w.width) |i| {
+            for ([_]u16{ 12, 13 }) |y| try t.expectEqual(pal.composer_bg, w.readCell(@intCast(i), y).?.style.bg);
+        }
+        try t.expectEqual(pal.text, w.readCell(2, 12).?.style.fg);
+        try t.expectEqual(v.Color.default, w.readCell(0, 14).?.style.bg);
+        try chrome.render(&view, a, w, &.{});
+        try t.expectEqual(pal.composer_bg, w.readCell(2, 13).?.style.bg);
+    }
+}
+
+test "composer shows continuation only with rows above the visible four" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const w = try testWindow(a, 40, 12);
+    var editor: Editor = .{};
+    try editor.set(a, "one\ntwo\nthree\nfour\nfive");
+    try chrome.render(&view, a, w, &editor);
+    try t.expectEqualStrings("⋮ two", try rowText(a, w, 6));
+    try t.expectEqualStrings("  five", try rowText(a, w, 9));
+    _ = try editor.press(a, .{ .codepoint = v.Key.up }, false, false, 0);
+    try chrome.render(&view, a, w, &editor);
+    try t.expectEqualStrings("❯ one", try rowText(a, w, 6));
+}
+
+test "composer draws a paste placeholder as its label" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const w = try testWindow(a, 40, 12);
+    var editor: Editor = .{};
+    try editor.set(a, "why? ");
+    editor.startPaste();
+    for (0..120) |_| {
+        _ = try editor.press(a, .{ .codepoint = 'x', .text = "log 界" }, true, false, 0);
+        _ = try editor.press(a, .{ .codepoint = v.Key.enter }, true, false, 0);
+    }
+    try editor.endPaste(a);
+    _ = try editor.press(a, .{ .codepoint = '!' }, false, false, 0);
+    try chrome.render(&view, a, w, &editor);
+    try t.expectEqualStrings("❯ why? [pasted 120 lines]!", try rowText(a, w, 9));
+    try t.expectEqual(view.palette().overlay_bg, w.readCell(7, 9).?.style.bg);
+    try t.expectEqual(v.Color.default, w.readCell(25, 9).?.style.bg);
+    try t.expect(w.screen.cursor.row == 9 and w.screen.cursor.col == 26);
+    _ = try editor.press(a, .{ .codepoint = v.Key.left }, false, false, 0);
+    _ = try editor.press(a, .{ .codepoint = v.Key.left }, false, false, 0);
+    try chrome.render(&view, a, w, &editor);
+    try t.expectEqual(7, w.screen.cursor.col);
+}
+
+test "Ctrl+R panel shows the query, the count and the newest matches above the status line" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    var editor: Editor = .{};
+    for ([_][]const u8{ "zig build test --summary all", "fix the failing test\nin headless/root.zig", "deploy", "add a regression TEST for the queue edge case" }) |text| try editor.remember(a, text);
+    try editor.set(a, "draft");
+    const ctrl_r: v.Key = .{ .codepoint = 'r', .mods = .{ .ctrl = true } };
+    _ = try editor.press(a, ctrl_r, false, false, 0);
+    for ("test") |c| _ = try editor.press(a, .{ .codepoint = c, .text = &.{c} }, false, false, 0);
+    _ = try editor.press(a, ctrl_r, false, false, 0);
+    const w = try testWindow(a, 56, 16);
+    try chrome.render(&view, a, w, &editor);
+    const rows = [_][]const u8{
+        "History search    Ctrl+R/↑ older · ↓ newer · Enter edit",
+        kit.glyph.select ++ " fix the failing test",
+        "zig build test --summary all",
+    };
+    // Idle with no feedback has no status row: the panel sits on the rule.
+    for (rows, 9..) |want, y| try t.expectEqualStrings(want, mem.trimStart(u8, try rowText(a, w, @intCast(y)), " "));
+    const line = try rowText(a, w, 13);
+    try t.expect(mem.startsWith(u8, line, "❯ search: test ") and mem.endsWith(u8, line, " 2/3") and theme.width(line) == 56);
+    try t.expect(w.screen.cursor.row == 13 and w.screen.cursor.col == 14);
+    try t.expectEqual(view.palette().selection_bg, w.readCell(55, 10).?.style.bg);
+    try t.expectEqual(view.palette().warning, w.readCell(19, 10).?.style.fg);
+    // A long entry scrolls so the match stays in view; no match keeps the draft.
+    try editor.remember(a, @as([120]u8, @splat('x')) ++ " test");
+    editor.clear(a);
+    _ = try editor.press(a, ctrl_r, false, false, 0);
+    for ("test") |c| _ = try editor.press(a, .{ .codepoint = c, .text = &.{c} }, false, false, 0);
+    try chrome.render(&view, a, w, &editor);
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 8), "x test"));
+    _ = try editor.press(a, .{ .codepoint = 'q', .text = "q" }, false, false, 0);
+    try chrome.render(&view, a, w, &editor);
+    const none = try rowText(a, w, 13);
+    try t.expect(mem.startsWith(u8, none, "❯ search: testq ") and mem.endsWith(u8, none, " no match"));
+    try t.expect(mem.startsWith(u8, mem.trimStart(u8, try rowText(a, w, 11), " "), "History search"));
+    for (1..9) |height| {
+        const short = w.child(.{ .height = @intCast(height) });
+        try chrome.render(&view, a, short, &editor);
+        try t.expect(short.screen.cursor_vis);
+    }
+}
+
+test "Ctrl+R query, count and no-match state stay visible on short and narrow screens" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    var editor: Editor = .{};
+    try editor.remember(a, "deploy");
+    try editor.set(a, "draft");
+    _ = try editor.press(a, .{ .codepoint = 'r', .mods = .{ .ctrl = true } }, false, false, 0);
+    _ = try editor.press(a, .{ .codepoint = 'd', .text = "d" }, false, false, 0);
+    const screen = try testWindow(a, 80, 5);
+    for ([_]u16{ 80, 12 }) |cols| for (1..6) |rows| {
+        const w = theme.strip(screen, 0, cols).child(.{ .height = @intCast(rows) });
+        try chrome.render(&view, a, w, &editor);
+        const row = try rowText(a, w, w.screen.cursor.row);
+        try t.expect(mem.find(u8, row, "d") != null and mem.find(u8, row, "1/1") != null);
+        try t.expect(mem.find(u8, row, "draft") == null);
+    };
+    _ = try editor.press(a, .{ .codepoint = 'q', .text = "q" }, false, false, 0);
+    for ([_]u16{ 80, 12, 10 }) |cols| for (1..6) |rows| {
+        const w = theme.strip(screen, 0, cols).child(.{ .height = @intCast(rows) });
+        try chrome.render(&view, a, w, &editor);
+        const row = try rowText(a, w, w.screen.cursor.row);
+        try t.expect(mem.find(u8, row, "no match") != null and (cols < 20 or mem.find(u8, row, "dq") != null));
+    };
+}
+
+test "tiny chrome keeps the input and cursor clear of the footer and the live cells" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    var editor: Editor = .{};
+    try editor.set(a, "X");
+    try projection.update(&view, .{ .text = "a\nb\nc\nd\ne\nf\ng" });
+
+    const screen = try testWindow(a, 32, 9);
+    for (0..32) |i| {
+        const cols: u16 = @intCast(32 - i);
+        const narrow = theme.strip(screen, 0, cols);
+        try chrome.render(&view, a, narrow, &editor);
+        // A streaming answer taller than its room shows its newest rows under a marker.
+        if (cols >= 20) try t.expect(mem.startsWith(u8, mem.trimStart(u8, try rowText(a, narrow, 1), " "), "… "));
+        try projection.update(&view, .{ .text = "!" });
+        for ([_]u16{ 4, 1, 2, 3, 5, 6, 7, 8, 9 }) |rows| {
+            const w = narrow.child(.{ .height = rows });
+            try chrome.render(&view, a, w, &editor);
+            if (rows >= 6) try expectBlank(w, 0);
+            if (rows >= 3) try t.expectEqualStrings("◆", w.readCell(0, rows - 1).?.char.grapheme);
+            const y: u16 = if (rows < 4) @min(1, rows - 1) else rows - 3;
+            const x: u16 = if (cols > 2) 2 else 0;
+            try t.expectEqualStrings("X", w.readCell(x, y).?.char.grapheme);
+            try t.expect(w.screen.cursor_vis);
+            try t.expectEqual(y, w.screen.cursor.row);
+            try t.expectEqual(@min(x + 1, cols - 1), w.screen.cursor.col);
+            if (cols > 2) try t.expectEqualStrings("❯", w.readCell(0, y).?.char.grapheme);
+            if (rows >= 4) try expectRule(w, rows - 2);
+            if (rows >= 5) try expectRule(w, y - 1);
+        }
+    }
+}
+
+test "under six rows the status row takes a rule's place, then the footer's" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    var editor: Editor = .{};
+    try editor.set(a, "X");
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    const screen = try testWindow(a, 40, 5);
+    for ([_]u16{ 3, 4, 5 }) |rows| {
+        const w = screen.child(.{ .height = rows });
+        try chrome.render(&view, a, w, &editor);
+        const y: u16 = if (rows < 4) 1 else rows - 3;
+        try t.expectEqual(y, w.screen.cursor.row);
+        try t.expectEqualStrings("X", w.readCell(2, y).?.char.grapheme);
+        const status: u16 = if (rows == 5) 1 else 2;
+        try t.expect(mem.find(u8, try rowText(a, w, status), "working") != null);
+        if (rows >= 4) try t.expectEqualStrings("◆", w.readCell(0, rows - 1).?.char.grapheme);
+        if (rows == 5) try expectRule(w, rows - 2);
+    }
+}
+
+test "restore marks incomplete answers even when only reasoning survived" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    try projection.restoreNode(&s, a, .{ .model_turn = .{ .assistant_text = "draft", .status = .incomplete } });
+    try t.expect(visibleBlock(&s, .assistant).?.incomplete != null);
+    try t.expectEqualStrings("draft", visibleBlock(&s, .assistant).?.doc.text.items);
+    try projection.restoreNode(&s, a, .{ .model_turn = .{ .reasoning_summary = "thinking", .status = .incomplete } });
+    try t.expect(visibleBlock(&s, .assistant).?.incomplete != null);
+    try t.expectEqualStrings("", visibleBlock(&s, .assistant).?.doc.text.items);
+    try projection.restoreNode(&s, a, .{ .model_turn = .{ .assistant_text = "answer" } });
+    try t.expect(visibleBlock(&s, .assistant).?.incomplete == null);
+    try t.expectEqualStrings("answer", visibleBlock(&s, .assistant).?.doc.text.items);
+}
+
+test "restored Bash strips one meter line, retaining output and context rejection" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const output = "before\n[meter printed by Bash]\nafter\n[meter reading]";
+    const receipt = "\n[meter ctx=1/? result=exit:0]";
+    const old = "\n[meter last_in=10/? file=0/8388608 total_in=10 cached=4 total_out=3 cost=? turn=1 elapsed=0s result=exit:0]";
+    try t.expectEqualStrings(output, try projection.withoutMeter(a, output ++ old));
+    const diagnostic = "\n[context edit rejected: UnclosedCalls at line 10; assistant@9 expects tool_output #1]";
+    const fresh = try m.feedback.formatForModel(a, .{}, .{
+        .call_id = "x",
+        .head_tail_output = output,
+        .exit_code = 0,
+    }, "/a\"\n]", .{});
+    try projection.restoreNode(&s, a, .{ .tool_exec = .{
+        .call_id = "x",
+        .exit_code = 0,
+        .head_tail_output = try mem.concat(a, u8, &.{ fresh, diagnostic }),
+    } });
+    try t.expectEqualStrings(output ++ diagnostic, visibleBlock(&s, .bash).?.doc.text.items);
+    try t.expect(try s.copyBash() == null);
+    try t.expectEqualStrings(try proto.clipboard(a, output ++ diagnostic), s.pending.items);
+    s.pending.clearRetainingCapacity();
+    try projection.restoreNode(&s, a, .{ .tool_exec = .{
+        .call_id = "y",
+        .exit_code = 0,
+        .head_tail_output = output ++ receipt,
+    } });
+    try t.expectEqualStrings(output, try projection.withoutMeter(a, output ++ receipt));
+    try t.expect(try s.copyBash() == null);
+    try t.expectEqualStrings(try proto.clipboard(a, output), s.pending.items);
+}
+
+test "switching palettes repaints the canvas and cached Markdown without a resize" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    var vx = try v.init(t.io, a, &env, .{});
+    defer vx.deinit(a, tty.writer());
+    try vx.resize(a, tty.writer(), .{ .rows = 16, .cols = 64, .x_pixel = 0, .y_pixel = 0 });
+    var s: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    try projection.update(&s, .{ .answer = "Text `code`\n```diff\n+add\n-del\n```" });
+    const win = vx.window();
+    const RGB = [3]u8;
+    const cases = [_]struct { theme.Builtin, RGB }{
+        .{ .main, .{ 0xe0, 0xde, 0xf4 } },
+        .{ .moon, .{ 0xe0, 0xde, 0xf4 } },
+        .{ .dawn, .{ 0x57, 0x52, 0x79 } },
+        .{ .mist, .{ 0x33, 0x41, 0x55 } },
+    };
+    for (cases) |case| {
+        const name, const fg = case;
+        s.ui.active = try theme.load(a, t.io, null, @tagName(name));
+        s.palette().canvas(win);
+        try transcript.paint(&s, a, win, 0);
+        const pal = s.palette();
+        try t.expectEqualStrings("T", win.readCell(2, 0).?.char.grapheme);
+        for ([_]u16{ 2, 4, 63 }) |x| {
+            const style = win.readCell(x, 0).?.style;
+            try t.expectEqual(v.Color.default, style.bg);
+            try t.expectEqual(fg, style.fg.rgb);
+        }
+        try t.expectEqual(pal.overlay_bg, win.readCell(7, 0).?.style.bg);
+        try t.expectEqual(pal.code, win.readCell(7, 0).?.style.fg);
+        try t.expectEqual(pal.success, win.readCell(4, 2).?.style.fg);
+        try t.expectEqual(pal.@"error", win.readCell(4, 3).?.style.fg);
+        try t.expectEqual(pal.diff_add_bg, win.readCell(4, 2).?.style.bg);
+        try t.expectEqual(pal.diff_del_bg, win.readCell(4, 3).?.style.bg);
+        try t.expectEqual(pal.border, win.readCell(2, 1).?.style.fg);
+        try t.expectEqual(v.Color.default, win.readCell(2, 1).?.style.bg);
+        try t.expectEqual(v.Color.default, win.readCell(0, 0).?.style.bg);
+        try t.expectEqual(v.Color.default, win.readCell(0, 12).?.style.bg);
+        try t.expectEqual(v.Color.default, win.readCell(0, 14).?.style.bg);
+        try t.expectEqual(v.Color.default, win.readCell(0, 15).?.style.bg);
+        for (vx.screen.buf) |cell| try t.expect(cell.style.fg == .rgb);
+    }
+    s.ui.active.colors = try theme.parseJson(a,
+        \\{"base":"mist","colors":{"code":"#112233","overlay_bg":"","error":"#654321"}}
+    );
+    try transcript.paint(&s, a, win, 0);
+    try t.expectEqual(RGB{ 0x11, 0x22, 0x33 }, win.readCell(7, 0).?.style.fg.rgb);
+    try t.expectEqual(v.Color.default, win.readCell(7, 0).?.style.bg);
+    try t.expectEqual(RGB{ 0x65, 0x43, 0x21 }, win.readCell(4, 3).?.style.fg.rgb);
+}
+
+test "sealed cards and both partial captions survive live rollback and replay" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const calls = [_]m.Call{ .{ .call_id = "x", .args = .{ .command = "never" } }, .{ .call_id = "y", .args = .{ .command = "also never" } } };
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    for ([_]bool{ false, true }) |resumed| {
+        view.clearHistory();
+        if (resumed) {
+            try projection.restoreNode(&view, a, .{ .model_turn = .{
+                .status = .incomplete,
+                .assistant_text = "draft",
+                .reasoning_summary = "why",
+                .tool_calls = &calls,
+            } });
+        } else {
+            try projection.update(&view, .{ .status = .{ .working = .{} } });
+            try projection.update(&view, .{ .tool_call = calls[1] }); // first preview missing
+            try projection.update(&view, .{ .text = "dr" });
+            try projection.update(&view, .{ .reasoning = "wh" });
+            try projection.update(&view, .{ .turn_incomplete = .{
+                .text = "draft",
+                .reasoning = "why",
+                .calls = &calls,
+                .reason = "drop",
+            } });
+            try projection.update(&view, .{ .status = .{ .@"error" = .{ .msg = "drop" } } });
+        }
+        try t.expectEqual(4, view.blocks.items.len);
+        const thought = visibleBlock(&view, .thought).?;
+        const answer = visibleBlock(&view, .assistant).?;
+        try t.expect(thought.incomplete != null and answer.incomplete != null and !thought.staged and !answer.staged);
+        try t.expectEqualStrings("why", thought.doc.text.items);
+        try t.expectEqualStrings("draft", answer.doc.text.items);
+        try t.expectEqual(2, view.calls.items.len);
+        for (calls, 0..) |call, i| {
+            const b = view.callAt(i);
+            try t.expectEqualStrings(call.call_id, b.id);
+            try t.expect(b.state == .not_started and !b.staged and view.ui.fold == .committed);
+        }
+        const w = try testWindow(a, 80, 12);
+        try transcript.paint(&view, a, w, 0);
+        for ([_]u16{ 0, 3 }) |y| try t.expect(mem.find(u8, try rowText(a, w, y), m.feedback.incomplete(.@"error")) != null);
+        try t.expectEqualStrings("○ Bash(never)", try rowText(a, w, 5));
+        try t.expectEqualStrings("  ⎿  not started", try rowText(a, w, 6));
+        try t.expectEqualStrings("○ Bash(also never)", try rowText(a, w, 8));
+        try t.expectEqual(10, view.ui.selection.port.total);
+        try t.expectEqual(view.palette().muted, w.readCell(0, 5).?.style.fg);
+        try @import("panel/picker.zig").logRow(&view, a, w, 10, 0, .{}, .{});
+        const row = try rowText(a, w, 10);
+        try t.expect(mem.find(u8, row, "NOT STARTED") != null);
+        try t.expect(mem.find(u8, row, "0ms") == null and mem.find(u8, row, "0 B") == null);
+        // Neither a second partial nor a later real execution owns the original card.
+        try projection.update(&view, .{ .tool_call = calls[0] });
+        try t.expectEqual(3, view.calls.items.len);
+        try t.expectEqual(m.CallState.not_started, view.callAt(0).state);
+    }
+}
+
+test "incomplete output stays visible on the command and in logs" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    try projection.update(&view, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "echo" } } });
+    try projection.restoreNode(&view, a, .{ .tool_exec = .{
+        .call_id = "x",
+        .exit_code = 0,
+        .log_incomplete = true,
+        .spill_path = "out.log",
+    } });
+    for ([_]u16{ 80, 36 }) |width| {
+        const w = try testWindow(a, width, 6);
+        try transcript.paint(&view, a, w, 0);
+        try @import("panel/picker.zig").logRow(&view, a, w, 5, 0, .{}, .{});
+        for ([_]u16{ 1, 5 }) |y| try t.expect(mem.find(u8, try rowText(a, w, y), "incomplete") != null);
+    }
+}
+
+test "warning rails wrap the entire narrow body and idle preserves the interruption" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const pal = view.palette();
+    for ([_]Kind{ .effects, .interruption }) |kind| {
+        view.clearHistory();
+        const text = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        _ = try view.block(kind, text, false);
+        // Effects: ▲ then text at column 2. Interruption: ⎿ then text at column 5.
+        const glyph: []const u8, const gx: u16, const tx: u16, const fg = if (kind == .effects)
+            .{ "▲", 0, 2, pal.@"error" }
+        else
+            .{ "⎿", 2, 5, pal.muted };
+        for ([_]u16{ 7, 11, 20 }) |width| {
+            const w = try testWindow(a, width, 40);
+            try transcript.paint(&view, a, w, 0);
+            try t.expectEqual(.prose, view.blocks.items[0].doc.mode);
+            var visible: Bytes = .empty;
+            for (0..view.blocks.items[0].lines()) |i| {
+                const y: u16 = @intCast(i);
+                try t.expectEqualStrings(if (i == 0) glyph else " ", w.readCell(gx, y).?.char.grapheme);
+                try t.expectEqual(fg, w.readCell(tx, y).?.style.fg);
+                try t.expectEqual(v.Color.default, w.readCell(width - 1, y).?.style.bg);
+                try visible.appendSlice(a, try rowText(a, theme.strip(w, tx, width - tx), y));
+            }
+
+            try t.expectEqualStrings(text, visible.items);
+        }
+    }
+    view.clearHistory();
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .interrupted = .{ .action = .cancel, .calls = &.{} } });
+    try projection.update(&view, .{ .status = .idle });
+    try t.expectEqual(.interruption, view.blocks.items[0].kind);
+    try t.expect(mem.find(u8, view.hint.items, m.feedback.workspace) != null);
+}
+
+test "done projects exit counts into the turn summary without rewriting the wire status" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    const w = try testWindow(a, 80, 8);
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .tool_summary = .{
+        .id = "x",
+        .output = "",
+        .code = 1,
+        .failed = true,
+        .bytes = 0,
+        .ms = 7,
+    } });
+    var msg = "Bash: 1 call · 1 failed · 0 timed out · 0 cancelled".*;
+    try projection.update(&view, .{ .status = .{ .done = .{ .msg = &msg } } });
+    try t.expectEqualStrings(try proto.status(a, .{ .done = .{ .msg = &msg } }), view.state_record.items);
+    @memset(&msg, 'x');
+    try chrome.render(&view, a, w, &.{});
+    const last = struct {
+        fn text(s: *const View) []const u8 {
+            const b = &s.blocks.items[s.blocks.items.len - 1];
+            return if (b.kind == .summary) b.doc.text.items else "";
+        }
+    }.text;
+    try t.expect(mem.endsWith(u8, last(&view), " · 1 exit≠0"));
+    try t.expect(mem.find(u8, try rowText(a, w, 2), "1 exit≠0") != null);
+    try t.expectEqual(view.palette().muted, w.readCell(2, 2).?.style.fg);
+    try projection.update(&view, .{ .user = "new" });
+    try t.expectEqual(0, view.done_msg.items.len);
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .status = .{ .done = .{} } });
+    try t.expect(mem.find(u8, last(&view), "exit") == null);
+
+    try projection.update(&view, .{ .status = .{ .done = .{ .msg = "bad" } } });
+    try projection.update(&view, .{ .status = .idle });
+    try t.expectEqual(0, view.done_msg.items.len);
+    try projection.update(&view, .{ .status = .{ .done = .{ .msg = "bad" } } });
+    view.clearHistory();
+    try t.expectEqual(0, view.done_msg.items.len);
+}
+
+test "clock boundaries and steering fallback stay on the status row without input rows" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{
+        .a = a,
+        .io = t.io,
+        .host = "local",
+        .model = "m",
+        .effort = "low",
+        .queued = 2,
+        .status = .working,
+    };
+    const w = try testWindow(a, 108, 9);
+    for ([_]u64{ 999, 59000, 60000, 1408000, 3599999, 3900000 }, [_][]const u8{ "0s", "59s", "1m00s", "23m28s", "59m59s", "1h05m" }) |tick, expected| {
+        view.palette().canvas(w);
+        try chrome.statusLine(&view, a, w, 4, @intCast(tick), .{});
+        try t.expect(mem.find(u8, try rowText(a, w, 4), try a.print("working {s} · esc to interrupt · steer 2", .{expected})) != null);
+    }
+}
+
+test "footer: model, effort, place and context; narrow widths drop the place, effort, model, then the count" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "fixture", .effort = "high" };
+    try projection.update(&view, .{ .cwd = "/repo" });
+    try put(a, &view.branch, "topic");
+    const screen = try testWindow(a, 120, 9);
+    try projection.update(&view, .{ .budget = .{ .capacity = 922000, .last_in = 150200 } });
+    const cases = [_]struct { u16, []const u8 }{
+        .{ 120, "◆ Hanu  fixture · high · /repo (topic) · ctx ~16% · 150.2k/922k" },
+        .{ 100, "◆ Hanu  fixture · high · /repo (topic) · ctx ~16% · 150.2k/922k" },
+        .{ 99, "◆ Hanu  fixture · high · /repo (topic) · ctx ~16%" },
+        .{ 40, "◆ Hanu  fixture · high · ctx ~16%" },
+        .{ 31, "◆ Hanu  fixture · ctx ~16%" },
+        .{ 20, "◆ Hanu  ctx ~16%" },
+        .{ 12, "◆ ctx ~16%" },
+    };
+    for (cases) |case| {
+        const cols, const want = case;
+        const w = theme.strip(screen, 0, cols);
+        try chrome.render(&view, a, w, &.{});
+        try t.expectEqualStrings(want, try rowText(a, w, 8));
+        try t.expectEqual(view.palette().accent, w.readCell(0, 8).?.style.fg);
+        for ([_][]const u8{ "━", "─", "cache", "Σ", "^P", "^O" }) |bad| try t.expect(mem.find(u8, try rowText(a, w, 8), bad) == null);
+    }
+    // Unknown capacity keeps the token count; no count at all is a dash.
+    try projection.update(&view, .{ .budget = .{ .last_in = 150200 } });
+    try chrome.render(&view, a, screen, &.{});
+    try t.expect(mem.endsWith(u8, try rowText(a, screen, 8), " · ctx 150.2k/?"));
+    try projection.update(&view, .{ .budget = .{} });
+    try chrome.render(&view, a, screen, &.{});
+    try t.expect(mem.endsWith(u8, try rowText(a, screen, 8), " · ctx —/?"));
+    try projection.update(&view, .{ .budget = .{ .capacity = 922000 } });
+    try chrome.render(&view, a, screen, &.{});
+    try t.expect(mem.endsWith(u8, try rowText(a, screen, 8), " · ctx —/922k"));
+    view.role = .advisor;
+    try chrome.render(&view, a, screen, &.{});
+    try t.expect(mem.startsWith(u8, try rowText(a, screen, 8), "◆ Hanu Advisor  fixture"));
+}
+
+test "footer: the soft budget and a large file tint only the context, never the rest" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "fixture", .effort = "high" };
+    const w = try testWindow(a, 120, 9);
+    const pal = view.palette();
+    for ([_]u64{ 0, 44, 43, 30 }, [_]bool{ false, false, true, true }) |soft, warn| {
+        try projection.update(&view, .{ .budget = .{ .capacity = 100, .last_in = 43, .soft_budget = soft } });
+        try chrome.render(&view, a, w, &.{});
+        const line = try rowText(a, w, 8);
+        const at = theme.width(line[0..mem.find(u8, line, "ctx ~43% · 43/100").?]);
+        try t.expectEqual(if (warn) pal.warning else pal.subtle, w.readCell(at, 8).?.style.fg);
+        try t.expectEqual(pal.subtle, w.readCell(8, 8).?.style.fg); // the model
+    }
+    const threshold = 6 * 1024 * 1024;
+    var b = (m.Budget{ .capacity = 100, .soft_budget = 43 }).measured(.{ .input = 43, .output = 6 });
+    for ([_]bool{ false, true }) |stale| {
+        b.last_stale = stale;
+        for ([_]usize{ 123, threshold - 1, threshold }) |size| {
+            b.file.bytes = size;
+            try projection.update(&view, .{ .budget = b });
+            try chrome.render(&view, a, w, &.{});
+            const line = try rowText(a, w, 8);
+            try t.expectEqual(!stale and size < threshold, mem.find(u8, line, "ctx ~43% · 43/100") != null);
+            try t.expectEqual(stale, mem.find(u8, line, "edited · file ") != null);
+            if (stale and size == 123) try t.expect(mem.endsWith(u8, line, " · edited · file 123 B/8 MiB"));
+            if (size == threshold) try t.expect(mem.endsWith(u8, line, "file 6.0/8 MiB"));
+            if (mem.find(u8, line, "file ")) |at| {
+                try t.expectEqual(if (size == threshold) pal.warning else pal.subtle, w.readCell(theme.width(line[0..at]), 8).?.style.fg);
+            }
+        }
+    }
+}
+
+test "header cell: the chick and three lines, one line when narrow" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "fixture", .effort = "high", .version = "1d1fc56" };
+    try projection.update(&view, .{ .cwd = "/repo" });
+    try put(a, &view.branch, "topic");
+    _ = try view.block(.header, "", false);
+    const pal = view.palette();
+    const w = try testWindow(a, 108, 8);
+    try transcript.paint(&view, a, w, 0);
+    for ([_][]const u8{ "Hanu 1d1fc56", "fixture · high effort", "/repo (topic)" }, 0..) |want, y| {
+        try t.expectEqualStrings(want, try rowText(a, theme.strip(w, 13, 95), @intCast(y)));
+    }
+    try t.expect(w.readCell(13, 0).?.style.bold);
+    try t.expectEqual(pal.muted, w.readCell(18, 0).?.style.fg);
+    // The chick keeps a two-column margin from the left edge.
+    for (0..3) |y| for (0..2) |x| {
+        const g = w.readCell(@intCast(x), @intCast(y)).?.char.grapheme;
+        try t.expect(g.len == 0 or mem.eql(u8, g, " "));
+    };
+    // Every chick pixel uses a palette role; nothing paints a background of its own.
+    var painted: usize = 0;
+    for (0..3) |y| for (2..10) |x| {
+        const cell = w.readCell(@intCast(x), @intCast(y)).?;
+        if (mem.eql(u8, cell.char.grapheme, " ") or cell.char.grapheme.len == 0) continue;
+        painted += 1;
+        for ([_]v.Color{ cell.style.fg, cell.style.bg }) |c| {
+            try t.expect(c == .default or std.meta.eql(c, pal.accent) or std.meta.eql(c, pal.warning) or std.meta.eql(c, pal.focus));
+        }
+    };
+    try t.expect(painted >= 16);
+    try t.expectEqualStrings("", try rowText(a, w, 3));
+    const narrow = try testWindow(a, 39, 4);
+    try transcript.paint(&view, a, narrow, 0);
+    try t.expectEqualStrings("◆ Hanu  fixture · high · /repo (topic)", try rowText(a, narrow, 0));
+    try t.expectEqualStrings("", try rowText(a, narrow, 1));
+    view.role = .advisor;
+    try transcript.paint(&view, a, w, 0);
+    try t.expect(mem.startsWith(u8, try rowText(a, theme.strip(w, 13, 95), 0), "Hanu Advisor 1d1fc56"));
+}
+
+test "cells: ❯ user bar, ◆ answer without a caption, ◇ folded thought and a dim turn summary" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const pal = view.palette();
+    try projection.update(&view, .{ .user = "list the files" });
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .reasoning_done = "why" });
+    try projection.update(&view, .{ .answer = "done." });
+    try projection.update(&view, .{ .budget = .{ .last_in = 1800, .last_out = 126 } });
+    try projection.update(&view, .{ .status = .{ .done = .{} } });
+    const w = try testWindow(a, 60, 12);
+    try transcript.paint(&view, a, w, 0);
+    try t.expectEqualStrings("❯ list the files", try rowText(a, w, 0));
+    try t.expectEqual(pal.user_bg, w.readCell(59, 0).?.style.bg);
+    try t.expectEqualStrings("◇ Thought · 3 B (ctrl+o)", try rowText(a, w, 2));
+    try t.expectEqual(pal.muted, w.readCell(0, 2).?.style.fg);
+    try t.expectEqualStrings("◆ done.", try rowText(a, w, 4));
+    try t.expectEqual(pal.accent, w.readCell(0, 4).?.style.fg);
+    const summary = try rowText(a, w, 6);
+    try t.expect(mem.startsWith(u8, summary, "  ") and mem.endsWith(u8, summary, " · ↑ 1.8k ↓ 126"));
+    try t.expectEqual(pal.muted, w.readCell(2, 6).?.style.fg);
+    view.ui.fold = .expanded;
+    pal.canvas(w);
+    try transcript.paint(&view, a, w, 0);
+
+    try t.expectEqualStrings("◇ Thought", try rowText(a, w, 2));
+    try t.expectEqualStrings("  │ why", try rowText(a, w, 3));
+}
+
+test "status row: busy shows the running command or working, idle with no feedback takes no row" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const w = try testWindow(a, 80, 9);
+    var editor: Editor = .{};
+    try chrome.render(&view, a, w, &editor);
+    try expectRule(w, 5); // the rule sits right under the transcript
+    try t.expectEqualStrings("❯ Message Hanu…", try rowText(a, w, 6));
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try chrome.render(&view, a, w, &editor);
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 4), "working 0s · esc to interrupt"));
+    try t.expectEqualStrings("❯ Queue another message…", try rowText(a, w, 6));
+    try projection.update(&view, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "zig build test --summary all" } } });
+    try projection.update(&view, .{ .tool_started = "x" });
+    try chrome.render(&view, a, w, &editor);
+    const row = try rowText(a, w, 4);
+    try t.expect(mem.find(u8, row, " zig build test · ") != null and mem.endsWith(u8, row, " · esc to interrupt"));
+    for ([_][]const u8{ "^O", "^P", "/context", "↑", "End" }) |bad| try t.expect(mem.find(u8, row, bad) == null);
+    try projection.update(&view, .{ .status = .{ .done = .{} } });
+    try projection.update(&view, .{ .status = .idle });
+    try chrome.render(&view, a, w, &editor);
+    try expectRule(w, 5);
+    try view.showFeedback("copied 3 chars");
+    try chrome.render(&view, a, w, &editor);
+    try t.expect(mem.find(u8, try rowText(a, w, 4), "copied 3 chars") != null);
+}
+
+test "status row: a plan adds todo n/m and the current item while busy; errors, retries and effects win" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.todo.deinit(a);
+    const w = try testWindow(a, 100, 9);
+    var editor: Editor = .{};
+    try view.todo.update(view.a, "- [x] read the old exporter\n- [>] write exporter tests\n- [ ] implement\n", 0);
+    // Idle: no status row, no plan.
+    try chrome.render(&view, a, w, &editor);
+    try expectRule(w, 5);
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "zig build test" } } });
+    try projection.update(&view, .{ .tool_started = "x" });
+    try chrome.render(&view, a, w, &editor);
+    const row = try rowText(a, w, 4);
+    try t.expect(mem.endsWith(u8, row, " · esc to interrupt · todo 1/3 ▸ write exporter tests"));
+    const at: u16 = @intCast(theme.width(row) - theme.width("write exporter tests"));
+    try t.expectEqual(view.palette().text, w.readCell(at, 4).?.style.fg);
+    try t.expectEqual(view.palette().focus, w.readCell(at - 2, 4).?.style.fg);
+    // Cut to the width, never onto a second row.
+    const narrow = theme.strip(w, 0, 58);
+    try chrome.render(&view, a, narrow, &editor);
+    const cut = try rowText(a, narrow, 4);
+    try t.expect(mem.find(u8, cut, "todo 1/3 ▸ w") != null and mem.endsWith(u8, cut, "…") and theme.width(cut) == 58);
+    // No current item: the count alone.
+    try view.todo.update(view.a, "- [x] a\n- [x] b\n", 0);
+    try chrome.render(&view, a, w, &editor);
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 4), " · todo 2/2"));
+    // Retries, errors and pending effects replace it.
+    view.retry_at = 1;
+    try chrome.render(&view, a, w, &editor);
+    try t.expect(mem.find(u8, try rowText(a, w, 4), "todo") == null);
+    view.retry_at = 0;
+    view.unknown_effects = 1;
+    try chrome.render(&view, a, w, &editor);
+    try t.expect(mem.find(u8, try rowText(a, w, 4), "todo") == null);
+    view.unknown_effects = 0;
+    try projection.update(&view, .{ .status = .{ .@"error" = .{ .msg = "boom" } } });
+    try chrome.render(&view, a, w, &editor);
+    try t.expect(mem.find(u8, try rowText(a, w, 4), "todo") == null);
+}
+
+test "edit divider wraps facts and uses the warning color for each kind of changed history" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const screen = try testWindow(a, 120, 16);
+    for ([_]m.EditSummary{ .{}, .{ .users_removed = 1 }, .{ .users_added = 1 }, .{ .tools_altered = 1 } }, 0..) |change, i| {
+        var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+        var edit = change;
+        edit.before_bytes = 456;
+        edit.after_bytes = 87;
+        edit.before_rows = 8;
+        edit.after_rows = 3;
+        edit.after_notes = 1;
+        try projection.update(&view, .{ .context_edited = edit });
+        for ([_]u16{ 120, 31 }) |width| {
+            const w = theme.strip(screen, 0, width);
+            view.palette().canvas(w);
+            try transcript.paint(&view, a, w, 0);
+            var text: Bytes = .empty;
+            for (0..view.blocks.items[0].lines()) |y| {
+                const line = try rowText(a, w, @intCast(y));
+                var it = v.unicode.graphemeIterator(line);
+                while (it.next()) |g| {
+                    if (mem.eql(u8, g.bytes(line), "─") or mem.eql(u8, g.bytes(line), " ")) continue;
+                    try t.expectEqual(if (i == 0) view.palette().muted else view.palette().warning, w.readCell(theme.width(line[0..g.start]), @intCast(y)).?.style.fg);
+                    try text.appendSlice(a, g.bytes(line));
+                }
+            }
+            try t.expectEqual(i != 0, mem.find(u8, text.items, "check/context") != null);
+            try t.expect(mem.find(u8, text.items, "contextedited·bytes456→87·rows8→3·notes1") != null);
+            if (i != 0) try t.expect(mem.find(u8, text.items, ([_][]const u8{ "usersremoved1", "added1", "toolsaltered1" })[i - 1]) != null);
+        }
+    }
+}
+
+test "working and retry breathe one cell per frame and static states do not animate" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const w = try testWindow(a, 110, 8);
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const expected = [_][]const u8{ "◇", "◈", "◆", "◈", "◇" };
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    for ([_]bool{ false, true }) |retry| {
+        if (retry) try projection.update(&view, .{ .retrying = .{
+            .epoch = .initial,
+            .attempt = 2,
+            .max_attempts = 3,
+            .wait_ms = 5000,
+            .reason = "drop",
+        } });
+        for (expected, 0..) |glyph, i| {
+            const elapsed: i64 = @intCast(i * frame_ms);
+            view.palette().canvas(w);
+            try chrome.statusLine(&view, a, w, 6, view.began + elapsed, .{});
+            const icon = w.readCell(0, 6).?;
+            try t.expectEqualStrings(glyph, icon.char.grapheme);
+            try t.expectEqual(1, icon.char.width);
+            try t.expectEqual(1, theme.width(glyph));
+            try t.expectEqual(if (retry) view.palette().warning else view.palette().accent, icon.style.fg);
+            const label = if (retry) " retry 2/3 in " else try a.print(" working {d}s", .{@divFloor(elapsed, 1000)});
+            try t.expect(mem.startsWith(u8, try rowText(a, w, 6), try a.print("{s}{s}", .{ glyph, label })));
+        }
+    }
+    for ([_]m.ProgramStatus{ .idle, .{ .done = .{} }, .{ .blocked = .{ .kind = .auth } }, .{ .@"error" = .{} } }, [_][]const u8{ "", "", "▲ blocked", "▲ error" }) |state, label| {
+        try projection.update(&view, .{ .status = state });
+        for ([_]i64{ 0, frame_ms, 1900 }) |tick| {
+            view.palette().canvas(w);
+            try chrome.statusLine(&view, a, w, 6, view.began + tick, .{});
+            const row = try rowText(a, w, 6);
+            try t.expect(if (label.len == 0) row.len == 0 else mem.startsWith(u8, row, label));
+        }
+    }
+}
+
+test "selection restores soft wraps and hard breaks, never rails, Markdown markup or Bash frames" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    const prompt = "one   two   three   four   five\n\nnext";
+    const body = "http://example.test/a/very/long/path\n│ literal";
+    try projection.update(&view, .{ .user = "Start" });
+    try projection.update(&view, .{ .user = prompt });
+    try projection.update(&view, .{ .reasoning = "thinking" });
+    try projection.update(&view, .{ .tool_call = .{ .call_id = "a", .args = .{ .command = "echo hi" } } });
+    try projection.update(&view, .{ .tool_summary = .{
+        .id = "a",
+        .output = body,
+        .code = 0,
+        .failed = false,
+        .bytes = body.len,
+        .ms = 1,
+    } });
+    try projection.update(&view, .{ .answer = "## A heading\nalpha   **change** and [label](./foo) beta\n```zig\n  abcdefghijklmnopqrstuvwxyz\n```" });
+    for ([_]u16{ 16, 20, 28, 45 }) |width| {
+        const win = try testWindow(a, width, 80);
+        try transcript.viewer(&view, a, win);
+        const span: Selection.Range = .{ .focus = .{ .row = 0, .col = 0 }, .anchor = .{ .row = view.ui.selection.port.total - 1, .col = width - 1 } };
+        const result = try span.extract(a, &view);
+        try t.expectEqualStrings("Start\n" ++ prompt ++ "\nthinking\necho hi\n" ++ body ++ "\nA heading\nalpha   change and label beta\n  abcdefghijklmnopqrstuvwxyz", result.items);
+    }
+}
+
+test "invalid links keep heading and quote colors; explicit Chinese punctuation stays in the URI" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    const w = try testWindow(a, 70, 10);
+    const url = "https://example.test/docs";
+    try projection.update(&view, .{ .answer = "# [x](unsupported:x)\n> [y](unsupported:y)\n[z](" ++ url ++ "。) " ++ url ++ "。，；：！？）】》」" });
+    try transcript.paint(&view, a, w, 0);
+    const h = w.readCell(2, 0).?;
+    const q = w.readCell(4, 1).?;
+    try t.expect(h.style.bold and q.style.italic and h.style.ul_style == .off and q.style.ul_style == .off);
+    try t.expectEqual(view.palette().accent, h.style.fg);
+    try t.expectEqual(view.palette().subtle, q.style.fg);
+    try t.expectEqualStrings(url ++ "%E3%80%82", w.readCell(2, 2).?.link.uri);
+    try t.expectEqualStrings(url, w.readCell(4, 2).?.link.uri);
+    try t.expectEqual(view.palette().link, w.readCell(2, 2).?.style.fg);
+    try t.expectEqual(.single, w.readCell(2, 2).?.style.ul_style);
+}
+
+test "only intact hc envelopes get a label; projected paths and full URL stay aligned" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    defer view.deinit();
+    const url = "https://example.org/very/long/absolute/path/with/many/segments/index.html";
+    const body = "See /var/data/a/really/long/directory/name/and/even/more/segments/a1/brief.md\n" ++ url;
+    const request = "<hc from=\"t86\">" ++ body ++ "</hc>";
+    try projection.update(&view, .{ .user = request });
+    try projection.update(&view, .{ .user = "literal " ++ request });
+    try projection.update(&view, .{ .user = request ++ " trailing" });
+    try projection.update(&view, .{ .user = "<hc from=\"a\">x</hc><hc from=\"b\">y</hc>" });
+    const win = try testWindow(a, 108, 23);
+    try transcript.paint(&view, a, win, 0);
+    try t.expectEqualStrings(request, view.blocks.items[0].original_user.?);
+    for (view.blocks.items[1..]) |b| try t.expect(b.original_user == null);
+    try t.expectEqualStrings("❯ hc:t86  See …/a1/brief.md", try rowText(a, win, 0));
+    try t.expectEqualStrings(url, win.readCell(2, 1).?.link.uri);
+    const span: Selection.Range = .{ .anchor = .{ .row = 0, .col = 14 }, .focus = .{ .row = 0, .col = 26 } };
+    try t.expectEqualStrings("…/a1/brief.md", (try span.extract(a, &view)).items);
+}
+
+test "tail edge drag copies identical cells across intermediate frames, hard and running" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const win = try testWindow(a, 40, 3);
+    for ([_]bool{ false, true }) |hard| for ([_]bool{ false, true }) |paint| {
+        var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+        const text = "1\n2\n3\n4\n5\n6\n7\n8";
+        try projection.update(&view, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "cmd" } } });
+        try projection.update(&view, .{ .tool_started = "x" });
+        if (hard) try projection.update(&view, .{ .tool_summary = .{
+            .id = "x",
+            .output = text,
+            .code = null,
+            .timed_out = true,
+            .failed = true,
+            .ms = 1,
+            .bytes = text.len,
+        } }) else try projection.update(&view, .{ .tool_preview = .{
+            .id = "x",
+            .text = text,
+            .total = text.len,
+        } });
+        try transcript.paint(&view, a, win, 0);
+        _ = try transcript.mouse(&view, .{ .row = 1, .col = 5, .kind = .press, .button = .left });
+        _ = try transcript.mouse(&view, .{ .row = 0, .col = 5, .kind = .drag, .button = .left });
+        if (paint) try transcript.paint(&view, a, win, 1000);
+        _ = try transcript.mouse(&view, .{ .row = 0, .col = 5, .kind = .release, .button = .left });
+        // The drag at the top edge scrolls back one row first.
+        try t.expectEqualStrings(try proto.clipboard(a, if (hard) "5\n6\n7" else "cmd\n6\n7"), view.pending.items);
+    };
+}
+
+test "durable status survives feedback, narrow states, raw TAB cursor and core digits" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    const w = try testWindow(a, 90, 11);
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .retrying = .{
+        .epoch = .initial,
+        .attempt = 2,
+        .max_attempts = 5,
+        .wait_ms = 1000,
+        .reason = "transient",
+    } });
+    try view.note("auto-retry on");
+    view.queued = 4;
+    try chrome.statusLine(&view, a, theme.strip(w, 0, 24), 6, view.began, .{});
+    const row = try rowText(a, w, 6);
+    try t.expect(mem.find(u8, row, "retry") != null and mem.endsWith(u8, row, "steer 4"));
+    try view.showFeedback("copied 2 chars");
+    try projection.update(&view, .{ .tool_summary = .{
+        .id = "a",
+        .output = "",
+        .code = null,
+        .failed = true,
+        .bytes = 0,
+        .ms = 0,
+    } });
+    try projection.update(&view, .{ .status = .{ .done = .{} } });
+    try t.expectEqual(0, view.feedback.items.len);
+    try view.showFeedback("copied 3 chars");
+    try chrome.render(&view, a, w, &.{});
+    try t.expect(mem.find(u8, try rowText(a, w, 6), "copied 3 chars") != null);
+    try t.expect(mem.endsWith(u8, view.blocks.items[view.blocks.items.len - 1].doc.text.items, " · 1 no exit"));
+
+    try projection.update(&view, .{ .status = .{ .@"error" = .{ .msg = "lost" } } });
+    try view.note("theme: mist");
+    try chrome.render(&view, a, w, &.{});
+    try t.expect(mem.find(u8, try rowText(a, w, 6), "error lost") != null);
+    var ed: Editor = .{};
+    try ed.remember(a, "a\tb");
+    _ = try ed.press(a, .{ .codepoint = v.Key.up }, false, false, 0);
+    try chrome.render(&view, a, w, &ed);
+    try t.expectEqual(8, w.screen.cursor.col);
+    view.budget = .{ .last_in = 150200, .capacity = 922000 };
+    const narrow = theme.strip(w, 0, 12);
+    try chrome.render(&view, a, narrow, &.{});
+    try t.expectEqualStrings("◆ ctx ~16%", try rowText(a, narrow, 10));
+
+    view.budget.last_stale = true;
+    view.budget.file.bytes = 123;
+    try chrome.render(&view, a, theme.strip(w, 0, 16), &.{});
+    try t.expect(mem.find(u8, try rowText(a, w, 10), "123 B/8 MiB") != null);
+}
+
+test "sparse live starts and sealed replay agree on command, alert ordinal and last result" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const calls = [_]m.Call{ .{ .call_id = "a", .args = .{ .command = "first" } }, .{ .call_id = "b", .args = .{ .command = "second" } } };
+    const w = try testWindow(a, 80, 9);
+    for ([_][]const usize{ &.{1}, &.{ 1, 0 }, &.{}, &.{} }, 0..) |ready, case| {
+        // Each call its own cell, as the Ctrl+O view shows them.
+        var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low", .ui = .{ .fold = .expanded } };
+        if (case == 3) try projection.restoreNode(&view, a, .{ .model_turn = .{ .tool_calls = &calls } });
+        for (ready) |i| try projection.update(&view, .{ .tool_call = calls[i] });
+        for (calls, 0..) |call, i| {
+            if (case != 3) {
+                try projection.update(&view, .{ .tool_call = call });
+                try projection.update(&view, .{ .tool_started = call.call_id });
+            }
+            try projection.restoreNode(&view, a, .{ .tool_exec = .{
+                .call_id = call.call_id,
+                .exit_code = if (i == 0) 0 else 7,
+                .head_tail_output = if (i == 0) "A" else "B",
+            } });
+        }
+        try transcript.paint(&view, a, w, 0);
+        try t.expectEqualStrings("● Bash(first)", try rowText(a, w, 0));
+        try t.expectEqualStrings("● Bash(second)", try rowText(a, w, 3));
+        try t.expectEqualStrings("  ⎿  exit 7", try rowText(a, w, 4));
+        try t.expectEqualStrings("     B", try rowText(a, w, 5));
+        try t.expect(try view.copyBash() == null);
+        try t.expectEqualStrings(try proto.clipboard(a, "B"), view.pending.items);
+    }
+}
+
+test "one visible row excludes a call below it and narrow labels keep their facts" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    try projection.update(&view, .{ .user = "request" });
+    try projection.update(&view, .{ .tool_call = .{ .call_id = "a", .args = .{ .command = "first" } } });
+    try projection.update(&view, .{ .user = "next" });
+    const w = try testWindow(a, 16, 6);
+    transcript.home(&view);
+    transcript.scroll(&view, 1);
+    try transcript.paint(&view, a, w.child(.{ .height = 1 }), 0);
+    try t.expect(transcript.visibleCall(&view) == null);
+    view.end();
+    try transcript.paint(&view, a, w, 0);
+    try t.expectEqualStrings("○ Bash(first)", try rowText(a, w, 2));
+    view.blocks.items[1].state = .not_started;
+    view.palette().canvas(w);
+    try transcript.paint(&view, a, w, 0);
+    try t.expectEqualStrings("  ⎿  not started", try rowText(a, w, 3));
+    view.blocks.items[1].state = .ok;
+    view.blocks.items[1].log_incomplete = true;
+    try @import("panel/picker.zig").logRow(&view, a, w, 5, 0, .{}, .{});
+    try t.expect(mem.find(u8, try rowText(a, w, 5), "!OK") != null);
+}
+
+test "a log line is painted by its level: warning, error, or muted" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const pal = view.palette();
+    const Case = struct { level: std.log.Level, text: []const u8, fg: v.Color };
+    for ([_]Case{
+        .{ .level = .warn, .text = "warning: API unconfirmed; assuming Responses", .fg = pal.warning },
+        .{ .level = .err, .text = "error: background shutdown: Canceled", .fg = pal.@"error" },
+        .{ .level = .info, .text = "info: fixture", .fg = pal.muted },
+    }) |case| {
+        view.clearHistory();
+        try view.logLine(.{ .level = case.level, .text = case.text });
+        const w = try testWindow(a, 80, 4);
+        try transcript.paint(&view, a, w, 0);
+        try t.expectEqualStrings("▲", w.readCell(0, 0).?.char.grapheme);
+        try t.expectEqual(case.fg, w.readCell(0, 0).?.style.fg);
+        try t.expectEqual(case.fg, w.readCell(2, 0).?.style.fg);
+        try t.expectEqualStrings(case.text, mem.trimEnd(u8, try rowText(a, theme.strip(w, 2, 78), 0), " "));
+    }
+}
+
+test "usage rows own their names until history is cleared or the view closes" {
+    const t = std.testing;
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    var name = "first".*;
+    const node: m.EventNode = .{ .id = @fromBackingInt(1), .parent_id = .root, .kind = .{ .model_turn = .{ .model = &name } } };
+    try projection.includeUsage(&view, &node);
+    name = "other".*;
+    try t.expectEqualStrings("first", view.usage_rows.items[0].model);
+    view.clearHistory();
+    try projection.includeUsage(&view, &node);
+    try t.expectEqual(1, view.usage_rows.items.len);
+    try t.expectEqualStrings("other", view.usage_rows.items[0].model);
+}
+
+test "startup notices sit under the header, indented like other cells, once" {
+    const t = std.testing;
+    const Observer = struct {
+        fn tasks(_: *anyopaque, _: rt.TaskViews) void {}
+        fn receive(ptr: *anyopaque, e: rt.Report) !void {
+            const view: *View = @ptrCast(@alignCast(ptr));
+            try projection.update(view, e);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    const warning = "warning: API unconfirmed; assuming Responses";
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low", .ready = true, .notices = &.{.{ .level = .warn, .text = warning }} };
+    defer view.deinit();
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .interactive = true,
+        .identity = .{ .role = .agent },
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{ .ptr = &view, .receive = Observer.receive, .tasks = Observer.tasks });
+    defer r.deinit();
+    try projection.restore(&view, &r);
+    try t.expectEqual(.header, view.blocks.items[0].kind);
+    try t.expectEqual(.effects, view.blocks.items[1].kind);
+    try t.expectEqualStrings(warning, view.blocks.items[1].doc.text.items);
+    const w = try testWindow(a, 120, 20);
+    try transcript.paint(&view, a, w, 0);
+    // The header and its gap, then the notice: the warning glyph, text at column 2.
+    const y = cells.headerRows(120) + 1;
+    try t.expectEqualStrings("▲", w.readCell(0, y).?.char.grapheme);
+    try t.expectEqualStrings(warning, mem.trimEnd(u8, try rowText(a, theme.strip(w, 2, 118), y), " "));
+    // A later restore rebuilds under a divider; the notice stays in scrollback only.
+    // A cancel waiting on a task the restored session does not have waits no more.
+    try view.stopping.put(t.allocator, .{ .epoch = 7, .call = 1, .op = 1 }, {});
+    try projection.restore(&view, &r);
+    for (view.blocks.items) |b| try t.expect(b.kind != .effects);
+    try t.expectEqual(0, view.stopping.count());
+}
+
+test "lost live background receipt replaces working OSC and survives transient feedback until ack" {
+    const t = std.testing;
+    const Observer = struct {
+        fn tasks(ptr: *anyopaque, rows: rt.TaskViews) void {
+            const view: *View = @ptrCast(@alignCast(ptr));
+            task_view.setTasks(view, rows) catch unreachable;
+        }
+
+        fn receive(ptr: *anyopaque, e: rt.Report) !void {
+            const view: *View = @ptrCast(@alignCast(ptr));
+            try projection.update(view, e);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var view: View = .{
+        .a = t.allocator,
+        .io = t.io,
+        .host = "local",
+        .model = "m",
+        .effort = "low",
+        .ready = true,
+    };
+    defer view.deinit();
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .interactive = true,
+        .identity = .{ .role = .advisor },
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{ .ptr = &view, .receive = Observer.receive, .tasks = Observer.tasks });
+    defer r.deinit();
+    try rt.testWatches(&r, &.{"true"});
+    try projection.restore(&view, &r);
+    try t.expectEqual(1, view.bg_count);
+    try t.expect(view.tasks[0].?.start_ms != null);
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    r.slots.get(0).?.awaitWorker();
+    r.slots.get(0).?.result = null;
+    try t.expectError(error.EffectsUnknown, r.drainBackground());
+    try t.expect(view.unknown_bg == 1 and view.bg_count == 0 and view.status == .@"error");
+    try t.expect(mem.find(u8, view.state_record.items, "state=error") != null and mem.endsWith(u8, view.pending.items, view.state_record.items));
+    const receipt = view.blocks.items[view.blocks.items.len - 1];
+    try t.expect(receipt.kind == .effects and mem.find(u8, receipt.doc.text.items, r.session.meta.pending_bg[0].id) != null);
+    const unknown = view.tasks[0].?;
+    try t.expect(unknown.state == .unknown and unknown.start_ms == null and unknown.timeout_s == 60 and unknown.command[0] == 0);
+    view.tasks = @splat(null);
+    try projection.restore(&view, &r);
+    try t.expectEqualDeep(unknown, view.tasks[0].?);
+    try view.note("theme: moon");
+    const w = try testWindow(a, 90, 8);
+    try chrome.statusLine(&view, a, w, 3, view.began, .{});
+    try t.expect(mem.find(u8, try rowText(a, w, 3), "effects unknown (0 + bg 1) · /ack-effects") != null);
+    try r.post(.ack_effects);
+    try r.drainCommands();
+    try t.expect(view.tasks[0] == null);
+    try projection.restore(&view, &r);
+    try t.expect(view.tasks[0] == null);
+    try t.expect(view.unknown_bg == 0 and view.status == .idle);
+}
+
+fn fourTasks() DockTasks {
+    var tasks: DockTasks = @splat(null);
+    for (&tasks, 0..) |*item, i| {
+        item.* = .{
+            .id = .{ .epoch = 12, .call = 3, .op = @intCast(i + 1) },
+            .state = .running,
+            .timeout_s = 300,
+            .start_ms = 1000 + 1000 * @as(i64, @intCast(i)),
+        };
+        item.*.?.preview("echo 界");
+    }
+    return tasks;
+}
+
+test "task dock clocks use slot origins only while working; static states never tick" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const w = try testWindow(a, 108, 8);
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
+    view.tasks[1].?.state = .cancel_requested;
+    view.tasks[2].?.state = .staged;
+    view.tasks[2].?.start_ms = null;
+    view.tasks[3].?.state = .ready;
+    const dock = Dock.layout(4, &view, 0, 1);
+    const full = Dock.layout(5, &view, 0, 1);
+    try t.expect(dock.rows == 3 and full.rows == 4);
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    view.began = 9000;
+    view.palette().canvas(w);
+    try task_view.taskRows(&view, a, w, full, 10000);
+    const first = try rowText(a, w, 1);
+    try t.expect(mem.startsWith(u8, first, "▸ bg-12-3-1  echo 界  running 9s/300s") and mem.endsWith(u8, first, "   /bg to manage"));
+    try t.expect(mem.find(u8, try rowText(a, w, 2), "/bg") == null);
+    try t.expect(mem.find(u8, try rowText(a, w, 2), "cancel requested 8s/300s") != null);
+    const staged = try rowText(a, w, 3);
+    const ready = try rowText(a, w, 4);
+    try t.expect(mem.endsWith(u8, staged, "界  staged · timeout 300s") and mem.endsWith(u8, ready, "界  ready · timeout 300s"));
+    view.palette().canvas(w);
+    try task_view.taskRows(&view, a, w, full, 10000 + frame_ms);
+    try t.expectEqualStrings(first, try rowText(a, w, 1)); // the glyph is static; the clock moves by the second
+    view.palette().canvas(w);
+    try task_view.taskRows(&view, a, w, full, 11000);
+    try t.expect(mem.find(u8, try rowText(a, w, 1), "running 10s/300s") != null);
+
+    for ([_]m.ProgramStatus{ .{ .done = .{} }, .idle, .{ .blocked = .{ .kind = .auth } }, .{ .@"error" = .{} } }) |status| {
+        try projection.update(&view, .{ .status = status });
+        view.palette().canvas(w);
+        try task_view.taskRows(&view, a, w, full, 11000);
+        const waiting = try rowText(a, w, 1);
+        const cancelling = try rowText(a, w, 2);
+        try t.expect(mem.find(u8, waiting, "界  waiting · timeout 300s") != null);
+        try t.expect(mem.find(u8, cancelling, "界  cancel requested · timeout 300s") != null);
+        view.palette().canvas(w);
+        try task_view.taskRows(&view, a, w, full, 97123);
+        for ([_][]const u8{ waiting, cancelling, staged, ready }, 1..) |text, y| try t.expectEqualStrings(text, try rowText(a, w, @intCast(y)));
+    }
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    view.tasks[1].?.cancel_staged = true;
+    view.tasks[2].? = .{ .id = view.tasks[2].?.id, .state = .unknown, .timeout_s = 300 };
+    view.palette().canvas(w);
+    try task_view.taskRows(&view, a, w, full, 71000);
+    try t.expect(mem.find(u8, try rowText(a, w, 1), "running 1m10s/300s") != null);
+    try t.expect(mem.find(u8, try rowText(a, w, 2), "cancel staged 1m09s/300s") != null);
+    try t.expectEqualStrings("▲ bg-12-3-3           unknown", try rowText(a, w, 3));
+
+    try t.expectEqualStrings(ready, try rowText(a, w, 4));
+    try t.expect(view.pending.items.len == 0);
+}
+
+test "task rows align id, command, state and the last output line in columns" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const w = try testWindow(a, 120, 6);
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
+    view.tasks[0].?.preview("zig build -Doptimize=ReleaseSafe");
+    view.tasks[1].?.id.call = 123;
+    view.tasks[1].?.command = @splat(0);
+    view.tasks[1].?.preview("make");
+    view.tasks[2] = null;
+    view.tasks[3] = null;
+    try task_view.lastLine(a, &view.ui.tails[0].line, "\x1b[1mCompiling\x1b[0m a\r\x1b[1mCompiling\x1b[0m app (412/980)\n\n");
+    view.ui.tails[0].id = view.tasks[0].?.id;
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    const d = Dock.layout(4, &view, 0, 1);
+    view.palette().canvas(w);
+    try task_view.taskRows(&view, a, w, d, 10000);
+    const one = try rowText(a, w, d.top);
+    const two = try rowText(a, w, d.top + 1);
+    try t.expect(mem.startsWith(u8, one, "▸ bg-12-3-1    zig build -Doptimize=ReleaseSafe  running 9s/300s  Compiling app (412/980)"));
+    try t.expect(mem.endsWith(u8, one, "/bg to manage"));
+    try t.expectEqualStrings("▸ bg-12-123-2  make                              running 8s/300s", two);
+    // The output line is secondary text.
+    const col: u16 = @intCast(mem.find(u8, one, "Compiling").? - 2); // "▸" is three bytes, one column
+    try t.expectEqual(view.palette().muted, w.readCell(col, d.top).?.style.fg);
+    // A narrow row cuts the command before the state.
+    const narrow = theme.strip(w, 0, 44);
+    view.palette().canvas(w);
+    try task_view.taskRows(&view, a, narrow, d, 10000);
+    try t.expect(mem.find(u8, try rowText(a, narrow, d.top), "running 9s/300s") != null);
+}
+
+test "task rows share one column layout at 80 columns with long commands and output" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const w = try testWindow(a, 80, 6);
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
+    view.tasks[0].?.command = @splat(0);
+    view.tasks[0].?.preview("for i in $(seq 1 980); do echo \"Compiling app ($i/980)\"; sleep 0.25; done");
+    view.tasks[1].?.command = @splat(0);
+    view.tasks[1].?.preview("sleep 2; echo \"error: test billing.tax_rounding failed\"; exit 1");
+    view.tasks[2] = null;
+    view.tasks[3] = null;
+    for (view.tasks[0..2], view.ui.tails[0..2]) |task, *tail| {
+        try task_view.lastLine(a, &tail.line, "Compiling app (25/980) with a long trailing description\n");
+        tail.id = task.?.id;
+    }
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    const d = Dock.layout(4, &view, 0, 1);
+    view.palette().canvas(w);
+    try task_view.taskRows(&view, a, w, d, 10000);
+    const one = try rowText(a, w, d.top);
+    const two = try rowText(a, w, d.top + 1);
+    try t.expect(mem.endsWith(u8, one, "/bg to manage"));
+    try t.expectEqual(mem.find(u8, one, "running").?, mem.find(u8, two, "running").?);
+    try t.expectEqual(mem.find(u8, one, "Compiling app"), mem.find(u8, two, "Compiling app"));
+}
+
+test "a task archive replaced by a FIFO without a writer never blocks the tail read" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
+    view.session_dir = tmp.dir;
+    var path: [128]u8 = undefined;
+    const name = try m.task.archivePath(&path, try view.tasks[0].?.id.text(a));
+    try tmp.dir.createDirPath(t.io, std.fs.path.dirname(name).?);
+    var fifo = try std.process.spawn(t.io, .{ .argv = &.{ "mkfifo", name }, .cwd = .{ .dir = tmp.dir } });
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try fifo.wait(t.io));
+    task_view.refreshTails(&view, a, 5000);
+    try t.expectEqualStrings("", task_view.taskTail(&view, view.tasks[0].?.id));
+    try t.expectEqualStrings("", try task_view.followTask(&view, a, view.tasks[0].?.id, 5000));
+}
+
+test "task dock deduplicates visible counts and restores the status fallback without hiding steering or unknown effects" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks(), .bg_count = 4, .queued = 2 };
+    const w = try testWindow(a, 108, 26);
+    view.steering = queuedInputs();
+    view.steering.len = 2;
+    try chrome.render(&view, a, w, &.{});
+    // Idle with every task and input in view: no status row repeats them.
+    try t.expectEqualStrings("", try rowText(a, w, 15));
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 21), "› queued #2"));
+    for (0..4) |i| try t.expect(mem.find(u8, try rowText(a, w, @intCast(16 + i)), try view.tasks[i].?.id.text(a)) != null);
+    const short = w.child(.{ .height = 6 });
+    try chrome.render(&view, a, short, &.{});
+    try t.expect(mem.find(u8, try rowText(a, short, 1), "steer 2 · bg 4") != null);
+    view.tasks[0].?.state = .unknown;
+    try chrome.render(&view, a, short, &.{});
+    try t.expect(mem.startsWith(u8, try rowText(a, short, 1), "▲ effects unknown (0 + bg 1) · /ack-effects"));
+    try chrome.render(&view, a, w, &.{});
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 15), "▲ effects unknown (0 + bg 1) · /ack-effects"));
+
+    const narrow = theme.strip(short, 0, 24);
+    try chrome.render(&view, a, narrow, &.{});
+    try t.expect(mem.startsWith(u8, try rowText(a, narrow, 1), "▲ unknown /ack-effects"));
+    try t.expect(view.blocks.items.len == 0);
+}
+
+test "task dock collapses above the composer without covering a single transcript row on tiny screens" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
+    var editor: Editor = .{};
+    try editor.set(a, "X");
+    try projection.update(&view, .{ .text = "Z" });
+    const screen = try testWindow(a, 32, 9);
+    for (1..33) |width| {
+        const cols: u16 = @intCast(width);
+        const strip = theme.strip(screen, 0, cols);
+        for (1..10) |height| {
+            const rows: u16 = @intCast(height);
+            const w = strip.child(.{ .height = rows });
+            try chrome.render(&view, a, w, &editor);
+            const x: u16 = if (cols > 2) 2 else 0;
+            const y = if (rows < 4) @min(1, rows - 1) else rows - 3;
+
+            try t.expectEqualStrings("X", w.readCell(x, y).?.char.grapheme);
+            try t.expect(w.screen.cursor_vis and w.screen.cursor.row == y and w.screen.cursor.col == @min(x + 1, cols - 1));
+            if (rows >= 4) try t.expectEqualStrings("◆", w.readCell(0, rows - 1).?.char.grapheme);
+            if (rows >= 5) try expectRule(w, rows - 2);
+            if (rows >= 6) try expectRule(w, y - 1);
+            // Idle with no status row: the dock sits on the rule and folds the rest into its last row.
+            if (rows >= 7 and rows <= 8 and cols >= 4) try t.expect(mem.startsWith(u8, try rowText(a, w, rows - 5), try a.print("+{d}", .{10 - rows})));
+        }
+    }
+    try editor.set(a, "1\n2\n3\n4");
+    try chrome.render(&view, a, screen, &editor);
+    try t.expect(screen.screen.cursor.row == 6);
+    try t.expect(mem.startsWith(u8, try rowText(a, screen, 2), "+3"));
+}
+
+fn queuedInputs() rt.SteeringView {
+    var q: rt.SteeringView = .{ .len = 16 };
+    for (&q.items, 1..) |*item, id| {
+        item.id = id;
+        const sample = "https://example.invalid/queued";
+        @memcpy(item.preview[0..sample.len], sample);
+    }
+    return q;
+}
+
+test "joint dock shows the editable tail only once and folds its two sections independently" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks(), .steering = queuedInputs(), .queued = 16 };
+    const w = try testWindow(a, 108, 26);
+    try chrome.render(&view, a, w, &.{});
+    for (0..4) |i| try t.expect(mem.find(u8, try rowText(a, w, @intCast(15 + i)), try view.tasks[i].?.id.text(a)) != null);
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 19), "│ queued +13 #14"));
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 20), "│ queued #15"));
+    const tail = try rowText(a, w, 21);
+    try t.expect(mem.startsWith(u8, tail, "› queued #16  https://") and mem.endsWith(u8, tail, "Alt+↑ edit"));
+    try t.expectEqualStrings("", try rowText(a, w, 14)); // idle, all in view: no status row
+    for (19..22) |y| {
+        for (0..108) |x| try t.expect(w.readCell(@intCast(x), @intCast(y)).?.link.uri.len == 0);
+        _ = try transcript.mouse(&view, .{ .row = @intCast(y), .col = 24, .kind = .press, .button = .left });
+        _ = try transcript.mouse(&view, .{ .row = @intCast(y), .col = 30, .kind = .release, .button = .left });
+        try t.expect(view.ui.selection.press == null and view.ui.selection.range == null);
+    }
+    view.steering.held = true;
+    try chrome.render(&view, a, w.child(.{ .height = 7 }), &.{});
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 2), "› paused +15 #16"));
+    try t.expect(mem.find(u8, try rowText(a, w, 1), "steer 16") == null);
+
+    const short = w.child(.{ .height = 6 });
+    try chrome.render(&view, a, short, &.{});
+    try t.expect(mem.find(u8, try rowText(a, w, 1), "steer 16 paused · bg 4") != null);
+    for (&view.tasks) |*entry| entry.*.?.state = .unknown;
+    try chrome.render(&view, a, short, &.{});
+    const warn = try rowText(a, w, 1);
+    try t.expect(mem.find(u8, warn, "effects unknown (0 + bg 4) · /ack-effects") != null and mem.count(u8, warn, "bg 4") == 1);
+    view.tasks[1].?.state = .running;
+    try chrome.render(&view, a, short, &.{});
+    const mixed = try rowText(a, w, 1);
+    try t.expect(mem.find(u8, mixed, "+ bg 3)") != null and mem.find(u8, mixed, " · bg 1") != null);
+    try t.expect(view.blocks.items.len == 0 and view.pending.items.len == 0);
+}
+
+test "joint dock 1 to 9 rows by 1 to 32 columns preserves cursor and last transcript row with multiline editors" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var frame = std.heap.ArenaAllocator.init(t.allocator);
+    defer frame.deinit();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks(), .steering = queuedInputs(), .queued = 16 };
+    const screen = try testWindow(a, 108, 26);
+    try projection.update(&view, .{ .text = "Z" });
+    var editor: Editor = .{};
+    for ([_][]const u8{ "X", "a\nX", "a\nb\nX", "a\nb\nc\nX" }, 1..) |text, n| {
+        try editor.set(a, text);
+        try chrome.render(&view, a, screen, &editor);
+        try t.expect(mem.startsWith(u8, try rowText(a, screen, @intCast(22 - n)), "› queued #16"));
+        for (1..33) |width| for (1..10) |height| {
+            _ = frame.reset(.retain_capacity);
+            const cols: u16 = @intCast(width);
+            const rows: u16 = @intCast(height);
+            const w = theme.strip(screen, 0, cols).child(.{ .height = rows });
+            try chrome.render(&view, frame.allocator(), w, &editor);
+            const x: u16 = if (cols > 2) 2 else 0;
+            const y = if (rows < 4) @min(1, rows - 1) else rows - 3;
+            try t.expect(w.screen.cursor_vis and w.screen.cursor.row == y and w.screen.cursor.col == @min(x + 1, cols - 1));
+            try t.expectEqualStrings("X", w.readCell(x, y).?.char.grapheme);
+            if (rows >= 4) try t.expectEqualStrings("◆", w.readCell(0, rows - 1).?.char.grapheme);
+            if (rows >= 5) try expectRule(w, rows - 2);
+        };
+    }
+}
+
+test "the short unknown warning fits at 22 to 24 columns" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const screen = try testWindow(a, 24, 1);
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    for ([_]bool{ false, true }) |bg| {
+        view.unknown_effects = @intFromBool(!bg);
+        for ([_]u16{ 22, 23, 24 }) |cols| {
+            const w = theme.strip(screen, 0, cols);
+            view.palette().canvas(w);
+            try chrome.statusLine(&view, a, w, 0, 0, .{ .count = @intFromBool(bg), .unknown = @intFromBool(bg) });
+            const text = try rowText(a, w, 0);
+            try t.expect(mem.startsWith(u8, text, "▲ unknown /ack-effects"));
+        }
+    }
+}
+
+fn committedText(a: A, view: *View) ![]const u8 {
+    const w = try testWindow(a, 40, 60);
+    const n = try transcript.commitInto(view, a, w);
+    var out: Bytes = .empty;
+    for (0..n) |y| try out.print(a, "{s}\n", .{try rowText(a, w, @intCast(y))});
+    return out.items;
+}
+
+test "inline: nothing commits before its batch is published, a same-head reconcile drops it, notices still commit" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .user = "first" });
+    try projection.update(&view, .{ .reasoning_done = "why" });
+    try projection.update(&view, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "echo x" } } });
+    try projection.update(&view, .{ .tool_started = "x" });
+    try projection.update(&view, .{ .tool_summary = .{ .id = "x", .output = "x", .code = 0, .failed = false, .bytes = 1, .ms = 1 } });
+    try t.expect(!transcript.committing(&view));
+    try t.expectEqualStrings("", try committedText(a, &view));
+    // Cancel: the runtime restores the same head. The blocks never commit.
+    projection.dropUnpublished(&view);
+    try projection.update(&view, .{ .interrupted = .{ .action = .cancel, .calls = &.{} } });
+    const notice = try committedText(a, &view);
+    try t.expect(mem.find(u8, notice, "⎿") != null);
+    for ([_][]const u8{ "first", "Bash(", "Thought" }) |gone| try t.expect(mem.find(u8, notice, gone) == null);
+    // A published batch commits up to the report; a later answer is published too.
+    try projection.update(&view, .{ .user = "second" });
+    try projection.update(&view, .{ .text = "let me " });
+    try projection.update(&view, .{ .tool_call = .{ .call_id = "y", .args = .{ .command = "echo y" } } });
+    try projection.update(&view, .{ .tool_started = "y" });
+    try projection.update(&view, .{ .tool_summary = .{ .id = "y", .output = "y", .code = 0, .failed = false, .bytes = 1, .ms = 1 } });
+    try t.expectEqualStrings("", try committedText(a, &view));
+    try projection.update(&view, .{ .published = @fromBackingInt(2) });
+    const batch = try committedText(a, &view);
+    for ([_][]const u8{ "❯ second", "◆ let me" }) |part| try t.expect(mem.find(u8, batch, part) != null);
+    // The lone call waits: a call in the next batch could join it.
+    try t.expect(mem.find(u8, batch, "Bash(") == null);
+    try projection.update(&view, .{ .text = "do" });
+    // The text closes it; the text itself still streams.
+    try t.expectEqualStrings("● Bash(echo y)", (try committedRows(a, &view, 60))[0]);
+    try t.expectEqualStrings("", try committedText(a, &view));
+    try projection.update(&view, .{ .answer = "done." });
+    try t.expect(mem.startsWith(u8, try committedText(a, &view), "◆ done."));
+    try t.expect(!transcript.committing(&view));
+    // The runtime reports `published` before the answer of the same batch:
+    // the streamed cell is finished in place, not repeated.
+    try projection.update(&view, .{ .user = "third" });
+    try projection.update(&view, .{ .text = "once" });
+    try projection.update(&view, .{ .published = @fromBackingInt(3) });
+    try projection.update(&view, .{ .answer = "once" });
+    try t.expectEqual(1, mem.count(u8, try committedText(a, &view), "◆ once"));
+    try projection.update(&view, .{ .user = "fourth" });
+    try projection.update(&view, .{ .reasoning = "hm" });
+    try projection.update(&view, .{ .text = "part" });
+    try projection.update(&view, .{ .published = @fromBackingInt(4) });
+    try projection.update(&view, .{ .turn_incomplete = .{ .text = "part", .reasoning = "hm", .calls = &.{}, .reason = "drop" } });
+    const partial = try committedText(a, &view);
+    try t.expectEqual(1, mem.count(u8, partial, "◆ part"));
+    try t.expectEqual(1, mem.count(u8, partial, "Thought"));
+}
+
+/// Commit everything ready into one tall window and return its rows.
+fn committedRows(a: A, view: *View, cols: u16) ![]const []const u8 {
+    const w = try testWindow(a, cols, 200);
+    const n = try transcript.commitInto(view, a, w);
+    const out = try a.alloc([]const u8, n);
+    for (out, 0..) |*line, y| line.* = try rowText(a, w, @intCast(y));
+    return out;
+}
+
+fn rowOf(rows: []const []const u8, needle: []const u8) ?usize {
+    for (rows, 0..) |row, i| if (mem.find(u8, row, needle) != null) return i;
+    return null;
+}
+
+/// One hunk of `n` added lines after a context line, then a deletion.
+fn testHunk(a: A, n: usize) ![]const u8 {
+    var text: Bytes = .empty;
+    try text.print(a, "@@ -1,2 +1,{d} @@\n keep\n", .{n + 1});
+    for (0..n) |i| try text.print(a, "+line {d}\n", .{i});
+    try text.appendSlice(a, "-gone\n");
+    return text.items;
+}
+
+test "turn files follow the summary once: five files of five rows, then Ctrl+O shows every file and hunk" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .user = "edit six files" });
+    for ([_][]const u8{ "one", "two", "three" }) |id| {
+        try projection.update(&view, .{ .tool_call = .{ .call_id = id, .args = .{ .command = "sed -i s/a/b/ src/*.zig" } } });
+        try projection.update(&view, .{ .tool_started = id });
+        try projection.update(&view, .{ .tool_summary = .{ .id = id, .output = "", .code = 0, .failed = false, .bytes = 0, .ms = 3 } });
+    }
+    try projection.update(&view, .{ .published = @fromBackingInt(4) });
+    try projection.update(&view, .{ .answer = "Edited." });
+    try projection.update(&view, .{ .status = .{ .done = .{} } });
+    const hunk = try testHunk(a, 8);
+    var files: [6]m.TurnFiles.File = undefined;
+    for (&files, [_][]const u8{ "src/a.zig", "src/b.zig", "src/c.zig", "src/d.zig", "src/e.zig", "src/f.zig" }) |*f, path| {
+        f.* = .{ .path = path, .status = .M, .added = 8, .deleted = 1, .hunks = hunk };
+    }
+    const value: m.TurnFiles = .{ .head = @fromBackingInt(4), .files = &files };
+    try projection.appendFiles(&view, value);
+    try projection.appendFiles(&view, value);
+    const rows = try committedRows(a, &view, 80);
+    const summary = rowOf(rows, "3 tool calls").?;
+    const first = rowOf(rows, "src/a.zig").?;
+    try t.expect(summary < first);
+    try t.expectEqualStrings("", rows[first - 1]);
+    try t.expectEqualStrings("  src/a.zig  +8 −1", rows[first]);
+    try t.expectEqualStrings("  ⎿  @@ -1,2 +1,9 @@", rows[first + 1]);
+    try t.expectEqualStrings("      keep", rows[first + 2]);
+    try t.expectEqualStrings("     +line 0", rows[first + 3]);
+    try t.expectEqualStrings("     +line 2", rows[first + 5]);
+    try t.expectEqualStrings("     … +6 lines (ctrl+o to expand)", rows[first + 6]);
+    try t.expectEqualStrings("  src/b.zig  +8 −1", rows[first + 7]);
+    try t.expectEqualStrings("  +1 file", rows[first + 5 * 7]);
+    try t.expectEqualStrings("", rows[first + 5 * 7 + 1]);
+    try t.expectEqual(first + 5 * 7 + 2, rows.len);
+    var count: usize = 0;
+    for (rows) |row| count += @intFromBool(mem.eql(u8, row, "  src/a.zig  +8 −1"));
+    try t.expectEqual(1, count);
+    try t.expect(rowOf(rows, "src/f.zig") == null);
+
+    // Header, @@ and signed rows take their roles.
+    const pal = view.palette();
+    const w = try testWindow(a, 80, 200);
+    view.ui.commit = .{};
+    _ = try transcript.commitInto(&view, a, w);
+    const y: u16 = @intCast(first);
+    try t.expectEqual(pal.text, w.readCell(2, y).?.style.fg);
+    try t.expectEqual(pal.success, w.readCell(13, y).?.style.fg);
+    try t.expectEqual(pal.@"error", w.readCell(16, y).?.style.fg);
+    try t.expect(w.readCell(5, y + 1).?.style.bold and std.meta.eql(pal.focus, w.readCell(5, y + 1).?.style.fg));
+    try t.expectEqual(pal.subtle, w.readCell(6, y + 2).?.style.fg);
+    try t.expectEqual(pal.diff_add_bg, w.readCell(5, y + 3).?.style.bg);
+    try t.expectEqual(pal.diff_add_bg, w.readCell(79, y + 3).?.style.bg);
+    try t.expectEqual(pal.success, w.readCell(5, y + 3).?.style.fg);
+
+    // Ctrl+O expands every retained file and hunk.
+    const expanded = try testWindow(a, 80, 140);
+    view.ui.viewer_from = .home;
+    try transcript.viewer(&view, a, expanded);
+    var all: Bytes = .empty;
+    for (0..140) |row| try all.print(a, "{s}\n", .{try rowText(a, expanded, @intCast(row))});
+    try t.expect(mem.find(u8, all.items, "  src/f.zig  +8 −1") != null);
+    try t.expectEqual(6, mem.count(u8, all.items, "     -gone\n"));
+    try t.expectEqual(6, mem.count(u8, all.items, "     +line 7\n"));
+    try t.expect(mem.find(u8, all.items, "+1 file") == null);
+    try t.expect(mem.find(u8, all.items, "lines (ctrl+o to expand)") == null);
+}
+
+test "turn files: unavailable scans and files, size limits, truncation, clean turns and directories outside Git" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    const before = view.blocks.items.len;
+    try projection.appendFiles(&view, .{ .head = @fromBackingInt(1), .state = .not_git, .reason = "not a Git work tree" });
+    try projection.appendFiles(&view, .{ .head = @fromBackingInt(2) });
+    try t.expectEqual(before, view.blocks.items.len);
+    try projection.appendFiles(&view, .{ .head = @fromBackingInt(3), .state = .unavailable, .reason = "timeout" });
+    const files = [_]m.TurnFiles.File{
+        .{ .path = "big.json", .status = .M, .added = 3, .deleted = 1, .reason = "size limit" },
+        .{ .path = "logo.png", .status = .A, .reason = "binary" },
+        .{ .path = "mode.sh", .status = .M, .added = 0, .deleted = 0 },
+    };
+    try projection.appendFiles(&view, .{ .head = @fromBackingInt(4), .truncated = true, .files = &files });
+    const rows = try committedRows(a, &view, 60);
+    const want = [_][]const u8{
+        "  Diff unavailable (timeout)",
+        "",
+        "  big.json  +3 −1",
+        "  ⎿  patch unavailable (size limit)",
+        "  logo.png  unavailable (binary)",
+        "  mode.sh  +0 −0",
+        "  File list truncated",
+        "",
+    };
+    try t.expectEqual(want.len, rows.len);
+    for (want, rows) |line, row| try t.expectEqualStrings(line, row);
+    const w = try testWindow(a, 60, 10);
+    view.ui.commit = .{};
+    _ = try transcript.commitInto(&view, a, w);
+    const pal = view.palette();
+    try t.expectEqual(pal.warning, w.readCell(2, 0).?.style.fg);
+    try t.expectEqual(pal.warning, w.readCell(5, 3).?.style.fg);
+    try t.expectEqual(pal.warning, w.readCell(12, 4).?.style.fg);
+    try t.expectEqual(pal.warning, w.readCell(2, 6).?.style.fg);
+}
+
+test "turn files: escapes in paths and hunks stay literal; narrow CJK headers elide directories, then counts" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    const hostile = [_]m.TurnFiles.File{
+        .{ .path = "a\x1b]0;pwn\x07\nb\xc2\x9b\xff\\c", .status = .M, .added = 2, .deleted = 0, .hunks = "@@ -0,0 +1,2 @@\n+\x1b]2;title\n+\x1b[31mred\x1b[0m \x9b2J\r\n" },
+    };
+    try projection.appendFiles(&view, .{ .head = @fromBackingInt(1), .files = &hostile });
+    const rows = try committedRows(a, &view, 60);
+    try t.expectEqualStrings("  a\\x1b]0;pwn\\x07\\nb\\xc2\\x9b\\xff\\\\c  +2 −0", rows[0]);
+    try t.expectEqualStrings("     +", rows[2]);
+    try t.expectEqualStrings("     +red", rows[3]);
+    const doc = &view.blocks.items[view.blocks.items.len - 1].files.?.list.items[0].doc;
+    try t.expect(mem.findAny(u8, doc.text.items, "\x1b\x07\r") == null);
+    try t.expectEqual(0, doc.runs.items.len);
+
+    // 界 and the Japanese directories are two columns wide; nothing splits a grapheme.
+    const deep = [_]m.TurnFiles.File{.{ .path = "深い/ディレクトリ/src/界👩‍🚀.zig", .status = .M, .added = 3, .deleted = 1, .hunks = "@@ -1 +1 @@\n-旧い行\n+新しい行で、とても長いので折り返される行です\n" }};
+    for ([_]struct { u16, []const u8 }{
+        .{ 60, "  深い/ディレクトリ/src/界👩‍🚀.zig  +3 −1" },
+        .{ 34, "  …/src/界👩‍🚀.zig  +3 −1" },
+        .{ 20, "  …/界👩‍🚀.zig  +3 −1" },
+        .{ 16, "  …/界👩‍🚀.zig" },
+        .{ 8, "  …/界…" },
+    }) |case| {
+        view.clearHistory();
+        try projection.appendFiles(&view, .{ .head = @fromBackingInt(2), .files = &deep });
+        const narrow = try committedRows(a, &view, case[0]);
+        try t.expectEqualStrings(case[1], narrow[0]);
+        for (narrow) |row| {
+            try t.expect(std.unicode.utf8ValidateSlice(row));
+            try t.expect(theme.width(row) <= case[0]);
+        }
+    }
+    // A long added line wraps and keeps its background on the continuation.
+    view.clearHistory();
+    try projection.appendFiles(&view, .{ .head = @fromBackingInt(3), .files = &deep });
+    const wrapped = try committedRows(a, &view, 24);
+    try t.expectEqualStrings("     +新しい行で、とても", wrapped[3]);
+    const w = try testWindow(a, 24, 10);
+    view.ui.commit = .{};
+    _ = try transcript.commitInto(&view, a, w);
+    try t.expectEqual(view.palette().diff_add_bg, w.readCell(5, 4).?.style.bg);
+    try t.expectEqual(view.palette().diff_del_bg, w.readCell(5, 2).?.style.bg);
+}
+
+test "turn files: a resumed session shows the journal's headers without hunks, and delivery needs the lineage on screen" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    const opts: rt.Options = .{
+        .interactive = true,
+        .identity = .{ .role = .agent },
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    };
+    const hunk = try testHunk(a, 2);
+    var files: [6]m.TurnFiles.File = undefined;
+    for (&files, 0..) |*f, i| f.* = .{ .path = try a.print("src/{d}.zig", .{i}), .status = .M, .added = 2, .deleted = 1, .hunks = hunk };
+    var head: m.NodeId = undefined;
+    {
+        var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+        defer r.deinit();
+        const turn = try r.session.commit(try r.session.begin(a, .human), &.{
+            .{ .user_message = .{ .text = "edit" } },
+            .{ .model_turn = .{ .model = "m", .assistant_text = "Edited." } },
+        }, 1);
+        head = turn.head;
+        try r.session.appendTurnFiles(.{ .head = head, .files = &files });
+    }
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, true, .{ .ptr = &view, .files = testFiles });
+    defer r.deinit();
+    try projection.restore(&view, &r);
+    const rows = try committedRows(a, &view, 60);
+    const answer = rowOf(rows, "Edited.").?;
+    try t.expectEqualStrings("  src/0.zig  +2 −1", rows[answer + 2]);
+    try t.expectEqualStrings("  src/1.zig  +2 −1", rows[answer + 3]);
+    try t.expectEqualStrings("  +1 file", rows[answer + 7]);
+    try t.expect(rowOf(rows, "⎿") == null and rowOf(rows, "@@") == null);
+
+    // The owner's delivery reaches this view once, and only on its lineage.
+    const notify = r.observer.files.?;
+    try t.expect(r.observer.ptr.? == @as(*anyopaque, &view));
+    const later: m.TurnFiles = .{ .head = head, .state = .unavailable, .reason = "scan incomplete" };
+    const count = view.blocks.items.len;
+    notify(r.observer.ptr.?, later);
+    try t.expectEqual(count, view.blocks.items.len);
+    view.files_head = null;
+    view.head = @fromBackingInt(@backingInt(head) + 7);
+    notify(r.observer.ptr.?, later);
+    try t.expectEqual(count, view.blocks.items.len);
+    view.head = head;
+    notify(r.observer.ptr.?, later);
+    try t.expectEqual(count + 1, view.blocks.items.len);
+    try t.expect(rowOf(try committedRows(a, &view, 60), "Diff unavailable (scan incomplete)") != null);
+}
+
+test "turn files: a path whose escapes saturate the width still fits its header" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    // A valid journal path: 16,384 DEL bytes escape to 65,536 columns, past u16.
+    const path = try mem.concat(a, u8, &.{ "d/", &@as([16384]u8, @splat(0x7f)) });
+    const files = [_]m.TurnFiles.File{.{ .path = path, .status = .A, .added = 1, .deleted = 0 }};
+    for ([_]u16{ 60, 120 }) |cols| {
+        view.clearHistory();
+        try projection.appendFiles(&view, .{ .head = @fromBackingInt(1), .files = &files });
+        const rows = try committedRows(a, &view, cols);
+        try t.expect(mem.startsWith(u8, rows[0], "  …/\\x7f\\x7f"));
+        try t.expect(mem.endsWith(u8, rows[0], "…"));
+        try t.expect(theme.width(rows[0]) <= cols);
+    }
+}
+
+test "turn files: a /rewind to the running batch's head shows the files after the interruption" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .interactive = true,
+        .identity = .{ .role = .agent },
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{ .ptr = &view, .files = testFiles });
+    defer r.deinit();
+    try projection.restore(&view, &r);
+    // A Bash batch publishes; the continuation stalls; /rewind targets that head.
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .user = "edit" });
+    const batch = try r.session.commit(try r.session.begin(a, .human), &.{
+        .{ .user_message = .{ .text = "edit" } },
+        .{ .model_turn = .{ .model = "m", .assistant_text = "Editing." } },
+    }, 1);
+    try projection.update(&view, .{ .answer = "Editing." });
+    try projection.update(&view, .{ .published = batch.head });
+    // reconcileTo retires the capture before it reports the interruption.
+    const notify = r.observer.files.?;
+    notify(r.observer.ptr.?, .{ .head = batch.head, .state = .unavailable, .reason = "scan incomplete" });
+    try projection.restoreState(&view, &r);
+    try projection.update(&view, .{ .interrupted = .{ .action = .rewind, .calls = &.{} } });
+    try projection.update(&view, .{ .status = .idle });
+    const rows = try committedRows(a, &view, 60);
+    const stop = rowOf(rows, "Interrupted (/rewind)").?;
+    const files = rowOf(rows, "Diff unavailable (scan incomplete)").?;
+    try t.expect(rowOf(rows, "Editing.").? < stop and stop < files);
+}
+
+/// Tracks the live and peak bytes of a child allocator.
+const Peak = struct {
+    child: A,
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(p: *Peak) A {
+        return .{ .ptr = p, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn grow(p: *Peak, old: usize, new: usize) void {
+        p.live = p.live - old + new;
+        p.peak = @max(p.peak, p.live);
+    }
+    fn alloc(ctx: *anyopaque, len: usize, al: mem.Alignment, ra: usize) ?[*]u8 {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        const out = p.child.rawAlloc(len, al, ra) orelse return null;
+        p.grow(0, len);
+        return out;
+    }
+    fn resize(ctx: *anyopaque, buf: []u8, al: mem.Alignment, len: usize, ra: usize) bool {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        if (!p.child.rawResize(buf, al, len, ra)) return false;
+        p.grow(buf.len, len);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, buf: []u8, al: mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        const out = p.child.rawRemap(buf, al, len, ra) orelse return null;
+        p.grow(buf.len, len);
+        return out;
+    }
+    fn free(ctx: *anyopaque, buf: []u8, al: mem.Alignment, ra: usize) void {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        p.child.rawFree(buf, al, ra);
+        p.grow(buf.len, 0);
+    }
+};
+
+test "turn files: a restore holds one journal record at a time" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    const opts: rt.Options = .{
+        .interactive = true,
+        .identity = .{ .role = .agent },
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    };
+    // Sixteen turns, each with a record of 150 long paths (about 40 KiB).
+    var files: [150]m.TurnFiles.File = undefined;
+    for (&files, 0..) |*f, i| f.* = .{ .path = try a.print("src/{d:0>200}.zig", .{i}), .status = .M, .added = 1, .deleted = 1 };
+    var record: usize = 0;
+    {
+        var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+        defer r.deinit();
+        for (0..16) |_| {
+            const turn = try r.session.commit(try r.session.begin(a, .human), &.{
+                .{ .user_message = .{ .text = "edit" } },
+                .{ .model_turn = .{ .model = "m", .assistant_text = "Edited." } },
+            }, 1);
+            try r.session.appendTurnFiles(.{ .head = turn.head, .files = &files });
+            record = r.session.turn_files.get(turn.head).?.len;
+        }
+    }
+    var peak: Peak = .{ .child = t.allocator };
+    var view: View = .{ .a = peak.allocator(), .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, true, .{});
+    defer r.deinit();
+    try projection.restore(&view, &r);
+    var shown: usize = 0;
+    for (view.blocks.items) |b| shown += @intFromBool(b.files != null);
+    try t.expectEqual(16, shown);
+    // Beyond what the view keeps, a restore needs about one record, not sixteen.
+    const transient = peak.peak - peak.live;
+    try t.expect(transient < 4 * record);
+}
+
+/// One Bash call from plan to result.
+fn runCall(view: *View, id: []const u8, cmd: []const u8, code: ?u8, out: []const u8) !void {
+    try projection.update(view, .{ .tool_call = .{ .call_id = id, .args = .{ .command = cmd } } });
+    try projection.update(view, .{ .tool_started = id });
+    try projection.update(view, .{ .tool_summary = .{ .id = id, .output = out, .code = code, .failed = code != 0, .bytes = out.len, .ms = 5 } });
+}
+
+test "calls with no text between them fold into one line; thinking stays inside, text and a user message flush it" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .user = "build it" });
+    try projection.update(&view, .{ .reasoning_done = "look first" });
+    try runCall(&view, "a", "ls", 0, "A\n");
+    try projection.update(&view, .{ .reasoning_done = "then build" });
+    try runCall(&view, "b", "make", 2, "e1\ne2\ne3\ne4\ne5\ne6\ne7\ne8\n");
+    try projection.update(&view, .{ .text = "\n" }); // blank text does not end the group
+    try runCall(&view, "c", "true", 0, "");
+    try projection.update(&view, .{ .published = @fromBackingInt(1) });
+    // Open while the turn works: only the thought before it commits.
+    const before = try committedRows(a, &view, 60);
+    try t.expect(rowOf(before, "Thought") != null and rowOf(before, "Bash") == null and rowOf(before, "Ran") == null);
+    try t.expect(!transcript.committing(&view));
+    try projection.update(&view, .{ .text = "Built with one error." });
+    const rows = try committedRows(a, &view, 60);
+    const want = [_][]const u8{
+        "● Ran 3 shell commands · 1 failed (ctrl+o to expand)",
+        "  ⎿  $ make · exit 2",
+        "     … +2 earlier lines (ctrl+o to expand)",
+        "     e3",
+        "     e4",
+        "     e5",
+        "     e6",
+        "     e7",
+        "     e8",
+        "",
+    };
+    try t.expectEqual(want.len, rows.len);
+    for (want, rows) |line, got| try t.expectEqualStrings(line, got);
+    // The text ends the group: the next call is a cell of its own.
+    try projection.update(&view, .{ .answer = "Built with one error." });
+    try projection.update(&view, .{ .user = "and again" });
+    try runCall(&view, "d", "make", 0, "ok\n");
+    try projection.update(&view, .{ .user = "steer" });
+    try runCall(&view, "e", "ls", 0, "A\n");
+    try projection.update(&view, .{ .published = @fromBackingInt(2) });
+    try projection.update(&view, .{ .status = .idle });
+    const later = try committedRows(a, &view, 60);
+    try t.expect(rowOf(later, "● Bash(make)") != null and rowOf(later, "● Bash(ls)") != null and rowOf(later, "Ran") == null);
+    // The Ctrl+O view shows every call and both thoughts.
+    view.ui.fold = .expanded;
+    const w = try testWindow(a, 60, 60);
+    try transcript.paint(&view, a, w, 0);
+    var calls: usize = 0;
+    var thoughts: usize = 0;
+    for (0..60) |y| {
+        const text = try rowText(a, w, @intCast(y));
+        calls += @intFromBool(mem.startsWith(u8, text, "● Bash("));
+        thoughts += @intFromBool(mem.find(u8, text, "Thought") != null);
+    }
+    try t.expectEqual(5, calls);
+    try t.expectEqual(2, thoughts);
+}
+
+test "the end of a turn closes its group; the next turn's calls start another" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    for (0..2) |turn| {
+        try projection.update(&view, .{ .status = .{ .working = .{} } });
+        try runCall(&view, if (turn == 0) "a" else "c", "true", 0, "");
+        try runCall(&view, if (turn == 0) "b" else "d", "false", 1, "no\n");
+        try projection.update(&view, .{ .published = @fromBackingInt(turn + 1) });
+        try t.expectEqual(0, (try committedRows(a, &view, 60)).len);
+        // An auto turn needs no user message: a background result passes through.
+        try projection.update(&view, .{ .status = .idle });
+        const rows = try committedRows(a, &view, 60);
+        try t.expectEqualStrings("● Ran 2 shell commands · 1 failed (ctrl+o to expand)", rows[0]);
+        try t.expectEqualStrings("  ⎿  $ false · exit 1", rows[1]);
+        try t.expectEqualStrings("     no", rows[2]);
+        try t.expectEqual(4, rows.len);
+    }
+}
+
+test "a notice closes the group before it, so both commit in order while the turn works" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try runCall(&view, "a", "true", 0, "");
+    try runCall(&view, "b", "true", 0, "");
+    try projection.update(&view, .{ .published = @fromBackingInt(1) });
+    try projection.update(&view, .{ .bg_list = .{ .text = "bg 1/4 · main\nslot 0 bg-1-1-1 ready" } });
+    const rows = try committedRows(a, &view, 60);
+    try t.expectEqualStrings("● Ran 2 shell commands (ctrl+o to expand)", rows[0]);
+    try t.expectEqualStrings("▸ bg 1/4 · main", rows[2]);
+    // A call still running keeps its group open: the line is not final yet.
+    try runCall(&view, "c", "true", 0, "");
+    try projection.update(&view, .{ .tool_call = .{ .call_id = "d", .args = .{ .command = "sleep 1" } } });
+    try projection.update(&view, .{ .tool_started = "d" });
+    try projection.update(&view, .{ .published = @fromBackingInt(2) });
+    try projection.update(&view, .{ .bg_list = .{ .text = "bg 1/4 · main" } });
+    try t.expectEqual(0, (try committedRows(a, &view, 60)).len);
+    try projection.update(&view, .{ .tool_summary = .{ .id = "d", .output = "", .code = 0, .failed = false, .bytes = 0, .ms = 5 } });
+    const after = try committedRows(a, &view, 60);
+    try t.expectEqualStrings("● Ran 2 shell commands (ctrl+o to expand)", after[0]);
+    try t.expectEqualStrings("▸ bg 1/4 · main", after[2]);
+}
+
+test "an open group says Running, shows the latest command for at least 700 ms and the running call's last lines" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try runCall(&view, "a", "zig fmt --check src", 0, "");
+    try projection.update(&view, .{ .tool_call = .{ .call_id = "b", .args = .{ .command = "zig build test" } } });
+    try projection.update(&view, .{ .tool_started = "b" });
+    try projection.update(&view, .{ .tool_preview = .{ .id = "b", .text = "one\ntwo\nthree\nfour\n", .total = 19 } });
+    const w = try testWindow(a, 60, 8);
+    const live = struct {
+        fn rows(al: A, model: *View, win: v.Window, tick: i64) ![]const []const u8 {
+            model.palette().canvas(win);
+            const n = try transcript.liveCells(model, al, win, tick);
+            const out = try al.alloc([]const u8, n);
+            for (out, win.height - n..) |*line, y| line.* = try rowText(al, win, @intCast(y));
+            return out;
+        }
+    }.rows;
+    const first = try live(a, &view, w, 1000);
+    const want = [_][]const u8{ "● Running 2 shell commands…", "  ⎿  $ zig build test", "     two", "     three", "     four", "" };
+    try t.expectEqual(want.len, first.len);
+    for (want, first) |line, got| try t.expectEqualStrings(line, got);
+    // The call fails: the hint stays above its tail.
+    try projection.update(&view, .{ .tool_summary = .{ .id = "b", .output = "", .code = 1, .failed = true, .bytes = 0, .ms = 5 } });
+    const failed = try live(a, &view, w, 1100);
+    try t.expectEqualStrings("  ⎿  $ zig build test", failed[1]);
+    try t.expectEqualStrings("  ⎿  $ zig build test · exit 1", failed[2]);
+    // A quick call later the hint still holds `zig build test`, in the same place.
+    try runCall(&view, "c", "git status", 0, "");
+    const held = try live(a, &view, w, 1500);
+    try t.expectEqualStrings("● Running 3 shell commands… · 1 failed", held[0]);
+    try t.expectEqualStrings(failed[1], held[1]);
+    try t.expectEqualStrings(failed[2], held[2]);
+    const moved = try live(a, &view, w, 1700);
+    try t.expectEqualStrings("  ⎿  $ zig build test · exit 1", moved[1]);
+    try t.expectEqualStrings("  ⎿  $ git status", moved[2]);
+    try t.expectEqual(4, moved.len);
+}
+
+test "stop-task cells: a staged task revoked, one already finished or not found, a refused cancel, and staged tasks an interruption discards" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    var tasks: [2]rt.TaskView = undefined;
+    const id: m.task.Id = .{ .epoch = 1, .call = 2, .op = 3 };
+    const staged: m.task.Id = .{ .epoch = 1, .call = 2, .op = 4 };
+    tasks[0] = .{ .id = id, .state = .ready, .timeout_s = 600, .start_ms = 0 };
+    tasks[0].preview("sleep 600");
+    tasks[1] = .{ .id = staged, .state = .staged, .timeout_s = 600 };
+    tasks[1].preview("make watch");
+    try task_view.setTasks(&view, .{ .rows = &tasks, .total = tasks.len });
+    // The runtime says a task finished before the cancel.
+    try view.asked.append(view.a, .{ .cancel = id });
+    try projection.update(&view, .{ .bg_list = .{ .kind = .finished } });
+    const finished = try committedRows(a, &view, 60);
+    try t.expectEqualStrings("● Stop task", finished[0]);
+    try t.expectEqualStrings("  ⎿  sleep 600 · already finished", finished[1]);
+    // An ID with no slot: the cell names it.
+    try view.asked.append(view.a, .{ .cancel = .{ .epoch = 9, .call = 9, .op = 9 } });
+    try projection.update(&view, .{ .bg_list = .{ .kind = .not_found } });
+    try t.expectEqualStrings("  ⎿  bg-9-9-9 · cancel failed", (try committedRows(a, &view, 60))[1]);
+    // A refusal leaves every named task running.
+    try view.asked.append(view.a, .all);
+    try projection.update(&view, .{ .diagnostic = "TaskUnavailable" });
+    const refused = try committedRows(a, &view, 60);
+    try t.expectEqualStrings("  ⎿  make watch · cancel failed", refused[1]);
+    try t.expectEqual(1, mem.count(u8, try mem.join(a, "\n", refused), "Stop task"));
+    // So does an error that ends the command without an answer.
+    try view.asked.append(view.a, .all);
+    try task_view.bgSettled(&view);
+    try t.expectEqualStrings("  ⎿  make watch · cancel failed", (try committedRows(a, &view, 60))[1]);
+    // A listing answers a listing, not a cancel.
+    try view.asked.append(view.a, .list);
+    try projection.update(&view, .{ .bg_list = .{ .text = "bg 2/4 · main" } });
+    try t.expect(mem.startsWith(u8, (try committedRows(a, &view, 60))[0], "▸ bg 2/4"));
+    // An accepted cancel revokes the staged task: it leaves its slot, and that is its stop.
+    try view.asked.append(view.a, .{ .cancel = staged });
+    try task_view.setTasks(&view, .{ .rows = tasks[0..1], .total = 1 });
+    try projection.update(&view, .{ .bg_list = .{ .kind = .requested, .revoked = &.{staged} } });
+    const revoked = try committedRows(a, &view, 60);
+    try t.expectEqualStrings("  ⎿  make watch · stopped", revoked[1]);
+    try t.expect(rowOf(revoked, "bg cancellation requested") != null);
+    // Esc discards a staged task: it leaves its slot, then the runtime says so.
+    tasks[1] = .{ .id = .{ .epoch = 1, .call = 3, .op = 1 }, .state = .staged, .timeout_s = 600 };
+    tasks[1].preview("make check");
+    try task_view.setTasks(&view, .{ .rows = &tasks, .total = tasks.len });
+    try task_view.setTasks(&view, .{ .rows = tasks[0..1], .total = 1 });
+    try projection.update(&view, .{ .bg_list = .{ .kind = .discarded, .revoked = &.{tasks[1].id} } });
+    const discarded = try committedRows(a, &view, 60);
+    try t.expectEqualStrings("● Stop task", discarded[0]);
+    try t.expectEqualStrings("  ⎿  make check · stopped", discarded[1]);
+    try t.expectEqual(3, discarded.len);
+}
+
+/// The live area as painted at `tick`, bottom-anchored in `win`.
+fn liveRows(a: A, view: *View, win: v.Window, tick: i64) ![]const []const u8 {
+    view.palette().canvas(win);
+    const n = try transcript.liveCells(view, a, win, tick);
+    const out = try a.alloc([]const u8, n);
+    for (out, win.height - n..) |*line, y| line.* = try rowText(a, win, @intCast(y));
+    return out;
+}
+
+test "a lone call waits for a boundary, so a call in the next batch joins its group after a repaint" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try runCall(&view, "a", "true", 0, "");
+    try projection.update(&view, .{ .published = @fromBackingInt(1) });
+    // Painted between the batches: the live area shows the call, scrollback does not.
+    try t.expectEqual(0, (try committedRows(a, &view, 60)).len);
+    try t.expect(rowOf(try liveRows(a, &view, try testWindow(a, 60, 8), 1000), "Bash(true)") != null);
+    try runCall(&view, "b", "false", 1, "no\n");
+    try projection.update(&view, .{ .published = @fromBackingInt(2) });
+    try t.expectEqual(0, (try committedRows(a, &view, 60)).len);
+    try projection.update(&view, .{ .text = "Done." });
+    const rows = try committedRows(a, &view, 60);
+    try t.expectEqualStrings("● Ran 2 shell commands · 1 failed (ctrl+o to expand)", rows[0]);
+    try t.expectEqualStrings("  ⎿  $ false · exit 1", rows[1]);
+    try t.expectEqualStrings("     no", rows[2]);
+    try t.expect(rowOf(rows, "Bash(") == null);
+}
+
+test "an open group keeps each failed call's label and tail while the next call runs" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try runCall(&view, "a", "make", 2, "e1\ne2\n");
+    try projection.update(&view, .{ .tool_call = .{ .call_id = "b", .args = .{ .command = "sleep 60" } } });
+    try projection.update(&view, .{ .tool_started = "b" });
+    try projection.update(&view, .{ .tool_preview = .{ .id = "b", .text = "tick\n", .total = 5 } });
+    const got = try liveRows(a, &view, try testWindow(a, 60, 12), 1000);
+    const want = [_][]const u8{ "● Running 2 shell commands… · 1 failed", "  ⎿  $ make · exit 2", "     e1", "     e2", "  ⎿  $ sleep 60", "     tick", "" };
+    try t.expectEqual(want.len, got.len);
+    for (want, got) |line, row| try t.expectEqualStrings(line, row);
+}
+
+test "the Ctrl+O view shows every queued call" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .tool_call = .{ .call_id = "r", .args = .{ .command = "sleep 9" } } });
+    try projection.update(&view, .{ .tool_started = "r" });
+    for ([_][]const u8{ "q0", "q1", "q2", "q3" }) |id| try projection.update(&view, .{ .tool_call = .{ .call_id = id, .args = .{ .command = try a.print("true {s}", .{id}) } } });
+    view.ui.fold = .expanded;
+    const w = try testWindow(a, 60, 30);
+    try transcript.paint(&view, a, w, 0);
+    var queued: usize = 0;
+    for (0..30) |y| {
+        const text = try rowText(a, w, @intCast(y));
+        queued += @intFromBool(mem.startsWith(u8, text, "○ Bash(true q"));
+        try t.expect(mem.find(u8, text, "queued") == null);
+    }
+    try t.expectEqual(4, queued);
+}
+
+test "each /bg cancel gets its own answer; a request alone is no stop; an unrelated diagnostic answers nothing" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    var tasks: [2]rt.TaskView = undefined;
+    const first: m.task.Id = .{ .epoch = 1, .call = 2, .op = 3 };
+    const second: m.task.Id = .{ .epoch = 1, .call = 2, .op = 4 };
+    tasks[0] = .{ .id = first, .state = .running, .timeout_s = 600, .start_ms = 0 };
+    tasks[0].preview("sleep 600");
+    tasks[1] = .{ .id = second, .state = .running, .timeout_s = 600, .start_ms = 0 };
+    tasks[1].preview("make watch");
+    try task_view.setTasks(&view, .{ .rows = &tasks, .total = tasks.len });
+    for ([_]m.task.Id{ first, second }) |id| {
+        try view.asked.append(view.a, .{ .cancel = id });
+    }
+    try projection.update(&view, .{ .diagnostic = "NotCommittedBoundary" });
+    try t.expect(rowOf(try committedRows(a, &view, 60), "Stop task") == null);
+    // The first answer is the first request's, and only a request.
+    try projection.update(&view, .{ .bg_list = .{ .kind = .requested, .waiting = &.{first} } });
+    const requested = try committedRows(a, &view, 60);
+    try t.expect(rowOf(requested, "Stop task") == null and rowOf(requested, "bg cancellation requested") != null);
+    try projection.update(&view, .{ .bg_list = .{ .kind = .not_found } });
+    const refused = try committedRows(a, &view, 60);
+    try t.expectEqualStrings("● Stop task", refused[0]);
+    try t.expectEqualStrings("  ⎿  make watch · cancel failed", refused[1]);
+    try t.expectEqual(3, refused.len);
+    // The first task stops: now its cell says so.
+    tasks[0].state = .cancel_requested;
+    try task_view.setTasks(&view, .{ .rows = &tasks, .total = tasks.len });
+    try task_view.setTasks(&view, .{ .rows = tasks[1..], .total = 1 });
+    try projection.update(&view, .{ .background_result = .{
+        .id = "bg-1-2-3",
+        .origin_head = @fromBackingInt(1),
+        .branch_ref = "",
+        .status = .cancelled,
+        .exit_code = null,
+        .duration_ms = 900,
+        .observed_bytes = 0,
+        .saved_bytes = 0,
+        .archive = null,
+        .log_incomplete = false,
+    } });
+    const stopped = try committedRows(a, &view, 60);
+    try t.expectEqual(1, mem.count(u8, try mem.join(a, "\n", stopped), "Stop task"));
+    try t.expect(rowOf(stopped, "  ⎿  sleep 600 · stopped") != null);
+}
+
+fn cancelledResult(id: []const u8) m.BackgroundResult {
+    return .{
+        .id = id,
+        .origin_head = @fromBackingInt(1),
+        .branch_ref = "",
+        .status = .cancelled,
+        .exit_code = null,
+        .duration_ms = 900,
+        .observed_bytes = 0,
+        .saved_bytes = 0,
+        .archive = null,
+        .log_incomplete = false,
+    };
+}
+
+test "two cancels of one task leave one stop-task cell and nothing waiting" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    var tasks: [1]rt.TaskView = undefined;
+    tasks[0] = .{ .id = .{ .epoch = 1, .call = 2, .op = 3 }, .state = .running, .timeout_s = 600, .start_ms = 0 };
+    tasks[0].preview("sleep 600");
+    try task_view.setTasks(&view, .{ .rows = &tasks, .total = tasks.len });
+    for (0..2) |_| {
+        try view.asked.append(view.a, .{ .cancel = tasks[0].id });
+        try projection.update(&view, .{ .bg_list = .{ .kind = .requested, .waiting = &.{tasks[0].id} } });
+    }
+    try task_view.setTasks(&view, .{});
+    try projection.update(&view, .{ .background_result = cancelledResult("bg-1-2-3") });
+    const rows = try committedRows(a, &view, 60);
+    try t.expectEqual(1, mem.count(u8, try mem.join(a, "\n", rows), "Stop task"));
+    try t.expect(rowOf(rows, "  ⎿  sleep 600 · stopped") != null);
+    try t.expectEqual(0, view.stopping.count());
+}
+
+test "a task ready before the cancel's answer still waits for its result" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    var tasks: [1]rt.TaskView = undefined;
+    tasks[0] = .{ .id = .{ .epoch = 1, .call = 2, .op = 3 }, .state = .running, .timeout_s = 600, .start_ms = 0 };
+    tasks[0].preview("sleep 600");
+    try task_view.setTasks(&view, .{ .rows = &tasks, .total = tasks.len });
+    try view.asked.append(view.a, .{ .cancel = tasks[0].id });
+    // The worker saw the stop and finished before the runtime answered.
+    tasks[0].state = .ready;
+    try task_view.setTasks(&view, .{ .rows = &tasks, .total = tasks.len });
+    try projection.update(&view, .{ .bg_list = .{ .kind = .requested, .waiting = &.{tasks[0].id} } });
+    try t.expect(rowOf(try committedRows(a, &view, 60), "Stop task") == null);
+    try task_view.setTasks(&view, .{});
+    try projection.update(&view, .{ .background_result = cancelledResult("bg-1-2-3") });
+    const rows = try committedRows(a, &view, 60);
+    try t.expect(rowOf(rows, "  ⎿  sleep 600 · stopped") != null);
+    try t.expect(rowOf(rows, "already finished") == null);
+    try t.expectEqual(0, view.stopping.count());
+}
+
+test "short task dock reserves a plain line for the hidden remainder" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const w = try testWindow(a, 108, 8);
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
+    view.palette().canvas(w);
+    try task_view.taskRows(&view, a, w, Dock.layout(4, &view, 0, 1), 10000);
+    try t.expectEqualStrings("+2", try rowText(a, w, 3));
+}
+
+test "task dock counts all tasks beyond the first four even with room to spare" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const w = try testWindow(a, 108, 12);
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    var tasks: [7]rt.TaskView = undefined;
+    for (&tasks, 0..) |*task, i| task.* = .{ .id = .{ .epoch = 12, .call = 3, .op = @intCast(i + 1) }, .state = .running, .timeout_s = 300 };
+    for ([_]usize{ 5, 7, 107 }) |total| {
+        try task_view.setTasks(&view, .{ .rows = tasks[0..@min(tasks.len, total)], .total = total });
+        const dock = Dock.layout(10, &view, 0, 1);
+        try t.expectEqual(total, dock.count);
+        try t.expectEqual(5, dock.rows);
+        view.palette().canvas(w);
+        try task_view.taskRows(&view, a, w, dock, 10000);
+        for (tasks[0..4], 5..) |task, row| try t.expect(mem.find(u8, try rowText(a, w, @intCast(row)), try task.id.text(a)) != null);
+        try t.expectEqualStrings(try a.print("+{d}", .{total - 4}), try rowText(a, w, 9));
+    }
+}
+
+/// Six live tasks with the archive cases the dock must tell apart.
+fn archiveTasks() [6]rt.TaskView {
+    const cases = [_]m.task.Progress{
+        // Exact fit at EOF: no cut.
+        .{ .observed_bytes = 9, .saved_bytes = 9 },
+        // One byte over the per-task limit.
+        .{ .observed_bytes = 10, .saved_bytes = 9, .cut = .archive_max, .cut_offset = 9, .log_incomplete = true },
+        // The live total was spent before this task's first byte.
+        .{ .observed_bytes = 5, .saved_bytes = 0, .cut = .archive_total, .cut_offset = 0, .log_incomplete = true },
+        .{ .observed_bytes = 4, .archive_error = .open, .log_incomplete = true },
+        // A sync failure after a cut keeps both labels.
+        .{ .observed_bytes = 20, .saved_bytes = 9, .cut = .archive_max, .cut_offset = 9, .archive_error = .sync, .log_incomplete = true },
+        // Equal counts, still incomplete.
+        .{ .observed_bytes = 4, .saved_bytes = 4, .archive_error = .sync, .log_incomplete = true },
+    };
+    var tasks: [6]rt.TaskView = undefined;
+    for (&tasks, cases, 0..) |*task, p, i| {
+        task.* = .{ .id = .{ .epoch = 12, .call = 3, .op = @intCast(i + 1) }, .state = .running, .timeout_s = 300, .start_ms = 1000, .progress = p };
+        task.preview("make");
+    }
+    return tasks;
+}
+
+test "dock rows show saved and observed bytes, each cut with its offset and an I/O failure apart from it" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const want = [_][]const u8{
+        "saved 9/9 B",
+        "saved 9/10 B · cut archive_max at byte 9 (incomplete)",
+        "saved 0/5 B · cut archive_total at byte 0 (incomplete)",
+        "saved 0/4 B · archive I/O failure: open (incomplete)",
+        "saved 9/20 B · cut archive_max at byte 9 · archive I/O failure: sync (incomplete)",
+        "saved 4/4 B · archive I/O failure: sync (incomplete)",
+    };
+    // On a narrow row a cut or failure keeps its labels and drops the counts.
+    const brief = [_][]const u8{
+        "saved 9/9 B",
+        "cut archive_max@9",
+        "cut archive_total@0",
+        "I/O failure: open",
+        "cut archive_max@9 · I/O failure: sync",
+        "I/O failure: sync",
+    };
+    const all = archiveTasks();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    for ([_]usize{ 0, 2 }) |from| {
+        try task_view.setTasks(&view, .{ .rows = all[from..][0..4], .total = 4 });
+        for ([_]u16{ 160, 60 }) |cols| {
+            const w = try testWindow(a, cols, 6);
+            view.palette().canvas(w);
+            const d = Dock.layout(5, &view, 0, 1);
+            try task_view.taskRows(&view, a, w, d, 10000);
+            for (0..4) |i| {
+                const row = try rowText(a, w, d.top + @as(u16, @intCast(i)));
+                const text = if (cols == 60) brief[from + i] else want[from + i];
+                try t.expect(mem.find(u8, row, text) != null);
+                // A narrow row keeps the state word and drops the command and static timeout.
+                try t.expect(mem.find(u8, row, if (cols == 60) "  waiting  " else "make  waiting · timeout 300s") != null);
+                const p = all[from + i].progress.?;
+                const color = if (p.archive_error != null) view.palette().@"error" else if (p.cut != null) view.palette().warning else view.palette().muted;
+                try t.expectEqual(color, w.readCell(@intCast(theme.width(row[0..mem.find(u8, row, text).?])), d.top + @as(u16, @intCast(i))).?.style.fg);
+            }
+        }
+    }
+    // Restored results replay their own facts, whatever the limits are now.
+    for (all) |task| try projection.update(&view, .{ .background_result = .{
+        .id = try task.id.text(a),
+        .origin_head = @fromBackingInt(@intCast(1)),
+        .branch_ref = "",
+        .status = .exited,
+        .exit_code = 0,
+        .duration_ms = 9,
+        .observed_bytes = task.progress.?.observed_bytes,
+        .saved_bytes = task.progress.?.saved_bytes,
+        .cut = task.progress.?.cut,
+        .cut_offset = task.progress.?.cut_offset,
+        .archive_error = task.progress.?.archive_error,
+        .archive = null,
+        .log_incomplete = task.progress.?.log_incomplete,
+    } });
+    for (all, want) |task, text| {
+        const b = task_view.settled(&view, task.id).?;
+        try t.expectEqualStrings(text, try task_view.archiveText(a, b.bg.?, false));
+        try t.expect(mem.find(u8, b.doc.text.items, text) != null);
+    }
+}
+
+test "a narrow busy dock row keeps a cut and an I/O failure whole before its clock" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const all = archiveTasks();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try task_view.setTasks(&view, .{ .rows = all[4..5], .total = 1 });
+    const d = Dock.layout(2, &view, 0, 1);
+    const tick = 1000 + 299_000;
+    const w = try testWindow(a, 60, 3);
+    view.palette().canvas(w);
+    try task_view.taskRows(&view, a, w, d, tick);
+    try t.expect(mem.find(u8, try rowText(a, w, d.top), "running  cut archive_max@9 · I/O failure: sync") != null);
+    // With room for both labels, the clock stays.
+    const wide = try testWindow(a, 80, 3);
+    view.palette().canvas(wide);
+    try task_view.taskRows(&view, a, wide, d, tick);
+    try t.expect(mem.find(u8, try rowText(a, wide, d.top), "running 4m59s/300s  cut archive_max@9 · I/O failure: sync") != null);
+}
+
+test "a staged or unknown row without facts shows its state, not 0/0" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tasks = archiveTasks();
+    tasks[0] = .{ .id = tasks[0].id, .state = .staged, .timeout_s = 300 };
+    tasks[1] = .{ .id = tasks[1].id, .state = .unknown, .timeout_s = 300 };
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    try task_view.setTasks(&view, .{ .rows = tasks[0..2], .total = 2, .unknown = 1 });
+    const w = try testWindow(a, 100, 4);
+    view.palette().canvas(w);
+    const d = Dock.layout(3, &view, 0, 1);
+    try task_view.taskRows(&view, a, w, d, 10000);
+    for ([_][]const u8{ "staged · timeout 300s", "unknown" }, 0..) |state, i| {
+        const row = try rowText(a, w, d.top + @as(u16, @intCast(i)));
+        try t.expect(mem.find(u8, row, state) != null and mem.find(u8, row, "saved") == null and mem.find(u8, row, "0/0") == null);
+    }
+}
+
+test "task rows read the saved prefix by full ID, never discarded bytes or another task's file" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var tasks = archiveTasks();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    view.session_dir = tmp.dir;
+    var path: [128]u8 = undefined;
+    const name = try m.task.archivePath(&path, try tasks[1].id.text(a));
+    try tmp.dir.createDirPath(t.io, "artifacts/bg");
+    // Nine saved bytes, then bytes a replaced file holds past the prefix.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "ABCDEFGH\nDISCARDED\n" });
+    try task_view.setTasks(&view, .{ .rows = tasks[0..2], .total = 2, .version = 1 });
+    task_view.refreshTails(&view, a, 5000);
+    try t.expectEqualStrings("ABCDEFGH", task_view.taskTail(&view, tasks[1].id));
+    try t.expectEqualStrings("ABCDEFGH\n", try task_view.followTask(&view, a, tasks[1].id, 5000));
+    // Only the observed count grows: the tail stays, the facts move.
+    tasks[1].progress.?.observed_bytes = 90_000;
+    try task_view.setTasks(&view, .{ .rows = tasks[0..2], .total = 2, .version = 2 });
+    try t.expectEqualStrings("ABCDEFGH\n", try task_view.followTask(&view, a, tasks[1].id, 6000));
+    try t.expectEqual(90_000, task_view.findTask(&view, tasks[1].id).?.progress.?.observed_bytes);
+    // The slot's next occupant has another ID and never borrows this file.
+    var reused = tasks[1];
+    reused.id.op = 99;
+    try task_view.setTasks(&view, .{ .rows = &.{ tasks[0], reused }, .total = 2, .version = 3 });
+    task_view.refreshTails(&view, a, 7000);
+    try t.expectEqualStrings("", task_view.taskTail(&view, reused.id));
+    try t.expectEqualStrings("", try task_view.followTask(&view, a, tasks[1].id, 7000));
+    // Settled, the result's own verified file is read, up to its saved prefix.
+    try projection.update(&view, .{ .background_result = .{
+        .id = try tasks[1].id.text(a),
+        .origin_head = @fromBackingInt(@intCast(1)),
+        .branch_ref = "",
+        .status = .exited,
+        .exit_code = 0,
+        .duration_ms = 9,
+        .observed_bytes = 90_001,
+        .saved_bytes = 9,
+        .cut = .archive_max,
+        .cut_offset = 9,
+        .archive = name,
+        .log_incomplete = true,
+    } });
+    try t.expectEqualStrings("ABCDEFGH\n", try task_view.followTask(&view, a, tasks[1].id, 9000));
+}
+
+test "the task window is copied, not borrowed, and the dock comes only from the first slot" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    var rows: [150]rt.TaskView = undefined;
+    for (&rows, 0..) |*task, i| task.* = .{ .slot = @intCast(i), .id = .{ .epoch = 1, .call = 1, .op = @intCast(i + 1) }, .state = .running, .timeout_s = 60 };
+    try task_view.setTasks(&view, .{ .rows = rows[0..100], .total = 150, .next = 100, .version = 1 });
+    try t.expect(view.window_len == 100 and view.window_next == 100 and view.hidden_tasks == 146);
+    rows[0].id.op = 250; // the runtime reuses its buffer
+    try t.expectEqual(1, view.window[0].id.op);
+    try t.expectEqual(1, view.tasks[0].?.id.op);
+    // Progress asks for the next window; the dock keeps the first rows.
+    view.task_cursor = 100;
+    try task_view.setTasks(&view, .{ .cursor = 100, .rows = rows[100..150], .total = 150, .version = 2 });
+    try t.expect(view.window_len == 50 and view.window_cursor == 100 and view.window_next == null);
+    try t.expectEqual(1, view.tasks[0].?.id.op);
+    try t.expectEqual(1, view.task_version);
+    // A refresh of the first window from the owner leaves Progress's window alone.
+    try task_view.setTasks(&view, .{ .rows = rows[0..100], .total = 150, .next = 100, .version = 3 });
+    try t.expect(view.window_cursor == 100 and view.window[0].id.op == 101 and view.task_version == 3);
+}
+
+test "popup, picker, Ctrl+O viewer and dock share hints, selection and header" {
+    const t = std.testing;
+    const margin = kit.margin;
+    const Overlay = @import("panel/overlays.zig").Overlay;
+    const Popup = @import("slash.zig").Popup;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    const cols = 80;
+
+    // The `/` popup: its key hint ends on the last column; the selection is the shared marker.
+    const popup = try testWindow(a, cols, 6);
+    var p: Popup = .{};
+    _ = p.active("/", false);
+    p.paint(pal, .en, popup, 0, 6, "/");
+    try t.expect(std.mem.endsWith(u8, try rowText(a, popup, 0), "Esc close"));
+    const popup_hint = popup.readCell(cols - 1, 0).?.style;
+    const popup_marker = popup.readCell(0, 1).?;
+
+    // The rewind picker: header hint flush right, the selected row like the popup's.
+    const picker = try testWindow(a, cols, 10);
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    var o: Overlay = .{ .tree = .{} };
+    try o.tree.entries.appendSlice(a, &.{ .{ .id = .root, .label = "root" }, .{ .id = @fromBackingInt(1), .label = "leaf" } });
+    o.tree.picker.selected = 1;
+    try o.render(&ui, a, picker, pal);
+    try t.expect(std.mem.endsWith(u8, try rowText(a, picker, 0), "2/2"));
+    // A full-window panel's header keeps its margins: the title starts and
+    // the badge ends two columns from the edges, on a bar that spans the row.
+    try t.expectEqualStrings("Rewind", (try rowText(a, picker, 0))[margin..][0..6]);
+    try t.expectEqualStrings("/", picker.readCell(cols - margin - 2, 0).?.char.grapheme);
+    for ([_]u16{ 0, 1, cols - 2, cols - 1 }) |x| {
+        try t.expectEqualStrings(" ", picker.readCell(x, 0).?.char.grapheme);
+        try t.expectEqual(pal.overlay_bg, picker.readCell(x, 0).?.style.bg);
+    }
+    // Hints share the subtle role on whatever bar they sit.
+    try t.expectEqual(pal.subtle, popup_hint.fg);
+    try t.expectEqual(popup_hint.fg, picker.readCell(cols - margin - 1, 0).?.style.fg);
+    try t.expectEqual(pal.overlay_bg, picker.readCell(cols - margin - 1, 0).?.style.bg);
+    const picked = for (0..10) |y| {
+        if (std.mem.eql(u8, picker.readCell(0, @intCast(y)).?.char.grapheme, kit.glyph.select)) break @as(u16, @intCast(y));
+    } else return error.TestUnexpectedResult;
+    try t.expectEqualStrings(kit.glyph.select, popup_marker.char.grapheme);
+    try t.expectEqualDeep(popup_marker.style, picker.readCell(0, picked).?.style);
+    try t.expectEqual(pal.selection_bg, popup.readCell(cols - 20, 1).?.style.bg);
+    try t.expectEqual(pal.selection_bg, picker.readCell(cols - 20, picked).?.style.bg);
+
+    // The Ctrl+O viewer: the same header as the picker, its position hint flush right.
+    for (0..12) |_| try projection.update(&ui, .{ .user = "line" });
+    const viewer = try testWindow(a, cols, 12);
+    transcript.home(&ui);
+    try transcript.viewer(&ui, a, viewer);
+    try t.expect(std.mem.endsWith(u8, try rowText(a, viewer, 11), "End ↓"));
+    try t.expectEqual(popup_hint.fg, viewer.readCell(cols - 1, 11).?.style.fg);
+    try t.expect(!std.mem.eql(u8, " ", viewer.readCell(cols - 1, 11).?.char.grapheme));
+    try t.expectEqualDeep(picker.readCell(margin, 0).?.style, viewer.readCell(1, 0).?.style);
+    try t.expectEqualDeep(picker.readCell(cols / 2, 0).?.style.bg, viewer.readCell(cols / 2, 0).?.style.bg);
+    try t.expectEqual(pal.accent, viewer.readCell(1, 0).?.style.fg);
+
+    // The dock: the task hint and the queued-input hint both end on the last column.
+    var tasks: View.DockTasks = @splat(null);
+    tasks[0] = .{ .id = .{ .epoch = 1, .call = 1, .op = 1 }, .state = .running, .timeout_s = 60, .start_ms = 0 };
+    var dock: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low", .tasks = tasks, .queued = 1 };
+    dock.steering.len = 1;
+    dock.steering.items[0].id = 1;
+    const screen = try testWindow(a, cols, 16);
+    try chrome.render(&dock, a, screen, &.{});
+    var found: usize = 0;
+    for (0..16) |y| {
+        const text = try rowText(a, screen, @intCast(y));
+        for ([_][]const u8{ "/bg to manage", "Alt+↑ edit" }) |hint| if (std.mem.endsWith(u8, text, hint)) {
+            try t.expectEqual(popup_hint.fg, screen.readCell(cols - 1, @intCast(y)).?.style.fg);
+            found += 1;
+        };
+    }
+    try t.expectEqual(2, found);
+}

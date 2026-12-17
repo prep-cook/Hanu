@@ -83,7 +83,6 @@ pub const Block = struct {
     sealed: bool = false,
     stop: Stop = .stopped,
     state: m.CallState = .queued,
-    expanded: bool = false,
     log_incomplete: bool = false,
     archive: ?[]const u8 = null,
     /// A background result's archive facts: saved and observed bytes, cut, I/O failure.
@@ -384,7 +383,7 @@ fn indent(b: *const Block) u16 {
 pub fn layout(b: *Block, c: Ctx, width: u16, cwd: []const u8) !void {
     b.width = width;
     if (b.kind == .header) return;
-    if (b.kind != .thought or thoughtOpen(b, c)) {
+    if (b.kind != .thought or thoughtOpen(c)) {
         b.doc.media_cache.cwd = cwd;
         try b.doc.layout(c.gpa, width -| indent(b));
     }
@@ -392,8 +391,8 @@ pub fn layout(b: *Block, c: Ctx, width: u16, cwd: []const u8) !void {
     if (b.kind == .bash) try Bash.layout(b, c, width);
 }
 
-fn thoughtOpen(b: *const Block, c: Ctx) bool {
-    return b.expanded or (c.fold == .expanded and c.thinking);
+fn thoughtOpen(c: Ctx) bool {
+    return c.fold == .expanded and c.thinking;
 }
 
 /// Only `lines` index the primary document. Captions and synthetic rows
@@ -405,7 +404,7 @@ pub fn anchorMetrics(b: *const Block, c: Ctx) Metrics {
         .header => .{ .header = headerRows(b.width) },
         .bash => .{ .header = 1 },
         .stop => .{ .header = 1, .trailer = 1 },
-        .thought => .{ .header = 1, .lines = if (thoughtOpen(b, c)) b.lines() else 0 },
+        .thought => .{ .header = 1, .lines = if (thoughtOpen(c)) b.lines() else 0 },
         .assistant => .{ .lines = b.lines(), .trailer = @intFromBool(b.incomplete != null) },
         .summary => if (b.files) |*f| .{ .trailer = Diff.count(f, c) } else .{ .lines = b.lines() },
         else => .{ .lines = b.lines() },
@@ -520,7 +519,7 @@ pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
 fn caption(c: Ctx, w: v.Window, y: u16, b: *const Block) !void {
     const pal = c.pal;
     const key: []const u8 = if (c.fold == .expanded) "ctrl+t" else "ctrl+o";
-    const label = if (thoughtOpen(b, c)) kit.glyph.thought ++ " Thought" else try c.a.print(kit.glyph.thought ++ " Thought · {s} ({s})", .{ try bytes(c.a, b.doc.text.items.len), key });
+    const label = if (thoughtOpen(c)) kit.glyph.thought ++ " Thought" else try c.a.print(kit.glyph.thought ++ " Thought · {s} ({s})", .{ try bytes(c.a, b.doc.text.items.len), key });
     const x = kit.dim(pal, w, y, 0, label);
     if (b.incomplete) |reason| _ = kit.dim(pal, w, y, kit.separator(pal, w, y, x, .default), m.feedback.incomplete(reason));
 }

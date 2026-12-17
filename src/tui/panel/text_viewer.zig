@@ -2,18 +2,18 @@
 //! and its help marks for reflow; only body bytes are copied or searched.
 const std = @import("std");
 const v = @import("vaxis");
-const theme = @import("theme.zig");
-const kit = @import("ui.zig");
-const i18n = @import("i18n.zig");
-const Doc = @import("render_text.zig");
-const Selection = @import("selection.zig");
-const View = @import("view.zig");
+const theme = @import("../theme.zig");
+const kit = @import("../ui.zig");
+const i18n = @import("../i18n.zig");
+const Doc = @import("../render_text.zig");
+const Selection = @import("../selection.zig");
+const View = @import("../view.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const Archive = @import("pager.zig");
 const Find = @import("find.zig");
 const Help = @import("help.zig");
-const ListCursor = @import("list_cursor.zig");
+const ListCursor = @import("../list_cursor.zig");
 const TextViewer = @This();
 
 info: Doc = .{},
@@ -107,12 +107,12 @@ pub fn selectionRow(o: *const TextViewer, index: usize) ?Selection.Row {
     return Selection.Row.fromDoc(&o.body, index - header);
 }
 
-pub fn mouse(o: *TextViewer, ui: *View, m_event: @import("decoder.zig").Mouse) !bool {
+pub fn mouse(o: *TextViewer, ui: *View, m_event: @import("../decoder.zig").Mouse) !bool {
     const ms = Io.Clock.awake.now(ui.io).toMilliseconds();
     switch (o.selection.mouse(o, m_event, ms, true)) {
         .none => return false,
         .paint => {},
-        .copy => try ui.copySelection(o, o.selection.range.?),
+        .copy => try ui.copySelection(o, &o.selection),
         .scroll => {
             o.find.moved();
             o.top = o.selection.port.top;
@@ -124,8 +124,8 @@ pub fn mouse(o: *TextViewer, ui: *View, m_event: @import("decoder.zig").Mouse) !
 /// Leave panel transitions to the owner. Pasted keys never navigate.
 pub fn key(o: *TextViewer, ui: *View, archive: ?*Archive, whole_copy: bool, k: v.Key, pasted: bool) !bool {
     if (!pasted and o.find.prompt.input == null and k.matches('y', .{})) {
-        if (o.selection.range) |span| {
-            try ui.copySelection(o, span);
+        if (o.selection.range != null) {
+            try ui.copySelection(o, &o.selection);
         } else if (!whole_copy) {
             try ui.showFeedback("Cannot copy an incomplete background log; select text to copy it");
         } else try ui.copyDoc(&o.body, o.body.text.items);

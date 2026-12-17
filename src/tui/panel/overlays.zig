@@ -5,11 +5,12 @@ const std = @import("std");
 const v = @import("vaxis");
 const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
-const theme = @import("theme.zig");
-const kit = @import("ui.zig");
-const i18n = @import("i18n.zig");
-const Doc = @import("render_text.zig");
-const View = @import("view.zig");
+const theme = @import("../theme.zig");
+const kit = @import("../ui.zig");
+const i18n = @import("../i18n.zig");
+const Doc = @import("../render_text.zig");
+const history = @import("../transcript.zig");
+const View = @import("../view.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const Archive = @import("pager.zig");
@@ -20,8 +21,8 @@ const Usage = @import("usage.zig");
 const Picker = @import("picker.zig");
 const Call = Picker.Call;
 const TextViewer = @import("text_viewer.zig");
-const ListCursor = @import("list_cursor.zig");
-const Mouse = @import("decoder.zig").Mouse;
+const ListCursor = @import("../list_cursor.zig");
+const Mouse = @import("../decoder.zig").Mouse;
 
 /// `session` is what /resume asks of the app; its text lives as long as the overlay.
 /// `agents`: /usage asks for this session's agent ledger.
@@ -94,7 +95,7 @@ pub const Overlay = union(enum) {
 
     pub fn scroll(o: *Overlay, ui: *View, by: i64) !void {
         switch (o.*) {
-            .transcript => ui.scroll(by),
+            .transcript => history.scroll(ui, by),
             .progress => |*p| p.list.scroll(by),
             .sessions => |*p| p.scroll(by),
             .usage => {},
@@ -111,7 +112,7 @@ pub const Overlay = union(enum) {
 
     pub fn mouse(o: *Overlay, ui: *View, event: Mouse) !bool {
         return switch (o.*) {
-            .transcript => ui.mouse(event),
+            .transcript => history.mouse(ui, event),
             .progress, .sessions, .usage => false,
             .tree => |*p| p.picker.mouse(ui, event),
             .logs => |*p| blk: {
@@ -187,7 +188,7 @@ pub const Overlay = union(enum) {
 
     pub fn render(o: *Overlay, ui: *View, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         switch (o.*) {
-            .transcript => try ui.viewer(frame, win),
+            .transcript => try history.viewer(ui, frame, win),
             .progress => |*p| try p.render(frame, win, ui),
             .sessions => |*p| try p.render(frame, win, pal, ui.feedback.items),
             .usage => |*p| try p.render(frame, win, pal, ui.budget.usage, ui.usage_rows.items),
@@ -310,44 +311,44 @@ pub fn contextView(a: A, bytes: []const u8, facts: Ledger.Facts) !Overlay {
 }
 
 /// Ctrl+O borrows the transcript and opens at its end.
-pub fn transcript(ui: *View) Overlay {
-    ui.selection = .{};
-    ui.end();
+pub fn transcript(view: *View) Overlay {
+    view.ui.selection = .{};
+    view.end();
     return .transcript;
 }
 
 /// Ctrl+T Progress: the lines of work, read live from the view.
-pub fn progressView(ui: *View) Overlay {
-    ui.selection = .{};
+pub fn progressView(view: *View) Overlay {
+    view.ui.selection = .{};
     return .{ .progress = .{} };
 }
 
 /// The visible lines' IDs, for keys that select, open or follow one.
-fn progressKey(p: *Progress, ui: *View, k: v.Key, pasted: bool) !Action {
+fn progressKey(p: *Progress, view: *View, k: v.Key, pasted: bool) !Action {
     if (pasted) return .none;
-    var ar = std.heap.ArenaAllocator.init(ui.a);
+    var ar = std.heap.ArenaAllocator.init(view.a);
     defer ar.deinit();
-    const all = try Progress.lines(ar.allocator(), ui, ui.now());
+    const all = try Progress.lines(ar.allocator(), view, view.now());
     const ids = try ar.allocator().alloc([]const u8, all.list.len);
     for (all.list, ids) |line, *id| id.* = line.id;
-    defer ui.task_cursor = p.cursor;
+    defer view.task_cursor = p.cursor;
     // Coalesce PgDn until the requested window arrives.
-    if (k.codepoint == v.Key.page_down and ui.window_cursor != p.cursor) return .none;
-    return if (p.key(k, ids, ui.window_next) == .close) .close else .none;
+    if (k.codepoint == v.Key.page_down and view.window_cursor != p.cursor) return .none;
+    return if (p.key(k, ids, view.window_next) == .close) .close else .none;
 }
 
-fn viewerKey(ui: *View, k: v.Key, pasted: bool) !Action {
+fn viewerKey(view: *View, k: v.Key, pasted: bool) !Action {
     if (pasted) return .none;
     if (k.matches('y', .{})) {
-        if (ui.selection.range) |span| try ui.copySelection(ui, span);
+        try view.copySelection(view, &view.ui.selection);
         return .none;
     }
-    ui.selection.clear();
+    view.ui.selection.clear();
     if (k.matches('q', .{}) or k.codepoint == v.Key.escape or k.matches('o', .{ .ctrl = true })) return .close;
     // Archived output: /logs on the last call shown, Enter opens its log.
     if (k.matches('p', .{ .ctrl = true })) return .logs;
-    if (k.matches('t', .{ .ctrl = true })) ui.thinking = !ui.thinking;
-    ui.navigate(k.codepoint);
+    if (k.matches('t', .{ .ctrl = true })) view.ui.thinking = !view.ui.thinking;
+    history.navigate(view, k.codepoint);
     return .none;
 }
 

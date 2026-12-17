@@ -1,0 +1,329 @@
+//! Process signals, job control and exclusive ownership of the terminal modes.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const v = @import("vaxis");
+const Io = std.Io;
+const A = std.mem.Allocator;
+const posix = std.posix;
+
+/// Best-effort panic reset. Wait out a handback on another thread, never
+/// ourselves. Leave the descriptor for serve; later releases do nothing.
+pub fn recover() void {
+    const mine = Handback.owner.load(.acquire) == std.Thread.getCurrentId();
+    if (!mine) Handback.lock();
+    defer if (!mine) Handback.unlock();
+    if (v.tty.global_tty) |*tty| {
+        Handback.recovered = true;
+        const w = tty.writer();
+        w.writeAll(v.ctlseqs.csi_u_pop ++ v.ctlseqs.mouse_reset ++ v.ctlseqs.bp_reset ++ v.ctlseqs.rmcup) catch {};
+        w.flush() catch {};
+        if (comptime @hasField(v.Tty, "termios")) posix.tcsetattr(tty.fd.handle, .FLUSH, tty.termios) catch {};
+    }
+    v.tty.global_tty = null;
+}
+
+/// Held by `release` and `acquire` while they change the terminal's modes,
+/// and by `recover`. A thread id, or 0.
+pub const Handback = struct {
+    var owner: std.atomic.Value(std.Thread.Id) = .init(0);
+    /// A panic handed the terminal back; `release` leaves it alone.
+    pub var recovered = false;
+
+    pub fn lock() void {
+        const me = std.Thread.getCurrentId();
+        while (owner.cmpxchgWeak(0, me, .acquire, .monotonic) != null) std.Thread.yield() catch {};
+    }
+
+    pub fn unlock() void {
+        owner.store(0, .release);
+    }
+};
+
+/// Handlers only record termination and wake both wait loops via the same pipe.
+pub const Signals = struct {
+    pub var exit: std.atomic.Value(bool) = .init(false);
+    pub var hangup: std.atomic.Value(bool) = .init(false);
+    pub var wake_fd: std.atomic.Value(posix.fd_t) = .init(-1);
+    /// Handlers that may hold `wake_fd`; `disarm` waits until there are none.
+    pub var writing: std.atomic.Value(u32) = .init(0);
+    const caught = [_]posix.SIG{ .TERM, .HUP, .WINCH };
+
+    saved: [caught.len]posix.Sigaction = undefined,
+
+    fn handle(sig: posix.SIG) callconv(.c) void {
+        // write(2) through libc may set errno under the interrupted code.
+        const errno_was = if (builtin.link_libc) std.c._errno().* else 0;
+        defer if (builtin.link_libc) {
+            std.c._errno().* = errno_was;
+        };
+        if (sig == .HUP) hangup.store(true, .release);
+        if (sig != .WINCH) exit.store(true, .release);
+        _ = writing.fetchAdd(1, .seq_cst);
+        defer _ = writing.fetchSub(1, .release);
+        const fd = wake_fd.load(.seq_cst);
+        if (fd >= 0) _ = posix.system.write(fd, "\x01", 1);
+    }
+
+    pub fn arm(pipe: posix.fd_t) Signals {
+        wake_fd.store(pipe, .release);
+        var s: Signals = .{};
+        const act: posix.Sigaction = .{
+            .handler = .{ .handler = handle },
+            .mask = if (builtin.os.tag.isDarwin()) 0 else posix.sigemptyset(),
+            .flags = posix.SA.RESTART,
+        };
+        for (caught, &s.saved) |sig, *old| posix.sigaction(sig, &act, old);
+        return s;
+    }
+
+    /// Before the wake pipe closes: a later signal acts as it did before Hanu,
+    /// and a handler already running on another thread has finished its write.
+    pub fn disarm(s: *const Signals) void {
+        for (caught, &s.saved) |sig, *old| posix.sigaction(sig, old, null);
+        wake_fd.store(-1, .seq_cst);
+        while (writing.load(.seq_cst) != 0) std.Thread.yield() catch {};
+    }
+};
+
+/// Redirect terminal output after loss of ownership: diagnostics must neither
+/// raise SIGTTOU in the background nor block on a hung-up terminal.
+pub fn disown(io: Io) void {
+    const sink = Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only }) catch return;
+    defer sink.close(io);
+    for ([_]Io.File{ .stdout(), .stderr() }) |f| {
+        if (f.isTty(io) catch false) _ = posix.system.dup2(sink.handle, f.handle);
+    }
+}
+
+pub const Ready = struct { count: usize, tty: bool, wake_events: i16 };
+
+/// Wait for input on the terminal or the wake pipe. A negative `tty_fd`
+/// waits on the pipe alone, as while another job owns the terminal.
+pub fn waitReady(io: Io, tty_fd: posix.fd_t, wake_fd: posix.fd_t, timeout_ms: i32) !Ready {
+    if (!builtin.os.tag.isDarwin()) {
+        var fds = [_]posix.pollfd{ .{ .fd = tty_fd, .events = posix.POLL.IN }, .{ .fd = wake_fd, .events = posix.POLL.IN } };
+        const n = try posix.poll(&fds, timeout_ms);
+        return .{ .count = n, .tty = fds[0].revents != 0, .wake_events = fds[1].revents };
+    }
+    // On macOS/XNU, poll(2) on /dev/tty always returns POLLNVAL; select(2) supports /dev/tty.
+    const DarwinSelect = struct {
+        const FdSet = extern struct { bits: [32]u32 = @splat(0) };
+
+        extern "c" fn select(nfds: c_int, readfds: ?*FdSet, writefds: ?*FdSet, errorfds: ?*FdSet, timeout: ?*std.c.timeval) c_int;
+
+        fn set(s: *FdSet, fd: posix.fd_t) !void {
+            if (fd < 0 or fd >= 1024) return error.SystemResources;
+            const u: usize = @intCast(fd);
+            s.bits[u >> 5] |= @as(u32, 1) << @as(u5, @intCast(u & 31));
+        }
+
+        fn isSet(s: *const FdSet, fd: posix.fd_t) bool {
+            if (fd < 0 or fd >= 1024) return false;
+            const u: usize = @intCast(fd);
+            return (s.bits[u >> 5] & (@as(u32, 1) << @as(u5, @intCast(u & 31)))) != 0;
+        }
+    };
+    const deadline: ?i64 = if (timeout_ms > 0) Io.Clock.awake.now(io).toMilliseconds() + timeout_ms else null;
+    const nfds: c_int = @max(tty_fd, wake_fd) + 1;
+    while (true) {
+        var rfds: DarwinSelect.FdSet = .{};
+        if (tty_fd >= 0) try DarwinSelect.set(&rfds, tty_fd);
+        try DarwinSelect.set(&rfds, wake_fd);
+        var tv: std.c.timeval = undefined;
+        const tv_ptr: ?*std.c.timeval = if (timeout_ms < 0) null else blk: {
+            const rem: i64 = if (deadline) |dl| @max(@as(i64, 0), dl - Io.Clock.awake.now(io).toMilliseconds()) else 0;
+            tv = .{ .sec = @intCast(@divTrunc(rem, 1000)), .usec = @intCast(@rem(rem, 1000) * 1000) };
+            break :blk &tv;
+        };
+        const rc = DarwinSelect.select(nfds, &rfds, null, null, tv_ptr);
+        switch (posix.errno(rc)) {
+            .SUCCESS => return .{
+                .count = @intCast(rc),
+                .tty = DarwinSelect.isSet(&rfds, tty_fd),
+                .wake_events = if (DarwinSelect.isSet(&rfds, wake_fd)) posix.POLL.IN else 0,
+            },
+            .INTR => continue,
+            else => |err| return posix.unexpectedErrno(err),
+        }
+    }
+}
+
+pub fn open(io: Io, ttybuf: []u8) !v.tty.PosixTty {
+    // Bypass PosixTty.init: its SIGWINCH thread would reset the discipline
+    // again after release, even from the background. Signals wakes us instead.
+    const tty: v.tty.PosixTty = tty: {
+        const f = try Io.Dir.openFileAbsolute(io, "/dev/tty", .{ .mode = .read_write });
+        errdefer f.close(io);
+        break :tty .{ .io = io, .fd = f, .termios = try v.tty.PosixTty.makeRaw(f.handle), .tty_writer = f.writerStreaming(io, ttybuf) };
+    };
+    v.tty.global_tty = tty;
+    return tty;
+}
+
+pub fn close(io: Io, tty: *v.tty.PosixTty) void {
+    // Still raw only when the start failed before `release` could run.
+    if (v.tty.global_tty != null) posix.tcsetattr(tty.fd.handle, .FLUSH, tty.termios) catch {};
+    v.tty.global_tty = null; // a later panic has no terminal to recover
+    if (builtin.os.tag != .macos) tty.fd.close(io); // closing /dev/tty may block on macOS
+}
+
+pub fn size(tty: *v.Tty) !v.Winsize {
+    var sz = try tty.getWinsize();
+    if (sz.cols == 0) sz.cols = 80;
+    if (sz.rows == 0) sz.rows = 24;
+    return sz;
+}
+
+pub fn init(io: Io, gpa: A, base: *std.process.Environ.Map) !v.Vaxis {
+    var vx = try v.init(io, gpa, base, .{ .kitty_keyboard_flags = .{ .report_all_as_ctl_seqs = false, .report_text = false } });
+    vx.sgr = .legacy; // Semicolon truecolor works on terminals that ignore vaxis's colon form.
+    return vx;
+}
+
+pub fn deinit(vx: *v.Vaxis, gpa: A) void {
+    // `release` already reset the terminal; this only frees the grids.
+    var gone = Io.Writer.Discarding.init(&.{});
+    vx.deinit(gpa, &gone.writer);
+}
+
+pub fn Terminal(comptime App: type) type {
+    return struct {
+        const Frame = @import("frame.zig").Frame(App);
+
+        pub fn drainWake(s: *App, events: i16) !void {
+            if (events != posix.POLL.IN) return error.WakeClosed;
+            var buf: [256]u8 = undefined;
+            while (posix.read(s.wake_fds[0], &buf)) |n| {
+                if (n == 0) return error.WakeClosed;
+            } else |err| if (err != error.WouldBlock) return err;
+        }
+
+        /// Check for hangup and foreground ownership immediately before late writes.
+        pub fn owns(s: *App) bool {
+            _ = signaled(s);
+            return !s.hung_up and foreground(s);
+        }
+
+        /// Recheck after the last snapshot join, before printing or relaunching.
+        pub fn stopEngine(s: *App, engine: anytype, owned: bool) bool {
+            engine.deinit();
+            return owned and owns(s);
+        }
+
+        /// Consume signals before joining, reading, painting or resuming.
+        pub fn signaled(s: *App) bool {
+            if (Signals.exit.swap(false, .acq_rel)) {
+                s.quitting = true;
+                if (Signals.hangup.swap(false, .acq_rel)) s.hung_up = true;
+            }
+            return s.quitting;
+        }
+
+        /// Idempotent until acquire. Finish committed rows, reset vaxis and hc,
+        /// then restore the line discipline. After SIGHUP never wait for output.
+        pub fn release(s: *App) void {
+            if (!s.held) return;
+            s.held = false;
+            // At exit the worker may still publish until shutdown joins it.
+            s.view.mutex.lockUncancelable(s.io);
+            defer s.view.mutex.unlock(s.io);
+            Handback.lock();
+            defer Handback.unlock();
+            if (Handback.recovered) return;
+            // Hanu's own descriptor of /dev/tty: the shell's stays blocking.
+            if (comptime @hasField(v.Tty, "termios")) if (s.hung_up) {
+                const fd = s.tty.fd.handle;
+                const rc = posix.system.fcntl(fd, posix.F.GETFL, @as(u32, 0));
+                if (posix.errno(rc) == .SUCCESS) {
+                    const flags: usize = @intCast(rc);
+                    _ = posix.system.fcntl(fd, posix.F.SETFL, flags | @as(usize, 1 << @bitOffsetOf(posix.O, "NONBLOCK")));
+                }
+            };
+            Frame.finishScreen(s);
+            const vx = s.terminal;
+            const w = s.tty.writer();
+            if (vx.screen_last.mouse_shape != .default) w.print(v.ctlseqs.osc22_mouse_shape, .{"default"}) catch {};
+            vx.screen.mouse_shape = .default;
+            vx.screen_last.mouse_shape = .default;
+            s.pointer = null;
+            const unicode = vx.caps.unicode == .unicode and !vx.caps.explicit_width;
+            vx.resetState(w) catch {};
+            if (unicode) w.writeAll(v.ctlseqs.unicode_reset) catch {};
+            w.writeAll(@import("term_proto").clear) catch {};
+            w.flush() catch {};
+            // After a hangup, do not wait for output nobody may read.
+            if (comptime @hasField(v.Tty, "termios")) posix.tcsetattr(s.tty.fd.handle, if (s.hung_up) .NOW else .FLUSH, s.tty.termios) catch {};
+            // A panic from here on finds nothing to undo; its reset would only move the cursor.
+            v.tty.global_tty = null;
+        }
+
+        /// Take the terminal back after `release`: raw mode, then the modes Hanu
+        /// starts with. The terminal state the shell left becomes the one restored.
+        pub fn acquire(s: *App) !void {
+            if (s.held) return;
+            Handback.lock();
+            defer Handback.unlock();
+            if (comptime @hasField(v.Tty, "termios")) s.tty.termios = try v.tty.PosixTty.makeRaw(s.tty.fd.handle);
+            s.held = true;
+            v.tty.global_tty = s.tty.*;
+            const w = s.tty.writer();
+            try s.terminal.enableDetectedFeatures(w);
+            try s.terminal.setBracketedPaste(w, true);
+        }
+
+        /// The decoder discards the rest of this read after release, even across SIGCONT.
+        pub fn pause(s: *App) void {
+            release(s);
+            s.stale = true;
+            posix.raise(.TSTP) catch {};
+            s.repaint = true;
+        }
+
+        pub fn startRegion(s: *App, sz: v.Winsize, caret: ?[2]u16) !void {
+            try s.region.start(s.terminal, s.tty.writer(), sz.rows, sz.cols, if (caret) |c| c[0] else null);
+        }
+
+        /// After fg, start below the shell output without erasing old rows.
+        /// A pending SIGTERM or SIGHUP wins over reacquisition.
+        pub fn reacquire(s: *App) !void {
+            if (signaled(s) or !foreground(s)) return;
+            try acquire(s);
+            const caret = try s.awaitCaret(500);
+            // A Ctrl+Z or a signal read while waiting wins.
+            if (!s.held or s.quitting) return;
+            const sz = try size(s.tty);
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            try startRegion(s, sz, caret);
+            s.stale = false;
+            // release told hc `clear`; the next frame repeats the current state.
+            try s.view.emitStatus();
+            s.repaint = true;
+        }
+
+        /// Whether this process group owns the terminal, as after `fg` but not `bg`.
+        fn foreground(s: *App) bool {
+            if (comptime !@hasField(v.Tty, "termios")) return true;
+            const fd = s.tty.fd.handle;
+            if (builtin.os.tag == .linux) {
+                const linux = std.os.linux;
+                var owner: posix.pid_t = 0;
+                if (linux.errno(linux.tcgetpgrp(fd, &owner)) != .SUCCESS) return false;
+                return owner == @as(posix.pid_t, @intCast(linux.getpgid(0)));
+            }
+            const C = struct {
+                extern "c" fn tcgetpgrp(fd: posix.fd_t) posix.pid_t;
+                extern "c" fn getpgrp() posix.pid_t;
+            };
+            return C.tcgetpgrp(fd) == C.getpgrp();
+        }
+
+        /// The terminal to wait on, or none while another job owns it.
+        pub fn ttyFd(s: *App) posix.fd_t {
+            if (comptime !@hasField(v.Tty, "fd")) return -1;
+            if (!s.held) return -1;
+            return if (@TypeOf(s.tty.fd) == posix.fd_t) s.tty.fd else s.tty.fd.handle; // vaxis tests use a bare fd
+        }
+    };
+}

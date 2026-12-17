@@ -5,20 +5,21 @@ const std = @import("std");
 const v = @import("vaxis");
 const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
-const theme = @import("theme.zig");
-const kit = @import("ui.zig");
-const command = @import("command.zig");
+const theme = @import("../theme.zig");
+const kit = @import("../ui.zig");
+const command = @import("../command.zig");
 const Context = @import("context.zig");
-const Doc = @import("render_text.zig");
-const View = @import("view.zig");
+const Doc = @import("../render_text.zig");
+const history = @import("../transcript.zig");
+const View = @import("../view.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const mem = std.mem;
 const Sessions = @This();
 
 const Index = @import("sessions_scan.zig");
-const ListCursor = @import("list_cursor.zig");
-const LineInput = @import("line_input.zig").LineInput;
+const ListCursor = @import("../list_cursor.zig");
+const LineInput = @import("../line_input.zig").LineInput;
 pub const Mode = enum { list, preview, rename };
 arena: std.heap.ArenaAllocator,
 index: Index,
@@ -186,7 +187,7 @@ fn step(s: *Sessions, by: i64) void {
 /// Move the list, or the preview, by one entry or line per wheel step.
 pub fn scroll(s: *Sessions, by: i64) void {
     switch (s.mode) {
-        .preview => if (s.shown) |tv| tv.scroll(by),
+        .preview => if (s.shown) |tv| history.scroll(tv, by),
         // The draft belongs to the row being renamed: it stays put.
         .rename => {},
         .list => s.list.scroll(if (by < 0) -1 else 1),
@@ -345,7 +346,7 @@ fn previewKey(s: *Sessions, k: v.Key, pasted: bool) Action {
             s.hide();
         },
         v.Key.enter => return s.open(),
-        else => if (s.shown) |tv| tv.navigate(k.codepoint),
+        else => if (s.shown) |tv| history.navigate(tv, k.codepoint),
     }
     return .none;
 }
@@ -578,7 +579,7 @@ fn paintPreview(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, e:
     _ = kit.hints(pal, room, rows - 1, kit.item_x, s.hintItems(&buf), .default);
     const body = win.child(.{ .height = rows - 3 });
     if (s.shown) |tv| {
-        if (body.width == s.shown_width) return tv.previewInto(a, body);
+        if (body.width == s.shown_width) return history.previewInto(tv, a, body);
         // Laid out for another width: read again off the TTY thread.
         s.hide();
         s.stale = true;

@@ -283,7 +283,7 @@ test "a group counts failed calls: a non-zero exit, no exit code, a timeout and 
     try t.expectEqual(1, (try render(a, &clean[1], c, 60)).len);
 }
 
-test "the Ctrl+O view and an expanded head keep every call its own cell; one call is never a group" {
+test "reopening the Ctrl+O view keeps every call its own cell; one call is never a group" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -293,8 +293,7 @@ test "the Ctrl+O view and an expanded head keep every call its own cell; one cal
     for (blocks) |*b| try t.expect(b.group.role == .none);
     foldGroups(blocks, false, .committed);
     try t.expect(blocks[0].group.role == .head);
-    blocks[0].expanded = true;
-    foldGroups(blocks, false, .committed);
+    foldGroups(blocks, false, .expanded);
     for (blocks) |*b| try t.expect(b.group.role == .none);
     const one = try testRun(a, &.{.{ .failed, 1 }});
     foldGroups(one, true, .committed);

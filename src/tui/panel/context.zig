@@ -6,13 +6,13 @@
 //! ui.zig.
 
 const std = @import("std");
-const ListCursor = @import("list_cursor.zig");
+const ListCursor = @import("../list_cursor.zig");
 const v = @import("vaxis");
 const m = @import("hanu_model");
-const theme = @import("theme.zig");
-const kit = @import("ui.zig");
-const Doc = @import("render_text.zig");
-const cells = @import("cells.zig");
+const theme = @import("../theme.zig");
+const kit = @import("../ui.zig");
+const Doc = @import("../render_text.zig");
+const cells = @import("../cells.zig");
 const A = std.mem.Allocator;
 const mem = std.mem;
 const Context = @This();

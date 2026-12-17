@@ -1,0 +1,235 @@
+//! Compose inline and alternate screens; commit finished rows to scrollback.
+
+const std = @import("std");
+const Region = @import("region.zig");
+const Sessions = @import("panel/sessions.zig");
+const chrome = @import("chrome.zig");
+const v = @import("vaxis");
+const overlays = @import("panel/overlays.zig");
+const cells = @import("cells.zig");
+const Io = std.Io;
+const A = std.mem.Allocator;
+const history = @import("transcript.zig");
+
+pub fn Frame(comptime App: type) type {
+    return struct {
+        const PanelIO = @import("panel_io.zig").PanelIO(App);
+
+        /// Cells the joins published, such as a cancellation's receipt, as plain
+        /// lines below the rows `release` left. The caller has checked `owns`.
+        pub fn printLate(s: *App) void {
+            if (s.region.rows == 0) return;
+            var frame = std.heap.ArenaAllocator.init(s.a);
+            defer frame.deinit();
+            const a = frame.allocator();
+            s.view.mutex.lockUncancelable(s.io);
+            defer s.view.mutex.unlock(s.io);
+            s.view.syncUi() catch {};
+            const w = s.tty.writer();
+            const rows = sheet(a, @max(1, s.region.cols - 1), @max(1, s.region.rows)) catch return;
+            while (history.committing(&s.view)) {
+                rows.clear();
+                const n = history.commitInto(&s.view, a, rows) catch break;
+                if (n == 0) break;
+                for (0..n) |y| {
+                    var line: Io.Writer.Allocating = .init(a);
+                    var x: u16 = 0;
+                    while (x < rows.width) {
+                        const cell = rows.readCell(x, @intCast(y)).?;
+                        line.writer.writeAll(if (cell.char.grapheme.len == 0) " " else cell.char.grapheme) catch return;
+                        x += @max(1, cell.char.width);
+                    }
+                    w.print("{s}\n", .{std.mem.trimEnd(u8, line.written(), " ")}) catch return;
+                }
+            }
+            w.flush() catch {};
+        }
+
+        pub fn syncPointer(s: *App) bool {
+            const mouse = s.pointer orelse return false;
+            const uri = if (s.terminal.window().readCell(mouse.col, mouse.row)) |cell| cell.link.uri else "";
+            const shape: v.Mouse.Shape = if (uri.len != 0) .pointer else .default;
+            if (s.terminal.screen.mouse_shape == shape) return false;
+            s.terminal.setMouseShape(shape);
+            return true;
+        }
+
+        fn winsize(rows: u16, cols: u16) v.Winsize {
+            return .{ .rows = rows, .cols = cols, .x_pixel = 0, .y_pixel = 0 };
+        }
+
+        pub fn sheet(a: A, cols: u16, rows: u16) !v.Window {
+            const screen = try a.create(v.Screen);
+            screen.* = try v.Screen.init(a, winsize(rows, cols));
+            return .{ .screen = screen, .width = cols, .height = rows, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+        }
+
+        /// The /resume list and /usage, drawn as a bottom panel on the primary
+        /// screen; the /resume preview takes the alternate screen like the other overlays.
+        pub fn panel(s: *App) ?*overlays.Overlay {
+            if (s.overlay) |*o| if (o.* == .usage) return o;
+            const list = PanelIO.sessionList(s) orelse return null;
+            return if (list.mode == .preview) null else &s.overlay.?;
+        }
+
+        /// An overlay that holds the alternate screen.
+        pub fn fullWindow(s: *App) bool {
+            return s.overlay != null and panel(s) == null;
+        }
+
+        /// Leave the committed header and gap visible only if the full picker fits.
+        fn panelKeep(rows: u16, cols: u16) u16 {
+            const keep = cells.headerRows(cols -| 1) + 1;
+            return if (rows >= keep + Sessions.full_rows) keep else 0;
+        }
+
+        /// Under view.mutex. Only full-window overlays leave the primary screen.
+        pub fn paint(s: *App, a: A, w: *Io.Writer, rows: u16, cols: u16, caret: ?[2]u16) !void {
+            try s.view.syncUi();
+            const vx = s.terminal;
+            if (fullWindow(s) and !vx.state.alt_screen) {
+                s.saved = vx.state.cursor;
+                try vx.enterAltScreen(w);
+                try vx.setMouseMode(w, true);
+                try vx.resize(s.a, w, winsize(rows, cols));
+            } else if (!fullWindow(s) and vx.state.alt_screen) try leaveOverlay(s, w, rows, cols);
+            if (fullWindow(s)) {
+                const o = &s.overlay.?;
+                if (vx.screen.width != cols or vx.screen.height != rows) {
+                    // Resize replaces both screens, not the terminal's actual OSC 22 shape.
+                    const sent = vx.screen_last.mouse_shape;
+                    try vx.resize(s.a, w, winsize(rows, cols));
+                    vx.screen_last.mouse_shape = sent;
+                }
+                try o.render(&s.view, a, vx.window(), s.view.palette());
+                _ = syncPointer(s);
+                return vx.render(w);
+            }
+            const r = &s.region;
+            const reprint = switch (r.change(rows, cols)) {
+                .none => false,
+                .taller => !try r.taller(vx, w, rows, if (caret) |c| c[0] else null),
+                .reprint => true,
+            };
+            // A reprint goes out in one write: until then the old screen stays.
+            var whole: Io.Writer.Allocating = .init(s.a);
+            defer whole.deinit();
+            const out = if (reprint) &whole.writer else w;
+            try out.writeAll(v.ctlseqs.sync_set);
+            if (reprint) {
+                // Clear the screen and the scrollback, then commit every cell again
+                // at the new size.
+                try r.reprint(vx, out, rows, cols);
+                s.view.ui.commit = .{};
+            }
+            if (s.page_break) {
+                s.page_break = false;
+                try r.pageBreak(vx, out);
+            }
+            try commit(s, a, out);
+            // Bottom-anchor the live area. Only the popup and bottom panels cover tail
+            // rows; leave the oldest rows above the panel (the header in short sessions).
+            const live = try sheet(a, r.cols, r.rows);
+            var top: u16 = undefined;
+            var cover: usize = undefined;
+            if (panel(s)) |o| {
+                const keep = panelKeep(r.rows, r.cols);
+                top = keep;
+                cover = r.tail.items.len -| keep;
+                try o.render(&s.view, a, live.child(.{ .y_off = top }), s.view.palette());
+            } else {
+                try chrome.render(&s.view, a, live, &s.editor);
+                top = s.view.ui.live_top;
+                cover = s.view.ui.popup_rows;
+            }
+            const live_h = r.rows - top;
+            try r.settle(vx, out, live_h, @intCast(@min(cover, live_h)));
+            const win = vx.window();
+            win.clear();
+            const h = r.height();
+            const at = h -| live_h;
+            r.paintTail(win, at);
+            for (top..r.rows) |y| {
+                const to = at + (y - top);
+                if (to >= h) break;
+                for (0..r.cols) |x| win.writeCell(@intCast(x), @intCast(to), live.readCell(@intCast(x), @intCast(y)).?);
+            }
+            const cursor = live.screen.cursor;
+            if (live.screen.cursor_vis and cursor.row >= top and at + cursor.row - top < h) {
+                win.showCursor(cursor.col, at + cursor.row - top);
+            } else win.hideCursor();
+            try vx.render(out);
+            if (reprint) {
+                try w.writeAll(whole.written());
+                try w.flush();
+            }
+        }
+
+        /// Commit finished cells a screen of rows at a time, each painted before it
+        /// can scroll away.
+        fn commit(s: *App, a: A, w: *Io.Writer) !void {
+            const vx = s.terminal;
+            const r = &s.region;
+            if (!history.committing(&s.view)) return;
+            // One sheet for every chunk: a reprint commits the whole transcript.
+            const rows_ = try sheet(a, @max(1, r.cols - 1), r.rows);
+            while (history.committing(&s.view)) {
+                rows_.clear();
+                const n = try history.commitInto(&s.view, a, rows_);
+                if (n == 0) break;
+                // Settle between chunks only. The caller fits the last chunk and
+                // the live area together so they scroll just once.
+                if (r.tail.items.len > r.height()) try r.settle(vx, w, 0, 0);
+                for (0..n) |y| {
+                    const row = try Region.capture(r.a, rows_, @intCast(y));
+                    errdefer row.deinit(r.a);
+                    try r.tail.append(r.a, row);
+                }
+            }
+        }
+
+        /// Back to the primary screen: mouse reporting off, the default pointer,
+        /// the cursor where vaxis left it, then a full repaint of the region.
+        pub fn leaveOverlay(s: *App, w: *Io.Writer, rows: u16, cols: u16) !void {
+            const vx = s.terminal;
+            try vx.setMouseMode(w, false);
+            vx.state.mouse = false; // vaxis leaves the flag set when it turns reporting off
+            if (vx.screen_last.mouse_shape != .default) try w.print(v.ctlseqs.osc22_mouse_shape, .{"default"});
+            vx.screen.mouse_shape = .default;
+            vx.screen_last.mouse_shape = .default;
+            s.pointer = null;
+            try vx.exitAltScreen(w);
+            vx.state.cursor = s.saved;
+            // Resized meanwhile: paint reprints, or finds a taller region from the
+            // caret. Moving up by the saved row could pass the region's top.
+            if (rows == s.region.rows and cols == s.region.cols) try s.region.regrid(vx, w);
+        }
+
+        /// Leave only the committed rows on screen at exit.
+        pub fn finishScreen(s: *App) void {
+            const w = s.tty.writer();
+            const size = s.tty.getWinsize() catch winsize(s.region.rows, s.region.cols);
+            finishTo(s, w, size.rows, size.cols) catch {};
+            w.flush() catch {};
+        }
+
+        /// The terminal may have changed size behind an overlay: leave it at the
+        /// current size and reprint, as a frame would.
+        pub fn finishTo(s: *App, w: *Io.Writer, rows: u16, cols: u16) !void {
+            // A start that failed before the region began left nothing on screen.
+            if (s.region.rows == 0 or s.stale) return;
+            try s.view.syncUi();
+            if (s.terminal.state.alt_screen) leaveOverlay(s, w, rows, cols) catch {};
+            if (rows != 0 and cols != 0 and s.region.change(rows, cols) != .none) {
+                try s.region.reprint(s.terminal, w, rows, cols);
+                s.view.ui.commit = .{};
+            }
+            // Cells published while an overlay was open have not committed yet.
+            var frame = std.heap.ArenaAllocator.init(s.a);
+            defer frame.deinit();
+            try commit(s, frame.allocator(), w);
+            try s.region.settle(s.terminal, w, 0, 0);
+            try s.region.finish(s.terminal, w);
+        }
+    };
+}

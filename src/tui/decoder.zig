@@ -54,7 +54,6 @@ pub const Event = union(enum) {
     paste_end,
     /// A user key with no binding; it only ends the editor's edit chains.
     unbound,
-    graphics,
     query,
     /// The reply to `CSI 6n`, zero-based.
     cursor_position: struct { row: u16, col: u16 },
@@ -89,10 +88,6 @@ pub const Decoder = struct {
             return;
         }
         if (mem.eql(u8, b, end)) return;
-        if (mem.startsWith(u8, b, "\x1b_G") and mem.endsWith(u8, b, ";OK\x1b\\")) {
-            try h.event(.graphics);
-            return;
-        }
         if (@import("term_proto").isStatusQuery(b)) {
             try h.event(.query);
             return;
@@ -205,7 +200,7 @@ pub const Decoder = struct {
             if (mem.findScalar(u8, "]P_X^", kind) != null) {
                 for (b[2..], 2..) |c, i| {
                     if (c == 7 or (c == '\\' and b[i - 1] == 27)) {
-                        try s.seq(h, b[0 .. i + 1]);
+                        if (kind != '_') try s.seq(h, b[0 .. i + 1]); // discard APC replies
                         return i + 1;
                     }
                 }

@@ -2,14 +2,14 @@
 //! and machine-wide Stats. The last two are loaded on workers.
 
 const std = @import("std");
-const ListCursor = @import("list_cursor.zig");
+const ListCursor = @import("../list_cursor.zig");
 const v = @import("vaxis");
 const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
-const theme = @import("theme.zig");
-const kit = @import("ui.zig");
+const theme = @import("../theme.zig");
+const kit = @import("../ui.zig");
 const Range = rt.stats.Range;
-const Doc = @import("render_text.zig");
+const Doc = @import("../render_text.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const mem = std.mem;

@@ -5,9 +5,9 @@
 
 const std = @import("std");
 const v = @import("vaxis");
-const theme = @import("theme.zig");
-const kit = @import("ui.zig");
-const i18n = @import("i18n.zig");
+const theme = @import("../theme.zig");
+const kit = @import("../ui.zig");
+const i18n = @import("../i18n.zig");
 const A = std.mem.Allocator;
 
 pub const Role = enum { text, heading, warning };

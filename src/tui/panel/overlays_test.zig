@@ -2,19 +2,21 @@ const std = @import("std");
 const v = @import("vaxis");
 const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
-const theme = @import("theme.zig");
-const kit = @import("ui.zig");
-const i18n = @import("i18n.zig");
-const Doc = @import("render_text.zig");
-const Selection = @import("selection.zig");
-const View = @import("view.zig");
+const theme = @import("../theme.zig");
+const kit = @import("../ui.zig");
+const i18n = @import("../i18n.zig");
+const Doc = @import("../render_text.zig");
+const Selection = @import("../selection.zig");
+const projection = @import("../projection.zig");
+const task_view = @import("../tasks_view.zig");
+const View = @import("../view.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const Archive = @import("pager.zig");
 const Progress = @import("progress.zig");
 const Ledger = @import("context.zig");
 const Sessions = @import("sessions.zig");
-const cells = @import("cells.zig");
+const cells = @import("../cells.zig");
 const overlays = @import("overlays.zig");
 const Viewer = @import("text_viewer.zig");
 const Picker = @import("picker.zig");
@@ -123,7 +125,7 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
                 switch (panel.*) {
                     .progress => |*p| try t.expect(p.list.top <= (try Progress.lines(a, &ui, ui.now())).list.len),
                     .sessions => |*p| try t.expect(p.index.chosen() == null and p.list.top == 0),
-                    .transcript => try t.expect(ui.selection.port.top <= ui.selection.port.total),
+                    .transcript => try t.expect(ui.ui.selection.port.top <= ui.ui.selection.port.total),
                     .usage => |*p| {
                         const top = p.list.top;
                         _ = try panel.key(&ui, .{ .codepoint = v.Key.end }, false);
@@ -223,9 +225,9 @@ test "logs reuse the rewind selector, show live call states and navigate by page
     var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     const labels = [_][]const u8{ "OK", "exit=7", "TIMEOUT", "CANCELLED", "NO_EXIT", "RUN", "QUEUED" };
     for (labels, 0..) |id, i| {
-        try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = "  printf \x1b[31mtest\nsecret" } } });
+        try projection.update(&ui, .{ .tool_call = .{ .call_id = id, .args = .{ .command = "  printf \x1b[31mtest\nsecret" } } });
         // Durations, sizes and line counts of different widths.
-        if (i < 5) try ui.update(.{ .tool_summary = .{
+        if (i < 5) try projection.update(&ui, .{ .tool_summary = .{
             .id = id,
             .output = if (i == 1) "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n" else "first\nlast\n",
             .code = if (i == 0) 0 else if (i == 4) null else 7,
@@ -242,7 +244,7 @@ test "logs reuse the rewind selector, show live call states and navigate by page
     const pal = ui.palette();
     const w = vx.window();
     try o.render(&ui, a, w, pal);
-    try ui.update(.{ .tool_started = "RUN" });
+    try projection.update(&ui, .{ .tool_started = "RUN" });
     try o.render(&ui, a, w, pal);
     for (labels, 0..) |state, i| {
         const y: u16 = @intCast(i + 2);
@@ -658,7 +660,7 @@ test "all overlays reserve exactly one column on overflow, pickers drag without 
         if (pick(&o) != null) {
             for (0..8) |i| {
                 const id = try a.print("test-{d}", .{i});
-                if (kind == .tree) try o.tree.entries.append(a, .{ .id = .root, .label = id }) else try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+                if (kind == .tree) try o.tree.entries.append(a, .{ .id = .root, .label = id }) else try projection.update(&ui, .{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
             }
         } else try viewer(&o).body.replace(a, "0\n1\n2\n3\n4\n5\n6\n7\n");
         try o.render(&ui, a, win, pal);
@@ -706,7 +708,7 @@ test "picker resize clamps top to the last full page and keeps the entire thumb 
         pick(&o).?.selected = 9;
         for (0..10) |i| {
             const id = try a.print("entry-{d}", .{i});
-            if (kind == .tree) try o.tree.entries.append(a, .{ .id = .root, .label = id }) else try ui.update(.{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+            if (kind == .tree) try o.tree.entries.append(a, .{ .id = .root, .label = id }) else try projection.update(&ui, .{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
         }
         for ([_]u16{ 6, 10, 14 }, [_]usize{ 7, 3, 0 }) |height, top| {
             try o.render(&ui, a, tall.child(.{ .height = height }), ui.palette());
@@ -810,7 +812,7 @@ test "tiny modal windows keep one usable row, not just the title and metadata" {
         .parent_y_off = 0,
     };
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
-    try ui.update(.{ .tool_call = .{ .call_id = "a", .args = .{ .command = "cmd" } } });
+    try projection.update(&ui, .{ .tool_call = .{ .call_id = "a", .args = .{ .command = "cmd" } } });
     for ([_]Kind{ .logs, .pager, .command }) |kind| {
         var o = try fixture(a, kind);
         if (kind == .pager) try viewer(&o).info.replace(a, "inline output");
@@ -964,7 +966,7 @@ test "a drag, a double click and a triple click select the text right of the mar
     try viewer(&o).body.replace(a, "alpha beta gamma\nsecond line\n");
     const w = try testScreen(a, 40, 10);
     try o.render(&ui, a, w, ui.palette());
-    const Mouse = @import("decoder.zig").Mouse;
+    const Mouse = @import("../decoder.zig").Mouse;
     const at = struct {
         fn press(col: u16, row: u16, kind: @FieldType(Mouse, "kind")) Mouse {
             return .{ .col = col, .row = row, .kind = kind, .button = .left };
@@ -1089,11 +1091,11 @@ test "Ctrl+O viewer opens at the end with every cell expanded; Home shows the ro
     const a = ar.allocator();
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     const output = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\nTWELVE\n";
-    try ui.update(.{ .user = "run it" });
-    try ui.update(.{ .tool_call = .{ .call_id = "x", .args = .{ .command = "seq 12" } } });
-    try ui.update(.{ .tool_summary = .{ .id = "x", .output = output, .code = 0, .failed = false, .bytes = output.len, .ms = 3 } });
-    try ui.update(.{ .reasoning_done = "why" });
-    try ui.update(.{ .answer = "LAST-LINE" });
+    try projection.update(&ui, .{ .user = "run it" });
+    try projection.update(&ui, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "seq 12" } } });
+    try projection.update(&ui, .{ .tool_summary = .{ .id = "x", .output = output, .code = 0, .failed = false, .bytes = output.len, .ms = 3 } });
+    try projection.update(&ui, .{ .reasoning_done = "why" });
+    try projection.update(&ui, .{ .answer = "LAST-LINE" });
     const pal = ui.palette();
     var o = transcript(&ui);
     const win = try testScreen(a, 40, 12);
@@ -1138,7 +1140,7 @@ test "viewer drag copies the rendered graphemes and y copies the selection again
     const a = ar.allocator();
     const proto = @import("term_proto");
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
-    try ui.update(.{ .answer = "alpha 界 beta\nsecond" });
+    try projection.update(&ui, .{ .answer = "alpha 界 beta\nsecond" });
     var o = transcript(&ui);
     const win = try testScreen(a, 30, 8);
     try o.render(&ui, a, win, ui.palette());
@@ -1675,14 +1677,14 @@ test "Progress pages forward once until the window it asked for arrives" {
     var ui: View = .{ .a = ar.allocator(), .io = t.io, .host = "local", .model = "m", .effort = "low" };
     var rows: [150]rt.TaskView = undefined;
     for (&rows, 0..) |*task, i| task.* = .{ .slot = @intCast(i), .id = .{ .epoch = 1, .call = 1, .op = @intCast(i + 1) }, .state = .running, .timeout_s = 60 };
-    try ui.setTasks(.{ .rows = rows[0..100], .total = 150, .next = 100, .version = 1 });
+    try task_view.setTasks(&ui, .{ .rows = rows[0..100], .total = 150, .next = 100, .version = 1 });
     var o = progressView(&ui);
     o.progress.at_end = true;
     for (0..3) |_| _ = try o.key(&ui, .{ .codepoint = v.Key.page_down }, false);
     try t.expectEqual(1, o.progress.depth);
     try t.expectEqual(100, ui.task_cursor);
     // The window arrives; PgUp at its top goes back to the first.
-    try ui.setTasks(.{ .cursor = 100, .rows = rows[100..150], .total = 150, .version = 1 });
+    try task_view.setTasks(&ui, .{ .cursor = 100, .rows = rows[100..150], .total = 150, .version = 1 });
     _ = try o.key(&ui, .{ .codepoint = v.Key.page_up }, false);
     try t.expectEqual(0, o.progress.depth);
     try t.expectEqual(0, ui.task_cursor);
@@ -1690,7 +1692,7 @@ test "Progress pages forward once until the window it asked for arrives" {
 
 test "ListCursor pins long selections and clamps detached pages after shrinking" {
     const t = std.testing;
-    const Cursor = @import("list_cursor.zig");
+    const Cursor = @import("../list_cursor.zig");
     var list: Cursor = .{ .page = 3 };
     list.fit(20, 4, 11);
     try t.expectEqual(4, list.top);
@@ -1710,7 +1712,7 @@ test "ListCursor pins long selections and clamps detached pages after shrinking"
 
 test "LineInput keeps whole graphemes, rejects broken fields and filters pasted find text" {
     const t = std.testing;
-    var line: @import("line_input.zig").LineInput(5) = .{};
+    var line: @import("../line_input.zig").LineInput(5) = .{};
     line.set("ae\u{301}");
     try t.expect(!line.typeKey(.{ .codepoint = '界' }, false));
     try t.expectEqualStrings("ae\u{301}", line.text());
@@ -1762,7 +1764,7 @@ test "Overlay consumes Esc in a log filter before switching to a bookmarked comm
     const t = std.testing;
     var ui: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     defer ui.deinit();
-    try ui.update(.{ .tool_call = .{ .call_id = "one", .args = .{ .command = "printf x" } } });
+    try projection.update(&ui, .{ .tool_call = .{ .call_id = "one", .args = .{ .command = "printf x" } } });
     var o: O = .{ .logs = .{} };
     defer o.deinit(t.allocator);
     try lookup(&o, &ui, "printf");

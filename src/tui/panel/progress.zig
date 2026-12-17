@@ -4,15 +4,17 @@
 //! Everything draws through ui.zig.
 
 const std = @import("std");
-const ListCursor = @import("list_cursor.zig");
+const ListCursor = @import("../list_cursor.zig");
 const v = @import("vaxis");
 const m = @import("hanu_model");
-const theme = @import("theme.zig");
-const kit = @import("ui.zig");
-const Doc = @import("render_text.zig");
-const View = @import("view.zig");
-const Todo = @import("todo.zig");
-const cells = @import("cells.zig");
+const theme = @import("../theme.zig");
+const kit = @import("../ui.zig");
+const Doc = @import("../render_text.zig");
+const history = @import("../transcript.zig");
+const task_view = @import("../tasks_view.zig");
+const View = @import("../view.zig");
+const Todo = @import("../todo.zig");
+const cells = @import("../cells.zig");
 const A = std.mem.Allocator;
 const mem = std.mem;
 const Progress = @This();
@@ -107,7 +109,7 @@ pub fn lines(a: A, ui: *const View, now: i64) !Lines {
         const command = mem.sliceTo(&task.command, 0);
         try list.append(a, .{
             .id = try task.id.text(a),
-            .title = try Doc.single(a, if (command.len != 0) command else ui.taskTitle(task.id) orelse ""),
+            .title = try Doc.single(a, if (command.len != 0) command else task_view.taskTitle(ui, task.id) orelse ""),
             .state = state,
             .word = word,
             .elapsed = if (task.start_ms) |start| @intCast(@max(0, now - start)) else null,
@@ -118,14 +120,14 @@ pub fn lines(a: A, ui: *const View, now: i64) !Lines {
     for (ui.blocks.items) |*b| {
         if (b.kind != .background or b.id.len == 0) continue;
         const id = m.task.Id.parse(b.id) catch continue;
-        if (ui.findTask(id) != null) continue;
+        if (task_view.findTask(ui, id) != null) continue;
         if (b.state != .failed) {
             done += 1;
             continue;
         }
         try list.append(a, .{
             .id = b.id,
-            .title = try Doc.single(a, ui.taskTitle(id) orelse ""),
+            .title = try Doc.single(a, task_view.taskTitle(ui, id) orelse ""),
             .state = .failed,
             .word = if (b.code) |code| try a.print("exit {d}", .{code}) else "failed",
             .elapsed = b.ms,
@@ -142,8 +144,8 @@ pub fn lines(a: A, ui: *const View, now: i64) !Lines {
 /// result's facts once there is one, never the slot's next occupant.
 fn finished(a: A, ui: *const View, id: []const u8) !Line {
     const task = m.task.Id.parse(id) catch null;
-    const title = if (task) |t| ui.taskTitle(t) orelse "" else "";
-    const result = if (task) |t| ui.settled(t) else null;
+    const title = if (task) |t| task_view.taskTitle(ui, t) orelse "" else "";
+    const result = if (task) |t| task_view.settled(ui, t) else null;
     return .{ .id = try a.dupe(u8, id), .title = try Doc.single(a, title), .state = .done, .word = "done", .task = task, .facts = if (result) |b| b.bg else null };
 }
 
@@ -304,9 +306,9 @@ fn planItem(pal: *const theme.Palette, a: A, w: v.Window, y: u16, c: Cols, todo:
 /// A task's archive facts on the row under its own, from column `x`; on a
 /// narrow window a cut or failure keeps its labels and drops the counts.
 fn detail(pal: *const theme.Palette, a: A, w: v.Window, y: u16, x: u16, end: u16, facts: m.task.Progress) !void {
-    const full = try View.archiveText(a, facts, false);
-    const text = if (theme.width(full) > end -| x) try View.archiveText(a, facts, true) else full;
-    _ = pal.write(theme.strip(w, 0, end), y, x, text, .{ .fg = View.archiveColor(pal, facts) });
+    const full = try task_view.archiveText(a, facts, false);
+    const text = if (theme.width(full) > end -| x) try task_view.archiveText(a, facts, true) else full;
+    _ = pal.write(theme.strip(w, 0, end), y, x, text, .{ .fg = task_view.archiveColor(pal, facts) });
 }
 
 fn expanded(p: *const Progress, line: Line) ?*const Todo {
@@ -389,7 +391,7 @@ fn renderFollow(a: A, win: v.Window, ui: *View, line: Line, now: i64) !void {
     const footer = if (win.height >= 3) win.height - 1 else win.height;
     const top: u16 = @min(2, footer);
     const body = kit.panel(win).child(.{ .y_off = top, .height = footer - top });
-    if (line.task) |id| try taskTail(pal, a, body, ui, line, id, now) else try ui.followTail(a, body);
+    if (line.task) |id| try taskTail(pal, a, body, ui, line, id, now) else try history.followTail(ui, a, body);
     if (footer == win.height) return;
     // The state, then the keys like the list's footer.
     const room = kit.panel(win);
@@ -416,7 +418,7 @@ fn taskTail(pal: *const theme.Palette, a: A, w: v.Window, ui: *View, line: Line,
     // put while the observed count and the state keep moving.
     const facts_row: u16 = @intFromBool(line.facts != null and w.height > 2);
     // Decode only the rows that fit.
-    const shown = View.lastRows(try a.alloc([]const u8, w.height - 1 - facts_row), try ui.followTask(a, id, now));
+    const shown = task_view.lastRows(try a.alloc([]const u8, w.height - 1 - facts_row), try task_view.followTask(ui, a, id, now));
     if (shown.len == 0 and w.height > 1) {
         _ = kit.dim(pal, w, 1, 2, kit.glyph.elbow);
         _ = pal.write(w, 1, 5, line.word, .{ .fg = if (line.state == .running) pal.focus else pal.subtle });

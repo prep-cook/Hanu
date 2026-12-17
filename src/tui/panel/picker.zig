@@ -4,16 +4,16 @@ const std = @import("std");
 const v = @import("vaxis");
 const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
-const theme = @import("theme.zig");
-const kit = @import("ui.zig");
-const Doc = @import("render_text.zig");
-const Selection = @import("selection.zig");
-const View = @import("view.zig");
+const theme = @import("../theme.zig");
+const kit = @import("../ui.zig");
+const Doc = @import("../render_text.zig");
+const Selection = @import("../selection.zig");
+const View = @import("../view.zig");
 const A = std.mem.Allocator;
-const command = @import("command.zig");
+const command = @import("../command.zig");
 const Viewer = @import("text_viewer.zig");
 const Find = @import("find.zig");
-const ListCursor = @import("list_cursor.zig");
+const ListCursor = @import("../list_cursor.zig");
 const Picker = @This();
 
 selected: usize = 0,
@@ -156,7 +156,7 @@ pub fn selectionRow(_: *const Picker, _: usize) ?Selection.Row {
     return null;
 }
 
-pub fn mouse(p: *Picker, ui: *View, event: @import("decoder.zig").Mouse) bool {
+pub fn mouse(p: *Picker, ui: *View, event: @import("../decoder.zig").Mouse) bool {
     switch (p.selection.mouse(p, event, std.Io.Clock.awake.now(ui.io).toMilliseconds(), false)) {
         .none => return false,
         .scroll => {

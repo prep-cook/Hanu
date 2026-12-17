@@ -17,7 +17,6 @@ const Capture = struct {
     pages: usize = 0,
     mouse: ?Mouse = null,
     queries: usize = 0,
-    graphics: usize = 0,
     cursor: ?[2]u16 = null,
     last: []const u8 = "",
 
@@ -37,7 +36,6 @@ const Capture = struct {
             .paste_start => s.e.startPaste(),
             .paste_end => try s.e.endPaste(s.a),
             .unbound => s.e.interrupt(),
-            .graphics => s.graphics += 1,
             .cursor_position => |p| s.cursor = .{ p.row, p.col },
         }
     }
@@ -194,16 +192,17 @@ test "composer arrows and deletion preserve combining and ZWJ grapheme boundarie
     try t.expectEqual(e.bytes.items.len, e.cursor);
 }
 
-test "only a complete successful Kitty APC advertises graphics" {
+test "complete, fragmented and overlong APC replies never enter the editor" {
     const t = std.testing;
     var h: Capture = .{ .a = t.allocator };
     defer h.e.deinit(t.allocator);
     var d: Decoder = .{};
     try d.feed(&h, "\x1b_Gi=1;EINVAL\x1b\\\x1b]Gi=1;OK\x07");
-    try t.expectEqual(@as(usize, 0), h.graphics);
     for ("\x1b_Gi=1;OK\x1b\\") |b| try d.feed(&h, &.{b});
-    try t.expectEqual(@as(usize, 1), h.graphics);
-    try t.expectEqual(@as(usize, 0), h.e.bytes.items.len);
+    try d.feed(&h, "\x1b_" ++ @as([1021]u8, @splat('x')) ++ "\x1b");
+    try d.feed(&h, "\\a");
+    try t.expectEqualStrings("a", h.e.bytes.items);
+    try t.expect(h.submits == 0 and h.queries == 0 and h.cursor == null);
 }
 
 test "vertical arrows retain display column across short lines and whole graphemes" {

@@ -45,10 +45,10 @@ Inside `src/headless/`:
 
 Inside `src/tui/`:
 
-- `app.zig` owns the `/usage` workers. `usage.zig` renders the Session meter, Agents ledger and Stats snapshot; only test builds load `usage_test.zig`.
-- `decoder.zig` frames terminal input, including mouse reports, replies and bracketed paste. `editor.zig` owns the draft, history, undo, kill ring and paste tokens.
-- `overlays.zig` dispatches a tagged union. `picker.zig` draws the rewind and log lists. `text_viewer.zig` handles selection, scrolling and search for context details, commands, logs and help, using `find.zig` and `pager.zig` for search and archive windows.
-- `list_cursor.zig` and `line_input.zig` provide allocation-free viewport and single-line editing state. `sessions_scan.zig` scans and filters sessions without libvaxis; `sessions.zig` handles keys, preview and drawing. `progress.zig` follows work by ID.
-- `cells.zig` owns block layout and scroll-anchor measurements. `bash_cell.zig` handles calls and groups, and `turn_files.zig` maps changed files to rows. `view.zig` uses these measurements for scrolling and selection. Only painting interns links.
-- `text_units.zig` defines row and text boundaries for raw and Markdown layout. Each locale uses the schema in `i18n/strings.zig`.
-- Only test builds load `input_test.zig`, `overlays_test.zig`, `cells_test.zig`, `sessions_test.zig` and `progress_test.zig`.
+- `app.zig` wires the TTY loop to the runtime. `worker.zig` coordinates turns, controls and observer callbacks. `term.zig` owns signals and terminal modes. `frame.zig` paints the primary region (`region.zig`) and alternate screen. `opener.zig` handles overlay mouse input and link opening.
+- `decoder.zig` frames input. `editor.zig` owns the draft, history, undo, kill ring and paste tokens. `slash.zig` defines the popup and registry; `commands.zig` handles completion and submission.
+- `view.zig` separates shared state from TTY-only `View.ui`. `projection.zig` builds cells from reports and journal replay. `transcript.zig` handles commits, layout, selection and scrolling. `chrome.zig` paints the composer and status lines. `tasks_view.zig` manages the task window, dock and archive tails.
+- `cells.zig` measures blocks and scroll anchors. `bash_cell.zig` groups calls and `turn_files.zig` maps changed files to rows. Only painting interns links. `text_units.zig` defines text boundaries for raw and Markdown layout. `media.zig` caches local raster previews.
+- `panel_io.zig` manages session and preview reads, usage snapshots, agent ledgers and plan reads. `panel/overlays.zig` dispatches the tagged union. `panel/picker.zig` draws rewind and log lists. `panel/text_viewer.zig` uses `panel/find.zig` for search and `panel/pager.zig` for archive windows.
+- `panel/sessions_scan.zig` scans and filters without libvaxis. `panel/sessions.zig` handles keys, preview and drawing. `panel/progress.zig` follows work by ID. `panel/usage.zig`, `panel/context.zig` and `panel/help.zig` draw the other panels.
+- `list_cursor.zig` and `line_input.zig` provide allocation-free viewport and single-line editing state. Locales share `i18n/strings.zig`. Only tests load sibling `*_test.zig` files, including `app_test.zig`, `view_test.zig`, `markdown_test.zig` and those in `panel/`.

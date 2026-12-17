@@ -376,7 +376,7 @@ fn wrap(d: *Doc, a: A, width: u16) !void {
 pub fn paint(d: *const Doc, pal: *const theme.Palette, w: v.Window, y: u16, row: Row, base: v.Style, links: ?Links) void {
     const s = d.text.items;
     if (d.mode == .markdown) {
-        for (d.parts.items[row.first..][0..row.count]) |part| part.paint(pal, w, y, d.media_cache.graphics, links);
+        for (d.parts.items[row.first..][0..row.count]) |part| part.paint(pal, w, y, links);
         return;
     }
     var lo: usize = 0;

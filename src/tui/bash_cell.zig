@@ -99,7 +99,7 @@ pub fn Bash(comptime C: type) type {
         }
 
         fn collapse(run: []Block, calls: usize, open: bool, fold: Fold) void {
-            if (fold == .expanded or run[0].expanded) return;
+            if (fold == .expanded) return;
             if (calls < 2) {
                 // A later call can still join it and put a group line on top: hold it.
                 run[0].group.open = open;
@@ -132,7 +132,7 @@ pub fn Bash(comptime C: type) type {
         fn bashBody(b: *const Block, c: Ctx) !C.Body {
             var p = try outputBody(b, c);
             // The viewer shows retained output; the archive opens from /logs.
-            if (b.archive != null and b.finished() and viewed(b, c))
+            if (b.archive != null and b.finished() and c.fold == .expanded)
                 p.fold = .{ .text = try c.a.print(kit.glyph.ellipsis ++ " full log · {s} (ctrl+p for logs)", .{try C.bytes(c.a, b.total)}), .style = .{ .fg = c.pal.muted } };
             return p;
         }
@@ -141,7 +141,7 @@ pub fn Bash(comptime C: type) type {
             const pal = c.pal;
             const n = b.lines();
             const quiet: v.Style = .{ .fg = pal.subtle };
-            const fold = if (b.expanded) Fold.expanded else c.fold;
+            const fold = c.fold;
             switch (b.state) {
                 .queued => return .{},
                 .not_started => return .{ .label = .{ .text = "not started", .style = .{ .fg = pal.muted } } },
@@ -219,7 +219,7 @@ pub fn Bash(comptime C: type) type {
 
         /// The live area shows a finished call it cannot commit yet as one row.
         fn compact(b: *const Block, c: Ctx) !?[]const u8 {
-            if (c.fold != .live or b.expanded or !b.finished()) return null;
+            if (c.fold != .live or !b.finished()) return null;
             const what: []const u8 = switch (b.state) {
                 .ok => "exit 0",
                 .failed => if (b.code) |code| try c.a.print("exit {d}", .{code}) else "no exit code",
@@ -264,26 +264,21 @@ pub fn Bash(comptime C: type) type {
         /// Ctrl+O view whenever the title cuts or rewrites the command.
         fn commandShown(b: *const Block, c: Ctx) bool {
             if (b.description.len != 0) return true;
-            return viewed(b, c) and !mem.eql(u8, b.preview.items, b.cmd);
-        }
-
-        /// Shown in full: in the Ctrl+O view, or marked expanded.
-        fn viewed(b: *const Block, c: Ctx) bool {
-            return b.expanded or c.fold == .expanded;
+            return c.fold == .expanded and !mem.eql(u8, b.preview.items, b.cmd);
         }
 
         /// Rows of the command under the title: the first three, all in the Ctrl+O view.
         fn commandRows(b: *const Block, c: Ctx) usize {
             if (!commandShown(b, c)) return 0;
             const n = C.docLines(&b.cmd_doc);
-            return if (viewed(b, c)) n else @min(n, cmd_lines);
+            return if (c.fold == .expanded) n else @min(n, cmd_lines);
         }
 
         pub fn rows(b: *const Block, c: Ctx, header: usize) !usize {
             return switch (b.group.role) {
                 .hidden => 0,
                 .head, .member => groupTop(b) + (try stepBody(b, c)).count() + @intFromBool(b.group.last),
-                .none => if (try compact(b, c) != null or (b.state == .queued and !viewed(b, c))) 1 else header + commandRows(b, c) + (try bashBody(b, c)).count() + 1,
+                .none => if (try compact(b, c) != null or (b.state == .queued and c.fold != .expanded)) 1 else header + commandRows(b, c) + (try bashBody(b, c)).count() + 1,
             };
         }
 

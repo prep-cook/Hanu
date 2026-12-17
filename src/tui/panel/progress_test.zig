@@ -1,10 +1,12 @@
 const std = @import("std");
 const v = @import("vaxis");
 const m = @import("hanu_model");
-const theme = @import("theme.zig");
-const kit = @import("ui.zig");
-const View = @import("view.zig");
-const cells = @import("cells.zig");
+const theme = @import("../theme.zig");
+const kit = @import("../ui.zig");
+const projection = @import("../projection.zig");
+const task_view = @import("../tasks_view.zig");
+const View = @import("../view.zig");
+const cells = @import("../cells.zig");
 const A = std.mem.Allocator;
 const mem = std.mem;
 const Progress = @import("progress.zig");
@@ -60,15 +62,15 @@ fn testTasks() [4]rt.TaskView {
 fn testView(a: A) !View {
     var ui: View = .{ .a = a, .io = std.testing.io, .host = "h", .model = "m", .effort = "low" };
     const tasks = testTasks();
-    try ui.setTasks(.{ .rows = &tasks, .total = 4, .unknown = 1 });
-    try ui.update(.{ .user = "split the billing module" });
-    try ui.update(.{ .status = .{ .working = .{} } });
+    try task_view.setTasks(&ui, .{ .rows = &tasks, .total = 4, .unknown = 1 });
+    try projection.update(&ui, .{ .user = "split the billing module" });
+    try projection.update(&ui, .{ .status = .{ .working = .{} } });
     ui.began = 0;
     ui.budget.usage.cost_microusd = 1_420_000;
-    try ui.setTodo("- [>] read the old exporter\n- [ ] write exporter tests\n- [ ] implement\n", 0);
-    try ui.setTodo("- [x] read the old exporter\n- [>] write exporter tests\n- [ ] implement\n", 50_000);
+    try ui.todo.update(ui.a, "- [>] read the old exporter\n- [ ] write exporter tests\n- [ ] implement\n", 0);
+    try ui.todo.update(ui.a, "- [x] read the old exporter\n- [>] write exporter tests\n- [ ] implement\n", 50_000);
     // Finished tasks: one failed, two fine.
-    for ([_]struct { []const u8, ?u8 }{ .{ "bg-3-1-1", 0 }, .{ "bg-3-1-2", 1 }, .{ "bg-3-1-3", 0 } }) |r| try ui.update(.{ .background_result = .{
+    for ([_]struct { []const u8, ?u8 }{ .{ "bg-3-1-1", 0 }, .{ "bg-3-1-2", 1 }, .{ "bg-3-1-3", 0 } }) |r| try projection.update(&ui, .{ .background_result = .{
         .id = r[0],
         .origin_head = @fromBackingInt(@intCast(1)),
         .branch_ref = "",
@@ -238,7 +240,7 @@ test "progress scrolls an expanded plan longer than the window to its last item"
     var ui = try testView(a);
     var plan: std.ArrayList(u8) = .empty;
     for (0..20) |i| try plan.print(a, "- [{s}] step {d}\n", .{ if (i == 0) ">" else " ", i + 1 });
-    try ui.setTodo(plan.items, 60_000);
+    try ui.todo.update(ui.a, plan.items, 60_000);
     const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
     var p: Progress = .{};
     _ = p.key(.{ .codepoint = v.Key.enter }, &ids, null);
@@ -257,8 +259,8 @@ test "progress follow: o follows the selected line, [ ] move between lines, esc 
     defer ar.deinit();
     const a = ar.allocator();
     var ui = try testView(a);
-    try ui.update(.{ .tool_call = .{ .call_id = "c1", .args = .{ .command = "zig build test --test-filter export" } } });
-    try ui.update(.{ .tool_started = "c1" });
+    try projection.update(&ui, .{ .tool_call = .{ .call_id = "c1", .args = .{ .command = "zig build test --test-filter export" } } });
+    try projection.update(&ui, .{ .tool_started = "c1" });
     const all = try lines(a, &ui, 110_000);
     const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
     var p: Progress = .{};
@@ -320,7 +322,7 @@ test "progress pages past 100 tasks and keeps its selection by full ID while out
     var rows: [150]rt.TaskView = undefined;
     manyTasks(&rows);
     var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
-    try ui.setTasks(.{ .rows = rows[0..100], .total = 150, .next = 100, .version = 1 });
+    try task_view.setTasks(&ui, .{ .rows = rows[0..100], .total = 150, .next = 100, .version = 1 });
     const w = try testWindow(a, 80, 24);
     var p: Progress = .{};
     try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
@@ -335,7 +337,7 @@ test "progress pages past 100 tasks and keeps its selection by full ID while out
     }
     try press(&p, a, &ui, v.Key.page_down);
     try t.expectEqual(100, ui.task_cursor);
-    try ui.setTasks(.{ .cursor = 100, .rows = rows[100..150], .total = 150, .version = 1 });
+    try task_view.setTasks(&ui, .{ .cursor = 100, .rows = rows[100..150], .total = 150, .version = 1 });
     try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
     const back = (try screenRows(a, w))[23];
     try t.expect(mem.find(u8, back, "pgup back 100") != null);
@@ -353,7 +355,7 @@ test "progress pages past 100 tasks and keeps its selection by full ID while out
     var window: [49]rt.TaskView = undefined;
     @memcpy(window[0..10], rows[100..110]);
     @memcpy(window[10..], rows[111..150]);
-    try ui.setTasks(.{ .cursor = 100, .rows = &window, .total = 149, .version = 2 });
+    try task_view.setTasks(&ui, .{ .cursor = 100, .rows = &window, .total = 149, .version = 2 });
     try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
     try t.expect(p.current.?.is(name));
     try t.expectEqualStrings(name, (try lines(a, &ui, 1000)).list[p.selected].id);
@@ -363,8 +365,8 @@ test "progress pages past 100 tasks and keeps its selection by full ID while out
     window[18] = rows[119];
     window[18].id = .{ .epoch = 5, .call = 9, .op = 1 };
     window[18].progress = .{};
-    try ui.setTasks(.{ .cursor = 100, .rows = &window, .total = 149, .version = 3 });
-    try ui.update(.{ .background_result = .{
+    try task_view.setTasks(&ui, .{ .cursor = 100, .rows = &window, .total = 149, .version = 3 });
+    try projection.update(&ui, .{ .background_result = .{
         .id = try selected.text(a),
         .origin_head = @fromBackingInt(@intCast(1)),
         .branch_ref = "",
@@ -402,7 +404,7 @@ test "progress shows each task's archive facts under its row, briefly on a narro
     rows[0].progress = .{ .observed_bytes = 20, .saved_bytes = 9, .cut = .archive_max, .cut_offset = 9, .archive_error = .sync, .log_incomplete = true };
     rows[1].progress = .{ .observed_bytes = 4, .saved_bytes = 4, .archive_error = .sync, .log_incomplete = true };
     var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
-    try ui.setTasks(.{ .rows = &rows, .total = 2, .version = 1 });
+    try task_view.setTasks(&ui, .{ .rows = &rows, .total = 2, .version = 1 });
     for ([_]u16{ 120, 60 }, [2][2][]const u8{
         .{ "saved 9/20 B · cut archive_max at byte 9 · archive I/O failure: sync (incomplete)", "saved 4/4 B · archive I/O failure: sync (incomplete)" },
         .{ "cut archive_max@9 · I/O failure: sync", "I/O failure: sync" },

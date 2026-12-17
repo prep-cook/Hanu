@@ -2,15 +2,15 @@
 
 const std = @import("std");
 const v = @import("vaxis");
-const Doc = @import("render_text.zig");
+const Doc = @import("../render_text.zig");
 const Archive = @import("pager.zig");
-const theme = @import("theme.zig");
-const i18n = @import("i18n.zig");
+const theme = @import("../theme.zig");
+const i18n = @import("../i18n.zig");
 const A = std.mem.Allocator;
 const Find = @This();
 const mem = std.mem;
 
-const Line = @import("line_input.zig").LineInput(256);
+const Line = @import("../line_input.zig").LineInput(256);
 pub const Query = struct {
     line: Line = .{},
     exact: bool = false,
