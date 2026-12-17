@@ -12,12 +12,9 @@ const A = std.mem.Allocator;
 const Text = []const u8;
 const task = m.task;
 
-pub fn bit(i: usize) u4 {
-    return @as(u4, 1) << @intCast(i);
-}
-
 /// A bounded owner snapshot, independent of the slot arena and the current Meta.
 pub const TaskView = struct {
+    slot: u32 = 0,
     id: task.Id,
     state: enum { staged, running, ready, cancel_requested, unknown },
     cancel_staged: bool = false,
@@ -52,54 +49,168 @@ pub fn singleLine(dest: []u8, cmd: Text) void {
     }
 }
 
+fn less(_: void, x: u32, y: u32) std.math.Order {
+    return std.math.order(x, y);
+}
+
+fn compare(x: u32, y: u32) std.math.Order {
+    return std.math.order(x, y);
+}
+
+/// Only the owner mutates this index. Hash-table growth never moves a worker.
+pub const Set = struct {
+    const Entry = struct { run: ?*Slot, id: task.Id, timeout_s: u32 };
+    a: A,
+    entries: std.AutoHashMapUnmanaged(u32, Entry) = .empty,
+    ids: std.AutoHashMapUnmanaged(task.Id, u32) = .empty,
+    order: std.ArrayList(u32) = .empty,
+    holes: std.PriorityQueue(u32, void, less) = .empty,
+    high: u32 = 0,
+    unknown: usize = 0,
+    joined: usize = 0,
+    version: u64 = 1,
+
+    pub fn restore(a: A, pending: []const Store.PendingBg) !Set {
+        var set: Set = .{ .a = a };
+        errdefer set.deinit();
+        for (pending) |p| {
+            try set.entries.put(a, p.slot, .{ .run = null, .id = try task.Id.parse(p.id), .timeout_s = p.timeout_s });
+            try set.order.append(a, p.slot);
+        }
+        std.mem.sort(u32, set.order.items, {}, std.sort.asc(u32));
+        set.unknown = pending.len;
+        return set;
+    }
+
+    pub fn deinit(set: *Set) void {
+        var it = set.entries.valueIterator();
+        while (it.next()) |e| if (e.run) |s| {
+            s.free();
+            set.a.destroy(s);
+        };
+        set.entries.deinit(set.a);
+        set.ids.deinit(set.a);
+        set.order.deinit(set.a);
+        set.holes.deinit(set.a);
+        set.* = .{ .a = set.a, .version = set.version + 1 };
+    }
+
+    pub fn get(set: *const Set, i: u32) ?*Slot {
+        return (set.entries.get(i) orelse return null).run;
+    }
+
+    pub fn lower(set: *const Set, i: u32) usize {
+        return std.sort.lowerBound(u32, set.order.items, i, compare);
+    }
+
+    pub fn add(set: *Set, store: *Store, op: task.Op, shell: m.ShellSnapshot, cwd: Text) !u32 {
+        if (set.unknown != 0) return error.EffectsUnknown;
+        const i = set.holes.peek() orelse set.high;
+        if (i >= task.capacity) return error.TaskLimit;
+        const id = try task.Id.parse(op.id);
+        if (set.ids.contains(id)) return error.InvalidTask;
+        // Retirement, including rollback after a failed commit, cannot allocate.
+        try set.holes.ensureTotalCapacity(set.a, i + 1);
+        try set.order.ensureUnusedCapacity(set.a, 1);
+        try set.entries.ensureUnusedCapacity(set.a, 1);
+        try set.ids.ensureUnusedCapacity(set.a, 1);
+        const s = try set.a.create(Slot);
+        errdefer set.a.destroy(s);
+        s.* = .{};
+        try s.prepare(store, op, shell, cwd);
+        if (set.holes.pop() == null) set.high += 1;
+        set.entries.putAssumeCapacityNoClobber(i, .{ .run = s, .id = id, .timeout_s = s.spec.timeout_s });
+        set.ids.putAssumeCapacityNoClobber(id, i);
+        set.order.insertAssumeCapacity(set.lower(i), i);
+        set.version += 1;
+        return i;
+    }
+
+    pub fn release(set: *Set, i: u32, lost: bool) void {
+        const e = set.entries.getPtr(i).?;
+        const s = e.run.?;
+        if (s.phase == .joined) set.joined -= 1;
+        _ = set.ids.remove(e.id);
+        s.free();
+        set.a.destroy(s);
+        set.version += 1;
+        if (lost) {
+            e.run = null;
+            set.unknown += 1;
+        } else {
+            _ = set.entries.remove(i);
+            set.holes.push(set.a, i) catch unreachable;
+        }
+    }
+
+    /// Compact once per settlement, not once per worker.
+    pub fn compact(set: *Set) void {
+        if (set.entries.count() == 0) return set.deinit();
+        var n: usize = 0;
+        for (set.order.items) |i| if (set.entries.contains(i)) {
+            set.order.items[n] = i;
+            n += 1;
+        };
+        set.order.items.len = n;
+    }
+};
+
 pub const Plan = struct {
-    reserved: u4 = 0,
-    cancel: u4 = 0,
+    reserved: std.ArrayList(u32) = .empty,
+    cancel: std.ArrayList(u32) = .empty,
     remaining: u8 = task.max_batch,
     inhibit: bool = false,
 
-    pub fn discard(p: *Plan, slots: *[4]Slot) void {
-        for (slots, 0..) |*s, i| if (p.reserved & bit(i) != 0) s.free();
-        p.reserved = 0;
-        p.cancel = 0;
+    pub fn discard(p: *Plan, set: *Set) void {
+        for (p.reserved.items) |i| set.release(i, false);
+        if (p.reserved.items.len != 0) set.compact();
+        if (p.cancel.items.len != 0) set.version += 1;
+        p.reserved.deinit(set.a);
+        p.cancel.deinit(set.a);
+        p.reserved = .empty;
+        p.cancel = .empty;
     }
 
-    pub fn revoke(p: *Plan, s: *Slot, i: usize) void {
-        std.debug.assert(s.phase == .reserved);
-        s.free();
-        p.reserved &= ~bit(i);
+    pub fn revoke(p: *Plan, set: *Set, i: u32) void {
+        const index = std.mem.findScalar(u32, p.reserved.items, i).?;
+        _ = p.reserved.orderedRemove(index);
+        set.release(i, false);
+        _ = set.order.orderedRemove(set.lower(i));
+        if (set.entries.count() == 0) set.deinit();
     }
 
-    pub fn delta(p: Plan, slots: *[4]Slot, buf: *[4]Store.Registration) Store.Delta {
-        var n: usize = 0;
-        for (slots, 0..) |*s, i| if (p.reserved & bit(i) != 0) {
-            buf[n] = .{
-                .slot = @intCast(i),
-                .id = s.id,
-                .timeout_s = s.spec.timeout_s,
-                .command_hash = m.BlobHash.of(s.spec.command),
-            };
-            n += 1;
-        };
-        return .{ .cancel = p.cancel, .new = buf[0..n] };
+    pub fn delta(p: *Plan, a: A, set: *Set) !Store.Delta {
+        const buf = try a.alloc(Store.Registration, p.reserved.items.len);
+        for (p.reserved.items, buf) |i, *dst| {
+            const s = set.get(i).?;
+            dst.* = .{ .slot = i, .id = s.id, .timeout_s = s.spec.timeout_s, .command_hash = m.BlobHash.of(s.spec.command) };
+        }
+        return .{ .cancel = p.cancel.items, .new = buf };
     }
 
-    /// Replace only this call's net changes. An older staged slot removed by a
-    /// human while Bash ran cannot be recreated from an old state snapshot.
-    pub fn accept(p: *Plan, slots: *[4]Slot, store: *Store, accepted: Store.Handoff.Accepted, shell: m.ShellSnapshot, cwd: Text) !void {
+    /// Apply only operations issued in this call. Human revocations made while
+    /// Bash ran take precedence over the stale state in its handoff.
+    pub fn accept(p: *Plan, set: *Set, store: *Store, accepted: Store.Handoff.Accepted, shell: m.ShellSnapshot, cwd: Text) !void {
         if (p.inhibit) return;
         p.remaining -= @intCast(accepted.ops.len);
-        for (accepted.table.slots, slots, 0..) |entry, *s, i| {
-            if (s.phase == .reserved and (entry == null or !std.mem.eql(u8, s.id, entry.?.id))) p.revoke(s, i);
-            const item = entry orelse continue;
-            if (item.state == .cancel_requested) p.cancel |= bit(i);
-            if (item.state != .staged or s.phase != .free) continue;
-            for (accepted.ops) |op| if (op.op == .watch and std.mem.eql(u8, op.id, item.id)) {
-                try s.prepare(store, op, shell, cwd);
-                p.reserved |= bit(i);
-                break;
-            };
-        }
+        try p.reserved.ensureUnusedCapacity(set.a, accepted.ops.len);
+        try p.cancel.ensureUnusedCapacity(set.a, accepted.ops.len);
+        for (accepted.ops) |op| switch (op.op) {
+            .watch => {
+                if (accepted.table.find(op.id) == null) continue;
+                p.reserved.appendAssumeCapacity(try set.add(store, op, shell, cwd));
+            },
+            .cancel => {
+                const i = set.ids.get(try task.Id.parse(op.id)) orelse continue;
+                const s = set.get(i).?;
+                if (s.phase == .reserved) {
+                    p.revoke(set, i);
+                } else if (std.mem.findScalar(u32, p.cancel.items, i) == null) {
+                    p.cancel.appendAssumeCapacity(i);
+                    set.version += 1;
+                }
+            },
+        };
     }
 };
 

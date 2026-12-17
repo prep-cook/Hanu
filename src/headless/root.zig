@@ -1334,8 +1334,8 @@ fn leaveUnknownEffects(dir: Io.Dir, env: *const std.process.Environ.Map) !void {
     var r = try rt.init(t.allocator, t.io, dir, env, "/", test_effects_opts, false, .{});
     defer r.deinit();
     try rt.testWatches(&r, &.{"never expose this command"});
-    r.slots[0].awaitWorker();
-    r.slots[0].result = null;
+    r.slots.get(0).?.awaitWorker();
+    r.slots.get(0).?.result = null;
     try t.expectError(error.EffectsUnknown, r.drainBackground());
 }
 
