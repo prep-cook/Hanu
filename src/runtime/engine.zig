@@ -508,6 +508,8 @@ pub fn post(r: *Runtime, c: Command) !void {
 fn command(r: *Runtime, c: Command) !void {
     switch (c) {
         .bg => |op| try r.backgroundCommand(op),
+        // Explicit pages must not suppress the next versioned refresh of the first window.
+        .task_window => |cursor| if (r.observer.tasks) |f| f(r.observer.ptr.?, r.taskWindow(cursor)),
         .inspect => |kind| try r.report(.{ .inspect = kind }),
         .ack_effects => {
             if (r.session.unknown()) {
@@ -764,6 +766,7 @@ fn wait(r: *Runtime, key: Mail.Key, k: Mail.Kind, f: *Io.Future(void)) anyerror!
                     error.NotCommittedBoundary, error.TaskUnavailable => try r.report(.{ .diagnostic = @errorName(err) }),
                     else => return err,
                 };
+                if (cmd == .task_window) continue;
                 if (r.target != null and k != .exec) f.cancel(r.io);
                 if (k == .timer and !r.link.opts.policy.enabled) {
                     r.fence.invalidate();
@@ -4604,6 +4607,101 @@ test "a burst of 257 reverse completions does not occupy mail or repeat a ready 
     try t.expectEqual(257, q.watermark(t.io));
     try t.expectEqual(0, q.len);
     try t.expect((try q.take(t.io, .model, false)).data == .background_ready);
+}
+
+test "task window requests coalesce at the latest cursor before checking capacity" {
+    const t = std.testing;
+    var q: Mail = .{};
+    const key: Mail.Key = .{ .epoch = .initial, .attempt = 0 };
+    for ([_]u32{ 100, 100, 200 }) |cursor| {
+        try q.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .{ .task_window = cursor } } });
+    }
+    try t.expectEqual(1, q.len);
+    try t.expectEqual(200, q.items[0].data.command.task_window);
+    for (0..251) |_| try q.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .{ .retry = null } } });
+    try q.post(t.io, t.allocator, .{ .key = key, .data = .{ .command = .{ .task_window = 0 } } });
+    try t.expectEqual(252, q.len);
+    try t.expectEqual(0, q.items[0].data.command.task_window);
+}
+
+test "task window requests notify while idle and during a silent exec without changing the turn" {
+    const t = std.testing;
+    const Trace = struct {
+        delivered: Io.Event = .unset,
+        before_end: bool = false,
+        windows: usize = 0,
+        reports: usize = 0,
+        version: u64 = 0,
+        cursor: u32 = 0,
+        first: ?u32 = null,
+
+        fn observe(ptr: *anyopaque, view: TaskViews) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.windows += 1;
+            self.version = view.version;
+            self.cursor = view.cursor;
+            self.first = if (view.rows.len == 0) null else view.rows[0].slot;
+            if (view.cursor == 1) self.delivered.set(t.io);
+        }
+
+        fn receive(ptr: *anyopaque, _: Report) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.reports += 1;
+        }
+
+        fn silent(self: *@This(), pub_: Publish) void {
+            defer pub_.end(.exec);
+            pub_.rt.post(.{ .task_window = 1 }) catch return;
+            // Only the requested window can release the worker before the timeout.
+            self.delivered.waitTimeout(t.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch return;
+            self.before_end = true;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var trace: Trace = .{};
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{ .ptr = &trace, .tasks = Trace.observe, .receive = Trace.receive });
+    defer r.deinit();
+    for ([_][]const u8{ "bg-2-1-1", "bg-2-2-1" }) |id| {
+        _ = try r.slots.add(&r.session, .{ .op = .watch, .id = id, .command = "true", .timeout_s = 5 }, .{ .cwd = "/" }, "/");
+    }
+    r.refreshTasks();
+    const version = trace.version;
+    const bytes = try r.session.journal.length(t.io);
+    try r.post(.{ .task_window = 0 });
+    try r.drainCommands();
+    try t.expectEqual(2, trace.windows);
+    try t.expectEqual(version, trace.version);
+    try t.expectEqual(0, trace.first.?);
+    try t.expectEqual(bytes, try r.session.journal.length(t.io));
+
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const g = try r.session.begin(ar.allocator(), .human);
+    defer r.session.releaseGuard(g);
+    const key: Mail.Key = .{ .epoch = r.epoch, .attempt = 1 };
+    const active_bytes = try r.session.journal.length(t.io);
+    for ([_]bool{ false, true }) |joining| {
+        const windows = trace.windows;
+        if (joining) {
+            try r.command(.cancel);
+            try r.post(.{ .retry = false });
+            trace.delivered.reset();
+            trace.before_end = false;
+        }
+        var f = try t.io.concurrent(Trace.silent, .{ &trace, Publish{ .rt = &r, .key = key } });
+        _ = try r.wait(key, .exec, &f);
+        try t.expect(trace.before_end);
+        try t.expectEqual(windows + 1, trace.windows);
+        try t.expectEqual(version, trace.version);
+        try t.expectEqual(1, trace.cursor);
+        try t.expectEqual(1, trace.first.?);
+        try t.expectEqual(0, trace.reports);
+        try t.expectEqual(active_bytes, try r.session.journal.length(t.io));
+        try t.expect(r.session.active and r.steered == 0);
+    }
+    try t.expect(r.queue.len == 1 and r.queue.items[0].data.command == .retry);
 }
 
 test "observer windows stop at 100 and keep sparse tasks ordered on reuse" {

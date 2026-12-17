@@ -20,6 +20,7 @@ pub const Input = struct {
 
 pub const Command = union(enum) {
     bg: Background,
+    task_window: u32,
     cancel,
     clear,
     segment,
@@ -112,11 +113,24 @@ fn remove(q: *Q, i: usize) Event {
     return e;
 }
 
+fn windowIndex(q: *const Q) ?usize {
+    for (q.items[0..q.len], 0..) |e, i| {
+        if (e.data == .command and e.data.command == .task_window) return i;
+    }
+    return null;
+}
+
 pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
     var e = in;
     if (e.data == .preview and q.len >= 248) return;
+    if (e.data == .command and e.data.command == .task_window) {
+        if (q.windowIndex()) |i| {
+            q.items[i].data.command = e.data.command;
+            return;
+        }
+    }
     if (e.data == .command and !urgent(e) and q.len >= 252) return error.QueueFull;
     // Reserve two slots for joined workers. Keep distinct commands in arrival order:
     // e.g. a branch followed by a rewind must create the branch before moving it.
@@ -344,9 +358,12 @@ pub fn take(q: *Q, io: Io, want: Kind, joining: bool) !Event {
             .ended => |k| if (k == want) return q.remove(i),
             .wake => if (want == .timer) return q.remove(i),
         };
-        // During join, prefer an existing terminal event over the edge. No
-        // controls may run, but a long reap must not freeze the task view.
-        if (joining) if (q.edgeLocked()) |e| return e;
+        // During join, prefer terminal events and defer controls. A long
+        // reap must still serve task pages and background readiness.
+        if (joining) {
+            if (q.edgeLocked()) |e| return e;
+            if (q.windowIndex()) |i| return q.remove(i);
+        }
         try q.ready.wait(io, &q.mutex);
     }
 }
