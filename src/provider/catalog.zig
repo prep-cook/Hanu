@@ -161,9 +161,11 @@ pub fn validId(id: Text) bool {
     return true;
 }
 
-fn text(a: A, v: V, key: Text, max: usize) !?Text {
+const Secrets = @import("common.zig").Secrets;
+
+fn text(a: A, v: V, secrets: Secrets, max: usize) !?Text {
     if (v == .null) return null;
-    if (v != .string or !clean(v.string, max) or std.mem.find(u8, v.string, key) != null) return error.InvalidField;
+    if (v != .string or !clean(v.string, max) or secrets.reflected(v.string)) return error.InvalidField;
     return try a.dupe(u8, v.string);
 }
 
@@ -176,12 +178,13 @@ fn unsigned(v: V) !?u64 {
 }
 
 fn model(a: A, v: V, auth: GatewayAuth) !Model {
-    const id = try text(a, field(v, "id"), auth.key, 256) orelse return error.MissingId;
+    const secrets: Secrets = .{ .key = auth.key, .headers = auth.headers };
+    const id = try text(a, field(v, "id"), secrets, 256) orelse return error.MissingId;
     if (!validId(id)) return error.InvalidId;
     return .{
         .id = id,
-        .object = try text(a, field(v, "object"), auth.key, 64),
-        .owned_by = try text(a, field(v, "owned_by"), auth.key, 256),
+        .object = try text(a, field(v, "object"), secrets, 64),
+        .owned_by = try text(a, field(v, "owned_by"), secrets, 256),
         .created = try unsigned(field(v, "created")),
         .max_input_tokens = if (auth.api == .messages) try unsigned(field(v, "max_input_tokens")) else null,
         .max_tokens = if (auth.api == .messages) try unsigned(field(v, "max_tokens")) else null,
@@ -223,19 +226,19 @@ fn object(v: V, name: Text) !V {
     return if (child == .null or child == .object) child else error.InvalidField;
 }
 
-fn variant(a: A, v: V, key: Text) !Variant {
+fn variant(a: A, v: V, secrets: Secrets) !Variant {
     const eval = try object(v, "evaluations");
     const pricing = try object(v, "pricing");
     const perf = try object(v, "performance_v3");
     const cost = try object(try object(v, "artificial_analysis_intelligence_index_cost"), "cost_per_task");
-    const slug = try text(a, field(v, "slug"), key, 192) orelse return error.MissingSlug;
-    const name = try text(a, field(v, "name"), key, 512) orelse return error.MissingName;
+    const slug = try text(a, field(v, "slug"), secrets, 192) orelse return error.MissingSlug;
+    const name = try text(a, field(v, "name"), secrets, 512) orelse return error.MissingName;
     if (slug.len == 0 or name.len == 0) return error.InvalidVariant;
     return .{
         .slug = slug,
         .name = name,
-        .creator = try text(a, field(try object(v, "model_creator"), "name"), key, 256),
-        .release_date = try text(a, field(v, "release_date"), key, 64),
+        .creator = try text(a, field(try object(v, "model_creator"), "name"), secrets, 256),
+        .release_date = try text(a, field(v, "release_date"), secrets, 64),
         .iq = try number(field(eval, "artificial_analysis_intelligence_index")),
         .engineering = try number(field(eval, "artificial_analysis_engineering_index")),
         .coding = try number(field(eval, "artificial_analysis_coding_index")),
@@ -296,7 +299,7 @@ pub fn artificialAnalysis(a: A, io: Io, url: Text, key: Text, user_agent: Text, 
         if (data != .array or data.array.items.len == 0 or data.array.items.len > size) return error.InvalidPage;
         // Some proxies repeat page 1 with updated pagination. Do not publish a partial dataset.
         const start = variants.items.len;
-        for (data.array.items) |v| try variants.append(a, try variant(a, v, key));
+        for (data.array.items) |v| try variants.append(a, try variant(a, v, .{ .key = key }));
         const digest = &page_digests[page - 1];
         std.crypto.hash.sha2.Sha256.hash(try std.json.Stringify.valueAlloc(tmp, variants.items[start..], .{}), digest, .{});
         for (page_digests[0 .. page - 1]) |prior| if (eq(u8, &prior, digest)) return error.RepeatedPage;

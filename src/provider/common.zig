@@ -57,25 +57,48 @@ pub const FailureCode = enum {
     previous_response_not_found,
 };
 
+/// Borrowed only for the lifetime of a request. Never copy these into Failure.
+pub const Secrets = struct {
+    key: []const u8 = "",
+    headers: []const std.http.Header = &.{},
+
+    fn prefix(secrets: Secrets, text: []const u8) usize {
+        // A short header can be a prefix of another value or of the key.
+        var len: usize = if (std.mem.startsWith(u8, text, secrets.key)) secrets.key.len else 0;
+        for (secrets.headers) |h| {
+            if (h.value.len > len and std.mem.startsWith(u8, text, h.value)) len = h.value.len;
+        }
+        return len;
+    }
+
+    pub fn reflected(secrets: Secrets, text: []const u8) bool {
+        if (secrets.key.len != 0 and std.mem.find(u8, text, secrets.key) != null) return true;
+        for (secrets.headers) |h| {
+            if (h.value.len != 0 and std.mem.find(u8, text, h.value) != null) return true;
+        }
+        return false;
+    }
+};
+
 /// Own the escaped bytes: neither the HTTP arena nor the stream scratch buffer survives a failure.
 pub const Excerpt = struct {
     pub const limit = 200;
     bytes: [limit]u8 = @splat(0),
     len: u8 = 0,
 
-    pub fn fromBody(a: A, body: []const u8, key: []const u8) Excerpt {
+    pub fn fromBody(a: A, body: []const u8, secrets: Secrets) Excerpt {
         // Keep diagnostics independent of the API-specific retry code parser.
         const root = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .parse_numbers = false, .duplicate_field_behavior = .use_first }) catch {
-            return fromText(body[0 .. std.mem.findAny(u8, body, "\r\n") orelse body.len], key);
+            return fromText(body[0 .. std.mem.findAny(u8, body, "\r\n") orelse body.len], secrets);
         };
         if (root != .object) return .{};
         const fault = root.object.get("error") orelse return .{};
         if (fault != .object) return .{};
-        return fromMessage(fault.object.get("message") orelse .null, key);
+        return fromMessage(fault.object.get("message") orelse .null, secrets);
     }
 
-    pub fn fromMessage(message: std.json.Value, key: []const u8) Excerpt {
-        return if (message == .string) fromText(message.string, key) else .{};
+    pub fn fromMessage(message: std.json.Value, secrets: Secrets) Excerpt {
+        return if (message == .string) fromText(message.string, secrets) else .{};
     }
 
     fn append(result: *Excerpt, part: []const u8) bool {
@@ -85,14 +108,15 @@ pub const Excerpt = struct {
         return true;
     }
 
-    fn fromText(text: []const u8, key: []const u8) Excerpt {
+    fn fromText(text: []const u8, secrets: Secrets) Excerpt {
         var result: Excerpt = .{};
         var rest = text;
         while (rest.len != 0) {
             // Match against the full input even when the key crosses the excerpt limit.
-            if (key.len != 0 and std.mem.startsWith(u8, rest, key)) {
+            const hidden = secrets.prefix(rest);
+            if (hidden != 0) {
                 if (!result.append("[redacted]")) break;
-                rest = rest[key.len..];
+                rest = rest[hidden..];
                 continue;
             }
             const n = std.unicode.utf8ByteSequenceLength(rest[0]) catch break;
@@ -343,4 +367,20 @@ test "private replay rejects malformed refs and bindings even on another API" {
     ;
     const damaged: Blob = .{ .hash = m.BlobHash.of(raw), .bytes = raw };
     try t.expectError(error.PrivateHistoryMismatch, other.resolve(a, &damaged.hash.hex(), &.{damaged}));
+}
+
+test "HTTP redaction matches full decoded headers before escaping or cutting at 200 bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const secrets: Secrets = .{ .key = "fixture", .headers = &.{
+        .{ .name = "X-Empty", .value = "" },
+        .{ .name = "X-Short", .value = "fix" },
+        .{ .name = "X-Long", .value = "fixture-proxy" },
+    } };
+    const decoded = Excerpt.fromBody(arena.allocator(),
+        \\{"error":{"message":"fixture\nfixture\u002dproxy"}}
+    , secrets);
+    try std.testing.expect(std.mem.eql(u8, decoded.bytes[0..decoded.len], "[redacted]\\n[redacted]"));
+    const truncated = Excerpt.fromBody(arena.allocator(), &@as([195]u8, @splat('a')) ++ "fixture-proxy", secrets);
+    try std.testing.expectEqual(195, truncated.len);
 }

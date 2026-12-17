@@ -28,7 +28,7 @@
 | L3 config | `mcp_servers` | 每个配置文件 `64 KiB`，`16` 个服务 | 要求名称唯一并匹配 `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`。在联系服务前拒绝无效定义。 |
 | L1 `mcp` | 参数 / 单行 / 命令 stdout / 嵌套 / 列表 | `64 KiB` / `1 MiB` / `4 MiB` / `128` 层 / `32` 页和 `256` 个工具 | 拒绝溢出、无效 UTF-8 和格式错误的 base64。绝不截断 JSON。 |
 | MCP | 单调期限 | `ls` 和 `show` 为 `30 s`，`call` 为 `60 s` | 各服务共享一个期限，包括启动和协商。进展绝不延长它。[取消并回收](3-dataplanes.md#34-mcp-over-stdio-hanu_mcp)。 |
-| L1 `provider` | 错误消息 | 转义控制字符后最多 `200 B` | JSON 响应只取 `error.message`，非 JSON 响应只取首行。截断前，将消息中出现的每个已配置的 API 密钥替换为 `[redacted]`。截断时保留完整的 UTF-8 字符、转义序列和脱敏标记。不得附加请求内容或请求头。 |
+| L1 `provider` | 错误消息 | 转义控制字符后最多 `200 B` | JSON 响应只取 `error.message`，非 JSON 响应只取首行。处理 HTTP、SSE 和 WebSocket 错误时，先将请求使用的密钥（来自环境变量或凭据文件）和非空的额外请求头值替换为 `[redacted]`，再转义、截断。截断时保留完整的 UTF-8 字符、转义序列和脱敏标记。不得附加请求内容或请求头。 |
 | L1 `provider` | Bash `description` | `160 B` | 将连续控制字符和空白合并为一个空格。去掉首尾空白并在 UTF-8 边界截断。省略空 description。 |
 | L1 `provider` | 提供方流 | 每行 SSE 和每个事件 payload `1 MiB`；每条流的 payload 共 `16 MiB`；`1,024` 个输出项。Kimi 的请求最多允许输出 `16,384` 个 token。Messages 使用模型的 `max_tokens` 设置，未设置时上限为 `16,384`。Messages 每个块最多嵌套 128 层。 | 溢出是协议错误。payload 大小计入 SSE `data` 字段之间的 LF 分隔符。 |
 | L1 `provider` | 重试 | `max_attempts <= 64`，`max_delay_ms <= 300000` | 回退和退避见[§3.2](3-dataplanes.md#retries-and-io)。 |
@@ -55,6 +55,7 @@
 - 只回退 `EventTree`、`working/context.jsonl`、`ShellSnapshot` 和 WS 链。在选择器中警告 Git 和工作区文件保持不变。
 - `cook-router` 重启或 `store: false` 缓存驱逐不能清除本地 `WorkingSnapshot` 或 `blobs/`。[全量重放](3-dataplanes.md#replay-and-segment-boundaries)要求有效的私有引用。
 - 硬运行上限不允许额外的模型轮次。最后一次尝试可能在用量到达前就已超过上限。上限是尽力而为的，无法防篡改。严格预算必须在网关执行。
+- 如果网关返回的模型目录字符串包含请求密钥或非空的额外请求头值，Hanu 拒绝这次响应，不缓存也不显示。向 Artificial Analysis 发请求时，只用对应的环境变量密钥，不发送网关的额外请求头。
 - 若用户设置了 worker 密钥，每条 Bash 命令都能读取它。环境变量过滤不是沙箱。Bash 子进程仍可在 Linux 通过 `/proc/<pid>/environ`、在 macOS 通过 `ps` 读取父进程环境。若模型把 worker 密钥复制到另一个导出变量，会话会将其记录在 `env_delta`。
 - 绝不重试丢失的 `tools/call` 回复。在命令诊断中标记 `effects_unknown`。在 stderr 按服务、方法和数字错误码报告 RPC 错误，绝不报告对端的消息或数据。
 - 预留描述符不能保证启动成功。只结算失败的任务。若进程已经启动但缺少终态证据，则保留 `EffectsUnknown`。

@@ -208,6 +208,7 @@ test "terminal completion survives a retryable teardown error" {
     try t.expectEqualDeep(x.result.?.complete.usage, try x.stream.responses.latest_usage);
 }
 
+pub const Secrets = @import("common.zig").Secrets;
 pub const Profile = chat.Profile;
 pub const Api = union(enum) {
     responses,
@@ -278,6 +279,10 @@ pub const Options = struct {
     idle_s: u32 = seg.default_idle_s,
     open_timeout_ms: u32 = 20_000,
     idle_timeout_ms: u32 = seg.default_idle_timeout_ms,
+
+    fn secrets(o: Options) Secrets {
+        return .{ .key = o.key, .headers = o.headers };
+    }
 
     pub fn supportsBackground(o: Options) bool {
         return o.api == .responses;
@@ -451,7 +456,7 @@ pub const Session = struct {
             }
             var buf: [2048]u8 = undefined;
             const error_body = resp.reader(&buf).allocRemaining(tmp, .limited(65536)) catch "";
-            why.excerpt = .fromBody(tmp, error_body, s.opts.key);
+            why.excerpt = .fromBody(tmp, error_body, s.opts.secrets());
             if (!definitive) why.code = switch (s.opts.api) {
                 .responses => codec.httpError(tmp, error_body),
                 .chat_completions => chat.httpError(tmp, error_body),
@@ -510,17 +515,17 @@ pub const Session = struct {
                 return .{
                     .wire = b.wire,
                     .body = try codec.encode(arena, b.wire, in, s.prefix(b)),
-                    .stream = .{ .responses = .{ .arena = arena, .store = in.store, .producer = in.producer, .redact_key = s.opts.key } },
+                    .stream = .{ .responses = .{ .arena = arena, .store = in.store, .producer = in.producer, .secrets = s.opts.secrets() } },
                 };
             },
             .messages => {
                 var req = try messages.encode(arena, s.opts.url, supplied);
-                req.stream.redact_key = s.opts.key;
+                req.stream.secrets = s.opts.secrets();
                 return .{ .wire = .sse, .body = req.body, .stream = .{ .messages = req.stream } };
             },
             .chat_completions => |profile| {
                 var req = try chat.encode(arena, profile, s.opts.url, supplied);
-                req.stream.redact_key = s.opts.key;
+                req.stream.secrets = s.opts.secrets();
                 return .{ .wire = .sse, .body = req.body, .stream = .{ .chat_completions = req.stream } };
             },
         }
@@ -775,25 +780,27 @@ const Link = struct {
     }
 };
 
-test "stream errors redact the configured key for Responses and Chat" {
+test "SSE and WebSocket errors redact gateway keys and headers" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
-    for ([_]Api{ .responses, .{ .chat_completions = .glm } }) |api| {
+    for ([_]Api{ .responses, .{ .chat_completions = .glm }, .responses }, [_]seg.Mode{ .sse, .sse, .ws }) |api, mode| {
         var session = try Session.init(t.allocator, t.io, .{
             .url = if (api == .responses) "https://example.com/responses" else "https://example.com/chat/completions",
             .key = "test-secret",
+            .headers = &.{.{ .name = "X-Proxy", .value = "proxy-value" }},
             .api = api,
-            .mode = .sse,
+            .mode = mode,
         });
         defer session.deinit();
         const req = try session.prepare(ar.allocator(), try session.budget(true, "alias"), .{ .model = "alias" });
         var x: Exchange = .{ .stream = req.stream, .obs = .{}, .idle_timeout_ms = 1000 };
-        try x.feedSse(t.io, .{ .event = null, .data =
-            \\{"type":"error","status":400,"error":{"message":"invalid test-secret"}}
-        });
+        const data =
+            \\{"type":"error","status":400,"error":{"message":"invalid test-secret proxy-value"}}
+        ;
+        if (mode == .ws) try x.feedResponses(t.io, data) else try x.feedSse(t.io, .{ .event = null, .data = data });
         var buf: [256]u8 = undefined;
-        try t.expectEqualStrings("http 400: invalid [redacted]", try x.result.?.failed.why.describe(&buf, false));
+        try t.expect(std.mem.eql(u8, "http 400: invalid [redacted] [redacted]", try x.result.?.failed.why.describe(&buf, false)));
     }
 }
 
@@ -842,7 +849,7 @@ test "Messages stream overload retains usage and only a redacted excerpt" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
-    const opts: Options = .{ .url = "https://example.com/v1/messages", .key = "test-secret", .api = .messages, .mode = .sse };
+    const opts: Options = .{ .url = "https://example.com/v1/messages", .key = "test-secret", .headers = &.{.{ .name = "X-Proxy", .value = "proxy-value" }}, .api = .messages, .mode = .sse };
     try t.expect(!opts.supportsBackground() and opts.api.billsWrites());
     var session = try Session.init(t.allocator, t.io, opts);
     defer session.deinit();
@@ -852,12 +859,12 @@ test "Messages stream overload retains usage and only a redacted excerpt" {
         \\{"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}}
     });
     try x.feedSse(t.io, .{ .event = "error", .data =
-        \\{"type":"error","error":{"type":"overloaded_error","message":"busy test-secret"},"request_id":"private"}
+        \\{"type":"error","error":{"type":"overloaded_error","message":"busy test-secret proxy-value"},"request_id":"private"}
     });
     const f = x.result.?.failed;
     try t.expectEqual(.remote, f.why.kind);
     try t.expectEqual(.overloaded, f.why.code);
     try t.expectEqual(10, (try f.usage).?.input_tokens);
     var buf: [256]u8 = undefined;
-    try t.expectEqualStrings("http 529: busy [redacted]", try f.why.describe(&buf, false));
+    try t.expect(std.mem.eql(u8, "http 529: busy [redacted] [redacted]", try f.why.describe(&buf, false)));
 }
