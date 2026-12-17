@@ -22,7 +22,13 @@ Use launch `PATH`, ignore inherited `GIT_*` variables and disable hooks, fsmonit
 
 ## Background tasks and auto-wake
 
-The mailbox lock protects a 4-bit ready mask and 4 expected tokens. Reject stale generations before setting bits. Workers signal through a nonblocking wake pipe without touching Store or UI. At closed safe points the foreground owner joins workers, publishes results and frees slots outside the lock, leaving the foreground terminal queue alone. The UI takes over after the foreground worker exits.
+- **Background tasks** use stable heap allocations indexed by slot and ID. Reuse the lowest free slot from a min-heap before extending the range. Generations increase independently of reuse. Retire all per-run resources and trim empty storage. Keep batch scratch on the heap.
+
+Workers borrow the session directory until they join. Only one worker at a time opens the archive and starts Bash. It checks that the current descriptor limit also leaves room for a foreground call. If that check, an archive descriptor allocation or the launch fails, the task settles as `spawn_failed` with the error name in `cause`. Other tasks and the turn continue.
+
+- **Completion** uses expected-token and ready sets keyed by (slot, generation), prepared before publication under the single mailbox protocol. Claim tokens before fallible observers, then launch. Persist live cancellation before signaling. Under the mailbox lock, check control generation, ID hash, origin and branch hash. Stamp the first matching completion with awake time and sequence. Ignore duplicates and stale completions. Workers signal one coalesced wake through the nonblocking pipe without queuing per-task terminal events or touching Store or UI.
+- **Settlement** detaches ready entries under lock. The foreground owner or its UI successor joins outside the lock and publishes in slot order (§3.1). Feed the rapid-exit window in completion time and sequence order. On retryable failure retain joined results and original stamps. Missing evidence leaves an unowned pending ID. Reset the WS prefix and free settled slots before notifying observers.
+- **Task observers** receive versioned state counts, a cursor and one borrowed window of up to 100 value rows in slot order. Maintain counts and the slot index incrementally, coalesce changes and check readiness without consuming it. Refresh when the version or cursor changes and on restore. The synchronous callback never exposes worker pointers or the full invocation state.
 
 Before changing the head or exiting, stop foreground work and drop unpublished plans. Cancel and settle background tasks on the old branch. If settlement fails, leave `head` unchanged. `/segment` and foreground cancellation leave background tasks running.
 
