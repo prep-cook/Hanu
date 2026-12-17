@@ -217,25 +217,6 @@ pub const Plan = struct {
 
 pub const Wake = struct { ptr: ?*anyopaque = null, notifyIdle: ?*const fn (*anyopaque) void = null };
 
-// Check without opening a probe fd. Scan down from the normally unused end,
-// stopping as soon as both launches fit. Other opens can still race spawn.
-fn checkDescriptors() !void {
-    const p = std.posix;
-    const limit = try p.getrlimit(.NOFILE);
-    var fd: p.fd_t = @intCast(@min(limit.cur, std.math.maxInt(p.fd_t)));
-    // Archive, two pipes and the spawn error pipe. A foreground call also
-    // needs its artifact, three handoff files, capture, pipes and /dev/null.
-    const background_peak = 1 + 4 + 2;
-    const foreground_peak = 1 + 3 + 1 + 6 + 1;
-    var free: usize = 0;
-    while (fd > 0) {
-        fd -= 1;
-        if (p.errno(p.system.fcntl(fd, p.F.GETFD, @as(usize, 0))) == .BADF) free += 1;
-        if (free == background_peak + foreground_peak) return;
-    }
-    return error.ProcessFdQuotaExceeded;
-}
-
 pub const Worker = struct {
     startup: *Io.Mutex,
     queue: *Mail,
@@ -272,6 +253,7 @@ pub const Slot = struct {
     stop: exec.Cancellation = .init(false),
     future: ?Io.Future(void) = null,
     result: ?m.BackgroundResult = null,
+    start: ?task.Facts = null,
 
     fn prepare(s: *Slot, store: *Store, op: task.Op, shell: m.ShellSnapshot, cwd: Text) !void {
         std.debug.assert(s.phase == .free);
@@ -329,7 +311,12 @@ pub const Slot = struct {
             .origin_head = s.token.origin_head,
             .branch_ref = s.branch_ref,
             .status = if (err == error.Canceled) .cancelled else .spawn_failed,
-            .cause = if (err == error.Canceled) null else @errorName(err),
+            .cause = switch (err) {
+                error.Canceled => null,
+                error.ProcessFdQuotaExceeded => "EMFILE",
+                error.SystemFdQuotaExceeded => "ENFILE",
+                else => @errorName(err),
+            },
             .exit_code = null,
             .observed_bytes = 0,
             .saved_bytes = 0,
@@ -345,10 +332,11 @@ pub const Slot = struct {
         w.startup.lockUncancelable(s.io);
         var bg: exec.Background = .{ .startup = w.startup };
         defer bg.endStartup(s.io);
-        checkDescriptors() catch |err| {
-            s.result = s.failure(err);
+        if (exec.descriptors.denied()) |reason| {
+            s.result = s.failure(error.fd_headroom);
+            s.result.?.headroom = reason;
             return;
-        };
+        }
         const file = Store.createBackgroundArchive(s.io, s.scratch, s.id) catch |err| switch (err) {
             error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => {
                 s.result = s.failure(err);
@@ -404,6 +392,7 @@ pub const Slot = struct {
             .branch_ref = s.branch_ref,
             .status = if (exited) .exited else if (tool.timed_out) .timeout else if (tool.cancelled) .cancelled else .signaled,
             .exit_code = if (exited) tool.exit_code else null,
+            .signal = if (!tool.cancelled and !tool.timed_out) bg.signal else null,
             .duration_ms = tool.duration_ms,
             .observed_bytes = tool.total_bytes,
             .saved_bytes = saved,

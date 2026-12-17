@@ -4889,3 +4889,26 @@ test "slot 65537 is refused but holes still take priority in ascending order" {
     try t.expectEqualSlices(u32, &.{ 65533, 65534 }, slots.order.items);
     try t.expectEqual(1, slots.lower(65534));
 }
+
+test "background signal 9 is an ordinary settlement with retained start and finish facts" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
+    defer r.deinit();
+    try testWatches(&r, &.{ "kill -9 $$", "true" });
+    for (0..2) |i| r.slots.get(@intCast(i)).?.awaitWorker();
+    try t.expect(try r.drainBackground());
+    const nodes = r.session.tree().nodes;
+    const killed = nodes[nodes.len - 2].kind.background_result;
+    const other = nodes[nodes.len - 1].kind.background_result;
+    try t.expectEqual(.signaled, killed.status);
+    try t.expectEqual(9, killed.signal.?);
+    try t.expectEqual(0, other.exit_code.?);
+    try t.expectEqualDeep(killed.start.?, other.start.?);
+    try t.expectEqualDeep(killed.finish.?, other.finish.?);
+    try t.expectEqual(0, killed.finish.?.running);
+}

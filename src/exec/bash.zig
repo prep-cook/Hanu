@@ -10,6 +10,7 @@ const A = std.mem.Allocator;
 const Map = std.process.Environ.Map;
 
 pub const memory = @import("memory.zig");
+pub const descriptors = @import("descriptors.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const TurnDiff = @import("turn_diff.zig");
 pub const Sink = @import("sink.zig");

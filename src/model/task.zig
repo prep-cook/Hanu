@@ -70,6 +70,25 @@ pub fn archivePath(buf: *[128]u8, id: Text) !Text {
 
 pub const Memory = struct { available: ?u64 = null, total: ?u64 = null, host: bool = false };
 
+pub const Facts = struct {
+    running: u32,
+    memory: Memory,
+};
+
+pub const Headroom = struct {
+    pub const reserve = 64;
+    limit: ?u64 = null,
+    use: ?u64 = null,
+    need: u8,
+};
+
+pub const Start = struct {
+    id: Text,
+    cause: ?Text = null,
+    headroom: ?Headroom = null,
+    facts: ?Facts = null,
+};
+
 pub const Result = struct {
     id: Text,
     origin_head: m.NodeId,
@@ -82,12 +101,34 @@ pub const Result = struct {
     saved_bytes: u64,
     archive: ?Text,
     log_incomplete: bool,
+    signal: ?u8 = null,
+    headroom: ?Headroom = null,
+    start: ?Facts = null,
+    finish: ?Facts = null,
+
+    // Omit absent additions: the canonical encoding is also the journal hash.
+    pub fn jsonStringify(r: *const Result, j: *std.json.Stringify) !void {
+        try j.beginObject();
+        inline for (@typeInfo(Result).@"struct".field_names, 0..) |name, i| {
+            const value = @field(r, name);
+            if (@typeInfo(@TypeOf(value)) != .optional or value != null or (i < std.meta.fieldIndex(Result, "signal").? and j.options.emit_null_optional_fields)) {
+                try j.objectField(name);
+                try j.write(value);
+            }
+        }
+        try j.endObject();
+    }
 
     pub fn validate(r: Result) !void {
         var buf: [128]u8 = undefined;
         const path = try archivePath(&buf, r.id);
         if (r.origin_head == .root or !validHex(r.branch_ref, 64) or (r.status == .exited) != (r.exit_code != null)) return error.InvalidBackground;
         if ((r.status == .spawn_failed) != (r.cause != null)) return error.InvalidBackground;
+        if (r.signal != null and r.status != .signaled) return error.InvalidBackground;
+        if ((r.headroom != null) != eq(u8, r.cause orelse "", "fd_headroom")) return error.InvalidBackground;
+        for ([_]?Facts{ r.start, r.finish }) |sample| if (sample) |f| {
+            if (f.running > capacity) return error.InvalidBackground;
+        };
         if (r.cause) |name| {
             if (name.len == 0 or name.len > 48) return error.InvalidBackground;
             for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidBackground;
