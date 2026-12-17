@@ -1,12 +1,38 @@
 //! Check the open descriptor, never a path that can be replaced.
 const std = @import("std");
+const builtin = @import("builtin");
+
+pub fn euid() u32 {
+    return if (builtin.os.tag == .linux) std.os.linux.geteuid() else std.c.geteuid();
+}
 
 pub fn owned(fd: std.posix.fd_t) bool {
-    if (@import("builtin").os.tag == .linux) {
+    if (builtin.os.tag == .linux) {
         const l = std.os.linux;
         var st: l.Statx = undefined;
-        return l.statx(fd, "", l.AT.EMPTY_PATH, .{ .UID = true }, &st) == 0 and st.mask.UID and st.uid == l.geteuid();
+        return l.statx(fd, "", l.AT.EMPTY_PATH, .{ .UID = true }, &st) == 0 and st.mask.UID and st.uid == euid();
     }
     var st: std.c.Stat = undefined;
-    return std.c.fstat(fd, &st) == 0 and st.uid == std.c.geteuid();
+    return std.c.fstat(fd, &st) == 0 and st.uid == euid();
+}
+
+test "owned accepts current user descriptors and rejects foreign or invalid descriptors" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "self", .{});
+    defer file.close(t.io);
+    try t.expect(owned(tmp.dir.handle));
+    try t.expect(owned(file.handle));
+    try t.expect(!owned(-1));
+    if (euid() == 0) {
+        const foreign = try tmp.dir.createDirPathOpen(t.io, "foreign", .{ .open_options = .{ .iterate = true } });
+        defer foreign.close(t.io);
+        try foreign.setOwner(t.io, 65534, null);
+        try t.expect(!owned(foreign.handle));
+    } else {
+        const root = try std.Io.Dir.openDirAbsolute(t.io, "/", .{});
+        defer root.close(t.io);
+        try t.expect(!owned(root.handle));
+    }
 }

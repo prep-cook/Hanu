@@ -2753,3 +2753,98 @@ test "S3 sparse archive survives wide counters, then replays after deletion" {
     try t.expectEqual(size, result.cut_offset.?);
     try t.expectEqual(m.task.Cut.archive_total, result.cut.?);
 }
+
+test "non-UTF-8 bytes in meta.cwd and intent details never corrupt meta.json or brick readMeta" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    var bad_init = init();
+    bad_init.initial_shell.cwd = "/tmp/start-\xff";
+    const bad_git: m.GitLaunch = .{
+        .git_branch = "feat-\xff",
+        .git_worktree = "/wt/\xff",
+        .git_common_dir = "/wt/\xff/.git",
+    };
+
+    const edge_cmd = try a.alloc(u8, 4096);
+    @memset(edge_cmd[0..4095], 'a');
+    edge_cmd[4095] = 0xff;
+    const long_cwd = try a.alloc(u8, 4101);
+    long_cwd[0] = '/';
+    @memset(long_cwd[1..], 0xff);
+
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, bad_git, bad_init, .agent);
+        defer s.close();
+        try t.expectEqualStrings("/tmp/start-\u{fffd}", s.meta.cwd);
+        try t.expectEqualStrings("feat-\u{fffd}", s.meta.git_branch);
+
+        const g1 = try s.begin(a, .human);
+        try t.expectError(error.InvalidCall, s.markIntent(g1, .{ .call_id = "bad\xff" }));
+        try s.markIntent(g1, .{
+            .call_id = "c1",
+            .command = "cd /tmp/next-\xff",
+            .description = "enter \xff dir",
+            .cwd = "/tmp/start-\xff",
+        });
+        _ = try s.commit(g1, &.{
+            .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "c1", .args = .{ .command = "cd /tmp/next-\xff" } }} } },
+            .{ .tool_exec = .{ .call_id = "c1", .exit_code = 0, .next_shell = .{ .cwd = "/tmp/next-\xff" } } },
+        }, 1);
+        try t.expectEqualStrings("/tmp/next-\u{fffd}", s.meta.cwd);
+        try t.expectError(error.InvalidBranch, s.selectHead("br\xff", s.meta.head, null));
+
+        const g2 = try s.begin(a, .human);
+        try s.markIntent(g2, .{
+            .call_id = "short",
+            .command = "echo \xff",
+            .description = "desc \xff",
+            .cwd = "/work/\xff",
+        });
+        try s.markIntent(g2, .{
+            .call_id = "edge",
+            .command = edge_cmd,
+            .description = edge_cmd,
+            .cwd = long_cwd,
+        });
+    }
+
+    const raw = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
+    try t.expect(std.unicode.utf8ValidateSlice(raw));
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+    const obj = parsed.object;
+    try t.expectEqualStrings("/tmp/next-\u{fffd}", obj.get("cwd").?.string);
+    try t.expectEqualStrings("feat-\u{fffd}", obj.get("git_branch").?.string);
+    const details = obj.get("intent_details").?.array.items;
+    try t.expectEqual(@as(usize, 2), details.len);
+    try t.expectEqualStrings("echo \u{fffd}", details[0].object.get("command").?.string);
+    try t.expectEqualStrings("/work/\u{fffd}", details[0].object.get("cwd").?.string);
+    try t.expectEqualStrings("desc \u{fffd}", details[0].object.get("description").?.string);
+    for ([_][]const u8{ "command", "cwd", "description" }) |field| {
+        const value = details[1].object.get(field).?.string;
+        try t.expect(value.len <= 4096 and std.unicode.utf8ValidateSlice(value));
+        try t.expect(std.mem.endsWith(u8, value, "…"));
+    }
+
+    const meta = try S.readMeta(a, t.io, tmp.dir);
+    try t.expectEqualStrings("/tmp/next-\u{fffd}", meta.cwd);
+    try t.expectEqualStrings("echo \u{fffd}", meta.intent_details[0].command);
+    try t.expectEqualStrings("/work/\u{fffd}", meta.intent_details[0].cwd);
+    try t.expectEqualStrings("desc \u{fffd}", meta.intent_details[0].description.?);
+
+    var recovered = try S.recover(t.allocator, t.io, tmp.dir, bad_git, bad_init.base_env_hash, .{});
+    defer recovered.close();
+    try t.expectEqualStrings("/tmp/next-\u{fffd}", recovered.meta.cwd);
+    try t.expectEqualStrings("/tmp/next-\xff", (try recovered.snapshot(a)).shell.cwd);
+    const pending = try recovered.pendingIntents(a);
+    try t.expectEqual(@as(usize, 2), pending.len);
+    try t.expectEqualStrings("echo \u{fffd}", pending[0].command);
+    try t.expectEqualStrings("/work/\u{fffd}", pending[0].cwd);
+    try t.expectEqualStrings("desc \u{fffd}", pending[0].description.?);
+    try t.expect(std.unicode.utf8ValidateSlice(pending[1].command));
+    try t.expect(std.unicode.utf8ValidateSlice(pending[1].cwd));
+    try t.expect(std.unicode.utf8ValidateSlice(pending[1].description.?));
+}

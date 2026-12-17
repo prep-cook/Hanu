@@ -33,6 +33,41 @@ pub fn isBlank(text: []const u8) bool {
     return true;
 }
 
+/// Return `text` unchanged when valid UTF-8, or allocate a copy with ill-formed
+/// byte sequences replaced by U+FFFD (Unicode maximal subparts).
+pub fn sanitizeUtf8(a: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    if (std.unicode.utf8ValidateSlice(text)) return text;
+    return a.print("{f}", .{std.unicode.fmtUtf8(text)});
+}
+
+/// Largest UTF-8 codepoint boundary `<= max_len` within a valid UTF-8 prefix.
+pub fn utf8PrefixEnd(text: []const u8, max_len: usize) usize {
+    if (text.len <= max_len) return text.len;
+    var end = max_len;
+    while (end > 0 and text[end] & 0xc0 == 0x80) end -= 1;
+    return end;
+}
+
+/// Return `text` unchanged when already valid UTF-8 and within `buf.len`.
+/// Otherwise replace ill-formed sequences with U+FFFD into `buf`, truncating
+/// at a UTF-8 boundary with `"…"` if the sanitized bytes exceed `buf.len`.
+pub fn utf8Bound(buf: []u8, text: []const u8) []const u8 {
+    const ellipsis = "…";
+    std.debug.assert(buf.len >= ellipsis.len);
+    if (text.len <= buf.len and std.unicode.utf8ValidateSlice(text)) return text;
+    var w = std.Io.Writer.fixed(buf);
+    // Every input byte produces at least one sanitized UTF-8 byte, so scanning
+    // at most `buf.len + 1` bytes detects overflow without splitting any
+    // codepoint starting at or before `buf.len - ellipsis.len`.
+    const prefix = text[0..@min(text.len, buf.len + 1)];
+    if (w.print("{f}", .{std.unicode.fmtUtf8(prefix)})) |_| {
+        if (prefix.len == text.len) return w.buffered();
+    } else |_| {}
+    const cut = utf8PrefixEnd(w.buffered(), buf.len - ellipsis.len);
+    @memcpy(buf[cut..][0..ellipsis.len], ellipsis);
+    return buf[0 .. cut + ellipsis.len];
+}
+
 pub const NodeId = enum(u64) { root = 0, _ };
 pub const Epoch = enum(u64) { initial = 1, _ };
 
@@ -639,4 +674,48 @@ test {
 test "human input rejects only Unicode White_Space" {
     try std.testing.expect(isBlank("\t\n\x0b\x0c\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}"));
     for ([_][]const u8{ " \xff", "hi\u{3000}there", "\u{200b}", "\u{feff}" }) |s| try std.testing.expect(!isBlank(s));
+}
+
+test "UTF-8 sanitization and bounding match full U+FFFD replacement at every boundary" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    try t.expectEqualStrings("plain", try sanitizeUtf8(a, "plain"));
+    try t.expectEqualStrings("a\u{fffd}b", try sanitizeUtf8(a, "a\xffb"));
+
+    var small: [10]u8 = undefined;
+    try t.expectEqualStrings("a\u{fffd}b", utf8Bound(&small, "a\xffb"));
+    try t.expectEqualStrings("aaaaaaa…", utf8Bound(&small, "aaaaaaaaa\xff"));
+    try t.expectEqualStrings("🌐…", utf8Bound(&small, "🌐🌐🌐"));
+    try t.expectEqualStrings("…", utf8Bound(small[0..3], "abcd"));
+    try t.expectEqualStrings("a\u{fffd}\u{fffd}…", utf8Bound(&small, "a\x80\x80\x80\x80"));
+
+    const cases = [_][]const u8{
+        "",
+        "abc",
+        "\xff",
+        "\x80\x80\x80\x80\x80",
+        "a\xf0\x9f\x8c\x90b",
+        "aa\xf0\x9f\x8c\x90\xff",
+        "abc\xe2\x80",
+        "界界界界",
+        "🌐🌐\xff",
+        "\xed\xa0\x80\xc0\xaf\xf4\x90\x80\x80",
+    };
+    for (cases) |input| {
+        const full = try a.print("{f}", .{std.unicode.fmtUtf8(input)});
+        for (3..14) |cap| {
+            var buf: [14]u8 = undefined;
+            const got = utf8Bound(buf[0..cap], input);
+            try t.expect(got.len <= cap);
+            try t.expect(std.unicode.utf8ValidateSlice(got));
+            const expected = if (full.len <= cap)
+                full
+            else
+                try a.print("{s}…", .{full[0..utf8PrefixEnd(full, cap - "…".len)]});
+            try t.expectEqualStrings(expected, got);
+        }
+    }
 }

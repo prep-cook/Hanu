@@ -106,3 +106,111 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
     const g = try resumed.begin(a, .human);
     try t.expectError(error.CallAlreadyExecuted, resumed.markIntent(g, .{ .call_id = "two" }));
 }
+
+test "turn_diff and store TurnFiles agree on truncated across the 64 KiB Record envelope boundary" {
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    // Verify TurnDiff's reserved envelope matches the actual Store.Record wrapper.
+    const zero = m.BlobHash{ .digest = @splat(0) };
+    const empty: Store.TurnFiles = .{ .head = .root, .state = .ok, .reason = null, .truncated = false, .files = &.{} };
+    const record_len = (try std.json.Stringify.valueAlloc(a, Store.Record{ .hash = &zero.hex(), .nodes = &.{}, .turn_files = empty }, .{})).len;
+    const payload_len = (try std.json.Stringify.valueAlloc(a, empty, .{})).len;
+    try t.expectEqual(bash.TurnDiff.record_envelope_bytes, record_len - payload_len);
+
+    var base = std.process.Environ.Map.init(a);
+    try base.put("PATH", t.environ.getPosix("PATH").?);
+    const repo = try tmp.dir.createDirPathOpen(t.io, "repo", .{ .open_options = .{ .iterate = true } });
+    defer repo.close(t.io);
+    const repo_cwd = try repo.realPathFileAlloc(t.io, ".", a);
+    for ([_][]const []const u8{
+        &.{ "git", "init", "-q", "-b", "main" },
+        &.{ "git", "config", "user.name", "Test" },
+        &.{ "git", "config", "user.email", "test@example.org" },
+        &.{ "git", "config", "commit.gpgsign", "false" },
+        &.{ "git", "commit", "-q", "--allow-empty", "-m", "initial" },
+    }) |argv| {
+        const res = try std.process.run(a, t.io, .{ .argv = argv, .cwd = .{ .dir = repo }, .environ_map = &base });
+        try t.expect(res.term.success());
+    }
+
+    const session_dir = try tmp.dir.createDirPathOpen(t.io, "session", .{ .open_options = .{ .iterate = true } });
+    defer session_dir.close(t.io);
+    var s = try Store.create(t.allocator, t.io, session_dir, .{}, .{
+        .initial_shell = .{ .cwd = repo_cwd },
+        .base_env_hash = try bash.snapshot.fingerprint(a, &base),
+        .model = "offline",
+        .prompt_hash = m.BlobHash.of("prompt"),
+    }, .agent);
+    defer s.close();
+
+    const turn = [_]m.NodeKind{ .{ .user_message = .{ .text = "hi" } }, .{ .model_turn = .{ .assistant_text = "ok" } } };
+    const head1 = (try s.commit(try s.begin(a, .human), &turn, 1)).head;
+    const head2 = (try s.commit(try s.begin(a, .human), &turn, 2)).head;
+
+    // 100 files whose escaped JSON sits in the ~65,500-byte zone: fits in 65536
+    // without the 100-byte Record wrapper, exceeds 65536 with it.
+    var names: [100][]const u8 = undefined;
+    var expected_files: [100]Store.TurnFiles.File = undefined;
+    const ctrl98: [98]u8 = @splat(1);
+    const ctrl99: [99]u8 = @splat(1);
+    for (0..100) |i| {
+        names[i] = if (i < 64)
+            try a.print("{s}{d:0>3}", .{ &ctrl98, i })
+        else
+            try a.print("{s}{d:0>3}", .{ &ctrl99, i });
+        expected_files[i] = .{ .path = names[i], .status = .A, .added = 0, .deleted = 0, .reason = null };
+    }
+    const bare_all = try std.json.Stringify.valueAlloc(a, Store.TurnFiles{
+        .head = @fromBackingInt(@intCast(std.math.maxInt(u64))),
+        .state = .ok,
+        .reason = null,
+        .truncated = false,
+        .files = &expected_files,
+    }, .{});
+    const wrapped_all = try std.json.Stringify.valueAlloc(a, Store.Record{
+        .hash = &zero.hex(),
+        .nodes = &.{},
+        .turn_files = .{ .head = head1, .state = .ok, .reason = null, .truncated = false, .files = &expected_files },
+    }, .{});
+    try t.expect(bare_all.len <= 65536);
+    try t.expect(wrapped_all.len > 65536);
+
+    // Case 1: all 100 files -> both turn_diff and Store must agree on truncated=true (99 files).
+    var d1 = try bash.TurnDiff.start(a, t.io, &base, repo_cwd, .{ .scan_timeout = .fromSeconds(60) });
+    defer d1.deinit();
+    for (names) |name| try repo.writeFile(t.io, .{ .sub_path = name, .data = "" });
+    var diff1 = try d1.finish();
+    diff1.head = head1;
+    try t.expectEqual(.ok, diff1.state);
+    try t.expect(diff1.truncated);
+    try t.expectEqual(@as(usize, 99), diff1.files.len);
+    const off1 = try s.journal.length(t.io);
+    try s.appendTurnFiles(diff1);
+    try t.expect(try s.journal.length(t.io) - off1 <= 65536 + 1);
+    const stored1 = (try s.turnFiles(a, head1)).?;
+    try t.expectEqual(diff1.truncated, stored1.truncated);
+    try t.expectEqual(diff1.files.len, stored1.files.len);
+
+    // Case 2: 99 files -> fits with Record envelope; both agree on truncated=false (99 files).
+    for (names) |name| try repo.deleteFile(t.io, name);
+    var d2 = try bash.TurnDiff.start(a, t.io, &base, repo_cwd, .{ .scan_timeout = .fromSeconds(60) });
+    defer d2.deinit();
+    for (names[0..99]) |name| try repo.writeFile(t.io, .{ .sub_path = name, .data = "" });
+    var diff2 = try d2.finish();
+    diff2.head = head2;
+    try t.expectEqual(.ok, diff2.state);
+    try t.expect(!diff2.truncated);
+    try t.expectEqual(@as(usize, 99), diff2.files.len);
+    const off2 = try s.journal.length(t.io);
+    try s.appendTurnFiles(diff2);
+    try t.expect(try s.journal.length(t.io) - off2 <= 65536 + 1);
+    const stored2 = (try s.turnFiles(a, head2)).?;
+    try t.expectEqual(diff2.truncated, stored2.truncated);
+    try t.expectEqual(diff2.files.len, stored2.files.len);
+
+    try Store.verify(t.allocator, t.io, session_dir);
+}

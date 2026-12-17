@@ -25,6 +25,7 @@ pub fn build(b: *Build) void {
     for ([_]*Module{ store, provider, exec, runtime, proto, headless }) |m| m.addImport("hanu_model", model);
     store.addImport("hanu_ownership", ownership);
     config.addImport("hanu_ownership", ownership);
+    exec.addImport("hanu_ownership", ownership);
     runtime.addImport("hanu_store", store);
     runtime.addImport("hanu_provider", provider);
     runtime.addImport("hanu_exec", exec);
@@ -58,7 +59,7 @@ pub fn build(b: *Build) void {
         }
     }
 
-    for ([_]*Module{ model, store, provider, exec, mcp, runtime, config, proto, headless, app }) |m| moduleTest(b, tests, compile_tests, m);
+    for ([_]*Module{ model, ownership, store, provider, exec, mcp, runtime, config, proto, headless, app }) |m| moduleTest(b, tests, compile_tests, m);
     // Test assembly only: exercise both data planes without adding a peer production edge.
     const local = layer(b, "exec/integration/roundtrip_test", target, optimize);
     local.addImport("hanu_store", store);

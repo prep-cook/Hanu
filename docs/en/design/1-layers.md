@@ -30,6 +30,7 @@ graph TB
     CFG --> MOD
     CFG --> UID[hanu_ownership]
     STR --> UID
+    EXEC --> UID
     TUI --> ENG
     TUI --> MOD
     HEAD --> ENG

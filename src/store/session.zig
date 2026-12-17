@@ -933,6 +933,47 @@ fn checkMetaSize(meta: Meta) !void {
     }
 }
 
+fn sanitizeMeta(a: A, meta: *Meta) !void {
+    meta.git_branch = try m.sanitizeUtf8(a, meta.git_branch);
+    meta.git_worktree = try m.sanitizeUtf8(a, meta.git_worktree);
+    meta.git_common_dir = try m.sanitizeUtf8(a, meta.git_common_dir);
+    if (meta.fork) |*fork_meta| fork_meta.session = try m.sanitizeUtf8(a, fork_meta.session);
+    meta.branch = try m.sanitizeUtf8(a, meta.branch);
+    meta.cwd = try m.sanitizeUtf8(a, meta.cwd);
+    if (for (meta.branches) |br| {
+        if (!std.unicode.utf8ValidateSlice(br.name)) break true;
+    } else false) {
+        const branches = try a.alloc(Branch, meta.branches.len);
+        for (branches, meta.branches) |*out, in| out.* = .{
+            .name = try m.sanitizeUtf8(a, in.name),
+            .head = in.head,
+        };
+        meta.branches = branches;
+    }
+    if (for (meta.intents) |id| {
+        if (!std.unicode.utf8ValidateSlice(id)) break true;
+    } else false) {
+        const intents = try a.alloc([]const u8, meta.intents.len);
+        for (intents, meta.intents) |*out, in| out.* = try m.sanitizeUtf8(a, in);
+        meta.intents = intents;
+    }
+    if (for (meta.intent_details) |d| {
+        if (!std.unicode.utf8ValidateSlice(d.call_id) or
+            !std.unicode.utf8ValidateSlice(d.command) or
+            !std.unicode.utf8ValidateSlice(d.cwd) or
+            (d.description != null and !std.unicode.utf8ValidateSlice(d.description.?))) break true;
+    } else false) {
+        const details = try a.alloc(m.Intent, meta.intent_details.len);
+        for (details, meta.intent_details) |*out, in| out.* = .{
+            .call_id = try m.sanitizeUtf8(a, in.call_id),
+            .command = try m.sanitizeUtf8(a, in.command),
+            .description = if (in.description) |desc| try m.sanitizeUtf8(a, desc) else null,
+            .cwd = try m.sanitizeUtf8(a, in.cwd),
+        };
+        meta.intent_details = details;
+    }
+}
+
 // Finish allocations before journal append, including the next resident metadata.
 const PreparedMeta = struct {
     arena: std.heap.ArenaAllocator,
@@ -948,6 +989,7 @@ const PreparedMeta = struct {
         const a = arena.allocator();
         var base = meta;
         base.pending_bg = &.{};
+        try sanitizeMeta(a, &base);
         try checkMetaSize(base);
         const bytes = try std.json.Stringify.valueAlloc(a, base, .{});
         var owned = try std.json.parseFromSliceLeaky(Meta, a, bytes, .{});
@@ -971,6 +1013,7 @@ const PreparedMeta = struct {
             if (prev < s.pending_rows.len and std.meta.eql(s.meta.pending_bg[prev], entry.*)) {
                 try out.writeAll(s.pending_rows[prev]);
             } else {
+                if (!std.unicode.utf8ValidateSlice(entry.id) or !std.unicode.utf8ValidateSlice(entry.branch) or !std.unicode.utf8ValidateSlice(entry.command_sha256)) return error.InvalidMeta;
                 std.json.Stringify.value(entry.*, .{}, &out) catch return error.InvalidMeta;
                 if (out.end - start >= 512) return error.InvalidMeta;
             }
@@ -1127,7 +1170,7 @@ pub fn draftPath(s: *Session, a: A, g: Guard) ![]const u8 {
 
 pub fn checkIntent(s: *const Session, g: Guard, id: []const u8) !void {
     try s.check(g);
-    if (id.len == 0) return error.InvalidCall;
+    if (id.len == 0 or !std.unicode.utf8ValidateSlice(id)) return error.InvalidCall;
     var walk = s.tree().ancestors(s.meta.head);
     while (try walk.next()) |node| if (node.kind == .tool_exec and mem.eql(u8, node.kind.tool_exec.call_id, id)) return error.CallAlreadyExecuted;
     for (s.meta.intents) |v| if (mem.eql(u8, v, id)) return error.EffectsUnknown;
@@ -1135,22 +1178,16 @@ pub fn checkIntent(s: *const Session, g: Guard, id: []const u8) !void {
 
 const DetailBuffer = [4096]u8;
 
-fn boundedDetail(buf: *DetailBuffer, text: []const u8) ![]const u8 {
-    if (text.len <= buf.len) return text;
-    var end = buf.len - "…".len;
-    while (end > 0 and text[end] & 0xc0 == 0x80) end -= 1;
-    return std.fmt.bufPrint(buf, "{s}…", .{text[0..end]});
-}
-
 pub fn markIntent(s: *Session, g: Guard, intent: m.Intent) !void {
     try s.checkIntent(g, intent.call_id);
     var command: DetailBuffer = undefined;
     var cwd: DetailBuffer = undefined;
+    var description: DetailBuffer = undefined;
     const detail: m.Intent = .{
         .call_id = intent.call_id,
-        .command = try boundedDetail(&command, intent.command),
-        .description = intent.description,
-        .cwd = try boundedDetail(&cwd, intent.cwd),
+        .command = m.utf8Bound(&command, intent.command),
+        .description = if (intent.description) |d| m.utf8Bound(&description, d) else null,
+        .cwd = m.utf8Bound(&cwd, intent.cwd),
     };
     var next = s.meta;
     next.intents = try mem.concat(s.gpa, []const u8, &.{ s.meta.intents, &.{intent.call_id} });
@@ -1357,7 +1394,7 @@ pub fn selectHead(s: *Session, name: []const u8, head: m.NodeId, joined: ?Joined
         if (s.meta.intents.len != j.results.len) return error.MissingResult;
         for (s.meta.intents, j.results) |id, res| if (!mem.eql(u8, id, res.call_id)) return error.MissingResult;
     } else if (s.meta.intents.len != 0) return error.EffectsUnknown;
-    if (name.len == 0 or !s.boundary(head)) return error.InvalidBranch;
+    if (name.len == 0 or !std.unicode.utf8ValidateSlice(name) or !s.boundary(head)) return error.InvalidBranch;
     var ar = std.heap.ArenaAllocator.init(s.gpa);
     defer ar.deinit();
     const a = ar.allocator();
