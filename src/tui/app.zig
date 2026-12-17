@@ -216,9 +216,12 @@ fn observeTasks(ptr: *anyopaque, tasks: rt.TaskViews) void {
     const s: *App = @ptrCast(@alignCast(ptr));
     s.view.mutex.lockUncancelable(s.io);
     defer s.view.mutex.unlock(s.io);
-    if (s.view.task_version == tasks.version) return;
+    // An unchanged version still brings the window Progress asked for.
+    const asked = tasks.cursor == s.view.task_cursor and tasks.cursor != s.view.window_cursor;
+    if (s.view.task_version == tasks.version and !asked) return;
     s.view.setTasks(tasks) catch {};
-    if (s.view.task_cursor != 0) s.ownWindow() catch {};
+    // A refresh of another window also rereads the one Progress lists.
+    if (tasks.cursor != s.view.task_cursor) s.ownWindow() catch {};
     s.wake();
 }
 
@@ -330,8 +333,6 @@ fn observe(ptr: *anyopaque, e: rt.Report) !void {
             }
             try s.view.update(e);
             if (e == .tool_summary) try s.readTodo();
-            // A page Progress asked for during a turn comes with the next report.
-            if (s.view.task_cursor != s.view.window_cursor) try s.ownWindow();
             if (s.overlay) |*o| switch (e) {
                 .tool_call, .tool_started, .tool_preview, .tool_summary, .turn_incomplete, .rollback, .status => o.followCall(serial),
                 else => {},
@@ -533,6 +534,21 @@ fn bgSettled(s: *App) !void {
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     try s.view.bgSettled();
+}
+
+/// Ask for the window Progress lists when it has not arrived. While idle it
+/// loads at once; during a turn the owner delivers it, even within a silent
+/// Bash call. Requests coalesce at the latest cursor.
+fn askWindow(s: *App) !void {
+    const cursor = blk: {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        const o = s.overlay orelse return;
+        if (o.kind != .progress or s.view.task_cursor == s.view.window_cursor) return;
+        break :blk s.view.task_cursor;
+    };
+    // Idle ctl drains synchronously, so never post while holding view.mutex.
+    _ = s.ctl(.{ .task_window = cursor }) catch |err| if (err != error.QueueFull) return err;
 }
 
 fn note(s: *App, msg: []const u8) !void {
@@ -1430,6 +1446,7 @@ pub fn event(s: *App, e: input.Event) !void {
                 if (action == .agents) s.readAgents();
                 if (action == .rewind) _ = try s.ctl(.{ .rewind = action.rewind });
                 if (picked) |act| try s.sessionAction(act);
+                try s.askWindow();
                 return; // never forward modal keys (including Esc) to the editor/runtime
             }
             if (!k.pasted and try s.slashKey(k.k)) return;
@@ -1468,6 +1485,8 @@ pub fn event(s: *App, e: input.Event) !void {
                     }
                 },
             }
+            // Progress may open on the window of an earlier page.
+            if (action == .thinking) try s.askWindow();
         },
     }
 }
@@ -1552,19 +1571,18 @@ fn watching(s: *const App) bool {
 }
 
 /// While no turn runs the UI thread owns the runtime: read the task window
-/// that Progress or a live pager shows, once a second and at once for a new
-/// page. Workers publish no event per archive read, so this is how observed
-/// bytes and states keep moving after an archive stops growing. During a
-/// turn the owner delivers the window. Either way the pager follows the
-/// copied rows at the same deadline; a redraw before it touches no file.
+/// that Progress or a live pager shows once a second. Workers publish no
+/// event per archive read, so this is how observed bytes and states keep
+/// moving after an archive stops growing. A new page comes from askWindow.
+/// During a turn the owner delivers the window. Either way the pager follows
+/// the copied rows at the same deadline; a redraw before it touches no file.
 fn pollTasks(s: *App, now: i64) !void {
     const cursor = blk: {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
         if (!s.watching()) return;
-        const turned = s.view.task_cursor != s.view.window_cursor;
         // A key's redraw before the deadline reads neither the window nor the pager's file.
-        if (now < s.poll_at and !turned) return;
+        if (now < s.poll_at) return;
         s.poll_at = now + 1000;
         if (s.worker != null or s.view.owner == null) break :blk null;
         break :blk s.view.task_cursor;
@@ -2930,9 +2948,11 @@ test "while idle, Progress reads the task window once a second, at once on a pag
     app.poll_at = 0;
     _ = try app.draw(&frame);
     try t.expectEqual(first + 1, app.view.task_version);
-    // A page change reads at once.
+    // A page change loads at once, through the runtime, not the redraw.
+    engine.observer = app.observer();
+    defer engine.observer = .{};
     app.view.task_cursor = 100;
-    _ = try app.draw(&frame);
+    try app.askWindow();
     try t.expectEqual(100, app.view.window_cursor);
     // The wait runs to the deadline: time spent painting and after it counts.
     app.poll_at = 0;
@@ -2964,6 +2984,16 @@ test "during a turn the owner delivers the window Progress asked for, and a live
     // first window reads that one too, on the owner's thread.
     s.view.task_cursor = 100;
     observeTasks(&s, .{ .version = 1 });
+    try t.expectEqual(100, s.view.window_cursor);
+    // During a silent Bash call the version stays put: a page asked for
+    // with PgUp or PgDn still lands, and a stale one does not.
+    s.view.task_cursor = 0;
+    observeTasks(&s, .{ .version = 1 });
+    try t.expectEqual(0, s.view.window_cursor);
+    observeTasks(&s, .{ .version = 1, .cursor = 100 });
+    try t.expectEqual(0, s.view.window_cursor);
+    s.view.task_cursor = 100;
+    observeTasks(&s, .{ .version = 1, .cursor = 100 });
     try t.expectEqual(100, s.view.window_cursor);
     // A pager on a running task takes its facts from the rows the owner delivered.
     s.view.task_cursor = 0;
