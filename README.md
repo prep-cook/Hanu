@@ -22,7 +22,7 @@ For script mode only, run `zig build -Dtui=false` (skips fetching `libvaxis`); t
 
 By default Hanu connects to the OpenAI Responses API at `http://127.0.0.1:8317/v1` with model `gpt-5.4`. Export your gateway credential in `HANU_API_KEY`.
 
-Run `hanu status` to check the [key source](docs/en/guide/configuration.md) without sending a request. A nonempty environment key takes precedence over a matching saved key. HTTP sends keys unencrypted, even on loopback.
+Run `hanu status` to check the [key source](docs/en/guide/configuration.md) without sending a request. A nonempty environment key takes precedence over a matching saved key. Hanu warns before sending a key over non-loopback HTTP; use HTTPS for remote gateways.
 
 ```sh
 hanu                                    # Start TUI in default agent role; accepts an optional first message

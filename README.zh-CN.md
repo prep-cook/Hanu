@@ -22,7 +22,7 @@ export PATH="$PWD/zig-out/bin:$PATH"
 
 默认连接 `http://127.0.0.1:8317/v1` 的 OpenAI Responses 接口，模型为 `gpt-5.4`。将网关凭据放入环境变量 `HANU_API_KEY`。
 
-执行 `hanu status` 可查看[密钥来源](docs/zh/guide/configuration.md)，不会发送请求。环境变量中的非空密钥优先于匹配的已保存密钥。HTTP 以明文发送密钥，回环地址也不例外。
+执行 `hanu status` 可查看[密钥来源](docs/zh/guide/configuration.md)，不会发送请求。环境变量中的非空密钥优先于匹配的已保存密钥。通过非回环 HTTP 发送密钥前 Hanu 会发出警告；访问远程网关请使用 HTTPS。
 
 ```sh
 hanu                                    # 以默认 agent 角色启动 TUI，也可传一个首题参数

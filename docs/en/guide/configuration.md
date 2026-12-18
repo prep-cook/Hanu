@@ -24,7 +24,7 @@ The credentials file holds **plaintext**. Bash and MCP programs running as you c
 chmod 600 "$HOME/.config/hanu/credentials"
 ```
 
-Hanu never repairs the file automatically. A valid environment key still works. Nested workers and Artificial Analysis use only environment keys. Hanu warns before sending a key over HTTP, even to a loopback address. Use HTTPS for remote gateways. Provider error messages hide the active key and nonempty extra header values.
+Hanu never repairs the file automatically. A valid environment key still works. Nested workers and Artificial Analysis use only environment keys. Hanu warns before sending a key over non-loopback HTTP. Use HTTPS for remote gateways. Provider error messages hide the active key and nonempty extra header values.
 
 ## Limit Advisor background tasks
 

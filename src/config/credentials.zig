@@ -103,13 +103,17 @@ pub fn get(a: A, io: Io, cfg: Config) !?Text {
 
 fn loopback(base: Text) bool {
     const uri = std.Uri.parse(base) catch return false;
-    const host = uri.host.?.percent_encoded;
+    const host = (uri.host orelse return false).percent_encoded;
     if (std.ascii.eqlIgnoreCase(host, "localhost")) return true;
     const ip = Io.net.IpAddress.parseLiteral(host) catch return false;
     return switch (ip) {
         .ip4 => |v| v.bytes[0] == 127,
         .ip6 => |v| std.mem.eql(u8, &v.bytes, &Io.net.Ip6Address.loopback(0).bytes),
     };
+}
+
+pub fn insecureHttp(url: Text) bool {
+    return std.mem.startsWith(u8, url, "http://") and !loopback(url);
 }
 
 /// Review receives the complete normalized destination, never the paste.
@@ -122,7 +126,7 @@ pub fn prepare(a: A, io: Io, home: Text, api: Api, url: Text, paste: ?Text, conf
     if (paste) |key| {
         try provider.catalog.validateKey(key);
         const base = (try transport.endpoints(a, url, api)).base;
-        if (std.mem.startsWith(u8, base, "http://") and !loopback(base)) {
+        if (insecureHttp(base)) {
             const review = confirm orelse return error.InsecureHttp;
             if (!review(base)) return error.InsecureHttp;
         }

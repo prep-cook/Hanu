@@ -28,8 +28,13 @@ pub fn nested(env: *const std.process.Environ.Map) bool {
     return env.contains("HANU_AGENT_RUN") or env.contains("HANU_AGENT_LEDGER");
 }
 
-pub fn warnHttp(destination: Text, key: Text, headers: []const std.http.Header) void {
-    if (key.len == 0 or !std.mem.startsWith(u8, destination, "http://")) return;
+pub fn unencryptedDestination(destination: Text, key: Text, headers: []const std.http.Header) ?Text {
+    if (key.len == 0 or !credentials.insecureHttp(destination)) return null;
     const secrets: @import("hanu_provider").transport.Secrets = .{ .key = key, .headers = headers };
-    std.log.warn("HTTP sends the gateway key unencrypted to {s}", .{if (secrets.reflected(destination)) "[redacted]" else destination});
+    return if (secrets.reflected(destination)) "[redacted]" else destination;
+}
+
+pub fn warnHttp(destination: Text, key: Text, headers: []const std.http.Header) void {
+    const shown = unencryptedDestination(destination, key, headers) orelse return;
+    std.log.warn("HTTP sends the gateway key unencrypted to {s}", .{shown});
 }
