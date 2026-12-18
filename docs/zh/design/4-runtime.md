@@ -1,12 +1,18 @@
 <a id="4-runtime-and-turn-ownership-hanu_runtime"></a>
 # 4. 运行时与轮次所有权（`hanu_runtime`）
 
-Worker 向 `Mail`（`runtime/queue.zig`）投递事件。只有 `engine.zig` 负责派发和提交。每次前台或后台提交后，运行时报告带新 head 的 `published`。`reconcileTo` 从不报告，因此前端只提交已发布历史。
+Worker 向 `Mail`（`runtime/queue.zig`）投递事件。只有运行时 owner 负责派发和提交。每次前台或后台提交后，运行时报告带新 head 的 `published`。`reconcileTo` 从不报告，因此前端只提交已发布历史。
+
+前端通过 `Runtime` 查询，不直接读取会话或邮箱。`mail()` 持邮箱锁取值；`position()`、`replay()` 和 `effects()` 是 owner 视图，其中的借用数据在下次发布时失效。`committed()` 投影所选 head，不读取 Bash 草稿。`BgAnswer.kind` 区分列表、取消结果和撤销的预留，不依赖展示文案。
 
 <a id="headless-turns"></a>
 ## 无界面轮次
 
-一个 JSON 控制器独占 `Runtime.run`、`drainCommands`、计量重置和轮次编号。当 `Runtime.run` 成功且没有待处理取消时，控制器在轮次锁下调用 `takeSteering()`。它跳过任务窗口请求，依次取出 Steering 命令，遇到其他控制命令就停止。只要取到一条 Steering 命令，就继续当前轮次。控制器确定结果后，导出期间的输入属于下一轮。它在同一把锁下写入 `result` 并清除活动标志。随后按顺序执行待处理的导航。`reconciled` 跟在 `result` 之后。
+`HeadlessHost` 在 `Runtime.init` 前创建，存活到 `deinit` 完成。观察者和选项在初始化时确定。每次计费时，owner 通过 `charged` 传递用量和完成标记；只有已完成的尝试计入轮次，不额外发送 JSON 事件。
+
+Worker 投递文件回执，释放邮箱锁后调用 `notifyIdle`。宿主持轮次锁广播 `changed`。控制器在同一把锁下检查邮箱再等待，在锁外提取文件。这样即使回执恰好在检查与等待之间到达，也不会丢失唤醒，更不需要第二个邮箱。
+
+一个 JSON 控制器独占 `Runtime.run`、`drainCommands`、计量重置和轮次编号。控制器从不嵌套持有轮次锁与输出流锁，也不在持有轮次锁期间执行 `takeSteering()`、`observeLimits()`、`drainFiles()` 或流写入。当 `Runtime.run` 成功且没有待处理取消时，它在轮次锁下检查待取 Steering，在锁外依次取出 Steering 命令（跳过任务窗口请求，遇到其他控制命令就停止），并在未收到取消时继续当前轮次。控制器在轮次锁下确定结果并标记轮次进入收尾状态后，导出和输出期间的输入属于下一轮。它仅在输出流锁下写入 `result`（或纯文本终态输出），再在轮次锁下清除活动和收尾标志。随后按顺序执行待处理的导航。`reconciled` 跟在 `result` 之后。
 
 <a id="turn-file-capture"></a>
 ## 轮次文件采集
@@ -15,7 +21,7 @@ Worker 向 `Mail`（`runtime/queue.zig`）投递事件。只有 `engine.zig` 负
 
 - 首个获准的 Guard 在启动路径开始异步基线扫描。重试、Steering 和工具批次共用这份基线。结束扫描在交互式 `run` 返回或无界面控制器确定结果时开始。结果和交接都不等待它。
 - 只有 owner 交付文件，且只针对当前谱系上最后发布的前台 head，即使轮次未完成。控制命令、后台结算和未发布的工作都没有文件结果。
-- 应用将 `Options.record_files` 绑定到 `Session.appendTurnFiles`（[§3.1](3-dataplanes.md#turn-file-records)）。采集不增加模型输入或 JSON 事件。启动时移除已放弃且未加锁的扫描目录。
+- `Options.record_files` 为真时由 L2 直接调用 `Session.appendTurnFiles`（[§3.1](3-dataplanes.md#turn-file-records)）。TUI 通过初始化时的观察者指针接收借用的文件数据。采集不增加模型输入或 JSON 事件。启动时移除已放弃且未加锁的扫描目录。
 
 <a id="worktree-snapshots"></a>
 ### 工作树快照
@@ -45,7 +51,7 @@ L1 `exec/turn_diff` 在每个端点分别固定 Git HEAD，并在返回前重新
 <a id="auto-wake-budget"></a>
 ### 自动唤醒额度
 
-`meta.json` 用整数 `auto_used` 记录已发出的自动请求数（`0..6`，默认 `0`）。修复日志尾部前先校验计数。分叉继承计数，只有发布用户轮次时才清零。
+`meta.json` 用无符号 32 位整数 `auto_used` 记录已发出的自动请求数（默认 `0`）。修复日志尾部前先校验计数。分叉继承计数，只有发布用户轮次时才清零。`background.auto_limit` 设置每个人类轮次的自动请求上限（默认 `0` 表示不设上限）。
 
 `begin` 在签发 Ticket 前为每个逻辑后台请求预扣一次。传输重试共用 Guard。失败和取消不退款。自动轮次中的工具跟进继续扣额，直到人类接管。人类轮次中的工具跟进既不扣额，也不重置预算。
 

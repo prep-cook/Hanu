@@ -1,6 +1,6 @@
 //! English, the source language.
 
-const Strings = @import("../i18n.zig").Strings;
+const Strings = @import("strings.zig");
 
 pub const strings: Strings = .{
     .group = .{ .session = "Session", .settings = "Model & settings", .view = "View", .help = "Help" },

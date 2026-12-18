@@ -1,34 +1,83 @@
 //! Archive names are data. Only traverse pinned directories and canonical leaves.
 const std = @import("std");
 const Io = std.Io;
-const S = @import("session.zig");
+const fs = @import("files.zig");
+const owner = @import("hanu_ownership");
+const mem = std.mem;
 const m = @import("hanu_model");
 const Names = std.StringHashMap(void);
 
-pub fn isBackground(path: []const u8) bool {
+fn isBackground(path: []const u8) bool {
     return std.mem.startsWith(u8, path, "artifacts/bg/");
 }
 
-fn recognized(leaf: []const u8) bool {
-    const stem = std.mem.cutSuffix(u8, leaf, ".log") orelse return false;
-    const pair = std.mem.cutScalar(u8, stem, '-') orelse return false;
-    if (pair[0].len == 0 or pair[0][0] == '0' or !m.task.validHex(pair[1], 64)) return false;
-    for (pair[0]) |ch| if (!std.ascii.isDigit(ch)) return false;
-    _ = std.fmt.parseUnsigned(u64, pair[0], 10) catch return false;
-    return true;
+/// A legacy foreground ref can include a directory prefix. Use only its basename.
+pub const Ref = struct {
+    leaf: []const u8,
+    bg: bool,
+    canonical: bool,
+
+    pub fn parse(path: []const u8) !Ref {
+        const leaf = Io.Dir.path.basename(path);
+        const stem = mem.cutSuffix(u8, leaf, ".log") orelse return error.InvalidArtifact;
+        const epoch, const hash = mem.cutScalar(u8, stem, '-') orelse return error.InvalidArtifact;
+        _ = std.fmt.parseUnsigned(u64, epoch, 10) catch return error.InvalidArtifact;
+        _ = m.BlobHash.parse(hash) catch return error.InvalidArtifact;
+        const digits = for (epoch) |ch| {
+            if (!std.ascii.isDigit(ch)) break false;
+        } else true;
+        const bg = isBackground(path);
+        const exact = !bg or mem.eql(u8, path["artifacts/bg/".len..], leaf);
+        return .{ .leaf = leaf, .bg = bg, .canonical = exact and digits and epoch.len > 0 and epoch[0] != '0' and m.task.validHex(hash, 64) };
+    }
+
+    pub fn open(ref: Ref, io: Io, dir: Io.Dir) !Io.File {
+        const artifacts = try dir.openDir(io, "artifacts", .{ .follow_symlinks = false });
+        defer artifacts.close(io);
+        if (!ref.bg) return fs.regular(io, artifacts, ref.leaf);
+        if (!ref.canonical) return error.InvalidArtifact;
+        const bg = try artifacts.openDir(io, "bg", .{ .follow_symlinks = false });
+        defer bg.close(io);
+        const f = try fs.regular(io, bg, ref.leaf);
+        errdefer f.close(io);
+        if ((try f.stat(io)).nlink != 1) return error.InvalidArtifact;
+        return f;
+    }
+};
+
+/// Create only a derived, exclusive leaf. Workers borrow the session directory until joined.
+pub fn createBackgroundArchive(io: Io, dir: Io.Dir, id: []const u8) !Io.File {
+    var buf: [128]u8 = undefined;
+    const leaf = Io.Dir.path.basename(try m.task.archivePath(&buf, id));
+    const artifacts = try dir.createDirPathOpen(io, "artifacts", fs.create_dirs);
+    defer artifacts.close(io);
+    const bg = try artifacts.createDirPathOpen(io, "bg", fs.create_dirs);
+    defer bg.close(io);
+    if ((try bg.stat(io)).permissions.toMode() & 0o5777 != owner.private_dir.toMode()) return error.InvalidArtifact;
+    const f = try bg.createFile(io, leaf, .{ .exclusive = true, .permissions = owner.private_file });
+    errdefer f.close(io);
+    const stat = try f.stat(io);
+    if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o7777 != owner.private_file.toMode()) return error.InvalidArtifact;
+    try owner.syncDir(bg);
+    try owner.syncDir(artifacts);
+    return f;
+}
+
+pub fn openArchiveAt(io: Io, dir: Io.Dir, path: []const u8) !Io.File {
+    return (try Ref.parse(path)).open(io, dir);
 }
 
 fn sweep(io: Io, dir: Io.Dir, keep: Names) !void {
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (entry.kind != .file or !recognized(entry.name) or keep.contains(entry.name)) continue;
+        if (entry.kind != .file or keep.contains(entry.name) or !(Ref.parse(entry.name) catch continue).canonical) continue;
         const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
         if (st.kind != .file or st.nlink != 1 or st.inode != entry.inode) continue;
         dir.deleteFile(io, entry.name) catch continue;
     }
 }
 
-pub fn collect(s: *const S) !void {
+pub fn collect(s: anytype) !void {
     if (s.meta.intents.len != 0) return;
     var arena = std.heap.ArenaAllocator.init(s.gpa);
     defer arena.deinit();
@@ -53,7 +102,7 @@ pub fn collect(s: *const S) !void {
             else => {},
         };
     }
-    const options: Io.Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
+    const options = fs.create_dirs.open_options;
     const dir = try s.dir.openDir(s.io, "artifacts", options);
     defer dir.close(s.io);
     try sweep(s.io, dir, foreground);
@@ -110,16 +159,45 @@ pub fn reserve(dir: Io.Dir, bytes: u64, entries: u64) !void {
     }
 }
 
-pub fn copy(io: Io, dir: Io.Dir, leaf: []const u8, input: Io.File, size: u64, remaining: usize, meta_bytes: u64) !void {
+/// Retain the validated relative path for the launcher's single diagnostic.
+pub const ForkFailure = struct {
+    path: [Io.Dir.max_path_bytes]u8 = undefined,
+    len: usize = 0,
+};
+
+pub fn copyArchive(io: Io, src: Io.Dir, dst: Io.Dir, path: []const u8, size: u64, failure: *ForkFailure, remaining: usize, meta_bytes: u64) !void {
+    const ref = try Ref.parse(path);
+    const input = try ref.open(io, src);
+    defer input.close(io);
+    const sub = if (ref.bg) "artifacts/bg" else "artifacts";
+    const before = try input.stat(io);
+    failure.len = (try std.fmt.bufPrint(&failure.path, "{s}/{s}", .{ sub, ref.leaf })).len;
+    if (before.size != size) return error.ArchiveSizeMismatch;
+    const root = try dst.createDirPathOpen(io, "artifacts", fs.create_dirs);
+    defer root.close(io);
+    const dir = if (ref.bg) try root.createDirPathOpen(io, "bg", fs.create_dirs) else root;
+    defer if (ref.bg) dir.close(io);
+    try copy(io, dir, ref.leaf, input, size, remaining, meta_bytes);
+    errdefer dir.deleteFile(io, ref.leaf) catch {};
+    const current = try ref.open(io, src);
+    defer current.close(io);
+    const after = try current.stat(io);
+    if (before.inode != after.inode or before.mtime.nanoseconds != after.mtime.nanoseconds or after.size != size) return error.ArchiveSizeMismatch;
+    if (ref.bg) try owner.syncDir(root);
+    try owner.syncDir(dst);
+    failure.len = 0;
+}
+
+fn copy(io: Io, dir: Io.Dir, leaf: []const u8, input: Io.File, size: u64, remaining: usize, meta_bytes: u64) !void {
     const cloned = if (os == .macos) blk: {
         var name: [Io.Dir.max_name_bytes:0]u8 = undefined;
         const z = try std.fmt.bufPrintSentinel(&name, "{s}", .{leaf}, 0);
         break :blk fclonefileat(input.handle, dir.handle, z.ptr, 0) == 0;
     } else false;
-    const output = if (cloned) S.fs.regular(io, dir, leaf) catch |err| {
+    const output = if (cloned) fs.regular(io, dir, leaf) catch |err| {
         dir.deleteFile(io, leaf) catch {};
         return err;
-    } else try dir.createFile(io, leaf, .{ .exclusive = true, .permissions = S.fs.private });
+    } else try dir.createFile(io, leaf, .{ .exclusive = true, .permissions = owner.private_file });
     defer output.close(io);
     errdefer dir.deleteFile(io, leaf) catch {};
     // Linux FICLONE takes the source fd by value.
@@ -137,7 +215,7 @@ pub fn copy(io: Io, dir: Io.Dir, leaf: []const u8, input: Io.File, size: u64, re
     const stat = try output.stat(io);
     if (stat.size != size or stat.nlink != 1) return error.ArchiveSizeMismatch;
     try output.sync(io);
-    try S.fs.syncDir(dir);
+    try owner.syncDir(dir);
 }
 
 test "S1 fork reserves inodes and rounded copy blocks" {

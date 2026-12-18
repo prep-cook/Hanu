@@ -2,7 +2,7 @@
 const std = @import("std");
 const provider = @import("hanu_provider");
 const transport = provider.transport;
-const config = @import("config.zig");
+const Config = @import("settings.zig").Config;
 const files = @import("files.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -83,32 +83,23 @@ pub fn checkPermissions(io: Io, home: Text) void {
     if (st.kind == .file and st.nlink == 1 and st.permissions.toMode() & 0o044 != 0) warn(error.ReadableCredentials);
 }
 
-pub const Reader = struct {
-    arena: A,
-    io: Io,
-
-    pub fn lookup(reader: *Reader) config.auth.Lookup {
-        return .{ .context = reader, .get = get };
-    }
-
-    fn get(context: ?*anyopaque, cfg: config.Config) !?Text {
-        if (cfg.home.len == 0) return null;
-        const reader: *Reader = @ptrCast(@alignCast(context.?));
-        const store = read(reader.arena, reader.io, cfg.home) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            warn(err);
-            return null;
-        };
-        if (store.providers.count() == 0) return null;
-        if (cfg.trusted_api != null and std.meta.eql(cfg.trusted_api.?, cfg.api)) {
-            if (store.providers.get(name(cfg.api))) |record| {
-                if (eql(u8, try string(record, "base"), cfg.urls.base)) return try string(record, "key");
-            }
-        }
-        std.log.warn("no matching saved key; check the provider and base_url in your setup", .{});
+/// read validates every record, including its key, before selection.
+pub fn get(a: A, io: Io, cfg: Config) !?Text {
+    if (cfg.home.len == 0) return null;
+    const store = read(a, io, cfg.home) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        warn(err);
         return null;
+    };
+    if (store.providers.count() == 0) return null;
+    if (cfg.trusted_api != null and std.meta.eql(cfg.trusted_api.?, cfg.api)) {
+        if (store.providers.get(name(cfg.api))) |record| {
+            if (eql(u8, try string(record, "base"), cfg.urls.base)) return try string(record, "key");
+        }
     }
-};
+    std.log.warn("no matching saved key; check the provider and base_url in your setup", .{});
+    return null;
+}
 
 fn loopback(base: Text) bool {
     const uri = std.Uri.parse(base) catch return false;
@@ -144,30 +135,4 @@ pub fn prepare(a: A, io: Io, home: Text, api: Api, url: Text, paste: ?Text, conf
     } else if (!store.providers.orderedRemove(id)) return error.MissingCredential;
     const bytes = try std.json.Stringify.valueAlloc(a, .{ .version = 1, .providers = Value{ .object = store.providers } }, .{});
     return .{ .path = .{ .root = home, .relative = ".config/hanu" }, .access = .credentials, .limit = limit, .original = store.original, .bytes = bytes };
-}
-
-test "Reader.get requires both the saved base and the trusted API to match" {
-    const t = std.testing;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    var env = std.process.Environ.Map.init(a);
-    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
-    try env.put("HANU_BASE_URL", "https://example.test/proxy/v1");
-    const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run);
-    var writes = files.Writes.initFill(null);
-    writes.set(.credentials, try prepare(a, t.io, cfg.home, cfg.api, cfg.urls.base, "fixture", null));
-    var done: files.Completed = .empty;
-    try files.publish(a, t.io, tmp.dir, writes, &done);
-
-    var reader: Reader = .{ .arena = a, .io = t.io };
-    try t.expectEqualStrings("fixture", (try Reader.get(&reader, cfg)).?);
-    var other_base = cfg;
-    other_base.urls = try transport.endpoints(a, "https://example.test/other/v1", cfg.api);
-    try t.expectEqual(null, try Reader.get(&reader, other_base));
-    var other_api = cfg;
-    other_api.trusted_api = .messages;
-    try t.expectEqual(null, try Reader.get(&reader, other_api));
 }

@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const v = @import("vaxis");
-const Doc = @import("render_text.zig");
+const units = @import("text_units.zig");
 const t = @import("theme.zig");
 const media = @import("media.zig");
 const mem = std.mem;
@@ -47,9 +47,9 @@ pub const Part = struct {
     kind: enum { decoration, content, gap, cell } = .decoration,
     card: ?*media.Card = null,
 
-    pub fn paint(p: Part, pal: *const t.Palette, w: v.Window, y: u16, g: ?*media.Graphics, links: ?Doc.Links) void {
+    pub fn paint(p: Part, pal: *const t.Palette, w: v.Window, y: u16, links: anytype) void {
         if (p.kind == .gap) return;
-        if (p.card) |card| return card.paint(pal, g, w, y, p.x);
+        if (p.card) |card| return card.paint(pal, w, y, p.x);
         var style = p.style.resolve(pal);
         if (p.repeat != 0) return pal.fill(w, y, p.x, p.x + p.repeat, p.text, style);
         const link: v.Cell.Hyperlink = if (links != null and p.link != null) links.?.get(p.link.?) else .{};
@@ -62,16 +62,19 @@ pub const Part = struct {
 };
 
 a: A,
-doc: *Doc,
+text: []const u8,
+rows: *std.ArrayList(units.Row),
+parts: *std.ArrayList(Part),
+media_cache: *media.Cache,
 width: u16,
 
 fn begin(l: *Layout, start: usize, end: usize) !void {
-    try l.doc.rows.append(l.a, .{ .start = start, .end = end, .first = @intCast(l.doc.parts.items.len) });
+    try l.rows.append(l.a, .{ .start = start, .end = end, .first = @intCast(l.parts.items.len) });
 }
 
 fn add(l: *Layout, part: Part) !void {
-    try l.doc.parts.append(l.a, part);
-    l.doc.rows.items[l.doc.rows.items.len - 1].count += 1;
+    try l.parts.append(l.a, part);
+    l.rows.items[l.rows.items.len - 1].count += 1;
 }
 
 fn put(l: *Layout, x: u16, text: []const u8, style: Style) !void {
@@ -83,7 +86,7 @@ fn fill(l: *Layout, x: u16, n: u16, glyph: []const u8, style: Style) !void {
 }
 
 fn picture(l: *Layout, start: usize, end: usize, alt: []const u8, path: []const u8) !void {
-    const card = try l.doc.media_cache.get(l.a, alt, path);
+    const card = try l.media_cache.get(l.a, alt, path);
     try card.layout(l.a, l.width);
     const count = if (card.rows == 0) 1 else card.rows + 2;
     for (0..count) |i| {
@@ -177,7 +180,7 @@ const Inline = struct {
         if (it.literal or span.style.fg == .code or span.image != null or span.link != null) return span;
         var at: usize = 0;
         while (mem.findAnyPos(u8, span.text, at, "hf")) |i| : (at = i + 1) {
-            const url = Doc.bareUrl(span.text[i..]) orelse continue;
+            const url = units.bareUrl(span.text[i..]) orelse continue;
             if (i != 0) {
                 it.prose = span.suffix(i);
                 span.text = span.text[0..i];
@@ -213,7 +216,7 @@ const Flow = struct {
             f.pending = null;
             var it = v.unicode.graphemeIterator(span.text);
             const end = while (it.next()) |g| {
-                if (!Doc.isSpace(g.bytes(span.text))) break g.start;
+                if (!units.isSpace(g.bytes(span.text))) break g.start;
             } else span.text.len;
             if (end != 0) try l.add(.{ .x = x, .text = span.text[0..end], .kind = .gap });
             if (end < span.text.len) {
@@ -224,7 +227,7 @@ const Flow = struct {
     }
 
     fn take(f: *Flow, l: *Layout, start: u16, width: u16) !u16 {
-        const row = &l.doc.rows.items[l.doc.rows.items.len - 1];
+        const row = &l.rows.items[l.rows.items.len - 1];
         var gap: ?Break = null;
         var spaced = true;
         var used: u16 = 0;
@@ -235,7 +238,7 @@ const Flow = struct {
             while (it.next()) |g| {
                 const glyph = g.bytes(span.text);
                 if (!f.tokens.literal) {
-                    const space = Doc.isSpace(glyph);
+                    const space = units.isSpace(glyph);
                     if (space and !spaced) gap = .{
                         .used = used,
                         .count = row.count,
@@ -248,7 +251,7 @@ const Flow = struct {
                 if (n > width - used) {
                     if (gap) |br| {
                         row.count = br.count;
-                        l.doc.parts.shrinkRetainingCapacity(row.first + row.count);
+                        l.parts.shrinkRetainingCapacity(row.first + row.count);
                         if (br.prefix.text.len != 0) try l.add(br.prefix);
                         f.* = br.next;
                         try f.skipSpaces(l, start);
@@ -295,8 +298,8 @@ fn wrap(l: *Layout, start: usize, end: usize, text: []const u8, line: Line) !voi
         _ = try flow.take(l, hang, l.width - hang);
         const next = flow.rest();
         if (next.len == 0) break;
-        off = @intFromPtr(next.ptr) - @intFromPtr(l.doc.text.items.ptr);
-        l.doc.rows.items[l.doc.rows.items.len - 1].end = off;
+        off = @intFromPtr(next.ptr) - @intFromPtr(l.text.ptr);
+        l.rows.items[l.rows.items.len - 1].end = off;
     }
 }
 
@@ -309,7 +312,7 @@ fn paragraph(l: *Layout, start: usize, end: usize, s: []const u8, line: Line) !v
             if (span.image) |path| {
                 const before = @intFromPtr(span.text.ptr) - @intFromPtr(text.ptr) - 2;
                 const prefix = mem.trimEnd(u8, text[0..before], " ");
-                const at = @intFromPtr(text.ptr) - @intFromPtr(l.doc.text.items.ptr) + before;
+                const at = @intFromPtr(text.ptr) - @intFromPtr(l.text.ptr) + before;
                 if (prefix.len > 0) try l.wrap(off, at, prefix, line);
                 off = end - it.rest.len;
                 try l.picture(at, off, span.text, path);
@@ -437,8 +440,8 @@ fn fence(l: *Layout, start: usize, end: usize, lang: ?[]const u8) !void {
     }
 }
 
-pub fn layout(d: *Doc, a: A, width: u16) !void {
-    var l: Layout = .{ .a = a, .doc = d, .width = width };
+pub fn layout(d: anytype, a: A, width: u16) !void {
+    var l: Layout = .{ .a = a, .text = d.text.items, .rows = &d.rows, .parts = &d.parts, .media_cache = &d.media_cache, .width = width };
     const s = d.text.items;
     if (d.preview) return l.picture(0, s.len, "", s);
     var inside: ?Fence = null;
@@ -545,7 +548,7 @@ fn tableRow(l: *Layout, off: usize, line: []const u8, cols: []Column, pad: u16, 
         for (cols, cells[0..cols.len]) |c, *cell| {
             const n = c.width + pad * 2;
             if (header) try l.fill(x, n, " ", base);
-            const first = l.doc.parts.items.len;
+            const first = l.parts.items.len;
             const used = try cell.take(l, x + pad, c.width);
             const gap = c.width - used;
             const shift = switch (c.alignment) {
@@ -553,7 +556,7 @@ fn tableRow(l: *Layout, off: usize, line: []const u8, cols: []Column, pad: u16, 
                 .right => gap,
                 .center => gap / 2,
             };
-            for (l.doc.parts.items[first..]) |*part| part.x += shift;
+            for (l.parts.items[first..]) |*part| part.x += shift;
             more = more or cell.rest().len != 0;
             x += n;
             try l.add(.{ .x = x, .text = "│", .style = border_style, .kind = .cell });
@@ -564,7 +567,7 @@ fn tableRow(l: *Layout, off: usize, line: []const u8, cols: []Column, pad: u16, 
 
 fn table(l: *Layout, start: usize, header: []const u8, pos: *usize) !bool {
     if (header[header.len - 1] != '|') return false;
-    const s = l.doc.text.items;
+    const s = l.text;
     const sep = mem.sliceTo(s[pos.*..], '\n');
     var p = Pipes.init(sep);
     var heads = Pipes.init(header);
@@ -618,226 +621,6 @@ fn table(l: *Layout, start: usize, header: []const u8, pos: *usize) !bool {
     return true;
 }
 
-fn rowParts(d: *const Doc, i: usize) []const Part {
-    const r = d.rows.items[i];
-    return d.parts.items[r.first..][0..r.count];
-}
-
-test "streaming Markdown: bullets are not deletions; only patches and hunks color code" {
-    const test_ = std.testing;
-    const a = test_.allocator;
-    var d: Doc = .{ .mode = .markdown };
-    defer d.deinit(a);
-    const cases = [_]struct { []const u8, []const u8, Role }{
-        .{ "- item", "item", .text },               .{ "+ list", "+ list", .text },               .{ "```zig", "zig", .code },
-        .{ "- item", "- item", .text },             .{ "@@ not a hunk", "@@ not a hunk", .text },
-        .{ "```", "╰", .border },
-        .{ "```diff", "diff", .code },              .{ "- removed", "- removed", .@"error" },     .{ "+ added", "+ added", .success },
-        .{ "```", "╰", .border },
-        .{ "- item", "item", .text },               .{ "~~~patch", "patch", .code },              .{ "+ added", "+ added", .success },
-        .{ "~~~", "╰", .border },
-        .{ "--- a/file", "--- a/file", .@"error" }, .{ "+++ b/file", "+++ b/file", .success },    .{ "@@ -1 +1 @@", "@@ -1 +1 @@", .focus },
-        .{ "-old", "-old", .@"error" },             .{ "+new", "+new", .success },                .{ "", "", .text },
-        .{ "- item", "item", .text },
-    };
-    for (cases, 0..) |case, i| {
-        try d.append(a, case[0]);
-        try d.layout(a, 80);
-        const parts = rowParts(&d, i);
-        if (case[0].len == 0) {
-            try test_.expectEqual(0, parts.len);
-        } else for (parts) |part| {
-            if (!mem.eql(u8, part.text, case[1])) continue;
-            try test_.expectEqual(case[2], part.style.fg);
-            if (case[2] == .@"error") try test_.expectEqual(.diff_del_bg, part.style.bg);
-            if (case[2] == .success) try test_.expectEqual(.diff_add_bg, part.style.bg);
-            if (case[2] == .focus) try test_.expect(part.style.bold);
-            break;
-        } else return error.MissingPart;
-        try d.append(a, "\n");
-    }
-    try test_.expectEqual(.tool_bg, rowParts(&d, 3)[0].style.bg);
-    try test_.expectEqualStrings("│", rowParts(&d, 3)[1].text);
-    try test_.expectEqualStrings("•", rowParts(&d, 20)[0].text);
-}
-
-test "headings, hanging markers, rules, balanced spans and cards are Markdown-only" {
-    const test_ = std.testing;
-    const a = test_.allocator;
-    const input = "# A\n## B\n### C\n  * nested\n12. order\n> quote\n---\n***\n___\n**bold** `x` [go](here) **open\n" ++
-        "before ![alt](missing) after\n```\n![literal](ignored) **x**\n```";
-    var d: Doc = .{};
-    defer d.deinit(a);
-    try d.replace(a, input);
-    try d.layout(a, 120);
-    try test_.expectEqualStrings(input, d.text.items);
-    try test_.expect(d.parts.items.len == 0 and d.media_cache.head == null);
-    d.mode = .markdown;
-    try d.replace(a, input);
-    try d.layout(a, 120);
-    for ([_]Role{ .accent, .focus, .text }, 0..) |color, i| {
-        const h = rowParts(&d, i)[0];
-        try test_.expect(h.style.bold and h.text.len == 1);
-        try test_.expectEqual(color, h.style.fg);
-    }
-    const bullet = rowParts(&d, 3)[0];
-    try test_.expectEqualStrings("•", bullet.text);
-    try test_.expectEqual(2, bullet.x);
-    try test_.expectEqual(.accent, bullet.style.fg);
-    try test_.expectEqualStrings("12.", rowParts(&d, 4)[0].text);
-    try test_.expectEqualStrings("▎", rowParts(&d, 5)[0].text);
-    try test_.expect(rowParts(&d, 5)[1].style.italic);
-    for (6..9) |i| try test_.expectEqual(120, rowParts(&d, i)[0].repeat);
-    const inline_parts = rowParts(&d, 9);
-    try test_.expect(inline_parts[0].style.bold);
-    try test_.expectEqualStrings("bold", inline_parts[0].text);
-    try test_.expectEqual(.overlay_bg, inline_parts[2].style.bg);
-    try test_.expectEqual(.code, inline_parts[2].style.fg);
-    try test_.expectEqualStrings("go", inline_parts[4].text);
-    try test_.expectEqual(.text, inline_parts[4].style.fg);
-    try test_.expectEqualStrings("here", inline_parts[4].link.?);
-    try test_.expectEqualStrings(" **open", inline_parts[5].text);
-    try test_.expectEqualStrings("before", rowParts(&d, 10)[0].text);
-    try test_.expectEqualStrings("alt", rowParts(&d, 11)[0].card.?.alt);
-    try test_.expectEqualStrings("after", rowParts(&d, 12)[0].text);
-    try test_.expectEqualStrings("![literal](ignored) **x**", rowParts(&d, 14)[2].text);
-    try test_.expect(d.media_cache.head.?.next == null);
-}
-
-test "words wrap across inline styles and align under markers and in table cells" {
-    const test_ = std.testing;
-    const a = test_.allocator;
-    var d: Doc = .{ .mode = .markdown };
-    defer d.deinit(a);
-    try d.replace(a, "alpha **ch**ange\n- alpha   change\n> alpha change\n1. hello change\n```\nalpha change\n```\n@@ a change");
-    try d.layout(a, 9);
-    try test_.expectEqualStrings("alpha", rowParts(&d, 0)[0].text);
-    const styled = rowParts(&d, 1);
-    try test_.expectEqualStrings("ch", styled[0].text);
-    try test_.expect(styled[0].style.bold);
-    try test_.expectEqualStrings("ange", styled[1].text);
-    for ([_]usize{ 3, 5, 7 }, [_]u16{ 2, 2, 3 }) |i, indent| {
-        const continuation = rowParts(&d, i);
-        const word = continuation[continuation.len - 1];
-        try test_.expectEqual(indent, word.x);
-        try test_.expectEqualStrings("change", word.text);
-    }
-    try test_.expectEqualStrings("▎", rowParts(&d, 5)[0].text);
-    try test_.expectEqualStrings("alpha c", rowParts(&d, 9)[2].text);
-    try test_.expectEqualStrings("hange", rowParts(&d, 10)[2].text);
-    try test_.expectEqualStrings("@@ a ch", rowParts(&d, 12)[2].text);
-
-    try d.replace(a, "界  x");
-    try d.layout(a, 1);
-    try test_.expectEqual(2, d.rows.items.len);
-    try test_.expectEqualStrings("…", rowParts(&d, 0)[0].text);
-    try test_.expectEqualStrings("x", rowParts(&d, 1)[0].text);
-
-    try d.replace(a, "| Value |\n| --- |\n| alpha change |");
-    try d.layout(a, 11);
-    for ([_][]const u8{ "alpha", "change" }, 3..) |word, i| {
-        const cell = rowParts(&d, i);
-        try test_.expectEqualStrings(word, cell[1].text);
-        try test_.expectEqual(2, cell[1].x);
-        try test_.expectEqual(10, cell[cell.len - 1].x);
-    }
-}
-
-test "pipe tables: bytewise streaming, rendered grapheme widths, alignment and wrapping" {
-    const test_ = std.testing;
-    const a = test_.allocator;
-    var d: Doc = .{ .mode = .markdown };
-    defer d.deinit(a);
-    const input = "| **Key** | Column | Count |\n|:---|:---:|---:|\n| **界** | `👩‍🚀` | 7 |";
-    for (input) |byte| {
-        try d.append(a, &.{byte});
-        try d.layout(a, 80);
-        for (d.rows.items) |row| try test_.expect(std.unicode.utf8ValidateSlice(d.text.items[row.start..row.end]));
-    }
-    try test_.expectEqual(5, d.rows.items.len);
-    const header = rowParts(&d, 1)[2];
-    try test_.expectEqualStrings("Key", header.text);
-    try test_.expect(header.style.bold);
-    try test_.expectEqual(.accent, header.style.fg);
-    try test_.expectEqual(.tool_bg, header.style.bg);
-    const row = rowParts(&d, 3);
-    try test_.expectEqualStrings("界", row[1].text);
-    try test_.expect(row[1].style.bold);
-    try test_.expectEqual(2, row[1].x);
-    try test_.expectEqualStrings("👩‍🚀", row[3].text);
-    try test_.expectEqual(.overlay_bg, row[3].style.bg);
-    try test_.expectEqual(10, row[3].x);
-    try test_.expectEqual(21, row[5].x);
-    try test_.expectEqual(23, row[6].x);
-    try d.append(a, "\n| more | abcdefghij\\|**klmno** | 1234567890");
-    for (1..25) |cols| {
-        try d.layout(a, @intCast(cols));
-        if (cols < 10) continue; // gracefully unboxed when even CJK cannot fit
-        const top = rowParts(&d, 0);
-        try test_.expectEqualStrings("╭", top[0].text);
-        try test_.expectEqual(cols - 1, top[6].x);
-        try test_.expect(d.rows.items.len > 6);
-        for (d.rows.items, 0..) |_, i| {
-            var edges: usize = 0;
-            for (rowParts(&d, i)) |p| {
-                if (p.kind == .gap) continue;
-                if (p.repeat == 0 and p.style.fg == .border) {
-                    try test_.expectEqual(top[2 * edges].x, p.x);
-                    edges += 1;
-                } else try test_.expect(p.x + @max(p.repeat, t.width(p.text)) <= top[2 * edges].x);
-            }
-            try test_.expectEqual(4, edges);
-        }
-    }
-}
-
-test "a wrapped label or bare URL retains one borrowed target across word and grapheme breaks" {
-    const T = std.testing;
-    const a = T.allocator;
-    var d: Doc = .{ .mode = .markdown };
-    defer d.deinit(a);
-    const url = "https://a.test/b(c)[d]{e}";
-    const target = "./a b#L5";
-    try d.replace(a, "see [long link 界面](" ++ target ++ ") and **here (" ++ url ++ ")).,;:!?**\n" ++
-        "`https://inline` src/foo.zig:483\n```\nhttps://code\n```\n");
-    for ([_]u16{ 3, 6, 11, 80 }) |width| {
-        try d.layout(a, width);
-        var label: std.ArrayList(u8) = .empty;
-        defer label.deinit(a);
-        var bare: std.ArrayList(u8) = .empty;
-        defer bare.deinit(a);
-        for (d.parts.items) |part| {
-            const link = part.link orelse continue;
-            try T.expectEqual(.text, part.style.fg); // resolved only at paint time
-            if (mem.eql(u8, link, target)) {
-                for (part.text) |b| if (b != ' ') try label.append(a, b);
-            } else {
-                try T.expectEqualStrings(url, link);
-                try T.expect(part.style.bold);
-                try bare.appendSlice(a, part.text);
-            }
-        }
-        try T.expectEqualStrings("longlink界面", label.items);
-        try T.expectEqualStrings(url, bare.items);
-    }
-    for ([_][]const u8{ " ", "\n", "\u{3000}", "\"", "<", ">", "\u{9c}", "\x9c", "\x1b" }) |sep| {
-        const raw = try a.print("http://h/x(a))]}}.{s}tail", .{sep});
-        defer a.free(raw);
-        try T.expectEqualStrings("http://h/x(a)", Doc.bareUrl(raw).?);
-    }
-}
-
-test "fence info and zero to three spaces agree in layout and lastCode" {
-    const T = std.testing;
-    const a = T.allocator;
-    var d: Doc = .{ .mode = .markdown };
-    defer d.deinit(a);
-    const input = "```name```\n   ```zig\nvalid()\n    ```\n```\n    ```txt\nignored\n    ```";
-    try d.replace(a, input);
-    try d.layout(a, 50);
-    try T.expectEqualStrings("valid()\n    ```\n", lastCode(input).?);
-    try T.expectEqualStrings("╭", rowParts(&d, 1)[0].text);
-    try T.expectEqualStrings("    ```", rowParts(&d, 3)[2].text);
-    try T.expectEqualStrings("╰", rowParts(&d, 4)[0].text);
-    try T.expectEqual(.text, rowParts(&d, 6)[0].style.fg);
+test {
+    _ = @import("markdown_test.zig");
 }

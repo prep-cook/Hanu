@@ -9,7 +9,6 @@ const Object = std.json.ObjectMap;
 const eq = std.mem.eql;
 const stringify = std.json.Stringify.valueAlloc;
 
-pub const Profile = enum { deepseek, glm, kimi };
 pub const Request = struct { body: []const u8, stream: Stream };
 
 const ToolCall = struct {
@@ -33,7 +32,7 @@ const Message = struct {
 // The projection normalizes null to empty text and parses arguments into CommandSpec.
 // Restore their original spelling only on the assistant that produced this blob.
 const Replay = struct {
-    profile: Profile,
+    profile: common.Profile,
     projection: []const u8,
     previous: ?[]const u8 = null,
     null_content: bool,
@@ -47,11 +46,7 @@ fn assistant(s: *Stream, row: m.context.Row, blobs: []const m.context.ResolvedBl
     const projection = try common.assistantDigest(a, row.text orelse "", calls);
     var replay: ?Replay = null;
     for (row.refs()) |ref| {
-        const item = try s.producer.resolve(a, ref, blobs) orelse continue;
-        const r = std.json.parseFromValueLeaky(Replay, a, item, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return error.PrivateHistoryMismatch,
-        };
+        const r = try s.producer.replay(Replay, a, ref, blobs) orelse continue;
         // An edit or reordering invalidates private replay, not the public row.
         if (r.profile != s.profile or !eq(u8, r.projection, projection) or !eq(u8, r.previous orelse "", s.previous orelse "")) continue;
         if (r.arguments.len != calls.len) return error.PrivateHistoryMismatch;
@@ -76,8 +71,8 @@ fn assistant(s: *Stream, row: m.context.Row, blobs: []const m.context.ResolvedBl
 
 /// Encode a closed projection followed by pending user messages. The stream inherits
 /// the same producer and preceding assistant as the request it will complete.
-pub fn encode(a: A, profile: Profile, endpoint: []const u8, in: common.Input) !Request {
-    if (in.running != null or in.live.len != 0 or in.starts.len != 0 or in.background.len != 0) return error.BackgroundReplayUnsupported;
+pub fn encode(a: A, profile: common.Profile, endpoint: []const u8, in: common.Input) !Request {
+    try in.rejectBackground();
     var stream: Stream = .{
         .arena = a,
         .scratch = .init(a),
@@ -89,7 +84,7 @@ pub fn encode(a: A, profile: Profile, endpoint: []const u8, in: common.Input) !R
     for (in.history) |row| try messages.append(a, switch (row.kind) {
         .background_result => return error.BackgroundReplayUnsupported,
         .user => try Message.text(a, "user", row.text orelse return error.InvalidRow),
-        .note => try Message.text(a, "assistant", try a.print("[context note]\n{s}", .{row.text orelse return error.InvalidRow})),
+        .note => .{ .role = "assistant", .content = .{ .string = try common.noteText(a, row) } },
         .assistant => try assistant(&stream, row, in.blobs),
         .tool_output => blk: {
             var msg = try Message.text(a, "tool", row.output orelse return error.InvalidRow);
@@ -137,46 +132,35 @@ fn string(obj: Object, key: []const u8) !?[]const u8 {
     };
 }
 
-fn count(obj: Object, key: []const u8) !?u64 {
-    const value = obj.get(key) orelse return null;
-    return if (value == .null) null else try tokenCount(value);
-}
-
-fn tokenCount(value: Value) !u64 {
-    return switch (value) {
-        .integer => |n| std.math.cast(u64, n) orelse error.InvalidUsage,
-        .number_string => |n| std.fmt.parseInt(u64, n, 10) catch error.InvalidUsage,
-        else => error.InvalidUsage,
-    };
-}
-
-fn usage(profile: Profile, value: Value) !common.Usage {
+fn usage(profile: common.Profile, value: Value) !common.Usage {
     if (value != .object) return error.InvalidUsage;
     const obj = value.object;
-    const input = try count(obj, "prompt_tokens") orelse return error.InvalidUsage;
-    const output = try count(obj, "completion_tokens") orelse return error.InvalidUsage;
+    const input = try common.count(obj, "prompt_tokens") orelse return error.InvalidUsage;
+    const output = try common.count(obj, "completion_tokens") orelse return error.InvalidUsage;
     const details: Object = if (obj.get("prompt_tokens_details")) |v| switch (v) {
         .object => |d| d,
         .null => if (profile == .kimi) return error.InvalidUsage else .empty,
         else => return error.InvalidUsage,
     } else .empty;
-    var cached = try count(details, "cached_tokens");
+    var cached = try common.count(details, "cached_tokens");
     for ([_][]const u8{ "cached_tokens", "prompt_cache_hit_tokens" }) |key| {
-        const n = try count(obj, key) orelse continue;
+        const n = try common.count(obj, key) orelse continue;
         if (cached != null and cached.? != n) return error.InvalidUsage;
         cached = n;
     }
-    if (try count(obj, "prompt_cache_miss_tokens")) |miss| {
+    if (try common.count(obj, "prompt_cache_miss_tokens")) |miss| {
         if (miss > input or input - miss != (cached orelse 0)) return error.InvalidUsage;
     }
-    return .{
+    const report: common.Usage = .{
         .input_tokens = input,
         .output_tokens = output,
-        .total_tokens = try count(obj, "total_tokens"),
+        .total_tokens = try common.count(obj, "total_tokens"),
         .reads = cached,
         // Moonshot reports writes only for models that bill them.
-        .writes = if (profile == .kimi) try tokenCount(details.get("cache_write_tokens") orelse .{ .integer = 0 }) else 0,
+        .writes = if (profile == .kimi) try common.tokenCount(details.get("cache_write_tokens") orelse .{ .integer = 0 }) else 0,
     };
+    try report.validate();
+    return report;
 }
 
 const Fault = struct {
@@ -214,7 +198,7 @@ fn choiceZero(packet: Object) !?Object {
     if (choices.len == 0) return null;
     if (choices.len != 1 or choices[0] != .object) return error.InvalidChoice;
     const choice = choices[0].object;
-    if (try count(choice, "index") != 0) return error.InvalidChoice;
+    if (try common.count(choice, "index") != 0) return error.InvalidChoice;
     return choice;
 }
 
@@ -285,7 +269,7 @@ pub const Stream = struct {
     secrets: common.Secrets = .{},
     scratch: std.heap.ArenaAllocator,
     producer: common.Producer,
-    profile: Profile,
+    profile: common.Profile,
     previous: ?[]const u8 = null,
     bytes: usize = 0,
     seen: bool = false,
@@ -315,25 +299,10 @@ pub const Stream = struct {
         return .{ .assistant_text = s.text.items[0..s.visible], .tool_calls = s.ready, .status = .incomplete };
     }
 
-    pub fn recordUsage(s: *Stream, report: common.Usage) void {
-        report.validate() catch return s.rejectUsage();
-        s.latest_usage = report;
-    }
-
-    fn rejectUsage(s: *Stream) void {
-        s.invalid_usage = true;
-        if (s.finished and (s.latest_usage catch null) == null) s.latest_usage = error.InvalidUsage;
-    }
-
-    fn markFinished(s: *Stream) void {
-        s.finished = true;
-        if (s.invalid_usage) s.rejectUsage();
-    }
-
     fn tool(s: *Stream, item: Value, shielded: bool) !void {
         if (item != .object) return error.InvalidCall;
         const d = item.object;
-        const index = try count(d, "index") orelse return error.MissingIndex;
+        const index = try common.count(d, "index") orelse return error.MissingIndex;
         if (index >= common.item_limit) return error.StreamLimit;
         if (try string(d, "type")) |kind| if (!eq(u8, kind, "function")) return error.InvalidCall;
         while (s.slots.items.len <= index) try s.slots.append(s.arena, .{});
@@ -356,7 +325,7 @@ pub const Stream = struct {
     }
 
     fn done(s: *Stream) !common.Update {
-        s.markFinished();
+        common.markFinished(s);
         if (s.refused) return .{ .failed = .{ .incomplete = true, .code = .unknown, .status = 0 } };
         switch (s.finish orelse return error.InvalidFinish) {
             .stop, .tool_calls => {},
@@ -371,8 +340,7 @@ pub const Stream = struct {
         const a = s.arena;
         const args = try a.alloc([]const u8, s.slots.items.len);
         for (args, s.slots.items) |*arg, slot| arg.* = slot.args.items;
-        const blobs = try a.alloc(m.context.ResolvedBlob, 1);
-        blobs[0] = try s.producer.bind(a, Replay{
+        return s.producer.complete(a, .{ .assistant_text = s.text.items, .tool_calls = s.ready }, u, Replay{
             .profile = s.profile,
             .previous = s.previous,
             .projection = try common.assistantDigest(a, s.text.items, s.ready),
@@ -380,24 +348,12 @@ pub const Stream = struct {
             .reasoning_content = if (s.has_reasoning) s.reasoning.items else null,
             .arguments = args,
         });
-        const hashes = try a.alloc(m.BlobHash, 1);
-        hashes[0] = blobs[0].hash;
-        return .{ .completed = .{
-            .model = .{
-                .assistant_text = s.text.items,
-                .tool_calls = s.ready,
-                .opaque_blobs = hashes,
-                .usage = if (u) |report| report.snapshot() else .{},
-            },
-            .blobs = blobs,
-            .usage = u,
-        } };
     }
 
     /// Only [DONE] authorizes completion. Calls sealed on a prior frame are previews.
     pub fn feed(s: *Stream, frame: Frame) !common.Update {
         if (s.finished) return error.InvalidFinish;
-        errdefer s.markFinished();
+        errdefer common.markFinished(s);
         try common.countPayload(&s.bytes, frame.data.len);
         if (eq(u8, frame.data, "[DONE]")) return s.done();
         // Temporary JSON trees must not accumulate over thousands of tiny deltas.
@@ -415,12 +371,12 @@ pub const Stream = struct {
         var report = p.get("usage") orelse .null;
         if (report == .null and choice != null) report = choice.?.get("usage") orelse .null;
         if (report != .null) {
-            if (usage(s.profile, report)) |u| s.recordUsage(u) else |_| s.rejectUsage();
+            if (usage(s.profile, report)) |u| s.latest_usage = u else |_| s.invalid_usage = true;
         }
         if (problem != .null) {
             const fault = try std.json.parseFromValueLeaky(Fault, tmp, problem, .{ .ignore_unknown_fields = true });
-            const status = try count(p, "status") orelse 0;
-            s.markFinished();
+            const status = try common.count(p, "status") orelse 0;
+            common.markFinished(s);
             return .{ .failed = .{
                 .incomplete = s.refused,
                 .code = fault.classify(),

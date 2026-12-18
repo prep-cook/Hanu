@@ -98,10 +98,9 @@ fn exercise(trace: *Trace, dir: Io.Dir, replies: []const []const u8, failure: ?a
     } };
     var base = std.process.Environ.Map.init(a);
     try base.put("PATH", t.environ.getPosix("PATH").?);
-    var r = try R.init(t.allocator, t.io, dir, &base, try dir.realPathFileAlloc(t.io, ".", a), opts, false, .{ .ptr = trace, .receive = Trace.observe });
+    var r = try R.init(t.allocator, t.io, dir, &base, try dir.realPathFileAlloc(t.io, ".", a), opts, false, .{ .ptr = trace, .receive = Trace.observe, .files = if (trace.watch_files) Trace.files else null });
     defer r.deinit();
     trace.runtime = &r;
-    if (trace.watch_files) r.observer.files = .{ .ptr = trace, .notify = Trace.files };
     var peer = try t.io.concurrent(serve, .{ &listener, replies, trace.stop_at == .tool_ready });
     defer peer.cancel(t.io) catch {};
     if (failure) |err| try t.expectError(err, r.run(.human, "go")) else try r.run(.human, "go");
@@ -320,7 +319,7 @@ test "incomplete report follows durable sealed turn but context stays empty" {
     try t.expectEqualStrings("waiting", event.calls[0].call_id);
     const bytes = try tmp.dir.readFileAlloc(t.io, "working/context.jsonl", a, .unlimited);
     try t.expectEqualStrings("", bytes);
-    try m.context.validateWorkingContext(a, bytes, &.{});
+    _ = try m.context.validateForTurn(a, bytes, &.{}, &.{}, null);
     var log: Io.Writer.Allocating = .init(a);
     try R.log(t.allocator, t.io, tmp.dir, &log.writer);
     var lines = std.mem.tokenizeScalar(u8, log.written(), '\n');

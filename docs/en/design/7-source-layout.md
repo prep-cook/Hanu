@@ -2,10 +2,53 @@
 
 See the [directory map](../../../AGENTS.md#layout) for source and test locations and [§1](1-layers.md) for module ownership and allowed imports.
 
-The Messages codec is in `src/provider/messages.zig`.
+Inside `src/provider`:
 
-`src/config/auth.zig` resolves gateway credentials and identifies their source. `src/config/credentials.zig` checks saved keys against the selected gateway and stages changes for the batch writer in `src/config/files.zig`.
+- `codec.zig` (Responses), `chat.zig` (Chat Completions) and `messages.zig` (Messages) share projection, replay, Bash and usage helpers in `common.zig`.
+- `transport.zig` owns the session. `exchange.zig` tracks one attempt, including its progress deadline and terminal result. `ws_link.zig` keeps a single reader and writer task across attempts: TLS 1.3 KeyUpdate can change both directions. Check both buffered plaintext and underlying stream bytes before polling.
+- `http.zig` owns credentials, headers, endpoints, content type and `Retry-After`. `catalog.zig` uses it directly. The HTTP client and each page’s scratch arena use the supplied general-purpose allocator. Release scratch before the next GET; only decoded rows and their strings go into the output arena owned by the model report.
 
-`src/ownership.zig` checks the owner of an open descriptor for both `config` and `hanu_store`.
+Inside `src/app/`:
 
-`src/store/inventory.zig` walks sessions and verifies journal batches. `src/store/stats.zig` owns the daily cache and range summaries. `src/runtime/engine.zig` exports both APIs. L3 resolves the private cache directory and supplies the clock reading.
+- `cli.zig` defines command names, output columns and option rules. `parse.zig` reads operands once, keeping the first usage error while checking for help, version and JSON events. `help.zig` builds help at compile time from the command specifications and `config.keys`.
+- `main.zig` dispatches commands. `launch.zig` checks the launch directory, creates or resumes the session and starts the frontend. A new fork is removed on failure only until the frontend signals startup. `startup_log.zig` holds up to 16 warnings or errors of 4,224 bytes each for the TUI and counts dropped lines.
+
+Inside `src/config/`:
+
+- `settings.zig` defines keys and reads individual layers. `config.zig` resolves them and explains each value. `edit.zig` stages edits and checks the combined preview before interactive save. `files.zig` locks and publishes the batch.
+- `models.zig` loads local capabilities and records the trusted API before applying project overrides. Only `catalog.zig` combines remote observations with benchmark data. Online queries use `auth.zig`, which checks the environment before reading the saved key directly through `credentials.zig`.
+
+`src/ownership.zig` checks open descriptors for `config`, `hanu_store` and `hanu_exec`. Config and Store also share private creation modes and directory sync.
+
+`src/exec/git.zig` owns the launch and status probes. `src/exec/bash.zig` shares its executable lookup and non-reaping exit check. `src/exec/turn_diff.zig` uses the Git runner directly and clears inherited `GIT_*` variables for each scan.
+
+In `src/store/`:
+
+- `session.zig` owns the writer, turn guards and commits. `metadata.zig` checks publication metadata and plans pending tasks. `background_history.zig` indexes their origins and settlements.
+- `journal.zig` frames JSONL records in 16 KiB chunks, verifies hashes and annotations, and replays the journal for recovery and hot forks. `files.zig` handles bounded reads, file identity and atomic replacement. `archives.zig` opens, creates, copies and collects archives.
+- `scan.zig` walks sessions, streams verified batches and salvages damaged logs. `inventory.zig` handles names, listings and locked removal. `report.zig` builds exports and run handoffs; `handoff.zig` manages the separate live task exchange.
+- `stats.zig` owns the daily cache and range summaries. A clean zero-byte journal with no `meta.json` means the session has not started. After publication, a zero-byte journal is unreadable, including in a fork. `src/runtime/engine.zig` exposes inventory and Stats. L3 supplies the private cache directory and clock reading.
+
+Inside `src/runtime/`:
+
+- `engine.zig` owns runtime state, initialization, shutdown and frontend queries. It binds sibling implementations to the owner type at compile time. Only test builds load `engine_test.zig` and `recovery_test.zig`.
+- `controls.zig` parses commands, manages steering and reconciles navigation. `turn.zig` owns foreground attempts, tool authorization and publication. `queue.zig` is the single mailbox.
+- `tasks.zig` plans, activates and settles background work and checks auto-wake eligibility. `background.zig` manages slots, workers and archive verification.
+- `files.zig` reads the plan and captures turn files. `project_instructions.zig` locates project instructions. `accounting.zig` tracks limits, child budgets and run handoffs; `ledger.zig` reads and writes run reports.
+
+Inside `src/headless/`:
+
+- `root.zig` owns launch and shutdown. It creates the host before the runtime and releases it after runtime shutdown. Only test builds load `headless_test.zig`.
+- `input.zig` reads bounded JSONL commands. `controller.zig` reserves turns, queues input and handles cancellation, deadlines and handoffs.
+- `host.zig` renders plain text, JSONL and terminal status. `heartbeat.zig` tracks quiet periods and checks the active turn before trying the output stream. The turn and stream locks never nest.
+- `signals.zig` handles SIGINT and worker completion with `signalfd` on Linux and `kqueue` on macOS.
+
+Inside `src/tui/`:
+
+- `app.zig` wires the TTY loop to the runtime. `worker.zig` coordinates turns, controls and observer callbacks. `term.zig` owns signals and terminal modes. `frame.zig` paints the primary region (`region.zig`) and alternate screen. `opener.zig` handles overlay mouse input and link opening.
+- `decoder.zig` frames input. `editor.zig` owns the draft, history, undo, kill ring and paste tokens. `slash.zig` defines the popup and registry; `commands.zig` handles completion and submission.
+- `view.zig` separates shared state from TTY-only `View.ui`. `projection.zig` builds cells from reports and journal replay. `transcript.zig` handles commits, layout, selection and scrolling. `chrome.zig` paints the composer and status lines. `tasks_view.zig` manages the task window, dock and archive tails.
+- `cells.zig` measures blocks and scroll anchors. `bash_cell.zig` groups calls and `turn_files.zig` maps changed files to rows. Only painting interns links. `text_units.zig` defines text boundaries for raw and Markdown layout. `media.zig` caches local raster previews.
+- `panel_io.zig` manages session and preview reads, usage snapshots, agent ledgers and plan reads. `panel/overlays.zig` dispatches the tagged union. `panel/picker.zig` draws rewind and log lists. `panel/text_viewer.zig` uses `panel/find.zig` for search and `panel/pager.zig` for archive windows.
+- `panel/sessions_scan.zig` scans and filters without libvaxis. `panel/sessions.zig` handles keys, preview and drawing. `panel/progress.zig` follows work by ID. `panel/usage.zig`, `panel/context.zig` and `panel/help.zig` draw the other panels.
+- `list_cursor.zig` and `line_input.zig` provide allocation-free viewport and single-line editing state. Locales share `i18n/strings.zig`. Only tests load sibling `*_test.zig` files, including `app_test.zig`, `view_test.zig`, `markdown_test.zig` and those in `panel/`.

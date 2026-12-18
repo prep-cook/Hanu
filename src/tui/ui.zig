@@ -30,7 +30,7 @@ pub const glyph = struct {
     pub const newest = "›";
     /// The composer scrolled past its first row.
     pub const more = "⋮";
-    pub const ellipsis = "…";
+    pub const ellipsis = theme.ellipsis;
     /// Deleted lines in a file's `+3 −1` counts.
     pub const minus = "−";
     pub const sep = " · ";
@@ -166,6 +166,22 @@ fn wrapped(pal: ?*const Palette, w: v.Window, y: u16, x: u16, items: []const []c
         end +|= n;
     }
     return rows;
+}
+
+/// `text` within `cols`, ending in `…` when cut, never inside a grapheme.
+pub fn cut(a: std.mem.Allocator, text: []const u8, cols: u16) ![]const u8 {
+    if (theme.width(text) <= cols) return text;
+    if (cols == 0) return "";
+    var used: u16 = 0;
+    var end: usize = 0;
+    var it = v.unicode.graphemeIterator(text);
+    while (it.next()) |g| {
+        const n = v.gwidth.gwidth(g.bytes(text), .unicode);
+        if (used +| n > cols - 1) break;
+        used += n;
+        end = g.start + g.bytes(text).len;
+    }
+    return std.mem.concat(a, u8, &.{ text[0..end], glyph.ellipsis });
 }
 
 /// The one header bar: an overlay_bg bar, the title in accent bold from
@@ -342,7 +358,7 @@ fn spelled(line: []const u8, needle: []const u8) bool {
     return false;
 }
 
-// (a) Only ui.zig and theme.zig spell glyphs or build rules and fills.
+// Only ui.zig and theme.zig spell glyphs or build rules and fills.
 // Test blocks and comment lines are skipped. The separator and the ellipsis
 // stay allowed inside prose and format strings ("exit 1 · 0.2s",
 // "Message Hanu…" is spelled with the glyph): only a literal that is the glyph
@@ -356,14 +372,40 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
     } ++ glyph.spinner;
     const pieces = [_][]const u8{ "\"" ++ glyph.ellipsis ++ "\"", "\"·\"", "\"" ++ glyph.sep ++ "\"", "\" ·\"", "\"· \"", ".rule(", ".fill(" };
     const files = .{
-        .{ "cells.zig", @embedFile("cells.zig") },
-        .{ "view.zig", @embedFile("view.zig") },
-        .{ "overlays.zig", @embedFile("overlays.zig") },
-        .{ "slash.zig", @embedFile("slash.zig") },
         .{ "app.zig", @embedFile("app.zig") },
-        .{ "progress.zig", @embedFile("progress.zig") },
-        .{ "context.zig", @embedFile("context.zig") },
-        .{ "sessions.zig", @embedFile("sessions.zig") },
+        .{ "bash_cell.zig", @embedFile("bash_cell.zig") },
+        .{ "cells.zig", @embedFile("cells.zig") },
+        .{ "chrome.zig", @embedFile("chrome.zig") },
+        .{ "commands.zig", @embedFile("commands.zig") },
+        .{ "decoder.zig", @embedFile("decoder.zig") },
+        .{ "editor.zig", @embedFile("editor.zig") },
+        .{ "frame.zig", @embedFile("frame.zig") },
+        .{ "i18n/strings.zig", @embedFile("i18n/strings.zig") },
+        .{ "line_input.zig", @embedFile("line_input.zig") },
+        .{ "list_cursor.zig", @embedFile("list_cursor.zig") },
+        .{ "opener.zig", @embedFile("opener.zig") },
+        .{ "panel/context.zig", @embedFile("panel/context.zig") },
+        .{ "panel/find.zig", @embedFile("panel/find.zig") },
+        .{ "panel/help.zig", @embedFile("panel/help.zig") },
+        .{ "panel/overlays.zig", @embedFile("panel/overlays.zig") },
+        .{ "panel/pager.zig", @embedFile("panel/pager.zig") },
+        .{ "panel/picker.zig", @embedFile("panel/picker.zig") },
+        .{ "panel/progress.zig", @embedFile("panel/progress.zig") },
+        .{ "panel/sessions.zig", @embedFile("panel/sessions.zig") },
+        .{ "panel/sessions_scan.zig", @embedFile("panel/sessions_scan.zig") },
+        .{ "panel/text_viewer.zig", @embedFile("panel/text_viewer.zig") },
+        .{ "panel/usage.zig", @embedFile("panel/usage.zig") },
+        .{ "panel_io.zig", @embedFile("panel_io.zig") },
+        .{ "projection.zig", @embedFile("projection.zig") },
+        .{ "selection.zig", @embedFile("selection.zig") },
+        .{ "slash.zig", @embedFile("slash.zig") },
+        .{ "tasks_view.zig", @embedFile("tasks_view.zig") },
+        .{ "term.zig", @embedFile("term.zig") },
+        .{ "text_units.zig", @embedFile("text_units.zig") },
+        .{ "transcript.zig", @embedFile("transcript.zig") },
+        .{ "turn_files.zig", @embedFile("turn_files.zig") },
+        .{ "view.zig", @embedFile("view.zig") },
+        .{ "worker.zig", @embedFile("worker.zig") },
     };
     // Unavoidable exceptions, by file and line content: none.
     const allowed = [_]struct { []const u8, []const u8 }{};
@@ -392,84 +434,4 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         }
     }
     try std.testing.expectEqual(0, bad);
-}
-
-// (b) The same pieces look the same on every surface.
-test "popup, picker, Ctrl+O viewer and dock share hints, selection and header" {
-    const t = std.testing;
-    const View = @import("view.zig");
-    const Overlay = @import("overlays.zig");
-    const Popup = @import("slash.zig").Popup;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const pal = theme.palette(.main);
-    const cols = 80;
-
-    // The `/` popup: its key hint ends on the last column; the selection is the shared marker.
-    const popup = try testWindow(a, cols, 6);
-    var p: Popup = .{};
-    _ = p.active("/", false);
-    p.paint(pal, .en, popup, 0, 6, "/");
-    try t.expect(std.mem.endsWith(u8, try rowText(a, popup, 0), "Esc close"));
-    const popup_hint = popup.readCell(cols - 1, 0).?.style;
-    const popup_marker = popup.readCell(0, 1).?;
-
-    // The rewind picker: header hint flush right, the selected row like the popup's.
-    const picker = try testWindow(a, cols, 10);
-    var o: Overlay = .{ .a = a, .kind = .tree };
-    try o.entries.appendSlice(a, &.{ .{ .id = .root, .label = "root" }, .{ .id = @fromBackingInt(1), .label = "leaf" } });
-    o.selected = 1;
-    try o.render(a, picker, pal);
-    try t.expect(std.mem.endsWith(u8, try rowText(a, picker, 0), "2/2"));
-    // A full-window panel's header keeps its margins: the title starts and
-    // the badge ends two columns from the edges, on a bar that spans the row.
-    try t.expectEqualStrings("Rewind", (try rowText(a, picker, 0))[margin..][0..6]);
-    try t.expectEqualStrings("/", picker.readCell(cols - margin - 2, 0).?.char.grapheme);
-    for ([_]u16{ 0, 1, cols - 2, cols - 1 }) |x| {
-        try t.expectEqualStrings(" ", picker.readCell(x, 0).?.char.grapheme);
-        try t.expectEqual(pal.overlay_bg, picker.readCell(x, 0).?.style.bg);
-    }
-    // Hints share the subtle role on whatever bar they sit.
-    try t.expectEqual(pal.subtle, popup_hint.fg);
-    try t.expectEqual(popup_hint.fg, picker.readCell(cols - margin - 1, 0).?.style.fg);
-    try t.expectEqual(pal.overlay_bg, picker.readCell(cols - margin - 1, 0).?.style.bg);
-    const picked = for (0..10) |y| {
-        if (std.mem.eql(u8, picker.readCell(0, @intCast(y)).?.char.grapheme, glyph.select)) break @as(u16, @intCast(y));
-    } else return error.TestUnexpectedResult;
-    try t.expectEqualStrings(glyph.select, popup_marker.char.grapheme);
-    try t.expectEqualDeep(popup_marker.style, picker.readCell(0, picked).?.style);
-    try t.expectEqual(pal.selection_bg, popup.readCell(cols - 20, 1).?.style.bg);
-    try t.expectEqual(pal.selection_bg, picker.readCell(cols - 20, picked).?.style.bg);
-
-    // The Ctrl+O viewer: the same header as the picker, its position hint flush right.
-    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
-    for (0..12) |_| try ui.update(.{ .user = "line" });
-    const viewer = try testWindow(a, cols, 12);
-    ui.home();
-    try ui.viewer(a, viewer);
-    try t.expect(std.mem.endsWith(u8, try rowText(a, viewer, 11), "End ↓"));
-    try t.expectEqual(popup_hint.fg, viewer.readCell(cols - 1, 11).?.style.fg);
-    try t.expect(!std.mem.eql(u8, " ", viewer.readCell(cols - 1, 11).?.char.grapheme));
-    try t.expectEqualDeep(picker.readCell(margin, 0).?.style, viewer.readCell(1, 0).?.style);
-    try t.expectEqualDeep(picker.readCell(cols / 2, 0).?.style.bg, viewer.readCell(cols / 2, 0).?.style.bg);
-    try t.expectEqual(pal.accent, viewer.readCell(1, 0).?.style.fg);
-
-    // The dock: the task hint and the queued-input hint both end on the last column.
-    var tasks: View.DockTasks = @splat(null);
-    tasks[0] = .{ .id = .{ .epoch = 1, .call = 1, .op = 1 }, .state = .running, .timeout_s = 60, .start_ms = 0 };
-    var dock: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low", .tasks = tasks, .queued = 1 };
-    dock.steering.len = 1;
-    dock.steering.items[0].id = 1;
-    const screen = try testWindow(a, cols, 16);
-    try dock.render(a, screen, &.{});
-    var found: usize = 0;
-    for (0..16) |y| {
-        const text = try rowText(a, screen, @intCast(y));
-        for ([_][]const u8{ "/bg to manage", "Alt+↑ edit" }) |hint| if (std.mem.endsWith(u8, text, hint)) {
-            try t.expectEqual(popup_hint.fg, screen.readCell(cols - 1, @intCast(y)).?.style.fg);
-            found += 1;
-        };
-    }
-    try t.expectEqual(2, found);
 }

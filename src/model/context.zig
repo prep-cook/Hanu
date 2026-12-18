@@ -171,10 +171,6 @@ fn authorize(ref: []const u8, allowed: []const m.BlobHash) !void {
     return error.UnauthorizedBlob;
 }
 
-pub fn validateWorkingContext(gpa: A, bytes: []const u8, allowed: []const m.BlobHash) !void {
-    _ = try validateForTurn(gpa, bytes, allowed, &.{}, null);
-}
-
 /// An edited past must not introduce a call ID that is already in the in-flight batch.
 pub fn validateForTurn(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, reserved: []const []const u8, pos: ?*Position) !FileStats {
     return validateEdit(gpa, bytes, allowed, reserved, pos, &.{}, null);

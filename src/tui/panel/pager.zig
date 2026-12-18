@@ -6,8 +6,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const m = @import("hanu_model");
-const Doc = @import("render_text.zig");
-const sep = @import("ui.zig").glyph.sep;
+const rt = @import("hanu_runtime");
+const Doc = @import("../render_text.zig");
+const sep = @import("../ui.zig").glyph.sep;
 const A = std.mem.Allocator;
 const Io = std.Io;
 const Archive = @This();
@@ -28,8 +29,8 @@ start: Checkpoint = .{},
 /// A background task's archive facts, shown with the window and bounding it.
 facts: ?m.task.Progress = null,
 
-pub fn open(a: A, runtime: *@import("hanu_runtime"), path: []const u8, facts: ?m.task.Progress) !Archive {
-    const file = try runtime.session.openArchive(path);
+pub fn open(a: A, runtime: *rt, path: []const u8, facts: ?m.task.Progress) !Archive {
+    const file = try rt.openArchiveAt(runtime.io, runtime.sessionDir(), path);
     errdefer file.close(runtime.io);
     var arc: Archive = .{
         .file = file,
@@ -48,8 +49,8 @@ pub fn close(arc: Archive, a: A) void {
 }
 
 /// Whether `path` still names this handle's file: the same device and inode.
-pub fn names(arc: *const Archive, runtime: *@import("hanu_runtime"), path: []const u8) !bool {
-    const file = try runtime.session.openArchive(path);
+pub fn names(arc: *const Archive, runtime: *rt, path: []const u8) !bool {
+    const file = try rt.openArchiveAt(runtime.io, runtime.sessionDir(), path);
     defer file.close(arc.io);
     return sameFile(arc.file, file);
 }

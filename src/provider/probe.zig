@@ -7,8 +7,8 @@ pub const codec = @import("codec.zig");
 pub const segment = @import("segment.zig");
 pub const transport = @import("transport.zig");
 
-pub const Wire = codec.Wire;
-pub const Usage = codec.Usage;
+pub const Wire = segment.Wire;
+pub const Usage = @import("common.zig").Usage;
 pub const Result = union(enum) { completed: Usage, http_status: std.http.Status };
 
 pub const Options = struct {
@@ -62,7 +62,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Result {
 }
 
 test {
-    _ = transport;
+    _ = @import("transport_test.zig");
     _ = @import("semantics_test.zig");
     _ = @import("wire_test.zig");
 }

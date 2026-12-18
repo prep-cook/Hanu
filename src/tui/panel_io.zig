@@ -1,0 +1,424 @@
+//! Snapshot reads, session actions and cancellable panel loaders.
+
+const std = @import("std");
+const projection = @import("projection.zig");
+const history = @import("transcript.zig");
+const Todo = @import("todo.zig");
+const Picker = @import("panel/picker.zig");
+const rt = @import("hanu_runtime");
+const m = @import("hanu_model");
+const View = @import("view.zig");
+const overlays = @import("panel/overlays.zig");
+const Index = @import("panel/sessions_scan.zig");
+const Sessions = @import("panel/sessions.zig");
+const Usage = @import("panel/usage.zig");
+const Io = std.Io;
+const A = std.mem.Allocator;
+
+pub fn PanelIO(comptime App: type) type {
+    return struct {
+        /// Read the plan file outside `view.mutex`, then update `view.todo` under it.
+        pub fn readTodo(s: *App) !void {
+            if (s.view.session_dir == null) return; // immutable after startup; null in engine-less tests
+            const buf = try s.a.alloc(u8, Todo.max_bytes + 1);
+            defer s.a.free(buf);
+            const raw = s.engine.readTodo(buf);
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            try s.view.todo.update(s.a, raw, s.view.now());
+        }
+
+        /// Read sessions outside the lock. Use the last launch until the Git probe succeeds.
+        pub fn openSessions(s: *App) !void {
+            var list = (try readSessions(s, false)) orelse return;
+            errdefer list.deinit();
+            const opening = blk: {
+                try s.view.mutex.lock(s.io);
+                defer s.view.mutex.unlock(s.io);
+                s.closeOverlay();
+                s.overlay = .{ .sessions = list };
+                break :blk s.opened.fetchAdd(1, .monotonic) + 1;
+            };
+            // An earlier probe is not waited for: the 2 s bound ends it, and closing
+            // its picker makes it drop what it finds.
+            if (s.launch_dir.len != 0) s.git_probe.concurrent(s.io, probeGit, .{ s, opening }) catch {};
+        }
+
+        /// The launch directory's branch and repository now, for the picker opened as `opening`.
+        fn probeGit(s: *App, opening: u64) void {
+            var ar = std.heap.ArenaAllocator.init(s.a);
+            defer ar.deinit();
+            const git = rt.gitLaunch(ar.allocator(), s.io, s.engine.base, s.launch_dir) catch return;
+            if (git.git_common_dir.len == 0) return;
+            s.view.mutex.lockUncancelable(s.io);
+            defer s.view.mutex.unlock(s.io);
+            if (s.opened.load(.monotonic) != opening) return;
+            const list = sessionList(s) orelse return;
+            list.index.live(list.arena.allocator(), git.git_branch, git.git_common_dir) catch {};
+        }
+
+        /// Open on Session immediately; cancel and join the old readers before replacement.
+        pub fn openUsage(s: *App) !void {
+            // Held from install to spawn: no report replaces the panel in between.
+            s.readers.lockUncancelable(s.io);
+            defer s.readers.unlock(s.io);
+            s.usage_load.cancel(s.io);
+            s.agents_load.cancel(s.io);
+            {
+                try s.view.mutex.lock(s.io);
+                defer s.view.mutex.unlock(s.io);
+                s.closeOverlay();
+                s.overlay = .{ .usage = .{} };
+            }
+            const now = Io.Clock.real.now(s.io).toMilliseconds();
+            s.usage_load.concurrent(s.io, loadUsage, .{ s, now }) catch deliver(s, @as(?*rt.stats.Snapshot, null));
+        }
+
+        /// Under readers. Build the replacement first so failure preserves the open panel.
+        pub fn inspect(s: *App, kind: @FieldType(rt.Report, "inspect")) !void {
+            var next = blk: {
+                try s.view.mutex.lock(s.io);
+                defer s.view.mutex.unlock(s.io);
+                break :blk switch (kind) {
+                    .tree => overlays.Overlay{ .tree = try Picker.Tree.init(s.a, s.engine) },
+                    .context => try overlays.context(s.a, s.engine, &s.view),
+                };
+            };
+            errdefer next.deinit(s.a);
+            s.usage_load.cancel(s.io);
+            s.agents_load.cancel(s.io);
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            s.loan = null;
+            s.closeOverlay();
+            s.overlay = next;
+        }
+
+        fn usageOpen(s: *App) bool {
+            s.view.mutex.lockUncancelable(s.io);
+            defer s.view.mutex.unlock(s.io);
+            return if (s.overlay) |*o| o.* == .usage else false;
+        }
+
+        /// Cancel and join the /usage readers. Never under view.mutex: a reader
+        /// takes it to deliver.
+        pub fn stopReaders(s: *App) void {
+            s.readers.lockUncancelable(s.io);
+            defer s.readers.unlock(s.io);
+            s.usage_load.cancel(s.io);
+            s.agents_load.cancel(s.io);
+        }
+
+        /// Hand a reader's result, Stats or Agents, to the open /usage panel, which
+        /// takes it; dropped when the panel closed.
+        fn deliver(s: *App, result: anytype) void {
+            s.view.mutex.lockUncancelable(s.io);
+            defer s.view.mutex.unlock(s.io);
+            const o = if (s.overlay) |*o| o else null;
+            if (o == null or o.?.* != .usage) {
+                if (result) |done| done.destroy();
+                return;
+            }
+            const u = &o.?.usage;
+            if (@TypeOf(result) == ?*rt.stats.Snapshot) u.loaded(result) else u.agentsLoaded(result);
+        }
+
+        fn loadUsage(s: *App, now: i64) void {
+            const st = blk: {
+                const root = sessionsRoot(s) catch |err| switch (err) {
+                    error.Canceled => return,
+                    else => break :blk null,
+                };
+                defer root.close(s.io);
+                break :blk rt.stats.load(s.a, s.io, root, s.cache_dir, now) catch |err| switch (err) {
+                    error.Canceled => return,
+                    else => null,
+                };
+            };
+            deliver(s, st);
+            s.wake();
+        }
+
+        /// Agents tab or refresh: cancel and join the old read outside view.mutex.
+        pub fn readAgents(s: *App) void {
+            s.readers.lockUncancelable(s.io);
+            defer s.readers.unlock(s.io);
+            // A report may have replaced the panel since the key asked.
+            if (!usageOpen(s)) return;
+            s.agents_load.cancel(s.io);
+            s.agents_load.concurrent(s.io, loadAgents, .{s}) catch deliver(s, @as(?*Usage.Agents, null));
+        }
+
+        fn loadAgents(s: *App) void {
+            const ag = Usage.Agents.load(s.a, s.io, s.engine.sessionDir()) catch |err| switch (err) {
+                error.Canceled => return,
+                else => null,
+            };
+            deliver(s, ag);
+            s.wake();
+        }
+
+        /// The open /resume list; under view.mutex.
+        pub fn sessionList(s: *App) ?*Sessions {
+            const o = if (s.overlay) |*o| o else return null;
+            return if (o.* == .sessions) &o.sessions else null;
+        }
+
+        /// The sessions root, which holds one directory per project.
+        fn sessionsRoot(s: *App) !Io.Dir {
+            return s.engine.sessionDir().openDir(s.io, "../..", .{ .iterate = true });
+        }
+
+        /// This directory's sessions, or every project's, or null once a note says
+        /// they cannot be read.
+        fn readSessions(s: *App, all: bool) !?Sessions {
+            const unreadable = "Cannot read the sessions";
+            var ar = std.heap.ArenaAllocator.init(s.a);
+            defer ar.deinit();
+            const project = s.engine.sessionDir().realPathFileAlloc(s.io, "..", ar.allocator()) catch {
+                try s.note(unreadable);
+                return null;
+            };
+            const root = sessionsRoot(s) catch {
+                try s.note(unreadable);
+                return null;
+            };
+            defer root.close(s.io);
+            const now = Io.Clock.real.now(s.io).toMilliseconds();
+            // `--resume` refuses a session launched in another stable environment.
+            const env = try rt.fingerprint(s.a, s.engine.base);
+            return Sessions.load(s.a, s.io, root, env, .{
+                .current = s.engine.opts.session_id,
+                .now_ms = now,
+                .here = Io.Dir.path.basename(project),
+                .home = s.view.home_dir,
+                .all = all,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {
+                    try s.note(unreadable);
+                    return null;
+                },
+            };
+        }
+
+        /// What /resume asked for, outside the view lock.
+        pub fn sessionAction(s: *App, act: Sessions.Action) !void {
+            switch (act) {
+                .none, .close => {},
+                .open => |p| try choose(s, p),
+                .rename => |r| try renameSession(s, r.pick, r.name),
+                .scope => |f| try rescope(s, f),
+                .preview => |p| try startPreview(s, p),
+            }
+        }
+
+        /// Read and lay out a private preview off-thread. Copy the pick before unlocking.
+        fn startPreview(s: *App, p: Sessions.Pick) !void {
+            s.previews.cancel(s.io);
+            const width = s.terminal.screen.width;
+            const tv = try previewView(s);
+            errdefer {
+                tv.deinit();
+                s.a.destroy(tv);
+            }
+            const ar = try s.a.create(std.heap.ArenaAllocator);
+            ar.* = .init(s.a);
+            errdefer {
+                ar.deinit();
+                s.a.destroy(ar);
+            }
+            const pick = try p.copy(ar.allocator());
+            s.previews.concurrent(s.io, loadPreview, .{ s, tv, ar, pick, width }) catch |err| {
+                // The preview says why it is empty.
+                var buf: [64]u8 = undefined;
+                try showPreview(s, p, tv, width, &.{}, try std.fmt.bufPrint(&buf, "Cannot read the transcript: {t}", .{err}));
+                ar.deinit();
+                s.a.destroy(ar);
+            };
+        }
+
+        fn loadPreview(s: *App, tv: *View, ar: *std.heap.ArenaAllocator, p: Sessions.Pick, width: u16) void {
+            defer {
+                ar.deinit();
+                s.a.destroy(ar);
+            }
+            previewSession(s, tv, p, width) catch {};
+            s.wake();
+        }
+
+        /// Own tv through replay up to the listed head; cancellation between records and cells.
+        fn previewSession(s: *App, tv: *View, p: Sessions.Pick, width: u16) !void {
+            errdefer {
+                tv.deinit();
+                s.a.destroy(tv);
+            }
+            var ar = std.heap.ArenaAllocator.init(s.a);
+            defer ar.deinit();
+            const a = ar.allocator();
+            var nodes: std.ArrayList(*const m.EventNode) = .empty;
+            if (p.head) |head| if (readPreview(s, a, p, head)) |sv| {
+                for (sv.lineage) |step| if (sv.batches[step.batch].verified) try nodes.append(a, step.node);
+            } else |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                else => {},
+            };
+            try projection.replay(tv, nodes.items);
+            try history.prepare(tv, width);
+            try showPreview(s, p, tv, width, nodes.items, null);
+        }
+
+        pub fn readPreview(s: *App, a: A, p: Sessions.Pick, head: u64) !rt.inventory.Salvage {
+            const root = try sessionsRoot(s);
+            defer root.close(s.io);
+            const project = try root.openDir(s.io, p.project, .{ .follow_symlinks = false });
+            defer project.close(s.io);
+            const dir = try project.openDir(s.io, p.id, .{ .follow_symlinks = false });
+            defer dir.close(s.io);
+            return rt.inventory.peekUpTo(a, s.io, dir, head);
+        }
+
+        /// Hand `tv`, read from `nodes`, to the list, which drops it unless `p` is
+        /// still being previewed; `why` replaces its facts when it could not be read.
+        fn showPreview(s: *App, p: Sessions.Pick, tv: *View, width: u16, nodes: []const *const m.EventNode, why: ?[]const u8) !void {
+            var ar = std.heap.ArenaAllocator.init(s.a);
+            defer ar.deinit();
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            const list = sessionList(s);
+            const e = (if (list) |l| l.index.chosen() else null) orelse {
+                tv.deinit();
+                s.a.destroy(tv);
+                return;
+            };
+            try list.?.showTranscript(p.project, p.id, tv, width, why orelse try Sessions.previewFacts(ar.allocator(), e, nodes));
+        }
+
+        /// A preview laid out for another width is read again at this one, on the worker.
+        pub fn refreshPreview(s: *App) !void {
+            var kept = std.heap.ArenaAllocator.init(s.a);
+            defer kept.deinit();
+            const p = blk: {
+                try s.view.mutex.lock(s.io);
+                defer s.view.mutex.unlock(s.io);
+                const list = sessionList(s) orelse return;
+                break :blk try (list.restale() orelse return).copy(kept.allocator());
+            };
+            try startPreview(s, p);
+        }
+
+        /// Preview links must outlive the picker. Name images without reading them.
+        pub fn previewView(s: *App) !*View {
+            const tv = try s.a.create(View);
+            tv.* = .{ .a = s.a, .io = s.io, .host = s.view.host, .model = "", .effort = "", .home_dir = s.view.home_dir, .read_images = false, .ui = .{
+                .active = s.view.ui.active,
+                .borrowed_links = &s.view.ui.link_pool,
+            } };
+            return tv;
+        }
+
+        /// Ctrl+A or Ctrl+W in /resume: read the sessions again for `f`, keeping the search.
+        fn rescope(s: *App, f: Index.Filter) !void {
+            var fresh = (try readSessions(s, f.range != .directory)) orelse return;
+            var owned = true;
+            defer if (owned) fresh.deinit();
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            const old = sessionList(s) orelse return;
+            fresh.index.filter = f;
+            try fresh.index.keep(fresh.arena.allocator(), &old.index);
+            try fresh.search(old.query.text());
+            old.deinit();
+            old.* = fresh;
+            owned = false;
+        }
+
+        /// Recheck the selected session, lock and project mapping before switching.
+        /// On failure refresh the list and explain why the entry is disabled.
+        pub fn choose(s: *App, p: Sessions.Pick) !void {
+            const why = check: {
+                const root = sessionsRoot(s) catch break :check Index.State.gone;
+                defer root.close(s.io);
+                const project = root.openDir(s.io, p.project, .{ .follow_symlinks = false }) catch break :check .gone;
+                defer project.close(s.io);
+                if (p.elsewhere) |dir| if (!Index.placed(s.a, s.io, dir, p.project)) break :check .moved;
+                break :check Index.recheck(s.a, s.io, project, p.id) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => break :check .incomplete,
+                };
+            } orelse {
+                const id = try s.a.dupe(u8, p.id);
+                errdefer s.a.free(id);
+                const dir = if (p.elsewhere) |d| try s.a.dupe(u8, d) else null;
+                errdefer if (dir) |d| s.a.free(d);
+                const project = try s.a.dupe(u8, p.project);
+                errdefer s.a.free(project);
+                try s.view.mutex.lock(s.io);
+                defer s.view.mutex.unlock(s.io);
+                s.closeOverlay();
+                s.next = id;
+                s.next_dir = dir;
+                s.next_project = project;
+                s.quitting = true;
+                return;
+            };
+            const every = blk: {
+                try s.view.mutex.lock(s.io);
+                defer s.view.mutex.unlock(s.io);
+                break :blk (sessionList(s) orelse return).index.every;
+            };
+            var fresh = (try readSessions(s, every)) orelse return;
+            var owned = true;
+            defer if (owned) fresh.deinit();
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            const old = sessionList(s) orelse return;
+            fresh.index.filter = old.index.filter;
+            try fresh.index.keep(fresh.arena.allocator(), &old.index);
+            try fresh.refresh(old.query.text(), p.project, p.id, why);
+            old.deinit();
+            old.* = fresh;
+            owned = false;
+            var buf: [96]u8 = undefined;
+            try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s} {s}", .{ p.id[0..@min(p.id.len, 8)], switch (why) {
+                .busy => "is now in use by another Hanu",
+                .incomplete => "cannot be resumed: its journal is incomplete or unreadable",
+                .moved => "cannot be resumed: its launch directory is gone or moved",
+                else => "no longer exists",
+            } }));
+        }
+
+        /// Ctrl+R in /resume: name `p` under its journal lock, so a session another
+        /// Hanu holds is refused and marked in use.
+        pub fn renameSession(s: *App, p: Sessions.Pick, name: []const u8) !void {
+            const Outcome = union(enum) { done, held, failed: anyerror };
+            const outcome: Outcome = blk: {
+                const root = sessionsRoot(s) catch |err| break :blk .{ .failed = err };
+                defer root.close(s.io);
+                const project = root.openDir(s.io, p.project, .{ .follow_symlinks = false }) catch |err| break :blk .{ .failed = err };
+                defer project.close(s.io);
+                rt.inventory.renameIdle(s.io, project, p.id, name) catch |err| break :blk switch (err) {
+                    error.SessionRunning => .held,
+                    else => .{ .failed = err },
+                };
+                break :blk .done;
+            };
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            const list = sessionList(s) orelse return;
+            var buf: [160]u8 = undefined;
+            const short = p.id[0..@min(p.id.len, 8)];
+            switch (outcome) {
+                .done => {
+                    try list.renamed(p.id, p.project, name);
+                    try s.view.showFeedback(try std.fmt.bufPrint(&buf, "renamed {s}: {s}", .{ short, name }));
+                },
+                .held => {
+                    try list.refresh(list.query.text(), p.project, p.id, .busy);
+                    try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s} is in use by another Hanu: not renamed", .{short}));
+                },
+                .failed => |err| try s.view.showFeedback(try std.fmt.bufPrint(&buf, "Cannot rename {s}: {t}", .{ short, err })),
+            }
+        }
+    };
+}

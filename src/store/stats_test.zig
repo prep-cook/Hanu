@@ -84,6 +84,100 @@ fn turn(id: u64, ts: i64, model: []const u8, input: u64) m.EventNode {
     return .{ .id = @fromBackingInt(id), .parent_id = .root, .ts_ms = ts, .kind = .{ .model_turn = .{ .model = model, .assistant_text = "private answer", .usage = .{ .input = input } } } };
 }
 
+test "stats: a clean zero-byte journal has not started" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try t.expectEqual(0, try f.write("p/new", &.{}, ""));
+    for ([_]?Io.Dir{ null, f.cache }) |cache| {
+        const st = try stats.load(t.allocator, t.io, f.root, cache, now);
+        defer st.destroy();
+        try t.expectEqual(0, st.unreadable);
+        try t.expectEqual(0, st.summary(.all).sessions);
+    }
+    // No root yet is not enough: malformed metadata and nonempty logs still count.
+    try S.fs.atomic(t.io, f.root, "p/new/meta.json", "{");
+    _ = try f.write("p/partial", &.{}, "{torn");
+    const broken = try f.load(now);
+    defer broken.destroy();
+    try t.expectEqual(2, broken.unreadable);
+    try f.root.deleteFile(t.io, "p/new/meta.json");
+    const n = try f.write("p/new", &.{ root_node, turn(1, now, "m", 1) }, "");
+    try f.compare(now, 2, n + "{torn".len, 1);
+}
+
+fn expectTruncatedPublication(forked: bool) !void {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const src = try f.root.createDirPathOpen(t.io, "p/source", .{});
+    defer src.close(t.io);
+    var session = try S.create(t.allocator, t.io, src, .{}, root_node.kind.session_init, .agent);
+    session.close();
+    const dir = if (forked) try f.root.createDirPathOpen(t.io, "p/child", .{}) else src;
+    defer if (forked) dir.close(t.io);
+    if (forked) {
+        var failure: S.ForkFailure = .{};
+        try S.fork(t.allocator, t.io, src, "source", dir, &failure);
+    }
+    try S.verify(t.allocator, t.io, dir);
+    const initial = try f.load(now);
+    defer initial.destroy();
+    try t.expectEqual(0, initial.unreadable);
+    try dir.writeFile(t.io, .{ .sub_path = journal, .data = "" });
+    try t.expectError(error.MissingSessionInit, S.verify(t.allocator, t.io, dir));
+    for ([_]?Io.Dir{ f.cache, null }) |cache| {
+        const st = try stats.load(t.allocator, t.io, f.root, cache, now);
+        defer st.destroy();
+        try t.expectEqual(1, st.unreadable);
+    }
+}
+
+test "stats: zero-byte journal after publication is unreadable" {
+    try expectTruncatedPublication(false);
+}
+
+test "stats: zero-byte journal after fork publication is unreadable" {
+    try expectTruncatedPublication(true);
+}
+
+test "stats: publication racing zero-byte EOF distinguishes a new root from truncation" {
+    const Publish = struct {
+        threaded: Io.Threaded,
+        dir: Io.Dir,
+        root: []const u8,
+
+        fn read(ctx: ?*anyopaque, file: Io.File, data: []const []u8, offset: u64) Io.File.ReadPositionalError!usize {
+            const n = try file.readPositional(t.io, data, offset);
+            if (n != 0) return n;
+            const threaded: *Io.Threaded = @ptrCast(@alignCast(ctx));
+            const self: *@This() = @fieldParentPtr("threaded", threaded);
+            if (self.root.len != 0) self.dir.writeFile(t.io, .{ .sub_path = journal, .data = self.root }) catch return error.InputOutput;
+            self.dir.rename("pending", self.dir, "meta.json", t.io) catch return error.InputOutput;
+            return 0;
+        }
+    };
+    for ([_]bool{ false, true }) |truncated| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const dir = try f.root.createDirPathOpen(t.io, "p/new", .{});
+        defer dir.close(t.io);
+        var session = try S.create(t.allocator, t.io, dir, .{}, root_node.kind.session_init, .agent);
+        session.close();
+        const root = try dir.readFileAlloc(t.io, journal, f.arena.allocator(), .unlimited);
+        try dir.rename("meta.json", dir, "pending", t.io);
+        try dir.writeFile(t.io, .{ .sub_path = journal, .data = "" });
+        var race: Publish = .{ .threaded = .init(t.allocator, .{}), .dir = dir, .root = if (truncated) "" else root };
+        defer race.threaded.deinit();
+        var io = race.threaded.io();
+        var ops = io.vtable.*;
+        ops.fileReadPositional = Publish.read;
+        io.vtable = &ops;
+        const st = try stats.load(t.allocator, io, f.root, null, now);
+        defer st.destroy();
+        try t.expectEqual(@as(usize, @intFromBool(truncated)), st.unreadable);
+        if (truncated) try t.expectError(error.MissingSessionInit, S.verify(t.allocator, t.io, dir)) else try S.verify(t.allocator, t.io, dir);
+    }
+}
+
 test "stats: verified branches, duplicate IDs, unknown price and model, torn tail and bad sessions" {
     var f = try Fixture.init();
     defer f.deinit();

@@ -8,7 +8,7 @@
 
 信任边界：Hanu 自动读取启动目录的 `.hanu/config.json`，不弹信任提示。项目配置不能设置 `base_url`、`api_key_env`、`extra_headers`、`worker_api_key_env`、`mcp_servers` 或 `aa_api_key_env`：读取这些键的命令遇到项目中的非 null 值即报 `InvalidConfig`，不读取该键的命令忽略它。其他受保护的键可有环境变量或命令行参数覆盖；`aa_api_key_env` 和 `worker_api_key_env` 只有环境变量。`Authorization`、`x-api-key` 和 `anthropic-version` 是保留请求头，不区分大小写。项目配置仍可改变 Skills 目录；`bash` 以当前用户权限运行，无命令审批或内置沙箱。提供凭据前请先检查陌生项目的配置。
 
-启动或恢复 agent 会话时，Hanu 从启动目录向上查找最近的 `AGENTS.md`，最多读取 32 KiB 加入模型提示词。查找到 Git 工作树根目录为止；不在 Git 工作树内时到文件系统根目录为止。Advisor 不查找该文件。
+启动或恢复 agent 会话时，Hanu 从启动目录向上查找最近的 `AGENTS.md`，最多读取 32 KiB 加入模型提示词。在 Git 工作树内时查找到工作树根目录为止；不在 Git 工作树内时只检查启动目录。符号链接仅在解析后的目标严格位于该根目录内时生效。Advisor 不查找该文件。
 
 ## 检查网关密钥
 
@@ -33,6 +33,7 @@ Hanu 不自动修复凭据文件。环境变量中的有效密钥仍可使用。
 | 配置项 | 默认值 | 用途 |
 |---|---|---|
 | `background.max_tasks` | `0` | 限制同时占用的槽数。`0` 不另设上限，正整数最大为 65,536。 |
+| `background.auto_limit` | `0` | 限制每个人类轮次的自动请求数（含工具跟进）。`0` 不设上限。 |
 | `background.archive_max` | `5 GiB` | 单个任务的归档上限。 |
 | `background.archive_total` | `20 GiB` | 所有未结算任务的归档总预算，不含历史归档。 |
 

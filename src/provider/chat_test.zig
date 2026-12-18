@@ -47,7 +47,7 @@ test "Chat sends a system message only for non-empty instructions" {
     const system =
         \\{"role":"system","content":"system prompt"}
     ;
-    for (std.enums.values(chat.Profile)) |profile| {
+    for (std.enums.values(c.Profile)) |profile| {
         var input: c.Input = .{ .model = "m", .messages = &.{"Reply OK."} };
         const empty = try json(a, (try chat.encode(a, profile, endpoint, input)).body);
         try expectJson(a, "[" ++ user ++ "]", empty.get("messages").?);

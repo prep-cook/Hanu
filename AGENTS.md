@@ -46,6 +46,6 @@ tests/check.sh fast
 - `src/app`: CLI, object commands, output and wiring.
 - `src/config`: settings, model catalog and Skills.
 - `src/headless`: plain text and JSONL.
-- `src/tui`: libvaxis interface, session switching, context and usage views.
+- `src/tui`: libvaxis terminal lifecycle, input and transcript; `src/tui/panel` holds session, context, usage and other panels.
 - `src/term_proto`: OSC encoding.
 - `tests/`: `check.sh`, PTY scenarios (`m3`), `fixup` and CI helpers (`ci`).

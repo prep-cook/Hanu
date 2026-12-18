@@ -1,7 +1,7 @@
 //! Two Git trees in a disposable repository. Only the index probe sees the worktree.
 const std = @import("std");
-const builtin = @import("builtin");
-const bash = @import("bash.zig");
+const git = @import("git.zig");
+const ownership = @import("hanu_ownership");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const Map = std.process.Environ.Map;
@@ -26,6 +26,11 @@ const max_files = 200;
 const max_dirty = 1024;
 const max_data = 16 * max_file;
 const max_patch_total = 256 * 1024;
+const max_record_bytes = 64 * 1024;
+/// Bytes reserved for the store's JSONL record wrapper around `TurnFiles`.
+/// Verified against `Store.Record` in `exec/integration/roundtrip_test.zig`.
+pub const record_envelope_bytes: usize = 100;
+const max_metadata_bytes = max_record_bytes - record_envelope_bytes;
 
 pub const Options = struct {
     stop: ?*const Io.Event = null,
@@ -80,22 +85,11 @@ pub fn failure(err: anyerror) Files {
     } };
 }
 
-fn uid() u32 {
-    return if (builtin.os.tag == .linux) std.os.linux.geteuid() else std.c.geteuid();
-}
-
 fn privateDir(io: Io, parent: Io.Dir, name: Str) !Io.Dir {
     const dir = try parent.openDir(io, name, .{ .iterate = true, .follow_symlinks = false });
     errdefer dir.close(io);
-    if ((try dir.stat(io)).permissions.toMode() & 0o7777 != 0o700) return error.UnsafeDirectory;
-    if (builtin.os.tag == .linux) {
-        const l = std.os.linux;
-        var st: l.Statx = undefined;
-        if (l.statx(dir.handle, "", l.AT.EMPTY_PATH, .{ .UID = true }, &st) != 0 or !st.mask.UID or st.uid != uid()) return error.UnsafeDirectory;
-    } else {
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(dir.handle, &st) != 0 or st.uid != uid()) return error.UnsafeDirectory;
-    }
+    if ((try dir.stat(io)).permissions.toMode() & 0o5777 != 0o700) return error.UnsafeDirectory;
+    if (!ownership.owned(dir.handle)) return error.UnsafeDirectory;
     return dir;
 }
 
@@ -105,7 +99,7 @@ fn lock(io: Io, dir: Io.Dir) !bool {
 }
 
 fn scratch(buf: *[64]u8) Str {
-    return std.fmt.bufPrint(buf, "/tmp/hanu-diff-{d}", .{uid()}) catch unreachable;
+    return std.fmt.bufPrint(buf, "/tmp/hanu-diff-{d}", .{ownership.euid()}) catch unreachable;
 }
 
 /// Startup recovery. Never follow links or remove another live scan's repository.
@@ -129,18 +123,6 @@ pub fn deinit(d: *Diff) void {
     d.parent.deleteTree(d.io, Io.Dir.path.basename(d.path)) catch {};
     d.dir.close(d.io);
     d.parent.close(d.io);
-}
-
-fn environment(a: A, base: *const Map) !Map {
-    var env = Map.init(a);
-    var it = base.iterator();
-    while (it.next()) |kv| {
-        if (!std.mem.startsWith(u8, kv.key_ptr.*, "GIT_")) try env.put(kv.key_ptr.*, kv.value_ptr.*);
-    }
-    try env.put("LC_ALL", "C");
-    try env.put("GIT_TERMINAL_PROMPT", "0");
-    try env.put("GIT_NO_LAZY_FETCH", "1");
-    return env;
 }
 
 fn inside(path: Str, root: Str) bool {
@@ -170,9 +152,9 @@ const Scan = struct {
         if (s.deadline.durationFromNow(s.io).raw.toNanoseconds() <= 0) return error.Timeout;
     }
 
-    fn run(s: *Scan, dir: Str, args: []const Str, options: bash.GitOptions) !Str {
+    fn run(s: *Scan, dir: Str, args: []const Str, options: git.Options) !Str {
         try s.check();
-        const prefix = (try bash.gitPrefix(s.a, s.io, &s.env, dir)) ++ .{
+        const prefix = (try git.argvPrefix(s.a, s.io, &s.env, dir)) ++ .{
             "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "--no-pager", "--literal-pathspecs",
         };
         var argv: [32]Str = undefined;
@@ -181,7 +163,7 @@ const Scan = struct {
         var opts = options;
         opts.deadline = s.deadline;
         opts.stop = s.options.stop;
-        return bash.git(s.a, s.io, &s.env, argv[0 .. prefix.len + args.len], opts);
+        return git.run(s.a, s.io, &s.env, argv[0 .. prefix.len + args.len], opts);
     }
 
     fn rev(s: *Scan) !?Str {
@@ -200,11 +182,8 @@ const Scan = struct {
     }
 
     fn init(a: A, io: Io, base: *const Map, cwd: Str, options: Options) !Scan {
-        const deadline: Io.Clock.Timestamp = if (options.scan_timeout) |timeout|
-            .fromNow(io, .{ .clock = .awake, .raw = timeout })
-        else
-            bash.gitDeadline(io);
-        var s: Scan = .{ .a = a, .io = io, .cwd = cwd, .deadline = deadline, .options = options, .env = try environment(a, base) };
+        const deadline = git.deadlineFromNow(io, options.scan_timeout);
+        var s: Scan = .{ .a = a, .io = io, .cwd = cwd, .deadline = deadline, .options = options, .env = try git.scanEnvironment(a, base) };
         const paths = s.run(cwd, &.{ "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "objects", "--git-path", "index", "--git-path", "info/exclude", "--show-object-format" }, .{}) catch |err| switch (err) {
             error.GitProbeFailed => return error.NotWorktree,
             else => return err,
@@ -542,14 +521,15 @@ const Scan = struct {
             try files.append(s.a, .{ .path = path, .status = .unknown, .reason = "file too large" });
         }
         std.mem.sort(Files.File, files.items, {}, less);
-        // Count escaped metadata, not transient hunks. Leave room for a full-width head.
+        // Count escaped metadata, not transient hunks. Leave room for a full-width
+        // head and the store's journal record envelope.
         var buf: [256]u8 = undefined;
         var encoded = Io.Writer.Discarding.init(&buf);
         try std.json.Stringify.value(Files{ .head = @fromBackingInt(@intCast(std.math.maxInt(u64))) }, .{}, &encoded.writer);
         for (files.items, 0..) |file, i| {
             if (i != 0) try encoded.writer.writeByte(',');
             try std.json.Stringify.value(.{ .path = file.path, .status = file.status, .added = file.added, .deleted = file.deleted, .reason = file.reason }, .{}, &encoded.writer);
-            if (encoded.fullCount() > 65536) return .{ .files = files.items[0..i], .truncated = true };
+            if (encoded.fullCount() > max_metadata_bytes) return .{ .files = files.items[0..i], .truncated = true };
         }
         return .{ .files = files.items, .truncated = truncated };
     }
@@ -622,3 +602,49 @@ const Scan = struct {
         budget.* -= patch.len;
     }
 };
+
+test "privateDir accepts 0700 and 2700 SGID and rejects writable, special, symlink or foreign dirs" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const plain = try tmp.dir.createDirPathOpen(t.io, "plain", .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true } });
+    defer plain.close(t.io);
+    try plain.setPermissions(t.io, .fromMode(0o700));
+    (try privateDir(t.io, tmp.dir, "plain")).close(t.io);
+
+    const sgid = try tmp.dir.createDirPathOpen(t.io, "sgid", .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true } });
+    defer sgid.close(t.io);
+    try sgid.setPermissions(t.io, .fromMode(0o2700));
+    try t.expectEqual(@as(u32, 0o2700), (try sgid.stat(t.io)).permissions.toMode() & 0o7777);
+    (try privateDir(t.io, tmp.dir, "sgid")).close(t.io);
+
+    // Child under an SGID parent inherits 02700 on Linux; set explicitly for filesystems that do not.
+    try sgid.createDir(t.io, "child", .fromMode(0o700));
+    const child = try sgid.openDir(t.io, "child", .{ .iterate = true, .follow_symlinks = false });
+    defer child.close(t.io);
+    try child.setPermissions(t.io, .fromMode(0o2700));
+    try t.expectEqual(@as(u32, 0o2700), (try child.stat(t.io)).permissions.toMode() & 0o7777);
+    (try privateDir(t.io, sgid, "child")).close(t.io);
+
+    try tmp.dir.symLink(t.io, "plain", "link", .{ .is_directory = true });
+    if (privateDir(t.io, tmp.dir, "link")) |d| {
+        d.close(t.io);
+        return error.TestUnexpectedResult;
+    } else |err| try t.expect(err == error.NotDir or err == error.SymLinkLoop);
+
+    for ([_]u16{ 0o720, 0o702, 0o750, 0o770, 0o777, 0o1700, 0o4700 }) |mode| {
+        try sgid.setPermissions(t.io, .fromMode(mode));
+        try t.expectError(error.UnsafeDirectory, privateDir(t.io, tmp.dir, "sgid"));
+    }
+
+    if (ownership.euid() == 0) {
+        const foreign = try tmp.dir.createDirPathOpen(t.io, "foreign", .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true } });
+        defer foreign.close(t.io);
+        try foreign.setPermissions(t.io, .fromMode(0o700));
+        try foreign.setOwner(t.io, 65534, null);
+        try t.expectEqual(@as(u32, 0o700), (try foreign.stat(t.io)).permissions.toMode() & 0o5777);
+        try t.expectError(error.UnsafeDirectory, privateDir(t.io, tmp.dir, "foreign"));
+    } else {
+        try t.expectError(error.UnsafeDirectory, privateDir(t.io, .cwd(), "/"));
+    }
+}

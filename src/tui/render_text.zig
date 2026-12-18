@@ -8,6 +8,7 @@ const A = std.mem.Allocator;
 const Doc = @This();
 
 const Run = struct { at: usize, style: v.Style };
+const units = @import("text_units.zig");
 const Markdown = @import("markdown.zig");
 const media = @import("media.zig");
 const theme = @import("theme.zig");
@@ -61,41 +62,6 @@ pub const Links = struct {
     }
 };
 
-/// Match at the start of sanitized UTF-8. Leave sentence punctuation and
-/// unmatched closing delimiters to the surrounding prose.
-pub fn bareUrl(s: []const u8) ?[]const u8 {
-    if (!proto.isUrl(s)) return null;
-    var balance = [_]isize{ 0, 0, 0 };
-    var end: usize = 0;
-    while (end < s.len) {
-        const n = std.unicode.utf8ByteSequenceLength(s[end]) catch break;
-        if (n > s.len - end) break;
-        const cp = std.unicode.utf8Decode(s[end..][0..n]) catch break;
-        if (proto.urlSpace(cp) or cp == '<' or cp == '>' or cp == '"') break;
-        if (end + n > proto.max_link) return null;
-        if (cp < 128) {
-            const b: u8 = @intCast(cp);
-            if (std.mem.findScalar(u8, "([{", b)) |i| balance[i] += 1;
-            if (std.mem.findScalar(u8, ")]}", b)) |i| balance[i] -= 1;
-        }
-        end += n;
-    }
-    while (end != 0) : (end -= 1) {
-        const b = s[end - 1];
-        if (b >= 128) {
-            // Only strip whole three-byte punctuation, never a byte suffix.
-            if (end < 3 or std.mem.find(u8, "。，；：！？）】》」』、…", s[end - 3 .. end]) == null) break;
-            end -= 2;
-            continue;
-        }
-        if (std.mem.findScalar(u8, ".,;:!?", b) != null) continue;
-        const i = std.mem.findScalar(u8, ")]}", b) orelse break;
-        if (balance[i] >= 0) break;
-        balance[i] += 1;
-    }
-    return s[0..end];
-}
-
 /// A visible raw row can start in a soft-wrapped URL. Look back at most one
 /// target, and keep a single link across graphemes and ANSI run boundaries.
 const RawLinks = struct {
@@ -110,7 +76,7 @@ const RawLinks = struct {
                 r.next = start;
                 break;
             }
-            const url = bareUrl(text[start..]) orelse {
+            const url = units.bareUrl(text[start..]) orelse {
                 r.next = start + 1;
                 continue;
             };
@@ -121,7 +87,7 @@ const RawLinks = struct {
     }
 };
 
-pub const Row = struct { start: usize, end: usize, first: u32 = 0, count: u32 = 0 };
+pub const Row = units.Row;
 const State = enum { normal, esc, esc_intermediate, csi, osc, string, osc_esc, string_esc };
 const Mode = enum { raw, prose, markdown };
 
@@ -361,16 +327,6 @@ pub fn layout(d: *Doc, a: A, cols: u16) !void {
     d.laid = d.text.items.len;
 }
 
-// Tabs are already expanded by the decoder. Keep non-breaking spaces in words.
-pub fn isSpace(glyph: []const u8) bool {
-    if (glyph.len == 1) return glyph[0] == ' ';
-    if (glyph.len != 3 or glyph[0] < 0xe0) return false;
-    return switch (std.unicode.utf8Decode(glyph) catch return false) {
-        0x1680, 0x2000...0x2006, 0x2008...0x200a, 0x205f, 0x3000 => true,
-        else => false,
-    };
-}
-
 fn wrap(d: *Doc, a: A, width: u16) !void {
     var start: usize = 0;
     if (d.width == width and d.rows.items.len != 0) {
@@ -393,7 +349,7 @@ fn wrap(d: *Doc, a: A, width: u16) !void {
             continue;
         }
         const cells = @min(width, v.gwidth.gwidth(glyph, .unicode));
-        if (d.mode == .prose and col != 0 and isSpace(glyph)) {
+        if (d.mode == .prose and col != 0 and units.isSpace(glyph)) {
             // Defer the decision until the next word; a whole run is one break.
             col += cells;
             const end = if (gap != null and gap.?.next == at) gap.?.end else at;
@@ -420,7 +376,7 @@ fn wrap(d: *Doc, a: A, width: u16) !void {
 pub fn paint(d: *const Doc, pal: *const theme.Palette, w: v.Window, y: u16, row: Row, base: v.Style, links: ?Links) void {
     const s = d.text.items;
     if (d.mode == .markdown) {
-        for (d.parts.items[row.first..][0..row.count]) |part| part.paint(pal, w, y, d.media_cache.graphics, links);
+        for (d.parts.items[row.first..][0..row.count]) |part| part.paint(pal, w, y, links);
         return;
     }
     var lo: usize = 0;

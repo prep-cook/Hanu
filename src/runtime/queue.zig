@@ -7,7 +7,7 @@ const Io = std.Io;
 const Q = @This();
 
 pub const steering_bound = 16;
-pub const CommandMode = enum { all, live, steering, controls };
+pub const CommandMode = enum { all, live, steering, controls, window, any_input };
 
 pub const Inspect = enum { tree, context };
 pub const Background = union(enum) { list, all, cancel: m.task.Id };
@@ -42,11 +42,7 @@ pub const Event = struct {
     data: union(enum) {
         command: Command,
         preview: p.codec.Notice,
-        output: struct {
-            id: []const u8,
-            text: []const u8,
-            total: u64,
-        },
+        output: struct { id: []const u8, text: []const u8, total: u64 },
         background_ready, // synthesized only by take; never occupies a slot
         ended: Kind,
         wake: ?p.transport.Ticket,
@@ -113,24 +109,15 @@ fn remove(q: *Q, i: usize) Event {
     return e;
 }
 
-fn windowIndex(q: *const Q) ?usize {
-    for (q.items[0..q.len], 0..) |e, i| {
-        if (e.data == .command and e.data.command == .task_window) return i;
-    }
-    return null;
-}
-
 pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
     var e = in;
     if (e.data == .preview and q.len >= 248) return;
-    if (e.data == .command and e.data.command == .task_window) {
-        if (q.windowIndex()) |i| {
-            q.items[i].data.command = e.data.command;
-            return;
-        }
-    }
+    if (e.data == .command and e.data.command == .task_window) if (q.commandIndex(.window)) |i| {
+        q.items[i].data.command = e.data.command;
+        return;
+    };
     if (e.data == .command and !urgent(e) and q.len >= 252) return error.QueueFull;
     // Reserve two slots for joined workers. Keep distinct commands in arrival order:
     // e.g. a branch followed by a rewind must create the branch before moving it.
@@ -142,54 +129,43 @@ pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
         return;
     }
     if (q.len == 256) return error.QueueFull; // At most two joined workers may own a terminal slot.
-    if (e.data == .preview or (e.data == .command and (e.data.command == .steer or e.data.command == .enqueue or e.data.command == .branch))) {
-        const g = try e.arena(a);
-        errdefer e.release(a);
-        switch (e.data) {
-            .command => |*cmd| switch (cmd.*) {
-                .enqueue => |*v| {
-                    if (v.text.len > 65536 or (v.raw != null and v.raw.?.len > 65536)) return error.MessageTooLong;
-                    if (q.input_count == steering_bound) return error.SteeringFull;
-                    v.text = try g.dupe(u8, v.text);
-                    if (v.raw) |raw| v.raw = try g.dupe(u8, raw);
-                    q.input_seq = try std.math.add(u64, q.input_seq, 1);
-                    v.id = q.input_seq;
-                    q.input_tail = v.id;
-                    q.input_count += 1;
-                },
-                .steer => |v| {
-                    if (v.len > 65536) return error.MessageTooLong;
-                    cmd.* = .{ .steer = try g.dupe(u8, v) };
-                },
-                .branch => |v| cmd.* = .{ .branch = .{ .head = v.head, .name = try g.dupe(u8, v.name) } },
-                else => {},
+    errdefer e.release(a);
+    switch (e.data) {
+        .command => |*cmd| switch (cmd.*) {
+            .enqueue => |*v| {
+                if (v.text.len > 65536 or (v.raw orelse @as([]const u8, "")).len > 65536) return error.MessageTooLong;
+                if (q.input_count == steering_bound) return error.SteeringFull;
+                const g = try e.arena(a);
+                v.text = try g.dupe(u8, v.text);
+                if (v.raw) |raw| v.raw = try g.dupe(u8, raw);
+                q.input_seq = try std.math.add(u64, q.input_seq, 1);
+                v.id = q.input_seq;
+                q.input_tail = v.id;
+                q.input_count += 1;
             },
-            .preview => |*n| switch (n.*) {
-                .text, .reasoning => |v| {
-                    if (v.len > 8192) {
-                        e.release(a);
-                        return;
-                    }
-                    const copy = try g.dupe(u8, v);
-                    n.* = if (n.* == .text) .{ .text = copy } else .{ .reasoning = copy };
-                },
-                .ready => |v| {
-                    const cwd = v.args.cwd orelse "";
-                    const description = v.args.description orelse "";
-                    if (v.args.command.len + cwd.len + description.len > 8192) {
-                        e.release(a);
-                        return;
-                    }
-                    n.* = .{ .ready = .{ .call_id = try g.dupe(u8, v.call_id), .args = .{
-                        .command = try g.dupe(u8, v.args.command),
-                        .description = if (v.args.description) |s| try g.dupe(u8, s) else null,
-                        .timeout_s = v.args.timeout_s,
-                        .cwd = if (v.args.cwd) |s| try g.dupe(u8, s) else null,
-                    } } };
-                },
+            .steer => |*v| {
+                if (v.len > 65536) return error.MessageTooLong;
+                v.* = try (try e.arena(a)).dupe(u8, v.*);
             },
-            else => unreachable,
-        }
+            .branch => |*v| v.name = try (try e.arena(a)).dupe(u8, v.name),
+            else => {},
+        },
+        .preview => |*notice| switch (notice.*) {
+            .text, .reasoning => |*v| {
+                if (v.len > 8192) return;
+                v.* = try (try e.arena(a)).dupe(u8, v.*);
+            },
+            .ready => |*v| {
+                const args = &v.args;
+                if (args.command.len + (args.cwd orelse @as([]const u8, "")).len + (args.description orelse @as([]const u8, "")).len > 8192) return;
+                const g = try e.arena(a);
+                v.call_id = try g.dupe(u8, v.call_id);
+                args.command = try g.dupe(u8, args.command);
+                if (args.description) |text| args.description = try g.dupe(u8, text);
+                if (args.cwd) |cwd| args.cwd = try g.dupe(u8, cwd);
+            },
+        },
+        else => {},
     }
     q.items[q.len] = e;
     q.len += 1;
@@ -218,18 +194,6 @@ pub fn output(q: *Q, io: Io, a: std.mem.Allocator, key: Key, id: []const u8, par
     e.owned = null;
     q.len += 1;
     q.ready.signal(io);
-}
-
-pub fn inputTail(q: *Q, io: Io) u64 {
-    q.mutex.lockUncancelable(io);
-    defer q.mutex.unlock(io);
-    return q.input_tail;
-}
-
-pub fn cancelThrough(q: *Q, io: Io) u64 {
-    q.mutex.lockUncancelable(io);
-    defer q.mutex.unlock(io);
-    return q.cancel_through;
 }
 
 /// Never roll back a newer submission while the owner releases an older one.
@@ -271,45 +235,21 @@ pub fn takeFiles(q: *Q, io: Io) ?FileResult {
     return q.files;
 }
 
-/// The empty observation is the admission point for the next guard.
-pub fn hasPendingWork(q: *Q, io: Io) bool {
-    q.mutex.lockUncancelable(io);
-    defer q.mutex.unlock(io);
-    return q.files != null or q.completed.count() != 0 or q.cancel_pending or q.commandIndex(.live) != null;
-}
-
-pub fn hasCommands(q: *Q, io: Io) bool {
-    q.mutex.lockUncancelable(io);
-    defer q.mutex.unlock(io);
-    return q.cancel_pending or q.commandIndex(.all) != null;
-}
-
-pub fn hasSteering(q: *Q, io: Io) bool {
-    q.mutex.lockUncancelable(io);
-    defer q.mutex.unlock(io);
-    for (q.items[0..q.len]) |e| {
-        if (e.data == .command and (e.data.command == .steer or e.data.command == .enqueue)) return true;
-    }
-    return false;
-}
-
-pub fn popCommand(q: *Q, io: Io) ?Event {
-    return q.popCommandMatching(io, .all);
-}
-
 pub fn popCommandMatching(q: *Q, io: Io, mode: CommandMode) ?Event {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
     return q.commandLocked(mode);
 }
 
-fn commandIndex(q: *Q, mode: CommandMode) ?usize {
+pub fn commandIndex(q: *Q, mode: CommandMode) ?usize {
     var deferred = false;
     for (q.items[0..q.len], 0..) |e, i| {
         if (e.data != .command) continue;
         const cmd = e.data.command;
         switch (mode) {
             .all => return i,
+            .window => if (cmd == .task_window) return i,
+            .any_input => if (cmd == .steer or cmd == .enqueue) return i,
             .steering => switch (cmd) {
                 .task_window => continue,
                 .steer, .enqueue => return i,
@@ -366,7 +306,7 @@ pub fn take(q: *Q, io: Io, want: Kind, joining: bool) !Event {
         // reap must still serve task pages and background readiness.
         if (joining) {
             if (q.edgeLocked()) |e| return e;
-            if (q.windowIndex()) |i| return q.remove(i);
+            if (q.commandIndex(.window)) |i| return q.remove(i);
         }
         try q.ready.wait(io, &q.mutex);
     }
@@ -450,22 +390,11 @@ pub fn readyLocked(q: *Q, t: m.task.Token) bool {
     return std.meta.eql(stamp.token, t);
 }
 
-pub fn readyCount(q: *Q, io: Io) usize {
+pub fn completions(q: *Q, io: Io) struct { ready: usize, running: usize, watermark: u64 } {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
-    return q.completed.count();
-}
-
-pub fn runningCount(q: *Q, io: Io) usize {
-    q.mutex.lockUncancelable(io);
-    defer q.mutex.unlock(io);
-    return q.expected.count() - q.completed.count();
-}
-
-pub fn watermark(q: *Q, io: Io) u64 {
-    q.mutex.lockUncancelable(io);
-    defer q.mutex.unlock(io);
-    return q.completion_seq;
+    const ready = q.completed.count();
+    return .{ .ready = ready, .running = q.expected.count() - ready, .watermark = q.completion_seq };
 }
 
 pub const Completion = struct { token: m.task.Token, seq: u64 };

@@ -4,7 +4,10 @@ const std = @import("std");
 const Io = std.Io;
 const posix = std.posix;
 
-pub const private = Io.File.Permissions.fromMode(0o600);
+const owner = @import("hanu_ownership");
+pub const private = owner.private_file;
+pub const syncDir = owner.syncDir;
+pub const owned = owner.owned;
 
 /// The caller supplies the trusted root (including OS aliases). Only descendants
 /// owned by Hanu are walked one component at a time with NOFOLLOW.
@@ -17,7 +20,7 @@ pub fn directory(io: Io, base: Io.Dir, path: Path, create: bool, reason: ?*?[]co
     while (it.next()) |part| {
         if (std.mem.eql(u8, part, "..")) return error.UnsafePath;
         if (std.mem.eql(u8, part, ".")) continue;
-        if (create) dir.createDir(io, part, .fromMode(0o700)) catch |err| if (err != error.PathAlreadyExists) return err;
+        if (create) dir.createDir(io, part, owner.private_dir) catch |err| if (err != error.PathAlreadyExists) return err;
         const next = try dir.openDir(io, part, .{ .iterate = true, .follow_symlinks = false });
         dir.close(io);
         dir = next;
@@ -26,8 +29,7 @@ pub fn directory(io: Io, base: Io.Dir, path: Path, create: bool, reason: ?*?[]co
     return dir;
 }
 
-pub const owned = @import("hanu_ownership").owned;
-
+pub const Target = enum { user, project };
 pub const Access = enum { project, user, cache, credentials };
 
 /// Resolve system aliases through HOME, never below it. Never create HOME.
@@ -53,7 +55,7 @@ fn checkCredentialFile(io: Io, file: Io.File) !void {
     if (st.kind != .file or st.nlink != 1 or !owned(file.handle)) return error.UnsafeFile;
     const mode = st.permissions.toMode() & 0o7777;
     if (mode & 0o044 != 0) return error.ReadableCredentials;
-    if (mode != 0o600) return error.UnsafeFile;
+    if (mode != private.toMode()) return error.UnsafeFile;
 }
 
 fn reject(reason: ?*?[]const u8, text: []const u8, err: anytype) @TypeOf(err) {
@@ -65,7 +67,7 @@ pub fn checkDir(io: Io, dir: Io.Dir, access: Access, reason: ?*?[]const u8) !voi
     const mode = (try dir.stat(io)).permissions.toMode();
     if (access != .project and !owned(dir.handle)) return reject(reason, "directory is not owned by the current user", error.UnsafeDirectory);
     if (mode & 0o022 != 0) return reject(reason, "directory is writable by other users", error.UnsafeDirectory);
-    if (access == .cache and mode & 0o777 != 0o700) return error.UnsafeDirectory;
+    if (access == .cache and mode & 0o777 != owner.private_dir.toMode()) return error.UnsafeDirectory;
 }
 
 pub fn regular(io: Io, dir: Io.Dir, path: []const u8, access: Access, mode_flag: posix.ACCMODE, reason: ?*?[]const u8) !Io.File {
@@ -87,7 +89,7 @@ pub fn regular(io: Io, dir: Io.Dir, path: []const u8, access: Access, mode_flag:
     if (mode & 0o022 != 0) return reject(reason, "file is writable by other users", error.UnsafeFile);
     if (access != .project and !owned(fd)) return reject(reason, "file is not owned by the current user", error.UnsafeFile);
     if (access != .project and st.nlink != 1) return reject(reason, "file has multiple hard links", error.UnsafeFile);
-    if (access == .cache and mode & 0o777 != 0o600) return error.UnsafeFile;
+    if (access == .cache and mode & 0o777 != private.toMode()) return error.UnsafeFile;
     return file;
 }
 
@@ -116,14 +118,6 @@ pub fn lock(io: Io, dir: Io.Dir, name: []const u8) !Io.File {
     errdefer file.close(io);
     if (!try file.tryLock(io, .exclusive)) return error.WouldBlock;
     return file;
-}
-
-pub fn syncDir(dir: Io.Dir) !void {
-    while (true) switch (std.posix.errno(std.posix.system.fsync(dir.handle))) {
-        .SUCCESS => return,
-        .INTR => continue,
-        else => return error.DirectorySyncFailed,
-    };
 }
 
 const Text = []const u8;

@@ -1,0 +1,139 @@
+//! Stage an exact single-layer edit. Only interactive save re-resolves the full launch.
+const std = @import("std");
+const Io = std.Io;
+const Env = std.process.Environ.Map;
+const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const files = @import("files.zig");
+const schema = @import("settings.zig");
+const models = @import("models.zig");
+const mcp = @import("mcp.zig");
+const Target = files.Target;
+const max_file = schema.max_file;
+
+pub fn Edit(comptime config: type) type {
+    return struct {
+        const Self = @This();
+        pub const Change = struct {
+            name: []const u8,
+            /// Null removes this field from the target, restoring inheritance.
+            text: ?[]const u8,
+        };
+
+        target: Target,
+        write: files.Write,
+
+        /// Interactive Save checks the complete next launch. CLI set validates only its own layer.
+        pub fn save(edit: Self, a: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, additional: files.Writes, completed: *files.Completed) !void {
+            completed.* = .empty;
+            var writes = additional;
+            writes.set(.@"config.json", edit.write);
+            if (edit.target == .project and writes.get(.credentials) != null) return error.UserOnlyKey;
+            const catalog = writes.get(.@"models.json");
+            if (catalog) |c| {
+                if (c.access != edit.write.access or !mem.eql(u8, c.path.root, edit.write.path.root) or
+                    !mem.eql(u8, c.path.relative, edit.write.path.relative)) return error.InvalidConfig;
+            }
+            _ = try config.explain(a, io, project, env, .{
+                .target = edit.target,
+                .flags = flags,
+                .config_json = edit.write.bytes,
+                .models_json = if (catalog) |c| c.bytes else null,
+            });
+            try files.publish(a, io, project, writes, completed);
+        }
+
+        pub fn publish(edit: Self, a: Allocator, io: Io, project: Io.Dir) !void {
+            var writes = files.Writes.initFill(null);
+            writes.set(.@"config.json", edit.write);
+            var completed: files.Completed = undefined;
+            try files.publish(a, io, project, writes, &completed);
+        }
+
+        /// Stage a single layer without creating any files or directories.
+        pub fn prepare(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, target: Target, changes: []const Change) !Self {
+            const home = schema.absolute(env, "HOME") orelse "";
+            const path: files.Path = switch (target) {
+                .user => schema.location(env, "XDG_CONFIG_HOME", home, ".config/hanu") orelse return error.MissingConfigHome,
+                .project => .{ .relative = ".hanu" },
+            };
+            const access: files.Access = if (target == .user) .user else .project;
+            const old = try original(arena, io, project, path, access);
+            var root = try std.json.parseFromSliceLeaky(std.json.Value, arena, old orelse "{}", .{ .parse_numbers = false });
+            if (root != .object) return error.InvalidConfig;
+            for (changes) |change| {
+                const k = schema.findKey(change.name) orelse return error.UnknownKey;
+                if (k.user_only and target == .project) return error.UserOnlyKey;
+                const section, const name = mem.cutScalar(u8, k.name, '.') orelse .{ "", k.name };
+                const fields = if (section.len != 0) blk: {
+                    if (change.text == null and !root.object.contains(section)) continue;
+                    const slot = try root.object.getOrPut(arena, section);
+                    if (!slot.found_existing) slot.value_ptr.* = .{ .object = .empty };
+                    if (slot.value_ptr.* != .object) return error.InvalidConfig;
+                    break :blk &slot.value_ptr.object;
+                } else &root.object;
+                if (change.text) |text| {
+                    try fields.put(arena, name, try parseValue(arena, k, text));
+                } else _ = fields.orderedRemove(name);
+            }
+            const bytes = try std.json.Stringify.valueAlloc(arena, root, .{ .whitespace = .indent_2 });
+            if (bytes.len >= max_file) return error.InvalidConfig;
+            var s: schema.Settings = .{};
+            var layer: schema.Layer = .{};
+            s.apply(arena, bytes, &layer, target == .user, .run) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
+            _ = schema.validate(arena, s, .run, .responses) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
+            if (layer.effort) |v| if (std.meta.stringToEnum(models.Effort, v) == null) return error.InvalidConfig;
+            return .{ .target = target, .write = .{
+                .path = path,
+                .access = access,
+                .limit = max_file,
+                .original = old,
+                .bytes = try mem.concat(arena, u8, &.{ bytes, "\n" }),
+            } };
+        }
+    };
+}
+
+fn original(a: Allocator, io: Io, project: Io.Dir, path: files.Path, access: files.Access) !?[]const u8 {
+    const dir = files.directory(io, project, path, false, null) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer dir.close(io);
+    try files.checkDir(io, dir, access, null);
+    return files.snapshot(a, io, dir, "config.json", access, max_file);
+}
+
+fn parseValue(a: Allocator, k: schema.Key, text: []const u8) !std.json.Value {
+    return switch (k.kind) {
+        .string => .{ .string = text },
+        .integer => blk: {
+            const n = std.fmt.parseUnsigned(u64, text, 10) catch return error.InvalidConfig;
+            break :blk .{ .number_string = try a.print("{d}", .{n}) };
+        },
+        .count, .size => blk: {
+            const n = schema.unsignedDecimal(text) catch {
+                if (k.kind != .size) return error.InvalidConfig;
+                _ = try schema.sizeString(text);
+                break :blk .{ .string = text };
+            };
+            break :blk .{ .number_string = try a.print("{d}", .{n}) };
+        },
+        .budget => blk: {
+            _ = try models.SoftBudget.parse(text);
+            break :blk .{ .number_string = text };
+        },
+        .float => blk: {
+            _ = std.fmt.parseFloat(f64, text) catch return error.InvalidConfig;
+            break :blk .{ .number_string = text };
+        },
+        .boolean => .{ .bool = schema.parseBool(text) catch return error.InvalidConfig },
+        .list, .headers, .servers => blk: {
+            const v = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch return error.InvalidConfig;
+            if (k.kind == .servers) _ = try mcp.parse(a, v);
+            const want: std.meta.Tag(std.json.Value) = if (k.kind == .list) .array else .object;
+            if (std.meta.activeTag(v) != want) return error.InvalidConfig;
+            break :blk v;
+        },
+    };
+}

@@ -599,6 +599,10 @@ test "real stdout and stderr continue draining after archive write failure" {
 }
 
 const Diff = bash.TurnDiff;
+
+test {
+    _ = Diff;
+}
 const Repo = struct {
     tmp: t.TmpDir,
     arena: std.heap.ArenaAllocator,

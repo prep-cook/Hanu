@@ -686,3 +686,48 @@ test "Messages probe accepts a validated one-token stop, not other incomplete re
         } else try t.expect(result.failed.incomplete);
     }
 }
+
+test "Messages invalid usage stays null until terminal completion and overrides SSE error frames" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const bad_start =
+        \\{"type":"message_start","message":{"usage":{"input_tokens":-1,"output_tokens":1}}}
+    ;
+
+    var errored = try request(a);
+    _ = try feed(&errored, bad_start);
+    try t.expect(!errored.finished);
+    try t.expect(try errored.latest_usage == null);
+    const err_update = (try feed(&errored,
+        \\{"type":"error","error":{"type":"overloaded_error","message":"busy"}}
+    )).failed;
+    try t.expectEqual(.overloaded, err_update.code);
+    try t.expectEqual(529, err_update.status);
+    try t.expect(errored.finished);
+    try t.expectError(error.InvalidUsage, errored.latest_usage);
+
+    var refused = try request(a);
+    _ = try feed(&refused, bad_start);
+    try t.expect(!refused.finished);
+    try t.expect(try refused.latest_usage == null);
+    try t.expectEqual(.refusal, (try finish(&refused, "refusal")).failed.code);
+    try t.expect(refused.finished);
+    try t.expectError(error.InvalidUsage, refused.latest_usage);
+
+    var ended = try request(a);
+    _ = try feed(&ended, bad_start);
+    try t.expectError(error.InvalidUsage, finish(&ended, "end_turn"));
+    try t.expect(ended.finished);
+    try t.expectError(error.InvalidUsage, ended.latest_usage);
+
+    var recovered = try request(a);
+    _ = try feed(&recovered, bad_start);
+    _ = try feed(&recovered,
+        \\{"type":"message_delta","delta":{},"usage":{"input_tokens":5,"output_tokens":4}}
+    );
+    _ = try feed(&recovered,
+        \\{"type":"error","error":{"type":"api_error","message":"boom"}}
+    );
+    try t.expectEqual(4, (try recovered.latest_usage).?.output_tokens);
+}

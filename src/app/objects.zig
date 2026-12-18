@@ -21,7 +21,7 @@ pub const Context = struct {
     env: *const std.process.Environ.Map,
     out: *Writer,
     err: *Writer,
-    config_diagnostic: ?*?config.CatalogDiagnostic = null,
+    config_diagnostic: ?*?config.models.CatalogDiagnostic = null,
     /// Terminal columns when stdout is a terminal; tables then never wrap.
     width: ?usize,
 };
@@ -239,7 +239,7 @@ test "session list -c git_branch prints only the saved Git branch" {
 
     var out: Writer.Allocating = .init(a);
     var err: Writer.Allocating = .init(a);
-    const parsed = try cli.start(a, &.{ "hanu", "session", "list", "-c", "git_branch" }, false, &out.writer, &err.writer);
+    const parsed = try @import("parse.zig").start(a, &.{ "hanu", "session", "list", "-c", "git_branch" }, false, &out.writer, &err.writer);
     try t.expect(parsed == .run);
     try t.expectEqual(0, try run(.{ .arena = a, .gpa = t.allocator, .env = &env, .out = &out.writer, .err = &err.writer, .io = t.io, .width = null }, parsed.run));
     try t.expectEqualStrings("GIT BRANCH\ntopic/one\n", out.written());
@@ -273,7 +273,7 @@ test "usage --agents reads the Bash ledger and ends table and JSON with totals" 
     for ([_]Text{ "json", "table" }) |fmt| {
         var out: Writer.Allocating = .init(a);
         var err: Writer.Allocating = .init(a);
-        const parsed = try cli.start(a, &.{ "hanu", "usage", "--agents", "-f", fmt, "-c", "run", "-c", "cost", "-c", "children_cost" }, false, &out.writer, &err.writer);
+        const parsed = try @import("parse.zig").start(a, &.{ "hanu", "usage", "--agents", "-f", fmt, "-c", "run", "-c", "cost", "-c", "children_cost" }, false, &out.writer, &err.writer);
         try t.expect(parsed == .run);
         const args = parsed.run;
         try t.expectEqual(0, try run(.{ .arena = a, .gpa = t.allocator, .env = &env, .out = &out.writer, .err = &err.writer, .io = t.io, .width = null }, args));
@@ -292,7 +292,7 @@ test "usage --agents reads the Bash ledger and ends table and JSON with totals" 
     }
     var out: Writer.Allocating = .init(a);
     var err: Writer.Allocating = .init(a);
-    const parsed = try cli.start(a, &.{ "hanu", "usage", "--agents", "sid", "-f", "json" }, false, &out.writer, &err.writer);
+    const parsed = try @import("parse.zig").start(a, &.{ "hanu", "usage", "--agents", "sid", "-f", "json" }, false, &out.writer, &err.writer);
     try t.expectEqual(0, try run(.{ .arena = a, .gpa = t.allocator, .env = &env, .out = &out.writer, .err = &err.writer, .io = t.io, .width = null }, parsed.run));
     const rows = try std.json.parseFromSliceLeaky([]const struct { run: Text, cost: u64, children_cost: u64 }, a, out.written(), .{ .ignore_unknown_fields = true });
     try t.expectEqual(3, rows.len);
@@ -305,7 +305,7 @@ test "usage --agents reads the Bash ledger and ends table and JSON with totals" 
     try t.expect(sum.invalid and sum.own == null);
 }
 
-fn modelCells(a: A, row: config.models.Row) ![]const Cell {
+fn modelCells(a: A, row: config.catalog.Row) ![]const Cell {
     const efforts: ?[]const Text = if (row.efforts) |set| blk: {
         const words = try a.alloc(Text, set.len);
         for (set, words) |v, *word| word.* = @tagName(v);
@@ -338,10 +338,24 @@ const show_key_width = blk: {
     break :blk n + 2;
 };
 
+fn writeBenchmarks(w: *Writer, row: config.catalog.Row) !void {
+    if (row.variants.len == 0) return;
+    try w.writeAll("AA benchmark (not billing): level supported IQ Eng Coding Agentic USD/task in out hit write (USD/M) tok/s TTFT-s first-answer-s slug\n");
+    for (row.variants) |v| {
+        const r = v.metrics;
+        try w.print("  {s} {s}", .{ if (v.level) |l| @tagName(l) else "?", if (v.supported) |b| if (b) "yes" else "no" else "?" });
+        for ([_]?f64{ r.iq, r.engineering, r.coding, r.agentic, r.usd_per_task, r.input, r.output, r.cache_hit, r.cache_write, r.tokens_per_s, r.ttft_s, r.first_answer_s }) |n| {
+            if (n) |val| try w.print(" {d}", .{val}) else try w.writeAll(" ?");
+        }
+        try w.print(" {f} {f}{s}\n", .{ output.safe(r.slug), output.safe(r.creator orelse "?"), if (v.ambiguous) " ambiguous" else "" });
+    }
+}
+
 fn model(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     const a = cx.arena;
     const cfg = try config.resolve(a, cx.io, cx.project, cx.env, args.flags, .{ .purpose = .models, .catalog_id = args.query.id, .diagnostic = cx.config_diagnostic });
-    const r = try config.models.report(a, cx.io, cfg, cx.env, args.query, cli.user_agent, null);
+    const r = try config.catalog.report(cx.gpa, cx.io, cfg, cx.env, args.query, cli.user_agent);
+    defer r.arena.deinit();
     const json = (args.format orelse .table) == .json;
     if (json and args.columns.len == 0) {
         try r.writeJson(cx.out, r.rows);
@@ -359,7 +373,7 @@ fn model(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     if (c == .model_show and args.columns.len == 0) for (r.rows) |row| {
         // Line up with the key column `emit` pads to the longest column name.
         try cx.out.print("{s:<" ++ std.fmt.comptimePrint("{d}", .{show_key_width}) ++ "}{f}\n", .{ "sources", std.json.fmt(row.field_sources, .{ .emit_null_optional_fields = false }) });
-        try config.models.writeBenchmarks(cx.out, row);
+        try writeBenchmarks(cx.out, row);
     };
     if (r.problem) |p| try cx.err.print("error: {s}\n", .{p});
     return r.code();
@@ -543,4 +557,76 @@ fn settings(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     for (items, rows) |item, *row| row.* = try a.dupe(Cell, &.{ .{ .text = item.key }, .{ .raw = item.value }, .{ .text = item.source } });
     try emit(cx, args, c, rows);
     return 0;
+}
+
+test "model benchmark output escapes Unicode bidi and ANSI control sequences" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    const Matched = std.meta.Child(@FieldType(config.catalog.Row, "variants"));
+    const Variant = std.meta.Child(@FieldType(Matched, "metrics"));
+    const variant: Variant = .{
+        .slug = "bad\x1b[31m-slug\u{202e}x",
+        .name = "Bad",
+        .creator = "Evil\u{202e}Corp\x1b[2J",
+        .iq = 60,
+    };
+    const row: config.catalog.Row = .{
+        .id = "bad",
+        .availability = .configured_only,
+        .owned_by = null,
+        .created = null,
+        .max_input_tokens = null,
+        .max_tokens = null,
+        .api = null,
+        .profile = null,
+        .context_window = null,
+        .context_budget = null,
+        .price = null,
+        .efforts = null,
+        .default_effort = null,
+        .notes = null,
+        .field_sources = .{},
+        .aa_slug = "bad",
+        .match_source = .manual,
+        .variants = &.{.{ .level = .high, .supported = true, .metrics = &variant }},
+        .conflict = false,
+        .ambiguous = false,
+    };
+    var direct: Writer.Allocating = .init(a);
+    try writeBenchmarks(&direct.writer, row);
+    try t.expect(std.mem.find(u8, direct.written(), "bad\\x1b[31m-slug\\u{202e}x") != null);
+    try t.expect(std.mem.find(u8, direct.written(), "Evil\\u{202e}Corp\\x1b[2J") != null);
+    try t.expect(std.mem.findScalar(u8, direct.written(), '\x1b') == null);
+    try t.expect(std.mem.find(u8, direct.written(), "\u{202e}") == null);
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{"astra":{"aa_slug":"astra"}}}
+    });
+    const cache_dir = try tmp.dir.createDirPathOpen(t.io, ".cache/hanu", .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true } });
+    defer cache_dir.close(t.io);
+    try cache_dir.setPermissions(t.io, .fromMode(0o700));
+    const cache_file = try cache_dir.createFile(t.io, "models-cache.json", .{ .permissions = .fromMode(0o600) });
+    defer cache_file.close(t.io);
+    try cache_file.setPermissions(t.io, .fromMode(0o600));
+    try cache_file.writeStreamingAll(t.io,
+        \\{"version":1,"gateway":null,"aa":{"source":"aa-v2-language-free-v1","fetched_at":1700000000,"pages":1,"variants":[{"slug":"astra-high","name":"Astra (High)","creator":"Evil\u202eCorp","iq":60}]}}
+    );
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", home);
+    var out: Writer.Allocating = .init(a);
+    var err: Writer.Allocating = .init(a);
+    const parsed = try @import("parse.zig").start(a, &.{ "hanu", "model", "show", "astra", "--offline" }, false, &out.writer, &err.writer);
+    try t.expect(parsed == .run);
+    try t.expectEqual(0, try run(.{ .project = tmp.dir, .arena = a, .gpa = t.allocator, .env = &env, .out = &out.writer, .err = &err.writer, .io = t.io, .width = null }, parsed.run));
+    try t.expect(std.mem.find(u8, out.written(), "AA benchmark (not billing):") != null);
+    try t.expect(std.mem.find(u8, out.written(), "astra-high Evil\\u{202e}Corp") != null);
+    try t.expect(std.mem.find(u8, out.written(), "\u{202e}") == null);
 }

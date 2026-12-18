@@ -4,7 +4,7 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const m = @import("hanu_model");
 
-const inventory = @import("inventory.zig");
+const inventory = @import("scan.zig");
 const fs = @import("files.zig");
 const mem = std.mem;
 
@@ -62,15 +62,10 @@ pub const Counts = struct {
     }
 
     pub fn merge(c: *Counts, other: Counts) void {
-        c.input +|= other.input;
-        c.cached +|= other.cached;
-        c.output +|= other.output;
-        c.requests +|= other.requests;
-        c.priced +|= other.priced;
-        c.cost_microusd +|= other.cost_microusd;
+        inline for (@typeInfo(Counts).@"struct".field_names) |name| {
+            if (@FieldType(Counts, name) == u64) @field(c, name) +|= @field(other, name);
+        }
         c.estimated = c.estimated or other.estimated;
-        c.write_reports +|= other.write_reports;
-        c.write_tokens +|= other.write_tokens;
     }
 
     pub fn tokens(c: Counts) u64 {
@@ -286,51 +281,16 @@ const filename = "usage-stats-v1.json";
 const max_bytes = 16 * 1024 * 1024;
 // Bump for any change in verification, counting rules or units.
 const version = 2;
-const Identity = struct { device: u64, inode: u64 };
-const Stamp = struct {
-    file: Identity,
-    size: u64,
-    mtime_ns: i96,
-
-    /// Io.File.Stat omits the device. Get both parts of the identity in
-    /// the same no-follow lookup as size and mtime, without opening the file.
-    fn read(dir: Io.Dir, path: [:0]const u8, kind: Io.File.Kind) !Stamp {
-        const posix = std.posix;
-        var device: u64 = undefined;
-        const stat = if (@import("builtin").os.tag == .linux) blk: {
-            const linux = std.os.linux;
-            var raw: linux.Statx = undefined;
-            switch (linux.errno(linux.statx(dir.handle, path.ptr, linux.AT.SYMLINK_NOFOLLOW, Io.Threaded.linux_statx_request, &raw))) {
-                .SUCCESS => {},
-                .NOENT => return error.FileNotFound,
-                else => return error.StatFailed,
-            }
-            device = (@as(u64, raw.dev_major) << 32) | raw.dev_minor;
-            break :blk try Io.Threaded.statFromLinux(&raw);
-        } else blk: {
-            var raw: posix.Stat = undefined;
-            switch (posix.errno(posix.system.fstatat(dir.handle, path.ptr, &raw, posix.AT.SYMLINK_NOFOLLOW))) {
-                .SUCCESS => {},
-                .NOENT => return error.FileNotFound,
-                else => return error.StatFailed,
-            }
-            device = @bitCast(@as(i64, raw.dev));
-            break :blk Io.Threaded.statFromPosix(&raw);
-        };
-        if (stat.kind != kind) return error.WrongKind;
-        return .{ .file = .{ .device = device, .inode = stat.inode }, .size = stat.size, .mtime_ns = stat.mtime.nanoseconds };
-    }
-};
-
+const Identity = fs.Identity;
 const Key = struct {
-    journal: Stamp,
+    journal: fs.Stamp,
     // Publication can advance after journal sync without another append.
-    meta: ?Stamp,
+    meta: ?fs.Stamp,
 
     fn read(dir: Io.Dir) !Key {
         return .{
-            .journal = try Stamp.read(dir, "session.jsonl", .file),
-            .meta = Stamp.read(dir, "meta.json", .file) catch |err| switch (err) {
+            .journal = try fs.Stamp.read(dir, "session.jsonl", .file),
+            .meta = fs.Stamp.read(dir, "meta.json", .file) catch |err| switch (err) {
                 error.FileNotFound => null,
                 else => return err,
             },
@@ -369,10 +329,10 @@ fn readCache(a: A, io: Io, cache: Io.Dir, root: Identity) !Index {
 
 fn readCacheFile(a: A, io: Io, file: Io.File, root: Identity, owned: bool) !Index {
     if (!owned) return error.InvalidCache;
-    const stat = try file.stat(io);
-    if (stat.size <= trailer_size or stat.size > max_bytes or stat.permissions.toMode() & 0o7777 != 0o600 or stat.nlink != 1) return error.InvalidCache;
-    const bytes = try a.alloc(u8, @intCast(stat.size));
-    if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.InvalidCache;
+    const bytes = fs.readPrivate(a, io, file, trailer_size + 1, max_bytes) catch |err| switch (err) {
+        error.UnsafeFile, error.FileChanged => return error.InvalidCache,
+        else => return err,
+    };
     const disk = try std.json.parseFromSliceLeaky(Disk, a, bytes, .{});
     if (disk.version != version or !std.meta.eql(disk.root, root)) return error.InvalidCache;
     const expected = m.BlobHash.of(bytes[0 .. bytes.len - trailer_size]);
@@ -484,18 +444,10 @@ const Scan = struct {
                 name = entry.value;
             }
             while (chain.pop()) |path| {
-                const slash = mem.findScalar(u8, path, '/').?;
-                const project = path[0..slash];
-                const id = path[slash + 1 ..];
-                const base = root.openDir(io, project, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                    error.Canceled => return err,
-                    else => continue,
-                };
+                const project, const id = mem.cutScalar(u8, path, '/').?;
+                const base = try inventory.child(io, root, project, false) orelse continue;
                 defer base.close(io);
-                const dir = base.openDir(io, id, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                    error.Canceled => return err,
-                    else => continue,
-                };
+                const dir = try inventory.child(io, base, id, false) orelse continue;
                 defer dir.close(io);
                 try scan.visit(io, project, id, dir);
             }
@@ -526,11 +478,20 @@ const Scan = struct {
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
         var one: One = .{ .a = scratch.allocator(), .io = io, .seen = &scan.seen, .prefix = m.BlobHash.of(project), .defer_forks = scan.defer_forks };
+        const before = st.reads.bytes;
         const clean = inventory.streamCounted(gpa, io, dir, &one, &st.reads, .published_only) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             else => false,
         };
         if (one.parent) |parent| if (scan.defer_forks) return scan.queue(project, name, parent);
+        if (clean and key.meta == null and key.journal.size == 0 and st.reads.bytes == before) {
+            // Recheck in reverse publication order: a writer can sync the root and publish meta after EOF.
+            if (fs.Stamp.read(dir, "meta.json", .file)) |_| {
+                scan.stable = false;
+                const after = fs.Stamp.read(dir, "session.jsonl", .file) catch null;
+                if (after) |log| if (log.size != 0) return;
+            } else |err| if (err == error.FileNotFound) return;
+        }
         if (!clean or !one.rooted) {
             st.unreadable += 1;
             return;
@@ -562,7 +523,7 @@ pub fn load(gpa: A, io: Io, root: Io.Dir, cache: ?Io.Dir, now_ms: i64) !*Snapsho
     defer tmp.deinit();
     const a = tmp.allocator();
     var scan: Scan = .{ .a = a, .st = st };
-    const identity = (try Stamp.read(root, ".", .directory)).file;
+    const identity = (try fs.Stamp.read(root, ".", .directory)).file;
     var rebuild = false;
     if (cache) |dir| {
         scan.old = readCache(a, io, dir, identity) catch |err| switch (err) {

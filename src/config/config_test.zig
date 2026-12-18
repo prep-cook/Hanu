@@ -220,7 +220,7 @@ fn fuzzInput(_: void, smith: *t.Smith) !void {
         try t.expect(try std.unicode.utf8CountCodepoints(s.text()) <= 160);
         try t.expect(mem.findAny(u8, s.text(), "\r\n") == null);
     }
-    const r: config.Retry = .{
+    const r: config.schema.Retry = .{
         .max_attempts = smith.value(u8),
         .max_delay_ms = smith.valueRangeAtMost(u32, 0, 300001),
         .backoff_factor = @bitCast(smith.value(u64)),
@@ -285,7 +285,7 @@ test "only user config routes credentials; project values fail even when overrid
     }) |c| {
         const set = try a.print("{{\"{s}\":{s}}}", .{ c.key, c.json });
         // Skills never reads these keys and probe never reads aa_api_key_env, so those scopes ignore the value rather than apply it.
-        inline for ([_]struct { config.ResolveOptions, bool }{ .{ .run, true }, .{ .models, true }, .{ .probe, !mem.eql(u8, c.key, "aa_api_key_env") } }) |p| if (p[1]) {
+        inline for ([_]struct { config.schema.ResolveOptions, bool }{ .{ .run, true }, .{ .models, true }, .{ .probe, !mem.eql(u8, c.key, "aa_api_key_env") } }) |p| if (p[1]) {
             try tmp.dir.writeFile(t.io, .{ .sub_path = user, .data = "{}" });
             try tmp.dir.writeFile(t.io, .{ .sub_path = project, .data = set });
             try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, p[0]));
@@ -338,7 +338,7 @@ test "worker source cannot alias credentials or reserved launch names" {
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
     try env.put("HANU_AA_API_KEY_ENV", "AA");
-    for ([_][]const u8{ "", "A=B", "PARENT", "AA", config.default_aa_env, "HANU_WORKER_KEY", "HANU_API_KEY_ENV", "HANU_CONTEXT_FILE", "HANU_TASK_X", "HANU_NOTE_FILE", "HANU_AGENT_X", "HANU_MAX_X", "HANU_TIMEOUT", "HANU_HARD_LIMITS" }) |name| {
+    for ([_][]const u8{ "", "A=B", "PARENT", "AA", config.schema.default_aa_env, "HANU_WORKER_KEY", "HANU_API_KEY_ENV", "HANU_CONTEXT_FILE", "HANU_TASK_X", "HANU_NOTE_FILE", "HANU_AGENT_X", "HANU_MAX_X", "HANU_TIMEOUT", "HANU_HARD_LIMITS" }) |name| {
         try env.put("HANU_WORKER_API_KEY_ENV", name);
         try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{ "--api-key-env", "PARENT" }, .run));
     }
@@ -575,7 +575,7 @@ test "language: LC_ALL, then LC_MESSAGES, then LANG, when no layer sets it" {
     defer ar.deinit();
     var env = std.process.Environ.Map.init(ar.allocator());
     try t.expectEqual(.en, config.localeLanguage(&env));
-    const cases = [_]struct { []const u8, config.Language }{
+    const cases = [_]struct { []const u8, config.schema.Language }{
         .{ "zh_TW.UTF-8", .@"zh-TW" },
         .{ "zh_HK.UTF-8", .@"zh-TW" },
         .{ "zh_Hant_TW", .@"zh-TW" },
@@ -755,7 +755,7 @@ test "Chat catalog overlays select SSE, endpoint and effort for both run and pro
         \\{"version":1,"models":{"alias":{"profile":"glm"}}}
     });
     try env.put("HANU_MODEL", "alias");
-    for ([_]config.ResolveOptions{ .run, .probe }) |purpose| {
+    for ([_]config.schema.ResolveOptions{ .run, .probe }) |purpose| {
         const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{}, purpose);
         try t.expectEqualStrings("https://example.com/proxy%20path/v1/chat/completions", cfg.urls.http);
         try t.expectEqual(.sse, cfg.settings.transport);
@@ -777,7 +777,7 @@ test "Chat catalog overlays select SSE, endpoint and effort for both run and pro
         }
     }
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"store\":true}" });
-    for ([_]config.ResolveOptions{ .run, .probe }) |purpose| try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, purpose));
+    for ([_]config.schema.ResolveOptions{ .run, .probe }) |purpose| try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, purpose));
 }
 
 test "Messages selects SSE, a single v1 path and catalog-supported effort without a profile" {
@@ -800,7 +800,7 @@ test "Messages selects SSE, a single v1 path and catalog-supported effort withou
         try t.expectEqualStrings("https://example.com/a%20b/v1", cfg.urls.base);
         try t.expectEqual(.sse, cfg.settings.transport);
     }
-    for ([_]config.ResolveOptions{ .run, .probe }) |purpose| {
+    for ([_]config.schema.ResolveOptions{ .run, .probe }) |purpose| {
         for ([_][]const u8{ "low", "medium", "high", "xhigh", "max" }) |level| {
             const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{ "--effort", level }, purpose);
             try t.expectEqualStrings(level, cfg.settings.reasoning_effort);
@@ -906,7 +906,7 @@ test "MCP definitions are user-only, replaced as a unit and explained without bi
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{\"mcp_servers\":{}}" });
     try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
     try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .mcp));
-    for ([_]config.ResolveOptions{ .models, .skills, .probe }) |purpose| _ = try config.resolve(a, t.io, tmp.dir, &env, &.{}, purpose);
+    for ([_]config.schema.ResolveOptions{ .models, .skills, .probe }) |purpose| _ = try config.resolve(a, t.io, tmp.dir, &env, &.{}, purpose);
     try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = key, .text = "{}" }});
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "{}" });
     try t.expectEqualStrings("{}", item(try config.explain(a, t.io, tmp.dir, &env, .{}), key).value);
@@ -1001,7 +1001,7 @@ test "setup batch is atomic, preserves exact numbers and resets only the selecte
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
     const path = ".hanu/config.json";
-    const batch = [_]config.Change{
+    const batch = [_]config.Edit.Change{
         .{ .name = "context_window", .text = "18446744073709551615" },
         .{ .name = "context_budget", .text = "0.123456789012345678901" },
         .{ .name = "retry.jitter", .text = "false" },
@@ -1016,7 +1016,7 @@ test "setup batch is atomic, preserves exact numbers and resets only the selecte
         .{ .name = "theme", .text = "moon" }, .{ .name = "retry.max_attempts", .text = "0" },
     }));
     try t.expectEqualStrings(before, try tmp.dir.readFileAlloc(t.io, path, a, .unlimited));
-    const edit = try config.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "theme", .text = "moon" }});
+    const edit = try config.Edit.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "theme", .text = "moon" }});
     try config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "retry.jitter", .text = null }});
     try t.expectError(error.FileChanged, edit.publish(a, t.io, tmp.dir));
     const after = try tmp.dir.readFileAlloc(t.io, path, a, .unlimited);
@@ -1033,7 +1033,7 @@ test "setup publication checks all original files before the first replacement" 
     defer ar.deinit();
     const a = ar.allocator();
     const env = std.process.Environ.Map.init(a);
-    const edit = try config.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "model", .text = "m" }});
+    const edit = try config.Edit.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "model", .text = "m" }});
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".hanu", .{}));
     const files = config.files;
     var writes = files.Writes.initFill(null);
@@ -1150,7 +1150,7 @@ test "setup save validates staged config and both catalogs against project, envi
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
         \\{"context_budget":0.5}
     });
-    const edit = try config.prepare(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "model", .text = "m" }});
+    const edit = try config.Edit.prepare(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "model", .text = "m" }});
     var writes = config.files.Writes.initFill(null);
     var catalog = edit.write;
     catalog.bytes =
@@ -1168,6 +1168,13 @@ test "setup save validates staged config and both catalogs against project, envi
     try t.expect(cfg.api.chat_completions == .kimi);
 }
 
+fn saveKey(a: std.mem.Allocator, dir: std.Io.Dir, cfg: config.Config, key: []const u8) !void {
+    var writes = config.files.Writes.initFill(null);
+    writes.set(.credentials, try config.credentials.prepare(a, t.io, cfg.home, cfg.api, cfg.urls.base, key, null));
+    var done: config.files.Completed = .empty;
+    try config.files.publish(a, t.io, dir, writes, &done);
+}
+
 test "setup auth selects the variable before lookup and never falls through an invalid live key" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1180,31 +1187,28 @@ test "setup auth selects the variable before lookup and never falls through an i
     try env.put("CUSTOM", "fixture-live");
     try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "api_key_env", .text = "CUSTOM" }});
     try env.put("HANU_API_KEY_ENV", "OTHER");
-    const lookup: config.auth.Lookup = .{ .get = struct {
-        fn get(_: ?*anyopaque, _: config.Config) !?[]const u8 {
-            return "fixture-saved";
-        }
-    }.get };
     const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{ "--api-key-env", "CUSTOM" }, .run);
-    const live = try config.auth.resolve(cfg, &env, lookup);
+    try saveKey(a, tmp.dir, cfg, "fixture-saved");
+    const live = try config.auth.load(a, t.io, cfg, &env);
     try t.expect(mem.eql(u8, live.key, env.get("CUSTOM").?));
     try t.expect(live.source == .env and mem.eql(u8, live.source.env, "CUSTOM"));
     try env.put("CUSTOM", "not valid");
-    if (config.auth.resolve(cfg, &env, lookup)) |_| return error.ExpectedInvalidCredential else |err| try t.expect(err == error.InvalidCredential);
+    if (config.auth.load(a, t.io, cfg, &env)) |_| return error.ExpectedInvalidCredential else |err| try t.expect(err == error.InvalidCredential);
     try env.put("CUSTOM", "");
-    const saved = try config.auth.resolve(cfg, &env, lookup);
+    const saved = try config.auth.load(a, t.io, cfg, &env);
     try t.expect(mem.eql(u8, saved.key, "fixture-saved"));
     try t.expect(saved.source == .saved);
     const override = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run);
     try t.expectEqualStrings("OTHER", override.settings.api_key_env);
-    try t.expect((try config.auth.resolve(override, &env, lookup)).source == .saved);
+    try t.expect((try config.auth.load(a, t.io, override, &env)).source == .saved);
     _ = env.swapRemove("HANU_API_KEY_ENV");
     try env.put("CUSTOM", "fixture-live");
     const user = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run);
     try t.expectEqualStrings("CUSTOM", user.settings.api_key_env);
-    try t.expect((try config.auth.resolve(user, &env, null)).source == .env);
+    try t.expect((try config.auth.load(a, t.io, user, &env)).source == .env);
     _ = env.swapRemove("CUSTOM");
-    try t.expect((try config.auth.resolve(user, &env, null)).source == .none);
+    try tmp.dir.deleteFile(t.io, ".config/hanu/credentials");
+    try t.expect((try config.auth.load(a, t.io, user, &env)).source == .none);
 }
 
 test "setup auth skips saved reads for live, invalid, worker and offline credentials; show uses the requested provider" {
@@ -1214,25 +1218,32 @@ test "setup auth skips saved reads for live, invalid, worker and offline credent
     defer ar.deinit();
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
-    try tmp.dir.createDirPath(t.io, ".hanu");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/models.json", .data =
         \\{"version":1,"models":{"detail":{"api":"messages"}}}
     });
-    const lookup: config.auth.Lookup = .{ .get = struct {
-        fn get(_: ?*anyopaque, cfg: config.Config) !?[]const u8 {
-            try t.expect(cfg.api == .messages and mem.eql(u8, cfg.settings.model, "detail"));
-            return error.ReaderFailed;
-        }
-    }.get };
     const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .{ .purpose = .models, .catalog_id = "detail" });
+    try t.expect(cfg.api == .messages and mem.eql(u8, cfg.settings.model, "detail"));
+    try saveKey(a, tmp.dir, cfg, "fixture-detail");
+    try t.expectEqualStrings("fixture-detail", (try config.auth.load(a, t.io, cfg, &env)).key);
+
+    // A real saved read needs memory. None of the short-circuits below may try it.
+    const no_read = t.failing_allocator;
+    try t.expectError(error.OutOfMemory, config.auth.load(no_read, t.io, cfg, &env));
     const worker = try config.resolve(a, t.io, tmp.dir, &env, &.{ "--api-key-env", "HANU_WORKER_KEY" }, .run);
-    try t.expect((try config.auth.resolve(worker, &env, lookup)).source == .none);
-    try t.expectError(error.ReaderFailed, config.models.report(a, t.io, cfg, &env, .{ .id = "detail" }, "hanu/test", lookup));
+    try t.expect((try config.auth.load(no_read, t.io, worker, &env)).source == .none);
+    try env.put("HANU_AGENT_RUN", "nested");
+    try t.expect((try config.auth.load(no_read, t.io, cfg, &env)).source == .none);
+    _ = env.swapRemove("HANU_AGENT_RUN");
     try env.put("HANU_API_KEY", &@as([8192]u8, @splat('x')));
-    try t.expect((try config.auth.resolve(cfg, &env, lookup)).source == .env);
+    try t.expect((try config.auth.load(no_read, t.io, cfg, &env)).source == .env);
     try env.put("HANU_API_KEY", &@as([8193]u8, @splat('x')));
-    _ = try config.models.report(a, t.io, cfg, &env, .{ .id = "detail", .offline = true }, "hanu/test", lookup);
-    try t.expectError(error.InvalidCredential, config.models.report(a, t.io, cfg, &env, .{ .id = "detail" }, "hanu/test", lookup));
+    try t.expectError(error.InvalidCredential, config.auth.load(no_read, t.io, cfg, &env));
+    const r = try config.catalog.report(t.allocator, t.io, cfg, &env, .{ .id = "detail", .offline = true }, "hanu/test");
+    defer r.arena.deinit();
+    try t.expectEqualStrings("detail", r.query.?);
+    try t.expectError(error.InvalidCredential, config.catalog.report(t.allocator, t.io, cfg, &env, .{ .id = "detail" }, "hanu/test"));
 }
 
 test "setup batch includes the trailing newline in the 64 KiB limit" {
@@ -1242,7 +1253,7 @@ test "setup batch includes the trailing newline in the 64 KiB limit" {
     defer ar.deinit();
     const a = ar.allocator();
     const env = std.process.Environ.Map.init(a);
-    const empty = try config.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "skills_dirs", .text = "[\"\"]" }});
+    const empty = try config.Edit.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "skills_dirs", .text = "[\"\"]" }});
     const limit = 64 * 1024;
     const padding = try a.alloc(u8, limit - empty.write.bytes.len + 1);
     @memset(padding, 'a');
@@ -1266,6 +1277,7 @@ test "background policy merges dotted keys independently and rejects invalid wri
     const defaults = try config.explain(a, t.io, tmp.dir, &env, .{});
     try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "retry.max_attempts", .text = "2" }});
     try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "background.max_tasks", .text = "65536" }});
+    try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "background.auto_limit", .text = "12800" }});
     try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "background.archive_max", .text = "2 GiB" }});
     try config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "background.archive_total", .text = "1KiB" }});
     try config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "background.max_tasks", .text = "3" }});
@@ -1273,11 +1285,13 @@ test "background policy merges dotted keys independently and rejects invalid wri
     const before = try tmp.dir.readFileAlloc(t.io, path, a, .limited(4096));
     for ([_][]const u8{ "65537", "-1", "1.0", "null" }) |bad|
         try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "background.max_tasks", .text = bad }}));
+    for ([_][]const u8{ "4294967296", "-1", "1.0", "null" }) |bad|
+        try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "background.auto_limit", .text = bad }}));
     for ([_][]const u8{ "0", "0 MiB", "1GB", "1.5 GiB", "18446744073709551616", "17179869184 GiB" }) |bad|
         try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "background.archive_max", .text = bad }}));
     try t.expectEqualStrings(before, try tmp.dir.readFileAlloc(t.io, path, a, .limited(4096)));
     const values = try config.explain(a, t.io, tmp.dir, &env, .{});
-    for ([_][4][]const u8{ .{ "background.max_tasks", "0", "3", "project" }, .{ "background.archive_max", "5368709120", "2147483648", "user" }, .{ "background.archive_total", "21474836480", "1024", "project" }, .{ "retry.max_attempts", "11", "2", "user" } }) |want| {
+    for ([_][4][]const u8{ .{ "background.max_tasks", "0", "3", "project" }, .{ "background.auto_limit", "0", "12800", "user" }, .{ "background.archive_max", "5368709120", "2147483648", "user" }, .{ "background.archive_total", "21474836480", "1024", "project" }, .{ "retry.max_attempts", "11", "2", "user" } }) |want| {
         for (values, defaults) |row, d| {
             if (!mem.eql(u8, row.key, want[0])) continue;
             try t.expectEqualStrings(want[1], d.value);
@@ -1309,7 +1323,7 @@ test "a mixed background and retry batch is atomic and resets only the selected 
     });
     const path = ".hanu/config.json";
     const before = try tmp.dir.readFileAlloc(t.io, path, a, .unlimited);
-    var batch = [_]config.Change{
+    var batch = [_]config.Edit.Change{
         .{ .name = "background.archive_max", .text = "512 MiB" },
         .{ .name = "background.max_tasks", .text = null },
         .{ .name = "retry.max_attempts", .text = "0" },
@@ -1387,4 +1401,80 @@ test "credentials require explicit confirmation for non-loopback HTTP and an abs
     try t.expectError(error.InsecureHttp, prepare(a, t.io, home, .responses, "http://127.example", "fixture", confirm));
     for ([_][]const u8{ "http://127.0.0.1:8317", "http://[::1]/v1", "http://localhost/v1", "https://example.org" }) |url|
         _ = try prepare(a, t.io, home, .responses, url, "fixture", null);
+}
+
+test "config reads reject FIFOs without hanging, follow dotfiles symlinks, and cap staged previews at 64 KiB" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", home);
+
+    try tmp.dir.createDirPath(t.io, "store");
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "store/user.json", .data = "{\"theme\":\"dawn\"}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "store/project.json", .data = "{\"model\":\"symlink-model\"}" });
+    try tmp.dir.symLink(t.io, "../../store/user.json", ".config/hanu/config.json", .{});
+    try tmp.dir.symLink(t.io, "../store/project.json", ".hanu/config.json", .{});
+    const linked = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run);
+    try t.expectEqualStrings("dawn", linked.settings.theme);
+    try t.expectEqualStrings("symlink-model", linked.settings.model);
+
+    const limit = 64 * 1024;
+    const prefix = "{\"model\":\"m\"}";
+    const over_staged = try a.alloc(u8, limit + 1);
+    @memcpy(over_staged[0..prefix.len], prefix);
+    @memset(over_staged[prefix.len..], ' ');
+    try t.expectError(error.InvalidConfig, config.explain(a, t.io, tmp.dir, &env, .{ .target = .project, .config_json = over_staged }));
+    const at_limit = over_staged[0..limit];
+    try t.expectEqualStrings("\"m\"", item(try config.explain(a, t.io, tmp.dir, &env, .{ .target = .project, .config_json = at_limit }), "model").value);
+
+    try tmp.dir.deleteFile(t.io, ".hanu/config.json");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = over_staged });
+    try t.expectError(error.FileTooLarge, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = at_limit });
+    try t.expectEqualStrings("m", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.model);
+
+    try tmp.dir.deleteFile(t.io, ".hanu/config.json");
+    const proj_fifo = try std.process.run(a, t.io, .{ .argv = &.{ "mkfifo", ".hanu/config.json" }, .cwd = .{ .dir = tmp.dir } });
+    try t.expect(proj_fifo.term.success());
+    try t.expectError(error.UnsafeFile, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
+
+    const store_fifo = try std.process.run(a, t.io, .{ .argv = &.{ "mkfifo", "store/pipe.json" }, .cwd = .{ .dir = tmp.dir } });
+    try t.expect(store_fifo.term.success());
+    try tmp.dir.deleteFile(t.io, ".hanu/config.json");
+    try tmp.dir.symLink(t.io, "../store/pipe.json", ".hanu/config.json", .{});
+    try t.expectError(error.UnsafeFile, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
+
+    try tmp.dir.deleteFile(t.io, ".hanu/config.json");
+    try tmp.dir.deleteFile(t.io, ".config/hanu/config.json");
+    const user_fifo = try std.process.run(a, t.io, .{ .argv = &.{ "mkfifo", ".config/hanu/config.json" }, .cwd = .{ .dir = tmp.dir } });
+    try t.expect(user_fifo.term.success());
+    try t.expectError(error.UnsafeFile, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
+}
+
+test "Reader.get requires both the saved base and the trusted API to match" {
+    const get = config.credentials.get;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try env.put("HANU_BASE_URL", "https://example.test/proxy/v1");
+    const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run);
+    try saveKey(a, tmp.dir, cfg, "fixture");
+
+    try t.expectEqualStrings("fixture", (try get(a, t.io, cfg)).?);
+    var other_base = cfg;
+    other_base.urls = try transport.endpoints(a, "https://example.test/other/v1", cfg.api);
+    try t.expectEqual(null, try get(a, t.io, other_base));
+    var other_api = cfg;
+    other_api.trusted_api = .messages;
+    try t.expectEqual(null, try get(a, t.io, other_api));
 }

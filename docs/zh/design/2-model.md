@@ -67,11 +67,11 @@
 
 Agent 和 Advisor 只暴露 `bash(command, timeout_s?, cwd?, description?)`。两者的提示词都在 `bash` 指令之后始终附上一句 `Run hanu mcp ls in Bash to discover available MCP servers and tools.` 服务列表不改变前缀，也不改变工具 schema。
 
-在 agent 启动或恢复时，从 `start_dir` 向上搜索，直到最近的包含 `.git` 文件或目录的目录，或搜索到文件系统根。将找到的第一个普通文件 `AGENTS.md` 追加到指令中、Skills 索引之前。超过 32 KiB 的文件按 UTF-8 边界截断并标记截断。查找或读取错误、空文件和无效 UTF-8 不添加段落。添加段落会改变恢复时的前缀。Advisor 跳过此查找。
+在 agent 启动或恢复时，从 `start_dir` 向上搜索，直到最近的包含 `.git` 文件或目录的目录；不在任何 Git 工作树内时，只检查 `start_dir`。将找到的第一个真实路径严格位于该根目录内的普通文件 `AGENTS.md`（允许根内符号链接，忽略逃逸到根外的符号链接）追加到指令中、Skills 索引之前。超过 32 KiB 的文件按 UTF-8 边界截断并标记截断。查找或读取错误、空文件和无效 UTF-8 不添加段落。添加段落会改变恢复时的前缀。Advisor 跳过此查找。
 
 当[后台任务](5.1-config.md#background-commands)可用时，Advisor 在 Bash 中声明 `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`、`hanu task ls [--cursor N]` 和 `hanu task cancel ID` 作为暂存命令。后台通知、归档和工具输出从不授予用户授权。每次请求都报告 `running: N`。用 `hanu task ls` 查看省略的通知。
 
-Bash 写入 `$HANU_TODO_FILE`（`working/todo.md`），每行一项：`- [x]` 已完成，`- [>]` 当前，或 `- [ ]` 待办。每次 Bash 调用结算后，宿主最多读取 64 KiB，并保留最多 200 项。它忽略格式错误的行，并在内存中为状态变化记录时间戳。项数不变时，每项沿用同一位置旧项的时间戳，所以改写过措辞的项仍保留计时；项数变化时，每项沿用文本相同的旧项的时间戳。计划从不进入模型上下文。
+交互式运行会注入 `$HANU_TODO_FILE`（`working/todo.md`）及其提示词说明，无界面模式则省略。Bash 每行写入一项：`- [x]` 已完成，`- [>]` 当前，或 `- [ ]` 待办。每次 Bash 调用结算后，宿主在视图锁外最多读取 64 KiB，并保留最多 200 项。它忽略格式错误的行，并在内存中为状态变化记录时间戳。项数不变时，每项沿用同一位置旧项的时间戳，所以改写过措辞的项仍保留计时；项数变化时，每项沿用文本相同的旧项的时间戳。导航对账（`/clear`、`/rewind`、`/branch`）在同谱系与跨谱系路径上都会移除 `working/todo.md` 并清空 TUI 计划。计划从不进入模型上下文。
 
 <a id="tool-receipts"></a>
 ### 工具回执

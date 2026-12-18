@@ -1,0 +1,426 @@
+//! Bash calls, queued and collapsed runs, and stop-task cells.
+
+const std = @import("std");
+const v = @import("vaxis");
+const Doc = @import("render_text.zig");
+const command = @import("command.zig");
+const Selection = @import("selection.zig");
+const theme = @import("theme.zig");
+const kit = @import("ui.zig");
+const i18n = @import("i18n.zig");
+const A = std.mem.Allocator;
+const mem = std.mem;
+
+pub fn Bash(comptime C: type) type {
+    return struct {
+        const Block = C.Block;
+        const Ctx = C.Ctx;
+        const Fold = C.Fold;
+        const head_x = 7; // first column of the command inside `Bash(`
+        const cmd_x = C.body_x + 2; // the command after `$ ` under a described title
+        /// Command lines under a described title before `…`.
+        const cmd_lines = 3;
+
+        const fail_lines = 6;
+        const hard_lines = 4;
+        const cancel_lines = 3;
+        pub const live_lines = 3;
+        pub const queued_shown = 2;
+
+        /// Show the first two queued calls of a run; fold the rest into one row.
+        /// The Ctrl+O view shows them all.
+        pub fn foldQueued(blocks: []Block, fold: Fold) void {
+            var run: usize = 0;
+            for (blocks, 0..) |*b, i| {
+                b.hidden = false;
+                b.more = 0;
+                if (fold == .expanded or b.kind != .bash or b.state != .queued or b.dropped) {
+                    run = 0;
+                    continue;
+                }
+                run += 1;
+                if (run <= queued_shown) continue;
+                if (run == queued_shown + 1) {
+                    var n: usize = 1;
+                    while (i + n < blocks.len and blocks[i + n].kind == .bash and blocks[i + n].state == .queued) n += 1;
+                    b.more = n;
+                } else b.hidden = true;
+            }
+        }
+
+        /// Whether a block joins, passes or ends a run of Bash calls.
+        fn joins(b: *const Block) enum { call, pass, stop } {
+            if (b.dropped) return .pass;
+            return switch (b.kind) {
+                .bash => switch (b.state) {
+                    .queued => .pass,
+                    .not_started => .stop,
+                    else => .call,
+                },
+                .thought => .pass,
+                .assistant => if (mem.trim(u8, b.doc.text.items, " \t\r\n").len == 0) .pass else .stop,
+                // A notice commits in order: the group before it must close.
+                .user, .divider, .interruption, .summary, .header, .effects, .background, .image, .stop => .stop,
+            };
+        }
+
+        /// Fold adjacent calls across thoughts and whitespace. Hold even a
+        /// single trailing call open while working; seal completed runs so
+        /// later turns cannot join them. Expanded heads never collapse.
+        pub fn foldGroups(blocks: []Block, working: bool, fold: Fold) void {
+            for (blocks) |*b| b.group = .{};
+            var head: ?usize = null;
+            var last: usize = 0;
+            var calls: usize = 0;
+            for (0..blocks.len + 1) |i| {
+                const kind = if (i == blocks.len) .stop else joins(&blocks[i]);
+                switch (kind) {
+                    .pass => {},
+                    .call => {
+                        if (head == null) {
+                            head = i;
+                            calls = 0;
+                        }
+                        calls += 1;
+                        last = i;
+                        if (blocks[i].sealed) {
+                            collapse(blocks[head.?..][0 .. last - head.? + 1], calls, false, fold);
+                            head = null;
+                        }
+                    },
+                    .stop => if (head) |h| {
+                        const open = i == blocks.len and working;
+                        if (i == blocks.len and !working) blocks[last].sealed = true;
+                        collapse(blocks[h..][0 .. last - h + 1], calls, open, fold);
+                        head = null;
+                    },
+                }
+            }
+        }
+
+        fn collapse(run: []Block, calls: usize, open: bool, fold: Fold) void {
+            if (fold == .expanded) return;
+            if (calls < 2) {
+                // A later call can still join it and put a group line on top: hold it.
+                run[0].group.open = open;
+                return;
+            }
+            var failed: usize = 0;
+            var running = false;
+            var latest: []const u8 = "";
+            for (run) |*b| {
+                if (b.dropped) continue;
+                switch (b.kind) {
+                    .bash => if (b.state != .queued) {
+                        b.group.role = .member;
+                        failed += @intFromBool(b.failure());
+                        running = running or b.state == .running;
+                        latest = b.cmd;
+                    },
+                    // Inside a run, text is blank.
+                    .thought, .assistant => b.group.role = .hidden,
+                    else => {},
+                }
+            }
+            run[0].group = .{ .role = .head, .calls = calls, .failed = failed, .open = open or running };
+            // The hint sits on the last call, right above the running call's lines.
+            run[run.len - 1].group.last = true;
+            run[run.len - 1].group.open = open or running;
+            if (open or running) run[run.len - 1].group.hint = latest;
+        }
+
+        fn bashBody(b: *const Block, c: Ctx) !C.Body {
+            var p = try outputBody(b, c);
+            // The viewer shows retained output; the archive opens from /logs.
+            if (b.archive != null and b.finished() and c.fold == .expanded)
+                p.fold = .{ .text = try c.a.print(kit.glyph.ellipsis ++ " full log · {s} (ctrl+p for logs)", .{try C.bytes(c.a, b.total)}), .style = .{ .fg = c.pal.muted } };
+            return p;
+        }
+
+        fn outputBody(b: *const Block, c: Ctx) !C.Body {
+            const pal = c.pal;
+            const n = b.lines();
+            const quiet: v.Style = .{ .fg = pal.subtle };
+            const fold = c.fold;
+            switch (b.state) {
+                .queued => return .{},
+                .not_started => return .{ .label = .{ .text = "not started", .style = .{ .fg = pal.muted } } },
+                .running => return .{
+                    .head = if (fold == .expanded) n else 0,
+                    .tail = if (fold == .expanded) 0 else @min(n, live_lines),
+                    .text = quiet,
+                    .elbow = fold == .expanded,
+                },
+                else => {},
+            }
+            if (fold == .live) return .{};
+            const hard_style: v.Style = .{ .fg = pal.@"error", .bold = true };
+            const issue: ?[]const u8 = switch (b.state) {
+                .timed_out => try c.a.print("timed out after {d}s", .{b.timeout}),
+                .unknown => "outcome unknown",
+                .failed => if (b.code) |code| try c.a.print("exit {d}", .{code}) else "no exit code",
+                else => null,
+            };
+            const label: ?[]const u8 = if (b.log_incomplete)
+                (if (issue) |text| try c.a.print("{s} · output incomplete", .{text}) else "output incomplete")
+            else
+                issue;
+            const cancelled = b.state == .cancelled;
+            if (cancelled or label != null) {
+                const muted: v.Style = .{ .fg = pal.muted };
+                const nonzero = !b.hard();
+                const keep: usize = if (cancelled) cancel_lines else if (nonzero) fail_lines else hard_lines;
+                const style: v.Style = if (cancelled) muted else if (nonzero) .{ .fg = pal.@"error" } else quiet;
+                const text = if (!cancelled) label.? else try c.a.print("cancelled after {s}{s}", .{ try C.secs(c.a, b.ms), if (n == 0) "" else " · partial output" });
+                var body: C.Body = .{ .label = .{ .text = text, .style = if (cancelled) muted else hard_style }, .text = style };
+                if (fold == .expanded) body.head = n else {
+                    body.tail = @min(n, keep);
+                    if (n > keep) body.fold = .{ .text = try C.expand(c.a, n - keep, true, ""), .style = muted };
+                }
+                return body;
+            }
+            if (n == 0) return .{ .label = .{ .text = try c.a.print("(no output) · {s}", .{try C.secs(c.a, b.ms)}), .style = .{ .fg = pal.muted } } };
+            if (fold == .expanded or (n <= C.ok_lines and b.archive == null)) return .{ .head = n, .text = quiet };
+            const head = @min(n, C.ok_lines);
+            const size = if (b.archive != null) try c.a.print(" · {s}", .{try C.bytes(c.a, b.total)}) else "";
+            const more = if (n > head) try C.expand(c.a, n - head, false, size) else try c.a.print(kit.glyph.ellipsis ++ " {s} (ctrl+o to expand)", .{size[kit.glyph.sep.len..]});
+            return .{ .head = head, .fold = .{ .text = more, .style = .{ .fg = pal.muted } }, .text = quiet };
+        }
+
+        /// What a call inside a collapsed group shows: a running call's last lines,
+        /// and a failure's tail under a label naming the call, live or committed.
+        fn stepBody(b: *const Block, c: Ctx) !C.Body {
+            if (b.state == .running) return .{ .tail = @min(b.lines(), live_lines), .text = .{ .fg = c.pal.subtle }, .elbow = false };
+            if (!b.exceptional()) return .{};
+            var committed = c;
+            if (c.fold == .live) committed.fold = .committed;
+            var p = try bashBody(b, committed);
+            const label = p.label orelse return p;
+            const room = b.width -| C.body_x -| theme.width(kit.glyph.sep) -| theme.width(label.text);
+            if (room < 8) return p;
+            const name = if (b.description.len != 0)
+                try kit.cut(c.a, try Doc.single(c.a, b.description), room)
+            else
+                try c.a.print("$ {s}", .{try command.preview(c.a, b.cmd, b.base, c.home, room - 2)});
+            p.step = .{ .text = name, .style = .{ .fg = c.pal.subtle } };
+            return p;
+        }
+
+        /// `N` in a table entry, the count, replaced by `n`.
+        pub fn counted(a: A, text: []const u8, n: usize) ![]const u8 {
+            var from: usize = 0;
+            while (mem.findPos(u8, text, from, "N")) |at| : (from = at + 1) {
+                const before = at == 0 or !std.ascii.isAlphanumeric(text[at - 1]);
+                const after = at + 1 == text.len or !std.ascii.isAlphanumeric(text[at + 1]);
+                if (before and after) return a.print("{s}{d}{s}", .{ text[0..at], n, text[at + 1 ..] });
+            }
+            return text;
+        }
+
+        /// The live area shows a finished call it cannot commit yet as one row.
+        fn compact(b: *const Block, c: Ctx) !?[]const u8 {
+            if (c.fold != .live or !b.finished()) return null;
+            const what: []const u8 = switch (b.state) {
+                .ok => "exit 0",
+                .failed => if (b.code) |code| try c.a.print("exit {d}", .{code}) else "no exit code",
+                .timed_out => "timed out",
+                .cancelled => "cancelled",
+                else => "unknown",
+            };
+            return try c.a.print(" · {s} · {s}", .{ what, try C.secs(c.a, b.ms) });
+        }
+
+        fn status(b: *const Block) kit.Status {
+            return switch (b.state) {
+                .queued, .not_started => .pending,
+                .running => .running,
+                .ok => if (b.log_incomplete) .failed else .done,
+                .cancelled => .cancelled,
+                .unknown => .unknown,
+                .failed, .timed_out => .failed,
+            };
+        }
+
+        pub fn layout(b: *Block, c: Ctx, width: u16) !void {
+            const suffix = try compact(b, c) orelse "";
+            // A described title starts at column 2; `Bash(cmd)` leaves room for `)`.
+            const cols = if (b.description.len != 0) width -| 2 -| theme.width(suffix) else width -| head_x -| 1 -| theme.width(suffix);
+            if (b.preview_cols != cols) {
+                const text = if (b.description.len != 0)
+                    try kit.cut(c.a, try Doc.single(c.a, b.description), cols)
+                else
+                    try command.preview(c.a, b.cmd, b.base, c.home, cols);
+                b.preview.clearRetainingCapacity();
+                try b.preview.appendSlice(c.gpa, text);
+                b.preview_cols = cols;
+            }
+            if (!commandShown(b, c)) return;
+            if (b.cmd_doc.text.items.len == 0) try b.cmd_doc.replace(c.gpa, b.cmd);
+            // One column stays free for the `…` after the last line shown.
+            try b.cmd_doc.layout(c.gpa, width -| cmd_x -| 1);
+        }
+
+        /// Whether `⎿ $ cmd` rows follow the title: under a description, and in the
+        /// Ctrl+O view whenever the title cuts or rewrites the command.
+        fn commandShown(b: *const Block, c: Ctx) bool {
+            if (b.description.len != 0) return true;
+            return c.fold == .expanded and !mem.eql(u8, b.preview.items, b.cmd);
+        }
+
+        /// Rows of the command under the title: the first three, all in the Ctrl+O view.
+        fn commandRows(b: *const Block, c: Ctx) usize {
+            if (!commandShown(b, c)) return 0;
+            const n = C.docLines(&b.cmd_doc);
+            return if (c.fold == .expanded) n else @min(n, cmd_lines);
+        }
+
+        pub fn rows(b: *const Block, c: Ctx, header: usize) !usize {
+            return switch (b.group.role) {
+                .hidden => 0,
+                .head, .member => groupTop(b) + (try stepBody(b, c)).count() + @intFromBool(b.group.last),
+                .none => if (try compact(b, c) != null or (b.state == .queued and c.fold != .expanded)) 1 else header + commandRows(b, c) + (try bashBody(b, c)).count() + 1,
+            };
+        }
+
+        /// Rows before a grouped call's body: the head's line, then the hint.
+        fn groupTop(b: *const Block) usize {
+            return @as(usize, @intFromBool(b.group.role == .head)) + @intFromBool(b.group.hint.len != 0);
+        }
+
+        pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
+            const pal = c.pal;
+            if (b.more != 0) {
+                _ = kit.dim(pal, w, y, 2, try c.a.print("+{d} queued", .{b.more}));
+                return;
+            }
+            if (b.group.role != .none) return paintGroup(b, c, w, y, j);
+            if (j == 0) {
+                const dot = kit.mark(pal, status(b));
+                const color = dot.color;
+                _ = pal.write(w, y, 0, dot.glyph, .{ .fg = color });
+                const live = b.state == .queued or b.state == .not_started;
+                var x: u16 = 2;
+                if (b.description.len != 0) {
+                    x = pal.write(w, y, x, b.preview.items, .{ .fg = if (live) pal.muted else pal.text, .bold = !live });
+                } else {
+                    x = pal.write(w, y, x, "Bash", .{ .fg = if (live) pal.muted else pal.text, .bold = !live });
+                    x = pal.write(w, y, x, "(", .{ .fg = pal.muted });
+                    x = pal.write(w, y, x, b.preview.items, .{ .fg = if (live) pal.muted else pal.tool_cmd });
+                    x = pal.write(w, y, x, ")", .{ .fg = pal.muted });
+                }
+                if (try compact(b, c)) |suffix| _ = pal.write(w, y, x, suffix, .{ .fg = if (b.state == .ok) pal.muted else color });
+                return;
+            }
+            const shown = commandRows(b, c);
+            if (j - 1 < shown) return commandRow(b, c, w, y, j - 1, shown);
+            var p = try bashBody(b, c);
+            if (shown != 0) p.elbow = false;
+            if (j - 1 - shown < p.count()) C.paintBody(c, w, y, &b.doc, p, j - 1 - shown);
+        }
+
+        /// Row `i` of the command under a described title: `⎿  $ ` before the
+        /// first, and `…` after the last one shown when more follow.
+        fn commandRow(b: *const Block, c: Ctx, w: v.Window, y: u16, i: usize, shown: usize) void {
+            const pal = c.pal;
+            if (i == 0) {
+                _ = kit.dim(pal, w, y, C.elbow_x, kit.glyph.elbow);
+                _ = kit.dim(pal, w, y, C.body_x, "$");
+            }
+            const out = theme.strip(w, cmd_x, w.width);
+            const row = b.cmd_doc.rows.items[i];
+            b.cmd_doc.paint(pal, out, y, row, .{ .fg = pal.tool_cmd }, null);
+            if (i + 1 == shown and shown < C.docLines(&b.cmd_doc))
+                _ = kit.dim(pal, out, y, theme.width(b.cmd_doc.text.items[row.start..row.end]), kit.glyph.ellipsis);
+        }
+
+        /// The group line, open hint and retained output of this step.
+        fn paintGroup(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
+            const pal = c.pal;
+            var k = j;
+            if (b.group.role == .head) {
+                if (k == 0) return groupLine(b, c, w, y);
+                k -= 1;
+            }
+            if (b.group.hint.len != 0) {
+                if (k == 0) {
+                    _ = kit.dim(pal, w, y, C.elbow_x, kit.glyph.elbow);
+                    const cmd = try command.preview(c.a, b.group.hint, "", c.home, w.width -| C.body_x -| 2);
+                    _ = kit.dim(pal, w, y, C.body_x, try c.a.print("$ {s}", .{cmd}));
+                    return;
+                }
+                k -= 1;
+            }
+            const p = try stepBody(b, c);
+            if (k < p.count()) C.paintBody(c, w, y, &b.doc, p, k);
+        }
+
+        fn groupLine(b: *const Block, c: Ctx, w: v.Window, y: u16) !void {
+            const pal = c.pal;
+            const text = i18n.of(c.lang).activity;
+            const g = b.group;
+            const dot = kit.mark(pal, if (g.open) .running else if (g.failed != 0) .failed else .done);
+            _ = pal.write(w, y, 0, dot.glyph, .{ .fg = dot.color });
+            const words = if (g.open)
+                try c.a.print("{s}" ++ kit.glyph.ellipsis, .{try counted(c.a, if (g.calls == 1) text.running_one else text.running_many, g.calls)})
+            else
+                try counted(c.a, if (g.calls == 1) text.ran_one else text.ran_many, g.calls);
+            var x = pal.write(w, y, 2, words, .{ .fg = pal.text, .bold = true });
+            if (g.failed != 0) {
+                x = kit.separator(pal, w, y, x, .default);
+                x = pal.write(w, y, x, try counted(c.a, text.failed, g.failed), .{ .fg = pal.@"error" });
+            }
+            if (!g.open) _ = kit.dim(pal, w, y, x, try c.a.print(" ({s})", .{text.expand}));
+        }
+
+        /// `● Stop task`, then the task's command and what became of it.
+        pub fn paintStop(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
+            const pal = c.pal;
+            const text = i18n.of(c.lang).activity;
+            switch (j) {
+                0 => {
+                    const dot = kit.mark(pal, if (b.stop == .cancel_failed) .failed else .cancelled);
+                    _ = pal.write(w, y, 0, dot.glyph, .{ .fg = dot.color });
+                    _ = pal.write(w, y, 2, text.stop_task, .{ .fg = pal.text, .bold = true });
+                },
+                1 => {
+                    _ = kit.dim(pal, w, y, C.elbow_x, kit.glyph.elbow);
+                    const outcome = switch (b.stop) {
+                        .stopped => text.stopped,
+                        .cancel_failed => text.cancel_failed,
+                        .already_finished => text.already_finished,
+                    };
+                    const room = w.width -| C.body_x -| theme.width(kit.glyph.sep) -| theme.width(outcome);
+                    const x = pal.write(w, y, C.body_x, try command.preview(c.a, b.cmd, "", c.home, room), .{ .fg = pal.subtle });
+                    const end = kit.separator(pal, w, y, x, .default);
+                    _ = pal.write(w, y, end, outcome, .{ .fg = if (b.stop == .cancel_failed) pal.@"error" else pal.muted });
+                },
+                else => {},
+            }
+        }
+
+        pub fn selectable(b: *const Block, c: Ctx, width: u16, j: usize) !?Selection.Row {
+            if (b.group.role != .none) {
+                const top_rows = groupTop(b);
+                if (j < top_rows) return null;
+                return C.selectBody(&b.doc, try stepBody(b, c), j - top_rows, width);
+            }
+
+            if (j == 0) {
+                if (b.preview.items.len == 0) return null;
+                return .{ .text = b.preview.items, .x = if (b.description.len != 0) 2 else head_x, .limit = width };
+            }
+            const shown = commandRows(b, c);
+            if (j - 1 < shown) {
+                var content = Selection.Row.fromDoc(&b.cmd_doc, j - 1) orelse return null;
+                if (j == 1) {
+                    content.join = null;
+                    content.skipped = &.{};
+                }
+                content.x = cmd_x;
+                content.limit = width;
+                return if (content.x < content.limit) content else null;
+            }
+            return C.selectBody(&b.doc, try bashBody(b, c), j - 1 - shown, width);
+        }
+    };
+}

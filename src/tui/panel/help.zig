@@ -5,9 +5,9 @@
 
 const std = @import("std");
 const v = @import("vaxis");
-const theme = @import("theme.zig");
-const kit = @import("ui.zig");
-const i18n = @import("i18n.zig");
+const theme = @import("../theme.zig");
+const kit = @import("../ui.zig");
+const i18n = @import("../i18n.zig");
 const A = std.mem.Allocator;
 
 pub const Role = enum { text, heading, warning };
@@ -86,7 +86,7 @@ const Builder = struct {
 /// Lay out `words` in `width` columns into `text`, rows split by `\n`, with
 /// one mark per row in `marks`. No row is wider than `width`, except a key
 /// wider than the window.
-pub fn build(a: A, words: *const i18n.Help, width: u16, text: *std.ArrayList(u8), marks: *std.ArrayList(Mark)) !void {
+pub fn build(a: A, words: *const i18n.Strings.Help, width: u16, text: *std.ArrayList(u8), marks: *std.ArrayList(Mark)) !void {
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
     const tmp = ar.allocator();

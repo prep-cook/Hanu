@@ -3,6 +3,8 @@ const t = std.testing;
 const m = @import("hanu_model");
 const S = @import("session.zig");
 const fs = @import("files.zig");
+const replay = @import("journal.zig").Replay(S);
+const metadata = @import("metadata.zig");
 
 fn init() m.SessionInit {
     return .{
@@ -90,7 +92,7 @@ test "invalid, oversized and unauthorized drafts never replace the closed baseli
         const result = try s.commit(g, &turn, 0);
         try t.expect(result.diagnostic != null);
         try t.expectEqualStrings(bad, try s.working.readFileAlloc(t.io, "context.jsonl.rejected", a, .unlimited));
-        try m.context.validateWorkingContext(a, (try s.snapshot(a)).bytes, &.{});
+        _ = try m.context.validateForTurn(a, (try s.snapshot(a)).bytes, &.{}, &.{}, null);
     }
     const g = try s.begin(a, .human);
     const f = try tmp.dir.openFile(t.io, try s.draftPath(a, g), .{ .mode = .write_only });
@@ -583,7 +585,7 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
         defer s.close();
         const g = try s.begin(a, .human);
         const draft = try a.print("{{\"kind\":\"note\",\"text\":\"{s}\"}}\n", .{payload});
-        try m.context.validateWorkingContext(a, draft, &.{});
+        _ = try m.context.validateForTurn(a, draft, &.{}, &.{}, null);
         try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = draft });
         try s.markIntent(g, .{ .call_id = call.call_id });
         const pass = try s.commit(g, &tool_turn, 1);
@@ -1329,7 +1331,7 @@ test "authorization is the ordered parent projection; deleting a result survives
         try t.expectEqual(1, snap.background.len);
         try t.expectEqual(1, snap.budget.usage.turn);
         try t.expect(std.mem.endsWith(u8, snap.bytes, line));
-        try t.expectError(error.UnauthorizedBackground, m.context.validateWorkingContext(a, line, &.{}));
+        try t.expectError(error.UnauthorizedBackground, m.context.validateForTurn(a, line, &.{}, &.{}, null));
         try t.expectError(error.UnauthorizedBackground, m.context.editSummary(a, snap.bytes, line ++ line));
         for ([_][]const u8{ line ++ line, "{\"kind\":\"background_result\",\"id\":\"bg-2-1-1\",\"text\":null}", "{\"kind\":\"user\",\"text\":\"open\"}\n" ++ line, "{\"kind\":\"background_result\",\"id\":\"bg-2-1-2\"}" }) |bad| {
             const g = try s.begin(a, .human);
@@ -1595,15 +1597,15 @@ test "automatic policy requires native tokens before tail repair; legacy omissio
     const at = std.mem.find(u8, bytes, "\"auto_used\":0,").?;
     const after = bytes[at + "\"auto_used\":0,".len ..];
     for ([_][]const u8{
-        "\"auto_used\":7,", "\"auto_used\":\"1\",", "\"auto_used\":1.0,", "\"auto_used\":1e0,", "\"auto_used\":-0,", "\"auto_used\":null,",
-        "",
+        "\"auto_used\":4294967296,", "\"auto_used\":\"1\",", "\"auto_used\":1.0,", "\"auto_used\":1e0,", "\"auto_used\":-0,", "\"auto_used\":null,",
+        "\"auto_used\":12800,",      "",
     }) |fields| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = "meta.json", .data = try std.mem.concat(a, u8, &.{ bytes[0..at], fields, after }) });
         const open = S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
-        if (fields.len == 0) {
+        if (fields.len == 0 or std.mem.eql(u8, fields, "\"auto_used\":12800,")) {
             var old = try open;
             defer old.close();
-            try t.expect(old.meta.auto_used == 0);
+            try t.expectEqual(@as(u32, if (fields.len == 0) 0 else 12800), old.meta.auto_used);
         } else {
             try t.expectError(error.InvalidMeta, open);
             try t.expect(std.mem.endsWith(u8, try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited), "TORN"));
@@ -1620,6 +1622,7 @@ test "automatic debit precedes guard return; non-human selection and acknowledge
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
         defer s.close();
+        s.auto_limit = 6;
         for (1..7) |count| {
             const g = try s.begin(a, .background);
             const disk = try std.json.parseFromSliceLeaky(S.Meta, a, try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited), .{});
@@ -1635,6 +1638,7 @@ test "automatic debit precedes guard return; non-human selection and acknowledge
     }
     var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
     defer s.close();
+    s.auto_limit = 6;
     try t.expectEqual(1, try s.acknowledgeEffects());
     try t.expectEqual(6, s.meta.auto_used);
     try t.expectError(error.AutoBudgetExhausted, s.begin(a, .background));
@@ -1644,6 +1648,9 @@ test "automatic debit precedes guard return; non-human selection and acknowledge
     @memset(data, 'x');
     try t.expectError(error.ContextTooLarge, s.commit(g, &.{ turn[0], .{ .model_turn = .{ .assistant_text = data } } }, 0));
     try t.expectEqual(6, s.meta.auto_used);
+    s.auto_limit = 0;
+    _ = try s.begin(a, .background);
+    try t.expectEqual(7, s.meta.auto_used);
 }
 
 test "only trusted complete human input resets the automatic request budget" {
@@ -2752,4 +2759,199 @@ test "S3 sparse archive survives wide counters, then replays after deletion" {
     try t.expectEqual(size, result.saved_bytes);
     try t.expectEqual(size, result.cut_offset.?);
     try t.expectEqual(m.task.Cut.archive_total, result.cut.?);
+}
+
+test "non-UTF-8 bytes in meta.cwd and intent details never corrupt meta.json or brick readMeta" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    var bad_init = init();
+    bad_init.initial_shell.cwd = "/tmp/start-\xff";
+    const bad_git: m.GitLaunch = .{
+        .git_branch = "feat-\xff",
+        .git_worktree = "/wt/\xff",
+        .git_common_dir = "/wt/\xff/.git",
+    };
+
+    const edge_cmd = try a.alloc(u8, 4096);
+    @memset(edge_cmd[0..4095], 'a');
+    edge_cmd[4095] = 0xff;
+    const long_cwd = try a.alloc(u8, 4101);
+    long_cwd[0] = '/';
+    @memset(long_cwd[1..], 0xff);
+
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, bad_git, bad_init, .agent);
+        defer s.close();
+        try t.expectEqualStrings("/tmp/start-\u{fffd}", s.meta.cwd);
+        try t.expectEqualStrings("feat-\u{fffd}", s.meta.git_branch);
+
+        const g1 = try s.begin(a, .human);
+        try t.expectError(error.InvalidCall, s.markIntent(g1, .{ .call_id = "bad\xff" }));
+        try s.markIntent(g1, .{
+            .call_id = "c1",
+            .command = "cd /tmp/next-\xff",
+            .description = "enter \xff dir",
+            .cwd = "/tmp/start-\xff",
+        });
+        _ = try s.commit(g1, &.{
+            .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "c1", .args = .{ .command = "cd /tmp/next-\xff" } }} } },
+            .{ .tool_exec = .{ .call_id = "c1", .exit_code = 0, .next_shell = .{ .cwd = "/tmp/next-\xff" } } },
+        }, 1);
+        try t.expectEqualStrings("/tmp/next-\u{fffd}", s.meta.cwd);
+        try t.expectError(error.InvalidBranch, s.selectHead("br\xff", s.meta.head, null));
+
+        const g2 = try s.begin(a, .human);
+        try s.markIntent(g2, .{
+            .call_id = "short",
+            .command = "echo \xff",
+            .description = "desc \xff",
+            .cwd = "/work/\xff",
+        });
+        try s.markIntent(g2, .{
+            .call_id = "edge",
+            .command = edge_cmd,
+            .description = edge_cmd,
+            .cwd = long_cwd,
+        });
+    }
+
+    const raw = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
+    try t.expect(std.unicode.utf8ValidateSlice(raw));
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+    const obj = parsed.object;
+    try t.expectEqualStrings("/tmp/next-\u{fffd}", obj.get("cwd").?.string);
+    try t.expectEqualStrings("feat-\u{fffd}", obj.get("git_branch").?.string);
+    const details = obj.get("intent_details").?.array.items;
+    try t.expectEqual(@as(usize, 2), details.len);
+    try t.expectEqualStrings("echo \u{fffd}", details[0].object.get("command").?.string);
+    try t.expectEqualStrings("/work/\u{fffd}", details[0].object.get("cwd").?.string);
+    try t.expectEqualStrings("desc \u{fffd}", details[0].object.get("description").?.string);
+    for ([_][]const u8{ "command", "cwd", "description" }) |field| {
+        const value = details[1].object.get(field).?.string;
+        try t.expect(value.len <= 4096 and std.unicode.utf8ValidateSlice(value));
+        try t.expect(std.mem.endsWith(u8, value, "…"));
+    }
+
+    const meta = try S.readMeta(a, t.io, tmp.dir);
+    try t.expectEqualStrings("/tmp/next-\u{fffd}", meta.cwd);
+    try t.expectEqualStrings("echo \u{fffd}", meta.intent_details[0].command);
+    try t.expectEqualStrings("/work/\u{fffd}", meta.intent_details[0].cwd);
+    try t.expectEqualStrings("desc \u{fffd}", meta.intent_details[0].description.?);
+
+    var recovered = try S.recover(t.allocator, t.io, tmp.dir, bad_git, bad_init.base_env_hash, .{});
+    defer recovered.close();
+    try t.expectEqualStrings("/tmp/next-\u{fffd}", recovered.meta.cwd);
+    try t.expectEqualStrings("/tmp/next-\xff", (try recovered.snapshot(a)).shell.cwd);
+    const pending = try recovered.pendingIntents(a);
+    try t.expectEqual(@as(usize, 2), pending.len);
+    try t.expectEqualStrings("echo \u{fffd}", pending[0].command);
+    try t.expectEqualStrings("/work/\u{fffd}", pending[0].cwd);
+    try t.expectEqualStrings("desc \u{fffd}", pending[0].description.?);
+    try t.expect(std.unicode.utf8ValidateSlice(pending[1].command));
+    try t.expect(std.unicode.utf8ValidateSlice(pending[1].cwd));
+    try t.expect(std.unicode.utf8ValidateSlice(pending[1].description.?));
+}
+
+test "metadata publication owns 1000 pending rows within a bounded scratch budget" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const rows = try a.alloc(S.PendingBg, 1000);
+    const hash = m.BlobHash.of("test").hex();
+    for (rows, 0..) |*row, i| row.* = .{
+        .id = try a.print("bg-{d}-1-1", .{i + 1}),
+        .slot = @intCast(i),
+        .branch = "main",
+        .origin_epoch = i + 1,
+        .origin_head = @fromBackingInt(i + 1),
+        .timeout_s = 60,
+        .command_sha256 = &hash,
+        .cancel_requested = false,
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.FixedBufferAllocator = .init(try a.alloc(u8, 1500 * 1024));
+    var s = try replay.handles(scratch.allocator(), t.io, tmp.dir, .create);
+    defer s.close();
+    var meta = s.meta;
+    meta.pending_bg = rows;
+    var prepared = try metadata.PreparedMeta.init(&s, meta);
+    defer prepared.arena.deinit();
+    try t.expectEqualStrings(try std.json.Stringify.valueAlloc(a, meta, .{}), prepared.bytes);
+    try t.expectEqualDeep(rows, prepared.owned.pending_bg);
+}
+
+test "plan rejects slot 65537 and oversized cancellation deltas before allocation" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try replay.handles(t.allocator, t.io, tmp.dir, .create);
+    defer s.close();
+    s.meta.role = .advisor;
+    const pending = try t.allocator.alloc(S.PendingBg, 65536);
+    defer t.allocator.free(pending);
+    s.meta.pending_bg = pending;
+    const nodes = [_]m.EventNode{.{ .id = @fromBackingInt(1), .parent_id = .root, .ts_ms = 0, .kind = .{ .tool_exec = .{ .call_id = "ok", .exit_code = 0 } } }};
+    const one = [_]S.Registration{.{ .slot = 65536, .id = "bg-1-1-1", .timeout_s = 1, .command_hash = m.BlobHash.of("true") }};
+    var empty: std.heap.FixedBufferAllocator = .init(&.{});
+    try t.expectError(error.InvalidTask, metadata.plan(&s, empty.allocator(), .{ .new = &one }, &nodes));
+    const cancel = try t.allocator.alloc(u32, 65537);
+    defer t.allocator.free(cancel);
+    for (cancel, 0..) |*slot, i| slot.* = @intCast(i);
+    try t.expectError(error.InvalidTask, metadata.plan(&s, empty.allocator(), .{ .cancel = cancel }, &nodes));
+    try t.expectError(error.InvalidTask, metadata.plan(&s, empty.allocator(), .{ .cancel = cancel[0..65] }, &nodes));
+    s.meta.pending_bg = pending[0..64];
+    try t.expectError(error.InvalidTask, metadata.plan(&s, empty.allocator(), .{ .cancel = cancel[0..64], .new = &one }, &nodes));
+}
+
+test "configured max_tasks includes pending registrations in the session plan" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try replay.handles(t.allocator, t.io, tmp.dir, .create);
+    defer s.close();
+    s.meta.role = .advisor;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const nodes = [_]m.EventNode{.{ .id = @fromBackingInt(1), .parent_id = .root, .ts_ms = 0, .kind = .{ .tool_exec = .{ .call_id = "ok", .exit_code = 0 } } }};
+    const policy: m.task.Policy = .{ .max_tasks = 1 };
+    var reg: S.Registration = .{ .slot = 0, .id = "bg-1-1-1", .timeout_s = 1, .command_hash = m.BlobHash.of("true") };
+    s.meta.pending_bg = try metadata.plan(&s, a, .{ .limit = policy.limit(), .new = &.{reg} }, &nodes);
+    reg.slot = 1;
+    reg.id = "bg-1-1-2";
+    try t.expectError(error.InvalidTask, metadata.plan(&s, a, .{ .limit = policy.limit(), .new = &.{reg} }, &nodes));
+    try t.expectEqual(2, (try metadata.plan(&s, a, .{ .limit = 2, .new = &.{reg} }, &nodes)).len);
+}
+
+test "journal readers disagree only by policy on oversize records and a torn tail" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+        defer s.close();
+        const root = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+        // A sparse second line crosses the physical input buffer and the record cap.
+        const lf = root.len + S.max_record + 1;
+        try s.journal.writePositionalAll(t.io, "\n", lf);
+        try s.journal.writePositionalAll(t.io, root, lf + 1);
+        try s.journal.writePositionalAll(t.io, "torn", lf + 1 + root.len);
+    }
+    var count: CountBatches = .{};
+    try t.expect(!try S.inventory.stream(t.allocator, t.io, tmp.dir, &count));
+    try t.expectEqual(1, count.count);
+    try t.expectError(error.RecordTooLarge, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{}));
+    const sv = try S.inventory.peek(a, t.io, tmp.dir);
+    try t.expectEqual(2, sv.batches.len);
+    try t.expect(sv.batches[1].verified);
+    try t.expectEqual(2, sv.bad.len);
+    try t.expectEqual(2, sv.bad[0].line);
+    try t.expectEqualStrings("RecordTooLarge", sv.bad[0].reason);
+    try t.expectEqual(4, sv.bad[1].line);
+    try t.expectEqualStrings("Truncated", sv.bad[1].reason);
 }

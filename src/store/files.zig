@@ -4,16 +4,11 @@ const std = @import("std");
 const Io = std.Io;
 const posix = std.posix;
 const m = @import("hanu_model");
+const owner = @import("hanu_ownership");
 
-pub const private = Io.File.Permissions.fromMode(0o600);
-
-pub fn syncDir(dir: Io.Dir) !void {
-    while (true) switch (posix.errno(posix.system.fsync(dir.handle))) {
-        .SUCCESS => return,
-        .INTR => continue,
-        else => return error.DirectorySyncFailed,
-    };
-}
+pub const private = owner.private_file;
+pub const syncDir = owner.syncDir;
+pub const create_dirs: Io.Dir.CreateDirPathOpenOptions = .{ .open_options = .{ .iterate = true, .follow_symlinks = false }, .permissions = owner.private_dir };
 
 pub fn atomic(io: Io, dir: Io.Dir, path: []const u8, bytes: []const u8) !void {
     var file = try dir.createFileAtomic(io, path, .{ .replace = true, .permissions = private });
@@ -24,16 +19,57 @@ pub fn atomic(io: Io, dir: Io.Dir, path: []const u8, bytes: []const u8) !void {
     try syncDir(dir);
 }
 
+pub const Identity = struct { device: u64, inode: u64 };
+pub const Stamp = struct {
+    file: Identity,
+    size: u64,
+    mtime_ns: i96,
+
+    /// Io.File.Stat omits the device. Get both parts of the identity in
+    /// the same no-follow lookup as size and mtime, without opening the file.
+    pub fn read(dir: Io.Dir, path: [:0]const u8, kind: Io.File.Kind) !Stamp {
+        var device: u64 = undefined;
+        const stat = if (@import("builtin").os.tag == .linux) blk: {
+            const linux = std.os.linux;
+            var raw: linux.Statx = undefined;
+            switch (linux.errno(linux.statx(dir.handle, path.ptr, linux.AT.SYMLINK_NOFOLLOW, Io.Threaded.linux_statx_request, &raw))) {
+                .SUCCESS => {},
+                .NOENT => return error.FileNotFound,
+                else => return error.StatFailed,
+            }
+            device = (@as(u64, raw.dev_major) << 32) | raw.dev_minor;
+            break :blk try Io.Threaded.statFromLinux(&raw);
+        } else blk: {
+            var raw: posix.Stat = undefined;
+            switch (posix.errno(posix.system.fstatat(dir.handle, path.ptr, &raw, posix.AT.SYMLINK_NOFOLLOW))) {
+                .SUCCESS => {},
+                .NOENT => return error.FileNotFound,
+                else => return error.StatFailed,
+            }
+            device = @bitCast(@as(i64, raw.dev));
+            break :blk Io.Threaded.statFromPosix(&raw);
+        };
+        if (stat.kind != kind) return error.WrongKind;
+        return .{ .file = .{ .device = device, .inode = stat.inode }, .size = stat.size, .mtime_ns = stat.mtime.nanoseconds };
+    }
+};
+
+/// Read an already owner-checked private descriptor. Reject unsafe sizes before allocation.
+pub fn readPrivate(a: std.mem.Allocator, io: Io, file: Io.File, min: usize, max: usize) ![]const u8 {
+    const st = try file.stat(io);
+    if (st.kind != .file or st.nlink != 1 or st.permissions.toMode() & 0o7777 != private.toMode() or st.size < min or st.size > max) return error.UnsafeFile;
+    const bytes = try a.alloc(u8, @intCast(st.size));
+    errdefer a.free(bytes);
+    if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.FileChanged;
+    return bytes;
+}
+
 pub const Read = struct { bytes: []const u8, oversize: bool, mtime_ns: i96 = 0 };
 
 // Nonblocking/no-follow open before fstat: a replaced FIFO must never hang the store.
 pub fn regular(io: Io, dir: Io.Dir, path: []const u8) !Io.File {
-    const fd = posix.openat(dir.handle, path, .{
-        .ACCMODE = .RDONLY,
-        .NOFOLLOW = true,
-        .NONBLOCK = true,
-        .CLOEXEC = true,
-    }, 0) catch |err| switch (err) {
+    const flags: posix.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true };
+    const fd = posix.openat(dir.handle, path, flags, 0) catch |err| switch (err) {
         error.SymLinkLoop => return error.NotRegular,
         error.FileNotFound, error.NameTooLong => return err,
         else => return error.OpenFailed,

@@ -2,6 +2,8 @@ const std = @import("std");
 const t = std.testing;
 const Io = std.Io;
 const c = @import("codec.zig");
+const Wire = @import("segment.zig").Wire;
+const common = @import("common.zig");
 const ws = @import("wire_ws.zig");
 const sse = @import("wire_sse.zig");
 
@@ -164,7 +166,7 @@ test "fragmented WS plus Ping and chunked multiline SSE yield identical EventTre
     } }, .{}) };
     var encoded: [2][]const u8 = undefined;
     var projected: [2][]const u8 = undefined;
-    for ([_]c.Wire{ .ws, .sse }, 0..) |wire, k| {
+    for ([_]Wire{ .ws, .sse }, 0..) |wire, k| {
         var bytes: Io.Writer.Allocating = .init(a);
         for (packets) |p| {
             if (wire == .sse) {
@@ -189,7 +191,7 @@ test "fragmented WS plus Ping and chunked multiline SSE yield identical EventTre
         defer sf.deinit(a);
         var wf: ws.Frames = .{};
         defer wf.deinit(a);
-        var stream: c.Stream = .{ .arena = a, .producer = try @import("common.zig").Producer.init(a, "responses", "http://local/responses", "fixture") };
+        var stream: c.Stream = .{ .arena = a, .producer = try common.Producer.init(a, "responses", "http://local/responses", "fixture") };
         var pings: usize = 0;
         const final = while (true) {
             const msg = if (wire == .sse) try c.sseData(try sf.next(a, &r.interface)) else switch (try wf.next(a, &r.interface)) {
@@ -245,12 +247,12 @@ test "fragmented WS plus Ping and chunked multiline SSE yield identical EventTre
 const tr = @import("transport.zig");
 const Stall = enum { refused, silent, keepalive, partial, cancel, done, partial_done };
 
-fn sawDelta(ptr: *anyopaque, _: c.Notice) void {
+fn sawDelta(ptr: *anyopaque, _: common.Notice) void {
     const ready: *Io.Event = @ptrCast(@alignCast(ptr));
     ready.set(t.io);
 }
 
-fn stalledExchange(wire: c.Wire, stall: Stall) !void {
+fn stalledExchange(wire: Wire, stall: Stall) !void {
     const io = t.io;
     const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{});
@@ -365,18 +367,18 @@ test "Responses: early SSE [DONE] is a drop before and after partial output" {
 }
 
 test "active exchange deadline: silence after SSE 200, comments and WS Pongs are not progress" {
-    for ([_]c.Wire{ .sse, .ws }) |wire| {
+    for ([_]Wire{ .sse, .ws }) |wire| {
         try stalledExchange(wire, .silent);
         try stalledExchange(wire, .keepalive);
     }
 }
 
 test "active exchange deadline: partial output renews idle time and obeys midstream policy" {
-    for ([_]c.Wire{ .sse, .ws }) |wire| try stalledExchange(wire, .partial);
+    for ([_]Wire{ .sse, .ws }) |wire| try stalledExchange(wire, .partial);
 }
 
 test "cancel interrupts an active SSE or WS read without waiting for the idle deadline" {
-    for ([_]c.Wire{ .sse, .ws }) |wire| try stalledExchange(wire, .cancel);
+    for ([_]Wire{ .sse, .ws }) |wire| try stalledExchange(wire, .cancel);
 }
 
 fn unavailable(closes: usize) !void {
@@ -435,7 +437,7 @@ fn unavailable(closes: usize) !void {
         }
         try t.expectEqual(i + 1 < s.opts.policy.max_attempts, decision == .retry);
     }
-    try t.expectEqual(c.Wire.ws, (try s.budget(true, "test")).wire);
+    try t.expectEqual(Wire.ws, (try s.budget(true, "test")).wire);
 }
 
 test "auto reports HTTP 503 on a refused WS handshake" {

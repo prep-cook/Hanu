@@ -8,21 +8,6 @@ const theme = @import("theme.zig");
 const mem = std.mem;
 const A = mem.Allocator;
 
-/// Prefer the complete repeated setup over a partial token in the next command.
-/// This is a byte comparison, independent of shell syntax (including quoting).
-pub fn common(left: []const u8, right: []const u8) usize {
-    var space: usize = 0;
-    var boundary: usize = 0;
-    const n = @min(left.len, right.len);
-    for (left[0..n], right[0..n], 1..) |l, r, end| {
-        if (l != r or end == n) break;
-        if (end < 24) continue;
-        if (l == ' ') space = end;
-        if (l == '\n' or mem.endsWith(u8, left[0..end], "; ") or mem.endsWith(u8, left[0..end], "&& ")) boundary = end;
-    }
-    return if (boundary != 0) boundary else space;
-}
-
 pub fn under(path: []const u8, root: []const u8) ?[]const u8 {
     const dir = mem.trimEnd(u8, root, "/");
     if (dir.len == 0 or !mem.startsWith(u8, path, dir)) return null;
@@ -155,12 +140,10 @@ pub fn literal(a: A, cmd: []const u8) ![]const u8 {
 
 /// Store exactly what can be painted, including both kinds of ellipsis. This
 /// is also the source of mouse events on measured but not yet painted rows.
-pub fn preview(a: A, cmd: []const u8, skip: usize, cwd: []const u8, home: []const u8, cols: u16) ![]const u8 {
+pub fn preview(a: A, cmd: []const u8, cwd: []const u8, home: []const u8, cols: u16) ![]const u8 {
     if (cols == 0) return "";
-    const raw = try literal(a, cmd[skip..]);
-    const text = if (skip > 0)
-        (if (mem.trim(u8, raw, " ").len == 0) try literal(a, cmd) else try a.print("… {s}", .{raw}))
-    else if (cmd.len <= 1024 and simple(cmd) and mem.eql(u8, mem.trimStart(u8, cmd, " "), raw)) try describe(a, raw, cwd, home, cols) else raw;
+    const raw = try literal(a, cmd);
+    const text = if (cmd.len <= 1024 and simple(cmd) and mem.eql(u8, mem.trimStart(u8, cmd, " "), raw)) try describe(a, raw, cwd, home, cols) else raw;
     if (theme.width(text) <= cols) return text;
     var x: u16 = 0;
     var it = v.unicode.graphemeIterator(text);
@@ -197,7 +180,7 @@ test "literal compound commands; only simple reads, searches and git get labels"
     defer arena.deinit();
     const a = arena.allocator();
     for ([_][]const u8{ "sed -n -i 's/x/y/p' file", "sed -n 'w copy' file", "sed -n 1p file -i", "cat a;echo b", "cat a && b", "rg p || b", "nl a | sed", "sed -n p > f", "head < f", "cat `cmd`", "cat \"$(cmd)\"", "g(){ cat a; }", "cat 'oops", "git -c x=y diff", "cat a\nb" }) |cmd| {
-        try std.testing.expectEqualStrings(try literal(a, cmd), try preview(a, cmd, 0, "", "", 90));
+        try std.testing.expectEqualStrings(try literal(a, cmd), try preview(a, cmd, "", "", 90));
     }
     for ([_][2][]const u8{
         .{ "rg 'a|b  c' /home/me/repo/src", "search 'a|b  c' src" },
@@ -205,13 +188,19 @@ test "literal compound commands; only simple reads, searches and git get labels"
         .{ "sed -n '1,9p' /home/me/repository/x", "read '1,9p' ~/repository/x" },
         .{ "git -C /home/me/repo --no-optional-locks diff --stat", "git diff --stat" },
         .{ "git --no-optional-locks -C /else show", "git show [-C /else]" },
-    }) |pair| try std.testing.expectEqualStrings(pair[1], try preview(a, pair[0], 0, "/home/me/repo", "/home/me", 90));
-    try std.testing.expectEqual(0, common("cat a", "cat b"));
-    try std.testing.expectEqual(0, common("1234567890123456789012345a", "1234567890123456789012345b"));
+    }) |pair| try std.testing.expectEqualStrings(pair[1], try preview(a, pair[0], "/home/me/repo", "/home/me", 90));
+    // Even a long repeated setup stays literal; only the width can elide it.
+    for ([_][]const u8{ "a", "b" }) |leaf| {
+        const cmd = try a.print("cat {s}", .{leaf});
+        try std.testing.expectEqualStrings(try a.print("read {s}", .{leaf}), try preview(a, cmd, "", "", 90));
+        const word = try a.print("1234567890123456789012345{s}", .{leaf});
+        try std.testing.expectEqualStrings(word, try preview(a, word, "", "", 90));
+    }
     const init = "g(){ git --no-optional-locks -C /work; }; ";
-    const n = common(init ++ "g show file-a", init ++ "g show file-b");
-    try std.testing.expectEqual(init.len, n);
-    try std.testing.expectEqualStrings("… g show 界…", try preview(a, init ++ "g show 界界", n, "", "", 12));
+    try std.testing.expectEqualStrings(init ++ "g show file-a", try preview(a, init ++ "g show file-a", "", "", 90));
+    try std.testing.expectEqualStrings(init ++ "g show file-b", try preview(a, init ++ "g show file-b", "", "", 90));
+    try std.testing.expectEqualStrings(init ++ "g show 界…", try preview(a, init ++ "g show 界界", "", "", init.len + 10));
+    try std.testing.expectEqualStrings("… g show 界…", try preview(a, "… g show 界界", "", "", 12));
 }
 
 test "paths never rewrite search patterns, Git arguments, links, or ambiguous bases" {
@@ -225,11 +214,11 @@ test "paths never rewrite search patterns, Git arguments, links, or ambiguous ba
         .{ "cat /repo//a", "read /repo//a" },
         .{ "git -C /repo/sub show /repo/key", "git show [-C /repo/sub] /repo/key" },
         .{ "cat a\u{2028}b", "cat a…" },
-    }) |pair| try t.expectEqualStrings(pair[1], try preview(a, pair[0], 0, "/repo", "", 80));
-    try t.expectEqualStrings("read …/target.zig", try preview(a, "cat /repo/" ++ "界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界" ++ "/target.zig", 0, "/repo", "", 23));
+    }) |pair| try t.expectEqualStrings(pair[1], try preview(a, pair[0], "/repo", "", 80));
+    try t.expectEqualStrings("read …/target.zig", try preview(a, "cat /repo/" ++ "界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界" ++ "/target.zig", "/repo", "", 23));
     try t.expectEqualStrings(@as([1023]u8, @splat('a')) ++ "…", try literal(a, @as([1023]u8, @splat('a')) ++ "界"));
     const cmd = "xxxxxxxxxxxxxxxxxxxxxxxx" ++ "  ";
-    try t.expectEqualStrings(cmd, try preview(a, cmd, common(cmd, cmd), "", "", 80));
+    try t.expectEqualStrings(cmd, try preview(a, cmd, "", "", 80));
     const url = "https://example.org/abc";
     try t.expect(mem.endsWith(u8, (try hc(a, "<hc from=\"a\">/" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ "　" ++ url ++ "</hc>")).?, "　" ++ url));
 }

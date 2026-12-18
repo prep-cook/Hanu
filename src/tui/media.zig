@@ -1,5 +1,4 @@
 //! Local-only previews. A document owns its cards across reflow and streaming edits.
-//! The TTY owner alone uploads, places and deletes images (including after rollback).
 
 const std = @import("std");
 const v = @import("vaxis");
@@ -16,24 +15,8 @@ const max_dim = 4096;
 const max_cols = 60;
 const max_rows = 16;
 
-pub const Graphics = struct {
-    allocator: A,
-    vx: *v.Vaxis,
-    writer: *Io.Writer,
-    retired: ?*Card = null,
-
-    pub fn drain(g: *Graphics, a: A) void {
-        while (g.retired) |card| {
-            g.retired = card.next;
-            g.vx.freeImage(g.writer, card.native.?.imageId());
-            a.destroy(card);
-        }
-    }
-};
-
 pub const Cache = struct {
     head: ?*Card = null,
-    graphics: ?*Graphics = null,
     io: ?Io = null,
     cwd: []const u8 = "",
 
@@ -45,10 +28,7 @@ pub const Cache = struct {
             a.free(card.label);
             a.free(card.pixels);
             a.free(card.raster);
-            if (card.native != null) {
-                card.next = c.graphics.?.retired;
-                c.graphics.?.retired = card;
-            } else a.destroy(card);
+            a.destroy(card);
         }
     }
 
@@ -178,8 +158,6 @@ pub const Card = struct {
     raster: []RGBA = &.{},
     cols: u16 = 0,
     rows: u16 = 0,
-    native: ?v.Image = null,
-    upload_surface: ?RGB = null,
 
     fn load(card: *Card, a: A, io: Io, cwd: []const u8) !void {
         const path = localPath(card.path) orelse return error.NotLocal;
@@ -220,7 +198,7 @@ pub const Card = struct {
         if (img.pixels.rgba32.len != img.width * img.height) return error.InvalidSize;
         card.width = img.width;
         card.height = img.height;
-        // Retain only a bounded native thumbnail, including for a late Kitty reply.
+        // Retain only a bounded thumbnail for reflow.
         card.source = fit(img.width, img.height, max_cols * 12, max_rows * 24);
         card.pixels = try sample(a, img.pixels.rgba32, img.width, img.height, card.source);
     }
@@ -237,16 +215,7 @@ pub const Card = struct {
         card.rows = @intCast(rows);
     }
 
-    fn transmit(card: *Card, g: *Graphics, surface: RGB) !void {
-        card.upload_surface = surface;
-        const pixels = try g.allocator.alloc(RGB, card.pixels.len);
-        defer g.allocator.free(pixels);
-        for (pixels, card.pixels) |*dst, src| dst.* = blend(src, surface);
-        const img = try Image.fromRawPixelsOwned(card.source.w, card.source.h, mem.sliceAsBytes(pixels), .rgb24);
-        card.native = try g.vx.transmitImage(g.allocator, g.writer, &img, .rgb);
-    }
-
-    pub fn paint(card: *Card, pal: *const t.Palette, graphics: ?*Graphics, w: v.Window, y: u16, line: u16) void {
+    pub fn paint(card: *Card, pal: *const t.Palette, w: v.Window, y: u16, line: u16) void {
         const border: v.Style = .{ .fg = pal.border };
         const edge = @min(w.width, @max(card.cols + 4, card.label_width +| 7));
         if (line == 0 or line > card.rows) {
@@ -278,27 +247,6 @@ pub const Card = struct {
             pal.overlay_bg.rgb
         else
             .{ 0x1f, 0x1d, 0x2e };
-        if (graphics) |g| if (g.vx.caps.kitty_graphics) {
-            // Kitty retains opaque RGB. Retire a stale upload on the TTY thread.
-            if (card.upload_surface == null or !mem.eql(u8, &card.upload_surface.?, &surface)) {
-                if (card.native) |img| g.vx.freeImage(g.writer, img.imageId());
-                card.native = null;
-                card.transmit(g, surface) catch {};
-            }
-            if (card.native) |img| {
-                if (row != 0 and y != 0) return;
-                const visible = @min(w.height - y, card.rows - row);
-                const start = row * @as(usize, img.height) / card.rows;
-                const end = (row + visible) * @as(usize, img.height) / card.rows;
-                const region = w.child(.{ .x_off = left, .y_off = y, .width = card.cols, .height = visible });
-                img.draw(region, .{ .scale = .fill, .clip_region = .{ .y = @intCast(start), .height = @intCast(end - start) } }) catch return;
-                // Image.draw replaces the placement cell, including its style.
-                var cell = region.readCell(0, 0) orelse return;
-                cell.style = .{ .fg = pal.text, .bg = pal.tool_bg };
-                region.writeCell(0, 0, cell);
-                return;
-            }
-        };
         for (0..card.cols) |x| {
             const i = row * 2 * card.cols + x;
             w.writeCell(left + @as(u16, @intCast(x)), y, .{ .char = .{ .grapheme = "▀", .width = 1 }, .style = .{ .fg = .{ .rgb = blend(card.raster[i], surface) }, .bg = .{ .rgb = blend(card.raster[i + card.cols], surface) } } });
@@ -306,7 +254,7 @@ pub const Card = struct {
     }
 };
 
-test "local PNG, transparent pixels, cached half-block and Kitty placement lifetime" {
+test "local PNG, transparent pixels, cached half-block lifetime across palette changes" {
     const test_ = std.testing;
     const a = test_.allocator;
     var tmp = test_.tmpDir(.{});
@@ -328,9 +276,7 @@ test "local PNG, transparent pixels, cached half-block and Kitty placement lifet
     var vx = try v.init(test_.io, a, &env, .{});
     defer vx.deinit(a, &tty.writer);
     try vx.resize(a, &tty.writer, .{ .rows = 8, .cols = 60, .x_pixel = 0, .y_pixel = 0 });
-    var g: Graphics = .{ .allocator = a, .vx = &vx, .writer = &tty.writer };
-    defer g.drain(a);
-    var cache: Cache = .{ .io = test_.io, .cwd = cwd, .graphics = &g };
+    var cache: Cache = .{ .io = test_.io, .cwd = cwd };
     defer cache.deinit(a);
     const card = try cache.get(a, "", "pair.png");
     try test_.expectEqual(@as(usize, 2), card.width);
@@ -342,7 +288,7 @@ test "local PNG, transparent pixels, cached half-block and Kitty placement lifet
     try test_.expectEqual(raster, card.raster.ptr);
     try test_.expectEqual(@as(u16, 1), card.rows);
     const pal = t.palette(.main);
-    card.paint(pal, &g, vx.window(), 1, 1);
+    card.paint(pal, vx.window(), 1, 1);
     const x = (t.width(card.label) + 7 - card.cols) / 2;
     const cell = vx.window().readCell(x, 1).?;
     try test_.expectEqualStrings("▀", cell.char.grapheme);
@@ -351,39 +297,27 @@ test "local PNG, transparent pixels, cached half-block and Kitty placement lifet
     var transparent = try t.parseJson(a,
         \\{"base":"mist","colors":{"tool_bg":""}}
     );
-    card.paint(&transparent, null, vx.window(), 1, 1);
+    card.paint(&transparent, vx.window(), 1, 1);
     try test_.expectEqual(transparent.overlay_bg, vx.window().readCell(x, 1).?.style.bg);
     transparent.overlay_bg = .default;
-    card.paint(&transparent, null, vx.window(), 1, 1);
+    card.paint(&transparent, vx.window(), 1, 1);
     try test_.expectEqual(RGB{ 0x1f, 0x1d, 0x2e }, vx.window().readCell(x, 1).?.style.bg.rgb);
-    vx.caps.kitty_graphics = true;
-    for (0..2) |_| card.paint(pal, &g, vx.window(), 1, 1);
-    try test_.expectEqual(card.native.?.id, vx.window().readCell(x, 1).?.image.?.img_id);
-    try test_.expectEqual(@as(u32, 2), vx.next_img_id);
-    for ([_]t.Builtin{ .dawn, .mist }, [_]RGB{ .{ 0xff, 0xfa, 0xf3 }, .{ 0xe5, 0xef, 0xf6 } }, 2..) |name, surface, id| {
+    const sent = tty.written().len;
+    for ([_]t.Builtin{ .dawn, .mist }, [_]RGB{ .{ 0xff, 0xfa, 0xf3 }, .{ 0xe5, 0xef, 0xf6 } }) |name, surface| {
         const light = t.palette(name);
-        card.paint(light, null, vx.window(), 1, 1);
-        const half = vx.window().readCell(x, 1).?;
-        try test_.expectEqualStrings("▀", half.char.grapheme);
-        try test_.expectEqual(RGB{ 241, 37, 59 }, half.style.fg.rgb);
-        try test_.expectEqual(surface, half.style.bg.rgb);
-        for (0..2) |_| card.paint(light, &g, vx.window(), 1, 1);
-        const placed = vx.window().readCell(x, 1).?;
-        try test_.expectEqual(id + 1, vx.next_img_id);
-        try test_.expectEqual(id, placed.image.?.img_id);
-        try test_.expectEqual(surface, placed.style.bg.rgb);
-        const expected = [_]RGB{ .{ 241, 37, 59 }, .{ 241, 37, 59 }, surface, surface };
-        var encoded: [16]u8 = undefined;
-        const payload = std.base64.standard.Encoder.encode(&encoded, mem.asBytes(&expected));
-        try test_.expect(mem.find(u8, tty.written(), payload) != null);
+        for (0..2) |_| {
+            card.paint(light, vx.window(), 1, 1);
+            const half = vx.window().readCell(x, 1).?;
+            try test_.expectEqualStrings("▀", half.char.grapheme);
+            try test_.expectEqual(RGB{ 241, 37, 59 }, half.style.fg.rgb);
+            try test_.expectEqual(surface, half.style.bg.rgb);
+            try test_.expect(half.image == null);
+            try test_.expectEqual(raster, card.raster.ptr);
+        }
     }
-    try test_.expect(mem.find(u8, tty.written(), "a=d,d=I,i=1;") != null);
-    try test_.expect(mem.find(u8, tty.written(), "a=d,d=I,i=2;") != null);
-    try test_.expect(mem.find(u8, tty.written(), "a=d,d=I,i=3;") == null);
     cache.deinit(a);
-    try test_.expect(g.retired != null);
-    g.drain(a);
-    try test_.expect(mem.find(u8, tty.written(), "a=d,d=I,i=3;") != null);
+    try test_.expect(cache.head == null);
+    try test_.expectEqual(sent, tty.written().len);
 }
 
 test "bounded aspect, local URI only, missing, oversized and undecodable image cards" {

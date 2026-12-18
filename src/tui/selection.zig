@@ -4,9 +4,11 @@
 const std = @import("std");
 const v = @import("vaxis");
 const proto = @import("term_proto");
+const theme = @import("theme.zig");
+const kit = @import("ui.zig");
 const Doc = @import("render_text.zig");
 const Part = @import("markdown.zig").Part;
-const Mouse = @import("input.zig").Mouse;
+const Mouse = @import("decoder.zig").Mouse;
 const Selection = @This();
 
 const max_col = std.math.maxInt(u16);
@@ -171,7 +173,7 @@ pub const Row = struct {
             result.parts = &.{};
         } else {
             result.text = d.text.items[row.start..row.end];
-            if (d.width == 1 and @import("theme.zig").width(result.text) > 1) result.text = "…";
+            if (d.width == 1 and theme.width(result.text) > 1) result.text = kit.glyph.ellipsis;
         }
         return result;
     }
@@ -218,7 +220,7 @@ const Glyphs = struct {
 const Class = enum { word, cjk, space, single };
 
 fn classify(g: Glyph) Class {
-    if (Doc.isSpace(g.text)) return .space;
+    if (@import("text_units.zig").isSpace(g.text)) return .space;
     const n = std.unicode.utf8ByteSequenceLength(g.text[0]) catch unreachable;
     const cp = std.unicode.utf8Decode(g.text[0..n]) catch unreachable;
     return switch (cp) {
@@ -342,6 +344,33 @@ pub fn clear(s: *Selection) void {
 pub fn place(s: *Selection, port: Viewport) void {
     if (s.port.cols() != port.cols() or s.port.x != port.x or s.port.y != port.y or s.port.height != port.height or s.port.overflow() != port.overflow()) s.clear();
     s.port = port;
+}
+
+/// Composite onto the existing cells, including OSC 8 continuation cells.
+pub fn paint(s: *const Selection, pal: *const theme.Palette, w: v.Window, src: anytype) void {
+    const p = s.port;
+    if (p.thumb()) |bar_pos| {
+        for (bar_pos.y..bar_pos.y + bar_pos.len) |y|
+            _ = pal.write(w, @intCast(y), p.bar(), kit.glyph.scrollbar, .{ .fg = if (s.grab != null) pal.subtle else pal.muted });
+    }
+    const span = (s.range orelse return).ordered();
+    const start = @max(p.top, span.anchor.row);
+    const end = @min(p.top + p.height, span.focus.row + 1, p.total);
+    if (start >= end) return;
+    const text = theme.strip(w, p.x, p.cols() -| p.x);
+    for (start..end) |i| {
+        const row = src.selectionRow(i) orelse continue;
+        const y: u16 = @intCast(p.y + i - p.top);
+        var it = row.glyphs();
+        while (it.next()) |g| {
+            if (!span.includes(i, g) or g.first >= text.width) continue;
+            for (g.first..@min(text.width, g.last + 1)) |x| {
+                var cell = text.readCell(@intCast(x), y).?;
+                cell.style.bg = pal.selection_bg;
+                text.writeCell(@intCast(x), y, cell);
+            }
+        }
+    }
 }
 
 pub const Action = enum { none, paint, scroll, copy };

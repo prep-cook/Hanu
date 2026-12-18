@@ -3,10 +3,53 @@
 
 源码和测试位置见[目录结构](../../../AGENTS.md#layout)，模块所有权和允许的导入见[§1](1-layers.md)。
 
-Messages 编解码器位于 `src/provider/messages.zig`。
+`src/provider` 内部按职责拆分：
 
-`src/config/auth.zig` 负责解析网关密钥并标明来源。 `src/config/credentials.zig` 核对保存的密钥是否与所选网关匹配，并准备要交给 `src/config/files.zig` 批量写入的内容。
+- `codec.zig`（Responses）、`chat.zig`（Chat Completions）和 `messages.zig`（Messages）共用 `common.zig` 的投影、回放、Bash 和用量处理逻辑。
+- `transport.zig` 管理会话。`exchange.zig` 跟踪单次尝试的进度期限和终态。`ws_link.zig` 在多次尝试间复用同一个任务负责读写，因为 TLS 1.3 KeyUpdate 可能同时改变两个方向的状态。调用 `poll` 前，先检查明文缓冲区和底层流缓冲区。
+- `http.zig` 处理凭据、请求头、端点、内容类型和 `Retry-After`。`catalog.zig` 直接使用这些原语。HTTP 客户端与每页临时 Arena 都由传入的通用分配器分配。下一次 GET 前释放本页临时内存；只有解码后的行及其字符串进入模型报告持有的输出 Arena。
 
-`config` 和 `hanu_store` 都通过 `src/ownership.zig` 核对已打开文件或目录的所有者。
+`src/app/` 内部按职责拆分：
 
-`src/store/inventory.zig` 遍历会话并逐批校验日志。`src/store/stats.zig` 管理每日统计缓存，按时间范围汇总用量。`src/runtime/engine.zig` 导出这两个模块的接口。L3 确定私有缓存目录并读取当前时间。
+- `cli.zig` 定义命令名、输出列和选项规则。`parse.zig` 只读取一次选项值，记住首个用法错误后继续检查帮助、版本和 JSON 事件选项。`help.zig` 在编译期根据命令规格与 `config.keys` 生成帮助。
+- `main.zig` 分派命令。`launch.zig` 检查启动目录、创建或恢复会话并启动前端。只有在前端确认启动之前失败，才会清理新建的 fork。`startup_log.zig` 为 TUI 暂存最多 16 条警告或错误，每条上限 4,224 字节，并统计丢弃的行数。
+
+`src/config/` 内部按职责拆分：
+
+- `settings.zig` 定义配置键并读取单层配置。`config.zig` 合并各层并解释值的来源。`edit.zig` 暂存修改，交互式保存前校验合并预览。`files.zig` 负责加锁和批量发布。
+- `models.zig` 读取本地模型能力，在应用项目覆盖前记录可信 API。只有 `catalog.zig` 会合并远端观测和基准数据。在线查询使用 `auth.zig`，先检查环境变量，再通过 `credentials.zig` 直接读取保存的密钥。
+
+`config`、`hanu_store` 和 `hanu_exec` 都通过 `src/ownership.zig` 核对已打开描述符的所有者。配置与存储还共用私有创建权限和目录同步。
+
+`src/exec/git.zig` 负责启动时的 Git 探测和工作区状态查询。`src/exec/bash.zig` 复用该模块查找可执行文件，检查子进程是否退出但不提前回收。`src/exec/turn_diff.zig` 直接调用该模块执行 Git 命令，每次扫描前清除继承的 `GIT_*` 变量。
+
+`src/store/` 内的职责：
+
+- `session.zig` 管理写入方、轮次守卫和提交。`metadata.zig` 校验发布元数据并规划待处理任务。`background_history.zig` 索引任务来源与结算记录。
+- `journal.zig` 按 16 KiB 分块读取 JSONL，校验哈希与标注，并为恢复和热分叉重放日志。`files.zig` 负责有界读取、文件身份和原子替换。`archives.zig` 打开、创建、复制和回收归档。
+- `scan.zig` 遍历会话、流式校验批次并抢救损坏日志。`inventory.zig` 管理会话名、列表和加锁删除。`report.zig` 生成导出和运行交接报告；`handoff.zig` 单独负责运行中的任务交接。
+- `stats.zig` 管理每日缓存，按时间范围汇总用量。仅在没有 `meta.json` 时，合法的零字节日志才表示会话尚未开始。发布后日志被清空则计为不可读，分叉会话也一样。`src/runtime/engine.zig` 导出清单和统计接口。L3 提供私有缓存目录和当前时间。
+
+`src/runtime/` 内的职责：
+
+- `engine.zig` 管理运行时状态、初始化、关闭与前端查询，编译期将同级模块的实现绑定到 owner 类型。只有测试构建加载 `engine_test.zig` 和 `recovery_test.zig`。
+- `controls.zig` 解析命令、管理 Steering 并协调导航。`turn.zig` 管理前台尝试、工具授权和发布。`queue.zig` 是唯一邮箱。
+- `tasks.zig` 规划、激活和结算后台任务，检查自动唤醒条件。`background.zig` 管理槽位、Worker 和归档核验。
+- `files.zig` 读取计划并采集轮次文件。`project_instructions.zig` 查找项目指令。`accounting.zig` 管理限制、子进程预算与运行交接；`ledger.zig` 读写运行报告。
+
+`src/headless/` 内的职责：
+
+- `root.zig` 管理启动和关闭。宿主在运行时初始化前创建，在运行时关闭后释放。只有测试构建加载 `headless_test.zig`。
+- `input.zig` 按大小限制读取 JSONL 命令。`controller.zig` 预留轮次、管理输入队列，处理取消、超时和交接。
+- `host.zig` 输出纯文本、JSONL 和终端状态。`heartbeat.zig` 跟踪静默时长，先核对活跃轮次，再尝试写入输出流。轮次锁和输出流锁从不嵌套。
+- `signals.zig` 在 Linux 上用 `signalfd`、在 macOS 上用 `kqueue` 处理 SIGINT 和工作线程完成通知。
+
+`src/tui/` 内的职责：
+
+- `app.zig` 把 TTY 主循环接入运行时。`worker.zig` 协调轮次、控制命令和观察者回调。`term.zig` 管理信号与终端模式。`frame.zig` 绘制主屏区域（`region.zig`）和备用屏幕。`opener.zig` 处理浮层鼠标输入与链接打开。
+- `decoder.zig` 解析输入帧。`editor.zig` 管理草稿、历史、撤销、剪切环与粘贴令牌。`slash.zig` 定义弹窗与命令表，`commands.zig` 负责补全和提交。
+- `view.zig` 分离共享状态与 TTY 独占的 `View.ui`。`projection.zig` 根据报告和日志回放构建单元。`transcript.zig` 负责提交、布局、选区与滚动。`chrome.zig` 绘制输入框和状态栏。`tasks_view.zig` 管理任务窗口、停靠栏与归档尾读。
+- `cells.zig` 测量块与滚动锚点。`bash_cell.zig` 对调用分组，`turn_files.zig` 将变更文件映射到行。只有绘制阶段写入链接池。`text_units.zig` 为原文和 Markdown 布局定义文本边界。`media.zig` 缓存本地图片的光栅预览。
+- `panel_io.zig` 负责读取会话、预览、用量快照、代理账本和计划。`panel/overlays.zig` 用标签联合体分派面板。`panel/picker.zig` 绘制回退和日志列表。`panel/text_viewer.zig` 用 `panel/find.zig` 搜索、用 `panel/pager.zig` 读取归档窗口。
+- `panel/sessions_scan.zig` 扫描和过滤会话，不依赖 libvaxis。`panel/sessions.zig` 处理按键、预览和绘制。`panel/progress.zig` 按 ID 跟踪任务。`panel/usage.zig`、`panel/context.zig` 与 `panel/help.zig` 绘制其他面板。
+- `list_cursor.zig` 与 `line_input.zig` 提供不分配堆内存的视口和单行编辑状态。各语言共用 `i18n/strings.zig`。只有测试构建加载同级 `*_test.zig`，包括 `app_test.zig`、`view_test.zig`、`markdown_test.zig` 以及 `panel/` 下的测试。

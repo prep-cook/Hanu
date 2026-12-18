@@ -15,20 +15,20 @@ const h = blk: {
 };
 
 test "closed working history rejects partial, repeated, crossing and unauthorized calls" {
-    for ([_][]const u8{ "", note, user ++ done, user ++ call ++ result }) |ok| try c.validateWorkingContext(t.allocator, ok, &.{});
+    for ([_][]const u8{ "", note, user ++ done, user ++ call ++ result }) |ok| _ = try c.validateForTurn(t.allocator, ok, &.{}, &.{}, null);
     for ([_][]const u8{ "{}", user, result, call, call ++ user ++ result, call ++ result ++ result, call ++ result ++ call ++ result, "{\"kind\":\"other\"}\n" }) |bad| {
-        if (c.validateWorkingContext(t.allocator, bad, &.{})) return error.ExpectedInvalid else |_| {}
+        if (c.validateForTurn(t.allocator, bad, &.{}, &.{}, null)) |_| return error.ExpectedInvalid else |_| {}
     }
     const text = try t.allocator.print("{{\"kind\":\"assistant\",\"opaque_ref\":\"{s}\"}}\n", .{h.hex()});
     defer t.allocator.free(text);
-    try c.validateWorkingContext(t.allocator, text, &.{h});
-    try t.expectError(error.UnauthorizedBlob, c.validateWorkingContext(t.allocator, text, &.{}));
+    _ = try c.validateForTurn(t.allocator, text, &.{h}, &.{}, null);
+    try t.expectError(error.UnauthorizedBlob, c.validateForTurn(t.allocator, text, &.{}, &.{}, null));
 }
 
 test "user_note_is_closed_not_output" {
-    try c.validateWorkingContext(t.allocator, note ++ user ++ note, &.{});
-    try c.validateWorkingContext(t.allocator, user ++ note, &.{});
-    try t.expectError(error.UnclosedCalls, c.validateWorkingContext(t.allocator, call ++ note ++ result, &.{}));
+    _ = try c.validateForTurn(t.allocator, note ++ user ++ note, &.{}, &.{}, null);
+    _ = try c.validateForTurn(t.allocator, user ++ note, &.{}, &.{}, null);
+    try t.expectError(error.UnclosedCalls, c.validateForTurn(t.allocator, call ++ note ++ result, &.{}, &.{}, null));
     try t.expectError(error.DuplicateCall, c.validateForTurn(t.allocator, call ++ result, &.{}, &.{"x"}, null));
 }
 
@@ -112,7 +112,7 @@ test "every branch exposes only a closed prefix and resolved edit bytes" {
     try t.expect(whole.closed);
     try t.expect(whole.budget.usage.turn == 1 and whole.budget.lineage_users == 1);
     try t.expectEqualStrings("/next", whole.shell.cwd);
-    try c.validateWorkingContext(a, whole.bytes, &.{});
+    _ = try c.validateForTurn(a, whole.bytes, &.{}, &.{}, null);
     const branch = try c.materialize(a, tree, @fromBackingInt(@intCast(6)), &blobs);
     try t.expect(std.mem.find(u8, branch.bytes, "alternate") != null);
     try t.expectEqualStrings("/", branch.shell.cwd);
@@ -278,7 +278,7 @@ fn fuzz(_: void, s: *t.Smith) !void {
     var buf: [256]u8 = undefined;
     const n = s.valueRangeAtMost(u16, 0, 256);
     s.bytes(buf[0..n]);
-    c.validateWorkingContext(t.allocator, buf[0..n], &.{}) catch |err| if (err == error.OutOfMemory) return err;
+    if (c.validateForTurn(t.allocator, buf[0..n], &.{}, &.{}, null)) |_| {} else |err| if (err == error.OutOfMemory) return err;
     const call2 = "{\"kind\":\"assistant\",\"tool_calls\":[{\"call_id\":\"a\",\"args\":{\"command\":\"a\"}},{\"call_id\":\"b\",\"args\":{\"command\":\"b\"}}]}\n";
     const shape = s.value(enum { valid, swapped, orphan, crossed, missing, duplicate });
     const a = t.allocator;
@@ -291,7 +291,7 @@ fn fuzz(_: void, s: *t.Smith) !void {
     const tail = "{\"kind\":\"tool_output\",\"call_id\":\"b\",\"output\":\"\"}\n";
     const script = try std.mem.concat(a, u8, &.{ if (shape == .orphan) @as([]const u8, "") else user ++ call2, output, "\n", if (shape == .crossed) @as([]const u8, user) else "", if (shape == .missing) @as([]const u8, "") else tail, if (shape == .duplicate) @as([]const u8, tail) else "" });
     defer a.free(script);
-    if (c.validateWorkingContext(a, script, &.{})) try t.expect(shape == .valid) else |err| {
+    if (c.validateForTurn(a, script, &.{}, &.{}, null)) |_| try t.expect(shape == .valid) else |err| {
         if (err == error.OutOfMemory) return err;
         try t.expect(shape != .valid);
     }
@@ -337,7 +337,7 @@ test "opaque spellings are mutually exclusive even when both refs are authorized
     try t.expectError(error.InvalidRow, c.validateForTurn(t.allocator, bytes, &.{ h, other }, &.{}, null));
     const plural = try t.allocator.print("{{\"kind\":\"assistant\",\"opaque_refs\":[\"{s}\",\"{s}\"]}}", .{ h.hex(), other.hex() });
     defer t.allocator.free(plural);
-    try c.validateWorkingContext(t.allocator, plural, &.{ h, other });
+    _ = try c.validateForTurn(t.allocator, plural, &.{ h, other }, &.{}, null);
 }
 
 test "one execution vocabulary for terminal lines, interruptions and done" {
@@ -447,4 +447,17 @@ test "both roles get one fixed MCP discovery line after the Bash paragraph" {
         try t.expectEqual(1, std.mem.count(u8, p, "MCP"));
         try t.expect(std.mem.find(u8, p, "Inspect before repeating it.\nRun hanu mcp ls in Bash to discover available MCP servers and tools.\n") != null);
     }
+}
+
+test "space separators and single-line controls differ from blank input" {
+    for ([_]u21{ 0x20, 0xa0, 0x1680, 0x2000, 0x200a, 0x202f, 0x205f, 0x3000 }) |cp| {
+        try t.expect(m.isSpaceSeparator(cp) and !m.isControlOrLineBreak(cp));
+    }
+    for ([_]u21{ 0, 9, 10, 0x1f, 0x7f, 0x85, 0x9f, 0x2028, 0x2029 }) |cp| {
+        try t.expect(!m.isSpaceSeparator(cp) and m.isControlOrLineBreak(cp));
+    }
+    for ([_]u21{ 0x21, 0x7e, 0x200b, 0x202a, 0xfeff, '界' }) |cp| {
+        try t.expect(!m.isSpaceSeparator(cp) and !m.isControlOrLineBreak(cp));
+    }
+    try t.expect(!m.isBlank("\x00") and m.isBlank("\t\u{2029}"));
 }
