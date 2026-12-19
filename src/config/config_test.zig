@@ -1403,6 +1403,34 @@ test "credentials require explicit confirmation for non-loopback HTTP and an abs
         _ = try prepare(a, t.io, home, .responses, url, "fixture", null);
 }
 
+test "HTTP key warning skips loopback and HTTPS, warns on non-loopback HTTP, and redacts reflected secrets" {
+    const headers: []const std.http.Header = &.{.{ .name = "x-proxy", .value = "hdr-secret" }};
+    for ([_][]const u8{
+        "http://127.0.0.1:8317/v1/responses",
+        "http://127.1.2.3/v1",
+        "http://localhost:8317/v1/responses",
+        "http://LOCALHOST/v1",
+        "http://[::1]:8317/v1/responses",
+        "https://example.test/v1/responses",
+    }) |url| {
+        try t.expectEqual(@as(?[]const u8, null), config.auth.unencryptedDestination(url, "key-secret", headers));
+    }
+    try t.expectEqual(@as(?[]const u8, null), config.auth.unencryptedDestination("http://example.test/v1", "", headers));
+    for ([_][]const u8{
+        "http://example.test/v1/responses",
+        "http://0.0.0.0:8317/v1",
+        "http://10.0.0.1:8317/v1",
+        "http://127.example/v1",
+        "http://localhost.example:1234/v1",
+        "http://127.0.0.1@example.test/v1",
+        "http:///path",
+    }) |url| {
+        try t.expectEqualStrings(url, config.auth.unencryptedDestination(url, "key-secret", headers).?);
+    }
+    try t.expectEqualStrings("[redacted]", config.auth.unencryptedDestination("http://example.test/key-secret/v1", "key-secret", headers).?);
+    try t.expectEqualStrings("[redacted]", config.auth.unencryptedDestination("http://example.test/hdr-secret/v1", "key-secret", headers).?);
+}
+
 test "config reads reject FIFOs without hanging, follow dotfiles symlinks, and cap staged previews at 64 KiB" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

@@ -182,8 +182,15 @@ class Credentials(unittest.TestCase):
     def test_http(self):
         for key in (live, ''):
             result = self.invoke('probe', HANU_API_KEY=key)
-            self.assertIn(self.base.encode(), result.stderr)
-            self.assertIn(b'HTTP', result.stderr)
+            self.assertNotIn(b'unencrypted', result.stderr)
+        remote = 'http://0.0.0.0:1/proxy/v1'
+        warn = self.invoke('probe', '--base-url', remote, HANU_API_KEY=live)
+        self.assertNotEqual(warn.returncode, 0)
+        self.assertIn(remote.encode(), warn.stderr)
+        self.assertIn(b'HTTP sends the gateway key unencrypted', warn.stderr)
+        redacted = self.invoke('probe', '--base-url', f'http://0.0.0.0:1/{live}/v1', HANU_API_KEY=live)
+        self.assertNotEqual(redacted.returncode, 0)
+        self.assertIn(b'HTTP sends the gateway key unencrypted to [redacted]', redacted.stderr)
         result = self.invoke('-p', 'test')
         self.assertIn(b'denied [redacted] [redacted]', result.stdout + result.stderr)
         self.invoke('--json-events', '-p', 'test')
@@ -193,7 +200,11 @@ class Credentials(unittest.TestCase):
         for value in (header, saved):
             self.server.reflect = value
             result = self.invoke('model', 'list', '--refresh', '-f', 'json')
-            self.assertIn(self.base.encode(), result.stderr)
+            self.assertNotIn(b'unencrypted', result.stderr)
+        remote = 'http://0.0.0.0:1/proxy/v1'
+        warn = self.invoke('model', 'list', '--refresh', '-f', 'json', '--base-url', remote, HANU_API_KEY=live)
+        self.assertIn(remote.encode(), warn.stderr)
+        self.assertIn(b'HTTP sends the gateway key unencrypted', warn.stderr)
         self.assertTrue(self.server.received == ['Bearer ' + saved] * 2)
 
 

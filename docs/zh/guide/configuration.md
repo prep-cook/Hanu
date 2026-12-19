@@ -24,7 +24,7 @@ Hanu 只解析一次 `$HOME`，因此 `$HOME` 本身或任一上级目录都可�
 chmod 600 "$HOME/.config/hanu/credentials"
 ```
 
-Hanu 不自动修复凭据文件。环境变量中的有效密钥仍可使用。嵌套的 worker 和 Artificial Analysis 只使用环境变量中的密钥。通过 HTTP 发送密钥前，Hanu 会发出警告，即使目标是回环地址。访问远程网关时请使用 HTTPS。Hanu 会隐藏服务商错误消息中的当前密钥和非空的额外请求头值。
+Hanu 不自动修复凭据文件。环境变量中的有效密钥仍可使用。嵌套的 worker 和 Artificial Analysis 只使用环境变量中的密钥。通过非回环 HTTP 发送密钥前，Hanu 会发出警告。访问远程网关时请使用 HTTPS。Hanu 会隐藏服务商错误消息中的当前密钥和非空的额外请求头值。
 
 ## 限制 Advisor 后台任务数
 
