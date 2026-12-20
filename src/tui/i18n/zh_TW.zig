@@ -83,6 +83,7 @@ pub const strings: Strings = .{
         .failed = "無法儲存設定，請檢查檔案和權限",
         .read_failed = "無法讀取設定，請重新開啟 /config",
         .saved = "已儲存",
+        .saved_unsynced = "已儲存，但目錄同步失敗，斷電後可能遺失變更",
         .empty = "沒有待儲存的變更",
         .too_long = "請輸入單行文字，最多 4096 位元組",
         .bad_theme = "無法載入此主題",

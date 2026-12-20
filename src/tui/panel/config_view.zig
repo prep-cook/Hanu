@@ -46,7 +46,9 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.L
     if (bottom < 2) return;
     const split = win.width >= 96;
     const details = if (split) theme.strip(body, list_width + 3, body.width) else body;
-    _ = pal.write(details, bottom - 1, 0, try message(c, a, w), .{ .fg = if (c.notice == .saved) pal.success else pal.warning });
+    const note = try message(c, a, w);
+    const wide_note = theme.width(note) > details.width;
+    _ = pal.write(if (wide_note) body else details, bottom - 1, 0, note, .{ .fg = if (c.notice == .saved) pal.success else pal.warning });
     if (bottom <= 3 or c.rows.len == 0) return;
     const scope = w.scopes[@backingInt(c.scope)];
     var end = pal.write(body, 2, 0, try a.print("{s}: {s}", .{ w.scope, scope }), .{ .fg = pal.accent, .bold = true });
@@ -63,7 +65,7 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.L
     if (bottom <= 4) return;
     const room = bottom - 4;
     const detail_height = if (split) room else @min(room, @as(u16, if (c.mode == .form or c.mode == .review) 8 else 6));
-    const list_height = if (split) room + 1 else room -| (detail_height + 1);
+    const list_height = if (split) room + @as(u16, @intFromBool(!wide_note)) else room -| (detail_height + 1);
     if (list_height > 0) {
         const list = win.child(.{ .width = if (split) list_width + 2 * x else win.width });
         try rows(c, a, list, list_height, x, pal, w);

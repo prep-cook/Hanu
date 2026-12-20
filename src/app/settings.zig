@@ -114,7 +114,10 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
     }
     if (saving) {
         var completed: config.files.Completed = undefined;
-        try edit.?.save(tmp, self.io, self.project, self.env, self.flags, .initFill(null), &completed);
+        edit.?.save(tmp, self.io, self.project, self.env, self.flags, .initFill(null), &completed) catch |err| {
+            if (err != error.DirectorySyncFailed or !completed.contains(.@"config.json")) return err;
+            result.dir_sync_failed = true;
+        };
     }
     return result;
 }
@@ -233,4 +236,42 @@ test "user scope shows the endpoint and credential variable sources but rejects 
             break;
         } else return error.MissingRow;
     }
+}
+
+test "directory sync failure after replace accepts the saved file without offering a retry" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const adapter: Adapter = .{ .gpa = t.allocator, .io = t.io, .project = tmp.dir, .env = &env, .config_dir = null, .flags = &.{} };
+    try config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "store", .text = "false" }});
+    const data = try apply(&adapter, a, .{ .scope = .project });
+    const req: Panel.Request = .{
+        .action = .save,
+        .scope = .project,
+        .version = data.version,
+        .changes = &.{.{ .key = "store", .text = "true", .original = "false" }},
+    };
+    config.files.fail_dir_sync_for_test = true;
+    defer config.files.fail_dir_sync_for_test = false;
+    var panel: Panel = .{ .mode = .review };
+    defer panel.deinit();
+    var saved = std.heap.ArenaAllocator.init(t.allocator);
+    const result = apply(&adapter, saved.allocator(), req) catch |err| {
+        saved.deinit();
+        return err;
+    };
+    panel.accept(saved, req, result);
+    const bytes = try tmp.dir.readFileAlloc(t.io, ".hanu/config.json", a, .unlimited);
+    try t.expect(std.meta.eql(version(bytes), panel.version));
+    try t.expect(std.mem.find(u8, bytes, "true") != null);
+    try t.expectEqual(Panel.Notice.saved_unsynced, panel.notice);
+    try t.expectEqual(Panel.Mode.list, panel.mode);
+    try t.expectEqual(0, panel.count());
+    try t.expectEqual(Panel.Action.none, panel.key(.{ .codepoint = 's', .mods = .{ .ctrl = true } }, false));
+    try t.expectEqual(Panel.Notice.empty, panel.notice);
 }

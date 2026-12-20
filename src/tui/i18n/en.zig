@@ -83,6 +83,7 @@ pub const strings: Strings = .{
         .failed = "Cannot save settings. Check the file and permissions",
         .read_failed = "Cannot read settings. Reopen /config",
         .saved = "Saved",
+        .saved_unsynced = "Saved. Directory sync failed. Durability unconfirmed",
         .empty = "No pending changes",
         .too_long = "Use a single line of at most 4096 bytes",
         .bad_theme = "Cannot load this theme",

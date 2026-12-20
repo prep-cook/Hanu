@@ -67,6 +67,7 @@ pub const Result = struct {
     palette: ?theme.Active = null,
     language: ?i18n.Language = null,
     display: Display = .{},
+    dir_sync_failed: bool = false,
 };
 pub const Service = struct {
     ctx: *const anyopaque,
@@ -74,7 +75,7 @@ pub const Service = struct {
 };
 
 pub const Mode = enum { list, form, review };
-pub const Notice = enum { none, invalid, dirty, stale, failed, read_failed, saved, empty, too_long, bad_theme };
+pub const Notice = enum { none, invalid, dirty, stale, failed, read_failed, saved, saved_unsynced, empty, too_long, bad_theme };
 arena: ?std.heap.ArenaAllocator = null,
 rows: []const Row = &.{},
 version: ?[32]u8 = null,
@@ -152,7 +153,7 @@ pub fn accept(c: *Config, arena: std.heap.ArenaAllocator, req: Request, result: 
     c.scope = req.scope;
     c.mode = .list;
     c.list.reveal = true;
-    c.notice = if (req.action == .save) .saved else .none;
+    c.notice = if (result.dir_sync_failed) .saved_unsynced else if (req.action == .save) .saved else .none;
     c.form_palette = null;
     c.staged_palette = if (req.action == .save) null else result.palette;
     c.staged_language = if (req.action == .save) null else result.language;

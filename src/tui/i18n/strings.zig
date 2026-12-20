@@ -202,6 +202,7 @@ pub const Config = struct {
     failed: []const u8,
     read_failed: []const u8,
     saved: []const u8,
+    saved_unsynced: []const u8,
     empty: []const u8,
     too_long: []const u8,
     bad_theme: []const u8,

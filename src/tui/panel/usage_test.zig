@@ -799,3 +799,17 @@ test "Config keeps the caret, controls and error inside short and split frames" 
         }
     }
 }
+
+test "Config shows the complete directory sync warning in stacked and split layouts" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var panel: Settings = .{ .tab = .config };
+    panel.config.rows = &.{.{ .key = "store", .value = "true", .source = "project" }};
+    panel.config.notice = .saved_unsynced;
+    for ([_]u16{ 60, 96, 120 }) |cols| {
+        const win = try testWindow(a, cols, 20);
+        try panel.render(a, win, theme.palette(.main), .{ .lang = .en });
+        try testing.expect(has(try rowText(a, win, 18), "Saved. Directory sync failed. Durability unconfirmed"));
+    }
+}
