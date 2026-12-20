@@ -268,7 +268,7 @@ pub const Option = enum {
 };
 
 const Scope = enum { any, first, end, run, settings, selection, gateway, catalog, columns, formats, older, project, task };
-const Operand = enum { none, value, prompt, resume_id, task, internal };
+const Operand = enum { none, value, unsigned, budget, prompt, resume_id, task, internal };
 const Repeat = enum { single, many, outside_catalog };
 
 pub const Rule = struct {
@@ -300,10 +300,12 @@ pub const Rule = struct {
         };
     }
 
-    pub fn takes(r: Rule, word: Text) bool {
+    pub fn takes(r: Rule, word: Text, allowed: bool) bool {
+        // Unsupported options still own their required values, but not a run prompt.
+        if (!allowed) return r.operand == .value or r.operand == .unsigned or r.operand == .budget;
         return switch (r.operand) {
             .none => false,
-            .prompt => true,
+            .prompt, .unsigned, .budget => true,
             .resume_id => !std.mem.startsWith(u8, word, "-"),
             .task => !eq(u8, word, "--"),
             .internal => !reserved(word, true),
@@ -352,12 +354,12 @@ pub const option_list = [_]struct { Text, Rule }{
     .{ "--no-auto-retry", rule(.boolean, .settings, .none, .many) },
     .{ "--transport", rule(.value, .selection, .value, .many) },
     .{ "--theme", rule(.value, .settings, .value, .many) },
-    .{ "--retry-max", rule(.value, .settings, .value, .many) },
-    .{ "--retry-max-delay-ms", rule(.value, .settings, .value, .many) },
-    .{ "--context-window", rule(.value, .settings, .value, .many) },
-    .{ "--context-budget", rule(.value, .settings, .value, .many) },
-    .{ "--ws-soft-ttl-s", rule(.value, .settings, .value, .many) },
-    .{ "--ws-idle-ttl-s", rule(.value, .settings, .value, .many) },
+    .{ "--retry-max", rule(.value, .settings, .unsigned, .many) },
+    .{ "--retry-max-delay-ms", rule(.value, .settings, .unsigned, .many) },
+    .{ "--context-window", rule(.value, .settings, .unsigned, .many) },
+    .{ "--context-budget", rule(.value, .settings, .budget, .many) },
+    .{ "--ws-soft-ttl-s", rule(.value, .settings, .unsigned, .many) },
+    .{ "--ws-idle-ttl-s", rule(.value, .settings, .unsigned, .many) },
     .{ "--max-turns", rule(.max_turns, .run, .value, .single) },
     .{ "--max-cost", rule(.max_cost, .run, .value, .single) },
     .{ "--timeout", rule(.timeout, .run, .value, .single) },

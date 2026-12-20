@@ -710,6 +710,29 @@ test "MCP help aliases, literal tool names and three call arguments" {
     try t.expectEqualStrings("{}", args.targets[2]);
 }
 
+test "value options consume help and version tokens even when probe rejects the option" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const numeric = [_]Text{ "--retry-max", "--retry-max-delay-ms", "--context-window", "--context-budget", "--ws-soft-ttl-s", "--ws-idle-ttl-s" };
+    for ([_]Text{ "-h", "--help", "-V", "--version", "--model", "bad" }) |operand| {
+        for (numeric ++ [_]Text{ "--theme", "--max-turns" }) |flag| {
+            const probe = try testStart(a, &.{ "hanu", "probe", flag, operand }, false);
+            try t.expectEqual(2, probe.code);
+            try t.expectEqualStrings("", probe.out);
+            try t.expect(std.mem.find(u8, probe.err, "does not apply to 'hanu probe'") != null);
+        }
+        for (numeric) |flag| {
+            const status = try testStart(a, &.{ "hanu", "status", flag, operand }, false);
+            try t.expectEqual(2, status.code);
+            try t.expect(std.mem.startsWith(u8, status.err, "error: invalid value for '"));
+        }
+    }
+    const later = try testStart(a, &.{ "hanu", "probe", "--retry-max", "bad", "-h" }, false);
+    try t.expectEqualStrings(help(.{ .verb = .probe }), later.out);
+}
+
 test "probe rejects the nine run settings but carries both store modes" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);

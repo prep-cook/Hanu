@@ -34,6 +34,7 @@ const Usage = error{
     UnknownKey,
     UserOnlyKey,
     InvalidFormat,
+    InvalidOptionValue,
     InvalidDuration,
     InvalidName,
     MisplacedOption,
@@ -197,17 +198,16 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
             continue;
         };
         if (r.kind == .literal) literal = true;
-        if (!r.allows(diag.topic)) {
+        const allowed = r.allows(diag.topic);
+        if (!allowed) {
             if (!task and failure == null) failure = if (r.kind == .cwd) error.MisplacedOption else error.UnknownOption;
-            continue;
-        }
-        switch (r.kind) {
+        } else switch (r.kind) {
             .literal => if (object or task) continue,
             .help, .version => if (!invalid_cwd) return .{ .action = if (r.kind == .help) .help else .version, .topic = diag.topic },
             .events => diag.json = true,
             else => {},
         }
-        const value = if (rest.len != 0 and r.takes(rest[0])) rest[0] else null;
+        const value = if (rest.len != 0 and r.takes(rest[0], allowed)) rest[0] else null;
         if (value != null) rest = rest[1..];
         if (failure != null or task) continue;
         state.apply(r, arg, value, rest) catch |err| switch (err) {
@@ -260,6 +260,11 @@ const State = struct {
         }
         const v = value orelse if (r.operand == .none) "" else return error.MissingOptionValue;
         if (opt == .handoff and v.len == 0) return error.MissingOptionValue;
+        switch (r.operand) {
+            .unsigned => _ = std.fmt.parseUnsigned(u64, v, 10) catch return error.InvalidOptionValue,
+            .budget => _ = config.models.SoftBudget.parse(v) catch return error.InvalidOptionValue,
+            else => {},
+        }
         // Turn and cost errors identify the option; other value errors quote the operand.
         if (value != null and opt != .once and opt != .literal and opt != .max_turns and opt != .max_cost) diag.arg = v;
         switch (opt) {
@@ -466,6 +471,7 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
             for (config.keys) |k| near = closer(d.arg, k.name, near);
         },
         error.UserOnlyKey => try w.print("error: '{s}' is a user-only key; .hanu/config.json cannot set it\n", .{d.arg}),
+        error.InvalidOptionValue => try w.print("error: invalid value for '{s}'\n", .{d.arg}),
         error.InvalidFormat => {
             try w.print("error: invalid format '{f}' for '", .{output.safe(d.arg)});
             try commandName(w, d.topic);
