@@ -52,5 +52,6 @@
 - `view.zig` 分离共享状态与 TTY 独占的 `View.ui`。`projection.zig` 根据报告和日志回放构建单元。`transcript.zig` 负责提交、布局、选区与滚动。`chrome.zig` 绘制输入框和状态栏。`tasks_view.zig` 管理任务窗口、停靠栏与归档尾读。
 - `cells.zig` 测量块与滚动锚点。`bash_cell.zig` 对调用分组，`bash_activity.zig` 按类别汇总调用，`turn_files.zig` 将变更文件映射到行。只有绘制阶段写入链接池。`text_units.zig` 为原文和 Markdown 布局定义文本边界。`media.zig` 缓存本地图片的光栅预览。
 - `panel_io.zig` 负责读取会话、预览、用量快照、代理账本和计划。`panel/overlays.zig` 用标签联合体分派面板。`panel/picker.zig` 绘制回退和日志列表。`panel/text_viewer.zig` 用 `panel/find.zig` 搜索、用 `panel/pager.zig` 读取归档窗口。
-- `panel/sessions_scan.zig` 扫描和过滤会话，不依赖 libvaxis。`panel/sessions.zig` 处理按键、预览和绘制。`panel/progress.zig` 按 ID 跟踪任务。`panel/usage.zig`、`panel/context.zig` 与 `panel/help.zig` 绘制其他面板。
+- `panel/sessions_scan.zig` 扫描和过滤会话，不依赖 libvaxis。`panel/sessions.zig` 处理按键、预览和绘制。`panel/progress.zig` 按 ID 跟踪任务。`panel/context.zig` 和 `panel/help.zig` 绘制上下文和帮助面板。
+- `panel/settings.zig` 负责切换和滚动标签页。`panel/status.zig` 和 `panel/config.zig` 显示会话和配置的非敏感信息。`panel/usage.zig` 和 `panel/stats.zig` 共用 `panel/report.zig` 中的表格布局。
 - `list_cursor.zig` 与 `line_input.zig` 提供不分配堆内存的视口和单行编辑状态。各语言共用 `i18n/strings.zig`。只有测试构建加载同级 `*_test.zig`，包括 `app_test.zig`、`view_test.zig`、`markdown_test.zig` 以及 `panel/` 下的测试。

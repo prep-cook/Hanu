@@ -138,7 +138,9 @@ Messages 仅支持 SSE（`auto` 或 `sse`），要求 `store:false`。模型采�
 
 如果 Kimi 的响应中缺少 `prompt_tokens_details.cache_write_tokens`，Hanu 按写入量为零计费。Moonshot 只对收取缓存写入费用的模型报告写入量；若实际有写入而响应漏报，显示的费用会偏低。设置费用硬上限时，启动前仍须配置 `price.cache_write`。
 
-TUI 中 `/usage`（或 `/cost`）打开有三页的面板，`←`/`→` 或 `Tab` 切换页面，`↑`/`↓` 滚动。Session 页显示计量行记录的本会话费用、缓存命中率和 token 用量。Agents 页读取与 `hanu usage --agents` 相同的用量文件，列出本会话的 worker 及合计；`r` 重新读取。Stats 页汇总本机全部会话：52 周活动热力图，以及会话数、活跃天数和按模型的 token、费用与占比；`r` 在全部时间、7 天和 30 天之间切换。没有单价的模型显示 `—`，并提示配置单价。
+在对话中，`/status` 显示当前会话和密钥来源，`/config` 列出各项配置的来源，`/usage` 和 `/cost` 打开用量页。按 `Tab` 或 `→` 依次切换状态、配置、用量和统计，按 `Shift+Tab` 或 `←` 反向切换。按 `↑`/`↓` 滚动，按 `Esc` 关闭。
+
+在用量页按 `[` 或 `]` 切换会话和子智能体视图。Session 视图显示计量行记录的本会话费用、缓存命中率和 token 用量。Agents 视图读取与 `hanu usage --agents` 相同的用量文件，列出本会话的 worker 及合计；`r` 重新读取。Stats 页汇总本机全部会话：52 周活动热力图，以及会话数、活跃天数和按模型的 token、费用与占比；`r` 在全部时间、7 天和 30 天之间切换。没有单价的模型显示 `—`，并提示配置单价。
 
 ## 主题
 
@@ -146,4 +148,4 @@ TUI 内置四套主题：`main`（默认）、`moon`、`dawn`（Rosé Pine）与
 
 ## 语言
 
-TUI 的 `/` 弹窗和 `/help` 提供英文、繁体中文（台湾）和简体中文。用 `"language": "zh-CN"`（`en`、`zh-TW` 或 `zh-CN`）或 `HANU_LANGUAGE` 选择。未设置时跟随 locale，依次读取 `LC_ALL`、`LC_MESSAGES`、`LANG`：`zh_TW`、`zh_HK` 和 `zh_Hant` 选择繁体中文，其他 `zh` 选择简体中文，其余为英文。此时 `hanu config show` 将来源显示为 `locale`。命令、按键和 headless 输出保持英文。
+TUI 的 `/` 弹窗、`/help` 和设置面板提供英文、繁体中文（台湾）和简体中文。用 `"language": "zh-CN"`（`en`、`zh-TW` 或 `zh-CN`）或 `HANU_LANGUAGE` 选择。未设置时跟随 locale，依次读取 `LC_ALL`、`LC_MESSAGES`、`LANG`：`zh_TW`、`zh_HK` 和 `zh_Hant` 选择繁体中文，其他 `zh` 选择简体中文，其余为英文。此时 `hanu config show` 将来源显示为 `locale`。命令、按键和 headless 输出保持英文。

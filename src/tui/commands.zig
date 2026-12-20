@@ -7,6 +7,7 @@ const m = @import("hanu_model");
 const theme = @import("theme.zig");
 const View = @import("view.zig");
 const overlays = @import("panel/overlays.zig");
+const Settings = @import("panel/settings.zig");
 const Editor = @import("editor.zig").Editor;
 const slash = @import("slash.zig");
 const A = std.mem.Allocator;
@@ -148,6 +149,18 @@ pub fn Commands(comptime App: type) type {
         pub fn submit(s: *App, raw: []const u8) !void {
             if (m.isBlank(raw)) return;
             const line = std.mem.trim(u8, raw, &std.ascii.whitespace);
+            const tab: ?Settings.Tab = if (std.mem.eql(u8, line, "/status"))
+                .status
+            else if (std.mem.eql(u8, line, "/config"))
+                .config
+            else if (std.mem.eql(u8, line, "/usage") or std.mem.eql(u8, line, "/cost"))
+                .usage
+            else
+                null;
+            if (tab) |entry| {
+                try PanelIO.openSettings(s, entry);
+                return s.editor.clear(s.a);
+            }
             if (localArg(line, "/copy")) |arg| {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
@@ -173,8 +186,6 @@ pub fn Commands(comptime App: type) type {
                 s.quitting = true; // as a second Ctrl+C on an empty draft
             } else if (std.mem.eql(u8, line, "/resume")) {
                 try PanelIO.openSessions(s);
-            } else if (std.mem.eql(u8, line, "/usage") or std.mem.eql(u8, line, "/cost")) {
-                try PanelIO.openUsage(s);
             } else if (localArg(line, "/rename")) |arg| {
                 try rename(s, arg);
             } else if (std.mem.eql(u8, line, "/help")) {
@@ -259,7 +270,10 @@ pub fn Commands(comptime App: type) type {
             }
             if (!rt.inventory.validName(arg)) return s.note("Invalid name: use " ++ rt.inventory.name_rule);
             rt.inventory.writeName(s.io, dir, arg) catch |err| return s.note(try a.print("Cannot rename: {t}", .{err}));
-            try s.note(try a.print("renamed: {s}", .{arg}));
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            try s.view.session_name.replaceRange(s.a, 0, s.view.session_name.items.len, arg);
+            try s.view.note(try a.print("renamed: {s}", .{arg}));
         }
     };
 }

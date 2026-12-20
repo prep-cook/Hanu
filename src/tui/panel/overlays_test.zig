@@ -40,7 +40,7 @@ fn fixture(a: A, kind: Kind) !O {
         .logs => .{ .logs = .{} },
         .transcript => .transcript,
         .progress => .{ .progress = .{} },
-        .usage => .{ .usage = .{} },
+        .settings => .{ .settings = .{} },
         .sessions => .{ .sessions = try Sessions.init(a, &.{}, .{ .current = "me", .now_ms = 0 }) },
     };
 }
@@ -119,18 +119,18 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
                 try t.expect(p.text.top <= p.text.last());
                 for (p.text.body.rows.items) |row| try t.expect(std.unicode.utf8ValidateSlice(p.text.body.text.items[row.start..row.end]));
             },
-            .progress, .sessions, .transcript, .usage => {
+            .progress, .sessions, .transcript, .settings => {
                 const w = try testScreen(a, 60, @intCast(page + 4));
                 try panel.render(&ui, a, w, ui.palette());
                 switch (panel.*) {
                     .progress => |*p| try t.expect(p.list.top <= (try Progress.lines(a, &ui, ui.now())).list.len),
                     .sessions => |*p| try t.expect(p.index.chosen() == null and p.list.top == 0),
                     .transcript => try t.expect(ui.ui.selection.port.top <= ui.ui.selection.port.total),
-                    .usage => |*p| {
-                        const top = p.list.top;
+                    .settings => |*p| {
+                        const top = p.cursor().top;
                         _ = try panel.key(&ui, .{ .codepoint = v.Key.end }, false);
                         try panel.render(&ui, a, w, ui.palette());
-                        try t.expect(top <= p.list.top and p.list.top < std.math.maxInt(u32));
+                        try t.expect(top <= p.cursor().top and p.cursor().top < std.math.maxInt(u32));
                     },
                     else => unreachable,
                 }
@@ -660,7 +660,7 @@ test "all overlays reserve exactly one column on overflow, pickers drag without 
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     for (std.enums.values(Kind)) |kind| {
         // Their own layouts, tested with them; /help lays out its own rows.
-        if (kind == .transcript or kind == .progress or kind == .usage or kind == .help) continue;
+        if (kind == .transcript or kind == .progress or kind == .settings or kind == .help) continue;
         if (kind == .sessions) {
             // A real session picker cannot fall through to a document viewer.
             var panel: O = .{ .sessions = try Sessions.init(a, &.{ .{ .id = "one" }, .{ .id = "two" } }, .{ .current = "me", .now_ms = 0 }) };

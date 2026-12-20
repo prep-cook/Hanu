@@ -10,11 +10,13 @@ const Io = std.Io;
 const mem = std.mem;
 const Agents = Usage.Agents;
 const Row = Usage.Row;
-const Tab = Usage.Tab;
-const Action = Usage.Action;
+const Settings = @import("settings.zig");
+const Stats = @import("stats.zig");
+const Tab = Settings.Tab;
+const Action = Settings.Action;
 const Range = rt.stats.Range;
-const level = Usage.level;
-const weeks = Usage.weeks;
+const level = Stats.level;
+const weeks = Stats.weeks;
 const ms_per_day = std.time.ms_per_day;
 const testing = std.testing;
 
@@ -90,18 +92,15 @@ test "Session: the totals are the meter's, one row for the model; cache hit is c
         b = b.measured(turn);
         row.add(turn);
     }
-    var u: Usage = .{};
+    var u: Settings = .{ .tab = .usage };
     defer u.deinit();
     const w = try testWindow(a, 120, 14);
-    try u.render(a, w, theme.palette(.main), b.usage, &.{row});
+    try u.render(a, w, theme.palette(.main), .{ .meter = b.usage, .rows = &.{row} });
     const text = try screenText(a, w);
-    try testing.expect(mem.startsWith(u8, try rowText(a, w, 1), "  Session · Agents · Stats"));
-    try testing.expect(has(text, "this session"));
-    try testing.expect(has(text, "cost $0.42 · cache hit 74% · 2 requests"));
-    try testing.expect(has(text, "gpt-6.2-sol"));
-    try testing.expect(has(text, "41.2k"));
-    try testing.expect(has(text, "30.5k"));
-    try testing.expect(has(text, "3.1k"));
+    try testing.expectEqualStrings("  this session", try rowText(a, w, 4));
+    try testing.expectEqualStrings("  cost $0.42 · cache hit 74% · 2 requests", try rowText(a, w, 5));
+    try testing.expectEqualStrings("  model           in  cached   out   cost", try rowText(a, w, 7));
+    try testing.expectEqualStrings("  gpt-6.2-sol  41.2k   30.5k  3.1k  $0.42", try rowText(a, w, 8));
     try testing.expect(!has(text, "no price"));
     // The same number the meter holds, never a second sum.
     try testing.expectEqual(@as(?u64, 420_000), b.usage.cost_microusd);
@@ -113,17 +112,17 @@ test "Session: an unpriced model shows — and the catalog footnote, never a gue
     const a = ar.allocator();
     var b: m.Budget = .{};
     b = b.measured(.{ .input = 2_000, .output = 400 });
-    var u: Usage = .{};
+    var u: Settings = .{ .tab = .usage };
     const w = try testWindow(a, 80, 14);
-    try u.render(a, w, theme.palette(.main), b.usage, &.{.{ .model = "other-model", .input = 2_000, .output = 400, .requests = 1 }});
+    try u.render(a, w, theme.palette(.main), .{ .meter = b.usage, .rows = &.{.{ .model = "other-model", .input = 2_000, .output = 400, .requests = 1 }} });
     const text = try screenText(a, w);
     try testing.expect(has(text, "cost — · cache hit 0% · 1 request"));
     try testing.expect(has(text, "—*"));
     try testing.expect(has(text, "* no price for other-model; set it in the model catalog"));
     // No response yet: no table.
-    var empty: Usage = .{};
+    var empty: Settings = .{ .tab = .usage };
     const e = try testWindow(a, 80, 8);
-    try empty.render(a, e, theme.palette(.main), .{}, &.{});
+    try empty.render(a, e, theme.palette(.main), .{ .meter = .{}, .rows = &.{} });
     try testing.expect(has(try screenText(a, e), "no responses yet"));
 }
 
@@ -212,21 +211,21 @@ test "heatmap cells shade by quarter of the busiest day" {
     try testing.expectEqual(4, level(std.math.maxInt(u64), std.math.maxInt(u64)));
     // Monday of the week 51 weeks before this one; today is in the last column.
     const today = @divFloor(now, ms_per_day);
-    const first = Usage.firstDay(today);
+    const first = Stats.firstDay(today);
     try testing.expectEqual(0, @mod(first + 3, 7));
     const last = today - first;
     try testing.expect(last >= (weeks - 1) * 7 and last < weeks * 7);
 }
 
-fn statsWindow(a: A, cols: u16, u: *Usage) !v.Window {
+fn statsWindow(a: A, cols: u16, u: *Settings) !v.Window {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try sessionLog(a, tmp.dir, "p/one", "gpt-6.2-sol-with-a-long-name", &.{ response(now - 1000, 12_300_000, 9_100_000, 1_200_000, 20_400_000), response(now - 9 * ms_per_day, 100, 0, 10, 100) }, "");
     try sessionLog(a, tmp.dir, "p/two", "other", &.{response(now - 2 * ms_per_day, 1_000, 0, 10, null)}, "");
-    u.loaded(try rt.stats.load(testing.allocator, testing.io, tmp.dir, null, now));
+    u.stats.loaded(try rt.stats.load(testing.allocator, testing.io, tmp.dir, null, now));
     u.tab = .stats;
     const w = try testWindow(a, cols, 30);
-    try u.render(a, w, theme.palette(.main), .{}, &.{});
+    try u.render(a, w, theme.palette(.main), .{ .meter = .{}, .rows = &.{} });
     return w;
 }
 
@@ -234,12 +233,12 @@ test "Stats: the heatmap, the totals, a share per model; r cycles the range" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var u: Usage = .{};
+    var u: Settings = .{ .tab = .usage };
     defer u.deinit();
     const w = try statsWindow(a, 120, &u);
     const text = try screenText(a, w);
     try testing.expect(has(text, "this machine · all time"));
-    try testing.expect(has(text, "r all time · 7d · 30d"));
+    try testing.expect(has(text, "r all/7d/30d"));
     try testing.expect(has(text, "Mon "));
     try testing.expect(has(text, "█"));
     const last_col = kit.item_x + 4 + weeks - 1;
@@ -247,15 +246,12 @@ test "Stats: the heatmap, the totals, a share per model; r cycles the range" {
     try testing.expectEqualStrings(" ", w.readCell(last_col, 10).?.char.grapheme);
     try testing.expectEqualStrings("░", w.readCell(last_col - 1, 7).?.char.grapheme);
     try testing.expect(has(text, "sessions 2 · active days 3 · total $20.4001*"));
-    try testing.expect(has(text, "12.3M"));
-    try testing.expect(has(text, "100%"));
+    try testing.expectEqualStrings("  model                            in  cached   out      cost  share", try rowStarting(a, w, "model "));
+    try testing.expectEqualStrings("  gpt-6.2-sol-with-a-long-name  12.3M    9.1M  1.2M  $20.4001   100%", try rowStarting(a, w, "gpt-"));
+    try testing.expectEqualStrings("  other                          1.0k       0    10        —*      —", try rowStarting(a, w, "other "));
     try testing.expect(has(text, "* no price for other; set it in the model catalog"));
-    for (0..w.height) |y| {
-        const row = try rowText(a, w, @intCast(y));
-        if (mem.startsWith(u8, row, "  other ")) try testing.expect(mem.endsWith(u8, row, "—*      —"));
-    }
     _ = u.key(.{ .codepoint = 'r' }, false);
-    try u.render(a, w, theme.palette(.main), .{}, &.{});
+    try u.render(a, w, theme.palette(.main), .{ .meter = .{}, .rows = &.{} });
     const week = try screenText(a, w);
     try testing.expect(has(week, "this machine · 7d"));
     try testing.expect(has(week, "sessions 2 · active days 2"));
@@ -263,23 +259,24 @@ test "Stats: the heatmap, the totals, a share per model; r cycles the range" {
     try testing.expectEqualStrings("░", w.readCell(last_col - 1, 7).?.char.grapheme);
     // ←/→ switch tabs; Esc closes.
     _ = u.key(.{ .codepoint = v.Key.left }, false);
-    try testing.expectEqual(Tab.agents, u.tab);
+    try testing.expectEqual(Tab.usage, u.tab);
     try testing.expectEqual(Action.close, u.key(.{ .codepoint = v.Key.escape }, false));
 }
 
-test "Stats below 60 columns drops the heatmap, keeps the table and cuts names by width" {
+test "Stats below 60 columns drops the heatmap and wraps model names" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var u: Usage = .{};
+    var u: Settings = .{ .tab = .usage };
     defer u.deinit();
     const w = try statsWindow(a, 50, &u);
     const text = try screenText(a, w);
     try testing.expect(!has(text, "Mon "));
     try testing.expect(!has(text, "█"));
     try testing.expect(has(text, "sessions 2"));
-    try testing.expect(has(text, "gpt-6.2-sol" ++ kit.glyph.ellipsis) or has(text, "gpt-6.2-sol-" ++ kit.glyph.ellipsis) or has(text, "gpt-6.2-sol-w"));
-    try testing.expect(has(text, kit.glyph.ellipsis));
+    try testing.expect(has(text, "gpt-6.2-sol"));
+    try testing.expect(has(text, "long-name"));
+    try testing.expect(!has(text, kit.glyph.ellipsis));
     // Exact dollars keep a space from the column before.
     try testing.expect(has(text, " $20.400100") or has(text, " $20.4001"));
     try testing.expect(has(text, "12.3M"));
@@ -290,12 +287,12 @@ test "Stats says loading… until the worker delivers, and when the sessions can
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var u: Usage = .{ .tab = .stats };
+    var u: Settings = .{ .tab = .stats };
     const w = try testWindow(a, 80, 10);
-    try u.render(a, w, theme.palette(.main), .{}, &.{});
+    try u.render(a, w, theme.palette(.main), .{ .meter = .{}, .rows = &.{} });
     try testing.expect(has(try screenText(a, w), "loading…"));
-    u.loaded(null);
-    try u.render(a, w, theme.palette(.main), .{}, &.{});
+    u.stats.loaded(null);
+    try u.render(a, w, theme.palette(.main), .{ .meter = .{}, .rows = &.{} });
     try testing.expect(has(try screenText(a, w), "Cannot read the sessions"));
 }
 
@@ -415,21 +412,21 @@ test "money prints as the limits do, exact; an all-unpriced total is —" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try sessionLog(a, tmp.dir, "p/free", "free", &.{response(now - 1000, 1_000, 0, 10, null)}, "");
-    var u: Usage = .{};
+    var u: Settings = .{ .tab = .usage };
     defer u.deinit();
-    u.loaded(try rt.stats.load(testing.allocator, testing.io, tmp.dir, null, now));
+    u.stats.loaded(try rt.stats.load(testing.allocator, testing.io, tmp.dir, null, now));
     u.tab = .stats;
     const w = try testWindow(a, 100, 24);
-    try u.render(a, w, theme.palette(.main), .{}, &.{});
+    try u.render(a, w, theme.palette(.main), .{ .meter = .{}, .rows = &.{} });
     const text = try screenText(a, w);
     try testing.expect(has(text, "total —"));
     try testing.expect(!has(text, "$0.00"));
     var b: m.Budget = .{};
     b = b.measured(.{ .input = 100, .output = 10, .cost_microusd = 425_000 });
-    u.tab = .session;
+    u.tab = .usage;
     var row: Row = .{ .model = "m" };
     row.add(b.usage);
-    try u.render(a, w, theme.palette(.main), b.usage, &.{row});
+    try u.render(a, w, theme.palette(.main), .{ .meter = b.usage, .rows = &.{row} });
     try testing.expect(has(try screenText(a, w), "cost $0.425 "));
 }
 
@@ -455,11 +452,11 @@ fn ledger(a: A, session: Io.Dir) !void {
     }
 }
 
-fn agentsWindow(a: A, u: *Usage, session: Io.Dir, cols: u16) !v.Window {
-    u.agentsLoaded(try Agents.load(testing.allocator, testing.io, session));
-    u.tab = .agents;
+fn agentsWindow(a: A, u: *Settings, session: Io.Dir, cols: u16) !v.Window {
+    u.usage.agentsLoaded(try Agents.load(testing.allocator, testing.io, session));
+    u.usage.mode = .agents;
     const w = try testWindow(a, cols, 14);
-    try u.render(a, w, theme.palette(.main), .{}, &.{});
+    try u.render(a, w, theme.palette(.main), .{ .meter = .{}, .rows = &.{} });
     return w;
 }
 
@@ -479,22 +476,17 @@ test "Agents: one row per worker from every run directory, then the total" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try ledger(a, tmp.dir);
-    var u: Usage = .{};
+    var u: Settings = .{ .tab = .usage };
     defer u.deinit();
     const w = try agentsWindow(a, &u, tmp.dir, 120);
     const text = try screenText(a, w);
-    try testing.expect(mem.startsWith(u8, try rowText(a, w, 1), "  Session · Agents · Stats"));
-    try testing.expect(has(text, "this session · 2 workers"));
-    const head = try rowStarting(a, w, "run ");
-    for ([_][]const u8{ "state", "model", "turns", "cost", "children" }) |col| try testing.expect(has(head, col));
-    // Oldest first, short ids, exact dollars.
-    const first = try rowStarting(a, w, "77c0a1" ++ kit.glyph.ellipsis);
-    const second = try rowStarting(a, w, "9be4f2" ++ kit.glyph.ellipsis);
-    try testing.expect(mem.find(u8, text, first).? < mem.find(u8, text, second).?);
-    for ([_][]const u8{ "exited", "gpt-6.2-sol", " 4 ", "$0.0812", "$0.00" }) |cell| try testing.expect(has(first, cell));
-    for ([_][]const u8{ "running", "gpt-6.3-astra", " 2 ", "$0.21", "$0.045" }) |cell| try testing.expect(has(second, cell));
-    const total = try rowStarting(a, w, "total ");
-    try testing.expect(has(total, "$0.2912") and has(total, "$0.045"));
+    try testing.expectEqualStrings("  this session", try rowText(a, w, 4));
+    try testing.expectEqualStrings("  2 workers", try rowText(a, w, 5));
+    try testing.expectEqualStrings("", try rowText(a, w, 6));
+    try testing.expectEqualStrings("  run      state    model          turns     cost  children", try rowText(a, w, 7));
+    try testing.expectEqualStrings("  77c0a1…  exited   gpt-6.2-sol        4  $0.0812     $0.00", try rowText(a, w, 8));
+    try testing.expectEqualStrings("  9be4f2…  running  gpt-6.3-astra      2    $0.21    $0.045", try rowText(a, w, 9));
+    try testing.expectEqualStrings("  total                                6  $0.2912    $0.045", try rowText(a, w, 10));
     try testing.expect(!has(text, "unreadable"));
 }
 
@@ -506,12 +498,12 @@ test "Agents: an unreadable entry makes the total unknown, with a footnote" {
     defer tmp.cleanup();
     try ledger(a, tmp.dir);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "agents/" ++ parent_a ++ "/" ++ "cccccccccccccccccccccccccccccccc" ++ ".json", .data = "{not json" });
-    var u: Usage = .{};
+    var u: Settings = .{ .tab = .usage };
     defer u.deinit();
     const w = try agentsWindow(a, &u, tmp.dir, 120);
     const text = try screenText(a, w);
     // The readable rows stay; the total does not guess.
-    try testing.expect(has(text, "this session · 2 workers"));
+    try testing.expect(has(text, "  this session\n  2 workers"));
     try testing.expect(has(try rowStarting(a, w, "77c0a1"), "$0.0812"));
     const total = try rowStarting(a, w, "total ");
     try testing.expect(has(total, "—*"));
@@ -525,40 +517,44 @@ test "Agents: a session without workers says so; loading… until the worker del
     const a = ar.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var u: Usage = .{ .tab = .agents };
+    var u: Settings = .{ .tab = .usage, .usage = .{ .mode = .agents } };
     defer u.deinit();
     const w = try testWindow(a, 80, 10);
-    try u.render(a, w, theme.palette(.main), .{}, &.{});
+    try u.render(a, w, theme.palette(.main), .{ .meter = .{}, .rows = &.{} });
     try testing.expect(has(try screenText(a, w), "loading…"));
     // No `agents` directory: no worker ever ran.
     _ = try agentsWindow(a, &u, tmp.dir, 80);
-    try u.render(a, w, theme.palette(.main), .{}, &.{});
+    try u.render(a, w, theme.palette(.main), .{ .meter = .{}, .rows = &.{} });
     const text = try screenText(a, w);
     try testing.expect(has(text, "no worker runs in this session"));
     try testing.expect(!has(text, "total"));
-    u.agentsLoaded(null);
-    try u.render(a, w, theme.palette(.main), .{}, &.{});
+    u.usage.agentsLoaded(null);
+    try u.render(a, w, theme.palette(.main), .{ .meter = .{}, .rows = &.{} });
     try testing.expect(has(try screenText(a, w), "Cannot read the agent ledger"));
 }
 
-test "←/→ and Tab cycle Session, Agents, Stats; entering Agents or r there reads the ledger" {
-    var u: Usage = .{};
-    try testing.expectEqual(Action.agents, u.key(.{ .codepoint = v.Key.right }, false));
-    try testing.expectEqual(Tab.agents, u.tab);
+test "settings wraps, preserves scroll and requests Stats once, including failure" {
+    var u: Settings = .{ .tab = .usage };
+    try testing.expectEqual(Action.agents, u.key(.{ .codepoint = ']' }, false));
     try testing.expectEqual(Action.agents, u.key(.{ .codepoint = 'r' }, false));
-    try testing.expectEqual(Action.none, u.key(.{ .codepoint = v.Key.tab }, false));
-    try testing.expectEqual(Tab.stats, u.tab);
+    try testing.expectEqual(Action.none, u.key(.{ .codepoint = 'r', .mods = .{ .ctrl = true } }, false));
+    u.cursor().top = 5;
+    try testing.expectEqual(Action.stats, u.key(.{ .codepoint = v.Key.right }, false));
+    try testing.expect(u.stats.state == .loading);
+    u.stats.loaded(null);
     _ = u.key(.{ .codepoint = v.Key.tab }, false);
-    try testing.expectEqual(Tab.session, u.tab);
-    try testing.expectEqual(Action.none, u.key(.{ .codepoint = 'r' }, false));
-    _ = u.key(.{ .codepoint = v.Key.left }, false);
-    try testing.expectEqual(Tab.stats, u.tab);
+    try testing.expectEqual(Tab.status, u.tab);
+    try testing.expectEqual(Action.none, u.key(.{ .codepoint = v.Key.tab, .mods = .{ .shift = true } }, false));
+    try testing.expect(u.tab == .stats and u.stats.state == .failed);
+    _ = u.key(.{ .codepoint = 'r', .mods = .{ .ctrl = true } }, false);
+    try testing.expectEqual(Range.all, u.stats.range);
+    _ = u.key(.{ .codepoint = 'r' }, false);
+    try testing.expectEqual(Range.week, u.stats.range);
     try testing.expectEqual(Action.agents, u.key(.{ .codepoint = v.Key.left }, false));
-    try testing.expectEqual(Tab.agents, u.tab);
-    // r on Stats still cycles the range.
-    _ = u.key(.{ .codepoint = v.Key.right }, false);
-    try testing.expectEqual(Action.none, u.key(.{ .codepoint = 'r' }, false));
-    try testing.expectEqual(Range.week, u.range);
+    try testing.expectEqual(5, u.cursor().top);
+    _ = u.key(.{ .codepoint = '[' }, false);
+    try testing.expect(u.usage.mode == .session and u.cursor().top == 0);
+    try testing.expectEqual(Action.none, u.key(.{ .codepoint = 'q' }, true));
 }
 
 test "Agents on narrow panels drops children, then model, then turns; rows fit the width" {
@@ -568,7 +564,7 @@ test "Agents on narrow panels drops children, then model, then turns; rows fit t
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try ledger(a, tmp.dir);
-    var u: Usage = .{};
+    var u: Settings = .{ .tab = .usage };
     defer u.deinit();
     const full = try rowStarting(a, try agentsWindow(a, &u, tmp.dir, 61), "run ");
     try testing.expect(has(full, "children") and has(full, "model"));
@@ -594,7 +590,7 @@ test "Agents never cuts money; the total row sums turns" {
     try ledger(a, tmp.dir);
     const sub = "agents/" ++ parent_a;
     try rt.ledger.write(testing.io, try tmp.dir.realPathFileAlloc(testing.io, sub, a), worker(parent_a, "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", .exited, "gpt-6.2-sol", 9, 123_456_789, 987_654_321, 30));
-    var u: Usage = .{};
+    var u: Settings = .{ .tab = .usage };
     defer u.deinit();
     for ([_]u16{ 120, 80 }) |cols| {
         const w = try agentsWindow(a, &u, tmp.dir, cols);
@@ -607,7 +603,7 @@ test "Agents never cuts money; the total row sums turns" {
     }
 }
 
-test "Agents cuts a long CJK model name to the room left, keeping the column" {
+test "Agents wraps a long CJK model name within its column" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -616,12 +612,13 @@ test "Agents cuts a long CJK model name to the room left, keeping the column" {
     try ledger(a, tmp.dir);
     const sub = "agents/" ++ parent_a;
     try rt.ledger.write(testing.io, try tmp.dir.realPathFileAlloc(testing.io, sub, a), worker(parent_a, "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5", .running, "通义千问超长模型名称测试版本二〇二六年十二月发布", 1, 1_000, 0, 40));
-    var u: Usage = .{};
+    var u: Settings = .{ .tab = .usage };
     defer u.deinit();
     const w = try agentsWindow(a, &u, tmp.dir, 80);
     try testing.expect(has(try rowStarting(a, w, "run "), "model"));
     const row = try rowStarting(a, w, "e5e5e5");
-    try testing.expect(has(row, "通义千问") and has(row, kit.glyph.ellipsis ++ " ") and has(row, "$0.001"));
+    try testing.expect(has(try screenText(a, w), "十二月发布"));
+    try testing.expect(has(row, "通义千问") and has(row, "$0.001"));
     try testing.expect(has(try rowStarting(a, w, "9be4f2"), "gpt-6.3-astra"));
     for (0..w.height) |y| try testing.expect(theme.width(try rowText(a, w, @intCast(y))) <= w.width);
 }
@@ -635,7 +632,7 @@ test "Agents keeps money whole on the narrowest panels, dropping or cutting run 
     try ledger(a, tmp.dir);
     const sub = "agents/" ++ parent_a;
     try rt.ledger.write(testing.io, try tmp.dir.realPathFileAlloc(testing.io, sub, a), worker(parent_a, "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", .running, "gpt-6.2-sol", 9, 123_456_789, 0, 30));
-    var u: Usage = .{};
+    var u: Settings = .{ .tab = .usage };
     defer u.deinit();
     const wide = try agentsWindow(a, &u, tmp.dir, 29);
     const head = try rowStarting(a, wide, "run ");
@@ -646,4 +643,136 @@ test "Agents keeps money whole on the narrowest panels, dropping or cutting run 
     try testing.expect(has(try screenText(a, narrow), "  d4d" ++ kit.glyph.ellipsis ++ "  $123.456789"));
     try testing.expect(has(try screenText(a, narrow), "$123.747989"));
     for ([_]v.Window{ wide, narrow }) |w| for (0..w.height) |y| try testing.expect(theme.width(try rowText(a, w, @intCast(y))) <= w.width);
+}
+
+test "settings cell goldens at 120x40 and 60x20, all languages, both Usage views" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try ledger(a, tmp.dir);
+    var panel: Settings = .{ .tab = .usage };
+    defer panel.deinit();
+    _ = try agentsWindow(a, &panel, tmp.dir, 120);
+    _ = try statsWindow(a, 120, &panel);
+    const Golden = struct { lang: m.Language, tabs: []const u8, key: []const u8, servers: []const u8, modes: []const u8, machine: []const u8 };
+    for ([_]Golden{
+        .{ .lang = .en, .tabs = "  Status · Config · Usage · Stats", .key = "  Key              env DEMO_KEY", .servers = "  MCP servers      none", .modes = "  Session · Agents", .machine = "  this machine · all time" },
+        .{ .lang = .@"zh-TW", .tabs = "  狀態 · 設定 · 用量 · 統計", .key = "  金鑰          env DEMO_KEY", .servers = "  MCP 伺服器    無", .modes = "  工作階段 · 子代理程式", .machine = "  本機 · 全部" },
+        .{ .lang = .@"zh-CN", .tabs = "  状态 · 配置 · 用量 · 统计", .key = "  密钥        env DEMO_KEY", .servers = "  MCP 服务器  无", .modes = "  会话 · 子智能体", .machine = "  本机 · 全部" },
+    }) |gold| for ([_]u16{ 120, 60, 120 }) |cols| {
+        const win = try testWindow(a, cols, if (cols == 60) 20 else 40);
+        const input: Settings.Input = .{
+            .lang = gold.lang,
+            .version = "1.0",
+            .name = "工作",
+            .id = "id",
+            .cwd = "/tmp/demo",
+            .model = "m",
+            .effort = "high",
+            .status = .{ .provider = "Responses", .key_source = "env DEMO_KEY", .sources = "flag", .settings = &.{.{ .key = "context_window", .source = "flag" }} },
+            .meter = .{ .turn = 1, .cost_microusd = 20_000 },
+            .rows = &.{.{ .model = "m", .requests = 1, .priced = 1, .cost = 20_000 }},
+        };
+        for ([_]Tab{ .status, .config, .usage, .usage, .stats }, 0..) |tab, i| {
+            panel.tab = tab;
+            panel.usage.mode = if (i == 3) .agents else .session;
+            try panel.render(a, win, pal, input);
+            try testing.expectEqualStrings(gold.tabs, try rowText(a, win, 0));
+            try testing.expectEqualStrings("", try rowText(a, win, 1));
+            for (0..win.height) |y| {
+                const row = try rowText(a, win, @intCast(y));
+                try testing.expect(row.len == 0 or mem.startsWith(u8, row, "  "));
+                try testing.expect(theme.width(row) <= cols - 2 and !has(row, "\u{273b}"));
+            }
+            try testing.expectEqual(cols - 2, theme.width(try rowText(a, win, win.height - 1)));
+            switch (tab) {
+                .status => {
+                    try testing.expectEqualStrings(gold.key, try rowText(a, win, 9));
+                    try testing.expectEqualStrings(gold.servers, try rowText(a, win, 10));
+                },
+                .config => try testing.expectEqualStrings("  context_window  flag", try rowText(a, win, 3)),
+                .usage => {
+                    try testing.expectEqualStrings(gold.modes, try rowText(a, win, 2));
+                    try testing.expectEqualStrings("", try rowText(a, win, 3));
+                    try testing.expectEqualStrings("", try rowText(a, win, 6));
+                    const row = try rowStarting(a, win, if (i == 3) "77c0a1" else "m ");
+                    if (i == 3) {
+                        try testing.expect(has(row, "gpt-6.2-sol") and has(row, "$0.0812"));
+                        try testing.expect(mem.endsWith(u8, row, "$0.00"));
+                    } else {
+                        const expected = if (gold.lang == .en) "  m       0       0    0  $0.02" else "  m        0     0     0  $0.02";
+                        try testing.expectEqualStrings(expected, row);
+                    }
+                },
+                .stats => {
+                    try testing.expectEqualStrings(gold.machine, try rowText(a, win, 2));
+                    const row = try rowStarting(a, win, "gpt-");
+                    try testing.expect(!has(row, kit.glyph.ellipsis));
+                    try testing.expect(mem.endsWith(u8, row, "100%"));
+                },
+            }
+        }
+    };
+}
+
+test "Usage wraps long summaries between metrics at 60x20" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var panel: Settings = .{ .tab = .usage };
+    const w = try testWindow(a, 60, 20);
+    const cost = 1_234_567_890_123_456;
+    try panel.render(a, w, theme.palette(.main), .{
+        .meter = .{ .turn = 123456, .input = 100, .cached = 100, .cost_microusd = cost },
+        .rows = &.{.{ .model = "large", .requests = 123456, .priced = 123456, .cost = cost }},
+    });
+    try testing.expectEqualStrings("  cost $1234567890.123456 · cache hit 100%", try rowText(a, w, 5));
+    try testing.expectEqualStrings("  123456 requests", try rowText(a, w, 6));
+    try testing.expect(mem.endsWith(u8, try rowStarting(a, w, "large "), "  $1234567890.123456"));
+}
+
+test "Usage scrolls past wrapped rows at 60x20 without moving either tab bar" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var panel: Settings = .{ .tab = .usage };
+    const w = try testWindow(a, 60, 20);
+    var rows: [11]Row = @splat(.{ .model = "long-model-name-that-needs-another-line", .requests = 1, .priced = 1 });
+    rows[10].model = "last";
+    const input: Settings.Input = .{ .rows = &rows, .meter = .{ .turn = rows.len, .cost_microusd = 0 } };
+    try panel.render(a, w, theme.palette(.main), input);
+    try testing.expect(!has(try screenText(a, w), "  last "));
+    _ = panel.key(.{ .codepoint = v.Key.end }, false);
+    try panel.render(a, w, theme.palette(.main), input);
+    try testing.expectEqualStrings("  Session · Agents", try rowText(a, w, 2));
+    try testing.expectEqualStrings("", try rowText(a, w, 3));
+    try testing.expect(has(try rowText(a, w, 17), "line"));
+    try testing.expect(has(try rowText(a, w, 18), "  last "));
+    try testing.expect(has(try rowText(a, w, 19), "Esc close"));
+}
+
+test "Status sanitizes and wraps by grapheme, stacks at 20 and keeps the active tab at short heights" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    var panel: Settings = .{};
+    const input: Settings.Input = .{ .model = "\x1b[31m模型測試e\u{301}模型測試\x1b[0m" };
+    const w = try testWindow(a, 30, 20);
+    try panel.render(a, w, pal, input);
+    try testing.expectEqualStrings("  Model            模型測試e\u{301}", try rowText(a, w, 6));
+    try testing.expectEqualStrings("                   模型測試", try rowText(a, w, 7));
+    const stacked = try testWindow(a, 20, 30);
+    try panel.render(a, stacked, pal, input);
+    try testing.expectEqualStrings("  Model", try rowText(a, stacked, 10));
+    try testing.expectEqualStrings("  模型測試e\u{301}模型測", try rowText(a, stacked, 11));
+    for ([_]u16{ 1, 2, 3, 4, 8 }) |height| {
+        const small = try testWindow(a, 20, height);
+        panel.tab = .stats;
+        try panel.render(a, small, pal, input);
+        try testing.expectEqualStrings("  Stats", try rowText(a, small, 0));
+    }
 }

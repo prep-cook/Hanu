@@ -138,7 +138,9 @@ The meter and `/context` show `?` for unknown cost and `$0` for known zero. If t
 
 If a Kimi response omits `prompt_tokens_details.cache_write_tokens`, Hanu counts zero writes. Moonshot reports writes only for models that bill them, so if it ever drops the field after a real write, the shown cost is a lower bound. A hard cost cap still requires `price.cache_write` at startup.
 
-In the TUI, `/usage` (or `/cost`) opens a panel with three tabs; `←`/`→` or `Tab` switches between them and `↑`/`↓` scrolls. Session shows this session's cost, cache hit rate and tokens from the meter. Agents lists this session's workers from the same ledger as `hanu usage --agents`, with a total; `r` reads it again. Stats covers every session on this machine: a 52-week activity heatmap, then sessions, active days and per-model tokens, cost and share; `r` switches between all time, 7 days and 30 days. A model without a price shows `—` and a note to set one.
+In chat, `/status` shows the current session and key source. `/config` lists where each setting came from. `/usage` and `/cost` open Usage. Use `Tab` or `→` to cycle through Status, Config, Usage and Stats. `Shift+Tab` or `←` goes back. Scroll with `↑`/`↓` and close with `Esc`.
+
+In Usage, press `[` or `]` to switch between Session and Agents. Session shows this session's cost, cache hit rate and tokens from the meter. Agents lists this session's workers from the same ledger as `hanu usage --agents`, with a total; `r` reads it again. Stats covers every session on this machine: a 52-week activity heatmap, then sessions, active days and per-model tokens, cost and share; `r` switches between all time, 7 days and 30 days. A model without a price shows `—` and a note to set one.
 
 ## Themes
 
@@ -146,4 +148,4 @@ The TUI ships with four built-in themes: `main` (default), `moon`, `dawn` (Rosé
 
 ## Language
 
-The TUI's `/` popup and `/help` come in English, Traditional Chinese (Taiwan) and Simplified Chinese. Select one with `"language": "zh-TW"` (`en`, `zh-TW` or `zh-CN`) or `HANU_LANGUAGE`. Unset, Hanu follows the locale: `LC_ALL`, then `LC_MESSAGES`, then `LANG`. `zh_TW`, `zh_HK` and `zh_Hant` select Traditional Chinese, any other `zh` Simplified Chinese, anything else English. `hanu config show` reports that case with the source `locale`. Commands, keys and headless output stay English.
+The TUI's `/` popup, `/help` and settings panel come in English, Traditional Chinese (Taiwan) and Simplified Chinese. Select one with `"language": "zh-TW"` (`en`, `zh-TW` or `zh-CN`) or `HANU_LANGUAGE`. Unset, Hanu follows the locale: `LC_ALL`, then `LC_MESSAGES`, then `LANG`. `zh_TW`, `zh_HK` and `zh_Hant` select Traditional Chinese, any other `zh` Simplified Chinese, anything else English. `hanu config show` reports that case with the source `locale`. Commands, keys and headless output stay English.

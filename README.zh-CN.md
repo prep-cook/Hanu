@@ -24,6 +24,8 @@ export PATH="$PWD/zig-out/bin:$PATH"
 
 执行 `hanu status` 可查看[密钥来源](docs/zh/guide/configuration.md)，不会发送请求。环境变量中的非空密钥优先于匹配的已保存密钥。通过非回环 HTTP 发送密钥前 Hanu 会发出警告；访问远程网关请使用 HTTPS。
 
+在对话中，`/status` 显示当前会话和密钥来源，`/config` 列出各项配置的来源，`/usage` 显示本次会话的用量。在用量页按 `Tab` 查看本机统计，按 `Esc` 关闭面板。
+
 ```sh
 hanu                                    # 以默认 agent 角色启动 TUI，也可传一个首题参数
 hanu advisor                            # 以 Advisor 角色启动 TUI（读取 ~/.config/hanu/advisor.md，仅 Responses 支持后台任务）

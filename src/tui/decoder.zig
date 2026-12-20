@@ -107,9 +107,9 @@ pub const Decoder = struct {
             s.cpr_pending -= 1;
             return h.event(.{ .cursor_position = .{ .row = row - 1, .col = col - 1 } });
         }
-        // SS3 only carries keys; legacy Shift+Tab is the one unbound CSI key.
+        // SS3 only carries keys.
         if (b[1] == 'O' and b.len == 3 and mem.findScalar(u8, "ABCDHF", last) == null) return h.event(.unbound);
-        if (mem.eql(u8, b, "\x1b[Z")) return h.event(.unbound);
+        if (mem.eql(u8, b, "\x1b[Z")) return s.key(h, .{ .codepoint = v.Key.tab, .mods = .{ .shift = true } });
         if (b.len > 64 or (b[1] != 'O' and b[1] != '[') or mem.findScalar(u8, "ABCDHF~u", last) == null) return;
         for (b[2 .. b.len - 1]) |ch| if (!std.ascii.isDigit(ch) and ch != ';' and ch != ':') return;
         if (b[1] == 'O' and (b.len != 3 or last == '~' or last == 'u')) return;

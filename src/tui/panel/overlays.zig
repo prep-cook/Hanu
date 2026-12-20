@@ -17,7 +17,7 @@ const Archive = @import("pager.zig");
 const Progress = @import("progress.zig");
 const Ledger = @import("context.zig");
 const Sessions = @import("sessions.zig");
-const Usage = @import("usage.zig");
+const Settings = @import("settings.zig");
 const Picker = @import("picker.zig");
 const Call = Picker.Call;
 const TextViewer = @import("text_viewer.zig");
@@ -25,8 +25,8 @@ const ListCursor = @import("../list_cursor.zig");
 const Mouse = @import("../decoder.zig").Mouse;
 
 /// `session` is what /resume asks of the app; its text lives as long as the overlay.
-/// `agents`: /usage asks for this session's agent ledger.
-pub const Action = union(enum) { none, close, logs, pager, agents, rewind: m.NodeId, session: Sessions.Action };
+/// `agents` and `stats` request a reader after the view lock is released.
+pub const Action = union(enum) { none, close, logs, pager, agents, stats, rewind: m.NodeId, session: Sessions.Action };
 
 /// App lends the view under its mutex. Keep ordinals, never pointers into
 /// the growing transcript or copies of unselected logs.
@@ -40,12 +40,12 @@ pub const Overlay = union(enum) {
     transcript,
     progress: Progress,
     sessions: Sessions,
-    usage: Usage,
+    settings: Settings,
 
     pub fn deinit(o: *Overlay, a: A) void {
         switch (o.*) {
             inline .tree, .logs => |*p| p.deinit(a),
-            inline .sessions, .usage => |*p| p.deinit(),
+            inline .sessions, .settings => |*p| p.deinit(),
             .transcript, .progress => {},
             inline .context, .pager, .help, .command => |*p, tag| {
                 if (tag == .context) p.ledger.deinit();
@@ -61,7 +61,7 @@ pub const Overlay = union(enum) {
             .logs => |*p| p.call(ui),
             .pager => |*p| if (p.source == .call) p.source.call else null,
             .command => |*p| p.call,
-            .context, .tree, .help, .transcript, .progress, .sessions, .usage => null,
+            .context, .tree, .help, .transcript, .progress, .sessions, .settings => null,
         };
     }
 
@@ -98,7 +98,7 @@ pub const Overlay = union(enum) {
             .transcript => history.scroll(ui, by),
             .progress => |*p| p.list.scroll(by),
             .sessions => |*p| p.scroll(by),
-            .usage => {},
+            .settings => |*p| p.cursor().scroll(by),
             .context => |*p| if (p.ledger.open == .list) p.ledger.list.scroll(by) else try p.text.scroll(ui.a, null, by),
             .pager => |*p| try p.text.scroll(ui.a, if (p.archive) |*arc| arc else null, by),
             inline .help, .command => |*p| try p.text.scroll(ui.a, null, by),
@@ -113,7 +113,7 @@ pub const Overlay = union(enum) {
     pub fn mouse(o: *Overlay, ui: *View, event: Mouse) !bool {
         return switch (o.*) {
             .transcript => history.mouse(ui, event),
-            .progress, .sessions, .usage => false,
+            .progress, .sessions, .settings => false,
             .tree => |*p| p.picker.mouse(ui, event),
             .logs => |*p| blk: {
                 if (p.remap != null) {
@@ -132,10 +132,11 @@ pub const Overlay = union(enum) {
         switch (o.*) {
             .transcript => return viewerKey(ui, k, pasted),
             .progress => return progressKey(&o.progress, ui, k, pasted),
-            .usage => |*u| return switch (u.key(k, pasted)) {
+            .settings => |*u| return switch (u.key(k, pasted)) {
                 .none => .none,
                 .close => .close,
                 .agents => .agents,
+                .stats => .stats,
             },
             .sessions => |*c| return switch (try c.key(k, pasted)) {
                 .none => .none,
@@ -191,7 +192,18 @@ pub const Overlay = union(enum) {
             .transcript => try history.viewer(ui, frame, win),
             .progress => |*p| try p.render(frame, win, ui),
             .sessions => |*p| try p.render(frame, win, pal, ui.feedback.items),
-            .usage => |*p| try p.render(frame, win, pal, ui.budget.usage, ui.usage_rows.items),
+            .settings => |*p| try p.render(frame, win, pal, .{
+                .lang = ui.lang,
+                .status = ui.selection_info,
+                .version = ui.version,
+                .name = ui.session_name.items,
+                .id = ui.session_id,
+                .cwd = ui.cwd.items,
+                .model = ui.model,
+                .effort = ui.effort,
+                .meter = ui.budget.usage,
+                .rows = ui.usage_rows.items,
+            }),
             inline .logs, .tree => |*p| try Picker.render(p, ui, frame, win, pal),
             .context => |*p| switch (p.ledger.open) {
                 .list => try p.ledger.render(frame, win, pal, ui.feedback.items),

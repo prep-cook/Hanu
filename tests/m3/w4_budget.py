@@ -376,7 +376,7 @@ def resumed_costs():
             t.submit('second')
             t.submit('/usage', None)
             _, session = t.repaint(40, 112, lambda lines: any('2 requests' in line for line in lines))
-            os.write(t.fd, b'\t\t')  # past Agents to Stats
+            os.write(t.fd, b'\t')  # Usage to Stats
             _, stats = t.repaint(40, 114, lambda lines: any('active days' in line for line in lines))
             os.write(t.fd, b'q')
         turns = [n['kind']['model_turn'] for n in lab.cli('session', 'log', sid) if 'model_turn' in n['kind']]

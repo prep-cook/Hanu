@@ -108,7 +108,7 @@ pub fn Worker(comptime App: type) type {
 
         pub fn observe(ptr: *anyopaque, e: rt.Report) !void {
             const s: *App = @ptrCast(@alignCast(ptr));
-            // These replace the overlay: the /usage readers end first, before
+            // These replace the overlay: the settings readers end first, before
             // view.mutex, which they take to deliver.
             const replaces = switch (e) {
                 .inspect, .reconciled, .effects_resolved => true,
@@ -121,7 +121,7 @@ pub fn Worker(comptime App: type) type {
                 return s.wake();
             }
             if (replaces) {
-                s.usage_load.cancel(s.io);
+                s.stats_load.cancel(s.io);
                 s.agents_load.cancel(s.io);
             }
             const should_wake = blk: {

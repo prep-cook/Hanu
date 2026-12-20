@@ -111,28 +111,11 @@ fn status(init: std.process.Init, project: std.Io.Dir, flags: []const []const u8
     return 0;
 }
 
-fn providerName(cfg: config.Config) []const u8 {
-    return switch (cfg.api) {
-        .responses => "Responses",
-        .messages => "Messages",
-        .chat_completions => |profile| switch (profile) {
-            .deepseek => "DeepSeek",
-            .glm => "GLM",
-            .kimi => "Kimi",
-        },
-    };
-}
-
-/// Format the resolved selection for display without taking the key value.
+/// Format the same public fields as the running session, without a credential.
 pub fn selectionText(a: std.mem.Allocator, cfg: config.Config, source: config.auth.Source) ![]const u8 {
-    const name = providerName(cfg);
-    const label: []const u8 = switch (source) {
-        .none => "none",
-        .env => |variable| try a.print("env {f}", .{output.safe(variable)}),
-        .saved => try a.print("saved ({s})", .{name}),
-    };
+    const display = try agent.selection(a, cfg, source);
     return a.print("Model: {f}\nProvider: {s}\nEffort: {s}\nKey: {s}", .{
-        output.safe(cfg.settings.model), name, cfg.settings.reasoning_effort, label,
+        output.safe(cfg.settings.model), display.provider, cfg.settings.reasoning_effort, display.key_source,
     });
 }
 

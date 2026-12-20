@@ -47,6 +47,7 @@ request: u64 = 0,
 loan: ?[]u8 = null,
 received: usize = 0,
 decoder: framing.Decoder = .{},
+paste_overlay: ?u64 = null,
 worker: ?Io.Future(void) = null,
 /// When Progress or a live pager next reads the task window while idle.
 poll_at: i64 = 0,
@@ -67,11 +68,11 @@ git_probe: Io.Group = .init,
 opened: std.atomic.Value(u64) = .init(0),
 /// The directory this process was launched in.
 launch_dir: []const u8 = "",
-/// The /usage Stats tab being read.
-usage_load: Io.Group = .init,
-/// The /usage Agents tab being read.
+/// The Stats tab being read.
+stats_load: Io.Group = .init,
+/// The Agents ledger being read.
 agents_load: Io.Group = .init,
-/// Guards usage_load and agents_load, which the observer also cancels when
+/// Guards stats_load and agents_load, which the observer also cancels when
 /// it replaces the panel. Taken before view.mutex, never under it.
 readers: Io.Mutex = .init,
 opening: u8 = 0, // protected by view.mutex, like the corresponding feedback
@@ -153,9 +154,13 @@ pub fn event(s: *App, e: framing.Event) !void {
             defer s.view.mutex.unlock(s.io);
             s.loan = null;
             Worker.receiveEdit(s);
-            s.editor.startPaste();
+            s.paste_overlay = if (s.overlay != null) s.opened.load(.monotonic) else null;
+            if (s.paste_overlay == null) s.editor.startPaste();
         },
-        .paste_end => try s.editor.endPaste(s.a),
+        .paste_end => {
+            if (s.paste_overlay == null) try s.editor.endPaste(s.a);
+            s.paste_overlay = null;
+        },
         .cursor_position => |p| s.caret = .{ p.row, p.col },
         .query => {
             try s.view.mutex.lock(s.io);
@@ -175,12 +180,15 @@ pub fn event(s: *App, e: framing.Event) !void {
             defer if (!pressed) s.editor.interrupt();
             // Before any overlay: Ctrl+Z suspends from every view.
             if (!k.pasted and k.k.matches('z', .{ .ctrl = true })) return Terminal.pause(s);
+            var opening: u64 = undefined;
             var picked: ?Sessions.Action = null;
             var kept = std.heap.ArenaAllocator.init(s.a);
             defer kept.deinit();
             const modal: ?overlays.Action = blk: {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
+                // Outside Settings, backtab is unbound and only interrupts edit chains.
+                if (k.k.matchExact(v.Key.tab, .{ .shift = true }) and (s.overlay == null or s.overlay.? != .settings)) return;
                 try s.view.syncUi();
                 Worker.receiveEdit(s);
                 if (s.loan != null and !k.pasted and k.k.matchExact(v.Key.up, .{ .alt = true })) return;
@@ -190,6 +198,8 @@ pub fn event(s: *App, e: framing.Event) !void {
                 if (s.overlay == null or s.overlay.? != .transcript) s.view.ui.selection.clear();
                 // Dismiss transient hints with the next input, without an idle timer.
                 s.view.hint.clearRetainingCapacity();
+                opening = s.opened.load(.monotonic);
+                if (k.pasted and s.paste_overlay != null and s.paste_overlay.? != opening) return;
                 const o = if (s.overlay) |*o| o else {
                     if (!k.pasted and k.k.matches('p', .{ .ctrl = true })) {
                         _ = try Commands.openLog(s, .smart);
@@ -202,7 +212,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                     break :close .close;
                 };
                 switch (act) {
-                    .none, .agents => {},
+                    .none, .agents, .stats => {},
                     // The overlay owns the text; keep a copy past the lock.
                     .session => |asked| picked = try asked.copy(kept.allocator()),
                     .close, .rewind => s.closeOverlay(),
@@ -212,9 +222,10 @@ pub fn event(s: *App, e: framing.Event) !void {
                 break :blk act;
             };
             if (modal) |action| {
-                // A closed /usage panel leaves no read behind; joined outside the lock they take.
+                // A closed settings panel leaves no read behind; joined outside the lock they take.
                 if (action == .close) PanelIO.stopReaders(s);
-                if (action == .agents) PanelIO.readAgents(s);
+                if (action == .agents) PanelIO.readAgents(s, opening);
+                if (action == .stats) PanelIO.readStats(s, opening);
                 if (action == .rewind) _ = try Worker.ctl(s, .{ .rewind = action.rewind });
                 if (picked) |act| try PanelIO.sessionAction(s, act);
                 try Worker.askWindow(s, .ask);
@@ -415,7 +426,10 @@ pub fn loop(s: *App, initial: ?[]const u8) !void {
     }
 }
 
+pub const Status = @import("panel/status.zig");
+
 pub const Preferences = struct {
+    status: Status.Data = .{},
     started: ?*bool = null,
     theme: []const u8,
     language: m.Language,
@@ -520,6 +534,8 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
             .home_dir = prefs.home,
             .role = opts.identity.role,
             .version = @import("features").version,
+            .session_id = opts.session_id,
+            .selection_info = prefs.status,
             .model = opts.model,
             .effort = opts.reasoning_effort,
         },
@@ -566,6 +582,9 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     try taken.appendSlice(logs.allocator(), app.view.notices);
     try projection.restore(&app.view, &engine);
     app.view.session_dir = dir;
+    if (rt.inventory.readName(logs.allocator(), io, dir) catch null) |name| {
+        if (rt.inventory.validName(name)) try app.view.session_name.appendSlice(gpa, name);
+    }
     try PanelIO.readTodo(&app);
     // Seed once from the selected lineage, never on a later branch switch or rewind.
     for (app.view.blocks.items) |*b| if (b.kind == .user) try app.editor.remember(gpa, b.original_user orelse b.doc.text.items);
