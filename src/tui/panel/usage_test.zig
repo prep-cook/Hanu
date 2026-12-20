@@ -668,11 +668,11 @@ test "settings cell goldens at 120x40 and 60x20, all languages, both Usage views
     defer panel.deinit();
     _ = try agentsWindow(a, &panel, tmp.dir, 120);
     _ = try statsWindow(a, 120, &panel);
-    const Golden = struct { lang: m.Language, tabs: []const u8, key: []const u8, modes: []const u8, machine: []const u8 };
+    const Golden = struct { lang: m.Language, tabs: []const u8, key: []const u8, servers: []const u8, modes: []const u8, machine: []const u8 };
     for ([_]Golden{
-        .{ .lang = .en, .tabs = "  Status · Config · Usage · Stats", .key = "  Key              env DEMO_KEY", .modes = "  Session · Agents", .machine = "  this machine · all time" },
-        .{ .lang = .@"zh-TW", .tabs = "  狀態 · 設定 · 用量 · 統計", .key = "  金鑰          env DEMO_KEY", .modes = "  工作階段 · 子代理程式", .machine = "  本機 · 全部" },
-        .{ .lang = .@"zh-CN", .tabs = "  状态 · 配置 · 用量 · 统计", .key = "  密钥        env DEMO_KEY", .modes = "  会话 · 子智能体", .machine = "  本机 · 全部" },
+        .{ .lang = .en, .tabs = "  Status · Config · Usage · Stats", .key = "  Key              env DEMO_KEY", .servers = "  MCP servers      none", .modes = "  Session · Agents", .machine = "  this machine · all time" },
+        .{ .lang = .@"zh-TW", .tabs = "  狀態 · 設定 · 用量 · 統計", .key = "  金鑰          env DEMO_KEY", .servers = "  MCP 伺服器    無", .modes = "  工作階段 · 子代理程式", .machine = "  本機 · 全部" },
+        .{ .lang = .@"zh-CN", .tabs = "  状态 · 配置 · 用量 · 统计", .key = "  密钥        env DEMO_KEY", .servers = "  MCP 服务器  无", .modes = "  会话 · 子智能体", .machine = "  本机 · 全部" },
     }) |gold| for ([_]u16{ 120, 60, 120 }) |cols| {
         const win = try testWindow(a, cols, if (cols == 60) 20 else 40);
         const input: Settings.Input = .{
@@ -699,7 +699,10 @@ test "settings cell goldens at 120x40 and 60x20, all languages, both Usage views
             }
             try testing.expectEqual(cols - 2, theme.width(try rowText(a, win, win.height - 1)));
             switch (tab) {
-                .status => try testing.expectEqualStrings(gold.key, try rowText(a, win, 9)),
+                .status => {
+                    try testing.expectEqualStrings(gold.key, try rowText(a, win, 9));
+                    try testing.expectEqualStrings(gold.servers, try rowText(a, win, 10));
+                },
                 .config => try testing.expectEqualStrings("  context_window  flag", try rowText(a, win, 3)),
                 .usage => {
                     try testing.expectEqualStrings(gold.modes, try rowText(a, win, 1));

@@ -35,6 +35,7 @@ pub const strings: Strings = .{
         .tabs = .{ "Status", "Config", "Usage", "Stats" },
         .labels = .{ "Version", "Session name", "Session ID", "cwd", "Model", "Provider", "Effort", "Key", "MCP servers", "Setting sources" },
         .unnamed = "unnamed",
+        .none = "none",
         .setting = "Setting",
         .source = "Source",
         .switch_tab = "Tab/←/→ tabs",

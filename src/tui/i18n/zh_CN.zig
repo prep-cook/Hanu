@@ -35,6 +35,7 @@ pub const strings: Strings = .{
         .tabs = .{ "状态", "配置", "用量", "统计" },
         .labels = .{ "版本", "会话名称", "会话 ID", "工作目录", "模型", "提供商", "推理强度", "密钥", "MCP 服务器", "配置来源" },
         .unnamed = "未命名",
+        .none = "无",
         .setting = "配置项",
         .source = "来源",
         .switch_tab = "Tab/←/→ 切换标签页",

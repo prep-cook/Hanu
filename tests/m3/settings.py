@@ -37,7 +37,7 @@ def selection(lab, name, source):
         for label, value in expected.items():
             assert f'  {label:<17}{value}' in lines, lines
         assert '  Session name     unnamed' in lines
-        assert any('{"demo":{"transport":"stdio"}}' in line for line in lines)
+        assert '  MCP servers      demo, notes' in lines, lines
         assert term.osc('working') not in term.raw[at:]
         close(term)
     assert not lab.wires and lab.gets == lab.posts == 0
@@ -104,7 +104,7 @@ def main():
         config = pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'hanu'
         (config / 'models.json').write_text(json.dumps({'version': 1, 'models': {'fixture': {'api': 'responses'}}}))
         server = dict(transport='stdio', command='/bin/sh', args=['-c', 'touch /tmp/mcp-started', 'fixture-argument'])
-        (config / 'config.json').write_text(json.dumps(dict(base_url=lab.base_url, mcp_servers={'demo': server})))
+        (config / 'config.json').write_text(json.dumps(dict(base_url=lab.base_url, mcp_servers={'notes': server, 'demo': server})))
         live = os.environ.pop('HANU_API_KEY')
         selection(lab, 'none', 'none')
         credentials = pathlib.Path.home() / '.config/hanu/credentials'

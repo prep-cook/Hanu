@@ -32,6 +32,54 @@ pub fn selection(a: std.mem.Allocator, cfg: config.Config, source: config.auth.S
     return .{ .provider = name, .key_source = label };
 }
 
+fn runningStatus(arena: std.mem.Allocator, cfg: config.Config, source: config.auth.Source) !@import("tui").Status.Data {
+    const display = try selection(arena, cfg, source);
+    const settings = try arena.alloc(@import("tui").Status.Setting, config.keys.len);
+    var sources: std.ArrayList([]const u8) = .empty;
+    for (config.keys, cfg.settings.sources, settings) |key_info, winner, *row| {
+        row.* = .{ .key = key_info.name, .source = @tagName(winner) };
+        for (sources.items) |seen| {
+            if (std.mem.eql(u8, seen, row.source)) break;
+        } else try sources.append(arena, row.source);
+    }
+    const names = try arena.alloc([]const u8, cfg.settings.mcp_servers.len);
+    for (cfg.settings.mcp_servers, names) |server, *name| name.* = server.name;
+    return .{
+        .provider = display.provider,
+        .key_source = display.key_source,
+        .servers = try std.mem.join(arena, ", ", names),
+        .sources = try std.mem.join(arena, ", ", sources.items),
+        .settings = settings,
+    };
+}
+
+test "rendered Status rows show the key source without a single credential byte" {
+    if (!@import("features").tui) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    // Every byte is distinct from the labels and public values in this fixture.
+    const key = "!@#$%^&*~";
+    try env.put("HANU_API_KEY", key);
+    const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run);
+    const credential = try config.auth.load(a, t.io, cfg, &env);
+    try t.expectEqualStrings(key, credential.key);
+    const status = try runningStatus(a, cfg, credential.source);
+    const rows = try @import("tui").Status.lines(a, 56, .{ .status = status, .model = cfg.settings.model });
+    var found_source = false;
+    for (rows) |row| {
+        for (row) |part| {
+            try t.expect(std.mem.findAny(u8, part.text, key) == null);
+            if (std.mem.eql(u8, part.text, "env HANU_API_KEY")) found_source = true;
+        }
+    }
+    try t.expect(found_source);
+}
+
 pub fn enter(init: std.process.Init, parsed: cli.Args, path: []const u8, out: *std.Io.Writer) !?u8 {
     const arena = init.arena.allocator();
     // Everything below (config, prompt, sessions, bash) starts from this directory.
@@ -217,23 +265,8 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
     if (has_tui and interactive) {
         const cache_dir = try cfg.openCacheDir(init.io);
         defer if (cache_dir) |cache| cache.close(init.io);
-        const display = try selection(arena, cfg, credential.source);
-        const settings = try arena.alloc(@import("tui").Setting, config.keys.len);
-        var sources: std.ArrayList([]const u8) = .empty;
-        for (config.keys, cfg.settings.sources, settings) |key_info, winner, *row| {
-            row.* = .{ .key = key_info.name, .source = @tagName(winner) };
-            for (sources.items) |seen| {
-                if (std.mem.eql(u8, seen, row.source)) break;
-            } else try sources.append(arena, row.source);
-        }
         const code = try @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{
-            .status = .{
-                .provider = display.provider,
-                .key_source = display.key_source,
-                .servers = try config.mcp.summary(arena, cfg.settings.mcp_servers),
-                .sources = try std.mem.join(arena, ", ", sources.items),
-                .settings = settings,
-            },
+            .status = try runningStatus(arena, cfg, credential.source),
             .theme = cfg.settings.theme,
             .language = cfg.settings.language.?,
             .started = &launch.started,

@@ -140,7 +140,7 @@ pub fn render(s: *Settings, a: std.mem.Allocator, win: v.Window, pal: *const the
 fn layout(s: *const Settings, a: std.mem.Allocator, width: u16, input: Input) ![]const report.Line {
     const words = &i18n.of(input.lang).settings;
     return switch (s.tab) {
-        .status => try Status.lines(a, width, words, input),
+        .status => try Status.lines(a, width, input),
         .config => try Config.lines(a, width, words, input.status.settings),
         .usage => switch (s.usage.mode) {
             .session => try Usage.sessionLines(a, width, input.meter, input.rows, words),

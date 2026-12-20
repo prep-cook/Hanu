@@ -92,6 +92,7 @@ pub const Settings = struct {
     tabs: [4][]const u8,
     labels: [10][]const u8,
     unnamed: []const u8,
+    none: []const u8,
     setting: []const u8,
     source: []const u8,
     switch_tab: []const u8,

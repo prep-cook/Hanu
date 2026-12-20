@@ -426,10 +426,10 @@ pub fn loop(s: *App, initial: ?[]const u8) !void {
     }
 }
 
-pub const Setting = @import("panel/status.zig").Setting;
+pub const Status = @import("panel/status.zig");
 
 pub const Preferences = struct {
-    status: @import("panel/status.zig").Data = .{},
+    status: Status.Data = .{},
     started: ?*bool = null,
     theme: []const u8,
     language: m.Language,
