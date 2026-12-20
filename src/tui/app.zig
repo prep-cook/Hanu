@@ -342,7 +342,15 @@ pub fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     // A purely decorative repaint must leave a quiet interval for hc's input-settle gate.
     // Keyboard, resize and phase changes wake poll without waiting for this timeout.
     s.poll_wait = false;
-    if (s.view.status == .working) return if (s.view.reduced_motion) 1000 else View.frame_ms;
+    if (s.view.status == .working) {
+        const overlay = s.overlay orelse return if (s.view.reduced_motion) 1000 else View.frame_ms;
+        // A final delta inside the worker's coalescing window sends no wake.
+        // Flush it once in viewers that show the stream, without running the spinner.
+        if (overlay == .transcript or overlay == .logs) {
+            const left = s.next_stream_frame - Io.Clock.awake.now(s.io).toMilliseconds();
+            if (left > 0) return @intCast(left);
+        }
+    }
     // Progress and a running task's pager keep their clocks, facts and
     // followed output live while idle too.
     s.poll_wait = Worker.watching(s);
@@ -551,7 +559,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
             .lang = prefs.language,
             .tmux = base.get("TMUX") != null,
             .zone = if (zone) |*z| z else null,
-            .twelve_hour = Turn.timeLocale(base),
+            .twelve_hour = Turn.timeLocale(gpa, io, base),
             .reduced_motion = if (base.get("NO_MOTION")) |value| value.len != 0 else false,
             .home_dir = prefs.home,
             .role = opts.identity.role,

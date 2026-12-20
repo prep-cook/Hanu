@@ -702,7 +702,7 @@ test "done projects exit counts into the turn summary without rewriting the wire
             return if (b.kind == .summary) b.doc.text.items else "";
         }
     }.text;
-    try t.expect(mem.endsWith(u8, last(&view), " · 1 exit≠0"));
+    try t.expect(mem.endsWith(u8, last(&view), " · 1 call · 1 exit≠0"));
     try t.expect(mem.find(u8, try rowText(a, w, 2), "1 exit≠0") != null);
     try t.expectEqual(view.palette().muted, w.readCell(2, 2).?.style.fg);
     try projection.update(&view, .{ .user = "new" });
@@ -1017,7 +1017,7 @@ test "narrow status drops the timer first, then clips from the right" {
     const tick = view.began + 12000;
     try chrome.statusLine(&view, a, w, 0, tick, .{});
     const wide = try rowText(a, w, 0);
-    const tail = "↓ 1.2k tokens · thinking with high effort) · esc to interrupt";
+    const tail = "↓ ~1.2k tokens · thinking with high effort) · esc to interrupt";
     try t.expect(mem.endsWith(u8, wide, "… (12s · " ++ tail));
     const short = theme.strip(w, 0, theme.width(wide) - 1);
     try chrome.statusLine(&view, a, short, 1, tick, .{});
@@ -1025,7 +1025,7 @@ test "narrow status drops the timer first, then clips from the right" {
     const narrow = theme.strip(w, 0, 60);
     try chrome.statusLine(&view, a, narrow, 2, tick, .{});
     const cut = try rowText(a, narrow, 2);
-    try t.expect(mem.find(u8, cut, "… (↓ 1.2k tokens · thinking with high effort)") != null);
+    try t.expect(mem.find(u8, cut, "… (↓ ~1.2k tokens · thinking with high effort)") != null);
     try t.expect(theme.width(cut) == 60 and mem.endsWith(u8, cut, "…"));
     try projection.update(&view, .{ .text = "ok" });
     try chrome.statusLine(&view, a, w, 3, tick, .{});
@@ -1046,11 +1046,11 @@ test "live estimates yield to each measured response, without carrying usage int
     view.turn.thinking_since = view.now() - 3100;
     try projection.update(&view, .{ .reasoning_done = "abcdefgh" });
     try chrome.statusLine(&view, a, w, 0, view.began + 4000, .{});
-    try t.expect(mem.find(u8, try rowText(a, w, 0), "(↓ 2 tokens · thought for 3s)") != null);
+    try t.expect(mem.find(u8, try rowText(a, w, 0), "(↓ ~2 tokens · thought for 3s)") != null);
     try projection.update(&view, .{ .budget = .{ .usage = .{ .turn = 5, .output = 600 } } });
     try projection.update(&view, .{ .text = "next" });
     try chrome.statusLine(&view, a, w, 1, view.began + 5000, .{});
-    try t.expect(mem.find(u8, try rowText(a, w, 1), "(5s · ↓ 101 tokens · thought for 3s)") != null);
+    try t.expect(mem.find(u8, try rowText(a, w, 1), "(5s · ↓ ~101 tokens · thought for 3s)") != null);
     try projection.update(&view, .{ .budget = .{ .usage = .{ .turn = 6, .output = 1700 } } });
     try projection.update(&view, .{ .bg_count = 2 });
     try projection.update(&view, .{ .status = .{ .done = .{} } });
@@ -1060,6 +1060,44 @@ test "live estimates yield to each measured response, without carrying usage int
     try projection.update(&view, .{ .status = .{ .working = .{} } });
     try chrome.statusLine(&view, a, w, 2, view.began, .{});
     try t.expect(mem.endsWith(u8, try rowText(a, w, 2), "… (↓ 0 tokens) · esc to interrupt"));
+}
+
+test "unmeasured Chat output stays estimated across commits, even with measured siblings" {
+    const t = std.testing;
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "high" };
+    defer view.deinit();
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .text = "abcdefgh" });
+    try projection.update(&view, .{ .budget = view.budget.measured(.{}) });
+    try projection.update(&view, .{ .answer = "abcdefgh" });
+    try projection.update(&view, .{ .status = .{ .done = .{} } });
+    try t.expect(mem.endsWith(u8, view.blocks.items[view.blocks.items.len - 1].doc.text.items, " · ~2 tokens"));
+    try t.expectEqual(0, view.budget.usage.output);
+
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .reasoning = "why" });
+    try projection.update(&view, .{ .budget = view.budget.measured(.{}) });
+    try projection.update(&view, .{ .text = "ok" });
+    try projection.update(&view, .{ .budget = view.budget.measured(.{ .output = 9 }) });
+    try projection.update(&view, .{ .status = .{ .done = .{} } });
+    try t.expect(mem.endsWith(u8, view.blocks.items[view.blocks.items.len - 1].doc.text.items, " · ~10 tokens"));
+}
+
+test "turn summaries count every call even for repeated reads and pluralize timeouts" {
+    const t = std.testing;
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "high" };
+    defer view.deinit();
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    for ([_][]const u8{ "a", "b" }) |id| {
+        try projection.update(&view, .{ .tool_call = .{ .call_id = id, .args = .{ .command = "cat same" } } });
+        try projection.update(&view, .{ .tool_summary = .{ .id = id, .output = "", .code = null, .timed_out = true, .failed = true, .bytes = 0, .ms = 1 } });
+    }
+    try projection.update(&view, .{ .status = .{ .done = .{} } });
+    try t.expect(mem.endsWith(u8, view.blocks.items[view.blocks.items.len - 1].doc.text.items, " · 2 calls · 2 timeouts"));
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .tool_summary = .{ .id = "c", .output = "", .code = null, .timed_out = true, .failed = true, .bytes = 0, .ms = 1 } });
+    try projection.update(&view, .{ .status = .{ .done = .{} } });
+    try t.expect(mem.endsWith(u8, view.blocks.items[view.blocks.items.len - 1].doc.text.items, " · 1 call · 1 timeout"));
 }
 
 test "working and retry breathe one cell per frame and static states do not animate" {

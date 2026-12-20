@@ -293,10 +293,13 @@ pub fn update(s: *View, e: rt.Report) !void {
                     const n = issues.get(issue);
                     if (n == 0) continue;
                     const label = switch (issue) {
+                        .timed_out => if (n == 1) words.timed_out else words.timeouts,
                         inline else => |tag| @field(words, @tagName(tag)),
                     };
                     if (s.done_msg.items.len != 0) try s.done_msg.appendSlice(s.a, kit.glyph.sep);
-                    try s.done_msg.print(s.a, "{d} {s}", .{ n, label });
+                    const issue_text = try Turn.counted(s.a, label, n);
+                    defer s.a.free(issue_text);
+                    try s.done_msg.appendSlice(s.a, issue_text);
                 }
                 try turnSummary(s);
             }
@@ -354,7 +357,7 @@ pub fn update(s: *View, e: rt.Report) !void {
             s.turn.stopThinking(b.since);
             // The synchronous dispatch observer can see the provider measurement
             // before publication. Keep it out of the committed context budget.
-            if (s.owner) |r| s.turn.measured = r.budget.last_out;
+            if (s.owner) |r| s.turn.measured = r.budget.last_out orelse 0;
             s.running = s.calls.items[b.ordinal - 1];
         },
         .tool_preview => |preview| {
@@ -389,8 +392,7 @@ pub fn update(s: *View, e: rt.Report) !void {
         .tool_finished => {},
         .budget => |budget| {
             if (s.status == .working and budget.usage.turn > s.budget.usage.turn) {
-                s.turn.committed +|= budget.usage.output -| s.budget.usage.output;
-                s.turn.resetResponse();
+                s.turn.commitResponse(budget.usage.output -| s.budget.usage.output);
             }
             s.budget = budget;
             s.batch_start = s.calls.items.len;
@@ -435,7 +437,7 @@ fn turnSummary(s: *View) !void {
     const a = ar.allocator();
     var text: std.ArrayList(u8) = .empty;
     const words = &i18n.of(s.lang).turn;
-    const elapsed = try Turn.duration(a, @intCast(@max(0, s.now() - s.began)));
+    const elapsed = try Turn.duration(a, @intCast(@max(0, s.now() - s.began)), words);
     const now = @divFloor(std.Io.Clock.real.now(s.io).toMilliseconds(), 1000);
     const time = try Turn.clock(a, Turn.localTime(s.zone, now), s.twelve_hour, words);
     try text.print(a, kit.glyph.assistant ++ " {s} · {s} · {s}", .{
@@ -443,9 +445,14 @@ fn turnSummary(s: *View) !void {
         try Turn.substitute(a, words.done, time),
         try s.turn.tokens(a, words),
     });
+    const calls = s.calls.items.len -| s.turn_start;
+    if (calls != 0) {
+        const label = if (calls == 1) words.call else words.calls;
+        try text.print(a, " · {s}", .{try Turn.counted(a, label, calls)});
+    }
     if (s.bg_count != 0) {
         const tasks_left = if (s.bg_count == 1) words.task else words.tasks;
-        try text.print(a, " · {s}", .{try Turn.substitute(a, tasks_left, try a.print("{d}", .{s.bg_count}))});
+        try text.print(a, " · {s}", .{try Turn.counted(a, tasks_left, s.bg_count)});
     }
     if (s.done_msg.items.len != 0) try text.print(a, " · {s}", .{s.done_msg.items});
     _ = try s.block(.summary, text.items, false);

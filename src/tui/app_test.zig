@@ -589,7 +589,7 @@ test "wheel and keyboard close the pager on a short archive read" {
     }
 }
 
-test "draw schedules a poll timeout only while working" {
+test "draw schedules frames only for visible work and keeps the separate Progress clock" {
     const t = std.testing;
     var env = std.process.Environ.Map.init(t.allocator);
     defer env.deinit();
@@ -649,6 +649,26 @@ test "draw schedules a poll timeout only while working" {
         try t.expect(app.view.pending.items.len == 0);
         try t.expectEqual(0, try posix.poll(&poll, 0));
     }
+    app.view.reduced_motion = false;
+    try projection.update(&app.view, .{ .status = .{ .working = .{} } });
+    app.next_stream_frame = Io.Clock.awake.now(app.io).toMilliseconds() + 1000;
+    for ([_]overlays.Overlay{ .{ .help = .{} }, .{ .pager = .{} } }) |overlay| {
+        app.overlay = overlay;
+        defer app.closeOverlay();
+        try t.expectEqual(@as(i32, -1), try app.draw(&frame));
+    }
+    app.overlay = overlays.transcript(&app.view);
+    const settle = try app.draw(&frame);
+    try t.expect(settle > View.frame_ms and settle <= 1000);
+    app.next_stream_frame = 0;
+    try t.expectEqual(@as(i32, -1), try app.draw(&frame));
+    app.closeOverlay();
+    app.overlay = overlays.progressView(&app.view);
+    const busy = try app.draw(&frame);
+    try t.expect(app.poll_wait and busy > View.frame_ms and busy <= 1000);
+    app.closeOverlay();
+    try t.expectEqual(View.frame_ms, try app.draw(&frame));
+    try projection.update(&app.view, .{ .status = .idle });
     // Ctrl+T Progress keeps a slow clock while idle, for its elapsed times and follow view.
     app.overlay = overlays.progressView(&app.view);
     const slow = try app.draw(&frame);

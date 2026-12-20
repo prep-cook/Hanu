@@ -26,6 +26,7 @@
 | L1 `exec/sink` | 前台缓冲区，非进程 RSS | 固定 `48 KiB` = `4 KiB` head + `12 KiB` tail + `32 KiB` 预览环 | 超过 `16 KiB` 或 `200` 行时尝试归档原始字节。邮箱的 UTF-8 预览副本另计。 |
 | L1 `exec/archive` | 每个任务一个写线程 | 读取缓冲区 `16 KiB`。单任务默认上限 `5 GiB`，所有运行中任务合计默认上限 `20 GiB`。 | 计入预留空间和已保存字节，不计历史文件。 |
 | L1 `exec/bash` | 超时 / 候选 `env_delta` | 默认 `120 s`，最大 `86400 s` / `64 KiB`、`512` 项 | 超时或取消时：`SIGTERM(-pgid) -> 2s -> SIGKILL(-pgid) -> waitpid`。溢出 delta 整份丢弃，并保留上一份快照。 |
+| L3 `tui` | 启动时读取时钟格式 | 查询一次 `/usr/bin/locale t_fmt`，读取超时为 `200 ms`，stdout 和 stderr 各限 `1 KiB` | 查询失败时使用 24 小时制。绘制时不查询。 |
 | L3 `mcp` | 格式化 stdout | `4 MiB` | 先缓冲再打印。拒绝溢出，不输出残缺 JSON。SIGINT 和 SIGTERM 触发清理。 |
 | L3 config | `mcp_servers` | 每个配置文件 `64 KiB`，`16` 个服务 | 要求名称唯一并匹配 `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`。在联系服务前拒绝无效定义。 |
 | L1 `mcp` | 参数 / 单行 / 命令 stdout / 嵌套 / 列表 | `64 KiB` / `1 MiB` / `4 MiB` / `128` 层 / `32` 页和 `256` 个工具 | 拒绝溢出、无效 UTF-8 和格式错误的 base64。绝不截断 JSON。 |

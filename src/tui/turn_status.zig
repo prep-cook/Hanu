@@ -10,9 +10,9 @@ const Words = i18n.Strings.Turn;
 const Turn = @This();
 
 verb: usize = 0,
-committed: u64 = 0,
+committed: Count = .{},
 streamed_bytes: u64 = 0,
-measured: ?u64 = null,
+measured: u64 = 0,
 thinking_since: ?i64 = null,
 thought_ms: ?u64 = null,
 
@@ -29,7 +29,7 @@ pub fn stopThinking(t: *Turn, now: i64) void {
 
 pub fn resetResponse(t: *Turn) void {
     t.streamed_bytes = 0;
-    t.measured = null;
+    t.measured = 0;
     t.thinking_since = null;
 }
 
@@ -37,57 +37,91 @@ pub fn substitute(a: A, pattern: Text, value: Text) !Text {
     return std.mem.replaceOwned(u8, a, pattern, "N", value);
 }
 
-pub fn tokens(t: Turn, a: A, words: *const Words) !Text {
-    // Estimate only the unmeasured stream. Never add the provider count to its estimate.
-    const n = t.committed +| (t.measured orelse (t.streamed_bytes +| 3) / 4);
-    return substitute(a, if (n == 1) words.token else words.tokens, try cells.tokens(a, n));
+pub fn counted(a: A, pattern: Text, n: u64) !Text {
+    var buf: [20]u8 = undefined;
+    return substitute(a, pattern, try std.fmt.bufPrint(&buf, "{d}", .{n}));
 }
 
-pub fn duration(a: A, ms: u64) !Text {
-    if (ms < 1000) return cells.secs(a, ms);
+const Count = struct { value: u64 = 0, estimated: bool = false };
+
+fn total(t: Turn, output: u64) Count {
+    // Chat commits an empty usage snapshot when the provider supplies no valid counts.
+    const estimate = output == 0 and t.streamed_bytes != 0;
+    return .{
+        .value = t.committed.value +| if (estimate) (t.streamed_bytes +| 3) / 4 else output,
+        .estimated = t.committed.estimated or estimate,
+    };
+}
+
+pub fn commitResponse(t: *Turn, output: u64) void {
+    t.committed = t.total(output);
+    t.resetResponse();
+}
+
+pub fn tokens(t: Turn, a: A, words: *const Words) !Text {
+    const count = t.total(t.measured);
+    const n = try cells.tokens(a, count.value);
+    const value = if (count.estimated) try a.print("~{s}", .{n}) else n;
+    return substitute(a, if (count.value == 1) words.token else words.tokens, value);
+}
+
+pub fn duration(a: A, ms: u64, words: *const Words) !Text {
     const seconds = ms / 1000;
-    if (seconds < 60) return a.print("{d}s", .{seconds});
-    return a.print("{d}m {d}s", .{ seconds / 60, seconds % 60 });
+    if (ms < 1000) return substitute(a, words.seconds, try a.print("0.{d}", .{ms / 100}));
+    const secs = try counted(a, words.seconds, seconds % 60);
+    if (seconds < 60) return secs;
+    const mins = try counted(a, words.minutes, seconds / 60);
+    return a.print("{s} {s}", .{ mins, secs });
 }
 
 pub fn detail(t: Turn, a: A, words: *const Words, effort: Text, elapsed: u64, room: u16) !Text {
     const thought = if (t.thinking_since != null)
         try substitute(a, words.thinking, effort)
     else if (t.thought_ms) |ms|
-        try substitute(a, words.thought, try a.print("{d}s", .{ms / 1000}))
+        try substitute(a, words.thought, try duration(a, ms, words))
     else
         "";
     const tail = try a.print("↓ {s}{s}{s})" ++ kit.glyph.sep ++ "{s}", .{ try t.tokens(a, words), if (thought.len == 0) "" else kit.glyph.sep, thought, words.interrupt });
     if (elapsed >= 5000) {
-        const timer = try duration(a, elapsed);
+        const timer = try duration(a, elapsed, words);
         if (theme.width(timer) +| 5 +| theme.width(tail) <= room) return a.print(" ({s}" ++ kit.glyph.sep ++ "{s}", .{ timer, tail });
     }
     return a.print(" ({s}", .{tail});
 }
 
-pub fn timeLocale(env: *const std.process.Environ.Map) bool {
+pub fn timeLocale(a: A, io: std.Io, env: *const std.process.Environ.Map) bool {
     for ([_]Text{ "LC_ALL", "LC_TIME", "LANG" }) |key| {
         const locale = env.get(key) orelse continue;
-        if (locale.len != 0) return twelveHour(locale);
+        if (locale.len != 0) return twelveHour(a, io, locale) catch false;
     }
     return false;
 }
 
-fn twelveHour(locale: Text) bool {
-    // Use the locale territory even on hosts without installed locale data.
-    var parts = std.mem.tokenizeAny(u8, std.mem.sliceTo(std.mem.sliceTo(locale, '.'), '@'), "_-");
-    const lang = parts.next() orelse return false;
-    var territory = parts.next() orelse return std.ascii.eqlIgnoreCase(lang, "en");
-    if (territory.len == 4) territory = parts.next() orelse return std.ascii.eqlIgnoreCase(territory, "Hant");
-    if (std.ascii.eqlIgnoreCase(lang, "fr") and std.ascii.eqlIgnoreCase(territory, "CA")) return false;
-    // Territories that normally use a 12-hour short time (CLDR).
-    const regions = "AE AG AL AS AU BB BD BH BM BN BO BS BT CA CO CR CU CY DJ DM DO DZ EC EG EH ER ET " ++
-        "FJ FM GD GH GM GR GT GU GY HK HN IN IQ JM JO KH KI KN KP KR KW KY LB LC LR LS LY MH MO MP MR MW " ++
-        "MX MY NA NI NZ OM PA PE PG PH PK PR PS PW QA SA SB SD SG SL SO SS SV SY SZ TC TD TN TO TT TW UM " ++
-        "US VC VE VG VI VU WS YE";
-    var it = std.mem.tokenizeScalar(u8, regions, ' ');
-    while (it.next()) |region| {
-        if (std.ascii.eqlIgnoreCase(territory, region)) return true;
+// The static Linux build has no libc. Ask the system for T_FMT once at startup.
+fn twelveHour(a: A, io: std.Io, locale: Text) !bool {
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("LC_ALL", locale);
+    const result = try std.process.run(a, io, .{
+        .argv = &.{ "/usr/bin/locale", "t_fmt" },
+        .environ_map = &env,
+        .stdout_limit = .limited(1024),
+        .stderr_limit = .limited(1024),
+        .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(200) } },
+    });
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    if (!result.term.success() or result.stderr.len != 0 or result.stdout.len == 0) return error.LocaleUnavailable;
+    return twelveHourFormat(result.stdout);
+}
+
+fn twelveHourFormat(format: Text) bool {
+    var rest = format;
+    while (std.mem.findScalar(u8, rest, '%')) |i| {
+        rest = std.mem.trimStart(u8, rest[i + 1 ..], "-_0EO");
+        if (rest.len == 0) break;
+        if (std.mem.findScalar(u8, "rIlpP", rest[0]) != null) return true;
+        rest = rest[1..];
     }
     return false;
 }
@@ -141,29 +175,55 @@ test "turn duration and local clock boundaries" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
+    const en = &i18n.of(.en).turn;
     for ([_]u64{ 500, 12000, 65000 }, [_][]const u8{ "0.5s", "12s", "1m 5s" }) |ms, want| {
-        try t.expectEqualStrings(want, try duration(a, ms));
+        try t.expectEqualStrings(want, try duration(a, ms, en));
     }
     const pm = 23 * 3600 + 9 * 60;
-    const en = &i18n.of(.en).turn;
-    try t.expectEqualStrings("11:09 PM", try clock(a, pm, twelveHour("en_US.UTF-8"), en));
-    try t.expectEqualStrings("23:09", try clock(a, pm, twelveHour("en_GB.UTF-8"), en));
+    try t.expectEqualStrings("11:09 PM", try clock(a, pm, true, en));
+    try t.expectEqualStrings("23:09", try clock(a, pm, false, en));
     try t.expectEqualStrings("00:09", try clock(a, 540, false, en));
     try t.expectEqualStrings("12:00 AM", try clock(a, 0, true, en));
     try t.expectEqualStrings("12:00 PM", try clock(a, 43200, true, en));
-    try t.expectEqualStrings("下午 11:09", try clock(a, pm, twelveHour("zh_TW"), &i18n.of(.@"zh-TW").turn));
-    try t.expectEqualStrings("23:09", try clock(a, pm, twelveHour("zh_CN"), &i18n.of(.@"zh-CN").turn));
+    try t.expectEqualStrings("下午 11:09", try clock(a, pm, true, &i18n.of(.@"zh-TW").turn));
+    try t.expectEqualStrings("23:09", try clock(a, pm, false, &i18n.of(.@"zh-CN").turn));
 }
 
-test "LC_ALL overrides LC_TIME, which overrides LANG independently of message language" {
+test "T_FMT uses a 12-hour directive or a period marker" {
+    const t = std.testing;
+    for ([_]Text{ "%r", "%I:%M:%S %p", "%p %l:%M", "%OI:%M" }) |fmt| try t.expect(twelveHourFormat(fmt));
+    for ([_]Text{ "%T", "%H:%M:%S", "%%r", "" }) |fmt| try t.expect(!twelveHourFormat(fmt));
+}
+
+test "installed US and Australian clock formats follow LC_ALL, LC_TIME, then LANG" {
     const t = std.testing;
     var env = std.process.Environ.Map.init(t.allocator);
     defer env.deinit();
     try env.put("LANG", "en_US.UTF-8");
     try env.put("LC_MESSAGES", "zh_CN");
-    try t.expect(timeLocale(&env));
-    try env.put("LC_TIME", "en_GB");
-    try t.expect(!timeLocale(&env));
-    try env.put("LC_ALL", "zh-Hant-TW");
-    try t.expect(timeLocale(&env));
+    try env.put("LC_ALL", "missing_LOCALE");
+    try t.expect(!timeLocale(t.allocator, t.io, &env));
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    _ = twelveHour(t.allocator, t.io, "en_US.UTF-8") catch return error.SkipZigTest;
+    _ = twelveHour(t.allocator, t.io, "en_AU.UTF-8") catch return error.SkipZigTest;
+    try env.put("LC_ALL", "");
+    try t.expect(timeLocale(t.allocator, t.io, &env));
+    try env.put("LC_TIME", "en_AU.UTF-8");
+    try t.expect(!timeLocale(t.allocator, t.io, &env));
+    try env.put("LC_ALL", "en_US.UTF-8");
+    try t.expect(timeLocale(t.allocator, t.io, &env));
+}
+
+test "Chinese duration precedes the local completion time" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]i18n.Language{ .@"zh-TW", .@"zh-CN" }, [_]Text{ "燜煮了 5 秒", "焖煮了 5 秒" }) |lang, want| {
+        const words = &i18n.of(lang).turn;
+        try t.expectEqualStrings("1 分 5 秒", try duration(a, 65000, words));
+        try t.expectEqualStrings("0.5 秒", try duration(a, 500, words));
+        try t.expectEqualStrings(want, try substitute(a, words.past[6], try duration(a, 5000, words)));
+        try t.expectEqualStrings("上午 10:06 完成", try substitute(a, words.done, try clock(a, 36360, true, words)));
+    }
 }
