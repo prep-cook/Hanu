@@ -2219,9 +2219,9 @@ test "calls with no text between them fold into one line; thinking stays inside,
     try t.expect(rowOf(before, "Thought") != null and rowOf(before, "Bash") == null and rowOf(before, "Ran") == null);
     try t.expect(!transcript.committing(&view));
     try projection.update(&view, .{ .text = "Built with one error." });
-    const rows = try committedRows(a, &view, 60);
+    const rows = try committedRows(a, &view, 100);
     const want = [_][]const u8{
-        "● Ran 3 shell commands · 1 failed (ctrl+o to expand)",
+        "● Searched 1 time, ran 2 shell commands · 1 failed (ctrl+o to expand)",
         "  ⎿  $ make · exit 2",
         "     … +2 earlier lines (ctrl+o to expand)",
         "     e3",
@@ -2912,4 +2912,28 @@ test "popup, picker, Ctrl+O viewer and dock share hints, selection and header" {
         };
     }
     try t.expectEqual(2, found);
+}
+
+test "only the final group reports edits from a complete turn files record" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    for ([_]bool{ false, true }, 1..) |truncated, n| {
+        try projection.update(&view, .{ .status = .{ .working = .{} } });
+        try runCall(&view, "a", "cat main", 0, "ok");
+        try runCall(&view, "b", "head main", 0, "ok");
+        try projection.update(&view, .{ .answer = "Changing it." });
+        try runCall(&view, "c", "touch x y z", 0, "");
+        try runCall(&view, "d", "npm test", 0, "ok");
+        try projection.update(&view, .{ .answer = "Done." });
+        try projection.update(&view, .{ .status = .{ .done = .{} } });
+        try projection.appendFiles(&view, .{ .head = @fromBackingInt(n), .truncated = truncated, .files = &.{.{ .path = "main", .status = .M }} });
+        const rows = try committedRows(a, &view, 100);
+        try t.expectEqualStrings("● Read 1 file (ctrl+o to expand)", rows[0]);
+        const last = rowOf(rows, "ran 1 shell command") orelse return error.MissingGroup;
+        try t.expectEqualStrings(if (truncated) "● Ran tests, ran 1 shell command (ctrl+o to expand)" else "● Edited 1 file, ran tests, ran 1 shell command (ctrl+o to expand)", rows[last]);
+    }
 }

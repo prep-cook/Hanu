@@ -17,6 +17,17 @@ activity: Activity,
 /// its place. English has a singular and a plural form, Chinese one form for
 /// both. The code adds the `…` and the ` · ` separators.
 pub const Activity = struct {
+    join: []const u8,
+    created_pr: []const u8,
+    read_one: []const u8,
+    read_many: []const u8,
+    searched_one: []const u8,
+    searched_many: []const u8,
+    edited_one: []const u8,
+    edited_many: []const u8,
+    committed: []const u8,
+    pushed: []const u8,
+    ran_tests: []const u8,
     ran_one: []const u8,
     ran_many: []const u8,
     running_one: []const u8,
