@@ -174,6 +174,24 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
+test "rewind reclaims the scrollbar column when only the height grows" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    var o = try fixture(a, .tree);
+    try o.tree.info.replace(a, "123456789012");
+    try o.tree.entries.appendSlice(a, &.{ .{ .id = .root, .label = "root" }, .{ .id = @fromBackingInt(1), .label = "leaf" } });
+    const win = try testScreen(a, 12, 6);
+    try o.render(&ui, a, win.child(.{ .height = 5 }), ui.palette());
+    try t.expect(selection(&o).port.overflow());
+    try t.expectEqual(2, o.tree.info.rows.items.len);
+    try o.render(&ui, a, win, ui.palette());
+    try t.expectEqual(1, o.tree.info.rows.items.len);
+    try t.expect(!selection(&o).port.overflow());
+}
+
 test "rewind picker moves the focus indicator and selection background on real vaxis cells" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);

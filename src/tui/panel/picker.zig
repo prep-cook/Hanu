@@ -178,9 +178,8 @@ pub fn render(data: anytype, ui: *View, frame: A, win: v.Window, pal: *const the
     const title = if (logs) "Bash calls · logs" else "Rewind · committed boundary tree";
     if (!Viewer.begin(&p.selection, win, pal, title, try frame.print("{d}/{d}", .{ @min(p.selected + 1, n), n }))) return;
     const margin = kit.marginAt(win.width);
-    const old = p.selection.port;
-    const width = win.width - 2 * margin;
-    var cols = if (margin == 0 and old.width == win.width and old.overflow()) old.cols() else width;
+    // Measure without a scrollbar first: reclaiming one column may free a whole row.
+    var cols = win.width - 2 * margin;
     while (true) {
         if (!logs and data.info.text.items.len != 0) try data.info.layout(ui.a, cols);
         p.list.page = @max(1, win.height -| 3 -| if (logs) 0 else data.info.rows.items.len);
