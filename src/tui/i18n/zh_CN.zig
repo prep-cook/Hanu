@@ -71,6 +71,7 @@ pub const strings: Strings = .{
         .inherits = "继承",
         .overridden = "已覆盖",
         .live = "保存后立即生效",
+        .next_start = "下次启动生效",
         .next = "下次会话生效",
         .user_only = "仅限用户，请切换到用户设置",
         .env = "只读，来自环境变量",

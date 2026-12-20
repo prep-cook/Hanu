@@ -71,6 +71,7 @@ pub const strings: Strings = .{
         .inherits = "繼承",
         .overridden = "已覆寫",
         .live = "儲存後立即生效",
+        .next_start = "下次啟動生效",
         .next = "下次工作階段生效",
         .user_only = "僅限使用者，請切換到使用者設定",
         .env = "唯讀，來自環境變數",

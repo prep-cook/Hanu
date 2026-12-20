@@ -190,6 +190,7 @@ pub const Config = struct {
     inherits: []const u8,
     overridden: []const u8,
     live: []const u8,
+    next_start: []const u8,
     next: []const u8,
     user_only: []const u8,
     env: []const u8,

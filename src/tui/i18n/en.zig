@@ -71,6 +71,7 @@ pub const strings: Strings = .{
         .inherits = "inherits",
         .overridden = "Overridden",
         .live = "Live on save",
+        .next_start = "Next start",
         .next = "Next session",
         .user_only = "User only. Switch to User scope",
         .env = "Read only. Set by",

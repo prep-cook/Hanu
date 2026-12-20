@@ -24,7 +24,8 @@ def main():
         before = path.read_bytes()
         term.submit('/config', None)
         see(term, 'Write to: User')
-        keys(b']', 'User only')
+        keys(END, 'Next start')
+        keys(HOME + b']', 'User only')
         keys(b'\r' + DOWN * 5 + b'\r', 'Enter stage')
         keys(b']\r', 'Pending: 1')  # ws -> sse
         keys(b'[', 'Save or discard')
