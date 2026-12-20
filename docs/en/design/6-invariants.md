@@ -24,6 +24,7 @@
 | L1 `exec/sink` | Foreground buffer, not process RSS | Fixed `48 KiB` = `4 KiB` head + `12 KiB` tail + `32 KiB` preview ring | Above `16 KiB` or `200` lines try to archive raw bytes. Count mailbox UTF-8 preview copies separately. |
 | L1 `exec/archive` | One writer per task | `16 KiB` read buffer. Defaults: `5 GiB` per task and `20 GiB` across live tasks. | Count reservations and saved bytes, not historical files. |
 | L1 `exec/bash` | Timeout / candidate `env_delta` | Default `120 s`, max `86400 s` / `64 KiB`, `512` entries | On timeout or cancel: `SIGTERM(-pgid) -> 2s -> SIGKILL(-pgid) -> waitpid`. Discard an overflowing delta in full and keep the previous snapshot. |
+| L3 `tui` | Clock format at startup | One `/usr/bin/locale t_fmt` query, `200 ms` read timeout, `1 KiB` each for stdout and stderr | Use a 24-hour clock if the query fails. Never query during paint. |
 | L3 `mcp` | Formatted stdout | `4 MiB` | Buffer before printing. Reject overflow without partial JSON. SIGINT and SIGTERM trigger cleanup. |
 | L3 config | `mcp_servers` | `64 KiB` per config file, `16` servers | Require distinct names matching `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`. Reject invalid definitions before contact. |
 | L1 `mcp` | Arguments / line / command stdout / nesting / list | `64 KiB` / `1 MiB` / `4 MiB` / `128` levels / `32` pages and `256` tools | Reject overflow, invalid UTF-8 and malformed base64. Never truncate JSON. |

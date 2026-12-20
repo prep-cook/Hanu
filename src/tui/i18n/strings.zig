@@ -13,6 +13,36 @@ viewer: Viewer,
 /// Bash calls, background controls and stopped tasks.
 activity: Activity,
 settings: Settings,
+turn: Turn,
+
+/// N is the formatted value: a count, duration, clock reading or effort level.
+pub const Turn = struct {
+    live: [8][]const u8,
+    past: [8][]const u8,
+    seconds: []const u8,
+    minutes: []const u8,
+    call: []const u8,
+    calls: []const u8,
+    token: []const u8,
+    tokens: []const u8,
+    thinking: []const u8,
+    thought: []const u8,
+    interrupt: []const u8,
+    todo: []const u8,
+    done: []const u8,
+    task: []const u8,
+    tasks: []const u8,
+    am: []const u8,
+    pm: []const u8,
+    paused: []const u8,
+    nonzero: []const u8,
+    timed_out: []const u8,
+    timeouts: []const u8,
+    cancelled: []const u8,
+    no_exit: []const u8,
+    unknown: []const u8,
+    incomplete: []const u8,
+};
 
 /// `N` stands for a count and stays as written; the code puts the number in
 /// its place. English has a singular and a plural form, Chinese one form for

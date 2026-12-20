@@ -49,17 +49,6 @@ pub const Issue = enum {
     no_exit,
     unknown,
     incomplete,
-
-    pub fn label(i: Issue) []const u8 {
-        return switch (i) {
-            .nonzero => "exit≠0",
-            .timed_out => "timeout",
-            .cancelled => "cancelled",
-            .no_exit => "no exit",
-            .unknown => "unknown",
-            .incomplete => "incomplete",
-        };
-    }
 };
 
 pub const Block = struct {
@@ -377,7 +366,8 @@ pub fn expand(a: A, n: usize, earlier: bool, size: []const u8) ![]const u8 {
 /// elbow at 2), so text lines up across cells.
 fn indent(b: *const Block) u16 {
     return switch (b.kind) {
-        .user, .assistant, .effects, .background, .summary, .divider => 2,
+        .user, .assistant, .effects, .background, .divider => 2,
+        .summary => if (b.files == null) 0 else 2,
         .interruption, .bash, .stop => body_x,
         .thought => 4,
         .image, .header => 0,

@@ -17,7 +17,7 @@ pub const glyph = struct {
     pub const elbow = "⎿";
     pub const task = "▸";
     pub const warn = "▲";
-    /// Unfinished: a folded thought; the spinner breathes from it to `assistant`.
+    /// Unfinished: a folded thought.
     pub const thought = "◇";
     pub const ok = "✓";
     /// A pending todo item.
@@ -43,10 +43,11 @@ pub const glyph = struct {
     pub const search = "⌕";
     /// The selected row of every list: pickers, the `/` popup, Ctrl+R matches.
     pub const select = prompt;
-    pub const spinner = [_][]const u8{ thought, "◈", assistant, "◈" };
+    pub const still = "◈";
+    pub const spinner = [_][]const u8{ pending, "∘", queued, "◎", "◉", call, "◉", "◎", queued, "∘" };
 };
 
-pub const frame_ms = 250;
+pub const frame_ms = 120;
 
 /// The working spinner frame at `ms`.
 pub fn spin(ms: i64) []const u8 {
@@ -369,8 +370,8 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         glyph.prompt, glyph.assistant, glyph.call,    glyph.queued,    glyph.elbow,
         glyph.task,   glyph.warn,      glyph.thought, glyph.ok,        glyph.gutter,
         glyph.newest, glyph.more,      glyph.rule,    glyph.scrollbar, glyph.select,
-        glyph.bar,    glyph.edge,      glyph.minus,
-    } ++ glyph.spinner;
+        glyph.bar,    glyph.edge,      glyph.minus,   glyph.still,
+    } ++ glyph.spinner[1..].*;
     const pieces = [_][]const u8{ "\"" ++ glyph.ellipsis ++ "\"", "\"·\"", "\"" ++ glyph.sep ++ "\"", "\" ·\"", "\"· \"", ".rule(", ".fill(" };
     const files = .{
         .{ "app.zig", @embedFile("app.zig") },
@@ -410,6 +411,7 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         .{ "term.zig", @embedFile("term.zig") },
         .{ "text_units.zig", @embedFile("text_units.zig") },
         .{ "transcript.zig", @embedFile("transcript.zig") },
+        .{ "turn_status.zig", @embedFile("turn_status.zig") },
         .{ "turn_files.zig", @embedFile("turn_files.zig") },
         .{ "view.zig", @embedFile("view.zig") },
         .{ "worker.zig", @embedFile("worker.zig") },

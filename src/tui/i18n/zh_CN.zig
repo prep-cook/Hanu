@@ -3,6 +3,33 @@
 const Strings = @import("strings.zig");
 
 pub const strings: Strings = .{
+    .turn = .{
+        .live = .{ "烘焙中", "冲泡中", "炖煮中", "翻炒中", "摆盘中", "搅打中", "焖煮中", "煎封中" },
+        .past = .{ "烘焙了 N", "冲泡了 N", "炖煮了 N", "翻炒了 N", "摆盘了 N", "搅打了 N", "焖煮了 N", "煎封了 N" },
+        .seconds = "N 秒",
+        .minutes = "N 分",
+        .call = "调用工具 N 次",
+        .calls = "调用工具 N 次",
+        .token = "N token",
+        .tokens = "N tokens",
+        .thinking = "思考中，推理强度：N",
+        .thought = "思考了 N",
+        .interrupt = "Esc 中断",
+        .todo = "待办",
+        .done = "N 完成",
+        .task = "N 个后台任务仍在运行",
+        .tasks = "N 个后台任务仍在运行",
+        .am = "上午 N",
+        .pm = "下午 N",
+        .paused = "已自动暂停 N · 发送消息以继续",
+        .nonzero = "N 次 exit≠0",
+        .timed_out = "N 次超时",
+        .timeouts = "N 次超时",
+        .cancelled = "已取消 N 次",
+        .no_exit = "N 次未获取退出码",
+        .unknown = "N 次状态未知",
+        .incomplete = "N 份日志不完整",
+    },
     .group = .{ .session = "会话", .settings = "模型与设置", .view = "视图", .help = "帮助" },
     .popup_keys = .{ "↑/↓ 选择", "Tab 补全", "Enter 执行", "Esc 关闭" },
     .about = .{

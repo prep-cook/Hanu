@@ -84,7 +84,7 @@ files_head: ?m.NodeId = null,
 held: ?struct { head: m.NodeId, files: cells.Files } = null,
 /// Log lines held before the TUI started, shown under the header.
 notices: []const Notice = &.{},
-/// The interface language for localized panels and transcript cells.
+/// The interface language.
 lang: m.Language = .en,
 turn_start: usize = 0,
 batch_start: usize = 0,
@@ -120,6 +120,10 @@ steering: rt.SteeringView = .{},
 wire: []const u8 = "offline",
 seq: u64 = 0,
 began: i64 = 0,
+turn: @import("turn_status.zig") = .{},
+reduced_motion: bool = false,
+twelve_hour: bool = false,
+zone: ?*const std.Tz = null,
 retry_at: i64 = 0,
 retry_n: u8 = 0,
 retry_max: u8 = 0,
@@ -205,6 +209,7 @@ pub fn clearHistory(s: *View) void {
     s.blocks.clearRetainingCapacity();
     s.calls.clearRetainingCapacity();
     s.turn_start = 0;
+    s.turn = .{};
     s.batch_start = 0;
     s.unknown_effects = 0;
     s.unknown_bg = 0;

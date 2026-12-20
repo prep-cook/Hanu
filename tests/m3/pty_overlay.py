@@ -21,7 +21,7 @@ def check_bounded():
     with Lab('bound',reply) as lab:
         with Terminal('bounded') as term:
             idle=term.raw.index(term.osc('idle'))
-            assert b'\x1b_Gi=31,' in term.raw[:idle] and b'Message Hanu' in term.raw[:idle] and b'\x1b[?2026l' in term.raw[:idle]
+            assert b'Message Hanu' in term.raw[:idle] and b'\x1b[?2026l' in term.raw[:idle]
             assert b'\x1b[?1049h' not in term.raw[:idle]  # inline on the primary screen
             # A lone call commits with the text after it: wait for that frame, so the
             # title, which quotes the caption, is in scrollback before the pager opens.
@@ -72,7 +72,7 @@ def check_bounded():
             # looking for Large paste, which appears in both frames.
             help_at=len(term.raw);key(b'/help\r', b'Send & queue')
             term.until(term.raw.index(b'Send & queue',help_at),[tick])
-            help_at=len(term.raw);termios.tcsetwinsize(term.fd,(33,112));term.until(help_at,[b'Large paste'])
+            help_at=len(term.raw);termios.tcsetwinsize(term.fd,(34,112));term.until(help_at,[b'Large paste'])
             term.until(term.raw.index(b'Large paste',help_at),[tick])
             assert b'never revert workspace files or Git.' in term.raw[help_at:]
             key(b'q',b'Hanu');key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'i raw');key(b'q',b'Hanu');assert len(lab.wires)==2
@@ -493,11 +493,11 @@ def check_hierarchy():
         assert elapsed < 5
         c = composer(live)
         assert live[c].startswith('❯ Queue another message…') and live[c-1] == live[c+1] == '─'*len(live[c-1])
-        assert re.fullmatch(r'\S g\(\)\{ git · \d+s · esc to interrupt', live[c-2]), live[c-2]
+        assert re.fullmatch(r'[·∘○◎◉●◈] g\(\)\{ git \(↓ 6 tokens\) · esc to interrupt', live[c-2]), live[c-2]
         assert live[-1] == '◆ Hanu  fixture · medium · /tmp/project (main) · ctx ~22% · 209k/922k', live[-1]
         # The calls wait in one open group: its Running line, the failure's label, the
         # dim hint with the latest command, then the running call's tail.
-        assert [row for row in live if row.startswith('● ')] == ['● Running 64 shell commands… · 1 failed'], live
+        assert [row for row in live[:composer(live)-2] if row.startswith('● ')] == ['● Running 64 shell commands… · 1 failed'], live
         assert sum(bool(re.fullmatch(r'  ⎿  \$ g\(\)\{ git .* · exit 1', row)) for row in live) == 1, live
         hint = live[c-7]
         assert re.fullmatch(r'  ⎿  \$ g\(\)\{ git .*', hint) and ' · ' not in hint, live
@@ -567,7 +567,7 @@ def check_hierarchy():
         settle(lambda: (project / 'reached70').exists(), 10)
         _, live = inline()
         # No text between the batches: all 70 calls stay in the one open group.
-        assert [row for row in live if row.startswith('● ')] == ['● Running 70 shell commands… · 1 failed'], live
+        assert [row for row in live[:composer(live)-2] if row.startswith('● ')] == ['● Running 70 shell commands… · 1 failed'], live
         assert 'LIVE-70' in '\n'.join(live)
         at = len(t.raw)
         (project / 'release70').touch()
@@ -579,7 +579,7 @@ def check_hierarchy():
         # transcript short of the screen, so the region sits below blank rows.
         a = finished.index('◆ ' + answer_text)
         assert finished[c].startswith('❯ Message Hanu…') and not finished[a+1] and not any(finished[a+3:c-1])
-        assert re.fullmatch(r'  70 tool calls · [\d.]+s · ↑ 209k ↓ 3 · 1 exit≠0', finished[a+2]), finished[a+2]
+        assert re.fullmatch(r'◆ \w+ for [\d.]+s · done \d{1,2}:\d\d(?: [AP]M)? · 12 tokens · 70 calls · 1 exit≠0', finished[a+2]), finished[a+2]
         # Commit once: the 70 calls are one line and the failure's tail, exactly once.
         h = history()
         assert h.count('● Ran 70 shell commands · 1 failed (ctrl+o to expand)') == 1, '\n'.join(h)
@@ -631,7 +631,7 @@ def check_hierarchy():
         _, after = inline()
         c = composer(after)
         a = after.index('◆ QUEUE DONE')
-        assert re.fullmatch(r'  102 tool calls · [\d.]+s · ↑ 10 ↓ 3 · 1 no exit', after[a+2]) and not any(after[a+3:c-1]), after
+        assert re.fullmatch(r'◆ \w+ for [\d.]+s · done \d{1,2}:\d\d(?: [AP]M)? · 6 tokens · 102 calls · 1 no exit', after[a+2]) and not any(after[a+3:c-1]), after
         assert len(lab.wires) == 6
         print('102 ready: hard and running compact rows, two queued rows and a count; f lists only #41 and #71', flush=True)
 
@@ -659,7 +659,9 @@ def check_reflow():
             h = [row for row in t.screen.history() if row.strip()]
             text = '\n'.join(h)
             # Every committed row once, scrollback plus screen.
-            rows_ = [row for row in h if row.strip(' ─')]
+            # At 40 columns both summaries can wrap just the word 'tokens'.
+            joined = re.sub(r'(?m)^(◆ \w+ for .* · done .* · \d+)\ntokens$', r'\1 tokens', text)
+            rows_ = [row for row in joined.splitlines() if row.strip(' ─')]
             assert len(rows_) == len(set(rows_)), ('repeated rows', rows, cols, text)
             tokens = [f'a{n:02d}' for n in range(48)] + ['OUT-1', 'OUT-2', 'OUT-3', '❯ first', 'FIRST']
             for token in tokens if first else ():
@@ -669,7 +671,7 @@ def check_reflow():
             assert len(composer) == 1 and sum(' · ctx ' in row for row in h) == 1, (rows, cols, text)
             c = composer[0]
             assert lines[c-1] == lines[c+1] == '─'*cols, (rows, cols, lines)
-            assert sum('esc to interrupt' in row for row in h) == (1 if working else 0), (rows, cols, text)
+            assert sum('… (' in row and '↓ ' in row for row in h) == (1 if working else 0), (rows, cols, text)
             assert all(len(row) <= cols for row in lines)
             return text
         check(36, 120, False, False)
@@ -777,12 +779,12 @@ esac
                 end, = lines('git-ends')
                 term.pump(.2)
                 h = term.screen.history()
-                assert alive(end) and any('2 tool calls · ' in r for r in h) and row.encode() not in term.raw, h
+                assert alive(end) and any(' · done ' in r for r in h) and row.encode() not in term.raw, h
                 term.until(at, [row.encode()])
                 term.until(term.raw.index(row.encode(), at), [tick])
                 assert not alive(end)
                 h = term.screen.history()
-                summary = [i for i, r in enumerate(h) if '2 tool calls · ' in r]
+                summary = [i for i, r in enumerate(h) if ' · done ' in r]
                 diff = [i for i, r in enumerate(h) if r.strip() == row]
                 assert len(summary) == 1 and len(diff) == 1 and summary[0] < diff[0], h
                 assert h[diff[0]].startswith('  Diff') and not h[diff[0] - 1].strip(), h
@@ -795,7 +797,7 @@ esac
                 marker = [i for i, r in enumerate(h) if 'incomplete' in r and 'not in model context' in r]
                 diff = [i for i, r in enumerate(h) if r.strip() == row]
                 assert len(half) == 1 and len(marker) == 1 and len(diff) == 2, h
-                assert half[0] < marker[0] < diff[1] and sum('tool call' in r for r in h) == 1, h
+                assert half[0] < marker[0] < diff[1] and sum(' · done ' in r for r in h) == 1, h
             meta, = sessions() - prior
             journal = [json.loads(l) for l in (meta.parent / 'session.jsonl').read_bytes().splitlines()]
             records = [r['turn_files'] for r in journal if 'turn_files' in r]

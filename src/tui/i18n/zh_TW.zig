@@ -3,6 +3,33 @@
 const Strings = @import("strings.zig");
 
 pub const strings: Strings = .{
+    .turn = .{
+        .live = .{ "烘焙中", "沖泡中", "燉煮中", "拌炒中", "擺盤中", "攪打中", "燜煮中", "煎封中" },
+        .past = .{ "烘焙了 N", "沖泡了 N", "燉煮了 N", "拌炒了 N", "擺盤了 N", "攪打了 N", "燜煮了 N", "煎封了 N" },
+        .seconds = "N 秒",
+        .minutes = "N 分",
+        .call = "呼叫工具 N 次",
+        .calls = "呼叫工具 N 次",
+        .token = "N token",
+        .tokens = "N tokens",
+        .thinking = "思考中，推理強度：N",
+        .thought = "思考了 N",
+        .interrupt = "Esc 中斷",
+        .todo = "待辦",
+        .done = "N 完成",
+        .task = "N 個背景工作仍在執行",
+        .tasks = "N 個背景工作仍在執行",
+        .am = "上午 N",
+        .pm = "下午 N",
+        .paused = "已自動暫停 N · 傳送訊息以繼續",
+        .nonzero = "N 次 exit≠0",
+        .timed_out = "N 次逾時",
+        .timeouts = "N 次逾時",
+        .cancelled = "已取消 N 次",
+        .no_exit = "N 次未取得結束碼",
+        .unknown = "N 次狀態不明",
+        .incomplete = "N 份日誌不完整",
+    },
     .group = .{ .session = "工作階段", .settings = "模型與設定", .view = "檢視", .help = "說明" },
     .popup_keys = .{ "↑/↓ 選擇", "Tab 自動完成", "Enter 執行", "Esc 關閉" },
     .about = .{

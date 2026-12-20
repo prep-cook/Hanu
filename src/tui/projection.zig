@@ -7,6 +7,7 @@ const rt = @import("hanu_runtime");
 const proto = @import("term_proto");
 const i18n = @import("i18n.zig");
 const kit = @import("ui.zig");
+const Turn = @import("turn_status.zig");
 const cells = @import("cells.zig");
 const Block = cells.Block;
 const Kind = cells.Kind;
@@ -47,6 +48,10 @@ fn newCard(s: *View, id: []const u8) !*Block {
 }
 
 fn stream(s: *View, k: Kind, delta: []const u8) !void {
+    if (k == .thought) {
+        if (s.turn.thinking_since == null) s.turn.thinking_since = s.now();
+    } else if (s.turn.thinking_since != null) s.turn.stopThinking(s.now());
+    s.turn.streamed_bytes +|= delta.len;
     const which = if (k == .thought) &s.streams.thought else &s.streams.assistant;
     const i = which.* orelse blk: {
         s.streams.sealed_assistant = null;
@@ -160,6 +165,7 @@ fn orderCall(s: *View, b: *Block) *Block {
 }
 
 fn rollback(s: *View) void {
+    s.turn.resetResponse();
     if (s.running) |i| {
         s.invalidate(i);
         const b = &s.blocks.items[i];
@@ -262,6 +268,7 @@ pub fn update(s: *View, e: rt.Report) !void {
             s.done_msg.clearRetainingCapacity();
             if (prev != .working and st == .working) {
                 s.began = s.now();
+                s.turn = Turn.init(s.budget.usage.turn +| 1);
                 s.turn_start = s.calls.items.len;
             }
             if (prev == .working and st != .working) sealLast(s);
@@ -273,15 +280,26 @@ pub fn update(s: *View, e: rt.Report) !void {
                     if (b.log_incomplete) issues.getPtr(.incomplete).* += 1;
                     if (b.issue()) |i| issues.getPtr(i).* += 1;
                 }
+                const words = &i18n.of(s.lang).turn;
                 if (st.done.msg) |msg| {
-                    if (m.task.pausedPrefix(msg)) |prefix| try s.done_msg.appendSlice(s.a, prefix);
+                    if (m.task.pausedPrefix(msg)) |prefix| {
+                        const counts = prefix[m.task.paused_prefix.len .. prefix.len - m.task.paused_suffix.len];
+                        const paused = try Turn.substitute(s.a, words.paused, counts);
+                        defer s.a.free(paused);
+                        try s.done_msg.appendSlice(s.a, paused);
+                    }
                 }
                 for (std.enums.values(Issue)) |issue| {
                     const n = issues.get(issue);
                     if (n == 0) continue;
-                    const label = issue.label();
+                    const label = switch (issue) {
+                        .timed_out => if (n == 1) words.timed_out else words.timeouts,
+                        inline else => |tag| @field(words, @tagName(tag)),
+                    };
                     if (s.done_msg.items.len != 0) try s.done_msg.appendSlice(s.a, kit.glyph.sep);
-                    try s.done_msg.print(s.a, "{d} {s}", .{ n, label });
+                    const issue_text = try Turn.counted(s.a, label, n);
+                    defer s.a.free(issue_text);
+                    try s.done_msg.appendSlice(s.a, issue_text);
                 }
                 try turnSummary(s);
             }
@@ -315,13 +333,20 @@ pub fn update(s: *View, e: rt.Report) !void {
         },
         .text => |delta| try stream(s, .assistant, delta),
         .reasoning => |delta| try stream(s, .thought, delta),
-        .reasoning_done => |text| try final(s, .thought, text, null),
+        .reasoning_done => |text| {
+            s.turn.stopThinking(s.now());
+            try final(s, .thought, text, null);
+        },
         .answer => |text| {
+            s.turn.stopThinking(s.now());
             try final(s, .assistant, text, null);
             s.published_upto = s.blocks.items.len; // reported after its batch's commit
         },
         .rollback => rollback(s),
-        .tool_call => |c| _ = try plan(s, c),
+        .tool_call => |c| {
+            s.turn.stopThinking(s.now());
+            _ = try plan(s, c);
+        },
         .tool_ready => {},
         .tool_started => |id| {
             const b = orderCall(s, try card(s, id));
@@ -329,6 +354,10 @@ pub fn update(s: *View, e: rt.Report) !void {
             s.movable = null;
             b.staged = false;
             b.since = s.now();
+            s.turn.stopThinking(b.since);
+            // The synchronous dispatch observer can see the provider measurement
+            // before publication. Keep it out of the committed context budget.
+            if (s.owner) |r| s.turn.measured = r.budget.last_out orelse 0;
             s.running = s.calls.items[b.ordinal - 1];
         },
         .tool_preview => |preview| {
@@ -362,6 +391,9 @@ pub fn update(s: *View, e: rt.Report) !void {
         },
         .tool_finished => {},
         .budget => |budget| {
+            if (s.status == .working and budget.usage.turn > s.budget.usage.turn) {
+                s.turn.commitResponse(budget.usage.output -| s.budget.usage.output);
+            }
             s.budget = budget;
             s.batch_start = s.calls.items.len;
         },
@@ -399,17 +431,29 @@ pub fn update(s: *View, e: rt.Report) !void {
     }
 }
 
-/// The turn summary: `2 tool calls · 4.1s · ↑ 1.8k ↓ 126`, then any issues.
 fn turnSummary(s: *View) !void {
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
     const a = ar.allocator();
     var text: std.ArrayList(u8) = .empty;
+    const words = &i18n.of(s.lang).turn;
+    const elapsed = try Turn.duration(a, @intCast(@max(0, s.now() - s.began)), words);
+    const now = @divFloor(std.Io.Clock.real.now(s.io).toMilliseconds(), 1000);
+    const time = try Turn.clock(a, Turn.localTime(s.zone, now), s.twelve_hour, words);
+    try text.print(a, kit.glyph.assistant ++ " {s} · {s} · {s}", .{
+        try Turn.substitute(a, words.past[s.turn.verb], elapsed),
+        try Turn.substitute(a, words.done, time),
+        try s.turn.tokens(a, words),
+    });
     const calls = s.calls.items.len -| s.turn_start;
-    if (calls != 0) try text.print(a, "{d} tool {s} · ", .{ calls, if (calls == 1) "call" else "calls" });
-    try text.appendSlice(a, try cells.secs(a, @intCast(@max(0, s.now() - s.began))));
-    if (s.budget.last_in) |n| try text.print(a, " · ↑ {s}", .{try cells.tokens(a, n)});
-    if (s.budget.last_out) |n| try text.print(a, " ↓ {s}", .{try cells.tokens(a, n)});
+    if (calls != 0) {
+        const label = if (calls == 1) words.call else words.calls;
+        try text.print(a, " · {s}", .{try Turn.counted(a, label, calls)});
+    }
+    if (s.bg_count != 0) {
+        const tasks_left = if (s.bg_count == 1) words.task else words.tasks;
+        try text.print(a, " · {s}", .{try Turn.counted(a, tasks_left, s.bg_count)});
+    }
     if (s.done_msg.items.len != 0) try text.print(a, " · {s}", .{s.done_msg.items});
     _ = try s.block(.summary, text.items, false);
 }

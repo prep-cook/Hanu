@@ -438,7 +438,7 @@ test "under six rows the status row takes a rule's place, then the footer's" {
         try t.expectEqual(y, w.screen.cursor.row);
         try t.expectEqualStrings("X", w.readCell(2, y).?.char.grapheme);
         const status: u16 = if (rows == 5) 1 else 2;
-        try t.expect(mem.find(u8, try rowText(a, w, status), "working") != null);
+        try t.expect(mem.find(u8, try rowText(a, w, status), "… (↓") != null);
         if (rows >= 4) try t.expectEqualStrings("◆", w.readCell(0, rows - 1).?.char.grapheme);
         if (rows == 5) try expectRule(w, rows - 2);
     }
@@ -702,7 +702,7 @@ test "done projects exit counts into the turn summary without rewriting the wire
             return if (b.kind == .summary) b.doc.text.items else "";
         }
     }.text;
-    try t.expect(mem.endsWith(u8, last(&view), " · 1 exit≠0"));
+    try t.expect(mem.endsWith(u8, last(&view), " · 1 call · 1 exit≠0"));
     try t.expect(mem.find(u8, try rowText(a, w, 2), "1 exit≠0") != null);
     try t.expectEqual(view.palette().muted, w.readCell(2, 2).?.style.fg);
     try projection.update(&view, .{ .user = "new" });
@@ -734,10 +734,10 @@ test "clock boundaries and steering fallback stay on the status row without inpu
         .status = .working,
     };
     const w = try testWindow(a, 108, 9);
-    for ([_]u64{ 999, 59000, 60000, 1408000, 3599999, 3900000 }, [_][]const u8{ "0s", "59s", "1m00s", "23m28s", "59m59s", "1h05m" }) |tick, expected| {
+    for ([_]u64{ 4999, 5000, 59000, 60000, 65000, 1408000 }, [_][]const u8{ "", "5s · ", "59s · ", "1m 0s · ", "1m 5s · ", "23m 28s · " }) |tick, expected| {
         view.palette().canvas(w);
         try chrome.statusLine(&view, a, w, 4, @intCast(tick), .{});
-        try t.expect(mem.find(u8, try rowText(a, w, 4), try a.print("working {s} · esc to interrupt · steer 2", .{expected})) != null);
+        try t.expect(mem.find(u8, try rowText(a, w, 4), try a.print("… ({s}↓ 0 tokens) · esc to interrupt · steer 2", .{expected})) != null);
     }
 }
 
@@ -873,7 +873,7 @@ test "cells: ❯ user bar, ◆ answer without a caption, ◇ folded thought and 
     try projection.update(&view, .{ .status = .{ .working = .{} } });
     try projection.update(&view, .{ .reasoning_done = "why" });
     try projection.update(&view, .{ .answer = "done." });
-    try projection.update(&view, .{ .budget = .{ .last_in = 1800, .last_out = 126 } });
+    try projection.update(&view, .{ .budget = .{ .last_in = 1800, .last_out = 126, .usage = .{ .output = 126, .turn = 1 } } });
     try projection.update(&view, .{ .status = .{ .done = .{} } });
     const w = try testWindow(a, 60, 12);
     try transcript.paint(&view, a, w, 0);
@@ -884,7 +884,7 @@ test "cells: ❯ user bar, ◆ answer without a caption, ◇ folded thought and 
     try t.expectEqualStrings("◆ done.", try rowText(a, w, 4));
     try t.expectEqual(pal.accent, w.readCell(0, 4).?.style.fg);
     const summary = try rowText(a, w, 6);
-    try t.expect(mem.startsWith(u8, summary, "  ") and mem.endsWith(u8, summary, " · ↑ 1.8k ↓ 126"));
+    try t.expect(mem.startsWith(u8, summary, "◆ ") and mem.endsWith(u8, summary, " · 126 tokens"));
     try t.expectEqual(pal.muted, w.readCell(2, 6).?.style.fg);
     view.ui.fold = .expanded;
     pal.canvas(w);
@@ -894,7 +894,7 @@ test "cells: ❯ user bar, ◆ answer without a caption, ◇ folded thought and 
     try t.expectEqualStrings("  │ why", try rowText(a, w, 3));
 }
 
-test "status row: busy shows the running command or working, idle with no feedback takes no row" {
+test "status row: busy shows the running command or cooking verb, idle with no feedback takes no row" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -907,13 +907,13 @@ test "status row: busy shows the running command or working, idle with no feedba
     try t.expectEqualStrings("❯ Message Hanu…", try rowText(a, w, 6));
     try projection.update(&view, .{ .status = .{ .working = .{} } });
     try chrome.render(&view, a, w, &editor);
-    try t.expect(mem.endsWith(u8, try rowText(a, w, 4), "working 0s · esc to interrupt"));
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 4), "… (↓ 0 tokens) · esc to interrupt"));
     try t.expectEqualStrings("❯ Queue another message…", try rowText(a, w, 6));
     try projection.update(&view, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "zig build test --summary all" } } });
     try projection.update(&view, .{ .tool_started = "x" });
     try chrome.render(&view, a, w, &editor);
     const row = try rowText(a, w, 4);
-    try t.expect(mem.find(u8, row, " zig build test · ") != null and mem.endsWith(u8, row, " · esc to interrupt"));
+    try t.expect(mem.find(u8, row, " zig build test (↓ ") != null and mem.endsWith(u8, row, " · esc to interrupt"));
     for ([_][]const u8{ "^O", "^P", "/context", "↑", "End" }) |bad| try t.expect(mem.find(u8, row, bad) == null);
     try projection.update(&view, .{ .status = .{ .done = .{} } });
     try projection.update(&view, .{ .status = .idle });
@@ -947,10 +947,10 @@ test "status row: a plan adds todo n/m and the current item while busy; errors, 
     try t.expectEqual(view.palette().text, w.readCell(at, 4).?.style.fg);
     try t.expectEqual(view.palette().focus, w.readCell(at - 2, 4).?.style.fg);
     // Cut to the width, never onto a second row.
-    const narrow = theme.strip(w, 0, 58);
+    const narrow = theme.strip(w, 0, 68);
     try chrome.render(&view, a, narrow, &editor);
     const cut = try rowText(a, narrow, 4);
-    try t.expect(mem.find(u8, cut, "todo 1/3 ▸ w") != null and mem.endsWith(u8, cut, "…") and theme.width(cut) == 58);
+    try t.expect(mem.find(u8, cut, "todo 1/3 ▸ w") != null and mem.endsWith(u8, cut, "…") and theme.width(cut) == 68);
     // No current item: the count alone.
     try view.todo.update(view.a, "- [x] a\n- [x] b\n", 0);
     try chrome.render(&view, a, w, &editor);
@@ -1005,6 +1005,101 @@ test "edit divider wraps facts and uses the warning color for each kind of chang
     }
 }
 
+test "narrow status drops the timer first, then clips from the right" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "high" };
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .reasoning = &@as([4800]u8, @splat('a')) });
+    const w = try testWindow(a, 120, 4);
+    const tick = view.began + 12000;
+    try chrome.statusLine(&view, a, w, 0, tick, .{});
+    const wide = try rowText(a, w, 0);
+    const tail = "↓ ~1.2k tokens · thinking with high effort) · esc to interrupt";
+    try t.expect(mem.endsWith(u8, wide, "… (12s · " ++ tail));
+    const short = theme.strip(w, 0, theme.width(wide) - 1);
+    try chrome.statusLine(&view, a, short, 1, tick, .{});
+    try t.expect(mem.endsWith(u8, try rowText(a, short, 1), "… (" ++ tail));
+    const narrow = theme.strip(w, 0, 60);
+    try chrome.statusLine(&view, a, narrow, 2, tick, .{});
+    const cut = try rowText(a, narrow, 2);
+    try t.expect(mem.find(u8, cut, "… (↓ ~1.2k tokens · thinking with high effort)") != null);
+    try t.expect(theme.width(cut) == 60 and mem.endsWith(u8, cut, "…"));
+    try projection.update(&view, .{ .text = "ok" });
+    try chrome.statusLine(&view, a, w, 3, tick, .{});
+    try t.expect(mem.find(u8, try rowText(a, w, 3), "thought for ") != null);
+}
+
+test "live estimates yield to each measured response, without carrying usage into the next turn" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "high" };
+    const w = try testWindow(a, 120, 4);
+    try projection.update(&view, .{ .budget = .{ .usage = .{ .turn = 4, .output = 500 } } });
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    const verb = view.turn.verb;
+    try projection.update(&view, .{ .reasoning = "abcdefgh" });
+    view.turn.thinking_since = view.now() - 3100;
+    try projection.update(&view, .{ .reasoning_done = "abcdefgh" });
+    try chrome.statusLine(&view, a, w, 0, view.began + 4000, .{});
+    try t.expect(mem.find(u8, try rowText(a, w, 0), "(↓ ~2 tokens · thought for 3s)") != null);
+    try projection.update(&view, .{ .budget = .{ .usage = .{ .turn = 5, .output = 600 } } });
+    try projection.update(&view, .{ .text = "next" });
+    try chrome.statusLine(&view, a, w, 1, view.began + 5000, .{});
+    try t.expect(mem.find(u8, try rowText(a, w, 1), "(5s · ↓ ~101 tokens · thought for 3s)") != null);
+    try projection.update(&view, .{ .budget = .{ .usage = .{ .turn = 6, .output = 1700 } } });
+    try projection.update(&view, .{ .bg_count = 2 });
+    try projection.update(&view, .{ .status = .{ .done = .{} } });
+    const summary = view.blocks.items[view.blocks.items.len - 1].doc.text.items;
+    try t.expectEqual(verb, view.turn.verb);
+    try t.expect(mem.endsWith(u8, summary, " · 1.2k tokens · 2 tasks still running"));
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try chrome.statusLine(&view, a, w, 2, view.began, .{});
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 2), "… (↓ 0 tokens) · esc to interrupt"));
+}
+
+test "unmeasured Chat output stays estimated across commits, even with measured siblings" {
+    const t = std.testing;
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "high" };
+    defer view.deinit();
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .text = "abcdefgh" });
+    try projection.update(&view, .{ .budget = view.budget.measured(.{}) });
+    try projection.update(&view, .{ .answer = "abcdefgh" });
+    try projection.update(&view, .{ .status = .{ .done = .{} } });
+    try t.expect(mem.endsWith(u8, view.blocks.items[view.blocks.items.len - 1].doc.text.items, " · ~2 tokens"));
+    try t.expectEqual(0, view.budget.usage.output);
+
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .reasoning = "why" });
+    try projection.update(&view, .{ .budget = view.budget.measured(.{}) });
+    try projection.update(&view, .{ .text = "ok" });
+    try projection.update(&view, .{ .budget = view.budget.measured(.{ .output = 9 }) });
+    try projection.update(&view, .{ .status = .{ .done = .{} } });
+    try t.expect(mem.endsWith(u8, view.blocks.items[view.blocks.items.len - 1].doc.text.items, " · ~10 tokens"));
+}
+
+test "turn summaries count every call even for repeated reads and pluralize timeouts" {
+    const t = std.testing;
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "high" };
+    defer view.deinit();
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    for ([_][]const u8{ "a", "b" }) |id| {
+        try projection.update(&view, .{ .tool_call = .{ .call_id = id, .args = .{ .command = "cat same" } } });
+        try projection.update(&view, .{ .tool_summary = .{ .id = id, .output = "", .code = null, .timed_out = true, .failed = true, .bytes = 0, .ms = 1 } });
+    }
+    try projection.update(&view, .{ .status = .{ .done = .{} } });
+    try t.expect(mem.endsWith(u8, view.blocks.items[view.blocks.items.len - 1].doc.text.items, " · 2 calls · 2 timeouts"));
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .tool_summary = .{ .id = "c", .output = "", .code = null, .timed_out = true, .failed = true, .bytes = 0, .ms = 1 } });
+    try projection.update(&view, .{ .status = .{ .done = .{} } });
+    try t.expect(mem.endsWith(u8, view.blocks.items[view.blocks.items.len - 1].doc.text.items, " · 1 call · 1 timeout"));
+}
+
 test "working and retry breathe one cell per frame and static states do not animate" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -1012,7 +1107,7 @@ test "working and retry breathe one cell per frame and static states do not anim
     const a = ar.allocator();
     const w = try testWindow(a, 110, 8);
     var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
-    const expected = [_][]const u8{ "◇", "◈", "◆", "◈", "◇" };
+    const expected = [_][]const u8{ "·", "∘", "○", "◎", "◉", "●", "◉", "◎", "○", "∘", "·" };
     try projection.update(&view, .{ .status = .{ .working = .{} } });
     for ([_]bool{ false, true }) |retry| {
         if (retry) try projection.update(&view, .{ .retrying = .{
@@ -1031,9 +1126,16 @@ test "working and retry breathe one cell per frame and static states do not anim
             try t.expectEqual(1, icon.char.width);
             try t.expectEqual(1, theme.width(glyph));
             try t.expectEqual(if (retry) view.palette().warning else view.palette().accent, icon.style.fg);
-            const label = if (retry) " retry 2/3 in " else try a.print(" working {d}s", .{@divFloor(elapsed, 1000)});
+            try t.expectEqualStrings(glyph, kit.spin(elapsed + frame_ms - 1));
+            const label = if (retry) " retry 2/3 in " else try a.print(" {s}…", .{@import("i18n.zig").of(.en).turn.live[view.turn.verb]});
             try t.expect(mem.startsWith(u8, try rowText(a, w, 6), try a.print("{s}{s}", .{ glyph, label })));
         }
+        view.reduced_motion = true;
+        for ([_]i64{ 0, frame_ms, 5 * frame_ms }) |elapsed| {
+            try chrome.statusLine(&view, a, w, 6, view.began + elapsed, .{});
+            try t.expectEqualStrings("◈", w.readCell(0, 6).?.char.grapheme);
+        }
+        view.reduced_motion = false;
     }
     for ([_]m.ProgramStatus{ .idle, .{ .done = .{} }, .{ .blocked = .{ .kind = .auth } }, .{ .@"error" = .{} } }, [_][]const u8{ "", "", "▲ blocked", "▲ error" }) |state, label| {
         try projection.update(&view, .{ .status = state });
@@ -1850,7 +1952,7 @@ test "turn files follow the summary once: five files of five rows, then Ctrl+O s
     try projection.appendFiles(&view, value);
     try projection.appendFiles(&view, value);
     const rows = try committedRows(a, &view, 80);
-    const summary = rowOf(rows, "3 tool calls").?;
+    const summary = rowOf(rows, " · done ").?;
     const first = rowOf(rows, "src/a.zig").?;
     try t.expect(summary < first);
     try t.expectEqualStrings("", rows[first - 1]);
