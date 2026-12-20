@@ -197,3 +197,40 @@ test "interactive validation and save keep project and flag overrides above user
     const items = try config.explain(a, t.io, tmp.dir, &env, .{});
     try t.expectEqualStrings("\"moon\"", items[comptime schema.keyIndex("theme")].value);
 }
+
+test "user scope shows the endpoint and credential variable sources but rejects edits and resets" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const adapter: Adapter = .{ .gpa = t.allocator, .io = t.io, .project = tmp.dir, .env = &env, .config_dir = null, .flags = &.{} };
+    const fields = [_]config.Edit.Change{
+        .{ .name = "base_url", .text = "https://example.org/v1" },
+        .{ .name = "api_key_env", .text = "MAIN_KEY" },
+        .{ .name = "worker_api_key_env", .text = "WORKER_KEY" },
+        .{ .name = "aa_api_key_env", .text = "AA_KEY" },
+    };
+    try config.set(a, t.io, tmp.dir, &env, .user, &fields);
+    const data = try apply(&adapter, a, .{});
+    for (fields) |field| {
+        for (data.rows, 0..) |row, i| {
+            if (!row.is(field.name)) continue;
+            try t.expectEqualStrings("user", row.source);
+            try t.expectEqualStrings(field.text.?, row.value);
+            var panel: Panel = .{ .rows = data.rows, .selected = i };
+            try t.expectEqual(Panel.Action.none, panel.key(.{ .codepoint = '\r' }, false));
+            try t.expectEqual(Panel.Mode.list, panel.mode);
+            try t.expectEqual(Panel.Action.none, panel.key(.{ .codepoint = 'r' }, false));
+            try t.expectError(error.InvalidConfig, apply(&adapter, a, .{
+                .action = .save,
+                .version = data.version,
+                .changes = &.{.{ .key = row.key, .text = null, .original = row.target }},
+            }));
+            break;
+        } else return error.MissingRow;
+    }
+}

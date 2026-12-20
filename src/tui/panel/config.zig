@@ -41,7 +41,8 @@ pub const Row = struct {
     }
 
     pub fn locked(r: Row, scope: Scope) bool {
-        return (r.user_only and scope == .project) or r.env != null or r.collection;
+        return (r.user_only and scope == .project) or r.env != null or r.collection or
+            r.is("base_url") or r.is("api_key_env") or r.is("worker_api_key_env") or r.is("aa_api_key_env");
     }
 };
 
@@ -229,7 +230,7 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Action {
             const r = c.current();
             if (c.busy or r.locked(c.scope)) return .none;
             if (cp == 'r') return if (r.target != null) .reset else .none;
-            const value = r.target orelse if (r.is("worker_api_key_env") and std.mem.eql(u8, r.value, "null")) "" else r.value;
+            const value = r.target orelse r.value;
             c.choice = .{};
             if (r.choices.len != 0) {
                 for (r.choices, 0..) |option, i| if (std.mem.eql(u8, value, option)) {

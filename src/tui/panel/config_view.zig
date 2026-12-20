@@ -24,7 +24,7 @@ fn message(c: *const Config, a: A, w: *const Words) !Text {
     const row = c.current();
     if (row.env) |name| return a.print("{s} {s}", .{ w.env, name });
     if (row.user_only and c.scope == .project) return w.user_only;
-    if (row.collection) return w.collection;
+    if (row.locked(c.scope)) return w.read_only;
     if (row.is("tui")) return w.fallback;
     return "";
 }
