@@ -9,9 +9,9 @@ const instruction =
     \\start_dir is the session's initial directory. The last receipt reports the committed default cwd on change or accepted edit, not a one-call override. Check pwd -P if unsure.
     \\
     \\$HANU_CONTEXT_FILE is closed history, excluding this batch. JSONL: one object per line, keyed by kind. user/note require text; assistant takes text and/or tool_calls:[{call_id,name:"bash",args:{command,...}}]. Follow calls immediately with one tool_output {call_id,output} each in order; use unique call IDs. A note closes an open user, never a call. Preserve only authorized assistant opaque_ref or opaque_refs (not both). Replace atomically; edits force full replay, invalid drafts roll back.
-    \\
-    \\Keep your plan in $HANU_TODO_FILE, one item per line: "- [x] done", "- [>] current", "- [ ] pending".
-    \\
+;
+
+const meter =
     \\[meter] last_in=measured input/configured capacity, soft=optional user budget (last_in as uncapped % of budget), last_cached=same input's cached tokens (0* recorded zero, possibly unreported), file=closed base bytes/limit before this batch, total=cumulative in/cached/out, cost=USD, turn=completed count, elapsed=run time to model completion, result=this call. ? unknown; pre-edit stale. Use available skills when they fit; inspect their instructions before acting.
 ;
 
@@ -40,6 +40,7 @@ pub const ProjectInstructions = struct {
 };
 
 pub const Options = struct {
+    mode: enum { interactive, unattended, steerable } = .interactive,
     role: @import("types.zig").Role = .agent,
     extra: []const u8 = "",
     replace: bool = false,
@@ -55,7 +56,13 @@ pub fn build(a: std.mem.Allocator, start_dir: []const u8, os: []const u8, shell:
     if (std.unicode.utf8ValidateSlice(start_dir)) {
         try out.print(a, "{f}", .{std.json.fmt(start_dir, .{ .escape_unicode = true })});
     } else try out.append(a, '?');
-    try out.print(a, "\nos: {s}\nshell: {s}\n\n{s}\n", .{ os, shell, instruction });
+    try out.print(a, "\nos: {s}\nshell: {s}\n\n{s}\n\n", .{ os, shell, instruction });
+    switch (opts.mode) {
+        .interactive => try out.appendSlice(a, "Keep your plan in $HANU_TODO_FILE, one item per line: \"- [x] done\", \"- [>] current\", \"- [ ] pending\".\n\n"),
+        .unattended => try out.appendSlice(a, "This run is unattended: no one will reply until it ends. Do the task now; do not stop to ask for approval.\n\n"),
+        .steerable => {},
+    }
+    try out.appendSlice(a, meter ++ "\n");
     if (opts.role == .advisor) {
         if (!opts.replace) try out.print(a, "\n{s}\n", .{advisor});
         if (opts.extra.len != 0) try out.print(a, "\n{s}\n", .{opts.extra});

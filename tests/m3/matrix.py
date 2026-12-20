@@ -4,6 +4,9 @@ sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, P, Terminal, answer, complete, dump, exe, locate, outputs, project, setup, tool, users, wait
 
 
+UNATTENDED = 'This run is unattended: no one will reply until it ends. Do the task now; do not stop to ask for approval.'
+
+
 def fact(text):print(text,flush=True)
 def one(id,*items):return [complete(id,*items)],False
 def ctx_cwd(path):return b'\x1b]7;file://'+socket.gethostname().encode()+urllib.parse.quote(str(path),safe='/').encode()+b'\x1b\\'
@@ -19,6 +22,7 @@ def prefix():
         mr,cr,_=lab.snapshot(sd,'rewound');assert mr['head']==m1['head'] and cr==ctx1 and mr['usage']==m1['usage']
         term.submit('THREE');c,b=lab.wires[-1];roles=[(v.get('role'),v.get('content')) for v in b['input']];old=prev(b)
         fact(f'wire turn 3 conn={c}, previous_response_id={old!r}, input={roles!r}')
+        assert all(UNATTENDED not in body['instructions'] for _, body in lab.wires)
         assert old is None, f'post-rewind wire leaked stale previous_response_id: {old}'
         assert len(lab.wires)==3 and c!=lab.wires[1][0] and roles==[('user','ONE'),('assistant','answer-1'),('user','THREE')]
 
@@ -423,6 +427,7 @@ def jsonl_multi_turn():
         assert [(r['turn'], r['stop_reason'], r['input_tokens'], r['cached_tokens']) for r in results] == [(1, 'done', 10, 4), (2, 'done', 10, 4)]
         assert [row['diagnostic'] for row in rows if 'diagnostic' in row] == ['NoActiveTurn']
         (conn1, first), (conn2, second) = lab.wires
+        assert UNATTENDED not in first['instructions'] and first['instructions'] == second['instructions']
         assert lab.gets == 1 and lab.posts == 0 and conn1 == conn2
         assert prev(first) is None and prev(second) == 'r1' and users(first) == ['ONE'] and users(second) == ['TWO']
         fact('JSONL: two turns, one WS connection; second request continues r1')
@@ -472,7 +477,9 @@ def jsonl_stdin_modes():
             assert plain.stdout == 'ok\n' and os.read(read_fd, 64) == b'/cancel\n'
         finally:
             os.close(read_fd)
-        assert [users(body)[-1] for _, body in lab.wires] == ['terminal', 'piped', 'plain']
+        lab.cli('-p', 'devnull', '--json-events')
+        assert [users(body)[-1] for _, body in lab.wires] == ['terminal', 'piped', 'plain', 'devnull']
+        assert [body['instructions'].splitlines().count(UNATTENDED) for _, body in lab.wires] == [1, 0, 1, 1]
         fact('stdin modes: JSON skips TTY, reads pipe; plain -p leaves pipe unread')
 
 

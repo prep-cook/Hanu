@@ -132,6 +132,11 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
     var noninteractive = opts;
     noninteractive.interactive = false;
     noninteractive.defer_navigation = launch.json;
+    // A JSON controller can send replies over a pipe or socket. Never probe for pending input.
+    noninteractive.live_steering = launch.json and if (launch.in.stat(io)) |stat| switch (stat.kind) {
+        .file, .character_device => false,
+        else => true,
+    } else |_| true;
     var engine = try rt.init(gpa, io, dir, env, cwd, noninteractive, launch.resumed, view.observer());
     defer engine.deinit();
     var run_arena = std.heap.ArenaAllocator.init(gpa);
