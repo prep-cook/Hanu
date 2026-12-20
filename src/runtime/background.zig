@@ -107,10 +107,21 @@ pub const Set = struct {
     }
 
     pub fn add(set: *Set, store: *Store, op: task.Op, shell: m.ShellSnapshot, cwd: Text) !u32 {
+        if (set.entries.count() >= set.limit) return error.TaskLimit;
+        return set.insert(store, op, shell, cwd, false);
+    }
+
+    /// No admission policy: this process already exists. Never add it to Plan.reserved.
+    pub fn adopt(set: *Set, store: *Store, id: Text, spec: m.CommandSpec, shell: m.ShellSnapshot, cwd: Text) !u32 {
+        return set.insert(store, .{ .op = .watch, .id = id, .command = spec.command, .timeout_s = spec.timeout_s }, shell, cwd, true);
+    }
+
+    fn insert(set: *Set, store: *Store, op: task.Op, shell: m.ShellSnapshot, cwd: Text, adopted: bool) !u32 {
         if (set.unknown != 0) return error.EffectsUnknown;
         const i = set.holes.peek() orelse set.high;
-        if (set.entries.count() >= set.limit or i >= task.capacity) return error.TaskLimit;
         const id = try task.Id.parse(op.id);
+        if ((id.op == task.handover_op) != adopted) return error.InvalidTask;
+        if (!id.validSlot(i)) return error.TaskLimit;
         if (set.ids.contains(id)) return error.InvalidTask;
         // Retirement, including rollback after a failed commit, cannot allocate.
         try set.holes.ensureTotalCapacity(set.a, i + 1);
@@ -257,6 +268,7 @@ pub const Slot = struct {
     monitor: exec.Archive.Monitor = .{ .changed = undefined },
     reported: bool = false,
     future: ?Io.Future(void) = null,
+    adopted: ?*std.heap.ArenaAllocator = null,
     result: ?m.BackgroundResult = null,
     start: ?task.Facts = null,
 
@@ -290,6 +302,12 @@ pub const Slot = struct {
     pub fn awaitWorker(s: *Slot) void {
         if (s.future) |*f| f.await(s.io);
         s.future = null;
+        if (s.adopted) |mem| {
+            const a = mem.child_allocator;
+            mem.deinit();
+            a.destroy(mem);
+            s.adopted = null;
+        }
     }
 
     pub fn launch(s: *Slot, worker: Worker) void {
@@ -388,8 +406,13 @@ pub const Slot = struct {
             }
             return;
         };
+        s.finish(file, tool);
+    }
+
+    pub fn finish(s: *Slot, file: ?Io.File, out: anyerror!m.ToolExec) void {
         const path = s.finishArchive(file);
-        const progress = archive.progress;
+        const tool = out catch return;
+        const progress = s.bg.archive.progress;
         const exited = !tool.timed_out and !tool.cancelled and tool.exit_code != null;
         s.result = .{
             .id = s.id,
@@ -416,6 +439,7 @@ pub const Slot = struct {
         const archive = &s.bg.archive;
         defer archive.publish(s.io);
         defer f.close(s.io);
+        if (!archive.progress.hasArchive()) return null;
         f.sync(s.io) catch archive.fail(.sync);
         const current = Store.openArchiveAt(s.io, s.scratch, s.path) catch return s.unverified(.identity);
         defer current.close(s.io);
@@ -459,4 +483,16 @@ test "S3 sync, replacement and size failures are not policy cuts" {
         try t.expect(progress.log_incomplete and progress.cut == null);
         try t.expectEqual(3, progress.saved_bytes);
     }
+}
+
+test "handover: terminal verification cannot restore an unverified empty archive" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "bg-1-1-17";
+    var buf: [128]u8 = undefined;
+    var slot: Slot = .{ .io = t.io, .path = try task.archivePath(&buf, id), .scratch = tmp.dir };
+    const f = try Store.createBackgroundArchive(t.io, tmp.dir, id);
+    slot.bg.archive.fail(.identity);
+    try t.expect(slot.finishArchive(f) == null);
 }

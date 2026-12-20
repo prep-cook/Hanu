@@ -100,29 +100,7 @@ pub fn Turn(comptime Runtime: type) type {
             Accounting.publishUsage(r, .running);
         }
 
-        const ExecJob = struct {
-            pub_: Publish,
-            a: A,
-            shell: m.ShellSnapshot,
-            call: m.Call,
-            opts: exec.Options,
-            authorized: Io.Event = .unset,
-            out: anyerror!m.ToolExec = error.NotStarted,
-
-            fn preview(ptr: *anyopaque, parts: [2][]const u8, total: u64) void {
-                const j: *ExecJob = @ptrCast(@alignCast(ptr));
-                const r = j.pub_.rt;
-                r.queue.output(r.io, r.gpa, j.pub_.key, j.call.call_id, parts, total);
-            }
-
-            fn run(j: *ExecJob) void {
-                const r = j.pub_.rt;
-                j.authorized.wait(r.io) catch return;
-                defer j.pub_.end(.exec);
-                if (r.observer.receive != null) j.opts.preview = .{ .ptr = j, .update = ExecJob.preview };
-                j.out = exec.run(j.a, r.io, r.base, j.shell, j.call.args, j.opts);
-            }
-        };
+        const ExecJob = @import("handover.zig").Job(Runtime);
 
         pub fn timer(p: Publish, t: tr.Ticket, ms: u32) void {
             const wake = t.wait(p.rt.io, ms) catch null;
@@ -130,6 +108,10 @@ pub fn Turn(comptime Runtime: type) type {
         }
 
         pub fn wait(r: *Runtime, key: Mail.Key, k: Mail.Kind, f: *Io.Future(void)) anyerror!?tr.Ticket {
+            return waitFor(r, key, k, f, null);
+        }
+
+        fn waitFor(r: *Runtime, key: Mail.Key, k: Mail.Kind, f: *Io.Future(void), request: ?*ExecJob.Request) anyerror!?tr.Ticket {
             errdefer {
                 r.stop.store(true, .release);
                 f.cancel(r.io);
@@ -138,8 +120,23 @@ pub fn Turn(comptime Runtime: type) type {
                 const ev = try r.queue.take(r.io, k, r.target != null);
                 defer ev.release(r.gpa);
                 switch (ev.data) {
+                    .spawned => |info| if (request) |req| {
+                        if (r.target == null and std.meta.eql(info.token, req.job.token)) {
+                            if (r.observer.movable) |notify| try notify(r.observer.ptr.?, info);
+                        }
+                    },
                     .background_ready => Tasks.refreshTasks(r),
                     .command => |cmd| {
+                        if (cmd == .move_to_background) {
+                            const req = request orelse continue;
+                            if (!r.opts.canTask() or !std.meta.eql(cmd.move_to_background, req.job.token) or key.epoch != r.epoch) continue;
+                            ExecJob.move(req, f) catch |err| {
+                                if (!r.session.usable) return err;
+                                try r.report(.{ .diagnostic = @errorName(err) });
+                            };
+                            if (req.receipt != null) return null;
+                            continue;
+                        }
                         try Controls.liveCommand(r, cmd);
                         if (cmd == .task_window) continue;
                         if (r.target != null and k != .exec) f.cancel(r.io);
@@ -180,7 +177,7 @@ pub fn Turn(comptime Runtime: type) type {
             r.budget = snap.budget.measured(usage).projected(snap.budget.file, snap.last_edit_turn).configured(r.opts.context_window, r.opts.context_budget);
             defer r.budget = prior;
             executeCalls(r, a, b, key) catch |err| {
-                if (b.results.items.len != 0 and b.results.items.len == r.session.meta.intents.len) _ = try r.session.selectHead(r.session.meta.branch, b.guard.pre_head, .{ .guard = b.guard, .results = b.results.items });
+                if (b.results.items.len != 0 and r.session.usable and b.results.items.len == r.session.meta.intents.len + b.guard.moves) _ = try r.session.selectHead(r.session.meta.branch, b.guard.pre_head, .{ .guard = b.guard, .results = b.results.items });
                 return err;
             };
         }
@@ -195,18 +192,24 @@ pub fn Turn(comptime Runtime: type) type {
                 const artifact = try a.print("artifacts/{d}-{s}.log", .{ @backingInt(b.guard.epoch), m.BlobHash.of(call.call_id).hex() });
                 _ = try r.session.dir.createDirPathStatus(r.io, "artifacts", .fromMode(0o700));
                 const file = try r.session.dir.createFile(r.io, artifact, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-                defer file.close(r.io);
-                var w = file.writerStreaming(r.io, &.{});
+                var transferred = false;
+                defer if (!transferred) file.close(r.io);
+                var authorized = false;
+                errdefer if (!authorized) r.session.dir.deleteFile(r.io, artifact) catch {};
                 const draft = try r.session.draftPath(a, b.guard);
                 const dest = try r.session.dir.realPathFileAlloc(r.io, artifact, a);
                 var scratch = std.heap.ArenaAllocator.init(r.gpa);
                 defer scratch.deinit();
                 const tmp = scratch.allocator();
+                const private = if (r.opts.canTask()) try Store.CallFiles.create(tmp, r.io, r.session.working, draft) else null;
+                defer if (!transferred) {
+                    if (private) |files| files.close();
+                };
                 var child: bg.ChildEnv = undefined;
                 var entries: [5 + child.entries.len]m.EnvEntry = undefined;
                 var env: std.ArrayList(m.EnvEntry) = .initBuffer(&entries);
-                env.appendAssumeCapacity(.{ .key = "HANU_CONTEXT_FILE", .value = draft });
-                if (r.opts.interactive) env.appendAssumeCapacity(.{ .key = "HANU_TODO_FILE", .value = try std.fs.path.join(a, &.{ std.fs.path.dirname(draft).?, Files.todo_file }) });
+                env.appendAssumeCapacity(.{ .key = "HANU_CONTEXT_FILE", .value = if (private) |files| files.context else draft });
+                if (r.opts.interactive) env.appendAssumeCapacity(.{ .key = "HANU_TODO_FILE", .value = if (private) |files| files.todo else try std.fs.path.join(a, &.{ std.fs.path.dirname(draft).?, Files.todo_file }) });
                 const handoff = if (r.opts.canTask() and !b.plan.inhibit) try Store.Handoff.create(tmp, r.io, r.session.working, b.guard.epoch, @intCast(index), b.plan.remaining, try Tasks.table(r, tmp), .{ .policy = r.opts.background, .results = b.guard.snapshot.background, .starts = b.starts }) else null;
                 defer if (handoff) |h| h.close();
                 if (handoff) |h| {
@@ -215,27 +218,14 @@ pub fn Turn(comptime Runtime: type) type {
                 }
                 if (r.note_file) |path| env.appendAssumeCapacity(.{ .key = "HANU_NOTE_FILE", .value = path });
                 env.appendSliceAssumeCapacity(Accounting.childEnv(r, &child, Accounting.elapsedMs(r)));
-                var job: ExecJob = .{
-                    .pub_ = .{ .rt = r, .key = key },
-                    .a = a,
-                    .shell = b.shell,
-                    .call = call,
-                    .opts = .{
-                        .scratch = r.session.dir,
-                        .host_env = env.items,
-                        .private_env = r.opts.private_env,
-                        .worker_env = r.opts.worker_env,
-                        .spill = &w.interface,
-                        .spill_path = dest,
-                        .call_id = call.call_id,
-                        .cancel = &r.stop,
-                    },
-                };
-                errdefer if (!job.authorized.isSet()) r.session.dir.deleteFile(r.io, artifact) catch {};
+                const token: Mail.MoveToken = .{ .key = key, .ordinal = @intCast(index) };
+                const job = try ExecJob.create(r, token, call, b.shell, file, dest, env.items, private);
+                defer if (!transferred) job.destroy();
+                defer if (private != null) r.queue.closeMove(r.io, r.gpa, token, call.call_id);
                 const cwd = try exec.effectiveCwd(a, b.shell, call.args);
                 try r.report(.{ .tool_call = call });
                 try r.report(.{ .tool_started = call.call_id });
-                var f = try r.io.concurrent(ExecJob.run, .{&job});
+                var f = try r.io.concurrent(ExecJob.run, .{job});
                 r.session.markIntent(b.guard, .{
                     .call_id = call.call_id,
                     .command = call.args.command,
@@ -245,14 +235,26 @@ pub fn Turn(comptime Runtime: type) type {
                     f.cancel(r.io);
                     return err;
                 };
+                authorized = true;
                 job.authorized.set(r.io);
-                // wait joins the worker even on observer error. Preserve any concrete receipt first.
+                // Only a published move can return without joining. Keep a concrete
+                // receipt even when a foreground observer fails.
                 var wait_error: ?anyerror = null;
-                _ = wait(r, key, .exec, &f) catch |err| blk: {
+                var request: ExecJob.Request = .{ .a = a, .batch = b, .job = job, .cwd = cwd };
+                _ = waitFor(r, key, .exec, &f, &request) catch |err| blk: {
                     wait_error = err;
                     break :blk null;
                 };
-                const result = job.out catch |err| switch (err) {
+                if (request.receipt) |receipt| {
+                    transferred = true;
+                    b.results.appendAssumeCapacity(receipt);
+                    if (r.observer.handed_over) |notify| notify(r.observer.ptr.?, token, b.guard.pre_head, receipt);
+                    Tasks.refreshTasks(r);
+                    try r.report(Runtime.Report.tool(receipt, receipt.head_tail_output));
+                    try r.report(.{ .tool_finished = call.call_id });
+                    continue;
+                }
+                const result = job.result(a, call, cwd, dest) catch |err| switch (err) {
                     error.FileNotFound, error.NotDir, error.InvalidCommand, error.NoExecutable, error.PermissionDenied, error.AccessDenied, error.Canceled => m.ToolExec{
                         .call_id = call.call_id,
                         .command = call.args.command,
@@ -268,6 +270,7 @@ pub fn Turn(comptime Runtime: type) type {
                 if (wait_error) |err| return err;
                 // A navigation racing an already reaped child must not relabel its receipt.
                 if (key.epoch != r.epoch) break;
+                if (private) |files| try files.accept(tmp);
                 if (handoff) |h| {
                     const receipt = try Tasks.accept(r, tmp, b, h, result, cwd);
                     if (receipt) |msg| b.results.items[b.results.items.len - 1].head_tail_output = try a.print("{s}\n[host: {s}]", .{ result.head_tail_output, msg });
@@ -387,7 +390,7 @@ pub fn Turn(comptime Runtime: type) type {
                 defer r.session.releaseGuard(g);
                 // Restore an abandoned draft only when no effect needs evidence.
                 errdefer if (r.session.usable and r.session.active and r.session.meta.epoch == g.epoch and r.session.meta.intents.len == 0) {
-                    _ = r.session.selectHead(r.session.meta.branch, g.pre_head, null) catch {
+                    _ = r.session.selectHead(r.session.meta.branch, r.session.meta.head, null) catch {
                         r.session.usable = false;
                     };
                 };
@@ -516,6 +519,7 @@ pub fn Turn(comptime Runtime: type) type {
                             if (recorded.reasoning_summary.len != 0) try r.report(.{ .reasoning_done = recorded.reasoning_summary });
                             try nodes.append(a, .{ .model_turn = recorded });
                             try dispatch(r, a, &batch, key, recorded.usage);
+                            g = batch.guard;
                             if (Controls.takeTarget(r)) |nav| return Controls.reconcileTo(r, nav, &batch);
                             for (batch.results.items) |result| try nodes.append(a, .{ .tool_exec = result });
                             g.background = try batch.plan.delta(a, &r.slots);

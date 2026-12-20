@@ -30,6 +30,15 @@ L1 `exec/turn_diff` 在每个端点分别固定 Git HEAD，并在返回前重新
 
 使用启动时的 `PATH`，忽略继承的 `GIT_*` 变量，并禁用 hooks、fsmonitor、分页和自动维护。私有仓库不运行用户 filter、外部 diff 或 textconv。若 Git 转换可能在检出时改变 blob，只将该路径标为 `unknown`，原因写 `Git conversion`。普通的 LF 编辑在 `text=auto` 或 `text eol=lf` 下保留计数。将 `/tmp/hanu-diff-<uid>` 下的目录保持为仅 owner 可访问，使用期间加锁，采集后删除。
 
+<a id="moving-a-running-bash-call"></a>
+## 将运行中的 Bash 转入后台
+
+仅当 `Options.canTask()` 成立时才启用 `Observer.movable`，目前限交互式 Advisor 配合 Responses。owner 在进程启动成功后报告单调时钟时间和令牌（epoch、尝试编号、调用序号）。`Runtime.moveToBackground(token)` 投递控制请求，不新增 CLI 或 JSONL 命令。忽略过早、重复或过期的请求。
+
+1. 授权 Bash 前先持久化 intent。用当前草稿初始化调用专用的上下文和待办文件。只导入正常前台返回的修改。转入后台时丢弃本次调用的暂存操作、文件修改和 EXIT 快照，保留同批次先前调用的修改。
+2. 预留任务槽和邮箱容量。监督线程在两次读取之间检查请求，管道无输出或已到 EOF 时也检查。最后一次探测不回收进程。此时进程已退出、已有停止请求或已超时，都不交接。确定交接后，取消前台工作不得向任务发信号。若写入前发布失败，恢复前台监督并处理待执行的取消请求。若无法确定写入结果，回收进程并要求重新打开会话。
+3. 发布后先登记预期的代次令牌并标为运行中，再放行工作线程。保留进程组、截止时间和 future。`Observer.handed_over` 单独报告交接，不触发 `published`。只有任务槽等待工作线程结束。Guard 关闭后才按常规流程结算并判断是否唤醒。
+
 <a id="background-tasks-and-auto-wake"></a>
 ## 后台任务与自动唤醒
 

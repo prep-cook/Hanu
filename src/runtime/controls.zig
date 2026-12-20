@@ -118,6 +118,7 @@ pub fn Controls(comptime Runtime: type) type {
 
         pub fn command(r: *Runtime, c: Command) !void {
             switch (c) {
+                .move_to_background => {}, // Only the matching exec wait can consume it.
                 .bg => |op| try Tasks.backgroundCommand(r, op),
                 // Explicit pages must not suppress the next versioned refresh of the first window.
                 .task_window => |cursor| if (r.observer.tasks) |f| f(r.observer.ptr.?, r.taskWindow(cursor)),

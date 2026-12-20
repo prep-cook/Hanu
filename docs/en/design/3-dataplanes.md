@@ -121,6 +121,8 @@ Messages merges each cumulative usage field by maximum from `message_start.messa
 
 Only Responses uses `previous_response_id`, WS segment clocks and the session ID as `prompt_cache_key`. `Link.roll` and `Budget.failed` in `segment.zig` make pure decisions. SSE always sends full history. Segment limits cannot guarantee socket lifetime.
 
+A move completes one tool call. Run remaining authorized siblings in order, then send their ordered results on the next legal Responses request without waiting for task exit. Do not emit a second start or tool output. One durable settlement can appear in multiple replays.
+
 Publishing background results resets the link immediately, before notifying observers. Chat and Messages reject any selected `background_result` locally with `BackgroundReplayUnsupported` before sending or spending an attempt. Responses performs a full replay on the next request:
 
 - Resolve references through the lineage authorization table. Send them only as `developer` items with a fixed caution and bounded metadata (`<= 1024 B` each). Never send commands, raw branch names, cwd or output in these items. Actual user messages follow history.

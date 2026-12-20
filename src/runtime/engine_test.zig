@@ -3255,3 +3255,62 @@ test "navigation reconciliation removes working/todo.md while cancel and segment
         try t.expectError(error.FileNotFound, r.session.working.statFile(t.io, todo_file, .{}));
     }
 }
+
+test "handover: Responses continues with ordered outputs before exit, then replays settlement" {
+    const t = std.testing;
+    const Peer = struct {
+        const items =
+            \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"echo run >> count; while [[ ! -e done ]]; do sleep .01; done; printf tail\",\"timeout_s\":5}"},{"type":"function_call","name":"bash","call_id":"two","arguments":"{\"command\":\"echo sibling\"}"}
+        ;
+        fn serve(listener: *Io.net.Server, a: A) ![]const u8 {
+            _ = try TestPeer.receive(listener, a, items);
+            return TestPeer.receive(listener, a, "");
+        }
+        fn move(ptr: *anyopaque, info: Runtime.Movable) !void {
+            const rt: *Runtime = @ptrCast(@alignCast(ptr));
+            if (info.token.ordinal == 1) try rt.moveToBackground(info.token);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    var opts = test_advisor;
+    opts.link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .mode = .sse, .key = "fixture", .policy = .{ .max_attempts = 1 } };
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var r: Runtime = undefined;
+    r = try init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), opts, false, .{ .ptr = &r, .movable = Peer.move });
+    defer r.deinit();
+    var peer = try t.io.concurrent(Peer.serve, .{ &listener, a });
+    defer _ = peer.cancel(t.io) catch {};
+    try r.run(.human, "go");
+    const body = try peer.await(t.io);
+    try t.expectEqual(1, r.taskWindow(0).running);
+    const id = try a.dupe(u8, r.session.meta.pending_bg[0].id);
+    const receipt = try a.print("moved to background by the user, task ID {s}", .{id});
+    try t.expect(std.mem.find(u8, body, receipt).? < std.mem.find(u8, body, "sibling\\n").?);
+    try t.expect(std.mem.find(u8, body, "[background_start]") == null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "done", .data = "" });
+    for (0..5000) |_| {
+        if (try r.drainBackground()) break;
+        try Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    }
+    try t.expect(r.canAutoWake());
+    for ([_]Store.Origin{ .background, .human }) |origin| {
+        var reply = try t.io.concurrent(TestPeer.receive, .{ &listener, a, "" });
+        defer _ = reply.cancel(t.io) catch {};
+        try r.run(origin, if (origin == .human) "more" else null);
+        const replay = try reply.await(t.io);
+        try t.expect(std.mem.find(u8, replay, "[background_result]") != null);
+        try t.expect(std.mem.find(u8, replay, id) != null);
+    }
+    const snap = try r.session.snapshot(a);
+    try t.expectEqual(1, snap.background.len);
+    try t.expectEqual(1, std.mem.count(u8, snap.bytes, receipt));
+    try t.expectEqualStrings("run\n", try tmp.dir.readFileAlloc(t.io, "count", a, .unlimited));
+}
