@@ -27,6 +27,7 @@ pub const Preview = struct { ptr: *anyopaque, update: *const fn (*anyopaque, [2]
 pub const Background = struct {
     archive: Archive = .{},
     wake: Io.Event = .unset,
+    max_poll_ms: if (builtin.is_test) i32 else void = if (builtin.is_test) 0 else {},
     probes: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     spawned: bool = false,
     signal: ?u8 = null,
@@ -135,9 +136,15 @@ fn now(io: Io) i64 {
 
 const Drain = struct { timed_out: bool = false, cancelled: bool = false, cut_short: bool = false };
 
+const initial_idle_ms = 10;
+
+fn backoff(idle: i64) i64 {
+    return @min(250, idle * 2);
+}
+
 fn supervise(io: Io, pid: posix.pid_t, fd: posix.fd_t, deadline: i64, sink: ?*Sink, opts: Options) !Drain {
     var polls = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN }};
-    var idle: i64 = 10;
+    var idle: i64 = initial_idle_ms;
     var state: Drain = .{};
     var term_at: ?i64 = null;
     var kill_at: ?i64 = null;
@@ -210,15 +217,21 @@ fn supervise(io: Io, pid: posix.pid_t, fd: posix.fd_t, deadline: i64, sink: ?*Si
         }
         if (opts.background) |bg| {
             bg.wake.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(@max(0, next - now(io))), .clock = .awake } }) catch |err| {
-                if (err == error.Timeout) idle = @min(250, idle * 2);
+                if (err == error.Timeout) idle = backoff(idle);
                 continue;
             };
-            idle = 10;
+            idle = initial_idle_ms;
         } else {
             if (adopted) |bg| {
                 // Reuse the archive reader, including reservation and short-write
                 // handling. The original foreground supervisor still owns this fd.
-                if (try posix.poll(&polls, @intCast(@max(0, next - now(io)))) == 0) continue;
+                const timeout: i32 = @intCast(@max(0, next - now(io)));
+                if (builtin.is_test) bg.max_poll_ms = @max(bg.max_poll_ms, timeout);
+                if (try posix.poll(&polls, timeout) == 0) {
+                    idle = backoff(idle);
+                    continue;
+                }
+                idle = initial_idle_ms;
                 var buf: [Archive.buffer_size]u8 = undefined;
                 const more = bg.archive.read(fd, opts.spill, &buf) catch blk: {
                     bg.archive.fail(.read);

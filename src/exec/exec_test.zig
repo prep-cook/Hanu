@@ -1169,3 +1169,30 @@ test "S3 quiet background backs off, bounds descendant drain and releases after 
     try t.expect(bg.probes >= 5 and bg.probes <= 20);
     try t.expect(bg.archive.done.load(.acquire));
 }
+
+test "silent adopted task increases the pipe poll interval" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    var stop = bash.Cancellation.init(false);
+    var bg: bash.Background = .{};
+    var w: Io.Writer.Allocating = .init(a);
+    var opts = options(tmp.dir, &w.writer, &stop);
+    var transfer: bash.Transfer = .{
+        .ptr = &bg,
+        .spawned = struct {
+            fn spawned(_: *anyopaque, _: i64) void {}
+        }.spawned,
+        .requested = .init(true),
+        .destination = .{ .bg = &bg, .stop = &stop },
+    };
+    transfer.release.set(t.io);
+    opts.transfer = &transfer;
+    const result = try bash.run(a, t.io, &env, .{ .cwd = "/" }, .{ .command = "sleep 0.5", .timeout_s = 4 }, opts);
+    try t.expectEqual(0, result.exit_code.?);
+    try t.expect(transfer.paused.isSet());
+    try t.expect(bg.max_poll_ms > 10 and bg.max_poll_ms <= 250);
+}
