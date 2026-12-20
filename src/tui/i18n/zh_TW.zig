@@ -3,6 +3,28 @@
 const Strings = @import("strings.zig");
 
 pub const strings: Strings = .{
+    .turn = .{
+        .live = .{ "烘焙中", "沖泡中", "燉煮中", "拌炒中", "擺盤中", "攪打中", "燜煮中", "煎封中" },
+        .past = .{ "已烘焙 N", "已沖泡 N", "已燉煮 N", "已拌炒 N", "已擺盤 N", "已攪打 N", "已燜煮 N", "已煎封 N" },
+        .token = "N token",
+        .tokens = "N tokens",
+        .thinking = "以 N 強度思考中",
+        .thought = "已思考 N",
+        .interrupt = "esc 中斷",
+        .todo = "待辦",
+        .done = "完成於 N",
+        .task = "仍有 N 個任務執行中",
+        .tasks = "仍有 N 個任務執行中",
+        .am = "上午 N",
+        .pm = "下午 N",
+        .paused = "已自動暫停 N · 傳送訊息",
+        .nonzero = "exit≠0",
+        .timed_out = "逾時",
+        .cancelled = "已取消",
+        .no_exit = "無退出碼",
+        .unknown = "未知",
+        .incomplete = "日誌不完整",
+    },
     .group = .{ .session = "工作階段", .settings = "模型與設定", .view = "檢視", .help = "說明" },
     .popup_keys = .{ "↑/↓ 選擇", "Tab 自動完成", "Enter 執行", "Esc 關閉" },
     .about = .{

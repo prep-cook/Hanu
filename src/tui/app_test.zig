@@ -614,8 +614,9 @@ test "draw schedules a poll timeout only while working" {
     app.wake_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
     defer for (app.wake_fds) |fd| Io.Threaded.closeFd(fd);
     var poll = [_]posix.pollfd{.{ .fd = app.wake_fds[0], .events = posix.POLL.IN }};
-    try t.expect(View.frame_ms >= 200 and View.frame_ms <= 250);
+    try t.expectEqual(120, View.frame_ms);
     for (0..2) |pass| {
+        app.view.reduced_motion = pass != 0;
         if (pass != 0) {
             const row: rt.TaskView = .{ .id = .{ .epoch = 1, .call = 1, .op = 1 }, .state = .running, .start_ms = 1, .timeout_s = 42 };
             const tasks: rt.TaskViews = .{ .version = 1, .rows = &.{row}, .total = 1 };
@@ -628,7 +629,8 @@ test "draw schedules a poll timeout only while working" {
         for ([_]m.ProgramStatus{ .idle, .{ .working = .{} }, .{ .done = .{} }, .{ .blocked = .{ .kind = .auth } }, .{ .@"error" = .{} }, .idle }) |state| {
             const before = tty.writer().end;
             try projection.update(&app.view, .{ .status = state });
-            try t.expectEqual(@as(i32, if (state == .working) View.frame_ms else -1), try app.draw(&frame));
+            const interval: i32 = if (app.view.reduced_motion) 1000 else View.frame_ms;
+            try t.expectEqual(if (state == .working) interval else -1, try app.draw(&frame));
             const osc = "\x1b]7501;";
             try t.expectEqual(1, std.mem.count(u8, tty.writer().buffered()[before..], osc));
             if (pass != 0 and state != .working) {
@@ -2102,7 +2104,7 @@ test "real layout commits published cells once and paints the live chrome on the
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 13), "◆ Hanu  m · low"));
     try t.expectEqualStrings("❯ Queue another message…", try screenRow(a, win, 11));
     const status = try screenRow(a, win, 9);
-    try t.expect(std.mem.find(u8, status, " echo hello · ") != null and std.mem.endsWith(u8, status, " · esc to interrupt"));
+    try t.expect(std.mem.find(u8, status, " echo hello (↓ ") != null and std.mem.endsWith(u8, status, " · esc to interrupt"));
     try t.expectEqualStrings("● Bash(echo hello)", try screenRow(a, win, 6));
     try t.expectEqualStrings("❯ request", try screenRow(a, win, 4));
     try projection.update(&app.view, .{ .tool_summary = .{ .id = "x", .output = "hello\n", .code = 0, .failed = false, .bytes = 6, .ms = 3 } });

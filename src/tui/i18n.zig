@@ -19,6 +19,7 @@ pub fn of(lang: Language) *const Strings {
 
 /// Every string of a table in field order, walking structs, arrays and slices.
 fn entries(comptime value: anytype) []const []const u8 {
+    @setEvalBranchQuota(2000);
     const T = @TypeOf(value);
     if (T == []const u8) return &.{value};
     var out: []const []const u8 = &.{};
@@ -48,7 +49,11 @@ fn kept(word: []const u8) bool {
     // `a` and `A` are the article.
     if (word.len == 0 or std.mem.eql(u8, word, "a") or std.mem.eql(u8, word, "A")) return false;
     if (word.len == 1) return true;
-    for (word) |c| if (!std.ascii.isAlphabetic(c) and c != '\'') return true;
+    // Accented cooking verbs are words, not literal symbols.
+    var parts = std.mem.splitSequence(u8, word, "é");
+    while (parts.next()) |part| {
+        for (part) |c| if (!std.ascii.isAlphabetic(c) and c != '\'') return true;
+    }
     for (literal) |l| if (std.mem.eql(u8, l, word)) return true;
     return false;
 }

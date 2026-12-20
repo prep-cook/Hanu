@@ -16,9 +16,8 @@ const Dock = tasks.Dock;
 const transcript = @import("transcript.zig");
 const tasks = @import("tasks_view.zig");
 
-const spinner = kit.spin;
+const i18n = @import("i18n.zig");
 const tokens = cells.tokens;
-const duration = cells.duration;
 
 /// `ctx ~14%` (and the token count at 100 columns or more), `ctx 1.2k/?`
 /// when the capacity is unknown, or the file size under pressure.
@@ -268,7 +267,7 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock) !v
     const pal = s.palette();
     const hint = try Doc.single(a, if (s.feedback.items.len != 0) s.feedback.items else s.hint.items);
     var accent = pal.focus;
-    var detail: []const u8 = "";
+    const spinner = if (s.reduced_motion) kit.glyph.still else kit.spin(tick - s.began);
     const unknown_bg = @max(s.unknown_bg, dock.unknown);
     const state: []const u8 = if (unknown_bg != 0) blk: {
         accent = pal.@"error";
@@ -278,36 +277,46 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock) !v
         break :blk if (w.width < 38) kit.glyph.warn ++ " unknown /ack-effects" else try a.print(kit.glyph.warn ++ " effects unknown ({d}) · /ack-effects", .{s.unknown_effects});
     } else if (s.retry_at != 0) blk: {
         accent = pal.warning;
-        break :blk try a.print("{s} retry {d}/{d} in {d}ms ({s})", .{ spinner(tick - s.began), s.retry_n, s.retry_max, @max(0, s.retry_at - tick), try Doc.single(a, s.retry_reason.items) });
+        break :blk try a.print("{s} retry {d}/{d} in {d}ms ({s})", .{ spinner, s.retry_n, s.retry_max, @max(0, s.retry_at - tick), try Doc.single(a, s.retry_reason.items) });
     } else if (s.status == .@"error" or s.status == .blocked) blk: {
         accent = pal.@"error";
         break :blk try a.print(kit.glyph.warn ++ " {s} {s}", .{ @tagName(s.status), try Doc.single(a, s.problem.items) });
     } else if (s.status == .working) blk: {
         accent = pal.accent;
         if (s.running) |i| {
-            const b = &s.blocks.items[i];
-            detail = try a.print(" · {s} · esc to interrupt", .{try duration(a, b.elapsed(tick))});
-            break :blk try a.print("{s} {s}", .{ spinner(tick - s.began), try runningLabel(s, a, b) });
+            break :blk try a.print("{s} {s}", .{ spinner, try runningLabel(s, a, &s.blocks.items[i]) });
         }
-        detail = try a.print(" {s} · esc to interrupt", .{try duration(a, @intCast(@max(0, tick - s.began)))});
-        break :blk try a.print("{s} working", .{spinner(tick - s.began)});
+        break :blk try a.print("{s} {s}" ++ kit.glyph.ellipsis, .{ spinner, i18n.of(s.lang).turn.live[s.turn.verb] });
     } else "";
     const warning = unknown_bg != 0 or s.unknown_effects != 0;
+    const busy = s.status == .working and s.retry_at == 0 and !warning;
+    const words = &i18n.of(s.lang).turn;
+    const plan = if (busy and s.todo.items.items.len != 0) try a.print("{s} {d}/{d}", .{ words.todo, s.todo.done(), s.todo.items.items.len }) else "";
+    const item = if (plan.len != 0) if (s.todo.current()) |current| try Doc.single(a, current.text) else "" else "";
     const left = w;
     const steer = if (s.queued == 0) "" else if (s.steering.held and left.width >= 24) try a.print("steer {d} paused", .{s.queued}) else try a.print("steer {d}", .{s.queued});
     const show_steer = dock.inputs == 0 and steer.len > 0 and left.width >= steer.len + 2 and
         (!warning or left.width >= theme.width(state) + steer.len + 1);
     const reserved: u16 = if (show_steer) @intCast(steer.len + (if (left.width >= theme.width(state) + steer.len + 3) @as(usize, 3) else 1)) else 0;
     const available = left.width - reserved;
+    const full_label = if (available < 3) mem.sliceTo(state, ' ') else state;
+    const detail = if (busy) blk: {
+        var space = available -| theme.width(full_label);
+        if (plan.len != 0) space -|= 3 + theme.width(plan);
+        if (item.len != 0) space -|= 3 + theme.width(item);
+        const elapsed: u64 = @intCast(@max(0, tick - s.began));
+        break :blk try s.turn.detail(a, words, try Doc.single(a, s.effort), elapsed, space);
+    } else "";
     // Leave room for a key's explanation even beside a long command.
     const crowded = hint.len != 0 and detail.len != 0 and
         theme.width(state) +| theme.width(detail) +| 3 +| theme.width(hint) > available;
-    if (crowded) detail = "";
-    const label = if (available < 3 or crowded) mem.sliceTo(state, ' ') else state;
+    const label = if (crowded) mem.sliceTo(state, ' ') else full_label;
     const room = theme.strip(left, 0, available);
-    var used = pal.write(room, y, 0, label, .{ .fg = if (s.status == .working and s.retry_at == 0 and !warning) pal.text else accent });
-    if (s.status == .working and label.len != 0 and !warning and s.retry_at == 0) _ = pal.write(w, y, 0, spinner(tick - s.began), .{ .fg = accent });
-    if (detail.len != 0) used = kit.dim(pal, room, y, used, detail);
+    var used = pal.write(room, y, 0, label, .{ .fg = if (busy) pal.text else accent });
+    if (busy) {
+        _ = pal.write(room, y, 0, spinner, .{ .fg = accent });
+        if (!crowded) used = kit.dim(pal, room, y, used, detail);
+    }
     if (show_steer) {
         if (used != 0 and reserved > steer.len + 1) used = kit.separator(pal, left, y, used, .default) else used += @intFromBool(used != 0);
         used = pal.write(left, y, used, steer, .{ .fg = pal.warning });
@@ -323,20 +332,14 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock) !v
     }
     // The plan while busy, after everything above: errors, retries and
     // pending effects replace the busy state and with it this segment.
-    const busy = s.status == .working and s.retry_at == 0 and !warning;
-    if (busy and s.todo.items.items.len != 0 and left.width -| used >= 16) {
+    if (plan.len != 0 and left.width -| used > 3) {
         used = kit.separator(pal, left, y, used, .default);
-        _ = try todoSegment(s, a, left, y, used);
+        used = kit.dim(pal, left, y, used, plan);
+        if (item.len != 0 and left.width -| used > 2) {
+            used = pal.write(left, y, used + 1, kit.glyph.task, .{ .fg = pal.focus });
+            _ = pal.write(left, y, used + 1, item, .{ .fg = pal.text });
+        }
     }
-}
-
-/// `todo 3/6 ▸ <current item>`, cut to the window.
-fn todoSegment(s: *const View, a: A, w: v.Window, y: u16, x: u16) !u16 {
-    const pal = s.palette();
-    var stop = kit.dim(pal, w, y, x, try a.print("todo {d}/{d}", .{ s.todo.done(), s.todo.items.items.len }));
-    const item = s.todo.current() orelse return stop;
-    stop = pal.write(w, y, stop + 1, kit.glyph.task, .{ .fg = pal.focus });
-    return pal.write(w, y, stop + 1, try Doc.single(a, item.text), .{ .fg = pal.text });
 }
 
 /// Bottom-anchor the live frame; live_top is its first row.

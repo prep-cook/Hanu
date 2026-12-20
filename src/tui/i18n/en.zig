@@ -3,6 +3,28 @@
 const Strings = @import("strings.zig");
 
 pub const strings: Strings = .{
+    .turn = .{
+        .live = .{ "Baking", "Brewing", "Simmering", "Sautéing", "Plating", "Whisking", "Braising", "Searing" },
+        .past = .{ "Baked for N", "Brewed for N", "Simmered for N", "Sautéed for N", "Plated for N", "Whisked for N", "Braised for N", "Seared for N" },
+        .token = "N token",
+        .tokens = "N tokens",
+        .thinking = "thinking with N effort",
+        .thought = "thought for N",
+        .interrupt = "esc to interrupt",
+        .todo = "todo",
+        .done = "done N",
+        .task = "N task still running",
+        .tasks = "N tasks still running",
+        .am = "N AM",
+        .pm = "N PM",
+        .paused = "Auto paused N · send a message",
+        .nonzero = "exit≠0",
+        .timed_out = "timeout",
+        .cancelled = "cancelled",
+        .no_exit = "no exit",
+        .unknown = "unknown",
+        .incomplete = "incomplete",
+    },
     .group = .{ .session = "Session", .settings = "Model & settings", .view = "View", .help = "Help" },
     .popup_keys = .{ "↑/↓ select", "Tab complete", "Enter run", "Esc close" },
     .about = .{
