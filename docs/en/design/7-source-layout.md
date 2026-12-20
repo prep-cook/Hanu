@@ -25,7 +25,7 @@ Inside `src/config/`:
 In `src/store/`:
 
 - `session.zig` owns the writer, turn guards and commits. `metadata.zig` checks publication metadata and plans pending tasks. `background_history.zig` indexes their origins and settlements.
-- `journal.zig` frames JSONL records in 16 KiB chunks, verifies hashes and annotations, and replays the journal for recovery and hot forks. `files.zig` handles bounded reads, file identity and atomic replacement. `archives.zig` opens, creates, copies and collects archives.
+- `journal.zig` frames JSONL records in 16 KiB chunks, verifies hashes and annotations, and replays the journal for recovery and hot forks. `files.zig` handles bounded reads, file identity and atomic replacement. `archives.zig` opens, creates, copies and collects archives. It renames pinned spills on adoption. `call_files.zig` isolates editable files per movable call.
 - `scan.zig` walks sessions, streams verified batches and salvages damaged logs. `inventory.zig` handles names, listings and locked removal. `report.zig` builds exports and run handoffs; `handoff.zig` manages the separate live task exchange.
 - `stats.zig` owns the daily cache and range summaries. A clean zero-byte journal with no `meta.json` means the session has not started. After publication, a zero-byte journal is unreadable, including in a fork. `src/runtime/engine.zig` exposes inventory and Stats. L3 supplies the private cache directory and clock reading.
 

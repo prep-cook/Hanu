@@ -53,8 +53,12 @@ pub fn begin(a: *Archive) void {
 }
 
 fn reserve(a: *Archive) usize {
+    return @intCast(a.reserveBytes(buffer_size));
+}
+
+fn reserveBytes(a: *Archive, bytes: u64) u64 {
     if (a.progress.archive_error != null or a.discard != null) return 0;
-    const wanted = @min(buffer_size, a.policy.archive_max - a.progress.saved_bytes);
+    const wanted = @min(bytes, a.policy.archive_max - a.progress.saved_bytes);
     if (wanted == 0) {
         a.discard = .archive_max;
         return 0;
@@ -102,7 +106,33 @@ fn accept(a: *Archive, w: *Io.Writer, bytes: []const u8) void {
     }
 }
 
-fn read(a: *Archive, fd: posix.fd_t, w: *Io.Writer, buf: *[buffer_size]u8) !bool {
+/// The writer is paused at N. A spilled file already contains the entire prefix;
+/// otherwise only the bounded raw sink spans need writing. Never replay the preview.
+pub fn seed(a: *Archive, io: Io, sink: *const @import("sink.zig"), file: Io.File, w: *Io.Writer) void {
+    const n = sink.total;
+    if (n == 0) return;
+    const keep = a.reserveBytes(n);
+    defer a.refund(keep - a.progress.saved_bytes);
+    defer a.progress.observed_bytes = n;
+    if (sink.spilled) {
+        if (keep < n) file.setLength(io, keep) catch return a.fail(.write);
+        a.progress.saved_bytes = keep;
+    } else {
+        for (sink.rawPrefix()) |part| {
+            const len = @min(part.len, keep - a.progress.saved_bytes);
+            if (len != 0) a.accept(w, part[0..len]);
+            if (a.progress.archive_error != null) return;
+        }
+    }
+    if (keep < n) {
+        a.discard = if (keep == a.policy.archive_max) .archive_max else .archive_total;
+        a.progress.cut = a.discard;
+        a.progress.cut_offset = keep;
+        a.progress.log_incomplete = true;
+    }
+}
+
+pub fn read(a: *Archive, fd: posix.fd_t, w: *Io.Writer, buf: *[buffer_size]u8) !bool {
     const reserved = a.reserve();
     const before = a.progress.saved_bytes;
     defer a.refund(reserved - (a.progress.saved_bytes - before));
@@ -154,4 +184,36 @@ test "S3 exhausted reservation is not a wait queue or a temporary cut" {
     try t.expectEqual(0, second.progress.cut_offset.?);
     try t.expectEqual(1, second.progress.observed_bytes);
     try t.expect(second.progress.archive_error == null);
+}
+
+test "handover prefix cut charges saved bytes once; write failure refunds the rest" {
+    const t = std.testing;
+    const Sink = @import("sink.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "spill", .{});
+    defer file.close(t.io);
+    var total = Budget.init(1);
+    var sink: Sink = .{};
+    var failed: Io.Writer = .failing;
+    @memcpy(sink.writable()[0..5], "hello");
+    sink.advance(&failed, 5);
+    var bad: Archive = .{ .shared = &total };
+    bad.seed(t.io, &sink, file, &failed);
+    try t.expectEqual(.write, bad.progress.archive_error.?);
+    try t.expectEqual(5, bad.progress.observed_bytes);
+    try t.expectEqual(1, total.load(.acquire));
+    for ([_]bool{ false, true }) |spilled| {
+        var ok: Archive = .{ .shared = &total, .policy = .{ .archive_max = 3, .archive_total = 10 } };
+        sink.spilled = spilled;
+        if (spilled) try file.writePositionalAll(t.io, "hello", 0);
+        var writer = file.writerStreaming(t.io, &.{});
+        ok.seed(t.io, &sink, file, &writer.interface);
+        try t.expectEqual(.archive_max, ok.progress.cut.?);
+        try t.expectEqual(3, ok.progress.cut_offset.?);
+        try t.expectEqual(3, try file.length(t.io));
+        try t.expectEqual(4, total.load(.acquire));
+        ok.retire();
+        try t.expectEqual(1, total.load(.acquire));
+    }
 }

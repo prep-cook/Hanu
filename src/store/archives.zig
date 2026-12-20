@@ -63,6 +63,31 @@ pub fn createBackgroundArchive(io: Io, dir: Io.Dir, id: []const u8) !Io.File {
     return f;
 }
 
+/// Rename the verified leaf, never copying or reopening it for writing. The caller
+/// retains the streaming descriptor (and its offset) through terminal verification.
+pub fn adoptArchive(io: Io, dir: Io.Dir, file: Io.File, source: []const u8, id: []const u8, bytes: u64) !void {
+    const ref = try Ref.parse(source);
+    if (ref.bg or !ref.canonical) return error.InvalidArtifact;
+    const artifacts = try dir.openDir(io, "artifacts", fs.create_dirs.open_options);
+    defer artifacts.close(io);
+    const bg = try artifacts.createDirPathOpen(io, "bg", fs.create_dirs);
+    defer bg.close(io);
+    if ((try bg.stat(io)).permissions.toMode() & 0o5777 != owner.private_dir.toMode()) return error.InvalidArtifact;
+    var buf: [128]u8 = undefined;
+    const leaf = Io.Dir.path.basename(try m.task.archivePath(&buf, id));
+    try verifyPinned(io, artifacts, ref.leaf, file, bytes);
+    try artifacts.renamePreserve(ref.leaf, bg, leaf, io);
+    try verifyPinned(io, bg, leaf, file, bytes);
+    try owner.syncDir(bg);
+    try owner.syncDir(artifacts);
+}
+
+fn verifyPinned(io: Io, dir: Io.Dir, leaf: []const u8, file: Io.File, bytes: u64) !void {
+    const named = try dir.statFile(io, leaf, .{ .follow_symlinks = false });
+    const pinned = try file.stat(io);
+    if (named.kind != .file or named.inode != pinned.inode or pinned.nlink != 1 or pinned.permissions.toMode() & 0o7777 != owner.private_file.toMode() or pinned.size != bytes) return error.InvalidArtifact;
+}
+
 pub fn openArchiveAt(io: Io, dir: Io.Dir, path: []const u8) !Io.File {
     return (try Ref.parse(path)).open(io, dir);
 }

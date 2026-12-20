@@ -13,6 +13,7 @@ const journal_format = @import("journal.zig");
 const replay = journal_format.Replay(Session);
 
 pub const Handoff = @import("handoff.zig");
+pub const CallFiles = @import("call_files.zig");
 pub const inventory = @import("inventory.zig").Inventory(verify);
 pub const stats = @import("stats.zig");
 
@@ -43,6 +44,7 @@ pub const batchEnd = replay.batchEnd;
 pub const turnFiles = replay.turnFiles;
 pub const appendTurnFiles = replay.appendTurnFiles;
 pub const createBackgroundArchive = archives.createBackgroundArchive;
+pub const adoptArchive = archives.adoptArchive;
 pub const openArchiveAt = archives.openArchiveAt;
 pub const ForkFailure = archives.ForkFailure;
 pub const fork = replay.fork;
