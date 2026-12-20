@@ -1578,16 +1578,15 @@ test "only a net task plan earns the interruption discard notice" {
     var notices: usize = 0;
     var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{ .ptr = &notices, .receive = Notices.observe });
     defer r.deinit();
-    for (0..2) |cancel| {
+    for ([_][]const u8{ "first", "second" }, 0..) |id, cancel| {
         const g = try r.session.begin(a, .human);
         var b: Batch = .{
             .guard = g,
             .shell = g.snapshot.shell,
-
-            .planned = &.{.{ .call_id = "tool", .args = .{ .command = "true" } }},
+            .planned = &.{.{ .call_id = id, .args = .{ .command = "true" } }},
         };
-        try r.session.markIntent(g, .{ .call_id = "tool" });
-        try b.results.append(a, .{ .call_id = "tool", .exit_code = 0 });
+        try r.session.markIntent(g, .{ .call_id = id });
+        try b.results.append(a, .{ .call_id = id, .exit_code = 0 });
         if (cancel != 0) try b.plan.cancel.append(a, 0);
         try Controls.command(&r, .cancel);
         try t.expectError(error.Reconciled, Controls.reconcileTo(&r, Controls.takeTarget(&r).?, &b));

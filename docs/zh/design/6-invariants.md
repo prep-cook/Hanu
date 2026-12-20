@@ -47,7 +47,9 @@
 崩溃后存在未决前台 intent 或无主的 `pending_bg` 表示 `EffectsUnknown`。阻止发送、换 head 和重新运行。绝不从 staging、未发布行、PID 或日志推断已完成。`start` 报告 `unknown_effects` / `unknown_bg` 和 `auto_rerun:false`。
 - `unknown_bg` 列出所有无主的待结算 ID。受阻轮次报告 `effects_unknown:true`，若为最后一轮则退出 `4`。有未决操作或结果未知时，`--fork` 拒绝复制，即使原会话还在运行。
 
-元数据发布前，即使交接日志已同步，原 intent 仍未决。发布后，即使工具批次回滚，交接回执和待结算 ID 仍保留。执行 `/ack-effects` 后也不得在该谱系上复用调用 ID。发布终态批次时原子移除相应的待结算项。
+元数据发布前，即使交接日志已同步，原 intent 仍未决。若 `/ack-effects` 或运行时回滚清除了 intent 却未发布结果，同一次元数据写入会将这些调用 ID 移入 `retired_call_ids`。本会话不得复用这些 ID。
+
+发布后，即使工具批次回滚，交接回执和待结算 ID 仍保留。执行 `/ack-effects` 后也不得在该谱系上复用调用 ID。发布终态批次时原子移除相应的待结算项。
 
 在使用 `/ack-effects` 前核实外部进程和工作区。确认会清除两类不确定性、推进 epoch、保留 `head` 且不撤销任何内容。绝不重复结算已发布结果。
 

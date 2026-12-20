@@ -637,7 +637,9 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
     }
     var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
     defer s.close();
-    try t.expectEqual(head, (try s.begin(a, .human)).pre_head);
+    const retry = try s.begin(a, .human);
+    try t.expectEqual(head, retry.pre_head);
+    try t.expectError(error.CallAlreadyExecuted, s.checkIntent(retry, call.call_id));
     _ = try s.selectHead("main", .root, null);
     _ = try s.commit(try s.begin(a, .human), &turn, 4);
 }
@@ -2957,8 +2959,8 @@ test "journal readers disagree only by policy on oversize records and a torn tai
 }
 
 test "handover crash cuts keep one effect, receipt and settlement across two reopens" {
-    // Old metadata with a complete next record simulates death between journal sync and rename.
-    for (0..7) |cut| {
+    // Before publication: spawn only (-1), receipt without its LF (0), synced record (1).
+    for ([_]i8{ -1, 0, 1, 2, 3, 4, 5, 6 }) |cut| {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
         var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -2972,7 +2974,7 @@ test "handover crash cuts keep one effect, receipt and settlement across two reo
             try s.markIntent(g, .{ .call_id = call.call_id });
             var child = try std.process.spawn(t.io, .{ .argv = &.{ "bash", "-c", call.args.command }, .cwd = .{ .dir = tmp.dir } });
             try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(t.io));
-            if (cut > 0) {
+            if (cut >= 0) {
                 const id = try a.print("bg-{d}-1-17", .{@backingInt(g.epoch)});
                 const tool: m.ToolExec = .{ .call_id = call.call_id, .command = call.args.command, .task_id = id, .head_tail_output = try a.print("moved to background by the user, task ID {s}", .{id}) };
                 var before = try s.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
@@ -2993,7 +2995,8 @@ test "handover crash cuts keep one effect, receipt and settlement across two reo
                     _ = try s.commitBackground(&.{item});
                     try t.expectError(error.InvalidBackground, s.commitBackground(&.{item}));
                 }
-                if (cut % 2 == 1) try fs.atomic(t.io, s.dir, "meta.json", before);
+                if (cut == 0) try s.journal.setLength(t.io, try s.journal.length(t.io) - 1);
+                if (cut == 0 or @mod(cut, 2) == 1) try fs.atomic(t.io, s.dir, "meta.json", before);
             }
         }
         if (cut == 6) {
@@ -3025,7 +3028,9 @@ test "handover crash cuts keep one effect, receipt and settlement across two reo
                 try t.expectEqual(@as(usize, @intFromBool(cut < 2)), s.meta.intents.len);
                 try t.expectEqual(1, try s.acknowledgeEffects());
             }
-            if (cut >= 2) try t.expectError(error.CallAlreadyExecuted, s.checkIntent(try s.begin(a, .human), call.call_id));
+            const retry = try s.begin(a, .human);
+            try t.expectError(error.CallAlreadyExecuted, s.markIntent(retry, .{ .call_id = call.call_id }));
+            try s.checkIntent(retry, "fresh");
             try t.expectEqualStrings("x\n", try s.dir.readFileAlloc(t.io, "counter", a, .unlimited));
         }
     }
@@ -3050,7 +3055,9 @@ test "handover batch rollback preserves earlier intent and rejects retry" {
     try t.expectEqualStrings("first", s.meta.intents[0]);
     try t.expectError(error.MissingResult, s.selectHead("main", g.pre_head, .{ .guard = g, .results = &.{ move, first } }));
     _ = try s.selectHead("main", g.pre_head, .{ .guard = g, .results = &.{ first, move } });
-    try t.expectError(error.CallAlreadyExecuted, s.checkIntent(try s.begin(a, .human), "second"));
+    const retry = try s.begin(a, .human);
+    try t.expectError(error.CallAlreadyExecuted, s.checkIntent(retry, "second"));
+    try t.expectError(error.CallAlreadyExecuted, s.checkIntent(retry, "first"));
 }
 
 test "handover: only the exact origin can settle and a move cannot register as a watch" {

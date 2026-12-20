@@ -45,6 +45,8 @@ pub const Meta = struct {
     epoch: m.Epoch,
     context_hash: m.BlobHash,
     intents: []const []const u8,
+    // No journal result can guard these IDs after acknowledgment or live rollback.
+    retired_call_ids: []const []const u8 = &.{},
     pending_bg: []const PendingBg = &.{},
     // Session policy, not lineage telemetry. Moving the head never replenishes it.
     auto_used: u32 = 0,

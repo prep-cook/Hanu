@@ -43,7 +43,9 @@
 A pending foreground intent or unowned `pending_bg` after a crash means `EffectsUnknown`. Block sends, head changes and reruns. Never infer completion from staging, unpublished lines, PIDs or logs. `start` reports `unknown_effects` / `unknown_bg` and `auto_rerun:false`.
 - Include every unowned pending ID in `unknown_bg`. A blocked turn reports `effects_unknown:true` and exits `4` if last. Even on a live source, `--fork` refuses pending or unknown effects.
 
-Before metadata publication, even a synced handover leaves the original intent unresolved. After publication, the receipt and pending ID survive a tool-batch rollback. Reject reuse of the call ID on that lineage, even after `/ack-effects`. A terminal batch removes its pending entries atomically.
+Before metadata publication, even a synced handover leaves the original intent unresolved. When `/ack-effects` or a live rollback clears intents without publishing results, the same metadata write moves their IDs to `retired_call_ids`. Reject those IDs throughout the session.
+
+After publication, the receipt and pending ID survive a tool-batch rollback. Reject reuse of the call ID on that lineage, even after `/ack-effects`. A terminal batch removes its pending entries atomically.
 
 Check external processes and the workspace before `/ack-effects`. Acknowledgment clears both kinds of uncertainty, advances the epoch, keeps `head` and reverts nothing. Never settle published results twice.
 

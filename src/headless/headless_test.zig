@@ -922,10 +922,15 @@ test "failed commit still charges and leaves the notice for the next tool batch"
     r.opts.limits = .{ .max_turns = 1 };
     r.opts.price = .{ .input = m.Price.scale, .output = m.Price.scale };
     r.link.opts.idle_timeout_ms = 2000;
-    const call = TestPeer.complete(
-        \\{"type":"function_call","name":"bash","call_id":"a","arguments":"{\"command\":\"true\"}"}
-    );
-    const replies = [_]TestPeer.Reply{ call, call, TestPeer.complete("") };
+    const replies = [_]TestPeer.Reply{
+        TestPeer.complete(
+            \\{"type":"function_call","name":"bash","call_id":"a","arguments":"{\"command\":\"true\"}"}
+        ),
+        TestPeer.complete(
+            \\{"type":"function_call","name":"bash","call_id":"b","arguments":"{\"command\":\"true\"}"}
+        ),
+        TestPeer.complete(""),
+    };
     var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
     defer peer.cancel(t.io) catch {};
     const huge = try a.alloc(u8, m.context.max_bytes);

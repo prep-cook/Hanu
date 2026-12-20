@@ -198,6 +198,7 @@ fn publish(s: *Session, a: A, nodes: []const m.EventNode, proposed: Meta) !m.Bud
     var next = proposed;
     next.record_tip = head;
     next.head = head;
+    next.clearIntents();
     try s.appendPoint(a, nodes, try s.preparePoint(a, next, snap));
     errdefer s.usable = false;
     try fs.atomic(s.io, s.working, "context.jsonl", snap.bytes);
@@ -238,12 +239,21 @@ fn preparePoint(s: *Session, a: A, meta: Meta, snap: c.WorkingSnapshot) !Meta {
     try s.updateBranch(a, &next);
     next.project(snap);
     next.context_hash = m.BlobHash.of(snap.bytes);
-    next.clearIntents();
     return next;
 }
 
-fn point(s: *Session, next: Meta, snap: c.WorkingSnapshot) !void {
+/// Without a published result, retire the IDs in the same write that clears uncertainty.
+fn writeWithoutResults(s: *Session, meta: Meta) !void {
+    if (meta.intents.len == 0) return s.writeMeta(meta);
+    var next = meta;
+    next.retired_call_ids = try mem.concat(s.gpa, []const u8, &.{ meta.retired_call_ids, meta.intents });
+    defer s.gpa.free(next.retired_call_ids);
+    next.clearIntents();
     try s.writeMeta(next);
+}
+
+fn point(s: *Session, next: Meta, snap: c.WorkingSnapshot) !void {
+    try s.writeWithoutResults(next);
     errdefer s.usable = false;
     try fs.atomic(s.io, s.working, "context.jsonl", snap.bytes);
 }
@@ -311,6 +321,7 @@ pub fn draftPath(s: *Session, a: A, g: Guard) ![]const u8 {
 pub fn checkIntent(s: *const Session, g: Guard, id: []const u8) !void {
     try s.check(g);
     if (id.len == 0 or !std.unicode.utf8ValidateSlice(id)) return error.InvalidCall;
+    for (s.meta.retired_call_ids) |v| if (mem.eql(u8, v, id)) return error.CallAlreadyExecuted;
     var walk = s.tree().ancestors(s.meta.head);
     while (try walk.next()) |node| switch (node.kind) {
         .tool_exec => |t| if (mem.eql(u8, t.call_id, id)) return error.CallAlreadyExecuted,
@@ -442,9 +453,8 @@ pub fn acknowledgeEffects(s: *Session) !usize {
     if (count == 0) return 0;
     var next = s.meta;
     next.epoch = try replay.advance(next.epoch);
-    next.clearIntents();
     next.pending_bg = &.{};
-    try s.writeMeta(next);
+    try s.writeWithoutResults(next);
     archives.collect(s) catch {};
     return count;
 }
