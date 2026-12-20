@@ -72,6 +72,8 @@ streams: struct {
     sealed_thought: ?usize = null,
 } = .{},
 running: ?usize = null,
+movable: ?rt.Movable = null,
+tmux: bool = false,
 published_upto: usize = 0,
 head: ?m.NodeId = null,
 /// The runtime `restore` read, which delivers each turn's files to this view.
@@ -82,7 +84,7 @@ files_head: ?m.NodeId = null,
 held: ?struct { head: m.NodeId, files: cells.Files } = null,
 /// Log lines held before the TUI started, shown under the header.
 notices: []const Notice = &.{},
-/// The interface language: the popup and /help so far.
+/// The interface language for localized panels and transcript cells.
 lang: m.Language = .en,
 turn_start: usize = 0,
 batch_start: usize = 0,
@@ -214,6 +216,7 @@ pub fn clearHistory(s: *View) void {
     s.published_upto = 0;
     s.streams = .{};
     s.running = null;
+    s.movable = null;
     s.files_head = null;
     s.dropHeld();
     s.todo.deinit(s.a);

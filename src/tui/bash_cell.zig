@@ -151,6 +151,12 @@ pub fn Bash(comptime C: type) type {
                     .tail = if (fold == .expanded) 0 else @min(n, live_lines),
                     .text = quiet,
                     .elbow = fold == .expanded,
+                    .label = if (c.move_hint) |hint| .{ .text = hint, .style = .{ .fg = pal.focus } } else null,
+                },
+                .handed_to_background => return .{
+                    .tail = if (fold == .expanded) n else @min(n, C.ok_lines),
+                    .fold = if (fold != .expanded and n > C.ok_lines) .{ .text = try C.expand(c.a, n - C.ok_lines, true, ""), .style = .{ .fg = pal.muted } } else null,
+                    .text = quiet,
                 },
                 else => {},
             }
@@ -188,10 +194,9 @@ pub fn Bash(comptime C: type) type {
             return .{ .head = head, .fold = .{ .text = more, .style = .{ .fg = pal.muted } }, .text = quiet };
         }
 
-        /// What a call inside a collapsed group shows: a running call's last lines,
-        /// and a failure's tail under a label naming the call, live or committed.
+        /// A group keeps live output, handover receipts and labelled failure tails.
         fn stepBody(b: *const Block, c: Ctx) !C.Body {
-            if (b.state == .running) return .{ .tail = @min(b.lines(), live_lines), .text = .{ .fg = c.pal.subtle }, .elbow = false };
+            if (b.state == .running or b.state == .handed_to_background) return outputBody(b, c);
             if (!b.exceptional()) return .{};
             var committed = c;
             if (c.fold == .live) committed.fold = .committed;
@@ -211,6 +216,7 @@ pub fn Bash(comptime C: type) type {
         fn compact(b: *const Block, c: Ctx) !?[]const u8 {
             if (c.fold != .live or !b.finished()) return null;
             const what: []const u8 = switch (b.state) {
+                .handed_to_background => return null,
                 .ok => "exit 0",
                 .failed => if (b.code) |code| try c.a.print("exit {d}", .{code}) else "no exit code",
                 .timed_out => "timed out",

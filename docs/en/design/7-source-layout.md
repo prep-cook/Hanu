@@ -46,7 +46,7 @@ Inside `src/headless/`:
 
 Inside `src/tui/`:
 
-- `app.zig` wires the TTY loop to the runtime. `worker.zig` coordinates turns, controls and observer callbacks. `term.zig` owns signals and terminal modes. `frame.zig` paints the primary region (`region.zig`) and alternate screen. `opener.zig` handles overlay mouse input and link opening.
+- `app.zig` wires the TTY loop to the runtime. `worker.zig` coordinates turns, controls and observer callbacks. It copies the Bash move token and spawn time under the view lock. `term.zig` owns signals and terminal modes. `frame.zig` paints the primary region (`region.zig`) and alternate screen. `opener.zig` handles overlay mouse input and link opening.
 - `decoder.zig` frames input. `editor.zig` owns the draft, history, undo, kill ring and paste tokens. `slash.zig` defines the popup and registry; `commands.zig` handles completion and submission.
 - `view.zig` separates shared state from TTY-only `View.ui`. `projection.zig` builds cells from reports and journal replay. `transcript.zig` handles commits, layout, selection and scrolling. `chrome.zig` paints the composer and status lines. `tasks_view.zig` manages the task window, dock and archive tails.
 - `cells.zig` measures blocks and scroll anchors. `bash_cell.zig` groups calls, `bash_activity.zig` classifies them for the summary and `turn_files.zig` maps changed files to rows. Only painting interns links. `text_units.zig` defines text boundaries for raw and Markdown layout. `media.zig` caches local raster previews.

@@ -5,6 +5,7 @@ const Usage = @import("panel/usage.zig");
 const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
 const proto = @import("term_proto");
+const i18n = @import("i18n.zig");
 const kit = @import("ui.zig");
 const cells = @import("cells.zig");
 const Block = cells.Block;
@@ -178,10 +179,28 @@ fn rollback(s: *View) void {
     }
     s.streams = .{};
     s.running = null;
+    s.movable = null;
 }
 
-fn replaceOutput(s: *View, b: *Block, bytes_in: []const u8, total: u64) !void {
-    try b.doc.replace(s.a, bytes_in);
+fn replaceOutput(s: *View, b: *Block, bytes_in: []const u8, total: u64, task_id: ?[]const u8) !void {
+    if (task_id) |id| {
+        // On replay, limit notices or edit diagnostics can follow the receipt.
+        var buf: [128]u8 = undefined;
+        const marker = try std.fmt.bufPrint(&buf, "moved to background by the user, task ID {s}", .{id});
+        const before, const after = mem.cutLast(u8, bytes_in, marker) orelse .{ bytes_in, "" };
+        try b.doc.replace(s.a, before);
+
+        // An unfinished escape can swallow even the newline before the receipt.
+        b.doc.decoder = .{};
+        if (b.doc.text.getLastOrNull()) |last| {
+            if (last != '\n') try b.doc.append(s.a, "\n");
+        }
+        try b.doc.append(s.a, i18n.of(s.lang).activity.moved);
+        try b.doc.append(s.a, " ");
+        try b.doc.append(s.a, id);
+        try b.doc.append(s.a, after);
+        try b.doc.finish(s.a);
+    } else try b.doc.replace(s.a, bytes_in);
     const text = b.doc.text.items;
     b.logical_lines = mem.countScalar(u8, text, '\n') + @intFromBool(text.len != 0 and text[text.len - 1] != '\n');
     b.total = total;
@@ -307,6 +326,7 @@ pub fn update(s: *View, e: rt.Report) !void {
         .tool_started => |id| {
             const b = orderCall(s, try card(s, id));
             b.state = .running;
+            s.movable = null;
             b.staged = false;
             b.since = s.now();
             s.running = s.calls.items[b.ordinal - 1];
@@ -324,7 +344,7 @@ pub fn update(s: *View, e: rt.Report) !void {
                 }
                 break :blk try card(s, preview.id);
             };
-            try replaceOutput(s, b, preview.text, preview.total);
+            try replaceOutput(s, b, preview.text, preview.total, null);
         },
         .tool_summary => |result| {
             const b = try card(s, result.id);
@@ -336,8 +356,9 @@ pub fn update(s: *View, e: rt.Report) !void {
             const archive = if (result.archive) |path| try s.a.dupe(u8, path) else null;
             if (b.archive) |path| s.a.free(path);
             b.archive = archive;
-            try replaceOutput(s, b, result.output, result.bytes);
             s.running = null;
+            s.movable = null;
+            try replaceOutput(s, b, result.output, result.bytes, result.task_id);
         },
         .tool_finished => {},
         .budget => |budget| {

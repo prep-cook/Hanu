@@ -18,7 +18,14 @@ pub fn Worker(comptime App: type) type {
         }
 
         pub fn observer(s: *App) rt.Observer {
-            return .{ .ptr = s, .receive = observe, .files = observeFiles, .notifyIdle = resized, .tasks = observeTasks, .steering = observeSteering, .recall = transfer, .ended = observeEnded };
+            return .{ .ptr = s, .receive = observe, .movable = observeMovable, .files = observeFiles, .notifyIdle = resized, .tasks = observeTasks, .steering = observeSteering, .recall = transfer, .ended = observeEnded };
+        }
+
+        fn observeMovable(ptr: *anyopaque, info: rt.Movable) !void {
+            const s: *App = @ptrCast(@alignCast(ptr));
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            if (s.view.running != null) s.view.movable = info;
         }
 
         fn observeFiles(ptr: *anyopaque, value: m.TurnFiles) void {
@@ -279,7 +286,21 @@ pub fn Worker(comptime App: type) type {
                 try s.view.asked.ensureUnusedCapacity(s.a, 1);
                 try s.engine.post(c);
                 s.view.asked.appendAssumeCapacity(c.bg);
+            } else if (c == .move_to_background) {
+                s.engine.moveToBackground(c.move_to_background) catch |err| {
+                    if (err != error.QueueFull) return err;
+                    try s.note("Input queue full; try again");
+                    return false;
+                };
             } else try s.engine.post(c);
+            if (c == .move_to_background or c == .cancel) {
+                try s.view.mutex.lock(s.io);
+                defer s.view.mutex.unlock(s.io);
+                // A move only consumes its own token, not a new sibling's.
+                if (s.view.movable) |info| {
+                    if (c == .cancel or std.meta.eql(info.token, c.move_to_background)) s.view.movable = null;
+                }
+            }
             if (s.worker != null) return true;
             const accepted = try drain(s);
             try bgSettled(s);

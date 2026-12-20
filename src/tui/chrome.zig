@@ -299,7 +299,11 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock) !v
         (!warning or left.width >= theme.width(state) + steer.len + 1);
     const reserved: u16 = if (show_steer) @intCast(steer.len + (if (left.width >= theme.width(state) + steer.len + 3) @as(usize, 3) else 1)) else 0;
     const available = left.width - reserved;
-    const label = if (available < 3) mem.sliceTo(state, ' ') else state;
+    // Leave room for a key's explanation even beside a long command.
+    const crowded = hint.len != 0 and detail.len != 0 and
+        theme.width(state) +| theme.width(detail) +| 3 +| theme.width(hint) > available;
+    if (crowded) detail = "";
+    const label = if (available < 3 or crowded) mem.sliceTo(state, ' ') else state;
     const room = theme.strip(left, 0, available);
     var used = pal.write(room, y, 0, label, .{ .fg = if (s.status == .working and s.retry_at == 0 and !warning) pal.text else accent });
     if (s.status == .working and label.len != 0 and !warning and s.retry_at == 0) _ = pal.write(w, y, 0, spinner(tick - s.began), .{ .fg = accent });
