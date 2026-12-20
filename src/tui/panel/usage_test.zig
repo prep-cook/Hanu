@@ -695,7 +695,7 @@ test "settings cell goldens at 120x40 and 60x20, all languages, both Usage views
                     try testing.expectEqualStrings(gold.servers, try rowText(a, win, 10));
                 },
                 .config => {
-                    const row = try rowText(a, win, 4);
+                    const row = try rowText(a, win, 5);
                     try testing.expect(has(row, "context_window") and has(row, "8192") and has(row, "flag"));
                 },
                 .usage => {
@@ -812,4 +812,86 @@ test "Config shows the complete directory sync warning in stacked and split layo
         try panel.render(a, win, theme.palette(.main), .{ .lang = .en });
         try testing.expect(has(try rowText(a, win, 18), "Saved. Directory sync failed. Durability unconfirmed"));
     }
+}
+
+test "Config separates all five headings and scrolls to the last setting and back" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var panel: Settings = .{ .tab = .config };
+    panel.config.rows = &.{
+        .{ .group = .connection, .key = "store", .value = "true", .source = "user" },
+        .{ .group = .model, .key = "context_window", .value = "0", .source = "default" },
+        .{ .group = .retry, .key = "retry.initial_delay_ms", .value = "0", .source = "project" },
+        .{ .group = .tools, .key = "background.auto_limit", .value = "0", .source = "default" },
+        .{ .group = .appearance, .key = "tui", .value = "default", .source = "default" },
+    };
+    for ([_]u16{ 120, 60 }) |cols| {
+        const win = try testWindow(a, cols, if (cols == 60) 20 else 40);
+        const list = win.child(.{ .width = 50 });
+        for ([_]u21{ v.Key.home, v.Key.end, v.Key.home }) |key| {
+            _ = panel.key(.{ .codepoint = key }, false);
+            try panel.render(a, win, theme.palette(.main), .{ .lang = .@"zh-TW" });
+            try testing.expectEqualStrings("  寫入：使用者", try rowText(a, list, 2));
+            try testing.expectEqualStrings("", try rowText(a, win, 3));
+            if (cols == 60 and key == v.Key.end) {
+                try testing.expectEqualStrings("", try rowText(a, list, 8));
+                try testing.expectEqualStrings("  外觀", try rowText(a, list, 9));
+                try testing.expect(mem.startsWith(u8, try rowText(a, list, 10), kit.glyph.select ++ " tui"));
+                continue;
+            }
+            for ([_][]const u8{ "  連線", "  模型與上下文", "  重試", "  工具", "  外觀" }, 0..) |heading, i| {
+                const y: u16 = @intCast(4 + 3 * i);
+                if (cols == 60 and y > 10) break;
+                try testing.expectEqualStrings("", try rowText(a, list, y - 1));
+                try testing.expectEqualStrings(heading, try rowText(a, list, y));
+            }
+            if (cols == 120) try testing.expectEqualStrings("  retry.initial_delay_ms  0                project", try rowText(a, list, 11));
+        }
+    }
+}
+
+test "Config explains zero by key and shows exact archive units without changing input" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var panel: Settings = .{ .tab = .config };
+    panel.config.rows = &.{
+        .{ .group = .model, .key = "context_window", .value = "0", .source = "default" },
+        .{ .group = .model, .key = "context_budget", .value = "0", .source = "default" },
+        .{ .group = .tools, .key = "background.max_tasks", .value = "0", .source = "default" },
+        .{ .group = .tools, .key = "background.auto_limit", .value = "0", .source = "default" },
+        .{ .group = .tools, .key = "background.archive_max", .value = "5368709120", .source = "user", .target = "5368709120", .original = "524288" },
+        .{ .group = .tools, .key = "background.archive_total", .value = "21474836480", .source = "user", .target = "20 GiB", .original = "1048577" },
+    };
+    const win = try testWindow(a, 120, 40);
+    const values = win.child(.{ .x_off = 26, .width = 13 });
+    const Golden = struct { lang: m.Language, scope: []const u8, window: []const u8, budget: []const u8, unlimited: []const u8 };
+    for ([_]Golden{
+        .{ .lang = .en, .scope = "  Write to: User · Pending: 2", .window = "0 (unknown)", .budget = "0 (disabled)", .unlimited = "0 (unlimited)" },
+        .{ .lang = .@"zh-TW", .scope = "  寫入：使用者 · 待儲存：2", .window = "0（未知）", .budget = "0（停用）", .unlimited = "0（不限）" },
+        .{ .lang = .@"zh-CN", .scope = "  写入：用户 · 待保存：2", .window = "0（未知）", .budget = "0（禁用）", .unlimited = "0（不限）" },
+    }) |gold| {
+        try panel.render(a, win, theme.palette(.main), .{ .lang = gold.lang });
+        try testing.expectEqualStrings(gold.scope, try rowText(a, win, 2));
+        for ([_]u16{ 5, 6, 9, 10, 11, 12 }, [_][]const u8{ gold.window, gold.budget, gold.unlimited, gold.unlimited, "5 GiB", "20 GiB" }) |y, value| {
+            try testing.expectEqualStrings(value, try rowText(a, values, y));
+        }
+    }
+    panel.config.selected = 4;
+    _ = panel.key(.{ .codepoint = v.Key.enter }, false);
+    try panel.render(a, win, theme.palette(.main), .{ .lang = .en });
+    const details = win.child(.{ .x_off = 53 });
+    try testing.expectEqualStrings("Before     512 KiB", try rowText(a, details, 5));
+    try testing.expectEqualStrings("Target     5 GiB", try rowText(a, details, 6));
+    try testing.expectEqualStrings("Effective  5 GiB", try rowText(a, details, 7));
+    try testing.expectEqualStrings("5368709120", panel.config.input());
+    _ = panel.key(.{ .codepoint = v.Key.enter }, false);
+    _ = panel.key(.{ .codepoint = v.Key.end }, false);
+    _ = panel.key(.{ .codepoint = v.Key.enter }, false);
+    const narrow = try testWindow(a, 60, 20);
+    try panel.render(a, narrow, theme.palette(.main), .{ .lang = .en });
+    try testing.expectEqualStrings("  Before     1048577 B", try rowText(a, narrow, 11));
+    try testing.expectEqualStrings("  Effective  20 GiB", try rowText(a, narrow, 13));
+    try testing.expectEqualStrings("20 GiB", panel.config.input());
 }

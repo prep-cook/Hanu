@@ -3,6 +3,7 @@
 const std = @import("std");
 const v = @import("vaxis");
 const i18n = @import("../i18n.zig");
+const cells = @import("../cells.zig");
 const kit = @import("../ui.zig");
 const theme = @import("../theme.zig");
 const Doc = @import("../render_text.zig");
@@ -13,6 +14,21 @@ const A = std.mem.Allocator;
 const Words = i18n.Strings.Config;
 const Palette = theme.Palette;
 const list_width = 48;
+const list_top = 4;
+
+fn display(a: A, w: *const Words, row: Config.Row, text: Text) !Text {
+    if (std.mem.eql(u8, text, "0")) {
+        if (row.is("context_window")) return w.zero_window;
+        if (row.is("context_budget")) return w.zero_budget;
+        if (row.is("background.max_tasks") or row.is("background.auto_limit")) return w.zero_limit;
+    }
+    if (row.is("background.archive_max") or row.is("background.archive_total")) {
+        // A target can already include a unit. Effective values are decimal bytes.
+        const n = std.fmt.parseUnsigned(u64, text, 10) catch return Doc.single(a, text);
+        return cells.exactBytes(a, n);
+    }
+    return Doc.single(a, text);
+}
 
 fn message(c: *const Config, a: A, w: *const Words) !Text {
     if (c.busy) return w.busy;
@@ -51,10 +67,10 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.L
     _ = pal.write(if (wide_note) body else details, bottom - 1, 0, note, .{ .fg = if (c.notice == .saved) pal.success else pal.warning });
     if (bottom <= 3 or c.rows.len == 0) return;
     const scope = w.scopes[@backingInt(c.scope)];
-    var end = pal.write(body, 2, 0, try a.print("{s}: {s}", .{ w.scope, scope }), .{ .fg = pal.accent, .bold = true });
+    var end = pal.write(body, 2, 0, try a.print("{s}{s}", .{ w.scope, scope }), .{ .fg = pal.accent, .bold = true });
     if (c.count() != 0) {
         end = kit.separator(pal, body, 2, end, .default);
-        end = pal.write(body, 2, end, try a.print("{s}: {d}", .{ w.pending, c.count() }), .{ .fg = pal.warning });
+        end = pal.write(body, 2, end, try a.print("{s}{d}", .{ w.pending, c.count() }), .{ .fg = pal.warning });
     }
     const hint = switch (c.mode) {
         .list => if (c.count() == 0) w.switch_scope else "",
@@ -62,8 +78,8 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.L
         .review => w.review,
     };
     _ = kit.flushRight(pal, body, 2, hint, .{ .fg = pal.subtle }, end +| 2);
-    if (bottom <= 4) return;
-    const room = bottom - 4;
+    if (bottom <= list_top + 1) return;
+    const room = bottom - list_top - 1;
     const detail_height = if (split) room else @min(room, @as(u16, if (c.mode == .form or c.mode == .review) 8 else 6));
     const list_height = if (split) room + @as(u16, @intFromBool(!wide_note)) else room -| (detail_height + 1);
     if (list_height > 0) {
@@ -71,6 +87,12 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.L
         try rows(c, a, list, list_height, x, pal, w);
     }
     try detail(c, a, details, bottom - 1 - detail_height, detail_height, pal, words);
+}
+
+fn headingRows(c: *const Config, i: usize) usize {
+    if (c.mode == .review) return 0;
+    if (i == 0) return 1;
+    return if (c.rows[i - 1].group != c.rows[i].group) 2 else 0;
 }
 
 fn rows(c: *Config, a: A, gutter: v.Window, height: u16, x: u16, pal: *const Palette, w: *const Words) !void {
@@ -82,21 +104,27 @@ fn rows(c: *Config, a: A, gutter: v.Window, height: u16, x: u16, pal: *const Pal
     var selected: usize = 0;
     for (c.rows, 0..) |r, i| {
         if (review and !r.pending()) continue;
-        if (!review and (i == 0 or c.rows[i - 1].group != r.group)) total += 1;
+        total += headingRows(c, i);
         if (i == c.selected) selected = total;
         total += 1;
     }
-    if (review) c.review.sync(total) else list.fit(total, selected, selected + 1);
+    if (review) {
+        c.review.sync(total);
+    } else {
+        const heading = height > 1 and headingRows(c, c.selected) != 0;
+        list.fit(total, selected - @intFromBool(heading), selected + 1);
+    }
     const width = win.width -| x;
     var pos: usize = 0;
     for (c.rows, 0..) |r, i| {
         if (review and !r.pending()) continue;
-        if (!review and (i == 0 or c.rows[i - 1].group != r.group)) {
-            if (list.at(pos, 3)) |y| _ = pal.write(win, y, x, w.groups[@backingInt(r.group)], .{ .fg = pal.accent, .bold = true });
-            pos += 1;
+        const heading = headingRows(c, i);
+        if (heading != 0) {
+            pos += heading;
+            if (list.at(pos - 1, list_top)) |y| _ = pal.write(win, y, x, w.groups[@backingInt(r.group)], .{ .fg = pal.accent, .bold = true });
         }
         const on = if (review) c.review.selected == pos else c.selected == i;
-        const line = list.at(pos, 3);
+        const line = list.at(pos, list_top);
         pos += 1;
         const y = line orelse continue;
         const bg = kit.listRow(pal, win, y, on, .default);
@@ -106,14 +134,14 @@ fn rows(c: *Config, a: A, gutter: v.Window, height: u16, x: u16, pal: *const Pal
         const key_width = if (width >= 32) start - x - 1 else width;
         _ = pal.write(win, y, x, try kit.cut(a, label, key_width), .{ .fg = if (r.pending()) pal.warning else if (r.locked(c.scope)) pal.subtle else pal.text, .bold = on, .bg = bg });
         if (width < 32) continue;
-        const value = try Doc.single(a, r.value);
+        const value = try display(a, w, r, r.value);
         _ = pal.write(win, y, start, try kit.cut(a, value, stop -| start), .{ .fg = pal.text, .bg = bg });
         _ = kit.flushRight(pal, win, y, r.source, .{ .fg = pal.subtle, .bg = bg }, stop);
     }
     if (x == 0) return;
     var port = Viewer.viewport(gutter, height, total, x);
     port.top = list.top;
-    port.y = 3;
+    port.y = list_top;
     if (port.thumb()) |thumb| {
         for (thumb.y..thumb.y + thumb.len) |y| _ = pal.write(gutter, @intCast(y), port.bar(), kit.glyph.scrollbar, .{ .fg = pal.muted });
     }
@@ -130,11 +158,11 @@ fn detail(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Pa
     var y = top + 1;
     const control = c.mode == .form;
     const last = if (control) limit - 1 else limit;
-    const target = if (row.target) |text| try Doc.single(a, text) else w.inherits;
+    const target = if (row.target) |text| try display(a, w, row, text) else w.inherits;
     const overridden = row.target != null and !std.mem.eql(u8, @tagName(c.scope), row.source);
     const source = if (overridden) try a.print("{s} ({s})", .{ row.source, w.overridden }) else row.source;
     const labels = [_]Text{ w.before, w.target, w.effective, words.settings.source };
-    const values = [_]Text{ if (row.original) |s| try Doc.single(a, s) else w.inherits, target, try Doc.single(a, row.value), source };
+    const values = [_]Text{ if (row.original) |s| try display(a, w, row, s) else w.inherits, target, try display(a, w, row, row.value), source };
     var longest: u16 = 0;
     for (labels) |label| longest = @max(longest, theme.width(label));
     for (labels, values, 0..) |label, val, i| {

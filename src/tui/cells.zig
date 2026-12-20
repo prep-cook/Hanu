@@ -230,10 +230,22 @@ pub const Head = struct {
 };
 
 pub fn bytes(a: A, n: u64) ![]const u8 {
-    if (n < 1024) return a.print("{d} B", .{n});
-    const mib = n >= 1024 * 1024;
-    const unit: f64 = if (mib) 1024 * 1024 else 1024;
-    return a.print("{d:.1} {s}", .{ @as(f64, @floatFromInt(n)) / unit, if (mib) "MiB" else "KiB" });
+    return formatBytes(a, n, .compact);
+}
+
+/// Archive limits must not round to a different byte count.
+pub fn exactBytes(a: A, n: u64) ![]const u8 {
+    return formatBytes(a, n, .exact);
+}
+
+fn formatBytes(a: A, n: u64, comptime style: enum { compact, exact }) ![]const u8 {
+    inline for (.{ "GiB", "MiB", "KiB" }, .{ 1 << 30, 1 << 20, 1 << 10 }) |unit, scale| {
+        if (n >= scale) switch (style) {
+            .exact => if (n % scale == 0) return a.print("{d} " ++ unit, .{n / scale}),
+            .compact => if (scale <= 1 << 20) return a.print("{d:.1} " ++ unit, .{@as(f64, @floatFromInt(n)) / scale}),
+        };
+    }
+    return a.print("{d} B", .{n});
 }
 
 pub fn tokens(a: A, n: u64) ![]const u8 {

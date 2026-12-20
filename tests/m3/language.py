@@ -38,7 +38,7 @@ def main():
             screen(term, r'^工作階段 +↑/↓ 選擇 · Tab 自動完成 · Enter 執行 · Esc 關閉$', 'zh-TW group title and keys')
             assert not any(line.startswith('Session') for line in term.screen.lines())
             os.write(term.fd, b'\x15')
-            settings(term, '狀態 · 設定 · 用量 · 統計', '金鑰', '寫入: 使用者', '尚無回應',
+            settings(term, '狀態 · 設定 · 用量 · 統計', '金鑰', '寫入：使用者', '尚無回應',
                      '這個工作階段沒有執行過子代理程式', '使用天數')
             term.submit('hello')  # the exit line names a session with a turn
             print('HANU_LANGUAGE=zh-TW:', row.strip(), flush=True)
@@ -58,7 +58,7 @@ def main():
             at = len(term.raw)
             os.write(term.fd, b'q')
             term.until(at, [b'\x1b[?1049l'])
-            settings(term, '状态 · 配置 · 用量 · 统计', '密钥', '写入: 用户', '暂无响应',
+            settings(term, '状态 · 配置 · 用量 · 统计', '密钥', '写入：用户', '暂无响应',
                      '此会话未运行过子智能体', '活跃天数')
             term.submit('hello')
             print('LANG=zh_TW.UTF-8 with "language": "zh-CN":', row.strip(), flush=True)
