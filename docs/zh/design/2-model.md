@@ -11,7 +11,8 @@
 | `session_init` | 初始 `ShellSnapshot`、启动环境中稳定变量的指纹、模型名和系统提示词哈希 |
 | `user_message` | 文本及来源 `prompt` 或 `steer` |
 | `model_turn` | `model`（用于计费的请求模型）、助手文本、公开推理摘要、工具调用、提供方私有重放 blob 的哈希、usage、`completed` / `incomplete` |
-| `tool_exec` | `call_id`、命令、可选 `description`、有效 cwd、退出/超时/取消状态、头尾文本、字节数、归档路径/完整性、耗时、可选下一份 shell 快照 |
+| `bash_handover` | 不进入投影的闭合回执：调用 ID、任务 ID（含 epoch 和调用序号）、槽号、分支、命令哈希、超时、字节数、交接时的输出和 `handed_to_background` |
+| `tool_exec` | `call_id`、命令、可选 `description`、有效 cwd、退出、超时或取消状态，转入后台时改记 `task_id`、头尾文本、字节数、归档路径/完整性、耗时、可选下一份 shell 快照 |
 | `context_edit` | `prev_hash` 与新基线 `snapshot_blob`（也是编辑后的哈希） |
 | `background_result` | 宿主 ID、来源 head、分支 SHA-256、终态/退出码、耗时、观察/保存字节、可选的归档相对路径、`log_incomplete`、触发的上限（`cut`）、首个丢弃字节的位置（`cut_offset`，从 0 起算）和独立的 I/O 错误（`archive_error`）；不含命令、输出或 shell 状态 |
 
@@ -30,7 +31,7 @@
 - `assistant.tool_calls` 后必须立即按顺序为每个调用放置一行 `tool_output`，ID 必须匹配。note 不能替代或分隔这些输出。
 - Responses、Chat 和 Messages 将 `note` 重放为带 `[context note]` 前缀的助手消息，从不作为用户输入。Chat 仅在可用时发送 `reasoning_content`。缺少推理内容不会阻止 note 或编辑后的行。
 - 在闭合边界，可以出现只读引用，例如 `{"kind":"background_result","id":"bg-41-2-1"}`。编辑只能保留紧前投影中有序的子序列。不得新增或重复引用、跨分支借用、添加字段、向未闭合轮次中插入或恢复已删除的引用。删除行不会删除事件和归档。
-- 恢复时每个编辑按父投影验证，不用未来节点授权过去。接受编辑或注册前，在 `8 MiB` 的闭合投影中为每个待结算 ID 预留 `82 B`，满载时共 `5.125 MiB`。规范编码的结果行最长 69 字节，另有至多两个换行符。
+- 恢复时每个编辑按父投影验证，不用未来节点授权过去。接受编辑或注册前，在 `8 MiB` 的闭合投影中为每个待结算 ID 预留 `82 B`，65,536 个 ID 共占 `5.125 MiB`。规范编码的结果行最长 69 字节，另有至多两个换行符。
 
 <a id="from-preview-to-commit"></a>
 ### 从预览到提交
@@ -82,8 +83,10 @@ Agent 和 Advisor 只暴露 `bash(command, timeout_s?, cwd?, description?)`。�
 - 启用时，`last_in` 后紧跟 `soft=461000(130%)`。按整数截断计算 `last_in * 100 / soft_budget`，不封顶、不扣缓存、不用累计量。陈旧或未实测的轮次显示 `soft=461000(?)`。`/context` 和无界面 `[budget]` 显示 `soft 461000 (130%)`，括号中代入 `pre-edit (stale)` 或 `?`。禁用的预算从文本中消失。`--json-events` 始终在 `budget.soft_budget` 中报告最终 token 数（禁用时为 `0`）。
 - 使用当前配置，恢复或换头时不沿用历史设置。只有新回执记录当前预算。旧回执作为数据原样重放，不改 `MeterSnapshot` 或日志中的 `usage`。提示词只在静态说明中解释软预算。达到预算从不触发压缩、裁剪或阻止请求。
 - `total` 汇总谱系的 `in/cached/out`。若任一响应费用未知，累计 `cost` 为 `?`；已知为零时为 `$0`。缺少读取计数意味着读取为零，并带 `~` 估算前缀。
-- `turn` 统计已完成的模型轮次。`elapsed` 测量从运行开始到模型完成的时间，即使一批中有多次调用也只计一次。每个 `result` 为 `cancelled`、`timeout`、`exit:<code>` 或 `no_exit_code`。运行上限见[§4](4-runtime.md#run-accounting)。
+- `turn` 统计已完成的模型轮次。`elapsed` 测量从运行开始到模型完成的时间，即使一批中有多次调用也只计一次。每个 `result` 为 `cancelled`、`timeout`、`exit:<code>`、`no_exit_code` 或 `handed_to_background`。运行上限见[§4](4-runtime.md#run-accounting)。
 - `file` 显示加入本批之前的基线字节数占上限的比例。已接受的编辑使用新基线。回退时按旧基线重新封口原始输出。发布后用户看到完整投影大小。
+
+交接时保留头尾输出，另起一行写 `moved to background by the user, task ID X`，把 X 换成完整任务 ID。没有输出时，以此行开头。照常附上 meter。这次调用不计入失败，回执不含退出码、最终归档路径或 shell 快照。
 
 从批前 `ShellSnapshot` 开始，按顺序应用有效的 `next_shell` 快照。只有最后一条回执包含 `cwd`，且仅当默认目录改变或宿主接受编辑时。绝不报告调用局部的覆盖目录。路径编码为单行 JSON 字符串，无法表示时用 `cwd=?`。用 `pwd -P` 检查。没有工具的批次没有回执。
 

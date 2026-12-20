@@ -229,7 +229,7 @@ pub fn Tasks(comptime Runtime: type) type {
                 const a = ar.allocator();
                 const count = r.slots.order.items.len;
                 const stamps = try a.alloc(Mail.Completion, count);
-                const receipts = try a.alloc(Store.Settlement, count);
+                const receipts = try a.alloc(Store.Settlement, @min(count, m.task.settlement_batch));
                 var reportable = false;
                 var lost = false;
                 var n: usize = 0;
@@ -249,6 +249,7 @@ pub fn Tasks(comptime Runtime: type) type {
                 for (r.slots.order.items) |i| {
                     const s = r.slots.get(i) orelse continue;
                     if (s.phase == .joined and s.result != null) {
+                        if (n == receipts.len) break;
                         const result = s.result.?;
                         receipts[n] = .{ .token = s.token, .result = result };
                         if (result.status != .cancelled) reportable = true;

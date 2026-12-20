@@ -86,6 +86,10 @@ pub fn collect(s: anytype) !void {
     var background = Names.init(a);
     for (s.meta.pending_bg) |p| {
         var buf: [128]u8 = undefined;
+        if ((try m.task.Id.parse(p.id)).op == m.task.handover_op) {
+            const h = (try s.tree().get(p.origin_head)).kind.bash_handover;
+            try foreground.put(try a.print("{d}-{s}.log", .{ p.origin_epoch, m.BlobHash.of(h.call_id).hex() }), {});
+        }
         try background.put(try a.dupe(u8, Io.Dir.path.basename(try m.task.archivePath(&buf, p.id))), {});
     }
     var start: usize = 0;

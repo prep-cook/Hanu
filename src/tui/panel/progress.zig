@@ -59,7 +59,7 @@ list: ListCursor = .{},
 /// The first slot of the task window listed: PgDn past the end of a window
 /// of 100 tasks moves to the next one, PgUp at the top back.
 cursor: u32 = 0,
-pages: [m.task.capacity / 100 + 1]u32 = undefined,
+pages: [m.task.max_pending / 100 + 1]u32 = undefined,
 depth: u16 = 0,
 /// The last paint showed the end of the list.
 at_end: bool = true,
@@ -428,4 +428,9 @@ fn taskTail(pal: *const theme.Palette, a: A, w: v.Window, ui: *View, line: Line,
         _ = pal.write(w, @intCast(y), 5, try Doc.single(a, raw), .{ .fg = pal.text });
     }
     if (facts_row != 0) try detail(pal, a, w, @intCast(@max(shown.len, 1) + 1), 5, w.width, line.facts.?);
+}
+
+test "handover: page history covers the adopted overflow range" {
+    const p: Progress = .{};
+    try std.testing.expect(p.pages.len * 100 >= m.task.max_pending);
 }

@@ -32,6 +32,7 @@ pub fn pendingEffects(a: A, intents: []const m.Intent) ![]const u8 {
 fn appendCall(out: *Text, a: A, call: m.CallFact) !void {
     try out.print(a, "Bash {f} · {t}", .{ std.json.fmt(call.call_id, .{}), call.state });
     switch (call.state) {
+        .handed_to_background => try out.print(a, " · {s}", .{call.task_id.?}),
         .ok, .failed, .timed_out, .cancelled => {
             if (call.code) |code| try out.print(a, " exit={d}", .{code}) else try out.appendSlice(a, " no exit code");
             try out.print(a, " · {d}ms · {d} bytes", .{ call.ms, call.bytes });
@@ -56,7 +57,7 @@ pub fn interrupted(a: A, event: m.Interruption) ![]const u8 {
     try out.print(a, "Interrupted (/{t})", .{event.action});
     for (event.calls) |call| {
         try out.appendSlice(a, switch (call.state) {
-            .ok, .failed, .timed_out => "\n  Result available: ",
+            .ok, .failed, .timed_out, .handed_to_background => "\n  Result available: ",
             .cancelled => "\n  Cancelled while running; partial side effects possible: ",
             .not_started => "\n  Planned but never started; no side effects: ",
             .queued, .running, .unknown => unreachable,
@@ -169,6 +170,7 @@ pub fn formatForModel(a: A, b: m.Budget, tool: m.ToolExec, cwd: ?[]const u8, v: 
     var price: [24]u8 = undefined;
     var exit: [8]u8 = undefined;
     const result = switch (tool.state()) {
+        .handed_to_background => "handed_to_background",
         .cancelled => "cancelled",
         .timed_out => "timeout",
         .ok, .failed => if (tool.exit_code) |code| try std.fmt.bufPrint(&exit, "exit:{d}", .{code}) else "no_exit_code",

@@ -135,6 +135,7 @@ pub const Block = struct {
             .not_started => "NOT STARTED",
             .unknown => "UNKNOWN",
             .running => "RUN",
+            .handed_to_background => "BACKGROUND",
             .cancelled => "CANCELLED",
             .timed_out => "TIMEOUT",
             .failed => if (b.code) |code| try a.print("exit={d}", .{code}) else "NO_EXIT",
@@ -148,7 +149,7 @@ pub const Block = struct {
             .timed_out => .timed_out,
             .cancelled => .cancelled,
             .unknown => .unknown,
-            .running, .queued, .not_started, .ok => null,
+            .running, .queued, .not_started, .ok, .handed_to_background => null,
         };
     }
 

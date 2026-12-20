@@ -54,6 +54,7 @@ pub const Guard = struct {
     reset_auto: bool = false,
     epoch: m.Epoch,
     pre_head: m.NodeId,
+    moves: usize = 0,
     pre_hash: m.BlobHash,
     snapshot: c.WorkingSnapshot,
     // Per-batch input to commit, never part of the snapshot or journal usage.
@@ -192,30 +193,33 @@ fn publish(s: *Session, a: A, nodes: []const m.EventNode, proposed: Meta) !m.Bud
     const snap = try replay.project(s, a, .{ .nodes = s.nodes.items, .pending = nodes }, head);
     if (!snap.closed) return error.OpenTurn;
     if (!c.fitsPending(snap.bytes.len, proposed.pending_bg.len)) return error.ContextTooLarge;
-    const h = try journal_format.digestOf(s.gpa, nodes);
-    const line = try std.json.Stringify.valueAlloc(a, .{ .hash = &h.hex(), .nodes = nodes }, .{});
-    if (line.len > max_record) return error.RecordTooLarge;
     var next = proposed;
     next.record_tip = head;
     next.head = head;
-    var prepared = try metadata.PreparedMeta.init(s, try s.preparePoint(a, next, snap));
-    defer prepared.arena.deinit();
-    // Validate and reserve before any journal write. On uncertain I/O, stop instead of retrying effects.
+    try s.appendPoint(a, nodes, try s.preparePoint(a, next, snap));
     errdefer s.usable = false;
-    var record = std.heap.ArenaAllocator.init(s.gpa);
-    defer record.deinit();
-    const offset = try s.journal.length(s.io);
-    try replay.ingest(s, &record, try Record.parse(record.allocator(), line), line, offset);
-    try replay.writeLine(s, line, offset);
-    try prepared.install(s);
     try fs.atomic(s.io, s.working, "context.jsonl", snap.bytes);
     return snap.budget;
 }
 
-/// The journal watermark may advance, move sideways, or stay put after a rejected live turn.
-/// In all three cases meta publishes the same closed head, branch and working projection.
-fn preparePoint(s: *Session, a: A, meta: Meta, snap: c.WorkingSnapshot) !Meta {
-    var next = meta;
+fn appendPoint(s: *Session, a: A, nodes: []const m.EventNode, next: Meta) !void {
+    const h = try journal_format.digestOf(s.gpa, nodes);
+    const line = try std.json.Stringify.valueAlloc(a, .{ .hash = &h.hex(), .nodes = nodes }, .{});
+    if (line.len > max_record) return error.RecordTooLarge;
+    var prepared = try metadata.PreparedMeta.init(s, next);
+    defer prepared.arena.deinit();
+    var record = std.heap.ArenaAllocator.init(s.gpa);
+    defer record.deinit();
+    const offset = try s.journal.length(s.io);
+    const parsed = try Record.parse(record.allocator(), line);
+    // Ingestion may mutate resident indices. From here on, reopen on failure.
+    errdefer s.usable = false;
+    try replay.ingest(s, &record, parsed, line, offset);
+    try replay.writeLine(s, line, offset);
+    try prepared.install(s);
+}
+
+fn updateBranch(s: *const Session, a: A, next: *Meta) !void {
     const branches = try mem.concat(a, metadata.Branch, &.{ s.meta.branches, &.{.{ .name = next.branch, .head = next.head }} });
     next.branches = branches;
     for (branches[0..s.meta.branches.len]) |*br| if (mem.eql(u8, br.name, next.branch)) {
@@ -223,6 +227,13 @@ fn preparePoint(s: *Session, a: A, meta: Meta, snap: c.WorkingSnapshot) !Meta {
         next.branches = branches[0..s.meta.branches.len];
         break;
     };
+}
+
+/// The journal watermark may advance, move sideways, or stay put after a rejected live turn.
+/// In all three cases meta publishes the same closed head, branch and working projection.
+fn preparePoint(s: *Session, a: A, meta: Meta, snap: c.WorkingSnapshot) !Meta {
+    var next = meta;
+    try s.updateBranch(a, &next);
     next.project(snap);
     next.context_hash = m.BlobHash.of(snap.bytes);
     next.clearIntents();
@@ -299,8 +310,100 @@ pub fn checkIntent(s: *const Session, g: Guard, id: []const u8) !void {
     try s.check(g);
     if (id.len == 0 or !std.unicode.utf8ValidateSlice(id)) return error.InvalidCall;
     var walk = s.tree().ancestors(s.meta.head);
-    while (try walk.next()) |node| if (node.kind == .tool_exec and mem.eql(u8, node.kind.tool_exec.call_id, id)) return error.CallAlreadyExecuted;
+    while (try walk.next()) |node| switch (node.kind) {
+        .tool_exec => |t| if (mem.eql(u8, t.call_id, id)) return error.CallAlreadyExecuted,
+        .bash_handover => |h| if (mem.eql(u8, h.call_id, id)) return error.CallAlreadyExecuted,
+        else => {},
+    };
     for (s.meta.intents) |v| if (mem.eql(u8, v, id)) return error.EffectsUnknown;
+}
+
+/// Publish one closed, projection-neutral record without replacing the editable draft.
+/// The caller must install the reserved token before any further session operation.
+pub fn handover(s: *Session, g: *Guard, tool: m.ToolExec, timeout_s: u32, slot: u32) !void {
+    try s.check(g.*);
+    const meta = s.meta;
+    const task_id = tool.task_id orelse return error.InvalidTask;
+    const id = try m.task.Id.parse(task_id);
+    if (meta.role != .advisor or id.epoch != @backingInt(g.epoch) or id.call != meta.intents.len + g.moves or metadata.findSlot(meta.pending_bg, slot) != null) return error.InvalidTask;
+    if (meta.intents.len == 0 or !mem.eql(u8, tool.call_id, meta.intents[meta.intents.len - 1])) return error.MissingIntent;
+    if (!c.fitsPending(g.snapshot.bytes.len, meta.pending_bg.len + 1)) return error.ContextTooLarge;
+    var arena = std.heap.ArenaAllocator.init(s.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head: m.NodeId = @fromBackingInt(@intCast(s.nodes.items.len));
+    const h: m.BashHandover = .{
+        .call_id = tool.call_id,
+        .task_id = task_id,
+        .branch = meta.branch,
+        .slot = slot,
+        .command_hash = m.BlobHash.of(tool.command),
+        .timeout_s = timeout_s,
+        .total_bytes = tool.total_bytes,
+        .receipt = tool.head_tail_output,
+        .outcome = .handed_to_background,
+    };
+    try h.validate();
+    if (!h.matches(tool)) return error.InvalidTask;
+    const node: m.EventNode = .{ .id = head, .parent_id = g.pre_head, .ts_ms = Io.Clock.real.now(s.io).toMilliseconds(), .kind = .{ .bash_handover = h } };
+    var next = meta;
+    next.record_tip = head;
+    next.head = head;
+    try s.updateBranch(a, &next);
+    next.intents = meta.intents[0 .. meta.intents.len - 1];
+    next.intent_details = meta.intent_details[0 .. meta.intent_details.len - 1];
+    const hash = h.command_hash.hex();
+    const registration: PendingBg = .{
+        .id = task_id,
+        .slot = slot,
+        .origin_epoch = id.epoch,
+        .origin_head = head,
+        .branch = h.branch,
+        .timeout_s = timeout_s,
+        .command_sha256 = &hash,
+        .cancel_requested = false,
+    };
+    const pending = try mem.concat(a, PendingBg, &.{ meta.pending_bg, &.{registration} });
+    mem.sortUnstable(PendingBg, pending, {}, metadata.lessSlot);
+    next.pending_bg = pending;
+    try s.local.ensureTotalCapacity(s.gpa, @intCast(pending.len));
+    try s.appendPoint(a, &.{node}, next);
+    g.pre_head = head;
+    g.moves += 1;
+}
+
+// Merge ordinary intents and the Guard's consecutive handovers in call order.
+fn expectedIds(s: *const Session, g: Guard, a: A) ![]const []const u8 {
+    if (g.moves == 0) return s.meta.intents;
+    if (g.moves > s.nodes.items.len) return error.StaleTurn;
+    const ids = try a.alloc([]const u8, s.meta.intents.len + g.moves);
+    var ordinary: usize = 0;
+    var moved: usize = 0;
+    const nodes = s.nodes.items[s.nodes.items.len - g.moves ..];
+    for (ids, 1..) |*id, ordinal| {
+        if (moved < nodes.len) {
+            if (nodes[moved].kind != .bash_handover) return error.StaleTurn;
+            const h = nodes[moved].kind.bash_handover;
+            if ((try m.task.Id.parse(h.task_id)).call == ordinal) {
+                id.* = h.call_id;
+                moved += 1;
+                continue;
+            }
+        }
+        if (ordinary >= s.meta.intents.len) return error.MissingIntent;
+        id.* = s.meta.intents[ordinary];
+        ordinary += 1;
+    }
+    return ids;
+}
+
+fn matchesReceipt(s: *const Session, g: Guard, ids: []const []const u8, index: usize, tool: m.ToolExec) bool {
+    if (index >= ids.len or !mem.eql(u8, ids[index], tool.call_id)) return false;
+    for (s.nodes.items[s.nodes.items.len - g.moves ..]) |node| {
+        const h = node.kind.bash_handover;
+        if (mem.eql(u8, h.call_id, tool.call_id)) return h.matches(tool);
+    }
+    return tool.task_id == null;
 }
 
 const DetailBuffer = [4096]u8;
@@ -395,6 +498,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     var ar = std.heap.ArenaAllocator.init(s.gpa);
     defer ar.deinit();
     const a = ar.allocator();
+    const ids = try s.expectedIds(g, a);
     var executed: usize = 0;
     var last_tool: ?usize = null;
     var human = false;
@@ -402,15 +506,15 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     for (turn, 0..) |k, i| switch (k) {
         .user_message => |msg| human = human or !m.isBlank(msg.text),
         .model_turn => |v| complete = v.status == .completed,
-        .context_edit, .session_init, .background_result => return error.InvalidBatch,
+        .context_edit, .session_init, .background_result, .bash_handover => return error.InvalidBatch,
         .tool_exec => |tool| {
-            if (executed >= s.meta.intents.len or !mem.eql(u8, s.meta.intents[executed], tool.call_id)) return error.MissingIntent;
+            if (!s.matchesReceipt(g, ids, executed, tool)) return error.MissingIntent;
             executed += 1;
             last_tool = i;
         },
     };
     const reset_auto = g.origin == .human and g.reset_auto and human and complete;
-    if (executed != s.meta.intents.len) return error.MissingResult;
+    if (executed != ids.len) return error.MissingResult;
     const storage = try a.alloc(m.EventNode, turn.len + 1);
     var edited: ?c.FileStats = null;
     var diagnosis: ?c.Rejection = null;
@@ -424,7 +528,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     if (edit.oversize) diagnosis = .{ .err = error.ContextTooLarge, .at = .draft };
     if (diagnosis == null and !m.BlobHash.of(edit.bytes).eql(g.pre_hash)) {
         var pos: c.Position = undefined;
-        if (c.validateEdit(a, edit.bytes, g.snapshot.allowed, s.meta.intents, &pos, g.snapshot.background, null)) |file| {
+        if (c.validateEdit(a, edit.bytes, g.snapshot.allowed, ids, &pos, g.snapshot.background, null)) |file| {
             edited = file;
             storage[0].kind = .{ .context_edit = .{ .prev_hash = g.pre_hash, .snapshot_blob = try s.putBlob(edit.bytes) } };
         } else |err| {
@@ -512,8 +616,11 @@ pub fn selectHead(s: *Session, name: []const u8, head: m.NodeId, joined: ?Joined
     // children returned. A crash/reopen has no such evidence: preserve EffectsUnknown.
     if (joined) |j| {
         try s.check(j.guard);
-        if (s.meta.intents.len != j.results.len) return error.MissingResult;
-        for (s.meta.intents, j.results) |id, res| if (!mem.eql(u8, id, res.call_id)) return error.MissingResult;
+        var scratch = std.heap.ArenaAllocator.init(s.gpa);
+        defer scratch.deinit();
+        const ids = try s.expectedIds(j.guard, scratch.allocator());
+        if (ids.len != j.results.len) return error.MissingResult;
+        for (j.results, 0..) |res, i| if (!s.matchesReceipt(j.guard, ids, i, res)) return error.MissingResult;
     } else if (s.meta.intents.len != 0) return error.EffectsUnknown;
     if (name.len == 0 or !std.unicode.utf8ValidateSlice(name) or !s.boundary(head)) return error.InvalidBranch;
     var ar = std.heap.ArenaAllocator.init(s.gpa);
@@ -562,7 +669,7 @@ pub fn commitBackground(s: *Session, results: []const Settlement) !m.Budget {
     if (!s.usable) return error.ReopenRequired;
     if (s.active) return error.TurnActive;
     if (s.unknown() or s.meta.intents.len != 0) return error.EffectsUnknown;
-    if (results.len == 0 or results.len > m.task.capacity) return error.InvalidBatch;
+    if (results.len == 0 or results.len > m.task.settlement_batch) return error.InvalidBatch;
     var ar = std.heap.ArenaAllocator.init(s.gpa);
     defer ar.deinit();
     const a = ar.allocator();

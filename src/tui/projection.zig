@@ -321,7 +321,7 @@ pub fn update(s: *View, e: rt.Report) !void {
         },
         .tool_summary => |result| {
             const b = try card(s, result.id);
-            b.state = m.CallState.terminal(result.code, result.timed_out, result.cancelled);
+            b.state = if (result.task_id != null) .handed_to_background else m.CallState.terminal(result.code, result.timed_out, result.cancelled);
             b.staged = false;
             b.log_incomplete = result.log_incomplete;
             b.code = result.code;
@@ -562,7 +562,7 @@ pub fn replay(s: *View, nodes: []const *const m.EventNode) !void {
 
 pub fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
     switch (kind) {
-        .session_init => {},
+        .bash_handover, .session_init => {},
         .background_result => |result| try update(s, .{ .background_result = result }),
         .user_message => |u| try update(s, .{ .user = u.text }),
         .context_edit => unreachable,

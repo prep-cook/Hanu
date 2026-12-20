@@ -66,6 +66,8 @@
 <a id="recovery-and-background-registration"></a>
 ### 恢复与后台登记
 
+将运行中的 Bash 转入后台时，单独写入带校验和的 `bash_handover` 批次。日志同步后，原子替换一次元数据，同时推进 `head`、分支头和 `record_tip`，仅将本次调用的 intent 换成以交接节点为来源的 `pending_bg` 项。Guard 的基准 head 随之推进，epoch、草稿和投影不变。`bg-<epoch>-<ordinal>-17` 必须与交接节点完全匹配。操作 1–16 仍须来自成功登记的 watch。交接期间保留前台和后台两条可能的归档路径。
+
 - `meta.json` 记录 `status`、`turn_count`、`usage`（含 `cost_microusd`）、`context_edits` 和 `cwd`。`session_init` 保存初始模型名。恢复流程先校验日志、已发布边界和环境指纹，再截断半行，并为所选谱系重建投影和遥测。
 - 提交时检查新的私有 blob，全量重放时检查选中的 blob（[§2.2](2-model.md#private-replay-data)）。恢复时不读取 blob，因此即使 blob 损坏或缺失，也能回退到引用它之前。
 - 修改日志前，按 §6.1 检查编码后的字节数。创建、读写和恢复都采用相同的结构上限。修复日志尾部前，先为 ID、分支祖先、来源批次和已结算结果建立索引，校验角色、epoch、超时、命令哈希、槽号唯一性及对应的祖先节点。保留校验和、`record_tip` 和未发布记录的排除规则。规范编码省略缺失的可选字段，旧记录通过校验即可直接读取。如果 `model_turn` 记录缺少 `model` 字段，日志就无法通过哈希校验。遇到 `RecordHashMismatch` 时，`--resume` 提示日志可能已损坏或由旧版 Hanu 写入，建议新建会话。
