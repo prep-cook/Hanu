@@ -2198,6 +2198,26 @@ fn runCall(view: *View, id: []const u8, cmd: []const u8, code: ?u8, out: []const
     try projection.update(view, .{ .tool_summary = .{ .id = id, .output = out, .code = code, .failed = code != 0, .bytes = out.len, .ms = 5 } });
 }
 
+test "an unfinished OSC title cannot hide the Bash handover receipt" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .tool_call = .{ .call_id = "a", .args = .{ .command = "make" } } });
+    try projection.update(&view, .{ .tool_started = "a" });
+    const tool: m.ToolExec = .{
+        .call_id = "a",
+        .task_id = "bg-2-1-17",
+        .head_tail_output = "started\x1b]0;building\nmoved to background by the user, task ID bg-2-1-17",
+    };
+    try projection.update(&view, rt.Report.tool(tool, tool.head_tail_output));
+    const rows = try liveRows(a, &view, try testWindow(a, 60, 12), 3000);
+    const row = rowOf(rows, "moved to background as task bg-2-1-17") orelse return error.MissingReceipt;
+    try t.expectEqualStrings("  ⎿  started", rows[row - 1]);
+}
+
 test "a folded group keeps the hint and the last output with one handover ID on replay" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);

@@ -192,7 +192,8 @@ def tool_chain():
 
 def handover():
     release = project / 'release-bash'
-    command = 'echo started; until test -e release-bash; do sleep .05; done; echo finished'
+    # Move midway through an OSC title update. Only the background job closes it.
+    command = r"printf 'started\033]0;building'; until test -e release-bash; do sleep .05; done; printf '\007finished\n'"
 
     def reply(body, i, conn):
         item = tool('long', command) if i == 1 else answer('Continuing' if i == 2 else 'Task complete')
@@ -211,7 +212,7 @@ def handover():
         receipt, = outputs(lab.wires[1][1])
         first, moved, *_ = receipt['output'].splitlines()
         prefix = 'moved to background by the user, task ID '
-        assert first == 'started' and moved.startswith(prefix), receipt
+        assert first == 'started\x1b]0;building' and moved.startswith(prefix), receipt
         task = moved.removeprefix(prefix)
         assert shown('moved to background as task ' + task), term.screen.lines()
         until(term, lambda: any(task in line and 'waiting' in line for line in term.screen.lines()), 'idle dock')
@@ -228,7 +229,7 @@ def handover():
         result, = events(lab.wires[2][1])
         assert result['id'] == task and result['exit_code'] == 0, result
         sd = locate(lab.wires[0][1]['prompt_cache_key'])
-        assert (sd / result['archive']).read_text() == 'started\nfinished\n'
+        assert (sd / result['archive']).read_text() == 'started\x1b]0;building\x07finished\n'
 
     release.unlink()
     with Lab('no-move', reply) as lab, Terminal('no-move') as term:

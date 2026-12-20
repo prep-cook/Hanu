@@ -182,8 +182,25 @@ fn rollback(s: *View) void {
     s.movable = null;
 }
 
-fn replaceOutput(s: *View, b: *Block, bytes_in: []const u8, total: u64) !void {
-    try b.doc.replace(s.a, bytes_in);
+fn replaceOutput(s: *View, b: *Block, bytes_in: []const u8, total: u64, task_id: ?[]const u8) !void {
+    if (task_id) |id| {
+        // On replay, limit notices or edit diagnostics can follow the receipt.
+        var buf: [128]u8 = undefined;
+        const marker = try std.fmt.bufPrint(&buf, "moved to background by the user, task ID {s}", .{id});
+        const before, const after = mem.cutLast(u8, bytes_in, marker) orelse .{ bytes_in, "" };
+        try b.doc.replace(s.a, before);
+
+        // An unfinished escape can swallow even the newline before the receipt.
+        b.doc.decoder = .{};
+        if (b.doc.text.getLastOrNull()) |last| {
+            if (last != '\n') try b.doc.append(s.a, "\n");
+        }
+        try b.doc.append(s.a, i18n.of(s.lang).activity.moved);
+        try b.doc.append(s.a, " ");
+        try b.doc.append(s.a, id);
+        try b.doc.append(s.a, after);
+        try b.doc.finish(s.a);
+    } else try b.doc.replace(s.a, bytes_in);
     const text = b.doc.text.items;
     b.logical_lines = mem.countScalar(u8, text, '\n') + @intFromBool(text.len != 0 and text[text.len - 1] != '\n');
     b.total = total;
@@ -327,7 +344,7 @@ pub fn update(s: *View, e: rt.Report) !void {
                 }
                 break :blk try card(s, preview.id);
             };
-            try replaceOutput(s, b, preview.text, preview.total);
+            try replaceOutput(s, b, preview.text, preview.total, null);
         },
         .tool_summary => |result| {
             const b = try card(s, result.id);
@@ -341,15 +358,7 @@ pub fn update(s: *View, e: rt.Report) !void {
             b.archive = archive;
             s.running = null;
             s.movable = null;
-            if (result.task_id) |id| {
-                // On replay, limit notices or edit diagnostics can follow the receipt.
-                var buf: [128]u8 = undefined;
-                const marker = try std.fmt.bufPrint(&buf, "moved to background by the user, task ID {s}", .{id});
-                const before, const after = mem.cutLast(u8, result.output, marker) orelse return replaceOutput(s, b, result.output, result.bytes);
-                const text = try s.a.print("{s}{s} {s}{s}", .{ before, i18n.of(s.lang).activity.moved, id, after });
-                defer s.a.free(text);
-                try replaceOutput(s, b, text, result.bytes);
-            } else try replaceOutput(s, b, result.output, result.bytes);
+            try replaceOutput(s, b, result.output, result.bytes, result.task_id);
         },
         .tool_finished => {},
         .budget => |budget| {
