@@ -21,17 +21,52 @@ pub const Policy = struct {
     }
 };
 
+pub fn protocolFailure(stage: []const u8, err: anyerror, event_type: ?[]const u8, secrets: common.Secrets) Failure {
+    var buf: [common.Excerpt.limit]u8 = undefined;
+    const text = if (event_type) |kind|
+        std.fmt.bufPrint(&buf, "{s} {s} (type={s})", .{ stage, @errorName(err), kind }) catch
+            std.fmt.bufPrint(&buf, "{s} {s}", .{ stage, @errorName(err) }) catch stage
+    else
+        std.fmt.bufPrint(&buf, "{s} {s}", .{ stage, @errorName(err) }) catch stage;
+    return .{ .kind = .protocol, .excerpt = .fromText(text, secrets) };
+}
+
 pub fn classify(err: anyerror, handshake: bool) Failure {
-    return .{ .kind = switch (err) {
+    const kind: Failure.Kind = switch (err) {
         error.Canceled => .canceled,
         error.TlsInitializationFailed, error.CertificateBundleLoadFailure => .tls,
-        error.EndOfStream, error.HttpConnectionClosing, error.HttpRequestTruncated, error.HostUnreachable, error.ReadFailed, error.WriteFailed, error.ConnectionResetByPeer, error.ConnectionRefused, error.ConnectionTimedOut, error.Timeout, error.HostLacksNetworkAddresses, error.NetworkUnreachable, error.UnknownHostName => .drop,
+        error.EndOfStream,
+        error.HttpConnectionClosing,
+        error.HttpRequestTruncated,
+        error.HostUnreachable,
+        error.ReadFailed,
+        error.WriteFailed,
+        error.BrokenPipe,
+        error.ConnectionResetByPeer,
+        error.ConnectionAborted,
+        error.ConnectionRefused,
+        error.ConnectionTimedOut,
+        error.SocketNotConnected,
+        error.Timeout,
+        error.HostLacksNetworkAddresses,
+        error.NetworkUnreachable,
+        error.NetworkDown,
+        error.UnknownHostName,
+        error.TemporaryNameServerFailure,
+        error.NameServerFailure,
+        => .drop,
         else => .protocol,
-    }, .handshake = handshake };
+    };
+    return .{
+        .kind = kind,
+        .handshake = handshake,
+        .excerpt = if (kind == .protocol) protocolFailure(if (handshake) "handshake" else "transport", err, null, .{}).excerpt else .{},
+    };
 }
 
 pub const Failure = struct {
-    kind: enum { http, remote, drop, closed, tls, protocol, incomplete, canceled },
+    pub const Kind = enum { http, remote, drop, closed, tls, protocol, incomplete, canceled };
+    kind: Kind,
     handshake: bool = false,
     empty_ws: bool = false,
     status: u16 = 0,

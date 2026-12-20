@@ -384,14 +384,24 @@ pub const Stream = struct {
         const event = std.meta.stringToEnum(Event, name) orelse return .ignored;
         switch (event) {
             .@"error" => {
-                const detail = try object(p, "error");
-                const fault = Fault.classify(try string(detail, "type"));
+                const detail = p.get("error") orelse .null;
+                const kind = if (detail == .object) (if (detail.object.get("type")) |v| (if (v == .string) v.string else "") else "") else "";
+                var fault = Fault.classify(kind);
+                if (fault.status == 0) {
+                    const raw = (if (detail == .object) detail.object.get("code") else null) orelse (p.get("status") orelse .null);
+                    if (raw == .integer and raw.integer >= 400 and raw.integer <= 599) fault.status = @intCast(raw.integer);
+                }
+                const excerpt: common.Excerpt = switch (detail) {
+                    .object => |obj| .fromMessage(obj.get("message") orelse .null, s.secrets),
+                    .string => |text| .fromText(text, s.secrets),
+                    else => .{},
+                };
                 common.markFinished(s);
                 return .{ .failed = .{
                     .code = fault.code,
                     .status = fault.status,
                     .incomplete = false,
-                    .excerpt = .fromMessage(detail.get("message") orelse .null, s.secrets),
+                    .excerpt = excerpt,
                 } };
             },
             .message_start => {

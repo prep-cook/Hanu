@@ -169,12 +169,34 @@ const Fault = struct {
     code: ?Value = null,
     status: ?u16 = null,
 
+    fn fromValue(v: Value) Fault {
+        return switch (v) {
+            .string => .{ .message = v },
+            .object => |obj| blk: {
+                const code = obj.get("code");
+                const status: ?u16 = st: {
+                    if (obj.get("status")) |v_st| if (v_st == .integer and v_st.integer >= 100 and v_st.integer <= 599) break :st @intCast(v_st.integer);
+                    if (code) |c| if (c == .integer and c.integer >= 400 and c.integer <= 599) break :st @intCast(c.integer);
+                    break :st null;
+                };
+                break :blk .{
+                    .message = obj.get("message") orelse .null,
+                    .type = if (obj.get("type")) |t| (if (t == .string) t.string else null) else null,
+                    .code = code,
+                    .status = status,
+                };
+            },
+            else => .{},
+        };
+    }
+
     fn classify(f: Fault) common.FailureCode {
         const code = if (f.code) |v| switch (v) {
             .string => |name| name,
             .integer => |n| switch (n) {
-                1302 => return .rate_limit_exceeded,
-                1305 => return .overloaded,
+                429, 1302 => return .rate_limit_exceeded,
+                529, 1305 => return .overloaded,
+                408, 500, 502, 503, 504 => return .server_error,
                 else => "",
             },
             else => "",
@@ -189,8 +211,8 @@ const Fault = struct {
 };
 
 pub fn httpError(a: A, body: []const u8) common.FailureCode {
-    const parsed = std.json.parseFromSliceLeaky(struct { @"error": Fault }, a, body, .{ .ignore_unknown_fields = true }) catch return .unknown;
-    return parsed.@"error".classify();
+    const parsed = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return .unknown;
+    return Fault.fromValue(common.field(parsed, "error")).classify();
 }
 
 fn choiceZero(packet: Object) !?Object {
@@ -376,8 +398,8 @@ pub const Stream = struct {
             if (usage(s.profile, report)) |u| s.latest_usage = u else |_| s.invalid_usage = true;
         }
         if (problem != .null) {
-            const fault = try std.json.parseFromValueLeaky(Fault, tmp, problem, .{ .ignore_unknown_fields = true });
-            const status = try common.count(p, "status") orelse 0;
+            const fault = Fault.fromValue(problem);
+            const status = (common.count(p, "status") catch null) orelse 0;
             common.markFinished(s);
             return .{ .failed = .{
                 .incomplete = s.refused,

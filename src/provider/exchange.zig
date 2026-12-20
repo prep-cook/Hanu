@@ -2,6 +2,7 @@
 const std = @import("std");
 const m = @import("hanu_model");
 const Io = std.Io;
+const http = @import("http.zig");
 const common = @import("common.zig");
 const seg = @import("segment.zig");
 const ws = @import("wire_ws.zig");
@@ -105,18 +106,44 @@ pub fn feedSse(x: *Exchange, io: Io, frame: sse.Frame) !void {
     }
 }
 
+pub fn secrets(x: *const Exchange) common.Secrets {
+    return switch (x.stream) {
+        inline else => |stream| stream.secrets,
+    };
+}
+
+pub fn peekType(raw: []const u8) ?[]const u8 {
+    // Best-effort diagnostic tag only; caller redacts and escapes via Excerpt.fromText.
+    const needle = "\"type\"";
+    const key = std.mem.find(u8, raw, needle) orelse return null;
+    var rest = std.mem.trimStart(u8, raw[key + needle.len ..], " \t\r\n");
+    if (rest.len == 0 or rest[0] != ':') return null;
+    rest = std.mem.trimStart(u8, rest[1..], " \t\r\n");
+    if (rest.len < 2 or rest[0] != '"') return null;
+    rest = rest[1..];
+    const end = std.mem.findAny(u8, rest, "\"\\") orelse return null;
+    if (rest[end] != '"' or end == 0) return null;
+    return rest[0..@min(end, 48)];
+}
+
 fn apply(x: *Exchange, io: Io, update: common.Update) void {
     switch (update) {
         .ignored => return,
         .none => {},
         .notice => |n| x.obs.emit(n),
         .completed => |v| x.result = .{ .complete = v },
-        .failed => |c| x.fail(.{ .kind = if (c.incomplete) .incomplete else .remote, .code = c.code, .status = c.status, .excerpt = c.excerpt }),
+        .failed => |c| {
+            const retry_after = if (c.retry_after) |raw|
+                http.retryAfter(raw, @divFloor(Io.Clock.real.now(io).toMilliseconds(), 1000), 300_000)
+            else
+                null;
+            x.fail(.{ .kind = if (c.incomplete) .incomplete else .remote, .code = c.code, .status = c.status, .retry_after = retry_after, .excerpt = c.excerpt });
+        },
     }
     x.advance(io);
 }
 
-pub fn receiveSse(x: *Exchange, io: Io, a: std.mem.Allocator, opened: *@import("http.zig").Opened) void {
+pub fn receiveSse(x: *Exchange, io: Io, a: std.mem.Allocator, opened: *http.Opened) void {
     defer x.done.set(io);
     var resp: std.http.Client.Response = .{ .request = &opened.req, .head = opened.head };
     var buf: [8192]u8 = undefined;
@@ -125,6 +152,6 @@ pub fn receiveSse(x: *Exchange, io: Io, a: std.mem.Allocator, opened: *@import("
     defer frames.deinit(a);
     while (x.result == null) {
         const frame = frames.next(a, r) catch |err| return x.fail(seg.classify(err, false));
-        x.feedSse(io, frame) catch x.fail(.{ .kind = .protocol });
+        x.feedSse(io, frame) catch |err| x.fail(seg.protocolFailure("sse", err, frame.event orelse peekType(frame.data), x.secrets()));
     }
 }

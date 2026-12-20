@@ -153,8 +153,6 @@ pub fn encode(a: A, wire: @import("segment.zig").Wire, in: common.Input, previou
     }, .{ .emit_null_optional_fields = false });
 }
 
-const Fault = struct { message: std.json.Value = .null, code: ?[]const u8 = null, type: ?[]const u8 = null };
-
 // Responses has no billed writes. Never decode the internal write count from the wire.
 const ResponseUsage = struct {
     input_tokens: u64,
@@ -181,32 +179,101 @@ const Response = struct {
     output: ?[]const Item = null,
     usage: ?ResponseUsage = null,
     store: ?bool = null,
-    @"error": ?Fault = null,
+    @"error": std.json.Value = .null,
 };
 
 const Packet = struct {
     type: []const u8,
-    status: ?u16 = null,
+    status: std.json.Value = .null,
+    headers: std.json.Value = .null,
     response: ?Response = null,
     delta: ?[]const u8 = null,
     item: ?Item = null,
     item_id: ?[]const u8 = null,
     output_index: ?usize = null,
     arguments: ?[]const u8 = null,
-    @"error": ?Fault = null,
-    code: ?[]const u8 = null,
+    @"error": std.json.Value = .null,
+    code: std.json.Value = .null,
 };
 
-fn code(err: ?Fault, fallback: ?[]const u8) common.FailureCode {
-    const name = if (err) |e| e.code orelse e.type orelse "" else fallback orelse "";
+fn strCode(name: []const u8) common.FailureCode {
     // Only a Messages stop reason can signal refusal, not a Responses error code.
     if (eq(u8, name, "refusal")) return .unknown;
-    return std.meta.stringToEnum(common.FailureCode, name) orelse .unknown;
+    if (std.meta.stringToEnum(common.FailureCode, name)) |c| return c;
+    if (eq(u8, name, "RESOURCE_EXHAUSTED") or eq(u8, name, "rate_limit_error")) return .rate_limit_exceeded;
+    if (eq(u8, name, "UNAVAILABLE")) return .overloaded;
+    if (eq(u8, name, "INTERNAL") or eq(u8, name, "DEADLINE_EXCEEDED") or eq(u8, name, "internal_server_error") or eq(u8, name, "request_timeout")) return .server_error;
+    return .unknown;
+}
+
+fn valueCode(v: std.json.Value) common.FailureCode {
+    return switch (v) {
+        .string => |s| strCode(s),
+        .integer => |n| switch (n) {
+            429 => .rate_limit_exceeded,
+            408, 500, 502, 503, 504 => .server_error,
+            529 => .overloaded,
+            else => .unknown,
+        },
+        else => .unknown,
+    };
+}
+
+fn faultCode(fault: std.json.Value, fallback: std.json.Value) common.FailureCode {
+    if (fault == .object) {
+        for ([_][]const u8{ "code", "type", "status" }) |k| {
+            if (fault.object.get(k)) |v| {
+                const c = valueCode(v);
+                if (c != .unknown) return c;
+            }
+        }
+    }
+    return valueCode(fallback);
+}
+
+fn parseStatus(v: std.json.Value, min: u16) u16 {
+    return switch (v) {
+        .integer => |n| if (n >= min and n <= 599) @intCast(n) else 0,
+        .string => |s| blk: {
+            const n = std.fmt.parseUnsigned(u16, s, 10) catch break :blk 0;
+            break :blk if (n >= min and n <= 599) n else 0;
+        },
+        else => 0,
+    };
+}
+
+fn faultStatus(top: std.json.Value, fault: std.json.Value) u16 {
+    const direct = parseStatus(top, 100);
+    if (direct != 0) return direct;
+    if (fault == .object) {
+        const nested = parseStatus(fault.object.get("status") orelse .null, 400);
+        if (nested != 0) return nested;
+        return parseStatus(fault.object.get("code") orelse .null, 400);
+    }
+    return 0;
+}
+
+fn faultExcerpt(fault: std.json.Value, secrets: common.Secrets) common.Excerpt {
+    return switch (fault) {
+        .object => |obj| .fromMessage(obj.get("message") orelse .null, secrets),
+        .string => |text| .fromText(text, secrets),
+        else => .{},
+    };
+}
+
+fn retryAfterHeader(headers: std.json.Value) ?[]const u8 {
+    if (headers != .object) return null;
+    var last: ?[]const u8 = null;
+    var it = headers.object.iterator();
+    while (it.next()) |entry| {
+        if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, "Retry-After") and entry.value_ptr.* == .string) last = entry.value_ptr.string;
+    }
+    return last;
 }
 
 pub fn httpError(a: A, body: []const u8) common.FailureCode {
-    const e = std.json.parseFromSliceLeaky(struct { @"error": ?Fault = null, code: ?[]const u8 = null }, a, body, .{ .ignore_unknown_fields = true }) catch return .unknown;
-    return code(e.@"error", e.code);
+    const e = std.json.parseFromSliceLeaky(struct { @"error": std.json.Value = .null, code: std.json.Value = .null }, a, body, .{ .ignore_unknown_fields = true }) catch return .unknown;
+    return faultCode(e.@"error", e.code);
 }
 
 /// Responses needs a terminal JSON event, even if the SSE peer sends [DONE].
@@ -354,12 +421,13 @@ pub const Stream = struct {
         if (incomplete or eq(u8, p.type, "response.failed") or eq(u8, p.type, "error")) {
             s.finished = true;
             if (p.response) |r| if (r.usage) |u| s.recordUsage(u.normalized());
-            const fault = p.@"error" orelse if (p.response) |r| r.@"error" else null;
+            const fault = if (p.@"error" != .null) p.@"error" else if (p.response) |r| r.@"error" else .null;
             return .{ .failed = .{
-                .code = code(fault, p.code),
-                .status = p.status orelse 0,
+                .code = faultCode(fault, p.code),
+                .status = faultStatus(p.status, fault),
                 .incomplete = incomplete,
-                .excerpt = if (fault) |f| .fromMessage(f.message, s.secrets) else .{},
+                .retry_after = retryAfterHeader(p.headers),
+                .excerpt = faultExcerpt(fault, s.secrets),
             } };
         }
         const reasoning = eq(u8, p.type, "response.reasoning_summary_text.delta");
