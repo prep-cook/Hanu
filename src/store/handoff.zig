@@ -14,7 +14,7 @@ const path = Io.Dir.path;
 const state_name = "state.json";
 const staging_name = "staging.json";
 const max_staging = 64 * 1024;
-const max_state = 256 + task.capacity * 320;
+const max_state = 256 + task.max_pending * 320;
 const Handoff = @This();
 
 io: Io,
@@ -269,7 +269,7 @@ pub fn cli(a: A, io: Io, env: *const std.process.Environ.Map, args: []const Text
     defer lock.unlock(io);
     const bytes = read(a, io, lock, max_state) catch return error.TaskUnavailable;
     // State is always host-encoded. Comparing canonical bytes rejects coerced
-    // tokens without materializing a second JSON tree for up to 65,536 slots.
+    // tokens without materializing a second JSON tree for the whole occupied slot range.
     const s = std.json.parseFromSliceLeaky(task.State, a, bytes, .{}) catch return error.TaskUnavailable;
     if (!eq(u8, bytes, try std.json.Stringify.valueAlloc(a, s, .{ .emit_null_optional_fields = false }))) return error.TaskUnavailable;
     try checkName(a, s, absolute);
@@ -296,6 +296,7 @@ pub fn cli(a: A, io: Io, env: *const std.process.Environ.Map, args: []const Text
         var filled: usize = 0;
         var i: u32 = 0;
         while (filled < slots.len) : (i += 1) {
+            if (i >= task.max_pending) return error.InvalidTask;
             const slot = t.get(i) orelse continue;
             if (skip != 0) {
                 skip -= 1;
@@ -358,7 +359,7 @@ pub fn cli(a: A, io: Io, env: *const std.process.Environ.Map, args: []const Text
 }
 
 test "S1 state bound and staged bytes" {
-    try std.testing.expectEqual(@as(usize, 20971776), max_state);
+    try std.testing.expectEqual(@as(usize, 32736256), max_state);
     try std.testing.expectEqual(@as(usize, 65536), max_staging);
 }
 
@@ -492,4 +493,26 @@ test "configured max_tasks refuses another staged watch and names the cap" {
     try t.expectError(error.MaxTasks, cli(a, t.io, &env, args, &out.writer, &cap));
     try t.expectEqual(1, cap);
     try t.expectEqual(1, (try h.seal(a)).ops.len);
+}
+
+test "handover overflow slots page after ordinary capacity, never admit a watch there" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const slots = try a.alloc(task.Slot, 65537);
+    for (slots, 0..) |*s, i| s.* = .{ .slot = @intCast(i), .state = .running, .id = if (i == 65536) "bg-70000-1-17" else try a.print("bg-{d}-1-1", .{i + 1}) };
+    const working = try tmp.dir.createDirPathOpen(t.io, "working", fs.create_dirs);
+    defer working.close(t.io);
+    const h = try create(a, t.io, working, @fromBackingInt(70000), 2, 64, slots, .{});
+    defer h.close();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HANU_TASK_STATE", h.state_path);
+    try env.put("HANU_TASK_STAGING", h.staging_path);
+    var out: Io.Writer.Allocating = .init(a);
+    try t.expect(!try cli(a, t.io, &env, &.{ "ls", "--cursor", "65536" }, &out.writer, null));
+    try t.expect(std.mem.find(u8, out.written(), "bg-70000-1-17") != null);
+    try t.expectError(error.MaxTasks, cli(a, t.io, &env, &.{ "watch", "--timeout-s", "1", "--", "true" }, &out.writer, null));
 }

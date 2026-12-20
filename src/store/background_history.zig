@@ -8,6 +8,7 @@ const Batch = struct {
     parent: m.NodeId,
     jump: m.NodeId,
     depth: usize,
+    move: ?m.task.Id,
     first: usize,
     end: usize,
 };
@@ -42,6 +43,7 @@ pub fn add(h: *History, a: A, nodes: []const m.EventNode) !void {
         .parent = parent,
         .jump = if (depth == 0) .root else h.ancestor(parent, depth & (depth - 1)),
         .depth = depth,
+        .move = if (nodes[0].kind == .bash_handover) try m.task.Id.parse(nodes[0].kind.bash_handover.task_id) else null,
         .first = first,
         .end = h.calls.items.len,
     });
@@ -49,6 +51,8 @@ pub fn add(h: *History, a: A, nodes: []const m.EventNode) !void {
 
 pub fn validOrigin(h: *const History, head: m.NodeId, origin: m.NodeId, id: m.task.Id) bool {
     const batch = h.batches.get(origin) orelse return false;
-    if (id.call > batch.end - batch.first or !h.calls.items[batch.first + id.call - 1]) return false;
+    if (id.op == m.task.handover_op) {
+        if (!std.meta.eql(batch.move orelse return false, id)) return false;
+    } else if (id.call > batch.end - batch.first or !h.calls.items[batch.first + id.call - 1]) return false;
     return h.ancestor(head, batch.depth) == origin;
 }

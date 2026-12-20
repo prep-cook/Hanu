@@ -60,6 +60,8 @@ Both frontends probe Git once per launch in the launch directory, including `-c`
 
 ### Recovery and background registration
 
+A live Bash move has its own checksummed `bash_handover` batch. After journal sync, one metadata replacement advances `head`, the branch tip and `record_tip`, replaces only this intent with a `pending_bg` entry and names the handover as its origin. Advance the Guard’s base head without changing its epoch, draft or projection. Validate `bg-<epoch>-<ordinal>-17` against that exact origin. Operations 1–16 still require a successful watch origin. Protect both possible archive paths while ownership changes.
+
 - `meta.json` tracks `status`, `turn_count`, `usage` (including `cost_microusd`), `context_edits` and `cwd`. `session_init` holds the initial model name. Recovery validates the log, published boundary and environment fingerprint before truncating a partial trailing line and rebuilding projection and telemetry for the selected lineage.
 - Check new private blobs at commit and selected blobs at full replay ([§2.2](2-model.md#private-replay-data)). Recovery skips blob reads so users can rewind before a corrupt or missing blob.
 - Before journal mutation, check encoded sizes against §6.1. Creation, reads, writes and recovery use the same structural limits. Before tail repair, index IDs, branch ancestry, origin batches and prior settlements. Validate role, epoch, timeout, command hash, slot uniqueness and the matching ancestor. Preserve checksums, `record_tip` and unpublished exclusions. Omit absent optional fields from canonical encoding so valid earlier records open directly. Journals with `model_turn` records that lack `model` fail checksum verification. On `RecordHashMismatch`, `--resume` warns that the journal may be damaged or from an older Hanu and suggests starting a new session.
@@ -119,6 +121,8 @@ Messages merges each cumulative usage field by maximum from `message_start.messa
 
 Only Responses uses `previous_response_id`, WS segment clocks and the session ID as `prompt_cache_key`. `Link.roll` and `Budget.failed` in `segment.zig` make pure decisions. SSE always sends full history. Segment limits cannot guarantee socket lifetime.
 
+A move completes one tool call. Run remaining authorized siblings in order, then send their ordered results on the next legal Responses request without waiting for task exit. Do not emit a second start or tool output. One durable settlement can appear in multiple replays.
+
 Publishing background results resets the link immediately, before notifying observers. Chat and Messages reject any selected `background_result` locally with `BackgroundReplayUnsupported` before sending or spending an attempt. Responses performs a full replay on the next request:
 
 - Resolve references through the lineage authorization table. Send them only as `developer` items with a fixed caution and bounded metadata (`<= 1024 B` each). Never send commands, raw branch names, cwd or output in these items. Actual user messages follow history.
@@ -165,9 +169,11 @@ Require a `command` string. Optional fields: positive integer `timeout_s`, strin
 
 For every Bash call, connect `stdout` and `stderr` to the same pipe. Close the parent write end after spawn. Keep the kernel byte order. Shell state travels separately.
 
-**Background tasks.** Each task freezes the effective environment from before the registering Bash call and that call's effective `cwd`. Each has a separate PGID, timeout, cancellation flag and snapshot. Tasks receive no foreground host paths or parent credentials, capture no exports and change neither main shell nor OSC state. Archive exclusively from byte 0 (`0700` directory, `0600` file). Each task has one writer in the parent process. It drains only that task’s pipe. Before a read, use compare-and-swap to reserve the smallest of `16 KiB`, remaining task space and remaining live space. The shared counter includes reservations. Return unused bytes after each read and write, counting partial writes. A quiet pipe holds no reservation.
+**Handover.** Between reads at byte N, flush and verify the pinned spill, rename it into `artifacts/bg/` on the same filesystem and keep the open descriptor. Never copy a spill. Without a spill, write the raw `[0,N)` bytes from the sink, not the preview. Charge only the allowed prefix, truncate any excess in the spill and record the cut. Before publication, reserve the same archive worker used for new watches. If no worker is available, keep the call in the foreground. After publication, the worker drains the pipe from N, even after an archive fault. The original supervisor waits on the task’s wake event so output, cancellation and shutdown interrupt the idle backoff.
 
-At zero space, switch permanently to discard reads without waiting for another writer. Exact fit followed by EOF is complete. The first discarded byte fixes `archive_max` or `archive_total` and the offset. Set `log_incomplete`. Never truncate an overshoot or kill a child for output volume. Reading discarded output still costs CPU.
+**New watches.** Each task freezes the effective environment from before the registering Bash call and that call's effective `cwd`. Each has a separate PGID, timeout, cancellation flag and snapshot. Tasks receive no foreground host paths or parent credentials, capture no exports and change neither main shell nor OSC state. Archive exclusively from byte 0 (`0700` directory, `0600` file). Each task has one writer in the parent process. It drains only that task’s pipe. Before a read, use compare-and-swap to reserve the smallest of `16 KiB`, remaining task space and remaining live space. The shared counter includes reservations. Return unused bytes after each read and write, counting partial writes. A quiet pipe holds no reservation.
+
+At zero space, switch permanently to discard reads without waiting for another writer. Exact fit followed by EOF is complete. The first discarded byte fixes `archive_max` or `archive_total` and the offset. Set `log_incomplete`. After handover, never overshoot the reservation or kill a child for output volume. Reading discarded output still costs CPU.
 
 Flush and sync the file, check the open descriptor against the path and size, then close it. Record I/O failures separately from cuts. If the path or size no longer matches, report no archive.
 

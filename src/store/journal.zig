@@ -104,6 +104,11 @@ pub const Record = struct {
             break :blk try digestOf(a, r.nodes);
         };
         if (!mem.eql(u8, r.hash, &digest.hex())) return error.RecordHashMismatch;
+        // Inventory, stats and forks share this framing check with recovery.
+        for (r.nodes) |node| if (node.kind == .bash_handover) {
+            if (r.nodes.len != 1 or node.parent_id == null) return error.InvalidBatch;
+            try node.kind.bash_handover.validate();
+        };
         if (r.turn_files) |f| {
             const end = try BatchEnd.published(index, f.head) orelse return error.InvalidTurnHead;
             if (f.head == .root or !end.foreground) return error.InvalidTurnHead;
@@ -476,11 +481,12 @@ pub fn Replay(comptime Session: type) type {
         fn checkNodes(s: *Session, batch: []const m.EventNode) !void {
             if (batch.len == 0) return error.EmptyBatch;
             const pure = batch[0].kind == .background_result;
-            if (pure and (batch.len > m.task.capacity or s.meta.role != .advisor)) return error.InvalidBatch;
+            if (pure and (batch.len > m.task.settlement_batch or s.meta.role != .advisor)) return error.InvalidBatch;
             const base = s.nodes.items.len - batch.len;
             // Only closed records enter ends. Thus a result's parent is already
             // closed, without re-serializing the entire lineage for every result.
             var pending: []const m.Call = &.{};
+            var ordinal: usize = 0;
             for (batch, 0..) |n, i| {
                 if ((n.kind == .background_result) != pure) return error.InvalidBatch;
                 if (@backingInt(n.id) != base + i) return error.InvalidNode;
@@ -496,8 +502,26 @@ pub fn Replay(comptime Session: type) type {
                     .model_turn => |turn| {
                         if (turn.status == .completed) pending = turn.tool_calls;
                     },
+                    .bash_handover => |h| {
+                        if (s.meta.role != .advisor) return error.InvalidBatch;
+                        if ((try m.task.Id.parse(h.task_id)).epoch > @backingInt(s.meta.epoch)) return error.InvalidBackground;
+                    },
                     .tool_exec => |tool| {
                         if (pending.len == 0 or !mem.eql(u8, pending[0].call_id, tool.call_id)) return error.UnmatchedOutput;
+                        ordinal += 1;
+                        if (tool.task_id) |task_id| {
+                            const id = try m.task.Id.parse(task_id);
+                            if (id.call != ordinal or id.op != m.task.handover_op) return error.InvalidBackground;
+                            var walk = s.tree().ancestors(batch[0].parent_id orelse return error.InvalidBackground);
+                            while (try walk.next()) |prev| {
+                                if (prev.kind != .bash_handover) return error.InvalidBackground;
+                                if (prev.kind.bash_handover.matches(tool)) {
+                                    if (prev.kind.bash_handover.timeout_s != pending[0].args.timeout_s) return error.InvalidBackground;
+                                    break;
+                                }
+                            } else return error.InvalidBackground;
+                            if (!mem.eql(u8, pending[0].args.command, tool.command)) return error.InvalidBackground;
+                        }
                         pending = pending[1..];
                     },
                     .context_edit => _ = try readChange(s, ar.allocator(), &n),
@@ -506,6 +530,10 @@ pub fn Replay(comptime Session: type) type {
                         const parent = batch[0].parent_id orelse return error.InvalidBatch;
                         const id = try m.task.Id.parse(result.id);
                         if (id.epoch > @backingInt(s.meta.epoch) or !s.history.validOrigin(parent, result.origin_head, id)) return error.InvalidBackground;
+                        if (id.op == m.task.handover_op) {
+                            const h = (try s.tree().get(result.origin_head)).kind.bash_handover;
+                            if (!mem.eql(u8, result.branch_ref, &m.BlobHash.of(h.branch).hex()) or result.observed_bytes < h.total_bytes or result.status == .spawn_failed) return error.InvalidBackground;
+                        }
                         if (i != 0 and !mem.eql(u8, batch[0].kind.background_result.branch_ref, result.branch_ref)) return error.InvalidBackground;
                         const entry = try s.history.settled.getOrPut(s.gpa, result.id);
                         if (entry.found_existing) return error.InvalidBackground;

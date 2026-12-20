@@ -1169,3 +1169,76 @@ test "S3 quiet background backs off, bounds descendant drain and releases after 
     try t.expect(bg.probes >= 5 and bg.probes <= 20);
     try t.expect(bg.archive.done.load(.acquire));
 }
+
+test "silent adopted task increases the supervisor wait interval" {
+    try silentAdoption(false);
+}
+
+test "cancellation wakes a silent adopted task during idle backoff" {
+    try silentAdoption(true);
+}
+
+fn silentAdoption(cancel: bool) !void {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    var stop = bash.Cancellation.init(false);
+    var bg: bash.Background = .{};
+    var w: Io.Writer.Allocating = .init(a);
+    var opts = options(tmp.dir, &w.writer, &stop);
+    var transfer: bash.Transfer = .{ .ptr = &bg, .spawned = ignoreSpawn, .requested = .init(true) };
+    opts.transfer = &transfer;
+    const cmd: m.CommandSpec = .{ .command = if (cancel) "sleep 10" else "sleep 0.5", .timeout_s = 4 };
+    var job = try t.io.concurrent(bash.run, .{ a, t.io, &env, m.ShellSnapshot{ .cwd = "/" }, cmd, opts });
+    defer {
+        transfer.release.set(t.io);
+        _ = job.await(t.io) catch {};
+    }
+    const limit: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } };
+    try transfer.paused.waitTimeout(t.io, limit);
+    try t.expect(transfer.boundary != null);
+    var task_stop = bash.Cancellation.init(false);
+    transfer.destination = .{ .bg = &bg, .stop = &task_stop };
+    transfer.release.set(t.io);
+    if (cancel) {
+        // Signal after the stop check, just as the supervisor enters a long wait.
+        try bg.long_wait.waitTimeout(t.io, limit);
+        const start = Io.Clock.awake.now(t.io).toMilliseconds();
+        task_stop.store(true, .release);
+        bg.wake.set(t.io);
+        const result = try job.await(t.io);
+        try t.expect(result.cancelled);
+        const elapsed = bg.cancel_ms - start;
+        if (elapsed >= 50) std.debug.print("cancel observed after {d} ms\n", .{elapsed});
+        try t.expect(elapsed >= 0 and elapsed < 50);
+    } else {
+        const result = try job.await(t.io);
+        try t.expectEqual(0, result.exit_code.?);
+    }
+    try t.expect(bg.max_wait_ms > 10 and bg.max_wait_ms <= 250);
+    try t.expect(bg.archive.done.load(.acquire));
+}
+
+fn ignoreSpawn(_: *anyopaque, _: i64) void {}
+
+test "handover keeps foreground capture when the archive reader cannot start" {
+    var limited = Io.Threaded.init(t.allocator, .{ .concurrent_limit = .nothing });
+    defer limited.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    var stop = bash.Cancellation.init(false);
+    var w = Io.Writer.fixed(&.{});
+    var opts = options(tmp.dir, &w, &stop);
+    var transfer: bash.Transfer = .{ .ptr = &stop, .spawned = ignoreSpawn, .requested = .init(true) };
+    opts.transfer = &transfer;
+    const result = try bash.run(a, limited.io(), &env, .{ .cwd = "/" }, .{ .command = "printf foreground" }, opts);
+    try t.expect(transfer.paused.isSet() and transfer.boundary == null);
+    try t.expectEqualStrings("foreground", result.head_tail_output);
+}

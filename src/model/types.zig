@@ -470,13 +470,12 @@ pub const EditSummary = struct {
     tools_altered: usize = 0,
 };
 
-// Journal and replay hashes include existing null fields. An absent description
-// must not change those bytes, even when the writer emits other nulls.
-fn writeCallFields(value: anytype, j: *std.json.Stringify) !void {
+/// Preserve existing nulls in journal hashes and JSONL, but omit absent descriptions and task IDs.
+pub fn writeCallFields(value: anytype, j: *std.json.Stringify) !void {
     try j.beginObject();
     inline for (@typeInfo(@TypeOf(value.*)).@"struct".field_names) |name| {
         const field = @field(value, name);
-        const omit_null = !j.options.emit_null_optional_fields or comptime std.mem.eql(u8, name, "description");
+        const omit_null = !j.options.emit_null_optional_fields or comptime (std.mem.eql(u8, name, "description") or std.mem.eql(u8, name, "task_id"));
         if (@typeInfo(@TypeOf(field)) != .optional or field != null or !omit_null) {
             try j.objectField(name);
             try j.write(field);
@@ -528,6 +527,7 @@ pub const Action = enum { cancel, rewind, branch, clear, segment };
 pub const CallState = enum {
     queued,
     not_started,
+    handed_to_background,
     running,
     ok,
     failed,
@@ -548,6 +548,7 @@ pub const CallFact = struct {
     command: []const u8,
     description: ?[]const u8 = null,
     state: CallState,
+    task_id: ?[]const u8 = null,
     code: ?u8 = null,
     bytes: u64 = 0,
     ms: u64 = 0,
@@ -562,6 +563,7 @@ pub const CallFact = struct {
             .command = tool.command,
             .description = tool.description,
             .state = tool.state(),
+            .task_id = tool.task_id,
             .code = tool.exit_code,
             .bytes = tool.total_bytes,
             .ms = tool.duration_ms,
@@ -578,11 +580,13 @@ pub const TurnSummary = struct {
     failed: usize = 0,
     timed_out: usize = 0,
     cancelled: usize = 0,
+    handed_to_background: usize = 0,
 
     pub fn include(s: *TurnSummary, tool: ToolExec) void {
         s.total += 1;
         switch (tool.state()) {
             .ok => {},
+            .handed_to_background => s.handed_to_background += 1,
             .failed => s.failed += 1,
             .timed_out => s.timed_out += 1,
             .cancelled => s.cancelled += 1,
@@ -622,15 +626,47 @@ pub const ToolExec = struct {
     log_incomplete: bool = false,
     duration_ms: u64 = 0,
     next_shell: ?ShellSnapshot = null,
+    task_id: ?[]const u8 = null,
 
     pub const jsonStringify = writeCallFields;
 
     pub fn state(tool: ToolExec) CallState {
+        if (tool.task_id != null) return .handed_to_background;
         return CallState.terminal(tool.exit_code, tool.timed_out, tool.cancelled);
     }
 };
 
+/// A closed ownership change, not another model output. The ID encodes epoch and ordinal.
+pub const BashHandover = struct {
+    call_id: []const u8,
+    task_id: []const u8,
+    slot: u32,
+    branch: []const u8,
+    command_hash: BlobHash,
+    timeout_s: u32,
+    total_bytes: u64,
+    receipt: []const u8,
+    outcome: enum { handed_to_background },
+
+    pub fn validate(h: BashHandover) !void {
+        const id = try task.Id.parse(h.task_id);
+        if (id.op != task.handover_op or !id.validSlot(h.slot) or !task.validBranch(h.branch) or h.call_id.len == 0 or h.timeout_s == 0 or h.timeout_s > 86400 or h.receipt.len > 50 * 1024) return error.InvalidBackground;
+        var buf: [128]u8 = undefined;
+        const marker = try std.fmt.bufPrint(&buf, "moved to background by the user, task ID {s}", .{h.task_id});
+        const text = std.mem.cutSuffix(u8, h.receipt, marker) orelse return error.InvalidBackground;
+        if ((h.total_bytes == 0) != (text.len == 0) or (text.len != 0 and text[text.len - 1] != '\n')) return error.InvalidBackground;
+    }
+
+    pub fn matches(h: BashHandover, tool: ToolExec) bool {
+        return std.mem.eql(u8, h.call_id, tool.call_id) and std.mem.eql(u8, h.task_id, tool.task_id orelse return false) and
+            h.command_hash.eql(BlobHash.of(tool.command)) and h.total_bytes == tool.total_bytes and
+            tool.next_shell == null and tool.exit_code == null and !tool.cancelled and !tool.timed_out and
+            tool.spill_path == null and std.mem.startsWith(u8, tool.head_tail_output, h.receipt);
+    }
+};
+
 pub const NodeKind = union(enum) {
+    bash_handover: BashHandover,
     session_init: SessionInit,
     user_message: struct { text: []const u8, source: enum { prompt, steer } = .prompt },
     model_turn: ModelTurn,

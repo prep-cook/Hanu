@@ -9,7 +9,8 @@
 | `session_init` | Initial `ShellSnapshot`, stable launch environment fingerprint, model name, and system prompt hash |
 | `user_message` | Text plus source `prompt` or `steer` |
 | `model_turn` | `model` (the request model used for pricing), assistant text, public reasoning summary, tool calls, hashes of provider-private replay blobs, usage, `completed` / `incomplete` |
-| `tool_exec` | `call_id`, command, optional `description`, effective cwd, exit/timeout/cancel status, head/tail text, byte count, archive path/completeness, duration, optional next shell snapshot |
+| `bash_handover` | Closed, non-projecting receipt: call ID, task ID (epoch and ordinal), slot, branch, command hash, timeout, byte count, frozen output and `handed_to_background` |
+| `tool_exec` | `call_id`, command, optional `description`, effective cwd, exit/timeout/cancel status or `task_id` on handover, head/tail text, byte count, archive path/completeness, duration, optional next shell snapshot |
 | `context_edit` | `prev_hash` and new baseline `snapshot_blob` (which is also the post-edit hash) |
 | `background_result` | Host ID, origin head, branch SHA-256, terminal state/exit code, duration, observed/saved bytes, optional relative archive path, `log_incomplete`, limit (`cut`), first discarded byte (`cut_offset`, zero-based) and separate I/O fault (`archive_error`); excludes command, output, and shell state |
 
@@ -27,7 +28,7 @@ Each line holds one JSON object:
 - Follow `assistant.tool_calls` immediately with one `tool_output` row per call, in order and with matching IDs. Notes cannot replace or separate outputs.
 - Responses, Chat and Messages replay `note` as an assistant message prefixed with `[context note]`, never as user input. Chat sends `reasoning_content` only if available. Missing reasoning does not block notes or edited rows.
 - At closed boundaries, read-only references such as `{"kind":"background_result","id":"bg-41-2-1"}` may appear. Edits may keep only an ordered subsequence from the immediately preceding projection. Never add or duplicate references, borrow across branches, add fields, insert into an open turn or restore deleted references. Deletion leaves the event and archive intact.
-- During recovery, each edit is validated against its parent projection, never authorizing the past with future nodes. Before accepting an edit or registration, reserve `82 B` per pending ID in the `8 MiB` closed projection (`5.125 MiB` at capacity). The longest canonical result row takes 69 bytes plus at most two line feeds.
+- During recovery, each edit is validated against its parent projection, never authorizing the past with future nodes. Before accepting an edit or registration, reserve `82 B` per pending ID in the `8 MiB` closed projection (`5.125 MiB` for 65,536 IDs). The longest canonical result row takes 69 bytes plus at most two line feeds.
 
 ### From preview to commit
 
@@ -78,8 +79,10 @@ Each new tool result ends with one `[meter ...]` line. The meter, footer and `/c
 - When enabled, `soft=461000(130%)` follows `last_in`. Compute `last_in * 100 / soft_budget` with integer truncation, no cap, no cache deduction and no cumulative totals. Stale or unmeasured turns show `soft=461000(?)`. `/context` and headless `[budget]` show `soft 461000 (130%)`, substituting `pre-edit (stale)` or `?` in parentheses. Disabled budgets disappear from text. `--json-events` always reports the final token count in `budget.soft_budget` (`0` when disabled).
 - Use active config, never historical settings on resume or head change. Only new receipts record the active budget. Old receipts replay verbatim as data without changing `MeterSnapshot` or logged `usage`. The prompt explains the soft budget only in a static legend. Reaching the budget never compacts, prunes or blocks requests.
 - `total` sums lineage `in/cached/out`. Cumulative `cost` is `?` if any response cost is unknown and `$0` for known zero. Missing read counts imply zero reads and a `~` estimate prefix.
-- `turn` counts completed model turns. `elapsed` measures time from the start of the run to model completion, counted once even for multiple calls in a batch. Each `result` is `cancelled`, `timeout`, `exit:<code>` or `no_exit_code`. See [§4](4-runtime.md#run-accounting) for run limits.
+- `turn` counts completed model turns. `elapsed` measures time from the start of the run to model completion, counted once even for multiple calls in a batch. Each `result` is `cancelled`, `timeout`, `exit:<code>`, `no_exit_code` or `handed_to_background`. See [§4](4-runtime.md#run-accounting) for run limits.
 - `file` shows baseline bytes divided by the limit, before adding this batch. Accepted edits use the new baseline. Fallbacks reseal raw output against the old one. After publication the user sees the full projection size.
+
+On handover, freeze the usual head and tail. Append `moved to background by the user, task ID X` on its own line with the full task ID. For empty output, start with that line. Seal the meter normally. Count one call, not a failure. The receipt carries no exit code, final archive or shell snapshot.
 
 Apply valid `next_shell` snapshots in order from the pre-batch `ShellSnapshot`. Only the last receipt includes `cwd`, and only if the default directory changed or the host accepted an edit. Never report a call-local override. Encode the path as a single-line JSON string or `cwd=?` if unrepresentable. Check with `pwd -P`. Batches without tools have no receipt.
 

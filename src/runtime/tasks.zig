@@ -138,20 +138,24 @@ pub fn Tasks(comptime Runtime: type) type {
             return "task operations staged for batch publication";
         }
 
+        pub fn claim(r: *Runtime, i: u32, s: *bg.Slot, head: m.NodeId) void {
+            r.slot_generation += 1;
+            s.token = .{
+                .generation = r.slot_generation,
+                .control = r.control_generation,
+                .slot = @intCast(i),
+                .origin_head = head,
+                .id = m.BlobHash.of(s.id),
+                .branch = m.BlobHash.of(r.session.meta.branch),
+            };
+            r.session.claim(s.token);
+        }
+
         /// No allocation or fallible observer between the Meta point and live ownership.
         pub fn activate(r: *Runtime, p: *bg.Plan, head: m.NodeId) void {
             for (p.reserved.items) |i| {
                 const s = r.slots.get(i).?;
-                r.slot_generation += 1;
-                s.token = .{
-                    .generation = r.slot_generation,
-                    .control = r.control_generation,
-                    .slot = @intCast(i),
-                    .origin_head = head,
-                    .id = m.BlobHash.of(s.id),
-                    .branch = m.BlobHash.of(r.session.meta.branch),
-                };
-                r.session.claim(s.token);
+                claim(r, i, s, head);
             }
             for (p.cancel.items) |i| stopTask(r, r.slots.get(i).?);
             for (p.reserved.items) |i| {
@@ -229,7 +233,7 @@ pub fn Tasks(comptime Runtime: type) type {
                 const a = ar.allocator();
                 const count = r.slots.order.items.len;
                 const stamps = try a.alloc(Mail.Completion, count);
-                const receipts = try a.alloc(Store.Settlement, count);
+                const receipts = try a.alloc(Store.Settlement, @min(count, m.task.settlement_batch));
                 var reportable = false;
                 var lost = false;
                 var n: usize = 0;
@@ -249,6 +253,7 @@ pub fn Tasks(comptime Runtime: type) type {
                 for (r.slots.order.items) |i| {
                     const s = r.slots.get(i) orelse continue;
                     if (s.phase == .joined and s.result != null) {
+                        if (n == receipts.len) break;
                         const result = s.result.?;
                         receipts[n] = .{ .token = s.token, .result = result };
                         if (result.status != .cancelled) reportable = true;

@@ -233,7 +233,8 @@ fn plain(v: *HeadlessHost, a: std.mem.Allocator, e: rt.Report) !void {
             break :blk try m.feedback.toolLine(a, .{
                 .call_id = r.id,
                 .command = if (match) bytes[v.id_len..] else "",
-                .state = m.CallState.terminal(r.code, r.timed_out, r.cancelled),
+                .state = if (r.task_id != null) .handed_to_background else m.CallState.terminal(r.code, r.timed_out, r.cancelled),
+                .task_id = r.task_id,
                 .code = r.code,
                 .bytes = r.bytes,
                 .ms = r.ms,

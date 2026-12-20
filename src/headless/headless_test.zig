@@ -164,6 +164,20 @@ test "JSONL tool_call includes the optional description alongside the command" {
     , out.written());
 }
 
+test "JSONL tool_summary keeps ordinary calls byte-identical and includes a handover ID" {
+    const t = std.testing;
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var v: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    try HeadlessHost.emit(&v, rt.Report.tool(.{ .call_id = "x", .exit_code = 0, .total_bytes = 2, .duration_ms = 7 }, "ok"));
+    try HeadlessHost.emit(&v, rt.Report.tool(.{ .call_id = "y", .task_id = "bg-1-2-17" }, "moved"));
+    try t.expectEqualStrings(
+        \\{"tool_summary":{"id":"x","output":"ok","code":0,"failed":false,"timed_out":false,"cancelled":false,"bytes":2,"ms":7,"archive":null,"log_incomplete":false}}
+        \\{"tool_summary":{"id":"y","output":"moved","code":null,"failed":false,"task_id":"bg-1-2-17","timed_out":false,"cancelled":false,"bytes":0,"ms":0,"archive":null,"log_incomplete":false}}
+        \\
+    , out.written());
+}
+
 test "compact plain output owns one bounded command and quotes every terminal fact" {
     const t = std.testing;
     var out: Io.Writer.Allocating = .init(t.allocator);
@@ -961,10 +975,15 @@ test "failed commit still charges and leaves the notice for the next tool batch"
     r.opts.limits = .{ .max_turns = 1 };
     r.opts.price = .{ .input = m.Price.scale, .output = m.Price.scale };
     r.link.opts.idle_timeout_ms = 2000;
-    const call = TestPeer.complete(
-        \\{"type":"function_call","name":"bash","call_id":"a","arguments":"{\"command\":\"true\"}"}
-    );
-    const replies = [_]TestPeer.Reply{ call, call, TestPeer.complete("") };
+    const replies = [_]TestPeer.Reply{
+        TestPeer.complete(
+            \\{"type":"function_call","name":"bash","call_id":"a","arguments":"{\"command\":\"true\"}"}
+        ),
+        TestPeer.complete(
+            \\{"type":"function_call","name":"bash","call_id":"b","arguments":"{\"command\":\"true\"}"}
+        ),
+        TestPeer.complete(""),
+    };
     var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
     defer peer.cancel(t.io) catch {};
     const huge = try a.alloc(u8, m.context.max_bytes);

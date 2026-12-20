@@ -58,6 +58,8 @@ Keep API fields (`response_id`, `segment_id`, `previous_response_id`, `prompt_ca
 
 L0 defines Unicode space separators and single-line controls. Callers decide which characters to reject. `hanu_ownership` shares descriptor ownership checks, private permissions and directory sync without a peer import between data planes.
 
+During a Bash handover L1 `exec` retains the pipe and the only right to reap. L2 arbitrates controls, asks L1 `store` to publish the transfer and gives the existing future to a task slot. Frontends receive values, never process handles.
+
 Within `hanu_store`, `session.zig` owns publication. `journal.zig` supplies framing and replay; `scan.zig` uses the same framing for read-only inventory and Stats. Only recovery repairs torn tails. Neither inventory nor archives imports the writer. See the [source layout](7-source-layout.md).
 
 `hanu_provider` imports only `std` and `hanu_model`. `zig build test-dag` compiles negative fixtures with the provider’s actual imports: importing `hanu_store`, `config` or a relative path outside `src/provider` must fail. Inside the module, catalog GETs and model requests share HTTP primitives. Neither depends on the other.

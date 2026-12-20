@@ -26,6 +26,14 @@ L1 `exec/turn_diff` pins Git HEAD separately at each endpoint and rechecks it be
 
 Use launch `PATH`, ignore inherited `GIT_*` variables and disable hooks, fsmonitor, paging and automatic maintenance. The private repository runs no user filters, external diff or textconv. If Git conversion could change a blob on checkout, mark only that path `unknown` with reason `Git conversion`. Ordinary LF edits retain counts under `text=auto` or `text eol=lf`. Keep directories under `/tmp/hanu-diff-<uid>` owner-only, lock them during use and remove them after capture.
 
+## Moving a running Bash call
+
+Only `Options.canTask()` enables `Observer.movable`: interactive Advisor with Responses. The owner reports the monotonic spawn time and a token (epoch, attempt, call ordinal). `Runtime.moveToBackground(token)` posts a control, not a CLI or JSONL command. Ignore early, repeated and stale requests.
+
+1. Persist the intent before authorizing Bash. Seed private context and todo files from the current draft. Import only ordinary foreground returns. If a todo exceeds 64 KiB at either step, report `TodoTooLarge` and leave `working/todo.md` untouched. A move discards this call’s staging, file edits and EXIT snapshot, not earlier siblings’ edits.
+2. Prepare a slot and mailbox capacity. The supervisor checks between reads, including on silent pipes and after EOF. At the final non-reaping probe, exit, a pending stop or an expired deadline defeats the move. After the claim, foreground cancellation cannot signal the task. If publication fails before writing, resume foreground supervision and apply any pending stop. On ambiguous I/O, reap and require recovery.
+3. After publication, install the expected generation and mark it running before releasing the worker. Keep the process group, deadline and future. `Observer.handed_over` reports this boundary separately from `published`. Only the slot joins. Hold completion until the Guard closes, then use normal settlement and wake rules.
+
 ## Background tasks and auto-wake
 
 - **Background tasks** use stable heap allocations indexed by slot and ID. Reuse the lowest free slot from a min-heap before extending the range. Generations increase independently of reuse. Retire all per-run resources and trim empty storage. Keep batch scratch on the heap.

@@ -18,7 +18,11 @@ pub const Input = struct {
     raw: ?[]const u8 = null,
 };
 
+pub const MoveToken = struct { key: Key, ordinal: u16 };
+pub const Movable = struct { token: MoveToken, start_ms: i64 };
+
 pub const Command = union(enum) {
+    move_to_background: MoveToken,
     bg: Background,
     task_window: u32,
     cancel,
@@ -44,6 +48,7 @@ pub const Event = struct {
         preview: p.codec.Notice,
         output: struct { id: []const u8, text: []const u8, total: u64 },
         background_ready, // synthesized only by take; never occupies a slot
+        spawned: Movable,
         ended: Kind,
         wake: ?p.transport.Ticket,
     },
@@ -76,6 +81,7 @@ len: usize = 0,
 mutex: Io.Mutex = .init,
 ready: Io.Condition = .init,
 cancel_pending: bool = false,
+movable: ?MoveToken = null,
 // Reservations span in-flight mail and owner entries, not a second text queue.
 input_seq: u64 = 0,
 input_tail: u64 = 0,
@@ -113,6 +119,12 @@ pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
     var e = in;
+    if (e.data == .spawned) q.movable = e.data.spawned.token;
+    if (e.data == .command and e.data.command == .move_to_background) {
+        if (!std.meta.eql(q.movable orelse return, e.data.command.move_to_background)) return;
+        if (q.len >= 252) return error.QueueFull;
+        q.movable = null; // one key per spawn, never a request for the next sibling
+    }
     if (e.data == .preview and q.len >= 248) return;
     if (e.data == .command and e.data.command == .task_window) if (q.commandIndex(.window)) |i| {
         q.items[i].data.command = e.data.command;
@@ -298,7 +310,7 @@ pub fn take(q: *Q, io: Io, want: Kind, joining: bool) !Event {
             .background_ready => unreachable,
             .command => {},
             .preview => if (want == .model) return q.remove(i),
-            .output => if (want == .exec) return q.remove(i),
+            .spawned, .output => if (want == .exec) return q.remove(i),
             .ended => |k| if (k == want) return q.remove(i),
             .wake => if (want == .timer) return q.remove(i),
         };
@@ -310,6 +322,26 @@ pub fn take(q: *Q, io: Io, want: Kind, joining: bool) !Event {
         }
         try q.ready.wait(io, &q.mutex);
     }
+}
+
+pub fn closeMove(q: *Q, io: Io, a: std.mem.Allocator, token: MoveToken, id: []const u8) void {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    q.movable = null;
+    var i = q.len;
+    while (i > 0) {
+        i -= 1;
+        const e = q.items[i];
+        if (!std.meta.eql(token.key, e.key)) continue;
+        if (e.data == .spawned or (e.data == .output and std.mem.eql(u8, id, e.data.output.id))) q.remove(i).release(a);
+    }
+}
+
+/// Called under the same lock as post, immediately before the non-reaping exit probe.
+pub fn stoppingLocked(q: *const Q) bool {
+    if (q.cancel_pending) return true;
+    for (q.items[0..q.len]) |e| if (urgent(e) and e.data.command != .bg) return true;
+    return false;
 }
 
 pub fn clear(q: *Q, io: Io, a: std.mem.Allocator) void {

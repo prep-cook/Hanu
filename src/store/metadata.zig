@@ -45,6 +45,8 @@ pub const Meta = struct {
     epoch: m.Epoch,
     context_hash: m.BlobHash,
     intents: []const []const u8,
+    // No journal result can guard these IDs after acknowledgment or live rollback.
+    retired_call_ids: []const []const u8 = &.{},
     pending_bg: []const PendingBg = &.{},
     // Session policy, not lineage telemetry. Moving the head never replenishes it.
     auto_used: u32 = 0,
@@ -102,7 +104,7 @@ const PendingWire = struct {
         var count: usize = 0;
         var last = start;
         while (try source.peekNextTokenType() != .array_end) {
-            if (count == m.task.capacity) return error.UnexpectedToken;
+            if (count == m.task.max_pending) return error.UnexpectedToken;
             const item = try std.json.innerParse(std.json.Value, scratch.allocator(), source, options);
             if (source.cursor - last + @as(usize, @intFromBool(count == 0)) > 512) return error.UnexpectedToken;
             m.task.strict(PendingBg, item) catch return error.UnexpectedToken;
@@ -118,7 +120,7 @@ const PendingWire = struct {
 // The default enum/int decoders also accept ordinals and quoted numbers.
 // Require native tokens for identity, pending tasks and automatic admission.
 pub fn readMeta(a: A, io: Io, dir: Io.Dir) !Meta {
-    const file = try fs.bounded(a, io, dir, "meta.json", c.max_bytes + m.task.capacity * 512);
+    const file = try fs.bounded(a, io, dir, "meta.json", c.max_bytes + m.task.max_pending * 512);
     if (file.oversize) return error.InvalidMeta;
     const Wire = struct {
         role: std.json.Value = .null,
@@ -156,13 +158,14 @@ pub fn orderId(a: m.NodeId, b: m.NodeId) std.math.Order {
 }
 
 fn checkMetaSize(meta: Meta) !void {
-    if (meta.pending_bg.len > m.task.capacity) return error.InvalidMeta;
+    if (meta.pending_bg.len > m.task.max_pending) return error.InvalidMeta;
     var base = meta;
     base.pending_bg = &.{};
     var count: Io.Writer.Discarding = .init(&.{});
     try std.json.Stringify.value(base, .{}, &count.writer);
     if (count.fullCount() > c.max_bytes) return error.InvalidMeta;
     for (meta.pending_bg) |p| {
+        if (p.slot >= m.task.capacity and !(m.task.Id.parse(p.id) catch return error.InvalidMeta).validSlot(p.slot)) return error.InvalidMeta;
         var entry: Io.Writer.Discarding = .init(&.{});
         try std.json.Stringify.value(p, .{}, &entry.writer);
         if (entry.fullCount() >= 512) return error.InvalidMeta;
@@ -208,7 +211,7 @@ pub const PreparedMeta = struct {
 
     pub fn init(s: anytype, meta: Meta) !PreparedMeta {
         const pending = meta.pending_bg;
-        if (pending.len > m.task.capacity) return error.InvalidMeta;
+        if (pending.len > m.task.max_pending) return error.InvalidMeta;
         var arena = std.heap.ArenaAllocator.init(s.gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
@@ -276,16 +279,20 @@ pub fn validatePending(s: anytype, a: A) !void {
     var slots = std.AutoHashMap(u32, void).init(a);
     for (meta.pending_bg) |p| {
         const id = m.task.Id.parse(p.id) catch return error.InvalidMeta;
-        if (meta.role != .advisor or p.slot >= m.task.capacity or p.origin_epoch != id.epoch or p.origin_epoch > @backingInt(meta.epoch)) return error.InvalidMeta;
+        if (meta.role != .advisor or !id.validSlot(p.slot) or p.origin_epoch != id.epoch or p.origin_epoch > @backingInt(meta.epoch)) return error.InvalidMeta;
         if (!m.task.validBranch(p.branch) or !mem.eql(u8, p.branch, meta.branch) or !m.task.validHex(p.command_sha256, 64)) return error.InvalidMeta;
         if (p.timeout_s == 0 or p.timeout_s > 86400 or !meta.published(p.origin_head) or !s.history.validOrigin(meta.head, p.origin_head, id)) return error.InvalidMeta;
+        if (id.op == m.task.handover_op) {
+            const h = (try s.tree().get(p.origin_head)).kind.bash_handover;
+            if (h.slot != p.slot or h.timeout_s != p.timeout_s or !mem.eql(u8, h.branch, p.branch) or !mem.eql(u8, p.command_sha256, &h.command_hash.hex())) return error.InvalidMeta;
+        }
         if ((try ids.getOrPut(p.id)).found_existing or (try slots.getOrPut(p.slot)).found_existing) return error.InvalidMeta;
         // A complete settlement past the watermark is still an unresolved effect.
         if (s.history.settled.get(p.id)) |end| if (meta.published(end)) return error.InvalidMeta;
     }
 }
 
-fn lessSlot(_: void, lhs: PendingBg, rhs: PendingBg) bool {
+pub fn lessSlot(_: void, lhs: PendingBg, rhs: PendingBg) bool {
     return lhs.slot < rhs.slot;
 }
 
@@ -308,7 +315,18 @@ pub fn plan(s: anytype, a: A, delta: Delta, nodes: []const m.EventNode) ![]const
     if (delta.new.len == 0 and delta.cancel.len == 0) return s.meta.pending_bg;
     const old = s.meta.pending_bg;
     if (nodes[nodes.len - 1].kind != .tool_exec or s.meta.role != .advisor or !m.task.validBranch(s.meta.branch)) return error.InvalidTask;
-    if (delta.new.len > m.task.max_batch or delta.new.len > @min(m.task.capacity, delta.limit) -| old.len or delta.cancel.len > m.task.max_batch - delta.new.len) return error.InvalidTask;
+    if (delta.new.len > m.task.max_batch or delta.cancel.len > m.task.max_batch - delta.new.len) return error.InvalidTask;
+    // A later adoption cannot revoke a watch admitted earlier in this same response.
+    for (delta.new, 0..) |reg, i| {
+        if (reg.slot >= m.task.capacity) return error.InvalidTask;
+        const watch = try m.task.Id.parse(reg.id);
+        var occupied = old.len + i;
+        for (old) |p| if (p.origin_epoch == watch.epoch) {
+            const prior = try m.task.Id.parse(p.id);
+            if (prior.op == m.task.handover_op and prior.call > watch.call) occupied -= 1;
+        };
+        if (occupied >= @min(m.task.capacity, delta.limit)) return error.InvalidTask;
+    }
     const pending = try a.alloc(PendingBg, old.len + delta.new.len);
     @memcpy(pending[0..old.len], old);
     try cancelSlots(pending[0..old.len], delta.cancel);
@@ -317,7 +335,7 @@ pub fn plan(s: anytype, a: A, delta: Delta, nodes: []const m.EventNode) ![]const
     for (old) |p| try ids.putNoClobber(p.id, {});
     for (delta.new, pending[old.len..]) |r, *p| {
         const id = try m.task.Id.parse(r.id);
-        if (r.slot >= m.task.capacity or id.epoch != @backingInt(s.meta.epoch) or r.timeout_s < 1 or r.timeout_s > 86400 or !successful(nodes, id.call)) return error.InvalidTask;
+        if (id.op == m.task.handover_op or r.slot >= m.task.capacity or id.epoch != @backingInt(s.meta.epoch) or r.timeout_s < 1 or r.timeout_s > 86400 or !successful(nodes, id.call)) return error.InvalidTask;
         if ((try ids.getOrPut(r.id)).found_existing or s.history.settled.contains(r.id)) return error.InvalidTask;
         p.* = .{
             .slot = r.slot,

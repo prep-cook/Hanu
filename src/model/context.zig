@@ -302,6 +302,10 @@ fn project(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const ResolvedBl
                     if (i == start) try out.appendSlice(a, baseline);
                 }
             },
+            .bash_handover => |h| {
+                if (!closed or pending.len != 0) return error.OpenTurn;
+                try h.validate();
+            },
             .background_result => |r| {
                 if (!closed or pending.len != 0) return error.OpenTurn;
                 try r.validate();

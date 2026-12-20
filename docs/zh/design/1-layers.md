@@ -61,6 +61,8 @@ L0 定义 Unicode 空格分隔符和影响单行显示的控制字符，由调�
 
 在 `hanu_store` 内，`session.zig` 负责发布，`journal.zig` 负责日志分行和重放。`scan.zig` 复用同一分行器，供会话清单和统计只读扫描。只有恢复流程修复残缺尾行。清单和归档模块都不反向导入写入方。见[源码布局](7-source-layout.md)。
 
+Bash 交接期间，L1 `exec` 保留管道，只有它能回收子进程。L2 处理控制请求，调用 L1 `store` 发布交接记录，再把原有 future 交给任务槽。前端只接收值，不接触进程句柄。
+
 `hanu_provider` 只导入 `std` 和 `hanu_model`。`zig build test-dag` 用该模块的实际导入表编译反例：导入 `hanu_store`、`config` 或用相对路径越出 `src/provider` 都必须失败。模块内，目录 GET 和模型请求共用 HTTP 原语，彼此不依赖。
 
 <a id="performance-exception"></a>

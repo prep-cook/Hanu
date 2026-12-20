@@ -14,6 +14,7 @@ pub const Command = struct {
     node: ?u64 = null,
     command: ?[]const u8 = null,
     description: ?[]const u8 = null,
+    task_id: ?[]const u8 = null,
     exit_code: ?u8 = null,
     timed_out: bool = false,
     cancelled: bool = false,
@@ -65,7 +66,7 @@ pub fn exportOf(a: A, id: []const u8, sv: *const scan.Salvage) !Export {
             .background_result => |result| try background.append(a, result),
             .tool_exec => |tool| {
                 var row: Command = .{ .line = b.line, .node = @backingInt(step.node.id) };
-                inline for (.{ "command", "description", "exit_code", "timed_out", "cancelled", "duration_ms", "log_incomplete" }) |key|
+                inline for (.{ "command", "description", "task_id", "exit_code", "timed_out", "cancelled", "duration_ms", "log_incomplete" }) |key|
                     @field(row, key) = @field(tool, key);
                 try commands.append(a, row);
             },
@@ -257,7 +258,10 @@ fn tail(w: *Io.Writer, e: anytype, omitted: usize) !void {
                 continue;
             }
             try w.print("| {d} | {?d} | ", .{ cmd.line, cmd.node });
-            if (cmd.cancelled) try w.writeAll("cancelled") else if (cmd.timed_out) try w.writeAll("timeout") else if (cmd.exit_code) |code| try w.print("exit {d}", .{code}) else try w.writeAll("no exit code");
+            if (cmd.task_id) |id| {
+                try w.writeAll("handed to background · ");
+                try escaped(w, id);
+            } else if (cmd.cancelled) try w.writeAll("cancelled") else if (cmd.timed_out) try w.writeAll("timeout") else if (cmd.exit_code) |code| try w.print("exit {d}", .{code}) else try w.writeAll("no exit code");
             try w.writeAll(" | `");
             try escaped(w, cmd.command orelse "");
             try w.writeAll("` |\n");

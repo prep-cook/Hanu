@@ -637,7 +637,9 @@ test "final projection overflow rejects a valid draft; baseline overflow settles
     }
     var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
     defer s.close();
-    try t.expectEqual(head, (try s.begin(a, .human)).pre_head);
+    const retry = try s.begin(a, .human);
+    try t.expectEqual(head, retry.pre_head);
+    try t.expectError(error.CallAlreadyExecuted, s.checkIntent(retry, call.call_id));
     _ = try s.selectHead("main", .root, null);
     _ = try s.commit(try s.begin(a, .human), &turn, 4);
 }
@@ -2954,4 +2956,166 @@ test "journal readers disagree only by policy on oversize records and a torn tai
     try t.expectEqualStrings("RecordTooLarge", sv.bad[0].reason);
     try t.expectEqual(4, sv.bad[1].line);
     try t.expectEqualStrings("Truncated", sv.bad[1].reason);
+}
+
+test "handover crash cuts keep one effect, receipt and settlement across two reopens" {
+    // Before publication: spawn only (-1), receipt without its LF (0), synced record (1).
+    for ([_]i8{ -1, 0, 1, 2, 3, 4, 5, 6 }) |cut| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const call: m.Call = .{ .call_id = "once", .args = .{ .command = "echo x >> counter" } };
+        {
+            var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
+            defer s.close();
+            var g = try s.begin(a, .human);
+            try s.markIntent(g, .{ .call_id = call.call_id });
+            var child = try std.process.spawn(t.io, .{ .argv = &.{ "bash", "-c", call.args.command }, .cwd = .{ .dir = tmp.dir } });
+            try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(t.io));
+            if (cut >= 0) {
+                const id = try a.print("bg-{d}-1-17", .{@backingInt(g.epoch)});
+                const tool: m.ToolExec = .{ .call_id = call.call_id, .command = call.args.command, .task_id = id, .head_tail_output = try a.print("moved to background by the user, task ID {s}", .{id}) };
+                var before = try s.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
+                try s.handover(&g, tool, 120, 65536);
+                const token: m.task.Token = .{ .slot = 65536, .generation = 1, .control = 1, .origin_head = g.pre_head, .id = m.BlobHash.of(id), .branch = m.BlobHash.of("main") };
+                s.claim(token);
+                try t.expectError(error.CallAlreadyExecuted, s.checkIntent(g, call.call_id));
+                try t.expectEqual(0, s.meta.intents.len);
+                try t.expectEqualStrings(g.snapshot.bytes, (try s.snapshot(a)).bytes);
+                if (cut >= 3) {
+                    before = try s.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
+                    _ = try s.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{call} } }, .{ .tool_exec = tool } }, 2);
+                }
+                if (cut >= 5) {
+                    before = try s.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
+                    const hash = token.branch.hex();
+                    const item: S.Settlement = .{ .token = token, .result = .{ .id = id, .origin_head = token.origin_head, .branch_ref = &hash, .status = .exited, .exit_code = 0, .observed_bytes = 0, .saved_bytes = 0, .log_incomplete = false, .archive = null, .duration_ms = 3, .finish = .{ .running = 65537, .memory = .{} } } };
+                    _ = try s.commitBackground(&.{item});
+                    try t.expectError(error.InvalidBackground, s.commitBackground(&.{item}));
+                }
+                if (cut == 0) try s.journal.setLength(t.io, try s.journal.length(t.io) - 1);
+                if (cut == 0 or @mod(cut, 2) == 1) try fs.atomic(t.io, s.dir, "meta.json", before);
+            }
+        }
+        if (cut == 6) {
+            const copy = try tmp.dir.createDirPathOpen(t.io, "copy", .{});
+            defer copy.close(t.io);
+            var failure: S.ForkFailure = .{};
+            try S.fork(t.allocator, t.io, tmp.dir, "source", copy, &failure);
+            const sv = try S.inventory.peek(a, t.io, copy);
+            const exported = try S.inventory.exportOf(a, "fork", &sv);
+            try t.expectEqual(1, exported.commands.len);
+            var markdown: std.Io.Writer.Allocating = .init(a);
+            try @import("report.zig").render(&markdown.writer, exported, true);
+            try t.expect(std.mem.find(u8, markdown.written(), "handed to background") != null);
+        }
+        for (0..2) |pass| {
+            var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
+            defer s.close();
+            const snap = try s.snapshot(a);
+            try t.expectEqual(@as(usize, @intFromBool(cut == 6)), snap.background.len);
+            try t.expectEqual(@as(usize, @intFromBool(cut >= 4)), std.mem.count(u8, snap.bytes, "result=handed_to_background"));
+            var count: usize = 0;
+            var walk = s.tree().ancestors(s.meta.head);
+            while (try walk.next()) |node| if (node.kind == .bash_handover) {
+                count += 1;
+            };
+            try t.expectEqual(@as(usize, @intFromBool(cut >= 2)), count);
+            if (pass == 0 and cut != 6) {
+                try t.expectError(error.EffectsUnknown, s.begin(a, .human));
+                try t.expectEqual(@as(usize, @intFromBool(cut < 2)), s.meta.intents.len);
+                try t.expectEqual(1, try s.acknowledgeEffects());
+            }
+            const retry = try s.begin(a, .human);
+            try t.expectError(error.CallAlreadyExecuted, s.markIntent(retry, .{ .call_id = call.call_id }));
+            try s.checkIntent(retry, "fresh");
+            try t.expectEqualStrings("x\n", try s.dir.readFileAlloc(t.io, "counter", a, .unlimited));
+        }
+    }
+}
+
+test "handover batch rollback preserves earlier intent and rejects retry" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
+    defer s.close();
+    var g = try s.begin(a, .human);
+    const first: m.ToolExec = .{ .call_id = "first", .exit_code = 0 };
+    try s.markIntent(g, .{ .call_id = "first" });
+    try s.markIntent(g, .{ .call_id = "second" });
+    const id = try a.print("bg-{d}-2-17", .{@backingInt(g.epoch)});
+    const move: m.ToolExec = .{ .call_id = "second", .command = "sleep 1", .task_id = id, .head_tail_output = try a.print("moved to background by the user, task ID {s}", .{id}) };
+    try s.handover(&g, move, 120, 0);
+    s.claim(.{ .slot = 0, .generation = 1, .control = 1, .origin_head = g.pre_head, .id = m.BlobHash.of(id), .branch = m.BlobHash.of("main") });
+    try t.expectEqualStrings("first", s.meta.intents[0]);
+    try t.expectError(error.MissingResult, s.selectHead("main", g.pre_head, .{ .guard = g, .results = &.{ move, first } }));
+    _ = try s.selectHead("main", g.pre_head, .{ .guard = g, .results = &.{ first, move } });
+    const retry = try s.begin(a, .human);
+    try t.expectError(error.CallAlreadyExecuted, s.checkIntent(retry, "second"));
+    try t.expectError(error.CallAlreadyExecuted, s.checkIntent(retry, "first"));
+}
+
+test "handover: only the exact origin can settle and a move cannot register as a watch" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
+    defer s.close();
+    var g = try s.begin(a, .human);
+    const id = try a.print("bg-{d}-1-17", .{@backingInt(g.epoch)});
+    const tool: m.ToolExec = .{ .call_id = "one", .command = "true", .task_id = id, .head_tail_output = try a.print("moved to background by the user, task ID {s}", .{id}) };
+    try s.markIntent(g, .{ .call_id = tool.call_id });
+    const watch = S.Registration{ .slot = 0, .id = id, .command_hash = m.BlobHash.of("true"), .timeout_s = 1 };
+    const nodes = [_]m.EventNode{.{ .id = @fromBackingInt(1), .parent_id = .root, .kind = .{ .tool_exec = .{ .call_id = "one", .exit_code = 0 } } }};
+    try t.expectError(error.InvalidTask, metadata.plan(&s, a, .{ .new = &.{watch} }, &nodes));
+    try s.handover(&g, tool, 120, 0);
+    const parsed = try m.task.Id.parse(id);
+    var other = parsed;
+    other.call += 1;
+    try t.expect(!s.history.validOrigin(g.pre_head, g.pre_head, other));
+    other = parsed;
+    other.op = 1;
+    try t.expect(!s.history.validOrigin(g.pre_head, g.pre_head, other));
+    var row = s.meta.pending_bg[0];
+    row.timeout_s += 1;
+    s.meta.pending_bg = &.{row};
+    try t.expectError(error.InvalidMeta, metadata.validatePending(&s, a));
+    const h = s.nodes.items[1].kind.bash_handover;
+    var invalid = h;
+    invalid.receipt = try a.print("bad{s}", .{h.receipt});
+    try t.expectError(error.InvalidBackground, invalid.validate());
+}
+
+test "private call files reject oversized todos on both seed and import without truncation" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
+    defer s.close();
+    const draft = try s.draftPath(a, try s.begin(a, .human));
+    const large = try a.alloc(u8, 65537);
+    @memset(large, 'x');
+    try fs.atomic(t.io, s.working, "todo.md", large);
+    try t.expectError(error.TodoTooLarge, S.CallFiles.create(a, t.io, s.working, draft));
+    try t.expectEqualStrings(large, try s.working.readFileAlloc(t.io, "todo.md", a, .unlimited));
+
+    const exact = large[0..65536];
+    try fs.atomic(t.io, s.working, "todo.md", exact);
+    const files = try S.CallFiles.create(a, t.io, s.working, draft);
+    defer files.close();
+    try files.accept(a);
+    try t.expectEqualStrings(exact, try s.working.readFileAlloc(t.io, "todo.md", a, .unlimited));
+    try fs.atomic(t.io, s.working, "todo.md", "original");
+    try s.working.writeFile(t.io, .{ .sub_path = files.todo, .data = large });
+    try t.expectError(error.TodoTooLarge, files.accept(a));
+    try t.expectEqualStrings("original", try s.working.readFileAlloc(t.io, "todo.md", a, .unlimited));
 }

@@ -26,7 +26,7 @@
 `src/store/` 内的职责：
 
 - `session.zig` 管理写入方、轮次守卫和提交。`metadata.zig` 校验发布元数据并规划待处理任务。`background_history.zig` 索引任务来源与结算记录。
-- `journal.zig` 按 16 KiB 分块读取 JSONL，校验哈希与标注，并为恢复和热分叉重放日志。`files.zig` 负责有界读取、文件身份和原子替换。`archives.zig` 打开、创建、复制和回收归档。
+- `journal.zig` 按 16 KiB 分块读取 JSONL，校验哈希与标注，并为恢复和热分叉重放日志。`files.zig` 负责有界读取、文件身份和原子替换。`call_files.zig` 为可转入后台的调用隔离编辑文件。`archives.zig` 打开、创建、复制和回收归档，交接时重命名已固定的溢出文件。
 - `scan.zig` 遍历会话、流式校验批次并抢救损坏日志。`inventory.zig` 管理会话名、列表和加锁删除。`report.zig` 生成导出和运行交接报告；`handoff.zig` 单独负责运行中的任务交接。
 - `stats.zig` 管理每日缓存，按时间范围汇总用量。仅在没有 `meta.json` 时，合法的零字节日志才表示会话尚未开始。发布后日志被清空则计为不可读，分叉会话也一样。`src/runtime/engine.zig` 导出清单和统计接口。L3 提供私有缓存目录和当前时间。
 
@@ -34,6 +34,7 @@
 
 - `engine.zig` 管理运行时状态、初始化、关闭与前端查询，编译期将同级模块的实现绑定到 owner 类型。只有测试构建加载 `engine_test.zig` 和 `recovery_test.zig`。
 - `controls.zig` 解析命令、管理 Steering 并协调导航。`turn.zig` 管理前台尝试、工具授权和发布。`queue.zig` 是唯一邮箱。
+- `handover.zig` 管理 Bash 作业，在发布时移交 future。`handover_test.zig` 无需终端即可测试交接边界。
 - `tasks.zig` 规划、激活和结算后台任务，检查自动唤醒条件。`background.zig` 管理槽位、Worker 和归档核验。
 - `files.zig` 读取计划并采集轮次文件。`project_instructions.zig` 查找项目指令。`accounting.zig` 管理限制、子进程预算与运行交接；`ledger.zig` 读写运行报告。
 

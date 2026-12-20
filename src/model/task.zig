@@ -6,7 +6,11 @@ const A = std.mem.Allocator;
 
 const Text = []const u8;
 const eq = std.mem.eql;
-pub const capacity = 65_536;
+pub const capacity = 65_536; // ordinary watch admission
+// No projection can reserve more terminal rows. Settlement stays within one 64 MiB record.
+pub const max_pending = m.context.max_bytes / 82;
+pub const settlement_batch = 65_536;
+pub const handover_op = max_call + 1;
 pub const Policy = struct {
     max_tasks: u32 = 0,
     auto_limit: u32 = 0,
@@ -55,8 +59,12 @@ pub const Id = struct {
             .call = try decimal(u16, it.next() orelse return error.InvalidTask),
             .op = try decimal(u8, it.next() orelse return error.InvalidTask),
         };
-        if (it.next() != null or id.call > 1024 or id.op > max_call) return error.InvalidTask;
+        if (it.next() != null or id.call > 1024 or id.op > handover_op) return error.InvalidTask;
         return id;
+    }
+
+    pub fn validSlot(id: Id, slot: u32) bool {
+        return slot < (if (id.op == handover_op) @as(u32, max_pending) else capacity);
     }
 
     pub fn text(id: Id, a: A) !Text {
@@ -180,7 +188,7 @@ pub const Result = struct {
         if ((r.headroom != null) != eq(u8, r.cause orelse "", "fd_headroom")) return error.InvalidBackground;
         if (r.headroom != null and (r.archive != null or r.duration_ms != 0 or r.observed_bytes != 0)) return error.InvalidBackground;
         for ([_]?Facts{ r.start, r.finish }) |sample| if (sample) |f| {
-            if (f.running > capacity) return error.InvalidBackground;
+            if (f.running > max_pending) return error.InvalidBackground;
         };
         if (r.cause) |name| {
             if (name.len == 0 or name.len > 48) return error.InvalidBackground;
@@ -341,18 +349,18 @@ pub const Table = struct {
 };
 
 pub fn fold(a: A, s: State, staged: Staging) !Table {
-    if (s.v != 1 or staged.v != 1 or s.epoch == 0 or s.call == 0 or s.call > 1024 or s.capacity > capacity or s.slots.len > capacity or s.remaining_ops > max_batch) return error.InvalidTask;
+    if (s.v != 1 or staged.v != 1 or s.epoch == 0 or s.call == 0 or s.call > 1024 or s.capacity > capacity or s.slots.len > max_pending or s.remaining_ops > max_batch) return error.InvalidTask;
     if (!validHex(s.tx, 32) or !eq(u8, s.tx, staged.tx) or s.epoch != staged.epoch or s.call != staged.call) return error.InvalidTask;
     if (staged.ops.len > @min(max_call, s.remaining_ops)) return error.TaskLimit;
     var table: Table = .{ .limit = s.capacity };
     errdefer table.deinit(a);
-    const n: u32 = @intCast(@min(capacity, s.slots.len + staged.ops.len));
+    const n: u32 = @intCast(@min(max_pending, s.slots.len + staged.ops.len));
     try table.slots.ensureTotalCapacity(a, n);
     try table.ids.ensureTotalCapacity(a, n);
     for (s.slots, 0..) |slot, i| {
         const id = try Id.parse(slot.id);
-        if (slot.slot >= capacity or (i != 0 and s.slots[i - 1].slot >= slot.slot) or table.find(slot.id) != null) return error.InvalidTask;
-        if (id.epoch > s.epoch or (id.epoch == s.epoch and id.call >= s.call) or (id.epoch == s.epoch) != (slot.state == .staged)) return error.InvalidTask;
+        if (!id.validSlot(slot.slot) or (i != 0 and s.slots[i - 1].slot >= slot.slot) or table.find(slot.id) != null) return error.InvalidTask;
+        if (id.epoch > s.epoch or (id.epoch == s.epoch and id.call >= s.call) or (id.epoch == s.epoch and id.op != handover_op) != (slot.state == .staged)) return error.InvalidTask;
         if (slot.progress) |p| try p.validate();
         table.insert(slot);
     }
@@ -376,7 +384,7 @@ test "strict native task tokens and limits; cancellation does not free running c
     defer ar.deinit();
     const a = ar.allocator();
     const id: Id = .{ .epoch = 2, .call = 1, .op = 1 };
-    for ([_]Text{ "bg-0-2-1", "bg-3-1-00", "bg-2-1025-1", "bg-3-2-17", "bg-03-1-2", "bg-2-3-1-", "bg-+1-1-1", "bg-2-1-1_0" }) |bad| try t.expectError(error.InvalidTask, Id.parse(bad));
+    for ([_]Text{ "bg-0-2-1", "bg-3-1-00", "bg-2-1025-1", "bg-3-2-18", "bg-03-1-2", "bg-2-3-1-", "bg-+1-1-1", "bg-2-1-1_0" }) |bad| try t.expectError(error.InvalidTask, Id.parse(bad));
     try t.expectError(error.MissingTimeout, request(&.{ "watch", "--", "true" }, a, id));
     for ([_]Text{ "1", "86400" }) |n| try t.expectEqual(try decimal(u32, n), (try request(&.{ "watch", "--timeout-s", n, "--", "true" }, a, id)).?.timeout_s.?);
     var long: [4097]u8 = @splat('x');

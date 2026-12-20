@@ -47,6 +47,11 @@ fn write(s: *Sink, w: *Writer, b: []const u8) void {
     };
 }
 
+pub fn rawPrefix(s: *const Sink) [3][]const u8 {
+    std.debug.assert(!s.spilled);
+    return .{s.head[0..s.head_len]} ++ s.tail.parts();
+}
+
 fn writePrefix(s: *Sink, w: *Writer) void {
     s.write(w, s.head[0..s.head_len]);
     for (s.tail.parts()) |p| s.write(w, p);

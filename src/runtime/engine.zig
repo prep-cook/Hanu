@@ -99,12 +99,15 @@ pub const Report = union(enum) {
         output: []const u8,
         code: ?u8,
         failed: bool,
+        task_id: ?[]const u8 = null,
         timed_out: bool = false,
         cancelled: bool = false,
         bytes: u64,
         ms: u64,
         archive: ?[]const u8 = null,
         log_incomplete: bool = false,
+
+        pub const jsonStringify = m.writeCallFields;
     },
     reasoning_done: []const u8,
     steering_count: usize,
@@ -143,7 +146,8 @@ pub const Report = union(enum) {
             .id = tool_exec.call_id,
             .output = output,
             .code = tool_exec.exit_code,
-            .failed = tool_exec.state() != .ok,
+            .failed = tool_exec.task_id == null and tool_exec.state() != .ok,
+            .task_id = tool_exec.task_id,
             .timed_out = tool_exec.timed_out,
             .cancelled = tool_exec.cancelled,
             .bytes = tool_exec.total_bytes,
@@ -194,7 +198,19 @@ pub const SteeringView = struct {
 };
 
 /// Report slices are borrowed only for the duration of the synchronous receive callback.
+pub const MoveToken = Mail.MoveToken;
+pub const Movable = Mail.Movable;
+pub const MoveStage = enum { spawning, claiming, claimed };
+
+/// Available to interactive controllers and in-process test hosts; not a CLI command.
+pub fn moveToBackground(r: *Runtime, token: MoveToken) !void {
+    try r.post(.{ .move_to_background = token });
+}
+
 pub const Observer = struct {
+    movable: ?*const fn (*anyopaque, Movable) anyerror!void = null,
+    /// Non-projecting publication. Never seals the foreground transcript.
+    handed_over: ?*const fn (*anyopaque, MoveToken, m.NodeId, m.ToolExec) void = null,
     /// Owner-only callback. File paths and hunks are borrowed until return.
     files: ?*const fn (*anyopaque, m.TurnFiles) void = null,
     /// Interactive projection only. Never part of the Report/JSONL stream.
@@ -224,6 +240,7 @@ prompt: []const u8,
 session: Store,
 link: tr.Session,
 observer: Observer,
+move_probe: if (builtin.is_test) ?*const fn (*anyopaque, MoveStage, MoveToken, ?exec.Boundary) anyerror!void else void = if (builtin.is_test) null else {},
 queue: Mail = .{},
 capture: Files.TurnCapture = .{},
 slots: bg.Set,
@@ -487,5 +504,7 @@ pub const testWatches = if (builtin.is_test) @import("engine_test.zig").testWatc
 test {
     _ = project_instructions;
     _ = @import("engine_test.zig");
+    _ = @import("handover_test.zig");
+    _ = bg;
     _ = @import("recovery_test.zig");
 }

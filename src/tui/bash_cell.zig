@@ -224,7 +224,7 @@ pub fn Bash(comptime C: type) type {
             return switch (b.state) {
                 .queued, .not_started => .pending,
                 .running => .running,
-                .ok => if (b.log_incomplete) .failed else .done,
+                .ok, .handed_to_background => if (b.log_incomplete) .failed else .done,
                 .cancelled => .cancelled,
                 .unknown => .unknown,
                 .failed, .timed_out => .failed,

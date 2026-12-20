@@ -27,6 +27,9 @@ pub const Preview = struct { ptr: *anyopaque, update: *const fn (*anyopaque, [2]
 pub const Background = struct {
     archive: Archive = .{},
     wake: Io.Event = .unset,
+    long_wait: if (builtin.is_test) Io.Event else void = if (builtin.is_test) .unset else {},
+    cancel_ms: if (builtin.is_test) i64 else void = if (builtin.is_test) 0 else {},
+    max_wait_ms: if (builtin.is_test) i64 else void = if (builtin.is_test) 0 else {},
     probes: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     spawned: bool = false,
     signal: ?u8 = null,
@@ -39,7 +42,37 @@ pub const Background = struct {
     }
 };
 
+pub const Boundary = struct {
+    pid: posix.pid_t,
+    deadline: i64,
+    sink: *Sink,
+
+    pub fn exited(b: Boundary) !bool {
+        return git.exited(b.pid);
+    }
+};
+
+/// The foreground supervisor lends the owner its sink and the right to probe
+/// the still-pinned leader. Only the supervisor can reap, even after adoption.
+pub const Transfer = struct {
+    ptr: *anyopaque,
+    spawned: *const fn (*anyopaque, i64) void,
+    spawning: if (builtin.is_test) ?*const fn (*anyopaque) anyerror!void else void = if (builtin.is_test) null else {},
+    requested: Cancellation = .init(false),
+    paused: Io.Event = .unset,
+    release: Io.Event = .unset,
+    boundary: ?Boundary = null,
+    destination: ?struct { bg: *Background, stop: *const Cancellation } = null,
+
+    fn drain(move: *Transfer, io: Io, fd: posix.fd_t, spill: *Io.Writer) void {
+        move.release.waitUncancelable(io);
+        const dest = move.destination orelse return;
+        dest.bg.archive.drain(io, fd, spill, &dest.bg.wake);
+    }
+};
+
 pub const Options = struct {
+    transfer: ?*Transfer = null,
     background: ?*Background = null,
     private_env: []const []const u8 = &.{},
     preview: ?Preview = null,
@@ -50,6 +83,11 @@ pub const Options = struct {
     spill_path: []const u8,
     call_id: []const u8,
     cancel: *const Cancellation,
+
+    fn task(opts: Options) ?*Background {
+        if (opts.transfer) |move| if (move.destination) |dest| return dest.bg;
+        return opts.background;
+    }
 };
 
 const wrapper =
@@ -106,19 +144,48 @@ fn now(io: Io) i64 {
 
 const Drain = struct { timed_out: bool = false, cancelled: bool = false, cut_short: bool = false };
 
-fn supervise(io: Io, pid: posix.pid_t, fd: posix.fd_t, deadline: i64, sink: ?*Sink, opts: Options) !Drain {
+const initial_idle_ms = 10;
+
+fn backoff(idle: i64) i64 {
+    return @min(250, idle * 2);
+}
+
+fn supervise(io: Io, pid: posix.pid_t, fd: posix.fd_t, deadline: i64, sink: ?*Sink, opts: Options, writer: *?Io.Future(void)) !Drain {
     var polls = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN }};
-    var idle: i64 = 10;
+    var idle: i64 = initial_idle_ms;
     var state: Drain = .{};
     var term_at: ?i64 = null;
     var kill_at: ?i64 = null;
     var exit_at: ?i64 = null;
     var preview_at: i64 = -1;
     var previewed: u64 = 0;
+    var background = opts.background;
+    var stop = opts.cancel;
     while (true) {
+        // Even a continuously readable pipe and EOF pass through this check.
+        if (opts.transfer) |move| if (!move.paused.isSet()) {
+            if (exit_at != null or term_at != null) {
+                // Never keep a requesting owner blocked through the signal grace period.
+                move.paused.set(io);
+            } else if (move.requested.load(.acquire)) {
+                // Reserve the reader before publication. If unavailable, decline
+                // the move without interrupting foreground capture.
+                writer.* = io.concurrent(Transfer.drain, .{ move, io, fd, opts.spill }) catch {
+                    move.paused.set(io);
+                    continue;
+                };
+                move.boundary = .{ .pid = pid, .deadline = deadline, .sink = sink.? };
+                move.paused.set(io);
+                move.release.waitUncancelable(io);
+                if (move.destination) |dest| {
+                    background = dest.bg;
+                    stop = dest.stop;
+                }
+            }
+        };
         // Reset before checking the stop flag and EOF, so a concurrent wake
         // either remains pending or is already reflected in the state below.
-        if (opts.background) |bg| {
+        if (background) |bg| {
             bg.wake.reset();
             if (builtin.is_test) bg.probes += 1;
         }
@@ -128,11 +195,14 @@ fn supervise(io: Io, pid: posix.pid_t, fd: posix.fd_t, deadline: i64, sink: ?*Si
         const task_cancel = if (io.checkCancel()) false else |_| true;
         // A dead background leader fixes its own status, not the lifetime of
         // siblings still in the PGID (even with output redirected).
-        const post_exit = opts.background != null and exit_at != null;
-        const cancel = task_cancel or opts.cancel.load(.acquire);
+        const post_exit = background != null and exit_at != null;
+        const cancel = task_cancel or stop.load(.acquire);
         if (term_at == null and (post_exit or cancel or ms >= deadline)) {
             if (!post_exit) {
                 state.cancelled = cancel;
+                if (builtin.is_test and cancel) if (background) |bg| {
+                    bg.cancel_ms = now(io);
+                };
                 state.timed_out = !cancel;
             }
             try signalGroup(pid, .TERM, exit_at != null);
@@ -150,7 +220,7 @@ fn supervise(io: Io, pid: posix.pid_t, fd: posix.fd_t, deadline: i64, sink: ?*Si
             }
         }
         if (exit_at != null and (term_at == null or kill_at != null)) {
-            const done = if (opts.background) |bg| bg.archive.done.load(.acquire) else polls[0].fd == -1;
+            const done = if (background) |bg| bg.archive.done.load(.acquire) else polls[0].fd == -1;
             if (done) break;
             next = @min(next, (kill_at orelse exit_at.?) + 150);
             if (ms - (kill_at orelse exit_at.?) >= 150) {
@@ -158,12 +228,17 @@ fn supervise(io: Io, pid: posix.pid_t, fd: posix.fd_t, deadline: i64, sink: ?*Si
                 break;
             } // e.g. a detached holder of a write end
         }
-        if (opts.background) |bg| {
-            bg.wake.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(@max(0, next - now(io))), .clock = .awake } }) catch |err| {
-                if (err == error.Timeout) idle = @min(250, idle * 2);
+        if (background) |bg| {
+            const timeout = @max(0, next - now(io));
+            if (builtin.is_test) {
+                bg.max_wait_ms = @max(bg.max_wait_ms, timeout);
+                if (timeout >= 200) bg.long_wait.set(io);
+            }
+            bg.wake.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(timeout), .clock = .awake } }) catch |err| {
+                if (err == error.Timeout) idle = backoff(idle);
                 continue;
             };
-            idle = 10;
+            idle = initial_idle_ms;
         } else {
             const fg = sink.?;
             if (opts.preview) |p| if (previewed != fg.total) {
@@ -217,7 +292,7 @@ else
 pub fn run(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !m.ToolExec {
     const pending = try capture(arena, io, base, shell, spec, opts);
     // A cancellation racing an already exited background child cannot rewrite its status.
-    return if (opts.background != null) pending.tool else pending.commit(opts.cancel);
+    return if (opts.task() != null) pending.tool else pending.commit(opts.cancel);
 }
 
 fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !Pending {
@@ -272,34 +347,39 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
         posix.sigaddset(&mask, .INT);
         const old = threadMask(posix.SIG.UNBLOCK, &mask);
         defer _ = threadMask(posix.SIG.SETMASK, &old);
+        if (builtin.is_test) if (opts.transfer) |move| {
+            if (move.spawning) |probe| try probe(move.ptr);
+        };
         break :blk try std.process.spawn(io, spawn);
     };
     Io.Threaded.closeFd(pipe[1]);
     write_open = false;
+    if (opts.transfer) |move| move.spawned(move.ptr, now(io));
     if (opts.background) |bg| {
         bg.spawned = true;
         if (bg.on_spawn) |callback| callback.notify(callback.ptr);
         bg.endStartup(io);
     }
     // After spawn, all paths converge on exactly one wait. Don't let task cancellation interrupt the reap.
-    const drained = supervise(io, child.id.?, pipe[0], start + @as(i64, spec.timeout_s) * 1000, sink, opts);
+    const drained = supervise(io, child.id.?, pipe[0], start + @as(i64, spec.timeout_s) * 1000, sink, opts, &writer);
     if (std.meta.isError(drained)) signalGroup(child.id.?, .KILL, false) catch {};
     const protection = io.swapCancelProtection(.blocked);
     const term = child.wait(io);
     _ = io.swapCancelProtection(protection);
-    if (opts.background) |bg| {
+    const task = opts.task();
+    if (task) |bg| {
         bg.archive.stop.store(true, .release);
         writer.?.await(io);
         writer = null;
     }
     const ended = try term;
-    if (opts.background) |bg| if (ended == .signal) {
+    if (task) |bg| if (ended == .signal) {
         bg.signal = @intCast(@backingInt(ended.signal));
     };
     const flags = try drained;
-    if (sink) |fg| fg.finish(opts.spill);
+    if (task == null) sink.?.finish(opts.spill);
     var next: ?m.ShellSnapshot = null;
-    if (!background and ended == .exited) {
+    if (task == null and ended == .exited) {
         const len = try state.?.length(io);
         if (len != 0 and len <= 8 * 1024 * 1024) {
             const bytes = try tmp.alloc(u8, @intCast(len));
@@ -320,14 +400,14 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
             .call_id = opts.call_id,
             .command = spec.command,
             .description = spec.description,
-            .effective_cwd = if (background) shell.cwd else try arena.dupe(u8, cwd),
+            .effective_cwd = if (task != null) shell.cwd else try arena.dupe(u8, cwd),
             .exit_code = if (ended == .exited) ended.exited else null,
             .timed_out = flags.timed_out,
             .cancelled = flags.cancelled,
-            .head_tail_output = if (background) "" else try sink.?.headTail(arena),
-            .total_bytes = if (opts.background) |bg| bg.archive.progress.observed_bytes else sink.?.total,
-            .spill_path = if (background or sink.?.spilled) opts.spill_path else null,
-            .log_incomplete = flags.cut_short or if (opts.background) |bg| bg.archive.progress.log_incomplete else sink.?.incomplete,
+            .head_tail_output = if (task != null) "" else try sink.?.headTail(arena),
+            .total_bytes = if (task) |bg| bg.archive.progress.observed_bytes else sink.?.total,
+            .spill_path = if (task != null or sink.?.spilled) opts.spill_path else null,
+            .log_incomplete = flags.cut_short or if (task) |bg| bg.archive.progress.log_incomplete else sink.?.incomplete,
             .duration_ms = @intCast(now(io) - start),
         },
         .candidate = next,
@@ -336,6 +416,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
 
 test {
     _ = memory;
+    _ = Archive;
     _ = @import("exec_test.zig");
 }
 
