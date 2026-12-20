@@ -4066,7 +4066,7 @@ test "settings entry is local, preserves a draft and never completes on backtab"
     try s.editor.set(s.a, "draft 保留");
     const cursor = s.editor.cursor;
     try PanelIO.openSettings(&s, .status);
-    try s.decoder.feed(&s, "\t\x1b[200~q\x1b[201~q");
+    try s.decoder.feed(&s, "\t\x1b[200~q\x1b[201~\x03");
     try t.expectEqualStrings("draft 保留", s.editor.bytes.items);
     try t.expectEqual(cursor, s.editor.cursor);
     s.editor.clear(s.a);
@@ -4138,4 +4138,39 @@ test "Ctrl+B hint starts strictly after two seconds from spawn without output" {
     try t.expectEqualStrings("     ctrl+b ctrl+b to run in background", try screenRow(a, w, 6));
     try projection.update(&s.view, .rollback);
     try t.expect(s.view.movable == null);
+}
+
+test "Config suspends previews on tab switch and discards without touching live state" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    const Fixture = struct {
+        fn apply(_: *const anyopaque, _: std.mem.Allocator, req: App.Config.Request) !App.Config.Result {
+            return .{
+                .version = null,
+                .rows = &.{
+                    .{ .key = "theme", .value = "main", .source = "default", .choices = &.{ "main", "moon" } },
+                    .{ .key = "language", .value = "en", .source = "locale", .choices = &.{ "en", "zh-TW" } },
+                },
+                .language = if (req.action == .save) .@"zh-TW" else null,
+            };
+        }
+    };
+    s.config = .{ .ctx = &s, .apply = Fixture.apply };
+    try s.decoder.feed(&s, "/config\r\r]");
+    const panel = &s.overlay.?.settings;
+    try t.expectEqualDeep(theme.palette(.moon).*, panel.config.palette(s.view.palette()).*);
+    try t.expectEqualStrings("main", s.view.ui.active.name.text());
+    try s.decoder.feed(&s, "\x07\x1b[B\r]");
+    try t.expectEqual(m.Language.@"zh-TW", panel.config.language(s.view.lang));
+    try s.decoder.feed(&s, "\t");
+    try t.expectEqual(Settings.Tab.usage, panel.tab);
+    try t.expectEqual(m.Language.en, s.view.lang);
+    try s.decoder.feed(&s, "\x1b[Z");
+    try t.expectEqual(m.Language.@"zh-TW", panel.config.language(s.view.lang));
+    try s.decoder.feed(&s, "\x03");
+    try t.expect(s.overlay == null);
+    try t.expectEqual(m.Language.en, s.view.lang);
+    try t.expectEqualStrings("main", s.view.ui.active.name.text());
 }

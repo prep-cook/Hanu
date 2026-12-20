@@ -82,6 +82,7 @@ fn count(text: []const u8, word: []const u8) usize {
 /// inner slashes: `Esc/q` keeps `Esc` and `q`; `/retry` and `Ctrl+/` stay whole.
 /// A translation with another number of /help rows fails on its first entry.
 fn mismatch(comptime en: Strings, comptime tr: Strings) ?[]const u8 {
+    @setEvalBranchQuota(3000);
     const sources = comptime entries(en);
     const texts = comptime entries(tr);
     if (sources.len != texts.len) return sources[0];

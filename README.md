@@ -24,7 +24,7 @@ By default Hanu connects to the OpenAI Responses API at `http://127.0.0.1:8317/v
 
 Run `hanu status` to check the [key source](docs/en/guide/configuration.md) without sending a request. A nonempty environment key takes precedence over a matching saved key. Hanu warns before sending a key over non-loopback HTTP; use HTTPS for remote gateways.
 
-In chat, `/status` shows the running session and key source. `/config` lists the source of each setting. `/usage` opens the session meter. Press `Tab` there for machine-wide Stats or `Esc` to close.
+In chat, `/status` shows the running session and key source. `/config` shows effective values and their sources. Press `[` or `]` to choose User or Project, `Enter` to edit, then `Ctrl+S` to review and `Enter` to save. `/usage` opens the session meter. Press `Tab` there for machine-wide Stats or `Esc` to close.
 
 ```sh
 hanu                                    # Start TUI in default agent role; accepts an optional first message

@@ -135,6 +135,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         if (environment(env, "context_window")) |v| env_layer.window = try std.fmt.parseUnsigned(u64, v, 10);
         if (environment(env, "context_budget")) |v| env_layer.budget = try SoftBudget.parse(v);
         if (environment(env, "theme")) |v| s.assign("theme", .env, try schema.themeName(v));
+        if (environment(env, "tui")) |v| s.assign("tui", .env, std.meta.stringToEnum(schema.Display, v) orelse return error.InvalidConfig);
         if (environment(env, "language")) |v| s.assign("language", .env, std.meta.stringToEnum(schema.Language, v) orelse return error.InvalidLanguage);
         if (s.language == null) s.assign("language", .locale, localeLanguage(env));
         if (environment(env, "retry.enabled")) |v| s.assign("retry.enabled", .env, try parseBool(v));
@@ -258,7 +259,8 @@ pub const Item = struct {
 pub fn explain(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, options: ExplainOptions) ![]const Item {
     var preview: schema.Preview = .{ .options = options };
     const cfg = try resolve(arena, io, project, env, options.flags, .{ .purpose = .run, .diagnostic = options.diagnostic, .preview = &preview });
-    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, preview.raw, .{ .parse_numbers = false });
+    if (options.target_bytes) |out| out.* = preview.raw;
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, preview.raw orelse "{}", .{ .parse_numbers = false });
     const items = try arena.alloc(Item, keys.len);
     inline for (keys, 0..) |key, i| {
         items[i] = .{

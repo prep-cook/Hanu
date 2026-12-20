@@ -207,5 +207,6 @@ fn raiseDescriptors() !void {
 
 test {
     _ = @import("cli_test.zig");
+    if (@import("features").tui) _ = @import("settings.zig");
     _ = @import("main_test.zig");
 }

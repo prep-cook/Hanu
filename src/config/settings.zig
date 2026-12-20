@@ -89,6 +89,17 @@ pub const Layer = struct {
     effort: ?[]const u8 = null,
 };
 
+pub const Display = enum {
+    default,
+    fullscreen,
+
+    pub fn jsonParse(a: Allocator, source: anytype, options: std.json.ParseOptions) !Display {
+        if (try source.peekNextTokenType() != .string) return error.InvalidEnumTag;
+        const name = try std.json.innerParse([]const u8, a, source, options);
+        return std.meta.stringToEnum(Display, name) orelse error.InvalidEnumTag;
+    }
+};
+
 const Patch = struct {
     aa_api_key_env: ?[]const u8 = null,
     // An absent key inherits; explicit null and JSON byte arrays are not names.
@@ -118,6 +129,7 @@ const Patch = struct {
     } = .{},
     transport: ?Transport = null,
     language: ?Language = null,
+    tui: ?Display = null,
     reasoning_effort: ?[]const u8 = null,
     store: ?bool = null,
     handoff_note: ?bool = null,
@@ -145,6 +157,7 @@ pub fn environment(env: *const Env, comptime name: []const u8) ?[]const u8 {
 pub const Settings = struct {
     sources: [keys.len]Source = @splat(.default),
     theme: []const u8 = "main",
+    tui: Display = .default,
     /// Unset: a run takes it from the locale (`localeLanguage`).
     language: ?Language = null,
     base_url: []const u8 = "http://127.0.0.1:8317/v1",
@@ -242,7 +255,7 @@ pub const Settings = struct {
             .window = patch.context_window,
             .effort = patch.reasoning_effort,
         };
-        inline for (.{ "base_url", "api_key_env", "worker_api_key_env", "aa_api_key_env", "model", "transport", "language", "skills_dirs", "store", "handoff_note", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
+        inline for (.{ "base_url", "api_key_env", "worker_api_key_env", "aa_api_key_env", "model", "transport", "language", "tui", "skills_dirs", "store", "handoff_note", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
             if (@field(patch, k)) |v| s.assign(k, source, v);
         if (patch.extra_headers) |obj| try s.headers(arena, obj, source);
         inline for (@typeInfo(BackgroundPatch).@"struct".field_names) |k|
@@ -318,7 +331,7 @@ const Purpose = enum { run, probe, skills, models, mcp };
 
 pub const Preview = struct {
     options: ExplainOptions,
-    raw: []const u8 = "{}",
+    raw: ?[]const u8 = null,
 };
 
 pub const ResolveOptions = struct {
@@ -382,6 +395,7 @@ pub const keys = [_]Key{
     .{ .name = "context_budget", .env = "HANU_CONTEXT_BUDGET", .kind = .budget },
     .{ .name = "theme", .env = "HANU_THEME", .kind = .string },
     .{ .name = "language", .env = "HANU_LANGUAGE", .kind = .string },
+    .{ .name = "tui", .env = "HANU_TUI", .kind = .string, .user_only = true },
     .{ .name = "transport", .env = "HANU_TRANSPORT", .kind = .string },
     .{ .name = "store", .env = "HANU_STORE", .kind = .boolean },
     .{ .name = "handoff_note", .env = "HANU_HANDOFF_NOTE", .kind = .boolean },
@@ -408,6 +422,8 @@ pub fn findKey(name: []const u8) ?Key {
 }
 
 pub const ExplainOptions = struct {
+    /// The exact layer read by explain, for stale edit detection before prepare.
+    target_bytes: ?*?[]const u8 = null,
     target: Target = .user,
     flags: []const []const u8 = &.{},
     diagnostic: ?*?local.CatalogDiagnostic = null,

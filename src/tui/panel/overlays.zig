@@ -26,7 +26,7 @@ const Mouse = @import("../decoder.zig").Mouse;
 
 /// `session` is what /resume asks of the app; its text lives as long as the overlay.
 /// `agents` and `stats` request a reader after the view lock is released.
-pub const Action = union(enum) { none, close, logs, pager, agents, stats, rewind: m.NodeId, session: Sessions.Action };
+pub const Action = union(enum) { none, close, logs, pager, agents, stats, config: @import("config.zig").Action, rewind: m.NodeId, session: Sessions.Action };
 
 /// App lends the view under its mutex. Keep ordinals, never pointers into
 /// the growing transcript or copies of unselected logs.
@@ -98,7 +98,7 @@ pub const Overlay = union(enum) {
             .transcript => history.scroll(ui, by),
             .progress => |*p| p.list.scroll(by),
             .sessions => |*p| p.scroll(by),
-            .settings => |*p| p.cursor().scroll(by),
+            .settings => |*p| if (p.tab == .config) p.config.scroll(by) else p.cursor().scroll(by),
             .context => |*p| if (p.ledger.open == .list) p.ledger.list.scroll(by) else try p.text.scroll(ui.a, null, by),
             .pager => |*p| try p.text.scroll(ui.a, if (p.archive) |*arc| arc else null, by),
             inline .help, .command => |*p| try p.text.scroll(ui.a, null, by),
@@ -137,6 +137,7 @@ pub const Overlay = union(enum) {
                 .close => .close,
                 .agents => .agents,
                 .stats => .stats,
+                .config => |action| .{ .config = action },
             },
             .sessions => |*c| return switch (try c.key(k, pasted)) {
                 .none => .none,

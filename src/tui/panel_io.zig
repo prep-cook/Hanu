@@ -12,6 +12,7 @@ const overlays = @import("panel/overlays.zig");
 const Index = @import("panel/sessions_scan.zig");
 const Sessions = @import("panel/sessions.zig");
 const Usage = @import("panel/usage.zig");
+const Config = @import("panel/config.zig");
 const Settings = @import("panel/settings.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -59,14 +60,62 @@ pub fn PanelIO(comptime App: type) type {
         }
 
         pub fn openSettings(s: *App, tab: Settings.Tab) !void {
-            s.readers.lockUncancelable(s.io);
-            defer s.readers.unlock(s.io);
-            s.stats_load.cancel(s.io);
-            s.agents_load.cancel(s.io);
-            try s.view.mutex.lock(s.io);
+            const opening = blk: {
+                s.readers.lockUncancelable(s.io);
+                defer s.readers.unlock(s.io);
+                s.stats_load.cancel(s.io);
+                s.agents_load.cancel(s.io);
+                try s.view.mutex.lock(s.io);
+                defer s.view.mutex.unlock(s.io);
+                s.closeOverlay();
+                s.overlay = .{ .settings = .{ .tab = tab } };
+                break :blk s.opened.load(.monotonic);
+            };
+            if (tab == .config) configAction(s, opening, .{});
+        }
+
+        /// No worker owns a draft. The TTY completes a request before taking
+        /// another key, but inspect can still replace the panel during a read.
+        pub fn configAction(s: *App, opening: u64, req: Config.Request) void {
+            const service = s.config orelse return;
+            if (!settingsOpen(s, opening)) return;
+            var ar = std.heap.ArenaAllocator.init(s.a);
+            var taken = false;
+            defer if (!taken) ar.deinit();
+            const preview = req.action == .preview;
+            const result: anyerror!Config.Result = if (preview) previewTheme(s, req.preview) else service.apply(service.ctx, ar.allocator(), req);
+            s.view.mutex.lockUncancelable(s.io);
             defer s.view.mutex.unlock(s.io);
-            s.closeOverlay();
-            s.overlay = .{ .settings = .{ .tab = tab } };
+            if (s.opened.load(.monotonic) != opening or s.overlay == null or s.overlay.? != .settings) return;
+            const c = &s.overlay.?.settings.config;
+            const data = result catch |err| {
+                c.notice = switch (err) {
+                    error.FileChanged => .stale,
+                    error.InvalidTheme => .bad_theme,
+                    error.AccessDenied, error.PermissionDenied, error.UnsafeFile, error.UnsafeDirectory, error.MissingConfigHome => .failed,
+                    else => switch (req.action) {
+                        .load, .scope => .read_failed,
+                        .save => .failed,
+                        else => .invalid,
+                    },
+                };
+                return;
+            };
+            if (preview) {
+                c.form_palette = data.palette;
+                return;
+            }
+            if (req.action == .save) {
+                if (data.palette) |active| s.view.ui.active = active;
+                if (data.language) |lang| s.view.lang = lang;
+                s.display = data.display;
+            }
+            c.accept(ar, req, data);
+            taken = true;
+        }
+
+        fn previewTheme(s: *App, name: []const u8) !Config.Result {
+            return .{ .rows = &.{}, .version = null, .palette = try @import("theme.zig").load(s.a, s.io, s.config_dir, name) };
         }
 
         /// Under readers. Build the replacement first so failure preserves the open panel.

@@ -4,13 +4,11 @@ const theme = @import("../theme.zig");
 const i18n = @import("../i18n.zig");
 const report = @import("report.zig");
 
-pub const Setting = struct { key: []const u8, source: []const u8 };
 pub const Data = struct {
     provider: []const u8 = "",
     key_source: []const u8 = "none",
     servers: []const u8 = "",
     sources: []const u8 = "",
-    settings: []const Setting = &.{},
 };
 
 pub fn lines(a: std.mem.Allocator, width: u16, input: @import("settings.zig").Input) ![]const report.Line {

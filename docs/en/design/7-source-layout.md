@@ -10,6 +10,7 @@ Inside `src/provider`:
 
 Inside `src/app/`:
 
+- `settings.zig` adapts Config requests to the launch directory, environment and flags. It passes public values to the TUI and uses the same writer as the CLI.
 - `cli.zig` defines command names, output columns and option rules. `parse.zig` reads operands once, keeping the first usage error while checking for help, version and JSON events. `help.zig` builds help at compile time from the command specifications and `config.keys`.
 - `main.zig` dispatches commands. `launch.zig` checks the launch directory, creates or resumes the session and starts the frontend. A new fork is removed on failure only until the frontend signals startup. `startup_log.zig` holds up to 16 warnings or errors of 4,224 bytes each for the TUI and counts dropped lines.
 
@@ -52,5 +53,5 @@ Inside `src/tui/`:
 - `cells.zig` measures blocks and scroll anchors. `bash_cell.zig` groups calls, `bash_activity.zig` classifies them for the summary and `turn_files.zig` maps changed files to rows. Only painting interns links. `text_units.zig` defines text boundaries for raw and Markdown layout. `media.zig` caches local raster previews.
 - `panel_io.zig` manages session and preview reads, usage snapshots, agent ledgers and plan reads. `panel/overlays.zig` dispatches the tagged union. `panel/picker.zig` draws rewind and log lists. `panel/text_viewer.zig` uses `panel/find.zig` for search and `panel/pager.zig` for archive windows.
 - `panel/sessions_scan.zig` scans and filters without libvaxis. `panel/sessions.zig` handles keys, preview and drawing. `panel/progress.zig` follows work by ID. `panel/context.zig` and `panel/help.zig` draw the context and help panels.
-- `panel/settings.zig` owns tab navigation and scrolling. `panel/status.zig` and `panel/config.zig` display public session and setting data. `panel/usage.zig` and `panel/stats.zig` share the table layout in `panel/report.zig`.
+- `panel/settings.zig` owns tab navigation and scrolling. `panel/status.zig` shows the running session. `panel/config.zig` owns the draft and previews. `panel/config_view.zig` draws the list, form and review. `panel/usage.zig` and `panel/stats.zig` share the table layout in `panel/report.zig`.
 - `list_cursor.zig` and `line_input.zig` provide allocation-free viewport and single-line editing state. Locales share `i18n/strings.zig`. Only tests load sibling `*_test.zig` files, including `app_test.zig`, `view_test.zig`, `markdown_test.zig` and those in `panel/`.

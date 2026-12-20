@@ -8,6 +8,7 @@ pub fn LineInput(comptime capacity: usize) type {
         const Line = @This();
         buf: [capacity]u8 = undefined,
         len: usize = 0,
+        cursor: usize = 0,
 
         pub fn text(l: *const Line) []const u8 {
             return l.buf[0..l.len];
@@ -15,28 +16,93 @@ pub fn LineInput(comptime capacity: usize) type {
 
         pub fn set(l: *Line, s: []const u8) void {
             l.len = @min(s.len, capacity);
+            l.cursor = l.len;
             std.mem.copyForwards(u8, l.buf[0..l.len], s[0..l.len]);
+        }
+
+        /// The existing find and session fields still append at the end.
+        /// Cursor-aware callers use insert, step and remove instead.
+        pub fn step(l: *Line, forward: bool) void {
+            var it = v.unicode.graphemeIterator(l.text());
+            var last: usize = 0;
+            while (it.next()) |g| {
+                if (forward and g.start > l.cursor) {
+                    l.cursor = g.start;
+                    return;
+                }
+                if (!forward and g.start >= l.cursor) break;
+                last = g.start;
+            }
+            l.cursor = if (forward) l.len else last;
+        }
+
+        pub fn remove(l: *Line, back: bool) void {
+            const old = l.cursor;
+            l.step(!back);
+            const first = @min(old, l.cursor);
+            const end = @max(old, l.cursor);
+            std.mem.copyForwards(u8, l.buf[first..], l.text()[end..]);
+            l.len -= end - first;
+            l.cursor = first;
+            l.snap();
+        }
+
+        /// An edit can join two neighboring clusters (for instance at a ZWJ).
+        fn snap(l: *Line) void {
+            if (l.cursor == 0 or l.cursor == l.len) return;
+            l.cursor -= 1;
+            l.step(true);
+        }
+
+        pub fn insert(l: *Line, bytes: []const u8) bool {
+            if (bytes.len == 0 or bytes.len > capacity - l.len) return false;
+            const utf = std.unicode.Utf8View.init(bytes) catch return false;
+            var it = utf.iterator();
+            while (it.nextCodepoint()) |c| if (c < 32 or (c >= 127 and c <= 159) or c == 0x2028 or c == 0x2029) return false;
+            std.mem.copyBackwards(u8, l.buf[l.cursor + bytes.len ..][0 .. l.len - l.cursor], l.text()[l.cursor..]);
+            @memcpy(l.buf[l.cursor..][0..bytes.len], bytes);
+            l.len += bytes.len;
+            l.cursor += bytes.len;
+            l.snap();
+            return true;
+        }
+
+        /// Keep one cell for the caret. The painter clips the right edge.
+        pub fn visible(l: *const Line, width: u16) []const u8 {
+            const left = l.text()[0..l.cursor];
+            var skip = @import("theme.zig").width(left) -| (width -| 1);
+            var it = v.unicode.graphemeIterator(left);
+            while (it.next()) |g| {
+                if (skip == 0) return l.text()[g.start..];
+                skip -|= v.gwidth.gwidth(g.bytes(left), .unicode);
+            }
+            return l.text()[l.cursor..];
         }
 
         pub fn erase(l: *Line) void {
             var it = v.unicode.graphemeIterator(l.text());
             while (it.next()) |g| l.len = g.start;
+            l.cursor = l.len;
         }
 
         fn append(l: *Line, bytes: []const u8) bool {
             if (bytes.len == 0 or bytes.len > capacity - l.len) return false;
             @memcpy(l.buf[l.len..][0..bytes.len], bytes);
             l.len += bytes.len;
+            l.cursor = l.len;
             return true;
+        }
+
+        pub fn keyText(k: v.Key, one: *[4]u8) ?[]const u8 {
+            if (k.text) |bytes| return bytes;
+            const cp = k.codepoint;
+            if (cp < 32 or (cp >= 127 and cp < 160) or (cp >= 57344 and cp <= 63743)) return null;
+            return one[0..(std.unicode.utf8Encode(cp, one) catch return null)];
         }
 
         pub fn typeKey(l: *Line, k: v.Key, comptime filter: bool) bool {
             var one: [4]u8 = undefined;
-            const cp = k.codepoint;
-            const bytes = k.text orelse if ((cp >= 32 and cp < 127) or (cp >= 160 and (cp < 57344 or cp > 63743)))
-                one[0..(std.unicode.utf8Encode(cp, &one) catch return false)]
-            else
-                return false;
+            const bytes = keyText(k, &one) orelse return false;
             if (!filter) {
                 for (bytes) |b| if (b < 32 or b == 127) return false;
                 return l.append(bytes);
@@ -52,4 +118,19 @@ pub fn LineInput(comptime capacity: usize) type {
             return l.len != start;
         }
     };
+}
+
+test "pan and edit at whole grapheme boundaries" {
+    const t = std.testing;
+    var l: LineInput(14) = .{};
+    l.set("漢a\u{301}語");
+    try t.expectEqualStrings("語", l.visible(3));
+    l.step(false);
+    l.remove(true);
+    try t.expectEqualStrings("漢語", l.text());
+    try t.expect(l.insert("文字"));
+    try t.expect(!l.insert("字"));
+    try t.expectEqualStrings("字語", l.visible(3));
+    l.remove(false);
+    try t.expectEqualStrings("漢文字", l.text());
 }

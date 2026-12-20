@@ -6,7 +6,7 @@
 
 网关、模型、推理强度、上下文容量和软预算可用 `HANU_BASE_URL`、`HANU_MODEL`、`HANU_REASONING_EFFORT`、`HANU_CONTEXT_WINDOW`、`HANU_CONTEXT_BUDGET` 或 CLI 参数覆盖。
 
-信任边界：Hanu 自动读取启动目录的 `.hanu/config.json`，不弹信任提示。项目配置不能设置 `base_url`、`api_key_env`、`extra_headers`、`worker_api_key_env`、`mcp_servers` 或 `aa_api_key_env`：读取这些键的命令遇到项目中的非 null 值即报 `InvalidConfig`，不读取该键的命令忽略它。其他受保护的键可有环境变量或命令行参数覆盖；`aa_api_key_env` 和 `worker_api_key_env` 只有环境变量。`Authorization`、`x-api-key` 和 `anthropic-version` 是保留请求头，不区分大小写。项目配置仍可改变 Skills 目录；`bash` 以当前用户权限运行，无命令审批或内置沙箱。提供凭据前请先检查陌生项目的配置。
+信任边界：Hanu 自动读取启动目录的 `.hanu/config.json`，不弹信任提示。项目配置不能设置 `base_url`、`api_key_env`、`extra_headers`、`worker_api_key_env`、`mcp_servers`、`tui` 或 `aa_api_key_env`：读取这些键的命令遇到项目中的非 null 值即报 `InvalidConfig`，不读取该键的命令忽略它。其他受保护的键可有环境变量或命令行参数覆盖；`aa_api_key_env` 和 `worker_api_key_env` 只有环境变量。`Authorization`、`x-api-key` 和 `anthropic-version` 是保留请求头，不区分大小写。项目配置仍可改变 Skills 目录；`bash` 以当前用户权限运行，无命令审批或内置沙箱。提供凭据前请先检查陌生项目的配置。
 
 启动或恢复 agent 会话时，Hanu 从启动目录向上查找最近的 `AGENTS.md`，最多读取 32 KiB 加入模型提示词。在 Git 工作树内时查找到工作树根目录为止；不在 Git 工作树内时只检查启动目录。符号链接仅在解析后的目标严格位于该根目录内时生效。Advisor 不查找该文件。
 
@@ -139,6 +139,8 @@ Messages 仅支持 SSE（`auto` 或 `sse`），要求 `store:false`。模型采�
 如果 Kimi 的响应中缺少 `prompt_tokens_details.cache_write_tokens`，Hanu 按写入量为零计费。Moonshot 只对收取缓存写入费用的模型报告写入量；若实际有写入而响应漏报，显示的费用会偏低。设置费用硬上限时，启动前仍须配置 `price.cache_write`。
 
 在对话中，`/status` 显示当前会话和密钥来源，`/config` 列出各项配置的来源，`/usage` 和 `/cost` 打开用量页。按 `Tab` 或 `→` 依次切换状态、配置、用量和统计，按 `Shift+Tab` 或 `←` 反向切换。按 `↑`/`↓` 滚动，按 `Esc` 关闭。
+
+在配置页按 `[` 或 `]` 选择用户或项目配置文件。按 `Enter` 编辑，再按 `Enter` 暂存。要重置某项配置，在列表中按 `r`。按 `Ctrl+S` 查看更改，按 `Enter` 保存。`Esc` 放弃未保存的更改。环境变量提供的配置项、`base_url`、存放 API 密钥的环境变量名和集合在配置页中均只读。语言和主题在保存后立即生效。`/tui` 显示指定模式（`tui` 或 `HANU_TUI`）和当前模式。`default` 和 `fullscreen` 目前都使用行内对话界面。其他更改从下次会话起生效。
 
 在用量页按 `[` 或 `]` 切换会话和子智能体视图。Session 视图显示计量行记录的本会话费用、缓存命中率和 token 用量。Agents 视图读取与 `hanu usage --agents` 相同的用量文件，列出本会话的 worker 及合计；`r` 重新读取。Stats 页汇总本机全部会话：52 周活动热力图，以及会话数、活跃天数和按模型的 token、费用与占比；`r` 在全部时间、7 天和 30 天之间切换。没有单价的模型显示 `—`，并提示配置单价。
 
