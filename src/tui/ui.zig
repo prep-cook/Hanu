@@ -373,6 +373,7 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
     const pieces = [_][]const u8{ "\"" ++ glyph.ellipsis ++ "\"", "\"·\"", "\"" ++ glyph.sep ++ "\"", "\" ·\"", "\"· \"", ".rule(", ".fill(" };
     const files = .{
         .{ "app.zig", @embedFile("app.zig") },
+        .{ "bash_activity.zig", @embedFile("bash_activity.zig") },
         .{ "bash_cell.zig", @embedFile("bash_cell.zig") },
         .{ "cells.zig", @embedFile("cells.zig") },
         .{ "chrome.zig", @embedFile("chrome.zig") },

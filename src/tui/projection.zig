@@ -111,10 +111,17 @@ fn plan(s: *View, c: m.Call) !*Block {
         s.a.free(b.cmd);
         b.cmd = cmd;
         b.cmd_doc.reset();
-        // An override or a preceding tool in the same batch can make the
-        // execution directory unknowable. Never rebase a historical command.
-        if (c.args.cwd == null and b.ordinal == s.batch_start + 1 and b.base.len == 0)
-            b.base = try s.a.dupe(u8, s.cwd.items);
+    }
+    // A reordered preview can lose its base even when the command is unchanged.
+    // The execution record supplies the definitive directory at publication.
+    if (c.args.cwd) |cwd| {
+        const path = std.Io.Dir.path;
+        const base = if (path.isAbsolute(cwd)) try s.a.dupe(u8, cwd) else try path.join(s.a, &.{ s.cwd.items, cwd });
+        s.a.free(b.base);
+        b.base = base;
+        b.preview_cols = null;
+    } else if (b.ordinal == s.batch_start + 1 and b.base.len == 0) {
+        b.base = try s.a.dupe(u8, s.cwd.items);
     }
     b.timeout = c.args.timeout_s;
     return b;
@@ -409,9 +416,7 @@ fn appendHeld(s: *View) !void {
     s.held = null;
     if (s.files_head == h.head) return h.files.deinit(s.a);
     errdefer h.files.deinit(s.a);
-    const i = try s.block(.summary, "", false);
-    s.blocks.items[i].files = h.files;
-    s.files_head = h.head;
+    try showFiles(s, h.head, h.files);
 }
 
 /// A summary cell with the turn's files. Clean turns and directories outside
@@ -420,9 +425,23 @@ pub fn appendFiles(s: *View, value: m.TurnFiles) !void {
     if (s.files_head == value.head) return;
     var files = try cells.Files.copy(s.a, value) orelse return;
     errdefer files.deinit(s.a);
+    try showFiles(s, value.head, files);
+}
+
+fn showFiles(s: *View, head: m.NodeId, files: cells.Files) !void {
     const i = try s.block(.summary, "", false);
     s.blocks.items[i].files = files;
-    s.files_head = value.head;
+    s.files_head = head;
+    // The record covers the turn, not individual commands. Report it once,
+    // and only if the last call's group hasn't scrolled away before paint.
+    if (files.truncated or files.unavailable != null) return;
+    var it = mem.reverseIterator(s.calls.items[@min(s.turn_start, s.calls.items.len)..]);
+    while (it.next()) |index| {
+        const b = &s.blocks.items[index];
+        if (b.dropped or !b.finished()) continue;
+        b.edited = files.list.items.len;
+        break;
+    }
 }
 
 /// Every block so far belongs to a durable batch. Text streamed before it
@@ -475,6 +494,18 @@ pub fn dropUnpublished(s: *View) void {
     };
 }
 
+/// Only the execution record knows the directory after overrides and earlier calls.
+pub fn setCallBase(s: *View, tool: m.ToolExec) !void {
+    const i = findCall(s, tool.call_id) orelse return;
+    const b = &s.blocks.items[i];
+    if (mem.eql(u8, b.base, tool.effective_cwd)) return;
+    const base = try s.a.dupe(u8, tool.effective_cwd);
+    s.a.free(b.base);
+    b.base = base;
+    b.preview_cols = null;
+    s.invalidate(i);
+}
+
 pub fn includeUsage(s: *View, node: *const m.EventNode) !void {
     if (node.kind != .model_turn) return;
     const turn = node.kind.model_turn;
@@ -511,12 +542,16 @@ pub fn restore(s: *View, r: *rt) !void {
     var edits = history.edits;
     for (history.nodes) |node| {
         try includeUsage(s, node);
+        if (node.kind == .user_message or node.kind == .background_result) s.turn_start = s.calls.items.len;
         if (node.kind == .context_edit) {
             try update(s, .{ .context_edited = edits[0].summary });
             edits = edits[1..];
         } else try restoreNode(s, a, node.kind);
         defer _ = record.reset(.retain_capacity);
-        if (try r.journalFiles(record.allocator(), node.id)) |value| try appendFiles(s, value);
+        if (try r.journalFiles(record.allocator(), node.id)) |value| {
+            try appendFiles(s, value);
+            s.turn_start = s.calls.items.len;
+        }
     }
     try syncState(s, r);
     const effects = try r.effects(a);
@@ -574,13 +609,7 @@ pub fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
         },
         .tool_exec => |tool| {
             const data = try withoutMeter(a, tool.head_tail_output);
-            if (findCall(s, tool.call_id)) |idx| {
-                const b = &s.blocks.items[idx];
-                const base = try s.a.dupe(u8, tool.effective_cwd);
-                s.a.free(b.base);
-                b.base = base;
-                b.preview_cols = null;
-            }
+            try setCallBase(s, tool);
             try update(s, rt.Report.tool(tool, data));
         },
     }

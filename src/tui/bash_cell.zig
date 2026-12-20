@@ -7,6 +7,7 @@ const command = @import("command.zig");
 const Selection = @import("selection.zig");
 const theme = @import("theme.zig");
 const kit = @import("ui.zig");
+const activity = @import("bash_activity.zig");
 const i18n = @import("i18n.zig");
 const A = std.mem.Allocator;
 const mem = std.mem;
@@ -122,7 +123,7 @@ pub fn Bash(comptime C: type) type {
                     else => {},
                 }
             }
-            run[0].group = .{ .role = .head, .calls = calls, .failed = failed, .open = open or running };
+            run[0].group = .{ .role = .head, .run = run, .calls = calls, .failed = failed, .open = open or running };
             // The hint sits on the last call, right above the running call's lines.
             run[run.len - 1].group.last = true;
             run[run.len - 1].group.open = open or running;
@@ -204,17 +205,6 @@ pub fn Bash(comptime C: type) type {
                 try c.a.print("$ {s}", .{try command.preview(c.a, b.cmd, b.base, c.home, room - 2)});
             p.step = .{ .text = name, .style = .{ .fg = c.pal.subtle } };
             return p;
-        }
-
-        /// `N` in a table entry, the count, replaced by `n`.
-        pub fn counted(a: A, text: []const u8, n: usize) ![]const u8 {
-            var from: usize = 0;
-            while (mem.findPos(u8, text, from, "N")) |at| : (from = at + 1) {
-                const before = at == 0 or !std.ascii.isAlphanumeric(text[at - 1]);
-                const after = at + 1 == text.len or !std.ascii.isAlphanumeric(text[at + 1]);
-                if (before and after) return a.print("{s}{d}{s}", .{ text[0..at], n, text[at + 1 ..] });
-            }
-            return text;
         }
 
         /// The live area shows a finished call it cannot commit yet as one row.
@@ -361,15 +351,19 @@ pub fn Bash(comptime C: type) type {
             const dot = kit.mark(pal, if (g.open) .running else if (g.failed != 0) .failed else .done);
             _ = pal.write(w, y, 0, dot.glyph, .{ .fg = dot.color });
             const words = if (g.open)
-                try c.a.print("{s}" ++ kit.glyph.ellipsis, .{try counted(c.a, if (g.calls == 1) text.running_one else text.running_many, g.calls)})
+                try c.a.print("{s}" ++ kit.glyph.ellipsis, .{try activity.counted(c.a, if (g.calls == 1) text.running_one else text.running_many, g.calls)})
             else
-                try counted(c.a, if (g.calls == 1) text.ran_one else text.ran_many, g.calls);
-            var x = pal.write(w, y, 2, words, .{ .fg = pal.text, .bold = true });
+                try activity.summary(c.a, g.run, text);
+            const failure = if (g.failed == 0) "" else try activity.counted(c.a, text.failed, g.failed);
+            const reserve = if (g.failed == 0) 0 else theme.width(kit.glyph.sep) + theme.width(failure);
+            const label = try kit.cut(c.a, words, w.width -| 2 -| reserve);
+            var x = pal.write(w, y, 2, label, .{ .fg = pal.text, .bold = true });
             if (g.failed != 0) {
                 x = kit.separator(pal, w, y, x, .default);
-                x = pal.write(w, y, x, try counted(c.a, text.failed, g.failed), .{ .fg = pal.@"error" });
+                x = pal.write(w, y, x, failure, .{ .fg = pal.@"error" });
             }
-            if (!g.open) _ = kit.dim(pal, w, y, x, try c.a.print(" ({s})", .{text.expand}));
+            if (!g.open and w.width -| x >= theme.width(text.expand) + 3)
+                _ = kit.dim(pal, w, y, x, try c.a.print(" ({s})", .{text.expand}));
         }
 
         /// `● Stop task`, then the task's command and what became of it.

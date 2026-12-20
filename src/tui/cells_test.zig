@@ -13,7 +13,7 @@ const Stop = cells.Stop;
 const Block = cells.Block;
 const Ctx = cells.Ctx;
 const foldGroups = cells.Bash.foldGroups;
-const counted = cells.Bash.counted;
+const counted = @import("bash_activity.zig").counted;
 const layout = cells.layout;
 const rows = cells.rows;
 const paint = cells.paint;
@@ -345,6 +345,33 @@ test "the group line fits 60 and 120 columns in every language" {
         try t.expect(theme.width(line) <= cols);
         try t.expectEqual(open, mem.find(u8, line, text.expand) == null);
     };
+}
+
+test "localized activity keeps the failure count ahead of the expansion hint on narrow screens" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const blocks = try testRun(a, &.{ .{ .ok, 0 }, .{ .ok, 0 }, .{ .failed, 2 } });
+    blocks[0].cmd = "cat src/main.zig";
+    blocks[1].cmd = "gh pr create";
+    try blocks[1].doc.append(a, "https://github.com/org/repo/pull/60\n");
+    blocks[2].cmd = "pytest";
+    foldGroups(blocks, false, .committed);
+    for ([_]struct { m.Language, []const u8 }{
+        .{ .en, "● Created PR #60, read 1 file, ran tests · 1 failed" },
+        .{ .@"zh-TW", "● 建立了 PR #60，讀取了 1 個檔案，執行了測試 · 1 個失敗" },
+        .{ .@"zh-CN", "● 创建了 PR #60，读取了 1 个文件，执行了测试 · 1 条失败" },
+    }) |case| {
+        const c: Ctx = .{ .gpa = a, .a = a, .pal = theme.palette(.main), .lang = case[0] };
+        const text = i18n.of(c.lang).activity;
+        const wide = (try render(a, &blocks[0], c, 120))[0];
+        try t.expectEqualStrings(try a.print("{s} ({s})", .{ case[1], text.expand }), wide);
+        try t.expectEqualStrings(case[1], (try render(a, &blocks[0], c, 60))[0]);
+        const narrow = (try render(a, &blocks[0], c, 36))[0];
+        try t.expect(theme.width(narrow) <= 36);
+        try t.expect(mem.endsWith(u8, narrow, try a.print("… · {s}", .{try counted(a, text.failed, 1)})));
+    }
 }
 
 test "the Ctrl+O view shows the literal command under a title that cuts or rewrites it" {

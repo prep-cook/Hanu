@@ -30,7 +30,8 @@ pub const Group = struct {
     role: enum { none, head, member, hidden } = .none,
     /// The group's last block: its rows end with the gap.
     last: bool = false,
-    // The head's line.
+    /// Borrowed from foldGroups until paint, never across view updates.
+    run: []const Block = &.{},
     calls: usize = 0,
     failed: usize = 0,
     /// Until text or the turn's end flushes it; an open group never commits.
@@ -81,6 +82,8 @@ pub const Block = struct {
     group: Group = .{},
     /// Ends its group: the turn that ran it has ended.
     sealed: bool = false,
+    /// Complete turn-file count on the turn's last call only.
+    edited: usize = 0,
     stop: Stop = .stopped,
     state: m.CallState = .queued,
     log_incomplete: bool = false,

@@ -2198,6 +2198,23 @@ fn runCall(view: *View, id: []const u8, cmd: []const u8, code: ?u8, out: []const
     try projection.update(view, .{ .tool_summary = .{ .id = id, .output = out, .code = code, .failed = code != 0, .bytes = out.len, .ms = 5 } });
 }
 
+test "Bash chains report only the whole call's exit status" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try runCall(&view, "a", "git push || true", 0, "fatal: push rejected\n");
+    try runCall(&view, "b", "gh pr create || echo https://github.com/o/r/pull/7", 0, "https://github.com/o/r/pull/7\n");
+    try runCall(&view, "c", "pytest && false", 1, "");
+    try projection.update(&view, .{ .published = @fromBackingInt(1) });
+    try projection.update(&view, .{ .status = .idle });
+    const rows = try committedRows(ar.allocator(), &view, 100);
+    try t.expectEqualStrings("● Ran 3 shell commands · 1 failed (ctrl+o to expand)", rows[0]);
+    try t.expectEqualStrings("  ⎿  $ pytest && false · exit 1", rows[1]);
+}
+
 test "calls with no text between them fold into one line; thinking stays inside, text and a user message flush it" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -2219,9 +2236,9 @@ test "calls with no text between them fold into one line; thinking stays inside,
     try t.expect(rowOf(before, "Thought") != null and rowOf(before, "Bash") == null and rowOf(before, "Ran") == null);
     try t.expect(!transcript.committing(&view));
     try projection.update(&view, .{ .text = "Built with one error." });
-    const rows = try committedRows(a, &view, 60);
+    const rows = try committedRows(a, &view, 100);
     const want = [_][]const u8{
-        "● Ran 3 shell commands · 1 failed (ctrl+o to expand)",
+        "● Searched 1 time, ran 2 shell commands · 1 failed (ctrl+o to expand)",
         "  ⎿  $ make · exit 2",
         "     … +2 earlier lines (ctrl+o to expand)",
         "     e3",
@@ -2418,6 +2435,32 @@ fn liveRows(a: A, view: *View, win: v.Window, tick: i64) ![]const []const u8 {
     const out = try a.alloc([]const u8, n);
     for (out, win.height - n..) |*line, y| line.* = try rowText(a, win, @intCast(y));
     return out;
+}
+
+test "unpublished Bash group counts the same relative path in two explicit working directories" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    try projection.update(&view, .{ .cwd = "/repo" });
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    const calls = [_]m.Call{
+        .{ .call_id = "a", .args = .{ .command = "cat README", .cwd = "one" } },
+        .{ .call_id = "b", .args = .{ .command = "cat README", .cwd = "/two" } },
+    };
+    try projection.update(&view, .{ .tool_call = calls[1] }); // Out-of-order preview.
+    for (calls) |call| {
+        try projection.update(&view, .{ .tool_call = call });
+        try projection.update(&view, .{ .tool_started = call.call_id });
+        try projection.update(&view, .{ .tool_summary = .{ .id = call.call_id, .output = "", .code = 0, .failed = false, .bytes = 0, .ms = 5 } });
+    }
+    try projection.update(&view, .{ .text = "Done." });
+    const rows = try liveRows(a, &view, try testWindow(a, 60, 8), 1000);
+    try t.expectEqualStrings("● Read 2 files (ctrl+o to expand)", rows[0]);
+    try t.expectEqualStrings("/repo/one", view.callAt(0).base);
+    try t.expectEqualStrings("/two", view.callAt(1).base);
 }
 
 test "a lone call waits for a boundary, so a call in the next batch joins its group after a repaint" {
@@ -2912,4 +2955,28 @@ test "popup, picker, Ctrl+O viewer and dock share hints, selection and header" {
         };
     }
     try t.expectEqual(2, found);
+}
+
+test "only the final group reports edits from a complete turn files record" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    for ([_]bool{ false, true }, 1..) |truncated, n| {
+        try projection.update(&view, .{ .status = .{ .working = .{} } });
+        try runCall(&view, "a", "cat main", 0, "ok");
+        try runCall(&view, "b", "head main", 0, "ok");
+        try projection.update(&view, .{ .answer = "Changing it." });
+        try runCall(&view, "c", "touch x y z", 0, "");
+        try runCall(&view, "d", "npm test", 0, "ok");
+        try projection.update(&view, .{ .answer = "Done." });
+        try projection.update(&view, .{ .status = .{ .done = .{} } });
+        try projection.appendFiles(&view, .{ .head = @fromBackingInt(n), .truncated = truncated, .files = &.{.{ .path = "main", .status = .M }} });
+        const rows = try committedRows(a, &view, 100);
+        try t.expectEqualStrings("● Read 1 file (ctrl+o to expand)", rows[0]);
+        const last = rowOf(rows, "ran 1 shell command") orelse return error.MissingGroup;
+        try t.expectEqualStrings(if (truncated) "● Ran tests, ran 1 shell command (ctrl+o to expand)" else "● Edited 1 file, ran tests, ran 1 shell command (ctrl+o to expand)", rows[last]);
+    }
 }

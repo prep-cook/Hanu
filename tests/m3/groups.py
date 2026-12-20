@@ -1,12 +1,13 @@
 """Three Bash calls in one turn fold into one group line; a failing call keeps its tail."""
-import pathlib, re, sys
+import pathlib, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, Terminal, answer, complete, setup, tool, wait
+from fixture import Lab, Terminal, answer, complete, project, setup, tool, wait
 
 
 def main():
     setup()
-    calls = [tool('one', 'echo GROUP-ONE'), tool('two', 'echo GROUP-TWO; exit 3'), tool('three', 'echo GROUP-THREE')]
+    (project / 'sample').write_text('GROUP-ONE\nGROUP-THREE\n')
+    calls = [tool('one', 'cat sample | head -1'), tool('two', 'echo GROUP-TWO; exit 3'), tool('three', 'grep THREE sample')]
 
     def reply(body, i, conn):
         if i == 1:
@@ -18,7 +19,7 @@ def main():
         wait(lambda: term.pump(.05) or any('GROUP DONE' in row for row in term.screen.history()), 'answer committed', 10)
         rows = term.screen.history()
         heads = [row for row in rows if row.startswith('● ')]
-        assert heads == ['● Ran 3 shell commands · 1 failed (ctrl+o to expand)'], '\n'.join(rows)
+        assert heads == ['● Searched 1 time, ran 2 shell commands · 1 failed (ctrl+o to expand)'], '\n'.join(rows)
         failing = rows.index(heads[0]) + 1
         assert rows[failing] == '  ⎿  $ echo GROUP-TWO; exit 3 · exit 3', rows[failing]
         assert rows[failing + 1] == '     GROUP-TWO', rows[failing + 1]
