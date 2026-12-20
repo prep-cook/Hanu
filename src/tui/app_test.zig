@@ -12,6 +12,7 @@ const Region = @import("region.zig");
 const Index = @import("panel/sessions_scan.zig");
 const Sessions = @import("panel/sessions.zig");
 const i18n = @import("i18n.zig");
+const Settings = @import("panel/settings.zig");
 const Usage = @import("panel/usage.zig");
 const kit = @import("ui.zig");
 const Io = std.Io;
@@ -3123,12 +3124,13 @@ test "the slash popup opens upward on the composer rule, capped at rows - 6; the
     // A narrower filter shrinks it to its rows.
     try s.editor.set(s.a, "/co");
     try chrome.render(&s.view, a, win, &s.editor);
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 7), "View "));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 8), "❯ /context"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 9), "  /compact"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /cost"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /copy"));
-    try t.expectEqual(7, s.view.ui.live_top);
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 6), "View "));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 7), "❯ /context"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 8), "  /compact"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 9), "  /cost"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /copy"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /config"));
+    try t.expectEqual(6, s.view.ui.live_top);
 }
 
 test "/resume: Ctrl+B takes the branch the launch directory is on now, not the one it was launched on" {
@@ -3485,7 +3487,7 @@ test "Session keeps separate usage rows for restored and newly published models"
     try t.expectEqual(26, rows[1].cost);
 }
 
-test "/cost opens /usage as a bottom panel; Stats reads every project's sessions on a worker and counts a corrupt one" {
+test "/cost opens /usage full-window; Stats reads every project's sessions on a worker and counts a corrupt one" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -3528,16 +3530,9 @@ test "/cost opens /usage as a bottom panel; Stats reads every project's sessions
     r.observer = Worker.observer(&s);
     try projection.update(&s.view, .{ .budget = (m.Budget{}).measured(.{ .input = 41_200, .cached = 30_500, .output = 3_100, .cost_microusd = 420_000 }) });
     try s.decoder.feed(&s, "/cost\r");
-    try t.expect(s.overlay != null and s.overlay.? == .usage and Frame.panel(&s) != null);
-    try s.usage_load.await(t.io);
-    const st = s.overlay.?.usage.stats.?;
-    const all = st.summary(.all);
-    try t.expectEqual(3, all.sessions);
-    try t.expectEqual(1, st.unreadable);
-    try t.expectEqual(3_000_000, all.totals.cost_microusd);
-    try t.expectEqual(2, all.models.len);
-    try t.expectEqual(2000, all.models[0].totals.input);
-
+    try t.expect(s.overlay != null and s.overlay.? == .settings and Frame.fullWindow(&s));
+    try t.expect(s.stats_load.token.load(.acquire) == null);
+    try t.expect(s.overlay.?.settings.stats.state == .idle);
     var venv = std.process.Environ.Map.init(a);
     var out = Io.Writer.Allocating.init(a);
     var vx = try v.init(t.io, t.allocator, &venv, .{});
@@ -3555,14 +3550,24 @@ test "/cost opens /usage as a bottom panel; Stats reads every project's sessions
         }
     };
     try Frame.paint(&s, a, &out.writer, 30, 120, null);
-    try t.expect(!vx.state.alt_screen and !vx.state.mouse);
+    try t.expect(vx.state.alt_screen and vx.state.mouse);
     const session = try Screen.text(a, vx.window());
-    try t.expect(std.mem.find(u8, session, kit.glyph.edge ++ kit.glyph.edge) != null);
-    try t.expect(std.mem.find(u8, session, "  Session · Agents · Stats") != null);
+    try t.expect(std.mem.find(u8, session, "  Status · Config · Usage · Stats") != null);
     // The meter's own numbers.
     try t.expect(std.mem.find(u8, session, "cost $0.42 · cache hit 74% · 1 request") != null);
-    try s.decoder.feed(&s, "\t\t");
-    try s.agents_load.await(t.io);
+    try s.decoder.feed(&s, "\t");
+    try s.stats_load.await(t.io);
+    const st = s.overlay.?.settings.stats.state.ready;
+    const all = st.summary(.all);
+    try t.expectEqual(3, all.sessions);
+    try t.expectEqual(1, st.unreadable);
+    try t.expectEqual(3_000_000, all.totals.cost_microusd);
+    try t.expectEqual(2, all.models.len);
+    try t.expectEqual(2000, all.models[0].totals.input);
+
+    try s.decoder.feed(&s, "\t\x1b[Zr");
+    try t.expect(s.overlay.?.settings.stats.state.ready == st);
+    try t.expect(s.stats_load.token.load(.acquire) == null);
     try Frame.paint(&s, a, &out.writer, 30, 120, null);
     const stats = try Screen.text(a, vx.window());
     try t.expect(std.mem.find(u8, stats, "sessions 3 · active days 1 · total $3.00*") != null);
@@ -3602,9 +3607,9 @@ test "/usage Stats counts a fork prefix once and reopens from the private disk c
     defer Worker.stop(&s);
     s.cache_dir = cache;
     for ([_]usize{ 2, 0 }) |opens| {
-        try s.decoder.feed(&s, "/usage\r");
-        try s.usage_load.await(t.io);
-        const st = s.overlay.?.usage.stats.?;
+        try s.decoder.feed(&s, "/usage\r\t");
+        try s.stats_load.await(t.io);
+        const st = s.overlay.?.settings.stats.state.ready;
         const all = st.summary(.all);
         try t.expectEqual(0, st.unreadable);
         try t.expectEqual(2, all.sessions);
@@ -3632,13 +3637,13 @@ test "closing /usage cancels and joins the Stats read" {
     defer s.view.deinit();
     defer Worker.stop(&s);
     r.observer = Worker.observer(&s);
-    try s.decoder.feed(&s, "/usage\r");
+    try s.decoder.feed(&s, "/usage\r\t");
     // The read may already be done on a fast machine; closing must leave none running.
     try t.expect(s.overlay != null);
     try s.decoder.feed(&s, "q");
     try t.expect(s.overlay == null);
     // Joined: no read outlives the panel.
-    try t.expect(s.usage_load.token.load(.acquire) == null);
+    try t.expect(s.stats_load.token.load(.acquire) == null);
 }
 
 test "/usage Agents reads this session's ledger on a worker; r reads again; closing cancels the read" {
@@ -3661,10 +3666,10 @@ test "/usage Agents reads this session's ledger on a worker; r reads again; clos
     try s.decoder.feed(&s, "/usage\r");
     // The Session tab reads no ledger.
     try t.expect(s.agents_load.token.load(.acquire) == null);
-    try s.decoder.feed(&s, "\t");
+    try s.decoder.feed(&s, "]");
     try s.agents_load.await(t.io);
-    const u = &s.overlay.?.usage;
-    try t.expect(u.tab == .agents and u.agents != null);
+    const u = &s.overlay.?.settings.usage;
+    try t.expect(u.mode == .agents and u.agents != null);
     try t.expectEqual(1, u.agents.?.sum.entries.items.len);
     try t.expectEqual(@as(?u64, 81_200), u.agents.?.sum.own);
     // A second worker appears; `r` reads the ledger again. The read may finish
@@ -3672,7 +3677,7 @@ test "/usage Agents reads this session's ledger on a worker; r reads again; clos
     try rt.ledger.write(t.io, r.ledger_path, .{ .schema = 1, .parent_run = &r.run_id, .child_run = "77c0a200000000000000000000000000", .session_id = "child2", .launch_path = "/", .model = "gpt-6.2-sol", .effort = "high", .started_ms = 3, .updated_ms = 4, .state = .exited, .turns = 1, .input = 1, .cached = 0, .output = 1, .cost_microusd = 1_000, .estimated = false, .children_cost_microusd = 0 });
     try s.decoder.feed(&s, "r");
     try s.agents_load.await(t.io);
-    try t.expectEqual(2, s.overlay.?.usage.agents.?.sum.entries.items.len);
+    try t.expectEqual(2, s.overlay.?.settings.usage.agents.?.sum.entries.items.len);
     try s.decoder.feed(&s, "q");
     try t.expect(s.overlay == null);
     // Joined: no read outlives the panel.
@@ -3694,14 +3699,14 @@ test "an inspect report that replaces /usage cancels and joins its readers first
     defer s.view.deinit();
     defer Worker.stop(&s);
     r.observer = Worker.observer(&s);
-    try s.decoder.feed(&s, "/usage\r\t");
+    try s.decoder.feed(&s, "/usage\r]\t");
     // The readers scan an empty sessions root and may already be done here, so
     // only the panel is a precondition; the replacement must leave none running.
-    try t.expect(s.overlay != null and s.overlay.? == .usage);
+    try t.expect(s.overlay != null and s.overlay.? == .settings);
     // /context submitted during a turn answers while the panel is open.
     try Worker.observe(&s, .{ .inspect = .context });
     try t.expect(s.overlay != null and s.overlay.? == .context);
-    try t.expect(s.usage_load.token.load(.acquire) == null and s.agents_load.token.load(.acquire) == null);
+    try t.expect(s.stats_load.token.load(.acquire) == null and s.agents_load.token.load(.acquire) == null);
 }
 
 test "an Agents refresh asked before an inspect report replaced /usage starts no reader" {
@@ -3720,10 +3725,25 @@ test "an Agents refresh asked before an inspect report replaced /usage starts no
     defer Worker.stop(&s);
     r.observer = Worker.observer(&s);
     try s.decoder.feed(&s, "/usage\r");
+    const opening = s.opened.load(.monotonic);
     try Worker.observe(&s, .{ .inspect = .context });
     // The key that asked for the refresh was read before the report landed.
-    PanelIO.readAgents(&s);
+    PanelIO.readAgents(&s, opening);
     try t.expect(s.overlay.? == .context and s.agents_load.token.load(.acquire) == null);
+    try PanelIO.openSettings(&s, .status);
+    PanelIO.readAgents(&s, opening);
+    PanelIO.readStats(&s, opening);
+    try t.expect(s.stats_load.token.load(.acquire) == null and s.agents_load.token.load(.acquire) == null);
+    try s.decoder.feed(&s, "\x1b[");
+    try s.decoder.feed(&s, "Z");
+    try s.stats_load.await(t.io);
+    try t.expect(s.overlay.?.settings.tab == .stats);
+    try s.decoder.feed(&s, "\t\x1b[9;2u");
+    try t.expect(s.overlay.?.settings.tab == .stats);
+    try s.decoder.feed(&s, "\x1b[200~q");
+    s.closeOverlay();
+    try s.decoder.feed(&s, "lost\x1b[201~");
+    try t.expectEqualStrings("", s.editor.bytes.items);
 }
 
 test "an inspect report that fails to build leaves /usage and its reads running" {
@@ -3741,7 +3761,7 @@ test "an inspect report that fails to build leaves /usage and its reads running"
     defer s.view.deinit();
     defer Worker.stop(&s);
     r.observer = Worker.observer(&s);
-    try s.decoder.feed(&s, "/usage\r");
+    try s.decoder.feed(&s, "/usage\r\t");
     // /context cannot be built: the head names no node.
     const head = r.session.meta.head;
     r.session.meta.head = @fromBackingInt(999);
@@ -3749,9 +3769,9 @@ test "an inspect report that fails to build leaves /usage and its reads running"
     r.session.meta.head = head;
     try t.expectError(error.InvalidNode, failed);
     // The read may already be done; that it still delivers its stats shows nothing cancelled it.
-    try t.expect(s.overlay.? == .usage);
-    try s.usage_load.await(t.io);
-    try t.expect(s.overlay.?.usage.stats != null);
+    try t.expect(s.overlay.? == .settings);
+    try s.stats_load.await(t.io);
+    try t.expect(s.overlay.?.settings.stats.state == .ready);
 }
 
 test "an inspect report wakes the loop so the new overlay paints at once" {
@@ -3952,4 +3972,35 @@ test "Observer messages leave View.ui untouched until the TTY consumes invalidat
     try s.view.syncUi();
     try t.expect(s.view.ui.fold == .committed and s.view.ui.commit.block == 0 and s.view.ui.shift == 0);
     try t.expect(!s.view.ui.thinking);
+}
+
+test "settings entry is local, preserves a draft and never completes on backtab" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    try s.editor.remember(s.a, "previous");
+    try s.decoder.feed(&s, "/co\x1b[Z");
+    try t.expectEqualStrings("/co", s.editor.bytes.items);
+    s.editor.clear(s.a);
+    for ([_][]const u8{ "/status", "/config", "/usage", "/cost" }, [_]Settings.Tab{ .status, .config, .usage, .usage }) |line, tab| {
+        try s.decoder.feed(&s, line);
+        try s.decoder.feed(&s, "\r");
+        try t.expectEqualStrings("", s.editor.bytes.items);
+        try t.expectEqual(tab, s.overlay.?.settings.tab);
+        try t.expect(s.overlay.?.settings.stats.state == .idle and s.stats_load.token.load(.acquire) == null);
+        try s.decoder.feed(&s, "\x1b[200~discard\x1b[201~\x0f\x14\x10\x12\x13\x1b");
+        try s.decoder.expire(&s);
+        try t.expect(s.overlay == null);
+        try t.expectEqual(1, s.editor.history.items.len);
+    }
+    try s.editor.set(s.a, "draft 保留");
+    const cursor = s.editor.cursor;
+    try PanelIO.openSettings(&s, .status);
+    try s.decoder.feed(&s, "\t\x1b[200~q\x1b[201~q");
+    try t.expectEqualStrings("draft 保留", s.editor.bytes.items);
+    try t.expectEqual(cursor, s.editor.cursor);
+    s.editor.clear(s.a);
+    try s.decoder.feed(&s, "/co\t");
+    try t.expectEqualStrings("/context", s.editor.bytes.items);
 }

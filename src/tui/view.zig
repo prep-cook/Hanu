@@ -52,6 +52,9 @@ feedback_id: usize = 0,
 home_dir: []const u8 = "",
 role: m.Role = .agent,
 version: []const u8 = "",
+selection_info: @import("panel/status.zig").Data = .{},
+session_id: []const u8 = "",
+session_name: Bytes = .empty,
 model: []const u8,
 usage_rows: std.ArrayList(UsageRow) = .empty,
 effort: []const u8,
@@ -181,6 +184,7 @@ pub const Asked = @FieldType(rt.Command, "bg");
 pub fn deinit(s: *View) void {
     s.clearHistory();
     s.ui.link_pool.deinit(s.a);
+    s.session_name.deinit(s.a);
     s.feedback.deinit(s.a);
     s.blocks.deinit(s.a);
     s.calls.deinit(s.a);

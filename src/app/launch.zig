@@ -9,6 +9,29 @@ const output = @import("output.zig");
 
 const startup = @import("startup_log.zig");
 
+fn providerName(cfg: config.Config) []const u8 {
+    return switch (cfg.api) {
+        .responses => "Responses",
+        .messages => "Messages",
+        .chat_completions => |profile| switch (profile) {
+            .deepseek => "DeepSeek",
+            .glm => "GLM",
+            .kimi => "Kimi",
+        },
+    };
+}
+
+/// Format the resolved selection for display without taking the key value.
+pub fn selection(a: std.mem.Allocator, cfg: config.Config, source: config.auth.Source) !struct { provider: []const u8, key_source: []const u8 } {
+    const name = providerName(cfg);
+    const label: []const u8 = switch (source) {
+        .none => "none",
+        .env => |variable| try a.print("env {f}", .{output.safe(variable)}),
+        .saved => try a.print("saved ({s})", .{name}),
+    };
+    return .{ .provider = name, .key_source = label };
+}
+
 pub fn enter(init: std.process.Init, parsed: cli.Args, path: []const u8, out: *std.Io.Writer) !?u8 {
     const arena = init.arena.allocator();
     // Everything below (config, prompt, sessions, bash) starts from this directory.
@@ -194,7 +217,23 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
     if (has_tui and interactive) {
         const cache_dir = try cfg.openCacheDir(init.io);
         defer if (cache_dir) |cache| cache.close(init.io);
+        const display = try selection(arena, cfg, credential.source);
+        const settings = try arena.alloc(@import("tui").Setting, config.keys.len);
+        var sources: std.ArrayList([]const u8) = .empty;
+        for (config.keys, cfg.settings.sources, settings) |key_info, winner, *row| {
+            row.* = .{ .key = key_info.name, .source = @tagName(winner) };
+            for (sources.items) |seen| {
+                if (std.mem.eql(u8, seen, row.source)) break;
+            } else try sources.append(arena, row.source);
+        }
         const code = try @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{
+            .status = .{
+                .provider = display.provider,
+                .key_source = display.key_source,
+                .servers = try config.mcp.summary(arena, cfg.settings.mcp_servers),
+                .sources = try std.mem.join(arena, ", ", sources.items),
+                .settings = settings,
+            },
             .theme = cfg.settings.theme,
             .language = cfg.settings.language.?,
             .started = &launch.started,

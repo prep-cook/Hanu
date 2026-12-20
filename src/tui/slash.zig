@@ -42,6 +42,8 @@ pub const registry = [_]Command{
     .{ .name = "/cost", .group = .view },
     .{ .name = "/logs", .group = .view },
     .{ .name = "/copy", .group = .view, .args = .optional, .usage = "[code|bash]", .subs = &.{ "code", "bash" } },
+    .{ .name = "/status", .group = .view },
+    .{ .name = "/config", .group = .view },
     .{ .name = "/pager", .group = .view, .args = .optional, .usage = "[bg-ID]" },
     .{ .name = "/image", .group = .view, .args = .required, .usage = "PATH" },
     .{ .name = "/bg", .group = .view, .args = .optional, .usage = "[ls|cancel ID|cancel all]", .subs = &.{ "ls", "cancel ", "cancel all" } },
@@ -213,8 +215,8 @@ test "the popup filters by prefix, wraps its selection and never selects a heade
     p.move("/", true);
     try t.expect(p.active("/co", false));
     try t.expectEqualStrings("/context", p.selection("/co").?.name);
-    try t.expectEqual(4, Popup.count("/co"));
-    try t.expectEqual(5, Popup.rows("/co"));
+    try t.expectEqual(5, Popup.count("/co"));
+    try t.expectEqual(6, Popup.rows("/co"));
     for ([_][]const u8{ "", "x", "/theme ", "/a\nb", "/nothing" }) |draft| try t.expect(!p.active(draft, false));
     // The session commands: /re still completes to /rewind first.
     try t.expectEqual(Group.session, find("/resume").?.group);
@@ -349,4 +351,12 @@ test "the popup fits 60 and 120 columns in every language, cutting descriptions 
     };
     // The longest descriptions are cut at 60 columns.
     try t.expect(cut != 0);
+}
+
+test "settings entries leave command prefixes unambiguous" {
+    const t = std.testing;
+    const p: Popup = .{};
+    try t.expect(find("/status") != null and find("/config") != null);
+    try t.expect(find("/stats") == null);
+    try t.expectEqualStrings("/compact", p.selection("/com").?.name);
 }

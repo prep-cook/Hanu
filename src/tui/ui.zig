@@ -22,6 +22,7 @@ pub const glyph = struct {
     pub const ok = "✓";
     /// A pending todo item.
     pub const pending = "·";
+    pub const heat = [_][]const u8{ pending, "░", "▒", "▓", "█" };
     /// One cell of a progress bar.
     pub const bar = "━";
     /// The thought rail and the queued inputs above the newest one.
@@ -394,6 +395,11 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         .{ "panel/sessions.zig", @embedFile("panel/sessions.zig") },
         .{ "panel/sessions_scan.zig", @embedFile("panel/sessions_scan.zig") },
         .{ "panel/text_viewer.zig", @embedFile("panel/text_viewer.zig") },
+        .{ "panel/config.zig", @embedFile("panel/config.zig") },
+        .{ "panel/report.zig", @embedFile("panel/report.zig") },
+        .{ "panel/settings.zig", @embedFile("panel/settings.zig") },
+        .{ "panel/stats.zig", @embedFile("panel/stats.zig") },
+        .{ "panel/status.zig", @embedFile("panel/status.zig") },
         .{ "panel/usage.zig", @embedFile("panel/usage.zig") },
         .{ "panel_io.zig", @embedFile("panel_io.zig") },
         .{ "projection.zig", @embedFile("projection.zig") },
@@ -411,6 +417,7 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
     const allowed = [_]struct { []const u8, []const u8 }{};
     var bad: usize = 0;
     inline for (files) |file| {
+        try std.testing.expect(std.mem.find(u8, file[1], "\u{273b}") == null);
         var lines = std.mem.splitScalar(u8, file[1], '\n');
         var in_test = false;
         var n: usize = 0;

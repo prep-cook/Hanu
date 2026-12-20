@@ -64,10 +64,9 @@ pub fn Frame(comptime App: type) type {
             return .{ .screen = screen, .width = cols, .height = rows, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
         }
 
-        /// The /resume list and /usage, drawn as a bottom panel on the primary
+        /// The /resume list, drawn as a bottom panel on the primary
         /// screen; the /resume preview takes the alternate screen like the other overlays.
         pub fn panel(s: *App) ?*overlays.Overlay {
-            if (s.overlay) |*o| if (o.* == .usage) return o;
             const list = PanelIO.sessionList(s) orelse return null;
             return if (list.mode == .preview) null else &s.overlay.?;
         }

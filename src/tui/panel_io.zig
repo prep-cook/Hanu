@@ -12,6 +12,7 @@ const overlays = @import("panel/overlays.zig");
 const Index = @import("panel/sessions_scan.zig");
 const Sessions = @import("panel/sessions.zig");
 const Usage = @import("panel/usage.zig");
+const Settings = @import("panel/settings.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
 
@@ -57,21 +58,15 @@ pub fn PanelIO(comptime App: type) type {
             list.index.live(list.arena.allocator(), git.git_branch, git.git_common_dir) catch {};
         }
 
-        /// Open on Session immediately; cancel and join the old readers before replacement.
-        pub fn openUsage(s: *App) !void {
-            // Held from install to spawn: no report replaces the panel in between.
+        pub fn openSettings(s: *App, tab: Settings.Tab) !void {
             s.readers.lockUncancelable(s.io);
             defer s.readers.unlock(s.io);
-            s.usage_load.cancel(s.io);
+            s.stats_load.cancel(s.io);
             s.agents_load.cancel(s.io);
-            {
-                try s.view.mutex.lock(s.io);
-                defer s.view.mutex.unlock(s.io);
-                s.closeOverlay();
-                s.overlay = .{ .usage = .{} };
-            }
-            const now = Io.Clock.real.now(s.io).toMilliseconds();
-            s.usage_load.concurrent(s.io, loadUsage, .{ s, now }) catch deliver(s, @as(?*rt.stats.Snapshot, null));
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            s.closeOverlay();
+            s.overlay = .{ .settings = .{ .tab = tab } };
         }
 
         /// Under readers. Build the replacement first so failure preserves the open panel.
@@ -85,7 +80,7 @@ pub fn PanelIO(comptime App: type) type {
                 };
             };
             errdefer next.deinit(s.a);
-            s.usage_load.cancel(s.io);
+            s.stats_load.cancel(s.io);
             s.agents_load.cancel(s.io);
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
@@ -94,36 +89,44 @@ pub fn PanelIO(comptime App: type) type {
             s.overlay = next;
         }
 
-        fn usageOpen(s: *App) bool {
+        fn settingsOpen(s: *App, opening: u64) bool {
             s.view.mutex.lockUncancelable(s.io);
             defer s.view.mutex.unlock(s.io);
-            return if (s.overlay) |*o| o.* == .usage else false;
+            return s.opened.load(.monotonic) == opening and s.overlay != null and s.overlay.? == .settings;
         }
 
-        /// Cancel and join the /usage readers. Never under view.mutex: a reader
+        /// Cancel and join the settings readers. Never under view.mutex: a reader
         /// takes it to deliver.
         pub fn stopReaders(s: *App) void {
             s.readers.lockUncancelable(s.io);
             defer s.readers.unlock(s.io);
-            s.usage_load.cancel(s.io);
+            s.stats_load.cancel(s.io);
             s.agents_load.cancel(s.io);
         }
 
-        /// Hand a reader's result, Stats or Agents, to the open /usage panel, which
+        /// Hand a reader's result, Stats or Agents, to the open settings panel, which
         /// takes it; dropped when the panel closed.
-        fn deliver(s: *App, result: anytype) void {
+        fn deliver(s: *App, opening: u64, result: anytype) void {
             s.view.mutex.lockUncancelable(s.io);
             defer s.view.mutex.unlock(s.io);
             const o = if (s.overlay) |*o| o else null;
-            if (o == null or o.?.* != .usage) {
+            if (s.opened.load(.monotonic) != opening or o == null or o.?.* != .settings) {
                 if (result) |done| done.destroy();
                 return;
             }
-            const u = &o.?.usage;
-            if (@TypeOf(result) == ?*rt.stats.Snapshot) u.loaded(result) else u.agentsLoaded(result);
+            const u = &o.?.settings;
+            if (@TypeOf(result) == ?*rt.stats.Snapshot) u.stats.loaded(result) else u.usage.agentsLoaded(result);
         }
 
-        fn loadUsage(s: *App, now: i64) void {
+        pub fn readStats(s: *App, opening: u64) void {
+            s.readers.lockUncancelable(s.io);
+            defer s.readers.unlock(s.io);
+            if (!settingsOpen(s, opening)) return;
+            const now = Io.Clock.real.now(s.io).toMilliseconds();
+            s.stats_load.concurrent(s.io, loadStats, .{ s, opening, now }) catch deliver(s, opening, @as(?*rt.stats.Snapshot, null));
+        }
+
+        fn loadStats(s: *App, opening: u64, now: i64) void {
             const st = blk: {
                 const root = sessionsRoot(s) catch |err| switch (err) {
                     error.Canceled => return,
@@ -135,26 +138,26 @@ pub fn PanelIO(comptime App: type) type {
                     else => null,
                 };
             };
-            deliver(s, st);
+            deliver(s, opening, st);
             s.wake();
         }
 
-        /// Agents tab or refresh: cancel and join the old read outside view.mutex.
-        pub fn readAgents(s: *App) void {
+        /// Agents view or refresh: cancel and join the old read outside view.mutex.
+        pub fn readAgents(s: *App, opening: u64) void {
             s.readers.lockUncancelable(s.io);
             defer s.readers.unlock(s.io);
             // A report may have replaced the panel since the key asked.
-            if (!usageOpen(s)) return;
+            if (!settingsOpen(s, opening)) return;
             s.agents_load.cancel(s.io);
-            s.agents_load.concurrent(s.io, loadAgents, .{s}) catch deliver(s, @as(?*Usage.Agents, null));
+            s.agents_load.concurrent(s.io, loadAgents, .{ s, opening }) catch deliver(s, opening, @as(?*Usage.Agents, null));
         }
 
-        fn loadAgents(s: *App) void {
+        fn loadAgents(s: *App, opening: u64) void {
             const ag = Usage.Agents.load(s.a, s.io, s.engine.sessionDir()) catch |err| switch (err) {
                 error.Canceled => return,
                 else => null,
             };
-            deliver(s, ag);
+            deliver(s, opening, ag);
             s.wake();
         }
 

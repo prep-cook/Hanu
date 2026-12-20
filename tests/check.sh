@@ -48,6 +48,10 @@ pinned=$(unset HANU_M3_IMAGE; tests/m3/container.sh --print-image)
 zig fmt --check build.zig build.zig.zon src tests/fixup
 "$python" -IB - <<'PY'
 import ast, pathlib, subprocess
+for root in ('src', 'tests'):
+    for path in pathlib.Path(root).rglob('*'):
+        if path.is_file() and chr(0x273b).encode() in path.read_bytes():
+            raise SystemExit(f'{path}: forbidden glyph U+273B')
 for path in sorted(pathlib.Path('tests').rglob('*')):
     if path.suffix == '.py':
         ast.parse(path.read_bytes(), filename=str(path))
@@ -165,6 +169,7 @@ else
     m3 "$tui" fork.py
     m3 "$tui" progress.py
     m3 "$tui" language.py
+    m3 "$tui" settings.py
     m3 "$tui" groups.py
 fi
 
