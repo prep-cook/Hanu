@@ -2437,6 +2437,32 @@ fn liveRows(a: A, view: *View, win: v.Window, tick: i64) ![]const []const u8 {
     return out;
 }
 
+test "unpublished Bash group counts the same relative path in two explicit working directories" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    try projection.update(&view, .{ .cwd = "/repo" });
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    const calls = [_]m.Call{
+        .{ .call_id = "a", .args = .{ .command = "cat README", .cwd = "one" } },
+        .{ .call_id = "b", .args = .{ .command = "cat README", .cwd = "/two" } },
+    };
+    try projection.update(&view, .{ .tool_call = calls[1] }); // Out-of-order preview.
+    for (calls) |call| {
+        try projection.update(&view, .{ .tool_call = call });
+        try projection.update(&view, .{ .tool_started = call.call_id });
+        try projection.update(&view, .{ .tool_summary = .{ .id = call.call_id, .output = "", .code = 0, .failed = false, .bytes = 0, .ms = 5 } });
+    }
+    try projection.update(&view, .{ .text = "Done." });
+    const rows = try liveRows(a, &view, try testWindow(a, 60, 8), 1000);
+    try t.expectEqualStrings("● Read 2 files (ctrl+o to expand)", rows[0]);
+    try t.expectEqualStrings("/repo/one", view.callAt(0).base);
+    try t.expectEqualStrings("/two", view.callAt(1).base);
+}
+
 test "a lone call waits for a boundary, so a call in the next batch joins its group after a repaint" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);

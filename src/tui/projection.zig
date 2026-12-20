@@ -111,10 +111,17 @@ fn plan(s: *View, c: m.Call) !*Block {
         s.a.free(b.cmd);
         b.cmd = cmd;
         b.cmd_doc.reset();
-        // An override or a preceding tool in the same batch can make the
-        // execution directory unknowable. Never rebase a historical command.
-        if (c.args.cwd == null and b.ordinal == s.batch_start + 1 and b.base.len == 0)
-            b.base = try s.a.dupe(u8, s.cwd.items);
+    }
+    // A reordered preview can lose its base even when the command is unchanged.
+    // The execution record supplies the definitive directory at publication.
+    if (c.args.cwd) |cwd| {
+        const path = std.Io.Dir.path;
+        const base = if (path.isAbsolute(cwd)) try s.a.dupe(u8, cwd) else try path.join(s.a, &.{ s.cwd.items, cwd });
+        s.a.free(b.base);
+        b.base = base;
+        b.preview_cols = null;
+    } else if (b.ordinal == s.batch_start + 1 and b.base.len == 0) {
+        b.base = try s.a.dupe(u8, s.cwd.items);
     }
     b.timeout = c.args.timeout_s;
     return b;

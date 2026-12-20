@@ -103,7 +103,7 @@ fn prNumber(output: Str) ?usize {
 }
 
 fn classify(a: A, cmd: Str, output: Str, ok: bool) !Action {
-    var words = Words{ .rest = mem.trimStart(u8, cmd, " \t\r\n") };
+    var words = Words{ .rest = mem.trim(u8, cmd, " \t\r\n") };
     const action = try simpleCommand(a, &words, output, ok);
     if (action == .other) return .other;
     // The exit status and output belong to the whole call, not its first command.
@@ -209,6 +209,9 @@ test "completed Bash group classifies simple commands, not chains or description
     const pr = "Created pull request:\nhttps://github.com/org/repo/pull/60\n";
     const Case = struct { commands: []const []const u8, want: []const u8, output: []const u8 = "", ok: bool = true, edited: usize = 0 };
     for ([_]Case{
+        .{ .commands = &.{"cat a b"}, .want = "Read 2 files" },
+        .{ .commands = &.{"git push"}, .want = "Pushed" },
+        .{ .commands = &.{"cat a\n"}, .want = "Read 1 file" },
         .{ .commands = &.{ "true", "cat README", "gh pr create --fill" }, .output = pr, .want = "Created PR #60, read 1 file, ran 1 shell command" },
         .{ .commands = &.{ "gh pr create", "gh pr view" }, .want = "Ran 2 shell commands", .output = "not a URL: /pull/60" },
         .{ .commands = &.{ "gh pr create", "git commit -m fail", "git push" }, .output = pr, .ok = false, .want = "Ran 3 shell commands" },
