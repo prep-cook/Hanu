@@ -10,7 +10,7 @@ DOWN, UP, HOME, END = b'\x1b[B', b'\x1b[A', b'\x1b[H', b'\x1b[F'
 def main():
     setup()
     os.environ['HANU_HANDOFF_NOTE'] = '1'
-    with Lab('config', None) as lab, Terminal('config') as term:
+    with Lab('config', None) as lab, Terminal('config', ['--effort', 'high']) as term:
         def keys(data, message):
             os.write(term.fd, data)
             try:
@@ -24,6 +24,11 @@ def main():
         before = path.read_bytes()
         term.submit('/config', None)
         see(term, 'Write to: User')
+        user_before = user.read_bytes()
+        keys(DOWN * 10 + b'\r', 'Enter stage')  # inherited --effort
+        see(term, 'Source     flag')
+        keys(b'\r\x13', 'No pending changes')
+        assert user.read_bytes() == user_before
         keys(END, 'Next start')
         keys(HOME + b']', 'User only')
         keys(b'\r' + DOWN * 5 + b'\r', 'Enter stage')
@@ -34,7 +39,8 @@ def main():
         assert path.read_bytes() == before
         keys(b'\x7f' * 5 + b'1200\r', 'Pending: 3')
         keys(DOWN * 2 + b'\r\x1b[200~q[r]\x1b[201~\r', 'Pending: 4')  # model
-        keys(b'\x13', 'Enter save')
+        keys(DOWN + b'\r', 'Enter stage')  # keep --effort out of this batch too
+        keys(b'\r' + UP + b'\x13', 'Enter save')
         assert path.read_bytes() == before
         keys(b'\r', 'Saved')
         expected = dict(json.loads(before), transport='sse', store=True, ws_soft_ttl_s=1200, model='fixtureq[r]')

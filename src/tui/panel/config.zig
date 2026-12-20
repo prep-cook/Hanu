@@ -35,6 +35,13 @@ pub const Row = struct {
         return r.choices.len == 2 and std.mem.eql(u8, r.choices[0], "false");
     }
 
+    fn initialChoice(r: Row) usize {
+        for (r.choices, 0..) |option, i| {
+            if (std.mem.eql(u8, r.target orelse r.value, option)) return i;
+        }
+        return 0;
+    }
+
     pub fn pending(r: Row) bool {
         return (r.target == null) != (r.original == null) or
             !std.mem.eql(u8, r.target orelse "", r.original orelse "");
@@ -171,20 +178,29 @@ pub fn scroll(c: *Config, by: i64) void {
     }
 }
 
+fn back(c: *Config) Action {
+    c.mode = .list;
+    c.notice = .none;
+    c.form_palette = null;
+    return .none;
+}
+
 pub fn key(c: *Config, k: v.Key, pasted: bool) Action {
     if (c.rows.len == 0) return .none;
     const cp = k.codepoint;
     const plain = k.matchExact(cp, .{});
-    if (!pasted and k.matchExact('g', .{ .ctrl = true })) {
-        c.mode = .list;
-        c.notice = .none;
-        c.form_palette = null;
-        return .none;
-    }
+    if (!pasted and k.matchExact('g', .{ .ctrl = true })) return c.back();
     if (c.mode == .form) {
         if (c.busy) return .none;
         const r = c.current();
-        if (!pasted and plain and cp == v.Key.enter) return if (c.notice == .too_long) .none else .stage;
+        if (!pasted and plain and cp == v.Key.enter) {
+            if (c.notice == .too_long) return .none;
+            const unchanged = if (r.choices.len == 0)
+                std.mem.eql(u8, c.field.text(), r.target orelse r.value)
+            else
+                c.choice.selected == r.initialChoice();
+            return if (unchanged) c.back() else .stage;
+        }
         if (r.choices.len == 0) return c.textKey(k, pasted);
         if (pasted or !plain) return .none;
         const n = r.choices.len;
@@ -230,14 +246,9 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Action {
             const r = c.current();
             if (c.busy or r.locked(c.scope)) return .none;
             if (cp == 'r') return if (r.target != null) .reset else .none;
-            const value = r.target orelse r.value;
-            c.choice = .{};
-            if (r.choices.len != 0) {
-                for (r.choices, 0..) |option, i| if (std.mem.eql(u8, value, option)) {
-                    c.choice.selected = i;
-                    break;
-                };
-            } else {
+            c.choice = .{ .selected = r.initialChoice() };
+            if (r.choices.len == 0) {
+                const value = r.target orelse r.value;
                 c.field = .{};
                 if (value.len != 0 and !c.field.insert(value)) {
                     c.notice = .too_long;
@@ -324,4 +335,34 @@ test "busy review cannot save; reset and pasted shortcuts never activate the wro
     try t.expectEqual(Action.none, c.key(enter, false));
     c.busy = false;
     try t.expectEqual(Action.save, c.key(enter, false));
+}
+
+test "unchanged forms keep inherited values out of the draft and preserve staged resets" {
+    const t = std.testing;
+    const enter: v.Key = .{ .codepoint = v.Key.enter };
+    var c: Config = .{ .rows = &.{
+        .{ .key = "model", .source = "flag", .value = "launch" },
+        .{ .key = "theme", .source = "user", .value = "custom", .choices = &.{ "main", "moon" } },
+        .{ .key = "store", .source = "default", .value = "false", .choices = &.{ "false", "true" }, .original = "true" },
+    } };
+    _ = c.key(enter, false);
+    try t.expectEqualStrings("launch", c.input());
+    try t.expectEqual(Action.none, c.key(enter, false));
+    try t.expectEqual(Mode.list, c.mode);
+    c.selected = 1;
+    try t.expectEqual(Action.preview, c.key(enter, false));
+    try t.expectEqual(Action.none, c.key(enter, false));
+    try t.expectEqual(Mode.list, c.mode);
+    c.selected = 2;
+    _ = c.key(enter, false);
+    _ = c.key(.{ .codepoint = ']' }, false);
+    _ = c.key(.{ .codepoint = '[' }, false);
+    try t.expectEqual(Action.none, c.key(enter, false));
+    try t.expectEqual(Mode.list, c.mode);
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const req = try c.request(ar.allocator(), .save);
+    try t.expectEqual(1, req.changes.len);
+    try t.expectEqualStrings("store", req.changes[0].key);
+    try t.expectEqual(null, req.changes[0].text);
 }
