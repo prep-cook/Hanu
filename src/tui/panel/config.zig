@@ -9,7 +9,6 @@ pub fn lines(a: std.mem.Allocator, width: u16, words: *const Words, settings: []
     var out: report.Lines = .{ .a = a };
     var longest = theme.width(words.setting);
     for (settings) |row| longest = @max(longest, theme.width(row.key));
-    try out.blank();
     if (width >= longest + 10) {
         try out.put(words.setting, .accent);
         try out.at(longest + 2, words.source, .accent, null);

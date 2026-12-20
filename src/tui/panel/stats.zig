@@ -94,7 +94,6 @@ fn heatmap(l: *Lines, st: *const rt.stats.Snapshot, words: *const Words) !void {
 
 pub fn lines(u: *const Stats, a: A, width: u16, words: *const Words) ![]const Line {
     var l: Lines = .{ .a = a };
-    try l.blank();
     try l.put(words.machine, .muted);
     try l.sep();
     try l.put(switch (u.range) {
@@ -113,21 +112,17 @@ pub fn lines(u: *const Stats, a: A, width: u16, words: *const Words) ![]const Li
     const t: *const rt.stats.Summary = st.summary(u.range);
     const sum = t.totals;
     const unpriced = sum.priced < sum.requests;
-    try l.put(try a.print("{s} {d}", .{ words.sessions, t.sessions }), .text);
-    try l.sep();
-    try l.put(try a.print("{s} {d}", .{ words.active_days, t.days.len }), .text);
-    try l.sep();
-    try l.put(words.total, .text);
-    try l.put(" ", .text);
-    try l.put(if (sum.priced == 0) "—" else try a.print("{s}{s}", .{ try dollars(a, sum.cost_microusd, sum.estimated), if (unpriced) "*" else "" }), .text);
+    const total = if (sum.priced == 0) "—" else try a.print("{s}{s}", .{ try dollars(a, sum.cost_microusd, sum.estimated), if (unpriced) "*" else "" });
+    try l.metric(width, words.sessions, .text, try a.print("{d}", .{t.sessions}));
+    try l.metric(width, words.active_days, .text, try a.print("{d}", .{t.days.len}));
+    try l.metric(width, words.total, .text, total);
     try l.end();
     try l.blank();
-    var table: Table = .of(width, true, words);
+    var table = try Table.init(a, words, t.models.len);
     if (t.models.len == 0) {
         try l.say(words.empty_range, .subtle);
     } else {
-        try table.head(&l);
-        for (t.models) |r| try table.row(&l, .{
+        for (t.models, 0..) |r, i| try table.row(a, i, .{
             .model = r.model,
             .input = r.totals.input,
             .cached = r.totals.cached,
@@ -137,9 +132,10 @@ pub fn lines(u: *const Stats, a: A, width: u16, words: *const Words) ![]const Li
             .cost = r.totals.cost_microusd,
             .estimated = r.totals.estimated,
         }, sum.cost_microusd);
+        try table.draw(&l, width, true);
     }
     if (unpriced or st.unreadable != 0) try l.blank();
-    try table.priceNote(&l);
+    try table.priceNote(&l, width);
     if (st.unreadable != 0) try l.say(try a.print("{d} {s}", .{ st.unreadable, if (st.unreadable == 1) words.unreadable else words.unreadable_many }), .muted);
     return l.list.items;
 }

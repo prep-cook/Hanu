@@ -16,7 +16,6 @@ pub const Data = struct {
 pub fn lines(a: std.mem.Allocator, width: u16, input: @import("settings.zig").Input) ![]const report.Line {
     const words = &i18n.of(input.lang).settings;
     var out: report.Lines = .{ .a = a };
-    try out.blank();
     const values = [_][]const u8{
         input.version,
         if (input.name.len == 0) words.unnamed else input.name,

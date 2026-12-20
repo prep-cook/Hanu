@@ -56,6 +56,20 @@ pub const Lines = struct {
         try l.put(kit.glyph.sep, .muted);
     }
 
+    /// Break a summary between metrics, never between a label and its value.
+    pub fn metric(l: *Lines, width: u16, label: []const u8, tone: Tone, value: []const u8) !void {
+        if (l.x != 0) {
+            const prefix = if (label.len == 0) 0 else theme.width(label) + 1;
+            const need = theme.width(kit.glyph.sep) + prefix + theme.width(value);
+            if (need > width -| l.x) try l.end() else try l.sep();
+        }
+        if (label.len != 0) {
+            try l.put(label, tone);
+            try l.put(" ", tone);
+        }
+        try l.put(value, .text);
+    }
+
     pub fn end(l: *Lines) !void {
         try l.list.append(l.a, try l.parts.toOwnedSlice(l.a));
         l.x = 0;
@@ -87,66 +101,107 @@ fn count(a: A, n: u64) ![]const u8 {
     return a.print("{d:.1}G", .{x / 1e9});
 }
 
-const Col = enum { in, cached, out, cost, share };
+/// Measure formatted cells, including headers and totals, before choosing columns.
+pub fn Grid(comptime Col: type, comptime first_number: Col) type {
+    return struct {
+        pub const Cells = std.EnumArray(Col, []const u8);
+        pub const Set = struct { cols: []const Col, flex: ?Col = null, least: u16 = 0 };
+        const gap = 2;
 
-// Exact dollars keep a space from the preceding column.
-const col_width: std.EnumArray(Col, u16) = .init(.{ .in = 9, .cached = 9, .out = 9, .cost = 12, .share = 7 });
+        pub fn draw(l: *Lines, width: u16, rows: []const Cells, sets: []const Set) !void {
+            var widths: std.EnumArray(Col, u16) = .initFill(0);
+            for (rows) |r| for (std.enums.values(Col)) |c| {
+                widths.set(c, @max(widths.get(c), theme.width(r.get(c))));
+            };
+            const cols = for (sets) |set| {
+                var need: u16 = @as(u16, @intCast(set.cols.len - 1)) * gap;
+                for (set.cols) |c| if (c != set.flex) {
+                    need +|= widths.get(c);
+                };
+                if (need > width) continue;
+                if (set.flex) |c| {
+                    const room = width - need;
+                    if (room < @min(widths.get(c), set.least)) continue;
+                    widths.set(c, @min(widths.get(c), room));
+                }
+                break set.cols;
+            } else sets[sets.len - 1].cols;
 
-/// The model column and the numeric columns that fit `width`: share, then
-/// cached go first; the model name is cut to what is left.
+            for (rows, 0..) |r, i| {
+                var x: u16 = 0;
+                var model: Doc = .{};
+                var model_x: u16 = 0;
+                for (cols) |c| {
+                    const right = x + widths.get(c);
+                    const number = @backingInt(c) >= @backingInt(first_number);
+                    var text = r.get(c);
+                    if (c == .model and theme.width(text) > widths.get(c)) {
+                        model_x = x;
+                        try model.replace(l.a, text);
+                        try model.layout(l.a, widths.get(c));
+                        text = model.text.items[0..model.rows.items[0].end];
+                    }
+                    const tone: Tone = if (i == 0) .muted else if (number and std.mem.endsWith(u8, text, "*")) .warning else .text;
+                    try l.at(if (number) right - theme.width(text) else x, text, tone, right);
+                    x = right +| gap;
+                }
+                try l.end();
+                if (model.rows.items.len == 0) continue;
+                for (model.rows.items[1..]) |line| {
+                    try l.at(model_x, model.text.items[line.start..line.end], .text, null);
+                    try l.end();
+                }
+            }
+        }
+    };
+}
+
+const ModelCol = enum { model, in, cached, out, cost, share };
+const Models = Grid(ModelCol, .in);
+
 pub const Table = struct {
-    cols: []const Col,
-    model_w: u16,
+    rows: []Models.Cells,
     unpriced: std.ArrayList(u8) = .empty,
     words: *const Words,
 
-    pub fn of(width: u16, share: bool, words: *const Words) Table {
-        const sets: []const []const Col = &.{ &.{ .in, .cached, .out, .cost, .share }, &.{ .in, .cached, .out, .cost }, &.{ .in, .out, .cost }, &.{.cost} };
-        for (sets[@intFromBool(!share)..]) |cols| {
-            var numeric: u16 = 0;
-            for (cols) |c| numeric += col_width.get(c);
-            const room = width -| numeric;
-            if (room >= 10 or (cols.len == 3 and room >= 4) or cols.len == 1) return .{ .cols = cols, .model_w = room, .words = words };
-        }
-        unreachable;
+    pub fn init(a: A, words: *const Words, len: usize) !Table {
+        const rows = try a.alloc(Models.Cells, len + 1);
+        rows[0].set(.model, words.agent_columns[2]);
+        for (std.enums.values(ModelCol)[1..], words.columns) |c, label| rows[0].set(c, label);
+        return .{ .rows = rows, .words = words };
     }
 
-    pub fn head(t: Table, l: *Lines) !void {
-        try l.at(0, t.words.agent_columns[2], .muted, t.model_w);
-        var x = t.model_w;
-        for (t.cols) |c| {
-            x += col_width.get(c);
-            const label = t.words.columns[@backingInt(c)];
-            try l.at(x - theme.width(label), label, .muted, null);
-        }
-        try l.end();
-    }
-
-    pub fn row(t: *Table, l: *Lines, r: Row, total: u64) !void {
-        const a = l.a;
+    pub fn row(t: *Table, a: A, i: usize, r: Row, total: u64) !void {
         const model = try Doc.single(a, r.model);
         if (r.unpriced()) {
             if (t.unpriced.items.len != 0) try t.unpriced.appendSlice(a, ", ");
             try t.unpriced.appendSlice(a, model);
         }
-        try l.at(0, model, .text, t.model_w);
-        var x = t.model_w;
-        for (t.cols) |c| {
-            x += col_width.get(c);
-            const cell: []const u8 = switch (c) {
-                .in => try count(a, r.input),
-                .cached => try count(a, r.cached),
-                .out => try count(a, r.output),
-                .cost => if (r.priced == 0) "—*" else if (r.unpriced()) try a.print("{s}*", .{try dollars(a, r.cost, r.estimated)}) else try dollars(a, r.cost, r.estimated),
-                .share => if (total == 0 or r.priced == 0) "—" else try a.print("{d}%", .{@as(u128, r.cost) * 100 / total}),
-            };
-            try l.at(x -| theme.width(cell), cell, if (c == .cost and r.unpriced()) .warning else .text, null);
-        }
-        try l.end();
+        t.rows[i + 1] = .init(.{
+            .model = model,
+            .in = try count(a, r.input),
+            .cached = try count(a, r.cached),
+            .out = try count(a, r.output),
+            .cost = if (r.priced == 0) "—*" else if (r.unpriced()) try a.print("{s}*", .{try dollars(a, r.cost, r.estimated)}) else try dollars(a, r.cost, r.estimated),
+            .share = if (total == 0 or r.priced == 0) "—" else try a.print("{d}%", .{@as(u128, r.cost) * 100 / total}),
+        });
     }
 
-    pub fn priceNote(t: Table, l: *Lines) !void {
-        if (t.unpriced.items.len > 0) try l.say(try l.a.print("{s}{s}{s}", .{ t.words.price_note, t.unpriced.items, t.words.price_help }), .muted);
+    pub fn draw(t: Table, l: *Lines, width: u16, share: bool) !void {
+        const sets = [_]Models.Set{
+            .{ .cols = &.{ .model, .in, .cached, .out, .cost, .share }, .flex = .model, .least = 10 },
+            .{ .cols = &.{ .model, .in, .cached, .out, .cost }, .flex = .model, .least = 10 },
+            .{ .cols = &.{ .model, .in, .out, .cost }, .flex = .model, .least = 5 },
+            .{ .cols = &.{ .model, .cost }, .flex = .model, .least = 5 },
+            .{ .cols = &.{.cost} },
+        };
+        try Models.draw(l, width, t.rows, sets[@intFromBool(!share)..]);
+    }
+
+    pub fn priceNote(t: Table, l: *Lines, width: u16) !void {
+        if (t.unpriced.items.len == 0) return;
+        const note = try l.a.print("{s}{s}{s}", .{ t.words.price_note, t.unpriced.items, t.words.price_help });
+        try l.wrapped(width, 0, note, .muted);
     }
 };
 

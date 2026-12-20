@@ -97,14 +97,10 @@ test "Session: the totals are the meter's, one row for the model; cache hit is c
     const w = try testWindow(a, 120, 14);
     try u.render(a, w, theme.palette(.main), .{ .meter = b.usage, .rows = &.{row} });
     const text = try screenText(a, w);
-    try testing.expect(mem.startsWith(u8, try rowText(a, w, 1), "  Session · Agents"));
-    try testing.expect(has(text, "this session"));
-    try testing.expect(has(text, "cost $0.42 · cache hit 74% · 2 requests"));
-    try testing.expect(has(text, "gpt-6.2-sol"));
-    try testing.expect(has(text, "41.2k"));
-    try testing.expect(has(text, "30.5k"));
-    try testing.expect(has(text, "3.1k"));
-    try testing.expectEqual(118, theme.width(try rowStarting(a, w, "gpt-6.2-sol")));
+    try testing.expectEqualStrings("  this session", try rowText(a, w, 4));
+    try testing.expectEqualStrings("  cost $0.42 · cache hit 74% · 2 requests", try rowText(a, w, 5));
+    try testing.expectEqualStrings("  model           in  cached   out   cost", try rowText(a, w, 7));
+    try testing.expectEqualStrings("  gpt-6.2-sol  41.2k   30.5k  3.1k  $0.42", try rowText(a, w, 8));
     try testing.expect(!has(text, "no price"));
     // The same number the meter holds, never a second sum.
     try testing.expectEqual(@as(?u64, 420_000), b.usage.cost_microusd);
@@ -250,13 +246,10 @@ test "Stats: the heatmap, the totals, a share per model; r cycles the range" {
     try testing.expectEqualStrings(" ", w.readCell(last_col, 10).?.char.grapheme);
     try testing.expectEqualStrings("░", w.readCell(last_col - 1, 7).?.char.grapheme);
     try testing.expect(has(text, "sessions 2 · active days 3 · total $20.4001*"));
-    try testing.expect(has(text, "12.3M"));
-    try testing.expect(has(text, "100%"));
+    try testing.expectEqualStrings("  model                            in  cached   out      cost  share", try rowStarting(a, w, "model "));
+    try testing.expectEqualStrings("  gpt-6.2-sol-with-a-long-name  12.3M    9.1M  1.2M  $20.4001   100%", try rowStarting(a, w, "gpt-"));
+    try testing.expectEqualStrings("  other                          1.0k       0    10        —*      —", try rowStarting(a, w, "other "));
     try testing.expect(has(text, "* no price for other; set it in the model catalog"));
-    for (0..w.height) |y| {
-        const row = try rowText(a, w, @intCast(y));
-        if (mem.startsWith(u8, row, "  other ")) try testing.expect(mem.endsWith(u8, row, "—*      —"));
-    }
     _ = u.key(.{ .codepoint = 'r' }, false);
     try u.render(a, w, theme.palette(.main), .{ .meter = .{}, .rows = &.{} });
     const week = try screenText(a, w);
@@ -270,7 +263,7 @@ test "Stats: the heatmap, the totals, a share per model; r cycles the range" {
     try testing.expectEqual(Action.close, u.key(.{ .codepoint = v.Key.escape }, false));
 }
 
-test "Stats below 60 columns drops the heatmap, keeps the table and cuts names by width" {
+test "Stats below 60 columns drops the heatmap and wraps model names" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -281,8 +274,9 @@ test "Stats below 60 columns drops the heatmap, keeps the table and cuts names b
     try testing.expect(!has(text, "Mon "));
     try testing.expect(!has(text, "█"));
     try testing.expect(has(text, "sessions 2"));
-    try testing.expect(has(text, "gpt-6.2-sol" ++ kit.glyph.ellipsis) or has(text, "gpt-6.2-sol-" ++ kit.glyph.ellipsis) or has(text, "gpt-6.2-sol-w"));
-    try testing.expect(has(text, kit.glyph.ellipsis));
+    try testing.expect(has(text, "gpt-6.2-sol"));
+    try testing.expect(has(text, "long-name"));
+    try testing.expect(!has(text, kit.glyph.ellipsis));
     // Exact dollars keep a space from the column before.
     try testing.expect(has(text, " $20.400100") or has(text, " $20.4001"));
     try testing.expect(has(text, "12.3M"));
@@ -486,19 +480,13 @@ test "Agents: one row per worker from every run directory, then the total" {
     defer u.deinit();
     const w = try agentsWindow(a, &u, tmp.dir, 120);
     const text = try screenText(a, w);
-    try testing.expect(mem.startsWith(u8, try rowText(a, w, 1), "  Session · Agents"));
-    try testing.expect(has(text, "this session · 2 workers"));
-    const head = try rowStarting(a, w, "run ");
-    for ([_][]const u8{ "state", "model", "turns", "cost", "children" }) |col| try testing.expect(has(head, col));
-    // Oldest first, short ids, exact dollars.
-    const first = try rowStarting(a, w, "77c0a1" ++ kit.glyph.ellipsis);
-    const second = try rowStarting(a, w, "9be4f2" ++ kit.glyph.ellipsis);
-    try testing.expect(mem.find(u8, text, first).? < mem.find(u8, text, second).?);
-    for ([_][]const u8{ "exited", "gpt-6.2-sol", " 4 ", "$0.0812", "$0.00" }) |cell| try testing.expect(has(first, cell));
-    for ([_][]const u8{ "running", "gpt-6.3-astra", " 2 ", "$0.21", "$0.045" }) |cell| try testing.expect(has(second, cell));
-    const total = try rowStarting(a, w, "total ");
-    try testing.expectEqual(118, theme.width(total));
-    try testing.expect(has(total, "$0.2912") and has(total, "$0.045"));
+    try testing.expectEqualStrings("  this session", try rowText(a, w, 4));
+    try testing.expectEqualStrings("  2 workers", try rowText(a, w, 5));
+    try testing.expectEqualStrings("", try rowText(a, w, 6));
+    try testing.expectEqualStrings("  run      state    model          turns     cost  children", try rowText(a, w, 7));
+    try testing.expectEqualStrings("  77c0a1…  exited   gpt-6.2-sol        4  $0.0812     $0.00", try rowText(a, w, 8));
+    try testing.expectEqualStrings("  9be4f2…  running  gpt-6.3-astra      2    $0.21    $0.045", try rowText(a, w, 9));
+    try testing.expectEqualStrings("  total                                6  $0.2912    $0.045", try rowText(a, w, 10));
     try testing.expect(!has(text, "unreadable"));
 }
 
@@ -515,7 +503,7 @@ test "Agents: an unreadable entry makes the total unknown, with a footnote" {
     const w = try agentsWindow(a, &u, tmp.dir, 120);
     const text = try screenText(a, w);
     // The readable rows stay; the total does not guess.
-    try testing.expect(has(text, "this session · 2 workers"));
+    try testing.expect(has(text, "  this session\n  2 workers"));
     try testing.expect(has(try rowStarting(a, w, "77c0a1"), "$0.0812"));
     const total = try rowStarting(a, w, "total ");
     try testing.expect(has(total, "—*"));
@@ -615,7 +603,7 @@ test "Agents never cuts money; the total row sums turns" {
     }
 }
 
-test "Agents cuts a long CJK model name to the room left, keeping the column" {
+test "Agents wraps a long CJK model name within its column" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -629,7 +617,8 @@ test "Agents cuts a long CJK model name to the room left, keeping the column" {
     const w = try agentsWindow(a, &u, tmp.dir, 80);
     try testing.expect(has(try rowStarting(a, w, "run "), "model"));
     const row = try rowStarting(a, w, "e5e5e5");
-    try testing.expect(has(row, "通义千问") and has(row, kit.glyph.ellipsis ++ " ") and has(row, "$0.001"));
+    try testing.expect(has(try screenText(a, w), "十二月发布"));
+    try testing.expect(has(row, "通义千问") and has(row, "$0.001"));
     try testing.expect(has(try rowStarting(a, w, "9be4f2"), "gpt-6.3-astra"));
     for (0..w.height) |y| try testing.expect(theme.width(try rowText(a, w, @intCast(y))) <= w.width);
 }
@@ -692,6 +681,7 @@ test "settings cell goldens at 120x40 and 60x20, all languages, both Usage views
             panel.usage.mode = if (i == 3) .agents else .session;
             try panel.render(a, win, pal, input);
             try testing.expectEqualStrings(gold.tabs, try rowText(a, win, 0));
+            try testing.expectEqualStrings("", try rowText(a, win, 1));
             for (0..win.height) |y| {
                 const row = try rowText(a, win, @intCast(y));
                 try testing.expect(row.len == 0 or mem.startsWith(u8, row, "  "));
@@ -705,20 +695,63 @@ test "settings cell goldens at 120x40 and 60x20, all languages, both Usage views
                 },
                 .config => try testing.expectEqualStrings("  context_window  flag", try rowText(a, win, 3)),
                 .usage => {
-                    try testing.expectEqualStrings(gold.modes, try rowText(a, win, 1));
+                    try testing.expectEqualStrings(gold.modes, try rowText(a, win, 2));
+                    try testing.expectEqualStrings("", try rowText(a, win, 3));
+                    try testing.expectEqualStrings("", try rowText(a, win, 6));
                     const row = try rowStarting(a, win, if (i == 3) "77c0a1" else "m ");
-                    try testing.expectEqual(cols - 2, theme.width(row));
-                    try testing.expect(has(row, if (i == 3) "$0.0812" else "$0.02"));
+                    if (i == 3) {
+                        try testing.expect(has(row, "gpt-6.2-sol") and has(row, "$0.0812"));
+                        try testing.expect(mem.endsWith(u8, row, "$0.00"));
+                    } else {
+                        const expected = if (gold.lang == .en) "  m       0       0    0  $0.02" else "  m        0     0     0  $0.02";
+                        try testing.expectEqualStrings(expected, row);
+                    }
                 },
                 .stats => {
                     try testing.expectEqualStrings(gold.machine, try rowText(a, win, 2));
                     const row = try rowStarting(a, win, "gpt-");
-                    try testing.expectEqual(cols - 2, theme.width(row));
+                    try testing.expect(!has(row, kit.glyph.ellipsis));
                     try testing.expect(mem.endsWith(u8, row, "100%"));
                 },
             }
         }
     };
+}
+
+test "Usage wraps long summaries between metrics at 60x20" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var panel: Settings = .{ .tab = .usage };
+    const w = try testWindow(a, 60, 20);
+    const cost = 1_234_567_890_123_456;
+    try panel.render(a, w, theme.palette(.main), .{
+        .meter = .{ .turn = 123456, .input = 100, .cached = 100, .cost_microusd = cost },
+        .rows = &.{.{ .model = "large", .requests = 123456, .priced = 123456, .cost = cost }},
+    });
+    try testing.expectEqualStrings("  cost $1234567890.123456 · cache hit 100%", try rowText(a, w, 5));
+    try testing.expectEqualStrings("  123456 requests", try rowText(a, w, 6));
+    try testing.expect(mem.endsWith(u8, try rowStarting(a, w, "large "), "  $1234567890.123456"));
+}
+
+test "Usage scrolls past wrapped rows at 60x20 without moving either tab bar" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var panel: Settings = .{ .tab = .usage };
+    const w = try testWindow(a, 60, 20);
+    var rows: [11]Row = @splat(.{ .model = "long-model-name-that-needs-another-line", .requests = 1, .priced = 1 });
+    rows[10].model = "last";
+    const input: Settings.Input = .{ .rows = &rows, .meter = .{ .turn = rows.len, .cost_microusd = 0 } };
+    try panel.render(a, w, theme.palette(.main), input);
+    try testing.expect(!has(try screenText(a, w), "  last "));
+    _ = panel.key(.{ .codepoint = v.Key.end }, false);
+    try panel.render(a, w, theme.palette(.main), input);
+    try testing.expectEqualStrings("  Session · Agents", try rowText(a, w, 2));
+    try testing.expectEqualStrings("", try rowText(a, w, 3));
+    try testing.expect(has(try rowText(a, w, 17), "line"));
+    try testing.expect(has(try rowText(a, w, 18), "  last "));
+    try testing.expect(has(try rowText(a, w, 19), "Esc close"));
 }
 
 test "Status sanitizes and wraps by grapheme, stacks at 20 and keeps the active tab at short heights" {

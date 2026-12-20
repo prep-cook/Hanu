@@ -115,8 +115,13 @@ pub fn render(s: *Settings, a: std.mem.Allocator, win: v.Window, pal: *const the
     while (n > 0 and kit.hintWidth(keys[0..n]) + 2 + theme.width(words.close) > body.width) n -= 1;
     kit.footer(pal, win, win.height - 1, keys[0..n], &.{words.close});
     if (win.height == 2) return;
-    const top: u16 = if (s.tab == .usage and win.height >= 4) 2 else 1;
-    if (top == 2) tabs(pal, body, 1, &words.modes, @backingInt(s.usage.mode), .default);
+    // Keep at least one scrollable row, even on very short screens.
+    var top: u16 = if (win.height >= 4) 2 else 1;
+    if (s.tab == .usage and win.height >= 4) {
+        const modes_y: u16 = if (win.height >= 5) 2 else 1;
+        tabs(pal, body, modes_y, &words.modes, @backingInt(s.usage.mode), .default);
+        top = @min(4, win.height - 2);
+    }
     const page = win.height - top - 1;
     var lines = try s.layout(a, body.width, input);
     var port = TextViewer.viewport(win, page, lines.len, x);

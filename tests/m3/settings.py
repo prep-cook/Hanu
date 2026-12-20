@@ -58,9 +58,10 @@ def reports(term):
     os.write(term.fd, b'\x1b[H')
     see(term, '  base_url')
     os.write(term.fd, b'\t')
-    see(term, 'no responses yet')
+    header = [TABS, '', '  Session · Agents', '', '  this session']
+    assert see(term, 'no responses yet')[:5] == header
     os.write(term.fd, b']')
-    see(term, 'no worker runs')
+    assert see(term, 'no worker runs')[:5] == header
     os.write(term.fd, b'r[')
     see(term, 'no responses yet')
     assert not list(CACHE.rglob('usage-stats-v1.json'))

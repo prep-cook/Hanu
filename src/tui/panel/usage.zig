@@ -1,6 +1,5 @@
 //! Session meter and per-worker ledger for the Usage tab.
 const std = @import("std");
-const theme = @import("../theme.zig");
 const kit = @import("../ui.zig");
 const A = std.mem.Allocator;
 const Words = @import("../i18n.zig").Strings.Settings;
@@ -15,7 +14,6 @@ const Doc = @import("../render_text.zig");
 const m = @import("hanu_model");
 const Io = std.Io;
 const Usage = @This();
-const Tone = report.Tone;
 
 mode: enum { session, agents } = .session,
 /// Null until the worker reads this session's agent ledger.
@@ -73,7 +71,7 @@ pub const Agents = struct {
 };
 
 const AgentCol = enum { run, state, model, turns, cost, children };
-const gap = 2;
+const AgentGrid = report.Grid(AgentCol, .turns);
 
 /// `$0.0812`, `~` when estimated, `—` when unknown.
 fn money(a: A, micro: ?u64, estimated: bool) ![]const u8 {
@@ -84,9 +82,8 @@ fn money(a: A, micro: ?u64, estimated: bool) ![]const u8 {
 /// ledger `hanu usage --agents SID` reads, and the total.
 pub fn agentsLines(a: A, width: u16, u: *const Usage, words: *const Words) ![]const Line {
     var l: Lines = .{ .a = a };
-    try l.put(words.session, .muted);
+    try l.say(words.session, .muted);
     const ag = u.agents orelse {
-        try l.end();
         try l.blank();
         try l.say(if (u.agents_failed) words.ledger_failed else try a.print("{s}{s}", .{ words.loading, kit.glyph.ellipsis }), .subtle);
         return l.list.items;
@@ -94,17 +91,14 @@ pub fn agentsLines(a: A, width: u16, u: *const Usage, words: *const Words) ![]co
     const sum = ag.sum;
     const entries = sum.entries.items;
     if (entries.len != 0) {
-        try l.sep();
-        try l.put(try a.print("{d} {s}", .{ entries.len, if (entries.len == 1) words.worker else words.workers }), .muted);
+        try l.say(try a.print("{d} {s}", .{ entries.len, if (entries.len == 1) words.worker else words.workers }), .text);
     }
-    try l.end();
     try l.blank();
     if (entries.len == 0 and !sum.invalid and !sum.truncated) {
         try l.say(words.no_workers, .subtle);
         return l.list.items;
     }
-    const Cells = std.enums.EnumArray(AgentCol, []const u8);
-    const rows = try a.alloc(Cells, entries.len + 2);
+    const rows = try a.alloc(AgentGrid.Cells, entries.len + 2);
     for (std.enums.values(AgentCol), words.agent_columns) |col, label| rows[0].set(col, label);
     var estimated = false;
     var turns: u64 = 0;
@@ -130,49 +124,14 @@ pub fn agentsLines(a: A, width: u16, u: *const Usage, words: *const Words) ![]co
         .cost = if (sum.invalid) unknown else try money(a, sum.own, estimated),
         .children = if (sum.invalid) unknown else try money(a, sum.descendants, false),
     });
-    // Every column is as wide as its widest cell, so money is never cut.
-    var widths: std.enums.EnumArray(AgentCol, u16) = .initFill(0);
-    for (rows) |r| for (std.enums.values(AgentCol)) |c| {
-        widths.set(c, @max(widths.get(c), theme.width(r.get(c))));
-    };
-    // Children, then model, turns, state and run go first on narrow panels;
-    // `cut` is cut to the room left when it keeps `least` columns. Cost
-    // always keeps its width.
-    const Set = struct { cols: []const AgentCol, cut: ?AgentCol = null, least: u16 = 0 };
-    const sets = [_]Set{
-        .{ .cols = &.{ .run, .state, .model, .turns, .cost, .children }, .cut = .model, .least = 10 },
-        .{ .cols = &.{ .run, .state, .model, .turns, .cost }, .cut = .model, .least = 10 },
+    try AgentGrid.draw(&l, width, rows, &.{
+        .{ .cols = &.{ .run, .state, .model, .turns, .cost, .children }, .flex = .model, .least = 10 },
+        .{ .cols = &.{ .run, .state, .model, .turns, .cost }, .flex = .model, .least = 10 },
         .{ .cols = &.{ .run, .state, .turns, .cost } },
         .{ .cols = &.{ .run, .state, .cost } },
-        .{ .cols = &.{ .run, .cost }, .cut = .run, .least = 4 },
+        .{ .cols = &.{ .run, .cost }, .flex = .run, .least = 4 },
         .{ .cols = &.{.cost} },
-    };
-    const cols = for (sets) |set| {
-        var need: u16 = 0;
-        for (set.cols) |c| if (c != set.cut) {
-            need +|= widths.get(c);
-        };
-        need +|= @as(u16, @intCast(set.cols.len - 1)) * gap;
-        const cut = set.cut orelse if (need <= width) break set.cols else continue;
-        const room = width -| need;
-        if (room >= @min(widths.get(cut), set.least)) {
-            widths.set(cut, @min(widths.get(cut), room));
-            break set.cols;
-        }
-    } else sets[sets.len - 1].cols;
-    for (rows, 0..) |r, i| {
-        var x: u16 = 0;
-        for (cols, 0..) |c, n| {
-            const text = r.get(c);
-            const tone: Tone = if (i == 0) .muted else if (mem.eql(u8, text, unknown)) .warning else .text;
-            if (c == .turns or c == .cost or c == .children) {
-                const right = if (n + 1 == cols.len) width else x + widths.get(c);
-                try l.at(right -| theme.width(text), text, tone, right);
-            } else try l.at(x, text, tone, x + widths.get(c));
-            x += widths.get(c) + gap;
-        }
-        try l.end();
-    }
+    });
     if (sum.invalid or sum.truncated) try l.blank();
     if (sum.invalid) try l.say(words.invalid, .muted);
     if (sum.truncated) try l.say(words.truncated, .muted);
@@ -229,23 +188,19 @@ pub fn sessionLines(a: A, width: u16, meter: m.MeterSnapshot, rows: []const Row,
         try l.say(words.no_responses, .subtle);
         return l.list.items;
     }
-    try l.put(words.columns[3], .subtle);
-    try l.put(" ", .subtle);
-    try l.put(try money(a, meter.cost_microusd, meter.cost_estimated), .text);
-    try l.sep();
-    try l.put(words.cache_hit, .subtle);
-    try l.put(" ", .subtle);
-    try l.put(if (meter.input == 0) "—" else try a.print("{d}%", .{@as(u128, meter.cached) * 100 / meter.input}), .text);
-    try l.sep();
-    try l.put(try a.print("{d} {s}", .{ meter.turn, if (meter.turn == 1) words.request else words.requests }), .text);
+    const hit = if (meter.input == 0) "—" else try a.print("{d}%", .{@as(u128, meter.cached) * 100 / meter.input});
+    const requests = try a.print("{d} {s}", .{ meter.turn, if (meter.turn == 1) words.request else words.requests });
+    try l.metric(width, words.columns[3], .subtle, try money(a, meter.cost_microusd, meter.cost_estimated));
+    try l.metric(width, words.cache_hit, .subtle, hit);
+    try l.metric(width, "", .text, requests);
     try l.end();
     try l.blank();
-    var t: Table = .of(width, false, words);
-    try t.head(&l);
-    for (rows) |r| try t.row(&l, r, 0);
+    var t = try Table.init(a, words, rows.len);
+    for (rows, 0..) |r, i| try t.row(a, i, r, 0);
+    try t.draw(&l, width, false);
     if (meter.cost_microusd == null) {
         try l.blank();
-        try t.priceNote(&l);
+        try t.priceNote(&l, width);
     }
     return l.list.items;
 }
