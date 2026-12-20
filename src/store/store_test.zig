@@ -3092,3 +3092,30 @@ test "handover: only the exact origin can settle and a move cannot register as a
     invalid.receipt = try a.print("bad{s}", .{h.receipt});
     try t.expectError(error.InvalidBackground, invalid.validate());
 }
+
+test "private call files reject oversized todos on both seed and import without truncation" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
+    defer s.close();
+    const draft = try s.draftPath(a, try s.begin(a, .human));
+    const large = try a.alloc(u8, 65537);
+    @memset(large, 'x');
+    try fs.atomic(t.io, s.working, "todo.md", large);
+    try t.expectError(error.TodoTooLarge, S.CallFiles.create(a, t.io, s.working, draft));
+    try t.expectEqualStrings(large, try s.working.readFileAlloc(t.io, "todo.md", a, .unlimited));
+
+    const exact = large[0..65536];
+    try fs.atomic(t.io, s.working, "todo.md", exact);
+    const files = try S.CallFiles.create(a, t.io, s.working, draft);
+    defer files.close();
+    try files.accept(a);
+    try t.expectEqualStrings(exact, try s.working.readFileAlloc(t.io, "todo.md", a, .unlimited));
+    try fs.atomic(t.io, s.working, "todo.md", "original");
+    try s.working.writeFile(t.io, .{ .sub_path = files.todo, .data = large });
+    try t.expectError(error.TodoTooLarge, files.accept(a));
+    try t.expectEqualStrings("original", try s.working.readFileAlloc(t.io, "todo.md", a, .unlimited));
+}
