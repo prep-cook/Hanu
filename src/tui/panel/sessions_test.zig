@@ -929,6 +929,20 @@ test "resume picker: a probe result changes nothing on screen; the next Ctrl+B u
     try testing.expectEqualStrings("No current branch: HEAD is detached", s.note);
 }
 
+test "resume picker: zero and one column for the directory both show an ellipsis" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const list = repo();
+    var s = try reread(&list, .{ .range = .directory, .branch = true }, "");
+    defer s.deinit();
+    for ([_]u16{ 13, 12 }) |cols| {
+        const w = try testWindow(a, cols, 24);
+        try s.render(a, w, theme.palette(.main), "");
+        try testing.expect(mem.startsWith(u8, try rowText(a, w, 4), "    … · "));
+    }
+}
+
 test "resume picker: at 40 and 60 columns a long branch gives way first, then the directory; time, size and state stay whole" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

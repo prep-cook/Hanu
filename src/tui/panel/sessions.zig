@@ -474,7 +474,7 @@ pub fn render(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, feed
         const scope = if (s.index.filter.range == .projects) "all projects" else s.index.here_name;
         const text = if (!s.index.filter.branch) scope else if (scope.len == 0) s.index.branch_name else text: {
             const cut = share(room.width -| x -| theme.width(kit.glyph.sep), theme.width(s.index.branch_name), theme.width(scope));
-            break :text try a.print("{s}{s}{s}", .{ try kit.cut(a, scope, cut[1]), kit.glyph.sep, try kit.cut(a, s.index.branch_name, cut[0]) });
+            break :text try a.print("{s}{s}{s}", .{ try scopePart(a, scope, cut[1]), kit.glyph.sep, try scopePart(a, s.index.branch_name, cut[0]) });
         };
         _ = kit.dim(pal, room, y, x, text);
     };
@@ -538,6 +538,10 @@ fn paintEntry(s: *const Sessions, a: A, w: v.Window, pal: *const theme.Palette, 
         at = pal.write(w, y + 1, at, part[0], part[1]);
         first = false;
     }
+}
+
+fn scopePart(a: A, text: []const u8, cols: u16) ![]const u8 {
+    return if (cols == 0) kit.glyph.ellipsis else kit.cut(a, text, cols);
 }
 
 /// The fewest columns a cut branch or directory keeps.
