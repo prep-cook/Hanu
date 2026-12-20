@@ -132,7 +132,7 @@ pub fn seed(a: *Archive, io: Io, sink: *const @import("sink.zig"), file: Io.File
     }
 }
 
-pub fn read(a: *Archive, fd: posix.fd_t, w: *Io.Writer, buf: *[buffer_size]u8) !bool {
+fn read(a: *Archive, fd: posix.fd_t, w: *Io.Writer, buf: *[buffer_size]u8) !bool {
     const reserved = a.reserve();
     const before = a.progress.saved_bytes;
     defer a.refund(reserved - (a.progress.saved_bytes - before));

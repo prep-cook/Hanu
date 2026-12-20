@@ -27,7 +27,9 @@ pub const Preview = struct { ptr: *anyopaque, update: *const fn (*anyopaque, [2]
 pub const Background = struct {
     archive: Archive = .{},
     wake: Io.Event = .unset,
-    max_poll_ms: if (builtin.is_test) i32 else void = if (builtin.is_test) 0 else {},
+    long_wait: if (builtin.is_test) Io.Event else void = if (builtin.is_test) .unset else {},
+    cancel_ms: if (builtin.is_test) i64 else void = if (builtin.is_test) 0 else {},
+    max_wait_ms: if (builtin.is_test) i64 else void = if (builtin.is_test) 0 else {},
     probes: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     spawned: bool = false,
     signal: ?u8 = null,
@@ -50,8 +52,8 @@ pub const Boundary = struct {
     }
 };
 
-/// The supervisor alone reads the pipe and reaps. While paused it lends the owner
-/// its sink and the right to probe the still-pinned leader, never the right to wait.
+/// The foreground supervisor lends the owner its sink and the right to probe
+/// the still-pinned leader. Only the supervisor can reap, even after adoption.
 pub const Transfer = struct {
     ptr: *anyopaque,
     spawned: *const fn (*anyopaque, i64) void,
@@ -61,6 +63,12 @@ pub const Transfer = struct {
     release: Io.Event = .unset,
     boundary: ?Boundary = null,
     destination: ?struct { bg: *Background, stop: *const Cancellation } = null,
+
+    fn drain(move: *Transfer, io: Io, fd: posix.fd_t, spill: *Io.Writer) void {
+        move.release.waitUncancelable(io);
+        const dest = move.destination orelse return;
+        dest.bg.archive.drain(io, fd, spill, &dest.bg.wake);
+    }
 };
 
 pub const Options = struct {
@@ -142,7 +150,7 @@ fn backoff(idle: i64) i64 {
     return @min(250, idle * 2);
 }
 
-fn supervise(io: Io, pid: posix.pid_t, fd: posix.fd_t, deadline: i64, sink: ?*Sink, opts: Options) !Drain {
+fn supervise(io: Io, pid: posix.pid_t, fd: posix.fd_t, deadline: i64, sink: ?*Sink, opts: Options, writer: *?Io.Future(void)) !Drain {
     var polls = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN }};
     var idle: i64 = initial_idle_ms;
     var state: Drain = .{};
@@ -151,33 +159,35 @@ fn supervise(io: Io, pid: posix.pid_t, fd: posix.fd_t, deadline: i64, sink: ?*Si
     var exit_at: ?i64 = null;
     var preview_at: i64 = -1;
     var previewed: u64 = 0;
-    var adopted: ?*Background = null;
+    var background = opts.background;
     var stop = opts.cancel;
-    defer if (adopted) |bg| {
-        opts.spill.flush() catch bg.archive.fail(.flush);
-        bg.archive.publish(io);
-    };
     while (true) {
-        // Reset before checking the stop flag and EOF, so a concurrent wake
-        // either remains pending or is already reflected in the state below.
-        if (opts.background) |bg| {
-            bg.wake.reset();
-            if (builtin.is_test) bg.probes += 1;
-        }
         // Even a continuously readable pipe and EOF pass through this check.
-        if (opts.transfer) |move| {
+        if (opts.transfer) |move| if (!move.paused.isSet()) {
             if (exit_at != null or term_at != null) {
                 // Never keep a requesting owner blocked through the signal grace period.
-                if (!move.paused.isSet()) move.paused.set(io);
-            } else if (move.boundary == null and move.requested.load(.acquire)) {
+                move.paused.set(io);
+            } else if (move.requested.load(.acquire)) {
+                // Reserve the reader before publication. If unavailable, decline
+                // the move without interrupting foreground capture.
+                writer.* = io.concurrent(Transfer.drain, .{ move, io, fd, opts.spill }) catch {
+                    move.paused.set(io);
+                    continue;
+                };
                 move.boundary = .{ .pid = pid, .deadline = deadline, .sink = sink.? };
                 move.paused.set(io);
                 move.release.waitUncancelable(io);
                 if (move.destination) |dest| {
-                    adopted = dest.bg;
+                    background = dest.bg;
                     stop = dest.stop;
                 }
             }
+        };
+        // Reset before checking the stop flag and EOF, so a concurrent wake
+        // either remains pending or is already reflected in the state below.
+        if (background) |bg| {
+            bg.wake.reset();
+            if (builtin.is_test) bg.probes += 1;
         }
         const ms = now(io);
         var next = ms + idle;
@@ -185,11 +195,14 @@ fn supervise(io: Io, pid: posix.pid_t, fd: posix.fd_t, deadline: i64, sink: ?*Si
         const task_cancel = if (io.checkCancel()) false else |_| true;
         // A dead background leader fixes its own status, not the lifetime of
         // siblings still in the PGID (even with output redirected).
-        const post_exit = (opts.background != null or adopted != null) and exit_at != null;
+        const post_exit = background != null and exit_at != null;
         const cancel = task_cancel or stop.load(.acquire);
         if (term_at == null and (post_exit or cancel or ms >= deadline)) {
             if (!post_exit) {
                 state.cancelled = cancel;
+                if (builtin.is_test and cancel) if (background) |bg| {
+                    bg.cancel_ms = now(io);
+                };
                 state.timed_out = !cancel;
             }
             try signalGroup(pid, .TERM, exit_at != null);
@@ -207,7 +220,7 @@ fn supervise(io: Io, pid: posix.pid_t, fd: posix.fd_t, deadline: i64, sink: ?*Si
             }
         }
         if (exit_at != null and (term_at == null or kill_at != null)) {
-            const done = if (opts.background) |bg| bg.archive.done.load(.acquire) else polls[0].fd == -1;
+            const done = if (background) |bg| bg.archive.done.load(.acquire) else polls[0].fd == -1;
             if (done) break;
             next = @min(next, (kill_at orelse exit_at.?) + 150);
             if (ms - (kill_at orelse exit_at.?) >= 150) {
@@ -215,32 +228,18 @@ fn supervise(io: Io, pid: posix.pid_t, fd: posix.fd_t, deadline: i64, sink: ?*Si
                 break;
             } // e.g. a detached holder of a write end
         }
-        if (opts.background) |bg| {
-            bg.wake.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(@max(0, next - now(io))), .clock = .awake } }) catch |err| {
+        if (background) |bg| {
+            const timeout = @max(0, next - now(io));
+            if (builtin.is_test) {
+                bg.max_wait_ms = @max(bg.max_wait_ms, timeout);
+                if (timeout >= 200) bg.long_wait.set(io);
+            }
+            bg.wake.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(timeout), .clock = .awake } }) catch |err| {
                 if (err == error.Timeout) idle = backoff(idle);
                 continue;
             };
             idle = initial_idle_ms;
         } else {
-            if (adopted) |bg| {
-                // Reuse the archive reader, including reservation and short-write
-                // handling. The original foreground supervisor still owns this fd.
-                const timeout: i32 = @intCast(@max(0, next - now(io)));
-                if (builtin.is_test) bg.max_poll_ms = @max(bg.max_poll_ms, timeout);
-                if (try posix.poll(&polls, timeout) == 0) {
-                    idle = backoff(idle);
-                    continue;
-                }
-                idle = initial_idle_ms;
-                var buf: [Archive.buffer_size]u8 = undefined;
-                const more = bg.archive.read(fd, opts.spill, &buf) catch blk: {
-                    bg.archive.fail(.read);
-                    break :blk false;
-                };
-                if (!more) polls[0].fd = -1;
-                bg.archive.publish(io);
-                continue;
-            }
             const fg = sink.?;
             if (opts.preview) |p| if (previewed != fg.total) {
                 if (ms >= preview_at) {
@@ -362,17 +361,17 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
         bg.endStartup(io);
     }
     // After spawn, all paths converge on exactly one wait. Don't let task cancellation interrupt the reap.
-    const drained = supervise(io, child.id.?, pipe[0], start + @as(i64, spec.timeout_s) * 1000, sink, opts);
+    const drained = supervise(io, child.id.?, pipe[0], start + @as(i64, spec.timeout_s) * 1000, sink, opts, &writer);
     if (std.meta.isError(drained)) signalGroup(child.id.?, .KILL, false) catch {};
     const protection = io.swapCancelProtection(.blocked);
     const term = child.wait(io);
     _ = io.swapCancelProtection(protection);
-    if (opts.background) |bg| {
+    const task = opts.task();
+    if (task) |bg| {
         bg.archive.stop.store(true, .release);
         writer.?.await(io);
         writer = null;
     }
-    const task = opts.task();
     const ended = try term;
     if (task) |bg| if (ended == .signal) {
         bg.signal = @intCast(@backingInt(ended.signal));
