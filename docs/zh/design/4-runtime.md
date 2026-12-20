@@ -8,7 +8,7 @@ Worker 向 `Mail`（`runtime/queue.zig`）投递事件。只有运行时 owner �
 <a id="headless-turns"></a>
 ## 无界面轮次
 
-`HeadlessHost` 在 `Runtime.init` 前创建，存活到 `deinit` 完成。观察者和选项在初始化时确定。每次计费时，owner 通过 `charged` 传递用量和完成标记；只有已完成的尝试计入轮次，不额外发送 JSON 事件。
+`HeadlessHost` 在 `Runtime.init` 前创建，存活到 `deinit` 完成。观察者和选项在初始化时确定。每次计费时，owner 通过 `charged` 传递用量。响应完成时同时传递 `ServedModel`（模型名可为空），请求失败时传递 `null`。只有已完成的尝试计入轮次，不额外发送 JSON 事件。
 
 Worker 投递文件回执，释放邮箱锁后调用 `notifyIdle`。宿主持轮次锁广播 `changed`。控制器在同一把锁下检查邮箱再等待，在锁外提取文件。这样即使回执恰好在检查与等待之间到达，也不会丢失唤醒，更不需要第二个邮箱。
 

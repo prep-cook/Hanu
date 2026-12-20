@@ -448,12 +448,46 @@ test "plain stdout is only the final answer and remains empty on failure" {
         var err: Io.Writer.Allocating = .init(t.allocator);
         defer err.deinit();
         try runFixture(tmp.dir, .{ .in = stdin, .out = &out.writer, .err = &err.writer, .version = "test", .prompt = "go" }, &.{
-            TestPeer.complete(note ++ "," ++ call),
+            TestPeer.served("local", note ++ "," ++ call),
             if (fail) .{ .body = "bad request", .status = .bad_request } else TestPeer.complete(final),
         }, if (fail) 1 else 0);
         try t.expectEqualStrings(if (fail) "" else "final\n", out.written());
+        try t.expectEqual(if (fail) @as(usize, 2) else 1, std.mem.count(u8, err.written(), "model=local"));
+        try t.expect(std.mem.find(u8, err.written(), if (fail) "[result] status=error model=local" else "[result] status=done requested=local served=?") != null);
         for ([_][]const u8{ "[session turn-session]", "[budget]", "intermediate\n", "Bash" }) |fact|
             try t.expect(std.mem.find(u8, err.written(), fact) != null);
+    }
+}
+
+test "headless budget and result distinguish the served model from the request" {
+    const t = std.testing;
+    const stdin = try Io.Dir.openFileAbsolute(t.io, "/dev/null", .{});
+    defer stdin.close(t.io);
+    const reply = TestPeer.served("gpt-6.2-sol", "");
+    for ([_]bool{ false, true }) |json| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var out: Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        var err: Io.Writer.Allocating = .init(t.allocator);
+        defer err.deinit();
+        try runFixture(tmp.dir, .{ .in = stdin, .out = &out.writer, .err = &err.writer, .version = "test", .prompt = "go", .json = json }, &.{reply}, 0);
+        if (!json) {
+            try t.expectEqualStrings("", out.written());
+            try t.expectEqual(2, std.mem.count(u8, err.written(), "requested=local served=gpt-6.2-sol"));
+            continue;
+        }
+        var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+        var found: usize = 0;
+        while (lines.next()) |line| {
+            const row = try std.json.parseFromSlice(std.json.Value, t.allocator, line, .{});
+            defer row.deinit();
+            const fields = row.value.object.get("budget") orelse row.value.object.get("result") orelse continue;
+            try t.expectEqualStrings("local", fields.object.get("requested_model").?.string);
+            try t.expectEqualStrings("gpt-6.2-sol", fields.object.get("model").?.string);
+            found += 1;
+        }
+        try t.expectEqual(2, found);
     }
 }
 
@@ -470,7 +504,7 @@ fn runFixture(dir: Io.Dir, launch: Launch, replies: []const TestPeer.Reply, code
     var env = std.process.Environ.Map.init(a);
     try env.put("PATH", t.environ.getPosix("PATH").?);
     try t.expectEqual(code, try run(t.allocator, t.io, dir, &env, try dir.realPathFileAlloc(t.io, ".", a), .{
-        .model = "fixture",
+        .model = "local",
         .session_id = "turn-session",
         .link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse, .policy = .{ .max_attempts = 1 } },
     }, launch));
@@ -739,9 +773,9 @@ const ControllerFixture = struct {
     fn hooked(hook: anytype) rt.Observer {
         const Hook = @TypeOf(hook.*);
         return .{ .ptr = hook, .receive = Hook.report, .charged = struct {
-            fn charge(ptr: *anyopaque, usage: m.MeterSnapshot, complete: bool) void {
+            fn charge(ptr: *anyopaque, usage: m.MeterSnapshot, served: ?rt.ServedModel) void {
                 const h: *Hook = @ptrCast(@alignCast(ptr));
-                HeadlessHost.charge(h.ctl.v, usage, complete);
+                HeadlessHost.charge(h.ctl.v, usage, served);
             }
         }.charge };
     }
@@ -773,7 +807,12 @@ const TestPeer = struct {
     const Reply = struct { body: []const u8, status: std.http.Status = .ok };
 
     fn complete(comptime items: []const u8) Reply {
-        return .{ .body = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[" ++ items ++ "],\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n" };
+        return served(null, items);
+    }
+
+    fn served(comptime model: ?[]const u8, comptime items: []const u8) Reply {
+        const field = if (model) |name| "\"model\":\"" ++ name ++ "\"," else "";
+        return .{ .body = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"," ++ field ++ "\"output\":[" ++ items ++ "],\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n" };
     }
 
     fn reply(listener: *Io.net.Server, replies: []const Reply) !void {
@@ -1169,6 +1208,8 @@ fn expectResultRows(a: std.mem.Allocator, bytes: []const u8, request_count: usiz
             try t.expectEqual(2, result.result.schema);
             const fields = row.object.get("result").?.object;
             try t.expectEqual(1, fields.get("turn").?.integer);
+            try t.expectEqualStrings(start.get("model").?.string, fields.get("requested_model").?.string);
+            try t.expect(fields.get("model").? == .null);
             try t.expectEqualStrings(if (std.mem.eql(u8, status, "done")) "done" else "error", fields.get("stop_reason").?.string);
             if (std.mem.eql(u8, status, "done")) try t.expect((fields.get("handoff") orelse .null) == .null);
             try t.expectEqual(fields.get("error").? == .string and std.mem.eql(u8, fields.get("error").?.string, "EffectsUnknown"), fields.get("effects_unknown").?.bool);

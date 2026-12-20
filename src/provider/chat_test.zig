@@ -168,10 +168,11 @@ test "DeepSeek replays reasoning without tool calls as empty assistant content" 
     const a = ar.allocator();
     var s = try stream(a);
     _ = try feed(&s,
-        \\{"id":"r","choices":[{"index":0,"delta":{"reasoning_content":"x"},"finish_reason":"stop"}]}
+        \\{"id":"r","model":"deepseek-served","choices":[{"index":0,"delta":{"reasoning_content":"x"},"finish_reason":"stop"}]}
     );
     _ = try feed(&s, trailer);
     const done = (try feed(&s, "[DONE]")).completed;
+    try t.expectEqualStrings("deepseek-served", done.served_model.name().?);
     const request = try chat.encode(a, .deepseek, endpoint, .{
         .model = "m",
         .blobs = done.blobs,

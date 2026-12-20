@@ -267,6 +267,7 @@ const Finish = enum { stop, tool_calls, length, model_context_window_exceeded, a
 pub const Stream = struct {
     arena: A,
     secrets: common.Secrets = .{},
+    served_model: common.ServedModel = .{},
     scratch: std.heap.ArenaAllocator,
     producer: common.Producer,
     profile: common.Profile,
@@ -340,7 +341,7 @@ pub const Stream = struct {
         const a = s.arena;
         const args = try a.alloc([]const u8, s.slots.items.len);
         for (args, s.slots.items) |*arg, slot| arg.* = slot.args.items;
-        return s.producer.complete(a, .{ .assistant_text = s.text.items, .tool_calls = s.ready }, u, Replay{
+        return s.producer.complete(a, .{ .assistant_text = s.text.items, .tool_calls = s.ready }, u, s.served_model, Replay{
             .profile = s.profile,
             .previous = s.previous,
             .projection = try common.assistantDigest(a, s.text.items, s.ready),
@@ -364,6 +365,7 @@ pub const Stream = struct {
         const packet = try std.json.parseFromSliceLeaky(Value, tmp, raw, .{});
         if (packet != .object) return error.UnexpectedToken;
         const p = packet.object;
+        if (!shielded) s.served_model.observe(p.get("model") orelse .null, s.secrets);
         const problem = p.get("error") orelse .null;
         if (problem == .null) try stable(s.arena, &s.id, try string(p, "id"), shielded);
         // A malformed choice must not mask a remote failure or its root usage.

@@ -159,19 +159,54 @@ pub const Excerpt = struct {
     }
 };
 
+const model_id_limit = 256;
+
+pub fn validModelId(id: []const u8) bool {
+    if (id.len == 0 or id.len > model_id_limit or eq(u8, id, ".") or eq(u8, id, "..")) return false;
+    var it = (std.unicode.Utf8View.init(id) catch return false).iterator();
+    while (it.nextCodepoint()) |cp| if (m.isControlOrLineBreak(cp) or m.isSpaceSeparator(cp)) return false;
+    return true;
+}
+
+/// Display metadata only. Neither frame scratch nor the attempt arena survives a tool continuation.
+pub const ServedModel = struct {
+    bytes: [model_id_limit]u8 = undefined,
+    len: usize = 0,
+
+    pub fn observe(self: *ServedModel, value: std.json.Value, secrets: Secrets) void {
+        if (value != .string or !validModelId(value.string) or secrets.reflected(value.string)) return;
+        self.len = value.string.len;
+        @memcpy(self.bytes[0..self.len], value.string);
+    }
+
+    pub fn name(self: *const ServedModel) ?[]const u8 {
+        return if (self.len == 0) null else self.bytes[0..self.len];
+    }
+};
+
+test "served model rejects invalid IDs and reflected credentials" {
+    const secrets: Secrets = .{ .key = "secret", .headers = &.{.{ .name = "x-test", .value = "token" }} };
+    var model: ServedModel = .{};
+    for ([_][]const u8{ "", "x\n[done]", &@as([257]u8, @splat('a')), "my-secret", "token-x" }) |name| {
+        model.observe(.{ .string = name }, secrets);
+        try std.testing.expect(model.name() == null);
+    }
+}
+
 pub const Complete = struct {
+    served_model: ServedModel = .{},
     model: m.ModelTurn,
     blobs: []const m.context.ResolvedBlob,
     /// Null means no valid report, not a report of zero tokens.
     usage: ?Usage,
 
-    pub fn init(a: A, model: m.ModelTurn, blobs: []const Blob, usage: ?Usage) !Complete {
+    pub fn init(a: A, model: m.ModelTurn, blobs: []const Blob, usage: ?Usage, served_model: ServedModel) !Complete {
         const hashes = try a.alloc(m.BlobHash, blobs.len);
         for (hashes, blobs) |*h, b| h.* = b.hash;
         var turn = model;
         turn.opaque_blobs = hashes;
         if (usage) |u| turn.usage = u.snapshot();
-        return .{ .model = turn, .blobs = blobs, .usage = usage };
+        return .{ .served_model = served_model, .model = turn, .blobs = blobs, .usage = usage };
     }
 };
 pub const Notice = union(enum) { text: []const u8, reasoning: []const u8, ready: m.Call };
@@ -300,10 +335,10 @@ pub const Producer = struct {
     }
 
     /// Chat and Messages seal one replay blob for the entire assistant turn.
-    pub fn complete(p: Producer, a: A, model: m.ModelTurn, usage: ?Usage, item: anytype) !Update {
+    pub fn complete(p: Producer, a: A, model: m.ModelTurn, usage: ?Usage, served_model: ServedModel, item: anytype) !Update {
         const blobs = try a.alloc(Blob, 1);
         blobs[0] = try p.bind(a, item);
-        return .{ .completed = try Complete.init(a, model, blobs, usage) };
+        return .{ .completed = try Complete.init(a, model, blobs, usage, served_model) };
     }
 
     pub fn replay(p: Producer, comptime T: type, a: A, ref: []const u8, blobs: []const Blob) !?T {

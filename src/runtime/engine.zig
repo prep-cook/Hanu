@@ -22,6 +22,7 @@ pub const host_os = switch (builtin.os.tag) {
 };
 
 pub const Role = m.Role;
+pub const ServedModel = provider.codec.ServedModel;
 pub const taskCli = Store.Handoff.cli;
 pub const taskRequest = m.task.request;
 pub const openArchiveAt = Store.openArchiveAt;
@@ -209,8 +210,8 @@ pub const Observer = struct {
     steering: ?*const fn (*anyopaque, SteeringView, bool) void = null,
     /// The turn starts no further request or tool. Called before done and the final task refresh.
     ended: ?*const fn (*anyopaque) void = null,
-    /// Per-frontend-turn charges, independent of head changes.
-    charged: ?*const fn (*anyopaque, m.MeterSnapshot, bool) void = null,
+    /// Null for failed attempts; a completed response may omit its model name.
+    charged: ?*const fn (*anyopaque, m.MeterSnapshot, ?ServedModel) void = null,
     /// Borrowed original text; true acknowledges a completed, infallible copy.
     recall: ?*const fn (*anyopaque, u64, ?[]const u8) bool = null,
     notifyIdle: ?*const fn (*anyopaque) void = null,

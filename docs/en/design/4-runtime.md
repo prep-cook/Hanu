@@ -6,7 +6,7 @@ Frontends use `Runtime` queries instead of reading the session or mailbox. `mail
 
 ## Headless turns
 
-Create `HeadlessHost` before `Runtime.init` and retain it through `deinit`. The observer and options are fixed at initialization. The owner calls `charged` with each billable attempt’s usage and completion flag. Only completed attempts count as turns; no extra JSON event is emitted.
+Create `HeadlessHost` before `Runtime.init` and retain it through `deinit`. The observer and options are fixed at initialization. The owner calls `charged` with each billable attempt’s usage and either a `ServedModel` for a completed response (name optional) or `null` for a failed attempt. Only completed attempts count as turns; no extra JSON event is emitted.
 
 After posting a file receipt the worker releases the mailbox lock, then calls `notifyIdle`. The host broadcasts `changed` under the turn lock. The controller checks the mailbox predicate under that same lock before waiting and drains files outside it. This covers a post between the check and the wait without requiring a second mailbox.
 

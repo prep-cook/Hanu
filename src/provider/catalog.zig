@@ -141,15 +141,7 @@ pub fn clean(value: Text, max: usize) bool {
     return true;
 }
 
-pub fn validId(id: Text) bool {
-    if (id.len == 0 or id.len > 256 or eq(u8, id, ".") or eq(u8, id, "..")) return false;
-    var it = (std.unicode.Utf8View.init(id) catch return false).iterator();
-    while (it.nextCodepoint()) |cp| switch (cp) {
-        0...32, 127...0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => return false,
-        else => {},
-    };
-    return true;
-}
+pub const validId = common.validModelId;
 
 fn text(a: A, v: V, secrets: common.Secrets, max: usize) !?Text {
     if (v == .null) return null;

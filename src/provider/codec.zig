@@ -9,6 +9,7 @@ const eq = std.mem.eql;
 // Runtime reads projected rows and observes streaming notices through provider.codec.
 pub const rows = common.rows;
 pub const Notice = common.Notice;
+pub const ServedModel = common.ServedModel;
 
 const Part = struct { type: []const u8, text: []const u8 = "" };
 
@@ -174,6 +175,7 @@ const ResponseUsage = struct {
 };
 
 const Response = struct {
+    model: std.json.Value = .null,
     id: ?[]const u8 = null,
     status: ?[]const u8 = null,
     output: ?[]const Item = null,
@@ -224,6 +226,7 @@ const Slot = struct {
 pub const Stream = struct {
     arena: A,
     secrets: common.Secrets = .{},
+    served_model: ServedModel = .{},
     producer: ?common.Producer = null,
     store: bool = false,
     id: ?[]const u8 = null,
@@ -326,7 +329,7 @@ pub const Stream = struct {
             .assistant_text = if (txt.items.len != 0) txt.items else s.text.items,
             .reasoning_summary = if (summary.items.len != 0) summary.items else s.reasoning.items,
             .tool_calls = calls.items,
-        }, blobs.items, u);
+        }, blobs.items, u, s.served_model);
     }
 
     pub fn feed(s: *Stream, raw: []const u8) !common.Update {
@@ -334,10 +337,13 @@ pub const Stream = struct {
         try common.countPayload(&s.bytes, raw.len);
         const p = try std.json.parseFromSliceLeaky(Packet, s.arena, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
         if (!std.mem.startsWith(u8, p.type, "response.") and !eq(u8, p.type, "error")) return .ignored;
-        if (p.response) |r| if (r.id) |id| {
-            if (s.id) |old| if (!eq(u8, old, id)) return error.ResponseMismatch;
-            s.id = id;
-        };
+        if (p.response) |r| {
+            s.served_model.observe(r.model, s.secrets);
+            if (r.id) |id| {
+                if (s.id) |old| if (!eq(u8, old, id)) return error.ResponseMismatch;
+                s.id = id;
+            }
+        }
         if (eq(u8, p.type, "response.completed")) {
             s.finished = true;
             const completed = try s.finish(p.response orelse return error.MissingResponse);
