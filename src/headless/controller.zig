@@ -174,6 +174,7 @@ pub fn turn(c: *Controller, initial: ?[]const u8) !u8 {
     errdefer r.closeFiles();
     r.beginLimits();
     v.turn_usage = .{};
+    v.models = .{ .requested = r.opts.model };
     v.terminal_status = null;
     v.dropped_after_tool = false;
     const ran, const succeeded, const frozen = blk: {

@@ -83,6 +83,7 @@ terminal_status: ?Status = null,
 dropped_after_tool: bool = false,
 limits: ?Limits = null,
 turn_usage: m.Spend = .{},
+models: Models = .{},
 calls_in_batch: usize = 0,
 answer: std.ArrayList(u8) = .empty,
 // Execution is serial. Only retain the most recent call, never borrowed
@@ -91,12 +92,48 @@ call: std.ArrayList(u8) = .empty,
 id_len: usize = 0,
 
 pub fn observer(v: *HeadlessHost) rt.Observer {
-    return .{ .ptr = v, .receive = emit, .charged = if (v.json) charge else null, .notifyIdle = notifyIdle };
+    return .{ .ptr = v, .receive = emit, .charged = charge, .notifyIdle = notifyIdle };
 }
 
-pub fn charge(ptr: *anyopaque, usage: m.MeterSnapshot, complete: bool) void {
+const Models = struct {
+    requested: []const u8 = "",
+    served: rt.ServedModel = .{},
+    pending: bool = false,
+
+    fn plain(models: *const Models, a: std.mem.Allocator) ![]const u8 {
+        if (models.served.name()) |name| {
+            if (std.mem.eql(u8, models.requested, name)) return a.print("model={s}", .{name});
+        }
+        return a.print("requested={s} served={s}", .{ models.requested, models.served.name() orelse "?" });
+    }
+};
+
+// Only response budgets carry model metadata. Navigation and startup also emit budgets.
+const ResponseBudget = struct {
+    budget: m.Budget,
+    models: *const Models,
+
+    pub fn jsonStringify(b: ResponseBudget, j: *std.json.Stringify) !void {
+        try j.beginObject();
+        inline for (@typeInfo(m.Budget).@"struct".field_names) |field| {
+            try j.objectField(field);
+            try j.write(@field(b.budget, field));
+        }
+        try j.objectField("requested_model");
+        try j.write(b.models.requested);
+        try j.objectField("model");
+        try j.write(b.models.served.name());
+        try j.endObject();
+    }
+};
+
+pub fn charge(ptr: *anyopaque, usage: m.MeterSnapshot, served: ?rt.ServedModel) void {
     const v: *HeadlessHost = @ptrCast(@alignCast(ptr));
-    v.turn_usage.include(usage, complete);
+    v.turn_usage.include(usage, served != null);
+    if (served) |model| {
+        v.models.served = model;
+        v.models.pending = true;
+    }
 }
 
 // The producer released the mailbox. Serialize with the predicate check
@@ -237,7 +274,10 @@ fn plain(v: *HeadlessHost, a: std.mem.Allocator, e: rt.Report) !void {
             try a.print("[warning] {s} · {s} in TUI · execution facts remain in session.jsonl", .{ try m.feedback.editSummary(a, edit), warning })
         else
             try m.feedback.editSummary(a, edit),
-        .budget => |b| try a.print("[budget] {s} · input share {s}", .{ try m.feedback.budgetSummary(a, b), try m.feedback.inputShare(a, b) }),
+        .budget => |b| try a.print("[budget] {s} · input share {s}{s}", .{
+            try m.feedback.budgetSummary(a, b), try m.feedback.inputShare(a, b),
+            if (v.models.pending) try a.print(" · {s}", .{try v.models.plain(a)}) else "",
+        }),
         .limit => |l| if (l.kind == .cost and !l.known) "[limit] cost unknown" else try a.print("[limit] {t} reached", .{l.kind}),
         .diagnostic => |msg| {
             std.log.warn("{s}", .{try proto.printable(a, msg)});
@@ -263,8 +303,14 @@ pub fn emit(ptr: *anyopaque, e: rt.Report) !void {
     var ar = std.heap.ArenaAllocator.init(v.a);
     defer ar.deinit();
     const a = ar.allocator();
+    if (e == .background_result) v.models.pending = false;
+    defer if (e == .budget) {
+        v.models.pending = false;
+    };
     if (v.json) {
-        try writeJson(v.out, e);
+        if (e == .budget and v.models.pending) {
+            try writeJson(v.out, .{ .budget = ResponseBudget{ .budget = e.budget, .models = &v.models } });
+        } else try writeJson(v.out, e);
         v.heartbeat.wrote(v.io);
     } else {
         try v.plain(a, e);
@@ -287,6 +333,7 @@ pub fn finish(v: *HeadlessHost, outcome: Outcome, duration_ms: u64, turn: u64, r
     const costs = if (v.json) r.costs() else null; // Scan the ledger before taking the stream lock.
     v.stream_lock.lockUncancelable(v.io);
     defer v.stream_lock.unlock(v.io);
+    v.models.pending = false;
     if (costs) |cost| return writeJson(v.out, .{ .result = .{
         .schema = schema,
         .turn = turn,
@@ -310,8 +357,15 @@ pub fn finish(v: *HeadlessHost, outcome: Outcome, duration_ms: u64, turn: u64, r
         .handoff = outcome.handoff,
         .handoff_error = outcome.handoff_error,
         .note_file = outcome.note_file,
+        .requested_model = v.models.requested,
+        .model = v.models.served.name(),
     } });
     try v.finishAnswer(if (outcome.code == 0) v.out else v.err);
+    var ar = std.heap.ArenaAllocator.init(v.a);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try v.line(a, try a.print("[result] status={s} {s}", .{ outcome.status, try v.models.plain(a) }));
+    try v.err.flush();
     if (outcome.failure) |err| {
         try v.err.print("error: {t}", .{err});
         if (outcome.detail(r)) |detail| try v.err.print(": {s}", .{detail});

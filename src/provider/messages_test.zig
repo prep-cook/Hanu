@@ -154,6 +154,7 @@ test "Messages M3: signed resume preserves ordered blocks, original inputs, resu
     defer ar.deinit();
     const a = ar.allocator();
     const v = try calls(a);
+    try t.expectEqualStrings(model, v.served_model.name().?);
     try t.expectEqualStrings("", v.model.assistant_text);
     try t.expectEqualStrings("", v.model.reasoning_summary);
     try t.expectEqual(2, v.model.tool_calls.len);

@@ -85,18 +85,19 @@ pub fn Turn(comptime Runtime: type) type {
 
         pub fn charge(r: *Runtime, job: *ModelJob) void {
             const usage = attemptUsage(job.out, job.sent.load(.acquire), r.opts.price);
-            const complete = if (job.out) |*out| blk: {
+            const completion: ?Runtime.ServedModel = if (job.out) |*out| blk: {
                 const turn = switch (out.*) {
                     .complete => |*v| &v.model,
                     .failed => |*f| &f.partial,
                 };
                 turn.model = r.opts.model;
-                if (out.* == .complete) turn.usage = usage.?;
-                break :blk out.* == .complete;
-            } else |_| false;
+                if (out.* != .complete) break :blk null;
+                turn.usage = usage.?;
+                break :blk out.complete.served_model;
+            } else |_| null;
             const u = usage orelse return;
-            r.spend.include(u, complete);
-            if (r.observer.charged) |notify| notify(r.observer.ptr.?, u, complete);
+            r.spend.include(u, completion != null);
+            if (r.observer.charged) |notify| notify(r.observer.ptr.?, u, completion);
             Accounting.publishUsage(r, .running);
         }
 
