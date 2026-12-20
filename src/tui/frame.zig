@@ -100,6 +100,7 @@ pub fn Frame(comptime App: type) type {
                     try vx.resize(s.a, w, winsize(rows, cols));
                     vx.screen_last.mouse_shape = sent;
                 }
+                if (o.* == .settings) o.settings.config.busy = s.busy();
                 try o.render(&s.view, a, vx.window(), s.view.palette());
                 _ = syncPointer(s);
                 return vx.render(w);

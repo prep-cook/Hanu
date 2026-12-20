@@ -1506,3 +1506,24 @@ test "Reader.get requires both the saved base and the trusted API to match" {
     other_api.trusted_api = .messages;
     try t.expectEqual(null, try get(a, t.io, other_api));
 }
+
+test "display is a user preference, overridden by HANU_TUI" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const change = [_]config.Edit.Change{.{ .name = "tui", .text = "fullscreen" }};
+    try t.expectError(error.UserOnlyKey, config.set(a, t.io, tmp.dir, &env, .project, &change));
+    try config.set(a, t.io, tmp.dir, &env, .user, &change);
+    try env.put("HANU_TUI", "default");
+    const items = try config.explain(a, t.io, tmp.dir, &env, .{});
+    const it = items[comptime config.schema.keyIndex("tui")];
+    try t.expectEqualStrings("\"fullscreen\"", it.target.?);
+    try t.expectEqualStrings("\"default\"", it.value);
+    try t.expectEqualStrings("env", it.source);
+    try env.put("HANU_TUI", "invalid");
+    try t.expectError(error.InvalidConfig, config.explain(a, t.io, tmp.dir, &env, .{}));
+}

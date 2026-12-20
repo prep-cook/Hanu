@@ -1,0 +1,76 @@
+"""Edit public settings over the PTY. Only review can publish a layer."""
+import json, os, pathlib, subprocess, sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from fixture import Lab, Terminal, exe, project, setup
+from settings import see, close
+
+DOWN, UP, HOME, END = b'\x1b[B', b'\x1b[A', b'\x1b[H', b'\x1b[F'
+
+
+def main():
+    setup()
+    os.environ['HANU_HANDOFF_NOTE'] = '1'
+    with Lab('config', None) as lab, Terminal('config') as term:
+        def keys(data, message):
+            os.write(term.fd, data)
+            try:
+                return see(term, message)
+            except AssertionError:
+                print(*term.screen.lines(), sep='\n')
+                raise
+
+        user = pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'hanu/config.json'
+        path = project / '.hanu/config.json'
+        before = path.read_bytes()
+        term.submit('/config', None)
+        see(term, 'Write to: User')
+        keys(b']', 'User only')
+        keys(b'\r' + DOWN * 5 + b'\r', 'Enter stage')
+        keys(b']\r', 'Pending: 1')  # ws -> sse
+        keys(b'[', 'Save or discard')
+        keys(DOWN + b'\r \r', 'Pending: 2')  # store
+        keys(DOWN + b'\r' + b'\x7f' * 4 + b'wrong\r', 'Invalid value')
+        assert path.read_bytes() == before
+        keys(b'\x7f' * 5 + b'1200\r', 'Pending: 3')
+        keys(DOWN * 2 + b'\r\x1b[200~q[r]\x1b[201~\r', 'Pending: 4')  # model
+        keys(b'\x13', 'Enter save')
+        assert path.read_bytes() == before
+        keys(b'\r', 'Saved')
+        expected = dict(json.loads(before), transport='sse', store=True, ws_soft_ttl_s=1200, model='fixtureq[r]')
+        assert json.loads(path.read_bytes()) == expected
+        cli = subprocess.check_output([exe, 'config', 'show'], cwd=project).decode()
+        assert all(any(l.startswith(k + ' ') and json.dumps(expected[k]) in l and l.endswith('project')
+                       for l in cli.splitlines()) for k in ('transport', 'store', 'ws_soft_ttl_s', 'model'))
+        keys(b'r\x13\r', 'inherits')
+        del expected['model']
+        assert json.loads(path.read_bytes()) == expected
+        keys(END + b'\r', 'User only')
+        keys(UP * 8 + b'r\r', 'HANU_HANDOFF_NOTE')
+        keys(HOME + b'[' + END + b'\r]\r\x13\r', 'Saved')
+        assert json.loads(user.read_bytes()) == dict(base_url=lab.base_url, tui='fullscreen')
+        keys(UP + b'\r]', '繁體中文')
+        keys(b'\t\x1b[Z\x07', 'Write to: User')
+        keys(UP + b'\r]\r\x13', 'Enter save')
+        saved = user.read_bytes() + b' '
+        user.write_bytes(saved)
+        keys(b'\r', 'File changed')
+        close(term)
+        assert user.read_bytes() == saved
+        term.submit('/tui', None)
+        see(term, 'Requested: fullscreen')
+        see(term, 'Active: inline')
+        term.submit('/config', None)
+        see(term, 'Write to: User')
+        keys(END + UP + b'\r]\r\x13\r', '已儲存')
+        close(term)
+        term.submit('/status', None)
+        see(term, '狀態 · 設定 · 用量 · 統計')
+        assert json.loads(user.read_bytes())['language'] == 'zh-TW'
+        close(term)
+        assert not lab.wires and not lab.posts and not lab.gets
+        assert b'fixture-only' not in term.raw
+    print('PASS config: staged scalars, CLI parity, scopes, reset, preview and stale save')
+
+
+if __name__ == '__main__':
+    main()

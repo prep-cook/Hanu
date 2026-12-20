@@ -161,6 +161,16 @@ pub fn Commands(comptime App: type) type {
                 try PanelIO.openSettings(s, entry);
                 return s.editor.clear(s.a);
             }
+            if (std.mem.eql(u8, line, "/tui")) {
+                const words = &@import("i18n.zig").of(s.view.lang).config;
+                const fallback = std.mem.eql(u8, s.display.requested, "fullscreen");
+                var buf: [256]u8 = undefined;
+                try s.note(try std.fmt.bufPrint(&buf, "{s}: {s} ({s}) · {s}{s}{s}", .{
+                    words.requested,                                   s.display.requested,                  s.display.source, words.active,
+                    if (fallback) @import("ui.zig").glyph.sep else "", if (fallback) words.fallback else "",
+                }));
+                return s.editor.clear(s.a);
+            }
             if (localArg(line, "/copy")) |arg| {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);

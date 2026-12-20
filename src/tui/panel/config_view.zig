@@ -1,0 +1,169 @@
+//! The grouped list and the selected field share one frame. Only the list
+//! scrolls away from focus; errors and actions stay above the bottom inset.
+const std = @import("std");
+const v = @import("vaxis");
+const i18n = @import("../i18n.zig");
+const kit = @import("../ui.zig");
+const theme = @import("../theme.zig");
+const Doc = @import("../render_text.zig");
+const Viewer = @import("text_viewer.zig");
+const Config = @import("config.zig");
+const Text = []const u8;
+const A = std.mem.Allocator;
+const Words = i18n.Strings.Config;
+const Palette = theme.Palette;
+const list_width = 48;
+
+fn message(c: *const Config, a: A, w: *const Words) !Text {
+    if (c.busy) return w.busy;
+    switch (c.notice) {
+        .none => {},
+        inline else => |note| return @field(w, @tagName(note)),
+    }
+    if (c.rows.len == 0) return w.read_failed;
+    const row = c.current();
+    if (row.env) |name| return a.print("{s} {s}", .{ w.env, name });
+    if (row.user_only and c.scope == .project) return w.user_only;
+    if (row.collection) return w.collection;
+    if (row.is("tui")) return w.fallback;
+    return "";
+}
+
+pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.Language) !void {
+    const words = i18n.of(lang);
+    const w = &words.config;
+    const x = kit.marginAt(win.width);
+    const body = theme.strip(kit.panel(win), x, win.width);
+    const bottom = win.height - 1;
+    const keys: []const Text = if (c.rows.len == 0 or c.busy) &.{words.settings.switch_tab} else switch (c.mode) {
+        .list => if (c.current().locked(c.scope)) &.{ w.check, words.settings.switch_tab } else &.{ w.edit, w.reset, w.check, words.settings.switch_tab },
+        .form => &.{ w.stage, w.back, if (c.current().choices.len == 0) w.move else if (c.current().boolean()) w.toggle else w.cycle },
+        .review => &.{ w.save, w.back },
+    };
+    var n = keys.len;
+    while (n > 0 and kit.hintWidth(keys[0..n]) + 2 + theme.width(words.settings.close) > body.width) n -= 1;
+    kit.footer(pal, win, bottom, keys[0..n], &.{words.settings.close});
+    if (bottom < 2) return;
+    const split = win.width >= 96;
+    const details = if (split) theme.strip(body, list_width + 3, body.width) else body;
+    _ = pal.write(details, bottom - 1, 0, try message(c, a, w), .{ .fg = if (c.notice == .saved) pal.success else pal.warning });
+    if (bottom <= 3 or c.rows.len == 0) return;
+    const scope = w.scopes[@backingInt(c.scope)];
+    var end = pal.write(body, 2, 0, try a.print("{s}: {s}", .{ w.scope, scope }), .{ .fg = pal.accent, .bold = true });
+    if (c.count() != 0) {
+        end = kit.separator(pal, body, 2, end, .default);
+        end = pal.write(body, 2, end, try a.print("{s}: {d}", .{ w.pending, c.count() }), .{ .fg = pal.warning });
+    }
+    const hint = switch (c.mode) {
+        .list => if (c.count() == 0) w.switch_scope else "",
+        .form => words.settings.switch_tab,
+        .review => w.review,
+    };
+    _ = kit.flushRight(pal, body, 2, hint, .{ .fg = pal.subtle }, end +| 2);
+    if (bottom <= 4) return;
+    const room = bottom - 4;
+    const detail_height = if (split) room else @min(room, @as(u16, if (c.mode == .form or c.mode == .review) 8 else 6));
+    const list_height = if (split) room + 1 else room -| (detail_height + 1);
+    if (list_height > 0) {
+        const list = win.child(.{ .width = if (split) list_width + 2 * x else win.width });
+        try rows(c, a, list, list_height, x, pal, w);
+    }
+    try detail(c, a, details, bottom - 1 - detail_height, detail_height, pal, words);
+}
+
+fn rows(c: *Config, a: A, gutter: v.Window, height: u16, x: u16, pal: *const Palette, w: *const Words) !void {
+    const win = kit.panel(gutter);
+    const review = c.mode == .review;
+    const list = if (review) &c.review.list else &c.list;
+    list.page = height;
+    var total: usize = 0;
+    var selected: usize = 0;
+    for (c.rows, 0..) |r, i| {
+        if (review and !r.pending()) continue;
+        if (!review and (i == 0 or c.rows[i - 1].group != r.group)) total += 1;
+        if (i == c.selected) selected = total;
+        total += 1;
+    }
+    if (review) c.review.sync(total) else list.fit(total, selected, selected + 1);
+    const width = win.width -| x;
+    var pos: usize = 0;
+    for (c.rows, 0..) |r, i| {
+        if (review and !r.pending()) continue;
+        if (!review and (i == 0 or c.rows[i - 1].group != r.group)) {
+            if (list.at(pos, 3)) |y| _ = pal.write(win, y, x, w.groups[@backingInt(r.group)], .{ .fg = pal.accent, .bold = true });
+            pos += 1;
+        }
+        const on = if (review) c.review.selected == pos else c.selected == i;
+        const line = list.at(pos, 3);
+        pos += 1;
+        const y = line orelse continue;
+        const bg = kit.listRow(pal, win, y, on, .default);
+        const start = x +| @min(width / 2, 24);
+        const stop = win.width -| 11;
+        const label = if (r.pending()) try a.print("* {s}", .{r.key}) else r.key;
+        const key_width = if (width >= 32) start - x - 1 else width;
+        _ = pal.write(win, y, x, try kit.cut(a, label, key_width), .{ .fg = if (r.pending()) pal.warning else if (r.locked(c.scope)) pal.subtle else pal.text, .bold = on, .bg = bg });
+        if (width < 32) continue;
+        const value = try Doc.single(a, r.value);
+        _ = pal.write(win, y, start, try kit.cut(a, value, stop -| start), .{ .fg = pal.text, .bg = bg });
+        _ = kit.flushRight(pal, win, y, r.source, .{ .fg = pal.subtle, .bg = bg }, stop);
+    }
+    if (x == 0) return;
+    var port = Viewer.viewport(gutter, height, total, x);
+    port.top = list.top;
+    port.y = 3;
+    if (port.thumb()) |thumb| {
+        for (thumb.y..thumb.y + thumb.len) |y| _ = pal.write(gutter, @intCast(y), port.bar(), kit.glyph.scrollbar, .{ .fg = pal.muted });
+    }
+}
+
+fn detail(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Palette, words: *const i18n.Strings) !void {
+    const w = &words.config;
+    const row = c.current();
+    const timing = if (row.is("language") or row.is("theme") or row.is("tui")) w.live else w.next;
+    const end = pal.write(win, top, 0, row.key, .{ .fg = pal.accent, .bold = true });
+    _ = kit.flushRight(pal, win, top, timing, .{ .fg = pal.subtle }, end +| 1);
+    if (height < 2) return;
+    const limit = top + height;
+    var y = top + 1;
+    const control = c.mode == .form;
+    const last = if (control) limit - 1 else limit;
+    const target = if (row.target) |text| try Doc.single(a, text) else w.inherits;
+    const overridden = row.target != null and !std.mem.eql(u8, @tagName(c.scope), row.source);
+    const source = if (overridden) try a.print("{s} ({s})", .{ row.source, w.overridden }) else row.source;
+    const labels = [_]Text{ w.before, w.target, w.effective, words.settings.source };
+    const values = [_]Text{ if (row.original) |s| try Doc.single(a, s) else w.inherits, target, try Doc.single(a, row.value), source };
+    var longest: u16 = 0;
+    for (labels) |label| longest = @max(longest, theme.width(label));
+    for (labels, values, 0..) |label, val, i| {
+        if (i == 0 and !row.pending()) continue;
+        if (y >= last) break;
+        _ = pal.write(win, y, 0, label, .{ .fg = pal.subtle });
+        _ = pal.write(win, y, longest + 2, val, .{ .fg = if (i == 1 and row.pending()) pal.warning else pal.text });
+        y += 1;
+    }
+    if (!control) return;
+    if (y + 2 < limit) y += 1;
+    if (row.choices.len == 0) {
+        pal.bar(win, y, pal.composer_bg);
+        const text = c.field.visible(win.width);
+        const caret = c.field.cursor - (c.field.len - text.len);
+        _ = pal.write(win, y, 0, text, .{ .fg = pal.text, .bg = pal.composer_bg });
+        win.showCursor(theme.width(text[0..caret]), y);
+        return;
+    }
+    c.choice.list.page = limit - y;
+    c.choice.sync(row.choices.len);
+    for (row.choices, 0..) |item, i| {
+        const line = c.choice.list.at(i, y) orelse continue;
+        const active = c.choice.selected == i;
+        const bg = if (active) pal.selection_bg else v.Color.default;
+        if (active) pal.bar(win, line, bg);
+        const label = if (row.is("language")) switch (std.meta.stringToEnum(i18n.Language, item).?) {
+            .en => "English",
+            .@"zh-TW" => "繁體中文",
+            .@"zh-CN" => "简体中文",
+        } else item;
+        _ = pal.write(win, line, 0, label, .{ .fg = if (active) pal.focus else pal.text, .bg = bg, .bold = active });
+    }
+}

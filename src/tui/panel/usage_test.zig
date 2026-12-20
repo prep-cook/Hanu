@@ -672,11 +672,12 @@ test "settings cell goldens at 120x40 and 60x20, all languages, both Usage views
             .cwd = "/tmp/demo",
             .model = "m",
             .effort = "high",
-            .status = .{ .provider = "Responses", .key_source = "env DEMO_KEY", .sources = "flag", .settings = &.{.{ .key = "context_window", .source = "flag" }} },
+            .status = .{ .provider = "Responses", .key_source = "env DEMO_KEY", .sources = "flag" },
             .meter = .{ .turn = 1, .cost_microusd = 20_000 },
             .rows = &.{.{ .model = "m", .requests = 1, .priced = 1, .cost = 20_000 }},
         };
         for ([_]Tab{ .status, .config, .usage, .usage, .stats }, 0..) |tab, i| {
+            panel.config.rows = &.{.{ .key = "context_window", .source = "flag", .value = "8192" }};
             panel.tab = tab;
             panel.usage.mode = if (i == 3) .agents else .session;
             try panel.render(a, win, pal, input);
@@ -684,7 +685,7 @@ test "settings cell goldens at 120x40 and 60x20, all languages, both Usage views
             try testing.expectEqualStrings("", try rowText(a, win, 1));
             for (0..win.height) |y| {
                 const row = try rowText(a, win, @intCast(y));
-                try testing.expect(row.len == 0 or mem.startsWith(u8, row, "  "));
+                try testing.expect(row.len == 0 or mem.startsWith(u8, row, "  ") or (tab == .config and mem.startsWith(u8, row, kit.glyph.select ++ " ")));
                 try testing.expect(theme.width(row) <= cols - 2 and !has(row, "\u{273b}"));
             }
             try testing.expectEqual(cols - 2, theme.width(try rowText(a, win, win.height - 1)));
@@ -693,7 +694,10 @@ test "settings cell goldens at 120x40 and 60x20, all languages, both Usage views
                     try testing.expectEqualStrings(gold.key, try rowText(a, win, 9));
                     try testing.expectEqualStrings(gold.servers, try rowText(a, win, 10));
                 },
-                .config => try testing.expectEqualStrings("  context_window  flag", try rowText(a, win, 3)),
+                .config => {
+                    const row = try rowText(a, win, 4);
+                    try testing.expect(has(row, "context_window") and has(row, "8192") and has(row, "flag"));
+                },
                 .usage => {
                     try testing.expectEqualStrings(gold.modes, try rowText(a, win, 2));
                     try testing.expectEqualStrings("", try rowText(a, win, 3));
@@ -774,5 +778,24 @@ test "Status sanitizes and wraps by grapheme, stacks at 20 and keeps the active 
         panel.tab = .stats;
         try panel.render(a, small, pal, input);
         try testing.expectEqualStrings("  Stats", try rowText(a, small, 0));
+    }
+}
+
+test "Config keeps the caret, controls and error inside short and split frames" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var panel: Settings = .{ .tab = .config };
+    panel.config.rows = &.{.{ .key = "model", .value = "很長的模型名稱", .source = "project" }};
+    _ = panel.key(.{ .codepoint = v.Key.enter }, false);
+    panel.config.notice = .invalid;
+    for ([_]u16{ 1, 18, 60, 95, 96, 120, 60 }) |cols| {
+        for ([_]u16{ 1, 2, 4, 6, 9, 20 }) |height| {
+            const win = try testWindow(a, cols, height);
+            try panel.render(a, win, theme.palette(.main), .{ .lang = .@"zh-TW" });
+            if (cols < 60 or height < 4) continue;
+            try testing.expect(has(try rowText(a, win, height - 2), "值無效"));
+            try testing.expect(has(try rowText(a, win, height - 1), "Enter 暫存"));
+        }
     }
 }

@@ -7,7 +7,8 @@ const proto = @import("term_proto");
 const v = @import("vaxis");
 const rt = @import("hanu_runtime");
 const m = @import("hanu_model");
-const theme = @import("theme.zig");
+pub const theme = @import("theme.zig");
+pub const Config = @import("panel/config.zig");
 const View = @import("view.zig");
 const overlays = @import("panel/overlays.zig");
 const framing = @import("decoder.zig");
@@ -38,6 +39,8 @@ io: Io,
 engine: *rt,
 view: View,
 config_dir: ?[]const u8 = null,
+config: ?Config.Service = null,
+display: Config.Display = .{},
 cache_dir: ?Io.Dir = null,
 skills: []const []const u8,
 wake_fds: [2]posix.fd_t,
@@ -132,6 +135,10 @@ pub fn note(s: *App, msg: []const u8) !void {
     try s.view.note(msg);
 }
 
+pub fn busy(s: *const App) bool {
+    return s.worker != null and !s.turn_ended.load(.acquire);
+}
+
 pub fn closeOverlay(s: *App) void {
     _ = s.opened.fetchAdd(1, .monotonic);
     if (s.overlay) |*o| {
@@ -184,6 +191,7 @@ pub fn event(s: *App, e: framing.Event) !void {
             var opening: u64 = undefined;
             var move: ?rt.MoveToken = null;
             var picked: ?Sessions.Action = null;
+            var config_request: ?Config.Request = null;
             var kept = std.heap.ArenaAllocator.init(s.a);
             defer kept.deinit();
             const modal: ?overlays.Action = blk: {
@@ -218,6 +226,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                     }
                     break :blk null;
                 };
+                if (o.* == .settings) o.settings.config.busy = s.busy();
                 const act: overlays.Action = o.key(&s.view, k.k, k.pasted) catch |err| close: {
                     try s.view.note(@errorName(err));
                     break :close .close;
@@ -225,6 +234,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 switch (act) {
                     .none, .agents, .stats => {},
                     // The overlay owns the text; keep a copy past the lock.
+                    .config => |action| config_request = try o.settings.config.request(kept.allocator(), action),
                     .session => |asked| picked = try asked.copy(kept.allocator()),
                     .close, .rewind => s.closeOverlay(),
                     .logs => _ = try Commands.openLog(s, .logs),
@@ -235,6 +245,7 @@ pub fn event(s: *App, e: framing.Event) !void {
             if (modal) |action| {
                 // A closed settings panel leaves no read behind; joined outside the lock they take.
                 if (action == .close) PanelIO.stopReaders(s);
+                if (config_request) |req| PanelIO.configAction(s, opening, req);
                 if (action == .agents) PanelIO.readAgents(s, opening);
                 if (action == .stats) PanelIO.readStats(s, opening);
                 if (action == .rewind) _ = try Worker.ctl(s, .{ .rewind = action.rewind });
@@ -250,7 +261,7 @@ pub fn event(s: *App, e: framing.Event) !void {
             const now = Io.Clock.awake.now(s.io).toMilliseconds();
             pressed = true;
             const browsing = s.editor.search != null or k.k.matches(v.Key.up, .{}) or k.k.matches(v.Key.down, .{});
-            const action = try s.editor.press(s.a, k.k, k.pasted, s.worker != null and !s.turn_ended.load(.acquire), now);
+            const action = try s.editor.press(s.a, k.k, k.pasted, s.busy(), now);
             // A draft recalled from history or search does not open the popup.
             if (browsing or action == .recall) s.view.ui.slash.dismiss(s.editor.bytes.items);
             switch (action) {
@@ -452,6 +463,8 @@ pub fn loop(s: *App, initial: ?[]const u8) !void {
 pub const Status = @import("panel/status.zig");
 
 pub const Preferences = struct {
+    config: ?Config.Service = null,
+    display: Config.Display = .{},
     status: Status.Data = .{},
     started: ?*bool = null,
     theme: []const u8,
@@ -570,6 +583,8 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
             .effort = opts.reasoning_effort,
         },
         .config_dir = prefs.config_dir,
+        .config = prefs.config,
+        .display = prefs.display,
         .cache_dir = prefs.cache_dir,
         .skills = opts.skills,
         .wake_fds = fds,

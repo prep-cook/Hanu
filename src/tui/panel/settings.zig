@@ -15,7 +15,7 @@ const report = @import("report.zig");
 const Settings = @This();
 
 pub const Tab = enum { status, config, usage, stats };
-pub const Action = enum { none, close, agents, stats };
+pub const Action = union(enum) { none, close, agents, stats, config: Config.Action };
 pub const Input = struct {
     lang: m.Language = .en,
     version: []const u8 = "",
@@ -30,11 +30,13 @@ pub const Input = struct {
 };
 
 tab: Tab = .status,
+config: Config = .{},
 usage: Usage = .{},
 stats: Stats = .{},
 positions: std.EnumArray(Tab, ListCursor) = .initFill(.{}),
 
 pub fn deinit(s: *Settings) void {
+    s.config.deinit();
     s.usage.deinit();
     s.stats.deinit();
 }
@@ -47,6 +49,7 @@ fn switchTab(s: *Settings, back: bool) Action {
     const count = std.enums.values(Tab).len;
     const step: usize = if (back) count - 1 else 1;
     s.tab = @fromBackingInt(@intCast((@backingInt(s.tab) + step) % count));
+    if (s.tab == .config and s.config.rows.len == 0) return .{ .config = .load };
     if (s.tab == .stats and s.stats.state == .idle) {
         s.stats.state = .loading;
         return .stats;
@@ -55,14 +58,22 @@ fn switchTab(s: *Settings, back: bool) Action {
 }
 
 pub fn key(s: *Settings, k: v.Key, pasted: bool) Action {
-    if (pasted) return .none;
-    if (k.matchExact(v.Key.tab, .{ .shift = true })) return s.switchTab(true);
-    if (!k.matchExact(k.codepoint, .{})) return .none;
+    if (!pasted) {
+        if (k.matchExact(v.Key.escape, .{})) return .close;
+        if (k.matchExact(v.Key.tab, .{ .shift = true }) or k.matchExact(v.Key.left, .{})) return s.switchTab(true);
+        if (k.matchExact(v.Key.tab, .{}) or k.matchExact(v.Key.right, .{})) return s.switchTab(false);
+    }
+    if (s.tab == .config) {
+        if (!pasted and k.matchExact('c', .{ .ctrl = true })) return .close;
+        return switch (s.config.key(k, pasted)) {
+            .none => .none,
+            else => |action| .{ .config = action },
+        };
+    }
+    if (pasted or !k.matchExact(k.codepoint, .{})) return .none;
     const list = s.cursor();
     switch (k.codepoint) {
-        v.Key.escape, 'q' => return .close,
-        v.Key.tab, v.Key.right => return s.switchTab(false),
-        v.Key.left => return s.switchTab(true),
+        'q' => return .close,
         v.Key.home => list.top = 0,
         v.Key.end => list.top = std.math.maxInt(u32),
         '[', ']' => if (s.tab == .usage) {
@@ -93,16 +104,19 @@ fn tabs(pal: *const theme.Palette, body: v.Window, y: u16, labels: []const []con
     }
 }
 
-pub fn render(s: *Settings, a: std.mem.Allocator, win: v.Window, pal: *const theme.Palette, input: Input) !void {
+pub fn render(s: *Settings, a: std.mem.Allocator, win: v.Window, active: *const theme.Palette, input: Input) !void {
+    const pal = if (s.tab == .config) s.config.palette(active) else active;
+    const lang = if (s.tab == .config) s.config.language(input.lang) else input.lang;
     pal.canvas(win);
     win.hideCursor();
     if (win.width == 0 or win.height == 0) return;
-    const words = &i18n.of(input.lang).settings;
+    const words = &i18n.of(lang).settings;
     const x = kit.marginAt(win.width);
     const body = theme.strip(kit.panel(win), x, win.width);
     kit.panelHeader(pal, win, 0, "", &.{});
     tabs(pal, body, 0, &words.tabs, @backingInt(s.tab), pal.overlay_bg);
     if (win.height == 1) return;
+    if (s.tab == .config) return @import("config_view.zig").render(&s.config, a, win, pal, lang);
     const keys: []const []const u8 = switch (s.tab) {
         .usage => if (s.usage.mode == .agents)
             &.{ words.switch_tab, words.switch_view, words.refresh, words.scroll }
@@ -146,7 +160,7 @@ fn layout(s: *const Settings, a: std.mem.Allocator, width: u16, input: Input) ![
     const words = &i18n.of(input.lang).settings;
     return switch (s.tab) {
         .status => try Status.lines(a, width, input),
-        .config => try Config.lines(a, width, words, input.status.settings),
+        .config => unreachable,
         .usage => switch (s.usage.mode) {
             .session => try Usage.sessionLines(a, width, input.meter, input.rows, words),
             .agents => try Usage.agentsLines(a, width, &s.usage, words),
