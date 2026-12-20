@@ -1610,6 +1610,8 @@ test "same packet Enter Alt-Up targets the submitted skill; a key paste or modal
     s.worker = .{ .any_future = null, .result = {} }; // explicitly step the owner between byte packets
     try s.decoder.feed(&s, "A\r  /skill sample  \r" ++ alt_up ++ "\x1b[1;3:2A");
     try t.expect(s.request == 1 and r.steered == 0 and r.queue.len == 3);
+    try s.decoder.feed(&s, "\x1b[Z");
+    try t.expect(s.loan != null);
     try r.drainCommands();
     try t.expect(r.steered == 1 and s.view.steering.len == 1);
     try s.decoder.feed(&s, "!"); // acknowledgement won: publish the edit before this key
@@ -3972,6 +3974,17 @@ test "Observer messages leave View.ui untouched until the TTY consumes invalidat
     try s.view.syncUi();
     try t.expect(s.view.ui.fold == .committed and s.view.ui.commit.block == 0 and s.view.ui.shift == 0);
     try t.expect(!s.view.ui.thinking);
+}
+
+test "backtab outside settings preserves feedback but breaks a yank chain" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    try s.decoder.feed(&s, "/copy\r\x1b[Z");
+    try t.expectEqualStrings("No assistant answer to copy", s.view.feedback.items);
+    try s.decoder.feed(&s, "one two\x17\x17\x19\x1b[Z\x1by");
+    try t.expectEqualStrings("one ", s.editor.bytes.items);
 }
 
 test "settings entry is local, preserves a draft and never completes on backtab" {

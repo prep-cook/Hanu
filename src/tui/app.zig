@@ -187,6 +187,8 @@ pub fn event(s: *App, e: framing.Event) !void {
             const modal: ?overlays.Action = blk: {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
+                // Outside Settings, backtab is unbound and only interrupts edit chains.
+                if (k.k.matchExact(v.Key.tab, .{ .shift = true }) and (s.overlay == null or s.overlay.? != .settings)) return;
                 try s.view.syncUi();
                 Worker.receiveEdit(s);
                 if (s.loan != null and !k.pasted and k.k.matchExact(v.Key.up, .{ .alt = true })) return;
@@ -198,8 +200,6 @@ pub fn event(s: *App, e: framing.Event) !void {
                 s.view.hint.clearRetainingCapacity();
                 opening = s.opened.load(.monotonic);
                 if (k.pasted and s.paste_overlay != null and s.paste_overlay.? != opening) return;
-                // Backtab never completes a command or acts as forward Tab.
-                if (k.k.matchExact(v.Key.tab, .{ .shift = true }) and (s.overlay == null or s.overlay.? != .settings)) return;
                 const o = if (s.overlay) |*o| o else {
                     if (!k.pasted and k.k.matches('p', .{ .ctrl = true })) {
                         _ = try Commands.openLog(s, .smart);
