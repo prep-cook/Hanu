@@ -10,7 +10,7 @@ help_title: []const u8,
 help: Help,
 /// The /help footer and find line. Other viewers show the English table.
 viewer: Viewer,
-/// Transcript cells: grouped Bash calls and stopped background tasks.
+/// Bash calls, background controls and stopped tasks.
 activity: Activity,
 settings: Settings,
 
@@ -35,6 +35,11 @@ pub const Activity = struct {
     running_many: []const u8,
     failed: []const u8,
     expand: []const u8,
+    move_hint: []const u8,
+    move_hint_tmux: []const u8,
+    move_unsupported: []const u8,
+    move_unavailable: []const u8,
+    moved: []const u8,
     stop_task: []const u8,
     stopped: []const u8,
     cancel_failed: []const u8,

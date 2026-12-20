@@ -190,6 +190,59 @@ def tool_chain():
     print('PASS single wake cannot bypass 6/6 via seven tools; blocked(question), no new watch, full human replay', flush=True)
 
 
+def handover():
+    release = project / 'release-bash'
+    command = 'echo started; until test -e release-bash; do sleep .05; done; echo finished'
+
+    def reply(body, i, conn):
+        item = tool('long', command) if i == 1 else answer('Continuing' if i == 2 else 'Task complete')
+        return [complete(str(i), item)], False
+
+    def shown(text):
+        return any(text in line for line in term.screen.lines())
+
+    with Lab('move', reply) as lab, Terminal('move', ['advisor']) as term:
+        at = term.submit('start a long command', end='working')
+        # The file barrier keeps Bash alive through the model's next request.
+        until(term, lambda: shown('ctrl+b to run in background'), 'silent command hint')
+        os.write(term.fd, b'\x02')
+        term.until(at, [term.osc('done')])
+        until(term, lambda: shown('Continuing'), 'model continued before exit')
+        receipt, = outputs(lab.wires[1][1])
+        first, moved, *_ = receipt['output'].splitlines()
+        prefix = 'moved to background by the user, task ID '
+        assert first == 'started' and moved.startswith(prefix), receipt
+        task = moved.removeprefix(prefix)
+        assert shown('moved to background as task ' + task), term.screen.lines()
+        until(term, lambda: any(task in line and 'waiting' in line for line in term.screen.lines()), 'idle dock')
+        os.write(term.fd, b'\x14')
+        until(term, lambda: shown('Progress') and any(task in line and 'running' in line
+                                                     for line in term.screen.lines()), 'task in Progress')
+        os.write(term.fd, b'\x1b')
+        until(term, lambda: shown('Message Hanu'), 'close Progress')
+        assert not events(lab.wires[1][1])
+        at = len(term.raw)
+        release.touch()
+        term.until(at, [f'bg {task} · origin'.encode()])
+        term.until(at, [b'Task complete'])
+        result, = events(lab.wires[2][1])
+        assert result['id'] == task and result['exit_code'] == 0, result
+        sd = locate(lab.wires[0][1]['prompt_cache_key'])
+        assert (sd / result['archive']).read_text() == 'started\nfinished\n'
+
+    release.unlink()
+    with Lab('no-move', reply) as lab, Terminal('no-move') as term:
+        term.resize(32, 60)
+        at = term.submit('run in foreground', end='working')
+        until(term, lambda: shown('Bash('), 'foreground command')
+        os.write(term.fd, b'\x02')
+        until(term, lambda: shown('Background tasks require Advisor with Responses.'), 'unsupported role')
+        release.touch()
+        term.until(at, [term.osc('done')])
+        assert 'finished' in outputs(lab.wires[1][1])[0]['output']
+    print('PASS Ctrl+B returns the foreground receipt before exit, then delivers one task result', flush=True)
+
+
 def detached_agent():
     (project / '.hanu/models.json').write_text(json.dumps({'version': 1, 'models': {'worker-m': {'efforts': ['low']}}}))
     draft = 'this draft stays private until Enter'
@@ -263,6 +316,7 @@ def detached_agent():
 
 
 setup()
+handover()
 hard_cap()
 tool_chain()
 detached_agent()

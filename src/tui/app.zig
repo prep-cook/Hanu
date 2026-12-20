@@ -16,6 +16,7 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const posix = std.posix;
 const term = @import("term.zig");
+const i18n = @import("i18n.zig");
 const projection = @import("projection.zig");
 
 const Opener = @import("opener.zig").Opener(App);
@@ -181,6 +182,7 @@ pub fn event(s: *App, e: framing.Event) !void {
             // Before any overlay: Ctrl+Z suspends from every view.
             if (!k.pasted and k.k.matches('z', .{ .ctrl = true })) return Terminal.pause(s);
             var opening: u64 = undefined;
+            var move: ?rt.MoveToken = null;
             var picked: ?Sessions.Action = null;
             var kept = std.heap.ArenaAllocator.init(s.a);
             defer kept.deinit();
@@ -201,6 +203,15 @@ pub fn event(s: *App, e: framing.Event) !void {
                 opening = s.opened.load(.monotonic);
                 if (k.pasted and s.paste_overlay != null and s.paste_overlay.? != opening) return;
                 const o = if (s.overlay) |*o| o else {
+                    // Default tmux consumes the first Ctrl+B and forwards the second.
+                    if (!k.pasted and s.editor.search == null and k.k.matches('b', .{ .ctrl = true })) {
+                        const info = s.view.movable orelse {
+                            const text = i18n.of(s.view.lang).activity;
+                            return s.view.note(if (s.engine.opts.canTask()) text.move_unavailable else text.move_unsupported);
+                        };
+                        move = info.token;
+                        break :blk null;
+                    }
                     if (!k.pasted and k.k.matches('p', .{ .ctrl = true })) {
                         _ = try Commands.openLog(s, .smart);
                         return;
@@ -230,6 +241,10 @@ pub fn event(s: *App, e: framing.Event) !void {
                 if (picked) |act| try PanelIO.sessionAction(s, act);
                 try Worker.askWindow(s, .ask);
                 return; // never forward modal keys (including Esc) to the editor/runtime
+            }
+            if (move) |token| {
+                _ = try Worker.ctl(s, .{ .move_to_background = token });
+                return;
             }
             if (!k.pasted and try Commands.slashKey(s, k.k)) return;
             const now = Io.Clock.awake.now(s.io).toMilliseconds();
@@ -531,6 +546,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
             .host = host,
             .ui = .{ .active = active },
             .lang = prefs.language,
+            .tmux = base.get("TMUX") != null,
             .home_dir = prefs.home,
             .role = opts.identity.role,
             .version = @import("features").version,

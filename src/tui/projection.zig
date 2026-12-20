@@ -5,6 +5,7 @@ const Usage = @import("panel/usage.zig");
 const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
 const proto = @import("term_proto");
+const i18n = @import("i18n.zig");
 const kit = @import("ui.zig");
 const cells = @import("cells.zig");
 const Block = cells.Block;
@@ -178,6 +179,7 @@ fn rollback(s: *View) void {
     }
     s.streams = .{};
     s.running = null;
+    s.movable = null;
 }
 
 fn replaceOutput(s: *View, b: *Block, bytes_in: []const u8, total: u64) !void {
@@ -307,6 +309,7 @@ pub fn update(s: *View, e: rt.Report) !void {
         .tool_started => |id| {
             const b = orderCall(s, try card(s, id));
             b.state = .running;
+            s.movable = null;
             b.staged = false;
             b.since = s.now();
             s.running = s.calls.items[b.ordinal - 1];
@@ -336,8 +339,17 @@ pub fn update(s: *View, e: rt.Report) !void {
             const archive = if (result.archive) |path| try s.a.dupe(u8, path) else null;
             if (b.archive) |path| s.a.free(path);
             b.archive = archive;
-            try replaceOutput(s, b, result.output, result.bytes);
             s.running = null;
+            s.movable = null;
+            if (result.task_id) |id| {
+                // On replay, limit notices or edit diagnostics can follow the receipt.
+                var buf: [128]u8 = undefined;
+                const marker = try std.fmt.bufPrint(&buf, "moved to background by the user, task ID {s}", .{id});
+                const before, const after = mem.cutLast(u8, result.output, marker) orelse return replaceOutput(s, b, result.output, result.bytes);
+                const text = try s.a.print("{s}{s} {s}{s}", .{ before, i18n.of(s.lang).activity.moved, id, after });
+                defer s.a.free(text);
+                try replaceOutput(s, b, text, result.bytes);
+            } else try replaceOutput(s, b, result.output, result.bytes);
         },
         .tool_finished => {},
         .budget => |budget| {

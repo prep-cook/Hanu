@@ -4051,3 +4051,69 @@ test "settings entry is local, preserves a draft and never completes on backtab"
     try s.decoder.feed(&s, "/co\t");
     try t.expectEqualStrings("/context", s.editor.bytes.items);
 }
+
+const moving_call: rt.Movable = .{ .token = .{ .key = .{ .epoch = .initial, .attempt = 4 }, .ordinal = 2 }, .start_ms = 1000 };
+
+test "Ctrl+B only posts the spawned token from the composer, even before the hint" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .interactive = true,
+        .identity = .{ .role = .advisor },
+        .link = .{ .url = "http://fixture.invalid", .key = "fixture" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
+    defer engine.deinit();
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    defer s.closeOverlay();
+    s.worker = .{ .any_future = null, .result = {} };
+    try projection.update(&s.view, .{ .tool_started = "call" });
+    try s.decoder.feed(&s, "draft\x02");
+    try t.expectEqualStrings("No Bash command is ready to move.", s.view.hint.items);
+    engine.queue.movable = moving_call.token;
+    s.view.tmux = true;
+    try Worker.observer(&s).movable.?(&s, .{ .token = moving_call.token, .start_ms = s.view.now() });
+    try s.decoder.feed(&s, "\x1b[200~\x02\x1b[201~");
+    s.overlay = overlays.progressView(&s.view);
+    try s.decoder.feed(&s, "\x02");
+    try t.expect(s.overlay.? == .progress);
+    try t.expect(engine.queue.popCommandMatching(s.io, .all) == null);
+    s.closeOverlay();
+    try s.decoder.feed(&s, "\x02");
+    const event = engine.queue.popCommandMatching(s.io, .all) orelse return error.ExpectedMove;
+    defer event.release(s.a);
+    try t.expectEqualDeep(moving_call.token, event.data.command.move_to_background);
+    try t.expectEqualStrings("draft", s.editor.bytes.items);
+}
+
+test "Ctrl+B hint starts strictly after two seconds from spawn without output" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var screen = try v.Screen.init(a, .{ .cols = 60, .rows = 8, .x_pixel = 0, .y_pixel = 0 });
+    const w: v.Window = .{ .screen = &screen, .width = 60, .height = 8, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    try projection.update(&s.view, .{ .status = .{ .working = .{} } });
+    try projection.update(&s.view, .{ .tool_call = .{ .call_id = "call", .args = .{ .command = "sleep 30" } } });
+    try projection.update(&s.view, .{ .tool_started = "call" });
+    try t.expectEqual(2, try history.liveCells(&s.view, a, w, 9000));
+    const spawned = Worker.observer(&s).movable orelse return error.MissingObserver;
+    try spawned(&s, moving_call);
+    try t.expectEqual(2, try history.liveCells(&s.view, a, w, 3000));
+    s.view.palette().canvas(w);
+    try t.expectEqual(3, try history.liveCells(&s.view, a, w, 3001));
+    try t.expectEqualStrings("     ctrl+b to run in background", try screenRow(a, w, 6));
+    s.view.tmux = true;
+    s.view.palette().canvas(w);
+    _ = try history.liveCells(&s.view, a, w, 4000);
+    try t.expectEqualStrings("     ctrl+b ctrl+b to run in background", try screenRow(a, w, 6));
+    try projection.update(&s.view, .rollback);
+    try t.expect(s.view.movable == null);
+}

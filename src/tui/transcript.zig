@@ -4,6 +4,7 @@ const std = @import("std");
 const v = @import("vaxis");
 const Selection = @import("selection.zig");
 const theme = @import("theme.zig");
+const i18n = @import("i18n.zig");
 const kit = @import("ui.zig");
 const cells = @import("cells.zig");
 const Block = cells.Block;
@@ -94,6 +95,13 @@ pub fn liveCells(s: *View, a: A, win: v.Window, tick: i64) !u16 {
     if (win.height == 0 or win.width == 0) return 0;
     var c = s.cellCtx(a, tick);
     c.fold = .live;
+    // The working frame ticks on the awake clock even for a silent command.
+    if (s.movable) |info| {
+        if (tick - info.start_ms > 2000) {
+            const text = i18n.of(s.lang).activity;
+            c.move_hint = if (s.tmux) text.move_hint_tmux else text.move_hint;
+        }
+    }
     regroup(s, .live);
     holdHint(s, tick);
     const w = theme.strip(win, 0, win.width -| 1);

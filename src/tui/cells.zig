@@ -222,6 +222,7 @@ pub const Ctx = struct {
     pal: *const theme.Palette,
     links: ?Doc.Links = null,
     tick: i64 = 0,
+    move_hint: ?[]const u8 = null,
     fold: Fold = .committed,
     thinking: bool = true, // the viewer's Ctrl+T
     home: []const u8 = "",
