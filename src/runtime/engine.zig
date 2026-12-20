@@ -113,6 +113,8 @@ pub const Report = union(enum) {
         ms: u64,
         archive: ?[]const u8 = null,
         log_incomplete: bool = false,
+
+        pub const jsonStringify = m.writeCallFields;
     },
     reasoning_done: []const u8,
     steering_count: usize,

@@ -164,6 +164,20 @@ test "JSONL tool_call includes the optional description alongside the command" {
     , out.written());
 }
 
+test "JSONL tool_summary keeps ordinary calls byte-identical and includes a handover ID" {
+    const t = std.testing;
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var v: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    try HeadlessHost.emit(&v, rt.Report.tool(.{ .call_id = "x", .exit_code = 0, .total_bytes = 2, .duration_ms = 7 }, "ok"));
+    try HeadlessHost.emit(&v, rt.Report.tool(.{ .call_id = "y", .task_id = "bg-1-2-17" }, "moved"));
+    try t.expectEqualStrings(
+        \\{"tool_summary":{"id":"x","output":"ok","code":0,"failed":false,"timed_out":false,"cancelled":false,"bytes":2,"ms":7,"archive":null,"log_incomplete":false}}
+        \\{"tool_summary":{"id":"y","output":"moved","code":null,"failed":false,"task_id":"bg-1-2-17","timed_out":false,"cancelled":false,"bytes":0,"ms":0,"archive":null,"log_incomplete":false}}
+        \\
+    , out.written());
+}
+
 test "compact plain output owns one bounded command and quotes every terminal fact" {
     const t = std.testing;
     var out: Io.Writer.Allocating = .init(t.allocator);

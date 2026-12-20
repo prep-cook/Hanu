@@ -470,9 +470,8 @@ pub const EditSummary = struct {
     tools_altered: usize = 0,
 };
 
-// Journal and replay hashes include existing null fields. An absent description
-// must not change those bytes, even when the writer emits other nulls.
-fn writeCallFields(value: anytype, j: *std.json.Stringify) !void {
+/// Preserve existing nulls in journal hashes and JSONL, but omit absent descriptions and task IDs.
+pub fn writeCallFields(value: anytype, j: *std.json.Stringify) !void {
     try j.beginObject();
     inline for (@typeInfo(@TypeOf(value.*)).@"struct".field_names) |name| {
         const field = @field(value, name);
