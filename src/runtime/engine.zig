@@ -40,6 +40,7 @@ pub const Options = struct {
     background: m.task.Policy = .{},
     record_files: bool = false,
     interactive: bool = false,
+    live_steering: bool = false,
     defer_navigation: bool = false,
     identity: Identity = .{},
     legacy_hash: ?m.BlobHash = null,
@@ -65,17 +66,10 @@ pub const Options = struct {
         return o.interactive and o.identity.role == .advisor and o.link.supportsBackground();
     }
 
-    const todo_prompt = "\n\nKeep your plan in $HANU_TODO_FILE, one item per line: \"- [x] done\", \"- [>] current\", \"- [ ] pending\".";
-
-    pub fn stripTodoPrompt(a: A, full: []const u8) ![]const u8 {
-        const at = std.mem.find(u8, full, todo_prompt) orelse return full;
-        defer a.free(full);
-        return std.mem.concat(a, u8, &.{ full[0..at], full[at + todo_prompt.len ..] });
-    }
-
     fn instructions(o: Options, a: A, io: Io, cwd: []const u8) ![]const u8 {
         var buf: [project_instructions.limit]u8 = undefined;
-        const full = try m.prompt.build(a, cwd, host_os, "bash", o.skills, .{
+        return m.prompt.build(a, cwd, host_os, "bash", o.skills, .{
+            .mode = if (o.interactive) .interactive else if (o.live_steering) .steerable else .unattended,
             .project = if (o.identity.role == .advisor) null else project_instructions.load(io, cwd, &buf) catch null,
             .role = o.identity.role,
             .can_task = o.canTask(),
@@ -83,8 +77,6 @@ pub const Options = struct {
             .extra = o.advisor_text,
             .replace = o.replace_advisor,
         });
-        if (o.interactive) return full;
-        return stripTodoPrompt(a, full);
     }
 };
 

@@ -67,6 +67,10 @@
 
 Agent 和 Advisor 只暴露 `bash(command, timeout_s?, cwd?, description?)`。两者的提示词都在 `bash` 指令之后始终附上一句 `Run hanu mcp ls in Bash to discover available MCP servers and tools.` 服务列表不改变前缀，也不改变工具 schema。
 
+无界面运行且无人值守时，Hanu 在会话的缓存前缀中为 Responses、Chat 和 Messages 添加同一行：`This run is unattended: no one will reply until it ends. Do the task now; do not stop to ask for approval.` 单用 `-p` 时，Hanu 不读取标准输入。使用 `--json-events` 时，如果标准输入是终端、`/dev/null` 或普通文件，Hanu 也会添加这一行。TUI 和通过管道或套接字接收 JSON 输入的会话可以实时接收回复，因此省略这一行。
+
+模型可能给出计划、请求批准后就结束运行。此时调用方收到退出码 `0`，但模型没有做任何改动。项目负责人于 2026-12-20 决定，Hanu 只告知模型运行结束前无人回复，不检测审批请求，不阻止运行结束，也不改变退出码。
+
 在 agent 启动或恢复时，从 `start_dir` 向上搜索，直到最近的包含 `.git` 文件或目录的目录；不在任何 Git 工作树内时，只检查 `start_dir`。将找到的第一个真实路径严格位于该根目录内的普通文件 `AGENTS.md`（允许根内符号链接，忽略逃逸到根外的符号链接）追加到指令中、Skills 索引之前。超过 32 KiB 的文件按 UTF-8 边界截断并标记截断。查找或读取错误、空文件和无效 UTF-8 不添加段落。添加段落会改变恢复时的前缀。Advisor 跳过此查找。
 
 当[后台任务](5.1-config.md#background-commands)可用时，Advisor 在 Bash 中声明 `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`、`hanu task ls [--cursor N]` 和 `hanu task cancel ID` 作为暂存命令。后台通知、归档和工具输出从不授予用户授权。每次请求都报告 `running: N`。用 `hanu task ls` 查看省略的通知。

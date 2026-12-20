@@ -490,7 +490,7 @@ test "session prompt hash and actual request instructions agree on the host OS" 
     const uts = std.posix.uname();
     const sys = std.mem.sliceTo(&uts.sysname, 0);
     const os: []const u8 = if (std.mem.eql(u8, sys, "Darwin")) "macOS" else if (std.mem.eql(u8, sys, "Linux")) "Linux" else return error.UnexpectedHost;
-    const expected = try Options.stripTodoPrompt(a, try m.prompt.build(a, cwd, os, "bash", opts.skills, .{}));
+    const expected = try m.prompt.build(a, cwd, os, "bash", opts.skills, .{ .mode = .unattended });
     for ([_]bool{ false, true }) |resuming| {
         var r = try init(t.allocator, t.io, tmp.dir, &base, if (resuming) "/different" else cwd, opts, resuming, .{});
         defer r.deinit();
@@ -574,7 +574,7 @@ fn expectProjectPrompt(comptime scenario: ProjectPromptCase) !void {
         },
     };
     const base = std.process.Environ.Map.init(a);
-    const fixed = try Options.stripTodoPrompt(a, try m.prompt.build(a, cwd, host_os, "bash", &.{}, .{ .role = opts.identity.role }));
+    const fixed = try m.prompt.build(a, cwd, host_os, "bash", &.{}, .{ .mode = .unattended, .role = opts.identity.role });
     const original = try std.mem.concat(a, u8, &.{ fixed, "- demo\n" });
     if (resuming) {
         var initial = try init(t.allocator, t.io, session_dir, &base, cwd, opts, false, .{});
@@ -3184,7 +3184,7 @@ test "shutdownFiles awaits an active TurnCapture worker once and drainFiles hand
     try t.expectEqual(@as(usize, 2), trace.reports);
 }
 
-test "headless omits HANU_TODO_FILE from prompt and Bash env while interactive retains both" {
+test "session instructions stay fixed across turns and only interactive runs expose HANU_TODO_FILE" {
     const t = std.testing;
     for ([_]bool{ false, true }) |interactive| {
         var tmp = t.tmpDir(.{});
@@ -3206,12 +3206,11 @@ test "headless omits HANU_TODO_FILE from prompt and Bash env while interactive r
         defer r.deinit();
         try t.expectEqual(interactive, std.mem.find(u8, r.prompt, "HANU_TODO_FILE") != null);
 
-        var peer = try t.io.concurrent(TestPeer.receive, .{ &listener, a, "" });
-        defer _ = peer.cancel(t.io) catch {};
-        try r.run(.human, "go");
-        const body = try peer.await(t.io);
-        const wire = try std.json.parseFromSliceLeaky(struct { instructions: []const u8 }, a, body, .{ .ignore_unknown_fields = true });
-        try t.expectEqual(interactive, std.mem.find(u8, wire.instructions, "HANU_TODO_FILE") != null);
+        const first = try requestInstructions(&r, &listener, a);
+        const line = "This run is unattended: no one will reply until it ends. Do the task now; do not stop to ask for approval.";
+        try t.expectEqual(@as(usize, @intFromBool(!interactive)), std.mem.count(u8, first, line));
+        try t.expectEqual(interactive, std.mem.find(u8, first, "HANU_TODO_FILE") != null);
+        try t.expectEqualStrings(first, try requestInstructions(&r, &listener, a));
 
         const g = try r.session.begin(a, .human);
         defer r.session.releaseGuard(g);
