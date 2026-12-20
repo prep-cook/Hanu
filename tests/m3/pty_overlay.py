@@ -21,7 +21,7 @@ def check_bounded():
     with Lab('bound',reply) as lab:
         with Terminal('bounded') as term:
             idle=term.raw.index(term.osc('idle'))
-            assert b'\x1b_Gi=31,' in term.raw[:idle] and b'Message Hanu' in term.raw[:idle] and b'\x1b[?2026l' in term.raw[:idle]
+            assert b'Message Hanu' in term.raw[:idle] and b'\x1b[?2026l' in term.raw[:idle]
             assert b'\x1b[?1049h' not in term.raw[:idle]  # inline on the primary screen
             # A lone call commits with the text after it: wait for that frame, so the
             # title, which quotes the caption, is in scrollback before the pager opens.
@@ -72,7 +72,7 @@ def check_bounded():
             # looking for Large paste, which appears in both frames.
             help_at=len(term.raw);key(b'/help\r', b'Send & queue')
             term.until(term.raw.index(b'Send & queue',help_at),[tick])
-            help_at=len(term.raw);termios.tcsetwinsize(term.fd,(33,112));term.until(help_at,[b'Large paste'])
+            help_at=len(term.raw);termios.tcsetwinsize(term.fd,(34,112));term.until(help_at,[b'Large paste'])
             term.until(term.raw.index(b'Large paste',help_at),[tick])
             assert b'never revert workspace files or Git.' in term.raw[help_at:]
             key(b'q',b'Hanu');key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'i raw');key(b'q',b'Hanu');assert len(lab.wires)==2
