@@ -2198,6 +2198,23 @@ fn runCall(view: *View, id: []const u8, cmd: []const u8, code: ?u8, out: []const
     try projection.update(view, .{ .tool_summary = .{ .id = id, .output = out, .code = code, .failed = code != 0, .bytes = out.len, .ms = 5 } });
 }
 
+test "Bash chains report only the whole call's exit status" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try runCall(&view, "a", "git push || true", 0, "fatal: push rejected\n");
+    try runCall(&view, "b", "gh pr create || echo https://github.com/o/r/pull/7", 0, "https://github.com/o/r/pull/7\n");
+    try runCall(&view, "c", "pytest && false", 1, "");
+    try projection.update(&view, .{ .published = @fromBackingInt(1) });
+    try projection.update(&view, .{ .status = .idle });
+    const rows = try committedRows(ar.allocator(), &view, 100);
+    try t.expectEqualStrings("● Ran 3 shell commands · 1 failed (ctrl+o to expand)", rows[0]);
+    try t.expectEqualStrings("  ⎿  $ pytest && false · exit 1", rows[1]);
+}
+
 test "calls with no text between them fold into one line; thinking stays inside, text and a user message flush it" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);

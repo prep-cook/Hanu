@@ -24,30 +24,26 @@ fn oneOf(word: Str, choices: []const Str) bool {
     return false;
 }
 
-/// Only literal words of the first command. Never expand variables or globs.
+/// Leave unsupported syntax in `rest` so a prefix never counts as a full command.
 const Words = struct {
     rest: Str,
-    invalid: bool = false,
-    const separators = " \t\r\n;|&<>";
+    const separators = " \t";
 
     fn next(w: *Words) Str {
-        const s = mem.trimStart(u8, w.rest, " \t");
+        const s = mem.trimStart(u8, w.rest, separators);
         w.rest = s;
         if (s.len == 0 or s[0] == '#') return "";
         if (s[0] == '\'' or s[0] == '"') {
-            w.invalid = true;
             const end = mem.findScalarPos(u8, s, 1, s[0]) orelse return "";
             if (end == 1) return "";
             if (end + 1 < s.len and mem.findScalar(u8, separators, s[end + 1]) == null) return "";
             if (s[0] == '"' and mem.findAny(u8, s[1..end], "\\`$") != null) return "";
-            w.invalid = false;
             w.rest = s[end + 1 ..];
             return s[1..end];
         }
         const end = mem.findAny(u8, s, separators) orelse s.len;
+        if (mem.findAny(u8, s[0..end], "\r\n;|&<>\\`$*?[{~'\"()") != null) return "";
         w.rest = s[end..];
-        // The descriptor in `2>log` isn't a file operand.
-        if (end < s.len and (s[end] == '>' or s[end] == '<') and mem.findNone(u8, s[0..end], "0123456789") == null) return "";
         return s[0..end];
     }
 };
@@ -82,10 +78,9 @@ fn readFiles(a: A, verb: Str, words: *Words) !Action {
             } else if (!readOption(verb, word, words)) return .other;
             continue;
         }
-        if (mem.findAny(u8, word, "\\`$*?[{~'\"()") != null) return .other;
         try paths.append(a, word);
     }
-    if (paths.items.len == 0 or words.invalid) return .other;
+    if (paths.items.len == 0) return .other;
     return .{ .read = paths.items };
 }
 
@@ -109,9 +104,17 @@ fn prNumber(output: Str) ?usize {
 
 fn classify(a: A, cmd: Str, output: Str, ok: bool) !Action {
     var words = Words{ .rest = mem.trimStart(u8, cmd, " \t\r\n") };
+    const action = try simpleCommand(a, &words, output, ok);
+    if (action == .other) return .other;
+    // The exit status and output belong to the whole call, not its first command.
+    while (words.next().len != 0) {}
+    return if (words.rest.len == 0) action else .other;
+}
+
+fn simpleCommand(a: A, words: *Words, output: Str, ok: bool) !Action {
     const verb = words.next();
     if (oneOf(verb, &.{ "grep", "rg", "find", "ls" })) return .search;
-    if (oneOf(verb, &.{ "cat", "head", "tail", "sed", "less" })) return readFiles(a, verb, &words);
+    if (oneOf(verb, &.{ "cat", "head", "tail", "sed", "less" })) return readFiles(a, verb, words);
     if (mem.eql(u8, verb, "pytest")) return .tests;
     const sub = words.next();
     if (ok and mem.eql(u8, verb, "gh") and mem.eql(u8, sub, "pr") and mem.eql(u8, words.next(), "create")) {
@@ -123,7 +126,6 @@ fn classify(a: A, cmd: Str, output: Str, ok: bool) !Action {
             if (arg.len == 0) break;
             if (oneOf(arg, &.{ "--dry-run", "--help", "-h" }) or (mem.eql(u8, sub, "push") and mem.eql(u8, arg, "-n"))) return .other;
         }
-        if (words.invalid) return .other;
         return if (mem.eql(u8, sub, "commit")) .commit else .push;
     }
     if (mem.eql(u8, sub, "test") and oneOf(verb, &.{ "zig", "go", "cargo", "make", "npm", "pnpm", "yarn", "bun", "deno" })) return .tests;
@@ -152,7 +154,10 @@ const Phrases = struct {
 /// The frame arena owns all scratch space. Only inspect a group when its line is painted.
 pub fn summary(a: A, run: []const Block, text: Activity) !Str {
     var phrases: Phrases = .{ .a = a, .join = text.join };
-    var paths: std.StringHashMapUnmanaged(void) = .empty;
+    const Paths = std.StringHashMapUnmanaged(void);
+    var directories: std.StringHashMapUnmanaged(Paths) = .empty;
+    var absolute: Paths = .empty;
+    var reads: usize = 0;
     var searches: usize = 0;
     var other: usize = 0;
     var committed = false;
@@ -162,7 +167,14 @@ pub fn summary(a: A, run: []const Block, text: Activity) !Str {
         if (b.dropped or b.kind != .bash or b.state == .queued) continue;
         switch (try classify(a, b.cmd, b.doc.text.items, b.state == .ok)) {
             .pr => |n| try phrases.add(try counted(a, text.created_pr, n)),
-            .read => |files| for (files) |path| try paths.put(a, path, {}),
+            .read => |files| {
+                const dir = try directories.getOrPut(a, b.base);
+                if (!dir.found_existing) dir.value_ptr.* = .empty;
+                for (files) |path| {
+                    const paths = if (std.Io.Dir.path.isAbsolute(path)) &absolute else dir.value_ptr;
+                    if (!(try paths.getOrPut(a, path)).found_existing) reads += 1;
+                }
+            },
             .search => searches += 1,
             .commit => committed = true,
             .push => pushed = true,
@@ -170,7 +182,7 @@ pub fn summary(a: A, run: []const Block, text: Activity) !Str {
             .other => other += 1,
         }
     }
-    try phrases.count(paths.count(), text.read_one, text.read_many);
+    try phrases.count(reads, text.read_one, text.read_many);
     try phrases.count(searches, text.searched_one, text.searched_many);
     try phrases.count(run[run.len - 1].edited, text.edited_one, text.edited_many);
     if (committed) try phrases.add(text.committed);
@@ -180,7 +192,15 @@ pub fn summary(a: A, run: []const Block, text: Activity) !Str {
     return phrases.out.items;
 }
 
-test "completed Bash group classifies the first command, not later steps or descriptions" {
+test "read and search reject partial operands and unsupported shell syntax" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    for ([_]Str{ "cat a >out b", "cat a 2>log", "head a <in", "rg pattern >out", "grep x $(files)", "ls 'unfinished", "find . `args`" }) |cmd| {
+        try std.testing.expect(try classify(ar.allocator(), cmd, "", true) == .other);
+    }
+}
+
+test "completed Bash group classifies simple commands, not chains or descriptions" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -193,10 +213,12 @@ test "completed Bash group classifies the first command, not later steps or desc
         .{ .commands = &.{ "gh pr create", "gh pr view" }, .want = "Ran 2 shell commands", .output = "not a URL: /pull/60" },
         .{ .commands = &.{ "gh pr create", "git commit -m fail", "git push" }, .output = pr, .ok = false, .want = "Ran 3 shell commands" },
         .{ .commands = &.{ "git commit-tree", "git push --dry-run", "git commit --dry-run" }, .want = "Ran 3 shell commands" },
-        .{ .commands = &.{ "  grep foo|wc -l", "rg foo && cat x", "find .", "ls -la" }, .want = "Searched 4 times" },
+        .{ .commands = &.{ "  grep foo|wc -l", "rg foo && cat x", "find .", "ls -la" }, .want = "Searched 2 times, ran 2 shell commands" },
         .{ .commands = &.{ "cd src && rg foo", "echo cat foo", "true", "printf x | grep x", "lsblk" }, .want = "Ran 5 shell commands" },
-        .{ .commands = &.{ "cat a b|other", "tail -n 5 b", "head -10 a", "sed -n '1,5p' 'a b'", "less \"a b\"" }, .want = "Read 3 files" },
-        .{ .commands = &.{ "head --lines=2 file 2>/dev/null", "sed -n -e '2p' file", "cat -n file && cat other" }, .want = "Read 1 file" },
+        .{ .commands = &.{ "cat a b|other", "tail -n 5 b", "head -10 a", "sed -n '1,5p' 'a b'", "less \"a b\"" }, .want = "Read 3 files, ran 1 shell command" },
+        .{ .commands = &.{ "head --lines=2 file 2>/dev/null", "sed -n -e '2p' file", "cat -n file && cat other" }, .want = "Read 1 file, ran 2 shell commands" },
+        .{ .commands = &.{ "git commit -m msg; true", "git push | cat", "(pytest)", "npm test\ntrue", "zig build test $(opts)" }, .want = "Ran 5 shell commands" },
+        .{ .commands = &.{ "git commit -m 'fix a | b'", "cat '甲>乙'", "rg 'a|b'", "pytest -k 'a && b'" }, .want = "Read 1 file, searched 1 time, committed, ran tests" },
         .{ .commands = &.{ "cat a 'unfinished", "sed -n -i '1p' file", "less -p query file" }, .want = "Ran 3 shell commands" },
         .{ .commands = &.{ "cat", "cat *.zig", "cat $file", "sed -i 's/a/b/' x", "cat <<EOF\nx\nEOF" }, .want = "Ran 5 shell commands" },
         .{ .commands = &.{ "zig build test", "pytest -q", "npm test", "cargo test", "go test ./...", "python -m pytest" }, .want = "Ran tests" },

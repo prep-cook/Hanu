@@ -153,6 +153,7 @@ pub fn Worker(comptime App: type) type {
                             var walk = s.engine.published();
                             while (try walk.next()) |node| {
                                 if (node.id == s.view.head) break;
+                                if (node.kind == .tool_exec) try projection.setCallBase(&s.view, node.kind.tool_exec);
                                 try projection.includeUsage(&s.view, node);
                             }
                         }

@@ -487,6 +487,18 @@ pub fn dropUnpublished(s: *View) void {
     };
 }
 
+/// Only the execution record knows the directory after overrides and earlier calls.
+pub fn setCallBase(s: *View, tool: m.ToolExec) !void {
+    const i = findCall(s, tool.call_id) orelse return;
+    const b = &s.blocks.items[i];
+    if (mem.eql(u8, b.base, tool.effective_cwd)) return;
+    const base = try s.a.dupe(u8, tool.effective_cwd);
+    s.a.free(b.base);
+    b.base = base;
+    b.preview_cols = null;
+    s.invalidate(i);
+}
+
 pub fn includeUsage(s: *View, node: *const m.EventNode) !void {
     if (node.kind != .model_turn) return;
     const turn = node.kind.model_turn;
@@ -590,13 +602,7 @@ pub fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
         },
         .tool_exec => |tool| {
             const data = try withoutMeter(a, tool.head_tail_output);
-            if (findCall(s, tool.call_id)) |idx| {
-                const b = &s.blocks.items[idx];
-                const base = try s.a.dupe(u8, tool.effective_cwd);
-                s.a.free(b.base);
-                b.base = base;
-                b.preview_cols = null;
-            }
+            try setCallBase(s, tool);
             try update(s, rt.Report.tool(tool, data));
         },
     }

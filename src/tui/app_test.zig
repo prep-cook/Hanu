@@ -3453,6 +3453,40 @@ test "/resume on a short screen takes the whole screen; the preview still takes 
     try t.expect(!vx.state.alt_screen and !vx.state.mouse);
 }
 
+test "live and restored Bash groups count relative paths in each execution directory" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(a);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    try projection.restore(&s.view, &r);
+    const guard = try r.session.begin(a, .human);
+    var calls: [3]m.Call = undefined;
+    var nodes: [4]m.NodeKind = undefined;
+    for ([_][]const u8{ "a", "b", "c" }, [_][]const u8{ "/one", "/two", "/one" }, 0..) |id, dir, i| {
+        try r.session.markIntent(guard, .{ .call_id = id });
+        calls[i] = .{ .call_id = id, .args = .{ .command = "cat README /shared", .cwd = dir } };
+        nodes[i + 1] = .{ .tool_exec = .{ .call_id = id, .effective_cwd = dir, .exit_code = 0 } };
+        try projection.update(&s.view, .{ .tool_call = calls[i] });
+        try projection.update(&s.view, .{ .tool_started = id });
+        try projection.update(&s.view, rt.Report.tool(nodes[i + 1].tool_exec, ""));
+    }
+    nodes[0] = .{ .model_turn = .{ .model = edit_opts.model, .tool_calls = &calls } };
+    const result = try r.session.commit(guard, &nodes, 1);
+    try Worker.observe(&s, .{ .published = result.head });
+    for ([_]bool{ false, true }) |restore| {
+        if (restore) try projection.restore(&s.view, &r);
+        const line = try @import("bash_activity.zig").summary(a, s.view.blocks.items, i18n.of(.en).activity);
+        try t.expectEqualStrings("Read 3 files", line);
+    }
+}
+
 test "Session keeps separate usage rows for restored and newly published models" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

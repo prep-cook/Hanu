@@ -19,7 +19,7 @@ def main():
         wait(lambda: term.pump(.05) or any('GROUP DONE' in row for row in term.screen.history()), 'answer committed', 10)
         rows = term.screen.history()
         heads = [row for row in rows if row.startswith('● ')]
-        assert heads == ['● Read 1 file, searched 1 time, ran 1 shell command · 1 failed (ctrl+o to expand)'], '\n'.join(rows)
+        assert heads == ['● Searched 1 time, ran 2 shell commands · 1 failed (ctrl+o to expand)'], '\n'.join(rows)
         failing = rows.index(heads[0]) + 1
         assert rows[failing] == '  ⎿  $ echo GROUP-TWO; exit 3 · exit 3', rows[failing]
         assert rows[failing + 1] == '     GROUP-TWO', rows[failing + 1]
