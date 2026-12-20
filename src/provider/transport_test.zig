@@ -246,3 +246,151 @@ test "HTTP heads require identity bodies and expose each Retry-After including i
     const zipped = try std.http.Client.Response.Head.parse("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\n\r\n");
     try t.expect(!http.isContentType(zipped, "text/event-stream"));
 }
+
+test "Responses error frames tolerate numeric codes, string errors, gRPC status, and Retry-After headers" {
+    const t = std.testing;
+    const codec = @import("codec.zig");
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    // Numeric error.code (503 / 429) must remain retryable remote failures, never unretryable protocol errors.
+    {
+        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .idle_timeout_ms = 1000 };
+        try x.feedResponses(t.io,
+            \\{"type":"error","status":503,"error":{"code":503,"message":"No available upstream accounts","status":"INTERNAL"}}
+        );
+        const why = x.result.?.failed.why;
+        try t.expectEqual(.remote, why.kind);
+        try t.expectEqual(@as(u16, 503), why.status);
+        try t.expectEqual(common.FailureCode.server_error, why.code);
+        var buf: [256]u8 = undefined;
+        try t.expectEqualStrings("http 503: No available upstream accounts", try why.describe(&buf, false));
+        var budget = seg.Budget.init(.auto);
+        try budget.issue(.{});
+        try t.expect(budget.failed(.{}, why, false, 0) == .retry);
+    }
+
+    // WS error frame carrying headers.Retry-After enforces the retry delay floor.
+    {
+        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .idle_timeout_ms = 1000 };
+        try x.feedResponses(t.io,
+            \\{"type":"error","status":429,"headers":{"Retry-After":"12"},"error":{"code":429,"message":"Rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}
+        );
+        const why = x.result.?.failed.why;
+        try t.expectEqual(.remote, why.kind);
+        try t.expectEqual(@as(u16, 429), why.status);
+        try t.expectEqual(common.FailureCode.rate_limit_exceeded, why.code);
+        try t.expectEqual(@as(?u32, 12_000), why.retry_after);
+        var budget = seg.Budget.init(.auto);
+        try budget.issue(.{});
+        try t.expectEqual(seg.Decision{ .retry = 12_000 }, budget.failed(.{}, why, false, 0));
+    }
+
+    // Bare string error and missing top-level numeric status still decode cleanly.
+    {
+        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .idle_timeout_ms = 1000 };
+        try x.feedResponses(t.io,
+            \\{"type":"error","status":"503","error":"upstream temporarily unavailable"}
+        );
+        const why = x.result.?.failed.why;
+        try t.expectEqual(.remote, why.kind);
+        try t.expectEqual(@as(u16, 503), why.status);
+        var buf: [256]u8 = undefined;
+        try t.expectEqualStrings("http 503: upstream temporarily unavailable", try why.describe(&buf, false));
+    }
+    {
+        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .idle_timeout_ms = 1000 };
+        try x.feedResponses(t.io,
+            \\{"type":"error","error":{"status":"RESOURCE_EXHAUSTED","message":"quota busy"}}
+        );
+        const why = x.result.?.failed.why;
+        try t.expectEqual(.remote, why.kind);
+        try t.expectEqual(@as(u16, 0), why.status);
+        try t.expectEqual(common.FailureCode.rate_limit_exceeded, why.code);
+        var budget = seg.Budget.init(.auto);
+        try budget.issue(.{});
+        try t.expect(budget.failed(.{}, why, false, 0) == .retry);
+    }
+
+    // Unlisted HTTP status (402) stays non-retryable even when a transient code/status string is present.
+    {
+        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .idle_timeout_ms = 1000 };
+        try x.feedResponses(t.io,
+            \\{"type":"error","status":402,"error":{"code":402,"status":"INTERNAL","message":"billing required"}}
+        );
+        const why = x.result.?.failed.why;
+        try t.expectEqual(@as(u16, 402), why.status);
+        var budget = seg.Budget.init(.auto);
+        try budget.issue(.{});
+        try t.expectEqual(seg.Decision.stop, budget.failed(.{}, why, false, 0));
+    }
+
+    try t.expectEqual(common.FailureCode.server_error, codec.httpError(a,
+        \\{"error":{"code":503}}
+    ));
+    try t.expectEqual(common.FailureCode.rate_limit_exceeded, codec.httpError(a,
+        \\{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}
+    ));
+}
+
+test "Chat and Messages error frames tolerate numeric codes and bare string errors" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    for ([_]struct { api: Api, url: []const u8, payload: []const u8, want: []const u8 }{
+        .{
+            .api = .{ .chat_completions = .deepseek },
+            .url = "https://example.com/chat/completions",
+            .payload = "{\"error\":{\"code\":503,\"message\":\"backend busy\",\"status\":\"INTERNAL\"}}",
+            .want = "http 503: backend busy",
+        },
+        .{
+            .api = .{ .chat_completions = .deepseek },
+            .url = "https://example.com/chat/completions",
+            .payload = "{\"error\":\"service unavailable\",\"status\":503}",
+            .want = "http 503: service unavailable",
+        },
+        .{
+            .api = .messages,
+            .url = "https://example.com/v1/messages",
+            .payload = "{\"type\":\"error\",\"error\":{\"code\":503,\"message\":\"backend busy\"}}",
+            .want = "http 503: backend busy",
+        },
+    }) |case| {
+        var session = try Session.init(t.allocator, t.io, .{ .url = case.url, .key = "key", .api = case.api, .mode = .sse });
+        defer session.deinit();
+        const req = try session.prepare(a, try session.budget(true, "alias"), .{ .model = "alias" });
+        var x: Exchange = .{ .stream = req.stream, .obs = .{}, .idle_timeout_ms = 1000 };
+        try x.feedSse(t.io, .{ .event = if (case.api == .messages) "error" else null, .data = case.payload });
+        const why = x.result.?.failed.why;
+        try t.expectEqual(.remote, why.kind);
+        try t.expectEqual(@as(u16, 503), why.status);
+        var buf: [256]u8 = undefined;
+        try t.expectEqualStrings(case.want, try why.describe(&buf, false));
+        var budget = seg.Budget.init(.sse);
+        try budget.issue(.{});
+        try t.expect(budget.failed(.{}, why, false, 0) == .retry);
+    }
+}
+
+test "transient socket errors classify as drop while protocol failures carry redacted stage diagnostics" {
+    const t = std.testing;
+    for ([_]anyerror{
+        error.BrokenPipe,
+        error.ConnectionAborted,
+        error.SocketNotConnected,
+        error.NetworkDown,
+        error.TemporaryNameServerFailure,
+        error.NameServerFailure,
+    }) |err| {
+        try t.expectEqual(seg.Failure.Kind.drop, seg.classify(err, false).kind);
+    }
+    var buf: [256]u8 = undefined;
+    try t.expectEqualStrings("protocol: handshake InvalidUpgrade", try seg.classify(error.InvalidUpgrade, true).describe(&buf, false));
+    try t.expectEqualStrings("protocol: transport MessageTooLong", try seg.classify(error.MessageTooLong, false).describe(&buf, false));
+    const redacted = seg.protocolFailure("responses", error.UnexpectedToken, Exchange.peekType("{\"type\":\"my-secret-key\"}"), .{ .key = "my-secret-key" });
+    try t.expectEqualStrings("protocol: responses UnexpectedToken (type=[redacted])", try redacted.describe(&buf, false));
+}

@@ -129,7 +129,7 @@ pub const Excerpt = struct {
         return true;
     }
 
-    fn fromText(text: []const u8, secrets: Secrets) Excerpt {
+    pub fn fromText(text: []const u8, secrets: Secrets) Excerpt {
         var result: Excerpt = .{};
         var rest = text;
         while (rest.len != 0) {
@@ -213,7 +213,7 @@ pub const Notice = union(enum) { text: []const u8, reasoning: []const u8, ready:
 // Invalid usage affects accounting, not the provider's failure or retry decision.
 pub const FailedUsage = error{InvalidUsage}!?Usage;
 
-pub const Update = union(enum) { ignored, none, notice: Notice, completed: Complete, failed: struct { code: FailureCode, status: u16, incomplete: bool, excerpt: Excerpt = .{} } };
+pub const Update = union(enum) { ignored, none, notice: Notice, completed: Complete, failed: struct { code: FailureCode, status: u16, incomplete: bool, retry_after: ?[]const u8 = null, excerpt: Excerpt = .{} } };
 
 // Chat and Messages can see multiple reports. An invalid one without a
 // valid predecessor means unknown on a drop, but InvalidUsage at the terminal.

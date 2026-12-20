@@ -167,6 +167,7 @@ pub const Link = struct {
             },
         };
         while (!l.stopping.load(.acquire)) {
+            d.err = null;
             const f = frames.next(l.a, &d.reader) catch |err| {
                 l.broken(seg.classify(d.err orelse err, false));
                 return;
@@ -186,15 +187,17 @@ pub const Link = struct {
                     try l.lock.lock(l.io);
                     defer l.lock.unlock(l.io);
                     const x = l.active orelse {
-                        l.failed = .{ .kind = .protocol };
+                        // Unsolicited text on an idle socket retires this link as a retryable drop
+                        // rather than poisoning the next turn before any byte is sent.
+                        l.failed = .{ .kind = .drop, .empty_ws = true };
                         return;
                     };
                     if (x.result != null) {
-                        l.failed = .{ .kind = .protocol };
+                        l.failed = .{ .kind = .drop, .empty_ws = true };
                         return;
                     }
-                    x.feedResponses(l.io, p) catch {
-                        x.fail(.{ .kind = .protocol });
+                    x.feedResponses(l.io, p) catch |err| {
+                        x.fail(seg.protocolFailure("responses", err, Exchange.peekType(p), x.secrets()));
                     };
                     if (x.result != null) x.done.set(l.io);
                 },

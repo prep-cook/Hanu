@@ -2,7 +2,8 @@ const std = @import("std");
 const t = std.testing;
 const Io = std.Io;
 const c = @import("codec.zig");
-const Wire = @import("segment.zig").Wire;
+const seg = @import("segment.zig");
+const Wire = seg.Wire;
 const common = @import("common.zig");
 const ws = @import("wire_ws.zig");
 const sse = @import("wire_sse.zig");
@@ -446,4 +447,121 @@ test "auto reports HTTP 503 on a refused WS handshake" {
 
 test "auto uses SSE for the rest of the request after two empty WS closes" {
     try unavailable(2);
+}
+
+test "WS live exchange: numeric 503 error retries with Retry-After, idle frame retires link as drop, and protocol error reports stage" {
+    const io = t.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try tr.Session.init(t.allocator, io, .{
+        .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}),
+        .key = "test",
+        .mode = .ws,
+        .policy = .{ .initial_delay_ms = 50, .jitter = false },
+    });
+    defer s.deinit();
+    var fence: tr.Fence = .{};
+
+    // 1. Live WS frame with numeric error.code + headers.Retry-After decodes as retryable HTTP 503.
+    {
+        var budget = try s.budget(true, "test");
+        try budget.issue(s.opts.policy);
+        const req = try s.prepare(a, budget, .{ .model = "test" });
+        var job = try io.concurrent(tr.Session.attempt, .{ &s, req, fence.issue(), tr.Observer{} });
+        defer _ = job.cancel(io) catch {};
+        {
+            const stream = try listener.accept(io);
+            defer stream.close(io);
+            var in: [8192]u8 = undefined;
+            var out: [512]u8 = undefined;
+            var reader = stream.reader(io, &in);
+            var writer = stream.writer(io, &out);
+            var http = std.http.Server.init(&reader.interface, &writer.interface);
+            var request = try http.receiveHead();
+            var socket = try request.respondWebSocket(.{ .key = request.upgradeRequested().websocket.? });
+            try writer.interface.flush();
+            _ = try socket.readSmallMessage();
+            try socket.writeMessage(
+                \\{"type":"error","status":503,"headers":{"Retry-After":"2"},"error":{"code":503,"message":"upstream busy","status":"INTERNAL"}}
+            , .text);
+            try writer.interface.flush();
+        }
+        const why = (try job.await(io)).failed.why;
+        var buf: [256]u8 = undefined;
+        try t.expectEqual(.remote, why.kind);
+        try t.expectEqualStrings("http 503: upstream busy", try why.describe(&buf, false));
+        try t.expectEqual(seg.Decision{ .retry = 2000 }, s.afterFailure(&budget, why, false));
+    }
+
+    // 2. Unsolicited text on an idle WS socket retires the socket as a retryable drop, never permanent protocol.
+    {
+        var budget = try s.budget(true, "test");
+        try budget.issue(s.opts.policy);
+        const req1 = try s.prepare(a, budget, .{ .model = "test" });
+        var job1 = try io.concurrent(tr.Session.attempt, .{ &s, req1, fence.issue(), tr.Observer{} });
+        defer _ = job1.cancel(io) catch {};
+        const stream = try listener.accept(io);
+        defer stream.close(io);
+        var in: [8192]u8 = undefined;
+        var out: [512]u8 = undefined;
+        var reader = stream.reader(io, &in);
+        var writer = stream.writer(io, &out);
+        var http = std.http.Server.init(&reader.interface, &writer.interface);
+        var request = try http.receiveHead();
+        var socket = try request.respondWebSocket(.{ .key = request.upgradeRequested().websocket.? });
+        try writer.interface.flush();
+        _ = try socket.readSmallMessage();
+        try socket.writeMessage(
+            \\{"type":"response.completed","response":{"id":"r1","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1}}}
+        , .text);
+        try writer.interface.flush();
+        try t.expect((try job1.await(io)) == .complete);
+
+        // Prepare Turn 2 before the idle socket receives an unsolicited text frame (exact race window).
+        var budget2 = try s.budget(true, "test");
+        try budget2.issue(s.opts.policy);
+        const req2 = try s.prepare(a, budget2, .{ .model = "test" });
+        try socket.writeMessage("{\"type\":\"keepalive_error\"}", .text);
+        try writer.interface.flush();
+        while (!s.link.?.isBroken()) try io.sleep(.fromMilliseconds(1), .awake);
+        const outcome2 = try s.attempt(req2, fence.issue(), .{});
+        try t.expectEqual(.drop, outcome2.failed.why.kind);
+        try t.expect(outcome2.failed.why.empty_ws);
+        try t.expect(s.afterFailure(&budget2, outcome2.failed.why, false) == .retry);
+    }
+
+    // 3. Genuine codec protocol failure includes stage, Zig error name, and event type.
+    {
+        var budget = try s.budget(true, "test");
+        try budget.issue(s.opts.policy);
+        const req = try s.prepare(a, budget, .{ .model = "test" });
+        var job = try io.concurrent(tr.Session.attempt, .{ &s, req, fence.issue(), tr.Observer{} });
+        defer _ = job.cancel(io) catch {};
+        {
+            const stream = try listener.accept(io);
+            defer stream.close(io);
+            var in: [8192]u8 = undefined;
+            var out: [512]u8 = undefined;
+            var reader = stream.reader(io, &in);
+            var writer = stream.writer(io, &out);
+            var http = std.http.Server.init(&reader.interface, &writer.interface);
+            var request = try http.receiveHead();
+            var socket = try request.respondWebSocket(.{ .key = request.upgradeRequested().websocket.? });
+            try writer.interface.flush();
+            _ = try socket.readSmallMessage();
+            try socket.writeMessage(
+                \\{"type":"response.completed","response":{"id":"r2","status":"completed","output":[]}}
+            , .text);
+            try writer.interface.flush();
+        }
+        const why = (try job.await(io)).failed.why;
+        var buf: [256]u8 = undefined;
+        try t.expectEqual(.protocol, why.kind);
+        try t.expectEqualStrings("protocol: responses MissingUsage (type=response.completed)", try why.describe(&buf, false));
+        try t.expectEqual(seg.Decision.stop, s.afterFailure(&budget, why, false));
+    }
 }
