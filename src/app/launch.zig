@@ -270,8 +270,10 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
             .flags = parsed.flags,
             .config_dir = cfg.config_dir,
         };
+        const models: @import("settings.zig").Selection = .{ .settings = &settings, .launch = &cfg, .saved_key = credential.source == .saved };
         const code = try @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{
             .config = settings.service(),
+            .selection = models.service(),
             .display = .{ .requested = @tagName(cfg.settings.tui), .source = @tagName(cfg.settings.sources[comptime config.schema.keyIndex("tui")]) },
             .status = try runningStatus(arena, cfg, credential.source),
             .theme = cfg.settings.theme,

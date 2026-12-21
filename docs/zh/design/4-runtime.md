@@ -5,6 +5,13 @@ Worker 向 `Mail`（`runtime/queue.zig`）投递事件。只有运行时 owner �
 
 前端通过 `Runtime` 查询，不直接读取会话或邮箱。`mail()` 持邮箱锁取值；`position()`、`replay()` 和 `effects()` 是 owner 视图，其中的借用数据在下次发布时失效。`committed()` 投影所选 head，不读取 Bash 草稿。`BgAnswer.kind` 区分列表、取消结果和撤销的预留，不依赖展示文案。
 
+<a id="idle-model-selection"></a>
+## 空闲时切换模型
+
+只有 owner 能应用选择。正在退出、会话不可用或尚未结算、仍有未知副作用、导航或控制命令待处理、Steering 排队或可自动唤醒时，直接拒绝，不排队。从校验、保存到应用选择期间，owner 不启动新轮次。
+
+模型 ID 改变时，`install` 复制 ID，同时更新推理强度、价格、上下文窗口、软预算和输出上限。`Budget.configured` 保留实测计数。ID 不变时只更新推理强度。确认选择不发送请求，不追加日志记录，也不改变会话 ID、head、任务、重试策略或历史费用。导航时保留选择，照常重置连接。
+
 <a id="headless-turns"></a>
 ## 无界面轮次
 

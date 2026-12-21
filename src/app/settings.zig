@@ -48,11 +48,7 @@ fn scalar(a: A, encoded: Text) !Text {
     return a.dupe(u8, encoded);
 }
 
-fn version(raw: ?Text) ?[32]u8 {
-    var hash: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(raw orelse return null, &hash, .{});
-    return hash;
-}
+const version = config.version;
 
 const Value = std.json.Value;
 
@@ -276,6 +272,182 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
     }
     return result;
 }
+
+const rt = @import("hanu_runtime");
+const transport = @import("hanu_provider").transport;
+const Effort = config.models.Effort;
+const Entry = config.models.Entry;
+const Model = tui.ModelChoice;
+const eql = std.mem.eql;
+
+pub const Selection = struct {
+    settings: *const Adapter,
+    launch: *const config.Config,
+    saved_key: bool,
+
+    pub fn service(self: *const Selection) Model.Service {
+        return .{ .ctx = self, .load = load, .confirm = confirm };
+    }
+
+    const Snapshot = struct {
+        inputs: config.Inputs,
+        compatible: bool,
+    };
+
+    fn sameHeaders(lhs: []const std.http.Header, rhs: []const std.http.Header) bool {
+        if (lhs.len != rhs.len) return false;
+        for (lhs, rhs) |l, r| if (!std.ascii.eqlIgnoreCase(l.name, r.name) or !eql(u8, l.value, r.value)) return false;
+        return true;
+    }
+
+    fn read(self: *const Selection, a: A) !Snapshot {
+        const ctx = self.settings;
+        const inputs = try config.inputs(a, ctx.io, ctx.project, ctx.env, ctx.flags, .run, true);
+        const disk = inputs.settings;
+        const fixed = self.launch.settings;
+        const api = self.launch.api;
+        const urls = transport.endpoints(a, disk.base_url, api) catch |err| switch (err) {
+            error.InvalidBaseUrl => return .{ .inputs = inputs, .compatible = false },
+            else => return err,
+        };
+        const compatible = eql(u8, urls.base, self.launch.urls.base) and eql(u8, disk.api_key_env, fixed.api_key_env) and
+            disk.store == fixed.store and (api.mode(disk.transport, disk.store) catch null) == fixed.transport and
+            sameHeaders(disk.extra_headers, fixed.extra_headers);
+        return .{ .inputs = inputs, .compatible = compatible };
+    }
+
+    fn row(self: *const Selection, snap: *const Snapshot, live: rt.Selection, id: Text) Model.Row {
+        const current = eql(u8, id, live.model);
+        const found = snap.inputs.directory.get(id);
+        var entry = found orelse self.launch.directory.get(id) orelse Entry{};
+        // Effort changes keep the live API and its already-authorized key.
+        if (current) entry.api = switch (self.launch.api) {
+            .messages => .messages,
+            .chat_completions => .chat_completions,
+            .responses => .responses,
+        };
+        var levels: std.EnumSet(Effort) = .empty;
+        for (std.enums.values(Effort)) |level| {
+            if (entry.supports(level) orelse true) levels.insert(level);
+        }
+        if (current) return .{
+            .model = id,
+            .notes = entry.notes,
+            .levels = if (found == null) levels.intersectWith(live.levels) else levels,
+            .effort = live.effort,
+            .price = live.price,
+            .context_window = live.context_window,
+            .context_budget = live.context_budget,
+            .max_tokens = live.max_tokens,
+        };
+
+        const api = entry.transportApi();
+        const trusted = (snap.inputs.trusted.user.?.get(id) orelse Entry{}).trustedApi();
+        var s: schema.Settings = .{ .model = id };
+        var invalid = false;
+        // The only other unlisted ID is the launch model. Saving a new
+        // default may already have rebound its original settings on disk.
+        const level = if (found == null) launch: {
+            s = self.launch.settings;
+            break :launch s.reasoning_effort;
+        } else config.bind(&s, snap.inputs.layers, entry, false) catch blk: {
+            invalid = true;
+            break :blk null;
+        };
+        const effort = if (entry.selectEffort(level, false)) |name|
+            std.meta.stringToEnum(Effort, name)
+        else |_|
+            null;
+        const compatible = snap.compatible and std.meta.eql(api, self.launch.api) and
+            (!self.saved_key or eql(u8, id, self.launch.settings.model) or (trusted != null and std.meta.eql(trusted.?, api)));
+        return .{
+            .model = id,
+            .notes = entry.notes,
+            .levels = levels,
+            .effort = effort,
+            .price = @import("launch.zig").startupPrice(api, entry.price, .{}) catch unreachable,
+            .context_window = s.context_window,
+            .context_budget = s.context_budget,
+            .max_tokens = entry.max_tokens,
+            .disabled = if (!compatible) .restart else if (invalid) .budget else null,
+        };
+    }
+
+    fn less(_: void, l: Model.Row, r: Model.Row) bool {
+        return std.mem.lessThan(u8, l.model, r.model);
+    }
+
+    fn load(ctx: *const anyopaque, a: A, live: rt.Selection) !Model.Catalog {
+        const self: *const Selection = @ptrCast(@alignCast(ctx));
+        var scratch = std.heap.ArenaAllocator.init(Panel.Hidden.wiping(&self.settings.gpa));
+        defer scratch.deinit();
+        const snap = try self.read(scratch.allocator());
+        const dir = snap.inputs.directory;
+        const initial = self.launch.settings.model;
+        var extra: [2]Text = undefined;
+        var missing = std.ArrayList(Text).initBuffer(&extra);
+        if (!dir.contains(live.model)) missing.appendAssumeCapacity(live.model);
+        if (!eql(u8, initial, live.model) and !dir.contains(initial)) missing.appendAssumeCapacity(initial);
+        const rows = try a.alloc(Model.Row, dir.count() + missing.items.len);
+        var ids = dir.keyIterator();
+        for (rows) |*r| {
+            const id = if (ids.next()) |key| key.* else missing.pop().?;
+            r.* = self.row(&snap, live, try a.dupe(u8, id));
+            if (r.notes) |notes| r.notes = try a.dupe(u8, notes);
+        }
+        std.mem.sort(Model.Row, rows, {}, less);
+        return .{ .rows = rows, .versions = snap.inputs.versions() };
+    }
+
+    fn confirm(ctx: *const anyopaque, a: A, live: rt.Selection, choice: Model.Choice) !Model.Result {
+        const self: *const Selection = @ptrCast(@alignCast(ctx));
+        const adapter = self.settings;
+        var scratch = std.heap.ArenaAllocator.init(Panel.Hidden.wiping(&adapter.gpa));
+        defer scratch.deinit();
+        const tmp = scratch.allocator();
+        const snap = try self.read(tmp);
+        if (!std.meta.eql(choice.versions, snap.inputs.versions())) return error.FileChanged;
+        const id = choice.model orelse live.model;
+        if (!eql(u8, id, live.model) and !eql(u8, id, self.launch.settings.model) and !snap.inputs.directory.contains(id)) return error.UnknownModel;
+        const candidate = self.row(&snap, live, id);
+        if (candidate.disabled) |reason| return switch (reason) {
+            .restart => error.RestartRequired,
+            .budget => error.InvalidConfig,
+        };
+        if (!candidate.levels.contains(choice.effort)) return error.UnsupportedEffort;
+        const selected: rt.Selection = .{
+            .model = try a.dupe(u8, id),
+            .effort = choice.effort,
+            .levels = candidate.levels,
+            .price = candidate.price,
+            .context_window = candidate.context_window,
+            .context_budget = candidate.context_budget,
+            .max_tokens = candidate.max_tokens,
+        };
+        if (!choice.save) return .{ .install = selected };
+
+        // Match Config's locks on the effective settings before staging.
+        var disk = snap.inputs.settings;
+        _ = config.bind(&disk, snap.inputs.layers, snap.inputs.directory.get(disk.model) orelse .{}, false) catch null;
+        const model_key = comptime schema.keyIndex("model");
+        const effort_key = comptime schema.keyIndex("reasoning_effort");
+        if (choice.model != null and disk.sources[model_key] == .env) return .{ .install = null, .env = schema.keys[model_key].env };
+        if (disk.sources[effort_key] == .env) return .{ .install = null, .env = schema.keys[effort_key].env };
+        const changes = [_]config.Edit.Change{
+            .{ .name = "model", .text = choice.model },
+            .{ .name = "reasoning_effort", .text = @tagName(choice.effort) },
+        };
+        const edit = try config.Edit.prepare(tmp, adapter.io, adapter.project, adapter.env, .user, if (choice.model == null) changes[1..] else &changes);
+        const saved = try edit.saveSelection(tmp, adapter.io, adapter.project, adapter.env, adapter.flags, choice.versions, choice.model != null);
+        return .{
+            .install = if (saved.project) null else selected,
+            .project = saved.project,
+            .flag = saved.flag,
+            .launch_error = saved.launch_error,
+            .dir_sync_failed = saved.dir_sync_failed,
+        };
+    }
+};
 
 test "project locks follow the schema, including collections; environment locks both scopes" {
     const t = std.testing;
@@ -590,4 +762,8 @@ test "adapter wipes the raw config and all parsed secret copies in scratch" {
         }
     } else return error.MissingRow;
     try t.expect(std.mem.find(u8, storage, token) == null);
+}
+
+test {
+    _ = @import("selection_test.zig");
 }

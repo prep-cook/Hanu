@@ -4425,3 +4425,51 @@ test "ordinary line separators latch rejection until Ctrl+U" {
 test "ordinary C1 and malformed bytes cannot disappear from hidden input" {
     for ([_][]const u8{ "\xc2\x81", "\x81", "\xff", "\x1d" }) |bad| try rejectOrdinary(bad, "\x7f");
 }
+
+test "selection owner: ended worker, stale opening and shutdown cannot save; publish owned view" {
+    const t = std.testing;
+    const Choice = App.ModelChoice;
+    const Callback = struct {
+        fn load(_: *const anyopaque, a: A, live: rt.Selection) !Choice.Catalog {
+            try t.expectEqualStrings("m", live.model);
+            return .{ .rows = try a.alloc(Choice.Row, 0), .versions = @splat(null) };
+        }
+        fn confirm(ctx: *const anyopaque, a: A, _: rt.Selection, req: Choice.Choice) !Choice.Result {
+            const count: *usize = @ptrCast(@alignCast(@constCast(ctx)));
+            count.* += 1;
+            return .{ .install = .{ .model = try a.dupe(u8, req.model.?), .effort = req.effort, .context_window = 400, .context_budget = 111 }, .dir_sync_failed = true };
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    var count: usize = 0;
+    s.selection = .{ .ctx = &count, .load = Callback.load, .confirm = Callback.confirm };
+    s.worker = .{ .any_future = null, .result = {} };
+    s.turn_ended.store(true, .release);
+    try t.expect(!s.busy());
+    {
+        var draft = std.heap.ArenaAllocator.init(t.allocator);
+        defer draft.deinit();
+        const a = draft.allocator();
+        const req: Choice.Choice = .{ .versions = (try s.modelCatalog(a)).versions, .model = "B", .effort = .high, .save = true };
+        try t.expectError(error.Busy, s.confirmModel(a, 0, req));
+        s.finished.store(true, .release);
+        try t.expectError(error.StaleOpening, s.confirmModel(a, 1, req));
+        s.quitting = true;
+        try t.expectError(error.Busy, s.confirmModel(a, 0, req));
+        s.quitting = false;
+        try t.expectEqual(0, count);
+        try t.expect((try s.confirmModel(a, 0, req)).dir_sync_failed);
+    }
+    try t.expectEqual(1, count);
+    try t.expectEqualStrings("B", s.view.model);
+    try t.expectEqualStrings("high", s.view.effort);
+    try t.expectEqual(400, s.view.budget.capacity);
+    try t.expectEqual(111, s.view.budget.soft_budget);
+    try t.expectEqualDeep(s.view.budget, r.budget);
+}

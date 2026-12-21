@@ -83,6 +83,7 @@ const SoftBudget = local.SoftBudget;
 
 // Each assignment belongs to the effective model of its own layer, not an argv position.
 pub const Layer = struct {
+    raw: ?[]const u8 = null,
     id: []const u8 = "",
     window: ?u64 = null,
     budget: ?SoftBudget = null,
@@ -250,6 +251,7 @@ pub const Settings = struct {
         if (patch.mcp_servers) |v| s.assign("mcp_servers", source, try mcp.parse(arena, v));
         if (patch.theme.value) |name| s.assign("theme", source, name);
         layer.* = .{
+            .raw = bytes,
             .id = patch.model orelse s.model,
             .budget = patch.context_budget.value,
             .window = patch.context_window,
@@ -327,7 +329,7 @@ pub fn absolute(env: *const Env, key: []const u8) ?[]const u8 {
     return if (Io.Dir.path.isAbsolute(v)) v else null;
 }
 
-const Purpose = enum { run, probe, skills, models, mcp };
+pub const Purpose = enum { run, probe, skills, models, mcp };
 
 pub const Preview = struct {
     options: ExplainOptions,

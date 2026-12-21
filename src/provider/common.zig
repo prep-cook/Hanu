@@ -159,7 +159,7 @@ pub const Excerpt = struct {
     }
 };
 
-const model_id_limit = 256;
+const model_id_limit = m.model_id_limit;
 
 pub fn validModelId(id: []const u8, source: enum { catalog, served }) bool {
     if (id.len == 0 or id.len > model_id_limit or eq(u8, id, ".") or eq(u8, id, "..")) return false;

@@ -57,7 +57,7 @@ pub const SoftBudget = union(enum) {
     }
 };
 
-pub const Effort = enum { none, minimal, low, medium, high, xhigh, max };
+pub const Effort = @import("hanu_model").Effort;
 const transport = @import("hanu_provider").transport;
 pub const Api = enum { responses, chat_completions, messages, unknown };
 const Source = files.Target;
@@ -101,6 +101,11 @@ pub const Entry = struct {
         return std.mem.findScalar(Effort, e.efforts orelse return null, level) != null;
     }
 
+    pub fn trustedApi(e: Entry) ?transport.Api {
+        if ((e.api == .chat_completions) != (e.profile != null)) return null;
+        return e.transportApi();
+    }
+
     pub fn transportApi(e: Entry) transport.Api {
         return switch (e.api orelse .unknown) {
             .unknown, .responses => .responses,
@@ -115,7 +120,6 @@ pub const Entry = struct {
         const selected = if (level) |v| std.meta.stringToEnum(Effort, v) orelse return error.InvalidConfig else e.default_effort orelse fallback;
         if (!(e.supports(selected) orelse true)) {
             if (level != null) return error.UnsupportedEffort;
-            std.log.warn("EffortRequired: choose --effort from {f}", .{std.json.fmt(e.efforts.?, .{})});
             return error.EffortRequired;
         }
         return @tagName(selected);
@@ -319,7 +323,7 @@ fn readFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path) !Text {
     return raw;
 }
 
-fn loadFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path, dir: *Directory, staged: ?Text) !void {
+fn loadFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path, dir: *Directory, staged: ?Text) !Text {
     const a = d.a;
     const raw = staged orelse try readFile(d, io, project, path);
     if (raw.len > file_limit) return d.invalid("file exceeds 256 KiB", .{});
@@ -356,6 +360,7 @@ fn loadFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path, dir: *Dire
         entry.model = id;
         try overlay(stored.value_ptr, p.value_ptr.*, entry);
     }
+    return raw;
 }
 
 const Diagnostic = struct {
@@ -418,11 +423,14 @@ pub const Selection = struct {
     detail: ?Text,
     api: ?transport.Api = null,
 
-    fn capture(s: *Selection, dir: Directory) void {
+    catalogs: std.EnumArray(Source, ?Text) = .initFill(null),
+    user: ?Directory = null,
+
+    fn capture(s: *Selection, a: A, dir: Directory) !void {
+        if (s.user != null) s.user = try dir.clone(a);
         const target = if (s.detail) |id| dir.get(id) else null;
         const entry = target orelse dir.get(s.id) orelse Entry{};
-        if ((entry.api == .chat_completions) != (entry.profile != null)) return;
-        s.api = entry.transportApi();
+        s.api = entry.trustedApi();
     }
 };
 
@@ -431,16 +439,27 @@ pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Tex
     var dir: Directory = .empty;
     for ([_]Source{ .user, .project }) |source| {
         if (source == .project) {
-            if (trusted) |selection| selection.capture(dir);
+            if (trusted) |selection| try selection.capture(a, dir);
         }
         d.source = source;
         const path = if (source == .user) user orelse continue else files.Path{ .relative = project_dir };
         const bytes = if (staged != null and staged.?.target == source) staged.?.bytes else null;
-        loadFile(d, io, project, path, &dir, bytes) catch |err| switch (err) {
+        const raw = loadFile(d, io, project, path, &dir, bytes) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => |e| return e,
         };
+        if (trusted) |selection| selection.catalogs.set(source, raw);
     }
+    try validateDirectory(dir, &d);
+    return dir;
+}
+
+pub fn validateUser(a: A, dir: Directory) !void {
+    var d: Diagnostic = .{ .a = a, .home = "", .user = null, .out = null };
+    try validateDirectory(dir, &d);
+}
+
+fn validateDirectory(dir: Directory, d: *Diagnostic) !void {
     var it = dir.iterator();
     while (it.next()) |pair| {
         d.model = pair.key_ptr.*;
@@ -463,5 +482,4 @@ pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Tex
                 return d.conflict(src.default_effort.?, src.efforts, "default_effort \"{t}\" is not in its efforts", .{level});
         }
     }
-    return dir;
 }

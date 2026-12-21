@@ -26,7 +26,7 @@ pub fn Edit(comptime config: type) type {
         target: Target,
         write: files.Write,
 
-        /// Interactive Save checks the complete next launch. CLI set validates only its own layer.
+        /// The Config panel checks the complete next launch.
         pub fn save(edit: Self, a: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, additional: files.Writes, completed: *files.Completed) !void {
             completed.* = .empty;
             var writes = additional;
@@ -44,6 +44,54 @@ pub fn Edit(comptime config: type) type {
                 .models_json = if (catalog) |c| c.bytes else null,
             });
             try files.publish(a, io, project, writes, completed);
+        }
+
+        pub const Saved = struct {
+            project: bool,
+            flag: bool,
+            launch_error: ?anyerror,
+            dir_sync_failed: bool = false,
+        };
+
+        /// Only the User layer decides whether a model default is valid.
+        /// The merged launch reports overrides and failures, never run values.
+        pub fn saveSelection(edit: Self, a: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, versions: [4]?[32]u8, writes_model: bool) !Saved {
+            if (edit.target != .user) return error.UserOnlyKey;
+            if (!std.meta.eql(versions[0], config.version(edit.write.original))) return error.FileChanged;
+            var preview: schema.Preview = .{ .options = .{ .config_json = edit.write.bytes } };
+            const staged = try config.inputs(a, io, project, env, flags, .{ .purpose = .run, .preview = &preview }, true);
+            var expected = versions;
+            expected[0] = config.version(edit.write.bytes);
+            if (!std.meta.eql(expected, staged.versions())) return error.FileChanged;
+
+            const catalog = staged.trusted.user.?;
+            try models.validateUser(a, catalog);
+            var user: schema.Settings = .{};
+            var layers = config.Layers.initFill(.{});
+            try user.apply(a, edit.write.bytes, layers.getPtr(.user), true, .run);
+            _ = try config.resolveModel(a, &user, layers, catalog.get(user.model) orelse .{}, .run);
+
+            var next = staged.settings;
+            const entry = staged.directory.get(next.model) orelse models.Entry{};
+            const launch_error: ?anyerror = if (config.resolveModel(a, &next, staged.layers, entry, .run)) |_| null else |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => err,
+            };
+            const model = next.sources[comptime schema.keyIndex("model")];
+            const effort = next.sources[comptime schema.keyIndex("reasoning_effort")];
+            const changes_model = writes_model and !mem.eql(u8, user.model, next.model);
+            // Read the winning layer even if the merged budget or effort was invalid.
+            const changes_effort = if (staged.layers.get(effort).effort) |value| !mem.eql(u8, user.reasoning_effort, value) else false;
+            var saved: Saved = .{
+                .project = (changes_model and model == .project) or (changes_effort and effort == .project),
+                .flag = (changes_model and model == .flag) or (changes_effort and effort == .flag),
+                .launch_error = launch_error,
+            };
+            edit.publish(a, io, project) catch |err| {
+                if (err != error.DirectorySyncFailed) return err;
+                saved.dir_sync_failed = true;
+            };
+            return saved;
         }
 
         pub fn publish(edit: Self, a: Allocator, io: Io, project: Io.Dir) !void {

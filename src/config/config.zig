@@ -101,11 +101,62 @@ fn parseTransport(v: []const u8) !schema.Transport {
     return std.meta.stringToEnum(schema.Transport, v) orelse error.InvalidTransport;
 }
 
-pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, options: schema.ResolveOptions) !Config {
+pub const Layers = std.EnumArray(schema.Source, schema.Layer);
+
+/// Model-bound assignments retain the ID in effect when each layer was read.
+pub fn bind(s: *schema.Settings, layers: Layers, entry: models.Entry, probe: bool) !?[]const u8 {
+    var budget = entry.context_budget orelse .off;
+    if (entry.context_window) |v| s.assign("context_window", .@"models.json", v);
+    if (entry.context_budget != null) s.sources[comptime keyIndex("context_budget")] = .@"models.json";
+    var effort: ?[]const u8 = null;
+    if (entry.default_effort != null) s.sources[comptime keyIndex("reasoning_effort")] = .@"models.json";
+    for ([_]schema.Source{ .user, .project, .env, .flag }) |source| {
+        const layer = layers.get(source);
+        if (!mem.eql(u8, layer.id, s.model)) continue;
+        if (layer.window) |v| s.assign("context_window", source, v);
+        if (layer.budget) |v| {
+            budget = v;
+            s.sources[comptime keyIndex("context_budget")] = source;
+        }
+        if (layer.effort) |v| {
+            effort = v;
+            s.sources[comptime keyIndex("reasoning_effort")] = source;
+        }
+    }
+    if (!probe) s.context_budget = try budget.resolve(s.context_window);
+    return effort;
+}
+
+pub fn version(raw: ?[]const u8) ?[32]u8 {
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw orelse return null, &hash, .{});
+    return hash;
+}
+
+pub const Inputs = struct {
+    settings: schema.Settings,
+    layers: Layers,
+    home: []const u8,
+    config_dir: ?[]const u8,
+    directory: models.Directory = .empty,
+    trusted: models.Selection,
+
+    /// User and Project config, followed by User and Project catalogs.
+    pub fn versions(s: *const Inputs) [4]?[32]u8 {
+        return .{
+            version(s.layers.get(.user).raw),
+            version(s.layers.get(.project).raw),
+            version(s.trusted.catalogs.get(.user)),
+            version(s.trusted.catalogs.get(.project)),
+        };
+    }
+};
+
+pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, options: schema.ResolveOptions, capture_user: bool) !Inputs {
     const purpose = options.purpose;
     const home = schema.absolute(env, "HOME") orelse "";
     var s: schema.Settings = .{};
-    var layers = std.EnumArray(schema.Source, schema.Layer).initFill(.{});
+    var layers = Layers.initFill(.{});
     const cli = layers.getPtr(.flag);
     const user = schema.location(env, "XDG_CONFIG_HOME", home, ".config/hanu");
     const config_dir = if (user) |path| try Io.Dir.path.join(arena, &.{ path.root, path.relative }) else null;
@@ -114,12 +165,10 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     try s.read(arena, io, project, ".hanu/config.json", layers.getPtr(.project), .project, options);
     if (purpose == .skills or purpose == .mcp) return .{
         .settings = s,
-        .directory = .empty,
-        .cache_dir = null,
-        .urls = try provider.transport.endpoints(arena, s.base_url, .responses),
         .home = home,
         .config_dir = config_dir,
-        .session_root = null,
+        .layers = layers,
+        .trusted = .{ .id = user_model, .detail = null },
     };
     const env_layer = layers.getPtr(.env);
     inline for (.{ "base_url", "api_key_env", "aa_api_key_env", "model" }) |name|
@@ -191,46 +240,58 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     var trusted: models.Selection = .{
         .id = if (s.sources[comptime keyIndex("model")] == .project) user_model else s.model,
         .detail = options.catalog_id,
+        .user = if (capture_user) .empty else null,
     };
     const dir = try models.loadDirectory(arena, io, project, user, home, options.diagnostic, if (staged.models_json) |bytes| .{
         .target = staged.target,
         .bytes = bytes,
     } else null, &trusted);
+    return .{ .settings = s, .layers = layers, .directory = dir, .trusted = trusted, .home = home, .config_dir = config_dir };
+}
+
+/// Bind before validation so a failed launch still identifies the winning layers.
+pub fn resolveModel(arena: Allocator, s: *schema.Settings, layers: Layers, entry: models.Entry, purpose: schema.Purpose) !provider.transport.Endpoints {
+    const api = entry.transportApi();
+    if (purpose == .run or purpose == .probe) {
+        const effort = try bind(s, layers, entry, purpose == .probe);
+        s.reasoning_effort = try entry.selectEffort(effort, purpose == .probe);
+        s.transport = try api.mode(s.transport, s.store);
+    }
+    return schema.validate(arena, s.*, purpose, api);
+}
+
+pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, options: schema.ResolveOptions) !Config {
+    const loaded = try inputs(arena, io, project, env, flags, options, false);
+    var s = loaded.settings;
+    const purpose = options.purpose;
+    const home = loaded.home;
+    const config_dir = loaded.config_dir;
+    const dir = loaded.directory;
+    if (purpose == .skills or purpose == .mcp) return .{
+        .settings = s,
+        .directory = .empty,
+        .cache_dir = null,
+        .urls = try provider.transport.endpoints(arena, s.base_url, .responses),
+        .home = home,
+        .config_dir = config_dir,
+        .session_root = null,
+    };
     // A detail query can name a different API. Unlisted IDs use the configured gateway.
     const target = if (options.catalog_id) |id| dir.get(id) else null;
     if (purpose == .models and target != null) s.model = options.catalog_id.?;
     const entry = target orelse dir.get(s.model) orelse models.Entry{};
     const api = entry.transportApi();
-    if (purpose == .run or purpose == .probe) {
-        layers.set(.@"models.json", .{ .id = s.model, .window = entry.context_window, .budget = entry.context_budget });
-        var budget: SoftBudget = .off;
-        var effort: ?[]const u8 = null;
-        if (entry.default_effort != null) s.sources[comptime keyIndex("reasoning_effort")] = .@"models.json";
-        for ([_]schema.Source{ .@"models.json", .user, .project, .env, .flag }) |source| {
-            const layer = layers.get(source);
-            if (!mem.eql(u8, layer.id, s.model)) continue;
-            if (layer.window) |v| s.assign("context_window", source, v);
-            if (layer.budget) |v| {
-                budget = v;
-                s.sources[comptime keyIndex("context_budget")] = source;
-            }
-            if (layer.effort) |v| {
-                effort = v;
-                s.sources[comptime keyIndex("reasoning_effort")] = source;
-            }
-        }
-        if (purpose == .run) s.context_budget = try budget.resolve(s.context_window);
-        s.reasoning_effort = try entry.selectEffort(effort, purpose == .probe);
-        s.transport = try api.mode(s.transport, s.store);
-    }
-    const urls = try schema.validate(arena, s, purpose, api);
+    const urls = resolveModel(arena, &s, loaded.layers, entry, purpose) catch |err| {
+        if (err == error.EffortRequired) std.log.warn("EffortRequired: choose --effort from {f}", .{std.json.fmt(entry.efforts.?, .{})});
+        return err;
+    };
     const cache_dir = schema.location(env, "XDG_CACHE_HOME", home, ".cache/hanu");
     return .{
         .settings = s,
         .directory = dir,
         .cache_dir = cache_dir,
         .api = api,
-        .trusted_api = trusted.api,
+        .trusted_api = loaded.trusted.api,
         .urls = urls,
         .home = home,
         .config_dir = config_dir,
