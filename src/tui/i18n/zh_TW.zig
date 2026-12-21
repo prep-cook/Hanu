@@ -95,6 +95,7 @@ pub const strings: Strings = .{
         .bad_binding = "繫結無效，請使用 NAME=MCP_SOURCE",
         .bad_args = "參數請用 JSON 字串陣列",
         .reenter = "儲存前請重新輸入隱藏的值",
+        .bad_paste = "貼上失敗。請重新輸入，不要包含控制字元",
         .hidden_limit = "請輸入單行文字，最多 8192 位元組",
         .duplicate = "名稱已使用，請編輯現有項目",
         .plaintext = "以明文儲存在 config.json",

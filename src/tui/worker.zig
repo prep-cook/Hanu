@@ -321,7 +321,8 @@ pub fn Worker(comptime App: type) type {
             const cursor = blk: {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
-                const o = s.overlay orelse return;
+                if (s.overlay == null) return;
+                const o = &s.overlay.?;
                 const at = s.view.task_cursor;
                 switch (why) {
                     .ask => if (s.window_refused == at) return,
@@ -331,7 +332,7 @@ pub fn Worker(comptime App: type) type {
                         if (refused != at) return;
                     },
                 }
-                if (o != .progress or at == s.view.window_cursor or s.window_asked == at) return;
+                if (o.* != .progress or at == s.view.window_cursor or s.window_asked == at) return;
                 s.window_asked = at;
                 break :blk at;
             };
@@ -354,8 +355,9 @@ pub fn Worker(comptime App: type) type {
 
         /// Progress, or the pager on a running background task.
         pub fn watching(s: *const App) bool {
-            const o = s.overlay orelse return false;
-            return o == .progress or o.task() != null;
+            if (s.overlay == null) return false;
+            const o = &s.overlay.?;
+            return o.* == .progress or o.task() != null;
         }
 
         /// Once per second, refresh Progress and the live pager. While idle the TTY

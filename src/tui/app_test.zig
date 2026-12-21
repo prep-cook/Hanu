@@ -4228,3 +4228,84 @@ test "hidden header typing stays out of composer, undo, history, clipboard and v
     try t.expectEqual(0, s.editor.kills.items.len);
     try t.expectEqual(0, s.editor.pastes.items.len);
 }
+
+test "redraw and progress polling never unwrap the secret-bearing overlay by value" {
+    for ([_][]const u8{ @embedFile("app.zig"), @embedFile("worker.zig") }) |source| {
+        try std.testing.expect(std.mem.find(u8, source, "= s.overlay orelse") == null);
+    }
+}
+
+test "terminal handback wipes open settings before suspension or exit joins" {
+    const t = std.testing;
+    if (comptime !@hasField(v.Tty, "pipe_write")) return error.SkipZigTest;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    var buffer: [8192]u8 = undefined;
+    const saved = capture(&tty, &buffer);
+    defer tty.writer().* = saved;
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, tty.writer());
+    for (0..4) |reason| {
+        var s = testApp(undefined);
+        defer s.view.deinit();
+        defer Worker.stop(&s);
+        s.terminal = &vx;
+        s.tty = &tty;
+        s.held = true;
+        var bytes = "y4zD7m2Q".*;
+        var secret: App.Config.Secret = .{ .bytes = &bytes };
+        s.overlay = .{ .settings = .{ .tab = .config } };
+        const c = &s.overlay.?.settings.config;
+        c.rows = &.{.{ .key = "extra_headers", .value = "{}", .source = "user", .collection = true, .entries = &.{.{ .name = "X", .secret = &secret }} }};
+        try t.expect(c.hidden.line.insert("y4zD7m2Q"));
+        s.quitting = reason == 1;
+        Signals.exit.store(reason >= 2, .release);
+        Signals.hangup.store(reason == 3, .release);
+        try t.expectEqual(reason != 0, Terminal.signaled(&s));
+        Terminal.release(&s);
+        try t.expect(std.mem.allEqual(u8, &c.hidden.line.buf, 0));
+        try t.expect(std.mem.allEqual(u8, &bytes, 0));
+        try t.expect(c.require_secret and secret.missing);
+    }
+}
+
+test "hidden paste refuses controls and malformed UTF-8 instead of storing a modified value" {
+    const t = std.testing;
+    for ([_][]const u8{ "\t", "\x00", "\x1b", "\x7f", "\xc2\x81", "\xff", "\n", "\r\n" }) |bad| {
+        var s = testApp(undefined);
+        defer s.view.deinit();
+        defer Worker.stop(&s);
+        s.overlay = .{ .settings = .{ .tab = .config } };
+        const c = &s.overlay.?.settings.config;
+        c.rows = &.{.{ .key = "extra_headers", .value = "{}", .source = "user", .collection = true }};
+        try s.decoder.feed(&s, "\raX-Test\x1b[B\x1b[200~left");
+        try s.decoder.feed(&s, bad);
+        try s.decoder.feed(&s, "right\x1b[201~");
+        try t.expectEqual(App.Config.Action.none, c.key(.{ .codepoint = v.Key.enter }, false));
+        try t.expect(c.notice != .none and c.hidden.line.len == 0);
+        try s.decoder.feed(&s, "\x1b[200~  exact漢  \x1b[201~");
+        try t.expectEqualStrings("  exact漢  ", c.hidden.line.text());
+    }
+}
+
+test "pump wipes the terminal read as soon as the decoder accepts it" {
+    const t = std.testing;
+    if (comptime !@hasField(v.Tty, "pipe_write")) return error.SkipZigTest;
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    s.tty = &tty;
+    s.held = true;
+    s.overlay = .{ .settings = .{ .tab = .config } };
+    const c = &s.overlay.?.settings.config;
+    c.rows = &.{.{ .key = "extra_headers", .value = "{}", .source = "user", .collection = true }};
+    const bytes = "\raX-Test\x1b[BKz9Qw7Bn2Lc5Vg6D\x1b[5;1R";
+    _ = std.os.linux.write(tty.pipe_write, bytes, bytes.len);
+    try t.expect(try s.awaitCaret(500) != null);
+    try t.expectEqualStrings("Kz9Qw7Bn2Lc5Vg6D", c.hidden.line.text());
+    try t.expect(std.mem.allEqual(u8, s.read_buf[0..bytes.len], 0));
+}

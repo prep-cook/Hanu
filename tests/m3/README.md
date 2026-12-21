@@ -91,7 +91,7 @@ rejects `ui.py`. There is no automatic fallback or skip.
 | `language.py` (fast, TUI) | `HANU_LANGUAGE` and the `language` key over the locale: translated popup lines and `/help` title |
 | `settings.py` (fast, TUI) | CLI and running Status, credential sources, Config sources, Usage and lazy Stats, resize, suspend and busy Esc |
 | `config.py` (fast, TUI) | Scalar forms, scopes, CLI parity, review, reset, previews and stale saves |
-| `config_collections.py` (fast, TUI) | Skills order, header and MCP validation, masking, tab re-entry and journal isolation |
+| `config_collections.py` (fast, TUI) | Skills order, header and MCP validation, per-key masking, suspend, paste rejection, tab re-entry, journal isolation and viewer copy |
 | `groups.py` (fast, TUI) | three Bash calls in one turn commit as one group line with the failing call's tail |
 | `pty_overlay.py` | completion, pager, themes, OSC, selection, links, Bash hierarchy and queue |
 | `ui.py` (hc-ui only) | disposable hc server, idle ticks, picker, context, spill, branch refs and restart |

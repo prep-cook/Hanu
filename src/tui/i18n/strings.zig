@@ -229,6 +229,7 @@ pub const Config = struct {
     bad_binding: []const u8,
     bad_args: []const u8,
     reenter: []const u8,
+    bad_paste: []const u8,
     hidden_limit: []const u8,
     duplicate: []const u8,
     plaintext: []const u8,

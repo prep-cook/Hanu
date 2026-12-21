@@ -228,7 +228,7 @@ fn collection(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *cons
             const bg = if (active) pal.composer_bg else v.Color.default;
             if (active) pal.bar(win, y, bg);
             if (hidden) {
-                const mask = try c.hidden.mask(a, win.width);
+                const mask = c.hidden.mask(win.width);
                 _ = pal.write(win, y, 0, mask.text, .{ .fg = pal.text, .bg = bg });
                 if (active) win.showCursor(mask.caret, y);
             } else {

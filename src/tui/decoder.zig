@@ -63,6 +63,9 @@ pub const Decoder = struct {
     buf: [512]u8 = undefined,
     len: usize = 0,
     pasting: bool = false,
+    /// The composer normalizes pasted controls. A hidden field must reject
+    /// the entire paste if any byte was omitted or replaced.
+    paste_changed: bool = false,
     cr: bool = false,
     parser: v.Parser = .{},
     skip: enum { none, csi, string } = .none,
@@ -83,6 +86,7 @@ pub const Decoder = struct {
     fn seq(s: *Decoder, h: anytype, b: []const u8) !void {
         if (mem.eql(u8, b, "\x1b[200~")) {
             try h.event(.paste_start);
+            s.paste_changed = false;
             s.pasting = true;
             s.cr = false;
             return;
@@ -152,8 +156,10 @@ pub const Decoder = struct {
                     try h.event(.paste_end);
                     return end.len;
                 }
+                s.paste_changed = true;
                 return 1;
             }
+            if (ch < 32 or ch == 127) s.paste_changed = true;
             if (ch == '\r' or ch == '\n') {
                 const ignore = s.cr and ch == '\n';
                 s.cr = ch == '\r';
@@ -238,11 +244,13 @@ pub const Decoder = struct {
             return 2;
         }
         const n = std.unicode.utf8ByteSequenceLength(ch) catch {
+            if (s.pasting) s.paste_changed = true;
             try s.key(h, .{ .codepoint = 0xfffd, .text = "�" });
             return 1;
         };
         if (n > b.len) return 0;
         const cp = std.unicode.utf8Decode(b[0..n]) catch {
+            if (s.pasting) s.paste_changed = true;
             try s.key(h, .{ .codepoint = 0xfffd, .text = "�" });
             return 1;
         };
@@ -251,7 +259,10 @@ pub const Decoder = struct {
             if (ch == 0x1f) try s.key(h, .{ .codepoint = '_', .mods = .{ .ctrl = true } }) else try h.event(.unbound);
             return 1;
         }
-        if (cp > 127 and cp <= 159) return n;
+        if (cp > 127 and cp <= 159) {
+            if (s.pasting) s.paste_changed = true;
+            return n;
+        }
         if (ch == '\n') {
             try s.key(h, .{ .codepoint = v.Key.enter });
             return 1;

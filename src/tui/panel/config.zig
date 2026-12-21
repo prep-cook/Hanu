@@ -113,7 +113,7 @@ pub const Service = struct {
 };
 
 pub const Mode = enum { list, form, review, collection, entry };
-pub const Notice = enum { none, invalid, dirty, stale, failed, read_failed, saved, saved_unsynced, empty, too_long, bad_theme, reserved, header_limit, bad_binding, bad_args, reenter, hidden_limit, duplicate };
+pub const Notice = enum { none, invalid, dirty, stale, failed, read_failed, saved, saved_unsynced, empty, too_long, bad_theme, reserved, header_limit, bad_binding, bad_args, reenter, hidden_limit, bad_paste, duplicate };
 arena: ?std.heap.ArenaAllocator = null,
 rows: []const Row = &.{},
 version: ?[32]u8 = null,
@@ -411,6 +411,13 @@ fn openEntry(c: *Config, add: bool) void {
     if (c.require_secret) c.notice = .reenter;
 }
 
+pub fn rejectHiddenPaste(c: *Config) void {
+    if (c.mode != .entry or c.focus == 0 or c.focus != c.fields() - 1) return;
+    c.hidden.wipe();
+    c.require_secret = true;
+    c.notice = .bad_paste;
+}
+
 fn collectionKey(c: *Config, k: v.Key, pasted: bool) Action {
     const cp = k.codepoint;
     const plain = !pasted and k.matchExact(cp, .{});
@@ -442,7 +449,7 @@ fn collectionKey(c: *Config, k: v.Key, pasted: bool) Action {
         return .none;
     }
     if (plain and cp == v.Key.enter) {
-        if (c.notice == .too_long or c.notice == .hidden_limit) return .none;
+        if (c.notice == .too_long or c.notice == .hidden_limit or c.notice == .bad_paste) return .none;
         if (c.field.len == 0) {
             c.notice = .invalid;
             return .none;

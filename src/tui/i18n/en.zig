@@ -95,6 +95,7 @@ pub const strings: Strings = .{
         .bad_binding = "Invalid binding. Use NAME=MCP_SOURCE",
         .bad_args = "Use a JSON array of strings for arguments",
         .reenter = "Type masked values again before saving",
+        .bad_paste = "Paste rejected. Type the value without controls",
         .hidden_limit = "Use a single line of at most 8192 bytes",
         .duplicate = "Name already in use. Edit the existing entry",
         .plaintext = "Saved as plaintext in config.json",

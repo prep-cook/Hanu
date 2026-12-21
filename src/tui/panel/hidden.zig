@@ -1,6 +1,5 @@
 //! A single replace-only secret field. Never lend the painter the input bytes.
 const std = @import("std");
-const v = @import("vaxis");
 const Hidden = @This();
 const A = std.mem.Allocator;
 
@@ -12,18 +11,10 @@ pub fn wipe(h: *Hidden) void {
     h.line.cursor = 0;
 }
 
-pub fn mask(h: *const Hidden, a: A, width: u16) !struct { text: []const u8, caret: u16 } {
-    var count: usize = 0;
-    var left: usize = 0;
-    var it = v.unicode.graphemeIterator(h.line.text());
-    while (it.next()) |g| {
-        count += 1;
-        left += @intFromBool(g.start < h.line.cursor);
-    }
-    const caret = @min(left, width -| 1);
-    const stars = try a.alloc(u8, @min(width, count - left + caret));
-    @memset(stars, '*');
-    return .{ .text = stars, .caret = @intCast(caret) };
+/// Show that the field has input, but never its size or edit position.
+pub fn mask(h: *const Hidden, width: u16) struct { text: []const u8, caret: u16 } {
+    const n = if (h.line.len == 0) 0 else @min(width, 5);
+    return .{ .text = "*****"[0..n], .caret = @min(n, width -| 1) };
 }
 
 /// Back entire arena chunks, including abandoned allocations and error paths.
@@ -41,15 +32,36 @@ fn free(ptr: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) v
     a.rawFree(bytes, alignment, ra);
 }
 
-test "mask counts graphemes, pans at the caret and rejects overflow" {
+test "narrow masks clip to the field and reject overflow" {
     const t = std.testing;
     var h: Hidden = .{};
     defer h.wipe();
     try t.expect(h.line.insert("字e\u{301}ab"));
     h.line.step(false);
-    const shown = try h.mask(t.allocator, 3);
-    defer t.allocator.free(shown.text);
+    const shown = h.mask(3);
     try t.expectEqualStrings("***", shown.text);
     try t.expectEqual(2, shown.caret);
     try t.expect(!h.line.insert(&@as([8192]u8, @splat('x'))));
+}
+
+test "mask and caret reveal neither length nor cursor position" {
+    const t = std.testing;
+    var h: Hidden = .{};
+    defer h.wipe();
+    for ([_][]const u8{ "x", "字", "e\u{301}ab", "some long value" }) |bytes| {
+        try t.expect(h.line.insert(bytes));
+        h.line.step(false);
+        const shown = h.mask(60);
+        try t.expectEqualStrings("*****", shown.text);
+        try t.expectEqual(5, shown.caret);
+    }
+}
+
+test "wipe clears even bytes past the logical end" {
+    var h: Hidden = .{};
+    @memset(&h.line.buf, 'X');
+    h.line.set("short");
+    h.wipe();
+    try std.testing.expect(std.mem.allEqual(u8, &h.line.buf, 0));
+    try std.testing.expect(h.line.len == 0 and h.line.cursor == 0);
 }
