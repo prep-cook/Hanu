@@ -128,7 +128,10 @@ def stable_start_dir_across_cd():
             for result in tail:
                 assert 'last_in=80/? last_cached=5 ' in result['output'] and ' total=180/95/6 ' in result['output'], result
             budgets = [e['budget'] for e in events_json[1:] if 'budget' in e]
-            assert [b['last_cached'] for b in budgets[:2]] == [90,5] and resumed[0]['start']['budget'] == budgets[-1]
+            assert [b['last_cached'] for b in budgets[:2]] == [90,5]
+            # Response budgets also name the models; a start record has no response to name.
+            last = {k: v for k, v in budgets[-1].items() if k not in ('requested_model', 'model')}
+            assert resumed[0]['start']['budget'] == last, (resumed[0]['start']['budget'], last)
             fact(f'{mode}: {len(bodies)} frames, root hash {digest.hex()}, cd/exit/timeout/override/round trip/edit/resume passed')
     assert not changed, ('stable_start_dir_across_cd: instructions drift', changed)
 
