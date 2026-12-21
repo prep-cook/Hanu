@@ -84,6 +84,23 @@ tbuild() {
     ZIG_LOCAL_CACHE_DIR=$T_OUT/local ZIG_GLOBAL_CACHE_DIR=$T_OUT/global \
         zig build "$@" --system "$PKG_DIR"
 }
+# Only this disposable source tree starts fullscreen. Exercise the real panic
+# hook after a hidden-cursor frame and log during the run, not on startup.
+fullscreen_build() {
+    mkdir "$work/full"
+    cp -R "$PWD/src" "$PWD/build.zig" "$PWD/build.zig.zon" "$work/full/"
+    sed -i '
+        s/\.ui = \.{ \.active = active }/.ui = .{ .active = active, .fullscreen = true }/
+        /try Frame.paint(s, frame.allocator(), w,/a\
+    if (!s.drawn) std.log.warn("held during fullscreen", .{});\
+    if (std.mem.eql(u8, s.editor.bytes.items, if (s.overlay == null) "panic-chat" else "panic-panel")) {\
+        try w.writeAll(v.ctlseqs.hide_cursor);\
+        try w.flush();\
+        @panic("test fullscreen panic");\
+    }
+    ' "$work/full/src/tui/app.zig"
+    (cd "$work/full" && tbuild -p "$work/full-out")
+}
 smoke() (
     mkdir "$1.home"
     cd "$1.home"
@@ -111,6 +128,8 @@ m3() {
 if [[ $profile == hc-ui ]]; then
     tbuild -p "$T_OUT"
     m3 "$tui" ui.py
+    fullscreen_build
+    m3 "$work/full-out/bin/hanu" ui.py fullscreen
     exit 0
 fi
 # The real 482-second wait has its own timeout in GitHub Actions.
@@ -177,6 +196,8 @@ else
     m3 "$tui" config.py
     m3 "$tui" config_collections.py
     m3 "$tui" groups.py
+    fullscreen_build
+    m3 "$work/full-out/bin/hanu" fullscreen.py
 fi
 
 if [[ $profile == nightly ]]; then
