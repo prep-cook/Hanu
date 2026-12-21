@@ -1053,6 +1053,28 @@ test "Stats Overview writes coverage, copy refusal and sanitized reports" {
     sum.models = &.{.{ .model = big, .totals = .{ .requests = 2 } }};
     _ = try u.keyWithView(&ui, copy_key, false);
     try testing.expectEqual(0, ui.pending.items.len);
+    try testing.expectEqualStrings(@import("../i18n.zig").of(.en).settings.copy_large, u.stats.notice.?);
+}
+
+test "Stats copy notices and close hint fit together at 26 through 30 columns" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var u: Settings = .{ .tab = .stats };
+    defer u.deinit();
+    _ = try statsWindow(a, 60, &u);
+    for ([_]m.Language{ .en, .@"zh-TW", .@"zh-CN" }) |lang| {
+        const words = @import("../i18n.zig").of(lang).settings;
+        for (26..31) |cols| {
+            const small = try testWindow(a, @intCast(cols), 20);
+            for ([_][]const u8{ words.copy_sent, words.copy_large }) |notice| {
+                u.stats.notice = notice;
+                try u.render(a, small, theme.palette(.main), .{ .lang = lang });
+                const footer = try rowText(a, small, 19);
+                try testing.expect(has(footer, notice) and mem.endsWith(u8, footer, words.close));
+            }
+        }
+    }
 }
 
 test "Stats plots two consecutive UTC days in two adjacent cells at every chart width" {
@@ -1113,5 +1135,57 @@ test "Stats connects steps, breaks at absent dates, gives crossings to the leadi
         try testing.expect(has(try rowText(a, small, 13), "09-29"));
         try testing.expectEqualStrings("", try rowText(a, small, 14));
         for ([_][]const u8{ "atlas", "nova-mini", "quartz" }, 16..) |name, y| try testing.expect(has(try rowText(a, small, @intCast(y)), name));
+    }
+}
+
+test "Stats Overview compacts counts and localizes the two largest duration units without rounding the copy" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try sessionLog(a, tmp.dir, "p/one", "atlas", &.{
+        response(now - 80 * ms_per_day - 3 * std.time.ms_per_hour - 1234, 3_462_672, 865_644, 692_467, 1),
+        response(now, 0, 0, 0, 0),
+    }, "");
+    var u: Settings = .{ .tab = .stats };
+    defer u.deinit();
+    u.stats.loaded(try rt.stats.load(testing.allocator, testing.io, tmp.dir, null, now));
+    const w = try testWindow(a, 60, 20);
+    for ([_]m.Language{ .en, .@"zh-TW", .@"zh-CN" }, [_][]const u8{ "80d 3h", "80 天 3 小時", "80 天 3 小时" }) |lang, duration| {
+        try u.render(a, w, theme.palette(.main), .{ .lang = lang });
+        const text = try screenText(a, w);
+        const label = @import("../i18n.zig").of(lang).settings.longest_session;
+        try testing.expect(mem.endsWith(u8, try rowStarting(a, w, label), duration));
+        for ([_][]const u8{ "4.2M", "3.5M", "865.6k", "692.5k" }) |expected| try testing.expect(has(text, expected));
+    }
+    var ui: @import("../view.zig") = .{ .a = a, .io = testing.io, .host = "host", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    _ = try u.keyWithView(&ui, copy_key, false);
+    const plain = try copied(a, ui.pending.items);
+    try testing.expect(has(plain, "tokens 4155139") and has(plain, "in 3462672"));
+    try testing.expect(has(plain, "80d 3h 1s 234ms"));
+}
+
+test "Stats heatmap fits November between wide month labels in both Chinese locales" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var u: Settings = .{ .tab = .stats };
+    defer u.deinit();
+    _ = try statsWindow(a, 120, &u);
+    u.stats.state.ready.today = 20808; // 2026-12-21
+    for ([_]m.Language{ .@"zh-TW", .@"zh-CN" }, [_][]const u8{ "佔比", "占比" }) |lang, share| {
+        for ([_]u16{ 64, 120 }) |cols| {
+            const w = try testWindow(a, cols, 40);
+            try u.render(a, w, theme.palette(.main), .{ .lang = lang });
+            const months = try rowText(a, w, 6);
+            try testing.expect(has(months, "10月 11月 12月"));
+            try testing.expect(theme.width(months) <= cols - 2);
+            _ = u.key(.{ .codepoint = ']' }, false);
+            try u.render(a, w, theme.palette(.main), .{ .lang = lang });
+            try testing.expect(has(try screenText(a, w), share));
+            _ = u.key(.{ .codepoint = '[' }, false);
+        }
     }
 }

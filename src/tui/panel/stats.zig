@@ -79,10 +79,12 @@ fn heatmap(l: *Lines, st: *const rt.stats.Snapshot, words: *const Words) !void {
         const mo = month(first + @as(i64, @intCast(c)) * 7);
         defer last = mo;
         const x = heat_x + @as(u16, @intCast(c));
-        if (mo == last or x < free) continue;
+        if (mo == last) continue;
         const label = words.months[mo - 1];
-        if (c == 0 and month(first + theme.width(label) * 7) != mo) continue;
-        try l.at(x, label, .muted, null);
+        if (c == 0 and month(first + (weeks - 1) * 7) == mo) continue;
+        // Four-cell month names may be only four Mondays apart.
+        const start = @min(@max(x, free), heat_width - theme.width(label));
+        try l.at(start, label, .muted, null);
         free = l.x + 1;
     }
     try l.end();
@@ -106,7 +108,37 @@ fn rangeName(u: *const Stats, words: *const Words) []const u8 {
     };
 }
 
-fn overview(l: *Lines, cols: u16, t: *const Summary, words: *const Words) !void {
+const Format = enum { screen, copy };
+
+fn tokenCount(a: A, n: u64, format: Format) ![]const u8 {
+    if (format == .screen) {
+        for ([_]u64{ 1_000_000_000, 1_000_000, 1000 }, "GMk") |unit, suffix| {
+            if (n < unit) continue;
+            const value = @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(unit));
+            return a.print("{d:.1}{c}", .{ value, suffix });
+        }
+    }
+    return a.print("{d}", .{n});
+}
+
+fn duration(a: A, ms: u64, words: *const Words, format: Format) ![]const u8 {
+    const sizes = [_]u64{ std.time.ms_per_day, std.time.ms_per_hour, std.time.ms_per_min, std.time.ms_per_s, 1 };
+    const counted = @import("../turn_status.zig").counted;
+    if (ms == 0) return counted(a, words.duration_units[3], 0);
+    var parts: [sizes.len][]const u8 = undefined;
+    var count: usize = 0;
+    var rest = ms;
+    for (sizes, words.duration_units) |size, pattern| {
+        if (rest < size) continue;
+        parts[count] = try counted(a, pattern, rest / size);
+        rest %= size;
+        count += 1;
+        if (format == .screen and count == 2) break;
+    }
+    return mem.join(a, " ", parts[0..count]);
+}
+
+fn overview(l: *Lines, cols: u16, t: *const Summary, words: *const Words, format: Format) !void {
     const a = l.a;
     const sum = t.totals;
     const total = if (sum.priced == 0) "—" else try a.print("{s}{s}", .{ try dollars(a, sum.cost_microusd, sum.estimated), if (sum.priced < sum.requests) "*" else "" });
@@ -116,14 +148,14 @@ fn overview(l: *Lines, cols: u16, t: *const Summary, words: *const Words) !void 
     try l.end();
     if (sum.requests == 0) return l.say(words.empty_range, .subtle);
     try l.metric(cols, "", .subtle, try a.print("{d} {s}", .{ sum.requests, if (sum.requests == 1) words.request else words.requests }));
-    try l.metric(cols, words.tokens, .subtle, try a.print("{d}", .{sum.tokens()}));
+    try l.metric(cols, words.tokens, .subtle, try tokenCount(a, sum.tokens(), format));
     try l.end();
     for (words.columns[0..3], [_]u64{ sum.input, sum.cached, sum.output }) |label, n| {
-        try l.metric(cols, label, .subtle, try a.print("{d}", .{n}));
+        try l.metric(cols, label, .subtle, try tokenCount(a, n, format));
     }
     try l.end();
     if (sum.hasWrites()) {
-        try l.metric(cols, words.writes, .subtle, if (sum.writes()) |n| try a.print("{d}", .{n}) else words.unknown);
+        try l.metric(cols, words.writes, .subtle, if (sum.writes()) |n| try tokenCount(a, n, format) else words.unknown);
         try l.end();
     }
     try l.blank();
@@ -131,9 +163,7 @@ fn overview(l: *Lines, cols: u16, t: *const Summary, words: *const Words) !void 
     try l.metric(cols, words.longest_streak, .subtle, try a.print("{d}", .{t.longest_streak}));
     try l.end();
     if (t.longest_session) |session| {
-        const sec = session.duration_ms / 1000;
-        const days = if (sec < std.time.s_per_day) "" else try a.print("{d}d ", .{sec / std.time.s_per_day});
-        const time = try a.print("{s}{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}", .{ days, sec / 3600 % 24, sec / 60 % 60, sec % 60, session.duration_ms % 1000 });
+        const time = try duration(a, session.duration_ms, words, format);
         try l.pair(cols, theme.width(words.longest_session) - 1, words.longest_session, time);
     }
     if (t.most_active_day) |day| try l.pair(cols, theme.width(words.most_active) - 1, words.most_active, try date(a, day));
@@ -192,7 +222,7 @@ pub fn lines(u: *const Stats, a: A, cols: u16, page: u16, words: *const Words) !
     switch (u.mode) {
         .overview => {
             if (cols >= heat_width) try heatmap(&l, st, words);
-            try overview(&l, cols, t, words);
+            try overview(&l, cols, t, words, .screen);
         },
         .models => {
             if (cols < 26) {
@@ -387,7 +417,7 @@ fn writeReport(u: *const Stats, a: A, out: *Writer, st: *const rt.stats.Snapshot
     switch (u.mode) {
         .overview => {
             var l: Lines = .{ .a = a };
-            try overview(&l, 120, t, words);
+            try overview(&l, 120, t, words, .copy);
             for (l.list.items) |line| {
                 var x: u16 = 0;
                 for (line) |part| {

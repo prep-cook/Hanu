@@ -174,6 +174,7 @@ pub const Settings = struct {
     current_streak: []const u8,
     longest_streak: []const u8,
     longest_session: []const u8,
+    duration_units: [5][]const u8,
     most_active: []const u8,
     writes: []const u8,
     unknown: []const u8,
