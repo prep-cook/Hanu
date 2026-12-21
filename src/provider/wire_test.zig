@@ -423,7 +423,12 @@ fn unavailable(closes: usize) !void {
                     try writer.interface.flush();
                 }
             } else {
-                _ = try request.readerExpectNone(&.{}).discardRemaining();
+                if (request.head.method == .GET) {
+                    // A bodyless upgrade returns the read-only Io.Reader.ending.
+                    try t.expect(request.upgradeRequested() == .websocket);
+                } else {
+                    _ = try request.readerExpectNone(&.{}).discardRemaining();
+                }
                 try request.respond(
                     \\{"error":{"code":"server_error"}}
                 , .{ .status = .service_unavailable, .keep_alive = false });
