@@ -44,7 +44,7 @@ fn fixture(a: A, kind: Kind) !O {
         .model => .{ .model = .{
             .arena = .init(a),
             .versions = @splat(null),
-            .form = try @import("model.zig").Form.init(&.{.{ .model = "m", .notes = null, .levels = .initFull(), .effort = .low, .price = null, .context_window = 0, .context_budget = 0, .max_tokens = null }}, "m", "m", .low, .model),
+            .form = try @import("model.zig").Form.init(&.{.{ .model = "m", .notes = null, .levels = .full, .effort = .low, .price = null, .context_window = 0, .context_budget = 0, .max_tokens = null }}, "m", "m", .low, .model),
         } },
         .sessions => .{ .sessions = try Sessions.init(a, &.{}, .{ .current = "me", .now_ms = 0 }) },
     };
@@ -666,7 +666,7 @@ test "all overlays reserve exactly one column on overflow, pickers drag without 
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     for (std.enums.values(Kind)) |kind| {
         // Their own layouts, tested with them; /help lays out its own rows.
-        if (kind == .transcript or kind == .progress or kind == .settings or kind == .help) continue;
+        if (kind == .transcript or kind == .progress or kind == .settings or kind == .model or kind == .help) continue;
         if (kind == .sessions) {
             // A real session picker cannot fall through to a document viewer.
             var panel: O = .{ .sessions = try Sessions.init(a, &.{ .{ .id = "one" }, .{ .id = "two" } }, .{ .current = "me", .now_ms = 0 }) };

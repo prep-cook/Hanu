@@ -4633,12 +4633,13 @@ fn inlineStream(a: A, rows: u16, cols: u16) ![]const u8 {
     return w.buffered();
 }
 
-test "whole inline writer stream matches main before viewport extraction" {
+test "whole inline writer stream matches the recorded frames" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     inline for (.{ .{ 40, 120 }, .{ 20, 60 } }) |size| {
         const name = std.fmt.comptimePrint("fixtures/inline-{d}x{d}.vt", .{ size[1], size[0] });
         const stream = try inlineStream(ar.allocator(), size[0], size[1]);
+        try std.testing.expect(std.mem.find(u8, stream, "\u{273b}") == null);
         try std.testing.expectEqualSlices(u8, @embedFile(name), stream);
     }
 }
